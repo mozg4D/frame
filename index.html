@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 28 nov 21:55">
+<meta name="frame-version" content="2026 29 nov 22:46">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13393,12 +13393,16 @@ function frameCurvesChooseContext(descriptors=null,keepReadouts=false){
 }
 function frameOpenReadoutCurves(n,id,append){
   const c=frameCurves;if(c.morphPose)return;
-  if(!append){c.context=[];c.signature='';c.readouts=new Map();}
+  if(!append){c.context=[];c.signature='';c.readouts=new Map();c.view=null;c.timeSeen.clear();c.ranges.clear();}
   else{if(!c.open)frameCurvesChooseContext();c.readouts??=new Map();}
   const key=n.nativeHash+'|'+id;
   if(!c.readouts.has(key))c.readouts.set(key,{owner:n.nativeHash,id});
   c.editing=false;c.selection=[];c.pivot=null;c.activeId=null;c.hover=null;
   frameShowCurves(true);frameDrawCurves();
+}
+function frameCurvesXAxis(channels=frameCurves.channels){
+  if(!channels?.length||!channels.every(ch=>ch.xAxis))return null;
+  return channels[0].xAxis;
 }
 function frameReadoutChannels(){
   const c=frameCurves,out=[];
@@ -13407,11 +13411,13 @@ function frameReadoutChannels(){
     const item=FramePlugins.attributes(owner)?.readouts?.find(r=>r.id===row.id),data=item?.series?.();
     if(!data?.samples?.length)continue;
     if(row.data!==data){
+      const xAxis=data.xUnit||data.xLabel?{label:data.xLabel||'',unit:data.xUnit||''}:null;
       const t={kind:'number',dimensions:data.labels.length,base:data.samples[0].values,keys:new Map()};
-      for(const s of data.samples)t.keys.set(s.frame,{v:s.values,interp:'hard'});
+      for(const s of data.samples){const x=xAxis&&Number.isFinite(s.x)?s.x:s.frame;if(Number.isFinite(x))t.keys.set(x,{v:s.values,interp:'hard',...(s.gap?{gap:true}:{})});}
       row.data=data;row.channels=data.labels.map((path,axis)=>({id:key+'|'+axis,h:owner.id,path,axis,t,readOnly:true,
-        ownerName:owner.name,unit:data.unit,color:['#e07070','#72b884','#759bcc','#d5a5ed'][axis%4]}));
-    }
+        ownerName:owner.name,unit:data.unit,xAxis,continuous:!!xAxis||!!data.continuous,cursorX:Number.isFinite(data.cursorX)?data.cursorX:null,
+        color:['#e07070','#72b884','#759bcc','#d5a5ed'][axis%4]}));
+    }else if(row.channels){const cx=Number.isFinite(data.cursorX)?data.cursorX:null;for(const ch of row.channels)ch.cursorX=cx;}
     out.push(...row.channels);
   }
   return out;
@@ -13441,8 +13447,12 @@ function frameShowCurves(open=true){
 }
 function frameDrawCurves(){if(!frameCurves?.open||frameCurves.raf)return;frameCurves.raf=requestAnimationFrame(()=>{frameCurves.raf=0;framePaintCurves();});}
 function frameCurvesInitialView(channels){
-  let f0=0,f1=Math.max(1,timelineTotal),v0=Infinity,v1=-Infinity;for(const ch of channels)for(const f of frameSortedFrames(ch.t,ch.axis)){const v=frameKeyNumbers(ch.t,ch.t.keys.get(f))[ch.axis];f0=Math.min(f0,f);f1=Math.max(f1,f);v0=Math.min(v0,v);v1=Math.max(v1,v);}
-  if(!Number.isFinite(v0)){v0=-1;v1=1;}const dv=Math.max(1,v1-v0),df=Math.max(1,f1-f0);return {f0:f0-df*.08,f1:f1+df*.08,v0:v0-dv*.18,v1:v1+dv*.18};
+  const xAxis=frameCurvesXAxis(channels);
+  let f0=xAxis?Infinity:0,f1=xAxis?-Infinity:Math.max(1,timelineTotal),v0=Infinity,v1=-Infinity;
+  for(const ch of channels)for(const f of frameSortedFrames(ch.t,ch.axis)){const v=frameKeyNumbers(ch.t,ch.t.keys.get(f))[ch.axis];f0=Math.min(f0,f);f1=Math.max(f1,f);if(Number.isFinite(v)){v0=Math.min(v0,v);v1=Math.max(v1,v);}}
+  if(!Number.isFinite(f0)){f0=0;f1=1;}if(!Number.isFinite(v0)){v0=-1;v1=1;}
+  const dv=v1-v0>1e-12?v1-v0:Math.max(1,Math.abs(v0)*.1),df=xAxis?(f1-f0>1e-12?f1-f0:Math.max(1e-3,Math.abs(f0)*.1||1)):Math.max(1,f1-f0);
+  return {f0:f0-df*.08,f1:f1+df*.08,v0:v0-dv*.18,v1:v1+dv*.18};
 }
 
 function frameCurvesActiveChannel(){const c=frameCurves;return c.channels?.find(ch=>ch.id===c.activeId)||(c.channels?.length===1?c.channels[0]:null);}
@@ -13462,7 +13472,7 @@ function frameCurvesFit(){
   const c=frameCurves;if(!c.open)return;c.channels=frameCurvesChannels();const selected=c.selection.map(frameCurvesPoint).filter(Boolean),groups=new Map();let f0=Infinity,f1=-Infinity;
   if(selected.length){for(const q of selected){f0=Math.min(f0,q.f);f1=Math.max(f1,q.f);let a=groups.get(q.ch.id);if(!a)groups.set(q.ch.id,a=[]);a.push(q.v);}for(const [id,values] of groups){const lo=Math.min(...values),hi=Math.max(...values),span=hi-lo>1e-12?hi-lo:Math.max(1,Math.abs(lo)*.1);c.ranges.set(id,{v0:(lo+hi)/2-span*.66,v1:(lo+hi)/2+span*.66});}}
   else for(const ch of c.channels){c.ranges.set(ch.id,frameCurveValueBounds(ch));for(const f of frameSortedFrames(ch.t,ch.axis)){f0=Math.min(f0,f);f1=Math.max(f1,f);}}
-  if(Number.isFinite(f0)){const span=Math.max(1,f1-f0);c.view.f0=f0-span*.08;c.view.f1=f1+span*.08;frameCurvesClampView();}c.pivot=null;frameDrawCurves();
+  if(Number.isFinite(f0)){const xAxis=frameCurvesXAxis(c.channels),span=xAxis?(f1-f0>1e-12?f1-f0:Math.max(1e-3,Math.abs(f0)*.1||1)):Math.max(1,f1-f0);c.view.f0=f0-span*.08;c.view.f1=f1+span*.08;frameCurvesClampView();}c.pivot=null;frameDrawCurves();
 }
 function frameCurvesColor(path,axis,dimensions){
   const colors={position:['#ff6666','#64d68a','#6598ff'],rotation:['#ec9275','#a4ce70','#a58fdd'],scale:['#cc648d','#60b9b0','#7383c2']};return (colors[path]||(dimensions>1?['#e07070','#72b884','#759bcc']:['#d5a5ed']))[axis%3]||'#d5a5ed';
@@ -13480,9 +13490,9 @@ function frameCurvesFollowGizmo(){
 }
 
 function frameCurvesGridLayout(){
-  const c=frameCurves,v=c.view,p=c.plot,active=frameCurvesActiveChannel(),range=frameCurvesRange(active);
-  const sf=Math.max(1,orthoVisibleStep((v.f1-v.f0)/Math.max(1,p.right))),sv=orthoVisibleStep((range.v1-range.v0)/Math.max(1,p.bottom));
-  const signature=[p.right,p.bottom,v.f0,v.f1,range.v0,range.v1,active?.id||'',sf,sv].join('|');
+  const c=frameCurves,v=c.view,p=c.plot,active=frameCurvesActiveChannel(),range=frameCurvesRange(active),xAxis=frameCurvesXAxis(c.channels);
+  const rawSf=orthoVisibleStep((v.f1-v.f0)/Math.max(1,p.right)),sf=xAxis?rawSf:Math.max(1,rawSf),sv=orthoVisibleStep((range.v1-range.v0)/Math.max(1,p.bottom));
+  const signature=[p.right,p.bottom,v.f0,v.f1,range.v0,range.v1,active?.id||'',sf,sv,xAxis?.unit||''].join('|');
   if(c.grid?.signature===signature)return c.grid;
   const lines=(lo,hi,step,coordinate,limit)=>{const out=[];if(!(step>0)||limit<=0)return out;let count=0;
     for(let n=Math.ceil(lo/step);n*step<=hi&&count++<2000;n++){const value=n*step,pixel=coordinate(value);if(pixel>=0&&pixel<=limit)out.push({value,pixel,major:n%10===0});}return out;};
@@ -13497,16 +13507,26 @@ function frameCurvesPaintGrid(ctx,W,H){
     for(const line of grid.vertical)if(line.major===major){const x=Math.round(line.pixel)+.5;ctx.moveTo(x,0);ctx.lineTo(x,p.bottom);}
     for(const line of grid.horizontal)if(line.major===major){const y=Math.round(line.pixel)+.5;ctx.moveTo(p.left,y);ctx.lineTo(p.right,y);}ctx.stroke();
   }
-  for(const f of [0,timelineTotal]){const x=c.xy(f,0)[0];ctx.strokeStyle='#718398';ctx.beginPath();ctx.moveTo(Math.round(x)+.5,0);ctx.lineTo(Math.round(x)+.5,p.bottom);ctx.stroke();}
+  if(!frameCurvesXAxis(c.channels))for(const f of [0,timelineTotal]){const x=c.xy(f,0)[0];ctx.strokeStyle='#718398';ctx.beginPath();ctx.moveTo(Math.round(x)+.5,0);ctx.lineTo(Math.round(x)+.5,p.bottom);ctx.stroke();}
 }
 
 function frameCurveSelected(id,f,side=null){return frameCurves.selection.some(s=>s.id===id&&s.f===f&&(side===null?!s.side:s.side===side));}
 function frameCurvesPaintTrack(ctx,W,H){
-  const c=frameCurves,top=c.plot.bottom,y=top+8,keyWidth=Math.max(8,W/(c.view.f1-c.view.f0));c.trackKeyWidth=keyWidth;ctx.fillStyle='#1b1b1b';ctx.fillRect(0,top,W,16);
-  const groups=new Map();for(const ch of c.channels)if(!ch.readOnly)for(const f of frameSortedFrames(ch.t,ch.axis)){let g=groups.get(f);if(!g)groups.set(f,g=[]);g.push({id:ch.id,f});}
-  for(const [f,items] of groups){const x=c.xy(f,0)[0];if(x< -keyWidth/2||x>W+keyWidth/2)continue;const selected=items.some(s=>frameCurveSelected(s.id,s.f)),all=items.every(s=>frameCurveSelected(s.id,s.f));ctx.fillStyle=selected?'#917544':'#565b63';ctx.fillRect(x-keyWidth/2,top,keyWidth,16);ctx.strokeStyle=all?'#d5b875':'#9299a3';if(keyWidth>=3)ctx.strokeRect(x-keyWidth/2+.5,top+.5,keyWidth-1,15);c.hits.push({kind:'track',f,items,x,y,w:keyWidth,h:16});}
-  const pixelStep=c.steps.f/(c.view.f1-c.view.f0)*W,labelStep=c.steps.f*Math.max(1,Math.ceil(58/pixelStep));ctx.font='14px ui-monospace,Consolas,monospace';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle='#b6b6b6';
-  for(let f=Math.ceil(c.view.f0/labelStep)*labelStep;f<=c.view.f1;f+=labelStep)ctx.fillText(String(Math.round(f)),c.xy(f,0)[0],y+.5);ctx.textBaseline='alphabetic';
+  const c=frameCurves,top=c.plot.bottom,y=top+8,xAxis=frameCurvesXAxis(c.channels),keyWidth=Math.max(8,W/(c.view.f1-c.view.f0));c.trackKeyWidth=keyWidth;ctx.fillStyle='#1b1b1b';ctx.fillRect(0,top,W,16);
+  if(!xAxis){
+    const groups=new Map();for(const ch of c.channels)if(!ch.readOnly)for(const f of frameSortedFrames(ch.t,ch.axis)){let g=groups.get(f);if(!g)groups.set(f,g=[]);g.push({id:ch.id,f});}
+    for(const [f,items] of groups){const x=c.xy(f,0)[0];if(x< -keyWidth/2||x>W+keyWidth/2)continue;const selected=items.some(s=>frameCurveSelected(s.id,s.f)),all=items.every(s=>frameCurveSelected(s.id,s.f));ctx.fillStyle=selected?'#917544':'#565b63';ctx.fillRect(x-keyWidth/2,top,keyWidth,16);ctx.strokeStyle=all?'#d5b875':'#9299a3';if(keyWidth>=3)ctx.strokeRect(x-keyWidth/2+.5,top+.5,keyWidth-1,15);c.hits.push({kind:'track',f,items,x,y,w:keyWidth,h:16});}
+  }
+  const pixelStep=c.steps.f/(c.view.f1-c.view.f0)*W,labelStep=c.steps.f*Math.max(1,Math.ceil((xAxis?68:58)/Math.max(1e-6,pixelStep)));ctx.font=xAxis?'12px ui-monospace,Consolas,monospace':'14px ui-monospace,Consolas,monospace';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle='#b6b6b6';
+  if(labelStep>0)for(let n=Math.ceil(c.view.f0/labelStep),k=0;n*labelStep<=c.view.f1&&k++<80;n++){const f=n*labelStep;ctx.fillText(xAxis?frameCurvesFormatVal(f):String(Math.round(f)),c.xy(f,0)[0],y+.5);}
+  if(xAxis){
+    const tag=(xAxis.label||'')+(xAxis.unit?(xAxis.label?' ':'')+'('+xAxis.unit+')':'');
+    if(tag){ctx.font='11px Arial,sans-serif';const tw=ctx.measureText(tag).width+10;ctx.fillStyle='#1b1b1b';ctx.fillRect(W-tw,top,tw,16);ctx.fillStyle='#8fb7d4';ctx.textAlign='right';ctx.fillText(tag,W-5,y+.5);}
+    const cx=c.channels.find(ch=>Number.isFinite(ch.cursorX))?.cursorX;
+    if(Number.isFinite(cx)){const x=c.xy(cx,0)[0];ctx.fillStyle='#8cc8ef';ctx.fillRect(Math.round(x),top,1,16);}
+    ctx.textBaseline='alphabetic';return;
+  }
+  ctx.textBaseline='alphabetic';
   for(const f of [0,timelineTotal]){const x=c.xy(f,0)[0];ctx.strokeStyle='#718398';ctx.beginPath();ctx.moveTo(Math.round(x)+.5,top);ctx.lineTo(Math.round(x)+.5,H);ctx.stroke();}
   const x=c.xy(timelineFrame,0)[0];ctx.fillStyle='#d6d6d6';ctx.fillRect(Math.round(x),top,1,16);ctx.beginPath();ctx.moveTo(x-4,top);ctx.lineTo(x+4,top);ctx.lineTo(x,top+4);ctx.closePath();ctx.fill();c.hits.push({kind:'playhead',x,y,w:6,h:16});
 }
@@ -13605,10 +13625,11 @@ function frameCurvesSyncModesUI(){
   if(c.morphPose||n<2){if(c.mode!=='time')c.mode='time';el.style.display='none';return;}
   if(c.mode==='3d'&&n<3)c.mode='2d';
   const axes=c.mode!=='time'?frameCurvesNormalizeDepAxes(c.channels,c.mode):null;
-  const sig=[c.mode,n,axes?.join(',')||'',...(axes||[]).map(i=>frameCurvesChannelLabel(c.channels[i]))].join('|');
+  const xAxis=frameCurvesXAxis(c.channels);
+  const sig=[c.mode,n,xAxis?.unit||'',axes?.join(',')||'',...(axes||[]).map(i=>frameCurvesChannelLabel(c.channels[i]))].join('|');
   el.style.display='flex';if(el.dataset.sig===sig)return;el.dataset.sig=sig;el.replaceChildren();
   const add=(text,active,title,onClick,dataset={})=>{const b=document.createElement('button');b.type='button';b.textContent=text;if(active)b.className='on';b.title=title;b.setAttribute('aria-pressed',String(!!active));for(const [k,v]of Object.entries(dataset))b.dataset[k]=v;b.onclick=e=>{e.stopPropagation();onClick();};el.append(b);};
-  add('Time',c.mode==='time','Plot channels against Frame',()=>{c.mode='time';c.depHover=null;frameDrawCurves();},{curvesMode:'time'});
+  add(xAxis?(xAxis.unit||xAxis.label||'X'):'Time',c.mode==='time',xAxis?('Plot channels against '+(xAxis.label||xAxis.unit||'X')):'Plot channels against Frame',()=>{c.mode='time';c.depHover=null;frameDrawCurves();},{curvesMode:'time'});
   add('2D',c.mode==='2d','Plot Y(X) dependency curve',()=>{c.mode='2d';c.depView=null;c.depHover=null;frameDrawCurves();},{curvesMode:'2d'});
   if(n>=3)add('3D',c.mode==='3d','Plot Z(X, Y) 3D dependency surface',()=>{c.mode='3d';c.depHover=null;frameDrawCurves();},{curvesMode:'3d'});
   if(axes){
@@ -13725,7 +13746,7 @@ function frameCurvesPaintDependency(ctx,W,H){
     c.canvas.setAttribute('aria-label','Dependency 3D surface · '+data.labels[2]+' over '+data.labels[0]+', '+data.labels[1]);
   }
   if(c.depHover){
-    const h=c.depHover,txt='f'+h.frame+' · '+data.labels.map((l,i)=>l+': '+frameCurvesFormatVal(h.v[i])).join(' · ');
+    const h=c.depHover,xAxis=frameCurvesXAxis(c.channels),xText=xAxis?frameCurvesFormatVal(h.frame)+(xAxis.unit?' '+xAxis.unit:''):'f'+h.frame,txt=xText+' · '+data.labels.map((l,i)=>l+': '+frameCurvesFormatVal(h.v[i])).join(' · ');
     ctx.font='11px ui-monospace,Consolas,monospace';const tw=ctx.measureText(txt).width+10;
     const tx=Math.max(6,Math.min(W-tw-6,h.x+10)),ty=Math.max(22,h.y-10);
     ctx.fillStyle='rgba(20,22,26,0.9)';ctx.fillRect(tx,ty-13,tw,17);ctx.strokeStyle='#5a6b7d';ctx.strokeRect(tx+.5,ty-12.5,tw-1,16);
@@ -13765,7 +13786,7 @@ function frameCurvesDepPointerDown(e){
   const up=ev=>{
     if(ev.pointerId!==e.pointerId)return;cleanup();
     if(mode==='zoom'&&!moved){frameCurvesContext(e);c.suppressContext=true;return;}
-    if(!moved&&e.button===0){frameCurvesDepMove(ev);if(c.depHover)setTimelineFrame(c.depHover.frame);}
+    if(!moved&&e.button===0){frameCurvesDepMove(ev);if(c.depHover&&!frameCurvesXAxis(c.channels))setTimelineFrame(c.depHover.frame);}
   };
   c.canvas.addEventListener('pointermove',move);c.canvas.addEventListener('pointerup',up);c.canvas.addEventListener('pointercancel',up);
 }
@@ -13780,8 +13801,23 @@ function framePaintCurves(){
   const handleDraw=[];for(const ch of c.channels){const frames=frameSortedFrames(ch.t,ch.axis);if(!frames.length)continue;ctx.strokeStyle=ch.color;ctx.lineWidth=1;ctx.beginPath();const first=frames[0],last=frames.at(-1);ctx.moveTo(...c.xy(first,frameKeyNumbers(ch.t,ch.t.keys.get(first))[ch.axis],ch));
     if(ch.readOnly){
       const xy=f=>c.xy(f,ch.t.keys.get(f).v[ch.axis],ch);
-      for(let i=1;i<frames.length;i++){const [x,y]=xy(frames[i]);if(frames[i]===frames[i-1]+1)ctx.lineTo(x,y);else ctx.moveTo(x,y);}
-      ctx.stroke();ctx.fillStyle=ch.color;for(const f of frames){const [x,y]=xy(f);ctx.fillRect(x-2,y-2,4,4);}continue;
+      let pen=false;
+      for(let i=0;i<frames.length;i++){
+        const rec=ch.t.keys.get(frames[i]),val=rec.v[ch.axis];
+        if(!Number.isFinite(val)){pen=false;continue;}
+        const [x,y]=xy(frames[i]);
+        const cont=pen&&(ch.continuous?!rec.gap:frames[i]===frames[i-1]+1);
+        if(cont)ctx.lineTo(x,y);else ctx.moveTo(x,y);
+        pen=true;
+      }
+      ctx.stroke();ctx.fillStyle=ch.color;
+      for(const f of frames){
+        const val=ch.t.keys.get(f).v[ch.axis];if(!Number.isFinite(val))continue;
+        const [x,y]=xy(f),hov=c.hover?.kind==='sample'&&c.hover.ch?.id===ch.id&&c.hover.f===f,sz=hov?8:4;
+        ctx.fillRect(x-sz/2,y-sz/2,sz,sz);
+        if(x>=-EDIT_HIT_PX&&x<=W+EDIT_HIT_PX)c.hits.push({kind:'sample',ch,f,v:val,x,y});
+      }
+      continue;
     }
     for(let i=0;i+1<frames.length;i++){const a=frameSegmentControl(ch.t,frames,i,ch.axis);if(ch.t.kind==='discrete'){ctx.lineTo(...c.xy(a[6],a[1],ch));ctx.lineTo(...c.xy(a[6],a[7],ch));continue;}ctx.bezierCurveTo(...c.xy(a[2],a[3],ch),...c.xy(a[4],a[5],ch),...c.xy(a[6],a[7],ch));}ctx.stroke();
     for(const f of frames){const value=frameKeyNumbers(ch.t,ch.t.keys.get(f))[ch.axis],[x,y]=c.xy(f,value,ch),selected=frameCurveSelected(ch.id,f),handleSelected=c.selection.some(s=>s.id===ch.id&&s.f===f&&s.side);if(x< -EDIT_HIT_PX||x>W+EDIT_HIT_PX)continue;
@@ -13799,7 +13835,22 @@ function framePaintCurves(){
   }else canvas.setAttribute('aria-label','Animation curves');
   if(c.selection.length&&c.editing&&(frameCurves.selection.length>0))frameCurvesPaintGizmo(ctx);
   if(c.marquee){const m=c.marquee;ctx.strokeStyle='#6394ff';ctx.strokeRect(m.x+.5,m.y+.5,m.w,m.h);}
-  const current=c.xy(timelineFrame,0)[0];ctx.strokeStyle='#a9a9a9';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(current,0);ctx.lineTo(current,p.bottom);ctx.stroke();ctx.restore();frameCurvesPaintTrack(ctx,W,H);frameCurvesSyncAttributeValues();frameCurvesRefreshPSRButtons();
+  if(c.hover?.kind==='sample'){
+    const h=c.hover,xAxis=h.ch.xAxis,xTxt=xAxis?frameCurvesFormatVal(h.f)+(xAxis.unit?' '+xAxis.unit:''):'f'+h.f;
+    const txt=xTxt+' · '+h.ch.path+': '+frameCurvesFormatVal(h.v)+(h.ch.unit?' '+h.ch.unit:'');
+    ctx.font='11px ui-monospace,Consolas,monospace';const tw=ctx.measureText(txt).width+10;
+    const tx=Math.max(6,Math.min(W-tw-6,h.x+10)),ty=Math.max(22,Math.min(p.bottom-6,h.y-10));
+    ctx.fillStyle='rgba(20,22,26,0.9)';ctx.fillRect(tx,ty-13,tw,17);ctx.strokeStyle='#5a6b7d';ctx.strokeRect(tx+.5,ty-12.5,tw-1,16);
+    ctx.fillStyle='#e8edf2';ctx.textAlign='left';ctx.fillText(txt,tx+5,ty-1);
+  }
+  const xAxis=frameCurvesXAxis(c.channels);
+  if(xAxis){
+    const cx=c.channels.find(ch=>Number.isFinite(ch.cursorX))?.cursorX;
+    if(Number.isFinite(cx)){const x=c.xy(cx,0)[0];ctx.strokeStyle='rgba(140,200,239,0.75)';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,p.bottom);ctx.stroke();}
+  }else{
+    const current=c.xy(timelineFrame,0)[0];ctx.strokeStyle='#a9a9a9';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(current,0);ctx.lineTo(current,p.bottom);ctx.stroke();
+  }
+  ctx.restore();frameCurvesPaintTrack(ctx,W,H);frameCurvesSyncAttributeValues();frameCurvesRefreshPSRButtons();
 }
 function frameCurvesPoint(s){const ch=frameCurves.channels?.find(q=>q.id===s.id),t=ch&&frameGetTrack(ch.h,ch.path),k=t?.keys.get(s.f);if(!ch||!frameHasAxis(t,k,ch.axis))return null;const v=frameKeyNumbers(t,k)[ch.axis],h=s.side?frameAxisHandle(t,s.f,ch.axis,s.side):[0,0];return {ch,t,k,f:s.f+h[0],v:v+h[1],keyValue:v};}
 function frameCurvesPivot(){
@@ -13817,7 +13868,7 @@ function frameCurvesPaintGizmo(ctx){const c=frameCurves,pivot=c.drag?.displayPiv
 function framePointInTriangle(x,y,t){const cross=(a,b)=>((x-b[0])*(a[1]-b[1])-(a[0]-b[0])*(y-b[1])),a=cross(t[0],t[1]),b=cross(t[1],t[2]),c=cross(t[2],t[0]);return !((a<0||b<0||c<0)&&(a>0||b>0||c>0));}
 function frameCurvesHit(e){
   const c=frameCurves,r=c.canvas.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top,bottom=y>=c.plot?.bottom;let hit=null,distance=Infinity;
-  for(const q of c.hits||[]){if(bottom?!['track','playhead'].includes(q.kind):!['key','handle'].includes(q.kind))continue;
+  for(const q of c.hits||[]){if(bottom?!['track','playhead'].includes(q.kind):!['key','handle','sample'].includes(q.kind))continue;
     const d=bottom?Math.abs(x-q.x):Math.hypot(x-q.x,y-q.y);if(bottom?(Math.abs(x-q.x)>q.w/2||Math.abs(y-q.y)>8):d>EDIT_HIT_PX)continue;
     if(d<distance&&!(hit?.kind==='track'&&q.kind==='playhead')){hit=q;distance=d;}}
   if(!bottom&&distance>8)for(const q of [...(c.gizmoHits||[])].reverse()){const inside=q.triangles?q.triangles.some(t=>framePointInTriangle(x,y,t)):Math.hypot(x-q.x,y-q.y)<=q.r;if(inside){hit=q;break;}}
@@ -13915,7 +13966,8 @@ function frameCurvesPointerDown(e){
   if(e.button===0&&(e.ctrlKey||e.metaKey)&&!bottom&&!['key','handle','gizmo'].includes(hit?.kind)){
     const near=frameCurvesNearestCurve(x,y),active=c.channels.find(ch=>ch.id===c.activeId),ch=near?.distance<=EDIT_HIT_PX?near.ch:active||near?.ch;if(!ch)return;const f=c.inv(x,y)[0],onCurve=near?.ch.id===ch.id&&near.distance<=EDIT_HIT_PX;frameCurvesInsertAt(f,[ch],onCurve?null:c.inv(x,y,ch)[1]);return;
   }
-  const mode=e.button===2?'zoom':e.button===1||e.altKey&&!bottom?'pan':e.altKey?'marquee':bottom?(hit?.kind==='track'?'track':'scrub'):hit?.kind==='gizmo'?'gizmo':hit?.kind==='handle'?'handle':hit?.kind==='key'?'keys':'marquee';
+  const xAxis=frameCurvesXAxis(c.channels);
+  const mode=e.button===2?'zoom':e.button===1||e.altKey&&!bottom?'pan':e.altKey?'marquee':bottom?(hit?.kind==='track'?'track':xAxis?'pan':'scrub'):hit?.kind==='gizmo'?'gizmo':hit?.kind==='handle'?'handle':hit?.kind==='key'?'keys':'marquee';
   if(mode==='keys'||mode==='handle'){const item={id:hit.ch.id,f:hit.f,...(mode==='handle'?{side:hit.side}:{})},selected=c.selection.some(s=>s.id===item.id&&s.f===item.f&&s.side===item.side);
     if(e.shiftKey&&mode==='keys'){frameCurvesSelect([item],true);}else if(!selected)frameCurvesSelect([item]);else{frameCurvesBeginSelection();if(!e.shiftKey&&!e.ctrlKey&&!e.metaKey)collapseOnClick=[item];}c.activeId=hit.ch.id;
   }else if(mode==='track'){if(e.shiftKey){const all=hit.items.every(q=>c.selection.some(s=>s.id===q.id&&s.f===q.f&&!s.side));if(all)c.selection=c.selection.filter(s=>!hit.items.some(q=>q.id===s.id&&q.f===s.f&&!s.side));else for(const q of hit.items)if(!c.selection.some(s=>s.id===q.id&&s.f===q.f&&!s.side))c.selection.push({...q});c.pivot=null;frameCurvesBeginSelection();}else if(!hit.items.some(q=>c.selection.some(s=>s.id===q.id&&s.f===q.f&&!s.side)))frameCurvesSelect(hit.items);else{frameCurvesBeginSelection();if(!e.shiftKey&&!e.ctrlKey&&!e.metaKey)collapseOnClick=hit.items;}}
@@ -13971,9 +14023,9 @@ function frameCurvesPointerDown(e){
   const cancel=()=>{cleanup();if(state)frameRestoreAnimationState(state.snapshot);c.selection=selection;c.view=startView;c.ranges=rangeBefore;if(state)c.pivot=state.customPivot;frameDrawCurves();};c.cancelDrag=cancel;c.canvas.addEventListener('pointermove',move);c.canvas.addEventListener('pointerup',up);c.canvas.addEventListener('pointercancel',cancel);window.addEventListener('blur',cancel);frameDrawCurves();
 }
 function frameCurvesClampView(anchor=null){
-  const c=frameCurves,v=c.view,W=c.canvas?.clientWidth||c.plot?.right||1;
+  const c=frameCurves,v=c.view,W=c.canvas?.clientWidth||c.plot?.right||1,minX=frameCurvesXAxis(c.channels)?1e-6:W/32;
   for(const r of c.ranges.values()){const center=(r.v0+r.v1)/2,span=Math.max(1e-9,Math.min(1e12,r.v1-r.v0));r.v0=center-span/2;r.v1=center+span/2;}
-  for(const [a,b,min] of [['f0','f1',W/32],['v0','v1',1e-7]]){const old=v[b]-v[a],center=(v[a]+v[b])/2,span=Math.max(min,Math.min(1e12,old));if(anchor&&old>0){const n=a==='f0'?anchor[0]:anchor[1],t=(n-v[a])/old;v[a]=n-span*t;v[b]=v[a]+span;}else{v[a]=center-span/2;v[b]=center+span/2;}}
+  for(const [a,b,min] of [['f0','f1',minX],['v0','v1',1e-7]]){const old=v[b]-v[a],center=(v[a]+v[b])/2,span=Math.max(min,Math.min(1e12,old));if(anchor&&old>0){const n=a==='f0'?anchor[0]:anchor[1],t=(n-v[a])/old;v[a]=n-span*t;v[b]=v[a]+span;}else{v[a]=center-span/2;v[b]=center+span/2;}}
 }
 function frameCurvesWheel(e){
   const c=frameCurves;
@@ -14010,7 +14062,7 @@ function frameCurvesContext(e){
     frameShowAnimationMenu(e.clientX,e.clientY,[]);const menu=frameAnimationMenu,menuWindow=menu.ownerDocument.defaultView;menu.replaceChildren();
     const add=(text,fn)=>{const row=document.createElement('div');row.className='obm-item';row.textContent=text;row.onclick=()=>{menu.hidden=true;fn();};menu.appendChild(row);};
     add('Fit',()=>{c.depView=null;c.depOrbit={yaw:-.68,pitch:.48,zoom:1,panX:0,panY:0};frameDrawCurves();});
-    add('Time',()=>{c.mode='time';c.depHover=null;frameDrawCurves();});
+    add(frameCurvesXAxis(c.channels)?.label||frameCurvesXAxis(c.channels)?.unit||'Time',()=>{c.mode='time';c.depHover=null;frameDrawCurves();});
     menu.hidden=false;menu.style.display='flex';menu.style.left=Math.max(0,Math.min(e.clientX,menuWindow.innerWidth-menu.offsetWidth))+'px';menu.style.top=Math.max(0,Math.min(e.clientY,menuWindow.innerHeight-menu.offsetHeight))+'px';return;
   }
   const {hit}=frameCurvesHit(e);
@@ -36534,7 +36586,7 @@ function FramePolygonKernel(d){
       register('plugins.describe','Load and discover one plugin operation registry and argument schemas.',required(obj({plugin:str}),'plugin'),true,async a=>({plugin:a.plugin,operations:await FramePlugins.operations(a.plugin)}));
       register('plugins.command','Run a registered plugin operation after schema validation. Slice starts a background job; status observes completion.',required(obj({id:str,operation:str,args:{type:'object',properties:{},additionalProperties:true}}),'id','operation'),false,async(a,interruption)=>{const n=resolve(a.id);await FramePlugins.ensureType(n.type);const operation=FramePlugins.owner(n)?.operations?.get(a.operation);if(!operation)fail('UNKNOWN_TOOL','Unknown plugin operation: '+a.operation);validate(operation.inputSchema,a.args||{});return operation.run(n.nativeHash,a.args||{},interruption);});
       register('plugins.create','Load one installed plugin and add its object using native Undo.',required(obj({plugin:str,type:str}),'plugin'),false,async a=>{const n=await FramePlugins.create(a.plugin,a.type);await settle();return describe(n);});
-      register('curves.inspect','Inspect open Curves channels, dependency plot mode (time, 2d or 3d surface), axis assignment and computed surface triangulation.',obj({}),true,()=>{const c=frameCurves,channels=(c.open?frameCurvesChannels():[]).map((ch,index)=>({index,id:ch.id,label:frameCurvesChannelLabel(ch),path:ch.path,axis:ch.axis,readOnly:!!ch.readOnly,unit:ch.unit||null}));const dep=c.open&&c.mode!=='time'?frameCurvesDependencyData(c.open?frameCurvesChannels():[],c.mode):null;return {open:!!c.open,mode:c.mode||'time',channels,axes:dep?.axes||null,labels:dep?.labels||null,samples:dep?.points.length??0,triangles:dep?.triangles.length??0,bounds:dep?.bounds||null};});
+      register('curves.inspect','Inspect open Curves channels, dependency plot mode (time, 2d or 3d surface), axis assignment and computed surface triangulation.',obj({}),true,()=>{const c=frameCurves,raw=c.open?frameCurvesChannels():[],channels=raw.map((ch,index)=>({index,id:ch.id,label:frameCurvesChannelLabel(ch),path:ch.path,axis:ch.axis,readOnly:!!ch.readOnly,unit:ch.unit||null}));const dep=c.open&&c.mode!=='time'?frameCurvesDependencyData(raw,c.mode):null;return {open:!!c.open,mode:c.mode||'time',xAxis:frameCurvesXAxis(raw)||null,channels,axes:dep?.axes||null,labels:dep?.labels||null,samples:dep?.points.length??0,triangles:dep?.triangles.length??0,bounds:dep?.bounds||null};});
       register('curves.view','Open or close Curves and switch between Time, 2D Y(X) curve and 3D Z(X,Y) surface dependency modes.',obj({open:bool,mode:choice('time','2d','3d'),axes:array(integer,3),fit:bool}),false,a=>{const c=frameCurves;if(a.open===false){frameShowCurves(false);return {open:false,mode:'time'};}if(a.open===true&&!c.open)frameShowCurves(true);const chs=c.open?frameCurvesChannels():[];if(a.mode==='2d'&&chs.length<2)fail('INVALID_ARGUMENT','2D dependency view requires at least 2 open Curves channels');if(a.mode==='3d'&&chs.length<3)fail('INVALID_ARGUMENT','3D surface dependency view requires at least 3 open Curves channels');if(a.axes){if(a.axes.some(i=>i<0||i>=chs.length)||new Set(a.axes).size!==a.axes.length)fail('INVALID_ARGUMENT','Choose distinct valid channel indices for axes');c.depAxes=a.axes.slice();}if(a.mode){c.mode=a.mode;c.depView=null;c.depHover=null;}if(a.fit){c.depView=null;c.depOrbit={yaw:-.68,pitch:.48,zoom:1,panX:0,panY:0};if(c.mode==='time')frameCurvesFit();}if(c.open){framePaintCurves();}const dep=c.open&&c.mode!=='time'?frameCurvesDependencyData(frameCurvesChannels(),c.mode):null;return {open:!!c.open,mode:c.mode,axes:dep?.axes||null,samples:dep?.points.length??0,triangles:dep?.triangles.length??0};});
       const resolve=ref=>frameNodeByReference(ref)||fail('NOT_FOUND','Object not found: '+ref),refs=ids=>ids.map(resolve),copy=v=>structuredClone(v),meshOf=n=>scene.meshes.find(m=>m.hashId===n.nativeHash);
       async function settle(allowGesture=false){await api.ready;await historySerial;await FramePlugins.loadUsed();await objectActionQueue;await clipboardSerial;await FrameMorph.flush();if(canvas.dataset.ready==='error'||!scene)fail('NOT_READY',canvas.dataset.operationError||'WebGPU is unavailable');await loadLibraryObjects();let pending;do{pending=selectionPending;await pending;await selectionQueue;}while(pending!==selectionPending);await gizmoSession?.completion;await editSerial;await appearanceQueue;if(allowGesture){if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF);gizmoRAF=0;if(gizmoSession&&!gizmoSession.ending)applyGizmoEvent(gizmoSession,gizmoSession.event);}await editSerial;flushTransform();}await FrameMorph.flush();if(api.transforming||heldPointers.size||boxDrag||drag){if(allowGesture)return;fail('BUSY','Finish the active editor gesture first');}let click;do{click=polygonClick;await click;}while(click!==polygonClick);await loopSerial;await FrameFileSources.flush();await FrameGeometry.flush();await FrameSpline.flush();await replicaQueue;await animationSerial;await FramePlugins.flush();for(const n of nodes)if(n.type==='mesh'&&n.tags.some(t=>t.kind==='morph'&&t.params.mode==='Solve'))await FrameMorph.apply(n);await selectionQueue;await editSerial;await appearanceQueue;await measureQueue;await flushCreasePolicies();const started=performance.now();while(wheelBusy||pendingWheel){if(performance.now()-started>30000)fail('BUSY','Navigation has not settled');await new Promise(requestAnimationFrame);}}
