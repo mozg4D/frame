@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 28 nov 21:55",
+  "version": "2026 29 nov 22:46",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -531,16 +531,28 @@
       "tests/surface-recognition.mjs",
       "tests/step-import.mjs",
       "tests/run.mjs"
+    ],
+    "rf": [
+      "index.html",
+      "frame-sw.js",
+      "plugins/index.json",
+      "plugins/rf/plugin.json",
+      "plugins/rf/plugin.js",
+      "plugins/rf/icon.svg",
+      "plugins/rf/AGENTS.md",
+      "plugins/rf/tests/authoring.mjs",
+      "plugins/rf/tests/native-helpers.mjs",
+      "plugins/rf/tests/index.mjs"
     ]
   },
   "files": {
     "frame-sw.js": {
       "bytes": 5186,
-      "sha256": "150c0b6605e54de4adeb715e1ab5bad6b19d05a07f8c70639de47b48607a85b6"
+      "sha256": "4c2986c52fccb82728580b904595b56cdb51d331f0963640542e085673b96f2b"
     },
     "index.html": {
-      "bytes": 4203981,
-      "sha256": "7864f7b42508d09fc3a3a9bc0dc5dea0b48fd0f9219910894abf8e90d1285fee"
+      "bytes": 4207780,
+      "sha256": "66f5cc7132033536268ce4d7b8641bf90abcef35ab8b63dab08bb17cb3425c7b"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -1095,8 +1107,8 @@
       "sha256": "8b196dcbf5b7b44716566f956ba6da61401c3f649b93271a9a19962acacbddab"
     },
     "plugins/rf/AGENTS.md": {
-      "bytes": 3105,
-      "sha256": "ff567e4f08e1b1f7a659b0328de8508b8c542e668119815af674de2f4f978b39"
+      "bytes": 4289,
+      "sha256": "960d1cd5f5efb56e4ff5681c2d28884f13eb282fcfb42b364372e348d55b3552"
     },
     "plugins/cut/AGENTS.md": {
       "bytes": 5150,
@@ -1521,6 +1533,30 @@
     "tests/hash-streaming-acceleration.mjs": {
       "bytes": 17732,
       "sha256": "f76e29235964edbcd7127fc0f7ea6e5fcf55fe6b9b302ae5cc66e9aa7c61098b"
+    },
+    "plugins/rf/plugin.json": {
+      "bytes": 4251,
+      "sha256": "38358fd97c22c768b132f58632d7527d2e0823cd4135521be4665587564a532d"
+    },
+    "plugins/rf/plugin.js": {
+      "bytes": 247417,
+      "sha256": "531ba0d9add879e68084ff608acce56dcce702dc13d9118ce15503be611ae7d8"
+    },
+    "plugins/rf/icon.svg": {
+      "bytes": 317,
+      "sha256": "99487fff4ba021911ab203bfa4b05bef08f045971d533f0fe0a25d0f14e0e5e3"
+    },
+    "plugins/rf/tests/authoring.mjs": {
+      "bytes": 13331,
+      "sha256": "f794f81dc9b7451fbfb62fcbb7f2c8cc72f3effe7111f3f732cf0763f7f6be36"
+    },
+    "plugins/rf/tests/native-helpers.mjs": {
+      "bytes": 8278,
+      "sha256": "39f88568826fd799a1c281b0a84d0eeb030624defcd9d153eed0b076d91b8c9a"
+    },
+    "plugins/rf/tests/index.mjs": {
+      "bytes": 19374,
+      "sha256": "eca2517a6ea7f8eee4ecf8f7533f96a3a6b4b30cd5b48e8671aa243d7a8620e4"
     }
   }
 }

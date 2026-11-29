@@ -1,29 +1,202 @@
 {
   "id": "rf",
   "name": "RF",
-  "description": "Unfinished RF authoring. No electromagnetic solver or numerical results are available.",
+  "description": "GPU 3D Yee FDTD electromagnetics: CPML open boundaries, thin-sheet & SIBC conductors, multi-port S-parameters, 3D far-field radiation patterns, rotatable Section planes, frequency Curves and adjoint topology optimization.",
   "module": "plugin.js",
   "icon": "icon.svg",
   "color": "#7ab7cf",
   "objects": [
-    {"type":"rf","name":"RF","fields":{}},
-    {"type":"rf_section","name":"Section","disable":false,"fields":{}},
-    {"type":"rf_terminal","name":"Terminal","textFields":["Bands"],"fields":{
-      "TX":true,"RX":false,"Bands":"2.400–2.500","Power":1,"Phase":0,
-      "Matching":true,"Load resistance":50,"Load reactance":0,"Reference impedance":50
-    },"fieldOptions":{
-      "Power":{"unit":"W","minimum":0,"access":"read-write"},
-      "Phase":{"unit":"deg","access":"read-write"},
-      "Load resistance":{"unit":"ohm","minimum":0.000001,"access":"read-write"},
-      "Load reactance":{"unit":"ohm","access":"read-write"},
-      "Reference impedance":{"unit":"ohm","minimum":0.000001,"access":"read-write"}
-    }}
+    {
+      "type": "rf",
+      "name": "RF",
+      "breakAfter": [
+        "Voxel size"
+      ],
+      "fields": {
+        "Auto size": false,
+        "Voxel size": 2
+      },
+      "fieldOptions": {
+        "Auto size": {
+          "access": "read-write"
+        },
+        "Voxel size": {
+          "unit": "mm",
+          "minimum": 0.000001,
+          "access": "read-write"
+        }
+      }
+    },
+    {
+      "type": "rf_terminal",
+      "name": "Terminal",
+      "textFields": [
+        "Bands"
+      ],
+      "fields": {
+        "RF": "",
+        "TX": true,
+        "RX": false,
+        "Bands": "2.400–2.500",
+        "Power": 1,
+        "Phase": 0,
+        "Matching": true,
+        "Load resistance": 50,
+        "Load reactance": 0,
+        "Reference impedance": 50
+      },
+      "fieldOptions": {
+        "Power": {
+          "unit": "W",
+          "minimum": 0,
+          "access": "read-write"
+        },
+        "Phase": {
+          "unit": "deg",
+          "access": "read-write"
+        },
+        "Load resistance": {
+          "unit": "ohm",
+          "minimum": 0.000001,
+          "access": "read-write"
+        },
+        "Load reactance": {
+          "unit": "ohm",
+          "access": "read-write"
+        },
+        "Reference impedance": {
+          "unit": "ohm",
+          "minimum": 0.000001,
+          "access": "read-write"
+        }
+      }
+    },
+    {
+      "type": "rf_section",
+      "name": "Section",
+      "disable": false,
+      "fields": {
+        "RF": "",
+        "Field": [
+          "Auto",
+          "|E|",
+          "|H|",
+          "|S|",
+          "Re(E)"
+        ]
+      },
+      "fieldOptions": {
+        "Field": {
+          "access": "read-write"
+        }
+      }
+    }
   ],
-  "tags":[
-    {"kind":"rf_metal","name":"Metal","text":"M","fields":{"Material":["PEC","Copper","Aluminium"]}},
-    {"kind":"rf_dielectric","name":"Dielectric","text":"D","fields":{"Material":["FR-4","PTFE","Glass"]}},
-    {"kind":"rf_target","name":"Target","text":"T","fields":{"Polarization":["Any","Linear","RHCP","LHCP"],"Linear angle":0,"Coverage":["Uniform","Total"]}},
-    {"kind":"rf_avoid","name":"Avoid","text":"A"},
-    {"kind":"rf_optimize_space","name":"Optimize Space","text":"O"}
+  "tags": [
+    {
+      "kind": "rf_material",
+      "name": "Material",
+      "text": "M",
+      "inherit": "nearest",
+      "fields": {
+        "Material": [
+          "Copper",
+          "PEC",
+          "Aluminium",
+          "Silver",
+          "Gold",
+          "Steel",
+          "Lossy Carbon",
+          "FR-4",
+          "Rogers RO4350B",
+          "PTFE",
+          "Glass",
+          "ABS",
+          "PLA",
+          "Alumina",
+          "Silicon",
+          "Tissue (Human)",
+          "Custom"
+        ],
+        "Permittivity": 4.4,
+        "Loss tangent": 0.02,
+        "Conductivity": 0
+      },
+      "fieldOptions": {
+        "Permittivity": {
+          "minimum": 1,
+          "visibleWhen": {
+            "field": "Material",
+            "equals": "Custom"
+          }
+        },
+        "Loss tangent": {
+          "minimum": 0,
+          "visibleWhen": {
+            "field": "Material",
+            "equals": "Custom"
+          }
+        },
+        "Conductivity": {
+          "unit": "S/m",
+          "minimum": 0,
+          "visibleWhen": {
+            "field": "Material",
+            "equals": "Custom"
+          }
+        }
+      }
+    },
+    {
+      "kind": "rf_target",
+      "name": "Target",
+      "text": "T",
+      "inherit": "nearest",
+      "fields": {
+        "Polarization": [
+          "Any",
+          "Linear",
+          "RHCP",
+          "LHCP"
+        ],
+        "Linear angle": 0,
+        "Coverage": [
+          "Uniform",
+          "Total"
+        ]
+      },
+      "fieldOptions": {
+        "Linear angle": {
+          "unit": "deg",
+          "visibleWhen": {
+            "field": "Polarization",
+            "equals": "Linear"
+          }
+        }
+      }
+    },
+    {
+      "kind": "rf_avoid",
+      "name": "Avoid",
+      "text": "A",
+      "inherit": "nearest"
+    },
+    {
+      "kind": "rf_optimize_space",
+      "name": "Optimize Space",
+      "text": "O",
+      "inherit": "nearest",
+      "fields": {
+        "Material": [
+          "Copper",
+          "PEC",
+          "Aluminium",
+          "FR-4",
+          "Rogers RO4350B",
+          "PTFE",
+          "Alumina"
+        ]
+      }
+    }
   ]
 }
