@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "model:cpu": "node tools/ai-modeller/cli.mjs",
+    "test:model:cpu": "node --test tools/ai-modeller/test_*.mjs && python3 -m unittest discover -s tools/ai-modeller -p 'test_*.py'",
     "test:recent-camera-lines": "node tests/recent-files.mjs && node tests/recent-camera-lines-browser.mjs",
     "test:panel-layout": "node tests/panel-layout-browser.mjs",
     "test:collaboration:cpu": "node tests/ai-collaboration.mjs",
