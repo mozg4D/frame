@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 01 dec 15:57">
+<meta name="frame-version" content="2026 01 dec 17:12">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -605,7 +605,7 @@ const t=(()=>{
     for(let k=0;k<3;k++)if(c[1][k]!==c[2][k])return c[1][k]<c[2][k];
     return true;
   }
-  function buildEdgeRMF(rawCurve,N=48){
+  function buildEdgeRMF(rawCurve,N=96){
     const flipped=!isCanonicalOrder(rawCurve),c=flipped?reverseEdge(rawCurve):rawCurve;
     const pts=new Array(N+1),T=new Array(N+1),R=new Array(N+1),cum=new Float64Array(N+1);
     for(let i=0;i<=N;i++){
@@ -638,8 +638,19 @@ const t=(()=>{
     const L=len(cVec);if(L<1e-15)return 0;
     return (2*L)/(1+clamp(dot(dUnit,mul(cVec,1/L)),0,1));
   }
-  function buildCrossDir(curve,d0Dir,d1Dir,fallbackInward,allowWorld){
-    const rmf=buildEdgeRMF(curve,48),f0=rmf.query(0),f1=rmf.query(1);
+  function interpCotAngle(g0,g1,f){
+    const s0=Math.sin(g0),s1=Math.sin(g1);
+    if(s0<1e-6||s1<1e-6)return g0+f*(g1-g0);
+    return Math.atan2(s0*s1,(1-f)*Math.cos(g0)*s1+f*Math.cos(g1)*s0);
+  }
+  function hermiteEval(A,B,da,db,s,out){
+    const s2=s*s,s3=s2*s,h00=2*s3-3*s2+1,h10=s3-2*s2+s,h01=-2*s3+3*s2,h11=s3-s2;
+    out[0]=h00*A[0]+h10*da[0]+h01*B[0]+h11*db[0];
+    out[1]=h00*A[1]+h10*da[1]+h01*B[1]+h11*db[1];
+    out[2]=h00*A[2]+h10*da[2]+h01*B[2]+h11*db[2];
+  }
+  function buildCrossDir(curve,d0Dir,d1Dir,fallbackInward,allowWorld,rmfN=96){
+    const rmf=buildEdgeRMF(curve,rmfN),f0=rmf.query(0),f1=rmf.query(1);
     const g0=Math.acos(clamp(dot(d0Dir,f0.t),-1,1)),g1=Math.acos(clamp(dot(d1Dir,f1.t),-1,1));
     const n0pRaw=perp(d0Dir,f0.t),n1pRaw=perp(d1Dir,f1.t),l0=len(n0pRaw),l1=len(n1pRaw);
     let phi0=0,dPhi=0;
@@ -674,7 +685,7 @@ const t=(()=>{
     }
     return {
       evalDir(t){
-        const q=rmf.query(t),f=q.f,phi=phi0+f*dPhi,g=g0+f*(g1-g0);
+        const q=rmf.query(t),f=q.f,phi=phi0+f*dPhi,g=interpCotAngle(g0,g1,f);
         const rB=add(mul(q.r,Math.cos(phi)),mul(q.s,Math.sin(phi)));
         const dB=add(mul(q.t,Math.cos(g)),mul(rB,Math.sin(g)));
         if(wWorld<=1e-12)return {d:dB,R:rB,T:q.t,f};
@@ -724,6 +735,7 @@ const t=(()=>{
         const dt=s[hi].t-s[lo].t;return s[lo].bezierT+(s[hi].bezierT-s[lo].bezierT)*(dt?(u-s[lo].t)/dt:0);
       }
       const center=mul(edges.reduce((acc,e)=>add(acc,e[0]),[0,0,0]),1/n);
+      const rmfN=options.interactive?48:96;
       const sides=[];
       if(!quadTranslation&&!quadRuled){
         for(let k=0;k<n;k++){
@@ -733,7 +745,7 @@ const t=(()=>{
           const d0HasLen=len(d0Vec)>1e-12*pCh,d1HasLen=len(d1Vec)>1e-12*nCh;
           const d0Dir=d0HasLen?unit(d0Vec):unit(mul(tangentVector(prev,1),-1));
           const d1Dir=d1HasLen?unit(d1Vec):unit(tangentVector(next,0));
-          const crossField=buildCrossDir(edges[k],d0Dir,d1Dir,sub(center,bez(edges[k],0.5)),n>2);
+          const crossField=buildCrossDir(edges[k],d0Dir,d1Dir,sub(center,bez(edges[k],0.5)),n>2,rmfN);
           sides.push({d0Vec,d1Vec,d0HasLen,d1HasLen,d0Dir,d1Dir,crossField,len:crossField.rmf.totalLen});
         }
       }
@@ -756,8 +768,7 @@ const t=(()=>{
         }
         return sides[k].crossField.evalDir(nativeT).R;
       }
-      const TN=options.interactive?32:64;
-      let evaluateInto,encTables=null,encStride=12,encLimit=1;
+      let evaluateInto,encSamplers=null;
       if(quadTranslation){
         const origin=edges[0][3];
         evaluateInto=(u,v,out)=>{const a=bez(edges[0],u),b=bez(edges[1],v);out[0]=a[0]+b[0]-origin[0];out[1]=a[1]+b[1]-origin[1];out[2]=a[2]+b[2]-origin[2];return out;};
@@ -775,37 +786,25 @@ const t=(()=>{
           const id0=idealArcSpeed(sub(opp[3],edges[k][0]),S.d0Dir),id1=idealArcSpeed(sub(opp[0],edges[k][3]),S.d1Dir);
           return [S.d0HasLen&&id0>1e-12?len(S.d0Vec)/id0:1,S.d1HasLen&&id1>1e-12?len(S.d1Vec)/id1:1];
         });
-        function buildQuadTab(sideA,sideB,flipAxis){
-          const tbl=new Float64Array(12*(TN+1));
-          for(let i=0;i<=TN;i++){
-            const s=flipAxis?1-i/TN:i/TN,pA=bez(edges[sideA],s),pB=bez(edges[sideB],1-s),cVec=sub(pB,pA);
-            const fA=sides[sideA].crossField.evalDir(s),fB=sides[sideB].crossField.evalDir(1-s);
-            const mA=(taus[sideA][0]+fA.f*(taus[sideA][1]-taus[sideA][0]))*idealArcSpeed(cVec,fA.d);
-            const mB=(taus[sideB][0]+fB.f*(taus[sideB][1]-taus[sideB][0]))*idealArcSpeed(mul(cVec,-1),fB.d);
-            const at=12*i;
-            for(let k=0;k<3;k++){
-              const a=pA[k],b=pB[k],da=fA.d[k]*mA,db=-fB.d[k]*mB;
-              tbl[at+4*k]=a;tbl[at+4*k+1]=da;tbl[at+4*k+2]=-3*a+3*b-2*da-db;tbl[at+4*k+3]=2*a-2*b+da+db;
-            }
-          }
-          return tbl;
+        function quadRibbonData(sideA,sideB,flipAxis,p){
+          const s=flipAxis?1-c01(p):c01(p),pA=bez(edges[sideA],s),pB=bez(edges[sideB],1-s),cVec=sub(pB,pA);
+          const fA=sides[sideA].crossField.evalDir(s),fB=sides[sideB].crossField.evalDir(1-s);
+          const mA=(taus[sideA][0]+fA.f*(taus[sideA][1]-taus[sideA][0]))*idealArcSpeed(cVec,fA.d);
+          const mB=(taus[sideB][0]+fB.f*(taus[sideB][1]-taus[sideB][0]))*idealArcSpeed(mul(cVec,-1),fB.d);
+          return [pA,pB,mul(fA.d,mA),mul(fB.d,-mB)];
         }
-        const tblV=buildQuadTab(0,2,false),tblU=buildQuadTab(3,1,true);
-        encTables=[tblV,tblU];encStride=12;encLimit=1;
-        function evalTab(tbl,p,s,out){
-          const x=c01(p)*TN,i=Math.min(TN-1,Math.floor(x)),a=x-i,l=12*i,u=l+12;
-          for(let k=0;k<3;k++){
-            const o=4*k,c0=tbl[l+o]+(tbl[u+o]-tbl[l+o])*a,c1=tbl[l+o+1]+(tbl[u+o+1]-tbl[l+o+1])*a,c2=tbl[l+o+2]+(tbl[u+o+2]-tbl[l+o+2])*a,c3=tbl[l+o+3]+(tbl[u+o+3]-tbl[l+o+3])*a;
-            out[k]=c0+s*(c1+s*(c2+s*c3));
-          }
+        function evalQuadRibbon(sideA,sideB,flipAxis,p,s,out){
+          const [pA,pB,da,db]=quadRibbonData(sideA,sideB,flipAxis,p);
+          hermiteEval(pA,pB,da,db,s,out);
         }
+        encSamplers=[{k:-1,fn:p=>quadRibbonData(0,2,false,p)},{k:-1,fn:p=>quadRibbonData(3,1,true,p)}];
         const rv=new Float64Array(3),ru=new Float64Array(3);
         evaluateInto=(u,v,out)=>{
           if(v<=1e-14){const p=bez(edges[0],c01(u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(u>=1-1e-14){const p=bez(edges[1],c01(v));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(v>=1-1e-14){const p=bez(edges[2],1-c01(u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(u<=1e-14){const p=bez(edges[3],1-c01(v));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          evalTab(tblV,u,v,rv);evalTab(tblU,v,u,ru);
+          evalQuadRibbon(0,2,false,u,v,rv);evalQuadRibbon(3,1,true,v,u,ru);
           const du=Lu*u*(1-u),dv=Lv*v*(1-v),wv=(du*du)/(du*du+dv*dv||1);
           out[0]=ru[0]+(rv[0]-ru[0])*wv;out[1]=ru[1]+(rv[1]-ru[1])*wv;out[2]=ru[2]+(rv[2]-ru[2])*wv;return out;
         };
@@ -814,7 +813,7 @@ const t=(()=>{
           const prev=edges[(vIdx+2)%3],next=edges[vIdx],c=dot(unit(mul(tangentVector(prev,1),-1)),unit(tangentVector(next,0)));
           return c>=-0.92?0:s5((-0.92-c)/0.075);
         });
-        const triTabs=sides.map((S,k)=>{
+        const triData=sides.map((S,k)=>{
           const oppV=edges[(k+2)%3][0],c0=sub(oppV,edges[k][0]),c1=sub(oppV,edges[k][3]);
           const id0=idealArcSpeed(c0,S.d0Dir),id1=idealArcSpeed(c1,S.d1Dir);
           const tau0=S.d0HasLen&&id0>1e-12?len(S.d0Vec)/id0:1,tau1=S.d1HasLen&&id1>1e-12?len(S.d1Vec)/id1:1;
@@ -824,29 +823,22 @@ const t=(()=>{
           const arr0Dir=a0Has?unit(arr0Vec):unit(mul(tangentVector(ePrev,0),-1)),arr1Dir=a1Has?unit(arr1Vec):unit(tangentVector(eNext,1));
           const aid0=idealArcSpeed(mul(c0,-1),mul(arr0Dir,-1)),aid1=idealArcSpeed(mul(c1,-1),mul(arr1Dir,-1));
           const atau0=a0Has&&aid0>1e-12?len(arr0Vec)/aid0:1,atau1=a1Has&&aid1>1e-12?len(arr1Vec)/aid1:1;
-          const oppMid=sub(oppV,bez(edges[k],0.5)),tbl=new Float64Array(13*(TN+1));
-          for(let i=0;i<=TN;i++){
-            const s=mapArcToBez(k,i/TN),A=bez(edges[k],s),cVec=sub(oppV,A),fd=S.crossField.evalDir(s),f=fd.f;
-            const mA=(tau0+f*(tau1-tau0))*idealArcSpeed(cVec,fd.d),arrDir=angular(arr0Dir,arr1Dir,f,oppMid);
-            const mB=(atau0+f*(atau1-atau0))*idealArcSpeed(mul(cVec,-1),mul(arrDir,-1)),at=13*i;
-            for(let m=0;m<3;m++){
-              const a=A[m],b=oppV[m],da=fd.d[m]*mA,db=arrDir[m]*mB;
-              tbl[at+4*m]=a;tbl[at+4*m+1]=da;tbl[at+4*m+2]=-3*a+3*b-2*da-db;tbl[at+4*m+3]=2*a-2*b+da+db;
-            }
-            tbl[at+12]=s*(1-s);
-          }
-          return tbl;
+          const oppMid=sub(oppV,bez(edges[k],0.5));
+          return {oppV,tau0,tau1,arr0Dir,arr1Dir,atau0,atau1,oppMid};
         });
-        encTables=triTabs;encStride=13;encLimit=1+1/16;
-        const r0=new Float64Array(3),r1=new Float64Array(3),r2=new Float64Array(3);
-        function evalTriTab(tbl,s,h,useWarp,out){
-          const x=c01(s)*TN,i=Math.min(TN-1,Math.floor(x)),a=x-i,l=13*i,u=l+13;
-          const wp=useWarp?tbl[l+12]+(tbl[u+12]-tbl[l+12])*a:0,hw=h+wp*h*(1-h);
-          for(let k=0;k<3;k++){
-            const o=4*k,c0=tbl[l+o]+(tbl[u+o]-tbl[l+o])*a,c1=tbl[l+o+1]+(tbl[u+o+1]-tbl[l+o+1])*a,c2=tbl[l+o+2]+(tbl[u+o+2]-tbl[l+o+2])*a,c3=tbl[l+o+3]+(tbl[u+o+3]-tbl[l+o+3])*a;
-            out[k]=c0+hw*(c1+hw*(c2+hw*c3));
-          }
+        function triRibbonData(k,sArc){
+          const D=triData[k],S=sides[k],s=mapArcToBez(k,sArc),A=bez(edges[k],s),cVec=sub(D.oppV,A),fd=S.crossField.evalDir(s),f=fd.f;
+          const mA=(D.tau0+f*(D.tau1-D.tau0))*idealArcSpeed(cVec,fd.d),arrDir=angular(D.arr0Dir,D.arr1Dir,f,D.oppMid);
+          const mB=(D.atau0+f*(D.atau1-D.atau0))*idealArcSpeed(mul(cVec,-1),mul(arrDir,-1));
+          return [A,D.oppV,mul(fd.d,mA),mul(arrDir,mB),s];
         }
+        function evalTriRibbon(k,sArc,h,useWarp,out){
+          const [A,B,da,db,s]=triRibbonData(k,sArc);
+          const hw=useWarp?h+s*(1-s)*h*(1-h):h;
+          hermiteEval(A,B,da,db,hw,out);
+        }
+        encSamplers=[0,1,2].map(k=>({k,fn:p=>triRibbonData(k,p)}));
+        const r0=new Float64Array(3),r1=new Float64Array(3),r2=new Float64Array(3);
         let smoothApex=-1,maxSC=0;for(let i=0;i<3;i++)if(smoothCorner[i]>maxSC){maxSC=smoothCorner[i];smoothApex=i;}
         const otherSC=smoothApex>=0?Math.max(smoothCorner[(smoothApex+1)%3],smoothCorner[(smoothApex+2)%3]):0;
         const apexBlend=(smoothApex>=0&&otherSC<0.2)?maxSC:0;
@@ -857,43 +849,35 @@ const t=(()=>{
           if(b1<=eps){const p=bez(edges[2],mapArcToBez(2,b0/(b2+b0||1)));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(apexBlend>=1-1e-9){
             const oppSide=(smoothApex+1)%3,bs=[b0,b1,b2];
-            evalTriTab(triTabs[oppSide],bs[(oppSide+1)%3]/(bs[oppSide]+bs[(oppSide+1)%3]),bs[smoothApex],false,out);return out;
+            evalTriRibbon(oppSide,bs[(oppSide+1)%3]/(bs[oppSide]+bs[(oppSide+1)%3]),bs[smoothApex],false,out);return out;
           }
-          evalTriTab(triTabs[0],b1/(b0+b1),b2,true,r0);evalTriTab(triTabs[1],b2/(b1+b2),b0,true,r1);evalTriTab(triTabs[2],b0/(b2+b0),b1,true,r2);
+          evalTriRibbon(0,b1/(b0+b1),b2,true,r0);evalTriRibbon(1,b2/(b1+b2),b0,true,r1);evalTriRibbon(2,b0/(b2+b0),b1,true,r2);
           const w0=(b0*b1)**2,w1=(b1*b2)**2,w2=(b2*b0)**2,sum=w0+w1+w2||1;
           out[0]=(r0[0]*w0+r1[0]*w1+r2[0]*w2)/sum;out[1]=(r0[1]*w0+r1[1]*w1+r2[1]*w2)/sum;out[2]=(r0[2]*w0+r1[2]*w1+r2[2]*w2)/sum;
           if(apexBlend>1e-9){
             const oppSide=(smoothApex+1)%3,bs=[b0,b1,b2];
-            evalTriTab(triTabs[oppSide],bs[(oppSide+1)%3]/(bs[oppSide]+bs[(oppSide+1)%3]),bs[smoothApex],false,r0);
+            evalTriRibbon(oppSide,bs[(oppSide+1)%3]/(bs[oppSide]+bs[(oppSide+1)%3]),bs[smoothApex],false,r0);
             out[0]+=(r0[0]-out[0])*apexBlend;out[1]+=(r0[1]-out[1])*apexBlend;out[2]+=(r0[2]-out[2])*apexBlend;
           }
           return out;
         };
       }else if(n===2){
         const aim=(cVec,T,R)=>{const cT=dot(cVec,T),cR=Math.max(0,dot(cVec,R)),m=Math.hypot(cT,cR);return m>1e-12?add(mul(T,cT/m),mul(R,cR/m)):R;};
-        const tbl=new Float64Array(12*(TN+1));
-        for(let i=0;i<=TN;i++){
-          const u=i/TN,t0=mapArcToBez(0,u),t1=mapArcToBez(1,1-u),p0=bez(edges[0],t0),p1=bez(edges[1],t1),cVec=sub(p1,p0);
+        function digonRibbonData(u){
+          const t0=mapArcToBez(0,u),t1=mapArcToBez(1,1-u),p0=bez(edges[0],t0),p1=bez(edges[1],t1),cVec=sub(p1,p0);
           const f0=sides[0].crossField.evalDir(t0),f1=sides[1].crossField.evalDir(t1);
           const d0=aim(cVec,f0.T,f0.R),d1=aim(mul(cVec,-1),f1.T,f1.R);
-          const m0=idealArcSpeed(cVec,d0),m1=idealArcSpeed(mul(cVec,-1),d1),at=12*i;
-          for(let k=0;k<3;k++){
-            const a=p0[k],b=p1[k],da=d0[k]*m0,db=-d1[k]*m1;
-            tbl[at+4*k]=a;tbl[at+4*k+1]=da;tbl[at+4*k+2]=-3*a+3*b-2*da-db;tbl[at+4*k+3]=2*a-2*b+da+db;
-          }
+          const m0=idealArcSpeed(cVec,d0),m1=idealArcSpeed(mul(cVec,-1),d1);
+          return [p0,p1,mul(d0,m0),mul(d1,-m1)];
         }
-        encTables=[tbl];encStride=12;encLimit=1;
+        encSamplers=[{k:0,fn:p=>digonRibbonData(p)}];
         evaluateInto=(u,v,out)=>{
           if(u<=0){const p=edges[0][0];out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(u>=1){const p=edges[0][3];out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(v<=1e-14){const p=bez(edges[0],mapArcToBez(0,u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(v>=1-1e-14){const p=bez(edges[1],mapArcToBez(1,1-u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          const x=c01(u)*TN,i=Math.min(TN-1,Math.floor(x)),a=x-i,l=12*i,hi=l+12;
-          for(let k=0;k<3;k++){
-            const o=4*k,c0=tbl[l+o]+(tbl[hi+o]-tbl[l+o])*a,c1=tbl[l+o+1]+(tbl[hi+o+1]-tbl[l+o+1])*a,c2=tbl[l+o+2]+(tbl[hi+o+2]-tbl[l+o+2])*a,c3=tbl[l+o+3]+(tbl[hi+o+3]-tbl[l+o+3])*a;
-            out[k]=c0+v*(c1+v*(c2+v*c3));
-          }
-          return out;
+          const [p0,p1,da,db]=digonRibbonData(c01(u));
+          hermiteEval(p0,p1,da,db,v,out);return out;
         };
       }else if(n===5){
         const scaleL=1/(2*Math.sin(Math.PI/5)*Math.cos(Math.PI/5));
@@ -904,7 +888,7 @@ const t=(()=>{
           return [0,1,2].map(i=>w0*arr[0][i]+w1*arr[1][i]+w2*arr[2][i]+w3*arr[3][i]+w4*arr[4][i]);
         }
         const aim=(cVec,T,R)=>{const cT=dot(cVec,T),cR=dot(cVec,R),m=Math.hypot(cT,cR);return m>1e-12?add(mul(T,cT/m),mul(R,cR/m)):R;};
-        const pentTabs=sides.map((S,k)=>{
+        const pentData=sides.map((S,k)=>{
           const opp0=edges[(k+3)%5],opp1=edges[(k+2)%5];
           const P0=opp0[3],P1=bez(opp0,0.5),P2=opp0[0],P3=bez(opp1,0.5),P4=opp1[0];
           const ePrev=edges[(k+4)%5],eNext=edges[(k+1)%5];
@@ -919,19 +903,15 @@ const t=(()=>{
           const tau0=S.d0HasLen&&id0>1e-12?len(S.d0Vec)/id0:1,tau1=S.d1HasLen&&id1>1e-12?len(S.d1Vec)/id1:1;
           const aid0=idealArcSpeed(mul(c0,-1),mul(D0,-1)),aid1=idealArcSpeed(mul(c1,-1),mul(D4,-1));
           const atau0=a0Has&&aid0>1e-12?len(arr0Vec)/aid0:1,atau1=a1Has&&aid1>1e-12?len(arr1Vec)/aid1:1;
-          const pts5=[P0,P1,P2,P3,P4],dirs5=[D0,D1,D2,D3,D4],tbl=new Float64Array(12*(TN+1));
-          for(let i=0;i<=TN;i++){
-            const s=mapArcToBez(k,i/TN),A=bez(edges[k],s),B=lagrange5(pts5,i/TN),cVec=sub(B,A),fd=S.crossField.evalDir(s),f=fd.f;
-            const mA=(tau0+f*(tau1-tau0))*idealArcSpeed(cVec,fd.d),arrDir=unit(lagrange5(dirs5,f));
-            const mB=(atau0+f*(atau1-atau0))*idealArcSpeed(mul(cVec,-1),mul(arrDir,-1)),at=12*i;
-            for(let m=0;m<3;m++){
-              const a=A[m],b=B[m],da=fd.d[m]*mA,db=arrDir[m]*mB;
-              tbl[at+4*m]=a;tbl[at+4*m+1]=da;tbl[at+4*m+2]=-3*a+3*b-2*da-db;tbl[at+4*m+3]=2*a-2*b+da+db;
-            }
-          }
-          return tbl;
+          return {pts5:[P0,P1,P2,P3,P4],dirs5:[D0,D1,D2,D3,D4],tau0,tau1,atau0,atau1};
         });
-        encTables=pentTabs;encStride=12;encLimit=1;
+        function pentRibbonData(k,sArc){
+          const D=pentData[k],S=sides[k],u=c01(sArc),s=mapArcToBez(k,u),A=bez(edges[k],s),B=lagrange5(D.pts5,u),cVec=sub(B,A),fd=S.crossField.evalDir(s),f=fd.f;
+          const mA=(D.tau0+f*(D.tau1-D.tau0))*idealArcSpeed(cVec,fd.d),arrDir=unit(lagrange5(D.dirs5,f));
+          const mB=(D.atau0+f*(D.atau1-D.atau0))*idealArcSpeed(mul(cVec,-1),mul(arrDir,-1));
+          return [A,B,mul(fd.d,mA),mul(arrDir,mB)];
+        }
+        encSamplers=[0,1,2,3,4].map(k=>({k,fn:p=>pentRibbonData(k,p)}));
         const alphaH=2/Math.cos(Math.PI/5),ds=new Float64Array(5),tmp=new Float64Array(3);
         evaluateInto=(x,y,out)=>{
           for(let i=0;i<5;i++){const L=lines[i];ds[i]=Math.abs(L[0]*x+L[1]*y+L[2]);}
@@ -945,11 +925,8 @@ const t=(()=>{
             sumW+=w;
             const dp=ds[(k+4)%5],dn=ds[(k+1)%5],s=dp/(dp+dn||1),d2=ds[(k+2)%5],d3=ds[(k+3)%5];
             const h=ds[k]/(ds[k]+alphaH*(d2*d3)/(d2+d3||1)||1);
-            const tbl=pentTabs[k],pos=c01(s)*TN,i=Math.min(TN-1,Math.floor(pos)),a=pos-i,l=12*i,hi=l+12;
-            for(let m=0;m<3;m++){
-              const o=4*m,c0=tbl[l+o]+(tbl[hi+o]-tbl[l+o])*a,c1=tbl[l+o+1]+(tbl[hi+o+1]-tbl[l+o+1])*a,c2=tbl[l+o+2]+(tbl[hi+o+2]-tbl[l+o+2])*a,c3=tbl[l+o+3]+(tbl[hi+o+3]-tbl[l+o+3])*a;
-              tmp[m]=c0+h*(c1+h*(c2+h*c3));
-            }
+            const [A,B,da,db]=pentRibbonData(k,s);
+            hermiteEval(A,B,da,db,h,tmp);
             px+=tmp[0]*w;py+=tmp[1]*w;pz+=tmp[2]*w;
           }
           const inv=1/(sumW||1);out[0]=px*inv;out[1]=py*inv;out[2]=pz*inv;return out;
@@ -973,12 +950,28 @@ const t=(()=>{
             const a=edges[0].map(p=>p[k]),b=edges[1].map(p=>p[k]);
             inc(k,Math.min(...a)+Math.min(...b)-edges[0][3][k],Math.max(...a)+Math.max(...b)-edges[0][3][k]);
           }
-        }else if(encTables){
-          const L=encLimit,L2=L*L,L3=L2*L;
-          for(const tbl of encTables)for(let j=0;j<tbl.length;j+=encStride)for(let k=0;k<3;k++){
-            const at=j+4*k,a=tbl[at],b=tbl[at+1]*L,c=tbl[at+2]*L2,d=tbl[at+3]*L3;
-            inc(k,a+Math.min(0,b)+Math.min(0,c)+Math.min(0,d),a+Math.max(0,b)+Math.max(0,c)+Math.max(0,d));
+        }else if(encSamplers){
+          const M=64,pad=[0,0,0];
+          for(const sp of encSamplers){
+            const ts=[];
+            for(let i=0;i<=M;i++)ts.push(i/M);
+            if(arcMaps&&sp.k>=0&&arcMaps[sp.k])for(const q of arcMaps[sp.k])ts.push(q.t);
+            ts.sort((a,b)=>a-b);
+            let prevB=null;
+            for(let i=0;i<ts.length;i++){
+              if(i&&ts[i]-ts[i-1]<1e-12)continue;
+              const [pA,pB,da,db]=sp.fn(ts[i]);
+              const b1=[pA[0]+da[0]/3,pA[1]+da[1]/3,pA[2]+da[2]/3];
+              const b2=[pB[0]-db[0]/3,pB[1]-db[1]/3,pB[2]-db[2]/3];
+              const cur=[pA,b1,b2,pB];
+              for(let k=0;k<3;k++){
+                inc(k,Math.min(pA[k],b1[k],b2[k],pB[k]),Math.max(pA[k],b1[k],b2[k],pB[k]));
+                if(prevB)for(let r=0;r<4;r++)pad[k]=Math.max(pad[k],0.5*Math.abs(cur[r][k]-prevB[r][k]));
+              }
+              prevB=cur;
+            }
           }
+          for(let k=0;k<3;k++){lo[k]-=pad[k];hi[k]+=pad[k];}
         }
         const sc=Math.max(1,...lo.map(Math.abs),...hi.map(Math.abs)),guard=8192*Number.EPSILON*sc+2**-100;
         return lo.every((v,k)=>Number.isFinite(v)&&Number.isFinite(hi[k]))?{min:lo.map(v=>v-guard),max:hi.map(v=>v+guard)}:null;
@@ -1045,7 +1038,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
     const a2=Math.hypot(uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx);
     return Math.min(a2/(la*lb),a2/(la*lc),a2/(lb*lc));
   }
-  function optimizeInteriorFlips(pos,uv,indices,boundaryCount,maxPasses=2){
+  function optimizeInteriorFlips(pos,uv,indices,boundaryCount,maxPasses=4){
     if(indices.length<6)return 0;
     const isBnd=(u,v)=>u<boundaryCount&&v<boundaryCount&&(Math.abs(u-v)===1||(u===0&&v===boundaryCount-1)||(v===0&&u===boundaryCount-1));
     const edgeToHalf=new Map,opp=new Int32Array(indices.length).fill(-1);
@@ -1054,8 +1047,9 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
       const tr=(h/3)|0,k=h%3,u=indices[h],v=indices[tr*3+(k+1)%3],ek=key(u,v),o=edgeToHalf.get(ek);
       if(o===undefined)edgeToHalf.set(ek,h);else{opp[h]=o;opp[o]=h;}
     }
-    const n1=new Float64Array(3),n2=new Float64Array(3),m1=new Float64Array(3),m2=new Float64Array(3);
+    const n1=new Float64Array(3),n2=new Float64Array(3),m1=new Float64Array(3),m2=new Float64Array(3),nb=new Float64Array(3);
     const uvCross=(a,b,c)=>(uv[2*b]-uv[2*a])*(uv[2*c+1]-uv[2*a+1])-(uv[2*b+1]-uv[2*a+1])*(uv[2*c]-uv[2*a]);
+    const nbDot=(oh,n)=>{if(oh<0)return 1;const tr=(oh/3)|0;return triNormal(pos,indices[3*tr],indices[3*tr+1],indices[3*tr+2],nb)>1e-24?dot(n,nb):1;};
     let flips=0;
     for(let pass=0;pass<maxPasses;pass++){
       let pf=0;
@@ -1067,12 +1061,14 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
         if(!(uvCross(a,b,c)>0&&uvCross(b,a,d)>0&&uvCross(a,d,c)>1e-14&&uvCross(d,b,c)>1e-14))continue;
         const a0=triNormal(pos,a,b,c,n1),a1=triNormal(pos,b,a,d,n2),b0=triNormal(pos,a,d,c,m1),b1=triNormal(pos,d,b,c,m2);
         if(b0<=1e-15||b1<=1e-15)continue;
-        const oldCos=a0>1e-24&&a1>1e-24?dot(n1,n2):-1,newCos=dot(m1,m2);
-        const oldSin=Math.min(minTriSin(pos,a,b,c),minTriSin(pos,b,a,d)),newSin=Math.min(minTriSin(pos,a,d,c),minTriSin(pos,d,b,c));
-        const flip=(oldCos<0.7&&newCos>oldCos+0.05&&newSin>=oldSin*0.5)||(newSin>oldSin+0.03&&newCos>=oldCos-0.02)||(newCos>oldCos+0.005&&newSin>=oldSin-0.02);
-        if(!flip)continue;
         const h01=t0*3+(k0+1)%3,h02=t0*3+(k0+2)%3,h11=t1*3+(k1+1)%3,h12=t1*3+(k1+2)%3;
         const o01=opp[h01],o02=opp[h02],o11=opp[h11],o12=opp[h12];
+        const oldCos=a0>1e-24&&a1>1e-24?dot(n1,n2):-1,newCos=dot(m1,m2);
+        const oldMinCos=Math.min(oldCos,nbDot(o01,n1),nbDot(o02,n1),nbDot(o11,n2),nbDot(o12,n2));
+        const newMinCos=Math.min(newCos,nbDot(o11,m1),nbDot(o02,m1),nbDot(o12,m2),nbDot(o01,m2));
+        const oldSin=Math.min(minTriSin(pos,a,b,c),minTriSin(pos,b,a,d)),newSin=Math.min(minTriSin(pos,a,d,c),minTriSin(pos,d,b,c));
+        const flip=(newMinCos>oldMinCos+0.004&&newSin>=oldSin*0.45)||(oldCos<0.7&&newCos>oldCos+0.05&&newSin>=oldSin*0.5)||(newSin>oldSin+0.03&&newMinCos>=oldMinCos-0.015)||(newCos>oldCos+0.005&&newMinCos>=oldMinCos-0.002&&newSin>=oldSin-0.02);
+        if(!flip)continue;
         indices[t0*3]=a;indices[t0*3+1]=d;indices[t0*3+2]=c;
         indices[t1*3]=d;indices[t1*3+1]=b;indices[t1*3+2]=c;
         opp[t0*3]=o11;if(o11>=0)opp[o11]=t0*3;
@@ -1333,8 +1329,8 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
         const a=3*(j*(P+1)+i),b=3*((j+1)*(P+1)+i);lenV[j]+=Math.hypot(G[b]-G[a],G[b+1]-G[a+1],G[b+2]-G[a+2])/(P+1);
         if(j>0){const p=3*((j-1)*(P+1)+i),ang=vecAngle(G[a]-G[p],G[a+1]-G[p+1],G[a+2]-G[p+2],G[b]-G[a],G[b+1]-G[a+1],G[b+2]-G[a+2]);turnV[j-1]=Math.max(turnV[j-1],0.5*ang);turnV[j]=Math.max(turnV[j],0.5*ang);}
       }
-      for(let j=0;j<P;j++)for(let i=0;i<P-1;i++){const a=3*(j*P+i),b=a+3,ang=vecAngle(qN[a],qN[a+1],qN[a+2],qN[b],qN[b+1],qN[b+2]);turnU[i]=Math.max(turnU[i],0.5*ang);turnU[i+1]=Math.max(turnU[i+1],0.5*ang);}
-      for(let i=0;i<P;i++)for(let j=0;j<P-1;j++){const a=3*(j*P+i),b=3*((j+1)*P+i),ang=vecAngle(qN[a],qN[a+1],qN[a+2],qN[b],qN[b+1],qN[b+2]);turnV[j]=Math.max(turnV[j],0.5*ang);turnV[j+1]=Math.max(turnV[j+1],0.5*ang);}
+      for(let j=0;j<P;j++)for(let i=0;i<P-1;i++){const a=3*(j*P+i),b=a+3,ang=vecAngle(qN[a],qN[a+1],qN[a+2],qN[b],qN[b+1],qN[b+2]);turnU[i]=Math.max(turnU[i],(i===0?1:0.5)*ang);turnU[i+1]=Math.max(turnU[i+1],(i+1===P-1?1:0.5)*ang);}
+      for(let i=0;i<P;i++)for(let j=0;j<P-1;j++){const a=3*(j*P+i),b=3*((j+1)*P+i),ang=vecAngle(qN[a],qN[a+1],qN[a+2],qN[b],qN[b+1],qN[b+2]);turnV[j]=Math.max(turnV[j],(j===0?1:0.5)*ang);turnV[j+1]=Math.max(turnV[j+1],(j+1===P-1?1:0.5)*ang);}
       let sumTU=0,sumTV=0,sumLU=0,sumLV=0;const cdfU=new Float64Array(P+1),cdfV=new Float64Array(P+1);
       for(let i=0;i<P;i++){sumTU+=turnU[i];sumTV+=turnV[i];sumLU+=lenU[i];sumLV+=lenV[i];}
       for(let i=0;i<P;i++){cdfU[i+1]=cdfU[i]+0.7*(turnU[i]/(sumTU||1))+0.3*(lenU[i]/(sumLU||1));cdfV[i+1]=cdfV[i]+0.7*(turnV[i]/(sumTV||1))+0.3*(lenV[i]/(sumLV||1));}
@@ -1342,10 +1338,10 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
       const tB=Z.sides[0].map(q=>q.t),tR=Z.sides[1].map(q=>q.t),tT=Z.sides[2].slice().reverse().map(q=>1-q.t),tL=Z.sides[3].slice().reverse().map(q=>1-q.t);
       const stepU=sumLU/Math.max(1,counts[0],counts[2]),stepV=sumLV/Math.max(1,counts[1],counts[3]);
       const aniso=Math.max(stepU/(stepV||1e-12),stepV/(stepU||1e-12)),budget=Math.max(0,maxV-B);
-      if(counts[1]===1&&counts[3]===1&&Mv<=1){
+      if(counts[1]===1&&counts[3]===1&&Mv<=1&&Mu<=Math.max(counts[0],counts[2])){
         const tris=[];stitchStripParam(Z.ids[0],tB,Z.ids[2].slice().reverse(),tT,(a,b,c)=>tris.push(a,b,c));
         out={uv:Float64Array.from(Z.uv),positions:Float64Array.from(Z.positions),indices:Uint32Array.from(tris),method:"strip-u",limited:false};
-      }else if(counts[0]===1&&counts[2]===1&&Mu<=1){
+      }else if(counts[0]===1&&counts[2]===1&&Mu<=1&&Mv<=Math.max(counts[1],counts[3])){
         const tris=[];stitchStripParam(Z.ids[1],tR,Z.ids[3].slice().reverse(),tL,(a,b,c)=>tris.push(a,b,c));
         out={uv:Float64Array.from(Z.uv),positions:Float64Array.from(Z.positions),indices:Uint32Array.from(tris),method:"strip-v",limited:false};
       }else if(counts[0]===counts[2]&&counts[1]===counts[3]&&counts[0]>=Mu&&counts[1]>=Mv&&(counts[0]-1)*(counts[1]-1)<=budget){
@@ -1364,10 +1360,10 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
           if(d2(a,c)<=d2(b,d)){indices[at++]=a;indices[at++]=b;indices[at++]=c;indices[at++]=a;indices[at++]=c;indices[at++]=d;}
           else{indices[at++]=a;indices[at++]=b;indices[at++]=d;indices[at++]=b;indices[at++]=c;indices[at++]=d;}
         }
-        optimizeInteriorFlips(pos,uv,indices,B,2);
+        optimizeInteriorFlips(pos,uv,indices,B,4);
         out={uv,positions:pos,indices,method:"matched-grid",limited:false};
-      }else if(aniso>2.5&&((stepU>=stepV&&Math.max(counts[0],counts[2])>=Mu)||(stepV>stepU&&Math.max(counts[1],counts[3])>=Mv))){
-        const sweepU=stepU>=stepV&&Math.max(counts[0],counts[2])>=Mu;
+      }else if(aniso>2.5&&((stepU>=stepV&&(Math.max(counts[0],counts[2])>=Mu||(Math.max(counts[0],counts[2])>=2&&Mu<=2*Math.max(counts[0],counts[2]))))||(stepV>stepU&&(Math.max(counts[1],counts[3])>=Mv||(Math.max(counts[1],counts[3])>=2&&Mv<=2*Math.max(counts[1],counts[3])))))){
+        const sweepU=stepU>=stepV&&(Math.max(counts[0],counts[2])>=Mu||(Math.max(counts[0],counts[2])>=2&&Mu<=2*Math.max(counts[0],counts[2])));
         const uvArr=Array.from(Z.uv),posArr=Array.from(Z.positions),tris=[],emit=(a,b,c)=>tris.push(a,b,c);
         const addPt=(u,v)=>{const id=uvArr.length/2;uvArr.push(u,v);kernel.evaluateInto(u,v,tmp);posArr.push(tmp[0],tmp[1],tmp[2]);return id;};
         let limited=false;
@@ -1415,7 +1411,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
           }
         }
         const uv=Float64Array.from(uvArr),pos=Float64Array.from(posArr),indices=Uint32Array.from(tris);
-        optimizeInteriorFlips(pos,uv,indices,B,2);
+        optimizeInteriorFlips(pos,uv,indices,B,4);
         out={uv,positions:pos,indices,method:sweepU?"rail-sweep-u":"rail-sweep-v",limited};
       }else{
         let capU=Math.min(128,Math.max(2,Mu,Math.round(0.5*(counts[0]+counts[2])))),capV=Math.min(128,Math.max(2,Mv,Math.round(0.5*(counts[1]+counts[3])))),limited=false;
@@ -1440,39 +1436,79 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
         stitchStripParam(Z.ids[1],Z.sides[1].map(q=>q.t),inR,inR.map(id=>uv[2*id+1]),emit);
         stitchStripParam(Z.ids[2],Z.sides[2].map(q=>q.t),inT,inT.map(id=>1-uv[2*id]),emit);
         stitchStripParam(Z.ids[3],Z.sides[3].map(q=>q.t),inL,inL.map(id=>1-uv[2*id+1]),emit);
-        const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,2);
+        const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,4);
         out={uv,positions:pos,indices,method:"coons-grid",limited};
       }
     }else if(f===3){
       const P=5,grid=[];
       for(let j=0;j<=P;j++){grid[j]=[];for(let i=0;i<=P-j;i++){kernel.evaluateInto(i/P,j/P,tmp);grid[j][i]=[tmp[0],tmp[1],tmp[2]];}}
-      let maxTurn=0;
-      for(let j=0;j<=P;j++){let s=0;for(let i=1;i<P-j;i++){const a=grid[j][i-1],b=grid[j][i],c=grid[j][i+1];s+=vecAngle(b[0]-a[0],b[1]-a[1],b[2]-a[2],c[0]-b[0],c[1]-b[1],c[2]-b[2]);}maxTurn=Math.max(maxTurn,s);}
-      for(let i=0;i<=P;i++){let s=0;for(let j=1;j<P-i;j++){const a=grid[j-1][i],b=grid[j][i],c=grid[j+1][i];s+=vecAngle(b[0]-a[0],b[1]-a[1],b[2]-a[2],c[0]-b[0],c[1]-b[1],c[2]-b[2]);}maxTurn=Math.max(maxTurn,s);}
-      for(let d=2;d<=P;d++){let s=0;for(let j=1;j<d;j++){const i=d-j,a=grid[j-1][i+1],b=grid[j][i],c=grid[j+1][i-1];s+=vecAngle(b[0]-a[0],b[1]-a[1],b[2]-a[2],c[0]-b[0],c[1]-b[1],c[2]-b[2]);}maxTurn=Math.max(maxTurn,s);}
-      const M=Math.min(96,Math.max(1,Math.ceil(maxTurn*1.15/thetaMax))),matched=counts[0]===counts[1]&&counts[1]===counts[2];
+      const turnSide=[0,0,0];
+      for(let j=0;j<=P;j++){let s=0;for(let i=1;i<P-j;i++){const a=grid[j][i-1],b=grid[j][i],c=grid[j][i+1];s+=vecAngle(b[0]-a[0],b[1]-a[1],b[2]-a[2],c[0]-b[0],c[1]-b[1],c[2]-b[2]);}turnSide[0]=Math.max(turnSide[0],s);}
+      for(let d=2;d<=P;d++){let s=0;for(let j=1;j<d;j++){const i=d-j,a=grid[j-1][i+1],b=grid[j][i],c=grid[j+1][i-1];s+=vecAngle(b[0]-a[0],b[1]-a[1],b[2]-a[2],c[0]-b[0],c[1]-b[1],c[2]-b[2]);}turnSide[1]=Math.max(turnSide[1],s);}
+      for(let i=0;i<=P;i++){let s=0;for(let j=1;j<P-i;j++){const a=grid[j-1][i],b=grid[j][i],c=grid[j+1][i];s+=vecAngle(b[0]-a[0],b[1]-a[1],b[2]-a[2],c[0]-b[0],c[1]-b[1],c[2]-b[2]);}turnSide[2]=Math.max(turnSide[2],s);}
+      const Mside=turnSide.map(s=>Math.min(96,Math.max(1,Math.ceil(s*1.15/thetaMax))));
+      const M=Math.max(Mside[0],Mside[1],Mside[2]),matched=counts[0]===counts[1]&&counts[1]===counts[2];
       const budget=Math.max(0,maxV-B),tris=[],emit=(a,b,c)=>tris.push(a,b,c);
+      let bestApex=0,bestScore=-1e18;
+      for(let a=0;a<3;a++){
+        const b=(a+1)%3,c=(a+2)%3,cR=counts[a],cBase=counts[b],cL=counts[c];
+        const tR1=Z.sides[a][1]?.t??1,tL1=1-(Z.sides[c][cL-1]?.t??0);
+        const cluster=Math.min(200,1/Math.max(0.01,Math.min(tR1,tL1)));
+        const sc=(cR===cL?1000:0)+10*(cR+cL-cBase)+cluster;
+        if(sc>bestScore){bestScore=sc;bestApex=a;}
+      }
+      const axA=bestApex,axB=(axA+1)%3,axC=(axA+2)%3;
+      const tR=Z.sides[axA].map(q=>q.t),tL=Z.sides[axC].slice().reverse().map(q=>1-q.t),tBase=Z.sides[axB].map(q=>q.t);
+      const polarPairs=[{iA:0,iB:0},...pairRails(tR.slice(1),tL.slice(1)).map(p=>({iA:p.iA+1,iB:p.iB+1}))];
+      const Nrows=polarPairs.length-1,cBase=counts[axB];
+      const usePolar=Nrows>=Math.max(Mside[axA],Mside[axC])&&cBase>=Mside[axB]-1;
       if(matched&&counts[0]===1&&M===1){
         emit(Z.ids[0][0],Z.ids[1][0],Z.ids[2][0]);
         out={uv:Float64Array.from(Z.uv),positions:Float64Array.from(Z.positions),indices:Uint32Array.from(tris),method:"tri-single",limited:false};
-      }else if(matched&&counts[0]>=M&&((counts[0]-2)*(counts[0]-1))/2<=budget){
-        const K=counts[0],V=B+((K-2)*(K-1))/2,uv=new Float64Array(2*V),pos=new Float64Array(3*V);uv.set(Z.uv);pos.set(Z.positions);
-        const rows=[];let vId=B;
-        for(let j=0;j<=K;j++){
-          const row=new Uint32Array(K-j+1);
-          for(let i=0;i<=K-j;i++){
-            if(j===0)row[i]=Z.ids[0][i];else if(i===K-j)row[i]=Z.ids[1][j];else if(i===0)row[i]=Z.ids[2][K-j];
-            else{const u=i/K,v=j/K;uv[2*vId]=u;uv[2*vId+1]=v;kernel.evaluateInto(u,v,tmp);pos[3*vId]=tmp[0];pos[3*vId+1]=tmp[1];pos[3*vId+2]=tmp[2];row[i]=vId++;}
-          }
-          rows.push(row);
-        }
-        for(let j=0;j<K;j++)for(let i=0;i<K-j;i++){emit(rows[j][i],rows[j][i+1],rows[j+1][i]);if(i+1<K-j)emit(rows[j][i+1],rows[j+1][i+1],rows[j+1][i]);}
-        const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,2);
-        out={uv,positions:pos,indices,method:"tri-matched-lattice",limited:false};
       }else if(M<=1&&counts.filter(c=>c===1).length===2){
         const curved=[0,1,2].find(k=>counts[k]>1),oppV=Z.ids[(curved+2)%3][0];
         for(let i=0;i<Z.ids[curved].length-1;i++)emit(Z.ids[curved][i],Z.ids[curved][i+1],oppV);
         out={uv:Float64Array.from(Z.uv),positions:Float64Array.from(Z.positions),indices:Uint32Array.from(tris),method:"tri-fan",limited:false};
+      }else if(usePolar){
+        const rightIds=Z.ids[axA],leftIds=Z.ids[axC].slice().reverse(),baseIds=Z.ids[axB];
+        const estInt=sc=>{let tot=0;for(let k=1;k<Nrows;k++)tot+=Math.max(1,Math.min(cBase,Math.round(k*cBase*sc/Nrows)))-1;return tot;};
+        let sc=1,limited=false;
+        if(estInt(1)>budget){
+          let lo=0,hi=1;
+          for(let it=0;it<16;it++){const mid=0.5*(lo+hi);estInt(mid)<=budget?lo=mid:hi=mid;}
+          sc=lo;limited=true;
+        }
+        const uvArr=Array.from(Z.uv),posArr=Array.from(Z.positions),rows=[];
+        for(let k=0;k<=Nrows;k++){
+          if(k===0)rows.push({ids:[rightIds[0]],ts:[0.5],iR:0,iL:0});
+          else if(k===Nrows)rows.push({ids:baseIds,ts:tBase,iR:counts[axA],iL:counts[axC]});
+          else{
+            const {iA:iR,iB:iL}=polarPairs[k],idR=rightIds[iR],idL=leftIds[iL];
+            const uR=Z.uv[2*idR],vR=Z.uv[2*idR+1],uL=Z.uv[2*idL],vL=Z.uv[2*idL+1];
+            const mk=Math.max(1,Math.min(cBase,Math.round(k*cBase*sc/Nrows)));
+            const ids=[idR],ts=[0];
+            for(let j=1;j<mk;j++){
+              const s=j/mk,u=uR+(uL-uR)*s,v=vR+(vL-vR)*s,id=uvArr.length/2;
+              uvArr.push(u,v);kernel.evaluateInto(u,v,tmp);posArr.push(tmp[0],tmp[1],tmp[2]);
+              ids.push(id);ts.push(s);
+            }
+            ids.push(idL);ts.push(1);rows.push({ids,ts,iR,iL});
+          }
+        }
+        for(let k=0;k<Nrows;k++){
+          const R0=rows[k],R1=rows[k+1];
+          if(k===0){const apex=R0.ids[0];for(let j=0;j<R1.ids.length-1;j++)emit(apex,R1.ids[j],R1.ids[j+1]);}
+          else{
+            const shR=R0.iR===R1.iR,shL=R0.iL===R1.iL;
+            const a0=shR?1:0,a1=shL?R0.ids.length-1:R0.ids.length,b0=shR?1:0,b1=shL?R1.ids.length-1:R1.ids.length;
+            if(shR)emit(R0.ids[0],R1.ids[1],R0.ids[1]);
+            stitchStripParam(R1.ids.slice(b0,b1),R1.ts.slice(b0,b1),R0.ids.slice(a0,a1),R0.ts.slice(a0,a1),emit);
+            if(shL)emit(R1.ids[b1-1],R1.ids[b1],R0.ids[a1-1]);
+          }
+        }
+        const uv=Float64Array.from(uvArr),pos=Float64Array.from(posArr),indices=Uint32Array.from(tris);
+        optimizeInteriorFlips(pos,uv,indices,B,4);
+        out={uv,positions:pos,indices,method:matched?"tri-matched-lattice":"tri-polar-lattice",limited};
       }else{
         let K=Math.min(96,Math.max(2,M,Math.round((counts[0]+counts[1]+counts[2])/3))),limited=false;
         while(K>2&&((K-2)*(K-1))/2>budget){K--;limited=true;}
@@ -1480,7 +1516,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
           const V=B+1,uv=new Float64Array(2*V),pos=new Float64Array(3*V);uv.set(Z.uv);pos.set(Z.positions);
           uv[2*B]=1/3;uv[2*B+1]=1/3;kernel.evaluateInto(1/3,1/3,tmp);pos[3*B]=tmp[0];pos[3*B+1]=tmp[1];pos[3*B+2]=tmp[2];
           for(let k=0;k<3;k++)stitchStripParam(Z.ids[k],Z.sides[k].map(q=>q.t),[B],[0.5],emit);
-          const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,2);
+          const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,4);
           out={uv,positions:pos,indices,method:"tri-lattice-stitch",limited};
         }else{
           const L=K-3,V=B+((L+1)*(L+2))/2,uv=new Float64Array(2*V),pos=new Float64Array(3*V);uv.set(Z.uv);pos.set(Z.positions);
@@ -1496,7 +1532,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
           stitchStripParam(Z.ids[0],Z.sides[0].map(q=>q.t),in0,tIn,emit);
           stitchStripParam(Z.ids[1],Z.sides[1].map(q=>q.t),in1,tIn,emit);
           stitchStripParam(Z.ids[2],Z.sides[2].map(q=>q.t),in2,tIn,emit);
-          const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,2);
+          const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,4);
           out={uv,positions:pos,indices,method:"tri-lattice-stitch",limited};
         }
       }
@@ -1539,7 +1575,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
         }
       }
       const uv=Float64Array.from(uvArr),pos=Float64Array.from(posArr),indices=Uint32Array.from(tris);
-      optimizeInteriorFlips(pos,uv,indices,B,2);
+      optimizeInteriorFlips(pos,uv,indices,B,4);
       out={uv,positions:pos,indices,method:Mv>=2?"digon-grid":"digon-strip",limited};
     }else if(f===5){
       const dom=Z.domain,ctr=kernel.evaluate(0,0);let maxRad=0;
@@ -1586,7 +1622,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
           stitchStripParam(Z.ids[s],Z.sides[s].map(q=>q.t),inSeg,tIn,emit);
         }
       }
-      const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,2);
+      const indices=Uint32Array.from(tris);optimizeInteriorFlips(pos,uv,indices,B,4);
       out={uv,positions:pos,indices,method:"pent-lattice",limited};
     }
     const ms=performance.now()-t0;

@@ -250,6 +250,178 @@ function checkSeam(name, sA, kA, revA, sB, kB, revB, expectSmooth) {
   checkSeam('Crease: 0.5 deg cone kink must be HARD', k1, 2, true, k2, 0, false, false);
 }
 
+// 7. STRETCHED SPHERE CAP, LONG & NARROW RIMS, TWISTED STRIPS, NARROW WEDGES, AND EXACT BOUNDARY NORMALS
+{
+  // 7a. Stretched 8-octant sphere (pole pulled 3x up with original horizontal handles)
+  const k = 27.61423749153968;
+  const v2 = [50, 0, 0], v3 = [2.5030771548446116, 162.37557933432515, -2.896803192006569];
+  const v4 = [-50, 0, 0], v5 = [0, -50, 0], vc = [0, 0, 50], ve = [0, 0, -50];
+  const seg = (a, ha, hb, b) => [a, add(a, ha), add(b, hb), b];
+  const rev = cp => cp.slice().reverse();
+  const s6 = seg(v2, [0, k, 0], [k, 0, 0], v3);
+  const s7 = seg(v3, [-k, 0, 0], [0, k, 0], v4);
+  const s8 = seg(v4, [0, -k, 0], [-k, 0, 0], v5);
+  const s9 = seg(v5, [k, 0, 0], [0, -k, 0], v2);
+  const sf = seg(v2, [0, 0, k], [k, 0, 0], vc);
+  const sg = seg(vc, [-k, 0, 0], [0, 0, k], v4);
+  const sh = seg(v4, [0, 0, -k], [-k, 0, 0], ve);
+  const si = seg(ve, [k, 0, 0], [0, 0, -k], v2);
+  const so = seg(v3, [0, 0, k], [0, k, 0], vc);
+  const sp = seg(vc, [0, -k, 0], [0, 0, k], v5);
+  const sq = seg(v5, [0, 0, -k], [0, -k, 0], ve);
+  const sr = seg(ve, [0, k, 0], [0, 0, -k], v3);
+  const octants = [
+    [sf, rev(so), rev(s6)],
+    [sg, rev(s7), so],
+    [sh, sr, s7],
+    [si, s6, rev(sr)],
+    [rev(sf), rev(s9), rev(sp)],
+    [rev(sg), sp, rev(s8)],
+    [rev(sh), s8, sq],
+    [rev(si), rev(sq), s9]
+  ];
+  const allPos = [], allIdx = [], vMap = new Map();
+  const patches = [];
+  for (const edges of octants) {
+    const built = SB.buildCell({edges, angleMax: 10, probes: 64});
+    patches.push(built.prepared.surface.kernel);
+    const {positions: pos, uv, indices: ix, boundaryCount: B} = built;
+    for (let t = 0; t < ix.length; t += 3) {
+      const a = ix[t], b = ix[t+1], c = ix[t+2];
+      const cr = (uv[2*b]-uv[2*a])*(uv[2*c+1]-uv[2*a+1]) - (uv[2*b+1]-uv[2*a+1])*(uv[2*c]-uv[2*a]);
+      assert.ok(cr > 0, 'Stretched sphere inverted UV');
+    }
+    const l2g = new Uint32Array(pos.length / 3);
+    for (let i = 0; i < pos.length / 3; i++) {
+      const key = `${pos[3*i].toFixed(6)},${pos[3*i+1].toFixed(6)},${pos[3*i+2].toFixed(6)}`;
+      if (i < B && vMap.has(key)) l2g[i] = vMap.get(key);
+      else { const gid = allPos.length / 3; allPos.push(pos[3*i], pos[3*i+1], pos[3*i+2]); if (i < B) vMap.set(key, gid); l2g[i] = gid; }
+    }
+    for (let t = 0; t < ix.length; t += 3) allIdx.push(l2g[ix[t]], l2g[ix[t+1]], l2g[ix[t+2]]);
+  }
+  const edgeN = new Map();
+  let maxDih = 0, folds60 = 0;
+  for (let t = 0; t < allIdx.length; t += 3) {
+    const a = allIdx[t], b = allIdx[t+1], c = allIdx[t+2];
+    const pA = [allPos[3*a], allPos[3*a+1], allPos[3*a+2]], pB = [allPos[3*b], allPos[3*b+1], allPos[3*b+2]], pC = [allPos[3*c], allPos[3*c+1], allPos[3*c+2]];
+    const fn = unit(cross(sub(pB, pA), sub(pC, pA)));
+    for (let s = 0; s < 3; s++) {
+      const u = allIdx[t+s], v = allIdx[t+(s+1)%3], key = Math.min(u, v) + ':' + Math.max(u, v);
+      if (!edgeN.has(key)) edgeN.set(key, fn);
+      else {
+        const d = Math.acos(clamp(dot(edgeN.get(key), fn), -1, 1)) * 180 / Math.PI;
+        if (d > maxDih) maxDih = d;
+        if (d > 60) folds60++;
+      }
+    }
+  }
+  assert.equal(folds60, 0, `Stretched sphere has ${folds60} folds`);
+  assert.ok(maxDih < 20, `Stretched sphere max dihedral ${maxDih.toFixed(1)}° >= 20°`);
+  checkSeam('Stretched sphere top meridian G1 seam', patches[0], 1, false, patches[1], 2, true, true);
+  // Check top cap normal continuity near b_apex = 0.99 (no coarse table kink)
+  let maxCapStep = 0, prevN = null;
+  for (let i = 1; i <= 9; i++) {
+    const df = patches[0].differential(0.01 * (i / 10), 0.99);
+    const n = unit(cross(df.du, df.dv));
+    if (prevN) maxCapStep = Math.max(maxCapStep, Math.acos(clamp(dot(prevN, n), -1, 1)) * 180 / Math.PI);
+    prevN = n;
+  }
+  assert.ok(maxCapStep < 5, `Stretched sphere top cap kink: ${maxCapStep.toFixed(2)}°`);
+  checks.push({name: 'Stretched 8-octant sphere (zero cap crease)', maxDih: Number(maxDih.toFixed(1)), maxCapStep: Number(maxCapStep.toFixed(2)), pass: true});
+
+  // 7b. Long narrow curved rim (48mm x 1.7mm from Upper) at both angle=10 and angle=2
+  const vt = [35, 44, 40], vu = [33, 52, -7], v26 = [33.65848898180109, 43.6, 39.84884382893534], v27 = [31.65456805793241, 51.6, -6.889036540860404];
+  const rimEdges = [
+    seg(vt, [2.8357279561649746, -0.17899916038919778, -15.973346745726282], [1.191296259609619, -5.61039273331006, 15.176478728607032], vu),
+    seg(vu, [-0.30661606134992486, 0.581040149647501, 0.0065112419000936264], [0.2392733168897557, 0.5500000000000028, -0.0598183292224399], v27),
+    rev(seg(v26, [2.792692557544264, -0.22809516208386318, -15.891239770181295], [1.1873092829365717, -5.588584476028853, 15.09107951003714], v27)),
+    rev(seg(vt, [-0.3701586297397744, 0.2707342306169285, -0.09318216162650983], [0, 0.55, 0], v26))
+  ];
+  for (const ang of [10, 2]) {
+    const res = SB.buildCell({edges: rimEdges, angleMax: ang, probes: 64});
+    const {positions: pos, uv, indices: ix} = res;
+    const enc = res.prepared.surface.kernel.enclosure();
+    assert.ok(enc.max[0] - enc.min[0] < 10, `Long narrow rim enclosure bloated in X: ${enc.max[0] - enc.min[0]}`);
+    const eN = new Map();
+    let maxD = 0, f60 = 0;
+    for (let t = 0; t < ix.length; t += 3) {
+      const a = ix[t], b = ix[t+1], c = ix[t+2];
+      const cr = (uv[2*b]-uv[2*a])*(uv[2*c+1]-uv[2*a+1]) - (uv[2*b+1]-uv[2*a+1])*(uv[2*c]-uv[2*a]);
+      assert.ok(cr > 0, `Long narrow rim (a=${ang}) inverted UV`);
+      const pA = pos.subarray(3*a, 3*a+3), pB = pos.subarray(3*b, 3*b+3), pC = pos.subarray(3*c, 3*c+3);
+      const fn = unit(cross(sub(pB, pA), sub(pC, pA)));
+      for (let s = 0; s < 3; s++) {
+        const u = ix[t+s], v = ix[t+(s+1)%3], key = Math.min(u, v) + ':' + Math.max(u, v);
+        if (!eN.has(key)) eN.set(key, fn);
+        else { const d = Math.acos(clamp(dot(eN.get(key), fn), -1, 1))*180/Math.PI; if (d > maxD) maxD = d; if (d > 60) f60++; }
+      }
+    }
+    assert.equal(f60, 0, `Long narrow rim (a=${ang}) has ${f60} folds`);
+    assert.ok(maxD < Math.max(ang * 1.5, 6), `Long narrow rim (a=${ang}) maxDih ${maxD.toFixed(1)}°`);
+    checks.push({name: `Long narrow rim 48x1.7 (angle=${ang})`, method: res.meta.method, tris: res.triangleCount, maxDih: Number(maxD.toFixed(1)), pass: true});
+  }
+  // Exact boundary normals at u=0 and u=1 (no coarse table chord-sag flip)
+  const rimPatch = SP.make(rimEdges);
+  for (const u of [0, 1]) {
+    const dEdge = rimPatch.differential(u, 0.05);
+    const dNear = rimPatch.differential(u === 0 ? 0.01 : 0.99, 0.05);
+    const ang = Math.acos(clamp(dot(unit(cross(dEdge.du, dEdge.dv)), unit(cross(dNear.du, dNear.dv))), -1, 1)) * 180 / Math.PI;
+    assert.ok(ang < 5, `Long narrow rim boundary normal flip at u=${u}: ${ang.toFixed(1)}°`);
+  }
+  checks.push({name: 'Long narrow rim exact boundary normals', pass: true});
+
+  // 7c. Straight-edged 100x2 twisted strip (45 deg & 90 deg must subdivide, zero folds)
+  for (const twDeg of [45, 90]) {
+    const th = twDeg * Math.PI / 180;
+    const straight = (a, b) => [a, mix(a, b, 1/3), mix(a, b, 2/3), b];
+    const twEdges = [
+      straight([0, -1, 0], [100, -Math.cos(th), -Math.sin(th)]),
+      straight([100, -Math.cos(th), -Math.sin(th)], [100, Math.cos(th), Math.sin(th)]),
+      straight([100, Math.cos(th), Math.sin(th)], [0, 1, 0]),
+      straight([0, 1, 0], [0, -1, 0])
+    ];
+    const res = SB.buildCell({edges: twEdges, angleMax: 10, probes: 64});
+    assert.ok(res.triangleCount >= 6, `Twisted ${twDeg}deg strip failed to subdivide: ${res.triangleCount} tris`);
+    const eN = new Map(); let f60 = 0;
+    for (let t = 0; t < res.indices.length; t += 3) {
+      const a = res.indices[t], b = res.indices[t+1], c = res.indices[t+2];
+      const pA = res.positions.subarray(3*a, 3*a+3), pB = res.positions.subarray(3*b, 3*b+3), pC = res.positions.subarray(3*c, 3*c+3);
+      const fn = unit(cross(sub(pB, pA), sub(pC, pA)));
+      for (let s = 0; s < 3; s++) {
+        const u = res.indices[t+s], v = res.indices[t+(s+1)%3], key = Math.min(u, v) + ':' + Math.max(u, v);
+        if (!eN.has(key)) eN.set(key, fn);
+        else if (Math.acos(clamp(dot(eN.get(key), fn), -1, 1)) * 180 / Math.PI > 60) f60++;
+      }
+    }
+    assert.equal(f60, 0, `Twisted ${twDeg}deg strip has ${f60} folds`);
+    checks.push({name: `Twisted 100x2 straight strip ${twDeg}deg`, method: res.meta.method, tris: res.triangleCount, pass: true});
+  }
+
+  // 7d. Narrow 10x90deg 3-sided sphere lune & 100:1 thin torus
+  checkShape('Narrow 10x90deg sphere triangle', [
+    fitCubic(t => sphPt(0.18 * t, 0)),
+    fitCubic(t => sphPt(0.18, Math.PI / 2 * t)),
+    fitCubic(t => sphPt(0, Math.PI / 2 * (1 - t)))
+  ], sphDist, sphNorm, {maxErr: 0.35, maxNorm: 8, angle: 10});
+  {
+    const Rt2 = 100, rt2 = 1;
+    const tPt = (u, v) => [(Rt2 + rt2 * Math.cos(v)) * Math.cos(u), (Rt2 + rt2 * Math.cos(v)) * Math.sin(u), rt2 * Math.sin(v)];
+    const tDist = p => Math.hypot(Math.hypot(p[0], p[1]) - Rt2, p[2]) - rt2;
+    const tNorm = p => { const rxy = Math.hypot(p[0], p[1]) || 1; return unit([p[0] - Rt2*p[0]/rxy, p[1] - Rt2*p[1]/rxy, p[2]]); };
+    const tEdges = quadOn(tPt, [0, 0], [Math.PI/3, 0], [Math.PI/3, 5*Math.PI/6], [0, 5*Math.PI/6]);
+    checkShape('Thin torus 100:1 (60x150deg)', tEdges, tDist, null, {maxErr: 0.02, angle: 10});
+    const tPatch = SP.make(tEdges);
+    let maxAnaNorm = 0;
+    for (let i = 1; i <= 7; i++) for (let j = 1; j <= 7; j++) {
+      const df = tPatch.differential(i / 8, j / 8);
+      const deg = Math.acos(clamp(Math.abs(dot(unit(cross(df.du, df.dv)), tNorm(df.p))), 0, 1)) * 180 / Math.PI;
+      if (deg > maxAnaNorm) maxAnaNorm = deg;
+    }
+    assert.ok(maxAnaNorm < 1.5, `Thin torus 100:1 analytic normal error ${maxAnaNorm.toFixed(2)}° >= 1.5°`);
+    checks.push({name: 'Thin torus 100:1 analytic normal accuracy', maxAnaNorm: Number(maxAnaNorm.toFixed(2)), pass: true});
+  }
+}
+
 const totalMs = performance.now() - tStart;
-assert.ok(totalMs < 1500, `Suite exceeded speed budget: ${totalMs.toFixed(1)} ms`);
+assert.ok(totalMs < 2000, `Suite exceeded speed budget: ${totalMs.toFixed(1)} ms`);
 console.log(JSON.stringify({pass: true, checks: checks.length, totalMs: Number(totalMs.toFixed(1))}, null, 2));
