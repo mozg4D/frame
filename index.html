@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 01 dec 17:12">
+<meta name="frame-version" content="2026 01 dec 20:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -547,31 +547,66 @@ const t=(()=>{
     if(e.pieces){r.pieces=e.pieces.map(pc=>pc.map(shift));r.knots=e.knots.slice();}
     return r;
   }
-  function bez(c,t){
-    if(c.pieces){const [i,u]=findPiece(c,t);return bez(c.pieces[i],u);}
-    const u=1-t,u2=u*u,t2=t*t,b0=u2*u,b1=3*u2*t,b2=3*u*t2,b3=t2*t;
-    return [b0*c[0][0]+b1*c[1][0]+b2*c[2][0]+b3*c[3][0],
-            b0*c[0][1]+b1*c[1][1]+b2*c[2][1]+b3*c[3][1],
-            b0*c[0][2]+b1*c[1][2]+b2*c[2][2]+b3*c[3][2]];
-  }
-  function deriv(c,t){
-    if(c.pieces){const [i,u,dt]=findPiece(c,t);return mul(deriv(c.pieces[i],u),1/(dt||1));}
-    const u=1-t,b0=3*u*u,b1=6*u*t,b2=3*t*t;
-    return [b0*(c[1][0]-c[0][0])+b1*(c[2][0]-c[1][0])+b2*(c[3][0]-c[2][0]),
-            b0*(c[1][1]-c[0][1])+b1*(c[2][1]-c[1][1])+b2*(c[3][1]-c[2][1]),
-            b0*(c[1][2]-c[0][2])+b1*(c[2][2]-c[1][2])+b2*(c[3][2]-c[2][2])];
-  }
-  function tangentVector(c,t){
-    const d=deriv(c,t);if(len(d)>1e-12)return d;
-    if(c.pieces){const [i,u]=findPiece(c,t);return tangentVector(c.pieces[i],u);}
-    if(t<=1e-12){for(let i=1;i<4;i++){const v=sub(c[i],c[0]);if(len(v)>1e-12)return v;}}
-    else if(t>=1-1e-12){for(let i=2;i>=0;i--){const v=sub(c[3],c[i]);if(len(v)>1e-12)return v;}}
-    else{
-      const dd=[0,1,2].map(k=>6*((1-t)*(c[2][k]-2*c[1][k]+c[0][k])+t*(c[3][k]-2*c[2][k]+c[1][k])));
-      if(len(dd)>1e-12)return dd;
+  function bezInto(c,t,out,off=0){
+    if(c.pieces){
+      const k=c.knots;let lo=0,hi=k.length-1;t=c01(t);
+      while(hi-lo>1){const m=lo+hi>>1;k[m]<=t?lo=m:hi=m;}
+      const dt=k[lo+1]-k[lo];return bezInto(c.pieces[lo],(t-k[lo])/(dt||1),out,off);
     }
-    return sub(c[3],c[0]);
+    const u=1-t,u2=u*u,t2=t*t,b0=u2*u,b1=3*u2*t,b2=3*u*t2,b3=t2*t;
+    const p0=c[0],p1=c[1],p2=c[2],p3=c[3];
+    out[off]=b0*p0[0]+b1*p1[0]+b2*p2[0]+b3*p3[0];
+    out[off+1]=b0*p0[1]+b1*p1[1]+b2*p2[1]+b3*p3[1];
+    out[off+2]=b0*p0[2]+b1*p1[2]+b2*p2[2]+b3*p3[2];
+    return out;
   }
+  function derivInto(c,t,out,off=0){
+    if(c.pieces){
+      const k=c.knots;let lo=0,hi=k.length-1;t=c01(t);
+      while(hi-lo>1){const m=lo+hi>>1;k[m]<=t?lo=m:hi=m;}
+      const dt=k[lo+1]-k[lo],inv=1/(dt||1);
+      derivInto(c.pieces[lo],(t-k[lo])*inv,out,off);
+      out[off]*=inv;out[off+1]*=inv;out[off+2]*=inv;return out;
+    }
+    const u=1-t,b0=3*u*u,b1=6*u*t,b2=3*t*t;
+    const p0=c[0],p1=c[1],p2=c[2],p3=c[3];
+    out[off]=b0*(p1[0]-p0[0])+b1*(p2[0]-p1[0])+b2*(p3[0]-p2[0]);
+    out[off+1]=b0*(p1[1]-p0[1])+b1*(p2[1]-p1[1])+b2*(p3[1]-p2[1]);
+    out[off+2]=b0*(p1[2]-p0[2])+b1*(p2[2]-p1[2])+b2*(p3[2]-p2[2]);
+    return out;
+  }
+  function tangentInto(c,t,out,off=0){
+    derivInto(c,t,out,off);
+    const d0=out[off],d1=out[off+1],d2=out[off+2];
+    if(d0*d0+d1*d1+d2*d2>1e-24)return out;
+    if(c.pieces){
+      const k=c.knots;let lo=0,hi=k.length-1;t=c01(t);
+      while(hi-lo>1){const m=lo+hi>>1;k[m]<=t?lo=m:hi=m;}
+      const dt=k[lo+1]-k[lo];return tangentInto(c.pieces[lo],(t-k[lo])/(dt||1),out,off);
+    }
+    if(t<=1e-12){
+      for(let i=1;i<4;i++){
+        const dx=c[i][0]-c[0][0],dy=c[i][1]-c[0][1],dz=c[i][2]-c[0][2];
+        if(dx*dx+dy*dy+dz*dz>1e-24){out[off]=dx;out[off+1]=dy;out[off+2]=dz;return out;}
+      }
+    }else if(t>=1-1e-12){
+      for(let i=2;i>=0;i--){
+        const dx=c[3][0]-c[i][0],dy=c[3][1]-c[i][1],dz=c[3][2]-c[i][2];
+        if(dx*dx+dy*dy+dz*dz>1e-24){out[off]=dx;out[off+1]=dy;out[off+2]=dz;return out;}
+      }
+    }else{
+      const p0=c[0],p1=c[1],p2=c[2],p3=c[3],u=1-t;
+      const dx=6*(u*(p2[0]-2*p1[0]+p0[0])+t*(p3[0]-2*p2[0]+p1[0]));
+      const dy=6*(u*(p2[1]-2*p1[1]+p0[1])+t*(p3[1]-2*p2[1]+p1[1]));
+      const dz=6*(u*(p2[2]-2*p1[2]+p0[2])+t*(p3[2]-2*p2[2]+p1[2]));
+      if(dx*dx+dy*dy+dz*dz>1e-24){out[off]=dx;out[off+1]=dy;out[off+2]=dz;return out;}
+    }
+    out[off]=c[3][0]-c[0][0];out[off+1]=c[3][1]-c[0][1];out[off+2]=c[3][2]-c[0][2];
+    return out;
+  }
+  function bez(c,t){const o=[0,0,0];bezInto(c,t,o,0);return o;}
+  function deriv(c,t){const o=[0,0,0];derivInto(c,t,o,0);return o;}
+  function tangentVector(c,t){const o=[0,0,0];tangentInto(c,t,o,0);return o;}
   function rotation(a,b){
     a=unit(a);b=unit(b);const d=dot(a,b);
     if(d<-0.999999){const ref=Math.abs(a[0])<0.8?[1,0,0]:[0,1,0];return [...unit(cross(a,ref)),0];}
@@ -605,38 +640,117 @@ const t=(()=>{
     for(let k=0;k<3;k++)if(c[1][k]!==c[2][k])return c[1][k]<c[2][k];
     return true;
   }
-  function buildEdgeRMF(rawCurve,N=96){
-    const flipped=!isCanonicalOrder(rawCurve),c=flipped?reverseEdge(rawCurve):rawCurve;
-    const pts=new Array(N+1),T=new Array(N+1),R=new Array(N+1),cum=new Float64Array(N+1);
-    for(let i=0;i<=N;i++){
-      const u=i/N;pts[i]=bez(c,u);T[i]=unit(tangentVector(c,u));
-      if(i>0)cum[i]=cum[i-1]+len(sub(pts[i],pts[i-1]));
+  function slerpPrep(aIn,bIn,fallback){
+    const a=unit(aIn),b=unit(bIn),dp=clamp(dot(a,b),-1,1);
+    if(dp>0.9999999)return {mode:0,ax:a[0],ay:a[1],az:a[2],bx:b[0],by:b[1],bz:b[2],ang:0,invSin:0,fx:0,fy:0,fz:0};
+    if(dp<-0.999999){
+      let ax=fallback?perp(fallback,a):[0,0,0];
+      if(len(ax)<1e-9)ax=cross(a,Math.abs(a[0])<0.8?[1,0,0]:[0,1,0]);
+      ax=unit(ax);
+      return {mode:2,ax:a[0],ay:a[1],az:a[2],bx:b[0],by:b[1],bz:b[2],ang:Math.PI,invSin:0,fx:ax[0],fy:ax[1],fz:ax[2]};
     }
-    const totalLen=cum[N]||1;
-    for(let i=0;i<=N;i++)cum[i]/=totalLen;
-    const t0=T[0],ref=Math.abs(t0[0])<0.8?[1,0,0]:[0,1,0];
-    R[0]=unit(perp(ref,t0));
+    const ang=Math.acos(dp);
+    return {mode:1,ax:a[0],ay:a[1],az:a[2],bx:b[0],by:b[1],bz:b[2],ang,invSin:1/Math.sin(ang),fx:0,fy:0,fz:0};
+  }
+  function slerpInto(p,t,out,off){
+    if(p.mode===1){
+      const w0=Math.sin((1-t)*p.ang)*p.invSin,w1=Math.sin(t*p.ang)*p.invSin;
+      out[off]=p.ax*w0+p.bx*w1;out[off+1]=p.ay*w0+p.by*w1;out[off+2]=p.az*w0+p.bz*w1;return;
+    }
+    if(p.mode===0){
+      const x=p.ax+(p.bx-p.ax)*t,y=p.ay+(p.by-p.ay)*t,z=p.az+(p.bz-p.az)*t,l=Math.sqrt(x*x+y*y+z*z);
+      if(l>1e-30){const inv=1/l;out[off]=x*inv;out[off+1]=y*inv;out[off+2]=z*inv;}else{out[off]=out[off+1]=out[off+2]=0;}
+      return;
+    }
+    const c=Math.cos(Math.PI*t),s=Math.sin(Math.PI*t);
+    out[off]=p.ax*c+p.fx*s;out[off+1]=p.ay*c+p.fy*s;out[off+2]=p.az*c+p.fz*s;
+  }
+  function angularScalar(ax,ay,az,bx,by,bz,t,out,off){
+    const la=Math.sqrt(ax*ax+ay*ay+az*az),lb=Math.sqrt(bx*bx+by*by+bz*bz);
+    if(la>1e-30){ax/=la;ay/=la;az/=la;}if(lb>1e-30){bx/=lb;by/=lb;bz/=lb;}
+    const dp=clamp(ax*bx+ay*by+az*bz,-1,1);
+    if(dp>0.9999999){
+      const x=ax+(bx-ax)*t,y=ay+(by-ay)*t,z=az+(bz-az)*t,l=Math.sqrt(x*x+y*y+z*z)||1;
+      out[off]=x/l;out[off+1]=y/l;out[off+2]=z/l;return;
+    }
+    if(dp<-0.999999){
+      let fx,fy,fz;
+      if(Math.abs(ax)<0.8){fx=0;fy=az;fz=-ay;}else{fx=-az;fy=0;fz=ax;}
+      const fl=Math.sqrt(fx*fx+fy*fy+fz*fz)||1;fx/=fl;fy/=fl;fz/=fl;
+      const c=Math.cos(Math.PI*t),s=Math.sin(Math.PI*t);
+      out[off]=ax*c+fx*s;out[off+1]=ay*c+fy*s;out[off+2]=az*c+fz*s;return;
+    }
+    const ang=Math.acos(dp),inv=1/Math.sin(ang),w0=Math.sin((1-t)*ang)*inv,w1=Math.sin(t*ang)*inv;
+    out[off]=ax*w0+bx*w1;out[off+1]=ay*w0+by*w1;out[off+2]=az*w0+bz*w1;
+  }
+  function idealSpeedScalar(cx,cy,cz,dx,dy,dz){
+    const L=Math.sqrt(cx*cx+cy*cy+cz*cz);if(L<1e-15)return 0;
+    let dp=(dx*cx+dy*cy+dz*cz)/L;if(dp<0)dp=0;else if(dp>1)dp=1;
+    return (2*L)/(1+dp);
+  }
+  function hermiteRib(rib,s,out){
+    const s2=s*s,s3=s2*s,h00=2*s3-3*s2+1,h10=s3-2*s2+s,h01=-2*s3+3*s2,h11=s3-s2;
+    out[0]=h00*rib[0]+h10*rib[6]+h01*rib[3]+h11*rib[9];
+    out[1]=h00*rib[1]+h10*rib[7]+h01*rib[4]+h11*rib[10];
+    out[2]=h00*rib[2]+h10*rib[8]+h01*rib[5]+h11*rib[11];
+  }
+  function buildEdgeRMF(rawCurve,N=64){
+    const flipped=!isCanonicalOrder(rawCurve),c=flipped?reverseEdge(rawCurve):rawCurve;
+    const pts=new Float64Array(3*(N+1)),T=new Float64Array(3*(N+1)),R=new Float64Array(3*(N+1)),cum=new Float64Array(N+1);
+    for(let i=0;i<=N;i++){
+      const u=i/N,o=3*i;
+      bezInto(c,u,pts,o);tangentInto(c,u,T,o);
+      const tl=Math.sqrt(T[o]*T[o]+T[o+1]*T[o+1]+T[o+2]*T[o+2]);
+      if(tl>1e-30){const inv=1/tl;T[o]*=inv;T[o+1]*=inv;T[o+2]*=inv;}else{T[o]=T[o+1]=T[o+2]=0;}
+      if(i>0){const dx=pts[o]-pts[o-3],dy=pts[o+1]-pts[o-2],dz=pts[o+2]-pts[o-1];cum[i]=cum[i-1]+Math.sqrt(dx*dx+dy*dy+dz*dz);}
+    }
+    const totalLen=cum[N]||1,invTotal=1/totalLen;
+    for(let i=0;i<=N;i++)cum[i]*=invTotal;
+    const t0x=T[0],t0y=T[1],t0z=T[2];
+    let r0x,r0y,r0z;
+    if(Math.abs(t0x)<0.8){r0x=1-t0x*t0x;r0y=-t0y*t0x;r0z=-t0z*t0x;}
+    else{r0x=-t0x*t0y;r0y=1-t0y*t0y;r0z=-t0z*t0y;}
+    const r0l=Math.sqrt(r0x*r0x+r0y*r0y+r0z*r0z)||1;R[0]=r0x/r0l;R[1]=r0y/r0l;R[2]=r0z/r0l;
     for(let i=0;i<N;i++){
-      const v1=sub(pts[i+1],pts[i]),c1=dot(v1,v1);
-      let rL=R[i],tL=T[i];
-      if(c1>1e-28){const s1=2/c1;rL=sub(R[i],mul(v1,s1*dot(v1,R[i])));tL=sub(T[i],mul(v1,s1*dot(v1,T[i])));}
-      const v2=sub(T[i+1],tL),c2=dot(v2,v2);
-      const rNext=c2>1e-28?sub(rL,mul(v2,2*dot(v2,rL)/c2)):rL;
-      R[i+1]=unit(perp(rNext,T[i+1]));
+      const o=3*i,n=o+3;
+      const v1x=pts[n]-pts[o],v1y=pts[n+1]-pts[o+1],v1z=pts[n+2]-pts[o+2];
+      const c1=v1x*v1x+v1y*v1y+v1z*v1z;
+      let rLx=R[o],rLy=R[o+1],rLz=R[o+2],tLx=T[o],tLy=T[o+1],tLz=T[o+2];
+      if(c1>1e-28){
+        const s1=2/c1,dr=s1*(v1x*rLx+v1y*rLy+v1z*rLz),dt=s1*(v1x*tLx+v1y*tLy+v1z*tLz);
+        rLx-=v1x*dr;rLy-=v1y*dr;rLz-=v1z*dr;tLx-=v1x*dt;tLy-=v1y*dt;tLz-=v1z*dt;
+      }
+      const v2x=T[n]-tLx,v2y=T[n+1]-tLy,v2z=T[n+2]-tLz,c2=v2x*v2x+v2y*v2y+v2z*v2z;
+      let rNx=rLx,rNy=rLy,rNz=rLz;
+      if(c2>1e-28){const s2=2*(v2x*rLx+v2y*rLy+v2z*rLz)/c2;rNx-=v2x*s2;rNy-=v2y*s2;rNz-=v2z*s2;}
+      const tnx=T[n],tny=T[n+1],tnz=T[n+2],dp=rNx*tnx+rNy*tny+rNz*tnz;
+      rNx-=tnx*dp;rNy-=tny*dp;rNz-=tnz*dp;
+      const rl=Math.sqrt(rNx*rNx+rNy*rNy+rNz*rNz);
+      if(rl>1e-30){const inv=1/rl;R[n]=rNx*inv;R[n+1]=rNy*inv;R[n+2]=rNz*inv;}else{R[n]=R[n+1]=R[n+2]=0;}
+    }
+    const qScratch=new Float64Array(10);
+    function queryInto(t,out){
+      t=c01(t);
+      const tc=flipped?1-t:t,x=tc*N,i=x>=N?N-1:x|0,a=x-i,o0=3*i,o1=o0+3;
+      const cf=cum[i]+(cum[i+1]-cum[i])*a;
+      tangentInto(rawCurve,t,out,0);
+      let tx=out[0],ty=out[1],tz=out[2];const tl=Math.sqrt(tx*tx+ty*ty+tz*tz);
+      if(tl>1e-30){const inv=1/tl;tx*=inv;ty*=inv;tz*=inv;out[0]=tx;out[1]=ty;out[2]=tz;}else{tx=ty=tz=out[0]=out[1]=out[2]=0;}
+      let rx=R[o0]+(R[o1]-R[o0])*a,ry=R[o0+1]+(R[o1+1]-R[o0+1])*a,rz=R[o0+2]+(R[o1+2]-R[o0+2])*a;
+      const dp=rx*tx+ry*ty+rz*tz;rx-=tx*dp;ry-=ty*dp;rz-=tz*dp;
+      const rl=Math.sqrt(rx*rx+ry*ry+rz*rz);
+      if(rl>1e-30){const inv=1/rl;rx*=inv;ry*=inv;rz*=inv;out[3]=rx;out[4]=ry;out[5]=rz;}else{rx=ry=rz=out[3]=out[4]=out[5]=0;}
+      out[6]=ty*rz-tz*ry;out[7]=tz*rx-tx*rz;out[8]=tx*ry-ty*rx;
+      out[9]=flipped?1-cf:cf;
     }
     return {
-      query(t){
-        t=c01(t);
-        const tc=flipped?1-t:t,x=tc*N,i=Math.min(N-1,Math.floor(x)),a=x-i;
-        const f=flipped?1-(cum[i]+(cum[i+1]-cum[i])*a):(cum[i]+(cum[i+1]-cum[i])*a);
-        const tv=unit(tangentVector(rawCurve,t)),rv=unit(perp(mix(R[i],R[i+1],a),tv));
-        return {t:tv,r:rv,s:cross(tv,rv),f};
-      },totalLen
+      queryInto,
+      query(t){queryInto(t,qScratch);return {t:[qScratch[0],qScratch[1],qScratch[2]],r:[qScratch[3],qScratch[4],qScratch[5]],s:[qScratch[6],qScratch[7],qScratch[8]],f:qScratch[9]};},
+      totalLen
     };
   }
   function idealArcSpeed(cVec,dUnit){
-    const L=len(cVec);if(L<1e-15)return 0;
-    return (2*L)/(1+clamp(dot(dUnit,mul(cVec,1/L)),0,1));
+    return idealSpeedScalar(cVec[0],cVec[1],cVec[2],dUnit[0],dUnit[1],dUnit[2]);
   }
   function interpCotAngle(g0,g1,f){
     const s0=Math.sin(g0),s1=Math.sin(g1);
@@ -649,7 +763,7 @@ const t=(()=>{
     out[1]=h00*A[1]+h10*da[1]+h01*B[1]+h11*db[1];
     out[2]=h00*A[2]+h10*da[2]+h01*B[2]+h11*db[2];
   }
-  function buildCrossDir(curve,d0Dir,d1Dir,fallbackInward,allowWorld,rmfN=96){
+  function buildCrossDir(curve,d0Dir,d1Dir,fallbackInward,allowWorld,rmfN=64){
     const rmf=buildEdgeRMF(curve,rmfN),f0=rmf.query(0),f1=rmf.query(1);
     const g0=Math.acos(clamp(dot(d0Dir,f0.t),-1,1)),g1=Math.acos(clamp(dot(d1Dir,f1.t),-1,1));
     const n0pRaw=perp(d0Dir,f0.t),n1pRaw=perp(d1Dir,f1.t),l0=len(n0pRaw),l1=len(n1pRaw);
@@ -670,31 +784,64 @@ const t=(()=>{
       if(len(hint)<1e-9&&fallbackInward)hint=perp(fallbackInward,fm.t);
       if(len(hint)>1e-9){hint=unit(hint);phi0=Math.atan2(dot(hint,fm.s),dot(hint,fm.r));}
     }
-    let wWorld=0;
+    let wWorld=0,wSlerp=null;
     if(allowWorld&&l0>1e-6&&l1>1e-6){
       const d0B1=add(mul(f1.t,Math.cos(g0)),mul(add(mul(f1.r,Math.cos(phi0)),mul(f1.s,Math.sin(phi0))),Math.sin(g0)));
       const eW=Math.acos(clamp(dot(d0Dir,d1Dir),-1,1)),eB=Math.acos(clamp(dot(d0B1,d1Dir),-1,1));
       if(eB>1e-6&&eW<0.35&&eW<0.45*eB){
+        wSlerp=slerpPrep(d0Dir,d1Dir,null);
+        const qTmp=new Float64Array(10),wTmp=new Float64Array(3);
         let minWorldSin=1;
-        for(let i=1;i<16;i++){const q=rmf.query(i/16);minWorldSin=Math.min(minWorldSin,len(cross(angular(d0Dir,d1Dir,q.f),q.t)));}
+        for(let i=1;i<16;i++){
+          rmf.queryInto(i/16,qTmp);slerpInto(wSlerp,qTmp[9],wTmp,0);
+          const cx=wTmp[1]*qTmp[2]-wTmp[2]*qTmp[1],cy=wTmp[2]*qTmp[0]-wTmp[0]*qTmp[2],cz=wTmp[0]*qTmp[1]-wTmp[1]*qTmp[0];
+          const sn=Math.hypot(cx,cy,cz);if(sn<minWorldSin)minWorldSin=sn;
+        }
         if(minWorldSin>0.15){
           const ratio=eW/(eB+1e-12);
           wWorld=(1-s5((ratio-0.15)/0.30))*(1-s5((eW-0.12)/0.23))*s5((minWorldSin-0.15)/0.25);
         }
       }
     }
+    const s0=Math.sin(g0),s1=Math.sin(g1),useCot=s0>=1e-6&&s1>=1e-6;
+    const c0s1=Math.cos(g0)*s1,c1s0=Math.cos(g1)*s0,s01=s0*s1;
+    const qBuf=new Float64Array(10),wBuf=new Float64Array(9);
+    function evalDirInto(t,out){
+      rmf.queryInto(t,qBuf);
+      const tx=qBuf[0],ty=qBuf[1],tz=qBuf[2],rx=qBuf[3],ry=qBuf[4],rz=qBuf[5],sx=qBuf[6],sy=qBuf[7],sz=qBuf[8],f=qBuf[9];
+      const phi=phi0+f*dPhi,cp=Math.cos(phi),sp=Math.sin(phi);
+      const rBx=rx*cp+sx*sp,rBy=ry*cp+sy*sp,rBz=rz*cp+sz*sp;
+      let cg,sg;
+      if(useCot){const num=(1-f)*c0s1+f*c1s0,hyp=Math.sqrt(num*num+s01*s01)||1;cg=num/hyp;sg=s01/hyp;}
+      else{const g=g0+f*(g1-g0);cg=Math.cos(g);sg=Math.sin(g);}
+      const dBx=tx*cg+rBx*sg,dBy=ty*cg+rBy*sg,dBz=tz*cg+rBz*sg;
+      out[6]=tx;out[7]=ty;out[8]=tz;out[9]=f;
+      if(wWorld<=1e-12){
+        out[0]=dBx;out[1]=dBy;out[2]=dBz;out[3]=rBx;out[4]=rBy;out[5]=rBz;return;
+      }
+      slerpInto(wSlerp,f,wBuf,0);
+      const dWx=wBuf[0],dWy=wBuf[1],dWz=wBuf[2];
+      const dpT=dWx*tx+dWy*ty+dWz*tz;
+      let rWx=dWx-tx*dpT,rWy=dWy-ty*dpT,rWz=dWz-tz*dpT;
+      const rWl=Math.sqrt(rWx*rWx+rWy*rWy+rWz*rWz);
+      if(rWl>1e-30){const inv=1/rWl;rWx*=inv;rWy*=inv;rWz*=inv;}else{rWx=rWy=rWz=0;}
+      if(wWorld>=1-1e-12){
+        out[0]=dWx;out[1]=dWy;out[2]=dWz;out[3]=rWx;out[4]=rWy;out[5]=rWz;return;
+      }
+      angularScalar(rBx,rBy,rBz,rWx,rWy,rWz,wWorld,wBuf,3);
+      angularScalar(dBx,dBy,dBz,dWx,dWy,dWz,wWorld,wBuf,6);
+      const Rx=wBuf[3],Ry=wBuf[4],Rz=wBuf[5],dx=wBuf[6],dy=wBuf[7],dz=wBuf[8];
+      const dT=dx*tx+dy*ty+dz*tz,dR=Math.max(0,dx*Rx+dy*Ry+dz*Rz);
+      const px=tx*dT+Rx*dR,py=ty*dT+Ry*dR,pz=tz*dT+Rz*dR,pl=Math.sqrt(px*px+py*py+pz*pz);
+      if(pl>1e-12){const inv=1/pl;out[0]=px*inv;out[1]=py*inv;out[2]=pz*inv;}
+      else{out[0]=Rx;out[1]=Ry;out[2]=Rz;}
+      out[3]=Rx;out[4]=Ry;out[5]=Rz;
+    }
+    const dirTmp=new Float64Array(10);
     return {
-      evalDir(t){
-        const q=rmf.query(t),f=q.f,phi=phi0+f*dPhi,g=interpCotAngle(g0,g1,f);
-        const rB=add(mul(q.r,Math.cos(phi)),mul(q.s,Math.sin(phi)));
-        const dB=add(mul(q.t,Math.cos(g)),mul(rB,Math.sin(g)));
-        if(wWorld<=1e-12)return {d:dB,R:rB,T:q.t,f};
-        const dW=angular(d0Dir,d1Dir,f),rW=unit(perp(dW,q.t));
-        if(wWorld>=1-1e-12)return {d:dW,R:rW,T:q.t,f};
-        const R=angular(rB,rW,wWorld),d=angular(dB,dW,wWorld);
-        const dProj=add(mul(q.t,dot(d,q.t)),mul(R,Math.max(0,dot(d,R))));
-        return {d:len(dProj)>1e-12?unit(dProj):R,R,T:q.t,f};
-      },rmf,wWorld
+      evalDirInto,
+      evalDir(t){evalDirInto(t,dirTmp);return {d:[dirTmp[0],dirTmp[1],dirTmp[2]],R:[dirTmp[3],dirTmp[4],dirTmp[5]],T:[dirTmp[6],dirTmp[7],dirTmp[8]],f:dirTmp[9]};},
+      rmf,wWorld
     };
   }
   return {
@@ -735,7 +882,7 @@ const t=(()=>{
         const dt=s[hi].t-s[lo].t;return s[lo].bezierT+(s[hi].bezierT-s[lo].bezierT)*(dt?(u-s[lo].t)/dt:0);
       }
       const center=mul(edges.reduce((acc,e)=>add(acc,e[0]),[0,0,0]),1/n);
-      const rmfN=options.interactive?48:96;
+      const rmfN=options.interactive?32:64;
       const sides=[];
       if(!quadTranslation&&!quadRuled){
         for(let k=0;k<n;k++){
@@ -748,6 +895,14 @@ const t=(()=>{
           const crossField=buildCrossDir(edges[k],d0Dir,d1Dir,sub(center,bez(edges[k],0.5)),n>2,rmfN);
           sides.push({d0Vec,d1Vec,d0HasLen,d1HasLen,d0Dir,d1Dir,crossField,len:crossField.rmf.totalLen});
         }
+      }
+      const btBuf=new Float64Array(10);
+      function boundaryTransverseInto(k,nativeT,out,off=0){
+        if(!quadTranslation&&!quadRuled){
+          sides[k].crossField.evalDirInto(nativeT,btBuf);
+          out[off]=btBuf[3];out[off+1]=btBuf[4];out[off+2]=btBuf[5];return out;
+        }
+        const v=boundaryTransverse(k,nativeT);out[off]=v[0];out[off+1]=v[1];out[off+2]=v[2];return out;
       }
       function boundaryTransverse(k,nativeT){
         if(quadTranslation){
@@ -766,18 +921,20 @@ const t=(()=>{
           }
           const cr=cross(tv,unit(d));return len(cr)>256*Number.EPSILON?unit(cross(unit(cr),tv)):[0,0,0];
         }
-        return sides[k].crossField.evalDir(nativeT).R;
+        sides[k].crossField.evalDirInto(nativeT,btBuf);
+        return [btBuf[3],btBuf[4],btBuf[5]];
       }
       let evaluateInto,encSamplers=null;
+      const ribBuf=new Float64Array(12),fABuf=new Float64Array(10),fBBuf=new Float64Array(10),vTmpA=new Float64Array(3),vTmpB=new Float64Array(3);
       if(quadTranslation){
         const origin=edges[0][3];
-        evaluateInto=(u,v,out)=>{const a=bez(edges[0],u),b=bez(edges[1],v);out[0]=a[0]+b[0]-origin[0];out[1]=a[1]+b[1]-origin[1];out[2]=a[2]+b[2]-origin[2];return out;};
+        evaluateInto=(u,v,out)=>{bezInto(edges[0],u,vTmpA,0);bezInto(edges[1],v,vTmpB,0);out[0]=vTmpA[0]+vTmpB[0]-origin[0];out[1]=vTmpA[1]+vTmpB[1]-origin[1];out[2]=vTmpA[2]+vTmpB[2]-origin[2];return out;};
       }else if(quadRuled){
         const {base,w}=quadRuled;
         evaluateInto=(u,v,out)=>{
           const s=base?v:u,y=base?1-u:v,ym=1-y,sc=3*ym*ym*y*w[1]+3*ym*y*y*w[2]+y*y*y;
-          const a=bez(edges[base],s),b=bez(edges[base+2],1-s);
-          out[0]=a[0]+sc*(b[0]-a[0]);out[1]=a[1]+sc*(b[1]-a[1]);out[2]=a[2]+sc*(b[2]-a[2]);return out;
+          bezInto(edges[base],s,vTmpA,0);bezInto(edges[base+2],1-s,vTmpB,0);
+          out[0]=vTmpA[0]+sc*(vTmpB[0]-vTmpA[0]);out[1]=vTmpA[1]+sc*(vTmpB[1]-vTmpA[1]);out[2]=vTmpA[2]+sc*(vTmpB[2]-vTmpA[2]);return out;
         };
       }else if(n===4){
         const Lu=0.5*(sides[0].len+sides[2].len),Lv=0.5*(sides[1].len+sides[3].len);
@@ -786,24 +943,28 @@ const t=(()=>{
           const id0=idealArcSpeed(sub(opp[3],edges[k][0]),S.d0Dir),id1=idealArcSpeed(sub(opp[0],edges[k][3]),S.d1Dir);
           return [S.d0HasLen&&id0>1e-12?len(S.d0Vec)/id0:1,S.d1HasLen&&id1>1e-12?len(S.d1Vec)/id1:1];
         });
-        function quadRibbonData(sideA,sideB,flipAxis,p){
-          const s=flipAxis?1-c01(p):c01(p),pA=bez(edges[sideA],s),pB=bez(edges[sideB],1-s),cVec=sub(pB,pA);
-          const fA=sides[sideA].crossField.evalDir(s),fB=sides[sideB].crossField.evalDir(1-s);
-          const mA=(taus[sideA][0]+fA.f*(taus[sideA][1]-taus[sideA][0]))*idealArcSpeed(cVec,fA.d);
-          const mB=(taus[sideB][0]+fB.f*(taus[sideB][1]-taus[sideB][0]))*idealArcSpeed(mul(cVec,-1),fB.d);
-          return [pA,pB,mul(fA.d,mA),mul(fB.d,-mB)];
+        function quadRibbonInto(sideA,sideB,flipAxis,p,rib){
+          const s=flipAxis?1-c01(p):c01(p);
+          bezInto(edges[sideA],s,rib,0);bezInto(edges[sideB],1-s,rib,3);
+          const cx=rib[3]-rib[0],cy=rib[4]-rib[1],cz=rib[5]-rib[2];
+          sides[sideA].crossField.evalDirInto(s,fABuf);sides[sideB].crossField.evalDirInto(1-s,fBBuf);
+          const tA=taus[sideA],tB=taus[sideB];
+          const mA=(tA[0]+fABuf[9]*(tA[1]-tA[0]))*idealSpeedScalar(cx,cy,cz,fABuf[0],fABuf[1],fABuf[2]);
+          const mB=(tB[0]+fBBuf[9]*(tB[1]-tB[0]))*idealSpeedScalar(-cx,-cy,-cz,fBBuf[0],fBBuf[1],fBBuf[2]);
+          rib[6]=fABuf[0]*mA;rib[7]=fABuf[1]*mA;rib[8]=fABuf[2]*mA;
+          rib[9]=-fBBuf[0]*mB;rib[10]=-fBBuf[1]*mB;rib[11]=-fBBuf[2]*mB;
         }
         function evalQuadRibbon(sideA,sideB,flipAxis,p,s,out){
-          const [pA,pB,da,db]=quadRibbonData(sideA,sideB,flipAxis,p);
-          hermiteEval(pA,pB,da,db,s,out);
+          quadRibbonInto(sideA,sideB,flipAxis,p,ribBuf);
+          hermiteRib(ribBuf,s,out);
         }
-        encSamplers=[{k:-1,fn:p=>quadRibbonData(0,2,false,p)},{k:-1,fn:p=>quadRibbonData(3,1,true,p)}];
+        encSamplers=[{k:-1,fn:(p,rib)=>quadRibbonInto(0,2,false,p,rib)},{k:-1,fn:(p,rib)=>quadRibbonInto(3,1,true,p,rib)}];
         const rv=new Float64Array(3),ru=new Float64Array(3);
         evaluateInto=(u,v,out)=>{
-          if(v<=1e-14){const p=bez(edges[0],c01(u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          if(u>=1-1e-14){const p=bez(edges[1],c01(v));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          if(v>=1-1e-14){const p=bez(edges[2],1-c01(u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          if(u<=1e-14){const p=bez(edges[3],1-c01(v));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
+          if(v<=1e-14)return bezInto(edges[0],c01(u),out,0);
+          if(u>=1-1e-14)return bezInto(edges[1],c01(v),out,0);
+          if(v>=1-1e-14)return bezInto(edges[2],1-c01(u),out,0);
+          if(u<=1e-14)return bezInto(edges[3],1-c01(v),out,0);
           evalQuadRibbon(0,2,false,u,v,rv);evalQuadRibbon(3,1,true,v,u,ru);
           const du=Lu*u*(1-u),dv=Lv*v*(1-v),wv=(du*du)/(du*du+dv*dv||1);
           out[0]=ru[0]+(rv[0]-ru[0])*wv;out[1]=ru[1]+(rv[1]-ru[1])*wv;out[2]=ru[2]+(rv[2]-ru[2])*wv;return out;
@@ -824,68 +985,87 @@ const t=(()=>{
           const aid0=idealArcSpeed(mul(c0,-1),mul(arr0Dir,-1)),aid1=idealArcSpeed(mul(c1,-1),mul(arr1Dir,-1));
           const atau0=a0Has&&aid0>1e-12?len(arr0Vec)/aid0:1,atau1=a1Has&&aid1>1e-12?len(arr1Vec)/aid1:1;
           const oppMid=sub(oppV,bez(edges[k],0.5));
-          return {oppV,tau0,tau1,arr0Dir,arr1Dir,atau0,atau1,oppMid};
+          return {ox:oppV[0],oy:oppV[1],oz:oppV[2],tau0,tau1,dtau:tau1-tau0,atau0,atau1,datau:atau1-atau0,arrSlerp:slerpPrep(arr0Dir,arr1Dir,oppMid)};
         });
-        function triRibbonData(k,sArc){
-          const D=triData[k],S=sides[k],s=mapArcToBez(k,sArc),A=bez(edges[k],s),cVec=sub(D.oppV,A),fd=S.crossField.evalDir(s),f=fd.f;
-          const mA=(D.tau0+f*(D.tau1-D.tau0))*idealArcSpeed(cVec,fd.d),arrDir=angular(D.arr0Dir,D.arr1Dir,f,D.oppMid);
-          const mB=(D.atau0+f*(D.atau1-D.atau0))*idealArcSpeed(mul(cVec,-1),mul(arrDir,-1));
-          return [A,D.oppV,mul(fd.d,mA),mul(arrDir,mB),s];
+        function triRibbonInto(k,sArc,rib){
+          const D=triData[k],S=sides[k],s=mapArcToBez(k,sArc);
+          bezInto(edges[k],s,rib,0);
+          rib[3]=D.ox;rib[4]=D.oy;rib[5]=D.oz;
+          const cx=D.ox-rib[0],cy=D.oy-rib[1],cz=D.oz-rib[2];
+          S.crossField.evalDirInto(s,fABuf);
+          const f=fABuf[9],mA=(D.tau0+f*D.dtau)*idealSpeedScalar(cx,cy,cz,fABuf[0],fABuf[1],fABuf[2]);
+          slerpInto(D.arrSlerp,f,vTmpA,0);
+          const mB=(D.atau0+f*D.datau)*idealSpeedScalar(-cx,-cy,-cz,-vTmpA[0],-vTmpA[1],-vTmpA[2]);
+          rib[6]=fABuf[0]*mA;rib[7]=fABuf[1]*mA;rib[8]=fABuf[2]*mA;
+          rib[9]=vTmpA[0]*mB;rib[10]=vTmpA[1]*mB;rib[11]=vTmpA[2]*mB;
+          return s;
         }
         function evalTriRibbon(k,sArc,h,useWarp,out){
-          const [A,B,da,db,s]=triRibbonData(k,sArc);
+          const s=triRibbonInto(k,sArc,ribBuf);
           const hw=useWarp?h+s*(1-s)*h*(1-h):h;
-          hermiteEval(A,B,da,db,hw,out);
+          hermiteRib(ribBuf,hw,out);
         }
-        encSamplers=[0,1,2].map(k=>({k,fn:p=>triRibbonData(k,p)}));
+        encSamplers=[0,1,2].map(k=>({k,fn:(p,rib)=>triRibbonInto(k,p,rib)}));
         const r0=new Float64Array(3),r1=new Float64Array(3),r2=new Float64Array(3);
         let smoothApex=-1,maxSC=0;for(let i=0;i<3;i++)if(smoothCorner[i]>maxSC){maxSC=smoothCorner[i];smoothApex=i;}
         const otherSC=smoothApex>=0?Math.max(smoothCorner[(smoothApex+1)%3],smoothCorner[(smoothApex+2)%3]):0;
         const apexBlend=(smoothApex>=0&&otherSC<0.2)?maxSC:0;
+        const oppSide=(smoothApex+1)%3,oppSide1=(oppSide+1)%3;
         evaluateInto=(u,v,out)=>{
           const b0=Math.max(0,1-u-v),b1=Math.max(0,u),b2=Math.max(0,v),eps=1e-13;
-          if(b2<=eps){const p=bez(edges[0],mapArcToBez(0,b1/(b0+b1||1)));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          if(b0<=eps){const p=bez(edges[1],mapArcToBez(1,b2/(b1+b2||1)));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          if(b1<=eps){const p=bez(edges[2],mapArcToBez(2,b0/(b2+b0||1)));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
+          if(b2<=eps)return bezInto(edges[0],mapArcToBez(0,b1/(b0+b1||1)),out,0);
+          if(b0<=eps)return bezInto(edges[1],mapArcToBez(1,b2/(b1+b2||1)),out,0);
+          if(b1<=eps)return bezInto(edges[2],mapArcToBez(2,b0/(b2+b0||1)),out,0);
           if(apexBlend>=1-1e-9){
-            const oppSide=(smoothApex+1)%3,bs=[b0,b1,b2];
-            evalTriRibbon(oppSide,bs[(oppSide+1)%3]/(bs[oppSide]+bs[(oppSide+1)%3]),bs[smoothApex],false,out);return out;
+            const bA=oppSide===0?b0:oppSide===1?b1:b2,bB=oppSide1===0?b0:oppSide1===1?b1:b2,bS=smoothApex===0?b0:smoothApex===1?b1:b2;
+            evalTriRibbon(oppSide,bB/(bA+bB),bS,false,out);return out;
           }
           evalTriRibbon(0,b1/(b0+b1),b2,true,r0);evalTriRibbon(1,b2/(b1+b2),b0,true,r1);evalTriRibbon(2,b0/(b2+b0),b1,true,r2);
-          const w0=(b0*b1)**2,w1=(b1*b2)**2,w2=(b2*b0)**2,sum=w0+w1+w2||1;
-          out[0]=(r0[0]*w0+r1[0]*w1+r2[0]*w2)/sum;out[1]=(r0[1]*w0+r1[1]*w1+r2[1]*w2)/sum;out[2]=(r0[2]*w0+r1[2]*w1+r2[2]*w2)/sum;
+          const w0=b0*b1*b0*b1,w1=b1*b2*b1*b2,w2=b2*b0*b2*b0,inv=1/(w0+w1+w2||1);
+          out[0]=(r0[0]*w0+r1[0]*w1+r2[0]*w2)*inv;out[1]=(r0[1]*w0+r1[1]*w1+r2[1]*w2)*inv;out[2]=(r0[2]*w0+r1[2]*w1+r2[2]*w2)*inv;
           if(apexBlend>1e-9){
-            const oppSide=(smoothApex+1)%3,bs=[b0,b1,b2];
-            evalTriRibbon(oppSide,bs[(oppSide+1)%3]/(bs[oppSide]+bs[(oppSide+1)%3]),bs[smoothApex],false,r0);
+            const bA=oppSide===0?b0:oppSide===1?b1:b2,bB=oppSide1===0?b0:oppSide1===1?b1:b2,bS=smoothApex===0?b0:smoothApex===1?b1:b2;
+            evalTriRibbon(oppSide,bB/(bA+bB),bS,false,r0);
             out[0]+=(r0[0]-out[0])*apexBlend;out[1]+=(r0[1]-out[1])*apexBlend;out[2]+=(r0[2]-out[2])*apexBlend;
           }
           return out;
         };
       }else if(n===2){
-        const aim=(cVec,T,R)=>{const cT=dot(cVec,T),cR=Math.max(0,dot(cVec,R)),m=Math.hypot(cT,cR);return m>1e-12?add(mul(T,cT/m),mul(R,cR/m)):R;};
-        function digonRibbonData(u){
-          const t0=mapArcToBez(0,u),t1=mapArcToBez(1,1-u),p0=bez(edges[0],t0),p1=bez(edges[1],t1),cVec=sub(p1,p0);
-          const f0=sides[0].crossField.evalDir(t0),f1=sides[1].crossField.evalDir(t1);
-          const d0=aim(cVec,f0.T,f0.R),d1=aim(mul(cVec,-1),f1.T,f1.R);
-          const m0=idealArcSpeed(cVec,d0),m1=idealArcSpeed(mul(cVec,-1),d1);
-          return [p0,p1,mul(d0,m0),mul(d1,-m1)];
+        function digonRibbonInto(u,rib){
+          const t0=mapArcToBez(0,u),t1=mapArcToBez(1,1-u);
+          bezInto(edges[0],t0,rib,0);bezInto(edges[1],t1,rib,3);
+          const cx=rib[3]-rib[0],cy=rib[4]-rib[1],cz=rib[5]-rib[2];
+          sides[0].crossField.evalDirInto(t0,fABuf);sides[1].crossField.evalDirInto(t1,fBBuf);
+          let cT=cx*fABuf[6]+cy*fABuf[7]+cz*fABuf[8],cR=Math.max(0,cx*fABuf[3]+cy*fABuf[4]+cz*fABuf[5]),m=Math.hypot(cT,cR);
+          let d0x,d0y,d0z;
+          if(m>1e-12){const it=cT/m,ir=cR/m;d0x=fABuf[6]*it+fABuf[3]*ir;d0y=fABuf[7]*it+fABuf[4]*ir;d0z=fABuf[8]*it+fABuf[5]*ir;}
+          else{d0x=fABuf[3];d0y=fABuf[4];d0z=fABuf[5];}
+          cT=-(cx*fBBuf[6]+cy*fBBuf[7]+cz*fBBuf[8]);cR=Math.max(0,-(cx*fBBuf[3]+cy*fBBuf[4]+cz*fBBuf[5]));m=Math.hypot(cT,cR);
+          let d1x,d1y,d1z;
+          if(m>1e-12){const it=cT/m,ir=cR/m;d1x=fBBuf[6]*it+fBBuf[3]*ir;d1y=fBBuf[7]*it+fBBuf[4]*ir;d1z=fBBuf[8]*it+fBBuf[5]*ir;}
+          else{d1x=fBBuf[3];d1y=fBBuf[4];d1z=fBBuf[5];}
+          const m0=idealSpeedScalar(cx,cy,cz,d0x,d0y,d0z),m1=idealSpeedScalar(-cx,-cy,-cz,d1x,d1y,d1z);
+          rib[6]=d0x*m0;rib[7]=d0y*m0;rib[8]=d0z*m0;
+          rib[9]=-d1x*m1;rib[10]=-d1y*m1;rib[11]=-d1z*m1;
         }
-        encSamplers=[{k:0,fn:p=>digonRibbonData(p)}];
+        encSamplers=[{k:0,fn:(p,rib)=>digonRibbonInto(p,rib)}];
         evaluateInto=(u,v,out)=>{
           if(u<=0){const p=edges[0][0];out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
           if(u>=1){const p=edges[0][3];out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          if(v<=1e-14){const p=bez(edges[0],mapArcToBez(0,u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          if(v>=1-1e-14){const p=bez(edges[1],mapArcToBez(1,1-u));out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;}
-          const [p0,p1,da,db]=digonRibbonData(c01(u));
-          hermiteEval(p0,p1,da,db,v,out);return out;
+          if(v<=1e-14)return bezInto(edges[0],mapArcToBez(0,u),out,0);
+          if(v>=1-1e-14)return bezInto(edges[1],mapArcToBez(1,1-u),out,0);
+          digonRibbonInto(c01(u),ribBuf);
+          hermiteRib(ribBuf,v,out);return out;
         };
       }else if(n===5){
         const scaleL=1/(2*Math.sin(Math.PI/5)*Math.cos(Math.PI/5));
         const lines=dom.map((A,i)=>{const B=dom[(i+1)%5];return [(A[1]-B[1])*scaleL,(B[0]-A[0])*scaleL,(A[0]*B[1]-B[0]*A[1])*scaleL];});
         const vertexNormals=Array.from({length:5},(_,j)=>unit(cross(unit(tangentVector(edges[j],0)),unit(mul(tangentVector(edges[(j+4)%5],1),-1)))));
-        function lagrange5(arr,s){
+        function lagrange5Into(flat,s,out,off){
           const x=4*s,w0=(x-1)*(x-2)*(x-3)*(x-4)/24,w1=-x*(x-2)*(x-3)*(x-4)/6,w2=x*(x-1)*(x-3)*(x-4)/4,w3=-x*(x-1)*(x-2)*(x-4)/6,w4=x*(x-1)*(x-2)*(x-3)/24;
-          return [0,1,2].map(i=>w0*arr[0][i]+w1*arr[1][i]+w2*arr[2][i]+w3*arr[3][i]+w4*arr[4][i]);
+          out[off]=w0*flat[0]+w1*flat[3]+w2*flat[6]+w3*flat[9]+w4*flat[12];
+          out[off+1]=w0*flat[1]+w1*flat[4]+w2*flat[7]+w3*flat[10]+w4*flat[13];
+          out[off+2]=w0*flat[2]+w1*flat[5]+w2*flat[8]+w3*flat[11]+w4*flat[14];
         }
         const aim=(cVec,T,R)=>{const cT=dot(cVec,T),cR=dot(cVec,R),m=Math.hypot(cT,cR);return m>1e-12?add(mul(T,cT/m),mul(R,cR/m)):R;};
         const pentData=sides.map((S,k)=>{
@@ -903,21 +1083,28 @@ const t=(()=>{
           const tau0=S.d0HasLen&&id0>1e-12?len(S.d0Vec)/id0:1,tau1=S.d1HasLen&&id1>1e-12?len(S.d1Vec)/id1:1;
           const aid0=idealArcSpeed(mul(c0,-1),mul(D0,-1)),aid1=idealArcSpeed(mul(c1,-1),mul(D4,-1));
           const atau0=a0Has&&aid0>1e-12?len(arr0Vec)/aid0:1,atau1=a1Has&&aid1>1e-12?len(arr1Vec)/aid1:1;
-          return {pts5:[P0,P1,P2,P3,P4],dirs5:[D0,D1,D2,D3,D4],tau0,tau1,atau0,atau1};
+          return {ptsFlat:Float64Array.of(...P0,...P1,...P2,...P3,...P4),dirsFlat:Float64Array.of(...D0,...D1,...D2,...D3,...D4),tau0,dtau:tau1-tau0,atau0,datau:atau1-atau0};
         });
-        function pentRibbonData(k,sArc){
-          const D=pentData[k],S=sides[k],u=c01(sArc),s=mapArcToBez(k,u),A=bez(edges[k],s),B=lagrange5(D.pts5,u),cVec=sub(B,A),fd=S.crossField.evalDir(s),f=fd.f;
-          const mA=(D.tau0+f*(D.tau1-D.tau0))*idealArcSpeed(cVec,fd.d),arrDir=unit(lagrange5(D.dirs5,f));
-          const mB=(D.atau0+f*(D.atau1-D.atau0))*idealArcSpeed(mul(cVec,-1),mul(arrDir,-1));
-          return [A,B,mul(fd.d,mA),mul(arrDir,mB)];
+        function pentRibbonInto(k,sArc,rib){
+          const D=pentData[k],S=sides[k],u=c01(sArc),s=mapArcToBez(k,u);
+          bezInto(edges[k],s,rib,0);lagrange5Into(D.ptsFlat,u,rib,3);
+          const cx=rib[3]-rib[0],cy=rib[4]-rib[1],cz=rib[5]-rib[2];
+          S.crossField.evalDirInto(s,fABuf);
+          const f=fABuf[9],mA=(D.tau0+f*D.dtau)*idealSpeedScalar(cx,cy,cz,fABuf[0],fABuf[1],fABuf[2]);
+          lagrange5Into(D.dirsFlat,f,vTmpA,0);
+          const al=Math.hypot(vTmpA[0],vTmpA[1],vTmpA[2]);
+          let ax=0,ay=0,az=0;if(al>1e-30){const inv=1/al;ax=vTmpA[0]*inv;ay=vTmpA[1]*inv;az=vTmpA[2]*inv;}
+          const mB=(D.atau0+f*D.datau)*idealSpeedScalar(-cx,-cy,-cz,-ax,-ay,-az);
+          rib[6]=fABuf[0]*mA;rib[7]=fABuf[1]*mA;rib[8]=fABuf[2]*mA;
+          rib[9]=ax*mB;rib[10]=ay*mB;rib[11]=az*mB;
         }
-        encSamplers=[0,1,2,3,4].map(k=>({k,fn:p=>pentRibbonData(k,p)}));
+        encSamplers=[0,1,2,3,4].map(k=>({k,fn:(p,rib)=>pentRibbonInto(k,p,rib)}));
         const alphaH=2/Math.cos(Math.PI/5),ds=new Float64Array(5),tmp=new Float64Array(3);
         evaluateInto=(x,y,out)=>{
           for(let i=0;i<5;i++){const L=lines[i];ds[i]=Math.abs(L[0]*x+L[1]*y+L[2]);}
           for(let i=0;i<5;i++)if(ds[i]<1e-12){
-            const dp=ds[(i+4)%5],dn=ds[(i+1)%5],p=bez(edges[i],mapArcToBez(i,dp/(dp+dn||1)));
-            out[0]=p[0];out[1]=p[1];out[2]=p[2];return out;
+            const dp=ds[(i+4)%5],dn=ds[(i+1)%5];
+            return bezInto(edges[i],mapArcToBez(i,dp/(dp+dn||1)),out,0);
           }
           let sumW=0,px=0,py=0,pz=0;
           for(let k=0;k<5;k++){
@@ -925,8 +1112,8 @@ const t=(()=>{
             sumW+=w;
             const dp=ds[(k+4)%5],dn=ds[(k+1)%5],s=dp/(dp+dn||1),d2=ds[(k+2)%5],d3=ds[(k+3)%5];
             const h=ds[k]/(ds[k]+alphaH*(d2*d3)/(d2+d3||1)||1);
-            const [A,B,da,db]=pentRibbonData(k,s);
-            hermiteEval(A,B,da,db,h,tmp);
+            pentRibbonInto(k,s,ribBuf);
+            hermiteRib(ribBuf,h,tmp);
             px+=tmp[0]*w;py+=tmp[1]*w;pz+=tmp[2]*w;
           }
           const inv=1/(sumW||1);out[0]=px*inv;out[1]=py*inv;out[2]=pz*inv;return out;
@@ -951,24 +1138,27 @@ const t=(()=>{
             inc(k,Math.min(...a)+Math.min(...b)-edges[0][3][k],Math.max(...a)+Math.max(...b)-edges[0][3][k]);
           }
         }else if(encSamplers){
-          const M=64,pad=[0,0,0];
+          const M=24,pad=[0,0,0],cur=new Float64Array(12),prev=new Float64Array(12),inv3=1/3;
           for(const sp of encSamplers){
             const ts=[];
             for(let i=0;i<=M;i++)ts.push(i/M);
             if(arcMaps&&sp.k>=0&&arcMaps[sp.k])for(const q of arcMaps[sp.k])ts.push(q.t);
             ts.sort((a,b)=>a-b);
-            let prevB=null;
+            let hasPrev=false;
             for(let i=0;i<ts.length;i++){
               if(i&&ts[i]-ts[i-1]<1e-12)continue;
-              const [pA,pB,da,db]=sp.fn(ts[i]);
-              const b1=[pA[0]+da[0]/3,pA[1]+da[1]/3,pA[2]+da[2]/3];
-              const b2=[pB[0]-db[0]/3,pB[1]-db[1]/3,pB[2]-db[2]/3];
-              const cur=[pA,b1,b2,pB];
+              sp.fn(ts[i],ribBuf);
               for(let k=0;k<3;k++){
-                inc(k,Math.min(pA[k],b1[k],b2[k],pB[k]),Math.max(pA[k],b1[k],b2[k],pB[k]));
-                if(prevB)for(let r=0;r<4;r++)pad[k]=Math.max(pad[k],0.5*Math.abs(cur[r][k]-prevB[r][k]));
+                const b0=ribBuf[k],b3=ribBuf[3+k],b1=b0+ribBuf[6+k]*inv3,b2=b3-ribBuf[9+k]*inv3;
+                cur[k]=b0;cur[3+k]=b1;cur[6+k]=b2;cur[9+k]=b3;
+                const mn=Math.min(b0,b1,b2,b3),mx=Math.max(b0,b1,b2,b3);
+                if(mn<lo[k])lo[k]=mn;if(mx>hi[k])hi[k]=mx;
+                if(hasPrev){
+                  const d0=Math.abs(b0-prev[k]),d1=Math.abs(b1-prev[3+k]),d2=Math.abs(b2-prev[6+k]),d3=Math.abs(b3-prev[9+k]);
+                  const dm=0.5*Math.max(d0,d1,d2,d3);if(dm>pad[k])pad[k]=dm;
+                }
               }
-              prevB=cur;
+              prev.set(cur);hasPrev=true;
             }
           }
           for(let k=0;k<3;k++){lo[k]-=pad[k];hi[k]+=pad[k];}
@@ -978,7 +1168,7 @@ const t=(()=>{
       }
       return {
         evaluate:evalArr,evaluateInto,differential:diff,tangents:diff,
-        boundaryTransverse,field:boundaryTransverse,enclosure,
+        boundaryTransverse,boundaryTransverseInto,field:boundaryTransverse,enclosure,
         edges,n,options,domain:dom,quadTranslation,quadRuled
       };
     },
@@ -1018,7 +1208,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
   const {dot,cross}=t,err=m=>new Error("SurfaceBuilder: "+m);
   const clamp=(x,lo,hi)=>Math.max(lo,Math.min(hi,x));
   function vecAngle(ax,ay,az,bx,by,bz){
-    const la=Math.hypot(ax,ay,az),lb=Math.hypot(bx,by,bz);
+    const la=Math.sqrt(ax*ax+ay*ay+az*az),lb=Math.sqrt(bx*bx+by*by+bz*bz);
     if(la<1e-18||lb<1e-18)return 0;
     return Math.acos(clamp((ax*bx+ay*by+az*bz)/(la*lb),-1,1));
   }
@@ -1026,20 +1216,21 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
     const ax=pos[3*a],ay=pos[3*a+1],az=pos[3*a+2];
     const ux=pos[3*b]-ax,uy=pos[3*b+1]-ay,uz=pos[3*b+2]-az;
     const vx=pos[3*c]-ax,vy=pos[3*c+1]-ay,vz=pos[3*c+2]-az;
-    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,l=Math.hypot(nx,ny,nz);
-    if(l>1e-24){out[0]=nx/l;out[1]=ny/l;out[2]=nz/l;return l;}
+    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,l=Math.sqrt(nx*nx+ny*ny+nz*nz);
+    if(l>1e-24){const inv=1/l;out[0]=nx*inv;out[1]=ny*inv;out[2]=nz*inv;return l;}
     out[0]=out[1]=out[2]=0;return 0;
   }
   function minTriSin(pos,a,b,c){
     const ax=pos[3*a],ay=pos[3*a+1],az=pos[3*a+2],bx=pos[3*b],by=pos[3*b+1],bz=pos[3*b+2],cx=pos[3*c],cy=pos[3*c+1],cz=pos[3*c+2];
     const ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az,wx=cx-bx,wy=cy-by,wz=cz-bz;
-    const la=Math.hypot(ux,uy,uz),lb=Math.hypot(vx,vy,vz),lc=Math.hypot(wx,wy,wz);
+    const la=Math.sqrt(ux*ux+uy*uy+uz*uz),lb=Math.sqrt(vx*vx+vy*vy+vz*vz),lc=Math.sqrt(wx*wx+wy*wy+wz*wz);
     if(la<1e-15||lb<1e-15||lc<1e-15)return 0;
-    const a2=Math.hypot(uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx);
+    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,a2=Math.sqrt(nx*nx+ny*ny+nz*nz);
     return Math.min(a2/(la*lb),a2/(la*lc),a2/(lb*lc));
   }
   function optimizeInteriorFlips(pos,uv,indices,boundaryCount,maxPasses=4){
     if(indices.length<6)return 0;
+    const numT=(indices.length/3)|0;
     const isBnd=(u,v)=>u<boundaryCount&&v<boundaryCount&&(Math.abs(u-v)===1||(u===0&&v===boundaryCount-1)||(v===0&&u===boundaryCount-1));
     const edgeToHalf=new Map,opp=new Int32Array(indices.length).fill(-1);
     const key=(u,v)=>u<v?u*4294967296+v:v*4294967296+u;
@@ -1047,9 +1238,21 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
       const tr=(h/3)|0,k=h%3,u=indices[h],v=indices[tr*3+(k+1)%3],ek=key(u,v),o=edgeToHalf.get(ek);
       if(o===undefined)edgeToHalf.set(ek,h);else{opp[h]=o;opp[o]=h;}
     }
-    const n1=new Float64Array(3),n2=new Float64Array(3),m1=new Float64Array(3),m2=new Float64Array(3),nb=new Float64Array(3);
+    const triN=new Float64Array(3*numT),triA=new Float64Array(numT),triS=new Float64Array(numT);
+    const updateTri=tr=>{
+      const o=3*tr,a=indices[o],b=indices[o+1],c=indices[o+2];
+      const ax=pos[3*a],ay=pos[3*a+1],az=pos[3*a+2],bx=pos[3*b],by=pos[3*b+1],bz=pos[3*b+2],cx=pos[3*c],cy=pos[3*c+1],cz=pos[3*c+2];
+      const ux=bx-ax,uy=by-ay,uz=bz-az,vx=cx-ax,vy=cy-ay,vz=cz-az,wx=cx-bx,wy=cy-by,wz=cz-bz;
+      const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,l=Math.sqrt(nx*nx+ny*ny+nz*nz);
+      triA[tr]=l;
+      if(l>1e-24){const inv=1/l;triN[o]=nx*inv;triN[o+1]=ny*inv;triN[o+2]=nz*inv;}else{triN[o]=triN[o+1]=triN[o+2]=0;}
+      const la=Math.sqrt(ux*ux+uy*uy+uz*uz),lb=Math.sqrt(vx*vx+vy*vy+vz*vz),lc=Math.sqrt(wx*wx+wy*wy+wz*wz);
+      triS[tr]=(la<1e-15||lb<1e-15||lc<1e-15)?0:Math.min(l/(la*lb),l/(la*lc),l/(lb*lc));
+    };
+    for(let tr=0;tr<numT;tr++)updateTri(tr);
+    const m1=new Float64Array(3),m2=new Float64Array(3);
     const uvCross=(a,b,c)=>(uv[2*b]-uv[2*a])*(uv[2*c+1]-uv[2*a+1])-(uv[2*b+1]-uv[2*a+1])*(uv[2*c]-uv[2*a]);
-    const nbDot=(oh,n)=>{if(oh<0)return 1;const tr=(oh/3)|0;return triNormal(pos,indices[3*tr],indices[3*tr+1],indices[3*tr+2],nb)>1e-24?dot(n,nb):1;};
+    const nbDot=(oh,nx,ny,nz)=>{if(oh<0)return 1;const tr=(oh/3)|0;if(triA[tr]<=1e-24)return 1;const o=3*tr;return nx*triN[o]+ny*triN[o+1]+nz*triN[o+2];};
     let flips=0;
     for(let pass=0;pass<maxPasses;pass++){
       let pf=0;
@@ -1059,14 +1262,16 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
         const a=indices[t0*3+k0],b=indices[t0*3+(k0+1)%3],c=indices[t0*3+(k0+2)%3],d=indices[t1*3+(k1+2)%3];
         if(a===d||b===c||c===d||isBnd(a,b))continue;
         if(!(uvCross(a,b,c)>0&&uvCross(b,a,d)>0&&uvCross(a,d,c)>1e-14&&uvCross(d,b,c)>1e-14))continue;
-        const a0=triNormal(pos,a,b,c,n1),a1=triNormal(pos,b,a,d,n2),b0=triNormal(pos,a,d,c,m1),b1=triNormal(pos,d,b,c,m2);
+        const b0=triNormal(pos,a,d,c,m1),b1=triNormal(pos,d,b,c,m2);
         if(b0<=1e-15||b1<=1e-15)continue;
+        const n1x=triN[3*t0],n1y=triN[3*t0+1],n1z=triN[3*t0+2],n2x=triN[3*t1],n2y=triN[3*t1+1],n2z=triN[3*t1+2];
+        const m1x=m1[0],m1y=m1[1],m1z=m1[2],m2x=m2[0],m2y=m2[1],m2z=m2[2];
         const h01=t0*3+(k0+1)%3,h02=t0*3+(k0+2)%3,h11=t1*3+(k1+1)%3,h12=t1*3+(k1+2)%3;
         const o01=opp[h01],o02=opp[h02],o11=opp[h11],o12=opp[h12];
-        const oldCos=a0>1e-24&&a1>1e-24?dot(n1,n2):-1,newCos=dot(m1,m2);
-        const oldMinCos=Math.min(oldCos,nbDot(o01,n1),nbDot(o02,n1),nbDot(o11,n2),nbDot(o12,n2));
-        const newMinCos=Math.min(newCos,nbDot(o11,m1),nbDot(o02,m1),nbDot(o12,m2),nbDot(o01,m2));
-        const oldSin=Math.min(minTriSin(pos,a,b,c),minTriSin(pos,b,a,d)),newSin=Math.min(minTriSin(pos,a,d,c),minTriSin(pos,d,b,c));
+        const oldCos=triA[t0]>1e-24&&triA[t1]>1e-24?(n1x*n2x+n1y*n2y+n1z*n2z):-1,newCos=m1x*m2x+m1y*m2y+m1z*m2z;
+        const oldMinCos=Math.min(oldCos,nbDot(o01,n1x,n1y,n1z),nbDot(o02,n1x,n1y,n1z),nbDot(o11,n2x,n2y,n2z),nbDot(o12,n2x,n2y,n2z));
+        const newMinCos=Math.min(newCos,nbDot(o11,m1x,m1y,m1z),nbDot(o02,m1x,m1y,m1z),nbDot(o12,m2x,m2y,m2z),nbDot(o01,m2x,m2y,m2z));
+        const oldSin=Math.min(triS[t0],triS[t1]),newSin=Math.min(minTriSin(pos,a,d,c),minTriSin(pos,d,b,c));
         const flip=(newMinCos>oldMinCos+0.004&&newSin>=oldSin*0.45)||(oldCos<0.7&&newCos>oldCos+0.05&&newSin>=oldSin*0.5)||(newSin>oldSin+0.03&&newMinCos>=oldMinCos-0.015)||(newCos>oldCos+0.005&&newMinCos>=oldMinCos-0.002&&newSin>=oldSin-0.02);
         if(!flip)continue;
         indices[t0*3]=a;indices[t0*3+1]=d;indices[t0*3+2]=c;
@@ -1076,6 +1281,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
         opp[t0*3+2]=o02;if(o02>=0)opp[o02]=t0*3+2;
         opp[t1*3]=o12;if(o12>=0)opp[o12]=t1*3;
         opp[t1*3+1]=o01;if(o01>=0)opp[o01]=t1*3+1;
+        updateTri(t0);updateTri(t1);
         flips++;pf++;
       }
       if(!pf)break;
@@ -1471,7 +1677,8 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
         out={uv:Float64Array.from(Z.uv),positions:Float64Array.from(Z.positions),indices:Uint32Array.from(tris),method:"tri-fan",limited:false};
       }else if(usePolar){
         const rightIds=Z.ids[axA],leftIds=Z.ids[axC].slice().reverse(),baseIds=Z.ids[axB];
-        const estInt=sc=>{let tot=0;for(let k=1;k<Nrows;k++)tot+=Math.max(1,Math.min(cBase,Math.round(k*cBase*sc/Nrows)))-1;return tot;};
+        const rFracAt=k=>{const {iA:iR,iB:iL}=polarPairs[k];return Math.max(k/Nrows,0.5*(tR[iR]+tL[iL]));};
+        const estInt=sc=>{let tot=0;for(let k=1;k<Nrows;k++)tot+=Math.max(1,Math.min(cBase,Math.round(rFracAt(k)*cBase*sc)))-1;return tot;};
         let sc=1,limited=false;
         if(estInt(1)>budget){
           let lo=0,hi=1;
@@ -1485,7 +1692,7 @@ position:e.position.slice(),exactTangent:e.exactTangent.slice(),originalSpanID:n
           else{
             const {iA:iR,iB:iL}=polarPairs[k],idR=rightIds[iR],idL=leftIds[iL];
             const uR=Z.uv[2*idR],vR=Z.uv[2*idR+1],uL=Z.uv[2*idL],vL=Z.uv[2*idL+1];
-            const mk=Math.max(1,Math.min(cBase,Math.round(k*cBase*sc/Nrows)));
+            const mk=Math.max(1,Math.min(cBase,Math.round(rFracAt(k)*cBase*sc)));
             const ids=[idR],ts=[0];
             for(let j=1;j<mk;j++){
               const s=j/mk,u=uR+(uL-uR)*s,v=vR+(vL-vR)*s,id=uvArr.length/2;
@@ -1834,16 +2041,16 @@ function patchCellTangents(data,build,boundary,wanted){
       const A=param?.get(boundary.get(side.keys[i-1])),B=param?.get(boundary.get(side.keys[i]));
       for(let probe=0;probe<patchProbeCount;probe++){
         const fraction=(probe+1)/(patchProbeCount+1),t=(1-fraction)*Math.min(a.t,b.t)+fraction*Math.max(a.t,b.t);
-        let transverse;
+        const off=interval*patchProbeWords+probe*3;
         if(!prepared){
           const seam=n.SurfacePatch.tangentVector(cp,reversed?1-t:t);
-          transverse=patchUnit(patchCross(plane,patchUnit(seam)));
+          const transverse=patchUnit(patchCross(plane,patchUnit(seam)));
+          values[off]=transverse[0];values[off+1]=transverse[1];values[off+2]=transverse[2];
         }else{
           const along=reversed?1-fraction:fraction;
           const nativeT=A.bezierT+(B.bezierT-A.bezierT)*along;
-          transverse=prepared.surface.kernel.boundaryTransverse(k,nativeT);
+          prepared.surface.kernel.boundaryTransverseInto(k,nativeT,values,off);
         }
-        values.set(transverse,interval*patchProbeWords+probe*3);
       }
     }
     result[edge]=values;
@@ -3188,7 +3395,7 @@ function quadSamplesMatch(fill,params){const refs=fill.loops[0],same=(a,b)=>{con
 // includes adaptive interior refinement when straight boundaries have few samples.
 function splineWorkerBudget(state,requested=1){
   let cpuCells=0,work=0;for(const index of state.dirty){if(state.quads[index])continue;cpuCells++;const cell=state.cells.fills[index];let boundary=0,angle=Math.max(1,+state.data.approximation?.angle||10);for(const loop of cell.loops)for(const ref of loop){boundary+=state.params.get(ref.edge)?.length||0;angle=Math.min(angle,Math.max(1,+state.data.segments[ref.edge]?.approximation?.angle||angle));}work+=boundary+Math.max(boundary*boundary/16,cell.planar?0:(90/angle)**2);}
-  return {cpuCells,estimatedWork:work,threads:Math.max(1,Math.min(cpuCells,Math.max(1,Math.floor(+requested)||1),Math.floor(work/512)))};
+  return {cpuCells,estimatedWork:work,threads:Math.max(1,Math.min(cpuCells,Math.max(1,Math.floor(+requested)||1),Math.floor(work/1536)))};
 }
 
 function prepareFresh(data,resolved=null,displaySamples=null){
@@ -20965,11 +21172,11 @@ window.FrameSpline=(()=>{
       const segments={},vertices={};
       for(const id of changed){const e=data.segments[id];if(!e){patch=null;break;}segments[id]=e;vertices[e.a]=data.vertices[e.a];vertices[e.b]=data.vertices[e.b];patch={segments,vertices,angle:data.approximation?.angle};}
     }
-    try{let plan=await run(0,'prepare',{key,baseToken,threads,displaySamples,completeSingle:true,completeParallel:true,cacheLimit:group?.cacheLimit??coldBuilds?.cacheLimit,...patch?{patch}:resolved?.generation?{generation:resolved.generation}:{data,resolved}});if(plan.missingBase||plan.missingGeneration)plan=await run(0,'prepare',{data,key,baseToken,threads,displaySamples,completeSingle:true,completeParallel:true,cacheLimit:group?.cacheLimit??coldBuilds?.cacheLimit});if(resolved?.generation)resolvedCages.delete(data);if(plan.completed){const result=plan.completed;result.cellBindings=plan.cellBindings;result.report.workers=result.unchanged?0:plan.workerBudget.threads;result.report.workerBudget=plan.workerBudget;result.report.singleMessage=true;if(plan.parallelWorkers)result.report.workerAssembly=true;result.report.buildMs=performance.now()-started;if(result.token)publishedCages.set(data,{key,token:result.token});return result;}const indices=plan.dirty,workers=plan.chunks.length,chunks=plan.chunks;
+    try{let plan=await run(0,'prepare',{key,baseToken,threads,displaySamples,completeSingle:true,completeParallel:true,cacheLimit:group?.cacheLimit??coldBuilds?.cacheLimit,...patch?{patch}:resolved?.generation?{generation:resolved.generation}:{data,resolved}});if(plan.missingBase||plan.missingGeneration)plan=await run(0,'prepare',{data,key,baseToken,threads,displaySamples:surfaceDisplaySamples(data),completeSingle:true,completeParallel:true,cacheLimit:group?.cacheLimit??coldBuilds?.cacheLimit});if(resolved?.generation)resolvedCages.delete(data);if(plan.completed){const result=plan.completed;result.cellBindings=plan.cellBindings;result.report.workers=result.unchanged?0:plan.workerBudget.threads;result.report.workerBudget=plan.workerBudget;result.report.singleMessage=true;if(plan.parallelWorkers)result.report.workerAssembly=true;result.report.buildMs=performance.now()-started;if(!group&&result.token)publishedCages.set(data,{key,token:result.token});return result;}const indices=plan.dirty,workers=plan.chunks.length,chunks=plan.chunks;
     if(!indices.length&&!plan.forceFull){await run(0,'release');return {unchanged:true,cellBindings:plan.cellBindings,report:{cells:plan.cellCount,affectedCells:0,cachedCells:plan.cellCount,builtCells:0,resolverReused:true,workers:0,diagnostics:plan.diagnostics,buildMs:performance.now()-started}};}
     const batches=await Promise.all([run(0,'batch',{indices:chunks[0]}),...plan.jobs.map((job,i)=>run(i+1,'buildCells',job))]);
     const parts=batches.flat(),buffers=[];for(const p of parts)if(p.cell)buffers.push(p.cell.positions.buffer,p.cell.indices.buffer);
-    const result=await run(0,'assemble',{parts},buffers);await run(0,'release');result.cellBindings=plan.cellBindings;result.report.workers=workers;result.report.workerBudget=plan.workerBudget;result.report.buildMs=performance.now()-started;if(result.token)publishedCages.set(data,{key,token:result.token});return result;
+    const result=await run(0,'assemble',{parts},buffers);await run(0,'release');result.cellBindings=plan.cellBindings;result.report.workers=workers;result.report.workerBudget=plan.workerBudget;result.report.buildMs=performance.now()-started;if(!group&&result.token)publishedCages.set(data,{key,token:result.token});return result;
     }catch(error){await run(0,'forget',{key}).catch(()=>{});throw error;}
   }
 
@@ -21055,7 +21262,7 @@ window.FrameSpline=(()=>{
     if(n.type==='spline')n.params={'angle approximation':s.data?.approximation?.angle||n.params['angle approximation']||10};if(s.data)n.splineData=s.data;else delete n.splineData;bakedHashes.add(n.nativeHash);}
   const isEditing=()=>!!(edit?.drag||drawDrag||transformEdit||window.frameEngine?.transforming);
   let uniteAfterGesture=false;
-  function request(){if(window.frameEngine)FrameUnite.retain();if(!states.size&&!nodes.some(n=>supported.has(n.type)||special.has(n.type)))return;dirty=true;if(!timer&&!running)timer=setTimeout(()=>{timer=0;flush(true).catch(fileOperationError);},16);}
+  function request(){if(window.frameEngine)FrameUnite.retain();if(!states.size&&!nodes.some(n=>supported.has(n.type)||special.has(n.type)))return;dirty=true;if(!timer&&!running)timer=setTimeout(()=>{timer=0;flush(true).catch(fileOperationError);},isEditing()?0:16);}
   function requireEvaluationScene(engine,space){if(engine.scene===space&&!space.gpu?.dead)return;const loss=space.gpu?.loss;throw new DOMException(loss?(loss.message||'GPU device was lost: '+loss.reason):'Native scene changed during spline evaluation','AbortError');}
   async function flush(live=false){await boxTask;if(!dirty&&!timer&&!running){window.frameEngine?.flushReplicaPublication?.();return;}if(isEditing()&&!live){dirty=true;window.frameEngine?.flushReplicaPublication?.();return;}if(running)return running;if(timer){clearTimeout(timer);timer=0;}const engine=window.frameEngine;if(!engine?.scene||!states.size&&!nodes.some(n=>supported.has(n.type)||special.has(n.type)))return;const evaluationSpace=engine.scene;
     if(engine.restoringSplines)beginColdBuilds();
@@ -35617,7 +35824,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       publishMaterials?.();if(n.type==='spline_patch')next.patchCage=patchCageCoverage(n,next);
       if(old)publishTopology(gpu,[{mesh:old,next}]);else{scene.meshes.push(next);publishTopology(gpu,[]);}n.engineIndex=scene.meshes.findIndex(m=>m.hashId===n.nativeHash);
       if(splineLoadBatch){poseSplineLoadMesh(old||next,objectWorld(n.nativeHash));return true;}
-      syncMaterials();if(splineRecordBatch?.space!==space&&(!old||!FrameSpline.isEditing()))frameSyncEngineVisibility();syncPoseWorld();nativeSceneStats('Spline surface');canvas.dataset.splineBuild=JSON.stringify(result.report);deferHoverMaps();await draw(true);return true;
+      syncMaterials();if(splineRecordBatch?.space!==space&&(!old||!FrameSpline.isEditing()))frameSyncEngineVisibility();syncPoseWorld();nativeSceneStats('Spline surface');canvas.dataset.splineBuild=JSON.stringify(result.report);deferHoverMaps();if(splineRecordBatch?.space===space)draw(true);else await draw(true);return true;
     }
     async function ensureSplinePipelines(){
       if(splinePipelines)return splinePipelines;if(splinePipelinePromise)return splinePipelinePromise;const r=renderer,d=r.device;
