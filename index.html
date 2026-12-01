@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 01 dec 21:58">
+<meta name="frame-version" content="2026 01 dec 22:42">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -42,11 +42,11 @@ background:hsl(var(--h),var(--s),var(--l));pointer-events:none;position:relative
 .me-inp{width:100%;background:#111;border:0;border-radius:4px;height:16px;color:#aaa;font:inherit;
 padding:0 3px;outline:none;cursor:nesw-resize;user-select:none;-webkit-user-select:none;-moz-appearance:textfield;box-sizing:border-box}
 .me-inp::-webkit-outer-spin-button,.me-inp::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-.me-bottom{position:relative;margin-top:7px;display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;grid-template-areas:"params pal" "params tex";column-gap:1px;row-gap:6px;align-items:start;align-content:start}
-.me-params{grid-area:params;display:grid;grid-template-columns:max-content 50px;column-gap:8px;row-gap:3px;align-items:center;justify-content:start;margin-top:0}
+.me-bottom{position:relative;margin-top:7px;display:block}
+.me-params{display:grid;grid-template-columns:max-content 50px;column-gap:8px;row-gap:3px;align-items:center;justify-content:start;margin-top:0}
 .me-plab{white-space:nowrap}
-.me-params .me-scalar-label{grid-column:1 / 3;padding-left:0;left:0}
-.me-pal{grid-area:pal;display:grid;grid-template-columns:repeat(7,15px);grid-auto-rows:16px;width:105px;margin:0;justify-self:end}
+.me-params .me-scalar-label{grid-column:1 / 4;padding-left:0;left:0}
+.me-pal{position:absolute;top:0;right:0;display:grid;grid-template-columns:repeat(7,15px);grid-auto-rows:16px;width:105px;margin:0}
 .me-pal .sw{width:15px;height:16px;cursor:pointer}
 .me-pal .sw:hover{outline:1px solid #fff;outline-offset:-1px}
 .me-tex-col{grid-area:tex;display:flex;flex-direction:row;gap:0;justify-self:end;position:relative;top:-3px;left:-2px}
@@ -71,8 +71,8 @@ dialog{width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 24px);padding
 .attr-ctrl:has(> .attr-btn){min-width:min-content;flex-wrap:wrap}
 .attr-inp{width:70px;min-width:70px;max-width:70px;flex:0 0 70px;background:linear-gradient(to left,#111 0,#111 48px,rgba(17,17,17,0) 64px,rgba(17,17,17,0) 100%)}.attr-inp3{width:50px;min-width:50px;max-width:50px;flex:0 0 50px}.attr-inp,.attr-inp3{height:18px;line-height:14px;padding:2px 4px;cursor:nesw-resize;user-select:text}.attr-inp:focus,.attr-inp3:focus,.me-inp:focus,.val:focus,.tl-inp:focus{cursor:text}
 .val{width:100%;min-width:0;max-width:none;height:16px;line-height:16px;cursor:nesw-resize;color:#d8d8d8}.tl-inp{width:30px;min-width:28px;max-width:none;flex:1}.frame-psr-head{padding:0;height:20px;grid-template-columns:10px 1fr 1fr 1fr;column-gap:2px}.frame-psr-head button{padding:0 3px;border:1px solid transparent;line-height:18px;text-align:center}.frame-psr-head button,.ulab{color:#8a8a8a}
-#matPreview{border-radius:50%;background:transparent}.me-hsl{grid-template-columns:14px 1fr 50px;grid-template-rows:repeat(3,16px);gap:3px 4px;align-items:center}.me-inp{width:50px;min-width:50px;max-width:50px;height:16px;line-height:16px;text-align:right;padding:0 3px}#gradH,#gradS,#gradL,.me-swatch{grid-column:2}#inpH,#inpS,#inpL{grid-column:3}.frame-hsl-label{grid-column:1;color:#8a8a8a;font:14px/16px ui-monospace,Menlo,Consolas,monospace;cursor:pointer}.me-swatch{box-sizing:content-box;position:relative;left:auto;top:auto;bottom:auto;grid-row:1/4}.me-params{position:relative;grid-template-columns:18px max-content 48px;column-gap:2px;grid-auto-rows:16px;row-gap:3px;align-items:center}.me-params .me-inp{width:48px;min-width:48px;max-width:48px;position:relative;left:-1px}.me-plab{color:#aaa;line-height:16px;padding-left:1px;position:relative;left:1px}.mat-card{height:78px}.mat-card canvas{border-radius:50%;display:block;margin:0 auto}.mat-card input{width:var(--field-width);height:var(--row-height);line-height:var(--row-line);padding:0}.mat-card:hover{background:#333}
-.me-preview{position:relative;width:53px;height:53px;border-radius:50%}.me-tex-btn{position:relative;background-size:cover;background-position:center;width:26px;height:22px;display:flex;align-items:center;justify-content:center;padding:0;background:#292929;border:0;border-radius:0;cursor:pointer}.me-tex-btn:hover{background:#3a3a3a}.me-tex-btn svg{width:32px;height:32px}.me-preview .me-tex-btn{position:absolute;right:0;bottom:0}.me-params .me-tex-btn{top:-1px;width:18px;height:16px;background-size:cover;background-position:center}.me-params .me-tex-btn svg{width:18px;height:16px;flex:none}.me-tex-btn[data-asset]{outline:1px solid #444}.me-tex-btn[data-asset]::before{content:'';position:absolute;inset:1px;background:transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M2 2L18 18M18 2L2 18' fill='none' stroke='white' stroke-width='1.2'/%3E%3C/svg%3E") center/20px 20px no-repeat;pointer-events:none}.me-params .me-tex-btn[data-asset]::before{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 12'%3E%3Cpath d='M1 1L13 11M13 1L1 11' fill='none' stroke='white' stroke-width='1.2'/%3E%3C/svg%3E");background-size:14px 12px}.me-tex-btn[data-channel]::after{content:attr(data-channel);position:absolute;left:0;bottom:0;font-size:10px!important;line-height:10px;background:#1119;pointer-events:none}#btnNormalY{position:absolute;left:52px;top:0;width:21px;height:16px;padding:0;margin:0;font:inherit;color:#aaa;background:#292929;border:0;cursor:pointer}#btnNormalY:hover{background:#3a3a3a}.me-params>[hidden]{display:none!important}#btnAOTex{grid-row:var(--ao-row,6);grid-column:1}#aoLab{grid-row:var(--ao-row,6);grid-column:2}#aoSpace{grid-row:var(--ao-row,6);grid-column:3}
+#matPreview{border-radius:50%;background:transparent}.me-hsl{grid-template-columns:14px 1fr 50px;grid-template-rows:repeat(3,16px);gap:3px 4px;align-items:center}.me-inp{width:50px;min-width:50px;max-width:50px;height:16px;line-height:16px;text-align:right;padding:0 3px}#gradH,#gradS,#gradL,.me-swatch{grid-column:2}#inpH,#inpS,#inpL{grid-column:3}.frame-hsl-label{grid-column:1;color:#8a8a8a;font:14px/16px ui-monospace,Menlo,Consolas,monospace;cursor:pointer}.me-swatch{box-sizing:content-box;position:relative;left:auto;top:auto;bottom:auto;grid-row:1/4}.me-params{position:relative;grid-template-columns:18px 71px 24px 22px 24px;column-gap:2px;grid-auto-rows:16px;row-gap:3px;align-items:center}.me-params .me-tex-btn{grid-column:1}.me-params .me-plab{grid-column:2}.me-params .me-wide-lab{grid-column:2 / 4}.me-params .me-scalar-label{grid-column:1 / 4}.me-params .me-inp{grid-column:3 / 5;width:48px;min-width:48px;max-width:48px;position:relative;left:-1px}.me-params .me-wide-inp{grid-column:4 / 6}.me-plab{color:#aaa;line-height:16px;padding-left:1px;position:relative;left:1px}.mat-card{height:78px}.mat-card canvas{border-radius:50%;display:block;margin:0 auto}.mat-card input{width:var(--field-width);height:var(--row-height);line-height:var(--row-line);padding:0}.mat-card:hover{background:#333}
+.me-preview{position:relative;width:53px;height:53px;border-radius:50%}.me-tex-btn{position:relative;background-size:cover;background-position:center;width:26px;height:22px;display:flex;align-items:center;justify-content:center;padding:0;background:#292929;border:0;border-radius:0;cursor:pointer}.me-tex-btn:hover{background:#3a3a3a}.me-tex-btn svg{width:32px;height:32px}.me-preview .me-tex-btn{position:absolute;right:0;bottom:0}.me-params .me-tex-btn{top:-1px;width:18px;height:16px;background-size:cover;background-position:center}.me-params .me-tex-btn svg{width:18px;height:16px;flex:none}.me-tex-btn[data-asset]{outline:1px solid #444}.me-tex-btn[data-asset]::before{content:'';position:absolute;inset:1px;background:transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M2 2L18 18M18 2L2 18' fill='none' stroke='white' stroke-width='1.2'/%3E%3C/svg%3E") center/20px 20px no-repeat;pointer-events:none}.me-params .me-tex-btn[data-asset]::before{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 12'%3E%3Cpath d='M1 1L13 11M13 1L1 11' fill='none' stroke='white' stroke-width='1.2'/%3E%3C/svg%3E");background-size:14px 12px}.me-tex-btn[data-channel]::after{content:attr(data-channel);position:absolute;left:0;bottom:0;font-size:10px!important;line-height:10px;background:#1119;pointer-events:none}#btnNormalY{position:absolute;left:52px;top:0;width:21px;height:16px;padding:0;margin:0;font:inherit;color:#aaa;background:#292929;border:0;cursor:pointer}#btnNormalY:hover{background:#3a3a3a}.me-params>[hidden]{display:none!important}#btnAOTex{grid-row:var(--ao-row,6);grid-column:1}#aoLab{grid-row:var(--ao-row,6);grid-column:2 / 4}#aoSpace{grid-row:var(--ao-row,6);grid-column:4 / 6}
 #panel,#panels,.panel-content{background:#1d1d1d}#obWrap,#obScroll,#helpDialog{background:#1d1d1d}.tabbtn.on{background:#1d1d1d}#tabstrip{cursor:ns-resize;touch-action:none}#obWrap{min-height:40px}.ob-dragging,.ob-dragging *{cursor:var(--ob-cur)!important}
 #gradH{background:linear-gradient(to right,hsl(calc(var(--h) - 30),var(--s),var(--l)),hsl(var(--h),var(--s),var(--l)),hsl(calc(var(--h) + 30),var(--s),var(--l)))}#gradS{background:linear-gradient(to right,hsl(var(--h),calc(var(--s) - 50%),var(--l)),hsl(var(--h),var(--s),var(--l)),hsl(var(--h),calc(var(--s) + 50%),var(--l)))}#gradL{background:linear-gradient(to right,hsl(var(--h),var(--s),calc(var(--l) - 25%)),hsl(var(--h),var(--s),var(--l)),hsl(var(--h),var(--s),calc(var(--l) + 25%)))}
 .menu-item{height:var(--row-height);line-height:var(--row-line);padding:2px 12px}.menu-sep{display:none}#menu{box-shadow:none;min-width:140px}.menu-item:disabled{opacity:1;color:#707070}.menu-item:disabled:hover{background:transparent}
@@ -231,13 +231,12 @@ html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-en
 <button class="me-tex-btn" id="btnEmissiveTex" data-map="emissionAsset" aria-label="Emissive texture"></button><span class="me-plab">Emissive</span><input class="me-inp" id="inpEmm" value="0.0" spellcheck="false" autocomplete="off">
 <button class="me-tex-btn" id="btnRoughnessTex" data-map="roughAsset" aria-label="Roughness texture"></button><span class="me-plab">Roughness</span><input class="me-inp" id="inpRough" value="50.0" spellcheck="false" autocomplete="off">
 <button class="me-tex-btn" id="btnMetalnessTex" data-map="metalAsset" aria-label="Metalness texture"></button><span class="me-plab">Metalness</span><input class="me-inp" id="inpMetal" value="0.0" spellcheck="false" autocomplete="off">
-<button class="me-tex-btn" id="btnOpacityTex" data-map="opacityMap" aria-label="Opacity texture"></button><span class="me-plab">Opacity</span><input class="me-inp" id="inpOpac" value="0.0" spellcheck="false" autocomplete="off">
-<button class="me-tex-btn" id="btnNormalTex" data-map="normalAsset" aria-label="Normal texture"></button><span class="me-plab" id="bumpLab">Normal <button id="btnNormalY" type="button" title="Normal convention: OpenGL" aria-label="Normal convention: OpenGL">+Y</button></span><input class="me-inp" id="inpBump" value="100" spellcheck="false" autocomplete="off" hidden>
-<button class="me-tex-btn" id="btnAOTex" data-map="aoAsset" aria-label="AO texture"></button><span class="me-plab" id="aoLab">AO</span><span id="aoSpace"></span>
-<span class="me-plab me-scalar-label" title="Index of refraction">IOR</span><input class="me-inp" id="inpIor" value="1.500" spellcheck="false" autocomplete="off">
-<span class="me-plab me-scalar-label" title="Diffuse transmission through a surface (%)">Translucency</span><input class="me-inp" id="inpTranslucency" value="0.0" spellcheck="false" autocomplete="off">
-<span class="me-plab me-scalar-label" title="Subsurface scattering weight (%)">SSS</span><input class="me-inp" id="inpSss" value="0.0" spellcheck="false" autocomplete="off">
-<span class="me-plab me-scalar-label" title="Mean free path in millimetres">SSS radius</span><input class="me-inp" id="inpSssRadius" value="1.00" spellcheck="false" autocomplete="off">
+<button class="me-tex-btn" id="btnOpacityTex" data-map="opacityMap" aria-label="Transparency texture"></button><span class="me-plab me-wide-lab" title="Surface transparency / glass transmission (%)">Transparency</span><input class="me-inp me-wide-inp" id="inpOpac" value="0.0" spellcheck="false" autocomplete="off">
+<button class="me-tex-btn" id="btnNormalTex" data-map="normalAsset" aria-label="Normal texture"></button><span class="me-plab me-wide-lab" id="bumpLab">Normal <button id="btnNormalY" type="button" title="Normal convention: OpenGL" aria-label="Normal convention: OpenGL">+Y</button></span><input class="me-inp me-wide-inp" id="inpBump" value="100" spellcheck="false" autocomplete="off" hidden>
+<button class="me-tex-btn" id="btnAOTex" data-map="aoAsset" aria-label="AO texture"></button><span class="me-plab me-wide-lab" id="aoLab">AO</span><span id="aoSpace"></span>
+<span class="me-plab me-scalar-label" title="Index of refraction">IOR</span><input class="me-inp me-wide-inp" id="inpIor" value="1.500" spellcheck="false" autocomplete="off">
+<span class="me-plab me-scalar-label" title="Subsurface scattering weight (%)">SSS</span><input class="me-inp me-wide-inp" id="inpSss" value="0.0" spellcheck="false" autocomplete="off">
+<span class="me-plab me-scalar-label" title="Mean free path in millimetres">SSS radius</span><input class="me-inp me-wide-inp" id="inpSssRadius" value="1.00" spellcheck="false" autocomplete="off">
 </div>
 
 </div>
@@ -9165,7 +9164,8 @@ function buildChildPairBLAS(positions, packedNormals, renderIndices, partFaceSta
       boundsMin: [0, 0, 0],
       boundsMax: [0, 0, 0],
       nodeCount: 1,
-      triCount: 0
+      triCount: 0,
+      isClosed: false
     };
   }
   const srcV0 = new Float32Array(totalTris * 3);
@@ -9180,6 +9180,8 @@ function buildChildPairBLAS(positions, packedNormals, renderIndices, partFaceSta
 
   let gMinX = Infinity, gMinY = Infinity, gMinZ = Infinity;
   let gMaxX = -Infinity, gMaxY = -Infinity, gMaxZ = -Infinity;
+  // O(1)-memory oriented closed-manifold check: paired directed edges (u->v, v->u) cancel to zero.
+  let edgeSum1 = 0, edgeSum2 = 0, signedVol6 = 0;
   let tOut = 0;
   for (let p = 0; p < partCounts.length; p++) {
     const packed = packedNormals[p], indices = renderIndices[p], faceBase = partFaceStarts[p];
@@ -9187,10 +9189,24 @@ function buildChildPairBLAS(positions, packedNormals, renderIndices, partFaceSta
     for (let f = 0; f < tris; f++) {
       const c = f * 3;
       const a0 = indices[c], a1 = indices[c + 1], a2 = indices[c + 2];
-      const v0 = packed[a0 * 2] * 3, v1 = packed[a1 * 2] * 3, v2 = packed[a2 * 2] * 3;
+      const lv0 = packed[a0 * 2], lv1 = packed[a1 * 2], lv2 = packed[a2 * 2];
+      const v0 = lv0 * 3, v1 = lv1 * 3, v2 = lv2 * 3;
       const x0 = positions[v0], y0 = positions[v0 + 1], z0 = positions[v0 + 2];
       const x1 = positions[v1], y1 = positions[v1 + 1], z1 = positions[v1 + 2];
       const x2 = positions[v2], y2 = positions[v2 + 1], z2 = positions[v2 + 2];
+      for (let e = 0; e < 3; e++) {
+        const ea = e === 0 ? lv0 : (e === 1 ? lv1 : lv2);
+        const eb = e === 0 ? lv1 : (e === 1 ? lv2 : lv0);
+        const s = ea < eb ? 1 : -1;
+        const lo = ea < eb ? ea : eb, hi = ea < eb ? eb : ea;
+        let h1 = Math.imul(lo ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(hi ^ 0xc2b2ae35, 0x27d4eb2d);
+        h1 = Math.imul(h1 ^ (h1 >>> 15), 0x2c1b3c6d);
+        let h2 = Math.imul(hi ^ 0x517cc1b7, 0x1b873593) ^ Math.imul(lo ^ 0x165667b1, 0xcc9e2d51);
+        h2 = Math.imul(h2 ^ (h2 >>> 16), 0x846ca68b);
+        edgeSum1 = (edgeSum1 + s * (h1 | 0)) | 0;
+        edgeSum2 = (edgeSum2 + s * (h2 | 0)) | 0;
+      }
+      signedVol6 += x0 * (y1 * z2 - z1 * y2) + y0 * (z1 * x2 - x1 * z2) + z0 * (x1 * y2 - y1 * x2);
       const o3 = tOut * 3;
       srcV0[o3] = x0; srcV0[o3 + 1] = y0; srcV0[o3 + 2] = z0;
       srcE1[o3] = x1 - x0; srcE1[o3 + 1] = y1 - y0; srcE1[o3 + 2] = z1 - z0;
@@ -9385,7 +9401,8 @@ function buildChildPairBLAS(positions, packedNormals, renderIndices, partFaceSta
     boundsMin: [gMinX, gMinY, gMinZ],
     boundsMax: [gMaxX, gMaxY, gMaxZ],
     nodeCount,
-    triCount: totalTris
+    triCount: totalTris,
+    isClosed: totalTris >= 4 && edgeSum1 === 0 && edgeSum2 === 0 && Math.abs(signedVol6) > 1e-6
   };
 }
 self.onmessage = e => {
@@ -9718,6 +9735,7 @@ const INST_TRANSPARENT: u32 = 4u;
 const INST_EMISSIVE: u32 = 8u;
 const INST_HAS_UV: u32 = 16u;
 const INST_HAS_PROJ: u32 = 32u;
+const INST_CLOSED_SOLID: u32 = 64u;
 const MAT_MASK: u32 = 1u;
 const MAT_BLEND: u32 = 2u;
 const MAT_GLASS: u32 = 4u;
@@ -9905,7 +9923,9 @@ fn alphaTestHit(instBase: u32, m0: vec4u, m1: vec4u, origFace: u32, localPos: ve
   let maps = matLights[mb + 2u];
   let chs = matLights[mb + 4u];
   let opts = matLights[mb + 5u];
-  var alpha = 1.0 - surf.z;
+  let isMask = (matFlags & MAT_MASK) != 0u;
+  // MAT_MASK multiplies (1 - transparency) per glTF MASK; MAT_BLEND tests texture coverage only (scalar transparency uses MAT_GLASS).
+  var alpha = select(1.0, 1.0 - surf.z, isMask);
   let sharedAlpha = (matFlags & MAT_SHARED_ALPHA) != 0u;
   if (m0.z != 0xffffffffu) {
     let at = m0.z + origFace * 6u;
@@ -10122,6 +10142,97 @@ fn traceClosest(rayO: vec3f, rayD: vec3f, tLimit: f32, rng: ptr<function, u32>) 
   return hit;
 }
 
+// --- Fast single-instance BLAS closest-hit ray (for smart SSS thickness probe & bounded random walk, skips TLAS!) ---
+fn traceInstance(instIdx: u32, rayO: vec3f, rayD: vec3f, tLimit: f32, rng: ptr<function, u32>) -> HitInfo {
+  var hit = HitInfo(tLimit, 0.0, 0.0, 0xffffffffu, 0xffffffffu);
+  let ib = instIdx * 11u;
+  let m0 = instMeta0(ib);
+  let m1 = instMeta1(ib);
+  let alphaCheck = (m1.y & INST_ALPHA_TEST) != 0u;
+  let lO = instInvPoint(ib, rayO);
+  let lD = instInvDir(ib, rayD);
+  let lInvD = safeInvDir(lD);
+  let lNegO = -lO * lInvD;
+  let blasBase = m0.x;
+  let triBase = m0.y;
+  var bStack: array<u32, 28>;
+  var bSp: u32 = 0u;
+  var bNode: u32 = blasBase;
+  loop {
+    let bo = bNode << 2u;
+    let bl0 = blasNodes[bo];
+    let bl1 = blasNodes[bo + 1u];
+    let br0 = blasNodes[bo + 2u];
+    let br1 = blasNodes[bo + 3u];
+    let blChild = bitcast<u32>(bl0.w);
+    let blCnt = bitcast<u32>(bl1.w);
+    let brChild = bitcast<u32>(br0.w);
+    let brCnt = bitcast<u32>(br1.w);
+    let btL = select(1e30, hitAABB(bl0.xyz, bl1.xyz, lInvD, lNegO, hit.t), blCnt != 0xffffffffu);
+    let btR = select(1e30, hitAABB(br0.xyz, br1.xyz, lInvD, lNegO, hit.t), brCnt != 0xffffffffu);
+    let firstB = select(0u, 1u, btR < btL);
+    for (var passB = 0u; passB < 2u; passB++) {
+      let bs = (firstB + passB) & 1u;
+      let bCnt = select(blCnt, brCnt, bs == 1u);
+      let bt = select(btL, btR, bs == 1u);
+      if (bCnt == 0u || bCnt == 0xffffffffu || bt >= hit.t) { continue; }
+      let bChild = select(blChild, brChild, bs == 1u);
+      for (var ti = 0u; ti < bCnt; ti++) {
+        let triIdx = triBase + bChild + ti;
+        let tg = triIdx * 3u;
+        let v0f = triGeom[tg];
+        let e1 = triGeom[tg + 1u].xyz;
+        let e2 = triGeom[tg + 2u].xyz;
+        let pvec = cross(lD, e2);
+        let det = dot(e1, pvec);
+        if (abs(det) > 1e-20) {
+          let invDet = 1.0 / det;
+          let tvec = lO - v0f.xyz;
+          let u = dot(tvec, pvec) * invDet;
+          if (u >= -1e-6 && u <= 1.000001) {
+            let qvec = cross(tvec, e1);
+            let v = dot(lD, qvec) * invDet;
+            if (v >= -1e-6 && u + v <= 1.000001) {
+              let t = dot(e2, qvec) * invDet;
+              if (t > 0.0 && t < hit.t) {
+                let cu = clamp(u, 0.0, 1.0);
+                let cv = clamp(v, 0.0, 1.0 - cu);
+                var accept = true;
+                if (alphaCheck) {
+                  accept = alphaTestHit(ib, m0, m1, bitcast<u32>(v0f.w), v0f.xyz + e1 * cu + e2 * cv, cu, cv, rng, false);
+                }
+                if (accept) {
+                  hit.t = t; hit.u = cu; hit.v = cv; hit.instIdx = instIdx; hit.triIdx = triIdx;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    let goL = blCnt == 0u && btL < hit.t;
+    let goR = brCnt == 0u && btR < hit.t;
+    if (goL && goR) {
+      if (btL <= btR) {
+        if (bSp < 27u) { bStack[bSp] = blasBase + brChild; bSp++; }
+        bNode = blasBase + blChild;
+      } else {
+        if (bSp < 27u) { bStack[bSp] = blasBase + blChild; bSp++; }
+        bNode = blasBase + brChild;
+      }
+    } else if (goL) {
+      bNode = blasBase + blChild;
+    } else if (goR) {
+      bNode = blasBase + brChild;
+    } else {
+      if (bSp == 0u) { break; }
+      bSp--;
+      bNode = bStack[bSp];
+    }
+  }
+  return hit;
+}
+
 // --- Fast Shadow / Transmittance ray (front-to-back ordered any-hit early exit + dielectric glass tinting!) ---
 fn traceShadowTransmittance(rayO: vec3f, rayD: vec3f, tMax: f32, rng: ptr<function, u32>) -> vec3f {
   if ((params.counts.w & FLAG_HAS_TLAS) == 0u) { return vec3f(1.0); }
@@ -10219,10 +10330,13 @@ fn traceShadowTransmittance(rayO: vec3f, rayD: vec3f, tMax: f32, rng: ptr<functi
                         let mb = matId << 3u;
                         let mf = bitcast<u32>(matLights[mb + 7u].y);
                         if ((mf & MAT_GLASS) != 0u) {
-                          let tr = matLights[mb + 1u].z;
+                          let surf = matLights[mb + 1u];
+                          let tr = clamp(surf.z, 0.0, 1.0) * (1.0 - clamp(surf.y, 0.0, 1.0));
                           let col = matLights[mb].rgb;
-                          let r0f = (matLights[mb + 6u].z - 1.0) / (matLights[mb + 6u].z + 1.0);
-                          trans *= mix(vec3f(0.0), sqrt(max(col, vec3f(0.05))) * (1.0 - r0f * r0f), tr);
+                          let ior = select(1.5, matLights[mb + 6u].z, matLights[mb + 6u].z >= 1.0);
+                          let r0f = (ior - 1.0) / (ior + 1.0);
+                          let wallTint = pow(max(col, vec3f(0.05)), vec3f(0.35));
+                          trans *= mix(vec3f(0.0), wallTint * (1.0 - r0f * r0f), tr);
                           if (max(trans.r, max(trans.g, trans.b)) < 0.01) { return vec3f(0.0); }
                           continue;
                         }
@@ -10361,8 +10475,8 @@ fn fresnelDielectric(cosI_in: f32, etaI: f32, etaT: f32) -> f32 {
   return 0.5 * (rs * rs + rp * rp);
 }
 fn ggxD(nh: f32, a2: f32) -> f32 {
-  let d = nh * nh * (a2 - 1.0) + 1.0;
-  return a2 / max(1e-7, PI * d * d);
+  let d = nh * nh * a2 + max(0.0, 1.0 - nh * nh);
+  return a2 / max(1e-24, PI * d * d);
 }
 fn ggxLambda(cosT: f32, a2: f32) -> f32 {
   let c2 = max(1e-6, cosT * cosT);
@@ -10397,14 +10511,18 @@ struct SurfaceMat {
   metal: f32,
   transmission: f32,
   ior: f32,
-  translucency: f32,
   sss: f32,
   sssRadius: f32,
   ao: f32,
   ns: vec3f,
   ng: vec3f,
   frontFace: bool,
+  isClosed: bool,
   flags: u32,
+  sssThin: f32,
+  sssThinTint: vec3f,
+  sssExitPos: vec3f,
+  sssExitNg: vec3f,
 };
 
 fn perturbHitNormal(n: vec3f, e1: vec3f, e2: vec3f, uv1: vec2f, uv2: vec2f, q: vec3f, strength: f32) -> vec3f {
@@ -10542,6 +10660,7 @@ fn evalSurface(hit: HitInfo, rayD: vec3f, outWorldPos: ptr<function, vec3f>, out
   let isGlass = (matFlags & MAT_GLASS) != 0u;
   let transmission = select(0.0, clamp(surf.z, 0.0, 1.0), isGlass);
   let ior = select(1.5, nOpts.z, nOpts.z >= 1.0);
+  let isClosed = (m1.y & INST_CLOSED_SOLID) != 0u;
   return SurfaceMat(
     clamp(base, vec3f(0.0), vec3f(1.0)),
     max(emission, vec3f(0.0)),
@@ -10549,36 +10668,99 @@ fn evalSurface(hit: HitInfo, rayD: vec3f, outWorldPos: ptr<function, vec3f>, out
     clamp(metal, 0.0, 1.0),
     transmission,
     ior,
-    clamp(nOpts.y, 0.0, 1.0),
     clamp(nOpts.w, 0.0, 1.0),
     max(0.01, m7.x),
     ao,
     ns,
     ng,
     frontFace,
-    matFlags
+    isClosed,
+    matFlags,
+    0.0,
+    vec3f(0.0),
+    *outWorldPos,
+    -ng
   );
 }
 
-// --- Evaluate full reflection + thin translucency BSDF for direct lighting (NEE) ---
+// --- Smart SSS: zero-cost thin mode for cutout foliage & open sheets, single local-BLAS thickness probe for closed solids ---
+fn resolveSmartSSS(m: ptr<function, SurfaceMat>, instIdx: u32, worldPos: vec3f, rng: ptr<function, u32>) {
+  let sss = (*m).sss * (1.0 - (*m).metal);
+  if (sss <= 0.0) { return; }
+  // Cutout foliage cards (MAT_MASK) and open/single-sided sheets (!isClosed) resolve immediately with zero extra rays!
+  if (((*m).flags & MAT_MASK) != 0u || !(*m).isClosed) {
+    (*m).sssThin = 0.5 * sss;
+    (*m).sssThinTint = (*m).base;
+    (*m).sssExitPos = worldPos;
+    (*m).sssExitNg = -(*m).ng;
+    return;
+  }
+  // Closed solid: one short bounded local-BLAS probe along -ng measures local wall thickness.
+  let mfp = max(0.05, (*m).sssRadius);
+  let probeMax = mfp * 2.5;
+  let probeD = -(*m).ng;
+  let backHit = traceInstance(instIdx, offsetRay(worldPos, probeD), probeD, probeMax, rng);
+  if (backHit.instIdx != 0xffffffffu) {
+    let ib = backHit.instIdx * 11u;
+    let m1 = instMeta1(ib);
+    let reflected = (m1.y & INST_REFLECTED) != 0u;
+    let tg = backHit.triIdx * 3u;
+    let v0f = triGeom[tg];
+    let e1 = triGeom[tg + 1u].xyz;
+    let e2 = triGeom[tg + 2u].xyz;
+    let exitNg = instWorldNormal(ib, cross(e1, e2), reflected);
+    if (dot(exitNg, probeD) > 0.0) {
+      let tau = backHit.t / mfp;
+      let slabPass = exp(-tau * 0.65);
+      let absorb = exp(-(vec3f(1.0) - (*m).base * 0.85) * (tau * 0.8));
+      (*m).sssThin = 0.5 * sss * slabPass;
+      (*m).sssThinTint = (*m).base * absorb;
+      (*m).sssExitPos = instWorldPoint(ib, v0f.xyz + e1 * backHit.u + e2 * backHit.v);
+      (*m).sssExitNg = exitNg;
+    }
+  }
+}
+
+fn bsdfSpecProb(m: SurfaceMat, nv: f32, f0: vec3f) -> f32 {
+  if (m.transmission > 0.0) {
+    let isThinGlass = !m.isClosed;
+    let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
+    let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
+    let fDiel = fresnelDielectric(nv, etaI, etaT);
+    let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
+    let fLum = mix(fGlass, luminance(fresnelSchlick(nv, m.base)), m.metal);
+    return select(0.0, clamp(fLum, 0.04, 0.98), fLum > 1e-5);
+  }
+  return select(0.0, clamp(mix(max(0.15, luminance(f0)), 0.96, m.metal), 0.1, 0.98), m.ior > 1.001 || m.metal > 0.0);
+}
+
+// --- Evaluate unified reflection + diffuse + smart thin-SSS BSDF for direct lighting (NEE) ---
 fn evalBSDF(m: SurfaceMat, V: vec3f, L: vec3f, outPdf: ptr<function, f32>) -> vec3f {
+  // Internal back-wall hits inside closed solid glass do not receive exterior NEE directly.
+  if (!m.frontFace && m.isClosed && m.transmission > 0.0) {
+    *outPdf = 0.0;
+    return vec3f(0.0);
+  }
   let nv = max(1e-4, dot(m.ns, V));
   let nlRaw = dot(m.ns, L);
-  let alpha = max(0.0025, m.rough * m.rough);
+  let alpha = max(0.0004, m.rough * m.rough);
   let a2 = alpha * alpha;
   let r0 = (m.ior - 1.0) / (m.ior + 1.0);
   let f0 = mix(vec3f(r0 * r0), m.base, m.metal);
 
   let diffWeight = (1.0 - m.metal) * (1.0 - m.transmission);
-  let specProb = clamp(mix(max(0.15, luminance(f0)), 0.96, m.metal), 0.1, 0.98);
-  let transProb = diffWeight * m.translucency;
+  let bodyProb = 1.0 - m.transmission * (1.0 - m.metal);
+  let specProb = bsdfSpecProb(m, nv, f0);
 
-  // Backside thin translucency (e.g. sunlit oak foliage!)
+  // Backside smart thin SSS (foliage cards, open sheets, thin shells)
   if (nlRaw <= 0.0) {
-    if (m.translucency > 0.0 && diffWeight > 0.0) {
-      let nlBack = max(0.0, -nlRaw);
-      *outPdf = (1.0 - specProb) * m.translucency * (nlBack * INV_PI);
-      return m.base * (diffWeight * m.translucency * INV_PI * nlBack);
+    if (m.sssThin > 0.0 && diffWeight > 0.0 && dot(m.ng, L) <= 0.0) {
+      let nlBack = max(0.0, dot(m.sssExitNg, L));
+      if (nlBack > 0.0) {
+        let Fv = fresnelSchlick(nv, f0);
+        *outPdf = (1.0 - specProb) * bodyProb * m.sssThin * (nlBack * INV_PI);
+        return (vec3f(1.0) - Fv) * m.sssThinTint * (diffWeight * m.sssThin * INV_PI * nlBack);
+      }
     }
     *outPdf = 0.0;
     return vec3f(0.0);
@@ -10588,7 +10770,15 @@ fn evalBSDF(m: SurfaceMat, V: vec3f, L: vec3f, outPdf: ptr<function, f32>) -> ve
   let H = normalize(V + L);
   let nh = max(0.0, dot(m.ns, H));
   let vh = max(0.0, dot(V, H));
-  let F = fresnelSchlick(vh, f0);
+  var F = fresnelSchlick(vh, f0);
+  if (m.transmission > 0.0) {
+    let isThinGlass = !m.isClosed;
+    let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
+    let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
+    let fDiel = fresnelDielectric(vh, etaI, etaT);
+    let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
+    F = mix(vec3f(fGlass), fresnelSchlick(vh, m.base), m.metal);
+  }
   let D = ggxD(nh, a2);
   let G2 = ggxG2(nv, nl, a2);
   let G1v = ggxG1(nv, a2);
@@ -10598,23 +10788,28 @@ fn evalBSDF(m: SurfaceMat, V: vec3f, L: vec3f, outPdf: ptr<function, f32>) -> ve
   let multiScale = vec3f(1.0) + f0 * ((1.0 - ess) / max(0.2, ess));
   let spec = (F * (D * G2 / max(1e-6, 4.0 * nv * nl))) * multiScale;
 
-  let diff = (vec3f(1.0) - F) * m.base * (diffWeight * (1.0 - m.translucency) * INV_PI);
+  let frontDiffScale = select(1.0 - m.sss * (1.0 - m.metal), 1.0 - m.sssThin, m.sssThin > 0.0);
+  let diff = (vec3f(1.0) - F) * m.base * (diffWeight * frontDiffScale * INV_PI);
 
   let pdfSpec = (G1v * D) / max(1e-6, 4.0 * nv);
   let pdfDiff = nl * INV_PI;
-  *outPdf = specProb * pdfSpec + (1.0 - specProb) * (1.0 - m.translucency) * pdfDiff;
+  *outPdf = specProb * pdfSpec + (1.0 - specProb) * bodyProb * frontDiffScale * pdfDiff;
 
   return (diff + spec) * nl;
 }
 
 fn misPower(pdfA: f32, pdfB: f32) -> f32 {
-  let a2 = pdfA * pdfA;
-  return a2 / max(1e-12, a2 + pdfB * pdfB);
+  let m = max(pdfA, pdfB);
+  if (m <= 1e-12) { return 0.0; }
+  let a = pdfA / m;
+  let b = pdfB / m;
+  return (a * a) / (a * a + b * b);
 }
 
 // --- Direct Light Sampling: 1 Shadow Ray per Bounce (Power-Weighted Stochastic NEE + MIS!) ---
 fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u32>) -> vec3f {
-  if (m.transmission > 0.98 && m.rough < 0.05) { return vec3f(0.0); }
+  if (!m.frontFace && m.isClosed && m.transmission > 0.0) { return vec3f(0.0); }
+  if (m.transmission > 0.999 && m.ior <= 1.001 && m.metal <= 0.0) { return vec3f(0.0); }
   let hasAnalytic = params.offsets.y > 0u;
   let hasEnv = (params.counts.w & (FLAG_ENV_DEFAULT | FLAG_ENV_IMAGE)) != 0u && params.envInfo.y > 0u;
   let hasEmissive = params.offsets.w > 0u && params.tuning.w > 1e-6;
@@ -10647,13 +10842,13 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
     let onb = makeONB(l0.xyz);
     let L = normalize(onb * vec3f(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta));
     let side = dot(m.ng, L);
-    let allowBack = m.translucency > 0.0 && side < 0.0;
+    let allowBack = m.sssThin > 0.0 && side < 0.0 && dot(m.sssExitNg, L) > 0.0;
     if (side > 0.0 || allowBack) {
       var bsdfPdf = 0.0;
       let f = evalBSDF(m, V, L, &bsdfPdf);
       if (max(f.r, max(f.g, f.b)) > 1e-6) {
         let lightPdf = l2.y / max(1e-7, l1.w);
-        let origin = offsetRay(pos, select(-m.ng, m.ng, side > 0.0));
+        let origin = select(offsetRay(m.sssExitPos, m.sssExitNg), offsetRay(pos, m.ng), side > 0.0);
         let vis = traceShadowTransmittance(origin, L, 1e20, rng);
         if (max(vis.r, max(vis.g, vis.b)) > 1e-4) {
           let w = misPower(lightPdf * pSel, bsdfPdf);
@@ -10672,12 +10867,12 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
     let envRad = sampleEnvironment(rand2(rng), &envL, &ePdf);
     if (ePdf > 1e-7 && max(envRad.r, max(envRad.g, envRad.b)) > 1e-5) {
       let side = dot(m.ng, envL);
-      let allowBack = m.translucency > 0.0 && side < 0.0;
+      let allowBack = m.sssThin > 0.0 && side < 0.0 && dot(m.sssExitNg, envL) > 0.0;
       if (side > 0.0 || allowBack) {
         var bsdfPdf = 0.0;
         let f = evalBSDF(m, V, envL, &bsdfPdf);
         if (max(f.r, max(f.g, f.b)) > 1e-6) {
-          let origin = offsetRay(pos, select(-m.ng, m.ng, side > 0.0));
+          let origin = select(offsetRay(m.sssExitPos, m.sssExitNg), offsetRay(pos, m.ng), side > 0.0);
           let vis = traceShadowTransmittance(origin, envL, 1e20, rng);
           if (max(vis.r, max(vis.g, vis.b)) > 1e-4) {
             let w = misPower(ePdf * pSel, bsdfPdf);
@@ -10706,7 +10901,9 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
   let u2 = rand2(rng);
   let su = sqrt(u2.x);
   let targetP = e0.xyz + e1.xyz * (1.0 - su) + e2.xyz * (su * u2.y);
-  let toL = targetP - pos;
+  let useBack = m.sssThin > 0.0 && dot(m.ng, targetP - pos) < 0.0;
+  let lightPos = select(pos, m.sssExitPos, useBack);
+  let toL = targetP - lightPos;
   let dist2 = dot(toL, toL);
   if (dist2 > 1e-6) {
     let dist = sqrt(dist2);
@@ -10714,12 +10911,13 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
     let side = dot(m.ng, L);
     let ln = normalize(cross(e1.xyz, e2.xyz));
     let cosLight = abs(dot(ln, L));
-    if ((side > 0.0 || (m.translucency > 0.0 && side < 0.0)) && cosLight > 1e-4) {
+    let allowBack = m.sssThin > 0.0 && side < 0.0 && dot(m.sssExitNg, L) > 0.0;
+    if ((side > 0.0 || allowBack) && cosLight > 1e-4) {
       var bsdfPdf = 0.0;
       let f = evalBSDF(m, V, L, &bsdfPdf);
       if (max(f.r, max(f.g, f.b)) > 1e-6) {
         let lightPdf = (e2.w / max(1e-7, e0.w)) * (dist2 / cosLight);
-        let origin = offsetRay(pos, select(-m.ng, m.ng, side > 0.0));
+        let origin = select(offsetRay(m.sssExitPos, m.sssExitNg), offsetRay(pos, m.ng), side > 0.0);
         let vis = traceShadowTransmittance(origin, L, dist * 0.999, rng);
         if (max(vis.r, max(vis.g, vis.b)) > 1e-4) {
           let w = misPower(lightPdf * pSel, bsdfPdf);
@@ -10796,9 +10994,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     for (var bounce = 0u; bounce <= maxBounces + glassExtra; bounce++) {
       let hit = traceClosest(rayO, rayD, 1e20, &rng);
       if (hit.instIdx == 0xffffffffu) {
-        let envRad = evalEnvironment(rayD, specularBounce || bounce == 0u);
-        var misW = 1.0;
-        if (!specularBounce && bounce > 0u) {
+        var contrib = vec3f(0.0);
+        if (bounce == 0u || specularBounce) {
+          contrib = throughput * evalEnvironment(rayD, true);
+        } else {
           let hasA = params.offsets.y > 0u;
           let hasE = (params.counts.w & (FLAG_ENV_DEFAULT | FLAG_ENV_IMAGE)) != 0u && params.envInfo.y > 0u;
           let hasM = params.offsets.w > 0u && params.tuning.w > 1e-6;
@@ -10806,7 +11005,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
           let wE = select(0.0, select(1.0, 0.38, hasA), hasE);
           let wM = select(0.0, 0.45, hasM);
           let wSum = max(1e-6, wA + wE + wM);
-          var lPdf = envPdf(rayD) * (wE / wSum);
+          if (hasE) {
+            let envRad = textureSampleLevel(envMap, envSampler, dirToEquirect(rayD), 0.0).rgb;
+            let ePdf = envPdf(rayD) * (wE / wSum);
+            let wEnv = select(1.0, misPower(lastBsdfPdf, ePdf), ePdf > 1e-7);
+            contrib += throughput * envRad * wEnv;
+          }
           if (hasA) {
             let base = params.offsets.x;
             for (var i = 0u; i < params.offsets.y; i++) {
@@ -10814,13 +11018,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
               if (dot(rayD, l0.xyz) >= l0.w) {
                 let l1 = matLights[base + i * 3u + 1u];
                 let l2 = matLights[base + i * 3u + 2u];
-                lPdf += (l2.y / max(1e-7, l1.w)) * (wA / wSum);
+                let aPdf = (l2.y / max(1e-7, l1.w)) * (wA / wSum);
+                let wSun = select(1.0, misPower(lastBsdfPdf, aPdf), aPdf > 1e-7);
+                contrib += throughput * l1.rgb * wSun;
               }
             }
           }
-          if (lPdf > 1e-7) { misW = misPower(lastBsdfPdf, lPdf); }
         }
-        var contrib = throughput * envRad * misW;
         if (bounce == 0u && (params.counts.w & (FLAG_ENV_DEFAULT | FLAG_ENV_IMAGE)) == 0u) {
           contrib = params.bgSpp.rgb;
         }
@@ -10850,14 +11054,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       var worldPos = vec3f(0.0);
       var prevPos = vec3f(0.0);
       var stableId = 0u;
-      let m = evalSurface(hit, rayD, &worldPos, &prevPos, &stableId);
+      var m = evalSurface(hit, rayD, &worldPos, &prevPos, &stableId);
+      if (m.sss > 0.0 && m.metal < 0.99 && m.transmission < 0.999) {
+        resolveSmartSSS(&m, hit.instIdx, worldPos, &rng);
+      }
       let V = -rayD;
 
       if (bounce == 0u) {
         let r0 = (m.ior - 1.0) / (m.ior + 1.0);
         let f0 = mix(vec3f(r0 * r0), m.base, m.metal);
         let isEmissive = max(m.emission.r, max(m.emission.g, m.emission.b)) > 0.01;
-        let isMirror = (m.metal > 0.7 && m.rough < 0.08) || (m.transmission > 0.25);
+        let isMirror = (m.metal > 0.7 && m.rough < 0.08) || (m.transmission > 0.25 && m.rough < 0.15);
         guideAlbedo = select(max(vec3f(0.06), mix(m.base, f0, m.metal)), vec3f(1.0), isEmissive || isMirror);
         firstEmissive = m.emission;
         if (s == 0u) {
@@ -10901,8 +11108,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         radiance += em;
       }
 
-      // Beer-Lambert absorption when exiting solid dielectric glass
-      if (!m.frontFace && m.transmission > 0.0) {
+      // Beer-Lambert absorption when exiting closed solid dielectric glass
+      if (m.isClosed && !m.frontFace && m.transmission > 0.0) {
         let absorb = -log(max(m.base, vec3f(0.02))) * (hit.t * params.camForwardScale.w * 1.5);
         throughput *= exp(-absorb);
       }
@@ -10918,87 +11125,33 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
       if (bounce >= maxBounces + glassExtra) { break; }
 
-      // Sample next bounce direction (Dielectric Glass / GGX VNDF / Translucent / SSS / Lambertian)
+      // Unified Fresnel-first BSDF sampling (GGX Specular / Smart Thin+Solid Glass / Smart Thin+Volumetric SSS / Diffuse)
       let onb = makeONB(m.ns);
       let vLocal = transpose(onb) * V;
-      let alpha = max(0.0025, m.rough * m.rough);
+      let nv = max(1e-4, dot(m.ns, V));
+      let alpha = max(0.0004, m.rough * m.rough);
       let a2 = alpha * alpha;
       let r0 = (m.ior - 1.0) / (m.ior + 1.0);
       let f0 = mix(vec3f(r0 * r0), m.base, m.metal);
+      let isThinGlass = m.transmission > 0.0 && !m.isClosed;
+      let specProb = bsdfSpecProb(m, nv, f0);
 
-      // 1. Dielectric Transmission (Glass / Water / Acrylic)
-      if (m.transmission > 0.0 && randF(&rng) < m.transmission * (1.0 - m.metal)) {
-        let etaI = select(m.ior, 1.0, m.frontFace);
-        let etaT = select(1.0, m.ior, m.frontFace);
-        let hLocal = select(sampleGGXVNDF(vLocal, alpha, rand2(&rng)), vec3f(0.0, 0.0, 1.0), m.rough < 0.03);
-        let H = normalize(onb * hLocal);
-        let vh = max(0.0, dot(V, H));
-        let F = fresnelDielectric(vh, etaI, etaT);
-        let eta = etaI / etaT;
-        let k = 1.0 - eta * eta * max(0.0, 1.0 - vh * vh);
-        if (randF(&rng) < F || k < 0.0) {
-          let L = reflect(-V, H);
-          rayO = offsetRay(worldPos, m.ng);
-          rayD = normalize(L);
-        } else {
-          let L = normalize(-V * eta + H * (eta * vh - sqrt(k)));
-          rayO = offsetRay(worldPos, -m.ng);
-          rayD = L;
-          if (m.frontFace) { throughput *= mix(vec3f(1.0), sqrt(max(m.base, vec3f(0.05))), 0.35); }
-        }
-        specularBounce = true;
-        lastBsdfPdf = 1.0;
-        if (glassExtra < 4u) { glassExtra++; }
-        continue;
-      }
-
-      // 2. Subsurface Scattering (Random Walk / Thin Scatter)
-      if (m.sss > 0.0 && m.metal < 0.5 && randF(&rng) < m.sss * (1.0 - m.metal)) {
-        let lLocal = sampleCosHemisphere(rand2(&rng));
-        let enterDir = normalize(onb * vec3f(lLocal.x, lLocal.y, -lLocal.z));
-        let mfp = max(0.1, m.sssRadius);
-        var sPos = offsetRay(worldPos, -m.ng);
-        var sDir = enterDir;
-        var exited = false;
-        for (var step = 0u; step < 5u; step++) {
-          let dist = -log(max(1e-4, 1.0 - randF(&rng))) * mfp;
-          let sHit = traceClosest(sPos, sDir, dist, &rng);
-          if (sHit.instIdx != 0xffffffffu) {
-            var spW = vec3f(0.0); var spP = vec3f(0.0); var sId = 0u;
-            let sm = evalSurface(sHit, sDir, &spW, &spP, &sId);
-            rayO = offsetRay(spW, -sm.ng);
-            let outOnb = makeONB(-sm.ns);
-            rayD = normalize(outOnb * sampleCosHemisphere(rand2(&rng)));
-            throughput *= m.base;
-            exited = true;
-            break;
-          }
-          sPos = sPos + sDir * dist;
-          let u2 = rand2(&rng);
-          let cz = 1.0 - 2.0 * u2.x;
-          let sz = sqrt(max(0.0, 1.0 - cz * cz));
-          let phi = TWO_PI * u2.y;
-          sDir = vec3f(sz * cos(phi), sz * sin(phi), cz);
-          throughput *= mix(vec3f(0.85), m.base, 0.35);
-        }
-        if (exited) {
-          specularBounce = false;
-          lastBsdfPdf = INV_PI;
-          continue;
-        }
-      }
-
-      // 3. Opaque / Metallic / Translucent BSDF sampling
-      let specProb = clamp(mix(max(0.15, luminance(f0)), 0.96, m.metal), 0.1, 0.98);
-      if (randF(&rng) < specProb) {
+      // 1. Fresnel Specular GGX Reflection (active on opaque, metallic, transparent glass, and SSS!)
+      if (specProb > 0.0 && randF(&rng) < specProb) {
         let hLocal = sampleGGXVNDF(vLocal, alpha, rand2(&rng));
         let H = normalize(onb * hLocal);
         let L = reflect(-V, H);
         let nl = dot(m.ns, L);
         if (nl <= 1e-4 || dot(m.ng, L) <= 0.0) { break; }
         let vh = max(0.0, dot(V, H));
-        let nv = max(1e-4, dot(m.ns, V));
-        let F = fresnelSchlick(vh, f0);
+        var F = fresnelSchlick(vh, f0);
+        if (m.transmission > 0.0) {
+          let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
+          let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
+          let fDiel = fresnelDielectric(vh, etaI, etaT);
+          let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
+          F = mix(vec3f(fGlass), fresnelSchlick(vh, m.base), m.metal);
+        }
         let G2 = ggxG2(nv, nl, a2);
         let G1v = ggxG1(nv, a2);
         let ess = 1.0 - 0.35 * m.rough * (1.0 - 0.5 * nv);
@@ -11006,21 +11159,197 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         throughput *= F * (G2 / max(1e-6, G1v)) * multiScale / specProb;
         rayO = offsetRay(worldPos, m.ng);
         rayD = normalize(L);
-        specularBounce = m.rough < 0.08;
-        let D = ggxD(max(0.0, dot(m.ns, H)), a2);
-        lastBsdfPdf = specProb * (G1v * D) / max(1e-6, 4.0 * nv);
-      } else {
-        let u2 = rand2(&rng);
-        let lLocal = sampleCosHemisphere(u2);
-        let transmitLeaf = m.translucency > 0.0 && randF(&rng) < m.translucency;
-        let L = select(normalize(onb * lLocal), normalize(onb * vec3f(lLocal.x, lLocal.y, -lLocal.z)), transmitLeaf);
-        let nv = max(1e-4, dot(m.ns, V));
-        let F = fresnelSchlick(nv, f0);
-        throughput *= (vec3f(1.0) - F) * m.base * ((1.0 - m.metal) * m.ao / max(1e-4, 1.0 - specProb));
-        rayO = offsetRay(worldPos, select(m.ng, -m.ng, transmitLeaf));
-        rayD = L;
         specularBounce = false;
-        lastBsdfPdf = (1.0 - specProb) * max(1e-4, abs(dot(m.ns, L))) * INV_PI;
+        let D = ggxD(max(0.0, dot(m.ns, H)), a2);
+        let bodyProbR = 1.0 - m.transmission * (1.0 - m.metal);
+        let frontDiffR = select(1.0 - m.sss * (1.0 - m.metal), 1.0 - m.sssThin, m.sssThin > 0.0);
+        lastBsdfPdf = specProb * (G1v * D) / max(1e-6, 4.0 * nv) + (1.0 - specProb) * bodyProbR * frontDiffR * max(1e-4, nl) * INV_PI;
+        if (m.transmission > 0.0 && glassExtra < 6u) { glassExtra++; }
+      } else {
+        // 2. Transmitted past Fresnel boundary: Smart Glass Transmission vs Smart SSS vs Diffuse
+        let transChance = m.transmission * (1.0 - m.metal);
+        if (transChance > 0.0 && randF(&rng) < transChance) {
+          let hLocal = select(sampleGGXVNDF(vLocal, alpha, rand2(&rng)), vec3f(0.0, 0.0, 1.0), m.rough < 0.03);
+          let H = normalize(onb * hLocal);
+          let vh = max(0.0, dot(V, H));
+          let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
+          let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
+          let fDiel = fresnelDielectric(vh, etaI, etaT);
+          let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
+          let fH = mix(vec3f(fGlass), fresnelSchlick(vh, m.base), m.metal);
+          if (isThinGlass || m.ior <= 1.001) {
+            // Thin / single-sided glass pane (or IOR=1 fade): undistorted transmission + optional frosted blur
+            var L = -V;
+            if (m.rough >= 0.03 && m.ior > 1.001) {
+              let cand = normalize(-V - (H - m.ns) * min(1.5, m.ior - 1.0));
+              if (dot(cand, -m.ng) > 0.01) { L = cand; }
+            }
+            throughput *= (vec3f(1.0) - fH) * mix(vec3f(1.0), m.base, 0.35) / max(1e-4, 1.0 - specProb);
+            rayO = offsetRay(worldPos, -m.ng);
+            rayD = L;
+          } else {
+            // Closed solid dielectric glass: Snell refraction + Total Internal Reflection
+            let eta = etaI / etaT;
+            let k = 1.0 - eta * eta * max(0.0, 1.0 - vh * vh);
+            if (k < 0.0) {
+              let L = reflect(-V, H);
+              throughput *= min(vec3f(4.0), vec3f(1.0 - m.metal) / max(0.25, 1.0 - specProb));
+              rayO = offsetRay(worldPos, m.ng);
+              rayD = normalize(L);
+            } else {
+              let L = normalize(-V * eta + H * (eta * vh - sqrt(k)));
+              throughput *= (vec3f(1.0) - fH) / max(1e-4, 1.0 - specProb);
+              if (m.frontFace) { throughput *= mix(vec3f(1.0), sqrt(max(m.base, vec3f(0.05))), 0.2); }
+              rayO = offsetRay(worldPos, -m.ng);
+              rayD = L;
+            }
+          }
+          specularBounce = true;
+          lastBsdfPdf = 1.0;
+          if (glassExtra < 6u) { glassExtra++; }
+          continue;
+        }
+
+        // 3. Non-transmitted dielectric body: Smart Thin SSS, Local-BLAS Volumetric SSS, or Lambertian Diffuse
+        let bodyProb = max(1e-4, 1.0 - transChance);
+        var Fv = fresnelSchlick(nv, f0);
+        if (m.transmission > 0.0) {
+          let etaIv = select(m.ior, 1.0, m.frontFace || isThinGlass);
+          let etaTv = select(1.0, m.ior, m.frontFace || isThinGlass);
+          let fd = fresnelDielectric(nv, etaIv, etaTv);
+          let fg = select(fd, (2.0 * fd) / max(1e-4, 1.0 + fd), isThinGlass);
+          Fv = mix(vec3f(fg), fresnelSchlick(nv, m.base), m.metal);
+        }
+        let bodyWeight = (vec3f(1.0) - Fv) * ((1.0 - m.metal) * (1.0 - m.transmission) * m.ao / max(1e-4, (1.0 - specProb) * bodyProb));
+
+        if (m.sssThin > 0.0) {
+          let u2 = rand2(&rng);
+          let lLocal = sampleCosHemisphere(u2);
+          if (randF(&rng) < m.sssThin) {
+            let outOnb = makeONB(m.sssExitNg);
+            let L = normalize(outOnb * lLocal);
+            throughput *= bodyWeight * m.sssThinTint;
+            rayO = offsetRay(m.sssExitPos, m.sssExitNg);
+            rayD = L;
+            specularBounce = false;
+            lastBsdfPdf = (1.0 - specProb) * bodyProb * m.sssThin * max(1e-4, lLocal.z) * INV_PI;
+          } else {
+            let L = normalize(onb * lLocal);
+            throughput *= bodyWeight * m.base;
+            rayO = offsetRay(worldPos, m.ng);
+            rayD = L;
+            specularBounce = false;
+            lastBsdfPdf = (1.0 - specProb) * bodyProb * (1.0 - m.sssThin) * max(1e-4, lLocal.z) * INV_PI;
+          }
+        } else if (m.sss > 0.0 && randF(&rng) < m.sss * (1.0 - m.metal)) {
+          // Bounded local-BLAS random walk strictly inside hit.instIdx (no TLAS, no cross-object leaking!)
+          let lIn = sampleCosHemisphere(rand2(&rng));
+          let mfp = max(0.05, m.sssRadius);
+          var sPos = offsetRay(worldPos, -m.ng);
+          var sDir = normalize(onb * vec3f(lIn.x, lIn.y, -lIn.z));
+          var walkTint = m.base;
+          let stepAlbedo = mix(vec3f(0.92), sqrt(max(m.base, vec3f(0.02))), 0.35);
+          var exited = false;
+          for (var step = 0u; step < 6u; step++) {
+            let dist = -log(max(1e-4, 1.0 - randF(&rng))) * mfp;
+            let sHit = traceInstance(hit.instIdx, sPos, sDir, dist, &rng);
+            if (sHit.instIdx != 0xffffffffu) {
+              let ib = sHit.instIdx * 11u;
+              let m1 = instMeta1(ib);
+              let reflected = (m1.y & INST_REFLECTED) != 0u;
+              let tg = sHit.triIdx * 3u;
+              let v0f = triGeom[tg];
+              let e1 = triGeom[tg + 1u].xyz;
+              let e2 = triGeom[tg + 2u].xyz;
+              let spW = instWorldPoint(ib, v0f.xyz + e1 * sHit.u + e2 * sHit.v);
+              let ngRaw = instWorldNormal(ib, cross(e1, e2), reflected);
+              let exitN = select(-ngRaw, ngRaw, dot(ngRaw, sDir) >= 0.0);
+              throughput *= bodyWeight * walkTint;
+              var exitMat: SurfaceMat;
+              exitMat.base = vec3f(1.0);
+              exitMat.emission = vec3f(0.0);
+              exitMat.rough = 1.0;
+              exitMat.metal = 0.0;
+              exitMat.transmission = 0.0;
+              exitMat.ior = 1.0;
+              exitMat.sss = 0.0;
+              exitMat.sssRadius = 1.0;
+              exitMat.ao = 1.0;
+              exitMat.ns = exitN;
+              exitMat.ng = exitN;
+              exitMat.frontFace = true;
+              exitMat.isClosed = true;
+              exitMat.flags = 0u;
+              exitMat.sssThin = 0.0;
+              exitMat.sssThinTint = vec3f(0.0);
+              exitMat.sssExitPos = spW;
+              exitMat.sssExitNg = -exitN;
+              var exitDirect = throughput * sampleDirectLights(exitMat, spW, exitN, &rng);
+              if (bounce > 0u && (params.counts.w & FLAG_CLAMP_INDIRECT) != 0u) {
+                let lum = luminance(exitDirect);
+                if (lum > params.tuning.y) { exitDirect *= params.tuning.y / lum; }
+              }
+              radiance += exitDirect;
+              let outLocal = sampleCosHemisphere(rand2(&rng));
+              rayO = offsetRay(spW, exitN);
+              rayD = normalize(makeONB(exitN) * outLocal);
+              specularBounce = false;
+              lastBsdfPdf = max(1e-4, outLocal.z) * INV_PI;
+              exited = true;
+              break;
+            }
+            sPos = sPos + sDir * dist;
+            let u2 = rand2(&rng);
+            let cz = 1.0 - 2.0 * u2.x;
+            let sz = sqrt(max(0.0, 1.0 - cz * cz));
+            let phi = TWO_PI * u2.y;
+            sDir = vec3f(sz * cos(phi), sz * sin(phi), cz);
+            walkTint *= stepAlbedo;
+          }
+          if (!exited) {
+            // Preserve energy for bright deep scatterers by emerging softly at the front surface with direct NEE
+            throughput *= bodyWeight * walkTint;
+            var fbMat: SurfaceMat;
+            fbMat.base = vec3f(1.0);
+            fbMat.emission = vec3f(0.0);
+            fbMat.rough = 1.0;
+            fbMat.metal = 0.0;
+            fbMat.transmission = 0.0;
+            fbMat.ior = 1.0;
+            fbMat.sss = 0.0;
+            fbMat.sssRadius = 1.0;
+            fbMat.ao = 1.0;
+            fbMat.ns = m.ns;
+            fbMat.ng = m.ng;
+            fbMat.frontFace = true;
+            fbMat.isClosed = true;
+            fbMat.flags = 0u;
+            fbMat.sssThin = 0.0;
+            fbMat.sssThinTint = vec3f(0.0);
+            fbMat.sssExitPos = worldPos;
+            fbMat.sssExitNg = -m.ng;
+            var fbDirect = throughput * sampleDirectLights(fbMat, worldPos, m.ns, &rng);
+            if (bounce > 0u && (params.counts.w & FLAG_CLAMP_INDIRECT) != 0u) {
+              let lum = luminance(fbDirect);
+              if (lum > params.tuning.y) { fbDirect *= params.tuning.y / lum; }
+            }
+            radiance += fbDirect;
+            let outLocal = sampleCosHemisphere(rand2(&rng));
+            rayO = offsetRay(worldPos, m.ng);
+            rayD = normalize(onb * outLocal);
+            specularBounce = false;
+            lastBsdfPdf = max(1e-4, outLocal.z) * INV_PI;
+          }
+        } else {
+          let lLocal = sampleCosHemisphere(rand2(&rng));
+          let L = normalize(onb * lLocal);
+          let frontDiffScale = 1.0 - m.sss * (1.0 - m.metal);
+          throughput *= bodyWeight * m.base;
+          rayO = offsetRay(worldPos, m.ng);
+          rayD = L;
+          specularBounce = false;
+          lastBsdfPdf = (1.0 - specProb) * bodyProb * frontDiffScale * max(1e-4, lLocal.z) * INV_PI;
+        }
       }
 
       // Russian Roulette (starts at bounce 1 for fast matte/foliage termination, bounce 2 for metals)
@@ -11959,7 +12288,7 @@ fn sampleAccumBilinear(uv: vec2f, dims: vec2i) -> vec3f {
         packed[o + 12] = m.layers[4]; packed[o + 13] = m.layers[5]; packed[o + 14] = m.layers[6]; packed[o + 15] = m.layers[7];
         packed[o + 16] = m.channels[0]; packed[o + 17] = m.channels[1]; packed[o + 18] = m.channels[2]; packed[o + 19] = m.channels[3];
         packed[o + 20] = m.alphaMode; packed[o + 21] = m.alphaCutoff; packed[o + 22] = m.aoStrength; packed[o + 23] = m.heightBump;
-        packed[o + 24] = m.normalY; packed[o + 25] = m.translucency; packed[o + 26] = m.ior; packed[o + 27] = m.sss;
+        packed[o + 24] = m.normalY; packed[o + 25] = 0; packed[o + 26] = m.ior; packed[o + 27] = m.sss;
         packed[o + 28] = m.sssRadius; words[o + 29] = m.flags; packed[o + 30] = 0; packed[o + 31] = 0;
       }
 
@@ -12173,6 +12502,7 @@ fn sampleAccumBilinear(uv: vec2f, dims: vec2i) -> vec3f {
         if (occ.hasEmissive) flags |= 8;
         if (occ.uvOffset !== 0xffffffff) flags |= 16;
         if (occ.projOffset !== 0xffffffff) flags |= 32;
+        if (occ.blas?.isClosed) flags |= 64;
         instWords[o + 40] = occ.baseMat;
         instWords[o + 41] = flags;
         instWords[o + 42] = occ.projOffset;
@@ -12304,17 +12634,14 @@ fn sampleAccumBilinear(uv: vec2f, dims: vec2i) -> vec3f {
           for (let i = 0; i < missingMasks.length; i++) {
             const occ = missingMasks[i], ids = resolved[i];
             const packed = new Uint32Array(Math.ceil(ids.length / 2));
-            let hasAlpha = false, hasGlass = false, hasEm = false;
+            const usedSet = new Set();
             for (let f = 0; f < ids.length; f++) {
               const id = ids[f];
               if (f & 1) packed[f >> 1] |= (id & 0xffff) << 16;
               else packed[f >> 1] = id & 0xffff;
-              const mf = matArray[id]?.flags || 0;
-              if (mf & 3) hasAlpha = true;
-              if (mf & 4) hasGlass = true;
-              if (mf & 16) hasEm = true;
+              usedSet.add(id);
             }
-            const entry = {key: occ.maskKey, words: packed, hasAlpha, hasGlass, hasEm};
+            const entry = {key: occ.maskKey, words: packed, usedIds: [...usedSet]};
             this.maskCache.set(occ.mesh.materialTable, entry);
             faceMatMap.set(occ.mesh.materialTable, entry);
           }
@@ -12365,9 +12692,16 @@ fn sampleAccumBilinear(uv: vec2f, dims: vec2i) -> vec3f {
         const fm = occ.grouped ? this.faceMatEntries?.get(occ.mesh.materialTable) : null;
         occ.faceMatOffset = fm ? fm.offset : 0xffffffff;
         if (fm) {
-          occ.hasAlphaTest = fm.hasAlpha;
-          occ.hasGlass = fm.hasGlass;
-          occ.hasEmissive = fm.hasEm;
+          let hasAlpha = false, hasGlass = false, hasEm = false;
+          for (const id of fm.usedIds) {
+            const mf = matArray[id]?.flags || 0;
+            if (mf & 3) hasAlpha = true;
+            if (mf & 4) hasGlass = true;
+            if (mf & 16) hasEm = true;
+          }
+          occ.hasAlphaTest = hasAlpha;
+          occ.hasGlass = hasGlass;
+          occ.hasEmissive = hasEm;
         } else {
           const mf = matArray[occ.baseMat]?.flags || 0;
           occ.hasAlphaTest = (mf & 3) !== 0;
@@ -13831,26 +14165,46 @@ envImg.width = envImg.height = 64;
 var matPreview = document.getElementById("matPreview"), mpCtx = matPreview.getContext("2d", { willReadFrequently: !0 });
 function renderBaseMatToCanvas(ctx, w, h, m) {
   let hv = m.h, s = m.s / 100, l = m.l / 100, emm = m.emm / 100, rough = m.rough / 100, metal = m.metal / 100, opac = m.opac / 100, [r, g, b] = hsl2rgb(hv, s, l), k = w / 53, blur = Math.pow(rough, 1.5) * 20 * k;
-  ctx.save(), ctx.clearRect(0, 0, w, h), ctx.canvas === matPreview && (ctx.fillStyle = "#262626", ctx.fillRect(0, 0, w, h)), ctx.globalAlpha = Math.max(0, 1 - opac);
-  const ior=m.ior??1.5,reflection=((ior-1)/(ior+1))**2;
-  const scatter=(m.sss??0)/100,translucency=(m.translucency??0)/100;
-  let att = (1 - metal * (1 - rough * 0.3))*(1-.35*translucency);
-  ctx.fillStyle = `rgb(${Math.sqrt(r * 0.5) * 256 * att},${Math.sqrt(g * 0.5) * 256 * att},${Math.sqrt(b * 0.5) * 256 * att})`, ctx.fillRect(0, 0, w, h), ctx.globalCompositeOperation = "lighter", ctx.filter = `brightness(${2.5*reflection}) blur(${blur}px)`, ctx.drawImage(envImg, 0, 0, w, h);
-  if (metal > 0) ctx.filter = `brightness(${metal}) blur(${blur}px)`, ctx.drawImage(envImg, 0, 0, w, h);
-  if (ctx.filter = "none", ctx.globalCompositeOperation = "multiply", ctx.fillStyle = `rgb(${256 * (1 + metal * (r - 1))},${256 * (1 + metal * (g - 1))},${256 * (1 + metal * (b - 1))})`, ctx.fillRect(0, 0, w, h), m.map && m.map.complete && m.map.naturalWidth)
-    try {
-      ctx.drawImage(m.map, 0, 0, w, h);
-    } catch {
+  const ior = m.ior ?? 1.5, reflection = ((ior - 1) / (ior + 1)) ** 2, scatter = (m.sss ?? 0) / 100, bodyAlpha = Math.max(0, 1 - opac);
+  ctx.save(), ctx.clearRect(0, 0, w, h), ctx.canvas === matPreview && (ctx.fillStyle = "#262626", ctx.fillRect(0, 0, w, h));
+  if (bodyAlpha > 0) {
+    ctx.globalAlpha = bodyAlpha;
+    let att = 1 - metal * (1 - rough * 0.3);
+    ctx.fillStyle = `rgb(${Math.sqrt(r * 0.5) * 256 * att},${Math.sqrt(g * 0.5) * 256 * att},${Math.sqrt(b * 0.5) * 256 * att})`, ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = "lighter", ctx.filter = `brightness(${2.5 * reflection}) blur(${blur}px)`, ctx.drawImage(envImg, 0, 0, w, h);
+    if (metal > 0) ctx.filter = `brightness(${metal}) blur(${blur}px)`, ctx.drawImage(envImg, 0, 0, w, h);
+    if (ctx.filter = "none", ctx.globalCompositeOperation = "multiply", ctx.fillStyle = `rgb(${256 * (1 + metal * (r - 1))},${256 * (1 + metal * (g - 1))},${256 * (1 + metal * (b - 1))})`, ctx.fillRect(0, 0, w, h), m.map && m.map.complete && m.map.naturalWidth)
+      try {
+        ctx.drawImage(m.map, 0, 0, w, h);
+      } catch {
+      }
+    ctx.globalCompositeOperation = "lighter";
+    if (emm > 0) ctx.fillStyle = `rgb(${r * emm * 256},${g * emm * 256},${b * emm * 256})`, ctx.fillRect(0, 0, w, h);
+    if (scatter > 0) {
+      const rim = ctx.createRadialGradient(w * .5, h * .5, 0, w * .5, h * .5, w * .5);
+      rim.addColorStop(0, "transparent"), rim.addColorStop(1, `rgba(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)},${(1 - metal) * .42 * scatter})`);
+      ctx.fillStyle = rim, ctx.fillRect(0, 0, w, h);
     }
-  ctx.globalCompositeOperation = "lighter";
-  if (emm > 0) ctx.fillStyle = `rgb(${r * emm * 256},${g * emm * 256},${b * emm * 256})`, ctx.fillRect(0, 0, w, h);
-  if(scatter>0||translucency>0){
-    const rim=ctx.createRadialGradient(w*.5,h*.5,0,w*.5,h*.5,w*.5);
-    rim.addColorStop(0,'transparent');rim.addColorStop(1,`rgba(${Math.round(r*255)},${Math.round(g*255)},${Math.round(b*255)},${(1-metal)*(.28*scatter+.4*translucency)})`);
-    ctx.fillStyle=rim;ctx.fillRect(0,0,w,h);
   }
-  let rad = (2 + 1e3 * Math.pow(rough, 5)) * k, hl = (1 - Math.pow(rough, 0.2)) * 256 * (metal+(1-metal)*reflection/.04), gr = ctx.createRadialGradient(w * 0.396, h * 0.377, 0, w * 0.396, h * 0.377, rad);
-  gr.addColorStop(0, `rgb(${hl},${hl},${hl})`), gr.addColorStop(1, "rgb(0,0,0)"), ctx.fillStyle = gr, ctx.fillRect(0, 0, w, h), ctx.globalCompositeOperation = "source-over", ctx.globalAlpha = 1, ctx.filter = "none", ctx.restore();
+  // Transparent glass keeps unattenuated Fresnel reflections and specular highlights
+  ctx.globalCompositeOperation = "lighter";
+  if (opac > 0 && (reflection > 0 || metal > 0)) {
+    const glassReflect = opac * (metal + (1 - metal) * Math.min(1.5, reflection / 0.04));
+    ctx.globalAlpha = Math.min(1, opac * 0.85);
+    ctx.filter = `brightness(${1.8 * reflection + metal * 0.8}) blur(${blur}px)`, ctx.drawImage(envImg, 0, 0, w, h);
+    ctx.filter = "none";
+    const fresnelRim = ctx.createRadialGradient(w * .5, h * .5, w * .2, w * .5, h * .5, w * .5);
+    const rimA = Math.min(0.85, glassReflect * (0.55 - 0.3 * rough));
+    fresnelRim.addColorStop(0, "transparent"), fresnelRim.addColorStop(0.75, `rgba(${Math.round((0.7 + 0.3 * r) * 255)},${Math.round((0.7 + 0.3 * g) * 255)},${Math.round((0.7 + 0.3 * b) * 255)},${rimA * 0.25})`), fresnelRim.addColorStop(1, `rgba(255,255,255,${rimA})`);
+    ctx.globalAlpha = 1, ctx.fillStyle = fresnelRim, ctx.fillRect(0, 0, w, h);
+  }
+  const specAlpha = (reflection > 0 || metal > 0) ? 1 : bodyAlpha;
+  if (specAlpha > 0) {
+    ctx.globalAlpha = specAlpha;
+    let rad = (2 + 1e3 * Math.pow(rough, 5)) * k, hl = (1 - Math.pow(rough, 0.2)) * 256 * (metal + (1 - metal) * reflection / .04), gr = ctx.createRadialGradient(w * 0.396, h * 0.377, 0, w * 0.396, h * 0.377, rad);
+    gr.addColorStop(0, `rgb(${hl},${hl},${hl})`), gr.addColorStop(1, "rgb(0,0,0)"), ctx.fillStyle = gr, ctx.fillRect(0, 0, w, h);
+  }
+  ctx.globalCompositeOperation = "source-over", ctx.globalAlpha = 1, ctx.filter = "none", ctx.restore();
 }
 const NUMERIC_CONSTANTS=Object.freeze({pi:Math.PI,e:Math.E,tau:Math.PI*2,phi:(1+Math.sqrt(5))/2});
 const NUMERIC_FUNCTIONS=Object.freeze({
@@ -13956,7 +14310,7 @@ function frameTarget(h){return h.startsWith('mat:')?materials.find(m=>m.uid===h.
 function frameParameter(target,path){if(path.startsWith('tag:')){const [,id,...parts]=path.split(':'),tag=target.tags.find(t=>t.uid===id),key=parts.join(':');return tag?{container:tag.params,key,spec:tagDefinitions[tag.kind]?.fields[key]??(tag.kind==='morph'?0:undefined),tagSpec:tagDefinitions[tag.kind]?.plugin?tagDefinitions[tag.kind]:null}:null;}const key=path.slice(6);return {container:target.params,key,spec:definitions[target.type]?.[2][key]};}
 function frameAttributeKind(h,path){const target=frameTarget(h);if(!target||FRAME_TRANSFORM_FIELDS.includes(path)||path.startsWith('material:')||frameIsPLAPath(path)||path.startsWith('pose:'))return 'number';const field=frameParameter(target,path);return typeof field?.spec==='boolean'||Array.isArray(field?.spec)?'discrete':numberOptions(target.type,field?.key||'').int?'integer':'number';}
 function frameReadAttribute(h,path){const target=frameTarget(h);if(!target||FramePlugins.dispatch('forbidAnimation',target,path))return;if(path.startsWith('pose:'))return FrameMorph.poseValue(target,path);if(frameIsPLAPath(path)){const key=path.slice(4),n=FrameSpline.sourceNode(target)||target,d=n.splineData;if(d){if(d.vertices[key])return d.vertices[key].slice();const match=key.match(/^h:(.+):(h[ab])$/);return match&&d.segments[match[1]]?.[match[2]].slice();}return window.frameEngine?.animationVertex(target.nativeHash,+key)||frameGetTrack(h,path)?.base;}const axis=FRAME_TRANSFORM_FIELDS.indexOf(path);if(axis>=0)return window.frameEngine?.animationTransform(target.nativeHash,path);if(path.startsWith('material:')){const key=path.slice(9),value=target[key]??frameMaterialDefaults[key];return typeof value==='number'?value:undefined;}const field=frameParameter(target,path);if(!field||field.spec===undefined)return;const value=field.container[field.key],spec=field.spec;return typeof value==='boolean'?+value:Array.isArray(spec)?spec.indexOf(value):typeof value==='number'?value:undefined;}
-function frameWriteAttribute(h,path,value){const target=frameTarget(h);if(!target)return;if(path.startsWith('pose:'))return FrameMorph.poseValue(target,path,value);if(frameIsPLAPath(path)){const key=path.slice(4),n=FrameSpline.sourceNode(target)||target,d=n.splineData;if(d){if(d.vertices[key])d.vertices[key]=value.slice();else{const match=key.match(/^h:(.+):(h[ab])$/);if(match&&d.segments[match[1]])d.segments[match[1]][match[2]]=value.slice();}FrameSpline.request();}else window.frameEngine?.animationVertex(target.nativeHash,+key,value);return;}const axis=FRAME_TRANSFORM_FIELDS.indexOf(path);if(axis>=0){window.frameEngine?.animationTransform(target.nativeHash,path,value);return;}if(path.startsWith('material:')){if(target.uid!==frameDefaultMaterials[0].uid){const key=path.slice(9);if(['ior','sss','sssRadius','translucency'].includes(key)){const {min,max}=materialNumericOptions(key);value=Math.max(min,Math.min(max,value));}target[key]=value;}return;}const field=frameParameter(target,path);if(!field||field.spec===undefined)return;const {container,key,spec}=field,next=typeof spec==='boolean'?value>=.5:Array.isArray(spec)?spec[Math.max(0,Math.min(spec.length-1,Math.round(value)))]:value;if(field.tagSpec)FramePluginTags.params(field.tagSpec,{[key]:next});
+function frameWriteAttribute(h,path,value){const target=frameTarget(h);if(!target)return;if(path.startsWith('pose:'))return FrameMorph.poseValue(target,path,value);if(frameIsPLAPath(path)){const key=path.slice(4),n=FrameSpline.sourceNode(target)||target,d=n.splineData;if(d){if(d.vertices[key])d.vertices[key]=value.slice();else{const match=key.match(/^h:(.+):(h[ab])$/);if(match&&d.segments[match[1]])d.segments[match[1]][match[2]]=value.slice();}FrameSpline.request();}else window.frameEngine?.animationVertex(target.nativeHash,+key,value);return;}const axis=FRAME_TRANSFORM_FIELDS.indexOf(path);if(axis>=0){window.frameEngine?.animationTransform(target.nativeHash,path,value);return;}if(path.startsWith('material:')){if(target.uid!==frameDefaultMaterials[0].uid){const key=path.slice(9);if(['ior','sss','sssRadius'].includes(key)){const {min,max}=materialNumericOptions(key);value=Math.max(min,Math.min(max,value));}target[key]=value;}return;}const field=frameParameter(target,path);if(!field||field.spec===undefined)return;const {container,key,spec}=field,next=typeof spec==='boolean'?value>=.5:Array.isArray(spec)?spec[Math.max(0,Math.min(spec.length-1,Math.round(value)))]:value;if(field.tagSpec)FramePluginTags.params(field.tagSpec,{[key]:next});
   if(path==='param:'+frameCreaseAngleKey){if(!framePolygonCreaseType(target.type)||!Number.isFinite(next))return;const v=Math.max(0,Math.min(180,next));if(container[key]!==v){container[key]=v;window.frameEngine?.setMeshCreaseAngle(target.nativeHash,v);}return;}
   if(target.type==='tree'&&container===target.params){
     const opt=FramePlants.options[key],v=typeof next==='number'&&opt?Math.min(opt.maximum,Math.max(opt.minimum,opt.integer?Math.round(next):next)):next;
@@ -16450,7 +16804,7 @@ const tagDefinitions = {
   bevel:{name:'Bevel',text:'B',fields:{size:5}},
   morph:{name:'Morph Tag',text:'M',fields:{mode:['Solve','Modelling','Edit']}}
 };
-const materials = [{uid:crypto.randomUUID().replaceAll('-',''),name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:0,bump:0,heightBump:0,ior:1.5,translucency:0,sss:0,sssRadius:1,map:null}];
+const materials = [{uid:crypto.randomUUID().replaceAll('-',''),name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:0,bump:0,heightBump:0,ior:1.5,sss:0,sssRadius:1,map:null}];
 const tabs = {tabPlugins:'pluginsPanel',tabShaders:'shadersPanel',tabAttributes:'attributesPanel',tabObjects:'objectsPanel',tabMaterialMgr:'matEditorPanel',tabMaterials:'materialsPanel',tabTextures:'texturesPanel'};
 icons.newFile='<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="square" stroke-linejoin="miter"><path d="M9.5 6.5h8l5 5v14h-13zM17.5 6.5v5h5M13.5 18.5h6M16.5 15.5v6"/></svg>';
 const buttonIcons = {tabPlugins:'ICO_PLUGINS',tabShaders:'ICO_SHADERS',
@@ -16468,8 +16822,8 @@ let selectedTags=new Set(),anchorId=null,anchorTag=null,numericSession=null,tree
 let selectionArea='objects';
 const textureImages=new Map(),materialThumbnails=new Map();
 const frameMapFields=['colorAsset','opacityAsset','emissionAsset','metalRoughAsset','roughAsset','metalAsset','normalAsset','aoAsset'];
-const frameMaterialKeys=['h','s','l','emm','rough','metal','opac','bump','opacityChannel','roughChannel','metalChannel','aoChannel','alphaMode','alphaCutoff','aoStrength','heightBump','normalY','translucency','ior','sss','sssRadius'];
-const frameMaterialDefaults={opacityChannel:4,roughChannel:0,metalChannel:0,aoChannel:0,alphaMode:0,alphaCutoff:50,aoStrength:100,heightBump:0,normalY:1,translucency:0,ior:1.5,sss:0,sssRadius:1};
+const frameMaterialKeys=['h','s','l','emm','rough','metal','opac','bump','opacityChannel','roughChannel','metalChannel','aoChannel','alphaMode','alphaCutoff','aoStrength','heightBump','normalY','ior','sss','sssRadius'];
+const frameMaterialDefaults={opacityChannel:4,roughChannel:0,metalChannel:0,aoChannel:0,alphaMode:0,alphaCutoff:50,aoStrength:100,heightBump:0,normalY:1,ior:1.5,sss:0,sssRadius:1};
 const frameTextureSlots={map:['colorAsset'],opacityMap:['opacityAsset','opacityChannel'],emissionAsset:['emissionAsset'],roughAsset:['roughAsset','roughChannel'],metalAsset:['metalAsset','metalChannel'],normalAsset:['normalAsset'],aoAsset:['aoAsset','aoChannel']};
 const frameImageAlpha=new WeakMap();
 function frameHasAlpha(image){if(frameImageAlpha.has(image))return frameImageAlpha.get(image);const c=document.createElement('canvas'),scale=Math.min(1,1024/Math.max(image.naturalWidth,image.naturalHeight));c.width=Math.max(1,Math.ceil(image.naturalWidth*scale));c.height=Math.max(1,Math.ceil(image.naturalHeight*scale));const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(image,0,0,c.width,c.height);const bytes=ctx.getImageData(0,0,c.width,c.height).data;let alpha=false;for(let i=3;i<bytes.length;i+=4)if(bytes[i]<255){alpha=true;break;}frameImageAlpha.set(image,alpha);return alpha;}
@@ -17366,7 +17720,7 @@ function visibleRows(parent=null,depth=0){
 }
 const measureContext=document.createElement('canvas').getContext('2d');
 measureContext.font='14px ui-monospace,Menlo,Consolas,monospace';
-function frameMaterialThumbnailStamp(m){return [m.h,m.s,m.l,m.emm,m.rough,m.metal,m.opac,m.bump,m.ior??1.5,m.translucency??0,m.sss??0,m.opacityChannel??4,...[m.map,m.opacityMap].flatMap(image=>[image,image?.complete,image?.naturalWidth,image?.naturalHeight,image?.currentSrc,image?.src])];}
+function frameMaterialThumbnailStamp(m){return [m.h,m.s,m.l,m.emm,m.rough,m.metal,m.opac,m.bump,m.ior??1.5,m.sss??0,m.opacityChannel??4,...[m.map,m.opacityMap].flatMap(image=>[image,image?.complete,image?.naturalWidth,image?.naturalHeight,image?.currentSrc,image?.src])];}
 function materialThumbnail(index){
   const m=materials[index]||materials[0],key=m.uid||m,stamp=frameMaterialThumbnailStamp(m),cached=materialThumbnails.get(key);
   if(cached&&stamp.length===cached.stamp.length&&stamp.every((v,i)=>v===cached.stamp[i]))return cached.url;
@@ -18267,7 +18621,7 @@ function renderMaterials(){
   }else for(const canvas of list.querySelectorAll('canvas'))paintMaterialCard(canvas);
   refreshTabActions();
 }
-const materialFields={inpH:'h',inpS:'s',inpL:'l',inpEmm:'emm',inpRough:'rough',inpMetal:'metal',inpOpac:'opac',inpBump:'bump',inpIor:'ior',inpTranslucency:'translucency',inpSss:'sss',inpSssRadius:'sssRadius'};
+const materialFields={inpH:'h',inpS:'s',inpL:'l',inpEmm:'emm',inpRough:'rough',inpMetal:'metal',inpOpac:'opac',inpBump:'bump',inpIor:'ior',inpSss:'sss',inpSssRadius:'sssRadius'};
 function materialNumericOptions(key){
   if(key==='ior')return {min:1,max:4,minStep:.01,stepFixed:.01,prec:3};
   if(key==='sssRadius')return {min:.001,max:1e6,minStep:.01,prec:3};
@@ -18332,7 +18686,7 @@ function syncMaterial(live=false){
 }
 $('btnNormalY').onclick=()=>{if(!materials[activeMaterial].normalAsset)return;commit(()=>{const m=editableMaterial();m.normalY=m.normalY===-1?1:-1;},false);syncMaterial();};
 for(const [id,key]of Object.entries(materialFields)){
-  $(id).ariaLabel={h:'Hue',s:'Saturation',l:'Lightness',emm:'Emissive',rough:'Roughness',metal:'Metalness',opac:'Opacity',bump:'Normal strength',ior:'Index of refraction',translucency:'Translucency',sss:'Subsurface scattering',sssRadius:'SSS radius (mm)'}[key];
+  $(id).ariaLabel={h:'Hue',s:'Saturation',l:'Lightness',emm:'Emissive',rough:'Roughness',metal:'Metalness',opac:'Transparency',bump:'Normal strength',ior:'Index of refraction',sss:'Subsurface scattering',sssRadius:'SSS radius (mm)'}[key];
   bindNumber($(id),{get:()=>materials[activeMaterial][key]??frameMaterialDefaults[key],set:value=>{if(value!==materials[activeMaterial][key])editableMaterial()[key]=value;},update:syncMaterial,diagonal:true,...materialNumericOptions(key)});
 }
 for(const [id,key,sensitivity,span,max,wrap]of [['gradH','h',4,30,360,true],['gradS','s',3,50,100,false],['gradL','l',8,25,100,false]]){
@@ -18534,7 +18888,7 @@ function frameRestoreTextureCards(cards){
 function frameTextureDragTab(hit){const tab=hit?.closest?.('#tabMaterialMgr,#tabTextures');if(tab&&activeTab!==tab.id){activateTab(tab.id);if(tab.id==='tabMaterialMgr')syncMaterial();}}
 async function frameImportTexture(file,before=$('texGrid').firstChild){const url=URL.createObjectURL(file),card=frameAddTexture(url,file.name,before);card.dataset.pending='';try{const bytes=new Uint8Array(await file.arrayBuffer()),img=frameMaterialImage(url);if(!img.complete||!img.naturalWidth)await frameDecodeMaterialImage(url,img);frameMaterialAsset(url,bytes,false);delete card.dataset.pending;return url;}catch(error){card.remove();textureImages.delete(url);URL.revokeObjectURL(url);throw error;}}
 function renderTextures(){
-  const grid=$('texGrid'),present=new Set([...grid.children].map(el=>el.dataset.texture)),before=[...grid.children].find(el=>el.dataset.texture?.startsWith('textures/'))||null,names={colorAsset:'Base color',opacityAsset:'Opacity',emissionAsset:'Emissive',metalRoughAsset:'Metalness / Roughness',roughAsset:'Roughness',metalAsset:'Metalness',normalAsset:'Normal',aoAsset:'AO'};
+  const grid=$('texGrid'),present=new Set([...grid.children].map(el=>el.dataset.texture)),before=[...grid.children].find(el=>el.dataset.texture?.startsWith('textures/'))||null,names={colorAsset:'Base color',opacityAsset:'Transparency',emissionAsset:'Emissive',metalRoughAsset:'Metalness / Roughness',roughAsset:'Roughness',metalAsset:'Metalness',normalAsset:'Normal',aoAsset:'AO'};
   for(const m of materials)for(const field of frameMapFields){const asset=frameMaterialAssets.get(m[field]);if(!asset?.url||present.has(asset.url))continue;grid.insertBefore(textureCard(asset.url,m.name+' — '+names[field]),before);present.add(asset.url);}
   if(texturesLoaded)return;texturesLoaded=true;for(const [i,name]of textureFiles.filter(name=>!/[\\/]/.test(name)).entries())if(!present.has('textures/'+name))grid.append(textureCard('textures/'+name,'Built-in texture '+(i+1)));
 }
@@ -27882,7 +28236,7 @@ function framePredictBend(localPositions, indices, metric, creaseAngle=44, optio
       const matArray=[{
         rgb:[0.21763764,0.21763764,0.21763764],emission:0,rough:0.5,metal:0,opac:0,bump:0,
         layers:[0,0,0,0,0,0,0,0],channels:[4,0,0,0],alphaMode:0,alphaCutoff:0.5,aoStrength:1,
-        heightBump:0,normalY:1,translucency:0,ior:1.5,sss:0,sssRadius:1,flags:0
+        heightBump:0,normalY:1,ior:1.5,sss:0,sssRadius:1,flags:0
       }];
       for(let i=0;i<library.length;i++){
         const uid=library[i],v=appearanceValue(uid,'parameters'),maps=appearanceValue(uid,'maps')||[];
@@ -27895,8 +28249,8 @@ function framePredictBend(localPositions, indices, metric, creaseAngle=44, optio
         const hasAlphaTex=hasOpacMap||(alphaMode!==1&&has(maps[0])&&state.alphaAssets?.get(maps[0])===true);
         let flags=0;
         if(alphaMode===2&&(opac>0||hasAlphaTex))flags|=1;
-        else if((alphaMode===3&&(opac>0||hasAlphaTex))||(alphaMode===0&&hasAlphaTex))flags|=2;
-        if(alphaMode===0&&opac>0&&!hasAlphaTex)flags|=4;
+        else if(hasAlphaTex)flags|=2;
+        if(alphaMode!==2&&opac>0)flags|=4;
         if(layers.some(l=>l>0))flags|=8;
         if(emission>0||has(maps[2]))flags|=16;
         if(sharedAlpha)flags|=32;
@@ -27904,8 +28258,8 @@ function framePredictBend(localPositions, indices, metric, creaseAngle=44, optio
           rgb,emission,rough:(v?.[4]??50)/100,metal:(v?.[5]??0)/100,opac,bump:(v?.[7]??0)/100,
           layers,channels:[v?.[8]??4,v?.[9]??0,v?.[10]??0,v?.[11]??0],
           alphaMode,alphaCutoff,aoStrength:(v?.[14]??100)/100,heightBump:(v?.[15]??0)/100,
-          normalY:has(maps[6])?(v?.[16]??1):1,translucency:(v?.[17]??0)/100,
-          ior:v?.[18]??1.5,sss:(v?.[19]??0)/100,sssRadius:v?.[20]??1,flags
+          normalY:has(maps[6])?(v?.[16]??1):1,
+          ior:v?.[17]??1.5,sss:(v?.[18]??0)/100,sssRadius:v?.[19]??1,flags
         });
       }
       const lights=[];
@@ -28616,19 +28970,38 @@ function framePredictBend(localPositions, indices, metric, creaseAngle=44, optio
       @group(0) @binding(1) var diffuseEnvironment:texture_cube<f32>;
       @group(0) @binding(2) var specularEnvironment:texture_cube<f32>;
       @group(0) @binding(3) var environmentSampler:sampler;
-      fn environmentShade(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,translucency:f32,pixel:vec2f)->vec3f{
-        return opticalEnvironmentShade(base,normal,view,rough,metal,emission,translucency,1.5,pixel);
+      fn environmentShade(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,sss:f32,pixel:vec2f)->vec3f{
+        return opticalEnvironmentShade(base,normal,view,rough,metal,emission,sss,1.5,pixel);
       }
-      fn opticalEnvironmentShade(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,translucency:f32,ior:f32,pixel:vec2f)->vec3f{
+      fn opticalEnvironmentShade(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,sss:f32,ior:f32,pixel:vec2f)->vec3f{
         let camera=transpose(mat3x3f(params.rotation[0].xyz,params.rotation[1].xyz,params.rotation[2].xyz));let n=camera*normal;let v=camera*view;
         var diffuse=textureSampleLevel(diffuseEnvironment,environmentSampler,n,0).rgb;
-        if(translucency>0.){diffuse=mix(diffuse,textureSampleLevel(diffuseEnvironment,environmentSampler,-n,0).rgb,translucency);}
+        if(sss>0.){diffuse=mix(diffuse,textureSampleLevel(diffuseEnvironment,environmentSampler,-n,0).rgb,.5*sss);}
         let specular=textureSampleLevel(specularEnvironment,environmentSampler,reflect(-v,n),rough*8.).rgb;
         let nv=clamp(dot(normal,view),0.,1.);let r0=(ior-1.)/(ior+1.);let f0=mix(vec3f(r0*r0),base,metal);
         // Integrated microfacet BRDF: grazing Fresnel is filtered over the rough lobe.
         let r=rough*vec4f(-1.,-.0275,-.572,.022)+vec4f(1.,.0425,1.04,-.04);let a=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;let ab=vec2f(-1.04,1.04)*a+r.zw;let fresnel=max(vec3f(0),f0*ab.x+ab.y);
         var hash=u32(pixel.x)*1664525u+u32(pixel.y)*1013904223u;hash=(hash^(hash>>16u))*2246822519u;let dither=(f32(hash&65535u)/65535.-.5)/255.;
         return max(vec3f(0),sqrt(max(base*diffuse*(1.-metal)+specular*fresnel+base*emission,vec3f(0)))+dither);
+      }
+      fn opticalEnvironmentGlass(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,sss:f32,ior:f32,trans:f32,cov:f32,ao:f32,emTex:vec3f,pixel:vec2f)->vec4f{
+        if(cov<=0.){return vec4f(0.);}
+        let camera=transpose(mat3x3f(params.rotation[0].xyz,params.rotation[1].xyz,params.rotation[2].xyz));let n=camera*normal;let v=camera*view;
+        var diffuse=textureSampleLevel(diffuseEnvironment,environmentSampler,n,0).rgb;
+        if(sss>0.){diffuse=mix(diffuse,textureSampleLevel(diffuseEnvironment,environmentSampler,-n,0).rgb,.5*sss);}
+        let specular=textureSampleLevel(specularEnvironment,environmentSampler,reflect(-v,n),rough*8.).rgb;
+        let nv=clamp(dot(normal,view),0.,1.);let r0=(ior-1.)/(ior+1.);let f0=mix(vec3f(r0*r0),base,metal);
+        let r=rough*vec4f(-1.,-.0275,-.572,.022)+vec4f(1.,.0425,1.04,-.04);let a=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;let ab=vec2f(-1.04,1.04)*a+r.zw;let fresnel=max(vec3f(0),f0*ab.x+ab.y);
+        var hash=u32(pixel.x)*1664525u+u32(pixel.y)*1013904223u;hash=(hash^(hash>>16u))*2246822519u;let dither=(f32(hash&65535u)/65535.-.5)/255.;
+        let bodyLin=base*diffuse*(1.-metal);let specLin=specular*fresnel;
+        let opaqueColor=max(vec3f(0),sqrt(max(bodyLin+specLin,vec3f(0)))+dither)*ao+base*emission+emTex;
+        if(trans<=0.&&cov>=.999){return vec4f(opaqueColor,1.);}
+        let bodyOpac=1.-trans;let fMax=clamp(max(fresnel.r,max(fresnel.g,fresnel.b)),0.,1.);
+        // Clear glass keeps unattenuated Fresnel specular highlights and environment reflections.
+        let specSrgb=max(vec3f(0),sqrt(max(specLin*ao+vec3f(.04),vec3f(0)))-vec3f(.2));
+        let premul=cov*mix(specSrgb,opaqueColor,bodyOpac);
+        let surfaceAlpha=clamp(cov*(1.-trans*(1.-fMax)),0.,1.);
+        return vec4f(premul,surfaceAlpha);
       }`;
     async function createViewportEnvironment(device){
       const make=(size,mips,label)=>{const t=device.createTexture({label,size:[size,size,6],mipLevelCount:mips,format:'rgba16float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING});let bytes=0;for(let i=0;i<mips;i++)bytes+=Math.max(1,size>>i)**2*6*8;gpuAllocations.set(t,bytes);allocatedBytes+=bytes;return t;};
@@ -28870,7 +29243,7 @@ function framePredictBend(localPositions, indices, metric, creaseAngle=44, optio
       const {K,T}=FrameHash,before=new Set(records.keys()),library=await read(K.materials,T.ids),assets=await read(K.assets,T.ids),faces=[],uvs=[],tagOwners=new Set(),objectIDs=new Set(objects.map(o=>o.hash)),limit=ids=>ids&&new Set(ids).size===ids.length&&ids.every(id=>id!==K.zero&&!objectIDs.has(id));
       if(library&&!limit(library)||assets&&!limit(assets))throw Error('Invalid HASH material library');const matIDs=new Set(library||[]),assetIDs=new Set(assets||[]);if([...matIDs].some(id=>assetIDs.has(id)))throw Error('Conflicting HASH appearance identifiers');
       const validName=name=>name===undefined||typeof name==='string'&&name.length<=16384&&!name.includes('\0');
-      for(const uid of library||[]){const values=await read(appearanceId(uid,'parameters'),T.float64),name=await read(appearanceId(uid,'name'),T.text),maps=await read(appearanceId(uid,'maps'),T.ids);if(!values||values.length<8||values.slice(0,materialKeys.length).some(n=>!Number.isFinite(n))||values[0]<0||values[0]>360||[1,2,4,5,6].some(i=>values[i]<0||values[i]>100)||values[3]<0||values[7]<0||[8,9,10,11].some(i=>values[i]!==undefined&&(!Number.isInteger(values[i])||values[i]<0||values[i]>4))||values[12]!==undefined&&(!Number.isInteger(values[12])||values[12]<0||values[12]>3)||[13,14,17,19].some(i=>values[i]!==undefined&&(values[i]<0||values[i]>100))||[18,20].some(i=>{const v=values[i];if(v===undefined)return false;const {min,max}=materialNumericOptions(materialKeys[i]);return v<min||v>max;})||values[16]!==undefined&&![1,-1].includes(values[16])||!validName(name)||maps&&(maps.length<2||maps.slice(0,8).some(id=>id!==K.zero&&!assetIDs.has(id))))throw Error('Invalid HASH material parameters');if(values.length>materialKeys.length)records.set(appearanceId(uid,'parameters'),nativeRecord(appearanceId(uid,'parameters'),T.float64,values.slice(0,materialKeys.length)));if(maps&&maps.length>8)records.set(appearanceId(uid,'maps'),nativeRecord(appearanceId(uid,'maps'),T.ids,maps.slice(0,8)));}
+      for(const uid of library||[]){const values=await read(appearanceId(uid,'parameters'),T.float64),name=await read(appearanceId(uid,'name'),T.text),maps=await read(appearanceId(uid,'maps'),T.ids);if(!values||values.length<8||values.slice(0,materialKeys.length).some(n=>!Number.isFinite(n))||values[0]<0||values[0]>360||[1,2,4,5,6].some(i=>values[i]<0||values[i]>100)||values[3]<0||values[7]<0||[8,9,10,11].some(i=>values[i]!==undefined&&(!Number.isInteger(values[i])||values[i]<0||values[i]>4))||values[12]!==undefined&&(!Number.isInteger(values[12])||values[12]<0||values[12]>3)||[13,14,18].some(i=>values[i]!==undefined&&(values[i]<0||values[i]>100))||[17,19].some(i=>{const v=values[i];if(v===undefined)return false;const {min,max}=materialNumericOptions(materialKeys[i]);return v<min||v>max;})||values[16]!==undefined&&![1,-1].includes(values[16])||!validName(name)||maps&&(maps.length<2||maps.slice(0,8).some(id=>id!==K.zero&&!assetIDs.has(id))))throw Error('Invalid HASH material parameters');if(values.length>materialKeys.length)records.set(appearanceId(uid,'parameters'),nativeRecord(appearanceId(uid,'parameters'),T.float64,values.slice(0,materialKeys.length)));if(maps&&maps.length>8)records.set(appearanceId(uid,'maps'),nativeRecord(appearanceId(uid,'maps'),T.ids,maps.slice(0,8)));}
       const assetList=assets||[];
       for(let first=0;first<assetList.length;first+=8){
         await Promise.all(assetList.slice(first,first+8).map(async uid=>{const [path,image]=await Promise.all([read(appearanceId(uid,'path'),T.text),read(appearanceId(uid,'image'),T.bytes)]);if((path!==undefined)===(image!==undefined)||path!==undefined&&(!path||path.length>16384||path.includes('\0')||/^(blob:|javascript:|data:)/i.test(path))||image&&!image.length)throw Error('Invalid HASH texture source');}));
@@ -28943,13 +29316,13 @@ fn mappedBump(input:MaterialOutput,n:vec3f,layer:f32,strength:f32)->vec3f{if(mat
 struct ShadedMaterial{color:vec4f,lightWire:bool}
 fn materialBaseShade(input:MaterialOutput,front:bool)->ShadedMaterial{
  if(input.material==0u){return ShadedMaterial(shade(Output(input.position,input.normal,input.viewPosition,input.selected,input.bary,input.wireEdges,input.triangleID,0u),front),false);}
- let m=materialLibrary[input.material];var base=m.colorEmission.rgb;var alpha=m.surface.z;
+ let m=materialLibrary[input.material];var base=m.colorEmission.rgb;let trans=clamp(1.-m.surface.z,0.,1.);var cov=1.;
  var n=normalize(input.normal);if(front==(params.clip.z<=1.)){n=-n;}
  var rough=m.surface.x;var metal=m.surface.y;var emission=vec3f(0);var ao=1.;
  if(materialMaps){
    let sharedAlpha=m.maps.y==m.maps.x&&m.channels.x==3.;
-   if(m.maps.x>0.){let color=mappedColor(input,m.maps.x);base*=color.rgb;if(m.options.y!=1.||sharedAlpha){alpha*=color.a;}}
-   if(m.maps.y>0.&&!sharedAlpha){alpha*=mapChannel(mappedImage(input,m.maps.y),m.channels.x);}
+   if(m.maps.x>0.){let color=mappedColor(input,m.maps.x);base*=color.rgb;if(m.options.y!=1.||sharedAlpha){cov*=color.a;}}
+   if(m.maps.y>0.&&!sharedAlpha){cov*=mapChannel(mappedImage(input,m.maps.y),m.channels.x);}
    if(m.extra.z>0.&&m.surface.w!=0.){n=mappedNormal(input,n,m.extra.z,m.surface.w,m.normalOptions.x);}
    if(m.maps.x>0.&&m.options.w!=0.){n=mappedBump(input,n,m.maps.x,m.options.w);}
    if(m.maps.w>0.&&(m.extra.x==0.||m.extra.y==0.)){let mr=mappedImage(input,m.maps.w);if(m.extra.x==0.){rough*=mr.g;}if(m.extra.y==0.){metal*=mr.b;}}
@@ -28958,18 +29331,30 @@ fn materialBaseShade(input:MaterialOutput,front:bool)->ShadedMaterial{
    if(m.maps.z>0.){emission=mappedColor(input,m.maps.z).rgb;}
    if(materialUV&&m.extra.w>0.){ao=mix(1.,mapChannel(mappedImage(input,m.extra.w),m.channels.w),m.options.x);}
  }
- if(m.options.y==2.){alpha=select(0.,1.,alpha>=m.options.z);}if(input.selected!=0u){base=vec3f(.95,.48,.12);}
- var color=vec3f(0.);
- if(alpha>0.){color=opticalEnvironmentShade(base,n,normalize(-input.viewPosition),clamp(rough,0.,1.),clamp(metal,0.,1.),0.,mix(m.normalOptions.y,1.,.5*m.normalOptions.w),select(1.5,m.normalOptions.z,m.normalOptions.z>=1.),input.position.xy)*ao+base*m.colorEmission.a+emission;}
+ var effTrans=trans;if(m.options.y==2.){cov=select(0.,1.,cov*(1.-trans)>=m.options.z);effTrans=0.;}if(input.selected!=0u){base=vec3f(.95,.48,.12);}
+ let shaded=opticalEnvironmentGlass(base,n,normalize(-input.viewPosition),clamp(rough,0.,1.),clamp(metal,0.,1.),m.colorEmission.a,m.normalOptions.w,select(1.5,m.normalOptions.z,m.normalOptions.z>=1.),effTrans,cov,ao,emission,input.position.xy);
  // Use linear albedo before lighting, so a moving reflection never reverses an edge.
- return ShadedMaterial(vec4f(color,alpha),materialWire && dot(base,wireLuma)<.09);
+ return ShadedMaterial(shaded,materialWire && dot(base,wireLuma)<.09);
 }
 fn materialShade(input:MaterialOutput,front:bool)->vec4f{
  let shaded=materialBaseShade(input,front);
  if(!materialWire){return shaded.color;}
- var color=polygonWireColor(shaded.color,input.bary,input.position.w,input.wireEdges,shaded.lightWire);
+ if(shaded.color.a>=.999){
+  var color=polygonWireColor(shaded.color,input.bary,input.position.w,input.wireEdges,shaded.lightWire);
+  if(!plainSurfaceWire&&!materialWireOverlay&&(input.wireEdges&7u)!=0u){
+    color=vec4f(surfaceCageColor(color.rgb,input.bary,input.wireEdges,input.position.w,(input.triangleID-faceBase.x)*3u),color.a);
+  }
+  return color;
+ }
+ var color=shaded.color;
+ let w=renderOverlayWire(input.bary,input.position.w,input.wireEdges);
+ if(w.a>0.){color=vec4f(w.rgb+color.rgb*(1.-w.a),min(.998,w.a+color.a*(1.-w.a)));}
  if(!plainSurfaceWire&&!materialWireOverlay&&(input.wireEdges&7u)!=0u){
-   color=vec4f(surfaceCageColor(color.rgb,input.bary,input.wireEdges,input.position.w,(input.triangleID-faceBase.x)*3u),color.a);
+  let cov=surfaceWireCoverage(input.bary,input.wireEdges,input.position.w,params.modes.y==3.);
+  if(cov.y>0.){
+   let c=surfaceCageColor(vec3f(0),input.bary,input.wireEdges,input.position.w,(input.triangleID-faceBase.x)*3u);
+   color=vec4f(c+color.rgb*(1.-cov.y),min(.998,cov.y+color.a*(1.-cov.y)));
+  }
  }
  return color;
 }
@@ -28977,7 +29362,7 @@ fn materialShade(input:MaterialOutput,front:bool)->vec4f{
 @fragment fn materialWireFS(input:MaterialOutput,@builtin(front_facing) front:bool)->WireSurfaceOutput{let color=materialShade(input,front);if(color.a<.999){discard;}if(plainSurfaceWire){return WireSurfaceOutput(color,input.triangleID,fragmentSurfacePlane(input.viewPosition));}return WireSurfaceOutput(color,input.triangleID,surfacePlane((input.triangleID-faceBase.x)*3u,objectFrame));}
 @fragment fn materialFS(input:MaterialOutput,@builtin(front_facing) front:bool)->@location(0) vec4f{let color=materialShade(input,front);if(color.a<.999){discard;}return color;}
 struct MaterialTransparency{@location(0) accumulation:vec4f,@location(1) reveal:f32}
-@fragment fn materialTransparentFS(input:MaterialOutput,@builtin(front_facing) front:bool)->MaterialTransparency{let color=materialShade(input,front);let alpha=clamp(color.a,0.,1.);if(alpha<=0.||alpha>=.999){discard;}let weight=clamp(.03/(.01+pow(input.position.z,4.)),.03,8.);return MaterialTransparency(vec4f(color.rgb*alpha*weight,alpha*weight),alpha);}
+@fragment fn materialTransparentFS(input:MaterialOutput,@builtin(front_facing) front:bool)->MaterialTransparency{let color=materialShade(input,front);let alpha=clamp(color.a,0.,1.);if(alpha<=1e-5||alpha>=.999){discard;}let weight=clamp(.03/(.01+pow(input.position.z,4.)),.03,8.);return MaterialTransparency(vec4f(color.rgb*weight,alpha*weight),alpha);}
 fn materialOverlayAlpha(input:MaterialOutput)->vec2f{
  if(input.material==0u){return vec2f(1.,1.);}
  let m=materialLibrary[input.material];var texAlpha=1.;
@@ -28988,7 +29373,7 @@ fn materialOverlayAlpha(input:MaterialOutput)->vec2f{
  }
  var alpha=m.surface.z*texAlpha;
  if(m.options.y==2.){alpha=select(0.,1.,alpha>=m.options.z);}
- let transmissive=select(0.,texAlpha,m.options.y==0.&&m.surface.z<.999);
+ let transmissive=select(0.,texAlpha,m.options.y!=2.&&m.surface.z<.999);
  return vec2f(alpha,max(alpha,transmissive));
 }
 fn materialOverlayColor(input:MaterialOutput)->vec4f{
@@ -29247,7 +29632,7 @@ fn materialOverlayColor(input:MaterialOutput)->vec4f{
       for(const [i,uid]of library.entries()){
         const values=appearanceValue(uid,'parameters'),maps=appearanceValue(uid,'maps')||[],rgb=hsl2rgb(values[0],values[1]/100,values[2]/100).map(n=>Math.pow(n,2.2)),layers=frameMapFields.map((_,i)=>state.layers.get(maps[i])||0);
         if(!has(maps[6]))layers[6]=state.layers.get('normal:'+maps[0])||0;
-        data.set([...rgb,values[3]/100,values[4]/100,values[5]/100,1-values[6]/100,values[7]/100,...layers,values[8]??4,values[9]??0,values[10]??0,values[11]??0,(values[14]??100)/100,values[12]??0,(values[13]??50)/100,(values[15]??0)/100,has(maps[6])?values[16]??1:1,(values[17]??0)/100,values[18]??1.5,(values[19]??0)/100],(i+1)*28);
+        data.set([...rgb,values[3]/100,values[4]/100,values[5]/100,1-values[6]/100,values[7]/100,...layers,values[8]??4,values[9]??0,values[10]??0,values[11]??0,(values[14]??100)/100,values[12]??0,(values[13]??50)/100,(values[15]??0)/100,has(maps[6])?values[16]??1:1,values[19]??1,values[17]??1.5,(values[18]??0)/100],(i+1)*28);
       }
       if(!state.data||state.data.size<data.byteLength){releaseGPU(state.data);state.data=makeGPUBuffer(r.device,{label:'material library parameters',size:data.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});}r.device.queue.writeBuffer(state.data,0,data);materialLibraryBindings(r,state);state.signature=signature;return state;
     }
@@ -29338,7 +29723,7 @@ fn materialOverlayColor(input:MaterialOutput)->vec4f{
     function clearMaterialTransparency(r,view=null){const map=r?.materialState?.oit;if(!map)return;if(view!==null){const oit=map.get(view);if(oit){releaseGPU(oit.accum);releaseGPU(oit.reveal);map.delete(view);}return;}for(const oit of map.values()){releaseGPU(oit.accum);releaseGPU(oit.reveal);}map.clear();r.materialState.oit=null;}
     function ensureMaterialTransparencyCompose(r,state){
       const d=r.device;
-      if(!state.composeInit){state.composeInit=(async()=>{const module=d.createShaderModule({code:`@group(0) @binding(0) var accum:texture_2d<f32>;@group(0) @binding(1) var reveal:texture_2d<f32>;@vertex fn vs(@builtin(vertex_index) v:u32)->@builtin(position) vec4f{return vec4f(f32((v<<1u)&2u)*2.-1.,f32(v&2u)*2.-1.,0,1);}@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f{let a=textureLoad(accum,vec2i(p.xy),0);let alpha=1.-textureLoad(reveal,vec2i(p.xy),0).x;if(a.a<=1e-8||alpha<=0.){discard;}return vec4f(a.rgb/max(a.a,1e-8),alpha);}`}),pipeline=await d.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:[{format:r.format,blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology:'triangle-list'}});if(renderer===r&&r.materialState===state){state.compose=pipeline;draw();}})().catch(editError);}
+      if(!state.composeInit){state.composeInit=(async()=>{const module=d.createShaderModule({code:`@group(0) @binding(0) var accum:texture_2d<f32>;@group(0) @binding(1) var reveal:texture_2d<f32>;@vertex fn vs(@builtin(vertex_index) v:u32)->@builtin(position) vec4f{return vec4f(f32((v<<1u)&2u)*2.-1.,f32(v&2u)*2.-1.,0,1);}@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f{let a=textureLoad(accum,vec2i(p.xy),0);let alpha=1.-textureLoad(reveal,vec2i(p.xy),0).x;if(a.a<=1e-8||alpha<=0.){discard;}return vec4f(a.rgb*(alpha/max(a.a,1e-8)),alpha);}`}),pipeline=await d.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:[{format:r.format,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology:'triangle-list'}});if(renderer===r&&r.materialState===state){state.compose=pipeline;draw();}})().catch(editError);}
     }
     function renderMaterialTransparency(r,encoder,color,depth,width,height,orderedDraw){
       if(frameNavigation&&!frameNavigation.transparent)return;
@@ -30243,7 +30628,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       r.surfaceFilters??=new WeakMap();let state=r.surfaceFilters.get(filter);
       if(!state){const entries=filter.buffers.map((b,binding)=>({binding,visibility:GPUShaderStage.FRAGMENT,buffer:{type:b.type||'read-only-storage'}})),layout=r.device.createBindGroupLayout({entries}),group=r.device.createBindGroup({layout,entries:filter.buffers.map((b,binding)=>({binding,resource:{buffer:b.buffer}}))});state={layout,group,pipelines:new Map(),modules:new Map(),pending:new Set()};r.surfaceFilters.set(filter,state);}
       const nativeWire=polygonWire(mesh)&&!style&&!transparent,classified=classifiedSurfaceWire(mesh),materialWireOverlay=!!material&&nativeWire&&classified&&!materialTransparent(mesh);const key=[!!frameViewKind(viewIndex),!!mesh.posed,!!material,!!style,!!style?.topmost,!!transparent,!!mesh.materialBindings?.grouped,!!importedUV(mesh),polygonWire(mesh),classified,materialWireOverlay].join(':');let pipeline=state.pipelines.get(key);
-      if(!pipeline&&!state.pending.has(key)){state.pending.add(key);const d=r.device,source=material?material.state.source:r.shaderSource,constants={orthographic:!!frameViewKind(viewIndex),posed:!!mesh.posed,plainSurfaceWire:!classified,...material?{materialGroups:!!mesh.materialBindings?.grouped,materialUV:!!importedUV(mesh),materialWire:polygonWire(mesh),materialWireOverlay}:{}},input=material?'MaterialOutput':'Output',shade=material?'materialShade(input,front)':style?'vec4f(pluginStyle.rgb*(.55+.45*abs(normalize(input.normal).z)),pluginStyle.a)':nativeWire?'polygonWireColor(shade(input,front),input.bary,input.position.w,input.wireEdges,false)':'shade(input,front)',body=transparent?`let color=${shade};let alpha=clamp(color.a,0.,1.);if(alpha<=0.||alpha>=.999){discard;}let weight=clamp(.03/(.01+pow(input.position.z,4.)),.03,8.);return MaterialTransparency(vec4f(color.rgb*alpha*weight,alpha*weight),alpha);`:`let color=${shade};${material?'if(color.a<.999){discard;}':''}${nativeWire?`if(plainSurfaceWire){return WireSurfaceOutput(color,input.triangleID,fragmentSurfacePlane(input.viewPosition));}return WireSurfaceOutput(color,input.triangleID,surfacePlane((input.triangleID-faceBase.x)*3u,objectFrame));`:'return color;'}`,code='diagnostic(off, derivative_uniformity);\n'+source+'\n'+filter.shader+(style?'\n@group(2) @binding(0) var<uniform> pluginStyle:vec4f;':'')+`\n@fragment fn filteredFS(input:${input},@builtin(front_facing) front:bool)->${transparent?'MaterialTransparency':nativeWire?'WireSurfaceOutput':'@location(0) vec4f'}{let view=vec3f(input.viewPosition.xy-params.viewport.zw,input.viewPosition.z)-frameCameraRelative(params.rotation)[3].xyz;let world=transpose(mat3x3f(params.rotation[0].xyz,params.rotation[1].xyz,params.rotation[2].xyz))*view/params.centerScale.w+params.centerScale.xyz;if(!pluginSurfaceKeep(world)){discard;}${body}}`,moduleKey=[!!material,!!style,!!transparent,nativeWire].join(':');let module=state.modules.get(moduleKey);if(!module)state.modules.set(moduleKey,module=d.createShaderModule({label:'native filtered surface',code}));const empty=r.emptyBindGroupLayout??=d.createBindGroupLayout({entries:[]}),layout=d.createPipelineLayout({bindGroupLayouts:[r.pipeline.getBindGroupLayout(0),material?material.state.meshLayout:r.pipeline.getBindGroupLayout(1),material?material.state.libraryLayout:style?r.pluginSurfaceStyles.layout:empty,state.layout]});
+      if(!pipeline&&!state.pending.has(key)){state.pending.add(key);const d=r.device,source=material?material.state.source:r.shaderSource,constants={orthographic:!!frameViewKind(viewIndex),posed:!!mesh.posed,plainSurfaceWire:!classified,...material?{materialGroups:!!mesh.materialBindings?.grouped,materialUV:!!importedUV(mesh),materialWire:polygonWire(mesh),materialWireOverlay}:{}},input=material?'MaterialOutput':'Output',shade=material?'materialShade(input,front)':style?'vec4f(pluginStyle.rgb*(.55+.45*abs(normalize(input.normal).z)),pluginStyle.a)':nativeWire?'polygonWireColor(shade(input,front),input.bary,input.position.w,input.wireEdges,false)':'shade(input,front)',body=transparent?`let color=${shade};let alpha=clamp(color.a,0.,1.);if(alpha<=1e-5||alpha>=.999){discard;}let weight=clamp(.03/(.01+pow(input.position.z,4.)),.03,8.);return MaterialTransparency(vec4f(color.rgb*${material?'':'alpha*'}weight,alpha*weight),alpha);`:`let color=${shade};${material?'if(color.a<.999){discard;}':''}${nativeWire?`if(plainSurfaceWire){return WireSurfaceOutput(color,input.triangleID,fragmentSurfacePlane(input.viewPosition));}return WireSurfaceOutput(color,input.triangleID,surfacePlane((input.triangleID-faceBase.x)*3u,objectFrame));`:'return color;'}`,code='diagnostic(off, derivative_uniformity);\n'+source+'\n'+filter.shader+(style?'\n@group(2) @binding(0) var<uniform> pluginStyle:vec4f;':'')+`\n@fragment fn filteredFS(input:${input},@builtin(front_facing) front:bool)->${transparent?'MaterialTransparency':nativeWire?'WireSurfaceOutput':'@location(0) vec4f'}{let view=vec3f(input.viewPosition.xy-params.viewport.zw,input.viewPosition.z)-frameCameraRelative(params.rotation)[3].xyz;let world=transpose(mat3x3f(params.rotation[0].xyz,params.rotation[1].xyz,params.rotation[2].xyz))*view/params.centerScale.w+params.centerScale.xyz;if(!pluginSurfaceKeep(world)){discard;}${body}}`,moduleKey=[!!material,!!style,!!transparent,nativeWire].join(':');let module=state.modules.get(moduleKey);if(!module)state.modules.set(moduleKey,module=d.createShaderModule({label:'native filtered surface',code}));const empty=r.emptyBindGroupLayout??=d.createBindGroupLayout({entries:[]}),layout=d.createPipelineLayout({bindGroupLayouts:[r.pipeline.getBindGroupLayout(0),material?material.state.meshLayout:r.pipeline.getBindGroupLayout(1),material?material.state.libraryLayout:style?r.pluginSurfaceStyles.layout:empty,state.layout]});
         d.createRenderPipelineAsync({label:'native filtered '+key,layout,vertex:{module,entryPoint:material?'materialVS':polygonWire(mesh)?'wireSurfaceVS':'vs',constants},fragment:{module,entryPoint:'filteredFS',constants,targets:transparent?materialOITTargets():nativeWire?r.wireTargets:[{format:r.format,...style?{blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}:{}}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:!style&&!transparent,depthCompare:style?.topmost?'always':style||transparent?'less-equal':'less'}}).then(value=>{if(renderer===r&&!r.dead){state.pipelines.set(key,value);draw(true);}}).catch(editError).finally(()=>state.pending.delete(key));}
       return pipeline?{pipeline,group:state.group}:null;
     }
@@ -35758,7 +36143,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     function plantMaterial(maps,foliage,prior){
       const [color,normal]=maps.map(plantImage);
       const m={...frameMaterialDefaults,h:0,s:0,l:100,emm:0,metal:0,opac:0,rough:foliage?77:91,bump:foliage?0:38,
-        name:foliage?'Foliage':'Bark',alphaMode:foliage?2:1,alphaCutoff:24,opacityChannel:3,...prior,translucency:foliage?50:0,uid:FrameHash.newId()};
+        name:foliage?'Foliage':'Bark',alphaMode:foliage?2:1,alphaCutoff:24,opacityChannel:3,...prior,sss:foliage?100:0,uid:FrameHash.newId()};
       m.texture=color.url;m.map=frameMaterialImage(color.url);m.colorAsset=color.uid;m.normalAsset=normal?.uid;if(foliage)m.bump=0;
       if(foliage){m.opacityAsset=color.uid;m.opacityTexture=color.url;m.opacityMap=m.map;}
       return m;
@@ -35830,7 +36215,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           if(plant){
             const woody=!FramePlants.isGround(p.form),bark=sameAsset&&materialAt(0),leaf=sameAsset&&materialAt(1),bound=slots.get(1)?.foliage;
             managed=!leaf||!!bound;
-            const changeLeaf=!leaf||managed&&(bound!==foliage||!leaf.translucency);
+            const changeLeaf=!leaf||managed&&(bound!==foliage||!leaf.sss);
             if(!sameGeometry)raw=FramePlants.makePlant(p,true);
             const [woodMaps,leafMaps]=await Promise.all([
               woody&&!bark&&plantMaps(gpu.device,p,'bark'),changeLeaf&&plantMaps(gpu.device,p,foliage)
@@ -37819,7 +38204,7 @@ function FramePolygonKernel(d){
         let name;try{name=FrameFields.validate('name',a.name.trim());}catch(error){fail('INVALID_ARGUMENT',error.message);}
         return {uid:m.uid,name:renameMaterial(m,name)};
       });
-      register('material.create','Create a material with native percentage parameters h/s/l/emm/rough/metal/opac/bump/heightBump/translucency/sss, ior (1 to 4), sssRadius (mean free path in mm) and normalY (+1 OpenGL / -1 DirectX) and native Undo. Without a normal image, bump controls OpenGL normals estimated from base color.',obj({name:str,params:anyParams}),false,async a=>{
+      register('material.create','Create a material with native percentage parameters h/s/l/emm/rough/metal/opac (transparency)/bump/heightBump/sss, ior (1 to 4), sssRadius (mean free path in mm) and normalY (+1 OpenGL / -1 DirectX) and native Undo. Without a normal image, bump controls OpenGL normals estimated from base color.',obj({name:str,params:anyParams}),false,async a=>{
         for(const [key,value]of Object.entries(a.params||{})){
           const {min,max}=materialNumericOptions(key);
           const valid=key==='normalY'?[1,-1].includes(value):(key==='heightBump'||Object.values(materialFields).includes(key))&&Number.isFinite(value)&&value>=min&&value<=max;

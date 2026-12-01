@@ -240,12 +240,12 @@
     {
       "prefix": "    async function decodeAppearancePlan(",
       "nextPrefix": "    function validatePolygonSets(plan,o,input){",
-      "bytes": 3865,
-      "sha256": "4cf9ee39fa17976cc1cbdac3ddede90aa29d4a370963a578e2eaca54b0b4bc61",
+      "bytes": 4320,
+      "sha256": "6e1bb157d9deddc18b7d94af33ac4da5f6fd9cbcc2c02d2bd4ea72f269426ec2",
       "sourceBindingUpdate": {
-        "reason": "The current main baseline validates the foliage translucency material attribute.",
-        "previousBytes": 3041,
-        "previousSHA256": "0c4c1e457c6053f9a27f8d80a890d64cf563bc1031c705cda10aa3db2cd54fa2",
+        "reason": "Removes foliage translucency parameter validation and aligns material parameter indices for Smart SSS and Transparency.",
+        "previousBytes": 3865,
+        "previousSHA256": "4cf9ee39fa17976cc1cbdac3ddede90aa29d4a370963a578e2eaca54b0b4bc61",
         "sourceBindingOnly": true,
         "browserVerified": false,
         "gpuVerified": false

@@ -156,7 +156,7 @@ function assertMaps(a,n){
   const m=a.materials.find(m=>m.uid===leaf(n).materialUID);
   assert.ok(m.colorAsset&&!m.normalAsset,'Foliage uses one linked color and coverage image');
   assert.equal(m.opacityAsset,m.colorAsset);assert.equal(m.alphaMode,2);
-  assert.equal(m.translucency,50);
+  assert.equal(m.sss,100);assert.equal('translucency' in m,false);
   return m;
 }
 try{
