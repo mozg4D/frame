@@ -420,6 +420,93 @@ function checkSeam(name, sA, kA, revA, sB, kB, revB, expectSmooth) {
     assert.ok(maxAnaNorm < 1.5, `Thin torus 100:1 analytic normal error ${maxAnaNorm.toFixed(2)}° >= 1.5°`);
     checks.push({name: 'Thin torus 100:1 analytic normal accuracy', maxAnaNorm: Number(maxAnaNorm.toFixed(2)), pass: true});
   }
+
+  // 7e. Inverted-pole 8-octant sphere bowl (top pole pushed below equator to Y=-26.457, angle=10)
+  // Verifies radial-fraction polar rings prevent 180deg rim-lip chord-sag folds and stays fast for live vertex drag.
+  {
+    const R = 50, h = R * 0.5522847498307936;
+    const eq = [[R,0,0],[0,0,R],[-R,0,0],[0,0,-R]];
+    const topPole = [0, -26.457, 0], botPole = [0, -R, 0];
+    const eqSegs = [
+      seg(eq[0],[0,0,h],[h,0,0],eq[1]),
+      seg(eq[1],[-h,0,0],[0,0,h],eq[2]),
+      seg(eq[2],[0,0,-h],[-h,0,0],eq[3]),
+      seg(eq[3],[h,0,0],[0,0,-h],eq[0])
+    ];
+    const topM = [
+      seg(eq[0],[0,h,0],[h,0,0],topPole),
+      seg(eq[1],[0,h,0],[0,0,h],topPole),
+      seg(eq[2],[0,h,0],[-h,0,0],topPole),
+      seg(eq[3],[0,h,0],[0,0,-h],topPole)
+    ];
+    const botM = [
+      seg(eq[0],[0,-h,0],[h,0,0],botPole),
+      seg(eq[1],[0,-h,0],[0,0,h],botPole),
+      seg(eq[2],[0,-h,0],[-h,0,0],botPole),
+      seg(eq[3],[0,-h,0],[0,0,-h],botPole)
+    ];
+    const bowlOctants = [
+      [eqSegs[0], topM[1], rev(topM[0])],
+      [eqSegs[1], topM[2], rev(topM[1])],
+      [eqSegs[2], topM[3], rev(topM[2])],
+      [eqSegs[3], topM[0], rev(topM[3])],
+      [rev(eqSegs[0]), botM[0], rev(botM[1])],
+      [rev(eqSegs[1]), botM[1], rev(botM[2])],
+      [rev(eqSegs[2]), botM[2], rev(botM[3])],
+      [rev(eqSegs[3]), botM[3], rev(botM[0])]
+    ];
+    const allP = [], allI = [], vM = new Map(), bPatches = [];
+    for (const edges of bowlOctants) {
+      const built = SB.buildCell({edges, angleMax: 10, probes: 64});
+      bPatches.push(built.prepared.surface.kernel);
+      const {positions: pos, uv, indices: ix, boundaryCount: B} = built;
+      for (let t = 0; t < ix.length; t += 3) {
+        const a = ix[t], b = ix[t+1], c = ix[t+2];
+        const cr = (uv[2*b]-uv[2*a])*(uv[2*c+1]-uv[2*a+1]) - (uv[2*b+1]-uv[2*a+1])*(uv[2*c]-uv[2*a]);
+        assert.ok(cr > 0, 'Inverted-pole sphere inverted UV');
+      }
+      const l2g = new Uint32Array(pos.length / 3);
+      for (let i = 0; i < pos.length / 3; i++) {
+        const key = `${pos[3*i].toFixed(6)},${pos[3*i+1].toFixed(6)},${pos[3*i+2].toFixed(6)}`;
+        if (i < B && vM.has(key)) l2g[i] = vM.get(key);
+        else { const gid = allP.length / 3; allP.push(pos[3*i], pos[3*i+1], pos[3*i+2]); if (i < B) vM.set(key, gid); l2g[i] = gid; }
+      }
+      for (let t = 0; t < ix.length; t += 3) allI.push(l2g[ix[t]], l2g[ix[t+1]], l2g[ix[t+2]]);
+    }
+    const eN = new Map();
+    let maxD = 0, f60 = 0;
+    for (let t = 0; t < allI.length; t += 3) {
+      const a = allI[t], b = allI[t+1], c = allI[t+2];
+      const pA = [allP[3*a], allP[3*a+1], allP[3*a+2]], pB = [allP[3*b], allP[3*b+1], allP[3*b+2]], pC = [allP[3*c], allP[3*c+1], allP[3*c+2]];
+      const fn = unit(cross(sub(pB, pA), sub(pC, pA)));
+      for (let s = 0; s < 3; s++) {
+        const u = allI[t+s], v = allI[t+(s+1)%3], key = Math.min(u, v) + ':' + Math.max(u, v);
+        if (!eN.has(key)) eN.set(key, fn);
+        else { const d = Math.acos(clamp(dot(eN.get(key), fn), -1, 1)) * 180 / Math.PI; if (d > maxD) maxD = d; if (d > 60) f60++; }
+      }
+    }
+    assert.equal(f60, 0, `Inverted-pole sphere bowl has ${f60} folds > 60°`);
+    assert.ok(maxD < 28, `Inverted-pole sphere bowl max dihedral ${maxD.toFixed(1)}° >= 28°`);
+    checkSeam('Inverted-pole sphere upper meridian G1 seam', bPatches[0], 1, false, bPatches[1], 2, true, true);
+    checkSeam('Inverted-pole sphere equator G1 seam', bPatches[0], 0, false, bPatches[4], 0, true, true);
+    // Warm 4-cell drag rebuild speed budget (zero-allocation scalar SurfacePatch)
+    const sd = K.createSplineData({angle: 10});
+    const vid = [eq[0],eq[1],eq[2],eq[3],topPole,botPole].map(p => K.addSplineVertex(sd, p));
+    const q0 = K.addSplineSequence(sd);
+    const addE = (a, b, ha, hb) => K.addSplineSegment(sd, q0, vid[a], vid[b], ha, hb);
+    addE(0,1,[0,0,h],[h,0,0]); addE(1,2,[-h,0,0],[0,0,h]); addE(2,3,[0,0,-h],[-h,0,0]); addE(3,0,[h,0,0],[0,0,-h]);
+    addE(0,4,[0,h,0],[h,0,0]); addE(1,4,[0,h,0],[0,0,h]); addE(2,4,[0,h,0],[-h,0,0]); addE(3,4,[0,h,0],[0,0,-h]);
+    addE(0,5,[0,-h,0],[h,0,0]); addE(1,5,[0,-h,0],[0,0,h]); addE(2,5,[0,-h,0],[-h,0,0]); addE(3,5,[0,-h,0],[0,0,-h]);
+    const res = K.buildSplineSurface.resolve(sd);
+    const sMap = new Map(Object.keys(sd.segments).map(id => [id, K.sampleSplineSegment(sd, id)]));
+    const seamMap = new Map(Object.keys(sd.segments).map(id => [id, [0, 1]]));
+    for (let w = 0; w < 5; w++) for (let c = 0; c < 4; c++) K.buildSplineSurface.cell(sd, res.fills[c], 10, id => sMap.get(id), false, seamMap);
+    const tDrag0 = performance.now();
+    for (let r = 0; r < 5; r++) for (let c = 0; c < 4; c++) K.buildSplineSurface.cell(sd, res.fills[c], 10, id => sMap.get(id), false, seamMap);
+    const drag4CellsMs = (performance.now() - tDrag0) / 5;
+    assert.ok(drag4CellsMs < 25, `4-cell inverted sphere rebuild too slow: ${drag4CellsMs.toFixed(1)} ms`);
+    checks.push({name: 'Inverted-pole 8-octant sphere bowl (zero rim fold + fast drag)', maxDih: Number(maxD.toFixed(1)), drag4CellsMs: Number(drag4CellsMs.toFixed(2)), pass: true});
+  }
 }
 
 const totalMs = performance.now() - tStart;
