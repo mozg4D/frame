@@ -66,6 +66,44 @@ class RendererTests(unittest.TestCase):
         self.assertLess(points[2, 1], points[0, 1])
         self.assertGreater(points[3, 2], points[0, 2])
 
+    def test_studio_preserves_geometry_and_two_sided_visibility(self):
+        diagnostic, depth, mask = render.render_scene(self.scene, self.camera)
+        explicit, _, _ = render.render_scene(self.scene, self.camera, lighting="diagnostic")
+        np.testing.assert_array_equal(np.array(diagnostic), np.array(explicit))
+        studio, studio_depth, studio_mask = render.render_scene(self.scene, self.camera, lighting="studio")
+        np.testing.assert_array_equal(depth, studio_depth)
+        np.testing.assert_array_equal(mask, studio_mask)
+        np.testing.assert_array_equal(np.array(diagnostic)[~mask], np.array(studio)[~mask])
+        self.assertFalse(np.array_equal(np.array(diagnostic)[mask], np.array(studio)[mask]))
+        reversed_scene = copy.deepcopy(self.scene)
+        for part in reversed_scene["parts"]:
+            part["faces"] = [list(reversed(face)) for face in part["faces"]]
+        reverse, reverse_depth, reverse_mask = render.render_scene(reversed_scene, self.camera, lighting="studio")
+        np.testing.assert_array_equal(np.array(studio), np.array(reverse))
+        np.testing.assert_array_equal(studio_depth, reverse_depth)
+        np.testing.assert_array_equal(studio_mask, reverse_mask)
+        first, _, _ = render.render_scene(self.scene, self.camera, "silhouette")
+        second, _, _ = render.render_scene(self.scene, self.camera, "silhouette", lighting="studio")
+        np.testing.assert_array_equal(np.array(first), np.array(second))
+
+    def test_studio_material_parameters_affect_highlights_and_stay_finite(self):
+        lights = render.make_studio_lighting(self.camera)
+        normals = np.array([lights.halves[0], self.camera.direction, self.camera.right])
+        base = render.color_to_linear(np.array([0.55, 0.32, 0.42]))
+        glossy = render.studio_color(normals, base, lights, 0.15, 0.0)
+        rough = render.studio_color(normals, base, lights, 0.85, 0.0)
+        metal = render.studio_color(normals, base, lights, 0.15, 1.0)
+        self.assertGreater(glossy[0].mean(), rough[0].mean(), "Polish should strengthen the aligned highlight")
+        self.assertFalse(np.allclose(glossy, metal), "Metallic must affect the material response")
+        for rgb in (glossy, rough, metal):
+            self.assertTrue(np.isfinite(rgb).all())
+            self.assertTrue(((rgb >= 0) & (rgb <= 1)).all())
+        for name, value in (("roughness", float("nan")), ("metallic", 1.1)):
+            scene = copy.deepcopy(self.scene)
+            scene["materials"][0][name] = value
+            with self.assertRaisesRegex(ValueError, name):
+                render.render_scene(scene, self.camera, lighting="studio")
+
     def test_wire_and_unfinished_surfaces_show_in_shaded_preview(self):
         part = {"id": "wire", "vertices": [], "faces": [], "surface": False,
                 "controls": {"a": [-0.5, 0, 0], "b": [0.5, 0, 0]},

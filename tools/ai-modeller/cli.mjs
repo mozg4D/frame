@@ -33,6 +33,7 @@ const help=`Frame AI modeller — native spline cages, CPU only
 
 Common: --frame-source path/to/index.html. Rendering: --views front,right,back,top,three-quarter,
 --width 700 --height 700 --mode shaded|cage|controls|silhouette --shading auto|flat|smooth
+--lighting diagnostic|studio
 --labels --handles --xray --camera-json cameras.json --angle 8 --save-depth.
 Reference camera: --direction x,y,z --target x,y,z --span mm --opacity 0.35.
 All paths are local. Images, references and editable project JSON are companion
@@ -106,12 +107,12 @@ export async function main(argv=process.argv.slice(2)){
     // Resolve companions against their source project before relocating it.
     for(const reference of built.render.references)reference.path=resolve(dirname(input),reference.path);
     if(command==='build'){
-      await writeJSON(output,built.render);await writeJSON(o.report||output+'.report.json',built.report);console.log(JSON.stringify(built.report,null,2));return;
+      await writeJSON(output,built.render,{space:0});await writeJSON(o.report||output+'.report.json',built.report);console.log(JSON.stringify(built.report,null,2));return;
     }
     await mkdir(output,{recursive:true});const scene=join(output,'scene.render.json');
-    await writeJSON(scene,built.render);await writeJSON(join(output,'geometry-report.json'),built.report);
+    await writeJSON(scene,built.render,{space:0});await writeJSON(join(output,'geometry-report.json'),built.report);
     const args=[join(HERE,'render.py'),'--input',scene,'--output',output];
-    for(const key of ['views','width','height','mode','shading','depth-bias'])if(o[key]!==undefined)args.push('--'+key,String(o[key]));
+    for(const key of ['views','width','height','mode','shading','lighting','depth-bias'])if(o[key]!==undefined)args.push('--'+key,String(o[key]));
     for(const key of ['labels','handles','xray','save-depth'])if(o[key])args.push('--'+key);
     if(o['camera-json'])args.push('--camera-json',resolve(o['camera-json']));
     else if(project.references?.length){const path=join(output,'reference-cameras.json');await writeJSON(path,camerasFor(project,input));args.push('--camera-json',path);}

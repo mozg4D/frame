@@ -13,6 +13,9 @@ Camera JSON accepts {"views": {"front": {"direction": [0, 0, 1],
 Direction points from the target toward the viewer; span is the vertical extent
 in world units. Reference images occupy the full image rectangle. An explicit
 camera is required for measured comparisons: automatic framing is only a preview.
+Diagnostic lighting is the default. Optional studio lighting uses the same
+surface normals with approximate GGX material response and broad light sources;
+it is a material preview, not a match for Frame's native PBR renderer.
 """
 
 from __future__ import annotations
@@ -214,7 +217,7 @@ def scene_points(scene: dict[str, Any], handles: bool = False) -> np.ndarray:
     return np.concatenate(groups)
 
 
-def material_color(scene: dict[str, Any], part: dict[str, Any]) -> np.ndarray:
+def material_entry(scene: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
     material = part.get("material", 0)
     materials = scene.get("materials", [])
     if isinstance(material, str):
@@ -224,11 +227,87 @@ def material_color(scene: dict[str, Any], part: dict[str, Any]) -> np.ndarray:
         entry = materials[material]
     else:
         entry = {}
+    return entry
+
+
+def material_color(scene: dict[str, Any], part: dict[str, Any]) -> np.ndarray:
+    entry = material_entry(scene, part)
     color = finite_vec(entry.get("color", part.get("color", [0.63, 0.7, 0.75])), 3,
                        "Material color")
     if np.any(color < 0) or np.any(color > 1):
         raise ValueError("Material color components must be in [0, 1]")
     return color_to_linear(color)
+
+
+@dataclass
+class StudioLighting:
+    directions: np.ndarray
+    halves: np.ndarray
+    radiance: np.ndarray
+    source_widths: np.ndarray
+    view_dot_half: np.ndarray
+    view: np.ndarray
+
+
+def make_studio_lighting(camera: Camera) -> StudioLighting:
+    # A distant key, broad fill, and overhead source move with the inspection
+    # camera. Their angular widths broaden the GGX lobe without painting image
+    # space highlights or changing any mesh position, normal, or depth value.
+    directions = np.array([
+        normalized(camera.direction * 0.72 - camera.right * 0.55 + camera.up * 0.68, "Studio key"),
+        normalized(camera.direction * 0.48 + camera.right * 0.80 + camera.up * 0.16, "Studio fill"),
+        normalized(camera.direction * 0.10 + camera.right * 0.16 + camera.up, "Studio overhead"),
+    ])
+    halves = directions + camera.direction
+    halves /= np.linalg.norm(halves, axis=1)[:, None]
+    return StudioLighting(
+        directions=directions, halves=halves,
+        radiance=np.array([[2.6, 2.6, 2.6], [1.05, 1.05, 1.05], [1.35, 1.35, 1.35]]),
+        source_widths=np.array([0.11, 0.20, 0.15]),
+        view_dot_half=np.clip(halves @ camera.direction, 0, 1), view=camera.direction,
+    )
+
+
+def studio_material(scene: dict[str, Any], part: dict[str, Any]) -> tuple[float, float]:
+    entry = material_entry(scene, part)
+    values = []
+    for name, default in (("roughness", 0.6), ("metallic", 0.0)):
+        value = float(entry.get(name, default))
+        if not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError(f"Material {name} must be a finite number in [0, 1]")
+        values.append(value)
+    return values[0], values[1]
+
+
+def studio_color(normals: np.ndarray, base: np.ndarray, lights: StudioLighting,
+                 roughness: float, metallic: float) -> np.ndarray:
+    """Approximate energy-conserving diffuse + GGX/Smith/Schlick response.
+
+    Source widths are folded into microfacet roughness for smooth, inexpensive
+    broad-light highlights. This omits shadowing between objects, environment
+    maps, and multiple scattering; it only exposes the actual surface shape.
+    """
+    nl = np.clip(normals @ lights.directions.T, 0, 1)
+    nv = np.clip(normals @ lights.view, 1e-6, 1)[:, None]
+    nh = np.clip(normals @ lights.halves.T, 0, 1)
+    alpha2 = np.minimum(1.0, max(roughness, 0.02) ** 4 + lights.source_widths ** 2)
+    distribution = alpha2 / (math.pi * (1 + nh ** 2 * (alpha2 - 1)) ** 2)
+    geometry_view = 2 * nv / (nv + np.sqrt(alpha2 + (1 - alpha2) * nv ** 2))
+    geometry_light = 2 * nl / (nl + np.sqrt(alpha2 + (1 - alpha2) * nl ** 2))
+    f0 = 0.04 * (1 - metallic) + base * metallic
+    fresnel = f0[None, :] + (1 - f0[None, :]) * (1 - lights.view_dot_half[:, None]) ** 5
+    diffuse = base[None, :] * (1 - fresnel) * (1 - metallic) / math.pi
+    # NoL cancels the BRDF denominator here; Smith's light term tends to zero
+    # at grazing incidence. This avoids unstable divisions at either horizon.
+    specular = distribution * geometry_view * geometry_light / (4 * nv)
+    linear = (nl @ (diffuse * lights.radiance)
+              + specular @ (fresnel * lights.radiance))
+    # A neutral studio environment remains visible in polished metal between
+    # the brighter sources; metals have no diffuse base-color contribution.
+    linear += 0.16 * base * (1 - metallic) + 0.30 * f0
+    # Fixed exposure and a simple shoulder keep HDR highlights finite in SDR.
+    linear = np.maximum(linear * 1.25, 0)
+    return color_to_srgb(linear / (1 + linear))
 
 
 def shading_normals(part: dict[str, Any], vertices: np.ndarray, faces: np.ndarray,
@@ -256,7 +335,9 @@ def shading_normals(part: dict[str, Any], vertices: np.ndarray, faces: np.ndarra
 
 def raster_triangle(projected: np.ndarray, normals: np.ndarray,
                     base: np.ndarray, camera: Camera, image: np.ndarray,
-                    depth: np.ndarray, mask: np.ndarray, silhouette: bool = False) -> None:
+                    depth: np.ndarray, mask: np.ndarray, silhouette: bool = False,
+                    studio: StudioLighting | None = None,
+                    surface_material: tuple[float, float] = (0.6, 0.0)) -> None:
     x0 = max(0, int(math.ceil(float(projected[:, 0].min()) - 0.5)))
     x1 = min(camera.width - 1, int(math.floor(float(projected[:, 0].max()) - 0.5)))
     y0 = max(0, int(math.ceil(float(projected[:, 1].min()) - 0.5)))
@@ -286,10 +367,13 @@ def raster_triangle(projected: np.ndarray, normals: np.ndarray,
          + wc[visible, None] * normals[2])
     n /= np.maximum(np.linalg.norm(n, axis=1)[:, None], 1e-15)
     n *= np.where(n @ camera.direction < 0, -1.0, 1.0)[:, None]
-    key = normalized(camera.direction * 0.8 - camera.right * 0.45 + camera.up * 0.75, "Light")
-    fill = normalized(camera.direction * 0.45 + camera.right * 0.8 + camera.up * 0.15, "Light")
-    intensity = 0.23 + 0.62 * np.maximum(n @ key, 0) + 0.15 * np.maximum(n @ fill, 0)
-    rgb = color_to_srgb(base[None, :] * intensity[:, None])
+    if studio is None:
+        key = normalized(camera.direction * 0.8 - camera.right * 0.45 + camera.up * 0.75, "Light")
+        fill = normalized(camera.direction * 0.45 + camera.right * 0.8 + camera.up * 0.15, "Light")
+        intensity = 0.23 + 0.62 * np.maximum(n @ key, 0) + 0.15 * np.maximum(n @ fill, 0)
+        rgb = color_to_srgb(base[None, :] * intensity[:, None])
+    else:
+        rgb = studio_color(n, base, studio, *surface_material)
     image[y0:y1 + 1, x0:x1 + 1][visible] = np.rint(rgb * 255).astype(np.uint8)
 
 
@@ -351,7 +435,11 @@ def draw_polyline(points: np.ndarray, camera: Camera, image: np.ndarray,
 def render_scene(scene: dict[str, Any], camera: Camera, mode: str = "shaded",
                  shading: str = "auto", labels: bool = False, handles: bool = False,
                  xray: bool = False, line_width: float = 1.6,
-                 depth_bias: float | None = None) -> tuple[Image.Image, np.ndarray, np.ndarray]:
+                 depth_bias: float | None = None,
+                 lighting: str = "diagnostic") -> tuple[Image.Image, np.ndarray, np.ndarray]:
+    if lighting not in ("diagnostic", "studio"):
+        raise ValueError("Lighting must be diagnostic or studio")
+    studio = make_studio_lighting(camera) if lighting == "studio" else None
     image = np.empty((camera.height, camera.width, 3), dtype=np.uint8)
     image[:] = 255 if mode == "silhouette" else BACKGROUND
     depth = np.full((camera.height, camera.width), -np.inf, dtype=np.float64)
@@ -363,9 +451,11 @@ def render_scene(scene: dict[str, Any], camera: Camera, mode: str = "shaded",
         projected = camera.project(vertices)
         normals = shading_normals(part, vertices, faces, shading)
         base = material_color(scene, part)
+        surface_material = studio_material(scene, part) if studio is not None else (0.6, 0.0)
         for face, face_normals in zip(faces, normals):
             raster_triangle(projected[face], face_normals, base, camera, image, depth,
-                            mask, silhouette=mode == "silhouette")
+                            mask, silhouette=mode == "silhouette", studio=studio,
+                            surface_material=surface_material)
     label_locations = []
     if mode != "silhouette":
         # A subpixel world-space tolerance handles raster/sample disagreement.
@@ -489,6 +579,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("shaded", "cage", "controls", "silhouette"), default="shaded")
     parser.add_argument("--shading", choices=("auto", "flat", "smooth"), default="auto",
                         help="Auto uses supplied corner normals, otherwise area-weighted preview normals")
+    parser.add_argument("--lighting", choices=("diagnostic", "studio"), default="diagnostic",
+                        help="Studio adds approximate material-aware broad-light specular; geometry is unchanged")
     parser.add_argument("--labels", action="store_true", help="Label visible controls with their IDs")
     parser.add_argument("--handles", action="store_true", help="Show tangent handles in controls mode")
     parser.add_argument("--xray", action="store_true", help="Explicitly reveal hidden cage/controls")
@@ -533,7 +625,9 @@ def main(argv: list[str] | None = None) -> int:
         started = time.perf_counter()
         report: dict[str, Any] = {
             "name": scene.get("name", args.input.stem), "renderer": "numpy-pillow-cpu",
-            "mode": args.mode, "shading": args.shading, "units": scene.get("units", "mm"),
+            "mode": args.mode, "shading": args.shading, "lighting": args.lighting,
+            "projectSHA256": scene.get("projectSHA256"), "sourceSHA256": scene.get("sourceSHA256"),
+            "units": scene.get("units", "mm"),
             "convention": "X right, Y up, Z forward; front from +Z; direction target-to-camera",
             "doubleSided": True, "views": {},
             "wireParts": [part.get("id", index) for index, part in enumerate(scene["parts"])
@@ -541,7 +635,7 @@ def main(argv: list[str] | None = None) -> int:
             "surfaceIssues": [{"id": part.get("id", index), "error": part["surfaceError"]}
                               for index, part in enumerate(scene["parts"]) if part.get("surfaceError")],
             "normalSources": {str(part.get("id", index)): (
-                "flat" if args.shading == "flat" else "native-corner"
+                "flat" if args.shading == "flat" else (part.get("normalReport") or {}).get("method", "provided-corner")
                 if part.get("cornerNormals") is not None else "area-weighted-preview")
                 for index, part in enumerate(scene["parts"])},
         }
@@ -556,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
             camera = make_camera(view, points, args.width, args.height, config)
             result, depth, mask = render_scene(scene, camera, args.mode, args.shading,
                                                args.labels, args.handles, args.xray,
-                                               args.line_width, args.depth_bias)
+                                               args.line_width, args.depth_bias, args.lighting)
             result.save(args.output / f"{view}.png")
             Image.fromarray(mask.astype(np.uint8) * 255).save(args.output / f"{view}-mask.png")
             if args.save_depth:

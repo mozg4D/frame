@@ -59,8 +59,8 @@ export async function readProject(path,K){
   const project=JSON.parse(await readFile(path,'utf8'));validateProject(project,K);return project;
 }
 
-export async function writeJSON(path,data,{backup=false}={}){
-  const text=stringifyExact(data,2)+'\n';
+export async function writeJSON(path,data,{backup=false,space=2}={}){
+  const text=stringifyExact(data,space)+'\n';
   path=resolve(path);await mkdir(dirname(path),{recursive:true});
   if(backup){try{await copyFile(path,path+'.previous');}catch(e){if(e.code!=='ENOENT')throw e;}}
   const tmp=path+'.tmp-'+process.pid;
@@ -98,22 +98,23 @@ export function buildProject(project,K,{sourceSHA256=null,angle}={}){
     const begin=performance.now();
     let mesh={positions:[],indices:[],cells:[]},surfaceError=null;
     if(c.surface!==false&&Object.keys(cage.segments).length){
-      try{mesh=K.buildSplineSurface(cage);}catch(error){surfaceError=error.message;}
+      try{mesh=(K.modellerBuildSplineSurface||K.buildSplineSurface)(cage);}catch(error){surfaceError=error.message;}
     }
     const vertices=triples(mesh.positions??mesh.vertices??[]),faces=triples(mesh.indices??[]);
     const audit=meshAudit(vertices,faces),check=K.validateSpline(cage);
     const material=materials.length;materials.push(structuredClone(c.material));
     const curves=Object.entries(cage.segments).map(([id,e])=>({id,a:e.a,b:e.b,ha:e.ha,hb:e.hb,boundary:!!e.boundary,
       points:K.sampleSplineSegment(cage,id).map(s=>s.position)}));
-    parts.push({id:c.id,name:c.name||c.id,material,vertices,faces,curves,controls:cage.vertices,freeHandles:cage.freeHandles,surface:c.surface!==false,surfaceError});
+    const cornerNormals=mesh.cornerNormals?Array.from({length:faces.length},(_,i)=>triples(mesh.cornerNormals.subarray(i*9,i*9+9))):undefined;
+    parts.push({id:c.id,name:c.name||c.id,material,vertices,faces,curves,controls:cage.vertices,freeHandles:cage.freeHandles,surface:c.surface!==false,surfaceError,cornerNormals,normalReport:mesh.normalReport});
     components.push({id:c.id,name:c.name||c.id,anchors:Object.keys(cage.vertices).length,segments:curves.length,
       handles:Object.values(cage.segments).reduce((n,e)=>n+Number(e.ha.some(Boolean))+Number(e.hb.some(Boolean)),0),
       cells:mesh.cells?.length??0,closed:mesh.report?.closed??false,mesh:audit,
-      resolver:mesh.report?.status??(c.surface===false?'wire-only':'incomplete'),surfaceError,warnings:[...check.warnings,...check.errors],buildMs:performance.now()-begin});
+      resolver:mesh.report?.status??(c.surface===false?'wire-only':'incomplete'),surfaceError,normalReport:mesh.normalReport,warnings:[...check.warnings,...check.errors],buildMs:performance.now()-begin});
   }
   const report={name:project.name,projectSHA256:sha256(project),sourceSHA256,cpuOnly:true,components,
     totals:components.reduce((a,c)=>({anchors:a.anchors+c.anchors,segments:a.segments+c.segments,handles:a.handles+c.handles,cells:a.cells+c.cells,triangles:a.triangles+c.mesh.triangles}),{anchors:0,segments:0,handles:0,cells:0,triangles:0}),
     elapsedMs:performance.now()-start,
-    limitations:['Triangle incidence is checked; this is not a self-intersection certificate.','CPU preview lighting is diagnostic and does not reproduce Frame WebGPU materials.']};
+    limitations:['Triangle incidence is checked; this is not a self-intersection certificate.','CPU diagnostic/studio lighting is a preview and does not reproduce Frame WebGPU materials.']};
   return {render:{name:project.name,units:'mm',sourceSHA256,projectSHA256:report.projectSHA256,materials,parts,references:structuredClone(project.references||[])},report};
 }

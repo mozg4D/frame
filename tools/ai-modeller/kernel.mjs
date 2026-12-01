@@ -2,6 +2,7 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
+import {createSplineNormalBuilder} from './normals.mjs';
 
 export const DEFAULT_FRAME_SOURCE=fileURLToPath(new URL('../../index.html',import.meta.url));
 
@@ -23,6 +24,7 @@ export async function loadKernel(frameSource=DEFAULT_FRAME_SOURCE){
     defaults[type]=Function('const approximation='+approximation+';return ('+row.trim().slice(type.length+1).replace(/,$/,'')+')[2];')();
   }
   Object.defineProperty(K,'modellerPrimitiveDefaults',{value:defaults});
+  Object.defineProperty(K,'modellerBuildSplineSurface',{value:createSplineNormalBuilder(K,html)});
   return {K,html,frameSource:path,sourceSHA256:createHash('sha256').update(html).digest('hex')};
 }
 

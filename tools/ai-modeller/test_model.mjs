@@ -116,13 +116,16 @@ test('CLI relocated build keeps references anchored to the source project direct
 
 test('shoe uses sparse source cages and exact shared upper/sole boundary curves',async()=>{
   const project=await createShoe(K),built=buildProject(project,K,{sourceSHA256});
-  assert.equal(project.components.length,5);assert(built.report.totals.anchors<=100);
+  assert.equal(project.components.length,7);assert(built.report.totals.anchors<=160);
   assert(built.report.totals.triangles>1000);
   for(const c of built.report.components){
     assert.equal(c.surfaceError,null);assert(c.cells>0);
     for(const key of ['nonManifoldEdges','windingErrors','degenerate','duplicates'])assert.equal(c.mesh[key],0,c.id+'/'+key);
   }
   for(const c of project.components)assert(!Object.hasOwn(c.cage,'sourceCells'));
+  const heart=built.render.parts.find(c=>c.id==='buckle-heart'),edges=new Set();
+  for(const f of heart.faces)for(let k=0;k<3;k++)edges.add([f[k],f[(k+1)%3]].sort((a,b)=>a-b).join(':'));
+  assert.equal(heart.vertices.length-edges.size+heart.faces.length,0,'Heart tube retains a genuine hole');
   const a=project.components[0].cage,b=project.components[1].cage;
   const ae=a.sequences[0].segments,be=b.sequences[0].segments;
   assert.equal(ae.length,12);assert.equal(ae.length,be.length);
