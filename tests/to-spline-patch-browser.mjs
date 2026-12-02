@@ -105,6 +105,10 @@ export async function toSplinePatchBrowserChecks(page){
     await new Promise(r=>setTimeout(r,700));
     const hasOverlay=!!frameEngine.splineDisplays.get(hash)?.overlayPreview;
     const midStatus=document.querySelector('[data-patch-status]')?.textContent||'';
+    const timeRow=document.querySelector('[data-patch="timeLimit"]')?.closest('.attr-row')?.getBoundingClientRect();
+    const statusBox=document.querySelector('[data-patch-status]')?.getBoundingClientRect();
+    const btnRow=document.querySelector('[data-patch-apply]')?.closest('.attr-row')?.getBoundingClientRect();
+    const noOverlap=!!(timeRow&&statusBox&&btnRow&&statusBox.top>=timeRow.bottom-0.5&&btnRow.top>=statusBox.bottom-0.5);
     FrameGeometry.endPatch(false);
     const clearedOnCancel=!frameEngine.splineDisplays.get(hash)?.overlayPreview;
     const stillMesh=owner.type==='mesh';
@@ -117,10 +121,10 @@ export async function toSplinePatchBrowserChecks(page){
     const stoppedStatus=document.querySelector('[data-patch-status]')?.textContent||'';
     const applied=await FrameGeometry.endPatch(true);
     const clearedOnApply=!frameEngine.splineDisplays.get(hash)?.overlayPreview;
-    return {hasOverlay,midStatus,clearedOnCancel,stillMesh,stoppedStatus,appliedType:applied?.node?.type,clearedOnApply};
+    return {hasOverlay,midStatus,noOverlap,clearedOnCancel,stillMesh,stoppedStatus,appliedType:applied?.node?.type,clearedOnApply};
   },hood3.hash);
-  check('Interactive To Spline Patch UI streams progress & overlay preview, supports Cancel, Stop, and Apply',
-    ui.hasOverlay&&ui.midStatus.includes('patches')&&ui.clearedOnCancel&&ui.stillMesh&&ui.appliedType==='spline_patch'&&ui.clearedOnApply,ui);
+  check('Interactive To Spline Patch UI streams progress & overlay preview without overlap, supports Cancel, Stop, and Apply',
+    ui.hasOverlay&&ui.midStatus.includes('patches')&&ui.noOverlap&&ui.clearedOnCancel&&ui.stillMesh&&ui.appliedType==='spline_patch'&&ui.clearedOnApply,ui);
 
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__patchGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});

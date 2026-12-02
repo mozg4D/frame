@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 02 dec 14:40">
+<meta name="frame-version" content="2026 02 dec 14:48">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -69,6 +69,9 @@ dialog{width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 24px);padding
 .attr-row{height:var(--row-height);min-height:var(--row-height);line-height:var(--row-line);gap:0}.attr-lab{color:#a5a5a5;line-height:var(--row-line)}.attr-ctrl{gap:2px}.attr-btn{line-height:var(--row-line);padding:1px 5px;white-space:nowrap}.attr-cycle{cursor:ns-resize;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;line-height:var(--row-line)}.attr-cycle::after{content:'↕';color:#5f5f5f;margin-left:5px}
 .attr-row:has(> .attr-ctrl > .attr-btn){height:auto;flex-wrap:wrap}
 .attr-ctrl:has(> .attr-btn){min-width:min-content;flex-wrap:wrap}
+.attr-row:has(> .attr-ctrl > .attr-note){height:auto;align-items:flex-start;padding:2px 0}
+.attr-status-box{padding:3px 0 5px;min-height:16px}
+.attr-note{display:block;font-size:12px;line-height:15px;color:#94aaa5;white-space:normal;word-break:break-word;text-align:left;width:100%}
 .attr-inp{width:70px;min-width:70px;max-width:70px;flex:0 0 70px;background:linear-gradient(to left,#111 0,#111 48px,rgba(17,17,17,0) 64px,rgba(17,17,17,0) 100%)}.attr-inp3{width:50px;min-width:50px;max-width:50px;flex:0 0 50px}.attr-inp,.attr-inp3{height:18px;line-height:14px;padding:2px 4px;cursor:nesw-resize;user-select:text}.attr-inp:focus,.attr-inp3:focus,.me-inp:focus,.val:focus,.tl-inp:focus{cursor:text}
 .val{width:100%;min-width:0;max-width:none;height:16px;line-height:16px;cursor:nesw-resize;color:#d8d8d8}.tl-inp{width:30px;min-width:28px;max-width:none;flex:1}.frame-psr-head{padding:0;height:20px;grid-template-columns:10px 1fr 1fr 1fr;column-gap:2px}.frame-psr-head button{padding:0 3px;border:1px solid transparent;line-height:18px;text-align:center}.frame-psr-head button,.ulab{color:#8a8a8a}
 #matPreview{border-radius:50%;background:transparent}.me-hsl{grid-template-columns:14px 1fr 50px;grid-template-rows:repeat(3,16px);gap:3px 4px;align-items:center}.me-inp{width:50px;min-width:50px;max-width:50px;height:16px;line-height:16px;text-align:right;padding:0 3px}#gradH,#gradS,#gradL,.me-swatch{grid-column:2}#inpH,#inpS,#inpL{grid-column:3}.frame-hsl-label{grid-column:1;color:#8a8a8a;font:14px/16px ui-monospace,Menlo,Consolas,monospace;cursor:pointer}.me-swatch{box-sizing:content-box;position:relative;left:auto;top:auto;bottom:auto;grid-row:1/4}.me-params{position:relative;grid-template-columns:18px 71px 24px 22px 24px;column-gap:2px;grid-auto-rows:16px;row-gap:3px;align-items:center}.me-params .me-tex-btn{grid-column:1}.me-params .me-plab{grid-column:2}.me-params .me-wide-lab{grid-column:2 / 4}.me-params .me-scalar-label{grid-column:1 / 4}.me-params .me-inp{grid-column:3 / 5;width:48px;min-width:48px;max-width:48px;position:relative;left:-1px}.me-params .me-wide-inp{grid-column:4 / 6}.me-plab{color:#aaa;line-height:16px;padding-left:1px;position:relative;left:1px}.mat-card{height:78px}.mat-card canvas{border-radius:50%;display:block;margin:0 auto}.mat-card input{width:var(--field-width);height:var(--row-height);line-height:var(--row-line);padding:0}.mat-card:hover{background:#333}
@@ -6888,16 +6891,51 @@ function FramePatchSolver(K,G){
   }
 
   // Build coarse quad-dominant patch complex directly from surface mesh + GPU curvature field.
+  // Weld exact-position duplicate vertices (e.g. UV/material seams in imported GLB/OBJ) so they never look like fake open boundaries!
+  function weldWorkingMesh(verts,idx,curv,diag){
+    const V=verts.length/3,T=idx.length/3,eps=Math.max(1e-6,diag*1e-6),inv=1/eps;
+    const map=new Map(),remap=new Int32Array(V);
+    const outV=[],kMax=[],kMin=[],nx=[],ny=[],nz=[],d1x=[],d1y=[],d1z=[];
+    let welded=false;
+    for(let i=0;i<V;i++){
+      const x=verts[i*3],y=verts[i*3+1],z=verts[i*3+2];
+      const key=`${Math.round(x*inv)},${Math.round(y*inv)},${Math.round(z*inv)}`;
+      let id=map.get(key);
+      if(id===undefined){
+        id=outV.length/3;map.set(key,id);
+        outV.push(x,y,z);
+        kMax.push(curv.kMax[i]);kMin.push(curv.kMin[i]);
+        nx.push(curv.nx[i]);ny.push(curv.ny[i]);nz.push(curv.nz[i]);
+        d1x.push(curv.d1x[i]);d1y.push(curv.d1y[i]);d1z.push(curv.d1z[i]);
+      }else{
+        welded=true;
+        if(curv.kMax[i]>kMax[id]){kMax[id]=curv.kMax[i];kMin[id]=curv.kMin[i];}
+      }
+      remap[i]=id;
+    }
+    if(!welded)return {verts,idx,curv};
+    const outI=[];
+    for(let f=0;f<T;f++){
+      const a=remap[idx[f*3]],b=remap[idx[f*3+1]],c=remap[idx[f*3+2]];
+      if(a!==b&&b!==c&&c!==a)outI.push(a,b,c);
+    }
+    return {
+      verts:Float32Array.from(outV),idx:Uint32Array.from(outI),
+      curv:{kMax:Float32Array.from(kMax),kMin:Float32Array.from(kMin),nx:Float32Array.from(nx),ny:Float32Array.from(ny),nz:Float32Array.from(nz),d1x:Float32Array.from(d1x),d1y:Float32Array.from(d1y),d1z:Float32Array.from(d1z)}
+    };
+  }
+
   function buildInitialFreeformComplex(verts,idx,curv,bvh,deviation,creaseAngle){
+    const welded=weldWorkingMesh(verts,idx,curv,bvh.diag);
+    verts=welded.verts;idx=welded.idx;curv=welded.curv;
     const V=verts.length/3,T=idx.length/3;
     const creaseCos=Math.cos(creaseAngle*Math.PI/180);
 
-    // 1. If mesh is large (>6000 tris), build fast topology-preserving working proxy via vertex clustering / collapse.
+    // 1. If mesh is large (>4000 tris), build fast topology-preserving working proxy preserving real boundaries & macro creases!
     let wVerts=verts,wIdx=idx,wCurv=curv;
-    if(T>6000){
-      // Fast edge-collapse proxy preserving sharp creases and boundaries down to ~4000 tris.
-      const proxyTarget=Math.max(2500,Math.min(5000,Math.floor(T*0.25)));
-      const dec=decimateToWorkingProxy(verts,idx,curv,proxyTarget,creaseCos,deviation*0.25);
+    if(T>4000){
+      const proxyTarget=Math.max(1800,Math.min(3600,Math.floor(T*0.25)));
+      const dec=decimateToWorkingProxy(verts,idx,curv,proxyTarget,creaseCos,deviation);
       wVerts=dec.verts;wIdx=dec.idx;wCurv=dec.curv;
     }
     const wV=wVerts.length/3,wT=wIdx.length/3;
@@ -6995,13 +7033,19 @@ function FramePatchSolver(K,G){
       }
     }
 
-    // Fit each feature chain into coarse cubic Bezier segments; mark feature spline vertices as LOCKED in coarse mesh!
+    // Fit each feature chain into coarse cubic Bezier segments; prune sub-deviation micro-crease noise so dense organic scans stay clean!
     const lockedFeatureVerts=new Uint8Array(wV);
     const featureSplines=[]; // {vStart, vEnd, ha, hb, boundary, chainVerts}
+    const minCreaseLen=deviation*2.5;
     for(const ch of rawChains){
       const vs=ch.verts;
       const isBound=boundEdgeSet.has(wKey(vs[0],vs[1]));
       const pts=vs.map(v=>[wVerts[v*3],wVerts[v*3+1],wVerts[v*3+2]]);
+      if(!isBound){
+        let chainLen=0;
+        for(let i=1;i<pts.length;i++)chainLen+=dist3(pts[i-1],pts[i]);
+        if(chainLen<minCreaseLen)continue; // sub-tolerance micro-wrinkle noise
+      }
       const segs=[];
       fitChainRecursive(pts,Math.max(deviation*0.45,1e-4),segs,0);
       // Map fitted split points back to nearest vertex index along `vs`.
@@ -7079,25 +7123,28 @@ function FramePatchSolver(K,G){
       if(arr.length!==2){vLocked[a]=1;vLocked[b]=1;}
       else{
         const d=fnx[arr[0]]*fnx[arr[1]]+fny[arr[0]]*fny[arr[1]]+fnz[arr[0]]*fnz[arr[1]];
-        if(d<creaseCos){vLocked[a]=1;vLocked[b]=1;}
+        const el=Math.hypot(vx[b]-vx[a],vy[b]-vy[a],vz[b]-vz[a]);
+        // Only lock macro creases during initial proxy decimation; sub-deviation noise creases may decimate cleanly!
+        if(d<creaseCos&&el>maxErr*1.2){vLocked[a]=1;vLocked[b]=1;}
       }
     }
     let aliveTris=T;
     const remF=(v,fi)=>{const a=vFaces[v];for(let i=a.length-1;i>=0;i--)if(a[i]===fi){a[i]=a[a.length-1];a.pop();return;}};
-    for(let pass=0;pass<12&&aliveTris>targetTris;pass++){
+    for(let pass=0;pass<36&&aliveTris>targetTris;pass++){
       let collapsed=0;
       const seen=new Set(),cands=[];
+      const maxEdgeLen=Math.max(maxErr*4,0);
       for(let f=0;f<T;f++){
         if(!fAlive[f])continue;
         for(const [a,b] of [[f0[f],f1[f]],[f1[f],f2[f]],[f2[f],f0[f]]]){
           if(vLocked[a]&&vLocked[b])continue;
           const k=ek(a,b);if(seen.has(k))continue;seen.add(k);
           const l=Math.hypot(vx[b]-vx[a],vy[b]-vy[a],vz[b]-vz[a]);
-          cands.push([l,a,b]);
+          if(pass<12||l<maxEdgeLen||aliveTris>targetTris*2)cands.push([l,a,b]);
         }
       }
       cands.sort((x,y)=>x[0]-y[0]);
-      const limit=Math.min(cands.length,Math.max(256,Math.floor((aliveTris-targetTris)*0.6)));
+      const limit=Math.min(cands.length,Math.max(512,Math.floor((aliveTris-targetTris)*0.75)));
       for(let ci=0;ci<limit&&aliveTris>targetTris;ci++){
         const a=cands[ci][1],b=cands[ci][2];
         if(!vAlive[a]||!vAlive[b]||a===b||(vLocked[a]&&vLocked[b]))continue;
@@ -7114,12 +7161,13 @@ function FramePatchSolver(K,G){
         const ox=vx[keep],oy=vy[keep],oz=vz[keep],rx=vx[rem],ry=vy[rem],rz=vz[rem];
         vx[keep]=vx[rem]=tx;vy[keep]=vy[rem]=ty;vz[keep]=vz[rem]=tz;
         let ok=true;
+        const minDot=pass<20?0.35:0.15;
         for(const vCheck of [keep,rem])for(const fi of vFaces[vCheck]){
           if(!fAlive[fi]||fi===sf[0]||fi===sf[1])continue;
           const ia=f0[fi],ib=f1[fi],ic=f2[fi];
           const e1x=vx[ib]-vx[ia],e1y=vy[ib]-vy[ia],e1z=vz[ib]-vz[ia],e2x=vx[ic]-vx[ia],e2y=vy[ic]-vy[ia],e2z=vz[ic]-vz[ia];
           const nx=e1y*e2z-e1z*e2y,ny=e1z*e2x-e1x*e2z,nz=e1x*e2y-e1y*e2x,l=Math.hypot(nx,ny,nz);
-          if(l<1e-20||(nx*fnx[fi]+ny*fny[fi]+nz*fnz[fi])/l<0.4){ok=false;break;}
+          if(l<1e-20||(nx*fnx[fi]+ny*fny[fi]+nz*fnz[fi])/l<minDot){ok=false;break;}
         }
         if(!ok){vx[keep]=ox;vy[keep]=oy;vz[keep]=oz;vx[rem]=rx;vy[rem]=ry;vz[rem]=rz;continue;}
         for(const fi of sf){fAlive[fi]=0;aliveTris--;remF(f0[fi],fi);remF(f1[fi],fi);remF(f2[fi],fi);}
@@ -7976,24 +8024,40 @@ function FramePatchSolver(K,G){
       }
 
       let mergedAny=false;
-      for(let k=0;k<6;k++){
+      const curCells=complex.cells.reduce((s,c)=>s+(c&&c.alive?1:0),0);
+      const batchLimit=curCells>250?48:8;
+      const batchSnap=cloneComplexState(complex);
+      let kBatch=0;
+      for(;kBatch<batchLimit;kBatch++){
         if(shouldStop?.()||(deadline&&performance.now()>=deadline))break;
-        const snap=cloneComplexState(complex);
         if(!coarsenOnce(complex,bvh,deviation,deadline))break;
-        const {data:tryData}=complexToSplineData(complex,10);
-        let ok=false;
-        try{
-          const res=K.buildSplineSurface.resolve(tryData);
-          ok=!!(res?.fills?.length&&!res.diagnostics?.candidateCapReached&&verifyBuildable(tryData,res,30));
-        }catch{}
-        if(ok){mergedAny=true;}
-        else{restoreComplexState(complex,snap);break;}
       }
-      if(mergedAny){
+      if(kBatch>0){
         metrics=evaluateComplex(complex,bvh);
-        publishCandidate('Minimizing patch count',false,false);
-        staleIters=0;continue;
+        if(publishCandidate('Minimizing patch count',false,true)){mergedAny=true;}
+        else{
+          restoreComplexState(complex,batchSnap);
+          // Batch contained a non-conforming move: accept valid individual moves safely!
+          for(let k=0;k<Math.min(4,kBatch);k++){
+            if(shouldStop?.()||(deadline&&performance.now()>=deadline))break;
+            const snap=cloneComplexState(complex);
+            if(!coarsenOnce(complex,bvh,deviation,deadline))break;
+            const {data:tryData}=complexToSplineData(complex,10);
+            let ok=false;
+            try{
+              const res=K.buildSplineSurface.resolve(tryData);
+              ok=!!(res?.fills?.length&&!res.diagnostics?.candidateCapReached&&verifyBuildable(tryData,res,30));
+            }catch{}
+            if(ok){mergedAny=true;}
+            else{restoreComplexState(complex,snap);break;}
+          }
+          if(mergedAny){
+            metrics=evaluateComplex(complex,bvh);
+            publishCandidate('Minimizing patch count',false,false);
+          }else metrics=evaluateComplex(complex,bvh);
+        }
       }
+      if(mergedAny){staleIters=0;continue;}
 
       staleIters++;
       if(metrics.maxDev<=deviation&&(!cont||staleIters>=2)){
@@ -23080,7 +23144,7 @@ FrameViewWindows.onDocument('pointerdown',e=>{if(!e.target.closest('#frame-engin
       <div class="attr-row"><span class="attr-lab">angle</span><div class="attr-ctrl"><input class="attr-inp" data-retopo="angle" aria-label="Retopology angle"></div></div>
       <div class="attr-row"><span class="attr-lab">deviation</span><div class="attr-ctrl"><input class="attr-inp" data-retopo="deviation" aria-label="Retopology deviation"></div></div>
       <div class="attr-row"><span class="attr-lab">crease angle</span><div class="attr-ctrl"><input class="attr-inp" data-retopo="crease" aria-label="Retopology crease angle"></div></div>
-      <div class="attr-row"><span class="attr-lab">result</span><div class="attr-ctrl"><output class="attr-note" data-retopo-status></output></div></div>
+      <div class="attr-status-box"><output class="attr-note" data-retopo-status role="status"></output></div>
       <div class="attr-row"><span class="attr-lab"></span><div class="attr-ctrl"><button class="attr-btn on" type="button" data-retopo-apply>Apply</button><button class="attr-btn" type="button" data-retopo-cancel>Cancel</button></div></div>
     `;
     bindNumber(content.querySelector('[data-retopo="angle"]'),{min:1,max:60,prec:1,diagonal:true,stepFixed:1,get:()=>t.angle,set:v=>{t.angle=v;updateRetopoPreview(t);}});
@@ -23355,7 +23419,7 @@ FrameViewWindows.onDocument('pointerdown',e=>{if(!e.target.closest('#frame-engin
       <div class="attr-row"><span class="attr-lab">deviation</span><div class="attr-ctrl"><input class="attr-inp" data-patch="deviation" aria-label="Patch deviation"></div></div>
       <div class="attr-row"><span class="attr-lab">crease angle</span><div class="attr-ctrl"><input class="attr-inp" data-patch="crease" aria-label="Patch crease angle"></div></div>
       <div class="attr-row"><span class="attr-lab">time limit s</span><div class="attr-ctrl"><input class="attr-inp" data-patch="timeLimit" aria-label="Patch time limit" title="Seconds (0 = run until Stop)"></div></div>
-      <div class="attr-row"><span class="attr-lab">solver</span><div class="attr-ctrl"><output class="attr-note" data-patch-status role="status"></output></div></div>
+      <div class="attr-status-box"><output class="attr-note" data-patch-status role="status"></output></div>
       <div class="attr-row"><span class="attr-lab"></span><div class="attr-ctrl"><button class="attr-btn" type="button" data-patch-stop>Stop</button><button class="attr-btn" type="button" data-patch-continue hidden>Continue</button><button class="attr-btn on" type="button" data-patch-apply disabled>Apply</button><button class="attr-btn" type="button" data-patch-cancel>Cancel</button></div></div>
     `;
     bindNumber(content.querySelector('[data-patch="deviation"]'),{length:true,min:1e-4,prec:3,diagonal:true,stepFixed:.05,get:()=>t.deviation,set:v=>{t.deviation=v;t.bestData=null;t.bestReport=null;startPatchRun(t);}});
