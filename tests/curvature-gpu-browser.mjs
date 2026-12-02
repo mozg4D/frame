@@ -152,6 +152,51 @@ export async function curvatureGpuChecks(page){
   await call('view.set',{shading:'solid',focus:cloner.hash});
   check('Cloner with 216 non-uniformly scaled instances computes GPU curvature with zero occurrence limit',clonerCurv.enabled&&!clonerCurv.pending&&clonerCurv.maxCurvature>0.02,clonerCurv);
 
+  // 9. Flipped-triangle indifference: randomly flipping 50% of triangles produces identical Angle/Bend/Gaussian curvature!
+  await call('scene.new');
+  const flipI=si.slice();
+  for(let f=0;f<flipI.length/3;f++)if(f%2===1){const t=flipI[f*3+1];flipI[f*3+1]=flipI[f*3+2];flipI[f*3+2]=t;}
+  const flipSph=await call('mesh.create',{name:'Flipped Sphere R50',vertices:sv,indices:flipI});
+  const fBend=await call('view.edgeAngles',{id:flipSph.hash,enabled:true,mode:'Bend'});
+  const fGauss=await call('view.edgeAngles',{id:flipSph.hash,enabled:true,mode:'Gaussian'});
+  const fAngle=await call('view.edgeAngles',{id:flipSph.hash,enabled:true,mode:'Angle'});
+  check('50% flipped triangles produce identical Bend, Gaussian and Angle curvature (zero fake creases)',
+    Math.abs(fBend.maxCurvature-0.02)<0.0015&&Math.abs(fGauss.maxCurvature-0.02)<0.0015&&fAngle.maxDegrees<25,
+    {fBend:fBend.maxCurvature,fGauss:fGauss.maxCurvature,fAngle:fAngle.maxDegrees});
+
+  // 10. Flat subdivided plate with skinny triangles has zero fake curvature!
+  await call('scene.new');
+  const flatV=[],flatI=[];
+  for(let j=0;j<=12;j++)for(let i=0;i<=12;i++)flatV.push(i*i*0.8,0,j*10);
+  for(let j=0;j<12;j++)for(let i=0;i<12;i++){const a=j*13+i,b=a+1,c=a+13,d=c+1;flatI.push(a,c,b,b,c,d);}
+  const flatPlate=await call('mesh.create',{name:'Flat Plate',vertices:flatV,indices:flatI});
+  const flatBend=await call('view.edgeAngles',{id:flatPlate.hash,enabled:true,mode:'Bend'});
+  check('Flat subdivided plate reports zero curvature',flatBend.maxCurvature<1e-4,flatBend);
+
+  // 11. Curvature retopology option (non-destructive) + clean Attributes UI (units, retopology toggle, zero clutter/output readout)!
+  await call('scene.new');
+  const retopoSph=await call('mesh.create',{name:'Retopo Curv Sphere',vertices:sv,indices:si});
+  const rCurv=await call('view.edgeAngles',{id:retopoSph.hash,enabled:true,mode:'Bend',retopology:true});
+  const uiCurv=await page.evaluate(h=>{
+    const n=nodes.find(x=>x.nativeHash===h);
+    const idx=n.tags.findIndex(t=>t.kind==='curvature');
+    selectedTag={owner:n.id,index:idx};
+    activateTab('tabAttributes');renderAttributes();
+    return {
+      labels:[...document.querySelectorAll('#attrContent .attr-lab')].map(el=>el.textContent.trim()),
+      outputs:document.querySelectorAll('#attrContent output').length,
+      buttons:[...document.querySelectorAll('#attrContent button')].map(el=>el.textContent.trim())
+    };
+  },retopoSph.hash);
+  const savedR=await call('scene.export',{includeData:true,name:'retopo-curv.hash'});
+  await call('scene.open',{name:'retopo-curv.hash',base64:savedR.base64});
+  const reopenedR=await call('view.edgeAngles',{id:retopoSph.hash});
+  check('Curvature retopology option computes cleanly, persists in HASH, and Attributes shows units + toggle with zero clutter',
+    !rCurv.pending&&rCurv.tags?.[0]?.retopology===true&&Math.abs(rCurv.maxCurvature-0.02)<0.005&&
+    reopenedR.tags?.[0]?.retopology===true&&
+    uiCurv.labels.join(',')==='mode,smooth mm,min radius mm,retopology'&&uiCurv.outputs===0&&uiCurv.buttons.includes('on'),
+    {rCurv,reopenedR,uiCurv});
+
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__curvGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});
   return {pass:true,checks,errors,gpu};
