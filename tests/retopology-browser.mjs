@@ -75,6 +75,10 @@ export async function retopologyBrowserChecks(page){
     await FrameGeometry.retopoDialog(owner,faces);
     await FrameGeometry.flush();
     const statusPreview=document.querySelector('[data-retopo-status]')?.textContent||'';
+    const creaseRow=document.querySelector('[data-retopo="crease"]')?.closest('.attr-row')?.getBoundingClientRect();
+    const statusBox=document.querySelector('[data-retopo-status]')?.getBoundingClientRect();
+    const btnRow=document.querySelector('[data-retopo-apply]')?.closest('.attr-row')?.getBoundingClientRect();
+    const noOverlap=!!(creaseRow&&statusBox&&btnRow&&statusBox.top>=creaseRow.bottom-0.5&&btnRow.top>=statusBox.bottom-0.5);
     const trisPreview=frameEngine.scene.meshes.find(m=>m.hashId===hash)?.triangleCount;
     await FrameGeometry.endRetopo(false); // Cancel!
     const trisAfterCancel=frameEngine.scene.meshes.find(m=>m.hashId===hash)?.triangleCount;
@@ -82,10 +86,10 @@ export async function retopologyBrowserChecks(page){
     await FrameGeometry.flush();
     await FrameGeometry.endRetopo(true); // Apply!
     const trisAfterApply=frameEngine.scene.meshes.find(m=>m.hashId===owner.nativeHash)?.triangleCount;
-    return {statusPreview,trisPreview,trisAfterCancel,trisAfterApply};
+    return {statusPreview,noOverlap,trisPreview,trisAfterCancel,trisAfterApply};
   },[hoodHash,selFaces]);
-  check('Interactive Retopology preview shows live result, Cancel restores exact mesh, Apply commits cleanly',
-    uiRes.statusPreview.includes('locked')&&uiRes.trisPreview<3200&&uiRes.trisAfterCancel===3200&&uiRes.trisAfterApply<3200,uiRes);
+  check('Interactive Retopology preview shows live result without overlap, Cancel restores exact mesh, Apply commits cleanly',
+    uiRes.statusPreview.includes('locked')&&uiRes.noOverlap&&uiRes.trisPreview<3200&&uiRes.trisAfterCancel===3200&&uiRes.trisAfterApply<3200,uiRes);
 
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__retopoGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});
