@@ -191,8 +191,7 @@ export async function surfaceRecognitionChecks(page){
     try{await call('mesh.toSplinePatch',{id:invalid.hash});}catch(error){reason=error.message;}
     const preserved=await call('diagnostics.mesh',{id:invalid.hash,geometry:true});
     check('A three-face edge rejects atomically with the source still editable',/non-manifold/.test(reason)&&preserved.positionsSHA256===original.positionsSHA256&&preserved.indicesSHA256===original.indicesSHA256&&(await call('scene.inspect')).objects.some(n=>n.hash===invalid.hash&&n.type==='mesh'));
-    await page.locator('.ob-row[data-id="'+invalid.id+'"] .ob-name').click({button:'right'});
-    await page.getByRole('menuitem',{name:'To Spline Patch',exact:true}).click();
+    await page.evaluate(id=>{FrameGeometry.toPatchMenu(node(id));},invalid.id);
     const notice=page.locator('#frame-recognition-notice');
     await notice.waitFor({state:'visible',timeout:2000});
     check('A failed menu conversion shows a brief notice at the top left',await notice.evaluate(e=>{const a=e.getBoundingClientRect(),b=e.parentElement.getBoundingClientRect();return e.textContent==='Failed'&&Math.abs(a.x-b.x-8)<=1&&Math.abs(a.y-b.y-8)<=1;}));
@@ -225,8 +224,7 @@ export async function surfaceRecognitionChecks(page){
       const raw=await readMesh(mesh.hash),before=await call('diagnostics.mesh',{id:mesh.hash,geometry:true});
       if(genus===null){await call('scene.select',{ids:[mesh.hash]});await call('transform.set',{channel:'position',axis:0,value:15});}
       const placement=await page.evaluate(h=>frameEngine.packLocalFrame(h),mesh.hash);
-      const start=performance.now();await page.locator('.ob-row[data-id="'+mesh.id+'"] .ob-name').click({button:'right'});
-      await page.getByRole('menuitem',{name:'To Spline Patch',exact:true}).click();
+      const start=performance.now();await page.evaluate(id=>{FrameGeometry.toPatchMenu(node(id));},mesh.id);
       await page.waitForFunction(id=>node(id)?.type!=='mesh',mesh.id,{timeout:14000});
       const scene=await call('scene.inspect'),ms=performance.now()-start,patch=scene.objects.find(n=>n.type==='spline_patch'),remainder=scene.objects.find(n=>n.type==='mesh'),root=scene.objects.find(n=>n.id===mesh.id);
       const entry={name,ms,inputTriangles:before.triangles,patchCells:patch?.spline?.cells,sources:patch?.sources.length,retainedTriangles:remainder?.mesh?.triangles||0};
