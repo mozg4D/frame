@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 29 nov 22:46",
+  "version": "2026 02 dec 14:40",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -548,11 +548,11 @@
   "files": {
     "frame-sw.js": {
       "bytes": 5186,
-      "sha256": "4c2986c52fccb82728580b904595b56cdb51d331f0963640542e085673b96f2b"
+      "sha256": "4cddb05e7dbffb149944790e7ee8e384503b28d6f2480dd599e01c84c984fcdc"
     },
     "index.html": {
-      "bytes": 4207780,
-      "sha256": "66f5cc7132033536268ce4d7b8641bf90abcef35ab8b63dab08bb17cb3425c7b"
+      "bytes": 4430934,
+      "sha256": "f1e8acbc726860215df61cf87ca2b5ca6b3c1b6693a10075533f6896205ff49e"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -743,8 +743,8 @@
       "sha256": "bbb74bf7e6cc52974603a9e97f405b22b287fa6e5d3c5d1d82b46f3f6620118f"
     },
     "package.json": {
-      "bytes": 9825,
-      "sha256": "b0b56ecbb6c866fc37557950ac8890e333215b6c8b39fc2fbbb7390207a50d71"
+      "bytes": 10054,
+      "sha256": "ffb59b49c344b955931f74f52762b4fe5d3dc8175aa4fc304407e87a744b193b"
     },
     "tests/run.mjs": {
       "bytes": 39712,
@@ -887,8 +887,8 @@
       "sha256": "24c538ba49968016a88dbe0e15acde143673b9d1e6f78699004ddf34c79d7dfd"
     },
     "tests/texture-dnd-source-contract.json": {
-      "bytes": 22351,
-      "sha256": "1be24ae9d20bbdb65f9c3ac22b91f32e269322e06b0cf6e844395276fb3d387a"
+      "bytes": 22390,
+      "sha256": "9ccfb820712728c228092390140b4d57f1214a227e63f8deab25fccb1da998df"
     },
     "tests/texture-slot-drag-browser.mjs": {
       "bytes": 21910,
@@ -1079,8 +1079,8 @@
       "sha256": "00ce4b03c39eff083110d4e5faa587ec2cd9764adb398ac5d79ac1edf5fb49d3"
     },
     "plugins/optics/AGENTS.md": {
-      "bytes": 4646,
-      "sha256": "1cb7911708be9558a7876acf0471a74ae2f677ee7eacaecac46babc7cf0a851b"
+      "bytes": 4693,
+      "sha256": "dd8a9ed85f7551e313a17c3f54a89f789e0226c82f9a672b5686c93f9e9a748e"
     },
     "plugins/atomic/AGENTS.md": {
       "bytes": 5428,
@@ -1119,8 +1119,8 @@
       "sha256": "bd0e9b47be390a6850210841bc95bf2e26874a7103a714781a4f2e9dab289be4"
     },
     "AGENTS.md": {
-      "bytes": 101064,
-      "sha256": "07c1cbe8a697b46bb42416ae6fb91398062a980e460dd0a0a1a0db8885f173e6"
+      "bytes": 104706,
+      "sha256": "ab62373f865954c017f7b5fa8553e4eb5b3f5403c1a08aee55836e2ac0c1ce20"
     },
     "plugins/3d-printer/AGENTS.md": {
       "bytes": 13113,
@@ -1163,8 +1163,8 @@
       "sha256": "5167a92603889f4c465591bbd97fc7da61fb492e5c37501735c6b6e4cf5a00ef"
     },
     "plugins/optics/plugin.js": {
-      "bytes": 10829,
-      "sha256": "04b02f2024332ad325fe61b6e0c2859534aac8d05c0c15bf3f0bc456b651efdd"
+      "bytes": 208832,
+      "sha256": "0275409ab6d98a15773ccfd06b77a29371b6fe61a88e329afbf92ad8f769d01f"
     },
     "tests/test-policy.mjs": {
       "bytes": 905,
@@ -1184,7 +1184,7 @@
     },
     "tests/boolean-patch-feedback.mjs": {
       "bytes": 9043,
-      "sha256": "60f000237bad2e17d3e6e035846b4fcd0586a74b08f235c5f27d83e194dc5810"
+      "sha256": "2e2355e88de6cb121e491cc55250cfcba831f756fb0de0d0c3398d4d586c2ac6"
     },
     "tests/scenes/boolean-meltus8.hash": {
       "bytes": 141600,

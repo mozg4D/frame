@@ -64,11 +64,17 @@ export async function materialStartupChecks(page){
   check('Opening the helmet reuses the device program and binds all five maps',await page.evaluate(()=>{
     const r=frameEngine.renderer;return r.materialProgram===window.materialStartupProgram&&r.materialState.layers.size===5&&frameEngine.scene.meshes[0].materialBindings.mapped;
   }));
-  check('An undecodable glTF image leaves the displayed document and its atlas intact',await page.evaluate(async()=>{
+  check('An undecodable glTF image is skipped best-effort while keeping valid geometry and maps',await page.evaluate(async()=>{
     const url=new URL('tests/scenes/DamagedHelmet/DamagedHelmet.gltf',location),doc=await (await fetch(url)).json();
     doc.images[0].uri='data:image/png;base64,eA==';
+    await frameEngine.loadFile(new File([JSON.stringify(doc)],'broken.gltf'),{baseURL:url.href});
+    await frameEngine.draw(true);await frameEngine.renderer.materialState.assetsReady;
+    await Promise.all(frameEngine.renderer.materialState.pending.values());await frameEngine.draw(true);
+    return frameEngine.scene.meshes.length===1&&frameEngine.scene.meshes[0].triangleCount===15452&&frameEngine.renderer.materialState.layers.size===4;
+  }));
+  check('An unopenable glTF leaves the displayed document and its atlas intact',await page.evaluate(async()=>{
     const before=frameEngine.scene,atlas=frameEngine.renderer.materialState.atlas;
-    try{await frameEngine.loadFile(new File([JSON.stringify(doc)],'broken.gltf'),{baseURL:url.href});return false;}
+    try{await frameEngine.loadFile(new File([JSON.stringify({asset:{version:'2.0'},meshes:[]})],'empty.gltf'));return false;}
     catch{return frameEngine.scene===before&&frameEngine.renderer.materialState.atlas===atlas;}
   }));
   return {pass:true,checks,timings};
