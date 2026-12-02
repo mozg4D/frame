@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 02 dec 19:48">
+<meta name="frame-version" content="2026 02 dec 21:08">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -7760,9 +7760,144 @@ function FramePatchSolver(K,G){
   }
 
   // Topology-preserving O(T) independent-set edge collapse pre-pass for huge meshes (> 1.2M tris, e.g. 10.3M Unite) without breaking manifoldness!
+  // Ultra-fast O(T) 2-hemisphere spatial vertex clustering for massive meshes (> 200k tris, e.g. 1M Tripo or 10M Unite!).
+  // Separates opposing thin-shell walls (dot(nA,nB) < -0.15) into distinct slots so smooth walls stay 100% manifold without front/back pinching!
+  function fastGridClusterPreDecimate(verts,idx,minX,minY,minZ,ex,ey,ez,diag,maxErr,targetTris){
+    const V=verts.length/3,T=idx.length/3;
+    // Pass 1: measure area + accumulate vertex normals in 1 fast O(T) loop.
+    let areaSum=0;
+    const vnx=new Float32Array(V),vny=new Float32Array(V),vnz=new Float32Array(V);
+    for(let f=0;f<T;f++){
+      const ia=idx[f*3],ib=idx[f*3+1],ic=idx[f*3+2];
+      const a=ia*3,b=ib*3,c=ic*3;
+      const e1x=verts[b]-verts[a],e1y=verts[b+1]-verts[a+1],e1z=verts[b+2]-verts[a+2];
+      const e2x=verts[c]-verts[a],e2y=verts[c+1]-verts[a+1],e2z=verts[c+2]-verts[a+2];
+      const nx=e1y*e2z-e1z*e2y,ny=e1z*e2x-e1x*e2z,nz=e1x*e2y-e1y*e2x;
+      areaSum+=0.5*Math.hypot(nx,ny,nz);
+      vnx[ia]+=nx;vny[ia]+=ny;vnz[ia]+=nz;
+      vnx[ib]+=nx;vny[ib]+=ny;vnz[ib]+=nz;
+      vnx[ic]+=nx;vny[ic]+=ny;vnz[ic]+=nz;
+    }
+    const maxSpan=Math.max(ex,ey,ez,1e-6);
+    const areaCell=Math.sqrt(Math.max(1e-12,areaSum/(targetTris*0.55)));
+    let cell=Math.max(maxSpan/500,Math.min(Math.max(maxErr*0.5,areaCell),maxSpan/16));
+    const nx=Math.min(511,Math.max(1,Math.ceil(ex/cell)));
+    const ny=Math.min(511,Math.max(1,Math.ceil(ey/cell)));
+    const nz=Math.min(511,Math.max(1,Math.ceil(ez/cell)));
+    cell=Math.max(ex/nx,ey/ny,ez/nz,1e-6);
+    const invCell=1/cell;
+    // Open-addressing hash table storing (slot0, slot1) per grid cell so opposite walls never merge!
+    let cap=131072;
+    while(cap<Math.max(targetTris*4,131072))cap<<=1;
+    let mask=cap-1,cellCount=0;
+    let htKey=new Int32Array(cap).fill(-1);
+    let htS0=new Int32Array(cap),htS1=new Int32Array(cap).fill(-1);
+    const rehashGrid=()=>{
+      const nCap=cap*2,nMask=nCap-1;
+      const nk=new Int32Array(nCap).fill(-1),ns0=new Int32Array(nCap),ns1=new Int32Array(nCap).fill(-1);
+      for(let i=0;i<cap;i++){
+        const k=htKey[i];if(k===-1)continue;
+        let s=((k*2654435761)>>>0)&nMask;
+        while(nk[s]!==-1)s=(s+1)&nMask;
+        nk[s]=k;ns0[s]=htS0[i];ns1[s]=htS1[i];
+      }
+      cap=nCap;mask=nMask;htKey=nk;htS0=ns0;htS1=ns1;
+    };
+    const vCluster=new Int32Array(V);
+    let cCap=Math.min(V,65536),cN=0;
+    let sumX=new Float64Array(cCap),sumY=new Float64Array(cCap),sumZ=new Float64Array(cCap),cnt=new Uint32Array(cCap);
+    let cNx=new Float32Array(cCap),cNy=new Float32Array(cCap),cNz=new Float32Array(cCap);
+    const growC=()=>{
+      const nc=cCap*2;
+      const sx=new Float64Array(nc),sy=new Float64Array(nc),sz=new Float64Array(nc),sc=new Uint32Array(nc);
+      const nx2=new Float32Array(nc),ny2=new Float32Array(nc),nz2=new Float32Array(nc);
+      sx.set(sumX);sy.set(sumY);sz.set(sumZ);sc.set(cnt);
+      nx2.set(cNx);ny2.set(cNy);nz2.set(cNz);
+      sumX=sx;sumY=sy;sumZ=sz;cnt=sc;cNx=nx2;cNy=ny2;cNz=nz2;cCap=nc;
+    };
+    for(let v=0;v<V;v++){
+      const px=verts[v*3],py=verts[v*3+1],pz=verts[v*3+2];
+      let n0x=vnx[v],n0y=vny[v],n0z=vnz[v];
+      const nl=Math.hypot(n0x,n0y,n0z);
+      if(nl>1e-18){n0x/=nl;n0y/=nl;n0z/=nl;}else{n0x=0;n0y=1;n0z=0;}
+      let ix=Math.floor((px-minX)*invCell),iy=Math.floor((py-minY)*invCell),iz=Math.floor((pz-minZ)*invCell);
+      if(ix<0)ix=0;else if(ix>=nx)ix=nx-1;
+      if(iy<0)iy=0;else if(iy>=ny)iy=ny-1;
+      if(iz<0)iz=0;else if(iz>=nz)iz=nz-1;
+      const key=(iz<<18)|(iy<<9)|ix;
+      if(cellCount*2>=cap)rehashGrid();
+      let slot=((key*2654435761)>>>0)&mask;
+      while(htKey[slot]!==-1&&htKey[slot]!==key)slot=(slot+1)&mask;
+      let cid;
+      if(htKey[slot]===-1){
+        cid=cN++;
+        if(cid>=cCap)growC();
+        htKey[slot]=key;htS0[slot]=cid;htS1[slot]=-1;cellCount++;
+        cNx[cid]=n0x;cNy[cid]=n0y;cNz[cid]=n0z;
+      }else{
+        const s0=htS0[slot];
+        if(n0x*cNx[s0]+n0y*cNy[s0]+n0z*cNz[s0]>=-0.15){
+          cid=s0;
+        }else if(htS1[slot]!==-1){
+          cid=htS1[slot];
+        }else{
+          cid=cN++;
+          if(cid>=cCap)growC();
+          htS1[slot]=cid;
+          cNx[cid]=n0x;cNy[cid]=n0y;cNz[cid]=n0z;
+        }
+      }
+      vCluster[v]=cid;
+      sumX[cid]+=px;sumY[cid]+=py;sumZ[cid]+=pz;cnt[cid]++;
+    }
+    const outV=new Float32Array(cN*3);
+    for(let c=0;c<cN;c++){
+      const inv=1/Math.max(1,cnt[c]);
+      outV[c*3]=sumX[c]*inv;outV[c*3+1]=sumY[c]*inv;outV[c*3+2]=sumZ[c]*inv;
+    }
+    // Remap and deduplicate non-degenerate triangles with a flat rehashing table.
+    let tCap=Math.max(16384,cN*6);
+    let outI=new Uint32Array(tCap),outIN=0;
+    let dCap=131072;while(dCap<cN*12)dCap<<=1;
+    let dMask=dCap-1,dCount=0;
+    let dA=new Int32Array(dCap).fill(-1),dB=new Int32Array(dCap),dC=new Int32Array(dCap);
+    const rehashTri=()=>{
+      const nCap=dCap*2,nMask=nCap-1;
+      const na=new Int32Array(nCap).fill(-1),nb=new Int32Array(nCap),nc=new Int32Array(nCap);
+      for(let i=0;i<dCap;i++){
+        const a=dA[i];if(a===-1)continue;
+        const b=dB[i],c=dC[i];
+        let s=(((a*73856093)^(b*19349663)^(c*83492791))>>>0)&nMask;
+        while(na[s]!==-1)s=(s+1)&nMask;
+        na[s]=a;nb[s]=b;nc[s]=c;
+      }
+      dCap=nCap;dMask=nMask;dA=na;dB=nb;dC=nc;
+    };
+    for(let f=0;f<T;f++){
+      const ca=vCluster[idx[f*3]],cb=vCluster[idx[f*3+1]],cc=vCluster[idx[f*3+2]];
+      if(ca===cb||cb===cc||cc===ca)continue;
+      let s0=ca,s1=cb,s2=cc;
+      if(s0>s1){const t=s0;s0=s1;s1=t;}
+      if(s1>s2){const t=s1;s1=s2;s2=t;}
+      if(s0>s1){const t=s0;s0=s1;s1=t;}
+      if(dCount*2>=dCap)rehashTri();
+      let slot=(((s0*73856093)^(s1*19349663)^(s2*83492791))>>>0)&dMask;
+      let dup=false;
+      while(dA[slot]!==-1){
+        if(dA[slot]===s0&&dB[slot]===s1&&dC[slot]===s2){dup=true;break;}
+        slot=(slot+1)&dMask;
+      }
+      if(dup)continue;
+      dA[slot]=s0;dB[slot]=s1;dC[slot]=s2;dCount++;
+      if(outIN+3>tCap){const ni=new Uint32Array(tCap*2);ni.set(outI);outI=ni;tCap*=2;}
+      outI[outIN++]=ca;outI[outIN++]=cb;outI[outIN++]=cc;
+    }
+    return {verts:outV,idx:outI.slice(0,outIN)};
+  }
+
   async function fastManifoldPreCollapse(verts,idx,creaseCos,maxErr,targetTris,shouldStop,yieldTick){
     let curV=verts,curI=idx;
-    for(let sweep=0;sweep<8&&curI.length/3>targetTris;sweep++){
+    for(let sweep=0;sweep<18&&curI.length/3>targetTris;sweep++){
       await yieldTick();
       if(shouldStop?.())return null;
       const V=curV.length/3,T=curI.length/3;
@@ -7806,7 +7941,7 @@ function FramePatchSolver(K,G){
             if(i2!==a&&vStamp[i2]!==st){vStamp[i2]=st;if(touched[i2]){bad=true;break;}if(nbAN<64)nbA[nbAN++]=i2;}
           }
           if(bad||sfN!==2)continue;
-          const nDot=fnx[sf[0]]*fnx[sf[1]]+fny[sf[0]]*fny[sf[1]]+fnz[sf[0]]*fnz[sf[1]];
+          const nDot=Math.abs(fnx[sf[0]]*fnx[sf[1]]+fny[sf[0]]*fny[sf[1]]+fnz[sf[0]]*fnz[sf[1]]);
           if(nDot<creaseCos){locked[a]=1;locked[b]=1;continue;}
           let common=0;const st2=++st;
           for(let i=vfDeg[b];i<vfDeg[b+1];i++){
@@ -7857,14 +7992,16 @@ function FramePatchSolver(K,G){
           collapsed++;
         }
       }
-      if(collapsed<T*0.02)break;
-      const remap=new Int32Array(V).fill(-1),outV=[],outI=[];
-      const gv=v=>{let r=remap[v];if(r>=0)return r;r=outV.length/3;remap[v]=r;outV.push(nxV[v*3],nxV[v*3+1],nxV[v*3+2]);return r;};
+      if(collapsed<T*0.015)break;
+      const remap=new Int32Array(V).fill(-1);
+      const outV=new Float32Array(V*3),outI=new Uint32Array(T*3);
+      let outVN=0,outIN=0;
+      const gv=v=>{let r=remap[v];if(r>=0)return r;r=outVN++;remap[v]=r;outV[r*3]=nxV[v*3];outV[r*3+1]=nxV[v*3+1];outV[r*3+2]=nxV[v*3+2];return r;};
       for(let f=0;f<T;f++){
         const a=vMap[curI[f*3]],b=vMap[curI[f*3+1]],c=vMap[curI[f*3+2]];
-        if(a!==b&&b!==c&&c!==a)outI.push(gv(a),gv(b),gv(c));
+        if(a!==b&&b!==c&&c!==a){outI[outIN++]=gv(a);outI[outIN++]=gv(b);outI[outIN++]=gv(c);}
       }
-      curV=Float32Array.from(outV);curI=Uint32Array.from(outI);
+      curV=outV.slice(0,outVN*3);curI=outI.slice(0,outIN);
     }
     return {verts:curV,idx:curI};
   }
@@ -8741,13 +8878,14 @@ function FramePatchSolver(K,G){
   }
 
   // Adaptive conforming refinement: split worst cells > deviation keeping ALL cells strictly 3/4/5-sided and ZERO T-junctions!
-  function refineWorstCells(complex,bvh,deviation){
-    const bad=complex.cells.filter(c=>c.alive&&!c.planar&&c.maxErr>deviation).sort((a,b)=>b.maxErr-a.maxErr);
-    if(!bad.length)return false;
-    const budget=Math.min(bad.length,Math.max(1,Math.min(12,Math.ceil(bad.length*0.25))));
-    let did=false;
+  function refineWorstCells(complex,bvh,deviation,maxSplits=12,blockedCells=null){
+    const bad=complex.cells.filter(c=>c.alive&&!c.planar&&c.maxErr>deviation&&(!blockedCells||!blockedCells.has(c))).sort((a,b)=>b.maxErr-a.maxErr);
+    if(!bad.length)return null;
+    const budget=Math.min(bad.length,Math.max(1,Math.min(maxSplits,Math.ceil(bad.length*0.25))));
+    let did=false,firstCell=null;
     for(let bi=0;bi<budget;bi++){
       const c=bad[bi];if(!c.alive)continue;
+      if(!firstCell)firstCell=c;
       const vs=c.verts.slice(),n=vs.length;
       if(n===4){
         // Split quad along axis with larger error: u-split cuts edges (0,1) & (2,3); v-split cuts edges (1,2) & (3,0).
@@ -8799,7 +8937,7 @@ function FramePatchSolver(K,G){
       }
     }
     if(did){sanitizeComplexForResolver(complex,bvh);enforceG1Smoothness(complex);}
-    return did;
+    return did?(firstCell||true):null;
   }
 
   // Snapshot / restore compact complex IN-PLACE so createComplex() closures stay synchronized!
@@ -9178,17 +9316,35 @@ function FramePatchSolver(K,G){
     if(shouldStop?.())return {data:null,cancelled:true,report:{solver:'hybrid-freeform',patches:0,maxDeviation:Infinity,targetDeviation:deviation,converged:false,iterations:0,elapsedMs:performance.now()-started}};
     let workVerts=vertices,workIdx=indices,usedQEM=false,qemMeta=null;
     if(T>2500){
-      workIdx=new Uint32Array(indices);
+      if(T>200000){
+        emitProgress?.({stage:'Clustering dense mesh',patches:0,maxDeviation:Infinity,targetDeviation:deviation,elapsedMs:performance.now()-started});
+        await yieldTick();
+        if(shouldStop?.())return {data:null,cancelled:true,report:{solver:'hybrid-freeform',patches:0,maxDeviation:Infinity,targetDeviation:deviation,converged:false,iterations:0,elapsedMs:performance.now()-started}};
+        const cl=fastGridClusterPreDecimate(workVerts,workIdx,gMinX,gMinY,gMinZ,gMaxX-gMinX,gMaxY-gMinY,gMaxZ-gMinZ,rawDiag,deviation,55000);
+        if(cl.idx.length>=12&&cl.idx.length<workIdx.length){workVerts=cl.verts;workIdx=cl.idx;}
+        else workIdx=new Uint32Array(indices);
+      }else if(T>120000){
+        emitProgress?.({stage:'Simplifying mesh',patches:0,maxDeviation:Infinity,targetDeviation:deviation,elapsedMs:performance.now()-started});
+        const pre=await fastManifoldPreCollapse(workVerts,workIdx,creaseCos,deviation,80000,shouldStop,yieldTick);
+        if(!pre)return {data:null,cancelled:true,report:{solver:'hybrid-freeform',patches:0,maxDeviation:Infinity,targetDeviation:deviation,converged:false,iterations:0,elapsedMs:performance.now()-started}};
+        workVerts=pre.verts;workIdx=pre.idx;
+      }else{
+        workIdx=new Uint32Array(indices);
+      }
+      if(workIdx.length/3>120000){
+        const pre=await fastManifoldPreCollapse(workVerts,workIdx,creaseCos,deviation,80000,shouldStop,yieldTick);
+        if(!pre)return {data:null,cancelled:true,report:{solver:'hybrid-freeform',patches:0,maxDeviation:Infinity,targetDeviation:deviation,converged:false,iterations:0,elapsedMs:performance.now()-started}};
+        workVerts=pre.verts;workIdx=pre.idx;
+      }
+      emitProgress?.({stage:'Sealing manifold ('+Math.round(workIdx.length/3)+' tris)',patches:0,maxDeviation:Infinity,targetDeviation:deviation,elapsedMs:performance.now()-started});
+      await yieldTick();
+      if(shouldStop?.())return {data:null,cancelled:true,report:{solver:'hybrid-freeform',patches:0,maxDeviation:Infinity,targetDeviation:deviation,converged:false,iterations:0,elapsedMs:performance.now()-started}};
       harmonizeWinding(workVerts,workIdx,creaseCos);
       const sealed=cleanAndSealManifold(workVerts,workIdx,Math.max(deviation*4,rawDiag*0.025));
       workVerts=sealed.verts;workIdx=sealed.idx;
       if(sealed.changed)harmonizeWinding(workVerts,workIdx,creaseCos);
-      if(workIdx.length/3>1200000){
-        emitProgress?.({stage:'Simplifying mesh',patches:0,maxDeviation:Infinity,targetDeviation:deviation,elapsedMs:performance.now()-started});
-        const pre=await fastManifoldPreCollapse(workVerts,workIdx,creaseCos,deviation,650000,shouldStop,yieldTick);
-        if(!pre)return {data:null,cancelled:true,report:{solver:'hybrid-freeform',patches:0,maxDeviation:Infinity,targetDeviation:deviation,converged:false,iterations:0,elapsedMs:performance.now()-started}};
-        workVerts=pre.verts;workIdx=pre.idx;
-      }
+      emitProgress?.({stage:'Decimating proxy ('+Math.round(workIdx.length/3)+' tris)',patches:0,maxDeviation:Infinity,targetDeviation:deviation,elapsedMs:performance.now()-started});
+      await yieldTick();
       const proxyTarget=Math.min(620,Math.max(220,Math.round((rawDiag/Math.max(deviation,rawDiag*0.002))*1.4)));
       const refSnapTris=workIdx.length/3>35000?35000:0;
       const qem=await qemDecimateHeap(workVerts,workIdx,creaseCos,deviation,proxyTarget,refSnapTris,shouldStop,yieldTick);
@@ -9196,9 +9352,22 @@ function FramePatchSolver(K,G){
       if(!bvh)bvh=buildFlatBVH(qem.refVerts||workVerts,qem.refIdx||workIdx);
       workVerts=qem.verts;workIdx=qem.idx;usedQEM=true;
       qemMeta={vCrease:qem.vCrease,vNormals:qem.vNormals};
+      if(workIdx.length/3>1800){
+        // Safeguard for heavily non-manifold / Swiss-cheese scans: re-cluster to compact proxy <= 1400 tris, seal, and QEM!
+        const cl2=fastGridClusterPreDecimate(workVerts,workIdx,gMinX,gMinY,gMinZ,gMaxX-gMinX,gMaxY-gMinY,gMaxZ-gMinZ,rawDiag,deviation*2,1400);
+        if(cl2.idx.length>=12&&cl2.idx.length<workIdx.length){
+          const s2=cleanAndSealManifold(cl2.verts,cl2.idx,Math.max(deviation*6,rawDiag*0.04));
+          harmonizeWinding(s2.verts,s2.idx,creaseCos);
+          const q2=await qemDecimateHeap(s2.verts,s2.idx,creaseCos,deviation*2,proxyTarget,0,shouldStop,yieldTick);
+          if(q2&&q2.idx.length>=12){workVerts=q2.verts;workIdx=q2.idx;qemMeta={vCrease:q2.vCrease,vNormals:q2.vNormals};}
+          else{workVerts=s2.verts;workIdx=s2.idx;qemMeta=null;}
+        }
+      }
     }else if(!bvh){
       bvh=buildFlatBVH(vertices,indices);
     }
+    emitProgress?.({stage:'Building patch complex ('+Math.round(workIdx.length/3)+' tris)',patches:0,maxDeviation:Infinity,targetDeviation:deviation,elapsedMs:performance.now()-started});
+    await yieldTick();
     const usePred=!usedQEM&&!useWorld&&workVerts===rawVerts&&!!(prediction&&(prediction.surface||prediction.cornerSurface));
     const curv=usePred?extractVertexCurv(workVerts.length/3,workIdx.length/3,workVerts,workIdx,prediction):null;
     const complex=buildInitialFreeformComplex(workVerts,workIdx,curv,bvh,deviation,creaseAngle,qemMeta);
@@ -9212,6 +9381,7 @@ function FramePatchSolver(K,G){
       }catch{return false;}
     }
 
+    let publishedThisIter=false;
     function publishCandidate(stage,force=false,checkConform=true){
       const {data}=complexToSplineData(complex,10);
       try{
@@ -9221,12 +9391,12 @@ function FramePatchSolver(K,G){
         const m={patches,maxDev:metrics.maxDev,rmsDev:metrics.rmsDev};
         const better=!bestMetrics||
           (m.maxDev<=deviation&&bestMetrics.maxDev>deviation)||
-          (m.maxDev<=deviation&&bestMetrics.maxDev<=deviation&&(m.patches<bestMetrics.patches||(m.patches===bestMetrics.patches&&m.maxDev<bestMetrics.maxDev-1e-5)))||
-          (m.maxDev>deviation&&bestMetrics.maxDev>deviation&&m.maxDev<bestMetrics.maxDev-1e-5);
+          (m.maxDev<=deviation&&bestMetrics.maxDev<=deviation&&(m.patches<bestMetrics.patches||(m.patches===bestMetrics.patches&&(m.maxDev<bestMetrics.maxDev-1e-5||m.rmsDev<bestMetrics.rmsDev-1e-4))))||
+          (m.maxDev>deviation&&bestMetrics.maxDev>deviation&&(m.maxDev<bestMetrics.maxDev-1e-5||(m.maxDev<=bestMetrics.maxDev+1e-4&&m.rmsDev<bestMetrics.rmsDev-1e-4)));
         if(better||force){
           if(checkConform&&!verifyBuildable(data,resolved,30))return false;
           const localData=exportData(data);
-          bestData=localData;bestMetrics=m;
+          bestData=localData;bestMetrics=m;publishedThisIter=true;
           emitProgress?.({stage,patches:m.patches,maxDeviation:m.maxDev,rmsDeviation:m.rmsDev,targetDeviation:deviation,elapsedMs:performance.now()-started,data:localData,converged:m.maxDev<=deviation&&stage==='Converged'});
         }
         return true;
@@ -9236,16 +9406,18 @@ function FramePatchSolver(K,G){
     publishCandidate('Initial layout',true);
 
     // Stage 4: Anytime Iterative Optimization Loop (time-sliced for responsive streaming + instant Stop!).
-    let iter=0,converged=false,staleIters=0;
-    const maxIters=timeLimitSec===0?500:80;
+    let iter=0,converged=false,noPublishIters=0;
+    const blockedCells=new WeakSet();
+    const maxIters=timeLimitSec===0?200:80;
     while(iter<maxIters){
       await yieldTick();
       if(shouldStop?.())break;
       if(deadline&&performance.now()>=deadline)break;
       iter++;
+      publishedThisIter=false;
 
       const sliceOpt=deadline?Math.min(deadline,performance.now()+420):performance.now()+420;
-      const cont=(staleIters<2||metrics.maxDev>deviation)?optimizeContinuous(complex,bvh,deviation,sliceOpt):false;
+      const cont=(noPublishIters<2||metrics.maxDev>deviation)?optimizeContinuous(complex,bvh,deviation,sliceOpt):false;
       if(cont){
         metrics=evaluateComplex(complex,bvh);
         publishCandidate('Optimizing G1 handles');
@@ -9254,16 +9426,29 @@ function FramePatchSolver(K,G){
       if(shouldStop?.()||(deadline&&performance.now()>=deadline))break;
 
       const curAliveForRef=complex.cells.reduce((s,c)=>s+(c&&c.alive?1:0),0);
-      if(metrics.maxDev>deviation&&curAliveForRef<620){
+      if(metrics.maxDev>deviation&&curAliveForRef<1400){
         const refSnap=cloneComplexState(complex);
-        const ref=refineWorstCells(complex,bvh,deviation);
+        const ref=refineWorstCells(complex,bvh,deviation,12,blockedCells);
         if(ref){
           metrics=evaluateComplex(complex,bvh);
           if(publishCandidate('Refining high-error patches',false,true)){
-            staleIters=0;
+            noPublishIters=0;
             continue;
           }
           restoreComplexState(complex,refSnap);
+          // Batch failed resolver/build check: try guarded single-cell splits and mark blocked cells so we never spin!
+          let splitSingle=false;
+          for(let attempt=0;attempt<4;attempt++){
+            if(shouldStop?.()||(deadline&&performance.now()>=deadline))break;
+            const snap1=cloneComplexState(complex);
+            const badCell=refineWorstCells(complex,bvh,deviation,1,blockedCells);
+            if(!badCell)break;
+            metrics=evaluateComplex(complex,bvh);
+            if(publishCandidate('Refining high-error patches',false,true)){splitSingle=true;break;}
+            restoreComplexState(complex,snap1);
+            if(typeof badCell==='object')blockedCells.add(badCell);
+          }
+          if(splitSingle){noPublishIters=0;continue;}
           metrics=evaluateComplex(complex,bvh);
         }
       }
@@ -9302,14 +9487,14 @@ function FramePatchSolver(K,G){
           }else metrics=evaluateComplex(complex,bvh);
         }
       }
-      if(mergedAny){staleIters=0;continue;}
+      if(mergedAny||publishedThisIter){noPublishIters=0;continue;}
 
-      staleIters++;
-      if(metrics.maxDev<=deviation&&(!cont||staleIters>=2)){
+      noPublishIters++;
+      if(metrics.maxDev<=deviation&&noPublishIters>=2){
         converged=true;
         break;
       }
-      if(!cont&&staleIters>=2)break;
+      if(noPublishIters>=3)break;
     }
 
     if(!bestData){
@@ -20517,7 +20702,8 @@ const definitions = {
 };
 const polygonGenerator=type=>type==='boolean'||type==='unite';
 const generatorTypes = ['spline_patch','extrude','lathe','sweep','boolean','unite','symmetry','cloner','instance'];
-const curvatureModes=['Angle','Bend','Gaussian'];
+const curvatureModes=['Bend','Gaussian'];
+const curvatureConvertModes=['Off','Retopology','Spline Patch'];
 let frameViewportNoticeTimer=null;
 const frameViewportNoticeBusy=new Set();
 function frameViewportNotice(message,autoHideMs=0){
@@ -20537,23 +20723,30 @@ function frameSetComputingNotice(key,busy,label='Computing…'){
   if(frameViewportNoticeBusy.size)frameViewportNotice(label,0);
   else frameViewportNotice('',0);
 }
+function framePaintCurvPatchStop(ownerHash,running){
+  const host=$('attrContent');if(!host)return;
+  const row=host.querySelector('[data-curv-patch-stop-row]');
+  if(!row)return;
+  if(ownerHash&&row.dataset.curvPatchOwner&&row.dataset.curvPatchOwner!==ownerHash)return;
+  row.hidden=!running;
+}
 function frameNormalizeCurvatureParams(raw){
   const p=raw&&typeof raw==='object'?raw:{};
   let mode=p.mode;
-  if(mode==='Surface Prediction')mode='Bend';
   if(!curvatureModes.includes(mode))mode='Bend';
   const smooth=Number.isFinite(+p.smooth)&&+p.smooth>=0?+p.smooth:0;
-  const rawMinR=p['min radius']!==undefined?p['min radius']:p.minRadius;
-  const rawMaxA=p['max angle']!==undefined?p['max angle']:p.maxAngle;
-  const minRadius=Number.isFinite(+rawMinR)&&+rawMinR>=0?+rawMinR:0;
-  const maxAngle=Number.isFinite(+rawMaxA)&&+rawMaxA>=0?Math.min(180,+rawMaxA):0;
-  const retopology=!!p.retopology;
-  return {mode,smooth,'min radius':minRadius,'max angle':maxAngle,retopology};
+  let convert=p.convert;
+  if(!curvatureConvertModes.includes(convert))convert=p.retopology?'Retopology':'Off';
+  const angle=Number.isFinite(+p.angle)&&+p.angle>=1?Math.min(60,+p.angle):10;
+  const deviation=Number.isFinite(+p.deviation)&&+p.deviation>=0?+p.deviation:0;
+  const rawMaxDev=p['max deviation']!==undefined?p['max deviation']:p.maxDeviation;
+  const maxDeviation=Number.isFinite(+rawMaxDev)&&+rawMaxDev>=0?+rawMaxDev:0;
+  return {mode,smooth,convert,angle,deviation,'max deviation':maxDeviation};
 }
 const tagDefinitions = {
   material:{name:'Material',text:'',fields:{}},
   uv:{name:'Imported UV',text:'UV',fields:{}},
-  curvature:{name:'Curvature',text:'C',fields:{mode:curvatureModes,smooth:0,'min radius':0,'max angle':0,retopology:false}},
+  curvature:{name:'Curvature',text:'C',fields:{mode:curvatureModes,smooth:0,convert:curvatureConvertModes,angle:10,deviation:0,'max deviation':0}},
   bevel:{name:'Bevel',text:'B',fields:{size:5}},
   morph:{name:'Morph Tag',text:'M',fields:{mode:['Solve','Modelling','Edit']}}
 };
@@ -21751,8 +21944,8 @@ function numberOptions(type,key){
   if(type==='helix'&&key==='turns')Object.assign(o,{min:.001,prec:3});
   if(type==='gear'&&key==='module')Object.assign(o,{min:.01,prec:3});
   if(type==='tree'&&FramePlants.options[key]?.integer)o.int=true;
-  if(key==='smooth'||key==='min radius')Object.assign(o,{length:true,min:0,prec:2,stepFixed:1});
-  if(key==='max angle')Object.assign(o,{min:0,max:180,prec:1,stepFixed:1});
+  if(key==='smooth')Object.assign(o,{length:true,min:0,prec:2,stepFixed:1});
+  if(key==='deviation'||key==='max deviation')Object.assign(o,{length:true,min:1e-4,prec:3,stepFixed:.05});
   if(type==='unite'&&key==='smoothing')Object.assign(o,{min:0,prec:6});
   if(type==='printer'){
     delete o.length;
@@ -21843,10 +22036,23 @@ function renderAttributes(){
   else{
     if(!tag&&n.type==='extrude')list=list.filter(([k])=>k!=='end cap'&&(!k.includes('fillet')||values[k.split(' ')[0]+' cap']!==false&&(!k.endsWith('fillet type')||values[k.replace(' type','')]!==0)));
     if(tag?.kind==='morph'&&values.mode==='Modelling')list=list.filter(([k])=>k==='mode');
-    if(tag?.kind==='curvature')list=list.filter(([k])=>k==='mode'||k==='retopology'||(values.mode==='Angle'?k==='max angle':k==='smooth'||k==='min radius'));
+    if(tag?.kind==='curvature'){
+      list=list.filter(([k])=>k==='mode'||k==='smooth'||k==='convert'||(values.convert==='Retopology'&&(k==='angle'||k==='deviation'))||(values.convert==='Spline Patch'&&k==='max deviation'));
+      if((values.convert==='Retopology'&&!(values.deviation>0))||(values.convert==='Spline Patch'&&!(values['max deviation']>0))){
+        const defDev=window.frameEngine?.curvDefaultDeviation?.(n.nativeHash,values.convert==='Spline Patch'?0.003:0.002);
+        if(defDev>0){
+          if(values.convert==='Retopology'&&!(values.deviation>0))values.deviation=defDev;
+          if(values.convert==='Spline Patch'&&!(values['max deviation']>0))values['max deviation']=defDev;
+        }
+      }
+    }
     if(tag&&tagDefinitions[tag.kind]?.plugin&&tagDefinitions[tag.kind].fieldOptions){const opts=tagDefinitions[tag.kind].fieldOptions;list=list.filter(([k])=>{const w=opts[k]?.visibleWhen;return !w||(w.in?w.in.includes(values[w.field]):values[w.field]===w.equals);});}
-    const curvLabel=k=>k==='smooth'?'smooth '+units[displayUnitIndex]:k==='min radius'?'min radius '+units[displayUnitIndex]:k==='max angle'?'max angle °':k;
+    const curvLabel=k=>k==='smooth'?'smooth '+units[displayUnitIndex]:k==='angle'?'angle °':k==='deviation'?'deviation '+units[displayUnitIndex]:k==='max deviation'?'max deviation '+units[displayUnitIndex]:k;
     html=list.map(([k,spec])=>!tag&&n.type==='extrude'&&k==='start cap'?capRow():!tag&&n.type==='pulley'&&k==='profile'?'<div class="attr-row"><span class="attr-lab">profile</span><div class="attr-ctrl">'+spec.map(v=>`<button class="attr-btn${values[k]===v?' on':''}" data-field="profile" data-value="${v}" aria-pressed="${values[k]===v}">${v}</button>`).join('')+'</div></div>':fieldRow(tag?.kind==='morph'&&k==='mode'?'':tag?.kind==='curvature'?curvLabel(k):!tag&&framePolygonCreaseType(n.type)&&k===frameCreaseAngleKey?'Crease Angle':k,values[k],spec,k)).join('');
+    if(tag?.kind==='curvature'&&values.convert==='Spline Patch'){
+      const running=!!window.frameEngine?.curvPatchRunning?.(n.nativeHash);
+      html+=`<div class="attr-row" data-curv-patch-stop-row data-curv-patch-owner="${escapeHTML(n.nativeHash||'')}"${running?'':' hidden'}><span class="attr-lab"></span><div class="attr-ctrl"><button class="attr-btn" type="button" data-curv-patch-stop>Stop</button></div></div>`;
+    }
     if(!tag&&n.type==='render')html='<div class="attr-row"><span class="attr-lab">resolution</span><div class="attr-ctrl">'+['resolution x','resolution y'].map((key,i)=>`<input class="attr-inp" data-field="${key}" aria-label="Output ${i?'height':'width'}" value="${values[key]}">`).join('')+'</div></div>'+list.filter(([key])=>!['resolution x','resolution y'].includes(key)).map(([key,spec])=>fieldRow(key,values[key],spec,key)).join('');
 
     if(!tag&&n.type==='render')html+='<div class="attr-row"><span class="attr-lab" id="frameRenderLabel">render</span><div class="attr-ctrl"><button class="attr-btn" id="frameRenderToggle" aria-label="Save viewport image">view</button><button class="attr-btn" id="frameRenderImage">image</button><button class="attr-btn" id="frameRenderVideo">video</button></div></div>';
@@ -21867,7 +22073,7 @@ function renderAttributes(){
   else if(pluginFields){for(const [key,unit]of Object.entries(pluginFields.units||{})){const field=content.querySelector('[data-field="'+key+'"]');if(field&&!pluginFields.vectors?.some(v=>v.fields.includes(key))){const label=field.closest('.attr-row')?.querySelector('.attr-lab');if(label)label.textContent+=' ('+unit+')';}}for(const vector of pluginFields.vectors||[]){const vfields=vector.fields.map(key=>content.querySelector('[data-field="'+key+'"]'));if(vfields.some(f=>!f))continue;const row=vfields[0].closest('.attr-row'),controls=row.querySelector('.attr-ctrl');row.querySelector('.attr-lab').textContent=vector.label+(vector.unit?' ('+vector.unit+')':'');vfields.forEach((field,i)=>{field.classList.add('ax-'+['x','y','z'][i]);field.style.cssText='width:38px;min-width:0;flex:1';if(i){field.closest('.attr-row').remove();controls.append(field);}});}}
   if(!tag)for(const key of FramePlugins.owner(n)?.manifest.objects.find(o=>o.type===n.type)?.breakAfter||[]){const input=[...content.querySelectorAll('[data-field]')].find(el=>el.dataset.field===key);if(input)input.closest('.attr-row').style.marginBottom='8px';}
   const update=(key,value)=>{if(!tag&&key===frameCreaseAngleKey&&framePolygonCreaseType(n.type)){if(!validFrameCreaseAngle(value))return;values[key]=value;for(const id of selected){const other=node(id);if(other?.type===n.type)other.params[key]=value;}return;}if(!tag&&n.type==='target'&&key==='object'&&!frameTargetValid(n,value))throw Error('Target link would create a transform cycle');const prior=hardwareName(n),auto=prior===n.name;const patch=!tag?FramePlugins.parameterPatch(n,{[key]:value}):null;if(!tag)Object.assign(values,patch);else if(tagDefinitions[tag.kind]?.plugin)Object.assign(values,FramePluginTags.params(tagDefinitions[tag.kind],{...values,[key]:value}));else values[key]=value;if(tag?.kind==='curvature'){Object.assign(values,frameNormalizeCurvatureParams(values));window.frameEngine?.syncCurvature?.();}if(auto)n.name=hardwareName(n);window.FrameSpline?.request();if(!tag)for(const id of selected){const other=node(id);if(other&&other.type===n.type){const auto=other.name===hardwareName(other);Object.assign(other.params,FramePlugins.parameterPatch(other,{[key]:value}));if(auto)other.name=hardwareName(other);}}if(patch&&Object.keys(patch).length>1)for(const field of all('input[data-field]',content))if(field.dataset.field!==key&&Object.hasOwn(patch,field.dataset.field))field._sync?.();if(!tag&&n.type==='tree')window.frameEngine?.requestLibrary();if(!tag&&n.type==='render'){if(key==='realtime'&&value==='on'||key==='renderer'&&value==='Path tracer')window.frameEngine?.resumeCameraRender?.(n.nativeHash);else window.frameEngine?.cameraSettingsChanged?.(n.nativeHash);}if(hardwareName(n))renderTree();if(n.type==='infinite')window.frameEngine?.syncLights(nodes.filter(n=>n.type==='infinite'&&n.nativeHash).map(n=>({hash:n.nativeHash,values:[n.params.intensity,n.params['temperature K'],n.params['angular size']]})));};
-  for(const input of all('input:not([data-textfield]):not([data-plugin-number])',content)){const key=input.dataset.field;bindNumber(input,{...numberOptions(n.type,key),...pluginFields?.ranges?.[key],...tag?.kind==='morph'?{min:0,max:100,prec:1}:tag?.kind==='bevel'?{min:0}:{},deferText:!tag&&['cloner','tree'].includes(n.type),stage:!tag&&n.type==='cloner'&&frameClonerCountFields.has(key)?(value,apply)=>frameClonerApplyDraft(n,key,value,apply):null,get:()=>values[key],set:v=>update(key,v),finish:()=>{if(!tag&&framePolygonCreaseType(n.type)&&key===frameCreaseAngleKey){for(const id of new Set([n.id,...selected])){const owner=node(id);if(owner?.type===n.type)window.frameEngine?.setMeshCreaseAngle(owner.nativeHash,framePolygonCreaseAngle(owner));}}else if(!tag&&n.type==='extrude'&&key.endsWith('fillet'))renderAttributes();},multiple:()=>!tag&&[...selected].some(id=>node(id)?.params[key]!==values[key])});}
+  for(const input of all('input:not([data-textfield]):not([data-plugin-number])',content)){const key=input.dataset.field;bindNumber(input,{...numberOptions(n.type,key),...pluginFields?.ranges?.[key],...tag?.kind==='morph'?{min:0,max:100,prec:1}:tag?.kind==='bevel'?{min:0}:tag?.kind==='curvature'&&key==='angle'?{min:1,max:60,prec:1,stepFixed:1}:{},deferText:!tag&&['cloner','tree'].includes(n.type),stage:!tag&&n.type==='cloner'&&frameClonerCountFields.has(key)?(value,apply)=>frameClonerApplyDraft(n,key,value,apply):null,get:()=>values[key],set:v=>update(key,v),finish:()=>{if(!tag&&framePolygonCreaseType(n.type)&&key===frameCreaseAngleKey){for(const id of new Set([n.id,...selected])){const owner=node(id);if(owner?.type===n.type)window.frameEngine?.setMeshCreaseAngle(owner.nativeHash,framePolygonCreaseAngle(owner));}}else if(!tag&&n.type==='extrude'&&key.endsWith('fillet'))renderAttributes();},multiple:()=>!tag&&[...selected].some(id=>node(id)?.params[key]!==values[key])});}
   for(const input of all('textarea,[data-textfield]',content))input.onchange=()=>commit(()=>update(input.dataset.field,input.value),false);
   for(const button of all('[data-value]',content)){button.onclick=()=>{const key=button.dataset.field;if(!tag&&n.type==='render'&&key==='environment'&&button.dataset.value==='image'){frameChooseEnvironment(n);return;}commit(()=>update(key,typeof fields[key]==='boolean'?button.dataset.value==='true':tagDefinitions[tag?.kind]?.plugin&&Array.isArray(fields[key])?fields[key].find(v=>String(v)===button.dataset.value):button.dataset.value),false);renderAttributes();};button.onkeydown=e=>{if(!/^Arrow(Left|Right|Up|Down)$/.test(e.key))return;const key=button.dataset.field,spec=fields[key],direction=['ArrowUp','ArrowRight'].includes(e.key)?1:-1;if(typeof spec!=='boolean'&&!Array.isArray(spec))return;e.preventDefault();e.stopPropagation();const value=typeof spec==='boolean'?direction>0:spec[(spec.indexOf(values[key])+direction+spec.length)%spec.length];commit(()=>update(key,value),false);renderAttributes();const candidates=all('[data-field]',content).filter(el=>el.dataset.field===key);(candidates.find(el=>el.getAttribute('aria-pressed')==='true')||candidates[0])?.focus();};}
   for(const button of all('[data-cycle]',content)){const key=button.dataset.field,tagCond=!!(tag&&tagDefinitions[tag.kind]?.plugin&&Object.values(tagDefinitions[tag.kind].fieldOptions||{}).some(o=>o.visibleWhen?.field===key));bindCycle(button,fields[key],()=>values[key],v=>update(key,v),n.type==='bolt'&&key==='length'?v=>v+' mm':String,n.type==='bolt'||n.type==='tree'||tagCond?renderAttributes:()=>{});}
@@ -21882,6 +22088,7 @@ function renderAttributes(){
   }
   if($('frameRenderImage'))window.frameEngine?.renderStatus();
   if($('addMorph'))$('addMorph').onclick=()=>{const key='Morph '+(Object.keys(values).filter(k=>k!=='mode').length+1);commit(()=>values[key]=50,false);renderAttributes();};
+  content.querySelector('[data-curv-patch-stop]')?.addEventListener('click',()=>window.frameEngine?.stopCurvPatch?.(n.nativeHash));
   frameBindAnimationUI();frameRefreshAnimationUI();
 }
 function syncHUD(){const n=current(),state=window.frameEngine?.transformState;for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){$(id).disabled=(!n&&!state)||(i%3===2&&state?.editingPivot);if(n||state)$(id)._sync?.();else $(id).value='';}}
@@ -21991,8 +22198,15 @@ function groupObjects(ids=[...selected]){
 }
 async function connectObjects(targets=[...selected].map(node)){const before=snapshot();frameHistoryPins.add(before);let complete=false;frameBatchDepth++;frameUITransaction++;try{const result=await connectObjectsNow(targets);complete=true;return result;}catch(error){restore(before);throw error;}finally{frameBatchDepth--;frameUITransaction--;if(complete)checkpoint(before);frameHistoryPins.delete(before);}}
 async function connectObjectsNow(targets){
+  await FrameGeometry.endRetopo(true);await FrameGeometry.endPatch(true);
   await FrameSpline.flush();const requested=new Set(targets.filter(Boolean).map(n=>n.id)),original=targets.filter(n=>{if(!n||!nodes.includes(n))return false;for(let p=node(n.parent);p;p=node(p.parent))if(requested.has(p.id))return false;return true;}),groups=new Map(),converted=[];
-  for(const n of original){if(n.type==='instance'){converted.push(await frameEngine.unpackInstance(n));continue;}if(['group','cloner','symmetry'].includes(n.type)){const result=await frameEngine.connectReplicas(n);if(result.type==='mesh'){if(!groups.has('mesh'))groups.set('mesh',[]);groups.get('mesh').push(result);}else converted.push(result);continue;}const kind=isSplineObject(n)?'spline':n.type==='mesh'?'mesh':n.type==='spline_patch'?'spline_patch':null;if(kind){if(!groups.has(kind))groups.set(kind,[]);groups.get(kind).push(n);}else if(FrameSpline.supported.has(n.type)||['instance','cloner','symmetry','car','tree','human'].includes(n.type)){await FrameSpline.toEditable(n);converted.push(n);}}
+  for(const n of original){
+    if(n.tags?.some(t=>t.kind==='curvature'&&['Retopology','Spline Patch'].includes(frameNormalizeCurvatureParams(t.params).convert))){
+      const baked=await frameEngine.bakeCurvConversion(n);
+      if(baked){converted.push(baked);continue;}
+    }
+    if(n.type==='instance'){converted.push(await frameEngine.unpackInstance(n));continue;}if(['group','cloner','symmetry'].includes(n.type)){const result=await frameEngine.connectReplicas(n);if(result.type==='mesh'){if(!groups.has('mesh'))groups.set('mesh',[]);groups.get('mesh').push(result);}else converted.push(result);continue;}const kind=isSplineObject(n)?'spline':n.type==='mesh'?'mesh':n.type==='spline_patch'?'spline_patch':null;if(kind){if(!groups.has(kind))groups.set(kind,[]);groups.get(kind).push(n);}else if(FrameSpline.supported.has(n.type)||['instance','cloner','symmetry','car','tree','human'].includes(n.type)){await FrameSpline.toEditable(n);converted.push(n);}
+  }
   for(const [kind,list]of groups){if(list.length===1){if(kind!=='mesh')await FrameSpline.toEditable(list[0]);converted.push(list[0]);continue;}
     if(list.some(n=>n.tags.some(t=>t.kind==='morph')))throw Error('Finish or remove Morph before changing topology');
     const first=list[0],sourceRefs=new Set(list.flatMap(n=>[n.id,n.nativeHash])),local=frameEngine.packLocalFrame(first.nativeHash),combined=kind==='mesh'?await frameEngine.connectMeshes(list):null,data=kind==='mesh'?null:FrameSpline.mergeData(list.map(n=>{const q=FrameSpline.sourceNode(n)||n,d=q.splineData||FrameSpline.states.get(q.id)?.data||FrameSpline.states.get(n.id)?.data;if(!d)throw Error('Spline is not ready');return frameEngine.splineInFrame(d,q.nativeHash,first.nativeHash);}),kind==='spline_patch');
@@ -22009,8 +22223,6 @@ function objectMenu(x,y,id=focusId,tagIndex=null,action=null){
   showMenu(x,y,[
     ['Group',()=>groupObjects()],
     ...children(id).length?[['Select children',()=>{selected=new Set(children(id).map(n=>n.id));selectedTag=null;selectedTags.clear();focusId=[...selected][0]||null;refreshSelection();frameSelectEngineObjects();}]]:[],
-    ...targets.every(n=>n.type==='mesh')?[['To Spline Patch',()=>{(async()=>{if(targets.length===1){await FrameGeometry.toPatchMenu(targets[0]);return;}for(const n of targets)try{await FrameGeometry.toPatch(n);}catch(error){fileOperationError(error);}})();}]]:[],
-    ...targets.length===1&&targets[0].type==='mesh'?[['Retopology',()=>FrameGeometry.retopoDialog(targets[0])]]:[],
     ...convertible?[['Connect / To Editable (C)',()=>connectObjects(targets).catch(fileOperationError)]]:[],
     ...FramePlugins.tagMenu(targets),
     ...morphable?[['Morph Tag',async()=>{const before=snapshot();try{let last;for(const n of targets)last={n,t:await FrameMorph.ensure(n)};checkpoint(before);render();if(last)selectTag(last.n.id,last.n.tags.indexOf(last.t));}catch(e){fileOperationError(e);}}]]:[]
@@ -24288,26 +24500,34 @@ FrameViewWindows.onDocument('pointerdown',e=>{if(!e.target.closest('#frame-engin
     o[12]=(a11*b07-a10*b09-a12*b06)*d;o[13]=(a00*b09-a01*b07+a02*b06)*d;o[14]=(a31*b01-a30*b03-a32*b00)*d;o[15]=(a20*b03-a21*b01+a22*b00)*d;
     return Array.from(o);
   }
-  async function computeCurvatureRetopo(raw,{world=null,worldInv=null,selectedFaces=null,creaseAngle=44,diag=100}={}){
+  async function computeCurvatureRetopo(raw,{world=null,worldInv=null,selectedFaces=null,creaseAngle=44,diag=100,angle=10,deviation=0,prediction=null,uv=null}={}){
     const wMat=world?Array.from(world):null;
     const wInv=worldInv?Array.from(worldInv):(wMat?mat4Inv(wMat):null);
+    const predCopy=prediction?(prediction.cornerSurface
+      ?{cornerSurface:prediction.cornerSurface.slice(),paged:true}
+      :{surface:prediction.surface.slice(),renderIndices:prediction.renderIndices.slice()}):null;
     const payload={
       vertices:raw.vertices.slice(),
       indices:raw.indices.slice(),
       selectedFaces:selectedFaces?selectedFaces.slice():null,
-      prediction:null,
-      uv:null,
+      prediction:predCopy,
+      uv:uv?uv.slice():null,
       options:{
-        angle:8,
-        deviation:Math.max(0.05,diag*0.0015),
+        angle:Number(angle)>0?Number(angle):10,
+        deviation:Number(deviation)>0?Number(deviation):Math.max(0.05,diag*0.002),
         creaseAngle,
         world:wMat,
         worldInv:wInv,
-        iterations:2
+        iterations:4
       }
     };
     const transfers=[payload.vertices.buffer,payload.indices.buffer];
     if(payload.selectedFaces)transfers.push(payload.selectedFaces.buffer);
+    if(payload.uv)transfers.push(payload.uv.buffer);
+    if(predCopy){
+      if(predCopy.cornerSurface)transfers.push(predCopy.cornerSurface.buffer);
+      else transfers.push(predCopy.surface.buffer,predCopy.renderIndices.buffer);
+    }
     return runRetopoWorker(payload,transfers);
   }
   async function prepareRetopoSource(n,explicitFaces=null){
@@ -24859,7 +25079,7 @@ FrameViewWindows.onDocument('pointerdown',e=>{if(!e.target.closest('#frame-engin
     }
     return false;
   }
-  return {endBevel,endOutline,endRetopo,endPatch,stopPatch,cancelOnUndo,computeCurvatureRetopo,bevel,bevelDialog,bevelAttributes,retopologize,retopoDialog,retopoAttributes,patchDialog,patchAttributes,toPatchMenu,K,worker,outline,outlineDialog,outlineSegments,attributes,toPatch,preservesSourceTopology,flush:()=>Promise.all([tool?.pending,retopoTool?.pending,patchTool?.pending,patchTool?.applyChain,...bevelTasks])};
+  return {endBevel,endOutline,endRetopo,endPatch,stopPatch,cancelOnUndo,computeCurvatureRetopo,launchPatchSolver,extractPatchSubMesh,bevel,bevelDialog,bevelAttributes,retopologize,retopoDialog,retopoAttributes,patchDialog,patchAttributes,toPatchMenu,K,worker,outline,outlineDialog,outlineSegments,attributes,toPatch,preservesSourceTopology,flush:()=>Promise.all([tool?.pending,retopoTool?.pending,patchTool?.pending,patchTool?.applyChain,...bevelTasks])};
 })();
 
 
@@ -30327,6 +30547,9 @@ window.frameEngine=(()=>{
       scene.meshes[idx]=next;
       if(current?.preview&&current.preview!==orig)disposeMesh(current.preview);
       meshPreviews.set(hash,{orig,preview:next,space});
+      if(renderer?.geometryBundles?.scene===scene)renderer.geometryBundles=null;
+      if(renderer?.boxSelection?.space===scene)clearBoxSelection(renderer);
+      clearPickGroups(renderer);
       sceneFrameDirty=true;draw(true);return true;
     }
     function restorePreviewMesh(hash=null){
@@ -30341,7 +30564,11 @@ window.frameEngine=(()=>{
         }
         if(entry.preview&&entry.preview!==entry.orig)disposeMesh(entry.preview);
       }
-      if(restored){sceneFrameDirty=true;draw(true);}
+      if(restored){
+        if(renderer?.geometryBundles?.scene===scene)renderer.geometryBundles=null;
+        clearPickGroups(renderer);
+        sceneFrameDirty=true;draw(true);
+      }
     }
     function disposeMesh(mesh){creasePolicyJobs.delete(mesh);clearPatchPreview(mesh);releaseMaterialTable(mesh);disposeCurvSource(mesh);disposeCurvMesh(mesh);for(const b of mesh.buffers)releaseGPU(b);mesh.buffers=[];releaseBorrowed(mesh);}
     function disposeScene(value){if(value===scene){restorePreviewMesh();if(typeof renderExportJob!=='undefined')renderExportJob?.controller.abort();if(typeof lastViewportOutput!=='undefined')lastViewportOutput=null;if(typeof previewCamera!=='undefined')previewCamera=null;if(typeof renderStoppedCamera!=='undefined')renderStoppedCamera=null;if(typeof lastSeenCameraHash!=='undefined')lastSeenCameraHash=null;if(typeof lastCameraAutoEnabled!=='undefined')lastCameraAutoEnabled=false;if(typeof lastNavReleaseAt!=='undefined'){lastNavReleaseAt=0;lastNavReleaseView=-1;}if(typeof detachedRenderViews!=='undefined')detachedRenderViews.clear();if(typeof pathTracerSyncGeneration!=='undefined'){pathTracerSyncGeneration++;pathTracerSyncPromise=null;}if(typeof pathTracerCancelRefine==='function')pathTracerCancelRefine();if(typeof pathTracer!=='undefined'){pathTracer?.releaseDetachedViews();pathTracer?.resetAccumulation(true);}if(typeof updateRenderProgressUI==='function')updateRenderProgressUI();curvActiveMeshes.clear();curvTagStats.clear();}if(renderer?.orderedReplicas?.scene===value)retireOrderedReplicas(renderer);if(renderer?.validatedNavigation?.scene===value)renderer.validatedNavigation=null;if(renderer?.cageNavigation?.scene===value)renderer.cageNavigation=null;if(renderer?.navigationCurves?.space===value)renderer.navigationCurves=null;if(renderer?.navigationAtlas?.scene===value)retireNavigationAtlas(renderer);if(renderer?.patchPreview&&value===scene)clearPatchPreview();if(replicaAuthoringIndexCache?.space===value)replicaAuthoringIndexCache=null;cancelReplicaPublication(value);objectPickCycle=null;objectSelectionOccurrence=null;if(value&&value===scene)FrameAuthorData.invalidateDocument();navigationSurfaces.clear();animationPending.clear();animationSamples.clear();if(value)for(const m of value.curveReplicas||[])for(const b of m.buffers)releaseGPU(b);replicaPlacements.clear();for(const state of surfaceSamplers.values())disposeSurfaceSampler(state);surfaceSamplers.clear();for(const state of morphStates.values())for(const b of state.buffers)releaseGPU(b);morphStates.clear();clearSplineDisplays();if(!value)return;releaseAppearance(value);if(value.gpu){if(value.gpu.geometryBundles?.scene===value)value.gpu.geometryBundles=null;if(value.gpu.boxSelection?.space===value)clearBoxSelection(value.gpu);clearPickGroups(value.gpu);if(value.gpu.featureScene===value)clearFeatureDraws(value.gpu);}for(const mesh of value.meshes)disposeMesh(mesh);releaseGPU(value.grid);}
@@ -31386,7 +31613,7 @@ window.frameEngine=(()=>{
     }
     // BEGIN native-surface-curvature
     const CURV_SHARED_WGSL=$('frame-surface-wgsl').textContent;
-    const CURV_MODE_ID={Angle:1,Bend:2,Gaussian:3};
+    const CURV_MODE_ID={Bend:2,Gaussian:3};
     const CURV_TABLE_WGSL=`
       fn curvFaceTag(face:u32)->u32{
         let tagCount=curvTable[2];
@@ -31408,7 +31635,7 @@ window.frameEngine=(()=>{
     const CURV_TRIII_WGSL=`
       struct CurvGeomParams{counts:vec4u,geom:vec4f}
       struct CurvTriII{valid:u32,e:f32,f:f32,g:f32,uT:vec3f,vT:vec3f,nT:vec3f,a2:f32,qShape:f32}
-      fn curvTriII(p0:vec3f,p1:vec3f,p2:vec3f,n0:vec3f,n1:vec3f,n2:vec3f,minArea2:f32)->CurvTriII{
+      fn curvTriII(p0:vec3f,p1:vec3f,p2:vec3f,n0:vec3f,n1:vec3f,n2:vec3f,minArea2:f32,smoothFlag:f32)->CurvTriII{
         let e0=p2-p1;let e1=p0-p2;let e2=p1-p0;
         let nRaw=cross(p1-p0,p2-p0);let a2=length(nRaw);
         let l0=dot(e0,e0);let l1=dot(e1,e1);let l2=dot(e2,e2);
@@ -31421,8 +31648,8 @@ window.frameEngine=(()=>{
         var an1=select(n1,-n1,dot(n1,nT)<0.);
         var an2=select(n2,-n2,dot(n2,nT)<0.);
         // Prevent bevel-dominated outlier corners (especially on skinny rim slivers) from injecting fake spikes across flat triangles.
-        let cLo=mix(.94,.86,qShape);
-        let cHi=mix(.985,.94,qShape);
+        let cLo=select(mix(.94,.86,qShape),mix(.88,.74,qShape),smoothFlag>0.);
+        let cHi=select(mix(.985,.94,qShape),mix(.95,.84,qShape),smoothFlag>0.);
         an0=normalize(mix(nT,an0,smoothstep(cLo,cHi,dot(an0,nT))));
         an1=normalize(mix(nT,an1,smoothstep(cLo,cHi,dot(an1,nT))));
         an2=normalize(mix(nT,an2,smoothstep(cLo,cHi,dot(an2,nT))));
@@ -31807,7 +32034,7 @@ window.frameEngine=(()=>{
           let base=c/3u*3u;
           let p0=getPos(getIdx(base));let p1=getPos(getIdx(base+1u));let p2=getPos(getIdx(base+2u));
           let n0=getNorm(base).xyz;let n1=getNorm(base+1u).xyz;let n2=getNorm(base+2u).xyz;
-          let ii=curvTriII(p0,p1,p2,n0,n1,n2,params.geom.z);
+          let ii=curvTriII(p0,p1,p2,n0,n1,n2,params.geom.z,params.geom.w);
           if(ii.valid==0u){return;}
           let flip=dot(ii.nT,nv)<0.;
           let nAlign=select(ii.nT,-ii.nT,flip);
@@ -32028,6 +32255,274 @@ window.frameEngine=(()=>{
         }
       `;
     }
+    const CURV_ICO_WGSL=`
+      struct CurvGridParams{bMin:vec4f,dims:vec4u,scales:vec4f,extra:vec4f}
+      fn curvIcoAxis(i:u32)->vec3f{
+        let a=0.52573111;let b=0.85065081;
+        if(i==0u){return vec3f( a, b, 0.);}
+        if(i==1u){return vec3f(-a, b, 0.);}
+        if(i==2u){return vec3f(0., a,  b);}
+        if(i==3u){return vec3f(0.,-a,  b);}
+        if(i==4u){return vec3f( b, 0., a);}
+        return vec3f( b, 0.,-a);
+      }
+      fn curvBestCone(n:vec3f)->u32{
+        var best=0u;var bestD=-1.;
+        for(var i=0u;i<6u;i++){
+          let d=abs(dot(n,curvIcoAxis(i)));
+          if(d>bestD){bestD=d;best=i;}
+        }
+        return best;
+      }
+    `;
+    function curvGridSplatWGSL(paged){
+      return `${CURV_SHARED_WGSL}${CURV_ICO_WGSL}
+        @group(0) @binding(0) var ${paged?'positions:texture_2d_array<u32>':'<storage,read> positions:array<f32>'};
+        ${paged?`
+          @group(0) @binding(1) var indices:texture_2d_array<u32>;
+          @group(0) @binding(2) var cornerData:texture_2d_array<u32>;
+          @group(0) @binding(3) var normIn:texture_2d_array<u32>;
+          @group(0) @binding(4) var<storage,read_write> gridBuf:array<atomic<i32>>;
+          @group(0) @binding(5) var<uniform> grid:CurvGridParams;
+        `:`
+          @group(0) @binding(1) var<storage,read> packedNormals:array<vec2u>;
+          @group(0) @binding(2) var<storage,read> normIn:array<vec4f>;
+          @group(0) @binding(3) var<storage,read_write> gridBuf:array<atomic<i32>>;
+          @group(0) @binding(4) var<uniform> grid:CurvGridParams;
+        `}
+        fn getPos(v:u32)->vec3f{${paged?'return pos(positions,v);':'let o=v*3u;return vec3f(positions[o],positions[o+1u],positions[o+2u]);'}}
+        @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
+          let idx=linear(id,groups);if(idx>=grid.dims.w){return;}
+          ${paged?`
+            if(scalar(cornerData,idx*2u)!=idx+1u){return;}
+            let pv=getPos(scalar(indices,idx));
+            let rec=bitcast<vec4f>(vector(normIn,idx));
+          `:`
+            let pv=getPos(packedNormals[idx].x);
+            let rec=normIn[idx];
+          `}
+          let nv=rec.xyz;let av=rec.w;
+          if(dot(nv,nv)<.5||!(av>0.)){return;}
+          let cell=grid.bMin.w;
+          let g=clamp(vec3i(floor((pv-grid.bMin.xyz)/cell)),vec3i(0),vec3i(grid.dims.xyz)-vec3i(1));
+          let c=curvBestCone(nv);
+          let ax=curvIcoAxis(c);
+          let nC=select(nv,-nv,dot(nv,ax)<0.);
+          let cCenter=grid.bMin.xyz+(vec3f(g)+vec3f(.5))*cell;
+          let pOff=clamp((pv-cCenter)/cell,vec3f(-.5),vec3f(.5));
+          let wInt=clamp(i32(round(av*grid.scales.x)),1,32768);
+          let wf=f32(wInt)*32.;
+          let base=(((u32(g.z)*grid.dims.y+u32(g.y))*grid.dims.x+u32(g.x))*6u+c)*8u;
+          atomicAdd(&gridBuf[base],wInt);
+          atomicAdd(&gridBuf[base+1u],i32(round(nC.x*wf)));
+          atomicAdd(&gridBuf[base+2u],i32(round(nC.y*wf)));
+          atomicAdd(&gridBuf[base+3u],i32(round(nC.z*wf)));
+          atomicAdd(&gridBuf[base+4u],i32(round(pOff.x*wf)));
+          atomicAdd(&gridBuf[base+5u],i32(round(pOff.y*wf)));
+          atomicAdd(&gridBuf[base+6u],i32(round(pOff.z*wf)));
+        }
+      `;
+    }
+    function curvGridGatherWGSL(paged){
+      return `${CURV_SHARED_WGSL}${CURV_ICO_WGSL}
+        @group(0) @binding(0) var ${paged?'positions:texture_2d_array<u32>':'<storage,read> positions:array<f32>'};
+        ${paged?`
+          @group(0) @binding(1) var indices:texture_2d_array<u32>;
+          @group(0) @binding(2) var cornerData:texture_2d_array<u32>;
+          @group(0) @binding(3) var normIn:texture_2d_array<u32>;
+          @group(0) @binding(4) var normOut:texture_storage_2d_array<r32uint,read_write>;
+          @group(0) @binding(5) var<storage,read> gridBuf:array<i32>;
+          @group(0) @binding(6) var<uniform> grid:CurvGridParams;
+        `:`
+          @group(0) @binding(1) var<storage,read> packedNormals:array<vec2u>;
+          @group(0) @binding(2) var<storage,read> normIn:array<vec4f>;
+          @group(0) @binding(3) var<storage,read_write> normOut:array<vec4f>;
+          @group(0) @binding(4) var<storage,read> gridBuf:array<i32>;
+          @group(0) @binding(5) var<uniform> grid:CurvGridParams;
+        `}
+        fn getPos(v:u32)->vec3f{${paged?'return pos(positions,v);':'let o=v*3u;return vec3f(positions[o],positions[o+1u],positions[o+2u]);'}}
+        @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
+          let idx=linear(id,groups);if(idx>=grid.dims.w){return;}
+          ${paged?`
+            if(scalar(cornerData,idx*2u)!=idx+1u){return;}
+            let pv=getPos(scalar(indices,idx));
+            let rec=bitcast<vec4f>(vector(normIn,idx));
+          `:`
+            let pv=getPos(packedNormals[idx].x);
+            let rec=normIn[idx];
+          `}
+          let nv=rec.xyz;let av=rec.w;
+          if(dot(nv,nv)<.5){${paged?'putRGBA(normOut,idx,bitcast<vec4u>(rec));':'normOut[idx]=rec;'}return;}
+          let cell=grid.bMin.w;
+          let g=clamp(vec3i(floor((pv-grid.bMin.xyz)/cell)),vec3i(0),vec3i(grid.dims.xyz)-vec3i(1));
+          let inv2s2=.5/max(grid.scales.y,1e-12);
+          let invArea=1./max(grid.scales.x,1e-24);
+          let sigmaN=grid.scales.z;let sigmaZ=grid.scales.w;let nGate=grid.extra.x;
+          var nAcc=nv*max(av,1e-24);
+          let gxMax=i32(grid.dims.x)-1;let gyMax=i32(grid.dims.y)-1;let gzMax=i32(grid.dims.z)-1;
+          for(var dz=-1;dz<=1;dz++){
+            let nz=g.z+dz;if(nz<0||nz>gzMax){continue;}
+            for(var dy=-1;dy<=1;dy++){
+              let ny=g.y+dy;if(ny<0||ny>gyMax){continue;}
+              for(var dx=-1;dx<=1;dx++){
+                let nx=g.x+dx;if(nx<0||nx>gxMax){continue;}
+                let cellBase=((u32(nz)*grid.dims.y+u32(ny))*grid.dims.x+u32(nx))*6u;
+                for(var c=0u;c<6u;c++){
+                  let base=(cellBase+c)*8u;
+                  let wInt=gridBuf[base];
+                  if(wInt<=0){continue;}
+                  let invW=1./(f32(wInt)*32.);
+                  let nRaw=vec3f(f32(gridBuf[base+1u]),f32(gridBuf[base+2u]),f32(gridBuf[base+3u]))*invW;
+                  let nLen=length(nRaw);
+                  if(nLen<1e-6){continue;}
+                  let nb0=nRaw/nLen;
+                  let nb=select(nb0,-nb0,dot(nb0,nv)<0.);
+                  let cDot=dot(nb,nv);
+                  if(cDot<nGate){continue;}
+                  let pOff=vec3f(f32(gridBuf[base+4u]),f32(gridBuf[base+5u]),f32(gridBuf[base+6u]))*invW;
+                  let pb=grid.bMin.xyz+(vec3f(f32(nx),f32(ny),f32(nz))+vec3f(.5)+pOff)*cell;
+                  let d=pb-pv;let d2=dot(d,d);
+                  let ws=exp(-d2*inv2s2);
+                  let wn=exp(-max(0.,1.-cDot)/sigmaN);
+                  var wz=1.;
+                  if(d2>1e-20){
+                    let nMid=nv+nb;let mLen=length(nMid);
+                    if(mLen>1e-6){let dm=dot(d,nMid/mLen);wz=exp(-(dm*dm)/(d2*sigmaZ));}
+                  }
+                  let wb=(f32(wInt)*invArea)*ws*wn*wz;
+                  nAcc+=nb*wb;
+                }
+              }
+            }
+          }
+          let outLen=length(nAcc);
+          let outVal=vec4f(select(nv,nAcc/outLen,outLen>1e-20),av);
+          ${paged?'putRGBA(normOut,idx,bitcast<vec4u>(outVal));':'normOut[idx]=outVal;'}
+        }
+      `;
+    }
+    function curvGridCurvWGSL(paged){
+      return `${CURV_SHARED_WGSL}${CURV_TRIII_WGSL}${CURV_ICO_WGSL}
+        @group(0) @binding(0) var ${paged?'positions:texture_2d_array<u32>':'<storage,read> positions:array<f32>'};
+        ${paged?`
+          @group(0) @binding(1) var indices:texture_2d_array<u32>;
+          @group(0) @binding(2) var cornerData:texture_2d_array<u32>;
+          @group(0) @binding(3) var normIn:texture_2d_array<u32>;
+          @group(0) @binding(4) var curvIn:texture_2d_array<u32>;
+          @group(0) @binding(5) var curvOut:texture_storage_2d_array<r32uint,read_write>;
+          @group(0) @binding(6) var<storage,read> gridBuf:array<i32>;
+          @group(0) @binding(7) var<uniform> grid:CurvGridParams;
+        `:`
+          @group(0) @binding(1) var<storage,read> packedNormals:array<vec2u>;
+          @group(0) @binding(2) var<storage,read> normIn:array<vec4f>;
+          @group(0) @binding(3) var<storage,read> curvIn:array<vec4f>;
+          @group(0) @binding(4) var<storage,read_write> curvOut:array<vec4f>;
+          @group(0) @binding(5) var<storage,read> gridBuf:array<i32>;
+          @group(0) @binding(6) var<uniform> grid:CurvGridParams;
+        `}
+        fn getPos(v:u32)->vec3f{${paged?'return pos(positions,v);':'let o=v*3u;return vec3f(positions[o],positions[o+1u],positions[o+2u]);'}}
+        @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
+          let idx=linear(id,groups);if(idx>=grid.dims.w){return;}
+          ${paged?`
+            if(scalar(cornerData,idx*2u)!=idx+1u){return;}
+            let pv=getPos(scalar(indices,idx));
+            let nRec=bitcast<vec4f>(vector(normIn,idx));
+            let localC=bitcast<vec4f>(vector(curvIn,idx));
+          `:`
+            let pv=getPos(packedNormals[idx].x);
+            let nRec=normIn[idx];
+            let localC=curvIn[idx];
+          `}
+          let nv=nRec.xyz;
+          if(dot(nv,nv)<.5){${paged?'putRGBA(curvOut,idx,bitcast<vec4u>(localC));':'curvOut[idx]=localC;'}return;}
+          let packedN=curvEncodeOct(nv);
+          let uv=curvTangentU(nv);let vv=cross(nv,uv);
+          let cell=grid.bMin.w;let minD2=(cell*.35)*(cell*.35);let baseD2=(cell*.5)*(cell*.5);
+          let g=clamp(vec3i(floor((pv-grid.bMin.xyz)/cell)),vec3i(0),vec3i(grid.dims.xyz)-vec3i(1));
+          let myCone=curvBestCone(nv);
+          let inv2s2=.5/max(grid.scales.y,1e-12);
+          let invArea=1./max(grid.scales.x,1e-24);
+          let sigmaN=grid.scales.z;let sigmaZ=grid.scales.w;let nGate=grid.extra.x;
+          let gxMax=i32(grid.dims.x)-1;let gyMax=i32(grid.dims.y)-1;let gzMax=i32(grid.dims.z)-1;
+          let rad=select(1,2,grid.extra.w>.5);
+          var m00=0.;var m01=0.;var m22=0.;
+          var r0=0.;var r1=0.;var r2=0.;
+          var wSum=0.;
+          for(var dz=-rad;dz<=rad;dz++){
+            let nz=g.z+dz;if(nz<0||nz>gzMax){continue;}
+            for(var dy=-rad;dy<=rad;dy++){
+              let ny=g.y+dy;if(ny<0||ny>gyMax){continue;}
+              for(var dx=-rad;dx<=rad;dx++){
+                let nx=g.x+dx;if(nx<0||nx>gxMax){continue;}
+                let cellBase=((u32(nz)*grid.dims.y+u32(ny))*grid.dims.x+u32(nx))*6u;
+                for(var c=0u;c<6u;c++){
+                  if(dx==0&&dy==0&&dz==0&&c==myCone){continue;}
+                  let base=(cellBase+c)*8u;
+                  let wInt=gridBuf[base];
+                  if(wInt<=0){continue;}
+                  let invW=1./(f32(wInt)*32.);
+                  let nRaw=vec3f(f32(gridBuf[base+1u]),f32(gridBuf[base+2u]),f32(gridBuf[base+3u]))*invW;
+                  let nLen=length(nRaw);
+                  if(nLen<1e-6){continue;}
+                  let nb0=nRaw/nLen;
+                  let nb=select(nb0,-nb0,dot(nb0,nv)<0.);
+                  let cDot=dot(nb,nv);
+                  if(cDot<nGate){continue;}
+                  let pOff=vec3f(f32(gridBuf[base+4u]),f32(gridBuf[base+5u]),f32(gridBuf[base+6u]))*invW;
+                  let pb=grid.bMin.xyz+(vec3f(f32(nx),f32(ny),f32(nz))+vec3f(.5)+pOff)*cell;
+                  let d=pb-pv;let d2=dot(d,d);
+                  if(!(d2>minD2)){continue;}
+                  let ws=exp(-d2*inv2s2)*(d2/(d2+baseD2));
+                  let wn=exp(-max(0.,1.-cDot)/sigmaN);
+                  var wz=1.;
+                  let nMid=nv+nb;let mLen=length(nMid);
+                  if(mLen>1e-6){let dm=dot(d,nMid/mLen);wz=exp(-(dm*dm)/(d2*sigmaZ));}
+                  let w=(f32(wInt)*invArea)*ws*wn*wz;
+                  if(!(w>1e-24)){continue;}
+                  let invL=1./sqrt(d2);
+                  let a=dot(d,uv)*invL;let b=dot(d,vv)*invL;
+                  let dn=nb-nv;
+                  let cf=dot(dn,uv)*invL;let df=dot(dn,vv)*invL;
+                  m00+=w*a*a;m01+=w*a*b;m22+=w*b*b;
+                  r0+=w*a*cf;r1+=w*(b*cf+a*df);r2+=w*b*df;
+                  wSum+=w;
+                }
+              }
+            }
+          }
+          var outVal=vec4f(localC.x,localC.y,localC.z,bitcast<f32>(packedN));
+          let kCap=grid.extra.z;
+          let blend=grid.extra.y;
+          var hasGrid=false;var gx0=0.;var gx1=0.;var gx2=0.;
+          if(wSum>1e-12&&(m00+m22)>1e-12){
+            let reg=.04*wSum;
+            let a0=m00+reg;let b0=m22+reg;
+            let D=a0*b0-m01*m01;let m11=a0+b0;
+            if(D>1e-24&&m11>1e-24){
+              gx1=clamp((a0*b0*r1-m01*(b0*r0+a0*r2))/(m11*D),-kCap,kCap);
+              gx0=clamp((r0-m01*gx1)/a0,-kCap,kCap);
+              gx2=clamp((r2-m01*gx1)/b0,-kCap,kCap);
+              hasGrid=true;
+            }
+          }
+          if(hasGrid){
+            if(blend>=.999){
+              let k=curvEigen2(gx0,gx1,gx2);
+              outVal=vec4f(k.x,k.y,k.z,bitcast<f32>(packedN));
+            }else{
+              let H=.5*(localC.x+localC.y);let r=.5*(localC.x-localC.y);
+              let c2=cos(2.*localC.z);let s2=sin(2.*localC.z);
+              let lx0=H+r*c2;let lx1=r*s2;let lx2=H-r*c2;
+              let k=curvEigen2(mix(lx0,gx0,blend),mix(lx1,gx1,blend),mix(lx2,gx2,blend));
+              outVal=vec4f(k.x,k.y,k.z,bitcast<f32>(packedN));
+            }
+          }else if(blend>=.999){
+            outVal=vec4f(0.,0.,0.,bitcast<f32>(packedN));
+          }
+          ${paged?'putRGBA(curvOut,idx,bitcast<vec4u>(outVal));':'curvOut[idx]=outVal;'}
+        }
+      `;
+    }
     const CURV_PACK_PART_WGSL=`
       @group(0) @binding(0) var cornerData:texture_2d_array<u32>;
       @group(0) @binding(1) var curvIn:texture_2d_array<u32>;
@@ -32091,16 +32586,19 @@ window.frameEngine=(()=>{
       if(gpu.curvCompute[key])return gpu.curvCompute[key];
       const pending=(async()=>{
         const mk=(name,code,entry='main',rw=false)=>computePipeline(gpu,name,code,entry,rw);
-        const [angles,normal,smoothNorm,vertexCurv,smoothCurv,hist,packPart]=await Promise.all([
+        const [angles,normal,smoothNorm,gridSplat,gridGather,gridCurv,vertexCurv,smoothCurv,hist,packPart]=await Promise.all([
           mk('curv angles '+key,curvAngleWGSL(paged),'main',false),
           mk('curv normal '+key,curvNormalWGSL(paged),'main',paged),
           mk('curv smoothNorm '+key,curvSmoothNormalWGSL(paged),'main',paged),
+          mk('curv gridSplat '+key,curvGridSplatWGSL(paged),'main',false),
+          mk('curv gridGather '+key,curvGridGatherWGSL(paged),'main',paged),
+          mk('curv gridCurv '+key,curvGridCurvWGSL(paged),'main',paged),
           mk('curv vertex '+key,curvVertexWGSL(paged),'main',paged),
           mk('curv smooth '+key,curvSmoothWGSL(paged),'main',paged),
           mk('curv hist',CURV_HIST_WGSL,'main',false),
           paged?mk('curv pack part',CURV_PACK_PART_WGSL,'main',false):Promise.resolve(null)
         ]);
-        return {angles,normal,smoothNorm,vertexCurv,smoothCurv,hist,packPart};
+        return {angles,normal,smoothNorm,gridSplat,gridGather,gridCurv,vertexCurv,smoothCurv,hist,packPart};
       })();
       gpu.curvCompute[key]=pending;
       try{return await pending;}catch(e){if(gpu.curvCompute[key]===pending)delete gpu.curvCompute[key];throw e;}
@@ -32112,15 +32610,61 @@ window.frameEngine=(()=>{
       return [source.positions,source.indices,source.normals,source.parts?.length||0,source.version||0,source.creaseAngle??44,source.creasePolicy??0,source.patchHardEdgeBuffer||null];
     }
     function curvSameStamp(a,b){return a&&b&&a.length===b.length&&a.every((v,i)=>v===b[i]);}
+    function curvSyncPatchNotice(){
+      const anyRunning=!!scene?.meshes?.some(m=>m.curvSource?.patch?.running);
+      frameSetComputingNotice('curv-patch',anyRunning);
+    }
+    function curvDisposePatchEntry(entry){
+      if(!entry)return;
+      entry.disposed=true;entry.running=false;
+      try{entry.job?.terminate();}catch{}
+      entry.job=null;
+      try{entry._resolveFirst?.(null);}catch{}
+      clearSplineOverlayPreview(entry.ownerHash);
+      framePaintCurvPatchStop(entry.ownerHash,false);
+      curvSyncPatchNotice();
+      if(entry.mesh){const m=entry.mesh;entry.mesh=null;disposeMesh(m);}
+      if(entry.retiredMeshes?.length){for(const m of entry.retiredMeshes)disposeMesh(m);entry.retiredMeshes.length=0;}
+    }
+    function curvDefaultDeviation(hash,factor=0.002){
+      if(!hash||!scene)return 0;
+      const mesh=scene.meshes.find(m=>m.hashId===hash&&!m.replicaMatrix)||scene.meshes.find(m=>m.hashId===hash);
+      if(!mesh)return 0;
+      const source=curvSourceOf(mesh),world=mesh.frameWorld||source.frameWorld||FM.I();
+      const wBox=transformedBox(localMeshBox(source),world);
+      const diag=Math.max(1e-6,Math.hypot(wBox.max[0]-wBox.min[0],wBox.max[1]-wBox.min[1],wBox.max[2]-wBox.min[2]));
+      return Math.max(0.05,+(diag*factor).toPrecision(2));
+    }
+    function curvPatchEntryOf(ownerHash){
+      if(!ownerHash||!scene)return null;
+      const mesh=scene.meshes.find(m=>m.hashId===ownerHash&&!m.replicaMatrix)||scene.meshes.find(m=>m.hashId===ownerHash);
+      const source=mesh&&curvSourceOf(mesh);
+      return source?.curvSource?.patch||null;
+    }
+    function curvPatchRunning(ownerHash){return !!curvPatchEntryOf(ownerHash)?.running;}
+    function stopCurvPatch(ownerHash){
+      const entry=curvPatchEntryOf(ownerHash);
+      if(!entry||entry.disposed)return false;
+      if(!entry.running)return false;
+      entry.stopped=true;entry.running=false;
+      if(entry.job){
+        if(entry.cageData){try{entry.job.terminate();}catch{}entry.job=null;}
+        else{try{entry.job.stop();}catch{}}
+      }
+      framePaintCurvPatchStop(entry.ownerHash,false);
+      curvSyncPatchNotice();
+      return true;
+    }
     function curvEnsureSourceCache(source){
       const stamp=curvSourceStamp(source);
       if(source.curvSource&&curvSameStamp(source.curvSource.stamp,stamp))return source.curvSource;
       disposeCurvSource(source);
-      return source.curvSource={stamp,angles:new Map(),surfaces:new Map(),retopo:new Map(),pending:new Map()};
+      return source.curvSource={stamp,angles:new Map(),surfaces:new Map(),retopo:new Map(),patch:null,pending:new Map()};
     }
     function disposeCurvSource(mesh){
       const cs=mesh?.curvSource;if(!cs)return;
       if(scene?.meshes)for(const m of scene.meshes)if(m.curvState&&(m.curvState.source===mesh||m.curvState.drawMesh===mesh))disposeCurvMesh(m);
+      if(cs.patch){curvDisposePatchEntry(cs.patch);cs.patch=null;}
       for(const row of cs.angles.values()){row.disposed=true;for(const b of row.parts)releaseGPU(b);}
       for(const row of cs.surfaces.values()){row.disposed=true;for(const b of row.parts)releaseGPU(b);}
       if(cs.retopo){for(const entry of cs.retopo.values())if(entry?.mesh)disposeMesh(entry.mesh);cs.retopo.clear();}
@@ -32200,27 +32744,68 @@ window.frameEngine=(()=>{
         const tmpTex=(label,count,fmt='r32uint')=>{const t=makePagedTexture(gpu,label,Math.max(1,count),fmt);temps.push(t);return t;};
         try{
           const bMin=source.localBoundsMin||source.boundsMin||[0,0,0],bMax=source.localBoundsMax||source.boundsMax||[1,1,1];
-          const diag=Math.max(1e-6,Math.hypot(bMax[0]-bMin[0],bMax[1]-bMin[1],bMax[2]-bMin[2]));
+          const ex=Math.max(1e-6,bMax[0]-bMin[0]),ey=Math.max(1e-6,bMax[1]-bMin[1]),ez=Math.max(1e-6,bMax[2]-bMin[2]);
+          const diag=Math.max(1e-6,Math.hypot(ex,ey,ez));
           const minArea2=Math.max(1e-24,1e-11*diag*diag);
           const paramsBuf=tmpBuf('curv surface params',32,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
           const creaseCos=(source.creasePolicy??0)===2?-2.0:Math.cos((source.creaseAngle??44)*Math.PI/180);
           const pArr=new Uint32Array(8);
           pArr.set([V,T,C,0],0);
-          new Float32Array(pArr.buffer,16,4).set([diag,creaseCos,minArea2,0]);
+          new Float32Array(pArr.buffer,16,4).set([diag,creaseCos,minArea2,smoothMm>0?1:0]);
           d.queue.writeBuffer(paramsBuf,0,pArr);
+          const hEst=Math.max(1e-6,diag/Math.sqrt(Math.max(1,T)));
+          const maxCells=65536;
+          const minCell=Math.max(Math.cbrt(Math.max(1e-18,ex*ey*ez)/maxCells),Math.max(ex,ey,ez)/96,1e-5);
+          const useGrid=smoothMm>0&&T>0&&smoothMm>=Math.max(minCell*0.55,hEst*1.5);
           let nSteps=0,tSteps=0,nSigma2=0,tSigma2=0,maxDist2=0;
-          if(smoothMm>0&&T>0){
-            const hEst=Math.max(1e-6,diag/Math.sqrt(Math.max(1,T)));
-            nSteps=Math.max(1,Math.min(12,Math.ceil(1.5*(smoothMm/Math.max(hEst,diag*0.004)))));
-            tSteps=Math.max(1,Math.min(6,Math.ceil(nSteps*0.5)));
-            nSigma2=(smoothMm*smoothMm)/nSteps;
-            tSigma2=(0.5*smoothMm*smoothMm)/tSteps;
-            maxDist2=(2.5*smoothMm)*(2.5*smoothMm);
-          }
+          let gridPasses=0,gridCell=minCell,gx=1,gy=1,gz=1,gridBuf=null,gridU=null,gridCurvU=null;
           const kClampMax=1e4/diag;
+          if(smoothMm>0&&T>0){
+            if(useGrid){
+              nSteps=2;tSteps=2;
+              const localS=Math.min(smoothMm,hEst*3);
+              nSigma2=(localS*localS)/nSteps;
+              tSigma2=(localS*localS)/tSteps;
+              maxDist2=(2.5*localS)*(2.5*localS);
+              gridCell=Math.min(Math.max(smoothMm*0.65,minCell),Math.max(diag/7,minCell));
+              gridPasses=Math.max(2,Math.min(5,Math.ceil(smoothMm/Math.max(gridCell,1e-6))));
+              gx=Math.max(1,Math.min(96,Math.ceil(ex/gridCell)));
+              gy=Math.max(1,Math.min(96,Math.ceil(ey/gridCell)));
+              gz=Math.max(1,Math.min(96,Math.ceil(ez/gridCell)));
+              while(gx*gy*gz>maxCells){gridCell*=1.15;gx=Math.max(1,Math.ceil(ex/gridCell));gy=Math.max(1,Math.ceil(ey/gridCell));gz=Math.max(1,Math.ceil(ez/gridCell));}
+              const totalBuckets=gx*gy*gz*6;
+              gridBuf=tmpBuf('curv bilateral grid',totalBuckets*32);
+              const areaScale=1e6/Math.max(diag*diag,1e-12);
+              const nGate=Math.max(creaseCos,0.68);
+              const gridSigmaN=Math.min(0.28,0.06+0.20*Math.min(1,smoothMm/(diag*0.35)));
+              const gridSigmaZ=Math.min(0.14,0.035+0.09*Math.min(1,smoothMm/(diag*0.40)));
+              const passSigma2=(smoothMm*smoothMm)/gridPasses;
+              const gridBlend=Math.max(0,Math.min(1,(smoothMm/Math.max(minCell,1e-6)-0.55)/0.65));
+              const curvRad=smoothMm>gridCell*1.35?1:0;
+              gridU=tmpBuf('curv grid gather params',64,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+              gridCurvU=tmpBuf('curv grid curv params',64,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+              const gCount=paged?C:Math.max(1,source.normalCount||1);
+              const writeGridU=(buf,s2,radFlag=0)=>{
+                const gf=new Float32Array(16),gu=new Uint32Array(gf.buffer);
+                gf.set([bMin[0],bMin[1],bMin[2],gridCell],0);
+                gu.set([gx,gy,gz,gCount],4);
+                gf.set([areaScale,s2,gridSigmaN,gridSigmaZ],8);
+                gf.set([nGate,gridBlend,kClampMax,radFlag],12);
+                d.queue.writeBuffer(buf,0,gf);
+              };
+              writeGridU(gridU,passSigma2,0);
+              writeGridU(gridCurvU,smoothMm*smoothMm,curvRad);
+            }else{
+              nSteps=Math.max(1,Math.min(20,Math.ceil(1.5*(smoothMm/hEst))));
+              tSteps=Math.max(1,Math.min(8,Math.ceil(nSteps*0.5)));
+              nSigma2=(smoothMm*smoothMm)/nSteps;
+              tSigma2=(0.5*smoothMm*smoothMm)/tSteps;
+              maxDist2=(2.5*smoothMm)*(2.5*smoothMm);
+            }
+          }
           const normSmoothU=nSteps?tmpBuf('curv norm smooth params',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST):null;
           const curvSmoothU=tSteps?tmpBuf('curv tensor smooth params',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST):null;
-          if(normSmoothU)d.queue.writeBuffer(normSmoothU,0,new Float32Array([nSigma2,maxDist2,0.05,0.06]));
+          if(normSmoothU)d.queue.writeBuffer(normSmoothU,0,new Float32Array([nSigma2,maxDist2,0.06,0.06]));
           if(curvSmoothU)d.queue.writeBuffer(curvSmoothU,0,new Float32Array([tSigma2,maxDist2,kClampMax,0]));
           if(!paged){
             const N=Math.max(1,source.normalCount||1);
@@ -32228,6 +32813,7 @@ window.frameEngine=(()=>{
             const surfA=makeGPUBuffer(d,{label:'curv surface tensor',size:bufSize,usage:storage});
             outParts.push(surfA);bytes+=bufSize;
             const surfB=tmpBuf('curv surface pingpong',bufSize);
+            const normKeep=useGrid?tmpBuf('curv grid smooth norm',bufSize):null;
             const enc=d.createCommandEncoder();
             if(C){
               let curSrc=surfB,curDst=surfA;
@@ -32236,8 +32822,26 @@ window.frameEngine=(()=>{
                 dispatchOn(gpu,enc,pipes.smoothNorm,pagedGroup(gpu,pipes.smoothNorm,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:curDst,8:paramsBuf,9:normSmoothU}),C);
                 const t=curSrc;curSrc=curDst;curDst=t;
               }
+              if(useGrid){
+                for(let gp=0;gp<gridPasses;gp++){
+                  enc.clearBuffer(gridBuf,0,gridBuf.size);
+                  dispatchOn(gpu,enc,pipes.gridSplat,pagedGroup(gpu,pipes.gridSplat,{0:source.positions,1:source.normals,2:curSrc,3:gridBuf,4:gridU}),N);
+                  dispatchOn(gpu,enc,pipes.gridGather,pagedGroup(gpu,pipes.gridGather,{0:source.positions,1:source.normals,2:curSrc,3:curDst,4:gridBuf,5:gridU}),N);
+                  const t=curSrc;curSrc=curDst;curDst=t;
+                }
+                // Light local normal polish + keep smoothed normals for multi-scale Weingarten grid fit.
+                dispatchOn(gpu,enc,pipes.smoothNorm,pagedGroup(gpu,pipes.smoothNorm,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:curDst,8:paramsBuf,9:normSmoothU}),C);
+                {const t=curSrc;curSrc=curDst;curDst=t;}
+                enc.copyBufferToBuffer(curSrc,0,normKeep,0,bufSize);
+                enc.clearBuffer(gridBuf,0,gridBuf.size);
+                dispatchOn(gpu,enc,pipes.gridSplat,pagedGroup(gpu,pipes.gridSplat,{0:source.positions,1:source.normals,2:normKeep,3:gridBuf,4:gridCurvU}),N);
+              }
               dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:curDst,8:paramsBuf}),C);
               {const t=curSrc;curSrc=curDst;curDst=t;}
+              if(useGrid){
+                dispatchOn(gpu,enc,pipes.gridCurv,pagedGroup(gpu,pipes.gridCurv,{0:source.positions,1:source.normals,2:normKeep,3:curSrc,4:curDst,5:gridBuf,6:gridCurvU}),N);
+                {const t=curSrc;curSrc=curDst;curDst=t;}
+              }
               for(let s=0;s<tSteps;s++){
                 dispatchOn(gpu,enc,pipes.smoothCurv,pagedGroup(gpu,pipes.smoothCurv,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:curDst,8:paramsBuf,9:curvSmoothU}),C);
                 const t=curSrc;curSrc=curDst;curDst=t;
@@ -32249,6 +32853,7 @@ window.frameEngine=(()=>{
             const cornerData=tmpTex('curv corner data',C,'rg32uint');
             let texSrc=tmpTex('curv paged tensor A',C,'rgba32uint');
             let texDst=tmpTex('curv paged tensor B',C,'rgba32uint');
+            const texNormKeep=useGrid?tmpTex('curv paged smooth norm',C,'rgba32uint'):null;
             const enc=d.createCommandEncoder();
             if(C){
               dispatchOn(gpu,enc,pipes.normal,pagedGroup(gpu,pipes.normal,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:paramsBuf}),C);
@@ -32256,8 +32861,23 @@ window.frameEngine=(()=>{
                 dispatchOn(gpu,enc,pipes.smoothNorm,pagedGroup(gpu,pipes.smoothNorm,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texDst,8:paramsBuf,9:normSmoothU}),C);
                 const t=texSrc;texSrc=texDst;texDst=t;
               }
-              dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texDst,8:paramsBuf}),C);
-              {const t=texSrc;texSrc=texDst;texDst=t;}
+              if(useGrid){
+                for(let gp=0;gp<gridPasses;gp++){
+                  enc.clearBuffer(gridBuf,0,gridBuf.size);
+                  dispatchOn(gpu,enc,pipes.gridSplat,pagedGroup(gpu,pipes.gridSplat,{0:source.positions,1:source.indices,2:cornerData,3:texSrc,4:gridBuf,5:gridU}),C);
+                  dispatchOn(gpu,enc,pipes.gridGather,pagedGroup(gpu,pipes.gridGather,{0:source.positions,1:source.indices,2:cornerData,3:texSrc,4:texDst,5:gridBuf,6:gridU}),C);
+                  const t=texSrc;texSrc=texDst;texDst=t;
+                }
+                dispatchOn(gpu,enc,pipes.smoothNorm,pagedGroup(gpu,pipes.smoothNorm,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texNormKeep,8:paramsBuf,9:normSmoothU}),C);
+                enc.clearBuffer(gridBuf,0,gridBuf.size);
+                dispatchOn(gpu,enc,pipes.gridSplat,pagedGroup(gpu,pipes.gridSplat,{0:source.positions,1:source.indices,2:cornerData,3:texNormKeep,4:gridBuf,5:gridCurvU}),C);
+                dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texNormKeep,7:texSrc,8:paramsBuf}),C);
+                dispatchOn(gpu,enc,pipes.gridCurv,pagedGroup(gpu,pipes.gridCurv,{0:source.positions,1:source.indices,2:cornerData,3:texNormKeep,4:texSrc,5:texDst,6:gridBuf,7:gridCurvU}),C);
+                {const t=texSrc;texSrc=texDst;texDst=t;}
+              }else{
+                dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texDst,8:paramsBuf}),C);
+                {const t=texSrc;texSrc=texDst;texDst=t;}
+              }
               for(let s=0;s<tSteps;s++){
                 dispatchOn(gpu,enc,pipes.smoothCurv,pagedGroup(gpu,pipes.smoothCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texDst,8:paramsBuf,9:curvSmoothU}),C);
                 const t=texSrc;texSrc=texDst;texDst=t;
@@ -32345,7 +32965,10 @@ window.frameEngine=(()=>{
           m=vec2f(max(abs(rec.x),abs(rec.y)),sqrt(abs(rec.x*rec.y)));
         }
         if(dot(faceN,faceN)>.5){
-          m*=smoothstep(.88,.96,abs(dot(faceN,ln)));
+          let smoothed=((curvPartInfo.w>>slot)&1u)!=0u;
+          let gLo=select(.88,.68,smoothed);
+          let gHi=select(.96,.82,smoothed);
+          m*=smoothstep(gLo,gHi,abs(dot(faceN,ln)));
         }
         return m;
       }
@@ -32603,23 +33226,22 @@ window.frameEngine=(()=>{
     }
     function curvBatchEligible(first,list){
       const st=curvReadyState(first);
-      if(!st||!st.hasBase||st.hasMasked)return false;
-      if(st.hasAngle){
-        const k0=curvMetricInfo(first.frameWorld).key;
-        for(const m of list){if(!curvReadyState(m)||m.curvState.configKey!==st.configKey||curvMetricInfo(m.frameWorld).key!==k0)return false;}
-      }else{
-        for(const m of list){if(!curvReadyState(m)||m.curvState.configKey!==st.configKey)return false;}
-      }
+      if(!st||!st.hasBase||st.hasMasked||st.drawMesh)return false;
+      for(const m of list){if(!curvReadyState(m)||m.curvState.configKey!==st.configKey)return false;}
       return true;
     }
     function curvInvMaxForTag(tag,stat){
-      const p=tag.params;
-      if(p.mode==='Angle'){
-        const maxA=p['max angle']||0,ceil=maxA>0?(maxA*Math.PI/180):(stat?.ceiling||0);
-        return ceil>1e-7?1/ceil:0;
-      }
-      const minR=p['min radius']||0,ceil=minR>0?(1/minR):(stat?.ceiling||0);
+      const ceil=stat?.ceiling||0;
       return ceil>1e-9?1/ceil:0;
+    }
+    function curvConfigKeyFor(source,tags){
+      const convTag=tags.findLast(t=>t.params.convert&&t.params.convert!=='Off');
+      const patchRev=convTag?.params.convert==='Spline Patch'?(source.curvSource?.patch?.rev||0):0;
+      return [
+        curvSourceStamp(source).map((v,i)=>i<3?(v?.label||''):v).join(','),
+        patchRev,
+        tags.map(t=>[t.ownerHash,t.uid,t.mask||'',t.params.mode,t.params.smooth,t.params.convert,t.params.angle,t.params.deviation,t.params['max deviation']].join('/')).join('|')
+      ].join('#');
     }
     function curvEnsureHistBuffers(gpu){
       if(gpu.curvHist)return gpu.curvHist;
@@ -32635,10 +33257,45 @@ window.frameEngine=(()=>{
       };
       return gpu.curvHist;
     }
-    async function curvEnsureSourceRetopo(gpu,source,mesh,tags){
+    function curvSweepSourceConversions(source){
+      const cs=source?.curvSource;if(!cs||!scene?.meshes)return;
+      if(cs.retopo?.size){
+        const live=new Set();
+        for(const m of scene.meshes)if(m.curvState?.retopoEntry)live.add(m.curvState.retopoEntry);
+        for(const [k,e] of [...cs.retopo]){
+          if(!live.has(e)){cs.retopo.delete(k);if(e?.mesh)disposeMesh(e.mesh);}
+        }
+      }
+      if(cs.patch?.retiredMeshes?.length){
+        const liveMeshes=new Set();
+        for(const m of scene.meshes)if(m.curvState?.drawMesh)liveMeshes.add(m.curvState.drawMesh);
+        const keep=[];
+        for(const rm of cs.patch.retiredMeshes){if(liveMeshes.has(rm))keep.push(rm);else disposeMesh(rm);}
+        cs.patch.retiredMeshes=keep;
+      }
+    }
+    async function curvReadSelectedFaces(gpu,source,tags){
+      if(tags.some(t=>!t.mask))return null;
+      const seen=new Uint8Array(source.triangleCount),list=[];
+      for(const t of tags){
+        if(!t.set)continue;
+        const bits=new Uint32Array((await nativeReadGPU(gpu,t.set.resource,t.set.count)).buffer);
+        for(let f=0;f<source.triangleCount;f++)if(!seen[f]&&((bits[f>>5]>>>(f&31))&1)){seen[f]=1;list.push(f);}
+      }
+      return list.length&&list.length<source.triangleCount?Uint32Array.from(list):null;
+    }
+    async function curvEnsureSourceRetopo(gpu,source,mesh,tags,metric,rTag){
       const cache=curvEnsureSourceCache(source);
       const hasBase=tags.some(t=>!t.mask);
-      const key=hasBase?'all':'m:'+tags.filter(t=>t.mask).map(t=>t.mask).join(',');
+      const world=source.frameWorld||mesh.frameWorld||FM.I();
+      const worldInv=source.frameInverse||mesh.frameInverse||FM.inv(world);
+      const wBox=transformedBox(localMeshBox(source),world);
+      const diag=Math.max(1e-6,Math.hypot(wBox.max[0]-wBox.min[0],wBox.max[1]-wBox.min[1],wBox.max[2]-wBox.min[2]));
+      const angle=Math.max(1,Math.min(60,Number(rTag?.params?.angle)||10));
+      const deviation=rTag?.params?.deviation>0?rTag.params.deviation:Math.max(0.05,+(diag*0.002).toPrecision(2));
+      const smooth=Math.max(0,Number(rTag?.params?.smooth)||0);
+      const maskKey=hasBase?'all':'m:'+tags.filter(t=>t.mask).map(t=>t.mask).join(',');
+      const key=[maskKey,Math.round(angle*10),Math.round(deviation*1000),Math.round(smooth*100)].join(':');
       if(cache.retopo.has(key))return cache.retopo.get(key);
       const pKey='r:'+key;
       if(cache.pending.has(pKey))return cache.pending.get(pKey);
@@ -32647,21 +33304,12 @@ window.frameEngine=(()=>{
         try{
           const raw=await readGeometry(source);
           if(source.curvSource!==cache||renderer!==gpu)return null;
-          let selectedFaces=null;
-          if(!hasBase){
-            const seen=new Uint8Array(source.triangleCount),list=[];
-            for(const t of tags){
-              if(!t.set)continue;
-              const bits=new Uint32Array((await nativeReadGPU(gpu,t.set.resource,t.set.count)).buffer);
-              for(let f=0;f<source.triangleCount;f++)if(!seen[f]&&((bits[f>>5]>>>(f&31))&1)){seen[f]=1;list.push(f);}
-            }
-            if(list.length&&list.length<source.triangleCount)selectedFaces=Uint32Array.from(list);
-          }
-          const world=source.frameWorld||mesh.frameWorld||FM.I();
-          const worldInv=source.frameInverse||mesh.frameInverse||FM.inv(world);
-          const wBox=transformedBox(localMeshBox(source),world);
-          const diag=Math.max(1e-6,Math.hypot(wBox.max[0]-wBox.min[0],wBox.max[1]-wBox.min[1],wBox.max[2]-wBox.min[2]));
-          const res=await FrameGeometry.computeCurvatureRetopo(raw,{world,worldInv,selectedFaces,creaseAngle:source.creaseAngle??44,diag});
+          const selectedFaces=await curvReadSelectedFaces(gpu,source,tags);
+          if(source.curvSource!==cache||renderer!==gpu)return null;
+          const uv=importedUV(source)?await readMeshUV(source.hashId).catch(()=>null):null;
+          const prediction=source.triangleCount<=150000?await readMeshSurfacePrediction(gpu,source,smooth/Math.max(1e-6,metric?.scale||1)).catch(()=>null):null;
+          if(source.curvSource!==cache||renderer!==gpu)return null;
+          const res=await FrameGeometry.computeCurvatureRetopo(raw,{world,worldInv,selectedFaces,creaseAngle:source.creaseAngle??44,diag,angle,deviation,prediction,uv});
           if(source.curvSource!==cache||renderer!==gpu||!res?.vertices?.length||!res?.indices?.length)return null;
           const rMesh=await uploadAndCompute(gpu,{
             vertices:res.vertices,indices:res.indices,
@@ -32671,7 +33319,7 @@ window.frameEngine=(()=>{
           if(source.curvSource!==cache||renderer!==gpu){disposeMesh(rMesh);return null;}
           rMesh.localBoundsMin=rMesh.boundsMin.slice();rMesh.localBoundsMax=rMesh.boundsMax.slice();
           rMesh.frameVisible=source.frameVisible;
-          const entry={mesh:rMesh,sourceFaces:res.sourceFaces};
+          const entry={key,mesh:rMesh,vertices:res.vertices,indices:res.indices,sourceFaces:res.sourceFaces,uv:res.uv||null,report:res.report||null};
           cache.retopo.set(key,entry);
           return entry;
         }finally{
@@ -32681,6 +33329,133 @@ window.frameEngine=(()=>{
       })();
       cache.pending.set(pKey,task);
       return task;
+    }
+    function curvEnsureSourcePatch(gpu,source,mesh,tags,metric,pTag){
+      const cache=curvEnsureSourceCache(source);
+      const hasBase=tags.some(t=>!t.mask);
+      const world=source.frameWorld||mesh.frameWorld||FM.I();
+      const worldInv=source.frameInverse||mesh.frameInverse||FM.inv(world);
+      const wBox=transformedBox(localMeshBox(source),world);
+      const diag=Math.max(1e-6,Math.hypot(wBox.max[0]-wBox.min[0],wBox.max[1]-wBox.min[1],wBox.max[2]-wBox.min[2]));
+      const maxDev=pTag?.params?.['max deviation']>0?pTag.params['max deviation']:Math.max(0.05,+(diag*0.003).toPrecision(2));
+      const smooth=Math.max(0,Number(pTag?.params?.smooth)||0);
+      const maskKey=hasBase?'all':'m:'+tags.filter(t=>t.mask).map(t=>t.mask).join(',');
+      const key=[maskKey,Math.round(maxDev*1000),Math.round(smooth*100)].join(':');
+      if(cache.patch&&!cache.patch.disposed&&cache.patch.key===key)return cache.patch;
+      if(cache.patch){curvDisposePatchEntry(cache.patch);cache.patch=null;}
+      const ownerHash=mesh.hashId;
+      let resolveFirst=null;
+      const firstReady=new Promise(r=>{resolveFirst=r;});
+      const entry={
+        key,ownerHash,running:true,stopped:false,disposed:false,
+        cageData:null,mesh:null,sourceFaces:null,retiredMeshes:[],
+        subset:false,unselectedRaw:null,selectedFirstFace:0,
+        report:null,job:null,buildChain:Promise.resolve(),rev:0,lastBuildMs:0,
+        firstReady,_resolveFirst:resolveFirst
+      };
+      cache.patch=entry;
+      curvSyncPatchNotice();
+      framePaintCurvPatchStop(ownerHash,true);
+      const installPatchMesh=(cageData,report,force=false)=>{
+        if(entry.disposed||!cageData||!Object.keys(cageData.segments||{}).length)return entry.buildChain;
+        const now=performance.now();
+        if(!force&&entry.mesh&&now-entry.lastBuildMs<420)return entry.buildChain;
+        entry.lastBuildMs=now;
+        entry.buildChain=entry.buildChain.then(async()=>{
+          if(entry.disposed||source.curvSource!==cache||renderer!==gpu)return;
+          const built=await FrameSpline.build(cageData,'curv-patch:'+ownerHash);
+          if(!built?.triangleCount||entry.disposed||source.curvSource!==cache||renderer!==gpu)return;
+          const input=await splineSurfaceInput(gpu,built);
+          if(entry.disposed||source.curvSource!==cache||renderer!==gpu){releaseGPU(input.vertices);releaseGPU(input.indices);return;}
+          let pMesh,pSourceFaces=null;
+          if(!entry.subset||!entry.unselectedRaw){
+            pMesh=await uploadAndCompute(gpu,{...input,...built.patchHardEdges!=null?{patchHardEdges:built.patchHardEdges}:{}});
+          }else{
+            const pVerts=new Float32Array((await nativeReadGPU(gpu,input.vertices,input.vertexCount*3)).buffer);
+            releaseGPU(input.vertices);releaseGPU(input.indices);
+            if(entry.disposed||source.curvSource!==cache||renderer!==gpu)return;
+            const u=entry.unselectedRaw,v0=u.vertexCount,vTot=v0+input.vertexCount,t0=u.triangleCount,tTot=t0+input.triangleCount;
+            const mv=new Float32Array(vTot*3),mi=new Uint32Array(tTot*3),sf=new Uint32Array(tTot);
+            mv.set(u.vertices,0);mv.set(pVerts,v0*3);
+            mi.set(u.indices,0);for(let i=0;i<built.indices.length;i++)mi[t0*3+i]=built.indices[i]+v0;
+            sf.set(u.sourceFaces,0);sf.fill(entry.selectedFirstFace,t0);
+            pMesh=await uploadAndCompute(gpu,{vertices:mv,indices:mi,vertexCount:vTot,triangleCount:tTot,nativeExact:true,...inheritCreaseSettings(source)});
+            pSourceFaces=sf;
+          }
+          if(entry.disposed||source.curvSource!==cache||renderer!==gpu){disposeMesh(pMesh);return;}
+          pMesh.localBoundsMin=pMesh.boundsMin.slice();pMesh.localBoundsMax=pMesh.boundsMax.slice();
+          pMesh.frameVisible=source.frameVisible;
+          if(entry.mesh)entry.retiredMeshes.push(entry.mesh);
+          entry.mesh=pMesh;entry.sourceFaces=pSourceFaces;entry.cageData=cageData;if(report)entry.report=report;entry.rev++;
+          entry._resolveFirst?.(cageData);
+          setSplineOverlayPreview(ownerHash,cageData);
+          syncCurvature();
+        }).catch(editError);
+        return entry.buildChain;
+      };
+      (async()=>{
+        try{
+          const raw=await readGeometry(source);
+          if(entry.disposed||source.curvSource!==cache||renderer!==gpu)return;
+          const selectedFaces=await curvReadSelectedFaces(gpu,source,tags);
+          if(entry.disposed||source.curvSource!==cache||renderer!==gpu)return;
+          const prediction=source.triangleCount<=150000?await readMeshSurfacePrediction(gpu,source,smooth/Math.max(1e-6,metric?.scale||1)).catch(()=>null):null;
+          if(entry.disposed||source.curvSource!==cache||renderer!==gpu)return;
+          const sub=FrameGeometry.extractPatchSubMesh(raw,prediction,selectedFaces);
+          entry.subset=!!sub.subset;
+          if(entry.subset&&selectedFaces?.length){
+            const selSet=new Uint8Array(source.triangleCount);
+            for(const f of selectedFaces)selSet[f]=1;
+            const keepVertMap=new Int32Array(raw.vertexCount).fill(-1);
+            const uVerts=[],uIdx=[],uSrcFaces=[];
+            for(let f=0;f<source.triangleCount;f++){
+              if(selSet[f])continue;
+              for(let k=0;k<3;k++){
+                const ov=raw.indices[f*3+k];
+                let nv=keepVertMap[ov];
+                if(nv<0){nv=uVerts.length/3;keepVertMap[ov]=nv;uVerts.push(raw.vertices[ov*3],raw.vertices[ov*3+1],raw.vertices[ov*3+2]);}
+                uIdx.push(nv);
+              }
+              uSrcFaces.push(f);
+            }
+            entry.unselectedRaw={vertices:Float32Array.from(uVerts),indices:Uint32Array.from(uIdx),sourceFaces:Uint32Array.from(uSrcFaces),vertexCount:uVerts.length/3,triangleCount:uSrcFaces.length};
+            entry.selectedFirstFace=selectedFaces[0];
+          }
+          if(entry.disposed||entry.stopped)return;
+          const creaseAngle=source.creaseAngle??44;
+          entry.job=FrameGeometry.launchPatchSolver(
+            {sub,world,worldInv,defaultDeviation:maxDev,defaultCreaseAngle:creaseAngle},
+            {deviation:maxDev,creaseAngle,timeLimit:0,mode:'auto'},
+            p=>{
+              if(entry.disposed)return;
+              if(p?.stage)entry.stage=p.stage;
+              if(!p?.data)return;
+              const rep={patches:p.patches,maxDeviation:p.maxDev??p.maxDeviation,rmsDeviation:p.rmsDev??p.rmsDeviation,converged:!!p.converged};
+              entry.cageData=p.data;entry.report=rep;
+              entry._resolveFirst?.(p.data);
+              installPatchMesh(p.data,rep,false);
+            }
+          );
+          const res=await entry.job.promise;
+          if(entry.disposed||source.curvSource!==cache||renderer!==gpu)return;
+          if(res?.data&&Object.keys(res.data.segments||{}).length){
+            entry.cageData=res.data;entry.report=res.report||entry.report;
+            entry._resolveFirst?.(res.data);
+            await installPatchMesh(res.data,res.report,true);
+          }
+        }catch(err){
+          if(!entry.disposed&&!entry.stopped)editError(err);
+        }finally{
+          entry.running=false;entry.job=null;
+          entry._resolveFirst?.(entry.cageData);
+          if(!entry.disposed){
+            framePaintCurvPatchStop(ownerHash,false);
+            curvSyncPatchNotice();
+            syncCurvature();draw(true);
+          }
+        }
+      })();
+      return entry;
     }
     async function curvComputeTagHistogram(gpu,entries){
       const h=curvEnsureHistBuffers(gpu),d=gpu.device;
@@ -32744,47 +33519,43 @@ window.frameEngine=(()=>{
     async function curvBuildMeshState(gpu,mesh,tags){
       const source=curvSourceOf(mesh);if(!source||!source.triangleCount)return null;
       const metric=curvMetricInfo(mesh.frameWorld);
-      const hasAngle=tags.some(t=>t.params.mode==='Angle');
-      const hasSurface=tags.some(t=>t.params.mode!=='Angle');
-      const wantRetopo=tags.some(t=>t.params.retopology);
-      const smoothMap=new Map(); // localSmoothQ -> {slot, localSmooth}
-      if(hasSurface){
-        for(const t of tags){
-          if(t.params.mode==='Angle')continue;
-          const ls=t.params.smooth>0?t.params.smooth/Math.max(1e-6,metric.scale):0;
-          const q=Math.round(ls*1000);
-          if(!smoothMap.has(q))smoothMap.set(q,{slot:smoothMap.size,localSmooth:ls});
-        }
+      const convTag=tags.findLast(t=>t.params.convert&&t.params.convert!=='Off')||null;
+      const convMode=convTag?convTag.params.convert:'Off';
+      if(convMode!=='Spline Patch'&&!mesh.replicaSource&&source.curvSource?.patch){
+        curvDisposePatchEntry(source.curvSource.patch);source.curvSource.patch=null;
       }
-      const configKey=[
-        curvSourceStamp(source).map((v,i)=>i<3?(v?.label||''):v).join(','),
-        hasAngle?metric.key:'na',
-        tags.map(t=>[t.ownerHash,t.uid,t.mask||'',t.params.mode,t.params.smooth,t.params['min radius'],t.params['max angle'],t.params.retopology?1:0].join('/')).join('|')
-      ].join('#');
+      const patchEntry=convMode==='Spline Patch'?curvEnsureSourcePatch(gpu,source,mesh,tags,metric,convTag):null;
+      const configKey=curvConfigKeyFor(source,tags);
       if(mesh.curvState?.ready&&mesh.curvState.source===source&&mesh.curvState.configKey===configKey&&mesh.curvState.sourceStamp&&curvSameStamp(mesh.curvState.sourceStamp,curvSourceStamp(source))){
         return mesh.curvState;
       }
-      const retopoEntry=wantRetopo?await curvEnsureSourceRetopo(gpu,source,mesh,tags):null;
-      if(wantRetopo&&!retopoEntry)return null;
-      const evalSource=retopoEntry?retopoEntry.mesh:source;
+      const smoothMap=new Map(); // localSmoothQ -> {slot, localSmooth}
+      for(const t of tags){
+        const ls=t.params.smooth>0?t.params.smooth/Math.max(1e-6,metric.scale):0;
+        const q=Math.round(ls*1000);
+        if(!smoothMap.has(q))smoothMap.set(q,{slot:smoothMap.size,localSmooth:ls});
+      }
+      const retopoEntry=convMode==='Retopology'?await curvEnsureSourceRetopo(gpu,source,mesh,tags,metric,convTag):null;
+      if(convMode==='Retopology'&&!retopoEntry)return null;
+      const drawMesh=convMode==='Retopology'?retopoEntry.mesh:convMode==='Spline Patch'?(patchEntry?.mesh||null):null;
+      const drawSourceFaces=convMode==='Retopology'?retopoEntry.sourceFaces:convMode==='Spline Patch'?(patchEntry?.sourceFaces||null):null;
+      const evalSource=drawMesh||source;
       const parts=evalSource.parts||[evalSource];
-      const anglesRow=hasAngle?await ensureSourceAnglesGPU(gpu,evalSource,metric):null;
       const surfRows=[];
       for(const info of smoothMap.values()){
         const r=await ensureSourceSurfaceGPU(gpu,evalSource,info.localSmooth);
         if(!r)return null;
         surfRows.push(r);
       }
-      if(hasAngle&&!anglesRow)return null;
       if(!scene?.meshes.includes(mesh)||renderer!==gpu)return null;
-      if((anglesRow&&anglesRow.disposed)||surfRows.some(r=>r.disposed))return null;
-      if(retopoEntry&&!retopoEntry.mesh?.buffers?.length)return null;
+      if(surfRows.some(r=>r.disposed))return null;
+      if(drawMesh&&!drawMesh.buffers?.length)return null;
       if(!source.buffers?.length)return null;
       const h=curvEnsureHistBuffers(gpu),d=gpu.device,curvLayout=curvRenderLayout(gpu);
       const ownedBuffers=[],partAngles=[],partSurfaces=[],partGroups=[];
       const slotCount=surfRows.length;
       for(let pi=0;pi<parts.length;pi++){
-        partAngles.push(anglesRow?anglesRow.parts[pi]:h.dummyAngles);
+        partAngles.push(h.dummyAngles);
         if(slotCount===0){
           partSurfaces.push(h.dummySurf);
         }else if(slotCount===1){
@@ -32807,8 +33578,8 @@ window.frameEngine=(()=>{
         if(!tags[i].mask)baseTagIdx=idx;
         else maskedEntries.push({tagIdx:idx,set:tags[i].set,words:null});
       }
-      if(retopoEntry&&maskedEntries.length){
-        const sf=retopoEntry.sourceFaces,outT=evalSource.triangleCount,wLen=Math.max(1,Math.ceil(outT/32));
+      if(drawMesh&&drawSourceFaces&&maskedEntries.length){
+        const sf=drawSourceFaces,outT=evalSource.triangleCount,wLen=Math.max(1,Math.ceil(outT/32));
         for(const m of maskedEntries){
           const origBits=new Uint32Array((await nativeReadGPU(gpu,m.set.resource,m.set.count)).buffer);
           const mapped=new Uint32Array(wLen);
@@ -32822,15 +33593,12 @@ window.frameEngine=(()=>{
       const headerWords=16+tags.length*4+maskedEntries.length*4;
       const totalWords=headerWords+maskedEntries.reduce((s,e)=>s+(e.words?e.words.length:e.set.count),0);
       const data=new Uint32Array(Math.max(16,totalWords)),floats=new Float32Array(data.buffer);
-      data.set([baseTagIdx,maskedEntries.length,tags.length,(hasAngle?1:0)|(hasSurface?2:0)],0);
+      data.set([baseTagIdx,maskedEntries.length,tags.length,2],0);
       const tagSlots=[];
       for(let i=0;i<tags.length;i++){
-        const t=tags[i],modeId=CURV_MODE_ID[t.params.mode]||1;
-        let slot=0;
-        if(modeId!==1){
-          const ls=t.params.smooth>0?t.params.smooth/Math.max(1e-6,metric.scale):0;
-          slot=smoothMap.get(Math.round(ls*1000))?.slot||0;
-        }
+        const t=tags[i],modeId=CURV_MODE_ID[t.params.mode]||2;
+        const ls=t.params.smooth>0?t.params.smooth/Math.max(1e-6,metric.scale):0;
+        const slot=smoothMap.get(Math.round(ls*1000))?.slot||0;
         const statKey=t.ownerHash+':'+t.uid,invMax=curvInvMaxForTag(t,curvTagStats.get(statKey));
         data[16+i*4]=modeId;
         floats[16+i*4+1]=invMax;
@@ -32851,40 +33619,32 @@ window.frameEngine=(()=>{
       const table=makeGPUBuffer(d,{label:'curv mesh tag table',size:data.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
       d.queue.writeBuffer(table,0,data);
       const partTables=[];
-      const needMaskCopy=maskedEntries.some(m=>!m.words);
-      if(needMaskCopy||hasAngle){
+      if(maskedEntries.some(m=>!m.words)){
         const enc=d.createCommandEncoder();
         for(const m of maskedEntries)if(!m.words)enc.copyBufferToBuffer(m.set.resource,0,table,m.offset*4,m.set.count*4);
-        if(hasAngle){
-          for(let pi=0;pi<parts.length;pi++){
-            const angleBytes=partAngles[pi].size;
-            const pt=makeGPUBuffer(d,{label:'curv part table+angles',size:data.byteLength+angleBytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
-            ownedBuffers.push(pt);partTables.push(pt);
-            enc.copyBufferToBuffer(table,0,pt,0,data.byteLength);
-            enc.copyBufferToBuffer(partAngles[pi],0,pt,data.byteLength,angleBytes);
-          }
-        }
         d.queue.submit([enc.finish()]);
       }
-      const anglesWordOff=hasAngle?data.length:0;
+      let smoothMask=0;
+      for(let s=0;s<surfRows.length;s++)if(surfRows[s].smoothMm>0)smoothMask|=1<<s;
       for(let pi=0;pi<parts.length;pi++){
         const infoBuf=makeGPUBuffer(d,{label:'curv part info',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
         ownedBuffers.push(infoBuf);
-        d.queue.writeBuffer(infoBuf,0,new Uint32Array([parts[pi].normalCount||1,slotCount,anglesWordOff,0]));
+        d.queue.writeBuffer(infoBuf,0,new Uint32Array([parts[pi].normalCount||1,slotCount,0,smoothMask]));
         partGroups.push(d.createBindGroup({layout:curvLayout,entries:[
-          {binding:0,resource:{buffer:hasAngle?partTables[pi]:table}},
+          {binding:0,resource:{buffer:table}},
           {binding:1,resource:{buffer:partSurfaces[pi]}},
           {binding:2,resource:{buffer:infoBuf}}
         ]}));
       }
       disposeCurvMesh(mesh);
       const st={
-        ready:true,active:true,source,drawMesh:retopoEntry?retopoEntry.mesh:null,sourceStamp:curvSourceStamp(source),configKey,
-        hasBase:baseTagIdx>0,hasMasked:maskedEntries.length>0,hasAngle,hasSurface,
-        anglesRow,surfRows,
+        ready:true,active:true,source,drawMesh,retopoEntry,patchEntry,sourceStamp:curvSourceStamp(source),configKey,
+        hasBase:baseTagIdx>0,hasMasked:maskedEntries.length>0,hasAngle:false,hasSurface:true,
+        anglesRow:null,surfRows,
         table,partTables,ownedBuffers,partAngles,partSurfaces,partGroups,tagSlots
       };
       mesh.curvState=st;
+      curvSweepSourceConversions(source);
       return st;
     }
     function curvWriteInvMax(gpu,st){
@@ -32897,31 +33657,31 @@ window.frameEngine=(()=>{
         for(const pt of st.partTables||[])gpu.device.queue.writeBuffer(pt,off,f);
       }
     }
+    function curvRetireInactiveConversions(mesh){
+      if(mesh.replicaSource||!mesh.curvSource)return;
+      const cs=mesh.curvSource;
+      if(cs.patch){curvDisposePatchEntry(cs.patch);cs.patch=null;}
+      if(cs.retopo?.size)curvSweepSourceConversions(mesh);
+    }
     function syncCurvature(){
       if(!scene||!renderer){curvActiveMeshes.clear();return;}
       const active=new Set(),liveStats=new Set();
       let needWork=false;
       for(const mesh of scene.meshes){
-        if(mesh.frameVisible===false){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
+        if(mesh.frameVisible===false){if(mesh.curvState)disposeCurvMesh(mesh);curvRetireInactiveConversions(mesh);continue;}
         const tags=curvEffectiveTagsForMesh(mesh);
-        if(!tags){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
+        if(!tags){if(mesh.curvState)disposeCurvMesh(mesh);curvRetireInactiveConversions(mesh);continue;}
         active.add(mesh);
         const source=curvSourceOf(mesh);
         const metric=curvMetricInfo(mesh.frameWorld);
-        const hasAngle=tags.some(t=>t.params.mode==='Angle');
-        const configKey=[
-          curvSourceStamp(source).map((v,i)=>i<3?(v?.label||''):v).join(','),
-          hasAngle?metric.key:'na',
-          tags.map(t=>[t.ownerHash,t.uid,t.mask||'',t.params.mode,t.params.smooth,t.params['min radius'],t.params['max angle'],t.params.retopology?1:0].join('/')).join('|')
-        ].join('#');
+        const configKey=curvConfigKeyFor(source,tags);
         for(const t of tags){
           const sk=t.ownerHash+':'+t.uid;liveStats.add(sk);
           if(!curvTagStats.has(sk))needWork=true;
         }
         if(!mesh.curvState?.ready||mesh.curvState.configKey!==configKey||!curvSameStamp(mesh.curvState.sourceStamp,curvSourceStamp(source)))needWork=true;
         else{
-          // Check if pose scale/shear changed for Bend/Gaussian auto-range or peak readout.
-          const poseStamp=tags.some(t=>t.params.mode!=='Angle')?metric.key+':'+Math.round(metric.scale*1e5):metric.key;
+          const poseStamp=metric.key+':'+Math.round(metric.scale*1e5);
           if(mesh.curvState.poseStamp!==poseStamp)needWork=true;
         }
       }
@@ -32942,19 +33702,19 @@ window.frameEngine=(()=>{
           const builtMeshes=[];
           for(const mesh of scene.meshes){
             if(scene!==space||renderer!==gpu)return;
-            if(mesh.frameVisible===false){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
+            if(mesh.frameVisible===false){if(mesh.curvState)disposeCurvMesh(mesh);curvRetireInactiveConversions(mesh);continue;}
             const tags=curvEffectiveTagsForMesh(mesh);
-            if(!tags){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
+            if(!tags){if(mesh.curvState)disposeCurvMesh(mesh);curvRetireInactiveConversions(mesh);continue;}
             const st=await curvBuildMeshState(gpu,mesh,tags);
             if(scene!==space||renderer!==gpu||!st)continue;
             const metric=curvMetricInfo(mesh.frameWorld);
-            st.poseStamp=tags.some(t=>t.params.mode!=='Angle')?metric.key+':'+Math.round(metric.scale*1e5):metric.key;
+            st.poseStamp=metric.key+':'+Math.round(metric.scale*1e5);
             builtMeshes.push(st);
             for(const ts of st.tagSlots){
               let bucket=byTag.get(ts.statKey);
               if(!bucket)byTag.set(ts.statKey,bucket={tag:ts.tag,seen:new Set(),entries:[]});
-              // Deduplicate identical (source, metricKey, scale, mask, retopo) occurrences (e.g. 10k rigid Cloner instances -> 1 GPU pass!).
-              const dKey=[st.source.hashId||st.source.positions?.label,st.drawMesh?1:0,metric.key,ts.modeId===1?0:Math.round(metric.scale*1e5),ts.tag.mask||''].join(':');
+              // Deduplicate identical (source, drawMesh, metricKey, scale, mask) occurrences (e.g. 10k rigid Cloner instances -> 1 GPU pass!).
+              const dKey=[st.source.hashId||st.source.positions?.label,st.drawMesh?st.drawMesh.vertexCount+':'+st.drawMesh.triangleCount:0,metric.key,Math.round(metric.scale*1e5),ts.tag.mask||''].join(':');
               if(!bucket.seen.has(dKey)){
                 bucket.seen.add(dKey);
                 bucket.entries.push({mesh,st,tagIdx:ts.tagIdx,modeId:ts.modeId,slot:ts.slot});
@@ -32967,8 +33727,7 @@ window.frameEngine=(()=>{
             const liveEntries=bucket.entries.filter(e=>e.st&&!e.st.disposed&&e.mesh.curvState===e.st&&scene.meshes.includes(e.mesh));
             const histRes=liveEntries.length?await curvComputeTagHistogram(gpu,liveEntries):{peak:0,p95:0,nonZero:0,faces:0};
             if(scene!==space||renderer!==gpu)return;
-            const maxA=p['max angle']||0,minR=p['min radius']||0;
-            const ceiling=p.mode==='Angle'?(maxA>0?maxA*Math.PI/180:histRes.peak):(minR>0?1/minR:(histRes.p95>1e-10?histRes.p95:histRes.peak));
+            const ceiling=histRes.p95>1e-10?histRes.p95:histRes.peak;
             curvTagStats.set(statKey,{
               ownerHash:t.ownerHash,tagUID:t.uid,mode:p.mode,
               peak:histRes.peak,p95:histRes.p95,ceiling,faces:histRes.faces,nonZero:histRes.nonZero,
@@ -32995,17 +33754,90 @@ window.frameEngine=(()=>{
       await draw(true);
       if(renderer?.device)await renderer.device.queue.onSubmittedWorkDone();
     }
+    async function bakeCurvConversion(n){
+      if(!n?.nativeHash||!scene||!renderer)return null;
+      const curvTags=(n.tags||[]).filter(t=>t.kind==='curvature');
+      const convTag=curvTags.findLast(t=>['Retopology','Spline Patch'].includes(frameNormalizeCurvatureParams(t.params).convert));
+      if(!convTag)return null;
+      const convMode=frameNormalizeCurvatureParams(convTag.params).convert;
+      const gpu=renderer,space=scene;
+      await waitCurvSettle();
+      const mesh=scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
+      if(!mesh)throw Error('Object has no mesh');
+      const source=curvSourceOf(mesh),tags=curvEffectiveTagsForMesh(mesh)||curvCollectNodeTags(n);
+      const metric=curvMetricInfo(mesh.frameWorld);
+      if(convMode==='Retopology'){
+        const rEntry=mesh.curvState?.retopoEntry||await curvEnsureSourceRetopo(gpu,source,mesh,tags,metric,{...convTag,params:frameNormalizeCurvatureParams(convTag.params)});
+        if(!rEntry?.vertices?.length||!rEntry?.indices?.length)throw Error('Retopology mesh is unavailable');
+        const payload={vertices:rEntry.vertices,indices:rEntry.indices,sourceFaces:rEntry.sourceFaces,uv:rEntry.uv||null};
+        if(n.type!=='mesh'){
+          await FrameSpline.toEditable(n);await FrameSpline.flush();
+          if(n.type!=='mesh'){await FrameSpline.toEditable(n);await FrameSpline.flush();}
+        }
+        if(n.type!=='mesh')throw Error('Object could not be converted to editable polygon mesh');
+        await polygonEdit(n,{op:'replace',vertices:payload.vertices,indices:payload.indices,sourceFaces:payload.sourceFaces,...payload.uv?{uv:payload.uv}:{}});
+        for(const t of n.tags||[])if(t.kind==='curvature')t.params=frameNormalizeCurvatureParams({...t.params,convert:'Off'});
+        syncCurvature();draw(true);
+        return n;
+      }
+      // Spline Patch bake
+      let entry=source.curvSource?.patch||curvEnsureSourcePatch(gpu,source,mesh,tags,metric,{...convTag,params:frameNormalizeCurvatureParams(convTag.params)});
+      if(!entry.cageData&&entry.firstReady)await entry.firstReady;
+      stopCurvPatch(n.nativeHash);
+      await entry.buildChain?.catch(()=>{});
+      if(scene!==space||!nodes.includes(n))return null;
+      const cageData=entry.cageData,subset=!!entry.subset;
+      if(!cageData||!Object.keys(cageData.segments||{}).length)throw Error('Spline Patch is not ready yet');
+      const frame=Array.from(FM.pack(objectLocal(n.nativeHash)));
+      const pivot=Array.from(FM.pack(objectPivot(n.nativeHash)));
+      const materials=(n.tags||[]).filter(t=>t.kind==='material'&&!t.mask);
+      curvDisposePatchEntry(entry);
+      if(source.curvSource)source.curvSource.patch=null;
+      if(subset){
+        let patch;
+        commit(()=>{
+          for(const t of n.tags||[])if(t.kind==='curvature')t.params=frameNormalizeCurvatureParams({...t.params,convert:'Off'});
+          patch=create('spline_patch',n.parent,n.name+' Patch');
+          const at=nodes.indexOf(n);
+          if(at>=0){nodes.splice(nodes.indexOf(patch),1);nodes.splice(at+1,0,patch);}
+          patch.nativeHash=FrameHash.newId();patch.creationFrame=frame;patch.creationPivot=pivot;
+          patch.tags=materials.map(t=>({...structuredClone(t),uid:FrameHash.newId()}));
+          const srcNode=create('spline',patch.id,'Spline');
+          srcNode.nativeHash=FrameHash.newId();srcNode.splineData=structuredClone(cageData);
+          srcNode.params['angle approximation']=cageData.approximation?.angle||10;
+        });
+        syncCurvature();
+        return patch;
+      }
+      if(n.type!=='mesh'&&n.type!=='spline_patch'){
+        await FrameSpline.toEditable(n);await FrameSpline.flush();
+      }
+      commit(()=>{
+        if(n.type==='spline_patch'){
+          const oldSplines=children(n.id).filter(c=>c.type==='spline');
+          const rm=new Set(oldSplines.map(c=>c.id));
+          for(const c of oldSplines){removeSpline(c.nativeHash,true);FrameSpline.states.delete(c.id);}
+          if(rm.size)nodes=nodes.filter(c=>!rm.has(c.id));
+        }else{
+          removeSpline(n.nativeHash,true);
+        }
+        FrameSpline.states.delete(n.id);
+        n.nativeHash=FrameHash.newId();n.creationFrame=frame;n.creationPivot=pivot;
+        delete n.engineIndex;delete n.splineData;n.params={};n.tags=materials;
+        n.type='spline_patch';
+        const srcNode=create('spline',n.id,'Spline');
+        srcNode.nativeHash=FrameHash.newId();srcNode.splineData=structuredClone(cageData);
+        srcNode.params['angle approximation']=cageData.approximation?.angle||10;
+      });
+      syncCurvature();
+      return n;
+    }
     function curvatureReadoutText(ownerHash,tagUID){
       const n=ownerHash&&frameNodeByHash(ownerHash);
       const tag=n?.tags?.find(t=>t.kind==='curvature'&&(!tagUID||t.uid===tagUID));
       if(!tag)return '';
-      const p=frameNormalizeCurvatureParams(tag.params);
       const stat=curvTagStats.get(ownerHash+':'+tag.uid);
       if(!stat)return 'Computing...';
-      if(p.mode==='Angle'){
-        const deg=stat.peak*180/Math.PI;
-        return `max ${deg.toFixed(1)}°`;
-      }
       if(!(stat.peak>1e-9))return 'flat';
       const minR=1/stat.peak;
       const fmt=minR>=1000?(minR/1000).toFixed(2)+' m':minR>=10?minR.toFixed(1)+' mm':minR.toFixed(2)+' mm';
@@ -33019,16 +33851,21 @@ window.frameEngine=(()=>{
         owner=fallback?.tags?.some(t=>t.kind==='curvature')?fallback:nodes.find(n=>n.tags?.some(t=>t.kind==='curvature'))||null;
       }
       const tags=owner?curvCollectNodeTags(owner):[];
+      const mesh=owner&&scene?.meshes.find(m=>m.hashId===owner.nativeHash&&!m.replicaMatrix);
+      const source=mesh&&curvSourceOf(mesh);
+      const patchEntry=source?.curvSource?.patch||null;
+      const drawMesh=mesh?.curvState?.drawMesh||null;
       const tagRows=tags.map(t=>{
         const st=curvTagStats.get(t.ownerHash+':'+t.uid);
         const peak=st?.peak??null;
         return {
-          uid:t.uid,mask:t.mask,mode:t.params.mode,smooth:t.params.smooth,minRadius:t.params['min radius'],maxAngle:t.params['max angle'],retopology:!!t.params.retopology,
+          uid:t.uid,mask:t.mask,mode:t.params.mode,smooth:t.params.smooth,
+          convert:t.params.convert,angle:t.params.angle,deviation:t.params.deviation,maxDeviation:t.params['max deviation'],
+          retopology:t.params.convert==='Retopology',
           pending:!st||curvSyncRunning,
-          maxDegrees:t.params.mode==='Angle'&&peak!==null?peak*180/Math.PI:null,
-          maxCurvature:t.params.mode!=='Angle'?peak:null,
-          minRadiusMeasured:t.params.mode!=='Angle'&&peak>1e-9?1/peak:null,
-          p95Curvature:t.params.mode!=='Angle'?(st?.p95??null):null,
+          maxCurvature:peak,
+          minRadiusMeasured:peak>1e-9?1/peak:null,
+          p95Curvature:st?.p95??null,
           ceiling:st?.ceiling??null,faces:st?.faces??0
         };
       });
@@ -33037,11 +33874,24 @@ window.frameEngine=(()=>{
         enabled:tagRows.length>0,
         id:owner?.nativeHash??null,
         mode:last?.mode??null,
+        convert:last?.convert??'Off',
         pending:tagRows.some(r=>r.pending),
         reason:null,
-        maxDegrees:last?.maxDegrees??null,
         maxCurvature:last?.maxCurvature??null,
         minRadius:last?.minRadiusMeasured??null,
+        previewTriangles:drawMesh?drawMesh.triangleCount:null,
+        previewVertices:drawMesh?drawMesh.vertexCount:null,
+        patch:patchEntry?{
+          running:!!patchEntry.running,
+          stopped:!!patchEntry.stopped,
+          ready:!!patchEntry.cageData,
+          stage:patchEntry.stage||null,
+          rev:patchEntry.rev||0,
+          patches:patchEntry.report?.patches??null,
+          maxDeviation:patchEntry.report?.maxDeviation??null,
+          rmsDeviation:patchEntry.report?.rmsDeviation??null,
+          converged:!!patchEntry.report?.converged
+        }:null,
         tags:tagRows
       };
     }
@@ -33050,9 +33900,12 @@ window.frameEngine=(()=>{
       if(!n)throw Error('Choose a scene object');
       const existing=n.tags.filter(t=>t.kind==='curvature');
       const add=!!options.add||!!options.mask;
-      const params=frameNormalizeCurvatureParams(options);
+      const normIn={...options};
+      if(normIn.maxDeviation!==undefined){normIn['max deviation']=normIn.maxDeviation;delete normIn.maxDeviation;}
+      const params=frameNormalizeCurvatureParams(normIn);
       if(enabled){
-        if(!existing.length||add||options.mode!==undefined||options.smooth!==undefined||options.minRadius!==undefined||options.maxAngle!==undefined||options.retopology!==undefined){
+        const hasChanges=!existing.length||add||options.mode!==undefined||options.smooth!==undefined||options.convert!==undefined||options.angle!==undefined||options.deviation!==undefined||options.maxDeviation!==undefined||options['max deviation']!==undefined||options.retopology!==undefined;
+        if(hasChanges){
           commit(()=>{
             if(!existing.length||add){
               const tag={kind:'curvature',uid:FrameHash.newId(),params};
@@ -33060,7 +33913,7 @@ window.frameEngine=(()=>{
               n.tags.push(tag);
             }else{
               const target=options.tag?existing.find(t=>t.uid===options.tag):existing[existing.length-1];
-              if(target)target.params=frameNormalizeCurvatureParams({...target.params,...options});
+              if(target)target.params=frameNormalizeCurvatureParams({...target.params,...normIn});
             }
           });
         }
@@ -33088,6 +33941,7 @@ window.frameEngine=(()=>{
         const tag={kind:'curvature',uid:FrameHash.newId(),params};
         if(mask)tag.mask=mask;
         n.tags.push(tag);
+        selected=new Set([n.id]);focusId=anchorId=n.id;
         selectedTags.clear();
         const idx=n.tags.length-1;
         selectedTags.add(tagKey(n.id,idx));
@@ -35248,9 +36102,15 @@ fn materialOverlayColor(input:MaterialOutput)->vec4f{
         if(nx){pass.setBindGroup(1,row.group);pass.dispatchWorkgroups(nx,Math.ceil(groups/nx),instances);}
       }
       function drawMesh(mesh){
-        if((include&&!include(mesh))||!meshVisible(mesh)||shadingMode==='isoparms'&&mesh.splineGenerated&&replicaDisplay(mesh)&&!replicaDisplay(mesh).booleanSeamOnly)return;
-        visible++;const flags=(mesh.paged?1:0)|(markCage?2:0)|(mesh.splineHighlightActive?4:0),color=packedWireColor(mesh);
-        for(const part of mesh.parts||[mesh])if(!mesh.paged||meshVisible(part))dispatch(wireRasterRow(r,mesh,part,flags,color));
+        const cst=curvReadyState(mesh),target=cst?.drawMesh||mesh;
+        if((include&&!include(mesh))||!meshVisible(mesh)||(!cst?.drawMesh&&shadingMode==='isoparms'&&mesh.splineGenerated&&replicaDisplay(mesh)&&!replicaDisplay(mesh).booleanSeamOnly))return;
+        if(target!==mesh){
+          target.frameWorld=mesh.frameWorld;target.frameInverse=mesh.frameInverse;target.posed=mesh.posed;
+          target.faceBase=mesh.faceBase;target.boundsMin=mesh.boundsMin;target.boundsMax=mesh.boundsMax;
+          if(target._poseWorld!==mesh.frameWorld){writePoseUniform(target,mesh.frameWorld);target._poseWorld=mesh.frameWorld;}
+        }
+        visible++;const flags=(target.paged?1:0)|(markCage?2:0)|(target.splineHighlightActive?4:0),color=packedWireColor(mesh);
+        for(const part of target.parts||[target])if(!target.paged||meshVisible(part))dispatch(wireRasterRow(r,target,part,flags,color));
       }
       const plan=!include&&elementMode==='object'&&scene.meshes.length>=256?orderedReplicaPlan(r):null;
       const group=plan&&prepareWireReplicaDraws(r,plan);
@@ -35417,7 +36277,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         pass.setIndexBuffer(p.staticLines,'uint32',20);pass.drawIndexedIndirect(p.staticLines,0);pass.draw(p.mesh.edgeCounts[0]*2,1,0,1);draws+=2;instances+=2;
         continue;
       }
-      if(!classifiedSurfaceWire(mesh)||mesh.nativeSurfaceLineStamp===stamp||!meshVisible(mesh)||materialTransparent(mesh)||pluginSurfaceStyle(mesh))continue;const filter=pluginSurfaceFilter(mesh),filtered=filter?nativeFilteredLinePipeline(r,state,filter):null;if(filter&&!filtered)continue;pass.setPipeline(filtered?.pipeline||state.pipeline);pass.setBindGroup(2,state.emptyInstances);if(filtered)pass.setBindGroup(3,filtered.group);
+      if(curvReadyState(mesh)?.drawMesh||!classifiedSurfaceWire(mesh)||mesh.nativeSurfaceLineStamp===stamp||!meshVisible(mesh)||materialTransparent(mesh)||pluginSurfaceStyle(mesh))continue;const filter=pluginSurfaceFilter(mesh),filtered=filter?nativeFilteredLinePipeline(r,state,filter):null;if(filter&&!filtered)continue;pass.setPipeline(filtered?.pipeline||state.pipeline);pass.setBindGroup(2,state.emptyInstances);if(filtered)pass.setBindGroup(3,filtered.group);
         for(const part of mesh.parts||[mesh]){if(mesh.paged&&!meshVisible(part))continue;const edges=mesh.paged?part.edgeCount:mesh.edgeCounts[0],row=nativeSurfaceLineRow(r,state,mesh,part);pass.setBindGroup(1,row.group);issueNativeLineEdges(pass,part,edges);draws++;instances++;
         }
       }canvas.dataset.surfaceLines=JSON.stringify({draws,instances});
@@ -36438,7 +37298,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         visible+=batched.size;
         const bundled=fullScene?tryRenderGeometryBundles(r,pass,batched):null;if(bundled!==null)visible+=bundled-batched.size;else for(const mesh of scene.meshes){if(batched.draw?.(mesh))continue;if(r.patchPreview?.base===mesh&&include(mesh)){issuePatchRegion(r,pass,r.patchPreview);visible++;continue;}if(batched.has(mesh)||pluginSurfaceStyle(mesh)||!include(mesh)||!meshVisible(mesh))continue;visible++;issueOpaqueMesh(pass,opaqueMeshDraw(r,mesh),mesh);}}
       if(grid&&!deferLines)drawViewGrid(pass,width,height);if(cages&&!deferLines)drawSplineDisplays(pass);
-      if(wire&&mask){pass.setPipeline(mask.wire.present);pass.setBindGroup(0,mask.paint);pass.draw(3);visible=mask.visible;}else if(wire){pass.setBindGroup(0,r.edgeUniforms);for(const mesh of scene.meshes){if(!include(mesh)||!meshVisible(mesh)||shadingMode==='isoparms'&&mesh.splineGenerated&&splineDisplays.has(mesh.hashId)&&!splineDisplays.get(mesh.hashId).booleanSeamOnly)continue;visible++;pass.setPipeline(meshPipelines(r,mesh).edgePipeline);pass.setBlendConstant(meshWireColor(mesh));for(const part of mesh.parts||[mesh]){if(mesh.paged&&!meshVisible(part))continue;pass.setBindGroup(1,part.edgeBindGroup);pass.setIndexBuffer(part.lines,'uint32');pass.drawIndexed((mesh.paged?part.edgeCount:mesh.edgeCounts[0])*2);}}}return visible;
+      if(wire&&mask){pass.setPipeline(mask.wire.present);pass.setBindGroup(0,mask.paint);pass.draw(3);visible=mask.visible;}else if(wire){pass.setBindGroup(0,r.edgeUniforms);for(const mesh of scene.meshes){const cst=curvReadyState(mesh),target=cst?.drawMesh||mesh;if(!include(mesh)||!meshVisible(mesh)||(!cst?.drawMesh&&shadingMode==='isoparms'&&mesh.splineGenerated&&splineDisplays.has(mesh.hashId)&&!splineDisplays.get(mesh.hashId).booleanSeamOnly))continue;if(target!==mesh){target.frameWorld=mesh.frameWorld;target.frameInverse=mesh.frameInverse;target.posed=mesh.posed;target.faceBase=mesh.faceBase;target.boundsMin=mesh.boundsMin;target.boundsMax=mesh.boundsMax;if(target._poseWorld!==mesh.frameWorld){writePoseUniform(target,mesh.frameWorld);target._poseWorld=mesh.frameWorld;}if(!target.edgeBindGroup)meshRenderGroups(r,target);}visible++;pass.setPipeline(meshPipelines(r,target).edgePipeline);pass.setBlendConstant(meshWireColor(mesh));for(const part of target.parts||[target]){if(target.paged&&!meshVisible(part))continue;pass.setBindGroup(1,part.edgeBindGroup);pass.setIndexBuffer(part.lines,'uint32');pass.drawIndexed((target.paged?part.edgeCount:target.edgeCounts[0])*2);}}}return visible;
     }
     function makeWireIDTarget(r,width,height,label){const texture=r.device.createTexture({label,size:[width,height],format:'r32uint',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC});gpuAllocations.set(texture,width*height*4);allocatedBytes+=width*height*4;gpuAllocationPeak=Math.max(gpuAllocationPeak,allocatedBytes);return texture;}
     function makeWirePlaneTarget(r,width,height){const texture=r.device.createTexture({label:'visible geometric planes',size:[width,height],format:'rgba32float',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});gpuAllocations.set(texture,width*height*16);allocatedBytes+=width*height*16;gpuAllocationPeak=Math.max(gpuAllocationPeak,allocatedBytes);return texture;}
@@ -39031,7 +39891,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         s.drawsRef=draws;
       }
       const p=encoder.beginRenderPass({colorAttachments:[{view:color.createView(),loadOp:'load',storeOp:'store'}]});p.setPipeline(gpu.boxPipelines.overlays[elementIds[s.mode]]);p.setBindGroup(0,boxGlobalGroup(gpu,depth,ids));
-      for(const entry of s.entries){if(!s.counts[entry.meshIndex]||!meshVisible(entry.draw.mesh))continue;p.setBindGroup(1,entry.readGroup);if(s.mode==='vertex')p.draw(6,entry.count);else p.draw(entry.count*(elementIds[s.mode]+1));}p.end();
+      for(const entry of s.entries){if(!s.counts[entry.meshIndex]||!meshVisible(entry.draw.mesh)||curvReadyState(entry.draw.mesh)?.drawMesh)continue;p.setBindGroup(1,entry.readGroup);if(s.mode==='vertex')p.draw(6,entry.count);else p.draw(entry.count*(elementIds[s.mode]+1));}p.end();
     }
     function startViewTransform(event,component=false,released=false,prepared=null){
       if(polygonClickGesture||FramePlugins.dispatch('interceptsPointer'))return false;
@@ -39308,7 +40168,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       onNavigation('contextmenu',event=>event.preventDefault());
     }
     if(!globalThis.frameHTMLPlayer)canvas.addEventListener('auxclick',event=>{if(event.button===1)event.preventDefault();});
-    if(!globalThis.frameHTMLPlayer)canvas.addEventListener('contextmenu',async event=>{event.preventDefault();if(navigationMenuSuppressed)return;if(elementMode==='object')return;const owner=current();if(owner&&owner.type!=='mesh'){objectMenu(event.clientX,event.clientY);return;}const editable=owner?.type==='mesh',build=available=>{const items=[['Line Cut',()=>polygonTool('lineCut'),editable]];if(elementMode==='vertex')items.push(['Loop Selection',()=>polygonTool('loop'),editable],['Soft Selection',()=>polygonTool('soft'),editable]);if(elementMode==='edge')items.push(['Bridge',()=>polygonTool('bridge'),editable],['Loop Selection',()=>polygonTool('loop'),editable]);if(elementMode==='polygon')items.push(['Retopology',()=>FrameGeometry.retopoDialog(owner),editable],['To Spline Patch',()=>FrameGeometry.patchDialog?FrameGeometry.patchDialog(owner):FrameGeometry.toPatch(owner),editable]);if(['vertex','edge','polygon'].includes(elementMode))items.push(['Close Polygonal Hole',()=>polygonTool('closeHole'),editable&&!!available.closeHole]);items.push(['Select Connected',()=>selectConnected(event.clientX,event.clientY)],['Invert Selection (I)',()=>invertSelection().catch(editError)]);return items;};showMenu(event.clientX,event.clientY,build({}));const first=$('menu').firstChild,available=await polygonAvailability(owner);if(current()===owner&&!$('menu').hidden&&$('menu').firstChild===first)showMenu(event.clientX,event.clientY,build(available));});
+    if(!globalThis.frameHTMLPlayer)canvas.addEventListener('contextmenu',async event=>{event.preventDefault();if(navigationMenuSuppressed)return;if(elementMode==='object')return;const owner=current();if(owner&&owner.type!=='mesh'){objectMenu(event.clientX,event.clientY);return;}const editable=owner?.type==='mesh',build=available=>{const items=[['Line Cut',()=>polygonTool('lineCut'),editable]];if(elementMode==='vertex')items.push(['Loop Selection',()=>polygonTool('loop'),editable],['Soft Selection',()=>polygonTool('soft'),editable]);if(elementMode==='edge')items.push(['Bridge',()=>polygonTool('bridge'),editable],['Loop Selection',()=>polygonTool('loop'),editable]);if(['vertex','edge','polygon'].includes(elementMode))items.push(['Close Polygonal Hole',()=>polygonTool('closeHole'),editable&&!!available.closeHole]);items.push(['Select Connected',()=>selectConnected(event.clientX,event.clientY)],['Invert Selection (I)',()=>invertSelection().catch(editError)]);return items;};showMenu(event.clientX,event.clientY,build({}));const first=$('menu').firstChild,available=await polygonAvailability(owner);if(current()===owner&&!$('menu').hidden&&$('menu').firstChild===first)showMenu(event.clientX,event.clientY,build(available));});
     onNavigation('wheel',event=>{
       event.preventDefault();if(cameraNavigationOwned()){cancelCameraNavigation();return;}if(drag||boxDrag||selectionBusy||gizmoSession||coreNumeric||editDrag||editFinishing||!scene)return;
       const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?canvas.clientHeight:1);
@@ -42255,14 +43115,15 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       return setSplineDisplay(hash,data,false,()=>true,null,null,true);
     }
     function clearSplineOverlayPreview(hash=null){
-      let removed=false;
+      let removed=false,needSplineRefresh=false;
       for(const [k,d] of [...splineDisplays]){
         if(!d.overlayPreview||(hash&&k!==hash))continue;
         splineDisplayLookup.delete(d);splineDisplays.delete(k);queueReplicaDisplaySource(k);
         for(const b of d.buffers)releaseGPU(b);
+        if(FrameSpline.supported.has(frameNodeByHash(k)?.type))needSplineRefresh=true;
         removed=true;
       }
-      if(removed){sceneFrameDirty=true;draw(true);}
+      if(removed){sceneFrameDirty=true;if(needSplineRefresh)FrameSpline.request();draw(true);}
     }
     function updateDisplayBounds(display){
       for(let k=0;k<3;k++){
@@ -43524,10 +44385,16 @@ function FramePolygonKernel(d){
       dataTool('fields.write','Write metadata and declared non-animated scalar parameters with epoch/revision CAS; preflight every target before one native Undo transaction.',required(obj({writes:{...array(required(obj({owner:dataOwner,field:str,value:dataJSON,epoch:str,revision:dataRevision}),'owner','field','value','epoch','revision'),128),minItems:1}}),'writes'),false,a=>FrameFields.write(a.writes));
 
       register('app.describe','Discover API version, supported object parameters, units and limitations.',obj({}),true,()=>({version,help:{people:$('frame-help-people').textContent,assistants:$('frame-help-ai').textContent},applicationVersion:document.querySelector('meta[name=frame-version]').content,units:'millimetres; rotation degrees; screen CSS pixels',objects:Object.fromEntries([...FramePlugins.list().flatMap(p=>p.types),...FrameSpline.supported,'car','tree','human','group','target','infinite','render','instance','cloner','symmetry'].map(type=>[type,{name:definitions[type][0],parameters:definitions[type][2]}])),notes:['Object hash is stable across HASH save/open; UI id is session-local.','collab.join/claim/events/run coordinate chats with advisory notes, attributed requests and retry receipts; no object locks. Use explicit transform ids or api.batch for selection-dependent commands.','Calls are serialized; ordinary commands settle GPU/editor work, while authorData and fields data-only reads observe current metadata without settlement.','Use the same Undo/Redo as the UI. No arbitrary JavaScript tool.','The diagnostics.mesh geometry digest is explicit and limited to 32 MiB; topology deletion has no such cutoff.','The Plugins tab discovers static manifests; JavaScript loads only for plugins used by the scene.','glTF/GLB 2.0 uses native UV corners and per-primitive material masks; skinning/compressed extensions require baked or decompressed input.','Boolean preserves inherited nonmanifold defects and reports orientation warnings; new seam gaps still reject.','VTK uses legacy POLYDATA surfaces. 3MF supports ZIP/ZIP64, core assemblies, production part references, base materials and uniform colors; texture/gradient properties require baking.','DXF reads ASCII/binary modelspace curves and polygon surfaces, expands blocks and converts physical units/OCS; diagnostics.import lists omitted entities and approximations. Text, ACIS solids and proprietary proxy geometry require outlining or tessellation.','SVG imports native editable XZ contours in Top orientation in millimeters; text, raster images and clipping/filter effects require outlined or baked vectors.']}));
-      register('view.edgeAngles','Set or inspect unlimited Curvature tags (Angle, Bend, Gaussian) on whole objects or polygon selections. Omit enabled to inspect status.',obj({id:str,enabled:bool,mode:choice('Angle','Bend','Gaussian'),smooth:{...num,minimum:0},minRadius:{...num,minimum:0},maxAngle:{...num,minimum:0,maximum:180},retopology:bool,add:bool,tag:str,selection:bool,faces:{...array(integer,500000),minItems:1}}),false,async a=>{
+      register('view.edgeAngles','Set or inspect unlimited Curvature tags (Bend, Gaussian; optional live Retopology or Spline Patch conversion) on whole objects or polygon selections. Omit enabled to inspect status.',obj({id:str,enabled:bool,mode:choice('Bend','Gaussian'),smooth:{...num,minimum:0},convert:choice('Off','Retopology','Spline Patch'),angle:{...num,minimum:1,maximum:60},deviation:{...num,minimum:0},maxDeviation:{...num,minimum:0},retopology:bool,stop:bool,add:bool,tag:str,selection:bool,faces:{...array(integer,500000),minItems:1}}),false,async a=>{
         if(a.selection&&a.faces)fail('INVALID_ARGUMENT','Choose selection or explicit faces');
         const targetNode=a.id?resolve(a.id):(a.enabled?current():null);
         const hash=targetNode?targetNode.nativeHash:null;
+        if(a.stop){
+          const ownerHash=hash||edgeAngleStatus().id;
+          if(ownerHash)stopCurvPatch(ownerHash);
+          await waitCurvSettle();
+          return edgeAngleStatus(ownerHash);
+        }
         if(a.enabled===undefined){await waitCurvSettle();return edgeAngleStatus(hash);}
         const ownerHash=hash||edgeAngleStatus().id;
         if(!ownerHash)fail('INVALID_ARGUMENT','Choose a scene object');
@@ -43546,7 +44413,8 @@ function FramePolygonKernel(d){
             if(!mask)fail('INVALID_ARGUMENT','Select polygons or Spline Patch cells first');
           }
         }
-        setEdgeAngles(ownerHash,a.enabled,{mode:a.mode,smooth:a.smooth,minRadius:a.minRadius,maxAngle:a.maxAngle,retopology:a.retopology,add:a.add,tag:a.tag,mask});
+        const conv=a.convert!==undefined?a.convert:a.retopology===true?'Retopology':a.retopology===false?'Off':undefined;
+        setEdgeAngles(ownerHash,a.enabled,{mode:a.mode,smooth:a.smooth,convert:conv,angle:a.angle,deviation:a.deviation,maxDeviation:a.maxDeviation,add:a.add,tag:a.tag,mask});
         await waitCurvSettle();await draw(true);
         return edgeAngleStatus(ownerHash);
       });
@@ -43725,7 +44593,7 @@ function FramePolygonKernel(d){
       register('render.inspect','Read Camera viewport preview and export status.',obj({}),true,()=>renderState());
       register('scene.group','Group selected roots at the first browser row, preserving hierarchy and world transforms.',required(obj({ids:array(str,100000)}),'ids'),false,async a=>{const ns=refs(a.ids);if(!ns.length)fail('INVALID_ARGUMENT','Choose objects');const n=groupObjects(ns.map(n=>n.id));await settle();return describe(n);});
       register('scene.connect','Convert one stage and connect compatible selected object families.',required(obj({ids:array(str,100000)}),'ids'),false,async a=>{const ns=refs(a.ids);if(!ns.length||ns.some(n=>!FrameSpline.supported.has(n.type)&&!['mesh','group','instance','cloner','symmetry','car','tree','human'].includes(n.type)))fail('UNSUPPORTED','Choose convertible geometry');await choose(ns);const out=await connectObjects(ns);await settle();return {objects:describeMany(out)};});
-      register('scene.convert','One To Editable step: Unite -> evaluated polygon mesh; parametric solid -> spline patch -> polygon mesh; parametric curve -> editable spline; Instance -> independent authored hierarchy; Group, Cloner or Symmetry -> named group of editable evaluated objects.',required(obj({id:str}),'id'),false,async a=>{const n=resolve(a.id);if(n.type==='instance'){await choose([n]);const local=await unpackInstance(n);await settle();return {...describe(local),children:describeMany(children(local.id))};}if(['group','cloner','symmetry'].includes(n.type)){await choose([n]);await bakeCloner(n);await settle();return {...describe(n),children:describeMany(children(n.id))};}if(n.type==='mesh'){await choose([n]);const result=await FrameGeometry.toPatch(n);await settle();return result.type==='group'?{...describe(result),children:describeMany(children(result.id))}:describe(result);}if(!FrameSpline.supported.has(n.type)&&!['car','tree','human'].includes(n.type))fail('UNSUPPORTED','Object cannot be converted');await choose([n]);await FrameSpline.toEditable(n);await settle();await choose([n]);return describe(n);});
+      register('scene.convert','One To Editable step: Curvature Retopology/Spline Patch -> baked editable mesh/spline patch; Unite -> evaluated polygon mesh; parametric solid -> spline patch -> polygon mesh; parametric curve -> editable spline; Instance -> independent authored hierarchy; Group, Cloner or Symmetry -> named group of editable evaluated objects.',required(obj({id:str}),'id'),false,async a=>{const n=resolve(a.id);if(n.tags?.some(t=>t.kind==='curvature'&&['Retopology','Spline Patch'].includes(frameNormalizeCurvatureParams(t.params).convert))){await choose([n]);const out=await connectObjects([n]);await settle();return describe(out[0]||n);}if(n.type==='instance'){await choose([n]);const local=await unpackInstance(n);await settle();return {...describe(local),children:describeMany(children(local.id))};}if(['group','cloner','symmetry'].includes(n.type)){await choose([n]);await bakeCloner(n);await settle();return {...describe(n),children:describeMany(children(n.id))};}if(n.type==='mesh'){await choose([n]);const result=await FrameGeometry.toPatch(n);await settle();return result.type==='group'?{...describe(result),children:describeMany(children(result.id))}:describe(result);}if(!FrameSpline.supported.has(n.type)&&!['car','tree','human'].includes(n.type))fail('UNSUPPORTED','Object cannot be converted');await choose([n]);await FrameSpline.toEditable(n);await settle();await choose([n]);return describe(n);});
       register('spline.inspect','Read one authored/evaluated spline cage; optional cells returns freshly resolved editable cell loops.',required(obj({id:str,cells:bool}),'id'),true,a=>{const owner=resolve(a.id),n=FrameSpline.sourceNode(owner)||owner,d=n.splineData||FrameSpline.states.get(n.id)?.data;if(!d)fail('UNSUPPORTED','Object has no spline cage');return {owner:owner.nativeHash,id:n.nativeHash,editable:FrameSpline.isEditable(n),sources:children(n.id).filter(c=>FrameSpline.supported.has(c.type)).map(c=>c.nativeHash),data:copy(d),...a.cells?{cells:copy(FrameSpline.cells(d))}:{},report:FrameSpline.states.get(owner.id)?.report||FrameSpline.states.get(n.id)?.report||null,display:(()=>{const d=splineDisplays.get(n.nativeHash);return d?{vertices:d.vertexOffsets.size,visible:splineShown(d),sourceConsumed:!!d.consumed,hover:splineHover?.hash===n.nativeHash?splineHover.key:null,visibleHandles:d.controlKeys.filter((key,i)=>/^(h:|free:)/.test(key)&&!(d.pointFlags[i]&8))}:null;})()};});
       register('spline.replace','Replace an editable spline/patch cage in one Undo transaction. Validated by the HASH codec and shared spline kernel.',required(obj({id:str,data:anyParams}),'id','data'),false,async a=>{const owner=resolve(a.id);let n=owner;if(n.type==='spline_patch'&&children(n.id).length&&!FrameSpline.sourceNode(n))fail('INVALID_ARGUMENT','Address one editable source spline');if(!['spline','spline_patch'].includes(n.type))fail('UNSUPPORTED','Convert to an editable spline/patch first');if(!a.data.vertices||!a.data.segments||!Array.isArray(a.data.sequences))fail('INVALID_ARGUMENT','Expected vertices, segments and sequences');if(Object.keys(a.data.vertices).length>100000||Object.keys(a.data.segments).length>200000)fail('LIMIT','Cage exceeds inline limits');let data;try{data=FrameSpline.decodeShape(FrameSpline.encodeShape({type:n.type,params:n.params,data:a.data})).data;const validation=FrameSpline.K().validateSpline(data);if(!validation.ok)fail('INVALID_ARGUMENT',validation.errors.join('; '));}catch(e){fail('INVALID_ARGUMENT',e.message);}commit(()=>{if(n.type==='spline_patch')n=FrameSpline.sourceNode(n,true);n.splineData=data;n.params['angle approximation']=data.approximation?.angle||10;FrameMorph.afterEdit(n);});await settle();return describe(owner);});
       register('spline.rebuild','Rebuild a surface from source with a fresh resolver; diagnostic oracle, no source or Undo changes.',required(obj({id:str}),'id'),false,async a=>{const n=resolve(a.id);if(!FrameSpline.generators.has(n.type)&&!FrameSpline.solids.has(n.type))fail('UNSUPPORTED','A generated spline surface is required');await FrameSpline.rebuild(n);return describe(n);});
@@ -44005,7 +44873,7 @@ function FramePolygonKernel(d){
       publishTopology(renderer,[]);syncPoseWorld();await frameSelectEngineObjects();draw(true);
       return {id:created.id,hash:created.nativeHash,name:created.name,vertices:mesh.vertexCount,triangles:mesh.triangleCount};
     }
-    const api={publishPluginMesh,dropCurvature,syncCurvature,curvatureReadoutText,ensureSourceSurfaceGPU,readMeshSurfacePrediction,captureSelectedFaces,readMeshUV,previewMeshReplace,restorePreviewMesh,setSplineOverlayPreview,clearSplineOverlayPreview,polygonEdit,bendAdmission:()=>({reason:null}),setMeshCreaseAngle:(hash,angle)=>{const n=frameNodeByHash(hash);if(!framePolygonCreaseType(n?.type)||!scene)return;const owned=m=>m?.hashId===hash&&!m.replicaMatrix&&!m.replicaSource,candidate=scene.meshes[n.engineIndex],m=owned(candidate)?candidate:scene.meshes.find(owned);if(m)setPolygonCreaseAngle(m,angle);},get restoringSplines(){return splineLoadBatch;},get nativeLoading(){return splineLoadBatch||splineLoadFinalizing;},pluginCameraWGSL:CAMERA_RELATIVE_WGSL,materialHistoryReferences,snapshotComponents:()=>componentSnapshot(nodes.filter(n=>selected.has(n.id))),restoreComponents,animationFlush:async()=>{await animationSerial;await FrameMorph.flush();await FrameSpline.flush();},noteSplineTopology:(hash,edges)=>splineMaterialOrigins.set(hash,new Map([...edges].map(([a,b])=>[b,a]))),invertSelection,get polygonNavigation(){return !!polygonClickGesture;},bakeLibrary,cancelPolygonTool:()=>{if(polygonTools.mode){endPolygonTool();renderAttributes();}},polygonSelection:hash=>polygonSelection(scene.meshes.find(m=>m.hashId===hash)),splineDelta:(m,from,to)=>FM.mul(FM.inv(objectWorld(to)),FM.mul(FM.mul(objectWorld(from),m),FM.mul(FM.inv(objectWorld(from)),objectWorld(to)))),connectMeshes,connectReplicas,bakeCloner,unpackInstance,loadFileSource,retireFileSource,polygonTool,polygonAttributes,requestLibrary,loadLibraryObjects,instanceCreationFrame,orientEmptySpline:hash=>{const frame=FM.unpack(splineCreationFrame(true)),world=objectWorld(hash),parent=nativeValue(hash,'parent')?.[0];const pivot=splineCreationPivot(FM.pack(frame));frame.set(world.slice(12,15),12);putFrame(hash,'matrix',parent?FM.mul(FM.inv(objectWorld(parent)),frame):frame);putFrame(hash,'pivot',FM.unpack(pivot));FrameAuthorData.changed();syncPoseWorld();},copySelection,pasteSelection,morphInvalidate:hash=>{const state=morphStates.get(hash);if(state)state.signature=null;},duplicateRows,animationVertex,animationSelection,get animationQueue(){return animationSerial;},get replicaQueue(){return replicaQueue;},morphReferenceData,morphEnsure,morphReference,morphCapture,morphApply,syncReplicas,prepareBooleanReplicas,flushReplicaPublication,animationTransform,animationFinish,duplicateSelection,bakeBooleanMaterials,readGeometry,prepareRecognitionRemainder,evaluateBoolean,evaluateUnite,packLocalPivot:hash=>Array.from(FM.pack(objectPivot(hash))),packLocalFrame:hash=>Array.from(FM.pack(objectLocal(hash))),renderStart,renderStop,renderState,renderStatus,renderExport,resumeCameraRender,cameraSettingsChanged,viewRendering:i=>pathTracerWantsDisplay(i),reserveUIUndo,installSplineSurface,patchPreviewEligible,installPatchPreview,clearPatchPreview,setSplineDisplay,visibleSplinePoints,previewSplineData,removeSpline,updateSplineVisibility,splinePivotInFrame:(source,target)=>Array.from(FM.rigid(FM.mul(FM.inv(objectWorld(target)),FM.mul(objectWorld(source),objectPivot(source))))),splineInFrame,splineOccurrenceInFrame,splineOccurrencePivot,splineOccurrenceFrame,splineLocalFrame,splinePlanePoint,hitSpline,projectSplinePoint,refreshSplineSelection,focusSpline,focusSelection,cameraPlacement,pluginSnapshot,pluginAuthoringStamp,pluginPrepareAccuracy,pluginDisplayed,preparePluginViewport,startViewTransform,clearMotionSelection,get quantizing(){return quantize;},get dragOperation(){return lastGizmoOperation;},setSplineError,get splineDisplays(){return splineDisplays;},splineDisplaysForData:data=>splineDisplayLookup.get(data),splineCreationFrame,splineCreationPivot,initializeSplineCreation,hoverSplineAt,splineSnapPoint,infinitePlacement,initializeLight,setUVEditing,get uvEditing(){return uvEditing;},get navigationMenuSuppressed(){return navigationMenuSuppressed;},syncLights,materialDropTarget,noteUIUndo:()=>{releaseRedo();return ++transformSequence;},uiFrames:()=>poseObjects().map(o=>({hash:o.hash,navigation:cameraNavigationRevisions.get(o.hash)||0,matrix:o.matrix&&Array.from(o.matrix),pivot:o.pivot&&Array.from(o.pivot),projection:o.projection&&Array.from(o.projection)})),restoreUIFrames:(values,pivot)=>{componentPivot=pivot?Float64Array.from(pivot):null;if(!values||!scene)return;poseRecordCache=null;const owners=new Set(poseObjects().map(o=>o.hash));for(const o of values)if(owners.has(o.hash))for(const field of ['matrix','pivot','projection']){if(o[field])nativePut(scene.records,o.hash,field,FrameHash.T.float64,Float64Array.from(o[field]));else scene.records.delete(FrameHash.address(o.hash,field));}syncPoseWorld();notifyTransformUI();draw();},syncMaterials,beginSplineRecordBatch,capturePolygonSelection,restorePolygonSelection,selectMaterialPolygons,emptyMaterialMasks,copyPolygonSet,selectionName:uid=>nativeValue(uid,'name'),get materialQueue(){return appearanceQueue;},start,draw,setView,layoutChanged,setViewerMode,selectObjects,setVisibility,selectConnected,undoEdit:()=>requestHistory(true),saveHash,saveSTL,savePLY,saveVTK,save3MF,saveGLB,loadHash,syncObjects:syncNativeObjects,
+    const api={publishPluginMesh,dropCurvature,syncCurvature,waitCurvSettle,curvatureReadoutText,stopCurvPatch,curvPatchRunning,curvDefaultDeviation,bakeCurvConversion,ensureSourceSurfaceGPU,readMeshSurfacePrediction,captureSelectedFaces,readMeshUV,previewMeshReplace,restorePreviewMesh,setSplineOverlayPreview,clearSplineOverlayPreview,polygonEdit,bendAdmission:()=>({reason:null}),setMeshCreaseAngle:(hash,angle)=>{const n=frameNodeByHash(hash);if(!framePolygonCreaseType(n?.type)||!scene)return;const owned=m=>m?.hashId===hash&&!m.replicaMatrix&&!m.replicaSource,candidate=scene.meshes[n.engineIndex],m=owned(candidate)?candidate:scene.meshes.find(owned);if(m)setPolygonCreaseAngle(m,angle);},get restoringSplines(){return splineLoadBatch;},get nativeLoading(){return splineLoadBatch||splineLoadFinalizing;},pluginCameraWGSL:CAMERA_RELATIVE_WGSL,materialHistoryReferences,snapshotComponents:()=>componentSnapshot(nodes.filter(n=>selected.has(n.id))),restoreComponents,animationFlush:async()=>{await animationSerial;await FrameMorph.flush();await FrameSpline.flush();},noteSplineTopology:(hash,edges)=>splineMaterialOrigins.set(hash,new Map([...edges].map(([a,b])=>[b,a]))),invertSelection,get polygonNavigation(){return !!polygonClickGesture;},bakeLibrary,cancelPolygonTool:()=>{if(polygonTools.mode){endPolygonTool();renderAttributes();}},polygonSelection:hash=>polygonSelection(scene.meshes.find(m=>m.hashId===hash)),splineDelta:(m,from,to)=>FM.mul(FM.inv(objectWorld(to)),FM.mul(FM.mul(objectWorld(from),m),FM.mul(FM.inv(objectWorld(from)),objectWorld(to)))),connectMeshes,connectReplicas,bakeCloner,unpackInstance,loadFileSource,retireFileSource,polygonTool,polygonAttributes,requestLibrary,loadLibraryObjects,instanceCreationFrame,orientEmptySpline:hash=>{const frame=FM.unpack(splineCreationFrame(true)),world=objectWorld(hash),parent=nativeValue(hash,'parent')?.[0];const pivot=splineCreationPivot(FM.pack(frame));frame.set(world.slice(12,15),12);putFrame(hash,'matrix',parent?FM.mul(FM.inv(objectWorld(parent)),frame):frame);putFrame(hash,'pivot',FM.unpack(pivot));FrameAuthorData.changed();syncPoseWorld();},copySelection,pasteSelection,morphInvalidate:hash=>{const state=morphStates.get(hash);if(state)state.signature=null;},duplicateRows,animationVertex,animationSelection,get animationQueue(){return animationSerial;},get replicaQueue(){return replicaQueue;},morphReferenceData,morphEnsure,morphReference,morphCapture,morphApply,syncReplicas,prepareBooleanReplicas,flushReplicaPublication,animationTransform,animationFinish,duplicateSelection,bakeBooleanMaterials,readGeometry,prepareRecognitionRemainder,evaluateBoolean,evaluateUnite,packLocalPivot:hash=>Array.from(FM.pack(objectPivot(hash))),packLocalFrame:hash=>Array.from(FM.pack(objectLocal(hash))),renderStart,renderStop,renderState,renderStatus,renderExport,resumeCameraRender,cameraSettingsChanged,viewRendering:i=>pathTracerWantsDisplay(i),reserveUIUndo,installSplineSurface,patchPreviewEligible,installPatchPreview,clearPatchPreview,setSplineDisplay,visibleSplinePoints,previewSplineData,removeSpline,updateSplineVisibility,splinePivotInFrame:(source,target)=>Array.from(FM.rigid(FM.mul(FM.inv(objectWorld(target)),FM.mul(objectWorld(source),objectPivot(source))))),splineInFrame,splineOccurrenceInFrame,splineOccurrencePivot,splineOccurrenceFrame,splineLocalFrame,splinePlanePoint,hitSpline,projectSplinePoint,refreshSplineSelection,focusSpline,focusSelection,cameraPlacement,pluginSnapshot,pluginAuthoringStamp,pluginPrepareAccuracy,pluginDisplayed,preparePluginViewport,startViewTransform,clearMotionSelection,get quantizing(){return quantize;},get dragOperation(){return lastGizmoOperation;},setSplineError,get splineDisplays(){return splineDisplays;},splineDisplaysForData:data=>splineDisplayLookup.get(data),splineCreationFrame,splineCreationPivot,initializeSplineCreation,hoverSplineAt,splineSnapPoint,infinitePlacement,initializeLight,setUVEditing,get uvEditing(){return uvEditing;},get navigationMenuSuppressed(){return navigationMenuSuppressed;},syncLights,materialDropTarget,noteUIUndo:()=>{releaseRedo();return ++transformSequence;},uiFrames:()=>poseObjects().map(o=>({hash:o.hash,navigation:cameraNavigationRevisions.get(o.hash)||0,matrix:o.matrix&&Array.from(o.matrix),pivot:o.pivot&&Array.from(o.pivot),projection:o.projection&&Array.from(o.projection)})),restoreUIFrames:(values,pivot)=>{componentPivot=pivot?Float64Array.from(pivot):null;if(!values||!scene)return;poseRecordCache=null;const owners=new Set(poseObjects().map(o=>o.hash));for(const o of values)if(owners.has(o.hash))for(const field of ['matrix','pivot','projection']){if(o[field])nativePut(scene.records,o.hash,field,FrameHash.T.float64,Float64Array.from(o[field]));else scene.records.delete(FrameHash.address(o.hash,field));}syncPoseWorld();notifyTransformUI();draw();},syncMaterials,beginSplineRecordBatch,capturePolygonSelection,restorePolygonSelection,selectMaterialPolygons,emptyMaterialMasks,copyPolygonSet,selectionName:uid=>nativeValue(uid,'name'),get materialQueue(){return appearanceQueue;},start,draw,setView,layoutChanged,setViewerMode,selectObjects,setVisibility,selectConnected,undoEdit:()=>requestHistory(true),saveHash,saveSTL,savePLY,saveVTK,save3MF,saveGLB,loadHash,syncObjects:syncNativeObjects,
       pluginHistoryRecords:()=>[...metaUndo,...metaRedo].flatMap(action=>[...action.before?.objects||[],...action.after?.objects||[]].flatMap(o=>Object.values(o.authoring?.recordValues||{}))),retirePluginHistory:()=>{const stack=metaUndo.length?metaUndo:metaRedo;if(!stack.length)return false;releaseMetadataAction(stack.shift());return true;},detachInstances,pluginPivot:hash=>Array.from(objectPivot(hash)),pluginSetPivot:(hash,m)=>{putFrame(hash,'pivot',Float64Array.from(m));if(!gizmoSession&&!coreNumeric)FrameAuthorData.changed();notifyTransformUI();draw(true);},pluginMath:FM,pluginAnimationInputs,pluginSampleTransforms,pluginWorld:hash=>Array.from(objectWorld(hash)),pluginLocal:hash=>Array.from(objectLocal(hash)),pluginSetLocal:(hash,m)=>{putFrame(hash,'matrix',Float64Array.from(m));if(!gizmoSession&&!coreNumeric)FrameAuthorData.changed();syncPoseWorld();},get pluginExporting(){return !!renderExportJob;},
       pluginComponents:(hash,bounds)=>{selectionGeneration++;selectionScope='components';objectSelection=[];selectedMeshes=[];selectedMesh=null;componentPivot=null;measurementCache=coordinateCache=null;selectionBox=bounds?transformedBox(bounds,objectWorld(hash)):null;notifyTransformUI();draw(true);},
       pluginProject:p=>worldScreen(p),pluginView:()=>({index:frameViewKind(viewIndex),instance:viewIndex,shading:shadingMode,depth:renderer.depth,camera:Array.from(new Float32Array(cameraUniform(renderer.width,renderer.height))),rect:(()=>{const r=canvas.getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height};})()}),
