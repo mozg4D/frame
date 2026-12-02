@@ -68,28 +68,48 @@ export async function retopologyBrowserChecks(page){
   check('One Undo restores exact pre-retopology buffers',
     undoDiag.triangles===beforeDiag.triangles&&undoDiag.positionsSHA256===beforeDiag.positionsSHA256&&undoDiag.indicesSHA256===beforeDiag.indicesSHA256,{before:beforeDiag.triangles,undo:undoDiag.triangles});
 
-  // 3. Interactive Attributes dialog: live preview -> Cancel restores untouched (0 Undo), then Apply commits 1 Undo!
+  // 3. Interactive Attributes dialog: ONLY angle ° and deviation mm (zero clutter/buttons/outputs), live apply, Cancel restores untouched!
   const uiRes=await page.evaluate(async([hash,faces])=>{
     const owner=nodes.find(n=>n.nativeHash===hash);
     await frameAI.call('scene.select',{ids:[hash]});
     await FrameGeometry.retopoDialog(owner,faces);
     await FrameGeometry.flush();
-    const statusPreview=document.querySelector('[data-retopo-status]')?.textContent||'';
-    const creaseRow=document.querySelector('[data-retopo="crease"]')?.closest('.attr-row')?.getBoundingClientRect();
-    const statusBox=document.querySelector('[data-retopo-status]')?.getBoundingClientRect();
-    const btnRow=document.querySelector('[data-retopo-apply]')?.closest('.attr-row')?.getBoundingClientRect();
-    const noOverlap=!!(creaseRow&&statusBox&&btnRow&&statusBox.top>=creaseRow.bottom-0.5&&btnRow.top>=statusBox.bottom-0.5);
+    const labels=[...document.querySelectorAll('#attrContent .attr-lab')].map(el=>el.textContent.trim());
+    const outputs=document.querySelectorAll('#attrContent output').length;
+    const buttons=document.querySelectorAll('#attrContent button').length;
     const trisPreview=frameEngine.scene.meshes.find(m=>m.hashId===hash)?.triangleCount;
-    await FrameGeometry.endRetopo(false); // Cancel!
+    await FrameGeometry.endRetopo(false); // Cancel restores exact original mesh (0 Undo)!
     const trisAfterCancel=frameEngine.scene.meshes.find(m=>m.hashId===hash)?.triangleCount;
     await FrameGeometry.retopoDialog(owner,faces);
     await FrameGeometry.flush();
-    await FrameGeometry.endRetopo(true); // Apply!
+    await FrameGeometry.endRetopo(true); // Commit in 1 Undo!
     const trisAfterApply=frameEngine.scene.meshes.find(m=>m.hashId===owner.nativeHash)?.triangleCount;
-    return {statusPreview,noOverlap,trisPreview,trisAfterCancel,trisAfterApply};
+    return {labels,outputs,buttons,trisPreview,trisAfterCancel,trisAfterApply};
   },[hoodHash,selFaces]);
-  check('Interactive Retopology preview shows live result without overlap, Cancel restores exact mesh, Apply commits cleanly',
-    uiRes.statusPreview.includes('locked')&&uiRes.noOverlap&&uiRes.trisPreview<3200&&uiRes.trisAfterCancel===3200&&uiRes.trisAfterApply<3200,uiRes);
+  check('Interactive Retopology Attributes shows ONLY angle ° and deviation mm (zero clutter/buttons), Cancel restores, commit keeps result',
+    uiRes.labels.join(',')==='angle °,deviation mm'&&uiRes.outputs===0&&uiRes.buttons===0&&uiRes.trisPreview<3200&&uiRes.trisAfterCancel===3200&&uiRes.trisAfterApply<3200,uiRes);
+
+  // 4. Flipped-triangle indifference: 50% flipped triangles produce same 2 smooth sheets & manifold output!
+  await call('scene.new');
+  const flippedIdx=indices.slice();
+  for(let f=0;f<flippedIdx.length/3;f++)if(f%2===1){const t=flippedIdx[f*3+1];flippedIdx[f*3+1]=flippedIdx[f*3+2];flippedIdx[f*3+2]=t;}
+  const fHood=await call('mesh.create',{name:'Flipped Hood',vertices,indices:flippedIdx});
+  const fRes=await call('mesh.retopologize',{id:fHood.hash,faces:selFaces,angle:10,deviation:0.8,creaseAngle:15});
+  const fTopo=(await call('mesh.inspect',{id:fRes.object.hash,topology:true,faces:[0]})).topology;
+  check('50% flipped triangles retopologize cleanly with identical 2 sheets and zero nonmanifold edges',
+    fRes.report.sheets===2&&fRes.report.lockedEdgesPreserved===fRes.report.lockedEdges&&fTopo.nonmanifold.length===0,{report:fRes.report,nonmanifold:fTopo.nonmanifold.length});
+
+  // 5. 1000x world scale + flat subdivided plane collapses to minimal boundary-only triangulation!
+  await call('scene.new');
+  const flatV=[],flatI=[];
+  const N=20;
+  for(let j=0;j<=N;j++)for(let i=0;i<=N;i++)flatV.push((i/N-0.5)*1.0,0,(j/N-0.5)*1.0); // 1m in local units -> 1000 mm in world!
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){const a=j*(N+1)+i,b=a+1,c=a+N+1,d=c+1;flatI.push(a,c,b,b,c,d);}
+  const flatMesh=await call('mesh.create',{name:'Scaled Flat Plane',vertices:flatV,indices:flatI});
+  await call('transform.apply',{ids:[flatMesh.hash],size:[1000,0,1000]});
+  const flatRet=await call('mesh.retopologize',{id:flatMesh.hash,angle:10,deviation:1.0});
+  check('Flat 800-tri plane at 1000x world scale collapses all interior vertices to minimal boundary triangulation',
+    flatRet.report.inputTriangles===800&&flatRet.report.outputTriangles<=82&&flatRet.report.maxDeviation<0.05,flatRet.report);
 
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__retopoGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});

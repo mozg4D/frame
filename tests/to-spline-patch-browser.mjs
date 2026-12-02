@@ -94,37 +94,55 @@ export async function toSplinePatchBrowserChecks(page){
   const undoScene=await call('scene.inspect');
   check('One Undo removes Variant B sibling Spline Patch cleanly',undoScene.objects.length===1&&undoScene.objects[0].hash===hood2.hash&&undoScene.objects[0].type==='mesh');
 
-  // 4. Interactive Attributes UI: live progress readout, live spline overlay preview, cooperative Stop, Cancel & Apply!
+  // 4. Interactive Attributes UI: ONLY max deviation mm + disappearing Stop button, live Spline Patch, editing max deviation restarts fitting!
   await call('scene.new');
   const hood3=await call('mesh.create',{name:'Interactive Hood',...makeHood(20,20)});
   const ui=await page.evaluate(async hash=>{
     const owner=nodes.find(n=>n.nativeHash===hash);
     await frameAI.call('scene.select',{ids:[hash]});
-    // First test Cancel: leaves mesh untouched and clears overlay.
     await FrameGeometry.patchDialog(owner,null,'freeform');
-    await new Promise(r=>setTimeout(r,700));
-    const hasOverlay=!!frameEngine.splineDisplays.get(hash)?.overlayPreview;
-    const midStatus=document.querySelector('[data-patch-status]')?.textContent||'';
-    const timeRow=document.querySelector('[data-patch="timeLimit"]')?.closest('.attr-row')?.getBoundingClientRect();
-    const statusBox=document.querySelector('[data-patch-status]')?.getBoundingClientRect();
-    const btnRow=document.querySelector('[data-patch-apply]')?.closest('.attr-row')?.getBoundingClientRect();
-    const noOverlap=!!(timeRow&&statusBox&&btnRow&&statusBox.top>=timeRow.bottom-0.5&&btnRow.top>=statusBox.bottom-0.5);
-    FrameGeometry.endPatch(false);
-    const clearedOnCancel=!frameEngine.splineDisplays.get(hash)?.overlayPreview;
-    const stillMesh=owner.type==='mesh';
-
-    // Now test Stop + Apply!
-    await FrameGeometry.patchDialog(owner,null,'freeform');
-    await new Promise(r=>setTimeout(r,700));
-    FrameGeometry.stopPatch();
+    const labelsRunning=[...document.querySelectorAll('#attrContent .attr-lab')].map(el=>el.textContent.trim()).filter(Boolean);
+    const outputsRunning=document.querySelectorAll('#attrContent output').length;
+    const buttonsRunning=[...document.querySelectorAll('#attrContent button')].filter(b=>!b.closest('[hidden]')).map(b=>b.textContent.trim());
+    // Wait until solver finishes (or 3s) so Stop disappears when nothing left to optimize!
+    const deadline=performance.now()+6000;
+    while(!document.querySelector('[data-patch-stop-row]')?.hidden&&performance.now()<deadline){
+      await new Promise(r=>setTimeout(r,80));
+    }
+    const stopHiddenDone=!!document.querySelector('[data-patch-stop-row]')?.hidden;
+    const liveInstalledType=owner.type;
+    // Edit max deviation mm -> fitting must restart cleanly and update in place!
+    const inp=document.querySelector('[data-patch="deviation"]');
+    const beforeVal=inp?.value||'';
+    let restarted=false;
+    if(inp){
+      inp.focus();inp.value='2.5';
+      inp.dispatchEvent(new Event('input',{bubbles:true}));
+      inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+      restarted=!document.querySelector('[data-patch-stop-row]')?.hidden;
+    }
     await FrameGeometry.flush();
-    const stoppedStatus=document.querySelector('[data-patch-status]')?.textContent||'';
+    const stopHiddenAfterRestart=!!document.querySelector('[data-patch-stop-row]')?.hidden;
     const applied=await FrameGeometry.endPatch(true);
-    const clearedOnApply=!frameEngine.splineDisplays.get(hash)?.overlayPreview;
-    return {hasOverlay,midStatus,noOverlap,clearedOnCancel,stillMesh,stoppedStatus,appliedType:applied?.node?.type,clearedOnApply};
+    return {labelsRunning,outputsRunning,buttonsRunning,stopHiddenDone,liveInstalledType,beforeVal,restarted,stopHiddenAfterRestart,appliedType:applied?.node?.type};
   },hood3.hash);
-  check('Interactive To Spline Patch UI streams progress & overlay preview without overlap, supports Cancel, Stop, and Apply',
-    ui.hasOverlay&&ui.midStatus.includes('patches')&&ui.noOverlap&&ui.clearedOnCancel&&ui.stillMesh&&ui.appliedType==='spline_patch'&&ui.clearedOnApply,ui);
+  check('Interactive To Spline Patch UI has ONLY max deviation mm + disappearing Stop, installs live, and restarts on deviation edit',
+    ui.labelsRunning.join(',')==='max deviation mm'&&ui.outputsRunning===0&&ui.buttonsRunning.join(',')==='Stop'&&
+    ui.stopHiddenDone&&ui.liveInstalledType==='spline_patch'&&ui.restarted&&ui.stopHiddenAfterRestart&&ui.appliedType==='spline_patch',ui);
+
+  // 5. Flipped-triangle + 1000x world-scale indifference!
+  await call('scene.new');
+  const hRaw=makeHood(20,20);
+  const scaledV=hRaw.vertices.map(x=>x*0.001); // 1/1000 local, scaled 1000x in world!
+  const flippedI=hRaw.indices.slice();
+  for(let f=0;f<flippedI.length/3;f++)if(f%2===1){const t=flippedI[f*3+1];flippedI[f*3+1]=flippedI[f*3+2];flippedI[f*3+2]=t;}
+  const fHood=await call('mesh.create',{name:'Scaled Flipped Hood',vertices:scaledV,indices:flippedI});
+  const fSize=fHood.bounds.max.map((v,i)=>(v-fHood.bounds.min[i])*1000);
+  await call('transform.apply',{ids:[fHood.hash],size:fSize});
+  const fPatch=await call('mesh.toSplinePatch',{id:fHood.hash,deviation:1.0,creaseAngle:15,timeLimit:5});
+  check('50% flipped triangles at 1000x world scale convert to accurate Spline Patch within 1.0 mm',
+    fPatch.type==='spline_patch'&&!fPatch.buildError&&fPatch.spline.cells>0&&fPatch.spline.cells<=48&&fPatch.report.maxDeviation<=1.0,
+    {cells:fPatch.spline?.cells,report:fPatch.report});
 
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__patchGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});
