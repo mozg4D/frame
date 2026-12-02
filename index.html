@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 02 dec 18:15">
+<meta name="frame-version" content="2026 02 dec 19:48">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -31406,25 +31406,34 @@ window.frameEngine=(()=>{
       }
     `;
     const CURV_TRIII_WGSL=`
-      struct CurvTriII{valid:u32,e:f32,f:f32,g:f32,uT:vec3f,vT:vec3f,nT:vec3f,a2:f32}
-      fn curvTriII(p0:vec3f,p1:vec3f,p2:vec3f,n0:vec3f,n1:vec3f,n2:vec3f)->CurvTriII{
+      struct CurvGeomParams{counts:vec4u,geom:vec4f}
+      struct CurvTriII{valid:u32,e:f32,f:f32,g:f32,uT:vec3f,vT:vec3f,nT:vec3f,a2:f32,qShape:f32}
+      fn curvTriII(p0:vec3f,p1:vec3f,p2:vec3f,n0:vec3f,n1:vec3f,n2:vec3f,minArea2:f32)->CurvTriII{
         let e0=p2-p1;let e1=p0-p2;let e2=p1-p0;
         let nRaw=cross(p1-p0,p2-p0);let a2=length(nRaw);
         let l0=dot(e0,e0);let l1=dot(e1,e1);let l2=dot(e2,e2);
         let maxL2=max(l0,max(l1,l2));let minL2=min(l0,min(l1,l2));
-        if(!(a2>1e-5*maxL2)||!(a2>1e-24)||!(minL2>1e-8*maxL2)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.);}
+        if(!(a2>minArea2)||!(a2>5e-3*maxL2)||!(minL2>1e-6*maxL2)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.,0.);}
         let nT=nRaw/a2;
-        let an0=select(n0,-n0,dot(n0,nT)<0.);
-        let an1=select(n1,-n1,dot(n1,nT)<0.);
-        let an2=select(n2,-n2,dot(n2,nT)<0.);
+        let ratio=a2/maxL2;
+        let qShape=smoothstep(.005,.08,ratio);
+        var an0=select(n0,-n0,dot(n0,nT)<0.);
+        var an1=select(n1,-n1,dot(n1,nT)<0.);
+        var an2=select(n2,-n2,dot(n2,nT)<0.);
+        // Prevent bevel-dominated outlier corners (especially on skinny rim slivers) from injecting fake spikes across flat triangles.
+        let cLo=mix(.94,.86,qShape);
+        let cHi=mix(.985,.94,qShape);
+        an0=normalize(mix(nT,an0,smoothstep(cLo,cHi,dot(an0,nT))));
+        an1=normalize(mix(nT,an1,smoothstep(cLo,cHi,dot(an1,nT))));
+        an2=normalize(mix(nT,an2,smoothstep(cLo,cHi,dot(an2,nT))));
         let dn0=an2-an1;let dn1=an0-an2;let dn2=an1-an0;
         var longE=e0;
         if(l1>l0&&l1>=l2){longE=e1;}else if(l2>l0&&l2>l1){longE=e2;}
         let longLen=length(longE);
-        if(!(longLen>1e-20)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.);}
+        if(!(longLen>1e-20)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.,0.);}
         let uT=longE/longLen;let vT=cross(nT,uT);
         let dnMax=max(dot(dn0,dn0),max(dot(dn1,dn1),dot(dn2,dn2)));
-        if(dnMax<1e-8){return CurvTriII(1u,0.,0.,0.,uT,vT,nT,a2);}
+        if(dnMax<1e-8){return CurvTriII(1u,0.,0.,0.,uT,vT,nT,a2,qShape);}
         let es=array<vec3f,3>(e0,e1,e2);
         let dns=array<vec3f,3>(dn0,dn1,dn2);
         var m00=0.;var m01=0.;var m22=0.;
@@ -31440,12 +31449,13 @@ window.frameEngine=(()=>{
           }
         }
         let D=m00*m22-m01*m01;let m11=m00+m22;
-        if(!(D>1e-5*m00*m22)||!(m00>1e-12)||!(m22>1e-12)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.);}
+        if(!(D>0.015*m00*m00)||!(m00>1e-12)||!(m22>0.02*m00)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.,0.);}
+        let qCond=smoothstep(.015,.08,D/(m00*m00));
         let x1=(m00*m22*r1-m01*(m22*r0+m00*r2))/(m11*D);
         let x0=(r0-m01*x1)/m00;
         let x2=(r2-m01*x1)/m22;
-        if(!(abs(x0)<1e9&&abs(x1)<1e9&&abs(x2)<1e9)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.);}
-        return CurvTriII(1u,x0,x1,x2,uT,vT,nT,a2);
+        if(!(abs(x0)<1e9&&abs(x1)<1e9&&abs(x2)<1e9)){return CurvTriII(0u,0.,0.,0.,vec3f(0.),vec3f(0.),vec3f(0.),0.,0.);}
+        return CurvTriII(1u,x0,x1,x2,uT,vT,nT,a2,qShape*qCond);
       }
       fn curvEigen2(a:f32,b:f32,c:f32)->vec3f{
         let H=.5*(a+c);let d=.5*(a-c);let r=sqrt(d*d+b*b);
@@ -31458,7 +31468,7 @@ window.frameEngine=(()=>{
         fn curvTriN(tri:u32)->vec3f{
           let p0=getPos(getIdx(tri*3u));let p1=getPos(getIdx(tri*3u+1u));let p2=getPos(getIdx(tri*3u+2u));
           let n=cross(p1-p0,p2-p0);let l=length(n);
-          return select(vec3f(0.),n/l,l>1e-24);
+          return select(vec3f(0.),n/l,l>params.geom.z);
         }
         fn curvNeighborSign(c:u32,v:u32,side:u32)->vec2u{
           let edge=select(c,c/3u*3u+(c+2u)%3u,side==1u);
@@ -31474,7 +31484,7 @@ window.frameEngine=(()=>{
             if(o==0u||(fl&14u)!=0u){return vec2u(0xffffffffu,0u);}
             let m=select(r,o-1u,edge==r);
           `}
-          let creaseCos=bitcast<f32>(counts.w);
+          let creaseCos=params.geom.y;
           let sameDir=getIdx(edge)==getIdx(m);
           if(creaseCos<-1.5){
             if((fl&1u)!=0u){return vec2u(0xffffffffu,0u);}
@@ -31544,31 +31554,42 @@ window.frameEngine=(()=>{
         }
       `;
     }
-    function curvNelsonMaxWGSL(paged){
+    function curvNormalWGSL(paged){
       return `${CURV_SHARED_WGSL}
+        struct CurvGeomParams{counts:vec4u,geom:vec4f}
         @group(0) @binding(0) var ${paged?'positions:texture_2d_array<u32>':'<storage,read> positions:array<f32>'};
         @group(0) @binding(1) var ${paged?'indices:texture_2d_array<u32>':'<storage,read> indices:array<u32>'};
         @group(0) @binding(2) var ${paged?'corners:texture_2d_array<u32>':'<storage,read> rep:array<u32>'};
         ${paged?'':'@group(0) @binding(3) var<storage,read> other:array<u32>;@group(0) @binding(4) var<storage,read> flags:array<u32>;'}
-        @group(0) @binding(5) var ${paged?'cornerData:texture_storage_2d_array<r32uint,read_write>':'<storage,read_write> cornerData:array<vec2u>'};
-        @group(0) @binding(6) var<uniform> counts:vec4u;
+        ${paged?'@group(0) @binding(5) var cornerData:texture_storage_2d_array<r32uint,read_write>;':'@group(0) @binding(5) var<storage,read> renderIndices:array<u32>;'}
+        @group(0) @binding(6) var ${paged?'normOut:texture_storage_2d_array<r32uint,read_write>':'<storage,read_write> normOut:array<vec4f>'};
+        @group(0) @binding(7) var<uniform> params:CurvGeomParams;
         fn getPos(v:u32)->vec3f{${paged?'return pos(positions,v);':'let o=v*3u;return vec3f(positions[o],positions[o+1u],positions[o+2u]);'}}
         fn getIdx(c:u32)->u32{return ${paged?'scalar(indices,c)':'indices[c]'};}
-        fn setCorner(c:u32,val:vec2u){${paged?'putRG(cornerData,c,val);':'cornerData[c]=val;'}}
         ${curvNeighborSignWGSL(paged)}
         @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
-          let root=linear(id,groups);if(root>=counts.z){return;}
+          let root=linear(id,groups);if(root>=params.counts.z){return;}
           let v=getIdx(root);let pv=getPos(v);
+          let minA=params.geom.z;
           let b0=root/3u*3u;
           let e10=getPos(getIdx(b0+(root+1u)%3u))-pv;
           let e20=getPos(getIdx(b0+(root+2u)%3u))-pv;
           let cr0=cross(e10,e20);let cl0=length(cr0);
           let d10=dot(e10,e10);let d20=dot(e20,e20);
-          var maxD=select(0.,max(d10,d20),cl0>1e-24);
+          let mL0=max(d10,d20);let nL0=min(d10,d20);
+          let ok0=cl0>minA&&cl0>1e-4*mL0&&nL0>1e-7*mL0;
+          var areaSum=select(vec3f(0.),cr0,ok0);
+          var aSum=select(vec3f(0.),(cr0/max(cl0,1e-24))*atan2(cl0,dot(e10,e20)),cl0>1e-24&&d10>1e-24&&d20>1e-24);
+          var totalA2=select(0.,cl0,ok0);
+          var maxA2=select(0.,cl0,ok0);
+          var minA2=select(1e30,cl0,ok0);
+          var maxD=select(0.,mL0,ok0);
+          var validCnt=select(0u,1u,ok0);
           var closed0=false;
           for(var side=0u;side<2u;side++){
             if(closed0){break;}
-            var prev=root;var step=curvNeighborSign(root,v,side);var cur=step.x;var guard=0u;
+            var prev=root;var step=curvNeighborSign(root,v,side);var cur=step.x;
+            var sgn=select(1.,-1.,step.y!=0u);var guard=0u;
             loop{
               if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed0=true;}break;}
               if(cur<root){return;}
@@ -31576,19 +31597,30 @@ window.frameEngine=(()=>{
               let b=cur/3u*3u;
               let e1=getPos(getIdx(b+(cur+1u)%3u))-pv;
               let e2=getPos(getIdx(b+(cur+2u)%3u))-pv;
-              let cl=length(cross(e1,e2));
-              if(cl>1e-24){maxD=max(maxD,max(dot(e1,e1),dot(e2,e2)));}
+              let cr=cross(e1,e2);let cl=length(cr);
+              let d1=dot(e1,e1);let d2=dot(e2,e2);
+              let mL=max(d1,d2);let nL=min(d1,d2);
+              if(cl>minA&&cl>1e-4*mL&&nL>1e-7*mL){
+                areaSum+=cr*sgn;totalA2+=cl;
+                maxA2=max(maxA2,cl);minA2=min(minA2,cl);maxD=max(maxD,mL);validCnt++;
+              }
+              if(cl>1e-24&&d1>1e-24&&d2>1e-24){aSum+=((cr*sgn)/cl)*atan2(cl,dot(e1,e2));}
               let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
               let following=select(a,b2,a.x==prev);
+              if(following.y!=0u){sgn=-sgn;}
               prev=cur;cur=following.x;
             }
           }
+          let domLen=length(areaSum);let aLen=length(aSum);
+          let nDom=select(select(vec3f(0.,0.,1.),aSum/aLen,aLen>1e-20),areaSum/domLen,domLen>1e-20);
           let dMin=maxD*0.04;
-          var nSum=vec3f(0.);var aSum=vec3f(0.);
-          if(cl0>1e-24&&d10>1e-24&&d20>1e-24){
+          var nBiSum=vec3f(0.);var nNMSum=vec3f(0.);var minDot=1.;
+          if(ok0){
+            let nj=cr0/cl0;let cj=dot(nj,nDom);
+            minDot=min(minDot,cj);
+            if(cj>=.72){nBiSum+=nj*(cl0*exp(-max(0.,1.-cj)/.025));}
             let d1e=max(d10,dMin);let d2e=max(d20,dMin);
-            if(cl0>1e-5*max(d10,d20)){nSum+=cr0/(d1e*d2e);}
-            aSum+=(cr0/cl0)*atan2(cl0,dot(e10,e20));
+            nNMSum+=cr0/(d1e*d2e);
           }
           var closed=false;
           for(var side=0u;side<2u;side++){
@@ -31603,10 +31635,13 @@ window.frameEngine=(()=>{
               let e2=getPos(getIdx(b+(cur+2u)%3u))-pv;
               let cr=cross(e1,e2);let cl=length(cr);
               let d1=dot(e1,e1);let d2=dot(e2,e2);
-              if(cl>1e-24&&d1>1e-24&&d2>1e-24){
+              let mL=max(d1,d2);let nL=min(d1,d2);
+              if(cl>minA&&cl>1e-4*mL&&nL>1e-7*mL){
+                let crS=cr*sgn;let nj=crS/cl;let cj=dot(nj,nDom);
+                minDot=min(minDot,cj);
+                if(cj>=.72){nBiSum+=nj*(cl*exp(-max(0.,1.-cj)/.025));}
                 let d1e=max(d1,dMin);let d2e=max(d2,dMin);
-                if(cl>1e-5*max(d1,d2)){nSum+=(cr*sgn)/(d1e*d2e);}
-                aSum+=((cr*sgn)/cl)*atan2(cl,dot(e1,e2));
+                nNMSum+=crS/(d1e*d2e);
               }
               let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
               let following=select(a,b2,a.x==prev);
@@ -31614,23 +31649,143 @@ window.frameEngine=(()=>{
               prev=cur;cur=following.x;
             }
           }
-          let nl=length(nSum);let al=length(aSum);
-          let nFinal=select(select(vec3f(0.,0.,1.),aSum/al,al>1e-20),nSum/nl,nl>1e-20);
-          let rec=vec2u(root+1u,curvEncodeOct(nFinal));
-          setCorner(root,rec);
-          var closed2=false;
+          let biLen=length(nBiSum);let nmLen=length(nNMSum);
+          let nBi=select(nDom,nBiSum/biLen,biLen>1e-20);
+          let nNM=select(nBi,nNMSum/nmLen,nmLen>1e-20);
+          let aRatio=select(0.,minA2/maxA2,maxA2>1e-24&&validCnt>0u);
+          let tNM=smoothstep(.955,.975,minDot)*smoothstep(.10,.25,aRatio);
+          let nMix=mix(nBi,nNM,tNM);let mixLen=length(nMix);
+          let nFinal=select(nBi,nMix/mixLen,mixLen>1e-20);
+          let outVal=vec4f(nFinal,max(totalA2*(1./6.),minA));
+          ${paged?`
+            putRGBA(normOut,root,bitcast<vec4u>(outVal));
+            let tagRec=vec2u(root+1u,0u);
+            putRG(cornerData,root,tagRec);
+            var closed2=false;
+            for(var side=0u;side<2u;side++){
+              if(closed2){break;}
+              var prev=root;var cur=curvNeighborSign(root,v,side).x;var guard=0u;
+              loop{
+                if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed2=true;}break;}
+                guard++;
+                putRG(cornerData,cur,tagRec);
+                let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
+                let following=select(a,b2,a.x==prev);
+                prev=cur;cur=following.x;
+              }
+            }
+          `:`
+            normOut[renderIndices[root]]=outVal;
+            var closed2=false;
+            for(var side=0u;side<2u;side++){
+              if(closed2){break;}
+              var prev=root;var cur=curvNeighborSign(root,v,side).x;var guard=0u;
+              loop{
+                if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed2=true;}break;}
+                guard++;
+                normOut[renderIndices[cur]]=outVal;
+                let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
+                let following=select(a,b2,a.x==prev);
+                prev=cur;cur=following.x;
+              }
+            }
+          `}
+        }
+      `;
+    }
+    function curvSmoothNormalWGSL(paged){
+      return `${CURV_SHARED_WGSL}
+        struct CurvGeomParams{counts:vec4u,geom:vec4f}
+        @group(0) @binding(0) var ${paged?'positions:texture_2d_array<u32>':'<storage,read> positions:array<f32>'};
+        @group(0) @binding(1) var ${paged?'indices:texture_2d_array<u32>':'<storage,read> indices:array<u32>'};
+        @group(0) @binding(2) var ${paged?'corners:texture_2d_array<u32>':'<storage,read> rep:array<u32>'};
+        ${paged?'':'@group(0) @binding(3) var<storage,read> other:array<u32>;@group(0) @binding(4) var<storage,read> flags:array<u32>;'}
+        ${paged?'@group(0) @binding(5) var cornerData:texture_2d_array<u32>;':'@group(0) @binding(5) var<storage,read> renderIndices:array<u32>;'}
+        @group(0) @binding(6) var ${paged?'normIn:texture_2d_array<u32>':'<storage,read> normIn:array<vec4f>'};
+        @group(0) @binding(7) var ${paged?'normOut:texture_storage_2d_array<r32uint,read_write>':'<storage,read_write> normOut:array<vec4f>'};
+        @group(0) @binding(8) var<uniform> params:CurvGeomParams;
+        @group(0) @binding(9) var<uniform> smoothParams:vec4f;
+        fn getPos(v:u32)->vec3f{${paged?'return pos(positions,v);':'let o=v*3u;return vec3f(positions[o],positions[o+1u],positions[o+2u]);'}}
+        fn getIdx(c:u32)->u32{return ${paged?'scalar(indices,c)':'indices[c]'};}
+        fn getNorm(c:u32)->vec4f{${paged?'let r=scalar(cornerData,c*2u);if(r==0u){return vec4f(0.,0.,1.,0.);}return bitcast<vec4f>(vector(normIn,r-1u));':'return normIn[renderIndices[c]];'}}
+        ${curvNeighborSignWGSL(paged)}
+        fn accNormNbr(cN:u32,pv:vec3f,nv:vec3f,inv2s2:f32,nGate:f32,nAcc:ptr<function,vec3f>){
+          let q=getPos(getIdx(cN));let d=q-pv;let d2=dot(d,d);
+          if(!(d2>1e-24)||d2>smoothParams.y){return;}
+          let rec=getNorm(cN);let aq=rec.w;
+          if(!(aq>0.)||dot(rec.xyz,rec.xyz)<.5){return;}
+          let nq=select(rec.xyz,-rec.xyz,dot(rec.xyz,nv)<0.);
+          let cDot=dot(nq,nv);
+          if(cDot<nGate){return;}
+          let ws=exp(-d2*inv2s2);
+          let wn=exp(-max(0.,1.-cDot)/smoothParams.z);
+          let dn=dot(d,nv);
+          let wz=exp(-(dn*dn)/(d2*smoothParams.w));
+          let w=.5*aq*ws*wn*wz;
+          if(w>1e-24){*nAcc+=nq*w;}
+        }
+        fn accNormTri(c:u32,pv:vec3f,nv:vec3f,inv2s2:f32,nGate:f32,nAcc:ptr<function,vec3f>){
+          let b=c/3u*3u;
+          let nT=curvTriN(c/3u);
+          if(dot(nT,nT)<.5||abs(dot(nT,nv))<nGate){return;}
+          accNormNbr(b+(c+1u)%3u,pv,nv,inv2s2,nGate,nAcc);
+          accNormNbr(b+(c+2u)%3u,pv,nv,inv2s2,nGate,nAcc);
+        }
+        @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
+          let root=linear(id,groups);if(root>=params.counts.z){return;}
+          let v=getIdx(root);
+          ${paged?'if(scalar(cornerData,root*2u)!=root+1u){return;}':`
+            var closed0=false;
+            for(var side=0u;side<2u;side++){
+              if(closed0){break;}
+              var prev=root;var cur=curvNeighborSign(root,v,side).x;var guard=0u;
+              loop{
+                if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed0=true;}break;}
+                if(cur<root){return;}
+                guard++;
+                let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
+                let following=select(a,b2,a.x==prev);
+                prev=cur;cur=following.x;
+              }
+            }
+          `}
+          let pv=getPos(v);let selfRec=getNorm(root);
+          let nv=selfRec.xyz;let av=max(selfRec.w,params.geom.z);
+          let inv2s2=.5/max(smoothParams.x,1e-12);
+          let nGate=max(params.geom.y,.80);
+          var nAcc=nv*av;
+          accNormTri(root,pv,nv,inv2s2,nGate,&nAcc);
+          var closed=false;
           for(var side=0u;side<2u;side++){
-            if(closed2){break;}
+            if(closed){break;}
             var prev=root;var cur=curvNeighborSign(root,v,side).x;var guard=0u;
             loop{
-              if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed2=true;}break;}
+              if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed=true;}break;}
               guard++;
-              setCorner(cur,rec);
+              accNormTri(cur,pv,nv,inv2s2,nGate,&nAcc);
               let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
               let following=select(a,b2,a.x==prev);
               prev=cur;cur=following.x;
             }
           }
+          let nLen=length(nAcc);
+          let outVal=vec4f(select(nv,nAcc/nLen,nLen>1e-20),selfRec.w);
+          ${paged?'putRGBA(normOut,root,bitcast<vec4u>(outVal));':`
+            normOut[renderIndices[root]]=outVal;
+            var closedW=false;
+            for(var side=0u;side<2u;side++){
+              if(closedW){break;}
+              var prev=root;var cur=curvNeighborSign(root,v,side).x;var guard=0u;
+              loop{
+                if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closedW=true;}break;}
+                guard++;
+                normOut[renderIndices[cur]]=outVal;
+                let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
+                let following=select(a,b2,a.x==prev);
+                prev=cur;cur=following.x;
+              }
+            }
+          `}
         }
       `;
     }
@@ -31640,27 +31795,26 @@ window.frameEngine=(()=>{
         @group(0) @binding(1) var ${paged?'indices:texture_2d_array<u32>':'<storage,read> indices:array<u32>'};
         @group(0) @binding(2) var ${paged?'corners:texture_2d_array<u32>':'<storage,read> rep:array<u32>'};
         ${paged?'':'@group(0) @binding(3) var<storage,read> other:array<u32>;@group(0) @binding(4) var<storage,read> flags:array<u32>;'}
-        @group(0) @binding(5) var ${paged?'cornerData:texture_2d_array<u32>':'<storage,read> cornerData:array<vec2u>'};
-        ${paged?'':'@group(0) @binding(6) var<storage,read> renderIndices:array<u32>;'}
+        ${paged?'@group(0) @binding(5) var cornerData:texture_2d_array<u32>;':'@group(0) @binding(5) var<storage,read> renderIndices:array<u32>;'}
+        @group(0) @binding(6) var ${paged?'normIn:texture_2d_array<u32>':'<storage,read> normIn:array<vec4f>'};
         @group(0) @binding(7) var ${paged?'curvOut:texture_storage_2d_array<r32uint,read_write>':'<storage,read_write> curvOut:array<vec4f>'};
-        @group(0) @binding(8) var<uniform> counts:vec4u;
+        @group(0) @binding(8) var<uniform> params:CurvGeomParams;
         fn getPos(v:u32)->vec3f{${paged?'return pos(positions,v);':'let o=v*3u;return vec3f(positions[o],positions[o+1u],positions[o+2u]);'}}
         fn getIdx(c:u32)->u32{return ${paged?'scalar(indices,c)':'indices[c]'};}
-        fn getFan(c:u32)->u32{return ${paged?'scalar(cornerData,c*2u)':'cornerData[c].x'};}
-        fn getSmoothN(c:u32)->u32{return ${paged?'scalar(cornerData,c*2u+1u)':'cornerData[c].y'};}
+        fn getNorm(c:u32)->vec4f{${paged?'let r=scalar(cornerData,c*2u);if(r==0u){return vec4f(0.,0.,1.,0.);}return bitcast<vec4f>(vector(normIn,r-1u));':'return normIn[renderIndices[c]];'}}
         ${curvNeighborSignWGSL(paged)}
-        fn accCorner(c:u32,pv:vec3f,nv:vec3f,uv:vec3f,vv:vec3f,acc:ptr<function,vec4f>){
+        fn accCorner(c:u32,pv:vec3f,nv:vec3f,uv:vec3f,vv:vec3f,nGate:f32,acc:ptr<function,vec4f>){
           let base=c/3u*3u;
           let p0=getPos(getIdx(base));let p1=getPos(getIdx(base+1u));let p2=getPos(getIdx(base+2u));
-          let n0=curvDecodeOct(unpack2x16snorm(getSmoothN(base)));
-          let n1=curvDecodeOct(unpack2x16snorm(getSmoothN(base+1u)));
-          let n2=curvDecodeOct(unpack2x16snorm(getSmoothN(base+2u)));
-          let ii=curvTriII(p0,p1,p2,n0,n1,n2);
+          let n0=getNorm(base).xyz;let n1=getNorm(base+1u).xyz;let n2=getNorm(base+2u).xyz;
+          let ii=curvTriII(p0,p1,p2,n0,n1,n2,params.geom.z);
           if(ii.valid==0u){return;}
-          let w=ii.a2;
-          if(!(w>1e-24)){return;}
           let flip=dot(ii.nT,nv)<0.;
           let nAlign=select(ii.nT,-ii.nT,flip);
+          let cDot=dot(nAlign,nv);
+          if(cDot<nGate){return;}
+          let w=ii.a2*ii.qShape*exp(-max(0.,1.-cDot)/.035);
+          if(!(w>1e-24)){return;}
           let sgn=select(1.,-1.,flip);
           let uP=curvRotateTo(ii.uT,nAlign,nv);
           let vP=curvRotateTo(ii.vT,nAlign,nv);
@@ -31673,14 +31827,30 @@ window.frameEngine=(()=>{
           (*acc).w+=w;
         }
         @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
-          let root=linear(id,groups);if(root>=counts.z){return;}
-          let tag=root+1u;if(getFan(root)!=tag){return;}
-          let v=getIdx(root);let pv=getPos(v);
-          let packedN=getSmoothN(root);
-          let nv=curvDecodeOct(unpack2x16snorm(packedN));
+          let root=linear(id,groups);if(root>=params.counts.z){return;}
+          let v=getIdx(root);
+          ${paged?'if(scalar(cornerData,root*2u)!=root+1u){return;}':`
+            var closed0=false;
+            for(var side=0u;side<2u;side++){
+              if(closed0){break;}
+              var prev=root;var cur=curvNeighborSign(root,v,side).x;var guard=0u;
+              loop{
+                if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed0=true;}break;}
+                if(cur<root){return;}
+                guard++;
+                let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
+                let following=select(a,b2,a.x==prev);
+                prev=cur;cur=following.x;
+              }
+            }
+          `}
+          let pv=getPos(v);
+          let nv=getNorm(root).xyz;
+          let packedN=curvEncodeOct(nv);
           let uv=curvTangentU(nv);let vv=cross(nv,uv);
+          let nGate=max(params.geom.y,.80);
           var acc=vec4f(0.);
-          accCorner(root,pv,nv,uv,vv,&acc);
+          accCorner(root,pv,nv,uv,vv,nGate,&acc);
           var closed=false;
           for(var side=0u;side<2u;side++){
             if(closed){break;}
@@ -31688,8 +31858,7 @@ window.frameEngine=(()=>{
             loop{
               if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed=true;}break;}
               guard++;
-              if(getFan(cur)!=tag){break;}
-              accCorner(cur,pv,nv,uv,vv,&acc);
+              accCorner(cur,pv,nv,uv,vv,nGate,&acc);
               let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
               let following=select(a,b2,a.x==prev);
               prev=cur;cur=following.x;
@@ -31707,7 +31876,6 @@ window.frameEngine=(()=>{
               loop{
                 if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closedW=true;}break;}
                 guard++;
-                if(getFan(cur)!=tag){break;}
                 curvOut[renderIndices[cur]]=outVal;
                 let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
                 let following=select(a,b2,a.x==prev);
@@ -31727,20 +31895,35 @@ window.frameEngine=(()=>{
         ${paged?'@group(0) @binding(5) var cornerData:texture_2d_array<u32>;':'@group(0) @binding(5) var<storage,read> renderIndices:array<u32>;'}
         @group(0) @binding(6) var ${paged?'curvIn:texture_2d_array<u32>':'<storage,read> curvIn:array<vec4f>'};
         @group(0) @binding(7) var ${paged?'curvOut:texture_storage_2d_array<r32uint,read_write>':'<storage,read_write> curvOut:array<vec4f>'};
-        @group(0) @binding(8) var<uniform> counts:vec4u;
+        @group(0) @binding(8) var<uniform> params:CurvGeomParams;
         @group(0) @binding(9) var<uniform> smoothParams:vec4f;
         fn getPos(v:u32)->vec3f{${paged?'return pos(positions,v);':'let o=v*3u;return vec3f(positions[o],positions[o+1u],positions[o+2u]);'}}
         fn getIdx(c:u32)->u32{return ${paged?'scalar(indices,c)':'indices[c]'};}
         fn getCurv(c:u32)->vec4f{${paged?'let r=scalar(cornerData,c*2u);if(r==0u){return vec4f(0.);}return bitcast<vec4f>(vector(curvIn,r-1u));':'return curvIn[renderIndices[c]];'}}
         ${curvNeighborSignWGSL(paged)}
-        fn accNbr(cN:u32,pv:vec3f,nv:vec3f,uv:vec3f,vv:vec3f,inv2s2:f32,acc:ptr<function,vec4f>){
+        fn triWeight(c:u32,nv:vec3f,nGate:f32)->f32{
+          let b=c/3u*3u;
+          let p0=getPos(getIdx(b));let p1=getPos(getIdx(b+1u));let p2=getPos(getIdx(b+2u));
+          let cr=cross(p1-p0,p2-p0);let a2=length(cr);
+          if(!(a2>params.geom.z)){return 0.;}
+          let cDot=abs(dot(cr/a2,nv));
+          return select(0.,a2,cDot>=nGate);
+        }
+        fn accNbr(cN:u32,a2T:f32,pv:vec3f,nv:vec3f,uv:vec3f,vv:vec3f,inv2s2:f32,nGate:f32,acc:ptr<function,vec4f>){
           let q=getPos(getIdx(cN));let d=q-pv;let d2=dot(d,d);
-          let w=.5*exp(-d2*inv2s2);
-          if(!(w>1e-5)){return;}
+          if(!(d2>1e-24)||d2>smoothParams.y){return;}
           let rec=getCurv(cN);
           let nqRaw=curvDecodeOct(unpack2x16snorm(bitcast<u32>(rec.w)));
           let flip=dot(nqRaw,nv)<0.;
           let nq=select(nqRaw,-nqRaw,flip);
+          let cDot=dot(nq,nv);
+          if(cDot<nGate){return;}
+          let ws=exp(-d2*inv2s2);
+          let wn=exp(-max(0.,1.-cDot)/.035);
+          let dn=dot(d,nv);
+          let wz=exp(-(dn*dn)/(d2*.05));
+          let w=.25*a2T*ws*wn*wz;
+          if(!(w>1e-24)){return;}
           let kSgn=select(1.,-1.,flip);
           let uq=curvTangentU(nqRaw);let vq=cross(nqRaw,uq);
           let cp=cos(rec.z);let sp=sin(rec.z);
@@ -31748,16 +31931,16 @@ window.frameEngine=(()=>{
           let d2v=curvRotateTo(-uq*sp+vq*cp,nq,nv);
           let p1u=dot(d1,uv);let p1v=dot(d1,vv);
           let p2u=dot(d2v,uv);let p2v=dot(d2v,vv);
-          var kx=rec.x*kSgn;var ky=rec.y*kSgn;
-          let kCap=smoothParams.y;
-          if(kCap>0.){kx=clamp(kx,-kCap,kCap);ky=clamp(ky,-kCap,kCap);}
+          let kCap=smoothParams.z;
+          let kx=clamp(rec.x*kSgn,-kCap,kCap);
+          let ky=clamp(rec.y*kSgn,-kCap,kCap);
           (*acc).x+=w*(kx*p1u*p1u+ky*p2u*p2u);
           (*acc).y+=w*(kx*p1u*p1v+ky*p2u*p2v);
           (*acc).z+=w*(kx*p1v*p1v+ky*p2v*p2v);
           (*acc).w+=w;
         }
         @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){
-          let root=linear(id,groups);if(root>=counts.z){return;}
+          let root=linear(id,groups);if(root>=params.counts.z){return;}
           let v=getIdx(root);
           ${paged?'if(scalar(cornerData,root*2u)!=root+1u){return;}':`
             var closed0=false;
@@ -31778,15 +31961,34 @@ window.frameEngine=(()=>{
           let selfRec=getCurv(root);
           let nv=curvDecodeOct(unpack2x16snorm(bitcast<u32>(selfRec.w)));
           let uv=curvTangentU(nv);let vv=cross(nv,uv);
-          let kCap=smoothParams.y;
-          let sx=select(selfRec.x,clamp(selfRec.x,-kCap,kCap),kCap>0.);
-          let sy=select(selfRec.y,clamp(selfRec.y,-kCap,kCap),kCap>0.);
+          let nGate=max(params.geom.y,.82);
+          var selfArea=triWeight(root,nv,nGate);
+          var closedA=false;
+          for(var side=0u;side<2u;side++){
+            if(closedA){break;}
+            var prev=root;var cur=curvNeighborSign(root,v,side).x;var guard=0u;
+            loop{
+              if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closedA=true;}break;}
+              guard++;
+              selfArea+=triWeight(cur,nv,nGate);
+              let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
+              let following=select(a,b2,a.x==prev);
+              prev=cur;cur=following.x;
+            }
+          }
+          let wSelf=max(selfArea,params.geom.z);
+          let kCap=smoothParams.z;
+          let sx=clamp(selfRec.x,-kCap,kCap);
+          let sy=clamp(selfRec.y,-kCap,kCap);
           let H=.5*(sx+sy);let r=.5*(sx-sy);
           let c2=cos(2.*selfRec.z);let s2=sin(2.*selfRec.z);
-          var acc=vec4f(H+r*c2,r*s2,H-r*c2,1.);
-          let base0=root/3u*3u;
-          accNbr(base0+(root+1u)%3u,pv,nv,uv,vv,inv2s2,&acc);
-          accNbr(base0+(root+2u)%3u,pv,nv,uv,vv,inv2s2,&acc);
+          var acc=vec4f((H+r*c2)*wSelf,(r*s2)*wSelf,(H-r*c2)*wSelf,wSelf);
+          let a0=triWeight(root,nv,nGate);
+          if(a0>0.){
+            let base0=root/3u*3u;
+            accNbr(base0+(root+1u)%3u,a0,pv,nv,uv,vv,inv2s2,nGate,&acc);
+            accNbr(base0+(root+2u)%3u,a0,pv,nv,uv,vv,inv2s2,nGate,&acc);
+          }
           var closed=false;
           for(var side=0u;side<2u;side++){
             if(closed){break;}
@@ -31794,9 +31996,12 @@ window.frameEngine=(()=>{
             loop{
               if(cur==0xffffffffu||cur==root||guard>=2048u){if(cur==root){closed=true;}break;}
               guard++;
-              let b=cur/3u*3u;
-              accNbr(b+(cur+1u)%3u,pv,nv,uv,vv,inv2s2,&acc);
-              accNbr(b+(cur+2u)%3u,pv,nv,uv,vv,inv2s2,&acc);
+              let aT=triWeight(cur,nv,nGate);
+              if(aT>0.){
+                let b=cur/3u*3u;
+                accNbr(b+(cur+1u)%3u,aT,pv,nv,uv,vv,inv2s2,nGate,&acc);
+                accNbr(b+(cur+2u)%3u,aT,pv,nv,uv,vv,inv2s2,nGate,&acc);
+              }
               let a=curvNeighborSign(cur,v,0u);let b2=curvNeighborSign(cur,v,1u);
               let following=select(a,b2,a.x==prev);
               prev=cur;cur=following.x;
@@ -31886,15 +32091,16 @@ window.frameEngine=(()=>{
       if(gpu.curvCompute[key])return gpu.curvCompute[key];
       const pending=(async()=>{
         const mk=(name,code,entry='main',rw=false)=>computePipeline(gpu,name,code,entry,rw);
-        const [angles,nelsonMax,vertexCurv,smoothCurv,hist,packPart]=await Promise.all([
+        const [angles,normal,smoothNorm,vertexCurv,smoothCurv,hist,packPart]=await Promise.all([
           mk('curv angles '+key,curvAngleWGSL(paged),'main',false),
-          mk('curv nelsonMax '+key,curvNelsonMaxWGSL(paged),'main',paged),
+          mk('curv normal '+key,curvNormalWGSL(paged),'main',paged),
+          mk('curv smoothNorm '+key,curvSmoothNormalWGSL(paged),'main',paged),
           mk('curv vertex '+key,curvVertexWGSL(paged),'main',paged),
           mk('curv smooth '+key,curvSmoothWGSL(paged),'main',paged),
           mk('curv hist',CURV_HIST_WGSL,'main',false),
           paged?mk('curv pack part',CURV_PACK_PART_WGSL,'main',false):Promise.resolve(null)
         ]);
-        return {angles,nelsonMax,vertexCurv,smoothCurv,hist,packPart};
+        return {angles,normal,smoothNorm,vertexCurv,smoothCurv,hist,packPart};
       })();
       gpu.curvCompute[key]=pending;
       try{return await pending;}catch(e){if(gpu.curvCompute[key]===pending)delete gpu.curvCompute[key];throw e;}
@@ -31993,52 +32199,68 @@ window.frameEngine=(()=>{
         const tmpBuf=(label,size,usage=storage)=>{const b=makeGPUBuffer(d,{label,size:Math.max(16,size),usage});temps.push(b);return b;};
         const tmpTex=(label,count,fmt='r32uint')=>{const t=makePagedTexture(gpu,label,Math.max(1,count),fmt);temps.push(t);return t;};
         try{
-          const countsBuf=tmpBuf('curv surface counts',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
+          const bMin=source.localBoundsMin||source.boundsMin||[0,0,0],bMax=source.localBoundsMax||source.boundsMax||[1,1,1];
+          const diag=Math.max(1e-6,Math.hypot(bMax[0]-bMin[0],bMax[1]-bMin[1],bMax[2]-bMin[2]));
+          const minArea2=Math.max(1e-24,1e-11*diag*diag);
+          const paramsBuf=tmpBuf('curv surface params',32,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
           const creaseCos=(source.creasePolicy??0)===2?-2.0:Math.cos((source.creaseAngle??44)*Math.PI/180);
-          const cArr=new Uint32Array([V,T,C,0]);
-          new Float32Array(cArr.buffer,12,1)[0]=creaseCos;
-          d.queue.writeBuffer(countsBuf,0,cArr);
-          const cornerData=paged?tmpTex('curv corner data',C,'rg32uint'):tmpBuf('curv corner data',C*8);
-          let steps=0,sigma2=0;
+          const pArr=new Uint32Array(8);
+          pArr.set([V,T,C,0],0);
+          new Float32Array(pArr.buffer,16,4).set([diag,creaseCos,minArea2,0]);
+          d.queue.writeBuffer(paramsBuf,0,pArr);
+          let nSteps=0,tSteps=0,nSigma2=0,tSigma2=0,maxDist2=0;
           if(smoothMm>0&&T>0){
-            const bMin=source.localBoundsMin||source.boundsMin||[0,0,0],bMax=source.localBoundsMax||source.boundsMax||[1,1,1];
-            const diag=Math.max(1e-6,Math.hypot(bMax[0]-bMin[0],bMax[1]-bMin[1],bMax[2]-bMin[2]));
             const hEst=Math.max(1e-6,diag/Math.sqrt(Math.max(1,T)));
-            steps=Math.max(1,Math.min(24,Math.ceil(2*(smoothMm/hEst))));
-            sigma2=(smoothMm*smoothMm)/steps;
+            nSteps=Math.max(1,Math.min(12,Math.ceil(1.5*(smoothMm/Math.max(hEst,diag*0.004)))));
+            tSteps=Math.max(1,Math.min(6,Math.ceil(nSteps*0.5)));
+            nSigma2=(smoothMm*smoothMm)/nSteps;
+            tSigma2=(0.5*smoothMm*smoothMm)/tSteps;
+            maxDist2=(2.5*smoothMm)*(2.5*smoothMm);
           }
+          const kClampMax=1e4/diag;
+          const normSmoothU=nSteps?tmpBuf('curv norm smooth params',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST):null;
+          const curvSmoothU=tSteps?tmpBuf('curv tensor smooth params',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST):null;
+          if(normSmoothU)d.queue.writeBuffer(normSmoothU,0,new Float32Array([nSigma2,maxDist2,0.05,0.06]));
+          if(curvSmoothU)d.queue.writeBuffer(curvSmoothU,0,new Float32Array([tSigma2,maxDist2,kClampMax,0]));
           if(!paged){
             const N=Math.max(1,source.normalCount||1);
             const bufSize=Math.max(16,N*16);
             const surfA=makeGPUBuffer(d,{label:'curv surface tensor',size:bufSize,usage:storage});
             outParts.push(surfA);bytes+=bufSize;
-            const surfB=steps?tmpBuf('curv surface pingpong',bufSize):null;
-            const smoothU=steps?tmpBuf('curv smooth params',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST):null;
-            if(smoothU)d.queue.writeBuffer(smoothU,0,new Float32Array([sigma2,smoothMm>0?5/Math.max(1e-5,smoothMm):0,0,0]));
+            const surfB=tmpBuf('curv surface pingpong',bufSize);
             const enc=d.createCommandEncoder();
             if(C){
-              dispatchOn(gpu,enc,pipes.nelsonMax,pagedGroup(gpu,pipes.nelsonMax,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:cornerData,6:countsBuf}),C);
-              dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:cornerData,6:source.renderIndices,7:surfA,8:countsBuf}),C);
-              let srcB=surfA,dstB=surfB;
-              for(let s=0;s<steps;s++){
-                dispatchOn(gpu,enc,pipes.smoothCurv,pagedGroup(gpu,pipes.smoothCurv,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:srcB,7:dstB,8:countsBuf,9:smoothU}),C);
-                const t=srcB;srcB=dstB;dstB=t;
+              let curSrc=surfB,curDst=surfA;
+              dispatchOn(gpu,enc,pipes.normal,pagedGroup(gpu,pipes.normal,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:paramsBuf}),C);
+              for(let s=0;s<nSteps;s++){
+                dispatchOn(gpu,enc,pipes.smoothNorm,pagedGroup(gpu,pipes.smoothNorm,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:curDst,8:paramsBuf,9:normSmoothU}),C);
+                const t=curSrc;curSrc=curDst;curDst=t;
               }
-              if(srcB!==surfA)enc.copyBufferToBuffer(srcB,0,surfA,0,bufSize);
+              dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:curDst,8:paramsBuf}),C);
+              {const t=curSrc;curSrc=curDst;curDst=t;}
+              for(let s=0;s<tSteps;s++){
+                dispatchOn(gpu,enc,pipes.smoothCurv,pagedGroup(gpu,pipes.smoothCurv,{0:source.positions,1:source.indices,2:source.rep,3:source.other,4:source.flags,5:source.renderIndices,6:curSrc,7:curDst,8:paramsBuf,9:curvSmoothU}),C);
+                const t=curSrc;curSrc=curDst;curDst=t;
+              }
+              if(curSrc!==surfA)enc.copyBufferToBuffer(curSrc,0,surfA,0,bufSize);
             }
             d.queue.submit([enc.finish()]);
           }else{
-            let texA=tmpTex('curv paged tensor A',C,'rgba32uint');
-            let texB=steps?tmpTex('curv paged tensor B',C,'rgba32uint'):null;
-            const smoothU=steps?tmpBuf('curv smooth params',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST):null;
-            if(smoothU)d.queue.writeBuffer(smoothU,0,new Float32Array([sigma2,smoothMm>0?5/Math.max(1e-5,smoothMm):0,0,0]));
+            const cornerData=tmpTex('curv corner data',C,'rg32uint');
+            let texSrc=tmpTex('curv paged tensor A',C,'rgba32uint');
+            let texDst=tmpTex('curv paged tensor B',C,'rgba32uint');
             const enc=d.createCommandEncoder();
             if(C){
-              dispatchOn(gpu,enc,pipes.nelsonMax,pagedGroup(gpu,pipes.nelsonMax,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:countsBuf}),C);
-              dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,7:texA,8:countsBuf}),C);
-              for(let s=0;s<steps;s++){
-                dispatchOn(gpu,enc,pipes.smoothCurv,pagedGroup(gpu,pipes.smoothCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texA,7:texB,8:countsBuf,9:smoothU}),C);
-                const t=texA;texA=texB;texB=t;
+              dispatchOn(gpu,enc,pipes.normal,pagedGroup(gpu,pipes.normal,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:paramsBuf}),C);
+              for(let s=0;s<nSteps;s++){
+                dispatchOn(gpu,enc,pipes.smoothNorm,pagedGroup(gpu,pipes.smoothNorm,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texDst,8:paramsBuf,9:normSmoothU}),C);
+                const t=texSrc;texSrc=texDst;texDst=t;
+              }
+              dispatchOn(gpu,enc,pipes.vertexCurv,pagedGroup(gpu,pipes.vertexCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texDst,8:paramsBuf}),C);
+              {const t=texSrc;texSrc=texDst;texDst=t;}
+              for(let s=0;s<tSteps;s++){
+                dispatchOn(gpu,enc,pipes.smoothCurv,pagedGroup(gpu,pipes.smoothCurv,{0:source.positions,1:source.indices,2:source.corners,5:cornerData,6:texSrc,7:texDst,8:paramsBuf,9:curvSmoothU}),C);
+                const t=texSrc;texSrc=texDst;texDst=t;
               }
             }
             for(const part of parts){
@@ -32047,7 +32269,7 @@ window.frameEngine=(()=>{
               outParts.push(out);bytes+=bufSize;
               const rBuf=tmpBuf('curv pack range',16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
               d.queue.writeBuffer(rBuf,0,new Uint32Array([(part.faceStart||0)*3,part.count||0,0,0]));
-              if(part.count)dispatchOn(gpu,enc,pipes.packPart,pagedGroup(gpu,pipes.packPart,{0:cornerData,1:texA,2:part.renderIndices,3:out,4:rBuf}),part.count);
+              if(part.count)dispatchOn(gpu,enc,pipes.packPart,pagedGroup(gpu,pipes.packPart,{0:cornerData,1:texSrc,2:part.renderIndices,3:out,4:rBuf}),part.count);
             }
             d.queue.submit([enc.finish()]);
           }
@@ -32105,18 +32327,33 @@ window.frameEngine=(()=>{
       @group(${groupIdx}) @binding(1) var<storage,read> curvSurface:array<vec4f>;
       @group(${groupIdx}) @binding(2) var<uniform> curvPartInfo:vec4u;
       ${CURV_TABLE_WGSL}
-      fn curvEvalSlot(shAlias:u32,slot:u32,frame:ObjectFrame,isPosed:bool)->vec2f{
-        let rec=curvSurface[slot*curvPartInfo.x+shAlias];
-        if(isPosed){
-          let ln=curvDecodeOct(unpack2x16snorm(bitcast<u32>(rec.w)));
-          return curvTransformMetrics(rec.x,rec.y,rec.z,ln,frame.matrix[0].xyz,frame.matrix[1].xyz,frame.matrix[2].xyz,frame.nx.xyz,frame.ny.xyz,frame.nz.xyz);
-        }
-        return vec2f(max(abs(rec.x),abs(rec.y)),sqrt(abs(rec.x*rec.y)));
+      fn curvCornerFaceNormal(corner:u32)->vec3f{
+        let first=corner-corner%3u;
+        let a=loadPositionRaw(packedNormals[renderAliases[first]].x);
+        let b=loadPositionRaw(packedNormals[renderAliases[first+1u]].x);
+        let c=loadPositionRaw(packedNormals[renderAliases[first+2u]].x);
+        let cr=cross(b-a,c-a);let l=length(cr);
+        return select(vec3f(0.),cr/l,l>1e-24);
       }
-      fn curvVertexMetrics(shAlias:u32,frame:ObjectFrame,isPosed:bool)->vec4f{
+      fn curvEvalSlot(shAlias:u32,slot:u32,frame:ObjectFrame,isPosed:bool,faceN:vec3f)->vec2f{
+        let rec=curvSurface[slot*curvPartInfo.x+shAlias];
+        let ln=curvDecodeOct(unpack2x16snorm(bitcast<u32>(rec.w)));
+        var m:vec2f;
+        if(isPosed){
+          m=curvTransformMetrics(rec.x,rec.y,rec.z,ln,frame.matrix[0].xyz,frame.matrix[1].xyz,frame.matrix[2].xyz,frame.nx.xyz,frame.ny.xyz,frame.nz.xyz);
+        }else{
+          m=vec2f(max(abs(rec.x),abs(rec.y)),sqrt(abs(rec.x*rec.y)));
+        }
+        if(dot(faceN,faceN)>.5){
+          m*=smoothstep(.88,.96,abs(dot(faceN,ln)));
+        }
+        return m;
+      }
+      fn curvVertexMetrics(corner:u32,shAlias:u32,frame:ObjectFrame,isPosed:bool)->vec4f{
         if(curvPartInfo.y==0u){return vec4f(0.);}
-        let s0=curvEvalSlot(shAlias,0u,frame,isPosed);
-        let s1=select(s0,curvEvalSlot(shAlias,1u,frame,isPosed),curvPartInfo.y>1u);
+        let faceN=curvCornerFaceNormal(corner);
+        let s0=curvEvalSlot(shAlias,0u,frame,isPosed,faceN);
+        let s1=select(s0,curvEvalSlot(shAlias,1u,frame,isPosed,faceN),curvPartInfo.y>1u);
         return vec4f(s0,s1);
       }
       fn curvFragEval(curvM:vec4f,bary:vec3f,localFace:u32,globalFace:u32)->vec4f{
@@ -32155,7 +32392,7 @@ window.frameEngine=(()=>{
           let base=surfaceVertex(shAlias);
           let role=corner%3u;let localFace=corner/3u;
           let bary=vec3f(select(0.,1.,role==0u),select(0.,1.,role==1u),select(0.,1.,role==2u));
-          let cm=curvVertexMetrics(shAlias,objectFrame,posed);
+          let cm=curvVertexMetrics(corner,shAlias,objectFrame,posed);
           return CurvOutput(base.position,base.normal,base.viewPosition,base.selected,bary,cm,localFace,surfaceWireEdges(corner),faceBase.x+localFace,0u);
         }
         fn curvPlainBase(input:CurvOutput,front:bool)->vec4f{
@@ -32209,7 +32446,7 @@ window.frameEngine=(()=>{
           let role=v%3u;let localFace=v/3u;
           let bary=vec3f(select(0.,1.,role==0u),select(0.,1.,role==1u),select(0.,1.,role==2u));
           let shAlias=renderAliases[v];
-          let cm=curvVertexMetrics(shAlias,objectFrame,posed);
+          let cm=curvVertexMetrics(v,shAlias,objectFrame,posed);
           return CurvMatOutput(base.position,base.normal,base.viewPosition,base.selected,bary,base.localPosition,base.localNormal,base.material,base.uv,base.wireEdges,base.triangleID,base.instance,cm,localFace);
         }
         fn asMatOut(input:CurvMatOutput)->MaterialOutput{
@@ -32278,7 +32515,7 @@ window.frameEngine=(()=>{
           let base=surfaceVertexFrame(shAlias,frame);
           let role=corner%3u;let localFace=corner/3u;
           let bary=vec3f(select(0.,1.,role==0u),select(0.,1.,role==1u),select(0.,1.,role==2u));
-          let cm=curvVertexMetrics(shAlias,frame,true);
+          let cm=curvVertexMetrics(corner,shAlias,frame,true);
           return CurvRepOutput(base.position,base.normal,base.viewPosition,base.selected,bary,cm,localFace,surfaceWireEdges(corner),frame.flags.z+localFace,instance);
         }
         fn curvRepBase(input:CurvRepOutput,front:bool)->vec4f{
@@ -32665,6 +32902,7 @@ window.frameEngine=(()=>{
       const active=new Set(),liveStats=new Set();
       let needWork=false;
       for(const mesh of scene.meshes){
+        if(mesh.frameVisible===false){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
         const tags=curvEffectiveTagsForMesh(mesh);
         if(!tags){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
         active.add(mesh);
@@ -32704,6 +32942,7 @@ window.frameEngine=(()=>{
           const builtMeshes=[];
           for(const mesh of scene.meshes){
             if(scene!==space||renderer!==gpu)return;
+            if(mesh.frameVisible===false){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
             const tags=curvEffectiveTagsForMesh(mesh);
             if(!tags){if(mesh.curvState)disposeCurvMesh(mesh);continue;}
             const st=await curvBuildMeshState(gpu,mesh,tags);

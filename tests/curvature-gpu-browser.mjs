@@ -164,7 +164,7 @@ export async function curvatureGpuChecks(page){
     Math.abs(fBend.maxCurvature-0.02)<0.0015&&Math.abs(fGauss.maxCurvature-0.02)<0.0015&&fAngle.maxDegrees<25,
     {fBend:fBend.maxCurvature,fGauss:fGauss.maxCurvature,fAngle:fAngle.maxDegrees});
 
-  // 10. Flat subdivided plate with skinny triangles has zero fake curvature!
+  // 10. Flat subdivided plate with skinny triangles & 178-deg obtuse cap slivers has zero fake curvature!
   await call('scene.new');
   const flatV=[],flatI=[];
   for(let j=0;j<=12;j++)for(let i=0;i<=12;i++)flatV.push(i*i*0.8,0,j*10);
@@ -172,6 +172,76 @@ export async function curvatureGpuChecks(page){
   const flatPlate=await call('mesh.create',{name:'Flat Plate',vertices:flatV,indices:flatI});
   const flatBend=await call('view.edgeAngles',{id:flatPlate.hash,enabled:true,mode:'Bend'});
   check('Flat subdivided plate reports zero curvature',flatBend.maxCurvature<1e-4,flatBend);
+
+  // 10b. Long zig-zag flat board (zero interior vertices) meeting densely tessellated <44-deg R=4mm rounded bevels:
+  // Zero orange/cyan bleed onto flat faces across smooth = 0, 10, 25, 50 mm, while bevel keeps true ~0.25 curvature!
+  await call('scene.new');
+  const bV=[],bI=[],bFlat=[];
+  const bN=24,bL=240,bW=60,bR=4,bH=20;
+  const bProf=[
+    [-bW/2-bR,-bH],[-bW/2-bR,-bR],
+    [-bW/2-bR*Math.cos(Math.PI/6),-bR+bR*Math.sin(Math.PI/6)],
+    [-bW/2-bR*Math.cos(Math.PI/3),-bR+bR*Math.sin(Math.PI/3)],
+    [-bW/2,0],[bW/2,0],
+    [bW/2+bR*Math.cos(Math.PI/3),-bR+bR*Math.sin(Math.PI/3)],
+    [bW/2+bR*Math.cos(Math.PI/6),-bR+bR*Math.sin(Math.PI/6)],
+    [bW/2+bR,-bR],[bW/2+bR,-bH]
+  ];
+  for(let i=0;i<=bN;i++){
+    const z=(i/bN-0.5)*bL;
+    for(let j=0;j<bProf.length;j++){
+      const jz=(j===4||j===5)&&i>0&&i<bN?(i%2===0?1.2:-1.2):0;
+      bV.push(bProf[j][0],bProf[j][1],z+jz);
+    }
+  }
+  for(let i=0;i<bN;i++)for(let j=0;j<bProf.length-1;j++){
+    const a=i*bProf.length+j,b=a+1,c=(i+1)*bProf.length+j,d=c+1,f0=bI.length/3;
+    if(j===4){
+      if(i%2===0)bI.push(a,c,b,b,c,d);else bI.push(a,c,d,a,d,b);
+      bFlat.push(f0,f0+1);
+    }else{
+      const m=bV.length/3;
+      bV.push((bV[a*3]+bV[b*3]+bV[c*3]+bV[d*3])*0.25,(bV[a*3+1]+bV[b*3+1]+bV[c*3+1]+bV[d*3+1])*0.25,(bV[a*3+2]+bV[b*3+2]+bV[c*3+2]+bV[d*3+2])*0.25);
+      bI.push(a,c,m,c,d,m,d,b,m,b,a,m);
+    }
+  }
+  const board=await call('mesh.create',{name:'Beveled Flat Board',vertices:bV,indices:bI});
+  const boardCheck=await page.evaluate(async([hash,flatFaces])=>{
+    const mesh=frameEngine.scene.meshes.find(x=>x.hashId===hash);
+    const out={};
+    for(const sm of [0,10,25,50]){
+      const r=await frameAI.call('view.edgeAngles',{id:hash,enabled:true,mode:'Bend',smooth:sm});
+      const pred=await frameEngine.readMeshSurfacePrediction(frameEngine.renderer,mesh,sm);
+      let maxFlat=0;
+      for(const f of flatFaces)for(let k=0;k<3;k++){
+        const al=pred.renderIndices[f*3+k];
+        maxFlat=Math.max(maxFlat,Math.abs(pred.surface[al*4]),Math.abs(pred.surface[al*4+1]));
+      }
+      out['s'+sm]={ceil:r.tags[0].ceiling,maxFlat,ratio:maxFlat/Math.max(r.tags[0].ceiling,1e-9)};
+    }
+    return out;
+  },[board.hash,bFlat]);
+  check('Stretched flat board meeting <44-deg dense R=4mm bevel keeps <3% flat curvature across smooth 0..50mm',
+    boardCheck.s0.ceil>0.18&&boardCheck.s0.ratio<0.03&&boardCheck.s10.ratio<0.03&&boardCheck.s25.ratio<0.03&&boardCheck.s50.ratio<0.03,
+    boardCheck);
+
+  // 10c. Obtuse 178-deg cap sliver adjacent to gentle curve does not create a >1.0 spike!
+  await call('scene.new');
+  const capV=[
+    0,0,0, 10,0,0, 20,0,0,
+    0,0,10, 10,0.08,10, 20,0,10, // obtuse 179-deg cap vertex at (10,0.08,10) with height 0.08mm!
+    0,-2,20, 10,-2,20, 20,-2,20  // 11-deg tilted strip below
+  ];
+  const capI=[0,3,1, 1,3,4, 1,4,2, 2,4,5, 3,5,4, 3,6,4, 4,6,7, 4,7,5, 5,7,8];
+  const capMesh=await call('mesh.create',{name:'Obtuse Cap Sliver',vertices:capV,indices:capI});
+  const capBend=await call('view.edgeAngles',{id:capMesh.hash,enabled:true,mode:'Bend',smooth:0});
+  check('Ill-conditioned 178-deg obtuse cap sliver is rejected without curvature spike',capBend.maxCurvature<0.08,capBend);
+
+  // 10d. Cylinder R=50 stays exact under bilateral normal smoothing (smooth=15mm)
+  await call('scene.new');
+  const cylSm=await call('mesh.create',{name:'Cyl Smooth',vertices:cv,indices:ci});
+  const cylSmRes=await call('view.edgeAngles',{id:cylSm.hash,enabled:true,mode:'Bend',smooth:15});
+  check('Cylinder R=50 preserves exact 0.02 curvature under smooth=15mm bilateral filtering',Math.abs(cylSmRes.maxCurvature-0.02)<0.001,cylSmRes);
 
   // 11. Curvature retopology option (non-destructive) + clean Attributes UI (units, retopology toggle, zero clutter/output readout)!
   await call('scene.new');
@@ -217,16 +287,17 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
     });
     const pagedRes=await pagedPage.evaluate(async([sv,si])=>{
       const m=await frameAI.call('mesh.create',{name:'Paged Sphere',vertices:sv,indices:si});
-      const b=await frameAI.call('view.edgeAngles',{id:m.hash,enabled:true,mode:'Bend'});
-      const g=await frameAI.call('view.edgeAngles',{id:m.hash,enabled:true,mode:'Gaussian'});
+      const b=await frameAI.call('view.edgeAngles',{id:m.hash,enabled:true,mode:'Bend',smooth:0});
+      const bSm=await frameAI.call('view.edgeAngles',{id:m.hash,enabled:true,mode:'Bend',smooth:10});
+      const g=await frameAI.call('view.edgeAngles',{id:m.hash,enabled:true,mode:'Gaussian',smooth:0});
       const isPaged=!!frameEngine.scene.meshes.find(x=>x.hashId===m.hash)?.paged;
       const val=(await frameEngine.renderer.device.popErrorScope())?.message||null;
-      return {isPaged,bend:b.maxCurvature,gauss:g.maxCurvature,val,uncaptured:window.__pagedCurvErrors};
+      return {isPaged,bend:b.maxCurvature,bendSmooth:bSm.maxCurvature,gauss:g.maxCurvature,val,uncaptured:window.__pagedCurvErrors};
     },icosphere(3,50));
     assert.ok(pagedRes.isPaged,'Expected paged storage backend');
-    assert.ok(Math.abs(pagedRes.bend-0.02)<0.001&&Math.abs(pagedRes.gauss-0.02)<0.001,'Paged curvature matches 1/50: '+JSON.stringify(pagedRes));
+    assert.ok(Math.abs(pagedRes.bend-0.02)<0.001&&Math.abs(pagedRes.bendSmooth-0.02)<0.003&&Math.abs(pagedRes.gauss-0.02)<0.001,'Paged curvature matches 1/50: '+JSON.stringify(pagedRes));
     assert.ok(!pagedRes.val&&!pagedRes.uncaptured.length,'Paged GPU errors: '+JSON.stringify(pagedRes));
-    result.checks.push({name:'Paged-texture backend (?force-paged) matches exact Bend & Gaussian with zero GPU errors',detail:pagedRes});
+    result.checks.push({name:'Paged-texture backend (?force-paged) matches exact Bend, Smooth Bend & Gaussian with zero GPU errors',detail:pagedRes});
     await pagedPage.close();
     console.log(JSON.stringify(result,null,2));
   }catch(e){
