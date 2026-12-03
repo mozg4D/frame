@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -110,6 +111,7 @@ struct CameraParams {
     bool        realtimeDuringNav = true;
     f64         fovDeg            = 45.0;
     std::string environment       = "default"; // "off" | "default" | "image"
+    std::string envImagePath;                  // Optional HDR/PNG/JPG equirectangular environment image path
 };
 
 struct StockAssetParams {
@@ -173,10 +175,11 @@ enum class LightKind : u8 {
 };
 
 struct LightParams {
-    LightKind kind      = LightKind::Directional;
+    LightKind kind       = LightKind::Directional;
     Vec3f     color{1.0f, 0.97f, 0.93f};
-    f32       intensity = 2.5f;
-    f32       radius    = 0.45f; // Soft shadow angular/sphere radius
+    f32       intensity  = 2.5f;
+    f32       radius     = 0.45f; // Soft shadow angular/sphere radius
+    bool      showHelper = true;  // Dual Light visibility: independent 3D helper vs kEntityEnabled illumination
 };
 
 // 48-byte GPU Scene Light record matching shaders/common.slang GpuSceneLight
@@ -575,11 +578,24 @@ public:
     EntitySnapshot snapshotEntity(EntityId id) const;
     EntityId       restoreEntitySnapshot(const EntitySnapshot& snap);
 
+    // Isolate Mode (Solo view: temporarily hides non-isolated entities without mutating kEntityVisible or Undo!)
+    bool isIsolated() const { return isolated_; }
+    bool isEntityIsolated(EntityId id) const { return isolated_ && isolatedEntityRaw_.contains(id.raw); }
+    bool isSlotVisibleEffective(u32 denseSlot) const;
+    bool toggleIsolateSelected();
+    bool setIsolated(std::span<const EntityId> ids);
+    void clearIsolate();
+
     // Material & Texture Asset Library (WASM-clean authoring store)
     u32  addTextureAsset(TextureAssetRecord asset);
     u32  findTextureAssetByGuid(Guid128 guid) const;
     u32  addMaterial(MaterialRecord mat);
     u32  addMaterialWithUndo(MaterialRecord mat);
+    u32  duplicateMaterialWithUndo(u32 materialId);
+    bool deleteMaterialWithUndo(u32 materialId);
+    bool renameMaterialWithUndo(u32 materialId, std::string newName);
+    bool setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx);
+    bool clearMaterialMapWithUndo(u32 materialId, u32 mapSlot);
     void updateMaterial(u32 materialId, const MaterialRecord& mat);
     void updateMaterialWithUndo(u32 materialId, const MaterialRecord& beforeMat, const MaterialRecord& afterMat);
     u32  findMaterialByGuid(Guid128 guid) const;
@@ -760,6 +776,10 @@ private:
     EntityId primarySelected_ = EntityId::invalid();
     EntityId hovered_         = EntityId::invalid();
     u32      selectedCount_   = 0;
+
+    // Non-destructive Isolate Mode (never mutates kEntityVisible or Undo history!)
+    bool                    isolated_ = false;
+    std::unordered_set<u32> isolatedEntityRaw_;
 
     u64 structureRevision_  = 1;
     u64 transformRevision_  = 1;

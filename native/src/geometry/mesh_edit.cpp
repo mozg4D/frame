@@ -1263,4 +1263,46 @@ bool assignMaterialToFaces(CanonicalMesh& mesh,
     return changed;
 }
 
+u32 duplicateSelectedFaces(CanonicalMesh& mesh, ComponentSelection& sel) {
+    const u32 triCount = static_cast<u32>(mesh.indices.size() / 3);
+    if (triCount == 0 || sel.faces.empty()) return 0;
+
+    const bool hasUvs     = (mesh.uvs.size() == mesh.positions.size());
+    const bool hasNormals = (mesh.normals.size() == mesh.positions.size());
+    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
+
+    std::unordered_map<u32, u32> vertRemap;
+    vertRemap.reserve(sel.faces.size() * 3);
+
+    std::vector<u32> newFaces;
+    newFaces.reserve(sel.faces.size());
+
+    for (u32 f : sel.faces) {
+        if (f >= triCount) continue;
+        const u32 newTriIdx = static_cast<u32>(mesh.indices.size() / 3);
+        for (int c = 0; c < 3; ++c) {
+            const u32 oldVi = mesh.indices[f * 3 + c];
+            auto it = vertRemap.find(oldVi);
+            u32 newVi = 0;
+            if (it != vertRemap.end()) {
+                newVi = it->second;
+            } else {
+                newVi = static_cast<u32>(mesh.positions.size());
+                mesh.positions.push_back(mesh.positions[oldVi]);
+                if (hasNormals) mesh.normals.push_back(mesh.normals[oldVi]);
+                if (hasUvs) mesh.uvs.push_back(mesh.uvs[oldVi]);
+                vertRemap.emplace(oldVi, newVi);
+            }
+            mesh.indices.push_back(newVi);
+        }
+        if (hasTriMats) mesh.triMaterialIds.push_back(mesh.triMaterialIds[f]);
+        newFaces.push_back(newTriIdx);
+    }
+
+    if (newFaces.empty()) return 0;
+    mesh.recomputeBounds();
+    sel.faces = std::move(newFaces);
+    return static_cast<u32>(sel.faces.size());
+}
+
 } // namespace frame::mesh_edit

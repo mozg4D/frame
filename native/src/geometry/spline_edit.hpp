@@ -198,4 +198,10 @@ bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndice
 bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx);
 bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx);
 
+// Manual "To Spline Patch": recognizes quad/polygon topology & crease seams from a CanonicalMesh
+// and converts it into a clean editable SplineCageData with sourceCells!
+bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
+                              SplineCageData& outCage,
+                              f32 creaseAngleDeg = 44.0f);
+
 } // namespace frame::spline_edit

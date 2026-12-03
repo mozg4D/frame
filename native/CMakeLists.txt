@@ -114,10 +114,12 @@ target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
 
 add_library(frame_io STATIC
     src/io/extra_io.cpp
+    src/io/file_instance.cpp
     src/io/gltf_io.cpp
     src/io/gzip_codec.cpp
     src/io/hash_codec.cpp
     src/io/mesh_io.cpp
+    src/io/step_io.cpp
 )
 target_include_directories(frame_io PUBLIC src)
 target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)

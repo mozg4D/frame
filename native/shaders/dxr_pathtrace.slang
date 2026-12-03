@@ -131,9 +131,21 @@ inline float3 envBrdfApprox2(float3 specColor, float alpha, float NdotV) {
     return specColor * max(0.0f, scale) + max(0.0f, bias);
 }
 
-// --- Frame Studio Environment Dome (matches VisBuf lighting directions with rich studio reflections) ---
+// --- Frame Studio / HDRI Environment Dome (matches VisBuf lighting + Camera Environment Off/Default/Image) ---
 inline float3 evalStudioEnv(float3 dir, bool isPrimaryRay) {
     float3 d = normalize(dir);
+    uint envWord = gFrame.bindless4.w;
+    if (envWord == 0xFFFFFFFEu) {
+        // Environment OFF: dark neutral backdrop, zero dome emission for indirect bounces
+        return isPrimaryRay ? float3(0.012f, 0.014f, 0.018f) : float3(0.0f, 0.0f, 0.0f);
+    }
+    if (envWord < 0xFFFFFFFEu) {
+        Texture2D<float4> envTex = ResourceDescriptorHeap[envWord];
+        float2 uv = float2(atan2(d.z, d.x) * (0.5f / FRAME_PI) + 0.5f,
+                           acos(clamp(d.y, -1.0f, 1.0f)) * FRAME_INV_PI);
+        float3 hdr = envTex.SampleLevel(gSampLinearWrap, uv, isPrimaryRay ? 0.0f : 1.0f).rgb;
+        return max(hdr, float3(0.0f, 0.0f, 0.0f));
+    }
     if (isPrimaryRay) {
         // Linear studio backdrop matching Frame viewport's clean neutral dark gradient
         float t = saturate(0.5f - d.y * 0.75f);

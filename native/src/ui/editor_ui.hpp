@@ -62,8 +62,27 @@ enum class EditorHostEvent : u32 {
     CreateCube,
     CreateSphere,
     CreateCylinder,
+    CreateTube,
+    CreateCapsule,
+    CreateCone,
+    CreateTorus,
     CreatePlane,
     CreateSplinePatch,
+    CreatePolyhedron,
+    CreatePulley,
+    CreateFileInstance,
+    ToggleIsolate,
+    ToggleSplineDraw,
+    ToggleSplineLineCut,
+    ConvertToSplinePatch,
+    LoadMaterialMap,
+    LoadEnvironmentHdri,
+    CycleEnvironmentMode,
+    LinkExternalInstanceFile,
+    ReloadExternalInstances,
+    ApplyMeshCreaseAngle,
+    ApplySoftSelRadius,
+    UvMeshEdited,
     SetModeSolid,
     SetModeWire,
     SetModeSolidIsoparms,
@@ -191,11 +210,15 @@ struct EditorUiState {
     bool                       marqueeMode     = false;
     bool                       vsync           = true;
     bool                       hasDetached       = false;
-    bool                       softSelection     = false;
-    f32                        softSelRadius     = 0.5f;
-    bool                       meshLineCutActive = false;
-    bool                       lookThroughCamera = false;
-    f32                        selectedCreaseDeg = 44.0f;
+    bool                       softSelection       = false;
+    f32                        softSelRadius       = 0.5f;
+    bool                       meshLineCutActive   = false;
+    bool                       splineDrawActive    = false;
+    bool                       splineLineCutActive = false;
+    bool                       isolated            = false;
+    u32                        envMode             = 0;
+    bool                       lookThroughCamera   = false;
+    f32                        selectedCreaseDeg   = 44.0f;
     u32                        selectedCompCnt   = 0;
     f32                        smoothedFps     = 60.0f;
     f32                        osDpiScale      = 1.0f;
@@ -236,50 +259,77 @@ public:
                                   const editor::GizmoDrawList& componentOverlay,
                                   bool showMarqueeRect,
                                   Vec4f marqueeRectPx,
-                                  std::span<const CanonicalMesh> meshes = {},
+                                  std::span<CanonicalMesh> meshes = {},
                                   const mesh_edit::ComponentSelection* compSel = nullptr);
 
-    bool isEditingText() const { return editFieldId_ != 0 || editingDoc_; }
+    bool isEditingText() const {
+        return editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
+    }
     bool isScrubbing() const { return scrubFieldId_ != 0; }
     bool wantsMouse(const YogaUiContext& yoga) const {
-        return yoga.wantsMouse() || scrubFieldId_ != 0 || scrollbarDragging_ || timelineDragging_;
+        return yoga.wantsMouse() || scrubFieldId_ != 0 || scrollbarDragging_ ||
+               timelineDragging_ || uvPanning_ || uvDraggingIsland_ || browserDragging_;
     }
 
     void toggleTimeline() { showTimeline_ = !showTimeline_; }
     void toggleUvViewer() { showUvViewer_ = !showUvViewer_; }
     void toggleDoc()      { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
+    void toggleCreateDrawer() { showCreateDrawer_ = !showCreateDrawer_; }
+    void beginRenameSelectedEntity(const SceneStore& scene);
     bool isTimelineVisible() const { return showTimeline_; }
     bool isUvViewerVisible() const { return showUvViewer_; }
     bool isDocVisible() const { return showDoc_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
+    u32         activeMapSlot() const { return activeMapSlot_; }
+    f32         pendingCreaseDeg() const { return pendingCreaseDeg_; }
+    f32         pendingSoftSelRadius() const { return pendingSoftSelRadius_; }
+    u32         lastUvEditedMeshIndex() const { return lastUvEditedMeshIdx_; }
+    bool        takeUvBeforeSnapshot(CanonicalMesh& outBefore);
     DisplayUnit displayUnit() const { return displayUnit_; }
     void        cycleDisplayUnit();
 
     void scrollToSelected(const SceneStore& scene);
 
 private:
-    enum NumericFieldId : u32 {
-        kNumNone      = 0,
-        kPosX         = 1, kPosY = 2, kPosZ = 3,
-        kRotX         = 4, kRotY = 5, kRotZ = 6,
-        kSclX         = 7, kSclY = 8, kSclZ = 9,
-        kMatHue       = 10, kMatSat = 11, kMatLit = 12,
-        kMatRough     = 13, kMatMetal = 14, kMatOpac = 15,
-        kMatIor       = 16, kMatSss = 17,
-        kLightInt     = 18, kLightRad = 19,
-        kClnSpace     = 20,
-        kExtDepth     = 21, kExtBevel = 22,
-        kLatAngle     = 23,
-        kSwpTwist     = 24, kSwpScale = 25,
-        kUniteSmooth  = 26,
-        kPlantGrowth  = 27, kPlantDensity = 28,
-        kMorphWeight  = 29,
-        kCurvAngle    = 30,
-        kCamFov       = 31,
-        kParamDim1    = 32, kParamDim2 = 33,
+    enum class TextEditMode : u8 {
+        None = 0,
+        BrowserSearch,
+        RenameEntity,
+        RenameMaterial,
+        ParamSplineText,
     };
+
+    enum NumericFieldId : u32 {
+        kNumNone       = 0,
+        kPosX          = 1, kPosY = 2, kPosZ = 3,
+        kRotX          = 4, kRotY = 5, kRotZ = 6,
+        kSclX          = 7, kSclY = 8, kSclZ = 9,
+        kMatHue        = 10, kMatSat = 11, kMatLit = 12,
+        kMatRough      = 13, kMatMetal = 14, kMatOpac = 15,
+        kMatIor        = 16, kMatSss = 17,
+        kMatEmm        = 18, kMatBump = 19, kMatSssRad = 20,
+        kMatAoStr      = 21, kMatAlphaCut = 22, kMatHtBump = 23,
+        kLightInt      = 24, kLightRad = 25,
+        kLightColR     = 26, kLightColG = 27, kLightColB = 28,
+        kClnSpace      = 29, kClnSpaceY = 30, kClnSpaceZ = 31,
+        kClnCountY     = 32, kClnCountZ = 33,
+        kClnRandPos    = 34, kClnRandAng = 35, kClnRandScl = 36, kClnSeed = 37,
+        kExtDepth      = 38, kExtBevel = 39,
+        kLatAngle      = 40,
+        kSwpTwist      = 41, kSwpScale = 42,
+        kUniteSmooth   = 43,
+        kPlantGrowth   = 44, kPlantDensity = 45,
+        kMorphWeight   = 46,
+        kCurvAngle     = 47,
+        kCamFov        = 48, kCamResX = 49, kCamResY = 50, kCamSamples = 51,
+        kParamDim1     = 52, kParamDim2 = 53, kParamDim3 = 54,
+        kMeshCreaseDeg = 55,
+        kSoftSelRadius = 56,
+    };
+
+    static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatHtBump; }
 
     struct BrowserRow {
         u32  denseSlot   = 0;
@@ -310,12 +360,13 @@ private:
                             f64 newValue,
                             bool recordUndo);
 
-    void applyLightOrGenField(SceneStore& scene, u32 fieldId, f64 newValue, bool recordUndo);
+    EditorHostEvent applyLightOrGenField(SceneStore& scene, u32 fieldId, f64 newValue, bool recordUndo);
 
     f64 getCurrentNumericValue(const SceneStore& scene,
                                editor::CoordSpace space,
                                bool pivotEdit,
-                               u32 fieldId) const;
+                               u32 fieldId,
+                               const EditorUiState& state) const;
 
     static void emitDrawList(UiRenderer& uiRenderer, const editor::GizmoDrawList& dl, Vec4f clipPx);
 
@@ -330,19 +381,57 @@ private:
     bool                    showCurves_         = false;
     bool                    showUvViewer_       = false;
     bool                    showDoc_            = false;
+    bool                    showCreateDrawer_   = false;
+    bool                    showMatAdvanced_    = false;
     bool                    editingDoc_         = false;
     bool                    flatFastPath_       = false;
     u64                     cachedTreeRev_      = 0;
     bool                    treeDirty_          = true;
+    std::string             browserFilter_;
     std::vector<BrowserRow> treeRows_;
     std::unordered_set<u32> collapsedEntityRaw_;
+
+    // Objects Browser drag-and-drop reparenting state
+    bool     browserDragging_    = false;
+    EntityId browserDragEntity_  = EntityId::invalid();
+    f32      browserDragStartX_  = 0.0f;
+    f32      browserDragStartY_  = 0.0f;
+    u32      browserDropRowOff_  = kInvalidU32;
+    bool     browserDropToRoot_  = false;
+    Vec4f    lastBrowserHdrRect_{};
+    std::vector<std::pair<u32, Vec4f>> lastVisibleRowRects_; // (rowOff, rectPx)
+
+    // Inline text editing state (Search, Entity Rename, Material Rename, Param Text)
+    TextEditMode textEditMode_   = TextEditMode::None;
+    EntityId     textEditEntity_ = EntityId::invalid();
+    std::string  textEditBuffer_;
 
     // Display units (labels/input conversion only)
     DisplayUnit displayUnit_ = DisplayUnit::Meters;
 
-    // Materials Shelf state
+    // Materials Shelf & 8-Map Editor state
     u32 activeMaterial_ = 0;
+    u32 activeMapSlot_  = 0; // 0..7 (kMapColor..kMapAo)
     u32 matShelfOffset_ = 0;
+
+    // Interactive UV Editor state (Pan/Zoom/Fit + Island select/drag!)
+    Vec2f            uvPan_{0.0f, 0.0f};
+    f32              uvZoom_            = 1.0f;
+    u32              uvSelectedIsland_  = kInvalidU32;
+    u32              uvSelectedMeshIdx_ = kInvalidU32;
+    bool             uvPanning_         = false;
+    bool             uvDraggingIsland_  = false;
+    Vec2f            uvDragStartUv_{};
+    std::vector<u32> uvDragVerts_;
+    std::vector<Vec2f> uvDragBeforeUvs_;
+    CanonicalMesh    uvBeforeMeshSnapshot_{};
+    bool             hasUvBeforeSnapshot_ = false;
+    u32              lastUvEditedMeshIdx_ = kInvalidU32;
+    Vec4f            lastUvCanvasRect_{};
+
+    // Pending mesh/soft-selection numeric edits communicated to host
+    f32 pendingCreaseDeg_     = 44.0f;
+    f32 pendingSoftSelRadius_ = 0.5f;
 
     // Numeric text editing state
     u32         editFieldId_ = kNumNone;

@@ -277,7 +277,8 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
                                   (scene.gpuOrigin().y != lastGpuOrigin_.y) ||
                                   (scene.gpuOrigin().z != lastGpuOrigin_.z);
     const bool transformChanged = (scene.transformRevision() != lastTransformRev_) || originChanged;
-    const bool matChanged       = (scene.materialRevision()  != lastMatRev_) || (scene.lightRevision() != lastLightRev_);
+    const bool matChanged       = (scene.materialRevision()  != lastMatRev_) || (scene.lightRevision() != lastLightRev_) ||
+                                  (settings.envRevision != lastEnvRev_);
     const bool camChanged       = !mat4AlmostEqual(camera.viewProjCameraRel(), lastViewProj_) ||
                                   !vec3AlmostEqual(camera.cameraOffsetFromGpuOrigin(), lastCamOff_);
     const bool cfgChanged       = (renderW != lastRenderW_) || (renderH != lastRenderH_) ||
@@ -598,6 +599,7 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     lastVisRev_        = scene.visibilityRevision();
     lastMatRev_        = scene.materialRevision();
     lastLightRev_      = scene.lightRevision();
+    lastEnvRev_        = settings.envRevision;
     lastMeshRev_       = visBuf.meshUploadRevision();
     lastInstanceCount_ = activeInstCount;
     lastRenderW_     = renderW;

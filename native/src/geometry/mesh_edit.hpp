@@ -206,4 +206,8 @@ bool assignMaterialToFaces(CanonicalMesh& mesh,
                            std::span<const u32> faceIndices,
                            u32 globalMaterialId);
 
+// Frame Ctrl+Drag polygon copy: duplicates complete selected triangles only (preserving UVs & K.faces)
+// and updates `sel.faces` to the newly created detached faces. Returns number of copied triangles.
+u32 duplicateSelectedFaces(CanonicalMesh& mesh, ComponentSelection& sel);
+
 } // namespace frame::mesh_edit

@@ -92,12 +92,18 @@ public:
 
     void setTitle(const std::wstring& title);
 
-    // Native Win32 Open/Merge/Save/Export/Texture file dialogs
+    // Screen-edge pointer lock for infinite held orbit/pan/zoom/scrub (Raw Input, zero synthetic cursor warps!)
+    void updateEdgePointerLock(bool gestureHeld);
+    void releasePointerLock();
+    bool isPointerLocked() const { return pointerLocked_; }
+
+    // Native Win32 Open/Merge/Save/Export/Texture/HDRI file dialogs
     static bool showOpenHashDialog(HWND owner, std::filesystem::path& outPath);
     static bool showSaveHashDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.hash");
     static bool showOpenSceneDialog(HWND owner, std::filesystem::path& outPath, bool merge = false);
     static bool showExportSceneDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.glb");
     static bool showOpenTextureDialog(HWND owner, std::filesystem::path& outPath);
+    static bool showOpenHdriDialog(HWND owner, std::filesystem::path& outPath);
 
 private:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -120,6 +126,8 @@ private:
     bool pendingResize_    = false;
     bool resizedThisFrame_ = false;
     bool closed_           = false;
+    bool pointerLocked_    = false;
+    bool rawMouseReg_      = false;
 
     WindowInputState input_{};
 };

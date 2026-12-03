@@ -79,4 +79,29 @@ bool transformUv(CanonicalMesh& mesh, const UvTransformParams& params);
 // Computes UV island count, flipped/degenerate tris, coverage and texel density
 UvDiagnostics computeUvDiagnostics(const CanonicalMesh& mesh);
 
+// Interactive UV Editor support: island segmentation, point picking, selection transform & re-pack!
+struct UvIslandInfo {
+    std::vector<u32> vertices; // Unique vertex indices in mesh.uvs
+    std::vector<u32> tris;     // Triangle indices belonging to this UV island
+    Vec2f            uvMin{};
+    Vec2f            uvMax{};
+    Vec2f            centroid{};
+};
+
+std::vector<UvIslandInfo> computeUvIslands(const CanonicalMesh& mesh);
+
+// Returns index into `islands` containing UV point `uv` (exact triangle hit or nearest within tolUv), or kInvalidU32
+u32 pickUvIsland(const CanonicalMesh& mesh,
+                 std::span<const UvIslandInfo> islands,
+                 Vec2f uv,
+                 f32 tolUv = 0.03f);
+
+// Transforms UV vertices belonging to `vertIndices` (or all UVs if empty) around their selection centroid!
+bool transformUvSelection(CanonicalMesh& mesh,
+                          std::span<const u32> vertIndices,
+                          const UvTransformParams& params);
+
+// Re-packs existing UV islands tightly into [0,1]^2 preserving their shapes & relative texel density!
+bool packUvIslands(CanonicalMesh& mesh, f32 margin = 0.012f);
+
 } // namespace frame::uv_tools

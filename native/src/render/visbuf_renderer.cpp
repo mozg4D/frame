@@ -868,7 +868,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     fc->bindless4[0] = lightsBuf_.valid() ? lightsBuf_.srvIndex : kInvalidU32;
     fc->bindless4[1] = activeLightCount_;
     fc->bindless4[2] = viewFlags;
-    fc->bindless4[3] = 0u;
+    fc->bindless4[3] = materials ? materials->envBindingWord() : kInvalidU32;
 
     cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
     cmd->SetGraphicsRootConstantBufferView(1, cbAlloc.gpu);

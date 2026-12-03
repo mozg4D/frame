@@ -374,6 +374,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     if (op == "sceneSnapshot") {
         std::ostringstream oss;
         oss << "{\"ok\":true,\"count\":" << scene.count()
+            << ",\"isolated\":" << (scene.isIsolated() ? "true" : "false")
             << ",\"docRev\":" << scene.documentation().revision()
             << ",\"doc\":" << jsonEscape(scene.documentation().text())
             << ",\"entities\":[";

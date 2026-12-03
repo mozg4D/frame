@@ -194,7 +194,39 @@ public:
                             u32 viewH,
                             f32 uiScale,
                             f32 mouseX,
-                            f32 mouseY);
+                            f32 mouseY,
+                            bool softSelection = false,
+                            f32 softRadius = 0.5f);
+
+    // Extended Component-mode drag supporting Frame Ctrl+Drag face copy & Shift+Drag face/edge extrude + Soft Selection!
+    bool beginComponentDragEx(const SceneStore& scene,
+                              EntityId ownerId,
+                              CanonicalMesh& mesh,
+                              mesh_edit::LogicalMeshTopology& topo,
+                              mesh_edit::ComponentSelection& sel,
+                              mesh_edit::EditMode mode,
+                              const ViewportCamera& cam,
+                              u32 viewW,
+                              u32 viewH,
+                              f32 uiScale,
+                              f32 mouseX,
+                              f32 mouseY,
+                              bool softSelection = false,
+                              f32 softRadius = 0.5f,
+                              bool ctrlCopy = false,
+                              bool shiftExtrude = false);
+
+    // Computes radial rotation quantization step in degrees matching Frame contract (10° close / 5° mid / 1° far)
+    static f64 computeRadialRotateStepDeg(f32 distFromPivotPx, f32 uiScale = 1.0f);
+
+    // Builds 3D wireframe viewport helpers for visible Lights (Directional/Point), Cameras (FOV frustum), and Targets!
+    static void buildSceneHelpersDrawList(const SceneStore& scene,
+                                          const ViewportCamera& cam,
+                                          u32 viewW,
+                                          u32 viewH,
+                                          f32 uiScale,
+                                          EntityId excludeCameraId,
+                                          GizmoDrawList& outList);
 
     bool updateComponentDrag(const SceneStore& scene,
                              CanonicalMesh& mesh,
@@ -321,8 +353,13 @@ private:
     Mat4d              compOwnerWorld_    = Mat4d::identity();
     Mat4d              compOwnerWorldInv_ = Mat4d::identity();
     CanonicalMesh      compBeforeMesh_{};
+    std::vector<Vec3f> compStartPositions_;
     std::vector<u32>   compAffectedLogVerts_;
+    std::vector<f32>   compSoftWeights_;
+    bool               compUseSoftSel_    = false;
+    bool               compTopologyMutated_ = false;
     bool               compSingleVertex_  = false;
+    f32                startUiScale_      = 1.0f;
 
     // Spline-mode snapshots
     SplineNodeData                     splineBeforeData_{};
