@@ -4,27 +4,85 @@
 #include "core/types.hpp"
 
 #include <array>
+#include <span>
 
 namespace frame {
 
-// Orbit / Pan / Zoom Float64 Viewport Camera with Infinite Reverse-Z and Camera-Relative matrices.
+// Canonical Frame viewport projections (all right-handed with det = +1 matching DX12 CCW winding)
+enum class ViewKind : u8 {
+    Perspective = 0,
+    Top         = 1, // Looking -Y (+X right, -Z up) -> XZ grid
+    Front       = 2, // Looking -Z (+X right, +Y up) -> XY grid
+    Right       = 3, // Looking -X (-Z right, +Y up) -> YZ grid
+};
+
+inline const char* viewKindLabel(ViewKind k) {
+    switch (k) {
+    case ViewKind::Perspective: return "Persp";
+    case ViewKind::Top:         return "Top";
+    case ViewKind::Front:       return "Front";
+    case ViewKind::Right:       return "Right";
+    }
+    return "Persp";
+}
+
+struct CameraPoseSnapshot {
+    ViewKind kind            = ViewKind::Perspective;
+    Vec3d    target{0.0, 0.0, 0.0};
+    f64      yaw             = 0.65;
+    f64      pitch           = 0.42;
+    f64      distance        = 95.0;
+    f64      orthoHalfHeight = 12.0;
+    f64      rememberedDepth = 12.0;
+};
+
+// Orbit / Pan / Cursor-Anchored Zoom Float64 Viewport Camera supporting Perspective & 3 Orthographic projections
+// with Reverse-Z depth and Camera-Relative Floating Origin matrices.
 class ViewportCamera {
 public:
-    ViewportCamera();
+    explicit ViewportCamera(ViewKind kind = ViewKind::Perspective);
+
+    ViewKind viewKind() const { return viewKind_; }
+    bool     isOrtho() const { return viewKind_ != ViewKind::Perspective; }
+    void     setViewKind(ViewKind kind);
 
     void setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, f64 distance);
+    void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
     void orbit(f64 deltaYawRad, f64 deltaPitchRad);
-    void pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx);
+    void pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, f64 overrideDepth = -1.0);
     void zoom(f64 wheelSteps);
+    void zoomAtCursor(f64 wheelSteps,
+                      f32 px,
+                      f32 py,
+                      u32 viewW,
+                      u32 viewH,
+                      const Vec3d* anchorWorld = nullptr);
     void frameBounds(Vec3d center, f64 radius);
+
+    // Remembered surface depth for smooth pan & cursor-anchored zoom on background misses
+    f64  rememberedSurfaceDepth() const { return rememberedDepth_; }
+    void setRememberedSurfaceDepth(f64 d);
+    void resetSurfaceMemory();
+
+    CameraPoseSnapshot capturePose() const;
+    void               restorePose(const CameraPoseSnapshot& snap);
+
+    // HASH K::camera persistence (stores world-unit Perspective pose)
+    std::array<f64, 8> toHashCameraArray(f64 sceneToMmScale = 1000.0) const;
+    bool               fromHashCameraArray(std::span<const f64> vals, f64 mmToSceneScale = 0.001);
 
     void updateMatrices(f32 aspect, Vec3d gpuOrigin);
 
     Vec3d positionWorld() const { return positionWorld_; }
     Vec3d targetWorld() const { return target_; }
+    f64   yawRad() const { return yaw_; }
+    f64   pitchRad() const { return pitch_; }
     f64   distance() const { return distance_; }
+    f64   orthoHalfHeight() const { return orthoHalfHeight_; }
     f32   nearPlane() const { return nearPlane_; }
+    f32   farPlane() const { return farPlane_; }
     f32   fovYRad() const { return fovYRad_; }
+    f32   lastAspect() const { return lastAspect_; }
 
     Vec3f right() const { return right_; }
     Vec3f up() const { return up_; }
@@ -41,11 +99,12 @@ public:
     Vec3f cameraOffsetFromGpuOrigin() const { return cameraOffsetGpuOrigin_; }
     Vec3f prevCameraOffsetFromGpuOrigin() const { return prevCameraOffsetGpuOrigin_; }
 
-    // 6 inward-pointing normalized frustum planes (Left, Right, Bottom, Top, Near, Far-infinity-safe)
+    // 6 inward-pointing normalized frustum planes (Left, Right, Bottom, Top, Near, Far)
     // in Camera-Relative space (camera at origin!).
     const std::array<Vec4f, 6>& frustumPlanesCameraRel() const { return frustumPlanes_; }
 
-    // Exact Float64 screen-pixel -> world ray & world point -> physical pixel projection (for Gizmo & Click-Stacking!)
+    // Exact Float64 screen-pixel -> world ray & world point -> physical pixel projection
+    // (works identically for Perspective & Orthographic in Gizmo, Click-Stacking, Component Pick & DXR!)
     void screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3d& outOriginWorld, Vec3d& outDirWorld) const;
     bool projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth = nullptr) const;
     f64  worldPerPixelAt(Vec3d worldPos, u32 viewH) const;
@@ -54,14 +113,20 @@ private:
     void recomputePose();
     void extractFrustumPlanes();
 
+    ViewKind viewKind_ = ViewKind::Perspective;
+
     Vec3d target_{0.0, 0.0, 0.0};
     Vec3d positionWorld_{0.0, 40.0, 90.0};
-    f64   yaw_      = 0.65;
-    f64   pitch_    = 0.42;
-    f64   distance_ = 95.0;
+    f64   yaw_             = 0.65;
+    f64   pitch_           = 0.42;
+    f64   distance_        = 95.0;
+    f64   orthoHalfHeight_ = 12.0;
+    f64   rememberedDepth_ = 95.0;
 
-    f32 fovYRad_   = 45.0f * (kPiF / 180.0f);
-    f32 nearPlane_ = 0.05f;
+    f32 fovYRad_    = 45.0f * (kPiF / 180.0f);
+    f32 nearPlane_  = 0.05f;
+    f32 farPlane_   = 10000.0f;
+    f32 lastAspect_ = 16.0f / 9.0f;
 
     Vec3f right_{1, 0, 0};
     Vec3f up_{0, 1, 0};

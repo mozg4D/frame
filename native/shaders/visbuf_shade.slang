@@ -145,25 +145,45 @@ inline float3 sampleBindlessNormal(uint srvIdx, float3 worldN, bool hasUv,
     return len2 > 1e-12f ? (res * rsqrt(len2)) : worldN;
 }
 
-inline float3 evalStudioLighting(FrameMaterialParams mat, float3 N, float3 V, float ao, float3 emissive) {
+inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 N, float3 V, float ao, float3 emissive) {
     float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), mat.base, mat.metal);
     float3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), 0.001f);
 
-    // 3 studio directional lights (Key warm, Rim cool, Fill subtle) using shared Frame BRDF
-    const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
-    const float3 C0 = float3(2.35f, 2.28f, 2.18f);
-    const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
-    const float3 C1 = float3(0.82f, 0.96f, 1.25f);
-    const float3 L2 = normalize(float3( 0.10f, -0.85f,  0.45f));
-    const float3 C2 = float3(0.32f, 0.35f, 0.40f);
-
-    float3 dirs[3] = {L0, L1, L2};
-    float3 cols[3] = {C0, C1, C2};
     float3 total = float3(0.0f, 0.0f, 0.0f);
-    [unroll]
-    for (int i = 0; i < 3; ++i) {
-        total += evalBrdfDirect(mat, N, V, dirs[i]) * cols[i];
+    uint lightCount = min(gFrame.bindless4.y, 16u);
+    if (lightCount > 0u && gFrame.bindless4.x != kInvalidVisId) {
+        StructuredBuffer<GpuSceneLight> lights = ResourceDescriptorHeap[gFrame.bindless4.x];
+        for (uint li = 0u; li < lightCount; ++li) {
+            GpuSceneLight gl = lights[li];
+            if (gl.params.y < 0.5f) continue;
+            float3 L;
+            float atten = 1.0f;
+            if (gl.posOrDirGpuOrigin.w < 0.5f) {
+                L = normalize(gl.posOrDirGpuOrigin.xyz);
+            } else {
+                float3 toL = gl.posOrDirGpuOrigin.xyz - posGpu;
+                float dist2 = max(dot(toL, toL), 1e-4f);
+                L = toL * rsqrt(dist2);
+                atten = rcp(1.0f + dist2 * 0.25f);
+            }
+            total += evalBrdfDirect(mat, N, V, L) * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten);
+        }
+    } else {
+        // Default 3 studio directional lights (Key warm, Rim cool, Fill subtle) using shared Frame BRDF
+        const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
+        const float3 C0 = float3(2.35f, 2.28f, 2.18f);
+        const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
+        const float3 C1 = float3(0.82f, 0.96f, 1.25f);
+        const float3 L2 = normalize(float3( 0.10f, -0.85f,  0.45f));
+        const float3 C2 = float3(0.32f, 0.35f, 0.40f);
+
+        float3 dirs[3] = {L0, L1, L2};
+        float3 cols[3] = {C0, C1, C2};
+        [unroll]
+        for (int i = 0; i < 3; ++i) {
+            total += evalBrdfDirect(mat, N, V, dirs[i]) * cols[i];
+        }
     }
 
     // Hemisphere ambient + specular environment reflection (with Smart Glass Fresnel when transmissive)
@@ -192,7 +212,43 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
 
     float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
     float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(ndc, 0.01f, 1.0f));
-    float3 rayDir = normalize(pFar.xyz / pFar.w - pNear.xyz / pNear.w);
+    float3 nearP = pNear.xyz / pNear.w;
+    float3 farP  = pFar.xyz / pFar.w;
+    float3 rayDir = normalize(farP - nearP);
+
+    if (isOrthoCamera()) {
+        // Adaptive Orthographic CAD Grid on canonical plane (Top: XZ, Front: XY, Right: YZ)
+        // Drawn behind geometry (where sceneDepthRevZ == 0) for ultra-clean orthographic readability!
+        if (sceneDepthRevZ > 0.0f) return baseColor;
+        uint vk = cameraViewKind();
+        float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
+        float3 pPlane = camWorld + nearP;
+        float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.xy : pPlane.zy);
+        float pxWorld = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-5f);
+
+        // Adaptive power-of-10 minor/major grid spacing (~14..140 px per cell)
+        float targetStep = max(pxWorld * 24.0f, 1e-4f);
+        float exp10 = floor(log2(targetStep) / log2(10.0f));
+        float minorStep = pow(10.0f, exp10);
+        float majorStep = minorStep * 10.0f;
+
+        float2 gMin = abs(frac(coord2 / minorStep - 0.5f) - 0.5f) * (minorStep / pxWorld);
+        float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
+        float2 gMaj = abs(frac(coord2 / majorStep - 0.5f) - 0.5f) * (majorStep / pxWorld);
+        float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
+
+        float3 col = baseColor;
+        col = lerp(col, float3(0.24f, 0.26f, 0.29f), lMin * 0.28f);
+        col = lerp(col, float3(0.34f, 0.37f, 0.42f), lMaj * 0.52f);
+
+        float axA = 1.0f - saturate(abs(coord2.y) / (pxWorld * 1.35f));
+        float axB = 1.0f - saturate(abs(coord2.x) / (pxWorld * 1.35f));
+        float3 colA = (vk == 3u) ? float3(0.24f, 0.48f, 0.90f) : float3(0.85f, 0.25f, 0.28f);
+        float3 colB = (vk == 1u) ? float3(0.24f, 0.48f, 0.90f) : float3(0.26f, 0.78f, 0.42f);
+        col = lerp(col, colA, axA * 0.85f);
+        col = lerp(col, colB, axB * 0.85f);
+        return col;
+    }
 
     float camY = gFrame.cameraWorldPosFrac.y;
     if (abs(rayDir.y) < 1e-5f) return baseColor;
@@ -311,7 +367,14 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float3 n2 = unpackOctNormal(v2.octNormal);
     float3 localN = normalize(n0 * bd.lambda.x + n1 * bd.lambda.y + n2 * bd.lambda.z);
     float3 worldN = transformNormalWorld(inst, localN);
-    float3 V      = normalize(-posRel);
+    float3 V;
+    if (isOrthoCamera()) {
+        float4 pNear = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 1.0f, 1.0f));
+        float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(pixelNdc, 0.01f, 1.0f));
+        V = normalize(pNear.xyz / pNear.w - pFar.xyz / pFar.w);
+    } else {
+        V = normalize(-posRel);
+    }
     if (dot(worldN, V) < 0.0f) worldN = -worldN; // Two-sided CAD safety
 
     // Resolve material: per-triangle K.faces mask -> instance materialId -> fast inline 500k path
@@ -431,8 +494,28 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         ao               = 1.0f;
     }
 
-    float3 lit = evalStudioLighting(mat, worldN, V, ao, emissive);
+    float3 lit = evalStudioLighting(mat, posGpu, worldN, V, ao, emissive);
     float3 col = agxToneMap(lit);
+
+    // Pure Wireframe mode (Surface=Off, Lines=Wire: part-tinted wireframe over background & world grid!)
+    if (mode == 7u) {
+        float3 bgWithGrid = blendWorldGrid(bg, pixelCenter, 0.0f);
+        float3 grad = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
+        float3 distPx = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
+        float minEdge = min(min(distPx.x, distPx.y), distPx.z);
+        float wireCov = 1.0f - smoothstep(0.45f, 1.45f, minEdge);
+        // Frame contract: part tint slightly brighter than major grid, using material or stable object hue
+        float3 baseSrgb = pow(saturate(mat.base), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
+        float chroma = max(baseSrgb.r, max(baseSrgb.g, baseSrgb.b)) - min(baseSrgb.r, min(baseSrgb.g, baseSrgb.b));
+        float3 partTint = (chroma > 0.08f) ? lerp(float3(0.48f, 0.52f, 0.58f), baseSrgb, 0.65f)
+                                           : lerp(float3(0.48f, 0.52f, 0.58f), hashColor(inst.entityRaw + 19u), 0.45f);
+        if ((inst.flagsAndMaterial & kEntitySelected) != 0u) partTint = float3(0.36f, 0.84f, 1.0f);
+        else if ((inst.flagsAndMaterial & kEntityHovered) != 0u) partTint = float3(1.0f, 0.80f, 0.34f);
+        col = lerp(bgWithGrid, partTint, wireCov * 0.92f);
+        colorOut[px]  = float4(col, 1.0f);
+        motionOut[px] = motionUv;
+        return;
+    }
 
     // Solid + Wire mode (analytic physical-pixel barycentric derivatives — zero extra geometry pass!)
     if (mode == 1u) {

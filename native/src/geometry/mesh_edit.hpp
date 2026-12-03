@@ -1,0 +1,163 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+
+#include <span>
+#include <vector>
+
+namespace frame::mesh_edit {
+
+enum class EditMode : u8 {
+    Object  = 0,
+    Vertex  = 1,
+    Edge    = 2,
+    Polygon = 3,
+};
+
+inline const char* editModeLabel(EditMode m) {
+    switch (m) {
+    case EditMode::Object:  return "Obj";
+    case EditMode::Vertex:  return "Vert";
+    case EditMode::Edge:    return "Edge";
+    case EditMode::Polygon: return "Face";
+    }
+    return "Obj";
+}
+
+struct EdgeKey {
+    u32 a = 0; // Always a < b (logical vertex indices)
+    u32 b = 0;
+
+    static EdgeKey make(u32 u, u32 v) { return u < v ? EdgeKey{u, v} : EdgeKey{v, u}; }
+    bool operator==(const EdgeKey&) const = default;
+    bool operator<(const EdgeKey& rhs) const { return (a != rhs.a) ? (a < rhs.a) : (b < rhs.b); }
+};
+
+struct EdgeKeyHash {
+    size_t operator()(const EdgeKey& e) const noexcept {
+        return static_cast<size_t>((static_cast<u64>(e.a) << 32) | static_cast<u64>(e.b));
+    }
+};
+
+// Logical topology view over a CanonicalMesh:
+// Frame contract: "One logical vertex owns one position. Creases split shading aliases, not geometry."
+struct LogicalMeshTopology {
+    std::vector<Vec3f>              logicalPositions; // Unique logical vertex positions
+    std::vector<u32>                vertToLogical;    // CanonicalMesh alias vertex -> logical vertex ID
+    std::vector<std::vector<u32>>   logicalToAliases; // Logical vertex ID -> shading alias indices
+    std::vector<EdgeKey>            uniqueEdges;      // Sorted unique logical undirected edges
+    std::vector<std::vector<u32>>   edgeIncidentTris; // Parallel to uniqueEdges
+
+    static LogicalMeshTopology build(const CanonicalMesh& mesh);
+
+    u32 logicalVertexCount() const { return static_cast<u32>(logicalPositions.size()); }
+    u32 edgeCount() const { return static_cast<u32>(uniqueEdges.size()); }
+};
+
+struct ComponentSelection {
+    u32                  meshIndex = kInvalidU32;
+    std::vector<u32>     vertices; // Sorted unique logical vertex IDs
+    std::vector<EdgeKey> edges;    // Sorted unique logical edges
+    std::vector<u32>     faces;    // Sorted unique canonical triangle indices
+
+    void clear() {
+        vertices.clear();
+        edges.clear();
+        faces.clear();
+    }
+
+    bool empty(EditMode mode) const {
+        switch (mode) {
+        case EditMode::Vertex:  return vertices.empty();
+        case EditMode::Edge:    return edges.empty();
+        case EditMode::Polygon: return faces.empty();
+        default:                return vertices.empty() && edges.empty() && faces.empty();
+        }
+    }
+
+    bool hasAny() const { return !vertices.empty() || !edges.empty() || !faces.empty(); }
+
+    void selectVertex(u32 logV, bool add, bool toggle);
+    void selectEdge(EdgeKey e, bool add, bool toggle);
+    void selectFace(u32 triIdx, bool add, bool toggle);
+
+    // Expands selected vertices/edges/faces for `mode` into sorted unique logical vertex IDs
+    std::vector<u32> affectedLogicalVertices(const CanonicalMesh& mesh,
+                                             const LogicalMeshTopology& topo,
+                                             EditMode mode) const;
+};
+
+struct ComponentPickHit {
+    bool    valid      = false;
+    u32     triIndex   = kInvalidU32;
+    u32     logicalVert = kInvalidU32;
+    EdgeKey edge{};
+    Vec3f   hitLocal{};
+};
+
+// Resolves the exact Face, nearest Edge, or nearest Logical Vertex from a known canonical triangle hit
+ComponentPickHit pickComponentOnTriangle(const CanonicalMesh& mesh,
+                                         const LogicalMeshTopology& topo,
+                                         u32 triIdx,
+                                         Vec3f hitLocal);
+
+// Computes selected component bounds & world pivot for Component Transform Gizmo
+bool computeComponentFrame(const CanonicalMesh& mesh,
+                           const LogicalMeshTopology& topo,
+                           const ComponentSelection& sel,
+                           EditMode mode,
+                           const Mat4d& ownerWorld,
+                           Vec3d& outPivotWorld,
+                           Aabb3f* outLocalBounds = nullptr);
+
+// Applies local-space affine delta (`inv(world) * worldDelta * world`) to all aliases of `affectedLogicalVerts`
+// starting from `beforePositions`, then updates smooth/crease normals & bounds.
+void applyLogicalVertexDelta(CanonicalMesh& mesh,
+                             const LogicalMeshTopology& topo,
+                             std::span<const u32> affectedLogicalVerts,
+                             std::span<const Vec3f> beforePositions,
+                             const Mat4d& localDelta);
+
+// Recomputes 44° crease normals preserving per-corner UVs & K.faces material masks after any topology/position edit
+void recomputeCreaseNormalsPreservingUvs(CanonicalMesh& mesh);
+
+// Completed single-vertex Move Auto-Weld within its editable owner:
+// Uses stationary target vertex position, removes zero-area incident triangles & orphans,
+// remaps surviving UV corners & K.faces masks, returns destination logical vertex ID (or kInvalidU32 if no weld).
+u32 autoWeldSingleVertex(CanonicalMesh& mesh,
+                         u32 movedLogicalVert,
+                         f32 weldToleranceLocal = -1.0f);
+
+// Deletes selected faces (or faces incident to selected edges/vertices), compacts orphaned vertices,
+// preserves UVs & per-triangle material masks. Returns number of deleted triangles.
+u32 deleteSelectedComponents(CanonicalMesh& mesh,
+                             ComponentSelection& sel,
+                             EditMode mode);
+
+// Extrudes selected faces along average outward normal (or custom `offsetLocal`),
+// building ONLY perimeter side walls (zero interior walls!), inheriting per-face K.faces material masks,
+// and updating `sel.faces` to the new cap faces. Returns number of newly created triangles.
+u32 extrudeSelectedFaces(CanonicalMesh& mesh,
+                         ComponentSelection& sel,
+                         f32 distance = 0.25f,
+                         const Vec3f* customOffsetLocal = nullptr);
+
+// Extrudes selected logical edges by `offsetLocal`, creating 1 quad (2 tris) per edge
+// and updating `sel.edges` to the new frontier edges. Returns number of newly created triangles.
+u32 extrudeSelectedEdges(CanonicalMesh& mesh,
+                         ComponentSelection& sel,
+                         Vec3f offsetLocal);
+
+struct ConnectSource {
+    const CanonicalMesh* mesh = nullptr;
+    Mat4d                relativeTransform = Mat4d::identity();
+    u32                  baseMaterialId    = kInvalidU32;
+};
+
+// Connects/combines multiple meshes into one unified CanonicalMesh preserving reflected winding,
+// authored UVs, and remapped per-triangle K.faces material palettes.
+bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMesh);
+
+} // namespace frame::mesh_edit

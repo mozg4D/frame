@@ -6,9 +6,11 @@
 #include "core/types.hpp"
 #include "scene/material.hpp"
 
+#include <functional>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace frame {
@@ -19,7 +21,79 @@ enum EntityFlags : u8 {
     kEntityHovered       = 1u << 2,
     kEntityDynamic       = 1u << 3,
     kEntityUseMaterialId = 1u << 4, // Bits [8..31] of GpuInstanceData::flagsAndMaterial store 24-bit materialId!
+    kEntityEnabled       = 1u << 5, // Generator / light / modifier enable toggle
 };
+
+enum class EntityKind : u8 {
+    Group    = 0,
+    Mesh     = 1,
+    Instance = 2,
+    Symmetry = 3,
+    Cloner   = 4,
+    Light    = 5,
+    Camera   = 6,
+};
+
+inline const char* entityKindBadge(EntityKind k) {
+    switch (k) {
+    case EntityKind::Group:    return "G";
+    case EntityKind::Mesh:     return "M";
+    case EntityKind::Instance: return "I";
+    case EntityKind::Symmetry: return "S";
+    case EntityKind::Cloner:   return "C";
+    case EntityKind::Light:    return "L";
+    case EntityKind::Camera:   return "K";
+    }
+    return "M";
+}
+
+struct InstanceParams {
+    Guid128 sourceGuid{};
+};
+
+struct SymmetryParams {
+    u8   axis         = 0;    // 0=X (YZ mirror plane), 1=Y (XZ plane), 2=Z (XY plane)
+    bool keepOriginal = true;
+    f64  offset       = 0.0;  // Plane offset along symmetry axis in local space
+};
+
+enum class ClonerMode : u8 {
+    Grid   = 0,
+    Linear = 1,
+    Radial = 2,
+};
+
+struct ClonerParams {
+    ClonerMode mode          = ClonerMode::Grid;
+    u32        countX        = 3;
+    u32        countY        = 1;
+    u32        countZ        = 3;
+    Vec3d      spacing{2.0, 2.0, 2.0};
+    f64        radius        = 3.0;
+    f64        startAngleDeg = 0.0;
+    f64        endAngleDeg   = 360.0;
+    bool       alignToCircle = true;
+};
+
+enum class LightKind : u8 {
+    Directional = 0,
+    Point       = 1,
+};
+
+struct LightParams {
+    LightKind kind      = LightKind::Directional;
+    Vec3f     color{1.0f, 0.97f, 0.93f};
+    f32       intensity = 2.5f;
+    f32       radius    = 0.45f; // Soft shadow angular/sphere radius
+};
+
+// 48-byte GPU Scene Light record matching shaders/common.slang GpuSceneLight
+struct alignas(16) GpuSceneLight {
+    Vec4f posOrDirGpuOrigin{0.55f, 0.78f, 0.42f, 0.0f}; // xyz = dir (w=0) or posGpuOrigin (w=1)
+    Vec4f colorAndIntensity{1.0f, 0.97f, 0.93f, 2.5f};  // rgb = linear color, w = intensity
+    Vec4f params{0.45f, 1.0f, 0.0f, 0.0f};              // x = radius, y = enabled
+};
+static_assert(sizeof(GpuSceneLight) == 48);
 
 // 80-byte GPU instance record (500,000 instances = 40 MB VRAM).
 // Transform is Float32 relative to SceneStore::gpuOrigin() (Floating Origin sector).
@@ -33,9 +107,25 @@ struct GpuInstanceData {
 };
 static_assert(sizeof(GpuInstanceData) == 80);
 
+// Evaluated renderable/exportable mesh occurrence (primary mesh or generator-expanded copy)
+struct EvaluatedOccurrence {
+    EntityId         ownerId = EntityId::invalid();
+    EntityId         sourceId = EntityId::invalid();
+    Mat4d            world   = Mat4d::identity();
+    u32              meshIndex  = kInvalidU32;
+    u32              materialId = kInvalidU32;
+    BoundingSphere4f localSphere{};
+    u32              colorRgba8 = packRgba8(185, 195, 210, 255);
+    u8               roughness8 = 115;
+    u8               metallic8  = 20;
+    u8               matType    = 0;
+    u8               flags      = kEntityVisible | kEntityEnabled;
+};
+
 struct EntityCreateDesc {
     std::string name;
     Guid128     guid{}; // Optional explicit 128-bit HASH GUID (auto-generated if invalid/zero)
+    EntityKind  kind        = EntityKind::Mesh;
     EntityId    parent      = EntityId::invalid();
     Mat4d       local       = Mat4d::identity();
     Mat4d       pivot       = Mat4d::identity();
@@ -46,21 +136,145 @@ struct EntityCreateDesc {
     u8          roughness8  = 115;
     u8          metallic8   = 20;
     u8          matType     = 0; // 0=PBR, 1=SmartGlass, 2=SmartSSS
-    u8          flags       = kEntityVisible;
+    u8          flags       = kEntityVisible | kEntityEnabled;
+
+    InstanceParams instanceParams{};
+    SymmetryParams symmetryParams{};
+    ClonerParams   clonerParams{};
+    LightParams    lightParams{};
+};
+
+// Complete serializable snapshot of one entity (for Undo/Redo create/delete & Clipboard!)
+struct EntitySnapshot {
+    Guid128          guid{};
+    Guid128          parentGuid{};
+    std::string      name;
+    EntityKind       kind        = EntityKind::Mesh;
+    Mat4d            local       = Mat4d::identity();
+    Mat4d            pivot       = Mat4d::identity();
+    u32              meshIndex   = kInvalidU32;
+    u32              materialId  = kInvalidU32;
+    BoundingSphere4f localSphere{};
+    u32              colorRgba8  = packRgba8(185, 195, 210, 255);
+    u8               roughness8  = 115;
+    u8               metallic8   = 20;
+    u8               matType     = 0;
+    u8               flags       = kEntityVisible | kEntityEnabled;
+
+    bool           hasInstance = false;
+    bool           hasSymmetry = false;
+    bool           hasCloner   = false;
+    bool           hasLight    = false;
+    InstanceParams instanceParams{};
+    SymmetryParams symmetryParams{};
+    ClonerParams   clonerParams{};
+    LightParams    lightParams{};
 };
 
 // Compact column-delta Undo/Redo record (stores only mutated transforms/pivots).
 struct TransformDeltaEntry {
     struct Item {
         EntityId id;
-        Mat4d    beforeLocal = Mat4d::identity();
-        Mat4d    afterLocal  = Mat4d::identity();
-        Mat4d    beforePivot = Mat4d::identity();
-        Mat4d    afterPivot  = Mat4d::identity();
+        Mat4d    beforeLocal  = Mat4d::identity();
+        Mat4d    afterLocal   = Mat4d::identity();
+        Mat4d    beforePivot  = Mat4d::identity();
+        Mat4d    afterPivot   = Mat4d::identity();
         bool     affectsPivot = false;
+        Guid128  guid{}; // Optional stable GUID fallback if entity was recreated via Undo
     };
     std::vector<Item> items;
     u64 approxBytes() const { return sizeof(TransformDeltaEntry) + items.size() * sizeof(Item); }
+};
+
+// =============================================================================
+// Unified Chronological History Operations (Single Undo/Redo stack, 256 MiB cap)
+// =============================================================================
+
+struct HistoryEntityCreateOp {
+    EntitySnapshot snap;
+};
+
+struct HistoryEntityDeleteOp {
+    EntitySnapshot       snap;
+    std::vector<Guid128> detachedChildren;
+};
+
+struct HistoryReparentOp {
+    Guid128 entityGuid{};
+    Guid128 beforeParentGuid{};
+    Guid128 afterParentGuid{};
+    Mat4d   beforeLocal = Mat4d::identity();
+    Mat4d   afterLocal  = Mat4d::identity();
+};
+
+enum class EntityMetaField : u8 {
+    Name = 0,
+    Visible,
+    Enabled,
+    MaterialId,
+    Color,
+    MeshIndex,
+    InstanceParams,
+    SymmetryParams,
+    ClonerParams,
+    LightParams,
+};
+
+struct HistoryEntityMetaOp {
+    Guid128         entityGuid{};
+    EntityMetaField field = EntityMetaField::Name;
+
+    std::string      beforeStr, afterStr;
+    bool             beforeBool = false, afterBool = false;
+    u32              beforeU32  = kInvalidU32, afterU32 = kInvalidU32;
+    BoundingSphere4f beforeSphere{}, afterSphere{};
+    InstanceParams   beforeInst{}, afterInst{};
+    SymmetryParams   beforeSym{}, afterSym{};
+    ClonerParams     beforeCloner{}, afterCloner{};
+    LightParams      beforeLight{}, afterLight{};
+};
+
+struct HistoryMaterialOp {
+    u32            materialIndex = 0;
+    bool           isAdd         = false;
+    MaterialRecord beforeMat{};
+    MaterialRecord afterMat{};
+};
+
+struct HistoryCustomOp {
+    u64                   approxBytes = 256;
+    std::function<void()> undoFn;
+    std::function<void()> redoFn;
+};
+
+using HistoryOp = std::variant<
+    TransformDeltaEntry,
+    HistoryEntityCreateOp,
+    HistoryEntityDeleteOp,
+    HistoryReparentOp,
+    HistoryEntityMetaOp,
+    HistoryMaterialOp,
+    HistoryCustomOp>;
+
+struct HistoryEntry {
+    std::string            label;
+    std::vector<HistoryOp> ops;
+    u64 approxBytes() const;
+};
+
+class SceneStore;
+
+// Independent scene clipboard (freezes source-time subtree snapshots so later edits never affect Paste)
+class SceneClipboard {
+public:
+    bool copySelected(const SceneStore& scene);
+    std::vector<EntityId> paste(SceneStore& scene, bool recordUndo = true) const;
+    void clear() { entries_.clear(); }
+    bool empty() const { return entries_.empty(); }
+    u32  count() const { return static_cast<u32>(entries_.size()); }
+
+private:
+    std::vector<EntitySnapshot> entries_;
 };
 
 class SceneStore {
@@ -71,8 +285,9 @@ public:
     void clear();
 
     EntityId createEntity(const EntityCreateDesc& desc);
-    void destroyEntity(EntityId id);
-    bool isAlive(EntityId id) const { return handles_.isAlive(id); }
+    EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
+    void     destroyEntity(EntityId id);
+    bool     isAlive(EntityId id) const { return handles_.isAlive(id); }
 
     u32 count() const { return static_cast<u32>(entityIds_.size()); }
     u32 toDense(EntityId id) const { return handles_.toDense(id); }
@@ -85,6 +300,7 @@ public:
     void setEntityMaterial(EntityId id, u32 materialId);
     void setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f localSphere);
     void setVisible(EntityId id, bool visible);
+    void setEnabled(EntityId id, bool enabled);
     void setSelected(EntityId id, bool selected);
     void toggleSelected(EntityId id);
     void setSelection(std::span<const EntityId> ids);
@@ -92,12 +308,48 @@ public:
     void clearSelection();
     void selectSingle(EntityId id);
 
+    // Undo-aware property mutators
+    bool setNameWithUndo(EntityId id, std::string name);
+    bool setVisibleWithUndo(EntityId id, bool visible);
+    bool setEnabledWithUndo(EntityId id, bool enabled);
+    bool setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId);
+
+    // Generator & Light parameter accessors/mutators
+    const InstanceParams* instanceParams(EntityId id) const;
+    const SymmetryParams* symmetryParams(EntityId id) const;
+    const ClonerParams*   clonerParams(EntityId id) const;
+    const LightParams*    lightParams(EntityId id) const;
+
+    void setInstanceParams(EntityId id, const InstanceParams& p, bool recordUndo = false);
+    void setSymmetryParams(EntityId id, const SymmetryParams& p, bool recordUndo = false);
+    void setClonerParams(EntityId id, const ClonerParams& p, bool recordUndo = false);
+    void setLightParams(EntityId id, const LightParams& p, bool recordUndo = false);
+
+    // Hierarchy & Scene Graph Core Operations (all Undo-integrated & cycle-safe!)
+    EntityId              parentOf(EntityId id) const;
+    std::vector<EntityId> childrenOf(EntityId id) const;
+    std::vector<EntityId> subtreeOf(EntityId root) const;
+    bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
+    bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true, bool recordUndo = true);
+    EntityId              groupSelected(const std::string& name = "Group", bool recordUndo = true);
+    u32                   ungroupSelected(bool recordUndo = true);
+    std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true);
+    bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false);
+    bool                  rescaleSelectedOrScene(f64 factor, bool recordUndo = true);
+    bool                  autoPivotSelected(bool recordUndo = true);
+    std::vector<EntityId> bakeGeneratorToEntities(EntityId genId, bool recordUndo = true);
+
+    EntitySnapshot snapshotEntity(EntityId id) const;
+    EntityId       restoreEntitySnapshot(const EntitySnapshot& snap);
+
     // Material & Texture Asset Library (WASM-clean authoring store)
-    u32 addTextureAsset(TextureAssetRecord asset);
-    u32 findTextureAssetByGuid(Guid128 guid) const;
-    u32 addMaterial(MaterialRecord mat);
+    u32  addTextureAsset(TextureAssetRecord asset);
+    u32  findTextureAssetByGuid(Guid128 guid) const;
+    u32  addMaterial(MaterialRecord mat);
+    u32  addMaterialWithUndo(MaterialRecord mat);
     void updateMaterial(u32 materialId, const MaterialRecord& mat);
-    u32 findMaterialByGuid(Guid128 guid) const;
+    void updateMaterialWithUndo(u32 materialId, const MaterialRecord& beforeMat, const MaterialRecord& afterMat);
+    u32  findMaterialByGuid(Guid128 guid) const;
     void clearMaterials();
 
     const std::vector<MaterialRecord>&     materials() const { return materials_; }
@@ -106,16 +358,22 @@ public:
     u64                                    materialRevision() const { return materialRevision_; }
     void                                   bumpMaterialRevision() { ++materialRevision_; }
 
-    // Column-delta Undo/Redo for transform/pivot transactions
+    // Unified Chronological Undo/Redo (256 MiB RAM cap)
     void commitTransformDelta(TransformDeltaEntry&& entry);
+    void commitHistory(HistoryEntry&& entry);
     bool undo();
     bool redo();
+    void clearHistory();
     u32  undoDepth() const { return static_cast<u32>(undoStack_.size()); }
     u32  redoDepth() const { return static_cast<u32>(redoStack_.size()); }
+    u64  historyBytes() const { return historyBytes_; }
+    std::string lastUndoLabel() const { return undoStack_.empty() ? std::string{} : undoStack_.back().label; }
+    std::string lastRedoLabel() const { return redoStack_.empty() ? std::string{} : redoStack_.back().label; }
 
     // Accessors by dense index (SoA hot arrays)
     const std::vector<EntityId>&         entityIds() const { return entityIds_; }
     const std::vector<Guid128>&          guids() const { return guids_; }
+    const std::vector<EntityKind>&       kinds() const { return kinds_; }
     const std::vector<Mat4d>&            localTransforms() const { return localTransforms_; }
     const std::vector<Mat4d>&            worldTransforms() const { return worldTransforms_; }
     const std::vector<BoundingSphere4f>& localSpheres() const { return localSpheres_; }
@@ -141,7 +399,20 @@ public:
     // Returns number of updated instances.
     u32 evaluateHierarchy(JobSystem& jobs);
 
-    // Floating Origin rebasing & GPU instance packing.
+    // Evaluates all visible meshes including Instance / Symmetry / Cloner occurrences (for GPU rendering & export).
+    bool hasActiveGenerators() const {
+        return !instanceParams_.empty() || !symmetryParams_.empty() || !clonerParams_.empty();
+    }
+    void collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
+                                     bool includeSuppressedSelectedSources = true) const;
+    void collectGeneratorOccurrencesFor(EntityId genId,
+                                        std::vector<EvaluatedOccurrence>& outOccurrences,
+                                        u32 depth = 0) const;
+
+    // Collects active scene Light entities packed relative to current gpuOrigin() (max 16 lights)
+    void collectGpuLights(std::vector<GpuSceneLight>& outLights) const;
+
+    // Floating Origin rebasing & GPU instance packing (includes generator-expanded occurrences when present!).
     // Returns true if full GPU buffer upload is required; otherwise dirtySlots lists partial updates.
     bool syncGpuInstances(Vec3d cameraWorldPos,
                           JobSystem& jobs,
@@ -152,20 +423,31 @@ public:
     u64   structureRevision() const { return structureRevision_; }
     u64   transformRevision() const { return transformRevision_; }
     u64   visibilityRevision() const { return visibilityRevision_; }
+    u64   lightRevision() const { return lightRevision_; }
 
     // Fast lookup by stable HASH GUID
     EntityId findByGuid(Guid128 guid) const;
+    Guid128  allocateFreshGuid() { return Guid128::fromSeed(nextGuidSeed_++); }
 
 private:
     void rebuildDepthOrder();
     void markDirtySlot(u32 denseSlot);
     void packGpuSlot(u32 denseSlot, GpuInstanceData& dst) const;
+    void packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData& dst) const;
+    void applyHistoryOp(const HistoryOp& op, bool isUndo);
+    void collectSubtreeMeshes(EntityId root,
+                              const Mat4d& transformPrefix,
+                              EntityId ownerOverride,
+                              u8 ownerFlagsOverride,
+                              std::vector<EvaluatedOccurrence>& out,
+                              u32 depth) const;
 
     HandlePool<EntityTag> handles_;
 
     // Dense SoA columns (indexed by dense slot 0..count-1)
     std::vector<EntityId>         entityIds_;
     std::vector<Guid128>          guids_;
+    std::vector<EntityKind>       kinds_;
     std::vector<u32>              parentSlots_;
     std::vector<u16>              depths_;
     std::vector<Mat4d>            localTransforms_;
@@ -183,18 +465,24 @@ private:
     std::vector<u8>               dirtyGpu_;
     std::vector<std::string>      names_;
 
+    // Sparse generator & light parameter tables (zero memory overhead for plain 500k meshes!)
+    std::unordered_map<u32, InstanceParams> instanceParams_;
+    std::unordered_map<u32, SymmetryParams> symmetryParams_;
+    std::unordered_map<u32, ClonerParams>   clonerParams_;
+    std::unordered_map<u32, LightParams>    lightParams_;
+
     // Scene material & texture asset library
-    std::vector<MaterialRecord>     materials_;
-    std::vector<TextureAssetRecord> textureAssets_;
+    std::vector<MaterialRecord>                   materials_;
+    std::vector<TextureAssetRecord>               textureAssets_;
     std::unordered_map<Guid128, u32, Guid128Hash> materialGuidMap_;
     std::unordered_map<Guid128, u32, Guid128Hash> assetGuidMap_;
-    u64                             materialRevision_ = 1;
+    u64                                           materialRevision_ = 1;
 
     // Topological depth-sorted execution order (parent depth < child depth)
     std::vector<u32> depthOrder_;
     std::vector<u32> levelOffsets_;
-    bool             depthOrderDirty_ = true;
-    bool             allTransformsDirty_ = true;
+    bool             depthOrderDirty_      = true;
+    bool             allTransformsDirty_   = true;
     bool             fullGpuUploadPending_ = true;
 
     std::vector<u32> dirtyTransformList_;
@@ -213,9 +501,10 @@ private:
     u64 structureRevision_  = 1;
     u64 transformRevision_  = 1;
     u64 visibilityRevision_ = 1;
+    u64 lightRevision_      = 1;
 
-    std::vector<TransformDeltaEntry> undoStack_;
-    std::vector<TransformDeltaEntry> redoStack_;
+    std::vector<HistoryEntry> undoStack_;
+    std::vector<HistoryEntry> redoStack_;
     u64 historyBytes_ = 0;
     static constexpr u64 kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
 };

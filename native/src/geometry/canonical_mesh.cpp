@@ -62,13 +62,35 @@ bool detectClosedSolid(const CanonicalMesh& mesh) {
     return openEdges == 0;
 }
 
+struct TriKey {
+    u32 a, b, c;
+    bool operator==(const TriKey&) const = default;
+};
+struct TriKeyHash {
+    size_t operator()(const TriKey& k) const noexcept {
+        u64 h = static_cast<u64>(k.a) * 0x9e3779b97f4a7c15ull;
+        h ^= static_cast<u64>(k.b) * 0xbf58476d1ce4e5b9ull + (h << 6) + (h >> 2);
+        h ^= static_cast<u64>(k.c) * 0x94d049bb133111ebull + (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+};
+
 u32 appendMeshletsForIndices(MeshletizedMesh& out,
                              const CanonicalMesh& mesh,
                              const std::vector<u32>& indices,
-                             u8 triMatSlot = 0) {
+                             u8 triMatSlot = 0,
+                             const std::vector<u32>* canonTriIds = nullptr) {
     const size_t vCount = mesh.positions.size();
     const size_t iCount = indices.size();
     if (vCount == 0 || iCount < 3) return 0;
+
+    std::unordered_map<TriKey, u32, TriKeyHash> triLookup;
+    if (canonTriIds && canonTriIds->size() == iCount / 3) {
+        triLookup.reserve(canonTriIds->size());
+        for (size_t t = 0; t < canonTriIds->size(); ++t) {
+            triLookup.emplace(TriKey{indices[t * 3 + 0], indices[t * 3 + 1], indices[t * 3 + 2]}, (*canonTriIds)[t]);
+        }
+    }
 
     std::vector<u32> optIndices(iCount);
     meshopt_optimizeVertexCache(optIndices.data(), indices.data(), iCount, vCount);
@@ -100,6 +122,7 @@ u32 appendMeshletsForIndices(MeshletizedMesh& out,
 
     out.meshlets.reserve(out.meshlets.size() + meshletCount);
     out.meshletTriangles.reserve(out.meshletTriangles.size() + iCount / 3);
+    if (canonTriIds) out.meshletTriToCanonTri.reserve(out.meshletTriToCanonTri.size() + iCount / 3);
     const u32 matBits = static_cast<u32>(triMatSlot) << 24u;
 
     for (size_t m = 0; m < meshletCount; ++m) {
@@ -129,6 +152,15 @@ u32 appendMeshletsForIndices(MeshletizedMesh& out,
             const u32 i1 = rawTris[rm.triangle_offset + t * 3 + 1];
             const u32 i2 = rawTris[rm.triangle_offset + t * 3 + 2];
             out.meshletTriangles.push_back(i0 | (i1 << 8) | (i2 << 16) | matBits);
+            if (canonTriIds) {
+                const u32 v0 = rawVerts[rm.vertex_offset + i0];
+                const u32 v1 = rawVerts[rm.vertex_offset + i1];
+                const u32 v2 = rawVerts[rm.vertex_offset + i2];
+                auto it = triLookup.find(TriKey{v0, v1, v2});
+                if (it == triLookup.end()) it = triLookup.find(TriKey{v1, v2, v0});
+                if (it == triLookup.end()) it = triLookup.find(TriKey{v2, v0, v1});
+                out.meshletTriToCanonTri.push_back(it != triLookup.end() ? it->second : kInvalidU32);
+            }
         }
     }
 
@@ -314,16 +346,20 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     // 2. Exact canonical LOD0 meshlets (preserving per-triangle material mask slots in bits [24..31]!)
     const bool hasTriMats = (mesh.triMaterialIds.size() == triCount) && !mesh.materialPalette.empty();
     if (!hasTriMats) {
-        out.lod0MeshletCount = appendMeshletsForIndices(out, mesh, mesh.indices, 0u);
+        std::vector<u32> canonIds(triCount);
+        for (size_t t = 0; t < triCount; ++t) canonIds[t] = static_cast<u32>(t);
+        out.lod0MeshletCount = appendMeshletsForIndices(out, mesh, mesh.indices, 0u, &canonIds);
     } else {
         // Group triangles by clamped local material slot (0..255) so meshopt keeps exact per-triangle materials!
         std::unordered_map<u8, std::vector<u32>> grouped;
+        std::unordered_map<u8, std::vector<u32>> groupedCanonIds;
         for (size_t t = 0; t < triCount; ++t) {
             const u8 slot = static_cast<u8>(std::min<u16>(mesh.triMaterialIds[t], 255u));
             auto& vec = grouped[slot];
             vec.push_back(mesh.indices[t * 3 + 0]);
             vec.push_back(mesh.indices[t * 3 + 1]);
             vec.push_back(mesh.indices[t * 3 + 2]);
+            groupedCanonIds[slot].push_back(static_cast<u32>(t));
         }
         // Deterministic ascending slot order
         std::vector<u8> slots;
@@ -333,7 +369,7 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
 
         u32 totalLod0 = 0;
         for (u8 slot : slots) {
-            totalLod0 += appendMeshletsForIndices(out, mesh, grouped[slot], slot);
+            totalLod0 += appendMeshletsForIndices(out, mesh, grouped[slot], slot, &groupedCanonIds[slot]);
         }
         out.lod0MeshletCount = totalLod0;
     }

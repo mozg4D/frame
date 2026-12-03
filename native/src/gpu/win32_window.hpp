@@ -8,43 +8,54 @@
 #include <array>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace frame::gpu {
 
 struct WindowInputState {
-    f32  mouseX            = 0.0f; // Physical client pixels
-    f32  mouseY            = 0.0f;
-    f32  mouseDeltaX       = 0.0f;
-    f32  mouseDeltaY       = 0.0f;
-    f32  wheelDelta        = 0.0f;
-    bool leftDown          = false;
-    bool rightDown         = false;
-    bool middleDown        = false;
-    bool leftJustPressed   = false;
-    bool leftJustReleased  = false;
-    bool leftClicked       = false; // True on completed non-drag release
-    bool leftDoubleClicked = false;
-    bool rightClicked      = false;
-    bool altDown           = false;
-    bool ctrlDown          = false;
-    bool shiftDown         = false;
-    f32  pressStartX       = 0.0f;
-    f32  pressStartY       = 0.0f;
-    bool dragged           = false;
-    u32  keyPressed        = 0;     // Virtual key pressed this frame (0 if none)
-    std::string textInput;          // Characters received via WM_CHAR this frame
+    f32  mouseX             = 0.0f; // Physical client pixels
+    f32  mouseY             = 0.0f;
+    f32  mouseDeltaX        = 0.0f;
+    f32  mouseDeltaY        = 0.0f;
+    f32  wheelDelta         = 0.0f;
+    bool leftDown           = false;
+    bool rightDown          = false;
+    bool middleDown         = false;
+    bool leftJustPressed    = false;
+    bool leftJustReleased   = false;
+    bool leftClicked        = false; // True on completed non-drag release
+    bool leftDoubleClicked  = false;
+    bool rightClicked       = false;
+    bool middleJustPressed  = false;
+    bool middleJustReleased = false;
+    bool middleClicked      = false; // True on qualifying short non-drag middle-click (Frame single/quad toggle!)
+    bool altDown            = false;
+    bool ctrlDown           = false;
+    bool shiftDown          = false;
+    f32  pressStartX        = 0.0f;
+    f32  pressStartY        = 0.0f;
+    bool dragged            = false;
+    u32  keyPressed         = 0;     // Virtual key pressed this frame (0 if none)
+    u32  keyReleased        = 0;     // Virtual key released this frame (0 if none)
+    std::string textInput;           // Characters received via WM_CHAR this frame
+    std::vector<std::filesystem::path> droppedFiles; // Drag-and-drop files via WM_DROPFILES
 
     void beginFrame() {
-        mouseDeltaX       = 0.0f;
-        mouseDeltaY       = 0.0f;
-        wheelDelta        = 0.0f;
-        leftJustPressed   = false;
-        leftJustReleased  = false;
-        leftClicked       = false;
-        leftDoubleClicked = false;
-        rightClicked      = false;
-        keyPressed        = 0;
+        mouseDeltaX        = 0.0f;
+        mouseDeltaY        = 0.0f;
+        wheelDelta         = 0.0f;
+        leftJustPressed    = false;
+        leftJustReleased   = false;
+        leftClicked        = false;
+        leftDoubleClicked  = false;
+        rightClicked       = false;
+        middleJustPressed  = false;
+        middleJustReleased = false;
+        middleClicked      = false;
+        keyPressed         = 0;
+        keyReleased        = 0;
         textInput.clear();
+        droppedFiles.clear();
     }
 };
 
@@ -81,9 +92,11 @@ public:
 
     void setTitle(const std::wstring& title);
 
-    // Native Win32 Open/Save .hash file dialogs
+    // Native Win32 Open/Merge/Save/Export file dialogs (.hash, .glb, .obj, .stl, .png)
     static bool showOpenHashDialog(HWND owner, std::filesystem::path& outPath);
     static bool showSaveHashDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.hash");
+    static bool showOpenSceneDialog(HWND owner, std::filesystem::path& outPath, bool merge = false);
+    static bool showExportSceneDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.glb");
 
 private:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

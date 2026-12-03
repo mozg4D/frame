@@ -1,6 +1,7 @@
 #include "render/visbuf_renderer.hpp"
 
 #include <d3dx12/d3dx12_pipeline_state_stream.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <cmath>
@@ -32,8 +33,9 @@ struct alignas(16) GpuFrameConstants {
     u32 bindless1[4];
     u32 bindless2[4];
     u32 bindless3[4];
+    u32 bindless4[4];
 };
-static_assert(sizeof(GpuFrameConstants) == 592);
+static_assert(sizeof(GpuFrameConstants) == 608);
 
 struct CullPushConstants {
     u32 drawMeshletsUav;
@@ -252,6 +254,7 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(meshletTrisBuf_);
     ctx_->destroyBuffer(meshMatTableBuf_);
     ctx_->destroyBuffer(instancesBuf_);
+    ctx_->destroyBuffer(lightsBuf_);
     ctx_->destroyBuffer(drawMeshletsBuf_);
     ctx_->destroyBuffer(largeItemsBuf_);
     ctx_->destroyBuffer(occludedListBuf_);
@@ -415,6 +418,15 @@ void VisBufRenderer::createWorkingBuffers() {
         readbackBufs_[i] = ctx_->createBuffer(80, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
         readbackWritten_[i] = false;
     }
+
+    // Dynamic scene lights buffer (up to 16 GpuSceneLight records)
+    lightsBuf_ = ctx_->createBuffer(
+        static_cast<u64>(kMaxSceneLights) * sizeof(GpuSceneLight),
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_NONE,
+        L"SceneLights");
+    ctx_->createBufferSrv(lightsBuf_, kMaxSceneLights, sizeof(GpuSceneLight), false);
+    activeLightCount_ = 0;
 }
 
 void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
@@ -493,6 +505,7 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
                                    bool fullUpload,
                                    const std::vector<u32>& dirtySlots) {
     const u32 count = static_cast<u32>(cpuInstances.size());
+    uploadedInstanceCount_ = count;
     if (count == 0) return;
 
     // Grow instance buffer if needed
@@ -641,6 +654,125 @@ void VisBufRenderer::buildHiZ(ID3D12GraphicsCommandList7* cmd, ViewportTargets& 
     targets.hizValid = true;
 }
 
+void VisBufRenderer::syncLights(ID3D12GraphicsCommandList7* cmd,
+                                u32 frameIdx,
+                                std::span<const GpuSceneLight> lights) {
+    const u32 count = static_cast<u32>(std::min<size_t>(lights.size(), kMaxSceneLights));
+    activeLightCount_ = count;
+    if (count == 0 || !lightsBuf_.valid()) return;
+
+    const u64 bytes = static_cast<u64>(count) * sizeof(GpuSceneLight);
+    auto alloc = ctx_->allocFrameUpload(frameIdx, bytes, 16);
+    std::memcpy(alloc.cpu, lights.data(), static_cast<size_t>(bytes));
+    cmd->CopyBufferRegion(lightsBuf_.resource.Get(), 0, alloc.resource, alloc.offset, bytes);
+
+    auto bb = gpu::Dx12Context::makeBufferBarrier(
+        lightsBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC_ALL_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    gpu::Dx12Context::emitBarriers(cmd, {&bb, 1}, {});
+}
+
+void VisBufRenderer::copyColorRegion(ID3D12GraphicsCommandList7* cmd,
+                                     ID3D12Resource* dstTex,
+                                     u32 dstX,
+                                     u32 dstY,
+                                     ViewportTargets& srcPane) {
+    if (!dstTex || !srcPane.colorTex.valid()) return;
+    D3D12_TEXTURE_BARRIER pre[2]{
+        gpu::Dx12Context::makeTextureBarrier(
+            srcPane.colorTex.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+        gpu::Dx12Context::makeTextureBarrier(
+            dstTex,
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_DEST),
+    };
+    gpu::Dx12Context::emitBarriers(cmd, {}, pre);
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+    srcLoc.pResource        = srcPane.colorTex.resource.Get();
+    srcLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLoc.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+    dstLoc.pResource        = dstTex;
+    dstLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstLoc.SubresourceIndex = 0;
+
+    cmd->CopyTextureRegion(&dstLoc, dstX, dstY, 0, &srcLoc, nullptr);
+
+    D3D12_TEXTURE_BARRIER post[2]{
+        gpu::Dx12Context::makeTextureBarrier(
+            srcPane.colorTex.resource.Get(),
+            D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+        gpu::Dx12Context::makeTextureBarrier(
+            dstTex,
+            D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+    };
+    gpu::Dx12Context::emitBarriers(cmd, {}, post);
+}
+
+bool VisBufRenderer::saveRgbaToPngFile(const std::filesystem::path& path, u32 width, u32 height, std::span<const u8> rgba) {
+    if (width == 0 || height == 0 || rgba.size() < static_cast<size_t>(width) * height * 4u) return false;
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool didInit = SUCCEEDED(coHr);
+
+    bool ok = false;
+    {
+        gpu::ComPtr<IWICImagingFactory> factory;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+            gpu::ComPtr<IWICStream> stream;
+            gpu::ComPtr<IWICBitmapEncoder> encoder;
+            gpu::ComPtr<IWICBitmapFrameEncode> frame;
+            if (SUCCEEDED(factory->CreateStream(&stream)) &&
+                SUCCEEDED(stream->InitializeFromFilename(path.wstring().c_str(), GENERIC_WRITE)) &&
+                SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+                SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+                SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+                SUCCEEDED(frame->Initialize(nullptr)) &&
+                SUCCEEDED(frame->SetSize(width, height))) {
+                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppRGBA;
+                if (SUCCEEDED(frame->SetPixelFormat(&fmt))) {
+                    // Convert RGBA -> BGRA if WIC encoder negotiates 32bppBGRA
+                    if (fmt == GUID_WICPixelFormat32bppBGRA) {
+                        std::vector<u8> bgra(static_cast<size_t>(width) * height * 4u);
+                        for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) {
+                            bgra[i * 4 + 0] = rgba[i * 4 + 2];
+                            bgra[i * 4 + 1] = rgba[i * 4 + 1];
+                            bgra[i * 4 + 2] = rgba[i * 4 + 0];
+                            bgra[i * 4 + 3] = rgba[i * 4 + 3];
+                        }
+                        if (SUCCEEDED(frame->WritePixels(height, width * 4u, static_cast<UINT>(bgra.size()), bgra.data())) &&
+                            SUCCEEDED(frame->Commit()) &&
+                            SUCCEEDED(encoder->Commit())) {
+                            ok = true;
+                        }
+                    } else {
+                        std::vector<u8> copy(rgba.begin(), rgba.begin() + static_cast<size_t>(width) * height * 4u);
+                        if (SUCCEEDED(frame->WritePixels(height, width * 4u, static_cast<UINT>(copy.size()), copy.data())) &&
+                            SUCCEEDED(frame->Commit()) &&
+                            SUCCEEDED(encoder->Commit())) {
+                            ok = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (didInit) CoUninitialize();
+    return ok;
+}
+
 void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     u32 frameIdx,
                                     ViewportTargets& targets,
@@ -655,7 +787,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     f32 timeSec,
                                     bool enableAutoLod,
                                     const MaterialSystem* materials,
-                                    bool skipShadingAndBlit) {
+                                    bool skipShadingAndBlit,
+                                    bool writePickAndStats) {
     if (targets.width == 0 || targets.height == 0 || !instancesBuf_.valid()) return;
 
     auto& prof = ctx_->profiler();
@@ -692,7 +825,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         1.0f / static_cast<f32>(targets.width),
         1.0f / static_cast<f32>(targets.height)
     };
-    const bool useHiZPass1 = enableHiZ && targets.hizValid;
+    const bool useHiZPass1 = enableHiZ && targets.hizValid && !camera.isOrtho();
     fc->hizParams = {
         static_cast<f32>(targets.hizW),
         static_cast<f32>(targets.hizH),
@@ -730,6 +863,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     fc->bindless3[1] = meshMatTableBuf_.valid() ? meshMatTableBuf_.srvIndex : kInvalidU32;
     fc->bindless3[2] = materials ? materials->materialCount() : 0u;
     fc->bindless3[3] = 0u;
+
+    const u32 viewFlags = (camera.isOrtho() ? 1u : 0u) | (static_cast<u32>(camera.viewKind()) << 1u);
+    fc->bindless4[0] = lightsBuf_.valid() ? lightsBuf_.srvIndex : kInvalidU32;
+    fc->bindless4[1] = activeLightCount_;
+    fc->bindless4[2] = viewFlags;
+    fc->bindless4[3] = 0u;
 
     cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
     cmd->SetGraphicsRootConstantBufferView(1, cbAlloc.gpu);
@@ -872,8 +1011,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
     finishCullAndDrawPass(0u, true);
 
-    // 4. Build Hi-Z Pyramid from Pass 1 Depth
-    if (enableHiZ) {
+    // 4. Build Hi-Z Pyramid from Pass 1 Depth (Perspective views only)
+    if (enableHiZ && !camera.isOrtho()) {
         buildHiZ(cmd, targets);
         prof.mark(cmd, frameIdx, "HiZBuild1");
     }
@@ -1022,9 +1161,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         }
     }
 
-    cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0,  countersBuf_.resource.Get(),   0, 48);
-    cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 48, pickResultBuf_.resource.Get(), 0, 32);
-    readbackWritten_[frameIdx] = true;
+    if (writePickAndStats) {
+        cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0,  countersBuf_.resource.Get(),   0, 48);
+        cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 48, pickResultBuf_.resource.Get(), 0, 32);
+        readbackWritten_[frameIdx] = true;
+        lastCullStats_.totalInstances = instanceCount;
+    }
 
     if (!skipShadingAndBlit) {
         if (dstBackBuffer) {
@@ -1062,8 +1204,6 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     } else {
         prof.mark(cmd, frameIdx, "VisBufPick");
     }
-
-    lastCullStats_.totalInstances = instanceCount;
 }
 
 void VisBufRenderer::readCompletedReadbacks(u32 frameIdx) {

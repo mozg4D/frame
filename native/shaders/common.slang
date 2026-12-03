@@ -26,7 +26,14 @@ struct FrameConstants {
     uint4    bindless1;                 // x = meshletVertsSrv, y = meshletTrisSrv, z = hizSrv, w = visBufSrv
     uint4    bindless2;                 // x = depthSrv, y = colorOutUav, z = motionOutUav, w = pickPixelPacked
     uint4    bindless3;                 // x = materialsSrv, y = meshMatTableSrv, z = materialCount, w = flags
-    // Total = 592 bytes (padded cleanly for CBV)
+    uint4    bindless4;                 // x = lightsSrv, y = lightCount, z = viewFlags (bit0=isOrtho, bits1..2=viewKind), w = pad
+    // Total = 608 bytes (padded cleanly for CBV)
+};
+
+struct GpuSceneLight {
+    float4 posOrDirGpuOrigin; // xyz = direction toward light (w=0) or position relative to gpuOrigin (w=1)
+    float4 colorAndIntensity; // rgb = linear color, w = intensity
+    float4 params;            // x = radius, y = enabled
 };
 
 ConstantBuffer<FrameConstants> gFrame : register(b1);
@@ -231,8 +238,16 @@ inline bool projectSphereToUv(float3 viewCenter, float radius, float P00, float 
     return true;
 }
 
+inline bool isOrthoCamera() {
+    return (gFrame.bindless4.z & 1u) != 0u;
+}
+
+inline uint cameraViewKind() {
+    return (gFrame.bindless4.z >> 1u) & 3u;
+}
+
 inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat, float P00, float P11) {
-    if (gFrame.hizParams.w < 0.5f || gFrame.bindless1.z == kInvalidVisId) return false;
+    if (isOrthoCamera() || gFrame.hizParams.w < 0.5f || gFrame.bindless1.z == kInvalidVisId) return false;
     float3 viewPos = mul((float3x3)viewMat, centerCamRel);
     float4 uvRect;
     float nearestRevZ;

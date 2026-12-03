@@ -108,7 +108,7 @@ private:
     static constexpr size_t                kMaxLogEntries = 256;
 };
 
-// Registers core scene, selection, transform, material, and Undo/Redo commands on `bus` bound to `scene`.
-void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene);
+// Registers core scene, selection, hierarchy, clipboard, generators, transform, material, diagnostics, and Undo/Redo commands on `bus` bound to `scene`.
+void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboard* clipboard = nullptr);
 
 } // namespace frame::editor

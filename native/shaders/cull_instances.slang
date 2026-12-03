@@ -44,8 +44,8 @@ inline bool isMeshletVisible(GpuInstanceData inst,
 
     if (!frustumTestSphere(centerRel, worldRad)) return false;
 
-    // Exact normal-cone backface culling (singularity-free formula from meshoptimizer)
-    if (uniformPos && ml.coneCutoff < 0.99f) {
+    // Exact normal-cone backface culling (singularity-free formula from meshoptimizer; perspective only)
+    if (!isOrthoCamera() && uniformPos && ml.coneCutoff < 0.99f) {
         float3 coneAxisWorld = normalize(transformVectorWorld(inst, ml.coneAxis));
         float dist = length(centerRel);
         if (dot(centerRel, coneAxisWorld) >= ml.coneCutoff * dist + worldRad) {
@@ -117,11 +117,11 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     GpuMeshDesc mesh = meshes[inst.meshIndex];
     if (mesh.meshletCount == 0u) return;
 
-    // 3. Select LOD0 (exact) or source-owned compact silhouette LOD1 (only in Solid viewport below 10px diameter!)
+    // 3. Select LOD0 (exact) or source-owned compact silhouette LOD1 (only in Solid Perspective viewport below 10px diameter!)
     uint mlStart = 0u;
     uint mlCount = mesh.meshletCount;
     uint lod1Count = mesh.lod1CountAndFlags & 0xFFFFu;
-    if ((gPush.lodFlags & 1u) != 0u && gFrame.counts.z == 0u && lod1Count > 0u) {
+    if (!isOrthoCamera() && (gPush.lodFlags & 1u) != 0u && gFrame.counts.z == 0u && lod1Count > 0u) {
         float3 viewPos = mul((float3x3)gFrame.viewCameraRel, centerCamRel);
         float  zDist   = max(-viewPos.z, gFrame.cameraOffsetGpuOrigin.w);
         float  pxDiam  = (radius * gFrame.projParams.y * gFrame.viewportSize.y) / zDist;

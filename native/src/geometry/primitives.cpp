@@ -27,6 +27,212 @@ void pushTri(CanonicalMesh& m, Vec3f a, Vec3f b, Vec3f c) {
 
 } // namespace
 
+CanonicalMesh makeCube(f32 sx, f32 sy, f32 sz) {
+    CanonicalMesh m;
+    m.name = "Cube";
+    m.hasAuthoredUv = true;
+    const f32 hx = sx * 0.5f, hy = sy * 0.5f, hz = sz * 0.5f;
+    pushQuad(m, {-hx, -hy,  hz}, { hx, -hy,  hz}, { hx,  hy,  hz}, {-hx,  hy,  hz}, { 0,  0,  1}); // +Z
+    pushQuad(m, { hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx,  hy, -hz}, { hx,  hy, -hz}, { 0,  0, -1}); // -Z
+    pushQuad(m, { hx, -hy,  hz}, { hx, -hy, -hz}, { hx,  hy, -hz}, { hx,  hy,  hz}, { 1,  0,  0}); // +X
+    pushQuad(m, {-hx, -hy, -hz}, {-hx, -hy,  hz}, {-hx,  hy,  hz}, {-hx,  hy, -hz}, {-1,  0,  0}); // -X
+    pushQuad(m, {-hx,  hy,  hz}, { hx,  hy,  hz}, { hx,  hy, -hz}, {-hx,  hy, -hz}, { 0,  1,  0}); // +Y
+    pushQuad(m, {-hx, -hy, -hz}, { hx, -hy, -hz}, { hx, -hy,  hz}, {-hx, -hy,  hz}, { 0, -1,  0}); // -Y
+    m.recomputeBounds();
+    return m;
+}
+
+CanonicalMesh makePlane(f32 sx, f32 sz, u32 segX, u32 segZ) {
+    CanonicalMesh m;
+    m.name = "Plane";
+    m.hasAuthoredUv = true;
+    segX = std::max(segX, 1u);
+    segZ = std::max(segZ, 1u);
+    const f32 hx = sx * 0.5f, hz = sz * 0.5f;
+    for (u32 z = 0; z <= segZ; ++z) {
+        const f32 vz = static_cast<f32>(z) / static_cast<f32>(segZ);
+        for (u32 x = 0; x <= segX; ++x) {
+            const f32 ux = static_cast<f32>(x) / static_cast<f32>(segX);
+            m.positions.push_back({-hx + ux * sx, 0.0f, -hz + vz * sz});
+            m.normals.push_back({0.0f, 1.0f, 0.0f});
+            m.uvs.push_back({ux, vz});
+        }
+    }
+    const u32 stride = segX + 1u;
+    for (u32 z = 0; z < segZ; ++z) {
+        for (u32 x = 0; x < segX; ++x) {
+            const u32 a = z * stride + x;
+            const u32 b = a + 1u;
+            const u32 c = (z + 1u) * stride + x;
+            const u32 d = c + 1u;
+            m.indices.push_back(a); m.indices.push_back(c); m.indices.push_back(b);
+            m.indices.push_back(b); m.indices.push_back(c); m.indices.push_back(d);
+        }
+    }
+    m.recomputeBounds();
+    return m;
+}
+
+CanonicalMesh makeTube(f32 outerR, f32 innerR, f32 height, u32 segs) {
+    CanonicalMesh m;
+    m.name = "Tube";
+    m.hasAuthoredUv = true;
+    segs = std::max(segs, 6u);
+    const f32 rOut = std::max(outerR, 0.02f);
+    const f32 rIn  = std::clamp(innerR, 0.005f, rOut * 0.96f);
+    const f32 hy   = height * 0.5f;
+
+    // Outer wall
+    const u32 outBase = static_cast<u32>(m.positions.size());
+    for (u32 i = 0; i <= segs; ++i) {
+        const f32 t = static_cast<f32>(i) / static_cast<f32>(segs);
+        const f32 a = (i == segs) ? 0.0f : (t * 2.0f * kPiF);
+        const f32 ca = std::cos(a), sa = std::sin(a);
+        const Vec3f n{ca, 0.0f, sa};
+        m.positions.push_back({rOut * ca, -hy, rOut * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
+        m.positions.push_back({rOut * ca,  hy, rOut * sa}); m.normals.push_back(n); m.uvs.push_back({t, 1.0f});
+    }
+    for (u32 i = 0; i < segs; ++i) {
+        const u32 b0 = outBase + i * 2, t0 = b0 + 1, b1 = b0 + 2, t1 = b0 + 3;
+        m.indices.push_back(b0); m.indices.push_back(t0); m.indices.push_back(b1);
+        m.indices.push_back(b1); m.indices.push_back(t0); m.indices.push_back(t1);
+    }
+
+    // Inner wall (inward normals)
+    const u32 inBase = static_cast<u32>(m.positions.size());
+    for (u32 i = 0; i <= segs; ++i) {
+        const f32 t = static_cast<f32>(i) / static_cast<f32>(segs);
+        const f32 a = (i == segs) ? 0.0f : (t * 2.0f * kPiF);
+        const f32 ca = std::cos(a), sa = std::sin(a);
+        const Vec3f n{-ca, 0.0f, -sa};
+        m.positions.push_back({rIn * ca, -hy, rIn * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
+        m.positions.push_back({rIn * ca,  hy, rIn * sa}); m.normals.push_back(n); m.uvs.push_back({t, 1.0f});
+    }
+    for (u32 i = 0; i < segs; ++i) {
+        const u32 b0 = inBase + i * 2, t0 = b0 + 1, b1 = b0 + 2, t1 = b0 + 3;
+        m.indices.push_back(b0); m.indices.push_back(b1); m.indices.push_back(t0);
+        m.indices.push_back(b1); m.indices.push_back(t1); m.indices.push_back(t0);
+    }
+
+    // Top and bottom annular rings
+    auto addRing = [&](f32 y, Vec3f n, bool flip) {
+        const u32 base = static_cast<u32>(m.positions.size());
+        for (u32 i = 0; i <= segs; ++i) {
+            const f32 t = static_cast<f32>(i) / static_cast<f32>(segs);
+            const f32 a = (i == segs) ? 0.0f : (t * 2.0f * kPiF);
+            const f32 ca = std::cos(a), sa = std::sin(a);
+            m.positions.push_back({rIn  * ca, y, rIn  * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
+            m.positions.push_back({rOut * ca, y, rOut * sa}); m.normals.push_back(n); m.uvs.push_back({t, 1.0f});
+        }
+        for (u32 i = 0; i < segs; ++i) {
+            const u32 i0 = base + i * 2, o0 = i0 + 1, i1 = i0 + 2, o1 = i0 + 3;
+            if (flip) {
+                m.indices.push_back(i0); m.indices.push_back(o0); m.indices.push_back(i1);
+                m.indices.push_back(i1); m.indices.push_back(o0); m.indices.push_back(o1);
+            } else {
+                m.indices.push_back(i0); m.indices.push_back(i1); m.indices.push_back(o0);
+                m.indices.push_back(i1); m.indices.push_back(o1); m.indices.push_back(o0);
+            }
+        }
+    };
+    addRing( hy, {0,  1, 0}, false);
+    addRing(-hy, {0, -1, 0}, true);
+    m.recomputeBounds();
+    return m;
+}
+
+CanonicalMesh makeCone(f32 radius, f32 height, u32 segs) {
+    CanonicalMesh m;
+    m.name = "Cone";
+    m.hasAuthoredUv = true;
+    segs = std::max(segs, 6u);
+    const f32 hy = height * 0.5f;
+    const f32 slopeY = radius / std::max(std::sqrt(radius * radius + height * height), 1e-5f);
+    const f32 slopeR = height / std::max(std::sqrt(radius * radius + height * height), 1e-5f);
+
+    const u32 sideBase = static_cast<u32>(m.positions.size());
+    for (u32 i = 0; i <= segs; ++i) {
+        const f32 t = static_cast<f32>(i) / static_cast<f32>(segs);
+        const f32 a = (i == segs) ? 0.0f : (t * 2.0f * kPiF);
+        const f32 ca = std::cos(a), sa = std::sin(a);
+        const Vec3f n = normalize(Vec3f{ca * slopeR, slopeY, sa * slopeR});
+        m.positions.push_back({radius * ca, -hy, radius * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
+        m.positions.push_back({0.0f,         hy, 0.0f});        m.normals.push_back(n); m.uvs.push_back({t, 1.0f});
+    }
+    for (u32 i = 0; i < segs; ++i) {
+        const u32 b0 = sideBase + i * 2, tip = b0 + 1, b1 = b0 + 2;
+        m.indices.push_back(b0); m.indices.push_back(tip); m.indices.push_back(b1);
+    }
+
+    // Bottom cap
+    const u32 center = static_cast<u32>(m.positions.size());
+    const Vec3f bn{0.0f, -1.0f, 0.0f};
+    m.positions.push_back({0.0f, -hy, 0.0f}); m.normals.push_back(bn); m.uvs.push_back({0.5f, 0.5f});
+    for (u32 i = 0; i <= segs; ++i) {
+        const f32 a = (i == segs) ? 0.0f : ((static_cast<f32>(i) / static_cast<f32>(segs)) * 2.0f * kPiF);
+        const f32 ca = std::cos(a), sa = std::sin(a);
+        m.positions.push_back({radius * ca, -hy, radius * sa});
+        m.normals.push_back(bn);
+        m.uvs.push_back({0.5f + 0.5f * ca, 0.5f + 0.5f * sa});
+    }
+    for (u32 i = 0; i < segs; ++i) {
+        m.indices.push_back(center);
+        m.indices.push_back(center + 1 + i);
+        m.indices.push_back(center + 2 + i);
+    }
+    m.recomputeBounds();
+    return m;
+}
+
+CanonicalMesh makeCapsule(f32 radius, f32 bodyHeight, u32 segU, u32 segHemi) {
+    CanonicalMesh m;
+    m.name = "Capsule";
+    m.hasAuthoredUv = true;
+    segU    = std::max(segU, 8u);
+    segHemi = std::max(segHemi, 3u);
+    const f32 halfBody = std::max(bodyHeight * 0.5f, 0.0f);
+    const u32 totalRings = segHemi * 2u + 1u;
+
+    for (u32 r = 0; r <= totalRings; ++r) {
+        f32 phi = 0.0f;
+        f32 yOff = 0.0f;
+        if (r <= segHemi) {
+            phi  = (static_cast<f32>(r) / static_cast<f32>(segHemi)) * (kPiF * 0.5f);
+            yOff = +halfBody;
+        } else {
+            phi  = (kPiF * 0.5f) + (static_cast<f32>(r - segHemi - 1u) / static_cast<f32>(segHemi)) * (kPiF * 0.5f);
+            yOff = -halfBody;
+        }
+        const f32 sp = std::sin(phi), cp = std::cos(phi);
+        const f32 tv = static_cast<f32>(r) / static_cast<f32>(totalRings);
+        for (u32 u = 0; u <= segU; ++u) {
+            const f32 tu = static_cast<f32>(u) / static_cast<f32>(segU);
+            const f32 theta = (u == segU) ? 0.0f : (tu * 2.0f * kPiF);
+            const Vec3f n{sp * std::cos(theta), cp, sp * std::sin(theta)};
+            m.positions.push_back({n.x * radius, n.y * radius + yOff, n.z * radius});
+            m.normals.push_back(n);
+            m.uvs.push_back({tu, tv});
+        }
+    }
+    const u32 ringStride = segU + 1u;
+    for (u32 r = 0; r < totalRings; ++r) {
+        for (u32 u = 0; u < segU; ++u) {
+            const u32 a = r * ringStride + u;
+            const u32 b = a + 1u;
+            const u32 c = (r + 1u) * ringStride + u;
+            const u32 d = c + 1u;
+            if (r > 0) {
+                m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(c);
+            }
+            if (r < totalRings - 1u) {
+                m.indices.push_back(b); m.indices.push_back(d); m.indices.push_back(c);
+            }
+        }
+    }
+    m.recomputeBounds();
+    return m;
+}
+
 CanonicalMesh makeBeveledBox(f32 sx, f32 sy, f32 sz, f32 bevel) {
     CanonicalMesh m;
     m.name = "BeveledBox";

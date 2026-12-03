@@ -201,6 +201,13 @@ struct Mat4d {
         return std::max({s.x, s.y, s.z});
     }
 
+    f64 determinant3x3() const {
+        const Vec3d c0{m[0], m[1], m[2]};
+        const Vec3d c1{m[4], m[5], m[6]};
+        const Vec3d c2{m[8], m[9], m[10]};
+        return dot(c0, cross(c1, c2));
+    }
+
     // Exact Float64 axis-angle rotation (Rodrigues)
     static Mat4d rotationAxisAngle(Vec3d axis, f64 rad) {
         const Vec3d u = normalize(axis);
@@ -392,6 +399,21 @@ struct Mat4f {
         p.m[10] = 0.0f;
         p.m[11] = -1.0f;      // w_clip = -z_view
         p.m[14] = nearPlane;  // z_clip = nearPlane -> z_ndc = nearPlane / (-z_view) = 1 at z_view = -near, 0 at inf
+        return p;
+    }
+
+    // Right-handed Orthographic Reverse-Z (DX12 NDC z in [0, 1]: z_view = -nearPlane -> 1.0, -farPlane -> 0.0)
+    static Mat4f orthoReverseZ(f32 halfWidth, f32 halfHeight, f32 nearPlane, f32 farPlane) {
+        const f32 hw = std::max(halfWidth, 1e-5f);
+        const f32 hh = std::max(halfHeight, 1e-5f);
+        const f32 span = std::max(farPlane - nearPlane, 1e-3f);
+        Mat4f p{};
+        for (f32& v : p.m) v = 0.0f;
+        p.m[0]  = 1.0f / hw;
+        p.m[5]  = 1.0f / hh;
+        p.m[10] = 1.0f / span;
+        p.m[14] = farPlane / span;
+        p.m[15] = 1.0f;
         return p;
     }
 
