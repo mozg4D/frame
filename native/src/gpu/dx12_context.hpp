@@ -22,6 +22,8 @@
 
 namespace frame::gpu {
 
+class StreamlineBridge;
+
 using Microsoft::WRL::ComPtr;
 
 constexpr u32 kFramesInFlight = 2;
@@ -136,8 +138,9 @@ private:
 };
 
 struct Dx12InitOptions {
-    bool enableDebugLayer = false;
-    bool enableGpuValidation = false;
+    bool              enableDebugLayer    = false;
+    bool              enableGpuValidation = false;
+    StreamlineBridge* streamline          = nullptr; // Optional: already initEarly()'d Streamline bridge
 };
 
 class Dx12Context {
@@ -151,8 +154,10 @@ public:
 
     // Direct DX12 accessors (no RHI indirection)
     IDXGIFactory7*       factory() const { return factory_.Get(); }
+    IDXGIFactory7*       swapChainFactory() const { return proxyFactory_ ? proxyFactory_.Get() : factory_.Get(); }
     IDXGIAdapter4*       adapter() const { return adapter_.Get(); }
     ID3D12Device10*      device() const { return device_.Get(); }
+    StreamlineBridge*    streamline() const { return streamline_; }
     ID3D12CommandQueue*  directQueue() const { return directQueue_.Get(); }
     ID3D12CommandQueue*  computeQueue() const { return computeQueue_.Get(); }
     ID3D12CommandQueue*  copyQueue() const { return copyQueue_.Get(); }
@@ -173,6 +178,7 @@ public:
 
     void createBufferSrv(GpuBuffer& buf, u32 numElements, u32 byteStride, bool rawByteAddress = false);
     void createBufferUav(GpuBuffer& buf, u32 numElements, u32 byteStride, bool rawByteAddress = false);
+    u32  createRaytracingAsSrv(D3D12_GPU_VIRTUAL_ADDRESS location, u32 existingSrv = kInvalidU32);
     void destroyBuffer(GpuBuffer& buf);
 
     GpuTexture createTexture2D(u32 width,
@@ -228,8 +234,11 @@ private:
     void createGlobalRootSignature();
 
     ComPtr<IDXGIFactory7>        factory_;
+    ComPtr<IDXGIFactory7>        proxyFactory_;
     ComPtr<IDXGIAdapter4>        adapter_;
     ComPtr<ID3D12Device10>       device_;
+    ComPtr<ID3D12Device>         proxyDevice_;
+    StreamlineBridge*            streamline_ = nullptr;
     ComPtr<ID3D12CommandQueue>   directQueue_;
     ComPtr<ID3D12CommandQueue>   computeQueue_;
     ComPtr<ID3D12CommandQueue>   copyQueue_;

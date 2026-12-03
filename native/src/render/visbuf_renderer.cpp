@@ -434,9 +434,12 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     std::vector<u32>         allMatTable;
 
     allDescs.reserve(meshes.size());
+    meshVertexBases_.clear();
+    meshVertexBases_.reserve(meshes.size());
     for (const auto& m : meshes) {
         GpuMeshDesc d{};
         d.vertexBase          = static_cast<u32>(allVerts.size());
+        meshVertexBases_.push_back(d.vertexBase);
         d.meshletBase         = static_cast<u32>(allMeshlets.size());
         d.meshletCount        = m.lod0MeshletCount > 0 ? m.lod0MeshletCount : static_cast<u32>(m.meshlets.size());
         d.meshletVertexBase   = static_cast<u32>(allMlVerts.size());
@@ -472,6 +475,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     makeAndUpload(meshletVertsBuf_, allMlVerts,  L"MegaMeshletVerts");
     makeAndUpload(meshletTrisBuf_,  allMlTris,   L"MegaMeshletTris");
     makeAndUpload(meshMatTableBuf_, allMatTable, L"MegaMeshMatTable");
+    ++meshUploadRevision_;
 
     std::printf("[VisBuf] Uploaded %zu meshes | %zu verts | %zu meshlets | %.2f MB geometry\n",
                 meshes.size(),
@@ -650,7 +654,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     u32 cursorY,
                                     f32 timeSec,
                                     bool enableAutoLod,
-                                    const MaterialSystem* materials) {
+                                    const MaterialSystem* materials,
+                                    bool skipShadingAndBlit) {
     if (targets.width == 0 || targets.height == 0 || !instancesBuf_.valid()) return;
 
     auto& prof = ctx_->profiler();
@@ -728,6 +733,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
 
     cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
     cmd->SetGraphicsRootConstantBufferView(1, cbAlloc.gpu);
+    lastFrameConstantsGpu_ = cbAlloc.gpu;
 
     // 2. Zero cull counters (48 bytes)
     {
@@ -905,8 +911,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         prof.mark(cmd, frameIdx, "HiZBuild2");
     }
 
-    // 7. Single-Pass Visibility Buffer Shading + Motion Vectors + World Grid
-    {
+    // 7. Single-Pass Visibility Buffer Shading + Motion Vectors + World Grid (skipped in DXR Render modes, which run Path Tracer instead!)
+    if (!skipShadingAndBlit) {
         D3D12_TEXTURE_BARRIER preShade[4]{
             gpu::Dx12Context::makeTextureBarrier(
                 targets.visBuf.resource.Get(),
@@ -930,11 +936,25 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
         };
         gpu::Dx12Context::emitBarriers(cmd, {}, preShade);
-    }
 
-    cmd->SetPipelineState(psoVisBufShade_.Get());
-    cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
-    prof.mark(cmd, frameIdx, "VisBufShade");
+        cmd->SetPipelineState(psoVisBufShade_.Get());
+        cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
+        prof.mark(cmd, frameIdx, "VisBufShade");
+    } else {
+        D3D12_TEXTURE_BARRIER prePick[2]{
+            gpu::Dx12Context::makeTextureBarrier(
+                targets.visBuf.resource.Get(),
+                D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(
+                targets.depthBuf.resource.Get(),
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+        };
+        gpu::Dx12Context::emitBarriers(cmd, {}, prePick);
+    }
 
     // 8. Instant 1-Thread GPU Picking from VisBuf + Depth
     {
@@ -961,69 +981,89 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE),
         };
-        D3D12_TEXTURE_BARRIER postShade[4]{
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.colorTex.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.visBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.depthBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.motionTex.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON,
-                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON),
-        };
-        gpu::Dx12Context::emitBarriers(cmd, rbPre, postShade);
+        if (!skipShadingAndBlit) {
+            D3D12_TEXTURE_BARRIER postShade[4]{
+                gpu::Dx12Context::makeTextureBarrier(
+                    targets.colorTex.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+                gpu::Dx12Context::makeTextureBarrier(
+                    targets.visBuf.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                gpu::Dx12Context::makeTextureBarrier(
+                    targets.depthBuf.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
+                gpu::Dx12Context::makeTextureBarrier(
+                    targets.motionTex.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON),
+            };
+            gpu::Dx12Context::emitBarriers(cmd, rbPre, postShade);
+        } else {
+            D3D12_TEXTURE_BARRIER postPick[2]{
+                gpu::Dx12Context::makeTextureBarrier(
+                    targets.visBuf.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                gpu::Dx12Context::makeTextureBarrier(
+                    targets.depthBuf.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
+            };
+            gpu::Dx12Context::emitBarriers(cmd, rbPre, postPick);
+        }
     }
 
     cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0,  countersBuf_.resource.Get(),   0, 48);
     cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 48, pickResultBuf_.resource.Get(), 0, 32);
     readbackWritten_[frameIdx] = true;
 
-    if (dstBackBuffer) {
-        auto bbToDst = gpu::Dx12Context::makeTextureBarrier(
-            dstBackBuffer,
-            D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST,
-            D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_COPY_DEST);
-        gpu::Dx12Context::emitBarriers(cmd, {}, {&bbToDst, 1});
-
-        cmd->CopyResource(dstBackBuffer, targets.colorTex.resource.Get());
-
-        D3D12_TEXTURE_BARRIER afterBlit[2]{
-            gpu::Dx12Context::makeTextureBarrier(
+    if (!skipShadingAndBlit) {
+        if (dstBackBuffer) {
+            auto bbToDst = gpu::Dx12Context::makeTextureBarrier(
                 dstBackBuffer,
-                D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
-                D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-            gpu::Dx12Context::makeTextureBarrier(
+                D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_COPY_DEST);
+            gpu::Dx12Context::emitBarriers(cmd, {}, {&bbToDst, 1});
+
+            cmd->CopyResource(dstBackBuffer, targets.colorTex.resource.Get());
+
+            D3D12_TEXTURE_BARRIER afterBlit[2]{
+                gpu::Dx12Context::makeTextureBarrier(
+                    dstBackBuffer,
+                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                gpu::Dx12Context::makeTextureBarrier(
+                    targets.colorTex.resource.Get(),
+                    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+            };
+            gpu::Dx12Context::emitBarriers(cmd, {}, afterBlit);
+        } else {
+            auto colorBack = gpu::Dx12Context::makeTextureBarrier(
                 targets.colorTex.resource.Get(),
                 D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
                 D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-        };
-        gpu::Dx12Context::emitBarriers(cmd, {}, afterBlit);
+                D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+            gpu::Dx12Context::emitBarriers(cmd, {}, {&colorBack, 1});
+        }
+        prof.mark(cmd, frameIdx, "PickAndBlit");
     } else {
-        auto colorBack = gpu::Dx12Context::makeTextureBarrier(
-            targets.colorTex.resource.Get(),
-            D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,
-            D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-            D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
-        gpu::Dx12Context::emitBarriers(cmd, {}, {&colorBack, 1});
+        prof.mark(cmd, frameIdx, "VisBufPick");
     }
 
     lastCullStats_.totalInstances = instanceCount;
-    prof.mark(cmd, frameIdx, "PickAndBlit");
 }
 
 void VisBufRenderer::readCompletedReadbacks(u32 frameIdx) {

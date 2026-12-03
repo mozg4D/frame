@@ -5,7 +5,9 @@
 #include "editor/command_bus.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "gpu/dx12_context.hpp"
+#include "gpu/streamline_bridge.hpp"
 #include "gpu/win32_window.hpp"
+#include "render/dxr_pathtracer.hpp"
 #include "render/material_system.hpp"
 #include "render/visbuf_renderer.hpp"
 #include "scene/scene_store.hpp"
@@ -31,6 +33,10 @@ enum class EditorHostEvent : u32 {
     SetModeMeshlets,
     SetModeMotion,
     SetModeCurvature,
+    SetModeRender,
+    SetModeRenderWire,
+    CycleDlssMode,
+    ToggleReflex,
     ToggleCoordSpace,
     TogglePivotEdit,
     ToggleMarqueeMode,
@@ -48,16 +54,21 @@ enum class EditorHostEvent : u32 {
 };
 
 struct EditorUiState {
-    render::ShadingMode shadingMode   = render::ShadingMode::SolidWire;
-    bool                enableHiZ     = true;
-    bool                enableAutoLod = false;
-    bool                marqueeMode   = false;
-    bool                vsync         = true;
-    bool                hasDetached   = false;
-    f32                 smoothedFps   = 60.0f;
-    f32                 osDpiScale    = 1.0f;
-    f32                 effUiScale    = 1.0f;
-    std::string         statusText;
+    render::ShadingMode        shadingMode   = render::ShadingMode::SolidWire;
+    bool                       enableHiZ     = true;
+    bool                       enableAutoLod = false;
+    bool                       marqueeMode   = false;
+    bool                       vsync         = true;
+    bool                       hasDetached   = false;
+    f32                        smoothedFps   = 60.0f;
+    f32                        osDpiScale    = 1.0f;
+    f32                        effUiScale    = 1.0f;
+    render::PathTracerDenoiser ptDenoiser    = render::PathTracerDenoiser::AutoDlssRR;
+    gpu::DlssQuality           dlssQuality   = gpu::DlssQuality::Quality;
+    u32                        reflexMode    = 1u;
+    render::PathTracerStatus   ptStatus{};
+    gpu::StreamlineCaps        slCaps{};
+    std::string                statusText;
 };
 
 // Full Frame Desktop Native Editor UI powered by Meta Yoga v3.2.1 + DirectWrite + Batched SDF Shader:

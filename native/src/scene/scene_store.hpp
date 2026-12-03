@@ -151,6 +151,7 @@ public:
     Vec3d gpuOrigin() const { return gpuOrigin_; }
     u64   structureRevision() const { return structureRevision_; }
     u64   transformRevision() const { return transformRevision_; }
+    u64   visibilityRevision() const { return visibilityRevision_; }
 
     // Fast lookup by stable HASH GUID
     EntityId findByGuid(Guid128 guid) const;
@@ -209,8 +210,9 @@ private:
     EntityId hovered_         = EntityId::invalid();
     u32      selectedCount_   = 0;
 
-    u64 structureRevision_ = 1;
-    u64 transformRevision_ = 1;
+    u64 structureRevision_  = 1;
+    u64 transformRevision_  = 1;
+    u64 visibilityRevision_ = 1;
 
     std::vector<TransformDeltaEntry> undoStack_;
     std::vector<TransformDeltaEntry> redoStack_;

@@ -1,4 +1,5 @@
 #include "gpu/dx12_context.hpp"
+#include "gpu/streamline_bridge.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -267,17 +268,40 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
         }
     }
 
-    // Create 3 Hardware Queues (Direct + Async Compute + Copy)
-    auto makeQueue = [&](D3D12_COMMAND_LIST_TYPE type, const wchar_t* name, ComPtr<ID3D12CommandQueue>& out) {
+    // Attach NVIDIA Streamline (Manual Hooking: keep native device for D3D12MA/barriers, proxy only queue/swapchain hooks)
+    streamline_ = opts.streamline;
+    if (streamline_ && streamline_->caps().initialized) {
+        if (streamline_->attachDevice(adapter_.Get(), device_.Get())) {
+            IDXGIFactory* pf = factory_.Get();
+            pf->AddRef();
+            if (streamline_->upgradeInterface(reinterpret_cast<void**>(&pf))) {
+                proxyFactory_.Attach(static_cast<IDXGIFactory7*>(pf));
+            } else {
+                pf->Release();
+            }
+
+            ID3D12Device* pd = device_.Get();
+            pd->AddRef();
+            if (streamline_->upgradeInterface(reinterpret_cast<void**>(&pd))) {
+                proxyDevice_.Attach(pd);
+            } else {
+                pd->Release();
+            }
+        }
+    }
+
+    // Create 3 Hardware Queues (Direct via SL proxy hook if active + Async Compute + Copy)
+    auto makeQueue = [&](D3D12_COMMAND_LIST_TYPE type, const wchar_t* name, ComPtr<ID3D12CommandQueue>& out, bool useSlHook) {
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type     = type;
         qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-        DX_CHECK(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&out)));
+        ID3D12Device* devForQueue = (useSlHook && proxyDevice_) ? proxyDevice_.Get() : static_cast<ID3D12Device*>(device_.Get());
+        DX_CHECK(devForQueue->CreateCommandQueue(&qd, IID_PPV_ARGS(&out)));
         out->SetName(name);
     };
-    makeQueue(D3D12_COMMAND_LIST_TYPE_DIRECT,  L"FrameDirectQueue",  directQueue_);
-    makeQueue(D3D12_COMMAND_LIST_TYPE_COMPUTE, L"FrameComputeQueue", computeQueue_);
-    makeQueue(D3D12_COMMAND_LIST_TYPE_COPY,    L"FrameCopyQueue",    copyQueue_);
+    makeQueue(D3D12_COMMAND_LIST_TYPE_DIRECT,  L"FrameDirectQueue",  directQueue_,  true);
+    makeQueue(D3D12_COMMAND_LIST_TYPE_COMPUTE, L"FrameComputeQueue", computeQueue_, false);
+    makeQueue(D3D12_COMMAND_LIST_TYPE_COPY,    L"FrameCopyQueue",    copyQueue_,    false);
 
     // Create D3D12MA allocator
     D3D12MA::ALLOCATOR_DESC allocDesc{};
@@ -349,6 +373,13 @@ void Dx12Context::shutdown() {
     copyQueue_.Reset();
     computeQueue_.Reset();
     directQueue_.Reset();
+    proxyDevice_.Reset();
+    proxyFactory_.Reset();
+    // Streamline MUST shut down before destroying D3D12 device & DXGI factory!
+    if (streamline_) {
+        streamline_->shutdown();
+        streamline_ = nullptr;
+    }
     device_.Reset();
     adapter_.Reset();
     factory_.Reset();
@@ -432,6 +463,9 @@ void Dx12Context::waitIdle() {
 GpuBuffer Dx12Context::createBuffer(u64 sizeBytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags, const wchar_t* debugName) {
     GpuBuffer out{};
     out.sizeBytes = std::max<u64>(sizeBytes, 16);
+    if (flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) {
+        out.sizeBytes = alignUp(out.sizeBytes, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+    }
 
     D3D12MA::ALLOCATION_DESC allocDesc{};
     allocDesc.HeapType = heapType;
@@ -502,6 +536,17 @@ void Dx12Context::createBufferUav(GpuBuffer& buf, u32 numElements, u32 byteStrid
         uav.Buffer.Flags               = D3D12_BUFFER_UAV_FLAG_NONE;
     }
     device_->CreateUnorderedAccessView(buf.resource.Get(), nullptr, &uav, cbvSrvUavHeap_.cpu(buf.uavIndex));
+}
+
+u32 Dx12Context::createRaytracingAsSrv(D3D12_GPU_VIRTUAL_ADDRESS location, u32 existingSrv) {
+    const u32 slot = (existingSrv != kInvalidU32) ? existingSrv : cbvSrvUavHeap_.allocate();
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format                                   = DXGI_FORMAT_UNKNOWN;
+    srv.ViewDimension                            = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+    srv.Shader4ComponentMapping                  = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.RaytracingAccelerationStructure.Location = location;
+    device_->CreateShaderResourceView(nullptr, &srv, cbvSrvUavHeap_.cpu(slot));
+    return slot;
 }
 
 void Dx12Context::destroyBuffer(GpuBuffer& buf) {

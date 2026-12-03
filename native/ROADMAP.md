@@ -41,44 +41,54 @@
   - 500 000 объектов (худший случай `--overview --solid --lod`, 383k видимых): **4.39 ms GPU (228 FPS)**, `NativeUI = 0.046 ms`.
   - `unique-patches.hash` (2 304 SplinePatch-ячейки → 165 888 треуг. на `ComputeQueue`): **2.72 ms** без CPU-readback.
 
-### ⚠️ Заметка по окружению
-- Файл `C:\Windows\System32\d3d12SDKLayers.dll` пока отсутствует (`HRESULT=0x887A002D` — Windows ещё не перезагружалась после установки Graphics Tools). Agility SDK `.\D3D12\d3d12SDKLayers.dll` деплоится автоматически; после перезагрузки ОС `frame_tests.exe` автоматически активирует DX12 Debug Layer — проверить 0 ошибок/предупреждений в начале Этапа 3.
+### ✅ Этап 3 — Аппаратный DXR 1.1 Path Tracer + NVIDIA Streamline (DLSS-RR / DLSS-SR / Reflex)
+- **Ускоряющие структуры DXR 1.1 (`src/render/dxr_accel.{hpp,cpp}`, `shaders/dxr_tlas_build.slang`):**
+  - Компактифицируемые статические `BLAS` (`ALLOW_COMPACTION`, экономия **52–54% VRAM**) и обновляемые `BLAS` (`ALLOW_UPDATE` + in-place refit на `ComputeQueue` за **0.099 ms** — готово к деформациям Morph/Neira/SplinePatch) поверх общих `MegaVertices[]` из `VisBufRenderer` (0 дублирования вершин!).
+  - GPU-сборщик `D3D12_RAYTRACING_INSTANCE_DESC[]` (`csBuildTlasInstances`) для двухуровневого `TLAS` с Floating Origin Sector 128 м (`Float3x4` инстансы до 500 000 объектов; TLAS обновляется только при изменении структуры/трансформов/видимости — 0.000 ms на орбите камеры).
+- **Slang DXR 1.1 Inline `RayQuery` Path Tracer (`shaders/dxr_pathtrace.slang`, `shaders/dxr_resolve.slang`, `src/render/dxr_pathtracer.{hpp,cpp}`):**
+  - Единый физический BRDF из `shaders/shared/frame_pbr.slang`: GGX VNDF + Multi-Scatter + мягкие студийные тени NEE + **Smart Glass** (тонкие стёкла и замкнутые диэлектрики Snell/TIR/Beer-Lambert) + **Smart SSS** (толщинный зонд по локальной геометрии) + Emissive + студийный HDR-купол и контактная тень на полу + per-triangle `K.faces` и WIC bindless-текстуры.
+  - Вывод полного комплекта G-буферов для DLSS-RR (`NoisyHDR`, `DiffuseAlbedo`, `SpecularAlbedo` по `EnvBRDFApprox2`, упакованные `WorldNormal+Roughness`, Reverse-Z `Depth`, неджиттерные UV `MotionVectors`, `SpecHitDistance`) + встроенный **Progressive + 5×5 edge-stopping A-Trous fallback** при выключенном DLSS или на не-RTX GPU.
+- **Интеграция NVIDIA Streamline `v2.14.16` (`src/gpu/streamline_bridge.{hpp,cpp}`):**
+  - Динамическая загрузка подписанного `sl.interposer.dll` (Manual Hooking `eUseManualHooking` без прокси-оверхеда на `D3D12MA`/Agility 621/Enhanced Barriers) + безопасный runtime-fallback.
+  - На RTX 3060 проверены и активны: **DLSS Ray Reconstruction (DLSS-RR)** (`DLAA` / `Quality` / `Balanced` / `Performance`), **DLSS Super Resolution (DLSS-SR)**, **NVIDIA Reflex + PCL маркеры**; автоматическая детекция и пропуск **DLSS-G** (включится автоматически на RTX 40/50).
+- **Интеграция в редактор (`Render` / `R+Wire` в `main.cpp`, `editor_ui.{hpp,cpp}`):**
+  - Кнопки тулбара `Render` (`6`), `R+Wire` (`7`), переключатель режимов `DLSS-RR` (`R`), живая телеметрия SPP / разрешения / DLSS-статуса и GPU-таймингов (`DxrPathTrace`, `DLSS-RR`, `PtResolve`, `NativeUI`).
+  - Композитинг моделирующего оверлея (wireframe, выделение/hover-ободок, сетка, 3D Gizmo, Yoga UI, 1-thread GPU Pick и GPU Marquee) поверх Path Tracer **без сброса аккумуляции при движении курсора и кликах выделения**.
+- **Эталонные замеры Этапа 3 на RTX 3060 (1440×860, с полным UI + живым GPU-пикингом):**
+  - `models/car.hash`: **DLSS-RR Quality (`960×573 → 1440×860`) = 6.33 ms GPU (158 FPS)** (`DxrPathTrace = 0.183 ms`, `DLSS-RR = 5.71 ms`); **Progressive 1440×860 = 0.83 ms GPU (1 207 FPS)**.
+  - `models/human-female-1-standing.hash`: **DLSS-RR Quality = 6.29 ms GPU (159 FPS)**; **Progressive = 0.82 ms GPU (1 213 FPS)**.
+  - `tests/scenes/spline-surface-zoo.hash` (WIC PNG текстуры + 128k вершин SplinePatch): **DLSS-RR Quality = 6.22 ms GPU (155 FPS)** (`DxrPathTrace = 0.197 ms`).
+  - **500 000 объектов (живой орбит камеры, полный multi-bounce DXR GI + DLSS-RR Quality):** **9.20 ms GPU (108.7 FPS)** (`DxrPathTrace = 1.73 ms`, `DLSS-RR = 6.04 ms`).
+  - **Регрессия 500 000 объектов VisBuf `Solid+Wire`:** **1.75 ms GPU (572 FPS)** — без регрессии.
 
 ---
 
 ## 🎯 СЛЕДУЮЩИЙ ЭТАП (для нового чата по команде `продолжай с native`)
 
-### Этап 3 — Аппаратный DXR 1.1/1.2 Path Tracer + NVIDIA Streamline (DLSS SR / DLSS-RR / Reflex)
+### ⚠️ ОБЯЗАТЕЛЬНЫЕ ЗАДАЧИ В САМОМ НАЧАЛЕ СЛЕДУЮЩЕГО ЧАТА (до старта Этапа 4!)
+1. **Проверить DX12 Debug Layer после перезагрузки Windows:**
+   - В предыдущей сессии ПК ещё не перезагружался после установки Graphics Tools (`C:\Windows\System32\d3d12SDKLayers.dll` давал `HRESULT=0x887A002D`).
+   - После перезагрузки запустить `frame_tests.exe` — DX12 Debug Layer (`ID3D12Debug6`) включится автоматически; проверить и добиться **0 ошибок и 0 предупреждений** во всех этапах (VisBuf 500k, MaterialSystem, GPU RMF-Ribbon `ComputeQueue`, DXR 1.1 BLAS/TLAS/PathTracer, Streamline DLSS-RR).
+2. **Обновить нативный `SplinePatch` по актуальной версии из `index.html` (`SYNC-009`):**
+   - Во время Этапа 3 пользователь параллельно дорабатывал `SplinePatch` в `index.html` (намеренно не синхронизировано в Этапе 3).
+   - В начале нового чата посмотреть свежий `git log` / `git diff` в `index.html` по `SplinePatch` / RMF-Ribbon / solver / subdivision / UV / normals и перенести все обновления в `native/src/geometry/spline_patch.{hpp,cpp}`, `native/src/geometry/rmf_ribbon_plan.{hpp,cpp}`, `native/shaders/spline_rmf_ribbon.slang` и `native/src/render/gpu_spline_patch.{hpp,cpp}`, прогнав регрессию на `unique-patches.hash` и `spline-surface-zoo.hash` и закрыв `SYNC-009` в `native/WEB_SYNC.md`.
 
-**Цель этапа:** добавить аппаратно-ускоренный DXR 1.1 Path Tracer с единым PBR-шейдингом из `shaders/shared/frame_pbr.slang`, интеграцией NVIDIA Streamline (`third_party/streamline v2.14.16`: **DLSS Ray Reconstruction + DLSS Super Resolution + Reflex** поверх готовых VisBuf Depth и `R16G16_FLOAT` Motion Vectors) и режимами `Render` / `Render+Wire` / `Render+Isoparms` поверх моделирующего вьюпорта.
+### Этап 4 — Движок Neira (`src/sim/`, `src/ai/`, `src/app_neira/`)
 
-**Конкретный план работ для следующего чата:**
-1. **Проверить DX12 Debug Layer** (если после ребута активен — добиться 0 ошибок/предупреждений в `frame_tests.exe`).
-2. **Ускоряющие структуры DXR (`src/render/dxr_accel.{hpp,cpp}`):**
-   - Построение `BLAS` (с `ALLOW_COMPACTION` для статики и `ALLOW_UPDATE` для деформируемых мешей/Morph/Neira in-place refit на `ComputeQueue`) и двухуровневого `TLAS` с Floating Origin Sector 128 м (`Float3x4` инстансы, `InstanceID` → слот в `SceneStore`).
-   - Проверка на `models/car.hash`, `models/human-female-1-standing.hash` и многотысячной сцене.
-3. **Slang DXR 1.1 Path Tracer (`shaders/dxr_pathtrace.slang`, `src/render/dxr_pathtracer.{hpp,cpp}`):**
-   - Реализация через `RayQuery` (inline raytracing SM 6.6 в Compute Shader — максимальная совместимость с bindless mega-heap и нулевой оверхед Shader Binding Table) или `lib_6_6` DXR pipeline поверх общего `shaders/shared/frame_pbr.slang`:
-     - Multi-bounce diffuse/specular GGX с MIS, Smart Glass (Fresnel + Beer-Lambert + IOR), Smart SSS, Emissive, процедурный студийный купол / IBL.
-     - Per-triangle `K.faces` материалы и bindless-текстуры из `MaterialSystem` + Cubic Triplanar / authored UV.
-     - Вывод G-buffer сигналов для DLSS-RR: `DiffuseAlbedo`, `SpecularAlbedo`, `WorldNormal + Roughness`, `LinearDepth`, `MotionVectors` (из VisBuf), `NoisyRadiance` + progressive accumulation fallback для не-RTX или выключенного DLSS.
-4. **Интеграция NVIDIA Streamline `v2.14.16` (`src/gpu/streamline_bridge.{hpp,cpp}`):**
-   - Подключить `native/third_party/streamline` (`sl.interposer.dll` + плагины DLSS/DLSS-RR/Reflex) с безопасным runtime-fallback при отсутствии поддерживаемого GPU/драйвера.
-   - На RTX 3060: **DLSS Ray Reconstruction (DLSS-RR)** + **DLSS Super Resolution** (Quality / Balanced / Performance) + **NVIDIA Reflex**; авто-детекция и включение **DLSS Frame Generation** на RTX 40/50.
-5. **Интеграция в редактор (`Render` / `Render+Wire` в `main.cpp` и `editor_ui.cpp`):**
-   - Кнопки тулбара `Render` (клавиша `6`), переключатель `DLSS-RR`, отображение SPP / denoiser статуса и GPU-таймингов DXR + DLSS в телеметрии.
-   - Композитинг моделирующего оверлея (3D Gizmo, сетка, wireframe поверх Render) без перезапуска аккумуляции при движении курсора.
-6. **Верификация и коммит:** прогнать `frame_tests.exe` (включая аппаратный DXR Path Tracer тест), `node tests/web-sync-contract.mjs`, визуально проверить Path Traced скриншоты `models/car.hash` (стекло, краска, фары, отражения) и `models/human-female-1-standing.hash` (кожа SSS, ткань), обновить `ROADMAP.md` (пометить Этап 3 выполненным и расписать старт Этапа 4 Neira), закоммитить и запушить `origin/main`.
+**Цель этапа:** построить интерактивный runtime-движок аватара **Neira** поверх готовых DX12 VisBuf + DXR 1.1 Path Tracer + DLSS-RR + `ComputeQueue` BLAS Refit + `CommandBus`:
+1. **Аватар и GPU-деформации (`ComputeQueue`, `src/sim/avatar_deformer.{hpp,cpp}`, `shaders/avatar_deform.slang`):**
+   - GPU Dual-Quaternion / Linear Blend Skinning + 52+ FACS/ARKit Blendshapes + корректирующие позы прямо в `GpuVertex[]` в VRAM (без CPU-readback), с мгновенным **in-place GPU BLAS Refit** (`DxrAccelManager::refitBlasOnComputeQueue`, уже готов и проверен за `0.099 ms`!).
+2. **Физика волос и тканей (`ComputeQueue` + JoltPhysics `v5.7.0`, `src/sim/hair_cloth_sim.{hpp,cpp}`):**
+   - Подключить `native/third_party/jolt` для коллизий/жёстких тел и GPU Compute **XPBD / Cosserat rods** для прядей волос и одежды с коллизией против капсул/SDF тела; рендер лент волос в VisBuf и DXR + DLSS-RR.
+3. **Zero-Copy Фитнес-тренер (`CopyQueue` + `ComputeQueue`, `src/ai/pose_tracker.{hpp,cpp}`):**
+   - Подключить **DirectML `1.15.4`** (`native/third_party/directml`) + Windows Media Foundation захват NV12 кадра прямо в `ID3D12Resource` → оценка позы человека на GPU без копирования через CPU → IK/ретаргетинг на скелет и фитнес-аналитика.
+4. **Неблокирующий AI-мост (`src/ai/realtime_agent.{hpp,cpp}`):**
+   - Асинхронный C++ клиент (выделенный worker thread / HTTP/WebSocket) для управления эмоциями, жестами и речью Neira через `CommandBus` с нулевой блокировкой 60–150 FPS рендера.
+5. **Верификация и коммит:** прогнать `frame_tests.exe` (0 ошибок DX12 Debug Layer + обновлённый `SplinePatch` + Neira GPU skinning/blendshapes/BLAS-refit/XPBD/DirectML тесты), `node tests/web-sync-contract.mjs`, обновить `ROADMAP.md`, закоммитить и запушить `origin/main`.
 
 ---
 
 ## Дальнейшие этапы (дорожная карта вперёд)
-
-### Этап 4 — Движок Neira (`src/sim/`, `src/ai/`, `src/app_neira/`)
-- **Аватар и деформации (`ComputeQueue`):** GPU Skinning + 52+ FACS/ARKit Blendshapes + корректирующие позы + GPU BLAS Refit.
-- **Физика волос и тканей (`ComputeQueue` + Jolt `v5.7.0`):** GPU Compute **XPBD / Cosserat rods** для 50k–150k прядей волос, одежды и мягких тканей с коллизией против SDF тела; трёхуровневый рендер волос (ленты/призмы в DXR на RTX 20/30/40/AMD/Intel, аппаратный **RTX Hair LSS** на RTX 50) + DLSS-RR.
-- **Zero-Copy Фитнес-тренер (`CopyQueue` + `ComputeQueue`):** Windows Media Foundation (веб-камера NV12 → `ID3D12Resource`) → **ONNX Runtime + DirectML `1.15.4`** (оценка позы человека на GPU без копирования через CPU) → IK/тренерская логика.
-- **Неблокирующий AI-мост:** асинхронный C++ клиент **Gemini / OpenAI** (Realtime audio/vision/coaching), управляющий аватаром через `CommandBus` без блокировки 60–120 FPS рендера.
 
 ### Этап 5 — Унификация Web ↔ Native (Единая кодовая база ядер)
 - Сборка `src/core/`, `src/scene/`, `src/geometry/`, `src/io/`, `src/editor/` через **Emscripten → WASM** для подключения в `index.html`, плюс единые Slang-шейдеры (`DXIL` + `WGSL`), чтобы правки геометрии, `HASH`, `SplinePatch`, `Retopology`, `Unite` и PBR вносились в одном месте для обеих версий.

@@ -8,8 +8,10 @@
 #include "geometry/primitives.hpp"
 #include "geometry/spline_patch.hpp"
 #include "gpu/dx12_context.hpp"
+#include "gpu/streamline_bridge.hpp"
 #include "gpu/win32_window.hpp"
 #include "io/hash_codec.hpp"
+#include "render/dxr_pathtracer.hpp"
 #include "render/material_system.hpp"
 #include "render/visbuf_renderer.hpp"
 #include "scene/scene_store.hpp"
@@ -206,11 +208,18 @@ int main(int argc, char** argv) {
     u32  initialCount    = 500000;
     bool enableDebugGpu  = false;
     bool benchmarkMode   = false;
+    bool staticCamera    = false;
     bool overviewCamera  = false;
     bool initialAutoLod  = false;
     bool initialSolid    = false;
+    bool initialRender   = false;
+    bool initialRenderW  = false;
     bool selectFirst     = false;
+    bool hideUi          = false;
+    u32  initialSpp      = 1;
     u32  benchmarkFrames = 90;
+    gpu::DlssQuality initialDlssQuality = gpu::DlssQuality::Quality;
+    render::PathTracerDenoiser initialDenoiser = render::PathTracerDenoiser::AutoDlssRR;
     std::filesystem::path screenshotPath;
     std::filesystem::path openHashPath;
 
@@ -218,11 +227,25 @@ int main(int argc, char** argv) {
         std::string_view arg(argv[i]);
         if (arg == "--debug-gpu") enableDebugGpu = true;
         else if (arg == "--benchmark") benchmarkMode = true;
+        else if (arg == "--static-cam") staticCamera = true;
         else if (arg == "--overview") overviewCamera = true;
         else if (arg == "--lod") initialAutoLod = true;
         else if (arg == "--solid") initialSolid = true;
+        else if (arg == "--render") initialRender = true;
+        else if (arg == "--render-wire") initialRenderW = true;
         else if (arg == "--select-first") selectFirst = true;
-        else if (arg.starts_with("--count=")) {
+        else if (arg == "--no-ui") hideUi = true;
+        else if (arg == "--dlss-off") {
+            initialDlssQuality = gpu::DlssQuality::Off;
+            initialDenoiser    = render::PathTracerDenoiser::Progressive;
+        } else if (arg == "--dlss-dlaa")     initialDlssQuality = gpu::DlssQuality::DLAA;
+        else if (arg == "--dlss-quality")    initialDlssQuality = gpu::DlssQuality::Quality;
+        else if (arg == "--dlss-balanced")   initialDlssQuality = gpu::DlssQuality::Balanced;
+        else if (arg == "--dlss-perf")       initialDlssQuality = gpu::DlssQuality::Performance;
+        else if (arg == "--dlss-sr")         initialDenoiser    = render::PathTracerDenoiser::DlssSR;
+        else if (arg.starts_with("--spp=")) {
+            initialSpp = std::clamp<u32>(static_cast<u32>(std::strtoul(std::string(arg.substr(6)).c_str(), nullptr, 10)), 1u, 16u);
+        } else if (arg.starts_with("--count=")) {
             initialCount = static_cast<u32>(std::strtoul(std::string(arg.substr(8)).c_str(), nullptr, 10));
         } else if (arg.starts_with("--frames=")) {
             benchmarkFrames = static_cast<u32>(std::strtoul(std::string(arg.substr(9)).c_str(), nullptr, 10));
@@ -244,19 +267,27 @@ int main(int argc, char** argv) {
     std::printf("[FrameNative] JobSystem ready with %u threads | Shaders: %s\n",
                 jobs.threadCount(), shaderDir.string().c_str());
 
+    // Initialize NVIDIA Streamline BEFORE DXGI/D3D12 creation (safe runtime fallback on non-RTX GPUs!)
+    gpu::StreamlineBridge streamline;
+    streamline.initEarly(exeDir);
+
     gpu::Dx12Context dx12;
     gpu::Dx12InitOptions dxOpts{};
     dxOpts.enableDebugLayer = enableDebugGpu;
+    dxOpts.streamline       = &streamline;
     if (!dx12.init(dxOpts)) return 1;
 
     gpu::Win32Window mainWin;
-    if (!mainWin.create(dx12, L"Frame Native — DX12 Editor & Visibility Buffer Engine", 1440, 860, true)) {
+    if (!mainWin.create(dx12, L"Frame Native — DX12 Editor & DXR Path Tracer", 1440, 860, true, true)) {
         std::fprintf(stderr, "Failed to create main Win32 window\n");
         return 1;
     }
 
     render::VisBufRenderer renderer;
     renderer.init(dx12, shaderDir);
+
+    render::DxrPathTracer pathTracer;
+    pathTracer.init(dx12, shaderDir);
 
     render::MaterialSystem materials;
     materials.init(dx12);
@@ -296,6 +327,7 @@ int main(int argc, char** argv) {
         for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
         if (assets.meshlets.empty()) buildDefaultPrimitiveAssets(assets);
         renderer.uploadMeshes(assets.meshlets);
+        if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
 
         currentFilePath = path;
         editorUi.resetForNewScene();
@@ -349,6 +381,7 @@ int main(int argc, char** argv) {
         }
         const u32 mIdx = assets.addMesh(std::move(cm));
         renderer.uploadMeshes(assets.meshlets);
+        if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
 
         EntityCreateDesc d{};
         d.name        = assets.canonical[mIdx].name + "_" + std::to_string(scene.count() + 1);
@@ -400,6 +433,7 @@ int main(int argc, char** argv) {
         if (!loadHashSceneFromDisk(openHashPath)) return 1;
     } else {
         populateStressScene(scene, assets, renderer, initialCount, jobs);
+        if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
         if (overviewCamera) mainCam.setTargetAndAngles({0.0, 5.0, 0.0}, 0.65, 0.58, 420.0);
         else                mainCam.setTargetAndAngles({0.0, 5.2, 0.0}, 0.65, 0.34, 28.0);
     }
@@ -420,11 +454,47 @@ int main(int argc, char** argv) {
     detachedCam.setTargetAndAngles({0.0, 5.0, 0.0}, -0.85, 0.55, 65.0);
 
     ui::EditorUiState uiState{};
-    uiState.shadingMode   = initialSolid ? render::ShadingMode::Solid : render::ShadingMode::SolidWire;
+    if (initialRenderW)     uiState.shadingMode = render::ShadingMode::RenderWire;
+    else if (initialRender) uiState.shadingMode = render::ShadingMode::Render;
+    else if (initialSolid)  uiState.shadingMode = render::ShadingMode::Solid;
+    else                    uiState.shadingMode = render::ShadingMode::SolidWire;
     uiState.enableHiZ     = true;
     uiState.enableAutoLod = initialAutoLod;
     uiState.vsync         = !benchmarkMode;
+    uiState.ptDenoiser    = initialDenoiser;
+    uiState.dlssQuality   = initialDlssQuality;
+    uiState.reflexMode    = streamline.reflexMode();
+    uiState.slCaps        = streamline.caps();
     f32 userUiScale       = 1.0f;
+
+    auto cycleDlssMode = [&]() {
+        if (uiState.ptDenoiser == render::PathTracerDenoiser::AutoDlssRR && streamline.caps().dlssRRSupported) {
+            switch (uiState.dlssQuality) {
+            case gpu::DlssQuality::Quality:     uiState.dlssQuality = gpu::DlssQuality::DLAA; break;
+            case gpu::DlssQuality::DLAA:        uiState.dlssQuality = gpu::DlssQuality::Balanced; break;
+            case gpu::DlssQuality::Balanced:    uiState.dlssQuality = gpu::DlssQuality::Performance; break;
+            case gpu::DlssQuality::Performance:
+                uiState.ptDenoiser  = render::PathTracerDenoiser::Progressive;
+                uiState.dlssQuality = gpu::DlssQuality::Off;
+                break;
+            default:
+                uiState.dlssQuality = gpu::DlssQuality::Quality;
+                break;
+            }
+        } else {
+            if (streamline.caps().dlssRRSupported) {
+                uiState.ptDenoiser  = render::PathTracerDenoiser::AutoDlssRR;
+                uiState.dlssQuality = gpu::DlssQuality::Quality;
+            } else if (streamline.caps().dlssSupported) {
+                uiState.ptDenoiser  = render::PathTracerDenoiser::DlssSR;
+                uiState.dlssQuality = (uiState.dlssQuality == gpu::DlssQuality::Off) ? gpu::DlssQuality::Quality : gpu::DlssQuality::Off;
+            } else {
+                uiState.ptDenoiser  = render::PathTracerDenoiser::Progressive;
+                uiState.dlssQuality = gpu::DlssQuality::Off;
+            }
+        }
+        pathTracer.resetAccumulation();
+    };
 
     bool  marqueeDragging = false;
     Vec4f marqueeRectPx{};
@@ -466,15 +536,18 @@ int main(int argc, char** argv) {
         }
 
         const f64 frameStartMs = Clock::nowMs();
+        streamline.beginFrame(static_cast<u32>(frameCounter), !benchmarkMode && uiState.reflexMode > 0);
         const f32 dtSec = static_cast<f32>(std::clamp((frameStartMs - lastTimeMs) * 0.001, 0.0001, 0.1));
         lastTimeMs = frameStartMs;
         uiState.smoothedFps = uiState.smoothedFps * 0.92f + (1.0f / std::max(dtSec, 1e-4f)) * 0.08f;
         uiState.osDpiScale  = mainWin.dpiScale();
         uiState.effUiScale  = mainWin.dpiScale() * userUiScale;
         uiState.hasDetached = (detachedWin != nullptr);
+        uiState.ptStatus    = pathTracer.status();
+        uiState.slCaps      = streamline.caps();
         uiState.statusText  = statusBanner;
 
-        if (benchmarkMode) {
+        if (benchmarkMode && !staticCamera) {
             mainCam.orbit(0.012, 0.0);
         }
 
@@ -505,6 +578,9 @@ int main(int argc, char** argv) {
                 case '3': uiState.shadingMode = render::ShadingMode::Meshlets; break;
                 case '4': uiState.shadingMode = render::ShadingMode::MotionVectors; break;
                 case '5': uiState.shadingMode = render::ShadingMode::Curvature; break;
+                case '6': uiState.shadingMode = render::ShadingMode::Render; break;
+                case '7': uiState.shadingMode = render::ShadingMode::RenderWire; break;
+                case 'R': cycleDlssMode(); break;
                 case 'H': uiState.enableHiZ = !uiState.enableHiZ; break;
                 case 'P': gizmo.togglePivotEdit(); break;
                 case 'M': uiState.marqueeMode = !uiState.marqueeMode; break;
@@ -573,6 +649,13 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::SetModeMeshlets:   uiState.shadingMode = render::ShadingMode::Meshlets; break;
         case ui::EditorHostEvent::SetModeMotion:     uiState.shadingMode = render::ShadingMode::MotionVectors; break;
         case ui::EditorHostEvent::SetModeCurvature:  uiState.shadingMode = render::ShadingMode::Curvature; break;
+        case ui::EditorHostEvent::SetModeRender:     uiState.shadingMode = render::ShadingMode::Render; break;
+        case ui::EditorHostEvent::SetModeRenderWire: uiState.shadingMode = render::ShadingMode::RenderWire; break;
+        case ui::EditorHostEvent::CycleDlssMode:     cycleDlssMode(); break;
+        case ui::EditorHostEvent::ToggleReflex:
+            uiState.reflexMode = (uiState.reflexMode + 1u) % 3u;
+            streamline.setReflexMode(uiState.reflexMode);
+            break;
         case ui::EditorHostEvent::ToggleCoordSpace:  gizmo.toggleCoordSpace(); break;
         case ui::EditorHostEvent::TogglePivotEdit:   gizmo.togglePivotEdit(); break;
         case ui::EditorHostEvent::ToggleMarqueeMode: uiState.marqueeMode = !uiState.marqueeMode; break;
@@ -580,14 +663,17 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::ToggleAutoLod:     uiState.enableAutoLod = !uiState.enableAutoLod; break;
         case ui::EditorHostEvent::Populate10k:
             populateStressScene(scene, assets, renderer, 10000, jobs);
+            if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
             editorUi.resetForNewScene();
             break;
         case ui::EditorHostEvent::Populate100k:
             populateStressScene(scene, assets, renderer, 100000, jobs);
+            if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
             editorUi.resetForNewScene();
             break;
         case ui::EditorHostEvent::Populate500k:
             populateStressScene(scene, assets, renderer, 500000, jobs);
+            if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
             editorUi.resetForNewScene();
             break;
         case ui::EditorHostEvent::UiScaleDown:       userUiScale = std::max(userUiScale - 0.125f, 0.75f); break;
@@ -602,7 +688,7 @@ int main(int argc, char** argv) {
                 detachedWin.reset();
             } else {
                 detachedWin = std::make_unique<gpu::Win32Window>();
-                if (detachedWin->create(dx12, L"Frame Native — Detached Viewport", 800, 600, true)) {
+                if (detachedWin->create(dx12, L"Frame Native — Detached Viewport", 800, 600, true, false)) {
                     detachedTargets.resize(dx12, detachedWin->width(), detachedWin->height());
                 } else {
                     detachedWin.reset();
@@ -709,6 +795,10 @@ int main(int argc, char** argv) {
         const u32 cursorX = static_cast<u32>(std::clamp(in.mouseX, 0.0f, static_cast<f32>(mainWin.width() - 1)));
         const u32 cursorY = static_cast<u32>(std::clamp(in.mouseY, 0.0f, static_cast<f32>(mainWin.height() - 1)));
 
+        streamline.markSimulationEnd();
+        streamline.markRenderSubmitStart();
+
+        const bool useDxrRender = render::isRenderShadingMode(uiState.shadingMode) && pathTracer.isSupported();
         renderer.renderViewport(cmd,
                                 frameIdx,
                                 mainTargets,
@@ -722,11 +812,27 @@ int main(int argc, char** argv) {
                                 benchmarkMode ? (mainWin.height() / 2) : cursorY,
                                 static_cast<f32>(Clock::nowSeconds()),
                                 uiState.enableAutoLod,
-                                &materials);
+                                &materials,
+                                useDxrRender);
+
+        if (useDxrRender) {
+            render::PathTracerSettings ptCfg{};
+            ptCfg.denoiser      = uiState.ptDenoiser;
+            ptCfg.dlssQuality   = uiState.dlssQuality;
+            ptCfg.sppPerFrame   = initialSpp;
+            ptCfg.maxBounces    = 4u;
+            ptCfg.enableGround  = true;
+            ptCfg.showGrid      = !hideUi;
+            ptCfg.showWireframe = (uiState.shadingMode == render::ShadingMode::RenderWire);
+            ptCfg.enableAtrous  = true;
+            pathTracer.render(cmd, frameIdx, mainTargets, renderer, scene, mainCam, ptCfg, 0u);
+        }
 
         // Composite 3D Gizmo + Native Yoga/DirectWrite UI directly onto mainTargets.colorTex, then blit to SwapChain
-        uiRenderer.render(cmd, frameIdx, mainTargets.colorTex.resource.Get(),
-                          dx12.rtvHeap().cpu(mainTargets.colorTex.rtvIndex), false);
+        if (!hideUi) {
+            uiRenderer.render(cmd, frameIdx, mainTargets.colorTex.resource.Get(),
+                              dx12.rtvHeap().cpu(mainTargets.colorTex.rtvIndex), false);
+        }
         {
             D3D12_TEXTURE_BARRIER preBlit[2]{
                 gpu::Dx12Context::makeTextureBarrier(
@@ -784,7 +890,10 @@ int main(int argc, char** argv) {
         }
 
         dx12.submitFrameCommands(frameIdx);
+        streamline.markRenderSubmitEnd();
+        streamline.markPresentStart();
         mainWin.present(uiState.vsync);
+        streamline.markPresentEnd();
         if (detachedWin && !detachedWin->isMinimized()) detachedWin->present(false);
 
         const f64 cpuMs = Clock::nowMs() - frameStartMs;
@@ -815,6 +924,13 @@ int main(int argc, char** argv) {
             for (const auto& pt : dx12.profiler().timings()) {
                 std::printf("  %-14s %.3f ms\n", pt.name, pt.ms);
             }
+            if (pathTracer.status().dxrActive) {
+                const auto& st = pathTracer.status();
+                std::printf("DXR PathTracer:  %s | %ux%u -> %ux%u | %u spp | Streamline: %s\n",
+                            st.activeDenoiserLabel.c_str(), st.renderWidth, st.renderHeight,
+                            st.outputWidth, st.outputHeight, st.accumulatedSpp,
+                            streamline.caps().statusSummary.c_str());
+            }
             if (!screenshotPath.empty()) {
                 auto rgba = renderer.readbackColorRgbaSync(mainTargets);
                 writeBmpRgba(screenshotPath, mainTargets.width, mainTargets.height, rgba);
@@ -829,6 +945,7 @@ int main(int argc, char** argv) {
         detachedTargets.destroy(dx12);
         detachedWin->destroy();
     }
+    pathTracer.shutdown();
     mainTargets.destroy(dx12);
     uiRenderer.shutdown();
     materials.shutdown();

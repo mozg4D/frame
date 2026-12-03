@@ -20,7 +20,13 @@ enum class ShadingMode : u32 {
     Meshlets      = 2,
     MotionVectors = 3,
     Curvature     = 4,
+    Render        = 5,
+    RenderWire    = 6,
 };
+
+inline bool isRenderShadingMode(ShadingMode m) {
+    return m == ShadingMode::Render || m == ShadingMode::RenderWire;
+}
 
 struct PickResultCpu {
     u32   entityRaw     = 0;
@@ -93,13 +99,26 @@ public:
                         u32 cursorY,
                         f32 timeSec,
                         bool enableAutoLod = false,
-                        const MaterialSystem* materials = nullptr);
+                        const MaterialSystem* materials = nullptr,
+                        bool skipShadingAndBlit = false);
 
     // Reads completed pick result and GPU cull stats from the previous frame slot (zero stall!).
     void readCompletedReadbacks(u32 frameIdx);
 
     const PickResultCpu& lastPick() const { return lastPick_; }
     const CullStats&     lastCullStats() const { return lastCullStats_; }
+
+    // Read-only GPU mega-buffer accessors shared with DXR Path Tracer (zero vertex duplication!)
+    const gpu::GpuBuffer&    meshesBuf() const { return meshesBuf_; }
+    const gpu::GpuBuffer&    verticesBuf() const { return verticesBuf_; }
+    const gpu::GpuBuffer&    meshletsBuf() const { return meshletsBuf_; }
+    const gpu::GpuBuffer&    meshletVertsBuf() const { return meshletVertsBuf_; }
+    const gpu::GpuBuffer&    meshletTrisBuf() const { return meshletTrisBuf_; }
+    const gpu::GpuBuffer&    meshMatTableBuf() const { return meshMatTableBuf_; }
+    const gpu::GpuBuffer&    instancesBuf() const { return instancesBuf_; }
+    const std::vector<u32>&  meshVertexBases() const { return meshVertexBases_; }
+    u64                      meshUploadRevision() const { return meshUploadRevision_; }
+    D3D12_GPU_VIRTUAL_ADDRESS lastFrameConstantsGpu() const { return lastFrameConstantsGpu_; }
 
     // Synchronously reads back `targets.colorTex` into RGBA8 CPU memory (for automated tests/screenshots).
     std::vector<u8> readbackColorRgbaSync(ViewportTargets& targets);
@@ -172,6 +191,9 @@ private:
 
     PickResultCpu lastPick_{};
     CullStats     lastCullStats_{};
+    std::vector<u32> meshVertexBases_;
+    u64              meshUploadRevision_    = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS lastFrameConstantsGpu_ = 0;
 };
 
 } // namespace frame::render

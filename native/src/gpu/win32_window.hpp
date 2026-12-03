@@ -57,7 +57,7 @@ public:
     static void initProcessDpiAwareness();
     static bool pumpMessages();
 
-    bool create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show = true);
+    bool create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show = true, bool useStreamlineSwapChain = true);
     void destroy();
 
     void handleResizeIfNeeded();
