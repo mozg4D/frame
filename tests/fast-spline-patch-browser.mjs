@@ -18,9 +18,8 @@ try{
     frameEngine.renderer.device.addEventListener('uncapturederror',e=>__gpuErrors.push(e.error.message));
     frameEngine.renderer.device.pushErrorScope('validation');
   });
-  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
 
-  // 1. Spatial resolver reuse for ALL spline_patch objects (>64 moved edges, AABB expansion, flat quads)
+  // 1. Default Spline Patch UI/params (CAD default, Auto LOD ON, Subdivision hidden in CAD & 1..256 in Organic) + Resolver reuse
   const gridPatch=await page.evaluate(async()=>{
     await frameAI.call('scene.new');
     const sp=await frameAI.call('scene.create',{type:'spline',name:'GridCage'});
@@ -40,6 +39,13 @@ try{
     for(let r=0;r<rows;r++)for(let c=0;c<=cols;c++)addEdge(vid(r,c),vid(r+1,c));
     await frameAI.call('spline.replace',{id:sp.hash,data:{version:2,approximation:{angle:10},next,vertices,segments,sequences,freeHandles:{}}});
     const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'AdaptiveGrid',inputs:[sp.hash]});
+    await frameAI.call('scene.select',{ids:[patch.hash]});
+    const uiCadHasSubdiv=!!document.querySelector('#attrContent [data-field="subdivision"]');
+    const defParams=(await frameAI.call('scene.inspect')).objects.find(o=>o.hash===patch.hash)?.params;
+    // Toggle to Organic -> subdivision input appears
+    await frameAI.call('scene.update',{id:patch.hash,params:{mode:'organic'}});
+    const uiOrgHasSubdiv=!!document.querySelector('#attrContent [data-field="subdivision"]');
+    await frameAI.call('scene.update',{id:patch.hash,params:{mode:'cad'}});
     // Now move ALL 49 vertices (>64 edges moved!), expand AABB, and flatten some quads
     const moved=structuredClone((await frameAI.call('spline.inspect',{id:sp.hash})).data);
     for(const [id,p]of Object.entries(moved.vertices)){
@@ -48,43 +54,46 @@ try{
     await frameAI.call('spline.replace',{id:sp.hash,data:moved});
     const after=await frameAI.call('scene.inspect');
     const pObj=after.objects.find(o=>o.hash===patch.hash);
-    return {patchHash:patch.hash,splineHash:sp.hash,report:pObj?.evaluation?.report,tris:pObj?.mesh?.triangles||0};
+    return {patchHash:patch.hash,splineHash:sp.hash,defParams,uiCadHasSubdiv,uiOrgHasSubdiv,report:pObj?.evaluation?.report,tris:pObj?.mesh?.triangles||0};
   });
+  check('Default spline_patch is CAD mode with Auto LOD ON, hiding Subdivision until Organic mode is selected',
+    gridPatch.defParams?.mode==='cad'&&gridPatch.defParams?.['auto lod']===true&&!gridPatch.uiCadHasSubdiv&&gridPatch.uiOrgHasSubdiv,gridPatch);
   check('Resolver reuses topological shell across >64 moved edges, AABB growth & flat quads',
     gridPatch.report?.resolverReused===true&&gridPatch.tris>0,gridPatch.report);
 
-  // 2. Unified GPU RMF-Ribbon on curved 2/3/4/5-sided cells (Auto CAD fsubdivision=0 vs Fixed fsubdivision=6/5)
+  // 2. Dual-mode GPU evaluation on curved 2/3/4/5-sided cells (CAD RMF-Ribbon vs Organic Bicubic Coons/Gregory)
   const abResult=await page.evaluate(async()=>{
     async function testCell(name,makeCage,subdiv){
       await frameAI.call('scene.new');
       const sp=await frameAI.call('scene.create',{type:'spline',name:name+'Cage'});
       await frameAI.call('spline.replace',{id:sp.hash,data:makeCage()});
-      const patch=await frameAI.call('scene.create',{type:'spline_patch',name:name+'Patch',inputs:[sp.hash],params:{fsubdivision:0}});
-      const autoMesh=await frameAI.call('mesh.inspect',{id:patch.hash});
-      const autoCentroid=[0,0,0];
-      for(const v of autoMesh.vertices){autoCentroid[0]+=v.position[0];autoCentroid[1]+=v.position[1];autoCentroid[2]+=v.position[2];}
-      for(let k=0;k<3;k++)autoCentroid[k]/=Math.max(1,autoMesh.vertices.length);
+      const patch=await frameAI.call('scene.create',{type:'spline_patch',name:name+'Patch',inputs:[sp.hash],params:{mode:'cad'}});
+      const cadMesh=await frameAI.call('mesh.inspect',{id:patch.hash});
+      const cadBuild=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
+      const cadCentroid=[0,0,0];
+      for(const v of cadMesh.vertices){cadCentroid[0]+=v.position[0];cadCentroid[1]+=v.position[1];cadCentroid[2]+=v.position[2];}
+      for(let k=0;k<3;k++)cadCentroid[k]/=Math.max(1,cadMesh.vertices.length);
 
-      // Switch to fixed fsubdivision
-      await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:subdiv}});
-      const fastMesh=await frameAI.call('mesh.inspect',{id:patch.hash});
-      const fastCentroid=[0,0,0];
-      for(const v of fastMesh.vertices){fastCentroid[0]+=v.position[0];fastCentroid[1]+=v.position[1];fastCentroid[2]+=v.position[2];}
-      for(let k=0;k<3;k++)fastCentroid[k]/=Math.max(1,fastMesh.vertices.length);
-      const centroidDist=Math.hypot(fastCentroid[0]-autoCentroid[0],fastCentroid[1]-autoCentroid[1],fastCentroid[2]-autoCentroid[2]);
+      // Switch to Organic mode with uniform Subdivision
+      await frameAI.call('scene.update',{id:patch.hash,params:{mode:'organic',subdivision:subdiv}});
+      const orgMesh=await frameAI.call('mesh.inspect',{id:patch.hash});
+      const orgCentroid=[0,0,0];
+      for(const v of orgMesh.vertices){orgCentroid[0]+=v.position[0];orgCentroid[1]+=v.position[1];orgCentroid[2]+=v.position[2];}
+      for(let k=0;k<3;k++)orgCentroid[k]/=Math.max(1,orgMesh.vertices.length);
+      const centroidDist=Math.hypot(orgCentroid[0]-cadCentroid[0],orgCentroid[1]-cadCentroid[1],orgCentroid[2]-cadCentroid[2]);
       const buildInfo=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
 
       // Verify normals diagnostic & finite positions
       const normDiag=await frameAI.call('diagnostics.normals',{id:patch.hash});
-      const allFinite=fastMesh.vertices.every(v=>v.position.every(Number.isFinite));
+      const allFinite=orgMesh.vertices.every(v=>v.position.every(Number.isFinite));
 
-      // Move a vertex and confirm in-place GPU update
+      // Move a vertex and confirm 1-pass in-place Organic GPU update
       const cur=structuredClone((await frameAI.call('spline.inspect',{id:sp.hash})).data);
       const firstId=Object.keys(cur.vertices)[0];
       cur.vertices[firstId][1]+=25;
       await frameAI.call('spline.replace',{id:sp.hash,data:cur});
       const afterMove=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
-      return {name,subdiv,autoTriCount:autoMesh.triangleCount,fastTriCount:fastMesh.triangleCount,centroidDist,allFinite,backend:buildInfo.backend,inPlaceAfterMove:afterMove.inPlace===true,normOk:normDiag.valid!==false&&!normDiag.nanCount};
+      return {name,subdiv,cadBackend:cadBuild.backend,cadTriCount:cadMesh.triangleCount,orgTriCount:orgMesh.triangleCount,centroidDist,allFinite,backend:buildInfo.backend,inPlaceAfterMove:afterMove.inPlace===true,normOk:normDiag.invalidAliases===0&&normDiag.logicalVertexMismatches===0};
     }
 
     const mkLoop=(pts,bulge=35)=>{
@@ -119,11 +128,11 @@ try{
     };
   });
   for(const [k,r]of Object.entries(abResult)){
-    check(`GPU RMF-Ribbon ${k} (N=${r.subdiv}) matches Auto CAD centroid, valid normals & in-place update`,
-      r.backend==='gpu-rmf-patch'&&r.autoTriCount>0&&r.fastTriCount>0&&r.allFinite&&r.inPlaceAfterMove&&r.normOk&&r.centroidDist<10,r);
+    check(`GPU CAD & Organic ${k} (N=${r.subdiv}) evaluate validly with in-place Organic update`,
+      r.cadBackend==='gpu-rmf-patch'&&r.backend==='gpu-organic-patch'&&r.cadTriCount>0&&r.orgTriCount>0&&r.allFinite&&r.inPlaceAfterMove&&r.normOk&&r.centroidDist<16,r);
   }
 
-  // 3. Flat cap (>5 sides, e.g., octagon) + Sphere exactness + Lathe/Sweep + Display spline sync
+  // 3. Flat cap (>5 sides), Subdivision=256 single patch, Long narrow curved CAD strip, Sphere exactness, & Display spline sync
   const flatCapRes=await page.evaluate(async()=>{
     await frameAI.call('scene.new');
     const sp=await frameAI.call('scene.create',{type:'spline',name:'HexCap'});
@@ -135,11 +144,59 @@ try{
       sequences.push({id:'q'+i,closed:false,first:'v'+i,segments:['s'+i]});
     }
     await frameAI.call('spline.replace',{id:sp.hash,data:{version:2,approximation:{angle:10},next:9,vertices,segments,sequences,freeHandles:{}}});
-    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'OctCap',inputs:[sp.hash],params:{fsubdivision:4}});
+    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'OctCap',inputs:[sp.hash],params:{mode:'organic',subdivision:4}});
     const m=await frameAI.call('mesh.inspect',{id:patch.hash});
     const bi=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
 
-    // Exact Sphere + Display Spline Synchronization under spline_patch across fsubdivision 0 / 3 / 8
+    // Subdivision = 256 on a single curved Organic quad (131,072 tris, zero errors!)
+    const sp256=await frameAI.call('scene.create',{type:'spline',name:'Quad256Cage'});
+    await frameAI.call('spline.replace',{id:sp256.hash,data:{
+      version:2,approximation:{angle:10},next:6,
+      vertices:{v0:[0,0,0],v1:[100,0,0],v2:[100,0,100],v3:[0,0,100]},
+      segments:{
+        s0:{id:'s0',a:'v0',b:'v1',ha:[33,20,0],hb:[-33,20,0],sequence:'q0'},
+        s1:{id:'s1',a:'v1',b:'v2',ha:[0,15,33],hb:[0,15,-33],sequence:'q1'},
+        s2:{id:'s2',a:'v2',b:'v3',ha:[-33,20,0],hb:[33,20,0],sequence:'q2'},
+        s3:{id:'s3',a:'v3',b:'v0',ha:[0,15,-33],hb:[0,15,33],sequence:'q3'}
+      },
+      sequences:['s0','s1','s2','s3'].map((s,i)=>({id:'q'+i,closed:false,first:'v'+i,segments:[s]})),
+      freeHandles:{}
+    }});
+    const p256=await frameAI.call('scene.create',{type:'spline_patch',name:'Quad256',inputs:[sp256.hash],params:{mode:'organic',subdivision:256,'auto lod':false}});
+    const d256=await frameAI.call('diagnostics.mesh',{id:p256.hash,geometry:true});
+
+    // Long narrow curved CAD strip (500mm x 3mm curved rail + mismatched arch-to-straight narrow ribbon!)
+    const spNarrow=await frameAI.call('scene.create',{type:'spline',name:'NarrowCadCage'});
+    await frameAI.call('spline.replace',{id:spNarrow.hash,data:{
+      version:2,approximation:{angle:10},next:10,
+      vertices:{v0:[0,0,0],v1:[500,0,0],v2:[500,0,3],v3:[0,0,3],v4:[0,0,15],v5:[500,0,15]},
+      segments:{
+        s0:{id:'s0',a:'v0',b:'v1',ha:[140,180,0],hb:[-140,180,0],sequence:'q0'},
+        s1:{id:'s1',a:'v1',b:'v2',ha:[0,0,0],hb:[0,0,0],sequence:'q1'},
+        s2:{id:'s2',a:'v2',b:'v3',ha:[-140,180,0],hb:[140,180,0],sequence:'q2'},
+        s3:{id:'s3',a:'v3',b:'v0',ha:[0,0,0],hb:[0,0,0],sequence:'q3'},
+        s4:{id:'s4',a:'v2',b:'v5',ha:[0,0,0],hb:[0,0,0],sequence:'q4'},
+        s5:{id:'s5',a:'v5',b:'v4',ha:[0,0,0],hb:[0,0,0],sequence:'q5'},
+        s6:{id:'s6',a:'v4',b:'v3',ha:[0,0,0],hb:[0,0,0],sequence:'q6'}
+      },
+      sequences:[
+        {id:'q0',closed:false,first:'v0',segments:['s0']},{id:'q1',closed:false,first:'v1',segments:['s1']},
+        {id:'q2',closed:false,first:'v2',segments:['s2']},{id:'q3',closed:false,first:'v3',segments:['s3']},
+        {id:'q4',closed:false,first:'v2',segments:['s4']},{id:'q5',closed:false,first:'v5',segments:['s5']},
+        {id:'q6',closed:false,first:'v4',segments:['s6']}
+      ],
+      freeHandles:{}
+    }});
+    const pNarrow=await frameAI.call('scene.create',{type:'spline_patch',name:'NarrowCad',inputs:[spNarrow.hash],params:{mode:'cad','auto lod':false}});
+    const narrowDiag=await frameAI.call('diagnostics.mesh',{id:pNarrow.hash,geometry:true});
+    const narrowNorm=await frameAI.call('diagnostics.normals',{id:pNarrow.hash});
+    const narrowFP=frameEngine.scene.meshes.find(x=>x.hashId===pNarrow.hash&&!x.replicaMatrix)?.fastPatch;
+    const narrowLod=narrowFP?.lods?.get(narrowFP.fullLod);
+    const s1Sub=narrowLod?.edgeSubdivs?.[narrowFP.edgeMap.get('s1')];
+    const s3Sub=narrowLod?.edgeSubdivs?.[narrowFP.edgeMap.get('s3')];
+    const s5Sub=narrowLod?.edgeSubdivs?.[narrowFP.edgeMap.get('s5')];
+
+    // Exact Sphere + Display Spline Synchronization under CAD and Organic (3, 8)
     const sph=await frameAI.call('scene.create',{type:'sphere',name:'ExactSphere',params:{diameter:120}});
     const sphMesh=await frameAI.call('mesh.inspect',{id:sph.hash});
     let maxSphErr=0;
@@ -152,8 +209,8 @@ try{
     const sphPatchObj=sphInspect.objects.find(o=>o.hash===sphPatch.hash);
     const childHash=sphPatchObj?.sources?.[0];
     const syncSamples=[];
-    for(const fsub of [0,3,8]){
-      await frameAI.call('scene.update',{id:sphPatch.hash,params:{fsubdivision:fsub}});
+    for(const cfg of [{mode:'cad','auto lod':false},{mode:'organic',subdivision:3,'auto lod':false},{mode:'organic',subdivision:8,'auto lod':false}]){
+      await frameAI.call('scene.update',{id:sphPatch.hash,params:cfg});
       const gm=frameEngine.scene.meshes.find(x=>x.hashId===sphPatch.hash&&!x.replicaMatrix);
       const disp=frameEngine.splineDisplays.get(sphPatch.hash);
       const childDisp=childHash?frameEngine.splineDisplays.get(childHash):null;
@@ -174,44 +231,63 @@ try{
           }
         }
       }
-      syncSamples.push({fsub,tris:gm?.triangleCount||0,pPts,cPts,maxGap});
+      syncSamples.push({mode:cfg.mode,sub:cfg.subdivision||0,tris:gm?.triangleCount||0,pPts,cPts,maxGap});
     }
-    return {tris:m.triangleCount,backend:bi.backend,finite:m.vertices.every(v=>v.position.every(Number.isFinite)),maxSphErr,syncSamples};
+    return {
+      tris:m.triangleCount,backend:bi.backend,finite:m.vertices.every(v=>v.position.every(Number.isFinite)),
+      sub256:{tris:d256.triangles,finite:d256.finite,indicesValid:d256.indicesValid},
+      narrow:{tris:narrowDiag.triangles,finite:narrowDiag.finite,indicesValid:narrowDiag.indicesValid,normOk:narrowNorm.invalidAliases===0&&narrowNorm.logicalVertexMismatches===0,s1Sub,s3Sub,s5Sub},
+      maxSphErr,syncSamples
+    };
   });
-  check('GPU RMF-Ribbon flat cap (8-sided polygon) tessellates cleanly on GPU',
-    flatCapRes.backend==='gpu-rmf-patch'&&flatCapRes.tris>=6&&flatCapRes.finite,flatCapRes);
-  check('GPU RMF-Ribbon Sphere stays an exact sphere (max radial error < 0.05 mm)',
+  check('Organic flat cap (8-sided polygon) tessellates cleanly on GPU',
+    flatCapRes.backend==='gpu-organic-patch'&&flatCapRes.tris>=6&&flatCapRes.finite,flatCapRes);
+  check('Organic Subdivision = 256 builds 131,072 finite triangles on GPU cleanly',
+    flatCapRes.sub256.tris===131072&&flatCapRes.sub256.finite&&flatCapRes.sub256.indicesValid,flatCapRes.sub256);
+  check('CAD long narrow curved strip preserves n=1 short ends while subdividing twisting straight seam cleanly',
+    flatCapRes.narrow.finite&&flatCapRes.narrow.indicesValid&&flatCapRes.narrow.normOk&&flatCapRes.narrow.s1Sub===1&&flatCapRes.narrow.s3Sub===1&&flatCapRes.narrow.s5Sub>1,flatCapRes.narrow);
+  check('CAD RMF-Ribbon Sphere stays an exact sphere (max radial error < 0.05 mm)',
     flatCapRes.maxSphErr<0.05,{maxSphErr:flatCapRes.maxSphErr});
-  check('Child spline display matches GPU surface edges across fsubdivision = 0, 3, 8',
+  check('Child spline display matches GPU surface edges across CAD and Organic (subdivision 3, 8)',
     flatCapRes.syncSamples.length===3&&flatCapRes.syncSamples.every(s=>s.pPts===s.cPts&&s.maxGap<1e-3)&&
     flatCapRes.syncSamples[1].cPts===4&&flatCapRes.syncSamples[2].cPts===9,flatCapRes.syncSamples);
 
-  // 4. Auto LOD switches on camera zoom out & restores full LOD on Make Editable
+  // 4. Auto LOD ON in BOTH Organic and CAD modes reduces distant tris & restores full LOD on Make Editable
   const lodRes=await page.evaluate(async()=>{
-    await frameAI.call('scene.new');
-    const cube=await frameAI.call('scene.create',{type:'cube',params:{'size x':100,'size y':100,'size z':100}});
-    const patch=await frameAI.call('scene.convert',{id:cube.hash});
-    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:8,'auto lod':true}});
-    const mesh=frameEngine.scene.meshes.find(m=>m.hashId===patch.hash&&!m.replicaMatrix);
-    const fullTris=mesh.triangleCount,fullLod=mesh.fastPatch.fullLod;
-    // Move Perspective camera far away in world space (cam[8..10] is world eye position) so patch drops below LOD threshold
-    const cam=(await frameAI.call('view.set',{index:0})).camera;
-    const farCam=cam.slice();farCam[8]*=25;farCam[9]*=25;farCam[10]*=25;
-    await frameAI.call('view.set',{index:0,camera:farCam});
-    await new Promise(r=>setTimeout(r,200));
-    await frameEngine.draw(true);
-    await new Promise(r=>setTimeout(r,200));
-    await frameEngine.draw(true);
-    const farLod=mesh.fastPatch.activeLod,farTris=mesh.triangleCount;
-    // Make Editable MUST restore full LOD before baking
-    const baked=await frameAI.call('scene.convert',{id:patch.hash});
-    const bakedMesh=frameEngine.scene.meshes.find(m=>m.hashId===baked.hash&&!m.replicaMatrix);
-    return {fullLod,fullTris,farLod,farTris,bakedTris:bakedMesh?.triangleCount||0};
+    async function testAutoLod(setup){
+      await frameAI.call('scene.new');
+      const patchHash=await setup();
+      const mesh=frameEngine.scene.meshes.find(m=>m.hashId===patchHash&&!m.replicaMatrix);
+      const fullTris=mesh.triangleCount,fullLod=mesh.fastPatch.fullLod;
+      const cam=(await frameAI.call('view.set',{index:0})).camera;
+      const farCam=cam.slice();farCam[8]*=40;farCam[9]*=40;farCam[10]*=40;
+      await frameAI.call('view.set',{index:0,camera:farCam});
+      for(let i=0;i<6;i++){await new Promise(r=>setTimeout(r,120));await frameEngine.draw(true);}
+      const farLod=mesh.fastPatch.activeLod,farTris=mesh.triangleCount;
+      // Make Editable MUST restore full LOD before baking
+      const baked=await frameAI.call('scene.convert',{id:patchHash});
+      const bakedMesh=frameEngine.scene.meshes.find(m=>m.hashId===baked.hash&&!m.replicaMatrix);
+      return {fullLod,fullTris,farLod,farTris,bakedTris:bakedMesh?.triangleCount||0};
+    }
+    const orgLod=await testAutoLod(async()=>{
+      const cube=await frameAI.call('scene.create',{type:'cube',params:{'size x':100,'size y':100,'size z':100}});
+      const patch=await frameAI.call('scene.convert',{id:cube.hash});
+      await frameAI.call('scene.update',{id:patch.hash,params:{mode:'organic',subdivision:8}});
+      return patch.hash;
+    });
+    const cadLod=await testAutoLod(async()=>{
+      const sph=await frameAI.call('scene.create',{type:'sphere',params:{diameter:100}});
+      const patch=await frameAI.call('scene.convert',{id:sph.hash});
+      return patch.hash;
+    });
+    return {orgLod,cadLod};
   });
-  check('Auto LOD reduces subdivision when distant and restores full LOD on Make Editable',
-    lodRes.fullLod===8&&lodRes.farLod<lodRes.fullLod&&lodRes.farTris<lodRes.fullTris&&lodRes.bakedTris===lodRes.fullTris,lodRes);
+  check('Auto LOD (default ON) reduces Organic subdivision when distant & restores full LOD on Make Editable',
+    lodRes.orgLod.fullLod===8&&lodRes.orgLod.farLod<lodRes.orgLod.fullLod&&lodRes.orgLod.farTris<lodRes.orgLod.fullTris&&lodRes.orgLod.bakedTris===lodRes.orgLod.fullTris,lodRes.orgLod);
+  check('Auto LOD (default ON) reduces CAD tessellation when distant & restores full LOD on Make Editable',
+    lodRes.cadLod.fullLod>2&&lodRes.cadLod.farLod<lodRes.cadLod.fullLod&&lodRes.cadLod.farTris<lodRes.cadLod.fullTris&&lodRes.cadLod.bakedTris===lodRes.cadLod.fullTris,lodRes.cadLod);
 
-  // 5. Large-scale Character Benchmark: 2,025 curved quad patches (45x45) moving simultaneously!
+  // 5. Large-scale Character Benchmark: 2,025 curved Organic patches (45x45) moving ALL vertices simultaneously in 1 GPU compute pass!
   const bench=await page.evaluate(async()=>{
     await frameAI.call('scene.new');
     const sp=await frameAI.call('scene.create',{type:'spline',name:'CharCage2025'});
@@ -233,7 +309,7 @@ try{
     for(let r=0;r<R;r++)for(let c=0;c<=C;c++)addE(vid(r,c),vid(r+1,c));
     await frameAI.call('spline.replace',{id:sp.hash,data:{version:2,approximation:{angle:10},next,vertices,segments,sequences,freeHandles:{}}});
     const tBuild=performance.now();
-    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'CharPatch2025',inputs:[sp.hash],params:{fsubdivision:6}});
+    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'CharPatch2025',inputs:[sp.hash],params:{mode:'organic',subdivision:6,'auto lod':false}});
     const buildMs=performance.now()-tBuild;
     const mesh=frameEngine.scene.meshes.find(m=>m.hashId===patch.hash&&!m.replicaMatrix);
     const fp=mesh.fastPatch;
@@ -241,7 +317,7 @@ try{
     const flatPos=new Float32Array(vCount*3),flatHandles=new Float32Array(eCount*6);
     for(let i=0;i<vCount;i++){const p=vertices[fp.cageVertIds[i]];flatPos[i*3]=p[0];flatPos[i*3+1]=p[1];flatPos[i*3+2]=p[2];}
     for(let i=0;i<eCount;i++){const e=segments[fp.cageEdgeIds[i]];flatHandles.set(e.ha,i*6);flatHandles.set(e.hb,i*6+3);}
-    // Benchmark 10 consecutive full-cage GPU in-place frame updates
+    // Benchmark 10 consecutive full-cage 1-pass Organic GPU in-place frame updates
     const frameTimes=[];
     for(let f=1;f<=10;f++){
       const t0=performance.now();
@@ -252,10 +328,10 @@ try{
       frameTimes.push(performance.now()-t0);
     }
     const avgMs=frameTimes.reduce((a,b)=>a+b,0)/frameTimes.length;
-    return {patches:fp.resolvedCells.fills.length,triangles:mesh.triangleCount,vertices:mesh.vertexCount,buildMs,avgFrameMs:avgMs,minFrameMs:Math.min(...frameTimes),maxFrameMs:Math.max(...frameTimes)};
+    return {mode:fp.mode,patches:fp.resolvedCells.fills.length,triangles:mesh.triangleCount,vertices:mesh.vertexCount,buildMs,avgFrameMs:avgMs,minFrameMs:Math.min(...frameTimes),maxFrameMs:Math.max(...frameTimes)};
   });
-  check('2,025 curved patches (145k+ tris) animate ALL vertices simultaneously in-place on GPU',
-    bench.patches===2025&&bench.triangles>=145800&&bench.avgFrameMs<250,bench);
+  check('2,025 curved Organic patches (145k+ tris) animate ALL vertices simultaneously in 1 GPU compute pass',
+    bench.mode==='organic'&&bench.patches===2025&&bench.triangles>=145800&&bench.avgFrameMs<250,bench);
 
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__gpuErrors}));
   check('Zero JS or WebGPU validation errors',!errors.length&&!gpu.validation&&!gpu.uncaptured.length,{errors,gpu});
