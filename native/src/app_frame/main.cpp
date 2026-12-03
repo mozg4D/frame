@@ -21,9 +21,11 @@
 #include "gpu/streamline_bridge.hpp"
 #include "gpu/win32_window.hpp"
 #include "io/extra_io.hpp"
+#include "io/file_instance.hpp"
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/step_io.hpp"
 #include "render/dxr_pathtracer.hpp"
 #include "render/gpu_spline_patch.hpp"
 #include "render/material_system.hpp"
@@ -280,8 +282,9 @@ void buildComponentOverlay(const SceneStore& scene,
                            u32 paneW,
                            u32 paneH,
                            f32 uiScale,
+                           bool softSel,
+                           f32 softRadius,
                            editor::GizmoDrawList& out) {
-    out.clear();
     if (mode == mesh_edit::EditMode::Object) return;
     if (!ownerId.isValid() || !scene.isAlive(ownerId)) return;
     const u32 slot = scene.toDense(ownerId);
@@ -341,6 +344,25 @@ void buildComponentOverlay(const SceneStore& scene,
             }
         }
     }
+
+    // Soft Selection falloff heatmap dots (warm yellow -> orange -> red by geodesic weight!)
+    if (softSel && softRadius > 1e-5f && !sel.empty(mode) && topo.logicalPositions.size() <= 6000u) {
+        const auto seeds = sel.affectedLogicalVertices(cm, topo, mode);
+        if (!seeds.empty()) {
+            const auto weights = mesh_edit::computeSoftSelectionWeights(topo, seeds, softRadius);
+            for (u32 v = 0; v < weights.size(); ++v) {
+                const f32 w = weights[v];
+                if (w <= 0.02f || w >= 0.995f) continue;
+                Vec2f px{};
+                if (projLocal(topo.logicalPositions[v], px)) {
+                    const u8 r = static_cast<u8>(std::clamp<int>(static_cast<int>(180 + w * 75), 0, 255));
+                    const u8 g = static_cast<u8>(std::clamp<int>(static_cast<int>(64 + w * 186), 0, 255));
+                    const u8 b = static_cast<u8>(std::clamp<int>(static_cast<int>(30 + (1.0f - w) * 40), 0, 255));
+                    out.quads.push_back({px, (2.4f + w * 2.0f) * uiScale, 2.0f, 1.0f, packRgba8(r, g, b, 230), packRgba8(24, 16, 10, 210)});
+                }
+            }
+        }
+    }
 }
 
 void appendSplineAndMotionOverlays(const SceneStore& scene,
@@ -358,7 +380,7 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
         for (u32 slot = 0; slot < n; ++slot) {
             const EntityKind ek = scene.kinds()[slot];
             if (ek != EntityKind::Spline && ek != EntityKind::ParamSpline && ek != EntityKind::SplinePatch) continue;
-            if ((scene.flags()[slot] & kEntityVisible) == 0) continue;
+            if (!scene.isSlotVisibleEffective(slot)) continue;
             const EntityId eid = scene.entityIds()[slot];
             const SplineNodeData* sd = scene.splineData(eid);
             if (!sd || sd->cage.vertices.empty()) continue;
@@ -837,6 +859,7 @@ int main(int argc, char** argv) {
         if (ext == ".glb")      ok = io::loadGlbFile(path, scene, targetMeshes, jobs, res, merge, &err);
         else if (ext == ".obj") ok = io::loadObjFile(path, scene, targetMeshes, jobs, res, merge, 0.001, &err);
         else if (ext == ".stl") ok = io::loadStlFile(path, scene, targetMeshes, jobs, res, merge, 0.001, &err);
+        else if (ext == ".step" || ext == ".stp") ok = io::importStepFile(path, scene, targetMeshes, jobs, res, merge, &err);
         else if (ext == ".ply" || ext == ".vtk" || ext == ".3mf" || ext == ".svg" || ext == ".dxf" || ext == ".gltf") {
             ok = io::loadExtraFormatFile(path, scene, targetMeshes, jobs, res, merge, 0.001, &err);
         } else {
@@ -1217,8 +1240,48 @@ int main(int argc, char** argv) {
     f32                softSelectionRadius  = 0.5f;
     bool               meshLineCutActive    = false;
     std::vector<Vec3f> meshLineCutPtsLocal;
+    bool               splineDrawActive      = false;
+    EntityId           splineDrawEntity      = EntityId::invalid();
+    u32                splineDrawLastVert    = kInvalidU32;
+    bool               splineLineCutActive   = false;
+    bool               splineLineCutHasStart = false;
+    Vec2f              splineLineCutStartPx{};
     bool               lookThroughCamera    = false;
     EntityId           activeCameraEntity   = EntityId::invalid();
+    io::FileInstanceManager fileInstanceMgr;
+    f64                lastFilePollSec      = 0.0;
+
+    auto performConvertToSplinePatch = [&]() {
+        const EntityId sel = scene.selectedEntity();
+        if (!sel.isValid() || !scene.isAlive(sel)) return;
+        const u32 slot = scene.toDense(sel);
+        const u32 mIdx = scene.meshIndices()[slot];
+        if (mIdx >= assets.canonical.size()) { statusBanner = "Select a polygon mesh for To Spline Patch"; return; }
+        SplineCageData cage{};
+        if (!spline_edit::convertMeshToSplinePatch(assets.canonical[mIdx], cage, assets.canonical[mIdx].creaseAngleDeg)) {
+            statusBanner = "Could not convert mesh to Spline Patch";
+            return;
+        }
+        EntityCreateDesc d{};
+        d.name               = scene.names()[slot] + "_Patch";
+        d.kind               = EntityKind::SplinePatch;
+        d.parent             = scene.parentOf(sel);
+        d.local              = scene.localTransforms()[slot];
+        d.pivot              = scene.localPivots()[slot];
+        d.materialId         = scene.materialIds()[slot];
+        d.colorRgba8         = scene.colors()[slot];
+        d.splineData.cage    = std::move(cage);
+        d.splineData.isSurfacePatch = true;
+        d.splinePatchParams.mode    = SplinePatchMode::Cad;
+        d.splinePatchParams.subdiv  = 6;
+        d.localSphere        = spline_edit::computeCageSphere(d.splineData.cage);
+        const EntityId pid = scene.createEntityWithUndo(d, "To Spline Patch");
+        scene.markCadDirty();
+        scene.selectSingle(pid);
+        editorUi.scrollToSelected(scene);
+        statusBanner = "Converted mesh to editable Spline Patch (" +
+                       std::to_string(scene.splineData(pid)->cage.sourceCells.size()) + " cells)";
+    };
 
     auto performMeshCloseHole = [&]() {
         EntityId owner{}; u32 mIdx = kInvalidU32;
@@ -1402,7 +1465,8 @@ int main(int argc, char** argv) {
         statusBanner = "Stock asset not found: " + rel;
     };
 
-    auto loadMaterialTexture = [&]() {
+    auto loadMaterialTexture = [&](u32 mapSlot) {
+        if (mapSlot >= kMapSlotCount) mapSlot = kMapColor;
         std::filesystem::path imgPath;
         if (!gpu::Win32Window::showOpenTextureDialog(mainWin.hwnd(), imgPath)) return;
         std::ifstream f(imgPath, std::ios::binary | std::ios::ate);
@@ -1426,12 +1490,10 @@ int main(int argc, char** argv) {
             matId = scene.addMaterialWithUndo(std::move(cloned));
             editorUi.setActiveMaterialIndex(matId);
         }
-        MaterialRecord before = scene.materials()[matId];
-        MaterialRecord after  = before;
-        after.mapAssets[kMapColor] = assetIdx;
-        scene.updateMaterialWithUndo(matId, before, after);
+        scene.setMaterialMapAssetWithUndo(matId, mapSlot, assetIdx);
         materials.syncFromScene(scene, imgPath.parent_path());
-        statusBanner = "Loaded texture " + imgPath.filename().string();
+        static const char* kSlotNames[8] = {"Color", "Opacity", "Emission", "MetalRough", "Rough", "Metal", "Normal", "AO"};
+        statusBanner = std::string("Loaded ") + kSlotNames[mapSlot] + " map: " + imgPath.filename().string();
     };
 
     auto syncViewportFromCameraEntity = [&](EntityId camId, ViewportCamera& dstCam) -> bool {
@@ -1781,7 +1843,7 @@ int main(int argc, char** argv) {
 
         // 1. Keyboard shortcuts (disabled while typing inside a numeric Attribute field!)
         if (!editorUi.isEditingText() && !benchmarkMode) {
-            if (in.keyReleased == 'P') {
+            if (in.keyReleased == 'P' || in.keyReleased == 'L') {
                 gizmo.onPivotKeyUp(Clock::nowSeconds());
             }
 
@@ -1842,10 +1904,17 @@ int main(int argc, char** argv) {
                 case '8': uiState.shadingMode = render::ShadingMode::Wireframe; break;
                 case '9': uiState.shadingMode = render::ShadingMode::SolidIsoparms; break;
                 case '0': uiState.shadingMode = render::ShadingMode::RenderIsoparms; break;
-                case VK_F2: editorUi.toggleDoc(); break;
+                case VK_F2: editorUi.beginRenameSelectedEntity(scene); break;
+                case VK_F3: editorUi.toggleDoc(); break;
                 case 'R': cycleDlssMode(); break;
                 case 'H': uiState.enableHiZ = !uiState.enableHiZ; break;
-                case 'P': gizmo.onPivotKeyDown(Clock::nowSeconds()); break;
+                case 'P':
+                case 'L': gizmo.onPivotKeyDown(Clock::nowSeconds()); break;
+                case 'I': {
+                    auto r = cmdBus.dispatch("scene.isolate");
+                    statusBanner = r.message;
+                    break;
+                }
                 case 'Q': gizmo.toggleQuantize(); statusBanner = gizmo.quantizeEnabled() ? "Quantize (Q) ON" : "Quantize OFF"; break;
                 case 'S': gizmo.toggleSnap();     statusBanner = gizmo.snapEnabled() ? "Vertex/Grid Snap (S) ON" : "Snap OFF"; break;
                 case 'M': uiState.marqueeMode = !uiState.marqueeMode; break;
@@ -1855,6 +1924,14 @@ int main(int argc, char** argv) {
                 case 'T': editorUi.toggleTimeline(); break;
                 case 'U': editorUi.toggleUvViewer(); break;
                 case 'K': statusBanner = cmdBus.dispatch("anim.setKey").message; break;
+                case VK_RETURN:
+                    if (splineDrawActive) {
+                        splineDrawActive   = false;
+                        splineDrawEntity   = EntityId::invalid();
+                        splineDrawLastVert = kInvalidU32;
+                        statusBanner       = "Finished Spline Draw";
+                    }
+                    break;
                 case VK_SPACE:
                     if (in.shiftDown) {
                         statusBanner = cmdBus.dispatch("anim.togglePlay").message;
@@ -1878,7 +1955,20 @@ int main(int argc, char** argv) {
                 case VK_OEM_PLUS:  userUiScale = std::min(userUiScale + 0.125f, 2.0f); break;
                 case VK_OEM_MINUS: userUiScale = std::max(userUiScale - 0.125f, 0.75f); break;
                 case VK_ESCAPE:
-                    if (gizmo.isSplineDragging()) {
+                    if (splineDrawActive) {
+                        splineDrawActive   = false;
+                        splineDrawEntity   = EntityId::invalid();
+                        splineDrawLastVert = kInvalidU32;
+                        statusBanner       = "Spline Draw OFF";
+                    } else if (splineLineCutActive) {
+                        splineLineCutActive   = false;
+                        splineLineCutHasStart = false;
+                        statusBanner          = "Spline Line Cut OFF";
+                    } else if (meshLineCutActive) {
+                        meshLineCutActive = false;
+                        meshLineCutPtsLocal.clear();
+                        statusBanner      = "Mesh Line Cut OFF";
+                    } else if (gizmo.isSplineDragging()) {
                         gizmo.cancelSplineDrag(scene);
                     } else if (gizmo.isComponentDragging()) {
                         EntityId ow{}; u32 mi = kInvalidU32;
@@ -1896,6 +1986,9 @@ int main(int argc, char** argv) {
                         splineSel.clear();
                     } else if (editMode != mesh_edit::EditMode::Object && compSel.hasAny()) {
                         compSel.clear();
+                    } else if (scene.isIsolated()) {
+                        scene.clearIsolate();
+                        statusBanner = "Isolate Mode OFF";
                     } else {
                         cmdBus.dispatch("scene.clearSelection");
                     }
@@ -1906,14 +1999,23 @@ int main(int argc, char** argv) {
         }
 
         // Update UI state snapshot
-        uiState.smoothedFps    = uiState.smoothedFps * 0.92f + (1.0f / std::max(dtSec, 1e-4f)) * 0.08f;
-        uiState.osDpiScale     = mainWin.dpiScale();
-        uiState.effUiScale     = mainWin.dpiScale() * userUiScale;
-        uiState.hasDetached       = (detachedWin != nullptr);
-        uiState.softSelection     = softSelectionEnabled;
-        uiState.softSelRadius     = softSelectionRadius;
-        uiState.meshLineCutActive = meshLineCutActive;
-        uiState.lookThroughCamera = lookThroughCamera;
+        uiState.smoothedFps         = uiState.smoothedFps * 0.92f + (1.0f / std::max(dtSec, 1e-4f)) * 0.08f;
+        uiState.osDpiScale          = mainWin.dpiScale();
+        uiState.effUiScale          = mainWin.dpiScale() * userUiScale;
+        uiState.hasDetached         = (detachedWin != nullptr);
+        uiState.softSelection       = softSelectionEnabled;
+        uiState.softSelRadius       = softSelectionRadius;
+        uiState.meshLineCutActive   = meshLineCutActive;
+        uiState.splineDrawActive    = splineDrawActive;
+        uiState.splineLineCutActive = splineLineCutActive;
+        uiState.isolated            = scene.isIsolated();
+        uiState.envMode             = materials.environmentMode();
+        uiState.lookThroughCamera   = lookThroughCamera;
+        {
+            u32 selMeshIdx = kInvalidU32;
+            if (resolveSelectedMeshIndex(selMeshIdx)) uiState.selectedCreaseDeg = assets.canonical[selMeshIdx].creaseAngleDeg;
+            else uiState.selectedCreaseDeg = 44.0f;
+        }
         uiState.ptStatus          = pathTracer.status();
         uiState.slCaps         = streamline.caps();
         uiState.statusText     = statusBanner;
@@ -1926,7 +2028,7 @@ int main(int argc, char** argv) {
                                 : (editMode == mesh_edit::EditMode::Polygon) ? static_cast<u32>(compSel.faces.size())
                                 : 0u;
 
-        // 2. Build 3D Gizmo & Component Overlays for active pane, then update Editor Yoga UI
+        // 2. Build 3D Scene Helpers, Spline/Component Overlays & 3D Gizmo for active pane, then update Editor Yoga UI
         {
             const Vec4f apRect = panes[activePaneIdx].rectPx;
             const u32 apW = static_cast<u32>(std::max(1.0f, apRect.z - apRect.x));
@@ -1940,8 +2042,32 @@ int main(int argc, char** argv) {
             componentOverlay.clear();
             gizmoDrawList.clear();
 
+            // 3D Wireframe Helpers for visible Lights (Directional/Point), Cameras (FOV frustum), and Targets!
+            editor::TransformGizmo::buildSceneHelpersDrawList(
+                scene, apCam, apW, apH, uiState.effUiScale,
+                lookThroughCamera ? activeCameraEntity : EntityId::invalid(),
+                componentOverlay);
+
             const EntityId activeSplineId = syncSplineSelOwner();
             appendSplineAndMotionOverlays(scene, activeSplineId, splineSel, apCam, apW, apH, uiState.effUiScale, componentOverlay);
+
+            // Live rubber-band preview for interactive Spline Line Cut or Spline Draw!
+            if (splineLineCutActive && splineLineCutHasStart) {
+                f32 lxCur = 0.0f, lyCur = 0.0f; u32 pwC = 1, phC = 1;
+                localMouseInPane(activePaneIdx, in.mouseX, in.mouseY, lxCur, lyCur, pwC, phC);
+                componentOverlay.lines.push_back({splineLineCutStartPx, {lxCur, lyCur}, 2.0f * uiState.effUiScale, packRgba8(255, 198, 64, 240)});
+                componentOverlay.quads.push_back({splineLineCutStartPx, 4.0f * uiState.effUiScale, 2.0f, 1.0f, packRgba8(255, 210, 82, 255), packRgba8(20, 20, 20, 255)});
+            } else if (splineDrawActive && splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity) && splineDrawLastVert != kInvalidU32) {
+                if (const auto* sd = scene.splineData(splineDrawEntity); sd && splineDrawLastVert < sd->cage.vertices.size()) {
+                    const Vec3d wp = scene.worldTransforms()[scene.toDense(splineDrawEntity)].transformPoint(sd->cage.vertices[splineDrawLastVert].pos);
+                    Vec2f prevPx{};
+                    f32 lxCur = 0.0f, lyCur = 0.0f; u32 pwC = 1, phC = 1;
+                    localMouseInPane(activePaneIdx, in.mouseX, in.mouseY, lxCur, lyCur, pwC, phC);
+                    if (apCam.projectWorldToScreen(wp, apW, apH, prevPx)) {
+                        componentOverlay.lines.push_back({prevPx, {lxCur, lyCur}, 1.8f * uiState.effUiScale, packRgba8(84, 232, 255, 210)});
+                    }
+                }
+            }
 
             if (activeSplineId.isValid() && !splineSel.empty()) {
                 const SplineNodeData* sd = scene.splineData(activeSplineId);
@@ -1958,7 +2084,8 @@ int main(int argc, char** argv) {
                 }
                 offsetDrawList(componentOverlay, apRect.x, apRect.y);
             } else if (hasCompTarget) {
-                buildComponentOverlay(scene, assets, compOwner, compTopo, compSel, editMode, apCam, apW, apH, uiState.effUiScale, componentOverlay);
+                buildComponentOverlay(scene, assets, compOwner, compTopo, compSel, editMode, apCam, apW, apH,
+                                      uiState.effUiScale, softSelectionEnabled, softSelectionRadius, componentOverlay);
                 offsetDrawList(componentOverlay, apRect.x, apRect.y);
 
                 Vec3d compPivot{};
@@ -2036,8 +2163,159 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::CreateCube:        cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("cube")}}); break;
         case ui::EditorHostEvent::CreateSphere:      cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("sphere")}}); break;
         case ui::EditorHostEvent::CreateCylinder:    cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("cylinder")}}); break;
+        case ui::EditorHostEvent::CreateTube:        statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("tube")}}).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateCapsule:     statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("capsule")}}).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateCone:        cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("cone")}}); break;
+        case ui::EditorHostEvent::CreateTorus:       cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("torus")}}); break;
         case ui::EditorHostEvent::CreatePlane:       cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("plane")}}); break;
         case ui::EditorHostEvent::CreateSplinePatch: statusBanner = cmdBus.dispatch("cad.createSplinePatch").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreatePolyhedron:  statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("polyhedron")}}).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreatePulley:      statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("pulley")}}).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateFileInstance: {
+            std::filesystem::path chosen;
+            if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, false)) {
+                auto r = cmdBus.dispatch("scene.createFileInstance", {{"path", chosen.string()}, {"name", chosen.stem().string() + "_Ref"}});
+                statusBanner = r.message;
+                std::vector<u32> changed;
+                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner)) {
+                    while (assets.meshlets.size() < assets.canonical.size()) {
+                        const u32 idx = static_cast<u32>(assets.meshlets.size());
+                        assets.spheres.push_back(assets.canonical[idx].sphere);
+                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                    }
+                    for (u32 mi : changed) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
+                }
+                editorUi.scrollToSelected(scene);
+            }
+            break;
+        }
+        case ui::EditorHostEvent::ToggleIsolate:
+            statusBanner = cmdBus.dispatch("scene.isolate").message;
+            break;
+        case ui::EditorHostEvent::ToggleSplineDraw:
+            splineDrawActive   = !splineDrawActive;
+            splineDrawEntity   = EntityId::invalid();
+            splineDrawLastVert = kInvalidU32;
+            if (splineDrawActive) { splineLineCutActive = false; meshLineCutActive = false; }
+            statusBanner = splineDrawActive ? "Spline Draw: click viewport to place points (Enter/Esc finish)" : "Spline Draw OFF";
+            break;
+        case ui::EditorHostEvent::ToggleSplineLineCut:
+            splineLineCutActive   = !splineLineCutActive;
+            splineLineCutHasStart = false;
+            if (splineLineCutActive) { splineDrawActive = false; meshLineCutActive = false; }
+            statusBanner = splineLineCutActive ? "Spline Line Cut: click 2 points across spline" : "Spline Line Cut OFF";
+            break;
+        case ui::EditorHostEvent::ConvertToSplinePatch:
+            performConvertToSplinePatch();
+            break;
+        case ui::EditorHostEvent::LoadMaterialMap:
+            loadMaterialTexture(editorUi.activeMapSlot());
+            break;
+        case ui::EditorHostEvent::LoadEnvironmentHdri: {
+            std::filesystem::path chosen;
+            if (gpu::Win32Window::showOpenHdriDialog(mainWin.hwnd(), chosen)) {
+                if (materials.loadEnvironmentImage(chosen)) {
+                    const EntityId sel = scene.selectedEntity();
+                    if (sel.isValid() && scene.isAlive(sel)) {
+                        if (const auto* cp = scene.cameraParams(sel)) {
+                            CameraParams next = *cp;
+                            next.environment  = "image";
+                            next.envImagePath = chosen.string();
+                            scene.setCameraParams(sel, next, true);
+                        }
+                    }
+                    pathTracer.resetAccumulation();
+                    statusBanner = "Loaded HDRI: " + chosen.filename().string();
+                } else {
+                    statusBanner = "Failed to load HDRI image";
+                }
+            }
+            break;
+        }
+        case ui::EditorHostEvent::CycleEnvironmentMode: {
+            const u32 nextM = (materials.environmentMode() + 1u) % 3u;
+            materials.setEnvironmentMode(nextM);
+            const EntityId sel = scene.selectedEntity();
+            if (sel.isValid() && scene.isAlive(sel)) {
+                if (const auto* cp = scene.cameraParams(sel)) {
+                    CameraParams next = *cp;
+                    next.environment = (nextM == 1u) ? "off" : ((nextM == 2u) ? "image" : "default");
+                    scene.setCameraParams(sel, next, true);
+                }
+            }
+            pathTracer.resetAccumulation();
+            statusBanner = (nextM == 1u) ? "Environment: OFF" : ((nextM == 2u) ? "Environment: HDRI Image" : "Environment: Studio Default");
+            break;
+        }
+        case ui::EditorHostEvent::LinkExternalInstanceFile: {
+            const EntityId sel = scene.selectedEntity();
+            if (sel.isValid() && scene.isAlive(sel) && scene.kinds()[scene.toDense(sel)] == EntityKind::Instance) {
+                std::filesystem::path chosen;
+                if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, false)) {
+                    InstanceParams np{};
+                    np.externalFile = chosen.string();
+                    scene.setInstanceParams(sel, np, true);
+                    std::vector<u32> changed;
+                    const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+                    if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner)) {
+                        while (assets.meshlets.size() < assets.canonical.size()) {
+                            const u32 idx = static_cast<u32>(assets.meshlets.size());
+                            assets.spheres.push_back(assets.canonical[idx].sphere);
+                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                        }
+                        for (u32 mi : changed) assets.rebuildMesh(mi);
+                        gpuMeshesDirty = true;
+                    }
+                }
+            }
+            break;
+        }
+        case ui::EditorHostEvent::ReloadExternalInstances: {
+            std::vector<u32> changed;
+            const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : changed) assets.rebuildMesh(mi);
+                gpuMeshesDirty = true;
+            } else {
+                statusBanner = "External File Instances up to date";
+            }
+            break;
+        }
+        case ui::EditorHostEvent::ApplyMeshCreaseAngle: {
+            u32 mIdx = kInvalidU32;
+            if (resolveSelectedMeshIndex(mIdx)) {
+                CanonicalMesh before = assets.canonical[mIdx];
+                assets.canonical[mIdx].creaseAngleDeg = editorUi.pendingCreaseDeg();
+                mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
+                commitMeshMutationWithUndo(mIdx, std::move(before), "Crease Angle");
+                statusBanner = "Crease Angle: " + std::to_string(static_cast<int>(assets.canonical[mIdx].creaseAngleDeg)) + " deg";
+            }
+            break;
+        }
+        case ui::EditorHostEvent::ApplySoftSelRadius:
+            softSelectionRadius = editorUi.pendingSoftSelRadius();
+            statusBanner = "Soft Selection Radius updated";
+            break;
+        case ui::EditorHostEvent::UvMeshEdited: {
+            const u32 mi = editorUi.lastUvEditedMeshIndex();
+            if (mi < assets.canonical.size()) {
+                CanonicalMesh before{};
+                if (editorUi.takeUvBeforeSnapshot(before) && !in.leftDown) {
+                    commitMeshMutationWithUndo(mi, std::move(before), "Edit UVs");
+                } else {
+                    assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
+                }
+            }
+            break;
+        }
         case ui::EditorHostEvent::SetModeSolid:      uiState.shadingMode = render::ShadingMode::Solid; break;
         case ui::EditorHostEvent::SetModeWire:       uiState.shadingMode = render::ShadingMode::SolidWire; break;
         case ui::EditorHostEvent::SetModeSolidIsoparms: uiState.shadingMode = render::ShadingMode::SolidIsoparms; break;
@@ -2147,7 +2425,7 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::SplineHardHandles: performSplineHandlesMode(false); break;
         case ui::EditorHostEvent::MorphAddTag:       performMorphAddTag(); break;
         case ui::EditorHostEvent::MorphCapturePose:  performMorphCapturePose(); break;
-        case ui::EditorHostEvent::LoadMaterialTexture: loadMaterialTexture(); break;
+        case ui::EditorHostEvent::LoadMaterialTexture: loadMaterialTexture(kMapColor); break;
         case ui::EditorHostEvent::CameraToggleLookThrough: {
             const EntityId sel = scene.selectedEntity();
             if (lookThroughCamera) {
@@ -2376,12 +2654,17 @@ int main(int argc, char** argv) {
 
                 bool captured = false;
                 if (in.leftJustPressed) {
-                    if (activeSplineId.isValid() && !splineSel.empty() &&
+                    if (splineDrawActive || splineLineCutActive) {
+                        captured = false; // Handled on clean click release below
+                    } else if (activeSplineId.isValid() && !splineSel.empty() &&
                         gizmo.beginSplineDrag(scene, activeSplineId, splineSel, activeCam, pw, ph, uiState.effUiScale, lx, ly)) {
                         captured = true;
                     } else if (hasCompTarget &&
-                        gizmo.beginComponentDrag(scene, compOwner, assets.canonical[compMeshIdx], compTopo, compSel, editMode,
-                                                 activeCam, pw, ph, uiState.effUiScale, lx, ly)) {
+                        gizmo.beginComponentDragEx(scene, compOwner, assets.canonical[compMeshIdx], compTopo, compSel, editMode,
+                                                   activeCam, pw, ph, uiState.effUiScale, lx, ly,
+                                                   softSelectionEnabled, softSelectionRadius, in.ctrlDown, in.shiftDown)) {
+                        assets.rebuildMesh(compMeshIdx);
+                        gpuMeshesDirty = true;
                         captured = true;
                     } else if (!hasCompTarget &&
                                gizmo.beginDrag(scene, activeCam, pw, ph, uiState.effUiScale, lx, ly, in.ctrlDown)) {
@@ -2394,6 +2677,8 @@ int main(int argc, char** argv) {
                 }
 
                 if (!captured) {
+                    const bool navHeld = (in.leftDown && in.dragged) || in.middleDown || in.rightDown;
+                    mainWin.updateEdgePointerLock(navHeld);
                     if (in.leftDown && in.dragged) {
                         if (activeCam.isOrtho()) {
                             activeCam.pan(in.mouseDeltaX, in.mouseDeltaY, static_cast<f32>(ph));
@@ -2408,7 +2693,115 @@ int main(int argc, char** argv) {
                     }
                     if (in.leftClicked && gizmo.hoveredPart() == editor::GizmoPart::None) {
                         bool handledSplineClick = false;
-                        if (activeSplineId.isValid()) {
+                        // A. Interactive Spline Draw from empty canvas (click-by-click, click start point to close loop!)
+                        if (splineDrawActive) {
+                            Vec3d rayO{}, rayD{};
+                            activeCam.screenToWorldRay(lx, ly, pw, ph, rayO, rayD);
+                            Vec3d planeN{0.0, 1.0, 0.0};
+                            Vec3d planePt{0.0, 0.0, 0.0};
+                            if (activeCam.isOrtho()) {
+                                const ViewKind vk = activeCam.viewKind();
+                                planeN = (vk == ViewKind::Top) ? Vec3d{0.0, 1.0, 0.0}
+                                       : (vk == ViewKind::Front ? Vec3d{0.0, 0.0, 1.0} : Vec3d{1.0, 0.0, 0.0});
+                            }
+                            if (splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity) && splineDrawLastVert != kInvalidU32) {
+                                if (const auto* sd = scene.splineData(splineDrawEntity); sd && splineDrawLastVert < sd->cage.vertices.size()) {
+                                    planePt = scene.worldTransforms()[scene.toDense(splineDrawEntity)].transformPoint(sd->cage.vertices[splineDrawLastVert].pos);
+                                }
+                            }
+                            const f64 denom = dot(rayD, planeN);
+                            if (std::abs(denom) > 1e-8) {
+                                const Vec3d hitW = rayO + rayD * (dot(planePt - rayO, planeN) / denom);
+                                if (!splineDrawEntity.isValid() || !scene.isAlive(splineDrawEntity)) {
+                                    EntityCreateDesc d{};
+                                    d.name  = "Spline_" + std::to_string(scene.count() + 1);
+                                    d.kind  = EntityKind::Spline;
+                                    d.local = Mat4d::translation(hitW);
+                                    d.splineData.cage.version = 4;
+                                    d.splineData.cage.vertices.push_back({"v0", {0.0, 0.0, 0.0}});
+                                    d.localSphere = {0.0f, 0.0f, 0.0f, 0.5f};
+                                    splineDrawEntity   = scene.createEntityWithUndo(d, "Draw Spline");
+                                    splineDrawLastVert = 0u;
+                                    scene.selectSingle(splineDrawEntity);
+                                    splineSel.clear();
+                                    splineSel.selectVertex(0u, false, false);
+                                    editorUi.scrollToSelected(scene);
+                                    statusBanner = "Spline Draw: placed start point (click next, Enter/Esc finish)";
+                                } else if (const auto* sd = scene.splineData(splineDrawEntity)) {
+                                    const Mat4d& sw = scene.worldTransforms()[scene.toDense(splineDrawEntity)];
+                                    const Vec3d hitL = Mat4d::inverseAffine(sw).transformPoint(hitW);
+                                    // Close loop if clicking within 12 px of the chain's first vertex!
+                                    bool closeLoop = false;
+                                    if (sd->cage.vertices.size() >= 3) {
+                                        Vec2f startPx{};
+                                        if (activeCam.projectWorldToScreen(sw.transformPoint(sd->cage.vertices[0].pos), pw, ph, startPx)) {
+                                            if (std::hypot(startPx.x - lx, startPx.y - ly) <= 12.0f * uiState.effUiScale) {
+                                                closeLoop = true;
+                                            }
+                                        }
+                                    }
+                                    SplineNodeData next = *sd;
+                                    const u32 nv = spline_edit::appendSplinePoint(next.cage, hitL, splineDrawLastVert, closeLoop, in.shiftDown);
+                                    scene.setSplineData(splineDrawEntity, next, true);
+                                    splineDrawLastVert = nv;
+                                    splineSel.selectVertex(nv, false, false);
+                                    if (closeLoop) {
+                                        splineDrawActive   = false;
+                                        splineDrawEntity   = EntityId::invalid();
+                                        splineDrawLastVert = kInvalidU32;
+                                        statusBanner       = "Closed drawn spline loop";
+                                    } else {
+                                        statusBanner = "Spline Draw: point #" + std::to_string(nv);
+                                    }
+                                }
+                                handledSplineClick = true;
+                            }
+                        }
+
+                        // B. Interactive 2-click Spline Line Cut across active spline!
+                        if (!handledSplineClick && splineLineCutActive && activeSplineId.isValid()) {
+                            if (!splineLineCutHasStart) {
+                                splineLineCutStartPx  = {lx, ly};
+                                splineLineCutHasStart = true;
+                                statusBanner          = "Spline Line Cut: click end point across curve";
+                                handledSplineClick    = true;
+                            } else if (const auto* sd = scene.splineData(activeSplineId)) {
+                                const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
+                                const Mat4d invW = Mat4d::inverseAffine(sw);
+                                const Vec3d refW = sw.transformPoint(spline_edit::computeCageAabb(sd->cage).center().x != 0.0f
+                                                                         ? Vec3d{spline_edit::computeCageAabb(sd->cage).center().x,
+                                                                                 spline_edit::computeCageAabb(sd->cage).center().y,
+                                                                                 spline_edit::computeCageAabb(sd->cage).center().z}
+                                                                         : Vec3d{0.0, 0.0, 0.0});
+                                const Vec3f cf = activeCam.forward();
+                                const Vec3d planeN{cf.x, cf.y, cf.z};
+                                auto unprojOnPlane = [&](Vec2f sp, Vec3d& outLocal) -> bool {
+                                    Vec3d rO{}, rD{};
+                                    activeCam.screenToWorldRay(sp.x, sp.y, pw, ph, rO, rD);
+                                    const f64 den = dot(rD, planeN);
+                                    if (std::abs(den) < 1e-8) return false;
+                                    outLocal = invW.transformPoint(rO + rD * (dot(refW - rO, planeN) / den));
+                                    return true;
+                                };
+                                Vec3d cutA{}, cutB{};
+                                if (unprojOnPlane(splineLineCutStartPx, cutA) && unprojOnPlane({lx, ly}, cutB)) {
+                                    SplineNodeData next = *sd;
+                                    const Vec3d viewDirL = normalize(invW.transformVector(planeN));
+                                    const u32 cuts = spline_edit::splineLineCut(next.cage, cutA, cutB, viewDirL);
+                                    if (cuts > 0) {
+                                        scene.setSplineData(activeSplineId, next, true);
+                                        statusBanner = "Spline Line Cut: split " + std::to_string(cuts) + " segment(s)";
+                                    } else {
+                                        statusBanner = "Spline Line Cut: no intersection";
+                                    }
+                                }
+                                splineLineCutHasStart = false;
+                                splineLineCutActive   = false;
+                                handledSplineClick    = true;
+                            }
+                        }
+
+                        if (!handledSplineClick && activeSplineId.isValid()) {
                             if (const SplineNodeData* sd = scene.splineData(activeSplineId)) {
                                 const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
                                 auto projFn = [&](Vec3d wp, Vec2f& outPx) {
@@ -2539,7 +2932,28 @@ int main(int argc, char** argv) {
             if (std::abs(din.wheelDelta) > 1e-4f) detachedCam.zoom(din.wheelDelta);
         }
 
-        // 4. Advance Timeline playback, step XPBD Spline Physics, evaluate dirty hierarchy, GPU SplinePatch & CAD generators!
+        if (editorUi.isScrubbing()) {
+            mainWin.updateEdgePointerLock(in.leftDown);
+        } else if (!in.leftDown && !in.middleDown && !in.rightDown) {
+            mainWin.releasePointerLock();
+        }
+
+        // 4. Advance Timeline playback, step XPBD Spline Physics, poll External File Instances, evaluate dirty hierarchy, GPU SplinePatch & CAD generators!
+        const f64 nowSecForPoll = Clock::nowSeconds();
+        if (!benchmarkMode && scene.hasActiveGenerators() && (nowSecForPoll - lastFilePollSec) >= 0.5) {
+            lastFilePollSec = nowSecForPoll;
+            std::vector<u32> extChanged;
+            const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : extChanged) assets.rebuildMesh(mi);
+                gpuMeshesDirty = true;
+            }
+        }
         if (!benchmarkMode && scene.animation().timeline().playing) {
             scene.animation().advancePlayback(scene, static_cast<f64>(dtSec));
             if (scene.hasActivePhysics()) {
@@ -2636,6 +3050,7 @@ int main(int argc, char** argv) {
                 ptCfg.showWireframe = (uiState.shadingMode == render::ShadingMode::RenderWire);
                 ptCfg.showIsoparms  = (uiState.shadingMode == render::ShadingMode::RenderIsoparms);
                 ptCfg.enableAtrous  = true;
+                ptCfg.envRevision   = materials.envRevision();
                 pathTracer.render(cmd, frameIdx, mainTargets, renderer, scene, cam, ptCfg, 0u);
             }
         } else {
@@ -2682,6 +3097,7 @@ int main(int argc, char** argv) {
                     ptCfg.showWireframe = (uiState.shadingMode == render::ShadingMode::RenderWire);
                     ptCfg.showIsoparms  = (uiState.shadingMode == render::ShadingMode::RenderIsoparms);
                     ptCfg.enableAtrous  = true;
+                    ptCfg.envRevision   = materials.envRevision();
                     pathTracer.render(cmd, frameIdx, p.targets, renderer, scene, p.cam, ptCfg, 0u);
                 }
 

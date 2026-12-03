@@ -118,6 +118,31 @@
   - **`tests/scenes/forest-100m.hash`** (60 026 процедурных инстансов леса): **0.705 ms GPU (1 418.8 GPU FPS)**.
   - Все автоматические тесты `frame_tests.exe` (**0 failures**, включая 6 реальных сложных веб-фикстур и DX12 аппаратные тесты), `node tests/web-sync-contract.mjs` (`pass: true`) и **0 Win32/DX12 заголовков** во всех WASM-clean библиотеках (`src/core/`, `src/scene/`, `src/geometry/`, `src/io/`, `src/editor/`).
 
+### ✅ Этап 3.8 — Полная интерактивная комплектность ядра Frame (Core Interactive Completeness — 100% WASM-clean ядро + DX12/Win32 UI)
+- **Неразрушающий Isolate Mode, 3D-хелперы и улучшенный Gizmo (`scene_store.*`, `mesh_edit.*`, `transform_gizmo.*`, `main.cpp`):**
+  - **Isolate Mode (`I` / `Iso`):** неразрушающая изоляция выделенных узлов (не меняет `kEntityVisible` и стек Undo; автосброс при удалении изолированных объектов).
+  - **3D-хелперы вьюпорта:** каркасные хелперы `Light` (солнце + лучи/стрелка для Directional, сфера + радиус мягких теней для Point, управляются `LightParams::showHelper`), `Camera` (корпус + FOV-пирамида + маркер верха), `Target` (алмаз + луч прицеливания).
+  - **Полигональный/сплайновый Gizmo:** живой **Soft Selection** (геодезическая теплокарта + `applySoftLogicalVertexDelta`), **Ctrl+Drag** копирование полных треугольников (`duplicateSelectedFaces`), **Shift+Drag** экструзия периметра в 1 Undo с чистым откатом по `Escape`, радиальная квантизация поворота **10° / 5° / 1°** по расстоянию курсора от пивота, привязка `S` (Vertex Snap) также к вершинам видимых сплайнов/патчей, горячие клавиши `P`/`L` (Pivot Edit).
+- **Полный 20-параметрический Material Editor, Derived Normal Maps и Equirectangular HDRI (`material_system.*`, `visbuf_shade.slang`, `dxr_pathtrace.slang`, `dxr_pathtracer.*`, `editor_ui.*`):**
+  - В редакторе материалов доступны все **20 параметров** (`Hue/Sat/Light/Emm/Rough/Metal/Opac/Bump/IOR/SSS` + секция `More`: `SSSRad/AO%/Cut%/HtBmp/AlphaMode/NormalY/OpCh/RgCh/MtCh/AoCh`), все **8 слотов текстур** (`Col/Opa/Emm/MR/Rgh/Mtl/Nrm/AO` с `+Load`/`Clr`), `Duplicate` / `Delete` / inline `Rename` с Undo (защита неизменяемого `Default`).
+  - Автоматическая генерация **Sobel Derived Normal Map** из карты цвета при `bump > 0 || heightBump > 0` и отсутствии отдельной карты нормалей.
+  - Встроенный pure-C++ декодер **Radiance `.hdr` (RGBE + RLE)** + WIC (`R16G16B16A16_FLOAT` мипы) и режимы окружения **`Studio Default` / `Off` / `HDRI Image`** в `visbuf_shade.slang` и `dxr_pathtrace.slang` через `FrameConstants::bindless4.w` (размер `FrameConstants = 608` байт не изменён), с автоматическим сбросом аккумуляции DXR по `envRevision`.
+- **Полный UI/UX редактора, Interactive UV Editor, Spline Draw/Cut и Manual `To Spline Patch` (`editor_ui.*`, `uv_tools.*`, `spline_edit.*`, `main.cpp`):**
+  - Раскрывающаяся палитра **`+Add` (все 27 типов Frame)** + `Plant`/`Car`/`Human`/`FileInst`.
+  - **Objects Browser:** живой поиск/фильтрация, inline **Rename** (`Ren` / `F2`) и **Drag-and-Drop переподчинение** (в узел или в корень с изумрудной подсветкой цели).
+  - Полные инспекторы `Mesh` (`Crease Angle`, `Soft Selection`, кнопка `ToPat` → `convertMeshToSplinePatch`), `Spline` (интерактивное рисование `Draw` с пустого холста с замыканием контура + 2-кликовый `Spline Line Cut` с превью), `Cloner` (полные `Cnt`/`Spc`/`Random PSR`/`Seed`/`Surface Target`), `Light` (`Hlpr` + RGB), `Camera` (`FOV`/`ResX`/`ResY`/`Spp`/`PT|VP`/`RT`/`NavRT`/`Env`/`+HDRI`), `ParamSolid` (DIN-типы, `InD`/`SizeZ`) и `ParamSpline` (редактор `Text`, профили `Pulley`).
+  - **Интерактивный UV Editor (`U`):** панорамирование СКМ/ПКМ, зум колесом (`0.25x..16x`), `Fit`, выбор UV-островов кликом и перетаскивание ЛКМ с Undo, `Pack` / `R90` / `FlpU` / `FlpV` / `S-` / `S+`.
+- **Нативный STEP-импортёр, External File Instance Hot-Reload и Screen-Edge Pointer Lock (`io/step_io.*`, `io/file_instance.*`, `gpu/win32_window.*`, `command_bus.cpp`, `frame_ai_bridge.cpp`):**
+  - Pure-C++ WASM-clean **ISO 10303-21 STEP AP203/AP214/AP242** парсер и B-Rep тесселятор (`LINE`/`CIRCLE`/`ELLIPSE`/`B_SPLINE_CURVE`, `PLANE` с отверстиями, `CYLINDRICAL`/`CONICAL`/`SPHERICAL`/`TOROIDAL`/`B_SPLINE_SURFACE`, `TRIANGULATED_FACE`, логическая сварка и 44° нормали).
+  - **External File Instance** (`FileInstanceManager` с отслеживанием timestamp файла и горячей перезагрузкой раз в 0.5 с для `.hash/.glb/.obj/.stl/.ply/.vtk/.3mf/.step/.svg/.dxf` без конфликта `sourceGuid` в HASH).
+  - **Screen-Edge Pointer Lock** (`WM_INPUT` Raw Input + `ClipCursor` + `ShowCursor`, без синтетического `SetCursorPos`, гарантированный сброс при отпускании/потере фокуса).
+  - Команды `CommandBus`/`frameAI`: `scene.isolate`, `scene.clearIsolate`, `scene.createFileInstance`, `material.duplicate`, `material.delete`, `material.rename`, `light.configure`, `camera.configure`, `cloner.setSurfaceTarget`.
+- **Верификация Этапа 3.8 на RTX 3060 (1440×860):**
+  - `frame_tests.exe`: **0 failures** (включая `testStage38CoreCompleteness`, 6 реальных веб-фикстур, DXR + DLSS-RR Quality и 500k VisBuf за **0.772 ms**).
+  - `node tests/web-sync-contract.mjs`: **`pass: true`** (4/4).
+  - **WASM-clean аудит:** **0** включений Win32/DX12 в `native/src/{core,scene,geometry,io,editor}/`.
+  - Живой 500k бенчмарк `frame_native.exe`: **2.373 ms GPU (421.3 GPU FPS)**, `NativeUI = 0.053 ms`; `spline-surface-zoo.hash`: **0.248 ms GPU**.
+
 ---
 
 ## 🎯 СЛЕДУЮЩИЙ ЭТАП: Этап 4 — Движок Neira

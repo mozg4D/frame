@@ -114,6 +114,7 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
 }
 
 void Win32Window::destroy() {
+    releasePointerLock();
     if (ctx_) ctx_->waitIdle();
     releaseBackBufferRtvs();
     swapChain_.Reset();
@@ -190,6 +191,50 @@ void Win32Window::setTitle(const std::wstring& title) {
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 }
 
+void Win32Window::updateEdgePointerLock(bool gestureHeld) {
+    if (!hwnd_) return;
+    if (!gestureHeld) {
+        releasePointerLock();
+        return;
+    }
+    if (pointerLocked_) return;
+
+    // Frame contract: engage screen-edge pointer lock ONLY when cursor hits a screen/virtual-desktop edge!
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return;
+    const int vx0 = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy0 = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vx1 = vx0 + GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1;
+    const int vy1 = vy0 + GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1;
+    constexpr int kEdgeMarginPx = 2;
+    const bool atEdge = (pt.x <= vx0 + kEdgeMarginPx) || (pt.x >= vx1 - kEdgeMarginPx) ||
+                        (pt.y <= vy0 + kEdgeMarginPx) || (pt.y >= vy1 - kEdgeMarginPx);
+    if (!atEdge) return;
+
+    if (!rawMouseReg_) {
+        RAWINPUTDEVICE rid{};
+        rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+        rid.usUsage     = 0x02; // HID_USAGE_GENERIC_MOUSE
+        rid.dwFlags     = 0;
+        rid.hwndTarget  = hwnd_;
+        if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) rawMouseReg_ = true;
+    }
+    if (!rawMouseReg_) return;
+
+    RECT rc{};
+    GetWindowRect(hwnd_, &rc);
+    ClipCursor(&rc);
+    ShowCursor(FALSE);
+    pointerLocked_ = true;
+}
+
+void Win32Window::releasePointerLock() {
+    if (!pointerLocked_) return;
+    ClipCursor(nullptr);
+    ShowCursor(TRUE);
+    pointerLocked_ = false;
+}
+
 bool Win32Window::showOpenHashDialog(HWND owner, std::filesystem::path& outPath) {
     wchar_t fileBuf[MAX_PATH * 4]{};
     OPENFILENAMEW ofn{};
@@ -228,8 +273,9 @@ bool Win32Window::showOpenSceneDialog(HWND owner, std::filesystem::path& outPath
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner   = owner;
     ofn.lpstrFilter =
-        L"All 3D & Vector Formats (*.hash;*.glb;*.gltf;*.obj;*.stl;*.ply;*.vtk;*.3mf;*.svg;*.dxf)\0*.hash;*.glb;*.gltf;*.obj;*.stl;*.ply;*.vtk;*.3mf;*.svg;*.dxf\0"
+        L"All 3D & CAD Formats (*.hash;*.glb;*.gltf;*.step;*.stp;*.obj;*.stl;*.ply;*.vtk;*.3mf;*.svg;*.dxf)\0*.hash;*.glb;*.gltf;*.step;*.stp;*.obj;*.stl;*.ply;*.vtk;*.3mf;*.svg;*.dxf\0"
         L"Frame Scene (*.hash)\0*.hash\0"
+        L"STEP CAD (*.step;*.stp)\0*.step;*.stp\0"
         L"glTF Binary / JSON (*.glb;*.gltf)\0*.glb;*.gltf\0"
         L"Wavefront OBJ (*.obj)\0*.obj\0"
         L"STL Mesh (*.stl)\0*.stl\0"
@@ -289,6 +335,24 @@ bool Win32Window::showOpenTextureDialog(HWND owner, std::filesystem::path& outPa
     return true;
 }
 
+bool Win32Window::showOpenHdriDialog(HWND owner, std::filesystem::path& outPath) {
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = owner;
+    ofn.lpstrFilter =
+        L"Environment HDRI / Images (*.hdr;*.png;*.jpg;*.jpeg;*.webp)\0*.hdr;*.png;*.jpg;*.jpeg;*.webp\0"
+        L"Radiance HDR (*.hdr)\0*.hdr\0"
+        L"All Files (*.*)\0*.*\0";
+    ofn.lpstrFile   = fileBuf;
+    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
+    ofn.lpstrTitle  = L"Load Environment HDRI Image";
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    outPath = std::filesystem::path(fileBuf);
+    return true;
+}
+
 LRESULT CALLBACK Win32Window::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Win32Window* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -327,11 +391,32 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_INPUT: {
+        if (pointerLocked_) {
+            UINT sz = 0;
+            GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
+            if (sz > 0 && sz <= 256) {
+                alignas(8) u8 buf[256];
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
+                    const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
+                    if (raw->header.dwType == RIM_TYPEMOUSE && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                        input_.mouseDeltaX += static_cast<f32>(raw->data.mouse.lLastX);
+                        input_.mouseDeltaY += static_cast<f32>(raw->data.mouse.lLastY);
+                        if (raw->data.mouse.lLastX != 0 || raw->data.mouse.lLastY != 0) input_.dragged = true;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
     case WM_MOUSEMOVE: {
         const f32 nx = static_cast<f32>(GET_X_LPARAM(lp));
         const f32 ny = static_cast<f32>(GET_Y_LPARAM(lp));
-        input_.mouseDeltaX += (nx - input_.mouseX);
-        input_.mouseDeltaY += (ny - input_.mouseY);
+        if (!pointerLocked_) {
+            input_.mouseDeltaX += (nx - input_.mouseX);
+            input_.mouseDeltaY += (ny - input_.mouseY);
+        }
         input_.mouseX = nx;
         input_.mouseY = ny;
         if (input_.leftDown || input_.rightDown || input_.middleDown) {
@@ -363,6 +448,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONUP:
         ReleaseCapture();
+        releasePointerLock();
         input_.leftJustReleased = true;
         input_.ctrlDown         = (wp & MK_CONTROL) != 0;
         input_.shiftDown        = (wp & MK_SHIFT) != 0;
@@ -380,6 +466,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_RBUTTONUP:
         ReleaseCapture();
+        releasePointerLock();
         if (input_.rightDown && !input_.dragged) input_.rightClicked = true;
         input_.rightDown = false;
         return 0;
@@ -397,6 +484,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MBUTTONUP:
         ReleaseCapture();
+        releasePointerLock();
         input_.middleJustReleased = true;
         if (input_.middleDown && !input_.dragged) input_.middleClicked = true;
         input_.middleDown = false;
@@ -449,6 +537,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_KILLFOCUS:
+        releasePointerLock();
         input_.leftDown = input_.rightDown = input_.middleDown = false;
         input_.altDown = input_.ctrlDown = input_.shiftDown = false;
         break;

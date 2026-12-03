@@ -186,11 +186,27 @@ inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 
         }
     }
 
-    // Hemisphere ambient + specular environment reflection (with Smart Glass Fresnel when transmissive)
-    float hemi = N.y * 0.5f + 0.5f;
-    float3 envDiff = lerp(float3(0.11f, 0.12f, 0.14f), float3(0.34f, 0.38f, 0.44f), hemi) * ao;
-    float specHemi = saturate(R.y * 0.5f + 0.5f);
-    float3 envSpec = lerp(float3(0.08f, 0.09f, 0.11f), float3(0.52f, 0.58f, 0.68f), pow(specHemi, 2.0f)) * (0.35f + 0.65f * ao);
+    // Hemisphere / HDRI Environment diffuse + specular reflection (with Smart Glass Fresnel when transmissive)
+    uint envWord = gFrame.bindless4.w;
+    float3 envDiff = float3(0.0f, 0.0f, 0.0f);
+    float3 envSpec = float3(0.0f, 0.0f, 0.0f);
+    if (envWord == 0xFFFFFFFEu) {
+        // Environment OFF: minimal studio bounce only so scene lights drive shading cleanly
+        envDiff = float3(0.015f, 0.017f, 0.020f) * ao;
+        envSpec = float3(0.012f, 0.014f, 0.018f) * ao;
+    } else if (envWord < 0xFFFFFFFEu) {
+        // Equirectangular HDRI / Image environment map (hardware mip sampling by roughness!)
+        Texture2D<float4> envTex = ResourceDescriptorHeap[envWord];
+        float2 uvD = float2(atan2(N.z, N.x) * (0.5f / FRAME_PI) + 0.5f, acos(clamp(N.y, -1.0f, 1.0f)) * FRAME_INV_PI);
+        float2 uvS = float2(atan2(R.z, R.x) * (0.5f / FRAME_PI) + 0.5f, acos(clamp(R.y, -1.0f, 1.0f)) * FRAME_INV_PI);
+        envDiff = envTex.SampleLevel(gSampLinearWrap, uvD, 5.0f).rgb * 0.65f * ao;
+        envSpec = envTex.SampleLevel(gSampLinearWrap, uvS, mat.rough * 5.5f).rgb * (0.45f + 0.55f * ao);
+    } else {
+        float hemi = N.y * 0.5f + 0.5f;
+        envDiff = lerp(float3(0.11f, 0.12f, 0.14f), float3(0.34f, 0.38f, 0.44f), hemi) * ao;
+        float specHemi = saturate(R.y * 0.5f + 0.5f);
+        envSpec = lerp(float3(0.08f, 0.09f, 0.11f), float3(0.52f, 0.58f, 0.68f), pow(specHemi, 2.0f)) * (0.35f + 0.65f * ao);
+    }
     float3 Fenv = F0 + (max(float3(1.0f - mat.rough, 1.0f - mat.rough, 1.0f - mat.rough), F0) - F0) * pow(1.0f - NdotV, 5.0f);
     if (mat.transmission > 0.01f) {
         float fg = evalSmartGlassFresnel(NdotV, mat.ior, true, mat.isClosed);

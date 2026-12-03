@@ -23,10 +23,12 @@
 #include "gpu/dx12_context.hpp"
 #include "gpu/streamline_bridge.hpp"
 #include "io/extra_io.hpp"
+#include "io/file_instance.hpp"
 #include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/step_io.hpp"
 #include "render/dxr_accel.hpp"
 #include "render/dxr_pathtracer.hpp"
 #include "render/gpu_spline_patch.hpp"
@@ -2801,6 +2803,269 @@ static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, cons
     ctx.shutdown();
 }
 
+static void testStage38CoreCompleteness(JobSystem& jobs) {
+    std::printf("[Test] Stage 3.8 Core Completeness (Isolate, Gizmo/SoftSel/Helpers, Materials/HDRI, UV Islands, To-Patch, STEP, FileInstance) ...\n");
+
+    // 1. Isolate Mode (non-destructive: zero kEntityVisible mutation, zero Undo entries!)
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+
+        EntityCreateDesc da{}; da.name = "BoxA"; da.kind = EntityKind::Mesh; da.meshIndex = 0;
+        EntityCreateDesc db{}; db.name = "BoxB"; db.kind = EntityKind::Mesh; db.meshIndex = 0;
+        const EntityId idA = sc.createEntity(da);
+        const EntityId idB = sc.createEntity(db);
+        sc.evaluateHierarchy(jobs);
+
+        const u32 undoBefore = sc.undoDepth();
+        sc.selectSingle(idA);
+        CHECK(bus.dispatch("scene.isolate").ok && sc.isIsolated(), "scene.isolate entered Isolate Mode");
+        CHECK(sc.undoDepth() == undoBefore, "Isolate Mode created zero Undo entries");
+        CHECK((sc.flags()[sc.toDense(idB)] & kEntityVisible) != 0, "Isolate Mode preserved authored kEntityVisible on BoxB");
+        CHECK(sc.isSlotVisibleEffective(sc.toDense(idA)) && !sc.isSlotVisibleEffective(sc.toDense(idB)),
+              "Effective visibility hides BoxB while keeping BoxA visible");
+
+        std::vector<GpuInstanceData> insts; std::vector<u32> dirty;
+        sc.syncGpuInstances({0, 0, 0}, jobs, insts, dirty);
+        CHECK((insts[sc.toDense(idA)].flagsAndMaterial & kEntityVisible) != 0 &&
+              (insts[sc.toDense(idB)].flagsAndMaterial & kEntityVisible) == 0,
+              "GPU instance flags reflect Isolate Mode accurately");
+
+        const std::string snapJson = editor::executeFrameAiJson("{\"op\":\"sceneSnapshot\"}", bus, sc);
+        CHECK(snapJson.find("\"isolated\":true") != std::string::npos, "frameAI sceneSnapshot reports isolated=true");
+
+        CHECK(bus.dispatch("scene.clearIsolate").ok && !sc.isIsolated(), "scene.clearIsolate restored full visibility");
+        CHECK(sc.isSlotVisibleEffective(sc.toDense(idB)), "BoxB visible again after clearing Isolate");
+    }
+
+    // 2. Material Management (Duplicate, Rename, Delete + Atomic Undo) + Derived Normal Map + Radiance HDR
+    {
+        SceneStore sc;
+        MaterialRecord def{}; def.name = "Default"; sc.addMaterial(def);
+        MaterialRecord m1{}; m1.name = "Steel"; m1.metal = 90.0; const u32 idx1 = sc.addMaterial(m1);
+        const u32 idx2 = sc.duplicateMaterialWithUndo(idx1);
+        CHECK(idx2 == 2 && sc.materials().size() == 3, "duplicateMaterialWithUndo added copy");
+        CHECK(!sc.renameMaterialWithUndo(0, "Hacked"), "Immutable Default material rejects rename");
+        CHECK(!sc.deleteMaterialWithUndo(0), "Immutable Default material rejects delete");
+        CHECK(sc.renameMaterialWithUndo(idx2, "Chrome") && sc.materials()[idx2].name == "Chrome", "Renamed material with Undo");
+
+        EntityCreateDesc d{}; d.name = "Part"; d.materialId = idx2;
+        const EntityId eid = sc.createEntity(d);
+        CHECK(sc.deleteMaterialWithUndo(idx1) && sc.materials().size() == 2, "Deleted middle material");
+        CHECK(sc.materialIds()[sc.toDense(eid)] == 1u, "Entity material index shifted cleanly after delete");
+        CHECK(sc.undo() && sc.materials().size() == 3 && sc.materialIds()[sc.toDense(eid)] == 2u,
+              "Undo of material delete atomically restored material list & entity assignments");
+
+        // Derived Sobel normal map from high-contrast step pattern
+        render::DecodedImageRgba8 img{};
+        img.width = 8; img.height = 8;
+        img.pixels.resize(8 * 8 * 4, 255);
+        for (u32 y = 0; y < 8; ++y) {
+            for (u32 x = 0; x < 8; ++x) {
+                const u8 v = (x < 4) ? 20u : 240u;
+                const size_t o = (y * 8 + x) * 4;
+                img.pixels[o + 0] = img.pixels[o + 1] = img.pixels[o + 2] = v;
+            }
+        }
+        render::DecodedImageRgba8 nrm{};
+        CHECK(render::MaterialSystem::generateDerivedNormalMapRgba8(img, nrm, 2.5f) && nrm.width == 8,
+              "Derived normal map generated cleanly");
+        // Pixel at x=3..4 border should have tilted X normal (!= 128) and positive Z (> 128)
+        const size_t edgePx = (4 * 8 + 4) * 4;
+        CHECK(std::abs(int(nrm.pixels[edgePx + 0]) - 128) > 15 && nrm.pixels[edgePx + 2] > 128,
+              "Derived Sobel normal map captures luminance slope accurately");
+
+        // Radiance .hdr RGBE decoder (uncompressed 2x1 HDR with value > 2.0!)
+        std::string hdr = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n";
+        std::vector<u8> hdrBytes(hdr.begin(), hdr.end());
+        // RGBE pixel: R=200, G=100, B=50, E=131 -> scale = 2^(131-136) = 2^-5 -> R ~= 6.26 > 1.0!
+        hdrBytes.insert(hdrBytes.end(), {200, 100, 50, 131, 128, 128, 128, 128});
+        u32 hw = 0, hh = 0; std::vector<f32> hFloats;
+        CHECK(render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats) && hw == 2 && hh == 1 && hFloats[0] > 5.0f,
+              "Radiance .hdr RGBE decoder recovers linear HDR values > 1.0");
+    }
+
+    // 3. Gizmo Radial 10/5/1° Quantization, 3D Scene Helpers, Soft Selection Drag & Ctrl+Drag Face Copy
+    {
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(40.0f, 1.0f) == 10.0, "Radial quantize close = 10 deg");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(130.0f, 1.0f) == 5.0, "Radial quantize mid = 5 deg");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(240.0f, 1.0f) == 1.0, "Radial quantize far = 1 deg");
+
+        SceneStore sc;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+        EntityCreateDesc lgt{}; lgt.name = "Sun"; lgt.kind = EntityKind::Light; lgt.local = Mat4d::translation({0, 2, 0});
+        EntityCreateDesc camE{}; camE.name = "Cam"; camE.kind = EntityKind::Camera; camE.local = Mat4d::translation({3, 2, 4});
+        EntityCreateDesc tgt{}; tgt.name = "Aim"; tgt.kind = EntityKind::Target; tgt.local = Mat4d::translation({-2, 0, 0});
+        const EntityId lid = sc.createEntity(lgt);
+        const EntityId cid = sc.createEntity(camE);
+        sc.createEntity(tgt);
+        sc.evaluateHierarchy(jobs);
+
+        CHECK(bus.dispatch("light.configure", {{"entity", lid}, {"r", 1.0}, {"g", 0.5}, {"b", 0.25}, {"showHelper", true}}).ok,
+              "light.configure command validates & mutates Light RGB");
+        CHECK(bus.dispatch("camera.configure", {{"entity", cid}, {"resX", 2560u}, {"resY", 1440u}, {"samples", 128u}, {"environment", std::string("off")}}).ok,
+              "camera.configure command updates Res/Samples/Environment");
+
+        ViewportCamera vpCam;
+        vpCam.setTargetAndAngles({0.0, 1.0, 0.0}, 0.5, 0.35, 10.0);
+        vpCam.updateMatrices(16.0f / 9.0f, {0, 0, 0});
+        editor::GizmoDrawList helpers{};
+        editor::TransformGizmo::buildSceneHelpersDrawList(sc, vpCam, 1280, 720, 1.0f, EntityId::invalid(), helpers);
+        CHECK(helpers.lines.size() >= 30 && !helpers.quads.empty(),
+              "buildSceneHelpersDrawList renders Light, Camera frustum, and Target 3D wireframe helpers");
+
+        // Light helper toggle hides Light helper cleanly
+        LightParams lpOff = *sc.lightParams(lid); lpOff.showHelper = false;
+        sc.setLightParams(lid, lpOff, false);
+        editor::GizmoDrawList helpersNoLight{};
+        editor::TransformGizmo::buildSceneHelpersDrawList(sc, vpCam, 1280, 720, 1.0f, EntityId::invalid(), helpersNoLight);
+        CHECK(helpersNoLight.lines.size() < helpers.lines.size(), "LightParams::showHelper=false hides Light 3D helper");
+
+        // Polygon Ctrl+Drag face duplicate
+        CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        const u32 origTris = static_cast<u32>(cube.indices.size() / 3);
+        mesh_edit::ComponentSelection sel{};
+        sel.faces = {0u, 1u};
+        const u32 dupCnt = mesh_edit::duplicateSelectedFaces(cube, sel);
+        CHECK(dupCnt == 2 && cube.indices.size() / 3 == origTris + 2 && sel.faces.size() == 2 && sel.faces[0] == origTris,
+              "duplicateSelectedFaces copies complete selected faces and selects new faces");
+    }
+
+    // 4. Interactive UV Island Pick/Transform/Pack & Manual "To Spline Patch"
+    {
+        CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        CHECK(uv_tools::unwrapUvSmart(cube), "Smart UV unwrap on cube");
+        const auto islands = uv_tools::computeUvIslands(cube);
+        CHECK(islands.size() >= 6, "computeUvIslands finds 6 cube UV islands");
+        const u32 picked = uv_tools::pickUvIsland(cube, islands, islands[0].centroid);
+        CHECK(picked == 0u, "pickUvIsland hits island #0 at its centroid");
+        uv_tools::UvTransformParams tp{}; tp.offset = {0.15f, -0.05f}; tp.rotationDeg = 90.0f;
+        CHECK(uv_tools::transformUvSelection(cube, islands[0].vertices, tp), "transformUvSelection transforms single island");
+        CHECK(uv_tools::packUvIslands(cube), "packUvIslands re-packs islands cleanly into [0,1]^2");
+        const auto diag = uv_tools::computeUvDiagnostics(cube);
+        CHECK(diag.uvMin.x >= -1e-4f && diag.uvMax.x <= 1.0001f && diag.uvMin.y >= -1e-4f && diag.uvMax.y <= 1.0001f,
+              "Re-packed UV islands stay strictly inside [0,1]^2");
+
+        // Manual "To Spline Patch": cube mesh -> 6-quad SplineCageData -> evaluateSplinePatch preserves exact volume!
+        CanonicalMesh cleanCube = primitives::makeCube(2.0f, 2.0f, 2.0f);
+        SplineCageData patchCage{};
+        CHECK(spline_edit::convertMeshToSplinePatch(cleanCube, patchCage, 44.0f), "convertMeshToSplinePatch succeeded on cube");
+        CHECK(patchCage.sourceCells.size() == 6 && patchCage.segments.size() == 12,
+              "Cube recognized as 6 quad cells and 12 crease boundary edges");
+        u32 hardEdges = 0;
+        for (const auto& s : patchCage.segments) if (s.boundary) ++hardEdges;
+        CHECK(hardEdges == 12, "All 12 90-deg cube edges marked boundary=true");
+        CanonicalMesh evalMesh{};
+        CHECK(evaluateSplinePatch(patchCage, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 4}, evalMesh),
+              "Evaluated SplinePatch from converted mesh");
+        const f64 evalVol = std::abs(cad::computeSignedMeshVolume(evalMesh));
+        CHECK(std::abs(evalVol - 8.0) < 0.05, "Converted SplinePatch preserves exact 2x2x2=8.0 cube volume");
+    }
+
+    // 5. Native ISO 10303-21 STEP Importer (PLANE with inner hole + CYLINDRICAL_SURFACE + SI_UNIT mm -> meters!)
+    {
+        const std::string stepSrc =
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Frame Test'),'2;1');\nENDSEC;\nDATA;\n"
+            "#1 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.));\n"
+            "#10 = CARTESIAN_POINT('O',(0.,0.,0.));\n"
+            "#11 = DIRECTION('Z',(0.,0.,1.));\n"
+            "#12 = DIRECTION('X',(1.,0.,0.));\n"
+            "#13 = AXIS2_PLACEMENT_3D('P0',#10,#11,#12);\n"
+            "#14 = PLANE('TopPlane',#13);\n"
+            "#20 = CARTESIAN_POINT('V0',(0.,0.,0.)); #21 = VERTEX_POINT('VP0',#20);\n"
+            "#22 = CARTESIAN_POINT('V1',(1000.,0.,0.)); #23 = VERTEX_POINT('VP1',#22);\n"
+            "#24 = CARTESIAN_POINT('V2',(1000.,1000.,0.)); #25 = VERTEX_POINT('VP2',#24);\n"
+            "#26 = CARTESIAN_POINT('V3',(0.,1000.,0.)); #27 = VERTEX_POINT('VP3',#26);\n"
+            "#30 = LINE('L0',#20,#12);\n"
+            "#31 = EDGE_CURVE('E0',#21,#23,#30,.T.); #32 = ORIENTED_EDGE('',*,*,#31,.T.);\n"
+            "#33 = EDGE_CURVE('E1',#23,#25,#30,.T.); #34 = ORIENTED_EDGE('',*,*,#33,.T.);\n"
+            "#35 = EDGE_CURVE('E2',#25,#27,#30,.T.); #36 = ORIENTED_EDGE('',*,*,#35,.T.);\n"
+            "#37 = EDGE_CURVE('E3',#27,#21,#30,.T.); #38 = ORIENTED_EDGE('',*,*,#37,.T.);\n"
+            "#40 = EDGE_LOOP('OuterLoop',(#32,#34,#36,#38));\n"
+            "#41 = FACE_OUTER_BOUND('FB0',#40,.T.);\n"
+            // Inner square hole (250..750 mm)
+            "#50 = CARTESIAN_POINT('H0',(250.,250.,0.)); #51 = VERTEX_POINT('HP0',#50);\n"
+            "#52 = CARTESIAN_POINT('H1',(750.,250.,0.)); #53 = VERTEX_POINT('HP1',#52);\n"
+            "#54 = CARTESIAN_POINT('H2',(750.,750.,0.)); #55 = VERTEX_POINT('HP2',#54);\n"
+            "#56 = CARTESIAN_POINT('H3',(250.,750.,0.)); #57 = VERTEX_POINT('HP3',#56);\n"
+            "#61 = EDGE_CURVE('HE0',#51,#53,#30,.T.); #62 = ORIENTED_EDGE('',*,*,#61,.T.);\n"
+            "#63 = EDGE_CURVE('HE1',#53,#55,#30,.T.); #64 = ORIENTED_EDGE('',*,*,#63,.T.);\n"
+            "#65 = EDGE_CURVE('HE2',#55,#57,#30,.T.); #66 = ORIENTED_EDGE('',*,*,#65,.T.);\n"
+            "#67 = EDGE_CURVE('HE3',#57,#51,#30,.T.); #68 = ORIENTED_EDGE('',*,*,#67,.T.);\n"
+            "#70 = EDGE_LOOP('HoleLoop',(#62,#64,#66,#68));\n"
+            "#71 = FACE_BOUND('FBH',#70,.T.);\n"
+            "#80 = ADVANCED_FACE('PlateWithHole',(#41,#71),#14,.T.);\n"
+            // Cylindrical face r=500 mm, h=1000 mm
+            "#90 = CYLINDRICAL_SURFACE('Cyl',#13,500.);\n"
+            "#91 = CARTESIAN_POINT('C0',(500.,0.,0.)); #92 = VERTEX_POINT('CV0',#91);\n"
+            "#93 = CARTESIAN_POINT('C1',(500.,0.,1000.)); #94 = VERTEX_POINT('CV1',#93);\n"
+            "#95 = CIRCLE('Cir0',#13,500.);\n"
+            "#96 = AXIS2_PLACEMENT_3D('P1',#93,#11,#12);\n"
+            "#97 = CIRCLE('Cir1',#96,500.);\n"
+            "#98 = EDGE_CURVE('CE0',#92,#92,#95,.T.); #99 = ORIENTED_EDGE('',*,*,#98,.T.);\n"
+            "#100 = EDGE_CURVE('CE1',#94,#94,#97,.T.); #101 = ORIENTED_EDGE('',*,*,#100,.T.);\n"
+            "#102 = EDGE_LOOP('CL0',(#99)); #103 = FACE_OUTER_BOUND('CFB0',#102,.T.);\n"
+            "#104 = EDGE_LOOP('CL1',(#101)); #105 = FACE_BOUND('CFB1',#104,.T.);\n"
+            "#106 = ADVANCED_FACE('CylFace',(#103,#105),#90,.T.);\n"
+            "#110 = CLOSED_SHELL('BodyShell',(#80,#106));\n"
+            "#111 = MANIFOLD_SOLID_BREP('BracketPart',#110);\n"
+            "ENDSEC;\nEND-ISO-10303-21;\n";
+
+        SceneStore stSc;
+        std::vector<CanonicalMesh> stMeshes;
+        io::MeshImportResult stRes{};
+        std::string stErr;
+        CHECK(io::importStepBytes(std::span<const u8>(reinterpret_cast<const u8*>(stepSrc.data()), stepSrc.size()),
+                                  "bracket", stSc, stMeshes, jobs, stRes, false, &stErr),
+              "STEP B-Rep import succeeded (PLANE with hole + CYLINDRICAL_SURFACE)");
+        CHECK(stSc.count() == 1 && stSc.names()[0] == "BracketPart" && !stMeshes.empty(),
+              "STEP preserved MANIFOLD_SOLID_BREP part name 'BracketPart'");
+        CHECK(stMeshes[0].indices.size() / 3 >= 60, "STEP tessellated planar hole + cylindrical surface cleanly");
+        CHECK(std::abs(stMeshes[0].bounds.max.x - 1.0f) < 0.05f && std::abs(stMeshes[0].bounds.max.z - 1.0f) < 0.05f,
+              "STEP SI_UNIT(.MILLI.,.METRE.) scaled 1000mm -> 1.0m accurately");
+    }
+
+    // 6. External File Instance Resolution & Live Hot-Reload
+    {
+        const std::filesystem::path tmpObj = std::filesystem::temp_directory_path() / "frame_stage38_ext_inst_test.obj";
+        {
+            std::ofstream f(tmpObj, std::ios::trunc);
+            f << "v 0 0 0\nv 1000 0 0\nv 1000 1000 0\nf 1 2 3\n";
+        }
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+        const auto cr = bus.dispatch("scene.createFileInstance", {{"path", tmpObj.string()}, {"name", std::string("ExtTri")}});
+        CHECK(cr.ok && cr.affectedEntity.isValid(), "scene.createFileInstance created External File Instance");
+        CHECK(!sc.instanceParams(cr.affectedEntity)->sourceGuid.isValid(), "External File Instance keeps sourceGuid mutually exclusive/empty");
+
+        io::FileInstanceManager fim;
+        std::vector<u32> changed;
+        CHECK(fim.syncExternalInstances(sc, meshes, jobs, {}, false, changed) && !changed.empty(),
+              "FileInstanceManager loaded external .obj into Instance mesh");
+        std::vector<EvaluatedOccurrence> occs;
+        sc.collectEvaluatedOccurrences(occs, false);
+        CHECK(occs.size() == 1 && occs[0].meshIndex < meshes.size() && meshes[occs[0].meshIndex].bounds.max.x <= 1.05f,
+              "External File Instance emits evaluated occurrence cleanly");
+
+        // Modify external file on disk (double size) and force hot-reload!
+        {
+            std::ofstream f(tmpObj, std::ios::trunc);
+            f << "v 0 0 0\nv 2000 0 0\nv 2000 2000 0\nf 1 2 3\n";
+        }
+        CHECK(fim.syncExternalInstances(sc, meshes, jobs, {}, true, changed) && !changed.empty(),
+              "FileInstanceManager hot-reloaded modified external file");
+        CHECK(meshes[occs[0].meshIndex].bounds.max.x > 1.9f, "Hot-reloaded External File Instance updated geometry bounds (1m -> 2m)");
+        std::error_code ec;
+        std::filesystem::remove(tmpObj, ec);
+    }
+
+    std::printf("  Stage 3.8 Core Completeness verified (Isolate, Materials/HDRI, Helpers/Gizmo, UV Islands, To-Patch, STEP, FileInstance)\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -2838,6 +3103,7 @@ int main(int argc, char** argv) {
     testFullCoreGeneratorsTagsDocAndFrameAi(jobs);
     testFullCoreModelingToolsAndExtraIo(jobs);
     testRealWebCoreHashFixtures(jobs, repoRoot);
+    testStage38CoreCompleteness(jobs);
     testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir);
     testCadStage36Dx12HardwareRender(jobs, shaderDir);
     testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);

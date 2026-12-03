@@ -3,6 +3,7 @@
 #include "geometry/spline_edit.hpp"
 #include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
+#include "io/step_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1028,6 +1029,9 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
 
     if (ext == ".gltf") {
         return importGltfJsonFile(path, scene, meshes, jobs, outResult, merge, outError);
+    }
+    if (ext == ".step" || ext == ".stp") {
+        return importStepFile(path, scene, meshes, jobs, outResult, merge, outError);
     }
     std::vector<u8> bytes;
     if (!readFileBytes(path, bytes, outError)) return false;

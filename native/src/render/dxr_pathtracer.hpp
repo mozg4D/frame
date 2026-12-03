@@ -30,6 +30,7 @@ struct PathTracerSettings {
     bool               showWireframe    = false;
     bool               showIsoparms     = false;
     bool               enableAtrous     = true;
+    u64                envRevision      = 0;
 };
 
 struct PathTracerStatus {
@@ -123,6 +124,7 @@ private:
     u64                lastVisRev_        = 0;
     u64                lastMatRev_        = 0;
     u64                lastLightRev_      = 0;
+    u64                lastEnvRev_        = 0;
     u64                lastMeshRev_       = 0;
     u32                lastInstanceCount_ = 0;
     u32                lastRenderW_      = 0;

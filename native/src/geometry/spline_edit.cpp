@@ -1,4 +1,5 @@
 #include "geometry/spline_edit.hpp"
+#include "geometry/mesh_edit.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1481,6 +1482,201 @@ bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx) {
         if (s.b == vertIdx) { s.hb = {0, 0, 0}; any = true; }
     }
     return any;
+}
+
+bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
+                              SplineCageData& outCage,
+                              f32 creaseAngleDeg) {
+    outCage = SplineCageData{};
+    outCage.version = 4;
+    const u32 tc = static_cast<u32>(mesh.indices.size() / 3);
+    if (tc == 0 || mesh.positions.empty()) return false;
+
+    const auto topo = mesh_edit::LogicalMeshTopology::build(mesh);
+    const u32 nv = topo.logicalVertexCount();
+    if (nv < 3) return false;
+
+    // Per-triangle face normals & logical corner triples
+    std::vector<Vec3d> triNormals(tc, {0.0, 1.0, 0.0});
+    std::vector<std::array<u32, 3>> triVerts(tc);
+    for (u32 t = 0; t < tc; ++t) {
+        const u32 a = topo.vertToLogical[mesh.indices[t * 3 + 0]];
+        const u32 b = topo.vertToLogical[mesh.indices[t * 3 + 1]];
+        const u32 c = topo.vertToLogical[mesh.indices[t * 3 + 2]];
+        triVerts[t] = {a, b, c};
+        const Vec3f pa = topo.logicalPositions[a];
+        const Vec3f pb = topo.logicalPositions[b];
+        const Vec3f pc = topo.logicalPositions[c];
+        const Vec3d e1{pb.x - pa.x, pb.y - pa.y, pb.z - pa.z};
+        const Vec3d e2{pc.x - pa.x, pc.y - pa.y, pc.z - pa.z};
+        const Vec3d n = cross(e1, e2);
+        const f64 nl = length(n);
+        triNormals[t] = nl > 1e-12 ? (n * (1.0 / nl)) : Vec3d{0.0, 1.0, 0.0};
+    }
+
+    // 1. Pair coplanar/smooth adjacent triangles into convex quads (longest/coplanar diagonal first)
+    struct PairCand {
+        u32 t0;
+        u32 t1;
+        f64 score;
+        std::array<u32, 4> quad;
+    };
+    std::vector<PairCand> cands;
+    cands.reserve(topo.uniqueEdges.size());
+    const f64 quadCosMin = std::cos(18.0 * (kPiD / 180.0));
+
+    for (size_t ei = 0; ei < topo.uniqueEdges.size(); ++ei) {
+        const auto& inc = topo.edgeIncidentTris[ei];
+        if (inc.size() != 2) continue;
+        const u32 t0 = inc[0];
+        const u32 t1 = inc[1];
+        const f64 dp = dot(triNormals[t0], triNormals[t1]);
+        if (dp < quadCosMin) continue;
+
+        const mesh_edit::EdgeKey ek = topo.uniqueEdges[ei];
+        // Find ordered loop of t0 such that shared edge is (u -> v) in t0, then opposite vertex in t1 is w1
+        const auto& v0 = triVerts[t0];
+        const auto& v1 = triVerts[t1];
+        int ePos0 = -1;
+        for (int k = 0; k < 3; ++k) {
+            if (mesh_edit::EdgeKey::make(v0[k], v0[(k + 1) % 3]) == ek) { ePos0 = k; break; }
+        }
+        if (ePos0 < 0) continue;
+        const u32 q0 = v0[ePos0];
+        const u32 q2 = v0[(ePos0 + 1) % 3];
+        const u32 q3 = v0[(ePos0 + 2) % 3];
+        u32 q1 = kInvalidU32;
+        for (int k = 0; k < 3; ++k) {
+            if (v1[k] != q0 && v1[k] != q2) { q1 = v1[k]; break; }
+        }
+        if (q1 == kInvalidU32 || q1 == q3) continue;
+
+        // Convexity check in face plane
+        const Vec3d p0{topo.logicalPositions[q0].x, topo.logicalPositions[q0].y, topo.logicalPositions[q0].z};
+        const Vec3d p1{topo.logicalPositions[q1].x, topo.logicalPositions[q1].y, topo.logicalPositions[q1].z};
+        const Vec3d p2{topo.logicalPositions[q2].x, topo.logicalPositions[q2].y, topo.logicalPositions[q2].z};
+        const Vec3d p3{topo.logicalPositions[q3].x, topo.logicalPositions[q3].y, topo.logicalPositions[q3].z};
+        const Vec3d fn = normalize(triNormals[t0] + triNormals[t1]);
+        const f64 c0 = dot(cross(p1 - p0, p2 - p1), fn);
+        const f64 c1 = dot(cross(p2 - p1, p3 - p2), fn);
+        const f64 c2 = dot(cross(p3 - p2, p0 - p3), fn);
+        const f64 c3 = dot(cross(p0 - p3, p1 - p0), fn);
+        if (!((c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0) || (c0 < 0 && c1 < 0 && c2 < 0 && c3 < 0))) continue;
+
+        // Prefer merging along the diagonal that produces the most rectangular quad
+        const f64 diagLen = length(p2 - p0);
+        const f64 score = dp * 10.0 + diagLen;
+        std::array<u32, 4> q = (c0 > 0) ? std::array<u32, 4>{q0, q1, q2, q3}
+                                        : std::array<u32, 4>{q0, q3, q2, q1};
+        cands.push_back({t0, t1, score, q});
+    }
+
+    std::sort(cands.begin(), cands.end(), [](const PairCand& a, const PairCand& b) { return a.score > b.score; });
+
+    std::vector<u8> triUsed(tc, 0);
+    std::vector<std::vector<u32>> polyFaces;
+    std::vector<Vec3d> polyNormals;
+    polyFaces.reserve(tc);
+    polyNormals.reserve(tc);
+
+    for (const auto& c : cands) {
+        if (triUsed[c.t0] || triUsed[c.t1]) continue;
+        triUsed[c.t0] = 1;
+        triUsed[c.t1] = 1;
+        polyFaces.push_back({c.quad[0], c.quad[1], c.quad[2], c.quad[3]});
+        polyNormals.push_back(normalize(triNormals[c.t0] + triNormals[c.t1]));
+    }
+    for (u32 t = 0; t < tc; ++t) {
+        if (triUsed[t]) continue;
+        polyFaces.push_back({triVerts[t][0], triVerts[t][1], triVerts[t][2]});
+        polyNormals.push_back(triNormals[t]);
+    }
+
+    // 2. Emit logical vertices & unique polygon cage edges + cells
+    outCage.vertices.reserve(nv);
+    for (u32 v = 0; v < nv; ++v) {
+        const Vec3f p = topo.logicalPositions[v];
+        outCage.vertices.push_back({"v" + std::to_string(outCage.nextId++), {p.x, p.y, p.z}});
+    }
+
+    std::unordered_map<mesh_edit::EdgeKey, u32, mesh_edit::EdgeKeyHash> edgeToSeg;
+    std::vector<std::vector<u32>> segIncidentFaces;
+
+    auto getOrAddSeg = [&](u32 a, u32 b, bool& outRev) -> u32 {
+        const mesh_edit::EdgeKey ek = mesh_edit::EdgeKey::make(a, b);
+        auto it = edgeToSeg.find(ek);
+        if (it != edgeToSeg.end()) {
+            const auto& s = outCage.segments[it->second];
+            outRev = (s.a != a);
+            return it->second;
+        }
+        const u32 si = static_cast<u32>(outCage.segments.size());
+        SplineSegment seg{};
+        seg.id = "s" + std::to_string(outCage.nextId++);
+        seg.a  = a;
+        seg.b  = b;
+        outCage.segments.push_back(std::move(seg));
+        segIncidentFaces.emplace_back();
+        edgeToSeg.emplace(ek, si);
+        outRev = false;
+        return si;
+    };
+
+    outCage.sourceCells.reserve(polyFaces.size());
+    for (u32 fi = 0; fi < polyFaces.size(); ++fi) {
+        const auto& fv = polyFaces[fi];
+        if (fv.size() < 3) continue;
+        SplineCell cell{};
+        std::vector<SplineCellEdgeRef> loop;
+        loop.reserve(fv.size());
+        for (size_t k = 0; k < fv.size(); ++k) {
+            bool rev = false;
+            const u32 si = getOrAddSeg(fv[k], fv[(k + 1) % fv.size()], rev);
+            loop.push_back({si, rev});
+            segIncidentFaces[si].push_back(fi);
+        }
+        cell.loops.push_back(std::move(loop));
+        outCage.sourceCells.push_back(std::move(cell));
+    }
+
+    // 3. Mark open boundaries & crease edges (`angle > creaseAngleDeg`) as `boundary = true`
+    const f64 creaseCos = std::cos(static_cast<f64>(std::clamp(creaseAngleDeg, 0.0f, 180.0f)) * (kPiD / 180.0));
+    std::vector<Vec3d> vertNormals(nv, {0.0, 0.0, 0.0});
+    for (u32 fi = 0; fi < polyFaces.size(); ++fi) {
+        for (u32 v : polyFaces[fi]) vertNormals[v] = vertNormals[v] + polyNormals[fi];
+    }
+    for (auto& vn : vertNormals) {
+        const f64 l = length(vn);
+        vn = l > 1e-12 ? (vn * (1.0 / l)) : Vec3d{0.0, 1.0, 0.0};
+    }
+
+    for (u32 si = 0; si < outCage.segments.size(); ++si) {
+        const auto& inc = segIncidentFaces[si];
+        bool isHard = (inc.size() != 2);
+        if (inc.size() == 2) {
+            if (dot(polyNormals[inc[0]], polyNormals[inc[1]]) < creaseCos) isHard = true;
+        }
+        outCage.segments[si].boundary = isHard;
+
+        // Smooth tangent projection onto vertex tangent plane for non-crease edges!
+        if (!isHard) {
+            auto& seg = outCage.segments[si];
+            const Vec3d pa = outCage.vertices[seg.a].pos;
+            const Vec3d pb = outCage.vertices[seg.b].pos;
+            const Vec3d chord = pb - pa;
+            const f64 clen = length(chord);
+            if (clen > 1e-9) {
+                const Vec3d na = vertNormals[seg.a];
+                const Vec3d nb = vertNormals[seg.b];
+                Vec3d ta = chord - na * dot(chord, na);
+                Vec3d tb = (-chord) - nb * dot(-chord, nb);
+                if (length(ta) > 1e-9) seg.ha = normalize(ta) * (clen / 3.0);
+                if (length(tb) > 1e-9) seg.hb = normalize(tb) * (clen / 3.0);
+            }
+        }
+    }
+
+    return !outCage.sourceCells.empty();
 }
 
 } // namespace frame::spline_edit

@@ -1243,10 +1243,148 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
         });
 
     // -------------------------------------------------------------------------
+    // Isolate Mode, External File Instance, Material Ops, Light/Camera Config
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"scene.isolate", "Toggle or enter non-destructive Isolate Mode (Solo view without mutating visibility or Undo)",
+         {{"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            if (const auto* eid = CommandBus::getArg<EntityId>(args, "entity")) {
+                if (!eid->isValid() || !scene.isAlive(*eid)) return {false, "Entity not alive"};
+                const EntityId arr[1] = {*eid};
+                scene.setIsolated(arr);
+                return {true, "Isolated entity", *eid};
+            }
+            const bool nowIso = scene.toggleIsolateSelected();
+            return {true, nowIso ? "Isolate Mode ON" : "Isolate Mode OFF"};
+        });
+
+    bus.registerCommand(
+        {"scene.clearIsolate", "Exit Isolate Mode and restore full scene visibility", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            scene.clearIsolate();
+            return {true, "Isolate Mode OFF"};
+        });
+
+    bus.registerCommand(
+        {"scene.createFileInstance", "Create an External File Instance linked to an external 3D/CAD file path",
+         {{"path", ArgType::String, true}, {"name", ArgType::String, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const std::string& p = *CommandBus::getArg<std::string>(args, "path");
+            if (p.empty()) return {false, "External file path must not be empty"};
+            EntityCreateDesc d{};
+            d.name = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : "FileInstance";
+            d.kind = EntityKind::Instance;
+            d.instanceParams.externalFile = p;
+            d.flags = kEntityVisible | kEntityEnabled;
+            const EntityId id = scene.createEntityWithUndo(d, "Create File Instance");
+            scene.selectSingle(id);
+            return {true, "Created External File Instance", id};
+        });
+
+    bus.registerCommand(
+        {"material.duplicate", "Duplicate a material by index (1 Undo)",
+         {{"materialId", ArgType::UInt32, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const u32 mid = *CommandBus::getArg<u32>(args, "materialId");
+            const u32 nid = scene.duplicateMaterialWithUndo(mid);
+            if (nid == kInvalidU32) return {false, "Material index out of range"};
+            return {true, "Duplicated material #" + std::to_string(nid)};
+        });
+
+    bus.registerCommand(
+        {"material.delete", "Delete a non-default material by index with atomic Undo",
+         {{"materialId", ArgType::UInt32, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const u32 mid = *CommandBus::getArg<u32>(args, "materialId");
+            if (!scene.deleteMaterialWithUndo(mid)) return {false, "Cannot delete Default or last material"};
+            return {true, "Deleted material"};
+        });
+
+    bus.registerCommand(
+        {"material.rename", "Rename a non-default material by index (1 Undo)",
+         {{"materialId", ArgType::UInt32, true}, {"name", ArgType::String, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const u32 mid = *CommandBus::getArg<u32>(args, "materialId");
+            const std::string& nm = *CommandBus::getArg<std::string>(args, "name");
+            if (!scene.renameMaterialWithUndo(mid, nm)) return {false, "Rename rejected"};
+            return {true, "Renamed material"};
+        });
+
+    bus.registerCommand(
+        {"light.configure", "Configure scene Light color (r,g,b), intensity, radius, and helper visibility",
+         {{"entity", ArgType::EntityId, false}, {"r", ArgType::Double, false}, {"g", ArgType::Double, false},
+          {"b", ArgType::Double, false}, {"intensity", ArgType::Double, false}, {"radius", ArgType::Double, false},
+          {"showHelper", ArgType::Bool, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Light entity not alive"};
+            const auto* lp = scene.lightParams(target);
+            if (!lp) return {false, "Entity is not a Light"};
+            LightParams np = *lp;
+            if (args.contains("r")) np.color.x = static_cast<f32>(std::clamp(readDouble(args, "r", np.color.x), 0.0, 10.0));
+            if (args.contains("g")) np.color.y = static_cast<f32>(std::clamp(readDouble(args, "g", np.color.y), 0.0, 10.0));
+            if (args.contains("b")) np.color.z = static_cast<f32>(std::clamp(readDouble(args, "b", np.color.z), 0.0, 10.0));
+            if (args.contains("intensity")) np.intensity = static_cast<f32>(std::max(0.0, readDouble(args, "intensity", np.intensity)));
+            if (args.contains("radius")) np.radius = static_cast<f32>(std::max(0.01, readDouble(args, "radius", np.radius)));
+            if (const auto* sh = CommandBus::getArg<bool>(args, "showHelper")) np.showHelper = *sh;
+            scene.setLightParams(target, np, true);
+            return {true, "Updated Light", target};
+        });
+
+    bus.registerCommand(
+        {"camera.configure", "Configure Camera resolution, samples, FOV, renderer, realtime, and environment",
+         {{"entity", ArgType::EntityId, false}, {"resX", ArgType::UInt32, false}, {"resY", ArgType::UInt32, false},
+          {"samples", ArgType::UInt32, false}, {"fov", ArgType::Double, false}, {"usePathTracer", ArgType::Bool, false},
+          {"realtime", ArgType::Bool, false}, {"realtimeDuringNav", ArgType::Bool, false},
+          {"environment", ArgType::String, false}, {"envImagePath", ArgType::String, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Camera entity not alive"};
+            const auto* cp = scene.cameraParams(target);
+            if (!cp) return {false, "Entity is not a Camera"};
+            CameraParams np = *cp;
+            if (const auto* w = CommandBus::getArg<u32>(args, "resX")) np.resX = std::clamp(*w, 64u, 8192u);
+            if (const auto* h = CommandBus::getArg<u32>(args, "resY")) np.resY = std::clamp(*h, 64u, 8192u);
+            if (const auto* s = CommandBus::getArg<u32>(args, "samples")) np.samples = std::clamp(*s, 1u, 4096u);
+            if (args.contains("fov")) np.fovDeg = std::clamp(readDouble(args, "fov", np.fovDeg), 10.0, 140.0);
+            if (const auto* pt = CommandBus::getArg<bool>(args, "usePathTracer")) np.usePathTracer = *pt;
+            if (const auto* rt = CommandBus::getArg<bool>(args, "realtime")) np.realtime = *rt;
+            if (const auto* nr = CommandBus::getArg<bool>(args, "realtimeDuringNav")) np.realtimeDuringNav = *nr;
+            if (const auto* ev = CommandBus::getArg<std::string>(args, "environment")) {
+                if (*ev == "off" || *ev == "default" || *ev == "image") np.environment = *ev;
+            }
+            if (const auto* ep = CommandBus::getArg<std::string>(args, "envImagePath")) np.envImagePath = *ep;
+            scene.setCameraParams(target, np, true);
+            return {true, "Updated Camera", target};
+        });
+
+    bus.registerCommand(
+        {"cloner.setSurfaceTarget", "Assign Surface Cloner target surface entity",
+         {{"cloner", ArgType::EntityId, false}, {"target", ArgType::EntityId, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId cl = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "cloner")) cl = *e;
+            const EntityId tgt = *CommandBus::getArg<EntityId>(args, "target");
+            if (!cl.isValid() || !scene.isAlive(cl) || !tgt.isValid() || !scene.isAlive(tgt) || cl == tgt) {
+                return {false, "Invalid Cloner or Surface target entity"};
+            }
+            const auto* cp = scene.clonerParams(cl);
+            if (!cp) return {false, "Entity is not a Cloner"};
+            ClonerParams np = *cp;
+            np.mode = ClonerMode::Surface;
+            np.targetGuid = scene.guids()[scene.toDense(tgt)];
+            scene.setClonerParams(cl, np, true);
+            return {true, "Updated Cloner Surface Target", cl};
+        });
+
+    // -------------------------------------------------------------------------
     // Native Diagnostics (frameAI-style introspection)
     // -------------------------------------------------------------------------
     bus.registerCommand(
-        {"diagnostics.scene", "Report scene counts, selection, history depth, lights, generators, animation, Doc, AuthorData, and Floating Origin", {}},
+        {"diagnostics.scene", "Report scene counts, selection, isolate, history depth, lights, generators, animation, Doc, AuthorData, and Floating Origin", {}},
         [&scene](const CommandArgs&) -> CommandResult {
             std::vector<GpuSceneLight> lights;
             scene.collectGpuLights(lights);
@@ -1260,6 +1398,7 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
             std::ostringstream oss;
             oss << "{\"entities\":" << scene.count()
                 << ",\"selected\":" << scene.selectedCount()
+                << ",\"isolated\":" << (scene.isIsolated() ? "true" : "false")
                 << ",\"materials\":" << scene.materials().size()
                 << ",\"assets\":" << scene.textureAssets().size()
                 << ",\"lights\":" << lights.size()

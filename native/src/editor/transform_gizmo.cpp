@@ -318,29 +318,60 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
                                          f32 mouseX,
                                          f32 mouseY,
                                          Vec3d& outWorldPos) const {
-    if (meshes.empty()) return false;
     const f32 snapRadPx = 14.0f;
     f32 bestDistSq = snapRadPx * snapRadPx;
     f32 bestDepth  = 1e30f;
     bool found = false;
 
     const u32 n = std::min<u32>(scene.count(), 4096u); // Broad-phase cap for interactive 60-500 FPS safety
+    const auto& ids    = scene.entityIds();
     const auto& flags  = scene.flags();
+    const auto& kinds  = scene.kinds();
     const auto& mIdxs  = scene.meshIndices();
     const auto& worlds = scene.worldTransforms();
     const auto& sphs   = scene.localSpheres();
 
+    auto testWorldPt = [&](Vec3d wp) {
+        Vec2f vPx{};
+        f32 vDepth = 0.0f;
+        if (!cam.projectWorldToScreen(wp, viewW, viewH, vPx, &vDepth)) return;
+        const f32 dx = vPx.x - mouseX;
+        const f32 dy = vPx.y - mouseY;
+        const f32 d2 = dx * dx + dy * dy;
+        if (d2 < bestDistSq - 0.5f || (std::abs(d2 - bestDistSq) <= 0.5f && vDepth < bestDepth)) {
+            bestDistSq  = d2;
+            bestDepth   = vDepth;
+            outWorldPos = wp;
+            found       = true;
+        }
+    };
+
     for (u32 i = 0; i < n; ++i) {
-        if ((flags[i] & kEntityVisible) == 0) continue;
+        if (!scene.isSlotVisibleEffective(i)) continue;
         // Skip selected objects in Object mode (snap to non-selected visible geometry!)
-        if (!componentDrag_ && (flags[i] & kEntitySelected) != 0) continue;
+        if (!componentDrag_ && !splineDrag_ && (flags[i] & kEntitySelected) != 0) continue;
+
+        const Mat4d& w = worlds[i];
+
+        // 1. Snap to visible spline cage vertices (Spline / ParamSpline / SplinePatch)
+        if (kinds[i] == EntityKind::Spline || kinds[i] == EntityKind::ParamSpline || kinds[i] == EntityKind::SplinePatch) {
+            if (const auto* sd = scene.splineData(ids[i])) {
+                const bool sameSpline = splineDrag_ && (ids[i] == compOwnerId_);
+                for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
+                    if (sameSpline && splineSingleVertex_ && vi == splineSingleVertIdx_) continue;
+                    testWorldPt(w.transformPoint(sd->cage.vertices[vi].pos));
+                }
+            }
+        }
+
+        // 2. Snap to visible mesh vertices
+        if (meshes.empty()) continue;
         const u32 mi = mIdxs[i];
         if (mi == kInvalidU32 || mi >= meshes.size()) continue;
         const CanonicalMesh& m = meshes[mi];
         if (m.positions.empty()) continue;
 
         // Broad-phase sphere screen projection check
-        const Mat4d& w = worlds[i];
         const Vec3d sc = w.transformPoint({sphs[i].x, sphs[i].y, sphs[i].z});
         Vec2f scPx{};
         f32 scDepth = 0.0f;
@@ -353,22 +384,17 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
         const size_t step = std::max<size_t>(1, m.positions.size() / 4096u);
         for (size_t vi = 0; vi < m.positions.size(); vi += step) {
             const Vec3f& lp = m.positions[vi];
-            const Vec3d wp = w.transformPoint({lp.x, lp.y, lp.z});
-            Vec2f vPx{};
-            f32 vDepth = 0.0f;
-            if (!cam.projectWorldToScreen(wp, viewW, viewH, vPx, &vDepth)) continue;
-            const f32 dx = vPx.x - mouseX;
-            const f32 dy = vPx.y - mouseY;
-            const f32 d2 = dx * dx + dy * dy;
-            if (d2 < bestDistSq - 0.5f || (std::abs(d2 - bestDistSq) <= 0.5f && vDepth < bestDepth)) {
-                bestDistSq  = d2;
-                bestDepth   = vDepth;
-                outWorldPos = wp;
-                found       = true;
-            }
+            testWorldPt(w.transformPoint({lp.x, lp.y, lp.z}));
         }
     }
     return found;
+}
+
+f64 TransformGizmo::computeRadialRotateStepDeg(f32 distFromPivotPx, f32 uiScale) {
+    const f32 dDip = distFromPivotPx / std::max(uiScale, 0.5f);
+    if (dDip < 95.0f)  return 10.0;
+    if (dDip < 180.0f) return 5.0;
+    return 1.0;
 }
 
 bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
@@ -474,7 +500,13 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
             angle = static_cast<f64>(mouseX - startMouseX_) * 0.01;
         }
         if (useQuantize) {
-            const f64 step = 5.0 * (kPiD / 180.0);
+            // Frame radial rotation quantization contract: 10° (close) / 5° (mid) / 1° (far)
+            f32 rPx = 120.0f * startUiScale_;
+            Vec2f pivPx{};
+            if (cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, pivPx)) {
+                rPx = std::hypot(mouseX - pivPx.x, mouseY - pivPx.y);
+            }
+            const f64 step = computeRadialRotateStepDeg(rPx, startUiScale_) * (kPiD / 180.0);
             angle = std::round(angle / step) * step;
         }
         const Mat4d toP   = Mat4d::translation(startPivotWorld_);
@@ -545,6 +577,7 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     moved_          = false;
     startMouseX_    = mouseX;
     startMouseY_    = mouseY;
+    startUiScale_   = uiScale;
     startWorldSize_ = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
 
     // Frame contract: Ctrl-drag in Object mode copies selected roots & moves the copies in ONE Undo!
@@ -749,7 +782,9 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
                                         u32 viewH,
                                         f32 uiScale,
                                         f32 mouseX,
-                                        f32 mouseY) {
+                                        f32 mouseY,
+                                        bool softSelection,
+                                        f32 softRadius) {
     if (!scene.isAlive(ownerId) || sel.empty(mode)) return false;
     const u32 slot = scene.toDense(ownerId);
     const Mat4d& ownerWorld = scene.worldTransforms()[slot];
@@ -774,13 +809,21 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     moved_                = false;
     startMouseX_          = mouseX;
     startMouseY_          = mouseY;
+    startUiScale_         = uiScale;
     startWorldSize_       = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
     compOwnerId_          = ownerId;
     compOwnerWorld_       = ownerWorld;
     compOwnerWorldInv_    = Mat4d::inverseAffine(ownerWorld);
     compBeforeMesh_       = mesh;
+    compStartPositions_   = mesh.positions;
     compAffectedLogVerts_ = affected;
-    compSingleVertex_     = loneVert;
+    compUseSoftSel_       = softSelection && (softRadius > 1e-5f);
+    compSoftWeights_.clear();
+    if (compUseSoftSel_) {
+        compSoftWeights_ = mesh_edit::computeSoftSelectionWeights(topo, affected, softRadius);
+    }
+    compTopologyMutated_  = false;
+    compSingleVertex_     = loneVert && !compUseSoftSel_;
 
     Vec3d rayO{}, rayD{};
     cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
@@ -816,6 +859,79 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     return true;
 }
 
+bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
+                                          EntityId ownerId,
+                                          CanonicalMesh& mesh,
+                                          mesh_edit::LogicalMeshTopology& topo,
+                                          mesh_edit::ComponentSelection& sel,
+                                          mesh_edit::EditMode mode,
+                                          const ViewportCamera& cam,
+                                          u32 viewW,
+                                          u32 viewH,
+                                          f32 uiScale,
+                                          f32 mouseX,
+                                          f32 mouseY,
+                                          bool softSelection,
+                                          f32 softRadius,
+                                          bool ctrlCopy,
+                                          bool shiftExtrude) {
+    if (!scene.isAlive(ownerId) || sel.empty(mode)) return false;
+
+    // Pre-flight hit test before mutating topology for Ctrl+Drag copy / Shift+Drag extrude!
+    const u32 slot = scene.toDense(ownerId);
+    const Mat4d& ownerWorld = scene.worldTransforms()[slot];
+    Vec3d pivotWorld{};
+    if (!mesh_edit::computeComponentFrame(mesh, topo, sel, mode, ownerWorld, pivotWorld)) return false;
+    const Mat4d basis = (coordSpace_ == CoordSpace::Object) ? Mat4d::polarDecomposeBasis(ownerWorld) : Mat4d::identity();
+    const auto preAffected = sel.affectedLogicalVertices(mesh, topo, mode);
+    const bool preLoneVert = (mode == mesh_edit::EditMode::Vertex && preAffected.size() == 1);
+    const GizmoPart testPart = hitTestFrame(pivotWorld, basis, !preLoneVert, !preLoneVert, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    if (testPart == GizmoPart::None) return false;
+
+    // Frame contract: Ctrl wins over Shift!
+    // - Polygon + Ctrl: copy complete selected triangles only
+    // - Edge + Ctrl/Shift: extrude selected edges
+    // - Polygon + Shift: extrude perimeter walls (no interior walls)
+    CanonicalMesh savedPreOp;
+    bool mutated = false;
+    if (ctrlCopy && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
+        savedPreOp = mesh;
+        if (mesh_edit::duplicateSelectedFaces(mesh, sel) > 0) {
+            topo = mesh_edit::LogicalMeshTopology::build(mesh);
+            mutated = true;
+        }
+    } else if ((ctrlCopy || shiftExtrude) && mode == mesh_edit::EditMode::Edge && !sel.edges.empty()) {
+        savedPreOp = mesh;
+        if (mesh_edit::extrudeSelectedEdges(mesh, sel, Vec3f{0.0f, 0.0f, 0.0f}) > 0) {
+            topo = mesh_edit::LogicalMeshTopology::build(mesh);
+            mutated = true;
+        }
+    } else if (shiftExtrude && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
+        savedPreOp = mesh;
+        const Vec3f zeroOff{0.0f, 0.0f, 0.0f};
+        if (mesh_edit::extrudeSelectedFaces(mesh, sel, 0.0f, &zeroOff) > 0) {
+            topo = mesh_edit::LogicalMeshTopology::build(mesh);
+            mutated = true;
+        }
+    }
+
+    if (!beginComponentDrag(scene, ownerId, mesh, topo, sel, mode, cam, viewW, viewH, uiScale, mouseX, mouseY,
+                            mutated ? false : softSelection, softRadius)) {
+        if (mutated) {
+            mesh = std::move(savedPreOp);
+            topo = mesh_edit::LogicalMeshTopology::build(mesh);
+        }
+        return false;
+    }
+
+    if (mutated) {
+        compBeforeMesh_      = std::move(savedPreOp);
+        compTopologyMutated_ = true;
+        moved_               = true;
+    }
+    return true;
+}
+
 bool TransformGizmo::updateComponentDrag(const SceneStore& scene,
                                          CanonicalMesh& mesh,
                                          const mesh_edit::LogicalMeshTopology& topo,
@@ -836,7 +952,11 @@ bool TransformGizmo::updateComponentDrag(const SceneStore& scene,
 
     // Frame contract: component delta is inverse(world) * worldDelta * world!
     const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
-    mesh_edit::applyLogicalVertexDelta(mesh, topo, compAffectedLogVerts_, compBeforeMesh_.positions, localDelta);
+    if (compUseSoftSel_ && !compSoftWeights_.empty()) {
+        mesh_edit::applySoftLogicalVertexDelta(mesh, topo, compSoftWeights_, compStartPositions_, localDelta);
+    } else {
+        mesh_edit::applyLogicalVertexDelta(mesh, topo, compAffectedLogVerts_, compStartPositions_, localDelta);
+    }
     return valid;
 }
 
@@ -851,15 +971,18 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
     hasSnapTarget_ = false;
     activePart_    = GizmoPart::None;
 
-    if (!moved_) {
+    if (!moved_ && !compTopologyMutated_) {
         compBeforeMesh_ = CanonicalMesh{};
+        compStartPositions_.clear();
         compAffectedLogVerts_.clear();
+        compSoftWeights_.clear();
+        compUseSoftSel_ = false;
         return false;
     }
 
     // Frame contract: Only completed single-vertex Move may auto-weld within its editable owner!
     u32 weldedDest = kInvalidU32;
-    if (compSingleVertex_ && mode == mesh_edit::EditMode::Vertex && compAffectedLogVerts_.size() == 1) {
+    if (compSingleVertex_ && !compTopologyMutated_ && mode == mesh_edit::EditMode::Vertex && compAffectedLogVerts_.size() == 1) {
         weldedDest = mesh_edit::autoWeldSingleVertex(mesh, compAffectedLogVerts_[0]);
         if (weldedDest != kInvalidU32) {
             sel.vertices = {weldedDest};
@@ -873,7 +996,11 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
     if (outAutoWeldedVert) *outAutoWeldedVert = weldedDest;
     outBeforeMesh = std::move(compBeforeMesh_);
     compBeforeMesh_ = CanonicalMesh{};
+    compStartPositions_.clear();
     compAffectedLogVerts_.clear();
+    compSoftWeights_.clear();
+    compUseSoftSel_      = false;
+    compTopologyMutated_ = false;
     moved_ = false;
     return true;
 }
@@ -882,7 +1009,11 @@ void TransformGizmo::cancelComponentDrag(CanonicalMesh& mesh) {
     if (!dragging_ || !componentDrag_) return;
     mesh           = std::move(compBeforeMesh_);
     compBeforeMesh_ = CanonicalMesh{};
+    compStartPositions_.clear();
     compAffectedLogVerts_.clear();
+    compSoftWeights_.clear();
+    compUseSoftSel_      = false;
+    compTopologyMutated_ = false;
     dragging_      = false;
     componentDrag_ = false;
     hasSnapTarget_ = false;
@@ -929,6 +1060,7 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     moved_             = false;
     startMouseX_       = mouseX;
     startMouseY_       = mouseY;
+    startUiScale_      = uiScale;
     startWorldSize_    = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
     compOwnerId_       = ownerId;
     compOwnerWorld_    = ownerWorld;
@@ -1239,6 +1371,158 @@ void TransformGizmo::buildDrawList(const SceneStore& scene,
     Mat4d basis = Mat4d::identity();
     if (!computeFrame(scene, pivotWorld, basis)) return;
     buildDrawListFrame(pivotWorld, basis, !pivotEdit_, true, cam, viewW, viewH, uiScale, outList);
+}
+
+void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
+                                               const ViewportCamera& cam,
+                                               u32 viewW,
+                                               u32 viewH,
+                                               f32 uiScale,
+                                               EntityId excludeCameraId,
+                                               GizmoDrawList& outList) {
+    const u32 n = scene.count();
+    if (n == 0 || viewW == 0 || viewH == 0) return;
+
+    const auto& ids    = scene.entityIds();
+    const auto& kinds  = scene.kinds();
+    const auto& flags  = scene.flags();
+    const auto& worlds = scene.worldTransforms();
+
+    auto emitSeg = [&](Vec3d a, Vec3d b, f32 thick, u32 col) {
+        Vec2f sa{}, sb{};
+        if (cam.projectWorldToScreen(a, viewW, viewH, sa) &&
+            cam.projectWorldToScreen(b, viewW, viewH, sb)) {
+            outList.lines.push_back({sa, sb, thick * uiScale, col});
+        }
+    };
+
+    auto emitCircle = [&](Vec3d center, Vec3d uAxis, Vec3d vAxis, f64 radius, u32 segs, f32 thick, u32 col) {
+        Vec3d prev = center + uAxis * radius;
+        for (u32 s = 1; s <= segs; ++s) {
+            const f64 ang = (2.0 * kPiD * static_cast<f64>(s)) / static_cast<f64>(segs);
+            const Vec3d cur = center + uAxis * (radius * std::cos(ang)) + vAxis * (radius * std::sin(ang));
+            emitSeg(prev, cur, thick, col);
+            prev = cur;
+        }
+    };
+
+    for (u32 i = 0; i < n; ++i) {
+        const EntityKind k = kinds[i];
+        if (k != EntityKind::Light && k != EntityKind::Camera && k != EntityKind::Target) continue;
+        if (!scene.isSlotVisibleEffective(i)) continue;
+        if (ids[i] == excludeCameraId) continue;
+
+        const bool isSel = (flags[i] & kEntitySelected) != 0;
+        const bool isEn  = (flags[i] & kEntityEnabled) != 0;
+        const Mat4d& w   = worlds[i];
+        const Vec3d orig = w.translationVec();
+        const Vec3d axX  = normalize(w.transformVector({1.0, 0.0, 0.0}));
+        const Vec3d axY  = normalize(w.transformVector({0.0, 1.0, 0.0}));
+        const Vec3d axZ  = normalize(w.transformVector({0.0, 0.0, 1.0}));
+
+        // Screen-stable helper size (scales gracefully with camera distance)
+        const f64 s = std::clamp(cam.worldPerPixelAt(orig, viewH) * 28.0 * static_cast<f64>(uiScale), 0.12, 25.0);
+
+        if (k == EntityKind::Light) {
+            const auto* lp = scene.lightParams(ids[i]);
+            if (lp && !lp->showHelper) continue;
+            const u32 baseCol = isSel
+                                    ? packRgba8(255, 232, 92, 255)
+                                    : (isEn ? packRgba8(255, 204, 72, 215) : packRgba8(136, 132, 118, 165));
+            const f32 th = isSel ? 1.8f : 1.25f;
+
+            if (!lp || lp->kind == LightKind::Directional) {
+                // Sun core + 8 radial rays + directional light beam arrow along -axX (emits from +X toward origin)
+                emitCircle(orig, axY, axZ, s * 0.42, 16, th, baseCol);
+                for (int r = 0; r < 8; ++r) {
+                    const f64 a = static_cast<f64>(r) * (kPiD * 0.25);
+                    const Vec3d d = axY * std::cos(a) + axZ * std::sin(a);
+                    emitSeg(orig + d * (s * 0.52), orig + d * (s * 0.82), th * 0.85f, baseCol);
+                }
+                const Vec3d tip = orig - axX * (s * 2.1);
+                emitSeg(orig, tip, th, baseCol);
+                emitSeg(tip, tip + axX * (s * 0.45) + axY * (s * 0.22), th, baseCol);
+                emitSeg(tip, tip + axX * (s * 0.45) - axY * (s * 0.22), th, baseCol);
+            } else {
+                // Point light: 3 orthogonal bulb rings + soft shadow radius ring when selected
+                emitCircle(orig, axX, axY, s * 0.45, 16, th, baseCol);
+                emitCircle(orig, axY, axZ, s * 0.45, 16, th, baseCol);
+                emitCircle(orig, axZ, axX, s * 0.45, 16, th, baseCol);
+                if (isSel && lp->radius > 0.01f) {
+                    const u32 radCol = packRgba8(255, 224, 120, 120);
+                    emitCircle(orig, axX, axZ, static_cast<f64>(lp->radius), 24, 1.0f, radCol);
+                }
+            }
+            Vec2f sp{};
+            if (cam.projectWorldToScreen(orig, viewW, viewH, sp)) {
+                outList.quads.push_back({sp, 3.5f * uiScale, 3.5f * uiScale, 1.0f * uiScale, baseCol, packRgba8(24, 24, 30, 220)});
+            }
+        } else if (k == EntityKind::Camera) {
+            const auto* cp = scene.cameraParams(ids[i]);
+            const f64 fovRad = (cp ? std::clamp(cp->fovDeg, 10.0, 140.0) : 45.0) * (kPiD / 180.0);
+            const f64 aspect = (cp && cp->resY > 0) ? (static_cast<f64>(cp->resX) / static_cast<f64>(cp->resY)) : (16.0 / 9.0);
+            const u32 camCol = isSel ? packRgba8(102, 228, 255, 255) : packRgba8(92, 168, 232, 200);
+            const f32 th = isSel ? 1.8f : 1.25f;
+
+            // Camera looks along -axZ (native right-handed camera frame)
+            const Vec3d fwd = -axZ;
+            const f64 dNear = s * 0.35;
+            const f64 dFar  = s * 2.10;
+            const f64 hFar  = dFar * std::tan(fovRad * 0.5);
+            const f64 wFar  = hFar * aspect;
+            const f64 bw    = s * 0.32;
+            const f64 bh    = s * 0.22;
+
+            // Small camera body back rectangle
+            const Vec3d backC = orig - fwd * dNear;
+            const Vec3d b00 = backC - axX * bw - axY * bh;
+            const Vec3d b10 = backC + axX * bw - axY * bh;
+            const Vec3d b11 = backC + axX * bw + axY * bh;
+            const Vec3d b01 = backC - axX * bw + axY * bh;
+            emitSeg(b00, b10, th, camCol); emitSeg(b10, b11, th, camCol);
+            emitSeg(b11, b01, th, camCol); emitSeg(b01, b00, th, camCol);
+
+            // Frustum far corners
+            const Vec3d farC = orig + fwd * dFar;
+            const Vec3d f00 = farC - axX * wFar - axY * hFar;
+            const Vec3d f10 = farC + axX * wFar - axY * hFar;
+            const Vec3d f11 = farC + axX * wFar + axY * hFar;
+            const Vec3d f01 = farC - axX * wFar + axY * hFar;
+
+            emitSeg(orig, f00, th, camCol); emitSeg(orig, f10, th, camCol);
+            emitSeg(orig, f11, th, camCol); emitSeg(orig, f01, th, camCol);
+            emitSeg(f00, f10, th, camCol);  emitSeg(f10, f11, th, camCol);
+            emitSeg(f11, f01, th, camCol);  emitSeg(f01, f00, th, camCol);
+
+            // Up-direction indicator triangle above lens
+            const Vec3d upBaseL = farC - axX * (wFar * 0.35) + axY * (hFar * 1.08);
+            const Vec3d upBaseR = farC + axX * (wFar * 0.35) + axY * (hFar * 1.08);
+            const Vec3d upTip   = farC + axY * (hFar * 1.48);
+            emitSeg(upBaseL, upBaseR, th, camCol);
+            emitSeg(upBaseR, upTip, th, camCol);
+            emitSeg(upTip, upBaseL, th, camCol);
+        } else if (k == EntityKind::Target) {
+            const auto* tp = scene.targetParams(ids[i]);
+            const u32 tgtCol = isSel ? packRgba8(255, 178, 86, 255) : packRgba8(224, 146, 72, 195);
+            const f32 th = isSel ? 1.7f : 1.15f;
+            // Diamond crosshair
+            const f64 r = s * 0.45;
+            emitSeg(orig - axX * r, orig + axX * r, th, tgtCol);
+            emitSeg(orig - axY * r, orig + axY * r, th, tgtCol);
+            emitSeg(orig - axZ * r, orig + axZ * r, th, tgtCol);
+            if (tp && tp->targetGuid.isValid()) {
+                const EntityId aimId = scene.findByGuid(tp->targetGuid);
+                if (aimId.isValid() && scene.isAlive(aimId)) {
+                    const EntityId parentId = scene.parentOf(ids[i]);
+                    const Vec3d fromPt = (parentId.isValid() && scene.isAlive(parentId))
+                                             ? scene.worldTransforms()[scene.toDense(parentId)].translationVec()
+                                             : orig;
+                    const Vec3d toPt = scene.worldTransforms()[scene.toDense(aimId)].translationVec();
+                    emitSeg(fromPt, toPt, 1.15f, packRgba8(255, 168, 76, 170));
+                }
+            }
+        }
+    }
 }
 
 } // namespace frame::editor

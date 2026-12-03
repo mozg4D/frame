@@ -456,4 +456,203 @@ UvDiagnostics computeUvDiagnostics(const CanonicalMesh& mesh) {
     return d;
 }
 
+std::vector<UvIslandInfo> computeUvIslands(const CanonicalMesh& mesh) {
+    std::vector<UvIslandInfo> out;
+    const size_t nv = mesh.positions.size();
+    const size_t tc = mesh.indices.size() / 3;
+    if (nv == 0 || tc == 0 || mesh.uvs.size() != nv) return out;
+
+    std::vector<u32> parent(nv);
+    for (u32 i = 0; i < nv; ++i) parent[i] = i;
+    auto findRoot = [&](u32 x) {
+        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        return x;
+    };
+    auto unite = [&](u32 a, u32 b) {
+        a = findRoot(a); b = findRoot(b);
+        if (a != b) parent[a] = b;
+    };
+
+    for (size_t t = 0; t < tc; ++t) {
+        const u32 i0 = mesh.indices[t * 3 + 0];
+        const u32 i1 = mesh.indices[t * 3 + 1];
+        const u32 i2 = mesh.indices[t * 3 + 2];
+        if (i0 < nv && i1 < nv && i2 < nv) {
+            unite(i0, i1);
+            unite(i1, i2);
+        }
+    }
+
+    std::unordered_map<u32, u32> rootToIsland;
+    for (size_t t = 0; t < tc; ++t) {
+        const u32 i0 = mesh.indices[t * 3 + 0];
+        if (i0 >= nv) continue;
+        const u32 r = findRoot(i0);
+        auto it = rootToIsland.find(r);
+        u32 islIdx = 0;
+        if (it == rootToIsland.end()) {
+            islIdx = static_cast<u32>(out.size());
+            rootToIsland.emplace(r, islIdx);
+            UvIslandInfo info{};
+            info.uvMin = {+1e30f, +1e30f};
+            info.uvMax = {-1e30f, -1e30f};
+            out.push_back(std::move(info));
+        } else {
+            islIdx = it->second;
+        }
+        out[islIdx].tris.push_back(static_cast<u32>(t));
+    }
+
+    std::vector<u8> seenV(nv, 0);
+    for (auto& isl : out) {
+        Vec2d sum{0.0, 0.0};
+        for (u32 t : isl.tris) {
+            for (int k = 0; k < 3; ++k) {
+                const u32 vi = mesh.indices[t * 3 + k];
+                if (vi < nv && !seenV[vi]) {
+                    seenV[vi] = 1;
+                    isl.vertices.push_back(vi);
+                    const Vec2f uv = mesh.uvs[vi];
+                    isl.uvMin.x = std::min(isl.uvMin.x, uv.x); isl.uvMin.y = std::min(isl.uvMin.y, uv.y);
+                    isl.uvMax.x = std::max(isl.uvMax.x, uv.x); isl.uvMax.y = std::max(isl.uvMax.y, uv.y);
+                    sum.x += uv.x; sum.y += uv.y;
+                }
+            }
+        }
+        if (!isl.vertices.empty()) {
+            isl.centroid = {static_cast<f32>(sum.x / isl.vertices.size()),
+                            static_cast<f32>(sum.y / isl.vertices.size())};
+        }
+    }
+    return out;
+}
+
+u32 pickUvIsland(const CanonicalMesh& mesh,
+                 std::span<const UvIslandInfo> islands,
+                 Vec2f uv,
+                 f32 tolUv) {
+    if (mesh.uvs.size() != mesh.positions.size()) return kInvalidU32;
+    auto pointInTri = [](Vec2f p, Vec2f a, Vec2f b, Vec2f c) -> bool {
+        auto cross2 = [](Vec2f u, Vec2f v) { return u.x * v.y - u.y * v.x; };
+        const f32 c0 = cross2(b - a, p - a);
+        const f32 c1 = cross2(c - b, p - b);
+        const f32 c2 = cross2(a - c, p - c);
+        const bool hasNeg = (c0 < -1e-6f) || (c1 < -1e-6f) || (c2 < -1e-6f);
+        const bool hasPos = (c0 >  1e-6f) || (c1 >  1e-6f) || (c2 >  1e-6f);
+        return !(hasNeg && hasPos);
+    };
+
+    // Pass 1: exact triangle interior hit
+    for (u32 ii = 0; ii < islands.size(); ++ii) {
+        const auto& isl = islands[ii];
+        if (uv.x < isl.uvMin.x - tolUv || uv.x > isl.uvMax.x + tolUv ||
+            uv.y < isl.uvMin.y - tolUv || uv.y > isl.uvMax.y + tolUv) {
+            continue;
+        }
+        for (u32 t : isl.tris) {
+            const Vec2f u0 = mesh.uvs[mesh.indices[t * 3 + 0]];
+            const Vec2f u1 = mesh.uvs[mesh.indices[t * 3 + 1]];
+            const Vec2f u2 = mesh.uvs[mesh.indices[t * 3 + 2]];
+            if (pointInTri(uv, u0, u1, u2)) return ii;
+        }
+    }
+
+    // Pass 2: nearest island bounding box / vertex within tolUv
+    f32 bestD2 = tolUv * tolUv;
+    u32 bestIdx = kInvalidU32;
+    for (u32 ii = 0; ii < islands.size(); ++ii) {
+        for (u32 vi : islands[ii].vertices) {
+            const Vec2f d = mesh.uvs[vi] - uv;
+            const f32 d2 = d.x * d.x + d.y * d.y;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                bestIdx = ii;
+            }
+        }
+    }
+    return bestIdx;
+}
+
+bool transformUvSelection(CanonicalMesh& mesh,
+                          std::span<const u32> vertIndices,
+                          const UvTransformParams& params) {
+    if (mesh.uvs.size() != mesh.positions.size()) return false;
+    if (vertIndices.empty()) return transformUv(mesh, params);
+
+    Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+    u32 validCount = 0;
+    for (u32 vi : vertIndices) {
+        if (vi >= mesh.uvs.size()) continue;
+        const Vec2f uv = mesh.uvs[vi];
+        mn.x = std::min(mn.x, uv.x); mn.y = std::min(mn.y, uv.y);
+        mx.x = std::max(mx.x, uv.x); mx.y = std::max(mx.y, uv.y);
+        ++validCount;
+    }
+    if (validCount == 0) return false;
+    const Vec2f pivot = (mn + mx) * 0.5f;
+
+    const f32 rad = params.rotationDeg * (kPiF / 180.0f);
+    const f32 cs = std::cos(rad), sn = std::sin(rad);
+    for (u32 vi : vertIndices) {
+        if (vi >= mesh.uvs.size()) continue;
+        Vec2f p = mesh.uvs[vi] - pivot;
+        if (params.flipU) p.x = -p.x;
+        if (params.flipV) p.y = -p.y;
+        p = {p.x * cs - p.y * sn, p.x * sn + p.y * cs};
+        mesh.uvs[vi] = {p.x * params.scale.x + pivot.x + params.offset.x,
+                        p.y * params.scale.y + pivot.y + params.offset.y};
+    }
+    mesh.hasAuthoredUv = true;
+    return true;
+}
+
+bool packUvIslands(CanonicalMesh& mesh, f32 margin) {
+    auto infoList = computeUvIslands(mesh);
+    if (infoList.empty()) return false;
+
+    std::vector<Island2D> islands;
+    islands.reserve(infoList.size());
+    for (const auto& inf : infoList) {
+        Island2D isl{};
+        isl.tris = inf.tris;
+        isl.width  = std::max(inf.uvMax.x - inf.uvMin.x, 1e-5f);
+        isl.height = std::max(inf.uvMax.y - inf.uvMin.y, 1e-5f);
+        islands.push_back(std::move(isl));
+    }
+
+    std::vector<size_t> order(islands.size());
+    for (size_t i = 0; i < islands.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return islands[a].height > islands[b].height;
+    });
+
+    f32 totalBoxArea = 0.0f;
+    f32 maxDim = 1e-5f;
+    for (const auto& isl : islands) {
+        totalBoxArea += isl.width * isl.height;
+        maxDim = std::max({maxDim, isl.width, isl.height});
+    }
+    const f32 m = std::clamp(margin, 0.001f, 0.05f);
+    f32 hi = std::min(1.0f / std::max(std::sqrt(std::max(totalBoxArea, 1e-8f)), 1e-4f), (1.0f - 2.0f * m) / maxDim);
+    f32 lo = hi * 0.01f;
+    while (!tryPackIslands(islands, order, lo, m) && lo > 1e-6f) lo *= 0.5f;
+    for (int iter = 0; iter < 18; ++iter) {
+        const f32 mid = 0.5f * (lo + hi);
+        if (tryPackIslands(islands, order, mid, m)) lo = mid;
+        else                                        hi = mid;
+    }
+    tryPackIslands(islands, order, lo, m);
+
+    for (size_t ii = 0; ii < infoList.size(); ++ii) {
+        const auto& inf = infoList[ii];
+        const auto& pk  = islands[ii];
+        for (u32 vi : inf.vertices) {
+            const Vec2f rel = mesh.uvs[vi] - inf.uvMin;
+            mesh.uvs[vi] = {pk.packX + rel.x * lo, pk.packY + rel.y * lo};
+        }
+    }
+    mesh.hasAuthoredUv = true;
+    return true;
+}
+
 } // namespace frame::uv_tools
