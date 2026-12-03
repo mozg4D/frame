@@ -66,7 +66,7 @@ export async function pluginReferenceChecks(){
   if(type==='target'){n.parent=owner.id;check('Target cycle is rejected using the native constraint validator',()=>assert.equal(setReference(f,owner.id),false));n.parent=null;const target={id:'target-other',nativeHash:hash('4'),type:'target',parent:null,params:{object:''}};nodes.push(target);check('Target-to-Target is rejected',()=>assert.equal(setReference(f,target.id),false));}
  }
  ref.tags=[];setReference(field,owner.id);
- const frameAuthoring=runtimeFunction('frameCurves','FrameMorph','FramePlugins',line('function frameAuthoring(')+';return frameAuthoring;')({}, {sceneChannels:()=>new Map(),serializedTags:(_n,t)=>t}, FramePlugins),savedAuthoring=frameAuthoring(ref);
+ const frameAuthoring=runtimeFunction('frameCurves','FrameMorph','FramePlugins','framePolygonCreaseType','frameCreaseAngleKey','framePolygonCreaseAngle','frameDefaultCreaseAngle',line('function frameAuthoring(')+';return frameAuthoring;')({}, {sceneChannels:()=>new Map(),serializedTags:(_n,t)=>t}, FramePlugins, ()=>false, 'crease angle', ()=>44, 44),savedAuthoring=frameAuthoring(ref);
  check('Actual authoring serializer persists the dropped native hash',()=>assert.equal(savedAuthoring.plugin.params.Owner,A));
  const restoreAuthoring=runtimeFunction('FramePlugins','defaults','definitions','tagDefinitions',line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(FramePlugins,f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,Array.isArray(v)?v[0]:v])),{[declaration.type]:['Fixture','icon',declaration.fields]},{}),restored={tags:[]};restoreAuthoring(restored,savedAuthoring);
  check('Actual authoring restore preserves native references and literal controls',()=>assert.deepEqual(restored.params,ref.params));
@@ -89,7 +89,7 @@ export async function pluginReferenceChecks(){
  check('Copying a reference alone preserves its uncopied owner and original parent',()=>{assert.equal(lone.copySpecs[0].authoring.plugin.params.Owner,B);assert.equal(lone.copySpecs[0].parent,A);assert.deepEqual(lone.copySpecs[0].authoring.recordValues[R].value,[B,E]);});
  const partial={space:scene,clipboard:{objects:structuredClone(objects),roots:[A]}};await duplicate(partial);
  check('Parent plus child copy cannot infer owner from hierarchy',()=>{const child=partial.copySpecs.find(n=>n.name==='Reference C');assert.equal(child.authoring.plugin.params.Owner,B);assert.equal(child.parent,partial.copySpecs.find(n=>n.name==='Parent A').hash);});
- const merge=runtimeFunction('FramePlugins','FrameHash','plan','const options={clipboard:true};let specs,importedAuthorData,authorMapping,rootMapping;'+mergeSource+';return specs;'),merged=merge(FramePlugins,FrameHash,{objects:structuredClone(objects),records:new Map()});verify(merged,'HASH merge/cross-tab clipboard spec construction');
+ const merge=runtimeFunction('FramePlugins','FrameHash','plan','matchHashMaterials','const options={clipboard:true},newTracks=new Map();let specs,importedAuthorData,authorMapping,rootMapping;'+mergeSource+';return specs;'),merged=merge(FramePlugins,FrameHash,{objects:structuredClone(objects),records:new Map()},()=>new Set());verify(merged,'HASH merge/cross-tab clipboard spec construction');
  check('Every copy path leaves original native records and authoring intact',()=>assert.deepEqual(objects,original));
  check('Copied type-4 arrays are independently owned',()=>{const copied=direct.copySpecs.find(n=>n.name==='Reference C');assert.notEqual(copied.authoring.recordValues[R],objects[2].authoring.recordValues[R]);assert.notEqual(copied.authoring.recordValues[R].value,objects[2].authoring.recordValues[R].value);copied.authoring.recordValues[R].value[0]=E;assert.deepEqual(objects,original);});
  // Existing broad remap of non-plugin metadata is explicitly outside this fix.
@@ -97,7 +97,7 @@ export async function pluginReferenceChecks(){
  const timed=async(operation,budgetMs,fn)=>{const t=performance.now();await fn();const ms=performance.now()-t;timings.push({operation,ms,budgetMs});check(operation+' latency budget',()=>assert.ok(ms<budgetMs,ms+'ms'));};
  await timed('10000 completed plugin authoring remaps',500,()=>{for(let i=0;i<10000;i++)FramePlugins.remapAuthoring(metadata,mapping);});
  await timed('100 completed native metadata duplicates',500,async()=>{for(let i=0;i<100;i++)await duplicate({space:scene});});
- await timed('100 completed HASH copy spec constructions',500,()=>{for(let i=0;i<100;i++)merge(FramePlugins,FrameHash,{objects,records:new Map()});});
+ await timed('100 completed HASH copy spec constructions',500,()=>{for(let i=0;i<100;i++)merge(FramePlugins,FrameHash,{objects,records:new Map()},()=>new Set());});
  await timed('1000 completed validated reference field edits',500,()=>{for(let i=0;i<1000;i++)setReference(field,other.id);});
  return {pass:true,checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false,knownLimitations:{nonPluginType7TextStillRemaps:knownNonPluginTextRemap}};
  }catch(error){return {pass:false,checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),error:error.stack};}

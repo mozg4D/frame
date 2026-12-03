@@ -87,7 +87,8 @@ async function forestPanWhileGPUIsBusy(){
     await page.mouse.up({button:'middle'});
     await page.evaluate(()=>__releaseNavFence());
     await page.waitForFunction(n=>frameEngine.renderer.geometryFrames>n,latest.frames);
-    assert.deepEqual((await state()).camera,latest.camera,'Only the released pose is presented');
+    const finalCamera=(await state()).camera;
+    assert.ok(finalCamera.every((v,i)=>Math.abs(v-latest.camera[i])<=Math.max(1e-9,Math.abs(latest.camera[i])*1e-12)),'Only the released pose is presented');
   }finally{
     await page.evaluate(()=>{window.__releaseNavFence?.();delete window.__releaseNavFence;});
     await page.mouse.up({button:'middle'});

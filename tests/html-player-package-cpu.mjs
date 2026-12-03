@@ -10,22 +10,49 @@ import {H} from './hash-codec-fixture.mjs';
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const start = html.indexOf('function createFrameHTMLPackage('), end = html.indexOf('// End self-contained HTML package.', start);
 assert.ok(start >= 0 && end > start, 'Shipped package helper boundary');
-const parser = String.raw`import sys,json
-from html.parser import HTMLParser
-class Parser(HTMLParser):
- def __init__(self):
-  super().__init__(convert_charrefs=True); self.rows=[]; self.capture=None; self.inhead=False
- def handle_starttag(self,tag,attrs):
-  if tag=='head': self.inhead=True
-  row={'tag':tag,'attrs':dict(attrs),'text':'','head':self.inhead};self.rows.append(row)
-  if tag in ('script','style'): self.capture=row
- def handle_startendtag(self,tag,attrs): self.handle_starttag(tag,attrs)
- def handle_endtag(self,tag):
-  if self.capture is not None and self.capture['tag']==tag:self.capture=None
-  if tag=='head':self.inhead=False
- def handle_data(self,data):
-  if self.capture is not None:self.capture['text']+=data
-p=Parser();p.feed(sys.stdin.read());print(json.dumps(p.rows,ensure_ascii=True))`;
+function decodeEntities(s){
+  return s.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi,(_,e)=>{
+    const k=e.toLowerCase();
+    if(k==='amp')return '&';if(k==='lt')return '<';if(k==='gt')return '>';if(k==='quot')return '"';if(k==='apos')return "'";
+    return String.fromCodePoint(k.startsWith('#x')?parseInt(k.slice(2),16):parseInt(k.slice(1),10));
+  });
+}
+function parseHTMLRows(source){
+  const rows=[];let i=0,n=source.length,inhead=false;
+  while(i<n){
+    const lt=source.indexOf('<',i);if(lt<0)break;
+    if(source.startsWith('<!--',lt)){const end=source.indexOf('-->',lt+4);i=end<0?n:end+3;continue;}
+    if(source.startsWith('<!',lt)||source.startsWith('<?',lt)){const gt=source.indexOf('>',lt+2);i=gt<0?n:gt+1;continue;}
+    if(source[lt+1]==='/'){const gt=source.indexOf('>',lt+2),tag=source.slice(lt+2,gt<0?n:gt).trim().toLowerCase();if(tag==='head')inhead=false;i=gt<0?n:gt+1;continue;}
+    let p=lt+1;while(p<n&&/[\w-]/.test(source[p]))p++;
+    const tag=source.slice(lt+1,p).toLowerCase();if(!tag){i=lt+1;continue;}
+    if(tag==='head')inhead=true;
+    const attrs={};
+    while(p<n){
+      while(p<n&&/\s/.test(source[p]))p++;
+      if(p>=n||source[p]==='>'||(source[p]==='/'&&source[p+1]==='>')){if(source[p]==='/')p++;if(source[p]==='>')p++;break;}
+      let k0=p;while(p<n&&!/[\s=/>]/.test(source[p]))p++;
+      const key=source.slice(k0,p).toLowerCase();
+      while(p<n&&/\s/.test(source[p]))p++;
+      let val='';
+      if(source[p]==='='){
+        p++;while(p<n&&/\s/.test(source[p]))p++;
+        const q=source[p];
+        if(q==='"'||q==="'"){const end=source.indexOf(q,++p);val=decodeEntities(source.slice(p,end<0?n:end));p=end<0?n:end+1;}
+        else{let v0=p;while(p<n&&!/[\s>]/.test(source[p]))p++;val=decodeEntities(source.slice(v0,p));}
+      }
+      if(key)attrs[key]=val;
+    }
+    let text='';
+    if(tag==='script'||tag==='style'){
+      const re=new RegExp('</'+tag+'\\s*>','i'),m=re.exec(source.slice(p));
+      if(m){text=source.slice(p,p+m.index);p=p+m.index+m[0].length;}else{text=source.slice(p);p=n;}
+    }
+    rows.push({tag,attrs,text,head:inhead});
+    i=p;
+  }
+  return rows;
+}
 
 class Element {
   constructor(row) {this.row = row; this.tagName = row.tag.toUpperCase(); this.textContent = row.text; this.removed = false; this.dataset = {};for (const [key, value] of Object.entries(row.attrs)) {if (key.startsWith('data-')) this.dataset[key.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = value;}}
@@ -38,7 +65,7 @@ class Element {
 }
 class Document {
   constructor(source) {
-    this.rows = JSON.parse(execFileSync('python3', ['-c', parser], {input: source, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024})).map(row => new Element(row));
+    this.rows = parseHTMLRows(source).map(row => new Element(row));
     this.documentElement = this.rows.find(element => element.tagName === 'HTML');
     this.head = {querySelectorAll: selector => this.querySelectorAll(selector).filter(element => element.row.head)};
   }

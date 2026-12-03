@@ -38,15 +38,15 @@ export async function materialStartupChecks(page){
         const r=frameEngine.renderer,state=r.materialState,d=r.device,mesh=frameEngine.scene.meshes.find(m=>m.hashId===hash);
         const [uid,layer]=[...state.layers][0],asset=frameMaterialState().assets.find(a=>a.uid===uid);
         const image=new Image();image.src=asset.url;await image.decode();
-        const side=state.atlas.width,c=document.createElement('canvas');c.width=c.height=side;
-        c.getContext('2d',{willReadFrequently:true}).drawImage(image,0,0,side,side);
-        const reference=d.createTexture({size:[side,side],format:'rgba8unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC});
-        const pitch=Math.ceil(side*4/256)*256,size=pitch*side,read=d.createBuffer({size:size*2,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+        const w=state.atlas.width,h=state.atlas.height,c=document.createElement('canvas');c.width=w;c.height=h;
+        c.getContext('2d',{willReadFrequently:true}).drawImage(image,0,0,w,h);
+        const reference=d.createTexture({size:[w,h],format:'rgba8unorm',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC});
+        const pitch=Math.ceil(w*4/256)*256,size=pitch*h,read=d.createBuffer({size:size*2,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
         try{
-          d.queue.copyExternalImageToTexture({source:c},{texture:reference},[side,side]);
+          d.queue.copyExternalImageToTexture({source:c},{texture:reference},[w,h]);
           const e=d.createCommandEncoder();
-          e.copyTextureToBuffer({texture:reference},{buffer:read,bytesPerRow:pitch},[side,side]);
-          e.copyTextureToBuffer({texture:state.atlas,origin:[0,0,layer]},{buffer:read,offset:size,bytesPerRow:pitch},[side,side]);
+          e.copyTextureToBuffer({texture:reference},{buffer:read,bytesPerRow:pitch},[w,h]);
+          e.copyTextureToBuffer({texture:state.atlas,origin:[0,0,layer]},{buffer:read,offset:size,bytesPerRow:pitch},[w,h]);
           d.queue.submit([e.finish()]);await read.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(read.getMappedRange());
           return {same:bytes.subarray(0,size).every((v,i)=>v===bytes[size+i]),alpha:state.alphaAssets.get(uid),mapped:mesh.materialBindings.mapped,workers:materialWorkerCalls};
         }finally{read.destroy();reference.destroy();}

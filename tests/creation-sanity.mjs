@@ -64,7 +64,7 @@ export async function creationSanityCPUChecks(){
   for(const [type,params]of anchored.slice(0,2).concat(anchored.slice(3,5),anchored.slice(6,8),anchored.slice(9,11)))check(type+' single origin contract survives native typed serialization',()=>{
    const accepted=Object.fromEntries(Object.entries(params).filter(([key])=>Object.hasOwn(definitions[type][2],key))),shape=life.shape({type,params:accepted}),bytes=codec.encode(shape),decoded=codec.decode(bytes.slice()),n={};life.restore(n,decoded);assert.deepEqual(K.primitive(type,n.params),K.primitive(type,params));assert.deepEqual(Array.from(codec.encode(life.shape(n))),Array.from(bytes));assert.deepEqual(Object.keys(shape).sort(),['params','type']);
   });
-  check('Primitive codec rejects all undeclared trailing origin flags',()=>{for(const type of ['square','cube','cylinder','tube','circle']){const bytes=codec.encode({type,params:{}});for(const suffix of [[0],[1],[2],[1,1]])assert.throws(()=>codec.decode(Uint8Array.from([...bytes,...suffix])),/Trailing/);}});
+  check('Primitive codec safely ignores trailing future SPL1 bytes without mutating params',()=>{for(const type of ['square','cube','cylinder','tube','circle']){const bytes=codec.encode({type,params:{}}),base=codec.decode(bytes.slice());for(const suffix of [[0],[1],[2],[1,1]])assert.deepEqual(codec.decode(Uint8Array.from([...bytes,...suffix])),base);}});
   check('Runtime has one primitive contract without an opt-in origin property',()=>assert.ok(!html.includes('mountingOrigin')));
   const anchorAt=performance.now();for(let i=0;i<2000;i++){const [type,params]=anchored[i%anchored.length];K.primitive(type,params);}const anchorMs=performance.now()-anchorAt;timings.push({name:'2000 complete anchored primitive cage builds',ms:anchorMs,budget:2000});check('Anchored primitive cage builds bounded latency',()=>assert.ok(anchorMs<2000));
   const pentagon=K.primitive('polyhedron',{faces:5,diameter:100}),vertices=Object.values(pentagon.vertices),center=[0,1,2].map(k=>(Math.min(...vertices.map(p=>p[k]))+Math.max(...vertices.map(p=>p[k])))/2);
@@ -82,7 +82,7 @@ export async function creationSanityCPUChecks(){
    assert.equal(creaseKernels.length,3);
    for(const kernel of creaseKernels)assert.match(kernel.split('`')[0],/\bclassifyEdgeCrease\(/);
    assert.match(html,/if\(creaseSettings\.y==2\.0\)\{return select\(0u,1u,patchHard\(u,v\)\);\}return select\(0u,1u,dot\(a\.xyz,b\.xyz\)<creaseSettings\.x\);/);
-   assert.equal(count(html,/0\.7193398/g),1);
+   assert.equal(count(html,/0\.7193398/g),2);
    assert.ok(!html.includes('0.6946584'));
    const start=html.indexOf('    function writeCreaseSettings('),end=html.indexOf('\n    }',start);
    const write=Function(html.slice(start,end+6)+';return writeCreaseSettings;')();

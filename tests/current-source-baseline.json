@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 03 dec 13:02",
+  "version": "2026 03 dec 16:15",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -547,12 +547,12 @@
   },
   "files": {
     "frame-sw.js": {
-      "bytes": 5186,
-      "sha256": "77bcd7f7df77e63ef685b353e74817641ec8078aff8ebb23e1c79c87fa229e75"
+      "bytes": 5437,
+      "sha256": "2a82e66bc08719e2919884eec2aeb6196a86ef02e5c58a425813ff608de28f6b"
     },
     "index.html": {
-      "bytes": 4457458,
-      "sha256": "dfecdfde9e2bc9717be46123c59c9f37c066d88ec6193443d8f1f052c494cf56"
+      "bytes": 4788192,
+      "sha256": "89e96205142cd013dec414227a71ebb7276500df1e2a5c4f633f78142cf032c4"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -611,44 +611,44 @@
       "sha256": "c700170ff25b7726ae819ea4b4d8b99c4f54832ec9caf1e233893a31307d61a3"
     },
     "tests/scene-control-data-review.mjs": {
-      "bytes": 49586,
-      "sha256": "857db2641a067a7b0f656e88613eb3c63beee73de2a4b16c629e7d55c12fcceb"
+      "bytes": 50114,
+      "sha256": "8de3012a926aa8d3e9f40240d649260b80b7367e23e0ed06a9d0889b461841b4"
     },
     "tests/scene-control-data.mjs": {
       "bytes": 20187,
       "sha256": "61564ca5206bd3c5574b0281d038a2bab4008a13c41cb4f9165962f6a241476d"
     },
     "tests/scene-data-docs-barrier.mjs": {
-      "bytes": 6678,
-      "sha256": "d63d739289d7aaf6f0e9a4d7e59de5e52f0be2b0f270c474d49e1f02fb0d8f67"
+      "bytes": 6690,
+      "sha256": "a436983a290dac89581ae46d89c6311ac70d0583857d896b715e3ec99ab1be9c"
     },
     "tests/scene-data-runtime.mjs": {
       "bytes": 1082,
       "sha256": "de796711d466e9d5b91a9f1346d3da700a6aefe86fde0c7e810e399ee7ca4f9c"
     },
     "tests/scene-field-writes.mjs": {
-      "bytes": 9260,
-      "sha256": "1b35d6a4946fd0e30437af88fc34f895a4bc6532006312873c6598cbaa783586"
+      "bytes": 9295,
+      "sha256": "406cda0960a375f84df4efffd01b6d54304be6df19e9a9dbd6a650557894c298"
     },
     "tests/scene-parameters.mjs": {
-      "bytes": 15912,
-      "sha256": "0ba412d1891bad81198d1c8fbc75df08cde57ef7b6e2716cbd3a3f66ef15d6f0"
+      "bytes": 15924,
+      "sha256": "eaf073b968410ef9ecf0486c27a0e0f277fdc3a97f6022818ab0a5793d291dff"
     },
     "tests/scene-program-browser.mjs": {
       "bytes": 18229,
       "sha256": "f8206ed805c790dae21c80d3f6644db7da45f98a0a4c56b37d296dadfb9def54"
     },
     "tests/scene-program-plans.mjs": {
-      "bytes": 7600,
-      "sha256": "87719ef940eea11b829c40f7a1158153ebcd9ee190b0065b380069b0220276ac"
+      "bytes": 7372,
+      "sha256": "ec26c34bc81b3ce6ee06766a9a613eedbef43d50f732e0fc1c121ced5c0d6813"
     },
     "tests/scene-program-runtime.mjs": {
       "bytes": 23883,
       "sha256": "b651ac7ffe3f9b57e7165297df4134bf103d57242529756bc1e6cca285f0fa4d"
     },
     "tests/scene-reservations.mjs": {
-      "bytes": 10609,
-      "sha256": "d9ad90492773ea1b2c3a67eadda71d7ab8a955eda65d70c39da6b83aff140cb7"
+      "bytes": 10668,
+      "sha256": "53abe0d6a56127b351754a207128efa434f716b0ea21110acc6ad13666843d6f"
     },
     "tests/scene-startup-diagnostics.mjs": {
       "bytes": 2130,
@@ -663,8 +663,8 @@
       "sha256": "b518de7bf34bd8e71014f752ae2960b574cf3faf0184e10f6f825b74077038fe"
     },
     "tests/viewport-pointer-priority.mjs": {
-      "bytes": 5772,
-      "sha256": "408a26f13bcff1c30266168bdbd18e8d076749fd344f16a4a0d127ed87ab74da"
+      "bytes": 5786,
+      "sha256": "66c0f14c52d9ebc0b37705d39b2c3f74fb4310e84dbddb75210b58187a696d8c"
     },
     "plugins/atomic/plugin.js": {
       "bytes": 3917443,
@@ -695,8 +695,8 @@
       "sha256": "87c76aff4544f1fb620e64f05fe649e9952277a4c4edcbc57ac61136286e9369"
     },
     "tests/pwa.mjs": {
-      "bytes": 20532,
-      "sha256": "be5add36ebd6a8203710a500beaaafa63dd6076629d021081fc275566ae81088"
+      "bytes": 20784,
+      "sha256": "b57d825b138b956ef1508d475b0467b0026ca010a3c1826025b224571326cef9"
     },
     "plugins/magneto/plugin.json": {
       "bytes": 3112,
@@ -888,7 +888,7 @@
     },
     "tests/texture-dnd-source-contract.json": {
       "bytes": 22390,
-      "sha256": "9ccfb820712728c228092390140b4d57f1214a227e63f8deab25fccb1da998df"
+      "sha256": "aa2197f15309cdb75bb76f2418e7bf0d64f95f7b50b6c0c1499c377223a0fe58"
     },
     "tests/texture-slot-drag-browser.mjs": {
       "bytes": 21910,
@@ -1119,8 +1119,8 @@
       "sha256": "bd0e9b47be390a6850210841bc95bf2e26874a7103a714781a4f2e9dab289be4"
     },
     "AGENTS.md": {
-      "bytes": 105671,
-      "sha256": "478f3db3a9155f9e641f582c4bffce9b1c3b5a60f1bbfd2de3fdf0c96d986d56"
+      "bytes": 112343,
+      "sha256": "f4821394007ada89c5f0b6d381ae7bcf915a13ac79bfd5ed67856d3c66bd342e"
     },
     "plugins/3d-printer/AGENTS.md": {
       "bytes": 13113,
@@ -1183,8 +1183,8 @@
       "sha256": "a93c734df4369366039e1ef3a0d283176a502fee1fb75afef7e9daf13031c153"
     },
     "tests/boolean-patch-feedback.mjs": {
-      "bytes": 9043,
-      "sha256": "2e2355e88de6cb121e491cc55250cfcba831f756fb0de0d0c3398d4d586c2ac6"
+      "bytes": 9240,
+      "sha256": "c19c3ff5eb200c0ee2442fef3cb359fa45b603def9bba02e1298ea987cb37fb0"
     },
     "tests/scenes/boolean-meltus8.hash": {
       "bytes": 141600,
@@ -1207,8 +1207,8 @@
       "sha256": "62ad52a0bbc4125c5086854db77b263286678c50f361d1e5e01cfec39a867a30"
     },
     "tests/spline-patch-normals.mjs": {
-      "bytes": 20722,
-      "sha256": "eaa78e9b241593e64dff3a3dca76beeb72ebc1901e1e343126dd198243eaab57"
+      "bytes": 21421,
+      "sha256": "3e0fbf7a636e8277964aa85641264f0c7091052154bd6579ed76fb1d7b447761"
     },
     "tests/scenes/hgr15-normal-bug.hash": {
       "bytes": 14130,
@@ -1219,8 +1219,8 @@
       "sha256": "83cf0057d0acb09056e0fd5700d4209afd219c285eb013b6d3b5df08a5c02606"
     },
     "tests/hash-save-streaming.mjs": {
-      "bytes": 5478,
-      "sha256": "5b1249f65a092f90b45d44c1818e418fd69479a96c3bd1eaaff1317d19ef884c"
+      "bytes": 5537,
+      "sha256": "658edff31b1335640e5f18bd13ce56ebf6a4fd88662511761f5c3f4c3ef51bc6"
     },
     "tests/surface-wire-stability-browser.mjs": {
       "bytes": 16854,
@@ -1228,7 +1228,7 @@
     },
     "tests/suite.js": {
       "bytes": 18719,
-      "sha256": "9b8fe366be6633a8cccad49741906b3b9ae934a0d427fd79786bfe4a69a9f2c3"
+      "sha256": "0359cceb7dfe79945215ae81a15045e2b76809c5e4e742c686ed36ea27058038"
     },
     "tests/ai-collaboration.mjs": {
       "bytes": 12830,
