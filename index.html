@@ -37714,7 +37714,6 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       let cursor=0;for(const [first,length,localFirst,localCount]of preview.ranges){range(base,cursor,first-cursor);range(local,localFirst,localCount);cursor=first+length;}range(base,cursor,preview.base.count-cursor);
     }
     function renderGeometry(r,pass,width,height,include,grid=true,mask=null,cages=true,orderedDraw,publishShared=true){
-      if(cages)updateFastPatchLODs(r,width,height);
       const fullScene=!include;include??=()=>true;
       const deferLines=cages&&(polygonWire()||deferPluginSceneLines(r));
       if(shadingMode==='off'){if(grid&&!deferLines)drawViewGrid(pass,width,height);return 0;}
@@ -38604,6 +38603,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }else{
         r.ptCachedReady=false;
       }
+      if(sceneFrameDirty||r.cachedScene!==scene){
+        if(updateFastPatchLODs(r,width,height)){
+          frameNavigation=null;navigationScene=null;navigationRevision++;
+          sceneFrameDirty=true;if(!single||FrameViewWindows.size)viewRevision++;
+        }
+      }
       const surfaceKey=elementMode!=='object'||r.surfaceRequested||r.surfaceScene===scene?[perspectiveFov,cameraRoll,viewIndex,zoom,width,height,yaw,pitch,panX,panY,...orbitOffset,...scene.center,scene.scale,...clippingPlanes(),...scene.meshes.map(m=>(m.version||0)+','+(m.frameVisible!==false))].join(':'):null;
       const full=sceneFrameDirty||r.cachedScene!==scene,id=++frameCount,mesh=scene,key=[elementMode,shadingMode,width,height,viewIndex,!!(gizmoSession?.moved||coreNumeric||editDrag)].join(':'),encoder=device.createCommandEncoder();
       const slot=full?r.frameMeter.slots.find(s=>!s.busy):null;if(slot)slot.busy=true;
@@ -38829,7 +38834,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       candidates.sort((a,b)=>a.distance-b.distance);
       const groups=candidates.map(({mesh,part})=>{
         let value=slot.groups.get(part);
-        if(!value){const params=makeGPUBuffer(d,{label:'pooled mesh pick parameters',size:96,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});value={params,group:mesh.paged?pagedGroup(gpu,gpu.pagedPick,{0:mesh.positions,1:mesh.indices,2:params,3:slot.closest}):computeGroup(gpu,gpu.pickPipeline,[mesh.positions,mesh.indices,params,slot.closest])};if(mesh.paged)value.resolveGroup=pagedGroup(gpu,gpu.pagedPickResolve,{0:mesh.positions,1:mesh.indices,2:params,3:slot.closest});if(mesh.probeCloud)temporary.push(params);else slot.groups.set(part,value);}
+        if(!value){const params=makeGPUBuffer(d,{label:'pooled mesh pick parameters',size:96,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});value={params,positions:null,indices:null,group:null,resolveGroup:null};if(mesh.probeCloud)temporary.push(params);else slot.groups.set(part,value);}
+        if(!value.group||value.positions!==mesh.positions||value.indices!==mesh.indices){value.positions=mesh.positions;value.indices=mesh.indices;value.group=mesh.paged?pagedGroup(gpu,gpu.pagedPick,{0:mesh.positions,1:mesh.indices,2:value.params,3:slot.closest}):computeGroup(gpu,gpu.pickPipeline,[mesh.positions,mesh.indices,value.params,slot.closest]);if(mesh.paged)value.resolveGroup=pagedGroup(gpu,gpu.pagedPickResolve,{0:mesh.positions,1:mesh.indices,2:value.params,3:slot.closest});}
         const data=new ArrayBuffer(96),f=new Float32Array(data),u=new Uint32Array(data);const localRay=poseRay(mesh,ray);f.set([...localRay.origin,0,...localRay.direction,0,...target.center,target.scale]);u[12]=part.triangleCount;f[13]=ray.clip[0];f[14]=ray.clip[1];u[15]=(mesh.faceBase||0)+(part.faceStart||0);const localBox=normalizedBox(target,{boundsMin:part.localBoundsMin||mesh.localBoundsMin||part.boundsMin,boundsMax:part.localBoundsMax||mesh.localBoundsMax||part.boundsMax});f.set(localBox.min,16);u[19]=part.faceStart||0;f.set(localBox.max,20);d.queue.writeBuffer(value.params,0,data);
         return {mesh,part,group:value.group,resolveGroup:value.resolveGroup};
       });
@@ -38845,12 +38851,14 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function navigationHit(point){if(!frameViewKind(viewIndex))navigationSurfaces.set(viewIndex,point.slice());return point;}
     function emptyGridPoint(x,y){if(!scene||frameViewKind(viewIndex))return null;const ray=cameraRay(x,y),origin=ray.origin.map((n,i)=>n/scene.scale+scene.center[i]),direction=ray.direction,den=direction[1];if(Math.abs(den)<1e-12)return null;const t=-origin[1]/den;if(!(t>0))return null;const p=origin.map((v,i)=>v+direction[i]*t);return Math.abs(p[0])<=1000&&Math.abs(p[2])<=1000?[p[0],0,p[2]]:null;}
     async function pickWorldPoint(x,y,valid=()=>true){
-      if(!renderer||!scene||frameReplicaViewportStale())return null;const instance=viewIndex,generation=orbitGeneration,gpu=renderer,space=scene,section=frameViewElement(instance),current=()=>valid()&&viewIndex===instance&&orbitGeneration===generation&&renderer===gpu&&scene===space&&frameViewElement(instance)===section&&frameViewVisible(instance);const plugin=await FramePlugins.dispatch('navigation',x,y);if(!current())return null;const ray=plugin&&cameraRay(x,y),surface=plugin&&{depth:plugin.depth,point:ray.origin.map((v,i)=>(v+ray.direction[i]*plugin.depth)/scene.scale+scene.center[i])},spline=splineNavigationPoint(x,y),curve=surface&&(!spline||surface.depth<spline.depth)?surface:spline;if(!space.meshes.some(m=>m.frameVisible!==false))return curve?navigationHit(curve.point):navigationMiss(x,y);
+      if(!renderer||!scene||frameReplicaViewportStale())return null;const instance=viewIndex,generation=orbitGeneration,gpu=renderer,space=scene,section=frameViewElement(instance),current=()=>valid()&&viewIndex===instance&&orbitGeneration===generation&&renderer===gpu&&scene===space&&frameViewElement(instance)===section&&frameViewVisible(instance);const plugin=await FramePlugins.dispatch('navigation',x,y);if(!current())return null;const ray=plugin&&cameraRay(x,y),surface=plugin&&{depth:plugin.depth,point:ray.origin.map((v,i)=>(v+ray.direction[i]*plugin.depth)/scene.scale+scene.center[i])};
+      const hasMeshes=space.meshes.some(m=>m.frameVisible!==false);
+      if(!hasMeshes){const spline=splineNavigationPoint(x,y),curve=surface&&(!spline||surface.depth<spline.depth)?surface:spline;return curve?navigationHit(curve.point):navigationMiss(x,y);}
       const pick=createRayPick(gpu,space,cameraRay(x,y)),read=pick.read;
-      try{const e=gpu.device.createCommandEncoder();pick.encode(e);e.copyBufferToBuffer(pick.closest,0,read,0,4);gpu.device.queue.submit([e.finish()]);await read.mapAsync(GPUMapMode.READ);const t=new Float32Array(read.getMappedRange())[0];read.unmap();checkSession(gpu);if(!current())return null;if(curve&&curve.depth<=t)return navigationHit(curve.point);if(!(t<Math.fround(pick.ray.clip[1])))return curve?navigationHit(curve.point):navigationMiss(x,y);return navigationHit(pick.ray.origin.map((v,i)=>(v+pick.ray.direction[i]*t)/space.scale+space.center[i]));}finally{releaseGPU(pick);}
+      try{const e=gpu.device.createCommandEncoder();pick.encode(e);e.copyBufferToBuffer(pick.closest,0,read,0,4);gpu.device.queue.submit([e.finish()]);const mapJob=read.mapAsync(GPUMapMode.READ);const spline=splineNavigationPoint(x,y,isSurfaceShading(shadingMode)),curve=surface&&(!spline||surface.depth<spline.depth)?surface:spline;await mapJob;const t=new Float32Array(read.getMappedRange())[0];read.unmap();checkSession(gpu);if(!current())return null;if(curve&&curve.depth<=t)return navigationHit(curve.point);if(!(t<Math.fround(pick.ray.clip[1])))return curve?navigationHit(curve.point):navigationMiss(x,y);return navigationHit(pick.ray.origin.map((v,i)=>(v+pick.ray.direction[i]*t)/space.scale+space.center[i]));}finally{releaseGPU(pick);}
     }
 
-    function fallbackZoomPoint(x,y) {const curve=!frameViewKind(viewIndex)&&splineNavigationPoint(x,y);if(curve)return navigationHit(curve.point);const grid=navigationMiss(x,y);if(grid)return grid;
+    function fallbackZoomPoint(x,y) {const curve=!frameViewKind(viewIndex)&&splineNavigationPoint(x,y,isSurfaceShading(shadingMode));if(curve)return navigationHit(curve.point);const grid=navigationMiss(x,y);if(grid)return grid;
       const ray=cameraRay(x,y),depth=Math.max(ray.clip[0],3.2-rotatePoint(orbitPivot)[2]-orbitOffset[2]);
       return ray.origin.map((v,i)=>(v+ray.direction[i]*depth)/scene.scale+scene.center[i]);
     }
@@ -44109,7 +44117,8 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         if(sides===4){
           const n0=S[0].n,n1=S[1].n,n2=S[2].n,n3=S[3].n;
           const uvQ=(u,v)=>cUV?[(1-u)*(1-v)*cUV[0][0]+u*(1-v)*cUV[1][0]+u*v*cUV[2][0]+(1-u)*v*cUV[3][0],(1-u)*(1-v)*cUV[0][1]+u*(1-v)*cUV[1][1]+u*v*cUV[2][1]+(1-u)*v*cUV[3][1]]:null;
-          const twistMin=mode==='organic'?1:fastPatchQuadTwistMin(data,gList.map(g=>g.refs[0]),0);
+          const rawTwistMin=mode==='organic'?1:fastPatchQuadTwistMin(data,gList.map(g=>g.refs[0]),0);
+          const twistMin=lodScale<1&&rawTwistMin>1?Math.max(1,Math.round(rawTwistMin*lodScale)):rawTwistMin;
           const nu=Math.max(n0,n2,twistMin),nv=Math.max(n1,n3,twistMin);
           const allowStripV=nv===1&&Math.max(n0,n2)<=2*Math.min(n0,n2);
           const allowStripU=nu===1&&Math.max(n1,n3)<=2*Math.min(n1,n3);
@@ -44555,7 +44564,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     function fastPatchLodChain(fullN){
       const out=[fullN];
       let cur=fullN;
-      while(cur>1){const next=Math.max(1,Math.round(cur/2));if(next>=cur)break;out.push(next);cur=next;}
+      while(cur>1){const next=cur<=4?1:Math.max(1,Math.round(cur/2.5));if(next>=cur)break;out.push(next);cur=next;}
       return out;
     }
     async function buildFastPatchLodGPU(gpu,compiled,sharedBufs,runTopology=true,useAnalyticNormals=(compiled.mode==='organic')){
@@ -44654,10 +44663,11 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         const hardBuf=lod.patchHardEdgeBuffer||mesh.patchHardEdgeBuffer||gpu.dummyReadBuffer;
         const hardArr=lod.patchHardEdges||mesh.patchHardEdges||new Uint32Array(0);
         const creaseBuf=makeGPUBuffer(d,{label:'lod crease settings',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
-        const cs=new ArrayBuffer(16),u=new Uint32Array(cs),f=new Float32Array(cs);
-        u[0]=mesh.creasePolicy??2;f[1]=Math.cos(Math.max(0,Math.min(180,mesh.creaseAngle??frameDefaultCreaseAngle))*Math.PI/180);u[2]=hardArr.length>>>1;
+        const policy=mesh.creasePolicy??2,angle=mesh.creaseAngle??frameDefaultCreaseAngle;
+        const cosine=policy===0?0.7193398:angle===90?0:Math.cos(Math.max(0,Math.min(180,angle))*Math.PI/180);
+        const cs=new Float32Array([cosine,policy,0,0]);new Uint32Array(cs.buffer)[2]=hardArr.length>>>1;
         d.queue.writeBuffer(creaseBuf,0,cs);
-        const proxy={...mesh,positions:lod.positions,indices:lod.indices,renderIndices:lod.renderIndices,rep:lod.rep,other:lod.other,heads:lod.heads,next:lod.next,flags:lod.flags,stats:lod.stats,counts:lod.counts,info:lod.info,triangleCount:lod.triangleCount,count:lod.count,vertexCount:lod.vertexCount,patchHardEdges:hardArr,patchHardEdgeBuffer:hardBuf,creaseSettingsBuffer:creaseBuf};
+        const proxy={...mesh,positions:lod.positions,indices:lod.indices,renderIndices:lod.renderIndices,rep:lod.rep,other:lod.other,heads:lod.heads,next:lod.next,flags:lod.flags,stats:lod.stats,counts:lod.counts,info:lod.info,triangleCount:lod.triangleCount,count:lod.count,vertexCount:lod.vertexCount,patchHardEdges:hardArr,patchHardEdgeBuffer:hardBuf,creaseSettings:creaseBuf};
         proxy.computeGroups=meshComputeGroups(gpu,proxy);
         const enc=d.createCommandEncoder();
         for(const stage of ['faces','creases','links','smooth'])dispatchCompute(enc,gpu,proxy,stage);
@@ -44717,9 +44727,20 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       mesh.positions=lod.positions;mesh.indices=lod.indices;mesh.renderIndices=lod.renderIndices;mesh.normals=lod.normals;
       mesh.lines=lod.lines;mesh.splineWireEdges=lod.splineWireEdges;mesh.splineLineStream=lod.splineLineStream;mesh.splineHighlightOffset=lod.splineHighlightOffset||0;
       mesh.counts=lod.counts;mesh.info=lod.info;mesh.rep=lod.rep;mesh.other=lod.other;mesh.heads=lod.heads;mesh.next=lod.next;mesh.flags=lod.flags;mesh.stats=lod.stats;mesh.connected=lod.connected;
-      if(lod.patchHardEdgeBuffer){mesh.patchHardEdges=lod.patchHardEdges;mesh.patchHardEdgeBuffer=lod.patchHardEdgeBuffer;mesh.computeGroups=null;if(mesh.creaseSettingsBuffer)writeCreaseSettings(gpu,mesh);}
+      if(lod.connected?.range){
+        const fb=mesh.faceBase||0;
+        if(lod.connected._fb!==fb||lod.connected._tc!==lod.triangleCount){
+          gpu.device.queue.writeBuffer(lod.connected.range,0,new Uint32Array([fb,lod.triangleCount,0,0]));
+          lod.connected._fb=fb;lod.connected._tc=lod.triangleCount;
+        }
+      }
+      if(lod.patchHardEdgeBuffer){mesh.patchHardEdges=lod.patchHardEdges;mesh.patchHardEdgeBuffer=lod.patchHardEdgeBuffer;mesh.computeGroups=null;if(mesh.creaseSettings)writeCreaseSettings(gpu,mesh);}
       if(lod.uvResource){mesh.uvSource={kind:'imported-uv',gpu:true,resource:lod.uvResource,count:lod.uvCount};}
-      mesh.materialBindings=null;meshRenderGroups(gpu,mesh);
+      if(mesh.materialBindings){
+        if(mesh.materialBindings.grouped)mesh.materialBindings=null;
+        else{mesh.materialBindings.positions=mesh.positions;mesh.materialBindings.uv=lod.uvResource||mesh.materialBindings.uv;mesh.materialBindings.groups.clear();}
+      }
+      meshRenderGroups(gpu,mesh);
       if(mesh.fastPatch)mesh.fastPatch.activeLod=lod.subdiv;
     }
     function applyFastPatchWireTable(gpu,mesh,lod,display){
@@ -44763,6 +44784,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     function disposeFastPatch(mesh){
       if(mesh?.replicaMatrix||mesh?.replicaSource||mesh?.cowShared){if(mesh)mesh.fastPatch=null;return;}
       const fp=mesh?.fastPatch;if(!fp)return;
+      fastPatchLodPending.delete(fp);
       mesh.fastPatch=null;
       const released=new Set(mesh.buffers);
       const free=b=>{if(b&&!released.has(b)){released.add(b);releaseGPU(b);}};
@@ -44773,6 +44795,13 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       }
       fp.lods.clear();
     }
+    function writeFastPatchInfo(gpu,buf,bounds){
+      if(!buf||!bounds)return;
+      const mn=bounds.min,mx=bounds.max;
+      const cx=0.5*(mn[0]+mx[0]),cy=0.5*(mn[1]+mx[1]),cz=0.5*(mn[2]+mx[2]);
+      const sc=Math.max(1e-6,Math.hypot(mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2])*0.5);
+      gpu.device.queue.writeBuffer(buf,0,new Float32Array([cx,cy,cz,sc,mn[0],mn[1],mn[2],0,mx[0],mx[1],mx[2],0]));
+    }
     function writeFastPatchBounds(gpu,mesh,bounds){
       const mn=bounds.min,mx=bounds.max;
       mesh.localBoundsMin=[mn[0],mn[1],mn[2]];mesh.localBoundsMax=[mx[0],mx[1],mx[2]];
@@ -44782,7 +44811,12 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       const world=mesh.frameWorld||objectWorld(mesh.hashId),box=transformedBox(localMeshBox(mesh),world);
       mesh.boundsMin=box.min;mesh.boundsMax=box.max;
       const info=new Float32Array([cx,cy,cz,sc,mn[0],mn[1],mn[2],0,mx[0],mx[1],mx[2],0]);
-      gpu.device.queue.writeBuffer(mesh.info,0,info);
+      if(mesh.fastPatch){
+        mesh.fastPatch.bounds={min:[mn[0],mn[1],mn[2]],max:[mx[0],mx[1],mx[2]]};
+        for(const lod of mesh.fastPatch.lods.values())if(lod.info)gpu.device.queue.writeBuffer(lod.info,0,info);
+      }else{
+        gpu.device.queue.writeBuffer(mesh.info,0,info);
+      }
     }
     async function installFastPatch(n,data,resolvedCells,{mode='cad',subdiv=0,autoLod=false,topoKey=null,subdivKey=null}={},current=()=>true){
       const t0=performance.now(),space=scene;if(!space)return false;
@@ -44895,10 +44929,11 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     function fastPatchCameraLodKey(){
       const ortho=!!frameViewKind(viewIndex),cam=cameraFrame(),p=cam.position||[0,0,500];
       const focal=ortho?((scene?.scale||1)*(zoom||1)):cameraFocal();
-      return `${viewIndex}|${ortho?1:0}|${p[0].toFixed(2)},${p[1].toFixed(2)},${p[2].toFixed(2)}|${focal.toFixed(4)}|${renderer?.width||0}x${renderer?.height||0}`;
+      return `${viewIndex}|${ortho?1:0}|${single&&!FrameViewWindows.size?1:frameViewSections.size}|${p[0].toFixed(2)},${p[1].toFixed(2)},${p[2].toFixed(2)}|${focal.toFixed(4)}|${renderer?.width||0}x${renderer?.height||0}`;
     }
     async function ensureFastPatchFullLOD(mesh){
       const fp=mesh?.fastPatch,gpu=renderer;if(!fp||!gpu||gpu.dead)return;
+      fastPatchLodPending.delete(fp);
       fp.pinnedFullCamKey=fastPatchCameraLodKey();
       fastPatchFullLodLocks++;
       try{
@@ -44918,12 +44953,69 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       }finally{fastPatchFullLodLocks=Math.max(0,fastPatchFullLodLocks-1);}
     }
     let fastPatchLodBuilding=new WeakSet();
+    const fastPatchLodPending=new Map();
+    let fastPatchLodTimer=0,fastPatchLodBusy=false;
+    function scheduleFastPatchLodFlush(){
+      if(fastPatchLodTimer||fastPatchLodBusy||!fastPatchLodPending.size)return;
+      const busyNav=!!(drag||wheelBusy||pendingWheel||heldPointers.size||gizmoSession||editDrag);
+      fastPatchLodTimer=setTimeout(runFastPatchLodQueue,busyNav?140:16);
+    }
+    async function runFastPatchLodQueue(){
+      fastPatchLodTimer=0;
+      if(fastPatchLodBusy||!fastPatchLodPending.size)return;
+      if(drag||wheelBusy||pendingWheel||heldPointers.size||gizmoSession||editDrag||fastPatchFullLodLocks>0||splineLoadBatch||splineLoadFinalizing){
+        scheduleFastPatchLodFlush();return;
+      }
+      const nextEntry=fastPatchLodPending.entries().next().value;
+      if(!nextEntry)return;
+      const [fp,job]=nextEntry;
+      fastPatchLodPending.delete(fp);
+      const {gpu,mesh,level,space}=job;
+      if(!gpu||gpu.dead||scene!==space||mesh.fastPatch!==fp||!fp.autoLod||fp.pinnedFullCamKey||fp.lods.has(level)||fastPatchLodBuilding.has(fp)){
+        if(fastPatchLodPending.size)scheduleFastPatchLodFlush();return;
+      }
+      fastPatchLodBusy=true;fastPatchLodBuilding.add(fp);
+      const scale=level/Math.max(1,fp.fullLod),isCad=fp.mode==='cad';
+      try{
+        const comp=compileFastPatchTopology(fp.data,fp.resolvedCells,{mode:fp.mode,subdiv:fp.subdiv,lodScale:scale,patchUV:fp.patchUV});
+        const lodGPU=await buildFastPatchLodGPU(gpu,comp,{edgeTablesBuf:fp.edgeTablesBuf,cageVertsBuf:fp.cageVertsBuf,cageEdgesBuf:fp.cageEdgesBuf},isCad,!isCad);
+        lodGPU.subdiv=level;
+        if(scene!==space||mesh.fastPatch!==fp){for(const b of lodGPU.buffers)releaseGPU(b);return;}
+        writeFastPatchInfo(gpu,lodGPU.info,fp.bounds||{min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax});
+        dispatchFastPatchLod(gpu,fp,lodGPU);lodGPU.controlStamp=fp.controlStamp;
+        if(isCad){
+          const ok=await computeFastPatchNormals(gpu,mesh,lodGPU,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp);
+          if(!ok){for(const b of lodGPU.buffers)releaseGPU(b);return;}
+        }
+        if(scene!==space||mesh.fastPatch!==fp){for(const b of lodGPU.buffers)releaseGPU(b);return;}
+        fp.lods.set(level,lodGPU);mesh.buffers.push(...lodGPU.buffers);
+        if(mesh.wireHighlightDisplay)applyFastPatchWireTable(gpu,mesh,lodGPU,mesh.wireHighlightDisplay);
+        if(fp.autoLod&&!fp.pinnedFullCamKey&&fastPatchFullLodLocks===0){
+          sceneFrameDirty=true;draw(true,single&&!FrameViewWindows.size,true);
+        }
+      }catch(e){editError(e);}
+      finally{
+        fastPatchLodBuilding.delete(fp);fastPatchLodBusy=false;
+        if(fastPatchLodPending.size)scheduleFastPatchLodFlush();
+      }
+    }
     function updateFastPatchLODs(gpu,width,height){
-      if(!scene?.meshes?.length||!gpu||gpu.dead||fastPatchFullLodLocks>0||splineLoadBatch||splineLoadFinalizing)return;
+      if(!scene?.meshes?.length||!gpu||gpu.dead||fastPatchFullLodLocks>0||splineLoadBatch||splineLoadFinalizing)return false;
       const ortho=!!frameViewKind(viewIndex),cam=cameraFrame(),camPos=cam.position||[0,0,500];
       const focal=ortho?((scene.scale||1)*(zoom||1)):cameraFocal();
-      const halfH=height*0.5,camKey=fastPatchCameraLodKey();
+      const views=[{ortho,camPos,focal,halfH:height*0.5}];
+      if(!single||FrameViewWindows.size){
+        for(const i of frameViewSections.keys()){
+          if(i===viewIndex||!frameViewVisible(i))continue;
+          const vc=frameViewCanvases.get(i);if(!vc?.getClientRects().length)continue;
+          const vdpr=Math.min(vc.ownerDocument.defaultView?.devicePixelRatio||1,2),vh=Math.max(1,Math.round(vc.clientHeight*vdpr));
+          const cf=viewCameraFrame(i);
+          views.push({ortho:cf.orthographic,camPos:cf.position||[0,0,500],focal:cf.orthographic?(1/Math.max(1e-12,cf.focal)):cf.focal,halfH:vh*0.5});
+        }
+      }
+      const camKey=fastPatchCameraLodKey();
       const compEdit=elementMode!=='object'||FrameSpline.isEditing();
+      let switched=false;
       for(const mesh of scene.meshes){
         const fp=mesh.fastPatch;if(!fp||!fp.autoLod||mesh.replicaMatrix||fp.lodLevels.length<=1)continue;
         if(fp.pinnedFullCamKey){
@@ -44931,53 +45023,46 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           fp.pinnedFullCamKey=null;
         }
         let chosen=fp.fullLod,patchPx=Infinity;
-        const lockFull=compEdit&&(mesh.wireHighlightDisplay||FrameSpline.editingHash===mesh.hashId||frameNodeByHash(mesh.hashId)&&FrameSpline.isActive(frameNodeByHash(mesh.hashId)));
+        const lockFull=compEdit&&(mesh.wireHighlightDisplay||FrameSpline.editingHash===mesh.hashId||frameNodeByHash(mesh.hashId)&&FrameSpline.isActive(frameNodeByHash(mesh.hashId)))||!!mesh.materialTags?.some(t=>t.mask);
         if(!lockFull){
           const mn=mesh.boundsMin,mx=mesh.boundsMax;
           const cx=0.5*(mn[0]+mx[0]),cy=0.5*(mn[1]+mx[1]),cz=0.5*(mn[2]+mx[2]);
           const r=0.5*Math.hypot(mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2]);
-          const dist=Math.max(1e-3,Math.hypot(cx-camPos[0],cy-camPos[1],cz-camPos[2])-r*0.5);
           const worldScale=mesh.frameWorld?Math.max(Math.hypot(mesh.frameWorld[0],mesh.frameWorld[1],mesh.frameWorld[2]),Math.hypot(mesh.frameWorld[4],mesh.frameWorld[5],mesh.frameWorld[6]),Math.hypot(mesh.frameWorld[8],mesh.frameWorld[9],mesh.frameWorld[10])):1;
-          patchPx=ortho?(fp.avgPatchSize*worldScale*focal*halfH):(fp.avgPatchSize*worldScale*focal*halfH/dist);
+          patchPx=0;
+          for(let vi=0;vi<views.length;vi++){
+            const v=views[vi];
+            let px;
+            if(v.ortho){px=fp.avgPatchSize*worldScale*v.focal*v.halfH;}
+            else{const dist=Math.max(1e-3,Math.hypot(cx-v.camPos[0],cy-v.camPos[1],cz-v.camPos[2])-r*0.5);px=fp.avgPatchSize*worldScale*v.focal*v.halfH/dist;}
+            if(px>patchPx)patchPx=px;
+          }
           const want=Math.max(1,Math.min(fp.fullLod,Math.ceil(patchPx/8)));
           for(let i=fp.lodLevels.length-1;i>=0;i--){if(fp.lodLevels[i]>=want){chosen=fp.lodLevels[i];break;}}
-          if(chosen===fp.activeLod)continue;
-          if(chosen<fp.activeLod&&patchPx>chosen*10)continue;
-          if(chosen>fp.activeLod&&patchPx<fp.activeLod*6)continue;
-        }else if(chosen===fp.activeLod){continue;}
+          if(chosen===fp.activeLod){fastPatchLodPending.delete(fp);continue;}
+          if(chosen<fp.activeLod&&patchPx>chosen*10){fastPatchLodPending.delete(fp);continue;}
+          if(chosen>fp.activeLod&&patchPx<fp.activeLod*6){fastPatchLodPending.delete(fp);continue;}
+        }else if(chosen===fp.activeLod){fastPatchLodPending.delete(fp);continue;}
         const cached=fp.lods.get(chosen);
         if(cached){
+          fastPatchLodPending.delete(fp);
           bindFastPatchLodToMesh(gpu,mesh,cached);
+          switched=true;
           if(cached.controlStamp!==fp.controlStamp){
+            writeFastPatchInfo(gpu,cached.info,fp.bounds||{min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax});
             dispatchFastPatchLod(gpu,fp,cached);cached.controlStamp=fp.controlStamp;
             if(!cached.useAnalyticNormals){
               const space=scene,stamp=fp.controlStamp;
-              computeFastPatchNormals(gpu,mesh,cached,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.controlStamp===stamp).then(ok=>{if(ok&&scene===space&&mesh.fastPatch===fp&&fp.activeLod===cached.subdiv){sceneFrameDirty=true;draw(true);}}).catch(editError);
+              computeFastPatchNormals(gpu,mesh,cached,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.controlStamp===stamp).then(ok=>{if(ok&&scene===space&&mesh.fastPatch===fp&&fp.activeLod===cached.subdiv){sceneFrameDirty=true;draw(true,single&&!FrameViewWindows.size,true);}}).catch(editError);
             }
           }
           if(gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
         }else if(!fastPatchLodBuilding.has(fp)){
-          fastPatchLodBuilding.add(fp);
-          const level=chosen,scale=level/Math.max(1,fp.fullLod),space=scene,isCad=fp.mode==='cad';
-          (async()=>{
-            try{
-              const comp=compileFastPatchTopology(fp.data,fp.resolvedCells,{mode:fp.mode,subdiv:fp.subdiv,lodScale:scale,patchUV:fp.patchUV});
-              const lodGPU=await buildFastPatchLodGPU(gpu,comp,{edgeTablesBuf:fp.edgeTablesBuf,cageVertsBuf:fp.cageVertsBuf,cageEdgesBuf:fp.cageEdgesBuf},isCad,!isCad);
-              lodGPU.subdiv=level;
-              if(scene!==space||mesh.fastPatch!==fp){for(const b of lodGPU.buffers)releaseGPU(b);return;}
-              dispatchFastPatchLod(gpu,fp,lodGPU);lodGPU.controlStamp=fp.controlStamp;
-              if(isCad){
-                const ok=await computeFastPatchNormals(gpu,mesh,lodGPU,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp);
-                if(!ok){for(const b of lodGPU.buffers)releaseGPU(b);return;}
-              }
-              if(scene!==space||mesh.fastPatch!==fp){for(const b of lodGPU.buffers)releaseGPU(b);return;}
-              fp.lods.set(level,lodGPU);mesh.buffers.push(...lodGPU.buffers);
-              if(mesh.wireHighlightDisplay)applyFastPatchWireTable(gpu,mesh,lodGPU,mesh.wireHighlightDisplay);
-              if(fp.autoLod&&!fp.pinnedFullCamKey&&fastPatchFullLodLocks===0){sceneFrameDirty=true;draw(true);}
-            }finally{fastPatchLodBuilding.delete(fp);}
-          })().catch(editError);
+          fastPatchLodPending.set(fp,{gpu,mesh,fp,level:chosen,space:scene});
+          scheduleFastPatchLodFlush();
         }
       }
+      return switched;
     }
     function frameNodePatchUV(n,resolvedCells){
       const tag=n?.tags?.find(t=>t.kind==='uv');
@@ -45864,8 +45949,18 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       if(!plan.curves)prepareNavigationCurves(plan);const c=splineProjection(plan.curves,key,plan.curves.world);
       return queryNavigationTree(plan.curves.tree,n=>splineNavigationBoxHit(null,c,x,y,8,n,true));
     }
-    function splineNavigationPoint(x,y){if(!scene||!splineDisplays.size)return null;const ray=cameraRay(x,y),projectionKey=splineProjectionKey();let best=null;
-      for(const d of navigationDisplays(x,y,projectionKey)){const owner=frameNodeByHash(d.hash);if(!splineShown(d)||d.generated&&!['isoparms','solid-isoparms','render-isoparms'].includes(shadingMode)&&!(selected.has(owner?.id)&&FrameSpline.isEditable(owner)&&['vertex','edge'].includes(elementMode)))continue;const m=objectWorld(d.hash);
+    function splineNavigationPoint(x,y,skipCovered=false){if(!scene||!splineDisplays.size)return null;const ray=cameraRay(x,y),projectionKey=splineProjectionKey();let best=null,surfaces=null;
+      for(const d of navigationDisplays(x,y,projectionKey)){const owner=frameNodeByHash(d.hash);if(!splineShown(d)||d.generated&&!['isoparms','solid-isoparms','render-isoparms'].includes(shadingMode)&&!(selected.has(owner?.id)&&FrameSpline.isEditable(owner)&&['vertex','edge'].includes(elementMode)))continue;
+        if(skipCovered&&scene.meshes?.length){
+          if(!surfaces){surfaces=new Map();for(const sm of scene.meshes)if(!sm.replicaMatrix&&sm.frameVisible!==false)surfaces.set(sm.hashId,sm);}
+          const surf=surfaces.get(d.hash)||surfaces.get(FrameSpline.patchOwner?.(owner)?.nativeHash);
+          if(surf&&!materialTransparent(surf)){
+            if(d.generated&&!d.booleanSeamOnly)continue;
+            const src=surf.patchCage?.sources.get(d.hash);
+            if(src&&d.ranges&&src.filled.size>=d.ranges.size)continue;
+          }
+        }
+        const m=objectWorld(d.hash);
         const cache=splineProjection(d,projectionKey);if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;for(const [segment,samples]of navigationSegmentRows(d,cache,x,y)){const p=projectedSplineSegment(cache,segment,samples);for(let i=3;i<p.length;i+=3){const ax=p[i-3],ay=p[i-2],dx=p[i]-ax,dy=p[i+1]-ay,t=Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy||1))),distance=Math.hypot(x-ax-t*dx,y-ay-t*dy);if(distance>8)continue;let u=t;if(!frameViewKind(viewIndex)){const za=p[i-1],zb=p[i+2];if(za<=0||zb<=0)continue;u=t*za/((1-t)*zb+t*za);}const a=FM.point(m,samples[i/3-1].position),b=FM.point(m,samples[i/3].position),point=a.map((v,k)=>v+(b[k]-v)*u),normalized=point.map((v,k)=>(v-scene.center[k])*scene.scale),depth=FM.dot(FM.sub(normalized,ray.origin),ray.direction)/FM.dot(ray.direction,ray.direction);if(depth>0&&(!best||depth<best.depth))best={point,depth,distance,hash:d.hash,segment};}}
       }return best;
     }
