@@ -148,7 +148,7 @@ try{
       sequences:['s0','s1','s2','s3','s4','s5','s6'].map((s,i)=>({id:'q'+i,closed:false,first:({s0:'v0',s1:'v2',s2:'v4',s3:'v0',s4:'v1',s5:'v2',s6:'v3'})[s],segments:[s]}))
     };
     await frameAI.call('spline.replace',{id:sp.hash,data});
-    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'FastLimb',inputs:[sp.hash],params:{fsubdivision:6}});
+    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'FastLimb',inputs:[sp.hash],params:{mode:'organic',subdivision:6}});
     const baked=await frameAI.call('morph.importSkeleton',{id:patch.hash,base64:b64,name:'bend.glb',samples:5,frameStart:0,frameEnd:40,mode:'keyframes'});
     await frameAI.call('animation.seek',{frame:40});
     const after=await frameAI.call('spline.inspect',{id:sp.hash});
@@ -160,8 +160,8 @@ try{
       inPlace:bi.inPlace===true,backend:bi.backend
     };
   },glbB64);
-  check('Skeletal GLB bakes onto fast spline_patch with rotated cubic handles & synchronous in-place GPU Morph',
-    skelPatchRes.domain==='spline'&&skelPatchRes.v4[0]<-80&&skelPatchRes.s5_hb[0]>20&&skelPatchRes.inPlace&&skelPatchRes.backend==='gpu-rmf-patch',skelPatchRes);
+  check('Skeletal GLB bakes onto organic spline_patch with rotated cubic handles & synchronous in-place GPU Morph',
+    skelPatchRes.domain==='spline'&&skelPatchRes.v4[0]<-80&&skelPatchRes.s5_hb[0]>20&&skelPatchRes.inPlace&&skelPatchRes.backend==='gpu-organic-patch',skelPatchRes);
 
   // 3. Spline Cage Vertex-Mass Physics + Handle Rotation + Ground/Collider + HASH Round-trip
   const physRes=await page.evaluate(async()=>{
@@ -181,7 +181,7 @@ try{
     for(let r=0;r<=2;r++)for(let c=0;c<2;c++)addE(vid(r,c),vid(r,c+1));
     for(let r=0;r<2;r++)for(let c=0;c<=2;c++)addE(vid(r,c),vid(r+1,c));
     await frameAI.call('spline.replace',{id:sp.hash,data:{version:2,approximation:{angle:10},next,vertices,segments,sequences,freeHandles:{}}});
-    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'ClothPatch',inputs:[sp.hash],params:{fsubdivision:6}});
+    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'ClothPatch',inputs:[sp.hash],params:{mode:'organic',subdivision:6}});
     await frameAI.call('physics.configure',{id:patch.hash,enabled:true,defaultMass:1.0,gravity:[0,-9810,0],damping:0.05,stiffness:0.95,bendStiffness:0.2,substeps:6,groundY:10});
     await frameAI.call('physics.setMasses',{id:patch.hash,masses:{v0_0:0,v0_1:0,v0_2:0}});
     const beforeInsp=await frameAI.call('physics.inspect',{id:patch.hash});
@@ -210,7 +210,7 @@ try{
     await frameAI.call('scene.new');
     const cube=await frameAI.call('scene.create',{type:'cube',params:{'size x':120,'size y':120,'size z':120}});
     const patch=await frameAI.call('scene.convert',{id:cube.hash});
-    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:4}});
+    await frameAI.call('scene.update',{id:patch.hash,params:{mode:'organic',subdivision:4}});
     const mat=await frameAI.call('material.create',{name:'RefitRed',params:{h:0,s:90,l:50}});
     await frameAI.call('material.assign',{id:patch.hash,material:mat.uid});
     await frameAI.call('view.set',{index:0,single:true,mode:'object',shading:'solid-isoparms',focus:patch.hash});

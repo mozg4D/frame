@@ -554,7 +554,7 @@ try{
     const tMegaStart=performance.now();
     const megaPatch=await frameAI.call('scene.create',{
       type:'spline_patch',name:'MegaSurface_2500Patches',parent:gMega,inputs:[spMega],
-      params:{fsubdivision:0,'auto lod':false}
+      params:{mode:'cad','auto lod':true}
     });
     const megaBuildMs=performance.now()-tMegaStart;
     await assign(megaPatch.hash,matMega);
@@ -646,7 +646,7 @@ try{
     });
     const nastyPatch=await frameAI.call('scene.create',{
       type:'spline_patch',name:'NastySurface_10x10_MixedCurvature',parent:gNasty,inputs:[spNasty],
-      params:{fsubdivision:0,'auto lod':false}
+      params:{mode:'cad','auto lod':true}
     });
     await assign(nastyPatch.hash,matNasty);
     await place(nastyPatch.hash,[-1250,20,1550]);
