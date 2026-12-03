@@ -111,6 +111,57 @@ export async function retopologyBrowserChecks(page){
   check('Flat 800-tri plane at 1000x world scale collapses all interior vertices to minimal boundary triangulation',
     flatRet.report.inputTriangles===800&&flatRet.report.outputTriangles<=82&&flatRet.report.maxDeviation<0.05,flatRet.report);
 
+  // 6. Beveled Flat Board (smoothly connected flat top + R=4mm rounded bevels): flat top & straight bevel collapse cleanly with bounded valence!
+  await call('scene.new');
+  const bV=[],bI=[];
+  const bN=24,bL=240,bW=60,bR=4,bH=20;
+  const bProf=[
+    [-bW/2-bR,-bH],[-bW/2-bR,-bR],
+    [-bW/2-bR*Math.cos(Math.PI/6),-bR+bR*Math.sin(Math.PI/6)],
+    [-bW/2-bR*Math.cos(Math.PI/3),-bR+bR*Math.sin(Math.PI/3)],
+    [-bW/2,0],[bW/2,0],
+    [bW/2+bR*Math.cos(Math.PI/3),-bR+bR*Math.sin(Math.PI/3)],
+    [bW/2+bR*Math.cos(Math.PI/6),-bR+bR*Math.sin(Math.PI/6)],
+    [bW/2+bR,-bR],[bW/2+bR,-bH]
+  ];
+  for(let i=0;i<=bN;i++){
+    const z=(i/bN-0.5)*bL;
+    for(let j=0;j<bProf.length;j++)bV.push(bProf[j][0],bProf[j][1],z);
+  }
+  for(let i=0;i<bN;i++)for(let j=0;j<bProf.length-1;j++){
+    const a=i*bProf.length+j,b=a+1,c=(i+1)*bProf.length+j,d=c+1;
+    if(j===4)bI.push(a,c,b,b,c,d);
+    else{
+      const m=bV.length/3;
+      bV.push((bV[a*3]+bV[b*3]+bV[c*3]+bV[d*3])*0.25,(bV[a*3+1]+bV[b*3+1]+bV[c*3+1]+bV[d*3+1])*0.25,(bV[a*3+2]+bV[b*3+2]+bV[c*3+2]+bV[d*3+2])*0.25);
+      bI.push(a,c,m,c,d,m,d,b,m,b,a,m);
+    }
+  }
+  const board=await call('mesh.create',{name:'Beveled Flat Board',vertices:bV,indices:bI});
+  const boardRet=await call('mesh.retopologize',{id:board.hash,angle:12,deviation:0.5,smooth:10});
+  check('Smoothly connected flat board with R=4mm bevel collapses aggressively without sunburst hubs',
+    boardRet.report.inputTriangles===816&&boardRet.report.outputTriangles<=300&&boardRet.report.lockedEdgesPreserved===boardRet.report.lockedEdges&&boardRet.report.maxValence<=14,
+    boardRet.report);
+
+  // 7. Smooth mm suppresses >44-deg noisy micro-bump facets during retopology while preserving outer boundaries!
+  await call('scene.new');
+  const nV=[],nI=[],nN=24;
+  for(let j=0;j<=nN;j++)for(let i=0;i<=nN;i++){
+    const x=(i/nN-0.5)*200,z=(j/nN-0.5)*200;
+    const interior=i>1&&i<nN-1&&j>1&&j<nN-1;
+    // Sharp micro-sawtooth corrugation (>55 deg dihedral > 44 deg creaseAngle, amplitude 3.5 mm)
+    const y=interior?(i%2===0?3.5:-3.5):0;
+    nV.push(x,y,z);
+  }
+  for(let j=0;j<nN;j++)for(let i=0;i<nN;i++){const a=j*(nN+1)+i,b=a+1,c=a+nN+1,d=c+1;nI.push(a,c,b,b,c,d);}
+  const noisySlab=await call('mesh.create',{name:'Noisy Slab',vertices:nV,indices:nI});
+  const rawRet=await call('mesh.retopologize',{id:noisySlab.hash,angle:12,deviation:4.5,smooth:0});
+  await call('edit.history',{action:'undo'});
+  const smoothRet=await call('mesh.retopologize',{id:noisySlab.hash,angle:12,deviation:4.5,smooth:25});
+  check('Smooth mm suppresses >44-deg micro-bump noise and collapses noisy flat slab far more cleanly than smooth=0',
+    rawRet.report.outputTriangles>800&&smoothRet.report.sheets===1&&smoothRet.report.outputTriangles<160&&smoothRet.report.lockedEdgesPreserved===smoothRet.report.lockedEdges,
+    {rawTris:rawRet.report.outputTriangles,smoothTris:smoothRet.report.outputTriangles,rawSheets:rawRet.report.sheets,smoothSheets:smoothRet.report.sheets});
+
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__retopoGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});
   return {pass:true,checks,errors,gpu};
