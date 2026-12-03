@@ -1,0 +1,243 @@
+#pragma once
+
+#include "shared/frame_pbr.slang"
+
+// Shared Frame Native DX12 (SM 6.6 Bindless) shader structs & math.
+// Every struct layout matches C++ static_assert sizes exactly.
+
+struct FrameConstants {
+    float4x4 viewProjCameraRel;      // 64B
+    float4x4 invViewProjCameraRel;   // 64B
+    float4x4 prevViewProjCameraRel;  // 64B
+    float4x4 viewCameraRel;          // 64B
+    float4x4 prevViewCameraRel;      // 64B (total 320B)
+
+    float4   frustumPlanes[6];       // 96B (total 416B)
+
+    float4   cameraOffsetGpuOrigin;     // xyz = camPos - gpuOrigin, w = nearPlane
+    float4   prevCameraOffsetGpuOrigin; // xyz = prev (camPos - gpuOrigin), w = fovYRad
+    float4   cameraWorldPosFrac;        // xyz = camPos wrapped for grid phase, w = timeSec
+    float4   viewportSize;              // x = W, y = H, z = 1/W, w = 1/H
+    float4   hizParams;                 // x = hizW, y = hizH, z = hizMips, w = enableHiZ
+    float4   projParams;                // x = P00, y = P11, z = prevP00, w = prevP11 (total 512B)
+
+    uint4    counts;                    // x = instanceCount, y = maxAmpItems, z = shadingMode, w = frameIdx
+    uint4    bindless0;                 // x = instancesSrv, y = meshesSrv, z = verticesSrv, w = meshletsSrv
+    uint4    bindless1;                 // x = meshletVertsSrv, y = meshletTrisSrv, z = hizSrv, w = visBufSrv
+    uint4    bindless2;                 // x = depthSrv, y = colorOutUav, z = motionOutUav, w = pickPixelPacked
+    // Total = 576 bytes (padded cleanly for CBV)
+};
+
+ConstantBuffer<FrameConstants> gFrame : register(b1);
+
+SamplerState gSampLinearClamp : register(s0);
+SamplerState gSampPointClamp  : register(s1);
+SamplerState gSampLinearWrap  : register(s2);
+SamplerState gSampMinClamp    : register(s3);
+
+struct GpuInstanceData {
+    float4 r0;
+    float4 r1;
+    float4 r2;
+    float4 sphereGpuOrigin; // xyz relative to gpuOrigin, w = world radius
+    uint   meshIndex;
+    uint   colorRgba8;
+    uint   flagsAndMaterial;
+    uint   entityRaw;
+};
+
+struct GpuMeshDesc {
+    uint vertexBase;
+    uint meshletBase;
+    uint meshletCount;
+    uint meshletVertexBase;
+    uint meshletTriangleBase;
+    uint totalTriangles;
+    uint pad0;
+    uint pad1;
+};
+
+struct GpuVertex {
+    float3 pos;
+    uint   octNormal;
+    float2 uv;
+    uint   edgeFlags;
+    uint   pad;
+};
+
+struct GpuMeshlet {
+    uint   vertexOffset;
+    uint   triangleOffset;
+    uint   vertexCount;
+    uint   triangleCount;
+    float3 boundCenter;
+    float  boundRadius;
+    float3 coneAxis;
+    float  coneCutoff;
+};
+
+// One Amplification Shader workgroup item (handles up to 32 consecutive meshlets of one instance)
+struct AmpWorkItem {
+    uint instanceIdx;
+    uint meshletLocalOffset;
+    uint meshletCount;
+    uint pad;
+};
+
+struct PickResult {
+    uint  entityRaw;
+    uint  instanceIdx;
+    uint  meshletAndTri;
+    float depth;
+    float3 hitPosCamRel;
+    uint  hitValid;
+};
+
+struct UiQuad {
+    float4 rectPx;       // x0, y0, x1, y1 in physical pixels
+    float4 uvRect;       // u0, v0, u1, v1 (for text/image)
+    float4 clipRectPx;   // x0, y0, x1, y1 scissor
+    uint   colorRgba8;
+    uint   borderRgba8;
+    float  radiusPx;
+    float  borderWidthPx;
+    uint   kindAndTex;   // bits [0..7]: 0=SolidRect, 1=TextGlyph, 2=ColorPreview; bits [8..31]: srvIdx
+    uint   pad0;
+    uint   pad1;
+    uint   pad2;
+};
+
+static const uint kEntityVisible  = 1u << 0;
+static const uint kEntitySelected = 1u << 1;
+static const uint kEntityHovered  = 1u << 2;
+static const uint kInvalidVisId   = 0xFFFFFFFFu;
+static const uint kAmpDispatchDimX = 1024u;
+
+inline float3 transformPointGpuOrigin(GpuInstanceData inst, float3 p) {
+    return float3(
+        dot(inst.r0.xyz, p) + inst.r0.w,
+        dot(inst.r1.xyz, p) + inst.r1.w,
+        dot(inst.r2.xyz, p) + inst.r2.w
+    );
+}
+
+inline float3 transformVectorWorld(GpuInstanceData inst, float3 v) {
+    return float3(
+        dot(inst.r0.xyz, v),
+        dot(inst.r1.xyz, v),
+        dot(inst.r2.xyz, v)
+    );
+}
+
+inline float3 transformNormalWorld(GpuInstanceData inst, float3 n) {
+    // Cofactor / inverse-transpose of 3x3 linear matrix handles non-uniform scale & shear accurately
+    float3 c0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
+    float3 c1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
+    float3 c2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
+    float3 r0 = cross(c1, c2);
+    float3 r1 = cross(c2, c0);
+    float3 r2 = cross(c0, c1);
+    float det = dot(c0, r0);
+    float signDet = det < 0.0f ? -1.0f : 1.0f;
+    float3 wn = r0 * n.x + r1 * n.y + r2 * n.z;
+    return normalize(wn * signDet);
+}
+
+inline float3 unpackOctNormal(uint packed) {
+    return frameUnpackOctNormal16(packed);
+}
+
+inline float4 unpackRgba8(uint c) {
+    return float4(
+        float(c & 0xFFu),
+        float((c >> 8) & 0xFFu),
+        float((c >> 16) & 0xFFu),
+        float((c >> 24) & 0xFFu)
+    ) * (1.0f / 255.0f);
+}
+
+inline bool frustumTestSphere(float3 centerCamRel, float radius) {
+    [unroll]
+    for (int i = 0; i < 5; ++i) {
+        float4 p = gFrame.frustumPlanes[i];
+        if (dot(p.xyz, centerCamRel) + p.w < -radius) return false;
+    }
+    return true;
+}
+
+// Analytical perspective sphere screen-space AABB projection (Mara & McGuire 2013)
+// View space is right-handed (-Z forward). Returns true if valid in front of near plane.
+inline bool projectSphereToUv(float3 viewCenter, float radius, float P00, float P11, float nearPlane,
+                              out float4 outUvRect, out float outNearestRevZ) {
+    float z = -viewCenter.z; // Positive distance forward
+    if (z - radius <= nearPlane) {
+        outUvRect = float4(0.0f, 0.0f, 1.0f, 1.0f);
+        outNearestRevZ = 1.0f;
+        return false; // Straddles near plane -> cannot Hi-Z cull
+    }
+
+    float3 c = float3(viewCenter.x, viewCenter.y, z);
+    float2 cx = float2(c.x, c.z);
+    float  vx2 = dot(cx, cx) - radius * radius;
+    float  vx = sqrt(max(vx2, 1e-6f));
+    float  minX = (vx * c.x - radius * c.z) / (vx * c.z + radius * c.x);
+    float  maxX = (vx * c.x + radius * c.z) / (vx * c.z - radius * c.x);
+
+    float2 cy = float2(c.y, c.z);
+    float  vy2 = dot(cy, cy) - radius * radius;
+    float  vy = sqrt(max(vy2, 1e-6f));
+    float  minY = (vy * c.y - radius * c.z) / (vy * c.z + radius * c.y);
+    float  maxY = (vy * c.y + radius * c.z) / (vy * c.z - radius * c.y);
+
+    // Handle silhouette crossing behind eye (denominator flip)
+    if (vx * c.z + radius * c.x <= 0.0f) minX = -10.0f;
+    if (vx * c.z - radius * c.x <= 0.0f) maxX =  10.0f;
+    if (vy * c.z + radius * c.y <= 0.0f) minY = -10.0f;
+    if (vy * c.z - radius * c.y <= 0.0f) maxY =  10.0f;
+
+    // Convert NDC [-1, 1] to DX12 texture UV [0, 1] (top-left origin: V flips Y)
+    float u0 = saturate(minX * P00 * 0.5f + 0.5f);
+    float u1 = saturate(maxX * P00 * 0.5f + 0.5f);
+    float v0 = saturate(0.5f - maxY * P11 * 0.5f);
+    float v1 = saturate(0.5f - minY * P11 * 0.5f);
+
+    outUvRect = float4(u0, v0, u1, v1);
+    outNearestRevZ = saturate(nearPlane / max(z - radius, nearPlane));
+    return true;
+}
+
+inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat, float P00, float P11) {
+    if (gFrame.hizParams.w < 0.5f || gFrame.bindless1.z == kInvalidVisId) return false;
+    float3 viewPos = mul((float3x3)viewMat, centerCamRel);
+    float4 uvRect;
+    float nearestRevZ;
+    if (!projectSphereToUv(viewPos, radius, P00, P11, gFrame.cameraOffsetGpuOrigin.w, uvRect, nearestRevZ)) {
+        return false;
+    }
+
+    float2 hizDim = gFrame.hizParams.xy;
+    float2 rectSizePx = max((uvRect.zw - uvRect.xy) * hizDim, float2(1.0f, 1.0f));
+    float maxDim = max(rectSizePx.x, rectSizePx.y);
+    float mip = clamp(ceil(log2(maxDim)), 0.0f, max(gFrame.hizParams.z - 1.0f, 0.0f));
+
+    Texture2D<float> hizTex = ResourceDescriptorHeap[gFrame.bindless1.z];
+    float d0 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.x, uvRect.y), mip);
+    float d1 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.z, uvRect.y), mip);
+    float d2 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.x, uvRect.w), mip);
+    float d3 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.z, uvRect.w), mip);
+    float minDepth = min(min(d0, d1), min(d2, d3));
+
+    // In Reverse-Z, smaller depth means farther. If our nearest point is strictly farther than the farthest occluder -> occluded!
+    return nearestRevZ < minDepth;
+}
+
+inline float3 hashColor(uint seed) {
+    uint h = seed * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    float r = float(h & 0xFFu) / 255.0f;
+    float g = float((h >> 8u) & 0xFFu) / 255.0f;
+    float b = float((h >> 16u) & 0xFFu) / 255.0f;
+    return lerp(float3(0.25f, 0.25f, 0.25f), float3(0.95f, 0.95f, 0.95f), float3(r, g, b));
+}
+// agxToneMap() is provided by shared/frame_pbr.slang (exact match to index.html AgX + punchy look).

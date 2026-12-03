@@ -1,0 +1,152 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "gpu/dx12_context.hpp"
+#include "scene/scene_store.hpp"
+#include "scene/viewport_camera.hpp"
+
+#include <array>
+#include <filesystem>
+#include <vector>
+
+namespace frame::render {
+
+enum class ShadingMode : u32 {
+    Solid         = 0,
+    SolidWire     = 1,
+    Meshlets      = 2,
+    MotionVectors = 3,
+    Curvature     = 4,
+};
+
+struct PickResultCpu {
+    u32   entityRaw     = 0;
+    u32   instanceIdx   = kInvalidU32;
+    u32   meshletAndTri = 0;
+    f32   depth         = 0.0f;
+    Vec3f hitPosCamRel{};
+    u32   hitValid      = 0;
+};
+static_assert(sizeof(PickResultCpu) == 32);
+
+struct CullStats {
+    u32 totalInstances    = 0;
+    u32 pass1Instances    = 0;
+    u32 pass2Instances    = 0;
+    u32 occludedRetested  = 0;
+    u32 totalVisMeshlets  = 0;
+    u32 pass1AmpItems     = 0;
+    u32 pass2AmpItems     = 0;
+};
+
+// Per-viewport GPU render targets (owned per main/detached window so every window has its own VisBuf/Depth/HiZ)
+struct ViewportTargets {
+    u32 width  = 0;
+    u32 height = 0;
+    u32 hizW   = 0;
+    u32 hizH   = 0;
+    u32 hizMips = 0;
+
+    gpu::GpuTexture visBuf;    // R32G32_UINT (InstanceID | Meshlet+TriID)
+    gpu::GpuTexture depthBuf;  // D32_FLOAT (Reverse-Z)
+    gpu::GpuTexture hizTex;    // R32_FLOAT mip chain (Min-depth pyramid)
+    gpu::GpuTexture colorTex;  // R8G8B8A8_UNORM shaded viewport output
+    gpu::GpuTexture motionTex; // R16G16_FLOAT motion vectors (DLSS-RR ready)
+
+    bool hizValid = false;
+
+    void resize(gpu::Dx12Context& ctx, u32 w, u32 h);
+    void destroy(gpu::Dx12Context& ctx);
+};
+
+class VisBufRenderer {
+public:
+    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
+    void shutdown();
+
+    // Uploads all meshletized assets into the unified bindless mega-heap.
+    void uploadMeshes(std::span<const MeshletizedMesh> meshes);
+
+    // Syncs SceneStore GPU instances into VRAM (0 bytes copied on camera orbit!).
+    void syncInstances(ID3D12GraphicsCommandList7* cmd,
+                       u32 frameIdx,
+                       const std::vector<GpuInstanceData>& cpuInstances,
+                       bool fullUpload,
+                       const std::vector<u32>& dirtySlots);
+
+    // Records complete GPU-driven frame into `targets` and blits `colorTex` to `dstBackBuffer`.
+    // Leaves `dstBackBuffer` in D3D12_BARRIER_LAYOUT_RENDER_TARGET for UI composition.
+    void renderViewport(ID3D12GraphicsCommandList7* cmd,
+                        u32 frameIdx,
+                        ViewportTargets& targets,
+                        ID3D12Resource* dstBackBuffer,
+                        const ViewportCamera& camera,
+                        Vec3d gpuOrigin,
+                        u32 instanceCount,
+                        ShadingMode mode,
+                        bool enableHiZ,
+                        u32 cursorX,
+                        u32 cursorY,
+                        f32 timeSec);
+
+    // Reads completed pick result and GPU cull stats from the previous frame slot (zero stall!).
+    void readCompletedReadbacks(u32 frameIdx);
+
+    const PickResultCpu& lastPick() const { return lastPick_; }
+    const CullStats&     lastCullStats() const { return lastCullStats_; }
+
+    // Synchronously reads back `targets.colorTex` into RGBA8 CPU memory (for automated tests/screenshots).
+    std::vector<u8> readbackColorRgbaSync(ViewportTargets& targets);
+
+private:
+    void createPipelines(const std::filesystem::path& shaderDir);
+    void createWorkingBuffers();
+    void buildHiZ(ID3D12GraphicsCommandList7* cmd, ViewportTargets& targets);
+
+    gpu::Dx12Context* ctx_ = nullptr;
+
+    // Pipelines (Direct DX12 PSOs)
+    gpu::ComPtr<ID3D12PipelineState> psoCullInstances_;
+    gpu::ComPtr<ID3D12PipelineState> psoFinalizeIndirect_;
+    gpu::ComPtr<ID3D12PipelineState> psoVisBufMesh_;
+    gpu::ComPtr<ID3D12PipelineState> psoHizMip0_;
+    gpu::ComPtr<ID3D12PipelineState> psoHizDownsample_;
+    gpu::ComPtr<ID3D12PipelineState> psoVisBufShade_;
+    gpu::ComPtr<ID3D12PipelineState> psoPick_;
+
+    gpu::ComPtr<ID3D12CommandSignature> cmdSigDispatchMesh_;
+    gpu::ComPtr<ID3D12CommandSignature> cmdSigDispatchCompute_;
+
+    // Unified bindless geometry mega-buffers
+    gpu::GpuBuffer meshesBuf_;
+    gpu::GpuBuffer verticesBuf_;
+    gpu::GpuBuffer meshletsBuf_;
+    gpu::GpuBuffer meshletVertsBuf_;
+    gpu::GpuBuffer meshletTrisBuf_;
+
+    // Instance buffer (up to 1,048,576 instances = 80 MB capacity)
+    gpu::GpuBuffer instancesBuf_;
+    u32            instanceCapacity_ = 0;
+
+    // GPU-driven culling working buffers
+    static constexpr u32 kMaxAmpWorkItems = 1048576u; // Covers >33M visible meshlets
+    static constexpr u32 kMaxOccludedList = 1048576u;
+
+    gpu::GpuBuffer ampItemsBuf_;
+    gpu::GpuBuffer occludedListBuf_;
+    gpu::GpuBuffer countersBuf_;      // 32 bytes
+    gpu::GpuBuffer indirectArgsBuf_;  // 48 bytes
+    gpu::GpuBuffer zero32Buf_;        // 32 bytes static zeros for fast Clear
+    gpu::GpuBuffer pickResultBuf_;    // 32 bytes GPU UAV
+
+    // Per-frame readback buffers (64 bytes: 32B counters + 32B pick result)
+    std::array<gpu::GpuBuffer, gpu::kFramesInFlight> readbackBufs_{};
+    std::array<bool, gpu::kFramesInFlight>           readbackWritten_{false, false};
+
+    PickResultCpu lastPick_{};
+    CullStats     lastCullStats_{};
+};
+
+} // namespace frame::render

@@ -1,0 +1,317 @@
+#include "gpu/win32_window.hpp"
+
+#include <dwmapi.h>
+#include <windowsx.h>
+
+#include <cmath>
+
+namespace frame::gpu {
+
+namespace {
+constexpr wchar_t kWindowClassName[] = L"FrameNativeWindowClass";
+bool gClassRegistered = false;
+} // namespace
+
+void Win32Window::initProcessDpiAwareness() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+}
+
+bool Win32Window::pumpMessages() {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) return false;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return true;
+}
+
+bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show) {
+    ctx_ = &ctx;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+
+    if (!gClassRegistered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize        = sizeof(wc);
+        wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        wc.lpfnWndProc   = &Win32Window::wndProc;
+        wc.hInstance     = hInst;
+        wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kWindowClassName;
+        if (!RegisterClassExW(&wc)) return false;
+        gClassRegistered = true;
+    }
+
+    // Estimate primary monitor DPI before window creation
+    HDC screenDc = GetDC(nullptr);
+    const int initDpi = screenDc ? GetDeviceCaps(screenDc, LOGPIXELSX) : 96;
+    if (screenDc) ReleaseDC(nullptr, screenDc);
+    dpiScale_ = static_cast<f32>(initDpi) / 96.0f;
+
+    const int physW = static_cast<int>(std::lround(widthDip * dpiScale_));
+    const int physH = static_cast<int>(std::lround(heightDip * dpiScale_));
+    RECT rc{0, 0, physW, physH};
+    AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, static_cast<UINT>(initDpi));
+
+    hwnd_ = CreateWindowExW(
+        0,
+        kWindowClassName,
+        title.c_str(),
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        nullptr,
+        nullptr,
+        hInst,
+        this);
+
+    if (!hwnd_) return false;
+
+    // Dark Windows 11 title bar matching Frame aesthetic
+    BOOL darkMode = TRUE;
+    DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
+
+    const UINT actualDpi = GetDpiForWindow(hwnd_);
+    dpiScale_ = static_cast<f32>(actualDpi) / 96.0f;
+
+    RECT clientRc{};
+    GetClientRect(hwnd_, &clientRc);
+    width_  = static_cast<u32>(std::max<LONG>(clientRc.right - clientRc.left, 1));
+    height_ = static_cast<u32>(std::max<LONG>(clientRc.bottom - clientRc.top, 1));
+
+    // Create DXGI Flip-Model SwapChain4
+    DXGI_SWAP_CHAIN_DESC1 scd{};
+    scd.Width       = width_;
+    scd.Height      = height_;
+    scd.Format      = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc  = {1, 0};
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = kBackBufferCount;
+    scd.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Scaling     = DXGI_SCALING_NONE;
+    scd.AlphaMode   = DXGI_ALPHA_MODE_IGNORE;
+    scd.Flags       = ctx.caps().tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+
+    ComPtr<IDXGISwapChain1> sc1;
+    DX_CHECK(ctx.factory()->CreateSwapChainForHwnd(ctx.directQueue(), hwnd_, &scd, nullptr, nullptr, &sc1));
+    DX_CHECK(ctx.factory()->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER));
+    DX_CHECK(sc1.As(&swapChain_));
+
+    createBackBufferRtvs();
+    resizedThisFrame_ = true;
+
+    if (show) {
+        ShowWindow(hwnd_, SW_SHOW);
+        UpdateWindow(hwnd_);
+    }
+    return true;
+}
+
+void Win32Window::destroy() {
+    if (ctx_) ctx_->waitIdle();
+    releaseBackBufferRtvs();
+    swapChain_.Reset();
+    if (hwnd_) {
+        SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+    closed_ = true;
+}
+
+void Win32Window::createBackBufferRtvs() {
+    for (u32 i = 0; i < kBackBufferCount; ++i) {
+        DX_CHECK(swapChain_->GetBuffer(i, IID_PPV_ARGS(&backBuffers_[i])));
+        if (rtvSlots_[i] == kInvalidU32) {
+            rtvSlots_[i] = ctx_->rtvHeap().allocate();
+        }
+        D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+        rtvd.Format        = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        ctx_->device()->CreateRenderTargetView(backBuffers_[i].Get(), &rtvd, ctx_->rtvHeap().cpu(rtvSlots_[i]));
+    }
+}
+
+void Win32Window::releaseBackBufferRtvs() {
+    for (u32 i = 0; i < kBackBufferCount; ++i) {
+        backBuffers_[i].Reset();
+        if (ctx_ && rtvSlots_[i] != kInvalidU32) {
+            ctx_->rtvHeap().free(rtvSlots_[i]);
+            rtvSlots_[i] = kInvalidU32;
+        }
+    }
+}
+
+void Win32Window::handleResizeIfNeeded() {
+    if (!pendingResize_ || !swapChain_) return;
+    pendingResize_ = false;
+    if (pendingWidth_ == 0 || pendingHeight_ == 0) {
+        width_ = height_ = 0;
+        return;
+    }
+    if (pendingWidth_ == width_ && pendingHeight_ == height_) return;
+
+    ctx_->waitIdle();
+    releaseBackBufferRtvs();
+    const UINT flags = ctx_->caps().tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    DX_CHECK(swapChain_->ResizeBuffers(kBackBufferCount, pendingWidth_, pendingHeight_, DXGI_FORMAT_R8G8B8A8_UNORM, flags));
+    width_  = pendingWidth_;
+    height_ = pendingHeight_;
+    createBackBufferRtvs();
+    resizedThisFrame_ = true;
+}
+
+void Win32Window::present(bool vsync) {
+    if (!swapChain_ || isMinimized()) return;
+    const UINT syncInterval = vsync ? 1 : 0;
+    const UINT flags        = (!vsync && ctx_->caps().tearingSupported) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    DX_CHECK(swapChain_->Present(syncInterval, flags));
+}
+
+u32 Win32Window::currentBackBufferIndex() const {
+    return swapChain_ ? swapChain_->GetCurrentBackBufferIndex() : 0;
+}
+
+ID3D12Resource* Win32Window::currentBackBuffer() const {
+    return backBuffers_[currentBackBufferIndex()].Get();
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Win32Window::currentRtv() const {
+    return ctx_->rtvHeap().cpu(rtvSlots_[currentBackBufferIndex()]);
+}
+
+void Win32Window::setTitle(const std::wstring& title) {
+    if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
+}
+
+LRESULT CALLBACK Win32Window::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Win32Window* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<Win32Window*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->hwnd_ = hwnd;
+    } else {
+        self = reinterpret_cast<Win32Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) return self->onMessage(msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CLOSE:
+        closed_ = true;
+        return 0;
+
+    case WM_SIZE: {
+        pendingWidth_  = LOWORD(lp);
+        pendingHeight_ = HIWORD(lp);
+        pendingResize_ = true;
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        const UINT newDpi = HIWORD(wp);
+        dpiScale_ = static_cast<f32>(newDpi) / 96.0f;
+        const auto* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd_, nullptr,
+                     suggested->left, suggested->top,
+                     suggested->right - suggested->left, suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+
+    case WM_MOUSEMOVE: {
+        const f32 nx = static_cast<f32>(GET_X_LPARAM(lp));
+        const f32 ny = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.mouseDeltaX += (nx - input_.mouseX);
+        input_.mouseDeltaY += (ny - input_.mouseY);
+        input_.mouseX = nx;
+        input_.mouseY = ny;
+        if (input_.leftDown || input_.rightDown || input_.middleDown) {
+            const f32 dx = nx - input_.pressStartX;
+            const f32 dy = ny - input_.pressStartY;
+            if (dx * dx + dy * dy > 16.0f) input_.dragged = true;
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+        SetCapture(hwnd_);
+        input_.leftDown    = true;
+        input_.dragged     = false;
+        input_.pressStartX = static_cast<f32>(GET_X_LPARAM(lp));
+        input_.pressStartY = static_cast<f32>(GET_Y_LPARAM(lp));
+        return 0;
+
+    case WM_LBUTTONUP:
+        ReleaseCapture();
+        if (input_.leftDown && !input_.dragged) input_.leftClicked = true;
+        input_.leftDown = false;
+        return 0;
+
+    case WM_RBUTTONDOWN:
+        SetCapture(hwnd_);
+        input_.rightDown   = true;
+        input_.dragged     = false;
+        input_.pressStartX = static_cast<f32>(GET_X_LPARAM(lp));
+        input_.pressStartY = static_cast<f32>(GET_Y_LPARAM(lp));
+        return 0;
+
+    case WM_RBUTTONUP:
+        ReleaseCapture();
+        if (input_.rightDown && !input_.dragged) input_.rightClicked = true;
+        input_.rightDown = false;
+        return 0;
+
+    case WM_MBUTTONDOWN:
+        SetCapture(hwnd_);
+        input_.middleDown  = true;
+        input_.dragged     = false;
+        input_.pressStartX = static_cast<f32>(GET_X_LPARAM(lp));
+        input_.pressStartY = static_cast<f32>(GET_Y_LPARAM(lp));
+        return 0;
+
+    case WM_MBUTTONUP:
+        ReleaseCapture();
+        input_.middleDown = false;
+        return 0;
+
+    case WM_MOUSEWHEEL:
+        input_.wheelDelta += static_cast<f32>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<f32>(WHEEL_DELTA);
+        return 0;
+
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        input_.altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if ((lp & (1 << 30)) == 0) {
+            input_.keyPressed = static_cast<u32>(wp);
+        }
+        if (msg == WM_SYSKEYDOWN && wp == VK_MENU) return 0; // Don't steal focus to system menu on Alt-orbit!
+        break;
+
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        input_.altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        break;
+
+    case WM_KILLFOCUS:
+        input_.leftDown = input_.rightDown = input_.middleDown = false;
+        input_.altDown = input_.ctrlDown = input_.shiftDown = false;
+        break;
+
+    default:
+        break;
+    }
+
+    return DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+} // namespace frame::gpu

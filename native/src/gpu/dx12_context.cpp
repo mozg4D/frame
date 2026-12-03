@@ -1,0 +1,732 @@
+#include "gpu/dx12_context.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+
+namespace frame::gpu {
+
+void checkHr(HRESULT hr, const char* expr, const char* file, int line) {
+    if (FAILED(hr)) {
+        std::fflush(stdout);
+        std::fprintf(stderr, "[DX12 ERROR] %s:%d: %s failed (HRESULT=0x%08X)\n",
+                     file, line, expr, static_cast<unsigned>(hr));
+        std::fflush(stderr);
+        std::abort();
+    }
+}
+
+// =============================================================================
+// DescriptorAllocator
+// =============================================================================
+
+void DescriptorAllocator::init(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type, u32 capacity, bool shaderVisible) {
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type           = type;
+    desc.NumDescriptors = capacity;
+    desc.Flags          = shaderVisible ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    DX_CHECK(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)));
+
+    cpuStart_      = heap_->GetCPUDescriptorHandleForHeapStart();
+    gpuStart_      = shaderVisible ? heap_->GetGPUDescriptorHandleForHeapStart() : D3D12_GPU_DESCRIPTOR_HANDLE{};
+    increment_     = device->GetDescriptorHandleIncrementSize(type);
+    capacity_      = capacity;
+    nextFree_      = 0;
+    shaderVisible_ = shaderVisible;
+    freeList_.clear();
+}
+
+void DescriptorAllocator::shutdown() {
+    heap_.Reset();
+    freeList_.clear();
+    nextFree_ = 0;
+    capacity_ = 0;
+}
+
+u32 DescriptorAllocator::allocate() {
+    if (!freeList_.empty()) {
+        const u32 idx = freeList_.back();
+        freeList_.pop_back();
+        return idx;
+    }
+    FRAME_ASSERT_MSG(nextFree_ < capacity_, "Descriptor heap capacity exhausted");
+    return nextFree_++;
+}
+
+void DescriptorAllocator::free(u32 index) {
+    if (index == kInvalidU32 || index >= capacity_) return;
+    freeList_.push_back(index);
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE DescriptorAllocator::cpu(u32 index) const {
+    return {cpuStart_.ptr + static_cast<SIZE_T>(index) * increment_};
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE DescriptorAllocator::gpu(u32 index) const {
+    FRAME_ASSERT(shaderVisible_);
+    return {gpuStart_.ptr + static_cast<UINT64>(index) * increment_};
+}
+
+// =============================================================================
+// GpuProfiler
+// =============================================================================
+
+void GpuProfiler::init(ID3D12Device* device, ID3D12CommandQueue* queue) {
+    u64 freq = 1;
+    DX_CHECK(queue->GetTimestampFrequency(&freq));
+    ticksToMs_ = 1000.0 / static_cast<f64>(freq);
+
+    D3D12_QUERY_HEAP_DESC qd{};
+    qd.Type  = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qd.Count = kMaxTimestamps * kFramesInFlight;
+    DX_CHECK(device->CreateQueryHeap(&qd, IID_PPV_ARGS(&queryHeap_)));
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width            = sizeof(u64) * kMaxTimestamps * kFramesInFlight;
+    rd.Height           = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels        = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    DX_CHECK(device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readbackBuf_)));
+    DX_CHECK(readbackBuf_->Map(0, nullptr, reinterpret_cast<void**>(&mapped_)));
+}
+
+void GpuProfiler::shutdown() {
+    if (readbackBuf_ && mapped_) {
+        readbackBuf_->Unmap(0, nullptr);
+        mapped_ = nullptr;
+    }
+    readbackBuf_.Reset();
+    queryHeap_.Reset();
+}
+
+void GpuProfiler::beginFrame(ID3D12GraphicsCommandList* cmd, u32 frameIdx) {
+    frames_[frameIdx].count = 0;
+    mark(cmd, frameIdx, "FrameStart");
+}
+
+u32 GpuProfiler::mark(ID3D12GraphicsCommandList* cmd, u32 frameIdx, const char* label) {
+    FrameMarks& fm = frames_[frameIdx];
+    if (fm.count >= kMaxTimestamps) return fm.count - 1;
+    const u32 localIdx = fm.count++;
+    fm.labels[localIdx] = label;
+    const u32 globalIdx = frameIdx * kMaxTimestamps + localIdx;
+    cmd->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, globalIdx);
+    return localIdx;
+}
+
+void GpuProfiler::resolve(ID3D12GraphicsCommandList* cmd, u32 frameIdx) {
+    const u32 count = frames_[frameIdx].count;
+    if (count == 0) return;
+    const u32 base = frameIdx * kMaxTimestamps;
+    cmd->ResolveQueryData(
+        queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base, count, readbackBuf_.Get(), base * sizeof(u64));
+}
+
+void GpuProfiler::readCompleted(u32 frameIdx) {
+    const FrameMarks& fm = frames_[frameIdx];
+    if (!mapped_ || fm.count < 2) return;
+    const u64* ts = mapped_ + static_cast<size_t>(frameIdx) * kMaxTimestamps;
+    resolvedTimings_.clear();
+    for (u32 i = 1; i < fm.count; ++i) {
+        const u64 delta = ts[i] >= ts[i - 1] ? (ts[i] - ts[i - 1]) : 0;
+        resolvedTimings_.push_back({fm.labels[i], static_cast<f32>(static_cast<f64>(delta) * ticksToMs_)});
+    }
+    const u64 totalDelta = ts[fm.count - 1] >= ts[0] ? (ts[fm.count - 1] - ts[0]) : 0;
+    totalGpuMs_ = static_cast<f32>(static_cast<f64>(totalDelta) * ticksToMs_);
+}
+
+// =============================================================================
+// Dx12Context
+// =============================================================================
+
+bool Dx12Context::init(const Dx12InitOptions& opts) {
+    if (initialized_) return true;
+
+    if (opts.enableDebugLayer) {
+        ComPtr<ID3D12Debug6> debug6;
+        HRESULT dhr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug6));
+        if (SUCCEEDED(dhr)) {
+            debug6->EnableDebugLayer();
+            if (opts.enableGpuValidation) {
+                debug6->SetEnableGPUBasedValidation(TRUE);
+            }
+            std::printf("[DX12] Debug Layer enabled (ID3D12Debug6, GPU validation=%d)\n", opts.enableGpuValidation ? 1 : 0);
+        } else {
+            ComPtr<ID3D12Debug> debug0;
+            dhr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug0));
+            if (SUCCEEDED(dhr)) {
+                debug0->EnableDebugLayer();
+                std::printf("[DX12] Debug Layer enabled (ID3D12Debug)\n");
+            } else {
+                std::printf("[DX12] Debug Layer unavailable (HRESULT=0x%08X - Windows Graphics Tools optional feature not installed)\n",
+                            static_cast<unsigned>(dhr));
+            }
+        }
+    }
+
+    // Enable DRED (Device Removed Extended Data) for post-mortem GPU crash diagnostics
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dred;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+        dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    }
+
+    UINT factoryFlags = opts.enableDebugLayer ? DXGI_CREATE_FACTORY_DEBUG : 0;
+    if (FAILED(CreateDXGIFactory2(factoryFlags, IID_PPV_ARGS(&factory_)))) {
+        // Fallback when Windows Graphics Tools optional feature (dxgidebug.dll) is not installed;
+        // D3D12 Agility SDK's bundled d3d12SDKLayers.dll still provides full D3D12 debug validation!
+        DX_CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)));
+    }
+
+    BOOL allowTearing = FALSE;
+    if (SUCCEEDED(factory_->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing)))) {
+        caps_.tearingSupported = (allowTearing == TRUE);
+    }
+
+    // Select highest-performance hardware adapter (e.g. RTX 3060)
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter4> cand;
+        if (factory_->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&cand)) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        DXGI_ADAPTER_DESC3 desc{};
+        cand->GetDesc3(&desc);
+        if (desc.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE) continue;
+        if (SUCCEEDED(D3D12CreateDevice(cand.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_)))) {
+            adapter_ = cand;
+            char narrowName[256]{};
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, narrowName, sizeof(narrowName), nullptr, nullptr);
+            caps_.adapterName        = narrowName;
+            caps_.dedicatedVramBytes = desc.DedicatedVideoMemory;
+            caps_.vendorId           = desc.VendorId;
+            caps_.deviceId           = desc.DeviceId;
+            break;
+        }
+    }
+
+    if (!device_) {
+        std::fprintf(stderr, "[DX12] Failed to create D3D12Device10 on any hardware adapter.\n");
+        return false;
+    }
+
+    // Query capabilities (Mesh Shaders, Enhanced Barriers, DXR 1.1, SM 6.6+)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 opt7{};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof(opt7)))) {
+        caps_.meshShaders = (opt7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1);
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 opt12{};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &opt12, sizeof(opt12)))) {
+        caps_.enhancedBarriers = (opt12.EnhancedBarriersSupported == TRUE);
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opt5{};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opt5, sizeof(opt5)))) {
+        caps_.raytracing11 = (opt5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1);
+    }
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_9};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {
+        caps_.shaderModelMajor = (sm.HighestShaderModel >> 4) & 0xF;
+        caps_.shaderModelMinor = sm.HighestShaderModel & 0xF;
+    }
+
+    std::printf("[DX12] Adapter: %s (%.1f GB VRAM) | SM %u.%u | MeshShaders=%d | EnhancedBarriers=%d | DXR1.1=%d | Tearing=%d\n",
+                caps_.adapterName.c_str(),
+                static_cast<f64>(caps_.dedicatedVramBytes) / (1024.0 * 1024.0 * 1024.0),
+                caps_.shaderModelMajor,
+                caps_.shaderModelMinor,
+                caps_.meshShaders ? 1 : 0,
+                caps_.enhancedBarriers ? 1 : 0,
+                caps_.raytracing11 ? 1 : 0,
+                caps_.tearingSupported ? 1 : 0);
+
+    FRAME_ASSERT_MSG(caps_.meshShaders, "GPU does not support Mesh Shaders (DX12 Ultimate required)");
+    FRAME_ASSERT_MSG(caps_.enhancedBarriers, "GPU/Agility SDK does not support Enhanced Barriers");
+
+    // Print all D3D12 Debug Layer messages directly to stderr and break on severe errors
+    if (opts.enableDebugLayer) {
+        ComPtr<ID3D12InfoQueue1> iq;
+        if (SUCCEEDED(device_.As(&iq))) {
+            DWORD cookie = 0;
+            iq->RegisterMessageCallback(
+                [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY sev, D3D12_MESSAGE_ID id, LPCSTR desc, void*) {
+                    if (sev <= D3D12_MESSAGE_SEVERITY_WARNING) {
+                        const char* tag = (sev == D3D12_MESSAGE_SEVERITY_WARNING) ? "WARN" : "ERR";
+                        std::fprintf(stderr, "[D3D12 %s #%d] %s\n", tag, static_cast<int>(id), desc ? desc : "");
+                        std::fflush(stderr);
+                    }
+                },
+                D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+                nullptr,
+                &cookie);
+        }
+    }
+
+    // Create 3 Hardware Queues (Direct + Async Compute + Copy)
+    auto makeQueue = [&](D3D12_COMMAND_LIST_TYPE type, const wchar_t* name, ComPtr<ID3D12CommandQueue>& out) {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type     = type;
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        DX_CHECK(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&out)));
+        out->SetName(name);
+    };
+    makeQueue(D3D12_COMMAND_LIST_TYPE_DIRECT,  L"FrameDirectQueue",  directQueue_);
+    makeQueue(D3D12_COMMAND_LIST_TYPE_COMPUTE, L"FrameComputeQueue", computeQueue_);
+    makeQueue(D3D12_COMMAND_LIST_TYPE_COPY,    L"FrameCopyQueue",    copyQueue_);
+
+    // Create D3D12MA allocator
+    D3D12MA::ALLOCATOR_DESC allocDesc{};
+    allocDesc.pDevice  = device_.Get();
+    allocDesc.pAdapter = adapter_.Get();
+    allocDesc.Flags    = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
+    DX_CHECK(D3D12MA::CreateAllocator(&allocDesc, &allocator_));
+
+    // Unified Descriptor Heaps (SM 6.6 Bindless)
+    cbvSrvUavHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 65536, true);
+    rtvHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 256, false);
+    dsvHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 64, false);
+
+    createGlobalRootSignature();
+
+    // Synchronization fence
+    DX_CHECK(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&directFence_)));
+    fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    FRAME_ASSERT(fenceEvent_ != nullptr);
+
+    // Per-frame command allocators + upload rings (64 MB ring per frame for 500k full upload / streaming)
+    constexpr u64 kFrameUploadRingBytes = 64ull * 1024ull * 1024ull;
+    for (u32 i = 0; i < kFramesInFlight; ++i) {
+        DX_CHECK(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frameCmds_[i].allocator)));
+        DX_CHECK(device_->CreateCommandList(
+            0, D3D12_COMMAND_LIST_TYPE_DIRECT, frameCmds_[i].allocator.Get(), nullptr, IID_PPV_ARGS(&frameCmds_[i].cmdList)));
+        DX_CHECK(frameCmds_[i].cmdList->Close());
+        frameCmds_[i].uploadRing = createBuffer(
+            kFrameUploadRingBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"FrameUploadRing");
+    }
+
+    // One-shot sync upload command list
+    DX_CHECK(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&uploadAlloc_)));
+    DX_CHECK(device_->CreateCommandList(
+        0, D3D12_COMMAND_LIST_TYPE_DIRECT, uploadAlloc_.Get(), nullptr, IID_PPV_ARGS(&uploadCmd_)));
+    DX_CHECK(uploadCmd_->Close());
+
+    profiler_.init(device_.Get(), directQueue_.Get());
+
+    initialized_ = true;
+    return true;
+}
+
+void Dx12Context::shutdown() {
+    if (!initialized_) return;
+    waitIdle();
+
+    profiler_.shutdown();
+    for (u32 i = 0; i < kFramesInFlight; ++i) {
+        destroyBuffer(frameCmds_[i].uploadRing);
+        frameCmds_[i].cmdList.Reset();
+        frameCmds_[i].allocator.Reset();
+    }
+    uploadCmd_.Reset();
+    uploadAlloc_.Reset();
+
+    if (fenceEvent_) {
+        CloseHandle(fenceEvent_);
+        fenceEvent_ = nullptr;
+    }
+    directFence_.Reset();
+    globalRootSig_.Reset();
+
+    dsvHeap_.shutdown();
+    rtvHeap_.shutdown();
+    cbvSrvUavHeap_.shutdown();
+
+    allocator_.Reset();
+    copyQueue_.Reset();
+    computeQueue_.Reset();
+    directQueue_.Reset();
+    device_.Reset();
+    adapter_.Reset();
+    factory_.Reset();
+    initialized_ = false;
+}
+
+void Dx12Context::createGlobalRootSignature() {
+    // Parameter 0: 16 x 32-bit Root Constants at b0 (64 bytes of bindless indices & pass flags)
+    // Parameter 1: 1 Root CBV at b1 (FrameConstants)
+    D3D12_ROOT_PARAMETER1 params[2]{};
+    params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.RegisterSpace  = 0;
+    params[0].Constants.Num32BitValues = 16;
+    params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[1].Descriptor.ShaderRegister = 1;
+    params[1].Descriptor.RegisterSpace  = 0;
+    params[1].Descriptor.Flags          = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+    params[1].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
+    // 4 Static Samplers: s0 LinearClamp, s1 PointClamp, s2 LinearWrap, s3 MinFilterClamp (Hi-Z)
+    D3D12_STATIC_SAMPLER_DESC samplers[4]{};
+    auto fillSampler = [](D3D12_STATIC_SAMPLER_DESC& s, UINT reg, D3D12_FILTER f, D3D12_TEXTURE_ADDRESS_MODE addr) {
+        s.Filter           = f;
+        s.AddressU         = addr;
+        s.AddressV         = addr;
+        s.AddressW         = addr;
+        s.MaxAnisotropy    = 1;
+        s.ComparisonFunc   = D3D12_COMPARISON_FUNC_NEVER;
+        s.BorderColor      = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        s.MinLOD           = 0.0f;
+        s.MaxLOD           = D3D12_FLOAT32_MAX;
+        s.ShaderRegister   = reg;
+        s.RegisterSpace    = 0;
+        s.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    };
+    fillSampler(samplers[0], 0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+    fillSampler(samplers[1], 1, D3D12_FILTER_MIN_MAG_MIP_POINT,  D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+    fillSampler(samplers[2], 2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+    fillSampler(samplers[3], 3, D3D12_FILTER_MINIMUM_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
+    desc.Version                    = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    desc.Desc_1_1.NumParameters     = _countof(params);
+    desc.Desc_1_1.pParameters       = params;
+    desc.Desc_1_1.NumStaticSamplers = _countof(samplers);
+    desc.Desc_1_1.pStaticSamplers   = samplers;
+    desc.Desc_1_1.Flags             = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+
+    ComPtr<ID3DBlob> blob, err;
+    HRESULT hr = D3D12SerializeVersionedRootSignature(&desc, &blob, &err);
+    if (FAILED(hr)) {
+        if (err) std::fprintf(stderr, "[DX12 RootSig] %s\n", static_cast<const char*>(err->GetBufferPointer()));
+        DX_CHECK(hr);
+    }
+    DX_CHECK(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&globalRootSig_)));
+    globalRootSig_->SetName(L"FrameGlobalBindlessRootSig");
+}
+
+u64 Dx12Context::signalDirectQueue() {
+    const u64 val = nextFenceValue_++;
+    DX_CHECK(directQueue_->Signal(directFence_.Get(), val));
+    return val;
+}
+
+void Dx12Context::waitForFenceValue(u64 value) {
+    if (value == 0) return;
+    if (directFence_->GetCompletedValue() < value) {
+        DX_CHECK(directFence_->SetEventOnCompletion(value, fenceEvent_));
+        WaitForSingleObject(fenceEvent_, INFINITE);
+    }
+}
+
+void Dx12Context::waitIdle() {
+    if (!directQueue_ || !directFence_) return;
+    waitForFenceValue(signalDirectQueue());
+}
+
+GpuBuffer Dx12Context::createBuffer(u64 sizeBytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags, const wchar_t* debugName) {
+    GpuBuffer out{};
+    out.sizeBytes = std::max<u64>(sizeBytes, 16);
+
+    D3D12MA::ALLOCATION_DESC allocDesc{};
+    allocDesc.HeapType = heapType;
+
+    D3D12_RESOURCE_DESC1 rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Alignment        = 0;
+    rd.Width            = out.sizeBytes;
+    rd.Height           = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels        = 1;
+    rd.Format           = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags            = flags;
+
+    DX_CHECK(allocator_->CreateResource3(
+        &allocDesc,
+        &rd,
+        D3D12_BARRIER_LAYOUT_UNDEFINED,
+        nullptr,
+        0,
+        nullptr,
+        &out.allocation,
+        IID_PPV_ARGS(&out.resource)));
+
+    if (debugName) out.resource->SetName(debugName);
+
+    if (heapType == D3D12_HEAP_TYPE_UPLOAD || heapType == D3D12_HEAP_TYPE_READBACK) {
+        D3D12_RANGE readRange = (heapType == D3D12_HEAP_TYPE_UPLOAD) ? D3D12_RANGE{0, 0} : D3D12_RANGE{0, out.sizeBytes};
+        DX_CHECK(out.resource->Map(0, &readRange, &out.mapped));
+    }
+    return out;
+}
+
+void Dx12Context::createBufferSrv(GpuBuffer& buf, u32 numElements, u32 byteStride, bool rawByteAddress) {
+    if (buf.srvIndex == kInvalidU32) buf.srvIndex = cbvSrvUavHeap_.allocate();
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.ViewDimension           = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    if (rawByteAddress) {
+        srv.Format                     = DXGI_FORMAT_R32_TYPELESS;
+        srv.Buffer.NumElements         = static_cast<UINT>(buf.sizeBytes / 4);
+        srv.Buffer.StructureByteStride = 0;
+        srv.Buffer.Flags               = D3D12_BUFFER_SRV_FLAG_RAW;
+    } else {
+        srv.Format                     = DXGI_FORMAT_UNKNOWN;
+        srv.Buffer.NumElements         = numElements;
+        srv.Buffer.StructureByteStride = byteStride;
+        srv.Buffer.Flags               = D3D12_BUFFER_SRV_FLAG_NONE;
+    }
+    device_->CreateShaderResourceView(buf.resource.Get(), &srv, cbvSrvUavHeap_.cpu(buf.srvIndex));
+}
+
+void Dx12Context::createBufferUav(GpuBuffer& buf, u32 numElements, u32 byteStride, bool rawByteAddress) {
+    if (buf.uavIndex == kInvalidU32) buf.uavIndex = cbvSrvUavHeap_.allocate();
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    if (rawByteAddress) {
+        uav.Format                     = DXGI_FORMAT_R32_TYPELESS;
+        uav.Buffer.NumElements         = static_cast<UINT>(buf.sizeBytes / 4);
+        uav.Buffer.StructureByteStride = 0;
+        uav.Buffer.Flags               = D3D12_BUFFER_UAV_FLAG_RAW;
+    } else {
+        uav.Format                     = DXGI_FORMAT_UNKNOWN;
+        uav.Buffer.NumElements         = numElements;
+        uav.Buffer.StructureByteStride = byteStride;
+        uav.Buffer.Flags               = D3D12_BUFFER_UAV_FLAG_NONE;
+    }
+    device_->CreateUnorderedAccessView(buf.resource.Get(), nullptr, &uav, cbvSrvUavHeap_.cpu(buf.uavIndex));
+}
+
+void Dx12Context::destroyBuffer(GpuBuffer& buf) {
+    if (buf.resource && buf.mapped) {
+        buf.resource->Unmap(0, nullptr);
+        buf.mapped = nullptr;
+    }
+    if (buf.srvIndex != kInvalidU32) {
+        cbvSrvUavHeap_.free(buf.srvIndex);
+        buf.srvIndex = kInvalidU32;
+    }
+    if (buf.uavIndex != kInvalidU32) {
+        cbvSrvUavHeap_.free(buf.uavIndex);
+        buf.uavIndex = kInvalidU32;
+    }
+    buf.resource.Reset();
+    buf.allocation.Reset();
+    buf.sizeBytes = 0;
+}
+
+GpuTexture Dx12Context::createTexture2D(u32 width,
+                                        u32 height,
+                                        DXGI_FORMAT format,
+                                        D3D12_RESOURCE_FLAGS flags,
+                                        u32 mipLevels,
+                                        const D3D12_CLEAR_VALUE* clearValue,
+                                        const wchar_t* debugName) {
+    GpuTexture out{};
+    out.format    = format;
+    out.width     = width;
+    out.height    = height;
+    out.mipLevels = mipLevels;
+
+    D3D12MA::ALLOCATION_DESC allocDesc{};
+    allocDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC1 rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width            = width;
+    rd.Height           = height;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels        = static_cast<UINT16>(mipLevels);
+    rd.Format           = format;
+    rd.SampleDesc.Count = 1;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags            = flags;
+
+    D3D12_BARRIER_LAYOUT initialLayout = D3D12_BARRIER_LAYOUT_COMMON;
+    if (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        initialLayout = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE;
+    } else if (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+        initialLayout = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+    }
+
+    DX_CHECK(allocator_->CreateResource3(
+        &allocDesc,
+        &rd,
+        initialLayout,
+        clearValue,
+        0,
+        nullptr,
+        &out.allocation,
+        IID_PPV_ARGS(&out.resource)));
+
+    if (debugName) out.resource->SetName(debugName);
+    return out;
+}
+
+void Dx12Context::destroyTexture(GpuTexture& tex) {
+    if (tex.srvIndex != kInvalidU32) { cbvSrvUavHeap_.free(tex.srvIndex); tex.srvIndex = kInvalidU32; }
+    if (tex.uavIndex != kInvalidU32) { cbvSrvUavHeap_.free(tex.uavIndex); tex.uavIndex = kInvalidU32; }
+    if (tex.rtvIndex != kInvalidU32) { rtvHeap_.free(tex.rtvIndex);       tex.rtvIndex = kInvalidU32; }
+    if (tex.dsvIndex != kInvalidU32) { dsvHeap_.free(tex.dsvIndex);       tex.dsvIndex = kInvalidU32; }
+    for (u32 idx : tex.mipSrvIndices) cbvSrvUavHeap_.free(idx);
+    for (u32 idx : tex.mipUavIndices) cbvSrvUavHeap_.free(idx);
+    tex.mipSrvIndices.clear();
+    tex.mipUavIndices.clear();
+    tex.resource.Reset();
+    tex.allocation.Reset();
+    tex.width = tex.height = 0;
+}
+
+void Dx12Context::uploadBufferDataSync(GpuBuffer& dstBuffer, u64 dstOffset, const void* data, u64 sizeBytes) {
+    if (sizeBytes == 0) return;
+    GpuBuffer staging = createBuffer(sizeBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"SyncUploadStaging");
+    std::memcpy(staging.mapped, data, static_cast<size_t>(sizeBytes));
+
+    DX_CHECK(uploadAlloc_->Reset());
+    DX_CHECK(uploadCmd_->Reset(uploadAlloc_.Get(), nullptr));
+
+    uploadCmd_->CopyBufferRegion(dstBuffer.resource.Get(), dstOffset, staging.resource.Get(), 0, sizeBytes);
+
+    D3D12_BUFFER_BARRIER bb = makeBufferBarrier(
+        dstBuffer.resource.Get(),
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    emitBarriers(uploadCmd_.Get(), {&bb, 1}, {});
+
+    DX_CHECK(uploadCmd_->Close());
+    ID3D12CommandList* lists[] = {uploadCmd_.Get()};
+    directQueue_->ExecuteCommandLists(1, lists);
+    waitIdle();
+
+    destroyBuffer(staging);
+}
+
+std::vector<u8> Dx12Context::loadShaderBinary(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) {
+        std::fprintf(stderr, "[DX12] Failed to open shader binary: %s\n", path.string().c_str());
+        std::abort();
+    }
+    const auto sz = f.tellg();
+    std::vector<u8> bytes(static_cast<size_t>(sz));
+    f.seekg(0, std::ios::beg);
+    f.read(reinterpret_cast<char*>(bytes.data()), sz);
+    return bytes;
+}
+
+ID3D12GraphicsCommandList7* Dx12Context::beginFrameCommands(u32 frameIdx) {
+    FrameCmd& fc = frameCmds_[frameIdx];
+    waitForFenceValue(fc.fenceValue);
+    profiler_.readCompleted(frameIdx);
+
+    fc.uploadOffset = 0;
+    DX_CHECK(fc.allocator->Reset());
+    DX_CHECK(fc.cmdList->Reset(fc.allocator.Get(), nullptr));
+
+    ID3D12DescriptorHeap* heaps[] = {cbvSrvUavHeap_.heap()};
+    fc.cmdList->SetDescriptorHeaps(1, heaps);
+    fc.cmdList->SetGraphicsRootSignature(globalRootSig_.Get());
+    fc.cmdList->SetComputeRootSignature(globalRootSig_.Get());
+
+    profiler_.beginFrame(fc.cmdList.Get(), frameIdx);
+    return fc.cmdList.Get();
+}
+
+u64 Dx12Context::submitFrameCommands(u32 frameIdx) {
+    FrameCmd& fc = frameCmds_[frameIdx];
+    profiler_.resolve(fc.cmdList.Get(), frameIdx);
+    DX_CHECK(fc.cmdList->Close());
+
+    ID3D12CommandList* lists[] = {fc.cmdList.Get()};
+    directQueue_->ExecuteCommandLists(1, lists);
+    fc.fenceValue = signalDirectQueue();
+    return fc.fenceValue;
+}
+
+Dx12Context::TempAllocation Dx12Context::allocFrameUpload(u32 frameIdx, u64 sizeBytes, u64 alignment) {
+    FrameCmd& fc = frameCmds_[frameIdx];
+    const u64 offset = alignUp(fc.uploadOffset, alignment);
+    FRAME_ASSERT_MSG(offset + sizeBytes <= fc.uploadRing.sizeBytes, "Frame upload ring overflow");
+    fc.uploadOffset = offset + sizeBytes;
+    TempAllocation a{};
+    a.cpu      = static_cast<u8*>(fc.uploadRing.mapped) + offset;
+    a.gpu      = fc.uploadRing.gpuAddress() + offset;
+    a.resource = fc.uploadRing.resource.Get();
+    a.offset   = offset;
+    return a;
+}
+
+D3D12_BUFFER_BARRIER Dx12Context::makeBufferBarrier(ID3D12Resource* res,
+                                                    D3D12_BARRIER_SYNC syncBefore,
+                                                    D3D12_BARRIER_SYNC syncAfter,
+                                                    D3D12_BARRIER_ACCESS accessBefore,
+                                                    D3D12_BARRIER_ACCESS accessAfter) {
+    D3D12_BUFFER_BARRIER b{};
+    b.SyncBefore   = syncBefore;
+    b.SyncAfter    = syncAfter;
+    b.AccessBefore = accessBefore;
+    b.AccessAfter  = accessAfter;
+    b.pResource    = res;
+    b.Offset       = 0;
+    b.Size         = UINT64_MAX;
+    return b;
+}
+
+D3D12_TEXTURE_BARRIER Dx12Context::makeTextureBarrier(ID3D12Resource* res,
+                                                      D3D12_BARRIER_SYNC syncBefore,
+                                                      D3D12_BARRIER_SYNC syncAfter,
+                                                      D3D12_BARRIER_ACCESS accessBefore,
+                                                      D3D12_BARRIER_ACCESS accessAfter,
+                                                      D3D12_BARRIER_LAYOUT layoutBefore,
+                                                      D3D12_BARRIER_LAYOUT layoutAfter,
+                                                      u32 mipLevel) {
+    D3D12_TEXTURE_BARRIER b{};
+    b.SyncBefore   = syncBefore;
+    b.SyncAfter    = syncAfter;
+    b.AccessBefore = accessBefore;
+    b.AccessAfter  = accessAfter;
+    b.LayoutBefore = layoutBefore;
+    b.LayoutAfter  = layoutAfter;
+    b.pResource    = res;
+    if (mipLevel == kInvalidU32) {
+        b.Subresources.IndexOrFirstMipLevel = 0xFFFFFFFFu; // All subresources
+    } else {
+        b.Subresources.IndexOrFirstMipLevel = mipLevel;
+        b.Subresources.NumMipLevels         = 1;
+        b.Subresources.FirstArraySlice      = 0;
+        b.Subresources.NumArraySlices       = 1;
+        b.Subresources.FirstPlane           = 0;
+        b.Subresources.NumPlanes            = 1;
+    }
+    return b;
+}
+
+void Dx12Context::emitBarriers(ID3D12GraphicsCommandList7* cmd,
+                               std::span<const D3D12_BUFFER_BARRIER> bufBarriers,
+                               std::span<const D3D12_TEXTURE_BARRIER> texBarriers) {
+    D3D12_BARRIER_GROUP groups[2]{};
+    u32 count = 0;
+    if (!bufBarriers.empty()) {
+        groups[count].Type           = D3D12_BARRIER_TYPE_BUFFER;
+        groups[count].NumBarriers    = static_cast<UINT32>(bufBarriers.size());
+        groups[count].pBufferBarriers = bufBarriers.data();
+        ++count;
+    }
+    if (!texBarriers.empty()) {
+        groups[count].Type            = D3D12_BARRIER_TYPE_TEXTURE;
+        groups[count].NumBarriers     = static_cast<UINT32>(texBarriers.size());
+        groups[count].pTextureBarriers = texBarriers.data();
+        ++count;
+    }
+    if (count > 0) cmd->Barrier(count, groups);
+}
+
+} // namespace frame::gpu

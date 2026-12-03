@@ -1,0 +1,56 @@
+# Web (`index.html`) ↔ Native (`native/`) Sync Log
+
+Журнал архитектурных, форматных и шейдерных контрактов, синхронизированных между нативным DX12-движком (`native/`) и веб-версией Frame (`index.html`).
+
+> **Правило работы:** при изменении общего формата, геометрии, камеры или шейдерной математики обновлять оба движка и подтверждать паритет тестами `tests/web-sync-contract.mjs` и `native/build/<cfg>/frame_tests.exe`.
+
+---
+
+## Статус синхронизации
+
+| ID | Область | Суть изменения | Направление | Статус |
+| --- | --- | --- | --- | --- |
+| SYNC-001 | `SplinePatch` | Зафиксирован data-only контракт (`SPL1 AuthoringBlob → CanonicalMesh`) в `native/src/geometry/spline_patch.{hpp,cpp}`: кодек `SPL1` (`0x31504C53`), все 27 `SplineShapeType`, Gregory 2..5-сторонние патчи + ear-clip плоские крышки, аналитические нормали, face-varying `PatchUvTable`, signed-volume ориентация замкнутых оболочек, `splinePatchLodChain`, биты рёбер клетки в `GpuVertex::edgeFlags`, генератор `SplinePatchGenerator : IGeometryGenerator`. | Web → Native | Реализовано и проверено |
+| SYNC-002 | Precision / Camera | В `index.html` внедрена Float64 origin-relative упаковка матриц `ObjectFrame` (бит `flags.x & 2u`, хелпер `objectCenterOffset` в `POSE_WGSL`), сплайновых клеток (`writeSplineDisplayFrame`), GPU snap readback и `FramePathTracer` (точный Float64 `-(inv3x3 * (t - origin))` без катастрофического сокращения). Публичный 144-байтный `cameraUniform` и `CAMERA_RELATIVE_WGSL` для плагинов сохранены без изменений. | Native → Web | Реализовано и проверено |
+| SYNC-003 | Шейдеры (`Slang`) | Созданы общие Slang-модули `native/shaders/shared/frame_pbr.slang` (multi-scatter GGX BRDF, Smart Glass, Smart SSS, точный AgX tonemap с матрицами inset/outset из `index.html`, Oct16 normal pack/unpack) и `native/shaders/shared/frame_curvature.slang` (`curvTriII`, `curvEigen2`, `curvTransformMetrics`, `curvHeatmap`), плюс `wgsl_exports.slang`. Сборка `CMake` компилирует их одновременно в DXIL SM 6.6 (`visbuf_shade.slang` + `ShadingMode::Curvature`) и WebGPU WGSL (`shaders/wgsl/frame_pbr_shared.wgsl`, `frame_curvature_shared.wgsl`). | Shared (`Slang → DXIL/WGSL`) | Реализовано и проверено |
+| SYNC-004 | Формат `HASH` | Реализован полный бинарный кодек `HASH` v1 в `native/src/io/hash_codec.{hpp,cpp}` и беззависимостный RFC 1952/1951 `gzip_codec.{hpp,cpp}`: все 26 GUID `K.*`, типы `0/3/4/5/6/7/8`, флаги `ZIP(256)`/`PREDICT(512)`/`CHUNKED(1024)`, точные предикторы `Float32`/`Uint32`, дерево `FrameValue` (теги `0..14`), двусторонний `importHashToScene` / `exportSceneToHash` с материалами (`frameMaterialKeys[0..19]`), иерархией, `SPL1` и CLI `--open=<path.hash>` в `frame_native.exe`. | Bidirectional | Реализовано и проверено |
+| SYNC-005 | Floating Origin Sector | Секторная схема `kRebaseRadius = 128 м` (`128000 мм`) синхронизирована в `native/` и `index.html` (Modeling Viewport `syncFloatingOriginSector` + `FramePathTracer.syncFloatingOrigin`): 0 ребейзов при обычном орбите внутри 128 м, бесшовный ребейз всех активных/пассивных видов на > 128 м, точность `Float32 < 0.015 мм` на 10+ км (`0.000013 мм` в Modeling Viewport и `0.000046 мм` в PathTracer на 10 км). Телеметрия доступна в `canvas.dataset.floatingOrigin` и `window.frameAI.call('diagnostics.frame')`. | Native → Web | Реализовано и проверено |
+
+---
+
+## Реестр канонического формата `HASH` v1 (SYNC-004)
+
+- **Заголовок записи (26 байт, little-endian):** `u16 encoding` (`baseType | flags`) + `u8[16] id` (128-bit GUID, XOR-адресация `owner ^ field`) + `u64 payloadByteLength`.
+- **Базовые типы (`RecordType`):**
+  - `0` (`Bytes`) — сырые байты (`type`, `flags`, `units`, `SPL1` spline blob, изображения).
+  - `3` (`Uint32`) — 32-битные беззнаковые (`version`, `indices`, `faces`).
+  - `4` (`Ids`) — массив 16-байтных GUID (`all`, `parent`, `materials`, `assets`, `tags`, `maps`, `material`).
+  - `5` (`Float32`) — 32-битные float (`positions`, `uv`).
+  - `6` (`Float64`) — 64-битные float (`camera`, `matrix[12]`, `pivot[12]`, `parameters[20]` материала, `projection`, `light`).
+  - `7` (`Text`) — UTF-8 строка (`name`, `path`).
+  - `8` (`Value`) — бинарное дерево `FrameValue` (теги `0..14`: null/undefined/false/true/int32/f64/string/array/object/typed arrays; используется для `creaseAngle`, `patchUV`, `physics`, `curvature`/`morph` тегов, таймлайна, `authorData`).
+- **Флаги кодирования:** `ZIP = 256` (RFC 1952 gzip), `PREDICT = 512` (3-осевой XOR + 4 байтовые плоскости для `Float32`; фазовый zigzag-varint для `Uint32`), `CHUNKED = 1024` (блоки по `1.5 MiB` для крупных мешей).
+- **26 канонических GUID-ключей (`FrameHash.K` / `frame::hash::K`):**
+  `spline`, `version`, `all`, `type`, `name`, `parent`, `flags`, `positions`, `indices`, `camera`, `matrix`, `pivot`, `units`, `zero`, `materials`, `assets`, `tags`, `parameters`, `maps`, `path`, `image`, `material`, `faces`, `projection`, `uv`, `light`.
+- **Материалы (`K.materials` → `address(uid, K.parameters)`):** 20 `Float64` значений по схеме `frameMaterialKeys`:
+  `[h, s, l, emm, rough, metal, opac, bump, alphaMode, alphaCutoff, ao, heightBump, normalY, mapScale, mapRot, mapOffX, mapOffY, ior, sss, sssRadius]`.
+- **Spline Authoring Blob (`K.spline`):** magic `SLP1` (`0x31504C53`), `u8 type (0..26)`, `u16 paramCount`, `bool hasData`, затем `SplineCageData` v2/v3/v4 (`vertices`, `segments`, `sequences`, `freeHandles`, `sourceCells`).
+
+---
+
+## Общие Slang-модули (`Slang → DXIL + WGSL`, SYNC-003)
+
+| Исходник Slang | DXIL (SM 6.6) | WebGPU WGSL | Покрытие |
+| --- | --- | --- | --- |
+| `native/shaders/shared/frame_pbr.slang` | `visbuf_shade.dxil`, `shared_pbr_eval.dxil` | `wgsl/frame_pbr_shared.wgsl` | Multi-scatter GGX BRDF, Smart Glass (Fresnel + Beer-Lambert), Smart SSS slab, AgX tonemapping (inset/outset + punchy look), sRGB, Oct16 normals |
+| `native/shaders/shared/frame_curvature.slang` | `visbuf_shade.dxil`, `shared_curv_eval.dxil` | `wgsl/frame_curvature_shared.wgsl` | Rusinkiewicz II-tensor (`curvTriII`), собственные значения (`curvEigen2`), трансформация метрик (`curvTransformMetrics`), тепловая карта (`curvHeatmap`), `ShadingMode::Curvature` (клавиша `5`) |
+
+---
+
+## Проверки и регрессия
+
+- **Веб CPU-контракты и кросс-движковая синхронизация:**
+  - `node tests/web-sync-contract.mjs` — Floating Origin Sector (Modeling Viewport + PathTracer, `< 0.015 мм` на 10 км), Slang DXIL/WGSL паритет, двусторонний бинарный round-trip `Web FrameHash ↔ Native C++ hash_codec`.
+  - `node tests/camera-relative-depth.mjs`, `tests/camera-shader-order.mjs`, `tests/spline-depth.mjs`, `tests/spline-palette.mjs`, `tests/perspective-clipping.mjs`, `npm run test:hash:cpu`.
+- **Веб GPU-проверки (Chrome WebGPU):** `tests/plain-polygon-lines-browser.mjs --headless`, `tests/surface-wire-pan-browser.mjs --headless`.
+- **Нативные тесты и DX12 железо:** `native/build.cmd RelWithDebInfo && native/build/RelWithDebInfo/frame_tests.exe` (включая загрузку реальных веб-фикстур `models/car.hash`, `models/human-female-1-standing.hash`, `tests/scenes/october25-connected.hash`, `tests/scenes/october26-cube.hash`, `tests/scenes/component-square.hash`, `tests/scenes/unique-patches.hash` [165,888 tris из 2,304 Gregory-ячеек], `tests/scenes/morph-hands.hash` и DX12 500k VisBuf + `ShadingMode::Curvature`).
