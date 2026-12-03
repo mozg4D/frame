@@ -48,6 +48,7 @@ public:
 
     void setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, f64 distance);
     void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
+    void setFovDeg(f32 deg) { fovYRad_ = std::clamp(deg, 10.0f, 120.0f) * (kPiF / 180.0f); }
     void orbit(f64 deltaYawRad, f64 deltaPitchRad);
     void pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, f64 overrideDepth = -1.0);
     void zoom(f64 wheelSteps);

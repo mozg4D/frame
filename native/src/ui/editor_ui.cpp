@@ -11,35 +11,55 @@ namespace frame::ui {
 namespace {
 
 // Action ID spaces (strictly non-overlapping ranges)
-constexpr u32 kActBaseHost       = 100u;
-constexpr u32 kActToggleBrowser  = 250u;
-constexpr u32 kActToggleInspect  = 251u;
-constexpr u32 kActBrowserJumpSel = 252u;
-constexpr u32 kActCycleUnits     = 253u;
-constexpr u32 kActMatAdd         = 254u;
-constexpr u32 kActMatAssign      = 255u;
-constexpr u32 kActMatPrev        = 256u;
-constexpr u32 kActMatNext        = 257u;
-constexpr u32 kActSymAxisCycle   = 258u;
-constexpr u32 kActSymKeepToggle  = 259u;
-constexpr u32 kActClnModeCycle   = 260u;
-constexpr u32 kActClnCountDec    = 261u;
-constexpr u32 kActClnCountInc    = 262u;
-constexpr u32 kActLightKindCycle = 263u;
-constexpr u32 kActToggleTimeline = 264u;
-constexpr u32 kActToggleCurves   = 265u;
-constexpr u32 kActToggleUvViewer = 266u;
-constexpr u32 kActSplinePatchTog = 267u;
-constexpr u32 kActSplineSubDec   = 268u;
-constexpr u32 kActSplineSubInc   = 269u;
-constexpr u32 kActExtCapsToggle  = 270u;
-constexpr u32 kActLatAxisCycle   = 271u;
-constexpr u32 kActLatSegsDec     = 272u;
-constexpr u32 kActLatSegsInc     = 273u;
-constexpr u32 kActBoolOpCycle    = 274u;
+constexpr u32 kActBaseHost        = 100u; // 100..299 -> EditorHostEvent
+constexpr u32 kActToggleBrowser   = 300u;
+constexpr u32 kActToggleInspect   = 301u;
+constexpr u32 kActBrowserJumpSel  = 302u;
+constexpr u32 kActCycleUnits      = 303u;
+constexpr u32 kActMatAdd          = 304u;
+constexpr u32 kActMatAssign       = 305u;
+constexpr u32 kActMatPrev         = 306u;
+constexpr u32 kActMatNext         = 307u;
+constexpr u32 kActSymToggleX      = 308u;
+constexpr u32 kActSymToggleY      = 309u;
+constexpr u32 kActSymToggleZ      = 310u;
+constexpr u32 kActSymKeepToggle   = 311u;
+constexpr u32 kActClnModeCycle    = 312u;
+constexpr u32 kActClnCountDec     = 313u;
+constexpr u32 kActClnCountInc     = 314u;
+constexpr u32 kActClnRandToggle   = 315u;
+constexpr u32 kActLightKindCycle  = 316u;
+constexpr u32 kActToggleTimeline  = 317u;
+constexpr u32 kActToggleCurves    = 318u;
+constexpr u32 kActToggleUvViewer  = 319u;
+constexpr u32 kActToggleDoc       = 320u;
+constexpr u32 kActDocEditToggle   = 321u;
+constexpr u32 kActDocUndo         = 322u;
+constexpr u32 kActDocRedo         = 323u;
+constexpr u32 kActSplinePatchTog  = 324u;
+constexpr u32 kActSplineModeTog   = 325u;
+constexpr u32 kActSplineLodTog    = 326u;
+constexpr u32 kActSplineSubDec    = 327u;
+constexpr u32 kActSplineSubInc    = 328u;
+constexpr u32 kActPhysicsToggle   = 329u;
+constexpr u32 kActPhysicsReset    = 330u;
+constexpr u32 kActExtCapsToggle   = 331u;
+constexpr u32 kActLatAxisCycle    = 332u;
+constexpr u32 kActLatSegsDec      = 333u;
+constexpr u32 kActLatSegsInc      = 334u;
+constexpr u32 kActBoolOpCycle     = 335u;
+constexpr u32 kActUniteResDec     = 336u;
+constexpr u32 kActUniteResInc     = 337u;
+constexpr u32 kActUniteFastTog    = 338u;
+constexpr u32 kActPlantPresetNext = 339u;
+constexpr u32 kActPlantSeedDec    = 340u;
+constexpr u32 kActPlantSeedInc    = 341u;
+constexpr u32 kActCurvRetopoTog   = 342u;
+constexpr u32 kActCurvModeTog     = 343u;
+constexpr u32 kActParamHwSizeCyc  = 344u;
 
-constexpr u32 kActNumEditBase    = 300u;     // 300 + NumericFieldId
-constexpr u32 kActNumScrubBase   = 400u;     // 400 + NumericFieldId
+constexpr u32 kActNumEditBase    = 500u;     // 500 + NumericFieldId
+constexpr u32 kActNumScrubBase   = 600u;     // 600 + NumericFieldId
 constexpr u32 kActMatCardBase    = 1000u;    // 1000 + materialIndex
 constexpr u32 kActRowSelectBase  = 100000u;  // 100000 + visibleRowOffset
 constexpr u32 kActRowEyeBase     = 200000u;  // 200000 + visibleRowOffset
@@ -76,20 +96,39 @@ bool insideRect(f32 x, f32 y, Vec4f r) {
 u32 badgeColorForKind(EntityKind k) {
     // Shared Frame family accent palette for Objects Browser kinds
     switch (k) {
-    case EntityKind::Group:    return packRgba8(168, 178, 198, 255);
-    case EntityKind::Mesh:     return packRgba8(102, 194, 248, 255);
-    case EntityKind::Instance: return packRgba8(122, 224, 176, 255);
-    case EntityKind::Symmetry: return packRgba8(188, 146, 250, 255);
-    case EntityKind::Cloner:   return packRgba8(116, 212, 232, 255);
-    case EntityKind::Light:    return packRgba8(252, 214, 102, 255);
-    case EntityKind::Camera:   return packRgba8(240, 146, 122, 255);
-    case EntityKind::Spline:   return packRgba8(84, 224, 248, 255);
-    case EntityKind::Extrude:  return packRgba8(92, 206, 244, 255);
-    case EntityKind::Lathe:    return packRgba8(96, 222, 210, 255);
-    case EntityKind::Sweep:    return packRgba8(108, 194, 248, 255);
-    case EntityKind::Boolean:  return packRgba8(152, 186, 252, 255);
+    case EntityKind::Group:       return packRgba8(168, 178, 198, 255);
+    case EntityKind::Mesh:        return packRgba8(102, 194, 248, 255);
+    case EntityKind::Instance:    return packRgba8(122, 224, 176, 255);
+    case EntityKind::Symmetry:    return packRgba8(188, 146, 250, 255);
+    case EntityKind::Cloner:      return packRgba8(116, 212, 232, 255);
+    case EntityKind::Light:       return packRgba8(252, 214, 102, 255);
+    case EntityKind::Camera:      return packRgba8(240, 146, 122, 255);
+    case EntityKind::Spline:      return packRgba8(84, 224, 248, 255);
+    case EntityKind::Extrude:     return packRgba8(92, 206, 244, 255);
+    case EntityKind::Lathe:       return packRgba8(96, 222, 210, 255);
+    case EntityKind::Sweep:       return packRgba8(108, 194, 248, 255);
+    case EntityKind::Boolean:     return packRgba8(152, 186, 252, 255);
+    case EntityKind::SplinePatch: return packRgba8(84, 214, 246, 255);
+    case EntityKind::Target:      return packRgba8(244, 176, 108, 255);
+    case EntityKind::Unite:       return packRgba8(138, 196, 252, 255);
+    case EntityKind::ParamSolid:  return packRgba8(112, 196, 246, 255);
+    case EntityKind::ParamSpline: return packRgba8(92, 228, 244, 255);
+    case EntityKind::Plant:       return packRgba8(102, 216, 134, 255);
+    case EntityKind::StockAsset:  return packRgba8(226, 166, 118, 255);
     }
     return packRgba8(160, 175, 195, 255);
+}
+
+const char* surfaceModeLabel(render::ShadingMode m) {
+    if (render::isRenderShadingMode(m)) return "S:Rnd";
+    if (m == render::ShadingMode::Wireframe || m == render::ShadingMode::IsoparmsOnly || m == render::ShadingMode::Off) return "S:Off";
+    return "S:Sol";
+}
+
+const char* linesModeLabel(render::ShadingMode m) {
+    if (m == render::ShadingMode::SolidIsoparms || m == render::ShadingMode::IsoparmsOnly || m == render::ShadingMode::RenderIsoparms) return "L:Iso";
+    if (m == render::ShadingMode::SolidWire || m == render::ShadingMode::Wireframe || m == render::ShadingMode::RenderWire) return "L:Wir";
+    return "L:Off";
 }
 
 } // namespace
@@ -256,6 +295,16 @@ void EditorUi::applyMaterialField(SceneStore& scene,
                                   f64 newValue,
                                   bool recordUndo) {
     if (activeMaterial_ >= scene.materials().size()) return;
+    // Frame immutable Default material contract: editing "Default" auto-clones a new material!
+    if (activeMaterial_ == 0 && scene.materials()[0].name == "Default") {
+        MaterialRecord cloned = scene.materials()[0];
+        cloned.uid  = Guid128{};
+        cloned.name = "Mat " + std::to_string(scene.materials().size() + 1u);
+        activeMaterial_ = scene.addMaterialWithUndo(std::move(cloned));
+        if (scene.selectedCount() > 0) {
+            bus.dispatch("material.assign", {{"materialId", activeMaterial_}});
+        }
+    }
     MaterialRecord m = scene.materials()[activeMaterial_];
     switch (fieldId) {
     case kMatHue:   m.h     = std::fmod(std::fmod(newValue, 360.0) + 360.0, 360.0); break;
@@ -310,6 +359,64 @@ void EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f64 newValue
             else                      next.scaleEnd = std::clamp(newValue, 0.05, 10.0);
             scene.setSweepParams(sel, next, recordUndo);
         }
+    } else if (fieldId == kUniteSmooth) {
+        if (const cad::UniteParams* up = scene.uniteParams(sel)) {
+            cad::UniteParams next = *up;
+            next.smoothing = std::clamp(newValue / displayUnitScale(displayUnit_), 0.0, 20.0);
+            scene.setUniteParams(sel, next, recordUndo);
+        }
+    } else if (fieldId == kPlantGrowth || fieldId == kPlantDensity) {
+        if (const plants::PlantParams* pp = scene.plantParams(sel)) {
+            plants::PlantParams next = *pp;
+            if (fieldId == kPlantGrowth) next.growth  = std::clamp(newValue, 0.0, 100.0);
+            else                         next.density = std::clamp(newValue, 0.0, 100.0);
+            scene.setPlantParams(sel, next, recordUndo);
+        }
+    } else if (fieldId == kMorphWeight) {
+        if (auto* mt = scene.morphTag(sel); mt && !mt->poses.empty()) {
+            mt->setPoseWeight(0u, std::clamp(newValue, -100.0, 200.0));
+            scene.markCadDirty();
+        }
+    } else if (fieldId == kCurvAngle) {
+        if (auto* ct = scene.curvatureTag(sel)) {
+            ct->angleDeg = std::clamp(newValue, 1.0, 60.0);
+            scene.markCadDirty();
+        }
+    } else if (fieldId == kCamFov) {
+        if (const CameraParams* cp = scene.cameraParams(sel)) {
+            CameraParams next = *cp;
+            next.fovDeg = std::clamp(newValue, 10.0, 120.0);
+            scene.setCameraParams(sel, next, recordUndo);
+        }
+    } else if (fieldId == kParamDim1 || fieldId == kParamDim2) {
+        const f64 v = std::max(newValue / displayUnitScale(displayUnit_), 1e-4);
+        if (const auto* pd = scene.paramSolidDesc(sel)) {
+            parametric::ParamSolidDesc next = *pd;
+            if (next.shape == SplineShapeType::Cube) {
+                if (fieldId == kParamDim1) next.sizeX = v; else next.sizeY = v;
+            } else if (next.shape == SplineShapeType::Tube) {
+                if (fieldId == kParamDim1) next.outerDiameter = v; else next.height = v;
+            } else if (next.shape == SplineShapeType::Bolt) {
+                next.boltLength = v;
+            } else {
+                if (fieldId == kParamDim1) next.diameter = v; else next.height = v;
+            }
+            scene.setParamSolidDesc(sel, next, recordUndo);
+        } else if (const auto* ps = scene.paramSplineDesc(sel)) {
+            parametric::ParamSplineDesc next = *ps;
+            if (next.shape == SplineShapeType::Gear || next.shape == SplineShapeType::Pulley) {
+                if (fieldId == kParamDim1) next.teeth = static_cast<u32>(std::clamp(std::lround(newValue), 6l, 128l));
+                else next.moduleMm = std::clamp(newValue, 0.2, 50.0);
+            } else if (next.shape == SplineShapeType::Helix) {
+                if (fieldId == kParamDim1) next.turns = std::clamp(newValue, 0.25, 64.0);
+                else next.pitch = v;
+            } else if (next.shape == SplineShapeType::Text) {
+                next.textHeight = v;
+            } else {
+                if (fieldId == kParamDim1) next.diameter = v; else next.side2 = v;
+            }
+            scene.setParamSplineDesc(sel, next, recordUndo);
+        }
     }
 }
 
@@ -343,16 +450,17 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
     }
     const EntityId sel = scene.selectedEntity();
     if (sel.isValid() && scene.isAlive(sel)) {
+        const f64 sc = displayUnitScale(displayUnit_);
         if (const LightParams* lp = scene.lightParams(sel)) {
             if (fieldId == kLightInt) return lp->intensity;
             if (fieldId == kLightRad) return lp->radius;
         }
         if (const ClonerParams* cp = scene.clonerParams(sel); cp && fieldId == kClnSpace) {
-            return (cp->mode == ClonerMode::Radial ? cp->radius : cp->spacing.x) * displayUnitScale(displayUnit_);
+            return (cp->mode == ClonerMode::Radial ? cp->radius : cp->spacing.x) * sc;
         }
         if (const cad::ExtrudeParams* ep = scene.extrudeParams(sel)) {
-            if (fieldId == kExtDepth) return ep->depth * displayUnitScale(displayUnit_);
-            if (fieldId == kExtBevel) return ep->bevelSize * displayUnitScale(displayUnit_);
+            if (fieldId == kExtDepth) return ep->depth * sc;
+            if (fieldId == kExtBevel) return ep->bevelSize * sc;
         }
         if (const cad::LatheParams* lp = scene.latheParams(sel); lp && fieldId == kLatAngle) {
             return lp->angleDeg;
@@ -360,6 +468,36 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
         if (const cad::SweepParams* sp = scene.sweepParams(sel)) {
             if (fieldId == kSwpTwist) return sp->twistDeg;
             if (fieldId == kSwpScale) return sp->scaleEnd;
+        }
+        if (const cad::UniteParams* up = scene.uniteParams(sel); up && fieldId == kUniteSmooth) {
+            return up->smoothing * sc;
+        }
+        if (const plants::PlantParams* pp = scene.plantParams(sel)) {
+            if (fieldId == kPlantGrowth)  return pp->growth;
+            if (fieldId == kPlantDensity) return pp->density;
+        }
+        if (const MorphTag* mt = scene.morphTag(sel); mt && !mt->poses.empty() && fieldId == kMorphWeight) {
+            return mt->poses[0].weight;
+        }
+        if (const CurvatureTag* ct = scene.curvatureTag(sel); ct && fieldId == kCurvAngle) {
+            return ct->angleDeg;
+        }
+        if (const CameraParams* cp = scene.cameraParams(sel); cp && fieldId == kCamFov) {
+            return cp->fovDeg;
+        }
+        if (const auto* pd = scene.paramSolidDesc(sel); pd && (fieldId == kParamDim1 || fieldId == kParamDim2)) {
+            if (pd->shape == SplineShapeType::Cube) return (fieldId == kParamDim1 ? pd->sizeX : pd->sizeY) * sc;
+            if (pd->shape == SplineShapeType::Tube) return (fieldId == kParamDim1 ? pd->outerDiameter : pd->height) * sc;
+            if (pd->shape == SplineShapeType::Bolt) return pd->boltLength * sc;
+            return (fieldId == kParamDim1 ? pd->diameter : pd->height) * sc;
+        }
+        if (const auto* ps = scene.paramSplineDesc(sel); ps && (fieldId == kParamDim1 || fieldId == kParamDim2)) {
+            if (ps->shape == SplineShapeType::Gear || ps->shape == SplineShapeType::Pulley) {
+                return (fieldId == kParamDim1) ? static_cast<f64>(ps->teeth) : ps->moduleMm;
+            }
+            if (ps->shape == SplineShapeType::Helix) return (fieldId == kParamDim1) ? ps->turns : ps->pitch * sc;
+            if (ps->shape == SplineShapeType::Text)  return ps->textHeight * sc;
+            return (fieldId == kParamDim1 ? ps->diameter : ps->side2) * sc;
         }
     }
     return 0.0;
@@ -414,8 +552,30 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         activeMaterial_ = 0;
     }
 
-    // 1. Handle active numeric text editing keyboard input BEFORE layout
-    if (editFieldId_ != kNumNone) {
+    // 1. Handle active numeric text editing OR Scene Doc editing keyboard input BEFORE layout
+    if (editingDoc_ && showDoc_) {
+        std::string cur = scene.documentation().text();
+        bool changed = false;
+        for (char ch : input.textInput) {
+            if (static_cast<unsigned char>(ch) >= 32 && cur.size() < 16384) {
+                cur.push_back(ch);
+                changed = true;
+            }
+        }
+        if (input.keyPressed == VK_RETURN && cur.size() < 16384) {
+            cur.push_back('\n');
+            changed = true;
+        } else if (input.keyPressed == VK_BACK && !cur.empty()) {
+            cur.pop_back();
+            changed = true;
+        } else if (input.keyPressed == VK_ESCAPE) {
+            editingDoc_ = false;
+        } else if (input.ctrlDown && input.keyPressed == 'Z') {
+            if (input.shiftDown) scene.documentation().redo();
+            else                 scene.documentation().undo();
+        }
+        if (changed) scene.documentation().setText(std::move(cur), true);
+    } else if (editFieldId_ != kNumNone) {
         for (char ch : input.textInput) {
             if (editBuffer_.size() < 48) editBuffer_.push_back(ch);
         }
@@ -466,6 +626,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 else if (scrubFieldId_ == kExtBevel) step = 0.002 * displayUnitScale(displayUnit_);
                 else if (scrubFieldId_ == kLatAngle || scrubFieldId_ == kSwpTwist) step = 1.0;
                 else if (scrubFieldId_ == kSwpScale) step = 0.01;
+                else if (scrubFieldId_ == kUniteSmooth) step = 0.002 * displayUnitScale(displayUnit_);
+                else if (scrubFieldId_ == kPlantGrowth || scrubFieldId_ == kPlantDensity || scrubFieldId_ == kMorphWeight) step = 0.5;
+                else if (scrubFieldId_ == kCurvAngle || scrubFieldId_ == kCamFov) step = 0.25;
+                else if (scrubFieldId_ == kParamDim1 || scrubFieldId_ == kParamDim2) step = 0.01 * displayUnitScale(displayUnit_);
                 if (input.shiftDown) step *= 0.1;
 
                 const f64 nextVal = scrubStartValue_ + dx * step;
@@ -640,30 +804,32 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         yoga.addButton("R:" + std::to_string(scene.redoDepth()),
                        kActBaseHost + static_cast<u32>(EditorHostEvent::Redo), scene.redoDepth() > 0, 10.5f, 5.5f, 3.5f);
 
-        yoga.addButton("+Box", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCube),     false, 10.5f, 5.5f, 3.5f);
-        yoga.addButton("+Sph", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSphere),   false, 10.5f, 5.5f, 3.5f);
-        yoga.addButton("+Cyl", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCylinder), false, 10.5f, 5.5f, 3.5f);
-        yoga.addButton("+Pln", kActBaseHost + static_cast<u32>(EditorHostEvent::CreatePlane),    false, 10.5f, 5.5f, 3.5f);
+        yoga.addButton("+Box", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCube),     false, 10.5f, 5.0f, 3.5f);
+        yoga.addButton("+Sph", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSphere),   false, 10.5f, 5.0f, 3.5f);
+        yoga.addButton("+Cyl", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCylinder), false, 10.5f, 5.0f, 3.5f);
+        yoga.addButton("+Pat", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSplinePatch), false, 10.5f, 5.0f, 3.5f);
 
         // Edit Mode selector (Object / Vertex / Edge / Polygon)
-        yoga.addButton("Obj",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModeObject),  state.editMode == mesh_edit::EditMode::Object,  10.5f, 5.0f, 3.5f);
-        yoga.addButton("Vtx",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModeVertex),  state.editMode == mesh_edit::EditMode::Vertex,  10.5f, 5.0f, 3.5f);
-        yoga.addButton("Edg",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModeEdge),    state.editMode == mesh_edit::EditMode::Edge,    10.5f, 5.0f, 3.5f);
-        yoga.addButton("Fac",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModePolygon), state.editMode == mesh_edit::EditMode::Polygon, 10.5f, 5.0f, 3.5f);
+        yoga.addButton("Obj",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModeObject),  state.editMode == mesh_edit::EditMode::Object,  10.5f, 4.5f, 3.5f);
+        yoga.addButton("Vtx",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModeVertex),  state.editMode == mesh_edit::EditMode::Vertex,  10.5f, 4.5f, 3.5f);
+        yoga.addButton("Edg",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModeEdge),    state.editMode == mesh_edit::EditMode::Edge,    10.5f, 4.5f, 3.5f);
+        yoga.addButton("Fac",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetEditModePolygon), state.editMode == mesh_edit::EditMode::Polygon, 10.5f, 4.5f, 3.5f);
 
         // Projection & Quad-View
-        yoga.addButton("Quad", kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleQuadView), state.quadView, 10.5f, 5.5f, 3.5f);
+        yoga.addButton("Quad", kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleQuadView), state.quadView, 10.5f, 5.0f, 3.5f);
         yoga.addButton(viewKindLabel(state.activeViewKind),
                        kActBaseHost + static_cast<u32>(EditorHostEvent::CycleActiveViewKind),
-                       state.activeViewKind != ViewKind::Perspective, 10.5f, 5.5f, 3.5f);
+                       state.activeViewKind != ViewKind::Perspective, 10.5f, 5.0f, 3.5f);
 
-        // Shading Modes
-        yoga.addButton("Sol",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeSolid),         state.shadingMode == render::ShadingMode::Solid,      10.5f, 5.0f, 3.5f);
-        yoga.addButton("S+W",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeWire),          state.shadingMode == render::ShadingMode::SolidWire,  10.5f, 5.0f, 3.5f);
-        yoga.addButton("Wire", kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeWireframeOnly), state.shadingMode == render::ShadingMode::Wireframe,  10.5f, 5.0f, 3.5f);
-        yoga.addButton("Curv", kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeCurvature),     state.shadingMode == render::ShadingMode::Curvature,  10.5f, 5.0f, 3.5f);
-        yoga.addButton("Rnd",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeRender),        state.shadingMode == render::ShadingMode::Render,     10.5f, 5.0f, 3.5f);
-        yoga.addButton("R+W",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeRenderWire),    state.shadingMode == render::ShadingMode::RenderWire, 10.5f, 5.0f, 3.5f);
+        // Independent Surface (Solid/Render/Off) x Lines (Isoparms/Wire/Off) + Curvature diagnostic!
+        yoga.addButton(surfaceModeLabel(state.shadingMode),
+                       kActBaseHost + static_cast<u32>(EditorHostEvent::CycleSurfaceMode),
+                       render::isRenderShadingMode(state.shadingMode), 10.5f, 5.0f, 3.5f);
+        yoga.addButton(linesModeLabel(state.shadingMode),
+                       kActBaseHost + static_cast<u32>(EditorHostEvent::CycleLinesMode),
+                       state.shadingMode == render::ShadingMode::SolidIsoparms || state.shadingMode == render::ShadingMode::IsoparmsOnly || state.shadingMode == render::ShadingMode::RenderIsoparms,
+                       10.5f, 5.0f, 3.5f);
+        yoga.addButton("Curv", kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeCurvature), state.shadingMode == render::ShadingMode::Curvature, 10.5f, 4.5f, 3.5f);
 
         {
             std::string dlssLbl = "Prog";
@@ -683,18 +849,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         // Transform / Snap / Quantize
         yoga.addButton(gizmo.coordSpace() == editor::CoordSpace::World ? "Wld" : "Loc",
                        kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleCoordSpace),
-                       gizmo.coordSpace() == editor::CoordSpace::Object, 10.5f, 5.0f, 3.5f);
-        yoga.addButton("Piv", kActBaseHost + static_cast<u32>(EditorHostEvent::TogglePivotEdit), gizmo.pivotEdit(),       10.5f, 5.0f, 3.5f);
-        yoga.addButton("Q",   kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleQuantize),  gizmo.quantizeEnabled(), 10.5f, 5.5f, 3.5f);
-        yoga.addButton("S",   kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleSnap),      gizmo.snapEnabled(),     10.5f, 5.5f, 3.5f);
-        yoga.addButton("Box", kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleMarqueeMode), state.marqueeMode,     10.5f, 5.0f, 3.5f);
+                       gizmo.coordSpace() == editor::CoordSpace::Object, 10.5f, 4.5f, 3.5f);
+        yoga.addButton("Piv", kActBaseHost + static_cast<u32>(EditorHostEvent::TogglePivotEdit), gizmo.pivotEdit(),       10.5f, 4.5f, 3.5f);
+        yoga.addButton("Q",   kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleQuantize),  gizmo.quantizeEnabled(), 10.5f, 5.0f, 3.5f);
+        yoga.addButton("S",   kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleSnap),      gizmo.snapEnabled(),     10.5f, 5.0f, 3.5f);
+        yoga.addButton("Box", kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleMarqueeMode), state.marqueeMode,     10.5f, 4.5f, 3.5f);
 
-        yoga.addButton("500k", kActBaseHost + static_cast<u32>(EditorHostEvent::Populate500k), scene.count() > 150000, 10.0f, 5.0f, 3.5f);
-        yoga.addButton("Tim",  kActToggleTimeline, showTimeline_, 10.0f, 5.0f, 3.5f);
-        yoga.addButton("UV",   kActToggleUvViewer, showUvViewer_, 10.0f, 5.0f, 3.5f);
-        yoga.addButton("2nd",  kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleDetachedView), state.hasDetached, 10.0f, 5.0f, 3.5f);
-        yoga.addButton("Tree", kActToggleBrowser, showBrowser_,   10.0f, 5.0f, 3.5f);
-        yoga.addButton("Attr", kActToggleInspect, showInspector_, 10.0f, 5.0f, 3.5f);
+        yoga.addButton("500k", kActBaseHost + static_cast<u32>(EditorHostEvent::Populate500k), scene.count() > 150000, 10.0f, 4.5f, 3.5f);
+        yoga.addButton("Tim",  kActToggleTimeline, showTimeline_, 10.0f, 4.5f, 3.5f);
+        yoga.addButton("UV",   kActToggleUvViewer, showUvViewer_, 10.0f, 4.5f, 3.5f);
+        yoga.addButton("Doc",  kActToggleDoc,      showDoc_,      10.0f, 4.5f, 3.5f);
+        yoga.addButton("2nd",  kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleDetachedView), state.hasDetached, 10.0f, 4.5f, 3.5f);
+        yoga.addButton("Tree", kActToggleBrowser, showBrowser_,   10.0f, 4.5f, 3.5f);
+        yoga.addButton("Attr", kActToggleInspect, showInspector_, 10.0f, 4.5f, 3.5f);
         yoga.endBox();
     }
 
@@ -742,37 +909,56 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         {
             BoxStyle strip{};
             strip.dir        = FlexDir::Row;
-            strip.gap        = 3.0f;
+            strip.gap        = 2.5f;
             strip.flexShrink = 0.0f;
             yoga.beginBox(strip);
-            yoga.addButton("Grp",  kActBaseHost + static_cast<u32>(EditorHostEvent::GroupSelected),     false, 9.5f, 4.5f, 2.5f);
-            yoga.addButton("Dup",  kActBaseHost + static_cast<u32>(EditorHostEvent::DuplicateSelected), false, 9.5f, 4.5f, 2.5f);
-            yoga.addButton("Inst", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateInstance),    false, 9.5f, 4.5f, 2.5f);
-            yoga.addButton("Sym",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSymmetry),    false, 9.5f, 4.5f, 2.5f);
-            yoga.addButton("Cln",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCloner),      false, 9.5f, 4.5f, 2.5f);
-            yoga.addButton("Lgt",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLight),       false, 9.5f, 4.5f, 2.5f);
-            yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 4.5f, 2.5f);
+            yoga.addButton("Grp",  kActBaseHost + static_cast<u32>(EditorHostEvent::GroupSelected),     false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Inst", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateInstance),    false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Sym",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSymmetry),    false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Cln",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCloner),      false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Tgt",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateTarget),      false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Cam",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateCamera),      false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Lgt",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLight),       false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.0f, 3.5f, 2.5f);
             yoga.endBox();
         }
 
-        // CAD Curves, Surface Builders & Mesh Processing strip
+        // CAD Curves & Surface Builders strip
         {
             BoxStyle strip2{};
             strip2.dir        = FlexDir::Row;
-            strip2.gap        = 3.0f;
+            strip2.gap        = 2.5f;
             strip2.flexShrink = 0.0f;
             yoga.beginBox(strip2);
-            yoga.addButton("+Spl",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSplineCircle), false, 9.5f, 4.0f, 2.5f);
-            yoga.addButton("+Ext",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateExtrude),      false, 9.5f, 4.0f, 2.5f);
-            yoga.addButton("+Lat",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLathe),        false, 9.5f, 4.0f, 2.5f);
-            yoga.addButton("+Swp",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSweep),        false, 9.5f, 4.0f, 2.5f);
-            yoga.addButton("+Bool", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateBoolean),      false, 9.5f, 4.0f, 2.5f);
-            yoga.addButton("Retop", kActBaseHost + static_cast<u32>(EditorHostEvent::MeshRetopoQem),      false, 9.5f, 4.0f, 2.5f);
+            yoga.addButton("+Spl",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSplineCircle), false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("+Pat",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSplinePatch),  false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("+Ext",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateExtrude),      false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("+Lat",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLathe),        false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("+Swp",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSweep),        false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("+Bool", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateBoolean),      false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("+Uni",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateUnite),        false, 9.0f, 3.5f, 2.5f);
+            yoga.endBox();
+        }
+
+        // DIN Hardware, Parametric Profiles, Procedural Plants & Stock Library strip
+        {
+            BoxStyle strip3{};
+            strip3.dir        = FlexDir::Row;
+            strip3.gap        = 2.5f;
+            strip3.flexShrink = 0.0f;
+            yoga.beginBox(strip3);
+            yoga.addButton("Bolt", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateBolt),       false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Nut",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateNut),        false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Wsh",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateWasher),     false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Gear", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateGear),       false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Text", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateTextSpline), false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Plnt", kActBaseHost + static_cast<u32>(EditorHostEvent::CreatePlant),      false, 9.0f, 3.5f, 2.5f);
+            yoga.addButton("Car",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateStockCar),   false, 9.0f, 3.5f, 2.5f);
             yoga.endBox();
         }
 
         // Virtualized rows + scrollbar
-        const f32 listHDip = std::max(60.0f, heightDip - 110.0f);
+        const f32 listHDip = std::max(60.0f, heightDip - 134.0f);
         constexpr f32 kRowHDip = 20.0f;
         browserVisibleRows_ = std::max<u32>(1u, static_cast<u32>(std::floor(listHDip / (kRowHDip + 2.0f))));
         firstVisibleRow = static_cast<u32>(std::clamp(std::floor(browserScrollRows_), 0.0,
@@ -814,7 +1000,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const bool isGeneratorOrLight =
                         (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner ||
                          k == EntityKind::Light || k == EntityKind::Extrude || k == EntityKind::Lathe ||
-                         k == EntityKind::Sweep || k == EntityKind::Boolean || k == EntityKind::Spline);
+                         k == EntityKind::Sweep || k == EntityKind::Boolean || k == EntityKind::Spline ||
+                         k == EntityKind::SplinePatch || k == EntityKind::Target || k == EntityKind::Unite ||
+                         k == EntityKind::ParamSolid || k == EntityKind::ParamSpline || k == EntityKind::Plant);
 
                     BoxStyle row{};
                     row.dir         = FlexDir::Row;
@@ -1127,48 +1315,65 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             cRow.justify    = Justify::SpaceBetween;
             cRow.flexShrink = 0.0f;
             yoga.beginBox(cRow);
-            yoga.addText(std::string("MODELING (") + mesh_edit::editModeLabel(state.editMode) + ": " +
-                         std::to_string(state.selectedCompCnt) + ")", FontKind::Sans, 10.5f, packRgba8(102, 224, 255, 255));
+            yoga.addText(std::string("MOD (") + mesh_edit::editModeLabel(state.editMode) + ":" +
+                         std::to_string(state.selectedCompCnt) + ")", FontKind::Sans, 10.0f, packRgba8(102, 224, 255, 255));
             BoxStyle cb{};
             cb.dir = FlexDir::Row;
-            cb.gap = 3.0f;
+            cb.gap = 2.5f;
             yoga.beginBox(cb);
-            yoga.addButton("Extr(E)", kActBaseHost + static_cast<u32>(EditorHostEvent::ComponentExtrude), state.selectedCompCnt > 0, 9.5f, 5.0f, 2.5f);
-            yoga.addButton("Del",     kActBaseHost + static_cast<u32>(EditorHostEvent::ComponentDelete),  state.selectedCompCnt > 0, 9.5f, 5.0f, 2.5f);
+            yoga.addButton("Extr", kActBaseHost + static_cast<u32>(EditorHostEvent::ComponentExtrude), state.selectedCompCnt > 0, 9.0f, 4.0f, 2.0f);
+            yoga.addButton("Del",  kActBaseHost + static_cast<u32>(EditorHostEvent::ComponentDelete),  state.selectedCompCnt > 0, 9.0f, 4.0f, 2.0f);
+            yoga.addButton("Hole", kActBaseHost + static_cast<u32>(EditorHostEvent::MeshCloseHole),    false, 9.0f, 4.0f, 2.0f);
+            yoga.addButton("Brdg", kActBaseHost + static_cast<u32>(EditorHostEvent::MeshBridge),       false, 9.0f, 4.0f, 2.0f);
             yoga.endBox();
+            yoga.endBox();
+
+            BoxStyle cRow2{};
+            cRow2.dir = FlexDir::Row; cRow2.gap = 2.5f; cRow2.flexShrink = 0.0f;
+            yoga.beginBox(cRow2);
+            yoga.addButton("Loop", kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSelectLoop),      false, 9.0f, 4.0f, 2.0f);
+            yoga.addButton("Isl",  kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSelectIsland),    false, 9.0f, 4.0f, 2.0f);
+            yoga.addButton("Soft", kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleSoftSelection), state.softSelection, 9.0f, 4.0f, 2.0f);
+            yoga.addButton("Cut",  kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleMeshLineCut),   state.meshLineCutActive, 9.0f, 4.0f, 2.0f);
+            if (state.editMode == mesh_edit::EditMode::Polygon) {
+                yoga.addButton("Paint", kActBaseHost + static_cast<u32>(EditorHostEvent::MeshAssignFaceMaterial), state.selectedCompCnt > 0, 9.0f, 4.0f, 2.0f);
+            }
             yoga.endBox();
         }
 
-        // 3. Context-sensitive Generator / Light Inspector
+        // 3. Context-sensitive Generator / Parametric / Plant / Camera / Tag Inspector
         const EntityId sel = scene.selectedEntity();
         if (sel.isValid() && scene.isAlive(sel)) {
             const EntityKind k = scene.kinds()[scene.toDense(sel)];
             if (k == EntityKind::Symmetry) {
                 addDivider();
                 const auto* sp = scene.symmetryParams(sel);
-                const char* axNames[3] = {"X Mirror", "Y Mirror", "Z Mirror"};
                 BoxStyle gr{};
-                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 4.0f; gr.flexShrink = 0.0f;
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 3.0f; gr.flexShrink = 0.0f;
                 yoga.beginBox(gr);
-                yoga.addText("SYM", FontKind::Sans, 10.5f, badgeColorForKind(k));
-                yoga.addButton(axNames[sp ? std::min<u8>(sp->axis, 2) : 0], kActSymAxisCycle, true, 10.0f, 6.0f, 2.5f);
-                yoga.addButton((sp && sp->keepOriginal) ? "Keep:On" : "Keep:Off", kActSymKeepToggle, sp && sp->keepOriginal, 10.0f, 6.0f, 2.5f);
-                yoga.addButton("Bake(C)", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 10.0f, 6.0f, 2.5f);
+                yoga.addText("SYM", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                yoga.addButton("X", kActSymToggleX, sp && sp->axisX, 9.5f, 5.0f, 2.0f);
+                yoga.addButton("Y", kActSymToggleY, sp && sp->axisY, 9.5f, 5.0f, 2.0f);
+                yoga.addButton("Z", kActSymToggleZ, sp && sp->axisZ, 9.5f, 5.0f, 2.0f);
+                yoga.addButton((sp && sp->keepOriginal) ? "Keep" : "Mirr", kActSymKeepToggle, sp && sp->keepOriginal, 9.5f, 4.5f, 2.0f);
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 4.5f, 2.0f);
                 yoga.endBox();
             } else if (k == EntityKind::Cloner) {
                 addDivider();
                 const auto* cp = scene.clonerParams(sel);
-                const char* mNames[3] = {"Grid", "Linear", "Radial"};
-                const u32 mi = cp ? std::min<u32>(static_cast<u32>(cp->mode), 2u) : 0u;
+                const char* mNames[4] = {"Grid", "Linear", "Radial", "Surface"};
+                const u32 mi = cp ? std::min<u32>(static_cast<u32>(cp->mode), 3u) : 0u;
                 BoxStyle gr{};
-                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 4.0f; gr.flexShrink = 0.0f;
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 3.0f; gr.flexShrink = 0.0f;
                 yoga.beginBox(gr);
-                yoga.addText("CLN", FontKind::Sans, 10.5f, badgeColorForKind(k));
-                yoga.addButton(mNames[mi], kActClnModeCycle, true, 10.0f, 5.5f, 2.5f);
-                yoga.addButton("-", kActClnCountDec, false, 10.0f, 5.0f, 2.5f);
-                yoga.addText(std::to_string(cp ? cp->countX : 3u), FontKind::Mono, 10.5f, textCol);
-                yoga.addButton("+", kActClnCountInc, false, 10.0f, 5.0f, 2.5f);
-                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 10.0f, 5.0f, 2.5f);
+                yoga.addText("CLN", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                yoga.addButton(mNames[mi], kActClnModeCycle, true, 9.5f, 4.5f, 2.0f);
+                yoga.addButton("-", kActClnCountDec, false, 9.5f, 4.0f, 2.0f);
+                yoga.addText(std::to_string(cp ? cp->countX : 3u), FontKind::Mono, 10.0f, textCol);
+                yoga.addButton("+", kActClnCountInc, false, 9.5f, 4.0f, 2.0f);
+                const bool hasRand = cp && (cp->randomPos.x > 0.0 || cp->randomAngleDeg.y > 0.0);
+                yoga.addButton("Rnd", kActClnRandToggle, hasRand, 9.5f, 4.0f, 2.0f);
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 4.0f, 2.0f);
                 yoga.endBox();
                 if (cp) {
                     const f64 spVal = (cp->mode == ClonerMode::Radial ? cp->radius : cp->spacing.x) * displayUnitScale(displayUnit_);
@@ -1184,34 +1389,73 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 yoga.addButton((lp && lp->kind == LightKind::Point) ? "Point" : "Directional", kActLightKindCycle, true, 10.0f, 6.0f, 2.5f);
                 yoga.endBox();
                 if (lp) addPairField("Int", kLightInt, lp->intensity, "%.2f", "Rad", kLightRad, lp->radius, "%.2f");
-            } else if (k == EntityKind::Spline) {
+            } else if (k == EntityKind::Camera) {
+                addDivider();
+                const auto* cp = scene.cameraParams(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.justify = Justify::SpaceBetween; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("CAMERA", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                BoxStyle cb{}; cb.dir = FlexDir::Row; cb.gap = 3.0f;
+                yoga.beginBox(cb);
+                yoga.addButton(state.lookThroughCamera ? "ExitCam" : "Look", kActBaseHost + static_cast<u32>(EditorHostEvent::CameraToggleLookThrough), state.lookThroughCamera, 9.5f, 5.0f, 2.0f);
+                yoga.addButton("RenderPNG", kActBaseHost + static_cast<u32>(EditorHostEvent::CameraRenderPng), false, 9.5f, 5.0f, 2.0f);
+                yoga.endBox();
+                yoga.endBox();
+                if (cp) {
+                    addPairField("FOV", kCamFov, cp->fovDeg, "%.1f", nullptr, 0, 0.0, "");
+                    yoga.addText("Res: " + std::to_string(cp->resX) + "x" + std::to_string(cp->resY) +
+                                 " | " + std::to_string(cp->samples) + " spp", FontKind::Mono, 9.5f, mutedCol);
+                }
+            } else if (k == EntityKind::Target) {
+                addDivider();
+                const auto* tp = scene.targetParams(sel);
+                std::string tgtNm = "None";
+                if (tp && tp->targetGuid.isValid()) {
+                    const EntityId tid = scene.findByGuid(tp->targetGuid);
+                    if (tid.isValid() && scene.isAlive(tid)) tgtNm = scene.names()[scene.toDense(tid)];
+                }
+                yoga.addText("TARGET (+X Aim) -> " + truncateLabel(tgtNm, 16), FontKind::Sans, 10.0f, badgeColorForKind(k));
+            } else if (k == EntityKind::Spline || k == EntityKind::SplinePatch) {
                 addDivider();
                 const auto* sd = scene.splineData(sel);
+                const auto* sp = scene.splinePatchParams(sel);
+                const bool isPatch = (k == EntityKind::SplinePatch) || (sd && sd->isSurfacePatch);
+                const SplinePatchMode pm = sp ? sp->mode : (sd ? sd->patchMode : SplinePatchMode::Cad);
+                const u32 sub = sp ? sp->subdiv : (sd ? sd->subdiv : 6u);
+                const bool lod = sp ? sp->autoLod : (sd ? sd->autoLod : true);
+                const auto* ph = scene.physicsTag(sel);
+
                 BoxStyle gr{};
-                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 3.0f; gr.flexShrink = 0.0f;
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 2.5f; gr.flexShrink = 0.0f;
                 yoga.beginBox(gr);
-                yoga.addText("SPL", FontKind::Sans, 10.0f, badgeColorForKind(k));
-                yoga.addButton((sd && sd->isSurfacePatch) ? "Patch:On" : "Curve", kActSplinePatchTog, sd && sd->isSurfacePatch, 9.5f, 5.0f, 2.0f);
-                yoga.addButton("Smth", kActBaseHost + static_cast<u32>(EditorHostEvent::SplineToggleSmooth), false, 9.5f, 4.5f, 2.0f);
-                yoga.addButton("Split", kActBaseHost + static_cast<u32>(EditorHostEvent::SplineSubdivideSeg), false, 9.5f, 4.5f, 2.0f);
-                yoga.addButton("Ext", kActBaseHost + static_cast<u32>(EditorHostEvent::SplineExtrudeSeg), false, 9.5f, 4.5f, 2.0f);
-                yoga.endBox();
-                if (sd) {
-                    BoxStyle gr2{};
-                    gr2.dir = FlexDir::Row; gr2.align = Align::Center; gr2.justify = Justify::SpaceBetween; gr2.flexShrink = 0.0f;
-                    yoga.beginBox(gr2);
-                    yoga.addText("V:" + std::to_string(sd->cage.vertices.size()) + " S:" + std::to_string(sd->cage.segments.size()) +
-                                 " C:" + std::to_string(sd->cage.sourceCells.size()), FontKind::Mono, 9.5f, mutedCol);
-                    if (sd->isSurfacePatch) {
-                        BoxStyle sb{}; sb.dir = FlexDir::Row; sb.gap = 3.0f; sb.align = Align::Center;
-                        yoga.beginBox(sb);
-                        yoga.addButton("-", kActSplineSubDec, false, 9.5f, 4.5f, 1.5f);
-                        yoga.addText("N=" + std::to_string(sd->subdiv), FontKind::Mono, 9.5f, textCol);
-                        yoga.addButton("+", kActSplineSubInc, false, 9.5f, 4.5f, 1.5f);
-                        yoga.endBox();
-                    }
-                    yoga.endBox();
+                yoga.addText(k == EntityKind::SplinePatch ? "PATCH" : "SPL", FontKind::Sans, 9.5f, badgeColorForKind(k));
+                if (k == EntityKind::Spline) {
+                    yoga.addButton(isPatch ? "Patch" : "Curve", kActSplinePatchTog, isPatch, 9.0f, 4.0f, 2.0f);
                 }
+                if (isPatch) {
+                    yoga.addButton(pm == SplinePatchMode::Organic ? "Org" : "CAD", kActSplineModeTog, pm == SplinePatchMode::Organic, 9.0f, 4.0f, 2.0f);
+                    yoga.addButton("-", kActSplineSubDec, false, 9.0f, 3.5f, 2.0f);
+                    yoga.addText("N=" + std::to_string(sub), FontKind::Mono, 9.0f, textCol);
+                    yoga.addButton("+", kActSplineSubInc, false, 9.0f, 3.5f, 2.0f);
+                    yoga.addButton("LOD", kActSplineLodTog, lod, 9.0f, 3.5f, 2.0f);
+                }
+                yoga.addButton("Phys", kActPhysicsToggle, ph && ph->enabled, 9.0f, 3.5f, 2.0f);
+                if (ph && ph->enabled) yoga.addButton("Rst", kActPhysicsReset, false, 9.0f, 3.5f, 2.0f);
+                yoga.endBox();
+
+                BoxStyle gr2{};
+                gr2.dir = FlexDir::Row; gr2.align = Align::Center; gr2.gap = 2.5f; gr2.flexShrink = 0.0f;
+                yoga.beginBox(gr2);
+                yoga.addButton("Smth",  kActBaseHost + static_cast<u32>(EditorHostEvent::SplineToggleSmooth), false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Eq",    kActBaseHost + static_cast<u32>(EditorHostEvent::SplineEqualHandles), false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Hrd",   kActBaseHost + static_cast<u32>(EditorHostEvent::SplineHardHandles),  false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Split", kActBaseHost + static_cast<u32>(EditorHostEvent::SplineSubdivideSeg), false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Ext",   kActBaseHost + static_cast<u32>(EditorHostEvent::SplineExtrudeSeg),   false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Out",   kActBaseHost + static_cast<u32>(EditorHostEvent::SplineOutline),      false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Bvl",   kActBaseHost + static_cast<u32>(EditorHostEvent::SplineBevel),        false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Brd",   kActBaseHost + static_cast<u32>(EditorHostEvent::SplineToggleBorder), false, 9.0f, 3.5f, 2.0f);
+                yoga.endBox();
             } else if (k == EntityKind::Extrude) {
                 addDivider();
                 const auto* ep = scene.extrudeParams(sel);
@@ -1267,18 +1511,116 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 5.0f, 2.0f);
                 yoga.endBox();
                 yoga.endBox();
+            } else if (k == EntityKind::Unite) {
+                addDivider();
+                const auto* up = scene.uniteParams(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 3.0f; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("UNITE", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                yoga.addButton("-", kActUniteResDec, false, 9.5f, 4.0f, 2.0f);
+                yoga.addText("R" + std::to_string(up ? up->resolution : 48u), FontKind::Mono, 9.5f, textCol);
+                yoga.addButton("+", kActUniteResInc, false, 9.5f, 4.0f, 2.0f);
+                yoga.addButton("Fast", kActUniteFastTog, up && up->fast, 9.5f, 4.0f, 2.0f);
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 4.5f, 2.0f);
+                yoga.endBox();
+                if (up) addPairField("Smooth", kUniteSmooth, up->smoothing * displayUnitScale(displayUnit_), "%.3f", nullptr, 0, 0.0, "");
+            } else if (k == EntityKind::ParamSolid) {
+                addDivider();
+                const auto* pd = scene.paramSolidDesc(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.justify = Justify::SpaceBetween; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("PARAM SOLID", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                BoxStyle pb{}; pb.dir = FlexDir::Row; pb.gap = 3.0f;
+                yoga.beginBox(pb);
+                if (pd && (pd->shape == SplineShapeType::Bolt || pd->shape == SplineShapeType::Nut || pd->shape == SplineShapeType::Washer)) {
+                    yoga.addButton(pd->hardwareSize, kActParamHwSizeCyc, true, 9.5f, 5.0f, 2.0f);
+                }
+                yoga.addButton("Bake(C)", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 5.0f, 2.0f);
+                yoga.endBox();
+                yoga.endBox();
+                if (pd) {
+                    const f64 sc = displayUnitScale(displayUnit_);
+                    if (pd->shape == SplineShapeType::Bolt) {
+                        addPairField("Len", kParamDim1, pd->boltLength * sc, "%.2f", nullptr, 0, 0.0, "");
+                    } else if (pd->shape == SplineShapeType::Cube) {
+                        addPairField("SizeX", kParamDim1, pd->sizeX * sc, "%.2f", "SizeY", kParamDim2, pd->sizeY * sc, "%.2f");
+                    } else if (pd->shape != SplineShapeType::Nut && pd->shape != SplineShapeType::Washer) {
+                        addPairField("Diam", kParamDim1, (pd->shape == SplineShapeType::Tube ? pd->outerDiameter : pd->diameter) * sc, "%.2f",
+                                     "Height", kParamDim2, pd->height * sc, "%.2f");
+                    }
+                }
+            } else if (k == EntityKind::ParamSpline) {
+                addDivider();
+                const auto* ps = scene.paramSplineDesc(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.justify = Justify::SpaceBetween; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("PARAM SPLINE", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                yoga.addButton("Bake(C)", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 5.0f, 2.0f);
+                yoga.endBox();
+                if (ps) {
+                    const f64 sc = displayUnitScale(displayUnit_);
+                    if (ps->shape == SplineShapeType::Gear || ps->shape == SplineShapeType::Pulley) {
+                        addPairField("Teeth", kParamDim1, static_cast<f64>(ps->teeth), "%.0f", "Mod", kParamDim2, ps->moduleMm, "%.1f");
+                    } else if (ps->shape == SplineShapeType::Helix) {
+                        addPairField("Turns", kParamDim1, ps->turns, "%.1f", "Pitch", kParamDim2, ps->pitch * sc, "%.2f");
+                    } else {
+                        addPairField("Size", kParamDim1, (ps->shape == SplineShapeType::Text ? ps->textHeight : ps->diameter) * sc, "%.2f", nullptr, 0, 0.0, "");
+                    }
+                }
+            } else if (k == EntityKind::Plant) {
+                addDivider();
+                const auto* pp = scene.plantParams(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 3.0f; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("PLANT", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                yoga.addButton(pp ? plants::plantPresetDisplayName(pp->preset) : "Oak", kActPlantPresetNext, true, 9.5f, 5.0f, 2.0f);
+                yoga.addButton("S-", kActPlantSeedDec, false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("S+", kActPlantSeedInc, false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 4.5f, 2.0f);
+                yoga.endBox();
+                if (pp) addPairField("Grow%", kPlantGrowth, pp->growth, "%.0f", "Dens%", kPlantDensity, pp->density, "%.0f");
             } else if (k == EntityKind::Mesh) {
                 addDivider();
                 BoxStyle mr{};
-                mr.dir = FlexDir::Row; mr.align = Align::Center; mr.gap = 3.0f; mr.flexShrink = 0.0f;
+                mr.dir = FlexDir::Row; mr.align = Align::Center; mr.gap = 2.5f; mr.flexShrink = 0.0f;
                 yoga.beginBox(mr);
-                yoga.addButton("Retop",  kActBaseHost + static_cast<u32>(EditorHostEvent::MeshRetopoQem),      false, 9.0f, 4.0f, 2.0f);
-                yoga.addButton("Remsh",  kActBaseHost + static_cast<u32>(EditorHostEvent::MeshIsotropicRemesh),false, 9.0f, 4.0f, 2.0f);
-                yoga.addButton("Subd",   kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSubdivide),      false, 9.0f, 4.0f, 2.0f);
-                yoga.addButton("Smth",   kActBaseHost + static_cast<u32>(EditorHostEvent::MeshTaubinSmooth),   false, 9.0f, 4.0f, 2.0f);
-                yoga.addButton("Cut",    kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSlicePlane),     false, 9.0f, 4.0f, 2.0f);
-                yoga.addButton("UV",     kActBaseHost + static_cast<u32>(EditorHostEvent::UvSmartUnwrap),      false, 9.0f, 4.0f, 2.0f);
+                yoga.addButton("Retop",  kActBaseHost + static_cast<u32>(EditorHostEvent::MeshRetopoQem),      false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Remsh",  kActBaseHost + static_cast<u32>(EditorHostEvent::MeshIsotropicRemesh),false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Subd",   kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSubdivide),      false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Smth",   kActBaseHost + static_cast<u32>(EditorHostEvent::MeshTaubinSmooth),   false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("Cut",    kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSlicePlane),     false, 9.0f, 3.5f, 2.0f);
+                yoga.addButton("UV",     kActBaseHost + static_cast<u32>(EditorHostEvent::UvSmartUnwrap),      false, 9.0f, 3.5f, 2.0f);
                 yoga.endBox();
+            }
+
+            // Live Morph & Curvature Tag Strip on Mesh/Spline/SplinePatch
+            if (k == EntityKind::Mesh || k == EntityKind::Spline || k == EntityKind::SplinePatch) {
+                const auto* mt = scene.morphTag(sel);
+                const auto* ct = scene.curvatureTag(sel);
+                BoxStyle tr{};
+                tr.dir = FlexDir::Row; tr.align = Align::Center; tr.gap = 3.0f; tr.flexShrink = 0.0f;
+                yoga.beginBox(tr);
+                yoga.addButton(mt ? "Morph+" : "+Morph", kActBaseHost + static_cast<u32>(EditorHostEvent::MorphAddTag), mt != nullptr, 9.0f, 4.0f, 2.0f);
+                if (mt) {
+                    yoga.addButton("CapPose", kActBaseHost + static_cast<u32>(EditorHostEvent::MorphCapturePose), false, 9.0f, 4.0f, 2.0f);
+                }
+                if (k == EntityKind::Mesh) {
+                    yoga.addButton((ct && ct->retopology) ? "CRetop:On" : "CRetop", kActCurvRetopoTog, ct && ct->retopology, 9.0f, 4.0f, 2.0f);
+                    if (ct) {
+                        yoga.addButton(ct->mode == CurvatureMode::Gaussian ? "Gauss" : "Bend", kActCurvModeTog, ct->mode == CurvatureMode::Gaussian, 9.0f, 4.0f, 2.0f);
+                    }
+                }
+                yoga.endBox();
+                if ((mt && !mt->poses.empty()) || (ct && ct->retopology)) {
+                    addPairField((mt && !mt->poses.empty()) ? "Morph%" : nullptr, kMorphWeight,
+                                 (mt && !mt->poses.empty()) ? mt->poses[0].weight : 0.0, "%.0f",
+                                 (ct && ct->retopology) ? "CAng" : nullptr, kCurvAngle,
+                                 (ct && ct->retopology) ? ct->angleDeg : 10.0, "%.1f");
+                }
             }
         }
 
@@ -1289,7 +1631,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const auto& mats = scene.materials();
             if (!mats.empty() && activeMaterial_ < mats.size()) {
                 const MaterialRecord& m = mats[activeMaterial_];
-                yoga.addText("MATERIAL: " + truncateLabel(m.name, 22), FontKind::Sans, 11.0f, headerCol);
+                BoxStyle mh{};
+                mh.dir = FlexDir::Row; mh.align = Align::Center; mh.justify = Justify::SpaceBetween; mh.flexShrink = 0.0f;
+                yoga.beginBox(mh);
+                yoga.addText("MAT: " + truncateLabel(m.name, 18), FontKind::Sans, 10.5f, headerCol);
+                yoga.addButton("+Tex", kActBaseHost + static_cast<u32>(EditorHostEvent::LoadMaterialTexture), m.mapAssets[kMapColor] != kInvalidU32, 9.5f, 5.0f, 2.0f);
+                yoga.endBox();
                 addPairField("Hue",   kMatHue,   m.h,     "%.0f", "Sat",   kMatSat,   m.s,     "%.0f");
                 addPairField("Light", kMatLit,   m.l,     "%.0f", "Rough", kMatRough, m.rough, "%.0f");
                 addPairField("Metal", kMatMetal, m.metal, "%.0f", "Opac",  kMatOpac,  m.opac,  "%.0f");
@@ -1600,6 +1947,81 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         yoga.endBox();
     }
 
+    // -------------------------------------------------------------------------
+    // G. COLLAPSIBLE SCENE DOCUMENTATION PANEL (Toggleable via `Doc` / `F2`, persisted in HASH!)
+    // -------------------------------------------------------------------------
+    if (showDoc_) {
+        const f32 leftEdge = showBrowser_ ? (kMarginDip + kLeftWDip + (showUvViewer_ ? 282.0f : 10.0f)) : (kMarginDip + 4.0f);
+        const f32 topDip   = kMarginDip + kToolbarHDip + 10.0f;
+        BoxStyle docWin{};
+        docWin.dir          = FlexDir::Column;
+        docWin.gap          = 5.0f;
+        docWin.padX         = 8.0f;
+        docWin.padY         = 6.0f;
+        docWin.widthDip     = 310.0f;
+        docWin.heightDip    = 260.0f;
+        docWin.posLeftDip   = leftEdge;
+        docWin.posTopDip    = topDip;
+        docWin.radiusDip    = 8.0f;
+        docWin.borderWidth  = 1.0f;
+        docWin.bgColor      = panelBg;
+        docWin.borderColor  = editingDoc_ ? packRgba8(92, 198, 255, 255) : panelBorder;
+        docWin.clipChildren = true;
+        docWin.blocksViewportInput = true;
+        yoga.beginBox(docWin);
+
+        {
+            BoxStyle hdr{};
+            hdr.dir = FlexDir::Row; hdr.align = Align::Center; hdr.justify = Justify::SpaceBetween; hdr.flexShrink = 0.0f;
+            yoga.beginBox(hdr);
+            yoga.addText("SCENE DOC (rev " + std::to_string(scene.documentation().revision()) + ")", FontKind::Sans, 10.5f, headerCol);
+            BoxStyle db{}; db.dir = FlexDir::Row; db.gap = 3.0f;
+            yoga.beginBox(db);
+            yoga.addButton(editingDoc_ ? "Done" : "Edit", kActDocEditToggle, editingDoc_, 9.5f, 4.5f, 1.5f);
+            yoga.addButton("U", kActDocUndo, scene.documentation().canUndo(), 9.5f, 4.0f, 1.5f);
+            yoga.addButton("R", kActDocRedo, scene.documentation().canRedo(), 9.5f, 4.0f, 1.5f);
+            yoga.addButton("X", kActToggleDoc, false, 9.5f, 4.5f, 1.5f);
+            yoga.endBox();
+            yoga.endBox();
+        }
+
+        {
+            BoxStyle body{};
+            body.dir          = FlexDir::Column;
+            body.gap          = 2.0f;
+            body.padX         = 6.0f;
+            body.padY         = 5.0f;
+            body.flexGrow     = 1.0f;
+            body.radiusDip    = 4.0f;
+            body.borderWidth  = 1.0f;
+            body.bgColor      = editingDoc_ ? packRgba8(22, 34, 48, 245) : packRgba8(16, 19, 24, 235);
+            body.borderColor  = editingDoc_ ? packRgba8(86, 194, 255, 235) : packRgba8(52, 60, 74, 200);
+            body.clipChildren = true;
+            body.interactive  = true;
+            body.blocksViewportInput = true;
+            yoga.beginBox(body, kActDocEditToggle);
+
+            const std::string& rawDoc = scene.documentation().text();
+            if (rawDoc.empty() && !editingDoc_) {
+                yoga.addText("Click Edit to write scene documentation...", FontKind::Sans, 10.0f, mutedCol);
+            } else {
+                const std::string shown = editingDoc_ ? (rawDoc + "_") : rawDoc;
+                size_t start = 0;
+                u32 lineCount = 0;
+                while (start <= shown.size() && lineCount < 14u) {
+                    size_t nl = shown.find('\n', start);
+                    std::string line = (nl == std::string::npos) ? shown.substr(start) : shown.substr(start, nl - start);
+                    yoga.addText(truncateLabel(line, 44), FontKind::Mono, 9.5f, textCol);
+                    ++lineCount;
+                    if (nl == std::string::npos) break;
+                    start = nl + 1;
+                }
+            }
+            yoga.endBox();
+        }
+        yoga.endBox();
+    }
+
     yoga.endLayoutAndEmit();
 
     // Post-layout custom SDF vector drawings inside Timeline Ruler, Curve Editor & UV Canvas!
@@ -1792,17 +2214,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             bus.dispatch("material.create");
             if (!scene.materials().empty()) activeMaterial_ = static_cast<u32>(scene.materials().size()) - 1u;
         } else if (clicked == kActMatAssign) {
-            if (activeMaterial_ < scene.materials().size()) {
+            if (state.editMode == mesh_edit::EditMode::Polygon && state.selectedCompCnt > 0) {
+                hostEvent = EditorHostEvent::MeshAssignFaceMaterial;
+            } else if (activeMaterial_ < scene.materials().size()) {
                 bus.dispatch("material.assign", {{"materialId", activeMaterial_}});
             }
         } else if (clicked == kActMatPrev) {
             if (matShelfOffset_ > 0) --matShelfOffset_;
         } else if (clicked == kActMatNext) {
             if (matShelfOffset_ + 1 < scene.materials().size()) ++matShelfOffset_;
-        } else if (clicked == kActSymAxisCycle && sel.isValid()) {
+        } else if ((clicked == kActSymToggleX || clicked == kActSymToggleY || clicked == kActSymToggleZ) && sel.isValid()) {
             if (const auto* sp = scene.symmetryParams(sel)) {
                 SymmetryParams next = *sp;
-                next.axis = static_cast<u8>((next.axis + 1u) % 3u);
+                if (clicked == kActSymToggleX) next.axisX = !next.axisX;
+                if (clicked == kActSymToggleY) next.axisY = !next.axisY;
+                if (clicked == kActSymToggleZ) next.axisZ = !next.axisZ;
+                if (!next.axisX && !next.axisY && !next.axisZ) next.axisX = true;
+                next.axis = next.axisX ? 0 : (next.axisY ? 1 : 2);
                 scene.setSymmetryParams(sel, next, true);
             }
         } else if (clicked == kActSymKeepToggle && sel.isValid()) {
@@ -1814,15 +2242,30 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         } else if (clicked == kActClnModeCycle && sel.isValid()) {
             if (const auto* cp = scene.clonerParams(sel)) {
                 ClonerParams next = *cp;
-                next.mode = static_cast<ClonerMode>((static_cast<u32>(next.mode) + 1u) % 3u);
+                next.mode = static_cast<ClonerMode>((static_cast<u32>(next.mode) + 1u) % 4u);
                 scene.setClonerParams(sel, next, true);
             }
         } else if ((clicked == kActClnCountDec || clicked == kActClnCountInc) && sel.isValid()) {
             if (const auto* cp = scene.clonerParams(sel)) {
                 ClonerParams next = *cp;
                 const i32 delta = (clicked == kActClnCountInc) ? 1 : -1;
-                next.countX = static_cast<u32>(std::clamp<i32>(static_cast<i32>(next.countX) + delta, 1, 32));
+                next.countX = static_cast<u32>(std::clamp<i32>(static_cast<i32>(next.countX) + delta, 1, 64));
                 if (next.mode == ClonerMode::Grid) next.countZ = next.countX;
+                scene.setClonerParams(sel, next, true);
+            }
+        } else if (clicked == kActClnRandToggle && sel.isValid()) {
+            if (const auto* cp = scene.clonerParams(sel)) {
+                ClonerParams next = *cp;
+                const bool hasRand = (next.randomPos.x > 0.0 || next.randomAngleDeg.y > 0.0);
+                if (hasRand) {
+                    next.randomPos = {0.0, 0.0, 0.0};
+                    next.randomAngleDeg = {0.0, 0.0, 0.0};
+                    next.randomScale = {0.0, 0.0, 0.0};
+                } else {
+                    next.randomPos = {0.35, 0.0, 0.35};
+                    next.randomAngleDeg = {0.0, 180.0, 0.0};
+                    next.randomScale = {0.25, 0.25, 0.25};
+                }
                 scene.setClonerParams(sel, next, true);
             }
         } else if (clicked == kActLightKindCycle && sel.isValid()) {
@@ -1837,18 +2280,65 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             showCurves_ = !showCurves_;
         } else if (clicked == kActToggleUvViewer) {
             showUvViewer_ = !showUvViewer_;
+        } else if (clicked == kActToggleDoc) {
+            toggleDoc();
+        } else if (clicked == kActDocEditToggle) {
+            editingDoc_ = !editingDoc_;
+            if (editingDoc_) editFieldId_ = kNumNone;
+        } else if (clicked == kActDocUndo) {
+            scene.documentation().undo();
+        } else if (clicked == kActDocRedo) {
+            scene.documentation().redo();
         } else if (clicked == kActSplinePatchTog && sel.isValid()) {
             if (const auto* sd = scene.splineData(sel)) {
                 SplineNodeData next = *sd;
                 next.isSurfacePatch = !next.isSurfacePatch;
                 scene.setSplineData(sel, next, true);
             }
-        } else if ((clicked == kActSplineSubDec || clicked == kActSplineSubInc) && sel.isValid()) {
-            if (const auto* sd = scene.splineData(sel)) {
+        } else if (clicked == kActSplineModeTog && sel.isValid()) {
+            if (const auto* sp = scene.splinePatchParams(sel)) {
+                SplinePatchParams next = *sp;
+                next.mode = (next.mode == SplinePatchMode::Organic) ? SplinePatchMode::Cad : SplinePatchMode::Organic;
+                scene.setSplinePatchParams(sel, next, true);
+            } else if (const auto* sd = scene.splineData(sel)) {
                 SplineNodeData next = *sd;
-                const i32 delta = (clicked == kActSplineSubInc) ? 1 : -1;
-                next.subdiv = static_cast<u32>(std::clamp<i32>(static_cast<i32>(next.subdiv) + delta, 1, 24));
+                next.patchMode = (next.patchMode == SplinePatchMode::Organic) ? SplinePatchMode::Cad : SplinePatchMode::Organic;
                 scene.setSplineData(sel, next, true);
+            }
+        } else if (clicked == kActSplineLodTog && sel.isValid()) {
+            if (const auto* sp = scene.splinePatchParams(sel)) {
+                SplinePatchParams next = *sp;
+                next.autoLod = !next.autoLod;
+                scene.setSplinePatchParams(sel, next, true);
+            } else if (const auto* sd = scene.splineData(sel)) {
+                SplineNodeData next = *sd;
+                next.autoLod = !next.autoLod;
+                scene.setSplineData(sel, next, true);
+            }
+        } else if ((clicked == kActSplineSubDec || clicked == kActSplineSubInc) && sel.isValid()) {
+            auto stepSubdiv = [](u32 cur, bool inc) -> u32 {
+                if (inc) return std::clamp(cur < 16u ? (cur + 1u) : (cur < 64u ? (cur + 4u) : (cur + 16u)), 1u, kFastPatchMaxSubdiv);
+                return std::clamp(cur > 64u ? (cur - 16u) : (cur > 16u ? (cur - 4u) : (cur > 1u ? cur - 1u : 1u)), 1u, kFastPatchMaxSubdiv);
+            };
+            if (const auto* sp = scene.splinePatchParams(sel)) {
+                SplinePatchParams next = *sp;
+                next.subdiv = stepSubdiv(next.subdiv, clicked == kActSplineSubInc);
+                scene.setSplinePatchParams(sel, next, true);
+            } else if (const auto* sd = scene.splineData(sel)) {
+                SplineNodeData next = *sd;
+                next.subdiv = stepSubdiv(next.subdiv, clicked == kActSplineSubInc);
+                scene.setSplineData(sel, next, true);
+            }
+        } else if (clicked == kActPhysicsToggle && sel.isValid()) {
+            auto& ph = scene.ensurePhysicsTag(sel);
+            ph.enabled = !ph.enabled;
+            if (ph.enabled && !ph.initialized) {
+                if (const auto* sd = scene.splineData(sel)) ph.resetFromCage(sd->cage);
+            }
+        } else if (clicked == kActPhysicsReset && sel.isValid()) {
+            if (auto* ph = scene.physicsTag(sel)) {
+                if (const auto* sd = scene.splineData(sel)) ph->resetFromCage(sd->cage);
+                scene.markCadDirty();
             }
         } else if (clicked == kActExtCapsToggle && sel.isValid()) {
             if (const auto* ep = scene.extrudeParams(sel)) {
@@ -1876,6 +2366,51 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 BooleanParams next = *bp;
                 next.op = static_cast<cad::BooleanOp>((static_cast<u8>(next.op) + 1u) % 3u);
                 scene.setBooleanParams(sel, next, true);
+            }
+        } else if ((clicked == kActUniteResDec || clicked == kActUniteResInc) && sel.isValid()) {
+            if (const auto* up = scene.uniteParams(sel)) {
+                cad::UniteParams next = *up;
+                const i32 delta = (clicked == kActUniteResInc) ? 8 : -8;
+                next.resolution = static_cast<u32>(std::clamp<i32>(static_cast<i32>(next.resolution) + delta, 16, 160));
+                scene.setUniteParams(sel, next, true);
+            }
+        } else if (clicked == kActUniteFastTog && sel.isValid()) {
+            if (const auto* up = scene.uniteParams(sel)) {
+                cad::UniteParams next = *up;
+                next.fast = !next.fast;
+                scene.setUniteParams(sel, next, true);
+            }
+        } else if (clicked == kActPlantPresetNext && sel.isValid()) {
+            if (const auto* pp = scene.plantParams(sel)) {
+                const u32 nextP = (static_cast<u32>(pp->preset) + 1u) % static_cast<u32>(plants::PlantPreset::Count);
+                plants::PlantParams next = plants::defaultPlantParams(static_cast<plants::PlantPreset>(nextP), pp->unitScale);
+                next.seed = pp->seed;
+                scene.setPlantParams(sel, next, true);
+            }
+        } else if ((clicked == kActPlantSeedDec || clicked == kActPlantSeedInc) && sel.isValid()) {
+            if (const auto* pp = scene.plantParams(sel)) {
+                plants::PlantParams next = *pp;
+                next.seed = (clicked == kActPlantSeedInc) ? (next.seed + 1u) : (next.seed > 1u ? next.seed - 1u : 1u);
+                scene.setPlantParams(sel, next, true);
+            }
+        } else if (clicked == kActCurvRetopoTog && sel.isValid()) {
+            auto& ct = scene.ensureCurvatureTag(sel);
+            ct.retopology = !ct.retopology;
+            scene.markCadDirty();
+        } else if (clicked == kActCurvModeTog && sel.isValid()) {
+            auto& ct = scene.ensureCurvatureTag(sel);
+            ct.mode = (ct.mode == CurvatureMode::Gaussian) ? CurvatureMode::Bend : CurvatureMode::Gaussian;
+            scene.markCadDirty();
+        } else if (clicked == kActParamHwSizeCyc && sel.isValid()) {
+            if (const auto* pd = scene.paramSolidDesc(sel)) {
+                static const char* kSizes[] = {"M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
+                parametric::ParamSolidDesc next = *pd;
+                size_t idx = 0;
+                for (size_t i = 0; i < std::size(kSizes); ++i) {
+                    if (next.hardwareSize == kSizes[i]) { idx = (i + 1) % std::size(kSizes); break; }
+                }
+                next.hardwareSize = kSizes[idx];
+                scene.setParamSolidDesc(sel, next, true);
             }
         } else if (clicked >= kActNumEditBase && clicked < kActNumScrubBase) {
             const u32 fid = clicked - kActNumEditBase;

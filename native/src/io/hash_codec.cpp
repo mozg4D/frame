@@ -1,9 +1,13 @@
 #include "io/hash_codec.hpp"
+#include "geometry/frame_parametric.hpp"
+#include "geometry/procedural_plants.hpp"
 #include "geometry/spline_edit.hpp"
 #include "io/gzip_codec.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
@@ -1131,19 +1135,27 @@ bool importHashToSceneImpl(const HashDocument& doc,
             outMeshes.push_back(std::move(cm));
             ++outResult.importedMeshes;
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::SplinePatch) {
-            u32 subdiv = 6;
-            if (auto fs = obj.spline->findNumberParam("fsubdivision")) {
-                const i32 s = static_cast<i32>(std::lround(*fs));
-                if (s > 0) subdiv = static_cast<u32>(std::clamp(s, 1, 32));
-            }
-            PatchUvTable puv{};
-            const bool hasPuv = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, puv);
-            auto tryEvalCage = [&](const SplineCageData& cageData) -> bool {
-                CanonicalMesh cm{};
+            // Handled live by EntityKind::SplinePatch in SceneStore::evaluateCadGenerators (with SYNC-009 CAD/Organic & GPU ComputeQueue!).
+            // If this SplinePatch has inline cage data or child spline cages AND material masks, we preserve tags so evaluateCadGenerators keeps them.
+            if (obj.spline->data.has_value() && !effTags.empty()) {
                 SplinePatchOptions opts{};
-                opts.subdiv  = subdiv;
+                if (auto m = obj.spline->findStringParam("mode")) {
+                    opts.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+                }
+                if (auto sub = obj.spline->findNumberParam("subdivision")) {
+                    opts.subdiv = static_cast<u32>(std::clamp(std::lround(*sub), 1l, static_cast<long>(kFastPatchMaxSubdiv)));
+                } else if (auto fs = obj.spline->findNumberParam("fsubdivision")) {
+                    const i32 s = static_cast<i32>(std::lround(*fs));
+                    if (s > 0) {
+                        opts.mode   = SplinePatchMode::Organic;
+                        opts.subdiv = static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv)));
+                    }
+                }
+                PatchUvTable puv{};
+                const bool hasPuv = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, puv);
                 opts.patchUV = hasPuv ? &puv : nullptr;
-                if (evaluateSplinePatch(cageData, opts, cm)) {
+                CanonicalMesh cm{};
+                if (evaluateSplinePatch(*obj.spline->data, opts, cm)) {
                     for (Vec3f& p : cm.positions) p = p * static_cast<f32>(mmToSceneScale);
                     cm.hasAuthoredUv = !cm.uvs.empty();
                     applyMaterialMasksToMesh(cm, effTags, baseMatId);
@@ -1154,22 +1166,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     outMeshes.push_back(std::move(cm));
                     ++outResult.evaluatedSplines;
                     ++outResult.importedMeshes;
-                    return true;
-                }
-                return false;
-            };
-            bool evaluated = false;
-            if (obj.spline->data.has_value()) {
-                evaluated = tryEvalCage(*obj.spline->data);
-            }
-            if (!evaluated) {
-                auto itKids = childrenByParent.find(obj.id);
-                if (itKids != childrenByParent.end()) {
-                    for (const HashObject* child : itKids->second) {
-                        if (child->spline.has_value() && child->spline->data.has_value()) {
-                            if (tryEvalCage(*child->spline->data)) break;
-                        }
-                    }
                 }
             }
         }
@@ -1200,7 +1196,101 @@ bool importHashToSceneImpl(const HashDocument& doc,
         desc.localSphere = localSphere;
         desc.flags       = static_cast<u8>(((obj.flags & 1u) ? kEntityVisible : 0u) | ((obj.flags & 2u) ? kEntityEnabled : 0u));
 
-        if (obj.type == 2u) {
+        // Detect stock library objects (`parameters.library`: car / human / tree)
+        const FrameValue* libVal = (obj.parameters && obj.parameters->kind == FrameValue::Kind::Object)
+                                       ? obj.parameters->findKey("library")
+                                       : nullptr;
+        if (libVal && libVal->kind == FrameValue::Kind::Object) {
+            const FrameValue* lt = libVal->findKey("type");
+            const std::string ltype = (lt && lt->kind == FrameValue::Kind::String) ? lt->strVal : std::string{};
+            const FrameValue* lp = libVal->findKey("params");
+            if (ltype == "tree") {
+                desc.kind = EntityKind::Plant;
+                plants::PlantPreset preset = plants::PlantPreset::Oak;
+                if (lp && lp->kind == FrameValue::Kind::Object) {
+                    if (const FrameValue* pt = lp->findKey("type"); pt && pt->kind == FrameValue::Kind::String) {
+                        preset = plants::parsePlantPreset(pt->strVal);
+                    }
+                }
+                plants::PlantParams pp = plants::defaultPlantParams(preset, mmToSceneScale);
+                if (lp && lp->kind == FrameValue::Kind::Object) {
+                    if (const FrameValue* v = lp->findKey("height"))          pp.heightMm       = v->asNumber(pp.heightMm);
+                    if (const FrameValue* v = lp->findKey("trunks"))          pp.trunks         = static_cast<u32>(std::clamp(std::lround(v->asNumber(pp.trunks)), 1l, 7l));
+                    if (const FrameValue* v = lp->findKey("spread"))          pp.spread         = v->asNumber(pp.spread);
+                    if (const FrameValue* v = lp->findKey("conifer shape"))   pp.coniferShape   = v->asNumber(pp.coniferShape);
+                    if (const FrameValue* v = lp->findKey("branching"))       pp.branching      = v->asNumber(pp.branching);
+                    if (const FrameValue* v = lp->findKey("crookedness"))     pp.crookedness    = v->asNumber(pp.crookedness);
+                    if (const FrameValue* v = lp->findKey("trunk thickness")) pp.trunkThickness = v->asNumber(pp.trunkThickness);
+                    if (const FrameValue* v = lp->findKey("growth"))          pp.growth         = v->asNumber(pp.growth);
+                    if (const FrameValue* v = lp->findKey("day of year"))     pp.dayOfYear      = v->asNumber(pp.dayOfYear);
+                    if (const FrameValue* v = lp->findKey("density"))         pp.density        = v->asNumber(pp.density);
+                    if (const FrameValue* v = lp->findKey("seed"))            pp.seed           = static_cast<u32>(std::max<i64>(1, std::llround(v->asNumber(pp.seed))));
+                }
+                desc.plantParams = pp;
+            } else if (ltype == "car" || ltype == "human") {
+                desc.kind = EntityKind::StockAsset;
+                desc.stockAssetParams.kind = ltype;
+                std::string relAsset = "models/car.hash";
+                if (ltype == "human") {
+                    std::string gender = "female", pose = "standing";
+                    if (lp && lp->kind == FrameValue::Kind::Object) {
+                        if (const FrameValue* gv = lp->findKey("type"); gv && gv->kind == FrameValue::Kind::String) {
+                            gender = (gv->strVal == "man") ? "male" : "female";
+                        }
+                        if (const FrameValue* pv = lp->findKey("pose"); pv && pv->kind == FrameValue::Kind::String) {
+                            if (pv->strVal == "sit") pose = "sitting";
+                            else if (pv->strVal == "walk") pose = "walking";
+                            else pose = "standing";
+                        }
+                    }
+                    desc.stockAssetParams.preset = gender;
+                    desc.stockAssetParams.pose   = pose;
+                    relAsset = "models/human-" + gender + "-1-" + pose + ".hash";
+                } else if (lp && lp->kind == FrameValue::Kind::Object) {
+                    if (const FrameValue* cp = lp->findKey("color preset"); cp && cp->kind == FrameValue::Kind::String) {
+                        desc.stockAssetParams.preset = cp->strVal;
+                    }
+                }
+                // Try loading stock mesh from workspace models/ if present
+                const std::filesystem::path candidates[] = {
+                    std::filesystem::path(relAsset),
+                    std::filesystem::path("..") / relAsset,
+                    std::filesystem::path("c:/Framge_gimini") / relAsset
+                };
+                for (const auto& cand : candidates) {
+                    if (std::filesystem::exists(cand)) {
+                        HashDocument stockDoc{};
+                        if (loadHashFile(cand, stockDoc) && !stockDoc.objects.empty()) {
+                            for (const auto& so : stockDoc.objects) {
+                                if (!so.positions.empty() && !so.indices.empty()) {
+                                    CanonicalMesh cm{};
+                                    cm.name = obj.name.empty() ? ltype : obj.name;
+                                    const size_t vc = so.positions.size() / 3;
+                                    cm.positions.resize(vc);
+                                    for (size_t v = 0; v < vc; ++v) {
+                                        cm.positions[v] = {
+                                            static_cast<f32>(so.positions[v * 3 + 0] * mmToSceneScale),
+                                            static_cast<f32>(so.positions[v * 3 + 1] * mmToSceneScale),
+                                            static_cast<f32>(so.positions[v * 3 + 2] * mmToSceneScale)
+                                        };
+                                    }
+                                    cm.indices = so.indices;
+                                    cm.computeCreaseNormals();
+                                    cm.recomputeBounds();
+                                    desc.localSphere = cm.sphere;
+                                    desc.meshIndex   = static_cast<u32>(outMeshes.size());
+                                    meshIdx = desc.meshIndex;
+                                    outMeshes.push_back(std::move(cm));
+                                    ++outResult.importedMeshes;
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if (obj.type == 2u) {
             desc.kind = EntityKind::Light;
             LightParams lp{};
             if (obj.light.size() >= 6) {
@@ -1212,20 +1302,56 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 lp.intensity = static_cast<f32>(std::max(obj.light[0], 0.0));
             }
             desc.lightParams = lp;
+        } else if (obj.spline.has_value() && parametric::isParamSolidType(obj.spline->type)) {
+            desc.kind           = EntityKind::ParamSolid;
+            desc.paramSolidDesc = parametric::paramSolidFromSplineBlob(*obj.spline, mmToSceneScale);
+        } else if (obj.spline.has_value() && parametric::isParamSplineType(obj.spline->type)) {
+            desc.kind            = EntityKind::ParamSpline;
+            desc.paramSplineDesc = parametric::paramSplineFromSplineBlob(*obj.spline, mmToSceneScale);
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::SplinePatch) {
+            desc.kind = EntityKind::SplinePatch;
+            if (auto m = obj.spline->findStringParam("mode")) {
+                desc.splinePatchParams.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+            }
+            if (auto sub = obj.spline->findNumberParam("subdivision")) {
+                desc.splinePatchParams.subdiv = static_cast<u32>(std::clamp(std::lround(*sub), 1l, static_cast<long>(kFastPatchMaxSubdiv)));
+            } else if (auto fs = obj.spline->findNumberParam("fsubdivision")) {
+                const i32 s = static_cast<i32>(std::lround(*fs));
+                if (s > 0) {
+                    desc.splinePatchParams.mode   = SplinePatchMode::Organic;
+                    desc.splinePatchParams.subdiv = static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv)));
+                }
+            }
+            if (auto lod = obj.spline->findBoolParam("auto lod")) desc.splinePatchParams.autoLod = *lod;
+            desc.splinePatchParams.hasPatchUV = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, desc.splinePatchParams.patchUV);
+            if (obj.spline->data.has_value()) {
+                SplineCageData scaled = *obj.spline->data;
+                for (auto& v : scaled.vertices) v.pos = v.pos * mmToSceneScale;
+                for (auto& s : scaled.segments) { s.ha = s.ha * mmToSceneScale; s.hb = s.hb * mmToSceneScale; }
+                desc.splineData.cage = std::move(scaled);
+                desc.splineData.isSurfacePatch = true;
+                desc.splineData.patchMode      = desc.splinePatchParams.mode;
+                desc.splineData.subdiv         = desc.splinePatchParams.subdiv;
+            }
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Extrude) {
             desc.kind = EntityKind::Extrude;
-            if (auto v = obj.spline->findNumberParam("depth"))         desc.extrudeParams.depth = (*v) * mmToSceneScale;
-            if (auto v = obj.spline->findNumberParam("bevelSize"))     desc.extrudeParams.bevelSize = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("offset"))        desc.extrudeParams.depth = (*v) * mmToSceneScale;
+            else if (auto v2 = obj.spline->findNumberParam("depth"))   desc.extrudeParams.depth = (*v2) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("start fillet"))  desc.extrudeParams.bevelSize = (*v) * mmToSceneScale;
+            else if (auto v2 = obj.spline->findNumberParam("bevelSize")) desc.extrudeParams.bevelSize = (*v2) * mmToSceneScale;
             if (auto v = obj.spline->findNumberParam("bevelSegments")) desc.extrudeParams.bevelSegments = static_cast<u32>(std::clamp(std::lround(*v), 0l, 8l));
-            if (auto v = obj.spline->findBoolParam("capStart"))        desc.extrudeParams.capStart = *v;
-            if (auto v = obj.spline->findBoolParam("capEnd"))          desc.extrudeParams.capEnd = *v;
+            if (auto v = obj.spline->findBoolParam("start cap"))       desc.extrudeParams.capStart = *v;
+            else if (auto v2 = obj.spline->findBoolParam("capStart"))  desc.extrudeParams.capStart = *v2;
+            if (auto v = obj.spline->findBoolParam("end cap"))         desc.extrudeParams.capEnd = *v;
+            else if (auto v2 = obj.spline->findBoolParam("capEnd"))    desc.extrudeParams.capEnd = *v2;
             if (auto v = obj.spline->findNumberParam("subdiv"))        desc.extrudeParams.subdivPerCurve = static_cast<u32>(std::clamp(std::lround(*v), 2l, 48l));
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Lathe) {
             desc.kind = EntityKind::Lathe;
-            if (auto v = obj.spline->findNumberParam("segments")) desc.latheParams.segments = static_cast<u32>(std::clamp(std::lround(*v), 3l, 128l));
-            if (auto v = obj.spline->findNumberParam("angleDeg")) desc.latheParams.angleDeg = std::clamp(*v, 1.0, 360.0);
-            if (auto v = obj.spline->findNumberParam("axis"))     desc.latheParams.axis = static_cast<u8>(std::clamp(std::lround(*v), 0l, 2l));
-            if (auto v = obj.spline->findBoolParam("capEnds"))    desc.latheParams.capEnds = *v;
+            if (auto v = obj.spline->findNumberParam("segments"))      desc.latheParams.segments = static_cast<u32>(std::clamp(std::lround(*v), 3l, 128l));
+            if (auto v = obj.spline->findNumberParam("angle"))         desc.latheParams.angleDeg = std::clamp(*v, 1.0, 360.0);
+            else if (auto v2 = obj.spline->findNumberParam("angleDeg")) desc.latheParams.angleDeg = std::clamp(*v2, 1.0, 360.0);
+            if (auto v = obj.spline->findNumberParam("axis"))          desc.latheParams.axis = static_cast<u8>(std::clamp(std::lround(*v), 0l, 2l));
+            if (auto v = obj.spline->findBoolParam("capEnds"))         desc.latheParams.capEnds = *v;
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Sweep) {
             desc.kind = EntityKind::Sweep;
             if (auto v = obj.spline->findNumberParam("scaleStart")) desc.sweepParams.scaleStart = *v;
@@ -1234,21 +1360,83 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (auto v = obj.spline->findBoolParam("capEnds"))      desc.sweepParams.capEnds = *v;
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Boolean) {
             desc.kind = EntityKind::Boolean;
-            if (auto v = obj.spline->findNumberParam("op")) {
+            if (auto s = obj.spline->findStringParam("op")) {
+                if (*s == "union")          desc.booleanParams.op = cad::BooleanOp::Union;
+                else if (*s == "intersect") desc.booleanParams.op = cad::BooleanOp::Intersect;
+                else                        desc.booleanParams.op = cad::BooleanOp::Subtract;
+            } else if (auto v = obj.spline->findNumberParam("op")) {
                 desc.booleanParams.op = static_cast<cad::BooleanOp>(std::clamp(std::lround(*v), 0l, 2l));
             }
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Unite) {
+            desc.kind = EntityKind::Unite;
+            if (auto v = obj.spline->findNumberParam("resolution")) desc.uniteParams.resolution = static_cast<u32>(std::clamp(std::lround(*v), 8l, 2048l));
+            if (auto v = obj.spline->findNumberParam("smoothing"))  desc.uniteParams.smoothing  = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("optimize"))   desc.uniteParams.optimize   = static_cast<u32>(std::clamp(std::lround(*v), 0l, 100l));
+            if (auto v = obj.spline->findBoolParam("fast"))         desc.uniteParams.fast       = *v;
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Instance) {
+            desc.kind = EntityKind::Instance;
+            if (auto s = obj.spline->findStringParam("object")) {
+                if (auto g = Guid128::fromHex(*s)) desc.instanceParams.sourceGuid = *g;
+            }
+            if (auto f = obj.spline->findStringParam("file")) desc.instanceParams.externalFile = *f;
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Symmetry) {
+            desc.kind = EntityKind::Symmetry;
+            desc.symmetryParams.axisX = obj.spline->findBoolParam("X").value_or(true);
+            desc.symmetryParams.axisY = obj.spline->findBoolParam("Y").value_or(false);
+            desc.symmetryParams.axisZ = obj.spline->findBoolParam("Z").value_or(false);
+            if (!desc.symmetryParams.axisX && !desc.symmetryParams.axisY && !desc.symmetryParams.axisZ) {
+                desc.symmetryParams.axisX = true;
+            }
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Cloner) {
+            desc.kind = EntityKind::Cloner;
+            const std::string ctype = obj.spline->findStringParam("type").value_or("matrix");
+            if (ctype == "radial")      desc.clonerParams.mode = ClonerMode::Radial;
+            else if (ctype == "object") desc.clonerParams.mode = ClonerMode::Surface;
+            else                        desc.clonerParams.mode = ClonerMode::Grid;
+            if (auto v = obj.spline->findNumberParam("count"))      desc.clonerParams.countX = static_cast<u32>(std::clamp(std::lround(*v), 1l, 10000l));
+            if (auto v = obj.spline->findNumberParam("count x"))    desc.clonerParams.countX = static_cast<u32>(std::clamp(std::lround(*v), 1l, 256l));
+            if (auto v = obj.spline->findNumberParam("count y"))    desc.clonerParams.countY = static_cast<u32>(std::clamp(std::lround(*v), 1l, 64l));
+            if (auto v = obj.spline->findNumberParam("count z"))    desc.clonerParams.countZ = static_cast<u32>(std::clamp(std::lround(*v), 1l, 256l));
+            if (auto v = obj.spline->findNumberParam("spacing x"))  desc.clonerParams.spacing.x = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("spacing y"))  desc.clonerParams.spacing.y = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("spacing z"))  desc.clonerParams.spacing.z = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("radius"))     desc.clonerParams.radius = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("angle"))      desc.clonerParams.endAngleDeg = *v;
+            if (auto s = obj.spline->findStringParam("object")) {
+                if (auto g = Guid128::fromHex(*s)) desc.clonerParams.targetGuid = *g;
+            }
+            if (auto v = obj.spline->findNumberParam("random position x")) desc.clonerParams.randomPos.x = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("random position y")) desc.clonerParams.randomPos.y = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("random position z")) desc.clonerParams.randomPos.z = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("random angle x"))    desc.clonerParams.randomAngleDeg.x = *v;
+            if (auto v = obj.spline->findNumberParam("random angle y"))    desc.clonerParams.randomAngleDeg.y = *v;
+            if (auto v = obj.spline->findNumberParam("random angle z"))    desc.clonerParams.randomAngleDeg.z = *v;
+            if (auto v = obj.spline->findNumberParam("random scale x"))    desc.clonerParams.randomScale.x = *v;
+            if (auto v = obj.spline->findNumberParam("random scale y"))    desc.clonerParams.randomScale.y = *v;
+            if (auto v = obj.spline->findNumberParam("random scale z"))    desc.clonerParams.randomScale.z = *v;
+            if (auto v = obj.spline->findBoolParam("uniform scale"))       desc.clonerParams.uniformScale = *v;
+            if (auto v = obj.spline->findNumberParam("seed"))              desc.clonerParams.seed = static_cast<u32>(std::max<i64>(1, std::llround(*v)));
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Target) {
+            desc.kind = EntityKind::Target;
+            if (auto s = obj.spline->findStringParam("object")) {
+                if (auto g = Guid128::fromHex(*s)) desc.targetParams.targetGuid = *g;
+            }
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Render) {
+            desc.kind = EntityKind::Camera;
+            if (auto v = obj.spline->findNumberParam("resolution x")) desc.cameraParams.resX = static_cast<u32>(std::clamp(std::lround(*v), 64l, 8192l));
+            if (auto v = obj.spline->findNumberParam("resolution y")) desc.cameraParams.resY = static_cast<u32>(std::clamp(std::lround(*v), 64l, 8192l));
+            if (auto v = obj.spline->findNumberParam("samples"))      desc.cameraParams.samples = static_cast<u32>(std::clamp(std::lround(*v), 1l, 4096l));
+            if (auto s = obj.spline->findStringParam("renderer"))     desc.cameraParams.usePathTracer = (*s != "Viewport");
+            if (auto s = obj.spline->findStringParam("environment"))  desc.cameraParams.environment = *s;
+            if (auto v = obj.spline->findNumberParam("fov"))          desc.cameraParams.fovDeg = std::clamp(*v, 10.0, 120.0);
         } else if (obj.spline.has_value() && obj.spline->data.has_value() &&
-                   (obj.spline->type == SplineShapeType::Spline ||
-                    (obj.spline->type == SplineShapeType::SplinePatch && meshIdx == kInvalidU32))) {
+                   obj.spline->type == SplineShapeType::Spline) {
             desc.kind = EntityKind::Spline;
             SplineCageData scaled = *obj.spline->data;
             for (auto& v : scaled.vertices) v.pos = v.pos * mmToSceneScale;
             for (auto& s : scaled.segments) { s.ha = s.ha * mmToSceneScale; s.hb = s.hb * mmToSceneScale; }
             desc.splineData.cage = std::move(scaled);
-            desc.splineData.isSurfacePatch = (obj.spline->type == SplineShapeType::SplinePatch);
-            if (auto fs = obj.spline->findNumberParam("fsubdivision")) {
-                desc.splineData.subdiv = static_cast<u32>(std::clamp(std::lround(*fs), 1l, 24l));
-            }
+            desc.splineData.isSurfacePatch = false;
             if (meshIdx == kInvalidU32) {
                 desc.localSphere = spline_edit::computeCageSphere(desc.splineData.cage);
             }
@@ -1274,6 +1462,97 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
         const EntityId eid = scene.createEntity(desc);
         entityByGuid[obj.id] = eid;
+
+        // Restore per-object binary FrameValue authoring tags (Morph, Curvature, Physics, AuthorData)
+        if (obj.parameters && obj.parameters->kind == FrameValue::Kind::Object) {
+            if (const FrameValue* tagsArr = obj.parameters->findKey("tags"); tagsArr && tagsArr->kind == FrameValue::Kind::Array) {
+                for (const auto& tv : tagsArr->arrayVal) {
+                    if (tv.kind != FrameValue::Kind::Object) continue;
+                    const FrameValue* kv = tv.findKey("kind");
+                    if (!kv || kv->kind != FrameValue::Kind::String) continue;
+                    if (kv->strVal == "morph") {
+                        auto& mt = scene.ensureMorphTag(eid);
+                        if (const FrameValue* dom = tv.findKey("domain"); dom && dom->kind == FrameValue::Kind::String) {
+                            mt.isSplineDomain = (dom->strVal == "spline");
+                        }
+                        if (!mt.isSplineDomain && meshIdx < outMeshes.size()) {
+                            mt.capturePolygonRest(outMeshes[meshIdx]);
+                        } else if (mt.isSplineDomain) {
+                            if (const auto* sd = scene.splineData(eid)) mt.captureSplineRest(sd->cage);
+                        }
+                        if (const FrameValue* posesArr = tv.findKey("poses"); posesArr && posesArr->kind == FrameValue::Kind::Array) {
+                            for (const auto& pv : posesArr->arrayVal) {
+                                if (pv.kind != FrameValue::Kind::Object) continue;
+                                MorphPose mp{};
+                                if (const FrameValue* v = pv.findKey("id"); v && v->kind == FrameValue::Kind::String) mp.id = v->strVal;
+                                if (const FrameValue* v = pv.findKey("name"); v && v->kind == FrameValue::Kind::String) mp.name = v->strVal;
+                                if (const FrameValue* v = pv.findKey("weight")) mp.weight = v->asNumber(0.0);
+                                if (const FrameValue* v = pv.findKey("interpolation"); v && v->kind == FrameValue::Kind::String) {
+                                    if (v->strVal == "Arc") mp.interp = MorphInterp::Arc;
+                                    else if (v->strVal == "Spline") mp.interp = MorphInterp::Spline;
+                                }
+                                if (const FrameValue* dArr = pv.findKey("deltas"); dArr && dArr->kind == FrameValue::Kind::Array) {
+                                    for (const auto& row : dArr->arrayVal) {
+                                        if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() < 2) continue;
+                                        u32 vi = 0;
+                                        if (row.arrayVal[0].kind == FrameValue::Kind::Int) vi = static_cast<u32>(std::max<i64>(0, row.arrayVal[0].intVal));
+                                        else if (row.arrayVal[0].kind == FrameValue::Kind::String && !row.arrayVal[0].strVal.empty()) {
+                                            const std::string& idStr = row.arrayVal[0].strVal;
+                                            size_t dig = 0;
+                                            while (dig < idStr.size() && !std::isdigit(static_cast<unsigned char>(idStr[dig]))) ++dig;
+                                            if (dig < idStr.size()) vi = static_cast<u32>(std::strtoul(idStr.c_str() + dig, nullptr, 10));
+                                        }
+                                        const FrameValue& dv = row.arrayVal[1];
+                                        if (dv.kind == FrameValue::Kind::Array && dv.arrayVal.size() >= 3) {
+                                            mp.deltas.push_back({vi, {
+                                                static_cast<f32>(dv.arrayVal[0].asNumber(0.0) * mmToSceneScale),
+                                                static_cast<f32>(dv.arrayVal[1].asNumber(0.0) * mmToSceneScale),
+                                                static_cast<f32>(dv.arrayVal[2].asNumber(0.0) * mmToSceneScale)
+                                            }});
+                                        }
+                                    }
+                                }
+                                mt.poses.push_back(std::move(mp));
+                            }
+                        }
+                    } else if (kv->strVal == "curvature") {
+                        auto& ct = scene.ensureCurvatureTag(eid);
+                        if (const FrameValue* pv = tv.findKey("params"); pv && pv->kind == FrameValue::Kind::Object) {
+                            if (const FrameValue* mv = pv->findKey("mode"); mv && mv->kind == FrameValue::Kind::String) {
+                                ct.mode = (mv->strVal == "Gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
+                            }
+                            if (const FrameValue* sv = pv->findKey("smooth")) ct.smooth = sv->asNumber(0.0) * mmToSceneScale;
+                            if (const FrameValue* rv = pv->findKey("retopology"); rv && rv->kind == FrameValue::Kind::Bool) ct.retopology = rv->boolVal;
+                            if (const FrameValue* av = pv->findKey("angle")) ct.angleDeg = av->asNumber(10.0);
+                            if (const FrameValue* dv = pv->findKey("deviation")) ct.deviation = dv->asNumber(0.0) * mmToSceneScale;
+                        }
+                    }
+                }
+            }
+            if (const FrameValue* phVal = obj.parameters->findKey("physics"); phVal && phVal->kind == FrameValue::Kind::Object) {
+                auto& pt = scene.ensurePhysicsTag(eid);
+                if (const FrameValue* v = phVal->findKey("enabled"); v && v->kind == FrameValue::Kind::Bool) pt.enabled = v->boolVal;
+                if (const FrameValue* v = phVal->findKey("damping")) pt.damping = v->asNumber(0.985);
+                if (const FrameValue* v = phVal->findKey("iterations")) pt.iterations = static_cast<u32>(std::clamp(std::lround(v->asNumber(6.0)), 1l, 24l));
+                if (const FrameValue* v = phVal->findKey("groundY")) { pt.hasGroundY = true; pt.groundY = v->asNumber(0.0) * mmToSceneScale; }
+            }
+            if (const FrameValue* adVal = obj.parameters->findKey("authorData"); adVal && adVal->kind == FrameValue::Kind::Object) {
+                if (const FrameValue* recsVal = adVal->findKey("records"); recsVal && recsVal->kind == FrameValue::Kind::Object) {
+                    for (const auto& [rid, rval] : recsVal->objectVal) {
+                        AuthorRecord ar{};
+                        ar.id = rid;
+                        if (rval.kind == FrameValue::Kind::Object) {
+                            if (const FrameValue* k = rval.findKey("kind"); k && k->kind == FrameValue::Kind::String) ar.kind = k->strVal;
+                            if (const FrameValue* f = rval.findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
+                            if (const FrameValue* p = rval.findKey("data"); p && p->kind == FrameValue::Kind::String) ar.payload = p->strVal;
+                            else if (const FrameValue* s = rval.findKey("source"); s && s->kind == FrameValue::Kind::String) ar.payload = s->strVal;
+                        }
+                        scene.authorData().replace(desc.guid, std::move(ar));
+                    }
+                }
+            }
+        }
+
         if (!desc.parent.isValid()) outResult.rootEntities.push_back(eid);
         if (merge && recordUndo) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         ++outResult.importedEntities;
@@ -1286,16 +1565,51 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
     scene.evaluateHierarchy(jobs);
 
-    // Evaluate parametric CAD generators (Extrude/Lathe/Sweep/Boolean/SplinePatch) imported from HASH!
+    // Evaluate ALL parametric CAD solids, splines, plants, Extrude/Lathe/Sweep/SplinePatch/Boolean/Unite!
     if (scene.hasCadGenerators()) {
         std::vector<u32> rebuilt;
         if (scene.evaluateCadGenerators(outMeshes, rebuilt)) {
             outResult.importedMeshes += static_cast<u32>(rebuilt.size());
         }
+        // Count live evaluated SplinePatch owners & re-apply K::faces material masks if present on SplinePatch objects
+        for (const HashObject& obj : doc.objects) {
+            auto eit = entityByGuid.find(obj.id);
+            if (eit == entityByGuid.end()) continue;
+            const u32 slot = scene.toDense(eit->second);
+            if (slot >= scene.count()) continue;
+            const u32 mi = scene.meshIndices()[slot];
+            if (mi < outMeshes.size() && !outMeshes[mi].indices.empty()) {
+                if (scene.kinds()[slot] == EntityKind::SplinePatch) {
+                    ++outResult.evaluatedSplines;
+                    if (outMeshes[mi].triMaterialIds.empty() && !obj.materialTags.empty()) {
+                        u32 bMat = scene.materialIds()[slot];
+                        applyMaterialMasksToMesh(outMeshes[mi], obj.materialTags, bMat);
+                    }
+                }
+            }
+        }
     }
 
-    // Restore Timeline & Animation tracks from global binary FrameValue parameters (zero JSON!)
+    // Restore Scene Documentation, Root AuthorData, Timeline & Animation tracks from global binary FrameValue parameters (zero JSON!)
     if (!merge && doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
+        if (const FrameValue* docVal = doc.globalParameters->findKey("documentation"); docVal && docVal->kind == FrameValue::Kind::String) {
+            scene.documentation().loadFromHash(docVal->strVal);
+        }
+        if (const FrameValue* adVal = doc.globalParameters->findKey("authorData"); adVal && adVal->kind == FrameValue::Kind::Object) {
+            if (const FrameValue* recsVal = adVal->findKey("records"); recsVal && recsVal->kind == FrameValue::Kind::Object) {
+                for (const auto& [rid, rval] : recsVal->objectVal) {
+                    AuthorRecord ar{};
+                    ar.id = rid;
+                    if (rval.kind == FrameValue::Kind::Object) {
+                        if (const FrameValue* k = rval.findKey("kind"); k && k->kind == FrameValue::Kind::String) ar.kind = k->strVal;
+                        if (const FrameValue* f = rval.findKey("format"); f && f->kind == FrameValue::Kind::String) ar.format = f->strVal;
+                        if (const FrameValue* p = rval.findKey("data"); p && p->kind == FrameValue::Kind::String) ar.payload = p->strVal;
+                        else if (const FrameValue* s = rval.findKey("source"); s && s->kind == FrameValue::Kind::String) ar.payload = s->strVal;
+                    }
+                    scene.authorData().replace(K::zero, std::move(ar));
+                }
+            }
+        }
         if (const FrameValue* tlVal = doc.globalParameters->findKey("timeline")) {
             auto& tl = scene.animation().timeline();
             if (const FrameValue* v = tlVal->findKey("fps"))          tl.fps          = std::clamp(v->asNumber(60.0), 1.0, 240.0);
@@ -1426,51 +1740,74 @@ bool exportSceneToHash(const SceneStore& scene,
         addF64(K::camera, camArr);
     }
 
-    // Export Timeline & Animation tracks into root binary FrameValue (K::parameters, zero JSON!)
-    if (scene.animation().hasTracks()) {
+    // Export Scene Documentation, Root AuthorData, Timeline & Animation tracks into root binary FrameValue (K::parameters, zero JSON!)
+    const AuthorEnvelope* rootAd = scene.authorData().find(K::zero);
+    const bool hasRootAd = (rootAd && !rootAd->records.empty());
+    const bool hasDoc    = !scene.documentation().text().empty();
+    if (scene.animation().hasTracks() || hasDoc || hasRootAd) {
         auto makeNum = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
         auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
         auto makeBool = [](bool b) { FrameValue fv{}; fv.kind = FrameValue::Kind::Bool; fv.boolVal = b; return fv; };
 
-        const auto& tl = scene.animation().timeline();
-        FrameValue tlObj{};
-        tlObj.kind = FrameValue::Kind::Object;
-        tlObj.objectVal.emplace_back("fps", makeNum(tl.fps));
-        tlObj.objectVal.emplace_back("startFrame", makeNum(tl.startFrame));
-        tlObj.objectVal.emplace_back("endFrame", makeNum(tl.endFrame));
-        tlObj.objectVal.emplace_back("currentFrame", makeNum(tl.currentFrame));
-        tlObj.objectVal.emplace_back("loop", makeBool(tl.loop));
-
-        FrameValue tracksArr{};
-        tracksArr.kind = FrameValue::Kind::Array;
-        for (const auto& tr : scene.animation().tracks()) {
-            FrameValue tObj{};
-            tObj.kind = FrameValue::Kind::Object;
-            tObj.objectVal.emplace_back("target", makeStr(tr.targetGuid.toHex()));
-            tObj.objectVal.emplace_back("channel", makeNum(static_cast<f64>(tr.channel)));
-            FrameValue kArr{};
-            kArr.kind = FrameValue::Kind::Array;
-            for (const auto& kf : tr.keys) {
-                FrameValue row{};
-                row.kind = FrameValue::Kind::Array;
-                row.arrayVal.push_back(makeNum(kf.frame));
-                row.arrayVal.push_back(makeNum(kf.value));
-                row.arrayVal.push_back(makeNum(static_cast<f64>(kf.interp)));
-                row.arrayVal.push_back(makeNum(kf.inTangent.x));
-                row.arrayVal.push_back(makeNum(kf.inTangent.y));
-                row.arrayVal.push_back(makeNum(kf.outTangent.x));
-                row.arrayVal.push_back(makeNum(kf.outTangent.y));
-                row.arrayVal.push_back(makeNum(kf.autoTangent ? 1.0 : 0.0));
-                kArr.arrayVal.push_back(std::move(row));
-            }
-            tObj.objectVal.emplace_back("keys", std::move(kArr));
-            tracksArr.arrayVal.push_back(std::move(tObj));
-        }
-
         FrameValue rootParams{};
         rootParams.kind = FrameValue::Kind::Object;
-        rootParams.objectVal.emplace_back("timeline", std::move(tlObj));
-        rootParams.objectVal.emplace_back("tracks", std::move(tracksArr));
+
+        if (hasDoc) {
+            rootParams.objectVal.emplace_back("documentation", makeStr(scene.documentation().text()));
+        }
+        if (hasRootAd) {
+            FrameValue ad{}; ad.kind = FrameValue::Kind::Object;
+            FrameValue rr{}; rr.kind = FrameValue::Kind::Object;
+            for (const auto& [rid, ar] : rootAd->records) {
+                FrameValue rv{}; rv.kind = FrameValue::Kind::Object;
+                rv.objectVal.emplace_back("kind", makeStr(ar.kind));
+                if (!ar.format.empty()) rv.objectVal.emplace_back("format", makeStr(ar.format));
+                rv.objectVal.emplace_back("data", makeStr(ar.payload));
+                rr.objectVal.emplace_back(rid, std::move(rv));
+            }
+            ad.objectVal.emplace_back("records", std::move(rr));
+            rootParams.objectVal.emplace_back("authorData", std::move(ad));
+        }
+
+        if (scene.animation().hasTracks()) {
+            const auto& tl = scene.animation().timeline();
+            FrameValue tlObj{};
+            tlObj.kind = FrameValue::Kind::Object;
+            tlObj.objectVal.emplace_back("fps", makeNum(tl.fps));
+            tlObj.objectVal.emplace_back("startFrame", makeNum(tl.startFrame));
+            tlObj.objectVal.emplace_back("endFrame", makeNum(tl.endFrame));
+            tlObj.objectVal.emplace_back("currentFrame", makeNum(tl.currentFrame));
+            tlObj.objectVal.emplace_back("loop", makeBool(tl.loop));
+
+            FrameValue tracksArr{};
+            tracksArr.kind = FrameValue::Kind::Array;
+            for (const auto& tr : scene.animation().tracks()) {
+                FrameValue tObj{};
+                tObj.kind = FrameValue::Kind::Object;
+                tObj.objectVal.emplace_back("target", makeStr(tr.targetGuid.toHex()));
+                tObj.objectVal.emplace_back("channel", makeNum(static_cast<f64>(tr.channel)));
+                FrameValue kArr{};
+                kArr.kind = FrameValue::Kind::Array;
+                for (const auto& kf : tr.keys) {
+                    FrameValue row{};
+                    row.kind = FrameValue::Kind::Array;
+                    row.arrayVal.push_back(makeNum(kf.frame));
+                    row.arrayVal.push_back(makeNum(kf.value));
+                    row.arrayVal.push_back(makeNum(static_cast<f64>(kf.interp)));
+                    row.arrayVal.push_back(makeNum(kf.inTangent.x));
+                    row.arrayVal.push_back(makeNum(kf.inTangent.y));
+                    row.arrayVal.push_back(makeNum(kf.outTangent.x));
+                    row.arrayVal.push_back(makeNum(kf.outTangent.y));
+                    row.arrayVal.push_back(makeNum(kf.autoTangent ? 1.0 : 0.0));
+                    kArr.arrayVal.push_back(std::move(row));
+                }
+                tObj.objectVal.emplace_back("keys", std::move(kArr));
+                tracksArr.arrayVal.push_back(std::move(tObj));
+            }
+
+            rootParams.objectVal.emplace_back("timeline", std::move(tlObj));
+            rootParams.objectVal.emplace_back("tracks", std::move(tracksArr));
+        }
 
         std::vector<u8> valBytes;
         if (encodeFrameValue(rootParams, valBytes)) {
@@ -1633,52 +1970,74 @@ bool exportSceneToHash(const SceneStore& scene,
             }
         }
 
-        // Export authoring SPL1 spline/CAD generator blobs (never baking away parametric authoring!)
+        // Export authoring SPL1 spline/CAD/parametric/generator blobs (never baking away parametric authoring!)
         bool exportedAuthoringSpline = false;
+        auto writeSplineBlob = [&](const SplineAuthoringBlob& sb) {
+            std::vector<u8> blobBytes;
+            if (encodeSplineBlob(sb, blobBytes)) {
+                recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
+                exportedAuthoringSpline = true;
+            }
+        };
         if (kinds[i] == EntityKind::Spline) {
             if (const SplineNodeData* sd = scene.splineData(eids[i])) {
                 SplineAuthoringBlob sb{};
                 sb.type = sd->isSurfacePatch ? SplineShapeType::SplinePatch : SplineShapeType::Spline;
-                sb.params.push_back({"fsubdivision", static_cast<f64>(sd->subdiv)});
+                if (sd->isSurfacePatch) {
+                    sb.params.push_back({"mode", std::string(sd->patchMode == SplinePatchMode::Organic ? "organic" : "cad")});
+                    sb.params.push_back({"subdivision", static_cast<f64>(sd->subdiv)});
+                    sb.params.push_back({"auto lod", sd->autoLod});
+                }
                 SplineCageData mmCage = sd->cage;
                 for (auto& v : mmCage.vertices) v.pos = v.pos * sceneToMmScale;
                 for (auto& s : mmCage.segments) { s.ha = s.ha * sceneToMmScale; s.hb = s.hb * sceneToMmScale; }
                 sb.data = std::move(mmCage);
-                std::vector<u8> blobBytes;
-                if (encodeSplineBlob(sb, blobBytes)) {
-                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
-                    exportedAuthoringSpline = true;
-                }
+                writeSplineBlob(sb);
+            }
+        } else if (kinds[i] == EntityKind::SplinePatch) {
+            SplineAuthoringBlob sb{};
+            sb.type = SplineShapeType::SplinePatch;
+            if (const auto* sp = scene.splinePatchParams(eids[i])) {
+                sb.params.push_back({"mode", std::string(sp->mode == SplinePatchMode::Organic ? "organic" : "cad")});
+                sb.params.push_back({"subdivision", static_cast<f64>(sp->subdiv)});
+                sb.params.push_back({"auto lod", sp->autoLod});
+            }
+            if (const SplineNodeData* sd = scene.splineData(eids[i]); sd && !sd->cage.vertices.empty()) {
+                SplineCageData mmCage = sd->cage;
+                for (auto& v : mmCage.vertices) v.pos = v.pos * sceneToMmScale;
+                for (auto& s : mmCage.segments) { s.ha = s.ha * sceneToMmScale; s.hb = s.hb * sceneToMmScale; }
+                sb.data = std::move(mmCage);
+            }
+            writeSplineBlob(sb);
+        } else if (kinds[i] == EntityKind::ParamSolid) {
+            if (const auto* pd = scene.paramSolidDesc(eids[i])) {
+                writeSplineBlob(parametric::paramSolidToSplineBlob(*pd, sceneToMmScale));
+            }
+        } else if (kinds[i] == EntityKind::ParamSpline) {
+            if (const auto* ps = scene.paramSplineDesc(eids[i])) {
+                writeSplineBlob(parametric::paramSplineToSplineBlob(*ps, sceneToMmScale));
             }
         } else if (kinds[i] == EntityKind::Extrude) {
             if (const cad::ExtrudeParams* ep = scene.extrudeParams(eids[i])) {
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Extrude;
-                sb.params.push_back({"depth", ep->depth * sceneToMmScale});
-                sb.params.push_back({"bevelSize", ep->bevelSize * sceneToMmScale});
+                sb.params.push_back({"offset", ep->depth * sceneToMmScale});
+                sb.params.push_back({"start fillet", ep->bevelSize * sceneToMmScale});
                 sb.params.push_back({"bevelSegments", static_cast<f64>(ep->bevelSegments)});
-                sb.params.push_back({"capStart", ep->capStart});
-                sb.params.push_back({"capEnd", ep->capEnd});
+                sb.params.push_back({"start cap", ep->capStart});
+                sb.params.push_back({"end cap", ep->capEnd});
                 sb.params.push_back({"subdiv", static_cast<f64>(ep->subdivPerCurve)});
-                std::vector<u8> blobBytes;
-                if (encodeSplineBlob(sb, blobBytes)) {
-                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
-                    exportedAuthoringSpline = true;
-                }
+                writeSplineBlob(sb);
             }
         } else if (kinds[i] == EntityKind::Lathe) {
             if (const cad::LatheParams* lp = scene.latheParams(eids[i])) {
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Lathe;
                 sb.params.push_back({"segments", static_cast<f64>(lp->segments)});
-                sb.params.push_back({"angleDeg", lp->angleDeg});
+                sb.params.push_back({"angle", lp->angleDeg});
                 sb.params.push_back({"axis", static_cast<f64>(lp->axis)});
                 sb.params.push_back({"capEnds", lp->capEnds});
-                std::vector<u8> blobBytes;
-                if (encodeSplineBlob(sb, blobBytes)) {
-                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
-                    exportedAuthoringSpline = true;
-                }
+                writeSplineBlob(sb);
             }
         } else if (kinds[i] == EntityKind::Sweep) {
             if (const cad::SweepParams* sp = scene.sweepParams(eids[i])) {
@@ -1688,21 +2047,190 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"scaleEnd", sp->scaleEnd});
                 sb.params.push_back({"twistDeg", sp->twistDeg});
                 sb.params.push_back({"capEnds", sp->capEnds});
-                std::vector<u8> blobBytes;
-                if (encodeSplineBlob(sb, blobBytes)) {
-                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
-                    exportedAuthoringSpline = true;
-                }
+                writeSplineBlob(sb);
             }
         } else if (kinds[i] == EntityKind::Boolean) {
             if (const BooleanParams* bp = scene.booleanParams(eids[i])) {
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Boolean;
-                sb.params.push_back({"op", static_cast<f64>(bp->op)});
-                std::vector<u8> blobBytes;
-                if (encodeSplineBlob(sb, blobBytes)) {
-                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
-                    exportedAuthoringSpline = true;
+                const char* opStr = (bp->op == cad::BooleanOp::Union) ? "union"
+                                  : (bp->op == cad::BooleanOp::Intersect ? "intersect" : "subtract");
+                sb.params.push_back({"op", std::string(opStr)});
+                writeSplineBlob(sb);
+            }
+        } else if (kinds[i] == EntityKind::Unite) {
+            if (const cad::UniteParams* up = scene.uniteParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Unite;
+                sb.params.push_back({"resolution", static_cast<f64>(up->resolution)});
+                sb.params.push_back({"smoothing", up->smoothing * sceneToMmScale});
+                sb.params.push_back({"optimize", static_cast<f64>(up->optimize)});
+                sb.params.push_back({"fast", up->fast});
+                writeSplineBlob(sb);
+            }
+        } else if (kinds[i] == EntityKind::Instance) {
+            if (const InstanceParams* ip = scene.instanceParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Instance;
+                sb.params.push_back({"object", ip->sourceGuid.isValid() ? ip->sourceGuid.toHex() : std::string{}});
+                sb.params.push_back({"file", ip->externalFile});
+                writeSplineBlob(sb);
+            }
+        } else if (kinds[i] == EntityKind::Symmetry) {
+            if (const SymmetryParams* sp = scene.symmetryParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Symmetry;
+                sb.params.push_back({"X", sp->axisX});
+                sb.params.push_back({"Y", sp->axisY});
+                sb.params.push_back({"Z", sp->axisZ});
+                writeSplineBlob(sb);
+            }
+        } else if (kinds[i] == EntityKind::Cloner) {
+            if (const ClonerParams* cp = scene.clonerParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Cloner;
+                const char* tStr = (cp->mode == ClonerMode::Radial) ? "radial"
+                                 : (cp->mode == ClonerMode::Surface ? "object" : "matrix");
+                sb.params.push_back({"type", std::string(tStr)});
+                sb.params.push_back({"count", static_cast<f64>(cp->countX)});
+                sb.params.push_back({"count x", static_cast<f64>(cp->countX)});
+                sb.params.push_back({"count y", static_cast<f64>(cp->countY)});
+                sb.params.push_back({"count z", static_cast<f64>(cp->countZ)});
+                sb.params.push_back({"spacing x", cp->spacing.x * sceneToMmScale});
+                sb.params.push_back({"spacing y", cp->spacing.y * sceneToMmScale});
+                sb.params.push_back({"spacing z", cp->spacing.z * sceneToMmScale});
+                sb.params.push_back({"radius", cp->radius * sceneToMmScale});
+                sb.params.push_back({"angle", cp->endAngleDeg});
+                if (cp->targetGuid.isValid()) sb.params.push_back({"object", cp->targetGuid.toHex()});
+                sb.params.push_back({"random position x", cp->randomPos.x * sceneToMmScale});
+                sb.params.push_back({"random position y", cp->randomPos.y * sceneToMmScale});
+                sb.params.push_back({"random position z", cp->randomPos.z * sceneToMmScale});
+                sb.params.push_back({"random angle x", cp->randomAngleDeg.x});
+                sb.params.push_back({"random angle y", cp->randomAngleDeg.y});
+                sb.params.push_back({"random angle z", cp->randomAngleDeg.z});
+                sb.params.push_back({"random scale x", cp->randomScale.x});
+                sb.params.push_back({"uniform scale", cp->uniformScale});
+                sb.params.push_back({"seed", static_cast<f64>(cp->seed)});
+                writeSplineBlob(sb);
+            }
+        } else if (kinds[i] == EntityKind::Target) {
+            if (const TargetParams* tp = scene.targetParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Target;
+                sb.params.push_back({"object", tp->targetGuid.isValid() ? tp->targetGuid.toHex() : std::string{}});
+                writeSplineBlob(sb);
+            }
+        } else if (kinds[i] == EntityKind::Camera) {
+            if (const CameraParams* cp = scene.cameraParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Render;
+                sb.params.push_back({"resolution x", static_cast<f64>(cp->resX)});
+                sb.params.push_back({"resolution y", static_cast<f64>(cp->resY)});
+                sb.params.push_back({"samples", static_cast<f64>(cp->samples)});
+                sb.params.push_back({"renderer", std::string(cp->usePathTracer ? "Path tracer" : "Viewport")});
+                sb.params.push_back({"environment", cp->environment});
+                sb.params.push_back({"fov", cp->fovDeg});
+                writeSplineBlob(sb);
+            }
+        }
+
+        // Export per-object binary FrameValue parameters (Plant library, Morph, Physics, Curvature, AuthorData, CreaseAngle)
+        {
+            FrameValue objParams{};
+            objParams.kind = FrameValue::Kind::Object;
+            auto makeDbl = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
+            auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
+            auto makeBool = [](bool b) { FrameValue fv{}; fv.kind = FrameValue::Kind::Bool; fv.boolVal = b; return fv; };
+
+            if (kinds[i] == EntityKind::Plant) {
+                if (const auto* pp = scene.plantParams(eids[i])) {
+                    FrameValue lib{}; lib.kind = FrameValue::Kind::Object;
+                    lib.objectVal.push_back({"type", makeStr("tree")});
+                    FrameValue pr{}; pr.kind = FrameValue::Kind::Object;
+                    pr.objectVal.push_back({"type", makeStr(plants::plantPresetId(pp->preset))});
+                    pr.objectVal.push_back({"height", makeDbl(pp->heightMm)});
+                    pr.objectVal.push_back({"trunks", makeDbl(static_cast<f64>(pp->trunks))});
+                    pr.objectVal.push_back({"spread", makeDbl(pp->spread)});
+                    pr.objectVal.push_back({"growth", makeDbl(pp->growth)});
+                    pr.objectVal.push_back({"day of year", makeDbl(pp->dayOfYear)});
+                    pr.objectVal.push_back({"density", makeDbl(pp->density)});
+                    pr.objectVal.push_back({"seed", makeDbl(static_cast<f64>(pp->seed))});
+                    lib.objectVal.push_back({"params", std::move(pr)});
+                    objParams.objectVal.push_back({"library", std::move(lib)});
+                    exportedAuthoringSpline = true; // Rebuild procedural plant on open
+                }
+            }
+            if (hasMesh && std::abs(meshes[mIdx].creaseAngleDeg - 44.0f) > 1e-3f) {
+                objParams.objectVal.push_back({"creaseAngle", makeDbl(meshes[mIdx].creaseAngleDeg)});
+            }
+            FrameValue tagsArr{}; tagsArr.kind = FrameValue::Kind::Array;
+            if (const MorphTag* mt = scene.morphTag(eids[i])) {
+                FrameValue tv{}; tv.kind = FrameValue::Kind::Object;
+                tv.objectVal.push_back({"kind", makeStr("morph")});
+                tv.objectVal.push_back({"domain", makeStr(mt->isSplineDomain ? "spline" : "polygon")});
+                FrameValue pArr{}; pArr.kind = FrameValue::Kind::Array;
+                for (const auto& mp : mt->poses) {
+                    FrameValue pv{}; pv.kind = FrameValue::Kind::Object;
+                    pv.objectVal.push_back({"id", makeStr(mp.id)});
+                    pv.objectVal.push_back({"name", makeStr(mp.name)});
+                    pv.objectVal.push_back({"weight", makeDbl(mp.weight)});
+                    pv.objectVal.push_back({"interpolation", makeStr(mp.interp == MorphInterp::Arc ? "Arc" : (mp.interp == MorphInterp::Spline ? "Spline" : "Linear"))});
+                    FrameValue dArr{}; dArr.kind = FrameValue::Kind::Array;
+                    for (const auto& [vi, delta] : mp.deltas) {
+                        FrameValue row{}; row.kind = FrameValue::Kind::Array;
+                        FrameValue viVal{}; viVal.kind = FrameValue::Kind::Int; viVal.intVal = vi;
+                        FrameValue dv{}; dv.kind = FrameValue::Kind::Array;
+                        dv.arrayVal.push_back(makeDbl(delta.x * sceneToMmScale));
+                        dv.arrayVal.push_back(makeDbl(delta.y * sceneToMmScale));
+                        dv.arrayVal.push_back(makeDbl(delta.z * sceneToMmScale));
+                        row.arrayVal.push_back(std::move(viVal));
+                        row.arrayVal.push_back(std::move(dv));
+                        dArr.arrayVal.push_back(std::move(row));
+                    }
+                    pv.objectVal.push_back({"deltas", std::move(dArr)});
+                    pArr.arrayVal.push_back(std::move(pv));
+                }
+                tv.objectVal.push_back({"poses", std::move(pArr)});
+                tagsArr.arrayVal.push_back(std::move(tv));
+            }
+            if (const CurvatureTag* ct = scene.curvatureTag(eids[i])) {
+                FrameValue tv{}; tv.kind = FrameValue::Kind::Object;
+                tv.objectVal.push_back({"kind", makeStr("curvature")});
+                FrameValue pr{}; pr.kind = FrameValue::Kind::Object;
+                pr.objectVal.push_back({"mode", makeStr(ct->mode == CurvatureMode::Gaussian ? "Gaussian" : "Bend")});
+                pr.objectVal.push_back({"smooth", makeDbl(ct->smooth * sceneToMmScale)});
+                pr.objectVal.push_back({"retopology", makeBool(ct->retopology)});
+                pr.objectVal.push_back({"angle", makeDbl(ct->angleDeg)});
+                pr.objectVal.push_back({"deviation", makeDbl(ct->deviation * sceneToMmScale)});
+                tv.objectVal.push_back({"params", std::move(pr)});
+                tagsArr.arrayVal.push_back(std::move(tv));
+            }
+            if (!tagsArr.arrayVal.empty()) objParams.objectVal.push_back({"tags", std::move(tagsArr)});
+            if (const SplinePhysicsTag* pt = scene.physicsTag(eids[i])) {
+                FrameValue ph{}; ph.kind = FrameValue::Kind::Object;
+                ph.objectVal.push_back({"enabled", makeBool(pt->enabled)});
+                ph.objectVal.push_back({"damping", makeDbl(pt->damping)});
+                ph.objectVal.push_back({"iterations", makeDbl(static_cast<f64>(pt->iterations))});
+                if (pt->hasGroundY) ph.objectVal.push_back({"groundY", makeDbl(pt->groundY * sceneToMmScale)});
+                objParams.objectVal.push_back({"physics", std::move(ph)});
+            }
+            if (const AuthorEnvelope* env = scene.authorData().find(oid); env && !env->records.empty()) {
+                FrameValue ad{}; ad.kind = FrameValue::Kind::Object;
+                FrameValue rr{}; rr.kind = FrameValue::Kind::Object;
+                for (const auto& [rid, ar] : env->records) {
+                    FrameValue rv{}; rv.kind = FrameValue::Kind::Object;
+                    rv.objectVal.push_back({"kind", makeStr(ar.kind)});
+                    if (!ar.format.empty()) rv.objectVal.push_back({"format", makeStr(ar.format)});
+                    rv.objectVal.push_back({"data", makeStr(ar.payload)});
+                    rr.objectVal.push_back({rid, std::move(rv)});
+                }
+                ad.objectVal.push_back({"records", std::move(rr)});
+                objParams.objectVal.push_back({"authorData", std::move(ad)});
+            }
+            if (!objParams.objectVal.empty()) {
+                std::vector<u8> pvBytes;
+                if (encodeFrameValue(objParams, pvBytes)) {
+                    recs.push_back(RawHashRecord{address(oid, K::parameters), RecordType::Value, 0, std::move(pvBytes)});
                 }
             }
         }

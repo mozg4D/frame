@@ -572,7 +572,7 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     rp.outH           = outH;
     rp.stepSize       = 0u;
     rp.accumSamples   = accumulatedSpp_;
-    rp.flags          = 1u | (settings.showWireframe ? 2u : 0u) | (settings.showGrid ? 4u : 0u);
+    rp.flags          = 1u | (settings.showWireframe ? 2u : 0u) | (settings.showGrid ? 4u : 0u) | (settings.showIsoparms ? 8u : 0u);
 
     cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
     cmd->SetPipelineState(psoResolve_.Get());

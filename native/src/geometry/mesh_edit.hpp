@@ -160,4 +160,50 @@ struct ConnectSource {
 // authored UVs, and remapped per-triangle K.faces material palettes.
 bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMesh);
 
+// =============================================================================
+// Advanced Frame Core Polygon Tools (Close Hole, Bridge, Loop, Island, Soft Selection, Line Cut, Insert, K.faces Paint)
+// =============================================================================
+
+// Walks closed boundary loop containing `boundaryEdge`, caps with best-fit 2D ear-clipping. Returns added triangles.
+u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge);
+
+// Connects two boundary edges with a clean non-twisted quad (2 tris), preserving UVs & K.faces. Returns added triangles.
+u32 bridgeEdges(CanonicalMesh& mesh, EdgeKey edgeA, EdgeKey edgeB);
+
+// Walks continuous edge loop starting from `seedEdge` across valence-4/smooth-angle vertices.
+std::vector<EdgeKey> selectEdgeLoop(const CanonicalMesh& mesh, const LogicalMeshTopology& topo, EdgeKey seedEdge);
+
+// Returns all triangle indices in the edge-connected component containing `seedTri`.
+std::vector<u32> selectConnectedIsland(const CanonicalMesh& mesh, const LogicalMeshTopology& topo, u32 seedTri);
+
+// Geodesic Dijkstra soft selection weights [0..1] per logical vertex within `radius` of `seedLogicalVerts`.
+std::vector<f32> computeSoftSelectionWeights(const LogicalMeshTopology& topo,
+                                             std::span<const u32> seedLogicalVerts,
+                                             f32 radius);
+
+// Applies weighted affine delta per logical vertex (Soft Selection sculpting!).
+void applySoftLogicalVertexDelta(CanonicalMesh& mesh,
+                                 const LogicalMeshTopology& topo,
+                                 std::span<const f32> weights,
+                                 std::span<const Vec3f> beforePositions,
+                                 const Mat4d& localDelta);
+
+// Ctrl+Click vertex insertion: splits closest edge (1->2 on all incident tris) or interior of `triIdx` (1->3).
+bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
+                                  u32 triIdx,
+                                  Vec3f hitLocal,
+                                  bool snapToEdge,
+                                  u32& outNewLogicalVert);
+
+// Multi-segment polyline Mesh Line Cut: splits intersected triangles & propagates shared edge splits cleanly.
+// Returns number of newly created triangles.
+u32 meshLineCut(CanonicalMesh& mesh,
+                std::span<const Vec3f> localPolyline,
+                Vec3f viewDirLocal);
+
+// Assigns `globalMaterialId` strictly to `faceIndices` via per-triangle K.faces palette (Polygon Face Material Painting!).
+bool assignMaterialToFaces(CanonicalMesh& mesh,
+                           std::span<const u32> faceIndices,
+                           u32 globalMaterialId);
+
 } // namespace frame::mesh_edit

@@ -56,6 +56,7 @@ bool Dx12SplinePatchGenerator::init(gpu::Dx12Context& ctx, const std::filesystem
     psoPrepEdges_   = makeComputePso("rmf_prep_edges.dxil",   L"PsoRmfPrepEdges");
     psoPrepCells_   = makeComputePso("rmf_prep_cells.dxil",   L"PsoRmfPrepCells");
     psoEvalAliases_ = makeComputePso("rmf_eval_aliases.dxil", L"PsoRmfEvalAliases");
+    psoOrganicEval_ = makeComputePso("rmf_organic_eval.dxil", L"PsoRmfOrganicEval");
     return true;
 }
 
@@ -90,6 +91,7 @@ void Dx12SplinePatchGenerator::shutdown() {
     psoPrepEdges_.Reset();
     psoPrepCells_.Reset();
     psoEvalAliases_.Reset();
+    psoOrganicEval_.Reset();
     computeCmd_.Reset();
     computeAlloc_.Reset();
     computeFence_.Reset();
@@ -126,10 +128,20 @@ bool Dx12SplinePatchGenerator::dispatchGenerate(const GeneratorInputBlob& input,
         return false;
     }
     SplinePatchOptions opts{};
-    if (auto fs = blob.findNumberParam("fsubdivision")) {
-        const i32 s = static_cast<i32>(std::lround(*fs));
-        if (s > 0) opts.subdiv = static_cast<u32>(std::clamp(s, 1, 32));
+    if (auto m = blob.findStringParam("mode")) {
+        opts.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
     }
+    if (auto sub = blob.findNumberParam("subdivision")) {
+        const i32 s = static_cast<i32>(std::lround(*sub));
+        if (s > 0) opts.subdiv = static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv)));
+    } else if (auto fs = blob.findNumberParam("fsubdivision")) {
+        const i32 s = static_cast<i32>(std::lround(*fs));
+        if (s > 0) {
+            opts.mode   = SplinePatchMode::Organic;
+            opts.subdiv = static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv)));
+        }
+    }
+    if (auto lod = blob.findBoolParam("auto lod")) opts.autoLod = *lod;
 
     RmfRibbonPlan plan{};
     if (!buildRmfRibbonPlan(*blob.data, opts, plan)) return false;
@@ -234,34 +246,47 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
     push.aliasCount     = aliasCount;
     push.posScale       = posScale;
 
-    // Pass 1: csPrepEdges (16-step Bishop/RMF frames + arc lengths)
-    computeCmd_->SetPipelineState(psoPrepEdges_.Get());
-    computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-    computeCmd_->Dispatch((plan.edgeCount + 63u) / 64u, 1u, 1u);
+    if (plan.mode == SplinePatchMode::Organic) {
+        // SYNC-009 Single-Pass Organic SplinePatch dispatch (Ferguson/Farin/Charrot-Gregory, zero edgeTables/cellPackets!)
+        auto preOut = gpu::Dx12Context::makeBufferBarrier(
+            outVerticesBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&preOut, 1}, {});
 
-    D3D12_BUFFER_BARRIER preP2[2]{
-        gpu::Dx12Context::makeBufferBarrier(edgeTablesBuf_.resource.Get(),  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
-        gpu::Dx12Context::makeBufferBarrier(cellPacketsBuf_.resource.Get(), D3D12_BARRIER_SYNC_ALL,             D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON,           D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-    };
-    gpu::Dx12Context::emitBarriers(computeCmd_.Get(), preP2, {});
+        computeCmd_->SetPipelineState(psoOrganicEval_.Get());
+        computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
+        computeCmd_->Dispatch((aliasCount + 127u) / 128u, 1u, 1u);
+    } else {
+        // Pass 1: csPrepEdges (16-step Bishop/RMF frames + arc lengths)
+        computeCmd_->SetPipelineState(psoPrepEdges_.Get());
+        computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
+        computeCmd_->Dispatch((plan.edgeCount + 63u) / 64u, 1u, 1u);
 
-    // Pass 2: csPrepCells (Cross-field + translation/ruled/tri/digon/pent packets)
-    push.edgeTablesBuf = edgeTablesBuf_.srvIndex;
-    computeCmd_->SetPipelineState(psoPrepCells_.Get());
-    computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-    computeCmd_->Dispatch((plan.cellCount + 63u) / 64u, 1u, 1u);
+        D3D12_BUFFER_BARRIER preP2[2]{
+            gpu::Dx12Context::makeBufferBarrier(edgeTablesBuf_.resource.Get(),  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            gpu::Dx12Context::makeBufferBarrier(cellPacketsBuf_.resource.Get(), D3D12_BARRIER_SYNC_ALL,             D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON,           D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        };
+        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), preP2, {});
 
-    D3D12_BUFFER_BARRIER preP3[2]{
-        gpu::Dx12Context::makeBufferBarrier(cellPacketsBuf_.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
-        gpu::Dx12Context::makeBufferBarrier(outVerticesBuf_.resource.Get(), D3D12_BARRIER_SYNC_ALL,             D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON,           D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-    };
-    gpu::Dx12Context::emitBarriers(computeCmd_.Get(), preP3, {});
+        // Pass 2: csPrepCells (Cross-field + translation/ruled/tri/digon/pent packets)
+        push.edgeTablesBuf = edgeTablesBuf_.srvIndex;
+        computeCmd_->SetPipelineState(psoPrepCells_.Get());
+        computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
+        computeCmd_->Dispatch((plan.cellCount + 63u) / 64u, 1u, 1u);
 
-    // Pass 3: csEvalAliases -> Direct VRAM GpuVertex[] output!
-    push.cellPacketsBuf = cellPacketsBuf_.srvIndex;
-    computeCmd_->SetPipelineState(psoEvalAliases_.Get());
-    computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-    computeCmd_->Dispatch((aliasCount + 127u) / 128u, 1u, 1u);
+        D3D12_BUFFER_BARRIER preP3[2]{
+            gpu::Dx12Context::makeBufferBarrier(cellPacketsBuf_.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            gpu::Dx12Context::makeBufferBarrier(outVerticesBuf_.resource.Get(), D3D12_BARRIER_SYNC_ALL,             D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON,           D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        };
+        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), preP3, {});
+
+        // Pass 3: csEvalAliases -> Direct VRAM GpuVertex[] output!
+        push.cellPacketsBuf = cellPacketsBuf_.srvIndex;
+        computeCmd_->SetPipelineState(psoEvalAliases_.Get());
+        computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
+        computeCmd_->Dispatch((aliasCount + 127u) / 128u, 1u, 1u);
+    }
 
     auto postOut = gpu::Dx12Context::makeBufferBarrier(
         outVerticesBuf_.resource.Get(),
@@ -338,6 +363,19 @@ bool Dx12SplinePatchGenerator::readbackToCanonicalMesh(const RmfRibbonPlan& plan
     outMesh.recomputeBounds();
     ctx_->destroyBuffer(rb);
     return true;
+}
+
+bool Dx12SplinePatchGenerator::evaluateCageOnGpu(const SplineCageData& cage,
+                                                 const SplinePatchOptions& options,
+                                                 f32 posScale,
+                                                 CanonicalMesh& outMesh,
+                                                 f64* outGpuMs) {
+    RmfRibbonPlan plan{};
+    if (!buildRmfRibbonPlan(cage, options, plan)) return false;
+    GpuGeneratedMeshRef ref{};
+    if (!evaluatePlanOnComputeQueue(plan, posScale, ref)) return false;
+    if (outGpuMs) *outGpuMs = static_cast<f64>(ref.lastGpuMs);
+    return readbackToCanonicalMesh(plan, outMesh);
 }
 
 } // namespace frame::render

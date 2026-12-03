@@ -1,5 +1,6 @@
 #include "scene/scene_store.hpp"
 
+#include "geometry/mesh_edit.hpp"
 #include "geometry/spline_edit.hpp"
 
 #include <algorithm>
@@ -187,11 +188,25 @@ void SceneStore::clear() {
     symmetryParams_.clear();
     clonerParams_.clear();
     lightParams_.clear();
+    cameraParams_.clear();
     splineData_.clear();
+    splinePatchParams_.clear();
+    targetParams_.clear();
     extrudeParams_.clear();
     latheParams_.clear();
     sweepParams_.clear();
     booleanParams_.clear();
+    uniteParams_.clear();
+    paramSolidDescs_.clear();
+    paramSplineDescs_.clear();
+    plantParams_.clear();
+    stockAssetParams_.clear();
+    morphTags_.clear();
+    physicsTags_.clear();
+    curvatureTags_.clear();
+    materialTags_.clear();
+    doc_.reset();
+    authorData_.clear();
     animation_.clear();
     cadGeneratorRevision_    = 1;
     lastCadEvalGenRev_       = 0;
@@ -337,15 +352,29 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     if (resolvedKind == EntityKind::Instance) {
         instanceParams_[id.raw] = desc.instanceParams;
     } else if (resolvedKind == EntityKind::Symmetry) {
-        symmetryParams_[id.raw] = desc.symmetryParams;
+        SymmetryParams sp = desc.symmetryParams;
+        if (!sp.axisX && !sp.axisY && !sp.axisZ) {
+            if (sp.axis == 0) sp.axisX = true;
+            else if (sp.axis == 1) sp.axisY = true;
+            else sp.axisZ = true;
+        }
+        symmetryParams_[id.raw] = sp;
     } else if (resolvedKind == EntityKind::Cloner) {
         clonerParams_[id.raw] = desc.clonerParams;
     } else if (resolvedKind == EntityKind::Light) {
         lightParams_[id.raw] = desc.lightParams;
         ++lightRevision_;
+    } else if (resolvedKind == EntityKind::Camera) {
+        cameraParams_[id.raw] = desc.cameraParams;
     } else if (resolvedKind == EntityKind::Spline) {
         splineData_[id.raw] = desc.splineData;
         ++cadGeneratorRevision_;
+    } else if (resolvedKind == EntityKind::SplinePatch) {
+        splinePatchParams_[id.raw] = desc.splinePatchParams;
+        if (!desc.splineData.cage.vertices.empty()) splineData_[id.raw] = desc.splineData;
+        ++cadGeneratorRevision_;
+    } else if (resolvedKind == EntityKind::Target) {
+        targetParams_[id.raw] = desc.targetParams;
     } else if (resolvedKind == EntityKind::Extrude) {
         extrudeParams_[id.raw] = desc.extrudeParams;
         ++cadGeneratorRevision_;
@@ -358,6 +387,20 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     } else if (resolvedKind == EntityKind::Boolean) {
         booleanParams_[id.raw] = desc.booleanParams;
         ++cadGeneratorRevision_;
+    } else if (resolvedKind == EntityKind::Unite) {
+        uniteParams_[id.raw] = desc.uniteParams;
+        ++cadGeneratorRevision_;
+    } else if (resolvedKind == EntityKind::ParamSolid) {
+        paramSolidDescs_[id.raw] = desc.paramSolidDesc;
+        ++cadGeneratorRevision_;
+    } else if (resolvedKind == EntityKind::ParamSpline) {
+        paramSplineDescs_[id.raw] = desc.paramSplineDesc;
+        ++cadGeneratorRevision_;
+    } else if (resolvedKind == EntityKind::Plant) {
+        plantParams_[id.raw] = desc.plantParams;
+        ++cadGeneratorRevision_;
+    } else if (resolvedKind == EntityKind::StockAsset) {
+        stockAssetParams_[id.raw] = desc.stockAssetParams;
     }
 
     if (desc.flags & kEntitySelected) {
@@ -391,10 +434,19 @@ void SceneStore::destroyEntity(EntityId id) {
     instanceParams_.erase(id.raw);
     symmetryParams_.erase(id.raw);
     clonerParams_.erase(id.raw);
+    cameraParams_.erase(id.raw);
+    targetParams_.erase(id.raw);
+    stockAssetParams_.erase(id.raw);
+    morphTags_.erase(id.raw);
+    physicsTags_.erase(id.raw);
+    curvatureTags_.erase(id.raw);
+    materialTags_.erase(id.raw);
     if (lightParams_.erase(id.raw) > 0) ++lightRevision_;
-    if (splineData_.erase(id.raw) > 0 || extrudeParams_.erase(id.raw) > 0 ||
-        latheParams_.erase(id.raw) > 0 || sweepParams_.erase(id.raw) > 0 ||
-        booleanParams_.erase(id.raw) > 0) {
+    if (splineData_.erase(id.raw) > 0 || splinePatchParams_.erase(id.raw) > 0 ||
+        extrudeParams_.erase(id.raw) > 0 || latheParams_.erase(id.raw) > 0 ||
+        sweepParams_.erase(id.raw) > 0 || booleanParams_.erase(id.raw) > 0 ||
+        uniteParams_.erase(id.raw) > 0 || paramSolidDescs_.erase(id.raw) > 0 ||
+        paramSplineDescs_.erase(id.raw) > 0 || plantParams_.erase(id.raw) > 0) {
         ++cadGeneratorRevision_;
     }
 
@@ -769,6 +821,108 @@ const BooleanParams* SceneStore::booleanParams(EntityId id) const {
     auto it = booleanParams_.find(id.raw);
     return it != booleanParams_.end() ? &it->second : nullptr;
 }
+const CameraParams* SceneStore::cameraParams(EntityId id) const {
+    auto it = cameraParams_.find(id.raw);
+    return it != cameraParams_.end() ? &it->second : nullptr;
+}
+const SplinePatchParams* SceneStore::splinePatchParams(EntityId id) const {
+    auto it = splinePatchParams_.find(id.raw);
+    return it != splinePatchParams_.end() ? &it->second : nullptr;
+}
+const TargetParams* SceneStore::targetParams(EntityId id) const {
+    auto it = targetParams_.find(id.raw);
+    return it != targetParams_.end() ? &it->second : nullptr;
+}
+const cad::UniteParams* SceneStore::uniteParams(EntityId id) const {
+    auto it = uniteParams_.find(id.raw);
+    return it != uniteParams_.end() ? &it->second : nullptr;
+}
+const parametric::ParamSolidDesc* SceneStore::paramSolidDesc(EntityId id) const {
+    auto it = paramSolidDescs_.find(id.raw);
+    return it != paramSolidDescs_.end() ? &it->second : nullptr;
+}
+const parametric::ParamSplineDesc* SceneStore::paramSplineDesc(EntityId id) const {
+    auto it = paramSplineDescs_.find(id.raw);
+    return it != paramSplineDescs_.end() ? &it->second : nullptr;
+}
+const plants::PlantParams* SceneStore::plantParams(EntityId id) const {
+    auto it = plantParams_.find(id.raw);
+    return it != plantParams_.end() ? &it->second : nullptr;
+}
+const StockAssetParams* SceneStore::stockAssetParams(EntityId id) const {
+    auto it = stockAssetParams_.find(id.raw);
+    return it != stockAssetParams_.end() ? &it->second : nullptr;
+}
+
+MorphTag* SceneStore::morphTag(EntityId id) {
+    auto it = morphTags_.find(id.raw);
+    return it != morphTags_.end() ? &it->second : nullptr;
+}
+const MorphTag* SceneStore::morphTag(EntityId id) const {
+    auto it = morphTags_.find(id.raw);
+    return it != morphTags_.end() ? &it->second : nullptr;
+}
+MorphTag& SceneStore::ensureMorphTag(EntityId id) {
+    ++cadGeneratorRevision_;
+    return morphTags_[id.raw];
+}
+void SceneStore::removeMorphTag(EntityId id) {
+    if (morphTags_.erase(id.raw) > 0) ++cadGeneratorRevision_;
+}
+
+SplinePhysicsTag* SceneStore::physicsTag(EntityId id) {
+    auto it = physicsTags_.find(id.raw);
+    return it != physicsTags_.end() ? &it->second : nullptr;
+}
+const SplinePhysicsTag* SceneStore::physicsTag(EntityId id) const {
+    auto it = physicsTags_.find(id.raw);
+    return it != physicsTags_.end() ? &it->second : nullptr;
+}
+SplinePhysicsTag& SceneStore::ensurePhysicsTag(EntityId id) {
+    return physicsTags_[id.raw];
+}
+void SceneStore::removePhysicsTag(EntityId id) {
+    physicsTags_.erase(id.raw);
+}
+
+CurvatureTag* SceneStore::curvatureTag(EntityId id) {
+    auto it = curvatureTags_.find(id.raw);
+    return it != curvatureTags_.end() ? &it->second : nullptr;
+}
+const CurvatureTag* SceneStore::curvatureTag(EntityId id) const {
+    auto it = curvatureTags_.find(id.raw);
+    return it != curvatureTags_.end() ? &it->second : nullptr;
+}
+CurvatureTag& SceneStore::ensureCurvatureTag(EntityId id) {
+    ++cadGeneratorRevision_;
+    return curvatureTags_[id.raw];
+}
+void SceneStore::removeCurvatureTag(EntityId id) {
+    if (curvatureTags_.erase(id.raw) > 0) ++cadGeneratorRevision_;
+}
+
+const std::vector<MaterialFaceTag>* SceneStore::materialTags(EntityId id) const {
+    auto it = materialTags_.find(id.raw);
+    return it != materialTags_.end() ? &it->second : nullptr;
+}
+void SceneStore::setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags) {
+    if (tags.empty()) materialTags_.erase(id.raw);
+    else materialTags_[id.raw] = std::move(tags);
+    fullGpuUploadPending_ = true;
+    ++materialRevision_;
+}
+u32 SceneStore::effectiveMaterialId(EntityId id) const {
+    if (!isAlive(id)) return kInvalidU32;
+    u32 slot = handles_.toDense(id);
+    u32 guard = 0;
+    while (slot != kInvalidU32 && slot < materialIds_.size() && guard++ < 64) {
+        if (materialIds_[slot] != kInvalidU32 && materialIds_[slot] < materials_.size()) {
+            return materialIds_[slot];
+        }
+        slot = parentSlots_[slot];
+    }
+    return kInvalidU32;
+}
 
 void SceneStore::setInstanceParams(EntityId id, const InstanceParams& p, bool recordUndo) {
     const u32 slot = handles_.toDense(id);
@@ -947,6 +1101,138 @@ void SceneStore::setBooleanParams(EntityId id, const BooleanParams& p, bool reco
     }
 }
 
+void SceneStore::setCameraParams(EntityId id, const CameraParams& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const CameraParams before = cameraParams_.contains(id.raw) ? cameraParams_[id.raw] : CameraParams{};
+    kinds_[slot] = EntityKind::Camera;
+    cameraParams_[id.raw] = p;
+    ++structureRevision_;
+    if (recordUndo) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid = guids_[slot];
+        op.field      = EntityMetaField::CameraParams;
+        op.beforeCam  = before;
+        op.afterCam   = p;
+        commitHistory(HistoryEntry{"Edit Camera", {std::move(op)}});
+    }
+}
+
+void SceneStore::setSplinePatchParams(EntityId id, const SplinePatchParams& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const SplinePatchParams before = splinePatchParams_.contains(id.raw) ? splinePatchParams_[id.raw] : SplinePatchParams{};
+    kinds_[slot] = EntityKind::SplinePatch;
+    splinePatchParams_[id.raw] = p;
+    fullGpuUploadPending_ = true;
+    ++cadGeneratorRevision_;
+    ++structureRevision_;
+    if (recordUndo) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid  = guids_[slot];
+        op.field       = EntityMetaField::SplinePatchParams;
+        op.beforePatch = before;
+        op.afterPatch  = p;
+        commitHistory(HistoryEntry{"Edit SplinePatch", {std::move(op)}});
+    }
+}
+
+void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const TargetParams before = targetParams_.contains(id.raw) ? targetParams_[id.raw] : TargetParams{};
+    kinds_[slot] = EntityKind::Target;
+    targetParams_[id.raw] = p;
+    allTransformsDirty_ = true;
+    fullGpuUploadPending_ = true;
+    ++transformRevision_;
+    ++structureRevision_;
+    if (recordUndo) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid   = guids_[slot];
+        op.field        = EntityMetaField::TargetParams;
+        op.beforeTarget = before;
+        op.afterTarget  = p;
+        commitHistory(HistoryEntry{"Edit Target", {std::move(op)}});
+    }
+}
+
+void SceneStore::setUniteParams(EntityId id, const cad::UniteParams& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const cad::UniteParams before = uniteParams_.contains(id.raw) ? uniteParams_[id.raw] : cad::UniteParams{};
+    kinds_[slot] = EntityKind::Unite;
+    uniteParams_[id.raw] = p;
+    fullGpuUploadPending_ = true;
+    ++cadGeneratorRevision_;
+    ++structureRevision_;
+    if (recordUndo) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid  = guids_[slot];
+        op.field       = EntityMetaField::UniteParams;
+        op.beforeUnite = before;
+        op.afterUnite  = p;
+        commitHistory(HistoryEntry{"Edit Unite", {std::move(op)}});
+    }
+}
+
+void SceneStore::setParamSolidDesc(EntityId id, const parametric::ParamSolidDesc& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const parametric::ParamSolidDesc before = paramSolidDescs_.contains(id.raw) ? paramSolidDescs_[id.raw] : parametric::ParamSolidDesc{};
+    kinds_[slot] = EntityKind::ParamSolid;
+    paramSolidDescs_[id.raw] = p;
+    fullGpuUploadPending_ = true;
+    ++cadGeneratorRevision_;
+    ++structureRevision_;
+    if (recordUndo) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid  = guids_[slot];
+        op.field       = EntityMetaField::ParamSolidDesc;
+        op.beforeSolid = before;
+        op.afterSolid  = p;
+        commitHistory(HistoryEntry{"Edit Parametric Solid", {std::move(op)}});
+    }
+}
+
+void SceneStore::setParamSplineDesc(EntityId id, const parametric::ParamSplineDesc& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const parametric::ParamSplineDesc before = paramSplineDescs_.contains(id.raw) ? paramSplineDescs_[id.raw] : parametric::ParamSplineDesc{};
+    kinds_[slot] = EntityKind::ParamSpline;
+    paramSplineDescs_[id.raw] = p;
+    fullGpuUploadPending_ = true;
+    ++cadGeneratorRevision_;
+    ++structureRevision_;
+    if (recordUndo) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid    = guids_[slot];
+        op.field         = EntityMetaField::ParamSplineDesc;
+        op.beforePSpline = before;
+        op.afterPSpline  = p;
+        commitHistory(HistoryEntry{"Edit Parametric Spline", {std::move(op)}});
+    }
+}
+
+void SceneStore::setPlantParams(EntityId id, const plants::PlantParams& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const plants::PlantParams before = plantParams_.contains(id.raw) ? plantParams_[id.raw] : plants::PlantParams{};
+    kinds_[slot] = EntityKind::Plant;
+    plantParams_[id.raw] = p;
+    fullGpuUploadPending_ = true;
+    ++cadGeneratorRevision_;
+    ++structureRevision_;
+    if (recordUndo) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid  = guids_[slot];
+        op.field       = EntityMetaField::PlantParams;
+        op.beforePlant = before;
+        op.afterPlant  = p;
+        commitHistory(HistoryEntry{"Edit Plant", {std::move(op)}});
+    }
+}
+
 // =============================================================================
 // Hierarchy, Snapshots, Group, Ungroup, Duplicate, Delete, Rescale, AutoPivot
 // =============================================================================
@@ -1043,6 +1329,30 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     if (auto it = booleanParams_.find(id.raw); it != booleanParams_.end()) {
         snap.hasBoolean = true; snap.booleanParams = it->second;
     }
+    if (auto it = cameraParams_.find(id.raw); it != cameraParams_.end()) {
+        snap.hasCamera = true; snap.cameraParams = it->second;
+    }
+    if (auto it = splinePatchParams_.find(id.raw); it != splinePatchParams_.end()) {
+        snap.hasSplinePatch = true; snap.splinePatchParams = it->second;
+    }
+    if (auto it = targetParams_.find(id.raw); it != targetParams_.end()) {
+        snap.hasTarget = true; snap.targetParams = it->second;
+    }
+    if (auto it = uniteParams_.find(id.raw); it != uniteParams_.end()) {
+        snap.hasUnite = true; snap.uniteParams = it->second;
+    }
+    if (auto it = paramSolidDescs_.find(id.raw); it != paramSolidDescs_.end()) {
+        snap.hasParamSolid = true; snap.paramSolidDesc = it->second;
+    }
+    if (auto it = paramSplineDescs_.find(id.raw); it != paramSplineDescs_.end()) {
+        snap.hasParamSpline = true; snap.paramSplineDesc = it->second;
+    }
+    if (auto it = plantParams_.find(id.raw); it != plantParams_.end()) {
+        snap.hasPlant = true; snap.plantParams = it->second;
+    }
+    if (auto it = stockAssetParams_.find(id.raw); it != stockAssetParams_.end()) {
+        snap.hasStockAsset = true; snap.stockAssetParams = it->second;
+    }
     return snap;
 }
 
@@ -1062,15 +1372,23 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     d.metallic8   = snap.metallic8;
     d.matType     = snap.matType;
     d.flags       = static_cast<u8>(snap.flags & ~kEntityHovered);
-    if (snap.hasInstance) d.instanceParams = snap.instanceParams;
-    if (snap.hasSymmetry) d.symmetryParams = snap.symmetryParams;
-    if (snap.hasCloner)   d.clonerParams   = snap.clonerParams;
-    if (snap.hasLight)    d.lightParams    = snap.lightParams;
-    if (snap.hasSpline)   d.splineData     = snap.splineData;
-    if (snap.hasExtrude)  d.extrudeParams  = snap.extrudeParams;
-    if (snap.hasLathe)    d.latheParams    = snap.latheParams;
-    if (snap.hasSweep)    d.sweepParams    = snap.sweepParams;
-    if (snap.hasBoolean)  d.booleanParams  = snap.booleanParams;
+    if (snap.hasInstance)    d.instanceParams    = snap.instanceParams;
+    if (snap.hasSymmetry)    d.symmetryParams    = snap.symmetryParams;
+    if (snap.hasCloner)      d.clonerParams      = snap.clonerParams;
+    if (snap.hasLight)       d.lightParams       = snap.lightParams;
+    if (snap.hasCamera)      d.cameraParams      = snap.cameraParams;
+    if (snap.hasSpline)      d.splineData        = snap.splineData;
+    if (snap.hasSplinePatch) d.splinePatchParams = snap.splinePatchParams;
+    if (snap.hasTarget)      d.targetParams      = snap.targetParams;
+    if (snap.hasExtrude)     d.extrudeParams     = snap.extrudeParams;
+    if (snap.hasLathe)       d.latheParams       = snap.latheParams;
+    if (snap.hasSweep)       d.sweepParams       = snap.sweepParams;
+    if (snap.hasBoolean)     d.booleanParams     = snap.booleanParams;
+    if (snap.hasUnite)       d.uniteParams       = snap.uniteParams;
+    if (snap.hasParamSolid)  d.paramSolidDesc    = snap.paramSolidDesc;
+    if (snap.hasParamSpline) d.paramSplineDesc   = snap.paramSplineDesc;
+    if (snap.hasPlant)       d.plantParams       = snap.plantParams;
+    if (snap.hasStockAsset)  d.stockAssetParams  = snap.stockAssetParams;
     return createEntity(d);
 }
 
@@ -1433,9 +1751,57 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     const u32 gSlot = handles_.toDense(genId);
     const EntityKind k = kinds_[gSlot];
 
-    // Direct CAD surface generator bake (Extrude / Lathe / Sweep / Boolean / SplinePatch) -> standalone Mesh in 1 Undo!
+    // Direct Parametric Spline bake -> standalone editable Spline in 1 Undo!
+    if (k == EntityKind::ParamSpline) {
+        const SplineNodeData* sd = splineData(genId);
+        SplineCageData bakedCage{};
+        if (sd && !sd->cage.vertices.empty()) {
+            bakedCage = sd->cage;
+        } else if (const auto* ps = paramSplineDesc(genId)) {
+            parametric::generateParamSpline(*ps, bakedCage);
+        }
+        if (!bakedCage.vertices.empty()) {
+            const EntityId genParent = parentOf(genId);
+            const std::string baseName = names_[gSlot].empty() ? "Spline" : names_[gSlot];
+            EntityCreateDesc ed{};
+            ed.name        = baseName + "_Editable";
+            ed.kind        = EntityKind::Spline;
+            ed.parent      = genParent;
+            ed.local       = localTransforms_[gSlot];
+            ed.pivot       = localPivots_[gSlot];
+            ed.splineData.cage = std::move(bakedCage);
+            ed.localSphere = spline_edit::computeCageSphere(ed.splineData.cage);
+            ed.colorRgba8  = colorRgba8_[gSlot];
+            ed.flags       = kEntityVisible | kEntityEnabled;
+            const EntityId eid = createEntity(ed);
+            baked.push_back(eid);
+
+            HistoryEntry hist{};
+            hist.label = "Make Editable";
+            if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
+            const bool wasEnabled = (flags_[gSlot] & kEntityEnabled) != 0;
+            if (wasEnabled) {
+                setEnabled(genId, false);
+                if (recordUndo) {
+                    HistoryEntityMetaOp mop{};
+                    mop.entityGuid = guids_[gSlot];
+                    mop.field      = EntityMetaField::Enabled;
+                    mop.beforeBool = true;
+                    mop.afterBool  = false;
+                    hist.ops.push_back(std::move(mop));
+                }
+            }
+            if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
+            setSelection(baked);
+            return baked;
+        }
+    }
+
+    // Direct CAD / Parametric surface generator bake -> standalone Mesh in 1 Undo!
     if ((k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
-         k == EntityKind::Boolean || k == EntityKind::Spline) &&
+         k == EntityKind::Boolean || k == EntityKind::Spline || k == EntityKind::SplinePatch ||
+         k == EntityKind::Unite || k == EntityKind::ParamSolid || k == EntityKind::Plant ||
+         k == EntityKind::StockAsset) &&
         meshIndices_[gSlot] != kInvalidU32) {
         const EntityId genParent = parentOf(genId);
         const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
@@ -1657,7 +2023,14 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             case EntityMetaField::ExtrudeParams:  setExtrudeParams(id, isUndo ? item.beforeExtrude : item.afterExtrude, false); break;
             case EntityMetaField::LatheParams:    setLatheParams(id, isUndo ? item.beforeLathe : item.afterLathe, false); break;
             case EntityMetaField::SweepParams:    setSweepParams(id, isUndo ? item.beforeSweep : item.afterSweep, false); break;
-            case EntityMetaField::BooleanParams:  setBooleanParams(id, isUndo ? item.beforeBoolean : item.afterBoolean, false); break;
+            case EntityMetaField::BooleanParams:     setBooleanParams(id, isUndo ? item.beforeBoolean : item.afterBoolean, false); break;
+            case EntityMetaField::SplinePatchParams: setSplinePatchParams(id, isUndo ? item.beforePatch : item.afterPatch, false); break;
+            case EntityMetaField::TargetParams:      setTargetParams(id, isUndo ? item.beforeTarget : item.afterTarget, false); break;
+            case EntityMetaField::CameraParams:      setCameraParams(id, isUndo ? item.beforeCam : item.afterCam, false); break;
+            case EntityMetaField::UniteParams:       setUniteParams(id, isUndo ? item.beforeUnite : item.afterUnite, false); break;
+            case EntityMetaField::ParamSolidDesc:    setParamSolidDesc(id, isUndo ? item.beforeSolid : item.afterSolid, false); break;
+            case EntityMetaField::ParamSplineDesc:   setParamSplineDesc(id, isUndo ? item.beforePSpline : item.afterPSpline, false); break;
+            case EntityMetaField::PlantParams:       setPlantParams(id, isUndo ? item.beforePlant : item.afterPlant, false); break;
             }
         } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
             if (item.isAdd) {
@@ -1860,6 +2233,67 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         if (updatedCount > 0 && hasActiveGenerators()) fullGpuUploadPending_ = true;
     }
 
+    // Apply active EntityKind::Target shortest-rotation constraints (0 cost when targetParams_.empty()!).
+    // Frame contract: aligns parent's pivot +X axis toward target entity's world position preserving stretch & pivot!
+    if (!targetParams_.empty()) {
+        for (const auto& [rawId, tp] : targetParams_) {
+            const EntityId tid{rawId};
+            if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
+            const u32 tSlot = handles_.toDense(tid);
+            if ((flags_[tSlot] & kEntityEnabled) == 0) continue;
+            const u32 ownerSlot = parentSlots_[tSlot];
+            if (ownerSlot == kInvalidU32 || ownerSlot >= n) continue;
+            const EntityId ownerId = entityIds_[ownerSlot];
+            const EntityId aimId   = findByGuid(tp.targetGuid);
+            if (!aimId.isValid() || aimId == ownerId || isAncestorOf(ownerId, aimId)) continue; // cycle-safe!
+
+            const u32 aimSlot = handles_.toDense(aimId);
+            const Mat4d ownerW = worldTransforms_[ownerSlot];
+            const Mat4d ownerPivotW = Mat4d::mulAffine(ownerW, localPivots_[ownerSlot]);
+            const Vec3d pivotPos = ownerPivotW.translationVec();
+            const Vec3d aimPos   = worldTransforms_[aimSlot].translationVec();
+            const Vec3d toAim    = aimPos - pivotPos;
+            const f64 dist = length(toAim);
+            if (dist < 1e-9) continue;
+
+            const Vec3d curX = normalize(ownerPivotW.transformVector({1.0, 0.0, 0.0}));
+            const Vec3d dstX = toAim * (1.0 / dist);
+            const f64 cosA = std::clamp(dot(curX, dstX), -1.0, 1.0);
+            Mat4d rotDelta = Mat4d::identity();
+            if (cosA < 0.9999999) {
+                Vec3d axis = cross(curX, dstX);
+                f64 al = length(axis);
+                if (al < 1e-7) {
+                    axis = std::abs(curX.y) < 0.9 ? cross(curX, {0.0, 1.0, 0.0}) : cross(curX, {1.0, 0.0, 0.0});
+                    al = length(axis);
+                }
+                if (al > 1e-9) {
+                    const Vec3d k = axis * (1.0 / al);
+                    const f64 ang = std::acos(cosA);
+                    const f64 c = std::cos(ang), s = std::sin(ang), oc = 1.0 - c;
+                    rotDelta.m[0] = c + k.x * k.x * oc;         rotDelta.m[4] = k.x * k.y * oc - k.z * s; rotDelta.m[8]  = k.x * k.z * oc + k.y * s;
+                    rotDelta.m[1] = k.y * k.x * oc + k.z * s;   rotDelta.m[5] = c + k.y * k.y * oc;       rotDelta.m[9]  = k.y * k.z * oc - k.x * s;
+                    rotDelta.m[2] = k.z * k.x * oc - k.y * s;   rotDelta.m[6] = k.z * k.y * oc + k.x * s; rotDelta.m[10] = c + k.z * k.z * oc;
+                }
+            }
+            const Mat4d pivotDelta = Mat4d::mulAffine(Mat4d::translation(pivotPos),
+                                                      Mat4d::mulAffine(rotDelta, Mat4d::translation(-pivotPos)));
+            worldTransforms_[ownerSlot] = Mat4d::mulAffine(pivotDelta, ownerW);
+            markDirtySlot(ownerSlot);
+            // Propagate constrained owner world frame to its descendants
+            for (EntityId desc : subtreeOf(ownerId)) {
+                if (desc == ownerId) continue;
+                const u32 ds = handles_.toDense(desc);
+                const u32 ps = parentSlots_[ds];
+                if (ps != kInvalidU32 && ps < n) {
+                    worldTransforms_[ds] = Mat4d::mulAffine(worldTransforms_[ps], localTransforms_[ds]);
+                    markDirtySlot(ds);
+                }
+            }
+            ++updatedCount;
+        }
+    }
+
     return updatedCount;
 }
 
@@ -1867,14 +2301,16 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
 // Procedural CAD Generator Evaluation (SplinePatch, Extrude, Lathe, Sweep, Boolean)
 // =============================================================================
 
-bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices) {
+bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
+                                       std::vector<u32>& outRebuiltMeshIndices,
+                                       const GpuSplinePatchFn& gpuPatchFn) {
     outRebuiltMeshIndices.clear();
     if (!hasCadGenerators()) return false;
 
     const bool needEval =
         (lastCadEvalGenRev_ != cadGeneratorRevision_) ||
         (lastCadEvalStructRev_ != structureRevision_) ||
-        (!booleanParams_.empty() && lastCadEvalTransformRev_ != transformRevision_);
+        ((!booleanParams_.empty() || !uniteParams_.empty()) && lastCadEvalTransformRev_ != transformRevision_);
     if (!needEval) return false;
 
     lastCadEvalGenRev_       = cadGeneratorRevision_;
@@ -1898,23 +2334,105 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes, std::
         outRebuiltMeshIndices.push_back(mIdx);
     };
 
-    auto getChildSplineCageInGenSpace = [&](EntityId genId, EntityId childId, SplineCageData& outCage) -> bool {
-        const SplineNodeData* sd = splineData(childId);
-        if (!sd || sd->cage.vertices.empty()) return false;
-        outCage = sd->cage;
-        const u32 gSlot = handles_.toDense(genId);
-        const u32 cSlot = handles_.toDense(childId);
-        const Mat4d rel = Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[gSlot]), worldTransforms_[cSlot]);
-        for (auto& v : outCage.vertices) v.pos = rel.transformPoint(v.pos);
-        for (auto& s : outCage.segments) {
-            s.ha = rel.transformVector(s.ha);
-            s.hb = rel.transformVector(s.hb);
+    auto evalPatch = [&](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outCm) -> bool {
+        if (gpuPatchFn && gpuPatchFn(cage, opts, outCm) && !outCm.indices.empty()) {
+            return true;
         }
-        return true;
+        return evaluateSplinePatch(cage, opts, outCm);
     };
 
-    // Pass 1: SplinePatch surfaces & Spline->Surface CAD generators (Extrude / Lathe / Sweep)
+    // Recursively extracts spline cage(s) from a child (supports Spline, ParamSpline, Instance, Group!)
+    auto collectSplineCagesInGenSpace = [&](EntityId genId, EntityId childId, std::vector<SplineCageData>& outCages) {
+        const u32 gSlot = handles_.toDense(genId);
+        const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
+        auto appendTransformedCage = [&](const SplineCageData& src, const Mat4d& srcWorld) {
+            if (src.vertices.empty()) return;
+            SplineCageData c = src;
+            const Mat4d rel = Mat4d::mulAffine(invGenW, srcWorld);
+            for (auto& v : c.vertices) v.pos = rel.transformPoint(v.pos);
+            for (auto& s : c.segments) {
+                s.ha = rel.transformVector(s.ha);
+                s.hb = rel.transformVector(s.hb);
+            }
+            outCages.push_back(std::move(c));
+        };
+        auto visit = [&](auto& self, EntityId cur, const Mat4d& prefix, u32 depth) -> void {
+            if (depth > 6 || !isAlive(cur)) return;
+            const u32 cs = handles_.toDense(cur);
+            const EntityKind ck = kinds_[cs];
+            if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
+                if (const SplineNodeData* sd = splineData(cur)) {
+                    appendTransformedCage(sd->cage, Mat4d::mulAffine(prefix, worldTransforms_[cs]));
+                }
+            } else if (ck == EntityKind::Instance && (flags_[cs] & kEntityEnabled)) {
+                if (const auto* ip = instanceParams(cur); ip && ip->sourceGuid.isValid()) {
+                    const EntityId src = findByGuid(ip->sourceGuid);
+                    if (src.isValid() && src != cur && !isAncestorOf(src, cur)) {
+                        const u32 ss = handles_.toDense(src);
+                        const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[ss], localPivots_[ss]);
+                        const Mat4d instPrefix = Mat4d::mulAffine(Mat4d::mulAffine(prefix, worldTransforms_[cs]),
+                                                                  Mat4d::inverseAffine(srcPivotW));
+                        self(self, src, instPrefix, depth + 1);
+                    }
+                }
+            } else if (ck == EntityKind::Group) {
+                for (EntityId gc : childrenOf(cur)) self(self, gc, prefix, depth + 1);
+            }
+        };
+        visit(visit, childId, Mat4d::identity(), 0);
+    };
+
     const u32 n = count();
+
+    // Pass 0: Parametric Solids (Cube/Cylinder/Tube/Sphere/Capsule/Nut/Washer/Bolt), Parametric Splines, Plants & Morphs!
+    for (u32 i = 0; i < n; ++i) {
+        const EntityId id = entityIds_[i];
+        const EntityKind k = kinds_[i];
+
+        if (k == EntityKind::ParamSolid && (flags_[i] & kEntityEnabled)) {
+            if (const auto* pd = paramSolidDesc(id)) {
+                CanonicalMesh cm{};
+                if (parametric::generateParamSolid(*pd, cm)) {
+                    cm.name = names_[i];
+                    assignGeneratedMesh(id, std::move(cm));
+                }
+            }
+        } else if (k == EntityKind::ParamSpline) {
+            if (const auto* ps = paramSplineDesc(id)) {
+                SplineNodeData& sd = splineData_[id.raw];
+                if (parametric::generateParamSpline(*ps, sd.cage)) {
+                    localSpheres_[i] = spline_edit::computeCageSphere(sd.cage);
+                }
+            }
+        } else if (k == EntityKind::Plant && (flags_[i] & kEntityEnabled)) {
+            if (const auto* pp = plantParams(id)) {
+                CanonicalMesh cm{};
+                const u32 baseMat = effectiveMaterialId(id);
+                if (plants::generateProceduralPlant(*pp, cm, baseMat, baseMat)) {
+                    cm.name = names_[i];
+                    assignGeneratedMesh(id, std::move(cm));
+                }
+            }
+        }
+
+        // Apply active MorphTag on polygon meshes or splines
+        if (auto* mt = morphTag(id); mt && mt->enabled && !mt->poses.empty()) {
+            if (mt->isSplineDomain) {
+                if (auto* sd = splineDataMut(id)) {
+                    mt->evaluateSpline(sd->cage);
+                }
+            } else if (meshIndices_[i] != kInvalidU32 && meshIndices_[i] < meshes.size()) {
+                if (mt->evaluatePolygon(meshes[meshIndices_[i]])) {
+                    localSpheres_[i] = meshes[meshIndices_[i]].sphere;
+                    outRebuiltMeshIndices.push_back(meshIndices_[i]);
+                    markDirtySlot(i);
+                    fullGpuUploadPending_ = true;
+                }
+            }
+        }
+    }
+
+    // Pass 1: SplinePatch surfaces (standalone & parent generator!) + Extrude / Lathe / Sweep
     for (u32 i = 0; i < n; ++i) {
         const EntityId id = entityIds_[i];
         if ((flags_[i] & kEntityEnabled) == 0) continue;
@@ -1925,55 +2443,95 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes, std::
             if (sd && sd->isSurfacePatch && !sd->cage.vertices.empty()) {
                 CanonicalMesh cm{};
                 SplinePatchOptions opts{};
-                opts.subdiv = std::clamp(sd->subdiv, 1u, 24u);
-                if (evaluateSplinePatch(sd->cage, opts, cm)) {
+                opts.mode    = sd->patchMode;
+                opts.subdiv  = std::clamp(sd->subdiv, 1u, kFastPatchMaxSubdiv);
+                opts.autoLod = sd->autoLod;
+                if (evalPatch(sd->cage, opts, cm)) {
                     cm.name = names_[i];
                     cm.hasAuthoredUv = !cm.uvs.empty();
                     assignGeneratedMesh(id, std::move(cm));
                 }
             }
+        } else if (k == EntityKind::SplinePatch) {
+            const SplinePatchParams* sp = splinePatchParams(id);
+            SplinePatchOptions opts{};
+            if (sp) {
+                opts.mode    = sp->mode;
+                opts.subdiv  = std::clamp(sp->subdiv, 1u, kFastPatchMaxSubdiv);
+                opts.autoLod = sp->autoLod;
+                if (sp->hasPatchUV) opts.patchUV = &sp->patchUV;
+            }
+            std::vector<SplineCageData> cages;
+            if (const SplineNodeData* ownSd = splineData(id); ownSd && !ownSd->cage.vertices.empty()) {
+                cages.push_back(ownSd->cage);
+            }
+            for (EntityId child : childrenOf(id)) {
+                collectSplineCagesInGenSpace(id, child, cages);
+            }
+            std::vector<CanonicalMesh> parts;
+            for (const auto& cg : cages) {
+                CanonicalMesh part{};
+                if (evalPatch(cg, opts, part) && !part.indices.empty()) parts.push_back(std::move(part));
+            }
+            if (parts.size() == 1) {
+                parts[0].name = names_[i];
+                parts[0].hasAuthoredUv = !parts[0].uvs.empty();
+                assignGeneratedMesh(id, std::move(parts[0]));
+            } else if (parts.size() > 1) {
+                std::vector<mesh_edit::ConnectSource> srcs;
+                srcs.reserve(parts.size());
+                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
+                CanonicalMesh merged{};
+                if (mesh_edit::connectMeshes(srcs, merged)) {
+                    merged.name = names_[i];
+                    assignGeneratedMesh(id, std::move(merged));
+                }
+            }
         } else if (k == EntityKind::Extrude) {
             const cad::ExtrudeParams* ep = extrudeParams(id);
             if (!ep) continue;
-            for (EntityId child : childrenOf(id)) {
-                SplineCageData cage{};
-                if (getChildSplineCageInGenSpace(id, child, cage)) {
-                    CanonicalMesh cm{};
-                    if (cad::generateExtrude(cage, *ep, cm)) {
-                        cm.name = names_[i];
-                        assignGeneratedMesh(id, std::move(cm));
-                    }
-                    break;
+            std::vector<SplineCageData> cages;
+            for (EntityId child : childrenOf(id)) collectSplineCagesInGenSpace(id, child, cages);
+            std::vector<CanonicalMesh> parts;
+            for (const auto& cg : cages) {
+                CanonicalMesh part{};
+                if (cad::generateExtrude(cg, *ep, part) && !part.indices.empty()) parts.push_back(std::move(part));
+            }
+            if (parts.size() == 1) {
+                parts[0].name = names_[i];
+                assignGeneratedMesh(id, std::move(parts[0]));
+            } else if (parts.size() > 1) {
+                std::vector<mesh_edit::ConnectSource> srcs;
+                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
+                CanonicalMesh merged{};
+                if (mesh_edit::connectMeshes(srcs, merged)) {
+                    merged.name = names_[i];
+                    assignGeneratedMesh(id, std::move(merged));
                 }
             }
         } else if (k == EntityKind::Lathe) {
             const cad::LatheParams* lp = latheParams(id);
             if (!lp) continue;
-            for (EntityId child : childrenOf(id)) {
-                SplineCageData cage{};
-                if (getChildSplineCageInGenSpace(id, child, cage)) {
-                    CanonicalMesh cm{};
-                    if (cad::generateLathe(cage, *lp, cm)) {
-                        cm.name = names_[i];
-                        assignGeneratedMesh(id, std::move(cm));
-                    }
-                    break;
+            std::vector<SplineCageData> cages;
+            for (EntityId child : childrenOf(id)) collectSplineCagesInGenSpace(id, child, cages);
+            if (!cages.empty()) {
+                CanonicalMesh cm{};
+                if (cad::generateLathe(cages[0], *lp, cm)) {
+                    cm.name = names_[i];
+                    assignGeneratedMesh(id, std::move(cm));
                 }
             }
         } else if (k == EntityKind::Sweep) {
             const cad::SweepParams* sp = sweepParams(id);
             if (!sp) continue;
-            std::vector<SplineCageData> childCages;
+            std::vector<SplineCageData> cages;
             for (EntityId child : childrenOf(id)) {
-                SplineCageData cage{};
-                if (getChildSplineCageInGenSpace(id, child, cage)) {
-                    childCages.push_back(std::move(cage));
-                    if (childCages.size() == 2) break;
-                }
+                collectSplineCagesInGenSpace(id, child, cages);
+                if (cages.size() >= 2) break;
             }
-            if (childCages.size() == 2) {
+            if (cages.size() >= 2) {
                 CanonicalMesh cm{};
-                if (cad::generateSweep(childCages[0], childCages[1], *sp, cm)) {
+                if (cad::generateSweep(cages[0], cages[1], *sp, cm)) {
                     cm.name = names_[i];
                     assignGeneratedMesh(id, std::move(cm));
                 }
@@ -1981,44 +2539,133 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes, std::
         }
     }
 
-    // Pass 2: CSG Boolean generators (can consume Mesh, Extrude, Lathe, Sweep or SplinePatch children!)
-    for (u32 i = 0; i < n; ++i) {
-        if (kinds_[i] != EntityKind::Boolean) continue;
-        if ((flags_[i] & kEntityEnabled) == 0) continue;
-        const EntityId id = entityIds_[i];
-        const BooleanParams* bp = booleanParams(id);
-        if (!bp) continue;
-
-        const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i]);
-        std::vector<EntityId> operands;
-        for (EntityId child : childrenOf(id)) {
-            const u32 cs = handles_.toDense(child);
-            if (cs < n && meshIndices_[cs] != kInvalidU32 && meshIndices_[cs] < meshes.size()) {
-                operands.push_back(child);
-                if (operands.size() == 2) break;
+    // Helper: collects a child branch (including nested Extrude/Instance/Symmetry/Group/ParamSolid!) as one CanonicalMesh in owner space
+    auto collectChildBranchMesh = [&](EntityId genId, EntityId childId, CanonicalMesh& outBranch, u32& outBaseMat) -> bool {
+        const u32 gSlot = handles_.toDense(genId);
+        const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
+        std::vector<EvaluatedOccurrence> occs;
+        collectSubtreeMeshes(childId, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0);
+        if (occs.empty()) return false;
+        std::vector<mesh_edit::ConnectSource> srcs;
+        srcs.reserve(occs.size());
+        outBaseMat = occs[0].materialId;
+        for (const auto& o : occs) {
+            if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
+                srcs.push_back({&meshes[o.meshIndex], Mat4d::mulAffine(invGenW, o.world), o.materialId});
             }
         }
-        if (operands.size() == 2) {
-            const u32 sA = handles_.toDense(operands[0]);
-            const u32 sB = handles_.toDense(operands[1]);
-            cad::BooleanInput bi{};
-            bi.meshA    = &meshes[meshIndices_[sA]];
-            bi.xformA   = Mat4d::mulAffine(invGenW, worldTransforms_[sA]);
-            bi.baseMatA = materialIds_[sA];
-            bi.meshB    = &meshes[meshIndices_[sB]];
-            bi.xformB   = Mat4d::mulAffine(invGenW, worldTransforms_[sB]);
-            bi.baseMatB = materialIds_[sB];
-            bi.op       = bp->op;
+        if (srcs.empty()) return false;
+        return mesh_edit::connectMeshes(srcs, outBranch);
+    };
 
-            CanonicalMesh cm{};
-            if (cad::computeMeshBoolean(bi, cm)) {
-                cm.name = names_[i];
-                assignGeneratedMesh(id, std::move(cm));
+    // Pass 2: CSG Boolean (supports nested occurrences!) & Volumetric Unite (SDF Dual Contouring!)
+    for (u32 i = 0; i < n; ++i) {
+        if ((flags_[i] & kEntityEnabled) == 0) continue;
+        const EntityId id = entityIds_[i];
+
+        if (kinds_[i] == EntityKind::Boolean) {
+            const BooleanParams* bp = booleanParams(id);
+            if (!bp) continue;
+            std::vector<CanonicalMesh> branchMeshes;
+            std::vector<u32> branchMats;
+            for (EntityId child : childrenOf(id)) {
+                CanonicalMesh bm{};
+                u32 bmat = kInvalidU32;
+                if (collectChildBranchMesh(id, child, bm, bmat)) {
+                    branchMeshes.push_back(std::move(bm));
+                    branchMats.push_back(bmat);
+                }
+            }
+            if (branchMeshes.size() >= 2) {
+                CanonicalMesh acc = std::move(branchMeshes[0]);
+                u32 accMat = branchMats[0];
+                bool ok = true;
+                for (size_t biIdx = 1; biIdx < branchMeshes.size(); ++biIdx) {
+                    cad::BooleanInput bi{};
+                    bi.meshA    = &acc;
+                    bi.xformA   = Mat4d::identity();
+                    bi.baseMatA = accMat;
+                    bi.meshB    = &branchMeshes[biIdx];
+                    bi.xformB   = Mat4d::identity();
+                    bi.baseMatB = branchMats[biIdx];
+                    bi.op       = bp->op;
+                    CanonicalMesh next{};
+                    if (cad::computeMeshBoolean(bi, next)) {
+                        acc = std::move(next);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && !acc.indices.empty()) {
+                    acc.name = names_[i];
+                    assignGeneratedMesh(id, std::move(acc));
+                }
+            }
+        } else if (kinds_[i] == EntityKind::Unite) {
+            const cad::UniteParams* up = uniteParams(id);
+            if (!up) continue;
+            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i]);
+            std::vector<EvaluatedOccurrence> occs;
+            for (EntityId child : childrenOf(id)) {
+                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0);
+            }
+            std::vector<cad::UniteOperand> uOps;
+            uOps.reserve(occs.size());
+            for (const auto& o : occs) {
+                if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
+                    uOps.push_back({&meshes[o.meshIndex], Mat4d::mulAffine(invGenW, o.world), o.materialId});
+                }
+            }
+            if (!uOps.empty()) {
+                CanonicalMesh cm{};
+                if (cad::computeMeshUnite(uOps, *up, cm)) {
+                    cm.name = names_[i];
+                    assignGeneratedMesh(id, std::move(cm));
+                }
+            }
+        }
+    }
+
+    // Pass 3: Live non-destructive CurvatureTag Retopology
+    if (!curvatureTags_.empty()) {
+        for (auto& [rawId, ct] : curvatureTags_) {
+            const EntityId id{rawId};
+            if (!isAlive(id)) continue;
+            const u32 slot = handles_.toDense(id);
+            if (meshIndices_[slot] == kInvalidU32 || meshIndices_[slot] >= meshes.size()) continue;
+            if (ct.retopology || ct.hasSourceBackup) {
+                if (ct.applyLiveRetopology(meshes[meshIndices_[slot]])) {
+                    localSpheres_[slot] = meshes[meshIndices_[slot]].sphere;
+                    outRebuiltMeshIndices.push_back(meshIndices_[slot]);
+                    markDirtySlot(slot);
+                    fullGpuUploadPending_ = true;
+                }
             }
         }
     }
 
     return !outRebuiltMeshIndices.empty();
+}
+
+bool SceneStore::stepSplinePhysics(f64 dtSec,
+                                   std::vector<CanonicalMesh>& meshes,
+                                   std::vector<u32>& outRebuiltMeshIndices,
+                                   const GpuSplinePatchFn& gpuPatchFn) {
+    outRebuiltMeshIndices.clear();
+    if (physicsTags_.empty()) return false;
+    bool anyMoved = false;
+    for (auto& [rawId, pt] : physicsTags_) {
+        if (!pt.enabled) continue;
+        const EntityId id{rawId};
+        if (!isAlive(id)) continue;
+        if (auto* sd = splineDataMut(id)) {
+            if (pt.step(sd->cage, dtSec)) anyMoved = true;
+        }
+    }
+    if (!anyMoved) return false;
+    ++cadGeneratorRevision_;
+    return evaluateCadGenerators(meshes, outRebuiltMeshIndices, gpuPatchFn);
 }
 
 // =============================================================================
@@ -2037,9 +2684,10 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
 
     const EntityKind k = kinds_[slot];
     const bool isRenderableSolid =
-        (k == EntityKind::Mesh ||
-         ((k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
-           k == EntityKind::Boolean || k == EntityKind::Spline) &&
+        (k == EntityKind::Mesh || k == EntityKind::StockAsset ||
+         ((k == EntityKind::ParamSolid || k == EntityKind::Plant || k == EntityKind::SplinePatch ||
+           k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
+           k == EntityKind::Boolean || k == EntityKind::Unite || k == EntityKind::Spline) &&
           (flags_[slot] & kEntityEnabled) != 0));
     if (isRenderableSolid && meshIndices_[slot] != kInvalidU32) {
         EvaluatedOccurrence occ{};
@@ -2047,7 +2695,7 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
         occ.sourceId    = root;
         occ.world       = Mat4d::mulAffine(transformPrefix, worldTransforms_[slot]);
         occ.meshIndex   = meshIndices_[slot];
-        occ.materialId  = materialIds_[slot];
+        occ.materialId  = effectiveMaterialId(root);
         occ.localSphere = localSpheres_[slot];
         occ.colorRgba8  = colorRgba8_[slot];
         occ.roughness8  = roughness8_[slot];
@@ -2055,7 +2703,7 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
         occ.matType     = matTypes_[slot];
         occ.flags       = static_cast<u8>((ownerFlagsOverride & (kEntityVisible | kEntitySelected | kEntityHovered | kEntityEnabled)) | kEntityVisible);
         out.push_back(occ);
-        if (k == EntityKind::Boolean) return; // Boolean consumes its operand children!
+        if (k == EntityKind::Boolean || k == EntityKind::Unite) return; // Consumes operand children!
     } else if ((k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) &&
                (flags_[slot] & kEntityEnabled) != 0) {
         std::vector<EvaluatedOccurrence> nested;
@@ -2093,28 +2741,54 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
         const EntityId src = findByGuid(ip->sourceGuid);
         if (!src.isValid() || src == genId || isAncestorOf(src, genId)) return;
         const u32 sSlot = handles_.toDense(src);
-        // Frame contract: Instance cancels source placement about source pivot!
         const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[sSlot], localPivots_[sSlot]);
         const Mat4d prefix    = Mat4d::mulAffine(genWorld, Mat4d::inverseAffine(srcPivotW));
+        const size_t beforeCount = outOccurrences.size();
         collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, depth + 1);
+        // Frame contract: Instance's own material overrides untagged source occurrences
+        const u32 ownMat = effectiveMaterialId(genId);
+        if (ownMat != kInvalidU32) {
+            for (size_t oi = beforeCount; oi < outOccurrences.size(); ++oi) {
+                if (outOccurrences[oi].materialId == kInvalidU32) outOccurrences[oi].materialId = ownMat;
+            }
+        }
         return;
     }
 
     if (k == EntityKind::Symmetry) {
         const auto* sp = symmetryParams(genId);
-        const u8 axis  = sp ? sp->axis : 0u;
         const f64 off  = sp ? sp->offset : 0.0;
-        const Mat4d mirrorLocal = makeMirrorMatrix(axis, off);
-        // Frame contract: Symmetry reflects authored source frames about its origin WITHOUT subtracting source pivot!
-        const Mat4d mirrorWorld = Mat4d::mulAffine(genWorld, Mat4d::mulAffine(mirrorLocal, Mat4d::inverseAffine(genWorld)));
-        const auto kids = childrenOf(genId);
-        for (EntityId c : kids) {
-            if (!sp || sp->keepOriginal) {
-                // Original child renders from primary slot unless collecting for bake/export;
-                // collectGeneratorOccurrencesFor returns ALL occurrences of this generator!
-                collectSubtreeMeshes(c, Mat4d::identity(), genId, ownerFlags, outOccurrences, depth + 1);
+        bool useX = sp ? sp->axisX : true;
+        bool useY = sp ? sp->axisY : false;
+        bool useZ = sp ? sp->axisZ : false;
+        if (!useX && !useY && !useZ && sp) {
+            if (sp->axis == 0) useX = true;
+            else if (sp->axis == 1) useY = true;
+            else useZ = true;
+        }
+        // Build all 2^k simultaneous mirror matrices (X, Y, Z combinations -> 2/4/8 occurrences!)
+        std::vector<Mat4d> symLocals{Mat4d::identity()};
+        auto expandAxis = [&](u8 ax) {
+            const Mat4d m = makeMirrorMatrix(ax, (sp && ax == sp->axis) ? off : 0.0);
+            const size_t curN = symLocals.size();
+            for (size_t i = 0; i < curN; ++i) {
+                symLocals.push_back(Mat4d::mulAffine(m, symLocals[i]));
             }
-            collectSubtreeMeshes(c, mirrorWorld, genId, ownerFlags, outOccurrences, depth + 1);
+        };
+        if (useX) expandAxis(0);
+        if (useY) expandAxis(1);
+        if (useZ) expandAxis(2);
+
+        const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
+        const auto kids = childrenOf(genId);
+        const size_t startIdx = (sp && !sp->keepOriginal && symLocals.size() > 1) ? 1u : 0u;
+        for (size_t si = startIdx; si < symLocals.size(); ++si) {
+            const Mat4d mw = (si == 0)
+                                 ? Mat4d::identity()
+                                 : Mat4d::mulAffine(genWorld, Mat4d::mulAffine(symLocals[si], invGenW));
+            for (EntityId c : kids) {
+                collectSubtreeMeshes(c, mw, genId, ownerFlags, outOccurrences, depth + 1);
+            }
         }
         return;
     }
@@ -2125,19 +2799,32 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
         const auto kids = childrenOf(genId);
         if (kids.empty()) return;
 
-        // Build per-clone local transforms
+        // Deterministic per-copy PRNG with strict seed/index prefix stability!
+        auto hashRand = [](u32 seed, u32 copyIdx, u32 ch) -> f64 {
+            u32 h = (seed * 747796405u) ^ (copyIdx * 2891336453u) ^ (ch * 277803737u);
+            h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+            h = (h >> 22u) ^ h;
+            return (static_cast<f64>(h & 0x00FFFFFFu) / static_cast<f64>(0x00800000u)) - 1.0; // [-1, +1]
+        };
+
+        const bool hasRandom =
+            (std::abs(cp->randomPos.x) > 1e-9 || std::abs(cp->randomPos.y) > 1e-9 || std::abs(cp->randomPos.z) > 1e-9 ||
+             std::abs(cp->randomAngleDeg.x) > 1e-9 || std::abs(cp->randomAngleDeg.y) > 1e-9 || std::abs(cp->randomAngleDeg.z) > 1e-9 ||
+             std::abs(cp->randomScale.x) > 1e-9 || std::abs(cp->randomScale.y) > 1e-9 || std::abs(cp->randomScale.z) > 1e-9);
+
         std::vector<Mat4d> cloneLocals;
         if (cp->mode == ClonerMode::Grid) {
-            const u32 nx = std::clamp(cp->countX, 1u, 64u);
+            const u32 nx = std::clamp(cp->countX, 1u, 256u);
             const u32 ny = std::clamp(cp->countY, 1u, 64u);
-            const u32 nz = std::clamp(cp->countZ, 1u, 64u);
-            cloneLocals.reserve(static_cast<size_t>(nx) * ny * nz);
+            const u32 nz = std::clamp(cp->countZ, 1u, 256u);
+            const u64 total = std::min<u64>(static_cast<u64>(nx) * ny * nz, 100000ull);
+            cloneLocals.reserve(static_cast<size_t>(total));
             const f64 ox = 0.5 * static_cast<f64>(nx - 1u);
             const f64 oy = 0.5 * static_cast<f64>(ny - 1u);
             const f64 oz = 0.5 * static_cast<f64>(nz - 1u);
-            for (u32 y = 0; y < ny; ++y) {
-                for (u32 z = 0; z < nz; ++z) {
-                    for (u32 x = 0; x < nx; ++x) {
+            for (u32 y = 0; y < ny && cloneLocals.size() < total; ++y) {
+                for (u32 z = 0; z < nz && cloneLocals.size() < total; ++z) {
+                    for (u32 x = 0; x < nx && cloneLocals.size() < total; ++x) {
                         cloneLocals.push_back(Mat4d::translation({
                             (static_cast<f64>(x) - ox) * cp->spacing.x,
                             (static_cast<f64>(y) - oy) * cp->spacing.y,
@@ -2147,13 +2834,59 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                 }
             }
         } else if (cp->mode == ClonerMode::Linear) {
-            const u32 n = std::clamp(cp->countX, 1u, 512u);
+            const u32 n = std::clamp(cp->countX, 1u, 4096u);
             cloneLocals.reserve(n);
             for (u32 i = 0; i < n; ++i) {
                 cloneLocals.push_back(Mat4d::translation(cp->spacing * static_cast<f64>(i)));
             }
+        } else if (cp->mode == ClonerMode::Surface && cp->targetGuid.isValid() && !surfaceClonerMeshes_.empty()) {
+            // Area-weighted surface triangle sampling with rigid outward-normal frame!
+            const EntityId targetId = findByGuid(cp->targetGuid);
+            if (targetId.isValid() && targetId != genId) {
+                const u32 tSlot = handles_.toDense(targetId);
+                const u32 tMeshIdx = meshIndices_[tSlot];
+                if (tMeshIdx < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[tMeshIdx].indices.size() >= 3) {
+                    const CanonicalMesh& tm = surfaceClonerMeshes_[tMeshIdx];
+                    const Mat4d targetToGen = Mat4d::mulAffine(Mat4d::inverseAffine(genWorld), worldTransforms_[tSlot]);
+                    const size_t tc = tm.indices.size() / 3;
+                    std::vector<f64> cdf(tc, 0.0);
+                    f64 totalArea = 0.0;
+                    for (size_t t = 0; t < tc; ++t) {
+                        const Vec3d a = targetToGen.transformPoint({tm.positions[tm.indices[t * 3 + 0]].x, tm.positions[tm.indices[t * 3 + 0]].y, tm.positions[tm.indices[t * 3 + 0]].z});
+                        const Vec3d b = targetToGen.transformPoint({tm.positions[tm.indices[t * 3 + 1]].x, tm.positions[tm.indices[t * 3 + 1]].y, tm.positions[tm.indices[t * 3 + 1]].z});
+                        const Vec3d c = targetToGen.transformPoint({tm.positions[tm.indices[t * 3 + 2]].x, tm.positions[tm.indices[t * 3 + 2]].y, tm.positions[tm.indices[t * 3 + 2]].z});
+                        totalArea += 0.5 * length(cross(b - a, c - a));
+                        cdf[t] = totalArea;
+                    }
+                    if (totalArea > 1e-12) {
+                        const u32 n = std::clamp(cp->countX, 1u, 10000u);
+                        cloneLocals.reserve(n);
+                        for (u32 i = 0; i < n; ++i) {
+                            const f64 r0 = (hashRand(cp->seed, i, 10u) + 1.0) * 0.5 * totalArea;
+                            const size_t ti = std::min<size_t>(tc - 1, static_cast<size_t>(std::lower_bound(cdf.begin(), cdf.end(), r0) - cdf.begin()));
+                            const f64 u1 = std::sqrt(std::clamp((hashRand(cp->seed, i, 11u) + 1.0) * 0.5, 0.0, 1.0));
+                            const f64 u2 = std::clamp((hashRand(cp->seed, i, 12u) + 1.0) * 0.5, 0.0, 1.0);
+                            const f64 w0 = 1.0 - u1, w1 = u1 * (1.0 - u2), w2 = u1 * u2;
+                            const Vec3d a = targetToGen.transformPoint({tm.positions[tm.indices[ti * 3 + 0]].x, tm.positions[tm.indices[ti * 3 + 0]].y, tm.positions[tm.indices[ti * 3 + 0]].z});
+                            const Vec3d b = targetToGen.transformPoint({tm.positions[tm.indices[ti * 3 + 1]].x, tm.positions[tm.indices[ti * 3 + 1]].y, tm.positions[tm.indices[ti * 3 + 1]].z});
+                            const Vec3d c = targetToGen.transformPoint({tm.positions[tm.indices[ti * 3 + 2]].x, tm.positions[tm.indices[ti * 3 + 2]].y, tm.positions[tm.indices[ti * 3 + 2]].z});
+                            const Vec3d p = a * w0 + b * w1 + c * w2;
+                            Vec3d up = normalize(cross(b - a, c - a));
+                            if (length(up) < 1e-6) up = {0.0, 1.0, 0.0};
+                            Vec3d axX = normalize(std::abs(up.x) < 0.8 ? cross({1.0, 0.0, 0.0}, up) : cross({0.0, 0.0, 1.0}, up));
+                            Vec3d axZ = cross(axX, up);
+                            Mat4d m = Mat4d::identity();
+                            m.m[0] = axX.x; m.m[1] = axX.y; m.m[2]  = axX.z;
+                            m.m[4] = up.x;  m.m[5] = up.y;  m.m[6]  = up.z;
+                            m.m[8] = axZ.x; m.m[9] = axZ.y; m.m[10] = axZ.z;
+                            m.m[12] = p.x;  m.m[13] = p.y;  m.m[14] = p.z;
+                            cloneLocals.push_back(m);
+                        }
+                    }
+                }
+            }
         } else { // Radial
-            const u32 n = std::clamp(cp->countX, 1u, 512u);
+            const u32 n = std::clamp(cp->countX, 1u, 4096u);
             cloneLocals.reserve(n);
             const f64 a0 = cp->startAngleDeg * (kPiD / 180.0);
             const f64 a1 = cp->endAngleDeg * (kPiD / 180.0);
@@ -2169,12 +2902,35 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
             }
         }
 
-        // Alternate across top-level child source families (Frame contract!)
+        // Apply deterministic Random PSR about copy pivots & alternate across top-level child source families
         for (size_t i = 0; i < cloneLocals.size(); ++i) {
+            Mat4d localM = cloneLocals[i];
+            if (hasRandom) {
+                const u32 idx = static_cast<u32>(i);
+                const Vec3d dp{
+                    hashRand(cp->seed, idx, 0u) * cp->randomPos.x,
+                    hashRand(cp->seed, idx, 1u) * cp->randomPos.y,
+                    hashRand(cp->seed, idx, 2u) * cp->randomPos.z
+                };
+                const Vec3d dr{
+                    hashRand(cp->seed, idx, 3u) * cp->randomAngleDeg.x * (kPiD / 180.0),
+                    hashRand(cp->seed, idx, 4u) * cp->randomAngleDeg.y * (kPiD / 180.0),
+                    hashRand(cp->seed, idx, 5u) * cp->randomAngleDeg.z * (kPiD / 180.0)
+                };
+                const f64 rs0 = hashRand(cp->seed, idx, 6u);
+                const Vec3d ds = cp->uniformScale
+                                     ? Vec3d{std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01),
+                                             std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01),
+                                             std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01)}
+                                     : Vec3d{std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01),
+                                             std::max(0.05, 1.0 + hashRand(cp->seed, idx, 7u) * cp->randomScale.y * 0.01),
+                                             std::max(0.05, 1.0 + hashRand(cp->seed, idx, 8u) * cp->randomScale.z * 0.01)};
+                localM = Mat4d::mulAffine(localM, Mat4d::trs(dp, dr, ds));
+            }
             const EntityId src = kids[i % kids.size()];
             const u32 sSlot = handles_.toDense(src);
             const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[sSlot], localPivots_[sSlot]);
-            const Mat4d cloneWorld = Mat4d::mulAffine(genWorld, cloneLocals[i]);
+            const Mat4d cloneWorld = Mat4d::mulAffine(genWorld, localM);
             const Mat4d prefix = Mat4d::mulAffine(cloneWorld, Mat4d::inverseAffine(srcPivotW));
             collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, depth + 1);
         }
@@ -2187,11 +2943,13 @@ void SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
     const u32 n = count();
     if (n == 0) return;
 
-    // Identify entities consumed by an active visible Symmetry, Cloner, or Boolean ancestor
+    // Identify entities consumed by an active visible Symmetry, Cloner, Boolean, or Unite ancestor
     std::vector<u8> consumed(n, 0);
     if (hasActiveGenerators()) {
         for (u32 i = 0; i < n; ++i) {
-            if (kinds_[i] != EntityKind::Symmetry && kinds_[i] != EntityKind::Cloner && kinds_[i] != EntityKind::Boolean) continue;
+            const EntityKind k = kinds_[i];
+            if (k != EntityKind::Symmetry && k != EntityKind::Cloner &&
+                k != EntityKind::Boolean && k != EntityKind::Unite) continue;
             if ((flags_[i] & (kEntityVisible | kEntityEnabled)) != (kEntityVisible | kEntityEnabled)) continue;
             for (EntityId c : childrenOf(entityIds_[i])) {
                 for (EntityId desc : subtreeOf(c)) {
@@ -2206,9 +2964,10 @@ void SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
         const EntityKind k = kinds_[i];
 
         const bool isSolidGen =
-            (k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
-             k == EntityKind::Boolean || k == EntityKind::Spline);
-        if ((k == EntityKind::Mesh || (isSolidGen && (flags_[i] & kEntityEnabled) != 0)) &&
+            (k == EntityKind::ParamSolid || k == EntityKind::Plant || k == EntityKind::SplinePatch ||
+             k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
+             k == EntityKind::Boolean || k == EntityKind::Unite || k == EntityKind::Spline);
+        if ((k == EntityKind::Mesh || k == EntityKind::StockAsset || (isSolidGen && (flags_[i] & kEntityEnabled) != 0)) &&
             meshIndices_[i] != kInvalidU32) {
             if (consumed[i] && !(includeSuppressedSelectedSources && (flags_[i] & kEntitySelected))) {
                 continue;
@@ -2218,7 +2977,7 @@ void SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
             occ.sourceId    = entityIds_[i];
             occ.world       = worldTransforms_[i];
             occ.meshIndex   = meshIndices_[i];
-            occ.materialId  = materialIds_[i];
+            occ.materialId  = effectiveMaterialId(entityIds_[i]);
             occ.localSphere = localSpheres_[i];
             occ.colorRgba8  = colorRgba8_[i];
             occ.roughness8  = roughness8_[i];

@@ -15,18 +15,22 @@
 namespace frame::render {
 
 enum class ShadingMode : u32 {
-    Solid         = 0,
-    SolidWire     = 1,
-    Meshlets      = 2,
-    MotionVectors = 3,
-    Curvature     = 4,
-    Render        = 5,
-    RenderWire    = 6,
-    Wireframe     = 7,
+    Solid          = 0,
+    SolidWire      = 1,
+    Meshlets       = 2,
+    MotionVectors  = 3,
+    Curvature      = 4,
+    Render         = 5,
+    RenderWire     = 6,
+    Wireframe      = 7,
+    SolidIsoparms  = 8,  // Surface=Solid, Lines=Isoparms (clean CAD cage/seam lines!)
+    IsoparmsOnly   = 9,  // Surface=Off,   Lines=Isoparms
+    RenderIsoparms = 10, // Surface=Render, Lines=Isoparms
+    Off            = 11, // Surface=Off,   Lines=Off (grid/axes/helpers only)
 };
 
 inline bool isRenderShadingMode(ShadingMode m) {
-    return m == ShadingMode::Render || m == ShadingMode::RenderWire;
+    return m == ShadingMode::Render || m == ShadingMode::RenderWire || m == ShadingMode::RenderIsoparms;
 }
 
 struct PickResultCpu {

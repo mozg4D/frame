@@ -1,0 +1,62 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+
+#include <string>
+#include <string_view>
+
+namespace frame::plants {
+
+// All 16 canonical FramePlants presets (exact order matches index.html FramePlants.fields.type!)
+enum class PlantPreset : u8 {
+    Bush      = 0,
+    Spruce    = 1,
+    Oak       = 2,
+    Poplar    = 3,
+    Pine      = 4,
+    Birch     = 5,
+    Palm      = 6,
+    Willow    = 7,
+    Fern      = 8,
+    Shrub     = 9,
+    Grass     = 10,
+    TallGrass = 11,
+    Daisy     = 12,
+    Poppy     = 13,
+    Lavender  = 14,
+    Iris      = 15,
+    Count     = 16,
+};
+
+struct PlantParams {
+    PlantPreset preset         = PlantPreset::Oak;
+    f64         heightMm       = 10000.0;
+    u32         trunks         = 1;
+    f64         spread         = 86.0;
+    f64         coniferShape   = 0.0;
+    f64         branching      = 76.0;
+    f64         crookedness    = 61.0;
+    f64         trunkThickness = 74.0;
+    f64         growth         = 100.0; // 0..100 (0 = empty geometry per Frame contract!)
+    f64         dayOfYear      = 172.0; // 1..365 seasonal foliage color/density
+    f64         density        = 100.0; // 0..100 (0 on ground plants = empty geometry!)
+    u32         seed           = 29;
+    f64         unitScale      = 0.001; // mm -> scene units
+};
+
+const char* plantPresetId(PlantPreset p);
+const char* plantPresetDisplayName(PlantPreset p);
+PlantPreset parsePlantPreset(std::string_view id);
+PlantParams defaultPlantParams(PlantPreset preset, f64 unitScale = 0.001);
+
+// Generates procedural woody sleeve trunk/branches (material slot 0 = bark) + curved foliage cards
+// (material slot 1 = foliage) grounded at local Y=0, with exact UVs, K.faces material slot indices,
+// and 44 deg crease normals. Zero Growth (or zero Density on ground plants) produces empty mesh.
+bool generateProceduralPlant(const PlantParams& params,
+                             CanonicalMesh& outMesh,
+                             u32 barkMaterialId = kInvalidU32,
+                             u32 foliageMaterialId = kInvalidU32);
+
+} // namespace frame::plants

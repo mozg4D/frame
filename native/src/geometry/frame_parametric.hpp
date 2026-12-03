@@ -1,0 +1,87 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "geometry/spline_patch.hpp"
+
+#include <string>
+#include <string_view>
+
+namespace frame::parametric {
+
+// =============================================================================
+// Complete Frame Parametric Shapes & DIN Hardware Catalogue (100% WASM-clean)
+// Matches index.html `definitions` & `tests/hardware-reference.json` units/origins!
+// All dimensions are in scene units (meters when mmToSceneScale=0.001, or mm at 1.0).
+// =============================================================================
+
+struct ParamSolidDesc {
+    SplineShapeType shape = SplineShapeType::Cube; // Cube, Cylinder, Tube, Sphere, Capsule, Nut, Washer, Bolt
+
+    // Cube / Cylinder / Tube / Sphere / Capsule (matching web Frame SPL1 params)
+    f64 sizeX          = 0.1;  // Cube size x (default 100 mm)
+    f64 sizeY          = 0.1;  // Cube size y
+    f64 sizeZ          = 0.1;  // Cube size z
+    f64 diameter       = 0.1;  // Cylinder / Sphere / Capsule diameter
+    f64 outerDiameter  = 0.1;  // Tube outer diameter
+    f64 innerDiameter  = 0.05; // Tube inner diameter
+    f64 height         = 0.1;  // Cylinder / Tube / Capsule cylinder height
+    f64 totalHeight    = 0.2;  // Capsule total height
+    f64 approxAngleDeg = 15.0; // Angle approximation (degrees)
+
+    // DIN Hardware (Nut / Washer / Bolt)
+    std::string hardwareType = "regular"; // e.g. "regular","flange","self-locking","high","DIN 125","DIN 912","DIN 933"
+    std::string hardwareSize = "M6";      // "M3".."M20"
+    f64         boltLength   = 0.02;      // Bolt length (default 20 mm)
+    f64         unitScale    = 0.001;     // mm -> scene units scale (0.001 = meters, 1.0 = mm)
+};
+
+struct ParamSplineDesc {
+    SplineShapeType shape = SplineShapeType::Circle; // Square, Circle, Polyhedron, Text, Helix, Gear, Pulley
+
+    f64         side1          = 0.1;   // Square side 1
+    f64         side2          = 0.1;   // Square side 2
+    f64         diameter       = 0.1;   // Circle / Polyhedron diameter
+    u32         faces          = 6;     // Polyhedron sides
+    std::string text           = "Text";// 3D vector Text string
+    f64         textHeight     = 0.1;   // Text cap height
+    f64         startDiameter  = 0.02;  // Helix start diameter
+    f64         endDiameter    = 0.02;  // Helix end diameter
+    f64         pitch          = 0.01;  // Helix pitch
+    f64         turns          = 5.0;   // Helix turns
+    u32         teeth          = 20;    // Gear / Pulley teeth
+    f64         moduleMm       = 2.0;   // Gear module (mm, scaled by unitScale)
+    f64         boreDiameter   = 0.005; // Gear / Pulley bore diameter
+    std::string pulleyProfile  = "GT2"; // "GT2", "GT3", "GT5", "H3M", "H5M"
+    f64         approxAngleDeg = 15.0;
+    f64         unitScale      = 0.001;
+};
+
+// Parses standard metric thread size string ("M3".."M20" or numeric) -> nominal diameter in mm
+f64 parseMetricDiameterMm(std::string_view sizeStr, f64 fallbackMm = 6.0);
+
+// Generates a CanonicalMesh for any parametric solid (Cube, Cylinder, Tube, Sphere, Capsule, Nut, Washer, Bolt)
+// with Frame's authored origins:
+// - Cube: minimum corner at (0, 0, 0)
+// - Cylinder / Tube: bottom centre at (0, 0, 0)
+// - Sphere / Capsule: centre at (0, 0, 0)
+// - Nut / Washer / Bolt: hardware mounting plane at Y=0!
+bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh);
+
+// Generates an exact cubic Bezier SplineCageData v4 for any parametric spline
+// (Square, Circle, Polyhedron, Text, Helix, Gear, Pulley)
+bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage);
+
+// Decodes web Frame SPL1 parameters into ParamSolidDesc or ParamSplineDesc
+ParamSolidDesc  paramSolidFromSplineBlob(const SplineAuthoringBlob& blob, f64 mmToSceneScale = 0.001);
+ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 mmToSceneScale = 0.001);
+
+// Encodes back to canonical web Frame SPL1 blob (exact parameter key parity!)
+SplineAuthoringBlob paramSolidToSplineBlob(const ParamSolidDesc& desc, f64 sceneToMmScale = 1000.0);
+SplineAuthoringBlob paramSplineToSplineBlob(const ParamSplineDesc& desc, f64 sceneToMmScale = 1000.0);
+
+bool isParamSolidType(SplineShapeType t);
+bool isParamSplineType(SplineShapeType t);
+
+} // namespace frame::parametric

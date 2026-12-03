@@ -186,6 +186,7 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
 
     bool showWire = (gRes.flags & 2u) != 0u;
     bool showGrid = (gRes.flags & 4u) != 0u;
+    bool showIso  = (gRes.flags & 8u) != 0u;
 
     // Composite Modeling Overlays from VisBuf + Depth without restarting Path Tracer accumulation!
     if (gFrame.bindless1.w != kInvalidVisId && gFrame.bindless2.x != kInvalidVisId) {
@@ -206,7 +207,7 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
             bool isSelected = (inst.flagsAndMaterial & kEntitySelected) != 0u;
             bool isHovered  = (inst.flagsAndMaterial & kEntityHovered)  != 0u;
 
-            if (showWire || isSelected || isHovered) {
+            if (showWire || showIso || isSelected || isHovered) {
                 StructuredBuffer<GpuMeshDesc> meshes       = ResourceDescriptorHeap[gFrame.bindless0.y];
                 StructuredBuffer<GpuVertex>   vertices     = ResourceDescriptorHeap[gFrame.bindless0.z];
                 StructuredBuffer<GpuMeshlet>  meshlets     = ResourceDescriptorHeap[gFrame.bindless0.w];
@@ -235,12 +236,18 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                 float2 pixelNdc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
                 PtBaryDeriv bd = ptComputeBarycentrics(c0, c1, c2, pixelNdc, gFrame.viewportSize.zw);
 
-                if (showWire) {
+                if (showWire || showIso) {
                     float3 grad    = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
                     float3 distPx  = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
+                    if (showIso && !showWire && ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u)) {
+                        if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 1e6f;
+                        if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 1e6f;
+                        if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 1e6f;
+                    }
                     float  minEdge = min(min(distPx.x, distPx.y), distPx.z);
-                    float  triScale = saturate(min(min(rcp(max(grad.x, 1e-5f)), rcp(max(grad.y, 1e-5f))), rcp(max(grad.z, 1e-5f))) * 0.14f);
-                    float  wireAlpha = (1.0f - smoothstep(0.45f, 1.35f, minEdge)) * 0.52f * triScale;
+                    float  triScale = (showIso && !showWire) ? 1.0f
+                                                             : saturate(min(min(rcp(max(grad.x, 1e-5f)), rcp(max(grad.y, 1e-5f))), rcp(max(grad.z, 1e-5f))) * 0.14f);
+                    float  wireAlpha = (1.0f - smoothstep(0.45f, 1.35f, minEdge)) * 0.56f * triScale;
                     float  luma = dot(col, float3(0.299f, 0.587f, 0.114f));
                     float3 wireColor = luma > 0.45f ? float3(0.06f, 0.07f, 0.09f) : float3(0.88f, 0.92f, 0.96f);
                     col = lerp(col, wireColor, wireAlpha);

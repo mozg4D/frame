@@ -228,15 +228,20 @@ bool Win32Window::showOpenSceneDialog(HWND owner, std::filesystem::path& outPath
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner   = owner;
     ofn.lpstrFilter =
-        L"All 3D Scenes (*.hash;*.glb;*.obj;*.stl)\0*.hash;*.glb;*.obj;*.stl\0"
+        L"All 3D & Vector Formats (*.hash;*.glb;*.gltf;*.obj;*.stl;*.ply;*.vtk;*.3mf;*.svg;*.dxf)\0*.hash;*.glb;*.gltf;*.obj;*.stl;*.ply;*.vtk;*.3mf;*.svg;*.dxf\0"
         L"Frame Scene (*.hash)\0*.hash\0"
-        L"glTF Binary (*.glb)\0*.glb\0"
+        L"glTF Binary / JSON (*.glb;*.gltf)\0*.glb;*.gltf\0"
         L"Wavefront OBJ (*.obj)\0*.obj\0"
         L"STL Mesh (*.stl)\0*.stl\0"
+        L"Stanford PLY (*.ply)\0*.ply\0"
+        L"3D Manufacturing Format (*.3mf)\0*.3mf\0"
+        L"VTK PolyData (*.vtk)\0*.vtk\0"
+        L"Vector SVG (*.svg)\0*.svg\0"
+        L"AutoCAD DXF (*.dxf)\0*.dxf\0"
         L"All Files (*.*)\0*.*\0";
     ofn.lpstrFile   = fileBuf;
     ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
-    ofn.lpstrTitle  = merge ? L"Merge 3D Scene / Mesh into Current Scene" : L"Open 3D Scene / Mesh";
+    ofn.lpstrTitle  = merge ? L"Merge 3D Scene / Vector into Current Scene" : L"Open 3D Scene / Vector";
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return false;
     outPath = std::filesystem::path(fileBuf);
@@ -253,6 +258,8 @@ bool Win32Window::showExportSceneDialog(HWND owner, std::filesystem::path& outPa
         L"glTF Binary (*.glb)\0*.glb\0"
         L"Wavefront OBJ (*.obj)\0*.obj\0"
         L"Binary STL (*.stl)\0*.stl\0"
+        L"Stanford PLY (*.ply)\0*.ply\0"
+        L"3D Manufacturing Format (*.3mf)\0*.3mf\0"
         L"Frame HASH (*.hash)\0*.hash\0"
         L"PNG Viewport Snapshot (*.png)\0*.png\0";
     ofn.lpstrDefExt = L"glb";
@@ -261,6 +268,23 @@ bool Win32Window::showExportSceneDialog(HWND owner, std::filesystem::path& outPa
     ofn.lpstrTitle  = L"Export Scene / Snapshot";
     ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return false;
+    outPath = std::filesystem::path(fileBuf);
+    return true;
+}
+
+bool Win32Window::showOpenTextureDialog(HWND owner, std::filesystem::path& outPath) {
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = owner;
+    ofn.lpstrFilter =
+        L"Images (*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0"
+        L"All Files (*.*)\0*.*\0";
+    ofn.lpstrFile   = fileBuf;
+    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
+    ofn.lpstrTitle  = L"Load Material Texture Image";
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
     outPath = std::filesystem::path(fileBuf);
     return true;
 }

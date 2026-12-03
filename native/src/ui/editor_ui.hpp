@@ -66,12 +66,18 @@ enum class EditorHostEvent : u32 {
     CreateSplinePatch,
     SetModeSolid,
     SetModeWire,
+    SetModeSolidIsoparms,
     SetModeWireframeOnly,
+    SetModeIsoparmsOnly,
     SetModeMeshlets,
     SetModeMotion,
     SetModeCurvature,
     SetModeRender,
     SetModeRenderWire,
+    SetModeRenderIsoparms,
+    SetModeOff,
+    CycleSurfaceMode,
+    CycleLinesMode,
     CycleDlssMode,
     ToggleReflex,
     ToggleCoordSpace,
@@ -87,6 +93,13 @@ enum class EditorHostEvent : u32 {
     SetEditModePolygon,
     ComponentExtrude,
     ComponentDelete,
+    MeshCloseHole,
+    MeshBridge,
+    MeshSelectLoop,
+    MeshSelectIsland,
+    ToggleSoftSelection,
+    ToggleMeshLineCut,
+    MeshAssignFaceMaterial,
     ConnectOrMakeEditable,
     ToggleHiZ,
     ToggleAutoLod,
@@ -106,6 +119,17 @@ enum class EditorHostEvent : u32 {
     CreateSymmetry,
     CreateCloner,
     CreateLight,
+    CreateTarget,
+    CreateCamera,
+    CreateUnite,
+    CreateBolt,
+    CreateNut,
+    CreateWasher,
+    CreateGear,
+    CreateTextSpline,
+    CreatePlant,
+    CreateStockCar,
+    CreateStockHuman,
     RescaleUp,
     RescaleDown,
     AutoPivot,
@@ -120,11 +144,21 @@ enum class EditorHostEvent : u32 {
     SplineSubdivideSeg,
     SplineExtrudeSeg,
     SplineDeleteSel,
+    SplineOutline,
+    SplineBevel,
+    SplineToggleBorder,
+    SplineEqualHandles,
+    SplineHardHandles,
     MeshRetopoQem,
     MeshIsotropicRemesh,
     MeshSubdivide,
     MeshTaubinSmooth,
     MeshSlicePlane,
+    MorphAddTag,
+    MorphCapturePose,
+    CameraToggleLookThrough,
+    CameraRenderPng,
+    LoadMaterialTexture,
     UvSmartUnwrap,
     UvProjectBox,
     UvProjectPlanar,
@@ -156,8 +190,13 @@ struct EditorUiState {
     bool                       enableAutoLod   = false;
     bool                       marqueeMode     = false;
     bool                       vsync           = true;
-    bool                       hasDetached     = false;
-    u32                        selectedCompCnt = 0;
+    bool                       hasDetached       = false;
+    bool                       softSelection     = false;
+    f32                        softSelRadius     = 0.5f;
+    bool                       meshLineCutActive = false;
+    bool                       lookThroughCamera = false;
+    f32                        selectedCreaseDeg = 44.0f;
+    u32                        selectedCompCnt   = 0;
     f32                        smoothedFps     = 60.0f;
     f32                        osDpiScale      = 1.0f;
     f32                        effUiScale      = 1.0f;
@@ -200,7 +239,7 @@ public:
                                   std::span<const CanonicalMesh> meshes = {},
                                   const mesh_edit::ComponentSelection* compSel = nullptr);
 
-    bool isEditingText() const { return editFieldId_ != 0; }
+    bool isEditingText() const { return editFieldId_ != 0 || editingDoc_; }
     bool isScrubbing() const { return scrubFieldId_ != 0; }
     bool wantsMouse(const YogaUiContext& yoga) const {
         return yoga.wantsMouse() || scrubFieldId_ != 0 || scrollbarDragging_ || timelineDragging_;
@@ -208,8 +247,10 @@ public:
 
     void toggleTimeline() { showTimeline_ = !showTimeline_; }
     void toggleUvViewer() { showUvViewer_ = !showUvViewer_; }
+    void toggleDoc()      { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
     bool isTimelineVisible() const { return showTimeline_; }
     bool isUvViewerVisible() const { return showUvViewer_; }
+    bool isDocVisible() const { return showDoc_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
@@ -220,18 +261,24 @@ public:
 
 private:
     enum NumericFieldId : u32 {
-        kNumNone  = 0,
-        kPosX     = 1, kPosY = 2, kPosZ = 3,
-        kRotX     = 4, kRotY = 5, kRotZ = 6,
-        kSclX     = 7, kSclY = 8, kSclZ = 9,
-        kMatHue   = 10, kMatSat = 11, kMatLit = 12,
-        kMatRough = 13, kMatMetal = 14, kMatOpac = 15,
-        kMatIor   = 16, kMatSss = 17,
-        kLightInt = 18, kLightRad = 19,
-        kClnSpace = 20,
-        kExtDepth = 21, kExtBevel = 22,
-        kLatAngle = 23,
-        kSwpTwist = 24, kSwpScale = 25,
+        kNumNone      = 0,
+        kPosX         = 1, kPosY = 2, kPosZ = 3,
+        kRotX         = 4, kRotY = 5, kRotZ = 6,
+        kSclX         = 7, kSclY = 8, kSclZ = 9,
+        kMatHue       = 10, kMatSat = 11, kMatLit = 12,
+        kMatRough     = 13, kMatMetal = 14, kMatOpac = 15,
+        kMatIor       = 16, kMatSss = 17,
+        kLightInt     = 18, kLightRad = 19,
+        kClnSpace     = 20,
+        kExtDepth     = 21, kExtBevel = 22,
+        kLatAngle     = 23,
+        kSwpTwist     = 24, kSwpScale = 25,
+        kUniteSmooth  = 26,
+        kPlantGrowth  = 27, kPlantDensity = 28,
+        kMorphWeight  = 29,
+        kCurvAngle    = 30,
+        kCamFov       = 31,
+        kParamDim1    = 32, kParamDim2 = 33,
     };
 
     struct BrowserRow {
@@ -282,6 +329,8 @@ private:
     bool                    showTimeline_       = false;
     bool                    showCurves_         = false;
     bool                    showUvViewer_       = false;
+    bool                    showDoc_            = false;
+    bool                    editingDoc_         = false;
     bool                    flatFastPath_       = false;
     u64                     cachedTreeRev_      = 0;
     bool                    treeDirty_          = true;

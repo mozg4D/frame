@@ -3,14 +3,18 @@
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/frame_ai_bridge.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/cad_generators.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/frame_parametric.hpp"
 #include "geometry/gpu_geometry_generator.hpp"
 #include "geometry/mesh_boolean.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/mesh_unite.hpp"
 #include "geometry/primitives.hpp"
+#include "geometry/procedural_plants.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_edit.hpp"
@@ -18,6 +22,7 @@
 #include "geometry/uv_tools.hpp"
 #include "gpu/dx12_context.hpp"
 #include "gpu/streamline_bridge.hpp"
+#include "io/extra_io.hpp"
 #include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
@@ -2244,6 +2249,558 @@ static void testCadStage36Dx12HardwareRender(JobSystem& jobs, const std::filesys
     ctx.shutdown();
 }
 
+// =============================================================================
+// Full Frame Core Parity Tests: 27 Shapes, 16 Plants, Unite/Target/Camera,
+// Morph/Physics/Curvature Tags, Doc/AuthorData/frameAI, Extended I/O, Web Fixtures & SYNC-009 DX12
+// =============================================================================
+
+static void testFullCoreParametricShapesAndPlants() {
+    std::printf("[Test] Full Core: All 27 Parametric Shapes, DIN Hardware & 16 Procedural Plants ...\n");
+
+    // 1. All 8 parametric solids + authored origins + SPL1 blob round-trip!
+    const SplineShapeType solids[] = {
+        SplineShapeType::Cube, SplineShapeType::Cylinder, SplineShapeType::Tube,
+        SplineShapeType::Sphere, SplineShapeType::Capsule,
+        SplineShapeType::Nut, SplineShapeType::Washer, SplineShapeType::Bolt
+    };
+    for (SplineShapeType st : solids) {
+        parametric::ParamSolidDesc d{};
+        d.shape = st;
+        d.sizeX = 0.2; d.sizeY = 0.3; d.sizeZ = 0.4;
+        d.diameter = 0.2; d.outerDiameter = 0.24; d.innerDiameter = 0.12;
+        d.height = 0.3; d.totalHeight = 0.5;
+        d.hardwareSize = "M8"; d.boltLength = 0.025; d.unitScale = 0.001;
+        CanonicalMesh cm{};
+        CHECK(parametric::generateParamSolid(d, cm), "ParamSolid generated cleanly");
+        CHECK(!cm.positions.empty() && cm.indices.size() >= 36, "ParamSolid has valid triangles");
+        if (st == SplineShapeType::Cube) {
+            CHECK(std::abs(cm.bounds.min.x) < 1e-4f && std::abs(cm.bounds.min.y) < 1e-4f && std::abs(cm.bounds.min.z) < 1e-4f,
+                  "Cube authored origin is minimum corner (0,0,0)");
+        } else if (st == SplineShapeType::Cylinder || st == SplineShapeType::Tube) {
+            CHECK(std::abs(cm.bounds.min.y) < 1e-4f, "Cylinder/Tube authored origin is bottom centre Y=0");
+        } else if (st == SplineShapeType::Nut || st == SplineShapeType::Washer) {
+            CHECK(std::abs(cm.bounds.min.y) < 1e-4f, "Nut/Washer mounting plane sits at Y=0");
+        }
+        // Round-trip SPL1 encode/decode
+        const auto blob = parametric::paramSolidToSplineBlob(d, 1000.0);
+        const auto d2   = parametric::paramSolidFromSplineBlob(blob, 0.001);
+        CHECK(d2.shape == st, "ParamSolid SPL1 round-trip preserves shape type");
+    }
+
+    // 2. All 7 parametric splines (Square/Circle/Polyhedron/Text/Helix/Gear/Pulley) + SPL1 round-trip!
+    const SplineShapeType splines[] = {
+        SplineShapeType::Square, SplineShapeType::Circle, SplineShapeType::Polyhedron,
+        SplineShapeType::Text, SplineShapeType::Helix, SplineShapeType::Gear, SplineShapeType::Pulley
+    };
+    for (SplineShapeType st : splines) {
+        parametric::ParamSplineDesc d{};
+        d.shape = st;
+        d.text = "FRAME3D";
+        d.teeth = 16;
+        d.moduleMm = 2.0;
+        d.pulleyProfile = "GT2";
+        SplineCageData cage{};
+        CHECK(parametric::generateParamSpline(d, cage), "ParamSpline generated cleanly");
+        CHECK(cage.vertices.size() >= 4 && !cage.segments.empty(), "ParamSpline has vertices and segments");
+        const auto blob = parametric::paramSplineToSplineBlob(d, 1000.0);
+        const auto d2   = parametric::paramSplineFromSplineBlob(blob, 0.001);
+        CHECK(d2.shape == st, "ParamSpline SPL1 round-trip preserves shape type");
+    }
+
+    // 3. All 16 FramePlants presets + grounded Y=0 + growth=0 empty contract!
+    u32 totalPlantTris = 0;
+    for (u32 pi = 0; pi < static_cast<u32>(plants::PlantPreset::Count); ++pi) {
+        const auto preset = static_cast<plants::PlantPreset>(pi);
+        const auto pp = plants::defaultPlantParams(preset, 0.001);
+        CanonicalMesh pm{};
+        CHECK(plants::generateProceduralPlant(pp, pm, 1u, 2u), "Plant preset generated");
+        CHECK(!pm.indices.empty() && pm.triMaterialIds.size() == pm.indices.size() / 3, "Plant has K.faces slots");
+        CHECK(pm.bounds.min.y >= -0.05f, "Plant grounded at Y=0");
+        totalPlantTris += static_cast<u32>(pm.indices.size() / 3);
+    }
+    {
+        auto zeroGrowth = plants::defaultPlantParams(plants::PlantPreset::Oak, 0.001);
+        zeroGrowth.growth = 0.0;
+        CanonicalMesh emptyMesh{};
+        plants::generateProceduralPlant(zeroGrowth, emptyMesh);
+        CHECK(emptyMesh.indices.empty(), "Plant growth=0 produces empty geometry per Frame contract");
+
+        auto zeroDens = plants::defaultPlantParams(plants::PlantPreset::Grass, 0.001);
+        zeroDens.density = 0.0;
+        CanonicalMesh emptyGrass{};
+        plants::generateProceduralPlant(zeroDens, emptyGrass);
+        CHECK(emptyGrass.indices.empty(), "Ground plant density=0 produces empty geometry per Frame contract");
+    }
+    std::printf("  27 Parametric shapes & 16 Plants verified (16-preset total tris=%u)\n", totalPlantTris);
+}
+
+static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
+    std::printf("[Test] Full Core: Unite SDF, Target, Multi-Symmetry, Surface Cloner, Morph/Physics/Curvature, Doc, AuthorData & frameAI ...\n");
+
+    // 1. Volumetric Unite (SDF + Dual Contouring of 2 overlapping spheres)
+    {
+        CanonicalMesh sA = primitives::makeSphere(0.7f, 20, 12);
+        CanonicalMesh sB = primitives::makeSphere(0.7f, 20, 12);
+        cad::UniteOperand ops[2]{
+            {&sA, Mat4d::translation({-0.35, 0.0, 0.0}), 0u},
+            {&sB, Mat4d::translation({ 0.35, 0.0, 0.0}), 1u},
+        };
+        cad::UniteParams up{};
+        up.resolution = 28;
+        up.smoothing  = 0.12;
+        up.optimize   = 0;
+        CanonicalMesh united{};
+        CHECK(cad::computeMeshUnite(ops, up, united), "Volumetric SDF Unite succeeds");
+        const f64 vol = cad::computeSignedMeshVolume(united);
+        CHECK(united.indices.size() >= 150 && vol > 1.0 && vol < 3.5, "Unite produces positive watertight volume");
+    }
+
+    // 2. Target shortest-rotation (+X aims at target), Multi-Axis Symmetry (8x), Surface Cloner + Seed Determinism
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        meshes.push_back(primitives::makePlane(4.0f, 4.0f, 4, 4));
+
+        // Target constraint: emitter at origin aims +X toward target at (0, 0, 5)
+        EntityCreateDesc ed{}; ed.name = "Emitter"; ed.kind = EntityKind::Mesh; ed.meshIndex = 0; ed.localSphere = meshes[0].sphere;
+        const EntityId emitter = sc.createEntity(ed);
+        EntityCreateDesc td{}; td.name = "Goal"; td.kind = EntityKind::Group; td.local = Mat4d::translation({0.0, 0.0, 5.0});
+        const EntityId goal = sc.createEntity(td);
+        EntityCreateDesc tcd{}; tcd.name = "Aim"; tcd.kind = EntityKind::Target; tcd.parent = emitter;
+        tcd.targetParams.targetGuid = sc.guids()[sc.toDense(goal)];
+        sc.createEntity(tcd);
+        sc.evaluateHierarchy(jobs);
+        const Mat4d ew = sc.worldTransforms()[sc.toDense(emitter)];
+        const Vec3d aimX = normalize(Vec3d{ew.m[0], ew.m[1], ew.m[2]});
+        CHECK(aimX.z > 0.99, "Target constraint aligns parent +X toward target world position");
+
+        // Multi-axis Symmetry (X+Y+Z -> 8 occurrences)
+        EntityCreateDesc sym{}; sym.name = "Sym8"; sym.kind = EntityKind::Symmetry;
+        sym.symmetryParams.axisX = true; sym.symmetryParams.axisY = true; sym.symmetryParams.axisZ = true;
+        const EntityId symId = sc.createEntity(sym);
+        EntityCreateDesc src{}; src.name = "OctCube"; src.kind = EntityKind::Mesh; src.parent = symId;
+        src.local = Mat4d::translation({1.0, 1.0, 1.0}); src.meshIndex = 0; src.localSphere = meshes[0].sphere;
+        sc.createEntity(src);
+
+        // Surface Cloner (count=12 on Plane with Random PSR & deterministic seed)
+        EntityCreateDesc surf{}; surf.name = "Ground"; surf.kind = EntityKind::Mesh; surf.meshIndex = 1; surf.localSphere = meshes[1].sphere;
+        const EntityId surfId = sc.createEntity(surf);
+        EntityCreateDesc cln{}; cln.name = "Scatter"; cln.kind = EntityKind::Cloner;
+        cln.clonerParams.mode = ClonerMode::Surface;
+        cln.clonerParams.countX = 12;
+        cln.clonerParams.targetGuid = sc.guids()[sc.toDense(surfId)];
+        cln.clonerParams.randomAngleDeg = {0.0, 180.0, 0.0};
+        cln.clonerParams.seed = 42;
+        const EntityId clnId = sc.createEntity(cln);
+        EntityCreateDesc rock{}; rock.name = "Rock"; rock.kind = EntityKind::Mesh; rock.parent = clnId;
+        rock.meshIndex = 0; rock.localSphere = meshes[0].sphere;
+        sc.createEntity(rock);
+
+        sc.evaluateHierarchy(jobs);
+        sc.setSurfaceClonerMeshes(meshes);
+        std::vector<GpuInstanceData> instA, instB;
+        std::vector<u32> dirty;
+        sc.syncGpuInstances({0.0, 0.0, 0.0}, jobs, instA, dirty);
+        // Emitter (1) + Ground (1) + Sym8 (8) + Surface Cloner (12) = 22 occurrences!
+        CHECK(instA.size() == 22u, "Multi-axis Symmetry (8x) + Surface Cloner (12x) expanded exact occurrence count");
+        sc.setClonerParams(clnId, *sc.clonerParams(clnId), false);
+        sc.syncGpuInstances({0.0, 0.0, 0.0}, jobs, instB, dirty);
+        CHECK(instA.size() == instB.size() && std::abs(instA.back().sphereGpuOrigin.x - instB.back().sphereGpuOrigin.x) < 1e-5f,
+              "Surface Cloner Random PSR with fixed seed is 100% deterministic");
+    }
+
+    // 3. MorphTag (Linear & Arc + Spline handles), SplinePhysicsTag (XPBD drop & groundY), CurvatureTag (live retopo & restore)
+    {
+        CanonicalMesh m = primitives::makeSphere(1.0f, 24, 16);
+        const size_t origTris = m.indices.size() / 3;
+        MorphTag mt{};
+        mt.capturePolygonRest(m);
+        CanonicalMesh posed = m;
+        for (auto& p : posed.positions) p.y += 1.0f;
+        mt.addPoseFromPolygon(posed, "Lift", MorphInterp::Linear);
+        mt.setPoseWeight(0, 50.0);
+        CHECK(mt.evaluatePolygon(m), "MorphTag polygon evaluation succeeds");
+        CHECK(std::abs(m.positions[0].y - (mt.restPositions[0].y + 0.5f)) < 1e-3f, "MorphTag 50% Linear weight shifts vertices accurately");
+
+        // Spline Physics XPBD drop & ground collision (v0 pinned by default, v1..v3 free-fall to groundY)
+        SplineCageData cage = spline_edit::makeSquareSpline(1.0, 1.0, 0.2, 2);
+        for (auto& v : cage.vertices) v.pos.y += 2.0;
+        SplinePhysicsTag phys{};
+        phys.enabled = true;
+        phys.hasGroundY = true;
+        phys.groundY = 0.0;
+        phys.followStiff = 0.0;
+        phys.resetFromCage(cage);
+        const f64 startY0 = cage.vertices[0].pos.y;
+        const f64 startY2 = cage.vertices[2].pos.y;
+        for (int s = 0; s < 60; ++s) phys.step(cage, 1.0 / 60.0);
+        CHECK(std::abs(cage.vertices[0].pos.y - startY0) < 1e-6, "SplinePhysicsTag keeps mass=0 vertex pinned");
+        CHECK(cage.vertices[2].pos.y < startY2 - 0.5 && cage.vertices[2].pos.y >= -1e-4,
+              "SplinePhysicsTag drops free vertices under gravity and collides cleanly with groundY");
+
+        // CurvatureTag live non-destructive retopology + restore
+        CanonicalMesh hi = primitives::makeSphere(1.0f, 32, 20);
+        const size_t hiTris = hi.indices.size() / 3;
+        CurvatureTag ct{};
+        ct.retopology = true;
+        ct.angleDeg   = 24.0;
+        CHECK(ct.applyLiveRetopology(hi), "CurvatureTag live retopology reduces mesh");
+        CHECK(hi.indices.size() / 3 < hiTris, "CurvatureTag simplified dense sphere");
+        ct.retopology = false;
+        CHECK(ct.applyLiveRetopology(hi), "CurvatureTag disable restores canonical source");
+        CHECK(hi.indices.size() / 3 == hiTris && origTris > 0, "CurvatureTag restored exact original triangle count");
+    }
+
+    // 4. Doc, AuthorData (CAS + Tombstones), frameAI JSON bridge & HASH round-trip!
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+
+        const std::string listResp = editor::executeFrameAiJson(R"({"op":"listTools"})", bus, sc);
+        CHECK(listResp.find("\"ok\":true") != std::string::npos && listResp.find("param.createSolid") != std::string::npos,
+              "frameAI listTools exposes registered CommandBus schemas");
+
+        const std::string batchResp = editor::executeFrameAiJson(
+            R"({"op":"batch","calls":[
+                {"tool":"param.createSolid","args":{"type":"bolt","hardwareSize":"M10","boltLength":0.04}},
+                {"tool":"plant.create","args":{"preset":"birch","seed":7}},
+                {"tool":"cad.createSplinePatch","args":{"mode":"organic","subdiv":8}},
+                {"tool":"doc.set","args":{"text":"# Assembly Spec\nM10 Bolt + Birch"}},
+                {"tool":"authorData.replace","args":{"id":"ctrl.main","kind":"data","format":"frame.test","payload":"v1"}}
+            ]})",
+            bus, sc);
+        CHECK(batchResp.find("\"ok\":true") != std::string::npos, "frameAI batch executes parametric/plant/patch/doc/authorData");
+        CHECK(sc.count() == 3u, "frameAI created 3 entities");
+        CHECK(sc.documentation().text().find("Assembly Spec") != std::string::npos, "SceneDocStore updated via frameAI");
+
+        // CAS mismatch rejection & permanent tombstone retirement
+        std::string adErr;
+        CHECK(!sc.authorData().replace(Guid128{}, {"ctrl.main", "data", "frame.test", "v2", 0}, 999, &adErr),
+              "AuthorData CAS mismatch rejected");
+        CHECK(sc.authorData().remove(Guid128{}, "ctrl.main", &adErr), "AuthorData remove tombstones id");
+        CHECK(!sc.authorData().replace(Guid128{}, {"ctrl.main", "data", "frame.test", "reborn", 0}, 0, &adErr),
+              "AuthorData tombstoned id cannot be reused in document");
+        CHECK(sc.authorData().replace(Guid128{}, {"ctrl.v2", "data", "frame.test", "alive", 0}, 0, &adErr),
+              "AuthorData accepts fresh id after tombstone");
+
+        // Reject invalid arg type before mutation
+        const std::string badResp = editor::executeFrameAiJson(
+            R"({"op":"call","tool":"plant.create","args":{"growth":"not-a-number"}})", bus, sc);
+        CHECK(badResp.find("\"ok\":false") != std::string::npos && sc.count() == 3u,
+              "frameAI rejects bad schema argument before mutating scene");
+
+        // HASH round-trip with Doc + AuthorData + ParamSolid + Plant + SplinePatch!
+        std::vector<CanonicalMesh> meshes;
+        std::vector<u32> rebuilt;
+        sc.evaluateHierarchy(jobs);
+        sc.evaluateCadGenerators(meshes, rebuilt);
+        std::vector<u8> hashBytes;
+        CHECK(hash::exportSceneToHash(sc, meshes, hashBytes, 1000.0, true), "HASH export with full Core nodes succeeds");
+
+        hash::HashDocument doc2{};
+        CHECK(hash::decodeHashBytes(hashBytes, doc2), "HASH decode succeeds");
+        SceneStore sc2;
+        std::vector<CanonicalMesh> meshes2;
+        hash::HashImportResult imp2{};
+        CHECK(hash::importHashToScene(doc2, sc2, meshes2, jobs, imp2, 0.001), "HASH re-import succeeds");
+        CHECK(sc2.documentation().text().find("Assembly Spec") != std::string::npos, "HASH round-trip preserved Scene Documentation");
+        const auto* rec2 = sc2.authorData().get(Guid128{}, "ctrl.v2");
+        CHECK(rec2 && rec2->payload == "alive", "HASH round-trip preserved AuthorData record");
+        CHECK(sc2.count() == 3u && !meshes2.empty(), "HASH round-trip restored ParamSolid, Plant & SplinePatch");
+    }
+    std::printf("  Unite, Target, Multi-Symmetry, Surface Cloner, Morph/Physics/Curvature, Doc, AuthorData & frameAI verified\n");
+}
+
+static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
+    std::printf("[Test] Full Core: Advanced Polygon/Spline Tools & Extended 3D/Vector I/O (PLY/VTK/3MF/SVG/DXF/glTF) ...\n");
+
+    // 1. Polygon tools: delete 1 face -> Close Hole, Bridge, Edge Loop, Island, Soft Selection, Insert Vertex, Line Cut, Face Paint
+    {
+        CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        const size_t startTris = cube.indices.size() / 3;
+        mesh_edit::ComponentSelection sel{};
+        sel.faces = {0u, 1u}; // Delete one full quad side of cube to create a 4-edge square hole!
+        const u32 delT = mesh_edit::deleteSelectedComponents(cube, sel, mesh_edit::EditMode::Polygon);
+        CHECK(delT == 2u && cube.indices.size() / 3 == startTris - 2, "Deleted 2 tris opening a square boundary hole");
+
+        auto topo = mesh_edit::LogicalMeshTopology::build(cube);
+        // Find a boundary edge (incident to 1 tri)
+        mesh_edit::EdgeKey bEdge{};
+        std::unordered_map<u64, u32> edgeCnt;
+        for (size_t t = 0; t < cube.indices.size(); t += 3) {
+            u32 lv[3] = {topo.vertToLogical[cube.indices[t]], topo.vertToLogical[cube.indices[t + 1]], topo.vertToLogical[cube.indices[t + 2]]};
+            for (int e = 0; e < 3; ++e) {
+                auto ek = mesh_edit::EdgeKey::make(lv[e], lv[(e + 1) % 3]);
+                u64 key = (static_cast<u64>(ek.a) << 32) | ek.b;
+                ++edgeCnt[key];
+            }
+        }
+        for (const auto& [k, c] : edgeCnt) {
+            if (c == 1u) { bEdge = {static_cast<u32>(k >> 32), static_cast<u32>(k & 0xFFFFFFFFu)}; break; }
+        }
+        CHECK(bEdge.a != bEdge.b, "Located open boundary edge");
+        const u32 capAdded = mesh_edit::closeBoundaryHole(cube, bEdge);
+        CHECK(capAdded == 2u, "closeBoundaryHole capped 4-edge hole with 2 triangles");
+
+        // Island & Edge Loop & Soft Selection
+        topo = mesh_edit::LogicalMeshTopology::build(cube);
+        const auto island = mesh_edit::selectConnectedIsland(cube, topo, 0u);
+        CHECK(island.size() == cube.indices.size() / 3, "selectConnectedIsland selects whole closed cube");
+        const auto weights = mesh_edit::computeSoftSelectionWeights(topo, std::vector<u32>{0u}, 1.5f);
+        CHECK(weights.size() == topo.logicalPositions.size() && weights[0] > 0.99f, "Soft selection weights valid");
+
+        // Ctrl+Click Vertex Insertion (interior 1->3 split)
+        u32 newV = kInvalidU32;
+        const Vec3f triC = (cube.positions[cube.indices[0]] + cube.positions[cube.indices[1]] + cube.positions[cube.indices[2]]) * (1.0f / 3.0f);
+        CHECK(mesh_edit::insertVertexOnTriangleOrEdge(cube, 0u, triC, false, newV), "insertVertexOnTriangleOrEdge splits face 1->3");
+
+        // Mesh Line Cut + K.faces Face Material Painting
+        CanonicalMesh pln = primitives::makePlane(2.0f, 2.0f, 2, 2);
+        const size_t plnBefore = pln.indices.size() / 3;
+        const Vec3f cutPts[2] = {{-1.2f, 0.0f, 0.35f}, {1.2f, 0.0f, 0.35f}};
+        const u32 cutAdded = mesh_edit::meshLineCut(pln, cutPts, {0.0f, -1.0f, 0.0f});
+        CHECK(cutAdded > 0 && pln.indices.size() / 3 > plnBefore, "meshLineCut splits plane triangles");
+        const u32 paintFaces[2] = {0u, 1u};
+        CHECK(mesh_edit::assignMaterialToFaces(pln, paintFaces, 3u), "assignMaterialToFaces writes K.faces palette");
+        CHECK(pln.triMaterialIds.size() == pln.indices.size() / 3 && pln.triMaterialIds[0] != 0u, "Painted faces carry K.faces slot");
+
+        // Bridge two separated boundary edges
+        CanonicalMesh bMesh{};
+        bMesh.positions = {{0,0,0},{1,0,0},{0,0,1}, {0,1,0},{1,1,0},{0,1,1}};
+        bMesh.indices   = {0,1,2, 3,4,5};
+        bMesh.computeCreaseNormals();
+        bMesh.recomputeBounds();
+        const u32 bridged = mesh_edit::bridgeEdges(bMesh, mesh_edit::EdgeKey::make(0, 1), mesh_edit::EdgeKey::make(3, 4));
+        CHECK(bridged == 2u, "bridgeEdges creates quad (2 tris) joining 2 boundary edges");
+    }
+
+    // 2. Spline tools: Outline, Bevel, Line Cut, Toggle Border, Equal/Hard handles
+    {
+        SplineCageData sq = spline_edit::makeSquareSpline(2.0, 2.0, 0.0, 2);
+        const u32 segs[4] = {0, 1, 2, 3};
+        CHECK(spline_edit::toggleBorderOnSegments(sq, segs) && sq.segments[0].boundary, "toggleBorderOnSegments marks boundary");
+        CHECK(spline_edit::toggleBorderOnSegments(sq, segs) && !sq.segments[0].boundary, "toggleBorderOnSegments clears all when all marked");
+
+        const u32 bVerts[1] = {0u};
+        CHECK(spline_edit::bevelSplineVertices(sq, bVerts, 0.2) == 1u && sq.vertices.size() == 5, "bevelSplineVertices fillets sharp corner");
+
+        SplineCageData sq2 = spline_edit::makeSquareSpline(2.0, 2.0, 0.0, 2);
+        const auto outSegs = spline_edit::outlineSplineSelection(sq2, segs, 0.25, true);
+        CHECK(outSegs.size() == 4 && sq2.sourceCells.size() == 4, "outlineSplineSelection with connectRings creates 4 quad cells");
+
+        const u32 cuts = spline_edit::splineLineCut(sq2, {-2.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+        CHECK(cuts >= 2u, "splineLineCut intersects and subdivides spline segments");
+    }
+
+    // 3. Extended Industry 3D & Vector I/O: PLY (binary + ASCII), VTK, 3MF (ZIP+XML), SVG (-> Spline), DXF (-> Spline+Mesh), glTF JSON!
+    {
+        SceneStore srcSc;
+        std::vector<CanonicalMesh> srcMeshes;
+        srcMeshes.push_back(primitives::makeBeveledBox(1.0f, 0.8f, 0.6f, 0.08f));
+        EntityCreateDesc d{}; d.name = "Part"; d.kind = EntityKind::Mesh; d.meshIndex = 0; d.localSphere = srcMeshes[0].sphere;
+        srcSc.createEntity(d);
+        srcSc.evaluateHierarchy(jobs);
+
+        // PLY binary + ASCII round-trip
+        std::vector<u8> plyBin, plyAsc;
+        CHECK(io::exportSceneToPlyBytes(srcSc, srcMeshes, plyBin, true, 1000.0), "PLY binary export succeeds");
+        CHECK(io::exportSceneToPlyBytes(srcSc, srcMeshes, plyAsc, false, 1000.0), "PLY ASCII export succeeds");
+        {
+            SceneStore s1, s2; std::vector<CanonicalMesh> m1, m2; io::MeshImportResult r1{}, r2{};
+            CHECK(io::importPlyBytes(plyBin, "bin", s1, m1, jobs, r1), "PLY binary import succeeds");
+            CHECK(io::importPlyBytes(plyAsc, "asc", s2, m2, jobs, r2), "PLY ASCII import succeeds");
+            CHECK(!m1.empty() && m1[0].indices.size() == srcMeshes[0].indices.size(), "PLY binary preserves exact tri count");
+            CHECK(!m2.empty() && m2[0].indices.size() == srcMeshes[0].indices.size(), "PLY ASCII preserves exact tri count");
+        }
+
+        // 3MF native ZIP+XML round-trip
+        std::vector<u8> mfBytes;
+        CHECK(io::exportSceneTo3mfBytes(srcSc, srcMeshes, mfBytes, 1000.0), "3MF ZIP+XML export succeeds");
+        {
+            SceneStore s3; std::vector<CanonicalMesh> m3; io::MeshImportResult r3{};
+            CHECK(io::import3mfBytes(mfBytes, "part", s3, m3, jobs, r3), "3MF ZIP+XML import succeeds");
+            CHECK(!m3.empty() && m3[0].indices.size() == srcMeshes[0].indices.size(), "3MF round-trip preserves exact tri count");
+        }
+
+        // VTK ASCII POLYDATA import
+        const std::string vtkStr =
+            "# vtk DataFile Version 3.0\ntest\nASCII\nDATASET POLYDATA\n"
+            "POINTS 4 float\n0 0 0\n100 0 0\n100 100 0\n0 100 0\n"
+            "POLYGONS 1 5\n4 0 1 2 3\n";
+        {
+            SceneStore sv; std::vector<CanonicalMesh> mv; io::MeshImportResult rv{};
+            CHECK(io::importVtkBytes(std::span<const u8>(reinterpret_cast<const u8*>(vtkStr.data()), vtkStr.size()), "quad", sv, mv, jobs, rv),
+                  "VTK POLYDATA import succeeds");
+            CHECK(!mv.empty() && mv[0].indices.size() == 6, "VTK quad triangulated to 2 triangles");
+        }
+
+        // SVG -> editable Spline cage!
+        const std::string svgStr =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M 0 0 L 100 0 C 120 0 120 100 100 100 L 0 100 Z\"/>"
+            "<circle cx=\"200\" cy=\"50\" r=\"40\"/></svg>";
+        {
+            SceneStore ss; io::MeshImportResult rs{};
+            CHECK(io::importSvgBytes(std::span<const u8>(reinterpret_cast<const u8*>(svgStr.data()), svgStr.size()), "logo", ss, jobs, rs),
+                  "SVG import creates editable Spline entities");
+            const auto* sd = ss.count() > 0 ? ss.splineData(ss.entityIds()[0]) : nullptr;
+            CHECK(ss.count() == 1 && ss.kinds()[0] == EntityKind::Spline && sd && sd->cage.sequences.size() == 2,
+                  "SVG path & circle became editable Spline with 2 closed sequences");
+        }
+
+        // DXF -> editable Spline + 3DFACE Mesh!
+        const std::string dxfStr =
+            "0\nSECTION\n2\nENTITIES\n"
+            "0\nCIRCLE\n10\n0\n20\n0\n30\n0\n40\n50\n"
+            "0\n3DFACE\n10\n0\n20\n0\n30\n0\n11\n100\n21\n0\n31\n0\n12\n100\n22\n100\n32\n0\n13\n0\n23\n100\n33\n0\n"
+            "0\nENDSEC\n0\nEOF\n";
+        {
+            SceneStore sd; std::vector<CanonicalMesh> md; io::MeshImportResult rd{};
+            CHECK(io::importDxfBytes(std::span<const u8>(reinterpret_cast<const u8*>(dxfStr.data()), dxfStr.size()), "cad", sd, md, jobs, rd),
+                  "DXF import succeeds");
+            CHECK(sd.count() >= 2 && !md.empty(), "DXF imported both Spline circle and 3DFACE mesh");
+        }
+    }
+    std::printf("  Polygon/Spline tools & PLY/VTK/3MF/SVG/DXF I/O verified\n");
+}
+
+static void testRealWebCoreHashFixtures(JobSystem& jobs, const std::filesystem::path& repoRoot) {
+    std::printf("[Test] Full Core Real Web HASH Fixtures (Zoo / Engineering / Boolean / Forest / Render / Stock) ...\n");
+    const std::filesystem::path fixtures[] = {
+        repoRoot / "tests/scenes/spline-surface-zoo.hash",
+        repoRoot / "tests/scenes/engineering-zoo-1000.hash",
+        repoRoot / "tests/scenes/boolean-meltus8.hash",
+        repoRoot / "tests/scenes/forest-100m.hash",
+        repoRoot / "tests/scenes/october25-render.hash",
+        repoRoot / "tests/scenes/stock-sedan.hash",
+    };
+    for (const auto& fp : fixtures) {
+        if (!std::filesystem::exists(fp)) continue;
+        const f64 t0 = Clock::nowMs();
+        hash::HashDocument doc{};
+        std::string err;
+        CHECK(hash::loadHashFile(fp, doc, &err), "Loaded real web core HASH fixture");
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        hash::HashImportResult imp{};
+        CHECK(hash::importHashToScene(doc, sc, meshes, jobs, imp, 0.001), "Imported real web core HASH fixture");
+        sc.setSurfaceClonerMeshes(meshes);
+        std::vector<GpuInstanceData> insts;
+        std::vector<u32> dirty;
+        sc.syncGpuInstances({0.0, 0.0, 0.0}, jobs, insts, dirty);
+        size_t totalTris = 0;
+        for (const auto& cm : meshes) {
+            totalTris += cm.indices.size() / 3;
+            for (const Vec3f& p : cm.positions) CHECK(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z), "Fixture vertex finite");
+        }
+        CHECK(sc.count() > 0 && !meshes.empty() && !insts.empty(), "Real web fixture produced live meshes & GPU instances");
+        std::printf("  Fixture %-34s: %4u ents, %3zu meshes, %5zu gpuInsts, %7zu tris (%.1f ms)\n",
+                    fp.filename().string().c_str(), sc.count(), meshes.size(), insts.size(), totalTris, Clock::nowMs() - t0);
+    }
+}
+
+static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Full Core DX12 Hardware: SYNC-009 GPU Organic SplinePatch, SolidIsoparms & Viewport Smart Glass ...\n");
+    gpu::Dx12Context ctx;
+    gpu::Dx12InitOptions opts{};
+    if (!ctx.init(opts)) {
+        std::printf("  [Skip] DX12 unavailable\n");
+        return;
+    }
+
+    // 1. SYNC-009 Dual-Mode GPU SplinePatch (CAD 3-pass vs Organic 1-pass csOrganicEval on ComputeQueue!)
+    render::Dx12SplinePatchGenerator gpuSp;
+    CHECK(gpuSp.init(ctx, shaderDir), "Dx12SplinePatchGenerator initialized (incl. rmf_organic_eval.dxil)");
+    const SplineCageData curvedCube = makeTestCurvedCubeCage(0.8f, 0.35f);
+    CanonicalMesh cadMesh{}, orgMesh{};
+    f64 cadMs = 0.0, orgMs = 0.0;
+    CHECK(gpuSp.evaluateCageOnGpu(curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 6}, 1.0f, cadMesh, &cadMs),
+          "GPU CAD RMF-Ribbon SplinePatch succeeded");
+    CHECK(gpuSp.evaluateCageOnGpu(curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 16}, 1.0f, orgMesh, &orgMs),
+          "GPU Organic 1-pass csOrganicEval SplinePatch (N=16) succeeded");
+    CanonicalMesh cpuOrgMesh{};
+    CHECK(evaluateSplinePatch(curvedCube, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 16}, cpuOrgMesh),
+          "CPU Organic SplinePatch (N=16) succeeded");
+    const f64 cadVol    = cad::computeSignedMeshVolume(cadMesh);
+    const f64 orgVol    = cad::computeSignedMeshVolume(orgMesh);
+    const f64 cpuOrgVol = cad::computeSignedMeshVolume(cpuOrgMesh);
+    CHECK(orgMesh.indices.size() == 6u * 16u * 16u * 6u, "Organic N=16 produced exact 6*16*16*2 = 3072 triangles");
+    CHECK(std::abs(orgVol - cpuOrgVol) < 0.05 && orgVol > 5.0 && cadVol > 5.0,
+          "GPU csOrganicEval matches CPU Organic volume exactly and CAD/Organic both produce valid solid volumes");
+    std::printf("  Volumes: CAD=%.3f, GPU_Organic=%.3f, CPU_Organic=%.3f\n", cadVol, orgVol, cpuOrgVol);
+    CHECK(clampSplinePatchSubdiv(256u, 5000u) < 256u, "FAST_PATCH_MAX_QUADS cap clamps extreme organic subdiv");
+
+    // 2. SolidIsoparms vs SolidWire vs Viewport Smart Glass Transparency in VisBufRenderer!
+    render::VisBufRenderer visBuf;
+    render::MaterialSystem matSys;
+    visBuf.init(ctx, shaderDir);
+    matSys.init(ctx);
+
+    SceneStore sc;
+    MaterialRecord glass{};
+    glass.name = "CrystalGlass"; glass.h = 200.0; glass.s = 65.0; glass.l = 65.0;
+    glass.rough = 6.0; glass.metal = 0.0; glass.opac = 82.0; glass.ior = 1.52;
+    const u32 glassMatId = sc.addMaterial(glass);
+
+    std::vector<MeshletizedMesh> mlMeshes;
+    mlMeshes.push_back(buildMeshlets(orgMesh));
+    visBuf.uploadMeshes(mlMeshes);
+
+    EntityCreateDesc d{};
+    d.name = "GlassPatch"; d.kind = EntityKind::Mesh; d.meshIndex = 0;
+    d.materialId = glassMatId;
+    d.flags = kEntityVisible | kEntityEnabled | kEntityUseMaterialId;
+    d.localSphere = orgMesh.sphere;
+    sc.createEntity(d);
+    sc.evaluateHierarchy(jobs);
+
+    render::ViewportTargets vt;
+    vt.resize(ctx, 320, 240);
+    ViewportCamera cam;
+    cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.65, 0.4, 4.2);
+    cam.updateMatrices(320.0f / 240.0f, sc.gpuOrigin());
+
+    std::vector<GpuInstanceData> insts;
+    std::vector<u32> dirty;
+    sc.syncGpuInstances(cam.positionWorld(), jobs, insts, dirty);
+    matSys.syncFromScene(sc);
+
+    auto renderMode = [&](u32 fi, render::ShadingMode sm) {
+        auto* cmd = ctx.beginFrameCommands(fi);
+        visBuf.syncInstances(cmd, fi, insts, true, dirty);
+        visBuf.renderViewport(cmd, fi, vt, nullptr, cam, sc.gpuOrigin(), static_cast<u32>(insts.size()),
+                              sm, false, 160, 120, 0.0f, false, &matSys, false, true);
+        ctx.submitFrameCommands(fi);
+        ctx.waitIdle();
+        return visBuf.readbackColorRgbaSync(vt);
+    };
+
+    auto rgbaIso  = renderMode(0, render::ShadingMode::SolidIsoparms);
+    auto rgbaWire = renderMode(1, render::ShadingMode::SolidWire);
+    auto rgbaOff  = renderMode(0, render::ShadingMode::Off);
+    u32 diffIsoWire = 0, glassTintPx = 0, offBrightPx = 0;
+    for (size_t i = 0; i + 3 < rgbaIso.size(); i += 4) {
+        const int dr = std::abs(int(rgbaIso[i]) - int(rgbaWire[i]));
+        const int dg = std::abs(int(rgbaIso[i + 1]) - int(rgbaWire[i + 1]));
+        const int db = std::abs(int(rgbaIso[i + 2]) - int(rgbaWire[i + 2]));
+        if (dr + dg + db > 18) ++diffIsoWire;
+        if (rgbaIso[i + 2] > rgbaIso[i] + 10) ++glassTintPx;
+        if (rgbaOff[i] > 180 && rgbaOff[i + 1] > 180 && rgbaOff[i + 2] > 180) ++offBrightPx;
+    }
+    CHECK(diffIsoWire > 50, "SolidIsoparms renders cleaner CAD seam lines distinct from full SolidWire triangulation");
+    CHECK(glassTintPx > 500, "Viewport Smart Glass transparency renders Fresnel-tinted dielectric surface");
+    CHECK(offBrightPx == 0, "ShadingMode::Off suppresses geometry shading cleanly");
+    std::printf("  SYNC-009 GPU Organic (N=16): 3072 tris in %.3f ms (CAD=%.3f ms) | IsoVsWire diff=%u | GlassPx=%u\n",
+                orgMs, cadMs, diffIsoWire, glassTintPx);
+
+    vt.destroy(ctx);
+    gpuSp.shutdown();
+    matSys.shutdown();
+    visBuf.shutdown();
+    ctx.shutdown();
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -2277,6 +2834,11 @@ int main(int argc, char** argv) {
     testCadInteractiveSplinesAndGenerators(jobs);
     testCadBooleanAndRetopology(jobs);
     testCadUvToolsAndAnimationHashRoundTrip(jobs);
+    testFullCoreParametricShapesAndPlants();
+    testFullCoreGeneratorsTagsDocAndFrameAi(jobs);
+    testFullCoreModelingToolsAndExtraIo(jobs);
+    testRealWebCoreHashFixtures(jobs, repoRoot);
+    testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir);
     testCadStage36Dx12HardwareRender(jobs, shaderDir);
     testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);
     testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot);

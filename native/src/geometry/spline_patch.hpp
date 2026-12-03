@@ -124,10 +124,20 @@ struct PatchUvTable {
     std::unordered_map<std::string, std::vector<Vec2f>>  byKey;
 };
 
+enum class SplinePatchMode : u8 {
+    Cad     = 0, // Adaptive per-edge RMF-Ribbon + normal-twist + progressive CAD transitions
+    Organic = 1, // Single-pass Ferguson/Farin/Charrot-Gregory analytic-normal smooth subdivision
+};
+
+constexpr u32 kFastPatchMaxSubdiv = 256u;
+constexpr u64 kFastPatchMaxQuads  = 2000000ull; // Matches index.html FAST_PATCH_MAX_QUADS
+
 struct SplinePatchOptions {
-    u32                 subdiv  = 6;     // Fixed uniform subdivision (1..32, matches `fsubdivision`)
+    SplinePatchMode     mode        = SplinePatchMode::Cad;
+    u32                 subdiv      = 6;      // 1..256 (used directly in Organic mode, or upper cap in CAD)
+    f32                 lodScale    = 1.0f;   // 1.0 full, 0.5 mid, 0.25 coarse (Auto LOD)
     bool                fastSurface = true;
-    bool                autoLod     = false;
+    bool                autoLod     = true;
     const PatchUvTable* patchUV     = nullptr;
 };
 
@@ -135,7 +145,10 @@ struct SplinePatchOptions {
 bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError = nullptr);
 bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes, std::string* outError = nullptr);
 
-// Matches index.html fastPatchLodChain(fullN): [N, round(N/2), round(N/4), 1] deduplicated.
+// Clamps requested subdivision (1..256) so total quads stay within kFastPatchMaxQuads (2,000,000).
+u32 clampSplinePatchSubdiv(u32 requestedSubdiv, size_t cellCount);
+
+// Matches index.html fastPatchLodChain(fullN): [N, round(N/2), round(N/4), 1] deduplicated (up to 256).
 std::vector<u32> splinePatchLodChain(u32 fullSubdiv);
 
 // Returns cage.sourceCells when authored, or extracts manifold cells from closed sequences/cycles.

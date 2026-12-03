@@ -497,14 +497,43 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float3 lit = evalStudioLighting(mat, posGpu, worldN, V, ao, emissive);
     float3 col = agxToneMap(lit);
 
-    // Pure Wireframe mode (Surface=Off, Lines=Wire: part-tinted wireframe over background & world grid!)
-    if (mode == 7u) {
+    // Viewport Smart Glass / Alpha Transparency (preserves unattenuated Fresnel specular over grid/background!)
+    if (mat.transmission > 0.01f && mode != 2u && mode != 3u && mode != 4u && mode != 7u && mode != 9u && mode != 11u) {
+        float3 bgThru = blendWorldGrid(bg, pixelCenter, 0.0f);
+        float NoV = saturate(dot(worldN, V));
+        float f0 = pow((mat.ior - 1.0f) / (mat.ior + 1.0f), 2.0f);
+        float fresnel = f0 + (1.0f - f0) * pow(1.0f - NoV, 5.0f);
+        float glassAlpha = saturate((1.0f - mat.transmission) + fresnel * 0.85f);
+        col = lerp(bgThru * lerp(float3(1, 1, 1), pow(saturate(mat.base), float3(0.45f, 0.45f, 0.45f)), 0.35f), col, glassAlpha);
+    }
+
+    // Surface=Off, Lines=Off (grid, axes & helpers only!)
+    if (mode == 11u) {
+        colorOut[px]  = float4(blendWorldGrid(bg, pixelCenter, 0.0f), 1.0f);
+        motionOut[px] = motionUv;
+        return;
+    }
+
+    // Helper: compute edge distance for full Wire or clean CAD Isoparms (cage/seam edges via v.edgeFlags!)
+    bool isIsoMode = (mode == 8u || mode == 9u);
+    float3 grad = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
+    float3 distPx = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
+    float3 isoDist = distPx;
+    if (isIsoMode) {
+        bool hasClassified = ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u);
+        if (hasClassified) {
+            if ((v1.edgeFlags & v2.edgeFlags) == 0u) isoDist.x = 1e6f;
+            if ((v2.edgeFlags & v0.edgeFlags) == 0u) isoDist.y = 1e6f;
+            if ((v0.edgeFlags & v1.edgeFlags) == 0u) isoDist.z = 1e6f;
+        }
+    }
+
+    // Pure Wireframe or Pure Isoparms mode (Surface=Off, Lines=Wire|Isoparms)
+    if (mode == 7u || mode == 9u) {
         float3 bgWithGrid = blendWorldGrid(bg, pixelCenter, 0.0f);
-        float3 grad = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
-        float3 distPx = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
-        float minEdge = min(min(distPx.x, distPx.y), distPx.z);
+        float3 dUse = isIsoMode ? isoDist : distPx;
+        float minEdge = min(min(dUse.x, dUse.y), dUse.z);
         float wireCov = 1.0f - smoothstep(0.45f, 1.45f, minEdge);
-        // Frame contract: part tint slightly brighter than major grid, using material or stable object hue
         float3 baseSrgb = pow(saturate(mat.base), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
         float chroma = max(baseSrgb.r, max(baseSrgb.g, baseSrgb.b)) - min(baseSrgb.r, min(baseSrgb.g, baseSrgb.b));
         float3 partTint = (chroma > 0.08f) ? lerp(float3(0.48f, 0.52f, 0.58f), baseSrgb, 0.65f)
@@ -517,13 +546,13 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    // Solid + Wire mode (analytic physical-pixel barycentric derivatives — zero extra geometry pass!)
-    if (mode == 1u) {
-        float3 grad = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
-        float3 distPx = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
-        float minEdge = min(min(distPx.x, distPx.y), distPx.z);
-        float triScale = saturate(min(min(rcp(max(grad.x, 1e-5f)), rcp(max(grad.y, 1e-5f))), rcp(max(grad.z, 1e-5f))) * 0.14f);
-        float wireAlpha = (1.0f - smoothstep(0.45f, 1.35f, minEdge)) * 0.55f * triScale;
+    // Solid + Wire or Solid + Isoparms mode (analytic physical-pixel barycentric derivatives — zero extra geometry pass!)
+    if (mode == 1u || mode == 8u) {
+        float3 dUse = isIsoMode ? isoDist : distPx;
+        float minEdge = min(min(dUse.x, dUse.y), dUse.z);
+        float triScale = isIsoMode ? 1.0f
+                                   : saturate(min(min(rcp(max(grad.x, 1e-5f)), rcp(max(grad.y, 1e-5f))), rcp(max(grad.z, 1e-5f))) * 0.14f);
+        float wireAlpha = (1.0f - smoothstep(0.45f, 1.35f, minEdge)) * (isIsoMode ? 0.68f : 0.55f) * triScale;
         float luma = dot(col, float3(0.299f, 0.587f, 0.114f));
         float3 wireColor = luma > 0.45f ? float3(0.06f, 0.07f, 0.09f) : float3(0.86f, 0.90f, 0.95f);
         col = lerp(col, wireColor, wireAlpha);

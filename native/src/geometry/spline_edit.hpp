@@ -170,4 +170,32 @@ u32 autoWeldSplineVertex(SplineCageData& cage,
 // Deletes selected vertices/segments and cleans sequences & sourceCells. Returns number of removed elements.
 u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel);
 
+// =============================================================================
+// Advanced Frame Core Spline Tools (Outline, Bevel, Line Cut, Toggle Border, Handle Equal/Hard)
+// =============================================================================
+
+// Planar/spatial curve offset of `segIndices` by `offsetDist`; if `connectRings` is true, creates quad `sourceCells`.
+std::vector<u32> outlineSplineSelection(SplineCageData& cage,
+                                        std::span<const u32> segIndices,
+                                        f64 offsetDist,
+                                        bool connectRings = false);
+
+// Rounds degree-2 spline corners in `vertIndices` by arc-length `radius` inserting smooth cubic Bezier fillets.
+u32 bevelSplineVertices(SplineCageData& cage,
+                        std::span<const u32> vertIndices,
+                        f64 radius);
+
+// Projected Spline Line Cut: splits intersected cubic segments via exact de Casteljau & joins cut points inside cells.
+u32 splineLineCut(SplineCageData& cage,
+                  Vec3d cutA,
+                  Vec3d cutB,
+                  Vec3d viewDir);
+
+// Frame Toggle Border contract: sets `boundary = true` on all `segIndices` if any is unmarked, otherwise clears all.
+bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices);
+
+// Equalizes opposite handle directions & lengths (Equal) or zeroes handles (Hard) at `vertIdx`.
+bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx);
+bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx);
+
 } // namespace frame::spline_edit

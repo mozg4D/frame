@@ -1,0 +1,409 @@
+#include "scene/morph_physics.hpp"
+
+#include "geometry/retopology.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_set>
+
+namespace frame {
+
+namespace {
+
+// 3x3 Polar Decomposition rotation extraction for local-star Bezier handle rotation (exact Frame Morph/Physics contract!)
+void extractPolarRotation3x3(const f64 A[9], f64 R[9]) {
+    // Higham Newton-Schulz iteration: R_{k+1} = 0.5 * (R_k + (R_k^{-1})^T)
+    for (int i = 0; i < 9; ++i) R[i] = A[i];
+    // Ensure non-degenerate start
+    auto det3 = [](const f64 M[9]) {
+        return M[0] * (M[4] * M[8] - M[5] * M[7]) -
+               M[1] * (M[3] * M[8] - M[5] * M[6]) +
+               M[2] * (M[3] * M[7] - M[4] * M[6]);
+    };
+    if (std::abs(det3(R)) < 1e-10) {
+        R[0] = 1; R[1] = 0; R[2] = 0;
+        R[3] = 0; R[4] = 1; R[5] = 0;
+        R[6] = 0; R[7] = 0; R[8] = 1;
+        return;
+    }
+    for (int it = 0; it < 6; ++it) {
+        const f64 d = det3(R);
+        if (std::abs(d) < 1e-12) break;
+        const f64 invD = 1.0 / d;
+        // Inverse transpose (cofactor matrix / det)
+        f64 invT[9] = {
+            (R[4] * R[8] - R[5] * R[7]) * invD, -(R[3] * R[8] - R[5] * R[6]) * invD,  (R[3] * R[7] - R[4] * R[6]) * invD,
+           -(R[1] * R[8] - R[2] * R[7]) * invD,  (R[0] * R[8] - R[2] * R[6]) * invD, -(R[0] * R[7] - R[1] * R[6]) * invD,
+            (R[1] * R[5] - R[2] * R[4]) * invD, -(R[0] * R[5] - R[2] * R[3]) * invD,  (R[0] * R[4] - R[1] * R[3]) * invD,
+        };
+        for (int i = 0; i < 9; ++i) R[i] = 0.5 * (R[i] + invT[i]);
+    }
+}
+
+Vec3d mul3x3(const f64 R[9], Vec3d v) {
+    return {
+        R[0] * v.x + R[1] * v.y + R[2] * v.z,
+        R[3] * v.x + R[4] * v.y + R[5] * v.z,
+        R[6] * v.x + R[7] * v.y + R[8] * v.z
+    };
+}
+
+// Rotates a spline cage's Bezier handles using each vertex's 3x3 polar local-star frame + edge-length ratio
+void updateSplineHandlesPolar(const SplineCageData& restCage,
+                              const std::vector<Vec3d>& restPositions,
+                              const std::vector<std::pair<Vec3d, Vec3d>>& restHandles,
+                              SplineCageData& cage) {
+    const size_t nv = std::min(cage.vertices.size(), restPositions.size());
+    const size_t ns = std::min(cage.segments.size(), restHandles.size());
+    if (nv == 0 || ns == 0) return;
+
+    std::vector<std::vector<u32>> adj(nv);
+    for (size_t s = 0; s < ns; ++s) {
+        const u32 a = cage.segments[s].a, b = cage.segments[s].b;
+        if (a < nv && b < nv) {
+            adj[a].push_back(b);
+            adj[b].push_back(a);
+        }
+    }
+
+    std::vector<std::array<f64, 9>> vRot(nv);
+    for (size_t i = 0; i < nv; ++i) {
+        f64 A[9] = {1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4};
+        for (u32 nb : adj[i]) {
+            const Vec3d r = restPositions[nb] - restPositions[i];
+            const Vec3d c = cage.vertices[nb].pos - cage.vertices[i].pos;
+            A[0] += c.x * r.x; A[1] += c.x * r.y; A[2] += c.x * r.z;
+            A[3] += c.y * r.x; A[4] += c.y * r.y; A[5] += c.y * r.z;
+            A[6] += c.z * r.x; A[7] += c.z * r.y; A[8] += c.z * r.z;
+        }
+        extractPolarRotation3x3(A, vRot[i].data());
+    }
+
+    for (size_t s = 0; s < ns; ++s) {
+        auto& seg = cage.segments[s];
+        if (seg.a >= nv || seg.b >= nv) continue;
+        const f64 restLen = std::max(length(restPositions[seg.b] - restPositions[seg.a]), 1e-9);
+        const f64 curLen  = length(cage.vertices[seg.b].pos - cage.vertices[seg.a].pos);
+        const f64 scale   = std::clamp(curLen / restLen, 0.05, 10.0);
+        seg.ha = mul3x3(vRot[seg.a].data(), restHandles[s].first) * scale;
+        seg.hb = mul3x3(vRot[seg.b].data(), restHandles[s].second) * scale;
+    }
+    (void)restCage;
+}
+
+} // namespace
+
+// =============================================================================
+// MorphTag
+// =============================================================================
+
+void MorphTag::capturePolygonRest(const CanonicalMesh& mesh) {
+    isSplineDomain = false;
+    restPositions  = mesh.positions;
+    ++evalRevision;
+}
+
+void MorphTag::captureSplineRest(const SplineCageData& cage) {
+    isSplineDomain = true;
+    restCage       = cage;
+    ++evalRevision;
+}
+
+u32 MorphTag::addPoseFromPolygon(const CanonicalMesh& posedMesh, const std::string& name, MorphInterp interp) {
+    if (restPositions.empty()) capturePolygonRest(posedMesh);
+    MorphPose pose{};
+    pose.id     = "pose_" + std::to_string(poses.size() + 1);
+    pose.name   = name.empty() ? ("Pose " + std::to_string(poses.size() + 1)) : name;
+    pose.interp = interp;
+    const size_t n = std::min(restPositions.size(), posedMesh.positions.size());
+    for (size_t i = 0; i < n; ++i) {
+        const Vec3f d = posedMesh.positions[i] - restPositions[i];
+        if (dot(d, d) > 1e-12f) pose.deltas.push_back({static_cast<u32>(i), d});
+    }
+    poses.push_back(std::move(pose));
+    ++evalRevision;
+    return static_cast<u32>(poses.size() - 1);
+}
+
+u32 MorphTag::addPoseFromSpline(const SplineCageData& posedCage, const std::string& name, MorphInterp interp) {
+    if (restCage.vertices.empty()) captureSplineRest(posedCage);
+    MorphPose pose{};
+    pose.id     = "pose_" + std::to_string(poses.size() + 1);
+    pose.name   = name.empty() ? ("Pose " + std::to_string(poses.size() + 1)) : name;
+    pose.interp = interp;
+    const size_t n = std::min(restCage.vertices.size(), posedCage.vertices.size());
+    for (size_t i = 0; i < n; ++i) {
+        const Vec3d d = posedCage.vertices[i].pos - restCage.vertices[i].pos;
+        if (dot(d, d) > 1e-12) {
+            pose.deltas.push_back({static_cast<u32>(i), {static_cast<f32>(d.x), static_cast<f32>(d.y), static_cast<f32>(d.z)}});
+        }
+    }
+    poses.push_back(std::move(pose));
+    ++evalRevision;
+    return static_cast<u32>(poses.size() - 1);
+}
+
+bool MorphTag::setPoseWeight(u32 poseIdx, f64 weightPct) {
+    if (poseIdx >= poses.size() || !std::isfinite(weightPct)) return false;
+    poses[poseIdx].weight = std::clamp(weightPct, -200.0, 200.0);
+    ++evalRevision;
+    return true;
+}
+
+bool MorphTag::setPoseWeightByName(const std::string& name, f64 weightPct) {
+    for (u32 i = 0; i < poses.size(); ++i) {
+        if (poses[i].name == name) return setPoseWeight(i, weightPct);
+    }
+    return false;
+}
+
+bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
+    if (!enabled || isSplineDomain || restPositions.empty()) return false;
+    if (mesh.positions.size() != restPositions.size()) return false;
+
+    mesh.positions = restPositions;
+    for (const auto& pose : poses) {
+        const f32 w = static_cast<f32>(pose.weight * 0.01);
+        if (std::abs(w) < 1e-6f || pose.deltas.empty()) continue;
+
+        if (pose.interp == MorphInterp::Arc) {
+            // Rotational Arc trajectory around pose's stationary anchor centroid
+            Vec3f restCen{0, 0, 0};
+            for (const auto& [vi, _] : pose.deltas) {
+                if (vi < restPositions.size()) restCen = restCen + restPositions[vi];
+            }
+            restCen = restCen * (1.0f / static_cast<f32>(pose.deltas.size()));
+            for (const auto& [vi, d] : pose.deltas) {
+                if (vi >= mesh.positions.size()) continue;
+                const Vec3f r0 = restPositions[vi] - restCen;
+                const Vec3f r1 = (restPositions[vi] + d) - restCen;
+                const f32 l0 = length(r0), l1 = length(r1);
+                if (l0 > 1e-5f && l1 > 1e-5f) {
+                    const Vec3f u0 = r0 * (1.0f / l0), u1 = r1 * (1.0f / l1);
+                    const f32 cosA = std::clamp(dot(u0, u1), -1.0f, 1.0f);
+                    const f32 ang  = std::acos(cosA);
+                    if (ang > 1e-3f && ang < kPiF - 1e-3f) {
+                        const f32 sinA = std::sin(ang);
+                        const Vec3f slerpDir = (u0 * std::sin((1.0f - w) * ang) + u1 * std::sin(w * ang)) * (1.0f / sinA);
+                        const f32 interpL = l0 + (l1 - l0) * w;
+                        mesh.positions[vi] = mesh.positions[vi] + ((restCen + slerpDir * interpL) - restPositions[vi]);
+                        continue;
+                    }
+                }
+                mesh.positions[vi] = mesh.positions[vi] + d * w;
+            }
+        } else {
+            for (const auto& [vi, d] : pose.deltas) {
+                if (vi < mesh.positions.size()) {
+                    mesh.positions[vi] = mesh.positions[vi] + d * w;
+                }
+            }
+        }
+    }
+
+    // Recompute smooth/crease normals in-place preserving authored UVs & topology!
+    std::vector<Vec2f> cornerUvs;
+    if (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size()) {
+        cornerUvs.resize(mesh.indices.size());
+        for (size_t i = 0; i < mesh.indices.size(); ++i) {
+            cornerUvs[i] = mesh.uvs[mesh.indices[i]];
+        }
+    }
+    mesh.computeCreaseNormals(cornerUvs);
+    mesh.recomputeBounds();
+    return true;
+}
+
+bool MorphTag::evaluateSpline(SplineCageData& cage) const {
+    if (!enabled || !isSplineDomain || restCage.vertices.empty()) return false;
+    cage = restCage;
+    std::vector<Vec3d> restPos(restCage.vertices.size());
+    std::vector<std::pair<Vec3d, Vec3d>> restH(restCage.segments.size());
+    for (size_t i = 0; i < restCage.vertices.size(); ++i) restPos[i] = restCage.vertices[i].pos;
+    for (size_t i = 0; i < restCage.segments.size(); ++i) restH[i] = {restCage.segments[i].ha, restCage.segments[i].hb};
+
+    for (const auto& pose : poses) {
+        const f64 w = pose.weight * 0.01;
+        if (std::abs(w) < 1e-6) continue;
+        for (const auto& [vi, d] : pose.deltas) {
+            if (vi < cage.vertices.size()) {
+                cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
+            }
+        }
+    }
+    updateSplineHandlesPolar(restCage, restPos, restH, cage);
+    return true;
+}
+
+// =============================================================================
+// SplinePhysicsTag (XPBD / Verlet Stretch + 2-Ring Bend + Colliders + 3x3 Polar Handles)
+// =============================================================================
+
+void SplinePhysicsTag::resetFromCage(const SplineCageData& cage) {
+    const size_t nv = cage.vertices.size();
+    restPos.resize(nv);
+    prevPos.resize(nv);
+    for (size_t i = 0; i < nv; ++i) {
+        restPos[i] = cage.vertices[i].pos;
+        prevPos[i] = cage.vertices[i].pos;
+    }
+    if (vertexMasses.size() != nv) {
+        vertexMasses.assign(nv, 1.0);
+        if (nv > 0) vertexMasses[0] = 0.0; // Default pin first control so spline hangs cleanly
+    }
+    restHandles.resize(cage.segments.size());
+    for (size_t i = 0; i < cage.segments.size(); ++i) {
+        restHandles[i] = {cage.segments[i].ha, cage.segments[i].hb};
+    }
+
+    stretchConstraints.clear();
+    bendConstraints.clear();
+    std::vector<std::vector<u32>> adj(nv);
+    for (const auto& seg : cage.segments) {
+        if (seg.a >= nv || seg.b >= nv || seg.a == seg.b) continue;
+        const f64 l = length(restPos[seg.b] - restPos[seg.a]);
+        if (l > 1e-9) {
+            stretchConstraints.push_back({seg.a, seg.b, l, stretchStiff});
+            adj[seg.a].push_back(seg.b);
+            adj[seg.b].push_back(seg.a);
+        }
+    }
+    // 2-ring bend constraints between neighbors of every vertex
+    std::unordered_set<u64> seenBend;
+    for (size_t v = 0; v < nv; ++v) {
+        const auto& nbs = adj[v];
+        for (size_t i = 0; i < nbs.size(); ++i) {
+            for (size_t j = i + 1; j < nbs.size(); ++j) {
+                const u32 a = std::min(nbs[i], nbs[j]);
+                const u32 b = std::max(nbs[i], nbs[j]);
+                const u64 key = (static_cast<u64>(a) << 32) | b;
+                if (seenBend.insert(key).second) {
+                    const f64 l = length(restPos[b] - restPos[a]);
+                    if (l > 1e-9) bendConstraints.push_back({a, b, l, bendStiff});
+                }
+            }
+        }
+    }
+    initialized = true;
+}
+
+bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec) {
+    if (!enabled || cage.vertices.empty()) return false;
+    const f64 dt = std::clamp(dtSec, 1.0 / 240.0, 1.0 / 20.0);
+    if (!initialized || restPos.size() != cage.vertices.size()) {
+        resetFromCage(cage);
+    }
+
+    const size_t nv = cage.vertices.size();
+    std::vector<Vec3d> cur(nv);
+    std::vector<f64> invM(nv, 0.0);
+
+    for (size_t i = 0; i < nv; ++i) {
+        const f64 m = (i < vertexMasses.size()) ? vertexMasses[i] : 1.0;
+        if (m <= 1e-9) {
+            cur[i]     = cage.vertices[i].pos;
+            prevPos[i] = cur[i];
+            invM[i]    = 0.0;
+        } else {
+            invM[i] = 1.0 / m;
+            const Vec3d vel = (cage.vertices[i].pos - prevPos[i]) * std::clamp(damping, 0.8, 1.0);
+            prevPos[i] = cage.vertices[i].pos;
+            cur[i] = cage.vertices[i].pos + vel + gravity * (dt * dt);
+            // Soft follow-tether toward rest pose
+            if (followStiff > 1e-6) {
+                cur[i] = cur[i] + (restPos[i] - cur[i]) * std::clamp(followStiff * dt * 10.0, 0.0, 0.5);
+            }
+        }
+    }
+
+    auto solveDist = [&](const std::vector<DistConstraint>& list) {
+        for (const auto& c : list) {
+            const f64 wa = invM[c.a], wb = invM[c.b];
+            const f64 wSum = wa + wb;
+            if (wSum <= 1e-12) continue;
+            const Vec3d d = cur[c.b] - cur[c.a];
+            const f64 len = length(d);
+            if (len <= 1e-12) continue;
+            const f64 err = (len - c.restLen) * std::clamp(c.stiff, 0.0, 1.0);
+            const Vec3d corr = d * (err / (len * wSum));
+            if (wa > 0.0) cur[c.a] = cur[c.a] + corr * wa;
+            if (wb > 0.0) cur[c.b] = cur[c.b] - corr * wb;
+        }
+    };
+
+    const u32 iters = std::clamp(iterations, 1u, 24u);
+    for (u32 it = 0; it < iters; ++it) {
+        solveDist(stretchConstraints);
+        solveDist(bendConstraints);
+
+        // GroundY and Sphere/Capsule colliders
+        for (size_t i = 0; i < nv; ++i) {
+            if (invM[i] <= 0.0) continue;
+            if (hasGroundY && cur[i].y < groundY) {
+                cur[i].y = groundY;
+            }
+            for (const auto& col : colliders) {
+                if (col.kind == PhysicsCollider::Kind::Sphere) {
+                    const Vec3d d = cur[i] - col.a;
+                    const f64 l = length(d);
+                    if (l < col.radius) {
+                        const Vec3d n = (l > 1e-9) ? (d * (1.0 / l)) : Vec3d{0.0, 1.0, 0.0};
+                        cur[i] = col.a + n * col.radius;
+                    }
+                } else {
+                    // Capsule collider segment a..b
+                    const Vec3d ab = col.b - col.a;
+                    const f64 ab2 = dot(ab, ab);
+                    const f64 t = ab2 > 1e-12 ? std::clamp(dot(cur[i] - col.a, ab) / ab2, 0.0, 1.0) : 0.0;
+                    const Vec3d closest = col.a + ab * t;
+                    const Vec3d d = cur[i] - closest;
+                    const f64 l = length(d);
+                    if (l < col.radius) {
+                        const Vec3d n = (l > 1e-9) ? (d * (1.0 / l)) : Vec3d{0.0, 1.0, 0.0};
+                        cur[i] = closest + n * col.radius;
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < nv; ++i) cage.vertices[i].pos = cur[i];
+    updateSplineHandlesPolar(cage, restPos, restHandles, cage);
+    return true;
+}
+
+// =============================================================================
+// CurvatureTag (Live Non-Destructive Retopology)
+// =============================================================================
+
+bool CurvatureTag::applyLiveRetopology(CanonicalMesh& targetMesh) {
+    if (!retopology) {
+        restoreSource(targetMesh);
+        return true;
+    }
+    if (!hasSourceBackup) {
+        sourceBackup    = targetMesh;
+        hasSourceBackup = true;
+    }
+    const f32 angRatio = static_cast<f32>(std::clamp(1.0 - (angleDeg - 1.0) / 70.0, 0.12, 0.95));
+    cad::RetopoParams rp{};
+    rp.targetRatio       = angRatio;
+    rp.curvatureWeight   = 2.5f;
+    rp.preserveHardEdges = true;
+    rp.preserveBoundary  = true;
+    rp.smoothIterations  = smooth > 1e-5 ? 2u : 0u;
+    CanonicalMesh out{};
+    if (cad::retopologizeQem(sourceBackup, rp, out) && !out.indices.empty()) {
+        targetMesh = std::move(out);
+        return true;
+    }
+    return false;
+}
+
+void CurvatureTag::restoreSource(CanonicalMesh& targetMesh) {
+    if (hasSourceBackup) {
+        targetMesh = sourceBackup;
+    }
+}
+
+} // namespace frame

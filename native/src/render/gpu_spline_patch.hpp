@@ -29,6 +29,14 @@ public:
     // Optional diagnostic / meshletization readback from VRAM outVerticesBuf_ into CanonicalMesh.
     bool readbackToCanonicalMesh(const RmfRibbonPlan& plan, CanonicalMesh& outMesh);
 
+    // Full GPU-accelerated evaluation convenience: builds RmfRibbonPlan (CAD or Organic), dispatches on ComputeQueue,
+    // and reads back into a ready-to-meshletize CanonicalMesh.
+    bool evaluateCageOnGpu(const SplineCageData& cage,
+                           const SplinePatchOptions& options,
+                           f32 posScale,
+                           CanonicalMesh& outMesh,
+                           f64* outGpuMs = nullptr);
+
     const gpu::GpuBuffer& outputVertexBuffer() const { return outVerticesBuf_; }
 
 private:
@@ -47,6 +55,7 @@ private:
     gpu::ComPtr<ID3D12PipelineState> psoPrepEdges_;
     gpu::ComPtr<ID3D12PipelineState> psoPrepCells_;
     gpu::ComPtr<ID3D12PipelineState> psoEvalAliases_;
+    gpu::ComPtr<ID3D12PipelineState> psoOrganicEval_;
 
     // Persistent reusable GPU compute buffers (grown monotonically to avoid per-edit churn)
     gpu::GpuBuffer cageVertsBuf_;   u32 cageVertsCap_   = 0;

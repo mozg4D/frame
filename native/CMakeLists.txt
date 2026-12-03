@@ -88,9 +88,12 @@ target_link_libraries(frame_core PUBLIC frame_compile_opts)
 add_library(frame_geometry STATIC
     src/geometry/cad_generators.cpp
     src/geometry/canonical_mesh.cpp
+    src/geometry/frame_parametric.cpp
     src/geometry/mesh_boolean.cpp
     src/geometry/mesh_edit.cpp
+    src/geometry/mesh_unite.cpp
     src/geometry/primitives.cpp
+    src/geometry/procedural_plants.cpp
     src/geometry/retopology.cpp
     src/geometry/rmf_ribbon_plan.cpp
     src/geometry/spline_edit.cpp
@@ -102,6 +105,7 @@ target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
 
 add_library(frame_scene STATIC
     src/scene/animation.cpp
+    src/scene/morph_physics.cpp
     src/scene/scene_store.cpp
     src/scene/viewport_camera.cpp
 )
@@ -109,6 +113,7 @@ target_include_directories(frame_scene PUBLIC src)
 target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
 
 add_library(frame_io STATIC
+    src/io/extra_io.cpp
     src/io/gltf_io.cpp
     src/io/gzip_codec.cpp
     src/io/hash_codec.cpp
@@ -119,6 +124,7 @@ target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
 
 add_library(frame_editor STATIC
     src/editor/command_bus.cpp
+    src/editor/frame_ai_bridge.cpp
     src/editor/transform_gizmo.cpp
     src/editor/selection_tools.cpp
 )
@@ -229,6 +235,8 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
     ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
     ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
+    ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_tlas_build.slang"
     ENTRY csBuildTlasInstances PROFILE cs_6_6 OUTPUT_NAME dxr_tlas_build DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_pathtrace.slang"
