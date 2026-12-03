@@ -26,6 +26,17 @@ constexpr u32 kActClnModeCycle   = 260u;
 constexpr u32 kActClnCountDec    = 261u;
 constexpr u32 kActClnCountInc    = 262u;
 constexpr u32 kActLightKindCycle = 263u;
+constexpr u32 kActToggleTimeline = 264u;
+constexpr u32 kActToggleCurves   = 265u;
+constexpr u32 kActToggleUvViewer = 266u;
+constexpr u32 kActSplinePatchTog = 267u;
+constexpr u32 kActSplineSubDec   = 268u;
+constexpr u32 kActSplineSubInc   = 269u;
+constexpr u32 kActExtCapsToggle  = 270u;
+constexpr u32 kActLatAxisCycle   = 271u;
+constexpr u32 kActLatSegsDec     = 272u;
+constexpr u32 kActLatSegsInc     = 273u;
+constexpr u32 kActBoolOpCycle    = 274u;
 
 constexpr u32 kActNumEditBase    = 300u;     // 300 + NumericFieldId
 constexpr u32 kActNumScrubBase   = 400u;     // 400 + NumericFieldId
@@ -72,6 +83,11 @@ u32 badgeColorForKind(EntityKind k) {
     case EntityKind::Cloner:   return packRgba8(116, 212, 232, 255);
     case EntityKind::Light:    return packRgba8(252, 214, 102, 255);
     case EntityKind::Camera:   return packRgba8(240, 146, 122, 255);
+    case EntityKind::Spline:   return packRgba8(84, 224, 248, 255);
+    case EntityKind::Extrude:  return packRgba8(92, 206, 244, 255);
+    case EntityKind::Lathe:    return packRgba8(96, 222, 210, 255);
+    case EntityKind::Sweep:    return packRgba8(108, 194, 248, 255);
+    case EntityKind::Boolean:  return packRgba8(152, 186, 252, 255);
     }
     return packRgba8(160, 175, 195, 255);
 }
@@ -85,6 +101,7 @@ void EditorUi::resetForNewScene() {
     editFieldId_       = kNumNone;
     scrubFieldId_      = kNumNone;
     scrollbarDragging_ = false;
+    timelineDragging_  = false;
     collapsedEntityRaw_.clear();
     treeRows_.clear();
     treeDirty_ = true;
@@ -272,6 +289,27 @@ void EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f64 newValue
             else                                 next.spacing = {v, v, v};
             scene.setClonerParams(sel, next, recordUndo);
         }
+    } else if (fieldId == kExtDepth || fieldId == kExtBevel) {
+        if (const cad::ExtrudeParams* ep = scene.extrudeParams(sel)) {
+            cad::ExtrudeParams next = *ep;
+            const f64 v = newValue / displayUnitScale(displayUnit_);
+            if (fieldId == kExtDepth) next.depth = std::clamp(v, -500.0, 500.0);
+            else                      next.bevelSize = std::clamp(v, 0.0, 100.0);
+            scene.setExtrudeParams(sel, next, recordUndo);
+        }
+    } else if (fieldId == kLatAngle) {
+        if (const cad::LatheParams* lp = scene.latheParams(sel)) {
+            cad::LatheParams next = *lp;
+            next.angleDeg = std::clamp(newValue, 5.0, 360.0);
+            scene.setLatheParams(sel, next, recordUndo);
+        }
+    } else if (fieldId == kSwpTwist || fieldId == kSwpScale) {
+        if (const cad::SweepParams* sp = scene.sweepParams(sel)) {
+            cad::SweepParams next = *sp;
+            if (fieldId == kSwpTwist) next.twistDeg = std::clamp(newValue, -3600.0, 3600.0);
+            else                      next.scaleEnd = std::clamp(newValue, 0.05, 10.0);
+            scene.setSweepParams(sel, next, recordUndo);
+        }
     }
 }
 
@@ -312,6 +350,17 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
         if (const ClonerParams* cp = scene.clonerParams(sel); cp && fieldId == kClnSpace) {
             return (cp->mode == ClonerMode::Radial ? cp->radius : cp->spacing.x) * displayUnitScale(displayUnit_);
         }
+        if (const cad::ExtrudeParams* ep = scene.extrudeParams(sel)) {
+            if (fieldId == kExtDepth) return ep->depth * displayUnitScale(displayUnit_);
+            if (fieldId == kExtBevel) return ep->bevelSize * displayUnitScale(displayUnit_);
+        }
+        if (const cad::LatheParams* lp = scene.latheParams(sel); lp && fieldId == kLatAngle) {
+            return lp->angleDeg;
+        }
+        if (const cad::SweepParams* sp = scene.sweepParams(sel)) {
+            if (fieldId == kSwpTwist) return sp->twistDeg;
+            if (fieldId == kSwpScale) return sp->scaleEnd;
+        }
     }
     return 0.0;
 }
@@ -350,7 +399,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                         const editor::GizmoDrawList& gizmoDrawList,
                                         const editor::GizmoDrawList& componentOverlay,
                                         bool showMarqueeRect,
-                                        Vec4f marqueeRectPx) {
+                                        Vec4f marqueeRectPx,
+                                        std::span<const CanonicalMesh> meshes,
+                                        const mesh_edit::ComponentSelection* compSel) {
     EditorHostEvent hostEvent = EditorHostEvent::None;
     const Vec4f fullClip{0.0f, 0.0f, static_cast<f32>(viewW), static_cast<f32>(viewH)};
     const Vec4f paneClip = (state.activePaneClipPx.z > state.activePaneClipPx.x + 1.0f) ? state.activePaneClipPx : fullClip;
@@ -411,6 +462,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 else if (scrubFieldId_ >= kMatSat && scrubFieldId_ <= kMatSss) step = 0.35;
                 else if (scrubFieldId_ == kLightInt) step = 0.05;
                 else if (scrubFieldId_ == kLightRad) step = 0.01;
+                else if (scrubFieldId_ == kExtDepth) step = 0.01 * displayUnitScale(displayUnit_);
+                else if (scrubFieldId_ == kExtBevel) step = 0.002 * displayUnitScale(displayUnit_);
+                else if (scrubFieldId_ == kLatAngle || scrubFieldId_ == kSwpTwist) step = 1.0;
+                else if (scrubFieldId_ == kSwpScale) step = 0.01;
                 if (input.shiftDown) step *= 0.1;
 
                 const f64 nextVal = scrubStartValue_ + dx * step;
@@ -465,6 +520,26 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         scrollbarDragging_ = true;
     }
     browserScrollRows_ = std::clamp(browserScrollRows_, 0.0, maxScrollRows);
+
+    // 3b. Handle interactive Timeline scrubber dragging
+    if (timelineDragging_) {
+        if (!input.leftDown) {
+            timelineDragging_ = false;
+        } else if (lastTimelineTrackRect_.z > lastTimelineTrackRect_.x + 8.0f) {
+            const auto& tl = scene.animation().timeline();
+            const f64 frac = std::clamp(static_cast<f64>(input.mouseX - lastTimelineTrackRect_.x) /
+                                        static_cast<f64>(lastTimelineTrackRect_.z - lastTimelineTrackRect_.x), 0.0, 1.0);
+            const f64 targetF = std::round(tl.startFrame + frac * (tl.endFrame - tl.startFrame));
+            bus.dispatch("anim.setFrame", {{"frame", targetF}});
+        }
+    } else if (showTimeline_ && input.leftJustPressed && insideRect(input.mouseX, input.mouseY, lastTimelineTrackRect_)) {
+        timelineDragging_ = true;
+        const auto& tl = scene.animation().timeline();
+        const f64 frac = std::clamp(static_cast<f64>(input.mouseX - lastTimelineTrackRect_.x) /
+                                    std::max(1.0, static_cast<f64>(lastTimelineTrackRect_.z - lastTimelineTrackRect_.x)), 0.0, 1.0);
+        const f64 targetF = std::round(tl.startFrame + frac * (tl.endFrame - tl.startFrame));
+        bus.dispatch("anim.setFrame", {{"frame", targetF}});
+    }
 
     // 4. Emit Viewport Overlays FIRST (Component overlay -> 3D Gizmo -> Quad dividers -> Marquee) so UI stays on top!
     uiRenderer.beginFrame(viewW, viewH);
@@ -615,6 +690,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         yoga.addButton("Box", kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleMarqueeMode), state.marqueeMode,     10.5f, 5.0f, 3.5f);
 
         yoga.addButton("500k", kActBaseHost + static_cast<u32>(EditorHostEvent::Populate500k), scene.count() > 150000, 10.0f, 5.0f, 3.5f);
+        yoga.addButton("Tim",  kActToggleTimeline, showTimeline_, 10.0f, 5.0f, 3.5f);
+        yoga.addButton("UV",   kActToggleUvViewer, showUvViewer_, 10.0f, 5.0f, 3.5f);
         yoga.addButton("2nd",  kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleDetachedView), state.hasDetached, 10.0f, 5.0f, 3.5f);
         yoga.addButton("Tree", kActToggleBrowser, showBrowser_,   10.0f, 5.0f, 3.5f);
         yoga.addButton("Attr", kActToggleInspect, showInspector_, 10.0f, 5.0f, 3.5f);
@@ -678,8 +755,24 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             yoga.endBox();
         }
 
+        // CAD Curves, Surface Builders & Mesh Processing strip
+        {
+            BoxStyle strip2{};
+            strip2.dir        = FlexDir::Row;
+            strip2.gap        = 3.0f;
+            strip2.flexShrink = 0.0f;
+            yoga.beginBox(strip2);
+            yoga.addButton("+Spl",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSplineCircle), false, 9.5f, 4.0f, 2.5f);
+            yoga.addButton("+Ext",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateExtrude),      false, 9.5f, 4.0f, 2.5f);
+            yoga.addButton("+Lat",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateLathe),        false, 9.5f, 4.0f, 2.5f);
+            yoga.addButton("+Swp",  kActBaseHost + static_cast<u32>(EditorHostEvent::CreateSweep),        false, 9.5f, 4.0f, 2.5f);
+            yoga.addButton("+Bool", kActBaseHost + static_cast<u32>(EditorHostEvent::CreateBoolean),      false, 9.5f, 4.0f, 2.5f);
+            yoga.addButton("Retop", kActBaseHost + static_cast<u32>(EditorHostEvent::MeshRetopoQem),      false, 9.5f, 4.0f, 2.5f);
+            yoga.endBox();
+        }
+
         // Virtualized rows + scrollbar
-        const f32 listHDip = std::max(60.0f, heightDip - 86.0f);
+        const f32 listHDip = std::max(60.0f, heightDip - 110.0f);
         constexpr f32 kRowHDip = 20.0f;
         browserVisibleRows_ = std::max<u32>(1u, static_cast<u32>(std::floor(listHDip / (kRowHDip + 2.0f))));
         firstVisibleRow = static_cast<u32>(std::clamp(std::floor(browserScrollRows_), 0.0,
@@ -719,7 +812,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const bool isEn  = (flags[slot] & kEntityEnabled) != 0;
                     const EntityKind k = kinds[slot];
                     const bool isGeneratorOrLight =
-                        (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner || k == EntityKind::Light);
+                        (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner ||
+                         k == EntityKind::Light || k == EntityKind::Extrude || k == EntityKind::Lathe ||
+                         k == EntityKind::Sweep || k == EntityKind::Boolean || k == EntityKind::Spline);
 
                     BoxStyle row{};
                     row.dir         = FlexDir::Row;
@@ -1089,6 +1184,101 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 yoga.addButton((lp && lp->kind == LightKind::Point) ? "Point" : "Directional", kActLightKindCycle, true, 10.0f, 6.0f, 2.5f);
                 yoga.endBox();
                 if (lp) addPairField("Int", kLightInt, lp->intensity, "%.2f", "Rad", kLightRad, lp->radius, "%.2f");
+            } else if (k == EntityKind::Spline) {
+                addDivider();
+                const auto* sd = scene.splineData(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 3.0f; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("SPL", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                yoga.addButton((sd && sd->isSurfacePatch) ? "Patch:On" : "Curve", kActSplinePatchTog, sd && sd->isSurfacePatch, 9.5f, 5.0f, 2.0f);
+                yoga.addButton("Smth", kActBaseHost + static_cast<u32>(EditorHostEvent::SplineToggleSmooth), false, 9.5f, 4.5f, 2.0f);
+                yoga.addButton("Split", kActBaseHost + static_cast<u32>(EditorHostEvent::SplineSubdivideSeg), false, 9.5f, 4.5f, 2.0f);
+                yoga.addButton("Ext", kActBaseHost + static_cast<u32>(EditorHostEvent::SplineExtrudeSeg), false, 9.5f, 4.5f, 2.0f);
+                yoga.endBox();
+                if (sd) {
+                    BoxStyle gr2{};
+                    gr2.dir = FlexDir::Row; gr2.align = Align::Center; gr2.justify = Justify::SpaceBetween; gr2.flexShrink = 0.0f;
+                    yoga.beginBox(gr2);
+                    yoga.addText("V:" + std::to_string(sd->cage.vertices.size()) + " S:" + std::to_string(sd->cage.segments.size()) +
+                                 " C:" + std::to_string(sd->cage.sourceCells.size()), FontKind::Mono, 9.5f, mutedCol);
+                    if (sd->isSurfacePatch) {
+                        BoxStyle sb{}; sb.dir = FlexDir::Row; sb.gap = 3.0f; sb.align = Align::Center;
+                        yoga.beginBox(sb);
+                        yoga.addButton("-", kActSplineSubDec, false, 9.5f, 4.5f, 1.5f);
+                        yoga.addText("N=" + std::to_string(sd->subdiv), FontKind::Mono, 9.5f, textCol);
+                        yoga.addButton("+", kActSplineSubInc, false, 9.5f, 4.5f, 1.5f);
+                        yoga.endBox();
+                    }
+                    yoga.endBox();
+                }
+            } else if (k == EntityKind::Extrude) {
+                addDivider();
+                const auto* ep = scene.extrudeParams(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.justify = Justify::SpaceBetween; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("EXTRUDE", FontKind::Sans, 10.5f, badgeColorForKind(k));
+                BoxStyle eb{}; eb.dir = FlexDir::Row; eb.gap = 3.0f;
+                yoga.beginBox(eb);
+                yoga.addButton((ep && ep->capStart && ep->capEnd) ? "Caps:On" : "Caps:Off", kActExtCapsToggle, ep && ep->capStart && ep->capEnd, 9.5f, 5.0f, 2.0f);
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 5.0f, 2.0f);
+                yoga.endBox();
+                yoga.endBox();
+                if (ep) {
+                    const f64 sc = displayUnitScale(displayUnit_);
+                    addPairField("Depth", kExtDepth, ep->depth * sc, "%.2f", "Bevel", kExtBevel, ep->bevelSize * sc, "%.3f");
+                }
+            } else if (k == EntityKind::Lathe) {
+                addDivider();
+                const auto* lp = scene.latheParams(sel);
+                const char* axL[3] = {"Axis:X", "Axis:Y", "Axis:Z"};
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.gap = 3.0f; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("LATHE", FontKind::Sans, 10.0f, badgeColorForKind(k));
+                yoga.addButton(axL[lp ? std::min<u8>(lp->axis, 2) : 1], kActLatAxisCycle, true, 9.5f, 4.5f, 2.0f);
+                yoga.addButton("-", kActLatSegsDec, false, 9.5f, 4.0f, 2.0f);
+                yoga.addText(std::to_string(lp ? lp->segments : 32u), FontKind::Mono, 9.5f, textCol);
+                yoga.addButton("+", kActLatSegsInc, false, 9.5f, 4.0f, 2.0f);
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 4.5f, 2.0f);
+                yoga.endBox();
+                if (lp) addPairField("Angle", kLatAngle, lp->angleDeg, "%.1f", nullptr, 0, 0.0, "");
+            } else if (k == EntityKind::Sweep) {
+                addDivider();
+                const auto* sp = scene.sweepParams(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.justify = Justify::SpaceBetween; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("SWEEP (RMF)", FontKind::Sans, 10.5f, badgeColorForKind(k));
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 5.0f, 2.0f);
+                yoga.endBox();
+                if (sp) addPairField("Twist", kSwpTwist, sp->twistDeg, "%.1f", "EndScl", kSwpScale, sp->scaleEnd, "%.2f");
+            } else if (k == EntityKind::Boolean) {
+                addDivider();
+                const auto* bp = scene.booleanParams(sel);
+                BoxStyle gr{};
+                gr.dir = FlexDir::Row; gr.align = Align::Center; gr.justify = Justify::SpaceBetween; gr.flexShrink = 0.0f;
+                yoga.beginBox(gr);
+                yoga.addText("BOOLEAN", FontKind::Sans, 10.5f, badgeColorForKind(k));
+                BoxStyle bb{}; bb.dir = FlexDir::Row; bb.gap = 3.0f;
+                yoga.beginBox(bb);
+                yoga.addButton(cad::booleanOpLabel(bp ? bp->op : cad::BooleanOp::Subtract), kActBoolOpCycle, true, 9.5f, 6.0f, 2.0f);
+                yoga.addButton("Bake", kActBaseHost + static_cast<u32>(EditorHostEvent::ConnectOrMakeEditable), false, 9.5f, 5.0f, 2.0f);
+                yoga.endBox();
+                yoga.endBox();
+            } else if (k == EntityKind::Mesh) {
+                addDivider();
+                BoxStyle mr{};
+                mr.dir = FlexDir::Row; mr.align = Align::Center; mr.gap = 3.0f; mr.flexShrink = 0.0f;
+                yoga.beginBox(mr);
+                yoga.addButton("Retop",  kActBaseHost + static_cast<u32>(EditorHostEvent::MeshRetopoQem),      false, 9.0f, 4.0f, 2.0f);
+                yoga.addButton("Remsh",  kActBaseHost + static_cast<u32>(EditorHostEvent::MeshIsotropicRemesh),false, 9.0f, 4.0f, 2.0f);
+                yoga.addButton("Subd",   kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSubdivide),      false, 9.0f, 4.0f, 2.0f);
+                yoga.addButton("Smth",   kActBaseHost + static_cast<u32>(EditorHostEvent::MeshTaubinSmooth),   false, 9.0f, 4.0f, 2.0f);
+                yoga.addButton("Cut",    kActBaseHost + static_cast<u32>(EditorHostEvent::MeshSlicePlane),     false, 9.0f, 4.0f, 2.0f);
+                yoga.addButton("UV",     kActBaseHost + static_cast<u32>(EditorHostEvent::UvSmartUnwrap),      false, 9.0f, 4.0f, 2.0f);
+                yoga.endBox();
             }
         }
 
@@ -1241,7 +1431,298 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         yoga.endBox();
     }
 
+    // -------------------------------------------------------------------------
+    // E. COLLAPSIBLE BOTTOM TIMELINE + MINI CURVE EDITOR (Toggleable via `Tim` / `T`)
+    // -------------------------------------------------------------------------
+    u32 timelineTrackNode = 0;
+    u32 curveCanvasNode   = 0;
+    if (showTimeline_) {
+        const f32 leftEdge  = showBrowser_   ? (kMarginDip + kLeftWDip + 8.0f)  : kMarginDip;
+        const f32 rightEdge = showInspector_ ? (kMarginDip + kRightWDip + 8.0f) : kMarginDip;
+        const f32 tlW       = std::max(260.0f, viewWDip - leftEdge - rightEdge);
+        const f32 tlH       = showCurves_ ? 132.0f : 56.0f;
+
+        BoxStyle tlBox{};
+        tlBox.dir          = FlexDir::Column;
+        tlBox.gap          = 4.0f;
+        tlBox.padX         = 8.0f;
+        tlBox.padY         = 5.0f;
+        tlBox.widthDip     = tlW;
+        tlBox.heightDip    = tlH;
+        tlBox.posLeftDip   = leftEdge;
+        tlBox.posBottomDip = kMarginDip + kShelfHDip + 6.0f;
+        tlBox.radiusDip    = 8.0f;
+        tlBox.borderWidth  = 1.0f;
+        tlBox.bgColor      = panelBg;
+        tlBox.borderColor  = panelBorder;
+        tlBox.clipChildren = true;
+        tlBox.blocksViewportInput = true;
+        yoga.beginBox(tlBox);
+
+        const auto& tl = scene.animation().timeline();
+        {
+            BoxStyle ctrl{};
+            ctrl.dir        = FlexDir::Row;
+            ctrl.align      = Align::Center;
+            ctrl.justify    = Justify::SpaceBetween;
+            ctrl.flexShrink = 0.0f;
+            yoga.beginBox(ctrl);
+
+            BoxStyle btns{};
+            btns.dir = FlexDir::Row;
+            btns.gap = 3.0f;
+            btns.align = Align::Center;
+            yoga.beginBox(btns);
+            yoga.addButton(tl.playing ? "Pause" : "Play", kActBaseHost + static_cast<u32>(EditorHostEvent::AnimTogglePlay), tl.playing, 9.5f, 5.5f, 2.0f);
+            yoga.addButton("|<",   kActBaseHost + static_cast<u32>(EditorHostEvent::AnimPrevKey),    false,   9.5f, 4.5f, 2.0f);
+            yoga.addButton(">|",   kActBaseHost + static_cast<u32>(EditorHostEvent::AnimNextKey),    false,   9.5f, 4.5f, 2.0f);
+            yoga.addButton("Key(K)", kActBaseHost + static_cast<u32>(EditorHostEvent::AnimSetKey),   false,   9.5f, 5.5f, 2.0f);
+            yoga.addButton("DelK", kActBaseHost + static_cast<u32>(EditorHostEvent::AnimDeleteKey),  false,   9.5f, 5.0f, 2.0f);
+            yoga.addButton("Loop", kActBaseHost + static_cast<u32>(EditorHostEvent::AnimToggleLoop), tl.loop, 9.5f, 5.0f, 2.0f);
+            yoga.addButton("Curves", kActToggleCurves, showCurves_, 9.5f, 5.5f, 2.0f);
+            yoga.endBox();
+
+            char fBuf[64];
+            std::snprintf(fBuf, sizeof(fBuf), "F %.0f / %.0f  (%.0f fps | %zu trk)",
+                          tl.currentFrame, tl.endFrame, tl.fps, scene.animation().tracks().size());
+            yoga.addText(fBuf, FontKind::Mono, 9.5f, headerCol);
+            yoga.endBox();
+        }
+
+        if (showCurves_) {
+            BoxStyle crv{};
+            crv.heightDip   = 68.0f;
+            crv.flexShrink  = 0.0f;
+            crv.radiusDip   = 4.0f;
+            crv.borderWidth = 1.0f;
+            crv.bgColor     = packRgba8(16, 19, 24, 240);
+            crv.borderColor = packRgba8(48, 56, 68, 200);
+            crv.blocksViewportInput = true;
+            curveCanvasNode = yoga.beginBox(crv);
+            yoga.endBox();
+        }
+
+        {
+            BoxStyle ruler{};
+            ruler.heightDip   = 20.0f;
+            ruler.flexShrink  = 0.0f;
+            ruler.radiusDip   = 4.0f;
+            ruler.borderWidth = 1.0f;
+            ruler.bgColor     = packRgba8(22, 26, 34, 235);
+            ruler.borderColor = packRgba8(58, 68, 84, 210);
+            ruler.blocksViewportInput = true;
+            timelineTrackNode = yoga.beginBox(ruler);
+            yoga.endBox();
+        }
+        yoga.endBox();
+    }
+
+    // -------------------------------------------------------------------------
+    // F. COLLAPSIBLE NATIVE UV INSPECTOR & UNWRAPPER PANEL (Toggleable via `UV` / `U`)
+    // -------------------------------------------------------------------------
+    u32 uvCanvasNode = 0;
+    const CanonicalMesh* uvMeshPtr = nullptr;
+    u32 uvTextureSrv = kInvalidU32;
+    if (showUvViewer_) {
+        const EntityId sel = scene.selectedEntity();
+        if (sel.isValid() && scene.isAlive(sel)) {
+            const u32 slot = scene.toDense(sel);
+            const u32 mi = scene.meshIndices()[slot];
+            if (mi < meshes.size()) uvMeshPtr = &meshes[mi];
+            const u32 matId = scene.materialIds()[slot];
+            if (matId < scene.materials().size()) {
+                const u32 aid = scene.materials()[matId].mapAssets[kMapColor];
+                if (aid != kInvalidU32) uvTextureSrv = matSys.textureSrvForAsset(scene, aid);
+            }
+        }
+
+        const f32 leftEdge = showBrowser_ ? (kMarginDip + kLeftWDip + 10.0f) : (kMarginDip + 4.0f);
+        const f32 topDip   = kMarginDip + kToolbarHDip + 10.0f;
+        BoxStyle uvWin{};
+        uvWin.dir          = FlexDir::Column;
+        uvWin.gap          = 5.0f;
+        uvWin.padX         = 8.0f;
+        uvWin.padY         = 6.0f;
+        uvWin.widthDip     = 264.0f;
+        uvWin.heightDip    = 312.0f;
+        uvWin.posLeftDip   = leftEdge;
+        uvWin.posTopDip    = topDip;
+        uvWin.radiusDip    = 8.0f;
+        uvWin.borderWidth  = 1.0f;
+        uvWin.bgColor      = panelBg;
+        uvWin.borderColor  = panelBorder;
+        uvWin.clipChildren = true;
+        uvWin.blocksViewportInput = true;
+        yoga.beginBox(uvWin);
+
+        {
+            BoxStyle hdr{};
+            hdr.dir = FlexDir::Row; hdr.align = Align::Center; hdr.justify = Justify::SpaceBetween; hdr.flexShrink = 0.0f;
+            yoga.beginBox(hdr);
+            yoga.addText("UV VIEWER [0..1]", FontKind::Sans, 10.5f, headerCol);
+            yoga.addButton("X", kActToggleUvViewer, false, 9.5f, 5.0f, 1.5f);
+            yoga.endBox();
+        }
+        {
+            BoxStyle pRow{};
+            pRow.dir = FlexDir::Row; pRow.gap = 3.0f; pRow.flexShrink = 0.0f;
+            yoga.beginBox(pRow);
+            yoga.addButton("Smart",  kActBaseHost + static_cast<u32>(EditorHostEvent::UvSmartUnwrap),       false, 9.5f, 4.5f, 2.0f);
+            yoga.addButton("Box",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectBox),        false, 9.5f, 4.5f, 2.0f);
+            yoga.addButton("Planar", kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectPlanar),     false, 9.5f, 4.5f, 2.0f);
+            yoga.addButton("Cyl",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectCylindrical),false, 9.5f, 4.5f, 2.0f);
+            yoga.addButton("Sph",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectSpherical),  false, 9.5f, 4.5f, 2.0f);
+            yoga.endBox();
+        }
+        {
+            BoxStyle cv{};
+            cv.widthDip    = 246.0f;
+            cv.heightDip   = 230.0f;
+            cv.flexShrink  = 0.0f;
+            cv.radiusDip   = 4.0f;
+            cv.borderWidth = 1.0f;
+            cv.bgColor     = packRgba8(18, 21, 27, 245);
+            cv.borderColor = packRgba8(62, 72, 88, 220);
+            cv.textureSrv  = uvTextureSrv;
+            cv.blocksViewportInput = true;
+            uvCanvasNode = yoga.beginBox(cv);
+            yoga.endBox();
+        }
+        if (uvMeshPtr) {
+            const auto diag = uv_tools::computeUvDiagnostics(*uvMeshPtr);
+            char uBuf[96];
+            std::snprintf(uBuf, sizeof(uBuf), "Isl:%u  Cov:%.0f%%  Flip:%u  Tris:%u",
+                          diag.islandCount, diag.uvCoverage * 100.0f, diag.flippedTris, diag.triCount);
+            yoga.addText(uBuf, FontKind::Mono, 9.0f, diag.flippedTris > 0 ? packRgba8(248, 152, 92, 255) : mutedCol);
+        } else {
+            yoga.addText("Select a mesh to inspect / unwrap UVs", FontKind::Sans, 9.5f, mutedCol);
+        }
+        yoga.endBox();
+    }
+
     yoga.endLayoutAndEmit();
+
+    // Post-layout custom SDF vector drawings inside Timeline Ruler, Curve Editor & UV Canvas!
+    if (showTimeline_ && timelineTrackNode != 0) {
+        lastTimelineTrackRect_ = yoga.nodeRectPx(timelineTrackNode);
+        const Vec4f r = lastTimelineTrackRect_;
+        const f32 w = std::max(r.z - r.x, 1.0f);
+        const auto& tl = scene.animation().timeline();
+        const f64 span = std::max(tl.endFrame - tl.startFrame, 1.0);
+
+        // Major tick marks every 30 frames (0.5 sec @ 60fps)
+        for (f64 f = tl.startFrame; f <= tl.endFrame + 0.01; f += 30.0) {
+            const f32 x = r.x + static_cast<f32>((f - tl.startFrame) / span) * w;
+            uiRenderer.pushLine({x, r.y + 2.0f}, {x, r.w - 2.0f}, r, 1.0f, packRgba8(64, 74, 92, 200));
+        }
+        // Keyframe diamonds (selected entity bright gold, scene keys muted cyan)
+        const EntityId sel = scene.selectedEntity();
+        const Guid128 selGuid = (sel.isValid() && scene.isAlive(sel)) ? scene.guids()[scene.toDense(sel)] : Guid128{};
+        for (f64 kf : scene.animation().collectKeyFrames()) {
+            const f32 x = r.x + static_cast<f32>(std::clamp((kf - tl.startFrame) / span, 0.0, 1.0)) * w;
+            const f32 cy = 0.5f * (r.y + r.w);
+            uiRenderer.pushRect({x - 2.5f, cy - 3.5f, x + 2.5f, cy + 3.5f}, r, packRgba8(86, 174, 224, 210), 1.0f, 0, 0.0f);
+        }
+        if (selGuid.isValid()) {
+            for (f64 kf : scene.animation().collectKeyFrames(selGuid)) {
+                const f32 x = r.x + static_cast<f32>(std::clamp((kf - tl.startFrame) / span, 0.0, 1.0)) * w;
+                const f32 cy = 0.5f * (r.y + r.w);
+                uiRenderer.pushRect({x - 3.5f, cy - 4.5f, x + 3.5f, cy + 4.5f}, r, packRgba8(255, 208, 72, 255), 1.5f, packRgba8(32, 22, 8, 255), 1.0f);
+            }
+        }
+        // Playhead indicator bar
+        const f32 px = r.x + static_cast<f32>(std::clamp((tl.currentFrame - tl.startFrame) / span, 0.0, 1.0)) * w;
+        uiRenderer.pushLine({px, r.y}, {px, r.w}, r, 2.2f * state.effUiScale, packRgba8(92, 218, 255, 255));
+
+        // Optional inline Curve Editor (plots selected entity PosX/PosY/PosZ Bezier tracks!)
+        if (showCurves_ && curveCanvasNode != 0) {
+            const Vec4f cr = yoga.nodeRectPx(curveCanvasNode);
+            const f32 cw = std::max(cr.z - cr.x, 1.0f);
+            const f32 ch = std::max(cr.w - cr.y, 1.0f);
+            uiRenderer.pushLine({px, cr.y}, {px, cr.w}, cr, 1.5f, packRgba8(92, 218, 255, 160));
+            if (selGuid.isValid()) {
+                const AnimChannelKind chs[3] = {AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ};
+                const u32 cols[3] = {packRgba8(242, 88, 94, 240), packRgba8(78, 216, 124, 240), packRgba8(84, 158, 252, 240)};
+                f64 vMin = +1e30, vMax = -1e30;
+                for (auto chK : chs) {
+                    if (const auto* tr = scene.animation().findTrack(selGuid, chK)) {
+                        for (const auto& k : tr->keys) { vMin = std::min(vMin, k.value); vMax = std::max(vMax, k.value); }
+                    }
+                }
+                if (vMax >= vMin) {
+                    const f64 vPad = std::max((vMax - vMin) * 0.15, 0.5);
+                    vMin -= vPad; vMax += vPad;
+                    const f64 vSpan = std::max(vMax - vMin, 1e-4);
+                    for (int ci = 0; ci < 3; ++ci) {
+                        const auto* tr = scene.animation().findTrack(selGuid, chs[ci]);
+                        if (!tr || tr->keys.empty()) continue;
+                        Vec2f prev{};
+                        constexpr int kSteps = 64;
+                        for (int s = 0; s <= kSteps; ++s) {
+                            const f64 frac = static_cast<f64>(s) / static_cast<f64>(kSteps);
+                            const f64 f = tl.startFrame + frac * span;
+                            const f64 v = tr->evaluate(f);
+                            const Vec2f pt{cr.x + static_cast<f32>(frac) * cw,
+                                           cr.w - static_cast<f32>((v - vMin) / vSpan) * ch};
+                            if (s > 0) uiRenderer.pushLine(prev, pt, cr, 1.6f * state.effUiScale, cols[ci]);
+                            prev = pt;
+                        }
+                        for (const auto& k : tr->keys) {
+                            const f32 kx = cr.x + static_cast<f32>(std::clamp((k.frame - tl.startFrame) / span, 0.0, 1.0)) * cw;
+                            const f32 ky = cr.w - static_cast<f32>((k.value - vMin) / vSpan) * ch;
+                            uiRenderer.pushRect({kx - 3.0f, ky - 3.0f, kx + 3.0f, ky + 3.0f}, cr, cols[ci], 1.5f, packRgba8(16, 20, 26, 255), 1.0f);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        lastTimelineTrackRect_ = {};
+    }
+
+    if (showUvViewer_ && uvCanvasNode != 0) {
+        const Vec4f ur = yoga.nodeRectPx(uvCanvasNode);
+        const f32 pad = 10.0f * state.effUiScale;
+        const f32 sz  = std::max(std::min(ur.z - ur.x, ur.w - ur.y) - pad * 2.0f, 16.0f);
+        const f32 x0  = 0.5f * (ur.x + ur.z - sz);
+        const f32 y0  = 0.5f * (ur.y + ur.w - sz);
+        const Vec4f sq{x0, y0, x0 + sz, y0 + sz};
+
+        // [0..1]^2 UV gridlines
+        for (int g = 0; g <= 4; ++g) {
+            const f32 f = static_cast<f32>(g) * 0.25f;
+            const u32 gc = (g == 0 || g == 4) ? packRgba8(96, 114, 140, 220) : packRgba8(52, 60, 74, 140);
+            uiRenderer.pushLine({x0 + f * sz, y0}, {x0 + f * sz, y0 + sz}, ur, 1.0f, gc);
+            uiRenderer.pushLine({x0, y0 + f * sz}, {x0 + sz, y0 + f * sz}, ur, 1.0f, gc);
+        }
+
+        if (uvMeshPtr && uvMeshPtr->uvs.size() == uvMeshPtr->positions.size()) {
+            auto mapUv = [&](Vec2f uv) -> Vec2f {
+                return {x0 + uv.x * sz, y0 + (1.0f - uv.y) * sz};
+            };
+            const size_t tc = uvMeshPtr->indices.size() / 3;
+            const size_t step = (tc > 3000) ? (tc / 3000 + 1) : 1; // Keep UV wireframe instant even on dense meshes
+            const u32 wireCol = packRgba8(116, 214, 252, 200);
+            for (size_t t = 0; t < tc; t += step) {
+                const Vec2f p0 = mapUv(uvMeshPtr->uvs[uvMeshPtr->indices[t * 3 + 0]]);
+                const Vec2f p1 = mapUv(uvMeshPtr->uvs[uvMeshPtr->indices[t * 3 + 1]]);
+                const Vec2f p2 = mapUv(uvMeshPtr->uvs[uvMeshPtr->indices[t * 3 + 2]]);
+                uiRenderer.pushLine(p0, p1, sq, 1.0f, wireCol);
+                uiRenderer.pushLine(p1, p2, sq, 1.0f, wireCol);
+                uiRenderer.pushLine(p2, p0, sq, 1.0f, wireCol);
+            }
+            if (compSel && !compSel->faces.empty()) {
+                const u32 hiFill = packRgba8(72, 216, 255, 110);
+                for (u32 ti : compSel->faces) {
+                    if (static_cast<size_t>(ti) * 3 + 2 >= uvMeshPtr->indices.size()) continue;
+                    const Vec2f p0 = mapUv(uvMeshPtr->uvs[uvMeshPtr->indices[ti * 3 + 0]]);
+                    const Vec2f p1 = mapUv(uvMeshPtr->uvs[uvMeshPtr->indices[ti * 3 + 1]]);
+                    const Vec2f p2 = mapUv(uvMeshPtr->uvs[uvMeshPtr->indices[ti * 3 + 2]]);
+                    uiRenderer.pushTriangle(p0, p1, p2, sq, hiFill);
+                }
+            }
+        }
+    }
 
     if (showBrowser_) {
         lastBrowserListRect_ = yoga.nodeRectPx(browserListNode);
@@ -1349,6 +1830,52 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 LightParams next = *lp;
                 next.kind = (next.kind == LightKind::Point) ? LightKind::Directional : LightKind::Point;
                 scene.setLightParams(sel, next, true);
+            }
+        } else if (clicked == kActToggleTimeline) {
+            showTimeline_ = !showTimeline_;
+        } else if (clicked == kActToggleCurves) {
+            showCurves_ = !showCurves_;
+        } else if (clicked == kActToggleUvViewer) {
+            showUvViewer_ = !showUvViewer_;
+        } else if (clicked == kActSplinePatchTog && sel.isValid()) {
+            if (const auto* sd = scene.splineData(sel)) {
+                SplineNodeData next = *sd;
+                next.isSurfacePatch = !next.isSurfacePatch;
+                scene.setSplineData(sel, next, true);
+            }
+        } else if ((clicked == kActSplineSubDec || clicked == kActSplineSubInc) && sel.isValid()) {
+            if (const auto* sd = scene.splineData(sel)) {
+                SplineNodeData next = *sd;
+                const i32 delta = (clicked == kActSplineSubInc) ? 1 : -1;
+                next.subdiv = static_cast<u32>(std::clamp<i32>(static_cast<i32>(next.subdiv) + delta, 1, 24));
+                scene.setSplineData(sel, next, true);
+            }
+        } else if (clicked == kActExtCapsToggle && sel.isValid()) {
+            if (const auto* ep = scene.extrudeParams(sel)) {
+                cad::ExtrudeParams next = *ep;
+                const bool newCaps = !(next.capStart && next.capEnd);
+                next.capStart = newCaps;
+                next.capEnd   = newCaps;
+                scene.setExtrudeParams(sel, next, true);
+            }
+        } else if (clicked == kActLatAxisCycle && sel.isValid()) {
+            if (const auto* lp = scene.latheParams(sel)) {
+                cad::LatheParams next = *lp;
+                next.axis = static_cast<u8>((next.axis + 1u) % 3u);
+                scene.setLatheParams(sel, next, true);
+            }
+        } else if ((clicked == kActLatSegsDec || clicked == kActLatSegsInc) && sel.isValid()) {
+            if (const auto* lp = scene.latheParams(sel)) {
+                cad::LatheParams next = *lp;
+                const i32 delta = (clicked == kActLatSegsInc) ? 4 : -4;
+                next.segments = static_cast<u32>(std::clamp<i32>(static_cast<i32>(next.segments) + delta, 4, 128));
+                scene.setLatheParams(sel, next, true);
+            }
+        } else if (clicked == kActBoolOpCycle && sel.isValid()) {
+            if (const auto* bp = scene.booleanParams(sel)) {
+                BooleanParams next = *bp;
+                next.op = static_cast<cad::BooleanOp>((static_cast<u8>(next.op) + 1u) % 3u);
+                scene.setBooleanParams(sel, next, true);
             }
         } else if (clicked >= kActNumEditBase && clicked < kActNumScrubBase) {
             const u32 fid = clicked - kActNumEditBase;

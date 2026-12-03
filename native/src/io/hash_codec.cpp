@@ -1,4 +1,5 @@
 #include "io/hash_codec.hpp"
+#include "geometry/spline_edit.hpp"
 #include "io/gzip_codec.hpp"
 
 #include <algorithm>
@@ -1211,6 +1212,46 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 lp.intensity = static_cast<f32>(std::max(obj.light[0], 0.0));
             }
             desc.lightParams = lp;
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Extrude) {
+            desc.kind = EntityKind::Extrude;
+            if (auto v = obj.spline->findNumberParam("depth"))         desc.extrudeParams.depth = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("bevelSize"))     desc.extrudeParams.bevelSize = (*v) * mmToSceneScale;
+            if (auto v = obj.spline->findNumberParam("bevelSegments")) desc.extrudeParams.bevelSegments = static_cast<u32>(std::clamp(std::lround(*v), 0l, 8l));
+            if (auto v = obj.spline->findBoolParam("capStart"))        desc.extrudeParams.capStart = *v;
+            if (auto v = obj.spline->findBoolParam("capEnd"))          desc.extrudeParams.capEnd = *v;
+            if (auto v = obj.spline->findNumberParam("subdiv"))        desc.extrudeParams.subdivPerCurve = static_cast<u32>(std::clamp(std::lround(*v), 2l, 48l));
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Lathe) {
+            desc.kind = EntityKind::Lathe;
+            if (auto v = obj.spline->findNumberParam("segments")) desc.latheParams.segments = static_cast<u32>(std::clamp(std::lround(*v), 3l, 128l));
+            if (auto v = obj.spline->findNumberParam("angleDeg")) desc.latheParams.angleDeg = std::clamp(*v, 1.0, 360.0);
+            if (auto v = obj.spline->findNumberParam("axis"))     desc.latheParams.axis = static_cast<u8>(std::clamp(std::lround(*v), 0l, 2l));
+            if (auto v = obj.spline->findBoolParam("capEnds"))    desc.latheParams.capEnds = *v;
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Sweep) {
+            desc.kind = EntityKind::Sweep;
+            if (auto v = obj.spline->findNumberParam("scaleStart")) desc.sweepParams.scaleStart = *v;
+            if (auto v = obj.spline->findNumberParam("scaleEnd"))   desc.sweepParams.scaleEnd = *v;
+            if (auto v = obj.spline->findNumberParam("twistDeg"))   desc.sweepParams.twistDeg = *v;
+            if (auto v = obj.spline->findBoolParam("capEnds"))      desc.sweepParams.capEnds = *v;
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Boolean) {
+            desc.kind = EntityKind::Boolean;
+            if (auto v = obj.spline->findNumberParam("op")) {
+                desc.booleanParams.op = static_cast<cad::BooleanOp>(std::clamp(std::lround(*v), 0l, 2l));
+            }
+        } else if (obj.spline.has_value() && obj.spline->data.has_value() &&
+                   (obj.spline->type == SplineShapeType::Spline ||
+                    (obj.spline->type == SplineShapeType::SplinePatch && meshIdx == kInvalidU32))) {
+            desc.kind = EntityKind::Spline;
+            SplineCageData scaled = *obj.spline->data;
+            for (auto& v : scaled.vertices) v.pos = v.pos * mmToSceneScale;
+            for (auto& s : scaled.segments) { s.ha = s.ha * mmToSceneScale; s.hb = s.hb * mmToSceneScale; }
+            desc.splineData.cage = std::move(scaled);
+            desc.splineData.isSurfacePatch = (obj.spline->type == SplineShapeType::SplinePatch);
+            if (auto fs = obj.spline->findNumberParam("fsubdivision")) {
+                desc.splineData.subdiv = static_cast<u32>(std::clamp(std::lround(*fs), 1l, 24l));
+            }
+            if (meshIdx == kInvalidU32) {
+                desc.localSphere = spline_edit::computeCageSphere(desc.splineData.cage);
+            }
         } else if (obj.type == 0u && meshIdx == kInvalidU32) {
             desc.kind = EntityKind::Group;
         } else {
@@ -1244,6 +1285,63 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     scene.evaluateHierarchy(jobs);
+
+    // Evaluate parametric CAD generators (Extrude/Lathe/Sweep/Boolean/SplinePatch) imported from HASH!
+    if (scene.hasCadGenerators()) {
+        std::vector<u32> rebuilt;
+        if (scene.evaluateCadGenerators(outMeshes, rebuilt)) {
+            outResult.importedMeshes += static_cast<u32>(rebuilt.size());
+        }
+    }
+
+    // Restore Timeline & Animation tracks from global binary FrameValue parameters (zero JSON!)
+    if (!merge && doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
+        if (const FrameValue* tlVal = doc.globalParameters->findKey("timeline")) {
+            auto& tl = scene.animation().timeline();
+            if (const FrameValue* v = tlVal->findKey("fps"))          tl.fps          = std::clamp(v->asNumber(60.0), 1.0, 240.0);
+            if (const FrameValue* v = tlVal->findKey("startFrame"))   tl.startFrame   = v->asNumber(0.0);
+            if (const FrameValue* v = tlVal->findKey("endFrame"))     tl.endFrame     = std::max(tl.startFrame + 1.0, v->asNumber(240.0));
+            if (const FrameValue* v = tlVal->findKey("currentFrame")) tl.currentFrame = std::clamp(v->asNumber(0.0), tl.startFrame, tl.endFrame);
+            if (const FrameValue* v = tlVal->findKey("loop"); v && v->kind == FrameValue::Kind::Bool) tl.loop = v->boolVal;
+        }
+        if (const FrameValue* trArr = doc.globalParameters->findKey("tracks"); trArr && trArr->kind == FrameValue::Kind::Array) {
+            for (const auto& tv : trArr->arrayVal) {
+                if (tv.kind != FrameValue::Kind::Object) continue;
+                const FrameValue* gVal = tv.findKey("target");
+                const FrameValue* cVal = tv.findKey("channel");
+                const FrameValue* kArr = tv.findKey("keys");
+                if (!gVal || gVal->kind != FrameValue::Kind::String || !cVal || !kArr || kArr->kind != FrameValue::Kind::Array) continue;
+                const auto tgOpt = Guid128::fromHex(gVal->strVal);
+                if (!tgOpt.has_value()) continue;
+                const Guid128 tg = *tgOpt;
+                const auto ch = static_cast<AnimChannelKind>(std::clamp(static_cast<i64>(std::llround(cVal->asNumber(0.0))), 0ll, 14ll));
+                AnimationTrack tr{};
+                tr.targetGuid = tg;
+                tr.channel    = ch;
+                for (const auto& kv : kArr->arrayVal) {
+                    if (kv.kind != FrameValue::Kind::Array || kv.arrayVal.size() < 3) continue;
+                    Keyframe kf{};
+                    kf.frame  = kv.arrayVal[0].asNumber(0.0);
+                    kf.value  = kv.arrayVal[1].asNumber(0.0);
+                    kf.interp = static_cast<InterpMode>(std::clamp(static_cast<i64>(std::llround(kv.arrayVal[2].asNumber(0.0))), 0ll, 2ll));
+                    if (kv.arrayVal.size() >= 8) {
+                        kf.inTangent   = {kv.arrayVal[3].asNumber(-5.0), kv.arrayVal[4].asNumber(0.0)};
+                        kf.outTangent  = {kv.arrayVal[5].asNumber( 5.0), kv.arrayVal[6].asNumber(0.0)};
+                        kf.autoTangent = (kv.arrayVal[7].asNumber(1.0) > 0.5);
+                    }
+                    tr.keys.push_back(kf);
+                }
+                if (!tr.keys.empty()) {
+                    tr.recomputeAutoTangents();
+                    scene.animation().tracksMut().push_back(std::move(tr));
+                }
+            }
+            if (scene.animation().hasTracks()) {
+                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                scene.evaluateHierarchy(jobs);
+            }
+        }
+    }
 
     if (!merge && outCamera && doc.camera.size() >= 6) {
         outResult.importedCamera = outCamera->fromHashCameraArray(doc.camera, mmToSceneScale);
@@ -1326,6 +1424,58 @@ bool exportSceneToHash(const SceneStore& scene,
     if (perspectiveCamera) {
         const auto camArr = perspectiveCamera->toHashCameraArray(sceneToMmScale);
         addF64(K::camera, camArr);
+    }
+
+    // Export Timeline & Animation tracks into root binary FrameValue (K::parameters, zero JSON!)
+    if (scene.animation().hasTracks()) {
+        auto makeNum = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
+        auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
+        auto makeBool = [](bool b) { FrameValue fv{}; fv.kind = FrameValue::Kind::Bool; fv.boolVal = b; return fv; };
+
+        const auto& tl = scene.animation().timeline();
+        FrameValue tlObj{};
+        tlObj.kind = FrameValue::Kind::Object;
+        tlObj.objectVal.emplace_back("fps", makeNum(tl.fps));
+        tlObj.objectVal.emplace_back("startFrame", makeNum(tl.startFrame));
+        tlObj.objectVal.emplace_back("endFrame", makeNum(tl.endFrame));
+        tlObj.objectVal.emplace_back("currentFrame", makeNum(tl.currentFrame));
+        tlObj.objectVal.emplace_back("loop", makeBool(tl.loop));
+
+        FrameValue tracksArr{};
+        tracksArr.kind = FrameValue::Kind::Array;
+        for (const auto& tr : scene.animation().tracks()) {
+            FrameValue tObj{};
+            tObj.kind = FrameValue::Kind::Object;
+            tObj.objectVal.emplace_back("target", makeStr(tr.targetGuid.toHex()));
+            tObj.objectVal.emplace_back("channel", makeNum(static_cast<f64>(tr.channel)));
+            FrameValue kArr{};
+            kArr.kind = FrameValue::Kind::Array;
+            for (const auto& kf : tr.keys) {
+                FrameValue row{};
+                row.kind = FrameValue::Kind::Array;
+                row.arrayVal.push_back(makeNum(kf.frame));
+                row.arrayVal.push_back(makeNum(kf.value));
+                row.arrayVal.push_back(makeNum(static_cast<f64>(kf.interp)));
+                row.arrayVal.push_back(makeNum(kf.inTangent.x));
+                row.arrayVal.push_back(makeNum(kf.inTangent.y));
+                row.arrayVal.push_back(makeNum(kf.outTangent.x));
+                row.arrayVal.push_back(makeNum(kf.outTangent.y));
+                row.arrayVal.push_back(makeNum(kf.autoTangent ? 1.0 : 0.0));
+                kArr.arrayVal.push_back(std::move(row));
+            }
+            tObj.objectVal.emplace_back("keys", std::move(kArr));
+            tracksArr.arrayVal.push_back(std::move(tObj));
+        }
+
+        FrameValue rootParams{};
+        rootParams.kind = FrameValue::Kind::Object;
+        rootParams.objectVal.emplace_back("timeline", std::move(tlObj));
+        rootParams.objectVal.emplace_back("tracks", std::move(tracksArr));
+
+        std::vector<u8> valBytes;
+        if (encodeFrameValue(rootParams, valBytes)) {
+            recs.push_back(RawHashRecord{K::parameters, RecordType::Value, 0, std::move(valBytes)});
+        }
     }
 
     const auto& guids    = scene.guids();
@@ -1483,6 +1633,80 @@ bool exportSceneToHash(const SceneStore& scene,
             }
         }
 
+        // Export authoring SPL1 spline/CAD generator blobs (never baking away parametric authoring!)
+        bool exportedAuthoringSpline = false;
+        if (kinds[i] == EntityKind::Spline) {
+            if (const SplineNodeData* sd = scene.splineData(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = sd->isSurfacePatch ? SplineShapeType::SplinePatch : SplineShapeType::Spline;
+                sb.params.push_back({"fsubdivision", static_cast<f64>(sd->subdiv)});
+                SplineCageData mmCage = sd->cage;
+                for (auto& v : mmCage.vertices) v.pos = v.pos * sceneToMmScale;
+                for (auto& s : mmCage.segments) { s.ha = s.ha * sceneToMmScale; s.hb = s.hb * sceneToMmScale; }
+                sb.data = std::move(mmCage);
+                std::vector<u8> blobBytes;
+                if (encodeSplineBlob(sb, blobBytes)) {
+                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
+                    exportedAuthoringSpline = true;
+                }
+            }
+        } else if (kinds[i] == EntityKind::Extrude) {
+            if (const cad::ExtrudeParams* ep = scene.extrudeParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Extrude;
+                sb.params.push_back({"depth", ep->depth * sceneToMmScale});
+                sb.params.push_back({"bevelSize", ep->bevelSize * sceneToMmScale});
+                sb.params.push_back({"bevelSegments", static_cast<f64>(ep->bevelSegments)});
+                sb.params.push_back({"capStart", ep->capStart});
+                sb.params.push_back({"capEnd", ep->capEnd});
+                sb.params.push_back({"subdiv", static_cast<f64>(ep->subdivPerCurve)});
+                std::vector<u8> blobBytes;
+                if (encodeSplineBlob(sb, blobBytes)) {
+                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
+                    exportedAuthoringSpline = true;
+                }
+            }
+        } else if (kinds[i] == EntityKind::Lathe) {
+            if (const cad::LatheParams* lp = scene.latheParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Lathe;
+                sb.params.push_back({"segments", static_cast<f64>(lp->segments)});
+                sb.params.push_back({"angleDeg", lp->angleDeg});
+                sb.params.push_back({"axis", static_cast<f64>(lp->axis)});
+                sb.params.push_back({"capEnds", lp->capEnds});
+                std::vector<u8> blobBytes;
+                if (encodeSplineBlob(sb, blobBytes)) {
+                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
+                    exportedAuthoringSpline = true;
+                }
+            }
+        } else if (kinds[i] == EntityKind::Sweep) {
+            if (const cad::SweepParams* sp = scene.sweepParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Sweep;
+                sb.params.push_back({"scaleStart", sp->scaleStart});
+                sb.params.push_back({"scaleEnd", sp->scaleEnd});
+                sb.params.push_back({"twistDeg", sp->twistDeg});
+                sb.params.push_back({"capEnds", sp->capEnds});
+                std::vector<u8> blobBytes;
+                if (encodeSplineBlob(sb, blobBytes)) {
+                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
+                    exportedAuthoringSpline = true;
+                }
+            }
+        } else if (kinds[i] == EntityKind::Boolean) {
+            if (const BooleanParams* bp = scene.booleanParams(eids[i])) {
+                SplineAuthoringBlob sb{};
+                sb.type = SplineShapeType::Boolean;
+                sb.params.push_back({"op", static_cast<f64>(bp->op)});
+                std::vector<u8> blobBytes;
+                if (encodeSplineBlob(sb, blobBytes)) {
+                    recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
+                    exportedAuthoringSpline = true;
+                }
+            }
+        }
+
         Mat4d localMm = locals[i];
         localMm.m[12] *= sceneToMmScale;
         localMm.m[13] *= sceneToMmScale;
@@ -1501,7 +1725,14 @@ bool exportSceneToHash(const SceneStore& scene,
             addF64(address(oid, K::pivot), packed);
         }
 
-        if (hasMesh) {
+        if (exportedAuthoringSpline) {
+            const Guid128 baseUid = entityMatGuid[i];
+            if (baseUid.isValid()) {
+                const Guid128 tagUid{oid.hi ^ 0x5441474D41544552ull, oid.lo ^ baseUid.lo ^ 0xA5A55A5Au};
+                addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
+                addIds(address(oid, K::tags), std::span<const Guid128>(&tagUid, 1));
+            }
+        } else if (hasMesh) {
             const CanonicalMesh& cm = meshes[mIdx];
             const size_t triCount = cm.indices.size() / 3;
 

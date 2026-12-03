@@ -79,6 +79,24 @@
   - `models/car.hash` **Wireframe-Only**: **0.262 ms GPU (3 820 GPU FPS)**.
   - `models/car.hash` **DXR 1.1 + DLSS-RR Quality**: **6.399 ms GPU (156.3 FPS)** (`DxrPathTrace = 0.186 ms`).
 
+### ✅ Этап 3.6 — Расширенное CAD-моделирование Frame: Интерактивные сплайны, Extrude/Lathe/Sweep, Boolean, Retopology, UV и Таймлайн (100% WASM-clean ядро)
+- **Интерактивное редактирование 3D-сплайнов (`src/geometry/spline_edit.{hpp,cpp}`, `TransformGizmo` Spline-drag, `EntityKind::Spline`):**
+  - 7 процедурных кубических Bezier-примитивов (`Circle`, `Square`, `NGon`, `Helix`, `LatheProfile`, `Arc`, `HollowProfile`) поверх канонического `SplineCageData` v4 (без конфликта с отложенным `SYNC-009` решателем `SplinePatch`).
+  - Точное разбиение де Кастельжо (`subdivideSegmentAt` по `Ctrl+Click` / кнопке `Split`, погрешность `< 1e-6`), симметричное C1/G1 редактирование ручек Bezier (`moveSplineHandle`), переключение hard↔smooth (`toggleVertexSmooth`), достройка точек (`Alt+Click` `appendSplinePoint`), экструзия сегментов в квад-клетки `sourceCells`, одиночный **Auto-Weld** вершин сплайна, удаление с очисткой последовательностей/клеток и оверлей кривых/ручек во вьюпорте с 3D Gizmo и Undo/Redo.
+- **Параметрические CAD-генераторы, CSG Boolean и Retopology (`src/geometry/cad_generators.{hpp,cpp}`, `mesh_boolean.{hpp,cpp}`, `retopology.{hpp,cpp}`):**
+  - Живые узлы `EntityKind::Extrude` (множественные контуры с автоматическими отверстиями через 2D ear-clipping + скруглённые/фасочные `bevelSize`/`bevelSegments`, живой скраб `Depth`/`Bevel`), `Lathe` (вращение по X/Y/Z с точной сваркой полюсов и крышками неполного угла), `Sweep` (Double-Reflection RMF без перекрутов Френе, скручивание `twistDeg` и сужение `scaleEnd`) и `Make Editable` (`C`) в 1 Undo.
+  - Точный 3D **CSG Boolean** (`Union` / `Subtract` / `Intersect`): BVH-ускоренное пересечение треугольников с выпуклым разбиением подполигонов, интерполяцией UV и палитр `K.faces`, быстрое обобщённое число витков (Jacobson Fast Winding Number) и разрешение компланарных граней (проверено на диагональном пересечении `U=1.875 / S=0.875 / I=0.125` и компланарном тесте `S=0.500`), плюс живой неразрушающий `EntityKind::Boolean` с автоматическим скрытием операндов.
+  - Кривизно-ориентированная **QEM Retopology** (Garland-Heckbert + дискретная средняя кривизна + сохранение 44° фасок и границ: `HeroTorusKnot 3072 → 1074 tris`), **Isotropic Remesh** с BVH-репроекцией на исходную поверхность, **Loop 1→4 Subdivision**, объёмосохраняющее сглаживание **Taubin** и сечение плоскостью **Plane Slice** с герметичной крышкой (`SliceVol = 0.500` / `0.250`).
+- **UV-развёртка, проекции и нативный UV Viewer (`src/geometry/uv_tools.{hpp,cpp}`, `EditorUi` клавиша `U`):**
+  - Угловая **Smart UV Unwrap** (сегментация островов по фаскам, оптимизация ориентации, упаковка полками в `[0,1]^2` без перекрытий и перевёрнутых треугольников: `26 islands, 68% cov, 0 flipped`), проекции `Box` (1000 мм), `Planar`, `Cylindrical` и `Spherical` (с починкой швов перехода `u = 0/1`), трансформация UV и диагностика.
+  - Встроенный нативный DX12 **UV Viewer** (`U`) с сеткой `[0..1]^2`, текстурным свотчем из `MaterialSystem`, подсветкой выделенных граней и кнопками проекций в 1 Undo.
+- **Ключевая 60 fps анимация, Таймлайн, Кривые и HASH-персистентность (`src/scene/animation.{hpp,cpp}`, `hash_codec.cpp`, `EditorUi` клавиша `T`):**
+  - Каналы PSR + `LightIntensity` + `ExtrudeDepth` + материалы (`CubicBezier` с монотонными касательными Fritsch-Carlson / `Linear` / `Step`), 3D **Motion Path** оверлей траектории и ключевых кадров во вьюпорте, `Set Key (K)` / `Play (Shift+Space)` с сохранением playhead при Undo/Redo, интерактивный скраббер таймлайна и встроенный график X/Y/Z кривых (`Curves`), а также бинарный round-trip `SPL1` (сплайны/генераторы) и `FrameValue` треков анимации в `.hash` (0 JSON).
+- **Эталонные замеры Этапа 3.6 на RTX 3060 (1440×860):**
+  - 500 000 объектов (`Solid+Wire`, exact `LOD0`, полный обновлённый UI): **1.748 ms GPU (572.1 FPS)**, `NativeUI = 0.052 ms` — без регрессии.
+  - `models/car.hash` 4-панельный **Quad-View**: **0.384 ms GPU (2 601.6 FPS)**, `NativeUI = 0.071 ms`.
+  - Все тесты `frame_tests.exe` (0 ошибок) + `node tests/web-sync-contract.mjs` (pass) + 0 Win32/DX12 заголовков в WASM-clean ядрах.
+
 ---
 
 ## 🎯 СЛЕДУЮЩИЙ ЭТАП (когда пользователь подтвердит готовность `SplinePatch` / `Neira`)

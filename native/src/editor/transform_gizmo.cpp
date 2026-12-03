@@ -891,6 +891,176 @@ void TransformGizmo::cancelComponentDrag(CanonicalMesh& mesh) {
 }
 
 // =============================================================================
+// Interactive Spline-Mode Drag Lifecycle
+// =============================================================================
+
+bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
+                                     EntityId ownerId,
+                                     const spline_edit::SplineSelection& sel,
+                                     const ViewportCamera& cam,
+                                     u32 viewW,
+                                     u32 viewH,
+                                     f32 uiScale,
+                                     f32 mouseX,
+                                     f32 mouseY) {
+    if (!scene.isAlive(ownerId) || sel.empty()) return false;
+    const SplineNodeData* sd = scene.splineData(ownerId);
+    if (!sd || sd->cage.vertices.empty()) return false;
+
+    const u32 slot = scene.toDense(ownerId);
+    const Mat4d& ownerWorld = scene.worldTransforms()[slot];
+
+    Vec3d pivotWorld{};
+    bool allowRotScale = false;
+    if (!spline_edit::computeSplineSelectionFrame(sd->cage, sel, ownerWorld, pivotWorld, allowRotScale)) return false;
+
+    const Mat4d basis = (coordSpace_ == CoordSpace::Object) ? Mat4d::polarDecomposeBasis(ownerWorld) : Mat4d::identity();
+    const GizmoPart part = hitTestFrame(pivotWorld, basis, allowRotScale, allowRotScale, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    if (part == GizmoPart::None) return false;
+
+    startPivotWorld_   = pivotWorld;
+    startBasis_        = basis;
+    frozenSigns_       = computeReflectionSigns(startPivotWorld_, startBasis_, cam);
+    activePart_        = part;
+    dragging_          = true;
+    splineDrag_        = true;
+    componentDrag_     = false;
+    hasSnapTarget_     = false;
+    moved_             = false;
+    startMouseX_       = mouseX;
+    startMouseY_       = mouseY;
+    startWorldSize_    = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
+    compOwnerId_       = ownerId;
+    compOwnerWorld_    = ownerWorld;
+    compOwnerWorldInv_ = Mat4d::inverseAffine(ownerWorld);
+    splineBeforeData_  = *sd;
+
+    splineBeforePos_.resize(sd->cage.vertices.size());
+    for (size_t i = 0; i < sd->cage.vertices.size(); ++i) splineBeforePos_[i] = sd->cage.vertices[i].pos;
+    splineBeforeHandles_.resize(sd->cage.segments.size());
+    for (size_t i = 0; i < sd->cage.segments.size(); ++i) {
+        splineBeforeHandles_[i] = {sd->cage.segments[i].ha, sd->cage.segments[i].hb};
+    }
+
+    const auto affVerts = sel.affectedVertices(sd->cage);
+    splineSingleVertex_  = !sel.activeHandle.isValid() && affVerts.size() == 1;
+    splineSingleVertIdx_ = splineSingleVertex_ ? affVerts[0] : kInvalidU32;
+
+    Vec3d rayO{}, rayD{};
+    cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
+    switch (part) {
+    case GizmoPart::MoveX: case GizmoPart::MoveY: case GizmoPart::MoveZ:
+    case GizmoPart::ScaleX: case GizmoPart::ScaleY: case GizmoPart::ScaleZ: {
+        const int ai = axisIndexForPart(part);
+        startAxisParam_ = closestParamOnAxis(rayO, rayD, startPivotWorld_, basisAxis(startBasis_, ai) * frozenSigns_[ai]);
+        break;
+    }
+    case GizmoPart::PlaneXY: case GizmoPart::PlaneXZ: case GizmoPart::PlaneYZ: {
+        const int normalAxis = (part == GizmoPart::PlaneXY) ? 2 : ((part == GizmoPart::PlaneXZ) ? 1 : 0);
+        if (!intersectRayPlane(rayO, rayD, startPivotWorld_, basisAxis(startBasis_, normalAxis), startPlaneHit_)) {
+            startPlaneHit_ = startPivotWorld_;
+        }
+        break;
+    }
+    case GizmoPart::RotateX: case GizmoPart::RotateY: case GizmoPart::RotateZ: {
+        const int ai = axisIndexForPart(part);
+        const Vec3d planeN = basisAxis(startBasis_, ai);
+        Vec3d hit{};
+        if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit)) {
+            const Vec3d rel = hit - startPivotWorld_;
+            startAngleRad_ = std::atan2(dot(rel, basisAxis(startBasis_, (ai + 2) % 3)),
+                                        dot(rel, basisAxis(startBasis_, (ai + 1) % 3)));
+        } else {
+            startAngleRad_ = 0.0;
+        }
+        break;
+    }
+    default: break;
+    }
+    return true;
+}
+
+bool TransformGizmo::updateSplineDrag(SceneStore& scene,
+                                      const spline_edit::SplineSelection& sel,
+                                      const ViewportCamera& cam,
+                                      u32 viewW,
+                                      u32 viewH,
+                                      f32 mouseX,
+                                      f32 mouseY,
+                                      bool tempQuantize,
+                                      std::span<const CanonicalMesh> allMeshes) {
+    if (!dragging_ || !splineDrag_ || !scene.isAlive(compOwnerId_)) return false;
+    SplineNodeData* sd = scene.splineDataMut(compOwnerId_);
+    if (!sd) return false;
+
+    const bool useQ = quantizeEnabled_ || (tempQuantize && !snapEnabled_);
+    const bool useS = snapEnabled_ && !useQ;
+
+    Mat4d worldDelta = Mat4d::identity();
+    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta);
+    if (valid) moved_ = true;
+
+    const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
+    spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineBeforeHandles_, localDelta);
+    return valid;
+}
+
+bool TransformGizmo::endSplineDrag(SceneStore& scene,
+                                   spline_edit::SplineSelection& sel,
+                                   u32* outAutoWeldedVert) {
+    if (!dragging_ || !splineDrag_) return false;
+    dragging_      = false;
+    splineDrag_    = false;
+    hasSnapTarget_ = false;
+    activePart_    = GizmoPart::None;
+
+    if (!moved_ || !scene.isAlive(compOwnerId_)) {
+        splineBeforePos_.clear();
+        splineBeforeHandles_.clear();
+        moved_ = false;
+        return false;
+    }
+
+    SplineNodeData* sd = scene.splineDataMut(compOwnerId_);
+    if (!sd) return false;
+
+    u32 weldedDest = kInvalidU32;
+    if (splineSingleVertex_ && splineSingleVertIdx_ != kInvalidU32) {
+        weldedDest = spline_edit::autoWeldSplineVertex(sd->cage, splineSingleVertIdx_);
+        if (weldedDest != kInvalidU32) {
+            sel.vertices = {weldedDest};
+            sel.segments.clear();
+            sel.activeHandle.clear();
+        }
+    }
+    if (outAutoWeldedVert) *outAutoWeldedVert = weldedDest;
+
+    SplineNodeData afterData = *sd;
+    // Restore beforeData momentarily so setSplineData(..., true) records exact before -> after Undo!
+    scene.setSplineData(compOwnerId_, splineBeforeData_, false);
+    scene.setSplineData(compOwnerId_, afterData, true);
+
+    splineBeforePos_.clear();
+    splineBeforeHandles_.clear();
+    moved_ = false;
+    return true;
+}
+
+void TransformGizmo::cancelSplineDrag(SceneStore& scene) {
+    if (!dragging_ || !splineDrag_) return;
+    if (scene.isAlive(compOwnerId_)) {
+        scene.setSplineData(compOwnerId_, splineBeforeData_, false);
+    }
+    splineBeforePos_.clear();
+    splineBeforeHandles_.clear();
+    dragging_      = false;
+    splineDrag_    = false;
+    hasSnapTarget_ = false;
+    activePart_    = GizmoPart::None;
+    moved_         = false;
+}
+
+// =============================================================================
 // Draw List Builder (Perspective & Orthographic, Object & Component modes + Snap indicator)
 // =============================================================================
 

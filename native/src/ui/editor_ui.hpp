@@ -4,7 +4,9 @@
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/transform_gizmo.hpp"
+#include "geometry/canonical_mesh.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/uv_tools.hpp"
 #include "gpu/dx12_context.hpp"
 #include "gpu/streamline_bridge.hpp"
 #include "gpu/win32_window.hpp"
@@ -107,6 +109,33 @@ enum class EditorHostEvent : u32 {
     RescaleUp,
     RescaleDown,
     AutoPivot,
+    CreateSplineCircle,
+    CreateSplineSquare,
+    CreateSplineHelix,
+    CreateExtrude,
+    CreateLathe,
+    CreateSweep,
+    CreateBoolean,
+    SplineToggleSmooth,
+    SplineSubdivideSeg,
+    SplineExtrudeSeg,
+    SplineDeleteSel,
+    MeshRetopoQem,
+    MeshIsotropicRemesh,
+    MeshSubdivide,
+    MeshTaubinSmooth,
+    MeshSlicePlane,
+    UvSmartUnwrap,
+    UvProjectBox,
+    UvProjectPlanar,
+    UvProjectCylindrical,
+    UvProjectSpherical,
+    AnimSetKey,
+    AnimDeleteKey,
+    AnimTogglePlay,
+    AnimToggleLoop,
+    AnimPrevKey,
+    AnimNextKey,
 };
 
 struct ViewportPaneOverlay {
@@ -167,13 +196,20 @@ public:
                                   const editor::GizmoDrawList& gizmoDrawList,
                                   const editor::GizmoDrawList& componentOverlay,
                                   bool showMarqueeRect,
-                                  Vec4f marqueeRectPx);
+                                  Vec4f marqueeRectPx,
+                                  std::span<const CanonicalMesh> meshes = {},
+                                  const mesh_edit::ComponentSelection* compSel = nullptr);
 
     bool isEditingText() const { return editFieldId_ != 0; }
     bool isScrubbing() const { return scrubFieldId_ != 0; }
     bool wantsMouse(const YogaUiContext& yoga) const {
-        return yoga.wantsMouse() || scrubFieldId_ != 0 || scrollbarDragging_;
+        return yoga.wantsMouse() || scrubFieldId_ != 0 || scrollbarDragging_ || timelineDragging_;
     }
+
+    void toggleTimeline() { showTimeline_ = !showTimeline_; }
+    void toggleUvViewer() { showUvViewer_ = !showUvViewer_; }
+    bool isTimelineVisible() const { return showTimeline_; }
+    bool isUvViewerVisible() const { return showUvViewer_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
@@ -193,6 +229,9 @@ private:
         kMatIor   = 16, kMatSss = 17,
         kLightInt = 18, kLightRad = 19,
         kClnSpace = 20,
+        kExtDepth = 21, kExtBevel = 22,
+        kLatAngle = 23,
+        kSwpTwist = 24, kSwpScale = 25,
     };
 
     struct BrowserRow {
@@ -237,8 +276,12 @@ private:
     f64                     browserScrollRows_  = 0.0;
     u32                     browserVisibleRows_ = 22;
     bool                    scrollbarDragging_  = false;
+    bool                    timelineDragging_   = false;
     bool                    showBrowser_        = true;
     bool                    showInspector_      = true;
+    bool                    showTimeline_       = false;
+    bool                    showCurves_         = false;
+    bool                    showUvViewer_       = false;
     bool                    flatFastPath_       = false;
     u64                     cachedTreeRev_      = 0;
     bool                    treeDirty_          = true;
@@ -267,10 +310,11 @@ private:
     bool           scrubMutated_      = false;
     MaterialRecord scrubBeforeMat_{};
 
-    // Cached layout rects for wheel/scrollbar hit checks
+    // Cached layout rects for wheel/scrollbar/timeline hit checks
     Vec4f lastBrowserListRect_{};
     Vec4f lastScrollbarRect_{};
     Vec4f lastMatShelfRect_{};
+    Vec4f lastTimelineTrackRect_{};
 };
 
 } // namespace frame::ui

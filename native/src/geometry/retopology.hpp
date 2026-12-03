@@ -1,0 +1,52 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+
+namespace frame::cad {
+
+struct RetopoParams {
+    u32  targetTriangles   = 0;     // If 0, computed from `targetRatio * inputTriangles`
+    f32  targetRatio       = 0.5f;  // Fraction of original triangles (0.05 .. 1.0)
+    f32  curvatureWeight   = 2.0f;  // Scales QEM cost by discrete mean curvature to preserve fillets/details
+    bool preserveHardEdges = true;  // Strong plane penalty along edges > creaseAngleDeg
+    bool preserveBoundary  = true;  // Strong plane penalty along open mesh boundary edges
+    u32  smoothIterations  = 0;     // Optional post-retopo Taubin volume-preserving smooth passes
+};
+
+// Curvature-guided Garland-Heckbert QEM Retopology / Decimation respecting 44° CAD creases, boundaries & UVs.
+bool retopologizeQem(const CanonicalMesh& input,
+                     const RetopoParams& params,
+                     CanonicalMesh& outMesh);
+
+// Botsch-Kobbelt Isotropic Curvature-Aware Remeshing (split/collapse/flip/tangential smooth + BVH surface reprojection).
+bool isotropicRemesh(const CanonicalMesh& input,
+                     f32 targetEdgeLength,
+                     u32 iterations,
+                     bool preserveHardEdges,
+                     CanonicalMesh& outMesh);
+
+// 1-to-4 Triangle Subdivision (flat CAD subdivision or smooth Loop subdivision with crease/boundary preservation).
+bool subdivideMesh(const CanonicalMesh& input,
+                   u32 levels,
+                   bool smoothLoop,
+                   CanonicalMesh& outMesh);
+
+// Volume-preserving Taubin (lambda / mu) low-pass mesh smoothing without shrinking CAD bounds.
+bool smoothMeshTaubin(CanonicalMesh& mesh,
+                      u32 iterations = 3,
+                      f32 lambda = 0.45f,
+                      f32 mu = -0.47f,
+                      bool preserveBoundary = true);
+
+// Exact Polygon Line Cut / Plane Slice: splits triangles crossing plane (planePoint, planeNormal),
+// optionally keeps only the positive half-space and/or caps the open cross-section!
+bool sliceMeshWithPlane(const CanonicalMesh& input,
+                        Vec3f planePoint,
+                        Vec3f planeNormal,
+                        bool discardNegativeHalf,
+                        bool capCut,
+                        CanonicalMesh& outMesh);
+
+} // namespace frame::cad

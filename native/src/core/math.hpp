@@ -19,6 +19,19 @@ struct Vec2f {
     constexpr Vec2f operator*(f32 s) const { return {x * s, y * s}; }
 };
 
+struct Vec2d {
+    f64 x = 0.0, y = 0.0;
+    constexpr Vec2d operator+(Vec2d r) const { return {x + r.x, y + r.y}; }
+    constexpr Vec2d operator-(Vec2d r) const { return {x - r.x, y - r.y}; }
+    constexpr Vec2d operator-() const { return {-x, -y}; }
+    constexpr Vec2d operator*(f64 s) const { return {x * s, y * s}; }
+    constexpr Vec2f toFloat() const { return {static_cast<f32>(x), static_cast<f32>(y)}; }
+};
+
+inline f64 dot(Vec2d a, Vec2d b) { return a.x * b.x + a.y * b.y; }
+inline f64 cross2(Vec2d a, Vec2d b) { return a.x * b.y - a.y * b.x; }
+inline f64 length(Vec2d v) { return std::sqrt(dot(v, v)); }
+
 struct Vec3f {
     f32 x = 0.0f, y = 0.0f, z = 0.0f;
     constexpr Vec3f operator+(Vec3f r) const { return {x + r.x, y + r.y, z + r.z}; }

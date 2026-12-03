@@ -1,0 +1,1198 @@
+#include "geometry/spline_edit.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace frame::spline_edit {
+
+namespace {
+
+template <typename T>
+void insertUniqueSorted(std::vector<T>& v, const T& val) {
+    auto it = std::lower_bound(v.begin(), v.end(), val);
+    if (it == v.end() || !(*it == val)) v.insert(it, val);
+}
+
+template <typename T>
+void toggleSorted(std::vector<T>& v, const T& val) {
+    auto it = std::lower_bound(v.begin(), v.end(), val);
+    if (it != v.end() && *it == val) v.erase(it);
+    else v.insert(it, val);
+}
+
+std::string nextIdStr(SplineCageData& cage, const char* prefix) {
+    return std::string(prefix) + std::to_string(cage.nextId++);
+}
+
+Vec3d mapPlane2D(f64 u, f64 v, u8 planeAxis) {
+    switch (planeAxis) {
+    case 0:  return {0.0, v, u}; // YZ plane
+    case 1:  return {u, 0.0, v}; // XZ plane
+    case 2:
+    default: return {u, v, 0.0}; // XY plane
+    }
+}
+
+f32 distSqPtToSeg2D(Vec2f p, Vec2f a, Vec2f b, f32& outT) {
+    const Vec2f ab = b - a;
+    const f32 len2 = ab.x * ab.x + ab.y * ab.y;
+    if (len2 < 1e-8f) {
+        outT = 0.0f;
+        const Vec2f d = p - a;
+        return d.x * d.x + d.y * d.y;
+    }
+    const f32 t = std::clamp(((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2, 0.0f, 1.0f);
+    outT = t;
+    const Vec2f q = a + ab * t;
+    const Vec2f d = p - q;
+    return d.x * d.x + d.y * d.y;
+}
+
+void rebuildSequenceSegmentList(SplineCageData& cage, u32 oldSegIdx, u32 newSegIdx) {
+    for (auto& seq : cage.sequences) {
+        for (size_t i = 0; i < seq.segments.size(); ++i) {
+            if (seq.segments[i] == oldSegIdx) {
+                // Determine direction of oldSegIdx inside sequence
+                bool reversedInSeq = false;
+                if (i == 0 && seq.first != kInvalidU32) {
+                    reversedInSeq = (cage.segments[oldSegIdx].a != seq.first);
+                } else if (i > 0) {
+                    const auto& prev = cage.segments[seq.segments[i - 1]];
+                    // If prev ends at newSeg.b (old cur.b), then cur was traversed reversed
+                    if (prev.b == cage.segments[newSegIdx].b || prev.a == cage.segments[newSegIdx].b) {
+                        reversedInSeq = true;
+                    }
+                }
+                if (reversedInSeq) {
+                    seq.segments.insert(seq.segments.begin() + static_cast<ptrdiff_t>(i), newSegIdx);
+                } else {
+                    seq.segments.insert(seq.segments.begin() + static_cast<ptrdiff_t>(i + 1), newSegIdx);
+                }
+                break;
+            }
+        }
+    }
+}
+
+} // namespace
+
+void SplineSelection::selectVertex(u32 vIdx, bool add, bool toggle) {
+    activeHandle.clear();
+    if (!add && !toggle) {
+        vertices.clear();
+        segments.clear();
+    }
+    if (toggle) toggleSorted(vertices, vIdx);
+    else        insertUniqueSorted(vertices, vIdx);
+}
+
+void SplineSelection::selectSegment(u32 sIdx, bool add, bool toggle) {
+    activeHandle.clear();
+    if (!add && !toggle) {
+        vertices.clear();
+        segments.clear();
+    }
+    if (toggle) toggleSorted(segments, sIdx);
+    else        insertUniqueSorted(segments, sIdx);
+}
+
+void SplineSelection::selectHandle(SplineHandleRef h) {
+    activeHandle = h;
+}
+
+std::vector<u32> SplineSelection::affectedVertices(const SplineCageData& cage) const {
+    std::vector<u32> out = vertices;
+    for (u32 si : segments) {
+        if (si >= cage.segments.size()) continue;
+        insertUniqueSorted(out, cage.segments[si].a);
+        insertUniqueSorted(out, cage.segments[si].b);
+    }
+    return out;
+}
+
+// =============================================================================
+// Procedural CAD Spline Primitives
+// =============================================================================
+
+SplineCageData makeCircleSpline(f64 radius, u8 planeAxis) {
+    SplineCageData cage{};
+    cage.version = 4;
+    const f64 r = std::max(radius, 1e-4);
+    const f64 k = r * 0.5522847498307933984; // 4*(sqrt(2)-1)/3 exact cubic Bezier circle constant
+
+    const Vec3d pts[4] = {
+        mapPlane2D( r,  0.0, planeAxis),
+        mapPlane2D( 0.0, r,  planeAxis),
+        mapPlane2D(-r,  0.0, planeAxis),
+        mapPlane2D( 0.0,-r,  planeAxis),
+    };
+    const Vec3d tang[4] = {
+        mapPlane2D( 0.0,  k, planeAxis),
+        mapPlane2D(-k,  0.0, planeAxis),
+        mapPlane2D( 0.0, -k, planeAxis),
+        mapPlane2D( k,  0.0, planeAxis),
+    };
+
+    for (u32 i = 0; i < 4; ++i) {
+        cage.vertices.push_back({nextIdStr(cage, "v"), pts[i]});
+    }
+
+    SplineSequence seq{};
+    seq.id     = nextIdStr(cage, "q");
+    seq.closed = true;
+    seq.first  = 0;
+
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 j = (i + 1u) % 4u;
+        SplineSegment seg{};
+        seg.id       = nextIdStr(cage, "s");
+        seg.a        = i;
+        seg.b        = j;
+        seg.ha       = tang[i];
+        seg.hb       = -tang[j];
+        seg.sequence = seq.id;
+        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+        cage.segments.push_back(std::move(seg));
+    }
+    cage.sequences.push_back(std::move(seq));
+    return cage;
+}
+
+SplineCageData makeSquareSpline(f64 width, f64 height, f64 cornerRadius, u8 planeAxis) {
+    SplineCageData cage{};
+    cage.version = 4;
+    const f64 hw = std::max(width * 0.5, 1e-4);
+    const f64 hh = std::max(height * 0.5, 1e-4);
+    const f64 cr = std::clamp(cornerRadius, 0.0, std::min(hw, hh) * 0.99);
+
+    SplineSequence seq{};
+    seq.id     = nextIdStr(cage, "q");
+    seq.closed = true;
+    seq.first  = 0;
+
+    if (cr < 1e-5) {
+        const Vec3d pts[4] = {
+            mapPlane2D(-hw, -hh, planeAxis),
+            mapPlane2D( hw, -hh, planeAxis),
+            mapPlane2D( hw,  hh, planeAxis),
+            mapPlane2D(-hw,  hh, planeAxis),
+        };
+        for (u32 i = 0; i < 4; ++i) cage.vertices.push_back({nextIdStr(cage, "v"), pts[i]});
+        for (u32 i = 0; i < 4; ++i) {
+            SplineSegment seg{};
+            seg.id       = nextIdStr(cage, "s");
+            seg.a        = i;
+            seg.b        = (i + 1u) % 4u;
+            seg.sequence = seq.id;
+            seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+            cage.segments.push_back(std::move(seg));
+        }
+    } else {
+        const f64 k = cr * 0.5522847498307933984;
+        struct CornerPt { Vec2d p; Vec2d outH; Vec2d inH; };
+        // CCW rounded rectangle with 8 vertices (4 straight edges + 4 cubic arcs)
+        const Vec2d pts[8] = {
+            {-hw + cr, -hh}, { hw - cr, -hh},
+            { hw, -hh + cr}, { hw,  hh - cr},
+            { hw - cr,  hh}, {-hw + cr,  hh},
+            {-hw,  hh - cr}, {-hw, -hh + cr},
+        };
+        const Vec2d arcHa[4] = {{ k, 0.0}, {0.0,  k}, {-k, 0.0}, {0.0, -k}};
+        const Vec2d arcHb[4] = {{0.0, -k}, { k, 0.0}, {0.0,  k}, {-k, 0.0}};
+
+        for (u32 i = 0; i < 8; ++i) {
+            cage.vertices.push_back({nextIdStr(cage, "v"), mapPlane2D(pts[i].x, pts[i].y, planeAxis)});
+        }
+        for (u32 i = 0; i < 8; ++i) {
+            SplineSegment seg{};
+            seg.id       = nextIdStr(cage, "s");
+            seg.a        = i;
+            seg.b        = (i + 1u) % 8u;
+            seg.sequence = seq.id;
+            if ((i & 1u) == 1u) {
+                const u32 cIdx = i >> 1u;
+                seg.ha = mapPlane2D(arcHa[cIdx].x, arcHa[cIdx].y, planeAxis);
+                seg.hb = mapPlane2D(arcHb[cIdx].x, arcHb[cIdx].y, planeAxis);
+            }
+            seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+            cage.segments.push_back(std::move(seg));
+        }
+    }
+
+    cage.sequences.push_back(std::move(seq));
+    return cage;
+}
+
+SplineCageData makeNGonSpline(f64 radius, u32 sides, u8 planeAxis) {
+    SplineCageData cage{};
+    cage.version = 4;
+    const u32 n = std::clamp(sides, 3u, 64u);
+    const f64 r = std::max(radius, 1e-4);
+
+    SplineSequence seq{};
+    seq.id     = nextIdStr(cage, "q");
+    seq.closed = true;
+    seq.first  = 0;
+
+    for (u32 i = 0; i < n; ++i) {
+        const f64 ang = (2.0 * kPiD * static_cast<f64>(i)) / static_cast<f64>(n);
+        cage.vertices.push_back({nextIdStr(cage, "v"), mapPlane2D(r * std::cos(ang), r * std::sin(ang), planeAxis)});
+    }
+    for (u32 i = 0; i < n; ++i) {
+        SplineSegment seg{};
+        seg.id       = nextIdStr(cage, "s");
+        seg.a        = i;
+        seg.b        = (i + 1u) % n;
+        seg.sequence = seq.id;
+        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+        cage.segments.push_back(std::move(seg));
+    }
+    cage.sequences.push_back(std::move(seq));
+    return cage;
+}
+
+SplineCageData makeHelixSpline(f64 radius, f64 height, f64 turns, u32 ptsPerTurn) {
+    SplineCageData cage{};
+    cage.version = 4;
+    const f64 r   = std::max(radius, 1e-4);
+    const f64 trn = std::max(turns, 0.25);
+    const u32 ppt = std::clamp(ptsPerTurn, 4u, 32u);
+    const u32 totalSteps = std::max<u32>(static_cast<u32>(std::ceil(trn * static_cast<f64>(ppt))), 4u);
+    const f64 totalAng   = trn * 2.0 * kPiD;
+    const f64 dAng       = totalAng / static_cast<f64>(totalSteps);
+    const f64 dyPerRad   = height / totalAng;
+
+    SplineSequence seq{};
+    seq.id     = nextIdStr(cage, "q");
+    seq.closed = false;
+    seq.first  = 0;
+
+    std::vector<Vec3d> derivs(totalSteps + 1);
+    for (u32 i = 0; i <= totalSteps; ++i) {
+        const f64 ang = dAng * static_cast<f64>(i);
+        const f64 c   = std::cos(ang);
+        const f64 s   = std::sin(ang);
+        cage.vertices.push_back({nextIdStr(cage, "v"), {r * c, dyPerRad * ang, r * s}});
+        derivs[i] = {-r * s * (dAng / 3.0), dyPerRad * (dAng / 3.0), r * c * (dAng / 3.0)};
+    }
+    for (u32 i = 0; i < totalSteps; ++i) {
+        SplineSegment seg{};
+        seg.id       = nextIdStr(cage, "s");
+        seg.a        = i;
+        seg.b        = i + 1u;
+        seg.ha       = derivs[i];
+        seg.hb       = -derivs[i + 1u];
+        seg.sequence = seq.id;
+        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+        cage.segments.push_back(std::move(seg));
+    }
+    cage.sequences.push_back(std::move(seq));
+    return cage;
+}
+
+SplineCageData makeLatheProfileSpline(f64 radius, f64 height) {
+    SplineCageData cage{};
+    cage.version = 4;
+    const f64 r = std::max(radius, 0.1);
+    const f64 h = std::max(height, 0.2);
+
+    // Classic smooth vase / goblet profile in XY plane (X >= 0, revolves around Y axis)
+    const Vec3d pts[5] = {
+        {0.0,     0.0,      0.0},
+        {r * 0.7, 0.0,      0.0},
+        {r * 1.0, h * 0.38, 0.0},
+        {r * 0.45,h * 0.76, 0.0},
+        {r * 0.65,h,        0.0},
+    };
+    const Vec3d ha[4] = {
+        {r * 0.25, 0.0,      0.0},
+        {r * 0.28, h * 0.12, 0.0},
+        {-r * 0.05,h * 0.18, 0.0},
+        {0.0,      h * 0.10, 0.0},
+    };
+    const Vec3d hb[4] = {
+        {-r * 0.25, 0.0,      0.0},
+        {r * 0.08, -h * 0.14, 0.0},
+        {r * 0.10, -h * 0.14, 0.0},
+        {-r * 0.08,-h * 0.06, 0.0},
+    };
+
+    SplineSequence seq{};
+    seq.id     = nextIdStr(cage, "q");
+    seq.closed = false;
+    seq.first  = 0;
+
+    for (u32 i = 0; i < 5; ++i) cage.vertices.push_back({nextIdStr(cage, "v"), pts[i]});
+    for (u32 i = 0; i < 4; ++i) {
+        SplineSegment seg{};
+        seg.id       = nextIdStr(cage, "s");
+        seg.a        = i;
+        seg.b        = i + 1u;
+        seg.ha       = ha[i];
+        seg.hb       = hb[i];
+        seg.sequence = seq.id;
+        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+        cage.segments.push_back(std::move(seg));
+    }
+    cage.sequences.push_back(std::move(seq));
+    return cage;
+}
+
+SplineCageData makeArcSpline(f64 radius, f64 startAngleDeg, f64 endAngleDeg, u8 planeAxis) {
+    SplineCageData cage{};
+    cage.version = 4;
+    const f64 r = std::max(radius, 1e-4);
+    const f64 a0 = startAngleDeg * (kPiD / 180.0);
+    const f64 a1 = endAngleDeg * (kPiD / 180.0);
+    const f64 span = a1 - a0;
+    const u32 segs = std::clamp<u32>(static_cast<u32>(std::ceil(std::abs(span) / (kPiD * 0.5))), 1u, 16u);
+    const f64 dA   = span / static_cast<f64>(segs);
+    const f64 k    = r * (4.0 / 3.0) * std::tan(dA * 0.25);
+
+    SplineSequence seq{};
+    seq.id     = nextIdStr(cage, "q");
+    seq.closed = false;
+    seq.first  = 0;
+
+    for (u32 i = 0; i <= segs; ++i) {
+        const f64 a = a0 + dA * static_cast<f64>(i);
+        cage.vertices.push_back({nextIdStr(cage, "v"), mapPlane2D(r * std::cos(a), r * std::sin(a), planeAxis)});
+    }
+    for (u32 i = 0; i < segs; ++i) {
+        const f64 aa = a0 + dA * static_cast<f64>(i);
+        const f64 ab = a0 + dA * static_cast<f64>(i + 1u);
+        SplineSegment seg{};
+        seg.id       = nextIdStr(cage, "s");
+        seg.a        = i;
+        seg.b        = i + 1u;
+        seg.ha       = mapPlane2D(-k * std::sin(aa),  k * std::cos(aa), planeAxis);
+        seg.hb       = mapPlane2D( k * std::sin(ab), -k * std::cos(ab), planeAxis);
+        seg.sequence = seq.id;
+        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+        cage.segments.push_back(std::move(seg));
+    }
+    cage.sequences.push_back(std::move(seq));
+    return cage;
+}
+
+SplineCageData makeSplineWithHole(f64 outerRadius, f64 innerRadius, u8 planeAxis) {
+    SplineCageData outer = makeSquareSpline(outerRadius * 2.0, outerRadius * 2.0, outerRadius * 0.18, planeAxis);
+    SplineCageData inner = makeCircleSpline(std::min(innerRadius, outerRadius * 0.8), planeAxis);
+
+    const u32 vOff = static_cast<u32>(outer.vertices.size());
+    const u32 sOff = static_cast<u32>(outer.segments.size());
+
+    for (auto& v : inner.vertices) {
+        v.id = nextIdStr(outer, "v");
+        outer.vertices.push_back(std::move(v));
+    }
+    SplineSequence seq{};
+    seq.id     = nextIdStr(outer, "q");
+    seq.closed = true;
+    seq.first  = vOff;
+    for (auto& s : inner.segments) {
+        s.id       = nextIdStr(outer, "s");
+        s.a       += vOff;
+        s.b       += vOff;
+        s.sequence = seq.id;
+        seq.segments.push_back(static_cast<u32>(outer.segments.size()));
+        outer.segments.push_back(std::move(s));
+    }
+    (void)sOff;
+    outer.sequences.push_back(std::move(seq));
+    return outer;
+}
+
+// =============================================================================
+// Cubic Bezier Evaluation, Sampling & Bounds
+// =============================================================================
+
+Vec3d evalCubic(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t) {
+    const f64 u  = 1.0 - t;
+    const f64 u2 = u * u;
+    const f64 t2 = t * t;
+    const Vec3d c1 = p0 + h0Rel;
+    const Vec3d c2 = p1 + h1Rel;
+    return p0 * (u2 * u) + c1 * (3.0 * u2 * t) + c2 * (3.0 * u * t2) + p1 * (t2 * t);
+}
+
+Vec3d evalCubicDeriv(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t) {
+    const f64 u = 1.0 - t;
+    const Vec3d c1 = p0 + h0Rel;
+    const Vec3d c2 = p1 + h1Rel;
+    return (c1 - p0) * (3.0 * u * u) + (c2 - c1) * (6.0 * u * t) + (p1 - c2) * (3.0 * t * t);
+}
+
+void sampleSegment(const SplineCageData& cage, u32 segIdx, u32 subdiv, std::vector<Vec3d>& outPts) {
+    if (segIdx >= cage.segments.size()) return;
+    const auto& seg = cage.segments[segIdx];
+    if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return;
+    const Vec3d p0 = cage.vertices[seg.a].pos;
+    const Vec3d p1 = cage.vertices[seg.b].pos;
+    const bool straight = (dot(seg.ha, seg.ha) < 1e-16 && dot(seg.hb, seg.hb) < 1e-16);
+    const u32 steps = straight ? 1u : std::clamp(subdiv, 1u, 64u);
+    outPts.reserve(outPts.size() + steps + 1u);
+    for (u32 i = 0; i <= steps; ++i) {
+        const f64 t = static_cast<f64>(i) / static_cast<f64>(steps);
+        outPts.push_back(evalCubic(p0, seg.ha, seg.hb, p1, t));
+    }
+}
+
+void extractOrderedPolylines(const SplineCageData& cage, u32 subdivPerCurve, std::vector<SampledPolyline>& outPolylines) {
+    outPolylines.clear();
+    if (cage.segments.empty() || cage.vertices.empty()) return;
+
+    std::vector<u8> segUsed(cage.segments.size(), 0u);
+
+    auto appendOrderedSegs = [&](const std::vector<u32>& segList, u32 startVert, bool closedHint) {
+        if (segList.empty()) return;
+        SampledPolyline pl{};
+        u32 curV = startVert;
+        if (curV == kInvalidU32) {
+            const auto& s0 = cage.segments[segList[0]];
+            if (segList.size() > 1) {
+                const auto& s1 = cage.segments[segList[1]];
+                curV = (s0.b == s1.a || s0.b == s1.b) ? s0.a : s0.b;
+            } else {
+                curV = s0.a;
+            }
+        }
+        const u32 firstV = curV;
+
+        for (size_t si = 0; si < segList.size(); ++si) {
+            const u32 idx = segList[si];
+            if (idx >= cage.segments.size()) continue;
+            segUsed[idx] = 1u;
+            const auto& seg = cage.segments[idx];
+            if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) continue;
+
+            const bool rev = (curV == seg.b);
+            const Vec3d p0 = cage.vertices[rev ? seg.b : seg.a].pos;
+            const Vec3d p1 = cage.vertices[rev ? seg.a : seg.b].pos;
+            const Vec3d h0 = rev ? seg.hb : seg.ha;
+            const Vec3d h1 = rev ? seg.ha : seg.hb;
+
+            const bool straight = (dot(h0, h0) < 1e-16 && dot(h1, h1) < 1e-16);
+            const u32 steps = straight ? 1u : std::clamp(subdivPerCurve, 2u, 64u);
+            const u32 startStep = pl.points.empty() ? 0u : 1u;
+            for (u32 k = startStep; k <= steps; ++k) {
+                const f64 t = static_cast<f64>(k) / static_cast<f64>(steps);
+                pl.points.push_back(evalCubic(p0, h0, h1, p1, t));
+            }
+            curV = rev ? seg.a : seg.b;
+        }
+
+        pl.closed = closedHint || (curV == firstV && pl.points.size() >= 3);
+        if (pl.closed && pl.points.size() >= 2) {
+            const Vec3d d = pl.points.back() - pl.points.front();
+            if (dot(d, d) < 1e-12) pl.points.pop_back();
+        }
+        if (pl.points.size() >= 2) outPolylines.push_back(std::move(pl));
+    };
+
+    // 1. Follow authored sequences first
+    for (const auto& seq : cage.sequences) {
+        if (!seq.segments.empty()) {
+            appendOrderedSegs(seq.segments, seq.first, seq.closed);
+        }
+    }
+
+    // 2. Trace any remaining unsequenced segments into maximal chains/loops
+    std::vector<std::vector<u32>> adj(cage.vertices.size());
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        if (segUsed[i]) continue;
+        const auto& s = cage.segments[i];
+        if (s.a < cage.vertices.size() && s.b < cage.vertices.size()) {
+            adj[s.a].push_back(i);
+            if (s.b != s.a) adj[s.b].push_back(i);
+        }
+    }
+
+    auto traceFrom = [&](u32 startSeg, u32 startV) {
+        std::vector<u32> chain;
+        u32 curSeg = startSeg;
+        u32 curV   = startV;
+        while (curSeg != kInvalidU32 && !segUsed[curSeg]) {
+            segUsed[curSeg] = 1u;
+            chain.push_back(curSeg);
+            const auto& s = cage.segments[curSeg];
+            const u32 nextV = (s.a == curV) ? s.b : s.a;
+            curV = nextV;
+            u32 nextSeg = kInvalidU32;
+            for (u32 cand : adj[curV]) {
+                if (!segUsed[cand]) { nextSeg = cand; break; }
+            }
+            curSeg = nextSeg;
+        }
+        appendOrderedSegs(chain, startV, curV == startV && chain.size() >= 2);
+    };
+
+    // Start open chains at degree-1 vertices first
+    for (u32 v = 0; v < cage.vertices.size(); ++v) {
+        if (adj[v].size() == 1 && !segUsed[adj[v][0]]) {
+            traceFrom(adj[v][0], v);
+        }
+    }
+    // Remaining closed loops
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        if (!segUsed[i]) traceFrom(i, cage.segments[i].a);
+    }
+}
+
+Aabb3f computeCageAabb(const SplineCageData& cage) {
+    Aabb3f box{};
+    if (cage.vertices.empty()) {
+        box.expand({0.0f, 0.0f, 0.0f});
+        return box;
+    }
+    for (const auto& v : cage.vertices) box.expand(v.pos.toFloat());
+    for (const auto& s : cage.segments) {
+        if (s.a < cage.vertices.size()) box.expand((cage.vertices[s.a].pos + s.ha).toFloat());
+        if (s.b < cage.vertices.size()) box.expand((cage.vertices[s.b].pos + s.hb).toFloat());
+    }
+    return box;
+}
+
+BoundingSphere4f computeCageSphere(const SplineCageData& cage) {
+    const Aabb3f box = computeCageAabb(cage);
+    const Vec3f c = box.center();
+    const f32   r = std::max(box.radius(), 0.25f);
+    return {c.x, c.y, c.z, r};
+}
+
+// =============================================================================
+// Picking & Selection Frame
+// =============================================================================
+
+bool vertexHasTangents(const SplineCageData& cage, u32 vertIdx) {
+    for (const auto& s : cage.segments) {
+        if (s.a == vertIdx && dot(s.ha, s.ha) > 1e-12) return true;
+        if (s.b == vertIdx && dot(s.hb, s.hb) > 1e-12) return true;
+    }
+    return false;
+}
+
+SplinePickHit pickSplineControl(const SplineCageData& cage,
+                                const SplineSelection& currentSel,
+                                const Mat4d& ownerWorld,
+                                const ProjectWorldFn& projectWorld,
+                                f32 mouseX,
+                                f32 mouseY,
+                                f32 hitRadiusPx) {
+    SplinePickHit best{};
+    const Vec2f mouse{mouseX, mouseY};
+    const f32 maxD2 = hitRadiusPx * hitRadiusPx;
+
+    // 1. Highest priority: Bezier handles attached to currently selected vertices/segments
+    std::unordered_set<u32> selVertSet(currentSel.vertices.begin(), currentSel.vertices.end());
+    for (u32 si : currentSel.segments) {
+        if (si < cage.segments.size()) {
+            selVertSet.insert(cage.segments[si].a);
+            selVertSet.insert(cage.segments[si].b);
+        }
+    }
+    if (currentSel.activeHandle.isValid() && currentSel.activeHandle.segIdx < cage.segments.size()) {
+        const auto& s = cage.segments[currentSel.activeHandle.segIdx];
+        selVertSet.insert(currentSel.activeHandle.isStart ? s.a : s.b);
+    }
+
+    f32 bestHandleD2 = maxD2 * 1.4f;
+    for (u32 si = 0; si < cage.segments.size(); ++si) {
+        const auto& s = cage.segments[si];
+        if (s.a >= cage.vertices.size() || s.b >= cage.vertices.size()) continue;
+        auto testHandle = [&](u32 vIdx, Vec3d relH, bool isStart) {
+            if (!selVertSet.contains(vIdx)) return;
+            if (dot(relH, relH) < 1e-12) return;
+            const Vec3d hLocal = cage.vertices[vIdx].pos + relH;
+            Vec2f hPx{};
+            if (!projectWorld(ownerWorld.transformPoint(hLocal), hPx)) return;
+            const Vec2f d = mouse - hPx;
+            const f32 d2 = d.x * d.x + d.y * d.y;
+            if (d2 < bestHandleD2) {
+                bestHandleD2       = d2;
+                best.kind          = SplinePickKind::Handle;
+                best.index         = si;
+                best.handleIsStart = isStart;
+                best.distPx        = std::sqrt(d2);
+                best.localPos      = hLocal;
+            }
+        };
+        testHandle(s.a, s.ha, true);
+        testHandle(s.b, s.hb, false);
+    }
+    if (best.kind == SplinePickKind::Handle) return best;
+
+    // 2. Second priority: Cage vertices
+    f32 bestVertD2 = maxD2 * 1.25f;
+    for (u32 vi = 0; vi < cage.vertices.size(); ++vi) {
+        Vec2f vPx{};
+        if (!projectWorld(ownerWorld.transformPoint(cage.vertices[vi].pos), vPx)) continue;
+        const Vec2f d = mouse - vPx;
+        const f32 d2 = d.x * d.x + d.y * d.y;
+        if (d2 < bestVertD2) {
+            bestVertD2    = d2;
+            best.kind     = SplinePickKind::Vertex;
+            best.index    = vi;
+            best.distPx   = std::sqrt(d2);
+            best.localPos = cage.vertices[vi].pos;
+        }
+    }
+    if (best.kind == SplinePickKind::Vertex) return best;
+
+    // 3. Third priority: Sampled cubic curve segments
+    f32 bestSegD2 = maxD2;
+    std::vector<Vec3d> pts;
+    for (u32 si = 0; si < cage.segments.size(); ++si) {
+        pts.clear();
+        sampleSegment(cage, si, 16u, pts);
+        if (pts.size() < 2) continue;
+        const u32 nSeg = static_cast<u32>(pts.size() - 1u);
+        for (u32 k = 0; k < nSeg; ++k) {
+            Vec2f p0{}, p1{};
+            if (!projectWorld(ownerWorld.transformPoint(pts[k]), p0)) continue;
+            if (!projectWorld(ownerWorld.transformPoint(pts[k + 1u]), p1)) continue;
+            f32 localT = 0.0f;
+            const f32 d2 = distSqPtToSeg2D(mouse, p0, p1, localT);
+            if (d2 < bestSegD2) {
+                bestSegD2     = d2;
+                best.kind     = SplinePickKind::Segment;
+                best.index    = si;
+                best.segmentT = (static_cast<f64>(k) + static_cast<f64>(localT)) / static_cast<f64>(nSeg);
+                best.distPx   = std::sqrt(d2);
+                const auto& s = cage.segments[si];
+                best.localPos = evalCubic(cage.vertices[s.a].pos, s.ha, s.hb, cage.vertices[s.b].pos, best.segmentT);
+            }
+        }
+    }
+    return best;
+}
+
+bool computeSplineSelectionFrame(const SplineCageData& cage,
+                                 const SplineSelection& sel,
+                                 const Mat4d& ownerWorld,
+                                 Vec3d& outPivotWorld,
+                                 bool& outAllowRotateScale) {
+    outAllowRotateScale = false;
+    if (sel.activeHandle.isValid() && sel.activeHandle.segIdx < cage.segments.size()) {
+        const auto& s = cage.segments[sel.activeHandle.segIdx];
+        const u32 vi  = sel.activeHandle.isStart ? s.a : s.b;
+        if (vi >= cage.vertices.size()) return false;
+        const Vec3d hLocal = cage.vertices[vi].pos + (sel.activeHandle.isStart ? s.ha : s.hb);
+        outPivotWorld       = ownerWorld.transformPoint(hLocal);
+        outAllowRotateScale = false; // Explicit handle drags move the handle point
+        return true;
+    }
+
+    const auto verts = sel.affectedVertices(cage);
+    if (verts.empty()) return false;
+
+    Vec3d sum{0.0, 0.0, 0.0};
+    u32 cnt = 0;
+    for (u32 vi : verts) {
+        if (vi >= cage.vertices.size()) continue;
+        sum = sum + cage.vertices[vi].pos;
+        ++cnt;
+    }
+    if (cnt == 0) return false;
+
+    outPivotWorld = ownerWorld.transformPoint(sum * (1.0 / static_cast<f64>(cnt)));
+    // Frame contract: lone hard vertex = Move only; lone tangent-bearing spline vertex OR multi-vertex = Move+Rotate+Scale!
+    outAllowRotateScale = (cnt > 1) || vertexHasTangents(cage, verts[0]);
+    return true;
+}
+
+// =============================================================================
+// Interactive Cage Mutations
+// =============================================================================
+
+void applySplineTransformDelta(SplineCageData& cage,
+                               const SplineSelection& sel,
+                               std::span<const Vec3d> beforeVertPositions,
+                               std::span<const HandlePair> beforeSegHandles,
+                               const Mat4d& localDelta) {
+    if (sel.activeHandle.isValid() && sel.activeHandle.segIdx < cage.segments.size() &&
+        sel.activeHandle.segIdx < beforeSegHandles.size()) {
+        const u32 si = sel.activeHandle.segIdx;
+        const auto& s = cage.segments[si];
+        const u32 vi = sel.activeHandle.isStart ? s.a : s.b;
+        if (vi < cage.vertices.size() && vi < beforeVertPositions.size()) {
+            const Vec3d oldAbs = beforeVertPositions[vi] + (sel.activeHandle.isStart ? beforeSegHandles[si].ha : beforeSegHandles[si].hb);
+            const Vec3d newAbs = localDelta.transformPoint(oldAbs);
+            // Restore handles to pre-drag first so mirrorOpposite stays clean from initial lengths
+            for (size_t k = 0; k < std::min(cage.segments.size(), beforeSegHandles.size()); ++k) {
+                cage.segments[k].ha = beforeSegHandles[k].ha;
+                cage.segments[k].hb = beforeSegHandles[k].hb;
+            }
+            moveSplineHandle(cage, si, sel.activeHandle.isStart, newAbs - cage.vertices[vi].pos, true);
+        }
+        return;
+    }
+
+    const auto verts = sel.affectedVertices(cage);
+    if (verts.empty()) return;
+
+    std::unordered_set<u32> vertSet(verts.begin(), verts.end());
+    for (u32 vi : verts) {
+        if (vi < cage.vertices.size() && vi < beforeVertPositions.size()) {
+            cage.vertices[vi].pos = localDelta.transformPoint(beforeVertPositions[vi]);
+        }
+    }
+    // Transform incident tangent handles by the linear 3x3 part of `localDelta`
+    for (size_t si = 0; si < std::min(cage.segments.size(), beforeSegHandles.size()); ++si) {
+        if (vertSet.contains(cage.segments[si].a)) {
+            cage.segments[si].ha = localDelta.transformVector(beforeSegHandles[si].ha);
+        }
+        if (vertSet.contains(cage.segments[si].b)) {
+            cage.segments[si].hb = localDelta.transformVector(beforeSegHandles[si].hb);
+        }
+    }
+}
+
+bool moveSplineHandle(SplineCageData& cage,
+                      u32 segIdx,
+                      bool isStart,
+                      Vec3d newRelHandle,
+                      bool mirrorOpposite) {
+    if (segIdx >= cage.segments.size()) return false;
+    auto& seg = cage.segments[segIdx];
+    const u32 vIdx = isStart ? seg.a : seg.b;
+    if (isStart) seg.ha = newRelHandle;
+    else         seg.hb = newRelHandle;
+
+    if (mirrorOpposite) {
+        const f64 newLen = length(newRelHandle);
+        if (newLen > 1e-9) {
+            const Vec3d oppDir = newRelHandle * (-1.0 / newLen);
+            // Find unique partner segment at `vIdx` (degree-2 smooth knot)
+            u32 partnerSeg = kInvalidU32;
+            bool partnerIsStart = false;
+            u32 incidentCount = 0;
+            for (u32 i = 0; i < cage.segments.size(); ++i) {
+                if (i == segIdx) continue;
+                if (cage.segments[i].a == vIdx) {
+                    partnerSeg = i; partnerIsStart = true; ++incidentCount;
+                } else if (cage.segments[i].b == vIdx) {
+                    partnerSeg = i; partnerIsStart = false; ++incidentCount;
+                }
+            }
+            if (incidentCount == 1 && partnerSeg != kInvalidU32) {
+                Vec3d& pHandle = partnerIsStart ? cage.segments[partnerSeg].ha : cage.segments[partnerSeg].hb;
+                const f64 oldPLen = length(pHandle);
+                pHandle = oppDir * (oldPLen > 1e-9 ? oldPLen : newLen);
+            }
+        }
+    }
+    return true;
+}
+
+bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx) {
+    if (vertIdx >= cage.vertices.size()) return false;
+
+    struct Inc { u32 segIdx; bool isStart; u32 otherVert; };
+    std::vector<Inc> incs;
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        if (cage.segments[i].a == vertIdx) incs.push_back({i, true, cage.segments[i].b});
+        if (cage.segments[i].b == vertIdx) incs.push_back({i, false, cage.segments[i].a});
+    }
+    if (incs.empty()) return false;
+
+    if (vertexHasTangents(cage, vertIdx)) {
+        // Convert smooth -> hard corner
+        for (const auto& inc : incs) {
+            if (inc.isStart) cage.segments[inc.segIdx].ha = {0.0, 0.0, 0.0};
+            else             cage.segments[inc.segIdx].hb = {0.0, 0.0, 0.0};
+        }
+        return true;
+    }
+
+    // Convert hard corner -> smooth Bezier (Catmull-Rom tangent direction!)
+    const Vec3d p = cage.vertices[vertIdx].pos;
+    if (incs.size() == 2) {
+        const Vec3d p0 = cage.vertices[incs[0].otherVert].pos;
+        const Vec3d p1 = cage.vertices[incs[1].otherVert].pos;
+        Vec3d dir = p1 - p0;
+        const f64 dLen = length(dir);
+        if (dLen > 1e-9) {
+            dir = dir * (1.0 / dLen);
+            const f64 l0 = length(p0 - p) * (1.0 / 3.0);
+            const f64 l1 = length(p1 - p) * (1.0 / 3.0);
+            if (incs[0].isStart) cage.segments[incs[0].segIdx].ha = -dir * l0;
+            else                 cage.segments[incs[0].segIdx].hb = -dir * l0;
+            if (incs[1].isStart) cage.segments[incs[1].segIdx].ha =  dir * l1;
+            else                 cage.segments[incs[1].segIdx].hb =  dir * l1;
+        }
+    } else {
+        for (const auto& inc : incs) {
+            const Vec3d d = (cage.vertices[inc.otherVert].pos - p) * (1.0 / 3.0);
+            if (inc.isStart) cage.segments[inc.segIdx].ha = d;
+            else             cage.segments[inc.segIdx].hb = d;
+        }
+    }
+    return true;
+}
+
+u32 subdivideSegmentAt(SplineCageData& cage, u32 segIdx, f64 t) {
+    if (segIdx >= cage.segments.size()) return kInvalidU32;
+    t = std::clamp(t, 0.01, 0.99);
+
+    const SplineSegment orig = cage.segments[segIdx];
+    if (orig.a >= cage.vertices.size() || orig.b >= cage.vertices.size()) return kInvalidU32;
+
+    // Exact de Casteljau cubic Bezier split
+    const Vec3d p0 = cage.vertices[orig.a].pos;
+    const Vec3d p1 = p0 + orig.ha;
+    const Vec3d p3 = cage.vertices[orig.b].pos;
+    const Vec3d p2 = p3 + orig.hb;
+
+    const auto lerp3 = [](Vec3d a, Vec3d b, f64 s) -> Vec3d { return a + (b - a) * s; };
+    const Vec3d q0 = lerp3(p0, p1, t);
+    const Vec3d q1 = lerp3(p1, p2, t);
+    const Vec3d q2 = lerp3(p2, p3, t);
+    const Vec3d r0 = lerp3(q0, q1, t);
+    const Vec3d r1 = lerp3(q1, q2, t);
+    const Vec3d m  = lerp3(r0, r1, t);
+
+    const u32 midVert = static_cast<u32>(cage.vertices.size());
+    cage.vertices.push_back({nextIdStr(cage, "v"), m});
+
+    // Mutate existing segment into first half [a -> midVert]
+    cage.segments[segIdx].b  = midVert;
+    cage.segments[segIdx].ha = q0 - p0;
+    cage.segments[segIdx].hb = r0 - m;
+
+    // Append second half [midVert -> b]
+    SplineSegment seg2 = orig;
+    seg2.id = nextIdStr(cage, "s");
+    seg2.a  = midVert;
+    seg2.b  = orig.b;
+    seg2.ha = r1 - m;
+    seg2.hb = q2 - p3;
+    const u32 newSegIdx = static_cast<u32>(cage.segments.size());
+    cage.segments.push_back(std::move(seg2));
+
+    // Update sequences & sourceCells in place so patch topology stays watertight!
+    rebuildSequenceSegmentList(cage, segIdx, newSegIdx);
+    for (auto& cell : cage.sourceCells) {
+        for (auto& loop : cell.loops) {
+            for (size_t i = 0; i < loop.size(); ++i) {
+                if (loop[i].edge == segIdx) {
+                    const bool rev = loop[i].reversed;
+                    if (!rev) {
+                        loop.insert(loop.begin() + static_cast<ptrdiff_t>(i + 1), SplineCellEdgeRef{newSegIdx, false});
+                    } else {
+                        loop.insert(loop.begin() + static_cast<ptrdiff_t>(i), SplineCellEdgeRef{newSegIdx, true});
+                    }
+                    ++i;
+                }
+            }
+        }
+    }
+
+    return midVert;
+}
+
+u32 appendSplinePoint(SplineCageData& cage,
+                      Vec3d localPos,
+                      u32 connectFromVert,
+                      bool closeLoop,
+                      bool autoSmooth) {
+    if (connectFromVert == kInvalidU32 || connectFromVert >= cage.vertices.size()) {
+        const u32 newV = static_cast<u32>(cage.vertices.size());
+        cage.vertices.push_back({nextIdStr(cage, "v"), localPos});
+        return newV;
+    }
+
+    // Find sequence containing connectFromVert, if any
+    i32 seqIdx = -1;
+    for (size_t i = 0; i < cage.sequences.size(); ++i) {
+        const auto& seq = cage.sequences[i];
+        if (seq.first == connectFromVert) { seqIdx = static_cast<i32>(i); break; }
+        for (u32 si : seq.segments) {
+            if (si < cage.segments.size() && (cage.segments[si].a == connectFromVert || cage.segments[si].b == connectFromVert)) {
+                seqIdx = static_cast<i32>(i);
+                break;
+            }
+        }
+        if (seqIdx >= 0) break;
+    }
+
+    if (closeLoop && seqIdx >= 0) {
+        auto& seq = cage.sequences[static_cast<size_t>(seqIdx)];
+        if (!seq.closed && seq.first != kInvalidU32 && seq.first != connectFromVert && seq.segments.size() >= 2) {
+            SplineSegment seg{};
+            seg.id       = nextIdStr(cage, "s");
+            seg.a        = connectFromVert;
+            seg.b        = seq.first;
+            seg.sequence = seq.id;
+            const u32 sIdx = static_cast<u32>(cage.segments.size());
+            cage.segments.push_back(std::move(seg));
+            seq.segments.push_back(sIdx);
+            seq.closed = true;
+            if (autoSmooth) toggleVertexSmooth(cage, connectFromVert);
+            return seq.first;
+        }
+    }
+
+    const u32 newV = static_cast<u32>(cage.vertices.size());
+    cage.vertices.push_back({nextIdStr(cage, "v"), localPos});
+
+    SplineSegment seg{};
+    seg.id = nextIdStr(cage, "s");
+    seg.a  = connectFromVert;
+    seg.b  = newV;
+    const u32 sIdx = static_cast<u32>(cage.segments.size());
+
+    if (seqIdx >= 0) {
+        seg.sequence = cage.sequences[static_cast<size_t>(seqIdx)].id;
+        cage.segments.push_back(std::move(seg));
+        cage.sequences[static_cast<size_t>(seqIdx)].segments.push_back(sIdx);
+    } else {
+        SplineSequence seq{};
+        seq.id     = nextIdStr(cage, "q");
+        seq.closed = false;
+        seq.first  = connectFromVert;
+        seg.sequence = seq.id;
+        cage.segments.push_back(std::move(seg));
+        seq.segments.push_back(sIdx);
+        cage.sequences.push_back(std::move(seq));
+    }
+
+    if (autoSmooth) toggleVertexSmooth(cage, connectFromVert);
+    return newV;
+}
+
+std::vector<u32> extrudeSplineSegments(SplineCageData& cage,
+                                       std::span<const u32> segIndices,
+                                       Vec3d offsetLocal) {
+    std::vector<u32> frontierSegs;
+    if (segIndices.empty()) return frontierSegs;
+
+    // 1. Collect unique endpoints of selected segments & create extruded copies
+    std::unordered_map<u32, u32> oldToNewVert;
+    std::unordered_map<u32, u32> sideSegForOldVert;
+
+    auto getOrCreateExtrudedVert = [&](u32 oldV) -> u32 {
+        auto it = oldToNewVert.find(oldV);
+        if (it != oldToNewVert.end()) return it->second;
+        const u32 newV = static_cast<u32>(cage.vertices.size());
+        cage.vertices.push_back({nextIdStr(cage, "v"), cage.vertices[oldV].pos + offsetLocal});
+        oldToNewVert.emplace(oldV, newV);
+
+        SplineSegment side{};
+        side.id = nextIdStr(cage, "s");
+        side.a  = oldV;
+        side.b  = newV;
+        const u32 sideIdx = static_cast<u32>(cage.segments.size());
+        cage.segments.push_back(std::move(side));
+        sideSegForOldVert.emplace(oldV, sideIdx);
+        return newV;
+    };
+
+    // 2. For each selected segment, emit frontier segment + quad cell in sourceCells
+    for (u32 si : segIndices) {
+        if (si >= cage.segments.size()) continue;
+        const SplineSegment base = cage.segments[si];
+        if (base.a >= cage.vertices.size() || base.b >= cage.vertices.size()) continue;
+
+        const u32 na    = getOrCreateExtrudedVert(base.a);
+        const u32 nb    = getOrCreateExtrudedVert(base.b);
+        const u32 sideA = sideSegForOldVert[base.a];
+        const u32 sideB = sideSegForOldVert[base.b];
+
+        SplineSegment top{};
+        top.id = nextIdStr(cage, "s");
+        top.a  = na;
+        top.b  = nb;
+        top.ha = base.ha;
+        top.hb = base.hb;
+        const u32 topIdx = static_cast<u32>(cage.segments.size());
+        cage.segments.push_back(std::move(top));
+        frontierSegs.push_back(topIdx);
+
+        // Quad loop: base (a->b), sideB (b->nb), top reversed (nb->na), sideA reversed (na->a)
+        SplineCell cell{};
+        cell.loops.push_back({
+            {si,     false},
+            {sideB,  false},
+            {topIdx, true},
+            {sideA,  true},
+        });
+        cage.sourceCells.push_back(std::move(cell));
+    }
+
+    return frontierSegs;
+}
+
+u32 autoWeldSplineVertex(SplineCageData& cage, u32 movedVert, f64 tolerance) {
+    if (movedVert >= cage.vertices.size() || cage.vertices.size() < 2) return kInvalidU32;
+    const f64 tol = (tolerance > 0.0) ? tolerance : std::max(static_cast<f64>(computeCageSphere(cage).r) * 0.025, 1e-4);
+    const f64 tol2 = tol * tol;
+
+    const Vec3d pMoved = cage.vertices[movedVert].pos;
+    u32 target = kInvalidU32;
+    f64 bestD2 = tol2;
+    for (u32 i = 0; i < cage.vertices.size(); ++i) {
+        if (i == movedVert) continue;
+        const Vec3d d = cage.vertices[i].pos - pMoved;
+        const f64 d2 = dot(d, d);
+        if (d2 <= bestD2) {
+            bestD2 = d2;
+            target = i;
+        }
+    }
+    if (target == kInvalidU32) return kInvalidU32;
+
+    // Remap movedVert -> target (keeping stationary target position!)
+    for (auto& seg : cage.segments) {
+        if (seg.a == movedVert) seg.a = target;
+        if (seg.b == movedVert) seg.b = target;
+    }
+    for (auto& seq : cage.sequences) {
+        if (seq.first == movedVert) seq.first = target;
+    }
+
+    // Remove degenerate zero-length segments (a == b) and build segment index remap
+    std::vector<u32> segRemap(cage.segments.size(), kInvalidU32);
+    std::vector<SplineSegment> newSegs;
+    newSegs.reserve(cage.segments.size());
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        if (cage.segments[i].a == cage.segments[i].b) continue;
+        segRemap[i] = static_cast<u32>(newSegs.size());
+        newSegs.push_back(std::move(cage.segments[i]));
+    }
+    cage.segments = std::move(newSegs);
+
+    // Compact vertices (removing movedVert)
+    std::vector<u32> vertRemap(cage.vertices.size(), kInvalidU32);
+    std::vector<SplineVertex> newVerts;
+    newVerts.reserve(cage.vertices.size() - 1);
+    for (u32 i = 0; i < cage.vertices.size(); ++i) {
+        if (i == movedVert) continue;
+        vertRemap[i] = static_cast<u32>(newVerts.size());
+        newVerts.push_back(std::move(cage.vertices[i]));
+    }
+    cage.vertices = std::move(newVerts);
+    const u32 newTarget = vertRemap[target];
+
+    for (auto& s : cage.segments) {
+        s.a = vertRemap[s.a];
+        s.b = vertRemap[s.b];
+    }
+
+    // Remap sequences & sourceCells
+    std::vector<SplineSequence> newSeqs;
+    for (auto& seq : cage.sequences) {
+        std::vector<u32> mapped;
+        for (u32 si : seq.segments) {
+            if (si < segRemap.size() && segRemap[si] != kInvalidU32) mapped.push_back(segRemap[si]);
+        }
+        if (mapped.empty()) continue;
+        seq.segments = std::move(mapped);
+        if (seq.first != kInvalidU32 && seq.first < vertRemap.size()) seq.first = vertRemap[seq.first];
+        newSeqs.push_back(std::move(seq));
+    }
+    cage.sequences = std::move(newSeqs);
+
+    std::vector<SplineCell> newCells;
+    for (auto& cell : cage.sourceCells) {
+        SplineCell outCell{};
+        for (auto& loop : cell.loops) {
+            std::vector<SplineCellEdgeRef> ml;
+            for (const auto& er : loop) {
+                if (er.edge < segRemap.size() && segRemap[er.edge] != kInvalidU32) {
+                    ml.push_back({segRemap[er.edge], er.reversed});
+                }
+            }
+            if (ml.size() >= 2) outCell.loops.push_back(std::move(ml));
+        }
+        if (!outCell.loops.empty()) newCells.push_back(std::move(outCell));
+    }
+    cage.sourceCells = std::move(newCells);
+
+    return newTarget;
+}
+
+u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel) {
+    if (sel.empty()) return 0;
+
+    std::unordered_set<u32> delVerts(sel.vertices.begin(), sel.vertices.end());
+    std::unordered_set<u32> delSegs(sel.segments.begin(), sel.segments.end());
+
+    // Any segment touching a deleted vertex is also deleted
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        if (delVerts.contains(cage.segments[i].a) || delVerts.contains(cage.segments[i].b)) {
+            delSegs.insert(i);
+        }
+    }
+
+    const u32 removedCount = static_cast<u32>(delVerts.size() + delSegs.size());
+    if (removedCount == 0) return 0;
+
+    std::vector<u32> segRemap(cage.segments.size(), kInvalidU32);
+    std::vector<SplineSegment> newSegs;
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        if (delSegs.contains(i)) continue;
+        segRemap[i] = static_cast<u32>(newSegs.size());
+        newSegs.push_back(std::move(cage.segments[i]));
+    }
+    cage.segments = std::move(newSegs);
+
+    std::vector<u32> vertRemap(cage.vertices.size(), kInvalidU32);
+    std::vector<SplineVertex> newVerts;
+    for (u32 i = 0; i < cage.vertices.size(); ++i) {
+        if (delVerts.contains(i)) continue;
+        vertRemap[i] = static_cast<u32>(newVerts.size());
+        newVerts.push_back(std::move(cage.vertices[i]));
+    }
+    cage.vertices = std::move(newVerts);
+
+    for (auto& s : cage.segments) {
+        s.a = vertRemap[s.a];
+        s.b = vertRemap[s.b];
+    }
+
+    std::vector<SplineSequence> newSeqs;
+    for (auto& seq : cage.sequences) {
+        std::vector<u32> mapped;
+        for (u32 si : seq.segments) {
+            if (si < segRemap.size() && segRemap[si] != kInvalidU32) mapped.push_back(segRemap[si]);
+        }
+        if (mapped.empty()) continue;
+        if (mapped.size() != seq.segments.size()) seq.closed = false;
+        seq.segments = std::move(mapped);
+        if (seq.first != kInvalidU32 && seq.first < vertRemap.size() && vertRemap[seq.first] != kInvalidU32) {
+            seq.first = vertRemap[seq.first];
+        } else {
+            seq.first = cage.segments[seq.segments[0]].a;
+        }
+        newSeqs.push_back(std::move(seq));
+    }
+    cage.sequences = std::move(newSeqs);
+
+    std::vector<SplineCell> newCells;
+    for (auto& cell : cage.sourceCells) {
+        bool valid = true;
+        SplineCell outCell{};
+        for (const auto& loop : cell.loops) {
+            std::vector<SplineCellEdgeRef> ml;
+            for (const auto& er : loop) {
+                if (er.edge >= segRemap.size() || segRemap[er.edge] == kInvalidU32) {
+                    valid = false;
+                    break;
+                }
+                ml.push_back({segRemap[er.edge], er.reversed});
+            }
+            if (!valid || ml.size() < 2) { valid = false; break; }
+            outCell.loops.push_back(std::move(ml));
+        }
+        if (valid && !outCell.loops.empty()) newCells.push_back(std::move(outCell));
+    }
+    cage.sourceCells = std::move(newCells);
+
+    sel.clear();
+    return removedCount;
+}
+
+} // namespace frame::spline_edit

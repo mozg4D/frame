@@ -5,6 +5,7 @@
 #include "editor/command_bus.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/spline_edit.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -111,6 +112,7 @@ public:
 
     bool      isDragging() const { return dragging_; }
     bool      isComponentDragging() const { return dragging_ && componentDrag_; }
+    bool      isSplineDragging() const { return dragging_ && splineDrag_; }
     GizmoPart hoveredPart() const { return hoveredPart_; }
     GizmoPart activePart() const { return activePart_; }
     bool      hasActiveSnapTarget() const { return hasSnapTarget_; }
@@ -214,6 +216,34 @@ public:
 
     void cancelComponentDrag(CanonicalMesh& mesh);
 
+    // Interactive Spline-cage drag lifecycle (vertices, segments & Bezier handles + single-vertex Auto-Weld!)
+    bool beginSplineDrag(const SceneStore& scene,
+                         EntityId ownerId,
+                         const spline_edit::SplineSelection& sel,
+                         const ViewportCamera& cam,
+                         u32 viewW,
+                         u32 viewH,
+                         f32 uiScale,
+                         f32 mouseX,
+                         f32 mouseY);
+
+    bool updateSplineDrag(SceneStore& scene,
+                          const spline_edit::SplineSelection& sel,
+                          const ViewportCamera& cam,
+                          u32 viewW,
+                          u32 viewH,
+                          f32 mouseX,
+                          f32 mouseY,
+                          bool tempQuantize = false,
+                          std::span<const CanonicalMesh> allMeshes = {});
+
+    // Commits Undo entry directly into SceneStore (auto-welds lone moved vertex when close to neighbor)
+    bool endSplineDrag(SceneStore& scene,
+                       spline_edit::SplineSelection& sel,
+                       u32* outAutoWeldedVert = nullptr);
+
+    void cancelSplineDrag(SceneStore& scene);
+
     // Adaptive grid step matching viewport scale (shared by Orthographic quantize & world-grid snapping)
     static f64 computeAdaptiveStep(const ViewportCamera& cam);
 
@@ -261,6 +291,7 @@ private:
 
     bool      dragging_      = false;
     bool      componentDrag_ = false;
+    bool      splineDrag_    = false;
     bool      ctrlDuplicated_ = false;
     GizmoPart hoveredPart_   = GizmoPart::None;
     GizmoPart activePart_    = GizmoPart::None;
@@ -292,6 +323,13 @@ private:
     CanonicalMesh      compBeforeMesh_{};
     std::vector<u32>   compAffectedLogVerts_;
     bool               compSingleVertex_  = false;
+
+    // Spline-mode snapshots
+    SplineNodeData                     splineBeforeData_{};
+    std::vector<Vec3d>                 splineBeforePos_;
+    std::vector<spline_edit::HandlePair> splineBeforeHandles_;
+    bool                               splineSingleVertex_ = false;
+    u32                                splineSingleVertIdx_ = kInvalidU32;
 };
 
 } // namespace frame::editor

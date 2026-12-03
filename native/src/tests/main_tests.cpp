@@ -5,12 +5,17 @@
 #include "editor/command_bus.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
+#include "geometry/cad_generators.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/gpu_geometry_generator.hpp"
+#include "geometry/mesh_boolean.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/primitives.hpp"
+#include "geometry/retopology.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
+#include "geometry/spline_edit.hpp"
 #include "geometry/spline_patch.hpp"
+#include "geometry/uv_tools.hpp"
 #include "gpu/dx12_context.hpp"
 #include "gpu/streamline_bridge.hpp"
 #include "io/gltf_io.hpp"
@@ -1863,6 +1868,382 @@ static int runCliVerifyHash(const std::filesystem::path& inPath, JobSystem& jobs
     return 0;
 }
 
+// =============================================================================
+// Stage 3.6: Interactive Splines, Extrude/Lathe/Sweep, Boolean, Retopo, UV & Animation
+// =============================================================================
+
+static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
+    std::printf("[Test] Stage 3.6: Interactive Spline Authoring & Parametric CAD Generators (Extrude/Lathe/Sweep) ...\n");
+
+    // 1. Exact de Casteljau subdivision preserves curve geometry to <1e-6!
+    SplineCageData circle = spline_edit::makeCircleSpline(1.5, 2);
+    CHECK(circle.vertices.size() == 4 && circle.segments.size() == 4, "Circle spline has 4 verts & 4 cubic segs");
+    const Vec3d origPt25 = spline_edit::evalCubic(circle.vertices[0].pos, circle.segments[0].ha,
+                                                  circle.segments[0].hb, circle.vertices[1].pos, 0.25);
+    const Vec3d origPt50 = spline_edit::evalCubic(circle.vertices[0].pos, circle.segments[0].ha,
+                                                  circle.segments[0].hb, circle.vertices[1].pos, 0.50);
+    const Vec3d origPt75 = spline_edit::evalCubic(circle.vertices[0].pos, circle.segments[0].ha,
+                                                  circle.segments[0].hb, circle.vertices[1].pos, 0.75);
+
+    const u32 midV = spline_edit::subdivideSegmentAt(circle, 0, 0.5);
+    CHECK(midV == 4 && circle.vertices.size() == 5 && circle.segments.size() == 5, "de Casteljau split inserts 1 vert & 1 seg");
+    CHECK(length(circle.vertices[midV].pos - origPt50) < 1e-6, "Split midpoint lies exactly on original cubic");
+    const Vec3d splitPt25 = spline_edit::evalCubic(circle.vertices[circle.segments[0].a].pos, circle.segments[0].ha,
+                                                   circle.segments[0].hb, circle.vertices[circle.segments[0].b].pos, 0.5);
+    const Vec3d splitPt75 = spline_edit::evalCubic(circle.vertices[circle.segments[4].a].pos, circle.segments[4].ha,
+                                                   circle.segments[4].hb, circle.vertices[circle.segments[4].b].pos, 0.5);
+    CHECK(length(splitPt25 - origPt25) < 1e-6 && length(splitPt75 - origPt75) < 1e-6, "Split halves match original cubic curve");
+
+    // 2. Smooth handle mirroring, toggle smooth, extrude segments & auto-weld
+    CHECK(spline_edit::moveSplineHandle(circle, 0, false, {-0.4, 0.3, 0.0}, true), "moveSplineHandle succeeds");
+    const Vec3d h0 = normalize(circle.segments[0].hb);
+    const Vec3d h4 = normalize(circle.segments[4].ha);
+    CHECK(dot(h0, h4) < -0.999, "Mirrored opposite Bezier handle stays C1 collinear");
+
+    SplineCageData sq = spline_edit::makeSquareSpline(2.0, 2.0, 0.0, 1);
+    CHECK(!spline_edit::vertexHasTangents(sq, 0), "Sharp square corner has zero tangents");
+    CHECK(spline_edit::toggleVertexSmooth(sq, 0) && spline_edit::vertexHasTangents(sq, 0), "toggleVertexSmooth creates smooth tangents");
+    CHECK(spline_edit::toggleVertexSmooth(sq, 0) && !spline_edit::vertexHasTangents(sq, 0), "toggleVertexSmooth returns hard corner");
+
+    const std::vector<u32> segsToExt = {0, 1};
+    const auto frontier = spline_edit::extrudeSplineSegments(sq, segsToExt, {0.0, 1.0, 0.0});
+    CHECK(frontier.size() == 2 && sq.sourceCells.size() == 2, "extrudeSplineSegments creates 2 quad sourceCells");
+
+    // Auto-weld moved spline vertex onto stationary neighbor
+    const Vec3d stationaryPos = sq.vertices[1].pos;
+    sq.vertices[0].pos = stationaryPos + Vec3d{1e-4, 0.0, 0.0};
+    const u32 weldedIdx = spline_edit::autoWeldSplineVertex(sq, 0, 0.01);
+    CHECK(weldedIdx != kInvalidU32 && length(sq.vertices[weldedIdx].pos - stationaryPos) < 1e-9,
+          "autoWeldSplineVertex welds to stationary target position");
+
+    // 3. Direct Extrude (with hole + bevel), Lathe & RMF Sweep generators
+    CanonicalMesh extMesh{};
+    cad::ExtrudeParams ep{};
+    ep.depth = 1.0; ep.bevelSize = 0.05; ep.bevelSegments = 2;
+    CHECK(cad::generateExtrude(spline_edit::makeSplineWithHole(1.0, 0.4, 2), ep, extMesh), "Extrude hollow beveled profile succeeds");
+    const f64 extVol = cad::computeSignedMeshVolume(extMesh);
+    CHECK(extVol > 2.5 && extVol < 4.2, "Extruded hollow rounded square has positive watertight volume");
+    CHECK(extMesh.hasAuthoredUv && extMesh.uvs.size() == extMesh.positions.size(), "Extrude generates authored UVs");
+
+    CanonicalMesh latheMesh{};
+    cad::LatheParams lp{};
+    lp.segments = 24; lp.angleDeg = 360.0; lp.axis = 1;
+    CHECK(cad::generateLathe(spline_edit::makeLatheProfileSpline(0.7, 2.0), lp, latheMesh), "Lathe 360 succeeds");
+    CHECK(latheMesh.indices.size() >= 300, "Lathe produces clean revolved mesh");
+
+    CanonicalMesh sweepMesh{};
+    cad::SweepParams swp{};
+    swp.scaleStart = 1.0; swp.scaleEnd = 0.6; swp.twistDeg = 180.0;
+    CHECK(cad::generateSweep(spline_edit::makeCircleSpline(0.15, 2), spline_edit::makeHelixSpline(0.7, 2.0, 1.5, 6), swp, sweepMesh),
+          "RMF Sweep along helix succeeds");
+    const f64 swpVol = cad::computeSignedMeshVolume(sweepMesh);
+    CHECK(swpVol > 0.1, "RMF Sweep produces positive watertight volume");
+
+    // 4. Live SceneStore + CommandBus CAD evaluation + Make Editable + Undo
+    SceneStore sc;
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, sc);
+    std::vector<CanonicalMesh> meshes;
+
+    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 1.2}, {"bevelSize", 0.04}});
+    CHECK(rExt.ok && rExt.affectedEntity.isValid(), "CommandBus cad.createExtrude succeeds");
+    sc.evaluateHierarchy(jobs);
+    std::vector<u32> rebuilt;
+    CHECK(sc.evaluateCadGenerators(meshes, rebuilt) && rebuilt.size() == 1, "evaluateCadGenerators builds Extrude mesh");
+    const EntityId extId = rExt.affectedEntity;
+    const f64 volBefore = cad::computeSignedMeshVolume(meshes[sc.meshIndices()[sc.toDense(extId)]]);
+
+    // Parametric update: double Extrude depth -> volume roughly doubles!
+    cad::ExtrudeParams ep2 = *sc.extrudeParams(extId);
+    ep2.depth = 2.4;
+    sc.setExtrudeParams(extId, ep2, true);
+    CHECK(sc.evaluateCadGenerators(meshes, rebuilt), "Parametric depth edit triggers CAD rebuild");
+    const f64 volAfter = cad::computeSignedMeshVolume(meshes[sc.meshIndices()[sc.toDense(extId)]]);
+    CHECK(volAfter > volBefore * 1.85, "Doubling Extrude depth doubles live solid volume");
+
+    // Make Editable bakes generator into Mesh and disables source generator in 1 Undo!
+    auto rBake = bus.dispatch("scene.makeEditable", {{"entity", extId}});
+    CHECK(rBake.ok && sc.kinds()[sc.toDense(rBake.affectedEntity)] == EntityKind::Mesh, "Make Editable bakes Extrude to Mesh");
+    CHECK((sc.flags()[sc.toDense(extId)] & kEntityEnabled) == 0, "Baked Extrude generator disabled");
+    CHECK(sc.undo() && (sc.flags()[sc.toDense(extId)] & kEntityEnabled) != 0, "Undo restores Extrude generator");
+    std::printf("  CAD Splines & Generators verified: ExtrudeVol=%.2f->%.2f, SweepVol=%.2f\n", volBefore, volAfter, swpVol);
+}
+
+static void testCadBooleanAndRetopology(JobSystem& jobs) {
+    std::printf("[Test] Stage 3.6: Exact 3D CSG Boolean (Union/Subtract/Intersect) & Curvature-Guided Retopology ...\n");
+
+    const CanonicalMesh boxA = primitives::makeCube(1.0f, 1.0f, 1.0f); // [0..1]^3, vol = 1.0
+    const CanonicalMesh boxB = primitives::makeCube(1.0f, 1.0f, 1.0f);
+
+    // 1. Non-coplanar diagonal overlap: shift B by (0.5, 0.5, 0.5) -> overlap = 0.5^3 = 0.125
+    const Mat4d shiftDiag = Mat4d::translation({0.5, 0.5, 0.5});
+    CanonicalMesh resUnion{}, resSub{}, resInt{};
+    CHECK(cad::computeMeshBoolean({&boxA, Mat4d::identity(), 0, &boxB, shiftDiag, 1, cad::BooleanOp::Union}, resUnion), "Boolean Union succeeds");
+    CHECK(cad::computeMeshBoolean({&boxA, Mat4d::identity(), 0, &boxB, shiftDiag, 1, cad::BooleanOp::Subtract}, resSub), "Boolean Subtract succeeds");
+    CHECK(cad::computeMeshBoolean({&boxA, Mat4d::identity(), 0, &boxB, shiftDiag, 1, cad::BooleanOp::Intersect}, resInt), "Boolean Intersect succeeds");
+
+    const f64 vU = cad::computeSignedMeshVolume(resUnion);
+    const f64 vS = cad::computeSignedMeshVolume(resSub);
+    const f64 vI = cad::computeSignedMeshVolume(resInt);
+    CHECK(std::abs(vU - 1.875) < 0.02, "Boolean Union exact volume = 1.875");
+    CHECK(std::abs(vS - 0.875) < 0.02, "Boolean Subtract exact volume = 0.875");
+    CHECK(std::abs(vI - 0.125) < 0.01, "Boolean Intersect exact volume = 0.125");
+    CHECK(resSub.materialPalette.size() == 2, "Boolean Subtract preserves material palette from both operands");
+
+    // 2. Coplanar face stress test: shift B ONLY along X by 0.5 -> 4 coplanar planes!
+    const Mat4d shiftCopl = Mat4d::translation({0.5, 0.0, 0.0});
+    CanonicalMesh cU{}, cS{}, cI{};
+    CHECK(cad::computeMeshBoolean({&boxA, Mat4d::identity(), 0, &boxB, shiftCopl, 0, cad::BooleanOp::Union}, cU), "Coplanar Union succeeds");
+    CHECK(cad::computeMeshBoolean({&boxA, Mat4d::identity(), 0, &boxB, shiftCopl, 0, cad::BooleanOp::Subtract}, cS), "Coplanar Subtract succeeds");
+    CHECK(cad::computeMeshBoolean({&boxA, Mat4d::identity(), 0, &boxB, shiftCopl, 0, cad::BooleanOp::Intersect}, cI), "Coplanar Intersect succeeds");
+    CHECK(std::abs(cad::computeSignedMeshVolume(cU) - 1.5) < 0.02, "Coplanar Union exact volume = 1.5");
+    CHECK(std::abs(cad::computeSignedMeshVolume(cS) - 0.5) < 0.02, "Coplanar Subtract exact volume = 0.5");
+    CHECK(std::abs(cad::computeSignedMeshVolume(cI) - 0.5) < 0.02, "Coplanar Intersect exact volume = 0.5");
+
+    // 3. Live SceneStore Boolean generator suppresses operands when enabled
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes{boxA, boxB};
+    EntityCreateDesc da{}; da.name = "A"; da.kind = EntityKind::Mesh; da.meshIndex = 0; da.localSphere = boxA.sphere;
+    EntityCreateDesc db{}; db.name = "B"; db.kind = EntityKind::Mesh; db.meshIndex = 1; db.localSphere = boxB.sphere; db.local = shiftDiag;
+    const EntityId idA = sc.createEntity(da);
+    const EntityId idB = sc.createEntity(db);
+    const std::array<EntityId, 2> pairSel{idA, idB};
+    sc.setSelection(pairSel);
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, sc);
+    auto rBool = bus.dispatch("cad.createBoolean", {{"op", 1u}});
+    CHECK(rBool.ok, "CommandBus cad.createBoolean succeeds");
+    sc.evaluateHierarchy(jobs);
+    std::vector<u32> reb;
+    CHECK(sc.evaluateCadGenerators(meshes, reb) && reb.size() == 1, "Live Boolean generator evaluates mesh");
+    std::vector<EvaluatedOccurrence> occs;
+    sc.collectEvaluatedOccurrences(occs, false);
+    CHECK(occs.size() == 1 && occs[0].ownerId == rBool.affectedEntity, "Enabled Boolean suppresses operand meshes cleanly");
+
+    // 4. Curvature-Guided QEM Retopology, Isotropic Remesh, Loop Subdivide, Taubin Smooth & Plane Slice
+    const CanonicalMesh knot = primitives::makeHeroTorusKnot(2.0f, 96, 16); // 3072 tris
+    const u32 knotTris = static_cast<u32>(knot.indices.size() / 3);
+    CanonicalMesh retopo{};
+    cad::RetopoParams rp{};
+    rp.targetRatio = 0.35f; rp.curvatureWeight = 2.5f;
+    CHECK(cad::retopologizeQem(knot, rp, retopo), "Curvature-guided QEM Retopology succeeds");
+    const u32 retopoTris = static_cast<u32>(retopo.indices.size() / 3);
+    CHECK(retopoTris <= knotTris / 2 && retopoTris >= knotTris / 5, "QEM Retopology hits target triangle budget");
+    CHECK(std::abs(retopo.sphere.r - knot.sphere.r) < 0.15f, "QEM Retopology preserves silhouette bounds");
+
+    CanonicalMesh remeshed{};
+    CHECK(cad::isotropicRemesh(boxA, 0.35f, 2u, true, remeshed), "Isotropic BVH-reprojected remesh succeeds");
+    CHECK(remeshed.indices.size() > boxA.indices.size(), "Isotropic remesh refines long edges onto surface");
+
+    CanonicalMesh subdiv{};
+    CHECK(cad::subdivideMesh(boxA, 1u, true, subdiv), "Loop subdivision succeeds");
+    CHECK(subdiv.indices.size() / 3 == 48, "1-level Loop subdivision splits 12 tris -> 48 tris");
+
+    CanonicalMesh smoothBox = subdiv;
+    const f64 volPreSmooth = cad::computeSignedMeshVolume(smoothBox);
+    CHECK(cad::smoothMeshTaubin(smoothBox, 4u), "Taubin smooth succeeds");
+    const f64 volPostSmooth = cad::computeSignedMeshVolume(smoothBox);
+    CHECK(std::abs(volPostSmooth - volPreSmooth) < volPreSmooth * 0.12, "Taubin smooth preserves volume without heavy shrink");
+
+    CanonicalMesh sliced{}, slicedQuarter{};
+    CHECK(cad::sliceMeshWithPlane(boxA, boxA.bounds.center(), {0.0f, 1.0f, 0.0f}, true, true, sliced), "Plane slice at center with cap succeeds");
+    CHECK(std::abs(cad::computeSignedMeshVolume(sliced) - 0.5) < 0.01, "Capped half-cube slice has exact volume = 0.5");
+    CHECK(cad::sliceMeshWithPlane(boxA, {0.0f, 0.25f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, slicedQuarter), "Off-origin capped plane slice succeeds");
+    CHECK(std::abs(cad::computeSignedMeshVolume(slicedQuarter) - 0.25) < 0.01, "Off-origin capped slice proves exact outward cap normal (vol = 0.25)");
+
+    std::printf("  Boolean & Retopo verified: Diag(U=%.3f S=%.3f I=%.3f), Copl(S=%.3f), QEM(%u->%u tris), SliceVol=%.3f\n",
+                vU, vS, vI, cad::computeSignedMeshVolume(cS), knotTris, retopoTris, cad::computeSignedMeshVolume(sliced));
+}
+
+static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
+    std::printf("[Test] Stage 3.6: Smart UV Unwrap/Projections, Keyframed Timeline & HASH Round-Trip ...\n");
+
+    // 1. Smart UV Unwrap + Projections + Diagnostics
+    CanonicalMesh box = primitives::makeBeveledBox(1.2f, 0.9f, 0.7f, 0.08f);
+    CHECK(uv_tools::unwrapUvSmart(box), "Smart UV Unwrap succeeds on BeveledBox");
+    const auto diag = uv_tools::computeUvDiagnostics(box);
+    CHECK(diag.hasAuthoredUv && diag.islandCount >= 6, "Smart UV Unwrap segments islands along creases");
+    CHECK(diag.flippedTris == 0 && diag.uvCoverage > 0.2f, "Smart UV Unwrap has zero flipped tris and solid coverage");
+    CHECK(diag.uvMin.x >= -1e-4f && diag.uvMin.y >= -1e-4f && diag.uvMax.x <= 1.0001f && diag.uvMax.y <= 1.0001f,
+          "Smart UV Unwrap packs strictly inside [0,1]^2");
+
+    CanonicalMesh cyl = primitives::makeCylinder(0.5f, 1.5f, 20);
+    CHECK(uv_tools::projectUvCylindrical(cyl, 1) && cyl.hasAuthoredUv, "Cylindrical UV projection succeeds");
+    CHECK(uv_tools::projectUvBox(cyl, 1.0f) && uv_tools::projectUvSpherical(cyl, 1) && uv_tools::projectUvPlanar(cyl, 3),
+          "Box/Spherical/Planar UV projections succeed");
+
+    // 2. Keyframed Timeline & Animation + Motion Path + Undo preserving playhead + HASH Round-Trip!
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes;
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, sc);
+
+    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 0.5}, {"bevelSize", 0.04}});
+    CHECK(rExt.ok, "Create Extrude for animation test");
+    const EntityId extId = rExt.affectedEntity;
+    sc.evaluateHierarchy(jobs);
+    std::vector<u32> reb;
+    sc.evaluateCadGenerators(meshes, reb);
+
+    // Keyframe at frame 0: pos=(0,0,0), depth=0.5
+    sc.animation().timeline().currentFrame = 0.0;
+    CHECK(bus.dispatch("anim.setKey", {{"entity", extId}, {"frame", 0.0}}).ok, "Set keyframe @0");
+
+    // Move & deepen at frame 60: pos=(4,2,0), depth=2.5
+    sc.setLocalTransform(extId, Mat4d::translation({4.0, 2.0, 0.0}));
+    cad::ExtrudeParams ep = *sc.extrudeParams(extId);
+    ep.depth = 2.5;
+    sc.setExtrudeParams(extId, ep, false);
+    sc.animation().timeline().currentFrame = 60.0;
+    CHECK(bus.dispatch("anim.setKey", {{"entity", extId}, {"frame", 60.0}}).ok, "Set keyframe @60");
+
+    // Scrub to midpoint frame 30 -> symmetric ease-in/out cubic hits exact midpoint (2, 1, 0) & depth 1.5!
+    CHECK(bus.dispatch("anim.setFrame", {{"frame", 30.0}}).ok, "Scrub to frame 30");
+    const Vec3d midPos = sc.localTransforms()[sc.toDense(extId)].translationVec();
+    const f64 midDepth = sc.extrudeParams(extId)->depth;
+    CHECK(std::abs(midPos.x - 2.0) < 1e-4 && std::abs(midPos.y - 1.0) < 1e-4, "Cubic Bezier animation midpoint Pos=(2,1,0)");
+    CHECK(std::abs(midDepth - 1.5) < 1e-4, "Animated Extrude.depth evaluates smoothly to 1.5 @ frame 30");
+
+    // Verify 3D Motion Path sampling
+    std::vector<Vec3d> pathPts, keyPts;
+    CHECK(sc.animation().sampleEntityMotionPath(sc, extId, 32, pathPts, keyPts) && pathPts.size() == 33 && keyPts.size() == 2,
+          "Motion path samples 3D curve & 2 keyframe markers");
+
+    // Frame contract: Undo of SetKey @60 preserves current playhead (30.0)!
+    CHECK(sc.undo() && std::abs(sc.animation().timeline().currentFrame - 30.0) < 1e-6, "Undo preserves current playhead");
+    CHECK(sc.redo() && std::abs(sc.animation().timeline().currentFrame - 30.0) < 1e-6, "Redo preserves current playhead");
+
+    // Binary HASH round-trip of Spline + Extrude + Animation tracks (zero JSON!)
+    std::vector<u8> hashBytes;
+    CHECK(hash::exportSceneToHash(sc, meshes, hashBytes, 1000.0, true), "Export parametric Spline+Extrude+Anim scene to HASH");
+    hash::HashDocument doc{};
+    CHECK(hash::decodeHashBytes(hashBytes, doc), "Decode exported HASH");
+
+    SceneStore sc2;
+    std::vector<CanonicalMesh> meshes2;
+    hash::HashImportResult imp{};
+    CHECK(hash::importHashToScene(doc, sc2, meshes2, jobs, imp, 0.001), "Import HASH restores Spline+Extrude+Animation");
+    CHECK(sc2.animation().hasTracks() && sc2.animation().tracks().size() == sc.animation().tracks().size(),
+          "HASH round-trip restores all binary animation tracks");
+    const EntityId extId2 = sc2.findByGuid(sc.guids()[sc.toDense(extId)]);
+    CHECK(extId2.isValid() && sc2.kinds()[sc2.toDense(extId2)] == EntityKind::Extrude, "HASH restores EntityKind::Extrude");
+    CHECK(sc2.meshIndices()[sc2.toDense(extId2)] < meshes2.size(), "HASH auto-evaluates restored Extrude mesh");
+    sc2.animation().evaluateIntoScene(sc2, 60.0);
+    const Vec3d pos60 = sc2.localTransforms()[sc2.toDense(extId2)].translationVec();
+    CHECK(std::abs(pos60.x - 4.0) < 1e-3 && std::abs(pos60.y - 2.0) < 1e-3, "Restored HASH animation evaluates exact Pos @60");
+
+    std::printf("  UV & Anim HASH round-trip verified: SmartUV=%u islands (%.0f%% cov), Tracks=%zu, HASH=%zu B\n",
+                diag.islandCount, diag.uvCoverage * 100.0f, sc2.animation().tracks().size(), hashBytes.size());
+}
+
+static void testCadStage36Dx12HardwareRender(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Stage 3.6 DX12 Hardware: Beveled Extrude + Boolean Subtract + SmartUV Lathe in VisBuf & DXR ...\n");
+    gpu::Dx12Context ctx;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer = true;
+    if (!ctx.init(opts)) { CHECK(false, "DX12 init failed"); return; }
+
+    render::VisBufRenderer renderer;
+    CHECK(renderer.init(ctx, shaderDir), "VisBufRenderer init");
+    render::MaterialSystem matSys;
+    CHECK(matSys.init(ctx), "MaterialSystem init");
+    render::DxrPathTracer pt;
+    pt.init(ctx, shaderDir);
+
+    SceneStore sc;
+    std::vector<CanonicalMesh> canonMeshes;
+
+    // 1. Beveled hollow Extrude + Smart UV
+    CanonicalMesh extMesh{};
+    cad::ExtrudeParams ep{};
+    ep.depth = 0.8; ep.bevelSize = 0.05; ep.bevelSegments = 2;
+    cad::generateExtrude(spline_edit::makeSplineWithHole(0.85, 0.35, 2), ep, extMesh);
+    uv_tools::unwrapUvSmart(extMesh);
+
+    // 2. Boolean Subtracted cube - shifted cube
+    CanonicalMesh bA = primitives::makeCube(1.2f, 1.2f, 1.2f);
+    CanonicalMesh bB = primitives::makeCube(0.9f, 0.9f, 0.9f);
+    CanonicalMesh boolMesh{};
+    cad::computeMeshBoolean({&bA, Mat4d::identity(), 0, &bB, Mat4d::translation({0.55, 0.55, 0.55}), 0, cad::BooleanOp::Subtract}, boolMesh);
+    uv_tools::unwrapUvSmart(boolMesh);
+
+    // 3. Revolved Lathe vase
+    CanonicalMesh latheMesh{};
+    cad::generateLathe(spline_edit::makeLatheProfileSpline(0.55, 1.6), cad::LatheParams{28, 360.0, 1, true, 10}, latheMesh);
+
+    canonMeshes.push_back(std::move(extMesh));
+    canonMeshes.push_back(std::move(boolMesh));
+    canonMeshes.push_back(std::move(latheMesh));
+
+    std::vector<MeshletizedMesh> mlMeshes;
+    for (const auto& cm : canonMeshes) mlMeshes.push_back(buildMeshlets(cm));
+    renderer.uploadMeshes(mlMeshes);
+    if (pt.isSupported()) pt.syncMeshes(mlMeshes, renderer);
+
+    auto addObj = [&](const char* name, u32 mi, Vec3d pos, u32 col) {
+        EntityCreateDesc d{};
+        d.name = name; d.kind = EntityKind::Mesh; d.meshIndex = mi;
+        d.local = Mat4d::translation(pos);
+        d.localSphere = canonMeshes[mi].sphere;
+        d.colorRgba8 = col;
+        sc.createEntity(d);
+    };
+    addObj("HollowExtrude", 0, {-1.8, 0.8, 0.0}, packRgba8(96, 188, 246, 255));
+    addObj("BooleanCut",    1, { 0.0, 0.6, 0.0}, packRgba8(236, 142, 92, 255));
+    addObj("LatheVase",     2, { 1.9, 0.0, 0.0}, packRgba8(122, 224, 178, 255));
+    sc.evaluateHierarchy(jobs);
+
+    render::ViewportTargets vt;
+    vt.resize(ctx, 512, 320);
+    ViewportCamera cam;
+    cam.setTargetAndAngles({0.0, 0.8, 0.0}, 0.45, 0.35, 6.0);
+    cam.updateMatrices(512.0f / 320.0f, sc.gpuOrigin());
+
+    std::vector<GpuInstanceData> gpuInst;
+    std::vector<u32> dirty;
+    sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+    matSys.syncFromScene(sc);
+
+    auto* cmd = ctx.beginFrameCommands(0);
+    renderer.syncInstances(cmd, 0, gpuInst, true, dirty);
+    renderer.renderViewport(cmd, 0, vt, nullptr, cam, sc.gpuOrigin(), static_cast<u32>(gpuInst.size()),
+                            render::ShadingMode::SolidWire, true, 256, 160, 0.0f, false, &matSys, false, true);
+    ctx.submitFrameCommands(0);
+    ctx.waitIdle();
+
+    auto rgba = renderer.readbackColorRgbaSync(vt);
+    u32 litPx = 0;
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        if (rgba[i] > 60 || rgba[i + 1] > 60 || rgba[i + 2] > 60) ++litPx;
+    }
+    CHECK(litPx > 5000, "Stage 3.6 CAD trio renders clearly in DX12 VisBuf");
+
+    if (pt.isSupported()) {
+        auto* cmd2 = ctx.beginFrameCommands(1);
+        renderer.renderViewport(cmd2, 1, vt, nullptr, cam, sc.gpuOrigin(), static_cast<u32>(gpuInst.size()),
+                                render::ShadingMode::Render, true, 256, 160, 0.0f, false, &matSys, true, true);
+        render::PathTracerSettings cfg{};
+        cfg.denoiser = render::PathTracerDenoiser::Progressive;
+        cfg.sppPerFrame = 2;
+        pt.render(cmd2, 1, vt, renderer, sc, cam, cfg, 0);
+        ctx.submitFrameCommands(1);
+        ctx.waitIdle();
+        auto ptRgba = renderer.readbackColorRgbaSync(vt);
+        u32 ptLit = 0;
+        for (size_t i = 0; i + 3 < ptRgba.size(); i += 4) {
+            if (ptRgba[i] > 50 || ptRgba[i + 1] > 50 || ptRgba[i + 2] > 50) ++ptLit;
+        }
+        CHECK(ptLit > 5000, "Stage 3.6 CAD trio renders cleanly in DXR 1.1 Path Tracer");
+        std::printf("  Stage 3.6 DX12 verified: VisBuf litPx=%u, DXR litPx=%u\n", litPx, ptLit);
+    }
+
+    vt.destroy(ctx);
+    pt.shutdown();
+    matSys.shutdown();
+    renderer.shutdown();
+    ctx.shutdown();
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -1893,6 +2274,10 @@ int main(int argc, char** argv) {
     testCoreSceneHistoryGeneratorsAndCommands(jobs);
     testCorePolygonModelingAndPrimitives();
     testCoreIoAndCamerasAndGizmo(jobs);
+    testCadInteractiveSplinesAndGenerators(jobs);
+    testCadBooleanAndRetopology(jobs);
+    testCadUvToolsAndAnimationHashRoundTrip(jobs);
+    testCadStage36Dx12HardwareRender(jobs, shaderDir);
     testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);
     testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot);
     testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot);

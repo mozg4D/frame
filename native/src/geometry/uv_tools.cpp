@@ -1,0 +1,459 @@
+#include "geometry/uv_tools.hpp"
+
+#include "geometry/mesh_edit.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <queue>
+#include <unordered_map>
+#include <vector>
+
+namespace frame::uv_tools {
+
+namespace {
+
+void finalizeCornerUvs(CanonicalMesh& mesh, const std::vector<Vec2f>& cornerUvs) {
+    mesh.hasAuthoredUv = true;
+    mesh.computeCreaseNormals(cornerUvs);
+    mesh.recomputeBounds();
+}
+
+void fixWrapSeam(Vec2f& uv0, Vec2f& uv1, Vec2f& uv2) {
+    const f32 minU = std::min({uv0.x, uv1.x, uv2.x});
+    const f32 maxU = std::max({uv0.x, uv1.x, uv2.x});
+    if (maxU - minU > 0.5f) {
+        if (uv0.x < 0.5f) uv0.x += 1.0f;
+        if (uv1.x < 0.5f) uv1.x += 1.0f;
+        if (uv2.x < 0.5f) uv2.x += 1.0f;
+    }
+}
+
+void buildOrthoBasisFromNormal(Vec3f n, Vec3f& outU, Vec3f& outV) {
+    n = normalize(n);
+    const Vec3f ref = (std::abs(n.y) < 0.9f) ? Vec3f{0.0f, 1.0f, 0.0f} : Vec3f{1.0f, 0.0f, 0.0f};
+    outU = normalize(cross(ref, n));
+    outV = normalize(cross(n, outU));
+}
+
+struct Island2D {
+    std::vector<u32>   tris;
+    std::vector<Vec2f> cornerUvs; // 3 * tris.size() in local [0..w, 0..h] space
+    f32                width  = 0.0f;
+    f32                height = 0.0f;
+    f32                packX  = 0.0f;
+    f32                packY  = 0.0f;
+};
+
+// Shelf packer test: returns true if all islands fit inside [0..1]^2 at given `scale` & `margin`
+bool tryPackIslands(std::vector<Island2D>& islands, const std::vector<size_t>& sortedOrder, f32 scale, f32 margin) {
+    f32 curX = margin;
+    f32 curY = margin;
+    f32 shelfH = 0.0f;
+    const f32 limit = 1.0f - margin;
+
+    for (size_t idx : sortedOrder) {
+        auto& isl = islands[idx];
+        const f32 w = isl.width * scale;
+        const f32 h = isl.height * scale;
+        if (w > limit - margin || h > limit - margin) return false;
+
+        if (curX + w > limit + 1e-6f) {
+            curX   = margin;
+            curY  += shelfH + margin;
+            shelfH = 0.0f;
+        }
+        if (curY + h > limit + 1e-6f) return false;
+        isl.packX = curX;
+        isl.packY = curY;
+        curX   += w + margin;
+        shelfH  = std::max(shelfH, h);
+    }
+    return true;
+}
+
+} // namespace
+
+bool projectUvBox(CanonicalMesh& mesh, f32 cubeSize) {
+    const size_t tc = mesh.indices.size() / 3;
+    if (tc == 0) return false;
+    const f32 invSize = 1.0f / std::max(cubeSize, 1e-5f);
+
+    std::vector<Vec2f> cornerUvs(tc * 3);
+    for (size_t t = 0; t < tc; ++t) {
+        const Vec3f& a = mesh.positions[mesh.indices[t * 3 + 0]];
+        const Vec3f& b = mesh.positions[mesh.indices[t * 3 + 1]];
+        const Vec3f& c = mesh.positions[mesh.indices[t * 3 + 2]];
+        const Vec3f n = cross(b - a, c - a);
+        const f32 ax = std::abs(n.x), ay = std::abs(n.y), az = std::abs(n.z);
+
+        auto projPt = [&](Vec3f p) -> Vec2f {
+            if (ax >= ay && ax >= az) {
+                return {(n.x >= 0.0f ? -p.z : p.z) * invSize, p.y * invSize};
+            } else if (ay >= ax && ay >= az) {
+                return {p.x * invSize, (n.y >= 0.0f ? -p.z : p.z) * invSize};
+            } else {
+                return {(n.z >= 0.0f ? p.x : -p.x) * invSize, p.y * invSize};
+            }
+        };
+        cornerUvs[t * 3 + 0] = projPt(a);
+        cornerUvs[t * 3 + 1] = projPt(b);
+        cornerUvs[t * 3 + 2] = projPt(c);
+    }
+    finalizeCornerUvs(mesh, cornerUvs);
+    return true;
+}
+
+bool projectUvPlanar(CanonicalMesh& mesh, u8 axisOrBestFit) {
+    const size_t tc = mesh.indices.size() / 3;
+    if (tc == 0) return false;
+
+    Vec3f n{0.0f, 0.0f, 1.0f};
+    if (axisOrBestFit == 0) n = {1.0f, 0.0f, 0.0f};
+    else if (axisOrBestFit == 1) n = {0.0f, 1.0f, 0.0f};
+    else if (axisOrBestFit == 2) n = {0.0f, 0.0f, 1.0f};
+    else {
+        Vec3f nSum{0.0f, 0.0f, 0.0f};
+        for (size_t t = 0; t < tc; ++t) {
+            const Vec3f& a = mesh.positions[mesh.indices[t * 3 + 0]];
+            const Vec3f& b = mesh.positions[mesh.indices[t * 3 + 1]];
+            const Vec3f& c = mesh.positions[mesh.indices[t * 3 + 2]];
+            nSum = nSum + cross(b - a, c - a);
+        }
+        n = (dot(nSum, nSum) > 1e-12f) ? normalize(nSum) : Vec3f{0.0f, 1.0f, 0.0f};
+    }
+
+    Vec3f uAx{}, vAx{};
+    buildOrthoBasisFromNormal(n, uAx, vAx);
+
+    std::vector<Vec2f> cornerUvs(tc * 3);
+    Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+    for (size_t c = 0; c < tc * 3; ++c) {
+        const Vec3f& p = mesh.positions[mesh.indices[c]];
+        const Vec2f uv{dot(p, uAx), dot(p, vAx)};
+        cornerUvs[c] = uv;
+        mn.x = std::min(mn.x, uv.x); mn.y = std::min(mn.y, uv.y);
+        mx.x = std::max(mx.x, uv.x); mx.y = std::max(mx.y, uv.y);
+    }
+    const f32 span = std::max({mx.x - mn.x, mx.y - mn.y, 1e-5f});
+    const f32 invS = 0.96f / span;
+    for (auto& uv : cornerUvs) {
+        uv.x = 0.02f + (uv.x - mn.x) * invS;
+        uv.y = 0.02f + (uv.y - mn.y) * invS;
+    }
+    finalizeCornerUvs(mesh, cornerUvs);
+    return true;
+}
+
+bool projectUvCylindrical(CanonicalMesh& mesh, u8 axis) {
+    const size_t tc = mesh.indices.size() / 3;
+    if (tc == 0) return false;
+    mesh.recomputeBounds();
+    const Vec3f c = mesh.bounds.center();
+    const Vec3f ext = mesh.bounds.max - mesh.bounds.min;
+
+    auto mapPt = [&](Vec3f p) -> Vec2f {
+        const Vec3f r = p - c;
+        f32 px = r.x, py = r.y, pz = r.z, hSpan = std::max(ext.y, 1e-4f);
+        if (axis == 0) { px = r.y; py = r.x; pz = r.z; hSpan = std::max(ext.x, 1e-4f); }
+        else if (axis == 2) { px = r.x; py = r.z; pz = r.y; hSpan = std::max(ext.z, 1e-4f); }
+        const f32 u = std::atan2(pz, px) / (2.0f * kPiF) + 0.5f;
+        const f32 v = py / hSpan + 0.5f;
+        return {u, v};
+    };
+
+    std::vector<Vec2f> cornerUvs(tc * 3);
+    for (size_t t = 0; t < tc; ++t) {
+        Vec2f uv0 = mapPt(mesh.positions[mesh.indices[t * 3 + 0]]);
+        Vec2f uv1 = mapPt(mesh.positions[mesh.indices[t * 3 + 1]]);
+        Vec2f uv2 = mapPt(mesh.positions[mesh.indices[t * 3 + 2]]);
+        fixWrapSeam(uv0, uv1, uv2);
+        cornerUvs[t * 3 + 0] = uv0;
+        cornerUvs[t * 3 + 1] = uv1;
+        cornerUvs[t * 3 + 2] = uv2;
+    }
+    finalizeCornerUvs(mesh, cornerUvs);
+    return true;
+}
+
+bool projectUvSpherical(CanonicalMesh& mesh, u8 axis) {
+    const size_t tc = mesh.indices.size() / 3;
+    if (tc == 0) return false;
+    mesh.recomputeBounds();
+    const Vec3f c = mesh.bounds.center();
+
+    auto mapPt = [&](Vec3f p) -> Vec2f {
+        Vec3f r = normalize(p - c);
+        f32 px = r.x, py = r.y, pz = r.z;
+        if (axis == 0) { px = r.y; py = r.x; pz = r.z; }
+        else if (axis == 2) { px = r.x; py = r.z; pz = r.y; }
+        const f32 u = std::atan2(pz, px) / (2.0f * kPiF) + 0.5f;
+        const f32 v = std::asin(std::clamp(py, -1.0f, 1.0f)) / kPiF + 0.5f;
+        return {u, v};
+    };
+
+    std::vector<Vec2f> cornerUvs(tc * 3);
+    for (size_t t = 0; t < tc; ++t) {
+        Vec2f uv0 = mapPt(mesh.positions[mesh.indices[t * 3 + 0]]);
+        Vec2f uv1 = mapPt(mesh.positions[mesh.indices[t * 3 + 1]]);
+        Vec2f uv2 = mapPt(mesh.positions[mesh.indices[t * 3 + 2]]);
+        fixWrapSeam(uv0, uv1, uv2);
+        cornerUvs[t * 3 + 0] = uv0;
+        cornerUvs[t * 3 + 1] = uv1;
+        cornerUvs[t * 3 + 2] = uv2;
+    }
+    finalizeCornerUvs(mesh, cornerUvs);
+    return true;
+}
+
+bool unwrapUvSmart(CanonicalMesh& mesh, const UvUnwrapParams& params) {
+    const size_t tc = mesh.indices.size() / 3;
+    if (tc == 0) return false;
+
+    const auto topo = mesh_edit::LogicalMeshTopology::build(mesh);
+
+    // 1. Precompute face normals, areas & face-to-face adjacency
+    std::vector<Vec3f> faceN(tc);
+    std::vector<f32>   faceArea(tc, 0.0f);
+    std::vector<std::vector<u32>> faceAdj(tc);
+
+    for (size_t t = 0; t < tc; ++t) {
+        const Vec3f& a = mesh.positions[mesh.indices[t * 3 + 0]];
+        const Vec3f& b = mesh.positions[mesh.indices[t * 3 + 1]];
+        const Vec3f& c = mesh.positions[mesh.indices[t * 3 + 2]];
+        const Vec3f cr = cross(b - a, c - a);
+        const f32 l = length(cr);
+        faceArea[t] = 0.5f * l;
+        faceN[t]    = (l > 1e-12f) ? (cr / l) : Vec3f{0.0f, 1.0f, 0.0f};
+    }
+
+    for (const auto& inc : topo.edgeIncidentTris) {
+        if (inc.size() == 2) {
+            faceAdj[inc[0]].push_back(inc[1]);
+            faceAdj[inc[1]].push_back(inc[0]);
+        }
+    }
+
+    // Seed charts largest-triangle first for clean CAD planar face grouping
+    std::vector<u32> seedOrder(tc);
+    for (u32 t = 0; t < tc; ++t) seedOrder[t] = t;
+    std::sort(seedOrder.begin(), seedOrder.end(), [&](u32 a, u32 b) { return faceArea[a] > faceArea[b]; });
+
+    const f32 cosLimit = std::cos(std::clamp(params.angleLimitDeg, 10.0f, 88.0f) * (kPiF / 180.0f));
+    std::vector<u8> visited(tc, 0u);
+    std::vector<Island2D> islands;
+
+    std::queue<u32> q;
+    for (u32 seed : seedOrder) {
+        if (visited[seed]) continue;
+        visited[seed] = 1u;
+
+        Island2D isl{};
+        Vec3f chartNormSum = faceN[seed] * std::max(faceArea[seed], 1e-6f);
+        q.push(seed);
+
+        while (!q.empty()) {
+            const u32 cur = q.front();
+            q.pop();
+            isl.tris.push_back(cur);
+
+            const Vec3f avgN = normalize(chartNormSum);
+            for (u32 nb : faceAdj[cur]) {
+                if (visited[nb]) continue;
+                // Both local crease check AND deviation from chart average normal (guarantees zero foldovers!)
+                if (dot(faceN[cur], faceN[nb]) >= cosLimit && dot(avgN, faceN[nb]) >= cosLimit * 0.92f) {
+                    visited[nb] = 1u;
+                    chartNormSum = chartNormSum + faceN[nb] * std::max(faceArea[nb], 1e-6f);
+                    q.push(nb);
+                }
+            }
+        }
+
+        // Project chart onto its area-weighted average plane
+        const Vec3f chartN = normalize(chartNormSum);
+        Vec3f uAx{}, vAx{};
+        buildOrthoBasisFromNormal(chartN, uAx, vAx);
+
+        isl.cornerUvs.resize(isl.tris.size() * 3);
+        for (size_t i = 0; i < isl.tris.size(); ++i) {
+            const u32 ti = isl.tris[i];
+            for (int k = 0; k < 3; ++k) {
+                const Vec3f& p = mesh.positions[mesh.indices[ti * 3 + k]];
+                isl.cornerUvs[i * 3 + k] = {dot(p, uAx), dot(p, vAx)};
+            }
+        }
+
+        // Rotate island by minimum-area bounding box angle (0..75° in 15° steps) for tight packing!
+        f32 bestArea = std::numeric_limits<f32>::max();
+        f32 bestAngle = 0.0f;
+        for (int step = 0; step < 6; ++step) {
+            const f32 ang = static_cast<f32>(step) * (kPiF / 12.0f);
+            const f32 cs = std::cos(ang), sn = std::sin(ang);
+            Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+            for (const Vec2f& p : isl.cornerUvs) {
+                const f32 rx = p.x * cs - p.y * sn;
+                const f32 ry = p.x * sn + p.y * cs;
+                mn.x = std::min(mn.x, rx); mn.y = std::min(mn.y, ry);
+                mx.x = std::max(mx.x, rx); mx.y = std::max(mx.y, ry);
+            }
+            const f32 area = (mx.x - mn.x) * (mx.y - mn.y);
+            if (area < bestArea) { bestArea = area; bestAngle = ang; }
+        }
+
+        const f32 cs = std::cos(bestAngle), sn = std::sin(bestAngle);
+        Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
+        for (Vec2f& p : isl.cornerUvs) {
+            const f32 rx = p.x * cs - p.y * sn;
+            const f32 ry = p.x * sn + p.y * cs;
+            p = {rx, ry};
+            mn.x = std::min(mn.x, rx); mn.y = std::min(mn.y, ry);
+            mx.x = std::max(mx.x, rx); mx.y = std::max(mx.y, ry);
+        }
+        for (Vec2f& p : isl.cornerUvs) p = p - mn;
+        isl.width  = std::max(mx.x - mn.x, 1e-5f);
+        isl.height = std::max(mx.y - mn.y, 1e-5f);
+        // Prefer landscape orientation (width >= height) for tighter shelf packing
+        if (isl.height > isl.width) {
+            for (Vec2f& p : isl.cornerUvs) p = {p.y, isl.width - p.x};
+            std::swap(isl.width, isl.height);
+        }
+        islands.push_back(std::move(isl));
+    }
+
+    // 2. Sort islands by descending height and binary-search optimal uniform texel-density pack scale!
+    std::vector<size_t> order(islands.size());
+    for (size_t i = 0; i < islands.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return islands[a].height > islands[b].height;
+    });
+
+    f32 totalBoxArea = 0.0f;
+    f32 maxDim = 1e-5f;
+    for (const auto& isl : islands) {
+        totalBoxArea += isl.width * isl.height;
+        maxDim = std::max({maxDim, isl.width, isl.height});
+    }
+
+    const f32 margin = std::clamp(params.islandMargin, 0.001f, 0.05f);
+    f32 hi = std::min(1.0f / std::max(std::sqrt(std::max(totalBoxArea, 1e-8f)), 1e-4f), (1.0f - 2.0f * margin) / maxDim);
+    f32 lo = hi * 0.01f;
+    while (!tryPackIslands(islands, order, lo, margin) && lo > 1e-6f) lo *= 0.5f;
+
+    for (int iter = 0; iter < 18; ++iter) {
+        const f32 mid = 0.5f * (lo + hi);
+        if (tryPackIslands(islands, order, mid, margin)) lo = mid;
+        else                                             hi = mid;
+    }
+    tryPackIslands(islands, order, lo, margin);
+
+    // 3. Emit final packed per-corner UVs strictly inside [0, 1]^2
+    std::vector<Vec2f> cornerUvs(tc * 3, {0.0f, 0.0f});
+    for (const auto& isl : islands) {
+        for (size_t i = 0; i < isl.tris.size(); ++i) {
+            const u32 ti = isl.tris[i];
+            for (int k = 0; k < 3; ++k) {
+                const Vec2f p = isl.cornerUvs[i * 3 + k];
+                cornerUvs[ti * 3 + k] = {isl.packX + p.x * lo, isl.packY + p.y * lo};
+            }
+        }
+    }
+
+    finalizeCornerUvs(mesh, cornerUvs);
+    return true;
+}
+
+bool applyUvProjection(CanonicalMesh& mesh, UvProjectionKind kind, const UvUnwrapParams& unwrapParams) {
+    switch (kind) {
+    case UvProjectionKind::SmartUnwrap:   return unwrapUvSmart(mesh, unwrapParams);
+    case UvProjectionKind::Box:           return projectUvBox(mesh, 1.0f);
+    case UvProjectionKind::PlanarX:       return projectUvPlanar(mesh, 0);
+    case UvProjectionKind::PlanarY:       return projectUvPlanar(mesh, 1);
+    case UvProjectionKind::PlanarZ:       return projectUvPlanar(mesh, 2);
+    case UvProjectionKind::PlanarBestFit: return projectUvPlanar(mesh, 3);
+    case UvProjectionKind::Cylindrical:   return projectUvCylindrical(mesh, 1);
+    case UvProjectionKind::Spherical:     return projectUvSpherical(mesh, 1);
+    }
+    return false;
+}
+
+bool transformUv(CanonicalMesh& mesh, const UvTransformParams& params) {
+    if (mesh.uvs.size() != mesh.positions.size()) return false;
+    const f32 rad = params.rotationDeg * (kPiF / 180.0f);
+    const f32 cs = std::cos(rad), sn = std::sin(rad);
+    for (Vec2f& uv : mesh.uvs) {
+        Vec2f p = uv - Vec2f{0.5f, 0.5f};
+        if (params.flipU) p.x = -p.x;
+        if (params.flipV) p.y = -p.y;
+        p = {p.x * cs - p.y * sn, p.x * sn + p.y * cs};
+        uv = {p.x * params.scale.x + 0.5f + params.offset.x,
+              p.y * params.scale.y + 0.5f + params.offset.y};
+    }
+    mesh.hasAuthoredUv = true;
+    return true;
+}
+
+UvDiagnostics computeUvDiagnostics(const CanonicalMesh& mesh) {
+    UvDiagnostics d{};
+    const size_t tc = mesh.indices.size() / 3;
+    d.triCount      = static_cast<u32>(tc);
+    d.hasAuthoredUv = mesh.hasAuthoredUv && (mesh.uvs.size() == mesh.positions.size());
+    if (tc == 0 || mesh.uvs.size() != mesh.positions.size()) return d;
+
+    d.uvMin = {+1e30f, +1e30f};
+    d.uvMax = {-1e30f, -1e30f};
+    f64 totalUvArea = 0.0;
+    f64 totalWorldArea = 0.0;
+
+    // Count UV islands via vertex-index connectivity (since UV seams split vertex indices in CanonicalMesh!)
+    std::vector<u32> parent(mesh.positions.size());
+    for (u32 i = 0; i < parent.size(); ++i) parent[i] = i;
+    auto findRoot = [&](u32 x) {
+        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        return x;
+    };
+    auto unite = [&](u32 a, u32 b) {
+        a = findRoot(a); b = findRoot(b);
+        if (a != b) parent[a] = b;
+    };
+
+    for (size_t t = 0; t < tc; ++t) {
+        const u32 i0 = mesh.indices[t * 3 + 0];
+        const u32 i1 = mesh.indices[t * 3 + 1];
+        const u32 i2 = mesh.indices[t * 3 + 2];
+        unite(i0, i1);
+        unite(i1, i2);
+
+        const Vec2f& u0 = mesh.uvs[i0];
+        const Vec2f& u1 = mesh.uvs[i1];
+        const Vec2f& u2 = mesh.uvs[i2];
+        for (const Vec2f& u : {u0, u1, u2}) {
+            d.uvMin.x = std::min(d.uvMin.x, u.x); d.uvMin.y = std::min(d.uvMin.y, u.y);
+            d.uvMax.x = std::max(d.uvMax.x, u.x); d.uvMax.y = std::max(d.uvMax.y, u.y);
+        }
+
+        const f64 uvArea2 = static_cast<f64>((u1.x - u0.x) * (u2.y - u0.y) - (u1.y - u0.y) * (u2.x - u0.x));
+        if (std::abs(uvArea2) < 1e-10) {
+            ++d.degenerateTris;
+        } else {
+            if (uvArea2 < 0.0) ++d.flippedTris;
+            totalUvArea += 0.5 * std::abs(uvArea2);
+        }
+
+        const Vec3f& p0 = mesh.positions[i0];
+        const Vec3f& p1 = mesh.positions[i1];
+        const Vec3f& p2 = mesh.positions[i2];
+        totalWorldArea += 0.5 * static_cast<f64>(length(cross(p1 - p0, p2 - p0)));
+    }
+
+    std::vector<u8> seenRoot(mesh.positions.size(), 0u);
+    for (u32 idx : mesh.indices) {
+        const u32 r = findRoot(idx);
+        if (!seenRoot[r]) { seenRoot[r] = 1u; ++d.islandCount; }
+    }
+
+    d.uvCoverage      = static_cast<f32>(totalUvArea);
+    d.avgTexelDensity = (totalWorldArea > 1e-8) ? static_cast<f32>(std::sqrt(totalUvArea / totalWorldArea)) : 0.0f;
+    return d;
+}
+
+} // namespace frame::uv_tools
