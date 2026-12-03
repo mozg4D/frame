@@ -6,6 +6,7 @@
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/spline_patch.hpp"
 #include "scene/scene_store.hpp"
+#include "scene/viewport_camera.hpp"
 
 #include <array>
 #include <filesystem>
@@ -187,17 +188,19 @@ bool saveHashFile(const std::filesystem::path& path, std::span<const RawHashReco
 
 // High-level SceneStore <-> HASH bridges
 struct HashImportResult {
-    u32 importedEntities   = 0;
-    u32 importedMeshes     = 0;
-    u32 evaluatedSplines   = 0;
-    u32 skippedEmptyNodes  = 0;
-    u32 importedMaterials  = 0;
-    u32 importedAssets     = 0;
-    u32 importedFaceMasks  = 0;
-    Aabb3f worldBounds{};
+    u32                   importedEntities   = 0;
+    u32                   importedMeshes     = 0;
+    u32                   evaluatedSplines   = 0;
+    u32                   skippedEmptyNodes  = 0;
+    u32                   importedMaterials  = 0;
+    u32                   importedAssets     = 0;
+    u32                   importedFaceMasks  = 0;
+    bool                  importedCamera     = false;
+    std::vector<EntityId> rootEntities;
+    Aabb3f                worldBounds{};
 };
 
-// Imports a decoded HashDocument into SceneStore + CanonicalMesh list.
+// Imports a decoded HashDocument into SceneStore + CanonicalMesh list (replaces current scene).
 // `mmToSceneScale`: Frame HASH stores world coordinates in mm; 0.001 converts mm -> meters (matching native kRebaseRadius=128m),
 // or 1.0 preserves exact millimeters.
 bool importHashToScene(const HashDocument& doc,
@@ -205,14 +208,26 @@ bool importHashToScene(const HashDocument& doc,
                        std::vector<CanonicalMesh>& outMeshes,
                        JobSystem& jobs,
                        HashImportResult& outResult,
-                       f64 mmToSceneScale = 0.001);
+                       f64 mmToSceneScale = 0.001,
+                       ViewportCamera* outCamera = nullptr);
+
+// Non-destructive HASH Merge: appends incoming objects, meshes, materials & assets into current scene
+// (remapping colliding GUIDs cleanly) in ONE Undo transaction without reloading destination scene!
+bool mergeHashToScene(const HashDocument& doc,
+                      SceneStore& scene,
+                      std::vector<CanonicalMesh>& meshes,
+                      JobSystem& jobs,
+                      HashImportResult& outResult,
+                      f64 mmToSceneScale = 0.001,
+                      bool recordUndo = true);
 
 // Exports a native SceneStore + CanonicalMesh list into a canonical binary HASH v1 byte stream.
 bool exportSceneToHash(const SceneStore& scene,
                        std::span<const CanonicalMesh> meshes,
                        std::vector<u8>& outBytes,
                        f64 sceneToMmScale = 1000.0,
-                       bool compress = true);
+                       bool compress = true,
+                       const ViewportCamera* perspectiveCamera = nullptr);
 
 // Helper: convert Frame material HSL (h:0..360, s:0..100, l:0..100) to RGBA8 color
 u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct = 0.0);

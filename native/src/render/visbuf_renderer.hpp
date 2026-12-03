@@ -22,6 +22,7 @@ enum class ShadingMode : u32 {
     Curvature     = 4,
     Render        = 5,
     RenderWire    = 6,
+    Wireframe     = 7,
 };
 
 inline bool isRenderShadingMode(ShadingMode m) {
@@ -84,6 +85,11 @@ public:
                        bool fullUpload,
                        const std::vector<u32>& dirtySlots);
 
+    // Uploads up to 16 dynamic scene lights into VRAM (empty = use built-in 3-point studio rig).
+    void syncLights(ID3D12GraphicsCommandList7* cmd,
+                    u32 frameIdx,
+                    std::span<const GpuSceneLight> lights);
+
     // Records complete GPU-driven frame into `targets` and blits `colorTex` to `dstBackBuffer`.
     // Leaves `dstBackBuffer` in D3D12_BARRIER_LAYOUT_RENDER_TARGET for UI composition.
     void renderViewport(ID3D12GraphicsCommandList7* cmd,
@@ -100,13 +106,26 @@ public:
                         f32 timeSec,
                         bool enableAutoLod = false,
                         const MaterialSystem* materials = nullptr,
-                        bool skipShadingAndBlit = false);
+                        bool skipShadingAndBlit = false,
+                        bool writePickAndStats = true);
+
+    // Copies a pane's `colorTex` into a quadrant `(dstX, dstY)` of `dstTex` (both in RENDER_TARGET layout).
+    static void copyColorRegion(ID3D12GraphicsCommandList7* cmd,
+                                ID3D12Resource* dstTex,
+                                u32 dstX,
+                                u32 dstY,
+                                ViewportTargets& srcPane);
 
     // Reads completed pick result and GPU cull stats from the previous frame slot (zero stall!).
     void readCompletedReadbacks(u32 frameIdx);
 
     const PickResultCpu& lastPick() const { return lastPick_; }
     const CullStats&     lastCullStats() const { return lastCullStats_; }
+    u32                  uploadedInstanceCount() const { return uploadedInstanceCount_; }
+    u32                  activeLightCount() const { return activeLightCount_; }
+
+    // Saves RGBA8 buffer to a lossless PNG file via Windows WIC (zero external libraries!)
+    static bool saveRgbaToPngFile(const std::filesystem::path& path, u32 width, u32 height, std::span<const u8> rgba);
 
     // Read-only GPU mega-buffer accessors shared with DXR Path Tracer (zero vertex duplication!)
     const gpu::GpuBuffer&    meshesBuf() const { return meshesBuf_; }
@@ -163,7 +182,13 @@ private:
 
     // Instance buffer (up to 1,048,576 instances = 80 MB capacity)
     gpu::GpuBuffer instancesBuf_;
-    u32            instanceCapacity_ = 0;
+    u32            instanceCapacity_      = 0;
+    u32            uploadedInstanceCount_ = 0;
+
+    // Dynamic scene lights buffer (up to 16 lights)
+    static constexpr u32 kMaxSceneLights = 16u;
+    gpu::GpuBuffer lightsBuf_;
+    u32            activeLightCount_ = 0;
 
     // GPU-driven culling working buffers (Packed Compute Meshlet Cull -> Direct MS+PS)
     static constexpr u32 kMaxDrawMeshlets = 4194304u; // 32 MB -> up to 4.19M surviving meshlets/pass!

@@ -937,15 +937,22 @@ u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct) {
     return packRgba8Float(static_cast<f32>(r), static_cast<f32>(g), static_cast<f32>(b), static_cast<f32>(a));
 }
 
-bool importHashToScene(const HashDocument& doc,
-                       SceneStore& scene,
-                       std::vector<CanonicalMesh>& outMeshes,
-                       JobSystem& jobs,
-                       HashImportResult& outResult,
-                       f64 mmToSceneScale) {
+namespace {
+
+bool importHashToSceneImpl(const HashDocument& doc,
+                           SceneStore& scene,
+                           std::vector<CanonicalMesh>& outMeshes,
+                           JobSystem& jobs,
+                           HashImportResult& outResult,
+                           f64 mmToSceneScale,
+                           bool merge,
+                           bool recordUndo,
+                           ViewportCamera* outCamera) {
     outResult = HashImportResult{};
-    scene.clear();
-    outMeshes.clear();
+    if (!merge) {
+        scene.clear();
+        outMeshes.clear();
+    }
 
     // 1. Import texture assets (K::assets)
     std::unordered_map<Guid128, u32, Guid128Hash> assetIdByGuid;
@@ -1030,7 +1037,6 @@ bool importHashToScene(const HashDocument& doc,
         outBaseMatId = kInvalidU32;
         if (tags.empty()) return;
 
-        // Unmasked tags establish the base material (last unmasked tag wins; if all are masked, use first)
         for (const auto& t : tags) {
             auto mit = matIdByGuid.find(t.materialUid);
             if (mit == matIdByGuid.end()) continue;
@@ -1062,7 +1068,7 @@ bool importHashToScene(const HashDocument& doc,
                 localSlot = sit->second;
             } else if (cm.materialPalette.size() < 254) {
                 cm.materialPalette.push_back(globalMatId);
-                localSlot = static_cast<u16>(cm.materialPalette.size()); // 1-based!
+                localSlot = static_cast<u16>(cm.materialPalette.size());
                 matToLocalSlot.emplace(globalMatId, localSlot);
             }
             if (localSlot == 0) continue;
@@ -1076,6 +1082,9 @@ bool importHashToScene(const HashDocument& doc,
             ++outResult.importedFaceMasks;
         }
     };
+
+    HistoryEntry mergeHist{};
+    mergeHist.label = "Merge HASH";
 
     std::unordered_map<Guid128, EntityId, Guid128Hash> entityByGuid;
     for (size_t idx : order) {
@@ -1113,7 +1122,6 @@ bool importHashToScene(const HashDocument& doc,
                 }
             }
 
-            // Apply per-triangle K::faces material masks BEFORE splitting vertices (triangle order preserved!)
             applyMaterialMasksToMesh(cm, effTags, baseMatId);
             cm.computeCreaseNormals(cornerUvs);
             cm.recomputeBounds();
@@ -1165,7 +1173,6 @@ bool importHashToScene(const HashDocument& doc,
             }
         }
 
-        // Resolve base material even for non-mesh nodes
         if (baseMatId == kInvalidU32 && !effTags.empty()) {
             for (const auto& t : effTags) {
                 auto mit = matIdByGuid.find(t.materialUid);
@@ -1173,7 +1180,6 @@ bool importHashToScene(const HashDocument& doc,
             }
         }
 
-        // Convert Float64 transform translation into target scene units (linear 3x3 stays scale-invariant)
         Mat4d local = obj.matrix;
         local.m[12] *= mmToSceneScale;
         local.m[13] *= mmToSceneScale;
@@ -1185,19 +1191,37 @@ bool importHashToScene(const HashDocument& doc,
 
         EntityCreateDesc desc{};
         desc.name        = obj.name;
-        desc.guid        = obj.id;
+        desc.guid        = (merge && scene.findByGuid(obj.id).isValid()) ? scene.allocateFreshGuid() : obj.id;
         desc.local       = local;
         desc.pivot       = pivot;
         desc.meshIndex   = meshIdx;
         desc.materialId  = baseMatId;
         desc.localSphere = localSphere;
-        desc.flags       = (obj.flags & 1u) ? kEntityVisible : 0u;
+        desc.flags       = static_cast<u8>(((obj.flags & 1u) ? kEntityVisible : 0u) | ((obj.flags & 2u) ? kEntityEnabled : 0u));
+
+        if (obj.type == 2u) {
+            desc.kind = EntityKind::Light;
+            LightParams lp{};
+            if (obj.light.size() >= 6) {
+                lp.kind      = (obj.light[0] > 0.5) ? LightKind::Point : LightKind::Directional;
+                lp.color     = {static_cast<f32>(obj.light[1]), static_cast<f32>(obj.light[2]), static_cast<f32>(obj.light[3])};
+                lp.intensity = static_cast<f32>(std::max(obj.light[4], 0.0));
+                lp.radius    = static_cast<f32>(std::max(obj.light[5], 0.01));
+            } else if (obj.light.size() >= 1) {
+                lp.intensity = static_cast<f32>(std::max(obj.light[0], 0.0));
+            }
+            desc.lightParams = lp;
+        } else if (obj.type == 0u && meshIdx == kInvalidU32) {
+            desc.kind = EntityKind::Group;
+        } else {
+            desc.kind = EntityKind::Mesh;
+        }
+
         if (obj.parent.isValid()) {
             auto pit = entityByGuid.find(obj.parent);
             if (pit != entityByGuid.end()) desc.parent = pit->second;
         }
 
-        // Populate preview RGBA8 + legacy fields from resolved SceneStore MaterialRecord
         if (baseMatId != kInvalidU32 && baseMatId < scene.materials().size()) {
             const MaterialRecord& mr = scene.materials()[baseMatId];
             desc.colorRgba8 = mr.previewRgba8();
@@ -1209,13 +1233,22 @@ bool importHashToScene(const HashDocument& doc,
 
         const EntityId eid = scene.createEntity(desc);
         entityByGuid[obj.id] = eid;
+        if (!desc.parent.isValid()) outResult.rootEntities.push_back(eid);
+        if (merge && recordUndo) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         ++outResult.importedEntities;
         if (meshIdx == kInvalidU32) ++outResult.skippedEmptyNodes;
     }
 
+    if (merge && recordUndo && !mergeHist.ops.empty()) {
+        scene.commitHistory(std::move(mergeHist));
+    }
+
     scene.evaluateHierarchy(jobs);
 
-    // Compute world bounds of imported meshes
+    if (!merge && outCamera && doc.camera.size() >= 6) {
+        outResult.importedCamera = outCamera->fromHashCameraArray(doc.camera, mmToSceneScale);
+    }
+
     for (u32 i = 0; i < scene.count(); ++i) {
         if (scene.meshIndices()[i] == kInvalidU32) continue;
         const auto& ls = scene.localSpheres()[i];
@@ -1228,14 +1261,37 @@ bool importHashToScene(const HashDocument& doc,
     return true;
 }
 
+} // namespace
+
+bool importHashToScene(const HashDocument& doc,
+                       SceneStore& scene,
+                       std::vector<CanonicalMesh>& outMeshes,
+                       JobSystem& jobs,
+                       HashImportResult& outResult,
+                       f64 mmToSceneScale,
+                       ViewportCamera* outCamera) {
+    return importHashToSceneImpl(doc, scene, outMeshes, jobs, outResult, mmToSceneScale, false, false, outCamera);
+}
+
+bool mergeHashToScene(const HashDocument& doc,
+                      SceneStore& scene,
+                      std::vector<CanonicalMesh>& meshes,
+                      JobSystem& jobs,
+                      HashImportResult& outResult,
+                      f64 mmToSceneScale,
+                      bool recordUndo) {
+    return importHashToSceneImpl(doc, scene, meshes, jobs, outResult, mmToSceneScale, true, recordUndo, nullptr);
+}
+
 bool exportSceneToHash(const SceneStore& scene,
                        std::span<const CanonicalMesh> meshes,
                        std::vector<u8>& outBytes,
                        f64 sceneToMmScale,
-                       bool compress) {
+                       bool compress,
+                       const ViewportCamera* perspectiveCamera) {
     std::vector<RawHashRecord> recs;
     const u32 n = scene.count();
-    recs.reserve(static_cast<size_t>(n) * 6u + scene.materials().size() * 4u + scene.textureAssets().size() * 2u + 8u);
+    recs.reserve(static_cast<size_t>(n) * 6u + scene.materials().size() * 4u + scene.textureAssets().size() * 2u + 10u);
 
     auto addU32 = [&](Guid128 id, u32 val) {
         RawHashRecord r{id, RecordType::Uint32, 0, {}};
@@ -1263,10 +1319,14 @@ bool exportSceneToHash(const SceneStore& scene,
         recs.push_back(std::move(r));
     };
 
-    // Header global records: K::version = 1, K::all = guids, K::units = [2, 2] (mm)
+    // Header global records: K::version = 1, K::all = guids, K::units = [2, 2] (mm), optional K::camera
     addU32(K::version, 1u);
     addIds(K::all, scene.guids());
     recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {2, 2}});
+    if (perspectiveCamera) {
+        const auto camArr = perspectiveCamera->toHashCameraArray(sceneToMmScale);
+        addF64(K::camera, camArr);
+    }
 
     const auto& guids    = scene.guids();
     const auto& parents  = scene.parentSlots();
@@ -1387,12 +1447,15 @@ bool exportSceneToHash(const SceneStore& scene,
         addIds(K::materials, matOrder);
     }
 
-    // 3. Export objects, transforms, meshes, UVs, and per-triangle K::faces material tags
+    // 3. Export objects, transforms, lights, meshes, UVs, and per-triangle K::faces material tags
+    const auto& kinds = scene.kinds();
+    const auto& eids  = scene.entityIds();
     for (u32 i = 0; i < n; ++i) {
         const Guid128 oid = guids[i];
         const u32 mIdx = meshIdxs[i];
         const bool hasMesh = (mIdx != kInvalidU32 && mIdx < meshes.size() && !meshes[mIdx].positions.empty() && !meshes[mIdx].indices.empty());
-        const u8 objType = hasMesh ? 1u : 0u;
+        const bool isLight = (kinds[i] == EntityKind::Light);
+        const u8 objType = isLight ? 2u : (hasMesh ? 1u : 0u);
 
         if (objType != 1u) addU8(address(oid, K::type), objType);
         const std::string& nm = names[i];
@@ -1403,8 +1466,22 @@ bool exportSceneToHash(const SceneStore& scene,
             const Guid128 pGuid = guids[parents[i]];
             addIds(address(oid, K::parent), std::span<const Guid128>(&pGuid, 1));
         }
-        const u8 hFlags = (flags[i] & kEntityVisible) ? 3u : 2u;
+        const u8 hFlags = static_cast<u8>(((flags[i] & kEntityVisible) ? 1u : 0u) | ((flags[i] & kEntityEnabled) ? 2u : 0u));
         if (hFlags != 3u) addU8(address(oid, K::flags), hFlags);
+
+        if (isLight) {
+            if (const LightParams* lp = scene.lightParams(eids[i])) {
+                const std::array<f64, 6> lArr{
+                    lp->kind == LightKind::Point ? 1.0 : 0.0,
+                    static_cast<f64>(lp->color.x),
+                    static_cast<f64>(lp->color.y),
+                    static_cast<f64>(lp->color.z),
+                    static_cast<f64>(lp->intensity),
+                    static_cast<f64>(lp->radius)
+                };
+                addF64(address(oid, K::light), lArr);
+            }
+        }
 
         Mat4d localMm = locals[i];
         localMm.m[12] *= sceneToMmScale;

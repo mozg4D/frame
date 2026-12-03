@@ -94,6 +94,7 @@ target_link_libraries(frame_scene PUBLIC frame_core)
 
 add_library(frame_geometry STATIC
     src/geometry/canonical_mesh.cpp
+    src/geometry/mesh_edit.cpp
     src/geometry/primitives.cpp
     src/geometry/rmf_ribbon_plan.cpp
     src/geometry/spline_patch.cpp
@@ -102,8 +103,10 @@ target_include_directories(frame_geometry PUBLIC src)
 target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
 
 add_library(frame_io STATIC
+    src/io/gltf_io.cpp
     src/io/gzip_codec.cpp
     src/io/hash_codec.cpp
+    src/io/mesh_io.cpp
 )
 target_include_directories(frame_io PUBLIC src)
 target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
@@ -141,6 +144,7 @@ target_link_libraries(frame_gpu PUBLIC
     gdi32.lib
     dwmapi.lib
     comdlg32.lib
+    shell32.lib
     "${FRAME_WINPIX_DIR}/bin/x64/WinPixEventRuntime.lib"
 )
 target_compile_definitions(frame_gpu PUBLIC USE_PIX=1)

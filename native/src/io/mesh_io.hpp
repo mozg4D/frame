@@ -1,0 +1,96 @@
+#pragma once
+
+#include "core/job_system.hpp"
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "scene/scene_store.hpp"
+
+#include <filesystem>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace frame::io {
+
+struct MeshImportResult {
+    u32                   importedEntities  = 0;
+    u32                   importedMeshes    = 0;
+    u32                   importedMaterials = 0;
+    u32                   importedAssets    = 0;
+    std::vector<EntityId> rootEntities;
+    Aabb3f                worldBounds{};
+};
+
+// =============================================================================
+// STL (Binary & ASCII) — Frame contract: Z-up <-> Y-up, exact vertex weld, 44° crease normals
+// =============================================================================
+
+bool importStlBytes(std::span<const u8> bytes,
+                    const std::string& meshName,
+                    SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes,
+                    JobSystem& jobs,
+                    MeshImportResult& outResult,
+                    bool merge = false,
+                    f64 mmToSceneScale = 0.001,
+                    std::string* outError = nullptr);
+
+bool loadStlFile(const std::filesystem::path& path,
+                 SceneStore& scene,
+                 std::vector<CanonicalMesh>& meshes,
+                 JobSystem& jobs,
+                 MeshImportResult& outResult,
+                 bool merge = false,
+                 f64 mmToSceneScale = 0.001,
+                 std::string* outError = nullptr);
+
+bool exportSceneToStlBytes(const SceneStore& scene,
+                           std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes,
+                           f64 sceneToMmScale = 1000.0);
+
+bool saveStlFile(const std::filesystem::path& path,
+                 const SceneStore& scene,
+                 std::span<const CanonicalMesh> meshes,
+                 f64 sceneToMmScale = 1000.0,
+                 std::string* outError = nullptr);
+
+// =============================================================================
+// Wavefront OBJ (+ optional .mtl) — Frame contract: mm units, no axis swap, multi-group + K.faces
+// =============================================================================
+
+bool importObjBytes(std::span<const u8> bytes,
+                    const std::string& baseName,
+                    const std::filesystem::path& searchDir,
+                    SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes,
+                    JobSystem& jobs,
+                    MeshImportResult& outResult,
+                    bool merge = false,
+                    f64 mmToSceneScale = 0.001,
+                    std::string* outError = nullptr);
+
+bool loadObjFile(const std::filesystem::path& path,
+                 SceneStore& scene,
+                 std::vector<CanonicalMesh>& meshes,
+                 JobSystem& jobs,
+                 MeshImportResult& outResult,
+                 bool merge = false,
+                 f64 mmToSceneScale = 0.001,
+                 std::string* outError = nullptr);
+
+bool exportSceneToObjText(const SceneStore& scene,
+                          std::span<const CanonicalMesh> meshes,
+                          std::string& outObjText,
+                          std::string* outMtlText = nullptr,
+                          const std::string& mtlFileName = "",
+                          f64 sceneToMmScale = 1000.0);
+
+bool saveObjFile(const std::filesystem::path& path,
+                 const SceneStore& scene,
+                 std::span<const CanonicalMesh> meshes,
+                 f64 sceneToMmScale = 1000.0,
+                 std::string* outError = nullptr);
+
+} // namespace frame::io

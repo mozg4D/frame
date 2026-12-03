@@ -421,8 +421,39 @@ inline float3 jitterLightDir(float3 L, float coneSin, inout uint rng) {
     return normalize(L + T * (r * cos(phi)) + B * (r * sin(phi)));
 }
 
-// --- Studio Direct Light Sampling (NEE with soft area-like shadows) ---
+// --- Direct Light Sampling (Dynamic Scene Lights when present, else 3-point Studio NEE) ---
 inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, float3 V, float3 offsetOrigin, inout uint rng) {
+    uint lightCount = min(gFrame.bindless4.y, 16u);
+    if (lightCount > 0u && gFrame.bindless4.x != kInvalidVisId) {
+        StructuredBuffer<GpuSceneLight> lights = ResourceDescriptorHeap[gFrame.bindless4.x];
+        uint li = min(uint(rand01(rng) * float(lightCount)), lightCount - 1u);
+        GpuSceneLight gl = lights[li];
+        if (gl.params.y < 0.5f) return float3(0.0f, 0.0f, 0.0f);
+        float pdfL = 1.0f / float(lightCount);
+        float3 L;
+        float  maxT = 1e5f;
+        float  atten = 1.0f;
+        if (gl.posOrDirGpuOrigin.w < 0.5f) {
+            float cone = clamp(gl.params.x * 0.25f, 0.02f, 0.35f);
+            L = jitterLightDir(normalize(gl.posOrDirGpuOrigin.xyz), cone, rng);
+        } else {
+            float3 toL = gl.posOrDirGpuOrigin.xyz - s.posGpu;
+            float dist = length(toL);
+            if (dist < 1e-4f) return float3(0.0f, 0.0f, 0.0f);
+            float3 baseDir = toL / dist;
+            float cone = clamp(gl.params.x / max(dist, 0.1f), 0.01f, 0.35f);
+            L = jitterLightDir(baseDir, cone, rng);
+            maxT  = max(dist - 2e-3f, 1e-4f);
+            atten = rcp(1.0f + dist * dist * 0.25f);
+        }
+        float3 brdf = evalBrdfDirect(s.mat, s.shadingN, V, L);
+        if (max(brdf.x, max(brdf.y, brdf.z)) <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
+        bool isBack = dot(s.shadingN, L) < 0.0f;
+        float3 shadowOrig = isBack ? (s.posGpu - s.geoN * 5e-4f) : offsetOrigin;
+        float3 vis = traceShadowVisibility(tlas, shadowOrig, L, maxT);
+        return brdf * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten) * vis / pdfL;
+    }
+
     const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
     const float3 C0 = float3(2.45f, 2.36f, 2.24f);
     const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
@@ -507,8 +538,12 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
 
         float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
         float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(ndc, 0.01f, 1.0f));
-        float3 rayDir = normalize(pFar.xyz / pFar.w - pNear.xyz / pNear.w);
-        float3 rayOrig = gFrame.cameraOffsetGpuOrigin.xyz;
+        float3 nearRel = pNear.xyz / pNear.w;
+        float3 farRel  = pFar.xyz / pFar.w;
+        float3 rayDir  = normalize(farRel - nearRel);
+        float3 rayOrig = isOrthoCamera()
+            ? (gFrame.cameraOffsetGpuOrigin.xyz + nearRel)
+            : gFrame.cameraOffsetGpuOrigin.xyz;
 
         float3 throughput   = float3(1.0f, 1.0f, 1.0f);
         float3 radiance     = float3(0.0f, 0.0f, 0.0f);

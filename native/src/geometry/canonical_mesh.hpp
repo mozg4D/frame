@@ -85,6 +85,7 @@ struct MeshletizedMesh {
     std::vector<GpuMeshlet> meshlets;         // [0..lod0MeshletCount-1] = exact LOD0; [lod1MeshletOffset..] = optional compact LOD1
     std::vector<u32>        meshletVertices;  // Mesh-local vertex index per meshlet vertex
     std::vector<u32>        meshletTriangles; // Packed u8(i0) | (u8(i1)<<8) | (u8(i2)<<16) | (u8(triMatSlot)<<24)
+    std::vector<u32>        meshletTriToCanonTri; // Parallel to meshletTriangles (LOD0): maps (meshlet,localTri) -> canonical triangle index!
     std::vector<u32>        materialTable;    // Local 1-based slot -> global SceneStore material index
     BoundingSphere4f        localSphere{};
     u32                     totalTriangles    = 0;
@@ -93,6 +94,14 @@ struct MeshletizedMesh {
     u32                     lod1MeshletCount  = 0;
     bool                    isClosedSolid     = false;
     bool                    hasAuthoredUv     = false;
+
+    u32 resolveCanonicalTriangle(u32 localMeshlet, u32 localTri) const {
+        if (localMeshlet >= lod0MeshletCount || localMeshlet >= meshlets.size()) return kInvalidU32;
+        const GpuMeshlet& ml = meshlets[localMeshlet];
+        if (localTri >= ml.triangleCount) return kInvalidU32;
+        const size_t idx = static_cast<size_t>(ml.triangleOffset) + localTri;
+        return idx < meshletTriToCanonTri.size() ? meshletTriToCanonTri[idx] : kInvalidU32;
+    }
 };
 
 // Converts CanonicalMesh into cache-optimized 64-vert / 64-tri Meshlets with bounding spheres & normal cones.

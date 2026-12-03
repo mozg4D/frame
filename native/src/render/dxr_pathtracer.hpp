@@ -119,9 +119,11 @@ private:
     Vec3d              lastGpuOrigin_{};
     u64                lastStructRev_    = 0;
     u64                lastTransformRev_ = 0;
-    u64                lastVisRev_       = 0;
-    u64                lastMatRev_       = 0;
-    u64                lastMeshRev_      = 0;
+    u64                lastVisRev_        = 0;
+    u64                lastMatRev_        = 0;
+    u64                lastLightRev_      = 0;
+    u64                lastMeshRev_       = 0;
+    u32                lastInstanceCount_ = 0;
     u32                lastRenderW_      = 0;
     u32                lastRenderH_      = 0;
     u32                lastOutputW_      = 0;

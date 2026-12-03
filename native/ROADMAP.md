@@ -61,17 +61,33 @@
   - **500 000 объектов (живой орбит камеры, полный multi-bounce DXR GI + DLSS-RR Quality):** **9.20 ms GPU (108.7 FPS)** (`DxrPathTrace = 1.73 ms`, `DLSS-RR = 6.04 ms`).
   - **Регрессия 500 000 объектов VisBuf `Solid+Wire`:** **1.75 ms GPU (572 FPS)** — без регрессии.
 
+### ✅ Этап 3.5 — Полное ядро CAD-приложения Frame (Core Application — 100% WASM-clean ядро + DX12 Multi-View)
+- **Единая хронологическая история Undo/Redo (256 MiB), сцена и генераторы (`src/scene/scene_store.{hpp,cpp}`, `src/editor/command_bus.{hpp,cpp}`):**
+  - Единый хронологический стек Undo/Redo покрывает трансформы/пивоты, создание/удаление, безопасный Reparent (с проверкой циклов и сохранением Float64 world frame), Group/Ungroup (`Ctrl+G`/`Ctrl+Shift+G`), Duplicate (`Ctrl+D`), независимый `SceneClipboard` (`Ctrl+C`/`Ctrl+V`), Rescale `×10`/`÷10`, AutoPivot, редактирование/назначение материалов, `Make Editable`, `HASH` Merge и правки полигонов.
+  - Типы узлов `EntityKind`: `Group`, `Mesh`, `Instance` (компенсация source pivot), `Symmetry` (X/Y/Z зеркалирование с `det < 0`), `Cloner` (Grid / Linear / Radial), `Light` (Directional / Point, до 16 динамических источников `GpuSceneLight` в VisBuf и DXR NEE), `Camera` + `Make Editable` запекание в группу мешей с Undo. Быстрый путь `0`-оверхеда при отсутствии генераторов.
+- **Полигональное моделирование компонентов и примитивы (`src/geometry/mesh_edit.{hpp,cpp}`, `src/geometry/primitives.{hpp,cpp}`, `src/geometry/canonical_mesh.{hpp,cpp}`):**
+  - 10 авторских примитивов (`Cube`, `BeveledBox`, `Plane`, `Sphere`, `Torus`, `Cylinder`, `Tube`, `Cone`, `Capsule`, `HeroTorusKnot`) + O(1) карта `meshletTriToCanonTri` (`resolveCanonicalTriangle`) для точного выбора треугольников из 64-битного Visibility Buffer.
+  - Режимы `Object` / `Vertex` / `Edge` / `Polygon` (`Tab`), `LogicalMeshTopology` (44° фаски разделяют только shading-алиасы), трансформация компонентов, **Auto-Weld** при перетаскивании одной вершины (стационарная цель, удаление вырожденных граней и сирот, сохранение UV и `K.faces`), **Face Extrude (`E`)** со стенками строго по внешнему периметру (0 внутренних перегородок), **Edge Extrude**, **Component Delete** и **Connect (`C`)** с корректным `det < 0` winding и объединением палитр `K.faces`.
+- **Индустриальный 3D I/O и HASH Merge (`src/io/mesh_io.{hpp,cpp}`, `src/io/gltf_io.{hpp,cpp}`, `src/io/hash_codec.{hpp,cpp}`):**
+  - Без внешних зависимостей: Binary & ASCII `STL` (Z-up↔Y-up, точная сварка вершин, 44° нормали), `OBJ`+`MTL` (группы, UV, PBR-материалы с сохранением имён), бинарный glTF 2.0 `.glb` (иерархия, UV, PBR, встроенные текстуры), неразрушающий `HASH` Merge (ремаппинг GUID в 1 Undo), сохранение/загрузка `K::camera` и `K::light`, экспорт скриншотов WIC `.png`, Win32 Drag-and-Drop (`WM_DROPFILES`) и диалоги Open/Merge/Save/Export.
+- **4-панельный Quad-View, Ортографические камеры, Wireframe-Only, Gizmo Q/S/Ctrl и обновлённый UI (`src/scene/viewport_camera.*`, `src/editor/transform_gizmo.*`, `src/ui/editor_ui.*`, `src/app_frame/main.cpp`):**
+  - `Perspective` + 3 ортографические проекции (`Top` `-Y`, `Front` `-Z`, `Right` `-X`) с адаптивной CAD-сеткой, `zoomAtCursor` с привязкой к поверхности под курсором, переключение Quad-View (`Space` или короткий клик СКМ с восстановлением позы камеры) через `VisBufRenderer::copyColorRegion`, режим `Wireframe`-only (`8`), взаимоисключающие `Q` (Quantize) и `S` (Vertex/Grid Snap), удержание/переключение `P` (Pivot Edit), `Ctrl+Drag` дублирование в 1 Undo (отмена по `Escape` удаляет копии).
+  - Иерархический виртуализированный **Objects Browser** (дерево с раскрытием, бейджи типов, переключатель Enable, O(1) плоский режим >50k), единицы отображения `m`/`cm`/`mm`, инспектор генераторов и источников света.
+- **Эталонные замеры Этапа 3.5 на RTX 3060 (1440×860, с полным обновлённым UI):**
+  - 500 000 объектов (`Solid+Wire`, exact `LOD0`): **1.758 ms GPU (568.7 FPS)**, `NativeUI = 0.051 ms` — без регрессии.
+  - `models/car.hash` 4-панельный **Quad-View**: **0.385 ms GPU (2 600 GPU FPS)** (`NativeUI = 0.072 ms`).
+  - `models/car.hash` **Wireframe-Only**: **0.262 ms GPU (3 820 GPU FPS)**.
+  - `models/car.hash` **DXR 1.1 + DLSS-RR Quality**: **6.399 ms GPU (156.3 FPS)** (`DxrPathTrace = 0.186 ms`).
+
 ---
 
-## 🎯 СЛЕДУЮЩИЙ ЭТАП (для нового чата по команде `продолжай с native`)
+## 🎯 СЛЕДУЮЩИЙ ЭТАП (когда пользователь подтвердит готовность `SplinePatch` / `Neira`)
 
-### ⚠️ ОБЯЗАТЕЛЬНЫЕ ЗАДАЧИ В САМОМ НАЧАЛЕ СЛЕДУЮЩЕГО ЧАТА (до старта Этапа 4!)
-1. **Проверить DX12 Debug Layer после перезагрузки Windows:**
-   - В предыдущей сессии ПК ещё не перезагружался после установки Graphics Tools (`C:\Windows\System32\d3d12SDKLayers.dll` давал `HRESULT=0x887A002D`).
-   - После перезагрузки запустить `frame_tests.exe` — DX12 Debug Layer (`ID3D12Debug6`) включится автоматически; проверить и добиться **0 ошибок и 0 предупреждений** во всех этапах (VisBuf 500k, MaterialSystem, GPU RMF-Ribbon `ComputeQueue`, DXR 1.1 BLAS/TLAS/PathTracer, Streamline DLSS-RR).
-2. **Обновить нативный `SplinePatch` по актуальной версии из `index.html` (`SYNC-009`):**
-   - Во время Этапа 3 пользователь параллельно дорабатывал `SplinePatch` в `index.html` (намеренно не синхронизировано в Этапе 3).
-   - В начале нового чата посмотреть свежий `git log` / `git diff` в `index.html` по `SplinePatch` / RMF-Ribbon / solver / subdivision / UV / normals и перенести все обновления в `native/src/geometry/spline_patch.{hpp,cpp}`, `native/src/geometry/rmf_ribbon_plan.{hpp,cpp}`, `native/shaders/spline_rmf_ribbon.slang` и `native/src/render/gpu_spline_patch.{hpp,cpp}`, прогнав регрессию на `unique-patches.hash` и `spline-surface-zoo.hash` и закрыв `SYNC-009` в `native/WEB_SYNC.md`.
+### ⚠️ Отложенные задачи (выполнять по запросу пользователя)
+1. **Проверить DX12 Debug Layer после установки Windows Graphics Tools:**
+   - На текущем хосте `C:\Windows\System32\d3d12SDKLayers.dll` отсутствует (`HRESULT=0x887A002D` — Windows Graphics Tools optional feature не установлена). После установки запустить `frame_tests.exe` и подтвердить **0 ошибок и 0 предупреждений** `ID3D12Debug6`.
+2. **Синхронизировать нативный `SplinePatch` (`SYNC-009`):**
+   - Когда `SplinePatch` в `index.html` будет готов — перенести обновления в `native/src/geometry/spline_patch.*`, `rmf_ribbon_plan.*`, `shaders/spline_rmf_ribbon.slang` и `src/render/gpu_spline_patch.*`, закрыв `SYNC-009` в `native/WEB_SYNC.md`.
 
 ### Этап 4 — Движок Neira (`src/sim/`, `src/ai/`, `src/app_neira/`)
 

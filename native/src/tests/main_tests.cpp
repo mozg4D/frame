@@ -7,13 +7,16 @@
 #include "editor/transform_gizmo.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/gpu_geometry_generator.hpp"
+#include "geometry/mesh_edit.hpp"
 #include "geometry/primitives.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_patch.hpp"
 #include "gpu/dx12_context.hpp"
 #include "gpu/streamline_bridge.hpp"
+#include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
+#include "io/mesh_io.hpp"
 #include "render/dxr_accel.hpp"
 #include "render/dxr_pathtracer.hpp"
 #include "render/gpu_spline_patch.hpp"
@@ -1054,6 +1057,731 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
     dx12.shutdown(); // Automatically shuts down Streamline BEFORE destroying D3D12Device!
 }
 
+static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
+    std::printf("[Test] Core Application: Unified Chronological History, Clipboard, Generators & CommandBus ...\n");
+
+    SceneStore scene;
+    SceneClipboard clip;
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, scene, &clip);
+
+    CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+
+    // 1. Unified Chronological History across Create, Rename, Visibility, Enabled, Material, Reparent, Group, Ungroup, Duplicate, Paste, Rescale, AutoPivot, Delete
+    EntityCreateDesc dA{};
+    dA.name        = "PartA";
+    dA.local       = Mat4d::translation({1.0, 2.0, 3.0});
+    dA.meshIndex   = 0;
+    dA.localSphere = cube.sphere;
+    const EntityId idA = scene.createEntityWithUndo(dA, "Create A");
+    const Guid128 guidA = scene.guids()[scene.toDense(idA)];
+
+    EntityCreateDesc dB{};
+    dB.name        = "PartB";
+    dB.local       = Mat4d::translation({4.0, 0.0, 0.0});
+    dB.meshIndex   = 0;
+    dB.localSphere = cube.sphere;
+    const EntityId idB = scene.createEntityWithUndo(dB, "Create B");
+    const Guid128 guidB = scene.guids()[scene.toDense(idB)];
+    scene.evaluateHierarchy(jobs);
+
+    // Reparent B under A preserving world frame ({4,0,0})
+    CHECK(bus.dispatch("scene.reparent", {{"entity", idB}, {"parent", idA}}).ok, "Reparent B under A succeeded");
+    scene.evaluateHierarchy(jobs);
+    const Vec3d bWorld = scene.worldTransforms()[scene.toDense(idB)].translationVec();
+    CHECK(std::abs(bWorld.x - 4.0) < 1e-9 && std::abs(bWorld.y - 0.0) < 1e-9 && std::abs(bWorld.z - 0.0) < 1e-9,
+          "Reparent preserved Float64 world position");
+    // Cycle rejection: A cannot be reparented under its descendant B!
+    CHECK(!scene.reparentEntity(idA, idB, true, true), "Reparent rejects parent cycle");
+
+    // Rename, Visible, Enabled via CommandBus
+    CHECK(bus.dispatch("scene.rename", {{"entity", idA}, {"name", std::string("Chassis")}}).ok, "CommandBus rename");
+    CHECK(scene.names()[scene.toDense(idA)] == "Chassis", "Entity renamed");
+    CHECK(bus.dispatch("scene.setVisible", {{"entity", idA}, {"visible", false}}).ok, "CommandBus setVisible");
+    CHECK((scene.flags()[scene.toDense(idA)] & kEntityVisible) == 0, "Entity hidden");
+    CHECK(bus.dispatch("scene.setVisible", {{"entity", idA}, {"visible", true}}).ok, "Restore visible");
+    CHECK(bus.dispatch("scene.setEnabled", {{"entity", idB}, {"enabled", false}}).ok, "CommandBus setEnabled");
+    CHECK((scene.flags()[scene.toDense(idB)] & kEntityEnabled) == 0, "Entity disabled");
+    CHECK(bus.dispatch("scene.setEnabled", {{"entity", idB}, {"enabled", true}}).ok, "Restore enabled");
+
+    // Material Create + Assign + Update (Undo-aware!)
+    CHECK(bus.dispatch("material.create").ok && scene.materials().size() == 1, "CommandBus material.create");
+    scene.selectSingle(idA);
+    CHECK(bus.dispatch("material.assign", {{"materialId", 0u}}).ok, "CommandBus material.assign");
+    CHECK(scene.materialIds()[scene.toDense(idA)] == 0u, "Assigned materialId 0 to Chassis");
+
+    // Group & Ungroup
+    CHECK(bus.dispatch("scene.group").ok && scene.count() == 3, "CommandBus scene.group created Group parent");
+    CHECK(bus.dispatch("scene.ungroup").ok && scene.count() == 2, "CommandBus scene.ungroup removed Group");
+
+    // Duplicate & Clipboard Copy/Paste
+    scene.selectSingle(idA);
+    CHECK(bus.dispatch("scene.copy").ok && !clip.empty(), "Clipboard copied selected subtree");
+    const u32 beforePaste = scene.count();
+    CHECK(bus.dispatch("scene.paste").ok && scene.count() > beforePaste, "Clipboard pasted independent subtree");
+
+    // Rescale x10 / /10 (with selection AND empty selection!)
+    scene.selectSingle(idA);
+    scene.evaluateHierarchy(jobs);
+    const Vec3d beforeScale = scene.localTransforms()[scene.toDense(idA)].columnLengths();
+    CHECK(bus.dispatch("scene.rescale", {{"factor", 10.0}}).ok, "Rescale x10 selected");
+    const Vec3d afterScale = scene.localTransforms()[scene.toDense(idA)].columnLengths();
+    CHECK(std::abs(afterScale.x - beforeScale.x * 10.0) < 1e-6, "Rescale x10 scaled axis length by 10x");
+    CHECK(bus.dispatch("scene.rescale", {{"factor", 0.1}}).ok, "Rescale /10 restored scale");
+
+    // Empty-selection Rescale keeps selection empty!
+    scene.clearSelection();
+    CHECK(bus.dispatch("scene.rescale", {{"factor", 10.0}}).ok && scene.selectedCount() == 0,
+          "Rescale with empty selection scales roots & retains empty selection");
+    CHECK(bus.dispatch("scene.rescale", {{"factor", 0.1}}).ok, "Undo empty-selection rescale via /10");
+
+    // AutoPivot & Diagnostics
+    scene.selectSingle(idA);
+    CHECK(bus.dispatch("scene.autoPivot").ok, "AutoPivot succeeded");
+    CHECK(bus.dispatch("diagnostics.scene").ok, "CommandBus diagnostics.scene succeeded");
+
+    // Delete with Undo -> then full chronological Undo all the way back to empty scene & Redo forward!
+    CHECK(bus.dispatch("scene.deleteSelected").ok, "Delete selected with Undo");
+    const u32 undoSteps = scene.undoDepth();
+    CHECK(undoSteps >= 12, "Chronological history recorded all distinct operations");
+    while (scene.undoDepth() > 0) {
+        CHECK(scene.undo(), "Chronological undo step succeeded");
+    }
+    CHECK(scene.count() == 0 && scene.materials().empty(), "Full Undo returned cleanly to initial empty state");
+    while (scene.redoDepth() > 0) {
+        CHECK(scene.redo(), "Chronological redo step succeeded");
+    }
+    CHECK(scene.findByGuid(guidB).isValid() && !scene.findByGuid(guidA).isValid(),
+          "Full Redo reproduced exact final state (Chassis deleted, PartB alive)");
+
+    // 2. Core Generators (Instance, Symmetry, Cloner, Light) + Make Editable + GPU Packing
+    SceneStore genScene;
+    EntityCreateDesc srcDesc{};
+    srcDesc.name        = "SourceCube";
+    srcDesc.local       = Mat4d::translation({2.0, 0.0, 0.0});
+    srcDesc.pivot       = Mat4d::translation({0.5, 0.0, 0.0});
+    srcDesc.meshIndex   = 0;
+    srcDesc.localSphere = cube.sphere;
+    const EntityId srcId = genScene.createEntity(srcDesc);
+    const Guid128 srcGuid = genScene.guids()[genScene.toDense(srcId)];
+
+    // Instance (cancels source pivot cleanly!)
+    EntityCreateDesc instDesc{};
+    instDesc.kind = EntityKind::Instance;
+    instDesc.name = "Inst_Source";
+    instDesc.local = Mat4d::translation({10.0, 0.0, 0.0});
+    instDesc.instanceParams.sourceGuid = srcGuid;
+    const EntityId instId = genScene.createEntity(instDesc);
+
+    // Symmetry (X mirror -> 2 occurrences: original + reflected det < 0)
+    EntityCreateDesc symDesc{};
+    symDesc.kind = EntityKind::Symmetry;
+    symDesc.name = "SymX";
+    symDesc.symmetryParams = {0, true, 0.0};
+    const EntityId symId = genScene.createEntity(symDesc);
+
+    EntityCreateDesc symChild{};
+    symChild.name        = "Wing";
+    symChild.parent      = symId;
+    symChild.local       = Mat4d::translation({1.5, 0.0, 0.0});
+    symChild.meshIndex   = 0;
+    symChild.localSphere = cube.sphere;
+    genScene.createEntity(symChild);
+
+    // Cloner (Grid 2x1x2 = 4 occurrences!)
+    EntityCreateDesc clnDesc{};
+    clnDesc.kind = EntityKind::Cloner;
+    clnDesc.name = "GridCloner";
+    clnDesc.clonerParams.mode = ClonerMode::Grid;
+    clnDesc.clonerParams.countX = 2;
+    clnDesc.clonerParams.countY = 1;
+    clnDesc.clonerParams.countZ = 2;
+    clnDesc.clonerParams.spacing = {3.0, 3.0, 3.0};
+    const EntityId clnId = genScene.createEntity(clnDesc);
+
+    EntityCreateDesc clnChild{};
+    clnChild.name        = "Pillar";
+    clnChild.parent      = clnId;
+    clnChild.meshIndex   = 0;
+    clnChild.localSphere = cube.sphere;
+    genScene.createEntity(clnChild);
+
+    // Scene Lights (1 Directional + 1 Point)
+    EntityCreateDesc lDir{};
+    lDir.kind = EntityKind::Light;
+    lDir.name = "Sun";
+    lDir.local = Mat4d::trs({0.0, 8.0, 0.0}, {-0.7, 0.4, 0.0}, {1.0, 1.0, 1.0});
+    lDir.lightParams = {LightKind::Directional, {1.0f, 0.95f, 0.85f}, 4.5f, 0.05f};
+    genScene.createEntity(lDir);
+
+    EntityCreateDesc lPt{};
+    lPt.kind = EntityKind::Light;
+    lPt.name = "Lamp";
+    lPt.local = Mat4d::translation({0.0, 3.0, 0.0});
+    lPt.lightParams = {LightKind::Point, {1.0f, 0.2f, 0.2f}, 18.0f, 0.2f};
+    genScene.createEntity(lPt);
+
+    genScene.evaluateHierarchy(jobs);
+
+    std::vector<EvaluatedOccurrence> occs;
+    genScene.collectEvaluatedOccurrences(occs);
+    // Expected: SourceCube(1) + Instance(1) + Symmetry(2) + Cloner(4) = 8 visible mesh occurrences!
+    CHECK(occs.size() == 8u, "Evaluated occurrences == 8 (1 src + 1 inst + 2 sym + 4 cloner)");
+
+    bool foundReflected = false;
+    for (const auto& o : occs) {
+        if (o.ownerId == symId && o.world.determinant3x3() < -0.5) foundReflected = true;
+    }
+    CHECK(foundReflected, "Symmetry emitted negative-determinant mirrored occurrence");
+
+    // Verify Instance cancelled source pivot ({0.5, 0, 0}): world origin of instance at x=10 -> mesh origin at 10 - 0.5 = 9.5
+    bool foundInstPos = false;
+    for (const auto& o : occs) {
+        if (o.ownerId == instId && std::abs(o.world.translationVec().x - 9.5) < 1e-6) foundInstPos = true;
+    }
+    CHECK(foundInstPos, "Instance placement cancelled about source pivot");
+
+    // Cloner Linear (5) & Radial (6) modes
+    ClonerParams cpLin = *genScene.clonerParams(clnId);
+    cpLin.mode = ClonerMode::Linear;
+    cpLin.countX = 5;
+    genScene.setClonerParams(clnId, cpLin);
+    std::vector<EvaluatedOccurrence> clnOccs;
+    genScene.collectGeneratorOccurrencesFor(clnId, clnOccs);
+    CHECK(clnOccs.size() == 5u, "Linear Cloner emitted 5 occurrences");
+
+    cpLin.mode = ClonerMode::Radial;
+    cpLin.countX = 6;
+    cpLin.radius = 4.0;
+    genScene.setClonerParams(clnId, cpLin);
+    clnOccs.clear();
+    genScene.collectGeneratorOccurrencesFor(clnId, clnOccs);
+    CHECK(clnOccs.size() == 6u, "Radial Cloner emitted 6 occurrences");
+
+    // GPU Light collection
+    std::vector<GpuSceneLight> gLights;
+    genScene.collectGpuLights(gLights);
+    CHECK(gLights.size() == 2u && gLights[0].posOrDirGpuOrigin.w < 0.5f && gLights[1].posOrDirGpuOrigin.w > 0.5f,
+          "collectGpuLights packed Directional & Point lights");
+
+    // Make Editable baking on Radial Cloner -> 1 Group containing 6 concrete meshes + generator disabled + 1 Undo re-enables Cloner!
+    const auto baked = genScene.bakeGeneratorToEntities(clnId, true);
+    CHECK(baked.size() == 1u && genScene.childrenOf(baked[0]).size() == 6u &&
+              (genScene.flags()[genScene.toDense(clnId)] & kEntityEnabled) == 0,
+          "Make Editable baked Radial Cloner into Group of 6 concrete meshes and disabled generator");
+    CHECK(genScene.undo() && !genScene.isAlive(baked[0]) &&
+              (genScene.flags()[genScene.toDense(clnId)] & kEntityEnabled) != 0,
+          "Undo removed baked Group and re-enabled generator after Make Editable");
+}
+
+static void testCorePolygonModelingAndPrimitives() {
+    std::printf("[Test] Core Application: Authored Primitives & Polygon Component Modeling ...\n");
+
+    // 1. All 10 authored primitives + meshlet canonical triangle map round-trip
+    const CanonicalMesh prims[10] = {
+        primitives::makeCube(),
+        primitives::makeBeveledBox(),
+        primitives::makePlane(),
+        primitives::makeSphere(),
+        primitives::makeTorus(),
+        primitives::makeCylinder(),
+        primitives::makeTube(),
+        primitives::makeCone(),
+        primitives::makeCapsule(),
+        primitives::makeHeroTorusKnot(2.0f, 32, 8),
+    };
+    for (u32 pi = 0; pi < 10; ++pi) {
+        const auto& cm = prims[pi];
+        CHECK(!cm.positions.empty() && cm.indices.size() >= 6 && cm.normals.size() == cm.positions.size(),
+              "Primitive generated valid positions/normals/indices");
+        const MeshletizedMesh ml = buildMeshlets(cm);
+        u32 mappedCount = 0;
+        for (u32 m = 0; m < ml.lod0MeshletCount; ++m) {
+            for (u32 t = 0; t < ml.meshlets[m].triangleCount; ++t) {
+                const u32 ct = ml.resolveCanonicalTriangle(m, t);
+                CHECK(ct < cm.indices.size() / 3, "resolveCanonicalTriangle in bounds");
+                ++mappedCount;
+            }
+        }
+        CHECK(mappedCount == cm.indices.size() / 3, "Every canonical LOD0 triangle mapped by meshletTriToCanonTri");
+    }
+
+    // 2. LogicalMeshTopology on sharp 24-vert cube -> 8 logical vertices
+    CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    CHECK(cube.positions.size() == 24 && cube.indices.size() == 36, "Sharp cube has 24 shading verts & 12 tris");
+    const auto topo = mesh_edit::LogicalMeshTopology::build(cube);
+    CHECK(topo.logicalVertexCount() == 8u, "Sharp 24-vert cube collapses to exactly 8 logical vertices");
+    CHECK(topo.edgeCount() == 18u, "Cube has 18 unique triangulated edges (12 box + 6 quad diagonals)");
+
+    // 3. Component Picking + ApplyLogicalVertexDelta
+    const auto hit = mesh_edit::pickComponentOnTriangle(cube, topo, 0, cube.positions[cube.indices[0]]);
+    CHECK(hit.valid && hit.triIndex == 0 && hit.logicalVert == topo.vertToLogical[cube.indices[0]],
+          "pickComponentOnTriangle resolved exact face & logical vertex");
+
+    const std::vector<Vec3f> origPos = cube.positions;
+    const u32 movedV = hit.logicalVert;
+    const u32 vArr[1] = {movedV};
+    mesh_edit::applyLogicalVertexDelta(cube, topo, vArr, origPos, Mat4d::translation({0.25, 0.0, 0.0}));
+    for (u32 alias : topo.logicalToAliases[movedV]) {
+        CHECK(std::abs(cube.positions[alias].x - (origPos[alias].x + 0.25f)) < 1e-5f,
+              "applyLogicalVertexDelta moved all shading aliases of logical vertex together");
+    }
+
+    // 4. Single-Vertex Auto-Weld (stationary target pos, zero-area cleanup, UV & K.faces preserved)
+    CanonicalMesh weldCube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    weldCube.triMaterialIds.assign(12, 0u);
+    weldCube.triMaterialIds[0] = 2u;
+    const auto wTopo = mesh_edit::LogicalMeshTopology::build(weldCube);
+    // Find an adjacent edge (a, b) and move vertex a onto b!
+    const u32 srcV = wTopo.uniqueEdges[0].a;
+    const u32 dstV = wTopo.uniqueEdges[0].b;
+    const Vec3f dstPos = wTopo.logicalPositions[dstV];
+    for (u32 alias : wTopo.logicalToAliases[srcV]) weldCube.positions[alias] = dstPos;
+    const u32 weldedDst = mesh_edit::autoWeldSingleVertex(weldCube, srcV, 1e-3f);
+    CHECK(weldedDst != kInvalidU32, "autoWeldSingleVertex welded coincident vertex");
+    const auto postWeldTopo = mesh_edit::LogicalMeshTopology::build(weldCube);
+    CHECK(postWeldTopo.logicalVertexCount() == 7u, "Auto-weld reduced cube from 8 to 7 logical vertices");
+    CHECK(weldCube.indices.size() / 3 < 12u, "Auto-weld removed zero-area collapsed triangles");
+    CHECK(weldCube.triMaterialIds.size() == weldCube.indices.size() / 3, "Auto-weld remapped K.faces triMaterialIds");
+    CHECK(weldCube.uvs.size() == weldCube.positions.size(), "Auto-weld preserved UV alignment");
+
+    // 5. Face Extrude: select the 2 triangles of +Y top face -> ONLY 4 perimeter walls (+8 tris = 20 total, ZERO interior wall!)
+    CanonicalMesh extCube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    mesh_edit::ComponentSelection extSel{};
+    for (u32 t = 0; t < extCube.indices.size() / 3; ++t) {
+        const Vec3f& n = extCube.normals[extCube.indices[t * 3]];
+        if (n.y > 0.9f) extSel.selectFace(t, true, false);
+    }
+    CHECK(extSel.faces.size() == 2u, "Selected both triangles of top +Y face");
+    const u32 extAdded = mesh_edit::extrudeSelectedFaces(extCube, extSel, 0.5f);
+    CHECK(extAdded == 8u && extCube.indices.size() / 3 == 20u,
+          "Face extrude built exactly 4 perimeter side walls (8 tris) with ZERO interior walls");
+    CHECK(extSel.faces.size() == 2u, "Face extrude kept 2 cap faces selected");
+    const f32 capY = extCube.positions[extCube.indices[extSel.faces[0] * 3]].y;
+    CHECK(std::abs(capY - 1.0f) < 1e-4f, "Extruded top cap translated +0.5 along +Y normal (0.5 -> 1.0)");
+
+    // 6. Edge Extrude (+2 tris per edge) & Component Delete
+    const auto eTopo = mesh_edit::LogicalMeshTopology::build(extCube);
+    mesh_edit::ComponentSelection edgeSel{};
+    edgeSel.selectEdge(eTopo.uniqueEdges[0], false, false);
+    const u32 edgeAdded = mesh_edit::extrudeSelectedEdges(extCube, edgeSel, {0.0f, 0.3f, 0.0f});
+    CHECK(edgeAdded == 2u && extCube.indices.size() / 3 == 22u, "Edge extrude created 1 quad (2 triangles)");
+
+    const u32 deleted = mesh_edit::deleteSelectedComponents(extCube, extSel, mesh_edit::EditMode::Polygon);
+    CHECK(deleted == 2u && extCube.indices.size() / 3 == 20u, "Component Delete removed 2 selected faces cleanly");
+
+    // 7. Connect Meshes (including negative-determinant mirrored mesh & multi-material K.faces!)
+    CanonicalMesh c1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    CanonicalMesh c2 = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    Mat4d mirrorX = Mat4d::translation({3.0, 0.0, 0.0});
+    mirrorX.m[0] = -1.0; // Negative determinant reflection!
+    const mesh_edit::ConnectSource srcs[2] = {
+        {&c1, Mat4d::identity(), 0u},
+        {&c2, mirrorX, 3u},
+    };
+    CanonicalMesh combined{};
+    CHECK(mesh_edit::connectMeshes(srcs, combined), "connectMeshes succeeded");
+    CHECK(combined.indices.size() / 3 == 24u, "Connected mesh has 24 triangles");
+    CHECK(combined.triMaterialIds.size() == 24u &&
+              combined.triMaterialIds[0] > 0u && combined.triMaterialIds[12] > 0u &&
+              combined.materialPalette[combined.triMaterialIds[0] - 1u] == 0u &&
+              combined.materialPalette[combined.triMaterialIds[12] - 1u] == 3u,
+          "connectMeshes preserved distinct per-face K.faces material palette IDs");
+    // Verify positive outward signed volume of the mirrored half (triangles 12..23) -> winding was flipped properly!
+    f64 vol6Mir = 0.0;
+    for (u32 t = 12; t < 24; ++t) {
+        const Vec3f& a = combined.positions[combined.indices[t * 3 + 0]];
+        const Vec3f& b = combined.positions[combined.indices[t * 3 + 1]];
+        const Vec3f& c = combined.positions[combined.indices[t * 3 + 2]];
+        vol6Mir += static_cast<f64>(a.x) * (static_cast<f64>(b.y) * c.z - static_cast<f64>(b.z) * c.y) +
+                   static_cast<f64>(a.y) * (static_cast<f64>(b.z) * c.x - static_cast<f64>(b.x) * c.z) +
+                   static_cast<f64>(a.z) * (static_cast<f64>(b.x) * c.y - static_cast<f64>(b.y) * c.x);
+    }
+    CHECK(vol6Mir / 6.0 > 0.9, "connectMeshes preserved outward CCW winding on det<0 reflected source");
+}
+
+static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
+    std::printf("[Test] Core Application: STL/OBJ/GLB IO, HASH Merge+Camera+Light, Ortho Cameras & Gizmo Q/S/Ctrl ...\n");
+
+    // Build a small source scene with 2 meshes, 2 materials, 1 Light, and a Perspective Camera
+    SceneStore srcScene;
+    std::vector<CanonicalMesh> srcMeshes;
+    srcMeshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+    srcMeshes.push_back(primitives::makeSphere(0.5f, 16, 10));
+
+    MaterialRecord matRed{};
+    matRed.uid = srcScene.allocateFreshGuid();
+    matRed.name = "RedPaint";
+    matRed.h = 5.0; matRed.s = 85.0; matRed.l = 52.0; matRed.rough = 22.0; matRed.metal = 10.0;
+    srcScene.addMaterial(matRed);
+
+    MaterialRecord matSteel{};
+    matSteel.uid = srcScene.allocateFreshGuid();
+    matSteel.name = "Steel";
+    matSteel.h = 210.0; matSteel.s = 15.0; matSteel.l = 70.0; matSteel.rough = 28.0; matSteel.metal = 92.0;
+    srcScene.addMaterial(matSteel);
+
+    EntityCreateDesc d0{};
+    d0.name = "BoxA";
+    d0.local = Mat4d::translation({1.0, 0.5, 0.0});
+    d0.meshIndex = 0;
+    d0.materialId = 0;
+    d0.localSphere = srcMeshes[0].sphere;
+    d0.colorRgba8 = matRed.previewRgba8();
+    srcScene.createEntity(d0);
+
+    EntityCreateDesc d1{};
+    d1.name = "BallB";
+    d1.local = Mat4d::translation({-1.5, 1.0, 0.5});
+    d1.meshIndex = 1;
+    d1.materialId = 1;
+    d1.localSphere = srcMeshes[1].sphere;
+    d1.colorRgba8 = matSteel.previewRgba8();
+    srcScene.createEntity(d1);
+
+    EntityCreateDesc dl{};
+    dl.kind = EntityKind::Light;
+    dl.name = "KeyLight";
+    dl.local = Mat4d::translation({2.0, 5.0, 3.0});
+    dl.lightParams = {LightKind::Point, {1.0f, 0.9f, 0.7f}, 14.0f, 0.25f};
+    srcScene.createEntity(dl);
+    srcScene.evaluateHierarchy(jobs);
+
+    // 1. Binary STL round-trip (Z-up <-> Y-up, exact vertex weld, crease normals)
+    {
+        std::vector<u8> stlBytes;
+        CHECK(io::exportSceneToStlBytes(srcScene, srcMeshes, stlBytes, 1000.0), "Export Binary STL");
+        CHECK(stlBytes.size() >= 84u, "Binary STL header + triangles written");
+
+        SceneStore dst;
+        std::vector<CanonicalMesh> dstMeshes;
+        io::MeshImportResult res{};
+        CHECK(io::importStlBytes(stlBytes, "TestStl", dst, dstMeshes, jobs, res, false, 0.001), "Import Binary STL");
+        CHECK(res.importedEntities == 1u && !dstMeshes.empty(), "Binary STL imported mesh");
+        const u32 expectedTris = static_cast<u32>((srcMeshes[0].indices.size() + srcMeshes[1].indices.size()) / 3);
+        CHECK(dstMeshes[0].indices.size() / 3 == expectedTris, "Binary STL round-trip exact triangle count");
+    }
+
+    // 2. ASCII STL import
+    {
+        const char* asciiStl =
+            "solid tri\n"
+            "  facet normal 0 0 1\n"
+            "    outer loop\n"
+            "      vertex 0 0 0\n"
+            "      vertex 1000 0 0\n"
+            "      vertex 0 1000 0\n"
+            "    endloop\n"
+            "  endfacet\n"
+            "endsolid tri\n";
+        std::span<const u8> sp(reinterpret_cast<const u8*>(asciiStl), std::strlen(asciiStl));
+        SceneStore dst;
+        std::vector<CanonicalMesh> dstMeshes;
+        io::MeshImportResult res{};
+        CHECK(io::importStlBytes(sp, "AsciiTri", dst, dstMeshes, jobs, res, false, 0.001), "Import ASCII STL");
+        CHECK(dstMeshes.size() == 1 && dstMeshes[0].indices.size() == 3, "ASCII STL imported 1 triangle");
+    }
+
+    // 3. Wavefront OBJ + MTL round-trip
+    {
+        std::string objText, mtlText;
+        CHECK(io::exportSceneToObjText(srcScene, srcMeshes, objText, &mtlText, "test.mtl", 1000.0), "Export OBJ+MTL");
+        CHECK(objText.find("o BoxA") != std::string::npos && mtlText.find("newmtl RedPaint") != std::string::npos,
+              "OBJ+MTL preserved group & material names");
+        SceneStore dst;
+        std::vector<CanonicalMesh> dstMeshes;
+        io::MeshImportResult res{};
+        std::span<const u8> objSp(reinterpret_cast<const u8*>(objText.data()), objText.size());
+        CHECK(io::importObjBytes(objSp, "RoundTrip", {}, dst, dstMeshes, jobs, res, false, 0.001), "Import OBJ");
+        CHECK(res.importedEntities == 2u && dstMeshes.size() == 2u, "OBJ imported both object groups");
+    }
+
+    // 4. Binary glTF 2.0 (.glb) round-trip
+    {
+        std::vector<u8> glbBytes;
+        CHECK(io::exportSceneToGlbBytes(srcScene, srcMeshes, glbBytes), "Export Binary GLB");
+        CHECK(glbBytes.size() > 20 && std::memcmp(glbBytes.data(), "glTF", 4) == 0, "GLB magic == 'glTF'");
+        SceneStore dst;
+        std::vector<CanonicalMesh> dstMeshes;
+        io::MeshImportResult res{};
+        CHECK(io::importGlbBytes(glbBytes, "RoundTrip", dst, dstMeshes, jobs, res, false), "Import Binary GLB");
+        CHECK(res.importedEntities >= 2u && res.importedMeshes == 2u && res.importedMaterials == 2u,
+              "GLB round-trip preserved meshes, hierarchy & PBR materials");
+    }
+
+    // 5. HASH K::camera, K::light & Non-Destructive Merge (+ single Undo!)
+    {
+        ViewportCamera savedCam;
+        savedCam.setTargetAndAngles({1.5, 2.5, -0.5}, 1.1, 0.45, 14.0);
+        std::vector<u8> hashBytes;
+        CHECK(hash::exportSceneToHash(srcScene, srcMeshes, hashBytes, 1000.0, true, &savedCam), "Export HASH with K::camera + K::light");
+
+        hash::HashDocument doc{};
+        CHECK(hash::decodeHashBytes(hashBytes, doc), "Decode HASH bytes");
+        SceneStore loaded;
+        std::vector<CanonicalMesh> loadedMeshes;
+        ViewportCamera loadedCam;
+        hash::HashImportResult imp{};
+        CHECK(hash::importHashToScene(doc, loaded, loadedMeshes, jobs, imp, 0.001, &loadedCam), "Import HASH with camera & light");
+        CHECK(imp.importedCamera, "HASH imported K::camera");
+        CHECK(std::abs(loadedCam.targetWorld().x - 1.5) < 1e-4 && std::abs(loadedCam.distance() - 14.0) < 1e-4,
+              "HASH K::camera round-trip exact");
+        std::vector<GpuSceneLight> loadedLights;
+        loaded.collectGpuLights(loadedLights);
+        CHECK(loadedLights.size() == 1u && loadedLights[0].posOrDirGpuOrigin.w > 0.5f, "HASH K::light round-trip preserved Point light");
+
+        // Merge same HASH document onto itself -> colliding GUIDs remapped, entities doubled, 1 Undo reverts cleanly!
+        const u32 preMergeCount = loaded.count();
+        hash::HashImportResult mergeImp{};
+        CHECK(hash::mergeHashToScene(doc, loaded, loadedMeshes, jobs, mergeImp, 0.001, true), "Non-destructive HASH Merge");
+        CHECK(loaded.count() == preMergeCount + mergeImp.importedEntities && loaded.undoDepth() == 1u,
+              "HASH Merge appended entities with remapped GUIDs in 1 Undo entry");
+        CHECK(loaded.undo() && loaded.count() == preMergeCount, "Single Undo reverted entire HASH Merge");
+    }
+
+    // 6. Orthographic Cameras (Top/Front/Right) + Pixel-Locked Cursor Zoom + Capture/Restore Pose
+    {
+        const ViewKind kinds[4] = {ViewKind::Perspective, ViewKind::Top, ViewKind::Front, ViewKind::Right};
+        for (ViewKind vk : kinds) {
+            ViewportCamera cam(vk);
+            if (vk == ViewKind::Perspective) cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.5, 0.3, 10.0);
+            else                             cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 6.0);
+            cam.updateMatrices(1280.0f / 720.0f, {});
+
+            // Project known world point -> ray back -> check ray passes through world point!
+            const Vec3d pt{1.5, 0.5, -1.0};
+            Vec2f px{};
+            CHECK(cam.projectWorldToScreen(pt, 1280, 720, px), "projectWorldToScreen succeeded");
+            Vec3d ro{}, rd{};
+            cam.screenToWorldRay(px.x, px.y, 1280, 720, ro, rd);
+            const Vec3d diff = pt - ro;
+            const Vec3d projOnRay = ro + rd * dot(diff, rd);
+            CHECK(length(pt - projOnRay) < 1e-3, "screenToWorldRay exact round-trip in Persp & Ortho");
+
+            // Cursor-anchored zoom keeps anchor world point pinned to the EXACT same screen pixel!
+            const auto poseBefore = cam.capturePose();
+            cam.zoomAtCursor(2.0, px.x, px.y, 1280, 720, &pt);
+            cam.updateMatrices(1280.0f / 720.0f, {});
+            Vec2f pxAfter{};
+            CHECK(cam.projectWorldToScreen(pt, 1280, 720, pxAfter), "projectWorldToScreen after zoomAtCursor");
+            CHECK(std::abs(pxAfter.x - px.x) < 1.5f && std::abs(pxAfter.y - px.y) < 1.5f,
+                  "zoomAtCursor pinned world anchor under exact cursor pixel");
+
+            cam.restorePose(poseBefore);
+            CHECK(std::abs(cam.orthoHalfHeight() - poseBefore.orthoHalfHeight) < 1e-9 &&
+                      std::abs(cam.distance() - poseBefore.distance) < 1e-9,
+                  "capturePose / restorePose exact");
+        }
+    }
+
+    // 7. Gizmo Q/S mutual exclusion, Hold-vs-Toggle P, Ctrl-Drag Duplicate (+ Cancel & Commit Undo!)
+    {
+        editor::TransformGizmo gz;
+        gz.setQuantizeEnabled(true);
+        CHECK(gz.quantizeEnabled() && !gz.snapEnabled(), "Q enabled disables S");
+        gz.setSnapEnabled(true);
+        CHECK(gz.snapEnabled() && !gz.quantizeEnabled(), "S enabled disables Q");
+        gz.setSnapEnabled(false);
+
+        // Quick tap P (<0.25s) toggles Pivot Edit
+        CHECK(!gz.pivotEdit(), "Pivot Edit initially off");
+        gz.onPivotKeyDown(10.0);
+        gz.onPivotKeyUp(10.10);
+        CHECK(gz.pivotEdit(), "Short P tap toggled Pivot Edit ON");
+        // Hold P (>=0.25s) temporarily enters opposite state and restores on release!
+        gz.onPivotKeyDown(20.0);
+        gz.onPivotKeyUp(20.40);
+        CHECK(gz.pivotEdit(), "Hold P >=0.25s restored prior Pivot Edit state on release");
+        gz.setPivotEdit(false);
+
+        // Ctrl-Drag Duplicate -> Escape cancels cleanly (deletes temp copy!), Commit produces 1 Undo!
+        SceneStore gScene;
+        editor::CommandBus gBus;
+        editor::registerCoreSceneCommands(gBus, gScene);
+        CanonicalMesh cb = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        EntityCreateDesc ed{};
+        ed.name = "Orig";
+        ed.local = Mat4d::identity();
+        ed.meshIndex = 0;
+        ed.localSphere = cb.sphere;
+        const EntityId origId = gScene.createEntity(ed);
+        gScene.evaluateHierarchy(jobs);
+        gScene.selectSingle(origId);
+
+        ViewportCamera cam;
+        cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 8.0);
+        cam.updateMatrices(1280.0f / 720.0f, gScene.gpuOrigin());
+
+        Vec2f originPx{}, xEndPx{};
+        cam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280, 720, originPx);
+        const f64 armW = cam.worldPerPixelAt({0.0, 0.0, 0.0}, 720) * 78.0;
+        cam.projectWorldToScreen({armW, 0.0, 0.0}, 1280, 720, xEndPx);
+        const Vec2f midX = (originPx + xEndPx) * 0.5f;
+
+        // Ctrl-drag + Cancel -> back to 1 entity, 0 Undo entries!
+        CHECK(gz.beginDrag(gScene, cam, 1280, 720, 1.0f, midX.x, midX.y, true), "Ctrl-drag beginDrag duplicated entity");
+        CHECK(gScene.count() == 2u, "Ctrl-drag created live duplicate");
+        gz.updateDrag(gScene, cam, 1280, 720, midX.x + 90.0f, midX.y);
+        gz.cancelDrag(gScene);
+        CHECK(gScene.count() == 1u && gScene.selectedEntity() == origId && gScene.undoDepth() == 0,
+              "Ctrl-drag Escape cancel deleted duplicate & restored original selection with 0 Undo");
+
+        // Ctrl-drag + End -> 2 entities, 1 Undo deletes duplicate cleanly!
+        CHECK(gz.beginDrag(gScene, cam, 1280, 720, 1.0f, midX.x, midX.y, true), "Ctrl-drag beginDrag commit");
+        gz.updateDrag(gScene, cam, 1280, 720, midX.x + 90.0f, midX.y);
+        gz.endDrag(gScene, gBus);
+        CHECK(gScene.count() == 2u && gScene.undoDepth() == 1u, "Ctrl-drag release committed copy+motion in 1 Undo");
+        CHECK(gScene.undo() && gScene.count() == 1u, "Single Undo reverted Ctrl-drag duplicate + motion");
+    }
+}
+
+static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Core Application DX12: Ortho Views, Wireframe-Only, Dynamic Lights, Generators in VisBuf/DXR & WIC PNG ...\n");
+
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer = true;
+    CHECK(dx12.init(opts), "DX12 init for Core DX12 tests");
+    if (!dx12.device()) return;
+
+    render::VisBufRenderer visBuf;
+    CHECK(visBuf.init(dx12, shaderDir), "VisBufRenderer init");
+
+    render::MaterialSystem matSys;
+    CHECK(matSys.init(dx12), "MaterialSystem init");
+
+    render::DxrPathTracer pt;
+    CHECK(pt.init(dx12, shaderDir), "DxrPathTracer init");
+
+    SceneStore sc;
+    CanonicalMesh cube = primitives::makeCube(1.4f, 1.4f, 1.4f);
+    std::vector<MeshletizedMesh> mls;
+    mls.push_back(buildMeshlets(cube));
+    visBuf.uploadMeshes(mls);
+    if (pt.isSupported()) CHECK(pt.syncMeshes(mls, visBuf), "DXR syncMeshes for Core DX12 test");
+
+    // Create a Symmetry generator with 1 child cube -> 2 evaluated occurrences at X=+1.5 and X=-1.5
+    EntityCreateDesc symDesc{};
+    symDesc.kind = EntityKind::Symmetry;
+    symDesc.name = "SymRoot";
+    symDesc.symmetryParams = {0, true, 0.0};
+    const EntityId symId = sc.createEntity(symDesc);
+
+    EntityCreateDesc child{};
+    child.name = "WingBox";
+    child.parent = symId;
+    child.local = Mat4d::translation({1.5, 0.7, 0.0});
+    child.meshIndex = 0;
+    child.localSphere = cube.sphere;
+    child.colorRgba8 = packRgba8(220, 224, 232, 255);
+    child.roughness8 = 180;
+    sc.createEntity(child);
+
+    // Add a bright RED point light right above the scene
+    EntityCreateDesc redLight{};
+    redLight.kind = EntityKind::Light;
+    redLight.name = "RedPoint";
+    redLight.local = Mat4d::translation({0.0, 2.5, 1.2});
+    redLight.lightParams = {LightKind::Point, {1.0f, 0.08f, 0.08f}, 24.0f, 0.15f};
+    sc.createEntity(redLight);
+
+    sc.evaluateHierarchy(jobs);
+    matSys.syncFromScene(sc, {});
+
+    std::vector<GpuInstanceData> gpuInst;
+    std::vector<u32> dirty;
+    std::vector<GpuSceneLight> gLights;
+
+    render::ViewportTargets tPane, tComposite;
+    tPane.resize(dx12, 320, 240);
+    tComposite.resize(dx12, 640, 480);
+
+    // 1. Render Orthographic Top View + Red Dynamic Light + Wireframe-Only + Quad CopyRegion!
+    ViewportCamera camTop(ViewKind::Top);
+    camTop.setOrthoCenterAndHalfHeight({0.0, 0.7, 0.0}, 3.5);
+    const bool full = sc.syncGpuInstances(camTop.targetWorld(), jobs, gpuInst, dirty);
+    sc.collectGpuLights(gLights);
+    CHECK(gpuInst.size() == 2u, "Symmetry expanded to 2 GPU instances");
+    camTop.updateMatrices(320.0f / 240.0f, sc.gpuOrigin());
+
+    auto* cmd = dx12.beginFrameCommands(0);
+    visBuf.syncInstances(cmd, 0, gpuInst, full, dirty);
+    visBuf.syncLights(cmd, 0, gLights);
+    visBuf.renderViewport(cmd, 0, tPane, nullptr, camTop, sc.gpuOrigin(),
+                          static_cast<u32>(gpuInst.size()), render::ShadingMode::Solid, false, 160, 120, 0.0f, false, &matSys);
+    render::VisBufRenderer::copyColorRegion(cmd, tComposite.colorTex.resource.Get(), 320, 0, tPane);
+    dx12.submitFrameCommands(0);
+    dx12.waitIdle();
+
+    auto rgbaRed = visBuf.readbackColorRgbaSync(tPane);
+    u32 redLitPx = 0;
+    for (size_t i = 0; i < rgbaRed.size(); i += 4) {
+        if (rgbaRed[i] > rgbaRed[i + 2] + 30 && rgbaRed[i] > 90) ++redLitPx;
+    }
+    CHECK(redLitPx > 1500, "Ortho Top View + Dynamic Red Point Light illuminated both Symmetry occurrences");
+
+    // 2. Wireframe-Only Mode (Surface=Off, Lines=Wire)
+    auto* cmd2 = dx12.beginFrameCommands(1);
+    visBuf.renderViewport(cmd2, 1, tPane, nullptr, camTop, sc.gpuOrigin(),
+                          static_cast<u32>(gpuInst.size()), render::ShadingMode::Wireframe, false, 160, 120, 0.0f, false, &matSys);
+    dx12.submitFrameCommands(1);
+    dx12.waitIdle();
+    auto rgbaWire = visBuf.readbackColorRgbaSync(tPane);
+    u32 wirePx = 0, bgPx = 0;
+    for (size_t i = 0; i < rgbaWire.size(); i += 4) {
+        const u8 r = rgbaWire[i], g = rgbaWire[i + 1], b = rgbaWire[i + 2];
+        if (r > 95 || g > 95 || b > 95) ++wirePx;
+        else ++bgPx;
+    }
+    CHECK(wirePx > 100 && bgPx > 10000, "ShadingMode::Wireframe rendered dark void with crisp colored edges");
+
+    // 3. DXR Path Tracer with Symmetry (2 instances in TLAS) + Dynamic Red Light + Ortho Camera!
+    if (pt.isSupported()) {
+        render::PathTracerSettings ptCfg{};
+        ptCfg.denoiser = render::PathTracerDenoiser::Progressive;
+        ptCfg.dlssQuality = gpu::DlssQuality::Off;
+        ptCfg.sppPerFrame = 2;
+        ptCfg.maxBounces = 3;
+        ptCfg.showWireframe = false;
+
+        auto* cmd3 = dx12.beginFrameCommands(0);
+        visBuf.renderViewport(cmd3, 0, tPane, nullptr, camTop, sc.gpuOrigin(),
+                              static_cast<u32>(gpuInst.size()), render::ShadingMode::Render, false, 160, 120, 0.0f, false, &matSys, true);
+        pt.render(cmd3, 0, tPane, visBuf, sc, camTop, ptCfg, 0u);
+        dx12.submitFrameCommands(0);
+        dx12.waitIdle();
+        auto rgbaDxr = visBuf.readbackColorRgbaSync(tPane);
+        u32 dxrRedPx = 0;
+        for (size_t i = 0; i < rgbaDxr.size(); i += 4) {
+            if (rgbaDxr[i] > rgbaDxr[i + 2] + 20 && rgbaDxr[i] > 70) ++dxrRedPx;
+        }
+        CHECK(dxrRedPx > 1000, "DXR Path Tracer rendered Ortho Top + Symmetry TLAS + Dynamic Red Point Light NEE");
+    }
+
+    // 4. WIC Lossless PNG Export verification
+    const auto pngPath = std::filesystem::temp_directory_path() / "frame_native_core_test.png";
+    CHECK(render::VisBufRenderer::saveRgbaToPngFile(pngPath, tPane.width, tPane.height, rgbaRed),
+          "WIC saveRgbaToPngFile wrote PNG");
+    {
+        std::ifstream f(pngPath, std::ios::binary);
+        u8 sig[8]{};
+        f.read(reinterpret_cast<char*>(sig), 8);
+        const u8 expected[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+        CHECK(f.good() && std::memcmp(sig, expected, 8) == 0, "Exported PNG starts with exact 8-byte PNG signature");
+    }
+    std::error_code ec;
+    std::filesystem::remove(pngPath, ec);
+
+    std::printf("  Core DX12 verified: OrthoTop+RedLight px=%u, WireOnly px=%u, QuadCopy & WIC PNG OK\n", redLitPx, wirePx);
+
+    tPane.destroy(dx12);
+    tComposite.destroy(dx12);
+    pt.shutdown();
+    matSys.shutdown();
+    visBuf.shutdown();
+    dx12.shutdown();
+}
+
 static int runCliExportSample(const std::filesystem::path& outPath, JobSystem& jobs) {
     SceneStore sc;
     std::vector<CanonicalMesh> meshes;
@@ -1162,6 +1890,10 @@ int main(int argc, char** argv) {
     testHashCodecAndRealFiles(jobs, repoRoot);
     testSharedSlangParity(shaderDir);
     testEditorCoreGizmoCommandBus(jobs);
+    testCoreSceneHistoryGeneratorsAndCommands(jobs);
+    testCorePolygonModelingAndPrimitives();
+    testCoreIoAndCamerasAndGizmo(jobs);
+    testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);
     testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot);
     testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot);
     testDx12Hardware500k(jobs, shaderDir);

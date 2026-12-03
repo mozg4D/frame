@@ -3,10 +3,13 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "geometry/mesh_edit.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
 #include <array>
+#include <span>
 #include <vector>
 
 namespace frame::editor {
@@ -70,11 +73,14 @@ struct GizmoDrawList {
     bool empty() const { return lines.empty() && tris.empty() && quads.empty(); }
 };
 
-// Interactive combined Move/Rotate/Scale + Pivot Edit 3D Gizmo matching Frame contracts:
+// Interactive combined Move/Rotate/Scale + Pivot Edit + Component Mode 3D Gizmo matching Frame contracts:
 // - Polar decomposition orthonormal basis (never accumulates shear!)
 // - Camera-facing spatial reflection frozen for the entire gesture
-// - Positive, invertible scale with zero dead-zone accumulation
-// - Exact Float64 world delta applied to selected roots only, committed to Undo via CommandBus
+// - Perspective & Orthographic projection support
+// - Mutually exclusive Quantize (Q) & Vertex/Grid Snap (S)
+// - Ctrl-drag duplication in a single Undo entry (Escape deletes temporary copies cleanly!)
+// - Hold-vs-Toggle Pivot Edit (P)
+// - Component Mode transform (Vertex/Edge/Polygon) with lone-vertex Move-only & Auto-Weld on release
 class TransformGizmo {
 public:
     CoordSpace coordSpace() const { return coordSpace_; }
@@ -85,15 +91,59 @@ public:
     void setPivotEdit(bool enabled) { pivotEdit_ = enabled; }
     void togglePivotEdit() { pivotEdit_ = !pivotEdit_; }
 
+    // Hold-vs-toggle P key contract: quick tap toggles, holding >= 0.25s temporarily enters Pivot Edit & restores on release!
+    void onPivotKeyDown(f64 nowSec);
+    void onPivotKeyUp(f64 nowSec);
+
+    // Mutually exclusive Quantize (Q) & Snapping (S)
+    bool quantizeEnabled() const { return quantizeEnabled_; }
+    bool snapEnabled() const { return snapEnabled_; }
+    void setQuantizeEnabled(bool enabled) {
+        quantizeEnabled_ = enabled;
+        if (enabled) snapEnabled_ = false;
+    }
+    void setSnapEnabled(bool enabled) {
+        snapEnabled_ = enabled;
+        if (enabled) quantizeEnabled_ = false;
+    }
+    void toggleQuantize() { setQuantizeEnabled(!quantizeEnabled_); }
+    void toggleSnap()     { setSnapEnabled(!snapEnabled_); }
+
     bool      isDragging() const { return dragging_; }
+    bool      isComponentDragging() const { return dragging_ && componentDrag_; }
     GizmoPart hoveredPart() const { return hoveredPart_; }
     GizmoPart activePart() const { return activePart_; }
+    bool      hasActiveSnapTarget() const { return hasSnapTarget_; }
+    Vec3d     activeSnapWorld() const { return snapTargetWorld_; }
 
-    // Computes active gizmo pivot & polar-decomposed basis for current selection.
-    // Returns false when nothing is selected.
+    void clearHover() { hoveredPart_ = GizmoPart::None; }
+
+    // Computes active gizmo pivot & polar-decomposed basis for Object selection.
     bool computeFrame(const SceneStore& scene, Vec3d& outPivotWorld, Mat4d& outBasis) const;
 
-    // Hit-tests cursor against combined gizmo handles (updates hoveredPart when idle).
+    // Low-level frame hit-test & draw list (used by both Object mode and Component mode!)
+    GizmoPart hitTestFrame(Vec3d pivotWorld,
+                           const Mat4d& basis,
+                           bool allowScale,
+                           bool allowRotate,
+                           const ViewportCamera& cam,
+                           u32 viewW,
+                           u32 viewH,
+                           f32 uiScale,
+                           f32 mouseX,
+                           f32 mouseY);
+
+    void buildDrawListFrame(Vec3d pivotWorld,
+                            const Mat4d& basis,
+                            bool allowScale,
+                            bool allowRotate,
+                            const ViewportCamera& cam,
+                            u32 viewW,
+                            u32 viewH,
+                            f32 uiScale,
+                            GizmoDrawList& outList) const;
+
+    // Object-mode convenience wrappers
     GizmoPart hitTest(const SceneStore& scene,
                       const ViewportCamera& cam,
                       u32 viewW,
@@ -102,31 +152,27 @@ public:
                       f32 mouseX,
                       f32 mouseY);
 
-    // Begins a transform/pivot gesture if cursor hits a handle. Returns true if gizmo captured the drag.
     bool beginDrag(SceneStore& scene,
                    const ViewportCamera& cam,
                    u32 viewW,
                    u32 viewH,
                    f32 uiScale,
                    f32 mouseX,
-                   f32 mouseY);
+                   f32 mouseY,
+                   bool ctrlDuplicate = false);
 
-    // Updates active transform/pivot drag in exact Float64.
     void updateDrag(SceneStore& scene,
                     const ViewportCamera& cam,
                     u32 viewW,
                     u32 viewH,
                     f32 mouseX,
                     f32 mouseY,
-                    bool quantize = false);
+                    bool tempQuantize = false,
+                    std::span<const CanonicalMesh> meshes = {});
 
-    // Commits completed gesture into Undo history via CommandBus (no-op if unchanged).
     void endDrag(SceneStore& scene, CommandBus& bus);
-
-    // Cancels active gesture and restores exact pre-drag Float64 frames with zero Undo entry.
     void cancelDrag(SceneStore& scene);
 
-    // Builds crisp HiDPI screen-space vector draw list for the active selection.
     void buildDrawList(const SceneStore& scene,
                        const ViewportCamera& cam,
                        u32 viewW,
@@ -134,9 +180,47 @@ public:
                        f32 uiScale,
                        GizmoDrawList& outList) const;
 
+    // Component-mode drag lifecycle (Vertex / Edge / Polygon editing on a CanonicalMesh)
+    bool beginComponentDrag(const SceneStore& scene,
+                            EntityId ownerId,
+                            const CanonicalMesh& mesh,
+                            const mesh_edit::LogicalMeshTopology& topo,
+                            const mesh_edit::ComponentSelection& sel,
+                            mesh_edit::EditMode mode,
+                            const ViewportCamera& cam,
+                            u32 viewW,
+                            u32 viewH,
+                            f32 uiScale,
+                            f32 mouseX,
+                            f32 mouseY);
+
+    bool updateComponentDrag(const SceneStore& scene,
+                             CanonicalMesh& mesh,
+                             const mesh_edit::LogicalMeshTopology& topo,
+                             const ViewportCamera& cam,
+                             u32 viewW,
+                             u32 viewH,
+                             f32 mouseX,
+                             f32 mouseY,
+                             bool tempQuantize = false,
+                             std::span<const CanonicalMesh> allMeshes = {});
+
+    // Returns true if geometry changed; fills `outBeforeMesh` & `outAutoWeldedVert` for Undo commit & GPU re-upload!
+    bool endComponentDrag(CanonicalMesh& mesh,
+                          mesh_edit::ComponentSelection& sel,
+                          mesh_edit::EditMode mode,
+                          CanonicalMesh& outBeforeMesh,
+                          u32* outAutoWeldedVert = nullptr);
+
+    void cancelComponentDrag(CanonicalMesh& mesh);
+
+    // Adaptive grid step matching viewport scale (shared by Orthographic quantize & world-grid snapping)
+    static f64 computeAdaptiveStep(const ViewportCamera& cam);
+
 private:
     struct DragSnapshot {
         EntityId id;
+        Guid128  guid{};
         Mat4d    parentWorldInv = Mat4d::identity();
         Mat4d    beforeWorld    = Mat4d::identity();
         Mat4d    beforeLocal    = Mat4d::identity();
@@ -144,14 +228,45 @@ private:
     };
 
     std::array<f64, 3> computeReflectionSigns(Vec3d pivotWorld, const Mat4d& basis, const ViewportCamera& cam) const;
+    bool               computeWorldDelta(const ViewportCamera& cam,
+                                         u32 viewW,
+                                         u32 viewH,
+                                         f32 mouseX,
+                                         f32 mouseY,
+                                         bool useQuantize,
+                                         bool useSnap,
+                                         const SceneStore* sceneForSnap,
+                                         std::span<const CanonicalMesh> meshesForSnap,
+                                         Mat4d& outWorldDelta);
+    bool               findSnapVertexWorld(const SceneStore& scene,
+                                           std::span<const CanonicalMesh> meshes,
+                                           const ViewportCamera& cam,
+                                           u32 viewW,
+                                           u32 viewH,
+                                           f32 mouseX,
+                                           f32 mouseY,
+                                           Vec3d& outWorldPos) const;
     static bool intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit);
     static f64  closestParamOnAxis(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir);
 
-    CoordSpace coordSpace_  = CoordSpace::World;
-    bool       pivotEdit_   = false;
-    bool       dragging_    = false;
-    GizmoPart  hoveredPart_ = GizmoPart::None;
-    GizmoPart  activePart_  = GizmoPart::None;
+    CoordSpace coordSpace_      = CoordSpace::World;
+    bool       pivotEdit_       = false;
+    bool       quantizeEnabled_ = false;
+    bool       snapEnabled_     = false;
+
+    // P-key hold-vs-toggle tracking
+    bool pivotKeyHeld_        = false;
+    bool pivotStateBeforeKey_ = false;
+    f64  pivotKeyDownSec_     = 0.0;
+
+    bool      dragging_      = false;
+    bool      componentDrag_ = false;
+    bool      ctrlDuplicated_ = false;
+    GizmoPart hoveredPart_   = GizmoPart::None;
+    GizmoPart activePart_    = GizmoPart::None;
+
+    bool  hasSnapTarget_ = false;
+    Vec3d snapTargetWorld_{};
 
     // Frozen gesture-start state
     Vec3d              startPivotWorld_{};
@@ -165,7 +280,18 @@ private:
     f64                startWorldSize_ = 1.0;
     bool               moved_          = false;
 
-    std::vector<DragSnapshot> snapshots_;
+    // Object-mode snapshots + Ctrl-duplicate undo data
+    std::vector<DragSnapshot>   snapshots_;
+    std::vector<EntitySnapshot> duplicatedCreateSnaps_;
+    std::vector<EntityId>       preDupSelection_;
+
+    // Component-mode snapshots
+    EntityId           compOwnerId_       = EntityId::invalid();
+    Mat4d              compOwnerWorld_    = Mat4d::identity();
+    Mat4d              compOwnerWorldInv_ = Mat4d::identity();
+    CanonicalMesh      compBeforeMesh_{};
+    std::vector<u32>   compAffectedLogVerts_;
+    bool               compSingleVertex_  = false;
 };
 
 } // namespace frame::editor

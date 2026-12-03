@@ -219,7 +219,8 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
                            const PathTracerSettings& settings,
                            u32 viewportId) {
     status_ = PathTracerStatus{};
-    if (!ctx_ || !accel_.isSupported() || vpTargets.width == 0 || vpTargets.height == 0 || scene.count() == 0) {
+    const u32 activeInstCount = visBuf.uploadedInstanceCount() > 0 ? visBuf.uploadedInstanceCount() : scene.count();
+    if (!ctx_ || !accel_.isSupported() || vpTargets.width == 0 || vpTargets.height == 0 || activeInstCount == 0) {
         return;
     }
 
@@ -230,10 +231,12 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     const u32 outH = vpTargets.height;
 
     // 1. Decide active denoiser & optimal render resolution (DLSS-RR > DLSS-SR > Progressive + A-Trous)
-    bool wantDlssRR = (settings.denoiser == PathTracerDenoiser::AutoDlssRR) &&
+    // Note: Streamline DLSS motion reprojection assumes perspective; Orthographic uses clean Progressive + A-Trous!
+    bool wantDlssRR = !camera.isOrtho() &&
+                      (settings.denoiser == PathTracerDenoiser::AutoDlssRR) &&
                       (settings.dlssQuality != gpu::DlssQuality::Off) &&
                       sl && sl->isReady() && sl->caps().dlssRRSupported;
-    bool wantDlssSR = !wantDlssRR &&
+    bool wantDlssSR = !camera.isOrtho() && !wantDlssRR &&
                       (settings.denoiser == PathTracerDenoiser::DlssSR) &&
                       (settings.dlssQuality != gpu::DlssQuality::Off) &&
                       sl && sl->isReady() && sl->caps().dlssSupported;
@@ -268,12 +271,13 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     // 2. Detect scene / camera / settings mutations (cursor hover & selection intentionally excluded!)
     const bool structChanged    = (scene.structureRevision()  != lastStructRev_) ||
                                   (scene.visibilityRevision() != lastVisRev_) ||
-                                  (visBuf.meshUploadRevision() != lastMeshRev_);
+                                  (visBuf.meshUploadRevision() != lastMeshRev_) ||
+                                  (activeInstCount != lastInstanceCount_);
     const bool originChanged    = (scene.gpuOrigin().x != lastGpuOrigin_.x) ||
                                   (scene.gpuOrigin().y != lastGpuOrigin_.y) ||
                                   (scene.gpuOrigin().z != lastGpuOrigin_.z);
     const bool transformChanged = (scene.transformRevision() != lastTransformRev_) || originChanged;
-    const bool matChanged       = (scene.materialRevision()  != lastMatRev_);
+    const bool matChanged       = (scene.materialRevision()  != lastMatRev_) || (scene.lightRevision() != lastLightRev_);
     const bool camChanged       = !mat4AlmostEqual(camera.viewProjCameraRel(), lastViewProj_) ||
                                   !vec3AlmostEqual(camera.cameraOffsetFromGpuOrigin(), lastCamOff_);
     const bool cfgChanged       = (renderW != lastRenderW_) || (renderH != lastRenderH_) ||
@@ -291,7 +295,7 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
 
     // 3. Build or refit TLAS only when scene geometry/transforms/visibility actually changed!
     if (tlasDirty) {
-        accel_.updateTlas(cmd, visBuf.instancesBuf(), scene.count(), !tlasBuiltOnce_ || structChanged || originChanged);
+        accel_.updateTlas(cmd, visBuf.instancesBuf(), activeInstCount, !tlasBuiltOnce_ || structChanged || originChanged);
         tlasBuiltOnce_ = accel_.hasTlas();
         prof.mark(cmd, frameIdx, "DxrTLAS");
     }
@@ -591,9 +595,11 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     lastGpuOrigin_   = scene.gpuOrigin();
     lastStructRev_   = scene.structureRevision();
     lastTransformRev_ = scene.transformRevision();
-    lastVisRev_      = scene.visibilityRevision();
-    lastMatRev_      = scene.materialRevision();
-    lastMeshRev_     = visBuf.meshUploadRevision();
+    lastVisRev_        = scene.visibilityRevision();
+    lastMatRev_        = scene.materialRevision();
+    lastLightRev_      = scene.lightRevision();
+    lastMeshRev_       = visBuf.meshUploadRevision();
+    lastInstanceCount_ = activeInstCount;
     lastRenderW_     = renderW;
     lastRenderH_     = renderH;
     lastOutputW_     = outW;

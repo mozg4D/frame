@@ -2,6 +2,7 @@
 
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <cmath>
@@ -70,9 +71,10 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
 
     if (!hwnd_) return false;
 
-    // Dark Windows 11 title bar matching Frame aesthetic
+    // Dark Windows 11 title bar matching Frame aesthetic & OS Drag-and-Drop support
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
+    DragAcceptFiles(hwnd_, TRUE);
 
     const UINT actualDpi = GetDpiForWindow(hwnd_);
     dpiScale_ = static_cast<f32>(actualDpi) / 96.0f;
@@ -220,6 +222,49 @@ bool Win32Window::showSaveHashDialog(HWND owner, std::filesystem::path& outPath,
     return true;
 }
 
+bool Win32Window::showOpenSceneDialog(HWND owner, std::filesystem::path& outPath, bool merge) {
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = owner;
+    ofn.lpstrFilter =
+        L"All 3D Scenes (*.hash;*.glb;*.obj;*.stl)\0*.hash;*.glb;*.obj;*.stl\0"
+        L"Frame Scene (*.hash)\0*.hash\0"
+        L"glTF Binary (*.glb)\0*.glb\0"
+        L"Wavefront OBJ (*.obj)\0*.obj\0"
+        L"STL Mesh (*.stl)\0*.stl\0"
+        L"All Files (*.*)\0*.*\0";
+    ofn.lpstrFile   = fileBuf;
+    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
+    ofn.lpstrTitle  = merge ? L"Merge 3D Scene / Mesh into Current Scene" : L"Open 3D Scene / Mesh";
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    outPath = std::filesystem::path(fileBuf);
+    return true;
+}
+
+bool Win32Window::showExportSceneDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName) {
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    wcsncpy_s(fileBuf, defaultName.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = owner;
+    ofn.lpstrFilter =
+        L"glTF Binary (*.glb)\0*.glb\0"
+        L"Wavefront OBJ (*.obj)\0*.obj\0"
+        L"Binary STL (*.stl)\0*.stl\0"
+        L"Frame HASH (*.hash)\0*.hash\0"
+        L"PNG Viewport Snapshot (*.png)\0*.png\0";
+    ofn.lpstrDefExt = L"glb";
+    ofn.lpstrFile   = fileBuf;
+    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
+    ofn.lpstrTitle  = L"Export Scene / Snapshot";
+    ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return false;
+    outPath = std::filesystem::path(fileBuf);
+    return true;
+}
+
 LRESULT CALLBACK Win32Window::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Win32Window* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -317,16 +362,36 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MBUTTONDOWN:
         SetCapture(hwnd_);
-        input_.middleDown  = true;
-        input_.dragged     = false;
-        input_.pressStartX = static_cast<f32>(GET_X_LPARAM(lp));
-        input_.pressStartY = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.middleDown        = true;
+        input_.middleJustPressed = true;
+        input_.dragged           = false;
+        input_.pressStartX       = static_cast<f32>(GET_X_LPARAM(lp));
+        input_.pressStartY       = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.mouseX            = input_.pressStartX;
+        input_.mouseY            = input_.pressStartY;
         return 0;
 
     case WM_MBUTTONUP:
         ReleaseCapture();
+        input_.middleJustReleased = true;
+        if (input_.middleDown && !input_.dragged) input_.middleClicked = true;
         input_.middleDown = false;
         return 0;
+
+    case WM_DROPFILES: {
+        HDROP hDrop = reinterpret_cast<HDROP>(wp);
+        const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+            if (len > 0) {
+                std::wstring pathW(len, L'\0');
+                DragQueryFileW(hDrop, i, pathW.data(), len + 1);
+                input_.droppedFiles.emplace_back(std::move(pathW));
+            }
+        }
+        DragFinish(hDrop);
+        return 0;
+    }
 
     case WM_MOUSEWHEEL:
         input_.wheelDelta += static_cast<f32>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<f32>(WHEEL_DELTA);
@@ -353,9 +418,10 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYUP:
     case WM_SYSKEYUP:
-        input_.altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        input_.altDown     = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        input_.ctrlDown    = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        input_.shiftDown   = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        input_.keyReleased = static_cast<u32>(wp);
         break;
 
     case WM_KILLFOCUS:
