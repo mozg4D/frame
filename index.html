@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 03 dec 13:02">
+<meta name="frame-version" content="2026 03 dec 16:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -14384,6 +14384,13 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
 
       // Scene state & caching
       this.scene = null;
+      this.gpuOrigin = [0, 0, 0];
+      this.rebaseRadius = 128000; // 128 m sector radius in mm (synced with native kRebaseRadius)
+      this.rebaseCount = 0;
+      this._lastValidOccs = null;
+      this._lastMatArray = null;
+      this._lastLights = null;
+      this._lastEnvMode = 'default';
       this.geomKey = '';
       this.tlasKey = '';
       this.matKey = '';
@@ -14803,7 +14810,7 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
     }
 
     // --- Pack Materials + Analytic Lights + Emissive Triangles + Env CDF into matLightsBuf ---
-    updateMaterialsAndLights(matArray, lights, envMode) {
+    updateMaterialsAndLights(matArray, lights, envMode, bumpPoseRev = true) {
       const mCount = Math.max(1, matArray.length);
       const analytic = [];
       if (lights && lights.length > 0) {
@@ -14885,24 +14892,94 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       if (cdfVec4 > 0) packed.set(this.envCdfFloats, this.envCdfOffset * 4);
 
       this.replaceBuf('matLightsBuf', 'PT materials and lights', packed);
-      this.scenePoseRev++;
+      if (bumpPoseRev) this.scenePoseRev++;
+    }
+
+    rebuildEmissiveTris(validOccs, matArray) {
+      const ox = this.gpuOrigin[0], oy = this.gpuOrigin[1], oz = this.gpuOrigin[2];
+      const emList = [];
+      let totalEmPower = 0;
+      for (const occ of validOccs) {
+        if (!occ.hasEmissive || emList.length >= 16384) continue;
+        const blas = occ.blas, w = occ.world, tg = blas.triGeom, fm = occ.grouped ? this.faceMatEntries?.get(occ.mesh.materialTable) : null;
+        for (let t = 0; t < blas.triCount && emList.length < 16384; t++) {
+          const face = blas.triShading[t * 4 + 3];
+          const mid = fm ? ((fm.words[face >> 1] >> ((face & 1) * 16)) & 0xffff) : occ.baseMat;
+          const mat = matArray[mid];
+          if (!mat || mat.emission <= 0) continue;
+          const g = t * 12;
+          const v0w = FM.point(w, [tg[g], tg[g + 1], tg[g + 2]]);
+          const v0 = [v0w[0] - ox, v0w[1] - oy, v0w[2] - oz];
+          const e1 = FM.point(w, [tg[g + 4], tg[g + 5], tg[g + 6]], 0);
+          const e2 = FM.point(w, [tg[g + 8], tg[g + 9], tg[g + 10]], 0);
+          const cr = FM.cross(e1, e2);
+          const area = 0.5 * Math.hypot(cr[0], cr[1], cr[2]);
+          if (area <= 1e-10) continue;
+          const emRgb = [mat.rgb[0] * mat.emission, mat.rgb[1] * mat.emission, mat.rgb[2] * mat.emission];
+          const lum = 0.2126 * emRgb[0] + 0.7152 * emRgb[1] + 0.0722 * emRgb[2];
+          if (lum <= 1e-5) continue;
+          const pwr = area * lum;
+          totalEmPower += pwr;
+          emList.push({v0, e1, e2, area, emRgb, pwr});
+        }
+      }
+      this.emissiveCount = emList.length;
+      this.totalEmissivePower = totalEmPower;
+      if (emList.length > 0) {
+        const arr = new Float32Array(emList.length * 16);
+        let acc = 0;
+        for (let i = 0; i < emList.length; i++) {
+          const e = emList[i], o = i * 16;
+          acc += e.pwr;
+          arr[o] = e.v0[0]; arr[o + 1] = e.v0[1]; arr[o + 2] = e.v0[2]; arr[o + 3] = e.area;
+          arr[o + 4] = e.e1[0]; arr[o + 5] = e.e1[1]; arr[o + 6] = e.e1[2]; arr[o + 7] = i === emList.length - 1 ? 1 : acc / totalEmPower;
+          arr[o + 8] = e.e2[0]; arr[o + 9] = e.e2[1]; arr[o + 10] = e.e2[2]; arr[o + 11] = e.pwr / totalEmPower;
+          arr[o + 12] = e.emRgb[0]; arr[o + 13] = e.emRgb[1]; arr[o + 14] = e.emRgb[2]; arr[o + 15] = 1;
+        }
+        this.emissiveTris = arr;
+      } else {
+        this.emissiveTris = new Float32Array(0);
+      }
+    }
+
+    // --- Floating Origin Sector rebase (128 m threshold, Float64 CPU -> Float32 GPU) ---
+    syncFloatingOrigin(camPosWorld) {
+      if (!camPosWorld || !Number.isFinite(camPosWorld[0]) || !Number.isFinite(camPosWorld[1]) || !Number.isFinite(camPosWorld[2])) return false;
+      const dx = camPosWorld[0] - this.gpuOrigin[0];
+      const dy = camPosWorld[1] - this.gpuOrigin[1];
+      const dz = camPosWorld[2] - this.gpuOrigin[2];
+      if (dx * dx + dy * dy + dz * dz <= this.rebaseRadius * this.rebaseRadius) return false;
+      this.gpuOrigin = [camPosWorld[0], camPosWorld[1], camPosWorld[2]];
+      this.rebaseCount++;
+      if (this._lastValidOccs && this._lastValidOccs.length > 0) {
+        this.updateInstancesAndTLAS(this._lastValidOccs, this._lastMatArray || [], false, true);
+        if (this.emissiveCount > 0) {
+          this.rebuildEmissiveTris(this._lastValidOccs, this._lastMatArray || []);
+          this.updateMaterialsAndLights(this._lastMatArray || [], this._lastLights, this._lastEnvMode, false);
+          this.invalidateSceneBindGroups();
+        }
+      }
+      return true;
     }
 
     // --- Fast Instance & TLAS Update (supports O(depth) refit during interactive transforms!) ---
-    updateInstancesAndTLAS(occurrences, matArray, isInteractiveTransform) {
+    updateInstancesAndTLAS(occurrences, matArray, isInteractiveTransform, forceRebase = false) {
       const n = occurrences.length;
       const t0 = performance.now();
+      this._lastValidOccs = occurrences;
+      this._lastMatArray = matArray;
+      const ox = this.gpuOrigin[0], oy = this.gpuOrigin[1], oz = this.gpuOrigin[2];
       if (n === 0) {
         this.tlasNodeCount = 0;
         this.instanceMeshes = [];
         this.replaceBuf('tlasBuf', 'PT TLAS', new Float32Array(16));
         this.replaceBuf('instBuf', 'PT instances', new Float32Array(44));
-        this.scenePoseRev++;
+        if (!forceRebase) this.scenePoseRev++;
         return;
       }
 
       // Fast O(moved) in-place TLAS AABB refit + sparse instance write when the occurrence list matches!
-      const sameList = isInteractiveTransform && this.tlasData && this.instanceMeshes.length === n &&
+      const sameList = !forceRebase && isInteractiveTransform && this.tlasData && this.instanceMeshes.length === n &&
         occurrences.every((occ, i) => occ.mesh === this.instanceMeshes[i] && occ.stableKey === this.instanceMeta[i].stableKey);
 
       if (sameList) {
@@ -14935,19 +15012,24 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         for (const k of dirtySlots) {
           const i = order[k], occ = occurrences[i], meta = this.instanceMeta[i];
           const w = occ.world, inv = occ.inverse || FM.inv(w), prevW = meta.lastWorld;
+          const tx = w[12] - ox, ty = w[13] - oy, tz = w[14] - oz;
+          const ptx = prevW[12] - ox, pty = prevW[13] - oy, ptz = prevW[14] - oz;
+          const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);
+          const ity = -(inv[1] * tx + inv[5] * ty + inv[9] * tz);
+          const itz = -(inv[2] * tx + inv[6] * ty + inv[10] * tz);
           const o = k * 44;
-          instArr[o] = inv[0]; instArr[o + 1] = inv[4]; instArr[o + 2] = inv[8]; instArr[o + 3] = inv[12];
-          instArr[o + 4] = inv[1]; instArr[o + 5] = inv[5]; instArr[o + 6] = inv[9]; instArr[o + 7] = inv[13];
-          instArr[o + 8] = inv[2]; instArr[o + 9] = inv[6]; instArr[o + 10] = inv[10]; instArr[o + 11] = inv[14];
-          instArr[o + 12] = w[0]; instArr[o + 13] = w[4]; instArr[o + 14] = w[8]; instArr[o + 15] = w[12];
-          instArr[o + 16] = w[1]; instArr[o + 17] = w[5]; instArr[o + 18] = w[9]; instArr[o + 19] = w[13];
-          instArr[o + 20] = w[2]; instArr[o + 21] = w[6]; instArr[o + 22] = w[10]; instArr[o + 23] = w[14];
-          instArr[o + 24] = prevW[0]; instArr[o + 25] = prevW[4]; instArr[o + 26] = prevW[8]; instArr[o + 27] = prevW[12];
-          instArr[o + 28] = prevW[1]; instArr[o + 29] = prevW[5]; instArr[o + 30] = prevW[9]; instArr[o + 31] = prevW[13];
-          instArr[o + 32] = prevW[2]; instArr[o + 33] = prevW[6]; instArr[o + 34] = prevW[10]; instArr[o + 35] = prevW[14];
+          instArr[o] = inv[0]; instArr[o + 1] = inv[4]; instArr[o + 2] = inv[8]; instArr[o + 3] = itx;
+          instArr[o + 4] = inv[1]; instArr[o + 5] = inv[5]; instArr[o + 6] = inv[9]; instArr[o + 7] = ity;
+          instArr[o + 8] = inv[2]; instArr[o + 9] = inv[6]; instArr[o + 10] = inv[10]; instArr[o + 11] = itz;
+          instArr[o + 12] = w[0]; instArr[o + 13] = w[4]; instArr[o + 14] = w[8]; instArr[o + 15] = tx;
+          instArr[o + 16] = w[1]; instArr[o + 17] = w[5]; instArr[o + 18] = w[9]; instArr[o + 19] = ty;
+          instArr[o + 20] = w[2]; instArr[o + 21] = w[6]; instArr[o + 22] = w[10]; instArr[o + 23] = tz;
+          instArr[o + 24] = prevW[0]; instArr[o + 25] = prevW[4]; instArr[o + 26] = prevW[8]; instArr[o + 27] = ptx;
+          instArr[o + 28] = prevW[1]; instArr[o + 29] = prevW[5]; instArr[o + 30] = prevW[9]; instArr[o + 31] = pty;
+          instArr[o + 32] = prevW[2]; instArr[o + 33] = prevW[6]; instArr[o + 34] = prevW[10]; instArr[o + 35] = ptz;
           meta.lastWorld.set(w);
           const bMin = occ.blas.boundsMin, bMax = occ.blas.boundsMax;
-          let x0 = w[12], y0 = w[13], z0 = w[14], x1 = x0, y1 = y0, z1 = z0;
+          let x0 = tx, y0 = ty, z0 = tz, x1 = x0, y1 = y0, z1 = z0;
           for (let col = 0; col < 3; col++) {
             const c = col * 4, lo = bMin[col], hi = bMax[col];
             const ax = w[c] * lo, bx = w[c] * hi; x0 += ax < bx ? ax : bx; x1 += ax > bx ? ax : bx;
@@ -15019,7 +15101,7 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         invs[i] = occ.inverse || FM.inv(m);
         detSigns[i] = FM.determinant(m) < 0 ? 1 : 0;
         const bMin = occ.blas.boundsMin, bMax = occ.blas.boundsMax;
-        let x0 = m[12], y0 = m[13], z0 = m[14], x1 = x0, y1 = y0, z1 = z0;
+        let x0 = m[12] - ox, y0 = m[13] - oy, z0 = m[14] - oz, x1 = x0, y1 = y0, z1 = z0;
         for (let col = 0; col < 3; col++) {
           const c = col * 4, lo = bMin[col], hi = bMax[col];
           const ax = m[c] * lo, bx = m[c] * hi; x0 += ax < bx ? ax : bx; x1 += ax > bx ? ax : bx;
@@ -15047,19 +15129,24 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         const i = tlas.order[k], occ = occurrences[i];
         const w = worlds[i], inv = invs[i];
         const prevW = this.prevWorldByKey.get(occ.stableKey) || w;
+        const tx = w[12] - ox, ty = w[13] - oy, tz = w[14] - oz;
+        const ptx = prevW[12] - ox, pty = prevW[13] - oy, ptz = prevW[14] - oz;
+        const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);
+        const ity = -(inv[1] * tx + inv[5] * ty + inv[9] * tz);
+        const itz = -(inv[2] * tx + inv[6] * ty + inv[10] * tz);
         const o = k * 44;
-        // Rows 0..2 of invMat (column-major Float64 -> row-major vec4f!)
-        instArr[o] = inv[0]; instArr[o + 1] = inv[4]; instArr[o + 2] = inv[8]; instArr[o + 3] = inv[12];
-        instArr[o + 4] = inv[1]; instArr[o + 5] = inv[5]; instArr[o + 6] = inv[9]; instArr[o + 7] = inv[13];
-        instArr[o + 8] = inv[2]; instArr[o + 9] = inv[6]; instArr[o + 10] = inv[10]; instArr[o + 11] = inv[14];
-        // Rows 0..2 of worldMat
-        instArr[o + 12] = w[0]; instArr[o + 13] = w[4]; instArr[o + 14] = w[8]; instArr[o + 15] = w[12];
-        instArr[o + 16] = w[1]; instArr[o + 17] = w[5]; instArr[o + 18] = w[9]; instArr[o + 19] = w[13];
-        instArr[o + 20] = w[2]; instArr[o + 21] = w[6]; instArr[o + 22] = w[10]; instArr[o + 23] = w[14];
-        // Rows 0..2 of prevWorldMat (for exact per-object motion vectors!)
-        instArr[o + 24] = prevW[0]; instArr[o + 25] = prevW[4]; instArr[o + 26] = prevW[8]; instArr[o + 27] = prevW[12];
-        instArr[o + 28] = prevW[1]; instArr[o + 29] = prevW[5]; instArr[o + 30] = prevW[9]; instArr[o + 31] = prevW[13];
-        instArr[o + 32] = prevW[2]; instArr[o + 33] = prevW[6]; instArr[o + 34] = prevW[10]; instArr[o + 35] = prevW[14];
+        // Rows 0..2 of origin-relative invMat (column-major Float64 -> row-major vec4f!)
+        instArr[o] = inv[0]; instArr[o + 1] = inv[4]; instArr[o + 2] = inv[8]; instArr[o + 3] = itx;
+        instArr[o + 4] = inv[1]; instArr[o + 5] = inv[5]; instArr[o + 6] = inv[9]; instArr[o + 7] = ity;
+        instArr[o + 8] = inv[2]; instArr[o + 9] = inv[6]; instArr[o + 10] = inv[10]; instArr[o + 11] = itz;
+        // Rows 0..2 of origin-relative worldMat
+        instArr[o + 12] = w[0]; instArr[o + 13] = w[4]; instArr[o + 14] = w[8]; instArr[o + 15] = tx;
+        instArr[o + 16] = w[1]; instArr[o + 17] = w[5]; instArr[o + 18] = w[9]; instArr[o + 19] = ty;
+        instArr[o + 20] = w[2]; instArr[o + 21] = w[6]; instArr[o + 22] = w[10]; instArr[o + 23] = tz;
+        // Rows 0..2 of origin-relative prevWorldMat (exact per-object motion vectors across rebases!)
+        instArr[o + 24] = prevW[0]; instArr[o + 25] = prevW[4]; instArr[o + 26] = prevW[8]; instArr[o + 27] = ptx;
+        instArr[o + 28] = prevW[1]; instArr[o + 29] = prevW[5]; instArr[o + 30] = prevW[9]; instArr[o + 31] = pty;
+        instArr[o + 32] = prevW[2]; instArr[o + 33] = prevW[6]; instArr[o + 34] = prevW[10]; instArr[o + 35] = ptz;
         // Meta0: blasRoot, triOffset, uvOffset, faceMatOffset
         instWords[o + 36] = occ.blasRoot;
         instWords[o + 37] = occ.triOffset;
@@ -15079,13 +15166,13 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         instWords[o + 43] = occ.stableId;
 
         this.instanceMeta[i].lastWorld.set(w);
-        nextPrev.set(occ.stableKey, Float64Array.from(w));
+        nextPrev.set(occ.stableKey, forceRebase ? Float64Array.from(prevW) : Float64Array.from(w));
       }
       this.prevWorldByKey = nextPrev;
       this.tlasNodeCount = tlas.nodeCount;
       this.replaceBuf('tlasBuf', 'PT TLAS', tlas.nodes);
       this.replaceBuf('instBuf', 'PT instances', instArr);
-      this.scenePoseRev++;
+      if (!forceRebase) this.scenePoseRev++;
       this.lastBvhMs = performance.now() - t0;
     }
 
@@ -15273,6 +15360,7 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
             if (!valid()) return null;
           }
           this.scene = scene;
+          if (scene?.center) this.gpuOrigin = [scene.center[0] || 0, scene.center[1] || 0, scene.center[2] || 0];
 
           // Pack all unique BLASes into contiguous GPU buffers
           let totalNodes = 0, totalTris = 0;
@@ -15417,51 +15505,13 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         validOccs.push(occ);
       }
 
+      this._lastLights = lights;
+      this._lastEnvMode = envMode;
+
       // 3. Collect emissive mesh triangles if geometry/materials/pose changed & any emissive occurrence exists
       const poseChanged = this.tlasKey !== poseKey || geomChanged || needAuxRebuild;
       if (poseChanged) {
-        const emList = [];
-        let totalEmPower = 0;
-        for (const occ of validOccs) {
-          if (!occ.hasEmissive || emList.length >= 16384) continue;
-          const blas = occ.blas, w = occ.world, tg = blas.triGeom, fm = occ.grouped ? this.faceMatEntries?.get(occ.mesh.materialTable) : null;
-          for (let t = 0; t < blas.triCount && emList.length < 16384; t++) {
-            const face = blas.triShading[t * 4 + 3];
-            const mid = fm ? ((fm.words[face >> 1] >> ((face & 1) * 16)) & 0xffff) : occ.baseMat;
-            const mat = matArray[mid];
-            if (!mat || mat.emission <= 0) continue;
-            const g = t * 12;
-            const v0 = FM.point(w, [tg[g], tg[g + 1], tg[g + 2]]);
-            const e1 = FM.point(w, [tg[g + 4], tg[g + 5], tg[g + 6]], 0);
-            const e2 = FM.point(w, [tg[g + 8], tg[g + 9], tg[g + 10]], 0);
-            const cr = FM.cross(e1, e2);
-            const area = 0.5 * Math.hypot(cr[0], cr[1], cr[2]);
-            if (area <= 1e-10) continue;
-            const emRgb = [mat.rgb[0] * mat.emission, mat.rgb[1] * mat.emission, mat.rgb[2] * mat.emission];
-            const lum = 0.2126 * emRgb[0] + 0.7152 * emRgb[1] + 0.0722 * emRgb[2];
-            if (lum <= 1e-5) continue;
-            const pwr = area * lum;
-            totalEmPower += pwr;
-            emList.push({v0, e1, e2, area, emRgb, pwr});
-          }
-        }
-        this.emissiveCount = emList.length;
-        this.totalEmissivePower = totalEmPower;
-        if (emList.length > 0) {
-          const arr = new Float32Array(emList.length * 16);
-          let acc = 0;
-          for (let i = 0; i < emList.length; i++) {
-            const e = emList[i], o = i * 16;
-            acc += e.pwr;
-            arr[o] = e.v0[0]; arr[o + 1] = e.v0[1]; arr[o + 2] = e.v0[2]; arr[o + 3] = e.area;
-            arr[o + 4] = e.e1[0]; arr[o + 5] = e.e1[1]; arr[o + 6] = e.e1[2]; arr[o + 7] = i === emList.length - 1 ? 1 : acc / totalEmPower;
-            arr[o + 8] = e.e2[0]; arr[o + 9] = e.e2[1]; arr[o + 10] = e.e2[2]; arr[o + 11] = e.pwr / totalEmPower;
-            arr[o + 12] = e.emRgb[0]; arr[o + 13] = e.emRgb[1]; arr[o + 14] = e.emRgb[2]; arr[o + 15] = 1;
-          }
-          this.emissiveTris = arr;
-        } else {
-          this.emissiveTris = new Float32Array(0);
-        }
+        this.rebuildEmissiveTris(validOccs, matArray);
         this.updateInstancesAndTLAS(validOccs, matArray, isInteractiveTransform && !geomChanged && !needAuxRebuild);
         this.tlasKey = poseKey;
         this.resetAccumulation(geomChanged);
@@ -15733,14 +15783,16 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       if (isOrtho) flags |= 128;
 
       const prev = vs.prevCamera || camera;
+      this.syncFloatingOrigin(camera.position);
+      const ox = this.gpuOrigin[0], oy = this.gpuOrigin[1], oz = this.gpuOrigin[2];
 
       const uBuf = new ArrayBuffer(256);
       const f = new Float32Array(uBuf), u = new Uint32Array(uBuf);
-      f.set([...camera.position, camera.focal], 0);
+      f.set([camera.position[0] - ox, camera.position[1] - oy, camera.position[2] - oz, camera.focal], 0);
       f.set([...camera.right, outWidth / Math.max(1, outHeight)], 4);
       f.set([...camera.up, 45], 8);
       f.set([...camera.forward, camera.sceneScale || 1], 12);
-      f.set([...prev.position, prev.focal], 16);
+      f.set([prev.position[0] - ox, prev.position[1] - oy, prev.position[2] - oz, prev.focal], 16);
       f.set([...prev.right, prev.aspect || outWidth / Math.max(1, outHeight)], 20);
       f.set([...prev.up, prevValid], 24);
       f.set([...prev.forward, 1.05], 28); // clean photographic exposure calibration
@@ -30531,7 +30583,9 @@ window.frameEngine=(()=>{
 
     const CAMERA_RELATIVE_WGSL=`fn frameCameraRelative(rotation:mat4x4f)->mat4x4f{var relative=rotation;relative[3].z=rotation[3].z-3.2;return relative;}
 `;
-    const POSE_WGSL=`struct ObjectFrame{matrix:mat4x4f,nx:vec4f,ny:vec4f,nz:vec4f,flags:vec4u};fn objectPoint(p:vec3f,f:ObjectFrame)->vec3f{if(f.flags.x!=0u){return(f.matrix*vec4f(p,1)).xyz;}return p;}`;
+    const POSE_WGSL=`struct ObjectFrame{matrix:mat4x4f,nx:vec4f,ny:vec4f,nz:vec4f,flags:vec4u};fn objectPoint(p:vec3f,f:ObjectFrame)->vec3f{if((f.flags.x&1u)!=0u){return(f.matrix*vec4f(p,1)).xyz;}return p;}fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f{if((f.flags.x&2u)!=0u){return(f.matrix*vec4f(p,1)).xyz;}if((f.flags.x&1u)!=0u){return(f.matrix*vec4f(p,1)).xyz-center;}return p-center;}`;
+    const FLOATING_ORIGIN_REBASE_RADIUS=128000;
+    let floatingOriginRebases=0,floatingOriginScene=null;
     let preserveSelectionTags=false;let poseEpoch=0,geometryPoseEpoch=0,visibilityEpoch=0,selectionScope='components',objectSelection=[],objectSelectionOccurrence=null,componentPivot=null,coordinateMode='object',pivotEditing=false,quantize=false,snapping=false;
     let metaUndo=[],metaRedo=[],transformSequence=0,coreNumeric=null,measurementSerial=0,measurementCache=null,coordinateCache=null;
     const poseWorlds=new Map();let poseRecordCache=null,poseConstraints=new Map();
@@ -30582,10 +30636,53 @@ window.frameEngine=(()=>{
       mesh.frameGenerated=!!mesh.splineGenerated;mesh.frameInverse=FM.inv(m);mesh.posed=!FM.equal(m,FM.I());
       let u=mesh.frameWords,f=mesh.frameFloats;
       if(!u){const data=new ArrayBuffer(128);f=mesh.frameFloats=new Float32Array(data);u=mesh.frameWords=new Uint32Array(data);}
-      const v=mesh.frameInverse,sign=Math.sign(FM.determinant(m));f.set(m);
+      const origin=scene?.center||[0,0,0],v=mesh.frameInverse,sign=Math.sign(FM.determinant(m));
+      mesh.frameOrigin=[origin[0],origin[1],origin[2]];
+      f.set(m);f[12]=m[12]-origin[0];f[13]=m[13]-origin[1];f[14]=m[14]-origin[2];
       for(let j=0;j<3;j++)for(let i=0;i<3;i++)f[16+j*4+i]=v[i*4+j]*sign;
-      u[28]=mesh.posed?1:0;u[29]=mesh.splineGenerated?1:0;u[31]=mesh.splineHighlightActive?1:0;
+      u[28]=(mesh.posed?1:0)|2;u[29]=mesh.splineGenerated?1:0;u[31]=mesh.splineHighlightActive?1:0;
       if(mesh.objectFrame)mesh.gpu.device.queue.writeBuffer(mesh.objectFrame,0,u);
+    }
+    function repackFloatingOriginMeshes(){
+      const c=scene?.center;if(!c||!scene?.meshes)return;
+      for(const mesh of scene.meshes){
+        const o=mesh.frameOrigin;
+        if(!o||o[0]!==c[0]||o[1]!==c[1]||o[2]!==c[2])writePoseUniform(mesh,mesh.frameWorld||FM.I());
+      }
+    }
+    function rebaseFloatingOrigin(newCenter){
+      if(!scene?.center||!newCenter||!newCenter.every(Number.isFinite))return false;
+      const oldCenter=scene.center.slice(),delta=[newCenter[0]-oldCenter[0],newCenter[1]-oldCenter[1],newCenter[2]-oldCenter[2]];
+      const s=scene.scale,scaled=[delta[0]*s,delta[1]*s,delta[2]*s];
+      scene.center=[newCenter[0],newCenter[1],newCenter[2]];
+      const activeRot=rotatePoint(scaled);
+      orbitOffset=[orbitOffset[0]+activeRot[0],orbitOffset[1]+activeRot[1],orbitOffset[2]+activeRot[2]];
+      orbitPivot=[orbitPivot[0]-scaled[0],orbitPivot[1]-scaled[1],orbitPivot[2]-scaled[2]];
+      for(let i=0;i<viewStates.length;i++){
+        const v=viewStates[i];if(!v)continue;
+        if(i===viewIndex){viewStates[i]=captureCamera();continue;}
+        const r=rotatePoint(scaled,v[0],v[1],i);
+        v[5]-=scaled[0];v[6]-=scaled[1];v[7]-=scaled[2];
+        v[8]+=r[0];v[9]+=r[1];v[10]+=r[2];
+      }
+      floatingOriginRebases++;
+      repackFloatingOriginMeshes();
+      navigationScene=null;
+      if(renderer){retireOrderedReplicas(renderer);retireNavigationAtlas(renderer);clearTransformBackgrounds(renderer);renderer.cageNavigation=null;}
+      renderClipCache?.clear();sceneFrameDirty=true;
+      return true;
+    }
+    function syncFloatingOriginSector(){
+      if(!scene?.center)return false;
+      if(floatingOriginScene!==scene){floatingOriginScene=scene;repackFloatingOriginMeshes();}
+      if(drag||touchNavigation||editDrag||gizmoSession||boxDrag||coreNumeric)return false;
+      const anchor=frameViewKind(viewIndex)
+        ?inverseView([-panX-orbitOffset[0],-panY-orbitOffset[1],-orbitOffset[2]]).map((v,k)=>v/scene.scale+scene.center[k])
+        :cameraFrame().position;
+      if(!anchor.every(Number.isFinite))return false;
+      const dx=anchor[0]-scene.center[0],dy=anchor[1]-scene.center[1],dz=anchor[2]-scene.center[2];
+      if(dx*dx+dy*dy+dz*dz<=FLOATING_ORIGIN_REBASE_RADIUS*FLOATING_ORIGIN_REBASE_RADIUS)return false;
+      return rebaseFloatingOrigin(anchor);
     }
     function localMeshBox(mesh){return {min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax};}
     const animationSamples=new Map(),animationPending=new Map();let animationSerial=Promise.resolve();
@@ -35418,7 +35515,7 @@ struct VSOut{@builtin(position) pos:vec4f,@location(0) uv:vec2f}
  @group(0) @binding(0) var<uniform> c:Params;@group(0) @binding(1) var<storage,read_write> pixels:array<atomic<u32>>;
  @group(1) @binding(0) var<storage,read> pos:array<f32>;@group(1) @binding(1) var<storage,read> lines:array<vec2u>;@group(1) @binding(2) var<uniform> f:ObjectFrame;@group(1) @binding(3) var<uniform> count:vec4u;@group(1) @binding(4) var pages:texture_2d_array<u32>;@group(1) @binding(5) var<storage,read> splineEdges:array<u32>;
  fn coordinate(i:u32)->f32{return bitcast<f32>(scalar(pages,i));}fn position(v:u32)->vec3f{let i=v*3u;if((count.y&1u)!=0u){return vec3f(coordinate(i),coordinate(i+1u),coordinate(i+2u));}return vec3f(pos[i],pos[i+1u],pos[i+2u]);}
- fn projectFrame(v:u32,frame:ObjectFrame)->vec4f{let p=frame.matrix*vec4f(position(v),1);let q=frameCameraRelative(c.rotation)*vec4f((p.xyz-c.centerScale.xyz)*c.centerScale.w,1);let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
+ fn projectFrame(v:u32,frame:ObjectFrame)->vec4f{let p=(frame.matrix*vec4f(position(v),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);let q=frameCameraRelative(c.rotation)*vec4f(p*c.centerScale.w,1);let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
  fn project(v:u32)->vec4f{return projectFrame(v,f);}
  fn diamond(a:vec2f,b:vec2f,p:vec2i)->bool{let center=vec2f(f32(p.x+p.y+1),f32(p.x-p.y));let u=vec2f(a.x+a.y,a.x-a.y)-center;let v=vec2f(b.x+b.y,b.x-b.y)-center;var lo=0.;var hi=1.;for(var i=0;i<2;i++){let delta=v[i]-u[i];if(abs(delta)<1e-10){if(abs(u[i])>=.5){return false;}}else{let t0=(-.5-u[i])/delta;let t1=(.5-u[i])/delta;lo=max(lo,min(t0,t1));hi=min(hi,max(t0,t1));}}return lo<hi&&hi<1.;}
  fn mark(p:vec2i,a:vec2f,b:vec2f,color:u32){if(all(p>=vec2i(0))&&all(p<vec2i(c.frame.xy))&&diamond(a,b,p)){let index=u32(p.y)*u32(c.frame.x)+u32(p.x);if(atomicLoad(&pixels[index])<color){atomicMax(&pixels[index],color);}}}
@@ -35533,7 +35630,7 @@ struct VSOut{@builtin(position) pos:vec4f,@location(0) uv:vec2f}
         if(target!==mesh){
           target.frameWorld=mesh.frameWorld;target.frameInverse=mesh.frameInverse;target.posed=mesh.posed;
           target.faceBase=mesh.faceBase;target.boundsMin=mesh.boundsMin;target.boundsMax=mesh.boundsMax;
-          if(target._poseWorld!==mesh.frameWorld){writePoseUniform(target,mesh.frameWorld);target._poseWorld=mesh.frameWorld;}
+          if(target._poseWorld!==mesh.frameWorld||target._originRev!==floatingOriginRebases){writePoseUniform(target,mesh.frameWorld);target._poseWorld=mesh.frameWorld;target._originRev=floatingOriginRebases;}
         }
         visible++;const flags=(target.paged?1:0)|(markCage?2:0)|(target.splineHighlightActive?4:0),color=packedWireColor(mesh);
         for(const part of target.parts||[target])if(!target.paged||meshVisible(part))dispatch(wireRasterRow(r,target,part,flags,color));
@@ -35586,9 +35683,9 @@ fn planeVisible(id:u32,ndc:vec2f,depth:f32,base:u32,instance:u32)->bool{let corn
 // Both endpoints must belong to the visible geometric plane. The bound is
 // Float32 dot-product/transform roundoff, independent of fragment depth precision.
 fn contactVisible(input:Line,plane:vec4f)->bool{
-  let matrix=frameAt(input.instance).matrix;let camera=frameCameraRelative(c.rotation);
-  let a=(camera*vec4f(((matrix*vec4f(linePoint(input.edge.x,input.instance),1)).xyz-c.centerScale.xyz)*c.centerScale.w,1)).xyz;
-  let b=(camera*vec4f(((matrix*vec4f(linePoint(input.edge.y,input.instance),1)).xyz-c.centerScale.xyz)*c.centerScale.w,1)).xyz;
+  let frame=frameAt(input.instance);let shift=select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);let camera=frameCameraRelative(c.rotation);
+  let a=(camera*vec4f(((frame.matrix*vec4f(linePoint(input.edge.x,input.instance),1)).xyz-shift)*c.centerScale.w,1)).xyz;
+  let b=(camera*vec4f(((frame.matrix*vec4f(linePoint(input.edge.y,input.instance),1)).xyz-shift)*c.centerScale.w,1)).xyz;
   let da=dot(plane.xyz,a)+plane.w;let db=dot(plane.xyz,b)+plane.w;
   let ea=(dot(abs(plane.xyz),abs(a))+abs(plane.w))*(8./8388608.);
   let eb=(dot(abs(plane.xyz),abs(b))+abs(plane.w))*(8./8388608.);
@@ -35599,7 +35696,7 @@ fn contactVisible(input:Line,plane:vec4f)->bool{
 fn foreignVisible(input:Line,p:vec2i,depth:f32)->bool{
   let plane=textureLoad(visiblePlanes,p,0);
   if(all(plane.xyz==vec3f(0))){return input.position.z<depth;}
-  let view=(frameCameraRelative(c.rotation)*vec4f((input.world-c.centerScale.xyz)*c.centerScale.w,1)).xyz;
+  let view=(frameCameraRelative(c.rotation)*vec4f(input.world*c.centerScale.w,1)).xyz;
   let side=dot(plane.xyz,view)+plane.w;
   let error=(dot(abs(plane.xyz),abs(view))+abs(plane.w))*(8./8388608.);
   // Projection adds viewport.zw after the view transform, so the perspective
@@ -35619,12 +35716,12 @@ override nativeInstances:bool=false;${NATIVE_LINE_GLOBALS}
 fn frameAt(instance:u32)->ObjectFrame{if(nativeInstances){return replicaFrames[instance];}return f;}
 fn coordinate(i:u32)->f32{return bitcast<f32>(scalar(pages,i));}
 fn point(v:u32)->vec3f{let i=v*3u;if(draw[0].y!=0u){return vec3f(coordinate(i),coordinate(i+1u),coordinate(i+2u));}return vec3f(positions[i],positions[i+1u],positions[i+2u]);}
-fn projectFrame(v:u32,frame:ObjectFrame)->vec4f{let p=frame.matrix*vec4f(point(v),1);let q=frameCameraRelative(c.rotation)*vec4f((p.xyz-c.centerScale.xyz)*c.centerScale.w,1);let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
+fn projectFrame(v:u32,frame:ObjectFrame)->vec4f{let p=(frame.matrix*vec4f(point(v),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);let q=frameCameraRelative(c.rotation)*vec4f(p*c.centerScale.w,1);let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
 fn project(v:u32,instance:u32)->vec4f{return projectFrame(v,frameAt(instance));}
 ${NATIVE_LINE_VARYINGS}
 ${NATIVE_STROKE_ORDER}
 ${splineWireHighlightWGSL("splineEdges")}
-fn lineVertex(v:u32,instance:u32)->Line{let edge=v/2u;let pair=lines[edge];let ab=select(pair,pair.yx,reverseStroke(point(pair.x),point(pair.y)));let marked=splineEdges[0]!=0u&&((splineEdges[1u+draw[0].w+(edge>>5u)]>>(edge&31u))&1u)!=0u;var out:Line;out.edge=ab;out.base=select(draw[1].x,frameAt(instance).flags.z,nativeInstances);out.instance=instance;out.world=(frameAt(instance).matrix*vec4f(point(select(ab.x,ab.y,(v&1u)!=0u)),1)).xyz;out.color=vec3f(.18095,.3542,.4158);if(marked&&select(draw[1].w,frameAt(instance).flags.w,nativeInstances)!=0u){var state=splineLineHighlight(edge,draw[0].w,draw[0].x);if(state==4u){state=splineHighlight(point(ab.x),point(ab.y));}out.color=splineHighlightColor(state);}if(!marked){out.position=vec4f(2,2,2,1);return out;}out.position=project(select(ab.x,ab.y,(v&1u)!=0u),instance);return out;}
+fn lineVertex(v:u32,instance:u32)->Line{let edge=v/2u;let pair=lines[edge];let ab=select(pair,pair.yx,reverseStroke(point(pair.x),point(pair.y)));let marked=splineEdges[0]!=0u&&((splineEdges[1u+draw[0].w+(edge>>5u)]>>(edge&31u))&1u)!=0u;let frame=frameAt(instance);var out:Line;out.edge=ab;out.base=select(draw[1].x,frame.flags.z,nativeInstances);out.instance=instance;out.world=(frame.matrix*vec4f(point(select(ab.x,ab.y,(v&1u)!=0u)),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);out.color=vec3f(.18095,.3542,.4158);if(marked&&select(draw[1].w,frame.flags.w,nativeInstances)!=0u){var state=splineLineHighlight(edge,draw[0].w,draw[0].x);if(state==4u){state=splineHighlight(point(ab.x),point(ab.y));}out.color=splineHighlightColor(state);}if(!marked){out.position=vec4f(2,2,2,1);return out;}out.position=project(select(ab.x,ab.y,(v&1u)!=0u),instance);return out;}
 @vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) instance:u32)->Line{return lineVertex(v,instance);}
 fn linePoint(v:u32,instance:u32)->vec3f{return point(v);}
 fn lineLogical(corner:u32,instance:u32)->u32{return normals[aliases[corner]].x;}
@@ -35649,7 +35746,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
     }
     function nativeFilteredLinePipeline(r,state,filter){
       const surface=r.surfaceFilters?.get(filter);if(!surface)return null;let row=state.filters.get(filter);if(row)return row.pipeline?{pipeline:row.pipeline,group:surface.group}:null;
-      row={pipeline:null};state.filters.set(filter,row);const d=r.device,module=d.createShaderModule({label:'native filtered surface lines',code:state.source+'\n'+filter.shader+'\n@fragment fn filteredLineFS(input:Line)->@location(0) vec4f{if(!pluginSurfaceKeep(input.world)){discard;}return lineColor(input);}'}),layout=d.createPipelineLayout({bindGroupLayouts:[state.globalLayout,state.meshLayout,state.instanceLayout,surface.layout]});
+      row={pipeline:null};state.filters.set(filter,row);const d=r.device,module=d.createShaderModule({label:'native filtered surface lines',code:state.source+'\n'+filter.shader+'\n@fragment fn filteredLineFS(input:Line)->@location(0) vec4f{if(!pluginSurfaceKeep(input.world+c.centerScale.xyz)){discard;}return lineColor(input);}'}),layout=d.createPipelineLayout({bindGroupLayouts:[state.globalLayout,state.meshLayout,state.instanceLayout,surface.layout]});
       d.createRenderPipelineAsync({label:'native filtered surface lines',layout,vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'filteredLineFS',targets:r.lineTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'always'}}).then(p=>{if(renderer===r&&!r.dead&&state.filters.get(filter)===row){row.pipeline=p;draw();}}).catch(editError);return null;
     }
     function nativeSurfaceLineRow(r,state,mesh,part){const edges=mesh.paged?part.edgeCount:mesh.edgeCounts[0];let row=part.nativeSurfaceLines;if(!mesh.objectFrame)poseUniform(r,mesh);
@@ -35799,7 +35896,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       @fragment fn cloudFS(input:Output,@builtin(front_facing) front:bool)->@location(0) vec4f{return cloudShade(input,front);}
       @fragment fn cloudWireFS(input:Output,@builtin(front_facing) front:bool)->WireSurfaceOutput{return WireSurfaceOutput(cloudShade(input,front),0u,vec4f(0));}
       `}),layout=d.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage'}},{binding:1,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'uniform'}}]}),pipelineLayout=d.createPipelineLayout({bindGroupLayouts:[r.pipeline.getBindGroupLayout(0),r.pipeline.getBindGroupLayout(1),layout]});r.cloudPipelines=[];r.cloudWirePipelines=[];await Promise.all([false,true].flatMap(orthographic=>[false,true].map(async wire=>{(wire?r.cloudWirePipelines:r.cloudPipelines)[+orthographic]=await d.createRenderPipelineAsync({layout:pipelineLayout,vertex:{module,entryPoint:'cloudVS',constants:{orthographic,posed:true}},fragment:{module,entryPoint:wire?'cloudWireFS':'cloudFS',targets:wire?r.wireTargets:r.surfaceTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});})));r.cloudLayout=layout;draw(true);})();return r.cloudReady;}
-    function drawCloudInstances(r,pass){const clouds=cloudRows();if(!clouds.length)return 0;if(!r.cloudLayout){cloudPipeline(r).catch(editError);return 0;}r.cloudInstances??=new Map();const alive=new Set();let count=0;for(const n of clouds){if(!helperShown(n.nativeHash)||!lightShown(n.nativeHash)||!frameSoloContains(n))continue;for(const row of n.instanceCloud){const source=scene.meshes.find(m=>m.hashId===row.source&&!m.replicaMatrix),points=n.pluginRecords?.[row.field]?.value;if(!source||!points?.length)continue;const key=n.nativeHash+row.field;alive.add(key);let state=r.cloudInstances.get(key);if(!state||state.points!==points){if(state){releaseGPU(state.buffer);releaseGPU(state.uniform);}const buffer=makeGPUBuffer(r.device,{label:'native compact instance centers/radii',size:points.length*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST}),uniform=makeGPUBuffer(r.device,{size:160,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});r.device.queue.writeBuffer(buffer,0,new Float32Array(points));state={points,buffer,uniform,group:r.device.createBindGroup({layout:r.cloudLayout,entries:[{binding:0,resource:{buffer}},{binding:1,resource:{buffer:uniform}}]})};r.cloudInstances.set(key,state);}let material;for(let p=n;p&&!material;p=node(p.parent))material=p.tags.findLast(t=>t.kind==='material');const sourceNode=frameNodeByHash(row.source);material??=sourceNode?.tags.findLast(t=>t.kind==='material');const m=materials[material?.material||0],uniformKey=[poseEpoch,m.h,m.s,m.l,m.opac,m.rough,m.metal,m.emm].join(':');if(state.uniformKey!==uniformKey){const world=objectWorld(n.nativeHash),inverse=FM.inv(world),v=new Float32Array(40),words=new Uint32Array(v.buffer),sign=Math.sign(FM.determinant(world));v.set(world);for(let j=0;j<3;j++)for(let k=0;k<3;k++)v[16+j*4+k]=inverse[k*4+j]*sign;words[28]=words[29]=1;v.set([...hsl2rgb(m.h,m.s/100,m.l/100),1-m.opac/100],32);v.set([m.rough/100,m.metal/100,m.emm/100,0],36);r.device.queue.writeBuffer(state.uniform,0,v);state.uniformKey=uniformKey;}pass.setPipeline((polygonWire()?r.cloudWirePipelines:r.cloudPipelines)[frameViewKind(viewIndex)?1:0]);pass.setBindGroup(0,r.bindGroup);pass.setBindGroup(1,source.shadingBindGroup);pass.setBindGroup(2,state.group);pass.draw(source.count,points.length/4);count+=points.length/4;}}for(const [key,state]of r.cloudInstances)if(!alive.has(key)){releaseGPU(state.buffer);releaseGPU(state.uniform);r.cloudInstances.delete(key);}return count;}
+    function drawCloudInstances(r,pass){const clouds=cloudRows();if(!clouds.length)return 0;if(!r.cloudLayout){cloudPipeline(r).catch(editError);return 0;}r.cloudInstances??=new Map();const alive=new Set();let count=0;for(const n of clouds){if(!helperShown(n.nativeHash)||!lightShown(n.nativeHash)||!frameSoloContains(n))continue;for(const row of n.instanceCloud){const source=scene.meshes.find(m=>m.hashId===row.source&&!m.replicaMatrix),points=n.pluginRecords?.[row.field]?.value;if(!source||!points?.length)continue;const key=n.nativeHash+row.field;alive.add(key);let state=r.cloudInstances.get(key);if(!state||state.points!==points){if(state){releaseGPU(state.buffer);releaseGPU(state.uniform);}const buffer=makeGPUBuffer(r.device,{label:'native compact instance centers/radii',size:points.length*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST}),uniform=makeGPUBuffer(r.device,{size:160,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});r.device.queue.writeBuffer(buffer,0,new Float32Array(points));state={points,buffer,uniform,group:r.device.createBindGroup({layout:r.cloudLayout,entries:[{binding:0,resource:{buffer}},{binding:1,resource:{buffer:uniform}}]})};r.cloudInstances.set(key,state);}let material;for(let p=n;p&&!material;p=node(p.parent))material=p.tags.findLast(t=>t.kind==='material');const sourceNode=frameNodeByHash(row.source);material??=sourceNode?.tags.findLast(t=>t.kind==='material');const m=materials[material?.material||0],uniformKey=[poseEpoch,floatingOriginRebases,m.h,m.s,m.l,m.opac,m.rough,m.metal,m.emm].join(':');if(state.uniformKey!==uniformKey){const world=objectWorld(n.nativeHash),inverse=FM.inv(world),origin=scene?.center||[0,0,0],v=new Float32Array(40),words=new Uint32Array(v.buffer),sign=Math.sign(FM.determinant(world));v.set(world);v[12]=world[12]-origin[0];v[13]=world[13]-origin[1];v[14]=world[14]-origin[2];for(let j=0;j<3;j++)for(let k=0;k<3;k++)v[16+j*4+k]=inverse[k*4+j]*sign;words[28]=3;words[29]=1;v.set([...hsl2rgb(m.h,m.s/100,m.l/100),1-m.opac/100],32);v.set([m.rough/100,m.metal/100,m.emm/100,0],36);r.device.queue.writeBuffer(state.uniform,0,v);state.uniformKey=uniformKey;}pass.setPipeline((polygonWire()?r.cloudWirePipelines:r.cloudPipelines)[frameViewKind(viewIndex)?1:0]);pass.setBindGroup(0,r.bindGroup);pass.setBindGroup(1,source.shadingBindGroup);pass.setBindGroup(2,state.group);pass.draw(source.count,points.length/4);count+=points.length/4;}}for(const [key,state]of r.cloudInstances)if(!alive.has(key)){releaseGPU(state.buffer);releaseGPU(state.uniform);r.cloudInstances.delete(key);}return count;}
     async function detachInstances(n,atoms){
       if(!n||!atoms.length||atoms.some(a=>!a.position?.every(Number.isFinite)||!(a.radius>0)))throw Error('Invalid native instances');const before=snapshot(),created=[];try{const groups=new Map();for(const a of atoms){const key=a.species+':'+a.color.join(',');let members=groups.get(key);if(!members)groups.set(key,members=[]);members.push(a);}n.type='group';n.params={};delete n.pluginRecords;delete n.instanceCloud;n.tags=n.tags.filter(t=>t.kind!=='material');let group=0;for(const members of groups.values()){const owner=groups.size===1?n:create('group',n.id,members[0].name);owner.nativeHash??=FrameHash.newId();const template=create('mesh',owner.id,members[0].name||'Sphere');template.nativeHash=FrameHash.newId();template.browserHidden=true;template.visible=false;const t=(1+Math.sqrt(5))/2,unit=Math.hypot(1,t),raw={vertices:new Float32Array([-1,t,0,1,t,0,-1,-t,0,1,-t,0,0,-1,t,0,1,t,0,-1,-t,0,1,-t,t,0,-1,t,0,1,-t,0,-1,-t,0,1].map(v=>v/unit)),indices:new Uint32Array([0,11,5,0,5,1,0,1,7,0,7,10,0,10,11,1,5,9,5,11,4,11,10,2,10,7,6,7,1,8,3,9,4,3,4,2,3,2,6,3,6,8,3,8,9,4,9,5,2,4,11,6,2,10,8,6,7,9,8,1]),vertexCount:12,triangleCount:20,nativeExact:true},mesh=await uploadAndCompute(renderer,raw);mesh.hashId=template.nativeHash;created.push(mesh);scene.meshes.push(mesh);template.engineIndex=scene.meshes.length-1;frameBindColorMaterial(owner,template.name,members[0].color);
         if(atoms.length<=128){for(const a of members){const instance=create('instance',owner.id,a.name||'Sphere');instance.nativeHash=FrameHash.newId();instance.params.object=template.nativeHash;const m=FM.I();m[0]=m[5]=m[10]=a.radius;m.set(a.position,12);instance.creationFrame=Array.from(FM.pack(m));}}
@@ -35829,8 +35926,8 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
 @vertex fn materialReplicaVS(@builtin(vertex_index) v:u32,@builtin(instance_index) instance:u32)->MaterialOutput{let frame=materialReplicaFrames[instance];return materialVertexFrame(v,frame,frame.flags.z,instance);}
 @vertex fn plantPreviewVS(@location(0) raw:vec3f,@location(1) normal:vec3f,@location(2) uv:vec2f,@location(3) face:u32,@builtin(instance_index) instance:u32)->MaterialOutput{
   let frame=materialReplicaFrames[instance];
-  let world=(frame.matrix*vec4f(raw,1)).xyz;
-  let view=(frameCameraRelative(params.rotation)*vec4f((world-params.centerScale.xyz)*params.centerScale.w,1)).xyz;
+  let offset=objectCenterOffset(raw,frame,params.centerScale.xyz);
+  let view=(frameCameraRelative(params.rotation)*vec4f(offset*params.centerScale.w,1)).xyz;
   let n=(params.rotation*vec4f(mat3x3f(frame.nx.xyz,frame.ny.xyz,frame.nz.xyz)*normal,0)).xyz;
   return MaterialOutput(frameProject(view),n,vec3f(view.xy+params.viewport.zw,view.z),0u,vec3f(0),raw,normal,faceMaterial(face),uv,0u,0u,instance);
 }
@@ -35876,8 +35973,9 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         source.replicaBatches??=new Map();const batchKey=viewIndex+':'+key+':'+slot;let keys=live.get(source);if(!keys)live.set(source,keys=new Set());keys.add(batchKey);let batch=source.replicaBatches.get(batchKey);
         if(batch&&(batch.capacity<list.length||batch.pipelineState!==state)){retire(source,batchKey,batch);batch=null;}
         if(!batch){const capacity=2**Math.ceil(Math.log2(list.length)),buffer=meshAllocator(r,source)('instanced affine frames',capacity*128,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);batch={capacity,buffer,viewIndex,slot,pipelineState:state,group:r.device.createBindGroup({layout:state.instances,entries:[{binding:0,resource:{buffer}}]})};source.replicaBatches.set(batchKey,batch);}
-        if(batch.list?.length!==list.length||list.some((mesh,i)=>batch.list[i]!==mesh||batch.worlds[i]!==mesh.frameWorld||batch.faceBases[i]!==mesh.faceBase||batch.highlights[i]!==!!mesh.splineHighlightActive)){
-          const values=new Float32Array(list.length*32),words=new Uint32Array(values.buffer);for(let i=0;i<list.length;i++){const mesh=list[i],inverse=mesh.frameInverse,sign=Math.sign(FM.determinant(mesh.frameWorld)),at=i*32;values.set(mesh.frameWorld,at);for(let j=0;j<3;j++)for(let k=0;k<3;k++)values[at+16+j*4+k]=inverse[k*4+j]*sign;words[at+28]=1;words[at+29]=mesh.splineGenerated?1:0;words[at+30]=mesh.faceBase+1;words[at+31]=mesh.splineHighlightActive?1:0;}r.device.queue.writeBuffer(batch.buffer,0,values);batch.list=list.slice();batch.worlds=list.map(mesh=>mesh.frameWorld);batch.faceBases=list.map(mesh=>mesh.faceBase);batch.highlights=list.map(mesh=>!!mesh.splineHighlightActive);
+        if(batch.list?.length!==list.length||batch.originRev!==floatingOriginRebases||list.some((mesh,i)=>batch.list[i]!==mesh||batch.worlds[i]!==mesh.frameWorld||batch.faceBases[i]!==mesh.faceBase||batch.highlights[i]!==!!mesh.splineHighlightActive)){
+          const origin=scene?.center||[0,0,0],ox=origin[0],oy=origin[1],oz=origin[2];
+          const values=new Float32Array(list.length*32),words=new Uint32Array(values.buffer);for(let i=0;i<list.length;i++){const mesh=list[i],m=mesh.frameWorld,inverse=mesh.frameInverse,sign=Math.sign(FM.determinant(m)),at=i*32;values.set(m,at);values[at+12]=m[12]-ox;values[at+13]=m[13]-oy;values[at+14]=m[14]-oz;for(let j=0;j<3;j++)for(let k=0;k<3;k++)values[at+16+j*4+k]=inverse[k*4+j]*sign;words[at+28]=3;words[at+29]=mesh.splineGenerated?1:0;words[at+30]=mesh.faceBase+1;words[at+31]=mesh.splineHighlightActive?1:0;}r.device.queue.writeBuffer(batch.buffer,0,values);batch.list=list.slice();batch.worlds=list.map(mesh=>mesh.frameWorld);batch.faceBases=list.map(mesh=>mesh.faceBase);batch.highlights=list.map(mesh=>!!mesh.splineHighlightActive);batch.originRev=floatingOriginRebases;
         }
         firsts.set(first,()=>{
           if(cst){
@@ -35911,8 +36009,8 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
     }
     function orderedReplicaPlan(r){
       const meshes=scene.meshes,prior=r.orderedReplicas,topology=scene.topologyRevision,minimum=256,sharedKey='';
-      if(prior?.meshes===meshes&&prior.epoch===poseEpoch&&prior.topology===topology&&prior.minimum===minimum&&prior.sharedKey===sharedKey)return prior;
-      const plan={scene,meshes,epoch:poseEpoch,topology,minimum,sharedKey,runs:[],instances:0,ordinary:0};
+      if(prior?.meshes===meshes&&prior.epoch===poseEpoch&&prior.originRev===floatingOriginRebases&&prior.topology===topology&&prior.minimum===minimum&&prior.sharedKey===sharedKey)return prior;
+      const plan={scene,meshes,epoch:poseEpoch,originRev:floatingOriginRebases,topology,minimum,sharedKey,runs:[],instances:0,ordinary:0};
       for(let i=0;i<meshes.length;){
         const first=meshes[i],source=first.replicaSource;
         let end=i+1;
@@ -36329,7 +36427,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         if(cst.drawMesh){
           target.frameWorld=mesh.frameWorld;target.frameInverse=mesh.frameInverse;target.posed=mesh.posed;
           target.faceBase=mesh.faceBase;target.boundsMin=mesh.boundsMin;target.boundsMax=mesh.boundsMax;
-          if(target._poseWorld!==mesh.frameWorld){writePoseUniform(target,mesh.frameWorld);target._poseWorld=mesh.frameWorld;}
+          if(target._poseWorld!==mesh.frameWorld||target._originRev!==floatingOriginRebases){writePoseUniform(target,mesh.frameWorld);target._poseWorld=mesh.frameWorld;target._originRev=floatingOriginRebases;}
         }
         const parts=target.parts||[target];
         if(parts.some(part=>!part.shadingBindGroup||target.replicaMatrix&&r.meshRenderGroupStates?.get(part)?.owner!==target))meshRenderGroups(r,target);
@@ -36392,16 +36490,16 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       ${NAVIGATION_DRAW_WGSL}
       fn navPlane(corner:u32,draw:NavDraw)->vec4f{
         let a=navPosition(navVertex(corner,draw),draw);let b=navPosition(navVertex(corner+1u,draw),draw);let c=navPosition(navVertex(corner+2u,draw),draw);
-        var n=cross(b-a,c-a);var anchor=a;if((draw.info.w&1u)!=0u){n=mat3x3f(draw.frame.nx.xyz,draw.frame.ny.xyz,draw.frame.nz.xyz)*n;anchor=(draw.frame.matrix*vec4f(a,1)).xyz;}
+        var n=cross(b-a,c-a);var offset=a-params.centerScale.xyz;if((draw.info.w&1u)!=0u){n=mat3x3f(draw.frame.nx.xyz,draw.frame.ny.xyz,draw.frame.nz.xyz)*n;offset=objectCenterOffset(a,draw.frame,params.centerScale.xyz);}
         n=(params.rotation*vec4f(n,0)).xyz;n/=max(max(abs(n.x),max(abs(n.y),abs(n.z))),1e-30);
-        let view=(frameCameraRelative(params.rotation)*vec4f((anchor-params.centerScale.xyz)*params.centerScale.w,1.)).xyz;return vec4f(n,-dot(n,view));
+        let view=(frameCameraRelative(params.rotation)*vec4f(offset*params.centerScale.w,1.)).xyz;return vec4f(n,-dot(n,view));
       }
       @vertex fn navVS(@builtin(vertex_index) v:u32)->MaterialOutput{
         let face=v/3u;let instance=navFaces[face];let draw=navDraws[instance];let f=face-draw.info.x;
         let corner=v-draw.info.x*3u;let record=draw.geom.y+2u*navHeap[draw.geom.z+corner];let raw=navPosition(navHeap[record],draw);
-        let normal=decodeOct(unpack2x16snorm(navHeap[record+1u]));var world=raw;var n=normal;
-        if((draw.info.w&1u)!=0u){world=(draw.frame.matrix*vec4f(raw,1)).xyz;n=mat3x3f(draw.frame.nx.xyz,draw.frame.ny.xyz,draw.frame.nz.xyz)*normal;}
-        let p=frameCameraRelative(params.rotation)*vec4f((world-params.centerScale.xyz)*params.centerScale.w,1);
+        let normal=decodeOct(unpack2x16snorm(navHeap[record+1u]));var offset=raw-params.centerScale.xyz;var n=normal;
+        if((draw.info.w&1u)!=0u){offset=objectCenterOffset(raw,draw.frame,params.centerScale.xyz);n=mat3x3f(draw.frame.nx.xyz,draw.frame.ny.xyz,draw.frame.nz.xyz)*normal;}
+        let p=frameCameraRelative(params.rotation)*vec4f(offset*params.centerScale.w,1);
         let local=(draw.mapping.matrix*vec4f(raw,1)).xyz;let localNormal=mat3x3f(draw.mapping.nx.xyz,draw.mapping.ny.xyz,draw.mapping.nz.xyz)*normal;
         let role=v%3u;let bary=vec3f(select(0.,1.,role==0u),select(0.,1.,role==1u),select(0.,1.,role==2u));
         var mask=0u;if(materialWire&&(draw.info.w&2u)!=0u){mask=8u|navHeap[draw.geom.w+1u+f];}
@@ -36446,7 +36544,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       }
       if(list.length<256)return null;
       const old=r.navigationAtlas,stamp=m=>[m,m.positions,m.normals,m.renderIndices,m.splineWireEdges,m.wireDisplayVersion,m.lines,m.version,m.frameWords,m.mappingWords,m.materialBindings,m.materialBindings.base,m.materialBindings.grouped,m.materialBindings.uv,m.faceBase,m.triangleCount,m.edgeCounts[0]];
-      if(old&&old.system===r.navigationPipelines&&old.scene===scene&&old.rows.length===list.length&&list.every((m,i)=>stamp(m).every((value,k)=>old.rows[i][k]===value)))return plan.atlas=old;
+      if(old&&old.system===r.navigationPipelines&&old.scene===scene&&old.originRev===floatingOriginRebases&&old.rows.length===list.length&&list.every((m,i)=>stamp(m).every((value,k)=>old.rows[i][k]===value)))return plan.atlas=old;
       retireNavigationAtlas(r);
       const stride=76,resources=new Map(),packed=new Map(),limit=Math.min(96*1024*1024,r.device.limits.maxStorageBufferBindingSize);
       let bytes=0,faces=0;
@@ -36472,7 +36570,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         }
         r.device.queue.writeBuffer(draws,0,table);r.device.queue.writeBuffer(owners,0,mapping);r.device.queue.submit([encoder.finish()]);
         const system=r.navigationPipelines,group=r.device.createBindGroup({layout:system.packed,entries:[heap,draws,owners].map((buffer,binding)=>({binding,resource:{buffer}}))});
-        const rows=list.map(stamp),stamps=new Map(rows.map(row=>[row[0],row]));const atlas=r.navigationAtlas={scene,system,packed,rows,stamps,buffers,group,heap,draws,owners,faces};return plan.atlas=atlas;
+        const rows=list.map(stamp),stamps=new Map(rows.map(row=>[row[0],row]));const atlas=r.navigationAtlas={scene,originRev:floatingOriginRebases,system,packed,rows,stamps,buffers,group,heap,draws,owners,faces};return plan.atlas=atlas;
       }catch(error){for(const b of buffers)releaseGPU(b);throw error;}
     }
     const NAVIGATION_LINES_WGSL=`
@@ -36489,13 +36587,13 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       fn lineCorner(id:u32,base:u32,i:u32)->u32{return (id-base)*3u;}
       fn lineGuard()->bool{return false;}
       fn project(v:u32,i:u32)->vec4f{
-        let p=frameAt(i).matrix*vec4f(linePoint(v,i),1);let q=frameCameraRelative(c.rotation)*vec4f((p.xyz-c.centerScale.xyz)*c.centerScale.w,1);
+        let frame=frameAt(i);let p=(frame.matrix*vec4f(linePoint(v,i),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);let q=frameCameraRelative(c.rotation)*vec4f(p*c.centerScale.w,1);
         let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}
         return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);
       }
       @vertex fn visibleVS(@builtin(vertex_index) v:u32)->Line{
         let row=visibleLines[v>>1u];let d=navDraws[row.x];let first=d.line.x+2u*row.y;let pair=vec2u(navHeap[first],navHeap[first+1u]);let ab=select(pair,pair.yx,reverseStroke(navPosition(pair.x,d),navPosition(pair.y,d)));
-        let vertex=select(ab.x,ab.y,(v&1u)!=0u);let world=(d.frame.matrix*vec4f(navPosition(vertex,d),1)).xyz;
+        let vertex=select(ab.x,ab.y,(v&1u)!=0u);let world=(d.frame.matrix*vec4f(navPosition(vertex,d),1)).xyz-select(c.centerScale.xyz,vec3f(0),(d.frame.flags.x&2u)!=0u);
         return Line(project(vertex,row.x),ab,vec3f(.18095,.3542,.4158),world,d.info.y,row.x);
       }
       ${NATIVE_LINE_VISIBILITY}
@@ -37003,10 +37101,11 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           fn surfaceVertex(renderId:u32)->Output{return surfaceVertexFrame(renderId,objectFrame);}
           fn surfaceVertexFrame(renderId: u32,frame:ObjectFrame) -> Output {
             let record=packedNormals[renderId];
-            var position=loadPositionRaw(record.x);if(posed){position=(frame.matrix*vec4f(position,1)).xyz;}
+            let raw=loadPositionRaw(record.x);
+            var offset=raw-params.centerScale.xyz;if(posed){offset=objectCenterOffset(raw,frame,params.centerScale.xyz);}
             let octNormal=unpack2x16snorm(record.y);
             // Y is up; use the source coordinate axes directly.
-            let local = (position - params.centerScale.xyz) * params.centerScale.w;
+            let local = offset * params.centerScale.w;
             let p = frameCameraRelative(params.rotation) * vec4f(local, 1.0);
             let viewXY = p.xy + params.viewport.zw;
             let z = p.z;
@@ -37042,7 +37141,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           ${PAGED_SCALAR_WGSL}
           fn coordinate(i:u32)->f32{return bitcast<f32>(scalar(positionPages,i));}
           fn loadPositionRaw(v:u32)->vec3f{let p=v*3u;if(meshMode.x!=0u){return vec3f(coordinate(p),coordinate(p+1u),coordinate(p+2u));}return vec3f(edgePositions[p],edgePositions[p+1u],edgePositions[p+2u]);}
-          fn loadPosition(v:u32)->vec3f{let p=loadPositionRaw(v);if(posed){return(objectFrame.matrix*vec4f(p,1)).xyz;}return p;}
+          fn loadPosition(v:u32)->vec3f{let p=loadPositionRaw(v);if(posed){return objectCenterOffset(p,objectFrame,params.centerScale.xyz);}return p-params.centerScale.xyz;}
           @vertex fn vs(@builtin(vertex_index) renderId:u32)->Output {return surfaceVertex(renderId);}
           // Construct only at covered fragments, using canonical geometry rather than
           // derivatives or interpolated shading normals. No work on subpixel triangles.
@@ -37051,11 +37150,11 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
             let a=loadPositionRaw(packedNormals[renderAliases[first]].x);
             let b=loadPositionRaw(packedNormals[renderAliases[first+1u]].x);
             let c=loadPositionRaw(packedNormals[renderAliases[first+2u]].x);
-            var n=cross(b-a,c-a);var anchor=a;
-            if(posed){n=mat3x3f(frame.nx.xyz,frame.ny.xyz,frame.nz.xyz)*n;anchor=(frame.matrix*vec4f(a,1)).xyz;}
+            var n=cross(b-a,c-a);var offset=a-params.centerScale.xyz;
+            if(posed){n=mat3x3f(frame.nx.xyz,frame.ny.xyz,frame.nz.xyz)*n;offset=objectCenterOffset(a,frame,params.centerScale.xyz);}
             n=(params.rotation*vec4f(n,0)).xyz;
             n/=max(max(abs(n.x),max(abs(n.y),abs(n.z))),1e-30);
-            let view=(frameCameraRelative(params.rotation)*vec4f((anchor-params.centerScale.xyz)*params.centerScale.w,1)).xyz;
+            let view=(frameCameraRelative(params.rotation)*vec4f(offset*params.centerScale.w,1)).xyz;
             return vec4f(n,-dot(n,view));
           }
           @vertex fn wireSurfaceVS(@builtin(vertex_index) corner:u32)->Output {
@@ -37136,8 +37235,8 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
             if(plainSurfaceWire){return WireSurfaceOutput(color,input.triangleID,fragmentSurfacePlane(input.viewPosition));}
             return WireSurfaceOutput(color,input.triangleID,surfacePlane((input.triangleID-faceBase.x)*3u,objectFrame));
           }
-          fn projectWorld(point:vec3f)->vec4f {
-            let p=frameCameraRelative(params.rotation)*vec4f((point-params.centerScale.xyz)*params.centerScale.w,1);
+          fn projectWorld(offset:vec3f)->vec4f {
+            let p=frameCameraRelative(params.rotation)*vec4f(offset*params.centerScale.w,1);
             return frameProject(p.xyz);
           }
           struct IDOutput{@builtin(position) position:vec4f,@location(0) @interpolate(flat) id:u32}
@@ -37242,7 +37341,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         ${PAGED_SCALAR_WGSL}
         fn coordinate(i:u32)->f32{if(feature.storage.x!=0u){return bitcast<f32>(scalar(positionPages,i));}return positions[i];}
         fn logicalIndex(i:u32)->u32{if(feature.storage.x!=0u){return scalar(indexPages,i);}return indices[i];}
-        fn project(v:u32)->vec4f{let j=v*3u;let world=objectPoint(vec3f(coordinate(j),coordinate(j+1u),coordinate(j+2u)),objectFrame);let p=frameCameraRelative(params.rotation)*vec4f((world-params.centerScale.xyz)*params.centerScale.w,1);let xy=p.xy+params.viewport.zw;let z=p.z;return frameProject(p.xyz);}
+        fn project(v:u32)->vec4f{let j=v*3u;let offset=objectCenterOffset(vec3f(coordinate(j),coordinate(j+1u),coordinate(j+2u)),objectFrame,params.centerScale.xyz);let p=frameCameraRelative(params.rotation)*vec4f(offset*params.centerScale.w,1);let xy=p.xy+params.viewport.zw;let z=p.z;return frameProject(p.xyz);}
 
         fn vertexSample(v:u32,p:vec2i,z:f32)->bool{let dims=vec2i(textureDimensions(surfaceDepth));if(any(p<vec2i(0))||any(p>=dims)){return false;}if(z<=textureLoad(surfaceDepth,p,0)+0.0000002){return true;}if(params.modes.w==0.){return false;}let face=textureLoad(surfaceIds,p,0).x;if(face<=feature.ranges.z||face-feature.ranges.z>feature.ranges.w){return false;}let base=(face-feature.ranges.z-1u)*3u;return logicalIndex(base)==v||logicalIndex(base+1u)==v||logicalIndex(base+2u)==v;}
         struct Marker{@builtin(position) position:vec4f,@location(0) uv:vec2f,@location(1) @interpolate(flat) v:u32}
@@ -37482,7 +37581,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(splineLoadBatch)return;
       syncCurvature();
       const cpuStart=performance.now();flushReplicaPublication();flushTransform();
-      if(!frameNavigation?.ready)syncSplineHighlights();if(!frameNavigation||frameNavigation.camera)syncCameraView();FrameSpline.drawDraft();if(!frameNavigation?.ready||frameNavigation.helpers)drawLightHelpers();drawMotionPaths();updateHandles();if(renderer?.materialState?.oit?.size&&scene&&!(frameNavigation?.transparent??scene.meshes.some(m=>materialTransparent(m,true))))clearMaterialTransparency(renderer);if(!['wireframe','isoparms'].includes(shadingMode))clearWirePixels(renderer,viewIndex);if(renderer?.transformBackgrounds?.size&&!movingMeshes())clearTransformBackgrounds(renderer);
+      if(!frameNavigation?.ready)syncSplineHighlights();if(!frameNavigation||frameNavigation.camera)syncCameraView();if(syncFloatingOriginSector())frameNavigation=null;if(scene?.center)canvas.dataset.floatingOrigin=JSON.stringify({origin:scene.center,radiusMm:FLOATING_ORIGIN_REBASE_RADIUS,rebases:floatingOriginRebases});FrameSpline.drawDraft();if(!frameNavigation?.ready||frameNavigation.helpers)drawLightHelpers();drawMotionPaths();updateHandles();if(renderer?.materialState?.oit?.size&&scene&&!(frameNavigation?.transparent??scene.meshes.some(m=>materialTransparent(m,true))))clearMaterialTransparency(renderer);if(!['wireframe','isoparms'].includes(shadingMode))clearWirePixels(renderer,viewIndex);if(renderer?.transformBackgrounds?.size&&!movingMeshes())clearTransformBackgrounds(renderer);
       if(renderer&&!renderer.assemblyViewsReady&&scene?.meshes.length>=256)warmAssemblyViews(renderer);
       if(renderer&&(frameNavigation?.posed??scene?.meshes.some(m=>m.posed))){let wait=false;if((!single||FrameViewWindows.size||!frameViewKind(viewIndex))&&!renderer.posed){posedPipelines(renderer,false).catch(editError);wait=true;}if((!single||FrameViewWindows.size||frameViewKind(viewIndex))&&!renderer.posedOrtho){posedPipelines(renderer,true).catch(editError);wait=true;}if(wait)return;}
       if(renderer&&scene&&(!single||FrameViewWindows.size||frameViewKind(viewIndex))){ensureOrthoPipelines(renderer);if(frameViewKind(viewIndex)&&!renderer.ortho)return;}
@@ -38491,7 +38590,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         for(const entry of list){p.setBindGroup(1,entry.writeGroup);const n=Math.max(1,Math.ceil(entry.count/128)),x=Math.min(n,gpu.device.limits.maxComputeWorkgroupsPerDimension);p.dispatchWorkgroups(x,Math.ceil(n/x));}p.end();
       }await finishElementState(gpu,s,e);return s;
     }
-    async function visibleSplinePoints(hash,points){if(!points.length)return [];if(!isSurfaceShading(shadingMode))return points.map(()=>1);const gpu=renderer,d=gpu.device;await draw(true);if(!gpu.splineVisibility){const code=`${CAMERA_RELATIVE_WGSL}struct Camera{rotation:mat4x4f,centerScale:vec4f,viewport:vec4f,clip:vec4f,frame:vec4f,modes:vec4f};@group(0) @binding(0) var<uniform> camera:Camera;@group(0) @binding(1) var depth:texture_depth_2d;@group(0) @binding(2) var<storage,read> points:array<vec4f>;@group(0) @binding(3) var<storage,read_write> result:array<u32>;@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let i=id.x+id.y*groups.x*128u;if(i>=arrayLength(&points)){return;}let p=frameCameraRelative(camera.rotation)*vec4f((points[i].xyz-camera.centerScale.xyz)*camera.centerScale.w,1);let z=-p.z;let xy=p.xy+camera.viewport.zw;var ndc=xy*vec2f(camera.clip.w/camera.viewport.x,camera.clip.w)/z;var value=(camera.clip.y*z-camera.clip.x*camera.clip.y)/(camera.clip.y-camera.clip.x)/z;if(camera.clip.z!=0.){ndc=xy*vec2f(camera.viewport.y/camera.viewport.x,camera.viewport.y);value=(z-camera.clip.x)/(camera.clip.y-camera.clip.x);}let pixel=vec2i(floor((ndc*vec2f(.5,-.5)+.5)*camera.frame.xy));let size=vec2i(textureDimensions(depth));if((camera.clip.z==0.&&z<=0.)||any(pixel<vec2i(0))||any(pixel>=size)){result[i]=0u;return;}result[i]=select(0u,1u,value<=textureLoad(depth,pixel,0)+.0000008);}`;gpu.splineVisibility=await d.createComputePipelineAsync({layout:'auto',compute:{module:d.createShaderModule({label:'authored spline selection visibility',code}),entryPoint:'main'}});}const world=objectWorld(hash),values=new Float32Array(points.length*4);points.forEach((p,i)=>values.set([...FM.point(world,p),1],i*4));const input=makeGPUBuffer(d,{size:values.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST}),result=makeGPUBuffer(d,{size:points.length*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),read=makeGPUBuffer(d,{size:points.length*4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{d.queue.writeBuffer(input,0,values);const group=d.createBindGroup({layout:gpu.splineVisibility.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:gpu.uniform}},{binding:1,resource:gpu.depth.createView()},{binding:2,resource:{buffer:input}},{binding:3,resource:{buffer:result}}]}),encoder=d.createCommandEncoder();dispatchOn(gpu,encoder,gpu.splineVisibility,group,points.length);encoder.copyBufferToBuffer(result,0,read,0,points.length*4);d.queue.submit([encoder.finish()]);await read.mapAsync(GPUMapMode.READ);const flags=Array.from(new Uint32Array(read.getMappedRange()));read.unmap();return flags;}finally{releaseGPU(input);releaseGPU(result);releaseGPU(read);}}
+    async function visibleSplinePoints(hash,points){if(!points.length)return [];if(!isSurfaceShading(shadingMode))return points.map(()=>1);const gpu=renderer,d=gpu.device;await draw(true);if(!gpu.splineVisibility){const code=`${CAMERA_RELATIVE_WGSL}struct Camera{rotation:mat4x4f,centerScale:vec4f,viewport:vec4f,clip:vec4f,frame:vec4f,modes:vec4f};@group(0) @binding(0) var<uniform> camera:Camera;@group(0) @binding(1) var depth:texture_depth_2d;@group(0) @binding(2) var<storage,read> points:array<vec4f>;@group(0) @binding(3) var<storage,read_write> result:array<u32>;@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u,@builtin(num_workgroups) groups:vec3u){let i=id.x+id.y*groups.x*128u;if(i>=arrayLength(&points)){return;}let p=frameCameraRelative(camera.rotation)*vec4f(points[i].xyz*camera.centerScale.w,1);let z=-p.z;let xy=p.xy+camera.viewport.zw;var ndc=xy*vec2f(camera.clip.w/camera.viewport.x,camera.clip.w)/z;var value=(camera.clip.y*z-camera.clip.x*camera.clip.y)/(camera.clip.y-camera.clip.x)/z;if(camera.clip.z!=0.){ndc=xy*vec2f(camera.viewport.y/camera.viewport.x,camera.viewport.y);value=(z-camera.clip.x)/(camera.clip.y-camera.clip.x);}let pixel=vec2i(floor((ndc*vec2f(.5,-.5)+.5)*camera.frame.xy));let size=vec2i(textureDimensions(depth));if((camera.clip.z==0.&&z<=0.)||any(pixel<vec2i(0))||any(pixel>=size)){result[i]=0u;return;}result[i]=select(0u,1u,value<=textureLoad(depth,pixel,0)+.0000008);}`;gpu.splineVisibility=await d.createComputePipelineAsync({layout:'auto',compute:{module:d.createShaderModule({label:'authored spline selection visibility',code}),entryPoint:'main'}});}const origin=scene.center,world=objectWorld(hash),values=new Float32Array(points.length*4);points.forEach((p,i)=>{const w=FM.point(world,p);values.set([w[0]-origin[0],w[1]-origin[1],w[2]-origin[2],1],i*4);});const input=makeGPUBuffer(d,{size:values.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST}),result=makeGPUBuffer(d,{size:points.length*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),read=makeGPUBuffer(d,{size:points.length*4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});try{d.queue.writeBuffer(input,0,values);const group=d.createBindGroup({layout:gpu.splineVisibility.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:gpu.uniform}},{binding:1,resource:gpu.depth.createView()},{binding:2,resource:{buffer:input}},{binding:3,resource:{buffer:result}}]}),encoder=d.createCommandEncoder();dispatchOn(gpu,encoder,gpu.splineVisibility,group,points.length);encoder.copyBufferToBuffer(result,0,read,0,points.length*4);d.queue.submit([encoder.finish()]);await read.mapAsync(GPUMapMode.READ);const flags=Array.from(new Uint32Array(read.getMappedRange()));read.unmap();return flags;}finally{releaseGPU(input);releaseGPU(result);releaseGPU(read);}}
     async function pickSplineCell(x,y){
       if(!scene||frameViewportAt(x,y)===null||!scene.meshes.some(m=>m.splineGenerated&&m.splineFaceRanges))return null;
       const space=scene,gpu=renderer,view=frameViewportAt(x,y),saved=view!==viewIndex?[viewIndex,canvas,captureCamera()]:null;
@@ -38713,7 +38812,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           ${PAGED_SCALAR_WGSL}
           fn coordinate(i:u32)->f32{if(search.range.z==0u){return positions[i];}return bitcast<f32>(scalar(pages,i));}
           fn vertex(i:u32)->u32{if(search.range.z==0u){return indices[i];}return scalar(indexPages,i);}
-          fn world(v:u32)->vec3f{return objectPoint(vec3f(coordinate(v*3u),coordinate(v*3u+1u),coordinate(v*3u+2u)),pose);}
+          fn world(v:u32)->vec3f{return objectCenterOffset(vec3f(coordinate(v*3u),coordinate(v*3u+1u),coordinate(v*3u+2u)),pose,camera.centerScale.xyz);}
           fn visible(v:u32,pixel:vec2f,z:f32)->bool{
             if(camera.modes.y==0.){return true;}
             let origin=vec2i(floor(pixel-.5));let size=vec2i(textureDimensions(depth));
@@ -38729,7 +38828,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           fn score(v:u32)->vec2u{
             let miss=vec2u(0xffffffffu);
             if(v>=search.range.x||(search.range.w!=0u&&((selected[v>>5u]>>(v&31u))&1u)!=0u)){return miss;}
-            let p=frameCameraRelative(camera.rotation)*vec4f((world(v)-camera.centerScale.xyz)*camera.centerScale.w,1);
+            let p=frameCameraRelative(camera.rotation)*vec4f(world(v)*camera.centerScale.w,1);
             let xy=p.xy+camera.viewport.zw;let z=-p.z;
             var ndc=xy*vec2f(camera.clip.w/camera.viewport.x,camera.clip.w)/z;
             var projectedDepth=(camera.clip.y*z-camera.clip.x*camera.clip.y)/(camera.clip.y-camera.clip.x)/z;
@@ -38757,7 +38856,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         let p=s.params.get(mesh);if(!p){p=makeGPUBuffer(d,{size:48,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});s.params.set(mesh,p);}const a=new ArrayBuffer(48);new Float32Array(a).set([px,py,gpu.width/rect.width,gpu.height/rect.height]);new Uint32Array(a).set([mesh.vertexCount,first,mesh.paged?1:0,g.scope==='components'&&selectedMeshes.includes(mesh)?1:0,mesh.faceBase||0,mesh.triangleCount],4);d.queue.writeBuffer(p,0,a);
         const group=d.createBindGroup({layout:s.meshLayout,entries:[{binding:0,resource:{buffer:mesh.paged?gpu.dummyBuffer:mesh.positions}},{binding:1,resource:(mesh.paged?mesh.positions:gpu.dummyTexture).view},{binding:2,resource:{buffer:mesh.connected.flags}},{binding:3,resource:{buffer:poseUniform(gpu,mesh)}},{binding:4,resource:{buffer:p}},{binding:5,resource:{buffer:mesh.paged?gpu.dummyBuffer:mesh.indices}},{binding:6,resource:(mesh.paged?mesh.indices:gpu.dummyTexture).view}]});entries.push({mesh,group});
       }
-      d.queue.writeBuffer(s.winner,0,new Uint32Array([0xffffffff,0xffffffff,0xffffffff,0,0,0,0,0]));const global=d.createBindGroup({layout:s.global,entries:[{binding:0,resource:{buffer:gpu.uniform}},{binding:1,resource:gpu.depth.createView()},{binding:2,resource:{buffer:s.winner}},{binding:3,resource:gpu.triangleIds.createView()}]}),encoder=d.createCommandEncoder();for(const pipeline of s.pipelines){const pass=encoder.beginComputePass();pass.setPipeline(pipeline);pass.setBindGroup(0,global);for(const {mesh,group}of entries){pass.setBindGroup(1,group);const n=pipeline===s.pipelines.at(-1)?1:Math.ceil(mesh.vertexCount/128),nx=Math.min(n,d.limits.maxComputeWorkgroupsPerDimension);pass.dispatchWorkgroups(nx,Math.ceil(n/nx));}pass.end();}encoder.copyBufferToBuffer(s.winner,0,s.read,0,32);d.queue.submit([encoder.finish()]);await s.read.mapAsync(GPUMapMode.READ);const range=s.read.getMappedRange(),u=new Uint32Array(range),p=u[2]===0xffffffff?null:Array.from(new Float32Array(range).slice(3,6));s.read.unmap();canvas.dataset.snap=JSON.stringify({point:p,candidates:entries.length,gpu:true,ticket});if(scene!==space)return null;if(!source)return p;if(!p)return source;const a=worldScreen(p),b=worldScreen(source);return Math.hypot(b[0]-x,b[1]-y)<Math.hypot(a[0]-x,a[1]-y)?source:p;
+      d.queue.writeBuffer(s.winner,0,new Uint32Array([0xffffffff,0xffffffff,0xffffffff,0,0,0,0,0]));const global=d.createBindGroup({layout:s.global,entries:[{binding:0,resource:{buffer:gpu.uniform}},{binding:1,resource:gpu.depth.createView()},{binding:2,resource:{buffer:s.winner}},{binding:3,resource:gpu.triangleIds.createView()}]}),encoder=d.createCommandEncoder();for(const pipeline of s.pipelines){const pass=encoder.beginComputePass();pass.setPipeline(pipeline);pass.setBindGroup(0,global);for(const {mesh,group}of entries){pass.setBindGroup(1,group);const n=pipeline===s.pipelines.at(-1)?1:Math.ceil(mesh.vertexCount/128),nx=Math.min(n,d.limits.maxComputeWorkgroupsPerDimension);pass.dispatchWorkgroups(nx,Math.ceil(n/nx));}pass.end();}encoder.copyBufferToBuffer(s.winner,0,s.read,0,32);d.queue.submit([encoder.finish()]);await s.read.mapAsync(GPUMapMode.READ);const range=s.read.getMappedRange(),u=new Uint32Array(range),p=u[2]===0xffffffff?null:Array.from(new Float32Array(range).slice(3,6),(v,i)=>v+space.center[i]);s.read.unmap();canvas.dataset.snap=JSON.stringify({point:p,candidates:entries.length,gpu:true,ticket});if(scene!==space)return null;if(!source)return p;if(!p)return source;const a=worldScreen(p),b=worldScreen(source);return Math.hypot(b[0]-x,b[1]-y)<Math.hypot(a[0]-x,a[1]-y)?source:p;
     }
     function queueVertexSnap(x,y,g){const sequence=g.snapSequence;return snapQueue=snapQueue.catch(()=>{}).then(async()=>{if(gizmoSession!==g||sequence!==g.snapSequence)return null;const native=await gpuVertexSnap(x,y,g),plugin=await FramePlugins.dispatch('snap',x,y,g);if(gizmoSession!==g||sequence!==g.snapSequence)return null;if(!plugin)return native;if(!native)return plugin;const a=worldScreen(native),b=worldScreen(plugin);return Math.hypot(a[0]-x,a[1]-y)<=Math.hypot(b[0]-x,b[1]-y)?native:plugin;});}
 
@@ -39097,7 +39196,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         ${PAGED_SCALAR_WGSL}
         fn index(i:u32)->u32{if(box.mesh.x!=0u){return scalar(indexPages,i);}return indices[i];}
         fn coordinate(i:u32)->f32{if(box.mesh.x!=0u){return bitcast<f32>(scalar(positionPages,i));}return positions[i];}
-        fn project(v:u32)->vec4f{let j=v*3u;let w=objectPoint(vec3f(coordinate(j),coordinate(j+1u),coordinate(j+2u)),objectFrame);let p=frameCameraRelative(camera.rotation)*vec4f((w-camera.centerScale.xyz)*camera.centerScale.w,1);let xy=p.xy+camera.viewport.zw;let z=p.z;return frameProject(p.xyz);}
+        fn project(v:u32)->vec4f{let j=v*3u;let w=objectCenterOffset(vec3f(coordinate(j),coordinate(j+1u),coordinate(j+2u)),objectFrame,camera.centerScale.xyz);let p=frameCameraRelative(camera.rotation)*vec4f(w*camera.centerScale.w,1);let xy=p.xy+camera.viewport.zw;let z=p.z;return frameProject(p.xyz);}
         fn inside(p:vec4f)->bool{if(p.w<=0.||p.z<0.||p.z>p.w){return false;}let screen=(p.xy/p.w*vec2f(.5,-.5)+.5)*camera.frame.xy;return all(screen>=box.rect.xy)&&all(screen<=box.rect.zw);}
         fn vertices(i:u32)->vec3u{if(box.counts.x==0u){return vec3u(i);}if(box.counts.x==1u){return vec3u(lines[i*2u],lines[i*2u+1u],lines[i*2u]);}let c=(box.counts.z+i)*3u;return vec3u(index(c),index(c+1u),index(c+2u));}
         struct Element{@builtin(position) position:vec4f,@location(0) @interpolate(flat) i:u32,@location(1) @interpolate(flat) v:vec3u,@location(2) @interpolate(linear) uv:vec2f}
@@ -39166,7 +39265,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const objectPick=d.createShaderModule({label:'object rectangle geometry intersection',code:common+`
         @group(1) @binding(8) var<storage,read_write> hits:array<atomic<u32>>;
         @group(1) @binding(12) var<storage,read> occurrences:array<vec4f>;
-        fn rectangleProject(v:u32,occurrence:u32)->vec4f{let j=v*3u;var p=vec3f(coordinate(j),coordinate(j+1u),coordinate(j+2u));if(box.options.x!=0u){let instance=occurrences[occurrence];p=p*instance.w+instance.xyz;}let world=objectPoint(p,objectFrame);return frameProject((frameCameraRelative(camera.rotation)*vec4f((world-camera.centerScale.xyz)*camera.centerScale.w,1)).xyz);}
+        fn rectangleProject(v:u32,occurrence:u32)->vec4f{let j=v*3u;var p=vec3f(coordinate(j),coordinate(j+1u),coordinate(j+2u));if(box.options.x!=0u){let instance=occurrences[occurrence];p=p*instance.w+instance.xyz;}let offset=objectCenterOffset(p,objectFrame,camera.centerScale.xyz);return frameProject((frameCameraRelative(camera.rotation)*vec4f(offset*camera.centerScale.w,1)).xyz);}
         fn plane(p:vec4f,k:u32)->f32{
           let lo=box.rect.xy/camera.frame.xy*vec2f(2,-2)+vec2f(-1,1);
           let hi=box.rect.zw/camera.frame.xy*vec2f(2,-2)+vec2f(-1,1);
@@ -43027,7 +43126,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         @group(0) @binding(2) var<storage,read> points:array<f32>;
         @group(0) @binding(3) var<storage,read> states:array<u32>;
         struct Out{@builtin(position) p:vec4f,@location(0) uv:vec2f,@location(1) color:vec4f};
-        fn project(p:vec3f)->vec4f{let world=(cage.matrix*vec4f(p,1)).xyz;let q=(frameCameraRelative(c.rotation)*vec4f((world-c.centerScale.xyz)*c.centerScale.w,1)).xyz;let xy=q.xy+c.viewport.zw;let depth=-q.z;if(orthographic){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
+        fn project(p:vec3f)->vec4f{let world=(cage.matrix*vec4f(p,1)).xyz;let q=(frameCameraRelative(c.rotation)*vec4f(world*c.centerScale.w,1)).xyz;let xy=q.xy+c.viewport.zw;let depth=-q.z;if(orthographic){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
         @vertex fn line(@builtin(vertex_index) i:u32)->Out{var p=project(vec3f(points[i*3u],points[i*3u+1u],points[i*3u+2u]));let state=states[i/2u];let color=select(select(cage.color,vec4f(.396,.929,.525,1),(state&1u)!=0u),vec4f(.541,1,.671,1),(state&2u)!=0u);return Out(p,vec2f(0),color);}
         @vertex fn point(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Out{let corners=array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1));let uv=corners[v];let state=states[i];var p=project(vec3f(points[i*3u],points[i*3u+1u],points[i*3u+2u]));if((state&8u)!=0u){p=vec4f(2,2,2,1);}else{p.z-=2e-6*p.w;}p.x+=uv.x*5.*c.frame.w/c.frame.x*p.w;p.y+=uv.y*5.*c.frame.w/c.frame.y*p.w;return Out(p,uv,select(select(select(vec4f(.659,.78,.863,1),vec4f(.349,.847,1,1),(state&4u)!=0u),vec4f(1,.769,0,1),(state&1u)!=0u),select(vec4f(1,.298,1,1),vec4f(.447,1,.522,1),(state&4u)!=0u),(state&2u)!=0u));}
         @fragment fn color(o:Out)->@location(0) vec4f{return o.color;}
@@ -43105,11 +43204,11 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           fn lineCorner(id:u32,base:u32,i:u32)->u32{if(id>=patchRange.x){return PATCH_BIT|((id-patchRange.x)*3u);}return (id-base)*3u;}
           fn lineLogical(corner:u32,i:u32)->u32{if((corner&PATCH_BIT)!=0u){return PATCH_BIT|patchIndices[corner^PATCH_BIT];}return normals[aliases[corner]].x;}
           fn linePoint(v:u32,i:u32)->vec3f{let k=(v&~PATCH_BIT)*3u;if((v&PATCH_BIT)!=0u){return vec3f(patchPositions[k],patchPositions[k+1u],patchPositions[k+2u]);}return vec3f(positions[k],positions[k+1u],positions[k+2u]);}
-          fn project(v:u32,i:u32)->vec4f{let p=frame.matrix*vec4f(linePoint(v,i),1);let q=frameCameraRelative(c.rotation)*vec4f((p.xyz-c.centerScale.xyz)*c.centerScale.w,1);let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
+          fn project(v:u32,i:u32)->vec4f{let p=(frame.matrix*vec4f(linePoint(v,i),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);let q=frameCameraRelative(c.rotation)*vec4f(p*c.centerScale.w,1);let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
           @vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Line{
             var pair:vec2u;if(i==0u){pair=edges[v/2u];}else{pair=patchEdges[v/2u]|vec2u(PATCH_BIT);}
             let ab=select(pair,pair.yx,reverseStroke(linePoint(pair.x,i),linePoint(pair.y,i)));let vertex=select(ab.x,ab.y,(v&1u)!=0u);
-            return Line(project(vertex,i),ab,vec3f(.18095,.3542,.4158),(frame.matrix*vec4f(linePoint(vertex,i),1)).xyz,draw[1].x,i);
+            return Line(project(vertex,i),ab,vec3f(.18095,.3542,.4158),(frame.matrix*vec4f(linePoint(vertex,i),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u),draw[1].x,i);
           }
           ${NATIVE_LINE_VISIBILITY}
           @fragment fn fs(input:Line)->@location(0) vec4f{if(!lineVisible(input)){discard;}return vec4f(input.color,1);}
@@ -43455,10 +43554,11 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     function replicaDisplay(mesh){for(let source=mesh;source;source=source.replicaSource){const display=source.display||splineDisplays.get(source.hashId);if(display)return display;}return null;}
     const splineUniformValues=new WeakMap(),splineCageColor=[.18095,.3542,.4158,1],splineTangentColor=[.435,.51,.565,1];
     function writeSplineDisplayFrame(buffer,matrix,color=splineCageColor){
+      const origin=typeof scene!=='undefined'&&scene?.center?scene.center:[0,0,0];
       let values=splineUniformValues.get(buffer);
-      if(values&&color.every((v,i)=>Math.fround(v)===values[16+i])&&matrix.every((v,i)=>Object.is(Math.fround(v),values[i])))return;
+      if(values&&color.every((v,i)=>Math.fround(v)===values[16+i])&&matrix.every((v,i)=>Object.is(Math.fround(i>=12&&i<15?v-origin[i-12]:v),values[i])))return;
       if(!values)splineUniformValues.set(buffer,values=new Float32Array(20));
-      values.set(matrix);values.set(color,16);renderer.device.queue.writeBuffer(buffer,0,values);
+      values.set(matrix);values[12]=matrix[12]-origin[0];values[13]=matrix[13]-origin[1];values[14]=matrix[14]-origin[2];values.set(color,16);renderer.device.queue.writeBuffer(buffer,0,values);
     }
     function drawSplineDisplays(pass){
       if(shadingMode==='off'||!splinePipelines)return;
@@ -45884,7 +45984,7 @@ function FramePolygonKernel(d){
         if(!a.vertices.length||a.vertices.length%3||!a.indices.length||a.indices.length%3)fail('INVALID_ARGUMENT','Nonempty xyz vertices and triangle index triples are required');const vertexCount=a.vertices.length/3;if(a.indices.some(i=>i>=vertexCount))fail('INVALID_ARGUMENT','Index is outside vertex array');const gpu=renderer,raw={vertices:Float32Array.from(a.vertices),indices:Uint32Array.from(a.indices),vertexCount,triangleCount:a.indices.length/3,nativeExact:true,creaseAngle:a.creaseAngle??frameDefaultCreaseAngle};if(!raw.vertices.every(Number.isFinite))fail('INVALID_ARGUMENT','Coordinates exceed Float32 range');const mesh=a.storage==='texture'?await uploadPagedAndCompute(gpu,raw):await uploadAndCompute(gpu,raw);let n;
         try{setViewerMode('element','object');commit(()=>{n=create('mesh',null,a.name||'Polygon object');n.params[frameCreaseAngleKey]=a.creaseAngle??frameDefaultCreaseAngle;n.nativeHash=FrameHash.newId();mesh.hashId=n.nativeHash;n.engineIndex=scene.meshes.length;scene.meshes.push(mesh);selected=new Set([n.id]);focusId=anchorId=n.id;selectedTag=null;selectedTags.clear();});publishTopology(gpu,[]);nativeSceneStats('AI mesh');await choose([n]);return describe(n);}catch(e){if(!scene.meshes.includes(mesh))disposeMesh(mesh);throw e;}
       });
-      register('diagnostics.frame','Render frames and collect CPU/GPU timing; no selection or scene changes.',obj({frames:{...integer,minimum:1,maximum:120}}),true,async a=>{const frames=[];for(let i=0;i<(a.frames||3);i++){const before=renderer.lastFrameRaw?.id??-1,started=performance.now();do{await draw(true);await renderer.device.queue.onSubmittedWorkDone();await new Promise(resolve=>setTimeout(resolve,0));if(performance.now()-started>30000)fail('TIMEOUT','No fresh rendered frame was measured');}while(!renderer.lastFrameRaw||renderer.lastFrameRaw.id<=before);frames.push({...renderer.lastFrameRaw});}return {frames,width:renderer.width,height:renderer.height,adapter:renderer.device.adapterInfo?Object.fromEntries(['vendor','architecture','device','description'].map(k=>[k,renderer.device.adapterInfo[k]])):null,timestampQueries:renderer.device.features.has('timestamp-query')};});
+      register('diagnostics.frame','Render frames and collect CPU/GPU timing; no selection or scene changes.',obj({frames:{...integer,minimum:1,maximum:120}}),true,async a=>{const frames=[];for(let i=0;i<(a.frames||3);i++){const before=renderer.lastFrameRaw?.id??-1,started=performance.now();do{await draw(true);await renderer.device.queue.onSubmittedWorkDone();await new Promise(resolve=>setTimeout(resolve,0));if(performance.now()-started>30000)fail('TIMEOUT','No fresh rendered frame was measured');}while(!renderer.lastFrameRaw||renderer.lastFrameRaw.id<=before);frames.push({...renderer.lastFrameRaw});}return {frames,width:renderer.width,height:renderer.height,floatingOrigin:{origin:scene?.center?[...scene.center]:[0,0,0],radiusMm:FLOATING_ORIGIN_REBASE_RADIUS,rebases:floatingOriginRebases,pathTracerOrigin:pathTracer?[...pathTracer.gpuOrigin]:[0,0,0],pathTracerRebases:pathTracer?.rebaseCount||0},adapter:renderer.device.adapterInfo?Object.fromEntries(['vendor','architecture','device','description'].map(k=>[k,renderer.device.adapterInfo[k]])):null,timestampQueries:renderer.device.features.has('timestamp-query')};});
       async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null){sessionGuard?.();const tool=tools.get(name);if(!tool)fail('UNKNOWN_TOOL','Unknown Frame tool: '+name);if(tool.authoringData)args=FrameAuthorData.json(args);validate(tool.inputSchema,args);const input=copy(args);if(nativeIOBusy&&['scene.file','scene.file.changes'].includes(name))return copy(await tool.run(input));if(tool.coordination){sessionGuard?.();return copy(await tool.run(input,null,{bridgeGuard,sessionGuard,signal}));}if(tool.authoringData&&(!scene||FrameAuthorData.ready===false))fail('NOT_READY','Native authoring document is not installed');if(nativeIOBusy&&!bridgeGuard)fail('BUSY','Finish the native file operation first');if(scene&&FrameAuthorData.ready===false&&!['scene.new','scene.open'].includes(name))fail('NOT_READY','Native authoring document is not installed');if(name==='animation.pause')stop();let interruption;if(name==='render.stop'&&renderExportJob){renderStop();interruption=true;}if(name==='plugins.command'){const n=resolve(input.id),operation=FramePlugins.owner(n)?.operations?.get(input.operation);if(operation?.interrupt){validate(operation.inputSchema,input.args||{});interruption=operation.interrupt(n.nativeHash,input.args||{});}}const execute=async seal=>{bridgeGuard?.();sessionGuard?.();if(nativeIOBusy)fail('BUSY','Finish the native file operation first');if(tool.authoringData&&(FrameAuthorData.busy||undoBusy||frameUITransaction||numericSession||treeGesture||api.transforming||heldPointers.size||boxDrag||drag))fail('BUSY','Finish native authoring work first');if(['scene.new','scene.open','scene.merge','scene.share','scene.export','scene.save','scene.saveAs'].includes(name))await settleDocument(name==='scene.new'||name==='scene.open');else if(!tool.dataOnly)await settle(name==='view.window'&&input.action==='close'||tool.annotations.readOnlyHint&&!['scene.share','scene.export'].includes(name));if(nativeIOBusy)fail('BUSY','Finish the native file operation first');bridgeGuard?.();sessionGuard?.();if(seal)await seal();if(nativeIOBusy)fail('BUSY','Finish the native file operation first');if(scene&&FrameAuthorData.ready===false&&!['scene.new','scene.open'].includes(name))fail('NOT_READY','Native authoring document is not installed');if(tool.authoringData&&(!scene||FrameAuthorData.ready===false))fail('NOT_READY','Native authoring document is not installed');if(tool.authoringData&&(FrameAuthorData.busy||undoBusy||frameUITransaction||numericSession||treeGesture||api.transforming||heldPointers.size||boxDrag||drag))fail('BUSY','Finish native authoring work first');const id=++sequence;window.dispatchEvent(new CustomEvent('frame-ai-call',{detail:{id,name,state:'start'}}));let value,handlerCompleted=false;try{sessionGuard?.();value=await tool.run(input,interruption,{bridgeGuard,sessionGuard,signal:name==='scene.export'||name==='scene.saveAs'?signal:null});handlerCompleted=true;if(!tool.dataOnly)await settle(name==='view.window'&&input.action==='close'||tool.annotations.readOnlyHint&&!['scene.share','scene.export'].includes(name));const result=copy(value??null);window.dispatchEvent(new CustomEvent('frame-ai-call',{detail:{id,name,state:'complete'}}));return result;}catch(error){if(tool.authoringData&&!tool.dataOnly&&handlerCompleted)error=Object.assign(new Error('Authoring operation completed before settlement failed; reread current state before retrying: '+(error.message||String(error)),{cause:error}),{code:'AUTHORING_POST_SETTLE_FAILED',completed:true,receipt:copy(value??null)});if(typeof error.code!=='string'){const wrapped=new Error(error.message||String(error),{cause:error});wrapped.code='COMMAND_FAILED';wrapped.stack=error.stack||wrapped.stack;error=wrapped;}window.dispatchEvent(new CustomEvent('frame-ai-call',{detail:{id,name,state:'error',code:error.code||'COMMAND_FAILED'}}));throw error;}};return admitted?execute():enqueueCommand(execute,{documentation:['scene.new','scene.open','scene.file.sync','scene.file.reload'].includes(name)||name==='api.batch'&&input.commands.some(c=>['scene.new','scene.open','scene.file.sync','scene.file.reload'].includes(c.name))?'replace':['scene.share','scene.export','scene.save','scene.saveAs','api.batch'].includes(name)?'save':null,bridge:!!bridgeGuard});}
       const collaboration=createFrameCollaboration({getDocument:()=>({id:FrameAuthorData.documentToken,epoch:FrameAuthorData.epoch,revision:FrameAuthorData.generation,ready:FrameAuthorData.ready}),getOwners:()=>nodes.map(n=>({id:n.id,hash:n.nativeHash,parent:n.parent})),invoke:(name,args,guard)=>call(name,args,null,guard),key:frameValueKey});
       const participantId={type:'string',maxLength:64},requestId={type:'string',maxLength:128},taskText={type:'string',maxLength:4096},ttlSeconds={...integer,minimum:1,maximum:86400},paging={offset:integer,limit:{...integer,minimum:1,maximum:1000}};

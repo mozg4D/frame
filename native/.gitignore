@@ -1,0 +1,24 @@
+# Portable toolchain & downloaded third-party SDKs
+.toolchain/
+third_party/
+
+# Build artifacts
+build/
+out/
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+*.exe
+*.dll
+*.cso
+*.dxil
+*.spv
+
+# IDE / profiler captures
+.vs/
+.vscode/
+*.wpix
+*.rdc
+*.nsight-gfx

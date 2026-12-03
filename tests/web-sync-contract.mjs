@@ -1,0 +1,349 @@
+// Cross-engine Web <-> Native sync contract tests (SYNC-001 .. SYNC-005).
+// Verifies Web Floating Origin Sector math (Modeling Viewport + FramePathTracer),
+// Slang shared PBR/Curvature parity, and bidirectional binary HASH + SplinePatch interop.
+import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import vm from 'node:vm';
+import {H} from './hash-codec-fixture.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const f32 = Math.fround;
+
+function extractBetween(src, startAnchor, endAnchor) {
+  const a = src.indexOf(startAnchor);
+  assert.ok(a >= 0, 'Missing anchor: ' + startAnchor);
+  const b = src.indexOf(endAnchor, a + startAnchor.length);
+  assert.ok(b > a, 'Missing end anchor: ' + endAnchor);
+  return src.slice(a, b);
+}
+
+export async function webSyncContractChecks() {
+  const html = await readFile(join(root, 'index.html'), 'utf8');
+  const checks = [];
+  const check = async (name, fn) => {
+    try {
+      const detail = await fn();
+      checks.push({name, pass: true, ...(detail ? {detail} : {})});
+    } catch (error) {
+      checks.push({name, pass: false, error: error.stack || error.message});
+    }
+  };
+
+  // ---------------------------------------------------------------------------
+  // 1. SYNC-002 & SYNC-005: Modeling Viewport Floating Origin Sector (128 m)
+  // ---------------------------------------------------------------------------
+  await check('Modeling Viewport Floating Origin Sector rebases at 128m with sub-0.015mm precision at 10km', () => {
+    assert.ok(html.includes('const FLOATING_ORIGIN_REBASE_RADIUS=128000;'));
+    assert.ok(html.includes('fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f'));
+    assert.ok(html.includes('canvas.dataset.floatingOrigin=JSON.stringify('));
+    assert.ok(html.includes('floatingOrigin:{origin:scene?.center'));
+
+    // Build an isolated VM harness executing the actual index.html functions
+    const fmSrc = extractBetween(html, '    const FM=(()=>{', '    const CAMERA_RELATIVE_WGSL=');
+    const poseSrc = extractBetween(html, '    const POSE_WGSL=', '    let preserveSelectionTags=');
+    const writePoseSrc = extractBetween(html, '    function writePoseUniform(', '    function localMeshBox(');
+    const rotSrc = extractBetween(html, '    function rotatePoint(', '    function projectOrbitPoint(');
+    const invSrc = extractBetween(html, '    function inverseView(', '    function matrixForDrag(');
+    const camFrameSrc = extractBetween(html, '    function cameraFrame(', '    function cameraRay(');
+    const camUniSrc = extractBetween(html, '    function cameraUniform(', '    function orthoGridData(');
+
+    let writes = 0;
+    const ctx = {
+      scene: {
+        center: [0, 0, 0],
+        scale: 2 / Math.hypot(100, 100, 100),
+        meshes: []
+      },
+      renderer: null,
+      navigationScene: null,
+      renderClipCache: new Map(),
+      sceneFrameDirty: false,
+      drag: null, touchNavigation: null, editDrag: null, gizmoSession: null, boxDrag: null, coreNumeric: null,
+      viewIndex: 0,
+      viewStates: [null, null, null, null],
+      frameViewKind: i => (i >= 4 ? 0 : i),
+      yaw: -0.6, pitch: 0.35, zoom: 1, panX: 0.05, panY: -0.02, cameraRoll: 0.12,
+      orbitPivot: [0, 0, 0],
+      orbitOffset: [0, 0, 0],
+      orbitDepth: 3.2,
+      canvas: {clientWidth: 1280},
+      elementMode: 'object',
+      shadingMode: 'solid-isoparms',
+      elementIds: {object: 0},
+      shadingIds: {'solid-isoparms': 4},
+      clippingPlanes: () => [0.001, 100],
+      cameraFocal: () => 1 / Math.tan(Math.PI / 8),
+      captureCamera: () => [ctx.yaw, ctx.pitch, ctx.zoom, ctx.panX, ctx.panY, ...ctx.orbitPivot, ...ctx.orbitOffset, ctx.orbitDepth],
+      retireOrderedReplicas: () => {},
+      retireNavigationAtlas: () => {},
+      clearTransformBackgrounds: () => {},
+    };
+    vm.createContext(ctx);
+    vm.runInContext(
+      fmSrc + '\n' + poseSrc + '\n' + writePoseSrc + '\n' + rotSrc + '\n' + invSrc + '\n' + camFrameSrc + '\n' + camUniSrc + '\n' +
+      'this.__readRebases = () => floatingOriginRebases; this.__FM = FM;',
+      ctx
+    );
+
+    const mesh = {
+      objectFrame: {},
+      gpu: {device: {queue: {writeBuffer: () => { writes++; }}}},
+      splineGenerated: false,
+      splineHighlightActive: false
+    };
+    const farWorld = ctx.__FM.translation([10000000.1234, 250000.5678, -9999999.8766]);
+    ctx.writePoseUniform(mesh, farWorld);
+    ctx.scene.meshes.push(mesh);
+
+    // 1. Within 128m radius -> 0 rebases!
+    assert.equal(ctx.syncFloatingOriginSector(), false);
+    assert.equal(ctx.__readRebases(), 0);
+
+    // 2. Move camera to 10 km (1 meter away from farWorld object)
+    const targetCam = [10000000.0, 250000.0, -9999000.0]; // ~1 m (1000 mm) away from object at 10 km
+    const s = ctx.scene.scale;
+    const eyeNorm = ctx.rotatePoint(targetCam.map((v, k) => (v - ctx.scene.center[k]) * s));
+    ctx.orbitOffset = [-ctx.panX - eyeNorm[0], -ctx.panY - eyeNorm[1], 3.2 - eyeNorm[2]];
+    // Also populate viewStates[1] (Top ortho) to verify multi-view rebase invariance
+    ctx.viewStates[1] = [0, Math.PI / 2, 0.75, 0.1, -0.2, 0, 0, 0, 0, 0, 0, 3.2];
+
+    const camBefore = ctx.cameraFrame();
+    const topCenterBefore = ctx.rotatePoint(ctx.scene.center, ctx.viewStates[1][0], ctx.viewStates[1][1], 1);
+    const topUBefore = topCenterBefore[0] - (ctx.viewStates[1][3] + ctx.viewStates[1][8]) / s;
+    const topVBefore = topCenterBefore[1] - (ctx.viewStates[1][4] + ctx.viewStates[1][9]) / s;
+
+    // Trigger Floating Origin Sector rebase!
+    const didRebase = ctx.syncFloatingOriginSector();
+    assert.equal(didRebase, true, 'Camera at 10km must trigger sector rebase');
+    assert.equal(ctx.__readRebases(), 1);
+
+    // Second call at same position (or orbiting 50 m within sector) -> 0 additional rebases!
+    assert.equal(ctx.syncFloatingOriginSector(), false);
+    assert.equal(ctx.__readRebases(), 1);
+
+    // Verify exact camera world pose invariance across rebase!
+    const camAfter = ctx.cameraFrame();
+    for (let k = 0; k < 3; k++) {
+      assert.ok(Math.abs(camAfter.position[k] - camBefore.position[k]) < 1e-6,
+        `Camera world position drifted on axis ${k}: ${camAfter.position[k]} vs ${camBefore.position[k]}`);
+    }
+    // Verify Top orthographic view anchor invariance across rebase!
+    const topCenterAfter = ctx.rotatePoint(ctx.scene.center, ctx.viewStates[1][0], ctx.viewStates[1][1], 1);
+    const topUAfter = topCenterAfter[0] - (ctx.viewStates[1][3] + ctx.viewStates[1][8]) / s;
+    const topVAfter = topCenterAfter[1] - (ctx.viewStates[1][4] + ctx.viewStates[1][9]) / s;
+    assert.ok(Math.abs(topUAfter - topUBefore) < 1e-6 && Math.abs(topVAfter - topVBefore) < 1e-6,
+      'Orthographic view center must be invariant across Floating Origin rebase');
+
+    // Verify ObjectFrame Float32 precision at 10 km is < 0.015 mm!
+    assert.equal(mesh.frameWords[28] & 3, 3, 'Posed + origin-relative bit (2u) must be set');
+    const expectedRel = [
+      farWorld[12] - ctx.scene.center[0],
+      farWorld[13] - ctx.scene.center[1],
+      farWorld[14] - ctx.scene.center[2],
+    ];
+    const maxErrMm = Math.max(
+      Math.abs(mesh.frameFloats[12] - expectedRel[0]),
+      Math.abs(mesh.frameFloats[13] - expectedRel[1]),
+      Math.abs(mesh.frameFloats[14] - expectedRel[2]),
+    );
+    assert.ok(maxErrMm < 0.015, `Float32 precision at 10km exceeded 0.015mm: ${maxErrMm}`);
+
+    // Contrast against naive Float32 world subtraction (which loses ~0.12-0.5 mm at 10km)
+    const naiveErrX = Math.abs(f32(f32(farWorld[12]) - f32(ctx.scene.center[0])) - expectedRel[0]);
+    assert.ok(naiveErrX > 0.1, `Expected naive Float32 world error > 0.1mm, got ${naiveErrX}`);
+    return {maxErrMm, naiveErrX, rebases: ctx.__readRebases(), uniformWrites: writes};
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2. SYNC-002 & SYNC-005: FramePathTracer Floating Origin Sector
+  // ---------------------------------------------------------------------------
+  await check('FramePathTracer Floating Origin Sector preserves exact Float64 relative inverse at 10km', () => {
+    assert.ok(html.includes('this.rebaseRadius = 128000;'));
+    assert.ok(html.includes('syncFloatingOrigin(camPosWorld)'));
+    assert.ok(html.includes('const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);'));
+
+    // Verify Float64 relative inverse math directly at 10 km with rotation + nonuniform scale
+    const fmSrc = extractBetween(html, '    const FM=(()=>{', '    const CAMERA_RELATIVE_WGSL=');
+    const ctx = {};
+    vm.createContext(ctx);
+    vm.runInContext(fmSrc + '\nthis.FM = FM;', ctx);
+    const FM = ctx.FM;
+
+    const origin = [10000000.0, 250000.0, -9999000.0];
+    const rot = FM.mul(FM.rotation([0, 1, 0], 0.73), FM.rotation([1, 0, 0], -0.41));
+    const scl = FM.I(); scl[0] = 1.3; scl[5] = 0.85; scl[10] = 1.15;
+    const w = FM.mul(FM.translation([10000000.1234, 250000.5678, -9999999.8766]), FM.mul(rot, scl));
+    const inv = FM.inv(w);
+
+    const tx = w[12] - origin[0], ty = w[13] - origin[1], tz = w[14] - origin[2];
+    const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);
+    const ity = -(inv[1] * tx + inv[5] * ty + inv[9] * tz);
+    const itz = -(inv[2] * tx + inv[6] * ty + inv[10] * tz);
+
+    // Transform local point p -> Float32 GPU relative world -> Float32 GPU invRel -> recovered local point
+    const pLocal = [12.345, -6.789, 4.321];
+    const wx = f32(f32(w[0]) * f32(pLocal[0]) + f32(w[4]) * f32(pLocal[1]) + f32(w[8]) * f32(pLocal[2]) + f32(tx));
+    const wy = f32(f32(w[1]) * f32(pLocal[0]) + f32(w[5]) * f32(pLocal[1]) + f32(w[9]) * f32(pLocal[2]) + f32(ty));
+    const wz = f32(f32(w[2]) * f32(pLocal[0]) + f32(w[6]) * f32(pLocal[1]) + f32(w[10]) * f32(pLocal[2]) + f32(tz));
+
+    const rx = f32(f32(inv[0]) * wx + f32(inv[4]) * wy + f32(inv[8]) * wz + f32(itx));
+    const ry = f32(f32(inv[1]) * wx + f32(inv[5]) * wy + f32(inv[9]) * wz + f32(ity));
+    const rz = f32(f32(inv[2]) * wx + f32(inv[6]) * wy + f32(inv[10]) * wz + f32(itz));
+
+    const roundTripErrMm = Math.hypot(rx - pLocal[0], ry - pLocal[1], rz - pLocal[2]);
+    assert.ok(roundTripErrMm < 0.005, `PathTracer relative inverse error too large: ${roundTripErrMm}`);
+    return {roundTripErrMm};
+  });
+
+  // ---------------------------------------------------------------------------
+  // 3. SYNC-003: Shared Slang PBR / SmartGlass / SmartSSS / AgX / Curvature Parity
+  // ---------------------------------------------------------------------------
+  await check('Shared Slang PBR/AgX/Curvature modules match Web constants and emit valid WGSL', async () => {
+    const pbrPath = join(root, 'native/shaders/shared/frame_pbr.slang');
+    const curvPath = join(root, 'native/shaders/shared/frame_curvature.slang');
+    if (!existsSync(pbrPath) || !existsSync(curvPath)) {
+      return {skipped: 'native/shaders/shared not present'};
+    }
+    const pbrSlang = await readFile(pbrPath, 'utf8');
+    const curvSlang = await readFile(curvPath, 'utf8');
+
+    // Verify exact AgX inset/outset matrix parity with index.html
+    for (const coeff of ['0.842479062253094', '0.0784335999999992', '0.0792237451477643', '1.19687900512017', '-0.0528968517574562']) {
+      assert.ok(html.includes(coeff), 'index.html AgX missing ' + coeff);
+      assert.ok(pbrSlang.includes(coeff), 'frame_pbr.slang AgX missing ' + coeff);
+    }
+    // Verify Smart Glass / Smart SSS / Multi-scatter GGX functions exist in shared Slang
+    for (const fn of ['evalSmartGlassFresnel', 'evalSmartGlassAbsorption', 'evalSmartSssSlab', 'evalBrdfDirect', 'agxToneMap']) {
+      assert.ok(pbrSlang.includes(fn), 'frame_pbr.slang missing ' + fn);
+    }
+    // Verify Curvature II-tensor & eigenvalue functions match Web CURV_TRIII_WGSL
+    for (const fn of ['curvTriII', 'curvEigen2', 'curvTransformMetrics', 'curvHeatmap']) {
+      assert.ok(curvSlang.includes(fn), 'frame_curvature.slang missing ' + fn);
+    }
+
+    // Check compiled WGSL outputs if built
+    const wgslPbrPath = join(root, 'native/build/RelWithDebInfo/shaders/wgsl/frame_pbr_shared.wgsl');
+    const wgslCurvPath = join(root, 'native/build/RelWithDebInfo/shaders/wgsl/frame_curvature_shared.wgsl');
+    let wgslBytes = null;
+    if (existsSync(wgslPbrPath) && existsSync(wgslCurvPath)) {
+      const wgslPbr = await readFile(wgslPbrPath, 'utf8');
+      const wgslCurv = await readFile(wgslCurvPath, 'utf8');
+      for (const [label, src, entry] of [['pbr', wgslPbr, 'csSharedPbrEval'], ['curv', wgslCurv, 'csSharedCurvatureEval']]) {
+        assert.ok(src.includes('@compute'), label + ' WGSL missing @compute');
+        assert.ok(src.includes(entry), label + ' WGSL missing ' + entry);
+        let depth = 0;
+        for (const ch of src) {
+          if (ch === '{') depth++;
+          else if (ch === '}') depth--;
+          assert.ok(depth >= 0, label + ' WGSL negative brace depth');
+        }
+        assert.equal(depth, 0, label + ' WGSL unbalanced braces');
+      }
+      wgslBytes = {pbr: wgslPbr.length, curvature: wgslCurv.length};
+    }
+    return {wgslBytes};
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4. SYNC-004 & SYNC-001: Bidirectional Web <-> Native Binary HASH Interop
+  // ---------------------------------------------------------------------------
+  await check('Bidirectional binary HASH v1 + SplinePatch interop (Web FrameHash <-> Native C++ hash_codec)', async () => {
+    const nativeExe = join(root, 'native/build/RelWithDebInfo/frame_tests.exe');
+    if (!existsSync(nativeExe)) {
+      return {skipped: 'frame_tests.exe not built'};
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'frame-web-sync-'));
+    try {
+      // Direction A: Native C++ exports SceneStore (SplinePatch curved cube + BeveledBox + hierarchy + PBR/SmartGlass materials) -> Web FrameHash reads it!
+      const nativeHashPath = join(dir, 'from_native.hash');
+      const expOut = JSON.parse(execFileSync(nativeExe, ['--export-sample=' + nativeHashPath], {encoding: 'utf8'}).trim());
+      assert.equal(expOut.ok, true);
+      assert.equal(expOut.entities, 2);
+
+      const nativeBuf = await readFile(nativeHashPath);
+      const reader = H.reader(new Blob([nativeBuf]));
+      const idx = await reader.index();
+      assert.equal((await reader.read(idx.get(H.K.version)))[0], 1, 'Native HASH version must be 1');
+      const allIds = await reader.read(idx.get(H.K.all));
+      assert.equal(allIds.length, 2, 'Web decoded 2 entities from native HASH');
+      const matIds = await reader.read(idx.get(H.K.materials));
+      assert.equal(matIds.length, 2, 'Web decoded 2 materials from native HASH');
+      for (const mid of matIds) {
+        const mp = await reader.read(idx.get(H.address(mid, 'parameters')));
+        assert.equal(mp.length, 20, 'Material parameters must follow canonical 20-element layout');
+      }
+      // Verify geometry decoded via Web ZIP+PREDICT restore matches native triangle counts!
+      const pos0 = await reader.read(idx.get(H.address(allIds[0], 'positions')));
+      const idx0 = await reader.read(idx.get(H.address(allIds[0], 'indices')));
+      const pos1 = await reader.read(idx.get(H.address(allIds[1], 'positions')));
+      const idx1 = await reader.read(idx.get(H.address(allIds[1], 'indices')));
+      assert.equal(idx0.length / 3, expOut.tris0, 'Web decoded exact SplinePatch triangle count from native export');
+      assert.equal(idx1.length / 3, expOut.tris1, 'Web decoded exact BeveledBox triangle count from native export');
+      assert.ok(pos0.every(Number.isFinite) && pos1.every(Number.isFinite));
+      const mat0 = await reader.read(idx.get(H.address(allIds[0], 'matrix')));
+      assert.ok(Math.abs(mat0[9] - 250) < 1e-6 && Math.abs(mat0[10] - 500) < 1e-6 && Math.abs(mat0[11] + 750) < 1e-6,
+        'Web decoded exact Float64 translation (mm) from native export');
+      const par1 = await reader.read(idx.get(H.address(allIds[1], 'parent')));
+      assert.equal(par1[0], allIds[0], 'Web decoded exact parent hierarchy from native export');
+
+      // Direction B: Web FrameHash encodes a compressed ZIP|PREDICT scene -> Native C++ loads & imports it!
+      const webHashPath = join(dir, 'from_web.hash');
+      const objA = H.newId(), objB = H.newId(), matUid = H.newId(), tagUid = H.newId();
+      // Build a 10x10 subdivided plane (121 verts, 200 tris) so ZIP+PREDICT engages (> 128 bytes)
+      const verts = [];
+      for (let z = 0; z <= 10; z++) for (let x = 0; x <= 10; x++) verts.push(x * 100, Math.sin(x * 0.4) * 50, z * 100);
+      const tris = [];
+      for (let z = 0; z < 10; z++) for (let x = 0; x < 10; x++) {
+        const a = z * 11 + x, b = a + 1, c = a + 11, d = c + 1;
+        tris.push(a, b, d, a, d, c);
+      }
+      const records = [
+        [H.K.version, H.T.uint32, new Uint32Array([1])],
+        [H.K.all, H.T.ids, [objA, objB]],
+        [H.K.units, H.T.bytes, new Uint8Array([2, 2])],
+        [H.K.materials, H.T.ids, [matUid]],
+        [H.address(matUid, 'name'), H.T.text, 'WebCopper'],
+        [H.address(matUid, 'parameters'), H.T.float64, new Float64Array([24, 72, 55, 0, 22, 92, 0, 0, 0, 50, 100, 0, 1, 1, 0, 0, 0, 1.5, 0, 0])],
+        [H.address(objA, 'name'), H.T.text, 'WebGrid'],
+        [H.address(objA, 'matrix'), H.T.float64, new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 500, 1000, -250])],
+        [H.address(objA, 'tags'), H.T.ids, [tagUid]],
+        [H.address(tagUid, 'material'), H.T.ids, [matUid]],
+        [H.address(objA, 'positions'), H.T.float32, new Float32Array(verts)],
+        [H.address(objA, 'indices'), H.T.uint32, new Uint32Array(tris)],
+        [H.address(objA, 'parameters'), H.T.value, {creaseAngle: 44, customNote: 'web-sync-v1'}],
+        [H.address(objB, 'type'), H.T.bytes, new Uint8Array([0])],
+        [H.address(objB, 'name'), H.T.text, 'WebGroup'],
+        [H.address(objB, 'parent'), H.T.ids, [objA]],
+      ];
+      const packedBlobs = [];
+      for (const [id, type, value] of records) packedBlobs.push((await H.pack({id, type, value})).blob);
+      await writeFile(webHashPath, Buffer.from(await new Blob(packedBlobs).arrayBuffer()));
+
+      const verOut = JSON.parse(execFileSync(nativeExe, ['--verify-hash=' + webHashPath], {encoding: 'utf8'}).trim());
+      assert.equal(verOut.ok, true);
+      assert.equal(verOut.objects, 2);
+      assert.equal(verOut.materials, 1);
+      assert.equal(verOut.importedEntities, 2);
+      assert.equal(verOut.importedMeshes, 1);
+      assert.equal(verOut.totalVertices, 121);
+      assert.equal(verOut.totalTriangles, 200);
+
+      return {nativeToWebBytes: nativeBuf.length, webToNative: verOut};
+    } finally {
+      await rm(dir, {recursive: true, force: true});
+    }
+  });
+
+  return {pass: checks.every(c => c.pass), checks};
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const result = await webSyncContractChecks();
+  console.log(JSON.stringify(result, null, 2));
+  process.exitCode = result.pass ? 0 : 1;
+}

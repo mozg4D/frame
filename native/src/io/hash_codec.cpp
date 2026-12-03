@@ -1,0 +1,1280 @@
+#include "io/hash_codec.hpp"
+#include "io/gzip_codec.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <unordered_set>
+
+namespace frame::hash {
+
+namespace {
+
+constexpr u32 typeWidth(RecordType t) {
+    switch (t) {
+        case RecordType::Bytes:   return 1;
+        case RecordType::Uint32:  return 4;
+        case RecordType::Ids:     return 16;
+        case RecordType::Float32: return 4;
+        case RecordType::Float64: return 8;
+        case RecordType::Text:    return 1;
+        case RecordType::Value:   return 1;
+    }
+    return 0;
+}
+
+bool isValidBaseType(u16 base) {
+    return base == 0 || base == 3 || base == 4 || base == 5 || base == 6 || base == 7 || base == 8;
+}
+
+bool isPrecompressedImage(std::span<const u8> raw) {
+    if (raw.size() < 12) return false;
+    const bool png  = raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47 &&
+                      raw[4] == 0x0D && raw[5] == 0x0A && raw[6] == 0x1A && raw[7] == 0x0A;
+    const bool jpg  = raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
+    const bool webp = raw[0] == 0x52 && raw[1] == 0x49 && raw[2] == 0x46 && raw[3] == 0x46 &&
+                      raw[8] == 0x57 && raw[9] == 0x45 && raw[10] == 0x42 && raw[11] == 0x50;
+    return png || jpg || webp;
+}
+
+u16 readU16LE(const u8* p) {
+    u16 v = 0;
+    std::memcpy(&v, p, 2);
+    return v;
+}
+u32 readU32LE(const u8* p) {
+    u32 v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+u64 readU64LE(const u8* p) {
+    u64 v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+f64 readF64LE(const u8* p) {
+    f64 v = 0.0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+void writeU16LE(std::vector<u8>& out, u16 v) {
+    const size_t at = out.size();
+    out.resize(at + 2);
+    std::memcpy(out.data() + at, &v, 2);
+}
+void writeU32LE(std::vector<u8>& out, u32 v) {
+    const size_t at = out.size();
+    out.resize(at + 4);
+    std::memcpy(out.data() + at, &v, 4);
+}
+void writeU64LE(std::vector<u8>& out, u64 v) {
+    const size_t at = out.size();
+    out.resize(at + 8);
+    std::memcpy(out.data() + at, &v, 8);
+}
+void writeF64LE(std::vector<u8>& out, f64 v) {
+    const size_t at = out.size();
+    out.resize(at + 8);
+    std::memcpy(out.data() + at, &v, 8);
+}
+
+void writeHeader(std::vector<u8>& out, u16 encoding, Guid128 id, u64 length) {
+    writeU16LE(out, encoding);
+    u8 wire[16]{};
+    id.toWireBytes(wire);
+    out.insert(out.end(), std::begin(wire), std::end(wire));
+    writeU64LE(out, length);
+}
+
+Mat4d unpackFrameMatrix12(std::span<const f64> v) {
+    Mat4d m = Mat4d::identity();
+    if (v.size() < 12) return m;
+    // FM.unpack order: [0,1,2, 4,5,6, 8,9,10, 12,13,14]
+    m.m[0] = v[0]; m.m[1] = v[1]; m.m[2]  = v[2];
+    m.m[4] = v[3]; m.m[5] = v[4]; m.m[6]  = v[5];
+    m.m[8] = v[6]; m.m[9] = v[7]; m.m[10] = v[8];
+    m.m[12] = v[9]; m.m[13] = v[10]; m.m[14] = v[11];
+    return m;
+}
+
+std::array<f64, 12> packFrameMatrix12(const Mat4d& m) {
+    return {
+        m.m[0], m.m[1], m.m[2],
+        m.m[4], m.m[5], m.m[6],
+        m.m[8], m.m[9], m.m[10],
+        m.m[12], m.m[13], m.m[14]
+    };
+}
+
+bool isIdentityMat4d(const Mat4d& m) {
+    const Mat4d I = Mat4d::identity();
+    for (int i = 0; i < 16; ++i) {
+        if (std::abs(m.m[i] - I.m[i]) > 1e-12) return false;
+    }
+    return true;
+}
+
+// Extract optional PatchUvTable from FrameValue `parameters.patchUV`
+bool extractPatchUv(const FrameValue* paramObj, PatchUvTable& outUv) {
+    outUv = PatchUvTable{};
+    if (!paramObj) return false;
+    const FrameValue* puv = paramObj->findKey("patchUV");
+    if (!puv || puv->kind != FrameValue::Kind::Object) return false;
+
+    auto readLoop = [](const FrameValue& v, std::vector<Vec2f>& loop) -> bool {
+        if (v.kind != FrameValue::Kind::Array) return false;
+        loop.clear();
+        loop.reserve(v.arrayVal.size());
+        for (const auto& pt : v.arrayVal) {
+            if (pt.kind != FrameValue::Kind::Array || pt.arrayVal.size() < 2) return false;
+            loop.push_back({static_cast<f32>(pt.arrayVal[0].asNumber()), static_cast<f32>(pt.arrayVal[1].asNumber())});
+        }
+        return !loop.empty();
+    };
+
+    if (const FrameValue* byIdx = puv->findKey("byIndex"); byIdx && byIdx->kind == FrameValue::Kind::Array) {
+        outUv.byIndex.resize(byIdx->arrayVal.size());
+        for (size_t i = 0; i < byIdx->arrayVal.size(); ++i) {
+            readLoop(byIdx->arrayVal[i], outUv.byIndex[i]);
+        }
+    }
+    if (const FrameValue* byKey = puv->findKey("byKey"); byKey && byKey->kind == FrameValue::Kind::Object) {
+        for (const auto& [k, v] : byKey->objectVal) {
+            std::vector<Vec2f> loop;
+            if (readLoop(v, loop)) outUv.byKey.emplace(k, std::move(loop));
+        }
+    }
+    return !outUv.byIndex.empty() || !outUv.byKey.empty();
+}
+
+// Convert UTF-16 code units (from FrameValue tag 12) to UTF-8
+std::string utf16ToUtf8(const u8* bytes, size_t codeUnitCount) {
+    std::string out;
+    out.reserve(codeUnitCount);
+    for (size_t i = 0; i < codeUnitCount; ++i) {
+        const u16 u = readU16LE(bytes + i * 2);
+        if (u < 0x80) {
+            out.push_back(static_cast<char>(u));
+        } else if (u < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (u >> 6)));
+            out.push_back(static_cast<char>(0x80 | (u & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (u >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((u >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (u & 0x3F)));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+// ============================================================================
+// Structured binary FrameValue codec (RecordType::Value = 8, tags 0..14)
+// ============================================================================
+
+bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
+    size_t at = 0;
+    std::vector<std::string> strings;
+
+    auto readByte = [&](u8& b) -> bool {
+        if (at >= bytes.size()) return false;
+        b = bytes[at++];
+        return true;
+    };
+    auto readUint = [&](u64& val) -> bool {
+        val = 0;
+        u64 factor = 1;
+        for (int i = 0; i < 8; ++i) {
+            u8 b = 0;
+            if (!readByte(b)) return false;
+            val += static_cast<u64>(b & 0x7Fu) * factor;
+            if (!(b & 0x80u)) {
+                if (i > 0 && b == 0) return false; // Noncanonical
+                return true;
+            }
+            factor *= 128ull;
+        }
+        return false;
+    };
+
+    auto visit = [&](auto& self, FrameValue& dst, int depth) -> bool {
+        if (depth > 128) return false;
+        u8 tag = 0;
+        if (!readByte(tag)) return false;
+        dst = FrameValue{};
+        switch (tag) {
+            case 0: dst.kind = FrameValue::Kind::Null; return true;
+            case 1: dst.kind = FrameValue::Kind::Undefined; return true;
+            case 2: dst.kind = FrameValue::Kind::Bool; dst.boolVal = false; return true;
+            case 3: dst.kind = FrameValue::Kind::Bool; dst.boolVal = true; return true;
+            case 4: {
+                u64 v = 0;
+                if (!readUint(v)) return false;
+                dst.kind = FrameValue::Kind::Int;
+                dst.intVal = static_cast<i64>(v);
+                return true;
+            }
+            case 5: {
+                u64 v = 0;
+                if (!readUint(v)) return false;
+                dst.kind = FrameValue::Kind::Int;
+                dst.intVal = -static_cast<i64>(v) - 1;
+                return true;
+            }
+            case 6: {
+                if (at + 8 > bytes.size()) return false;
+                dst.kind = FrameValue::Kind::Double;
+                dst.dblVal = readF64LE(bytes.data() + at);
+                at += 8;
+                return true;
+            }
+            case 7: {
+                u64 n = 0;
+                if (!readUint(n) || at + n > bytes.size()) return false;
+                dst.kind = FrameValue::Kind::String;
+                dst.strVal.assign(reinterpret_cast<const char*>(bytes.data() + at), static_cast<size_t>(n));
+                at += static_cast<size_t>(n);
+                strings.push_back(dst.strVal);
+                return true;
+            }
+            case 8: {
+                u64 idx = 0;
+                if (!readUint(idx) || idx >= strings.size()) return false;
+                dst.kind = FrameValue::Kind::String;
+                dst.strVal = strings[static_cast<size_t>(idx)];
+                return true;
+            }
+            case 12: {
+                u64 n = 0;
+                if (!readUint(n) || n > (bytes.size() - at) / 2) return false;
+                dst.kind = FrameValue::Kind::String;
+                dst.strVal = utf16ToUtf8(bytes.data() + at, static_cast<size_t>(n));
+                at += static_cast<size_t>(n) * 2;
+                strings.push_back(dst.strVal);
+                return true;
+            }
+            case 9: {
+                u64 n = 0;
+                if (!readUint(n) || n > bytes.size() - at) return false;
+                dst.kind = FrameValue::Kind::Array;
+                dst.arrayVal.resize(static_cast<size_t>(n));
+                for (u64 i = 0; i < n; ++i) {
+                    if (!self(self, dst.arrayVal[static_cast<size_t>(i)], depth + 1)) return false;
+                }
+                return true;
+            }
+            case 10: {
+                u64 n = 0;
+                if (!readUint(n) || n > bytes.size() - at) return false;
+                dst.kind = FrameValue::Kind::Object;
+                dst.objectVal.reserve(static_cast<size_t>(n));
+                for (u64 i = 0; i < n; ++i) {
+                    FrameValue keyVal{};
+                    if (!self(self, keyVal, depth + 1) || keyVal.kind != FrameValue::Kind::String) return false;
+                    FrameValue itemVal{};
+                    if (!self(self, itemVal, depth + 1)) return false;
+                    dst.objectVal.emplace_back(std::move(keyVal.strVal), std::move(itemVal));
+                }
+                return true;
+            }
+            case 11: {
+                u8 arrKind = 0;
+                u64 n = 0;
+                if (!readByte(arrKind) || arrKind > 8 || !readUint(n) || at + n > bytes.size()) return false;
+                dst.kind = FrameValue::Kind::TypedBytes;
+                dst.typedVal.arrayKind = arrKind;
+                dst.typedVal.bytes.assign(bytes.begin() + static_cast<ptrdiff_t>(at),
+                                          bytes.begin() + static_cast<ptrdiff_t>(at + n));
+                at += static_cast<size_t>(n);
+                return true;
+            }
+            case 13: { // Float64 vector (>=3)
+                u64 n = 0;
+                if (!readUint(n) || n > (bytes.size() - at) / 8) return false;
+                dst.kind = FrameValue::Kind::Array;
+                dst.arrayVal.resize(static_cast<size_t>(n));
+                for (u64 i = 0; i < n; ++i) {
+                    dst.arrayVal[static_cast<size_t>(i)].kind = FrameValue::Kind::Double;
+                    dst.arrayVal[static_cast<size_t>(i)].dblVal = readF64LE(bytes.data() + at);
+                    at += 8;
+                }
+                return true;
+            }
+            case 14: { // Zigzag i32 vector (>=3)
+                u64 n = 0;
+                if (!readUint(n) || n > bytes.size() - at) return false;
+                dst.kind = FrameValue::Kind::Array;
+                dst.arrayVal.resize(static_cast<size_t>(n));
+                for (u64 i = 0; i < n; ++i) {
+                    u64 word = 0;
+                    if (!readUint(word) || word > 0xFFFFFFFFull) return false;
+                    const u32 w = static_cast<u32>(word);
+                    const i32 s = static_cast<i32>((w >> 1) ^ (~(w & 1u) + 1u));
+                    dst.arrayVal[static_cast<size_t>(i)].kind = FrameValue::Kind::Int;
+                    dst.arrayVal[static_cast<size_t>(i)].intVal = s;
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    };
+
+    if (!visit(visit, out, 0) || at != bytes.size()) {
+        if (outError) *outError = "Failed to decode FrameValue binary tree";
+        return false;
+    }
+    return true;
+}
+
+bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError) {
+    outBytes.clear();
+    std::unordered_map<std::string, u64> strings;
+
+    auto writeUint = [&](u64 n) {
+        do {
+            u8 b = static_cast<u8>(n & 0x7Fu);
+            n >>= 7;
+            if (n) b |= 0x80u;
+            outBytes.push_back(b);
+        } while (n);
+    };
+    auto writeText = [&](const std::string& s) {
+        auto it = strings.find(s);
+        if (it != strings.end()) {
+            outBytes.push_back(8);
+            writeUint(it->second);
+            return;
+        }
+        const u64 id = strings.size();
+        strings.emplace(s, id);
+        outBytes.push_back(7);
+        writeUint(s.size());
+        outBytes.insert(outBytes.end(), reinterpret_cast<const u8*>(s.data()),
+                        reinterpret_cast<const u8*>(s.data()) + s.size());
+    };
+
+    auto visit = [&](auto& self, const FrameValue& v, int depth) -> bool {
+        if (depth > 128) return false;
+        switch (v.kind) {
+            case FrameValue::Kind::Null:      outBytes.push_back(0); return true;
+            case FrameValue::Kind::Undefined: outBytes.push_back(1); return true;
+            case FrameValue::Kind::Bool:      outBytes.push_back(v.boolVal ? 3 : 2); return true;
+            case FrameValue::Kind::Int:
+                if (v.intVal >= 0) {
+                    outBytes.push_back(4);
+                    writeUint(static_cast<u64>(v.intVal));
+                } else {
+                    outBytes.push_back(5);
+                    writeUint(static_cast<u64>(-(v.intVal + 1)));
+                }
+                return true;
+            case FrameValue::Kind::Double:
+                outBytes.push_back(6);
+                writeF64LE(outBytes, v.dblVal);
+                return true;
+            case FrameValue::Kind::String:
+                writeText(v.strVal);
+                return true;
+            case FrameValue::Kind::TypedBytes:
+                outBytes.push_back(11);
+                outBytes.push_back(v.typedVal.arrayKind);
+                writeUint(v.typedVal.bytes.size());
+                outBytes.insert(outBytes.end(), v.typedVal.bytes.begin(), v.typedVal.bytes.end());
+                return true;
+            case FrameValue::Kind::Array:
+                outBytes.push_back(9);
+                writeUint(v.arrayVal.size());
+                for (const auto& item : v.arrayVal) {
+                    if (!self(self, item, depth + 1)) return false;
+                }
+                return true;
+            case FrameValue::Kind::Object:
+                outBytes.push_back(10);
+                writeUint(v.objectVal.size());
+                for (const auto& [k, item] : v.objectVal) {
+                    writeText(k);
+                    if (!self(self, item, depth + 1)) return false;
+                }
+                return true;
+        }
+        return false;
+    };
+
+    if (!visit(visit, value, 0)) {
+        if (outError) *outError = "Failed to encode FrameValue binary tree";
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Exact HASH Prediction Transforms (bit-exact match to index.html prepare/restore)
+// ============================================================================
+
+bool preparePredict(std::span<const u8> raw, RecordType type, std::vector<u8>& out) {
+    out.clear();
+    if (raw.size() % 4 != 0) return false;
+    const u32 n = static_cast<u32>(raw.size() / 4);
+
+    if (type == RecordType::Float32) {
+        out.resize(4u + raw.size());
+        std::memcpy(out.data(), &n, 4);
+        const size_t o0 = 4, o1 = 4 + n, o2 = 4 + n * 2, o3 = 4 + n * 3;
+        u32 prev[3]{0, 0, 0};
+        for (u32 i = 0; i < n; ++i) {
+            const u32 a = i % 3u;
+            const u32 w = readU32LE(raw.data() + i * 4);
+            const u32 d = w ^ prev[a];
+            prev[a] = w;
+            out[o0 + i] = static_cast<u8>(d & 0xFFu);
+            out[o1 + i] = static_cast<u8>((d >> 8) & 0xFFu);
+            out[o2 + i] = static_cast<u8>((d >> 16) & 0xFFu);
+            out[o3 + i] = static_cast<u8>((d >> 24) & 0xFFu);
+        }
+        return true;
+    }
+
+    if (type == RecordType::Uint32) {
+        out.reserve(4u + n * 2u);
+        writeU32LE(out, n);
+        u32 lastAnchor = 0, anchor = 0, phase = 0;
+        for (u32 i = 0; i < n; ++i) {
+            const u32 word = readU32LE(raw.data() + i * 4);
+            const u32 predictor = phase ? anchor : lastAnchor;
+            const i32 diff = static_cast<i32>(word - predictor);
+            u32 z = (static_cast<u32>(diff) << 1) ^ static_cast<u32>(diff >> 31);
+            while (z >= 128u) {
+                out.push_back(static_cast<u8>((z & 0x7Fu) | 0x80u));
+                z >>= 7;
+            }
+            out.push_back(static_cast<u8>(z));
+            if (phase == 0) {
+                anchor = lastAnchor = word;
+                phase = 1;
+            } else if (phase == 1) {
+                phase = 2;
+            } else {
+                phase = 0;
+            }
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8>& out, std::string* outError) {
+    out.clear();
+    if (encoded.size() < 4) {
+        if (outError) *outError = "Truncated HASH prediction";
+        return false;
+    }
+    const u32 n = readU32LE(encoded.data());
+
+    if (type == RecordType::Float32) {
+        if (encoded.size() != 4u + static_cast<size_t>(n) * 4u) {
+            if (outError) *outError = "Invalid HASH Float32 prediction length";
+            return false;
+        }
+        out.resize(static_cast<size_t>(n) * 4u);
+        const size_t o0 = 4, o1 = 4 + n, o2 = 4 + n * 2, o3 = 4 + n * 3;
+        u32 prev[3]{0, 0, 0};
+        for (u32 i = 0; i < n; ++i) {
+            const u32 a = i % 3u;
+            const u32 d = static_cast<u32>(encoded[o0 + i]) |
+                          (static_cast<u32>(encoded[o1 + i]) << 8) |
+                          (static_cast<u32>(encoded[o2 + i]) << 16) |
+                          (static_cast<u32>(encoded[o3 + i]) << 24);
+            const u32 w = prev[a] ^ d;
+            prev[a] = w;
+            if ((w & 0x7F800000u) == 0x7F800000u) {
+                if (outError) *outError = "Non-finite Float32 in HASH geometry";
+                return false;
+            }
+            std::memcpy(out.data() + static_cast<size_t>(i) * 4u, &w, 4);
+        }
+        return true;
+    }
+
+    if (type == RecordType::Uint32) {
+        if (n > encoded.size() - 4) {
+            if (outError) *outError = "Truncated HASH Uint32 prediction";
+            return false;
+        }
+        out.resize(static_cast<size_t>(n) * 4u);
+        size_t at = 4;
+        u32 lastAnchor = 0, anchor = 0, phase = 0;
+        for (u32 i = 0; i < n; ++i) {
+            if (at >= encoded.size()) {
+                if (outError) *outError = "Truncated HASH Uint32 varint";
+                return false;
+            }
+            u32 z = 0;
+            u32 shift = 0;
+            bool done = false;
+            for (int k = 0; k < 5; ++k) {
+                if (at >= encoded.size()) return false;
+                const u8 b = encoded[at++];
+                if (k == 4 && (b & 0xF0u)) return false;
+                z |= static_cast<u32>(b & 0x7Fu) << shift;
+                if (b < 128u) {
+                    if (k > 0 && b == 0) return false;
+                    done = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if (!done) return false;
+            const i32 delta = static_cast<i32>((z >> 1) ^ (~(z & 1u) + 1u));
+            const u32 word  = (phase ? anchor : lastAnchor) + static_cast<u32>(delta);
+            std::memcpy(out.data() + static_cast<size_t>(i) * 4u, &word, 4);
+            if (phase == 0) {
+                anchor = lastAnchor = word;
+                phase = 1;
+            } else if (phase == 1) {
+                phase = 2;
+            } else {
+                phase = 0;
+            }
+        }
+        if (at != encoded.size()) {
+            if (outError) *outError = "Trailing HASH Uint32 prediction bytes";
+            return false;
+        }
+        return true;
+    }
+
+    if (outError) *outError = "Unsupported HASH prediction type";
+    return false;
+}
+
+// ============================================================================
+// Binary HASH File Reader & Writer
+// ============================================================================
+
+bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::string* outError) {
+    outDoc = HashDocument{};
+    if (bytes.size() < 26) {
+        if (outError) *outError = "Empty or truncated HASH file";
+        return false;
+    }
+
+    struct IndexedRow {
+        Guid128    id{};
+        RecordType type     = RecordType::Bytes;
+        u16        encoding = 0;
+        size_t     offset   = 0;
+        size_t     length   = 0;
+        bool       unsupported = false;
+    };
+
+    std::unordered_map<Guid128, IndexedRow, Guid128Hash> index;
+    size_t at = 0;
+    while (at < bytes.size()) {
+        if (bytes.size() - at < 26) {
+            if (outError) *outError = "Truncated HASH header";
+            return false;
+        }
+        const u16 enc = readU16LE(bytes.data() + at);
+        const u16 base = enc & 0xFFu;
+        const Guid128 id = Guid128::fromWireBytes(bytes.data() + at + 2);
+        const u64 len64 = readU64LE(bytes.data() + at + 18);
+        if (len64 > bytes.size() - at - 26) {
+            if (outError) *outError = "Invalid HASH record size";
+            return false;
+        }
+        if (index.contains(id)) {
+            if (outError) *outError = "Duplicate HASH record ID";
+            return false;
+        }
+        const bool unsupported =
+            !isValidBaseType(base) ||
+            (enc & ~(255u | kFlagZip | kFlagPredict | kFlagChunked)) != 0 ||
+            ((enc & kFlagChunked) ? ((enc & (kFlagZip | kFlagPredict)) != 0)
+                                  : ((enc & kFlagPredict) && (!(enc & kFlagZip) || (base != 3 && base != 5))));
+        index.emplace(id, IndexedRow{
+            id, static_cast<RecordType>(base), enc, at + 26, static_cast<size_t>(len64), unsupported
+        });
+        at += 26 + static_cast<size_t>(len64);
+    }
+    outDoc.totalRecordCount = index.size();
+
+    auto readRowPayload = [&](const IndexedRow& row, std::vector<u8>& outRaw) -> bool {
+        outRaw.clear();
+        if (row.unsupported) return false;
+        const std::span<const u8> slice(bytes.data() + row.offset, row.length);
+
+        if (row.encoding & kFlagChunked) {
+            if (slice.size() < 16) return false;
+            const u64 rawLen = readU64LE(slice.data());
+            const u32 blockRawBytes = readU32LE(slice.data() + 8);
+            const u32 blockCount    = readU32LE(slice.data() + 12);
+            const u32 width         = typeWidth(row.type);
+            if (width == 0 || (rawLen % width) != 0 || blockRawBytes == 0 || (blockRawBytes % width) != 0) return false;
+            if (16ull + static_cast<u64>(blockCount) * 8ull > slice.size()) return false;
+            outRaw.resize(static_cast<size_t>(rawLen));
+            size_t fileAt = 16u + static_cast<size_t>(blockCount) * 8u;
+            size_t rawAt  = 0;
+            for (u32 b = 0; b < blockCount; ++b) {
+                const u32 storedLen = readU32LE(slice.data() + 16 + b * 8);
+                const u32 bFlags    = readU32LE(slice.data() + 20 + b * 8);
+                const size_t expectedRaw = static_cast<size_t>(std::min<u64>(blockRawBytes, rawLen - rawAt));
+                if (fileAt + storedLen > slice.size()) return false;
+                const std::span<const u8> bSlice(slice.data() + fileAt, storedLen);
+                std::vector<u8> tmp, restored;
+                if (bFlags & kFlagZip) {
+                    if (!io::gzipDecompress(bSlice, tmp, expectedRaw * 2 + 64, outError)) return false;
+                    if (bFlags & kFlagPredict) {
+                        if (!restorePredict(tmp, row.type, restored, outError)) return false;
+                        tmp.swap(restored);
+                    }
+                    if (tmp.size() != expectedRaw) return false;
+                    std::memcpy(outRaw.data() + rawAt, tmp.data(), expectedRaw);
+                } else {
+                    if (storedLen != expectedRaw) return false;
+                    std::memcpy(outRaw.data() + rawAt, bSlice.data(), expectedRaw);
+                }
+                fileAt += storedLen;
+                rawAt  += expectedRaw;
+            }
+            return fileAt == slice.size();
+        }
+
+        std::vector<u8> tmp;
+        if (row.encoding & kFlagZip) {
+            if (!io::gzipDecompress(slice, tmp, 0, outError)) return false;
+        } else {
+            tmp.assign(slice.begin(), slice.end());
+        }
+        if (row.encoding & kFlagPredict) {
+            if (!restorePredict(tmp, row.type, outRaw, outError)) return false;
+        } else {
+            outRaw = std::move(tmp);
+        }
+        const u32 width = typeWidth(row.type);
+        return width > 0 && (outRaw.size() % width) == 0;
+    };
+
+    auto readTyped = [&](Guid128 id, RecordType expectedType, std::vector<u8>& outRaw) -> bool {
+        auto it = index.find(id);
+        if (it == index.end()) return false;
+        if (it->second.type != expectedType) return false;
+        return readRowPayload(it->second, outRaw);
+    };
+
+    auto readIds = [&](Guid128 id, std::vector<Guid128>& outIds) -> bool {
+        std::vector<u8> raw;
+        if (!readTyped(id, RecordType::Ids, raw)) return false;
+        const size_t n = raw.size() / 16;
+        outIds.resize(n);
+        for (size_t i = 0; i < n; ++i) outIds[i] = Guid128::fromWireBytes(raw.data() + i * 16);
+        return true;
+    };
+
+    auto readF64Vec = [&](Guid128 id, std::vector<f64>& outVec) -> bool {
+        std::vector<u8> raw;
+        if (!readTyped(id, RecordType::Float64, raw)) return false;
+        const size_t n = raw.size() / 8;
+        outVec.resize(n);
+        if (n > 0) std::memcpy(outVec.data(), raw.data(), n * 8);
+        return true;
+    };
+
+    auto readText = [&](Guid128 id, std::string& outStr) -> bool {
+        std::vector<u8> raw;
+        if (!readTyped(id, RecordType::Text, raw)) return false;
+        outStr.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
+        return true;
+    };
+
+    // 1. Validate schema version == 1
+    {
+        std::vector<u8> verRaw;
+        if (!readTyped(K::version, RecordType::Uint32, verRaw) || verRaw.size() != 4) {
+            if (outError) *outError = "Missing or invalid HASH schema version";
+            return false;
+        }
+        outDoc.schemaVersion = readU32LE(verRaw.data());
+        if (outDoc.schemaVersion != 1) {
+            if (outError) *outError = "Unsupported HASH schema version";
+            return false;
+        }
+    }
+
+    // 2. Global optional records
+    readF64Vec(K::camera, outDoc.camera);
+    {
+        std::vector<u8> uRaw;
+        if (readTyped(K::units, RecordType::Bytes, uRaw) && uRaw.size() >= 2) {
+            outDoc.units = {uRaw[0], uRaw[1]};
+            outDoc.hasUnits = true;
+        }
+    }
+    {
+        std::vector<u8> gRaw;
+        if (readTyped(K::parameters, RecordType::Value, gRaw)) {
+            FrameValue gv{};
+            if (decodeFrameValue(gRaw, gv)) outDoc.globalParameters = std::move(gv);
+        }
+    }
+
+    // 3. Materials library
+    std::vector<Guid128> matIds;
+    if (readIds(K::materials, matIds)) {
+        outDoc.materials.reserve(matIds.size());
+        for (Guid128 uid : matIds) {
+            HashMaterial m{};
+            m.uid = uid;
+            readText(address(uid, K::name), m.name);
+            readF64Vec(address(uid, K::parameters), m.params);
+            readIds(address(uid, K::maps), m.maps);
+            outDoc.materials.push_back(std::move(m));
+        }
+    }
+
+    // 4. Objects list (K::all)
+    std::vector<Guid128> objIds;
+    if (!readIds(K::all, objIds)) {
+        if (outError) *outError = "Missing HASH object list (K.all)";
+        return false;
+    }
+    outDoc.objects.reserve(objIds.size());
+
+    for (Guid128 oid : objIds) {
+        HashObject obj{};
+        obj.id = oid;
+
+        std::vector<u8> tmp;
+        if (readTyped(address(oid, K::type), RecordType::Bytes, tmp) && tmp.size() == 1) {
+            obj.type = tmp[0];
+        }
+        if (!readText(address(oid, K::name), obj.name)) {
+            obj.name = (obj.type == 0) ? "Scene" : "Mesh";
+        }
+        std::vector<Guid128> parents;
+        if (readIds(address(oid, K::parent), parents) && parents.size() == 1) {
+            obj.parent = parents[0];
+        }
+        if (readTyped(address(oid, K::flags), RecordType::Bytes, tmp) && tmp.size() == 1) {
+            obj.flags = tmp[0];
+        }
+
+        std::vector<f64> f64buf;
+        if (readF64Vec(address(oid, K::matrix), f64buf) && f64buf.size() == 12) {
+            obj.matrix = unpackFrameMatrix12(f64buf);
+            obj.hasMatrix = true;
+        }
+        if (readF64Vec(address(oid, K::pivot), f64buf) && f64buf.size() == 12) {
+            obj.pivot = unpackFrameMatrix12(f64buf);
+            obj.hasPivot = true;
+        }
+        readF64Vec(address(oid, K::projection), obj.projection);
+        readF64Vec(address(oid, K::light), obj.light);
+
+        // Geometry positions + indices
+        if (readTyped(address(oid, K::positions), RecordType::Float32, tmp) && !tmp.empty()) {
+            obj.positions.resize(tmp.size() / 4);
+            std::memcpy(obj.positions.data(), tmp.data(), tmp.size());
+        }
+        if (readTyped(address(oid, K::indices), RecordType::Uint32, tmp) && !tmp.empty()) {
+            obj.indices.resize(tmp.size() / 4);
+            std::memcpy(obj.indices.data(), tmp.data(), tmp.size());
+        }
+
+        // Spline blob (K::spline)
+        if (readTyped(address(oid, K::spline), RecordType::Bytes, tmp) && !tmp.empty()) {
+            SplineAuthoringBlob sb{};
+            if (decodeSplineBlob(tmp, sb)) obj.spline = std::move(sb);
+        }
+
+        // Object parameters (RecordType::Value = 8)
+        if (readTyped(address(oid, K::parameters), RecordType::Value, tmp) && !tmp.empty()) {
+            FrameValue pv{};
+            if (decodeFrameValue(tmp, pv)) obj.parameters = std::move(pv);
+        }
+
+        // Object tags (material references & imported UVs)
+        std::vector<Guid128> tagIds;
+        if (readIds(address(oid, K::tags), tagIds)) {
+            for (Guid128 tid : tagIds) {
+                std::vector<Guid128> matRefs;
+                if (readIds(address(tid, K::material), matRefs) && matRefs.size() == 1) {
+                    obj.materialTags.push_back(matRefs[0]);
+                } else if (obj.uv.empty() && readTyped(address(tid, K::uv), RecordType::Float32, tmp) && !tmp.empty()) {
+                    obj.uv.resize(tmp.size() / 4);
+                    std::memcpy(obj.uv.data(), tmp.data(), tmp.size());
+                }
+            }
+        }
+
+        outDoc.objects.push_back(std::move(obj));
+    }
+
+    return true;
+}
+
+bool loadHashFile(const std::filesystem::path& path, HashDocument& outDoc, std::string* outError) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) {
+        if (outError) *outError = "Cannot open HASH file: " + path.string();
+        return false;
+    }
+    const auto sz = f.tellg();
+    if (sz <= 0) {
+        if (outError) *outError = "Empty HASH file: " + path.string();
+        return false;
+    }
+    std::vector<u8> bytes(static_cast<size_t>(sz));
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(bytes.data()), sz);
+    if (!f) {
+        if (outError) *outError = "Failed to read HASH file: " + path.string();
+        return false;
+    }
+    return decodeHashBytes(bytes, outDoc, outError);
+}
+
+bool encodeHashRecords(std::span<const RawHashRecord> records, std::vector<u8>& outBytes, bool compress) {
+    outBytes.clear();
+    for (const auto& rec : records) {
+        const std::span<const u8> raw = rec.payload;
+        u16 enc = static_cast<u16>(rec.type);
+        std::vector<u8> best;
+        bool useBest = false;
+
+        if (compress && raw.size() >= 128 &&
+            !(rec.type == RecordType::Bytes && isPrecompressedImage(raw))) {
+            std::vector<u8> zipped;
+            if (io::gzipCompress(raw, zipped) && zipped.size() < raw.size()) {
+                best = std::move(zipped);
+                enc = static_cast<u16>(rec.type) | kFlagZip;
+                useBest = true;
+            }
+            if (rec.type == RecordType::Float32 || rec.type == RecordType::Uint32) {
+                std::vector<u8> pred, predZip;
+                if (preparePredict(raw, rec.type, pred) && io::gzipCompress(pred, predZip)) {
+                    const size_t curBest = useBest ? best.size() : raw.size();
+                    if (predZip.size() < curBest) {
+                        best = std::move(predZip);
+                        enc = static_cast<u16>(rec.type) | kFlagZip | kFlagPredict;
+                        useBest = true;
+                    }
+                }
+            }
+        }
+
+        const u8* ptr = useBest ? best.data() : raw.data();
+        const size_t len = useBest ? best.size() : raw.size();
+        writeHeader(outBytes, enc, rec.id, static_cast<u64>(len));
+        outBytes.insert(outBytes.end(), ptr, ptr + len);
+    }
+    return true;
+}
+
+bool saveHashFile(const std::filesystem::path& path,
+                  std::span<const RawHashRecord> records,
+                  bool compress,
+                  std::string* outError) {
+    std::vector<u8> bytes;
+    if (!encodeHashRecords(records, bytes, compress)) {
+        if (outError) *outError = "Failed to encode HASH records";
+        return false;
+    }
+    std::ofstream f(path, std::ios::binary);
+    if (!f.is_open()) {
+        if (outError) *outError = "Cannot open output HASH file: " + path.string();
+        return false;
+    }
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return static_cast<bool>(f);
+}
+
+// ============================================================================
+// High-level SceneStore <-> HASH Bridges
+// ============================================================================
+
+u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct) {
+    const f64 h = std::fmod(std::fmod(hDeg, 360.0) + 360.0, 360.0) / 360.0;
+    const f64 s = std::clamp(sPct * 0.01, 0.0, 1.0);
+    const f64 l = std::clamp(lPct * 0.01, 0.0, 1.0);
+    auto hue2rgb = [](f64 p, f64 q, f64 t) -> f64 {
+        if (t < 0.0) t += 1.0;
+        if (t > 1.0) t -= 1.0;
+        if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+        if (t < 0.5) return q;
+        if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        return p;
+    };
+    f64 r = l, g = l, b = l;
+    if (s > 1e-6) {
+        const f64 q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+        const f64 p = 2.0 * l - q;
+        r = hue2rgb(p, q, h + 1.0 / 3.0);
+        g = hue2rgb(p, q, h);
+        b = hue2rgb(p, q, h - 1.0 / 3.0);
+    }
+    const f64 a = 1.0 - std::clamp(opacityPct * 0.01, 0.0, 1.0);
+    return packRgba8Float(static_cast<f32>(r), static_cast<f32>(g), static_cast<f32>(b), static_cast<f32>(a));
+}
+
+bool importHashToScene(const HashDocument& doc,
+                       SceneStore& scene,
+                       std::vector<CanonicalMesh>& outMeshes,
+                       JobSystem& jobs,
+                       HashImportResult& outResult,
+                       f64 mmToSceneScale) {
+    outResult = HashImportResult{};
+    scene.clear();
+    outMeshes.clear();
+
+    std::unordered_map<Guid128, const HashMaterial*, Guid128Hash> matByUid;
+    for (const auto& m : doc.materials) matByUid[m.uid] = &m;
+
+    // Identify spline_patch children so spline_patch generators can consume their child spline cages
+    std::unordered_map<Guid128, std::vector<const HashObject*>, Guid128Hash> childrenByParent;
+    for (const auto& obj : doc.objects) {
+        if (obj.parent.isValid()) childrenByParent[obj.parent].push_back(&obj);
+    }
+
+    // Topological order: parents before children
+    std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
+    for (size_t i = 0; i < doc.objects.size(); ++i) objIdxById[doc.objects[i].id] = i;
+
+    std::vector<size_t> order;
+    order.reserve(doc.objects.size());
+    std::vector<u8> visited(doc.objects.size(), 0);
+    auto dfs = [&](auto& self, size_t idx) -> void {
+        if (visited[idx]) return;
+        visited[idx] = 1;
+        const Guid128 p = doc.objects[idx].parent;
+        if (p.isValid()) {
+            auto it = objIdxById.find(p);
+            if (it != objIdxById.end() && visited[it->second] == 0) self(self, it->second);
+        }
+        visited[idx] = 2;
+        order.push_back(idx);
+    };
+    for (size_t i = 0; i < doc.objects.size(); ++i) dfs(dfs, i);
+
+    std::unordered_map<Guid128, EntityId, Guid128Hash> entityByGuid;
+    for (size_t idx : order) {
+        const HashObject& obj = doc.objects[idx];
+        u32 meshIdx = kInvalidU32;
+        BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 0.0f};
+
+        if (!obj.positions.empty() && !obj.indices.empty()) {
+            CanonicalMesh cm{};
+            cm.name = obj.name;
+            const size_t vc = obj.positions.size() / 3;
+            cm.positions.resize(vc);
+            for (size_t v = 0; v < vc; ++v) {
+                cm.positions[v] = {
+                    static_cast<f32>(static_cast<f64>(obj.positions[v * 3 + 0]) * mmToSceneScale),
+                    static_cast<f32>(static_cast<f64>(obj.positions[v * 3 + 1]) * mmToSceneScale),
+                    static_cast<f32>(static_cast<f64>(obj.positions[v * 3 + 2]) * mmToSceneScale)
+                };
+            }
+            cm.indices = obj.indices;
+            if (obj.parameters) {
+                if (const FrameValue* ca = obj.parameters->findKey("creaseAngle")) {
+                    cm.creaseAngleDeg = static_cast<f32>(ca->asNumber(44.0));
+                }
+            }
+            cm.computeSmoothNormals();
+            cm.recomputeBounds();
+            localSphere = cm.sphere;
+            meshIdx = static_cast<u32>(outMeshes.size());
+            outMeshes.push_back(std::move(cm));
+            ++outResult.importedMeshes;
+        } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::SplinePatch) {
+            // Evaluate spline_patch from either its own embedded cage (e.g. unique-patches.hash)
+            // or its child spline cages using SYNC-001 SplinePatch evaluator.
+            u32 subdiv = 6;
+            if (auto fs = obj.spline->findNumberParam("fsubdivision")) {
+                const i32 s = static_cast<i32>(std::lround(*fs));
+                if (s > 0) subdiv = static_cast<u32>(std::clamp(s, 1, 32));
+            }
+            PatchUvTable puv{};
+            const bool hasPuv = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, puv);
+            auto tryEvalCage = [&](const SplineCageData& cageData) -> bool {
+                CanonicalMesh cm{};
+                SplinePatchOptions opts{};
+                opts.subdiv  = subdiv;
+                opts.patchUV = hasPuv ? &puv : nullptr;
+                if (evaluateSplinePatch(cageData, opts, cm)) {
+                    for (Vec3f& p : cm.positions) p = p * static_cast<f32>(mmToSceneScale);
+                    cm.recomputeBounds();
+                    cm.name = obj.name;
+                    localSphere = cm.sphere;
+                    meshIdx = static_cast<u32>(outMeshes.size());
+                    outMeshes.push_back(std::move(cm));
+                    ++outResult.evaluatedSplines;
+                    ++outResult.importedMeshes;
+                    return true;
+                }
+                return false;
+            };
+            bool evaluated = false;
+            if (obj.spline->data.has_value()) {
+                evaluated = tryEvalCage(*obj.spline->data);
+            }
+            if (!evaluated) {
+                auto itKids = childrenByParent.find(obj.id);
+                if (itKids != childrenByParent.end()) {
+                    for (const HashObject* child : itKids->second) {
+                        if (child->spline.has_value() && child->spline->data.has_value()) {
+                            if (tryEvalCage(*child->spline->data)) break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Convert Float64 transform translation into target scene units (linear 3x3 stays scale-invariant)
+        Mat4d local = obj.matrix;
+        local.m[12] *= mmToSceneScale;
+        local.m[13] *= mmToSceneScale;
+        local.m[14] *= mmToSceneScale;
+        Mat4d pivot = obj.pivot;
+        pivot.m[12] *= mmToSceneScale;
+        pivot.m[13] *= mmToSceneScale;
+        pivot.m[14] *= mmToSceneScale;
+
+        EntityCreateDesc desc{};
+        desc.name        = obj.name;
+        desc.guid        = obj.id;
+        desc.local       = local;
+        desc.pivot       = pivot;
+        desc.meshIndex   = meshIdx;
+        desc.localSphere = localSphere;
+        desc.flags       = (obj.flags & 1u) ? kEntityVisible : 0u;
+        if (obj.parent.isValid()) {
+            auto pit = entityByGuid.find(obj.parent);
+            if (pit != entityByGuid.end()) desc.parent = pit->second;
+        }
+
+        // Apply primary material if bound
+        if (!obj.materialTags.empty()) {
+            auto mit = matByUid.find(obj.materialTags.back());
+            if (mit != matByUid.end() && mit->second->params.size() >= 7) {
+                const auto& mp = mit->second->params;
+                desc.colorRgba8 = frameHslToRgba8(mp[0], mp[1], mp[2], mp[6]);
+                desc.roughness8 = static_cast<u8>(std::clamp(std::lround(mp[4] * 2.55), 0l, 255l));
+                desc.metallic8  = static_cast<u8>(std::clamp(std::lround(mp[5] * 2.55), 0l, 255l));
+                const f64 opac = mp[6];
+                const f64 sss  = mp.size() > 18 ? mp[18] : 0.0;
+                if (opac > 1.0) desc.matType = 1;      // Smart Glass
+                else if (sss > 1.0) desc.matType = 2;  // Smart SSS
+            }
+        }
+
+        const EntityId eid = scene.createEntity(desc);
+        entityByGuid[obj.id] = eid;
+        ++outResult.importedEntities;
+        if (meshIdx == kInvalidU32) ++outResult.skippedEmptyNodes;
+    }
+
+    scene.evaluateHierarchy(jobs);
+
+    // Compute world bounds of imported meshes
+    for (u32 i = 0; i < scene.count(); ++i) {
+        if (scene.meshIndices()[i] == kInvalidU32) continue;
+        const auto& ls = scene.localSpheres()[i];
+        const Mat4d& w = scene.worldTransforms()[i];
+        const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
+        const f32 r = static_cast<f32>(static_cast<f64>(ls.r) * w.maxAxisScale());
+        outResult.worldBounds.expand(Vec3f{static_cast<f32>(wc.x) - r, static_cast<f32>(wc.y) - r, static_cast<f32>(wc.z) - r});
+        outResult.worldBounds.expand(Vec3f{static_cast<f32>(wc.x) + r, static_cast<f32>(wc.y) + r, static_cast<f32>(wc.z) + r});
+    }
+    return true;
+}
+
+bool exportSceneToHash(const SceneStore& scene,
+                       std::span<const CanonicalMesh> meshes,
+                       std::vector<u8>& outBytes,
+                       f64 sceneToMmScale,
+                       bool compress) {
+    std::vector<RawHashRecord> recs;
+    const u32 n = scene.count();
+    recs.reserve(static_cast<size_t>(n) * 6u + 4u);
+
+    auto addU32 = [&](Guid128 id, u32 val) {
+        RawHashRecord r{id, RecordType::Uint32, 0, {}};
+        r.payload.resize(4);
+        std::memcpy(r.payload.data(), &val, 4);
+        recs.push_back(std::move(r));
+    };
+    auto addU8 = [&](Guid128 id, u8 val) {
+        recs.push_back(RawHashRecord{id, RecordType::Bytes, 0, {val}});
+    };
+    auto addText = [&](Guid128 id, const std::string& s) {
+        recs.push_back(RawHashRecord{id, RecordType::Text, 0,
+            std::vector<u8>(reinterpret_cast<const u8*>(s.data()), reinterpret_cast<const u8*>(s.data()) + s.size())});
+    };
+    auto addIds = [&](Guid128 id, std::span<const Guid128> ids) {
+        RawHashRecord r{id, RecordType::Ids, 0, {}};
+        r.payload.resize(ids.size() * 16);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i].toWireBytes(r.payload.data() + i * 16);
+        recs.push_back(std::move(r));
+    };
+    auto addF64 = [&](Guid128 id, std::span<const f64> vals) {
+        RawHashRecord r{id, RecordType::Float64, 0, {}};
+        r.payload.resize(vals.size() * 8);
+        if (!vals.empty()) std::memcpy(r.payload.data(), vals.data(), vals.size() * 8);
+        recs.push_back(std::move(r));
+    };
+
+    // Header global records: K::version = 1, K::all = guids, K::units = [2, 2] (mm)
+    addU32(K::version, 1u);
+    addIds(K::all, scene.guids());
+    recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {2, 2}});
+
+    const auto& guids    = scene.guids();
+    const auto& parents  = scene.parentSlots();
+    const auto& locals   = scene.localTransforms();
+    const auto& pivots   = scene.localPivots();
+    const auto& meshIdxs = scene.meshIndices();
+    const auto& flags    = scene.flags();
+    const auto& names    = scene.names();
+    const auto& colors   = scene.colors();
+    const auto& roughs   = scene.roughness();
+    const auto& metals   = scene.metallic();
+    const auto& matTypes = scene.matTypes();
+
+    // Deduplicate unique material states into canonical Frame material library records
+    auto rgba8ToHsl = [](u32 rgba, f64& outH, f64& outS, f64& outL, f64& outOpacPct) {
+        const f64 r = static_cast<f64>(rgba & 0xFFu) / 255.0;
+        const f64 g = static_cast<f64>((rgba >> 8) & 0xFFu) / 255.0;
+        const f64 b = static_cast<f64>((rgba >> 16) & 0xFFu) / 255.0;
+        const f64 a = static_cast<f64>((rgba >> 24) & 0xFFu) / 255.0;
+        const f64 mx = std::max({r, g, b});
+        const f64 mn = std::min({r, g, b});
+        const f64 d  = mx - mn;
+        outL = (mx + mn) * 0.5;
+        if (d < 1e-9) {
+            outH = 0.0;
+            outS = 0.0;
+        } else {
+            outS = (outL > 0.5) ? d / (2.0 - mx - mn) : d / (mx + mn);
+            if (mx == r)      outH = (g - b) / d + (g < b ? 6.0 : 0.0);
+            else if (mx == g) outH = (b - r) / d + 2.0;
+            else              outH = (r - g) / d + 4.0;
+            outH *= 60.0;
+        }
+        outS *= 100.0;
+        outL *= 100.0;
+        outOpacPct = std::clamp((1.0 - a) * 100.0, 0.0, 100.0);
+    };
+
+    std::unordered_map<u64, Guid128> matGuidByKey;
+    std::vector<Guid128> matOrder;
+    std::vector<Guid128> entityMatGuid(n);
+    for (u32 i = 0; i < n; ++i) {
+        const u64 key = (static_cast<u64>(colors[i]) << 32) |
+                        (static_cast<u64>(roughs[i]) << 16) |
+                        (static_cast<u64>(metals[i]) << 8) |
+                        static_cast<u64>(matTypes[i]);
+        auto it = matGuidByKey.find(key);
+        if (it == matGuidByKey.end()) {
+            const u64 idx = static_cast<u64>(matOrder.size() + 1);
+            const Guid128 mUid{0x4652414D454D4154ull ^ (idx * 0x9E3779B97F4A7C15ull), key ^ (idx * 0xBF58476D1CE4E5B9ull)};
+            matGuidByKey[key] = mUid;
+            matOrder.push_back(mUid);
+            entityMatGuid[i] = mUid;
+
+            addText(address(mUid, K::name), "Material " + std::to_string(matOrder.size()));
+            f64 h = 0.0, s = 0.0, l = 50.0, opac = 0.0;
+            rgba8ToHsl(colors[i], h, s, l, opac);
+            if (matTypes[i] == 1u && opac < 5.0) opac = 92.0; // Smart Glass
+            const f64 roughPct = static_cast<f64>(roughs[i]) / 2.55;
+            const f64 metalPct = static_cast<f64>(metals[i]) / 2.55;
+            const f64 ior      = (matTypes[i] == 1u) ? 1.52 : 1.5;
+            const f64 sssPct   = (matTypes[i] == 2u) ? 65.0 : 0.0;
+            const f64 sssRad   = (matTypes[i] == 2u) ? 2.5 : 0.0;
+            // Canonical 20-element frameMaterialKeys layout:
+            // [h, s, l, emm, rough, metal, opac, bump, alphaMode, alphaCutoff, ao, heightBump, normalY, mapScale, mapRot, mapOffX, mapOffY, ior, sss, sssRadius]
+            const std::array<f64, 20> mp{
+                h, s, l, 0.0, roughPct, metalPct, opac, 0.0,
+                0.0, 50.0, 100.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0,
+                ior, sssPct, sssRad
+            };
+            addF64(address(mUid, K::parameters), mp);
+        } else {
+            entityMatGuid[i] = it->second;
+        }
+    }
+    if (!matOrder.empty()) {
+        addIds(K::materials, matOrder);
+    }
+
+    for (u32 i = 0; i < n; ++i) {
+        const Guid128 oid = guids[i];
+        const u32 mIdx = meshIdxs[i];
+        const bool hasMesh = (mIdx != kInvalidU32 && mIdx < meshes.size() && !meshes[mIdx].positions.empty() && !meshes[mIdx].indices.empty());
+        const u8 objType = hasMesh ? 1u : 0u;
+
+        if (objType != 1u) addU8(address(oid, K::type), objType);
+        const std::string& nm = names[i];
+        if (!nm.empty() && nm != (objType == 0 ? "Scene" : "Mesh")) {
+            addText(address(oid, K::name), nm);
+        }
+        if (parents[i] != kInvalidU32 && parents[i] < n) {
+            const Guid128 pGuid = guids[parents[i]];
+            addIds(address(oid, K::parent), std::span<const Guid128>(&pGuid, 1));
+        }
+        const u8 hFlags = (flags[i] & kEntityVisible) ? 3u : 2u;
+        if (hFlags != 3u) addU8(address(oid, K::flags), hFlags);
+
+        Mat4d localMm = locals[i];
+        localMm.m[12] *= sceneToMmScale;
+        localMm.m[13] *= sceneToMmScale;
+        localMm.m[14] *= sceneToMmScale;
+        if (!isIdentityMat4d(localMm)) {
+            const auto packed = packFrameMatrix12(localMm);
+            addF64(address(oid, K::matrix), packed);
+        }
+
+        Mat4d pivotMm = pivots[i];
+        pivotMm.m[12] *= sceneToMmScale;
+        pivotMm.m[13] *= sceneToMmScale;
+        pivotMm.m[14] *= sceneToMmScale;
+        if (!isIdentityMat4d(pivotMm)) {
+            const auto packed = packFrameMatrix12(pivotMm);
+            addF64(address(oid, K::pivot), packed);
+        }
+
+        if (hasMesh) {
+            const Guid128 mUid = entityMatGuid[i];
+            if (mUid.isValid()) {
+                const Guid128 tagUid{oid.hi ^ 0x5441474D41544552ull, oid.lo ^ mUid.lo ^ 0xA5A55A5Au};
+                addIds(address(oid, K::tags), std::span<const Guid128>(&tagUid, 1));
+                addIds(address(tagUid, K::material), std::span<const Guid128>(&mUid, 1));
+            }
+            const CanonicalMesh& cm = meshes[mIdx];
+            RawHashRecord posRec{address(oid, K::positions), RecordType::Float32, 0, {}};
+            posRec.payload.resize(cm.positions.size() * 12);
+            for (size_t v = 0; v < cm.positions.size(); ++v) {
+                const f32 p[3] = {
+                    static_cast<f32>(static_cast<f64>(cm.positions[v].x) * sceneToMmScale),
+                    static_cast<f32>(static_cast<f64>(cm.positions[v].y) * sceneToMmScale),
+                    static_cast<f32>(static_cast<f64>(cm.positions[v].z) * sceneToMmScale)
+                };
+                std::memcpy(posRec.payload.data() + v * 12, p, 12);
+            }
+            recs.push_back(std::move(posRec));
+
+            RawHashRecord idxRec{address(oid, K::indices), RecordType::Uint32, 0, {}};
+            idxRec.payload.resize(cm.indices.size() * 4);
+            std::memcpy(idxRec.payload.data(), cm.indices.data(), cm.indices.size() * 4);
+            recs.push_back(std::move(idxRec));
+        }
+    }
+
+    return encodeHashRecords(recs, outBytes, compress);
+}
+
+} // namespace frame::hash

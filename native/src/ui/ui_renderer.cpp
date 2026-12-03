@@ -1,0 +1,165 @@
+#include "ui/ui_renderer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace frame::ui {
+
+namespace {
+struct UiPushConstants {
+    u32 quadsSrv;
+    u32 atlasSrv;
+    f32 invWidth;
+    f32 invHeight;
+};
+} // namespace
+
+bool UiRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
+    ctx_ = &ctx;
+    if (!textAtlas_.init(ctx)) return false;
+
+    auto vsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "ui_vs.dxil");
+    auto psBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "ui_ps.dxil");
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = ctx.globalRootSignature();
+    desc.VS = {vsBytes.data(), vsBytes.size()};
+    desc.PS = {psBytes.data(), psBytes.size()};
+
+    desc.BlendState.RenderTarget[0].BlendEnable           = TRUE;
+    desc.BlendState.RenderTarget[0].SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+    desc.BlendState.RenderTarget[0].DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+    desc.BlendState.RenderTarget[0].BlendOp               = D3D12_BLEND_OP_ADD;
+    desc.BlendState.RenderTarget[0].SrcBlendAlpha         = D3D12_BLEND_ONE;
+    desc.BlendState.RenderTarget[0].DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+    desc.BlendState.RenderTarget[0].BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+    desc.SampleMask                        = UINT_MAX;
+    desc.RasterizerState.FillMode          = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode          = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable   = FALSE;
+    desc.DepthStencilState.DepthEnable     = FALSE;
+    desc.PrimitiveTopologyType             = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets                  = 1;
+    desc.RTVFormats[0]                     = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc                        = {1, 0};
+
+    DX_CHECK(ctx.device()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&psoUi_)));
+    psoUi_->SetName(L"PsoNativeUiSdf");
+
+    for (u32 i = 0; i < gpu::kFramesInFlight; ++i) {
+        quadBuffers_[i] = ctx.createBuffer(
+            static_cast<u64>(kMaxQuads) * sizeof(GpuUiQuad),
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            L"UiQuadBuffer");
+        ctx.createBufferSrv(quadBuffers_[i], kMaxQuads, sizeof(GpuUiQuad), false);
+    }
+
+    quads_.reserve(1024);
+    return true;
+}
+
+void UiRenderer::shutdown() {
+    if (!ctx_) return;
+    ctx_->waitIdle();
+    for (auto& b : quadBuffers_) ctx_->destroyBuffer(b);
+    psoUi_.Reset();
+    textAtlas_.shutdown();
+    ctx_ = nullptr;
+}
+
+void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight) {
+    viewportW_ = std::max(viewportWidth, 1u);
+    viewportH_ = std::max(viewportHeight, 1u);
+    quads_.clear();
+}
+
+void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusPx,
+                          u32 borderRgba8, f32 borderWidthPx) {
+    if (quads_.size() >= kMaxQuads) return;
+    GpuUiQuad q{};
+    q.rectPx        = rectPx;
+    q.uvRect        = {0, 0, 1, 1};
+    q.clipRectPx    = clipPx;
+    q.colorRgba8    = fillRgba8;
+    q.borderRgba8   = borderRgba8;
+    q.radiusPx      = radiusPx;
+    q.borderWidthPx = borderWidthPx;
+    q.kindAndTex    = 0u;
+    quads_.push_back(q);
+}
+
+void UiRenderer::pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
+                          FontKind font, f32 sizePx, u32 colorRgba8) {
+    const u32 szInt = static_cast<u32>(std::lround(std::clamp(sizePx, 8.0f, 72.0f)));
+    const f32 baselineY = std::floor(yPx + static_cast<f32>(szInt) * 0.96f);
+    f32 penX = std::floor(xPx);
+
+    size_t pos = 0;
+    while (pos < utf8.size() && quads_.size() < kMaxQuads) {
+        const u32 cp = DirectWriteTextAtlas::nextUtf8(utf8, pos);
+        if (cp == 0) break;
+        const GlyphInfo& g = textAtlas_.getGlyph(cp, font, szInt);
+        if (g.widthPx > 0.0f && g.heightPx > 0.0f) {
+            const f32 gx = std::floor(penX + g.bearingX);
+            const f32 gy = std::floor(baselineY + g.bearingY);
+            GpuUiQuad q{};
+            q.rectPx     = {gx, gy, gx + g.widthPx, gy + g.heightPx};
+            q.uvRect     = {g.u0, g.v0, g.u1, g.v1};
+            q.clipRectPx = clipPx;
+            q.colorRgba8 = colorRgba8;
+            q.kindAndTex = 1u;
+            quads_.push_back(q);
+        }
+        penX += g.advanceX;
+    }
+}
+
+void UiRenderer::render(ID3D12GraphicsCommandList7* cmd,
+                        u32 frameIdx,
+                        ID3D12Resource* dstBackBuffer,
+                        D3D12_CPU_DESCRIPTOR_HANDLE dstRtv,
+                        bool transitionToPresent) {
+    textAtlas_.syncToGpu(cmd, frameIdx);
+
+    if (!quads_.empty()) {
+        const u32 count = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);
+        std::memcpy(quadBuffers_[frameIdx].mapped, quads_.data(), static_cast<size_t>(count) * sizeof(GpuUiQuad));
+
+        const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(viewportW_), static_cast<f32>(viewportH_), 0.0f, 1.0f};
+        const D3D12_RECT sc{0, 0, static_cast<LONG>(viewportW_), static_cast<LONG>(viewportH_)};
+        cmd->RSSetViewports(1, &vp);
+        cmd->RSSetScissorRects(1, &sc);
+        cmd->OMSetRenderTargets(1, &dstRtv, FALSE, nullptr);
+        cmd->SetPipelineState(psoUi_.Get());
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        UiPushConstants push{
+            quadBuffers_[frameIdx].srvIndex,
+            textAtlas_.atlasSrvIndex(),
+            1.0f / static_cast<f32>(viewportW_),
+            1.0f / static_cast<f32>(viewportH_)
+        };
+        cmd->SetGraphicsRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
+        cmd->DrawInstanced(6, count, 0, 0);
+    }
+
+    ctx_->profiler().mark(cmd, frameIdx, "NativeUI");
+
+    if (transitionToPresent && dstBackBuffer) {
+        auto toPresent = gpu::Dx12Context::makeTextureBarrier(
+            dstBackBuffer,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_SYNC_NONE,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            D3D12_BARRIER_LAYOUT_PRESENT);
+        gpu::Dx12Context::emitBarriers(cmd, {}, {&toPresent, 1});
+    }
+}
+
+} // namespace frame::ui

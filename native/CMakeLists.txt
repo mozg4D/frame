@@ -1,0 +1,249 @@
+cmake_minimum_required(VERSION 3.28)
+project(FrameNative VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+set(FRAME_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+set(FRAME_AGILITY_DIR "${FRAME_THIRD_PARTY}/agility_sdk/build/native")
+set(FRAME_WINPIX_DIR  "${FRAME_THIRD_PARTY}/winpix")
+set(FRAME_D3D12MA_DIR "${FRAME_THIRD_PARTY}/d3d12ma")
+set(FRAME_YOGA_DIR    "${FRAME_THIRD_PARTY}/yoga")
+set(FRAME_MESHOPT_DIR "${FRAME_THIRD_PARTY}/meshoptimizer")
+
+find_program(FRAME_SLANGC slangc
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/.toolchain/slang/bin"
+    REQUIRED)
+
+include(cmake/CompileSlang.cmake)
+
+# Common compiler flags for Frame C++ targets
+add_library(frame_compile_opts INTERFACE)
+target_compile_options(frame_compile_opts INTERFACE
+    /W4
+    /permissive-
+    /Zc:__cplusplus
+    /Zc:preprocessor
+    /EHsc
+    /MP
+    /utf-8
+    $<$<CONFIG:Release>:/O2 /Oi /GL /arch:AVX2>
+    $<$<CONFIG:RelWithDebInfo>:/O2 /Oi /Zi /arch:AVX2>
+)
+target_compile_definitions(frame_compile_opts INTERFACE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    UNICODE
+    _UNICODE
+    _CRT_SECURE_NO_WARNINGS
+)
+
+# =============================================================================
+# Third-party libraries (clean warnings & exact Agility SDK header order)
+# =============================================================================
+
+# 1. meshoptimizer (platform-agnostic, WASM-ready)
+set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
+set(MESHOPT_BUILD_GLTFPACK OFF CACHE BOOL "" FORCE)
+set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${FRAME_MESHOPT_DIR}" third_party_build/meshoptimizer EXCLUDE_FROM_ALL)
+
+# 2. D3D12MemoryAllocator (compiled directly against Agility SDK 621 headers)
+add_library(frame_d3d12ma STATIC
+    "${FRAME_D3D12MA_DIR}/src/D3D12MemAlloc.cpp"
+)
+target_include_directories(frame_d3d12ma PUBLIC
+    "${FRAME_AGILITY_DIR}/include"
+    "${FRAME_D3D12MA_DIR}/include"
+)
+target_compile_definitions(frame_d3d12ma PRIVATE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+target_compile_options(frame_d3d12ma PRIVATE /W0 /EHsc)
+
+# 3. Meta Yoga v3.2.1 (CSS Flexbox layout engine, zero /WX surprises)
+file(GLOB_RECURSE FRAME_YOGA_SOURCES CONFIGURE_DEPENDS
+    "${FRAME_YOGA_DIR}/yoga/*.cpp"
+)
+add_library(frame_yoga STATIC ${FRAME_YOGA_SOURCES})
+target_include_directories(frame_yoga PUBLIC "${FRAME_YOGA_DIR}")
+target_compile_features(frame_yoga PUBLIC cxx_std_20)
+target_compile_options(frame_yoga PRIVATE /W0 /EHsc /utf-8)
+
+# =============================================================================
+# Platform-agnostic Frame Core Libraries (Zero Win32/DX12 headers -> WASM-ready)
+# =============================================================================
+
+add_library(frame_core STATIC
+    src/core/job_system.cpp
+)
+target_include_directories(frame_core PUBLIC src)
+target_link_libraries(frame_core PUBLIC frame_compile_opts)
+
+add_library(frame_scene STATIC
+    src/scene/scene_store.cpp
+    src/scene/viewport_camera.cpp
+)
+target_include_directories(frame_scene PUBLIC src)
+target_link_libraries(frame_scene PUBLIC frame_core)
+
+add_library(frame_geometry STATIC
+    src/geometry/canonical_mesh.cpp
+    src/geometry/primitives.cpp
+    src/geometry/spline_patch.cpp
+)
+target_include_directories(frame_geometry PUBLIC src)
+target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
+
+add_library(frame_io STATIC
+    src/io/gzip_codec.cpp
+    src/io/hash_codec.cpp
+)
+target_include_directories(frame_io PUBLIC src)
+target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
+
+# =============================================================================
+# Windows / DirectX 12 Engine Libraries (No RHI wrapper - Direct DX12 Agility 621)
+# =============================================================================
+
+add_library(frame_gpu STATIC
+    src/gpu/dx12_context.cpp
+    src/gpu/win32_window.cpp
+)
+target_include_directories(frame_gpu PUBLIC
+    "${FRAME_AGILITY_DIR}/include"
+    "${FRAME_WINPIX_DIR}/Include/WinPixEventRuntime"
+    src
+)
+target_link_libraries(frame_gpu PUBLIC
+    frame_core
+    frame_d3d12ma
+    d3d12.lib
+    dxgi.lib
+    dxguid.lib
+    user32.lib
+    gdi32.lib
+    dwmapi.lib
+    "${FRAME_WINPIX_DIR}/bin/x64/WinPixEventRuntime.lib"
+)
+target_compile_definitions(frame_gpu PUBLIC USE_PIX=1)
+
+add_library(frame_render STATIC
+    src/render/visbuf_renderer.cpp
+)
+target_include_directories(frame_render PUBLIC src)
+target_link_libraries(frame_render PUBLIC
+    frame_gpu
+    frame_scene
+    frame_geometry
+)
+
+add_library(frame_ui STATIC
+    src/ui/text_atlas.cpp
+    src/ui/ui_renderer.cpp
+    src/ui/yoga_ui.cpp
+)
+target_include_directories(frame_ui PUBLIC src)
+target_link_libraries(frame_ui PUBLIC
+    frame_gpu
+    frame_yoga
+    dwrite.lib
+    d2d1.lib
+)
+
+# =============================================================================
+# Slang -> DXIL & WGSL Shader Compilation Target (SYNC-003)
+# =============================================================================
+
+add_custom_target(frame_shaders ALL)
+set(SLANG_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang")
+set(SLANG_SHARED_PBR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_pbr.slang")
+set(SLANG_SHARED_CURV "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_curvature.slang")
+set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
+    ENTRY csCullInstances PROFILE cs_6_6 OUTPUT_NAME cull_instances DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
+    ENTRY csFinalizeIndirect PROFILE cs_6_6 OUTPUT_NAME finalize_indirect DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
+    ENTRY asMeshletCull PROFILE as_6_6 OUTPUT_NAME visbuf_as DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
+    ENTRY msMeshletEmit PROFILE ms_6_6 OUTPUT_NAME visbuf_ms DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
+    ENTRY psVisBuf PROFILE ps_6_6 OUTPUT_NAME visbuf_ps DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"
+    ENTRY csHizMip0 PROFILE cs_6_6 OUTPUT_NAME hiz_mip0 DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"
+    ENTRY csHizDownsample PROFILE cs_6_6 OUTPUT_NAME hiz_downsample DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_shade.slang"
+    ENTRY csVisBufShade PROFILE cs_6_6 OUTPUT_NAME visbuf_shade DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pick.slang"
+    ENTRY csPick PROFILE cs_6_6 OUTPUT_NAME pick DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
+    ENTRY vsUiQuad PROFILE vs_6_6 OUTPUT_NAME ui_vs DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
+    ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_SHARED_DEPS})
+
+# Dual-target Shared Slang -> DXIL + WebGPU WGSL exports (BRDF / Smart Glass / Smart SSS / AgX / Curvature)
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPbrEval PROFILE cs_6_6 OUTPUT_NAME shared_pbr_eval DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedCurvatureEval PROFILE cs_6_6 OUTPUT_NAME shared_curv_eval DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPbrEval STAGE compute OUTPUT_NAME frame_pbr_shared DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedCurvatureEval STAGE compute OUTPUT_NAME frame_curvature_shared DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+
+get_property(ALL_DXIL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_SHADERS)
+get_property(ALL_WGSL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_WGSL)
+add_custom_target(frame_shaders_build DEPENDS ${ALL_DXIL_SHADERS} ${ALL_WGSL_SHADERS})
+add_dependencies(frame_shaders frame_shaders_build)
+
+# Helper to deploy Agility SDK + WinPix DLLs next to an executable
+function(frame_deploy_runtime_dlls TARGET_NAME)
+    add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FRAME_AGILITY_DIR}/bin/x64/D3D12Core.dll"
+            "${FRAME_AGILITY_DIR}/bin/x64/d3d12SDKLayers.dll"
+            "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll"
+            "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12/"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FRAME_WINPIX_DIR}/bin/x64/WinPixEventRuntime.dll"
+            "$<TARGET_FILE_DIR:${TARGET_NAME}>/"
+        COMMENT "Deploying D3D12 Agility SDK 621 & WinPix DLLs for ${TARGET_NAME}"
+    )
+endfunction()
+
+# =============================================================================
+# Executables
+# =============================================================================
+
+add_executable(frame_native
+    src/app_frame/main.cpp
+)
+target_link_libraries(frame_native PRIVATE
+    frame_render
+    frame_ui
+    frame_io
+)
+add_dependencies(frame_native frame_shaders)
+frame_deploy_runtime_dlls(frame_native)
+
+add_executable(frame_tests
+    src/tests/main_tests.cpp
+)
+target_link_libraries(frame_tests PRIVATE
+    frame_core
+    frame_scene
+    frame_geometry
+    frame_io
+    frame_gpu
+    frame_render
+)
+add_dependencies(frame_tests frame_shaders)
+frame_deploy_runtime_dlls(frame_tests)

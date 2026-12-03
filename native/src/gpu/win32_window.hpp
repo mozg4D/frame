@@ -1,0 +1,100 @@
+#pragma once
+
+#include "core/types.hpp"
+#include "gpu/dx12_context.hpp"
+
+#include <windows.h>
+
+#include <array>
+#include <string>
+
+namespace frame::gpu {
+
+struct WindowInputState {
+    f32  mouseX       = 0.0f; // Physical client pixels
+    f32  mouseY       = 0.0f;
+    f32  mouseDeltaX  = 0.0f;
+    f32  mouseDeltaY  = 0.0f;
+    f32  wheelDelta   = 0.0f;
+    bool leftDown     = false;
+    bool rightDown    = false;
+    bool middleDown   = false;
+    bool leftClicked  = false; // True on completed non-drag release
+    bool rightClicked = false;
+    bool altDown      = false;
+    bool ctrlDown     = false;
+    bool shiftDown    = false;
+    f32  pressStartX  = 0.0f;
+    f32  pressStartY  = 0.0f;
+    bool dragged      = false;
+    u32  keyPressed   = 0;    // Virtual key pressed this frame (0 if none)
+
+    void beginFrame() {
+        mouseDeltaX  = 0.0f;
+        mouseDeltaY  = 0.0f;
+        wheelDelta   = 0.0f;
+        leftClicked  = false;
+        rightClicked = false;
+        keyPressed   = 0;
+    }
+};
+
+// Native Win32 Per-Monitor DPI v2 Window with its own DXGI Flip-Model SwapChain.
+// Multiple Win32Window instances share a single Dx12Context (detached Frame viewports!).
+class Win32Window {
+public:
+    static constexpr u32 kBackBufferCount = 3;
+
+    static void initProcessDpiAwareness();
+    static bool pumpMessages();
+
+    bool create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show = true);
+    void destroy();
+
+    void handleResizeIfNeeded();
+    void present(bool vsync);
+
+    HWND             hwnd() const { return hwnd_; }
+    u32              width() const { return width_; }
+    u32              height() const { return height_; }
+    f32              dpiScale() const { return dpiScale_; }
+    bool             isOpen() const { return hwnd_ != nullptr && !closed_; }
+    bool             isMinimized() const { return width_ == 0 || height_ == 0; }
+    bool             wasResized() const { return resizedThisFrame_; }
+    void             clearResizedFlag() { resizedThisFrame_ = false; }
+
+    u32              currentBackBufferIndex() const;
+    ID3D12Resource*  currentBackBuffer() const;
+    D3D12_CPU_DESCRIPTOR_HANDLE currentRtv() const;
+
+    WindowInputState&       input() { return input_; }
+    const WindowInputState& input() const { return input_; }
+
+    void setTitle(const std::wstring& title);
+
+private:
+    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT onMessage(UINT msg, WPARAM wp, LPARAM lp);
+
+    void createBackBufferRtvs();
+    void releaseBackBufferRtvs();
+
+    Dx12Context*         ctx_  = nullptr;
+    HWND                 hwnd_ = nullptr;
+    ComPtr<IDXGISwapChain4> swapChain_;
+    std::array<ComPtr<ID3D12Resource>, kBackBufferCount> backBuffers_{};
+    std::array<u32, kBackBufferCount>                    rtvSlots_{kInvalidU32, kInvalidU32, kInvalidU32};
+
+    u32  width_            = 0;
+    u32  height_           = 0;
+    u32  pendingWidth_     = 0;
+    u32  pendingHeight_    = 0;
+    f32  dpiScale_         = 1.0f;
+    bool pendingResize_    = false;
+    bool resizedThisFrame_ = false;
+    bool closed_           = false;
+
+    WindowInputState input_{};
+};
+
+} // namespace frame::gpu
