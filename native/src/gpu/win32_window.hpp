@@ -92,11 +92,12 @@ public:
 
     void setTitle(const std::wstring& title);
 
-    // Native Win32 Open/Merge/Save/Export file dialogs (.hash, .glb, .obj, .stl, .png)
+    // Native Win32 Open/Merge/Save/Export/Texture file dialogs
     static bool showOpenHashDialog(HWND owner, std::filesystem::path& outPath);
     static bool showSaveHashDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.hash");
     static bool showOpenSceneDialog(HWND owner, std::filesystem::path& outPath, bool merge = false);
     static bool showExportSceneDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.glb");
+    static bool showOpenTextureDialog(HWND owner, std::filesystem::path& outPath);
 
 private:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

@@ -648,6 +648,97 @@ bool importGlbBytes(std::span<const u8> bytes,
     for (size_t i = 0; i < nodes->arr.size(); ++i) createNodeRec(createNodeRec, i);
     if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
 
+    // 5. Optional glTF Morph Targets (`primitives[].targets[].POSITION`) -> native MorphTag poses!
+    if (const JsonVal* gltfMeshesVal = root.get("meshes"); gltfMeshesVal && gltfMeshesVal->kind == JsonVal::Kind::Array) {
+        for (size_t ni = 0; ni < nodes->arr.size(); ++ni) {
+            const JsonVal* mIdxVal = nodes->arr[ni].get("mesh");
+            if (!mIdxVal || !nodeEntity[ni].isValid()) continue;
+            const i64 mi = mIdxVal->asInt(-1);
+            if (mi < 0 || static_cast<size_t>(mi) >= gltfMeshesVal->arr.size()) continue;
+            const JsonVal* prims = gltfMeshesVal->arr[static_cast<size_t>(mi)].get("primitives");
+            if (!prims || prims->kind != JsonVal::Kind::Array || prims->arr.empty()) continue;
+            const JsonVal* targets = prims->arr[0].get("targets");
+            if (!targets || targets->kind != JsonVal::Kind::Array || targets->arr.empty()) continue;
+            const u32 slot = scene.toDense(nodeEntity[ni]);
+            const u32 sceneMeshIdx = scene.meshIndices()[slot];
+            if (sceneMeshIdx >= meshes.size()) continue;
+            auto& mt = scene.ensureMorphTag(nodeEntity[ni]);
+            mt.capturePolygonRest(meshes[sceneMeshIdx]);
+            for (size_t ti = 0; ti < targets->arr.size(); ++ti) {
+                const JsonVal* posAcc = targets->arr[ti].get("POSITION");
+                if (!posAcc) continue;
+                std::vector<Vec3f> deltas;
+                if (!readVec3Accessor(posAcc->asInt(-1), deltas)) continue;
+                MorphPose mp{};
+                mp.id   = "gltf_target_" + std::to_string(ti);
+                mp.name = "Target " + std::to_string(ti + 1);
+                const size_t nv = std::min(deltas.size(), mt.restPositions.size());
+                for (size_t vi = 0; vi < nv; ++vi) {
+                    if (dot(deltas[vi], deltas[vi]) > 1e-12f) mp.deltas.push_back({static_cast<u32>(vi), deltas[vi]});
+                }
+                mt.poses.push_back(std::move(mp));
+            }
+        }
+    }
+
+    // 6. Optional glTF Animations (`animations[].channels` translation/scale) -> native 60fps AnimationSystem!
+    if (const JsonVal* anims = root.get("animations"); anims && anims->kind == JsonVal::Kind::Array && !anims->arr.empty()) {
+        const auto& anim0 = anims->arr[0];
+        const JsonVal* channels = anim0.get("channels");
+        const JsonVal* samplers = anim0.get("samplers");
+        if (channels && channels->kind == JsonVal::Kind::Array && samplers && samplers->kind == JsonVal::Kind::Array) {
+            f64 maxFrame = 60.0;
+            for (const auto& ch : channels->arr) {
+                const JsonVal* target = ch.get("target");
+                const i64 sampIdx = ch.get("sampler") ? ch.get("sampler")->asInt(-1) : -1;
+                if (!target || sampIdx < 0 || static_cast<size_t>(sampIdx) >= samplers->arr.size()) continue;
+                const i64 targetNode = target->get("node") ? target->get("node")->asInt(-1) : -1;
+                const std::string pathStr = target->get("path") ? target->get("path")->asStr() : std::string{};
+                if (targetNode < 0 || static_cast<size_t>(targetNode) >= nodeEntity.size() || !nodeEntity[static_cast<size_t>(targetNode)].isValid()) continue;
+                const auto& samp = samplers->arr[static_cast<size_t>(sampIdx)];
+                const i64 inAcc = samp.get("input") ? samp.get("input")->asInt(-1) : -1;
+                const i64 outAcc = samp.get("output") ? samp.get("output")->asInt(-1) : -1;
+                if (inAcc < 0 || outAcc < 0) continue;
+
+                // Read keyframe timestamps (SCALAR float) & Vec3 output values
+                std::vector<f32> times;
+                if (const JsonVal* accs = root.get("accessors"); accs && static_cast<size_t>(inAcc) < accs->arr.size()) {
+                    const auto& acc = accs->arr[static_cast<size_t>(inAcc)];
+                    const i64 bvi = acc.get("bufferView") ? acc.get("bufferView")->asInt(-1) : -1;
+                    const u32 cnt = static_cast<u32>(acc.get("count") ? acc.get("count")->asInt(0) : 0);
+                    const u32 aOff = static_cast<u32>(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
+                    if (const JsonVal* bvs = root.get("bufferViews"); bvs && bvi >= 0 && static_cast<size_t>(bvi) < bvs->arr.size()) {
+                        const u32 bvOff = static_cast<u32>(bvs->arr[static_cast<size_t>(bvi)].get("byteOffset") ? bvs->arr[static_cast<size_t>(bvi)].get("byteOffset")->asInt(0) : 0);
+                        const u32 stride = static_cast<u32>(bvs->arr[static_cast<size_t>(bvi)].get("byteStride") ? bvs->arr[static_cast<size_t>(bvi)].get("byteStride")->asInt(4) : 4);
+                        const size_t base = static_cast<size_t>(bvOff) + aOff;
+                        times.reserve(cnt);
+                        for (u32 k = 0; k < cnt && base + static_cast<size_t>(k) * stride + 4 <= binChunk.size(); ++k) {
+                            f32 tv = 0.0f;
+                            std::memcpy(&tv, binChunk.data() + base + static_cast<size_t>(k) * stride, 4);
+                            times.push_back(tv);
+                        }
+                    }
+                }
+                std::vector<Vec3f> vals;
+                if ((pathStr == "translation" || pathStr == "scale") && readVec3Accessor(outAcc, vals) && !times.empty()) {
+                    const Guid128 tg = scene.guids()[scene.toDense(nodeEntity[static_cast<size_t>(targetNode)])];
+                    const size_t nk = std::min(times.size(), vals.size());
+                    const AnimChannelKind cx = (pathStr == "translation") ? AnimChannelKind::PosX : AnimChannelKind::SclX;
+                    const AnimChannelKind cy = (pathStr == "translation") ? AnimChannelKind::PosY : AnimChannelKind::SclY;
+                    const AnimChannelKind cz = (pathStr == "translation") ? AnimChannelKind::PosZ : AnimChannelKind::SclZ;
+                    for (size_t k = 0; k < nk; ++k) {
+                        const f64 fr = static_cast<f64>(times[k]) * 60.0;
+                        maxFrame = std::max(maxFrame, fr);
+                        scene.animation().setKey(tg, cx, fr, vals[k].x);
+                        scene.animation().setKey(tg, cy, fr, vals[k].y);
+                        scene.animation().setKey(tg, cz, fr, vals[k].z);
+                    }
+                }
+            }
+            scene.animation().timeline().endFrame = std::max(scene.animation().timeline().endFrame, std::ceil(maxFrame));
+        }
+    }
+
     scene.evaluateHierarchy(jobs);
     for (u32 i = 0; i < scene.count(); ++i) {
         if (scene.meshIndices()[i] == kInvalidU32) continue;

@@ -1,0 +1,65 @@
+#pragma once
+
+#include "core/job_system.hpp"
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "io/mesh_io.hpp"
+#include "scene/scene_store.hpp"
+
+#include <filesystem>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace frame::io {
+
+// =============================================================================
+// Extended Industry 3D & Vector CAD I/O (100% WASM-clean, ZERO external deps!)
+// Covers remaining Frame Core formats: PLY, VTK, 3MF, SVG (-> editable Spline),
+// DXF (-> editable Spline/Mesh), and .gltf JSON (+ external/data-URI .bin + Skins->Morph!)
+// =============================================================================
+
+// PLY (ASCII & Binary little-endian)
+bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
+                    bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, bool binary = true, f64 sceneToMmScale = 1000.0);
+
+// VTK (Legacy ASCII POLYDATA: POINTS, POLYGONS, TRIANGLE_STRIPS)
+bool importVtkBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
+                    bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+
+// 3MF (ZIP archive + XML 3D/3dmodel.model with physical unit conversion!)
+bool import3mfBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
+                    bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, f64 sceneToMmScale = 1000.0);
+
+// SVG (Outlined cubic Bezier paths/shapes -> editable EntityKind::Spline cages!)
+bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
+                    JobSystem& jobs, MeshImportResult& outResult,
+                    bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+
+// DXF (ASCII LINE, LWPOLYLINE, CIRCLE, ARC, 3DFACE -> editable Spline / Mesh!)
+bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
+                    bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+
+// glTF 2.0 (.gltf JSON + data-URI/external .bin) + Skeletal Skin/Animation baking into MorphTag!
+bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
+                        std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
+                        bool merge = false, std::string* outError = nullptr);
+
+// File path convenience wrappers (auto-dispatching by extension for .ply/.vtk/.3mf/.svg/.dxf/.gltf)
+bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
+                         std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
+                         bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
+                         std::span<const CanonicalMesh> meshes, f64 sceneToMmScale = 1000.0,
+                         std::string* outError = nullptr);
+
+} // namespace frame::io

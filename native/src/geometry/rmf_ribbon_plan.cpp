@@ -1,6 +1,9 @@
 #include "geometry/rmf_ribbon_plan.hpp"
 
+#include "geometry/cad_generators.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -8,6 +11,8 @@
 namespace frame {
 
 namespace {
+
+constexpr u32 kFastRmfSteps = 16u;
 
 u32 f2u(f32 v) {
     u32 u = 0;
@@ -17,7 +22,7 @@ u32 f2u(f32 v) {
 
 f32 u2f(u32 u) {
     f32 v = 0.0f;
-    std::memcpy(&v, &u, sizeof(f32));
+    std::memcpy(&v, &u, sizeof(u32));
     return v;
 }
 
@@ -30,9 +35,8 @@ bool isStraightSegment(const SplineCageData& cage, const SplineSegment& seg) {
     const Vec3d d = cage.vertices[seg.b].pos - cage.vertices[seg.a].pos;
     const f64 ch = length(d);
     if (ch <= 1e-12) return true;
-    const f64 tol = 1e-5 * ch;
+    const f64 tol = 1e-6 * ch;
     if (length(seg.ha) <= tol && length(seg.hb) <= tol) return true;
-    // Also detect collinear straight handles along chord
     const Vec3d dir = d * (1.0 / ch);
     const f64 pa = dot(seg.ha, dir);
     const f64 pb = dot(seg.hb, -dir);
@@ -41,65 +45,240 @@ bool isStraightSegment(const SplineCageData& cage, const SplineSegment& seg) {
     return length(perpA) <= 1e-4 * ch && length(perpB) <= 1e-4 * ch && pa >= 0.0 && pb >= 0.0;
 }
 
-// Ear-clipping triangulation in 2D for flat N-gon caps (N >= 6)
-bool earClip2D(const std::vector<Vec2f>& poly, std::vector<u32>& outTris) {
-    outTris.clear();
-    const size_t n = poly.size();
-    if (n < 3) return false;
+std::array<Vec3d, 4> orientedCubicCP(const SplineCageData& cage, const SplineCellEdgeRef& ref) {
+    const auto& seg = cage.segments[std::min<u32>(ref.edge, static_cast<u32>(cage.segments.size() - 1))];
+    const Vec3d pa = cage.vertices[seg.a].pos;
+    const Vec3d pb = cage.vertices[seg.b].pos;
+    const f64 ch = length(pb - pa);
+    const bool st = (ch > 1e-12 && length(seg.ha) <= 1e-6 * ch && length(seg.hb) <= 1e-6 * ch);
+    const Vec3d p1 = st ? (pa + (pb - pa) * (1.0 / 3.0)) : (pa + seg.ha);
+    const Vec3d p2 = st ? (pa + (pb - pa) * (2.0 / 3.0)) : (pb + seg.hb);
+    if (ref.reversed) return {pb, p2, p1, pa};
+    return {pa, p1, p2, pb};
+}
 
-    f64 area2 = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        const Vec2f& a = poly[i];
-        const Vec2f& b = poly[(i + 1) % n];
-        area2 += static_cast<f64>(a.x) * b.y - static_cast<f64>(b.x) * a.y;
+Vec3d bezEvalD(const std::array<Vec3d, 4>& c, f64 t) {
+    const f64 s = 1.0 - t;
+    return c[0] * (s * s * s) + c[1] * (3.0 * s * s * t) + c[2] * (3.0 * s * t * t) + c[3] * (t * t * t);
+}
+
+Vec3d bezDerivD(const std::array<Vec3d, 4>& c, f64 t) {
+    const f64 s = 1.0 - t;
+    return (c[1] - c[0]) * (3.0 * s * s) + (c[2] - c[1]) * (6.0 * s * t) + (c[3] - c[2]) * (3.0 * t * t);
+}
+
+Vec3d bezTangentD(const std::array<Vec3d, 4>& c, f64 t) {
+    Vec3d d = bezDerivD(c, t);
+    f64 l = length(d);
+    if (l > 1e-12) return d * (1.0 / l);
+    d = (t < 0.5) ? (c[2] - c[0]) : (c[3] - c[1]);
+    l = length(d);
+    if (l > 1e-12) return d * (1.0 / l);
+    d = c[3] - c[0];
+    l = length(d);
+    return l > 1e-12 ? d * (1.0 / l) : Vec3d{1.0, 0.0, 0.0};
+}
+
+// SYNC-009 exact match to index.html fastPatchEdgeSubdiv
+u32 computeCadEdgeSubdiv(const SplineCageData& cage, u32 edgeIdx, f32 lodScale) {
+    const auto& seg = cage.segments[edgeIdx];
+    if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return 1u;
+    if (isStraightSegment(cage, seg)) return 1u;
+    const auto cp = orientedCubicCP(cage, {edgeIdx, false});
+    Vec3d prevT = bezTangentD(cp, 0.0);
+    f64 turnRad = 0.0;
+    for (u32 i = 1; i <= kFastRmfSteps; ++i) {
+        const Vec3d curT = bezTangentD(cp, static_cast<f64>(i) / static_cast<f64>(kFastRmfSteps));
+        const f64 dp = std::clamp(dot(prevT, curT), -1.0, 1.0);
+        turnRad += std::acos(dp);
+        prevT = curT;
     }
-    const f64 sign = (area2 >= 0.0) ? 1.0 : -1.0;
+    const f64 turnDeg = turnRad * (180.0 / kPiD);
+    if (turnDeg < 0.5) return 1u;
+    const f64 angDeg = std::clamp(seg.approxAngle.value_or(cage.approxAngle > 0.0 ? cage.approxAngle : 10.0), 1.0, 90.0);
+    u32 n = std::max<u32>(2u, static_cast<u32>(std::ceil(std::max(0.0, turnDeg - 0.05) / angDeg)));
+    if (lodScale < 0.999f) {
+        n = std::max<u32>(1u, static_cast<u32>(std::lround(static_cast<f64>(n) * static_cast<f64>(lodScale))));
+    }
+    return std::clamp<u32>(n, 1u, kFastPatchMaxSubdiv);
+}
 
-    std::vector<u32> idx(n);
-    for (size_t i = 0; i < n; ++i) idx[i] = static_cast<u32>(i);
-
-    auto cross2 = [](Vec2f a, Vec2f b, Vec2f c) -> f64 {
-        return static_cast<f64>(b.x - a.x) * (c.y - a.y) - static_cast<f64>(b.y - a.y) * (c.x - a.x);
-    };
-    auto ptInTri = [&](Vec2f p, Vec2f a, Vec2f b, Vec2f c) -> bool {
-        const f64 d1 = cross2(a, b, p) * sign;
-        const f64 d2 = cross2(b, c, p) * sign;
-        const f64 d3 = cross2(c, a, p) * sign;
-        return d1 >= -1e-7 && d2 >= -1e-7 && d3 >= -1e-7;
-    };
-
-    size_t guard = n * n + 16;
-    while (idx.size() > 3 && guard-- > 0) {
-        bool clipped = false;
-        const size_t m = idx.size();
-        for (size_t i = 0; i < m; ++i) {
-            const u32 ia = idx[(i + m - 1) % m];
-            const u32 ib = idx[i];
-            const u32 ic = idx[(i + 1) % m];
-            const Vec2f a = poly[ia], b = poly[ib], c = poly[ic];
-            if (cross2(a, b, c) * sign <= 1e-8) continue;
-
-            bool empty = true;
-            for (size_t j = 0; j < m; ++j) {
-                const u32 ip = idx[j];
-                if (ip == ia || ip == ib || ip == ic) continue;
-                if (ptInTri(poly[ip], a, b, c)) { empty = false; break; }
-            }
-            if (!empty) continue;
-
-            if (sign > 0.0) { outTris.push_back(ia); outTris.push_back(ib); outTris.push_back(ic); }
-            else            { outTris.push_back(ia); outTris.push_back(ic); outTris.push_back(ib); }
-            idx.erase(idx.begin() + static_cast<ptrdiff_t>(i));
-            clipped = true;
-            break;
+bool cellIsPlanar(const SplineCageData& cage, const SplineCell& cell) {
+    std::vector<Vec3d> pts;
+    for (const auto& loop : cell.loops) {
+        for (const auto& ref : loop) {
+            if (ref.edge >= cage.segments.size()) continue;
+            const auto cp = orientedCubicCP(cage, ref);
+            pts.push_back(cp[0]);
+            pts.push_back(cp[1]);
+            pts.push_back(cp[2]);
+            pts.push_back(cp[3]);
         }
-        if (!clipped) break;
     }
-    if (idx.size() == 3) {
-        if (sign > 0.0) { outTris.push_back(idx[0]); outTris.push_back(idx[1]); outTris.push_back(idx[2]); }
-        else            { outTris.push_back(idx[0]); outTris.push_back(idx[2]); outTris.push_back(idx[1]); }
+    if (pts.size() < 3) return true;
+    const Vec3d o = pts[0];
+    f64 bestD2 = 0.0;
+    Vec3d farP = pts[1];
+    for (size_t i = 1; i < pts.size(); ++i) {
+        const Vec3d d = pts[i] - o;
+        const f64 d2 = dot(d, d);
+        if (d2 > bestD2) { bestD2 = d2; farP = pts[i]; }
     }
-    return !outTris.empty();
+    const f64 scale = std::sqrt(bestD2);
+    if (scale <= 1e-12) return true;
+    const Vec3d u = farP - o;
+    Vec3d bestN{0, 0, 0};
+    f64 bestN2 = 0.0;
+    for (size_t i = 1; i < pts.size(); ++i) {
+        const Vec3d c = cross(u, pts[i] - o);
+        const f64 n2 = dot(c, c);
+        if (n2 > bestN2) { bestN2 = n2; bestN = c; }
+    }
+    if (bestN2 <= 1e-24) return true;
+    const Vec3d n = bestN * (1.0 / std::sqrt(bestN2));
+    const f64 tol = std::max(1e-5, scale * 1e-4);
+    for (size_t i = 1; i < pts.size(); ++i) {
+        if (std::abs(dot(pts[i] - o, n)) > tol) return false;
+    }
+    return true;
+}
+
+// SYNC-009 exact match to index.html fastPatchApplyNormalTwistSubdivs
+void applyNormalTwistSubdivs(const SplineCageData& cage,
+                             const std::vector<SplineCell>& cells,
+                             std::vector<u32>& edgeSubdivs,
+                             f32 lodScale) {
+    for (const auto& cell : cells) {
+        if (cell.loops.size() != 1 || cell.loops[0].size() != 4) continue;
+        if (cellIsPlanar(cage, cell)) continue;
+        const auto& loop = cell.loops[0];
+        std::array<std::array<Vec3d, 4>, 4> E{
+            orientedCubicCP(cage, loop[0]),
+            orientedCubicCP(cage, loop[1]),
+            orientedCubicCP(cage, loop[2]),
+            orientedCubicCP(cage, loop[3])
+        };
+        for (u32 k = 0; k < 4; ++k) {
+            const u32 eid = loop[k].edge;
+            if (eid >= cage.segments.size()) continue;
+            const auto& cur  = E[k];
+            const auto& opp  = E[(k + 2) & 3];
+            const auto& prev = E[(k + 3) & 3];
+            const auto& next = E[(k + 1) & 3];
+
+            bool hasPrevN = false;
+            Vec3d prevN{0, 0, 0};
+            f64 chordTurnRad = 0.0;
+            for (u32 i = 0; i <= 4; ++i) {
+                const f64 s = static_cast<f64>(i) * 0.25;
+                const Vec3d pt = bezEvalD(cur, s);
+                const Vec3d op = bezEvalD(opp, 1.0 - s);
+                const Vec3d ch = op - pt;
+                const f64 chL = length(ch);
+                if (chL <= 1e-12) continue;
+                const Vec3d T = bezTangentD(cur, s);
+                const Vec3d cr = cross(T, ch);
+                const f64 crL = length(cr);
+                if (crL <= 1e-4 * chL) continue;
+                const Vec3d cu = cr * (1.0 / crL);
+                if (hasPrevN) {
+                    chordTurnRad += std::acos(std::clamp(dot(prevN, cu), -1.0, 1.0));
+                }
+                prevN = cu;
+                hasPrevN = true;
+            }
+
+            f64 handleTurnRad = 0.0;
+            const Vec3d d0 = bezDerivD(prev, 1.0);
+            const Vec3d d1 = bezDerivD(next, 0.0);
+            const f64 d0L = length(d0), d1L = length(d1);
+            if (d0L > 1e-9 && d1L > 1e-9) {
+                const Vec3d T0 = bezTangentD(cur, 0.0);
+                const Vec3d T1 = bezTangentD(cur, 1.0);
+                const Vec3d n0 = cross(T0, -d0);
+                const Vec3d n1 = cross(T1, d1);
+                const f64 n0L = length(n0), n1L = length(n1);
+                if (n0L > 1e-4 * d0L && n1L > 1e-4 * d1L) {
+                    handleTurnRad = std::acos(std::clamp(dot(n0 * (1.0 / n0L), n1 * (1.0 / n1L)), -1.0, 1.0));
+                }
+            }
+
+            const f64 twistDeg = std::max(chordTurnRad, handleTurnRad) * (180.0 / kPiD);
+            if (twistDeg <= 2.0) continue;
+            const auto& seg = cage.segments[eid];
+            const f64 angDeg = std::clamp(seg.approxAngle.value_or(cage.approxAngle > 0.0 ? cage.approxAngle : 10.0), 1.0, 90.0);
+            u32 nTwist = std::max<u32>(2u, static_cast<u32>(std::ceil(std::max(0.0, twistDeg - 0.05) / angDeg)));
+            if (lodScale < 0.999f) {
+                nTwist = std::max<u32>(1u, static_cast<u32>(std::lround(static_cast<f64>(nTwist) * static_cast<f64>(lodScale))));
+            }
+            nTwist = std::clamp<u32>(nTwist, 1u, kFastPatchMaxSubdiv);
+            if (nTwist > edgeSubdivs[eid]) edgeSubdivs[eid] = nTwist;
+        }
+    }
+}
+
+bool shouldUseFlatCap(const SplineCageData& cage,
+                      const SplineCell& cell,
+                      SplinePatchMode mode,
+                      const std::vector<u32>& edgeSubdivs,
+                      bool hasPatchUv) {
+    if (cell.loops.empty()) return false;
+    const auto& loop = cell.loops[0];
+    const u32 sides = static_cast<u32>(loop.size());
+    if (cell.loops.size() > 1) return true;
+    if (sides > 5) return true;
+    if (!cellIsPlanar(cage, cell)) return false;
+    if (mode == SplinePatchMode::Organic || hasPatchUv) return false;
+
+    // Planar 4-sided cell with strongly mismatched opposite edge subdivs -> clean boundary-only flat cap
+    if (sides == 4) {
+        const u32 n0 = edgeSubdivs[loop[0].edge], n1 = edgeSubdivs[loop[1].edge];
+        const u32 n2 = edgeSubdivs[loop[2].edge], n3 = edgeSubdivs[loop[3].edge];
+        if (std::max(n0, n2) > 2u * std::min(n0, n2) || std::max(n1, n3) > 2u * std::min(n1, n3)) {
+            return true;
+        }
+    }
+
+    // Check smooth 180-deg corners (circles/stadiums) or concave/reflex corners
+    std::vector<Vec3d> pts, corners, tIn, tOut;
+    pts.reserve(sides * 2);
+    corners.reserve(sides);
+    tIn.reserve(sides);
+    tOut.reserve(sides);
+    for (u32 k = 0; k < sides; ++k) {
+        const auto cp = orientedCubicCP(cage, loop[k]);
+        corners.push_back(cp[0]);
+        pts.push_back(cp[0]);
+        pts.push_back(bezEvalD(cp, 0.5));
+        tOut.push_back(bezTangentD(cp, 0.0));
+        tIn.push_back(bezTangentD(cp, 1.0));
+    }
+    Vec3d nAcc{0, 0, 0};
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const Vec3d& a = pts[i];
+        const Vec3d& b = pts[(i + 1) % pts.size()];
+        nAcc.x += (a.y - b.y) * (a.z + b.z);
+        nAcc.y += (a.z - b.z) * (a.x + b.x);
+        nAcc.z += (a.x - b.x) * (a.y + b.y);
+    }
+    const f64 nL = length(nAcc);
+    if (nL <= 1e-12) return true;
+    const Vec3d n = nAcc * (1.0 / nL);
+    for (u32 k = 0; k < sides; ++k) {
+        const Vec3d& tp = tIn[(k + sides - 1) % sides];
+        const Vec3d& tn = tOut[k];
+        if (dot(tp, tn) > 0.92) return true;
+        if (dot(cross(tp, tn), n) < -1e-3) return true;
+        if (sides >= 3) {
+            const Vec3d& pm = corners[(k + sides - 1) % sides];
+            const Vec3d& pc = corners[k];
+            const Vec3d& pp = corners[(k + 1) % sides];
+            const Vec3d u = pc - pm, v = pp - pc;
+            const f64 ul = std::max(length(u), 1e-12), vl = std::max(length(v), 1e-12);
+            if (dot(cross(u, v) * (1.0 / (ul * vl)), n) < -1e-3) return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -109,6 +288,9 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         RmfRibbonPlan& outPlan,
                         std::string* outError) {
     outPlan = RmfRibbonPlan{};
+    outPlan.mode     = options.mode;
+    outPlan.lodScale = std::clamp(options.lodScale, 0.125f, 1.0f);
+
     if (cage.vertices.empty() || cage.segments.empty()) {
         if (outError) *outError = "SplineCageData has no vertices or segments";
         return false;
@@ -123,7 +305,10 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         return false;
     }
 
-    const u32 fsubdiv = std::clamp<u32>(options.subdiv, 1u, 32u);
+    const u32 scaledReq = static_cast<u32>(std::max<long>(
+        1l, std::lround(static_cast<f64>(options.subdiv) * static_cast<f64>(outPlan.lodScale))));
+    const u32 fsubdiv = clampSplinePatchSubdiv(scaledReq, cells.size());
+    outPlan.effectiveSubdiv = fsubdiv;
 
     // 1. Pack cage vertices & edges
     outPlan.cageVerts.reserve(cage.vertices.size());
@@ -143,15 +328,22 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         outPlan.cageEdges.push_back({static_cast<f32>(seg.ha.x), static_cast<f32>(seg.ha.y), static_cast<f32>(seg.ha.z), u2f(aIdx)});
         outPlan.cageEdges.push_back({static_cast<f32>(seg.hb.x), static_cast<f32>(seg.hb.y), static_cast<f32>(seg.hb.z), u2f(bIdx)});
 
-        // Per-edge adaptive subdivision (SYNC-006): straight edges use 1 segment, curved edges use fsubdiv
-        edgeSubdivs[ei] = isStraightSegment(cage, seg) ? 1u : fsubdiv;
+        if (options.mode == SplinePatchMode::Organic) {
+            edgeSubdivs[ei] = fsubdiv;
+        } else {
+            edgeSubdivs[ei] = computeCadEdgeSubdiv(cage, ei, outPlan.lodScale);
+        }
+    }
+
+    // CAD-only normal-twist refinement along straight/gentle edges on non-planar quads
+    if (options.mode == SplinePatchMode::Cad) {
+        applyNormalTwistSubdivs(cage, cells, edgeSubdivs, outPlan.lodScale);
     }
 
     // 2. Closed-shell outward orientation check (consistent winding + positive signed volume)
     const size_t numCells = cells.size();
     std::vector<u32> cellFlips(numCells, 0u);
     {
-        // Build edge -> incident cell list for manifold BFS orientation consistency
         struct Inc { u32 cell; bool rev; };
         std::vector<std::vector<Inc>> edgeInc(edgeCount);
         for (size_t ci = 0; ci < numCells; ++ci) {
@@ -178,14 +370,12 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     for (const auto& nb : edgeInc[ref.edge]) {
                         if (visited[nb.cell]) continue;
                         visited[nb.cell] = 1;
-                        // Adjacent cells on a manifold share edge in OPPOSITE directions
                         const bool wantRev = !curEffRev;
                         cellFlips[nb.cell] = (nb.rev != wantRev) ? 1u : 0u;
                         queue.push_back(nb.cell);
                     }
                 }
             }
-            // Check signed volume of connected component using corner fan
             bool isClosedComp = true;
             for (u32 c : queue) {
                 for (const auto& ref : cells[c].loops[0]) {
@@ -211,9 +401,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     for (size_t k = 0; k < pts.size(); ++k) {
                         const Vec3d& a = pts[k];
                         const Vec3d& b = pts[(k + 1) % pts.size()];
-                        const Vec3d p1 = fl ? b : a;
-                        const Vec3d p2 = fl ? a : b;
-                        vol6 += dot(center, cross(p1, p2));
+                        vol6 += dot(center, cross(fl ? b : a, fl ? a : b));
                     }
                 }
                 if (vol6 < 0.0) {
@@ -225,7 +413,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
 
     auto addAlias = [&](u32 gpuCellIdx, f32 u, f32 v, Vec2f uv, u32 edgeFlag, bool isFlatCap = false, u32 packedEdgeForCap = 0u) -> u32 {
         const u32 aid = static_cast<u32>(outPlan.aliasUvs.size());
-        outPlan.aliasTasks.push_back(gpuCellIdx | 0x80000000u); // Always writePos directly to alias slot!
+        outPlan.aliasTasks.push_back(gpuCellIdx | 0x80000000u);
         outPlan.aliasTasks.push_back(aid);
         outPlan.aliasTasks.push_back(f2u(u));
         outPlan.aliasTasks.push_back(isFlatCap ? packedEdgeForCap : f2u(v));
@@ -246,7 +434,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         }
     };
 
-    // Universal watertight CCW strip stitcher between outer (t in [0..1]) and inner (t in [0..1]) chains
+    // Symmetric midpoint watertight CCW strip stitcher between outer & inner chains
     auto stitchStrip = [&](const std::vector<u32>& oA, const std::vector<f32>& oT,
                            const std::vector<u32>& iA, const std::vector<f32>& iT,
                            bool flip) {
@@ -254,7 +442,14 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         const size_t oMax = oA.size() - 1;
         const size_t iMax = iA.size() - 1;
         while (i < oMax || j < iMax) {
-            if (j == iMax || (i < oMax && oT[i + 1] <= iT[j + 1] + 1e-6f)) {
+            bool advO = false;
+            if (j == iMax) advO = true;
+            else if (i < oMax) {
+                const f32 midO = 0.5f * (oT[i] + oT[i + 1]);
+                const f32 midI = 0.5f * (iT[j] + iT[j + 1]);
+                advO = (midO <= midI + 1e-6f);
+            }
+            if (advO) {
                 emitTri(oA[i], oA[i + 1], iA[j], flip);
                 ++i;
             } else {
@@ -264,6 +459,8 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         }
     };
 
+    const bool hasPatchUv = (options.patchUV != nullptr);
+
     // 3. Emit GPU cellDefs & aliasTasks for every cell
     for (size_t fi = 0; fi < numCells; ++fi) {
         const auto& cell = cells[fi];
@@ -272,7 +469,9 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         const u32 sides = static_cast<u32>(loop.size());
         const u32 flip  = cellFlips[fi];
 
-        if (sides >= 2 && sides <= 5) {
+        const bool useFlatCap = shouldUseFlatCap(cage, cell, options.mode, edgeSubdivs, hasPatchUv);
+
+        if (!useFlatCap && sides >= 2 && sides <= 5) {
             const u32 ci = outPlan.cellCount++;
             u32 packed[5]{0, 0, 0, 0, 0};
             u32 ns[5]{1, 1, 1, 1, 1};
@@ -302,7 +501,8 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     const u32 a3 = addAlias(ci, 0.0f, 1.0f, {0.0f, 1.0f}, 1u);
                     emitTri(a0, a1, a2, flip != 0);
                     emitTri(a0, a2, a3, flip != 0);
-                } else if (nv == 1) {
+                } else if (nv == 1 && nu <= 2u * std::min(n0, n2)) {
+                    // 1-row narrow strip preservation (max <= 2*min)
                     std::vector<u32> bA, tA;
                     std::vector<f32> bT, tT;
                     for (u32 i = 0; i <= n0; ++i) {
@@ -316,7 +516,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         tT.push_back(u);
                     }
                     stitchStrip(bA, bT, tA, tT, flip != 0);
-                } else if (nu == 1) {
+                } else if (nu == 1 && nv <= 2u * std::min(n1, n3)) {
                     std::vector<u32> rA, lA;
                     std::vector<f32> rT, lT;
                     for (u32 j = 0; j <= n1; ++j) {
@@ -352,13 +552,15 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         }
                     }
                 } else {
-                    // General mixed per-edge quad: interior (nu-1)x(nv-1) grid + 4 CCW stitchStrips
-                    const u32 iw = nu - 1u, ih = nv - 1u;
+                    // Progressive 2:1 concentric-ring quad transitions for mismatched non-planar CAD quads
+                    const u32 effNu = std::max(nu, 2u);
+                    const u32 effNv = std::max(nv, 2u);
+                    const u32 iw = effNu - 1u, ih = effNv - 1u;
                     std::vector<u32> inA(static_cast<size_t>(iw) * ih);
                     for (u32 j = 0; j < ih; ++j) {
-                        const f32 v = static_cast<f32>(j + 1u) / static_cast<f32>(nv);
+                        const f32 v = static_cast<f32>(j + 1u) / static_cast<f32>(effNv);
                         for (u32 i = 0; i < iw; ++i) {
-                            const f32 u = static_cast<f32>(i + 1u) / static_cast<f32>(nu);
+                            const f32 u = static_cast<f32>(i + 1u) / static_cast<f32>(effNu);
                             inA[static_cast<size_t>(j) * iw + i] = addAlias(ci, u, v, {u, v}, 0u);
                         }
                     }
@@ -398,19 +600,45 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
 
                     std::vector<u32> i0A, i1A, i2A, i3A;
                     std::vector<f32> i0T, i1T, i2T, i3T;
-                    for (u32 i = 0; i < iw; ++i) { i0A.push_back(inA[i]); i0T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(nu)); }
-                    for (u32 j = 0; j < ih; ++j) { i1A.push_back(inA[j * iw + (iw - 1)]); i1T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(nv)); }
-                    for (u32 i = 0; i < iw; ++i) { i2A.push_back(inA[(ih - 1) * iw + (iw - 1 - i)]); i2T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(nu)); }
-                    for (u32 j = 0; j < ih; ++j) { i3A.push_back(inA[(ih - 1 - j) * iw]); i3T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(nv)); }
+                    for (u32 i = 0; i < iw; ++i) { i0A.push_back(inA[i]); i0T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(effNu)); }
+                    for (u32 j = 0; j < ih; ++j) { i1A.push_back(inA[j * iw + (iw - 1)]); i1T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(effNv)); }
+                    for (u32 i = 0; i < iw; ++i) { i2A.push_back(inA[(ih - 1) * iw + (iw - 1 - i)]); i2T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(effNu)); }
+                    for (u32 j = 0; j < ih; ++j) { i3A.push_back(inA[(ih - 1 - j) * iw]); i3T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(effNv)); }
 
-                    stitchStrip(s0A, s0T, i0A, i0T, flip != 0);
-                    stitchStrip(s1A, s1T, i1A, i1T, flip != 0);
-                    stitchStrip(s2A, s2T, i2A, i2T, flip != 0);
-                    stitchStrip(s3A, s3T, i3A, i3T, flip != 0);
+                    // Insert progressive 2:1 intermediate transition strip when side subdiv ratio exceeds 2:1
+                    auto stitchProgressive = [&](const std::vector<u32>& outA, const std::vector<f32>& outT,
+                                                 const std::vector<u32>& inRingA, const std::vector<f32>& inRingT,
+                                                 auto midUvFn) {
+                        const size_t nOut = outA.size() - 1;
+                        const size_t nIn  = std::max<size_t>(1, inRingA.size());
+                        if (nOut > 2 * nIn + 2 && nIn >= 2) {
+                            const size_t midN = (nOut + nIn) / 2;
+                            std::vector<u32> mA;
+                            std::vector<f32> mT;
+                            mA.reserve(midN + 1);
+                            mT.reserve(midN + 1);
+                            for (size_t k = 0; k <= midN; ++k) {
+                                const f32 s = static_cast<f32>(k) / static_cast<f32>(midN);
+                                const Vec2f uv = midUvFn(s);
+                                mA.push_back(addAlias(ci, uv.x, uv.y, uv, 0u));
+                                mT.push_back(s);
+                            }
+                            stitchStrip(outA, outT, mA, mT, flip != 0);
+                            stitchStrip(mA, mT, inRingA, inRingT, flip != 0);
+                        } else {
+                            stitchStrip(outA, outT, inRingA, inRingT, flip != 0);
+                        }
+                    };
+
+                    const f32 du = 0.5f / static_cast<f32>(effNu);
+                    const f32 dv = 0.5f / static_cast<f32>(effNv);
+                    stitchProgressive(s0A, s0T, i0A, i0T, [dv](f32 s) { return Vec2f{s, dv}; });
+                    stitchProgressive(s1A, s1T, i1A, i1T, [du](f32 s) { return Vec2f{1.0f - du, s}; });
+                    stitchProgressive(s2A, s2T, i2A, i2T, [dv](f32 s) { return Vec2f{1.0f - s, 1.0f - dv}; });
+                    stitchProgressive(s3A, s3T, i3A, i3T, [du](f32 s) { return Vec2f{du, 1.0f - s}; });
                 }
             } else if (sides == 3) {
                 const u32 n = std::max({ns[0], ns[1], ns[2]});
-                // Triangular barycentric lattice: (i, j) with i >= 0, j >= 0, i + j <= n; w1 = i/n, w2 = j/n
                 std::vector<std::vector<u32>> rows(n + 1u);
                 for (u32 j = 0; j <= n; ++j) {
                     rows[j].resize(n - j + 1u);
@@ -431,7 +659,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                 }
             } else if (sides == 2) {
                 const u32 nu = std::max({ns[0], ns[1], 2u});
-                const u32 nv = std::max<u32>(fsubdiv, 2u);
+                const u32 nv = std::max<u32>(options.mode == SplinePatchMode::Organic ? fsubdiv : std::min(fsubdiv, nu), 2u);
                 const u32 aStart = addAlias(ci, 0.0f, 0.5f, {0.0f, 0.5f}, 1u);
                 const u32 aEnd   = addAlias(ci, 1.0f, 0.5f, {1.0f, 0.5f}, 1u);
                 std::vector<std::vector<u32>> cols(nu - 1u);
@@ -444,23 +672,17 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         cols[i - 1][j] = addAlias(ci, u, v, {u, v}, ef);
                     }
                 }
-                // Left fan
                 for (u32 j = 0; j < nv; ++j) emitTri(aStart, cols[0][j], cols[0][j + 1], flip != 0);
-                // Middle quads
                 for (u32 i = 0; i + 2 < nu; ++i) {
                     for (u32 j = 0; j < nv; ++j) {
                         emitTri(cols[i][j], cols[i + 1][j], cols[i + 1][j + 1], flip != 0);
                         emitTri(cols[i][j], cols[i + 1][j + 1], cols[i][j + 1], flip != 0);
                     }
                 }
-                // Right fan
                 for (u32 j = 0; j < nv; ++j) emitTri(cols.back()[j], aEnd, cols.back()[j + 1], flip != 0);
             } else if (sides == 5) {
-                // Concentric 5-sector pentagon domain (matches kPentVx / kPentVy in evalPentPos!)
                 const u32 n = std::max({ns[0], ns[1], ns[2], ns[3], ns[4], 2u});
                 const u32 centerAlias = addAlias(ci, 0.0f, 0.0f, {0.5f, 0.5f}, 0u);
-
-                // Rings r = 1..n: each ring has 5*r vertices around the pentagon
                 std::vector<std::vector<u32>> rings(n + 1u);
                 rings[0] = {centerAlias};
                 for (u32 r = 1; r <= n; ++r) {
@@ -477,11 +699,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         }
                     }
                 }
-                // Inner star around center
-                for (u32 s = 0; s < 5u; ++s) {
-                    emitTri(centerAlias, rings[1][s], rings[1][(s + 1u) % 5u], flip != 0);
-                }
-                // Outer rings r = 2..n
+                for (u32 s = 0; s < 5u; ++s) emitTri(centerAlias, rings[1][s], rings[1][(s + 1u) % 5u], flip != 0);
                 for (u32 r = 2; r <= n; ++r) {
                     const u32 prevTotal = 5u * (r - 1u);
                     const u32 curTotal  = 5u * r;
@@ -500,49 +718,42 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                 }
             }
         } else {
-            // 6+-sided flat cap (sides == 6 sentinel in RMF-Ribbon GPU shader!)
-            std::vector<u32> capAliases;
-            std::vector<Vec3d> capPts3D;
-            std::vector<u32> capPackedEdges;
-            std::vector<f32> capParams;
-
-            const u32 ci = outPlan.cellCount++;
-            u32 refEdges[3]{0, 0, 0};
-            u32 refT16[3]{0, 0, 0};
-            u32 refCount = 0;
-
-            for (const auto& r : loop) {
-                const u32 eid = std::min<u32>(r.edge, edgeCount - 1u);
-                const u32 pk  = (eid << 1u) | (r.reversed ? 1u : 0u);
-                const u32 sub = std::max<u32>(1u, edgeSubdivs[eid]);
-                const auto& seg = cage.segments[eid];
-                const Vec3d p0 = cage.vertices[r.reversed ? seg.b : seg.a].pos;
-                const Vec3d p3 = cage.vertices[r.reversed ? seg.a : seg.b].pos;
-                const Vec3d p1 = p0 + (r.reversed ? seg.hb : seg.ha);
-                const Vec3d p2 = p3 + (r.reversed ? seg.ha : seg.hb);
-                for (u32 k = 0; k < sub; ++k) {
-                    const f32 t = static_cast<f32>(k) / static_cast<f32>(sub);
-                    const f64 s = 1.0 - t;
-                    const Vec3d pt = p0 * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + p3 * (t * t * t);
-                    capPts3D.push_back(pt);
-                    capPackedEdges.push_back(pk);
-                    capParams.push_back(t);
-                    if (refCount < 3) {
-                        refEdges[refCount] = pk;
-                        refT16[refCount]   = static_cast<u32>(std::clamp(std::lround(t * 65535.0), 0l, 65535l));
-                        ++refCount;
+            // Flat cap (6+-sided, planar mismatched quad, circular/concave cap, OR flat cap WITH HOLES!)
+            struct CapSample {
+                Vec3d pt{};
+                u32   packedEdge = 0;
+                f32   param      = 0.0f;
+            };
+            std::vector<std::vector<CapSample>> loopSamples;
+            loopSamples.reserve(cell.loops.size());
+            for (const auto& lp : cell.loops) {
+                std::vector<CapSample> ls;
+                for (const auto& r : lp) {
+                    const u32 eid = std::min<u32>(r.edge, edgeCount - 1u);
+                    const u32 pk  = (eid << 1u) | (r.reversed ? 1u : 0u);
+                    const u32 sub = std::max<u32>(1u, edgeSubdivs[eid]);
+                    const auto cp = orientedCubicCP(cage, r);
+                    for (u32 k = 0; k < sub; ++k) {
+                        const f32 t = static_cast<f32>(k) / static_cast<f32>(sub);
+                        ls.push_back({bezEvalD(cp, static_cast<f64>(t)), pk, t});
                     }
                 }
+                if (ls.size() >= 3) loopSamples.push_back(std::move(ls));
             }
-            if (capPts3D.size() < 3) { --outPlan.cellCount; continue; }
+            if (loopSamples.empty()) continue;
 
-            // Use 3 well-spaced points along boundary for flat cap plane normal
-            const size_t m = capPts3D.size();
-            const size_t i1 = m / 3;
-            const size_t i2 = (2 * m) / 3;
-            refEdges[0] = capPackedEdges[0];  refT16[0] = static_cast<u32>(std::lround(capParams[0] * 65535.0));
-            refEdges[1] = capPackedEdges[i1]; refT16[1] = static_cast<u32>(std::lround(capParams[i1] * 65535.0));
-            refEdges[2] = capPackedEdges[i2]; refT16[2] = static_cast<u32>(std::lround(capParams[i2] * 65535.0));
+            const auto& outer = loopSamples[0];
+            const size_t m0 = outer.size();
+            const u32 ci = outPlan.cellCount++;
+
+            const size_t i1 = m0 / 3;
+            const size_t i2 = (2 * m0) / 3;
+            const u32 refEdges[3] = {outer[0].packedEdge, outer[i1].packedEdge, outer[i2].packedEdge};
+            const u32 refT16[3]   = {
+                static_cast<u32>(std::clamp(std::lround(outer[0].param * 65535.0), 0l, 65535l)),
+                static_cast<u32>(std::clamp(std::lround(outer[i1].param * 65535.0), 0l, 65535l)),
+                static_cast<u32>(std::clamp(std::lround(outer[i2].param * 65535.0), 0l, 65535l)),
+            };
 
             outPlan.cellDefs.push_back(6u);
             outPlan.cellDefs.push_back(flip);
@@ -553,33 +764,51 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
             outPlan.cellDefs.push_back(refT16[1]);
             outPlan.cellDefs.push_back(refT16[2]);
 
-            // Project cap polygon onto its best-fit plane for 2D ear-clipping
+            // Best-fit plane from outer loop Newell normal
             Vec3d nAcc{0, 0, 0};
-            for (size_t k = 0; k < m; ++k) {
-                nAcc = nAcc + cross(capPts3D[k] - capPts3D[0], capPts3D[(k + 1) % m] - capPts3D[0]);
+            for (size_t k = 0; k < m0; ++k) {
+                const Vec3d& a = outer[k].pt;
+                const Vec3d& b = outer[(k + 1) % m0].pt;
+                nAcc.x += (a.y - b.y) * (a.z + b.z);
+                nAcc.y += (a.z - b.z) * (a.x + b.x);
+                nAcc.z += (a.x - b.x) * (a.y + b.y);
             }
             const Vec3d capN = normalize(nAcc);
             const Vec3d axU  = normalize(std::abs(capN.x) < 0.8 ? cross(capN, {1, 0, 0}) : cross(capN, {0, 1, 0}));
             const Vec3d axV  = cross(capN, axU);
+            const Vec3d orig = outer[0].pt;
 
-            std::vector<Vec2f> poly2D(m);
-            f32 minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
-            for (size_t k = 0; k < m; ++k) {
-                const Vec3d d = capPts3D[k] - capPts3D[0];
-                poly2D[k] = {static_cast<f32>(dot(d, axU)), static_cast<f32>(dot(d, axV))};
-                minX = std::min(minX, poly2D[k].x); maxX = std::max(maxX, poly2D[k].x);
-                minY = std::min(minY, poly2D[k].y); maxY = std::max(maxY, poly2D[k].y);
+            std::vector<std::vector<Vec2d>> loops2D;
+            std::vector<CapSample> flatSamples;
+            f64 minX = 1e30, maxX = -1e30, minY = 1e30, maxY = -1e30;
+            for (const auto& ls : loopSamples) {
+                std::vector<Vec2d> l2;
+                l2.reserve(ls.size());
+                for (const auto& s : ls) {
+                    const Vec3d d = s.pt - orig;
+                    const Vec2d p{dot(d, axU), dot(d, axV)};
+                    minX = std::min(minX, p.x); maxX = std::max(maxX, p.x);
+                    minY = std::min(minY, p.y); maxY = std::max(maxY, p.y);
+                    l2.push_back(p);
+                    flatSamples.push_back(s);
+                }
+                loops2D.push_back(std::move(l2));
             }
-            const f32 span = std::max({maxX - minX, maxY - minY, 1e-4f});
-            capAliases.reserve(m);
-            for (size_t k = 0; k < m; ++k) {
-                const Vec2f uv{(poly2D[k].x - minX) / span, (poly2D[k].y - minY) / span};
-                capAliases.push_back(addAlias(ci, capParams[k], 0.0f, uv, 1u, true, capPackedEdges[k]));
-            }
-            std::vector<u32> earTris;
-            if (earClip2D(poly2D, earTris)) {
-                for (size_t t = 0; t + 2 < earTris.size(); t += 3) {
-                    emitTri(capAliases[earTris[t]], capAliases[earTris[t + 1]], capAliases[earTris[t + 2]], flip != 0);
+
+            std::vector<Vec2d> triVerts2D;
+            std::vector<u32> triIndices;
+            if (cad::triangulatePolygons2D(loops2D, triVerts2D, triIndices) && triVerts2D.size() == flatSamples.size()) {
+                const f64 span = std::max({maxX - minX, maxY - minY, 1e-4});
+                std::vector<u32> capAliases(flatSamples.size());
+                for (size_t k = 0; k < flatSamples.size(); ++k) {
+                    const Vec2f uv{
+                        static_cast<f32>((triVerts2D[k].x - minX) / span),
+                        static_cast<f32>((triVerts2D[k].y - minY) / span)
+                    };
+                    capAliases[k] = addAlias(ci, flatSamples[k].param, 0.0f, uv, 1u, true, flatSamples[k].packedEdge);
+                }
+                for (size_t t = 0; t + 2 < triIndices.size(); t += 3) {
+                    emitTri(capAliases[triIndices[t]], capAliases[triIndices[t + 1]], capAliases[triIndices[t + 2]], flip != 0);
                 }
             }
         }

@@ -1,0 +1,123 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "geometry/spline_patch.hpp"
+
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace frame {
+
+// =============================================================================
+// FrameMorph Tag (Polygon meshes & Spline/SplinePatch cages, 100% WASM-clean)
+// =============================================================================
+
+enum class MorphMode : u8 {
+    Solve     = 0,
+    Modelling = 1,
+    Edit      = 2,
+};
+
+enum class MorphInterp : u8 {
+    Linear = 0,
+    Arc    = 1,
+    Spline = 2,
+};
+
+struct MorphPose {
+    std::string                      id;
+    std::string                      name;
+    f64                              weight = 0.0; // Normalized 0..100 (or unbounded override)
+    MorphInterp                      interp = MorphInterp::Linear;
+    std::vector<std::pair<u32, Vec3f>> deltas;     // (vertexIndex, localDelta)
+};
+
+struct MorphTag {
+    bool                 enabled = true;
+    bool                 isSplineDomain = false;
+    MorphMode            mode = MorphMode::Modelling;
+    std::vector<Vec3f>   restPositions;     // Rest positions for polygon mesh
+    SplineCageData       restCage;          // Rest cage for spline/SplinePatch
+    std::vector<MorphPose> poses;
+    u64                  evalRevision = 0;
+
+    void capturePolygonRest(const CanonicalMesh& mesh);
+    void captureSplineRest(const SplineCageData& cage);
+
+    u32  addPoseFromPolygon(const CanonicalMesh& posedMesh, const std::string& name, MorphInterp interp = MorphInterp::Linear);
+    u32  addPoseFromSpline(const SplineCageData& posedCage, const std::string& name, MorphInterp interp = MorphInterp::Linear);
+    bool setPoseWeight(u32 poseIdx, f64 weightPct);
+    bool setPoseWeightByName(const std::string& name, f64 weightPct);
+
+    // Evaluates weighted poses onto target mesh/cage in-place (ready for GPU upload + 0.099ms DXR BLAS Refit!)
+    bool evaluatePolygon(CanonicalMesh& mesh) const;
+    bool evaluateSpline(SplineCageData& cage) const;
+};
+
+// =============================================================================
+// FrameSplinePhysics Tag (XPBD/Verlet Stretch + 2-Ring Bend + Colliders + 3x3 Polar Handles)
+// =============================================================================
+
+struct PhysicsCollider {
+    enum class Kind : u8 { Sphere = 0, Capsule = 1 };
+    Kind  kind   = Kind::Sphere;
+    Vec3d a{};
+    Vec3d b{};
+    f64   radius = 0.2;
+};
+
+struct SplinePhysicsTag {
+    bool                         enabled         = false;
+    Vec3d                        gravity{0.0, -9.81, 0.0};
+    f64                          damping         = 0.985;
+    u32                          iterations      = 6;
+    f64                          stretchStiff    = 0.95;
+    f64                          bendStiff       = 0.35;
+    f64                          followStiff     = 0.06;
+    bool                         hasGroundY      = true;
+    f64                          groundY         = 0.0;
+    std::vector<f64>             vertexMasses;   // 0 = pinned/kinematic, >0 = dynamic
+    std::vector<PhysicsCollider> colliders;
+
+    // Runtime simulation state (initialized from rest cage on first step or reset)
+    bool                         initialized = false;
+    std::vector<Vec3d>           restPos;
+    std::vector<Vec3d>           prevPos;
+    std::vector<std::pair<Vec3d, Vec3d>> restHandles;
+    struct DistConstraint { u32 a = 0, b = 0; f64 restLen = 0.0; f64 stiff = 1.0; };
+    std::vector<DistConstraint>  stretchConstraints;
+    std::vector<DistConstraint>  bendConstraints;
+
+    void resetFromCage(const SplineCageData& cage);
+    bool step(SplineCageData& cage, f64 dtSec);
+};
+
+// =============================================================================
+// Frame Curvature Tag (Bend / Gaussian + Live Non-Destructive Retopology)
+// =============================================================================
+
+enum class CurvatureMode : u8 {
+    Bend     = 0,
+    Gaussian = 1,
+};
+
+struct CurvatureTag {
+    CurvatureMode    mode          = CurvatureMode::Bend;
+    f64              smooth        = 0.0;  // Physical smoothing radius (scene units)
+    bool             retopology    = false;
+    f64              angleDeg      = 10.0; // Target angular fidelity (1..60 deg)
+    f64              deviation     = 0.0;  // Max geometric deviation (scene units)
+    std::vector<u32> maskedFaces;          // Optional face mask (empty = whole mesh)
+
+    // Preserved canonical source mesh for non-destructive live retopology!
+    bool             hasSourceBackup = false;
+    CanonicalMesh    sourceBackup;
+
+    bool applyLiveRetopology(CanonicalMesh& targetMesh);
+    void restoreSource(CanonicalMesh& targetMesh);
+};
+
+} // namespace frame

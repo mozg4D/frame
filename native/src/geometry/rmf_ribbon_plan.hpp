@@ -14,16 +14,20 @@ namespace frame {
 // (`shaders/shared/spline_rmf_ribbon.slang`: csPrepEdges -> csPrepCells -> csEvalAliases).
 // Matches index.html commit 47481f3 (`#frame-fast-patch-wgsl`) data layout 1:1.
 struct RmfRibbonPlan {
-    // Pass 1 (csPrepEdges) inputs
+    SplinePatchMode mode            = SplinePatchMode::Cad;
+    u32             effectiveSubdiv = 6;
+    f32             lodScale        = 1.0f;
+
+    // Pass 1 (csPrepEdges) / csOrganicEval inputs
     std::vector<Vec4f> cageVerts; // xyz = vertex pos, w = 0
     std::vector<Vec4f> cageEdges; // 2 * edgeCount: [2e] = (ha.xyz, asfloat(aIdx)), [2e+1] = (hb.xyz, asfloat(bIdx))
 
-    // Pass 2 (csPrepCells) inputs
+    // Pass 2 (csPrepCells) / csOrganicEval inputs
     // 2 * cellCount uint4s: [2c] = (sides, flags, ePack0, ePack1), [2c+1] = (ePack2, ePack3, ePack4, 0)
     // For sides == 6 (flat cap): [2c] = (6, flags, ePackA, ePackB), [2c+1] = (ePackC, t0_u16, t1_u16, t2_u16)
     std::vector<u32> cellDefs; // 8 * cellCount u32s
 
-    // Pass 3 (csEvalAliases) inputs
+    // Pass 3 (csEvalAliases) / csOrganicEval inputs
     // 4 * aliasCount u32s: (ci | writePosBit, aliasIdx, asuint(u), asuint(v))
     std::vector<u32>   aliasTasks;
     std::vector<Vec2f> aliasUvs;       // 1 per alias
@@ -38,8 +42,11 @@ struct RmfRibbonPlan {
     u32 triCount   = 0;
 };
 
-// Compiles a SplineCageData (2..5-sided curved cells + 6+-sided flat caps) into an RmfRibbonPlan
-// with per-edge subdivision (straight edges = 1, curved edges = options.subdiv) matching SYNC-006.
+// Compiles a SplineCageData (2..5-sided curved cells + flat caps with optional holes) into an RmfRibbonPlan
+// supporting SYNC-009 Dual-Mode GPU SplinePatch:
+// - CAD mode: adaptive per-edge integral tangent turn + normal-twist refinement + planar mismatched-quad flat caps +
+//   progressive 2:1 concentric-ring quad transitions + 1-row narrow strip preservation.
+// - Organic mode: uniform Subdivision 1..256 (capped by kFastPatchMaxQuads) for 1-pass Ferguson/Farin/Charrot-Gregory csOrganicEval.
 bool buildRmfRibbonPlan(const SplineCageData& cage,
                         const SplinePatchOptions& options,
                         RmfRibbonPlan& outPlan,

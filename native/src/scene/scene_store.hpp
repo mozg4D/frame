@@ -6,10 +6,15 @@
 #include "core/types.hpp"
 #include "geometry/cad_generators.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_boolean.hpp"
+#include "geometry/mesh_unite.hpp"
+#include "geometry/procedural_plants.hpp"
 #include "geometry/spline_patch.hpp"
 #include "scene/animation.hpp"
 #include "scene/material.hpp"
+#include "scene/morph_physics.hpp"
+#include "scene/scene_data.hpp"
 
 #include <functional>
 #include <span>
@@ -30,42 +35,93 @@ enum EntityFlags : u8 {
 };
 
 enum class EntityKind : u8 {
-    Group    = 0,
-    Mesh     = 1,
-    Instance = 2,
-    Symmetry = 3,
-    Cloner   = 4,
-    Light    = 5,
-    Camera   = 6,
-    Spline   = 7,
-    Extrude  = 8,
-    Lathe    = 9,
-    Sweep    = 10,
-    Boolean  = 11,
+    Group       = 0,
+    Mesh        = 1,
+    Instance    = 2,
+    Symmetry    = 3,
+    Cloner      = 4,
+    Light       = 5,
+    Camera      = 6,
+    Spline      = 7,
+    Extrude     = 8,
+    Lathe       = 9,
+    Sweep       = 10,
+    Boolean     = 11,
+    SplinePatch = 12,
+    Target      = 13,
+    Unite       = 14,
+    ParamSolid  = 15,
+    ParamSpline = 16,
+    Plant       = 17,
+    StockAsset  = 18,
 };
 
 inline const char* entityKindBadge(EntityKind k) {
     switch (k) {
-    case EntityKind::Group:    return "G";
-    case EntityKind::Mesh:     return "M";
-    case EntityKind::Instance: return "I";
-    case EntityKind::Symmetry: return "S";
-    case EntityKind::Cloner:   return "C";
-    case EntityKind::Light:    return "L";
-    case EntityKind::Camera:   return "K";
-    case EntityKind::Spline:   return "P";
-    case EntityKind::Extrude:  return "E";
-    case EntityKind::Lathe:    return "R";
-    case EntityKind::Sweep:    return "W";
-    case EntityKind::Boolean:  return "B";
+    case EntityKind::Group:       return "G";
+    case EntityKind::Mesh:        return "M";
+    case EntityKind::Instance:    return "I";
+    case EntityKind::Symmetry:    return "S";
+    case EntityKind::Cloner:      return "C";
+    case EntityKind::Light:       return "L";
+    case EntityKind::Camera:      return "K";
+    case EntityKind::Spline:      return "P";
+    case EntityKind::Extrude:     return "E";
+    case EntityKind::Lathe:       return "R";
+    case EntityKind::Sweep:       return "W";
+    case EntityKind::Boolean:     return "B";
+    case EntityKind::SplinePatch: return "SP";
+    case EntityKind::Target:      return "T";
+    case EntityKind::Unite:       return "U";
+    case EntityKind::ParamSolid:  return "D";
+    case EntityKind::ParamSpline: return "Q";
+    case EntityKind::Plant:       return "PL";
+    case EntityKind::StockAsset:  return "ST";
     }
     return "M";
 }
 
 struct SplineNodeData {
-    SplineCageData cage{};
-    bool           isSurfacePatch = false; // If true, evaluates live SplinePatch surface mesh!
-    u32            subdiv         = 6;
+    SplineCageData  cage{};
+    bool            isSurfacePatch = false; // If true, evaluates live SplinePatch surface mesh!
+    SplinePatchMode patchMode      = SplinePatchMode::Cad;
+    u32             subdiv         = 6;     // 1..256 (Organic mode)
+    bool            autoLod        = true;
+};
+
+struct SplinePatchParams {
+    SplinePatchMode mode    = SplinePatchMode::Cad;
+    u32             subdiv  = 6;     // 1..256
+    bool            autoLod = true;
+    PatchUvTable    patchUV{};
+    bool            hasPatchUV = false;
+};
+
+struct TargetParams {
+    Guid128 targetGuid{}; // Target entity world position to aim parent +X toward
+};
+
+struct CameraParams {
+    u32         resX              = 1920;
+    u32         resY              = 1080;
+    u32         samples           = 64;
+    bool        usePathTracer     = true;
+    bool        realtime          = true;
+    bool        realtimeDuringNav = true;
+    f64         fovDeg            = 45.0;
+    std::string environment       = "default"; // "off" | "default" | "image"
+};
+
+struct StockAssetParams {
+    std::string kind   = "car";   // "car" | "human"
+    std::string preset = "blue";  // car paint preset OR human gender ("man"/"woman")
+    std::string pose   = "stand"; // human pose ("stand"/"sit"/"walk")
+};
+
+struct MaterialFaceTag {
+    Guid128         tagUid{};
+    u32             materialId = kInvalidU32;
+    std::vector<u32> faceIndices; // Empty = unmasked whole-object material tag
 };
 
 struct BooleanParams {
@@ -73,19 +129,24 @@ struct BooleanParams {
 };
 
 struct InstanceParams {
-    Guid128 sourceGuid{};
+    Guid128     sourceGuid{};
+    std::string externalFile; // Mutually exclusive with sourceGuid when external file link
 };
 
 struct SymmetryParams {
-    u8   axis         = 0;    // 0=X (YZ mirror plane), 1=Y (XZ plane), 2=Z (XY plane)
+    u8   axis         = 0;     // Legacy single-axis index (0=X,1=Y,2=Z)
+    bool axisX        = true;  // Simultaneous multi-axis mirror flags (matches web Frame Symmetry!)
+    bool axisY        = false;
+    bool axisZ        = false;
     bool keepOriginal = true;
-    f64  offset       = 0.0;  // Plane offset along symmetry axis in local space
+    f64  offset       = 0.0;   // Plane offset along primary axis in local space
 };
 
 enum class ClonerMode : u8 {
-    Grid   = 0,
-    Linear = 1,
-    Radial = 2,
+    Grid    = 0,
+    Linear  = 1,
+    Radial  = 2,
+    Surface = 3, // Area-weighted triangle surface sampling on targetGuid!
 };
 
 struct ClonerParams {
@@ -98,6 +159,12 @@ struct ClonerParams {
     f64        startAngleDeg = 0.0;
     f64        endAngleDeg   = 360.0;
     bool       alignToCircle = true;
+    Guid128    targetGuid{};             // Surface cloner target object
+    Vec3d      randomPos{};              // Random position amplitude (scene units)
+    Vec3d      randomAngleDeg{};         // Random Euler rotation amplitude (deg)
+    Vec3d      randomScale{};            // Random scale % amplitude (0..100)
+    bool       uniformScale  = true;
+    u32        seed          = 1;
 };
 
 enum class LightKind : u8 {
@@ -163,15 +230,23 @@ struct EntityCreateDesc {
     u8          matType     = 0; // 0=PBR, 1=SmartGlass, 2=SmartSSS
     u8          flags       = kEntityVisible | kEntityEnabled;
 
-    InstanceParams     instanceParams{};
-    SymmetryParams     symmetryParams{};
-    ClonerParams       clonerParams{};
-    LightParams        lightParams{};
-    SplineNodeData     splineData{};
-    cad::ExtrudeParams extrudeParams{};
-    cad::LatheParams   latheParams{};
-    cad::SweepParams   sweepParams{};
-    BooleanParams      booleanParams{};
+    InstanceParams             instanceParams{};
+    SymmetryParams             symmetryParams{};
+    ClonerParams               clonerParams{};
+    LightParams                lightParams{};
+    CameraParams               cameraParams{};
+    SplineNodeData             splineData{};
+    SplinePatchParams          splinePatchParams{};
+    TargetParams               targetParams{};
+    cad::ExtrudeParams         extrudeParams{};
+    cad::LatheParams           latheParams{};
+    cad::SweepParams           sweepParams{};
+    BooleanParams              booleanParams{};
+    cad::UniteParams           uniteParams{};
+    parametric::ParamSolidDesc paramSolidDesc{};
+    parametric::ParamSplineDesc paramSplineDesc{};
+    plants::PlantParams        plantParams{};
+    StockAssetParams           stockAssetParams{};
 };
 
 // Complete serializable snapshot of one entity (for Undo/Redo create/delete & Clipboard!)
@@ -191,24 +266,40 @@ struct EntitySnapshot {
     u8               matType     = 0;
     u8               flags       = kEntityVisible | kEntityEnabled;
 
-    bool               hasInstance = false;
-    bool               hasSymmetry = false;
-    bool               hasCloner   = false;
-    bool               hasLight    = false;
-    bool               hasSpline   = false;
-    bool               hasExtrude  = false;
-    bool               hasLathe    = false;
-    bool               hasSweep    = false;
-    bool               hasBoolean  = false;
-    InstanceParams     instanceParams{};
-    SymmetryParams     symmetryParams{};
-    ClonerParams       clonerParams{};
-    LightParams        lightParams{};
-    SplineNodeData     splineData{};
-    cad::ExtrudeParams extrudeParams{};
-    cad::LatheParams   latheParams{};
-    cad::SweepParams   sweepParams{};
-    BooleanParams      booleanParams{};
+    bool               hasInstance    = false;
+    bool               hasSymmetry    = false;
+    bool               hasCloner      = false;
+    bool               hasLight       = false;
+    bool               hasCamera      = false;
+    bool               hasSpline      = false;
+    bool               hasSplinePatch = false;
+    bool               hasTarget      = false;
+    bool               hasExtrude     = false;
+    bool               hasLathe       = false;
+    bool               hasSweep       = false;
+    bool               hasBoolean     = false;
+    bool               hasUnite       = false;
+    bool               hasParamSolid  = false;
+    bool               hasParamSpline = false;
+    bool               hasPlant       = false;
+    bool               hasStockAsset  = false;
+    InstanceParams             instanceParams{};
+    SymmetryParams             symmetryParams{};
+    ClonerParams               clonerParams{};
+    LightParams                lightParams{};
+    CameraParams               cameraParams{};
+    SplineNodeData             splineData{};
+    SplinePatchParams          splinePatchParams{};
+    TargetParams               targetParams{};
+    cad::ExtrudeParams         extrudeParams{};
+    cad::LatheParams           latheParams{};
+    cad::SweepParams           sweepParams{};
+    BooleanParams              booleanParams{};
+    cad::UniteParams           uniteParams{};
+    parametric::ParamSolidDesc paramSolidDesc{};
+    parametric::ParamSplineDesc paramSplineDesc{};
+    plants::PlantParams        plantParams{};
+    StockAssetParams           stockAssetParams{};
 };
 
 // Compact column-delta Undo/Redo record (stores only mutated transforms/pivots).
@@ -263,25 +354,39 @@ enum class EntityMetaField : u8 {
     LatheParams,
     SweepParams,
     BooleanParams,
+    SplinePatchParams,
+    TargetParams,
+    CameraParams,
+    UniteParams,
+    ParamSolidDesc,
+    ParamSplineDesc,
+    PlantParams,
 };
 
 struct HistoryEntityMetaOp {
     Guid128         entityGuid{};
     EntityMetaField field = EntityMetaField::Name;
 
-    std::string        beforeStr, afterStr;
-    bool               beforeBool = false, afterBool = false;
-    u32                beforeU32  = kInvalidU32, afterU32 = kInvalidU32;
-    BoundingSphere4f   beforeSphere{}, afterSphere{};
-    InstanceParams     beforeInst{}, afterInst{};
-    SymmetryParams     beforeSym{}, afterSym{};
-    ClonerParams       beforeCloner{}, afterCloner{};
-    LightParams        beforeLight{}, afterLight{};
-    SplineNodeData     beforeSpline{}, afterSpline{};
-    cad::ExtrudeParams beforeExtrude{}, afterExtrude{};
-    cad::LatheParams   beforeLathe{}, afterLathe{};
-    cad::SweepParams   beforeSweep{}, afterSweep{};
-    BooleanParams      beforeBoolean{}, afterBoolean{};
+    std::string                 beforeStr, afterStr;
+    bool                        beforeBool = false, afterBool = false;
+    u32                         beforeU32  = kInvalidU32, afterU32 = kInvalidU32;
+    BoundingSphere4f            beforeSphere{}, afterSphere{};
+    InstanceParams              beforeInst{}, afterInst{};
+    SymmetryParams              beforeSym{}, afterSym{};
+    ClonerParams                beforeCloner{}, afterCloner{};
+    LightParams                 beforeLight{}, afterLight{};
+    CameraParams                beforeCam{}, afterCam{};
+    SplineNodeData              beforeSpline{}, afterSpline{};
+    SplinePatchParams           beforePatch{}, afterPatch{};
+    TargetParams                beforeTarget{}, afterTarget{};
+    cad::ExtrudeParams          beforeExtrude{}, afterExtrude{};
+    cad::LatheParams            beforeLathe{}, afterLathe{};
+    cad::SweepParams            beforeSweep{}, afterSweep{};
+    BooleanParams               beforeBoolean{}, afterBoolean{};
+    cad::UniteParams            beforeUnite{}, afterUnite{};
+    parametric::ParamSolidDesc  beforeSolid{}, afterSolid{};
+    parametric::ParamSplineDesc beforePSpline{}, afterPSpline{};
+    plants::PlantParams         beforePlant{}, afterPlant{};
 };
 
 struct HistoryMaterialOp {
@@ -364,40 +469,94 @@ public:
     bool setEnabledWithUndo(EntityId id, bool enabled);
     bool setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId);
 
-    // Generator, Spline, CAD & Light parameter accessors/mutators
-    const InstanceParams*     instanceParams(EntityId id) const;
-    const SymmetryParams*     symmetryParams(EntityId id) const;
-    const ClonerParams*       clonerParams(EntityId id) const;
-    const LightParams*        lightParams(EntityId id) const;
-    const SplineNodeData*     splineData(EntityId id) const;
-    SplineNodeData*           splineDataMut(EntityId id);
-    const cad::ExtrudeParams* extrudeParams(EntityId id) const;
-    const cad::LatheParams*   latheParams(EntityId id) const;
-    const cad::SweepParams*   sweepParams(EntityId id) const;
-    const BooleanParams*      booleanParams(EntityId id) const;
+    // Generator, Spline, CAD, Hardware, Plant, Camera, Target & Tag accessors/mutators
+    const InstanceParams*              instanceParams(EntityId id) const;
+    const SymmetryParams*              symmetryParams(EntityId id) const;
+    const ClonerParams*                clonerParams(EntityId id) const;
+    const LightParams*                 lightParams(EntityId id) const;
+    const CameraParams*                cameraParams(EntityId id) const;
+    const SplineNodeData*              splineData(EntityId id) const;
+    SplineNodeData*                    splineDataMut(EntityId id);
+    const SplinePatchParams*           splinePatchParams(EntityId id) const;
+    const TargetParams*                targetParams(EntityId id) const;
+    const cad::ExtrudeParams*          extrudeParams(EntityId id) const;
+    const cad::LatheParams*            latheParams(EntityId id) const;
+    const cad::SweepParams*            sweepParams(EntityId id) const;
+    const BooleanParams*               booleanParams(EntityId id) const;
+    const cad::UniteParams*            uniteParams(EntityId id) const;
+    const parametric::ParamSolidDesc*  paramSolidDesc(EntityId id) const;
+    const parametric::ParamSplineDesc* paramSplineDesc(EntityId id) const;
+    const plants::PlantParams*         plantParams(EntityId id) const;
+    const StockAssetParams*            stockAssetParams(EntityId id) const;
 
     void setInstanceParams(EntityId id, const InstanceParams& p, bool recordUndo = false);
     void setSymmetryParams(EntityId id, const SymmetryParams& p, bool recordUndo = false);
     void setClonerParams(EntityId id, const ClonerParams& p, bool recordUndo = false);
     void setLightParams(EntityId id, const LightParams& p, bool recordUndo = false);
+    void setCameraParams(EntityId id, const CameraParams& p, bool recordUndo = false);
     void setSplineData(EntityId id, const SplineNodeData& d, bool recordUndo = false);
+    void setSplinePatchParams(EntityId id, const SplinePatchParams& p, bool recordUndo = false);
+    void setTargetParams(EntityId id, const TargetParams& p, bool recordUndo = false);
     void setExtrudeParams(EntityId id, const cad::ExtrudeParams& p, bool recordUndo = false);
     void setLatheParams(EntityId id, const cad::LatheParams& p, bool recordUndo = false);
     void setSweepParams(EntityId id, const cad::SweepParams& p, bool recordUndo = false);
     void setBooleanParams(EntityId id, const BooleanParams& p, bool recordUndo = false);
+    void setUniteParams(EntityId id, const cad::UniteParams& p, bool recordUndo = false);
+    void setParamSolidDesc(EntityId id, const parametric::ParamSolidDesc& p, bool recordUndo = false);
+    void setParamSplineDesc(EntityId id, const parametric::ParamSplineDesc& p, bool recordUndo = false);
+    void setPlantParams(EntityId id, const plants::PlantParams& p, bool recordUndo = false);
+
+    // Sparse Tag Stores (Morph, Spline Physics, Curvature, Material Stack) — 0 overhead when unused!
+    MorphTag*         morphTag(EntityId id);
+    const MorphTag*   morphTag(EntityId id) const;
+    MorphTag&         ensureMorphTag(EntityId id);
+    void              removeMorphTag(EntityId id);
+
+    SplinePhysicsTag*       physicsTag(EntityId id);
+    const SplinePhysicsTag* physicsTag(EntityId id) const;
+    SplinePhysicsTag&       ensurePhysicsTag(EntityId id);
+    void                    removePhysicsTag(EntityId id);
+
+    CurvatureTag*       curvatureTag(EntityId id);
+    const CurvatureTag* curvatureTag(EntityId id) const;
+    CurvatureTag&       ensureCurvatureTag(EntityId id);
+    void                removeCurvatureTag(EntityId id);
+
+    const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
+    void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
+    u32  effectiveMaterialId(EntityId id) const; // Resolves own unmasked material or inherited ancestor material!
+
+    // Scene Documentation (Doc) & AuthorData stores
+    SceneDocStore&         documentation() { return doc_; }
+    const SceneDocStore&   documentation() const { return doc_; }
+    AuthorDataStore&       authorData() { return authorData_; }
+    const AuthorDataStore& authorData() const { return authorData_; }
 
     // Keyframed Timeline & Animation System
     AnimationSystem&       animation() { return animation_; }
     const AnimationSystem& animation() const { return animation_; }
 
-    // Procedural CAD Generator evaluation (SplinePatch, Extrude, Lathe, Sweep, Boolean) -> zero cost when absent!
+    // Optional GPU SplinePatch evaluator callback (wired to Dx12SplinePatchGenerator in frame_native!)
+    using GpuSplinePatchFn = std::function<bool(const SplineCageData&, const SplinePatchOptions&, CanonicalMesh&)>;
+
+    // Procedural CAD Generator & Tag evaluation -> zero cost when absent!
     bool hasCadGenerators() const {
-        return !splineData_.empty() || !extrudeParams_.empty() || !latheParams_.empty() ||
-               !sweepParams_.empty() || !booleanParams_.empty();
+        return !splineData_.empty() || !splinePatchParams_.empty() || !extrudeParams_.empty() ||
+               !latheParams_.empty() || !sweepParams_.empty() || !booleanParams_.empty() ||
+               !uniteParams_.empty() || !paramSolidDescs_.empty() || !paramSplineDescs_.empty() ||
+               !plantParams_.empty() || !morphTags_.empty() || !curvatureTags_.empty();
     }
+    bool hasActivePhysics() const { return !physicsTags_.empty(); }
     void markCadDirty() { ++cadGeneratorRevision_; }
     u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
-    bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices);
+    bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
+                               std::vector<u32>& outRebuiltMeshIndices,
+                               const GpuSplinePatchFn& gpuPatchFn = {});
+    bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
+                           const GpuSplinePatchFn& gpuPatchFn = {});
+
+    // Optional mesh span for Surface Cloner sampling
+    void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) { surfaceClonerMeshes_ = meshes; }
 
     // Hierarchy & Scene Graph Core Operations (all Undo-integrated & cycle-safe!)
     EntityId              parentOf(EntityId id) const;
@@ -473,10 +632,11 @@ public:
     // Returns number of updated instances.
     u32 evaluateHierarchy(JobSystem& jobs);
 
-    // Evaluates all visible meshes including Instance / Symmetry / Cloner / Boolean occurrences.
+    // Evaluates all visible meshes including Instance / Symmetry / Cloner / Boolean / Unite / SplinePatch occurrences.
     bool hasActiveGenerators() const {
         return !instanceParams_.empty() || !symmetryParams_.empty() || !clonerParams_.empty() ||
-               !booleanParams_.empty() || !extrudeParams_.empty() || !latheParams_.empty() || !sweepParams_.empty();
+               !booleanParams_.empty() || !uniteParams_.empty() || !splinePatchParams_.empty() ||
+               !extrudeParams_.empty() || !latheParams_.empty() || !sweepParams_.empty();
     }
     void collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
                                      bool includeSuppressedSelectedSources = true) const;
@@ -540,17 +700,34 @@ private:
     std::vector<u8>               dirtyGpu_;
     std::vector<std::string>      names_;
 
-    // Sparse generator, spline, CAD & light parameter tables (zero memory overhead for plain 500k meshes!)
-    std::unordered_map<u32, InstanceParams>     instanceParams_;
-    std::unordered_map<u32, SymmetryParams>     symmetryParams_;
-    std::unordered_map<u32, ClonerParams>       clonerParams_;
-    std::unordered_map<u32, LightParams>        lightParams_;
-    std::unordered_map<u32, SplineNodeData>     splineData_;
-    std::unordered_map<u32, cad::ExtrudeParams> extrudeParams_;
-    std::unordered_map<u32, cad::LatheParams>   latheParams_;
-    std::unordered_map<u32, cad::SweepParams>   sweepParams_;
-    std::unordered_map<u32, BooleanParams>      booleanParams_;
+    // Sparse generator, spline, CAD, hardware, plant, camera, target & tag tables (zero memory overhead for plain 500k meshes!)
+    std::unordered_map<u32, InstanceParams>              instanceParams_;
+    std::unordered_map<u32, SymmetryParams>              symmetryParams_;
+    std::unordered_map<u32, ClonerParams>                clonerParams_;
+    std::unordered_map<u32, LightParams>                 lightParams_;
+    std::unordered_map<u32, CameraParams>                cameraParams_;
+    std::unordered_map<u32, SplineNodeData>              splineData_;
+    std::unordered_map<u32, SplinePatchParams>           splinePatchParams_;
+    std::unordered_map<u32, TargetParams>                targetParams_;
+    std::unordered_map<u32, cad::ExtrudeParams>          extrudeParams_;
+    std::unordered_map<u32, cad::LatheParams>            latheParams_;
+    std::unordered_map<u32, cad::SweepParams>            sweepParams_;
+    std::unordered_map<u32, BooleanParams>               booleanParams_;
+    std::unordered_map<u32, cad::UniteParams>            uniteParams_;
+    std::unordered_map<u32, parametric::ParamSolidDesc>  paramSolidDescs_;
+    std::unordered_map<u32, parametric::ParamSplineDesc> paramSplineDescs_;
+    std::unordered_map<u32, plants::PlantParams>         plantParams_;
+    std::unordered_map<u32, StockAssetParams>            stockAssetParams_;
 
+    std::unordered_map<u32, MorphTag>                     morphTags_;
+    std::unordered_map<u32, SplinePhysicsTag>             physicsTags_;
+    std::unordered_map<u32, CurvatureTag>                 curvatureTags_;
+    std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
+
+    SceneDocStore   doc_;
+    AuthorDataStore authorData_;
+
+    std::span<const CanonicalMesh> surfaceClonerMeshes_{};
     AnimationSystem animation_;
     u64             cadGeneratorRevision_   = 1;
     u64             lastCadEvalGenRev_      = 0;

@@ -1,8 +1,11 @@
 #include "editor/command_bus.hpp"
 
+#include "geometry/frame_parametric.hpp"
+#include "geometry/procedural_plants.hpp"
 #include "geometry/spline_edit.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <sstream>
 
@@ -811,23 +814,467 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
         });
 
     // -------------------------------------------------------------------------
+    // Parametric Solids, DIN Hardware, Parametric Splines, Plants, Unite, Target, Camera, SplinePatch
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"param.createSolid", "Create a live parametric solid or DIN hardware (cube/cylinder/tube/sphere/capsule/nut/washer/bolt)",
+         {{"type", ArgType::String, true},
+          {"sizeX", ArgType::Double, false}, {"sizeY", ArgType::Double, false}, {"sizeZ", ArgType::Double, false},
+          {"diameter", ArgType::Double, false}, {"outerDiameter", ArgType::Double, false}, {"innerDiameter", ArgType::Double, false},
+          {"height", ArgType::Double, false}, {"hardwareSize", ArgType::String, false}, {"hardwareType", ArgType::String, false},
+          {"boltLength", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            std::string t = *CommandBus::getArg<std::string>(args, "type");
+            for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            EntityCreateDesc d{};
+            d.kind = EntityKind::ParamSolid;
+            auto& ps = d.paramSolidDesc;
+            ps.unitScale = 0.001;
+            if (t == "cube") {
+                ps.shape = SplineShapeType::Cube;
+                ps.sizeX = std::max(readDouble(args, "sizeX", 1.0), 1e-4);
+                ps.sizeY = std::max(readDouble(args, "sizeY", 1.0), 1e-4);
+                ps.sizeZ = std::max(readDouble(args, "sizeZ", 1.0), 1e-4);
+                d.name = "Cube";
+            } else if (t == "cylinder") {
+                ps.shape = SplineShapeType::Cylinder;
+                ps.diameter = std::max(readDouble(args, "diameter", 1.0), 1e-4);
+                ps.height   = std::max(readDouble(args, "height", 1.0), 1e-4);
+                d.name = "Cylinder";
+            } else if (t == "tube") {
+                ps.shape = SplineShapeType::Tube;
+                ps.outerDiameter = std::max(readDouble(args, "outerDiameter", 1.0), 1e-4);
+                ps.innerDiameter = std::clamp(readDouble(args, "innerDiameter", 0.55), 1e-4, ps.outerDiameter * 0.98);
+                ps.height        = std::max(readDouble(args, "height", 1.0), 1e-4);
+                d.name = "Tube";
+            } else if (t == "sphere") {
+                ps.shape = SplineShapeType::Sphere;
+                ps.diameter = std::max(readDouble(args, "diameter", 1.0), 1e-4);
+                d.name = "Sphere";
+            } else if (t == "capsule") {
+                ps.shape = SplineShapeType::Capsule;
+                ps.diameter    = std::max(readDouble(args, "diameter", 0.6), 1e-4);
+                ps.height      = std::max(readDouble(args, "height", 0.8), 1e-4);
+                ps.totalHeight = ps.height + ps.diameter;
+                d.name = "Capsule";
+            } else if (t == "nut" || t == "washer" || t == "bolt") {
+                ps.unitScale = 0.01; // 10x visual scale in meter viewport unless specified
+                ps.hardwareSize = CommandBus::getArg<std::string>(args, "hardwareSize") ? *CommandBus::getArg<std::string>(args, "hardwareSize") : "M8";
+                if (t == "nut") {
+                    ps.shape = SplineShapeType::Nut;
+                    ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "regular";
+                    d.name = "Nut_" + ps.hardwareSize;
+                } else if (t == "washer") {
+                    ps.shape = SplineShapeType::Washer;
+                    ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "DIN 125";
+                    d.name = "Washer_" + ps.hardwareSize;
+                } else {
+                    ps.shape = SplineShapeType::Bolt;
+                    ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "DIN 912";
+                    ps.boltLength   = std::max(readDouble(args, "boltLength", 0.25), 1e-3);
+                    d.name = "Bolt_" + ps.hardwareSize;
+                }
+            } else {
+                return {false, "Unknown parametric solid type: " + t};
+            }
+            d.colorRgba8 = packRgba8(112, 194, 246, 255);
+            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
+            scene.markCadDirty();
+            scene.selectSingle(id);
+            return {true, "Created " + d.name, id};
+        });
+
+    bus.registerCommand(
+        {"param.createSpline", "Create a live parametric spline (square/circle/polyhedron/text/helix/gear/pulley)",
+         {{"type", ArgType::String, true},
+          {"text", ArgType::String, false}, {"teeth", ArgType::UInt32, false}, {"faces", ArgType::UInt32, false},
+          {"diameter", ArgType::Double, false}, {"module", ArgType::Double, false}, {"turns", ArgType::Double, false},
+          {"pitch", ArgType::Double, false}, {"profile", ArgType::String, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            std::string t = *CommandBus::getArg<std::string>(args, "type");
+            for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            EntityCreateDesc d{};
+            d.kind = EntityKind::ParamSpline;
+            auto& ps = d.paramSplineDesc;
+            ps.unitScale = 0.01;
+            if (t == "square") {
+                ps.shape = SplineShapeType::Square;
+                ps.side1 = std::max(readDouble(args, "diameter", 1.2), 1e-4);
+                ps.side2 = ps.side1;
+                d.name = "ParamSquare";
+            } else if (t == "circle") {
+                ps.shape = SplineShapeType::Circle;
+                ps.diameter = std::max(readDouble(args, "diameter", 1.2), 1e-4);
+                d.name = "ParamCircle";
+            } else if (t == "polyhedron" || t == "ngon") {
+                ps.shape = SplineShapeType::Polyhedron;
+                ps.faces = CommandBus::getArg<u32>(args, "faces") ? std::clamp(*CommandBus::getArg<u32>(args, "faces"), 3u, 64u) : 6u;
+                ps.diameter = std::max(readDouble(args, "diameter", 1.2), 1e-4);
+                d.name = "Polyhedron";
+            } else if (t == "text") {
+                ps.shape = SplineShapeType::Text;
+                ps.text = CommandBus::getArg<std::string>(args, "text") ? *CommandBus::getArg<std::string>(args, "text") : "FRAME";
+                ps.textHeight = std::max(readDouble(args, "diameter", 0.65), 1e-3);
+                d.name = "Text_" + ps.text;
+            } else if (t == "helix") {
+                ps.shape = SplineShapeType::Helix;
+                ps.startDiameter = std::max(readDouble(args, "diameter", 1.0), 1e-3);
+                ps.endDiameter   = ps.startDiameter;
+                ps.pitch         = std::max(readDouble(args, "pitch", 0.35), 1e-3);
+                ps.turns         = std::clamp(readDouble(args, "turns", 4.0), 0.25, 64.0);
+                d.name = "ParamHelix";
+            } else if (t == "gear") {
+                ps.shape = SplineShapeType::Gear;
+                ps.teeth        = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 6u, 128u) : 18u;
+                ps.moduleMm     = std::clamp(readDouble(args, "module", 4.0), 0.2, 50.0);
+                ps.boreDiameter = 0.18;
+                d.name = "Gear_" + std::to_string(ps.teeth) + "T";
+            } else if (t == "pulley") {
+                ps.shape = SplineShapeType::Pulley;
+                ps.teeth         = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 8u, 128u) : 20u;
+                ps.pulleyProfile = CommandBus::getArg<std::string>(args, "profile") ? *CommandBus::getArg<std::string>(args, "profile") : "GT2";
+                ps.boreDiameter  = 0.14;
+                d.name = "Pulley_" + ps.pulleyProfile;
+            } else {
+                return {false, "Unknown parametric spline type: " + t};
+            }
+            d.colorRgba8 = packRgba8(96, 224, 248, 255);
+            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
+            scene.markCadDirty();
+            scene.selectSingle(id);
+            return {true, "Created " + d.name, id};
+        });
+
+    bus.registerCommand(
+        {"plant.create", "Create a live procedural Plant (16 canonical presets: oak/spruce/pine/birch/palm/willow/bush/fern/grass/daisy/poppy/lavender/iris...)",
+         {{"preset", ArgType::String, false}, {"growth", ArgType::Double, false}, {"density", ArgType::Double, false}, {"seed", ArgType::UInt32, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            const std::string pStr = CommandBus::getArg<std::string>(args, "preset") ? *CommandBus::getArg<std::string>(args, "preset") : "oak";
+            const auto preset = plants::parsePlantPreset(pStr);
+            EntityCreateDesc d{};
+            d.kind = EntityKind::Plant;
+            d.plantParams = plants::defaultPlantParams(preset, 0.001);
+            if (args.contains("growth"))  d.plantParams.growth  = std::clamp(readDouble(args, "growth", 100.0), 0.0, 100.0);
+            if (args.contains("density")) d.plantParams.density = std::clamp(readDouble(args, "density", 100.0), 0.0, 100.0);
+            if (const auto* s = CommandBus::getArg<u32>(args, "seed")) d.plantParams.seed = std::max(*s, 1u);
+            d.name = plants::plantPresetDisplayName(preset);
+            d.colorRgba8 = packRgba8(92, 186, 114, 255);
+            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
+            scene.markCadDirty();
+            scene.selectSingle(id);
+            return {true, "Created Plant (" + d.name + ")", id};
+        });
+
+    bus.registerCommand(
+        {"cad.createSplinePatch", "Create a live dual-mode GPU SplinePatch (CAD or Organic, subdiv 1..256) wrapping selected spline(s) or a curved cube cage",
+         {{"mode", ArgType::String, false}, {"subdiv", ArgType::UInt32, false}, {"autoLod", ArgType::Bool, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto roots = scene.selectedRoots();
+            std::vector<EntityId> splineKids;
+            for (EntityId r : roots) {
+                if (!scene.isAlive(r)) continue;
+                const EntityKind rk = scene.kinds()[scene.toDense(r)];
+                if (rk == EntityKind::Spline || rk == EntityKind::ParamSpline) splineKids.push_back(r);
+            }
+            EntityCreateDesc d{};
+            d.name = "SplinePatch";
+            d.kind = EntityKind::SplinePatch;
+            if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
+                d.splinePatchParams.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+            }
+            if (const auto* s = CommandBus::getArg<u32>(args, "subdiv")) {
+                d.splinePatchParams.subdiv = std::clamp(*s, 1u, kFastPatchMaxSubdiv);
+            }
+            if (const auto* lod = CommandBus::getArg<bool>(args, "autoLod")) {
+                d.splinePatchParams.autoLod = *lod;
+            }
+            if (splineKids.empty()) {
+                d.splineData.cage = makeTestCurvedCubeCage(0.8f, 0.35f);
+                d.splineData.isSurfacePatch = true;
+                d.splineData.patchMode = d.splinePatchParams.mode;
+                d.splineData.subdiv = d.splinePatchParams.subdiv;
+                d.splineData.autoLod = d.splinePatchParams.autoLod;
+            }
+            d.colorRgba8 = packRgba8(96, 204, 248, 255);
+            const EntityId pid = scene.createEntity(d);
+            HistoryEntry hist{};
+            hist.label = "Create SplinePatch";
+            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(pid)});
+            for (EntityId r : splineKids) {
+                const u32 rs = scene.toDense(r);
+                const Guid128 rGuid = scene.guids()[rs];
+                const Guid128 oldP  = (scene.parentSlots()[rs] != kInvalidU32) ? scene.guids()[scene.parentSlots()[rs]] : Guid128{};
+                const Mat4d bLoc = scene.localTransforms()[rs];
+                if (scene.reparentEntity(r, pid, true, false)) {
+                    hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(pid)], bLoc, scene.localTransforms()[scene.toDense(r)]});
+                }
+            }
+            scene.markCadDirty();
+            scene.commitHistory(std::move(hist));
+            scene.selectSingle(pid);
+            return {true, "Created SplinePatch", pid};
+        });
+
+    bus.registerCommand(
+        {"cad.setSplinePatchParams", "Configure SplinePatch mode (cad/organic), subdivision (1..256), and autoLod",
+         {{"entity", ArgType::EntityId, false}, {"mode", ArgType::String, false}, {"subdiv", ArgType::UInt32, false}, {"autoLod", ArgType::Bool, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Select a SplinePatch"};
+            if (const auto* sp = scene.splinePatchParams(target)) {
+                SplinePatchParams next = *sp;
+                if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) next.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+                if (const auto* s = CommandBus::getArg<u32>(args, "subdiv")) next.subdiv = std::clamp(*s, 1u, kFastPatchMaxSubdiv);
+                if (const auto* l = CommandBus::getArg<bool>(args, "autoLod")) next.autoLod = *l;
+                scene.setSplinePatchParams(target, next, true);
+                return {true, "Updated SplinePatch", target};
+            }
+            if (const auto* sd = scene.splineData(target)) {
+                SplineNodeData next = *sd;
+                next.isSurfacePatch = true;
+                if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) next.patchMode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+                if (const auto* s = CommandBus::getArg<u32>(args, "subdiv")) next.subdiv = std::clamp(*s, 1u, kFastPatchMaxSubdiv);
+                if (const auto* l = CommandBus::getArg<bool>(args, "autoLod")) next.autoLod = *l;
+                scene.setSplineData(target, next, true);
+                return {true, "Updated SplinePatch", target};
+            }
+            return {false, "Entity is not a SplinePatch"};
+        });
+
+    bus.registerCommand(
+        {"cad.createUnite", "Wrap selected solids under a volumetric SDF/Dual-Contouring Unite generator",
+         {{"resolution", ArgType::UInt32, false}, {"smoothing", ArgType::Double, false}, {"optimize", ArgType::UInt32, false}, {"fast", ArgType::Bool, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            const auto roots = scene.selectedRoots();
+            EntityCreateDesc d{};
+            d.name = "Unite";
+            d.kind = EntityKind::Unite;
+            if (const auto* r = CommandBus::getArg<u32>(args, "resolution")) d.uniteParams.resolution = std::clamp(*r, 12u, 256u);
+            d.uniteParams.smoothing = std::max(readDouble(args, "smoothing", 0.06), 0.0);
+            if (const auto* o = CommandBus::getArg<u32>(args, "optimize")) d.uniteParams.optimize = std::min(*o, 100u);
+            if (const auto* f = CommandBus::getArg<bool>(args, "fast")) d.uniteParams.fast = *f;
+            d.colorRgba8 = packRgba8(138, 198, 252, 255);
+            const EntityId uid = scene.createEntity(d);
+            HistoryEntry hist{};
+            hist.label = "Create Unite";
+            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(uid)});
+            for (EntityId r : roots) {
+                const u32 rs = scene.toDense(r);
+                const Guid128 rGuid = scene.guids()[rs];
+                const Guid128 oldP  = (scene.parentSlots()[rs] != kInvalidU32) ? scene.guids()[scene.parentSlots()[rs]] : Guid128{};
+                const Mat4d bLoc = scene.localTransforms()[rs];
+                if (scene.reparentEntity(r, uid, true, false)) {
+                    hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(uid)], bLoc, scene.localTransforms()[scene.toDense(r)]});
+                }
+            }
+            scene.markCadDirty();
+            scene.commitHistory(std::move(hist));
+            scene.selectSingle(uid);
+            return {true, "Created Unite", uid};
+        });
+
+    bus.registerCommand(
+        {"scene.createTarget", "Create a Target shortest-rotation aim constraint (parent +X aims toward target entity)",
+         {{"target", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId tgt = EntityId::invalid();
+            if (const auto* t = CommandBus::getArg<EntityId>(args, "target")) tgt = *t;
+            const auto sels = scene.selectedEntities();
+            EntityId parent = EntityId::invalid();
+            if (sels.size() >= 2 && !tgt.isValid()) {
+                parent = sels[0];
+                tgt    = sels[1];
+            } else if (sels.size() == 1) {
+                parent = sels[0];
+            }
+            EntityCreateDesc d{};
+            d.name   = "Target";
+            d.kind   = EntityKind::Target;
+            d.parent = parent;
+            if (tgt.isValid() && scene.isAlive(tgt)) {
+                d.targetParams.targetGuid = scene.guids()[scene.toDense(tgt)];
+            }
+            const EntityId id = scene.createEntityWithUndo(d, "Create Target");
+            scene.selectSingle(id);
+            return {true, "Created Target constraint", id};
+        });
+
+    bus.registerCommand(
+        {"scene.createCamera", "Create an authored Render Camera node (resX, resY, samples, fov)",
+         {{"resX", ArgType::UInt32, false}, {"resY", ArgType::UInt32, false}, {"samples", ArgType::UInt32, false}, {"fov", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityCreateDesc d{};
+            d.name = "Camera";
+            d.kind = EntityKind::Camera;
+            d.local = Mat4d::translation({0.0, 2.5, 6.0});
+            if (const auto* w = CommandBus::getArg<u32>(args, "resX")) d.cameraParams.resX = std::clamp(*w, 64u, 8192u);
+            if (const auto* h = CommandBus::getArg<u32>(args, "resY")) d.cameraParams.resY = std::clamp(*h, 64u, 8192u);
+            if (const auto* s = CommandBus::getArg<u32>(args, "samples")) d.cameraParams.samples = std::clamp(*s, 1u, 4096u);
+            d.cameraParams.fovDeg = std::clamp(readDouble(args, "fov", 45.0), 10.0, 120.0);
+            const EntityId cid = scene.createEntityWithUndo(d, "Create Camera");
+            scene.selectSingle(cid);
+            return {true, "Created Camera", cid};
+        });
+
+    // -------------------------------------------------------------------------
+    // Tags: Morph, Spline Physics, Curvature Retopology
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"morph.setWeight", "Set MorphTag pose weight (0..100%) on entity",
+         {{"entity", ArgType::EntityId, false}, {"poseIndex", ArgType::UInt32, true}, {"weight", ArgType::Double, true}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
+            auto* mt = scene.morphTag(target);
+            if (!mt) return {false, "Entity has no MorphTag"};
+            const u32 idx = *CommandBus::getArg<u32>(args, "poseIndex");
+            const f64 w   = readDouble(args, "weight", 0.0);
+            if (!mt->setPoseWeight(idx, w)) return {false, "Pose index out of range"};
+            scene.markCadDirty();
+            return {true, "Updated Morph weight", target};
+        });
+
+    bus.registerCommand(
+        {"physics.setEnabled", "Enable or disable XPBD SplinePhysicsTag on a spline entity",
+         {{"entity", ArgType::EntityId, false}, {"enabled", ArgType::Bool, true}, {"groundY", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Select a Spline/SplinePatch"};
+            auto& pt = scene.ensurePhysicsTag(target);
+            pt.enabled = *CommandBus::getArg<bool>(args, "enabled");
+            if (args.contains("groundY")) {
+                pt.hasGroundY = true;
+                pt.groundY    = readDouble(args, "groundY", 0.0);
+            }
+            if (pt.enabled && !pt.initialized) {
+                if (const auto* sd = scene.splineData(target)) pt.resetFromCage(sd->cage);
+            }
+            return {true, pt.enabled ? "Spline Physics ON" : "Spline Physics OFF", target};
+        });
+
+    bus.registerCommand(
+        {"curvature.setTag", "Configure live non-destructive CurvatureTag retopology on selected mesh",
+         {{"entity", ArgType::EntityId, false}, {"retopology", ArgType::Bool, true}, {"angleDeg", ArgType::Double, false}, {"gaussian", ArgType::Bool, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Select a mesh"};
+            auto& ct = scene.ensureCurvatureTag(target);
+            ct.retopology = *CommandBus::getArg<bool>(args, "retopology");
+            if (args.contains("angleDeg")) ct.angleDeg = std::clamp(readDouble(args, "angleDeg", 10.0), 1.0, 60.0);
+            if (const auto* g = CommandBus::getArg<bool>(args, "gaussian")) ct.mode = *g ? CurvatureMode::Gaussian : CurvatureMode::Bend;
+            scene.markCadDirty();
+            return {true, ct.retopology ? "Live Curvature Retopo ON" : "Live Curvature Retopo OFF", target};
+        });
+
+    // -------------------------------------------------------------------------
+    // Scene Documentation (Doc) & AuthorData Store (CAS + Tombstones)
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"doc.get", "Read current Scene Documentation markdown/text", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            return {true, scene.documentation().text()};
+        });
+
+    bus.registerCommand(
+        {"doc.set", "Replace Scene Documentation text (with bounded local Doc undo)",
+         {{"text", ArgType::String, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const std::string& txt = *CommandBus::getArg<std::string>(args, "text");
+            scene.documentation().setText(txt, true);
+            return {true, "Doc updated (rev " + std::to_string(scene.documentation().revision()) + ")"};
+        });
+
+    bus.registerCommand(
+        {"doc.undo", "Undo last Scene Documentation edit", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            if (!scene.documentation().undo()) return {false, "Doc undo empty"};
+            return {true, "Doc undo applied"};
+        });
+
+    bus.registerCommand(
+        {"doc.redo", "Redo last Scene Documentation edit", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            if (!scene.documentation().redo()) return {false, "Doc redo empty"};
+            return {true, "Doc redo applied"};
+        });
+
+    bus.registerCommand(
+        {"authorData.replace", "Store or replace an inert AuthorData record (with optional CAS expectedRevision)",
+         {{"id", ArgType::String, true}, {"payload", ArgType::String, true},
+          {"kind", ArgType::String, false}, {"format", ArgType::String, false},
+          {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            Guid128 owner{};
+            if (const auto* eid = CommandBus::getArg<EntityId>(args, "entity"); eid && eid->isValid() && scene.isAlive(*eid)) {
+                owner = scene.guids()[scene.toDense(*eid)];
+            }
+            AuthorRecord rec{};
+            rec.id      = *CommandBus::getArg<std::string>(args, "id");
+            rec.payload = *CommandBus::getArg<std::string>(args, "payload");
+            if (const auto* k = CommandBus::getArg<std::string>(args, "kind")) rec.kind = *k;
+            if (const auto* f = CommandBus::getArg<std::string>(args, "format")) rec.format = *f;
+            const u64 expRev = CommandBus::getArg<i64>(args, "expectedRevision")
+                                   ? static_cast<u64>(std::max<i64>(0, *CommandBus::getArg<i64>(args, "expectedRevision")))
+                                   : 0ull;
+            std::string err;
+            if (!scene.authorData().replace(owner, std::move(rec), expRev, &err)) {
+                return {false, err};
+            }
+            return {true, "AuthorData saved"};
+        });
+
+    bus.registerCommand(
+        {"authorData.remove", "Permanently remove & tombstone an AuthorData record",
+         {{"id", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            Guid128 owner{};
+            if (const auto* eid = CommandBus::getArg<EntityId>(args, "entity"); eid && eid->isValid() && scene.isAlive(*eid)) {
+                owner = scene.guids()[scene.toDense(*eid)];
+            }
+            std::string err;
+            if (!scene.authorData().remove(owner, *CommandBus::getArg<std::string>(args, "id"), &err)) {
+                return {false, err.empty() ? "AuthorData record not found" : err};
+            }
+            return {true, "AuthorData retired"};
+        });
+
+    // -------------------------------------------------------------------------
     // Native Diagnostics (frameAI-style introspection)
     // -------------------------------------------------------------------------
     bus.registerCommand(
-        {"diagnostics.scene", "Report scene counts, selection, history depth, lights, generators, animation, and Floating Origin", {}},
+        {"diagnostics.scene", "Report scene counts, selection, history depth, lights, generators, animation, Doc, AuthorData, and Floating Origin", {}},
         [&scene](const CommandArgs&) -> CommandResult {
             std::vector<GpuSceneLight> lights;
             scene.collectGpuLights(lights);
+            u32 camCount = 0, tgtCount = 0, plantCount = 0, paramCount = 0;
+            for (EntityKind k : scene.kinds()) {
+                if (k == EntityKind::Camera) ++camCount;
+                else if (k == EntityKind::Target) ++tgtCount;
+                else if (k == EntityKind::Plant) ++plantCount;
+                else if (k == EntityKind::ParamSolid || k == EntityKind::ParamSpline) ++paramCount;
+            }
             std::ostringstream oss;
             oss << "{\"entities\":" << scene.count()
                 << ",\"selected\":" << scene.selectedCount()
                 << ",\"materials\":" << scene.materials().size()
                 << ",\"assets\":" << scene.textureAssets().size()
                 << ",\"lights\":" << lights.size()
+                << ",\"cameras\":" << camCount
+                << ",\"targets\":" << tgtCount
+                << ",\"plants\":" << plantCount
+                << ",\"parametric\":" << paramCount
                 << ",\"hasGenerators\":" << (scene.hasActiveGenerators() ? "true" : "false")
                 << ",\"hasCadGenerators\":" << (scene.hasCadGenerators() ? "true" : "false")
+                << ",\"hasPhysics\":" << (scene.hasActivePhysics() ? "true" : "false")
                 << ",\"animTracks\":" << scene.animation().tracks().size()
                 << ",\"currentFrame\":" << scene.animation().timeline().currentFrame
+                << ",\"docRev\":" << scene.documentation().revision()
+                << ",\"docBytes\":" << scene.documentation().text().size()
+                << ",\"authorEnvelopes\":" << scene.authorData().all().size()
                 << ",\"undoDepth\":" << scene.undoDepth()
                 << ",\"redoDepth\":" << scene.redoDepth()
                 << ",\"historyBytes\":" << scene.historyBytes()

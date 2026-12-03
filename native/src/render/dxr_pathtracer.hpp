@@ -28,6 +28,7 @@ struct PathTracerSettings {
     bool               enableGround     = true;
     bool               showGrid         = true;
     bool               showWireframe    = false;
+    bool               showIsoparms     = false;
     bool               enableAtrous     = true;
 };
 

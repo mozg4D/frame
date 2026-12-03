@@ -97,15 +97,33 @@
   - `models/car.hash` 4-панельный **Quad-View**: **0.384 ms GPU (2 601.6 FPS)**, `NativeUI = 0.071 ms`.
   - Все тесты `frame_tests.exe` (0 ошибок) + `node tests/web-sync-contract.mjs` (pass) + 0 Win32/DX12 заголовков в WASM-clean ядрах.
 
+### ✅ Этап 3.7 — Полный состав ядра Frame Core (`SYNC-009` + `SYNC-010`, 100% WASM-clean ядро + Live DX12 GPU)
+- **SYNC-009 Dual-Mode GPU `SplinePatch` (`CAD` + `Organic`, `Subdivision 1..256`, `kFastPatchMaxQuads = 2,000,000`):**
+  - Полный паритет с обновлениями `index.html` (`cee94b8` + `cef0e61`): 16-шаговый интеграл поворота касательной (`computeCadEdgeSubdiv`), `applyNormalTwistSubdivs`, прогрессивные 2:1 концентрические переходы, сохранение 1-row узких полос, симметричная midpoint-сшивка, плоские крышки с отверстиями через 2D ear-clipping (`shouldUseFlatCap`), Auto LOD цепочка `1..256`.
+  - 1-проходный DX12 Compute-шейдер `csOrganicEval` (`rmf_organic_eval.dxil` в `shaders/spline_rmf_ribbon.slang` для 16-pt Ferguson quad, 10-pt Farin tri, ruled digon, Charrot-Gregory pent, flat cap + аналитические нормали Oct16): точное совпадение объёма GPU↔CPU (`7.839 == 7.839`), 3 072 треуг. (`N=16`) за **0.48–0.53 ms** на `ComputeQueue`; `Dx12SplinePatchGenerator` подключён вживую в `frame_native.exe`.
+- **Все 27 канонических `SplineShapeType`, DIN-крепеж, 16 процедурных растений и Stock-библиотека (`src/geometry/frame_parametric.*`, `procedural_plants.*`, `mesh_unite.*`, `scene_store.*`, `hash_codec.cpp`):**
+  - Параметрические тела (`Cube`, `Cylinder`, `Tube`, `Sphere`, `Capsule`) и метрический DIN-крепеж (`Bolt`, `Nut`, `Washer` M3..M20, монтажная плоскость `Y=0`), параметрические сплайны (`Square`, `Circle`, `Polyhedron`, 3D векторный `Text`, `Helix`, эвольвентный `Gear`, зубчатый `Pulley` GT2/GT3/GT5/H3M/H5M), все 16 пресетов `FramePlants` (с контрактом пустой геометрии при `Growth=0`/`Density=0` и слотами `K.faces` кора/листва) и Stock-ассеты (`Car`, `Human`).
+  - Объёмный SDF + Dual Contouring **`Unite`** (`smoothMin` сглаживание швов + опциональная QEM-оптимизация), **`Target`** (кратчайший поворот оси +X к цели с защитой от циклов), многоосевая **`Symmetry`** (`X`/`Y`/`Z` → 2/4/8 инстансов), **`Surface Cloner`** (взвешенная по площади выборка треугольников + детерминированный `Random PSR` по `seed`), авторские **`Camera`** (**Look Through Camera** + оффскрин **Render Camera PNG** в `resX × resY`).
+- **Теги `MorphTag`, `SplinePhysicsTag`, `CurvatureTag`, `SceneDocStore`, `AuthorDataStore` и `frameAI` (`src/scene/morph_physics.*`, `scene_data.hpp`, `src/editor/frame_ai_bridge.*`):**
+  - `MorphTag` (Polygon Linear/Arc + Spline 3×3 полярное вращение ручек + обновляемые DXR BLAS), `SplinePhysicsTag` (XPBD stretch + 2-ring bend + follow-tether + `groundY`/sphere/capsule коллайдеры + полярные ручки), неразрушающий `CurvatureTag` (живая QEM-ретопология + точное восстановление исходника), `SceneDocStore` (локальный Undo/Redo + коллапсируемая панель `Doc` по `F2`), `AuthorDataStore` (512 записей/владелец, 4096 tombstones, CAS revision) и JSON-мост **`frameAI`** (`listTools`, `call`, `batch`, `sceneSnapshot`, CLI `--ai-script=<file.json>`).
+- **Полный набор инструментов моделирования, 10-форматный I/O и независимый рендер `Surface × Lines` (`mesh_edit.*`, `spline_edit.*`, `io/extra_io.*`, `gltf_io.cpp`, `visbuf_shade.slang`, `dxr_resolve.slang`):**
+  - Полигоны: `Close Hole`, `Bridge`, `Edge Loop`, `Connected Island`, `Soft Selection` (геодезическая Dijkstra), `Ctrl+Click` вставка вершины, `Mesh Line Cut`, покраска граней материалами `K.faces`, защита неизменяемого материала `Default`.
+  - Сплайны: `Outline` (с соединением в `sourceCells`), `Bevel`, `Spline Line Cut`, `Toggle Border`, `Equal`/`Hard` ручки.
+  - Беззависимостный I/O: `HASH` (полные 27 типов + `Doc`/`AuthorData`/теги), `STL`, `OBJ+MTL`, `GLB`, `.gltf` JSON (+ морф-таргеты и анимации), `PLY` (ASCII/Binary), `VTK`, `3MF` (ZIP+XML), `SVG` (→ редактируемый `Spline`), `DXF` (→ `Spline`/`Mesh`) + загрузка внешних текстур (`+Tex`) на слоты материалов.
+  - Независимые режимы **Surface (`Solid`/`Render`/`Off`) × Lines (`Isoparms`/`Wire`/`Off`)** с истинными CAD-изопармами (`GpuVertex::edgeFlags` в VisBuf и DXR) и **Viewport Smart Glass / Alpha Transparency** в `visbuf_shade.slang`.
+- **Эталонные замеры Этапа 3.7 на RTX 3060 (1440×860, полный состав ядра Frame Core):**
+  - **500 000 объектов** (`Solid+Wire`, exact `LOD0`): **1.873 ms GPU (533.8 GPU FPS)**, `NativeUI = 0.051 ms`, `PickAndBlit = 0.005 ms` — без регрессии.
+  - **`tests/scenes/engineering-zoo-1000.hash`** (`Solid+Isoparms`, 1 000 объектов, 310 мешей, 163 SplinePatches, 128 мат., 64 текстуры, 1.53M вершин, 25 960 мешлетов, 310 компактных DXR BLAS с экономией 60% VRAM): **0.85–0.90 ms GPU (1 107–1 174 GPU FPS)**.
+  - **`tests/scenes/spline-surface-zoo.hash`** (`Solid+Isoparms`, 74 объекта, 36 мешей, 250 406 треуг., 11 SplinePatches): **0.276 ms GPU (3 618 GPU FPS)**.
+  - **`tests/scenes/forest-100m.hash`** (60 026 процедурных инстансов леса): **0.705 ms GPU (1 418.8 GPU FPS)**.
+  - Все автоматические тесты `frame_tests.exe` (**0 failures**, включая 6 реальных сложных веб-фикстур и DX12 аппаратные тесты), `node tests/web-sync-contract.mjs` (`pass: true`) и **0 Win32/DX12 заголовков** во всех WASM-clean библиотеках (`src/core/`, `src/scene/`, `src/geometry/`, `src/io/`, `src/editor/`).
+
 ---
 
-## 🎯 СЛЕДУЮЩИЙ ЭТАП (когда пользователь подтвердит готовность `SplinePatch` / `Neira`)
+## 🎯 СЛЕДУЮЩИЙ ЭТАП: Этап 4 — Движок Neira
 
-### ⚠️ Отложенные задачи (выполнять по запросу пользователя)
-1. **Проверить DX12 Debug Layer после установки Windows Graphics Tools:**
-   - На текущем хосте `C:\Windows\System32\d3d12SDKLayers.dll` отсутствует (`HRESULT=0x887A002D` — Windows Graphics Tools optional feature не установлена). После установки запустить `frame_tests.exe` и подтвердить **0 ошибок и 0 предупреждений** `ID3D12Debug6`.
-2. **Синхронизировать нативный `SplinePatch` (`SYNC-009`):**
-   - Когда `SplinePatch` в `index.html` будет готов — перенести обновления в `native/src/geometry/spline_patch.*`, `rmf_ribbon_plan.*`, `shaders/spline_rmf_ribbon.slang` и `src/render/gpu_spline_patch.*`, закрыв `SYNC-009` в `native/WEB_SYNC.md`.
+### ⚠️ Отложенная задача окружения
+- **Проверить DX12 Debug Layer после установки Windows Graphics Tools:** на текущем хосте `C:\Windows\System32\d3d12SDKLayers.dll` отсутствует (`HRESULT=0x887A002D`). После установки optional feature запустить `frame_tests.exe` и подтвердить 0 ошибок `ID3D12Debug6`.
 
 ### Этап 4 — Движок Neira (`src/sim/`, `src/ai/`, `src/app_neira/`)
 
