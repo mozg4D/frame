@@ -145,18 +145,23 @@ static void testMeshletizer() {
     const CanonicalMesh knot = primitives::makeHeroTorusKnot(3.0f, 128, 24);
     const MeshletizedMesh ml = buildMeshlets(knot);
     CHECK(ml.totalTriangles == knot.indices.size() / 3, "Meshletizer preserves exact triangle count");
-    CHECK(!ml.meshlets.empty(), "Meshletizer emits meshlets");
+    CHECK(ml.lod0MeshletCount > 0, "Meshletizer emits LOD0 meshlets");
+    CHECK(ml.isClosedSolid, "HeroTorusKnot detected as watertight closed solid");
+    CHECK(ml.lod1MeshletCount > 0 && ml.lod1MeshletCount <= 2, "Meshletizer emits compact silhouette LOD1");
 
     u32 sumTris = 0;
-    for (const auto& m : ml.meshlets) {
+    for (u32 i = 0; i < ml.lod0MeshletCount; ++i) {
+        const auto& m = ml.meshlets[i];
         CHECK(m.vertexCount <= kMaxMeshletVertices, "Meshlet vertex count <= 64");
         CHECK(m.triangleCount <= kMaxMeshletTriangles, "Meshlet triangle count <= 64");
         CHECK(m.boundRadius > 0.0f, "Meshlet bounding radius positive");
         sumTris += m.triangleCount;
     }
-    CHECK(sumTris == ml.totalTriangles, "Sum of meshlet triangles matches canonical mesh");
-    std::printf("  HeroTorusKnot: %u tris -> %zu meshlets (avg %.1f tris/meshlet)\n",
-                ml.totalTriangles, ml.meshlets.size(), static_cast<f64>(ml.totalTriangles) / ml.meshlets.size());
+    CHECK(sumTris == ml.totalTriangles, "Sum of LOD0 meshlet triangles matches canonical mesh");
+    std::printf("  HeroTorusKnot: %u tris -> %u LOD0 meshlets (avg %.1f tris/ml) + %u LOD1 proxy meshlet | closed=%d\n",
+                ml.totalTriangles, ml.lod0MeshletCount,
+                static_cast<f64>(ml.totalTriangles) / ml.lod0MeshletCount,
+                ml.lod1MeshletCount, ml.isClosedSolid ? 1 : 0);
 }
 
 static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& shaderDir) {

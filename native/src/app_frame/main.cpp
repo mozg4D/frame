@@ -44,6 +44,7 @@ enum UiAction : u32 {
     kActDetachView   = 11,
     kActToggleVsync  = 12,
     kActModeCurv     = 13,
+    kActToggleLod    = 14,
 };
 
 struct MeshCatalog {
@@ -194,6 +195,8 @@ int main(int argc, char** argv) {
     bool enableDebugGpu  = false;
     bool benchmarkMode   = false;
     bool overviewCamera  = false;
+    bool initialAutoLod  = false;
+    bool initialSolid    = false;
     u32  benchmarkFrames = 90;
     std::filesystem::path screenshotPath;
     std::filesystem::path openHashPath;
@@ -203,6 +206,8 @@ int main(int argc, char** argv) {
         if (arg == "--debug-gpu") enableDebugGpu = true;
         else if (arg == "--benchmark") benchmarkMode = true;
         else if (arg == "--overview") overviewCamera = true;
+        else if (arg == "--lod") initialAutoLod = true;
+        else if (arg == "--solid") initialSolid = true;
         else if (arg.starts_with("--count=")) {
             initialCount = static_cast<u32>(std::strtoul(std::string(arg.substr(8)).c_str(), nullptr, 10));
         } else if (arg.starts_with("--frames=")) {
@@ -294,10 +299,11 @@ int main(int argc, char** argv) {
     ViewportCamera detachedCam;
     detachedCam.setTargetAndAngles({0.0, 5.0, 0.0}, -0.85, 0.55, 65.0);
 
-    render::ShadingMode shadingMode = render::ShadingMode::SolidWire;
-    bool enableHiZ = true;
-    bool vsync     = !benchmarkMode;
-    f32  userUiScale = 1.0f;
+    render::ShadingMode shadingMode = initialSolid ? render::ShadingMode::Solid : render::ShadingMode::SolidWire;
+    bool enableHiZ     = true;
+    bool enableAutoLod = initialAutoLod;
+    bool vsync         = !benchmarkMode;
+    f32  userUiScale   = 1.0f;
 
     u64 frameCounter = 0;
     f64 lastTimeMs   = Clock::nowMs();
@@ -391,6 +397,7 @@ int main(int argc, char** argv) {
             yogaUi.addButton("Motion",   kActModeMotion,   shadingMode == render::ShadingMode::MotionVectors);
             yogaUi.addButton("Curv",     kActModeCurv,     shadingMode == render::ShadingMode::Curvature);
             yogaUi.addButton(enableHiZ ? "Hi-Z: ON" : "Hi-Z: OFF", kActToggleHiZ, enableHiZ);
+            yogaUi.addButton(enableAutoLod ? "LOD: ON" : "LOD: OFF", kActToggleLod, enableAutoLod);
             yogaUi.addButton("10k",      kActCount10k,     scene.count() <= 15000);
             yogaUi.addButton("100k",     kActCount100k,    scene.count() > 15000 && scene.count() <= 150000);
             yogaUi.addButton("500k",     kActCount500k,    scene.count() > 150000);
@@ -467,6 +474,7 @@ int main(int argc, char** argv) {
         case kActModeMotion:   shadingMode = render::ShadingMode::MotionVectors; break;
         case kActModeCurv:     shadingMode = render::ShadingMode::Curvature; break;
         case kActToggleHiZ:    enableHiZ = !enableHiZ; break;
+        case kActToggleLod:    enableAutoLod = !enableAutoLod; break;
         case kActCount10k:     populateStressScene(scene, catalog, 10000, jobs);  break;
         case kActCount100k:    populateStressScene(scene, catalog, 100000, jobs); break;
         case kActCount500k:    populateStressScene(scene, catalog, 500000, jobs); break;
@@ -550,7 +558,8 @@ int main(int argc, char** argv) {
                                 enableHiZ,
                                 benchmarkMode ? (mainWin.width() / 2) : cursorX,
                                 benchmarkMode ? (mainWin.height() / 2) : cursorY,
-                                static_cast<f32>(Clock::nowSeconds()));
+                                static_cast<f32>(Clock::nowSeconds()),
+                                enableAutoLod);
 
         // Composite Native Yoga + DirectWrite UI directly onto mainTargets.colorTex, then blit 3D+UI to SwapChain
         uiRenderer.render(cmd, frameIdx, mainTargets.colorTex.resource.Get(),

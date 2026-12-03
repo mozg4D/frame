@@ -32,13 +32,14 @@ struct PickResultCpu {
 static_assert(sizeof(PickResultCpu) == 32);
 
 struct CullStats {
-    u32 totalInstances    = 0;
-    u32 pass1Instances    = 0;
-    u32 pass2Instances    = 0;
-    u32 occludedRetested  = 0;
-    u32 totalVisMeshlets  = 0;
-    u32 pass1AmpItems     = 0;
-    u32 pass2AmpItems     = 0;
+    u32 totalInstances     = 0;
+    u32 pass1Instances     = 0;
+    u32 pass2Instances     = 0;
+    u32 occludedRetested   = 0;
+    u32 totalVisMeshlets   = 0; // Surviving meshlets actually emitted to Direct MS+PS!
+    u32 totalCandMeshlets  = 0; // Pre-normal-cone candidate meshlets of visible instances
+    u32 pass1DrawMeshlets  = 0;
+    u32 pass2DrawMeshlets  = 0;
 };
 
 // Per-viewport GPU render targets (owned per main/detached window so every window has its own VisBuf/Depth/HiZ)
@@ -89,7 +90,8 @@ public:
                         bool enableHiZ,
                         u32 cursorX,
                         u32 cursorY,
-                        f32 timeSec);
+                        f32 timeSec,
+                        bool enableAutoLod = false);
 
     // Reads completed pick result and GPU cull stats from the previous frame slot (zero stall!).
     void readCompletedReadbacks(u32 frameIdx);
@@ -107,8 +109,9 @@ private:
 
     gpu::Dx12Context* ctx_ = nullptr;
 
-    // Pipelines (Direct DX12 PSOs)
+    // Pipelines (Direct DX12 PSOs — Zero Amplification Shader!)
     gpu::ComPtr<ID3D12PipelineState> psoCullInstances_;
+    gpu::ComPtr<ID3D12PipelineState> psoCullLargeMeshlets_;
     gpu::ComPtr<ID3D12PipelineState> psoFinalizeIndirect_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufMesh_;
     gpu::ComPtr<ID3D12PipelineState> psoHizMip0_;
@@ -130,18 +133,20 @@ private:
     gpu::GpuBuffer instancesBuf_;
     u32            instanceCapacity_ = 0;
 
-    // GPU-driven culling working buffers
-    static constexpr u32 kMaxAmpWorkItems = 1048576u; // Covers >33M visible meshlets
-    static constexpr u32 kMaxOccludedList = 1048576u;
+    // GPU-driven culling working buffers (Packed Compute Meshlet Cull -> Direct MS+PS)
+    static constexpr u32 kMaxDrawMeshlets = 4194304u; // 32 MB -> up to 4.19M surviving meshlets/pass!
+    static constexpr u32 kMaxLargeItems   = 262144u;  //  4 MB -> 16.7M hero meshlets
+    static constexpr u32 kMaxOccludedList = 1048576u; //  4 MB
 
-    gpu::GpuBuffer ampItemsBuf_;
+    gpu::GpuBuffer drawMeshletsBuf_;
+    gpu::GpuBuffer largeItemsBuf_;
     gpu::GpuBuffer occludedListBuf_;
-    gpu::GpuBuffer countersBuf_;      // 32 bytes
-    gpu::GpuBuffer indirectArgsBuf_;  // 48 bytes
-    gpu::GpuBuffer zero32Buf_;        // 32 bytes static zeros for fast Clear
+    gpu::GpuBuffer countersBuf_;      // 48 bytes
+    gpu::GpuBuffer indirectArgsBuf_;  // 80 bytes
+    gpu::GpuBuffer zero48Buf_;        // 48 bytes static zeros for fast Clear
     gpu::GpuBuffer pickResultBuf_;    // 32 bytes GPU UAV
 
-    // Per-frame readback buffers (64 bytes: 32B counters + 32B pick result)
+    // Per-frame readback buffers (80 bytes: 48B counters + 32B pick result)
     std::array<gpu::GpuBuffer, gpu::kFramesInFlight> readbackBufs_{};
     std::array<bool, gpu::kFramesInFlight>           readbackWritten_{false, false};
 

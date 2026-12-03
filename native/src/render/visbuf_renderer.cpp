@@ -35,18 +35,22 @@ struct alignas(16) GpuFrameConstants {
 static_assert(sizeof(GpuFrameConstants) == 576);
 
 struct CullPushConstants {
-    u32 ampItemsUav;
+    u32 drawMeshletsUav;
+    u32 largeItemsUav;
+    u32 largeItemsSrv;
     u32 countersUav;
     u32 occludedListUav;
     u32 occludedListSrv;
     u32 indirectArgsUav;
     u32 passIndex;
+    u32 stageIndex;
     u32 maxOccluded;
-    u32 pad;
+    u32 maxLargeItems;
+    u32 lodFlags;
 };
 
 struct VisMeshPushConstants {
-    u32 ampItemsSrv;
+    u32 drawMeshletsSrv;
     u32 countersSrv;
     u32 passIndex;
     u32 pad;
@@ -231,17 +235,19 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(meshletVertsBuf_);
     ctx_->destroyBuffer(meshletTrisBuf_);
     ctx_->destroyBuffer(instancesBuf_);
-    ctx_->destroyBuffer(ampItemsBuf_);
+    ctx_->destroyBuffer(drawMeshletsBuf_);
+    ctx_->destroyBuffer(largeItemsBuf_);
     ctx_->destroyBuffer(occludedListBuf_);
     ctx_->destroyBuffer(countersBuf_);
     ctx_->destroyBuffer(indirectArgsBuf_);
-    ctx_->destroyBuffer(zero32Buf_);
+    ctx_->destroyBuffer(zero48Buf_);
     ctx_->destroyBuffer(pickResultBuf_);
     for (auto& rb : readbackBufs_) ctx_->destroyBuffer(rb);
 
     cmdSigDispatchMesh_.Reset();
     cmdSigDispatchCompute_.Reset();
     psoCullInstances_.Reset();
+    psoCullLargeMeshlets_.Reset();
     psoFinalizeIndirect_.Reset();
     psoVisBufMesh_.Reset();
     psoHizMip0_.Reset();
@@ -266,28 +272,28 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
         return pso;
     };
 
-    psoCullInstances_    = makeComputePso("cull_instances.dxil",    L"PsoCullInstances");
-    psoFinalizeIndirect_ = makeComputePso("finalize_indirect.dxil", L"PsoFinalizeIndirect");
-    psoHizMip0_          = makeComputePso("hiz_mip0.dxil",          L"PsoHizMip0");
-    psoHizDownsample_    = makeComputePso("hiz_downsample.dxil",    L"PsoHizDownsample");
-    psoVisBufShade_      = makeComputePso("visbuf_shade.dxil",      L"PsoVisBufShade");
-    psoPick_             = makeComputePso("pick.dxil",              L"PsoPick");
+    psoCullInstances_     = makeComputePso("cull_instances.dxil",      L"PsoCullInstances");
+    psoCullLargeMeshlets_ = makeComputePso("cull_large_meshlets.dxil", L"PsoCullLargeMeshlets");
+    psoFinalizeIndirect_  = makeComputePso("finalize_indirect.dxil",   L"PsoFinalizeIndirect");
+    psoHizMip0_           = makeComputePso("hiz_mip0.dxil",            L"PsoHizMip0");
+    psoHizDownsample_     = makeComputePso("hiz_downsample.dxil",      L"PsoHizDownsample");
+    psoVisBufShade_       = makeComputePso("visbuf_shade.dxil",        L"PsoVisBufShade");
+    psoPick_              = makeComputePso("pick.dxil",                L"PsoPick");
 
-    // Mesh Shader + Amplification Shader + Visibility Buffer Pixel Shader PSO (official Agility SDK d3dx12 stream)
-    auto asBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_as.dxil");
+    // Direct Mesh Shader + Visibility Buffer Pixel Shader PSO (ZERO Amplification Shader overhead!)
     auto msBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms.dxil");
     auto psBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps.dxil");
 
     D3DX12_MESH_SHADER_PIPELINE_STATE_DESC psoDesc{};
     psoDesc.pRootSignature = rootSig;
-    psoDesc.AS             = {asBytes.data(), asBytes.size()};
+    psoDesc.AS             = {nullptr, 0};
     psoDesc.MS             = {msBytes.data(), msBytes.size()};
     psoDesc.PS             = {psBytes.data(), psBytes.size()};
 
     psoDesc.BlendState                        = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
     psoDesc.SampleMask                        = UINT_MAX;
     psoDesc.RasterizerState                   = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-    psoDesc.RasterizerState.CullMode          = D3D12_CULL_MODE_NONE; // Supports two-sided CAD sheets & reflected Symmetry; AS cone-culls closed solids
+    psoDesc.RasterizerState.CullMode          = D3D12_CULL_MODE_NONE; // Closed solids backface-culled via SV_CullPrimitive (det-aware for Symmetry); open CAD sheets remain two-sided!
     psoDesc.RasterizerState.FrontCounterClockwise = TRUE;
 
     psoDesc.DepthStencilState                 = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
@@ -304,7 +310,7 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
     auto psoStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
     D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{sizeof(psoStream), &psoStream};
     DX_CHECK(dev->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&psoVisBufMesh_)));
-    psoVisBufMesh_->SetName(L"PsoVisBufMeshShader");
+    psoVisBufMesh_->SetName(L"PsoVisBufDirectMeshShader");
 
     // Command signatures for ExecuteIndirect(DispatchMesh) and ExecuteIndirect(Dispatch)
     {
@@ -328,11 +334,17 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
 }
 
 void VisBufRenderer::createWorkingBuffers() {
-    // 16 bytes per AmpWorkItem * 1M = 16 MB
-    ampItemsBuf_ = ctx_->createBuffer(
-        static_cast<u64>(kMaxAmpWorkItems) * 16ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"AmpWorkItems");
-    ctx_->createBufferSrv(ampItemsBuf_, kMaxAmpWorkItems, 16, false);
-    ctx_->createBufferUav(ampItemsBuf_, kMaxAmpWorkItems, 16, false);
+    // 8 bytes per DrawMeshlet * 4M = 32 MB
+    drawMeshletsBuf_ = ctx_->createBuffer(
+        static_cast<u64>(kMaxDrawMeshlets) * 8ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"DrawMeshlets");
+    ctx_->createBufferSrv(drawMeshletsBuf_, kMaxDrawMeshlets, 8, false);
+    ctx_->createBufferUav(drawMeshletsBuf_, kMaxDrawMeshlets, 8, false);
+
+    // 16 bytes per LargeMeshItem * 256k = 4 MB
+    largeItemsBuf_ = ctx_->createBuffer(
+        static_cast<u64>(kMaxLargeItems) * 16ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"LargeMeshItems");
+    ctx_->createBufferSrv(largeItemsBuf_, kMaxLargeItems, 16, false);
+    ctx_->createBufferUav(largeItemsBuf_, kMaxLargeItems, 16, false);
 
     // Occluded retest list (4 MB)
     occludedListBuf_ = ctx_->createBuffer(
@@ -340,29 +352,29 @@ void VisBufRenderer::createWorkingBuffers() {
     ctx_->createBufferSrv(occludedListBuf_, kMaxOccludedList, sizeof(u32), false);
     ctx_->createBufferUav(occludedListBuf_, kMaxOccludedList, sizeof(u32), false);
 
-    // 32-byte raw counters buffer
+    // 48-byte raw counters buffer
     countersBuf_ = ctx_->createBuffer(
-        32, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"CullCounters");
-    ctx_->createBufferSrv(countersBuf_, 8, 4, true);
-    ctx_->createBufferUav(countersBuf_, 8, 4, true);
+        48, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"CullCounters");
+    ctx_->createBufferSrv(countersBuf_, 12, 4, true);
+    ctx_->createBufferUav(countersBuf_, 12, 4, true);
 
-    // 48-byte raw ExecuteIndirect args buffer
+    // 80-byte raw ExecuteIndirect args buffer (5 x 16B slots)
     indirectArgsBuf_ = ctx_->createBuffer(
-        48, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"IndirectArgs");
-    ctx_->createBufferUav(indirectArgsBuf_, 12, 4, true);
+        80, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"IndirectArgs");
+    ctx_->createBufferUav(indirectArgsBuf_, 20, 4, true);
 
-    // Static 32-byte zero upload buffer for fast GPU counter reset
-    zero32Buf_ = ctx_->createBuffer(32, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"Zero32");
-    std::memset(zero32Buf_.mapped, 0, 32);
+    // Static 48-byte zero upload buffer for fast GPU counter reset
+    zero48Buf_ = ctx_->createBuffer(48, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"Zero48");
+    std::memset(zero48Buf_.mapped, 0, 48);
 
     // 32-byte GPU PickResult buffer
     pickResultBuf_ = ctx_->createBuffer(
         sizeof(PickResultCpu), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"PickResult");
     ctx_->createBufferUav(pickResultBuf_, 1, sizeof(PickResultCpu), false);
 
-    // Per-frame readback buffers (32B counters + 32B pickResult = 64B)
+    // Per-frame readback buffers (48B counters + 32B pickResult = 80B)
     for (u32 i = 0; i < gpu::kFramesInFlight; ++i) {
-        readbackBufs_[i] = ctx_->createBuffer(64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
+        readbackBufs_[i] = ctx_->createBuffer(80, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
         readbackWritten_[i] = false;
     }
 }
@@ -386,10 +398,12 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
         GpuMeshDesc d{};
         d.vertexBase          = static_cast<u32>(allVerts.size());
         d.meshletBase         = static_cast<u32>(allMeshlets.size());
-        d.meshletCount        = static_cast<u32>(m.meshlets.size());
+        d.meshletCount        = m.lod0MeshletCount > 0 ? m.lod0MeshletCount : static_cast<u32>(m.meshlets.size());
         d.meshletVertexBase   = static_cast<u32>(allMlVerts.size());
         d.meshletTriangleBase = static_cast<u32>(allMlTris.size());
         d.totalTriangles      = m.totalTriangles;
+        d.lod1MeshletOffset   = m.lod1MeshletOffset;
+        d.lod1CountAndFlags   = (m.lod1MeshletCount & 0xFFFFu) | (m.isClosedSolid ? kMeshClosedSolidFlag : 0u);
         allDescs.push_back(d);
 
         allVerts.insert(allVerts.end(), m.vertices.begin(), m.vertices.end());
@@ -588,7 +602,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     bool enableHiZ,
                                     u32 cursorX,
                                     u32 cursorY,
-                                    f32 timeSec) {
+                                    f32 timeSec,
+                                    bool enableAutoLod) {
     if (targets.width == 0 || targets.height == 0 || !instancesBuf_.valid()) return;
 
     auto& prof = ctx_->profiler();
@@ -640,7 +655,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     };
 
     fc->counts[0] = instanceCount;
-    fc->counts[1] = kMaxAmpWorkItems;
+    fc->counts[1] = kMaxDrawMeshlets;
     fc->counts[2] = static_cast<u32>(mode);
     fc->counts[3] = frameIdx;
 
@@ -662,132 +677,85 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
     cmd->SetGraphicsRootConstantBufferView(1, cbAlloc.gpu);
 
-    // 2. Zero cull counters
+    // 2. Zero cull counters (48 bytes)
     {
         auto b0 = gpu::Dx12Context::makeBufferBarrier(
             countersBuf_.resource.Get(),
-            D3D12_BARRIER_SYNC_ALL,
-            D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_ACCESS_COMMON,
-            D3D12_BARRIER_ACCESS_COPY_DEST);
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST);
         gpu::Dx12Context::emitBarriers(cmd, {&b0, 1}, {});
-        cmd->CopyBufferRegion(countersBuf_.resource.Get(), 0, zero32Buf_.resource.Get(), 0, 32);
+        cmd->CopyBufferRegion(countersBuf_.resource.Get(), 0, zero48Buf_.resource.Get(), 0, 48);
         auto b1 = gpu::Dx12Context::makeBufferBarrier(
             countersBuf_.resource.Get(),
-            D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_ACCESS_COPY_DEST,
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+            D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
         gpu::Dx12Context::emitBarriers(cmd, {&b1, 1}, {});
     }
 
-    // 3. Pass 1: Frustum + Prev-Hi-Z Instance Culling
+    // Helper: runs Stage0 Finalize -> LargeMeshletCull (64-lane full waves) -> Stage1 Finalize -> Direct MS+PS
     CullPushConstants cullPush{};
-    cullPush.ampItemsUav     = ampItemsBuf_.uavIndex;
+    cullPush.drawMeshletsUav = drawMeshletsBuf_.uavIndex;
+    cullPush.largeItemsUav   = largeItemsBuf_.uavIndex;
+    cullPush.largeItemsSrv   = largeItemsBuf_.srvIndex;
     cullPush.countersUav     = countersBuf_.uavIndex;
     cullPush.occludedListUav = occludedListBuf_.uavIndex;
     cullPush.occludedListSrv = occludedListBuf_.srvIndex;
     cullPush.indirectArgsUav = indirectArgsBuf_.uavIndex;
     cullPush.passIndex       = 0u;
+    cullPush.stageIndex      = 0u;
     cullPush.maxOccluded     = kMaxOccludedList;
-
-    cmd->SetPipelineState(psoCullInstances_.Get());
-    cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-    cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
-
-    {
-        D3D12_BUFFER_BARRIER b[2]{
-            gpu::Dx12Context::makeBufferBarrier(
-                countersBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeBufferBarrier(
-                indirectArgsBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-        };
-        gpu::Dx12Context::emitBarriers(cmd, b, {});
-    }
-
-    cmd->SetPipelineState(psoFinalizeIndirect_.Get());
-    cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-    cmd->Dispatch(1u, 1u, 1u);
-    prof.mark(cmd, frameIdx, "CullPass1");
-
-    // 4. Pass 1: Mesh Shader Visibility Buffer Rasterization
-    {
-        D3D12_BUFFER_BARRIER bb[3]{
-            gpu::Dx12Context::makeBufferBarrier(
-                ampItemsBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DRAW,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
-            gpu::Dx12Context::makeBufferBarrier(
-                countersBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DRAW,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
-            gpu::Dx12Context::makeBufferBarrier(
-                indirectArgsBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
-        };
-        gpu::Dx12Context::emitBarriers(cmd, bb, {});
-    }
+    cullPush.maxLargeItems   = kMaxLargeItems;
+    cullPush.lodFlags        = enableAutoLod ? 1u : 0u;
 
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(targets.width), static_cast<f32>(targets.height), 0.0f, 1.0f};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(targets.width), static_cast<LONG>(targets.height)};
     const D3D12_CPU_DESCRIPTOR_HANDLE visRtv = ctx_->rtvHeap().cpu(targets.visBuf.rtvIndex);
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv    = ctx_->dsvHeap().cpu(targets.depthBuf.dsvIndex);
 
-    // Hardware fast-clear VisBuf to 0 (0 = background, instanceIdx+1 = hit) and Depth to 0.0 (Reverse-Z far)
-    const FLOAT clearVis[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    cmd->ClearRenderTargetView(visRtv, clearVis, 0, nullptr);
-    cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+    auto finishCullAndDrawPass = [&](u32 passIdx, bool clearTargets) {
+        cullPush.passIndex  = passIdx;
+        cullPush.stageIndex = 0u;
 
-    cmd->RSSetViewports(1, &vp);
-    cmd->RSSetScissorRects(1, &scissor);
-    cmd->OMSetRenderTargets(1, &visRtv, FALSE, &dsv);
-    cmd->SetPipelineState(psoVisBufMesh_.Get());
-
-    VisMeshPushConstants meshPush{ampItemsBuf_.srvIndex, countersBuf_.srvIndex, 0u, 0u};
-    cmd->SetGraphicsRoot32BitConstants(0, sizeof(meshPush) / 4, &meshPush, 0);
-    cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 0, nullptr, 0);
-    prof.mark(cmd, frameIdx, "VisBufPass1");
-
-    // 5. Build Hi-Z Pyramid from Pass 1 Depth
-    if (enableHiZ) {
-        buildHiZ(cmd, targets);
-        prof.mark(cmd, frameIdx, "HiZBuild1");
-    }
-
-    // 6. Pass 2: Retest Hi-Z Occluded Instances against current-frame Hi-Z (zero popping!)
-    if (useHiZPass1) {
-        // Update FrameConstants hizParams.w = 1.0 (already 1.0 when useHiZPass1 is true)
-        D3D12_BUFFER_BARRIER bb[4]{
-            gpu::Dx12Context::makeBufferBarrier(
-                ampItemsBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        // Barrier after csCullInstances -> Stage 0 finalize (prepares LargeMeshlets dispatch & Pass 2 occ dispatch)
+        D3D12_BUFFER_BARRIER bStage0[3]{
             gpu::Dx12Context::makeBufferBarrier(
                 countersBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
             gpu::Dx12Context::makeBufferBarrier(
-                occludedListBuf_.resource.Get(),
+                largeItemsBuf_.resource.Get(),
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
             gpu::Dx12Context::makeBufferBarrier(
                 indirectArgsBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
+                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
         };
-        gpu::Dx12Context::emitBarriers(cmd, bb, {});
+        gpu::Dx12Context::emitBarriers(cmd, bStage0, {});
 
-        cullPush.passIndex = 1u;
-        cmd->SetPipelineState(psoCullInstances_.Get());
+        cmd->SetPipelineState(psoFinalizeIndirect_.Get());
         cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-        cmd->ExecuteIndirect(cmdSigDispatchCompute_.Get(), 1, indirectArgsBuf_.resource.Get(), 16, nullptr, 0);
+        cmd->Dispatch(1u, 1u, 1u);
 
-        D3D12_BUFFER_BARRIER bbFin[2]{
+        // Execute csCullLargeMeshlets for meshes with >8 meshlets (0 groups = free no-op if none!)
+        D3D12_BUFFER_BARRIER bLarge[2]{
+            gpu::Dx12Context::makeBufferBarrier(
+                indirectArgsBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
+            gpu::Dx12Context::makeBufferBarrier(
+                drawMeshletsBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        };
+        gpu::Dx12Context::emitBarriers(cmd, bLarge, {});
+
+        cmd->SetPipelineState(psoCullLargeMeshlets_.Get());
+        cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
+        cmd->ExecuteIndirect(cmdSigDispatchCompute_.Get(), 1, indirectArgsBuf_.resource.Get(), passIdx == 0u ? 0u : 48u, nullptr, 0);
+
+        // Stage 1 finalize -> Direct DispatchMesh arguments
+        D3D12_BUFFER_BARRIER bStage1[2]{
             gpu::Dx12Context::makeBufferBarrier(
                 countersBuf_.resource.Get(),
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -797,15 +765,19 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
         };
-        gpu::Dx12Context::emitBarriers(cmd, bbFin, {});
+        gpu::Dx12Context::emitBarriers(cmd, bStage1, {});
 
+        cullPush.stageIndex = 1u;
         cmd->SetPipelineState(psoFinalizeIndirect_.Get());
         cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
         cmd->Dispatch(1u, 1u, 1u);
 
-        D3D12_BUFFER_BARRIER bbDraw2[3]{
+        if (passIdx == 0u) prof.mark(cmd, frameIdx, "CullPass1");
+
+        // Direct MS + PS Visibility Buffer Rasterization (ZERO Amplification Shader!)
+        D3D12_BUFFER_BARRIER bDraw[3]{
             gpu::Dx12Context::makeBufferBarrier(
-                ampItemsBuf_.resource.Get(),
+                drawMeshletsBuf_.resource.Get(),
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DRAW,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
             gpu::Dx12Context::makeBufferBarrier(
@@ -817,18 +789,66 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
         };
-        gpu::Dx12Context::emitBarriers(cmd, bbDraw2, {});
+        gpu::Dx12Context::emitBarriers(cmd, bDraw, {});
+
+        if (clearTargets) {
+            const FLOAT clearVis[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            cmd->ClearRenderTargetView(visRtv, clearVis, 0, nullptr);
+            cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+        }
 
         cmd->RSSetViewports(1, &vp);
         cmd->RSSetScissorRects(1, &scissor);
         cmd->OMSetRenderTargets(1, &visRtv, FALSE, &dsv);
         cmd->SetPipelineState(psoVisBufMesh_.Get());
-        meshPush.passIndex = 1u;
-        cmd->SetGraphicsRoot32BitConstants(0, sizeof(meshPush) / 4, &meshPush, 0);
-        cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 32, nullptr, 0);
-        prof.mark(cmd, frameIdx, "VisBufPass2");
 
-        // Final Hi-Z update for next frame
+        VisMeshPushConstants meshPush{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, passIdx, 0u};
+        cmd->SetGraphicsRoot32BitConstants(0, sizeof(meshPush) / 4, &meshPush, 0);
+        cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), passIdx == 0u ? 16u : 64u, nullptr, 0);
+        prof.mark(cmd, frameIdx, passIdx == 0u ? "VisBufPass1" : "VisBufPass2");
+    };
+
+    // 3. Pass 1: Frustum + Prev-Hi-Z Instance & Inline Meshlet Culling -> Direct MS+PS
+    cmd->SetPipelineState(psoCullInstances_.Get());
+    cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
+    cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+    finishCullAndDrawPass(0u, true);
+
+    // 4. Build Hi-Z Pyramid from Pass 1 Depth
+    if (enableHiZ) {
+        buildHiZ(cmd, targets);
+        prof.mark(cmd, frameIdx, "HiZBuild1");
+    }
+
+    // 5. Pass 2: Retest Hi-Z Occluded Instances against freshly built current-frame Hi-Z (zero popping!)
+    if (useHiZPass1) {
+        D3D12_BUFFER_BARRIER bPreP2[4]{
+            gpu::Dx12Context::makeBufferBarrier(
+                drawMeshletsBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeBufferBarrier(
+                largeItemsBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeBufferBarrier(
+                countersBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeBufferBarrier(
+                occludedListBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+        };
+        gpu::Dx12Context::emitBarriers(cmd, bPreP2, {});
+
+        cullPush.passIndex  = 1u;
+        cullPush.stageIndex = 0u;
+        cmd->SetPipelineState(psoCullInstances_.Get());
+        cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
+        cmd->ExecuteIndirect(cmdSigDispatchCompute_.Get(), 1, indirectArgsBuf_.resource.Get(), 32u, nullptr, 0);
+        finishCullAndDrawPass(1u, false);
+
         buildHiZ(cmd, targets);
         prof.mark(cmd, frameIdx, "HiZBuild2");
     }
@@ -914,8 +934,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         gpu::Dx12Context::emitBarriers(cmd, rbPre, postShade);
     }
 
-    cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0,  countersBuf_.resource.Get(),   0, 32);
-    cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 32, pickResultBuf_.resource.Get(), 0, 32);
+    cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0,  countersBuf_.resource.Get(),   0, 48);
+    cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 48, pickResultBuf_.resource.Get(), 0, 32);
     readbackWritten_[frameIdx] = true;
 
     if (dstBackBuffer) {
@@ -957,14 +977,15 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
 void VisBufRenderer::readCompletedReadbacks(u32 frameIdx) {
     if (!readbackWritten_[frameIdx] || !readbackBufs_[frameIdx].mapped) return;
     const auto* c = static_cast<const u32*>(readbackBufs_[frameIdx].mapped);
-    lastCullStats_.pass1AmpItems    = c[0];
-    lastCullStats_.pass1Instances   = c[1];
-    lastCullStats_.occludedRetested = c[2];
-    lastCullStats_.totalVisMeshlets = c[3] + c[6];
-    lastCullStats_.pass2AmpItems    = c[4];
-    lastCullStats_.pass2Instances   = c[5];
+    lastCullStats_.pass1DrawMeshlets = c[0];
+    lastCullStats_.pass1Instances    = c[1];
+    lastCullStats_.occludedRetested  = c[2];
+    lastCullStats_.pass2DrawMeshlets = c[4];
+    lastCullStats_.pass2Instances    = c[5];
+    lastCullStats_.totalVisMeshlets  = c[0] + c[4];
+    lastCullStats_.totalCandMeshlets = c[7] + c[8];
 
-    std::memcpy(&lastPick_, static_cast<const u8*>(readbackBufs_[frameIdx].mapped) + 32, sizeof(PickResultCpu));
+    std::memcpy(&lastPick_, static_cast<const u8*>(readbackBufs_[frameIdx].mapped) + 48, sizeof(PickResultCpu));
 }
 
 std::vector<u8> VisBufRenderer::readbackColorRgbaSync(ViewportTargets& targets) {

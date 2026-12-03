@@ -49,12 +49,12 @@ struct GpuInstanceData {
 struct GpuMeshDesc {
     uint vertexBase;
     uint meshletBase;
-    uint meshletCount;
+    uint meshletCount;       // Exact LOD0 meshlet count
     uint meshletVertexBase;
     uint meshletTriangleBase;
     uint totalTriangles;
-    uint pad0;
-    uint pad1;
+    uint lod1MeshletOffset;  // Mesh-local offset for compact silhouette LOD1
+    uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 31 = kMeshClosedSolidFlag
 };
 
 struct GpuVertex {
@@ -76,11 +76,17 @@ struct GpuMeshlet {
     float  coneCutoff;
 };
 
-// One Amplification Shader workgroup item (handles up to 32 consecutive meshlets of one instance)
-struct AmpWorkItem {
+// Compact surviving meshlet emitted directly to Direct Mesh Shader (MS+PS, zero Amplification Shader!)
+struct DrawMeshlet {
     uint instanceIdx;
-    uint meshletLocalOffset;
-    uint meshletCount;
+    uint localMeshlet;
+};
+
+// Chunk of up to 64 meshlets from a large hero mesh (>8 meshlets), culled by 64-lane csCullLargeMeshlets
+struct LargeMeshItem {
+    uint instanceIdx;
+    uint mlStart;
+    uint mlCount;
     uint pad;
 };
 
@@ -107,11 +113,12 @@ struct UiQuad {
     uint   pad2;
 };
 
-static const uint kEntityVisible  = 1u << 0;
-static const uint kEntitySelected = 1u << 1;
-static const uint kEntityHovered  = 1u << 2;
-static const uint kInvalidVisId   = 0xFFFFFFFFu;
-static const uint kAmpDispatchDimX = 1024u;
+static const uint kEntityVisible       = 1u << 0;
+static const uint kEntitySelected      = 1u << 1;
+static const uint kEntityHovered       = 1u << 2;
+static const uint kMeshClosedSolidFlag = 1u << 31;
+static const uint kInvalidVisId        = 0xFFFFFFFFu;
+static const uint kMeshDispatchDimX    = 1024u;
 
 inline float3 transformPointGpuOrigin(GpuInstanceData inst, float3 p) {
     return float3(

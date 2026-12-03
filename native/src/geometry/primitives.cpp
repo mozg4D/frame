@@ -87,7 +87,7 @@ CanonicalMesh makeSphere(f32 radius, u32 segU, u32 segV) {
         const f32 sp = std::sin(phi), cp = std::cos(phi);
         for (u32 u = 0; u <= segU; ++u) {
             const f32 tu = static_cast<f32>(u) / static_cast<f32>(segU);
-            const f32 theta = tu * 2.0f * kPiF;
+            const f32 theta = (u == segU) ? 0.0f : (tu * 2.0f * kPiF);
             const Vec3f n{sp * std::cos(theta), cp, sp * std::sin(theta)};
             m.positions.push_back(n * radius);
             m.normals.push_back(n);
@@ -118,11 +118,11 @@ CanonicalMesh makeTorus(f32 majorR, f32 minorR, u32 segU, u32 segV) {
     m.name = "Torus";
     for (u32 u = 0; u <= segU; ++u) {
         const f32 tu = static_cast<f32>(u) / static_cast<f32>(segU);
-        const f32 theta = tu * 2.0f * kPiF;
+        const f32 theta = (u == segU) ? 0.0f : (tu * 2.0f * kPiF);
         const f32 ct = std::cos(theta), st = std::sin(theta);
         for (u32 v = 0; v <= segV; ++v) {
             const f32 tv = static_cast<f32>(v) / static_cast<f32>(segV);
-            const f32 phi = tv * 2.0f * kPiF;
+            const f32 phi = (v == segV) ? 0.0f : (tv * 2.0f * kPiF);
             const f32 cp = std::cos(phi), sp = std::sin(phi);
             const f32 r = majorR + minorR * cp;
             m.positions.push_back({r * ct, minorR * sp, r * st});
@@ -153,7 +153,7 @@ CanonicalMesh makeCylinder(f32 radius, f32 height, u32 segs) {
     const u32 sideBase = static_cast<u32>(m.positions.size());
     for (u32 i = 0; i <= segs; ++i) {
         const f32 t = static_cast<f32>(i) / static_cast<f32>(segs);
-        const f32 a = t * 2.0f * kPiF;
+        const f32 a = (i == segs) ? 0.0f : (t * 2.0f * kPiF);
         const f32 ca = std::cos(a), sa = std::sin(a);
         const Vec3f n{ca, 0.0f, sa};
         m.positions.push_back({radius * ca, -hy, radius * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
@@ -172,7 +172,7 @@ CanonicalMesh makeCylinder(f32 radius, f32 height, u32 segs) {
         const u32 center = static_cast<u32>(m.positions.size());
         m.positions.push_back({0.0f, y, 0.0f}); m.normals.push_back(n); m.uvs.push_back({0.5f, 0.5f});
         for (u32 i = 0; i <= segs; ++i) {
-            const f32 a = (static_cast<f32>(i) / static_cast<f32>(segs)) * 2.0f * kPiF;
+            const f32 a = (i == segs) ? 0.0f : ((static_cast<f32>(i) / static_cast<f32>(segs)) * 2.0f * kPiF);
             const f32 ca = std::cos(a), sa = std::sin(a);
             m.positions.push_back({radius * ca, y, radius * sa});
             m.normals.push_back(n);
@@ -209,7 +209,7 @@ CanonicalMesh makeHeroTorusKnot(f32 radius, u32 tubularSegs, u32 radialSegs) {
 
     for (u32 i = 0; i <= tubularSegs; ++i) {
         const f32 u = static_cast<f32>(i) / static_cast<f32>(tubularSegs);
-        const f32 t = u * 2.0f * kPiF;
+        const f32 t = (i == tubularSegs) ? 0.0f : (u * 2.0f * kPiF);
         const Vec3f c = knotPos(t);
         const Vec3f cNext = knotPos(t + 1e-3f);
         const Vec3f T = normalize(cNext - c);
@@ -219,7 +219,7 @@ CanonicalMesh makeHeroTorusKnot(f32 radius, u32 tubularSegs, u32 radialSegs) {
 
         for (u32 j = 0; j <= radialSegs; ++j) {
             const f32 v = static_cast<f32>(j) / static_cast<f32>(radialSegs);
-            const f32 a = v * 2.0f * kPiF;
+            const f32 a = (j == radialSegs) ? 0.0f : (v * 2.0f * kPiF);
             const Vec3f n = normalize(N * std::cos(a) + B * std::sin(a));
             m.positions.push_back(c + n * tubeR);
             m.normals.push_back(n);
@@ -234,8 +234,8 @@ CanonicalMesh makeHeroTorusKnot(f32 radius, u32 tubularSegs, u32 radialSegs) {
             const u32 b = (i + 1) * stride + j;
             const u32 c = b + 1;
             const u32 d = a + 1;
-            m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(d);
-            m.indices.push_back(b); m.indices.push_back(c); m.indices.push_back(d);
+            m.indices.push_back(a); m.indices.push_back(d); m.indices.push_back(b);
+            m.indices.push_back(b); m.indices.push_back(d); m.indices.push_back(c);
         }
     }
 
