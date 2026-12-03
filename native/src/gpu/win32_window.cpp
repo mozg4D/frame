@@ -318,6 +318,48 @@ bool Win32Window::showExportSceneDialog(HWND owner, std::filesystem::path& outPa
     return true;
 }
 
+bool Win32Window::showSaveWithExtDialog(HWND owner, std::filesystem::path& outPath,
+                                        const wchar_t* filter, const wchar_t* defExt,
+                                        const std::wstring& defaultName, const wchar_t* title) {
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    wcsncpy_s(fileBuf, defaultName.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = owner;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrDefExt = defExt;
+    ofn.lpstrFile   = fileBuf;
+    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
+    ofn.lpstrTitle  = title;
+    ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return false;
+    outPath = std::filesystem::path(fileBuf);
+    return true;
+}
+
+bool Win32Window::copyTextToClipboard(HWND owner, const std::string& utf8) {
+    if (utf8.empty()) return false;
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (wlen <= 0) return false;
+    if (!OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(wlen + 1) * sizeof(wchar_t));
+    if (!hMem) {
+        CloseClipboard();
+        return false;
+    }
+    auto* dst = static_cast<wchar_t*>(GlobalLock(hMem));
+    if (dst) {
+        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), dst, wlen);
+        dst[wlen] = L'\0';
+        GlobalUnlock(hMem);
+    }
+    const bool ok = (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr);
+    if (!ok) GlobalFree(hMem);
+    CloseClipboard();
+    return ok;
+}
+
 bool Win32Window::showOpenTextureDialog(HWND owner, std::filesystem::path& outPath) {
     wchar_t fileBuf[MAX_PATH * 4]{};
     OPENFILENAMEW ofn{};

@@ -62,6 +62,10 @@ public:
     // Returns ResourceDescriptorHeap SRV index for a SceneStore texture asset index (or kInvalidU32 if unavailable)
     u32 textureSrvForAsset(const SceneStore& scene, u32 assetIdx) const;
 
+    // Lazily decodes & uploads a standalone library texture (e.g. built-in textures/*.webp) and caches its SRV
+    u32 ensureStandaloneTextureSrv(const std::filesystem::path& path);
+    u32 standaloneTextureSrv(const std::string& pathKey) const;
+
 private:
     u32 ensureTextureUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir);
     u32 ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir);
@@ -74,6 +78,7 @@ private:
 
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> texturesByGuid_;
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> derivedNormalsByGuid_;
+    std::unordered_map<std::string, gpu::GpuTexture>          standaloneTexturesByPath_;
 
     u32                   envMode_     = 0u; // 0=Default, 1=Off, 2=Image
     u64                   envRevision_ = 1u;

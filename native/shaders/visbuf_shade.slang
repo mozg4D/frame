@@ -254,13 +254,13 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
         float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
 
         float3 col = baseColor;
-        col = lerp(col, float3(0.24f, 0.26f, 0.29f), lMin * 0.28f);
-        col = lerp(col, float3(0.34f, 0.37f, 0.42f), lMaj * 0.52f);
+        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMin * 0.12f);
+        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMaj * 0.24f);
 
-        float axA = 1.0f - saturate(abs(coord2.y) / (pxWorld * 1.35f));
-        float axB = 1.0f - saturate(abs(coord2.x) / (pxWorld * 1.35f));
-        float3 colA = (vk == 3u) ? float3(0.24f, 0.48f, 0.90f) : float3(0.85f, 0.25f, 0.28f);
-        float3 colB = (vk == 1u) ? float3(0.24f, 0.48f, 0.90f) : float3(0.26f, 0.78f, 0.42f);
+        float axA = 1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f));
+        float axB = 1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f));
+        float3 colA = (vk == 3u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
+        float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
         col = lerp(col, colA, axA * 0.85f);
         col = lerp(col, colB, axB * 0.85f);
         return col;
@@ -291,13 +291,13 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
     float  l10 = 1.0f - saturate(min(g10.x, g10.y));
 
     float3 col = baseColor;
-    col = lerp(col, float3(0.24f, 0.26f, 0.29f), l1 * 0.30f * fade * saturate(1.0f - pxWorld * 2.0f));
-    col = lerp(col, float3(0.34f, 0.37f, 0.42f), l10 * 0.55f * fade);
+    col = lerp(col, float3(0.145f, 0.152f, 0.159f), l1 * 0.45f * fade * saturate(1.0f - pxWorld * 2.0f));
+    col = lerp(col, float3(0.185f, 0.193f, 0.202f), l10 * 0.72f * fade);
 
-    float axX = 1.0f - saturate(abs(worldXZ.y) / (pxWorld * 1.4f));
-    float axZ = 1.0f - saturate(abs(worldXZ.x) / (pxWorld * 1.4f));
-    col = lerp(col, float3(0.85f, 0.25f, 0.28f), axX * 0.85f * fade);
-    col = lerp(col, float3(0.24f, 0.48f, 0.90f), axZ * 0.85f * fade);
+    float axX = 1.0f - saturate(abs(worldXZ.y) / (pxWorld * 1.25f));
+    float axZ = 1.0f - saturate(abs(worldXZ.x) / (pxWorld * 1.25f));
+    col = lerp(col, float3(0.75f, 0.25f, 0.25f), axX * 0.88f * fade);
+    col = lerp(col, float3(0.30f, 0.50f, 0.85f), axZ * 0.88f * fade);
     return col;
 }
 
@@ -317,8 +317,8 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float2 pixelCenter = float2(px) + 0.5f;
     float2 uv = pixelCenter * gFrame.viewportSize.zw;
 
-    // Studio dark-gray CAD background gradient (sRGB values matching Frame viewport)
-    float3 bg = lerp(float3(0.19f, 0.205f, 0.23f), float3(0.135f, 0.145f, 0.165f), uv.y);
+    // Exact Frame HTML viewport background #101010 (16/255)
+    float3 bg = float3(16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f);
 
     if (vis.x == 0u) {
         float3 col = blendWorldGrid(bg, pixelCenter, 0.0f);

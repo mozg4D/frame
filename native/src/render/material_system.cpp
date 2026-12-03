@@ -2,6 +2,9 @@
 
 #include <objbase.h>
 #include <wincodec.h>
+#ifdef FRAME_HAS_LIBWEBP
+#include <webp/decode.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -241,6 +244,25 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
     outImage = DecodedImageRgba8{};
     if (encodedBytes.empty()) return false;
 
+#ifdef FRAME_HAS_LIBWEBP
+    // Fast native libwebp path for RIFF/WEBP (works on all Windows machines without Microsoft Store WebP codec!)
+    if (encodedBytes.size() >= 12u &&
+        std::memcmp(encodedBytes.data(), "RIFF", 4) == 0 &&
+        std::memcmp(encodedBytes.data() + 8, "WEBP", 4) == 0) {
+        int w = 0, h = 0;
+        u8* rgba = WebPDecodeRGBA(encodedBytes.data(), encodedBytes.size(), &w, &h);
+        if (rgba && w > 0 && h > 0) {
+            outImage.width  = static_cast<u32>(w);
+            outImage.height = static_cast<u32>(h);
+            const size_t nBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+            outImage.pixels.assign(rgba, rgba + nBytes);
+            WebPFree(rgba);
+            return true;
+        }
+        if (rgba) WebPFree(rgba);
+    }
+#endif
+
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool didInitCom = (comHr == S_OK || comHr == S_FALSE);
 
@@ -337,6 +359,10 @@ void MaterialSystem::clearTextures() {
 void MaterialSystem::shutdown() {
     if (!ctx_) return;
     clearTextures();
+    for (auto& [k, tex] : standaloneTexturesByPath_) {
+        ctx_->destroyTexture(tex);
+    }
+    standaloneTexturesByPath_.clear();
     if (envTex_.valid()) ctx_->destroyTexture(envTex_);
     ctx_->destroyBuffer(materialsBuf_);
     materialCapacity_ = 0;
@@ -546,6 +572,66 @@ u32 MaterialSystem::textureSrvForAsset(const SceneStore& scene, u32 assetIdx) co
     if (assetIdx >= assets.size()) return kInvalidU32;
     auto it = texturesByGuid_.find(assets[assetIdx].uid);
     return it != texturesByGuid_.end() ? it->second.srvIndex : kInvalidU32;
+}
+
+u32 MaterialSystem::standaloneTextureSrv(const std::string& pathKey) const {
+    auto it = standaloneTexturesByPath_.find(pathKey);
+    return it != standaloneTexturesByPath_.end() ? it->second.srvIndex : kInvalidU32;
+}
+
+u32 MaterialSystem::ensureStandaloneTextureSrv(const std::filesystem::path& path) {
+    if (!ctx_ || path.empty()) return kInvalidU32;
+    const std::string key = path.string();
+    if (auto it = standaloneTexturesByPath_.find(key); it != standaloneTexturesByPath_.end()) {
+        return it->second.srvIndex;
+    }
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
+        return kInvalidU32;
+    }
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0 || sz > 64 * 1024 * 1024) {
+        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
+        return kInvalidU32;
+    }
+    f.seekg(0, std::ios::beg);
+    std::vector<u8> bytes(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
+        return kInvalidU32;
+    }
+    DecodedImageRgba8 decoded{};
+    if (!decodeImageBytes(bytes, decoded) || decoded.width == 0 || decoded.height == 0) {
+        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
+        return kInvalidU32;
+    }
+    auto mips = generateMipChainRgba8(decoded);
+    if (mips.empty()) {
+        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
+        return kInvalidU32;
+    }
+    const u32 mipCount = static_cast<u32>(mips.size());
+    gpu::GpuTexture tex = ctx_->createTexture2D(
+        decoded.width, decoded.height, DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE, mipCount, nullptr, L"LibraryTexture");
+    std::vector<std::span<const u8>> mipSpans;
+    mipSpans.reserve(mipCount);
+    for (const auto& m : mips) mipSpans.emplace_back(m.data(), m.size());
+    ctx_->uploadTexture2DMipsSync(tex, mipSpans);
+
+    tex.srvIndex = ctx_->bindlessHeap().allocate();
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MostDetailedMip = 0;
+    srv.Texture2D.MipLevels       = mipCount;
+    ctx_->device()->CreateShaderResourceView(tex.resource.Get(), &srv, ctx_->bindlessHeap().cpu(tex.srvIndex));
+
+    const u32 srvIdx = tex.srvIndex;
+    standaloneTexturesByPath_.emplace(key, std::move(tex));
+    return srvIdx;
 }
 
 void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesystem::path& assetBaseDir) {

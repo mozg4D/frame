@@ -18,6 +18,7 @@ struct UiPushConstants {
 bool UiRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
     ctx_ = &ctx;
     if (!textAtlas_.init(ctx)) return false;
+    if (!iconAtlas_.init(ctx)) return false;
 
     auto vsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "ui_vs.dxil");
     auto psBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "ui_ps.dxil");
@@ -58,7 +59,7 @@ bool UiRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shader
         ctx.createBufferSrv(quadBuffers_[i], kMaxQuads, sizeof(GpuUiQuad), false);
     }
 
-    quads_.reserve(1024);
+    quads_.reserve(2048);
     return true;
 }
 
@@ -67,13 +68,15 @@ void UiRenderer::shutdown() {
     ctx_->waitIdle();
     for (auto& b : quadBuffers_) ctx_->destroyBuffer(b);
     psoUi_.Reset();
+    iconAtlas_.shutdown();
     textAtlas_.shutdown();
     ctx_ = nullptr;
 }
 
-void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight) {
+void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale) {
     viewportW_ = std::max(viewportWidth, 1u);
     viewportH_ = std::max(viewportHeight, 1u);
+    iconAtlas_.ensureScale(uiScale);
     quads_.clear();
 }
 
@@ -92,18 +95,88 @@ void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusP
     quads_.push_back(q);
 }
 
+void UiRenderer::pushCheckerRect(Vec4f rectPx, Vec4f clipPx, u32 colorARgba8, u32 colorBRgba8,
+                                 f32 cellPx, f32 radiusPx) {
+    if (quads_.size() >= kMaxQuads) return;
+    GpuUiQuad q{};
+    q.rectPx        = rectPx;
+    q.uvRect        = {0, 0, 1, 1};
+    q.clipRectPx    = clipPx;
+    q.colorRgba8    = colorARgba8;
+    q.borderRgba8   = colorBRgba8;
+    q.radiusPx      = radiusPx;
+    q.borderWidthPx = std::max(cellPx, 4.0f);
+    q.kindAndTex    = 8u;
+    quads_.push_back(q);
+}
+
 void UiRenderer::pushTextureRect(Vec4f rectPx, Vec4f clipPx, u32 textureSrv, f32 radiusPx,
-                                 u32 borderRgba8, f32 borderWidthPx) {
+                                 u32 borderRgba8, f32 borderWidthPx, u32 tintRgba8) {
     if (quads_.size() >= kMaxQuads || textureSrv == kInvalidU32) return;
     GpuUiQuad q{};
     q.rectPx        = rectPx;
     q.uvRect        = {0, 0, 1, 1};
     q.clipRectPx    = clipPx;
-    q.colorRgba8    = 0xFFFFFFFFu;
+    q.colorRgba8    = tintRgba8;
     q.borderRgba8   = borderRgba8;
     q.radiusPx      = radiusPx;
     q.borderWidthPx = borderWidthPx;
     q.kindAndTex    = 4u | (textureSrv << 8u);
+    quads_.push_back(q);
+}
+
+void UiRenderer::pushIcon(IconId id, Vec4f targetRectPx, Vec4f clipPx, f32 opacity, u32 tintRgba8) {
+    if (quads_.size() >= kMaxQuads) return;
+    const IconAtlasEntry& e = iconAtlas_.get(id);
+    if (!e.valid || iconAtlas_.atlasSrvIndex() == kInvalidU32) return;
+
+    const f32 cx = (targetRectPx.x + targetRectPx.z) * 0.5f;
+    const f32 cy = (targetRectPx.y + targetRectPx.w) * 0.5f;
+    const f32 x0 = std::floor(cx - e.widthPx * 0.5f);
+    const f32 y0 = std::floor(cy - e.heightPx * 0.5f);
+
+    const u32 a = static_cast<u32>(std::clamp(std::lround(((tintRgba8 >> 24) & 0xFFu) * std::clamp(opacity, 0.0f, 1.0f)), 0l, 255l));
+    const u32 tint = (tintRgba8 & 0x00FFFFFFu) | (a << 24u);
+
+    GpuUiQuad q{};
+    q.rectPx     = {x0, y0, x0 + e.widthPx, y0 + e.heightPx};
+    q.uvRect     = e.uvRect;
+    q.clipRectPx = clipPx;
+    q.colorRgba8 = tint;
+    q.kindAndTex = 5u | (iconAtlas_.atlasSrvIndex() << 8u);
+    quads_.push_back(q);
+}
+
+void UiRenderer::pushHslGradient(Vec4f rectPx, Vec4f clipPx, f32 hDeg, f32 sPct, f32 lPct,
+                                 u32 axisMode, f32 radiusPx) {
+    if (quads_.size() >= kMaxQuads) return;
+    GpuUiQuad q{};
+    q.rectPx     = rectPx;
+    q.uvRect     = {hDeg, sPct, lPct, static_cast<f32>(axisMode)};
+    q.clipRectPx = clipPx;
+    q.colorRgba8 = 0xFFFFFFFFu;
+    q.radiusPx   = radiusPx;
+    q.kindAndTex = 6u;
+    quads_.push_back(q);
+}
+
+void UiRenderer::pushMaterialSphere(Vec4f rectPx, Vec4f clipPx, const MaterialRecord& mat, u32 albedoSrv) {
+    if (quads_.size() >= kMaxQuads) return;
+    const u32 r8 = static_cast<u32>(std::clamp(std::lround(mat.rough * 2.55), 0l, 255l));
+    const u32 m8 = static_cast<u32>(std::clamp(std::lround(mat.metal * 2.55), 0l, 255l));
+    const u32 e8 = static_cast<u32>(std::clamp(std::lround(std::min(mat.emm, 100.0) * 2.55), 0l, 255l));
+    const u32 s8 = static_cast<u32>(std::clamp(std::lround(mat.sss * 2.55), 0l, 255l));
+    const f32 iorF = static_cast<f32>(std::clamp(mat.ior, 1.0, 4.0));
+
+    GpuUiQuad q{};
+    q.rectPx     = rectPx;
+    q.uvRect     = {static_cast<f32>(mat.h), static_cast<f32>(mat.s), static_cast<f32>(mat.l), static_cast<f32>(mat.opac)};
+    q.clipRectPx = clipPx;
+    q.colorRgba8 = 0xFFFFFFFFu;
+    q.kindAndTex = 7u;
+    q.pad0       = r8 | (m8 << 8u) | (e8 << 16u) | (s8 << 24u);
+    std::memcpy(&q.pad1, &iorF, sizeof(f32));
+    q.pad2       = albedoSrv;
     quads_.push_back(q);
 }
 
@@ -147,7 +220,7 @@ void UiRenderer::pushTriangle(Vec2f aPx, Vec2f bPx, Vec2f cPx, Vec4f clipPx, u32
 void UiRenderer::pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
                           FontKind font, f32 sizePx, u32 colorRgba8) {
     const u32 szInt = static_cast<u32>(std::lround(std::clamp(sizePx, 8.0f, 72.0f)));
-    const f32 baselineY = std::floor(yPx + static_cast<f32>(szInt) * 0.96f);
+    const f32 baselineY = std::floor(yPx + static_cast<f32>(szInt) * 0.92f);
     f32 penX = std::floor(xPx);
 
     size_t pos = 0;
@@ -176,6 +249,7 @@ void UiRenderer::render(ID3D12GraphicsCommandList7* cmd,
                         D3D12_CPU_DESCRIPTOR_HANDLE dstRtv,
                         bool transitionToPresent) {
     textAtlas_.syncToGpu(cmd, frameIdx);
+    iconAtlas_.syncToGpu(cmd, frameIdx);
 
     if (!quads_.empty()) {
         const u32 count = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);

@@ -31,7 +31,8 @@ void YogaUiContext::beginLayout(UiRenderer& renderer,
                                 f32 mouseYPx,
                                 bool mouseClicked,
                                 bool mouseJustPressed,
-                                bool mouseDoubleClicked) {
+                                bool mouseDoubleClicked,
+                                bool mouseRightClicked) {
     resetNodes();
     renderer_            = &renderer;
     viewW_               = std::max(viewportWidthPx, 1u);
@@ -42,9 +43,11 @@ void YogaUiContext::beginLayout(UiRenderer& renderer,
     mouseClicked_        = mouseClicked;
     mousePressed_        = mouseJustPressed;
     mouseDblClick_       = mouseDoubleClicked;
+    mouseRClick_         = mouseRightClicked;
     clickedAction_       = 0;
     pressedAction_       = 0;
     doubleClickedAction_ = 0;
+    rightClickedAction_  = 0;
     hoveredAction_       = 0;
     mouseOverUi_         = false;
 
@@ -63,6 +66,7 @@ u32 YogaUiContext::beginBox(const BoxStyle& style, u32 actionId) {
     n.actionId = actionId;
 
     YGNodeStyleSetFlexDirection(n.yg, style.dir == FlexDir::Row ? YGFlexDirectionRow : YGFlexDirectionColumn);
+    if (style.wrap) YGNodeStyleSetFlexWrap(n.yg, YGWrapWrap);
 
     switch (style.align) {
     case Align::Stretch: YGNodeStyleSetAlignItems(n.yg, YGAlignStretch); break;
@@ -78,15 +82,21 @@ u32 YogaUiContext::beginBox(const BoxStyle& style, u32 actionId) {
     case Justify::SpaceBetween: YGNodeStyleSetJustifyContent(n.yg, YGJustifySpaceBetween); break;
     }
 
-    if (style.widthDip >= 0.0f)  YGNodeStyleSetWidth(n.yg, std::round(style.widthDip * scale_));
-    if (style.heightDip >= 0.0f) YGNodeStyleSetHeight(n.yg, std::round(style.heightDip * scale_));
-    if (style.widthPct >= 0.0f)  YGNodeStyleSetWidthPercent(n.yg, style.widthPct);
-    if (style.heightPct >= 0.0f) YGNodeStyleSetHeightPercent(n.yg, style.heightPct);
-    if (style.flexGrow > 0.0f)   YGNodeStyleSetFlexGrow(n.yg, style.flexGrow);
+    if (style.widthDip >= 0.0f)     YGNodeStyleSetWidth(n.yg, std::round(style.widthDip * scale_));
+    if (style.heightDip >= 0.0f)    YGNodeStyleSetHeight(n.yg, std::round(style.heightDip * scale_));
+    if (style.minWidthDip >= 0.0f)  YGNodeStyleSetMinWidth(n.yg, std::round(style.minWidthDip * scale_));
+    if (style.minHeightDip >= 0.0f) YGNodeStyleSetMinHeight(n.yg, std::round(style.minHeightDip * scale_));
+    if (style.widthPct >= 0.0f)     YGNodeStyleSetWidthPercent(n.yg, style.widthPct);
+    if (style.heightPct >= 0.0f)    YGNodeStyleSetHeightPercent(n.yg, style.heightPct);
+    if (style.flexGrow > 0.0f)      YGNodeStyleSetFlexGrow(n.yg, style.flexGrow);
     YGNodeStyleSetFlexShrink(n.yg, style.flexShrink);
 
     if (style.padX > 0.0f) YGNodeStyleSetPadding(n.yg, YGEdgeHorizontal, std::round(style.padX * scale_));
     if (style.padY > 0.0f) YGNodeStyleSetPadding(n.yg, YGEdgeVertical, std::round(style.padY * scale_));
+    if (style.padLeft >= 0.0f)   YGNodeStyleSetPadding(n.yg, YGEdgeLeft, std::round(style.padLeft * scale_));
+    if (style.padRight >= 0.0f)  YGNodeStyleSetPadding(n.yg, YGEdgeRight, std::round(style.padRight * scale_));
+    if (style.padTop >= 0.0f)    YGNodeStyleSetPadding(n.yg, YGEdgeTop, std::round(style.padTop * scale_));
+    if (style.padBottom >= 0.0f) YGNodeStyleSetPadding(n.yg, YGEdgeBottom, std::round(style.padBottom * scale_));
     if (style.gap > 0.0f)  YGNodeStyleSetGap(n.yg, YGGutterAll, std::round(style.gap * scale_));
 
     const bool absPos = style.posLeftDip >= 0.0f || style.posTopDip >= 0.0f ||
@@ -141,6 +151,7 @@ void YogaUiContext::addText(std::string text, FontKind font, f32 fontSizeDip, u3
 }
 
 u32 YogaUiContext::addButton(std::string label, u32 actionId, bool active, f32 fontSizeDip, f32 padXDip, f32 padYDip) {
+    // Matches index.html .attr-btn / .attr-btn.on
     BoxStyle s{};
     s.dir         = FlexDir::Row;
     s.align       = Align::Center;
@@ -148,22 +159,55 @@ u32 YogaUiContext::addButton(std::string label, u32 actionId, bool active, f32 f
     s.padX        = padXDip;
     s.padY        = padYDip;
     s.radiusDip   = 5.0f;
-    s.borderWidth = 1.0f;
+    s.borderWidth = active ? 1.0f : 0.0f;
     s.flexShrink  = 0.0f;
     s.interactive = true;
     s.blocksViewportInput = true;
     if (active) {
-        s.bgColor      = packRgba8(42, 122, 178, 235);
-        s.hoverBgColor = packRgba8(52, 138, 198, 245);
-        s.borderColor  = packRgba8(92, 188, 248, 255);
+        s.bgColor      = palette::kBgActiveBtn;  // #293747
+        s.hoverBgColor = palette::kBgActiveBtn;
+        s.borderColor  = palette::kBorderActive; // #6681ad
     } else {
-        s.bgColor      = packRgba8(36, 40, 48, 225);
-        s.hoverBgColor = packRgba8(52, 58, 70, 238);
-        s.borderColor  = packRgba8(74, 82, 96, 210);
+        s.bgColor      = packRgba8(0x1A, 0x1A, 0x1A, 255); // #1a1a1a
+        s.hoverBgColor = packRgba8(0x33, 0x33, 0x33, 255); // #333333
+        s.borderColor  = 0;
     }
     const u32 id = beginBox(s, actionId);
-    addText(std::move(label), FontKind::Sans, fontSizeDip,
-            active ? packRgba8(248, 252, 255, 255) : packRgba8(216, 222, 234, 255));
+    addText(std::move(label), FontKind::Mono, fontSizeDip,
+            active ? packRgba8(0xFF, 0xFF, 0xFF, 255) : palette::kTextEdit);
+    endBox();
+    return id;
+}
+
+u32 YogaUiContext::addIconButton(IconId icon, u32 actionId, bool active,
+                                 f32 widthDip, f32 heightDip, f32 radiusDip, f32 opacity,
+                                 bool showActiveBox, bool cornerTriangle) {
+    // Matches index.html .tbtn / .tbtn:hover / .tbtn.on
+    BoxStyle s{};
+    s.dir            = FlexDir::Row;
+    s.align          = Align::Center;
+    s.justify        = Justify::Center;
+    s.widthDip       = widthDip;
+    s.heightDip      = heightDip;
+    s.radiusDip      = radiusDip;
+    s.flexShrink     = 0.0f;
+    s.interactive    = true;
+    s.blocksViewportInput = true;
+    s.hasIcon        = true;
+    s.icon           = icon;
+    s.iconOpacity    = opacity;
+    s.cornerTriangle = cornerTriangle;
+    if (active && showActiveBox) {
+        s.bgColor      = palette::kBgActiveBtn;  // #293747
+        s.hoverBgColor = palette::kBgActiveBtn;
+        s.borderColor  = palette::kBorderActive; // #6681ad
+        s.borderWidth  = 1.0f;
+    } else {
+        s.bgColor      = 0;
+        s.hoverBgColor = palette::kBgHover; // #4d4d4d
+        s.borderWidth  = 0.0f;
+    }
+    const u32 id = beginBox(s, actionId);
     endBox();
     return id;
 }
@@ -206,14 +250,38 @@ void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipP
             if (mouseClicked_)  clickedAction_       = n.actionId;
             if (mousePressed_)  pressedAction_       = n.actionId;
             if (mouseDblClick_) doubleClickedAction_ = n.actionId;
+            if (mouseRClick_)   rightClickedAction_  = n.actionId;
         }
     }
 
     const f32 borderPx = n.style.borderWidth > 0.0f ? std::max(1.0f, std::round(n.style.borderWidth * scale_)) : 0.0f;
-    if (n.style.textureSrv != kInvalidU32) {
+    if (n.style.hasChecker) {
+        renderer_->pushCheckerRect(rect, clipPx, bg != 0 ? bg : palette::kBgDark,
+                                   n.style.checkerBColor != 0 ? n.style.checkerBColor : palette::kBgCheckerB,
+                                   n.style.checkerCellDip * scale_, n.style.radiusDip * scale_);
+    } else if (n.style.textureSrv != kInvalidU32) {
         renderer_->pushTextureRect(rect, clipPx, n.style.textureSrv, n.style.radiusDip * scale_, n.style.borderColor, borderPx);
     } else if ((bg & 0xFF000000u) != 0 || borderPx > 0.0f) {
         renderer_->pushRect(rect, clipPx, bg, n.style.radiusDip * scale_, n.style.borderColor, borderPx);
+    }
+
+    if ((n.style.borderTopColor & 0xFF000000u) != 0) {
+        const f32 tPx = std::max(1.0f, std::round(1.0f * scale_));
+        renderer_->pushRect({rect.x, rect.y, rect.z, rect.y + tPx}, clipPx, n.style.borderTopColor);
+    }
+
+    if (n.style.hasIcon) {
+        renderer_->pushIcon(n.style.icon, rect, clipPx, n.style.iconOpacity, n.style.iconTint);
+    }
+
+    if (n.style.cornerTriangle) {
+        // Matches index.html #btnRender::after bottom-right 9x9 triangle (#c5c5c5)
+        const f32 pad = std::round(2.0f * scale_);
+        const f32 sz  = std::round(8.0f * scale_);
+        const Vec2f p0{rect.z - pad, rect.w - pad};
+        const Vec2f p1{rect.z - pad - sz, rect.w - pad};
+        const Vec2f p2{rect.z - pad, rect.w - pad - sz};
+        renderer_->pushTriangle(p0, p1, p2, clipPx, packRgba8(0xC5, 0xC5, 0xC5, 255));
     }
 
     Vec4f childClip = clipPx;
@@ -224,8 +292,9 @@ void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipP
         childClip.w = std::min(clipPx.w, rect.w);
     }
 
+    const f32 childY = y - std::round(n.style.scrollOffsetYDip * scale_);
     for (u32 childIdx : n.children) {
-        emitRecursive(childIdx, x, y, childClip);
+        emitRecursive(childIdx, x, childY, childClip);
     }
 }
 

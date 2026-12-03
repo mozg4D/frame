@@ -8,25 +8,75 @@ namespace frame::editor {
 
 namespace {
 
-constexpr f32 kGizmoArmDip      = 78.0f;
-constexpr f32 kGizmoScaleExtDip = 96.0f;
-constexpr f32 kGizmoPlaneInner  = 0.24f;
-constexpr f32 kGizmoPlaneOuter  = 0.46f;
-constexpr f32 kGizmoArcRadius   = 0.72f;
-constexpr f32 kGizmoCenterDip   = 9.0f;
-constexpr f32 kIdleAlpha        = 0.78f;
+constexpr f32 kGizmoArmDip      = 75.0f; // Exact Frame HTML gizmo size (75 * unit / 10 -> 10 units = 75 dip!)
+constexpr f32 kGizmoScaleExtDip = 75.0f;
+constexpr f32 kIdleAlphaNormal  = 0.40f; // Matches index.html frameGizmoOpacity = { normal: .4, plane: .5, rotation: .45 }
+constexpr f32 kIdleAlphaPlane   = 0.50f;
+constexpr f32 kIdleAlphaRot     = 0.45f;
 
-f32 distPointToSegment(Vec2f p, Vec2f a, Vec2f b) {
-    const Vec2f ab = b - a;
-    const f32 len2 = ab.x * ab.x + ab.y * ab.y;
-    if (len2 < 1e-6f) {
-        const Vec2f d = p - a;
-        return std::sqrt(d.x * d.x + d.y * d.y);
-    }
-    const f32 t = std::clamp(((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2, 0.0f, 1.0f);
-    const Vec2f proj = a + ab * t;
-    const Vec2f d = p - proj;
-    return std::sqrt(d.x * d.x + d.y * d.y);
+// Exact canonical Frame combined Move/Rotate/Scale 3D gizmo mesh from index.html line 39732!
+struct GizmoMeshSpec {
+    GizmoPart part;
+    u32       hexRgb;
+    f32       idleAlpha;
+    const f32* pos;
+    u32        posCount; // vertices (x3 floats)
+    const u8*  idx;
+    u32        idxCount; // indices (x3 triangles)
+};
+
+constexpr f32 kPosGX[]  = {2,0,0, 2,2,0, 7,2,0, 7,0,0, 2,0,0, 7,0,0, 2,0,2, 7,0,2};
+constexpr f32 kPosGY[]  = {0,2,0, 2,2,0, 2,7,0, 0,7,0, 0,2,0, 0,7,0, 0,2,2, 0,7,2};
+constexpr f32 kPosGZ[]  = {0,0,2, 0,2,2, 0,2,7, 0,0,7, 0,0,2, 0,0,7, 2,0,2, 2,0,7};
+constexpr u8  kIdxStrip[] = {0,1,2, 0,2,3, 4,5,7, 4,7,6};
+
+constexpr f32 kPosGXY[] = {2,2,0, 7,2,0, 6.8f,3.3f,0, 6.3f,4.5f,0, 5.5f,5.5f,0, 4.5f,6.3f,0, 3.3f,6.8f,0, 2,7,0};
+constexpr f32 kPosGXZ[] = {2,0,2, 2,0,7, 3.3f,0,6.8f, 4.5f,0,6.3f, 5.5f,0,5.5f, 6.3f,0,4.5f, 6.8f,0,3.3f, 7,0,2};
+constexpr f32 kPosGYZ[] = {0,2,2, 0,7,2, 0,6.8f,3.3f, 0,6.3f,4.5f, 0,5.5f,5.5f, 0,4.5f,6.3f, 0,3.3f,6.8f, 0,2,7};
+constexpr u8  kIdxPlane[] = {0,1,2, 0,2,3, 0,3,4, 0,4,5, 0,5,6, 0,6,7};
+
+constexpr f32 kPosGSX[] = {7,0,0, 7,2,0, 10,2,0, 10,0,0, 7,0,0, 10,0,0, 7,0,2, 10,0,2};
+constexpr f32 kPosGSY[] = {0,7,0, 2,7,0, 2,10,0, 0,10,0, 0,7,0, 0,10,0, 0,7,2, 0,10,2};
+constexpr f32 kPosGSZ[] = {0,0,7, 0,2,7, 0,2,10, 0,0,10, 0,0,7, 0,0,10, 2,0,7, 2,0,10};
+
+constexpr f32 kPosGRX[] = {0,2,7, 0,2,10, 0,3.3f,6.8f, 0,4,9.7f, 0,4.5f,6.3f, 0,5.9f,8.8f, 0,5.5f,5.5f, 0,7.5f,7.5f, 0,6.3f,4.5f, 0,8.8f,5.9f, 0,6.8f,3.3f, 0,9.7f,4, 0,7,2, 0,10,2};
+constexpr f32 kPosGRY[] = {2,0,7, 2,0,10, 3.3f,0,6.8f, 4,0,9.7f, 4.5f,0,6.3f, 5.9f,0,8.8f, 5.5f,0,5.5f, 7.5f,0,7.5f, 6.3f,0,4.5f, 8.8f,0,5.9f, 6.8f,0,3.3f, 9.7f,0,4, 7,0,2, 10,0,2};
+constexpr f32 kPosGRZ[] = {2,7,0, 2,10,0, 3.3f,6.8f,0, 4,9.7f,0, 4.5f,6.3f,0, 5.9f,8.8f,0, 5.5f,5.5f,0, 7.5f,7.5f,0, 6.3f,4.5f,0, 8.8f,5.9f,0, 6.8f,3.3f,0, 9.7f,4,0, 7,2,0, 10,2,0};
+constexpr u8  kIdxArc[] = {0,1,2, 1,2,3, 3,2,4, 3,4,5, 5,4,6, 5,6,7, 7,6,8, 7,8,9, 9,8,10, 9,10,11, 11,10,12, 11,12,13};
+
+constexpr f32 kPosGS[]  = {0,0,0, 2,0,0, 0,2,0, 0,0,2, 2,0,2, 2,2,0, 0,2,2};
+constexpr u8  kIdxGS[]  = {0,1,4, 0,1,5, 0,2,5, 0,2,6, 0,3,4, 0,3,6};
+
+constexpr std::array<GizmoMeshSpec, 13> kFrameGizmo3D = {{
+    {GizmoPart::MoveX,        0xFF1111u, kIdleAlphaNormal, kPosGX,  8,  kIdxStrip, 12},
+    {GizmoPart::MoveY,        0x00AA00u, kIdleAlphaNormal, kPosGY,  8,  kIdxStrip, 12},
+    {GizmoPart::MoveZ,        0x0011FFu, kIdleAlphaNormal, kPosGZ,  8,  kIdxStrip, 12},
+    {GizmoPart::PlaneXY,      0xCCAA00u, kIdleAlphaNormal, kPosGXY, 8,  kIdxPlane, 18},
+    {GizmoPart::PlaneXZ,      0x881188u, kIdleAlphaNormal, kPosGXZ, 8,  kIdxPlane, 18},
+    {GizmoPart::PlaneYZ,      0x00AA88u, kIdleAlphaNormal, kPosGYZ, 8,  kIdxPlane, 18},
+    {GizmoPart::ScaleX,       0xFFAAAAu, kIdleAlphaNormal, kPosGSX, 8,  kIdxStrip, 12},
+    {GizmoPart::ScaleY,       0xAAFFAAu, kIdleAlphaNormal, kPosGSY, 8,  kIdxStrip, 12},
+    {GizmoPart::ScaleZ,       0xAAAAFFu, kIdleAlphaNormal, kPosGSZ, 8,  kIdxStrip, 12},
+    {GizmoPart::RotateX,      0xFF1111u, kIdleAlphaNormal, kPosGRX, 14, kIdxArc,   36},
+    {GizmoPart::RotateY,      0x11AA11u, kIdleAlphaNormal, kPosGRY, 14, kIdxArc,   36},
+    {GizmoPart::RotateZ,      0x1122FFu, kIdleAlphaNormal, kPosGRZ, 14, kIdxArc,   36},
+    {GizmoPart::ScaleUniform, 0xFFFFFFu, kIdleAlphaNormal, kPosGS,  7,  kIdxGS,    18},
+}};
+
+inline u32 packHexRgb(u32 hex, f32 alpha) {
+    return packRgba8(
+        static_cast<u8>((hex >> 16) & 0xFFu),
+        static_cast<u8>((hex >> 8) & 0xFFu),
+        static_cast<u8>(hex & 0xFFu),
+        static_cast<u8>(std::clamp(std::lround(alpha * 255.0f), 0l, 255l)));
+}
+
+inline bool isScalePart(GizmoPart p) {
+    return p == GizmoPart::ScaleX || p == GizmoPart::ScaleY || p == GizmoPart::ScaleZ || p == GizmoPart::ScaleUniform;
+}
+
+inline bool isRotatePart(GizmoPart p) {
+    return p == GizmoPart::RotateX || p == GizmoPart::RotateY || p == GizmoPart::RotateZ || p == GizmoPart::RotateScreen;
 }
 
 bool pointInTriangle2D(Vec2f p, Vec2f a, Vec2f b, Vec2f c) {
@@ -36,17 +86,9 @@ bool pointInTriangle2D(Vec2f p, Vec2f a, Vec2f b, Vec2f c) {
     const f32 d1 = sgn(p, a, b);
     const f32 d2 = sgn(p, b, c);
     const f32 d3 = sgn(p, c, a);
-    const bool hasNeg = (d1 < 0.0f) || (d2 < 0.0f) || (d3 < 0.0f);
-    const bool hasPos = (d1 > 0.0f) || (d2 > 0.0f) || (d3 > 0.0f);
+    const bool hasNeg = (d1 < -1e-4f) || (d2 < -1e-4f) || (d3 < -1e-4f);
+    const bool hasPos = (d1 >  1e-4f) || (d2 >  1e-4f) || (d3 >  1e-4f);
     return !(hasNeg && hasPos);
-}
-
-u32 applyAlpha(u32 rgba, f32 alphaScale) {
-    const u8 r = static_cast<u8>(rgba & 0xFFu);
-    const u8 g = static_cast<u8>((rgba >> 8) & 0xFFu);
-    const u8 b = static_cast<u8>((rgba >> 16) & 0xFFu);
-    const u8 a = static_cast<u8>(std::clamp(static_cast<f32>((rgba >> 24) & 0xFFu) * alphaScale, 0.0f, 255.0f));
-    return packRgba8(r, g, b, a);
 }
 
 Vec3d basisAxis(const Mat4d& b, int idx) {
@@ -66,6 +108,120 @@ bool isAxisParallelToOrthoView(const Vec3d& axis, const ViewportCamera& cam) {
     if (!cam.isOrtho()) return false;
     const Vec3f cf = cam.forward();
     return std::abs(dot(axis, Vec3d{cf.x, cf.y, cf.z})) > 0.985;
+}
+
+// Emits projected triangles of a canonical Frame gizmo shape (shared identically by hit-test and draw!)
+struct ProjectedGizmoShape {
+    GizmoPart part;
+    u32       hexRgb;
+    f32       idleAlpha;
+    std::vector<std::array<Vec2f, 3>> tris;
+};
+
+void buildProjectedFrameGizmoShapes(Vec3d pivotWorld,
+                                    const Mat4d& basis,
+                                    const std::array<f64, 3>& signs,
+                                    bool allowScale,
+                                    bool allowRotate,
+                                    const ViewportCamera& cam,
+                                    u32 viewW,
+                                    u32 viewH,
+                                    f32 uiScale,
+                                    std::vector<ProjectedGizmoShape>& outShapes) {
+    outShapes.clear();
+    Vec2f originPx{};
+    if (!cam.projectWorldToScreen(pivotWorld, viewW, viewH, originPx)) return;
+
+    const f64 wpp = cam.worldPerPixelAt(pivotWorld, viewH);
+    const f64 unitWorld = (static_cast<f64>(kGizmoArmDip * uiScale) * wpp) / 10.0;
+    const Vec3d ax0 = basisAxis(basis, 0) * (signs[0] * unitWorld);
+    const Vec3d ax1 = basisAxis(basis, 1) * (signs[1] * unitWorld);
+    const Vec3d ax2 = basisAxis(basis, 2) * (signs[2] * unitWorld);
+
+    bool axisVisible[3]{false, false, false};
+    for (int i = 0; i < 3; ++i) {
+        axisVisible[i] = !isAxisParallelToOrthoView(basisAxis(basis, i), cam);
+    }
+
+    auto partAllowedInOrtho = [&](GizmoPart p) -> bool {
+        switch (p) {
+        case GizmoPart::MoveX: case GizmoPart::ScaleX: return axisVisible[0];
+        case GizmoPart::MoveY: case GizmoPart::ScaleY: return axisVisible[1];
+        case GizmoPart::MoveZ: case GizmoPart::ScaleZ: return axisVisible[2];
+        case GizmoPart::PlaneXY: case GizmoPart::RotateZ: return axisVisible[0] && axisVisible[1];
+        case GizmoPart::PlaneXZ: case GizmoPart::RotateY: return axisVisible[0] && axisVisible[2];
+        case GizmoPart::PlaneYZ: case GizmoPart::RotateX: return axisVisible[1] && axisVisible[2];
+        default: return true;
+        }
+    };
+
+    for (const auto& spec : kFrameGizmo3D) {
+        if (!allowScale && isScalePart(spec.part)) continue;
+        if (!allowRotate && isRotatePart(spec.part)) continue;
+        if (!partAllowedInOrtho(spec.part)) continue;
+
+        Vec2f pts[16]{};
+        bool ok = true;
+        for (u32 i = 0; i < spec.posCount; ++i) {
+            const Vec3d wp = pivotWorld
+                           + ax0 * static_cast<f64>(spec.pos[i * 3 + 0])
+                           + ax1 * static_cast<f64>(spec.pos[i * 3 + 1])
+                           + ax2 * static_cast<f64>(spec.pos[i * 3 + 2]);
+            if (!cam.projectWorldToScreen(wp, viewW, viewH, pts[i])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+
+        ProjectedGizmoShape shape{};
+        shape.part      = spec.part;
+        shape.hexRgb    = spec.hexRgb;
+        shape.idleAlpha = spec.idleAlpha;
+        shape.tris.reserve(spec.idxCount / 3);
+        for (u32 i = 0; i + 2 < spec.idxCount; i += 3) {
+            const Vec2f a = pts[spec.idx[i + 0]];
+            const Vec2f b = pts[spec.idx[i + 1]];
+            const Vec2f c = pts[spec.idx[i + 2]];
+            const f32 area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if (std::abs(area) < 0.05f) continue;
+            shape.tris.push_back(area < 0.0f ? std::array<Vec2f, 3>{a, c, b} : std::array<Vec2f, 3>{a, b, c});
+        }
+        if (!shape.tris.empty()) outShapes.push_back(std::move(shape));
+    }
+
+    // Exact HTML white screen-plane square (P) and screen-plane rotation sector (SR) in Perspective!
+    if (!cam.isOrtho()) {
+        const f32 offY = 90.0f * uiScale;
+        const f32 halfSq = 10.0f * uiScale;
+        {
+            ProjectedGizmoShape pShape{};
+            pShape.part      = GizmoPart::MoveScreen;
+            pShape.hexRgb    = 0xFFFFFFu;
+            pShape.idleAlpha = kIdleAlphaPlane;
+            const Vec2f p0{originPx.x - halfSq, originPx.y - offY - halfSq};
+            const Vec2f p1{originPx.x + halfSq, originPx.y - offY - halfSq};
+            const Vec2f p2{originPx.x + halfSq, originPx.y - offY + halfSq};
+            const Vec2f p3{originPx.x - halfSq, originPx.y - offY + halfSq};
+            pShape.tris.push_back({p0, p1, p2});
+            pShape.tris.push_back({p0, p2, p3});
+            outShapes.push_back(std::move(pShape));
+        }
+        if (allowRotate) {
+            ProjectedGizmoShape srShape{};
+            srShape.part      = GizmoPart::RotateScreen;
+            srShape.hexRgb    = 0xFFFFFFu;
+            srShape.idleAlpha = kIdleAlphaRot;
+            const f32 r = 102.5f * uiScale;
+            const Vec2f q0{originPx.x + 0.8f * r, originPx.y + 0.15f * r};
+            const Vec2f q1{originPx.x + 1.0f * r, originPx.y + 0.20f * r};
+            const Vec2f q2{originPx.x + 1.0f * r, originPx.y - 0.20f * r};
+            const Vec2f q3{originPx.x + 0.8f * r, originPx.y - 0.15f * r};
+            srShape.tris.push_back({q0, q1, q3});
+            srShape.tris.push_back({q1, q2, q3});
+            outShapes.push_back(std::move(srShape));
+        }
+    }
 }
 
 } // namespace
@@ -183,111 +339,21 @@ GizmoPart TransformGizmo::hitTestFrame(Vec3d pivotWorld,
                                        f32 mouseY) {
     if (dragging_) return activePart_;
 
-    Vec2f originPx{};
-    if (!cam.projectWorldToScreen(pivotWorld, viewW, viewH, originPx)) {
-        hoveredPart_ = GizmoPart::None;
-        return GizmoPart::None;
-    }
-
-    const f64 wpp      = cam.worldPerPixelAt(pivotWorld, viewH);
-    const f64 armWorld = wpp * static_cast<f64>(kGizmoArmDip * uiScale);
-    const f64 extWorld = wpp * static_cast<f64>(kGizmoScaleExtDip * uiScale);
-    const auto signs   = computeReflectionSigns(pivotWorld, basis, cam);
-
-    Vec2f axisEndPx[3]{};
-    Vec2f scaleEndPx[3]{};
-    bool  axisVisible[3]{false, false, false};
-    for (int i = 0; i < 3; ++i) {
-        const Vec3d ax = basisAxis(basis, i);
-        if (isAxisParallelToOrthoView(ax, cam)) continue;
-        const Vec3d dir = ax * signs[i];
-        axisVisible[i] = cam.projectWorldToScreen(pivotWorld + dir * armWorld, viewW, viewH, axisEndPx[i]);
-        cam.projectWorldToScreen(pivotWorld + dir * extWorld, viewW, viewH, scaleEndPx[i]);
-    }
+    const auto signs = computeReflectionSigns(pivotWorld, basis, cam);
+    std::vector<ProjectedGizmoShape> shapes;
+    buildProjectedFrameGizmoShapes(pivotWorld, basis, signs, allowScale, allowRotate, cam, viewW, viewH, uiScale, shapes);
 
     const Vec2f mouse{mouseX, mouseY};
-    const f32 hitTolPx = 9.5f * uiScale;
     GizmoPart hit = GizmoPart::None;
-
-    // 1. Explicit Scale extension handles beat nearby controls (disabled in Pivot Edit or lone vertex)
-    if (allowScale) {
-        const GizmoPart scaleParts[3] = {GizmoPart::ScaleX, GizmoPart::ScaleY, GizmoPart::ScaleZ};
-        f32 bestD = hitTolPx * 1.15f;
-        for (int i = 0; i < 3; ++i) {
-            if (!axisVisible[i]) continue;
-            const Vec2f d = mouse - scaleEndPx[i];
-            const f32 dist = std::sqrt(d.x * d.x + d.y * d.y);
-            if (dist < bestD) { bestD = dist; hit = scaleParts[i]; }
-        }
-        if (hit == GizmoPart::None) {
-            const Vec2f d = mouse - originPx;
-            if (std::sqrt(d.x * d.x + d.y * d.y) <= (kGizmoCenterDip + 3.0f) * uiScale) {
-                hit = GizmoPart::ScaleUniform;
+    // Reverse painter's order (matches index.html gizmoHit: top-most drawn shape wins!)
+    for (int i = static_cast<int>(shapes.size()) - 1; i >= 0; --i) {
+        for (const auto& t : shapes[static_cast<size_t>(i)].tris) {
+            if (pointInTriangle2D(mouse, t[0], t[1], t[2])) {
+                hit = shapes[static_cast<size_t>(i)].part;
+                break;
             }
         }
-    }
-
-    // 2. Axis Move strips
-    if (hit == GizmoPart::None) {
-        const GizmoPart moveParts[3] = {GizmoPart::MoveX, GizmoPart::MoveY, GizmoPart::MoveZ};
-        f32 bestD = hitTolPx;
-        for (int i = 0; i < 3; ++i) {
-            if (!axisVisible[i]) continue;
-            const f32 dist = distPointToSegment(mouse, originPx, axisEndPx[i]);
-            if (dist < bestD) { bestD = dist; hit = moveParts[i]; }
-        }
-    }
-
-    // 3. Inner Plane Move quads
-    if (hit == GizmoPart::None) {
-        const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
-        const GizmoPart planeParts[3] = {GizmoPart::PlaneXY, GizmoPart::PlaneXZ, GizmoPart::PlaneYZ};
-        for (int p = 0; p < 3; ++p) {
-            if (!axisVisible[pairs[p][0]] || !axisVisible[pairs[p][1]]) continue;
-            const Vec3d a = basisAxis(basis, pairs[p][0]) * (signs[pairs[p][0]] * armWorld);
-            const Vec3d b = basisAxis(basis, pairs[p][1]) * (signs[pairs[p][1]] * armWorld);
-            Vec2f q0{}, q1{}, q2{}, q3{};
-            if (cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneInner + b * kGizmoPlaneInner, viewW, viewH, q0) &&
-                cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneOuter + b * kGizmoPlaneInner, viewW, viewH, q1) &&
-                cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneOuter + b * kGizmoPlaneOuter, viewW, viewH, q2) &&
-                cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneInner + b * kGizmoPlaneOuter, viewW, viewH, q3)) {
-                if (pointInTriangle2D(mouse, q0, q1, q2) || pointInTriangle2D(mouse, q0, q2, q3)) {
-                    hit = planeParts[p];
-                    break;
-                }
-            }
-        }
-    }
-
-    // 4. Outer quarter Rotate arcs
-    if (hit == GizmoPart::None && allowRotate) {
-        struct ArcDef { int u; int v; GizmoPart part; };
-        const ArcDef arcs[3] = {
-            {1, 2, GizmoPart::RotateX},
-            {0, 2, GizmoPart::RotateY},
-            {0, 1, GizmoPart::RotateZ},
-        };
-        f32 bestD = hitTolPx;
-        constexpr int kSegs = 12;
-        for (const auto& arc : arcs) {
-            if (!axisVisible[arc.u] || !axisVisible[arc.v]) continue;
-            const Vec3d axU = basisAxis(basis, arc.u) * (signs[arc.u] * armWorld * kGizmoArcRadius);
-            const Vec3d axV = basisAxis(basis, arc.v) * (signs[arc.v] * armWorld * kGizmoArcRadius);
-            Vec2f prev{};
-            bool hasPrev = false;
-            for (int s = 0; s <= kSegs; ++s) {
-                const f64 ang = (kPiD * 0.5) * (static_cast<f64>(s) / static_cast<f64>(kSegs));
-                Vec2f pt{};
-                if (cam.projectWorldToScreen(pivotWorld + axU * std::cos(ang) + axV * std::sin(ang), viewW, viewH, pt)) {
-                    if (hasPrev) {
-                        const f32 d = distPointToSegment(mouse, prev, pt);
-                        if (d < bestD) { bestD = d; hit = arc.part; }
-                    }
-                    prev = pt;
-                    hasPrev = true;
-                }
-            }
-        }
+        if (hit != GizmoPart::None) break;
     }
 
     hoveredPart_ = hit;
@@ -484,6 +550,46 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         }
         break;
     }
+    case GizmoPart::MoveScreen: {
+        const Vec3f cf = cam.forward();
+        const Vec3d planeN = normalize(Vec3d{cf.x, cf.y, cf.z});
+        Vec3d hit{};
+        if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit)) {
+            Vec3d delta = hit - startPlaneHit_;
+            if (hasVertSnap) {
+                delta = vertexSnapPt - startPivotWorld_;
+                hasSnapTarget_   = true;
+                snapTargetWorld_ = vertexSnapPt;
+            } else if (useQuantize) {
+                delta.x = std::round(delta.x / qStep) * qStep;
+                delta.y = std::round(delta.y / qStep) * qStep;
+                delta.z = std::round(delta.z / qStep) * qStep;
+            }
+            outWorldDelta = Mat4d::translation(delta);
+            deltaValid = dot(delta, delta) > 1e-16;
+        }
+        break;
+    }
+    case GizmoPart::RotateScreen: {
+        const Vec3f cf = cam.forward();
+        const Vec3d axisDir = normalize(Vec3d{-cf.x, -cf.y, -cf.z});
+        Vec2f pivPx{};
+        f64 angle = 0.0;
+        if (cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, pivPx)) {
+            const f64 curAng = std::atan2(static_cast<f64>(-(mouseY - pivPx.y)), static_cast<f64>(mouseX - pivPx.x));
+            angle = curAng - startAngleRad_;
+        }
+        if (useQuantize) {
+            const f32 rPx = std::hypot(mouseX - pivPx.x, mouseY - pivPx.y);
+            const f64 step = computeRadialRotateStepDeg(rPx, startUiScale_) * (kPiD / 180.0);
+            angle = std::round(angle / step) * step;
+        }
+        const Mat4d toP   = Mat4d::translation(startPivotWorld_);
+        const Mat4d fromP = Mat4d::translation(-startPivotWorld_);
+        outWorldDelta = Mat4d::mulAffine(toP, Mat4d::mulAffine(Mat4d::rotationAxisAngle(axisDir, angle), fromP));
+        deltaValid = std::abs(angle) > 1e-10;
+        break;
+    }
     case GizmoPart::RotateX:
     case GizmoPart::RotateY:
     case GizmoPart::RotateZ: {
@@ -638,6 +744,21 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
         const int normalAxis = (part == GizmoPart::PlaneXY) ? 2 : ((part == GizmoPart::PlaneXZ) ? 1 : 0);
         const Vec3d planeN = basisAxis(startBasis_, normalAxis);
         if (!intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, startPlaneHit_)) startPlaneHit_ = startPivotWorld_;
+        break;
+    }
+    case GizmoPart::MoveScreen: {
+        const Vec3f cf = cam.forward();
+        const Vec3d planeN = normalize(Vec3d{cf.x, cf.y, cf.z});
+        if (!intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, startPlaneHit_)) startPlaneHit_ = startPivotWorld_;
+        break;
+    }
+    case GizmoPart::RotateScreen: {
+        Vec2f pivPx{};
+        if (cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, pivPx)) {
+            startAngleRad_ = std::atan2(static_cast<f64>(-(mouseY - pivPx.y)), static_cast<f64>(mouseX - pivPx.x));
+        } else {
+            startAngleRad_ = 0.0;
+        }
         break;
     }
     case GizmoPart::RotateX:
@@ -838,6 +959,21 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
         const int normalAxis = (part == GizmoPart::PlaneXY) ? 2 : ((part == GizmoPart::PlaneXZ) ? 1 : 0);
         if (!intersectRayPlane(rayO, rayD, startPivotWorld_, basisAxis(startBasis_, normalAxis), startPlaneHit_)) {
             startPlaneHit_ = startPivotWorld_;
+        }
+        break;
+    }
+    case GizmoPart::MoveScreen: {
+        const Vec3f cf = cam.forward();
+        const Vec3d planeN = normalize(Vec3d{cf.x, cf.y, cf.z});
+        if (!intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, startPlaneHit_)) startPlaneHit_ = startPivotWorld_;
+        break;
+    }
+    case GizmoPart::RotateScreen: {
+        Vec2f pivPx{};
+        if (cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, pivPx)) {
+            startAngleRad_ = std::atan2(static_cast<f64>(-(mouseY - pivPx.y)), static_cast<f64>(mouseX - pivPx.x));
+        } else {
+            startAngleRad_ = 0.0;
         }
         break;
     }
@@ -1094,6 +1230,21 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
         }
         break;
     }
+    case GizmoPart::MoveScreen: {
+        const Vec3f cf = cam.forward();
+        const Vec3d planeN = normalize(Vec3d{cf.x, cf.y, cf.z});
+        if (!intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, startPlaneHit_)) startPlaneHit_ = startPivotWorld_;
+        break;
+    }
+    case GizmoPart::RotateScreen: {
+        Vec2f pivPx{};
+        if (cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, pivPx)) {
+            startAngleRad_ = std::atan2(static_cast<f64>(-(mouseY - pivPx.y)), static_cast<f64>(mouseX - pivPx.x));
+        } else {
+            startAngleRad_ = 0.0;
+        }
+        break;
+    }
     case GizmoPart::RotateX: case GizmoPart::RotateY: case GizmoPart::RotateZ: {
         const int ai = axisIndexForPart(part);
         const Vec3d planeN = basisAxis(startBasis_, ai);
@@ -1210,150 +1361,58 @@ void TransformGizmo::buildDrawListFrame(Vec3d pivotWorld,
     Vec2f originPx{};
     if (!cam.projectWorldToScreen(pivotWorld, viewW, viewH, originPx)) return;
 
-    const f64 wpp      = cam.worldPerPixelAt(pivotWorld, viewH);
-    const f64 armWorld = wpp * static_cast<f64>(kGizmoArmDip * uiScale);
-    const f64 extWorld = wpp * static_cast<f64>(kGizmoScaleExtDip * uiScale);
-    const auto signs   = dragging_ ? frozenSigns_ : computeReflectionSigns(pivotWorld, basis, cam);
+    const auto signs = dragging_ ? frozenSigns_ : computeReflectionSigns(pivotWorld, basis, cam);
+    std::vector<ProjectedGizmoShape> shapes;
+    buildProjectedFrameGizmoShapes(pivotWorld, basis, signs, allowScale, allowRotate, cam, viewW, viewH, uiScale, shapes);
 
-    bool axisVisible[3]{false, false, false};
-    for (int i = 0; i < 3; ++i) {
-        axisVisible[i] = !isAxisParallelToOrthoView(basisAxis(basis, i), cam);
-    }
-
-    const u32 axisCols[3] = {
-        packRgba8(242, 78, 84, 255),   // X Red
-        packRgba8(76, 214, 118, 255),  // Y Green
-        packRgba8(74, 148, 250, 255),  // Z Blue
-    };
-    const u32 hiCol = packRgba8(255, 224, 96, 255);
-
-    auto partColor = [&](GizmoPart p, u32 baseRgba, f32 baseAlpha = 1.0f) -> u32 {
-        const bool active  = dragging_ && (activePart_ == p);
-        const bool hovered = !dragging_ && (hoveredPart_ == p);
-        if (active)  return applyAlpha(hiCol, baseAlpha);
-        if (hovered) return applyAlpha(baseRgba, baseAlpha);
-        return applyAlpha(baseRgba, baseAlpha * kIdleAlpha);
-    };
-
-    // 1. Inner Plane Move quads
-    {
-        const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
-        const int normIdx[3]  = {2, 1, 0};
-        const GizmoPart planeParts[3] = {GizmoPart::PlaneXY, GizmoPart::PlaneXZ, GizmoPart::PlaneYZ};
-        for (int p = 0; p < 3; ++p) {
-            if (!axisVisible[pairs[p][0]] || !axisVisible[pairs[p][1]]) continue;
-            const Vec3d a = basisAxis(basis, pairs[p][0]) * (signs[pairs[p][0]] * armWorld);
-            const Vec3d b = basisAxis(basis, pairs[p][1]) * (signs[pairs[p][1]] * armWorld);
-            Vec2f q0{}, q1{}, q2{}, q3{};
-            if (cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneInner + b * kGizmoPlaneInner, viewW, viewH, q0) &&
-                cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneOuter + b * kGizmoPlaneInner, viewW, viewH, q1) &&
-                cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneOuter + b * kGizmoPlaneOuter, viewW, viewH, q2) &&
-                cam.projectWorldToScreen(pivotWorld + a * kGizmoPlaneInner + b * kGizmoPlaneOuter, viewW, viewH, q3)) {
-                const u32 fill = partColor(planeParts[p], axisCols[normIdx[p]], 0.34f);
-                const u32 edge = partColor(planeParts[p], axisCols[normIdx[p]], 0.92f);
-                outList.tris.push_back({q0, q1, q2, fill});
-                outList.tris.push_back({q0, q2, q3, fill});
-                outList.lines.push_back({q0, q1, 1.25f * uiScale, edge});
-                outList.lines.push_back({q1, q2, 1.25f * uiScale, edge});
-                outList.lines.push_back({q2, q3, 1.25f * uiScale, edge});
-                outList.lines.push_back({q3, q0, 1.25f * uiScale, edge});
-            }
+    // Emit exact Frame HTML combined gizmo triangles (translucent idle, fully opaque on hover/active!)
+    for (const auto& shape : shapes) {
+        const bool active  = dragging_ && (activePart_ == shape.part);
+        const bool hovered = !dragging_ && (hoveredPart_ == shape.part);
+        const f32  alpha   = (active || hovered) ? 1.0f : shape.idleAlpha;
+        const u32  col     = packHexRgb(shape.hexRgb, alpha);
+        for (const auto& t : shape.tris) {
+            outList.tris.push_back({t[0], t[1], t[2], col});
         }
     }
 
-    // 2. Outer quarter Rotate arcs
-    if (allowRotate) {
-        struct ArcDef { int u; int v; int colorIdx; GizmoPart part; };
-        const ArcDef arcs[3] = {
-            {1, 2, 0, GizmoPart::RotateX},
-            {0, 2, 1, GizmoPart::RotateY},
-            {0, 1, 2, GizmoPart::RotateZ},
-        };
-        constexpr int kSegs = 14;
-        for (const auto& arc : arcs) {
-            if (!axisVisible[arc.u] || !axisVisible[arc.v]) continue;
-            const Vec3d axU = basisAxis(basis, arc.u) * (signs[arc.u] * armWorld * kGizmoArcRadius);
-            const Vec3d axV = basisAxis(basis, arc.v) * (signs[arc.v] * armWorld * kGizmoArcRadius);
-            const bool isHi = (dragging_ && activePart_ == arc.part) || (!dragging_ && hoveredPart_ == arc.part);
-            const u32 col   = partColor(arc.part, axisCols[arc.colorIdx]);
-            const f32 thick = (isHi ? 3.2f : 2.1f) * uiScale;
-            Vec2f prev{};
-            bool hasPrev = false;
-            for (int s = 0; s <= kSegs; ++s) {
-                const f64 ang = (kPiD * 0.5) * (static_cast<f64>(s) / static_cast<f64>(kSegs));
-                Vec2f pt{};
-                if (cam.projectWorldToScreen(pivotWorld + axU * std::cos(ang) + axV * std::sin(ang), viewW, viewH, pt)) {
-                    if (hasPrev) outList.lines.push_back({prev, pt, thick, col});
-                    prev = pt;
-                    hasPrev = true;
-                }
-            }
-        }
-    }
-
-    // 3. Axis Move shafts + arrowheads + Scale extension handles
-    const GizmoPart moveParts[3]  = {GizmoPart::MoveX, GizmoPart::MoveY, GizmoPart::MoveZ};
-    const GizmoPart scaleParts[3] = {GizmoPart::ScaleX, GizmoPart::ScaleY, GizmoPart::ScaleZ};
-    for (int i = 0; i < 3; ++i) {
-        if (!axisVisible[i]) continue;
-        const Vec3d dir = basisAxis(basis, i) * signs[i];
-        Vec2f endPx{}, scalePx{};
-        if (!cam.projectWorldToScreen(pivotWorld + dir * armWorld, viewW, viewH, endPx)) continue;
-
-        const bool isMoveHi = (dragging_ && activePart_ == moveParts[i]) || (!dragging_ && hoveredPart_ == moveParts[i]);
-        const u32 mCol = partColor(moveParts[i], axisCols[i]);
-        outList.lines.push_back({originPx, endPx, (isMoveHi ? 3.4f : 2.3f) * uiScale, mCol});
-
-        const Vec2f v = endPx - originPx;
-        const f32 len = std::sqrt(v.x * v.x + v.y * v.y);
-        if (len > 4.0f) {
-            const Vec2f d{v.x / len, v.y / len};
-            const Vec2f n{-d.y, d.x};
-            const f32 tipLen = 11.0f * uiScale;
-            const f32 halfW  = 4.5f * uiScale;
-            const Vec2f tip  = endPx + d * (tipLen * 0.35f);
-            const Vec2f base = endPx - d * (tipLen * 0.65f);
-            outList.tris.push_back({tip, base + n * halfW, base - n * halfW, mCol});
-        }
-
-        if (allowScale && cam.projectWorldToScreen(pivotWorld + dir * extWorld, viewW, viewH, scalePx)) {
-            const u32 sCol = partColor(scaleParts[i], axisCols[i]);
-            outList.lines.push_back({endPx, scalePx, 1.4f * uiScale, applyAlpha(sCol, 0.7f)});
-            const bool isScaleHi = (dragging_ && activePart_ == scaleParts[i]) || (!dragging_ && hoveredPart_ == scaleParts[i]);
-            outList.quads.push_back({
-                scalePx, (isScaleHi ? 5.6f : 4.4f) * uiScale, 1.5f * uiScale, 1.0f * uiScale,
-                sCol, packRgba8(16, 20, 26, 230)
-            });
-        }
-    }
-
-    // 4. Center disc (Uniform Scale / Pivot Edit ring / Move-only anchor)
+    // Pivot Edit subtle center indicator when scale is disabled
     if (pivotEdit_ && !componentDrag_) {
         outList.quads.push_back({
-            originPx, 7.5f * uiScale, 7.5f * uiScale, 2.0f * uiScale,
-            packRgba8(255, 198, 64, 90), packRgba8(255, 210, 82, 255)
+            originPx, 6.0f * uiScale, 6.0f * uiScale, 1.8f * uiScale,
+            packRgba8(255, 200, 70, 75), packRgba8(255, 214, 92, 240)
         });
-    } else if (allowScale) {
-        const bool isCenterHi = (dragging_ && activePart_ == GizmoPart::ScaleUniform) ||
-                                (!dragging_ && hoveredPart_ == GizmoPart::ScaleUniform);
-        const u32 cFill = isCenterHi ? hiCol : applyAlpha(packRgba8(242, 246, 252, 255), kIdleAlpha);
+    } else if (!allowScale) {
         outList.quads.push_back({
-            originPx, (isCenterHi ? 7.2f : 6.0f) * uiScale, (isCenterHi ? 7.2f : 6.0f) * uiScale, 1.4f * uiScale,
-            cFill, packRgba8(20, 24, 32, 235)
-        });
-    } else {
-        outList.quads.push_back({
-            originPx, 4.5f * uiScale, 4.5f * uiScale, 1.2f * uiScale,
-            packRgba8(96, 216, 255, 220), packRgba8(18, 22, 28, 235)
+            originPx, 4.0f * uiScale, 4.0f * uiScale, 1.2f * uiScale,
+            packRgba8(120, 215, 255, 200), packRgba8(20, 24, 32, 235)
         });
     }
 
-    // 5. Active Vertex/Grid Snap target badge
+    // Active Rotate radial quantization rings (205px / 410px matching index.html line 39754!)
+    if (dragging_ && isRotatePart(activePart_) && quantizeEnabled_) {
+        constexpr int kRingSegs = 48;
+        const f32 radii[2] = {205.0f * uiScale, 410.0f * uiScale};
+        const u32 ringCol = packRgba8(170, 170, 170, 72);
+        for (f32 r : radii) {
+            for (int s = 0; s < kRingSegs; ++s) {
+                const f32 a0 = (2.0f * kPiF) * (static_cast<f32>(s) / kRingSegs);
+                const f32 a1 = (2.0f * kPiF) * (static_cast<f32>(s + 1) / kRingSegs);
+                outList.lines.push_back({
+                    {originPx.x + std::cos(a0) * r, originPx.y + std::sin(a0) * r},
+                    {originPx.x + std::cos(a1) * r, originPx.y + std::sin(a1) * r},
+                    1.0f * uiScale, ringCol
+                });
+            }
+        }
+    }
+
+    // Active Vertex/Grid Snap target badge
     if (dragging_ && hasSnapTarget_) {
         Vec2f sp{};
         if (cam.projectWorldToScreen(snapTargetWorld_, viewW, viewH, sp)) {
             outList.quads.push_back({
-                sp, 6.5f * uiScale, 2.0f * uiScale, 2.0f * uiScale,
+                sp, 6.0f * uiScale, 2.0f * uiScale, 1.8f * uiScale,
                 packRgba8(48, 242, 188, 120), packRgba8(72, 255, 206, 255)
             });
         }

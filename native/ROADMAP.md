@@ -143,6 +143,24 @@
   - **WASM-clean аудит:** **0** включений Win32/DX12 в `native/src/{core,scene,geometry,io,editor}/`.
   - Живой 500k бенчмарк `frame_native.exe`: **2.373 ms GPU (421.3 GPU FPS)**, `NativeUI = 0.053 ms`; `spline-surface-zoo.hash`: **0.248 ms GPU**.
 
+### ✅ Этап 3.9 — Полное визуальное и функциональное соответствие интерфейсу `index.html` (100% нативный DX12 + Direct2D SVG + Yoga)
+- **GPU UI-шейдер и нативный Direct2D SVG-атлас (`shaders/ui_sdf.slang`, `src/ui/svg_icons.hpp`, `src/ui/svg_icon_atlas.*`, `src/ui/ui_renderer.*`, `src/ui/yoga_ui.*`, `src/ui/text_atlas.cpp`):**
+  - Добавлены 4 новых примитива в единый батчевый DX12 UI-шейдер (`UiQuad` 80 Б): **RGBA SVG-атлас** (`kind 5`), аналитические **HSL-градиенты** (`kind 6`: `#gradH ±30°`, `#gradS ±50%`, `#gradL ±25%`), аналитическая **3D PBR сфера материала** (`kind 7`, с rough/metal/opac/Fresnel/emm/sss/ior и bindless albedo-текстурой) и **шахматный фон** (`kind 8`).
+  - **Direct2D SVG-атлас (`ID2D1DeviceContext5::CreateSvgDocument` + WIC → bindless RGBA8 1024×1024):** все 82 канонических SVG-иконки из `index.html` (filebar, 7 вкладок, modelbar/modelbar2, toolbar, timeline, дерево объектов 16×16, слоты текстур 27×22 / 18×16, 19 иконок библиотеки объектов, Curvature, кнопки открытия новых окон 16×16, все 16 пресетов `FramePlants` 24×24) растеризуются в нативном физическом DPI без CSS/viewBox масштабирования.
+  - Моноширинный шрифт **Consolas** с fallback на `Segoe UI` для Unicode-символов (`↕`, `µ`, `×`), клиппированный скролл `scrollOffsetYDip`, правый клик по узлам Yoga, индикатор активной вкладки `#8fb8ff` сверху и уголок-треугольник на кнопке Camera.
+- **Нативный декодер WebP (`libwebp` `webpdecoder` в `material_system.cpp`):**
+  - Встроен статический `libwebpdecoder` (SSE4.1/SSE2) для нативного декодирования `RIFF/WEBP` (VP8/VP8L/VP8X) на любой Windows без кодека Microsoft Store — мгновенная загрузка всех 32 встроенных текстур `textures/tex-01..32.*.webp` и WebP-ассетов внутри `.hash`.
+- **Точный HTML-вьюпорт `#101010` и комбинированный 3D/2D Гизмо (`shaders/visbuf_shade.slang`, `src/editor/transform_gizmo.*`):**
+  - Фон вьюпорта `#101010`, сетка и RGB-оси приведены к `index.html`, порядок квадрантов Quad-View соответствует HTML (TL=Perspective, TR=Top, BL=Right, BR=Front), добавлены кнопки `16×16` `.frame-view-open` открытия отдельного OS-окна из каждого квадранта.
+  - Реализована точная геометрия `frameGizmoGeometry` + `frameGizmoSpecs` (84 треугольника: полосы Move, криволинейные секторы плоскостей, расширения Scale, дуги четверти окружности Rotate, белый центр Uniform Scale, экранные ручки `P`/`SR`, обратный порядок hit-testing и радиальные кольца квантования 205/410 px).
+- **Полная перестройка `EditorUi` и интеграция в `main.cpp` (`src/ui/editor_ui.*`, `src/app_frame/main.cpp`, `src/gpu/win32_window.*`, `src/io/extra_io.*`):**
+  - Точная правая панель `#panel` (`256 dip`, `#101010`): `#filebar` (8 иконок + меню форматов Save/Export `.hash/.stl/.glb/.obj/.ply/.vtk/.3mf`, Share в буфер обмена Win32, Scene Control, Doc, Fold/Unfold), виртуализированный Objects Browser с палитрой `frameObjectPalette`, тегами материалов/UV/Morph/Curvature/Physics, drag-paint Show/Enable, drag-reparent и drop на слоты ссылок; `#tabstrip` с изменяемым разделителем и 7 вкладками (`Attributes`, `Objects`, `MatEditor`, `Materials`, `Textures`, `Plugins`, `Shaders`); `#modelbar`, `#modelbar2`, `#toolbar`, `#timeline`, `#units` (все 7 единиц `nm..km`, по умолчанию `mm`), `#hud` Coordinate Manager и докируемый `#frame-curves` Curve Editor под вьюпортом.
+  - Контекстные меню ПКМ во вьюпорте, браузере и на слотах текстур, drag-and-drop материалов/текстур/Curvature во вьюпорт и на слоты, экспорт ASCII `.vtk`, горячие клавиши `W` (World/Object) и `F1` (Help).
+- **Верификация Этапа 3.9 на RTX 3060 (1440×860):**
+  - `frame_tests.exe`: **0 failures** (включая `testStage39HtmlUiParity`: Direct2D SVG-растеризация 1×/2× DPI, нативный WebP-декодер `tex-01.*.webp`, 7 единиц `DisplayUnit`, `viewportRectPx`, HTML-гизмо, VTK export→import round-trip, 500k VisBuf за **0.771 ms**).
+  - `node tests/web-sync-contract.mjs`: **`pass: true`** (4/4); **WASM-clean аудит:** **0** Win32/DX12 инклюдов в кроссплатформенном ядре.
+  - Живой 500k бенчмарк `frame_native.exe`: **1.576 ms GPU (634.5 GPU FPS)**, `NativeUI = 0.056 ms` (визуальная сверка скриншотов всех вкладок, 32 текстур, 10 PBR-материалов, Quad-View + Curve Editor, UV Viewer, Scene Control и Help).
+
 ---
 
 ## 🎯 СЛЕДУЮЩИЙ ЭТАП: Этап 4 — Движок Neira

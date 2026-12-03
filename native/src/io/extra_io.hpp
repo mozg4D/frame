@@ -31,6 +31,8 @@ bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMes
 bool importVtkBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                     bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+bool exportSceneToVtkBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, f64 sceneToMmScale = 1000.0);
 
 // 3MF (ZIP archive + XML 3D/3dmodel.model with physical unit conversion!)
 bool import3mfBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
