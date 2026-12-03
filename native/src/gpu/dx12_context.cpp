@@ -1,5 +1,6 @@
 #include "gpu/dx12_context.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -600,6 +601,71 @@ void Dx12Context::uploadBufferDataSync(GpuBuffer& dstBuffer, u64 dstOffset, cons
         D3D12_BARRIER_ACCESS_COPY_DEST,
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
     emitBarriers(uploadCmd_.Get(), {&bb, 1}, {});
+
+    DX_CHECK(uploadCmd_->Close());
+    ID3D12CommandList* lists[] = {uploadCmd_.Get()};
+    directQueue_->ExecuteCommandLists(1, lists);
+    waitIdle();
+
+    destroyBuffer(staging);
+}
+
+void Dx12Context::uploadTexture2DMipsSync(GpuTexture& dstTex, std::span<const std::span<const u8>> mipRgba8Data) {
+    if (!dstTex.valid() || mipRgba8Data.empty()) return;
+    const UINT numMips = static_cast<UINT>(std::min<size_t>(mipRgba8Data.size(), dstTex.mipLevels));
+    const D3D12_RESOURCE_DESC desc = dstTex.resource->GetDesc();
+
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(numMips);
+    std::vector<UINT> numRows(numMips);
+    std::vector<UINT64> rowSizes(numMips);
+    UINT64 totalBytes = 0;
+    device_->GetCopyableFootprints(&desc, 0, numMips, 0, footprints.data(), numRows.data(), rowSizes.data(), &totalBytes);
+
+    GpuBuffer staging = createBuffer(totalBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"SyncTexUploadStaging");
+    u8* baseDst = static_cast<u8*>(staging.mapped);
+
+    for (UINT m = 0; m < numMips; ++m) {
+        const auto& src = mipRgba8Data[m];
+        const UINT rows = numRows[m];
+        const UINT64 copyRowBytes = std::min<UINT64>(rowSizes[m], src.size() / std::max<UINT>(rows, 1u));
+        u8* dstMip = baseDst + footprints[m].Offset;
+        for (UINT r = 0; r < rows; ++r) {
+            std::memcpy(dstMip + static_cast<size_t>(r) * footprints[m].Footprint.RowPitch,
+                        src.data() + static_cast<size_t>(r) * static_cast<size_t>(copyRowBytes),
+                        static_cast<size_t>(copyRowBytes));
+        }
+    }
+
+    DX_CHECK(uploadAlloc_->Reset());
+    DX_CHECK(uploadCmd_->Reset(uploadAlloc_.Get(), nullptr));
+
+    D3D12_TEXTURE_BARRIER pre = makeTextureBarrier(
+        dstTex.resource.Get(),
+        D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST);
+    emitBarriers(uploadCmd_.Get(), {}, {&pre, 1});
+
+    for (UINT m = 0; m < numMips; ++m) {
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource        = dstTex.resource.Get();
+        dstLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = m;
+
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource       = staging.resource.Get();
+        srcLoc.Type            = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        srcLoc.PlacedFootprint = footprints[m];
+
+        uploadCmd_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    }
+
+    D3D12_TEXTURE_BARRIER post = makeTextureBarrier(
+        dstTex.resource.Get(),
+        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+    emitBarriers(uploadCmd_.Get(), {}, {&post, 1});
 
     DX_CHECK(uploadCmd_->Close());
     ID3D12CommandList* lists[] = {uploadCmd_.Get()};

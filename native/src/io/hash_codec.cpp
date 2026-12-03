@@ -722,7 +722,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
     }
 
-    // 3. Materials library
+    // 3. Materials library & texture assets (K::materials, K::assets)
     std::vector<Guid128> matIds;
     if (readIds(K::materials, matIds)) {
         outDoc.materials.reserve(matIds.size());
@@ -733,6 +733,18 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             readF64Vec(address(uid, K::parameters), m.params);
             readIds(address(uid, K::maps), m.maps);
             outDoc.materials.push_back(std::move(m));
+        }
+    }
+
+    std::vector<Guid128> assetIds;
+    if (readIds(K::assets, assetIds)) {
+        outDoc.assets.reserve(assetIds.size());
+        for (Guid128 aid : assetIds) {
+            HashAsset a{};
+            a.uid = aid;
+            readText(address(aid, K::path), a.path);
+            readTyped(address(aid, K::image), RecordType::Bytes, a.imageBytes);
+            outDoc.assets.push_back(std::move(a));
         }
     }
 
@@ -797,13 +809,17 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             if (decodeFrameValue(tmp, pv)) obj.parameters = std::move(pv);
         }
 
-        // Object tags (material references & imported UVs)
+        // Object tags (material references with optional K::faces masks, & imported UVs)
         std::vector<Guid128> tagIds;
         if (readIds(address(oid, K::tags), tagIds)) {
             for (Guid128 tid : tagIds) {
                 std::vector<Guid128> matRefs;
                 if (readIds(address(tid, K::material), matRefs) && matRefs.size() == 1) {
-                    obj.materialTags.push_back(matRefs[0]);
+                    HashMaterialTag tag{};
+                    tag.tagUid      = tid;
+                    tag.materialUid = matRefs[0];
+                    readTyped(address(tid, K::faces), RecordType::Bytes, tag.faceMaskBits);
+                    obj.materialTags.push_back(std::move(tag));
                 } else if (obj.uv.empty() && readTyped(address(tid, K::uv), RecordType::Float32, tmp) && !tmp.empty()) {
                     obj.uv.resize(tmp.size() / 4);
                     std::memcpy(obj.uv.data(), tmp.data(), tmp.size());
@@ -931,19 +947,49 @@ bool importHashToScene(const HashDocument& doc,
     scene.clear();
     outMeshes.clear();
 
-    std::unordered_map<Guid128, const HashMaterial*, Guid128Hash> matByUid;
-    for (const auto& m : doc.materials) matByUid[m.uid] = &m;
+    // 1. Import texture assets (K::assets)
+    std::unordered_map<Guid128, u32, Guid128Hash> assetIdByGuid;
+    for (const auto& a : doc.assets) {
+        TextureAssetRecord rec{};
+        rec.uid          = a.uid;
+        rec.path         = a.path;
+        rec.encodedBytes = a.imageBytes;
+        const u32 aid = scene.addTextureAsset(std::move(rec));
+        assetIdByGuid[a.uid] = aid;
+        ++outResult.importedAssets;
+    }
 
-    // Identify spline_patch children so spline_patch generators can consume their child spline cages
+    // 2. Import all 20-parameter Frame materials & 8 texture slot links (K::materials)
+    std::unordered_map<Guid128, u32, Guid128Hash> matIdByGuid;
+    for (const auto& hm : doc.materials) {
+        MaterialRecord mr{};
+        mr.uid  = hm.uid;
+        mr.name = hm.name.empty() ? "Material" : hm.name;
+        mr.applyParamsArray(hm.params);
+        const size_t mapCount = std::min<size_t>(hm.maps.size(), kMapSlotCount);
+        for (size_t s = 0; s < mapCount; ++s) {
+            if (hm.maps[s].isValid() && hm.maps[s] != K::zero) {
+                mr.mapGuids[s] = hm.maps[s];
+                auto ait = assetIdByGuid.find(hm.maps[s]);
+                if (ait != assetIdByGuid.end()) mr.mapAssets[s] = ait->second;
+            }
+        }
+        const u32 mid = scene.addMaterial(std::move(mr));
+        matIdByGuid[hm.uid] = mid;
+        ++outResult.importedMaterials;
+    }
+
+    // Identify children so spline_patch generators can consume their child spline cages
     std::unordered_map<Guid128, std::vector<const HashObject*>, Guid128Hash> childrenByParent;
-    for (const auto& obj : doc.objects) {
-        if (obj.parent.isValid()) childrenByParent[obj.parent].push_back(&obj);
+    std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
+    for (size_t i = 0; i < doc.objects.size(); ++i) {
+        objIdxById[doc.objects[i].id] = i;
+        if (doc.objects[i].parent.isValid()) {
+            childrenByParent[doc.objects[i].parent].push_back(&doc.objects[i]);
+        }
     }
 
     // Topological order: parents before children
-    std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
-    for (size_t i = 0; i < doc.objects.size(); ++i) objIdxById[doc.objects[i].id] = i;
-
     std::vector<size_t> order;
     order.reserve(doc.objects.size());
     std::vector<u8> visited(doc.objects.size(), 0);
@@ -960,10 +1006,83 @@ bool importHashToScene(const HashDocument& doc,
     };
     for (size_t i = 0; i < doc.objects.size(); ++i) dfs(dfs, i);
 
+    auto resolveEffectiveTags = [&](const HashObject& obj) -> std::vector<HashMaterialTag> {
+        if (!obj.materialTags.empty()) return obj.materialTags;
+        Guid128 curParent = obj.parent;
+        u32 guard = 0;
+        while (curParent.isValid() && guard++ < 256) {
+            auto pit = objIdxById.find(curParent);
+            if (pit == objIdxById.end()) break;
+            const HashObject& po = doc.objects[pit->second];
+            std::vector<HashMaterialTag> inherited;
+            for (const auto& t : po.materialTags) {
+                if (t.faceMaskBits.empty()) inherited.push_back(t);
+            }
+            if (!inherited.empty()) return inherited;
+            curParent = po.parent;
+        }
+        return {};
+    };
+
+    auto applyMaterialMasksToMesh = [&](CanonicalMesh& cm,
+                                        const std::vector<HashMaterialTag>& tags,
+                                        u32& outBaseMatId) {
+        outBaseMatId = kInvalidU32;
+        if (tags.empty()) return;
+
+        // Unmasked tags establish the base material (last unmasked tag wins; if all are masked, use first)
+        for (const auto& t : tags) {
+            auto mit = matIdByGuid.find(t.materialUid);
+            if (mit == matIdByGuid.end()) continue;
+            if (t.faceMaskBits.empty()) outBaseMatId = mit->second;
+            else if (outBaseMatId == kInvalidU32) outBaseMatId = mit->second;
+        }
+
+        const size_t triCount = cm.indices.size() / 3;
+        if (triCount == 0) return;
+
+        bool anyMasked = false;
+        for (const auto& t : tags) {
+            if (!t.faceMaskBits.empty()) { anyMasked = true; break; }
+        }
+        if (!anyMasked) return;
+
+        cm.triMaterialIds.assign(triCount, 0u);
+        cm.materialPalette.clear();
+        std::unordered_map<u32, u16> matToLocalSlot;
+
+        for (const auto& t : tags) {
+            if (t.faceMaskBits.empty()) continue;
+            auto mit = matIdByGuid.find(t.materialUid);
+            if (mit == matIdByGuid.end()) continue;
+            const u32 globalMatId = mit->second;
+            u16 localSlot = 0;
+            auto sit = matToLocalSlot.find(globalMatId);
+            if (sit != matToLocalSlot.end()) {
+                localSlot = sit->second;
+            } else if (cm.materialPalette.size() < 254) {
+                cm.materialPalette.push_back(globalMatId);
+                localSlot = static_cast<u16>(cm.materialPalette.size()); // 1-based!
+                matToLocalSlot.emplace(globalMatId, localSlot);
+            }
+            if (localSlot == 0) continue;
+
+            const size_t maxBits = std::min(triCount, t.faceMaskBits.size() * 8u);
+            for (size_t f = 0; f < maxBits; ++f) {
+                if ((t.faceMaskBits[f >> 3] >> (f & 7u)) & 1u) {
+                    cm.triMaterialIds[f] = localSlot;
+                }
+            }
+            ++outResult.importedFaceMasks;
+        }
+    };
+
     std::unordered_map<Guid128, EntityId, Guid128Hash> entityByGuid;
     for (size_t idx : order) {
         const HashObject& obj = doc.objects[idx];
+        const std::vector<HashMaterialTag> effTags = resolveEffectiveTags(obj);
         u32 meshIdx = kInvalidU32;
+        u32 baseMatId = kInvalidU32;
         BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 0.0f};
 
         if (!obj.positions.empty() && !obj.indices.empty()) {
@@ -984,15 +1103,25 @@ bool importHashToScene(const HashDocument& doc,
                     cm.creaseAngleDeg = static_cast<f32>(ca->asNumber(44.0));
                 }
             }
-            cm.computeSmoothNormals();
+
+            std::vector<Vec2f> cornerUvs;
+            const size_t triCount = cm.indices.size() / 3;
+            if (obj.uv.size() == triCount * 6 && triCount > 0) {
+                cornerUvs.resize(triCount * 3);
+                for (size_t c = 0; c < triCount * 3; ++c) {
+                    cornerUvs[c] = {obj.uv[c * 2 + 0], obj.uv[c * 2 + 1]};
+                }
+            }
+
+            // Apply per-triangle K::faces material masks BEFORE splitting vertices (triangle order preserved!)
+            applyMaterialMasksToMesh(cm, effTags, baseMatId);
+            cm.computeCreaseNormals(cornerUvs);
             cm.recomputeBounds();
             localSphere = cm.sphere;
             meshIdx = static_cast<u32>(outMeshes.size());
             outMeshes.push_back(std::move(cm));
             ++outResult.importedMeshes;
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::SplinePatch) {
-            // Evaluate spline_patch from either its own embedded cage (e.g. unique-patches.hash)
-            // or its child spline cages using SYNC-001 SplinePatch evaluator.
             u32 subdiv = 6;
             if (auto fs = obj.spline->findNumberParam("fsubdivision")) {
                 const i32 s = static_cast<i32>(std::lround(*fs));
@@ -1007,6 +1136,8 @@ bool importHashToScene(const HashDocument& doc,
                 opts.patchUV = hasPuv ? &puv : nullptr;
                 if (evaluateSplinePatch(cageData, opts, cm)) {
                     for (Vec3f& p : cm.positions) p = p * static_cast<f32>(mmToSceneScale);
+                    cm.hasAuthoredUv = !cm.uvs.empty();
+                    applyMaterialMasksToMesh(cm, effTags, baseMatId);
                     cm.recomputeBounds();
                     cm.name = obj.name;
                     localSphere = cm.sphere;
@@ -1034,6 +1165,14 @@ bool importHashToScene(const HashDocument& doc,
             }
         }
 
+        // Resolve base material even for non-mesh nodes
+        if (baseMatId == kInvalidU32 && !effTags.empty()) {
+            for (const auto& t : effTags) {
+                auto mit = matIdByGuid.find(t.materialUid);
+                if (mit != matIdByGuid.end()) baseMatId = mit->second;
+            }
+        }
+
         // Convert Float64 transform translation into target scene units (linear 3x3 stays scale-invariant)
         Mat4d local = obj.matrix;
         local.m[12] *= mmToSceneScale;
@@ -1050,6 +1189,7 @@ bool importHashToScene(const HashDocument& doc,
         desc.local       = local;
         desc.pivot       = pivot;
         desc.meshIndex   = meshIdx;
+        desc.materialId  = baseMatId;
         desc.localSphere = localSphere;
         desc.flags       = (obj.flags & 1u) ? kEntityVisible : 0u;
         if (obj.parent.isValid()) {
@@ -1057,19 +1197,14 @@ bool importHashToScene(const HashDocument& doc,
             if (pit != entityByGuid.end()) desc.parent = pit->second;
         }
 
-        // Apply primary material if bound
-        if (!obj.materialTags.empty()) {
-            auto mit = matByUid.find(obj.materialTags.back());
-            if (mit != matByUid.end() && mit->second->params.size() >= 7) {
-                const auto& mp = mit->second->params;
-                desc.colorRgba8 = frameHslToRgba8(mp[0], mp[1], mp[2], mp[6]);
-                desc.roughness8 = static_cast<u8>(std::clamp(std::lround(mp[4] * 2.55), 0l, 255l));
-                desc.metallic8  = static_cast<u8>(std::clamp(std::lround(mp[5] * 2.55), 0l, 255l));
-                const f64 opac = mp[6];
-                const f64 sss  = mp.size() > 18 ? mp[18] : 0.0;
-                if (opac > 1.0) desc.matType = 1;      // Smart Glass
-                else if (sss > 1.0) desc.matType = 2;  // Smart SSS
-            }
+        // Populate preview RGBA8 + legacy fields from resolved SceneStore MaterialRecord
+        if (baseMatId != kInvalidU32 && baseMatId < scene.materials().size()) {
+            const MaterialRecord& mr = scene.materials()[baseMatId];
+            desc.colorRgba8 = mr.previewRgba8();
+            desc.roughness8 = static_cast<u8>(std::clamp(std::lround(mr.rough * 2.55), 0l, 255l));
+            desc.metallic8  = static_cast<u8>(std::clamp(std::lround(mr.metal * 2.55), 0l, 255l));
+            if (mr.opac > 1.0) desc.matType = 1;
+            else if (mr.sss > 1.0) desc.matType = 2;
         }
 
         const EntityId eid = scene.createEntity(desc);
@@ -1100,7 +1235,7 @@ bool exportSceneToHash(const SceneStore& scene,
                        bool compress) {
     std::vector<RawHashRecord> recs;
     const u32 n = scene.count();
-    recs.reserve(static_cast<size_t>(n) * 6u + 4u);
+    recs.reserve(static_cast<size_t>(n) * 6u + scene.materials().size() * 4u + scene.textureAssets().size() * 2u + 8u);
 
     auto addU32 = [&](Guid128 id, u32 val) {
         RawHashRecord r{id, RecordType::Uint32, 0, {}};
@@ -1138,6 +1273,7 @@ bool exportSceneToHash(const SceneStore& scene,
     const auto& locals   = scene.localTransforms();
     const auto& pivots   = scene.localPivots();
     const auto& meshIdxs = scene.meshIndices();
+    const auto& entMats  = scene.materialIds();
     const auto& flags    = scene.flags();
     const auto& names    = scene.names();
     const auto& colors   = scene.colors();
@@ -1145,7 +1281,23 @@ bool exportSceneToHash(const SceneStore& scene,
     const auto& metals   = scene.metallic();
     const auto& matTypes = scene.matTypes();
 
-    // Deduplicate unique material states into canonical Frame material library records
+    // 1. Export Texture Assets (K::assets)
+    const auto& texAssets = scene.textureAssets();
+    if (!texAssets.empty()) {
+        std::vector<Guid128> assetIds;
+        assetIds.reserve(texAssets.size());
+        for (const auto& a : texAssets) {
+            assetIds.push_back(a.uid);
+            if (!a.encodedBytes.empty()) {
+                recs.push_back(RawHashRecord{address(a.uid, K::image), RecordType::Bytes, 0, a.encodedBytes});
+            } else if (!a.path.empty()) {
+                addText(address(a.uid, K::path), a.path);
+            }
+        }
+        addIds(K::assets, assetIds);
+    }
+
+    // 2. Export SceneStore materials + synthesize materials for any unindexed entities
     auto rgba8ToHsl = [](u32 rgba, f64& outH, f64& outS, f64& outL, f64& outOpacPct) {
         const f64 r = static_cast<f64>(rgba & 0xFFu) / 255.0;
         const f64 g = static_cast<f64>((rgba >> 8) & 0xFFu) / 255.0;
@@ -1170,38 +1322,62 @@ bool exportSceneToHash(const SceneStore& scene,
         outOpacPct = std::clamp((1.0 - a) * 100.0, 0.0, 100.0);
     };
 
-    std::unordered_map<u64, Guid128> matGuidByKey;
     std::vector<Guid128> matOrder;
+    const auto& sceneMats = scene.materials();
+    matOrder.reserve(sceneMats.size() + 8);
+    for (const auto& m : sceneMats) {
+        matOrder.push_back(m.uid);
+        addText(address(m.uid, K::name), m.name.empty() ? "Material" : m.name);
+        const auto mp = m.toParamsArray();
+        addF64(address(m.uid, K::parameters), mp);
+        bool anyMap = false;
+        std::array<Guid128, kMapSlotCount> mapIds{};
+        for (u32 s = 0; s < kMapSlotCount; ++s) {
+            if (m.mapAssets[s] != kInvalidU32 && m.mapAssets[s] < texAssets.size()) {
+                mapIds[s] = texAssets[m.mapAssets[s]].uid;
+                anyMap = true;
+            } else if (m.mapGuids[s].isValid() && m.mapGuids[s] != K::zero) {
+                mapIds[s] = m.mapGuids[s];
+                anyMap = true;
+            } else {
+                mapIds[s] = K::zero;
+            }
+        }
+        if (anyMap) addIds(address(m.uid, K::maps), mapIds);
+    }
+
+    std::unordered_map<u64, Guid128> synthMatGuidByKey;
     std::vector<Guid128> entityMatGuid(n);
     for (u32 i = 0; i < n; ++i) {
+        if (entMats[i] != kInvalidU32 && entMats[i] < sceneMats.size()) {
+            entityMatGuid[i] = sceneMats[entMats[i]].uid;
+            continue;
+        }
         const u64 key = (static_cast<u64>(colors[i]) << 32) |
                         (static_cast<u64>(roughs[i]) << 16) |
                         (static_cast<u64>(metals[i]) << 8) |
                         static_cast<u64>(matTypes[i]);
-        auto it = matGuidByKey.find(key);
-        if (it == matGuidByKey.end()) {
+        auto it = synthMatGuidByKey.find(key);
+        if (it == synthMatGuidByKey.end()) {
             const u64 idx = static_cast<u64>(matOrder.size() + 1);
             const Guid128 mUid{0x4652414D454D4154ull ^ (idx * 0x9E3779B97F4A7C15ull), key ^ (idx * 0xBF58476D1CE4E5B9ull)};
-            matGuidByKey[key] = mUid;
+            synthMatGuidByKey[key] = mUid;
             matOrder.push_back(mUid);
             entityMatGuid[i] = mUid;
 
-            addText(address(mUid, K::name), "Material " + std::to_string(matOrder.size()));
-            f64 h = 0.0, s = 0.0, l = 50.0, opac = 0.0;
-            rgba8ToHsl(colors[i], h, s, l, opac);
-            if (matTypes[i] == 1u && opac < 5.0) opac = 92.0; // Smart Glass
-            const f64 roughPct = static_cast<f64>(roughs[i]) / 2.55;
-            const f64 metalPct = static_cast<f64>(metals[i]) / 2.55;
-            const f64 ior      = (matTypes[i] == 1u) ? 1.52 : 1.5;
-            const f64 sssPct   = (matTypes[i] == 2u) ? 65.0 : 0.0;
-            const f64 sssRad   = (matTypes[i] == 2u) ? 2.5 : 0.0;
-            // Canonical 20-element frameMaterialKeys layout:
-            // [h, s, l, emm, rough, metal, opac, bump, alphaMode, alphaCutoff, ao, heightBump, normalY, mapScale, mapRot, mapOffX, mapOffY, ior, sss, sssRadius]
-            const std::array<f64, 20> mp{
-                h, s, l, 0.0, roughPct, metalPct, opac, 0.0,
-                0.0, 50.0, 100.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0,
-                ior, sssPct, sssRad
-            };
+            MaterialRecord mr{};
+            mr.uid  = mUid;
+            mr.name = "Material " + std::to_string(matOrder.size());
+            rgba8ToHsl(colors[i], mr.h, mr.s, mr.l, mr.opac);
+            if (matTypes[i] == 1u && mr.opac < 5.0) mr.opac = 92.0; // Smart Glass
+            mr.rough     = static_cast<f64>(roughs[i]) / 2.55;
+            mr.metal     = static_cast<f64>(metals[i]) / 2.55;
+            mr.ior       = (matTypes[i] == 1u) ? 1.52 : 1.5;
+            mr.sss       = (matTypes[i] == 2u) ? 65.0 : 0.0;
+            mr.sssRadius = (matTypes[i] == 2u) ? 2.5 : 1.0;
+
+            addText(address(mUid, K::name), mr.name);
+            const auto mp = mr.toParamsArray();
             addF64(address(mUid, K::parameters), mp);
         } else {
             entityMatGuid[i] = it->second;
@@ -1211,6 +1387,7 @@ bool exportSceneToHash(const SceneStore& scene,
         addIds(K::materials, matOrder);
     }
 
+    // 3. Export objects, transforms, meshes, UVs, and per-triangle K::faces material tags
     for (u32 i = 0; i < n; ++i) {
         const Guid128 oid = guids[i];
         const u32 mIdx = meshIdxs[i];
@@ -1248,13 +1425,63 @@ bool exportSceneToHash(const SceneStore& scene,
         }
 
         if (hasMesh) {
-            const Guid128 mUid = entityMatGuid[i];
-            if (mUid.isValid()) {
-                const Guid128 tagUid{oid.hi ^ 0x5441474D41544552ull, oid.lo ^ mUid.lo ^ 0xA5A55A5Au};
-                addIds(address(oid, K::tags), std::span<const Guid128>(&tagUid, 1));
-                addIds(address(tagUid, K::material), std::span<const Guid128>(&mUid, 1));
-            }
             const CanonicalMesh& cm = meshes[mIdx];
+            const size_t triCount = cm.indices.size() / 3;
+
+            std::vector<Guid128> tagList;
+            const Guid128 baseUid = entityMatGuid[i];
+            if (baseUid.isValid()) {
+                const Guid128 tagUid{oid.hi ^ 0x5441474D41544552ull, oid.lo ^ baseUid.lo ^ 0xA5A55A5Au};
+                tagList.push_back(tagUid);
+                addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
+            }
+
+            // Export per-triangle K::faces material masks if present
+            if (cm.triMaterialIds.size() == triCount && !cm.materialPalette.empty()) {
+                const size_t maskBytes = (triCount + 7u) / 8u;
+                for (size_t s = 0; s < cm.materialPalette.size(); ++s) {
+                    const u32 gMatId = cm.materialPalette[s];
+                    if (gMatId >= sceneMats.size()) continue;
+                    std::vector<u8> mask(maskBytes, 0u);
+                    bool anySet = false;
+                    const u16 slot = static_cast<u16>(s + 1);
+                    for (size_t f = 0; f < triCount; ++f) {
+                        if (cm.triMaterialIds[f] == slot) {
+                            mask[f >> 3] |= static_cast<u8>(1u << (f & 7u));
+                            anySet = true;
+                        }
+                    }
+                    if (!anySet) continue;
+                    const Guid128 mUid = sceneMats[gMatId].uid;
+                    const Guid128 tagUid{oid.hi ^ (0x5441474641434553ull + s * 0x9E3779B9ull),
+                                         oid.lo ^ mUid.lo ^ (static_cast<u64>(s + 1) * 0xBF58476D1CE4E5B9ull)};
+                    tagList.push_back(tagUid);
+                    addIds(address(tagUid, K::material), std::span<const Guid128>(&mUid, 1));
+                    recs.push_back(RawHashRecord{address(tagUid, K::faces), RecordType::Bytes, 0, std::move(mask)});
+                }
+            }
+
+            // Export face-varying UVs if authored
+            if (cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size() && triCount > 0) {
+                const Guid128 uvTagUid{oid.hi ^ 0x5441475556434F52ull, oid.lo ^ 0x5556555655565556ull};
+                tagList.push_back(uvTagUid);
+                RawHashRecord uvRec{address(uvTagUid, K::uv), RecordType::Float32, 0, {}};
+                uvRec.payload.resize(triCount * 6 * 4);
+                f32* dst = reinterpret_cast<f32*>(uvRec.payload.data());
+                for (size_t f = 0; f < triCount; ++f) {
+                    for (size_t c = 0; c < 3; ++c) {
+                        const Vec2f uv = cm.uvs[cm.indices[f * 3 + c]];
+                        dst[f * 6 + c * 2 + 0] = uv.x;
+                        dst[f * 6 + c * 2 + 1] = uv.y;
+                    }
+                }
+                recs.push_back(std::move(uvRec));
+            }
+
+            if (!tagList.empty()) {
+                addIds(address(oid, K::tags), tagList);
+            }
+
             RawHashRecord posRec{address(oid, K::positions), RecordType::Float32, 0, {}};
             posRec.payload.resize(cm.positions.size() * 12);
             for (size_t v = 0; v < cm.positions.size(); ++v) {

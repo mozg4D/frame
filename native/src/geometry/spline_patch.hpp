@@ -138,6 +138,9 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
 // Matches index.html fastPatchLodChain(fullN): [N, round(N/2), round(N/4), 1] deduplicated.
 std::vector<u32> splinePatchLodChain(u32 fullSubdiv);
 
+// Returns cage.sourceCells when authored, or extracts manifold cells from closed sequences/cycles.
+std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage);
+
 // Evaluates a SplineCageData (2..5-sided Gregory patches + flat caps + analytical normals + UVs + cage edge flags)
 // directly into CanonicalMesh.
 bool evaluateSplinePatch(const SplineCageData& cage,

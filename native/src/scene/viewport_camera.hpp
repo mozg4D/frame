@@ -45,6 +45,11 @@ public:
     // in Camera-Relative space (camera at origin!).
     const std::array<Vec4f, 6>& frustumPlanesCameraRel() const { return frustumPlanes_; }
 
+    // Exact Float64 screen-pixel -> world ray & world point -> physical pixel projection (for Gizmo & Click-Stacking!)
+    void screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3d& outOriginWorld, Vec3d& outDirWorld) const;
+    bool projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth = nullptr) const;
+    f64  worldPerPixelAt(Vec3d worldPos, u32 viewH) const;
+
 private:
     void recomputePose();
     void extractFrustumPlanes();

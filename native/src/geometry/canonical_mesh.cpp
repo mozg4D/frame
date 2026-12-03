@@ -31,7 +31,6 @@ bool detectClosedSolid(const CanonicalMesh& mesh) {
         return ux | (uy << 21) | (uz << 42);
     };
 
-    // Map undirected edge -> signed incidence balance (+1 for a<b, -1 for a>b) and total uses
     struct EdgeCount { i32 balance = 0; u32 uses = 0; };
     std::unordered_map<u64, EdgeCount> edges;
     edges.reserve(triCount * 2);
@@ -41,7 +40,6 @@ bool detectClosedSolid(const CanonicalMesh& mesh) {
         const bool fwd = ka < kb;
         const u64 lo = fwd ? ka : kb;
         const u64 hi = fwd ? kb : ka;
-        // Mix two 63-bit keys into 64-bit hash key
         const u64 key = lo ^ (hi * 0x9e3779b97f4a7c15ull + (lo << 6) + (lo >> 2));
         EdgeCount& ec = edges[key];
         ec.balance += fwd ? 1 : -1;
@@ -66,7 +64,8 @@ bool detectClosedSolid(const CanonicalMesh& mesh) {
 
 u32 appendMeshletsForIndices(MeshletizedMesh& out,
                              const CanonicalMesh& mesh,
-                             const std::vector<u32>& indices) {
+                             const std::vector<u32>& indices,
+                             u8 triMatSlot = 0) {
     const size_t vCount = mesh.positions.size();
     const size_t iCount = indices.size();
     if (vCount == 0 || iCount < 3) return 0;
@@ -101,6 +100,7 @@ u32 appendMeshletsForIndices(MeshletizedMesh& out,
 
     out.meshlets.reserve(out.meshlets.size() + meshletCount);
     out.meshletTriangles.reserve(out.meshletTriangles.size() + iCount / 3);
+    const u32 matBits = static_cast<u32>(triMatSlot) << 24u;
 
     for (size_t m = 0; m < meshletCount; ++m) {
         const meshopt_Meshlet& rm = rawMeshlets[m];
@@ -128,7 +128,7 @@ u32 appendMeshletsForIndices(MeshletizedMesh& out,
             const u32 i0 = rawTris[rm.triangle_offset + t * 3 + 0];
             const u32 i1 = rawTris[rm.triangle_offset + t * 3 + 1];
             const u32 i2 = rawTris[rm.triangle_offset + t * 3 + 2];
-            out.meshletTriangles.push_back(i0 | (i1 << 8) | (i2 << 16));
+            out.meshletTriangles.push_back(i0 | (i1 << 8) | (i2 << 16) | matBits);
         }
     }
 
@@ -162,12 +162,126 @@ void CanonicalMesh::computeSmoothNormals() {
         const u32 i2 = indices[t * 3 + 2];
         const Vec3f e1 = positions[i1] - positions[i0];
         const Vec3f e2 = positions[i2] - positions[i0];
-        const Vec3f fn = cross(e1, e2); // Area-weighted
+        const Vec3f fn = cross(e1, e2);
         normals[i0] = normals[i0] + fn;
         normals[i1] = normals[i1] + fn;
         normals[i2] = normals[i2] + fn;
     }
     for (Vec3f& n : normals) n = normalize(n);
+}
+
+void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
+    const size_t origVCount = positions.size();
+    const size_t triCount   = indices.size() / 3;
+    if (origVCount == 0 || triCount == 0) {
+        normals.assign(origVCount, Vec3f{0.0f, 1.0f, 0.0f});
+        return;
+    }
+
+    const bool useCornerUvs = (cornerUvs.size() == triCount * 3);
+    const bool keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
+    const bool keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
+    const f32  cosThresh    = std::cos(std::clamp(creaseAngleDeg, 0.0f, 180.0f) * (kPiF / 180.0f));
+
+    // 1. Face normals (area-weighted + unit) and vertex -> incident triangle CSR
+    std::vector<Vec3f> faceAreaN(triCount);
+    std::vector<Vec3f> faceUnitN(triCount);
+    std::vector<u32>   incCount(origVCount, 0u);
+
+    for (size_t t = 0; t < triCount; ++t) {
+        const u32 i0 = indices[t * 3 + 0];
+        const u32 i1 = indices[t * 3 + 1];
+        const u32 i2 = indices[t * 3 + 2];
+        if (i0 >= origVCount || i1 >= origVCount || i2 >= origVCount) continue;
+        const Vec3f fn = cross(positions[i1] - positions[i0], positions[i2] - positions[i0]);
+        faceAreaN[t] = fn;
+        const f32 len = length(fn);
+        faceUnitN[t] = len > 1e-18f ? (fn / len) : Vec3f{0.0f, 1.0f, 0.0f};
+        ++incCount[i0];
+        ++incCount[i1];
+        ++incCount[i2];
+    }
+
+    std::vector<u32> incOff(origVCount + 1, 0u);
+    for (size_t v = 0; v < origVCount; ++v) incOff[v + 1] = incOff[v] + incCount[v];
+    std::vector<u32> incTris(incOff.back(), 0u);
+    std::vector<u32> cursor = incOff;
+    for (size_t t = 0; t < triCount; ++t) {
+        for (u32 c = 0; c < 3; ++c) {
+            const u32 v = indices[t * 3 + c];
+            if (v < origVCount) incTris[cursor[v]++] = static_cast<u32>(t);
+        }
+    }
+
+    // 2. Compute smooth-group normal per triangle corner and deduplicate shading aliases per logical vertex
+    std::vector<Vec3f> newPos;
+    std::vector<Vec3f> newNorm;
+    std::vector<Vec2f> newUv;
+    std::vector<u32>   newEdgeFlags;
+    std::vector<u32>   newIdx(triCount * 3, 0u);
+
+    newPos.reserve(origVCount + origVCount / 2);
+    newNorm.reserve(origVCount + origVCount / 2);
+    if (useCornerUvs || keepOrigUvs) newUv.reserve(origVCount + origVCount / 2);
+    if (keepEdgeFlg) newEdgeFlags.reserve(origVCount + origVCount / 2);
+
+    struct AliasEntry {
+        u32   newVertIdx;
+        Vec3f norm;
+        Vec2f uv;
+    };
+    std::vector<std::vector<AliasEntry>> aliases(origVCount);
+
+    for (size_t t = 0; t < triCount; ++t) {
+        const Vec3f fnT = faceUnitN[t];
+        for (u32 c = 0; c < 3; ++c) {
+            const u32 v = indices[t * 3 + c];
+            if (v >= origVCount) continue;
+
+            Vec3f acc{0.0f, 0.0f, 0.0f};
+            const u32 beg = incOff[v];
+            const u32 end = incOff[v + 1];
+            for (u32 k = beg; k < end; ++k) {
+                const u32 t2 = incTris[k];
+                if (t2 == t || dot(fnT, faceUnitN[t2]) >= cosThresh - 1e-5f) {
+                    acc = acc + faceAreaN[t2];
+                }
+            }
+            const f32 accLen = length(acc);
+            const Vec3f cornerN = accLen > 1e-18f ? (acc / accLen) : fnT;
+            const Vec2f cornerUv = useCornerUvs ? cornerUvs[t * 3 + c] : (keepOrigUvs ? uvs[v] : Vec2f{0.0f, 0.0f});
+
+            // Reuse existing shading alias at logical vertex `v` if normal & UV match within epsilon
+            u32 matchedIdx = kInvalidU32;
+            auto& list = aliases[v];
+            for (const AliasEntry& a : list) {
+                if (dot(a.norm, cornerN) > 0.99985f &&
+                    (!useCornerUvs || (std::abs(a.uv.x - cornerUv.x) < 1e-5f && std::abs(a.uv.y - cornerUv.y) < 1e-5f))) {
+                    matchedIdx = a.newVertIdx;
+                    break;
+                }
+            }
+
+            if (matchedIdx == kInvalidU32) {
+                matchedIdx = static_cast<u32>(newPos.size());
+                newPos.push_back(positions[v]);
+                newNorm.push_back(cornerN);
+                if (useCornerUvs || keepOrigUvs) newUv.push_back(cornerUv);
+                if (keepEdgeFlg) newEdgeFlags.push_back(vertexEdgeFlags[v]);
+                list.push_back({matchedIdx, cornerN, cornerUv});
+            }
+            newIdx[t * 3 + c] = matchedIdx;
+        }
+    }
+
+    positions = std::move(newPos);
+    normals   = std::move(newNorm);
+    if (useCornerUvs || keepOrigUvs) {
+        uvs = std::move(newUv);
+        if (useCornerUvs) hasAuthoredUv = true;
+    }
+    if (keepEdgeFlg) vertexEdgeFlags = std::move(newEdgeFlags);
+    indices = std::move(newIdx);
 }
 
 MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
@@ -176,9 +290,12 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     const size_t iCount = mesh.indices.size();
     if (vCount == 0 || iCount < 3) return out;
 
+    const size_t triCount = iCount / 3;
     out.localSphere    = mesh.sphere;
-    out.totalTriangles = static_cast<u32>(iCount / 3);
+    out.totalTriangles = static_cast<u32>(triCount);
     out.isClosedSolid  = detectClosedSolid(mesh);
+    out.hasAuthoredUv  = mesh.hasAuthoredUv;
+    out.materialTable  = mesh.materialPalette;
 
     // 1. Pack canonical GPU vertices once (shared across LOD0 and compact LOD1!)
     out.vertices.resize(vCount);
@@ -194,8 +311,32 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
         gv.pad        = 0;
     }
 
-    // 2. Exact canonical LOD0 meshlets
-    out.lod0MeshletCount = appendMeshletsForIndices(out, mesh, mesh.indices);
+    // 2. Exact canonical LOD0 meshlets (preserving per-triangle material mask slots in bits [24..31]!)
+    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount) && !mesh.materialPalette.empty();
+    if (!hasTriMats) {
+        out.lod0MeshletCount = appendMeshletsForIndices(out, mesh, mesh.indices, 0u);
+    } else {
+        // Group triangles by clamped local material slot (0..255) so meshopt keeps exact per-triangle materials!
+        std::unordered_map<u8, std::vector<u32>> grouped;
+        for (size_t t = 0; t < triCount; ++t) {
+            const u8 slot = static_cast<u8>(std::min<u16>(mesh.triMaterialIds[t], 255u));
+            auto& vec = grouped[slot];
+            vec.push_back(mesh.indices[t * 3 + 0]);
+            vec.push_back(mesh.indices[t * 3 + 1]);
+            vec.push_back(mesh.indices[t * 3 + 2]);
+        }
+        // Deterministic ascending slot order
+        std::vector<u8> slots;
+        slots.reserve(grouped.size());
+        for (const auto& [s, _] : grouped) slots.push_back(s);
+        std::sort(slots.begin(), slots.end());
+
+        u32 totalLod0 = 0;
+        for (u8 slot : slots) {
+            totalLod0 += appendMeshletsForIndices(out, mesh, grouped[slot], slot);
+        }
+        out.lod0MeshletCount = totalLod0;
+    }
 
     // 3. Optional source-owned silhouette proxy LOD1 (1 compact meshlet for sub-10px Solid viewport draws!)
     // Uses exact original vertices; Picking, Wireframe, Curvature, Path Tracer & Export always use LOD0.
@@ -217,7 +358,7 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
         if (lod1IndexCount >= 12 && lod1IndexCount < iCount / 2) {
             lod1Indices.resize(lod1IndexCount);
             out.lod1MeshletOffset = static_cast<u32>(out.meshlets.size());
-            out.lod1MeshletCount  = appendMeshletsForIndices(out, mesh, lod1Indices);
+            out.lod1MeshletCount  = appendMeshletsForIndices(out, mesh, lod1Indices, 0u);
         }
     }
 

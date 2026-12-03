@@ -94,6 +94,7 @@ target_link_libraries(frame_scene PUBLIC frame_core)
 add_library(frame_geometry STATIC
     src/geometry/canonical_mesh.cpp
     src/geometry/primitives.cpp
+    src/geometry/rmf_ribbon_plan.cpp
     src/geometry/spline_patch.cpp
 )
 target_include_directories(frame_geometry PUBLIC src)
@@ -105,6 +106,14 @@ add_library(frame_io STATIC
 )
 target_include_directories(frame_io PUBLIC src)
 target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
+
+add_library(frame_editor STATIC
+    src/editor/command_bus.cpp
+    src/editor/transform_gizmo.cpp
+    src/editor/selection_tools.cpp
+)
+target_include_directories(frame_editor PUBLIC src)
+target_link_libraries(frame_editor PUBLIC frame_core frame_scene frame_geometry)
 
 # =============================================================================
 # Windows / DirectX 12 Engine Libraries (No RHI wrapper - Direct DX12 Agility 621)
@@ -128,11 +137,14 @@ target_link_libraries(frame_gpu PUBLIC
     user32.lib
     gdi32.lib
     dwmapi.lib
+    comdlg32.lib
     "${FRAME_WINPIX_DIR}/bin/x64/WinPixEventRuntime.lib"
 )
 target_compile_definitions(frame_gpu PUBLIC USE_PIX=1)
 
 add_library(frame_render STATIC
+    src/render/gpu_spline_patch.cpp
+    src/render/material_system.cpp
     src/render/visbuf_renderer.cpp
 )
 target_include_directories(frame_render PUBLIC src)
@@ -140,9 +152,12 @@ target_link_libraries(frame_render PUBLIC
     frame_gpu
     frame_scene
     frame_geometry
+    windowscodecs.lib
+    ole32.lib
 )
 
 add_library(frame_ui STATIC
+    src/ui/editor_ui.cpp
     src/ui/text_atlas.cpp
     src/ui/ui_renderer.cpp
     src/ui/yoga_ui.cpp
@@ -150,6 +165,8 @@ add_library(frame_ui STATIC
 target_include_directories(frame_ui PUBLIC src)
 target_link_libraries(frame_ui PUBLIC
     frame_gpu
+    frame_render
+    frame_editor
     frame_yoga
     dwrite.lib
     d2d1.lib
@@ -183,10 +200,20 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
     ENTRY csVisBufShade PROFILE cs_6_6 OUTPUT_NAME visbuf_shade DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pick.slang"
     ENTRY csPick PROFILE cs_6_6 OUTPUT_NAME pick DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/marquee.slang"
+    ENTRY csMarqueeClear PROFILE cs_6_6 OUTPUT_NAME marquee_clear DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/marquee.slang"
+    ENTRY csMarqueeSelect PROFILE cs_6_6 OUTPUT_NAME marquee_select DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
     ENTRY vsUiQuad PROFILE vs_6_6 OUTPUT_NAME ui_vs DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
     ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
+    ENTRY csPrepEdges PROFILE cs_6_6 OUTPUT_NAME rmf_prep_edges DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
+    ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
+    ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_SHARED_DEPS})
 
 # Dual-target Shared Slang -> DXIL + WebGPU WGSL exports (BRDF / Smart Glass / Smart SSS / AgX / Curvature)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
@@ -230,6 +257,8 @@ target_link_libraries(frame_native PRIVATE
     frame_render
     frame_ui
     frame_io
+    frame_editor
+    comdlg32.lib
 )
 add_dependencies(frame_native frame_shaders)
 frame_deploy_runtime_dlls(frame_native)
@@ -242,6 +271,7 @@ target_link_libraries(frame_tests PRIVATE
     frame_scene
     frame_geometry
     frame_io
+    frame_editor
     frame_gpu
     frame_render
 )

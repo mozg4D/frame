@@ -122,4 +122,53 @@ void ViewportCamera::extractFrustumPlanes() {
     frustumPlanes_[5] = normPlane({r2.x, r2.y, r2.z, r2.w});
 }
 
+void ViewportCamera::screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3d& outOriginWorld, Vec3d& outDirWorld) const {
+    const f64 w = std::max(static_cast<f64>(viewW), 1.0);
+    const f64 h = std::max(static_cast<f64>(viewH), 1.0);
+    const f64 ndcX = (static_cast<f64>(px) / w) * 2.0 - 1.0;
+    const f64 ndcY = 1.0 - (static_cast<f64>(py) / h) * 2.0;
+    const f64 tanHalfY = std::tan(static_cast<f64>(fovYRad_) * 0.5);
+    const f64 aspect   = w / h;
+
+    const Vec3d r{right_.x, right_.y, right_.z};
+    const Vec3d u{up_.x, up_.y, up_.z};
+    const Vec3d f{forward_.x, forward_.y, forward_.z};
+
+    outOriginWorld = positionWorld_;
+    outDirWorld    = normalize(f + r * (ndcX * aspect * tanHalfY) + u * (ndcY * tanHalfY));
+}
+
+bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth) const {
+    const Vec3d rel = worldPos - positionWorld_;
+    const Vec3d r{right_.x, right_.y, right_.z};
+    const Vec3d u{up_.x, up_.y, up_.z};
+    const Vec3d f{forward_.x, forward_.y, forward_.z};
+
+    const f64 vx = dot(rel, r);
+    const f64 vy = dot(rel, u);
+    const f64 vz = dot(rel, f); // Positive depth in front of camera
+    if (outViewDepth) *outViewDepth = static_cast<f32>(vz);
+    if (vz <= 1e-5) return false;
+
+    const f64 w = std::max(static_cast<f64>(viewW), 1.0);
+    const f64 h = std::max(static_cast<f64>(viewH), 1.0);
+    const f64 tanHalfY = std::tan(static_cast<f64>(fovYRad_) * 0.5);
+    const f64 aspect   = w / h;
+
+    const f64 ndcX = vx / (vz * tanHalfY * aspect);
+    const f64 ndcY = vy / (vz * tanHalfY);
+    outPx = {
+        static_cast<f32>((ndcX * 0.5 + 0.5) * w),
+        static_cast<f32>((0.5 - ndcY * 0.5) * h)
+    };
+    return true;
+}
+
+f64 ViewportCamera::worldPerPixelAt(Vec3d worldPos, u32 viewH) const {
+    const Vec3d rel = worldPos - positionWorld_;
+    const Vec3d f{forward_.x, forward_.y, forward_.z};
+    const f64 depth = std::max(dot(rel, f), static_cast<f64>(nearPlane_));
+    return (2.0 * depth * std::tan(static_cast<f64>(fovYRad_) * 0.5)) / std::max(static_cast<f64>(viewH), 1.0);
+}
+
 } // namespace frame

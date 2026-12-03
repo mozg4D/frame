@@ -3,6 +3,8 @@
 
 // Single-pass Visibility Buffer Shading Compute Shader:
 // - Unified Shared Slang PBR GGX + Multi-Scattering + Smart Glass / Smart SSS + AgX (SYNC-003)
+// - Full 20-parameter Frame Materials + SM 6.6 Bindless Textures + Per-Triangle K.faces masks
+// - Authored face-varying UV & exact Frame Cubic Triplanar UV projection with analytic SampleGrad
 // - Exact analytic perspective-correct barycentrics & physical-pixel wireframe derivatives
 // - Live Weingarten Surface Curvature heatmap mode (shared/frame_curvature.slang)
 // - Exact per-pixel Motion Vectors (DLSS-RR ready!)
@@ -44,17 +46,107 @@ inline BaryDeriv computeBarycentrics(float4 c0, float4 c1, float4 c2, float2 pix
     return res;
 }
 
-inline float3 evalStudioLighting(float3 N, float3 V, float3 albedo, float roughness, float metallic, uint matType) {
-    FrameMaterialParams mat;
-    mat.base         = albedo;
-    mat.rough        = clamp(roughness, 0.02f, 1.0f);
-    mat.metal        = saturate(metallic);
-    mat.ior          = 1.5f;
-    mat.transmission = (matType == 1u) ? 0.85f : 0.0f;
-    mat.sss          = (matType == 2u) ? 0.85f : 0.0f;
-    mat.isClosed     = true;
+// --- Frame Cubic Triplanar UV Projection (exact match to index.html lines 35535-35547) ---
+inline float3 cubeWeights(float3 n) {
+    float3 a = abs(normalize(n));
+    float m = max(a.x, max(a.y, a.z));
+    float3 w = smoothstep(float3(m - 0.025f, m - 0.025f, m - 0.025f), float3(m, m, m), a);
+    return w / max(w.x + w.y + w.z, 1e-6f);
+}
 
-    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo, mat.metal);
+inline float2 cubeAxisUV(float3 p, float3 n, uint axis) {
+    if (axis == 0u) return float2(n.x < 0.0f ? p.z : -p.z, -p.y) + 0.5f;
+    if (axis == 1u) return float2(p.x, n.y < 0.0f ? -p.z : p.z) + 0.5f;
+    return float2(n.z < 0.0f ? -p.x : p.x, -p.y) + 0.5f;
+}
+
+inline float2 cubeAxisUVDeriv(float3 dp, float3 n, uint axis) {
+    if (axis == 0u) return float2(n.x < 0.0f ? dp.z : -dp.z, -dp.y);
+    if (axis == 1u) return float2(dp.x, n.y < 0.0f ? -dp.z : dp.z);
+    return float2(n.z < 0.0f ? -dp.x : dp.x, -dp.y);
+}
+
+inline float3 srgbToLinear(float3 c) {
+    return pow(max(c, float3(0.0f, 0.0f, 0.0f)), float3(2.2f, 2.2f, 2.2f));
+}
+
+inline float mapChannel(float4 s, uint ch) {
+    if (ch == 0u) return s.r;
+    if (ch == 1u) return s.g;
+    if (ch == 2u) return s.b;
+    if (ch == 3u) return s.a;
+    return dot(s.rgb, float3(0.299f, 0.587f, 0.114f)) * s.a;
+}
+
+inline float4 sampleBindlessRaw(uint srvIdx, bool hasUv, float2 uv, float2 uvDdx, float2 uvDdy,
+                                float3 localP, float3 localPDdx, float3 localPDdy, float3 localN) {
+    Texture2D<float4> tex = ResourceDescriptorHeap[srvIdx];
+    if (hasUv) {
+        return tex.SampleGrad(gSampLinearWrap, uv, uvDdx, uvDdy);
+    }
+    float3 w = cubeWeights(localN);
+    float4 acc = float4(0, 0, 0, 0);
+    [unroll]
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        float wa = (axis == 0u) ? w.x : ((axis == 1u) ? w.y : w.z);
+        if (wa > 0.0005f) {
+            float2 cuv = cubeAxisUV(localP, localN, axis);
+            float2 cdx = cubeAxisUVDeriv(localPDdx, localN, axis);
+            float2 cdy = cubeAxisUVDeriv(localPDdy, localN, axis);
+            acc += tex.SampleGrad(gSampLinearWrap, cuv, cdx, cdy) * wa;
+        }
+    }
+    return acc;
+}
+
+inline float4 sampleBindlessColor(uint srvIdx, bool hasUv, float2 uv, float2 uvDdx, float2 uvDdy,
+                                  float3 localP, float3 localPDdx, float3 localPDdy, float3 localN) {
+    float4 s = sampleBindlessRaw(srvIdx, hasUv, uv, uvDdx, uvDdy, localP, localPDdx, localPDdy, localN);
+    return float4(srgbToLinear(s.rgb), s.a);
+}
+
+inline float3 perturbWorldNormal(float3 N, float3 pDdx, float3 pDdy, float2 uvDdx, float2 uvDdy, float3 q, float strength) {
+    float det = uvDdx.x * uvDdy.y - uvDdx.y * uvDdy.x;
+    if (abs(det) < 1e-12f) return N;
+    float invDet = rcp(det);
+    float3 t = (pDdx * uvDdy.y - pDdy * uvDdx.y) * invDet;
+    float3 b = (pDdy * uvDdx.x - pDdx * uvDdy.x) * invDet;
+    float3 tang = t - N * dot(N, t);
+    if (dot(tang, tang) < 1e-20f) return N;
+    float3 T = normalize(tang);
+    float3 B = cross(N, T) * (dot(cross(N, T), b) > 0.0f ? 1.0f : -1.0f);
+    return normalize(T * (q.x * strength) + B * (q.y * strength) + N * q.z);
+}
+
+inline float3 sampleBindlessNormal(uint srvIdx, float3 worldN, bool hasUv,
+                                   float2 uv, float2 uvDdx, float2 uvDdy,
+                                   float3 localP, float3 localPDdx, float3 localPDdy, float3 localN,
+                                   float3 worldPDdx, float3 worldPDdy,
+                                   float strength, float normalY) {
+    Texture2D<float4> tex = ResourceDescriptorHeap[srvIdx];
+    if (hasUv) {
+        float3 q = (tex.SampleGrad(gSampLinearWrap, uv, uvDdx, uvDdy).rgb * 2.0f - 1.0f) * float3(1.0f, normalY, 1.0f);
+        return perturbWorldNormal(worldN, worldPDdx, worldPDdy, uvDdx, uvDdy, q, strength);
+    }
+    float3 w = cubeWeights(localN);
+    float3 res = float3(0, 0, 0);
+    [unroll]
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        float wa = (axis == 0u) ? w.x : ((axis == 1u) ? w.y : w.z);
+        if (wa > 0.0005f) {
+            float2 cuv = cubeAxisUV(localP, localN, axis);
+            float2 cdx = cubeAxisUVDeriv(localPDdx, localN, axis);
+            float2 cdy = cubeAxisUVDeriv(localPDdy, localN, axis);
+            float3 q = (tex.SampleGrad(gSampLinearWrap, cuv, cdx, cdy).rgb * 2.0f - 1.0f) * float3(1.0f, -normalY, 1.0f);
+            res += perturbWorldNormal(worldN, worldPDdx, worldPDdy, cdx, cdy, q, strength) * wa;
+        }
+    }
+    float len2 = dot(res, res);
+    return len2 > 1e-12f ? (res * rsqrt(len2)) : worldN;
+}
+
+inline float3 evalStudioLighting(FrameMaterialParams mat, float3 N, float3 V, float ao, float3 emissive) {
+    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), mat.base, mat.metal);
     float3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), 0.001f);
 
@@ -76,23 +168,25 @@ inline float3 evalStudioLighting(float3 N, float3 V, float3 albedo, float roughn
 
     // Hemisphere ambient + specular environment reflection (with Smart Glass Fresnel when transmissive)
     float hemi = N.y * 0.5f + 0.5f;
-    float3 envDiff = lerp(float3(0.11f, 0.12f, 0.14f), float3(0.34f, 0.38f, 0.44f), hemi);
+    float3 envDiff = lerp(float3(0.11f, 0.12f, 0.14f), float3(0.34f, 0.38f, 0.44f), hemi) * ao;
     float specHemi = saturate(R.y * 0.5f + 0.5f);
-    float3 envSpec = lerp(float3(0.08f, 0.09f, 0.11f), float3(0.52f, 0.58f, 0.68f), pow(specHemi, 2.0f));
+    float3 envSpec = lerp(float3(0.08f, 0.09f, 0.11f), float3(0.52f, 0.58f, 0.68f), pow(specHemi, 2.0f)) * (0.35f + 0.65f * ao);
     float3 Fenv = F0 + (max(float3(1.0f - mat.rough, 1.0f - mat.rough, 1.0f - mat.rough), F0) - F0) * pow(1.0f - NdotV, 5.0f);
-    if (mat.transmission > 0.0f) {
+    if (mat.transmission > 0.01f) {
         float fg = evalSmartGlassFresnel(NdotV, mat.ior, true, mat.isClosed);
-        float3 transTint = lerp(float3(0.20f, 0.24f, 0.29f), albedo, 0.35f) * (1.0f - fg);
-        total += transTint * (1.0f - mat.metal) + float3(fg, fg, fg) * envSpec * 1.4f;
+        float3 transTint = lerp(float3(0.20f, 0.24f, 0.29f), mat.base, 0.35f) * (1.0f - fg);
+        total += lerp(
+            (1.0f - mat.metal) * mat.base * envDiff + Fenv * envSpec * (1.0f - mat.rough * 0.65f),
+            transTint * (1.0f - mat.metal) + float3(fg, fg, fg) * envSpec * 1.4f,
+            mat.transmission);
     } else {
-        total += (1.0f - mat.metal) * albedo * envDiff + Fenv * envSpec * (1.0f - mat.rough * 0.65f);
+        total += (1.0f - mat.metal) * mat.base * envDiff + Fenv * envSpec * (1.0f - mat.rough * 0.65f);
     }
 
-    return total;
+    return total + emissive;
 }
 
 inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDepthRevZ) {
-    // Reconstruct camera-relative ray through pixel
     float2 uv  = pixelCenter * gFrame.viewportSize.zw;
     float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
 
@@ -100,7 +194,6 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
     float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(ndc, 0.01f, 1.0f));
     float3 rayDir = normalize(pFar.xyz / pFar.w - pNear.xyz / pNear.w);
 
-    // Intersect plane y_world = 0 -> y_camRel = -camWorldY
     float camY = gFrame.cameraWorldPosFrac.y;
     if (abs(rayDir.y) < 1e-5f) return baseColor;
     float t = -camY / rayDir.y;
@@ -110,7 +203,6 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
     float4 hitClip = mul(gFrame.viewProjCameraRel, float4(hitRel, 1.0f));
     float  gridRevZ = hitClip.z / hitClip.w;
 
-    // Reverse-Z depth test against opaque geometry!
     if (gridRevZ < sceneDepthRevZ) return baseColor;
 
     float2 worldXZ = gFrame.cameraWorldPosFrac.xz + hitRel.xz;
@@ -119,10 +211,8 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
     fade *= fade;
     if (fade <= 0.001f) return baseColor;
 
-    // Pixel footprint estimate for crisp anti-aliased lines
     float pxWorld = max(dist * gFrame.viewportSize.w * 2.0f * tan(gFrame.prevCameraOffsetGpuOrigin.w * 0.5f), 1e-4f);
 
-    // Minor (1m) and Major (10m) adaptive grid
     float2 g1  = abs(frac(worldXZ - 0.5f) - 0.5f) / pxWorld;
     float  l1  = 1.0f - saturate(min(g1.x, g1.y));
     float2 g10 = abs(frac(worldXZ * 0.1f - 0.5f) - 0.5f) / (pxWorld * 0.1f);
@@ -132,7 +222,6 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
     col = lerp(col, float3(0.24f, 0.26f, 0.29f), l1 * 0.30f * fade * saturate(1.0f - pxWorld * 2.0f));
     col = lerp(col, float3(0.34f, 0.37f, 0.42f), l10 * 0.55f * fade);
 
-    // World X (red) and Z (blue) axes
     float axX = 1.0f - saturate(abs(worldXZ.y) / (pxWorld * 1.4f));
     float axZ = 1.0f - saturate(abs(worldXZ.x) / (pxWorld * 1.4f));
     col = lerp(col, float3(0.85f, 0.25f, 0.28f), axX * 0.85f * fade);
@@ -181,10 +270,11 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     GpuMeshDesc     mesh = meshes[inst.meshIndex];
     GpuMeshlet      ml   = meshlets[mesh.meshletBase + localMeshlet];
 
-    uint packedTri = meshletTris[mesh.meshletTriangleBase + ml.triangleOffset + localTri];
-    uint i0 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & 0xFFu)];
-    uint i1 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & 0xFFu)];
-    uint i2 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & 0xFFu)];
+    uint packedTri  = meshletTris[mesh.meshletTriangleBase + ml.triangleOffset + localTri];
+    uint i0         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & 0xFFu)];
+    uint i1         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & 0xFFu)];
+    uint i2         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & 0xFFu)];
+    uint triMatSlot = (packedTri >> 24u) & 0xFFu;
 
     GpuVertex v0 = vertices[mesh.vertexBase + i0];
     GpuVertex v1 = vertices[mesh.vertexBase + i1];
@@ -215,7 +305,7 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float2 prevUv   = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
     float2 motionUv = prevUv - uv;
 
-    // Interpolate world normal
+    // Interpolate local & world normal
     float3 n0 = unpackOctNormal(v0.octNormal);
     float3 n1 = unpackOctNormal(v1.octNormal);
     float3 n2 = unpackOctNormal(v2.octNormal);
@@ -224,41 +314,139 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float3 V      = normalize(-posRel);
     if (dot(worldN, V) < 0.0f) worldN = -worldN; // Two-sided CAD safety
 
-    float4 baseCol   = unpackRgba8(inst.colorRgba8);
-    float  roughness = float((inst.flagsAndMaterial >> 8u) & 0xFFu) / 255.0f;
-    float  metallic  = float((inst.flagsAndMaterial >> 16u) & 0xFFu) / 255.0f;
-    uint   matType   = (inst.flagsAndMaterial >> 24u) & 0xFFu;
+    // Resolve material: per-triangle K.faces mask -> instance materialId -> fast inline 500k path
+    FrameMaterialParams mat;
+    mat.isClosed = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;
+    float  ao       = 1.0f;
+    float3 emissive = float3(0.0f, 0.0f, 0.0f);
 
-    uint mode = gFrame.counts.z;
-    float3 albedo = baseCol.rgb;
-    if (mode == 2u) {
-        // Meshlet visualization mode (proves 64-tri meshlets & GPU culling!)
-        albedo = hashColor(instIdx * 131u + localMeshlet + 17u);
-        roughness = 0.45f;
-        metallic  = 0.05f;
-        matType   = 0u;
+    uint resolvedMatId = kInvalidVisId;
+    if (triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
+        StructuredBuffer<uint> meshMatTable = ResourceDescriptorHeap[gFrame.bindless3.y];
+        resolvedMatId = meshMatTable[mesh.matTableBase + (triMatSlot - 1u)];
+    } else if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
+        resolvedMatId = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
     }
 
-    float3 lit = evalStudioLighting(worldN, V, albedo, roughness, metallic, matType);
+    if (resolvedMatId != kInvalidVisId && gFrame.bindless3.x != kInvalidVisId && resolvedMatId < gFrame.bindless3.z) {
+        StructuredBuffer<GpuMaterial> materials = ResourceDescriptorHeap[gFrame.bindless3.x];
+        GpuMaterial gm = materials[resolvedMatId];
+
+        mat.base         = gm.baseColorAndEmissive.rgb;
+        mat.rough        = clamp(gm.surfaceParams.x, 0.02f, 1.0f);
+        mat.metal        = saturate(gm.surfaceParams.y);
+        mat.transmission = saturate(1.0f - gm.surfaceParams.z);
+        mat.ior          = max(gm.opticalParams.x, 1.0f);
+        mat.sss          = saturate(gm.opticalParams.y);
+
+        float emmStrength = gm.baseColorAndEmissive.a;
+        if (emmStrength > 0.0f) {
+            emissive = mat.base * emmStrength;
+        }
+
+        if ((gm.flags.x & 1u) != 0u) {
+            bool hasUv = (mesh.lod1CountAndFlags & kMeshHasAuthoredUvFlag) != 0u;
+            float2 aUv  = v0.uv * bd.lambda.x + v1.uv * bd.lambda.y + v2.uv * bd.lambda.z;
+            float2 uvDx = v0.uv * bd.ddx.x + v1.uv * bd.ddx.y + v2.uv * bd.ddx.z;
+            float2 uvDy = v0.uv * bd.ddy.x + v1.uv * bd.ddy.y + v2.uv * bd.ddy.z;
+
+            float3 localP   = v0.pos * bd.lambda.x + v1.pos * bd.lambda.y + v2.pos * bd.lambda.z;
+            float3 localPDx = v0.pos * bd.ddx.x + v1.pos * bd.ddx.y + v2.pos * bd.ddx.z;
+            float3 localPDy = v0.pos * bd.ddy.x + v1.pos * bd.ddy.y + v2.pos * bd.ddy.z;
+
+            // Color map (slot 0)
+            if (gm.mapSrv0.x != kInvalidVisId) {
+                float4 cSample = sampleBindlessColor(gm.mapSrv0.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                mat.base *= cSample.rgb;
+                if (gm.alphaNormalParams.x == 2.0f && cSample.a < gm.alphaNormalParams.y) {
+                    // Cutout fade toward background
+                    mat.transmission = max(mat.transmission, 1.0f - cSample.a);
+                }
+            }
+            // Opacity map (slot 1)
+            if (gm.mapSrv0.y != kInvalidVisId) {
+                float4 oSample = sampleBindlessRaw(gm.mapSrv0.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                float cov = mapChannel(oSample, gm.channels.x);
+                mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cov);
+            }
+            // Emission map (slot 2)
+            if (gm.mapSrv0.z != kInvalidVisId) {
+                float4 eSample = sampleBindlessColor(gm.mapSrv0.z, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                emissive = eSample.rgb * max(emmStrength, 1.0f);
+            }
+            // Combined MetalRough map (slot 3: G=rough, B=metal)
+            if (gm.mapSrv0.w != kInvalidVisId && (gm.mapSrv1.x == kInvalidVisId || gm.mapSrv1.y == kInvalidVisId)) {
+                float4 mr = sampleBindlessRaw(gm.mapSrv0.w, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                if (gm.mapSrv1.x == kInvalidVisId) mat.rough = clamp(mat.rough * mr.g, 0.02f, 1.0f);
+                if (gm.mapSrv1.y == kInvalidVisId) mat.metal = saturate(mat.metal * mr.b);
+            }
+            // Separate Roughness map (slot 4)
+            if (gm.mapSrv1.x != kInvalidVisId) {
+                float4 rSample = sampleBindlessRaw(gm.mapSrv1.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                mat.rough = clamp(mat.rough * mapChannel(rSample, gm.channels.y), 0.02f, 1.0f);
+            }
+            // Separate Metallic map (slot 5)
+            if (gm.mapSrv1.y != kInvalidVisId) {
+                float4 mSample = sampleBindlessRaw(gm.mapSrv1.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                mat.metal = saturate(mat.metal * mapChannel(mSample, gm.channels.z));
+            }
+            // Normal map (slot 6)
+            if (gm.mapSrv1.z != kInvalidVisId && gm.surfaceParams.w > 0.001f) {
+                float3 wPDx = p0Rel * bd.ddx.x + p1Rel * bd.ddx.y + p2Rel * bd.ddx.z;
+                float3 wPDy = p0Rel * bd.ddy.x + p1Rel * bd.ddy.y + p2Rel * bd.ddy.z;
+                worldN = sampleBindlessNormal(gm.mapSrv1.z, worldN, hasUv, aUv, uvDx, uvDy,
+                                              localP, localPDx, localPDy, localN, wPDx, wPDy,
+                                              gm.surfaceParams.w, gm.alphaNormalParams.w);
+            }
+            // AO map (slot 7)
+            if (gm.mapSrv1.w != kInvalidVisId) {
+                float4 aoSample = sampleBindlessRaw(gm.mapSrv1.w, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                ao = lerp(1.0f, mapChannel(aoSample, gm.channels.w), gm.opticalParams.w);
+            }
+        }
+    } else {
+        // Fast inline 500k procedural material path (zero extra buffer reads!)
+        float4 baseCol   = unpackRgba8(inst.colorRgba8);
+        float  roughness = float((inst.flagsAndMaterial >> 8u) & 0xFFu) / 255.0f;
+        float  metallic  = float((inst.flagsAndMaterial >> 16u) & 0xFFu) / 255.0f;
+        uint   matType   = (inst.flagsAndMaterial >> 24u) & 0xFFu;
+
+        mat.base         = baseCol.rgb;
+        mat.rough        = clamp(roughness, 0.02f, 1.0f);
+        mat.metal        = saturate(metallic);
+        mat.ior          = 1.5f;
+        mat.transmission = (matType == 1u) ? 0.85f : 0.0f;
+        mat.sss          = (matType == 2u) ? 0.85f : 0.0f;
+    }
+
+    uint mode = gFrame.counts.z;
+    if (mode == 2u) {
+        // Meshlet visualization mode (proves 64-tri meshlets & GPU culling!)
+        mat.base         = hashColor(instIdx * 131u + localMeshlet + 17u);
+        mat.rough        = 0.45f;
+        mat.metal        = 0.05f;
+        mat.transmission = 0.0f;
+        mat.sss          = 0.0f;
+        emissive         = float3(0, 0, 0);
+        ao               = 1.0f;
+    }
+
+    float3 lit = evalStudioLighting(mat, worldN, V, ao, emissive);
     float3 col = agxToneMap(lit);
 
     // Solid + Wire mode (analytic physical-pixel barycentric derivatives — zero extra geometry pass!)
     if (mode == 1u) {
-        // Exact physical-pixel edge distance from analytic derivatives
         float3 grad = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
         float3 distPx = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
         float minEdge = min(min(distPx.x, distPx.y), distPx.z);
-        // Attenuate dense micro-triangles smoothly (matching Frame's plainSurfaceWire contract!)
         float triScale = saturate(min(min(rcp(max(grad.x, 1e-5f)), rcp(max(grad.y, 1e-5f))), rcp(max(grad.z, 1e-5f))) * 0.14f);
         float wireAlpha = (1.0f - smoothstep(0.45f, 1.35f, minEdge)) * 0.55f * triScale;
         float luma = dot(col, float3(0.299f, 0.587f, 0.114f));
         float3 wireColor = luma > 0.45f ? float3(0.06f, 0.07f, 0.09f) : float3(0.86f, 0.90f, 0.95f);
         col = lerp(col, wireColor, wireAlpha);
     } else if (mode == 3u) {
-        // Motion Vectors debug mode
         col = float3(abs(motionUv) * 25.0f, 0.08f);
     } else if (mode == 4u) {
-        // Live Surface Curvature Bend mode (shared/frame_curvature.slang: Weingarten II + affine transform)
         CurvTriII triII = curvTriII(v0.pos, v1.pos, v2.pos, n0, n1, n2, 1e-12f, 0.0f);
         float bendWorld = 0.0f;
         if (triII.valid != 0u) {
@@ -266,25 +454,25 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
             float3 a0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
             float3 a1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
             float3 a2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
-            float3 c0 = cross(a1, a2);
-            float3 c1 = cross(a2, a0);
-            float3 c2 = cross(a0, a1);
-            float det = dot(a0, c0);
+            float3 c0m = cross(a1, a2);
+            float3 c1m = cross(a2, a0);
+            float3 c2m = cross(a0, a1);
+            float det = dot(a0, c0m);
             float invDet = abs(det) > 1e-20f ? (1.0f / det) : 1.0f;
-            float2 wm = curvTransformMetrics(eig.x, eig.y, eig.z, triII.nT, a0, a1, a2, c0 * invDet, c1 * invDet, c2 * invDet);
+            float2 wm = curvTransformMetrics(eig.x, eig.y, eig.z, triII.nT, a0, a1, a2, c0m * invDet, c1m * invDet, c2m * invDet);
             bendWorld = wm.x;
         }
         float shadeMod = 0.65f + 0.35f * saturate(dot(worldN, V));
         col = curvHeatmap(1.0f - exp(-bendWorld * 0.45f)) * shadeMod;
     }
 
-    // Selection & Hover presentation (Frame accent cyan/amber)
+    // Selection & Hover presentation (subtle Frame accent rim preserving live material editing)
     if ((inst.flagsAndMaterial & kEntitySelected) != 0u) {
-        float rim = pow(1.0f - saturate(dot(worldN, V)), 2.2f);
-        col = lerp(col, float3(0.22f, 0.78f, 1.0f), 0.28f + rim * 0.45f);
+        float rim = pow(1.0f - saturate(dot(worldN, V)), 2.6f);
+        col = lerp(col, float3(0.26f, 0.78f, 1.0f), 0.04f + rim * 0.36f);
     } else if ((inst.flagsAndMaterial & kEntityHovered) != 0u) {
-        float rim = pow(1.0f - saturate(dot(worldN, V)), 2.5f);
-        col = lerp(col, float3(1.0f, 0.75f, 0.25f), 0.16f + rim * 0.30f);
+        float rim = pow(1.0f - saturate(dot(worldN, V)), 2.8f);
+        col = lerp(col, float3(1.0f, 0.78f, 0.28f), 0.03f + rim * 0.24f);
     }
 
     // Composite world grid over geometry where grid is closer than surface

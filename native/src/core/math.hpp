@@ -179,12 +179,146 @@ struct Mat4d {
 
     Vec3d translationVec() const { return {m[12], m[13], m[14]}; }
 
+    Vec3d transformVector(Vec3d v) const {
+        return {
+            m[0] * v.x + m[4] * v.y + m[8]  * v.z,
+            m[1] * v.x + m[5] * v.y + m[9]  * v.z,
+            m[2] * v.x + m[6] * v.y + m[10] * v.z
+        };
+    }
+
+    Vec3d columnLengths() const {
+        return {
+            std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]),
+            std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]),
+            std::sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])
+        };
+    }
+
     // Maximum column Euclidean length (conservative upper bound on linear scale)
     f64 maxAxisScale() const {
-        const f64 sx = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
-        const f64 sy = std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
-        const f64 sz = std::sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
-        return std::max({sx, sy, sz});
+        const Vec3d s = columnLengths();
+        return std::max({s.x, s.y, s.z});
+    }
+
+    // Exact Float64 axis-angle rotation (Rodrigues)
+    static Mat4d rotationAxisAngle(Vec3d axis, f64 rad) {
+        const Vec3d u = normalize(axis);
+        const f64 c = std::cos(rad);
+        const f64 s = std::sin(rad);
+        const f64 t = 1.0 - c;
+        Mat4d r{};
+        r.m[0]  = t * u.x * u.x + c;
+        r.m[1]  = t * u.x * u.y + s * u.z;
+        r.m[2]  = t * u.x * u.z - s * u.y;
+        r.m[4]  = t * u.x * u.y - s * u.z;
+        r.m[5]  = t * u.y * u.y + c;
+        r.m[6]  = t * u.y * u.z + s * u.x;
+        r.m[8]  = t * u.x * u.z + s * u.y;
+        r.m[9]  = t * u.y * u.z - s * u.x;
+        r.m[10] = t * u.z * u.z + c;
+        return r;
+    }
+
+    // Exact Float64 affine inverse (preserves non-uniform scale, reflection & shear!)
+    static Mat4d inverseAffine(const Mat4d& a) {
+        const Vec3d c0{a.m[0], a.m[1], a.m[2]};
+        const Vec3d c1{a.m[4], a.m[5], a.m[6]};
+        const Vec3d c2{a.m[8], a.m[9], a.m[10]};
+        const Vec3d r0 = cross(c1, c2);
+        const Vec3d r1 = cross(c2, c0);
+        const Vec3d r2 = cross(c0, c1);
+        const f64 det = dot(c0, r0);
+        if (std::abs(det) < 1e-30) return identity();
+        const f64 invDet = 1.0 / det;
+        Mat4d inv{};
+        // Rows of adjugate divided by det = rows of A^{-1} -> write into columns
+        inv.m[0] = r0.x * invDet; inv.m[4] = r0.y * invDet; inv.m[8]  = r0.z * invDet;
+        inv.m[1] = r1.x * invDet; inv.m[5] = r1.y * invDet; inv.m[9]  = r1.z * invDet;
+        inv.m[2] = r2.x * invDet; inv.m[6] = r2.y * invDet; inv.m[10] = r2.z * invDet;
+        const Vec3d t = a.translationVec();
+        const Vec3d invT = inv.transformVector({-t.x, -t.y, -t.z});
+        inv.m[12] = invT.x;
+        inv.m[13] = invT.y;
+        inv.m[14] = invT.z;
+        return inv;
+    }
+
+    // Higham iterative Float64 polar decomposition of upper-left 3x3 -> pure right-handed orthonormal rotation Q
+    // (Frame contract: supplies orthonormal gizmo basis without accumulating shear!)
+    static Mat4d polarDecomposeBasis(const Mat4d& a) {
+        f64 q[9] = {
+            a.m[0], a.m[1], a.m[2],
+            a.m[4], a.m[5], a.m[6],
+            a.m[8], a.m[9], a.m[10]
+        };
+        const Vec3d c0{q[0], q[1], q[2]};
+        const Vec3d c1{q[3], q[4], q[5]};
+        const Vec3d c2{q[6], q[7], q[8]};
+        const f64 det0 = dot(c0, cross(c1, c2));
+        if (std::abs(det0) < 1e-24) return identity();
+        if (det0 < 0.0) {
+            // Flip reflection so polar basis stays right-handed (det = +1)
+            for (f64& v : q) v = -v;
+        }
+        // Normalize Frobenius norm for rapid quadratic convergence
+        f64 normF = 0.0;
+        for (f64 v : q) normF += v * v;
+        if (normF > 1e-30) {
+            const f64 invS = std::sqrt(3.0 / normF);
+            for (f64& v : q) v *= invS;
+        }
+        for (int iter = 0; iter < 12; ++iter) {
+            const Vec3d k0{q[0], q[1], q[2]};
+            const Vec3d k1{q[3], q[4], q[5]};
+            const Vec3d k2{q[6], q[7], q[8]};
+            const Vec3d adj0 = cross(k1, k2);
+            const Vec3d adj1 = cross(k2, k0);
+            const Vec3d adj2 = cross(k0, k1);
+            const f64 det = dot(k0, adj0);
+            if (std::abs(det) < 1e-24) break;
+            const f64 invDet = 1.0 / det;
+            // Q^{-T} has columns adj0/det, adj1/det, adj2/det!
+            const f64 invT[9] = {
+                adj0.x * invDet, adj0.y * invDet, adj0.z * invDet,
+                adj1.x * invDet, adj1.y * invDet, adj1.z * invDet,
+                adj2.x * invDet, adj2.y * invDet, adj2.z * invDet
+            };
+            f64 diff = 0.0;
+            for (int i = 0; i < 9; ++i) {
+                const f64 next = 0.5 * (q[i] + invT[i]);
+                diff += std::abs(next - q[i]);
+                q[i] = next;
+            }
+            if (diff < 1e-13) break;
+        }
+        // Final Gram-Schmidt polish to guarantee exact orthogonality
+        Vec3d x = normalize(Vec3d{q[0], q[1], q[2]});
+        Vec3d y = normalize(Vec3d{q[3], q[4], q[5]} - x * dot(Vec3d{q[3], q[4], q[5]}, x));
+        Vec3d z = normalize(cross(x, y));
+        Mat4d out{};
+        out.m[0] = x.x; out.m[1] = x.y; out.m[2]  = x.z;
+        out.m[4] = y.x; out.m[5] = y.y; out.m[6]  = y.z;
+        out.m[8] = z.x; out.m[9] = z.y; out.m[10] = z.z;
+        return out;
+    }
+
+    // Extracts XYZ Euler angles (radians) from polar-decomposed orthonormal rotation matching Mat4d::trs(t, euler, s)
+    static Vec3d extractEulerXYZ(const Mat4d& a) {
+        const Mat4d r = polarDecomposeBasis(a);
+        // R = Rz * Ry * Rx => r.m[2] = -sin(ry), r.m[0] = cos(rz)cos(ry), r.m[1] = sin(rz)cos(ry),
+        // r.m[6] = sin(rx)cos(ry), r.m[10] = cos(rx)cos(ry)
+        const f64 sy = std::clamp(-r.m[2], -1.0, 1.0);
+        const f64 ry = std::asin(sy);
+        f64 rx = 0.0, rz = 0.0;
+        if (std::abs(std::cos(ry)) > 1e-6) {
+            rx = std::atan2(r.m[6], r.m[10]);
+            rz = std::atan2(r.m[1], r.m[0]);
+        } else {
+            rx = std::atan2(-r.m[9], r.m[5]);
+            rz = 0.0;
+        }
+        return {rx, ry, rz};
     }
 };
 

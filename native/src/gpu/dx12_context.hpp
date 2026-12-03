@@ -184,8 +184,9 @@ public:
                                const wchar_t* debugName = nullptr);
     void destroyTexture(GpuTexture& tex);
 
-    // Synchronous upload helper (for mesh/asset initialization)
+    // Synchronous upload helpers (for mesh/texture asset initialization)
     void uploadBufferDataSync(GpuBuffer& dstBuffer, u64 dstOffset, const void* data, u64 sizeBytes);
+    void uploadTexture2DMipsSync(GpuTexture& dstTex, std::span<const std::span<const u8>> mipRgba8Data);
 
     // Shader DXIL loader helper
     static std::vector<u8> loadShaderBinary(const std::filesystem::path& path);

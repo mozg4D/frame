@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "gpu/dx12_context.hpp"
+#include "render/material_system.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -91,7 +92,8 @@ public:
                         u32 cursorX,
                         u32 cursorY,
                         f32 timeSec,
-                        bool enableAutoLod = false);
+                        bool enableAutoLod = false,
+                        const MaterialSystem* materials = nullptr);
 
     // Reads completed pick result and GPU cull stats from the previous frame slot (zero stall!).
     void readCompletedReadbacks(u32 frameIdx);
@@ -101,6 +103,14 @@ public:
 
     // Synchronously reads back `targets.colorTex` into RGBA8 CPU memory (for automated tests/screenshots).
     std::vector<u8> readbackColorRgbaSync(ViewportTargets& targets);
+
+    // GPU Marquee Selection directly over the 64-bit Visibility Buffer inside [minX..maxX, minY..maxY].
+    std::vector<EntityId> marqueeSelectSync(ViewportTargets& targets,
+                                            u32 minX,
+                                            u32 minY,
+                                            u32 maxX,
+                                            u32 maxY,
+                                            u32 instanceCount);
 
 private:
     void createPipelines(const std::filesystem::path& shaderDir);
@@ -118,6 +128,8 @@ private:
     gpu::ComPtr<ID3D12PipelineState> psoHizDownsample_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufShade_;
     gpu::ComPtr<ID3D12PipelineState> psoPick_;
+    gpu::ComPtr<ID3D12PipelineState> psoMarqueeClear_;
+    gpu::ComPtr<ID3D12PipelineState> psoMarqueeSelect_;
 
     gpu::ComPtr<ID3D12CommandSignature> cmdSigDispatchMesh_;
     gpu::ComPtr<ID3D12CommandSignature> cmdSigDispatchCompute_;
@@ -128,6 +140,7 @@ private:
     gpu::GpuBuffer meshletsBuf_;
     gpu::GpuBuffer meshletVertsBuf_;
     gpu::GpuBuffer meshletTrisBuf_;
+    gpu::GpuBuffer meshMatTableBuf_;
 
     // Instance buffer (up to 1,048,576 instances = 80 MB capacity)
     gpu::GpuBuffer instancesBuf_;
@@ -145,6 +158,13 @@ private:
     gpu::GpuBuffer indirectArgsBuf_;  // 80 bytes
     gpu::GpuBuffer zero48Buf_;        // 48 bytes static zeros for fast Clear
     gpu::GpuBuffer pickResultBuf_;    // 32 bytes GPU UAV
+
+    // GPU Marquee selection working buffers (128 KB bitset for 1M instances + 64 KB compacted output)
+    static constexpr u32 kMaxMarqueeInstances = 1048576u;
+    static constexpr u32 kMaxMarqueeResults   = 16383u;
+    gpu::GpuBuffer marqueeBitsBuf_;
+    gpu::GpuBuffer marqueeOutBuf_;
+    gpu::GpuBuffer marqueeReadbackBuf_;
 
     // Per-frame readback buffers (80 bytes: 48B counters + 32B pick result)
     std::array<gpu::GpuBuffer, gpu::kFramesInFlight> readbackBufs_{};

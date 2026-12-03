@@ -1,5 +1,6 @@
 #include "gpu/win32_window.hpp"
 
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <windowsx.h>
 
@@ -186,6 +187,38 @@ void Win32Window::setTitle(const std::wstring& title) {
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 }
 
+bool Win32Window::showOpenHashDialog(HWND owner, std::filesystem::path& outPath) {
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = owner;
+    ofn.lpstrFilter = L"Frame Scene (*.hash)\0*.hash\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile   = fileBuf;
+    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
+    ofn.lpstrTitle  = L"Open Frame HASH Scene";
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    outPath = std::filesystem::path(fileBuf);
+    return true;
+}
+
+bool Win32Window::showSaveHashDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName) {
+    wchar_t fileBuf[MAX_PATH * 4]{};
+    wcsncpy_s(fileBuf, defaultName.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = owner;
+    ofn.lpstrFilter = L"Frame Scene (*.hash)\0*.hash\0All Files (*.*)\0*.*\0";
+    ofn.lpstrDefExt = L"hash";
+    ofn.lpstrFile   = fileBuf;
+    ofn.nMaxFile    = static_cast<DWORD>(_countof(fileBuf));
+    ofn.lpstrTitle  = L"Save Frame HASH Scene";
+    ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return false;
+    outPath = std::filesystem::path(fileBuf);
+    return true;
+}
+
 LRESULT CALLBACK Win32Window::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Win32Window* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -241,14 +274,28 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONDOWN:
         SetCapture(hwnd_);
-        input_.leftDown    = true;
-        input_.dragged     = false;
-        input_.pressStartX = static_cast<f32>(GET_X_LPARAM(lp));
-        input_.pressStartY = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.leftDown        = true;
+        input_.leftJustPressed = true;
+        input_.dragged         = false;
+        input_.ctrlDown        = (wp & MK_CONTROL) != 0;
+        input_.shiftDown       = (wp & MK_SHIFT) != 0;
+        input_.pressStartX     = static_cast<f32>(GET_X_LPARAM(lp));
+        input_.pressStartY     = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.mouseX          = input_.pressStartX;
+        input_.mouseY          = input_.pressStartY;
+        return 0;
+
+    case WM_LBUTTONDBLCLK:
+        input_.leftDoubleClicked = true;
+        input_.mouseX            = static_cast<f32>(GET_X_LPARAM(lp));
+        input_.mouseY            = static_cast<f32>(GET_Y_LPARAM(lp));
         return 0;
 
     case WM_LBUTTONUP:
         ReleaseCapture();
+        input_.leftJustReleased = true;
+        input_.ctrlDown         = (wp & MK_CONTROL) != 0;
+        input_.shiftDown        = (wp & MK_SHIFT) != 0;
         if (input_.leftDown && !input_.dragged) input_.leftClicked = true;
         input_.leftDown = false;
         return 0;
@@ -289,11 +336,19 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if ((lp & (1 << 30)) == 0) {
+        if ((lp & (1 << 30)) == 0 || wp == VK_BACK || wp == VK_DELETE || wp == VK_LEFT || wp == VK_RIGHT) {
             input_.keyPressed = static_cast<u32>(wp);
         }
         if (msg == WM_SYSKEYDOWN && wp == VK_MENU) return 0; // Don't steal focus to system menu on Alt-orbit!
         break;
+
+    case WM_CHAR: {
+        const wchar_t wc = static_cast<wchar_t>(wp);
+        if (wc >= 32 && wc < 127) {
+            input_.textInput.push_back(static_cast<char>(wc));
+        }
+        return 0;
+    }
 
     case WM_KEYUP:
     case WM_SYSKEYUP:

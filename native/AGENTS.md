@@ -18,11 +18,11 @@ Implementation context for coding agents working on the native Windows **Frame +
 
 ## Module Boundaries & WASM-Clean Core
 
-- **Platform-agnostic libraries (`src/core/`, `src/scene/`, `src/geometry/`, `src/io/`):**
-  - **ZERO `<windows.h>` or `<d3d12.h>` includes.** Keep strictly portable C++23 so core geometry, HASH, SplinePatch, and scene kernels can compile to WASM for web unification.
+- **Platform-agnostic libraries (`src/core/`, `src/scene/`, `src/geometry/`, `src/io/`, `src/editor/`):**
+  - **ZERO `<windows.h>` or `<d3d12.h>` includes.** Keep strictly portable C++23 so core math, scene, materials, HASH, SplinePatch/RMF-Ribbon plans, CommandBus, TransformGizmo, and selection tools can compile to WASM for web unification.
 - **Direct DX12 / Windows libraries (`src/gpu/`, `src/render/`, `src/ui/`, future `src/sim/`, `src/ai/`):**
-  - Talk directly to `ID3D12Device10`, `ID3D12GraphicsCommandList7`, Enhanced Barriers, `D3D12MA`, and SM 6.6 `ResourceDescriptorHeap`.
-  - **Three hardware queues** on one device: `DirectQueue` (Graphics/VisBuf/DXR/DLSS/UI), `ComputeQueue` (Async Compute: DirectML pose, XPBD hair/cloth, BLAS refit), `CopyQueue` (DMA asset streaming, Media Foundation webcam frames).
+  - Talk directly to `ID3D12Device10`, `ID3D12GraphicsCommandList7`, Enhanced Barriers, `D3D12MA`, WIC (`MaterialSystem`), DirectWrite, Win32 Common Dialogs, and SM 6.6 `ResourceDescriptorHeap`.
+  - **Three hardware queues** on one device: `DirectQueue` (Graphics/VisBuf/Marquee/DXR/DLSS/UI), `ComputeQueue` (Async Compute: GPU RMF-Ribbon `Dx12SplinePatchGenerator`, future DirectML pose, XPBD hair/cloth, BLAS refit), `CopyQueue` (DMA asset streaming, Media Foundation webcam frames).
 - **Shared Slang Shaders (`shaders/`):**
   - Compiled with `-matrix-layout-column-major` to SM 6.6 DXIL.
   - Shared math modules under `shaders/shared/` (`frame_pbr.slang`, `frame_curvature.slang`) compile **simultaneously** to DXIL and WebGPU WGSL (`build/<cfg>/shaders/wgsl/*.wgsl`). Keep shared BRDF/AgX/SSS/Glass/Curvature math there instead of duplicating between native and `index.html`.
@@ -40,8 +40,10 @@ Implementation context for coding agents working on the native Windows **Frame +
    - Direct `msMeshletEmit` uses `SV_CullPrimitive` for closed-solid backface culling (det-aware for reflected Symmetry!), frustum reject, and exact sub-pixel empty-coverage reject (`floor(sMin - 0.5) == floor(sMax - 0.5)`), while keeping open CAD sheets 100% two-sided in the same PSO.
    - **Source-owned Silhouette LOD1:** `buildMeshlets` optionally appends a compact 1–2 meshlet silhouette proxy reusing exact original vertices; active ONLY in Solid viewport below `10 px` diameter when `enableAutoLod` is on. Wireframe, Curvature, Picking, Path Tracer, and Export ALWAYS use exact `LOD0`.
    - **64-bit Visibility Buffer (`R32G32_UINT`):** `vis.x = 0` is background (hardware fast-clear); `vis.x = instanceIdx + 1`, `vis.y = (localMeshlet << 8) | localTri`. Feeds single-pass compute PBR/Wire/Curvature shading, exact `R16G16_FLOAT` Motion Vectors (DLSS-RR ready), and 1-thread `0.005 ms` GPU picking.
-3. **Native HiDPI UI (`src/ui/`):**
-   - Zero WebView2/Chromium. **Meta Yoga v3.2.1** CSS Flexbox layout + **DirectWrite** physical-pixel ClearType glyph atlas + single-draw-call batched analytic SDF shader (`~0.015 ms` GPU). Supports Per-Monitor DPI v2 + user UI zoom + detached multi-window Win32 SwapChains sharing one `ID3D12Device`.
+3. **Unified Materials & Interactive Editor Core (`src/render/material_system.*`, `src/editor/`, `src/ui/editor_ui.*`):**
+   - `MaterialSystem` lifts all 20 `frameMaterialKeys`, decodes embedded PNG/JPEG/BMP/WebP (`K.assets`) via WIC with CPU mipmaps into `ResourceDescriptorHeap`, and resolves per-triangle `K.faces` masks (packed into unused `meshletTriangles[24..31]` with zero overhead on 500k procedural instances) plus authored UVs and Frame Cubic Triplanar UV projection in `visbuf_shade.slang`.
+   - `CommandBus` validates typed argument schemas and finite Float64 matrices before mutating `SceneStore`; `TransformGizmo` uses Higham polar decomposition (zero shear accumulation), per-gesture frozen camera-facing reflection, Pivot Edit, and single-entry Undo/Redo; `marquee.slang` performs GPU box selection directly over the 64-bit Visibility Buffer (`ClickStackPicker` cycles occluded/transparent hits).
+   - **Native HiDPI UI (`src/ui/`):** Zero WebView2/Chromium. **Meta Yoga v3.2.1** CSS Flexbox layout + **DirectWrite** physical-pixel ClearType glyph atlas + single-draw-call batched analytic SDF shader (rounded rects, AA capsules, AA triangles, bindless texture swatches; `~0.045 ms` GPU with full editor panels). Objects Browser is virtualized (renders only ~30 visible rows even at 500,000 objects). Supports Per-Monitor DPI v2 + user UI zoom + detached multi-window Win32 SwapChains + Win32 Open/Save `.hash` dialogs.
 4. **Living Web Frame Coordination:**
    - Do not modify `index.html` unless performing an explicit synchronized contract change; record all cross-engine sync items in `native/WEB_SYNC.md`.
-   - Keep procedural/surface generators (`SplinePatch`, `Extrude`, `Unite`, `Boolean`, `Retopology`) strictly decoupled behind data-only generator interfaces (both CPU `IGeometryGenerator` and upcoming GPU-compute `IGpuGeometryGenerator` matching web's unified GPU RMF-Ribbon SplinePatch).
+   - Keep procedural/surface generators (`SplinePatch`, `Extrude`, `Unite`, `Boolean`, `Retopology`) strictly decoupled behind data-only generator interfaces (CPU `IGeometryGenerator` and GPU-compute `IGpuGeometryGenerator` implemented by `Dx12SplinePatchGenerator` on `ComputeQueue` for SYNC-006 RMF-Ribbon).
