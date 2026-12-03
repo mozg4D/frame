@@ -36,16 +36,18 @@ struct GpuMeshlet {
 };
 static_assert(sizeof(GpuMeshlet) == 48);
 
+constexpr u32 kMeshClosedSolidFlag = 1u << 31;
+
 // 32-byte per-mesh descriptor inside GPU bindless mega-heap
 struct GpuMeshDesc {
     u32 vertexBase          = 0;
     u32 meshletBase         = 0;
-    u32 meshletCount        = 0;
+    u32 meshletCount        = 0; // Exact LOD0 meshlet count
     u32 meshletVertexBase   = 0;
     u32 meshletTriangleBase = 0;
     u32 totalTriangles      = 0;
-    u32 pad0                = 0;
-    u32 pad1                = 0;
+    u32 lod1MeshletOffset   = 0; // Local offset inside this mesh's meshlets for compact silhouette LOD1
+    u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 31 = kMeshClosedSolidFlag
 };
 static_assert(sizeof(GpuMeshDesc) == 32);
 
@@ -68,11 +70,15 @@ struct CanonicalMesh {
 
 struct MeshletizedMesh {
     std::vector<GpuVertex>  vertices;
-    std::vector<GpuMeshlet> meshlets;
+    std::vector<GpuMeshlet> meshlets;         // [0..lod0MeshletCount-1] = exact LOD0; [lod1MeshletOffset..] = optional compact LOD1
     std::vector<u32>        meshletVertices;  // Mesh-local vertex index per meshlet vertex
     std::vector<u32>        meshletTriangles; // Packed u8(i0) | (u8(i1)<<8) | (u8(i2)<<16)
     BoundingSphere4f        localSphere{};
-    u32                     totalTriangles = 0;
+    u32                     totalTriangles    = 0;
+    u32                     lod0MeshletCount  = 0;
+    u32                     lod1MeshletOffset = 0;
+    u32                     lod1MeshletCount  = 0;
+    bool                    isClosedSolid     = false;
 };
 
 // Converts CanonicalMesh into cache-optimized 64-vert / 64-tri Meshlets with bounding spheres & normal cones.
