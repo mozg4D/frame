@@ -1,0 +1,114 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "scene/material.hpp"
+#include "scene/scene_store.hpp"
+
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+namespace frame::editor {
+
+enum class ArgType : u8 {
+    Any = 0,
+    Bool,
+    Int,
+    Double,
+    UInt32,
+    String,
+    Vec3d,
+    Mat4d,
+    EntityId,
+    EntityList,
+    TransformDelta,
+    Material,
+};
+
+using CommandArg = std::variant<
+    std::monostate,
+    bool,
+    i64,
+    f64,
+    u32,
+    std::string,
+    Vec3d,
+    Mat4d,
+    EntityId,
+    std::vector<EntityId>,
+    TransformDeltaEntry,
+    MaterialRecord>;
+
+using CommandArgs = std::unordered_map<std::string, CommandArg>;
+
+struct CommandParamSchema {
+    std::string name;
+    ArgType     type     = ArgType::Any;
+    bool        required = true;
+};
+
+struct CommandSchema {
+    std::string                     name;
+    std::string                     description;
+    std::vector<CommandParamSchema> params;
+};
+
+struct CommandResult {
+    bool        ok = false;
+    std::string message;
+    EntityId    affectedEntity = EntityId::invalid();
+};
+
+struct CommandLogEntry {
+    u64           seq = 0;
+    std::string   name;
+    CommandResult result;
+};
+
+// Typed, schema-validated Engine CommandBus shared by UI, hotkeys, Gizmo, plugins, and AI bridges (frameAI / Gemini).
+// Strictly platform-agnostic (zero Win32/DX12 headers -> WASM-ready).
+class CommandBus {
+public:
+    using Handler = std::function<CommandResult(const CommandArgs&)>;
+
+    void registerCommand(CommandSchema schema, Handler handler);
+    bool hasCommand(std::string_view name) const;
+
+    bool validate(std::string_view name, const CommandArgs& args, std::string& outError) const;
+    CommandResult dispatch(std::string_view name, const CommandArgs& args = {});
+
+    std::vector<const CommandSchema*> schemas() const;
+    const std::vector<CommandLogEntry>& log() const { return log_; }
+    void clearLog() { log_.clear(); }
+
+    // Helpers to read typed arguments cleanly inside handlers
+    template <typename T>
+    static const T* getArg(const CommandArgs& args, const std::string& key) {
+        auto it = args.find(key);
+        if (it == args.end()) return nullptr;
+        return std::get_if<T>(&it->second);
+    }
+
+private:
+    struct Entry {
+        CommandSchema schema;
+        Handler       handler;
+    };
+
+    static bool matchesType(const CommandArg& arg, ArgType expected);
+
+    std::unordered_map<std::string, Entry> registry_;
+    std::vector<CommandLogEntry>           log_;
+    u64                                    nextSeq_ = 1;
+    static constexpr size_t                kMaxLogEntries = 256;
+};
+
+// Registers core scene, selection, transform, material, and Undo/Redo commands on `bus` bound to `scene`.
+void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene);
+
+} // namespace frame::editor

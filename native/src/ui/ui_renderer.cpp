@@ -92,6 +92,58 @@ void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusP
     quads_.push_back(q);
 }
 
+void UiRenderer::pushTextureRect(Vec4f rectPx, Vec4f clipPx, u32 textureSrv, f32 radiusPx,
+                                 u32 borderRgba8, f32 borderWidthPx) {
+    if (quads_.size() >= kMaxQuads || textureSrv == kInvalidU32) return;
+    GpuUiQuad q{};
+    q.rectPx        = rectPx;
+    q.uvRect        = {0, 0, 1, 1};
+    q.clipRectPx    = clipPx;
+    q.colorRgba8    = 0xFFFFFFFFu;
+    q.borderRgba8   = borderRgba8;
+    q.radiusPx      = radiusPx;
+    q.borderWidthPx = borderWidthPx;
+    q.kindAndTex    = 4u | (textureSrv << 8u);
+    quads_.push_back(q);
+}
+
+void UiRenderer::pushLine(Vec2f p0Px, Vec2f p1Px, Vec4f clipPx, f32 thicknessPx, u32 colorRgba8) {
+    if (quads_.size() >= kMaxQuads) return;
+    const f32 pad = std::max(thicknessPx * 0.5f, 1.0f) + 2.0f;
+    GpuUiQuad q{};
+    q.rectPx = {
+        std::min(p0Px.x, p1Px.x) - pad,
+        std::min(p0Px.y, p1Px.y) - pad,
+        std::max(p0Px.x, p1Px.x) + pad,
+        std::max(p0Px.y, p1Px.y) + pad
+    };
+    q.uvRect        = {p0Px.x, p0Px.y, p1Px.x, p1Px.y};
+    q.clipRectPx    = clipPx;
+    q.colorRgba8    = colorRgba8;
+    q.borderWidthPx = thicknessPx;
+    q.kindAndTex    = 2u;
+    quads_.push_back(q);
+}
+
+void UiRenderer::pushTriangle(Vec2f aPx, Vec2f bPx, Vec2f cPx, Vec4f clipPx, u32 colorRgba8) {
+    if (quads_.size() >= kMaxQuads) return;
+    constexpr f32 pad = 2.0f;
+    GpuUiQuad q{};
+    q.rectPx = {
+        std::min({aPx.x, bPx.x, cPx.x}) - pad,
+        std::min({aPx.y, bPx.y, cPx.y}) - pad,
+        std::max({aPx.x, bPx.x, cPx.x}) + pad,
+        std::max({aPx.y, bPx.y, cPx.y}) + pad
+    };
+    q.uvRect     = {aPx.x, aPx.y, bPx.x, bPx.y};
+    q.clipRectPx = clipPx;
+    q.colorRgba8 = colorRgba8;
+    q.kindAndTex = 3u;
+    std::memcpy(&q.pad0, &cPx.x, sizeof(f32));
+    std::memcpy(&q.pad1, &cPx.y, sizeof(f32));
+    quads_.push_back(q);
+}
+
 void UiRenderer::pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
                           FontKind font, f32 sizePx, u32 colorRgba8) {
     const u32 szInt = static_cast<u32>(std::lround(std::clamp(sizePx, 8.0f, 72.0f)));

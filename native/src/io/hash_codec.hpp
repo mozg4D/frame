@@ -124,11 +124,23 @@ struct RawHashRecord {
     std::vector<u8> payload; // Decoded (uncompressed, unpredicted) raw typed bytes
 };
 
+struct HashAsset {
+    Guid128         uid{};
+    std::string     path;
+    std::vector<u8> imageBytes; // Raw PNG/JPEG/WebP bytes from K::image
+};
+
 struct HashMaterial {
-    Guid128     uid{};
-    std::string name;
-    std::vector<f64>     params; // frameMaterialKeys[0..19]: h, s, l, emm, rough, metal, opac, ..., ior, sss, sssRadius
-    std::vector<Guid128> maps;
+    Guid128              uid{};
+    std::string          name;
+    std::vector<f64>     params; // frameMaterialKeys[0..19]
+    std::vector<Guid128> maps;   // frameMapFields[0..7]: color, opacity, emission, metalRough, rough, metal, normal, ao
+};
+
+struct HashMaterialTag {
+    Guid128         tagUid{};
+    Guid128         materialUid{};
+    std::vector<u8> faceMaskBits; // Optional K::faces bitmask (empty = whole object)
 };
 
 struct HashObject {
@@ -150,13 +162,14 @@ struct HashObject {
 
     std::optional<SplineAuthoringBlob> spline;
     std::optional<FrameValue>          parameters; // Object authoring: creaseAngle, patchUV, physics, curvature/morph tags, library, authorData
-    std::vector<Guid128>               materialTags; // Material UIDs assigned to this object
+    std::vector<HashMaterialTag>       materialTags; // Material tags (ordered, with optional K::faces bitmask)
 };
 
 struct HashDocument {
     u32                       schemaVersion = 1;
     std::vector<HashObject>   objects;
     std::vector<HashMaterial> materials;
+    std::vector<HashAsset>    assets;
     std::vector<f64>          camera;
     std::array<u8, 2>         units{2, 2}; // Default mm
     bool                      hasUnits = false;
@@ -178,6 +191,9 @@ struct HashImportResult {
     u32 importedMeshes     = 0;
     u32 evaluatedSplines   = 0;
     u32 skippedEmptyNodes  = 0;
+    u32 importedMaterials  = 0;
+    u32 importedAssets     = 0;
+    u32 importedFaceMasks  = 0;
     Aabb3f worldBounds{};
 };
 

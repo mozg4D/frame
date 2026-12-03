@@ -31,8 +31,9 @@ struct alignas(16) GpuFrameConstants {
     u32 bindless0[4];
     u32 bindless1[4];
     u32 bindless2[4];
+    u32 bindless3[4];
 };
-static_assert(sizeof(GpuFrameConstants) == 576);
+static_assert(sizeof(GpuFrameConstants) == 592);
 
 struct CullPushConstants {
     u32 drawMeshletsUav;
@@ -72,6 +73,21 @@ struct PickPushConstants {
     u32 cursorX;
     u32 cursorY;
     u32 pad;
+};
+
+struct MarqueePushConstants {
+    u32 visBufSrv;
+    u32 instancesSrv;
+    u32 bitsUav;
+    u32 outEntitiesUav;
+    u32 minX;
+    u32 minY;
+    u32 maxX;
+    u32 maxY;
+    u32 instanceCount;
+    u32 maxOut;
+    u32 wordCount;
+    u32 pad0;
 };
 
 u32 prevPow2(u32 v) {
@@ -234,6 +250,7 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(meshletsBuf_);
     ctx_->destroyBuffer(meshletVertsBuf_);
     ctx_->destroyBuffer(meshletTrisBuf_);
+    ctx_->destroyBuffer(meshMatTableBuf_);
     ctx_->destroyBuffer(instancesBuf_);
     ctx_->destroyBuffer(drawMeshletsBuf_);
     ctx_->destroyBuffer(largeItemsBuf_);
@@ -242,6 +259,9 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(indirectArgsBuf_);
     ctx_->destroyBuffer(zero48Buf_);
     ctx_->destroyBuffer(pickResultBuf_);
+    ctx_->destroyBuffer(marqueeBitsBuf_);
+    ctx_->destroyBuffer(marqueeOutBuf_);
+    ctx_->destroyBuffer(marqueeReadbackBuf_);
     for (auto& rb : readbackBufs_) ctx_->destroyBuffer(rb);
 
     cmdSigDispatchMesh_.Reset();
@@ -254,6 +274,8 @@ void VisBufRenderer::shutdown() {
     psoHizDownsample_.Reset();
     psoVisBufShade_.Reset();
     psoPick_.Reset();
+    psoMarqueeClear_.Reset();
+    psoMarqueeSelect_.Reset();
     ctx_ = nullptr;
 }
 
@@ -279,6 +301,8 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
     psoHizDownsample_     = makeComputePso("hiz_downsample.dxil",      L"PsoHizDownsample");
     psoVisBufShade_       = makeComputePso("visbuf_shade.dxil",        L"PsoVisBufShade");
     psoPick_              = makeComputePso("pick.dxil",                L"PsoPick");
+    psoMarqueeClear_      = makeComputePso("marquee_clear.dxil",       L"PsoMarqueeClear");
+    psoMarqueeSelect_     = makeComputePso("marquee_select.dxil",      L"PsoMarqueeSelect");
 
     // Direct Mesh Shader + Visibility Buffer Pixel Shader PSO (ZERO Amplification Shader overhead!)
     auto msBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms.dxil");
@@ -372,6 +396,20 @@ void VisBufRenderer::createWorkingBuffers() {
         sizeof(PickResultCpu), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"PickResult");
     ctx_->createBufferUav(pickResultBuf_, 1, sizeof(PickResultCpu), false);
 
+    // GPU Marquee selection working buffers (128 KB bitset + 64 KB output + readback)
+    const u32 marqueeWords = (kMaxMarqueeInstances + 31u) / 32u;
+    marqueeBitsBuf_ = ctx_->createBuffer(
+        static_cast<u64>(marqueeWords) * 4ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"MarqueeBits");
+    ctx_->createBufferUav(marqueeBitsBuf_, marqueeWords, 4, true);
+
+    const u32 marqueeOutCount = kMaxMarqueeResults + 1u;
+    marqueeOutBuf_ = ctx_->createBuffer(
+        static_cast<u64>(marqueeOutCount) * 4ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"MarqueeOut");
+    ctx_->createBufferUav(marqueeOutBuf_, marqueeOutCount, 4, false);
+
+    marqueeReadbackBuf_ = ctx_->createBuffer(
+        static_cast<u64>(marqueeOutCount) * 4ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"MarqueeReadback");
+
     // Per-frame readback buffers (48B counters + 32B pickResult = 80B)
     for (u32 i = 0; i < gpu::kFramesInFlight; ++i) {
         readbackBufs_[i] = ctx_->createBuffer(80, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
@@ -386,12 +424,14 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     ctx_->destroyBuffer(meshletsBuf_);
     ctx_->destroyBuffer(meshletVertsBuf_);
     ctx_->destroyBuffer(meshletTrisBuf_);
+    ctx_->destroyBuffer(meshMatTableBuf_);
 
     std::vector<GpuMeshDesc> allDescs;
     std::vector<GpuVertex>   allVerts;
     std::vector<GpuMeshlet>  allMeshlets;
     std::vector<u32>         allMlVerts;
     std::vector<u32>         allMlTris;
+    std::vector<u32>         allMatTable;
 
     allDescs.reserve(meshes.size());
     for (const auto& m : meshes) {
@@ -403,13 +443,18 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
         d.meshletTriangleBase = static_cast<u32>(allMlTris.size());
         d.totalTriangles      = m.totalTriangles;
         d.lod1MeshletOffset   = m.lod1MeshletOffset;
-        d.lod1CountAndFlags   = (m.lod1MeshletCount & 0xFFFFu) | (m.isClosedSolid ? kMeshClosedSolidFlag : 0u);
+        d.lod1CountAndFlags   = (m.lod1MeshletCount & 0xFFFFu) |
+                                (m.isClosedSolid ? kMeshClosedSolidFlag : 0u) |
+                                (m.hasAuthoredUv ? kMeshHasAuthoredUvFlag : 0u);
+        d.matTableBase        = static_cast<u32>(allMatTable.size());
+        d.matTableCount       = static_cast<u32>(m.materialTable.size());
         allDescs.push_back(d);
 
         allVerts.insert(allVerts.end(), m.vertices.begin(), m.vertices.end());
         allMeshlets.insert(allMeshlets.end(), m.meshlets.begin(), m.meshlets.end());
         allMlVerts.insert(allMlVerts.end(), m.meshletVertices.begin(), m.meshletVertices.end());
         allMlTris.insert(allMlTris.end(), m.meshletTriangles.begin(), m.meshletTriangles.end());
+        allMatTable.insert(allMatTable.end(), m.materialTable.begin(), m.materialTable.end());
     }
 
     auto makeAndUpload = [&]<typename T>(gpu::GpuBuffer& buf, const std::vector<T>& vec, const wchar_t* name) {
@@ -426,6 +471,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     makeAndUpload(meshletsBuf_,     allMeshlets, L"MegaMeshlets");
     makeAndUpload(meshletVertsBuf_, allMlVerts,  L"MegaMeshletVerts");
     makeAndUpload(meshletTrisBuf_,  allMlTris,   L"MegaMeshletTris");
+    makeAndUpload(meshMatTableBuf_, allMatTable, L"MegaMeshMatTable");
 
     std::printf("[VisBuf] Uploaded %zu meshes | %zu verts | %zu meshlets | %.2f MB geometry\n",
                 meshes.size(),
@@ -603,7 +649,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     u32 cursorX,
                                     u32 cursorY,
                                     f32 timeSec,
-                                    bool enableAutoLod) {
+                                    bool enableAutoLod,
+                                    const MaterialSystem* materials) {
     if (targets.width == 0 || targets.height == 0 || !instancesBuf_.valid()) return;
 
     auto& prof = ctx_->profiler();
@@ -673,6 +720,11 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     fc->bindless2[1] = targets.colorTex.uavIndex;
     fc->bindless2[2] = targets.motionTex.uavIndex;
     fc->bindless2[3] = (cursorX & 0xFFFFu) | ((cursorY & 0xFFFFu) << 16u);
+
+    fc->bindless3[0] = (materials && materials->materialCount() > 0) ? materials->materialsSrv() : kInvalidU32;
+    fc->bindless3[1] = meshMatTableBuf_.valid() ? meshMatTableBuf_.srvIndex : kInvalidU32;
+    fc->bindless3[2] = materials ? materials->materialCount() : 0u;
+    fc->bindless3[3] = 0u;
 
     cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
     cmd->SetGraphicsRootConstantBufferView(1, cbAlloc.gpu);
@@ -1039,6 +1091,111 @@ std::vector<u8> VisBufRenderer::readbackColorRgbaSync(ViewportTargets& targets) 
     }
     ctx_->destroyBuffer(rb);
     return pixels;
+}
+
+std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets,
+                                                        u32 minX,
+                                                        u32 minY,
+                                                        u32 maxX,
+                                                        u32 maxY,
+                                                        u32 instanceCount) {
+    std::vector<EntityId> results;
+    if (!ctx_ || !targets.visBuf.valid() || !instancesBuf_.valid() || instanceCount == 0) return results;
+    if (targets.width == 0 || targets.height == 0) return results;
+
+    const u32 x0 = std::min(minX, targets.width - 1u);
+    const u32 y0 = std::min(minY, targets.height - 1u);
+    const u32 x1 = std::min(maxX, targets.width - 1u);
+    const u32 y1 = std::min(maxY, targets.height - 1u);
+    if (x0 > x1 || y0 > y1) return results;
+
+    const u32 clampedInst = std::min(instanceCount, kMaxMarqueeInstances);
+    const u32 wordCount   = (clampedInst + 31u) / 32u;
+
+    ctx_->waitIdle();
+    auto* cmd = ctx_->beginFrameCommands(0);
+
+    // Transition VisBuf RENDER_TARGET -> SHADER_RESOURCE and prepare UAVs
+    auto visToSrv = gpu::Dx12Context::makeTextureBarrier(
+        targets.visBuf.resource.Get(),
+        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+    D3D12_BUFFER_BARRIER preUav[2]{
+        gpu::Dx12Context::makeBufferBarrier(
+            marqueeBitsBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        gpu::Dx12Context::makeBufferBarrier(
+            marqueeOutBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+    };
+    gpu::Dx12Context::emitBarriers(cmd, preUav, {&visToSrv, 1});
+
+    MarqueePushConstants push{};
+    push.visBufSrv      = targets.visBuf.srvIndex;
+    push.instancesSrv   = instancesBuf_.srvIndex;
+    push.bitsUav        = marqueeBitsBuf_.uavIndex;
+    push.outEntitiesUav = marqueeOutBuf_.uavIndex;
+    push.minX           = x0;
+    push.minY           = y0;
+    push.maxX           = x1;
+    push.maxY           = y1;
+    push.instanceCount  = clampedInst;
+    push.maxOut         = kMaxMarqueeResults;
+    push.wordCount      = wordCount;
+
+    // 1. Clear bitset & output counter
+    cmd->SetPipelineState(psoMarqueeClear_.Get());
+    cmd->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
+    cmd->Dispatch((wordCount + 63u) / 64u, 1u, 1u);
+
+    D3D12_BUFFER_BARRIER midBar[2]{
+        gpu::Dx12Context::makeBufferBarrier(
+            marqueeBitsBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        gpu::Dx12Context::makeBufferBarrier(
+            marqueeOutBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+    };
+    gpu::Dx12Context::emitBarriers(cmd, midBar, {});
+
+    // 2. Scan rectangle pixels in VisBuf and compact unique EntityId::raw handles
+    const u32 rectW = x1 - x0 + 1u;
+    const u32 rectH = y1 - y0 + 1u;
+    cmd->SetPipelineState(psoMarqueeSelect_.Get());
+    cmd->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
+    cmd->Dispatch((rectW + 7u) / 8u, (rectH + 7u) / 8u, 1u);
+
+    // 3. Copy compacted results to readback & restore VisBuf layout
+    auto outToCopy = gpu::Dx12Context::makeBufferBarrier(
+        marqueeOutBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+    auto visBack = gpu::Dx12Context::makeTextureBarrier(
+        targets.visBuf.resource.Get(),
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+    gpu::Dx12Context::emitBarriers(cmd, {&outToCopy, 1}, {&visBack, 1});
+
+    cmd->CopyResource(marqueeReadbackBuf_.resource.Get(), marqueeOutBuf_.resource.Get());
+
+    const u64 fv = ctx_->submitFrameCommands(0);
+    ctx_->waitForFenceValue(fv);
+
+    if (marqueeReadbackBuf_.mapped) {
+        const auto* words = static_cast<const u32*>(marqueeReadbackBuf_.mapped);
+        const u32 count = std::min(words[0], kMaxMarqueeResults);
+        results.reserve(count);
+        for (u32 i = 0; i < count; ++i) {
+            results.push_back(EntityId{words[1u + i]});
+        }
+    }
+    return results;
 }
 
 } // namespace frame::render

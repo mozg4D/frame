@@ -25,7 +25,8 @@ struct FrameConstants {
     uint4    bindless0;                 // x = instancesSrv, y = meshesSrv, z = verticesSrv, w = meshletsSrv
     uint4    bindless1;                 // x = meshletVertsSrv, y = meshletTrisSrv, z = hizSrv, w = visBufSrv
     uint4    bindless2;                 // x = depthSrv, y = colorOutUav, z = motionOutUav, w = pickPixelPacked
-    // Total = 576 bytes (padded cleanly for CBV)
+    uint4    bindless3;                 // x = materialsSrv, y = meshMatTableSrv, z = materialCount, w = flags
+    // Total = 592 bytes (padded cleanly for CBV)
 };
 
 ConstantBuffer<FrameConstants> gFrame : register(b1);
@@ -54,7 +55,22 @@ struct GpuMeshDesc {
     uint meshletTriangleBase;
     uint totalTriangles;
     uint lod1MeshletOffset;  // Mesh-local offset for compact silhouette LOD1
-    uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 31 = kMeshClosedSolidFlag
+    uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 30 = kMeshHasAuthoredUvFlag; bit 31 = kMeshClosedSolidFlag
+    uint matTableBase;       // Offset into meshMatTable[]
+    uint matTableCount;
+    uint pad0;
+    uint pad1;
+};
+
+struct GpuMaterial {
+    float4 baseColorAndEmissive; // rgb = linear albedo, w = emissive (emm / 100)
+    float4 surfaceParams;        // x = rough, y = metal, z = opacity (1 - opac/100), w = bump
+    float4 opticalParams;        // x = ior, y = sss, z = sssRadius, w = aoStrength
+    float4 alphaNormalParams;    // x = alphaMode, y = alphaCutoff, z = heightBump, w = normalY
+    uint4  mapSrv0;              // x = color, y = opacity, z = emission, w = metalRough
+    uint4  mapSrv1;              // x = rough, y = metal, z = normal, w = ao
+    uint4  channels;             // x = opacityCh, y = roughCh, z = metalCh, w = aoCh
+    uint4  flags;                // x bit0 = hasAnyMap
 };
 
 struct GpuVertex {
@@ -113,12 +129,14 @@ struct UiQuad {
     uint   pad2;
 };
 
-static const uint kEntityVisible       = 1u << 0;
-static const uint kEntitySelected      = 1u << 1;
-static const uint kEntityHovered       = 1u << 2;
-static const uint kMeshClosedSolidFlag = 1u << 31;
-static const uint kInvalidVisId        = 0xFFFFFFFFu;
-static const uint kMeshDispatchDimX    = 1024u;
+static const uint kEntityVisible         = 1u << 0;
+static const uint kEntitySelected        = 1u << 1;
+static const uint kEntityHovered         = 1u << 2;
+static const uint kEntityUseMaterialId   = 1u << 4;
+static const uint kMeshHasAuthoredUvFlag = 1u << 30;
+static const uint kMeshClosedSolidFlag   = 1u << 31;
+static const uint kInvalidVisId          = 0xFFFFFFFFu;
+static const uint kMeshDispatchDimX      = 1024u;
 
 inline float3 transformPointGpuOrigin(GpuInstanceData inst, float3 p) {
     return float3(

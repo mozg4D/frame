@@ -1,0 +1,65 @@
+#pragma once
+
+#include "core/types.hpp"
+#include "geometry/gpu_geometry_generator.hpp"
+#include "geometry/rmf_ribbon_plan.hpp"
+#include "gpu/dx12_context.hpp"
+
+#include <filesystem>
+
+namespace frame::render {
+
+// Direct DX12 Compute Queue GPU RMF-Ribbon SplinePatch Generator (SYNC-006).
+// Executes csPrepEdges -> csPrepCells -> csEvalAliases asynchronously on Dx12Context::computeQueue()
+// directly into a VRAM GpuVertex[] buffer with ZERO CPU readback required for rendering.
+class Dx12SplinePatchGenerator final : public IGpuGeometryGenerator {
+public:
+    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
+    void shutdown();
+
+    const char* name() const override { return "Dx12RmfRibbonSplinePatch"; }
+
+    // IGpuGeometryGenerator contract: decodes SPL1 blob, builds topology plan, dispatches 3-pass RMF-Ribbon
+    // directly on DX12 Compute Queue into VRAM (no CPU readback).
+    bool dispatchGenerate(const GeneratorInputBlob& input, GpuGeneratedMeshRef& outRef) override;
+
+    // Direct structured dispatch from an already-built RmfRibbonPlan into VRAM GpuVertex[].
+    bool evaluatePlanOnComputeQueue(const RmfRibbonPlan& plan, f32 posScale, GpuGeneratedMeshRef& outRef);
+
+    // Optional diagnostic / meshletization readback from VRAM outVerticesBuf_ into CanonicalMesh.
+    bool readbackToCanonicalMesh(const RmfRibbonPlan& plan, CanonicalMesh& outMesh);
+
+    const gpu::GpuBuffer& outputVertexBuffer() const { return outVerticesBuf_; }
+
+private:
+    void ensureBuffer(gpu::GpuBuffer& buf, u32& cap, u32 needed, u32 stride,
+                      D3D12_RESOURCE_FLAGS flags, bool needSrv, bool needUav, const wchar_t* name);
+    void waitComputeIdle();
+
+    gpu::Dx12Context* ctx_ = nullptr;
+
+    gpu::ComPtr<ID3D12CommandAllocator>     computeAlloc_;
+    gpu::ComPtr<ID3D12GraphicsCommandList7> computeCmd_;
+    gpu::ComPtr<ID3D12Fence>                computeFence_;
+    HANDLE                                  computeEvent_ = nullptr;
+    u64                                     computeFenceVal_ = 0;
+
+    gpu::ComPtr<ID3D12PipelineState> psoPrepEdges_;
+    gpu::ComPtr<ID3D12PipelineState> psoPrepCells_;
+    gpu::ComPtr<ID3D12PipelineState> psoEvalAliases_;
+
+    // Persistent reusable GPU compute buffers (grown monotonically to avoid per-edit churn)
+    gpu::GpuBuffer cageVertsBuf_;   u32 cageVertsCap_   = 0;
+    gpu::GpuBuffer cageEdgesBuf_;   u32 cageEdgesCap_   = 0;
+    gpu::GpuBuffer edgeTablesBuf_;  u32 edgeTablesCap_  = 0;
+    gpu::GpuBuffer cellDefsBuf_;    u32 cellDefsCap_    = 0;
+    gpu::GpuBuffer cellPacketsBuf_; u32 cellPacketsCap_ = 0;
+    gpu::GpuBuffer aliasTasksBuf_;  u32 aliasTasksCap_  = 0;
+    gpu::GpuBuffer aliasMetaBuf_;   u32 aliasMetaCap_   = 0;
+    gpu::GpuBuffer outVerticesBuf_; u32 outVerticesCap_ = 0;
+    gpu::GpuBuffer uploadStaging_;  u64 uploadStagingCap_ = 0;
+
+    u32 lastAliasCount_ = 0;
+};
+
+} // namespace frame::render

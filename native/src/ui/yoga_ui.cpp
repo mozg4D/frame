@@ -7,7 +7,7 @@ namespace frame::ui {
 
 YogaUiContext::YogaUiContext() {
     ygConfig_ = YGConfigNew();
-    YGConfigSetPointScaleFactor(ygConfig_, 1.0f); // We work in exact physical pixels for crisp 1px borders!
+    YGConfigSetPointScaleFactor(ygConfig_, 1.0f); // Exact physical pixels for crisp 1px borders
 }
 
 YogaUiContext::~YogaUiContext() {
@@ -29,20 +29,25 @@ void YogaUiContext::beginLayout(UiRenderer& renderer,
                                 f32 effectiveScale,
                                 f32 mouseXPx,
                                 f32 mouseYPx,
-                                bool mouseClicked) {
+                                bool mouseClicked,
+                                bool mouseJustPressed,
+                                bool mouseDoubleClicked) {
     resetNodes();
-    renderer_     = &renderer;
-    viewW_        = std::max(viewportWidthPx, 1u);
-    viewH_        = std::max(viewportHeightPx, 1u);
-    scale_        = std::clamp(effectiveScale, 0.5f, 3.0f);
-    mouseX_       = mouseXPx;
-    mouseY_       = mouseYPx;
-    mouseClicked_ = mouseClicked;
-    clickedAction_ = 0;
-    hoveredAction_ = 0;
-    mouseOverUi_   = false;
+    renderer_            = &renderer;
+    viewW_               = std::max(viewportWidthPx, 1u);
+    viewH_               = std::max(viewportHeightPx, 1u);
+    scale_               = std::clamp(effectiveScale, 0.5f, 3.0f);
+    mouseX_              = mouseXPx;
+    mouseY_              = mouseYPx;
+    mouseClicked_        = mouseClicked;
+    mousePressed_        = mouseJustPressed;
+    mouseDblClick_       = mouseDoubleClicked;
+    clickedAction_       = 0;
+    pressedAction_       = 0;
+    doubleClickedAction_ = 0;
+    hoveredAction_       = 0;
+    mouseOverUi_         = false;
 
-    // Root viewport canvas node
     BoxStyle rootStyle{};
     rootStyle.dir = FlexDir::Column;
     u32 rootIdx = beginBox(rootStyle, 0);
@@ -78,6 +83,7 @@ u32 YogaUiContext::beginBox(const BoxStyle& style, u32 actionId) {
     if (style.widthPct >= 0.0f)  YGNodeStyleSetWidthPercent(n.yg, style.widthPct);
     if (style.heightPct >= 0.0f) YGNodeStyleSetHeightPercent(n.yg, style.heightPct);
     if (style.flexGrow > 0.0f)   YGNodeStyleSetFlexGrow(n.yg, style.flexGrow);
+    YGNodeStyleSetFlexShrink(n.yg, style.flexShrink);
 
     if (style.padX > 0.0f) YGNodeStyleSetPadding(n.yg, YGEdgeHorizontal, std::round(style.padX * scale_));
     if (style.padY > 0.0f) YGNodeStyleSetPadding(n.yg, YGEdgeVertical, std::round(style.padY * scale_));
@@ -123,6 +129,7 @@ void YogaUiContext::addText(std::string text, FontKind font, f32 fontSizeDip, u3
 
     YGNodeStyleSetWidth(n.yg, std::ceil(measured.x));
     YGNodeStyleSetHeight(n.yg, std::ceil(measured.y));
+    YGNodeStyleSetFlexShrink(n.yg, 0.0f);
 
     nodes_.push_back(std::move(n));
     if (!stack_.empty()) {
@@ -133,15 +140,16 @@ void YogaUiContext::addText(std::string text, FontKind font, f32 fontSizeDip, u3
     }
 }
 
-bool YogaUiContext::addButton(std::string label, u32 actionId, bool active, f32 fontSizeDip) {
+u32 YogaUiContext::addButton(std::string label, u32 actionId, bool active, f32 fontSizeDip, f32 padXDip, f32 padYDip) {
     BoxStyle s{};
     s.dir         = FlexDir::Row;
     s.align       = Align::Center;
     s.justify     = Justify::Center;
-    s.padX        = 10.0f;
-    s.padY        = 5.0f;
+    s.padX        = padXDip;
+    s.padY        = padYDip;
     s.radiusDip   = 5.0f;
     s.borderWidth = 1.0f;
+    s.flexShrink  = 0.0f;
     s.interactive = true;
     s.blocksViewportInput = true;
     if (active) {
@@ -153,11 +161,11 @@ bool YogaUiContext::addButton(std::string label, u32 actionId, bool active, f32 
         s.hoverBgColor = packRgba8(52, 58, 70, 238);
         s.borderColor  = packRgba8(74, 82, 96, 210);
     }
-    beginBox(s, actionId);
+    const u32 id = beginBox(s, actionId);
     addText(std::move(label), FontKind::Sans, fontSizeDip,
             active ? packRgba8(248, 252, 255, 255) : packRgba8(216, 222, 234, 255));
     endBox();
-    return false;
+    return id;
 }
 
 void YogaUiContext::endLayoutAndEmit() {
@@ -169,12 +177,13 @@ void YogaUiContext::endLayoutAndEmit() {
 }
 
 void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipPx) {
-    const Node& n = nodes_[idx];
+    Node& n = nodes_[idx];
     const f32 x = parentX + YGNodeLayoutGetLeft(n.yg);
     const f32 y = parentY + YGNodeLayoutGetTop(n.yg);
     const f32 w = YGNodeLayoutGetWidth(n.yg);
     const f32 h = YGNodeLayoutGetHeight(n.yg);
     const Vec4f rect{x, y, x + w, y + h};
+    n.resolvedRect = rect;
 
     if (n.isText) {
         renderer_->pushText(n.text, x, y, clipPx, n.font, n.fontSizeDip * scale_, n.textColor);
@@ -183,6 +192,7 @@ void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipP
 
     const bool inside = (mouseX_ >= rect.x && mouseX_ <= rect.z && mouseY_ >= rect.y && mouseY_ <= rect.w &&
                          mouseX_ >= clipPx.x && mouseX_ <= clipPx.z && mouseY_ >= clipPx.y && mouseY_ <= clipPx.w);
+    n.hovered = inside;
 
     if (inside && (n.style.blocksViewportInput || n.style.interactive)) {
         mouseOverUi_ = true;
@@ -193,12 +203,16 @@ void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipP
         if (n.style.hoverBgColor != 0) bg = n.style.hoverBgColor;
         if (n.actionId != 0) {
             hoveredAction_ = n.actionId;
-            if (mouseClicked_) clickedAction_ = n.actionId;
+            if (mouseClicked_)  clickedAction_       = n.actionId;
+            if (mousePressed_)  pressedAction_       = n.actionId;
+            if (mouseDblClick_) doubleClickedAction_ = n.actionId;
         }
     }
 
-    if ((bg & 0xFF000000u) != 0 || n.style.borderWidth > 0.0f) {
-        const f32 borderPx = n.style.borderWidth > 0.0f ? std::max(1.0f, std::round(n.style.borderWidth * scale_)) : 0.0f;
+    const f32 borderPx = n.style.borderWidth > 0.0f ? std::max(1.0f, std::round(n.style.borderWidth * scale_)) : 0.0f;
+    if (n.style.textureSrv != kInvalidU32) {
+        renderer_->pushTextureRect(rect, clipPx, n.style.textureSrv, n.style.radiusDip * scale_, n.style.borderColor, borderPx);
+    } else if ((bg & 0xFF000000u) != 0 || borderPx > 0.0f) {
         renderer_->pushRect(rect, clipPx, bg, n.style.radiusDip * scale_, n.style.borderColor, borderPx);
     }
 

@@ -4,7 +4,9 @@
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
+#include "scene/material.hpp"
 
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -12,10 +14,11 @@
 namespace frame {
 
 enum EntityFlags : u8 {
-    kEntityVisible  = 1u << 0,
-    kEntitySelected = 1u << 1,
-    kEntityHovered  = 1u << 2,
-    kEntityDynamic  = 1u << 3,
+    kEntityVisible       = 1u << 0,
+    kEntitySelected      = 1u << 1,
+    kEntityHovered       = 1u << 2,
+    kEntityDynamic       = 1u << 3,
+    kEntityUseMaterialId = 1u << 4, // Bits [8..31] of GpuInstanceData::flagsAndMaterial store 24-bit materialId!
 };
 
 // 80-byte GPU instance record (500,000 instances = 40 MB VRAM).
@@ -25,7 +28,7 @@ struct GpuInstanceData {
     BoundingSphere4f sphereGpuOrigin;       // 16 bytes (xyz relative to gpuOrigin, w = world radius)
     u32              meshIndex;             //  4 bytes
     u32              colorRgba8;            //  4 bytes
-    u32              flagsAndMaterial;      //  4 bytes: bits [0..7]=EntityFlags, [8..15]=roughness8, [16..23]=metallic8, [24..31]=matType
+    u32              flagsAndMaterial;      //  4 bytes: bits [0..7]=EntityFlags; if kEntityUseMaterialId: [8..31]=matId; else [8..15]=rough8,[16..23]=metal8,[24..31]=matType
     u32              entityRaw;             //  4 bytes: EntityId::raw for zero-cost GPU picking
 };
 static_assert(sizeof(GpuInstanceData) == 80);
@@ -37,6 +40,7 @@ struct EntityCreateDesc {
     Mat4d       local       = Mat4d::identity();
     Mat4d       pivot       = Mat4d::identity();
     u32         meshIndex   = kInvalidU32;
+    u32         materialId  = kInvalidU32; // Optional index into SceneStore::materials()
     BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 1.0f};
     u32         colorRgba8  = packRgba8(185, 195, 210, 255);
     u8          roughness8  = 115;
@@ -45,12 +49,15 @@ struct EntityCreateDesc {
     u8          flags       = kEntityVisible;
 };
 
-// Compact column-delta Undo/Redo record (stores only mutated transforms/selection/visibility).
+// Compact column-delta Undo/Redo record (stores only mutated transforms/pivots).
 struct TransformDeltaEntry {
     struct Item {
         EntityId id;
-        Mat4d    beforeLocal;
-        Mat4d    afterLocal;
+        Mat4d    beforeLocal = Mat4d::identity();
+        Mat4d    afterLocal  = Mat4d::identity();
+        Mat4d    beforePivot = Mat4d::identity();
+        Mat4d    afterPivot  = Mat4d::identity();
+        bool     affectsPivot = false;
     };
     std::vector<Item> items;
     u64 approxBytes() const { return sizeof(TransformDeltaEntry) + items.size() * sizeof(Item); }
@@ -73,14 +80,33 @@ public:
     // Mutators (mark dirty bitsets & bump revisions)
     void setLocalTransform(EntityId id, const Mat4d& local);
     void setLocalPivot(EntityId id, const Mat4d& pivot);
+    void setName(EntityId id, std::string name);
     void setColor(EntityId id, u32 rgba8);
+    void setEntityMaterial(EntityId id, u32 materialId);
+    void setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f localSphere);
     void setVisible(EntityId id, bool visible);
     void setSelected(EntityId id, bool selected);
+    void toggleSelected(EntityId id);
+    void setSelection(std::span<const EntityId> ids);
     void setHovered(EntityId id);
     void clearSelection();
     void selectSingle(EntityId id);
 
-    // Column-delta Undo/Redo for transform transactions
+    // Material & Texture Asset Library (WASM-clean authoring store)
+    u32 addTextureAsset(TextureAssetRecord asset);
+    u32 findTextureAssetByGuid(Guid128 guid) const;
+    u32 addMaterial(MaterialRecord mat);
+    void updateMaterial(u32 materialId, const MaterialRecord& mat);
+    u32 findMaterialByGuid(Guid128 guid) const;
+    void clearMaterials();
+
+    const std::vector<MaterialRecord>&     materials() const { return materials_; }
+    std::vector<MaterialRecord>&           materialsMut() { ++materialRevision_; return materials_; }
+    const std::vector<TextureAssetRecord>& textureAssets() const { return textureAssets_; }
+    u64                                    materialRevision() const { return materialRevision_; }
+    void                                   bumpMaterialRevision() { ++materialRevision_; }
+
+    // Column-delta Undo/Redo for transform/pivot transactions
     void commitTransformDelta(TransformDeltaEntry&& entry);
     bool undo();
     bool redo();
@@ -94,17 +120,22 @@ public:
     const std::vector<Mat4d>&            worldTransforms() const { return worldTransforms_; }
     const std::vector<BoundingSphere4f>& localSpheres() const { return localSpheres_; }
     const std::vector<u32>&              meshIndices() const { return meshIndices_; }
+    const std::vector<u32>&              materialIds() const { return materialIds_; }
     const std::vector<u32>&              colors() const { return colorRgba8_; }
     const std::vector<u8>&               roughness() const { return roughness8_; }
     const std::vector<u8>&               metallic() const { return metallic8_; }
     const std::vector<u8>&               matTypes() const { return matTypes_; }
     const std::vector<u32>&              parentSlots() const { return parentSlots_; }
+    const std::vector<u16>&              depths() const { return depths_; }
     const std::vector<Mat4d>&            localPivots() const { return localPivots_; }
     const std::vector<u8>&               flags() const { return flags_; }
     const std::vector<std::string>&      names() const { return names_; }
 
-    EntityId selectedEntity() const { return primarySelected_; }
-    EntityId hoveredEntity() const { return hovered_; }
+    EntityId              selectedEntity() const { return primarySelected_; }
+    EntityId              hoveredEntity() const { return hovered_; }
+    std::vector<EntityId> selectedEntities() const;
+    std::vector<EntityId> selectedRoots() const; // Excludes entities whose ancestor is also selected
+    u32                   selectedCount() const { return selectedCount_; }
 
     // Evaluates dirty Float64 world matrices level-by-level in parallel.
     // Returns number of updated instances.
@@ -141,6 +172,7 @@ private:
     std::vector<Mat4d>            worldTransforms_;
     std::vector<BoundingSphere4f> localSpheres_;
     std::vector<u32>              meshIndices_;
+    std::vector<u32>              materialIds_;
     std::vector<u32>              colorRgba8_;
     std::vector<u8>               roughness8_;
     std::vector<u8>               metallic8_;
@@ -149,6 +181,13 @@ private:
     std::vector<u8>               dirtyTransform_;
     std::vector<u8>               dirtyGpu_;
     std::vector<std::string>      names_;
+
+    // Scene material & texture asset library
+    std::vector<MaterialRecord>     materials_;
+    std::vector<TextureAssetRecord> textureAssets_;
+    std::unordered_map<Guid128, u32, Guid128Hash> materialGuidMap_;
+    std::unordered_map<Guid128, u32, Guid128Hash> assetGuidMap_;
+    u64                             materialRevision_ = 1;
 
     // Topological depth-sorted execution order (parent depth < child depth)
     std::vector<u32> depthOrder_;
@@ -168,6 +207,7 @@ private:
 
     EntityId primarySelected_ = EntityId::invalid();
     EntityId hovered_         = EntityId::invalid();
+    u32      selectedCount_   = 0;
 
     u64 structureRevision_ = 1;
     u64 transformRevision_ = 1;

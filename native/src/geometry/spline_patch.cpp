@@ -1204,6 +1204,10 @@ std::vector<u32> splinePatchLodChain(u32 fullSubdiv) {
     return out;
 }
 
+std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage) {
+    return !cage.sourceCells.empty() ? cage.sourceCells : resolveFallbackCells(cage);
+}
+
 bool evaluateSplinePatch(const SplineCageData& cage,
                          const SplinePatchOptions& options,
                          CanonicalMesh& outMesh,

@@ -16,6 +16,7 @@ void SceneStore::reserve(u32 cap) {
     worldTransforms_.reserve(cap);
     localSpheres_.reserve(cap);
     meshIndices_.reserve(cap);
+    materialIds_.reserve(cap);
     colorRgba8_.reserve(cap);
     roughness8_.reserve(cap);
     metallic8_.reserve(cap);
@@ -38,6 +39,7 @@ void SceneStore::clear() {
     worldTransforms_.clear();
     localSpheres_.clear();
     meshIndices_.clear();
+    materialIds_.clear();
     colorRgba8_.clear();
     roughness8_.clear();
     metallic8_.clear();
@@ -51,16 +53,76 @@ void SceneStore::clear() {
     dirtyTransformList_.clear();
     dirtyGpuList_.clear();
     guidMap_.clear();
+    clearMaterials();
     undoStack_.clear();
     redoStack_.clear();
     historyBytes_ = 0;
     primarySelected_ = EntityId::invalid();
     hovered_ = EntityId::invalid();
+    selectedCount_ = 0;
     depthOrderDirty_ = true;
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
     ++structureRevision_;
     ++transformRevision_;
+}
+
+void SceneStore::clearMaterials() {
+    materials_.clear();
+    textureAssets_.clear();
+    materialGuidMap_.clear();
+    assetGuidMap_.clear();
+    ++materialRevision_;
+}
+
+u32 SceneStore::addTextureAsset(TextureAssetRecord asset) {
+    if (!asset.uid.isValid()) {
+        asset.uid = Guid128::fromSeed(0x4153534554000000ull ^ (nextGuidSeed_++));
+    }
+    if (auto it = assetGuidMap_.find(asset.uid); it != assetGuidMap_.end()) {
+        textureAssets_[it->second] = std::move(asset);
+        ++materialRevision_;
+        return it->second;
+    }
+    const u32 idx = static_cast<u32>(textureAssets_.size());
+    assetGuidMap_.emplace(asset.uid, idx);
+    textureAssets_.push_back(std::move(asset));
+    ++materialRevision_;
+    return idx;
+}
+
+u32 SceneStore::findTextureAssetByGuid(Guid128 guid) const {
+    auto it = assetGuidMap_.find(guid);
+    return it != assetGuidMap_.end() ? it->second : kInvalidU32;
+}
+
+u32 SceneStore::addMaterial(MaterialRecord mat) {
+    if (!mat.uid.isValid()) {
+        mat.uid = Guid128::fromSeed(0x4D41545249414C00ull ^ (nextGuidSeed_++));
+    }
+    if (auto it = materialGuidMap_.find(mat.uid); it != materialGuidMap_.end()) {
+        materials_[it->second] = std::move(mat);
+        ++materialRevision_;
+        return it->second;
+    }
+    const u32 idx = static_cast<u32>(materials_.size());
+    materialGuidMap_.emplace(mat.uid, idx);
+    materials_.push_back(std::move(mat));
+    ++materialRevision_;
+    return idx;
+}
+
+void SceneStore::updateMaterial(u32 materialId, const MaterialRecord& mat) {
+    if (materialId >= materials_.size()) return;
+    const Guid128 oldUid = materials_[materialId].uid;
+    materials_[materialId] = mat;
+    if (!materials_[materialId].uid.isValid()) materials_[materialId].uid = oldUid;
+    ++materialRevision_;
+}
+
+u32 SceneStore::findMaterialByGuid(Guid128 guid) const {
+    auto it = materialGuidMap_.find(guid);
+    return it != materialGuidMap_.end() ? it->second : kInvalidU32;
 }
 
 EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
@@ -84,6 +146,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     worldTransforms_.push_back(desc.local);
     localSpheres_.push_back(desc.localSphere);
     meshIndices_.push_back(desc.meshIndex);
+    materialIds_.push_back(desc.materialId);
     colorRgba8_.push_back(desc.colorRgba8);
     roughness8_.push_back(desc.roughness8);
     metallic8_.push_back(desc.metallic8);
@@ -92,6 +155,11 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     dirtyTransform_.push_back(1);
     dirtyGpu_.push_back(1);
     names_.push_back(desc.name);
+
+    if (desc.flags & kEntitySelected) {
+        ++selectedCount_;
+        primarySelected_ = id;
+    }
 
     guidMap_.emplace(guid, id);
     depthOrderDirty_ = true;
@@ -107,6 +175,9 @@ void SceneStore::destroyEntity(EntityId id) {
     if (slot == kInvalidU32) return;
 
     guidMap_.erase(guids_[slot]);
+    if (flags_[slot] & kEntitySelected) {
+        if (selectedCount_ > 0) --selectedCount_;
+    }
     if (primarySelected_ == id) primarySelected_ = EntityId::invalid();
     if (hovered_ == id) hovered_ = EntityId::invalid();
 
@@ -131,6 +202,7 @@ void SceneStore::destroyEntity(EntityId id) {
         worldTransforms_[slot] = worldTransforms_[last];
         localSpheres_[slot]    = localSpheres_[last];
         meshIndices_[slot]     = meshIndices_[last];
+        materialIds_[slot]     = materialIds_[last];
         colorRgba8_[slot]      = colorRgba8_[last];
         roughness8_[slot]      = roughness8_[last];
         metallic8_[slot]       = metallic8_[last];
@@ -151,6 +223,7 @@ void SceneStore::destroyEntity(EntityId id) {
     worldTransforms_.pop_back();
     localSpheres_.pop_back();
     meshIndices_.pop_back();
+    materialIds_.pop_back();
     colorRgba8_.pop_back();
     roughness8_.pop_back();
     metallic8_.pop_back();
@@ -161,6 +234,11 @@ void SceneStore::destroyEntity(EntityId id) {
     names_.pop_back();
 
     handles_.free(id);
+    if (!primarySelected_.isValid() && selectedCount_ > 0) {
+        for (u32 i = 0; i < count(); ++i) {
+            if (flags_[i] & kEntitySelected) { primarySelected_ = entityIds_[i]; break; }
+        }
+    }
     depthOrderDirty_ = true;
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
@@ -191,6 +269,14 @@ void SceneStore::setLocalPivot(EntityId id, const Mat4d& pivot) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     localPivots_[slot] = pivot;
+    ++transformRevision_;
+}
+
+void SceneStore::setName(EntityId id, std::string name) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    names_[slot] = std::move(name);
+    ++structureRevision_;
 }
 
 void SceneStore::setColor(EntityId id, u32 rgba8) {
@@ -198,6 +284,25 @@ void SceneStore::setColor(EntityId id, u32 rgba8) {
     if (slot == kInvalidU32) return;
     colorRgba8_[slot] = rgba8;
     markDirtySlot(slot);
+}
+
+void SceneStore::setEntityMaterial(EntityId id, u32 materialId) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    materialIds_[slot] = materialId;
+    if (materialId < materials_.size()) {
+        colorRgba8_[slot] = materials_[materialId].previewRgba8();
+    }
+    markDirtySlot(slot);
+}
+
+void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f localSphere) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    meshIndices_[slot] = meshIndex;
+    localSpheres_[slot] = localSphere;
+    markDirtySlot(slot);
+    ++structureRevision_;
 }
 
 void SceneStore::setVisible(EntityId id, bool visible) {
@@ -211,14 +316,37 @@ void SceneStore::setVisible(EntityId id, bool visible) {
 void SceneStore::setSelected(EntityId id, bool selected) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
+    const bool was = (flags_[slot] & kEntitySelected) != 0;
     if (selected) {
+        if (!was) ++selectedCount_;
         flags_[slot] |= kEntitySelected;
         primarySelected_ = id;
     } else {
+        if (was && selectedCount_ > 0) --selectedCount_;
         flags_[slot] &= static_cast<u8>(~kEntitySelected);
-        if (primarySelected_ == id) primarySelected_ = EntityId::invalid();
+        if (primarySelected_ == id) {
+            primarySelected_ = EntityId::invalid();
+            if (selectedCount_ > 0) {
+                for (u32 i = 0; i < count(); ++i) {
+                    if (flags_[i] & kEntitySelected) { primarySelected_ = entityIds_[i]; break; }
+                }
+            }
+        }
     }
     markDirtySlot(slot);
+}
+
+void SceneStore::toggleSelected(EntityId id) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    setSelected(id, (flags_[slot] & kEntitySelected) == 0);
+}
+
+void SceneStore::setSelection(std::span<const EntityId> ids) {
+    clearSelection();
+    for (EntityId id : ids) {
+        if (id.isValid() && isAlive(id)) setSelected(id, true);
+    }
 }
 
 void SceneStore::setHovered(EntityId id) {
@@ -241,6 +369,7 @@ void SceneStore::setHovered(EntityId id) {
 }
 
 void SceneStore::clearSelection() {
+    if (selectedCount_ == 0 && !primarySelected_.isValid()) return;
     const u32 n = count();
     for (u32 i = 0; i < n; ++i) {
         if (flags_[i] & kEntitySelected) {
@@ -249,15 +378,49 @@ void SceneStore::clearSelection() {
         }
     }
     primarySelected_ = EntityId::invalid();
+    selectedCount_ = 0;
 }
 
 void SceneStore::selectSingle(EntityId id) {
-    if (primarySelected_ == id && id.isValid()) {
+    if (selectedCount_ == 1 && primarySelected_ == id && id.isValid()) {
         const u32 s = handles_.toDense(id);
         if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) return;
     }
     clearSelection();
     if (id.isValid()) setSelected(id, true);
+}
+
+std::vector<EntityId> SceneStore::selectedEntities() const {
+    std::vector<EntityId> out;
+    if (selectedCount_ == 0) return out;
+    out.reserve(selectedCount_);
+    const u32 n = count();
+    for (u32 i = 0; i < n; ++i) {
+        if (flags_[i] & kEntitySelected) out.push_back(entityIds_[i]);
+    }
+    return out;
+}
+
+std::vector<EntityId> SceneStore::selectedRoots() const {
+    std::vector<EntityId> out;
+    if (selectedCount_ == 0) return out;
+    out.reserve(selectedCount_);
+    const u32 n = count();
+    for (u32 i = 0; i < n; ++i) {
+        if (!(flags_[i] & kEntitySelected)) continue;
+        bool ancestorSelected = false;
+        u32 p = parentSlots_[i];
+        u32 guard = 0;
+        while (p != kInvalidU32 && p < n && guard++ < 512) {
+            if (flags_[p] & kEntitySelected) {
+                ancestorSelected = true;
+                break;
+            }
+            p = parentSlots_[p];
+        }
+        if (!ancestorSelected) out.push_back(entityIds_[i]);
+    }
+    return out;
 }
 
 void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
@@ -277,7 +440,11 @@ bool SceneStore::undo() {
     TransformDeltaEntry entry = std::move(undoStack_.back());
     undoStack_.pop_back();
     for (const auto& item : entry.items) {
-        setLocalTransform(item.id, item.beforeLocal);
+        if (item.affectsPivot) {
+            setLocalPivot(item.id, item.beforePivot);
+        } else {
+            setLocalTransform(item.id, item.beforeLocal);
+        }
     }
     redoStack_.push_back(std::move(entry));
     return true;
@@ -288,7 +455,11 @@ bool SceneStore::redo() {
     TransformDeltaEntry entry = std::move(redoStack_.back());
     redoStack_.pop_back();
     for (const auto& item : entry.items) {
-        setLocalTransform(item.id, item.afterLocal);
+        if (item.affectsPivot) {
+            setLocalPivot(item.id, item.afterPivot);
+        } else {
+            setLocalTransform(item.id, item.afterLocal);
+        }
     }
     undoStack_.push_back(std::move(entry));
     return true;
@@ -348,8 +519,6 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         return 0;
     }
 
-    // Fast path: if only a small subset moved and there are no deep hierarchies (or sparse update),
-    // propagate dirty flags top-down by depth level.
     const bool doFull = allTransformsDirty_ || dirtyTransformList_.size() > (n / 8u);
     u32 updatedCount = 0;
 
@@ -385,7 +554,6 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         dirtyTransformList_.clear();
         fullGpuUploadPending_ = true;
     } else {
-        // Sparse propagation: level 0 updates listed roots; deeper levels check parent dirty bit
         for (size_t lv = 0; lv < numLevels; ++lv) {
             const u32 begin = levelOffsets_[lv];
             const u32 end   = levelOffsets_[lv + 1];
@@ -399,13 +567,12 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                     } else {
                         worldTransforms_[slot] = Mat4d::mulAffine(worldTransforms_[parent], localTransforms_[slot]);
                     }
-                    dirtyTransform_[slot] = 2; // Keep marked for children in deeper levels this frame
+                    dirtyTransform_[slot] = 2;
                     markDirtySlot(slot);
                     ++updatedCount;
                 }
             }
         }
-        // Clear dirty flags after full level pass
         for (u32 slot : dirtyGpuList_) {
             if (slot < n) dirtyTransform_[slot] = 0;
         }
@@ -434,11 +601,19 @@ void SceneStore::packGpuSlot(u32 slot, GpuInstanceData& dst) const {
 
     dst.meshIndex  = meshIndices_[slot];
     dst.colorRgba8 = colorRgba8_[slot];
-    dst.flagsAndMaterial =
-        static_cast<u32>(flags_[slot]) |
-        (static_cast<u32>(roughness8_[slot]) << 8) |
-        (static_cast<u32>(metallic8_[slot]) << 16) |
-        (static_cast<u32>(matTypes_[slot]) << 24);
+
+    const u32 matId = materialIds_[slot];
+    if (matId != kInvalidU32 && matId < materials_.size()) {
+        dst.flagsAndMaterial =
+            static_cast<u32>(flags_[slot] | kEntityUseMaterialId) |
+            ((matId & 0xFFFFFFu) << 8u);
+    } else {
+        dst.flagsAndMaterial =
+            static_cast<u32>(flags_[slot] & ~kEntityUseMaterialId) |
+            (static_cast<u32>(roughness8_[slot]) << 8) |
+            (static_cast<u32>(metallic8_[slot]) << 16) |
+            (static_cast<u32>(matTypes_[slot]) << 24);
+    }
     dst.entityRaw = entityIds_[slot].raw;
 }
 
@@ -449,7 +624,6 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
     outDirtySlots.clear();
     const u32 n = count();
 
-    // Check Floating Origin rebase threshold (zero PCIe traffic during normal orbit/pan/zoom!)
     const Vec3d dist = cameraWorldPos - gpuOrigin_;
     if (dot(dist, dist) > kRebaseRadius * kRebaseRadius) {
         gpuOrigin_ = cameraWorldPos;
@@ -470,7 +644,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
         });
         dirtyGpuList_.clear();
         fullGpuUploadPending_ = false;
-        return true; // Full upload required
+        return true;
     }
 
     if (!dirtyGpuList_.empty()) {
@@ -483,7 +657,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
         }
         dirtyGpuList_.clear();
     }
-    return false; // Incremental or zero upload!
+    return false;
 }
 
 } // namespace frame

@@ -2,12 +2,19 @@
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
+#include "editor/command_bus.hpp"
+#include "editor/selection_tools.hpp"
+#include "editor/transform_gizmo.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/gpu_geometry_generator.hpp"
 #include "geometry/primitives.hpp"
+#include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_patch.hpp"
 #include "gpu/dx12_context.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
+#include "render/gpu_spline_patch.hpp"
+#include "render/material_system.hpp"
 #include "render/visbuf_renderer.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
@@ -260,6 +267,19 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
     CHECK(drawn > 0 && drawn < 500000, "GPU Frustum + Hi-Z culling active on 500k objects");
     CHECK(stats.occludedRetested > 0, "Hi-Z occlusion rejected hidden instances for Pass 2");
     CHECK(pick.hitValid == 1u, "1-thread GPU Picking hit center geometry cleanly");
+
+    // Verify GPU Marquee Selection directly over 64-bit Visibility Buffer on 500k scene!
+    {
+        auto marqueeHits = renderer.marqueeSelectSync(targets, 400, 180, 880, 540, scene.count());
+        bool foundCenter = false;
+        for (EntityId id : marqueeHits) {
+            CHECK(scene.isAlive(id), "GPU Marquee returned live EntityId");
+            if (id == scene.entityIds()[0]) foundCenter = true;
+        }
+        std::printf("  GPU Marquee (480x360 box on 500k VisBuf): %zu unique entities (heroFound=%d)\n",
+                    marqueeHits.size(), foundCenter ? 1 : 0);
+        CHECK(marqueeHits.size() >= 10 && foundCenter, "GPU Marquee selected center hero and surrounding instances");
+    }
 
     // Verify rendered image actually contains varied non-black shaded pixels!
     auto rgba = renderer.readbackColorRgbaSync(targets);
@@ -584,6 +604,281 @@ static void testSharedSlangParity(const std::filesystem::path& shaderDir) {
     std::printf("  Slang dual outputs: PBR WGSL=%zu B, Curvature WGSL=%zu B\n", pbrText.size(), curvText.size());
 }
 
+static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
+    std::printf("[Test] Stage 2 Editor Core: CommandBus, Polar Decomposition, Gizmo, Click-Stack & Expr Parser ...\n");
+
+    // 1. Finite arithmetic expression parser (Unicode minus, decimal comma, precedence, error rejection)
+    f64 v = 0.0;
+    CHECK(editor::parseFiniteExpression("12.5 + 3 * (4 - 1,5)", v) && std::abs(v - 20.0) < 1e-12, "Expr parser precedence + comma");
+    CHECK(editor::parseFiniteExpression("\xE2\x88\x92" "5.5 / 2", v) && std::abs(v + 2.75) < 1e-12, "Expr parser Unicode minus");
+    CHECK(!editor::parseFiniteExpression("1 / 0", v), "Expr parser rejects div-by-zero");
+    CHECK(!editor::parseFiniteExpression("12 + abc", v), "Expr parser rejects invalid text");
+
+    // 2. Higham Polar Decomposition on sheared affine matrix preserves exact orthonormality
+    Mat4d sheared = Mat4d::rotationY(0.7);
+    sheared.m[4] += 0.45 * sheared.m[0]; // Inject strong XY shear
+    sheared.m[8] *= 2.5;                 // Non-uniform scale
+    const Mat4d q = Mat4d::polarDecomposeBasis(sheared);
+    const Vec3d qx{q.m[0], q.m[1], q.m[2]};
+    const Vec3d qy{q.m[4], q.m[5], q.m[6]};
+    const Vec3d qz{q.m[8], q.m[9], q.m[10]};
+    CHECK(std::abs(length(qx) - 1.0) < 1e-9 && std::abs(length(qy) - 1.0) < 1e-9 && std::abs(length(qz) - 1.0) < 1e-9,
+          "Polar decomposition columns unit length");
+    CHECK(std::abs(dot(qx, qy)) < 1e-9 && std::abs(dot(qy, qz)) < 1e-9 && std::abs(dot(qx, qz)) < 1e-9,
+          "Polar decomposition columns mutually orthogonal");
+    CHECK(std::abs(dot(qx, cross(qy, qz)) - 1.0) < 1e-9, "Polar decomposition right-handed det = +1");
+
+    // 3. CommandBus schema validation & Undo/Redo dispatch
+    SceneStore scene;
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, scene);
+
+    std::vector<CanonicalMesh> meshes;
+    meshes.push_back(primitives::makeBeveledBox(1.0f, 1.0f, 1.0f, 0.05f));
+
+    EntityCreateDesc dFront{};
+    dFront.name = "FrontBox";
+    dFront.local = Mat4d::translation({0.0, 0.0, 0.0});
+    dFront.meshIndex = 0;
+    dFront.localSphere = meshes[0].sphere;
+    const EntityId frontId = scene.createEntity(dFront);
+
+    EntityCreateDesc dBack{};
+    dBack.name = "BackBox";
+    dBack.local = Mat4d::translation({0.0, 0.0, -4.0});
+    dBack.meshIndex = 0;
+    dBack.localSphere = meshes[0].sphere;
+    const EntityId backId = scene.createEntity(dBack);
+    scene.evaluateHierarchy(jobs);
+
+    // Reject missing required arg & NaN
+    CHECK(!bus.dispatch("scene.select", {}).ok, "CommandBus rejects missing required argument");
+    Mat4d nanMat = Mat4d::identity();
+    nanMat.m[12] = std::numeric_limits<f64>::quiet_NaN();
+    CHECK(!bus.dispatch("transform.setLocal", {{"entity", frontId}, {"matrix", nanMat}}).ok, "CommandBus rejects NaN Mat4d");
+
+    CHECK(bus.dispatch("scene.select", {{"entity", frontId}}).ok, "CommandBus scene.select succeeded");
+    CHECK(scene.selectedEntity() == frontId, "FrontBox selected");
+
+    // 4. TransformGizmo: draw list, Pivot Edit, drag + Escape cancel, drag + Undo/Redo
+    ViewportCamera cam;
+    cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 8.0);
+    cam.updateMatrices(1280.0f / 720.0f, scene.gpuOrigin());
+
+    ViewportCamera cam34;
+    cam34.setTargetAndAngles({0.0, 0.0, 0.0}, 0.55, 0.38, 8.0);
+    cam34.updateMatrices(1280.0f / 720.0f, scene.gpuOrigin());
+
+    editor::TransformGizmo gizmo;
+    editor::GizmoDrawList dl;
+    gizmo.buildDrawList(scene, cam34, 1280, 720, 1.0f, dl);
+    CHECK(dl.lines.size() > 20 && dl.tris.size() == 9 && dl.quads.size() == 4,
+          "TransformGizmo emitted full 3-axis Move/Rotate/Scale artwork");
+
+    // Project X axis midpoint and test hitTest + drag + Escape cancel
+    Vec2f originPx{}, xEndPx{};
+    CHECK(cam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280, 720, originPx), "Project gizmo origin");
+    const f64 armW = cam.worldPerPixelAt({0.0, 0.0, 0.0}, 720) * 78.0;
+    CHECK(cam.projectWorldToScreen({armW, 0.0, 0.0}, 1280, 720, xEndPx), "Project gizmo +X tip");
+    const Vec2f midX = (originPx + xEndPx) * 0.5f;
+    CHECK(gizmo.hitTest(scene, cam, 1280, 720, 1.0f, midX.x, midX.y) == editor::GizmoPart::MoveX, "Gizmo hitTest detects MoveX");
+
+    CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo beginDrag MoveX");
+    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 120.0f, midX.y);
+    scene.evaluateHierarchy(jobs);
+    CHECK(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x > 0.5, "Gizmo MoveX translated entity");
+    gizmo.cancelDrag(scene);
+    scene.evaluateHierarchy(jobs);
+    CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x) < 1e-9 && scene.undoDepth() == 0,
+          "Gizmo Escape cancel restored transform with 0 Undo entries");
+
+    // Drag and commit -> Undo -> Redo
+    CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo beginDrag MoveX commit");
+    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 120.0f, midX.y);
+    gizmo.endDrag(scene, bus);
+    scene.evaluateHierarchy(jobs);
+    const f64 movedX = scene.worldTransforms()[scene.toDense(frontId)].translationVec().x;
+    CHECK(movedX > 0.5 && scene.undoDepth() == 1, "Gizmo release committed 1 Undo entry");
+    CHECK(bus.dispatch("history.undo").ok, "CommandBus history.undo succeeded");
+    scene.evaluateHierarchy(jobs);
+    CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x) < 1e-9, "Undo restored pre-drag X");
+    CHECK(bus.dispatch("history.redo").ok, "CommandBus history.redo succeeded");
+    scene.evaluateHierarchy(jobs);
+    CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x - movedX) < 1e-9, "Redo restored dragged X");
+
+    // Pivot Edit moves localPivot WITHOUT moving worldTransform!
+    bus.dispatch("history.undo");
+    scene.evaluateHierarchy(jobs);
+    gizmo.setPivotEdit(true);
+    CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo Pivot Edit beginDrag");
+    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 80.0f, midX.y);
+    gizmo.endDrag(scene, bus);
+    scene.evaluateHierarchy(jobs);
+    CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x) < 1e-9,
+          "Pivot Edit kept object world frame unchanged");
+    CHECK(scene.localPivots()[scene.toDense(frontId)].translationVec().x > 0.2,
+          "Pivot Edit moved localPivot");
+
+    // 5. Click-Stacking Transparency / Occlusion Picker
+    editor::ClickStackPicker stack;
+    const EntityId click1 = stack.resolveClick(scene, meshes, cam, 1280, 720, 640.0f, 360.0f, frontId);
+    const EntityId click2 = stack.resolveClick(scene, meshes, cam, 1280, 720, 640.0f, 360.0f, frontId);
+    CHECK(click1 == frontId && click2 == backId, "Click-stacking cycles front -> occluded back object");
+}
+
+static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
+                                                    const std::filesystem::path& shaderDir,
+                                                    const std::filesystem::path& repoRoot) {
+    std::printf("[Test] Stage 2 DX12 MaterialSystem (WIC Bindless + K.faces) & SYNC-006 GPU RMF-Ribbon SplinePatch ...\n");
+
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer = true;
+    CHECK(dx12.init(opts), "DX12 init for Stage 2 hardware tests");
+    if (!dx12.device()) return;
+
+    // 1. MaterialSystem + WIC Bindless Texture decode from real spline-surface-zoo.hash + K.faces render of car.hash
+    render::MaterialSystem matSys;
+    CHECK(matSys.init(dx12), "MaterialSystem init");
+
+    const auto zooPath = repoRoot / "tests/scenes/spline-surface-zoo.hash";
+    if (std::filesystem::exists(zooPath)) {
+        hash::HashDocument doc{};
+        std::string err;
+        CHECK(hash::loadHashFile(zooPath, doc, &err), "loadHashFile spline-surface-zoo.hash");
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        hash::HashImportResult imp{};
+        CHECK(hash::importHashToScene(doc, sc, meshes, jobs, imp, 0.001), "importHashToScene spline-surface-zoo.hash");
+        CHECK(imp.importedMaterials >= 10 && imp.importedAssets >= 1, "Imported materials & embedded PNG asset from zoo");
+        matSys.syncFromScene(sc, zooPath.parent_path());
+        CHECK(matSys.decodedTextureCount() >= 1, "WIC decoded embedded PNG asset into bindless DX12 texture");
+        std::printf("  WIC Bindless Texture test (spline-surface-zoo.hash): %u mats, %u decoded GPU textures\n",
+                    matSys.materialCount(), matSys.decodedTextureCount());
+    }
+
+    const auto carPath = repoRoot / "models/car.hash";
+    if (std::filesystem::exists(carPath)) {
+        hash::HashDocument doc{};
+        std::string err;
+        CHECK(hash::loadHashFile(carPath, doc, &err), "loadHashFile car.hash");
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        hash::HashImportResult imp{};
+        CHECK(hash::importHashToScene(doc, sc, meshes, jobs, imp, 0.001), "importHashToScene car.hash");
+        CHECK(imp.importedMaterials == 10 && imp.importedFaceMasks == 9, "car.hash imported 10 materials & 9 K.faces masks");
+        CHECK(!meshes.empty() && meshes[0].triMaterialIds.size() == meshes[0].indices.size() / 3,
+              "car.hash populated per-triangle material slots");
+
+        matSys.clearTextures();
+        matSys.syncFromScene(sc, carPath.parent_path());
+
+        render::VisBufRenderer renderer;
+        CHECK(renderer.init(dx12, shaderDir), "VisBufRenderer init for car.hash");
+        std::vector<MeshletizedMesh> mls;
+        mls.push_back(buildMeshlets(meshes[0]));
+        renderer.uploadMeshes(mls);
+
+        ViewportCamera cam;
+        const Vec3f c = imp.worldBounds.center();
+        cam.frameBounds({c.x, c.y, c.z}, std::max(imp.worldBounds.radius() * 1.4f, 0.5f));
+        render::ViewportTargets targets;
+        targets.resize(dx12, 640, 360);
+
+        std::vector<GpuInstanceData> gpuInst;
+        std::vector<u32> dirty;
+        const bool full = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+        cam.updateMatrices(640.0f / 360.0f, sc.gpuOrigin());
+
+        auto* cmd = dx12.beginFrameCommands(0);
+        renderer.syncInstances(cmd, 0, gpuInst, full, dirty);
+        renderer.renderViewport(cmd, 0, targets, nullptr, cam, sc.gpuOrigin(),
+                                sc.count(), render::ShadingMode::Solid, false, 320, 180, 0.0f, false, &matSys);
+        dx12.submitFrameCommands(0);
+        dx12.waitIdle();
+
+        auto rgba = renderer.readbackColorRgbaSync(targets);
+        u32 bluePaintPx = 0, darkGlassPx = 0;
+        for (size_t i = 0; i < rgba.size(); i += 4) {
+            const u8 r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+            if (b > r + 15 && b > 100) ++bluePaintPx;
+            if (r < 55 && g < 60 && b < 68 && (r > 18 || b > 22)) ++darkGlassPx;
+        }
+        CHECK(bluePaintPx > 2000 && darkGlassPx > 500, "Multi-material K.faces car.hash rendered distinct paint & glass pixels");
+        std::printf("  Multi-material car.hash DX12 check: paintPx=%u, glass/trimPx=%u\n", bluePaintPx, darkGlassPx);
+        targets.destroy(dx12);
+        renderer.shutdown();
+    }
+
+    // 2. SYNC-006 GPU RMF-Ribbon SplinePatch directly on DX12 Compute Queue (IGpuGeometryGenerator)
+    render::Dx12SplinePatchGenerator gpuSpline;
+    CHECK(gpuSpline.init(dx12, shaderDir), "Dx12SplinePatchGenerator init on ComputeQueue");
+
+    // 2a. Curved quad cube via IGpuGeometryGenerator::dispatchGenerate (zero-readback VRAM output)
+    {
+        SplineAuthoringBlob blob{};
+        blob.type = SplineShapeType::SplinePatch;
+        blob.params.push_back({"fsubdivision", 6.0});
+        blob.data = makeTestCurvedCubeCage(1.0f, 0.35f);
+        std::vector<u8> spl1;
+        CHECK(encodeSplineBlob(blob, spl1), "encodeSplineBlob for GPU RMF-Ribbon");
+
+        GeneratorInputBlob genIn{};
+        genIn.generatorTypeId = kGeneratorSplinePatch;
+        genIn.payload = std::move(spl1);
+        GpuGeneratedMeshRef gpuRef{};
+        CHECK(gpuSpline.dispatchGenerate(genIn, gpuRef), "IGpuGeometryGenerator::dispatchGenerate on DX12 ComputeQueue");
+        CHECK(gpuRef.valid && gpuRef.vertexSrvIndex != kInvalidU32 && gpuRef.vertexCount > 200 && gpuRef.triangleCount == 432,
+              "GPU RMF-Ribbon generated valid VRAM GpuVertex[] buffer");
+
+        RmfRibbonPlan plan{};
+        CHECK(buildRmfRibbonPlan(*blob.data, SplinePatchOptions{.subdiv = 6}, plan), "buildRmfRibbonPlan curved cube");
+        CanonicalMesh rbMesh{};
+        CHECK(gpuSpline.readbackToCanonicalMesh(plan, rbMesh), "Readback GPU RMF-Ribbon vertices for parity check");
+
+        bool allFinite = true;
+        f64 vol6 = 0.0;
+        for (const Vec3f& p : rbMesh.positions) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) allFinite = false;
+        }
+        for (size_t i = 0; i + 2 < rbMesh.indices.size(); i += 3) {
+            const Vec3f& a = rbMesh.positions[rbMesh.indices[i]];
+            const Vec3f& b = rbMesh.positions[rbMesh.indices[i + 1]];
+            const Vec3f& c = rbMesh.positions[rbMesh.indices[i + 2]];
+            vol6 += static_cast<f64>(a.x) * (static_cast<f64>(b.y) * c.z - static_cast<f64>(b.z) * c.y) +
+                    static_cast<f64>(a.y) * (static_cast<f64>(b.z) * c.x - static_cast<f64>(b.x) * c.z) +
+                    static_cast<f64>(a.z) * (static_cast<f64>(b.x) * c.y - static_cast<f64>(b.y) * c.x);
+        }
+        CHECK(allFinite && vol6 / 6.0 > 7.0, "GPU RMF-Ribbon curved cube is finite with positive outward volume");
+        std::printf("  GPU RMF-Ribbon curved cube (ComputeQueue): %u verts, %u tris, vol=%.3f, gpuTime=%.3f ms\n",
+                    gpuRef.vertexCount, gpuRef.triangleCount, vol6 / 6.0, gpuRef.lastGpuMs);
+    }
+
+    // 2b. Real heavy SplinePatch fixture (unique-patches.hash: 2,304 curved cells!) on DX12 Compute Queue
+    const auto uniquePath = repoRoot / "tests/scenes/unique-patches.hash";
+    if (std::filesystem::exists(uniquePath)) {
+        hash::HashDocument doc{};
+        CHECK(hash::loadHashFile(uniquePath, doc), "loadHashFile unique-patches.hash for GPU RMF test");
+        for (const auto& obj : doc.objects) {
+            if (obj.spline.has_value() && obj.spline->data.has_value()) {
+                RmfRibbonPlan plan{};
+                CHECK(buildRmfRibbonPlan(*obj.spline->data, SplinePatchOptions{.subdiv = 6}, plan),
+                      "buildRmfRibbonPlan on unique-patches.hash (2304 cells)");
+                GpuGeneratedMeshRef ref{};
+                CHECK(gpuSpline.evaluatePlanOnComputeQueue(plan, 0.001f, ref),
+                      "DX12 ComputeQueue evaluated 2304 RMF-Ribbon cells directly into VRAM");
+                std::printf("  GPU RMF-Ribbon unique-patches.hash: %u cells -> %u verts, %u tris in %.3f ms (ComputeQueue, zero readback!)\n",
+                            ref.cellCount, ref.vertexCount, ref.triangleCount, ref.lastGpuMs);
+                break;
+            }
+        }
+    }
+
+    gpuSpline.shutdown();
+    matSys.shutdown();
+    dx12.shutdown();
+}
+
 static int runCliExportSample(const std::filesystem::path& outPath, JobSystem& jobs) {
     SceneStore sc;
     std::vector<CanonicalMesh> meshes;
@@ -691,6 +986,8 @@ int main(int argc, char** argv) {
     testSplinePatchGenerator();
     testHashCodecAndRealFiles(jobs, repoRoot);
     testSharedSlangParity(shaderDir);
+    testEditorCoreGizmoCommandBus(jobs);
+    testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot);
     testDx12Hardware500k(jobs, shaderDir);
 
     if (gFailures == 0) {

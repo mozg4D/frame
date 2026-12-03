@@ -40,6 +40,13 @@ public:
     void pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusPx = 0.0f,
                   u32 borderRgba8 = 0, f32 borderWidthPx = 0.0f);
 
+    void pushTextureRect(Vec4f rectPx, Vec4f clipPx, u32 textureSrv, f32 radiusPx = 0.0f,
+                         u32 borderRgba8 = 0, f32 borderWidthPx = 0.0f);
+
+    void pushLine(Vec2f p0Px, Vec2f p1Px, Vec4f clipPx, f32 thicknessPx, u32 colorRgba8);
+
+    void pushTriangle(Vec2f aPx, Vec2f bPx, Vec2f cPx, Vec4f clipPx, u32 colorRgba8);
+
     void pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
                   FontKind font, f32 sizePx, u32 colorRgba8);
 

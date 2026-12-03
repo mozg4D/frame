@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,10 +22,10 @@ struct GpuVertex {
 };
 static_assert(sizeof(GpuVertex) == 32);
 
-// 48-byte GPU meshlet header (3 x float4, directly readable in AS / MS / VisBuf Shade)
+// 48-byte GPU meshlet header (3 x float4, directly readable in MS / Compute / VisBuf Shade)
 struct GpuMeshlet {
     u32   vertexOffset   = 0; // Offset into global meshletVertices[]
-    u32   triangleOffset = 0; // Offset into global meshletTriangles[] (1 u32 = 3 packed u8 indices)
+    u32   triangleOffset = 0; // Offset into global meshletTriangles[] (1 u32 = i0|(i1<<8)|(i2<<16)|(matSlot<<24))
     u32   vertexCount    = 0;
     u32   triangleCount  = 0;
 
@@ -36,9 +37,10 @@ struct GpuMeshlet {
 };
 static_assert(sizeof(GpuMeshlet) == 48);
 
-constexpr u32 kMeshClosedSolidFlag = 1u << 31;
+constexpr u32 kMeshClosedSolidFlag  = 1u << 31;
+constexpr u32 kMeshHasAuthoredUvFlag = 1u << 30;
 
-// 32-byte per-mesh descriptor inside GPU bindless mega-heap
+// 48-byte (3 x float4) per-mesh descriptor inside GPU bindless mega-heap
 struct GpuMeshDesc {
     u32 vertexBase          = 0;
     u32 meshletBase         = 0;
@@ -47,9 +49,13 @@ struct GpuMeshDesc {
     u32 meshletTriangleBase = 0;
     u32 totalTriangles      = 0;
     u32 lod1MeshletOffset   = 0; // Local offset inside this mesh's meshlets for compact silhouette LOD1
-    u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 31 = kMeshClosedSolidFlag
+    u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 30 = kMeshHasAuthoredUvFlag; bit 31 = kMeshClosedSolidFlag
+    u32 matTableBase        = 0; // Offset into global meshMaterialTable[] (maps 1-based triMatSlot -> global materialId)
+    u32 matTableCount       = 0; // Number of entries in meshMaterialTable[] for this mesh
+    u32 pad0                = 0;
+    u32 pad1                = 0;
 };
-static_assert(sizeof(GpuMeshDesc) == 32);
+static_assert(sizeof(GpuMeshDesc) == 48);
 
 struct CanonicalMesh {
     std::string        name;
@@ -59,6 +65,9 @@ struct CanonicalMesh {
     std::vector<u32>   indices; // Triangle list (3 * triCount)
     std::vector<u32>   vertexEdgeFlags; // Optional per-vertex cage/crease hints -> GpuVertex::edgeFlags
     std::vector<u8>    triEdgeFlags;    // Optional per-triangle 3-bit cage seam mask (bit0=bc, bit1=ca, bit2=ab)
+    std::vector<u16>   triMaterialIds;  // Optional per-triangle 1-based local slot (0 = inherit instance mat; 1..N = materialPalette[slot-1])
+    std::vector<u32>   materialPalette; // Maps 1-based local slot -> global SceneStore material index
+    bool               hasAuthoredUv = false; // True when UVs are authored/imported; false uses Frame Cubic Triplanar UV
     f32                creaseAngleDeg = 44.0f; // Matches Frame default polygon crease angle
 
     Aabb3f           bounds{};
@@ -66,25 +75,30 @@ struct CanonicalMesh {
 
     void recomputeBounds();
     void computeSmoothNormals();
+    // Computes shading normals respecting `creaseAngleDeg` (edges strictly above angle are hard)
+    // and optionally splits face-varying corner UVs (`3 * triCount`) into per-vertex `uvs`.
+    void computeCreaseNormals(std::span<const Vec2f> cornerUvs = {});
 };
 
 struct MeshletizedMesh {
     std::vector<GpuVertex>  vertices;
     std::vector<GpuMeshlet> meshlets;         // [0..lod0MeshletCount-1] = exact LOD0; [lod1MeshletOffset..] = optional compact LOD1
     std::vector<u32>        meshletVertices;  // Mesh-local vertex index per meshlet vertex
-    std::vector<u32>        meshletTriangles; // Packed u8(i0) | (u8(i1)<<8) | (u8(i2)<<16)
+    std::vector<u32>        meshletTriangles; // Packed u8(i0) | (u8(i1)<<8) | (u8(i2)<<16) | (u8(triMatSlot)<<24)
+    std::vector<u32>        materialTable;    // Local 1-based slot -> global SceneStore material index
     BoundingSphere4f        localSphere{};
     u32                     totalTriangles    = 0;
     u32                     lod0MeshletCount  = 0;
     u32                     lod1MeshletOffset = 0;
     u32                     lod1MeshletCount  = 0;
     bool                    isClosedSolid     = false;
+    bool                    hasAuthoredUv     = false;
 };
 
 // Converts CanonicalMesh into cache-optimized 64-vert / 64-tri Meshlets with bounding spheres & normal cones.
 MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh);
 
-// Isolated pure-data Generator contract (ready for live SplinePatch rewrite, Extrude, Unite, Boolean, Retopo).
+// Isolated pure-data Generator contract (CPU fallback / WASM path).
 struct GeneratorInputBlob {
     u32              generatorTypeId = 0;
     u64              paramsHash      = 0;
