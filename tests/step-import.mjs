@@ -8,7 +8,7 @@ const sha=b=>createHash('sha256').update(b).digest('hex');
 export async function stepImportChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),r=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return r;};
  const menuConvert=async mesh=>{
-  await page.evaluate(id=>{FrameGeometry.toPatchMenu(node(id));},mesh.id);
+  await page.evaluate(id=>{FrameGeometry.toPatch(node(id)).catch(()=>{});},mesh.id);
   await page.waitForFunction(id=>node(id)?.type==='spline_patch',mesh.id,{timeout:6000});
   return (await call('scene.inspect')).objects.find(n=>n.id===mesh.id);
  };

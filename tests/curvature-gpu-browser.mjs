@@ -293,11 +293,11 @@ export async function curvatureGpuChecks(page){
       buttons:[...document.querySelectorAll('#attrContent button')].map(el=>el.textContent.trim())
     };
   },retopoSph.hash);
-  check('Curvature Off Attributes shows ONLY mode (Bend/Gaussian), smooth mm, convert (Off/Retopology/Spline Patch) with zero clutter',
-    uiOff.labels.join(',')==='mode,smooth mm,convert'&&uiOff.outputs===0&&uiOff.buttons.join(',')==='Bend,Gaussian,Off,Retopology,Spline Patch',uiOff);
+  check('Curvature Off Attributes shows ONLY mode (Bend/Gaussian), smooth mm, retopology (off) with zero clutter',
+    uiOff.labels.join(',')==='mode,smooth mm,retopology'&&uiOff.outputs===0&&uiOff.buttons.join(',')==='Bend,Gaussian,off',uiOff);
 
-  const rCoarse=await call('view.edgeAngles',{id:retopoSph.hash,enabled:true,mode:'Bend',convert:'Retopology',angle:22,deviation:2.5});
-  const rFine=await call('view.edgeAngles',{id:retopoSph.hash,enabled:true,mode:'Bend',convert:'Retopology',angle:8,deviation:0.4});
+  const rCoarse=await call('view.edgeAngles',{id:retopoSph.hash,enabled:true,mode:'Bend',retopology:true,angle:22,deviation:2.5});
+  const rFine=await call('view.edgeAngles',{id:retopoSph.hash,enabled:true,mode:'Bend',retopology:true,angle:8,deviation:0.4});
   const uiRetopo=await page.evaluate(h=>{
     const n=nodes.find(x=>x.nativeHash===h),idx=n.tags.findIndex(t=>t.kind==='curvature');
     selectedTag={owner:n.id,index:idx};activateTab('tabAttributes');renderAttributes();
@@ -307,12 +307,12 @@ export async function curvatureGpuChecks(page){
   await call('scene.open',{name:'retopo-curv.hash',base64:savedR.base64});
   const reopenedR=await call('view.edgeAngles',{id:retopoSph.hash});
   check('Curvature Retopology recomputes from original source, persists in HASH, and shows angle ° + deviation mm',
-    !rFine.pending&&rFine.convert==='Retopology'&&rCoarse.previewTriangles>0&&rFine.previewTriangles>rCoarse.previewTriangles&&
-    reopenedR.tags?.[0]?.convert==='Retopology'&&reopenedR.tags?.[0]?.angle===8&&
-    uiRetopo.labels.join(',')==='mode,smooth mm,convert,angle °,deviation mm'&&uiRetopo.outputs===0,
+    !rFine.pending&&rFine.retopology===true&&rCoarse.previewTriangles>0&&rFine.previewTriangles>rCoarse.previewTriangles&&
+    reopenedR.tags?.[0]?.retopology===true&&reopenedR.tags?.[0]?.angle===8&&
+    uiRetopo.labels.join(',')==='mode,smooth mm,retopology,angle °,deviation mm'&&uiRetopo.outputs===0,
     {rCoarse:rCoarse.previewTriangles,rFine:rFine.previewTriangles,reopenedR,uiRetopo});
 
-  // Make Editable (C) bakes Curvature Retopology -> canonical mesh with convert='Off', allowing immediate polygon pick & edit!
+  // Make Editable (C) bakes Curvature Retopology -> canonical mesh with retopology=false, allowing immediate polygon pick & edit!
   const bakedRetopo=await call('scene.convert',{id:retopoSph.hash});
   const bakedStatus=await call('view.edgeAngles',{id:bakedRetopo.hash});
   const postBakePick=await page.evaluate(async hash=>{
@@ -327,39 +327,9 @@ export async function curvatureGpuChecks(page){
   await call('edit.history',{action:'undo'});
   await call('edit.history',{action:'undo'});
   const undoRetopo=(await call('scene.inspect')).objects.find(o=>o.hash===retopoSph.hash);
-  check('Make Editable bakes Curvature Retopology, resets convert to Off, supports immediate polygon pick/delete, and undoes cleanly',
-    bakedRetopo.type==='mesh'&&bakedStatus.convert==='Off'&&postBakePick.pickedCount>0&&postBakePick.delTris===bakedRetopo.mesh.triangles-2&&undoRetopo?.mesh?.triangles===si.length/3,
-    {bakedRetopo:bakedRetopo.mesh,bakedConvert:bakedStatus.convert,postBakePick,undoTris:undoRetopo?.mesh?.triangles});
-
-  // 12. Curvature Spline Patch live solver + disappearing Stop button + Make Editable bake -> real spline_patch + child spline!
-  await call('scene.new');
-  const [sadV2,sadI2]=makeSaddle(20,20,80,14);
-  const patchSrc=await call('mesh.create',{name:'Curv Patch Saddle',vertices:sadV2,indices:sadI2});
-  await call('view.edgeAngles',{id:patchSrc.hash,enabled:true,mode:'Bend',convert:'Spline Patch',maxDeviation:1.2});
-  const patchCheck=await page.evaluate(async hash=>{
-    const n=nodes.find(x=>x.nativeHash===hash),idx=n.tags.findIndex(t=>t.kind==='curvature');
-    selectedTag={owner:n.id,index:idx};activateTab('tabAttributes');renderAttributes();
-    const deadline=performance.now()+12000;
-    let st=await frameAI.call('view.edgeAngles',{id:hash});
-    while(st.patch?.running&&performance.now()<deadline){
-      await new Promise(r=>setTimeout(r,200));
-      st=await frameAI.call('view.edgeAngles',{id:hash});
-    }
-    const labels=[...document.querySelectorAll('#attrContent .attr-lab')].map(el=>el.textContent.trim()).filter(Boolean);
-    const stopHidden=!!document.querySelector('[data-curv-patch-stop-row]')?.hidden;
-    const notice=document.getElementById('frame-recognition-notice')?.textContent?.trim()||'';
-    return {st,labels,stopHidden,notice};
-  },patchSrc.hash);
-  const bakedPatch=await call('scene.convert',{id:patchSrc.hash});
-  const patchInspect=await call('scene.inspect');
-  const childSpline=patchInspect.objects.find(o=>o.parent===bakedPatch.hash&&o.type==='spline');
-  await call('edit.history',{action:'undo'});
-  const undoPatch=(await call('scene.inspect')).objects.find(o=>o.name==='Curv Patch Saddle');
-  check('Curvature Spline Patch finishes cleanly, hides Stop/Computing, and Make Editable bakes real spline_patch + child spline (Undoable)',
-    !patchCheck.st.patch?.running&&patchCheck.st.patch?.ready&&patchCheck.st.previewTriangles>0&&
-    patchCheck.labels.join(',')==='mode,smooth mm,convert,max deviation mm'&&patchCheck.stopHidden&&patchCheck.notice===''&&
-    bakedPatch.type==='spline_patch'&&!!childSpline&&undoPatch?.type==='mesh',
-    {patch:patchCheck.st.patch,labels:patchCheck.labels,stopHidden:patchCheck.stopHidden,notice:patchCheck.notice,bakedType:bakedPatch.type,hasChild:!!childSpline,undoType:undoPatch?.type});
+  check('Make Editable bakes Curvature Retopology, resets retopology to false, supports immediate polygon pick/delete, and undoes cleanly',
+    bakedRetopo.type==='mesh'&&bakedStatus.retopology===false&&postBakePick.pickedCount>0&&postBakePick.delTris===bakedRetopo.mesh.triangles-2&&undoRetopo?.mesh?.triangles===si.length/3,
+    {bakedRetopo:bakedRetopo.mesh,bakedRetopoFlag:bakedStatus.retopology,postBakePick,undoTris:undoRetopo?.mesh?.triangles});
 
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__curvGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});

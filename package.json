@@ -50,7 +50,6 @@
     "test:surface-recognition": "node tests/surface-recognition.mjs",
     "test:curvature-gpu": "node tests/curvature-gpu-browser.mjs --headless",
     "test:retopology": "node tests/retopology-browser.mjs --headless",
-    "test:to-spline-patch": "node tests/to-spline-patch-browser.mjs --headless",
     "test:svg": "node tests/svg-import.mjs",
     "test:dxf": "node tests/dxf-import.mjs",
     "test:surfaces": "node tests/surface-correctness.mjs",
