@@ -38,7 +38,7 @@ try{
     await frameAI.call('scene.new');
     const cube=await frameAI.call('scene.create',{type:'cube',params:{'size x':100,'size y':100,'size z':100}});
     const patch=await frameAI.call('scene.convert',{id:cube.hash});
-    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:4,'fast surface':true}});
+    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:4}});
     // Assign small 64x64 texture -> must stay Tier 0 (64x64), NOT scaled up!
     const mSmall=await frameAI.call('material.create',{name:'Small64'});
     await frameAI.call('material.texture',{material:mSmall.uid,slot:'baseColor',base64:await makeQuadrantPNG(64,64)});
@@ -88,11 +88,11 @@ try{
     const afterUndo=await frameAI.call('uv.inspect',{id:patchHash,includeCells:true});
     // Render PNG template
     const tpl=await frameAI.call('uv.renderTemplate',{id:patchHash,width:512,height:512,fillIslands:true,labels:true});
-    // Switch fast surface OFF (adaptive spline_patch) and verify importedUV still exists on GPU!
-    await frameAI.call('scene.update',{id:patchHash,params:{'fast surface':false}});
+    // Switch fsubdivision to Auto CAD (0) and verify importedUV still exists on GPU!
+    await frameAI.call('scene.update',{id:patchHash,params:{fsubdivision:0}});
     const meshAdaptive=frameEngine.scene.meshes.find(m=>m.hashId===patchHash&&!m.replicaMatrix);
     const adaptiveHasUV=!!meshAdaptive?.uvSource?.resource&&meshAdaptive.uvSource.count===meshAdaptive.triangleCount*6;
-    await frameAI.call('scene.update',{id:patchHash,params:{'fast surface':true}});
+    await frameAI.call('scene.update',{id:patchHash,params:{fsubdivision:4}});
     // HASH save + reload round-trip preserves patchUV!
     const exported=await frameAI.call('scene.export',{includeData:true});
     await frameAI.call('scene.open',{name:'uv-roundtrip.hash',base64:exported.base64});
@@ -116,7 +116,7 @@ try{
   check('uv.transform and Undo/Redo work cleanly on patch UVs',
     uvApiRes.transformOk&&uvApiRes.undoOk,uvApiRes);
   check('uv.renderTemplate renders valid PNG wireframe template for AI',uvApiRes.tplOk,uvApiRes);
-  check('Adaptive (fast surface: false) spline_patch evaluates patchUV into GPU importedUVs',uvApiRes.adaptiveHasUV);
+  check('Auto CAD (fsubdivision: 0) spline_patch evaluates patchUV into GPU importedUVs',uvApiRes.adaptiveHasUV);
   check('HASH save + reload preserves face-varying patchUV identically',uvApiRes.hashRoundTripOk);
 
   // 3. Double-click UV tag in Objects Browser opens clean detached uvedit window (ZERO editing tools!)
@@ -149,7 +149,7 @@ try{
     // Now convert a simple UV-mapped polygon box back to Spline Patch via mesh.toSplinePatch
     const box=await frameAI.call('scene.create',{type:'cube',params:{'size x':80,'size y':80,'size z':80}});
     const p1=await frameAI.call('scene.convert',{id:box.hash});
-    await frameAI.call('scene.update',{id:p1.hash,params:{fsubdivision:1,'fast surface':true}});
+    await frameAI.call('scene.update',{id:p1.hash,params:{fsubdivision:1}});
     const m1=await frameAI.call('scene.convert',{id:p1.hash});
     await frameAI.call('uv.unwrap',{id:m1.hash,method:'box'});
     const beforeToPatch=await frameAI.call('uv.inspect',{id:m1.hash});
@@ -175,7 +175,7 @@ try{
     let bin='';for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
     const cube=await frameAI.call('scene.create',{type:'cube',params:{'size x':120,'size y':120,'size z':120}});
     const patch=await frameAI.call('scene.convert',{id:cube.hash});
-    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:4,'fast surface':true}});
+    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:4}});
     await frameAI.call('uv.unwrap',{id:patch.hash,method:'atlas'});
     const mat=await frameAI.call('material.create',{name:'PT4KGreen'});
     await frameAI.call('material.texture',{material:mat.uid,slot:'baseColor',base64:btoa(bin)});
