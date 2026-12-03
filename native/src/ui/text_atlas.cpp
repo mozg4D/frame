@@ -16,8 +16,8 @@ bool DirectWriteTextAtlas::init(gpu::Dx12Context& ctx) {
     if (!loadSystemFont(L"Segoe UI", fontSans_)) {
         loadSystemFont(L"Arial", fontSans_);
     }
-    if (!loadSystemFont(L"Cascadia Mono", fontMono_)) {
-        if (!loadSystemFont(L"Consolas", fontMono_)) {
+    if (!loadSystemFont(L"Consolas", fontMono_)) {
+        if (!loadSystemFont(L"Cascadia Mono", fontMono_)) {
             fontMono_ = fontSans_;
         }
     }
@@ -96,6 +96,13 @@ GlyphInfo DirectWriteTextAtlas::rasterizeGlyph(u32 codepoint, FontKind fontKind,
 
     UINT16 glyphIndex = 0;
     if (FAILED(face->GetGlyphIndices(&codepoint, 1, &glyphIndex))) return g;
+    if (glyphIndex == 0 && fontKind == FontKind::Mono && fontSans_ && fontSans_.Get() != face) {
+        UINT16 fbIdx = 0;
+        if (SUCCEEDED(fontSans_->GetGlyphIndices(&codepoint, 1, &fbIdx)) && fbIdx != 0) {
+            face       = fontSans_.Get();
+            glyphIndex = fbIdx;
+        }
+    }
 
     DWRITE_FONT_METRICS fm{};
     face->GetMetrics(&fm);

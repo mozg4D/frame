@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(FrameNative VERSION 0.1.0 LANGUAGES CXX)
+project(FrameNative VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ set(FRAME_D3D12MA_DIR    "${FRAME_THIRD_PARTY}/d3d12ma")
 set(FRAME_YOGA_DIR       "${FRAME_THIRD_PARTY}/yoga")
 set(FRAME_MESHOPT_DIR    "${FRAME_THIRD_PARTY}/meshoptimizer")
 set(FRAME_STREAMLINE_DIR "${FRAME_THIRD_PARTY}/streamline")
+set(FRAME_LIBWEBP_DIR    "${FRAME_THIRD_PARTY}/libwebp")
 
 find_program(FRAME_SLANGC slangc
     HINTS "${CMAKE_CURRENT_SOURCE_DIR}/.toolchain/slang/bin"
@@ -74,6 +75,25 @@ add_library(frame_yoga STATIC ${FRAME_YOGA_SOURCES})
 target_include_directories(frame_yoga PUBLIC "${FRAME_YOGA_DIR}")
 target_compile_features(frame_yoga PUBLIC cxx_std_20)
 target_compile_options(frame_yoga PRIVATE /W0 /EHsc /utf-8)
+
+# 4. Google libwebp decoder (BSD, static C library for WebP textures on all Windows machines without Store codec)
+set(FRAME_HAS_LIBWEBP OFF)
+if(EXISTS "${FRAME_LIBWEBP_DIR}/CMakeLists.txt")
+    set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+    set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
+    set(WEBP_LINK_STATIC ON CACHE BOOL "" FORCE)
+    add_subdirectory("${FRAME_LIBWEBP_DIR}" third_party_build/libwebp EXCLUDE_FROM_ALL)
+    set(FRAME_HAS_LIBWEBP ON)
+endif()
 
 # =============================================================================
 # Platform-agnostic Frame Core Libraries (Zero Win32/DX12 headers -> WASM-ready)
@@ -178,9 +198,15 @@ target_link_libraries(frame_render PUBLIC
     windowscodecs.lib
     ole32.lib
 )
+if(FRAME_HAS_LIBWEBP)
+    target_link_libraries(frame_render PRIVATE webpdecoder)
+    target_include_directories(frame_render PRIVATE "${FRAME_LIBWEBP_DIR}/src")
+    target_compile_definitions(frame_render PRIVATE FRAME_HAS_LIBWEBP=1)
+endif()
 
 add_library(frame_ui STATIC
     src/ui/editor_ui.cpp
+    src/ui/svg_icon_atlas.cpp
     src/ui/text_atlas.cpp
     src/ui/ui_renderer.cpp
     src/ui/yoga_ui.cpp
@@ -318,6 +344,7 @@ target_link_libraries(frame_tests PRIVATE
     frame_editor
     frame_gpu
     frame_render
+    frame_ui
 )
 add_dependencies(frame_tests frame_shaders)
 frame_deploy_runtime_dlls(frame_tests)

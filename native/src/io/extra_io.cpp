@@ -1045,6 +1045,31 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
     return false;
 }
 
+bool exportSceneToVtkBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, f64 sceneToMmScale) {
+    outBytes.clear();
+    std::vector<Vec3f> pos;
+    std::vector<u32> idx;
+    collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx);
+    if (pos.empty() || idx.size() < 3) return false;
+    const size_t tc = idx.size() / 3;
+
+    std::ostringstream ss;
+    ss << "# vtk DataFile Version 3.0\n"
+       << "Exported by Frame Native\n"
+       << "ASCII\n"
+       << "DATASET POLYDATA\n"
+       << "POINTS " << pos.size() << " float\n";
+    for (const auto& p : pos) ss << p.x << ' ' << p.y << ' ' << p.z << '\n';
+    ss << "POLYGONS " << tc << ' ' << (tc * 4) << '\n';
+    for (size_t t = 0; t < tc; ++t) {
+        ss << "3 " << idx[t * 3 + 0] << ' ' << idx[t * 3 + 1] << ' ' << idx[t * 3 + 2] << '\n';
+    }
+    const std::string s = ss.str();
+    outBytes.assign(s.begin(), s.end());
+    return true;
+}
+
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale,
                          std::string* outError) {
@@ -1053,6 +1078,10 @@ bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& sc
     std::vector<u8> out;
     if (ext == ".ply") {
         if (!exportSceneToPlyBytes(scene, meshes, out, true, sceneToMmScale)) return false;
+        return writeFileBytes(path, out, outError);
+    }
+    if (ext == ".vtk") {
+        if (!exportSceneToVtkBytes(scene, meshes, out, sceneToMmScale)) return false;
         return writeFileBytes(path, out, outError);
     }
     if (ext == ".3mf") {

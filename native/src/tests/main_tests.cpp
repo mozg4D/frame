@@ -36,6 +36,9 @@
 #include "render/visbuf_renderer.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
+#include "ui/editor_ui.hpp"
+#include "ui/svg_icon_atlas.hpp"
+#include "ui/svg_icons.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -690,8 +693,8 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     editor::TransformGizmo gizmo;
     editor::GizmoDrawList dl;
     gizmo.buildDrawList(scene, cam34, 1280, 720, 1.0f, dl);
-    CHECK(dl.lines.size() > 20 && dl.tris.size() == 9 && dl.quads.size() == 4,
-          "TransformGizmo emitted full 3-axis Move/Rotate/Scale artwork");
+    CHECK(dl.tris.size() >= 84,
+          "TransformGizmo emitted full HTML combined 3-axis Move/Rotate/Scale triangle mesh");
 
     // Project X axis midpoint and test hitTest + drag + Escape cancel
     Vec2f originPx{}, xEndPx{};
@@ -3066,6 +3069,120 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
     std::printf("  Stage 3.8 Core Completeness verified (Isolate, Materials/HDRI, Helpers/Gizmo, UV Islands, To-Patch, STEP, FileInstance)\n");
 }
 
+static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
+    std::printf("[Test] Stage 3.9 HTML UI Parity (Direct2D SVG Atlas, WebP Decode, DisplayUnits, ViewportRect, HTML Gizmo, VTK Export) ...\n");
+
+    // 0. Native WebP decoder (libwebp) decodes built-in textures/tex-01.*.webp on all Windows machines
+    {
+        const std::filesystem::path texPath = repoRoot / "textures" / ui::kBuiltinTextureFiles[0];
+        if (std::filesystem::exists(texPath)) {
+            std::ifstream tf(texPath, std::ios::binary | std::ios::ate);
+            const std::streamsize sz = tf.tellg();
+            tf.seekg(0, std::ios::beg);
+            std::vector<u8> bytes(static_cast<size_t>(sz));
+            tf.read(reinterpret_cast<char*>(bytes.data()), sz);
+            render::DecodedImageRgba8 img{};
+            CHECK(render::MaterialSystem::decodeImageBytes(bytes, img) && img.width > 0 && img.height > 0 &&
+                  img.pixels.size() == static_cast<size_t>(img.width) * img.height * 4u,
+                  "Native WebP decoder decoded built-in textures/tex-01.*.webp");
+        }
+    }
+
+    // 1. Direct2D SVG rasterizer produces crisp non-zero pixels at native 1x and 2x DPI across HTML icon families
+    {
+        const ui::IconId sampleIcons[] = {
+            ui::IconId::NewFile,
+            ui::IconId::TabObjects,
+            ui::IconId::TabMaterialMgr,
+            ui::IconId::ObjCube,
+            ui::IconId::SplinePatch,
+            ui::IconId::PlantOak,
+            ui::IconId::CurvatureShader,
+            ui::IconId::ViewOpen,
+            ui::IconId::TexLoad,
+            ui::IconId::ShadingSolid,
+        };
+        for (ui::IconId id : sampleIcons) {
+            u32 nz1 = 0, nz2 = 0;
+            CHECK(ui::SvgIconAtlas::testRasterizeIconCpu(id, 1.0f, nz1) && nz1 > 8,
+                  "Direct2D SVG icon rasterized non-empty pixels at 1x DPI");
+            CHECK(ui::SvgIconAtlas::testRasterizeIconCpu(id, 2.0f, nz2) && nz2 >= nz1 * 2u,
+                  "Direct2D SVG icon scaled crisply at 2x DPI");
+        }
+        CHECK(ui::kBuiltinTextureFiles.size() == 32u, "All 32 built-in HTML textures cataloged");
+        CHECK(ui::kMaterialPaletteHsl.size() == 21u, "Exact 7x3 HTML Material Palette cataloged");
+    }
+
+    // 2. All 7 Frame HTML Display Units (nm..km, default mm) + exact 256dip #panel / docked #frame-curves viewportRectPx
+    {
+        ui::EditorUi ed;
+        CHECK(ed.displayUnit() == ui::DisplayUnit::Millimeters, "Default DisplayUnit matches HTML (mm)");
+        CHECK(std::abs(ui::displayUnitScale(ui::DisplayUnit::Nanometers) - 1.0e9) < 1.0, "nm scale == 1e9");
+        CHECK(std::abs(ui::displayUnitScale(ui::DisplayUnit::Kilometers) - 0.001) < 1e-9, "km scale == 0.001");
+        CHECK(ed.activeTab() == ui::PanelTab::Objects, "Default active tab matches HTML (Objects Library)");
+
+        const Vec4f vpHide = ed.viewportRectPx(1440, 860, 1.0f, true);
+        CHECK(vpHide.x == 0.0f && vpHide.y == 0.0f && vpHide.z == 1440.0f && vpHide.w == 860.0f, "hideUi uses full window");
+
+        const Vec4f vpNormal = ed.viewportRectPx(1440, 860, 1.0f, false);
+        CHECK(std::abs(vpNormal.z - (1440.0f - 256.0f)) < 1.5f && std::abs(vpNormal.w - 860.0f) < 1.5f,
+              "Normal UI reserves exact 256px right #panel");
+
+        ed.toggleTimeline();
+        const Vec4f vpCurves = ed.viewportRectPx(1440, 860, 1.0f, false);
+        CHECK(vpCurves.w < vpNormal.w - 100.0f && std::abs(vpCurves.z - vpNormal.z) < 1.0f,
+              "Docked #frame-curves reduces #vp height beneath viewport");
+    }
+
+    // 3. HTML Gizmo Screen-Plane Move & Uniform Center Scale hit-testing
+    {
+        SceneStore sc;
+        CanonicalMesh box = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        EntityCreateDesc d{};
+        d.name        = "GizmoBox";
+        d.meshIndex   = 0;
+        d.localSphere = box.sphere;
+        const EntityId id = sc.createEntity(d);
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(id);
+
+        ViewportCamera cam;
+        cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.55, 0.35, 8.0);
+        cam.updateMatrices(1280.0f / 720.0f, sc.gpuOrigin());
+
+        editor::TransformGizmo gz;
+        Vec2f orig{};
+        CHECK(cam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280, 720, orig), "Project gizmo origin");
+        CHECK(gz.hitTest(sc, cam, 1280, 720, 1.0f, orig.x, orig.y) == editor::GizmoPart::ScaleUniform,
+              "Center white circle hits ScaleUniform");
+    }
+
+    // 4. VTK ASCII POLYDATA export -> re-import round-trip
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc d{};
+        d.name        = "VtkCube";
+        d.meshIndex   = 0;
+        d.localSphere = meshes[0].sphere;
+        sc.createEntity(d);
+        sc.evaluateHierarchy(jobs);
+
+        std::vector<u8> vtkBytes;
+        CHECK(io::exportSceneToVtkBytes(sc, meshes, vtkBytes, 1000.0) && !vtkBytes.empty(), "VTK export produced bytes");
+
+        SceneStore sc2;
+        std::vector<CanonicalMesh> meshes2;
+        io::MeshImportResult res2{};
+        CHECK(io::importVtkBytes(vtkBytes, "VtkCube", sc2, meshes2, jobs, res2, false, 0.001), "VTK re-import succeeded");
+        CHECK(sc2.count() == 1 && !meshes2.empty() && meshes2[0].indices.size() == meshes[0].indices.size(),
+              "VTK export->import preserved exact triangle count");
+    }
+
+    std::printf("  Stage 3.9 HTML UI Parity verified (Direct2D SVG Atlas, 7 DisplayUnits, ViewportRect, HTML Gizmo, VTK Export)\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -3104,6 +3221,7 @@ int main(int argc, char** argv) {
     testFullCoreModelingToolsAndExtraIo(jobs);
     testRealWebCoreHashFixtures(jobs, repoRoot);
     testStage38CoreCompleteness(jobs);
+    testStage39HtmlUiParity(jobs, repoRoot);
     testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir);
     testCadStage36Dx12HardwareRender(jobs, shaderDir);
     testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);

@@ -102,6 +102,10 @@ public:
     static bool showSaveHashDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.hash");
     static bool showOpenSceneDialog(HWND owner, std::filesystem::path& outPath, bool merge = false);
     static bool showExportSceneDialog(HWND owner, std::filesystem::path& outPath, const std::wstring& defaultName = L"scene.glb");
+    static bool showSaveWithExtDialog(HWND owner, std::filesystem::path& outPath,
+                                      const wchar_t* filter, const wchar_t* defExt,
+                                      const std::wstring& defaultName, const wchar_t* title = L"Save File");
+    static bool copyTextToClipboard(HWND owner, const std::string& utf8);
     static bool showOpenTextureDialog(HWND owner, std::filesystem::path& outPath);
     static bool showOpenHdriDialog(HWND owner, std::filesystem::path& outPath);
 

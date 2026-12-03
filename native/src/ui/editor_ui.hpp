@@ -15,38 +15,55 @@
 #include "render/visbuf_renderer.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
+#include "ui/svg_icons.hpp"
 #include "ui/ui_renderer.hpp"
 #include "ui/yoga_ui.hpp"
 
 #include <array>
+#include <filesystem>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 namespace frame::ui {
 
+// Exact 7 HTML Frame Display Units (index.html line 21900: ['nm','µm','mm','cm','dm','m','km'])
+// SceneStore internal coordinates are in meters (1.0 = 1 m = 1000 mm).
 enum class DisplayUnit : u8 {
-    Meters      = 0, // x1.0    "m"
-    Centimeters = 1, // x100.0  "cm"
-    Millimeters = 2, // x1000.0 "mm"
+    Nanometers  = 0, // x1e9
+    Micrometers = 1, // x1e6
+    Millimeters = 2, // x1000 (default in Frame HTML!)
+    Centimeters = 3, // x100
+    Decimeters  = 4, // x10
+    Meters      = 5, // x1
+    Kilometers  = 6, // x0.001
 };
 
 inline f64 displayUnitScale(DisplayUnit u) {
     switch (u) {
+    case DisplayUnit::Nanometers:  return 1.0e9;
+    case DisplayUnit::Micrometers: return 1.0e6;
     case DisplayUnit::Millimeters: return 1000.0;
     case DisplayUnit::Centimeters: return 100.0;
-    case DisplayUnit::Meters:
-    default:                       return 1.0;
+    case DisplayUnit::Decimeters:  return 10.0;
+    case DisplayUnit::Meters:      return 1.0;
+    case DisplayUnit::Kilometers:  return 0.001;
     }
+    return 1000.0;
 }
 
 inline const char* displayUnitSuffix(DisplayUnit u) {
     switch (u) {
+    case DisplayUnit::Nanometers:  return "nm";
+    case DisplayUnit::Micrometers: return "\xC2\xB5m"; // µm
     case DisplayUnit::Millimeters: return "mm";
     case DisplayUnit::Centimeters: return "cm";
-    case DisplayUnit::Meters:
-    default:                       return "m";
+    case DisplayUnit::Decimeters:  return "dm";
+    case DisplayUnit::Meters:      return "m";
+    case DisplayUnit::Kilometers:  return "km";
     }
+    return "mm";
 }
 
 // High-level actions emitted by EditorUi to the application host (main.cpp)
@@ -56,7 +73,16 @@ enum class EditorHostEvent : u32 {
     OpenScene,
     MergeScene,
     SaveHash,
+    SaveHashAs,
+    SaveIncremental,
     ExportScene,
+    ExportStl,
+    ExportGlb,
+    ExportObj,
+    ExportPly,
+    ExportVtk,
+    Export3mf,
+    ShareScene,
     Undo,
     Redo,
     CreateCube,
@@ -76,6 +102,10 @@ enum class EditorHostEvent : u32 {
     ToggleSplineLineCut,
     ConvertToSplinePatch,
     LoadMaterialMap,
+    ApplyLibraryTexture,
+    AssignMaterialAtViewport,
+    AssignTextureAtViewport,
+    ApplyCurvatureAtViewport,
     LoadEnvironmentHdri,
     CycleEnvironmentMode,
     LinkExternalInstanceFile,
@@ -116,6 +146,7 @@ enum class EditorHostEvent : u32 {
     MeshBridge,
     MeshSelectLoop,
     MeshSelectIsland,
+    MeshInvertSelection,
     ToggleSoftSelection,
     ToggleMeshLineCut,
     MeshAssignFaceMaterial,
@@ -128,11 +159,13 @@ enum class EditorHostEvent : u32 {
     UiScaleDown,
     UiScaleUp,
     ToggleDetachedView,
+    OpenDetachedPane,
     ToggleVsync,
     FrameSelected,
     DeleteSelected,
     GroupSelected,
     UngroupSelected,
+    SelectChildren,
     DuplicateSelected,
     CreateInstance,
     CreateSymmetry,
@@ -175,6 +208,7 @@ enum class EditorHostEvent : u32 {
     MeshSlicePlane,
     MorphAddTag,
     MorphCapturePose,
+    CurvatureAttachToggle,
     CameraToggleLookThrough,
     CameraRenderPng,
     LoadMaterialTexture,
@@ -185,6 +219,7 @@ enum class EditorHostEvent : u32 {
     UvProjectSpherical,
     AnimSetKey,
     AnimDeleteKey,
+    AnimRemoveTracks,
     AnimTogglePlay,
     AnimToggleLoop,
     AnimPrevKey,
@@ -198,7 +233,7 @@ struct ViewportPaneOverlay {
 };
 
 struct EditorUiState {
-    render::ShadingMode        shadingMode     = render::ShadingMode::SolidWire;
+    render::ShadingMode        shadingMode     = render::ShadingMode::SolidIsoparms;
     mesh_edit::EditMode        editMode        = mesh_edit::EditMode::Object;
     ViewKind                   activeViewKind  = ViewKind::Perspective;
     bool                       quadView        = false;
@@ -209,7 +244,7 @@ struct EditorUiState {
     bool                       enableAutoLod   = false;
     bool                       marqueeMode     = false;
     bool                       vsync           = true;
-    bool                       hasDetached       = false;
+    bool                       hasDetached     = false;
     bool                       softSelection       = false;
     f32                        softSelRadius       = 0.5f;
     bool                       meshLineCutActive   = false;
@@ -229,18 +264,45 @@ struct EditorUiState {
     render::PathTracerStatus   ptStatus{};
     gpu::StreamlineCaps        slCaps{};
     std::string                statusText;
+    std::filesystem::path      texturesRootDir; // Path to repo textures/ folder for built-in 32 textures
 };
 
-// Full Frame Desktop Native Editor UI powered by Meta Yoga v3.2.1 + DirectWrite + Batched SDF Shader:
-// - Top Toolbar (New/Open/Merge/Save/Export, Undo/Redo, Primitives, Edit Modes, Quad/View, Shading, Q/S/Pivot/Marquee)
-// - Hierarchical Virtualized Objects Browser (tree expand/collapse, kind badges, Enable square, Eye, 500k O(1) fast path!)
-// - Attributes / Coordinate Manager (Display Units m/cm/mm, Rescale x10//10, AutoPivot, exact Float64 Pos/Rot/Scl)
-// - Dynamic Generator & Light Inspector (Symmetry / Cloner / Instance / Light + Make Editable)
-// - Live Undo-aware Material Inspector & Bottom Materials Shelf (with bindless texture swatches!)
-// - Compact GPU Pass Profiler Telemetry
+enum class PanelTab : u8 {
+    Attributes = 0,
+    Objects    = 1,
+    MatEditor  = 2,
+    Materials  = 3,
+    Textures   = 4,
+    Plugins    = 5,
+    Shaders    = 6,
+};
+
+// Exact HTML-parity Frame Desktop Native Editor UI powered by Meta Yoga v3.2.1 + DirectWrite + Direct2D SVG Atlas:
+// - Right 256dip #panel (#101010):
+//   - #filebar (8x32 SVG icons: New, Open+menu, Save+formats menu, Download, Share, Control, Doc, Fold/Unfold)
+//   - #obWrap (Virtualized Objects Browser, 17px rows, frameObjectPalette colors, tags, Show/Enable paint, DnD, F2 rename)
+//   - #tabstrip (Resizable divider + 7 icon tabs: Attributes, Objects, Material Editor, Materials, Textures, Plugins, Shaders + Add/Clean)
+//   - #panels (Active tab panel)
+//   - #modelbar (Instance, Boolean, Unite, Symmetry, Cloner, Camera/Target menu, Infinite Light, Solo)
+//   - #modelbar2 (Vertex, Edge, Polygon, Draw Spline, Extrude, Lathe, Sweep, Spline Patch)
+//   - #toolbar (Solid/Render/Off, Isoparms/Wire/Off, Quantize, Snap, World/Object, Pivot, AutoPivot, UV)
+//   - #timeline (frame cur / total, Play/Pause, Loop, Prev/Next Key)
+//   - #units (unit - mm + rescale - +)
+//   - #hud (position/rotation/size header + x/y/z Coordinate Manager)
+// - Left #frame-views:
+//   - Unobstructed #vp (with per-pane 16x16 open-window button & 1px #000 quad dividers)
+//   - Optional docked resizable #frame-curves Curve Editor below #vp
+// - Modals & Context Menus:
+//   - #menu popup context menus (Save formats, Open/Merge, Camera/Target, Browser, Viewport, Texture channel, Animation)
+//   - UV Viewer, Scene Documentation, Scene Control (DLSS/Profiler/Stress), Help (F1)
 class EditorUi {
 public:
+    static constexpr f32 kSidebarWidthDip = 256.0f;
+
     void resetForNewScene();
+
+    // Returns exact physical pixel rectangle of the 3D viewport (#vp) to the left of #panel and above #frame-curves.
+    Vec4f viewportRectPx(u32 winW, u32 winH, f32 effUiScale, bool hideUi) const;
 
     EditorHostEvent updateAndEmit(UiRenderer& uiRenderer,
                                   YogaUiContext& yoga,
@@ -250,7 +312,7 @@ public:
                                   SceneStore& scene,
                                   editor::CommandBus& bus,
                                   editor::TransformGizmo& gizmo,
-                                  const render::MaterialSystem& matSys,
+                                  render::MaterialSystem& matSys,
                                   const render::CullStats& cullStats,
                                   const gpu::GpuProfiler& profiler,
                                   const std::string& adapterName,
@@ -262,23 +324,40 @@ public:
                                   std::span<CanonicalMesh> meshes = {},
                                   const mesh_edit::ComponentSelection* compSel = nullptr);
 
+    // Opens the HTML-matching viewport right-click context menu for Object / Component / Spline modes
+    void openViewportContextMenu(f32 mouseX, f32 mouseY, const SceneStore& scene, mesh_edit::EditMode editMode);
+
+    void closeContextMenu() { menuOpen_ = false; menuItems_.clear(); menuOwner_.clear(); }
+    bool isContextMenuOpen() const { return menuOpen_; }
+
+    void showToast(std::string msg, f64 durationSec = 1.6);
+
     bool isEditingText() const {
         return editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
     }
-    bool isScrubbing() const { return scrubFieldId_ != 0; }
+    bool isScrubbing() const { return scrubFieldId_ != 0 || hslBarDragging_ >= 0; }
     bool wantsMouse(const YogaUiContext& yoga) const {
-        return yoga.wantsMouse() || scrubFieldId_ != 0 || scrollbarDragging_ ||
-               timelineDragging_ || uvPanning_ || uvDraggingIsland_ || browserDragging_;
+        return yoga.wantsMouse() || scrubFieldId_ != 0 || hslBarDragging_ >= 0 ||
+               treeResizing_ || curvesResizing_ || treePainting_ ||
+               timelineDragging_ || uvPanning_ || uvDraggingIsland_ ||
+               browserDragging_ || assetDragging_ || menuOpen_ ||
+               showSceneControl_ || showHelp_ || showDoc_ || showUvViewer_;
     }
 
-    void toggleTimeline() { showTimeline_ = !showTimeline_; }
-    void toggleUvViewer() { showUvViewer_ = !showUvViewer_; }
-    void toggleDoc()      { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
-    void toggleCreateDrawer() { showCreateDrawer_ = !showCreateDrawer_; }
+    void toggleTimeline()     { showCurves_ = !showCurves_; }
+    void toggleUvViewer()     { showUvViewer_ = !showUvViewer_; }
+    void toggleDoc()          { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
+    void toggleSceneControl() { showSceneControl_ = !showSceneControl_; }
+    void toggleHelp()         { showHelp_ = !showHelp_; }
+    void setActiveTab(PanelTab t) { activeTab_ = t; }
+    PanelTab activeTab() const { return activeTab_; }
     void beginRenameSelectedEntity(const SceneStore& scene);
-    bool isTimelineVisible() const { return showTimeline_; }
+
+    bool isTimelineVisible() const { return showCurves_; }
     bool isUvViewerVisible() const { return showUvViewer_; }
-    bool isDocVisible() const { return showDoc_; }
+    bool isDocVisible() const      { return showDoc_; }
+    bool isHelpVisible() const     { return showHelp_; }
+    bool isSceneControlVisible() const { return showSceneControl_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
@@ -289,16 +368,28 @@ public:
     bool        takeUvBeforeSnapshot(CanonicalMesh& outBefore);
     DisplayUnit displayUnit() const { return displayUnit_; }
     void        cycleDisplayUnit();
+    void        stepDisplayUnit(int delta);
+
+    const std::filesystem::path& pendingTexturePath() const { return pendingTexturePath_; }
+    Vec2f       pendingViewportDropPx() const { return pendingDropPx_; }
+    u32         pendingDetachedPaneIdx() const { return pendingDetachedPaneIdx_; }
 
     void scrollToSelected(const SceneStore& scene);
 
 private:
     enum class TextEditMode : u8 {
         None = 0,
-        BrowserSearch,
         RenameEntity,
         RenameMaterial,
         ParamSplineText,
+    };
+
+    enum class SelectedTagKind : u8 {
+        None = 0,
+        Material,
+        Morph,
+        Curvature,
+        Physics,
     };
 
     enum NumericFieldId : u32 {
@@ -313,20 +404,28 @@ private:
         kMatAoStr      = 21, kMatAlphaCut = 22, kMatHtBump = 23,
         kLightInt      = 24, kLightRad = 25,
         kLightColR     = 26, kLightColG = 27, kLightColB = 28,
-        kClnSpace      = 29, kClnSpaceY = 30, kClnSpaceZ = 31,
-        kClnCountY     = 32, kClnCountZ = 33,
-        kClnRandPos    = 34, kClnRandAng = 35, kClnRandScl = 36, kClnSeed = 37,
-        kExtDepth      = 38, kExtBevel = 39,
-        kLatAngle      = 40,
-        kSwpTwist      = 41, kSwpScale = 42,
-        kUniteSmooth   = 43,
-        kPlantGrowth   = 44, kPlantDensity = 45,
-        kMorphWeight   = 46,
-        kCurvAngle     = 47,
-        kCamFov        = 48, kCamResX = 49, kCamResY = 50, kCamSamples = 51,
-        kParamDim1     = 52, kParamDim2 = 53, kParamDim3 = 54,
-        kMeshCreaseDeg = 55,
-        kSoftSelRadius = 56,
+        kClnCountX     = 29, kClnCountY = 30, kClnCountZ = 31,
+        kClnSpaceX     = 32, kClnSpaceY = 33, kClnSpaceZ = 34,
+        kClnRadius     = 35, kClnAngle  = 36,
+        kClnRandPosX   = 37, kClnRandPosY = 38, kClnRandPosZ = 39,
+        kClnRandAngX   = 40, kClnRandAngY = 41, kClnRandAngZ = 42,
+        kClnRandSclX   = 43, kClnRandSclY = 44, kClnRandSclZ = 45,
+        kClnSeed       = 46,
+        kExtDepth      = 47, kExtBevel = 48,
+        kLatAngle      = 49,
+        kSwpTwist      = 50, kSwpScale = 51,
+        kUniteRes      = 52, kUniteSmooth = 53, kUniteOpt = 54,
+        kPlantSeed     = 55, kPlantDay = 56, kPlantGrowth = 57, kPlantDensity = 58,
+        kMorphWeight   = 59,
+        kCurvSmooth    = 60, kCurvAngle = 61, kCurvDev = 62,
+        kPhysStiff     = 63, kPhysDamp  = 64,
+        kCamFov        = 65, kCamResX = 66, kCamResY = 67, kCamSamples = 68,
+        kParamDim1     = 69, kParamDim2 = 70, kParamDim3 = 71, kParamDim4 = 72,
+        kSplineSubdiv  = 73,
+        kMeshCreaseDeg = 74,
+        kSoftSelRadius = 75,
+        kTlCurFrame    = 76,
+        kTlTotalFrames = 77,
     };
 
     static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatHtBump; }
@@ -336,6 +435,23 @@ private:
         u16  indent      = 0;
         bool hasChildren = false;
         bool expanded    = true;
+    };
+
+    struct PopupMenuItem {
+        std::string     label;
+        EditorHostEvent hostEvent = EditorHostEvent::None;
+        u32             uiAction  = 0;
+        bool            enabled   = true;
+        bool            checked   = false;
+        bool            iconOnly  = false;
+        IconId          icon      = IconId::Target;
+    };
+
+    enum class DragAssetKind : u8 {
+        None = 0,
+        Material,
+        Texture,
+        Curvature,
     };
 
     void ensureTreeCache(const SceneStore& scene);
@@ -369,50 +485,125 @@ private:
                                const EditorUiState& state) const;
 
     static void emitDrawList(UiRenderer& uiRenderer, const editor::GizmoDrawList& dl, Vec4f clipPx);
+    static u32  entityPaletteColor(const SceneStore& scene, u32 denseSlot);
 
-    // Virtualized Hierarchical Objects Browser state
-    f64                     browserScrollRows_  = 0.0;
-    u32                     browserVisibleRows_ = 22;
-    bool                    scrollbarDragging_  = false;
-    bool                    timelineDragging_   = false;
-    bool                    showBrowser_        = true;
-    bool                    showInspector_      = true;
-    bool                    showTimeline_       = false;
-    bool                    showCurves_         = false;
-    bool                    showUvViewer_       = false;
-    bool                    showDoc_            = false;
-    bool                    showCreateDrawer_   = false;
-    bool                    showMatAdvanced_    = false;
-    bool                    editingDoc_         = false;
-    bool                    flatFastPath_       = false;
-    u64                     cachedTreeRev_      = 0;
-    bool                    treeDirty_          = true;
-    std::string             browserFilter_;
+    void openMenu(f32 xPx, f32 yPx, std::string owner, std::vector<PopupMenuItem> items);
+
+    // Active tab in #panels (starts on Objects Library just like index.html line 25644!)
+    PanelTab activeTab_ = PanelTab::Objects;
+
+    // Resizable #obWrap and #frame-curves dimensions
+    f32  treeHeightDip_     = 280.0f;
+    bool treeHeightInited_  = false;
+    bool treeResizing_      = false;
+    f32  treeResizeStartY_  = 0.0f;
+    f32  treeResizeStartH_  = 280.0f;
+
+    bool showCurves_         = false;
+    f32  curvesHeightDip_    = 180.0f;
+    bool curvesResizing_     = false;
+    f32  curvesResizeStartY_ = 0.0f;
+    f32  curvesResizeStartH_ = 180.0f;
+    u32  curvesChannelMask_  = 0x7u; // bit0=Pos, bit1=Rot, bit2=Scl
+
+    // Scroll offsets for #obScroll and #panels
+    f64  browserScrollRows_  = 0.0;
+    u32  browserVisibleRows_ = 20;
+    f32  panelScrollDip_     = 0.0f;
+    f32  matListScrollDip_   = 0.0f;
+    f32  texGridScrollDip_   = 0.0f;
+
+    // Tree cache & Fold-All state
+    bool                    treeAllFolded_    = false;
+    std::unordered_set<u32> foldSnapshotRaw_;
+    bool                    flatFastPath_     = false;
+    u64                     cachedTreeRev_    = 0;
+    bool                    treeDirty_        = true;
     std::vector<BrowserRow> treeRows_;
     std::unordered_set<u32> collapsedEntityRaw_;
 
-    // Objects Browser drag-and-drop reparenting state
+    // Tree Show/Enable drag-painting state
+    bool treePainting_       = false;
+    bool treePaintIsEnable_  = false;
+    bool treePaintVal_       = true;
+    std::unordered_set<u32> treePaintSeen_;
+
+    // Objects Browser drag-and-drop reparenting / reference-drop state
     bool     browserDragging_    = false;
     EntityId browserDragEntity_  = EntityId::invalid();
     f32      browserDragStartX_  = 0.0f;
     f32      browserDragStartY_  = 0.0f;
     u32      browserDropRowOff_  = kInvalidU32;
     bool     browserDropToRoot_  = false;
-    Vec4f    lastBrowserHdrRect_{};
-    std::vector<std::pair<u32, Vec4f>> lastVisibleRowRects_; // (rowOff, rectPx)
+    Vec4f    lastBrowserRect_{};
+    Vec4f    lastPanelsRect_{};
+    Vec4f    lastTabstripRect_{};
+    Vec4f    lastRefDropRect_{};
+    EntityId lastRefDropOwner_ = EntityId::invalid();
+    std::vector<std::pair<u32, Vec4f>> lastVisibleRowRects_;
 
-    // Inline text editing state (Search, Entity Rename, Material Rename, Param Text)
+    // Selected tag in Objects Browser (shows tag attributes or opens Material Editor)
+    SelectedTagKind selectedTagKind_  = SelectedTagKind::None;
+    EntityId        selectedTagOwner_ = EntityId::invalid();
+
+    // Dragging a Material / Texture / Curvature shader onto Browser, Material Slot, or Viewport!
+    DragAssetKind         assetDragKind_    = DragAssetKind::None;
+    bool                  assetDragging_    = false;
+    f32                   assetDragStartX_  = 0.0f;
+    f32                   assetDragStartY_  = 0.0f;
+    u32                   assetDragMatIdx_  = 0;
+    std::filesystem::path assetDragTexPath_;
+    u32                   assetDragTexSrv_  = kInvalidU32;
+    Vec2f                 pendingDropPx_{};
+    std::array<Vec4f, 8>  lastMatTexSlotRects_{};
+
+    // Camera button press-drag-down to open Target popup (#btnRender)
+    bool  camBtnPressed_    = false;
+    f32   camBtnPressY_     = 0.0f;
+    Vec4f lastCamBtnRect_{};
+
+    // Modals / floating panels
+    bool showUvViewer_     = false;
+    bool showDoc_          = false;
+    bool editingDoc_       = false;
+    bool showSceneControl_ = false;
+    bool showHelp_         = false;
+
+    // Popup Context Menu (#menu)
+    bool                       menuOpen_ = false;
+    Vec2f                      menuPosPx_{};
+    Vec4f                      lastMenuRect_{};
+    std::string                menuOwner_;
+    std::vector<PopupMenuItem> menuItems_;
+    EntityId                   menuContextEntity_ = EntityId::invalid();
+    u32                        menuContextSlot_   = 0;
+
+    // Auto-fading Toast notice (#shareNotice / status)
+    std::string toastText_;
+    f64         toastExpireSec_ = 0.0;
+
+    // Inline text editing state (Entity Rename, Material Rename, Param Text)
     TextEditMode textEditMode_   = TextEditMode::None;
     EntityId     textEditEntity_ = EntityId::invalid();
     std::string  textEditBuffer_;
 
-    // Display units (labels/input conversion only)
-    DisplayUnit displayUnit_ = DisplayUnit::Meters;
+    // Display units (default Millimeters matching Frame HTML!)
+    DisplayUnit displayUnit_ = DisplayUnit::Millimeters;
 
-    // Materials Shelf & 8-Map Editor state
+    // Material Editor & Materials Shelf state
     u32 activeMaterial_ = 0;
-    u32 activeMapSlot_  = 0; // 0..7 (kMapColor..kMapAo)
-    u32 matShelfOffset_ = 0;
+    u32 activeMapSlot_  = 0;
+    int hslBarDragging_ = -1; // 0=H, 1=S, 2=L
+    f32 hslDragStartX_  = 0.0f;
+    f32 hslDragStartY_  = 0.0f;
+    f64 hslDragStartVal_ = 0.0;
+    bool hslDragMoved_  = false;
+    MaterialRecord hslBeforeMat_{};
+    std::array<Vec4f, 3> lastHslBarRects_{};
+
+    // Built-in textures & pending texture apply path
+    std::filesystem::path pendingTexturePath_;
+    u32                   pendingDetachedPaneIdx_ = 0;
 
     // Interactive UV Editor state (Pan/Zoom/Fit + Island select/drag!)
     Vec2f            uvPan_{0.0f, 0.0f};
@@ -429,6 +620,10 @@ private:
     u32              lastUvEditedMeshIdx_ = kInvalidU32;
     Vec4f            lastUvCanvasRect_{};
 
+    // Timeline / Curve Editor dragging
+    bool  timelineDragging_ = false;
+    Vec4f lastCurvesCanvasRect_{};
+
     // Pending mesh/soft-selection numeric edits communicated to host
     f32 pendingCreaseDeg_     = 44.0f;
     f32 pendingSoftSelRadius_ = 0.5f;
@@ -437,9 +632,10 @@ private:
     u32         editFieldId_ = kNumNone;
     std::string editBuffer_;
 
-    // Continuous label scrub state (1 Undo transaction on release, Escape reverts!)
+    // Continuous label/field scrub state (1 Undo transaction on release, Escape reverts!)
     u32            scrubFieldId_      = kNumNone;
     f32            scrubStartMouseX_  = 0.0f;
+    f32            scrubStartMouseY_  = 0.0f;
     f64            scrubStartValue_   = 0.0;
     EntityId       scrubEntity_       = EntityId::invalid();
     Mat4d          scrubBeforeLocal_  = Mat4d::identity();
@@ -447,12 +643,6 @@ private:
     bool           scrubAffectsPivot_ = false;
     bool           scrubMutated_      = false;
     MaterialRecord scrubBeforeMat_{};
-
-    // Cached layout rects for wheel/scrollbar/timeline hit checks
-    Vec4f lastBrowserListRect_{};
-    Vec4f lastScrollbarRect_{};
-    Vec4f lastMatShelfRect_{};
-    Vec4f lastTimelineTrackRect_{};
 };
 
 } // namespace frame::ui

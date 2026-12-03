@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
+#include "ui/svg_icons.hpp"
 #include "ui/ui_renderer.hpp"
 
 #include <yoga/Yoga.h>
@@ -19,34 +20,53 @@ struct BoxStyle {
     FlexDir dir     = FlexDir::Column;
     Align   align   = Align::Stretch;
     Justify justify = Justify::Start;
-    f32     widthDip   = -1.0f; // <0 = auto
-    f32     heightDip  = -1.0f;
-    f32     widthPct   = -1.0f;
-    f32     heightPct  = -1.0f;
-    f32     flexGrow   = 0.0f;
-    f32     flexShrink = 1.0f;
-    f32     padX       = 0.0f;
-    f32     padY       = 0.0f;
-    f32     gap        = 0.0f;
-    f32     posLeftDip = -1.0f; // >=0 enables absolute positioning
-    f32     posTopDip  = -1.0f;
+    bool    wrap    = false;
+
+    f32     widthDip     = -1.0f; // <0 = auto
+    f32     heightDip    = -1.0f;
+    f32     minWidthDip  = -1.0f;
+    f32     minHeightDip = -1.0f;
+    f32     widthPct     = -1.0f;
+    f32     heightPct    = -1.0f;
+    f32     flexGrow     = 0.0f;
+    f32     flexShrink   = 1.0f;
+    f32     padX         = 0.0f;
+    f32     padY         = 0.0f;
+    f32     padLeft      = -1.0f;
+    f32     padRight     = -1.0f;
+    f32     padTop       = -1.0f;
+    f32     padBottom    = -1.0f;
+    f32     gap          = 0.0f;
+    f32     posLeftDip   = -1.0f; // >=0 enables absolute positioning
+    f32     posTopDip    = -1.0f;
     f32     posRightDip  = -1.0f;
     f32     posBottomDip = -1.0f;
 
-    u32     bgColor      = 0;
-    u32     hoverBgColor = 0;
-    u32     borderColor  = 0;
-    f32     borderWidth  = 0.0f;
-    f32     radiusDip    = 0.0f;
-    u32     textureSrv   = kInvalidU32; // Optional bindless texture swatch
-    bool    clipChildren = false;
-    bool    interactive  = false;
+    u32     bgColor        = 0;
+    u32     hoverBgColor   = 0;
+    u32     borderColor    = 0;
+    u32     borderTopColor = 0; // Optional 1px top inset accent (Frame active tab)
+    f32     borderWidth    = 0.0f;
+    f32     radiusDip      = 0.0f;
+    u32     textureSrv     = kInvalidU32; // Optional bindless texture swatch
+
+    bool    hasIcon        = false;
+    IconId  icon           = IconId::NewFile;
+    f32     iconOpacity    = 1.0f;
+    u32     iconTint       = 0xFFFFFFFFu;
+    bool    cornerTriangle = false; // #btnRender::after bottom-right triangle
+
+    bool    hasChecker     = false;
+    u32     checkerBColor  = 0;
+    f32     checkerCellDip = 8.0f;
+
+    bool    clipChildren        = false;
+    f32     scrollOffsetYDip    = 0.0f; // Vertical scroll offset applied to children inside clipped container
+    bool    interactive         = false;
     bool    blocksViewportInput = false;
 };
 
-// CSS-Flexbox-semantics declarative UI tree powered by Meta Yoga v3.2.1 + DirectWrite.
-// Automatically scales all layout dimensions, radii, borders, and DirectWrite font rasterization
-// by `effectiveScale = osDpiScale * userUiScale`.
+// CSS-Flexbox-semantics declarative UI tree powered by Meta Yoga v3.2.1 + DirectWrite + Direct2D SVG Atlas.
 class YogaUiContext {
 public:
     YogaUiContext();
@@ -63,7 +83,8 @@ public:
                      f32 mouseYPx,
                      bool mouseClicked,
                      bool mouseJustPressed = false,
-                     bool mouseDoubleClicked = false);
+                     bool mouseDoubleClicked = false,
+                     bool mouseRightClicked = false);
 
     // Push/Pop Flexbox container; returns node index for post-layout rect/hover queries.
     u32 beginBox(const BoxStyle& style, u32 actionId = 0);
@@ -72,8 +93,14 @@ public:
     // Leaf label measured via DirectWrite at exact physical pixel size
     void addText(std::string text, FontKind font, f32 fontSizeDip, u32 colorRgba8);
 
-    // Button helper (Flexbox box + text + hover highlight + click trigger)
-    u32 addButton(std::string label, u32 actionId, bool active = false, f32 fontSizeDip = 12.0f, f32 padXDip = 9.0f, f32 padYDip = 4.5f);
+    // Compact HTML Frame attribute/text button helper
+    u32 addButton(std::string label, u32 actionId, bool active = false, f32 fontSizeDip = 13.0f, f32 padXDip = 5.0f, f32 padYDip = 2.0f);
+
+    // Exact HTML .tbtn / .tabbtn / .obj-lib-item crisp SVG icon button
+    u32 addIconButton(IconId icon, u32 actionId, bool active = false,
+                      f32 widthDip = 32.0f, f32 heightDip = 32.0f,
+                      f32 radiusDip = 6.0f, f32 opacity = 1.0f,
+                      bool showActiveBox = true, bool cornerTriangle = false);
 
     // Solves Yoga CSS Flexbox layout, performs hit-testing, and emits batched GPU quads.
     void endLayoutAndEmit();
@@ -81,6 +108,7 @@ public:
     u32   clickedAction() const { return clickedAction_; }
     u32   pressedAction() const { return pressedAction_; }
     u32   doubleClickedAction() const { return doubleClickedAction_; }
+    u32   rightClickedAction() const { return rightClickedAction_; }
     u32   hoveredAction() const { return hoveredAction_; }
     bool  wantsMouse() const { return mouseOverUi_; }
     f32   scale() const { return scale_; }
@@ -95,8 +123,8 @@ private:
         u32       actionId = 0;
         bool      isText   = false;
         std::string text;
-        FontKind  font     = FontKind::Sans;
-        f32       fontSizeDip = 13.0f;
+        FontKind  font        = FontKind::Mono;
+        f32       fontSizeDip = 14.0f;
         u32       textColor   = 0xFFFFFFFFu;
         Vec4f     resolvedRect{};
         bool      hovered     = false;
@@ -119,10 +147,12 @@ private:
     bool mouseClicked_  = false;
     bool mousePressed_  = false;
     bool mouseDblClick_ = false;
+    bool mouseRClick_   = false;
 
     u32  clickedAction_       = 0;
     u32  pressedAction_       = 0;
     u32  doubleClickedAction_ = 0;
+    u32  rightClickedAction_  = 0;
     u32  hoveredAction_       = 0;
     bool mouseOverUi_         = false;
 };
