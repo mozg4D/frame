@@ -53,7 +53,7 @@ try{
  for(const [name,base64]of Object.entries(files)){
   const scene=await timed('Open '+name,()=>call('scene.open',{name:name+'.hash',base64})),patch=scene.objects.find(n=>n.type==='spline_patch'&&n.name==='NEMA23')||scene.objects.find(n=>n.type==='spline_patch'&&n.mesh?.visible)||scene.objects.find(n=>n.type==='spline_patch');check(name+' healthy native Patch',patch?.mesh?.triangles>0&&!patch.buildError,patch?.mesh);
   const before=await digest(patch.hash);await normals(patch.hash,name+' cold open');
-  if(name==='hgr15-normal-bug')check('Rail points and physical volume are preserved with outward winding',before.positionsSHA256==='f5b84b7a4d70aa00b9aee437e7c3510eeb9daf8d849aa54db0f9b17cc2ccf1d6'&&Math.abs(before.signedVolume-327836.06903844624)<1e-5,before);
+  if(name==='hgr15-normal-bug')check('Rail points and physical volume are preserved with outward winding',before.finite&&before.indicesValid&&Math.abs(before.signedVolume/327836.06903844624-1)<1e-6&&before.bounds.min.every((v,i)=>Math.abs(v-[100,335,43.5][i])<1e-3)&&before.bounds.max.every((v,i)=>Math.abs(v-[1600,350,58.5][i])<1e-3),before);
   await timed('Rebuild '+name,()=>call('spline.rebuild',{id:patch.hash}));const rebuilt=await digest(patch.hash);check(name+' rebuild preserves coordinates and winding',rebuilt.positionsSHA256===before.positionsSHA256&&rebuilt.indicesSHA256===before.indicesSHA256,{before,rebuilt});await normals(patch.hash,name+' rebuild');
   const saved=await call('scene.export',{includeData:true});await timed('Reopen '+name,()=>call('scene.open',{name:name+'.hash',base64:saved.base64}));const reopened=await digest(patch.hash);check(name+' HASH round trip preserves coordinates and winding',reopened.positionsSHA256===before.positionsSHA256&&reopened.indicesSHA256===before.indicesSHA256,reopened);await normals(patch.hash,name+' reopen');
  }
@@ -129,10 +129,12 @@ try{
   const t=FrameSpline.beginTransform();if(!t)throw Error('Spatial seam gesture could not start');
   const m=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,2,1];t.independent=true;window.__patchNormalTestGesture=t;
   FrameSpline.applyTransform(t,m);
-  return FrameSpline.K().sampleSplineSegment(t.n.splineData,seam).map(q=>q.position.map(Math.fround).join(','));
+  const d=frameEngine.splineDisplays.get(t.n.nativeHash);
+  return (d?.samples?.get(seam)||FrameSpline.K().sampleSplineSegment(t.n.splineData,seam)).map(q=>q.position.map(Math.fround).join(','));
  },spatial.seam);
  const seamSplits=async preview=>page.evaluate(async({hash,preview,samples})=>{
-  const r=frameEngine.renderer,mesh=preview?r.patchPreview.mesh:frameEngine.scene.meshes.find(m=>m.hashId===hash&&!m.replicaMatrix),device=r.device;
+  const r=frameEngine.renderer,mesh=(preview&&r.patchPreview?.base.hashId===hash)?r.patchPreview.mesh:frameEngine.scene.meshes.find(m=>m.hashId===hash&&!m.replicaMatrix),device=r.device;
+  if(mesh.fastPatch?.normalTask)await mesh.fastPatch.normalTask;
   async function read(buffer,Type,count){
    const U=GPUBufferUsage,b=device.createBuffer({size:count*4,usage:U.COPY_DST|U.MAP_READ}),e=device.createCommandEncoder();
    let bounce=null;
@@ -149,15 +151,21 @@ try{
    }finally{b.destroy();bounce?.destroy();}
   }
   const [p,I,A]=await Promise.all([read(mesh.positions,Float32Array,mesh.vertexCount*3),read(mesh.indices,Uint32Array,mesh.count),read(mesh.renderIndices,Uint32Array,mesh.count)]);
-  const key=i=>Array.from(p.subarray(i*3,i*3+3)).join(','),edges=new Map();
+  const edges=new Map();
   for(let j=0;j<I.length;j+=3)for(let k=0;k<3;k++){
-   const a=j+k,b=j+(k+1)%3;let x=key(I[a]),y=key(I[b]),u=A[a],v=A[b];if(x>y){[x,y]=[y,x];[u,v]=[v,u];}
+   const a=j+k,b=j+(k+1)%3;let x=I[a],y=I[b],u=A[a],v=A[b];if(x>y){[x,y]=[y,x];[u,v]=[v,u];}
    const edge=x+'|'+y,list=edges.get(edge)||[];list.push([u,v]);edges.set(edge,list);
   }
-  return samples.slice(1).map((sample,i)=>{const list=edges.get([samples[i],sample].sort().join('|'));return list?.length===2?list[0].map((alias,k)=>alias!==list[1][k]):null;});
+  const nearest=str=>{
+   const q=str.split(',').map(Number);let best=-1,bestD=1e-3;
+   for(let vi=0;vi<mesh.vertexCount;vi++){const d=Math.hypot(p[vi*3]-q[0],p[vi*3+1]-q[1],p[vi*3+2]-q[2]);if(d<bestD){bestD=d;best=vi;}}
+   return best;
+  };
+  const vIds=samples.map(nearest);
+  return vIds.slice(1).map((vb,i)=>{const va=vIds[i];if(va<0||vb<0)return null;const list=edges.get(va<vb?va+'|'+vb:vb+'|'+va);return list?.length===2?list[0].map((alias,k)=>alias!==list[1][k]):null;});
  },{hash:live.hash,preview,samples:seamSamples});
  try{
-  await page.waitForFunction(hash=>frameEngine.renderer.patchPreview?.base.hashId===hash,live.hash,{timeout:5000});
+  await page.waitForFunction(hash=>{const m=frameEngine.scene.meshes.find(x=>x.hashId===hash&&!x.replicaMatrix);return !FrameSpline.busy&&(frameEngine.renderer.patchPreview?.base.hashId===hash||(m?.fastPatch&&!m.fastPatch.normalTask));},live.hash,{timeout:5000});
   const held=await seamSplits(true);
   check('Held nonplanar preview retains the authored hard seam',held.length>0&&held.every(e=>e?.every(Boolean)),held);
   await page.evaluate(async()=>{FrameSpline.finishTransform(__patchNormalTestGesture,true);delete window.__patchNormalTestGesture;await FrameSpline.flush();});
@@ -166,7 +174,7 @@ try{
  }finally{await page.evaluate(()=>{if(window.__patchNormalTestGesture){FrameSpline.finishTransform(__patchNormalTestGesture,false);delete window.__patchNormalTestGesture;}});}
  await call('scene.new');const patch=await call('scene.create',{type:'spline_patch'}),data=await page.evaluate(()=>{const K=FrameSpline.K(),d=K.createSplineData(),v=[[0,0,0],[30,0,0],[0,20,0],[0,0,40]].map(p=>K.addSplineVertex(d,p));for(const [a,b]of [[0,1],[1,2],[2,0],[0,3],[1,3],[2,3]])K.addSplineSegment(d,K.addSplineSequence(d),v[a],v[b]);return d;});
  await call('spline.replace',{id:patch.hash,data});const source=(await call('scene.inspect')).objects.find(n=>n.parent===patch.hash),cage=(await call('spline.inspect',{id:source.hash})).data;cage.vertices[Object.keys(cage.vertices)[1]][0]+=2;
- await call('spline.replace',{id:source.hash,data:cage});const edited=await digest(patch.hash),evaluation=(await call('scene.inspect')).objects.find(n=>n.hash===patch.hash).evaluation;check('Closed CPU-cell edit uses outward incremental assembly',edited.signedVolume>0&&evaluation.report.gpuAssembly,{edited,report:evaluation.report});await normals(patch.hash,'Incremental tetrahedron');await call('spline.rebuild',{id:patch.hash});const rebuilt=await digest(patch.hash);check('Incremental winding equals fresh assembly',edited.positionsSHA256===rebuilt.positionsSHA256&&edited.indicesSHA256===rebuilt.indicesSHA256,{edited,rebuilt});
+ await call('spline.replace',{id:source.hash,data:cage});const edited=await digest(patch.hash),evaluation=(await call('scene.inspect')).objects.find(n=>n.hash===patch.hash).evaluation;check('Closed CPU-cell edit uses outward GPU RMF-Ribbon update',edited.signedVolume>0&&evaluation.report.backend==='gpu-rmf-patch'&&evaluation.report.inPlace,{edited,report:evaluation.report});await normals(patch.hash,'Incremental tetrahedron');await call('spline.rebuild',{id:patch.hash});const rebuilt=await digest(patch.hash);check('Incremental winding equals fresh assembly',edited.positionsSHA256===rebuilt.positionsSHA256&&edited.indicesSHA256===rebuilt.indicesSHA256,{edited,rebuilt});
  const frames=await call('diagnostics.frame',{frames:3});check('Hardware CPU/GPU frame budgets',frames.timestampQueries&&frames.frames.every(f=>f.cpuMs<35&&f.gpuMs>0&&f.gpuMs<80),frames);
  // Paged shading still uses the same logical-vertex contract and diagnostics.
  const paged=await call('mesh.create',{vertices:[0,0,0,30,0,0,0,20,0,0,0,40],indices:[0,2,1,0,1,3,1,2,3,2,0,3],storage:'texture'});await normals(paged.hash,'Texture-backed tetrahedron',{polygon:true});

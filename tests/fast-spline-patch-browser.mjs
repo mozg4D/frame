@@ -53,27 +53,25 @@ try{
   check('Resolver reuses topological shell across >64 moved edges, AABB growth & flat quads',
     gridPatch.report?.resolverReused===true&&gridPatch.tris>0,gridPatch.report);
 
-  // 2. Fixed subdivision (fsubdivision=6) with fast surface OFF (RMF-Ribbon reference) vs ON (GPU Gregory) on curved 2/3/4/5-sided cells
+  // 2. Unified GPU RMF-Ribbon on curved 2/3/4/5-sided cells (Auto CAD fsubdivision=0 vs Fixed fsubdivision=6/5)
   const abResult=await page.evaluate(async()=>{
     async function testCell(name,makeCage,subdiv){
       await frameAI.call('scene.new');
       const sp=await frameAI.call('scene.create',{type:'spline',name:name+'Cage'});
       await frameAI.call('spline.replace',{id:sp.hash,data:makeCage()});
-      const patch=await frameAI.call('scene.create',{type:'spline_patch',name:name+'Patch',inputs:[sp.hash],params:{fsubdivision:subdiv,'fast surface':false}});
-      const refMesh=await frameAI.call('mesh.inspect',{id:patch.hash});
-      // Read reference vertex positions & normals via bounding box + centroid
-      const refTriCount=refMesh.triangleCount;
-      const refCentroid=[0,0,0];
-      for(const v of refMesh.vertices){refCentroid[0]+=v.position[0];refCentroid[1]+=v.position[1];refCentroid[2]+=v.position[2];}
-      for(let k=0;k<3;k++)refCentroid[k]/=Math.max(1,refMesh.vertices.length);
+      const patch=await frameAI.call('scene.create',{type:'spline_patch',name:name+'Patch',inputs:[sp.hash],params:{fsubdivision:0}});
+      const autoMesh=await frameAI.call('mesh.inspect',{id:patch.hash});
+      const autoCentroid=[0,0,0];
+      for(const v of autoMesh.vertices){autoCentroid[0]+=v.position[0];autoCentroid[1]+=v.position[1];autoCentroid[2]+=v.position[2];}
+      for(let k=0;k<3;k++)autoCentroid[k]/=Math.max(1,autoMesh.vertices.length);
 
-      // Toggle fast surface ON
-      await frameAI.call('scene.update',{id:patch.hash,params:{'fast surface':true}});
+      // Switch to fixed fsubdivision
+      await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:subdiv}});
       const fastMesh=await frameAI.call('mesh.inspect',{id:patch.hash});
       const fastCentroid=[0,0,0];
       for(const v of fastMesh.vertices){fastCentroid[0]+=v.position[0];fastCentroid[1]+=v.position[1];fastCentroid[2]+=v.position[2];}
       for(let k=0;k<3;k++)fastCentroid[k]/=Math.max(1,fastMesh.vertices.length);
-      const centroidDist=Math.hypot(fastCentroid[0]-refCentroid[0],fastCentroid[1]-refCentroid[1],fastCentroid[2]-refCentroid[2]);
+      const centroidDist=Math.hypot(fastCentroid[0]-autoCentroid[0],fastCentroid[1]-autoCentroid[1],fastCentroid[2]-autoCentroid[2]);
       const buildInfo=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
 
       // Verify normals diagnostic & finite positions
@@ -86,7 +84,7 @@ try{
       cur.vertices[firstId][1]+=25;
       await frameAI.call('spline.replace',{id:sp.hash,data:cur});
       const afterMove=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
-      return {name,subdiv,refTriCount,fastTriCount:fastMesh.triangleCount,centroidDist,allFinite,backend:buildInfo.backend,inPlaceAfterMove:afterMove.inPlace===true,normOk:normDiag.valid!==false&&!normDiag.nanCount};
+      return {name,subdiv,autoTriCount:autoMesh.triangleCount,fastTriCount:fastMesh.triangleCount,centroidDist,allFinite,backend:buildInfo.backend,inPlaceAfterMove:afterMove.inPlace===true,normOk:normDiag.valid!==false&&!normDiag.nanCount};
     }
 
     const mkLoop=(pts,bulge=35)=>{
@@ -121,11 +119,11 @@ try{
     };
   });
   for(const [k,r]of Object.entries(abResult)){
-    check(`Fast GPU ${k} (N=${r.subdiv}) matches reference centroid, valid normals & in-place update`,
-      r.backend==='gpu-fast-patch'&&r.fastTriCount>0&&r.allFinite&&r.inPlaceAfterMove&&r.normOk&&r.centroidDist<20,r);
+    check(`GPU RMF-Ribbon ${k} (N=${r.subdiv}) matches Auto CAD centroid, valid normals & in-place update`,
+      r.backend==='gpu-rmf-patch'&&r.autoTriCount>0&&r.fastTriCount>0&&r.allFinite&&r.inPlaceAfterMove&&r.normOk&&r.centroidDist<10,r);
   }
 
-  // 3. Flat cap (>5 sides, e.g., hexagon & octagon) in fast surface mode
+  // 3. Flat cap (>5 sides, e.g., octagon) + Sphere exactness + Lathe/Sweep + Display spline sync
   const flatCapRes=await page.evaluate(async()=>{
     await frameAI.call('scene.new');
     const sp=await frameAI.call('scene.create',{type:'spline',name:'HexCap'});
@@ -137,20 +135,63 @@ try{
       sequences.push({id:'q'+i,closed:false,first:'v'+i,segments:['s'+i]});
     }
     await frameAI.call('spline.replace',{id:sp.hash,data:{version:2,approximation:{angle:10},next:9,vertices,segments,sequences,freeHandles:{}}});
-    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'OctCap',inputs:[sp.hash],params:{fsubdivision:4,'fast surface':true}});
+    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'OctCap',inputs:[sp.hash],params:{fsubdivision:4}});
     const m=await frameAI.call('mesh.inspect',{id:patch.hash});
     const bi=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
-    return {tris:m.triangleCount,backend:bi.backend,finite:m.vertices.every(v=>v.position.every(Number.isFinite))};
+
+    // Exact Sphere + Display Spline Synchronization under spline_patch across fsubdivision 0 / 3 / 8
+    const sph=await frameAI.call('scene.create',{type:'sphere',name:'ExactSphere',params:{diameter:120}});
+    const sphMesh=await frameAI.call('mesh.inspect',{id:sph.hash});
+    let maxSphErr=0;
+    for(const v of sphMesh.vertices){
+      const r=Math.hypot(v.position[0],v.position[1],v.position[2]);
+      maxSphErr=Math.max(maxSphErr,Math.abs(r-60));
+    }
+    const sphPatch=await frameAI.call('scene.convert',{id:sph.hash});
+    const sphInspect=await frameAI.call('scene.inspect');
+    const sphPatchObj=sphInspect.objects.find(o=>o.hash===sphPatch.hash);
+    const childHash=sphPatchObj?.sources?.[0];
+    const syncSamples=[];
+    for(const fsub of [0,3,8]){
+      await frameAI.call('scene.update',{id:sphPatch.hash,params:{fsubdivision:fsub}});
+      const gm=frameEngine.scene.meshes.find(x=>x.hashId===sphPatch.hash&&!x.replicaMatrix);
+      const disp=frameEngine.splineDisplays.get(sphPatch.hash);
+      const childDisp=childHash?frameEngine.splineDisplays.get(childHash):null;
+      const pPts=disp?[...disp.samples.values()][0]?.length:0;
+      const cPts=childDisp?[...childDisp.samples.values()][0]?.length:0;
+      const mi=await frameAI.call('mesh.inspect',{id:sphPatch.hash});
+      let maxGap=0;
+      if(childDisp){
+        for(const [,pts2]of childDisp.samples){
+          for(const s of pts2){
+            let best=Infinity;
+            for(const v of mi.vertices){
+              const d=Math.hypot(v.position[0]-s.position[0],v.position[1]-s.position[1],v.position[2]-s.position[2]);
+              if(d<best)best=d;
+              if(best<1e-4)break;
+            }
+            if(best>maxGap)maxGap=best;
+          }
+        }
+      }
+      syncSamples.push({fsub,tris:gm?.triangleCount||0,pPts,cPts,maxGap});
+    }
+    return {tris:m.triangleCount,backend:bi.backend,finite:m.vertices.every(v=>v.position.every(Number.isFinite)),maxSphErr,syncSamples};
   });
-  check('Fast GPU flat cap (8-sided polygon) tessellates cleanly on GPU',
-    flatCapRes.backend==='gpu-fast-patch'&&flatCapRes.tris>=6&&flatCapRes.finite,flatCapRes);
+  check('GPU RMF-Ribbon flat cap (8-sided polygon) tessellates cleanly on GPU',
+    flatCapRes.backend==='gpu-rmf-patch'&&flatCapRes.tris>=6&&flatCapRes.finite,flatCapRes);
+  check('GPU RMF-Ribbon Sphere stays an exact sphere (max radial error < 0.05 mm)',
+    flatCapRes.maxSphErr<0.05,{maxSphErr:flatCapRes.maxSphErr});
+  check('Child spline display matches GPU surface edges across fsubdivision = 0, 3, 8',
+    flatCapRes.syncSamples.length===3&&flatCapRes.syncSamples.every(s=>s.pPts===s.cPts&&s.maxGap<1e-3)&&
+    flatCapRes.syncSamples[1].cPts===4&&flatCapRes.syncSamples[2].cPts===9,flatCapRes.syncSamples);
 
   // 4. Auto LOD switches on camera zoom out & restores full LOD on Make Editable
   const lodRes=await page.evaluate(async()=>{
     await frameAI.call('scene.new');
     const cube=await frameAI.call('scene.create',{type:'cube',params:{'size x':100,'size y':100,'size z':100}});
     const patch=await frameAI.call('scene.convert',{id:cube.hash});
-    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:8,'fast surface':true,'auto lod':true}});
+    await frameAI.call('scene.update',{id:patch.hash,params:{fsubdivision:8,'auto lod':true}});
     const mesh=frameEngine.scene.meshes.find(m=>m.hashId===patch.hash&&!m.replicaMatrix);
     const fullTris=mesh.triangleCount,fullLod=mesh.fastPatch.fullLod;
     // Move Perspective camera far away in world space (cam[8..10] is world eye position) so patch drops below LOD threshold
@@ -192,7 +233,7 @@ try{
     for(let r=0;r<R;r++)for(let c=0;c<=C;c++)addE(vid(r,c),vid(r+1,c));
     await frameAI.call('spline.replace',{id:sp.hash,data:{version:2,approximation:{angle:10},next,vertices,segments,sequences,freeHandles:{}}});
     const tBuild=performance.now();
-    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'CharPatch2025',inputs:[sp.hash],params:{fsubdivision:6,'fast surface':true}});
+    const patch=await frameAI.call('scene.create',{type:'spline_patch',name:'CharPatch2025',inputs:[sp.hash],params:{fsubdivision:6}});
     const buildMs=performance.now()-tBuild;
     const mesh=frameEngine.scene.meshes.find(m=>m.hashId===patch.hash&&!m.replicaMatrix);
     const fp=mesh.fastPatch;
