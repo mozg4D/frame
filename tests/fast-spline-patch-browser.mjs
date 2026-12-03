@@ -252,40 +252,89 @@ try{
     flatCapRes.syncSamples.length===3&&flatCapRes.syncSamples.every(s=>s.pPts===s.cPts&&s.maxGap<1e-3)&&
     flatCapRes.syncSamples[1].cPts===4&&flatCapRes.syncSamples[2].cPts===9,flatCapRes.syncSamples);
 
-  // 4. Auto LOD ON in BOTH Organic and CAD modes reduces distant tris & restores full LOD on Make Editable
+  // 4. Auto LOD ON in BOTH Organic and CAD modes reduces distant tris, keeps shading/hard seams, keeps orbit-pick accurate & restores full LOD on Make Editable
   const lodRes=await page.evaluate(async()=>{
-    async function testAutoLod(setup){
+    async function testAutoLod(setup,checkShading=false){
       await frameAI.call('scene.new');
       const patchHash=await setup();
       const mesh=frameEngine.scene.meshes.find(m=>m.hashId===patchHash&&!m.replicaMatrix);
       const fullTris=mesh.triangleCount,fullLod=mesh.fastPatch.fullLod;
+      const fullNormalCount=mesh.normalCount,fullVerts=mesh.vertexCount;
       const cam=(await frameAI.call('view.set',{index:0})).camera;
       const farCam=cam.slice();farCam[8]*=40;farCam[9]*=40;farCam[10]*=40;
       await frameAI.call('view.set',{index:0,camera:farCam});
-      for(let i=0;i<6;i++){await new Promise(r=>setTimeout(r,120));await frameEngine.draw(true);}
-      const farLod=mesh.fastPatch.activeLod,farTris=mesh.triangleCount;
+      for(let i=0;i<8;i++){await new Promise(r=>setTimeout(r,120));await frameEngine.draw(true);if(mesh.fastPatch.activeLod<fullLod)break;}
+      const farLod=mesh.fastPatch.activeLod,farTris=mesh.triangleCount,farNormalCount=mesh.normalCount,farVerts=mesh.vertexCount;
+      let shadingOk=true,shadingDetail=null;
+      if(checkShading){
+        const r=frameEngine.renderer,d=r.device,l=mesh.fastPatch.lods.get(farLod);
+        const readU32=async(buf,n)=>{const b=d.createBuffer({size:n*4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});const e=d.createCommandEncoder();e.copyBufferToBuffer(buf,0,b,0,n*4);d.queue.submit([e.finish()]);await b.mapAsync(GPUMapMode.READ);const out=new Uint32Array(b.getMappedRange()).slice();b.unmap();b.destroy();return out;};
+        const info=new Float32Array((await readU32(l.info,12)).buffer);
+        const norm=Array.from(await readU32(l.normals,Math.min(24,l.normalCount*2)));
+        const nonZero=norm.filter((_,i)=>i%2===1&&norm[i]!==0).length;
+        const hardPairs=(l.patchHardEdges?.length||0)/2;
+        shadingDetail={infoScale:info[3],nonZero,hardPairs,farNormalCount,farVerts,farTris};
+        // Info scale must be populated (>0), normals non-zero, not flat-faceted (nCount < 3*tris), and hard seams split when present
+        shadingOk=info[3]>1&&nonZero>0&&farNormalCount<farTris*3&&(hardPairs===0||farNormalCount>farVerts);
+      }
+      // Quad view must agree on a coherent LOD without thrashing
+      await frameAI.call('view.set',{single:false});
+      await frameAI.call('diagnostics.frame',{frames:3});
+      const quadCpuMs=frameEngine.renderer.lastFrameRaw?.cpuMs||0;
+      await frameAI.call('view.set',{single:true});
       // Make Editable MUST restore full LOD before baking
       const baked=await frameAI.call('scene.convert',{id:patchHash});
       const bakedMesh=frameEngine.scene.meshes.find(m=>m.hashId===baked.hash&&!m.replicaMatrix);
-      return {fullLod,fullTris,farLod,farTris,bakedTris:bakedMesh?.triangleCount||0};
+      return {fullLod,fullTris,fullNormalCount,fullVerts,farLod,farTris,farNormalCount,farVerts,shadingOk,shadingDetail,quadCpuMs,bakedTris:bakedMesh?.triangleCount||0};
     }
     const orgLod=await testAutoLod(async()=>{
       const cube=await frameAI.call('scene.create',{type:'cube',params:{'size x':100,'size y':100,'size z':100}});
       const patch=await frameAI.call('scene.convert',{id:cube.hash});
       await frameAI.call('scene.update',{id:patch.hash,params:{mode:'organic',subdivision:8}});
       return patch.hash;
-    });
+    },false);
     const cadLod=await testAutoLod(async()=>{
-      const sph=await frameAI.call('scene.create',{type:'sphere',params:{diameter:100}});
-      const patch=await frameAI.call('scene.convert',{id:sph.hash});
+      const cyl=await frameAI.call('scene.create',{type:'cylinder',params:{diameter:100,height:100}});
+      const patch=await frameAI.call('scene.convert',{id:cyl.hash});
       return patch.hash;
-    });
+    },true);
     return {orgLod,cadLod};
   });
   check('Auto LOD (default ON) reduces Organic subdivision when distant & restores full LOD on Make Editable',
-    lodRes.orgLod.fullLod===8&&lodRes.orgLod.farLod<lodRes.orgLod.fullLod&&lodRes.orgLod.farTris<lodRes.orgLod.fullTris&&lodRes.orgLod.bakedTris===lodRes.orgLod.fullTris,lodRes.orgLod);
-  check('Auto LOD (default ON) reduces CAD tessellation when distant & restores full LOD on Make Editable',
-    lodRes.cadLod.fullLod>2&&lodRes.cadLod.farLod<lodRes.cadLod.fullLod&&lodRes.cadLod.farTris<lodRes.cadLod.fullTris&&lodRes.cadLod.bakedTris===lodRes.cadLod.fullTris,lodRes.cadLod);
+    lodRes.orgLod.fullLod===8&&lodRes.orgLod.farLod<lodRes.orgLod.fullLod&&lodRes.orgLod.farTris<lodRes.orgLod.fullTris&&lodRes.orgLod.bakedTris===lodRes.orgLod.fullTris&&lodRes.orgLod.quadCpuMs<25,lodRes.orgLod);
+  check('Auto LOD (default ON) reduces CAD tessellation with valid smooth+hard-seam normals & restores full LOD on Make Editable',
+    lodRes.cadLod.fullLod>2&&lodRes.cadLod.farLod<lodRes.cadLod.fullLod&&lodRes.cadLod.farTris<lodRes.cadLod.fullTris&&lodRes.cadLod.shadingOk&&lodRes.cadLod.bakedTris===lodRes.cadLod.fullTris&&lodRes.cadLod.quadCpuMs<25,lodRes.cadLod);
+
+  // 4b. Orbit target ray-pick works 100% across alternating full <-> coarse LOD transitions (no stale pickPool buffers)
+  const orbitPickRes=await (async()=>{
+    await page.evaluate(async()=>{
+      await frameAI.call('scene.new');
+      const sph=await frameAI.call('scene.create',{type:'sphere',params:{diameter:200}});
+      const patch=await frameAI.call('scene.convert',{id:sph.hash});
+      await frameAI.call('scene.select',{ids:[]});
+      frameEngine.focusSpline(patch.hash);
+      await frameAI.call('diagnostics.frame',{frames:2});
+    });
+    const canvas=page.locator('#frame-engine-canvas'),box=await canvas.boundingBox();
+    const ox=box.x+box.width*0.5,oy=box.y+box.height*0.5;
+    const hits=[];
+    for(let k=0;k<4;k++){
+      await page.mouse.move(ox,oy);
+      await page.mouse.wheel(0,k%2===0?1400:-1400);
+      await page.waitForTimeout(220);
+      await page.evaluate(()=>{const c=document.getElementById('frame-engine-canvas');delete c.dataset.orbitHit;delete c.dataset.orbitWorld;});
+      await page.mouse.down({button:'left'});
+      await page.mouse.move(ox+24,oy+12,{steps:4});
+      await page.mouse.up({button:'left'});
+      hits.push(await page.evaluate(()=>{
+        const c=document.getElementById('frame-engine-canvas'),m=frameEngine.scene.meshes.find(x=>x.fastPatch&&!x.replicaMatrix);
+        return {lod:m?.fastPatch?.activeLod,tris:m?.triangleCount,hit:c.dataset.orbitHit||null,hasWorld:!!c.dataset.orbitWorld};
+      }));
+    }
+    return hits;
+  })();
+  check('Orbit target ray-pick succeeds across alternating LOD transitions without stale pickPool buffers',
+    orbitPickRes.length===4&&orbitPickRes.every(h=>h.hit==='true'&&h.hasWorld)&&new Set(orbitPickRes.map(h=>h.lod)).size>=2,orbitPickRes);
 
   // 5. Large-scale Character Benchmark: 2,025 curved Organic patches (45x45) moving ALL vertices simultaneously in 1 GPU compute pass!
   const bench=await page.evaluate(async()=>{
