@@ -15,10 +15,12 @@ async function popupDocument(kind){
     const cache=await caches.open(CACHE),response=await cache.match(SHELL)||await cacheShell(cache),html=await response.text();
     const block=id=>{const source=html.match(new RegExp('<script id="'+id+'" type="text/plain">([\\s\\S]*?)<\\/script>'))?.[1];if(!source)throw Error('Missing embedded popup '+id);return source;};
     let source=block('frame-'+kind+'-shell').replace('<head>','<head><base href="'+ROOT+'">'),script='';
-    if(kind==='documentation'){
+    if(kind==='documentation'||kind==='uvedit'){
       const extract=(start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a);if(a<0||b<a)throw Error('Missing embedded popup helper');return html.slice(a,b).trim();};
       const codec=extract('function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();'),geometry=extract('function createFrameDocumentationGeometry(','// Documentation popup host.');
-      script='const FrameValue=('+codec+')().values;const {installDocumentationGeometry}=('+geometry+')();\n'+block('frame-documentation-editor');
+      script=kind==='documentation'
+        ?codec+'\nconst FrameValue=createFrameHashCodec().values;const {installDocumentationGeometry}=('+geometry+')();\n'+block('frame-documentation-editor')
+        :codec+'\nconst FrameValue=createFrameHashCodec().values;const {installDocumentationGeometry}=('+geometry+')("frame-uvedit-window-v1");\n'+block('frame-uvedit-viewer');
     }else if(kind==='control')script="window.opener?.postMessage({type:'frame-control-ready'},location.origin);window.addEventListener('pagehide',()=>window.opener?.postMessage({type:'frame-control-leaving'},location.origin));";
     if(script)source=source.replace('</body>','<script type="module">'+script.replace(/<\/script/gi,'<\\/script')+'<'+'/script></body>');
     popupShells.set(kind,source);
@@ -47,7 +49,7 @@ self.addEventListener('fetch',event=>{
   if(request.headers.get('X-Frame-Source')==='1'){event.respondWith(fetch(request));return;}
   const launch=url.pathname===new URL(ROOT).pathname||url.pathname===new URL(SHELL).pathname;
   const popup=url.searchParams.get('frame-window');
-  if(request.mode==='navigate'&&launch&&['viewport','documentation','control'].includes(popup)){event.respondWith(popupDocument(popup));return;}
+  if(request.mode==='navigate'&&launch&&['viewport','documentation','control','uvedit'].includes(popup)){event.respondWith(popupDocument(popup));return;}
   if(request.mode==='navigate'&&launch){event.respondWith((async()=>{const cache=await caches.open(CACHE);return await cache.match(SHELL)||await cacheShell(cache);})());return;}
   // Models and scenes remain ordinary files; only application resources and visited textures cache.
   const resource=CORE.some(p=>url.href===local(p))||['plugins/','models/','textures/'].some(p=>url.href.startsWith(local(p)));
