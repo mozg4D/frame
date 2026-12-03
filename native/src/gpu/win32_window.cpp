@@ -27,7 +27,7 @@ bool Win32Window::pumpMessages() {
     return true;
 }
 
-bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show) {
+bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthDip, u32 heightDip, bool show, bool useStreamlineSwapChain) {
     ctx_ = &ctx;
     HINSTANCE hInst = GetModuleHandleW(nullptr);
 
@@ -96,7 +96,8 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
     scd.Flags       = ctx.caps().tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
     ComPtr<IDXGISwapChain1> sc1;
-    DX_CHECK(ctx.factory()->CreateSwapChainForHwnd(ctx.directQueue(), hwnd_, &scd, nullptr, nullptr, &sc1));
+    IDXGIFactory7* scFactory = useStreamlineSwapChain ? ctx.swapChainFactory() : ctx.factory();
+    DX_CHECK(scFactory->CreateSwapChainForHwnd(ctx.directQueue(), hwnd_, &scd, nullptr, nullptr, &sc1));
     DX_CHECK(ctx.factory()->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER));
     DX_CHECK(sc1.As(&swapChain_));
 

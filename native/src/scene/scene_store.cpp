@@ -284,6 +284,7 @@ void SceneStore::setColor(EntityId id, u32 rgba8) {
     if (slot == kInvalidU32) return;
     colorRgba8_[slot] = rgba8;
     markDirtySlot(slot);
+    ++materialRevision_;
 }
 
 void SceneStore::setEntityMaterial(EntityId id, u32 materialId) {
@@ -294,6 +295,7 @@ void SceneStore::setEntityMaterial(EntityId id, u32 materialId) {
         colorRgba8_[slot] = materials_[materialId].previewRgba8();
     }
     markDirtySlot(slot);
+    ++materialRevision_;
 }
 
 void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f localSphere) {
@@ -308,9 +310,12 @@ void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f local
 void SceneStore::setVisible(EntityId id, bool visible) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
+    const bool was = (flags_[slot] & kEntityVisible) != 0;
+    if (was == visible) return;
     if (visible) flags_[slot] |= kEntityVisible;
     else flags_[slot] &= static_cast<u8>(~kEntityVisible);
     markDirtySlot(slot);
+    ++visibilityRevision_;
 }
 
 void SceneStore::setSelected(EntityId id, bool selected) {

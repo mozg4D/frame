@@ -10,9 +10,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(FRAME_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 set(FRAME_AGILITY_DIR "${FRAME_THIRD_PARTY}/agility_sdk/build/native")
 set(FRAME_WINPIX_DIR  "${FRAME_THIRD_PARTY}/winpix")
-set(FRAME_D3D12MA_DIR "${FRAME_THIRD_PARTY}/d3d12ma")
-set(FRAME_YOGA_DIR    "${FRAME_THIRD_PARTY}/yoga")
-set(FRAME_MESHOPT_DIR "${FRAME_THIRD_PARTY}/meshoptimizer")
+set(FRAME_D3D12MA_DIR    "${FRAME_THIRD_PARTY}/d3d12ma")
+set(FRAME_YOGA_DIR       "${FRAME_THIRD_PARTY}/yoga")
+set(FRAME_MESHOPT_DIR    "${FRAME_THIRD_PARTY}/meshoptimizer")
+set(FRAME_STREAMLINE_DIR "${FRAME_THIRD_PARTY}/streamline")
 
 find_program(FRAME_SLANGC slangc
     HINTS "${CMAKE_CURRENT_SOURCE_DIR}/.toolchain/slang/bin"
@@ -121,11 +122,13 @@ target_link_libraries(frame_editor PUBLIC frame_core frame_scene frame_geometry)
 
 add_library(frame_gpu STATIC
     src/gpu/dx12_context.cpp
+    src/gpu/streamline_bridge.cpp
     src/gpu/win32_window.cpp
 )
 target_include_directories(frame_gpu PUBLIC
     "${FRAME_AGILITY_DIR}/include"
     "${FRAME_WINPIX_DIR}/Include/WinPixEventRuntime"
+    "${FRAME_STREAMLINE_DIR}/include"
     src
 )
 target_link_libraries(frame_gpu PUBLIC
@@ -143,6 +146,8 @@ target_link_libraries(frame_gpu PUBLIC
 target_compile_definitions(frame_gpu PUBLIC USE_PIX=1)
 
 add_library(frame_render STATIC
+    src/render/dxr_accel.cpp
+    src/render/dxr_pathtracer.cpp
     src/render/gpu_spline_patch.cpp
     src/render/material_system.cpp
     src/render/visbuf_renderer.cpp
@@ -214,6 +219,14 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
     ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
     ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_tlas_build.slang"
+    ENTRY csBuildTlasInstances PROFILE cs_6_6 OUTPUT_NAME dxr_tlas_build DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_pathtrace.slang"
+    ENTRY csDxrPathTrace PROFILE cs_6_6 OUTPUT_NAME dxr_pathtrace DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_resolve.slang"
+    ENTRY csPtAtrousDenoise PROFILE cs_6_6 OUTPUT_NAME dxr_atrous DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_resolve.slang"
+    ENTRY csPtResolveOverlay PROFILE cs_6_6 OUTPUT_NAME dxr_resolve DEPENDS ${SLANG_SHARED_DEPS})
 
 # Dual-target Shared Slang -> DXIL + WebGPU WGSL exports (BRDF / Smart Glass / Smart SSS / AgX / Curvature)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
@@ -230,8 +243,9 @@ get_property(ALL_WGSL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_WGSL)
 add_custom_target(frame_shaders_build DEPENDS ${ALL_DXIL_SHADERS} ${ALL_WGSL_SHADERS})
 add_dependencies(frame_shaders frame_shaders_build)
 
-# Helper to deploy Agility SDK + WinPix DLLs next to an executable
+# Helper to deploy Agility SDK + WinPix + NVIDIA Streamline v2.14.16 DLLs next to an executable
 function(frame_deploy_runtime_dlls TARGET_NAME)
+    set(SL_BIN_DIR "${FRAME_STREAMLINE_DIR}/bin/x64")
     add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -241,8 +255,18 @@ function(frame_deploy_runtime_dlls TARGET_NAME)
             "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12/"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${FRAME_WINPIX_DIR}/bin/x64/WinPixEventRuntime.dll"
+            "${SL_BIN_DIR}/sl.interposer.dll"
+            "${SL_BIN_DIR}/sl.common.dll"
+            "${SL_BIN_DIR}/sl.dlss.dll"
+            "${SL_BIN_DIR}/sl.dlss_d.dll"
+            "${SL_BIN_DIR}/sl.dlss_g.dll"
+            "${SL_BIN_DIR}/sl.reflex.dll"
+            "${SL_BIN_DIR}/sl.pcl.dll"
+            "${SL_BIN_DIR}/nvngx_dlss.dll"
+            "${SL_BIN_DIR}/nvngx_dlssd.dll"
+            "${SL_BIN_DIR}/nvngx_dlssg.dll"
             "$<TARGET_FILE_DIR:${TARGET_NAME}>/"
-        COMMENT "Deploying D3D12 Agility SDK 621 & WinPix DLLs for ${TARGET_NAME}"
+        COMMENT "Deploying D3D12 Agility SDK 621, WinPix & NVIDIA Streamline DLLs for ${TARGET_NAME}"
     )
 endfunction()
 

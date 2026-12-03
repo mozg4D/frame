@@ -10,10 +10,10 @@ Implementation context for coding agents working on the native Windows **Frame +
   - SDKs: **Agility SDK `1.621.0`**, **D3D12MA `v3.3.0`**, **Meta Yoga `v3.2.1`**, **meshoptimizer `v1.3`**, **WinPixEventRuntime `1.0.240308001`**, **NVIDIA Streamline `v2.14.16`**, **DirectML `1.15.4`**, **JoltPhysics `v5.7.0`**.
 - **Build & Verify:**
   - Build: `cmd /c "c:\Framge_gimini\native\build.cmd RelWithDebInfo"`
-  - Unit + HASH + SplinePatch + DX12 500k hardware test: `c:\Framge_gimini\native\build\RelWithDebInfo\frame_tests.exe`
+  - Unit + HASH + SplinePatch + DXR/DLSS-RR + DX12 500k hardware test: `c:\Framge_gimini\native\build\RelWithDebInfo\frame_tests.exe`
   - Web ↔ Native sync gate: `node c:\Framge_gimini\tests\web-sync-contract.mjs`
-  - Live 500k benchmark: `frame_native.exe --benchmark [--overview] [--solid --lod] --count=500000 --frames=90`
-  - Open real web `.hash` scene: `frame_native.exe --open=models\car.hash`
+  - Live 500k benchmark: `frame_native.exe --benchmark [--overview] [--solid --lod] [--render --dlss-quality] --count=500000 --frames=90`
+  - Open real web `.hash` scene: `frame_native.exe --open=models\car.hash [--render|--render-wire]`
 - **Every executable MUST invoke `FRAME_EXPORT_DX12_AGILITY_SDK()`** once in its main `.cpp` so Windows loads `.\D3D12\D3D12Core.dll` (version 621).
 
 ## Module Boundaries & WASM-Clean Core
@@ -21,8 +21,8 @@ Implementation context for coding agents working on the native Windows **Frame +
 - **Platform-agnostic libraries (`src/core/`, `src/scene/`, `src/geometry/`, `src/io/`, `src/editor/`):**
   - **ZERO `<windows.h>` or `<d3d12.h>` includes.** Keep strictly portable C++23 so core math, scene, materials, HASH, SplinePatch/RMF-Ribbon plans, CommandBus, TransformGizmo, and selection tools can compile to WASM for web unification.
 - **Direct DX12 / Windows libraries (`src/gpu/`, `src/render/`, `src/ui/`, future `src/sim/`, `src/ai/`):**
-  - Talk directly to `ID3D12Device10`, `ID3D12GraphicsCommandList7`, Enhanced Barriers, `D3D12MA`, WIC (`MaterialSystem`), DirectWrite, Win32 Common Dialogs, and SM 6.6 `ResourceDescriptorHeap`.
-  - **Three hardware queues** on one device: `DirectQueue` (Graphics/VisBuf/Marquee/DXR/DLSS/UI), `ComputeQueue` (Async Compute: GPU RMF-Ribbon `Dx12SplinePatchGenerator`, future DirectML pose, XPBD hair/cloth, BLAS refit), `CopyQueue` (DMA asset streaming, Media Foundation webcam frames).
+  - Talk directly to `ID3D12Device10`, `ID3D12GraphicsCommandList7`, Enhanced Barriers, `D3D12MA`, WIC (`MaterialSystem`), NVIDIA Streamline `v2.14.16` (dynamically loaded `sl.interposer.dll` with Manual Hooking `eUseManualHooking` so Agility 621 / `D3D12MA` / Enhanced Barriers stay on native `ID3D12Device10`), DirectWrite, Win32 Common Dialogs, and SM 6.6 `ResourceDescriptorHeap`.
+  - **Three hardware queues** on one device: `DirectQueue` (Graphics/VisBuf/Marquee/DXR/DLSS/UI), `ComputeQueue` (Async Compute: GPU RMF-Ribbon `Dx12SplinePatchGenerator`, BLAS build/compaction & in-place BLAS refit, future DirectML pose, XPBD hair/cloth), `CopyQueue` (DMA asset streaming, Media Foundation webcam frames).
 - **Shared Slang Shaders (`shaders/`):**
   - Compiled with `-matrix-layout-column-major` to SM 6.6 DXIL.
   - Shared math modules under `shaders/shared/` (`frame_pbr.slang`, `frame_curvature.slang`) compile **simultaneously** to DXIL and WebGPU WGSL (`build/<cfg>/shaders/wgsl/*.wgsl`). Keep shared BRDF/AgX/SSS/Glass/Curvature math there instead of duplicating between native and `index.html`.
@@ -44,6 +44,11 @@ Implementation context for coding agents working on the native Windows **Frame +
    - `MaterialSystem` lifts all 20 `frameMaterialKeys`, decodes embedded PNG/JPEG/BMP/WebP (`K.assets`) via WIC with CPU mipmaps into `ResourceDescriptorHeap`, and resolves per-triangle `K.faces` masks (packed into unused `meshletTriangles[24..31]` with zero overhead on 500k procedural instances) plus authored UVs and Frame Cubic Triplanar UV projection in `visbuf_shade.slang`.
    - `CommandBus` validates typed argument schemas and finite Float64 matrices before mutating `SceneStore`; `TransformGizmo` uses Higham polar decomposition (zero shear accumulation), per-gesture frozen camera-facing reflection, Pivot Edit, and single-entry Undo/Redo; `marquee.slang` performs GPU box selection directly over the 64-bit Visibility Buffer (`ClickStackPicker` cycles occluded/transparent hits).
    - **Native HiDPI UI (`src/ui/`):** Zero WebView2/Chromium. **Meta Yoga v3.2.1** CSS Flexbox layout + **DirectWrite** physical-pixel ClearType glyph atlas + single-draw-call batched analytic SDF shader (rounded rects, AA capsules, AA triangles, bindless texture swatches; `~0.045 ms` GPU with full editor panels). Objects Browser is virtualized (renders only ~30 visible rows even at 500,000 objects). Supports Per-Monitor DPI v2 + user UI zoom + detached multi-window Win32 SwapChains + Win32 Open/Save `.hash` dialogs.
-4. **Living Web Frame Coordination:**
+4. **Hardware DXR 1.1 Path Tracer + NVIDIA Streamline (`src/render/dxr_accel.*`, `src/render/dxr_pathtracer.*`, `src/gpu/streamline_bridge.*`, `shaders/dxr_*.slang`):**
+   - `DxrAccelManager` builds compacted static BLASes (`ALLOW_COMPACTION`) and updatable BLASes (`ALLOW_UPDATE` with in-place `ComputeQueue` refit) directly over `VisBufRenderer::verticesBuf()` (zero vertex memory duplication), plus GPU-built Floating Origin two-level TLAS (`csBuildTlasInstances`, updated only on structure/transform/visibility changes — zero cost during camera orbit).
+   - `dxr_pathtrace.slang` uses SM 6.6 `RayQuery` over `ResourceDescriptorHeap` and shared `shaders/shared/frame_pbr.slang` (GGX VNDF + Multi-Scatter + NEE soft shadows + Smart Glass thin/closed Snell+TIR+Beer-Lambert + Smart SSS thickness probe + `K.faces` + WIC bindless textures) and writes full DLSS-RR G-buffers (`NoisyHDR`, `DiffuseAlbedo`, `SpecularAlbedo` via `EnvBRDFApprox2`, packed `WorldNormal+Roughness`, Reverse-Z Depth, UV MotionVectors, `SpecHitDistance`).
+   - `StreamlineBridge` dynamically loads signed `sl.interposer.dll` with Manual Hooking and graceful non-RTX fallback, driving **DLSS-RR**, **DLSS-SR**, **Reflex + PCL** markers, and RTX 40/50 **DLSS-G** detection. `StreamlineBridge::shutdown()` runs inside `Dx12Context::shutdown()` after releasing proxy interfaces and swapchains and before releasing `ID3D12Device`/`IDXGIFactory`.
+   - `Render` (`6`) and `Render+Wire` (`7`) run VisBuf geometry+picking without `VisBufShade` and composite analytic wireframe, selection/hover rims, world grid, 3D Gizmo and Yoga UI in `dxr_resolve.slang` without resetting path-tracer accumulation on hover/selection.
+5. **Living Web Frame Coordination:**
    - Do not modify `index.html` unless performing an explicit synchronized contract change; record all cross-engine sync items in `native/WEB_SYNC.md`.
    - Keep procedural/surface generators (`SplinePatch`, `Extrude`, `Unite`, `Boolean`, `Retopology`) strictly decoupled behind data-only generator interfaces (CPU `IGeometryGenerator` and GPU-compute `IGpuGeometryGenerator` implemented by `Dx12SplinePatchGenerator` on `ComputeQueue` for SYNC-006 RMF-Ribbon).

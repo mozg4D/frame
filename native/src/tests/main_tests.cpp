@@ -11,8 +11,11 @@
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_patch.hpp"
 #include "gpu/dx12_context.hpp"
+#include "gpu/streamline_bridge.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
+#include "render/dxr_accel.hpp"
+#include "render/dxr_pathtracer.hpp"
 #include "render/gpu_spline_patch.hpp"
 #include "render/material_system.hpp"
 #include "render/visbuf_renderer.hpp"
@@ -879,6 +882,178 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
     dx12.shutdown();
 }
 
+static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
+                                                 const std::filesystem::path& exeDir,
+                                                 const std::filesystem::path& shaderDir,
+                                                 const std::filesystem::path& repoRoot) {
+    std::printf("[Test] Stage 3 Hardware DXR 1.1 Path Tracer + BLAS Compaction/Refit + NVIDIA Streamline (DLSS-RR/SR/Reflex) ...\n");
+
+    gpu::StreamlineBridge sl;
+    const bool slEarlyOk = sl.initEarly(exeDir);
+
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer = true;
+    opts.streamline       = slEarlyOk ? &sl : nullptr;
+    CHECK(dx12.init(opts), "DX12 init for Stage 3 DXR + Streamline tests");
+    if (!dx12.device()) return;
+
+    CHECK(dx12.caps().raytracing11, "Adapter supports DXR 1.1 (Inline RayQuery)");
+
+    render::VisBufRenderer visBuf;
+    CHECK(visBuf.init(dx12, shaderDir), "VisBufRenderer init for DXR test");
+
+    render::MaterialSystem matSys;
+    CHECK(matSys.init(dx12), "MaterialSystem init for DXR test");
+
+    render::DxrPathTracer pt;
+    CHECK(pt.init(dx12, shaderDir), "DxrPathTracer init");
+    CHECK(pt.isSupported(), "DxrPathTracer reports DXR 1.1 supported");
+
+    // 1. Verify Streamline capability detection & optimal resolution query on RTX hardware
+    if (sl.isReady() && sl.caps().dlssRRSupported) {
+        u32 rw = 0, rh = 0;
+        CHECK(sl.queryOptimalRenderSize(gpu::DlssQuality::Quality, true, 1440, 860, rw, rh) &&
+                  rw > 0 && rw < 1440 && rh > 0 && rh < 860,
+              "Streamline DLSS-RR Quality optimal render resolution query");
+        std::printf("  Streamline: %s | DLSS-RR Quality 1440x860 -> %ux%u\n",
+                    sl.caps().statusSummary.c_str(), rw, rh);
+    } else {
+        std::printf("  Streamline fallback active: %s\n", sl.caps().statusSummary.c_str());
+    }
+
+    // 2. Test models/car.hash: BLAS compaction + DLSS-RR + Progressive + Non-resetting Hover/Selection + Transform Reset
+    const auto carPath = repoRoot / "models/car.hash";
+    if (std::filesystem::exists(carPath)) {
+        hash::HashDocument doc{};
+        std::string err;
+        CHECK(hash::loadHashFile(carPath, doc, &err), "loadHashFile car.hash for DXR");
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        hash::HashImportResult imp{};
+        CHECK(hash::importHashToScene(doc, sc, meshes, jobs, imp, 0.001), "importHashToScene car.hash for DXR");
+        matSys.syncFromScene(sc, carPath.parent_path());
+
+        std::vector<MeshletizedMesh> mls;
+        mls.push_back(buildMeshlets(meshes[0]));
+        visBuf.uploadMeshes(mls);
+        CHECK(pt.syncMeshes(mls, visBuf), "DxrPathTracer::syncMeshes builds compacted static BLAS");
+        CHECK(pt.accelStats().blasCount == 1 && pt.accelStats().compactedBlasCount == 1 &&
+                  pt.accelStats().blasCompactedBytes < pt.accelStats().blasUncompactedBytes,
+              "Static BLAS compacted cleanly (smaller than uncompacted)");
+
+        ViewportCamera cam;
+        const Vec3f c = imp.worldBounds.center();
+        cam.frameBounds({c.x, c.y, c.z}, std::max(imp.worldBounds.radius() * 1.45f, 0.5f));
+        render::ViewportTargets targets;
+        targets.resize(dx12, 640, 360);
+
+        std::vector<GpuInstanceData> gpuInst;
+        std::vector<u32> dirty;
+
+        auto renderPtFrames = [&](u32 numFrames, const render::PathTracerSettings& cfg, u32& frameSeq) {
+            for (u32 i = 0; i < numFrames; ++i) {
+                sc.evaluateHierarchy(jobs);
+                const bool full = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+                cam.updateMatrices(640.0f / 360.0f, sc.gpuOrigin());
+                sl.beginFrame(frameSeq, false);
+
+                const u32 fIdx = frameSeq % gpu::kFramesInFlight;
+                auto* cmd = dx12.beginFrameCommands(fIdx);
+                visBuf.syncInstances(cmd, fIdx, gpuInst, full, dirty);
+                visBuf.renderViewport(cmd, fIdx, targets, nullptr, cam, sc.gpuOrigin(),
+                                      sc.count(), render::ShadingMode::Render, false, 320, 180, 0.0f, false, &matSys, true);
+                pt.render(cmd, fIdx, targets, visBuf, sc, cam, cfg, 0u);
+                dx12.submitFrameCommands(fIdx);
+                ++frameSeq;
+            }
+            dx12.waitIdle();
+        };
+
+        u32 frameSeq = 0;
+
+        // 2a. Progressive accumulation + hover/selection non-reset invariant + transform reset
+        render::PathTracerSettings progCfg{};
+        progCfg.denoiser      = render::PathTracerDenoiser::Progressive;
+        progCfg.dlssQuality   = gpu::DlssQuality::Off;
+        progCfg.sppPerFrame   = 1;
+        progCfg.maxBounces    = 4;
+        progCfg.showWireframe = false;
+        renderPtFrames(4, progCfg, frameSeq);
+        CHECK(pt.status().dxrActive && pt.status().accumulatedSpp == 4,
+              "DXR Progressive Path Tracer accumulated 4 spp");
+
+        // Hover & Select MUST NOT reset Path Tracer accumulation!
+        const EntityId carEnt = sc.entityIds()[0];
+        sc.setHovered(carEnt);
+        sc.selectSingle(carEnt);
+        renderPtFrames(1, progCfg, frameSeq);
+        CHECK(pt.status().accumulatedSpp == 5,
+              "Cursor hover & selection preserved Path Tracer accumulation (no reset)");
+
+        // Transform edit MUST update TLAS & reset accumulation!
+        sc.setLocalTransform(carEnt, Mat4d::translation({0.15, 0.0, 0.0}));
+        renderPtFrames(1, progCfg, frameSeq);
+        CHECK(pt.status().accumulatedSpp == 1,
+              "Object transform updated TLAS and reset Path Tracer accumulation");
+        sc.setLocalTransform(carEnt, Mat4d::identity());
+        sc.clearSelection();
+        sc.setHovered(EntityId::invalid());
+
+        // 2b. Hardware NVIDIA DLSS Ray Reconstruction (DLSS-RR) + RenderWire overlay on car.hash
+        render::PathTracerSettings rrCfg{};
+        rrCfg.denoiser      = render::PathTracerDenoiser::AutoDlssRR;
+        rrCfg.dlssQuality   = gpu::DlssQuality::Quality;
+        rrCfg.sppPerFrame   = 1;
+        rrCfg.maxBounces    = 4;
+        rrCfg.showWireframe = true;
+        renderPtFrames(8, rrCfg, frameSeq);
+        if (sl.isReady() && sl.caps().dlssRRSupported) {
+            CHECK(pt.status().dlssRRActive, "NVIDIA DLSS-RR evaluated cleanly on car.hash");
+        }
+        auto rgba = visBuf.readbackColorRgbaSync(targets);
+        u32 paintPx = 0, darkPx = 0;
+        for (size_t i = 0; i < rgba.size(); i += 4) {
+            const u8 r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+            if (b > r + 10 && b > 85) ++paintPx;
+            if (r < 65 && g < 70 && b < 80 && (r > 18 || b > 24)) ++darkPx;
+        }
+        CHECK(paintPx > 1500 && darkPx > 500, "DXR + DLSS-RR car.hash rendered distinct paint & glass/shadow pixels");
+        std::printf("  DXR car.hash (%s): paintPx=%u, glass/shadowPx=%u\n",
+                    pt.status().activeDenoiserLabel.c_str(), paintPx, darkPx);
+
+        // 2c. NVIDIA DLSS Super Resolution (DLSS-SR) check
+        if (sl.isReady() && sl.caps().dlssSupported) {
+            render::PathTracerSettings srCfg = rrCfg;
+            srCfg.denoiser      = render::PathTracerDenoiser::DlssSR;
+            srCfg.showWireframe = false;
+            renderPtFrames(3, srCfg, frameSeq);
+            CHECK(pt.status().dlssSRActive, "NVIDIA DLSS-SR evaluated cleanly over DXR Path Tracer");
+        }
+
+        // 3. In-place Async ComputeQueue BLAS Refit (ready for Stage 4 Morph/Neira/SplinePatch!)
+        {
+            CanonicalMesh dynSphere = primitives::makeSphere(0.75f, 20, 12);
+            std::vector<MeshletizedMesh> dynMls;
+            dynMls.push_back(buildMeshlets(dynSphere));
+            visBuf.uploadMeshes(dynMls);
+            const bool allowUpd[1] = {true};
+            CHECK(pt.syncMeshes(dynMls, visBuf, allowUpd), "Built updatable BLAS (ALLOW_UPDATE)");
+            CHECK(pt.accelStats().updatableBlasCount == 1, "Updatable BLAS count == 1");
+            CHECK(pt.refitMeshBlas(0, visBuf.verticesBuf().gpuAddress(), static_cast<u32>(dynMls[0].vertices.size())),
+                  "In-place ComputeQueue BLAS refit succeeded");
+            std::printf("  ComputeQueue BLAS refit: %.3f ms\n", pt.accelStats().lastBlasRefitMs);
+        }
+
+        targets.destroy(dx12);
+    }
+
+    pt.shutdown();
+    matSys.shutdown();
+    visBuf.shutdown();
+    dx12.shutdown(); // Automatically shuts down Streamline BEFORE destroying D3D12Device!
+}
+
 static int runCliExportSample(const std::filesystem::path& outPath, JobSystem& jobs) {
     SceneStore sc;
     std::vector<CanonicalMesh> meshes;
@@ -988,6 +1163,7 @@ int main(int argc, char** argv) {
     testSharedSlangParity(shaderDir);
     testEditorCoreGizmoCommandBus(jobs);
     testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot);
+    testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot);
     testDx12Hardware500k(jobs, shaderDir);
 
     if (gFailures == 0) {

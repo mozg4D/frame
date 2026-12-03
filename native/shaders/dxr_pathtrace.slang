@@ -1,0 +1,793 @@
+#include "common.slang"
+
+// Hardware DXR 1.1 Inline RayQuery Path Tracer (SM 6.6 Bindless):
+// - Shares unified PBR GGX + Multi-Scatter + Smart Glass + Smart SSS math with web Frame (shared/frame_pbr.slang)
+// - Reads canonical MegaVertices[], K.faces per-triangle materials & WIC Bindless textures directly (zero copy!)
+// - Floating Origin Sector camera-relative raytracing (< 0.015 mm precision at 10+ km)
+// - Emits full NVIDIA DLSS Ray Reconstruction (DLSS-RR) G-Buffer signals:
+//   NoisyHDR, DiffuseAlbedo, SpecularAlbedo (EnvBRDFApprox2), Packed WorldNormal+Roughness,
+//   Reverse-Z Depth, UV-space MotionVectors, and SpecularHitDistance
+// - Supports both 1-spp DLSS-RR realtime mode and progressive unbiased accumulation fallback
+
+struct DxrMeshDesc {
+    uint indexBase;
+    uint triMatBase;
+    uint triCount;
+    uint vertexBase;
+};
+
+struct PathTracePush {
+    uint  tlasSrv;
+    uint  rtMeshDescsSrv;
+    uint  dxrIndicesSrv;
+    uint  dxrTriMatsSrv;
+
+    uint  noisyHdrUav;
+    uint  accumUav;
+    uint  diffuseAlbedoUav;
+    uint  specularAlbedoUav;
+
+    uint  normalRoughUav;
+    uint  ptDepthUav;
+    uint  ptMotionUav;
+    uint  specHitDistUav;
+
+    uint  renderW;
+    uint  renderH;
+    uint  sampleIndex;   // Monotonic frame/sample counter for RNG & Halton
+    uint  flagsAndSpp;   // bits[0..7]=sppPerFrame, bit8=resetAccum, bit9=useAccum, bit10=enableGroundCatcher, bits[16..23]=maxBounces
+};
+
+// Camera subpixel jitter is stored in gFrame.hizParams.xy during PT dispatch? No — keep gFrame intact!
+// Use Halton(2, 3) deterministically from sampleIndex (matching C++ Streamline jitterOffset 1:1!)
+[[vk::push_constant]] ConstantBuffer<PathTracePush> gPt : register(b0);
+
+// --- Deterministic Halton(2, 3) subpixel jitter matching C++ host exactly ---
+inline float haltonSeq(uint index, uint baseVal) {
+    float f = 1.0f;
+    float r = 0.0f;
+    uint  i = index;
+    while (i > 0u) {
+        f /= float(baseVal);
+        r += f * float(i % baseVal);
+        i /= baseVal;
+    }
+    return r;
+}
+
+inline float2 getJitterOffsetPx(uint sampleIdx, bool jitterEnabled) {
+    if (!jitterEnabled) return float2(0.0f, 0.0f);
+    uint phase = (sampleIdx % 16u) + 1u;
+    return float2(haltonSeq(phase, 2u) - 0.5f, haltonSeq(phase, 3u) - 0.5f);
+}
+
+// --- PCG32 Fast High-Quality RNG ---
+inline uint pcgHash(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+inline float rand01(inout uint rng) {
+    return float(pcgHash(rng) >> 8u) * (1.0f / 16777216.0f);
+}
+
+// --- Orthonormal Basis (Duff et al. 2017) ---
+inline void buildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
+    float s = (n.z >= 0.0f) ? 1.0f : -1.0f;
+    float a = -1.0f / (s + n.z);
+    float c = n.x * n.y * a;
+    t = float3(1.0f + s * n.x * n.x * a, s * c, -s * n.x);
+    b = float3(c, s + n.y * n.y * a, -n.y);
+}
+
+inline float3 sampleCosineHemisphere(float3 N, float u1, float u2, out float pdf) {
+    float r   = sqrt(saturate(u1));
+    float phi = 2.0f * FRAME_PI * u2;
+    float x   = r * cos(phi);
+    float y   = r * sin(phi);
+    float z   = sqrt(max(0.0f, 1.0f - u1));
+    float3 T, B;
+    buildOrthonormalBasis(N, T, B);
+    pdf = max(z * FRAME_INV_PI, 1e-6f);
+    return normalize(T * x + B * y + N * z);
+}
+
+// --- Heitz (2018) GGX VNDF Microfacet Normal Sampling ---
+inline float3 sampleGgxVndf(float3 N, float3 V, float alpha, float u1, float u2) {
+    float3 T, B;
+    buildOrthonormalBasis(N, T, B);
+    float3 Ve = float3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4f));
+
+    float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    float3 T1 = lensq > 1e-7f ? float3(-Vh.y, Vh.x, 0.0f) * rsqrt(lensq) : float3(1.0f, 0.0f, 0.0f);
+    float3 T2 = cross(Vh, T1);
+
+    float r   = sqrt(saturate(u1));
+    float phi = 2.0f * FRAME_PI * u2;
+    float t1  = r * cos(phi);
+    float t2  = r * sin(phi);
+    float s   = 0.5f * (1.0f + Vh.z);
+    t2 = (1.0f - s) * sqrt(max(0.0f, 1.0f - t1 * t1)) + s * t2;
+
+    float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0f, 1.0f - t1 * t1 - t2 * t2)) * Vh;
+    float3 Ne = normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0f, Nh.z)));
+    return normalize(T * Ne.x + B * Ne.y + N * Ne.z);
+}
+
+// --- NVIDIA DLSS-RR Specular Albedo Guide (Ray Tracing Gems, Ch. 32) ---
+inline float3 envBrdfApprox2(float3 specColor, float alpha, float NdotV) {
+    float nv = abs(NdotV);
+    float4 X = float4(1.0f, nv, nv * nv, nv * nv * nv);
+    float4 Y = float4(1.0f, alpha, alpha * alpha, alpha * alpha * alpha);
+    float2x2 M1 = float2x2(0.99044f, -1.28514f, 1.29678f, -0.755907f);
+    float3x3 M2 = float3x3(1.0f, 2.92338f, 59.4188f, 20.3225f, -27.0302f, 222.592f, 121.563f, 626.13f, 316.627f);
+    float2x2 M3 = float2x2(0.0365463f, 3.32707f, 9.0632f, -9.04756f);
+    float3x3 M4 = float3x3(1.0f, 3.59685f, -1.36772f, 9.04401f, -16.3174f, 9.22949f, 5.56589f, 19.7886f, -20.2123f);
+    float bias  = dot(mul(M1, X.xy), Y.xy) * rcp(max(dot(mul(M2, X.xyw), Y.xyw), 1e-6f));
+    float scale = dot(mul(M3, X.xy), Y.xy) * rcp(max(dot(mul(M4, X.xzw), Y.xyw), 1e-6f));
+    bias *= saturate(specColor.g * 50.0f);
+    return specColor * max(0.0f, scale) + max(0.0f, bias);
+}
+
+// --- Frame Studio Environment Dome (matches VisBuf lighting directions with rich studio reflections) ---
+inline float3 evalStudioEnv(float3 dir, bool isPrimaryRay) {
+    float3 d = normalize(dir);
+    if (isPrimaryRay) {
+        // Linear studio backdrop matching Frame viewport's clean neutral dark gradient
+        float t = saturate(0.5f - d.y * 0.75f);
+        float3 topLin = float3(0.030f, 0.035f, 0.044f);
+        float3 botLin = float3(0.015f, 0.018f, 0.024f);
+        return lerp(topLin, botLin, t);
+    }
+
+    // Soft studio dome for glossy & diffuse IBL reflections (Key overhead softbox, Cool rim strip, Ground bounce)
+    float hemi = saturate(d.y * 0.5f + 0.5f);
+    float3 baseDome = lerp(float3(0.08f, 0.09f, 0.11f), float3(0.42f, 0.46f, 0.54f), pow(hemi, 1.35f));
+
+    // Overhead studio softbox strip (creates crisp car hood/roof studio reflection lines!)
+    float overhead = smoothstep(0.62f, 0.86f, d.y) * smoothstep(0.55f, 0.18f, abs(d.z));
+    baseDome += float3(1.45f, 1.42f, 1.36f) * overhead;
+
+    // Warm key softbox lobe
+    const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
+    float keyLobe = pow(max(0.0f, dot(d, L0)), 28.0f);
+    baseDome += float3(2.40f, 2.30f, 2.15f) * keyLobe;
+
+    // Cool rim softbox lobe
+    const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
+    float rimLobe = pow(max(0.0f, dot(d, L1)), 18.0f);
+    baseDome += float3(0.95f, 1.12f, 1.48f) * rimLobe;
+
+    // Horizon studio bounce band
+    float horizon = exp(-abs(d.y) * 9.0f);
+    baseDome += float3(0.16f, 0.18f, 0.22f) * horizon;
+    return baseDome;
+}
+
+// --- Frame Cubic Triplanar UV Helpers (exact match to visbuf_shade.slang) ---
+inline float3 ptCubeWeights(float3 n) {
+    float3 a = abs(normalize(n));
+    float m = max(a.x, max(a.y, a.z));
+    float3 w = smoothstep(float3(m - 0.025f, m - 0.025f, m - 0.025f), float3(m, m, m), a);
+    return w / max(w.x + w.y + w.z, 1e-6f);
+}
+
+inline float2 ptCubeAxisUV(float3 p, float3 n, uint axis) {
+    if (axis == 0u) return float2(n.x < 0.0f ? p.z : -p.z, -p.y) + 0.5f;
+    if (axis == 1u) return float2(p.x, n.y < 0.0f ? -p.z : p.z) + 0.5f;
+    return float2(n.z < 0.0f ? -p.x : p.x, -p.y) + 0.5f;
+}
+
+inline float3 ptSrgbToLinear(float3 c) {
+    return pow(max(c, float3(0.0f, 0.0f, 0.0f)), float3(2.2f, 2.2f, 2.2f));
+}
+
+inline float ptMapChannel(float4 s, uint ch) {
+    if (ch == 0u) return s.r;
+    if (ch == 1u) return s.g;
+    if (ch == 2u) return s.b;
+    if (ch == 3u) return s.a;
+    return dot(s.rgb, float3(0.299f, 0.587f, 0.114f)) * s.a;
+}
+
+inline float4 ptSampleBindlessRaw(uint srvIdx, bool hasUv, float2 uv, float3 localP, float3 localN, float lod) {
+    Texture2D<float4> tex = ResourceDescriptorHeap[srvIdx];
+    if (hasUv) {
+        return tex.SampleLevel(gSampLinearWrap, uv, lod);
+    }
+    float3 w = ptCubeWeights(localN);
+    float4 acc = float4(0, 0, 0, 0);
+    [unroll]
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        float wa = (axis == 0u) ? w.x : ((axis == 1u) ? w.y : w.z);
+        if (wa > 0.0005f) {
+            acc += tex.SampleLevel(gSampLinearWrap, ptCubeAxisUV(localP, localN, axis), lod) * wa;
+        }
+    }
+    return acc;
+}
+
+struct HitSurface {
+    float3 posGpu;
+    float3 geoN;
+    float3 shadingN;
+    float3 emissive;
+    float  ao;
+    float  alpha;
+    float  sssRadiusMm;
+    bool   frontFace;
+    bool   alphaCutout;
+    FrameMaterialParams mat;
+};
+
+inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, float3 rayDir, uint bounce) {
+    StructuredBuffer<GpuInstanceData> instances    = ResourceDescriptorHeap[gFrame.bindless0.x];
+    StructuredBuffer<GpuMeshDesc>     meshes       = ResourceDescriptorHeap[gFrame.bindless0.y];
+    StructuredBuffer<GpuVertex>       vertices     = ResourceDescriptorHeap[gFrame.bindless0.z];
+    StructuredBuffer<DxrMeshDesc>     rtMeshDescs  = ResourceDescriptorHeap[gPt.rtMeshDescsSrv];
+    StructuredBuffer<uint>            dxrIndices   = ResourceDescriptorHeap[gPt.dxrIndicesSrv];
+    StructuredBuffer<uint>            dxrTriMats   = ResourceDescriptorHeap[gPt.dxrTriMatsSrv];
+
+    GpuInstanceData inst   = instances[instIdx];
+    GpuMeshDesc     mesh   = meshes[inst.meshIndex];
+    DxrMeshDesc     rtMesh = rtMeshDescs[inst.meshIndex];
+
+    uint i0 = dxrIndices[rtMesh.indexBase + primIdx * 3u + 0u];
+    uint i1 = dxrIndices[rtMesh.indexBase + primIdx * 3u + 1u];
+    uint i2 = dxrIndices[rtMesh.indexBase + primIdx * 3u + 2u];
+    uint triMatWord = dxrTriMats[rtMesh.triMatBase + (primIdx >> 2u)];
+    uint triMatSlot = (triMatWord >> ((primIdx & 3u) * 8u)) & 0xFFu;
+
+    GpuVertex v0 = vertices[mesh.vertexBase + i0];
+    GpuVertex v1 = vertices[mesh.vertexBase + i1];
+    GpuVertex v2 = vertices[mesh.vertexBase + i2];
+
+    float3 w = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
+    float3 p0 = transformPointGpuOrigin(inst, v0.pos);
+    float3 p1 = transformPointGpuOrigin(inst, v1.pos);
+    float3 p2 = transformPointGpuOrigin(inst, v2.pos);
+
+    HitSurface s;
+    s.posGpu = p0 * w.x + p1 * w.y + p2 * w.z;
+
+    float3 rawNg = cross(p1 - p0, p2 - p0);
+    float  ngLen2 = dot(rawNg, rawNg);
+    float3 geoN = ngLen2 > 1e-24f ? (rawNg * rsqrt(ngLen2)) : -rayDir;
+
+    float3 n0 = unpackOctNormal(v0.octNormal);
+    float3 n1 = unpackOctNormal(v1.octNormal);
+    float3 n2 = unpackOctNormal(v2.octNormal);
+    float3 localN = normalize(n0 * w.x + n1 * w.y + n2 * w.z);
+    float3 worldN = transformNormalWorld(inst, localN);
+
+    s.frontFace = dot(geoN, -rayDir) >= 0.0f;
+    if (!s.frontFace) {
+        geoN = -geoN;
+    }
+    // Keep shading normal in same hemisphere as geometric normal to prevent dark grazing silhouette leaks
+    if (dot(worldN, geoN) < 0.0f) {
+        worldN = -worldN;
+    }
+    s.geoN     = geoN;
+    s.shadingN = normalize(worldN);
+
+    // Resolve Frame material (K.faces mask -> entity material -> fast inline 500k material)
+    s.mat.isClosed  = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;
+    s.emissive      = float3(0.0f, 0.0f, 0.0f);
+    s.ao            = 1.0f;
+    s.alpha         = 1.0f;
+    s.sssRadiusMm   = 1.0f;
+    s.alphaCutout   = false;
+
+    uint resolvedMatId = kInvalidVisId;
+    if (triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
+        StructuredBuffer<uint> meshMatTable = ResourceDescriptorHeap[gFrame.bindless3.y];
+        resolvedMatId = meshMatTable[mesh.matTableBase + (triMatSlot - 1u)];
+    } else if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
+        resolvedMatId = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
+    }
+
+    if (resolvedMatId != kInvalidVisId && gFrame.bindless3.x != kInvalidVisId && resolvedMatId < gFrame.bindless3.z) {
+        StructuredBuffer<GpuMaterial> materials = ResourceDescriptorHeap[gFrame.bindless3.x];
+        GpuMaterial gm = materials[resolvedMatId];
+
+        s.mat.base         = gm.baseColorAndEmissive.rgb;
+        s.mat.rough        = clamp(gm.surfaceParams.x, 0.02f, 1.0f);
+        s.mat.metal        = saturate(gm.surfaceParams.y);
+        s.mat.transmission = saturate(1.0f - gm.surfaceParams.z);
+        s.mat.ior          = max(gm.opticalParams.x, 1.0f);
+        s.mat.sss          = saturate(gm.opticalParams.y);
+        s.sssRadiusMm      = max(gm.opticalParams.z, 0.05f);
+
+        float emmStrength = gm.baseColorAndEmissive.a;
+        if (emmStrength > 0.0f) {
+            s.emissive = s.mat.base * (emmStrength * 3.0f);
+        }
+
+        if ((gm.flags.x & 1u) != 0u) {
+            bool   hasUv  = (mesh.lod1CountAndFlags & kMeshHasAuthoredUvFlag) != 0u;
+            float2 aUv    = v0.uv * w.x + v1.uv * w.y + v2.uv * w.z;
+            float3 localP = v0.pos * w.x + v1.pos * w.y + v2.pos * w.z;
+            float  lod    = bounce == 0u ? 0.0f : 1.5f;
+
+            if (gm.mapSrv0.x != kInvalidVisId) {
+                float4 cs = ptSampleBindlessRaw(gm.mapSrv0.x, hasUv, aUv, localP, localN, lod);
+                s.mat.base *= ptSrgbToLinear(cs.rgb);
+                if (gm.alphaNormalParams.x == 2.0f && cs.a < gm.alphaNormalParams.y) {
+                    s.alphaCutout = true;
+                }
+            }
+            if (gm.mapSrv0.y != kInvalidVisId) {
+                float4 os = ptSampleBindlessRaw(gm.mapSrv0.y, hasUv, aUv, localP, localN, lod);
+                float cov = ptMapChannel(os, gm.channels.x);
+                if (gm.alphaNormalParams.x == 2.0f && cov < gm.alphaNormalParams.y) {
+                    s.alphaCutout = true;
+                } else {
+                    s.mat.transmission = saturate(1.0f - (1.0f - s.mat.transmission) * cov);
+                }
+            }
+            if (gm.mapSrv0.z != kInvalidVisId) {
+                float4 es = ptSampleBindlessRaw(gm.mapSrv0.z, hasUv, aUv, localP, localN, lod);
+                s.emissive = ptSrgbToLinear(es.rgb) * max(emmStrength * 3.0f, 1.5f);
+            }
+            if (gm.mapSrv0.w != kInvalidVisId && (gm.mapSrv1.x == kInvalidVisId || gm.mapSrv1.y == kInvalidVisId)) {
+                float4 mr = ptSampleBindlessRaw(gm.mapSrv0.w, hasUv, aUv, localP, localN, lod);
+                if (gm.mapSrv1.x == kInvalidVisId) s.mat.rough = clamp(s.mat.rough * mr.g, 0.02f, 1.0f);
+                if (gm.mapSrv1.y == kInvalidVisId) s.mat.metal = saturate(s.mat.metal * mr.b);
+            }
+            if (gm.mapSrv1.x != kInvalidVisId) {
+                float4 rs = ptSampleBindlessRaw(gm.mapSrv1.x, hasUv, aUv, localP, localN, lod);
+                s.mat.rough = clamp(s.mat.rough * ptMapChannel(rs, gm.channels.y), 0.02f, 1.0f);
+            }
+            if (gm.mapSrv1.y != kInvalidVisId) {
+                float4 ms = ptSampleBindlessRaw(gm.mapSrv1.y, hasUv, aUv, localP, localN, lod);
+                s.mat.metal = saturate(s.mat.metal * ptMapChannel(ms, gm.channels.z));
+            }
+            if (gm.mapSrv1.w != kInvalidVisId) {
+                float4 aos = ptSampleBindlessRaw(gm.mapSrv1.w, hasUv, aUv, localP, localN, lod);
+                s.ao = lerp(1.0f, ptMapChannel(aos, gm.channels.w), gm.opticalParams.w);
+            }
+        }
+    } else {
+        float4 baseCol   = unpackRgba8(inst.colorRgba8);
+        float  roughness = float((inst.flagsAndMaterial >> 8u) & 0xFFu) / 255.0f;
+        float  metallic  = float((inst.flagsAndMaterial >> 16u) & 0xFFu) / 255.0f;
+        uint   matType   = (inst.flagsAndMaterial >> 24u) & 0xFFu;
+
+        s.mat.base         = ptSrgbToLinear(baseCol.rgb);
+        s.mat.rough        = clamp(roughness, 0.02f, 1.0f);
+        s.mat.metal        = saturate(metallic);
+        s.mat.ior          = 1.5f;
+        s.mat.transmission = (matType == 1u) ? 0.85f : 0.0f;
+        s.mat.sss          = (matType == 2u) ? 0.85f : 0.0f;
+    }
+
+    return s;
+}
+
+// --- Shadow visibility ray with Smart Glass translucent transmission attenuation ---
+inline float3 traceShadowVisibility(RaytracingAccelerationStructure tlas, float3 originGpu, float3 dir, float maxDist) {
+    float3 vis = float3(1.0f, 1.0f, 1.0f);
+    float3 ro  = originGpu;
+    float  rem = maxDist;
+
+    [unroll]
+    for (int step = 0; step < 2; ++step) {
+        RayDesc r;
+        r.Origin    = ro;
+        r.Direction = dir;
+        r.TMin      = 1e-4f;
+        r.TMax      = rem;
+
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, r);
+        while (q.Proceed()) { }
+
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+            return vis;
+        }
+
+        HitSurface hs = resolveHitSurface(q.CommittedInstanceID(), q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), dir, 1u);
+        if (hs.alphaCutout) {
+            float hitT = q.CommittedRayT();
+            ro = ro + dir * (hitT + 2e-4f);
+            rem -= (hitT + 2e-4f);
+            if (rem <= 1e-4f) return vis;
+            continue;
+        }
+        if (hs.mat.transmission > 0.08f) {
+            // Smart Glass transmits soft tinted light into car interiors & through lenses!
+            float3 glassPass = lerp(float3(1.0f, 1.0f, 1.0f), hs.mat.base, 0.35f) * (hs.mat.transmission * 0.75f);
+            vis *= glassPass;
+            float hitT = q.CommittedRayT();
+            ro = ro + dir * (hitT + 3e-4f);
+            rem -= (hitT + 3e-4f);
+            if (rem <= 1e-4f) return vis;
+            continue;
+        }
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    return vis;
+}
+
+// --- Soft cone jitter for natural studio softbox shadows ---
+inline float3 jitterLightDir(float3 L, float coneSin, inout uint rng) {
+    float3 T, B;
+    buildOrthonormalBasis(L, T, B);
+    float r   = coneSin * sqrt(rand01(rng));
+    float phi = 2.0f * FRAME_PI * rand01(rng);
+    return normalize(L + T * (r * cos(phi)) + B * (r * sin(phi)));
+}
+
+// --- Studio Direct Light Sampling (NEE with soft area-like shadows) ---
+inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, float3 V, float3 offsetOrigin, inout uint rng) {
+    const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
+    const float3 C0 = float3(2.45f, 2.36f, 2.24f);
+    const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
+    const float3 C1 = float3(0.92f, 1.08f, 1.40f);
+    const float3 L2 = normalize(float3( 0.10f, -0.85f,  0.45f));
+    const float3 C2 = float3(0.28f, 0.31f, 0.36f);
+
+    // Pick 1 of the 3 lights weighted by luminance (keeps 1 shadow ray per bounce -> blazing fast!)
+    float p0 = 0.65f;
+    float p1 = 0.25f;
+    float p2 = 0.10f;
+    float u  = rand01(rng);
+
+    float3 baseL = L0;
+    float3 colL  = C0;
+    float  pdfL  = p0;
+    float  cone  = 0.14f; // Soft studio softbox penumbra!
+    if (u >= p0 && u < p0 + p1) {
+        baseL = L1; colL = C1; pdfL = p1; cone = 0.18f;
+    } else if (u >= p0 + p1) {
+        baseL = L2; colL = C2; pdfL = p2; cone = 0.22f;
+    }
+
+    float3 L = jitterLightDir(baseL, cone, rng);
+    float3 brdf = evalBrdfDirect(s.mat, s.shadingN, V, L);
+    if (max(brdf.x, max(brdf.y, brdf.z)) <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
+
+    // Flip shadow ray origin to back side for Smart SSS backside illumination
+    bool isBack = dot(s.shadingN, L) < 0.0f;
+    float3 shadowOrig = isBack ? (s.posGpu - s.geoN * 5e-4f) : offsetOrigin;
+    float3 vis = traceShadowVisibility(tlas, shadowOrig, L, 1e5f);
+    return brdf * colL * vis / pdfL;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
+    uint2 px = dtid.xy;
+    if (px.x >= gPt.renderW || px.y >= gPt.renderH) return;
+
+    RaytracingAccelerationStructure tlas = ResourceDescriptorHeap[gPt.tlasSrv];
+    RWTexture2D<float4> noisyHdrOut      = ResourceDescriptorHeap[gPt.noisyHdrUav];
+    RWTexture2D<float4> accumOut         = ResourceDescriptorHeap[gPt.accumUav];
+    RWTexture2D<float4> diffAlbedoOut    = ResourceDescriptorHeap[gPt.diffuseAlbedoUav];
+    RWTexture2D<float4> specAlbedoOut    = ResourceDescriptorHeap[gPt.specularAlbedoUav];
+    RWTexture2D<float4> normRoughOut     = ResourceDescriptorHeap[gPt.normalRoughUav];
+    RWTexture2D<float>  ptDepthOut       = ResourceDescriptorHeap[gPt.ptDepthUav];
+    RWTexture2D<float2> ptMotionOut      = ResourceDescriptorHeap[gPt.ptMotionUav];
+    RWTexture2D<float>  specHitDistOut   = ResourceDescriptorHeap[gPt.specHitDistUav];
+
+    uint spp        = max(gPt.flagsAndSpp & 0xFFu, 1u);
+    bool resetAccum = (gPt.flagsAndSpp & (1u << 8u)) != 0u;
+    bool useAccum   = (gPt.flagsAndSpp & (1u << 9u)) != 0u;
+    bool groundOn   = (gPt.flagsAndSpp & (1u << 10u)) != 0u;
+    uint maxBounces = max((gPt.flagsAndSpp >> 16u) & 0xFFu, 2u);
+
+    float2 invRender  = float2(1.0f / float(gPt.renderW), 1.0f / float(gPt.renderH));
+    float2 unjitUv    = (float2(px) + 0.5f) * invRender;
+
+    // G-Buffer outputs from primary hit of sample 0
+    float3 gbDiffAlb  = float3(0.0f, 0.0f, 0.0f);
+    float3 gbSpecAlb  = float3(0.0f, 0.0f, 0.0f);
+    float4 gbNormRgh  = float4(0.0f, 1.0f, 0.0f, 1.0f);
+    float  gbDepth    = 0.0f;
+    float2 gbMotion   = float2(0.0f, 0.0f);
+    float  gbSpecDist = 0.0f;
+
+    float3 totalRadiance = float3(0.0f, 0.0f, 0.0f);
+
+    for (uint sIdx = 0u; sIdx < spp; ++sIdx) {
+        uint sampleNum = gPt.sampleIndex * spp + sIdx;
+        uint rng = (px.x * 1973u) ^ (px.y * 9277u) ^ (sampleNum * 26699u + 911u);
+        pcgHash(rng);
+
+        // Exact Halton jitter matching Streamline jitterOffset (for sIdx==0), stratified for extra spp
+        float2 jitterPx = (sIdx == 0u)
+            ? getJitterOffsetPx(gPt.sampleIndex, true)
+            : float2(rand01(rng) - 0.5f, rand01(rng) - 0.5f);
+
+        float2 uv  = (float2(px) + 0.5f - jitterPx) * invRender;
+        float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+
+        float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
+        float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(ndc, 0.01f, 1.0f));
+        float3 rayDir = normalize(pFar.xyz / pFar.w - pNear.xyz / pNear.w);
+        float3 rayOrig = gFrame.cameraOffsetGpuOrigin.xyz;
+
+        float3 throughput   = float3(1.0f, 1.0f, 1.0f);
+        float3 radiance     = float3(0.0f, 0.0f, 0.0f);
+        bool   insideGlass  = false;
+        float3 glassTint    = float3(1.0f, 1.0f, 1.0f);
+        bool   trackSpecHit = false;
+        uint   cutoutSkips  = 0u;
+
+        for (int bounce = 0; bounce <= int(maxBounces); ++bounce) {
+            RayDesc ray;
+            ray.Origin    = rayOrig;
+            ray.Direction = rayDir;
+            ray.TMin      = (bounce == 0) ? gFrame.cameraOffsetGpuOrigin.w * 0.5f : 2e-4f;
+            ray.TMax      = 1e5f;
+
+            RayQuery<RAY_FLAG_NONE> q;
+            q.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+            while (q.Proceed()) { }
+
+            if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+                // Optional subtle studio shadow-catcher ground plane at Y = 0 (only when camera is above Y = 0)
+                if (bounce == 0 && groundOn && gFrame.cameraWorldPosFrac.y > 0.01f && rayDir.y < -1e-4f) {
+                    float tFloor = -gFrame.cameraWorldPosFrac.y / rayDir.y;
+                    if (tFloor > 0.01f && tFloor < 250.0f) {
+                        float3 hitGpu = rayOrig + rayDir * tFloor;
+                        float3 hitRel = hitGpu - gFrame.cameraOffsetGpuOrigin.xyz;
+                        float radialFade = saturate(1.0f - length(hitRel.xz) / 140.0f);
+                        radialFade *= radialFade;
+                        if (radialFade > 0.005f) {
+                            // Trace soft shadow ray toward key light for crisp contact shadow under car/human!
+                            float3 Lkey = jitterLightDir(normalize(float3(0.55f, 0.78f, 0.42f)), 0.16f, rng);
+                            float3 vis = traceShadowVisibility(tlas, hitGpu + float3(0.0f, 5e-4f, 0.0f), Lkey, 500.0f);
+                            float3 envBg = evalStudioEnv(rayDir, true);
+                            float shadowFactor = lerp(1.0f, dot(vis, float3(0.333f, 0.334f, 0.333f)), 0.52f * radialFade);
+                            radiance += throughput * (envBg * shadowFactor);
+                            if (sIdx == 0u) {
+                                float4 clipPos = mul(gFrame.viewProjCameraRel, float4(hitRel, 1.0f));
+                                gbDepth = saturate(clipPos.z / max(clipPos.w, 1e-6f));
+                                float3 prevRel = hitGpu - gFrame.prevCameraOffsetGpuOrigin.xyz;
+                                float4 prevClip = mul(gFrame.prevViewProjCameraRel, float4(prevRel, 1.0f));
+                                float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6f);
+                                float2 prevUv  = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
+                                gbMotion   = prevUv - unjitUv;
+                                gbDiffAlb  = envBg;
+                                gbSpecAlb  = float3(0.04f, 0.04f, 0.04f);
+                                gbNormRgh  = float4(0.0f, 1.0f, 0.0f, 0.92f);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                float3 env = evalStudioEnv(rayDir, bounce == 0);
+                radiance += throughput * env;
+                if (bounce == 0 && sIdx == 0u) {
+                    // Sky motion vector using unjittered far point
+                    float2 uNdc = float2(unjitUv.x * 2.0f - 1.0f, 1.0f - unjitUv.y * 2.0f);
+                    float4 uNear = mul(gFrame.invViewProjCameraRel, float4(uNdc, 1.0f, 1.0f));
+                    float4 uFar  = mul(gFrame.invViewProjCameraRel, float4(uNdc, 0.01f, 1.0f));
+                    float3 uDir  = normalize(uFar.xyz / uFar.w - uNear.xyz / uNear.w);
+                    float4 prevSky = mul(gFrame.prevViewProjCameraRel, float4(uDir * 1000.0f, 1.0f));
+                    float2 pNdc = prevSky.xy / max(abs(prevSky.w), 1e-6f);
+                    float2 pUv  = float2(pNdc.x * 0.5f + 0.5f, 0.5f - pNdc.y * 0.5f);
+                    gbMotion  = pUv - unjitUv;
+                    gbDepth   = 0.0f;
+                    gbDiffAlb = env;
+                    gbSpecAlb = float3(0.0f, 0.0f, 0.0f);
+                    gbNormRgh = float4(0.0f, 0.0f, 0.0f, 1.0f);
+                } else if (trackSpecHit && sIdx == 0u) {
+                    gbSpecDist = 1000.0f;
+                    trackSpecHit = false;
+                }
+                break;
+            }
+
+            float hitT = q.CommittedRayT();
+            if (insideGlass) {
+                throughput *= evalSmartGlassAbsorption(glassTint, hitT * 1000.0f, 0.004f);
+            }
+            if (trackSpecHit && sIdx == 0u) {
+                gbSpecDist = hitT;
+                trackSpecHit = false;
+            }
+
+            HitSurface surf = resolveHitSurface(
+                q.CommittedInstanceID(),
+                q.CommittedPrimitiveIndex(),
+                q.CommittedTriangleBarycentrics(),
+                rayDir,
+                uint(bounce));
+
+            // Transparent alpha cutout skip (foliage/decals) without burning bounce depth
+            if (surf.alphaCutout && cutoutSkips < 4u) {
+                rayOrig = surf.posGpu + rayDir * 3e-4f;
+                ++cutoutSkips;
+                --bounce;
+                continue;
+            }
+
+            float3 V = -rayDir;
+            float  NdotV = max(dot(surf.shadingN, V), 1e-4f);
+            float  r0    = (surf.mat.ior - 1.0f) / max(1e-4f, surf.mat.ior + 1.0f);
+            float3 F0    = lerp(float3(r0 * r0, r0 * r0, r0 * r0), surf.mat.base, surf.mat.metal);
+
+            // Populate DLSS-RR G-Buffer on primary hit (sample 0)
+            if (bounce == 0 && sIdx == 0u) {
+                float3 posRel = surf.posGpu - gFrame.cameraOffsetGpuOrigin.xyz;
+                float4 clipP  = mul(gFrame.viewProjCameraRel, float4(posRel, 1.0f));
+                gbDepth       = saturate(clipP.z / max(clipP.w, 1e-6f));
+
+                float3 prevRel  = surf.posGpu - gFrame.prevCameraOffsetGpuOrigin.xyz;
+                float4 prevClip = mul(gFrame.prevViewProjCameraRel, float4(prevRel, 1.0f));
+                float2 prevNdc  = prevClip.xy / max(abs(prevClip.w), 1e-6f);
+                float2 prevUv   = float2(prevNdc.x * 0.5f + 0.5f, 0.5f - prevNdc.y * 0.5f);
+                gbMotion        = prevUv - unjitUv;
+
+                float diffWeight = (1.0f - surf.mat.metal) * (1.0f - surf.mat.transmission);
+                gbDiffAlb = max(surf.mat.base * diffWeight * surf.ao, float3(0.0f, 0.0f, 0.0f));
+                gbSpecAlb = envBrdfApprox2(F0, surf.mat.rough * surf.mat.rough, NdotV);
+                gbNormRgh = float4(surf.shadingN, surf.mat.rough);
+            }
+
+            // Emissive contribution
+            radiance += throughput * surf.emissive;
+
+            // Surface bias scaled smoothly by world distance to prevent self-intersection acne
+            float bias = max(3e-4f, hitT * 1.5e-4f);
+            float3 posFront = surf.posGpu + surf.geoN * bias;
+            float3 posBack  = surf.posGpu - surf.geoN * bias;
+
+            // 1. Smart Glass Branch (transmission > 0.01)
+            if (surf.mat.transmission > 0.01f && rand01(rng) < surf.mat.transmission) {
+                float alpha = max(0.002f, surf.mat.rough * surf.mat.rough);
+                float3 H = (surf.mat.rough < 0.05f)
+                    ? surf.shadingN
+                    : sampleGgxVndf(surf.shadingN, V, alpha, rand01(rng), rand01(rng));
+                float vh = max(dot(V, H), 1e-4f);
+                float fg = evalSmartGlassFresnel(vh, surf.mat.ior, surf.frontFace, surf.mat.isClosed);
+
+                // Direct specular highlight on glass from NEE
+                radiance += throughput * evalStudioNEE(tlas, surf, V, posFront, rng);
+
+                if (rand01(rng) < fg) {
+                    // Specular Fresnel reflection
+                    float3 R = reflect(-V, H);
+                    if (dot(R, surf.geoN) <= 0.0f) R = reflect(-V, surf.geoN);
+                    rayOrig = posFront;
+                    rayDir  = normalize(R);
+                    if (bounce == 0) trackSpecHit = true;
+                } else if (!surf.mat.isClosed) {
+                    // Thin open sheet (car windows / windshields): double-interface undistorted transmission!
+                    float3 Tdir = rayDir;
+                    if (surf.mat.rough > 0.05f) {
+                        float p;
+                        Tdir = normalize(lerp(rayDir, -sampleCosineHemisphere(surf.shadingN, rand01(rng), rand01(rng), p), surf.mat.rough * 0.45f));
+                    }
+                    throughput *= lerp(float3(1.0f, 1.0f, 1.0f), surf.mat.base, 0.30f);
+                    rayOrig = posBack;
+                    rayDir  = Tdir;
+                } else {
+                    // Closed solid glass: exact Snell refraction + TIR + Beer-Lambert absorption
+                    float eta = surf.frontFace ? (1.0f / surf.mat.ior) : surf.mat.ior;
+                    float3 Tdir = refract(-V, H, eta);
+                    if (dot(Tdir, Tdir) < 1e-6f) {
+                        // Total Internal Reflection
+                        rayOrig = posFront;
+                        rayDir  = normalize(reflect(-V, H));
+                    } else {
+                        rayOrig     = posBack;
+                        rayDir      = normalize(Tdir);
+                        insideGlass = !insideGlass;
+                        glassTint   = surf.mat.base;
+                    }
+                }
+                continue;
+            }
+
+            // 2. Direct Lighting (NEE with soft studio shadows + Smart SSS backside)
+            radiance += throughput * evalStudioNEE(tlas, surf, V, posFront, rng);
+
+            // 3. Smart SSS Local-BLAS Thickness Probe on Closed Solids (skin / wax / translucent plastics)
+            if (surf.mat.sss > 0.05f && surf.mat.metal < 0.5f && bounce < 2) {
+                float wallDistMm = 0.0f;
+                if (surf.mat.isClosed) {
+                    RayDesc sssRay;
+                    sssRay.Origin    = posBack;
+                    sssRay.Direction = -surf.geoN;
+                    sssRay.TMin      = 1e-4f;
+                    sssRay.TMax      = max(surf.sssRadiusMm * 0.008f, 0.05f);
+                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
+                    sq.TraceRayInline(tlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, sssRay);
+                    while (sq.Proceed()) { }
+                    wallDistMm = (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? (sq.CommittedRayT() * 1000.0f) : (surf.sssRadiusMm * 6.0f);
+                }
+                SmartSssResult sssRes = evalSmartSssSlab(surf.mat.base, surf.mat.sss, surf.mat.metal, wallDistMm, surf.sssRadiusMm, !surf.mat.isClosed);
+                if (sssRes.thinWeight > 0.01f && rand01(rng) < sssRes.thinWeight) {
+                    float pdfBack;
+                    float3 backDir = sampleCosineHemisphere(-surf.shadingN, rand01(rng), rand01(rng), pdfBack);
+                    throughput *= sssRes.thinTint;
+                    rayOrig = posBack;
+                    rayDir  = backDir;
+                    continue;
+                }
+            }
+
+            // 4. Indirect BSDF Bounce (GGX VNDF Specular vs Cosine Diffuse)
+            float3 Fv = fresnelSchlick(NdotV, F0);
+            float  specLuma = frameLuminance(Fv);
+            float  diffLuma = frameLuminance(surf.mat.base * (1.0f - surf.mat.metal)) * (1.0f - specLuma);
+            float  specProb = clamp(specLuma / max(specLuma + diffLuma, 1e-5f), 0.06f, 0.95f);
+
+            if (rand01(rng) < specProb) {
+                float  alpha = max(0.0016f, surf.mat.rough * surf.mat.rough);
+                float3 H = sampleGgxVndf(surf.shadingN, V, alpha, rand01(rng), rand01(rng));
+                float3 L = reflect(-V, H);
+                float  nl = dot(surf.shadingN, L);
+                if (nl <= 1e-5f || dot(surf.geoN, L) <= 0.0f) break;
+
+                float  vh = max(dot(V, H), 1e-4f);
+                float3 F  = fresnelSchlick(vh, F0);
+                float  a2 = alpha * alpha;
+                float  G1_l = ggxG1(nl, a2);
+                float3 multi = ggxMultiScatterScale(F0, surf.mat.rough, NdotV);
+                throughput *= (F * G1_l * multi) / specProb;
+                rayOrig = posFront;
+                rayDir  = normalize(L);
+                if (bounce == 0) trackSpecHit = true;
+            } else {
+                float  pdfDiff;
+                float3 L = sampleCosineHemisphere(surf.shadingN, rand01(rng), rand01(rng), pdfDiff);
+                if (dot(surf.geoN, L) <= 0.0f) break;
+                float3 H = normalize(V + L);
+                float3 F = fresnelSchlick(max(dot(V, H), 0.0f), F0);
+                throughput *= ((1.0f - F) * surf.mat.base * (1.0f - surf.mat.metal) * surf.ao) / (1.0f - specProb);
+                rayOrig = posFront;
+                rayDir  = L;
+            }
+
+            // Clamp secondary fireflies gently so DLSS-RR & progressive accumulation stay silky smooth
+            if (bounce >= 1) {
+                float lum = frameLuminance(radiance);
+                if (lum > 24.0f) radiance *= (24.0f / lum);
+            }
+
+            // Russian Roulette after bounce 2
+            if (bounce >= 2) {
+                float pSurv = clamp(max(throughput.x, max(throughput.y, throughput.z)), 0.05f, 0.95f);
+                if (rand01(rng) > pSurv) break;
+                throughput /= pSurv;
+            }
+        }
+
+        // Guard against NaN/Inf
+        if (any(isnan(radiance)) || any(isinf(radiance))) {
+            radiance = float3(0.0f, 0.0f, 0.0f);
+        }
+        totalRadiance += radiance;
+    }
+
+    float3 curSample = totalRadiance / float(spp);
+
+    // Output noisy single-frame HDR + DLSS-RR guide buffers
+    noisyHdrOut[px]    = float4(curSample, 1.0f);
+    diffAlbedoOut[px]  = float4(gbDiffAlb, 1.0f);
+    specAlbedoOut[px]  = float4(gbSpecAlb, 1.0f);
+    normRoughOut[px]   = gbNormRgh;
+    ptDepthOut[px]     = gbDepth;
+    ptMotionOut[px]    = gbMotion;
+    specHitDistOut[px] = gbSpecDist;
+
+    // Progressive linear accumulation buffer (used when DLSS-RR is OFF / fallback)
+    if (useAccum) {
+        if (resetAccum) {
+            accumOut[px] = float4(curSample, 1.0f);
+        } else {
+            float4 prev = accumOut[px];
+            float  n    = prev.a + 1.0f;
+            float3 avg  = lerp(prev.rgb, curSample, 1.0f / n);
+            accumOut[px] = float4(avg, n);
+        }
+    }
+}

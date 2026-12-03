@@ -421,6 +421,25 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                        state.shadingMode == render::ShadingMode::Meshlets, 11.5f, 7.0f, 4.0f);
         yoga.addButton("Curv",    kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeCurvature),
                        state.shadingMode == render::ShadingMode::Curvature, 11.5f, 7.0f, 4.0f);
+        yoga.addButton("Render",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeRender),
+                       state.shadingMode == render::ShadingMode::Render, 11.5f, 7.0f, 4.0f);
+        yoga.addButton("R+Wire",  kActBaseHost + static_cast<u32>(EditorHostEvent::SetModeRenderWire),
+                       state.shadingMode == render::ShadingMode::RenderWire, 11.5f, 6.0f, 4.0f);
+        {
+            std::string dlssLbl = "PT:Prog";
+            bool dlssActive = false;
+            if (state.ptDenoiser == render::PathTracerDenoiser::AutoDlssRR &&
+                state.dlssQuality != gpu::DlssQuality::Off && state.slCaps.dlssRRSupported) {
+                dlssLbl = std::string("DLSS-RR:") + gpu::dlssQualityLabel(state.dlssQuality);
+                dlssActive = true;
+            } else if (state.ptDenoiser == render::PathTracerDenoiser::DlssSR &&
+                       state.dlssQuality != gpu::DlssQuality::Off && state.slCaps.dlssSupported) {
+                dlssLbl = std::string("DLSS-SR:") + gpu::dlssQualityLabel(state.dlssQuality);
+                dlssActive = true;
+            }
+            yoga.addButton(dlssLbl, kActBaseHost + static_cast<u32>(EditorHostEvent::CycleDlssMode),
+                           dlssActive, 11.0f, 6.0f, 4.0f);
+        }
 
         yoga.addButton(gizmo.coordSpace() == editor::CoordSpace::World ? "World" : "Object",
                        kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleCoordSpace),
@@ -830,6 +849,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                          FontKind::Mono, 10.5f, textCol);
             yoga.addText("Mlets: " + fmtNum(cullStats.totalVisMeshlets) + " | Tex: " + std::to_string(matSys.decodedTextureCount()),
                          FontKind::Mono, 10.5f, mutedCol);
+            if (render::isRenderShadingMode(state.shadingMode) && state.ptStatus.dxrActive) {
+                std::string ptLine = "DXR: " + state.ptStatus.activeDenoiserLabel + " | " +
+                                     std::to_string(state.ptStatus.accumulatedSpp) + " spp";
+                yoga.addText(truncateLabel(ptLine, 34), FontKind::Mono, 10.5f, packRgba8(120, 212, 255, 255));
+                std::string resLine = "Res: " + std::to_string(state.ptStatus.renderWidth) + "x" +
+                                      std::to_string(state.ptStatus.renderHeight) + " -> " +
+                                      std::to_string(state.ptStatus.outputWidth) + "x" +
+                                      std::to_string(state.ptStatus.outputHeight);
+                yoga.addText(resLine, FontKind::Mono, 10.0f, mutedCol);
+            }
+            if (!state.slCaps.statusSummary.empty()) {
+                yoga.addText("SL: " + truncateLabel(state.slCaps.statusSummary, 30),
+                             FontKind::Mono, 10.0f, packRgba8(152, 224, 152, 255));
+            }
             for (const auto& pt : profiler.timings()) {
                 yoga.addText(" " + std::string(pt.name) + ": " + fmtF(pt.ms) + " ms",
                              FontKind::Mono, 10.0f, packRgba8(146, 162, 186, 255));
