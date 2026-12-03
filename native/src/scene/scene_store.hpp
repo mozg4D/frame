@@ -4,6 +4,11 @@
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
+#include "geometry/cad_generators.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "geometry/mesh_boolean.hpp"
+#include "geometry/spline_patch.hpp"
+#include "scene/animation.hpp"
 #include "scene/material.hpp"
 
 #include <functional>
@@ -32,6 +37,11 @@ enum class EntityKind : u8 {
     Cloner   = 4,
     Light    = 5,
     Camera   = 6,
+    Spline   = 7,
+    Extrude  = 8,
+    Lathe    = 9,
+    Sweep    = 10,
+    Boolean  = 11,
 };
 
 inline const char* entityKindBadge(EntityKind k) {
@@ -43,9 +53,24 @@ inline const char* entityKindBadge(EntityKind k) {
     case EntityKind::Cloner:   return "C";
     case EntityKind::Light:    return "L";
     case EntityKind::Camera:   return "K";
+    case EntityKind::Spline:   return "P";
+    case EntityKind::Extrude:  return "E";
+    case EntityKind::Lathe:    return "R";
+    case EntityKind::Sweep:    return "W";
+    case EntityKind::Boolean:  return "B";
     }
     return "M";
 }
+
+struct SplineNodeData {
+    SplineCageData cage{};
+    bool           isSurfacePatch = false; // If true, evaluates live SplinePatch surface mesh!
+    u32            subdiv         = 6;
+};
+
+struct BooleanParams {
+    cad::BooleanOp op = cad::BooleanOp::Subtract;
+};
 
 struct InstanceParams {
     Guid128 sourceGuid{};
@@ -138,10 +163,15 @@ struct EntityCreateDesc {
     u8          matType     = 0; // 0=PBR, 1=SmartGlass, 2=SmartSSS
     u8          flags       = kEntityVisible | kEntityEnabled;
 
-    InstanceParams instanceParams{};
-    SymmetryParams symmetryParams{};
-    ClonerParams   clonerParams{};
-    LightParams    lightParams{};
+    InstanceParams     instanceParams{};
+    SymmetryParams     symmetryParams{};
+    ClonerParams       clonerParams{};
+    LightParams        lightParams{};
+    SplineNodeData     splineData{};
+    cad::ExtrudeParams extrudeParams{};
+    cad::LatheParams   latheParams{};
+    cad::SweepParams   sweepParams{};
+    BooleanParams      booleanParams{};
 };
 
 // Complete serializable snapshot of one entity (for Undo/Redo create/delete & Clipboard!)
@@ -161,14 +191,24 @@ struct EntitySnapshot {
     u8               matType     = 0;
     u8               flags       = kEntityVisible | kEntityEnabled;
 
-    bool           hasInstance = false;
-    bool           hasSymmetry = false;
-    bool           hasCloner   = false;
-    bool           hasLight    = false;
-    InstanceParams instanceParams{};
-    SymmetryParams symmetryParams{};
-    ClonerParams   clonerParams{};
-    LightParams    lightParams{};
+    bool               hasInstance = false;
+    bool               hasSymmetry = false;
+    bool               hasCloner   = false;
+    bool               hasLight    = false;
+    bool               hasSpline   = false;
+    bool               hasExtrude  = false;
+    bool               hasLathe    = false;
+    bool               hasSweep    = false;
+    bool               hasBoolean  = false;
+    InstanceParams     instanceParams{};
+    SymmetryParams     symmetryParams{};
+    ClonerParams       clonerParams{};
+    LightParams        lightParams{};
+    SplineNodeData     splineData{};
+    cad::ExtrudeParams extrudeParams{};
+    cad::LatheParams   latheParams{};
+    cad::SweepParams   sweepParams{};
+    BooleanParams      booleanParams{};
 };
 
 // Compact column-delta Undo/Redo record (stores only mutated transforms/pivots).
@@ -218,20 +258,30 @@ enum class EntityMetaField : u8 {
     SymmetryParams,
     ClonerParams,
     LightParams,
+    SplineData,
+    ExtrudeParams,
+    LatheParams,
+    SweepParams,
+    BooleanParams,
 };
 
 struct HistoryEntityMetaOp {
     Guid128         entityGuid{};
     EntityMetaField field = EntityMetaField::Name;
 
-    std::string      beforeStr, afterStr;
-    bool             beforeBool = false, afterBool = false;
-    u32              beforeU32  = kInvalidU32, afterU32 = kInvalidU32;
-    BoundingSphere4f beforeSphere{}, afterSphere{};
-    InstanceParams   beforeInst{}, afterInst{};
-    SymmetryParams   beforeSym{}, afterSym{};
-    ClonerParams     beforeCloner{}, afterCloner{};
-    LightParams      beforeLight{}, afterLight{};
+    std::string        beforeStr, afterStr;
+    bool               beforeBool = false, afterBool = false;
+    u32                beforeU32  = kInvalidU32, afterU32 = kInvalidU32;
+    BoundingSphere4f   beforeSphere{}, afterSphere{};
+    InstanceParams     beforeInst{}, afterInst{};
+    SymmetryParams     beforeSym{}, afterSym{};
+    ClonerParams       beforeCloner{}, afterCloner{};
+    LightParams        beforeLight{}, afterLight{};
+    SplineNodeData     beforeSpline{}, afterSpline{};
+    cad::ExtrudeParams beforeExtrude{}, afterExtrude{};
+    cad::LatheParams   beforeLathe{}, afterLathe{};
+    cad::SweepParams   beforeSweep{}, afterSweep{};
+    BooleanParams      beforeBoolean{}, afterBoolean{};
 };
 
 struct HistoryMaterialOp {
@@ -314,16 +364,40 @@ public:
     bool setEnabledWithUndo(EntityId id, bool enabled);
     bool setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId);
 
-    // Generator & Light parameter accessors/mutators
-    const InstanceParams* instanceParams(EntityId id) const;
-    const SymmetryParams* symmetryParams(EntityId id) const;
-    const ClonerParams*   clonerParams(EntityId id) const;
-    const LightParams*    lightParams(EntityId id) const;
+    // Generator, Spline, CAD & Light parameter accessors/mutators
+    const InstanceParams*     instanceParams(EntityId id) const;
+    const SymmetryParams*     symmetryParams(EntityId id) const;
+    const ClonerParams*       clonerParams(EntityId id) const;
+    const LightParams*        lightParams(EntityId id) const;
+    const SplineNodeData*     splineData(EntityId id) const;
+    SplineNodeData*           splineDataMut(EntityId id);
+    const cad::ExtrudeParams* extrudeParams(EntityId id) const;
+    const cad::LatheParams*   latheParams(EntityId id) const;
+    const cad::SweepParams*   sweepParams(EntityId id) const;
+    const BooleanParams*      booleanParams(EntityId id) const;
 
     void setInstanceParams(EntityId id, const InstanceParams& p, bool recordUndo = false);
     void setSymmetryParams(EntityId id, const SymmetryParams& p, bool recordUndo = false);
     void setClonerParams(EntityId id, const ClonerParams& p, bool recordUndo = false);
     void setLightParams(EntityId id, const LightParams& p, bool recordUndo = false);
+    void setSplineData(EntityId id, const SplineNodeData& d, bool recordUndo = false);
+    void setExtrudeParams(EntityId id, const cad::ExtrudeParams& p, bool recordUndo = false);
+    void setLatheParams(EntityId id, const cad::LatheParams& p, bool recordUndo = false);
+    void setSweepParams(EntityId id, const cad::SweepParams& p, bool recordUndo = false);
+    void setBooleanParams(EntityId id, const BooleanParams& p, bool recordUndo = false);
+
+    // Keyframed Timeline & Animation System
+    AnimationSystem&       animation() { return animation_; }
+    const AnimationSystem& animation() const { return animation_; }
+
+    // Procedural CAD Generator evaluation (SplinePatch, Extrude, Lathe, Sweep, Boolean) -> zero cost when absent!
+    bool hasCadGenerators() const {
+        return !splineData_.empty() || !extrudeParams_.empty() || !latheParams_.empty() ||
+               !sweepParams_.empty() || !booleanParams_.empty();
+    }
+    void markCadDirty() { ++cadGeneratorRevision_; }
+    u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
+    bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices);
 
     // Hierarchy & Scene Graph Core Operations (all Undo-integrated & cycle-safe!)
     EntityId              parentOf(EntityId id) const;
@@ -399,9 +473,10 @@ public:
     // Returns number of updated instances.
     u32 evaluateHierarchy(JobSystem& jobs);
 
-    // Evaluates all visible meshes including Instance / Symmetry / Cloner occurrences (for GPU rendering & export).
+    // Evaluates all visible meshes including Instance / Symmetry / Cloner / Boolean occurrences.
     bool hasActiveGenerators() const {
-        return !instanceParams_.empty() || !symmetryParams_.empty() || !clonerParams_.empty();
+        return !instanceParams_.empty() || !symmetryParams_.empty() || !clonerParams_.empty() ||
+               !booleanParams_.empty() || !extrudeParams_.empty() || !latheParams_.empty() || !sweepParams_.empty();
     }
     void collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
                                      bool includeSuppressedSelectedSources = true) const;
@@ -465,11 +540,22 @@ private:
     std::vector<u8>               dirtyGpu_;
     std::vector<std::string>      names_;
 
-    // Sparse generator & light parameter tables (zero memory overhead for plain 500k meshes!)
-    std::unordered_map<u32, InstanceParams> instanceParams_;
-    std::unordered_map<u32, SymmetryParams> symmetryParams_;
-    std::unordered_map<u32, ClonerParams>   clonerParams_;
-    std::unordered_map<u32, LightParams>    lightParams_;
+    // Sparse generator, spline, CAD & light parameter tables (zero memory overhead for plain 500k meshes!)
+    std::unordered_map<u32, InstanceParams>     instanceParams_;
+    std::unordered_map<u32, SymmetryParams>     symmetryParams_;
+    std::unordered_map<u32, ClonerParams>       clonerParams_;
+    std::unordered_map<u32, LightParams>        lightParams_;
+    std::unordered_map<u32, SplineNodeData>     splineData_;
+    std::unordered_map<u32, cad::ExtrudeParams> extrudeParams_;
+    std::unordered_map<u32, cad::LatheParams>   latheParams_;
+    std::unordered_map<u32, cad::SweepParams>   sweepParams_;
+    std::unordered_map<u32, BooleanParams>      booleanParams_;
+
+    AnimationSystem animation_;
+    u64             cadGeneratorRevision_   = 1;
+    u64             lastCadEvalGenRev_      = 0;
+    u64             lastCadEvalStructRev_   = 0;
+    u64             lastCadEvalTransformRev_= 0;
 
     // Scene material & texture asset library
     std::vector<MaterialRecord>                   materials_;

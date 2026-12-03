@@ -85,22 +85,28 @@ add_library(frame_core STATIC
 target_include_directories(frame_core PUBLIC src)
 target_link_libraries(frame_core PUBLIC frame_compile_opts)
 
+add_library(frame_geometry STATIC
+    src/geometry/cad_generators.cpp
+    src/geometry/canonical_mesh.cpp
+    src/geometry/mesh_boolean.cpp
+    src/geometry/mesh_edit.cpp
+    src/geometry/primitives.cpp
+    src/geometry/retopology.cpp
+    src/geometry/rmf_ribbon_plan.cpp
+    src/geometry/spline_edit.cpp
+    src/geometry/spline_patch.cpp
+    src/geometry/uv_tools.cpp
+)
+target_include_directories(frame_geometry PUBLIC src)
+target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
+
 add_library(frame_scene STATIC
+    src/scene/animation.cpp
     src/scene/scene_store.cpp
     src/scene/viewport_camera.cpp
 )
 target_include_directories(frame_scene PUBLIC src)
-target_link_libraries(frame_scene PUBLIC frame_core)
-
-add_library(frame_geometry STATIC
-    src/geometry/canonical_mesh.cpp
-    src/geometry/mesh_edit.cpp
-    src/geometry/primitives.cpp
-    src/geometry/rmf_ribbon_plan.cpp
-    src/geometry/spline_patch.cpp
-)
-target_include_directories(frame_geometry PUBLIC src)
-target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
+target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
 
 add_library(frame_io STATIC
     src/io/gltf_io.cpp

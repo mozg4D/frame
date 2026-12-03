@@ -1,0 +1,173 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/spline_patch.hpp"
+
+#include <functional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace frame::spline_edit {
+
+struct SampledPolyline {
+    std::vector<Vec3d> points;
+    bool               closed = false;
+};
+
+struct SplineHandleRef {
+    u32  segIdx  = kInvalidU32;
+    bool isStart = true; // true = ha at seg.a, false = hb at seg.b
+
+    bool isValid() const { return segIdx != kInvalidU32; }
+    void clear() { segIdx = kInvalidU32; isStart = true; }
+    bool operator==(const SplineHandleRef&) const = default;
+};
+
+struct SplineSelection {
+    std::vector<u32> vertices; // Sorted unique indices into SplineCageData::vertices
+    std::vector<u32> segments; // Sorted unique indices into SplineCageData::segments
+    SplineHandleRef  activeHandle{};
+
+    void clear() {
+        vertices.clear();
+        segments.clear();
+        activeHandle.clear();
+    }
+
+    bool empty() const {
+        return vertices.empty() && segments.empty() && !activeHandle.isValid();
+    }
+
+    void selectVertex(u32 vIdx, bool add, bool toggle);
+    void selectSegment(u32 sIdx, bool add, bool toggle);
+    void selectHandle(SplineHandleRef h);
+
+    // Returns sorted unique vertex indices affected by current vertex/segment selection
+    std::vector<u32> affectedVertices(const SplineCageData& cage) const;
+};
+
+enum class SplinePickKind : u8 {
+    None = 0,
+    Vertex,
+    Handle,
+    Segment,
+};
+
+struct SplinePickHit {
+    SplinePickKind kind          = SplinePickKind::None;
+    u32            index         = kInvalidU32; // vertex idx or segment idx
+    bool           handleIsStart = true;
+    f64            segmentT      = 0.5;
+    f32            distPx        = 1e9f;
+    Vec3d          localPos{};
+};
+
+// =============================================================================
+// Procedural CAD Spline Primitives (exact cubic Bezier SplineCageData v4)
+// planeAxis: 0 = YZ (normal +X), 1 = XZ (normal +Y), 2 = XY (normal +Z)
+// =============================================================================
+
+SplineCageData makeCircleSpline(f64 radius = 1.0, u8 planeAxis = 2);
+SplineCageData makeSquareSpline(f64 width = 2.0, f64 height = 2.0, f64 cornerRadius = 0.0, u8 planeAxis = 2);
+SplineCageData makeNGonSpline(f64 radius = 1.0, u32 sides = 6, u8 planeAxis = 2);
+SplineCageData makeHelixSpline(f64 radius = 0.8, f64 height = 2.4, f64 turns = 2.5, u32 ptsPerTurn = 8);
+SplineCageData makeLatheProfileSpline(f64 radius = 0.75, f64 height = 2.0);
+SplineCageData makeArcSpline(f64 radius = 1.0, f64 startAngleDeg = 0.0, f64 endAngleDeg = 180.0, u8 planeAxis = 2);
+SplineCageData makeSplineWithHole(f64 outerRadius = 1.2, f64 innerRadius = 0.55, u8 planeAxis = 2);
+
+// =============================================================================
+// Cubic Bezier Evaluation, Sampling & Bounds
+// =============================================================================
+
+Vec3d evalCubic(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t);
+Vec3d evalCubicDeriv(Vec3d p0, Vec3d h0Rel, Vec3d h1Rel, Vec3d p1, f64 t);
+
+void sampleSegment(const SplineCageData& cage, u32 segIdx, u32 subdiv, std::vector<Vec3d>& outPts);
+
+// Extracts ordered 3D polylines (closed loops & open chains) from a SplineCageData
+void extractOrderedPolylines(const SplineCageData& cage, u32 subdivPerCurve, std::vector<SampledPolyline>& outPolylines);
+
+Aabb3f           computeCageAabb(const SplineCageData& cage);
+BoundingSphere4f computeCageSphere(const SplineCageData& cage);
+
+// =============================================================================
+// Screen-Space Picking & Frame Computation (ViewportCamera-agnostic via callback)
+// =============================================================================
+
+using ProjectWorldFn = std::function<bool(Vec3d worldPos, Vec2f& outScreenPx)>;
+
+// Priority matches Frame contract: explicit Bezier handles of selected vertices > vertices > cubic curve segments.
+SplinePickHit pickSplineControl(const SplineCageData& cage,
+                                const SplineSelection& currentSel,
+                                const Mat4d& ownerWorld,
+                                const ProjectWorldFn& projectWorld,
+                                f32 mouseX,
+                                f32 mouseY,
+                                f32 hitRadiusPx = 10.0f);
+
+// Returns true if vertex has at least one non-zero incident Bezier handle
+bool vertexHasTangents(const SplineCageData& cage, u32 vertIdx);
+
+// Computes Gizmo pivot & eligibility for active spline selection
+bool computeSplineSelectionFrame(const SplineCageData& cage,
+                                 const SplineSelection& sel,
+                                 const Mat4d& ownerWorld,
+                                 Vec3d& outPivotWorld,
+                                 bool& outAllowRotateScale);
+
+// =============================================================================
+// Interactive Cage Editing Operations (Exact Float64, preserves sequences & sourceCells)
+// =============================================================================
+
+struct HandlePair {
+    Vec3d ha{};
+    Vec3d hb{};
+};
+
+// Transforms selected vertices (or active handle / tangent-bearing lone vertex) by `localDelta`
+void applySplineTransformDelta(SplineCageData& cage,
+                               const SplineSelection& sel,
+                               std::span<const Vec3d> beforeVertPositions,
+                               std::span<const HandlePair> beforeSegHandles,
+                               const Mat4d& localDelta);
+
+// Moves a single relative handle (ha or hb); if `mirrorOpposite` is true, keeps C1/G1 collinearity across the shared vertex!
+bool moveSplineHandle(SplineCageData& cage,
+                      u32 segIdx,
+                      bool isStart,
+                      Vec3d newRelHandle,
+                      bool mirrorOpposite = true);
+
+// Toggles vertex between smooth Bezier (auto Catmull-Rom chord handles) and hard corner (zero handles)
+bool toggleVertexSmooth(SplineCageData& cage, u32 vertIdx);
+
+// Exact de Casteljau subdivision of `segIdx` at parameter `t` in (0, 1); preserves curve shape, sequences & sourceCells.
+// Returns index of newly inserted vertex (or kInvalidU32 on failure).
+u32 subdivideSegmentAt(SplineCageData& cage, u32 segIdx, f64 t);
+
+// Appends a new vertex connected from `connectFromVert` (or starts a new chain if kInvalidU32).
+// If `closeLoop` is true, connects back to the chain's start vertex instead of creating a new point when >= 2 vertices exist.
+u32 appendSplinePoint(SplineCageData& cage,
+                      Vec3d localPos,
+                      u32 connectFromVert,
+                      bool closeLoop = false,
+                      bool autoSmooth = false);
+
+// Extrudes selected segments by `offsetLocal`, creating new quad `sourceCells` for live SplinePatch surfaces!
+// Returns indices of the newly created frontier segments.
+std::vector<u32> extrudeSplineSegments(SplineCageData& cage,
+                                       std::span<const u32> segIndices,
+                                       Vec3d offsetLocal);
+
+// Single-vertex Move Auto-Weld onto closest stationary vertex within tolerance (uses stationary position!).
+// Returns destination vertex index after compaction, or kInvalidU32 if no weld occurred.
+u32 autoWeldSplineVertex(SplineCageData& cage,
+                         u32 movedVert,
+                         f64 tolerance = -1.0);
+
+// Deletes selected vertices/segments and cleans sequences & sourceCells. Returns number of removed elements.
+u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel);
+
+} // namespace frame::spline_edit

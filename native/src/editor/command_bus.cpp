@@ -1,5 +1,7 @@
 #include "editor/command_bus.hpp"
 
+#include "geometry/spline_edit.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -520,10 +522,299 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
         });
 
     // -------------------------------------------------------------------------
+    // Interactive Splines, Parametric CAD Generators (Extrude/Lathe/Sweep/Boolean) & Timeline Animation
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"spline.create", "Create an editable cubic Bezier spline (circle/square/ngon/helix/latheProfile/arc/hole/patch)",
+         {{"kind", ArgType::String, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const std::string kind = CommandBus::getArg<std::string>(args, "kind") ? *CommandBus::getArg<std::string>(args, "kind") : "circle";
+            EntityCreateDesc d{};
+            d.kind = EntityKind::Spline;
+            if (kind == "square") {
+                d.name = "SquareSpline";
+                d.splineData.cage = spline_edit::makeSquareSpline(1.6, 1.6, 0.18, 2);
+            } else if (kind == "ngon") {
+                d.name = "NGonSpline";
+                d.splineData.cage = spline_edit::makeNGonSpline(1.0, 6, 2);
+            } else if (kind == "helix") {
+                d.name = "HelixSpline";
+                d.splineData.cage = spline_edit::makeHelixSpline(0.75, 2.2, 2.5, 8);
+            } else if (kind == "latheProfile") {
+                d.name = "LatheProfile";
+                d.splineData.cage = spline_edit::makeLatheProfileSpline(0.75, 2.0);
+            } else if (kind == "arc") {
+                d.name = "ArcSpline";
+                d.splineData.cage = spline_edit::makeArcSpline(1.0, 0.0, 180.0, 2);
+            } else if (kind == "hole") {
+                d.name = "HollowProfile";
+                d.splineData.cage = spline_edit::makeSplineWithHole(1.1, 0.45, 2);
+            } else if (kind == "patch") {
+                d.name = "SplinePatch";
+                d.splineData.cage = makeTestCurvedCubeCage(0.8f, 0.35f);
+                d.splineData.isSurfacePatch = true;
+                d.splineData.subdiv = 6;
+            } else {
+                d.name = "CircleSpline";
+                d.splineData.cage = spline_edit::makeCircleSpline(0.9, 2);
+            }
+            d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
+            d.colorRgba8  = packRgba8(102, 208, 248, 255);
+            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
+            scene.selectSingle(id);
+            return {true, "Created " + d.name, id};
+        });
+
+    bus.registerCommand(
+        {"cad.createExtrude", "Create a live parametric Extrude generator over selected spline(s) (or a default hollow profile)",
+         {{"depth", ArgType::Double, false}, {"bevelSize", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            const auto roots = scene.selectedRoots();
+            std::vector<EntityId> splineKids;
+            for (EntityId r : roots) {
+                if (scene.isAlive(r) && scene.kinds()[scene.toDense(r)] == EntityKind::Spline) splineKids.push_back(r);
+            }
+
+            EntityCreateDesc d{};
+            d.name = "Extrude";
+            d.kind = EntityKind::Extrude;
+            d.extrudeParams.depth     = readDouble(args, "depth", 0.85);
+            d.extrudeParams.bevelSize = readDouble(args, "bevelSize", 0.06);
+            d.colorRgba8 = packRgba8(118, 198, 246, 255);
+            const EntityId exId = scene.createEntity(d);
+
+            HistoryEntry hist{};
+            hist.label = "Create Extrude";
+            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(exId)});
+
+            if (splineKids.empty()) {
+                EntityCreateDesc sp{};
+                sp.name = "Profile_Hollow";
+                sp.kind = EntityKind::Spline;
+                sp.parent = exId;
+                sp.splineData.cage = spline_edit::makeSplineWithHole(1.0, 0.42, 2);
+                sp.localSphere = spline_edit::computeCageSphere(sp.splineData.cage);
+                const EntityId spId = scene.createEntity(sp);
+                hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(spId)});
+            } else {
+                for (EntityId r : splineKids) {
+                    const u32 rs = scene.toDense(r);
+                    const Guid128 rGuid = scene.guids()[rs];
+                    const Guid128 oldP  = (scene.parentSlots()[rs] != kInvalidU32) ? scene.guids()[scene.parentSlots()[rs]] : Guid128{};
+                    const Mat4d bLoc = scene.localTransforms()[rs];
+                    if (scene.reparentEntity(r, exId, true, false)) {
+                        hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(exId)], bLoc, scene.localTransforms()[scene.toDense(r)]});
+                    }
+                }
+            }
+            scene.markCadDirty();
+            scene.commitHistory(std::move(hist));
+            scene.selectSingle(exId);
+            return {true, "Created Extrude", exId};
+        });
+
+    bus.registerCommand(
+        {"cad.createLathe", "Create a live parametric Lathe revolution generator over selected spline (or default vase profile)",
+         {{"segments", ArgType::UInt32, false}, {"angleDeg", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            const auto roots = scene.selectedRoots();
+            EntityId prof = EntityId::invalid();
+            for (EntityId r : roots) {
+                if (scene.isAlive(r) && scene.kinds()[scene.toDense(r)] == EntityKind::Spline) { prof = r; break; }
+            }
+
+            EntityCreateDesc d{};
+            d.name = "Lathe";
+            d.kind = EntityKind::Lathe;
+            if (const auto* s = CommandBus::getArg<u32>(args, "segments")) d.latheParams.segments = std::clamp(*s, 3u, 128u);
+            d.latheParams.angleDeg = std::clamp(readDouble(args, "angleDeg", 360.0), 1.0, 360.0);
+            d.colorRgba8 = packRgba8(140, 212, 198, 255);
+            const EntityId latId = scene.createEntity(d);
+
+            HistoryEntry hist{};
+            hist.label = "Create Lathe";
+            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(latId)});
+
+            if (!prof.isValid()) {
+                EntityCreateDesc sp{};
+                sp.name = "Lathe_Profile";
+                sp.kind = EntityKind::Spline;
+                sp.parent = latId;
+                sp.splineData.cage = spline_edit::makeLatheProfileSpline(0.75, 2.0);
+                sp.localSphere = spline_edit::computeCageSphere(sp.splineData.cage);
+                const EntityId spId = scene.createEntity(sp);
+                hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(spId)});
+            } else {
+                const u32 rs = scene.toDense(prof);
+                const Guid128 rGuid = scene.guids()[rs];
+                const Guid128 oldP  = (scene.parentSlots()[rs] != kInvalidU32) ? scene.guids()[scene.parentSlots()[rs]] : Guid128{};
+                const Mat4d bLoc = scene.localTransforms()[rs];
+                if (scene.reparentEntity(prof, latId, true, false)) {
+                    hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(latId)], bLoc, scene.localTransforms()[scene.toDense(prof)]});
+                }
+            }
+            scene.markCadDirty();
+            scene.commitHistory(std::move(hist));
+            scene.selectSingle(latId);
+            return {true, "Created Lathe", latId};
+        });
+
+    bus.registerCommand(
+        {"cad.createSweep", "Create a live RMF Sweep generator over 2 selected splines (or circle + helix)",
+         {{"twistDeg", ArgType::Double, false}, {"scaleEnd", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            const auto roots = scene.selectedRoots();
+            std::vector<EntityId> splineKids;
+            for (EntityId r : roots) {
+                if (scene.isAlive(r) && scene.kinds()[scene.toDense(r)] == EntityKind::Spline) splineKids.push_back(r);
+            }
+
+            EntityCreateDesc d{};
+            d.name = "Sweep";
+            d.kind = EntityKind::Sweep;
+            d.sweepParams.twistDeg = readDouble(args, "twistDeg", 0.0);
+            d.sweepParams.scaleEnd = std::clamp(readDouble(args, "scaleEnd", 1.0), 0.05, 10.0);
+            d.colorRgba8 = packRgba8(122, 186, 246, 255);
+            const EntityId swId = scene.createEntity(d);
+
+            HistoryEntry hist{};
+            hist.label = "Create Sweep";
+            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(swId)});
+
+            if (splineKids.size() < 2) {
+                EntityCreateDesc p1{};
+                p1.name = "Sweep_Profile";
+                p1.kind = EntityKind::Spline;
+                p1.parent = swId;
+                p1.splineData.cage = spline_edit::makeCircleSpline(0.18, 2);
+                p1.localSphere = spline_edit::computeCageSphere(p1.splineData.cage);
+                const EntityId id1 = scene.createEntity(p1);
+                hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id1)});
+
+                EntityCreateDesc p2{};
+                p2.name = "Sweep_Path";
+                p2.kind = EntityKind::Spline;
+                p2.parent = swId;
+                p2.splineData.cage = spline_edit::makeHelixSpline(0.75, 2.4, 2.0, 8);
+                p2.localSphere = spline_edit::computeCageSphere(p2.splineData.cage);
+                const EntityId id2 = scene.createEntity(p2);
+                hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id2)});
+            } else {
+                for (size_t i = 0; i < 2; ++i) {
+                    const EntityId r = splineKids[i];
+                    const u32 rs = scene.toDense(r);
+                    const Guid128 rGuid = scene.guids()[rs];
+                    const Guid128 oldP  = (scene.parentSlots()[rs] != kInvalidU32) ? scene.guids()[scene.parentSlots()[rs]] : Guid128{};
+                    const Mat4d bLoc = scene.localTransforms()[rs];
+                    if (scene.reparentEntity(r, swId, true, false)) {
+                        hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(swId)], bLoc, scene.localTransforms()[scene.toDense(r)]});
+                    }
+                }
+            }
+            scene.markCadDirty();
+            scene.commitHistory(std::move(hist));
+            scene.selectSingle(swId);
+            return {true, "Created Sweep", swId};
+        });
+
+    bus.registerCommand(
+        {"cad.createBoolean", "Wrap selected 2 solid meshes under a live CSG Boolean generator (0=Union, 1=Subtract, 2=Intersect)",
+         {{"op", ArgType::UInt32, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto roots = scene.selectedRoots();
+            std::vector<EntityId> solids;
+            for (EntityId r : roots) {
+                if (!scene.isAlive(r)) continue;
+                const u32 s = scene.toDense(r);
+                if (scene.meshIndices()[s] != kInvalidU32) solids.push_back(r);
+            }
+            if (solids.size() < 2) return {false, "Select 2 solid meshes for Boolean"};
+
+            const u32 opVal = CommandBus::getArg<u32>(args, "op") ? std::min(*CommandBus::getArg<u32>(args, "op"), 2u) : 1u;
+            EntityCreateDesc d{};
+            d.name = std::string("Boolean_") + cad::booleanOpLabel(static_cast<cad::BooleanOp>(opVal));
+            d.kind = EntityKind::Boolean;
+            d.booleanParams.op = static_cast<cad::BooleanOp>(opVal);
+            d.local = scene.worldTransforms()[scene.toDense(solids[0])];
+            d.colorRgba8 = scene.colors()[scene.toDense(solids[0])];
+            const EntityId boolId = scene.createEntity(d);
+
+            HistoryEntry hist{};
+            hist.label = "Create Boolean";
+            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(boolId)});
+
+            for (size_t i = 0; i < 2; ++i) {
+                const EntityId r = solids[i];
+                const u32 rs = scene.toDense(r);
+                const Guid128 rGuid = scene.guids()[rs];
+                const Guid128 oldP  = (scene.parentSlots()[rs] != kInvalidU32) ? scene.guids()[scene.parentSlots()[rs]] : Guid128{};
+                const Mat4d bLoc = scene.localTransforms()[rs];
+                if (scene.reparentEntity(r, boolId, true, false)) {
+                    hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(boolId)], bLoc, scene.localTransforms()[scene.toDense(r)]});
+                }
+            }
+            scene.markCadDirty();
+            scene.commitHistory(std::move(hist));
+            scene.selectSingle(boolId);
+            return {true, "Created " + d.name, boolId};
+        });
+
+    bus.registerCommand(
+        {"anim.setKey", "Set PSR (+ Light/Extrude) keyframes for selected entity at current or specified frame (1 Undo)",
+         {{"frame", ArgType::Double, false}, {"entity", ArgType::EntityId, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Select an entity to keyframe"};
+            const f64 frame = readDouble(args, "frame", scene.animation().timeline().currentFrame);
+            if (!scene.animation().setEntityPsrKeysWithUndo(scene, target, frame)) return {false, "Failed to set keyframe"};
+            return {true, "Keyframed @" + std::to_string(static_cast<int>(std::lround(frame))), target};
+        });
+
+    bus.registerCommand(
+        {"anim.deleteKey", "Delete keyframes of selected entity at current or specified frame (1 Undo)",
+         {{"frame", ArgType::Double, false}, {"entity", ArgType::EntityId, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "No entity selected"};
+            const f64 frame = readDouble(args, "frame", scene.animation().timeline().currentFrame);
+            if (!scene.animation().deleteEntityKeysAtFrameWithUndo(scene, target, frame)) return {false, "No keyframe at frame"};
+            return {true, "Deleted keyframe", target};
+        });
+
+    bus.registerCommand(
+        {"anim.setFrame", "Seek timeline playhead and evaluate all animated channels into scene",
+         {{"frame", ArgType::Double, true}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            auto& tl = scene.animation().timeline();
+            const f64 f = std::clamp(readDouble(args, "frame", tl.currentFrame), tl.startFrame, tl.endFrame);
+            tl.currentFrame = f;
+            scene.animation().evaluateIntoScene(scene, f);
+            return {true, "Frame " + std::to_string(static_cast<int>(std::lround(f)))};
+        });
+
+    bus.registerCommand(
+        {"anim.togglePlay", "Toggle 60fps timeline playback", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            auto& tl = scene.animation().timeline();
+            tl.playing = !tl.playing;
+            return {true, tl.playing ? "Playing" : "Paused"};
+        });
+
+    bus.registerCommand(
+        {"anim.toggleLoop", "Toggle timeline loop playback", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            auto& tl = scene.animation().timeline();
+            tl.loop = !tl.loop;
+            return {true, tl.loop ? "Loop ON" : "Loop OFF"};
+        });
+
+    // -------------------------------------------------------------------------
     // Native Diagnostics (frameAI-style introspection)
     // -------------------------------------------------------------------------
     bus.registerCommand(
-        {"diagnostics.scene", "Report scene counts, selection, history depth, lights, generators, and Floating Origin", {}},
+        {"diagnostics.scene", "Report scene counts, selection, history depth, lights, generators, animation, and Floating Origin", {}},
         [&scene](const CommandArgs&) -> CommandResult {
             std::vector<GpuSceneLight> lights;
             scene.collectGpuLights(lights);
@@ -534,6 +825,9 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
                 << ",\"assets\":" << scene.textureAssets().size()
                 << ",\"lights\":" << lights.size()
                 << ",\"hasGenerators\":" << (scene.hasActiveGenerators() ? "true" : "false")
+                << ",\"hasCadGenerators\":" << (scene.hasCadGenerators() ? "true" : "false")
+                << ",\"animTracks\":" << scene.animation().tracks().size()
+                << ",\"currentFrame\":" << scene.animation().timeline().currentFrame
                 << ",\"undoDepth\":" << scene.undoDepth()
                 << ",\"redoDepth\":" << scene.redoDepth()
                 << ",\"historyBytes\":" << scene.historyBytes()

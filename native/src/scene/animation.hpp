@@ -1,0 +1,138 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/slot_map.hpp"
+#include "core/types.hpp"
+
+#include <string>
+#include <vector>
+
+namespace frame {
+
+class SceneStore;
+
+enum class AnimChannelKind : u8 {
+    PosX = 0,
+    PosY = 1,
+    PosZ = 2,
+    RotX = 3, // Degrees
+    RotY = 4,
+    RotZ = 5,
+    SclX = 6,
+    SclY = 7,
+    SclZ = 8,
+    LightIntensity = 9,
+    ExtrudeDepth   = 10,
+    MatHue         = 11,
+    MatRough       = 12,
+    MatMetal       = 13,
+    MatOpac        = 14,
+};
+
+inline const char* animChannelName(AnimChannelKind ch) {
+    switch (ch) {
+    case AnimChannelKind::PosX:           return "Pos.X";
+    case AnimChannelKind::PosY:           return "Pos.Y";
+    case AnimChannelKind::PosZ:           return "Pos.Z";
+    case AnimChannelKind::RotX:           return "Rot.X";
+    case AnimChannelKind::RotY:           return "Rot.Y";
+    case AnimChannelKind::RotZ:           return "Rot.Z";
+    case AnimChannelKind::SclX:           return "Scl.X";
+    case AnimChannelKind::SclY:           return "Scl.Y";
+    case AnimChannelKind::SclZ:           return "Scl.Z";
+    case AnimChannelKind::LightIntensity: return "Light.Int";
+    case AnimChannelKind::ExtrudeDepth:   return "Extrude.Depth";
+    case AnimChannelKind::MatHue:         return "Mat.Hue";
+    case AnimChannelKind::MatRough:       return "Mat.Rough";
+    case AnimChannelKind::MatMetal:       return "Mat.Metal";
+    case AnimChannelKind::MatOpac:        return "Mat.Opac";
+    }
+    return "Ch";
+}
+
+enum class InterpMode : u8 {
+    CubicBezier = 0,
+    Linear      = 1,
+    Step        = 2,
+};
+
+struct Keyframe {
+    f64        frame       = 0.0;
+    f64        value       = 0.0;
+    InterpMode interp      = InterpMode::CubicBezier;
+    Vec2d      inTangent{-5.0, 0.0};  // Relative (dt, dv) in frame/value space
+    Vec2d      outTangent{+5.0, 0.0}; // Relative (dt, dv) in frame/value space
+    bool       autoTangent = true;
+};
+
+struct AnimationTrack {
+    Guid128               targetGuid{};
+    AnimChannelKind       channel = AnimChannelKind::PosX;
+    std::vector<Keyframe> keys;
+
+    void recomputeAutoTangents();
+    f64  evaluate(f64 frame) const;
+    bool hasKeyNear(f64 frame, f64 tol = 0.25) const;
+};
+
+struct TimelineState {
+    f64  fps          = 60.0;
+    f64  startFrame   = 0.0;
+    f64  endFrame     = 240.0;
+    f64  currentFrame = 0.0;
+    bool playing      = false;
+    bool loop         = true;
+    bool autoKey      = false;
+};
+
+// Keyframed channel evaluator & 60 fps CAD Timeline (100% WASM-clean, zero overhead when empty!).
+class AnimationSystem {
+public:
+    void clear();
+
+    TimelineState&       timeline() { return timeline_; }
+    const TimelineState& timeline() const { return timeline_; }
+
+    bool hasTracks() const { return !tracks_.empty(); }
+    const std::vector<AnimationTrack>& tracks() const { return tracks_; }
+    std::vector<AnimationTrack>&       tracksMut() { ++revision_; return tracks_; }
+    u64                                revision() const { return revision_; }
+
+    AnimationTrack*       findTrack(Guid128 target, AnimChannelKind ch);
+    const AnimationTrack* findTrack(Guid128 target, AnimChannelKind ch) const;
+
+    // Keyframe mutators (low-level, no Undo)
+    void setKey(Guid128 target, AnimChannelKind ch, f64 frame, f64 value, InterpMode interp = InterpMode::CubicBezier);
+    bool removeKey(Guid128 target, AnimChannelKind ch, f64 frame, f64 tol = 0.25);
+    bool setKeyInterpolation(Guid128 target, AnimChannelKind ch, f64 frame, InterpMode interp, f64 tol = 0.25);
+    void removeAllTracksFor(Guid128 target);
+
+    // High-level SceneStore Undo-aware authoring (preserves current playhead on Undo/Redo per Frame contract!)
+    bool setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f64 frame, InterpMode interp = InterpMode::CubicBezier);
+    bool deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityId id, f64 frame);
+
+    // Evaluates all animated channels into SceneStore at `frame` (returns true if any entity/generator/material changed)
+    bool evaluateIntoScene(SceneStore& scene, f64 frame);
+
+    // Advances fixed-60fps playback by `dtSec` and evaluates active tracks into SceneStore
+    bool advancePlayback(SceneStore& scene, f64 dtSec);
+
+    // Samples 3D world motion path + keyframe marker world positions for viewport Motion Path helper
+    bool sampleEntityMotionPath(const SceneStore& scene,
+                                EntityId id,
+                                u32 samples,
+                                std::vector<Vec3d>& outWorldPts,
+                                std::vector<Vec3d>& outKeyWorldPts) const;
+
+    // Navigation helpers for Timeline UI
+    std::vector<f64> collectKeyFrames(Guid128 filterTarget = {}) const;
+    f64              findNextKeyFrame(f64 fromFrame, Guid128 filterTarget = {}) const;
+    f64              findPrevKeyFrame(f64 fromFrame, Guid128 filterTarget = {}) const;
+
+private:
+    TimelineState               timeline_{};
+    std::vector<AnimationTrack> tracks_;
+    u64                         revision_ = 1;
+};
+
+} // namespace frame

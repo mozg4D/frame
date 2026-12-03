@@ -1,0 +1,840 @@
+#include "geometry/cad_generators.hpp"
+
+#include "geometry/spline_edit.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+
+namespace frame::cad {
+
+namespace {
+
+f64 signedArea2D(const std::vector<Vec2d>& poly) {
+    if (poly.size() < 3) return 0.0;
+    f64 a = 0.0;
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const Vec2d& p = poly[i];
+        const Vec2d& q = poly[(i + 1) % poly.size()];
+        a += p.x * q.y - q.x * p.y;
+    }
+    return 0.5 * a;
+}
+
+bool pointInPoly2D(Vec2d p, const std::vector<Vec2d>& poly) {
+    bool inside = false;
+    const size_t n = poly.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        const Vec2d& a = poly[i];
+        const Vec2d& b = poly[j];
+        const bool intersect = ((a.y > p.y) != (b.y > p.y)) &&
+                               (p.x < (b.x - a.x) * (p.y - a.y) / ((b.y - a.y) + 1e-30) + a.x);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
+bool pointInTri2D(Vec2d p, Vec2d a, Vec2d b, Vec2d c) {
+    const f64 c1 = cross2(b - a, p - a);
+    const f64 c2 = cross2(c - b, p - b);
+    const f64 c3 = cross2(a - c, p - c);
+    return (c1 >= -1e-10 && c2 >= -1e-10 && c3 >= -1e-10);
+}
+
+bool segsIntersectProper2D(Vec2d a, Vec2d b, Vec2d c, Vec2d d) {
+    const f64 d1 = cross2(b - a, c - a);
+    const f64 d2 = cross2(b - a, d - a);
+    const f64 d3 = cross2(d - c, a - c);
+    const f64 d4 = cross2(d - c, b - c);
+    return ((d1 > 1e-10 && d2 < -1e-10) || (d1 < -1e-10 && d2 > 1e-10)) &&
+           ((d3 > 1e-10 && d4 < -1e-10) || (d3 < -1e-10 && d4 > 1e-10));
+}
+
+// Ear-clipping triangulation of a single simple CCW polygon (indices into `verts`)
+void earClipSimpleCCW(const std::vector<Vec2d>& verts,
+                      std::vector<u32> ring,
+                      std::vector<u32>& outTris) {
+    if (ring.size() < 3) return;
+    u32 guard = static_cast<u32>(ring.size() * ring.size()) + 16u;
+    while (ring.size() > 3 && guard-- > 0) {
+        bool earFound = false;
+        const size_t n = ring.size();
+        for (size_t i = 0; i < n; ++i) {
+            const u32 ia = ring[(i + n - 1) % n];
+            const u32 ib = ring[i];
+            const u32 ic = ring[(i + 1) % n];
+            const Vec2d& a = verts[ia];
+            const Vec2d& b = verts[ib];
+            const Vec2d& c = verts[ic];
+            if (cross2(b - a, c - a) <= 1e-12) continue;
+
+            bool containsOther = false;
+            for (size_t k = 0; k < n; ++k) {
+                const u32 ik = ring[k];
+                if (ik == ia || ik == ib || ik == ic) continue;
+                const Vec2d& p = verts[ik];
+                // Skip coincident bridge vertices
+                if (length(p - a) < 1e-10 || length(p - b) < 1e-10 || length(p - c) < 1e-10) continue;
+                if (pointInTri2D(p, a, b, c)) {
+                    containsOther = true;
+                    break;
+                }
+            }
+            if (containsOther) continue;
+
+            outTris.push_back(ia);
+            outTris.push_back(ib);
+            outTris.push_back(ic);
+            ring.erase(ring.begin() + static_cast<ptrdiff_t>(i));
+            earFound = true;
+            break;
+        }
+        if (!earFound) {
+            // Degenerate/collinear fallback: clip best positive-area corner
+            size_t bestI = 0;
+            f64 bestArea = -1e30;
+            const size_t n2 = ring.size();
+            for (size_t i = 0; i < n2; ++i) {
+                const f64 a2 = cross2(verts[ring[i]] - verts[ring[(i + n2 - 1) % n2]],
+                                      verts[ring[(i + 1) % n2]] - verts[ring[(i + n2 - 1) % n2]]);
+                if (a2 > bestArea) { bestArea = a2; bestI = i; }
+            }
+            outTris.push_back(ring[(bestI + n2 - 1) % n2]);
+            outTris.push_back(ring[bestI]);
+            outTris.push_back(ring[(bestI + 1) % n2]);
+            ring.erase(ring.begin() + static_cast<ptrdiff_t>(bestI));
+        }
+    }
+    if (ring.size() == 3) {
+        outTris.push_back(ring[0]);
+        outTris.push_back(ring[1]);
+        outTris.push_back(ring[2]);
+    }
+}
+
+// Compute robust best-fit orthonormal plane basis (origin, uAxis, vAxis, normal) for 3D polylines
+void computeBestFitPlane(const std::vector<spline_edit::SampledPolyline>& polylines,
+                         Vec3d& outOrigin,
+                         Vec3d& outU,
+                         Vec3d& outV,
+                         Vec3d& outNormal) {
+    Vec3d sum{0.0, 0.0, 0.0};
+    size_t totalPts = 0;
+    for (const auto& pl : polylines) {
+        for (const auto& p : pl.points) { sum = sum + p; ++totalPts; }
+    }
+    outOrigin = totalPts > 0 ? (sum * (1.0 / static_cast<f64>(totalPts))) : Vec3d{0.0, 0.0, 0.0};
+
+    // Newell's method across all loops for robust normal even on non-convex shapes
+    Vec3d n{0.0, 0.0, 0.0};
+    for (const auto& pl : polylines) {
+        if (pl.points.size() < 3) continue;
+        Vec3d loopN{0.0, 0.0, 0.0};
+        for (size_t i = 0; i < pl.points.size(); ++i) {
+            const Vec3d& a = pl.points[i];
+            const Vec3d& b = pl.points[(i + 1) % pl.points.size()];
+            loopN.x += (a.y - b.y) * (a.z + b.z);
+            loopN.y += (a.z - b.z) * (a.x + b.x);
+            loopN.z += (a.x - b.x) * (a.y + b.y);
+        }
+        if (dot(loopN, loopN) > dot(n, n)) n = loopN;
+    }
+
+    if (length(n) < 1e-8) {
+        outNormal = {0.0, 0.0, 1.0};
+    } else {
+        outNormal = normalize(n);
+    }
+
+    // Choose clean canonical U/V axes matching XY/XZ/YZ when axis-aligned
+    if (std::abs(outNormal.z) > 0.999) {
+        const f64 s = outNormal.z >= 0.0 ? 1.0 : -1.0;
+        outNormal = {0.0, 0.0, s};
+        outU = {1.0, 0.0, 0.0};
+        outV = {0.0, s, 0.0};
+    } else if (std::abs(outNormal.y) > 0.999) {
+        const f64 s = outNormal.y >= 0.0 ? 1.0 : -1.0;
+        outNormal = {0.0, s, 0.0};
+        outU = {1.0, 0.0, 0.0};
+        outV = {0.0, 0.0, -s};
+    } else {
+        const Vec3d ref = (std::abs(outNormal.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{1.0, 0.0, 0.0};
+        outU = normalize(cross(ref, outNormal));
+        outV = normalize(cross(outNormal, outU));
+    }
+}
+
+// Computes mitered 2D inward offset loop (inset > 0 shrinks CCW outer loops, expands CW hole loops!)
+std::vector<Vec2d> offsetLoop2D(const std::vector<Vec2d>& loop, f64 inset) {
+    const size_t n = loop.size();
+    std::vector<Vec2d> out(n);
+    if (n < 3 || std::abs(inset) < 1e-9) return loop;
+
+    for (size_t i = 0; i < n; ++i) {
+        const Vec2d& pPrev = loop[(i + n - 1) % n];
+        const Vec2d& pCur  = loop[i];
+        const Vec2d& pNext = loop[(i + 1) % n];
+
+        Vec2d e0 = pCur - pPrev;
+        Vec2d e1 = pNext - pCur;
+        const f64 l0 = length(e0);
+        const f64 l1 = length(e1);
+        if (l0 < 1e-10 || l1 < 1e-10) {
+            out[i] = pCur;
+            continue;
+        }
+        e0 = e0 * (1.0 / l0);
+        e1 = e1 * (1.0 / l1);
+
+        // Left-hand inward normal for CCW outer (and outward-into-material for CW hole!)
+        const Vec2d n0{-e0.y, e0.x};
+        const Vec2d n1{-e1.y, e1.x};
+        Vec2d bis = n0 + n1;
+        const f64 bLen = length(bis);
+        if (bLen < 1e-8) {
+            out[i] = pCur + n0 * inset;
+        } else {
+            bis = bis * (1.0 / bLen);
+            const f64 cosHalf = std::max(dot(bis, n0), 0.35); // Clamp miter spike at sharp corners
+            out[i] = pCur + bis * (inset / cosHalf);
+        }
+    }
+    return out;
+}
+
+Vec2d cleanAndNormalizePoly(std::vector<Vec2d>& pts) {
+    std::vector<Vec2d> dedup;
+    dedup.reserve(pts.size());
+    for (const auto& p : pts) {
+        if (dedup.empty() || length(p - dedup.back()) > 1e-7) dedup.push_back(p);
+    }
+    if (dedup.size() >= 2 && length(dedup.front() - dedup.back()) < 1e-7) dedup.pop_back();
+    pts = std::move(dedup);
+    return pts.empty() ? Vec2d{} : pts[0];
+}
+
+} // namespace
+
+bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
+                           std::vector<Vec2d>& outVerts,
+                           std::vector<u32>& outTriIndices) {
+    outVerts.clear();
+    outTriIndices.clear();
+
+    struct LoopInfo {
+        std::vector<Vec2d> pts;
+        f64                absArea = 0.0;
+        u32                depth   = 0;
+        i32                parent  = -1;
+        u32                baseIdx = 0;
+    };
+
+    std::vector<LoopInfo> loops;
+    for (auto lp : rawLoops) {
+        cleanAndNormalizePoly(lp);
+        if (lp.size() < 3) continue;
+        const f64 area = signedArea2D(lp);
+        if (std::abs(area) < 1e-10) continue;
+        LoopInfo info{};
+        info.pts     = std::move(lp);
+        info.absArea = std::abs(area);
+        loops.push_back(std::move(info));
+    }
+    if (loops.empty()) return false;
+
+    // Sort descending by area so outer loops come before inner holes
+    std::sort(loops.begin(), loops.end(), [](const LoopInfo& a, const LoopInfo& b) {
+        return a.absArea > b.absArea;
+    });
+
+    // Determine containment hierarchy (even depth = solid outer CCW, odd depth = hole CW)
+    for (size_t i = 0; i < loops.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (pointInPoly2D(loops[i].pts[0], loops[j].pts)) {
+                loops[i].depth++;
+                loops[i].parent = static_cast<i32>(j); // Smallest enclosing loop because sorted descending!
+            }
+        }
+        const f64 area = signedArea2D(loops[i].pts);
+        const bool wantCCW = ((loops[i].depth & 1u) == 0u);
+        if ((wantCCW && area < 0.0) || (!wantCCW && area > 0.0)) {
+            std::reverse(loops[i].pts.begin(), loops[i].pts.end());
+        }
+        loops[i].baseIdx = static_cast<u32>(outVerts.size());
+        for (const auto& p : loops[i].pts) outVerts.push_back(p);
+    }
+
+    // For each outer loop (even depth), bridge its direct odd-depth holes into one simple CCW ring
+    for (size_t oi = 0; oi < loops.size(); ++oi) {
+        if ((loops[oi].depth & 1u) != 0u) continue;
+
+        std::vector<u32> ring;
+        ring.reserve(loops[oi].pts.size());
+        for (u32 k = 0; k < loops[oi].pts.size(); ++k) ring.push_back(loops[oi].baseIdx + k);
+
+        // Collect direct child holes & sort them by rightmost vertex X descending (guarantees clean visibility bridge!)
+        struct HoleEntry {
+            size_t loopIdx;
+            u32    rightmostLocal;
+            f64    maxX;
+        };
+        std::vector<HoleEntry> holes;
+        for (size_t hi = 0; hi < loops.size(); ++hi) {
+            if (loops[hi].parent != static_cast<i32>(oi)) continue;
+            u32 bestK = 0;
+            f64 maxX = -std::numeric_limits<f64>::max();
+            for (u32 k = 0; k < loops[hi].pts.size(); ++k) {
+                if (loops[hi].pts[k].x > maxX) { maxX = loops[hi].pts[k].x; bestK = k; }
+            }
+            holes.push_back({hi, bestK, maxX});
+        }
+        std::sort(holes.begin(), holes.end(), [](const HoleEntry& a, const HoleEntry& b) {
+            return a.maxX > b.maxX;
+        });
+
+        for (const auto& h : holes) {
+            const auto& hl = loops[h.loopIdx];
+            const u32 holeStartV = hl.baseIdx + h.rightmostLocal;
+            const Vec2d hm = outVerts[holeStartV];
+
+            // Find closest visible vertex on current outer ring with x >= hm.x (or nearest overall visible vertex)
+            size_t bestRingPos = 0;
+            f64 bestDist = std::numeric_limits<f64>::max();
+            bool foundVisible = false;
+
+            for (size_t ri = 0; ri < ring.size(); ++ri) {
+                const Vec2d rv = outVerts[ring[ri]];
+                const f64 dist = length(rv - hm);
+                bool blocked = false;
+                for (size_t ei = 0; ei < ring.size(); ++ei) {
+                    const u32 ea = ring[ei];
+                    const u32 eb = ring[(ei + 1) % ring.size()];
+                    if (ea == ring[ri] || eb == ring[ri]) continue;
+                    if (segsIntersectProper2D(hm, rv, outVerts[ea], outVerts[eb])) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked && (!foundVisible || dist < bestDist)) {
+                    foundVisible = true;
+                    bestDist     = dist;
+                    bestRingPos  = ri;
+                }
+            }
+            if (!foundVisible) {
+                for (size_t ri = 0; ri < ring.size(); ++ri) {
+                    const f64 dist = length(outVerts[ring[ri]] - hm);
+                    if (dist < bestDist) { bestDist = dist; bestRingPos = ri; }
+                }
+            }
+
+            // Splice hole ring into outer ring at bestRingPos via zero-area bridge
+            const u32 bridgeOuterV = ring[bestRingPos];
+            std::vector<u32> splice;
+            splice.reserve(hl.pts.size() + 2);
+            for (u32 k = 0; k < hl.pts.size(); ++k) {
+                splice.push_back(hl.baseIdx + ((h.rightmostLocal + k) % static_cast<u32>(hl.pts.size())));
+            }
+            splice.push_back(holeStartV);
+            splice.push_back(bridgeOuterV);
+            ring.insert(ring.begin() + static_cast<ptrdiff_t>(bestRingPos + 1), splice.begin(), splice.end());
+        }
+
+        earClipSimpleCCW(outVerts, std::move(ring), outTriIndices);
+    }
+
+    return !outTriIndices.empty();
+}
+
+// =============================================================================
+// 1. Parametric Extrude (with holes & rounded/chamfered bevels)
+// =============================================================================
+
+bool generateExtrude(const SplineCageData& profileCage,
+                     const ExtrudeParams& params,
+                     CanonicalMesh& outMesh) {
+    outMesh = CanonicalMesh{};
+    outMesh.name = "Extrude";
+
+    std::vector<spline_edit::SampledPolyline> polylines;
+    spline_edit::extractOrderedPolylines(profileCage, std::clamp(params.subdivPerCurve, 2u, 48u), polylines);
+    if (polylines.empty()) return false;
+
+    Vec3d origin{}, uAxis{}, vAxis{}, normal{};
+    computeBestFitPlane(polylines, origin, uAxis, vAxis, normal);
+
+    std::vector<std::vector<Vec2d>> loops2D;
+    for (const auto& pl : polylines) {
+        if (pl.points.size() < 3) continue;
+        std::vector<Vec2d> lp;
+        lp.reserve(pl.points.size());
+        for (const auto& p : pl.points) {
+            const Vec3d rel = p - origin;
+            lp.push_back({dot(rel, uAxis), dot(rel, vAxis)});
+        }
+        cleanAndNormalizePoly(lp);
+        if (lp.size() >= 3 && std::abs(signedArea2D(lp)) > 1e-10) {
+            loops2D.push_back(std::move(lp));
+        }
+    }
+    if (loops2D.empty()) return false;
+
+    // Orient outer loops CCW and hole loops CW so bevel inset works uniformly
+    struct OrientedLoop { std::vector<Vec2d> pts; f64 absArea; u32 depth; };
+    std::vector<OrientedLoop> oriented;
+    for (auto& lp : loops2D) oriented.push_back({std::move(lp), std::abs(signedArea2D(lp)), 0});
+    std::sort(oriented.begin(), oriented.end(), [](const OrientedLoop& a, const OrientedLoop& b) {
+        return a.absArea > b.absArea;
+    });
+    for (size_t i = 0; i < oriented.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (pointInPoly2D(oriented[i].pts[0], oriented[j].pts)) oriented[i].depth++;
+        }
+        const f64 a = signedArea2D(oriented[i].pts);
+        const bool wantCCW = ((oriented[i].depth & 1u) == 0u);
+        if ((wantCCW && a < 0.0) || (!wantCCW && a > 0.0)) {
+            std::reverse(oriented[i].pts.begin(), oriented[i].pts.end());
+        }
+    }
+
+    // Build cross-section Z/inset rings along extrusion depth
+    const f64 depthAbs = std::max(std::abs(params.depth), 1e-4);
+    const f64 depthSign = params.depth >= 0.0 ? 1.0 : -1.0;
+    const f64 maxBevel = std::min(depthAbs * 0.45, std::sqrt(oriented[0].absArea) * 0.25);
+    const f64 bev = std::clamp(params.bevelSize, 0.0, maxBevel);
+    const u32 bevSegs = (bev > 1e-5) ? std::clamp(params.bevelSegments, 1u, 8u) : 0u;
+
+    struct RingSpec { f64 z; f64 inset; };
+    std::vector<RingSpec> rings;
+    if (bevSegs == 0) {
+        rings.push_back({0.0, 0.0});
+        rings.push_back({depthAbs, 0.0});
+    } else {
+        // Start bevel: z from 0 to bev, inset from bev down to 0 (quarter circle!)
+        for (u32 k = 0; k <= bevSegs; ++k) {
+            const f64 ang = (0.5 * kPiD) * (static_cast<f64>(k) / static_cast<f64>(bevSegs));
+            const f64 z   = bev * (1.0 - std::cos(ang));
+            const f64 ins = bev * (1.0 - std::sin(ang));
+            rings.push_back({z, ins});
+        }
+        // End bevel: z from depthAbs - bev to depthAbs, inset from 0 up to bev
+        for (u32 k = 0; k <= bevSegs; ++k) {
+            const f64 ang = (0.5 * kPiD) * (static_cast<f64>(k) / static_cast<f64>(bevSegs));
+            const f64 z   = (depthAbs - bev) + bev * std::sin(ang);
+            const f64 ins = bev * (1.0 - std::cos(ang));
+            rings.push_back({z, ins});
+        }
+    }
+
+    auto toWorld3D = [&](Vec2d p2, f64 z) -> Vec3f {
+        const Vec3d p = origin + uAxis * p2.x + vAxis * p2.y + normal * (z * depthSign);
+        return p.toFloat();
+    };
+
+    std::vector<Vec2f> cornerUvs;
+    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
+        if (depthSign < 0.0) {
+            std::swap(b, c);
+            std::swap(uvb, uvc);
+        }
+        const u32 base = static_cast<u32>(outMesh.positions.size());
+        outMesh.positions.push_back(a);
+        outMesh.positions.push_back(b);
+        outMesh.positions.push_back(c);
+        outMesh.indices.push_back(base + 0);
+        outMesh.indices.push_back(base + 1);
+        outMesh.indices.push_back(base + 2);
+        cornerUvs.push_back(uva);
+        cornerUvs.push_back(uvb);
+        cornerUvs.push_back(uvc);
+    };
+
+    // 1. Side & bevel walls for every loop
+    for (const auto& ol : oriented) {
+        const size_t n = ol.pts.size();
+        // Arc-length parameterization for clean wall UVs
+        std::vector<f64> arcU(n + 1, 0.0);
+        for (size_t i = 0; i < n; ++i) {
+            arcU[i + 1] = arcU[i] + length(ol.pts[(i + 1) % n] - ol.pts[i]);
+        }
+
+        std::vector<std::vector<Vec2d>> ringLoops(rings.size());
+        for (size_t r = 0; r < rings.size(); ++r) {
+            ringLoops[r] = offsetLoop2D(ol.pts, rings[r].inset);
+        }
+
+        for (size_t r = 0; r + 1 < rings.size(); ++r) {
+            const f32 v0 = static_cast<f32>(rings[r].z);
+            const f32 v1 = static_cast<f32>(rings[r + 1].z);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t j = (i + 1) % n;
+                const Vec3f p00 = toWorld3D(ringLoops[r][i],     rings[r].z);
+                const Vec3f p10 = toWorld3D(ringLoops[r][j],     rings[r].z);
+                const Vec3f p11 = toWorld3D(ringLoops[r + 1][j], rings[r + 1].z);
+                const Vec3f p01 = toWorld3D(ringLoops[r + 1][i], rings[r + 1].z);
+
+                const f32 u0 = static_cast<f32>(arcU[i]);
+                const f32 u1 = static_cast<f32>(arcU[i + 1]);
+                pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1});
+                pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1});
+            }
+        }
+    }
+
+    // 2. Start & End caps (using innermost bevel inset loops!)
+    auto emitCap = [&](f64 z, f64 inset, bool flipWinding) {
+        std::vector<std::vector<Vec2d>> capLoops;
+        capLoops.reserve(oriented.size());
+        for (const auto& ol : oriented) capLoops.push_back(offsetLoop2D(ol.pts, inset));
+
+        std::vector<Vec2d> capVerts;
+        std::vector<u32>   capTris;
+        if (!triangulatePolygons2D(capLoops, capVerts, capTris)) return;
+
+        for (size_t t = 0; t + 2 < capTris.size(); t += 3) {
+            const Vec2d& a2 = capVerts[capTris[t + 0]];
+            const Vec2d& b2 = capVerts[capTris[t + (flipWinding ? 2 : 1)]];
+            const Vec2d& c2 = capVerts[capTris[t + (flipWinding ? 1 : 2)]];
+            pushTri(toWorld3D(a2, z), toWorld3D(b2, z), toWorld3D(c2, z),
+                    a2.toFloat(), b2.toFloat(), c2.toFloat());
+        }
+    };
+
+    if (params.capStart) emitCap(rings.front().z, rings.front().inset, true);
+    if (params.capEnd)   emitCap(rings.back().z,  rings.back().inset,  false);
+
+    if (outMesh.indices.empty()) return false;
+    outMesh.hasAuthoredUv  = true;
+    outMesh.creaseAngleDeg = 44.0f;
+    outMesh.computeCreaseNormals(cornerUvs);
+    outMesh.recomputeBounds();
+    return true;
+}
+
+// =============================================================================
+// 2. Parametric Lathe / Revolution
+// =============================================================================
+
+bool generateLathe(const SplineCageData& profileCage,
+                   const LatheParams& params,
+                   CanonicalMesh& outMesh) {
+    outMesh = CanonicalMesh{};
+    outMesh.name = "Lathe";
+
+    std::vector<spline_edit::SampledPolyline> polylines;
+    spline_edit::extractOrderedPolylines(profileCage, std::clamp(params.subdivPerCurve, 2u, 48u), polylines);
+    if (polylines.empty()) return false;
+
+    const u32 segs      = std::clamp(params.segments, 3u, 128u);
+    const f64 angleDeg  = std::clamp(params.angleDeg, 1.0, 360.0);
+    const bool full360  = (angleDeg >= 359.999);
+    const f64 totalRad  = angleDeg * (kPiD / 180.0);
+
+    auto revolvePt = [&](Vec3d p, f64 ang) -> Vec3f {
+        const f64 c = std::cos(ang);
+        const f64 s = std::sin(ang);
+        switch (params.axis) {
+        case 0: // Revolve around X (profile in XY)
+            return {static_cast<f32>(p.x),
+                    static_cast<f32>(p.y * c - p.z * s),
+                    static_cast<f32>(p.y * s + p.z * c)};
+        case 2: // Revolve around Z (profile in XZ)
+            return {static_cast<f32>(p.x * c - p.y * s),
+                    static_cast<f32>(p.x * s + p.y * c),
+                    static_cast<f32>(p.z)};
+        case 1:
+        default: // Revolve around Y (profile in XY)
+            return {static_cast<f32>(p.x * c + p.z * s),
+                    static_cast<f32>(p.y),
+                    static_cast<f32>(-p.x * s + p.z * c)};
+        }
+    };
+
+    auto radiusFromAxis = [&](Vec3d p) -> f64 {
+        switch (params.axis) {
+        case 0:  return std::hypot(p.y, p.z);
+        case 2:  return std::hypot(p.x, p.y);
+        case 1:
+        default: return std::hypot(p.x, p.z);
+        }
+    };
+
+    std::vector<Vec2f> cornerUvs;
+    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
+        const Vec3f n = cross(b - a, c - a);
+        if (dot(n, n) < 1e-14f) return;
+        const u32 base = static_cast<u32>(outMesh.positions.size());
+        outMesh.positions.push_back(a);
+        outMesh.positions.push_back(b);
+        outMesh.positions.push_back(c);
+        outMesh.indices.push_back(base + 0);
+        outMesh.indices.push_back(base + 1);
+        outMesh.indices.push_back(base + 2);
+        cornerUvs.push_back(uva);
+        cornerUvs.push_back(uvb);
+        cornerUvs.push_back(uvc);
+    };
+
+    for (const auto& pl : polylines) {
+        const size_t np = pl.points.size();
+        if (np < 2) continue;
+
+        // Compute normalized V arc length along profile
+        std::vector<f64> arcV(np, 0.0);
+        for (size_t i = 1; i < np; ++i) arcV[i] = arcV[i - 1] + length(pl.points[i] - pl.points[i - 1]);
+        const f64 invArc = arcV.back() > 1e-9 ? (1.0 / arcV.back()) : 1.0;
+
+        const size_t segLimit = pl.closed ? np : (np - 1);
+        for (u32 s = 0; s < segs; ++s) {
+            const f64 u0   = static_cast<f64>(s) / static_cast<f64>(segs);
+            const f64 u1   = static_cast<f64>(s + 1u) / static_cast<f64>(segs);
+            const f64 ang0 = totalRad * u0;
+            const f64 ang1 = full360 && (s + 1u == segs) ? 0.0 : (totalRad * u1);
+
+            for (size_t i = 0; i < segLimit; ++i) {
+                const size_t j = (i + 1) % np;
+                const Vec3d& pa = pl.points[i];
+                const Vec3d& pb = pl.points[j];
+                const f32 v0 = static_cast<f32>(arcV[i] * invArc);
+                const f32 v1 = static_cast<f32>((j == 0 ? arcV.back() : arcV[j]) * invArc);
+
+                const bool poleA = (radiusFromAxis(pa) < 1e-5);
+                const bool poleB = (radiusFromAxis(pb) < 1e-5);
+                if (poleA && poleB) continue;
+
+                const Vec3f p00 = revolvePt(pa, ang0);
+                const Vec3f p10 = revolvePt(pa, ang1);
+                const Vec3f p11 = revolvePt(pb, ang1);
+                const Vec3f p01 = revolvePt(pb, ang0);
+
+                if (poleA) {
+                    pushTri(p00, p11, p01, {static_cast<f32>(0.5 * (u0 + u1)), v0}, {static_cast<f32>(u1), v1}, {static_cast<f32>(u0), v1});
+                } else if (poleB) {
+                    pushTri(p00, p10, p01, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v0}, {static_cast<f32>(0.5 * (u0 + u1)), v1});
+                } else {
+                    pushTri(p00, p10, p11, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v0}, {static_cast<f32>(u1), v1});
+                    pushTri(p00, p11, p01, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v1}, {static_cast<f32>(u0), v1});
+                }
+            }
+        }
+
+        // End caps for partial lathe revolutions when profile is closed
+        if (!full360 && params.capEnds && pl.closed && np >= 3) {
+            std::vector<Vec2d> cap2D;
+            cap2D.reserve(np);
+            for (const auto& p : pl.points) {
+                if (params.axis == 0)      cap2D.push_back({p.x, p.y});
+                else if (params.axis == 2) cap2D.push_back({p.x, p.z});
+                else                       cap2D.push_back({p.x, p.y});
+            }
+            std::vector<Vec2d> cVerts;
+            std::vector<u32>   cTris;
+            if (triangulatePolygons2D({cap2D}, cVerts, cTris)) {
+                auto unproj = [&](Vec2d q) -> Vec3d {
+                    if (params.axis == 2) return {q.x, 0.0, q.y};
+                    return {q.x, q.y, 0.0};
+                };
+                for (size_t t = 0; t + 2 < cTris.size(); t += 3) {
+                    const Vec2d a = cVerts[cTris[t + 0]];
+                    const Vec2d b = cVerts[cTris[t + 1]];
+                    const Vec2d c = cVerts[cTris[t + 2]];
+                    pushTri(revolvePt(unproj(a), 0.0), revolvePt(unproj(c), 0.0), revolvePt(unproj(b), 0.0),
+                            a.toFloat(), c.toFloat(), b.toFloat());
+                    pushTri(revolvePt(unproj(a), totalRad), revolvePt(unproj(b), totalRad), revolvePt(unproj(c), totalRad),
+                            a.toFloat(), b.toFloat(), c.toFloat());
+                }
+            }
+        }
+    }
+
+    if (outMesh.indices.empty()) return false;
+    outMesh.hasAuthoredUv  = true;
+    outMesh.creaseAngleDeg = 44.0f;
+    outMesh.computeCreaseNormals(cornerUvs);
+    outMesh.recomputeBounds();
+    return true;
+}
+
+// =============================================================================
+// 3. Parametric RMF (Double-Reflection Bishop Frame) Sweep
+// =============================================================================
+
+bool generateSweep(const SplineCageData& profileCage,
+                   const SplineCageData& pathCage,
+                   const SweepParams& params,
+                   CanonicalMesh& outMesh) {
+    outMesh = CanonicalMesh{};
+    outMesh.name = "Sweep";
+
+    std::vector<spline_edit::SampledPolyline> profLines;
+    std::vector<spline_edit::SampledPolyline> pathLines;
+    spline_edit::extractOrderedPolylines(profileCage, std::clamp(params.profileSubdiv, 2u, 48u), profLines);
+    spline_edit::extractOrderedPolylines(pathCage,    std::clamp(params.pathSubdiv,    2u, 64u), pathLines);
+    if (profLines.empty() || pathLines.empty()) return false;
+
+    const auto& path = pathLines[0];
+    if (path.points.size() < 2) return false;
+
+    // Project profile(s) into local 2D cross-section coordinates
+    Vec3d profOrig{}, profU{}, profV{}, profN{};
+    computeBestFitPlane(profLines, profOrig, profU, profV, profN);
+
+    std::vector<std::vector<Vec2d>> profiles2D;
+    std::vector<bool> profileClosed;
+    for (const auto& pl : profLines) {
+        if (pl.points.size() < 2) continue;
+        std::vector<Vec2d> p2;
+        p2.reserve(pl.points.size());
+        for (const auto& pt : pl.points) {
+            const Vec3d rel = pt - profOrig;
+            p2.push_back({dot(rel, profU), dot(rel, profV)});
+        }
+        if (pl.closed && p2.size() >= 3 && signedArea2D(p2) < 0.0) {
+            std::reverse(p2.begin(), p2.end());
+        }
+        profiles2D.push_back(std::move(p2));
+        profileClosed.push_back(pl.closed);
+    }
+    if (profiles2D.empty()) return false;
+
+    // Build Double-Reflection Rotation-Minimizing Frames along path (Wang et al., TOG 2008)
+    const size_t m = path.points.size();
+    struct RmfFrame {
+        Vec3d pos;
+        Vec3d t;
+        Vec3d r;
+        Vec3d s;
+        f64   arc;
+    };
+    std::vector<RmfFrame> frames(m);
+
+    auto calcTangent = [&](size_t i) -> Vec3d {
+        if (path.closed) {
+            const Vec3d prev = path.points[(i + m - 1) % m];
+            const Vec3d next = path.points[(i + 1) % m];
+            return normalize(next - prev);
+        }
+        if (i == 0)     return normalize(path.points[1] - path.points[0]);
+        if (i + 1 == m) return normalize(path.points[m - 1] - path.points[m - 2]);
+        return normalize(path.points[i + 1] - path.points[i - 1]);
+    };
+
+    frames[0].pos = path.points[0];
+    frames[0].t   = calcTangent(0);
+    const Vec3d refUp = (std::abs(frames[0].t.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{1.0, 0.0, 0.0};
+    frames[0].r   = normalize(cross(refUp, frames[0].t));
+    frames[0].s   = normalize(cross(frames[0].t, frames[0].r));
+    frames[0].arc = 0.0;
+
+    for (size_t i = 0; i + 1 < m; ++i) {
+        frames[i + 1].pos = path.points[i + 1];
+        frames[i + 1].t   = calcTangent(i + 1);
+        frames[i + 1].arc = frames[i].arc + length(frames[i + 1].pos - frames[i].pos);
+
+        const Vec3d v1 = frames[i + 1].pos - frames[i].pos;
+        const f64 c1 = dot(v1, v1);
+        if (c1 < 1e-14) {
+            frames[i + 1].r = frames[i].r;
+            frames[i + 1].s = frames[i].s;
+            continue;
+        }
+        const Vec3d rL = frames[i].r - v1 * (2.0 * dot(v1, frames[i].r) / c1);
+        const Vec3d tL = frames[i].t - v1 * (2.0 * dot(v1, frames[i].t) / c1);
+        const Vec3d v2 = frames[i + 1].t - tL;
+        const f64 c2 = dot(v2, v2);
+        Vec3d rNext = (c2 > 1e-14) ? (rL - v2 * (2.0 * dot(v2, rL) / c2)) : rL;
+        rNext = normalize(rNext - frames[i + 1].t * dot(rNext, frames[i + 1].t));
+        frames[i + 1].r = rNext;
+        frames[i + 1].s = normalize(cross(frames[i + 1].t, rNext));
+    }
+
+    const f64 totalArc = std::max(frames.back().arc, 1e-6);
+    const f64 twistRad = params.twistDeg * (kPiD / 180.0);
+
+    auto evalRingPt = [&](size_t fi, Vec2d p2) -> Vec3f {
+        const auto& fr = frames[fi];
+        const f64 frac = fr.arc / totalArc;
+        const f64 sc   = params.scaleStart + (params.scaleEnd - params.scaleStart) * frac;
+        const f64 tw   = twistRad * frac;
+        const f64 ct   = std::cos(tw);
+        const f64 st   = std::sin(tw);
+        const f64 rx   = (p2.x * ct - p2.y * st) * sc;
+        const f64 ry   = (p2.x * st + p2.y * ct) * sc;
+        return (fr.pos + fr.r * rx + fr.s * ry).toFloat();
+    };
+
+    std::vector<Vec2f> cornerUvs;
+    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
+        const Vec3f n = cross(b - a, c - a);
+        if (dot(n, n) < 1e-14f) return;
+        const u32 base = static_cast<u32>(outMesh.positions.size());
+        outMesh.positions.push_back(a);
+        outMesh.positions.push_back(b);
+        outMesh.positions.push_back(c);
+        outMesh.indices.push_back(base + 0);
+        outMesh.indices.push_back(base + 1);
+        outMesh.indices.push_back(base + 2);
+        cornerUvs.push_back(uva);
+        cornerUvs.push_back(uvb);
+        cornerUvs.push_back(uvc);
+    };
+
+    const size_t pathSegs = path.closed ? m : (m - 1);
+    for (size_t pi = 0; pi < profiles2D.size(); ++pi) {
+        const auto& prof = profiles2D[pi];
+        const size_t np  = prof.size();
+        const size_t profSegs = profileClosed[pi] ? np : (np - 1);
+
+        std::vector<f64> profArc(np + 1, 0.0);
+        for (size_t i = 0; i < profSegs; ++i) {
+            profArc[i + 1] = profArc[i] + length(prof[(i + 1) % np] - prof[i]);
+        }
+
+        for (size_t fi = 0; fi < pathSegs; ++fi) {
+            const size_t fj = (fi + 1) % m;
+            const f32 v0 = static_cast<f32>(frames[fi].arc);
+            const f32 v1 = static_cast<f32>(fj == 0 ? (frames.back().arc + length(frames[0].pos - frames.back().pos)) : frames[fj].arc);
+
+            for (size_t i = 0; i < profSegs; ++i) {
+                const size_t j = (i + 1) % np;
+                const Vec3f p00 = evalRingPt(fi, prof[i]);
+                const Vec3f p10 = evalRingPt(fi, prof[j]);
+                const Vec3f p11 = evalRingPt(fj, prof[j]);
+                const Vec3f p01 = evalRingPt(fj, prof[i]);
+                const f32 u0 = static_cast<f32>(profArc[i]);
+                const f32 u1 = static_cast<f32>(profArc[i + 1]);
+                pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1});
+                pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1});
+            }
+        }
+    }
+
+    // Optional start/end caps for open paths with closed profiles
+    if (params.capEnds && !path.closed) {
+        std::vector<std::vector<Vec2d>> closedLoops;
+        for (size_t pi = 0; pi < profiles2D.size(); ++pi) {
+            if (profileClosed[pi] && profiles2D[pi].size() >= 3) closedLoops.push_back(profiles2D[pi]);
+        }
+        std::vector<Vec2d> cVerts;
+        std::vector<u32>   cTris;
+        if (!closedLoops.empty() && triangulatePolygons2D(closedLoops, cVerts, cTris)) {
+            for (size_t t = 0; t + 2 < cTris.size(); t += 3) {
+                const Vec2d a = cVerts[cTris[t + 0]];
+                const Vec2d b = cVerts[cTris[t + 1]];
+                const Vec2d c = cVerts[cTris[t + 2]];
+                pushTri(evalRingPt(0, a), evalRingPt(0, c), evalRingPt(0, b), a.toFloat(), c.toFloat(), b.toFloat());
+                pushTri(evalRingPt(m - 1, a), evalRingPt(m - 1, b), evalRingPt(m - 1, c), a.toFloat(), b.toFloat(), c.toFloat());
+            }
+        }
+    }
+
+    if (outMesh.indices.empty()) return false;
+    outMesh.hasAuthoredUv  = true;
+    outMesh.creaseAngleDeg = 44.0f;
+    outMesh.computeCreaseNormals(cornerUvs);
+    outMesh.recomputeBounds();
+    return true;
+}
+
+} // namespace frame::cad
