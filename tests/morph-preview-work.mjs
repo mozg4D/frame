@@ -27,7 +27,7 @@ function splinePreview(html,n,native,selectionKeys){
     const FrameSpline={componentVertices:(...args)=>{state.componentCalls++;return componentVertices(...args);}},
       FrameMorph={previewEdit:(...args)=>state.native.call(...args)},
       FrameMorphMath={points:data=>{state.pointsCalls++;return points(data);}},
-      selection=()=>state.selectionKeys,liveVersions=new WeakMap(),liveChanges=new WeakMap(),states=new Map(),node=()=>null,
+      selection=()=>state.selectionKeys,liveVersions=new WeakMap(),liveChanges=new WeakMap(),states=new Map(),node=()=>null,patchOwner=()=>null,
       window={frameEngine:{previewSplineData:()=>state.fallback++}},previewIncidentCells=()=>false,refresh=()=>state.refresh++,request=()=>state.request++;
     ${section(html,'  function preview(n,segments,vertices=[])','  function tangentBase(')}
     preview(state.n,new Set(['edge']),new Set(['a']));return state;

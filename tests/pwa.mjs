@@ -35,11 +35,13 @@ export async function pwaChecks(browser){
   const update=()=>page.evaluate(async expected=>{
    const registration=await navigator.serviceWorker.getRegistration();
    await new Promise((resolve,reject)=>{
-    const done=error=>{clearTimeout(timer);navigator.serviceWorker.removeEventListener('message',onMessage);if(error)reject(error);else resolve();};
+    const done=error=>{clearTimeout(timer);clearInterval(poll);navigator.serviceWorker.removeEventListener('message',onMessage);if(error)reject(error);else resolve();};
     const onMessage=({data})=>{if(data?.type==='FRAME_UPDATE_READY'&&data.version===expected)done();};
     const timer=setTimeout(()=>done(Error('Worker update timeout for '+expected)),20000);
+    const checkState=()=>{if(!registration.installing&&!registration.waiting)registration.active?.postMessage({type:'FRAME_GET_VERSION'});};
+    const poll=setInterval(()=>{if(!registration.installing&&!registration.waiting)registration.update().then(checkState).catch(()=>{});},1500);
     navigator.serviceWorker.addEventListener('message',onMessage);
-    registration.update().then(()=>registration.active?.postMessage({type:'FRAME_GET_VERSION'})).catch(done);
+    registration.update().then(checkState).catch(done);
    });
   },build());
   let start=performance.now();await update();await page.reload();await ready(page);timings.push({name:'Legacy service worker replacement',ms:performance.now()-start,budget:5000});check('Normal reload replaces legacy cache without a hard refresh',await page.locator('meta[name="frame-version"]').getAttribute('content')===version);check('Legacy shell caches are retired',!(await page.evaluate(()=>caches.keys())).some(k=>k.startsWith('frame-shell-')));const retired=await page.evaluate(async()=>({keys:await caches.keys(),assets:(await(await caches.open('frame-native-'+document.querySelector('meta[name=frame-version]').content)).keys()).map(r=>r.url),user:await(await(await caches.open('user-retained-scene')).match('preserved.hash'))?.text(),stored:localStorage.getItem('pwa-retained-user-data')}));check('Update retires removed WASM caches and preserves user storage',!retired.keys.includes('frame-native-retired-volume')&&!retired.assets.some(url=>url.includes('/kernels/'))&&retired.user==='user scene'&&retired.stored==='preserved',retired);

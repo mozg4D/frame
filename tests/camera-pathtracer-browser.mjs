@@ -238,6 +238,13 @@ export async function cameraPathTracerChecks(page){
     await call('scene.update',{id:cam.hash,params:{samples:16}});
     await page.waitForFunction(()=>frameEngine.renderState().hasImage&&frameEngine.renderState().visible,{},{timeout:15000});
     const beforeDetachBytes=(await call('view.windows')).resources.trackedGPUBytes;
+    const browserCdp=await page.context().browser()?.newBrowserCDPSession?.().catch(()=>null);
+    const pageCdp=await page.context().newCDPSession(page).catch(()=>null);
+    const {targetInfo}=await pageCdp?.send('Target.getTargetInfo').catch(()=>({}))||{};
+    await (browserCdp||pageCdp)?.send('Browser.setPermission',{permission:{name:'window-management'},setting:'denied',origin:new URL(page.url()).origin,...targetInfo?.browserContextId?{browserContextId:targetInfo.browserContextId}:{}}).catch(()=>{});
+    await pageCdp?.detach().catch(()=>{});
+    try{
+    await page.bringToFront();
     const pop1=page.waitForEvent('popup');
     await page.locator('[data-open-view="0"]').click();
     const detachedRenderPage=await pop1;
@@ -263,6 +270,7 @@ export async function cameraPathTracerChecks(page){
     await call('scene.new');
     await call('scene.create',{type:'cube',name:'PlainBox'});
     await call('view.set',{index:0,single:true,mode:'object',shading:'solid-isoparms'});
+    await page.bringToFront();
     const pop2=page.waitForEvent('popup');
     await page.locator('[data-open-view="0"]').click();
     const detachedPlainPage=await pop2;
@@ -292,6 +300,7 @@ export async function cameraPathTracerChecks(page){
       afterExplicitStart.views);
     await detachedPlainPage.close();
     await page.waitForFunction(i=>!FrameViewWindows.detached(i),detachedPlainIdx);
+    }finally{await browserCdp?.detach().catch(()=>{});}
 
     // 8. Render shading mode (#btnSolid: solid -> render -> off) works WITHOUT a Camera, in Perspective & Ortho, with full modeling overlays!
     await call('scene.new');

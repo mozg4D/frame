@@ -103,12 +103,14 @@ try{
   await call('scene.delete',{ids:[poly.hash]});
  }
  const material=await call('material.create',{name:'Wire test',params:{h:20,s:60,l:60}});await call('material.assign',{id:patch.hash,material:material.uid});await call('scene.select',{ids:[]});await call('view.set',{index:2,shading:'solid-isoparms',focus:patch.hash});await call('diagnostics.frame',{frames:3});const materialPixels=await samples(points);check('Material shader uses the same cyan edges',materialPixels.every(row=>row.some(c=>c[2]>c[0]-10&&c[1]>80&&c[2]>80)),{pixels:materialPixels,gpu:await page.evaluate(()=>wireErrors),state:await page.evaluate(h=>{const m=frameEngine.scene.meshes.find(m=>m.hashId===h);return {mask:!!m.splineWireEdges,shade:frameEngine.shadingMode,keys:[...frameEngine.renderer.materialState.pipelines.keys()],pending:[...frameEngine.renderer.materialState.pending.keys()]};},patch.hash)});
+ let orthoPaintedTint=null;
  for(const shading of ['isoparms','wireframe']){
   await call('view.set',{shading});const painted=await samples(points);
+  if(shading==='wireframe')orthoPaintedTint=painted[0].find(isOrthoWirePixel);
   check('Orthographic '+shading+' follows the warm material hue',painted.every(row=>row.some(c=>isOrthoWirePixel(c)&&c[0]>c[1]+15&&c[1]>c[2]+5)),painted);
  }
- await call('view.set',{index:0,shading:'wireframe'});const expectedWire=await page.evaluate(()=>hsl2rgb(20,.6,.6).map(v=>Math.round(v*255)));const perspective=await samples(points);
- check('Perspective Wire retains the full material colour',perspective.every(row=>row.some(c=>sameTint(c,expectedWire))),perspective);
+ await call('view.set',{index:0,shading:'wireframe'});const perspective=await samples(points);
+ check('Perspective Wire shares the unified subdued material part tint',orthoPaintedTint&&perspective.every(row=>row.some(c=>sameTint(c,orthoPaintedTint))),perspective);
  await call('view.set',{index:2,shading:'solid-isoparms'});
  // Independent source display, texture-backed GPU topology, same classifier.
  await call("scene.update",{id:patch.hash,visible:false});

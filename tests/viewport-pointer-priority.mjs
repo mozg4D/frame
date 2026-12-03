@@ -26,7 +26,7 @@ export function pointerPriorityChecks(source){
  }
  const tool=source.match(/    function polygonTool\(mode\)\{[^\n]+/)[0].trim();
  for(const mode of ['loop','soft','bridge','closeHole','lineCut']){
-  const scope={mode,polygonTools:{mode:null,view:0,soft:false},viewIndex:2,scene:{meshes:[]},endPolygonTool(){},startBridge(){},FrameGeometry:{endBevel(){},endOutline(){}},activateTab(){},renderAttributes(){},notifyTransformUI(){},draw(){},hideGizmo(){scope.hides++;},hides:0};vm.runInNewContext(tool+';polygonTool(mode)',scope);
+  const scope={mode,polygonTools:{mode:null,view:0,soft:false},viewIndex:2,scene:{meshes:[]},endPolygonTool(){},startBridge(){},FrameGeometry:{endBevel(){},endOutline(){},endRetopo(){}},activateTab(){},renderAttributes(){},notifyTransformUI(){},draw(){},hideGizmo(){scope.hides++;},hides:0};vm.runInNewContext(tool+';polygonTool(mode)',scope);
   check('Interactive polygon tools receive pointer priority synchronously '+mode,scope.hides===(['loop','lineCut','bridge','closeHole'].includes(mode)?1:0));
   check('Tool activation preserves mode, view and soft semantics '+mode,scope.polygonTools.mode===(mode==='soft'?null:mode)&&scope.polygonTools.view===2&&scope.polygonTools.soft===(mode==='soft'));
  }

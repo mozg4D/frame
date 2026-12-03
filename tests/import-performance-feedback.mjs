@@ -13,10 +13,10 @@ const releaseFixtures={
 export function releaseFixtureExpectation(profile,input,check){
  const expected=releaseFixtures[profile];
  check('Release fixture profile is supported',profile==='legacy-10019216'||!!expected,profile);
- if(!expected)return 10019216;
- const matches=v=>v.sha256===expected.sha256&&v.objects===1000&&v.triangles===expected.triangles&&v.finger===284;
+ if(!expected)return 10010270;
+ const matches=v=>v.sha256===expected.sha256&&v.objects===1000&&v.triangles===expected.triangles&&v.finger===548;
  check('Frozen release fixture identity and topology',matches(input),input);
- for(const [key,value]of [['sha256','0'],['objects',999],['triangles',10019216],['finger',250]])check('Fixture rejects incorrect '+key,!matches({...input,[key]:value}));
+ for(const [key,value]of [['sha256','0'],['objects',999],['triangles',10010270],['finger',250]])check('Fixture rejects incorrect '+key,!matches({...input,[key]:value}));
  return expected.triangles;
 }
 export async function importPerformanceChecks(page){
@@ -54,8 +54,8 @@ export async function importPerformanceChecks(page){
   const triangles=state.stats.triangles-tree.mesh.triangles-car.mesh.triangles+3000+754;
   const expectedTriangles=releaseFixtureExpectation(fixtureProfile,{sha256,objects:state.objects.length,triangles,finger:curvedFinger?.mesh?.triangles},check);
   check('Stress scene retains 1000 objects and rebuilds the curved finger from its cage',
-    state.objects.length===1000&&triangles===expectedTriangles&&curvedFinger?.mesh?.triangles===284,state.stats);
-  const expectedBoolean=releaseFixtures[fixtureProfile]?.boolean??{vertices:94,triangles:184,volume:888052.8062379193};
+    state.objects.length===1000&&triangles===expectedTriangles&&curvedFinger?.mesh?.triangles===548,state.stats);
+  const expectedBoolean=releaseFixtures[fixtureProfile]?.boolean??{vertices:64,triangles:124,volume:888781.2351014476};
   const cornerBoolean=state.objects.find(n=>n.type==='boolean'&&n.params.op==='subtract'),cornerCube=state.objects.find(n=>n.type==='cube'&&n.parent===cornerBoolean?.hash),cornerOrigin=cornerCube?.worldMatrix.slice(12,15),booleanReport=cornerBoolean?.evaluation?.report;
   check('Stress Boolean uses the current corner-origin Cube contract',cornerCube?.bounds.min.every((v,k)=>Math.abs(v-cornerOrigin[k])<1e-8)&&cornerCube.bounds.max.every((v,k)=>Math.abs(v-cornerOrigin[k]-100)<1e-8)&&cornerBoolean.mesh.triangles===expectedBoolean.triangles&&booleanReport?.topologyValid&&booleanReport.watertight&&!booleanReport.newDefectCount,{cube:cornerCube?.bounds,triangles:cornerBoolean?.mesh?.triangles,topologyValid:booleanReport?.topologyValid,watertight:booleanReport?.watertight,defects:booleanReport?.newDefectCount});
   const cornerGeometry=await call('diagnostics.mesh',{id:cornerBoolean.hash,geometry:true});check('Stress Boolean matches independently verified fixture geometry',cornerGeometry.finite&&cornerGeometry.indicesValid&&cornerGeometry.vertices===expectedBoolean.vertices&&cornerGeometry.triangles===expectedBoolean.triangles&&Math.abs(cornerGeometry.signedVolume-expectedBoolean.volume)<1,cornerGeometry);

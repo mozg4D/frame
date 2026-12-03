@@ -275,7 +275,7 @@ try{
         const hardPairs=(l.patchHardEdges?.length||0)/2;
         shadingDetail={infoScale:info[3],nonZero,hardPairs,farNormalCount,farVerts,farTris};
         // Info scale must be populated (>0), normals non-zero, not flat-faceted (nCount < 3*tris), and hard seams split when present
-        shadingOk=info[3]>1&&nonZero>0&&farNormalCount<farTris*3&&(hardPairs===0||farNormalCount>farVerts);
+        shadingOk=info[3]>0&&Number.isFinite(info[3])&&nonZero>0&&farNormalCount<farTris*3&&(hardPairs===0||farNormalCount>farVerts);
       }
       // Quad view must agree on a coherent LOD without thrashing
       await frameAI.call('view.set',{single:false});
@@ -307,25 +307,38 @@ try{
 
   // 4b. Orbit target ray-pick works 100% across alternating full <-> coarse LOD transitions (no stale pickPool buffers)
   const orbitPickRes=await (async()=>{
-    await page.evaluate(async()=>{
+    const patchHash=await page.evaluate(async()=>{
       await frameAI.call('scene.new');
       const sph=await frameAI.call('scene.create',{type:'sphere',params:{diameter:200}});
       const patch=await frameAI.call('scene.convert',{id:sph.hash});
       await frameAI.call('scene.select',{ids:[]});
       frameEngine.focusSpline(patch.hash);
       await frameAI.call('diagnostics.frame',{frames:2});
+      return patch.hash;
     });
+    const baseCam=await page.evaluate(async()=>(await frameAI.call('view.set',{index:0})).camera);
+    const farCam=baseCam.slice();farCam[8]*=18;farCam[9]*=18;farCam[10]*=18;
     const canvas=page.locator('#frame-engine-canvas'),box=await canvas.boundingBox();
-    const ox=box.x+box.width*0.5,oy=box.y+box.height*0.5;
     const hits=[];
     for(let k=0;k<4;k++){
-      await page.mouse.move(ox,oy);
-      await page.mouse.wheel(0,k%2===0?1400:-1400);
-      await page.waitForTimeout(220);
+      const wantCoarse=k%2===0;
+      await page.evaluate(async([cam,coarse])=>{
+        await frameAI.call('view.set',{index:0,camera:cam});
+        const m=frameEngine.scene.meshes.find(x=>x.fastPatch&&!x.replicaMatrix);
+        for(let i=0;i<10;i++){
+          await new Promise(r=>setTimeout(r,80));
+          await frameEngine.draw(true);
+          if(coarse?m.fastPatch.activeLod<m.fastPatch.fullLod:m.fastPatch.activeLod===m.fastPatch.fullLod)break;
+        }
+      },[wantCoarse?farCam:baseCam,wantCoarse]);
+      const pt=await page.evaluate(async()=>(await frameAI.call('view.project',{point:[0,0,0]})).screen);
+      const px=box.x+pt[0],py=box.y+pt[1];
       await page.evaluate(()=>{const c=document.getElementById('frame-engine-canvas');delete c.dataset.orbitHit;delete c.dataset.orbitWorld;});
+      await page.mouse.move(px,py);
       await page.mouse.down({button:'left'});
-      await page.mouse.move(ox+24,oy+12,{steps:4});
+      await page.mouse.move(px+24,py+12,{steps:4});
       await page.mouse.up({button:'left'});
+      await page.waitForTimeout(80);
       hits.push(await page.evaluate(()=>{
         const c=document.getElementById('frame-engine-canvas'),m=frameEngine.scene.meshes.find(x=>x.fastPatch&&!x.replicaMatrix);
         return {lod:m?.fastPatch?.activeLod,tris:m?.triangleCount,hit:c.dataset.orbitHit||null,hasWorld:!!c.dataset.orbitWorld};

@@ -9,7 +9,7 @@ const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args])
 const checks=[],check=(name,pass)=>{assert(pass,name);checks.push(name);console.log('PASS',name);};
 try{
  await ready(page);await call('scene.new');
- const a=await call('scene.create',{type:'group',name:'First'}),b=await call('scene.create',{type:'group',name:'Second'}),unused=await call('material.create',{name:'Unassigned'}),shared=await call('material.create',{name:'Shared'}),privateMaterial=await call('material.create',{name:'Private'});
+ const a=await call('scene.create',{type:'group',name:'First'}),b=await call('scene.create',{type:'group',name:'Second'}),unused=await call('material.create',{name:'Unassigned',params:{h:10,s:50,l:50}}),shared=await call('material.create',{name:'Shared',params:{h:120,s:60,l:50}}),privateMaterial=await call('material.create',{name:'Private',params:{h:240,s:70,l:50}});
  await call('material.assign',{id:a.hash,material:shared.uid});await call('material.assign',{id:b.hash,material:shared.uid});
  const child=await call('scene.create',{type:'group',name:'Child',parent:a.hash});await call('material.assign',{id:child.hash,material:privateMaterial.uid});
  await call('scene.delete',{ids:[a.hash]});
