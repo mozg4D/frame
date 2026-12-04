@@ -56,8 +56,11 @@ inline bool cullVisTriangle(float4 c0, float4 c1, float4 c2, GpuInstanceData ins
             float3 col1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
             float3 col2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
             float  detSign = (dot(col0, cross(col1, col2)) < 0.0f) ? -1.0f : 1.0f;
+            // Account for view-matrix handedness (Frame Perspective & Top include world-Z reflection: det(view) = -1; BUG-C009)
+            float3x3 vM = (float3x3)gFrame.viewCameraRel;
+            float  viewDetSign = (dot(vM[0], cross(vM[1], vM[2])) < 0.0f) ? -1.0f : 1.0f;
             float area2 = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-            if (area2 * detSign <= 0.0f) return true;
+            if (area2 * detSign * viewDetSign <= 0.0f) return true;
         }
 
         float2 s0 = (float2(p0.x, -p0.y) * 0.5f + 0.5f) * gFrame.viewportSize.xy;

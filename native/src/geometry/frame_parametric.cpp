@@ -855,15 +855,123 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             mb.addAnnulus(cSegs, rIn, rBody, -L, false);
             mb.addRevolvedWall(cSegs, rIn, -L, rIn, 0.0f, true, false);
         } else if (desc.hardwareType == "T-slot slide" || desc.hardwareType == "tslide") {
-            const auto& dim = findNearestDin(kDinTSlot, dMm);
-            const f32 hw = static_cast<f32>(dim.w * 0.5) * sc;
-            const f32 hl = static_cast<f32>(dim.l * 0.5) * sc;
-            const f32 h  = static_cast<f32>(dim.h) * sc;
-            const f32 h1 = static_cast<f32>(dim.h1) * sc;
-            const f32 hc = static_cast<f32>(dim.crown * 0.5) * sc;
-            // Stepped rectangular T-slot nut body grounded at Y=0..h
-            mb.addBox(-hw, 0.0f, -hl, hw, h - h1, hl);
-            mb.addBox(-hc, h - h1, -hl, hc, h, hl);
+            // Match exact "<slot>/M<d>" entry in kDinTSlot (e.g. "6/M3" -> slot=6, d=3, h=4.1 mm; BUG-C021)
+            f64 reqSlot = -1.0;
+            if (const size_t slash = desc.hardwareSize.find('/'); slash != std::string::npos) {
+                reqSlot = std::strtod(desc.hardwareSize.substr(0, slash).c_str(), nullptr);
+                if (!std::isfinite(reqSlot) || reqSlot <= 0.0) reqSlot = -1.0;
+            }
+            size_t bestIdx = 0;
+            f64 bestScore = 1e30;
+            for (size_t i = 0; i < std::size(kDinTSlot); ++i) {
+                const f64 slotPen = (reqSlot > 0.0) ? std::abs(kDinTSlot[i].slot - reqSlot) * 100.0 : 0.0;
+                const f64 score   = slotPen + std::abs(kDinTSlot[i].d - dMm);
+                if (score < bestScore) { bestScore = score; bestIdx = i; }
+            }
+            const auto& dim = kDinTSlot[bestIdx];
+            const f32 hw    = static_cast<f32>(dim.w * 0.5) * sc;
+            const f32 hl    = static_cast<f32>(dim.l * 0.5) * sc;
+            const f32 h     = static_cast<f32>(dim.h) * sc;
+            const f32 h1    = static_cast<f32>(dim.h1) * sc;
+            const f32 hc    = static_cast<f32>(dim.crown * 0.5) * sc;
+            const f32 yStep = std::max(h - h1, h * 0.25f);
+            const f32 rIn   = std::min(static_cast<f32>(dim.d * 0.5) * sc, std::min(hc, hl) * 0.92f);
+
+            // Build a single closed, watertight, stepped T-slot slide solid with vertical through-bore (Y = 0..h)
+            // Perimeter points ordered by increasing atan2(z, x): +X side -> +Z side -> -X side -> -Z side
+            const u32 segSide = std::max<u32>(4u, (std::max<u32>(16u, segs) / 4u));
+            const u32 nMid    = segSide - 2u; // interior subdivisions across [-hc, +hc]
+            auto makeRectLoop = [&](f32 rx, f32 rz, f32 splitX) {
+                std::vector<Vec2f> pts;
+                pts.reserve(segSide * 4u);
+                // Side 0 (+X): z from -rz to +rz
+                for (u32 k = 0; k < segSide; ++k) {
+                    const f32 t = static_cast<f32>(k) / static_cast<f32>(segSide);
+                    pts.push_back({+rx, -rz + 2.0f * rz * t});
+                }
+                // Side 1 (+Z): x from +rx down to -rx (hitting +splitX and -splitX exactly)
+                pts.push_back({+rx, +rz});
+                for (u32 k = 0; k < nMid; ++k) {
+                    const f32 t = static_cast<f32>(k) / static_cast<f32>(nMid);
+                    pts.push_back({+splitX - 2.0f * splitX * t, +rz});
+                }
+                pts.push_back({-splitX, +rz});
+                // Side 2 (-X): z from +rz down to -rz
+                for (u32 k = 0; k < segSide; ++k) {
+                    const f32 t = static_cast<f32>(k) / static_cast<f32>(segSide);
+                    pts.push_back({-rx, +rz - 2.0f * rz * t});
+                }
+                // Side 3 (-Z): x from -rx up to +rx (hitting -splitX and +splitX exactly)
+                pts.push_back({-rx, -rz});
+                for (u32 k = 0; k < nMid; ++k) {
+                    const f32 t = static_cast<f32>(k) / static_cast<f32>(nMid);
+                    pts.push_back({-splitX + 2.0f * splitX * t, -rz});
+                }
+                pts.push_back({+splitX, -rz});
+                return pts;
+            };
+            const auto botLoop2D = makeRectLoop(hw, hl, hc);
+            const auto topLoop2D = makeRectLoop(hc, hl, hc * 0.85f);
+            // Actually use exact same x-coordinates along z = ±hl for top crown (only clamping |x| <= hc)
+            std::vector<Vec2f> crownLoop2D = botLoop2D;
+            for (auto& p : crownLoop2D) p.x = std::clamp(p.x, -hc, hc);
+            // Notice: when clamping botLoop2D to [-hc, hc], the 4 corner steps (±hw -> ±hc) project vertically onto ±hc!
+            // Build explicit watertight rings:
+            // Ring A (y=0, full base hw x hl) -> Ring B (y=yStep, full base hw x hl) ->
+            // Ring C (y=yStep, crown hc x hl) -> Ring D (y=h, crown hc x hl)
+            const size_t nLoop = botLoop2D.size();
+            std::vector<u32> botOut(nLoop), stepOut(nLoop), stepCrown(nLoop), topOut(nLoop);
+            std::vector<u32> botIn(nLoop), topIn(nLoop);
+            for (size_t i = 0; i < nLoop; ++i) {
+                const Vec2f& bp = botLoop2D[i];
+                const Vec2f& cp = crownLoop2D[i];
+                botOut[i]    = mb.addV({bp.x, 0.0f,  bp.y});
+                stepOut[i]   = mb.addV({bp.x, yStep, bp.y});
+                stepCrown[i] = mb.addV({cp.x, yStep, cp.y});
+                topOut[i]    = mb.addV({cp.x, h,     cp.y});
+                const f32 ang = std::atan2(bp.y, bp.x);
+                botIn[i]     = mb.addV({rIn * std::cos(ang), 0.0f, rIn * std::sin(ang)});
+                topIn[i]     = mb.addV({rIn * std::cos(ang), h,    rIn * std::sin(ang)});
+            }
+            for (size_t i = 0; i < nLoop; ++i) {
+                const size_t ni = (i + 1u) % nLoop;
+                const f32 u0 = static_cast<f32>(i) / static_cast<f32>(nLoop);
+                const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(nLoop);
+                // 1. Bottom annular cap (normal -Y)
+                mb.addQuad(botOut[i], botOut[ni], botIn[ni], botIn[i], {u0, 1}, {u1, 1}, {u1, 0}, {u0, 0}, true, false, true, false);
+                // 2. Base outer vertical wall (y = 0..yStep, outward normal)
+                mb.addQuad(botOut[ni], botOut[i], stepOut[i], stepOut[ni], {u1, 0}, {u0, 0}, {u0, 1}, {u1, 1}, true, false, true, false);
+                // 3. Horizontal shoulder step (y = yStep, normal +Y; skip zero-width degenerate segments on z = ±hl middle)
+                const Vec2f d0 = botLoop2D[i]  - crownLoop2D[i];
+                const Vec2f d1 = botLoop2D[ni] - crownLoop2D[ni];
+                const bool hasShoulder = (d0.x * d0.x + d0.y * d0.y > 1e-12f) || (d1.x * d1.x + d1.y * d1.y > 1e-12f);
+                if (hasShoulder) {
+                    const Vec2f segOut = botLoop2D[ni] - botLoop2D[i];
+                    const Vec2f segIn  = crownLoop2D[ni] - crownLoop2D[i];
+                    const f32 area1 = std::abs(segOut.x * d0.y - segOut.y * d0.x);
+                    const f32 area2 = std::abs(segIn.x * d1.y - segIn.y * d1.x);
+                    if (area1 > 1e-12f || area2 > 1e-12f) {
+                        mb.addQuad(stepOut[ni], stepOut[i], stepCrown[i], stepCrown[ni], {u1, 1}, {u0, 1}, {u0, 0}, {u1, 0}, true, false, true, false);
+                    } else if (std::abs(botLoop2D[i].y - crownLoop2D[i].y) < 1e-9f && std::abs(botLoop2D[ni].y - crownLoop2D[ni].y) < 1e-9f) {
+                        // On z = ±hl step segment (both points move inward along x, zero area in XZ), skip horizontal quad!
+                    }
+                }
+                // 4. Crown vertical wall (y = yStep..h, skip zero-length collapsed segments at x = ±hc corners)
+                const Vec2f cEdge = crownLoop2D[ni] - crownLoop2D[i];
+                if (cEdge.x * cEdge.x + cEdge.y * cEdge.y > 1e-12f) {
+                    mb.addQuad(stepCrown[ni], stepCrown[i], topOut[i], topOut[ni], {u1, 0}, {u0, 0}, {u0, 1}, {u1, 1}, true, false, true, false);
+                }
+                // 5. Top crown annular cap (normal +Y)
+                if (cEdge.x * cEdge.x + cEdge.y * cEdge.y > 1e-12f) {
+                    mb.addQuad(topOut[ni], topOut[i], topIn[i], topIn[ni], {u1, 1}, {u0, 1}, {u0, 0}, {u1, 0}, true, false, true, false);
+                } else {
+                    // Collapsed crown edge (at x = ±hc corner): emit single fan triangle connecting topOut[i] to bore arc!
+                    mb.addTri(topOut[i], topIn[i], topIn[ni], {u0, 1}, {u0, 0}, {u1, 0}, 2u);
+                }
+                // 6. Inner bore wall (y = 0..h, normal pointing INTO the bore)
+                mb.addQuad(botIn[i], botIn[ni], topIn[ni], topIn[i], {u0, 0}, {u1, 0}, {u1, 1}, {u0, 1}, true, false, true, false);
+            }
+            (void)topLoop2D;
         } else if (desc.hardwareType == "flange") {
             const auto& dim = findNearestDin(kDinNutFlange, dMm);
             const f32 rIn      = static_cast<f32>(dim.d * 0.5) * sc;
@@ -1449,9 +1557,18 @@ ParamSolidDesc paramSolidFromSplineBlob(const SplineAuthoringBlob& blob, f64 mmT
     if (auto v = blob.findNumberParam("diameter"))            d.diameter = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("outer diameter"))      d.outerDiameter = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("inner diameter"))      d.innerDiameter = (*v) * mmToSceneScale;
+    const bool hasCylH = blob.findNumberParam("height").has_value() || blob.findNumberParam("cylinder height").has_value();
+    const bool hasTotH = blob.findNumberParam("total height").has_value();
     if (auto v = blob.findNumberParam("height"))              d.height = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("cylinder height"))     d.height = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("total height"))        d.totalHeight = (*v) * mmToSceneScale;
+    if (d.shape == SplineShapeType::Capsule) {
+        if (hasTotH && !hasCylH) {
+            d.height = std::max(0.0, d.totalHeight - d.diameter);
+        } else {
+            d.totalHeight = d.height + d.diameter;
+        }
+    }
     if (auto v = blob.findNumberParam("length"))              d.boltLength = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("angle approximation")) d.approxAngleDeg = std::clamp(*v, 3.0, 60.0);
     if (auto s = blob.findStringParam("type"))                d.hardwareType = *s;

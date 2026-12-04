@@ -9,6 +9,7 @@
 #include <thread>
 #endif
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace frame::cad {
@@ -722,13 +723,13 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
 
     if (kept.empty()) return false;
 
-    // 3. Weld coincident seam vertices within relative epsilon and emit CanonicalMesh preserving UVs & K.faces
+    // 3. Weld coincident seam vertices within relative epsilon (27-neighbor hash) and emit CanonicalMesh preserving UVs & K.faces
     const f64 weldEps = eps * 2.5;
     const f64 invGrid = 1.0 / weldEps;
-    auto quantKey = [&](Vec3d p) -> u64 {
-        const u64 ux = static_cast<u64>(static_cast<i64>(std::llround(p.x * invGrid))) & 0x1FFFFFull;
-        const u64 uy = static_cast<u64>(static_cast<i64>(std::llround(p.y * invGrid))) & 0x1FFFFFull;
-        const u64 uz = static_cast<u64>(static_cast<i64>(std::llround(p.z * invGrid))) & 0x1FFFFFull;
+    auto packCell = [](i64 cx, i64 cy, i64 cz) -> u64 {
+        const u64 ux = static_cast<u64>(cx) & 0x1FFFFFull;
+        const u64 uy = static_cast<u64>(cy) & 0x1FFFFFull;
+        const u64 uz = static_cast<u64>(cz) & 0x1FFFFFull;
         return ux | (uy << 21) | (uz << 42);
     };
 
@@ -736,18 +737,26 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     weldBuckets.reserve(kept.size() * 2);
 
     auto weldVertex = [&](Vec3d p) -> u32 {
-        const u64 k = quantKey(p);
-        auto it = weldBuckets.find(k);
-        if (it != weldBuckets.end()) {
-            for (u32 idx : it->second) {
-                const Vec3f& existing = outMesh.positions[idx];
-                const Vec3d d = p - Vec3d{existing.x, existing.y, existing.z};
-                if (dot(d, d) <= weldEps * weldEps * 4.0) return idx;
+        const i64 cx = static_cast<i64>(std::llround(p.x * invGrid));
+        const i64 cy = static_cast<i64>(std::llround(p.y * invGrid));
+        const i64 cz = static_cast<i64>(std::llround(p.z * invGrid));
+        const f64 maxD2 = weldEps * weldEps * 4.0;
+        for (i64 dx = -1; dx <= 1; ++dx) {
+            for (i64 dy = -1; dy <= 1; ++dy) {
+                for (i64 dz = -1; dz <= 1; ++dz) {
+                    auto it = weldBuckets.find(packCell(cx + dx, cy + dy, cz + dz));
+                    if (it == weldBuckets.end()) continue;
+                    for (u32 idx : it->second) {
+                        const Vec3f& existing = outMesh.positions[idx];
+                        const Vec3d d = p - Vec3d{existing.x, existing.y, existing.z};
+                        if (dot(d, d) <= maxD2) return idx;
+                    }
+                }
             }
         }
         const u32 idx = static_cast<u32>(outMesh.positions.size());
         outMesh.positions.push_back(p.toFloat());
-        weldBuckets[k].push_back(idx);
+        weldBuckets[packCell(cx, cy, cz)].push_back(idx);
         return idx;
     };
 
@@ -790,6 +799,183 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     }
 
     if (outMesh.indices.empty()) return false;
+
+    // 3b. Conforming collinear T-junction split pass (BUG-C028)
+    // Splits any triangle edge containing an existing welded vertex collinearly inside (0, 1)
+    // so Boolean outputs produce closed, conforming triangle topology across Native & WASM.
+    {
+        auto edgeKey = [](u32 a, u32 b) -> u64 {
+            const u32 lo = std::min(a, b), hi = std::max(a, b);
+            return (static_cast<u64>(lo) << 32) | static_cast<u64>(hi);
+        };
+        for (int pass = 0; pass < 4; ++pass) {
+            const size_t tc = outMesh.indices.size() / 3u;
+            std::unordered_map<u64, u32> edgeCount;
+            edgeCount.reserve(tc * 2);
+            for (size_t t = 0; t < tc; ++t) {
+                const u32 a = outMesh.indices[t * 3 + 0];
+                const u32 b = outMesh.indices[t * 3 + 1];
+                const u32 c = outMesh.indices[t * 3 + 2];
+                edgeCount[edgeKey(a, b)]++;
+                edgeCount[edgeKey(b, c)]++;
+                edgeCount[edgeKey(c, a)]++;
+            }
+            std::vector<u32> openVerts;
+            std::unordered_set<u32> openVertSet;
+            std::unordered_set<u64> openEdgeSet;
+            Aabb3f openBox{};
+            for (const auto& [ek, cnt] : edgeCount) {
+                if (cnt == 2u) continue;
+                openEdgeSet.insert(ek);
+                const u32 u = static_cast<u32>(ek >> 32);
+                const u32 v = static_cast<u32>(ek & 0xFFFFFFFFull);
+                if (openVertSet.insert(u).second) { openVerts.push_back(u); openBox.expand(outMesh.positions[u]); }
+                if (openVertSet.insert(v).second) { openVerts.push_back(v); openBox.expand(outMesh.positions[v]); }
+            }
+            if (openVerts.empty()) break;
+
+            struct WorkTri {
+                u32   idx[3];
+                Vec2f uv[3];
+                u8    operand;
+                Vec3f normal;
+                u8    edgeFlags;
+                u16   matSlot;
+            };
+            std::vector<WorkTri> outTris;
+            outTris.reserve(tc + openVerts.size() * 2);
+            bool anySplit = false;
+
+            auto findCollinearSplit = [&](u32 va, u32 vb, u32 vc, u32& outVert, f64& outT) -> bool {
+                const Vec3f paF = outMesh.positions[va];
+                const Vec3f pbF = outMesh.positions[vb];
+                const Vec3d pa{paF.x, paF.y, paF.z};
+                const Vec3d pb{pbF.x, pbF.y, pbF.z};
+                const Vec3d ab = pb - pa;
+                const f64 lenSq = dot(ab, ab);
+                if (lenSq <= weldEps * weldEps * 16.0) return false;
+                const f64 len = std::sqrt(lenSq);
+                const f64 tol = std::max(weldEps * 4.0, len * 2e-5);
+                const f64 tolSq = tol * tol;
+                const f32 pad = static_cast<f32>(tol);
+                const f32 minX = std::min(paF.x, pbF.x) - pad, maxX = std::max(paF.x, pbF.x) + pad;
+                const f32 minY = std::min(paF.y, pbF.y) - pad, maxY = std::max(paF.y, pbF.y) + pad;
+                const f32 minZ = std::min(paF.z, pbF.z) - pad, maxZ = std::max(paF.z, pbF.z) + pad;
+                if (maxX < openBox.min.x || minX > openBox.max.x ||
+                    maxY < openBox.min.y || minY > openBox.max.y ||
+                    maxZ < openBox.min.z || minZ > openBox.max.z) return false;
+
+                f64 bestDistFromMid = 1.0;
+                bool found = false;
+                for (u32 cand : openVerts) {
+                    if (cand == va || cand == vb || cand == vc) continue;
+                    const Vec3f pf = outMesh.positions[cand];
+                    if (pf.x < minX || pf.x > maxX || pf.y < minY || pf.y > maxY || pf.z < minZ || pf.z > maxZ) continue;
+                    const Vec3d p{pf.x, pf.y, pf.z};
+                    const Vec3d ap = p - pa;
+                    const f64 t = dot(ap, ab) / lenSq;
+                    if (t <= 1e-5 || t >= 1.0 - 1e-5) continue;
+                    if (t * len <= tol || (1.0 - t) * len <= tol) continue;
+                    const Vec3d proj = pa + ab * t;
+                    const Vec3d diff = p - proj;
+                    if (dot(diff, diff) <= tolSq) {
+                        const f64 dm = std::abs(t - 0.5);
+                        if (!found || dm < bestDistFromMid) {
+                            bestDistFromMid = dm;
+                            outVert = cand;
+                            outT = t;
+                            found = true;
+                        }
+                    }
+                }
+                return found;
+            };
+
+            std::vector<WorkTri> stack;
+            stack.reserve(16);
+            const bool checkAllEdges = (openVerts.size() <= 256u);
+            for (size_t t = 0; t < tc; ++t) {
+                WorkTri wt{};
+                wt.idx[0] = outMesh.indices[t * 3 + 0];
+                wt.idx[1] = outMesh.indices[t * 3 + 1];
+                wt.idx[2] = outMesh.indices[t * 3 + 2];
+                wt.uv[0]  = cornerUvs[t * 3 + 0];
+                wt.uv[1]  = cornerUvs[t * 3 + 1];
+                wt.uv[2]  = cornerUvs[t * 3 + 2];
+                wt.operand   = triOperands[t];
+                wt.normal    = triNormals[t];
+                wt.edgeFlags = outMesh.triEdgeFlags[t];
+                wt.matSlot   = anyPalette ? outMesh.triMaterialIds[t] : 0u;
+
+                stack.clear();
+                stack.push_back(wt);
+                u32 splitGuard = 0;
+                while (!stack.empty()) {
+                    const WorkTri cur = stack.back();
+                    stack.pop_back();
+                    bool didSplit = false;
+                    if (splitGuard < 32u) {
+                        static constexpr int kE[3][3] = {{0, 1, 2}, {1, 2, 0}, {2, 0, 1}};
+                        for (int ei = 0; ei < 3; ++ei) {
+                            const u32 va = cur.idx[kE[ei][0]];
+                            const u32 vb = cur.idx[kE[ei][1]];
+                            const u32 vc = cur.idx[kE[ei][2]];
+                            if (!checkAllEdges && !openEdgeSet.contains(edgeKey(va, vb))) continue;
+                            u32 splitV = kInvalidU32;
+                            f64 splitT = 0.5;
+                            if (findCollinearSplit(va, vb, vc, splitV, splitT)) {
+                                const Vec2f uvM = cur.uv[kE[ei][0]] + (cur.uv[kE[ei][1]] - cur.uv[kE[ei][0]]) * static_cast<f32>(splitT);
+                                WorkTri t1 = cur, t2 = cur;
+                                if (ei == 0) { // ab (v0->v1), bit 4
+                                    t1.idx[1] = splitV; t1.uv[1] = uvM; t1.edgeFlags = cur.edgeFlags & (2u | 4u);
+                                    t2.idx[0] = splitV; t2.uv[0] = uvM; t2.edgeFlags = cur.edgeFlags & (1u | 4u);
+                                } else if (ei == 1) { // bc (v1->v2), bit 1
+                                    t1.idx[2] = splitV; t1.uv[2] = uvM; t1.edgeFlags = cur.edgeFlags & (1u | 4u);
+                                    t2.idx[1] = splitV; t2.uv[1] = uvM; t2.edgeFlags = cur.edgeFlags & (1u | 2u);
+                                } else { // ca (v2->v0), bit 2
+                                    t1.idx[0] = splitV; t1.uv[0] = uvM; t1.edgeFlags = cur.edgeFlags & (1u | 2u);
+                                    t2.idx[2] = splitV; t2.uv[2] = uvM; t2.edgeFlags = cur.edgeFlags & (2u | 4u);
+                                }
+                                stack.push_back(t2);
+                                stack.push_back(t1);
+                                ++splitGuard;
+                                anySplit = true;
+                                didSplit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!didSplit) outTris.push_back(cur);
+                }
+            }
+            if (!anySplit) break;
+
+            outMesh.indices.clear();
+            cornerUvs.clear();
+            triOperands.clear();
+            triNormals.clear();
+            outMesh.triEdgeFlags.clear();
+            if (anyPalette) outMesh.triMaterialIds.clear();
+            outMesh.indices.reserve(outTris.size() * 3);
+            cornerUvs.reserve(outTris.size() * 3);
+            triOperands.reserve(outTris.size());
+            triNormals.reserve(outTris.size());
+            outMesh.triEdgeFlags.reserve(outTris.size());
+            if (anyPalette) outMesh.triMaterialIds.reserve(outTris.size());
+            for (const auto& tr : outTris) {
+                outMesh.indices.push_back(tr.idx[0]);
+                outMesh.indices.push_back(tr.idx[1]);
+                outMesh.indices.push_back(tr.idx[2]);
+                cornerUvs.push_back(tr.uv[0]);
+                cornerUvs.push_back(tr.uv[1]);
+                cornerUvs.push_back(tr.uv[2]);
+                triOperands.push_back(tr.operand);
+                triNormals.push_back(tr.normal);
+                outMesh.triEdgeFlags.push_back(tr.edgeFlags);
+                if (anyPalette) outMesh.triMaterialIds.push_back(tr.matSlot);
+            }
+        }
+    }
 
     // 4. Tag Boolean intersection seams (edges shared between operand A and B) and hard crease edges (> creaseAngle)
     {

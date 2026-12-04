@@ -13,6 +13,10 @@
 #include <variant>
 #include <vector>
 
+namespace frame {
+class ViewportCamera;
+} // namespace frame
+
 namespace frame::editor {
 
 enum class ArgType : u8 {
@@ -110,18 +114,25 @@ private:
 
 class PluginHost;
 
+struct HostViewportAccessor {
+    std::function<bool(ViewportCamera& outCam, u32& outW, u32& outH)> getActive;
+    std::function<void(const ViewportCamera& cam)>                    setActive;
+};
+
 // Registers core scene, selection, hierarchy, clipboard, generators, transform, material, diagnostics, and Undo/Redo commands on `bus` bound to `scene`,
 // plus all 120 canonical web `window.frameAI` tool registrations (host apps may override GPU/Win32-backed tools afterwards).
 void registerCoreSceneCommands(CommandBus& bus,
                                SceneStore& scene,
                                SceneClipboard* clipboard = nullptr,
                                std::vector<CanonicalMesh>* meshes = nullptr,
-                               PluginHost* plugins = nullptr);
+                               PluginHost* plugins = nullptr,
+                               HostViewportAccessor viewport = {});
 
 void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       SceneStore& scene,
                                       std::vector<CanonicalMesh>* meshes = nullptr,
                                       SceneClipboard* clipboard = nullptr,
-                                      PluginHost* plugins = nullptr);
+                                      PluginHost* plugins = nullptr,
+                                      HostViewportAccessor viewport = {});
 
 } // namespace frame::editor

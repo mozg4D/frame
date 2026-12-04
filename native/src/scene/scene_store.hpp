@@ -458,7 +458,7 @@ private:
 
 class SceneStore {
 public:
-    SceneStore() = default;
+    SceneStore();
 
     void reserve(u32 capacity);
     void clear();
@@ -762,10 +762,23 @@ public:
     u64   transformRevision() const { return transformRevision_; }
     u64   visibilityRevision() const { return visibilityRevision_; }
     u64   lightRevision() const { return lightRevision_; }
+    u64   documentGeneration() const { return documentGeneration_; }
+    void  bumpDocumentGeneration() { ++documentGeneration_; }
+
+    // Preserved opaque per-object HASH parameters (e.g. plugin / pluginRecords / opaque plugin tags)
+    void setOpaqueObjectParams(EntityId id, std::vector<u8> encodedFrameValue) {
+        if (!id.isValid() || !isAlive(id)) return;
+        if (encodedFrameValue.empty()) opaqueObjectParams_.erase(id.raw);
+        else opaqueObjectParams_[id.raw] = std::move(encodedFrameValue);
+    }
+    const std::vector<u8>* opaqueObjectParams(EntityId id) const {
+        auto it = opaqueObjectParams_.find(id.raw);
+        return (it != opaqueObjectParams_.end() && !it->second.empty()) ? &it->second : nullptr;
+    }
 
     // Fast lookup by stable HASH GUID
     EntityId findByGuid(Guid128 guid) const;
-    Guid128  allocateFreshGuid() { return Guid128::fromSeed(nextGuidSeed_++); }
+    Guid128  allocateFreshGuid();
 
 private:
     void rebuildDepthOrder();
@@ -837,6 +850,7 @@ private:
     std::unordered_map<u32, std::vector<CurvatureTag>>    curvatureTags_;
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
     std::unordered_map<u32, std::string>                  entityErrors_;
+    std::unordered_map<u32, std::vector<u8>>              opaqueObjectParams_;
 
     SceneDocStore                  doc_;
     AuthorDataStore                authorData_;
@@ -845,6 +859,7 @@ private:
     std::vector<UnknownHashRecord> unknownHashRecords_;
     u8                             savedShadingMode_ = 2u; // Solid+Isoparms
     u8                             savedDisplayUnit_ = 2u; // Millimeters
+    u64                            documentGeneration_ = 1;
 
     std::span<const CanonicalMesh> surfaceClonerMeshes_{};
     CloneMeshFn                    cloneMeshFn_;

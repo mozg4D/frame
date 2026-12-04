@@ -150,9 +150,17 @@ struct MaterialRecord {
         aoStrength     = std::clamp(get(14, 100.0), 0.0, 100.0);
         heightBump     = std::max(0.0, get(15, 0.0));
         normalY        = get(16, 1.0) < 0.0 ? -1.0 : 1.0;
-        ior            = std::clamp(get(17, 1.5), 1.0, 4.0);
-        sss            = std::clamp(get(18, 0.0), 0.0, 100.0);
-        sssRadius      = std::max(0.01, get(19, 1.0));
+        if (p.size() == 21u) {
+            // Legacy 21-slot material record: [0..16, translucency(0..100), ior(1..4), sss(0..100), sssRadius]
+            const f64 trans = std::clamp(get(17, 0.0), 0.0, 100.0);
+            ior             = std::clamp(get(18, 1.5), 1.0, 4.0);
+            sss             = std::clamp(std::max(get(19, 0.0), std::min(100.0, trans * 2.0)), 0.0, 100.0);
+            sssRadius       = std::max(0.01, get(20, 1.0));
+        } else {
+            ior            = std::clamp(get(17, 1.5), 1.0, 4.0);
+            sss            = std::clamp(get(18, 0.0), 0.0, 100.0);
+            sssRadius      = std::max(0.01, get(19, 1.0));
+        }
     }
 };
 

@@ -139,7 +139,10 @@ u32 calcMipCount(u32 w, u32 h) {
 void ViewportTargets::destroy(gpu::Dx12Context& ctx) {
     ctx.destroyTexture(visBuf);
     ctx.destroyTexture(depthBuf);
-    depthRoDsv = kInvalidU32;
+    if (depthRoDsv != kInvalidU32) {
+        ctx.dsvHeap().free(depthRoDsv);
+        depthRoDsv = kInvalidU32;
+    }
     ctx.destroyTexture(hizTex);
     ctx.destroyTexture(colorTex);
     ctx.destroyTexture(motionTex);

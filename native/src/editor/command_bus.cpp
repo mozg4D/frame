@@ -123,7 +123,8 @@ void registerCoreSceneCommands(CommandBus& bus,
                                SceneStore& scene,
                                SceneClipboard* clipboard,
                                std::vector<CanonicalMesh>* meshes,
-                               PluginHost* plugins) {
+                               PluginHost* plugins,
+                               HostViewportAccessor viewport) {
     auto readDouble = [](const CommandArgs& args, const std::string& key, f64 def) -> f64 {
         auto it = args.find(key);
         if (it == args.end()) return def;
@@ -1836,7 +1837,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             return {true, oss.str()};
         });
 
-    registerCanonicalFrameAiCommands(bus, scene, meshes, clipboard, plugins);
+    registerCanonicalFrameAiCommands(bus, scene, meshes, clipboard, plugins, std::move(viewport));
 }
 
 } // namespace frame::editor

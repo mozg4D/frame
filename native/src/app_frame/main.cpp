@@ -871,8 +871,6 @@ int main(int argc, char** argv) {
     pluginHost.discover(std::filesystem::current_path() / "plugins");
     editorUi.setPluginHost(&pluginHost);
 
-    editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost);
-
     // 4-Pane Quad-View + Single-View state matching Frame HTML (TL=Persp, TR=Top, BL=Right, BR=Front)
     std::array<ViewportPane, 4> panes;
     panes[0].cam.setViewKind(initialViewKind);
@@ -883,6 +881,19 @@ int main(int argc, char** argv) {
     bool quadView       = initialQuad;
     u32  activePaneIdx  = 0;
     u32  hoveredPaneIdx = 0;
+
+    editor::HostViewportAccessor hostViewport{
+        [&](ViewportCamera& outCam, u32& outW, u32& outH) -> bool {
+            outCam = panes[activePaneIdx].cam;
+            outW   = std::max(mainWin.width(), 1u);
+            outH   = std::max(mainWin.height(), 1u);
+            return true;
+        },
+        [&](const ViewportCamera& cam) {
+            panes[activePaneIdx].cam = cam;
+        }
+    };
+    editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
 
     CameraPoseSnapshot prePanPose{};
     bool               prePanPoseValid = false;
@@ -1150,6 +1161,7 @@ int main(int argc, char** argv) {
                 materials.clearTextures();
                 assets.clear();
                 for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
+                scene.setSurfaceClonerMeshes(assets.canonical);
                 syncGpuMeshes();
 
                 currentFilePath = path;
@@ -1219,6 +1231,7 @@ int main(int argc, char** argv) {
             materials.clearTextures();
             assets.clear();
             for (auto& cm : tempMeshes) assets.addMesh(std::move(cm));
+            scene.setSurfaceClonerMeshes(assets.canonical);
             syncGpuMeshes();
             currentFilePath = path;
             fileInstanceMgr.noteRootDocumentEvent(path, "opened", scene);
@@ -2203,23 +2216,27 @@ int main(int argc, char** argv) {
         if (scene.kinds()[s] != EntityKind::Camera) return false;
         const Mat4d& w = scene.worldTransforms()[s];
         const Vec3d pos = w.translationVec();
-        Vec3d fwd = normalize(Vec3d{-w.m[8], -w.m[9], -w.m[10]});
+        // Canonical Web Camera axes (index.html cameraPlacement/syncCameraView, BUG-P039 & BUG-D007):
+        // col0 (+X) = forward, col1 (+Y) = up, col2 (+Z) = -screenRight (det = +1 proper rigid frame)
+        Vec3d fwd = normalize(Vec3d{w.m[0], w.m[1], w.m[2]});
         if (length(fwd) < 1e-6) fwd = {0.0, 0.0, -1.0};
         Vec3d camUp = normalize(Vec3d{w.m[4], w.m[5], w.m[6]});
         if (length(camUp) < 1e-6) camUp = {0.0, 1.0, 0.0};
         auto itDist = cameraPivotDistMap.find(camId.raw);
-        const f64 dist = (itDist != cameraPivotDistMap.end() && itDist->second > 0.05) ? itDist->second : 6.0;
+        const f64 dist = (itDist != cameraPivotDistMap.end() && itDist->second > 0.05)
+                             ? itDist->second
+                             : std::clamp(length(pos), 0.1, 10000.0);
         const Vec3d tgt = pos + fwd * dist;
         const Vec3d toEye = pos - tgt;
         const f64 yaw   = std::atan2(toEye.x, toEye.z);
         const f64 horiz = std::sqrt(toEye.x * toEye.x + toEye.z * toEye.z);
         const f64 pitch = std::atan2(toEye.y, std::max(horiz, 1e-6));
-        // Compute exact camera roll angle relative to level world-up horizon
-        Vec3d baseRight = cross(fwd, Vec3d{0.0, 1.0, 0.0});
+        // Compute exact camera roll angle relative to Frame Perspective's Z-reflected basis (right = -cross(fwd, +Y), up = cross(fwd, right))
+        Vec3d baseRight = -cross(fwd, Vec3d{0.0, 1.0, 0.0});
         f64 roll = 0.0;
         if (length(baseRight) > 1e-5) {
             baseRight = normalize(baseRight);
-            const Vec3d baseUp = cross(baseRight, fwd);
+            const Vec3d baseUp = cross(fwd, baseRight);
             roll = std::atan2(dot(camUp, -baseRight), dot(camUp, baseUp));
         }
         dstCam.setViewKind(ViewKind::Perspective);
@@ -2230,6 +2247,25 @@ int main(int argc, char** argv) {
         return true;
     };
 
+    auto syncEnabledCameraOnDocumentLoad = [&]() {
+        EntityId enabledCam = EntityId::invalid();
+        for (u32 si = 0; si < scene.count(); ++si) {
+            if (scene.kinds()[si] == EntityKind::Camera && (scene.flags()[si] & kEntityEnabled) != 0u) {
+                enabledCam = scene.entityIds()[si];
+                break;
+            }
+        }
+        if (enabledCam.isValid()) {
+            activeCameraEntity = enabledCam;
+            lookThroughCamera  = true;
+            syncViewportFromCameraEntity(enabledCam, panes[0].cam);
+        } else {
+            activeCameraEntity = EntityId::invalid();
+            lookThroughCamera  = false;
+        }
+    };
+    u64 lastCameraSyncDocGen = scene.documentGeneration();
+
     auto syncCameraEntityFromViewport = [&](EntityId camId, const ViewportCamera& srcCam, bool commitUndo, const Mat4d* beforeLocalOpt = nullptr) {
         if (!camId.isValid() || !scene.isAlive(camId)) return;
         const u32 s = scene.toDense(camId);
@@ -2239,9 +2275,10 @@ int main(int argc, char** argv) {
         const Vec3f fF = srcCam.forward();
         const Vec3d pos = srcCam.positionWorld();
         Mat4d camW = Mat4d::identity();
-        camW.m[0] = rF.x;  camW.m[1] = rF.y;  camW.m[2] = rF.z;  camW.m[3] = 0.0;
+        // Canonical Web Camera axes: col0 = +forward, col1 = +up, col2 = -right (det = +1)
+        camW.m[0] = fF.x;  camW.m[1] = fF.y;  camW.m[2] = fF.z;  camW.m[3] = 0.0;
         camW.m[4] = uF.x;  camW.m[5] = uF.y;  camW.m[6] = uF.z;  camW.m[7] = 0.0;
-        camW.m[8] = -fF.x; camW.m[9] = -fF.y; camW.m[10] = -fF.z; camW.m[11] = 0.0;
+        camW.m[8] = -rF.x; camW.m[9] = -rF.y; camW.m[10] = -rF.z; camW.m[11] = 0.0;
         camW.m[12] = pos.x; camW.m[13] = pos.y; camW.m[14] = pos.z; camW.m[15] = 1.0;
 
         Mat4d newLocal = camW;
@@ -2582,6 +2619,7 @@ int main(int argc, char** argv) {
                 materials.clearTextures();
                 assets.clear();
                 for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
+                scene.setSurfaceClonerMeshes(assets.canonical);
                 syncGpuMeshes();
                 currentFilePath.clear();
                 recordRootFileStamp({});
@@ -2599,6 +2637,7 @@ int main(int argc, char** argv) {
                 materials.clearTextures();
                 assets.clear();
                 for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
+                scene.setSurfaceClonerMeshes(assets.canonical);
                 syncGpuMeshes();
                 currentFilePath.clear();
                 recordRootFileStamp({});
@@ -2800,12 +2839,75 @@ int main(int argc, char** argv) {
                 auto r = cmdBus.dispatch("scene.setShading", {{"mode", *s}});
                 if (!r.ok) return r;
             }
+            if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode"); m && !m->empty()) {
+                std::string lm = *m;
+                for (char& ch : lm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lm == "object")       editMode = mesh_edit::EditMode::Object;
+                else if (lm == "vertex")  editMode = mesh_edit::EditMode::Vertex;
+                else if (lm == "edge")    editMode = mesh_edit::EditMode::Edge;
+                else if (lm == "polygon") editMode = mesh_edit::EditMode::Polygon;
+            }
+            if (const auto* camStr = editor::CommandBus::getArg<std::string>(args, "camera"); camStr && !camStr->empty()) {
+                std::vector<f64> nums;
+                const char* p = camStr->c_str();
+                const char* end = p + camStr->size();
+                while (p < end) {
+                    while (p < end && !(std::isdigit(static_cast<unsigned char>(*p)) || *p == '-' || *p == '+' || *p == '.')) ++p;
+                    if (p >= end) break;
+                    char* np = nullptr;
+                    const f64 v = std::strtod(p, &np);
+                    if (np == p) { ++p; continue; }
+                    if (std::isfinite(v)) nums.push_back(v);
+                    p = np;
+                }
+                if (!nums.empty()) panes[activePaneIdx].cam.fromHashCameraArray(nums, 0.001);
+            }
             if (const auto* sn = editor::CommandBus::getArg<bool>(args, "snap")) gizmo.setSnapEnabled(*sn);
             if (const auto* qn = editor::CommandBus::getArg<bool>(args, "quantize")) gizmo.setQuantizeEnabled(*qn);
             if (const auto* pv = editor::CommandBus::getArg<bool>(args, "pivot")) gizmo.setPivotEdit(*pv);
-            if (const auto* f = editor::CommandBus::getArg<bool>(args, "focusSelection"); f && *f) {
+            if (const auto* foc = editor::CommandBus::getArg<std::string>(args, "focus"); foc && !foc->empty()) {
+                EntityId target = EntityId::invalid();
+                if (auto g = Guid128::fromHex(*foc)) target = scene.findByGuid(*g);
+                if (!target.isValid()) {
+                    char* ep = nullptr;
+                    const unsigned long raw = std::strtoul(foc->c_str(), &ep, 10);
+                    if (ep && ep != foc->c_str() && *ep == '\0' && scene.isAlive(EntityId{static_cast<u32>(raw)})) {
+                        target = EntityId{static_cast<u32>(raw)};
+                    }
+                }
+                if (!target.isValid()) {
+                    for (u32 i = 0; i < scene.count(); ++i) {
+                        if (scene.names()[i] == *foc) { target = scene.entityIds()[i]; break; }
+                    }
+                }
+                if (target.isValid()) {
+                    scene.evaluateHierarchy(jobs);
+                    Aabb3f box{};
+                    const u32 sl = scene.toDense(target);
+                    const Mat4d& wm = scene.worldTransforms()[sl];
+                    const u32 mi = scene.meshIndices()[sl];
+                    if (mi < assets.canonical.size() && !assets.canonical[mi].positions.empty()) {
+                        for (const Vec3f& pt : assets.canonical[mi].positions) {
+                            box.expand(wm.transformPoint({pt.x, pt.y, pt.z}).toFloat());
+                        }
+                    } else {
+                        const BoundingSphere4f sp = scene.localSpheres()[sl];
+                        const Vec3f c = wm.transformPoint({sp.x, sp.y, sp.z}).toFloat();
+                        const f32 r = std::max(sp.r, 0.05f);
+                        box.expand({c.x - r, c.y - r, c.z - r});
+                        box.expand({c.x + r, c.y + r, c.z + r});
+                    }
+                    if (box.min.x <= box.max.x) {
+                        const Vec3f c = box.center();
+                        panes[activePaneIdx].cam.frameBounds({c.x, c.y, c.z}, std::max<f64>(box.radius() * 1.45, 0.05));
+                    }
+                }
+            } else if (const auto* f = editor::CommandBus::getArg<bool>(args, "focusSelection"); f && *f) {
                 frameSelectionOrScene(scene, panes[activePaneIdx].cam);
             }
+            const u32 vpW = std::max(mainWin.width(), 1u);
+            const u32 vpH = std::max(mainWin.height(), 1u);
+            panes[activePaneIdx].cam.updateMatrices(static_cast<f32>(vpW) / static_cast<f32>(vpH), scene.gpuOrigin());
             const auto camArr = panes[activePaneIdx].cam.toWebHashCameraArray(1000.0, scene.savedShadingMode(), static_cast<u8>(activePaneIdx), !quadView);
             std::string camJson = "{\"camera\":[";
             for (size_t i = 0; i < camArr.size(); ++i) {
@@ -2973,7 +3075,7 @@ int main(int argc, char** argv) {
             char buf[256];
             if (vis && std::isfinite(screenPx.x) && std::isfinite(screenPx.y)) {
                 std::snprintf(buf, sizeof(buf),
-                    "{\"point\":[%.6f,%.6f,%.6f],\"screen\":[%.3f,%.3f],\"visible\":true,\"viewport\":[%u,%u]}",
+                    "{\"point\":[%.6f,%.6f,%.6f],\"screen\":[%.6f,%.6f],\"visible\":true,\"viewport\":[%u,%u]}",
                     pMm.x, pMm.y, pMm.z, screenPx.x, screenPx.y, vpW, vpH);
             } else {
                 std::snprintf(buf, sizeof(buf),
@@ -3060,7 +3162,7 @@ int main(int argc, char** argv) {
         }
         const u32 rw = std::clamp<u32>(reqW > 0u ? reqW : (camEnt.isValid() ? camParams.resX : 512u), 16u, 2048u);
         const u32 rh = std::clamp<u32>(reqH > 0u ? reqH : (camEnt.isValid() ? camParams.resY : 384u), 16u, 2048u);
-        const u32 spp = std::clamp<u32>(reqSpp > 0u ? reqSpp : (camEnt.isValid() ? camParams.samples : 2u), 1u, 64u);
+        const u32 spp = std::clamp<u32>(reqSpp > 0u ? reqSpp : (camEnt.isValid() ? camParams.samples : 2u), 1u, 4096u);
         const bool doDxr = preferDxr && (!camEnt.isValid() || camParams.usePathTracer) && pathTracer.isSupported();
 
         ViewportCamera rCam = panes[activePaneIdx].cam;
@@ -3118,7 +3220,7 @@ int main(int argc, char** argv) {
     cmdBus.registerCommand({"render.start", "Start Camera / DXR Path Tracer rendering", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             aiRenderRunning = true;
-            const bool ok = renderAiOffscreenSync(0u, 0u, 2u, true);
+            const bool ok = renderAiOffscreenSync(0u, 0u, 0u, true);
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                 "{\"running\":true,\"ready\":%s,\"samples\":%u,\"width\":%u,\"height\":%u,\"dxr\":%s}",
@@ -3147,7 +3249,7 @@ int main(int argc, char** argv) {
             if (k != "image" && k != "png" && k != "video" && k != "sequence") {
                 return {false, "Invalid render.export kind: " + k};
             }
-            if (!renderAiOffscreenSync(0u, 0u, std::max(aiRenderSamples, 2u), true)) {
+            if (!renderAiOffscreenSync(0u, 0u, 0u, true)) {
                 return {false, "Render readback failed"};
             }
             std::error_code ec;
@@ -3182,7 +3284,7 @@ int main(int argc, char** argv) {
         {{"points", editor::ArgType::Any, true}, {"linear", editor::ArgType::Bool, false}, {"view", editor::ArgType::Int, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             if (aiLastRenderRgba.empty() || aiLastRenderW == 0u || aiLastRenderH == 0u) {
-                renderAiOffscreenSync(0u, 0u, 2u, true);
+                renderAiOffscreenSync(0u, 0u, 0u, true);
             }
             const bool linear = editor::CommandBus::getArg<bool>(args, "linear") && *editor::CommandBus::getArg<bool>(args, "linear");
             std::vector<std::pair<f64, f64>> pts;
@@ -3273,6 +3375,9 @@ int main(int argc, char** argv) {
         loadSceneFile(mergeFilePath, true);
     }
     scene.evaluateHierarchy(jobs);
+    scene.setSurfaceClonerMeshes(assets.canonical);
+    syncEnabledCameraOnDocumentLoad();
+    lastCameraSyncDocGen = scene.documentGeneration();
 
     // Optional --ai-pipe interactive newline-delimited JSON-RPC stdin/stdout mode!
     if (aiPipeMode) {
@@ -3286,6 +3391,8 @@ int main(int argc, char** argv) {
                 break;
             }
             const std::string resp = editor::executeFrameAiJson(line, cmdBus, scene);
+            scene.setSurfaceClonerMeshes(assets.canonical);
+            scene.evaluateHierarchy(jobs);
             if (scene.hasCadGenerators()) {
                 std::vector<u32> reb;
                 if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn)) {
@@ -3295,9 +3402,9 @@ int main(int argc, char** argv) {
                         assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
                     }
                     for (u32 mi : reb) assets.rebuildMesh(mi);
+                    scene.evaluateHierarchy(jobs);
                 }
             }
-            scene.evaluateHierarchy(jobs);
             std::printf("%s\n", resp.c_str());
             std::fflush(stdout);
         }
@@ -3319,6 +3426,8 @@ int main(int argc, char** argv) {
         if (sf.is_open()) {
             const std::string req((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
             const std::string resp = editor::executeFrameAiJson(req, cmdBus, scene);
+            scene.setSurfaceClonerMeshes(assets.canonical);
+            scene.evaluateHierarchy(jobs);
             if (scene.hasCadGenerators()) {
                 std::vector<u32> reb;
                 if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn)) {
@@ -3328,9 +3437,9 @@ int main(int argc, char** argv) {
                         assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
                     }
                     for (u32 mi : reb) assets.rebuildMesh(mi);
+                    scene.evaluateHierarchy(jobs);
                 }
             }
-            scene.evaluateHierarchy(jobs);
             std::printf("[frameAI] %s\n", resp.c_str());
         } else {
             std::fprintf(stderr, "[frameAI] Failed to open script: %s\n", aiScriptPath.string().c_str());
@@ -3536,6 +3645,8 @@ int main(int argc, char** argv) {
         for (size_t wi = 0; wi < detachedWindows.size();) {
             auto& dw = detachedWindows[wi];
             if (!dw.win || !dw.win->isOpen()) {
+                // Drain GPU BEFORE releasing any in-flight detached viewport targets or path-tracer buffers (BUG-C031)
+                dx12.waitIdle();
                 if (gizmoOwnerWindowId == dw.windowId) {
                     if (gizmo.isDragging()) gizmo.cancelDrag(scene);
                     gizmoOwnerWindowId = 0u;
@@ -4884,6 +4995,7 @@ int main(int argc, char** argv) {
         }
         case ui::EditorHostEvent::ToggleDetachedView:
             if (!detachedWindows.empty()) {
+                dx12.waitIdle();
                 auto& dw = detachedWindows.back();
                 if (gizmoOwnerWindowId == dw.windowId) {
                     if (gizmo.isDragging()) gizmo.cancelDrag(scene);
@@ -6456,6 +6568,10 @@ int main(int argc, char** argv) {
             }
         }
         scene.evaluateHierarchy(jobs);
+        if (scene.documentGeneration() != lastCameraSyncDocGen) {
+            lastCameraSyncDocGen = scene.documentGeneration();
+            syncEnabledCameraOnDocumentLoad();
+        }
         // Sync Camera entity -> Viewport ONLY when entity transform changed externally (Undo/Inspector/Animation), never clobbering user Look-Through nav!
         if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity) &&
             !lookThroughNavActive && scene.transformRevision() != lookThroughSyncedTransRev) {
@@ -6600,7 +6716,7 @@ int main(int argc, char** argv) {
         // Resize all detached viewport render targets BEFORE opening the frame command list
         // (ViewportTargets::resize calls dx12.waitIdle() and destroys old GPU resources).
         for (auto& dw : detachedWindows) {
-            if (!dw.win || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
+            if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
             const u32 dwW = dw.win->width();
             const u32 dwH = dw.win->height();
             if (!dw.quadView) {
@@ -6841,7 +6957,7 @@ int main(int argc, char** argv) {
         render::RenderViewportOptions detVpOpts{};
         detVpOpts.worldLines = worldSplineLines;
         for (auto& dw : detachedWindows) {
-            if (!dw.win || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
+            if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
             const u32 dwW = dw.win->width();
             const u32 dwH = dw.win->height();
             const bool dwUseDxr = render::isRenderShadingMode(dw.shadingMode) && pathTracer.isSupported();
@@ -6979,7 +7095,7 @@ int main(int argc, char** argv) {
         // Defer host events until AFTER command submission & present so GPU buffer/mesh sync never runs mid-command-list!
         std::vector<ui::EditorHostEvent> pendingToolEvents;
         for (auto& tw : detachedToolWindows) {
-            if (!tw.win || tw.win->isMinimized() || tw.win->width() == 0 || tw.win->height() == 0) continue;
+            if (!tw.win || !tw.win->isOpen() || tw.win->isMinimized() || tw.win->width() == 0 || tw.win->height() == 0) continue;
             const u32 twW = tw.win->width();
             const u32 twH = tw.win->height();
             const f32 twScale = tw.win->dpiScale() * userUiScale;
@@ -7005,10 +7121,10 @@ int main(int argc, char** argv) {
         mainWin.present(uiState.vsync);
         streamline.markPresentEnd();
         for (auto& dw : detachedWindows) {
-            if (dw.win && !dw.win->isMinimized()) dw.win->present(false);
+            if (dw.win && dw.win->isOpen() && !dw.win->isMinimized()) dw.win->present(false);
         }
         for (auto& tw : detachedToolWindows) {
-            if (tw.win && !tw.win->isMinimized()) tw.win->present(false);
+            if (tw.win && tw.win->isOpen() && !tw.win->isMinimized()) tw.win->present(false);
         }
 
         // Execute deferred detached tool window events safely outside the GPU command list!

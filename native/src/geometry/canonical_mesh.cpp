@@ -46,20 +46,28 @@ bool detectClosedSolid(const CanonicalMesh& mesh) {
         ec.uses    += 1;
     };
 
+    f64 signedVol6 = 0.0;
     for (size_t t = 0; t < triCount; ++t) {
-        const u64 k0 = posKey(mesh.indices[t * 3 + 0]);
-        const u64 k1 = posKey(mesh.indices[t * 3 + 1]);
-        const u64 k2 = posKey(mesh.indices[t * 3 + 2]);
+        const u32 i0 = mesh.indices[t * 3 + 0];
+        const u32 i1 = mesh.indices[t * 3 + 1];
+        const u32 i2 = mesh.indices[t * 3 + 2];
+        const u64 k0 = posKey(i0);
+        const u64 k1 = posKey(i1);
+        const u64 k2 = posKey(i2);
         addEdge(k0, k1);
         addEdge(k1, k2);
         addEdge(k2, k0);
+        const Vec3d a{mesh.positions[i0].x, mesh.positions[i0].y, mesh.positions[i0].z};
+        const Vec3d b{mesh.positions[i1].x, mesh.positions[i1].y, mesh.positions[i1].z};
+        const Vec3d c{mesh.positions[i2].x, mesh.positions[i2].y, mesh.positions[i2].z};
+        signedVol6 += dot(a, cross(b, c));
     }
 
     u32 openEdges = 0;
     for (const auto& [k, ec] : edges) {
         if (ec.uses < 2 || ec.balance != 0) ++openEdges;
     }
-    return openEdges == 0;
+    return openEdges == 0 && signedVol6 > 0.0;
 }
 
 struct TriKey {

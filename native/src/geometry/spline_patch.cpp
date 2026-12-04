@@ -1692,9 +1692,65 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                 if (nTwist > edgeSubdivs[eid]) edgeSubdivs[eid] = nTwist;
             }
         }
+        // BUG-C011: Propagate CAD edge subdivisions across coupled cell edges so adjacent cells
+        // always sample any shared cage edge with identical step counts (zero T-junctions).
+        for (int iter = 0; iter < 16; ++iter) {
+            bool changed = false;
+            for (const auto& cell : cells) {
+                if (cell.loops.size() != 1) continue;
+                const auto& lp = cell.loops[0];
+                const size_t s = lp.size();
+                if (s == 4) {
+                    const u32 e0 = lp[0].edge, e1 = lp[1].edge, e2 = lp[2].edge, e3 = lp[3].edge;
+                    if (e0 < edgeSubdivs.size() && e2 < edgeSubdivs.size()) {
+                        const u32 m = std::max(edgeSubdivs[e0], edgeSubdivs[e2]);
+                        if (edgeSubdivs[e0] < m) { edgeSubdivs[e0] = m; changed = true; }
+                        if (edgeSubdivs[e2] < m) { edgeSubdivs[e2] = m; changed = true; }
+                    }
+                    if (e1 < edgeSubdivs.size() && e3 < edgeSubdivs.size()) {
+                        const u32 m = std::max(edgeSubdivs[e1], edgeSubdivs[e3]);
+                        if (edgeSubdivs[e1] < m) { edgeSubdivs[e1] = m; changed = true; }
+                        if (edgeSubdivs[e3] < m) { edgeSubdivs[e3] = m; changed = true; }
+                    }
+                } else if (s == 2 || s == 3 || s == 5) {
+                    u32 m = 1u;
+                    for (const auto& r : lp) {
+                        if (r.edge < edgeSubdivs.size()) m = std::max(m, edgeSubdivs[r.edge]);
+                    }
+                    for (const auto& r : lp) {
+                        if (r.edge < edgeSubdivs.size() && edgeSubdivs[r.edge] < m) {
+                            edgeSubdivs[r.edge] = m;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (!changed) break;
+        }
     }
     auto edgeSub = [&](u32 eid) -> u32 {
         return (!isOrganic && eid < edgeSubdivs.size()) ? std::max<u32>(1u, edgeSubdivs[eid]) : subdiv;
+    };
+
+    // BUG-C011: Canonical edge-direction Float64->Float32 boundary evaluator so adjacent cells
+    // traversing a shared cage edge in opposite directions emit bit-identical Float32 positions.
+    auto evalCanonicalEdgePos = [&](const SplineCellEdgeRef& ref, u32 step, u32 totalSteps) -> Vec3f {
+        if (ref.edge >= cage.segments.size()) return {};
+        const auto& seg = cage.segments[ref.edge];
+        if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return {};
+        const u32 canonicalStep = ref.reversed ? (totalSteps - step) : step;
+        if (canonicalStep == 0u) return cage.vertices[seg.a].pos.toFloat();
+        if (canonicalStep >= totalSteps) return cage.vertices[seg.b].pos.toFloat();
+        const Vec3d pa = cage.vertices[seg.a].pos;
+        const Vec3d pb = cage.vertices[seg.b].pos;
+        const f64 ch = length(pb - pa);
+        const bool st = (ch > 1e-12 && length(seg.ha) <= 1e-6 * ch && length(seg.hb) <= 1e-6 * ch);
+        const Vec3d p1 = st ? (pa + (pb - pa) * (1.0 / 3.0)) : (pa + seg.ha);
+        const Vec3d p2 = st ? (pa + (pb - pa) * (2.0 / 3.0)) : (pb + seg.hb);
+        const f64 t = static_cast<f64>(canonicalStep) / static_cast<f64>(totalSteps);
+        const f64 s = 1.0 - t;
+        const Vec3d p = pa * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + pb * (t * t * t);
+        return p.toFloat();
     };
 
     const std::vector<bool> flips = computeClosedCellFlips(cage, cells);
@@ -1789,9 +1845,13 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     for (u32 i = 0; i <= nu; ++i) {
                         const f32 u = static_cast<f32>(i) / static_cast<f32>(nu);
                         const f32 v = static_cast<f32>(j) / static_cast<f32>(nv);
-                        const SurfSample s = isOrganic
-                                                 ? evalOrgQuadCpu(oc0, oc1, oc2, oc3, u, v, flip ? -1.0f : 1.0f)
-                                                 : evalQuadGregory(pkt, u, v);
+                        SurfSample s = isOrganic
+                                           ? evalOrgQuadCpu(oc0, oc1, oc2, oc3, u, v, flip ? -1.0f : 1.0f)
+                                           : evalQuadGregory(pkt, u, v);
+                        if (j == 0)       s.pos = evalCanonicalEdgePos(loop[0], i, nu);
+                        else if (j == nv) s.pos = evalCanonicalEdgePos(loop[2], nu - i, nu);
+                        else if (i == nu) s.pos = evalCanonicalEdgePos(loop[1], j, nv);
+                        else if (i == 0)  s.pos = evalCanonicalEdgePos(loop[3], nv - j, nv);
 
                         const f64 u0 = arcB[i], u1 = arcT[i], v0 = arcL[j], v1 = arcR[j];
                         const f64 du = u1 - u0, dv = v1 - v0;
@@ -1837,9 +1897,12 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                         const f32 w1 = static_cast<f32>(i) / static_cast<f32>(nTri);
                         const f32 w2 = static_cast<f32>(j) / static_cast<f32>(nTri);
                         const f32 w0 = std::max(0.0f, 1.0f - w1 - w2);
-                        const SurfSample s = isOrganic
-                                                 ? evalOrgTriCpu(tc0, tc1, tc2, w1, w2, flip ? -1.0f : 1.0f)
-                                                 : evalTriGregory(pkt, w1, w2);
+                        SurfSample s = isOrganic
+                                           ? evalOrgTriCpu(tc0, tc1, tc2, w1, w2, flip ? -1.0f : 1.0f)
+                                           : evalTriGregory(pkt, w1, w2);
+                        if (j == 0)            s.pos = evalCanonicalEdgePos(loop[0], i, nTri);
+                        else if (i + j == nTri) s.pos = evalCanonicalEdgePos(loop[1], j, nTri);
+                        else if (i == 0)       s.pos = evalCanonicalEdgePos(loop[2], nTri - j, nTri);
                         const Vec2f uv{
                             w0 * cUV[0].x + w1 * cUV[1].x + w2 * cUV[2].x,
                             w0 * cUV[0].y + w1 * cUV[1].y + w2 * cUV[2].y
@@ -1878,8 +1941,9 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                 if (nPent == 1) {
                     u32 cv[5]{};
                     for (int k = 0; k < 5; ++k) {
-                        cv[k] = pushVertex(evalPentSample(kPentVX[k], kPentVY[k]),
-                                           evalPentMVC(kPentVX[k], kPentVY[k], cUV), true);
+                        SurfSample samp = evalPentSample(kPentVX[k], kPentVY[k]);
+                        samp.pos = evalCanonicalEdgePos(loop[k], 0u, 1u);
+                        cv[k] = pushVertex(samp, evalPentMVC(kPentVX[k], kPentVY[k], cUV), true);
                     }
                     for (int k = 0; k < 5; ++k) {
                         emitTri(cv[k], cv[(k + 1) % 5], vC, flip, 4u);
@@ -1906,7 +1970,10 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                                 const f32 ft = static_cast<f32>(t) / static_cast<f32>(M);
                                 const f32 x = (1.0f - fs) * (1.0f - ft) * kPentVX[k] + fs * (1.0f - ft) * mX[k] + (1.0f - fs) * ft * mX[prev];
                                 const f32 y = (1.0f - fs) * (1.0f - ft) * kPentVY[k] + fs * (1.0f - ft) * mY[k] + (1.0f - fs) * ft * mY[prev];
-                                g[t * m1 + s] = pushVertex(evalPentSample(x, y), evalPentMVC(x, y, cUV), t == 0 || s == 0);
+                                SurfSample samp = evalPentSample(x, y);
+                                if (t == 0)      samp.pos = evalCanonicalEdgePos(loop[k], s, nPent);
+                                else if (s == 0) samp.pos = evalCanonicalEdgePos(loop[prev], nPent - t, nPent);
+                                g[t * m1 + s] = pushVertex(samp, evalPentMVC(x, y, cUV), t == 0 || s == 0);
                             }
                         }
                         for (u32 t = 0; t < M; ++t) {
@@ -1937,7 +2004,9 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                                 const f32 f = static_cast<f32>(j) / static_cast<f32>(segs);
                                 const f32 x = sc * (kPentVX[k] + (kPentVX[nk] - kPentVX[k]) * f);
                                 const f32 y = sc * (kPentVY[k] + (kPentVY[nk] - kPentVY[k]) * f);
-                                ring.verts.push_back(pushVertex(evalPentSample(x, y), evalPentMVC(x, y, cUV), r == R));
+                                SurfSample samp = evalPentSample(x, y);
+                                if (r == R) samp.pos = evalCanonicalEdgePos(loop[k], j, segs);
+                                ring.verts.push_back(pushVertex(samp, evalPentMVC(x, y, cUV), r == R));
                             }
                         }
                         rings.push_back(std::move(ring));
@@ -1991,8 +2060,12 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                         cUV[0].y + (cUV[1].y - cUV[0].y) * u + (v - 0.5f) * 0.25f * std::sin(kPiF * u)
                     };
                 };
-                const u32 vStart = pushVertex(evalDigSample(0.0f, 0.5f), uvDig(0.0f, 0.5f), true);
-                const u32 vEnd   = pushVertex(evalDigSample(1.0f, 0.5f), uvDig(1.0f, 0.5f), true);
+                SurfSample sStart = evalDigSample(0.0f, 0.5f);
+                sStart.pos = evalCanonicalEdgePos(loop[0], 0u, nDig);
+                SurfSample sEnd = evalDigSample(1.0f, 0.5f);
+                sEnd.pos = evalCanonicalEdgePos(loop[0], nDig, nDig);
+                const u32 vStart = pushVertex(sStart, uvDig(0.0f, 0.5f), true);
+                const u32 vEnd   = pushVertex(sEnd, uvDig(1.0f, 0.5f), true);
                 if (nDig == 1) {
                     const u32 vm = pushVertex(evalDigSample(0.5f, 0.5f), uvDig(0.5f, 0.5f), false);
                     emitTri(vStart, vEnd, vm, flip, 4u);
@@ -2004,7 +2077,10 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                         const f32 u = static_cast<f32>(i) / static_cast<f32>(nDig);
                         for (u32 j = 0; j <= M; ++j) {
                             const f32 v = static_cast<f32>(j) / static_cast<f32>(M);
-                            col[j] = pushVertex(evalDigSample(u, v), uvDig(u, v), j == 0 || j == M);
+                            SurfSample samp = evalDigSample(u, v);
+                            if (j == 0)      samp.pos = evalCanonicalEdgePos(loop[0], i, nDig);
+                            else if (j == M) samp.pos = evalCanonicalEdgePos(loop[1], nDig - i, nDig);
+                            col[j] = pushVertex(samp, uvDig(u, v), j == 0 || j == M);
                         }
                         cols.push_back(std::move(col));
                     }
@@ -2028,11 +2104,9 @@ bool evaluateSplinePatch(const SplineCageData& cage,
             std::vector<Vec3f> ringPos;
             ringPos.reserve(loop.size() * subdiv);
             for (const auto& r : loop) {
-                const auto cp = loadNormalizedEdge(cage, r.edge, r.reversed);
                 const u32 es = edgeSub(r.edge);
                 for (u32 k = 0; k < es; ++k) {
-                    const f32 t = static_cast<f32>(k) / static_cast<f32>(es);
-                    ringPos.push_back(bezEval(cp[0], cp[1], cp[2], cp[3], t));
+                    ringPos.push_back(evalCanonicalEdgePos(r, k, es));
                 }
             }
             if (ringPos.size() < 3) continue;

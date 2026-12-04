@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <string_view>
 #include <unordered_map>
@@ -1275,6 +1276,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
     scene.collectEvaluatedOccurrences(occs, false);
 
     std::ostringstream data;
+    data << std::setprecision(15);
     u32 nextId = 1;
     auto allocId = [&]() -> u32 { return nextId++; };
 

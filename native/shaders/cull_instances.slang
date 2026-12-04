@@ -45,11 +45,11 @@ inline bool isMeshletVisible(GpuInstanceData inst,
 
     if (!frustumTestSphere(centerRel, worldRad)) return false;
 
-    // Exact normal-cone backface culling (singularity-free formula from meshoptimizer; closed solids in perspective only)
+    // Exact normal-cone backface culling (conservative bounding-sphere bound; closed solids in perspective only)
     if (!isOrthoCamera() && closedSolid && uniformPos && ml.coneCutoff < 0.99f) {
         float3 coneAxisWorld = normalize(transformVectorWorld(inst, ml.coneAxis));
         float dist = length(centerRel);
-        if (dot(centerRel, coneAxisWorld) >= ml.coneCutoff * dist + worldRad) {
+        if (dot(centerRel, coneAxisWorld) >= ml.coneCutoff * dist + worldRad * (1.0f + max(ml.coneCutoff, 0.0f))) {
             return false;
         }
     }

@@ -1,5 +1,5 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 04 dec 17:45',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 04 dec 22:55',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
 const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg","frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
 const local=path=>{const url=new URL(path,ROOT);if(url.origin!==self.location.origin||!url.href.startsWith(ROOT))throw Error('Invalid offline resource');return url.href;};
@@ -35,6 +35,16 @@ self.addEventListener('install',event=>event.waitUntil((async()=>{
   await Promise.all(CORE.filter(path=>path!=='index.html').map(async path=>{
     const url=local(path);await cache.put(url,await download(url));
   }));
+  // Pre-warm the shared plugin icon manifest and tiny SVG icons (non-CORE so offline startup never fails with ERR_FAILED, BUG-C027).
+  try{
+    const iconsUrl=local('plugins/icons.json'),iconsRes=await download(iconsUrl);
+    const rows=await iconsRes.clone().json();
+    await cache.put(iconsUrl,iconsRes);
+    if(Array.isArray(rows))await Promise.all(rows.map(async row=>{
+      if(!row||typeof row.icon!=='string'||!row.icon.endsWith('.svg'))return;
+      const u=local('plugins/'+row.icon);await cache.put(u,await download(u));
+    }));
+  }catch{}
   await cache.put(SHELL,response);await self.skipWaiting();
 })()));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{

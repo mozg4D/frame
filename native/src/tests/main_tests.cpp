@@ -2972,9 +2972,13 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         CHECK(spline_edit::convertMeshToSplinePatch(cleanCube, patchCage, 44.0f), "convertMeshToSplinePatch succeeded on cube");
         CHECK(patchCage.sourceCells.size() == 6 && patchCage.segments.size() == 12,
               "Cube recognized as 6 quad cells and 12 crease boundary edges");
-        u32 hardEdges = 0;
-        for (const auto& s : patchCage.segments) if (s.boundary) ++hardEdges;
-        CHECK(hardEdges == 12, "All 12 90-deg cube edges marked boundary=true");
+        u32 hardEdges = 0, openBoundaryEdges = 0;
+        for (const auto& s : patchCage.segments) {
+            if (!s.soft) ++hardEdges;
+            if (s.boundary) ++openBoundaryEdges;
+        }
+        CHECK(hardEdges == 12 && openBoundaryEdges == 0,
+              "All 12 90-deg cube edges marked hard crease (soft=false) without open boundary=true");
         CanonicalMesh evalMesh{};
         CHECK(evaluateSplinePatch(patchCage, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 4}, evalMesh),
               "Evaluated SplinePatch from converted mesh");

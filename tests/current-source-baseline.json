@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 04 dec 17:45",
+  "version": "2026 04 dec 22:55",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -547,12 +547,12 @@
   },
   "files": {
     "frame-sw.js": {
-      "bytes": 5468,
-      "sha256": "c70fe487f8d9094ec342df4d399df4a9a6662087148811d366a238848aa47738"
+      "bytes": 6021,
+      "sha256": "9829aabfbca908aed9f6d583c4c9c58720aff5dee9c1a2e514719e488fda8849"
     },
     "index.html": {
-      "bytes": 4806680,
-      "sha256": "c2db28ecc1b12fca7ae77b2c94119cf3f2dd0431b7797c728380cf6f52608b7d"
+      "bytes": 4820485,
+      "sha256": "d0c60d56a283932c19d1716f72c542f0e6c8b8b1e2a87aaa243e9dcc4ab9eecd"
     },
     "plugins/index.json": {
       "bytes": 266,
