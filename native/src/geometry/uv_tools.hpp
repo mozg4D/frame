@@ -104,4 +104,11 @@ bool transformUvSelection(CanonicalMesh& mesh,
 // Re-packs existing UV islands tightly into [0,1]^2 preserving their shapes & relative texel density!
 bool packUvIslands(CanonicalMesh& mesh, f32 margin = 0.012f);
 
+// Renders crisp UV wireframe layout template into RGBA8 pixel buffer (suitable for PNG export / uv.renderTemplate)
+bool renderUvTemplateRgba(const CanonicalMesh& mesh,
+                          u32 width,
+                          u32 height,
+                          std::vector<u8>& outRgba,
+                          bool transparentBg = false);
+
 } // namespace frame::uv_tools

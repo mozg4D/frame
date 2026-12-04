@@ -349,6 +349,7 @@ void MaterialSystem::clearTextures() {
         ctx_->destroyTexture(tex);
     }
     texturesByGuid_.clear();
+    textureAlphaKindByGuid_.clear();
     for (auto& [uid, tex] : derivedNormalsByGuid_) {
         ctx_->destroyTexture(tex);
     }
@@ -534,6 +535,24 @@ u32 MaterialSystem::ensureTextureUploaded(const TextureAssetRecord& asset, const
         return kInvalidU32;
     }
 
+    // Detect RGBA alpha profile for Auto alphaMode (0=Opaque, 1=BinaryCutout, 2=SoftBlend)
+    u8 alphaKind = 0u;
+    {
+        bool anyTransparent = false;
+        bool anyMidAlpha    = false;
+        const size_t pxCount = static_cast<size_t>(decoded.width) * decoded.height;
+        const size_t step = std::max<size_t>(1, pxCount / 65536u);
+        for (size_t i = 0; i < pxCount; i += step) {
+            const u8 a = decoded.pixels[i * 4u + 3u];
+            if (a < 250u) {
+                anyTransparent = true;
+                if (a > 16u) anyMidAlpha = true;
+            }
+        }
+        if (anyTransparent) alphaKind = anyMidAlpha ? 2u : 1u;
+    }
+    textureAlphaKindByGuid_[asset.uid] = alphaKind;
+
     // Clamp massive textures safely to DX12 16384 limit (all normal 1K..8K textures stay full-res)
     auto mips = generateMipChainRgba8(decoded);
     if (mips.empty()) return kInvalidU32;
@@ -661,6 +680,8 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
     }
 
     std::vector<GpuMaterial> packed(std::max<u32>(materialCount_, 1u));
+    hasTransparentMaterials_ = false;
+    hasAlphaCutoutMaterials_ = false;
     for (u32 i = 0; i < materialCount_; ++i) {
         const MaterialRecord& m = mats[i];
         GpuMaterial gm{};
@@ -702,11 +723,25 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
                 anyMap = true;
             }
         }
+        // Auto alphaMode (0): auto-link RGBA color texture alpha when present and no separate opacity map overrides it!
+        u32 effAlphaMode = m.alphaMode;
+        if (effAlphaMode == 0u && gm.mapSrv0[0] != kInvalidU32 && gm.mapSrv0[1] == kInvalidU32 && m.mapAssets[kMapColor] < assets.size()) {
+            if (auto ait = textureAlphaKindByGuid_.find(assets[m.mapAssets[kMapColor]].uid); ait != textureAlphaKindByGuid_.end()) {
+                if (ait->second == 1u)      effAlphaMode = 2u; // Binary alpha -> Cutout
+                else if (ait->second == 2u) effAlphaMode = 3u; // Soft alpha -> Blend
+            }
+        }
+        gm.alphaNormalParams.x = static_cast<f32>(effAlphaMode);
+        const bool isCutout = (effAlphaMode == 2u) && (gm.mapSrv0[0] != kInvalidU32 || gm.mapSrv0[1] != kInvalidU32);
+        const bool isTrans  = !isCutout && (effAlphaMode != 1u) &&
+                              (m.opac > 0.5 || effAlphaMode == 3u || gm.mapSrv0[1] != kInvalidU32);
+        if (isTrans)  hasTransparentMaterials_ = true;
+        if (isCutout) hasAlphaCutoutMaterials_ = true;
         gm.channels[0] = m.opacityChannel;
         gm.channels[1] = m.roughChannel;
         gm.channels[2] = m.metalChannel;
         gm.channels[3] = m.aoChannel;
-        gm.flags[0]    = anyMap ? 1u : 0u;
+        gm.flags[0]    = (anyMap ? 1u : 0u) | (isTrans ? 2u : 0u) | (isCutout ? 4u : 0u);
         packed[i] = gm;
     }
 

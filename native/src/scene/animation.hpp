@@ -5,11 +5,13 @@
 #include "core/types.hpp"
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace frame {
 
 class SceneStore;
+struct CanonicalMesh;
 
 enum class AnimChannelKind : u8 {
     PosX = 0,
@@ -27,6 +29,7 @@ enum class AnimChannelKind : u8 {
     MatRough       = 12,
     MatMetal       = 13,
     MatOpac        = 14,
+    CustomProperty = 15, // Generic property path (e.g. "morph.0", "camera.fov", "plant.growth", "lathe.angle")
 };
 
 inline const char* animChannelName(AnimChannelKind ch) {
@@ -46,6 +49,7 @@ inline const char* animChannelName(AnimChannelKind ch) {
     case AnimChannelKind::MatRough:       return "Mat.Rough";
     case AnimChannelKind::MatMetal:       return "Mat.Metal";
     case AnimChannelKind::MatOpac:        return "Mat.Opac";
+    case AnimChannelKind::CustomProperty: return "Prop";
     }
     return "Ch";
 }
@@ -69,10 +73,26 @@ struct AnimationTrack {
     Guid128               targetGuid{};
     AnimChannelKind       channel = AnimChannelKind::PosX;
     std::vector<Keyframe> keys;
+    std::string           propertyPath; // Populated when channel == AnimChannelKind::CustomProperty
 
     void recomputeAutoTangents();
     f64  evaluate(f64 frame) const;
     bool hasKeyNear(f64 frame, f64 tol = 0.25) const;
+};
+
+// Keyframed point/vertex deformation track for polygon meshes & spline cages
+struct PointDeformKey {
+    f64                frame  = 0.0;
+    InterpMode         interp = InterpMode::Linear;
+    std::vector<Vec3f> positions;
+};
+
+struct PointDeformTrack {
+    Guid128                     targetGuid{};
+    bool                        isSpline = false;
+    std::vector<PointDeformKey> keys;
+
+    bool evaluate(f64 frame, std::vector<Vec3f>& outPos) const;
 };
 
 struct TimelineState {
@@ -93,26 +113,36 @@ public:
     TimelineState&       timeline() { return timeline_; }
     const TimelineState& timeline() const { return timeline_; }
 
-    bool hasTracks() const { return !tracks_.empty(); }
-    const std::vector<AnimationTrack>& tracks() const { return tracks_; }
-    std::vector<AnimationTrack>&       tracksMut() { ++revision_; return tracks_; }
-    u64                                revision() const { return revision_; }
+    bool hasTracks() const { return !tracks_.empty() || !pointTracks_.empty(); }
+    const std::vector<AnimationTrack>&   tracks() const { return tracks_; }
+    std::vector<AnimationTrack>&         tracksMut() { ++revision_; return tracks_; }
+    const std::vector<PointDeformTrack>& pointTracks() const { return pointTracks_; }
+    std::vector<PointDeformTrack>&       pointTracksMut() { ++revision_; return pointTracks_; }
+    u64                                  revision() const { return revision_; }
 
-    AnimationTrack*       findTrack(Guid128 target, AnimChannelKind ch);
-    const AnimationTrack* findTrack(Guid128 target, AnimChannelKind ch) const;
+    AnimationTrack*       findTrack(Guid128 target, AnimChannelKind ch, std::string_view propertyPath = {});
+    const AnimationTrack* findTrack(Guid128 target, AnimChannelKind ch, std::string_view propertyPath = {}) const;
 
     // Keyframe mutators (low-level, no Undo)
-    void setKey(Guid128 target, AnimChannelKind ch, f64 frame, f64 value, InterpMode interp = InterpMode::CubicBezier);
-    bool removeKey(Guid128 target, AnimChannelKind ch, f64 frame, f64 tol = 0.25);
-    bool setKeyInterpolation(Guid128 target, AnimChannelKind ch, f64 frame, InterpMode interp, f64 tol = 0.25);
+    void setKey(Guid128 target, AnimChannelKind ch, f64 frame, f64 value, InterpMode interp = InterpMode::CubicBezier, std::string_view propertyPath = {});
+    void setPropertyKey(Guid128 target, std::string_view propertyPath, f64 frame, f64 value, InterpMode interp = InterpMode::CubicBezier) {
+        setKey(target, AnimChannelKind::CustomProperty, frame, value, interp, propertyPath);
+    }
+    bool removeKey(Guid128 target, AnimChannelKind ch, f64 frame, f64 tol = 0.25, std::string_view propertyPath = {});
+    bool setKeyInterpolation(Guid128 target, AnimChannelKind ch, f64 frame, InterpMode interp, f64 tol = 0.25, std::string_view propertyPath = {});
+    void setPointDeformKey(Guid128 target, bool isSpline, f64 frame, std::vector<Vec3f> positions, InterpMode interp = InterpMode::Linear);
     void removeAllTracksFor(Guid128 target);
 
     // High-level SceneStore Undo-aware authoring (preserves current playhead on Undo/Redo per Frame contract!)
     bool setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f64 frame, InterpMode interp = InterpMode::CubicBezier);
+    bool setSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, f64 value, std::string_view propertyPath = {});
+    bool deleteSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::string_view propertyPath = {});
     bool deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityId id, f64 frame);
 
     // Evaluates all animated channels into SceneStore at `frame` (returns true if any entity/generator/material changed)
     bool evaluateIntoScene(SceneStore& scene, f64 frame);
+    // Evaluates keyframed point deformation tracks onto CanonicalMesh / SplineCageData at `frame`
+    bool evaluatePointDeforms(SceneStore& scene, std::vector<CanonicalMesh>& meshes, f64 frame, std::vector<u32>* outRebuiltMeshes = nullptr);
 
     // Advances fixed-60fps playback by `dtSec` and evaluates active tracks into SceneStore
     bool advancePlayback(SceneStore& scene, f64 dtSec);
@@ -122,7 +152,8 @@ public:
                                 EntityId id,
                                 u32 samples,
                                 std::vector<Vec3d>& outWorldPts,
-                                std::vector<Vec3d>& outKeyWorldPts) const;
+                                std::vector<Vec3d>& outKeyWorldPts,
+                                std::vector<f64>* outKeyFrames = nullptr) const;
 
     // Navigation helpers for Timeline UI
     std::vector<f64> collectKeyFrames(Guid128 filterTarget = {}) const;
@@ -130,9 +161,10 @@ public:
     f64              findPrevKeyFrame(f64 fromFrame, Guid128 filterTarget = {}) const;
 
 private:
-    TimelineState               timeline_{};
-    std::vector<AnimationTrack> tracks_;
-    u64                         revision_ = 1;
+    TimelineState                 timeline_{};
+    std::vector<AnimationTrack>   tracks_;
+    std::vector<PointDeformTrack> pointTracks_;
+    u64                           revision_ = 1;
 };
 
 } // namespace frame

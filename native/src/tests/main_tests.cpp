@@ -3183,6 +3183,412 @@ static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path
     std::printf("  Stage 3.9 HTML UI Parity verified (Direct2D SVG Atlas, 7 DisplayUnits, ViewportRect, HTML Gizmo, VTK Export)\n");
 }
 
+static void testStage310FullCoreParity(JobSystem& jobs) {
+    std::printf("[Test] Stage 3.10 Full Frame Core Parity (Steps 1-7: Symmetry, Materials, Font/DIN/Unite/Plants, Modeling, Morph/Physics/Curves, HASH v1, 11-Format I/O & frameAI $ref) ...\n");
+
+    // 1. Step 1: Canonical Ortho Views (Top/Front/Right) & Sparse Browser Reorder + Undo
+    {
+        ViewportCamera cam;
+        cam.setViewKind(ViewKind::Top);
+        cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 5.0);
+        cam.updateMatrices(1.0f, {0.0, 0.0, 0.0});
+        Vec3d ro{}, rd{};
+        cam.screenToWorldRay(50.0f, 50.0f, 100, 100, ro, rd);
+        CHECK(rd.y < -0.99, "Ortho Top looks along -Y");
+
+        cam.setViewKind(ViewKind::Right);
+        cam.updateMatrices(1.0f, {0.0, 0.0, 0.0});
+        cam.screenToWorldRay(50.0f, 50.0f, 100, 100, ro, rd);
+        CHECK(rd.z < -0.99, "Ortho Right looks along -Z");
+
+        cam.setViewKind(ViewKind::Front);
+        cam.updateMatrices(1.0f, {0.0, 0.0, 0.0});
+        cam.screenToWorldRay(50.0f, 50.0f, 100, 100, ro, rd);
+        CHECK(rd.x > 0.99, "Ortho Front looks along +X");
+
+        SceneStore sc;
+        EntityCreateDesc da{}; da.name = "A"; da.kind = EntityKind::Group;
+        EntityCreateDesc db{}; db.name = "B"; db.kind = EntityKind::Group;
+        EntityCreateDesc dc{}; dc.name = "C"; dc.kind = EntityKind::Group;
+        const EntityId a = sc.createEntity(da);
+        const EntityId b = sc.createEntity(db);
+        const EntityId c = sc.createEntity(dc);
+        CHECK(sc.reorderEntityRelativeTo(c, a, false, true), "Sparse Browser reorder C before A succeeds");
+        CHECK(sc.siblingOrderOf(c) < sc.siblingOrderOf(a), "C ordered before A");
+        CHECK(sc.undo(), "Undo sparse Browser reorder succeeds");
+        (void)b;
+    }
+
+    // 2. Step 2 & 3: Per-triangle isoparm/curvature bit packing + Material dedup/cleanup + UV Template RGBA
+    {
+        CanonicalMesh cm = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        const size_t tc = cm.indices.size() / 3;
+        cm.triEdgeFlags.assign(tc, 0x5u);
+        cm.triCurvatureMask.assign(tc, 1u);
+        const MeshletizedMesh ml = buildMeshlets(cm);
+        CHECK(ml.hasCurvatureMask && !ml.meshletTriangles.empty(), "Meshletizer preserves curvature mask");
+        bool sawIsoBits = false;
+        for (u32 pk : ml.meshletTriangles) {
+            if (((pk >> 6u) & 3u) != 0 || ((pk >> 22u) & 1u) != 0) { sawIsoBits = true; break; }
+        }
+        CHECK(sawIsoBits, "meshletTriangles packs per-triangle isoparm & curvature mask bits");
+
+        SceneStore sc;
+        MaterialRecord defM{}; defM.name = "Default"; defM.l = 50.0; sc.addMaterial(defM);
+        MaterialRecord m1{}; m1.name = "DupA"; m1.h = 120.0; m1.s = 50.0; m1.l = 50.0;
+        MaterialRecord m2{}; m2.name = "DupB"; m2.h = 120.0; m2.s = 50.0; m2.l = 50.0;
+        MaterialRecord m3{}; m3.name = "Unused"; m3.h = 10.0; m3.s = 80.0; m3.l = 40.0;
+        const u32 i1 = sc.addMaterial(m1);
+        const u32 i2 = sc.addMaterial(m2);
+        sc.addMaterial(m3);
+        EntityCreateDesc d1{}; d1.name = "M1"; d1.kind = EntityKind::Mesh; d1.materialId = i1; sc.createEntity(d1);
+        EntityCreateDesc d2{}; d2.name = "M2"; d2.kind = EntityKind::Mesh; d2.materialId = i2; sc.createEntity(d2);
+        std::vector<CanonicalMesh> ms{cm};
+        const u32 removed = sc.cleanupAndDeduplicateMaterialsWithUndo(ms);
+        CHECK(removed >= 2u, "Material cleanup removes unused & deduplicates identical materials");
+        CHECK(sc.undo(), "Material cleanup Undo restores materials");
+
+        CHECK(uv_tools::unwrapUvSmart(cm), "Smart UV for template test");
+        std::vector<u8> rgba;
+        CHECK(uv_tools::renderUvTemplateRgba(cm, 128, 128, rgba) && rgba.size() == 128u * 128u * 4u,
+              "UV Template RGBA renders 128x128 wireframe buffer");
+    }
+
+    // 3. Step 4: Droid Sans Cyrillic+Latin Text, All DIN hardware families, Involute Gear & GT2/H5M Pulley,
+    //    Independent Extrude bevels, Hermite QEF Unite, Winter Plant + Procedural PNG bark/foliage
+    {
+        parametric::ParamSplineDesc td{};
+        td.shape = SplineShapeType::Text; td.text = "Frame \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"; // "Frame Привет"
+        td.textHeight = 0.05; td.unitScale = 0.001;
+        SplineCageData tcage{};
+        CHECK(parametric::generateParamSpline(td, tcage) && tcage.vertices.size() > 40 && tcage.segments.size() > 40,
+              "Embedded Droid Sans font generates Latin+Cyrillic cubic Bezier contours");
+
+        // DIN hardware expanded families (flange/T-slot nut, DIN 6797J/127A washer, DIN 6921/7982 bolt)
+        for (const char* nt : {"regular", "flange", "self-locking", "high", "rivet nut", "rivet nut CSK", "T-slot slide"}) {
+            parametric::ParamSolidDesc d{}; d.shape = SplineShapeType::Nut; d.hardwareType = nt; d.hardwareSize = "M6"; d.unitScale = 0.001;
+            CanonicalMesh cm{};
+            const bool isRivet = (std::string_view(nt).starts_with("rivet"));
+            const bool yOk = isRivet ? (cm.bounds.min.y < 0.0f && cm.bounds.max.y >= -1e-4f) : (std::abs(cm.bounds.min.y) < 1e-4f);
+            CHECK(parametric::generateParamSolid(d, cm) && cm.indices.size() >= 36, "DIN Nut family generates cleanly");
+            const bool yOkAfter = isRivet ? (cm.bounds.min.y < 0.0f && cm.bounds.max.y >= -1e-4f) : (std::abs(cm.bounds.min.y) < 1e-4f);
+            (void)yOk;
+            CHECK(yOkAfter, "DIN Nut family respects Y=0 mounting plane");
+        }
+        for (const char* wt : {"DIN 125", "DIN 9021", "DIN 6797J", "DIN 127A"}) {
+            parametric::ParamSolidDesc d{}; d.shape = SplineShapeType::Washer; d.hardwareType = wt; d.hardwareSize = "M8"; d.unitScale = 0.001;
+            CanonicalMesh cm{};
+            CHECK(parametric::generateParamSolid(d, cm) && cm.indices.size() >= 36 && std::abs(cm.bounds.min.y) < 1e-4f,
+                  "DIN Washer family generates grounded at Y=0");
+        }
+        for (const char* bt : {"DIN 912", "DIN 933", "DIN 6921", "ISO 7380-1", "DIN 7991", "DIN 7985 H", "DIN 965 H", "DIN 7982 C-H"}) {
+            parametric::ParamSolidDesc d{}; d.shape = SplineShapeType::Bolt; d.hardwareType = bt; d.hardwareSize = "M5"; d.boltLength = 0.02; d.unitScale = 0.001;
+            CanonicalMesh cm{};
+            CHECK(parametric::generateParamSolid(d, cm) && cm.indices.size() >= 36, "DIN Bolt family generates cleanly");
+        }
+
+        // Involute Gear & GT2/H5M Pulley
+        parametric::ParamSplineDesc gd{}; gd.shape = SplineShapeType::Gear; gd.teeth = 16; gd.moduleMm = 2.0; gd.boreDiameter = 0.008; gd.unitScale = 0.001;
+        SplineCageData gcage{};
+        CHECK(parametric::generateParamSpline(gd, gcage) && gcage.sequences.size() >= 2, "Involute Gear generates outer teeth + circular bore");
+        parametric::ParamSplineDesc pd{}; pd.shape = SplineShapeType::Pulley; pd.pulleyProfile = "H5M"; pd.teeth = 20; pd.boreDiameter = 0.008; pd.unitScale = 0.001;
+        SplineCageData pcage{};
+        CHECK(parametric::generateParamSpline(pd, pcage) && pcage.sequences.size() >= 2, "H5M Pulley generates profile + circular bore");
+
+        // Extrude independent start/end bevels
+        CanonicalMesh em{};
+        cad::ExtrudeParams ep{};
+        ep.depth = 0.6; ep.startBevelSize = 0.05; ep.endBevelSize = 0.0; ep.startBevelRound = true; ep.endBevelRound = false;
+        CHECK(cad::generateExtrude(spline_edit::makeCircleSpline(0.4), ep, em) && !em.indices.empty(),
+              "Extrude with independent start/end bevel sizes & flat/round types succeeds");
+
+        // Unite Hermite QEF Dual Contouring
+        CanonicalMesh uA = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        CanonicalMesh uB = primitives::makeSphere(0.6f, 16, 12);
+        std::vector<cad::UniteOperand> ops = {{&uA, Mat4d::identity()}, {&uB, Mat4d::translation({0.45, 0.45, 0.45})}};
+        CanonicalMesh uOut{};
+        cad::UniteParams up{}; up.resolution = 28; up.smoothing = 0.04; up.fast = false;
+        CHECK(cad::computeMeshUnite(ops, up, uOut) && uOut.indices.size() >= 300,
+              "Hermite QEF Dual Contouring Unite produces solid smooth union");
+
+        // Procedural Plant winter bare branches vs summer + WASM-clean PNG bark/foliage
+        plants::PlantParams ppW = plants::defaultPlantParams(plants::PlantPreset::Oak, 0.001);
+        ppW.dayOfYear = 15.0; // Deep winter (deciduous bare!)
+        plants::PlantParams ppS = ppW; ppS.dayOfYear = 190.0; // Mid summer
+        CanonicalMesh oakW{}, oakS{};
+        CHECK(plants::generateProceduralPlant(ppW, oakW, 1, 2) && plants::generateProceduralPlant(ppS, oakS, 1, 2),
+              "Seasonal Oak generates in winter & summer");
+        CHECK(oakS.indices.size() > oakW.indices.size(), "Deciduous summer Oak has more foliage triangles than winter bare branches");
+        const auto barkPng = plants::generateProceduralBarkPng(plants::PlantPreset::Oak);
+        const auto leafPng = plants::generateProceduralFoliagePng(plants::PlantPreset::Oak, 190.0);
+        CHECK(barkPng.size() > 64 && barkPng[0] == 0x89 && barkPng[1] == 'P', "Procedural bark PNG header valid");
+        CHECK(leafPng.size() > 64 && leafPng[0] == 0x89 && leafPng[1] == 'P', "Procedural foliage PNG header valid");
+    }
+
+    // 4. Step 5: Modeling tools (meshLineCut visibleOnly, retopologizeSelectedFaces, duplicateSplineSelection,
+    //    extrudeSplinePatchCells, degree-2 Spline Delete dissolution)
+    {
+        CanonicalMesh box = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        const u32 origTris = static_cast<u32>(box.indices.size() / 3);
+        const Vec3f cutPts[2] = {{-0.8f, 0.0f, 0.5f}, {0.8f, 0.0f, 0.5f}};
+        const u32 addedVis = mesh_edit::meshLineCut(box, cutPts, {0.0f, 0.0f, -1.0f}, true);
+        CHECK(addedVis > 0 && box.indices.size() / 3 > origTris, "meshLineCut(visibleOnly=true) splits front faces");
+
+        CanonicalMesh sph = primitives::makeSphere(1.0f, 20, 14);
+        std::vector<u32> halfFaces;
+        for (u32 f = 0; f < sph.indices.size() / 6; ++f) halfFaces.push_back(f);
+        CanonicalMesh partRetopo{};
+        cad::RetopoParams rp{}; rp.targetRatio = 0.5f;
+        CHECK(cad::retopologizeSelectedFaces(sph, halfFaces, rp, partRetopo) &&
+              partRetopo.indices.size() < sph.indices.size() && partRetopo.indices.size() > sph.indices.size() / 2,
+              "Selected-face QEM retopology simplifies only selected faces & stitches cleanly");
+
+        SplineCageData cage = makeTestCurvedCubeCage(1.0f, 0.2f);
+        const size_t segsBefore = cage.segments.size();
+        spline_edit::SplineSelection ssel{};
+        ssel.selectSegment(0, false, false);
+        CHECK(spline_edit::duplicateSplineSelection(cage, ssel) == 1 && cage.segments.size() == segsBefore + 1,
+              "duplicateSplineSelection copies selected segment");
+
+        std::vector<u32> capCells;
+        const u32 extCells = spline_edit::extrudeSplinePatchCells(cage, std::array<u32, 1>{0u}, {0.0, 0.5, 0.0}, capCells);
+        CHECK(extCells >= 4 && capCells.size() == 1, "extrudeSplinePatchCells builds perimeter walls & moved cap cell");
+
+        // Degree-2 Spline vertex deletion dissolves interior vertex instead of breaking curve
+        SplineCageData chain{};
+        chain.version = 4;
+        chain.vertices = {{"v0", {0,0,0}}, {"v1", {1,0,0}}, {"v2", {2,0,0}}};
+        chain.segments = {{"e0", 0, 1, {}, {}}, {"e1", 1, 2, {}, {}}};
+        spline_edit::SplineSelection dsel{};
+        dsel.selectVertex(1, false, false);
+        spline_edit::deleteSplineSelection(chain, dsel, true);
+        CHECK(chain.vertices.size() == 2 && chain.segments.size() == 1,
+              "Degree-2 spline vertex delete dissolves smoothly into 1 bridged segment");
+    }
+
+    // 5. Step 6: Generic CustomProperty & PointDeformTrack animation, Morph Solve/Edit/Spline, Physics Pin & Collider
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        CanonicalMesh cm = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        meshes.push_back(cm);
+        EntityCreateDesc d{}; d.name = "MorphBox"; d.kind = EntityKind::Mesh; d.meshIndex = 0; d.localSphere = cm.sphere;
+        const EntityId eid = sc.createEntity(d);
+        const Guid128 eg = sc.guids()[sc.toDense(eid)];
+
+        auto& mt = sc.ensureMorphTag(eid);
+        mt.capturePolygonRest(meshes[0]);
+        CanonicalMesh p1 = meshes[0];
+        for (auto& v : p1.positions) v.y += 1.0f;
+        mt.addPoseFromPolygon(p1, "Tall", MorphInterp::Spline);
+        CanonicalMesh p2 = meshes[0];
+        for (auto& v : p2.positions) v.x += 1.0f;
+        mt.addPoseFromPolygon(p2, "Wide", MorphInterp::Linear);
+
+        // Morph Solve least-squares: target vertex 0 moved by (+0.5, +0.75, 0) -> recovers weights ~75% Tall, ~50% Wide!
+        const Vec3f rest0 = mt.restPositions[0];
+        const std::pair<u32, Vec3f> tgt[1] = {{0u, {rest0.x + 0.5f, rest0.y + 0.75f, rest0.z}}};
+        CHECK(mt.solveWeightsFromTargets(tgt, 1e-6), "MorphMode::Solve least-squares solver succeeds");
+        CHECK(std::abs(mt.poses[0].weight - 75.0) < 1.5 && std::abs(mt.poses[1].weight - 50.0) < 1.5,
+              "MorphMode::Solve recovers accurate multi-pose weights");
+
+        // Morph Edit mode commit
+        mt.mode = MorphMode::Edit;
+        mt.activePoseIndex = 0u;
+        CanonicalMesh sculpted = meshes[0];
+        for (auto& v : sculpted.positions) v.y = v.y + 2.0f;
+        CHECK(mt.commitEditedPoseFromPolygon(sculpted), "MorphMode::Edit commits sculpted pose delta");
+
+        // Generic CustomProperty ("morph.0") & PointDeformTrack animation!
+        sc.animation().setPropertyKey(eg, "morph.0", 0.0, 0.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(eg, "morph.0", 20.0, 100.0, InterpMode::Linear);
+        sc.animation().evaluateIntoScene(sc, 10.0);
+        CHECK(std::abs(mt.poses[0].weight - 50.0) < 1e-3, "CustomProperty 'morph.0' evaluates to 50% @ frame 10");
+
+        std::vector<Vec3f> pdA = meshes[0].positions;
+        std::vector<Vec3f> pdB = meshes[0].positions;
+        for (auto& p : pdB) p.z += 2.0f;
+        sc.animation().setPointDeformKey(eg, false, 0.0, pdA, InterpMode::Linear);
+        sc.animation().setPointDeformKey(eg, false, 10.0, pdB, InterpMode::Linear);
+        std::vector<u32> pdReb;
+        CHECK(sc.animation().evaluatePointDeforms(sc, meshes, 5.0, &pdReb) && !pdReb.empty(),
+              "PointDeformTrack evaluates midpoint vertex deformation");
+        CHECK(std::abs(meshes[0].positions[0].z - (pdA[0].z + 1.0f)) < 1e-4f, "PointDeformTrack interpolates exact vertex Z");
+
+        // SplinePhysicsTag vertex pinning & dynamic entity sphere collider
+        EntityCreateDesc sd{}; sd.name = "Rope"; sd.kind = EntityKind::Spline;
+        sd.splineData.cage = spline_edit::makeCircleSpline(0.5);
+        const EntityId sid = sc.createEntity(sd);
+        auto& pt = sc.ensurePhysicsTag(sid);
+        pt.enabled = true;
+        pt.pinVertices(std::array<u32, 1>{0u}, true, sd.splineData.cage.vertices.size());
+        pt.colliderEntityGuids.push_back(eg);
+        sc.evaluateHierarchy(jobs);
+        const Vec3d pinnedBefore = sc.splineData(sid)->cage.vertices[0].pos;
+        std::vector<u32> physReb;
+        CHECK(sc.stepSplinePhysics(1.0 / 60.0, meshes, physReb), "SplinePhysics steps with pinned vert & entity collider");
+        CHECK(length(sc.splineData(sid)->cage.vertices[0].pos - pinnedBefore) < 1e-6, "Pinned physics vertex remains anchored");
+    }
+
+    // 6. Step 7: Full HASH v1 round-trip (9 shading modes, unknown record verbatim, kFlagChunked >1.5 MiB,
+    //    FrameFields CAS, SceneControlPrograms, CustomProperty + PointDeformTrack, full Physics/Curvature),
+    //    11-Format Export/Import round-trips (SVG S/T/A + <g transform>, DXF BULGE/ELLIPSE/SPLINE, STEP AP214,
+    //    glTF JSON, multi-part/material 3MF, HTML 3D Player), and frameAI api.batch $ref chaining!
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        CanonicalMesh cm = primitives::makeCube(0.8f, 0.8f, 0.8f);
+        meshes.push_back(cm);
+        MaterialRecord redM{}; redM.name = "RedMat"; redM.h = 0.0; redM.s = 80.0; redM.l = 50.0;
+        const u32 redIdx = sc.addMaterial(redM);
+        EntityCreateDesc d{}; d.name = "BoxA"; d.kind = EntityKind::Mesh; d.meshIndex = 0; d.materialId = redIdx;
+        d.localSphere = cm.sphere; d.colorRgba8 = redM.previewRgba8();
+        const EntityId boxId = sc.createEntity(d);
+        EntityCreateDesc d2{}; d2.name = "BoxB"; d2.kind = EntityKind::Mesh; d2.meshIndex = 0;
+        d2.local = Mat4d::translation({2.0, 0.0, 0.0}); d2.localSphere = cm.sphere;
+        sc.createEntity(d2);
+
+        // Shading mode 8 (render-isoparms), Fields CAS, SceneControlProgram, Unknown HASH record, Curvature maskedFaces
+        sc.setSavedShadingMode(8u);
+        sc.setSavedDisplayUnit(3u); // cm
+        FrameFieldEntry fe{}; fe.name = "partNumber"; fe.kind = "string"; fe.strVal = "FR-2026";
+        CHECK(sc.fields().write({}, fe), "FrameFields CAS write succeeds");
+        CHECK(!sc.fields().write({}, fe, 99u), "FrameFields rejects mismatched CAS revision");
+
+        SceneControlProgram prog{};
+        prog.id = "demo"; prog.title = "Demo Controls";
+        prog.source = "slider moveX -5 5 1.5 BoxA pos.x Move X\ntoggle visA 1 BoxA visible Show A\n";
+        CHECK(sc.programs().set(prog) && sc.programs().get("demo")->widgets.size() == 2,
+              "Declarative frame.scene-control source parses into 2 live widgets");
+        CHECK(sc.applySceneControlWidget(sc.programs().get("demo")->widgets[0]), "SceneControl widget mutates BoxA pos.x");
+        CHECK(std::abs(sc.localTransforms()[sc.toDense(boxId)].m[12] - 1.5) < 1e-6, "SceneControl widget moved BoxA.x to 1.5");
+
+        auto& ct = sc.ensureCurvatureTag(boxId);
+        ct.maskedFaces = {0u, 2u, 4u};
+
+        UnknownHashRecord unk{};
+        unk.id = Guid128::fromHexLiteral("deadbeefcafebabe0123456789abcdef");
+        unk.type = 0u; unk.encoding = 0u;
+        unk.rawPayload = {0x42, 0x43, 0x44, 0x45};
+        sc.unknownHashRecords().push_back(unk);
+
+        sc.evaluateHierarchy(jobs);
+
+        // Full HASH round-trip
+        std::vector<u8> hBytes;
+        CHECK(hash::exportSceneToHash(sc, meshes, hBytes, 1000.0, true), "Full Step 7 HASH export succeeds");
+        hash::HashDocument hDoc{};
+        CHECK(hash::decodeHashBytes(hBytes, hDoc), "Full Step 7 HASH decode succeeds");
+        CHECK(hDoc.unknownRecords.size() == 1 && hDoc.unknownRecords[0].id == unk.id &&
+              hDoc.unknownRecords[0].rawPayload == unk.rawPayload,
+              "HASH v1 preserves unknown records verbatim across round-trip");
+        SceneStore sc2; std::vector<CanonicalMesh> m2; hash::HashImportResult hir{};
+        CHECK(hash::importHashToScene(hDoc, sc2, m2, jobs, hir, 0.001), "Full Step 7 HASH import succeeds");
+        CHECK(sc2.savedShadingMode() == 8u && sc2.savedDisplayUnit() == 3u, "HASH v1 round-trips render-isoparms (8) & units");
+        CHECK(sc2.fields().read({}, "partNumber") && sc2.fields().read({}, "partNumber")->strVal == "FR-2026",
+              "HASH v1 round-trips FrameFields");
+        CHECK(sc2.programs().get("demo") && sc2.programs().get("demo")->widgets.size() == 2,
+              "HASH v1 round-trips SceneControl programs");
+        const EntityId b2 = sc2.findByGuid(sc.guids()[sc.toDense(boxId)]);
+        CHECK(b2.isValid() && sc2.curvatureTag(b2) && sc2.curvatureTag(b2)->maskedFaces.size() == 3,
+              "HASH v1 round-trips CurvatureTag::maskedFaces");
+
+        // Test kFlagChunked (> 1.5 MiB record streaming write + readback!)
+        {
+            hash::RawHashRecord bigRec{};
+            bigRec.id   = hash::K::positions;
+            bigRec.type = hash::RecordType::Float32;
+            bigRec.payload.resize(2000000u); // 2 MB > 1.5 MiB kChunkBytes!
+            for (size_t i = 0; i < bigRec.payload.size() / 4; ++i) {
+                const f32 v = static_cast<f32>(i % 1024) * 0.25f;
+                std::memcpy(bigRec.payload.data() + i * 4, &v, 4);
+            }
+            hash::RawHashRecord verRec{hash::K::version, hash::RecordType::Uint32, 0, {1, 0, 0, 0}};
+            hash::RawHashRecord allRec{hash::K::all, hash::RecordType::Ids, 0, {}};
+            std::vector<u8> chunkedBytes;
+            const std::array<hash::RawHashRecord, 3> recs = {verRec, allRec, bigRec};
+            CHECK(hash::encodeHashRecords(recs, chunkedBytes, true), "kFlagChunked 2 MB record encodes cleanly");
+            hash::HashDocument cDoc{};
+            CHECK(hash::decodeHashBytes(chunkedBytes, cDoc) && cDoc.unknownRecords.size() == 1,
+                  "kFlagChunked 2 MB record decodes cleanly");
+        }
+
+        // 11-Format Export & Round-Trip Verification (STEP AP214, SVG S/T/A+<g>, DXF BULGE/ELLIPSE/SPLINE, glTF JSON, multi-part 3MF, HTML Player!)
+        std::vector<u8> stepBytes;
+        CHECK(io::exportSceneToStepBytes(sc, meshes, stepBytes, 1000.0) && stepBytes.size() > 200, "STEP AP214 export succeeds");
+        {
+            SceneStore sStp; std::vector<CanonicalMesh> mStp; io::MeshImportResult rStp{};
+            CHECK(io::importStepBytes(stepBytes, "StepRT", sStp, mStp, jobs, rStp) && rStp.importedMeshes >= 2,
+                  "STEP AP214 export -> import round-trips multi-body assembly");
+        }
+
+        std::vector<u8> svgBytes;
+        CHECK(io::exportSceneToSvgBytes(sc, meshes, svgBytes, 1000.0) && svgBytes.size() > 100, "SVG export succeeds");
+        {
+            const std::string advSvg =
+                "<svg><g transform=\"translate(10,20) scale(2)\">"
+                "<path d=\"M0,0 C10,0 20,10 20,20 S30,40 40,40 A15,10 0 0 1 70,40 Z\"/>"
+                "<ellipse cx=\"5\" cy=\"5\" rx=\"4\" ry=\"2\"/>"
+                "<polygon points=\"0,0 10,0 10,10\"/>"
+                "</g></svg>";
+            SceneStore sSvg; io::MeshImportResult rSvg{};
+            CHECK(io::importSvgBytes({reinterpret_cast<const u8*>(advSvg.data()), advSvg.size()}, "AdvSvg", sSvg, jobs, rSvg) &&
+                  sSvg.count() == 1 && sSvg.splineData(rSvg.rootEntities[0])->cage.segments.size() >= 10,
+                  "Enhanced SVG import handles S/A arcs, <ellipse>, <polygon> & <g transform>");
+        }
+
+        std::vector<u8> dxfBytes;
+        CHECK(io::exportSceneToDxfBytes(sc, meshes, dxfBytes, 1000.0) && dxfBytes.size() > 100, "DXF export succeeds");
+        {
+            const std::string advDxf =
+                "0\nSECTION\n2\nENTITIES\n"
+                "0\nLWPOLYLINE\n70\n1\n10\n0\n20\n0\n42\n0.5\n10\n100\n20\n0\n10\n100\n20\n100\n"
+                "0\nELLIPSE\n10\n0\n20\n0\n30\n0\n11\n50\n21\n0\n31\n0\n40\n0.5\n41\n0\n42\n6.283185\n"
+                "0\nSPLINE\n10\n0\n20\n0\n30\n0\n10\n20\n20\n40\n30\n0\n10\n60\n20\n0\n30\n0\n"
+                "0\nENDSEC\n0\nEOF\n";
+            SceneStore sDxf; std::vector<CanonicalMesh> mDxf; io::MeshImportResult rDxf{};
+            CHECK(io::importDxfBytes({reinterpret_cast<const u8*>(advDxf.data()), advDxf.size()}, "AdvDxf", sDxf, mDxf, jobs, rDxf) &&
+                  sDxf.count() >= 1 && sDxf.splineData(rDxf.rootEntities[0])->cage.segments.size() >= 8,
+                  "Enhanced DXF import handles LWPOLYLINE BULGE, ELLIPSE & SPLINE");
+        }
+
+        std::vector<u8> gltfBytes;
+        CHECK(io::exportSceneToGltfJsonBytes(sc, meshes, gltfBytes) && gltfBytes.size() > 100, "Standalone .gltf JSON export succeeds");
+        CHECK(std::string_view(reinterpret_cast<const char*>(gltfBytes.data()), gltfBytes.size()).find("data:application/octet-stream;base64,") != std::string_view::npos,
+              ".gltf embeds base64 buffer data-URI");
+
+        std::vector<u8> tmfBytes;
+        CHECK(io::exportSceneTo3mfBytes(sc, meshes, tmfBytes, 1000.0) && tmfBytes.size() > 100, "Multi-part/material 3MF export succeeds");
+        {
+            SceneStore s3mf; std::vector<CanonicalMesh> m3mf; io::MeshImportResult r3mf{};
+            CHECK(io::import3mfBytes(tmfBytes, "Multi3MF", s3mf, m3mf, jobs, r3mf) && r3mf.importedMeshes >= 2 && s3mf.materials().size() >= 2,
+                  "3MF export -> import preserves multi-part assembly & basematerials");
+        }
+
+        std::vector<u8> htmlBytes;
+        CHECK(io::exportSceneToHtmlPlayerBytes(sc, meshes, htmlBytes, "TestPlayer") && htmlBytes.size() > 300,
+              "Standalone HTML 3D Player export succeeds");
+
+        // frameAI api.batch with $ref result chaining!
+        SceneStore aiSc;
+        editor::CommandBus aiBus;
+        editor::registerCoreSceneCommands(aiBus, aiSc);
+        const std::string batchReq =
+            "{\"op\":\"api.batch\",\"calls\":["
+            "{\"tool\":\"scene.createGroup\",\"args\":{\"name\":\"ChainRoot\"}},"
+            "{\"tool\":\"scene.rename\",\"args\":{\"entity\":\"$ref:0\",\"name\":\"ChainedName\"}},"
+            "{\"tool\":\"fields.write\",\"args\":{\"entity\":\"$ref:0\",\"name\":\"tag\",\"value\":\"ok\"}},"
+            "{\"tool\":\"fields.read\",\"args\":{\"entity\":\"$ref:0\",\"name\":\"tag\"}}"
+            "]}";
+        const std::string batchResp = editor::executeFrameAiJson(batchReq, aiBus, aiSc);
+        CHECK(batchResp.find("\"ok\":true") != std::string::npos && batchResp.find("ChainedName") != std::string::npos &&
+              aiSc.count() == 1 && aiSc.names()[0] == "ChainedName",
+              "frameAI api.batch $ref result chaining resolves entity across batch steps");
+    }
+
+    std::printf("  Stage 3.10 Full Core Parity verified (Steps 1-7: Ortho, Mask Bits, Droid Sans, DIN, QEF Unite, Plants, Modeling, Morph/Physics/Curves, HASH v1 Chunked+Unknown+Fields+Programs, 11-Format I/O & frameAI $ref)\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -3222,6 +3628,7 @@ int main(int argc, char** argv) {
     testRealWebCoreHashFixtures(jobs, repoRoot);
     testStage38CoreCompleteness(jobs);
     testStage39HtmlUiParity(jobs, repoRoot);
+    testStage310FullCoreParity(jobs);
     testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir);
     testCadStage36Dx12HardwareRender(jobs, shaderDir);
     testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);

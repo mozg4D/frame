@@ -31,8 +31,9 @@ void csPick() {
 
     if (gPush.cursorX < w && gPush.cursorY < h) {
         uint2 vis = visBuf.Load(int3(gPush.cursorX, gPush.cursorY, 0));
-        if (vis.x != 0u && (vis.x - 1u) < gFrame.counts.x) {
-            uint instIdx = vis.x - 1u;
+        uint rawVisX = vis.x & 0x7FFFFFFFu;
+        if (rawVisX != 0u && (rawVisX - 1u) < gFrame.counts.x) {
+            uint instIdx = rawVisX - 1u;
             StructuredBuffer<GpuInstanceData> instances = ResourceDescriptorHeap[gFrame.bindless0.x];
             GpuInstanceData inst = instances[instIdx];
             float depthRevZ = depthBuf.Load(int3(gPush.cursorX, gPush.cursorY, 0));

@@ -233,13 +233,13 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
     float3 rayDir = normalize(farP - nearP);
 
     if (isOrthoCamera()) {
-        // Adaptive Orthographic CAD Grid on canonical plane (Top: XZ, Front: XY, Right: YZ)
+        // Adaptive Orthographic CAD Grid on canonical plane (Top: XZ, Front: YZ, Right: XY)
         // Drawn behind geometry (where sceneDepthRevZ == 0) for ultra-clean orthographic readability!
         if (sceneDepthRevZ > 0.0f) return baseColor;
         uint vk = cameraViewKind();
         float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
         float3 pPlane = camWorld + nearP;
-        float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.xy : pPlane.zy);
+        float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
         float pxWorld = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-5f);
 
         // Adaptive power-of-10 minor/major grid spacing (~14..140 px per cell)
@@ -259,7 +259,7 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
 
         float axA = 1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f));
         float axB = 1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f));
-        float3 colA = (vk == 3u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
+        float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
         float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
         col = lerp(col, colA, axA * 0.85f);
         col = lerp(col, colB, axB * 0.85f);
@@ -320,14 +320,20 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     // Exact Frame HTML viewport background #101010 (16/255)
     float3 bg = float3(16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f);
 
-    if (vis.x == 0u) {
+    bool transCompositePass = (gFrame.bindless3.w & 1u) != 0u;
+    bool isTransPixel       = (vis.x & kVisTransparentBit) != 0u;
+    uint rawVisX            = vis.x & 0x7FFFFFFFu;
+
+    if (transCompositePass) {
+        if (rawVisX == 0u || !isTransPixel) return; // Keep opaque shaded colorOut[px] untouched!
+    } else if (rawVisX == 0u) {
         float3 col = blendWorldGrid(bg, pixelCenter, 0.0f);
         colorOut[px]  = float4(col, 1.0f);
         motionOut[px] = float2(0.0f, 0.0f);
         return;
     }
 
-    uint instIdx      = vis.x - 1u;
+    uint instIdx      = rawVisX - 1u;
     uint localMeshlet = vis.y >> 8u;
     uint localTri     = vis.y & 0xFFu;
 
@@ -343,9 +349,9 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     GpuMeshlet      ml   = meshlets[mesh.meshletBase + localMeshlet];
 
     uint packedTri  = meshletTris[mesh.meshletTriangleBase + ml.triangleOffset + localTri];
-    uint i0         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & 0xFFu)];
-    uint i1         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & 0xFFu)];
-    uint i2         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & 0xFFu)];
+    uint i0         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & kTriIdxMask)];
+    uint i1         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & kTriIdxMask)];
+    uint i2         = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & kTriIdxMask)];
     uint triMatSlot = (packedTri >> 24u) & 0xFFu;
 
     GpuVertex v0 = vertices[mesh.vertexBase + i0];
@@ -438,8 +444,9 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
                 float4 cSample = sampleBindlessColor(gm.mapSrv0.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
                 mat.base *= cSample.rgb;
                 if (gm.alphaNormalParams.x == 2.0f && cSample.a < gm.alphaNormalParams.y) {
-                    // Cutout fade toward background
                     mat.transmission = max(mat.transmission, 1.0f - cSample.a);
+                } else if (gm.alphaNormalParams.x == 3.0f) {
+                    mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cSample.a);
                 }
             }
             // Opacity map (slot 1)
@@ -469,13 +476,14 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
                 float4 mSample = sampleBindlessRaw(gm.mapSrv1.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
                 mat.metal = saturate(mat.metal * mapChannel(mSample, gm.channels.z));
             }
-            // Normal map (slot 6)
-            if (gm.mapSrv1.z != kInvalidVisId && gm.surfaceParams.w > 0.001f) {
+            // Normal map & Height Bump (slot 6)
+            float bumpStrength = max(gm.surfaceParams.w, gm.alphaNormalParams.z);
+            if (gm.mapSrv1.z != kInvalidVisId && bumpStrength > 0.001f) {
                 float3 wPDx = p0Rel * bd.ddx.x + p1Rel * bd.ddx.y + p2Rel * bd.ddx.z;
                 float3 wPDy = p0Rel * bd.ddy.x + p1Rel * bd.ddy.y + p2Rel * bd.ddy.z;
                 worldN = sampleBindlessNormal(gm.mapSrv1.z, worldN, hasUv, aUv, uvDx, uvDy,
                                               localP, localPDx, localPDy, localN, wPDx, wPDy,
-                                              gm.surfaceParams.w, gm.alphaNormalParams.w);
+                                              bumpStrength, gm.alphaNormalParams.w);
             }
             // AO map (slot 7)
             if (gm.mapSrv1.w != kInvalidVisId) {
@@ -513,9 +521,10 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float3 lit = evalStudioLighting(mat, posGpu, worldN, V, ao, emissive);
     float3 col = agxToneMap(lit);
 
-    // Viewport Smart Glass / Alpha Transparency (preserves unattenuated Fresnel specular over grid/background!)
+    // Viewport Smart Glass / Alpha Transparency:
+    // In transparent composite pass, blends directly over real shaded opaque geometry already in colorOut[px]!
     if (mat.transmission > 0.01f && mode != 2u && mode != 3u && mode != 4u && mode != 7u && mode != 9u && mode != 11u) {
-        float3 bgThru = blendWorldGrid(bg, pixelCenter, 0.0f);
+        float3 bgThru = transCompositePass ? colorOut[px].rgb : blendWorldGrid(bg, pixelCenter, 0.0f);
         float NoV = saturate(dot(worldN, V));
         float f0 = pow((mat.ior - 1.0f) / (mat.ior + 1.0f), 2.0f);
         float fresnel = f0 + (1.0f - f0) * pow(1.0f - NoV, 5.0f);
@@ -530,17 +539,64 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    // Helper: compute edge distance for full Wire or clean CAD Isoparms (cage/seam edges via v.edgeFlags!)
+    // Per-entity / per-face CurvatureTag shading (active directly inside Solid/SolidWire/SolidIsoparms, or global Curvature mode 4!)
+    bool entCurvBend  = (inst.flagsAndMaterial & kEntityCurvatureBend) != 0u;
+    bool entCurvGauss = (inst.flagsAndMaterial & kEntityCurvatureGaussian) != 0u;
+    bool triCurvAllowed = ((mesh.lod1CountAndFlags & kMeshHasCurvatureMaskFlag) == 0u) ||
+                          ((packedTri & kTriCurvatureMaskBit) != 0u);
+    bool doPerEntityCurv = (mode == 0u || mode == 1u || mode == 8u) && (entCurvBend || entCurvGauss) && triCurvAllowed;
+
+    if (mode == 4u || doPerEntityCurv) {
+        CurvTriII triII = curvTriII(v0.pos, v1.pos, v2.pos, n0, n1, n2, 1e-12f, 1.0f);
+        float bendWorld  = 0.0f;
+        float gaussWorld = 0.0f;
+        float gaussSign  = 0.0f;
+        if (triII.valid != 0u) {
+            float3 eig = curvEigen2(triII.e, triII.f, triII.g);
+            float3 a0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
+            float3 a1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
+            float3 a2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
+            float3 c0m = cross(a1, a2);
+            float3 c1m = cross(a2, a0);
+            float3 c2m = cross(a0, a1);
+            float det = dot(a0, c0m);
+            float invDet = abs(det) > 1e-20f ? (1.0f / det) : 1.0f;
+            float2 wm = curvTransformMetrics(eig.x, eig.y, eig.z, triII.nT, a0, a1, a2, c0m * invDet, c1m * invDet, c2m * invDet);
+            bendWorld  = wm.x;
+            gaussWorld = wm.y;
+            float kProd = eig.x * eig.y;
+            gaussSign = (kProd > 1e-8f) ? 1.0f : ((kProd < -1e-8f) ? -1.0f : 0.0f);
+        }
+        float shadeMod = 0.65f + 0.35f * saturate(dot(worldN, V));
+        if (entCurvGauss && mode != 4u) {
+            float mag = 1.0f - exp(-gaussWorld * 0.45f);
+            float3 flatCol   = float3(0.16f, 0.68f, 0.52f);
+            float3 saddleCol = float3(0.18f, 0.36f, 0.96f);
+            float3 domeCol   = float3(1.00f, 0.36f, 0.14f);
+            float3 gCol = (gaussSign < 0.0f) ? lerp(flatCol, saddleCol, mag) : lerp(flatCol, domeCol, mag);
+            col = gCol * shadeMod;
+        } else {
+            col = curvHeatmap(1.0f - exp(-bendWorld * 0.45f)) * shadeMod;
+        }
+    }
+
+    // Helper: compute edge distance for full Wire or clean CAD Isoparms (exact per-triangle edge bits, zero false diagonals!)
     bool isIsoMode = (mode == 8u || mode == 9u);
     float3 grad = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
     float3 distPx = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
     float3 isoDist = distPx;
     if (isIsoMode) {
-        bool hasClassified = ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u);
-        if (hasClassified) {
-            if ((v1.edgeFlags & v2.edgeFlags) == 0u) isoDist.x = 1e6f;
-            if ((v2.edgeFlags & v0.edgeFlags) == 0u) isoDist.y = 1e6f;
-            if ((v0.edgeFlags & v1.edgeFlags) == 0u) isoDist.z = 1e6f;
+        if ((packedTri & kTriHasEdgeMaskBit) != 0u) {
+            if ((packedTri & kTriEdgeBcBit) == 0u) isoDist.x = 1e6f;
+            if ((packedTri & kTriEdgeCaBit) == 0u) isoDist.y = 1e6f;
+            if ((packedTri & kTriEdgeAbBit) == 0u) isoDist.z = 1e6f;
+        } else {
+            bool hasClassified = ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u);
+            if (hasClassified) {
+                if ((v1.edgeFlags & v2.edgeFlags) == 0u) isoDist.x = 1e6f;
+                if ((v2.edgeFlags & v0.edgeFlags) == 0u) isoDist.y = 1e6f;
+                if ((v0.edgeFlags & v1.edgeFlags) == 0u) isoDist.z = 1e6f;
+            }
         }
     }
 
@@ -574,24 +630,6 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         col = lerp(col, wireColor, wireAlpha);
     } else if (mode == 3u) {
         col = float3(abs(motionUv) * 25.0f, 0.08f);
-    } else if (mode == 4u) {
-        CurvTriII triII = curvTriII(v0.pos, v1.pos, v2.pos, n0, n1, n2, 1e-12f, 0.0f);
-        float bendWorld = 0.0f;
-        if (triII.valid != 0u) {
-            float3 eig = curvEigen2(triII.e, triII.f, triII.g);
-            float3 a0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
-            float3 a1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
-            float3 a2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
-            float3 c0m = cross(a1, a2);
-            float3 c1m = cross(a2, a0);
-            float3 c2m = cross(a0, a1);
-            float det = dot(a0, c0m);
-            float invDet = abs(det) > 1e-20f ? (1.0f / det) : 1.0f;
-            float2 wm = curvTransformMetrics(eig.x, eig.y, eig.z, triII.nT, a0, a1, a2, c0m * invDet, c1m * invDet, c2m * invDet);
-            bendWorld = wm.x;
-        }
-        float shadeMod = 0.65f + 0.35f * saturate(dot(worldN, V));
-        col = curvHeatmap(1.0f - exp(-bendWorld * 0.45f)) * shadeMod;
     }
 
     // Selection & Hover presentation (subtle Frame accent rim preserving live material editing)

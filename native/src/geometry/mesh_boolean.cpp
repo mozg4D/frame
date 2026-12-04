@@ -15,6 +15,8 @@ struct BoolTri {
     Vec3d v[3]{};
     Vec2f uv[3]{};
     u16   matSlot = 0; // 1-based slot into combined materialPalette (0 = default)
+    u8    srcOperand = 0; // 0 = operand A, 1 = operand B
+    u8    edgeFlags  = 0; // preserved per-triangle 3-bit cage/seam mask
     Vec3d normal{};
     Vec3d bmin{};
     Vec3d bmax{};
@@ -474,7 +476,9 @@ void splitTriangleByOpponents(const BoolTri& host,
             BoolTri bt{};
             bt.v[0] = a; bt.v[1] = b; bt.v[2] = c;
             bt.uv[0] = poly[0].uv; bt.uv[1] = poly[i].uv; bt.uv[2] = poly[i + 1].uv;
-            bt.matSlot = host.matSlot;
+            bt.matSlot    = host.matSlot;
+            bt.srcOperand = host.srcOperand;
+            bt.edgeFlags  = 0u;
             bt.recomputeMeta();
             outPieces.push_back(bt);
         }
@@ -484,6 +488,7 @@ void splitTriangleByOpponents(const BoolTri& host,
 void extractTransformedTris(const CanonicalMesh& src,
                             const Mat4d& xform,
                             u32 baseMatId,
+                            u8 srcOperand,
                             std::vector<u32>& combinedPalette,
                             std::unordered_map<u32, u16>& matToSlot,
                             std::vector<BoolTri>& outTris) {
@@ -501,6 +506,7 @@ void extractTransformedTris(const CanonicalMesh& src,
     const bool flipWinding = (xform.determinant3x3() < 0.0);
     const bool hasUvs = (src.uvs.size() == src.positions.size());
     const size_t triCount = src.indices.size() / 3;
+    const bool hasEdgeFlags = (src.triEdgeFlags.size() == triCount);
     outTris.reserve(triCount);
 
     for (size_t t = 0; t < triCount; ++t) {
@@ -524,7 +530,16 @@ void extractTransformedTris(const CanonicalMesh& src,
             const size_t pIdx = static_cast<size_t>(src.triMaterialIds[t] - 1u);
             if (pIdx < src.materialPalette.size()) gMat = src.materialPalette[pIdx];
         }
-        bt.matSlot = resolveGlobalMatSlot(gMat);
+        bt.matSlot    = resolveGlobalMatSlot(gMat);
+        bt.srcOperand = srcOperand;
+        if (hasEdgeFlags) {
+            u8 ef = src.triEdgeFlags[t];
+            if (flipWinding) {
+                // Swapped v1 and v2 => ca (bit 1) and ab (bit 2) swap; bc (bit 0) stays
+                ef = static_cast<u8>((ef & 1u) | ((ef & 2u) << 1u) | ((ef & 4u) >> 1u));
+            }
+            bt.edgeFlags = ef;
+        }
         bt.recomputeMeta();
         outTris.push_back(bt);
     }
@@ -553,93 +568,109 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     std::vector<u32> combinedPalette;
     std::unordered_map<u32, u16> matToSlot;
     std::vector<BoolTri> trisA, trisB;
-    extractTransformedTris(*input.meshA, input.xformA, input.baseMatA, combinedPalette, matToSlot, trisA);
-    extractTransformedTris(*input.meshB, input.xformB, input.baseMatB, combinedPalette, matToSlot, trisB);
+    extractTransformedTris(*input.meshA, input.xformA, input.baseMatA, 0u, combinedPalette, matToSlot, trisA);
+    extractTransformedTris(*input.meshB, input.xformB, input.baseMatB, 1u, combinedPalette, matToSlot, trisB);
     if (trisA.empty() || trisB.empty()) return false;
 
-    AabbD sceneBox{};
-    for (const auto& t : trisA) { sceneBox.expand(t.bmin); sceneBox.expand(t.bmax); }
-    for (const auto& t : trisB) { sceneBox.expand(t.bmin); sceneBox.expand(t.bmax); }
+    AabbD boxA{}, boxB{}, sceneBox{};
+    for (const auto& t : trisA) { boxA.expand(t.bmin); boxA.expand(t.bmax); sceneBox.expand(t.bmin); sceneBox.expand(t.bmax); }
+    for (const auto& t : trisB) { boxB.expand(t.bmin); boxB.expand(t.bmax); sceneBox.expand(t.bmin); sceneBox.expand(t.bmax); }
     const f64 scale = std::max(sceneBox.radius(), 1e-3);
     const f64 eps   = scale * 1e-5;
 
-    TriBvh bvhA, bvhB;
-    bvhA.build(trisA);
-    bvhB.build(trisB);
-
-    // 1. Split A's triangles against intersecting triangles of B, and vice versa
-    std::vector<BoolTri> piecesA, piecesB;
-    piecesA.reserve(trisA.size() * 2);
-    piecesB.reserve(trisB.size() * 2);
-
-    std::vector<u32> overlapBuf;
-    for (const auto& ta : trisA) {
-        overlapBuf.clear();
-        bvhB.queryOverlap({ta.bmin, ta.bmax}, eps * 2.0, overlapBuf);
-        if (overlapBuf.empty()) {
-            piecesA.push_back(ta);
-        } else {
-            splitTriangleByOpponents(ta, overlapBuf, trisB, eps, piecesA);
-        }
-    }
-
-    for (const auto& tb : trisB) {
-        overlapBuf.clear();
-        bvhA.queryOverlap({tb.bmin, tb.bmax}, eps * 2.0, overlapBuf);
-        if (overlapBuf.empty()) {
-            piecesB.push_back(tb);
-        } else {
-            splitTriangleByOpponents(tb, overlapBuf, trisA, eps, piecesB);
-        }
-    }
-
-    // 2. Classify each piece via Fast Generalized Winding Number + Coplanar Tie-Breaking
     std::vector<BoolTri> kept;
-    kept.reserve(piecesA.size() + piecesB.size());
-
-    for (const auto& p : piecesA) {
-        const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
-        const int copl = bvhB.detectCoplanar(centroid, p.normal, eps * 4.0);
-        bool keep = false;
-        if (copl != 0) {
-            if (input.op == BooleanOp::Union)          keep = (copl > 0);
-            else if (input.op == BooleanOp::Subtract)  keep = (copl < 0);
-            else                                       keep = (copl > 0); // Intersect
+    const bool aabbDisjoint = !boxA.overlaps(boxB, eps * 4.0);
+    if (aabbDisjoint) {
+        // O(N) AABB-disjoint Boolean fast path (zero BVH or winding queries!)
+        if (input.op == BooleanOp::Intersect) {
+            return false;
+        } else if (input.op == BooleanOp::Subtract) {
+            kept = std::move(trisA);
         } else {
-            const bool insideB = (bvhB.windingNumber(centroid) > 0.5);
-            if (input.op == BooleanOp::Union)          keep = !insideB;
-            else if (input.op == BooleanOp::Subtract)  keep = !insideB;
-            else                                       keep =  insideB;
+            kept.reserve(trisA.size() + trisB.size());
+            kept.insert(kept.end(), trisA.begin(), trisA.end());
+            kept.insert(kept.end(), trisB.begin(), trisB.end());
         }
-        if (keep) kept.push_back(p);
-    }
+    } else {
+        TriBvh bvhA, bvhB;
+        bvhA.build(trisA);
+        bvhB.build(trisB);
 
-    for (const auto& p : piecesB) {
-        const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
-        const int copl = bvhA.detectCoplanar(centroid, p.normal, eps * 4.0);
-        bool keep = false;
-        bool flip = false;
-        if (copl != 0) {
-            // A already resolved coplanar faces to avoid duplicate overlapping geometry
-            keep = false;
-        } else {
-            const bool insideA = (bvhA.windingNumber(centroid) > 0.5);
-            if (input.op == BooleanOp::Union) {
-                keep = !insideA;
-            } else if (input.op == BooleanOp::Subtract) {
-                keep = insideA;
-                flip = true;
+        // 1. Split A's triangles against intersecting triangles of B, and vice versa
+        std::vector<BoolTri> piecesA, piecesB;
+        piecesA.reserve(trisA.size() * 2);
+        piecesB.reserve(trisB.size() * 2);
+
+        std::vector<u32> overlapBuf;
+        for (const auto& ta : trisA) {
+            overlapBuf.clear();
+            bvhB.queryOverlap({ta.bmin, ta.bmax}, eps * 2.0, overlapBuf);
+            if (overlapBuf.empty()) {
+                piecesA.push_back(ta);
             } else {
-                keep = insideA;
+                splitTriangleByOpponents(ta, overlapBuf, trisB, eps, piecesA);
             }
         }
-        if (keep) {
-            BoolTri outT = p;
-            if (flip) {
-                std::swap(outT.v[1], outT.v[2]);
-                std::swap(outT.uv[1], outT.uv[2]);
+
+        for (const auto& tb : trisB) {
+            overlapBuf.clear();
+            bvhA.queryOverlap({tb.bmin, tb.bmax}, eps * 2.0, overlapBuf);
+            if (overlapBuf.empty()) {
+                piecesB.push_back(tb);
+            } else {
+                splitTriangleByOpponents(tb, overlapBuf, trisA, eps, piecesB);
             }
-            kept.push_back(outT);
+        }
+
+        // 2. Classify each piece via Fast Generalized Winding Number + Coplanar Tie-Breaking
+        kept.reserve(piecesA.size() + piecesB.size());
+
+        for (const auto& p : piecesA) {
+            const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
+            const int copl = bvhB.detectCoplanar(centroid, p.normal, eps * 4.0);
+            bool keep = false;
+            if (copl != 0) {
+                if (input.op == BooleanOp::Union)          keep = (copl > 0);
+                else if (input.op == BooleanOp::Subtract)  keep = (copl < 0);
+                else                                       keep = (copl > 0); // Intersect
+            } else {
+                const bool insideB = (bvhB.windingNumber(centroid) > 0.5);
+                if (input.op == BooleanOp::Union)          keep = !insideB;
+                else if (input.op == BooleanOp::Subtract)  keep = !insideB;
+                else                                       keep =  insideB;
+            }
+            if (keep) kept.push_back(p);
+        }
+
+        for (const auto& p : piecesB) {
+            const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
+            const int copl = bvhA.detectCoplanar(centroid, p.normal, eps * 4.0);
+            bool keep = false;
+            bool flip = false;
+            if (copl != 0) {
+                // A already resolved coplanar faces to avoid duplicate overlapping geometry
+                keep = false;
+            } else {
+                const bool insideA = (bvhA.windingNumber(centroid) > 0.5);
+                if (input.op == BooleanOp::Union) {
+                    keep = !insideA;
+                } else if (input.op == BooleanOp::Subtract) {
+                    keep = insideA;
+                    flip = true;
+                } else {
+                    keep = insideA;
+                }
+            }
+            if (keep) {
+                BoolTri outT = p;
+                if (flip) {
+                    std::swap(outT.v[1], outT.v[2]);
+                    std::swap(outT.uv[1], outT.uv[2]);
+                    outT.edgeFlags = static_cast<u8>((outT.edgeFlags & 1u) | ((outT.edgeFlags & 2u) << 1u) | ((outT.edgeFlags & 4u) >> 1u));
+                    outT.recomputeMeta();
+                }
+                kept.push_back(outT);
+            }
         }
     }
 
@@ -675,8 +706,13 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     };
 
     std::vector<Vec2f> cornerUvs;
+    std::vector<u8>    triOperands;
+    std::vector<Vec3f> triNormals;
     cornerUvs.reserve(kept.size() * 3);
+    triOperands.reserve(kept.size());
+    triNormals.reserve(kept.size());
     outMesh.indices.reserve(kept.size() * 3);
+    outMesh.triEdgeFlags.reserve(kept.size());
 
     const bool anyPalette = !combinedPalette.empty();
     if (anyPalette) {
@@ -691,7 +727,9 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         if (i0 == i1 || i1 == i2 || i2 == i0) continue;
         const Vec3f e1 = outMesh.positions[i1] - outMesh.positions[i0];
         const Vec3f e2 = outMesh.positions[i2] - outMesh.positions[i0];
-        if (dot(cross(e1, e2), cross(e1, e2)) < 1e-14f) continue;
+        const Vec3f cr = cross(e1, e2);
+        const f32   l2 = dot(cr, cr);
+        if (l2 < 1e-14f) continue;
 
         outMesh.indices.push_back(i0);
         outMesh.indices.push_back(i1);
@@ -699,10 +737,47 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         cornerUvs.push_back(t.uv[0]);
         cornerUvs.push_back(t.uv[1]);
         cornerUvs.push_back(t.uv[2]);
+        triOperands.push_back(t.srcOperand);
+        triNormals.push_back(cr / std::sqrt(l2));
+        outMesh.triEdgeFlags.push_back(t.edgeFlags);
         if (anyPalette) outMesh.triMaterialIds.push_back(t.matSlot);
     }
 
     if (outMesh.indices.empty()) return false;
+
+    // 4. Tag Boolean intersection seams (edges shared between operand A and B) and hard crease edges (> creaseAngle)
+    {
+        const size_t tc = outMesh.indices.size() / 3;
+        const f32 cosHard = std::cos(44.0f * (kPiF / 180.0f));
+        struct EdgeRef { u32 tri = 0; u8 bit = 0; };
+        std::unordered_map<u64, std::vector<EdgeRef>> edgeMap;
+        edgeMap.reserve(tc * 2);
+        auto edgeKey = [](u32 a, u32 b) -> u64 {
+            const u32 lo = std::min(a, b), hi = std::max(a, b);
+            return (static_cast<u64>(lo) << 32) | static_cast<u64>(hi);
+        };
+        for (size_t t = 0; t < tc; ++t) {
+            const u32 a = outMesh.indices[t * 3 + 0];
+            const u32 b = outMesh.indices[t * 3 + 1];
+            const u32 c = outMesh.indices[t * 3 + 2];
+            edgeMap[edgeKey(b, c)].push_back({static_cast<u32>(t), 1u}); // opp v0 = bc
+            edgeMap[edgeKey(c, a)].push_back({static_cast<u32>(t), 2u}); // opp v1 = ca
+            edgeMap[edgeKey(a, b)].push_back({static_cast<u32>(t), 4u}); // opp v2 = ab
+        }
+        for (const auto& [ek, refs] : edgeMap) {
+            bool markSeam = (refs.size() != 2);
+            if (!markSeam && refs.size() == 2) {
+                const u32 t0 = refs[0].tri, t1 = refs[1].tri;
+                if (triOperands[t0] != triOperands[t1] || dot(triNormals[t0], triNormals[t1]) < cosHard) {
+                    markSeam = true;
+                }
+            }
+            if (markSeam) {
+                for (const EdgeRef& r : refs) outMesh.triEdgeFlags[r.tri] |= r.bit;
+            }
+        }
+    }
+
     outMesh.hasAuthoredUv  = input.meshA->hasAuthoredUv || input.meshB->hasAuthoredUv;
     outMesh.creaseAngleDeg = 44.0f;
     outMesh.computeCreaseNormals(cornerUvs);

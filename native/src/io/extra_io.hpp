@@ -41,22 +41,32 @@ bool import3mfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
 bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale = 1000.0);
 
-// SVG (Outlined cubic Bezier paths/shapes -> editable EntityKind::Spline cages!)
+// SVG (Outlined cubic Bezier paths/shapes + S/T/A arcs & <g transform> -> editable EntityKind::Spline, plus SVG export!)
 bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     JobSystem& jobs, MeshImportResult& outResult,
                     bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, f64 sceneToMmScale = 1000.0);
 
-// DXF (ASCII LINE, LWPOLYLINE, CIRCLE, ARC, 3DFACE -> editable Spline / Mesh!)
+// DXF (ASCII LINE, LWPOLYLINE+BULGE, CIRCLE, ARC, ELLIPSE, SPLINE, 3DFACE -> Spline / Mesh, plus DXF export!)
 bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                     bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, f64 sceneToMmScale = 1000.0);
 
-// glTF 2.0 (.gltf JSON + data-URI/external .bin) + Skeletal Skin/Animation baking into MorphTag!
+// glTF 2.0 (.gltf JSON + data-URI/external .bin) + Skeletal Skin/Animation baking into MorphTag & standalone .gltf export!
 bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
                         std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                         bool merge = false, std::string* outError = nullptr);
+bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                std::vector<u8>& outBytes);
 
-// File path convenience wrappers (auto-dispatching by extension for .ply/.vtk/.3mf/.svg/.dxf/.gltf)
+// Standalone self-contained interactive 3D HTML Player export!
+bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                  std::vector<u8>& outBytes, const std::string& title = "Frame Scene");
+
+// File path convenience wrappers (auto-dispatching by extension for .ply/.vtk/.3mf/.svg/.dxf/.step/.gltf/.html)
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
                          std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                          bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);

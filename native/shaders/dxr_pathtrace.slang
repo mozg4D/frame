@@ -329,6 +329,8 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
                 s.mat.base *= ptSrgbToLinear(cs.rgb);
                 if (gm.alphaNormalParams.x == 2.0f && cs.a < gm.alphaNormalParams.y) {
                     s.alphaCutout = true;
+                } else if (gm.alphaNormalParams.x == 3.0f) {
+                    s.mat.transmission = saturate(1.0f - (1.0f - s.mat.transmission) * cs.a);
                 }
             }
             if (gm.mapSrv0.y != kInvalidVisId) {
@@ -356,6 +358,62 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
             if (gm.mapSrv1.y != kInvalidVisId) {
                 float4 ms = ptSampleBindlessRaw(gm.mapSrv1.y, hasUv, aUv, localP, localN, lod);
                 s.mat.metal = saturate(s.mat.metal * ptMapChannel(ms, gm.channels.z));
+            }
+            // Normal Map & Height Bump perturbation (both authored UV and Frame Cubic Triplanar!)
+            float bumpStrength = max(gm.surfaceParams.w, gm.alphaNormalParams.z);
+            if (gm.mapSrv1.z != kInvalidVisId && bumpStrength > 0.001f) {
+                Texture2D<float4> nTex = ResourceDescriptorHeap[gm.mapSrv1.z];
+                float3 pertN = s.shadingN;
+                if (hasUv) {
+                    float3 dp1  = p1 - p0;
+                    float3 dp2  = p2 - p0;
+                    float2 duv1 = v1.uv - v0.uv;
+                    float2 duv2 = v2.uv - v0.uv;
+                    float  det  = duv1.x * duv2.y - duv1.y * duv2.x;
+                    if (abs(det) > 1e-12f) {
+                        float  invDet = rcp(det);
+                        float3 tRaw   = (dp1 * duv2.y - dp2 * duv1.y) * invDet;
+                        float3 bRaw   = (dp2 * duv1.x - dp1 * duv2.x) * invDet;
+                        float3 tang   = tRaw - s.shadingN * dot(s.shadingN, tRaw);
+                        if (dot(tang, tang) > 1e-18f) {
+                            float3 T = normalize(tang);
+                            float3 B = cross(s.shadingN, T) * (dot(cross(s.shadingN, T), bRaw) > 0.0f ? 1.0f : -1.0f);
+                            float3 q = (nTex.SampleLevel(gSampLinearWrap, aUv, lod).rgb * 2.0f - 1.0f) *
+                                       float3(1.0f, gm.alphaNormalParams.w, 1.0f);
+                            pertN = normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * q.z);
+                        }
+                    }
+                } else {
+                    float3 cw = ptCubeWeights(localN);
+                    float3 accN = float3(0, 0, 0);
+                    [unroll]
+                    for (uint axis = 0u; axis < 3u; ++axis) {
+                        float wa = (axis == 0u) ? cw.x : ((axis == 1u) ? cw.y : cw.z);
+                        if (wa > 0.0005f) {
+                            float2 cuv = ptCubeAxisUV(localP, localN, axis);
+                            float3 q = (nTex.SampleLevel(gSampLinearWrap, cuv, lod).rgb * 2.0f - 1.0f) *
+                                       float3(1.0f, -gm.alphaNormalParams.w, 1.0f);
+                            float3 tLoc, bLoc;
+                            if (axis == 0u)      { tLoc = float3(0, 0, localN.x < 0.0f ? 1.0f : -1.0f); bLoc = float3(0, -1, 0); }
+                            else if (axis == 1u) { tLoc = float3(1, 0, 0); bLoc = float3(0, 0, localN.y < 0.0f ? -1.0f : 1.0f); }
+                            else                 { tLoc = float3(localN.z < 0.0f ? -1.0f : 1.0f, 0, 0); bLoc = float3(0, -1, 0); }
+                            float3 tW = transformVectorWorld(inst, tLoc);
+                            float3 bW = transformVectorWorld(inst, bLoc);
+                            float3 tang = tW - s.shadingN * dot(s.shadingN, tW);
+                            if (dot(tang, tang) > 1e-18f) {
+                                float3 T = normalize(tang);
+                                float3 B = cross(s.shadingN, T) * (dot(cross(s.shadingN, T), bW) > 0.0f ? 1.0f : -1.0f);
+                                accN += normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * q.z) * wa;
+                            } else {
+                                accN += s.shadingN * wa;
+                            }
+                        }
+                    }
+                    if (dot(accN, accN) > 1e-12f) pertN = normalize(accN);
+                }
+                if (dot(pertN, s.geoN) > 0.05f) {
+                    s.shadingN = pertN;
+                }
             }
             if (gm.mapSrv1.w != kInvalidVisId) {
                 float4 aos = ptSampleBindlessRaw(gm.mapSrv1.w, hasUv, aUv, localP, localN, lod);
@@ -585,9 +643,30 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                         float radialFade = saturate(1.0f - length(hitRel.xz) / 140.0f);
                         radialFade *= radialFade;
                         if (radialFade > 0.005f) {
-                            // Trace soft shadow ray toward key light for crisp contact shadow under car/human!
+                            // Trace soft shadow ray toward active scene light (or default studio key light) for crisp contact shadow!
                             float3 Lkey = jitterLightDir(normalize(float3(0.55f, 0.78f, 0.42f)), 0.16f, rng);
-                            float3 vis = traceShadowVisibility(tlas, hitGpu + float3(0.0f, 5e-4f, 0.0f), Lkey, 500.0f);
+                            float  shadowMaxT = 500.0f;
+                            uint   lCnt = min(gFrame.bindless4.y, 16u);
+                            if (lCnt > 0u && gFrame.bindless4.x != kInvalidVisId) {
+                                StructuredBuffer<GpuSceneLight> lights = ResourceDescriptorHeap[gFrame.bindless4.x];
+                                uint li = min(uint(rand01(rng) * float(lCnt)), lCnt - 1u);
+                                GpuSceneLight gl = lights[li];
+                                if (gl.params.y >= 0.5f) {
+                                    if (gl.posOrDirGpuOrigin.w < 0.5f) {
+                                        float cone = clamp(gl.params.x * 0.25f, 0.02f, 0.35f);
+                                        Lkey = jitterLightDir(normalize(gl.posOrDirGpuOrigin.xyz), cone, rng);
+                                    } else {
+                                        float3 toL = gl.posOrDirGpuOrigin.xyz - hitGpu;
+                                        float  distL = length(toL);
+                                        if (distL > 1e-3f) {
+                                            float cone = clamp(gl.params.x / max(distL, 0.1f), 0.02f, 0.35f);
+                                            Lkey = jitterLightDir(toL / distL, cone, rng);
+                                            shadowMaxT = max(distL - 2e-3f, 1e-3f);
+                                        }
+                                    }
+                                }
+                            }
+                            float3 vis = traceShadowVisibility(tlas, hitGpu + float3(0.0f, 5e-4f, 0.0f), Lkey, shadowMaxT);
                             float3 envBg = evalStudioEnv(rayDir, true);
                             float shadowFactor = lerp(1.0f, dot(vis, float3(0.333f, 0.334f, 0.333f)), 0.52f * radialFade);
                             radiance += throughput * (envBg * shadowFactor);

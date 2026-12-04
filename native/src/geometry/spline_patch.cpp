@@ -1214,6 +1214,15 @@ std::vector<u32> splinePatchLodChain(u32 fullSubdiv) {
     return out;
 }
 
+u32 computeAutoLodSubdiv(u32 fullSubdiv, f32 projectedDiameterPx) {
+    const auto chain = splinePatchLodChain(fullSubdiv);
+    if (chain.empty()) return 1u;
+    if (projectedDiameterPx >= 320.0f) return chain[0];
+    if (projectedDiameterPx >= 140.0f) return chain[std::min<size_t>(1, chain.size() - 1)];
+    if (projectedDiameterPx >= 50.0f)  return chain[std::min<size_t>(2, chain.size() - 1)];
+    return chain.back();
+}
+
 std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage) {
     return !cage.sourceCells.empty() ? cage.sourceCells : resolveFallbackCells(cage);
 }
@@ -1376,6 +1385,7 @@ bool evaluateSplinePatch(const SplineCageData& cage,
         return idx;
     };
 
+    u32 activeCellId = 0u;
     auto emitTri = [&](u32 a, u32 b, u32 c, bool flip, u8 edgeMask) {
         if (flip) {
             outMesh.indices.push_back(a);
@@ -1390,9 +1400,11 @@ bool evaluateSplinePatch(const SplineCageData& cage,
             outMesh.indices.push_back(c);
             outMesh.triEdgeFlags.push_back(edgeMask);
         }
+        outMesh.triCellIds.push_back(activeCellId);
     };
 
     for (size_t ci = 0; ci < cells.size(); ++ci) {
+        activeCellId = static_cast<u32>(ci);
         const SplineCell& cell = cells[ci];
         if (cell.loops.empty() || cell.loops[0].size() < 2) continue;
         const auto& loop = cell.loops[0];

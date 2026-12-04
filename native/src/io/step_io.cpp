@@ -556,8 +556,18 @@ struct StepSceneEval {
         std::vector<Vec3d> pts;
         if (fb.args.size() < 2) return pts;
         const auto* loopEnt = getRef(fb.args[1]);
-        if (!loopEnt || loopEnt->type != "EDGE_LOOP" || loopEnt->args.size() < 2) return pts;
+        if (!loopEnt || loopEnt->args.size() < 2) return pts;
         const bool boundOrient = (fb.args.size() < 3 || fb.args[2].str != "F");
+
+        if (loopEnt->type == "POLY_LOOP") {
+            for (const auto& ptVal : loopEnt->args[1].list) {
+                Vec3d pt{};
+                if (ptVal.kind == StepVal::Kind::Ref && evalPoint(ptVal.refId, pt)) pts.push_back(pt);
+            }
+            if (!boundOrient) std::reverse(pts.begin(), pts.end());
+            return pts;
+        }
+        if (loopEnt->type != "EDGE_LOOP") return pts;
 
         for (const auto& oeVal : loopEnt->args[1].list) {
             const auto* oe = getRef(oeVal);
@@ -1239,6 +1249,145 @@ bool importStepFile(const std::filesystem::path& path,
     f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char*>(bytes.data()), sz);
     return importStepBytes(bytes, path.stem().string(), scene, meshes, jobs, outResult, merge, outError);
+}
+
+bool exportSceneToStepBytes(const SceneStore& scene,
+                            std::span<const CanonicalMesh> meshes,
+                            std::vector<u8>& outBytes,
+                            f64 sceneToMmScale) {
+    outBytes.clear();
+    std::vector<EvaluatedOccurrence> occs;
+    scene.collectEvaluatedOccurrences(occs, false);
+
+    std::ostringstream data;
+    u32 nextId = 1;
+    auto allocId = [&]() -> u32 { return nextId++; };
+
+    // Unit context: SI MILLI METRE + RADIAN + STERADIAN
+    const u32 idLenUnit  = allocId();
+    const u32 idAngUnit  = allocId();
+    const u32 idSolUnit  = allocId();
+    const u32 idUnitCtx  = allocId();
+    data << "#" << idLenUnit << "=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n";
+    data << "#" << idAngUnit << "=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n";
+    data << "#" << idSolUnit << "=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n";
+    data << "#" << idUnitCtx << "=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#"
+         << idLenUnit << ",#" << idAngUnit << ",#" << idSolUnit << "))REPRESENTATION_CONTEXT('Frame','3D'));\n";
+
+    std::vector<u32> brepIds;
+    u32 totalTris = 0;
+
+    for (const auto& occ : occs) {
+        if (occ.meshIndex >= meshes.size()) continue;
+        const CanonicalMesh& cm = meshes[occ.meshIndex];
+        if (cm.positions.empty() || cm.indices.size() < 3) continue;
+
+        const bool flip = (occ.world.determinant3x3() < 0.0);
+        std::vector<Vec3d> wPts(cm.positions.size());
+        std::vector<u32> ptIds(cm.positions.size());
+        for (size_t v = 0; v < cm.positions.size(); ++v) {
+            const Vec3f& p = cm.positions[v];
+            wPts[v] = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
+            ptIds[v] = allocId();
+            data << "#" << ptIds[v] << "=CARTESIAN_POINT('',("
+                 << wPts[v].x << "," << wPts[v].y << "," << wPts[v].z << "));\n";
+        }
+
+        std::vector<u32> faceIds;
+        const size_t tc = cm.indices.size() / 3;
+        faceIds.reserve(tc);
+        for (size_t t = 0; t < tc; ++t) {
+            const u32 i0 = cm.indices[t * 3 + 0];
+            const u32 i1 = cm.indices[t * 3 + (flip ? 2 : 1)];
+            const u32 i2 = cm.indices[t * 3 + (flip ? 1 : 2)];
+            if (i0 >= wPts.size() || i1 >= wPts.size() || i2 >= wPts.size()) continue;
+            const Vec3d e1 = wPts[i1] - wPts[i0];
+            const Vec3d e2 = wPts[i2] - wPts[i0];
+            Vec3d n = cross(e1, e2);
+            const f64 nl = length(n);
+            if (nl < 1e-12) continue;
+            n = n * (1.0 / nl);
+            Vec3d refD = e1;
+            const f64 rl = length(refD);
+            refD = (rl > 1e-12) ? (refD * (1.0 / rl)) : Vec3d{1.0, 0.0, 0.0};
+
+            const u32 idDirN  = allocId();
+            const u32 idDirR  = allocId();
+            const u32 idAx2   = allocId();
+            const u32 idPlane = allocId();
+            const u32 idLoop  = allocId();
+            const u32 idBound = allocId();
+            const u32 idFace  = allocId();
+            data << "#" << idDirN  << "=DIRECTION('',(" << n.x << "," << n.y << "," << n.z << "));\n";
+            data << "#" << idDirR  << "=DIRECTION('',(" << refD.x << "," << refD.y << "," << refD.z << "));\n";
+            data << "#" << idAx2   << "=AXIS2_PLACEMENT_3D('',#" << ptIds[i0] << ",#" << idDirN << ",#" << idDirR << ");\n";
+            data << "#" << idPlane << "=PLANE('',#" << idAx2 << ");\n";
+            data << "#" << idLoop  << "=POLY_LOOP('',(#" << ptIds[i0] << ",#" << ptIds[i1] << ",#" << ptIds[i2] << "));\n";
+            data << "#" << idBound << "=FACE_OUTER_BOUND('',#" << idLoop << ",.T.);\n";
+            data << "#" << idFace  << "=ADVANCED_FACE('',(#" << idBound << "),#" << idPlane << ",.T.);\n";
+            faceIds.push_back(idFace);
+            ++totalTris;
+        }
+        if (faceIds.empty()) continue;
+
+        const u32 idShell = allocId();
+        data << "#" << idShell << "=CLOSED_SHELL('',(";
+        for (size_t fi = 0; fi < faceIds.size(); ++fi) {
+            if (fi > 0) data << ",";
+            data << "#" << faceIds[fi];
+        }
+        data << "));\n";
+        const u32 idBrep = allocId();
+        std::string partName = cm.name.empty() ? ("Part_" + std::to_string(brepIds.size() + 1)) : cm.name;
+        for (char& c : partName) if (c == '\'' || c == '\n' || c == '\r') c = '_';
+        data << "#" << idBrep << "=MANIFOLD_SOLID_BREP('" << partName << "',#" << idShell << ");\n";
+        brepIds.push_back(idBrep);
+    }
+
+    if (brepIds.empty() || totalTris == 0) return false;
+
+    const u32 idShape = allocId();
+    data << "#" << idShape << "=ADVANCED_BREP_SHAPE_REPRESENTATION('FrameScene',(";
+    for (size_t i = 0; i < brepIds.size(); ++i) {
+        if (i > 0) data << ",";
+        data << "#" << brepIds[i];
+    }
+    data << "),#" << idUnitCtx << ");\n";
+
+    std::ostringstream full;
+    full << "ISO-10303-21;\n"
+         << "HEADER;\n"
+         << "FILE_DESCRIPTION(('Frame Native AP214 Faceted B-Rep'),'2;1');\n"
+         << "FILE_NAME('scene.step','2026-01-01T00:00:00',('Frame'),('Frame'),'Frame Native','Frame Native','');\n"
+         << "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n"
+         << "ENDSEC;\n"
+         << "DATA;\n"
+         << data.str()
+         << "ENDSEC;\n"
+         << "END-ISO-10303-21;\n";
+
+    const std::string s = full.str();
+    outBytes.assign(s.begin(), s.end());
+    return true;
+}
+
+bool saveStepFile(const std::filesystem::path& path,
+                  const SceneStore& scene,
+                  std::span<const CanonicalMesh> meshes,
+                  f64 sceneToMmScale,
+                  std::string* outError) {
+    std::vector<u8> bytes;
+    if (!exportSceneToStepBytes(scene, meshes, bytes, sceneToMmScale)) {
+        if (outError) *outError = "No mesh geometry available to export STEP";
+        return false;
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        if (outError) *outError = "Cannot write STEP file: " + path.string();
+        return false;
+    }
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return f.good();
 }
 
 } // namespace frame::io

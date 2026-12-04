@@ -156,21 +156,39 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     const auto& flags   = scene.flags();
 
     struct Candidate {
-        u32 slot;
-        f64 sphereT;
+        EntityId id;
+        u32      meshIndex;
+        Mat4d    world;
+        f64      sphereT;
     };
     std::vector<Candidate> cands;
     cands.reserve(64);
 
-    for (u32 i = 0; i < n; ++i) {
-        if ((flags[i] & kEntityVisible) == 0) continue;
-        if (mIdxs[i] == kInvalidU32) continue;
-        const BoundingSphere4f& ls = spheres[i];
-        const Vec3d wc = worlds[i].transformPoint({ls.x, ls.y, ls.z});
-        const f64 wr = static_cast<f64>(ls.r) * worlds[i].maxAxisScale();
-        f64 t = 0.0;
-        if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
-            cands.push_back({i, t});
+    if (scene.hasActiveGenerators() && !scene.lastEvaluatedOccurrences().empty()) {
+        for (const auto& occ : scene.lastEvaluatedOccurrences()) {
+            if ((occ.flags & kEntityVisible) == 0 || occ.meshIndex == kInvalidU32) continue;
+            const BoundingSphere4f& ls = occ.localSphere;
+            const Vec3d wc = occ.world.transformPoint({ls.x, ls.y, ls.z});
+            const f64 wr = static_cast<f64>(ls.r) * occ.world.maxAxisScale();
+            f64 t = 0.0;
+            if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
+                const EntityId pickId = (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid())
+                                            ? occ.symmetrySourceId
+                                            : occ.ownerId;
+                cands.push_back({pickId, occ.meshIndex, occ.world, t});
+            }
+        }
+    } else {
+        for (u32 i = 0; i < n; ++i) {
+            if ((flags[i] & kEntityVisible) == 0) continue;
+            if (mIdxs[i] == kInvalidU32) continue;
+            const BoundingSphere4f& ls = spheres[i];
+            const Vec3d wc = worlds[i].transformPoint({ls.x, ls.y, ls.z});
+            const f64 wr = static_cast<f64>(ls.r) * worlds[i].maxAxisScale();
+            f64 t = 0.0;
+            if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
+                cands.push_back({ids[i], mIdxs[i], worlds[i], t});
+            }
         }
     }
 
@@ -184,14 +202,13 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     // Exact narrow-phase ray-triangle test on up to 256 nearest sphere candidates
     const size_t limit = std::min<size_t>(cands.size(), 256);
     for (size_t k = 0; k < limit && hits.size() < maxResults; ++k) {
-        const u32 slot = cands[k].slot;
-        const u32 mIdx = mIdxs[slot];
+        const u32 mIdx = cands[k].meshIndex;
         if (mIdx >= meshes.size() || meshes[mIdx].indices.size() > 300000) {
-            hits.push_back({ids[slot], cands[k].sphereT});
+            hits.push_back({cands[k].id, cands[k].sphereT});
             continue;
         }
         const CanonicalMesh& cm = meshes[mIdx];
-        const Mat4d invW = Mat4d::inverseAffine(worlds[slot]);
+        const Mat4d invW = Mat4d::inverseAffine(cands[k].world);
         const Vec3d roL  = invW.transformPoint(rayOriginWorld);
         const Vec3d rdL  = invW.transformVector(rayDirWorld);
         const f64 rdLen  = length(rdL);
@@ -214,16 +231,24 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
             }
         }
         if (anyTri) {
-            const Vec3d hitWorld = worlds[slot].transformPoint(roL + rdUnit * bestLocalT);
+            const Vec3d hitWorld = cands[k].world.transformPoint(roL + rdUnit * bestLocalT);
             const f64 worldT = dot(hitWorld - rayOriginWorld, rayDirWorld);
-            if (worldT > 0.0) hits.push_back({ids[slot], worldT});
+            if (worldT > 0.0) hits.push_back({cands[k].id, worldT});
         }
     }
 
     std::sort(hits.begin(), hits.end(), [](const RayPickHit& a, const RayPickHit& b) {
         return a.distance < b.distance;
     });
-    return hits;
+    // Deduplicate same entity (keep nearest surface hit so transparent rear faces are skipped cleanly!)
+    std::vector<RayPickHit> uniqueHits;
+    uniqueHits.reserve(hits.size());
+    for (const auto& h : hits) {
+        if (std::find_if(uniqueHits.begin(), uniqueHits.end(), [&](const RayPickHit& u) { return u.id == h.id; }) == uniqueHits.end()) {
+            uniqueHits.push_back(h);
+        }
+    }
+    return uniqueHits;
 }
 
 EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
@@ -235,8 +260,8 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
                                         f32 mouseY,
                                         EntityId gpuFrontHit) {
     const bool sameSpot = hasLastClick_ &&
-                          (std::abs(mouseX - lastX_) <= 3.0f) &&
-                          (std::abs(mouseY - lastY_) <= 3.0f);
+                          (std::abs(mouseX - lastX_) <= 8.0f) &&
+                          (std::abs(mouseY - lastY_) <= 8.0f);
 
     if (sameSpot && stack_.size() > 1) {
         stackIndex_ = (stackIndex_ + 1) % stack_.size();

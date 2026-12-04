@@ -82,6 +82,12 @@ enum class EditorHostEvent : u32 {
     ExportPly,
     ExportVtk,
     Export3mf,
+    ExportSvg,
+    ExportDxf,
+    ExportStep,
+    ExportGltf,
+    ExportHtml,
+    OpenRecentFile,
     ShareScene,
     Undo,
     Redo,
@@ -182,6 +188,7 @@ enum class EditorHostEvent : u32 {
     CreatePlant,
     CreateStockCar,
     CreateStockHuman,
+    ReloadStockAsset,
     RescaleUp,
     RescaleDown,
     AutoPivot,
@@ -208,15 +215,21 @@ enum class EditorHostEvent : u32 {
     MeshSlicePlane,
     MorphAddTag,
     MorphCapturePose,
+    PhysicsPinSelectedVerts,
+    PhysicsUnpinSelectedVerts,
+    PhysicsBindCollider,
     CurvatureAttachToggle,
     CameraToggleLookThrough,
     CameraRenderPng,
+    CameraRenderVideo,
     LoadMaterialTexture,
+    ImportCustomTexture,
     UvSmartUnwrap,
     UvProjectBox,
     UvProjectPlanar,
     UvProjectCylindrical,
     UvProjectSpherical,
+    UvExportTemplatePng,
     AnimSetKey,
     AnimDeleteKey,
     AnimRemoveTracks,
@@ -338,7 +351,7 @@ public:
     bool isScrubbing() const { return scrubFieldId_ != 0 || hslBarDragging_ >= 0; }
     bool wantsMouse(const YogaUiContext& yoga) const {
         return yoga.wantsMouse() || scrubFieldId_ != 0 || hslBarDragging_ >= 0 ||
-               treeResizing_ || curvesResizing_ || treePainting_ ||
+               treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
                timelineDragging_ || uvPanning_ || uvDraggingIsland_ ||
                browserDragging_ || assetDragging_ || menuOpen_ ||
                showSceneControl_ || showHelp_ || showDoc_ || showUvViewer_;
@@ -371,10 +384,13 @@ public:
     void        stepDisplayUnit(int delta);
 
     const std::filesystem::path& pendingTexturePath() const { return pendingTexturePath_; }
+    const std::filesystem::path& pendingRecentFilePath() const { return pendingRecentFile_; }
+    void        setRecentFiles(std::vector<std::filesystem::path> paths) { recentFiles_ = std::move(paths); }
     Vec2f       pendingViewportDropPx() const { return pendingDropPx_; }
     u32         pendingDetachedPaneIdx() const { return pendingDetachedPaneIdx_; }
 
     void scrollToSelected(const SceneStore& scene);
+    bool isUvViewerOpen() const { return showUvViewer_; }
 
 private:
     enum class TextEditMode : u8 {
@@ -426,6 +442,13 @@ private:
         kSoftSelRadius = 75,
         kTlCurFrame    = 76,
         kTlTotalFrames = 77,
+        kExtEndBevel   = 78,
+        kPhysBend      = 79,
+        kPhysFollow    = 80,
+        kPhysGravityY  = 81,
+        kPhysGroundY   = 82,
+        kPhysIters     = 83,
+        kMorphWeightBase = 90, // 90..121 -> Morph pose weights 0..31
     };
 
     static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatHtBump; }
@@ -455,12 +478,15 @@ private:
     };
 
     void ensureTreeCache(const SceneStore& scene);
+    void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
     void readSelectedCoords(const SceneStore& scene,
                             editor::CoordSpace space,
                             bool pivotEdit,
                             Vec3d& outPos,
                             Vec3d& outRotDeg,
-                            Vec3d& outScale) const;
+                            Vec3d& outSize,
+                            std::span<const CanonicalMesh> meshes = {},
+                            const mesh_edit::ComponentSelection* compSel = nullptr) const;
 
     void applyCoordField(SceneStore& scene,
                          editor::CommandBus& bus,
@@ -468,7 +494,9 @@ private:
                          bool pivotEdit,
                          u32 fieldId,
                          f64 newValue,
-                         bool recordUndo);
+                         bool recordUndo,
+                         std::span<const CanonicalMesh> meshes = {},
+                         const mesh_edit::ComponentSelection* compSel = nullptr);
 
     void applyMaterialField(SceneStore& scene,
                             editor::CommandBus& bus,
@@ -482,7 +510,9 @@ private:
                                editor::CoordSpace space,
                                bool pivotEdit,
                                u32 fieldId,
-                               const EditorUiState& state) const;
+                               const EditorUiState& state,
+                               std::span<const CanonicalMesh> meshes = {},
+                               const mesh_edit::ComponentSelection* compSel = nullptr) const;
 
     static void emitDrawList(UiRenderer& uiRenderer, const editor::GizmoDrawList& dl, Vec4f clipPx);
     static u32  entityPaletteColor(const SceneStore& scene, u32 denseSlot);
@@ -534,7 +564,9 @@ private:
     f32      browserDragStartX_  = 0.0f;
     f32      browserDragStartY_  = 0.0f;
     u32      browserDropRowOff_  = kInvalidU32;
+    int      browserDropZone_    = 0; // -1=before sibling, 0=reparent into child, +1=after sibling
     bool     browserDropToRoot_  = false;
+    u32      browserAnchorRow_   = kInvalidU32; // For Shift-range selection in Objects Browser!
     Vec4f    lastBrowserRect_{};
     Vec4f    lastPanelsRect_{};
     Vec4f    lastTabstripRect_{};
@@ -563,11 +595,14 @@ private:
     Vec4f lastCamBtnRect_{};
 
     // Modals / floating panels
-    bool showUvViewer_     = false;
-    bool showDoc_          = false;
-    bool editingDoc_       = false;
-    bool showSceneControl_ = false;
-    bool showHelp_         = false;
+    bool   showUvViewer_     = false;
+    bool   showDoc_          = false;
+    bool   editingDoc_       = false;
+    size_t docCaret_         = 0;
+    i32    docScrollLine_    = 0;
+    Vec4f  lastDocBodyRect_{};
+    bool   showSceneControl_ = false;
+    bool   showHelp_         = false;
 
     // Popup Context Menu (#menu)
     bool                       menuOpen_ = false;
@@ -601,9 +636,11 @@ private:
     MaterialRecord hslBeforeMat_{};
     std::array<Vec4f, 3> lastHslBarRects_{};
 
-    // Built-in textures & pending texture apply path
-    std::filesystem::path pendingTexturePath_;
-    u32                   pendingDetachedPaneIdx_ = 0;
+    // Built-in textures, recent files MRU & pending paths
+    std::filesystem::path              pendingTexturePath_;
+    std::filesystem::path              pendingRecentFile_;
+    std::vector<std::filesystem::path> recentFiles_;
+    u32                                pendingDetachedPaneIdx_ = 0;
 
     // Interactive UV Editor state (Pan/Zoom/Fit + Island select/drag!)
     Vec2f            uvPan_{0.0f, 0.0f};
@@ -620,17 +657,26 @@ private:
     u32              lastUvEditedMeshIdx_ = kInvalidU32;
     Vec4f            lastUvCanvasRect_{};
 
-    // Timeline / Curve Editor dragging
-    bool  timelineDragging_ = false;
-    Vec4f lastCurvesCanvasRect_{};
+    // Timeline / Curve Editor dragging & interactive keyframe/tangent/view state
+    bool                        timelineDragging_ = false;
+    u8                          curvesViewMode_   = 0u; // 0=1D v(t), 1=2D Y(X), 2=3D Z(X,Y)
+    i32                         curvesSelTrack_   = -1;
+    i32                         curvesSelKey_     = -1;
+    u8                          curvesDragKind_   = 0u; // 0=none, 1=key, 2=inTangent, 3=outTangent
+    std::vector<AnimationTrack> curvesBeforeTracks_;
+    u32                         numCtxFieldId_    = 0u; // Right-clicked numeric field for Keyframe context menu
+    Vec4f                       lastCurvesCanvasRect_{};
 
     // Pending mesh/soft-selection numeric edits communicated to host
     f32 pendingCreaseDeg_     = 44.0f;
     f32 pendingSoftSelRadius_ = 0.5f;
 
-    // Numeric text editing state
-    u32         editFieldId_ = kNumNone;
+    // Numeric text editing state (separates displayed rounding from authored value; dirty flag prevents writeback on bare focus!)
+    u32         editFieldId_    = kNumNone;
     std::string editBuffer_;
+    size_t      editCaret_      = 0;
+    bool        editDirty_      = false;
+    f64         editStartValue_ = 0.0;
 
     // Continuous label/field scrub state (1 Undo transaction on release, Escape reverts!)
     u32            scrubFieldId_      = kNumNone;

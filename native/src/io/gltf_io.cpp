@@ -478,12 +478,76 @@ bool importGlbBytes(std::span<const u8> bytes,
         return true;
     };
 
-    // 3. Meshes -> CanonicalMesh (combining primitives with per-triangle K.faces slots!)
-    struct ImportedMeshInfo {
-        u32              meshIndex  = kInvalidU32;
-        u32              baseMatId  = kInvalidU32;
-        BoundingSphere4f sphere{};
+    // 3. Meshes -> CanonicalMesh (combining primitives with per-triangle K.faces slots & optional skin weights!)
+    struct SkinVertWeight {
+        std::array<u16, 4> joints{0, 0, 0, 0};
+        std::array<f32, 4> weights{0, 0, 0, 0};
     };
+    struct ImportedMeshInfo {
+        u32                         meshIndex = kInvalidU32;
+        u32                         baseMatId = kInvalidU32;
+        BoundingSphere4f            sphere{};
+        std::vector<SkinVertWeight> skinVerts; // Parallel to pre-crease-split mesh positions when JOINTS_0/WEIGHTS_0 present
+    };
+    auto readJointsAccessor = [&](i64 accIdx, std::vector<std::array<u16, 4>>& out) -> bool {
+        out.clear();
+        if (!accessors || accIdx < 0 || static_cast<size_t>(accIdx) >= accessors->arr.size()) return false;
+        const auto& acc = accessors->arr[static_cast<size_t>(accIdx)];
+        const i64 bvi = acc.get("bufferView") ? acc.get("bufferView")->asInt(-1) : -1;
+        const i64 ct  = acc.get("componentType") ? acc.get("componentType")->asInt(5123) : 5123;
+        const u32 cnt = static_cast<u32>(acc.get("count") ? acc.get("count")->asInt(0) : 0);
+        const u32 aOff = static_cast<u32>(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
+        const JsonVal* bvs = root.get("bufferViews");
+        if (!bvs || bvi < 0 || static_cast<size_t>(bvi) >= bvs->arr.size()) return false;
+        const auto& bv = bvs->arr[static_cast<size_t>(bvi)];
+        const u32 bvOff = static_cast<u32>(bv.get("byteOffset") ? bv.get("byteOffset")->asInt(0) : 0);
+        const u32 elemSz = (ct == 5121) ? 4u : 8u;
+        const u32 stride = static_cast<u32>(bv.get("byteStride") ? bv.get("byteStride")->asInt(elemSz) : elemSz);
+        const size_t base = static_cast<size_t>(bvOff) + aOff;
+        out.reserve(cnt);
+        for (u32 k = 0; k < cnt && base + static_cast<size_t>(k) * stride + elemSz <= binChunk.size(); ++k) {
+            const u8* p = binChunk.data() + base + static_cast<size_t>(k) * stride;
+            std::array<u16, 4> j{};
+            if (ct == 5121) {
+                for (int c = 0; c < 4; ++c) j[c] = p[c];
+            } else {
+                for (int c = 0; c < 4; ++c) std::memcpy(&j[c], p + c * 2, 2);
+            }
+            out.push_back(j);
+        }
+        return !out.empty();
+    };
+    auto readWeightsAccessor = [&](i64 accIdx, std::vector<std::array<f32, 4>>& out) -> bool {
+        out.clear();
+        if (!accessors || accIdx < 0 || static_cast<size_t>(accIdx) >= accessors->arr.size()) return false;
+        const auto& acc = accessors->arr[static_cast<size_t>(accIdx)];
+        const i64 bvi = acc.get("bufferView") ? acc.get("bufferView")->asInt(-1) : -1;
+        const i64 ct  = acc.get("componentType") ? acc.get("componentType")->asInt(5126) : 5126;
+        const u32 cnt = static_cast<u32>(acc.get("count") ? acc.get("count")->asInt(0) : 0);
+        const u32 aOff = static_cast<u32>(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
+        const JsonVal* bvs = root.get("bufferViews");
+        if (!bvs || bvi < 0 || static_cast<size_t>(bvi) >= bvs->arr.size()) return false;
+        const auto& bv = bvs->arr[static_cast<size_t>(bvi)];
+        const u32 bvOff = static_cast<u32>(bv.get("byteOffset") ? bv.get("byteOffset")->asInt(0) : 0);
+        const u32 elemSz = (ct == 5126) ? 16u : ((ct == 5123) ? 8u : 4u);
+        const u32 stride = static_cast<u32>(bv.get("byteStride") ? bv.get("byteStride")->asInt(elemSz) : elemSz);
+        const size_t base = static_cast<size_t>(bvOff) + aOff;
+        out.reserve(cnt);
+        for (u32 k = 0; k < cnt && base + static_cast<size_t>(k) * stride + elemSz <= binChunk.size(); ++k) {
+            const u8* p = binChunk.data() + base + static_cast<size_t>(k) * stride;
+            std::array<f32, 4> w{};
+            if (ct == 5126) {
+                for (int c = 0; c < 4; ++c) std::memcpy(&w[c], p + c * 4, 4);
+            } else if (ct == 5123) {
+                for (int c = 0; c < 4; ++c) { u16 u = 0; std::memcpy(&u, p + c * 2, 2); w[c] = u / 65535.0f; }
+            } else {
+                for (int c = 0; c < 4; ++c) w[c] = p[c] / 255.0f;
+            }
+            out.push_back(w);
+        }
+        return !out.empty();
+    };
+
     std::vector<ImportedMeshInfo> gltfMeshInfos;
     if (const JsonVal* gMeshes = root.get("meshes"); gMeshes && gMeshes->kind == JsonVal::Kind::Array) {
         gltfMeshInfos.resize(gMeshes->arr.size());
@@ -495,6 +559,8 @@ bool importGlbBytes(std::span<const u8> bytes,
             CanonicalMesh cm{};
             cm.name = gm.get("name") ? gm.get("name")->asStr() : (fallbackName + "_" + std::to_string(mi));
             std::vector<Vec2f> cornerUvs;
+            std::vector<SkinVertWeight> primSkins;
+            bool anySkin = false;
             bool anyUv = false;
             u32 baseMat = kInvalidU32;
             std::unordered_map<u32, u16> matToLocalSlot;
@@ -512,6 +578,14 @@ bool importGlbBytes(std::span<const u8> bytes,
                 std::vector<Vec2f> pUv;
                 const bool primHasUv = attrs->get("TEXCOORD_0") && readVec2Accessor(attrs->get("TEXCOORD_0")->asInt(-1), pUv) && pUv.size() == pPos.size();
                 if (primHasUv) anyUv = true;
+
+                std::vector<std::array<u16, 4>> pJoints;
+                std::vector<std::array<f32, 4>> pWeights;
+                const bool primHasSkin = attrs->get("JOINTS_0") && attrs->get("WEIGHTS_0") &&
+                                         readJointsAccessor(attrs->get("JOINTS_0")->asInt(-1), pJoints) &&
+                                         readWeightsAccessor(attrs->get("WEIGHTS_0")->asInt(-1), pWeights) &&
+                                         pJoints.size() == pPos.size() && pWeights.size() == pPos.size();
+                if (primHasSkin) anySkin = true;
 
                 std::vector<u32> pIdx;
                 if (const JsonVal* idxAcc = prim.get("indices")) {
@@ -543,6 +617,12 @@ bool importGlbBytes(std::span<const u8> bytes,
 
                 const u32 vBase = static_cast<u32>(cm.positions.size());
                 cm.positions.insert(cm.positions.end(), pPos.begin(), pPos.end());
+                primSkins.resize(cm.positions.size());
+                if (primHasSkin) {
+                    for (size_t k = 0; k < pPos.size(); ++k) {
+                        primSkins[vBase + k] = {pJoints[k], pWeights[k]};
+                    }
+                }
 
                 const size_t tc = pIdx.size() / 3;
                 for (size_t t = 0; t < tc; ++t) {
@@ -559,9 +639,30 @@ bool importGlbBytes(std::span<const u8> bytes,
             }
 
             if (cm.indices.size() >= 3) {
+                // Save vertex positions before crease-splitting so skin weights remap accurately to split aliases!
+                std::vector<Vec3f> preSplitPos = cm.positions;
                 cm.creaseAngleDeg = 44.0f;
                 cm.computeCreaseNormals(anyUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
                 cm.recomputeBounds();
+                if (anySkin && !primSkins.empty()) {
+                    // Remap each post-split vertex alias to nearest original vertex skin weight (exact position match)
+                    auto& outSk = gltfMeshInfos[mi].skinVerts;
+                    outSk.resize(cm.positions.size());
+                    std::unordered_map<u64, u32> posHash;
+                    posHash.reserve(preSplitPos.size() * 2u);
+                    auto qKey = [](Vec3f p) -> u64 {
+                        const u64 x = static_cast<u64>(static_cast<i64>(std::llround(p.x * 1e4f)) & 0x1FFFFFull);
+                        const u64 y = static_cast<u64>(static_cast<i64>(std::llround(p.y * 1e4f)) & 0x1FFFFFull);
+                        const u64 z = static_cast<u64>(static_cast<i64>(std::llround(p.z * 1e4f)) & 0x1FFFFFull);
+                        return (x << 42) | (y << 21) | z;
+                    };
+                    for (u32 k = 0; k < preSplitPos.size(); ++k) posHash.try_emplace(qKey(preSplitPos[k]), k);
+                    for (size_t k = 0; k < cm.positions.size(); ++k) {
+                        if (auto it = posHash.find(qKey(cm.positions[k])); it != posHash.end()) {
+                            outSk[k] = primSkins[it->second];
+                        }
+                    }
+                }
                 gltfMeshInfos[mi].meshIndex = static_cast<u32>(meshes.size());
                 gltfMeshInfos[mi].baseMatId = baseMat;
                 gltfMeshInfos[mi].sphere    = cm.sphere;
@@ -681,7 +782,74 @@ bool importGlbBytes(std::span<const u8> bytes,
         }
     }
 
-    // 6. Optional glTF Animations (`animations[].channels` translation/scale) -> native 60fps AnimationSystem!
+    // 6. Optional glTF Animations (`translation`, `rotation`, `scale`, `weights`) -> native 60fps AnimationSystem!
+    auto readScalarFloatAccessor = [&](i64 accIdx, std::vector<f32>& out) -> bool {
+        out.clear();
+        if (!accessors || accIdx < 0 || static_cast<size_t>(accIdx) >= accessors->arr.size()) return false;
+        const auto& acc = accessors->arr[static_cast<size_t>(accIdx)];
+        const i64 bvi = acc.get("bufferView") ? acc.get("bufferView")->asInt(-1) : -1;
+        const u32 cnt = static_cast<u32>(acc.get("count") ? acc.get("count")->asInt(0) : 0);
+        const u32 aOff = static_cast<u32>(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
+        const JsonVal* bvs = root.get("bufferViews");
+        if (!bvs || bvi < 0 || static_cast<size_t>(bvi) >= bvs->arr.size()) return false;
+        const auto& bv = bvs->arr[static_cast<size_t>(bvi)];
+        const u32 bvOff = static_cast<u32>(bv.get("byteOffset") ? bv.get("byteOffset")->asInt(0) : 0);
+        const u32 stride = static_cast<u32>(bv.get("byteStride") ? bv.get("byteStride")->asInt(4) : 4);
+        const size_t base = static_cast<size_t>(bvOff) + aOff;
+        out.reserve(cnt);
+        for (u32 k = 0; k < cnt && base + static_cast<size_t>(k) * stride + 4 <= binChunk.size(); ++k) {
+            f32 v = 0.0f;
+            std::memcpy(&v, binChunk.data() + base + static_cast<size_t>(k) * stride, 4);
+            out.push_back(v);
+        }
+        return !out.empty();
+    };
+    auto readVec4Accessor = [&](i64 accIdx, std::vector<Vec4f>& out) -> bool {
+        out.clear();
+        if (!accessors || accIdx < 0 || static_cast<size_t>(accIdx) >= accessors->arr.size()) return false;
+        const auto& acc = accessors->arr[static_cast<size_t>(accIdx)];
+        const i64 bvi = acc.get("bufferView") ? acc.get("bufferView")->asInt(-1) : -1;
+        const u32 cnt = static_cast<u32>(acc.get("count") ? acc.get("count")->asInt(0) : 0);
+        const u32 aOff = static_cast<u32>(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
+        const JsonVal* bvs = root.get("bufferViews");
+        if (!bvs || bvi < 0 || static_cast<size_t>(bvi) >= bvs->arr.size()) return false;
+        const auto& bv = bvs->arr[static_cast<size_t>(bvi)];
+        const u32 bvOff = static_cast<u32>(bv.get("byteOffset") ? bv.get("byteOffset")->asInt(0) : 0);
+        const u32 stride = static_cast<u32>(bv.get("byteStride") ? bv.get("byteStride")->asInt(16) : 16);
+        const size_t base = static_cast<size_t>(bvOff) + aOff;
+        out.reserve(cnt);
+        for (u32 k = 0; k < cnt && base + static_cast<size_t>(k) * stride + 16 <= binChunk.size(); ++k) {
+            Vec4f v{};
+            std::memcpy(&v, binChunk.data() + base + static_cast<size_t>(k) * stride, 16);
+            out.push_back(v);
+        }
+        return !out.empty();
+    };
+    auto readMat4Accessor = [&](i64 accIdx, std::vector<Mat4d>& out) -> bool {
+        out.clear();
+        if (!accessors || accIdx < 0 || static_cast<size_t>(accIdx) >= accessors->arr.size()) return false;
+        const auto& acc = accessors->arr[static_cast<size_t>(accIdx)];
+        const i64 bvi = acc.get("bufferView") ? acc.get("bufferView")->asInt(-1) : -1;
+        const u32 cnt = static_cast<u32>(acc.get("count") ? acc.get("count")->asInt(0) : 0);
+        const u32 aOff = static_cast<u32>(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
+        const JsonVal* bvs = root.get("bufferViews");
+        if (!bvs || bvi < 0 || static_cast<size_t>(bvi) >= bvs->arr.size()) return false;
+        const auto& bv = bvs->arr[static_cast<size_t>(bvi)];
+        const u32 bvOff = static_cast<u32>(bv.get("byteOffset") ? bv.get("byteOffset")->asInt(0) : 0);
+        const u32 stride = static_cast<u32>(bv.get("byteStride") ? bv.get("byteStride")->asInt(64) : 64);
+        const size_t base = static_cast<size_t>(bvOff) + aOff;
+        out.reserve(cnt);
+        for (u32 k = 0; k < cnt && base + static_cast<size_t>(k) * stride + 64 <= binChunk.size(); ++k) {
+            f32 fm[16];
+            std::memcpy(fm, binChunk.data() + base + static_cast<size_t>(k) * stride, 64);
+            Mat4d m{};
+            for (int c = 0; c < 16; ++c) m.m[c] = static_cast<f64>(fm[c]);
+            out.push_back(m);
+        }
+        return !out.empty();
+    };
+
+    f64 importedAnimMaxSec = 0.0;
     if (const JsonVal* anims = root.get("animations"); anims && anims->kind == JsonVal::Kind::Array && !anims->arr.empty()) {
         const auto& anim0 = anims->arr[0];
         const JsonVal* channels = anim0.get("channels");
@@ -700,42 +868,150 @@ bool importGlbBytes(std::span<const u8> bytes,
                 const i64 outAcc = samp.get("output") ? samp.get("output")->asInt(-1) : -1;
                 if (inAcc < 0 || outAcc < 0) continue;
 
-                // Read keyframe timestamps (SCALAR float) & Vec3 output values
                 std::vector<f32> times;
-                if (const JsonVal* accs = root.get("accessors"); accs && static_cast<size_t>(inAcc) < accs->arr.size()) {
-                    const auto& acc = accs->arr[static_cast<size_t>(inAcc)];
-                    const i64 bvi = acc.get("bufferView") ? acc.get("bufferView")->asInt(-1) : -1;
-                    const u32 cnt = static_cast<u32>(acc.get("count") ? acc.get("count")->asInt(0) : 0);
-                    const u32 aOff = static_cast<u32>(acc.get("byteOffset") ? acc.get("byteOffset")->asInt(0) : 0);
-                    if (const JsonVal* bvs = root.get("bufferViews"); bvs && bvi >= 0 && static_cast<size_t>(bvi) < bvs->arr.size()) {
-                        const u32 bvOff = static_cast<u32>(bvs->arr[static_cast<size_t>(bvi)].get("byteOffset") ? bvs->arr[static_cast<size_t>(bvi)].get("byteOffset")->asInt(0) : 0);
-                        const u32 stride = static_cast<u32>(bvs->arr[static_cast<size_t>(bvi)].get("byteStride") ? bvs->arr[static_cast<size_t>(bvi)].get("byteStride")->asInt(4) : 4);
-                        const size_t base = static_cast<size_t>(bvOff) + aOff;
-                        times.reserve(cnt);
-                        for (u32 k = 0; k < cnt && base + static_cast<size_t>(k) * stride + 4 <= binChunk.size(); ++k) {
-                            f32 tv = 0.0f;
-                            std::memcpy(&tv, binChunk.data() + base + static_cast<size_t>(k) * stride, 4);
-                            times.push_back(tv);
+                if (!readScalarFloatAccessor(inAcc, times)) continue;
+                for (f32 t : times) importedAnimMaxSec = std::max(importedAnimMaxSec, static_cast<f64>(t));
+                const EntityId teid = nodeEntity[static_cast<size_t>(targetNode)];
+                const Guid128 tg = scene.guids()[scene.toDense(teid)];
+
+                if (pathStr == "translation" || pathStr == "scale") {
+                    std::vector<Vec3f> vals;
+                    if (readVec3Accessor(outAcc, vals)) {
+                        const size_t nk = std::min(times.size(), vals.size());
+                        const AnimChannelKind cx = (pathStr == "translation") ? AnimChannelKind::PosX : AnimChannelKind::SclX;
+                        const AnimChannelKind cy = (pathStr == "translation") ? AnimChannelKind::PosY : AnimChannelKind::SclY;
+                        const AnimChannelKind cz = (pathStr == "translation") ? AnimChannelKind::PosZ : AnimChannelKind::SclZ;
+                        for (size_t k = 0; k < nk; ++k) {
+                            const f64 fr = static_cast<f64>(times[k]) * 60.0;
+                            maxFrame = std::max(maxFrame, fr);
+                            scene.animation().setKey(tg, cx, fr, vals[k].x);
+                            scene.animation().setKey(tg, cy, fr, vals[k].y);
+                            scene.animation().setKey(tg, cz, fr, vals[k].z);
                         }
                     }
-                }
-                std::vector<Vec3f> vals;
-                if ((pathStr == "translation" || pathStr == "scale") && readVec3Accessor(outAcc, vals) && !times.empty()) {
-                    const Guid128 tg = scene.guids()[scene.toDense(nodeEntity[static_cast<size_t>(targetNode)])];
-                    const size_t nk = std::min(times.size(), vals.size());
-                    const AnimChannelKind cx = (pathStr == "translation") ? AnimChannelKind::PosX : AnimChannelKind::SclX;
-                    const AnimChannelKind cy = (pathStr == "translation") ? AnimChannelKind::PosY : AnimChannelKind::SclY;
-                    const AnimChannelKind cz = (pathStr == "translation") ? AnimChannelKind::PosZ : AnimChannelKind::SclZ;
-                    for (size_t k = 0; k < nk; ++k) {
-                        const f64 fr = static_cast<f64>(times[k]) * 60.0;
-                        maxFrame = std::max(maxFrame, fr);
-                        scene.animation().setKey(tg, cx, fr, vals[k].x);
-                        scene.animation().setKey(tg, cy, fr, vals[k].y);
-                        scene.animation().setKey(tg, cz, fr, vals[k].z);
+                } else if (pathStr == "rotation") {
+                    std::vector<Vec4f> quats;
+                    if (readVec4Accessor(outAcc, quats)) {
+                        const size_t nk = std::min(times.size(), quats.size());
+                        for (size_t k = 0; k < nk; ++k) {
+                            const f64 fr = static_cast<f64>(times[k]) * 60.0;
+                            maxFrame = std::max(maxFrame, fr);
+                            const Mat4d rm = quatToMat4d(quats[k].x, quats[k].y, quats[k].z, quats[k].w);
+                            const Vec3d deg = Mat4d::extractEulerXYZ(rm) * (180.0 / kPiD);
+                            scene.animation().setKey(tg, AnimChannelKind::RotX, fr, deg.x);
+                            scene.animation().setKey(tg, AnimChannelKind::RotY, fr, deg.y);
+                            scene.animation().setKey(tg, AnimChannelKind::RotZ, fr, deg.z);
+                        }
+                    }
+                } else if (pathStr == "weights") {
+                    std::vector<f32> wvals;
+                    const MorphTag* mt = scene.morphTag(teid);
+                    if (mt && !mt->poses.empty() && readScalarFloatAccessor(outAcc, wvals)) {
+                        const size_t nTargets = mt->poses.size();
+                        for (size_t k = 0; k < times.size(); ++k) {
+                            const f64 fr = static_cast<f64>(times[k]) * 60.0;
+                            maxFrame = std::max(maxFrame, fr);
+                            for (size_t p = 0; p < nTargets && k * nTargets + p < wvals.size(); ++p) {
+                                scene.animation().setPropertyKey(tg, "morph." + std::to_string(p), fr, wvals[k * nTargets + p] * 100.0);
+                            }
+                        }
                     }
                 }
             }
             scene.animation().timeline().endFrame = std::max(scene.animation().timeline().endFrame, std::ceil(maxFrame));
+        }
+    }
+
+    // 7. glTF Skeletal Skins + Joint Animations -> MorphTag Pose Baking (Frame `morph.importSkeleton` parity!)
+    if (const JsonVal* skinsVal = root.get("skins"); skinsVal && skinsVal->kind == JsonVal::Kind::Array) {
+        scene.evaluateHierarchy(jobs);
+        for (size_t ni = 0; ni < nodes->arr.size(); ++ni) {
+            const JsonVal* skIdxVal = nodes->arr[ni].get("skin");
+            const JsonVal* mIdxVal  = nodes->arr[ni].get("mesh");
+            if (!skIdxVal || !mIdxVal || !nodeEntity[ni].isValid()) continue;
+            const i64 si = skIdxVal->asInt(-1);
+            const i64 mi = mIdxVal->asInt(-1);
+            if (si < 0 || static_cast<size_t>(si) >= skinsVal->arr.size()) continue;
+            if (mi < 0 || static_cast<size_t>(mi) >= gltfMeshInfos.size()) continue;
+            const auto& info = gltfMeshInfos[static_cast<size_t>(mi)];
+            if (info.meshIndex >= meshes.size() || info.skinVerts.size() != meshes[info.meshIndex].positions.size()) continue;
+
+            const auto& skJson = skinsVal->arr[static_cast<size_t>(si)];
+            const JsonVal* jointsJson = skJson.get("joints");
+            if (!jointsJson || jointsJson->kind != JsonVal::Kind::Array || jointsJson->arr.empty()) continue;
+
+            std::vector<EntityId> jointEntities;
+            jointEntities.reserve(jointsJson->arr.size());
+            for (const auto& jv : jointsJson->arr) {
+                const i64 jni = jv.asInt(-1);
+                jointEntities.push_back((jni >= 0 && static_cast<size_t>(jni) < nodeEntity.size()) ? nodeEntity[static_cast<size_t>(jni)] : EntityId::invalid());
+            }
+            std::vector<Mat4d> invBinds;
+            if (const JsonVal* ibmAcc = skJson.get("inverseBindMatrices")) {
+                readMat4Accessor(ibmAcc->asInt(-1), invBinds);
+            }
+            while (invBinds.size() < jointEntities.size()) invBinds.push_back(Mat4d::identity());
+
+            const EntityId skinnedEid = nodeEntity[ni];
+            const Guid128 skinnedGuid = scene.guids()[scene.toDense(skinnedEid)];
+            const CanonicalMesh& restMesh = meshes[info.meshIndex];
+            auto& mt = scene.ensureMorphTag(skinnedEid);
+            if (mt.restPositions.empty()) mt.capturePolygonRest(restMesh);
+
+            // Sample skeletal animation into up to 12 Morph poses + keyframed triangular blend weights!
+            const u32 numSamples = (importedAnimMaxSec > 1e-4) ? 10u : 1u;
+            const f64 maxFr = std::max(importedAnimMaxSec * 60.0, 1.0);
+            std::vector<f64> sampleFrames;
+            for (u32 s = 0; s < numSamples; ++s) {
+                const f64 fr = (numSamples == 1u) ? 0.0 : (maxFr * static_cast<f64>(s) / static_cast<f64>(numSamples - 1u));
+                sampleFrames.push_back(fr);
+            }
+
+            std::vector<u32> bakedPoseIndices;
+            for (u32 s = 0; s < numSamples; ++s) {
+                scene.animation().evaluateIntoScene(scene, sampleFrames[s]);
+                scene.evaluateHierarchy(jobs);
+                const Mat4d invMeshW = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(skinnedEid)]);
+
+                // Build skinning matrices per joint in skinned mesh local space
+                std::vector<Mat4d> skinMats(jointEntities.size(), Mat4d::identity());
+                for (size_t j = 0; j < jointEntities.size(); ++j) {
+                    if (jointEntities[j].isValid() && scene.isAlive(jointEntities[j])) {
+                        const Mat4d& jW = scene.worldTransforms()[scene.toDense(jointEntities[j])];
+                        skinMats[j] = Mat4d::mulAffine(invMeshW, Mat4d::mulAffine(jW, invBinds[j]));
+                    }
+                }
+
+                // Evaluate Linear Blend Skinning (LBS) per vertex
+                CanonicalMesh posed = restMesh;
+                for (size_t vi = 0; vi < posed.positions.size(); ++vi) {
+                    const auto& sw = info.skinVerts[vi];
+                    const f32 wSum = sw.weights[0] + sw.weights[1] + sw.weights[2] + sw.weights[3];
+                    if (wSum <= 1e-5f) continue;
+                    const Vec3d vp{restMesh.positions[vi].x, restMesh.positions[vi].y, restMesh.positions[vi].z};
+                    Vec3d acc{0.0, 0.0, 0.0};
+                    for (int k = 0; k < 4; ++k) {
+                        if (sw.weights[k] <= 1e-6f || sw.joints[k] >= skinMats.size()) continue;
+                        acc = acc + skinMats[sw.joints[k]].transformPoint(vp) * (static_cast<f64>(sw.weights[k]) / static_cast<f64>(wSum));
+                    }
+                    posed.positions[vi] = {static_cast<f32>(acc.x), static_cast<f32>(acc.y), static_cast<f32>(acc.z)};
+                }
+                const u32 pIdx = mt.addPoseFromPolygon(posed, "Skel_" + std::to_string(s + 1), MorphInterp::Linear);
+                bakedPoseIndices.push_back(pIdx);
+            }
+
+            // Keyframe hat/triangular blend weights across timeline so playback smoothly animates the baked skeleton!
+            if (numSamples > 1u) {
+                for (u32 p = 0; p < bakedPoseIndices.size(); ++p) {
+                    const std::string prop = "morph." + std::to_string(bakedPoseIndices[p]);
+                    for (u32 s = 0; s < numSamples; ++s) {
+                        scene.animation().setPropertyKey(skinnedGuid, prop, sampleFrames[s], (s == p) ? 100.0 : 0.0, InterpMode::Linear);
+                    }
+                }
+                scene.animation().evaluateIntoScene(scene, 0.0);
+            } else if (!bakedPoseIndices.empty()) {
+                mt.setPoseWeight(bakedPoseIndices[0], 100.0);
+            }
         }
     }
 

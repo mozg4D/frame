@@ -96,21 +96,24 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     // 1. Frustum cull against current camera
     if (!frustumTestSphere(centerCamRel, radius)) return;
 
-    // 2. Hi-Z occlusion cull
-    if (gPush.passIndex == 0u) {
-        float3 prevCenterCamRel = inst.sphereGpuOrigin.xyz - gFrame.prevCameraOffsetGpuOrigin.xyz;
-        if (isOccludedByHiZ(prevCenterCamRel, radius, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w)) {
-            uint slot;
-            counters.InterlockedAdd(8, 1u, slot);
-            if (slot < gPush.maxOccluded) {
-                RWStructuredBuffer<uint> occOut = ResourceDescriptorHeap[gPush.occludedListUav];
-                occOut[slot] = instIdx;
+    // 2. Hi-Z occlusion cull (skipped when lodFlags bit 1 = skipHiZ, e.g. transparent composite pass)
+    bool skipHiZ = (gPush.lodFlags & 2u) != 0u;
+    if (!skipHiZ) {
+        if (gPush.passIndex == 0u) {
+            float3 prevCenterCamRel = inst.sphereGpuOrigin.xyz - gFrame.prevCameraOffsetGpuOrigin.xyz;
+            if (isOccludedByHiZ(prevCenterCamRel, radius, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w)) {
+                uint slot;
+                counters.InterlockedAdd(8, 1u, slot);
+                if (slot < gPush.maxOccluded) {
+                    RWStructuredBuffer<uint> occOut = ResourceDescriptorHeap[gPush.occludedListUav];
+                    occOut[slot] = instIdx;
+                }
+                return;
             }
-            return;
-        }
-    } else {
-        if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y)) {
-            return;
+        } else {
+            if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y)) {
+                return;
+            }
         }
     }
 
@@ -241,7 +244,8 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         bool   uniformPos = (det > 0.0f) && (abs(sx - sy) < maxScale * 1e-3f) && (abs(sy - sz) < maxScale * 1e-3f);
 
         GpuMeshlet ml = meshlets[mesh.meshletBase + localMl];
-        visible = isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, gPush.passIndex, true);
+        bool skipHiZ = (gPush.lodFlags & 2u) != 0u;
+        visible = isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, gPush.passIndex, !skipHiZ);
     }
 
     uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;

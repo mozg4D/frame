@@ -163,7 +163,8 @@ public:
                    f32 uiScale,
                    f32 mouseX,
                    f32 mouseY,
-                   bool ctrlDuplicate = false);
+                   bool ctrlDuplicate = false,
+                   std::span<const CanonicalMesh> meshes = {});
 
     void updateDrag(SceneStore& scene,
                     const ViewportCamera& cam,
@@ -261,6 +262,19 @@ public:
                          f32 mouseX,
                          f32 mouseY);
 
+    // Extended Spline drag supporting Frame Ctrl+Drag segment/vertex-group copy & Shift/Ctrl edge extrusion!
+    bool beginSplineDragEx(SceneStore& scene,
+                           EntityId ownerId,
+                           spline_edit::SplineSelection& sel,
+                           const ViewportCamera& cam,
+                           u32 viewW,
+                           u32 viewH,
+                           f32 uiScale,
+                           f32 mouseX,
+                           f32 mouseY,
+                           bool ctrlAction = false,
+                           bool shiftAction = false);
+
     bool updateSplineDrag(SceneStore& scene,
                           const spline_edit::SplineSelection& sel,
                           const ViewportCamera& cam,
@@ -269,7 +283,8 @@ public:
                           f32 mouseX,
                           f32 mouseY,
                           bool tempQuantize = false,
-                          std::span<const CanonicalMesh> allMeshes = {});
+                          std::span<const CanonicalMesh> allMeshes = {},
+                          bool breakHandle = false);
 
     // Commits Undo entry directly into SceneStore (auto-welds lone moved vertex when close to neighbor)
     bool endSplineDrag(SceneStore& scene,
@@ -343,7 +358,13 @@ private:
     f32                startMouseX_    = 0.0f;
     f32                startMouseY_    = 0.0f;
     f64                startWorldSize_ = 1.0;
+    std::array<f64, 3> startScaleSpan_{1.0, 1.0, 1.0}; // Farthest selected boundary distance from pivot along basis X/Y/Z
     bool               moved_          = false;
+
+    // Frozen Symmetry occurrence map for delta conjugation back to authored source
+    bool               symOccActive_   = false;
+    Mat4d              symSourceToOcc_ = Mat4d::identity();
+    Mat4d              symOccToSource_ = Mat4d::identity();
 
     // Object-mode snapshots + Ctrl-duplicate undo data
     std::vector<DragSnapshot>   snapshots_;

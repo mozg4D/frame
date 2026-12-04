@@ -136,14 +136,24 @@ struct UiQuad {
     uint   pad2;
 };
 
-static const uint kEntityVisible         = 1u << 0;
-static const uint kEntitySelected        = 1u << 1;
-static const uint kEntityHovered         = 1u << 2;
-static const uint kEntityUseMaterialId   = 1u << 4;
-static const uint kMeshHasAuthoredUvFlag = 1u << 30;
-static const uint kMeshClosedSolidFlag   = 1u << 31;
-static const uint kInvalidVisId          = 0xFFFFFFFFu;
-static const uint kMeshDispatchDimX      = 1024u;
+static const uint kEntityVisible           = 1u << 0;
+static const uint kEntitySelected          = 1u << 1;
+static const uint kEntityHovered           = 1u << 2;
+static const uint kEntityUseMaterialId     = 1u << 4;
+static const uint kEntityCurvatureBend     = 1u << 6;
+static const uint kEntityCurvatureGaussian = 1u << 7;
+static const uint kMeshHasCurvatureMaskFlag = 1u << 29;
+static const uint kMeshHasAuthoredUvFlag   = 1u << 30;
+static const uint kMeshClosedSolidFlag     = 1u << 31;
+static const uint kTriIdxMask              = 0x3Fu;
+static const uint kTriEdgeBcBit            = 1u << 6;
+static const uint kTriEdgeCaBit            = 1u << 7;
+static const uint kTriEdgeAbBit            = 1u << 14;
+static const uint kTriHasEdgeMaskBit       = 1u << 15;
+static const uint kTriCurvatureMaskBit     = 1u << 22;
+static const uint kVisTransparentBit       = 0x80000000u;
+static const uint kInvalidVisId            = 0xFFFFFFFFu;
+static const uint kMeshDispatchDimX        = 1024u;
 
 inline float3 transformPointGpuOrigin(GpuInstanceData inst, float3 p) {
     return float3(
