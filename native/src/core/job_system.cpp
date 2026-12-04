@@ -5,6 +5,9 @@
 namespace frame {
 
 JobSystem::JobSystem(u32 workerCount) {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    (void)workerCount;
+#else
     if (workerCount == 0) {
         const u32 hw = std::thread::hardware_concurrency();
         workerCount = hw > 1 ? (hw - 1u) : 1u;
@@ -13,9 +16,11 @@ JobSystem::JobSystem(u32 workerCount) {
     for (u32 i = 0; i < workerCount; ++i) {
         workers_.emplace_back(&JobSystem::workerLoop, this, i);
     }
+#endif
 }
 
 JobSystem::~JobSystem() {
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
     {
         std::lock_guard<std::mutex> lk(mutex_);
         stopping_ = true;
@@ -25,6 +30,7 @@ JobSystem::~JobSystem() {
     for (auto& t : workers_) {
         if (t.joinable()) t.join();
     }
+#endif
 }
 
 void JobSystem::parallelFor(u32 count, u32 grainSize, const std::function<void(u32, u32)>& fn) {

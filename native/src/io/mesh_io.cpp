@@ -438,11 +438,13 @@ bool importObjBytes(std::span<const u8> bytes,
             f32 u = 0, v = 0;
             if (iss >> u >> v) allUv.push_back({u, 1.0f - v}); // Flip V to Frame/DX top-left convention
         } else if (tok == "mtllib" && !searchDir.empty()) {
+#ifndef __EMSCRIPTEN__
             std::string mtlRel;
             std::getline(iss >> std::ws, mtlRel);
             if (!mtlRel.empty()) {
                 parseMtlFile(searchDir / pathFromUtf8(mtlRel), scene, matByName, addedMats);
             }
+#endif
         } else if (tok == "usemtl") {
             std::getline(iss >> std::ws, activeMatName);
         } else if (tok == "o" || tok == "g") {

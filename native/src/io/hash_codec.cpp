@@ -1595,6 +1595,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     }
                 }
                 // Try loading ALL objects, UVs, and materials from workspace models/ stock asset!
+#ifndef __EMSCRIPTEN__
                 const std::filesystem::path candidates[] = {
                     pathFromUtf8(relAsset),
                     std::filesystem::path("..") / pathFromUtf8(relAsset),
@@ -1697,6 +1698,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
                         break;
                     }
                 }
+#else
+                (void)relAsset;
+#endif
             }
         } else if (obj.type == 2u) {
             desc.kind = EntityKind::Light;

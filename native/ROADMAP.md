@@ -228,5 +228,15 @@
 
 ## Дальнейшие этапы (дорожная карта вперёд)
 
-### Этап 5 — Унификация Web ↔ Native (Единая кодовая база ядер)
-- Сборка `src/core/`, `src/scene/`, `src/geometry/`, `src/io/`, `src/editor/` через **Emscripten → WASM** для подключения в `index.html`, плюс единые Slang-шейдеры (`DXIL` + `WGSL`), чтобы правки геометрии, `HASH`, `SplinePatch`, `Retopology`, `Unite` и PBR вносились в одном месте для обеих версий.
+### ✅ Этап 5 (Фазы 1–2) — Унификация Web ↔ Native: Единое C++23 WASM-ядро в Web PWA (`SYNC-013`)
+- **Фаза 1 — Портативный Emscripten 7.0.1 тулчейн, C++23 WASM C-ABI и 3 профиля сборки (`native/wasm/*`, `native/build-wasm.cmd`):**
+  - Внесены минимальные гварды `__EMSCRIPTEN__` (+14 строк в `job_system.cpp`, `hash_codec.cpp`, `mesh_io.cpp`, `extra_io.cpp`, 0 влияния на Windows DX12 сборку).
+  - Настроена standalone-сборка `frame_core`, `frame_geometry`, `frame_scene`, `frame_io` + `meshoptimizer` (`-fno-exceptions -fno-rtti -flto -msimd128 -Wl,--gc-sections --no-entry -sSTANDALONE_WASM=1 -sFILESYSTEM=0`) с нулевым JS-glue и профилями `speed` (`-O3`), `balanced` (`-Os`), `size` (`-Oz`).
+  - По результатам прогретых замеров на всех рабочих нагрузках выбран самый быстрый профиль **`speed` (`-O3` + LTO + SIMD128)**: `wasm/frame-core.wasm` (`1,870 KiB` raw / `511 KiB` Brotli; геометрия-only таргет `512 KiB` raw / `152 KiB` Brotli).
+  - Сравнение профилей (`node tests/wasm-core-phase1.mjs`): `wasm-speed` быстрее `wasm-balanced` на всех тяжёлых ядрах (`Boolean 36.7 vs 47.2 ms`, `Unite QEF48 682.1 vs 808.7 ms`, `QEM Retopo 10.1 vs 10.9 ms` [против `262.1 ms` JS], `SplinePatch 2,304 cells RMF-Plan CAD 51.3 ms / Organic 14.3 ms`, `car.hash 0.90 vs 1.19 ms` [7.1× быстрее Web JS decode-only], стабильность памяти 50× Boolean: `20.1 MiB`, 0 байт утечки).
+- **Фаза 2 — Интеграция `FrameWasmCore` в Web PWA, `FrameHash`, параллельные воркеры и Offline Cache (`index.html`, `frame-sw.js`, `tools/serve.py`, `wasm/frame-core.wasm`):**
+  - Добавлен неблокирующий синглтон `FrameWasmCore` (`window.frameWasm`) с параллельной streaming-компиляцией (`compileStreaming` + fallback `arrayBuffer`), передачей предкомпилированного `WebAssembly.Module` во все воркеры пула `hashWorker` (`<1 ms` инстанцирование без повторной компиляции) и безопасным пропуском в standalone HTML Player без сетевых запросов.
+  - Реализована гибридная маршрутизация `FrameHash`: fused WASM `hashDecodeBlock`/`hashEncodeBlock` (gzip + predictor + validation за 1 вызов) для блоков `<=128 KiB` / `<64 KiB` и нативный `DecompressionStream`/`CompressionStream` + WASM `hashPreparePredict`/`hashRestorePredict` для многомегабайтных чанков.
+  - Телеметрия выведена в `diagnostics.frame.wasm` (без изменения канонического списка `window.frameAI` инструментов); `wasm/frame-core.wasm` добавлен в Service Worker `CORE` и MIME `application/wasm` в `tools/serve.py` и `createFrameHTMLPackage`; попутно исправлен `BUG-P032` (регистронезависимые единицы SVG в `decodeSVG`).
+  - **Верификация Фазы 1+2:** `tests/wasm-core-phase1.mjs`, `tests/wasm-pwa-browser.mjs`, все CPU/Browser гейты (`syntax`, `hash-*`, `html-player-*`, `popup-packaging`, `pwa`, `svg-import`, `web-sync-contract`) и нативный DX12 `frame_tests.exe` (**0 failures**, RTX 500k `0.696 ms`) — **100% PASS**.
+- **Дальнейший этап 5 (Фаза 3+, по запросу):** постепенная замена JS-дублей в `index.html` (11-форматный I/O, Parametric Solids, Plants, UV, QEM/Boolean/Unite после 1:1 паритета WebGPU-контрактов) на вызовы `window.frameWasm` + публикация общих Slang→WGSL шейдеров.

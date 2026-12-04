@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 03 dec 16:15">
+<meta name="frame-version" content="2026 04 dec 17:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -16293,7 +16293,7 @@ function frameResourceURL(value){return globalThis.frameHTMLPlayer?globalThis.fr
 // One-file export packaging. The native HASH and program sources stay unchanged.
 function createFrameHTMLPackage(){
  const endScript='<'+ '/script>',blockBytes=192*1024;
- const mime=path=>/\.(m?js)$/i.test(path)?'text/javascript':/\.json$/i.test(path)?'application/json':/\.svg$/i.test(path)?'image/svg+xml':/\.hash$/i.test(path)?'application/x-frame-hash':'';
+ const mime=path=>/\.(m?js)$/i.test(path)?'text/javascript':/\.wasm$/i.test(path)?'application/wasm':/\.json$/i.test(path)?'application/json':/\.svg$/i.test(path)?'image/svg+xml':/\.hash$/i.test(path)?'application/x-frame-hash':'';
  function parsed(source){
   if(typeof source!=='string'||!/^\s*<!doctype\s+html\s*>/i.test(source)||!/<\/html>\s*$/i.test(source))throw Error('Incomplete Frame HTML source');
   const doc=new DOMParser().parseFromString(source,'text/html');
@@ -16484,8 +16484,12 @@ function createFrameHashCodec(){
       raw[0]===0x52&&raw[1]===0x49&&raw[2]===0x46&&raw[3]===0x46&&raw[8]===0x57&&raw[9]===0x45&&raw[10]===0x42&&raw[11]===0x50
     );
   }
+  let wasmCodec=null;
+  const attachWasm=codec=>{wasmCodec=codec||null;};
   function prepare(raw,type){
-    if(raw.byteLength%4)throw Error('Invalid HASH prediction input');const n=raw.length/4,aligned=LITTLE_ENDIAN&&(raw.byteOffset&3)===0,words=aligned?new Uint32Array(raw.buffer,raw.byteOffset,n):null,v=aligned?null:new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+    if(raw.byteLength%4)throw Error('Invalid HASH prediction input');
+    if(wasmCodec&&raw.byteLength>=4096&&(type===T.float32||type===T.uint32))return wasmCodec.hashPreparePredict(raw,type);
+    const n=raw.length/4,aligned=LITTLE_ENDIAN&&(raw.byteOffset&3)===0,words=aligned?new Uint32Array(raw.buffer,raw.byteOffset,n):null,v=aligned?null:new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
     if(type===T.float32){
       // XOR same-axis Float32 bit patterns, then byte planes. No quantization.
       const out=new Uint8Array(4+raw.length),o=new DataView(out.buffer);o.setUint32(0,n,true);
@@ -16508,7 +16512,9 @@ function createFrameHashCodec(){
     for(let i=0;i<n;i++){const word=words?words[i]:v.getUint32(i*4,true),predictor=phase?anchor:lastAnchor,d=(word-predictor)|0;let z=((d<<1)^(d>>31))>>>0;while(z>=128){out[at++]=(z&127)|128;z>>>=7;}out[at++]=z;if(phase===0){anchor=lastAnchor=word;phase=1;}else if(phase===1)phase=2;else phase=0;}return out.subarray(0,at);
   }
   function restore(raw,type,options=null){
-    if(raw.length<4)throw Error('Truncated HASH prediction');const len=raw.length,n=new DataView(raw.buffer,raw.byteOffset,4).getUint32(0,true);
+    if(raw.length<4)throw Error('Truncated HASH prediction');
+    if(wasmCodec&&raw.length>=4096&&(type===T.float32||type===T.uint32))return wasmCodec.hashRestorePredict(raw,type,options);
+    const len=raw.length,n=new DataView(raw.buffer,raw.byteOffset,4).getUint32(0,true);
     if(type===T.float32){
       if(len!==4+n*4)throw Error('Invalid HASH Float32 prediction length');
       const out=new Uint8Array(n*4),words=LITTLE_ENDIAN?new Uint32Array(out.buffer):null,v=words?null:new DataView(out.buffer);
@@ -16563,10 +16569,13 @@ function createFrameHashCodec(){
   }
   async function encodeBlock(raw,type){
     let best=raw,bestSize=raw.byteLength,flags=0;
-    if(typeof CompressionStream==='function'&&raw.byteLength>=128&&!(type===T.bytes&&isPrecompressed(raw))){
-      const gzip=source=>new Response(new Blob([source]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
-      let candidate=await gzip(raw);if(candidate.size<bestSize){best=candidate;bestSize=candidate.size;flags=ZIP;}
-      if(type===T.float32||type===T.uint32){candidate=await gzip(prepare(raw,type));if(candidate.size<bestSize){best=candidate;bestSize=candidate.size;flags=ZIP|PREDICT;}}
+    if(raw.byteLength>=128&&!(type===T.bytes&&isPrecompressed(raw))){
+      if(wasmCodec&&raw.byteLength<65536)return wasmCodec.hashEncodeBlock(raw,type);
+      if(typeof CompressionStream==='function'){
+        const gzip=source=>new Response(new Blob([source]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+        let candidate=await gzip(raw);if(candidate.size<bestSize){best=candidate;bestSize=candidate.size;flags=ZIP;}
+        if(type===T.float32||type===T.uint32){candidate=await gzip(prepare(raw,type));if(candidate.size<bestSize){best=candidate;bestSize=candidate.size;flags=ZIP|PREDICT;}}
+      }
     }
     return {bytes:best,storedBytes:bestSize,flags};
   }
@@ -16602,10 +16611,15 @@ function createFrameHashCodec(){
       return buildChunkedRecord(record.id,record.type,raw.length,CHUNK_BYTES,blocks);
     }
     let data=new Blob([raw]),type=record.type;
-    if(typeof CompressionStream==='function'&&raw.length>=128&&!(record.type===T.bytes&&isPrecompressed(raw))){
-      const gzip=source=>new Response(new Blob([source]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
-      let best=await gzip(raw);if(best.size<data.size){data=best;type=record.type|ZIP;}
-      if(record.type===T.float32||record.type===T.uint32){best=await gzip(prepare(raw,record.type));if(best.size<data.size){data=best;type=record.type|ZIP|PREDICT;}}
+    if(raw.length>=128&&!(record.type===T.bytes&&isPrecompressed(raw))){
+      if(wasmCodec&&raw.length<65536){
+        const enc=wasmCodec.hashEncodeBlock(raw,record.type);
+        if(enc.flags){data=new Blob([enc.bytes]);type=record.type|enc.flags;}
+      }else if(typeof CompressionStream==='function'){
+        const gzip=source=>new Response(new Blob([source]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+        let best=await gzip(raw);if(best.size<data.size){data=best;type=record.type|ZIP;}
+        if(record.type===T.float32||record.type===T.uint32){best=await gzip(prepare(raw,record.type));if(best.size<data.size){data=best;type=record.type|ZIP|PREDICT;}}
+      }
     }
     return {blob:new Blob([header(type,record.id,data.size),data]),storedBytes:data.size,rawBytes:raw.length,type,inline:raw.length<128?raw:null};
   }
@@ -16707,6 +16721,11 @@ function createFrameHashCodec(){
     if(!record)throw Error('Missing HASH property');if(record.unsupported)throw Error('Unsupported HASH record type');
     if(!(record.encoding&(ZIP|CHUNKED))&&packed.length>maxDecoded)throw Error('HASH decoded record limit');
     if(record.encoding&CHUNKED)return read(new Blob([packed]),{...record,offset:0,length:packed.length},undefined,maxDecoded);
+    if(wasmCodec&&(record.encoding&ZIP)&&packed.byteLength<=131072){
+      const raw=wasmCodec.hashDecodeBlock(packed,record.type,record.encoding,maxDecoded,null);
+      if(raw.length>maxDecoded)throw Error('HASH decoded record limit');
+      return finishTyped(record,raw);
+    }
     const compressedLimit=Number.isFinite(maxDecoded)?(record.encoding&PREDICT?maxDecoded*2+64:maxDecoded):Infinity;
     let raw=record.encoding&ZIP?await collect(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')),compressedLimit):packed;
     if(record.encoding&PREDICT)raw=restore(raw,record.type);
@@ -16723,14 +16742,23 @@ function createFrameHashCodec(){
         if(range){
           const packed=await range(b.offset,b.length);
           if(b.flags&ZIP){
-            const limit=b.flags&PREDICT?b.rawLength*2+64:b.rawLength;
-            raw=await collect(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')),limit);
-            if(b.flags&PREDICT)raw=restore(raw,record.type);
+            if(wasmCodec&&packed.byteLength<=131072){
+              raw=wasmCodec.hashDecodeBlock(packed,record.type,b.flags,b.rawLength,null);
+            }else{
+              const limit=b.flags&PREDICT?b.rawLength*2+64:b.rawLength;
+              raw=await collect(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')),limit);
+              if(b.flags&PREDICT)raw=restore(raw,record.type);
+            }
           }else raw=packed;
         }else if(b.flags&ZIP){
-          const limit=b.flags&PREDICT?b.rawLength*2+64:b.rawLength;
-          raw=await collect(file.slice(b.offset,b.offset+b.length).stream().pipeThrough(new DecompressionStream('gzip')),limit);
-          if(b.flags&PREDICT)raw=restore(raw,record.type);
+          if(wasmCodec&&b.length<=131072){
+            const packed=new Uint8Array(await file.slice(b.offset,b.offset+b.length).arrayBuffer());
+            raw=wasmCodec.hashDecodeBlock(packed,record.type,b.flags,b.rawLength,null);
+          }else{
+            const limit=b.flags&PREDICT?b.rawLength*2+64:b.rawLength;
+            raw=await collect(file.slice(b.offset,b.offset+b.length).stream().pipeThrough(new DecompressionStream('gzip')),limit);
+            if(b.flags&PREDICT)raw=restore(raw,record.type);
+          }
         }else raw=new Uint8Array(await file.slice(b.offset,b.offset+b.length).arrayBuffer());
         if(raw.length!==b.rawLength)throw Error('Invalid HASH chunk length');
         out.set(raw,b.rawOffset);
@@ -16739,9 +16767,23 @@ function createFrameHashCodec(){
     }
     if(!(record.encoding&ZIP)&&record.length>maxDecoded)throw Error('HASH decoded record limit');
     const compressedLimit=Number.isFinite(maxDecoded)?(record.encoding&PREDICT?maxDecoded*2+64:maxDecoded):Infinity;let raw;
-    if(range){const packed=await range(record.offset,record.length);raw=record.encoding&ZIP?await collect(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')),compressedLimit):packed.slice();}
-    else{const blob=file.slice(record.offset,record.offset+record.length);raw=record.encoding&ZIP?await collect(blob.stream().pipeThrough(new DecompressionStream('gzip')),compressedLimit):new Uint8Array(await blob.arrayBuffer());}
-    if(record.encoding&PREDICT)raw=restore(raw,record.type);if(raw.length>maxDecoded)throw Error('HASH decoded record limit');
+    if(range){
+      const packed=await range(record.offset,record.length);
+      if(wasmCodec&&(record.encoding&ZIP)&&packed.byteLength<=131072){
+        raw=wasmCodec.hashDecodeBlock(packed,record.type,record.encoding,maxDecoded,null);
+      }else{
+        raw=record.encoding&ZIP?await collect(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')),compressedLimit):packed.slice();
+        if(record.encoding&PREDICT)raw=restore(raw,record.type);
+      }
+    }else if(wasmCodec&&(record.encoding&ZIP)&&record.length<=131072){
+      const packed=new Uint8Array(await file.slice(record.offset,record.offset+record.length).arrayBuffer());
+      raw=wasmCodec.hashDecodeBlock(packed,record.type,record.encoding,maxDecoded,null);
+    }else{
+      const blob=file.slice(record.offset,record.offset+record.length);
+      raw=record.encoding&ZIP?await collect(blob.stream().pipeThrough(new DecompressionStream('gzip')),compressedLimit):new Uint8Array(await blob.arrayBuffer());
+      if(record.encoding&PREDICT)raw=restore(raw,record.type);
+    }
+    if(raw.length>maxDecoded)throw Error('HASH decoded record limit');
     return finishTyped(record,raw);
   }
   const snapshotFields=[['nativeFrames',K.camera],['nativePivot',K.pivot],['preserveCameraFrames',K.flags]];
@@ -16755,7 +16797,7 @@ function createFrameHashCodec(){
   function openSnapshot(bytes,reviver){const root=snapshotRecord(bytes);if(root.id!==K.parameters)throw Error('Invalid HASH snapshot root');const value=values.decode(root.data,reviver),seen=new Set();let at=root.end;while(at<bytes.length){const row=snapshotRecord(bytes,at),field=snapshotFields.find(([,id])=>id===row.id)?.[0];if(!field||seen.has(field)||!Array.isArray(value?.nodes))throw Error('Invalid HASH snapshot field');seen.add(field);value[field]=values.decode(row.data,reviver);at=row.end;}return value;}
   function sameSnapshotContent(a,b){return values.equal(snapshotPayload(a),snapshotPayload(b));}
   function references(bytes){let refs=snapshotReferences.get(bytes);if(!refs){refs=values.strings(snapshotPayload(bytes));snapshotReferences.set(bytes,refs);}return refs;}
-  return Object.freeze({K,T,ZIP,PREDICT,address,addressOwner,newId,hex,pack,packForWrite,index,read,reader,prepare,restore,MAX_RECORD,CHUNKED,CHUNK_BYTES,chunkedLayout,encodeBlock,buildChunkedRecord,values,snapshot,openSnapshot,references,sameSnapshotContent});
+  return Object.freeze({K,T,ZIP,PREDICT,address,addressOwner,newId,hex,pack,packForWrite,index,read,reader,prepare,restore,MAX_RECORD,CHUNKED,CHUNK_BYTES,chunkedLayout,encodeBlock,buildChunkedRecord,values,snapshot,openSnapshot,references,sameSnapshotContent,attachWasm});
 }
 function createFrameHashWriteBatch(write,limit=4*1024*1024){
   let size=0,at=0,first=0,slab=null,parts=[];
@@ -29394,6 +29436,211 @@ fn organicEval(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
 <script id="frame-native-engine">
 frameHTMLSourceIdentity=framePlayer?null:FrameHTMLPackage.sourceIdentity(document);
 frameHTMLSourceIdentity?.catch(()=>{});
+// Shared C++23 WASM Core compiled from native/src/ (-O3 + LTO + SIMD128).
+// Loaded once, cached offline by Service Worker, shared across Web Workers via precompiled WebAssembly.Module.
+const FrameWasmCore=(()=>{
+  const MODULE_PATH='wasm/frame-core.wasm';
+  const td=new TextDecoder('utf-8'),te=new TextEncoder();
+  const stats={hashBlocksDecoded:0,hashBlocksEncoded:0,hashPredictPrepared:0,hashPredictRestored:0,workerInstantiations:0,geometryOps:0,ioOps:0};
+  let compiled=null,instance=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
+  function makeWasi(){
+    let memRef=null;
+    return {
+      setMemory(m){memRef=m;},
+      imports:{
+        env:{emscripten_notify_memory_growth(){}},
+        wasi_snapshot_preview1:{
+          fd_close(){return 0;},
+          fd_write(_f,_i,_l,nw){if(memRef&&nw)new DataView(memRef.buffer).setUint32(nw,0,true);return 0;},
+          fd_seek(){return 0;},fd_read(){return 0;},
+          environ_sizes_get(cp,bp){if(memRef){const d=new DataView(memRef.buffer);d.setUint32(cp,0,true);d.setUint32(bp,0,true);}return 0;},
+          environ_get(){return 0;},
+          proc_exit(c){throw Error('Frame WASM exit '+c);},
+          clock_time_get(_i,_p,op){if(memRef)new DataView(memRef.buffer).setBigUint64(op,BigInt(Date.now())*1000000n,true);return 0;}
+        }
+      }
+    };
+  }
+  function resolveUrl(){
+    if(globalThis.frameHTMLPlayer){try{return globalThis.frameHTMLPlayer.resource(MODULE_PATH);}catch{return null;}}
+    return MODULE_PATH;
+  }
+  function lastErr(){const n=ex.frame_wasm_last_error_len();if(!n)return 'Frame WASM operation failed';return td.decode(new Uint8Array(mem.buffer,ex.frame_wasm_last_error_ptr(),n));}
+  function allocCopy(arr){
+    const src=arr instanceof Uint8Array?arr:new Uint8Array(arr.buffer,arr.byteOffset,arr.byteLength);
+    const p=ex.frame_wasm_alloc(src.byteLength||1);if(!p)throw Error('Frame WASM OOM');
+    if(src.byteLength)new Uint8Array(mem.buffer,p,src.byteLength).set(src);
+    return p;
+  }
+  function takeBytes(h){
+    if(!h)throw Error(lastErr());
+    try{const n=ex.frame_wasm_bytes_len(h),p=ex.frame_wasm_bytes_ptr(h);return p&&n?new Uint8Array(mem.buffer,p,n).slice():new Uint8Array(0);}
+    finally{ex.frame_wasm_bytes_free(h);}
+  }
+  function readMeshHdr(hp){
+    const d=new DataView(mem.buffer);
+    const vc=d.getUint32(hp,true),tc=d.getUint32(hp+4,true),pp=d.getUint32(hp+8,true),np=d.getUint32(hp+12,true),up=d.getUint32(hp+16,true),ip=d.getUint32(hp+20,true),ep=d.getUint32(hp+24,true),cp=d.getUint32(hp+28,true),mp=d.getUint32(hp+32,true),fl=d.getUint32(hp+36,true);
+    return {
+      vertexCount:vc,triCount:tc,
+      positions:pp?new Float32Array(mem.buffer,pp,vc*3).slice():new Float32Array(0),
+      normals:np?new Float32Array(mem.buffer,np,vc*3).slice():new Float32Array(0),
+      uvs:up?new Float32Array(mem.buffer,up,vc*2).slice():null,
+      indices:ip?new Uint32Array(mem.buffer,ip,tc*3).slice():new Uint32Array(0),
+      triEdgeFlags:ep?new Uint8Array(mem.buffer,ep,tc).slice():null,
+      triCellIds:cp?new Uint32Array(mem.buffer,cp,tc).slice():null,
+      triMatIds:mp?new Uint16Array(mem.buffer,mp,tc).slice():null,
+      hasAuthoredUv:(fl&1)!==0,
+      boundsMin:[d.getFloat32(hp+40,true),d.getFloat32(hp+44,true),d.getFloat32(hp+48,true)],
+      boundsMax:[d.getFloat32(hp+52,true),d.getFloat32(hp+56,true),d.getFloat32(hp+60,true)],
+      signedVolume:d.getFloat64(hp+64,true)
+    };
+  }
+  function takeMesh(h){
+    if(!h)throw Error(lastErr());
+    try{const hp=ex.frame_wasm_mesh_header(h);if(!hp)throw Error('Invalid WASM mesh header');return readMeshHdr(hp);}
+    finally{ex.frame_wasm_mesh_free(h);}
+  }
+  function requireReady(){if(!ex)throw Error('Frame WASM core not ready'+(loadError?': '+loadError:''));}
+  const hashBridge={
+    hashPreparePredict(raw,type){
+      const p=allocCopy(raw);
+      try{stats.hashPredictPrepared++;return takeBytes(ex.frame_wasm_hash_prepare_predict(p,raw.byteLength,type));}
+      finally{ex.frame_wasm_free(p);}
+    },
+    hashRestorePredict(enc,type,options=null){
+      const p=allocCopy(enc),mp=options?.trackMax?ex.frame_wasm_alloc(8):0;
+      try{
+        const vf=(options?.checkFinite?1:0)|(options?.trackMax?2:0)|(options?.maxExclusive!==undefined?4:0);
+        const me=options?.maxExclusive!==undefined?(options.maxExclusive>>>0):0;
+        stats.hashPredictRestored++;
+        const out=takeBytes(ex.frame_wasm_hash_restore_predict(p,enc.byteLength,type,vf,me,mp));
+        if(mp&&options)options.max=Number(new DataView(mem.buffer).getBigInt64(mp,true));
+        return out;
+      }finally{ex.frame_wasm_free(p);if(mp)ex.frame_wasm_free(mp);}
+    },
+    hashDecodeBlock(packed,type,flags,maxDecoded=0,options=null){
+      const p=allocCopy(packed),mp=options?.trackMax?ex.frame_wasm_alloc(8):0;
+      try{
+        const vf=(options?.checkFinite?1:0)|(options?.trackMax?2:0)|(options?.maxExclusive!==undefined?4:0);
+        const me=options?.maxExclusive!==undefined?(options.maxExclusive>>>0):0;
+        const lim=Number.isFinite(maxDecoded)&&maxDecoded>0?Math.min(0xffffffff,maxDecoded)>>>0:0;
+        stats.hashBlocksDecoded++;
+        const out=takeBytes(ex.frame_wasm_hash_decode_block(p,packed.byteLength,type,flags,lim,vf,me,mp));
+        if(mp&&options)options.max=Number(new DataView(mem.buffer).getBigInt64(mp,true));
+        return out;
+      }finally{ex.frame_wasm_free(p);if(mp)ex.frame_wasm_free(mp);}
+    },
+    hashEncodeBlock(raw,type){
+      const p=allocCopy(raw),fp=ex.frame_wasm_alloc(4);
+      try{
+        stats.hashBlocksEncoded++;
+        const bytes=takeBytes(ex.frame_wasm_hash_encode_block(p,raw.byteLength,type,fp));
+        const flags=new DataView(mem.buffer).getUint32(fp,true);
+        return {bytes,storedBytes:bytes.byteLength,flags};
+      }finally{ex.frame_wasm_free(p);ex.frame_wasm_free(fp);}
+    }
+  };
+  async function init(){
+    if(ex)return true;
+    if(typeof WebAssembly!=='object'||typeof fetch!=='function')return false;
+    const url=resolveUrl();if(!url)return false;
+    const t0=performance.now();
+    try{
+      const resp=await fetch(url);
+      if(!resp.ok)throw Error('HTTP '+resp.status+' loading '+MODULE_PATH);
+      let mod=null;
+      if(typeof WebAssembly.compileStreaming==='function'&&/^application\/wasm\b/i.test(resp.headers.get('Content-Type')||'')){
+        try{mod=await WebAssembly.compileStreaming(resp.clone());}catch{}
+      }
+      if(!mod)mod=await WebAssembly.compile(await resp.arrayBuffer());
+      const wasi=makeWasi(),inst=await WebAssembly.instantiate(mod,wasi.imports);
+      wasi.setMemory(inst.exports.memory);
+      if(typeof inst.exports._initialize==='function')inst.exports._initialize();
+      compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;
+      compileMs=+(performance.now()-t0).toFixed(2);loadError=null;
+      FrameHash.attachWasm(hashBridge);
+      return true;
+    }catch(err){
+      loadError=err?.message||String(err);
+      return false;
+    }
+  }
+  function warmup(){readyPromise??=init();return readyPromise;}
+  const api=Object.freeze({
+    MODULE_PATH,
+    warmup,
+    get ready(){return warmup();},
+    isReady:()=>!!ex,
+    compiledModule:()=>compiled,
+    recordWorkerStat(kind){if(kind==='init')stats.workerInstantiations++;else if(kind==='decode')stats.hashBlocksDecoded++;else if(kind==='encode')stats.hashBlocksEncoded++;},
+    diagnostics:()=>({
+      ready:!!ex,abiVersion:ex?ex.frame_wasm_abi_version():0,modulePath:MODULE_PATH,profile:'speed-O3-simd128',
+      compileMs,memoryBytes:mem?mem.buffer.byteLength:0,error:loadError,stats:{...stats}
+    }),
+    boolean(meshA,meshB,op=1,creaseAngleDeg=44){
+      requireReady();stats.geometryOps++;
+      const pA=allocCopy(meshA.positions),iA=allocCopy(meshA.indices),xA=meshA.matrix?allocCopy(Float64Array.from(meshA.matrix)):0;
+      const pB=allocCopy(meshB.positions),iB=allocCopy(meshB.indices),xB=meshB.matrix?allocCopy(Float64Array.from(meshB.matrix)):0;
+      try{return takeMesh(ex.frame_wasm_boolean(pA,meshA.positions.length/3,iA,meshA.indices.length,xA,pB,meshB.positions.length/3,iB,meshB.indices.length,xB,op,creaseAngleDeg));}
+      finally{ex.frame_wasm_free(pA);ex.frame_wasm_free(iA);if(xA)ex.frame_wasm_free(xA);ex.frame_wasm_free(pB);ex.frame_wasm_free(iB);if(xB)ex.frame_wasm_free(xB);}
+    },
+    retopoQem(mesh,opts={}){
+      requireReady();stats.geometryOps++;
+      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices),s=opts.selectedFaces?.length?allocCopy(Uint32Array.from(opts.selectedFaces)):0;
+      try{
+        const fl=((opts.preserveHardEdges??true)?1:0)|((opts.preserveBoundary??true)?2:0);
+        return takeMesh(ex.frame_wasm_retopo_qem(p,mesh.positions.length/3,i,mesh.indices.length,s,opts.selectedFaces?.length||0,opts.targetTriangles||0,opts.targetRatio??0.5,opts.curvatureWeight??2,opts.maxDeviation||0,opts.smoothRadius||0,opts.creaseAngleDeg??44,fl,opts.smoothIterations||0));
+      }finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);if(s)ex.frame_wasm_free(s);}
+    },
+    subdivide(mesh,levels=1,smoothLoop=false,creaseAngleDeg=44){
+      requireReady();stats.geometryOps++;
+      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
+      try{return takeMesh(ex.frame_wasm_subdivide(p,mesh.positions.length/3,i,mesh.indices.length,levels,smoothLoop?1:0,creaseAngleDeg));}
+      finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
+    },
+    planeSlice(mesh,pt,nrm,discardNeg=true,capCut=true,creaseAngleDeg=44){
+      requireReady();stats.geometryOps++;
+      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
+      try{return takeMesh(ex.frame_wasm_plane_slice(p,mesh.positions.length/3,i,mesh.indices.length,pt[0],pt[1],pt[2],nrm[0],nrm[1],nrm[2],discardNeg?1:0,capCut?1:0,creaseAngleDeg));}
+      finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
+    },
+    evalSplinePatch(spl1Bytes,mode='cad',subdiv=6,lodScale=1){
+      requireReady();stats.geometryOps++;
+      const p=allocCopy(spl1Bytes);
+      try{return takeMesh(ex.frame_wasm_spline_patch_eval(p,spl1Bytes.byteLength,mode==='organic'?1:0,subdiv,lodScale));}
+      finally{ex.frame_wasm_free(p);}
+    },
+    projectUv(mesh,kind=0,angleLimitDeg=62,margin=0.012,creaseAngleDeg=44){
+      requireReady();stats.geometryOps++;
+      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
+      try{return takeMesh(ex.frame_wasm_uv_project(p,mesh.positions.length/3,i,mesh.indices.length,kind,angleLimitDeg,margin,creaseAngleDeg));}
+      finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
+    },
+    convertFormat(srcFmt,bytes,dstFmt,mmScale=0.001){
+      requireReady();stats.ioOps++;
+      const p=allocCopy(bytes);
+      try{return takeBytes(ex.frame_wasm_io_convert(srcFmt,p,bytes.byteLength,dstFmt,mmScale));}
+      finally{ex.frame_wasm_free(p);}
+    },
+    hashToShareUrl(hashBytes){
+      requireReady();stats.ioOps++;
+      const p=allocCopy(hashBytes);
+      try{return td.decode(takeBytes(ex.frame_wasm_hash_to_share_url(p,hashBytes.byteLength)));}
+      finally{ex.frame_wasm_free(p);}
+    },
+    shareUrlToHash(url){
+      requireReady();stats.ioOps++;
+      const b=te.encode(url),p=allocCopy(b);
+      try{return takeBytes(ex.frame_wasm_share_url_to_hash(p,b.byteLength));}
+      finally{ex.frame_wasm_free(p);}
+    },
+    gzipCompress(bytes){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_compress(p,bytes.byteLength));}finally{ex.frame_wasm_free(p);}},
+    gzipDecompress(bytes,maxDecoded=0){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_decompress(p,bytes.byteLength,maxDecoded>>>0));}finally{ex.frame_wasm_free(p);}}
+  });
+  globalThis.frameWasm=api;
+  warmup();
+  return api;
+})();
 // A directional solid field on the renderer's device, with bounded Z slabs.
 const FrameUnite=(()=>{
   const pipelineCache=new WeakMap(),qefCache=new WeakMap(),relaxCache=new WeakMap();
@@ -41428,7 +41675,30 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     }
     const hashWorkerSource=`
       const T={bytes:0,uint32:3,ids:4,float32:5,float64:6,text:7,value:8},ZIP=256,PREDICT=512,WIDTH={0:1,3:4,4:16,5:4,6:8,7:1,8:1};
-      const LE=new Uint8Array(new Uint32Array([1]).buffer)[0]===1;
+      const LE=new Uint8Array(new Uint32Array([1]).buffer)[0]===1,td=new TextDecoder('utf-8');
+      let wEx=null,wMem=null;
+      function initWasmMod(mod){
+        if(!mod||wEx)return;
+        try{
+          let memRef=null;
+          const inst=new WebAssembly.Instance(mod,{
+            env:{emscripten_notify_memory_growth(){}},
+            wasi_snapshot_preview1:{
+              fd_close(){return 0;},fd_write(_f,_i,_l,nw){if(memRef&&nw)new DataView(memRef.buffer).setUint32(nw,0,true);return 0;},
+              fd_seek(){return 0;},fd_read(){return 0;},
+              environ_sizes_get(cp,bp){if(memRef){const d=new DataView(memRef.buffer);d.setUint32(cp,0,true);d.setUint32(bp,0,true);}return 0;},
+              environ_get(){return 0;},proc_exit(c){throw Error('WASM exit '+c);},
+              clock_time_get(_i,_p,op){if(memRef)new DataView(memRef.buffer).setBigUint64(op,BigInt(Date.now())*1000000n,true);return 0;}
+            }
+          });
+          memRef=inst.exports.memory;
+          if(typeof inst.exports._initialize==='function')inst.exports._initialize();
+          wEx=inst.exports;wMem=inst.exports.memory;
+        }catch{wEx=null;wMem=null;}
+      }
+      function wErr(){const n=wEx.frame_wasm_last_error_len();return n?td.decode(new Uint8Array(wMem.buffer,wEx.frame_wasm_last_error_ptr(),n)):'WASM HASH error';}
+      function wAlloc(u8){const p=wEx.frame_wasm_alloc(u8.byteLength||1);if(!p)throw Error('WASM OOM');if(u8.byteLength)new Uint8Array(wMem.buffer,p,u8.byteLength).set(u8);return p;}
+      function wTake(h){if(!h)throw Error(wErr());try{const n=wEx.frame_wasm_bytes_len(h),p=wEx.frame_wasm_bytes_ptr(h);return p&&n?new Uint8Array(wMem.buffer,p,n).slice():new Uint8Array(0);}finally{wEx.frame_wasm_bytes_free(h);}}
       function isPrecompressed(raw){return raw.length>=12&&(raw[0]===0x89&&raw[1]===0x50&&raw[2]===0x4e&&raw[3]===0x47&&raw[4]===0x0d&&raw[5]===0x0a&&raw[6]===0x1a&&raw[7]===0x0a||raw[0]===0xff&&raw[1]===0xd8&&raw[2]===0xff||raw[0]===0x52&&raw[1]===0x49&&raw[2]===0x46&&raw[3]===0x46&&raw[8]===0x57&&raw[9]===0x45&&raw[10]===0x42&&raw[11]===0x50);}
       function prepare(raw,type){
         if(raw.byteLength%4)throw Error('Invalid HASH prediction input');const n=raw.length/4,aligned=LE&&(raw.byteOffset&3)===0,words=aligned?new Uint32Array(raw.buffer,raw.byteOffset,n):null,v=aligned?null:new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
@@ -41468,32 +41738,75 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         if(tm)opts.max=n?max:-1;return out;
       }
       onmessage=async({data:m})=>{
+        if(m.op==='init-wasm'){initWasmMod(m.module);return;}
         try{
           if(m.op==='decode'){
-            let raw=m.flags&ZIP?new Uint8Array(await new Response(m.blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()):new Uint8Array(await m.blob.arrayBuffer());
             const opts={checkFinite:m.checkFinite,trackMax:m.trackMax,maxExclusive:m.maxExclusive,badMessage:m.badMessage};
-            let out;
-            if(m.flags&PREDICT)out=restore(raw,m.type,opts);
-            else{
-              out=raw;const w=WIDTH[m.type];if(out.byteLength%w)throw Error('Invalid HASH typed length');
-              if(opts.checkFinite||opts.trackMax||opts.maxExclusive!==undefined){
-                if(out.byteOffset&3)out=out.slice();const words=new Uint32Array(out.buffer,out.byteOffset,out.byteLength>>>2);
-                if(opts.checkFinite){for(let i=0;i<words.length;i++)if((words[i]&0x7f800000)===0x7f800000)throw Error(opts.badMessage||'Invalid HASH geometry');}
-                if(opts.trackMax||opts.maxExclusive!==undefined){let max=0;const cap=opts.maxExclusive;for(let i=0;i<words.length;i++){const v=words[i];if(opts.trackMax&&v>max)max=v;if(cap!==undefined&&v>=cap)throw Error(opts.badMessage||'Invalid HASH geometry');}if(opts.trackMax)opts.max=words.length?max:-1;}
+            let out,wasmUsed=false;
+            if(wEx&&(m.flags&ZIP)&&m.blob.size<=131072){
+              const packed=new Uint8Array(await m.blob.arrayBuffer()),p=wAlloc(packed),mp=opts.trackMax?wEx.frame_wasm_alloc(8):0;
+              try{
+                const vf=(opts.checkFinite?1:0)|(opts.trackMax?2:0)|(opts.maxExclusive!==undefined?4:0);
+                const me=opts.maxExclusive!==undefined?(opts.maxExclusive>>>0):0;
+                const lim=m.expectedRaw>0?m.expectedRaw>>>0:0;
+                out=wTake(wEx.frame_wasm_hash_decode_block(p,packed.byteLength,m.type,m.flags,lim,vf,me,mp));
+                if(mp)opts.max=Number(new DataView(wMem.buffer).getBigInt64(mp,true));
+                wasmUsed=true;
+              }catch(e){
+                if(opts.badMessage&&e.message==='Invalid HASH geometry')throw Error(opts.badMessage);
+                throw e;
+              }finally{wEx.frame_wasm_free(p);if(mp)wEx.frame_wasm_free(mp);}
+            }else{
+              let raw=m.flags&ZIP?new Uint8Array(await new Response(m.blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()):new Uint8Array(await m.blob.arrayBuffer());
+              if(m.flags&PREDICT){
+                if(wEx&&raw.byteLength>=4096&&(m.type===T.float32||m.type===T.uint32)){
+                  const p=wAlloc(raw),mp=opts.trackMax?wEx.frame_wasm_alloc(8):0;
+                  try{
+                    const vf=(opts.checkFinite?1:0)|(opts.trackMax?2:0)|(opts.maxExclusive!==undefined?4:0);
+                    const me=opts.maxExclusive!==undefined?(opts.maxExclusive>>>0):0;
+                    out=wTake(wEx.frame_wasm_hash_restore_predict(p,raw.byteLength,m.type,vf,me,mp));
+                    if(mp)opts.max=Number(new DataView(wMem.buffer).getBigInt64(mp,true));
+                    wasmUsed=true;
+                  }catch(e){
+                    if(opts.badMessage&&e.message==='Invalid HASH geometry')throw Error(opts.badMessage);
+                    throw e;
+                  }finally{wEx.frame_wasm_free(p);if(mp)wEx.frame_wasm_free(mp);}
+                }else out=restore(raw,m.type,opts);
+              }else{
+                out=raw;const w=WIDTH[m.type];if(out.byteLength%w)throw Error('Invalid HASH typed length');
+                if(opts.checkFinite||opts.trackMax||opts.maxExclusive!==undefined){
+                  if(out.byteOffset&3)out=out.slice();const words=new Uint32Array(out.buffer,out.byteOffset,out.byteLength>>>2);
+                  if(opts.checkFinite){for(let i=0;i<words.length;i++)if((words[i]&0x7f800000)===0x7f800000)throw Error(opts.badMessage||'Invalid HASH geometry');}
+                  if(opts.trackMax||opts.maxExclusive!==undefined){let max=0;const cap=opts.maxExclusive;for(let i=0;i<words.length;i++){const v=words[i];if(opts.trackMax&&v>max)max=v;if(cap!==undefined&&v>=cap)throw Error(opts.badMessage||'Invalid HASH geometry');}if(opts.trackMax)opts.max=words.length?max:-1;}
+                }
               }
             }
             if(m.expectedRaw!==undefined&&out.byteLength!==m.expectedRaw)throw Error('Invalid HASH chunk length');
             if(out.byteOffset!==0||out.byteLength!==out.buffer.byteLength)out=out.slice();
-            postMessage({id:m.id,buffer:out.buffer,max:opts.max},[out.buffer]);
+            postMessage({id:m.id,buffer:out.buffer,max:opts.max,wasmUsed},[out.buffer]);
           }else if(m.op==='encode'){
-            const raw=new Uint8Array(m.buffer);let best=raw,flags=0;
-            if(typeof CompressionStream==='function'&&raw.byteLength>=128&&!(m.type===T.bytes&&isPrecompressed(raw))){
-              const gzip=async src=>new Uint8Array(await new Response(new Blob([src]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
-              let c=await gzip(raw);if(c.byteLength<best.byteLength){best=c;flags=ZIP;}
-              if(m.type===T.float32||m.type===T.uint32){c=await gzip(prepare(raw,m.type));if(c.byteLength<best.byteLength){best=c;flags=ZIP|PREDICT;}}
+            const raw=new Uint8Array(m.buffer);let best=raw,flags=0,wasmUsed=false;
+            if(raw.byteLength>=128&&!(m.type===T.bytes&&isPrecompressed(raw))){
+              if(wEx&&raw.byteLength<65536){
+                const p=wAlloc(raw),fp=wEx.frame_wasm_alloc(4);
+                try{
+                  best=wTake(wEx.frame_wasm_hash_encode_block(p,raw.byteLength,m.type,fp));
+                  flags=new DataView(wMem.buffer).getUint32(fp,true);
+                  wasmUsed=true;
+                }finally{wEx.frame_wasm_free(p);wEx.frame_wasm_free(fp);}
+              }else if(typeof CompressionStream==='function'){
+                const gzip=async src=>new Uint8Array(await new Response(new Blob([src]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+                let c=await gzip(raw);if(c.byteLength<best.byteLength){best=c;flags=ZIP;}
+                if(m.type===T.float32||m.type===T.uint32){
+                  let pred;
+                  if(wEx&&raw.byteLength>=4096){const p=wAlloc(raw);try{pred=wTake(wEx.frame_wasm_hash_prepare_predict(p,raw.byteLength,m.type));wasmUsed=true;}finally{wEx.frame_wasm_free(p);}}
+                  else pred=prepare(raw,m.type);
+                  c=await gzip(pred);if(c.byteLength<best.byteLength){best=c;flags=ZIP|PREDICT;}
+                }
+              }
             }
             if(best.byteOffset!==0||best.byteLength!==best.buffer.byteLength)best=best.slice();
-            postMessage({id:m.id,buffer:best.buffer,flags},[best.buffer]);
+            postMessage({id:m.id,buffer:best.buffer,flags,wasmUsed},[best.buffer]);
           }
         }catch(error){postMessage({id:m.id,error:error?.message||String(error)});}
       };
@@ -41545,9 +41858,12 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         try{worker.postMessage({...item.msg,id:item.id},item.transfer||[]);}
         catch(e){pending.delete(item.id);item.reject(e);dispatch(worker);}
       }
+      const wasmMod=FrameWasmCore.compiledModule();
       for(let i=0;i<count;i++){
         const w=new Worker(hashWorkerURL,{name:'Frame HASH codec'});
+        if(wasmMod){w.postMessage({op:'init-wasm',module:wasmMod});FrameWasmCore.recordWorkerStat('init');}
         w.onmessage=({data:d})=>{
+          if(d.wasmUsed)FrameWasmCore.recordWorkerStat(d.flags!==undefined?'encode':'decode');
           const p=pending.get(d.id);if(!p)return;pending.delete(d.id);
           if(d.error)p.reject(Error(d.error));else p.resolve(d);
           dispatch(w);
@@ -41991,6 +42307,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     async function loadHash(file,name=file.name||'scene.hash'){
       const progress=nativeIOStart('Opening HASH…'),started=performance.now(),stages={};let gpu,preparedImages,newMeshes=[],published=false,disposedOld=false;
       try{
+        await FrameWasmCore.ready;
         const plan=await nativeDecodePlan(file),cooperate=nativePlanningYield();stages.decodeMs=performance.now()-started;if(plan.records.has(FrameHash.K.assets)){preparedImages=stageHashMaterialImages(plan,renderer);if(!scene?.meshes.length)preparedImages?.start?.();}
         if(plan.meshes){
           await selectionQueue;await editSerial;gpu=await getRenderer();checkSession(gpu);
@@ -42031,7 +42348,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       const shared=new URLSearchParams(location.hash.slice(1)).get('scene');if(shared){const data=await frameDecodeShare(shared);sceneFileHandle=null;await loadHash(data,'shared.hash');return;}
 
       canvas.dataset.ready='loading';
-      if(!new URL(location.href).searchParams.get('scene')||new URL(location.href).searchParams.has('empty')){const gpu=await getRenderer();FrameAuthorData.invalidateDocument();scene=sceneFromMeshes(gpu,[]);installNativeRecords([]);resetView();nativeSceneEvent('scene.hash');canvas.dataset.ready='true';status.hidden=true;button.disabled=false;await draw();return;}
+      if(!new URL(location.href).searchParams.get('scene')||new URL(location.href).searchParams.has('empty')){const [gpu]=await Promise.all([getRenderer(),FrameWasmCore.ready]);FrameAuthorData.invalidateDocument();scene=sceneFromMeshes(gpu,[]);installNativeRecords([]);resetView();nativeSceneEvent('scene.hash');canvas.dataset.ready='true';status.hidden=true;button.disabled=false;await draw();return;}
       const nativeFile=new URL(location.href).searchParams.get('scene');
       if(nativeFile){if(!/^(?:(?:tests\/)?scenes\/)?[a-zA-Z0-9_.-]+\.hash$/i.test(nativeFile))throw Error('Invalid scene filename');const response=await fetch(nativeFile,{cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status+' while reading HASH.');return loadHash(await response.blob(),nativeFile);}
 
@@ -42259,10 +42576,10 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       const transform=source=>{let m=identity,last=0;for(const match of source.matchAll(/([a-zA-Z]+)\s*\(([^)]*)\)/g)){if(source.slice(last,match.index).replace(/[\s,]/g,''))throw Error('Invalid SVG transform');last=match.index+match[0].length;const a=numbers(match[2]),name=match[1];let q;
         if(name==='matrix'&&a.length===6)q=a;else if(name==='translate'&&[1,2].includes(a.length))q=[1,0,0,1,a[0],a[1]||0];else if(name==='scale'&&[1,2].includes(a.length))q=[a[0],0,0,a[1]??a[0],0,0];else if(name==='rotate'&&[1,3].includes(a.length)){const c=Math.cos(a[0]*Math.PI/180),s=Math.sin(a[0]*Math.PI/180);q=[c,s,-s,c,0,0];if(a.length===3)q=mul(mul([1,0,0,1,a[1],a[2]],q),[1,0,0,1,-a[1],-a[2]]);}else if(['skewX','skewY'].includes(name)&&a.length===1)q=name==='skewX'?[1,0,Math.tan(a[0]*Math.PI/180),1,0,0]:[1,Math.tan(a[0]*Math.PI/180),0,1,0,0];else throw Error('Unsupported SVG transform');m=mul(m,q);
       }if(source.slice(last).replace(/[\s,]/g,'')||!m.every(Number.isFinite))throw Error('Invalid SVG transform');return m;};
-      const physical=(s,fallback)=>{if(s===null)return fallback;const m=/^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(px|mm|cm|in|pt|pc|q)?\s*$/.exec(s);if(!m||!Number.isFinite(+m[1])||+m[1]<=0)throw Error('Unsupported SVG viewport length');return +m[1]*units[m[2]||'px'];},vb=root.hasAttribute('viewBox')?numbers(root.getAttribute('viewBox')):null;if(vb&&(vb.length!==4||vb[2]<=0||vb[3]<=0))throw Error('Invalid SVG viewBox');
+      const physical=(s,fallback)=>{if(s===null)return fallback;const m=/^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(px|mm|cm|in|pt|pc|q)?\s*$/i.exec(s);if(!m||!Number.isFinite(+m[1])||+m[1]<=0)throw Error('Unsupported SVG viewport length');return +m[1]*units[(m[2]||'px').toLowerCase()];},vb=root.hasAttribute('viewBox')?numbers(root.getAttribute('viewBox')):null;if(vb&&(vb.length!==4||vb[2]<=0||vb[3]<=0))throw Error('Invalid SVG viewBox');
       const width=physical(root.getAttribute('width'),(vb?.[2]||300)*units.px),height=physical(root.getAttribute('height'),(vb?.[3]||150)*units.px),viewport=vb?[vb[2],vb[3]]:[width/units.px,height/units.px],aspect=(root.getAttribute('preserveAspectRatio')||'xMidYMid meet').trim().split(/\s+/);let mapping=[units.px,0,0,units.px,0,0];
       if(vb){let sx=width/vb[2],sy=height/vb[3],x=0,y=0;if(aspect[0]!=='none'){const match=/^x(Min|Mid|Max)Y(Min|Mid|Max)$/.exec(aspect[0]);if(!match||aspect[1]&&aspect[1]!=='meet')throw Error('Unsupported SVG aspect ratio');sx=sy=Math.min(sx,sy);x=(width-vb[2]*sx)*({Min:0,Mid:.5,Max:1}[match[1]]);y=(height-vb[3]*sy)*({Min:0,Mid:.5,Max:1}[match[2]]);}mapping=[sx,0,0,sy,x-vb[0]*sx,y-vb[1]*sy];}
-      const length=(e,name,axis=0,fallback=0)=>{const s=e.getAttribute(name);if(s===null)return fallback;const m=/^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|px|mm|cm|in|pt|pc|q)?\s*$/.exec(s);if(!m||!Number.isFinite(+m[1]))throw Error('Unsupported SVG shape length');return +m[1]*(m[2]==='%'?(axis===2?Math.hypot(...viewport)/Math.SQRT2:viewport[axis])/100:m[2]?units[m[2]]/units.px:1);};
+      const length=(e,name,axis=0,fallback=0)=>{const s=e.getAttribute(name);if(s===null)return fallback;const m=/^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|px|mm|cm|in|pt|pc|q)?\s*$/i.exec(s);if(!m||!Number.isFinite(+m[1]))throw Error('Unsupported SVG shape length');const unit=m[2]?.toLowerCase();return +m[1]*(unit==='%'?(axis===2?Math.hypot(...viewport)/Math.SQRT2:viewport[axis])/100:unit?units[unit]/units.px:1);};
       function pathData(source,matrix){const d=K.createSplineData({angle:10}),s=scanner(source);let q=null,current=[0,0],start=[0,0],first=null,last=null,command=null,previous='',control=null,quadratic=null;
         const same=(a,b)=>a[0]===b[0]&&a[1]===b[1],lerp=(a,b,t)=>a.map((v,i)=>v+(b[i]-v)*t),move=p=>{if(q&&!q.segments.length){d.sequences.splice(d.sequences.indexOf(q),1);delete d.vertices[first];}const id=K.addSplineSequence(d);q=d.sequences.find(q=>q.id===id);current=start=p;const world=point(matrix,p);if(!world.every(v=>Number.isFinite(v)&&Math.abs(v)<=3.402823466e38))throw Error('SVG coordinate exceeds Float32 range');first=last=K.addSplineVertex(d,world);},emit=(end,c1=lerp(current,end,1/3),c2=lerp(current,end,2/3),depth=0)=>{
           if(!q||q.closed)move(current);if(same(current,end)){if(same(c1,current)&&same(c2,current))return;if(depth>=4)throw Error('Unsupported collapsed SVG loop');const a=lerp(current,c1,.5),b=lerp(c1,c2,.5),c=lerp(c2,end,.5),ab=lerp(a,b,.5),bc=lerp(b,c,.5),middle=lerp(ab,bc,.5);emit(middle,a,ab,depth+1);emit(end,bc,c,depth+1);return;}
@@ -48063,7 +48380,7 @@ function FramePolygonKernel(d){
         if(!a.vertices.length||a.vertices.length%3||!a.indices.length||a.indices.length%3)fail('INVALID_ARGUMENT','Nonempty xyz vertices and triangle index triples are required');const vertexCount=a.vertices.length/3;if(a.indices.some(i=>i>=vertexCount))fail('INVALID_ARGUMENT','Index is outside vertex array');const gpu=renderer,raw={vertices:Float32Array.from(a.vertices),indices:Uint32Array.from(a.indices),vertexCount,triangleCount:a.indices.length/3,nativeExact:true,creaseAngle:a.creaseAngle??frameDefaultCreaseAngle};if(!raw.vertices.every(Number.isFinite))fail('INVALID_ARGUMENT','Coordinates exceed Float32 range');const mesh=a.storage==='texture'?await uploadPagedAndCompute(gpu,raw):await uploadAndCompute(gpu,raw);let n;
         try{setViewerMode('element','object');commit(()=>{n=create('mesh',null,a.name||'Polygon object');n.params[frameCreaseAngleKey]=a.creaseAngle??frameDefaultCreaseAngle;n.nativeHash=FrameHash.newId();mesh.hashId=n.nativeHash;n.engineIndex=scene.meshes.length;scene.meshes.push(mesh);selected=new Set([n.id]);focusId=anchorId=n.id;selectedTag=null;selectedTags.clear();});publishTopology(gpu,[]);nativeSceneStats('AI mesh');await choose([n]);return describe(n);}catch(e){if(!scene.meshes.includes(mesh))disposeMesh(mesh);throw e;}
       });
-      register('diagnostics.frame','Render frames and collect CPU/GPU timing; no selection or scene changes.',obj({frames:{...integer,minimum:1,maximum:120}}),true,async a=>{const frames=[];for(let i=0;i<(a.frames||3);i++){const before=renderer.lastFrameRaw?.id??-1,started=performance.now();do{await draw(true);await renderer.device.queue.onSubmittedWorkDone();await new Promise(resolve=>setTimeout(resolve,0));if(performance.now()-started>30000)fail('TIMEOUT','No fresh rendered frame was measured');}while(!renderer.lastFrameRaw||renderer.lastFrameRaw.id<=before);frames.push({...renderer.lastFrameRaw});}return {frames,width:renderer.width,height:renderer.height,floatingOrigin:{origin:scene?.center?[...scene.center]:[0,0,0],radiusMm:FLOATING_ORIGIN_REBASE_RADIUS,rebases:floatingOriginRebases,pathTracerOrigin:pathTracer?[...pathTracer.gpuOrigin]:[0,0,0],pathTracerRebases:pathTracer?.rebaseCount||0},adapter:renderer.device.adapterInfo?Object.fromEntries(['vendor','architecture','device','description'].map(k=>[k,renderer.device.adapterInfo[k]])):null,timestampQueries:renderer.device.features.has('timestamp-query')};});
+      register('diagnostics.frame','Render frames and collect CPU/GPU timing; no selection or scene changes.',obj({frames:{...integer,minimum:1,maximum:120}}),true,async a=>{const frames=[];for(let i=0;i<(a.frames||3);i++){const before=renderer.lastFrameRaw?.id??-1,started=performance.now();do{await draw(true);await renderer.device.queue.onSubmittedWorkDone();await new Promise(resolve=>setTimeout(resolve,0));if(performance.now()-started>30000)fail('TIMEOUT','No fresh rendered frame was measured');}while(!renderer.lastFrameRaw||renderer.lastFrameRaw.id<=before);frames.push({...renderer.lastFrameRaw});}return {frames,width:renderer.width,height:renderer.height,floatingOrigin:{origin:scene?.center?[...scene.center]:[0,0,0],radiusMm:FLOATING_ORIGIN_REBASE_RADIUS,rebases:floatingOriginRebases,pathTracerOrigin:pathTracer?[...pathTracer.gpuOrigin]:[0,0,0],pathTracerRebases:pathTracer?.rebaseCount||0},adapter:renderer.device.adapterInfo?Object.fromEntries(['vendor','architecture','device','description'].map(k=>[k,renderer.device.adapterInfo[k]])):null,timestampQueries:renderer.device.features.has('timestamp-query'),wasm:FrameWasmCore.diagnostics()};});
       async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null){sessionGuard?.();const tool=tools.get(name);if(!tool)fail('UNKNOWN_TOOL','Unknown Frame tool: '+name);if(tool.authoringData)args=FrameAuthorData.json(args);validate(tool.inputSchema,args);const input=copy(args);if(nativeIOBusy&&['scene.file','scene.file.changes'].includes(name))return copy(await tool.run(input));if(tool.coordination){sessionGuard?.();return copy(await tool.run(input,null,{bridgeGuard,sessionGuard,signal}));}if(tool.authoringData&&(!scene||FrameAuthorData.ready===false))fail('NOT_READY','Native authoring document is not installed');if(nativeIOBusy&&!bridgeGuard)fail('BUSY','Finish the native file operation first');if(scene&&FrameAuthorData.ready===false&&!['scene.new','scene.open'].includes(name))fail('NOT_READY','Native authoring document is not installed');if(name==='animation.pause')stop();let interruption;if(name==='render.stop'&&renderExportJob){renderStop();interruption=true;}if(name==='plugins.command'){const n=resolve(input.id),operation=FramePlugins.owner(n)?.operations?.get(input.operation);if(operation?.interrupt){validate(operation.inputSchema,input.args||{});interruption=operation.interrupt(n.nativeHash,input.args||{});}}const execute=async seal=>{bridgeGuard?.();sessionGuard?.();if(nativeIOBusy)fail('BUSY','Finish the native file operation first');if(tool.authoringData&&(FrameAuthorData.busy||undoBusy||frameUITransaction||numericSession||treeGesture||api.transforming||heldPointers.size||boxDrag||drag))fail('BUSY','Finish native authoring work first');if(['scene.new','scene.open','scene.merge','scene.share','scene.export','scene.save','scene.saveAs'].includes(name))await settleDocument(name==='scene.new'||name==='scene.open');else if(!tool.dataOnly)await settle(name==='view.window'&&input.action==='close'||tool.annotations.readOnlyHint&&!['scene.share','scene.export'].includes(name));if(nativeIOBusy)fail('BUSY','Finish the native file operation first');bridgeGuard?.();sessionGuard?.();if(seal)await seal();if(nativeIOBusy)fail('BUSY','Finish the native file operation first');if(scene&&FrameAuthorData.ready===false&&!['scene.new','scene.open'].includes(name))fail('NOT_READY','Native authoring document is not installed');if(tool.authoringData&&(!scene||FrameAuthorData.ready===false))fail('NOT_READY','Native authoring document is not installed');if(tool.authoringData&&(FrameAuthorData.busy||undoBusy||frameUITransaction||numericSession||treeGesture||api.transforming||heldPointers.size||boxDrag||drag))fail('BUSY','Finish native authoring work first');const id=++sequence;window.dispatchEvent(new CustomEvent('frame-ai-call',{detail:{id,name,state:'start'}}));let value,handlerCompleted=false;try{sessionGuard?.();value=await tool.run(input,interruption,{bridgeGuard,sessionGuard,signal:name==='scene.export'||name==='scene.saveAs'?signal:null});handlerCompleted=true;if(!tool.dataOnly)await settle(name==='view.window'&&input.action==='close'||tool.annotations.readOnlyHint&&!['scene.share','scene.export'].includes(name));const result=copy(value??null);window.dispatchEvent(new CustomEvent('frame-ai-call',{detail:{id,name,state:'complete'}}));return result;}catch(error){if(tool.authoringData&&!tool.dataOnly&&handlerCompleted)error=Object.assign(new Error('Authoring operation completed before settlement failed; reread current state before retrying: '+(error.message||String(error)),{cause:error}),{code:'AUTHORING_POST_SETTLE_FAILED',completed:true,receipt:copy(value??null)});if(typeof error.code!=='string'){const wrapped=new Error(error.message||String(error),{cause:error});wrapped.code='COMMAND_FAILED';wrapped.stack=error.stack||wrapped.stack;error=wrapped;}window.dispatchEvent(new CustomEvent('frame-ai-call',{detail:{id,name,state:'error',code:error.code||'COMMAND_FAILED'}}));throw error;}};return admitted?execute():enqueueCommand(execute,{documentation:['scene.new','scene.open','scene.file.sync','scene.file.reload'].includes(name)||name==='api.batch'&&input.commands.some(c=>['scene.new','scene.open','scene.file.sync','scene.file.reload'].includes(c.name))?'replace':['scene.share','scene.export','scene.save','scene.saveAs','api.batch'].includes(name)?'save':null,bridge:!!bridgeGuard});}
       const collaboration=createFrameCollaboration({getDocument:()=>({id:FrameAuthorData.documentToken,epoch:FrameAuthorData.epoch,revision:FrameAuthorData.generation,ready:FrameAuthorData.ready}),getOwners:()=>nodes.map(n=>({id:n.id,hash:n.nativeHash,parent:n.parent})),invoke:(name,args,guard)=>call(name,args,null,guard),key:frameValueKey});
       const participantId={type:'string',maxLength:64},requestId={type:'string',maxLength:128},taskText={type:'string',maxLength:4096},ttlSeconds={...integer,minimum:1,maximum:86400},paging={offset:integer,limit:{...integer,minimum:1,maximum:1000}};

@@ -2790,6 +2790,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
 
     // 1. Primary path: Authentic standalone Frame WebGPU HTML Player (exact index.html:16362-16374 contract!)
     //    Embeds the actual index.html shell + chunked 192 KiB base64 binary HASH scene + referenced stock assets.
+#ifndef __EMSCRIPTEN__
     std::vector<u8> hashBytes;
     if (hash::exportSceneToHash(scene, meshes, hashBytes, 1000.0, true, nullptr) && !hashBytes.empty()) {
         const std::filesystem::path tplCandidates[] = {
@@ -2926,6 +2927,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
             }
         }
     }
+#endif
 
     // 2. Lightweight fallback (only if index.html template is unavailable)
     std::vector<EvaluatedOccurrence> occs;

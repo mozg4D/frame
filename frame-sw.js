@@ -1,7 +1,7 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 03 dec 16:15',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 04 dec 17:45',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
-const CORE=["index.html","manifest.webmanifest","frame-icon.svg","frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
+const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg","frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
 const local=path=>{const url=new URL(path,ROOT);if(url.origin!==self.location.origin||!url.href.startsWith(ROOT))throw Error('Invalid offline resource');return url.href;};
 async function download(url){const response=await fetch(url,{cache:'no-store'});if(!response.ok)throw Error('Offline resource HTTP '+response.status);return response;}
 async function cacheShell(cache){
@@ -52,7 +52,7 @@ self.addEventListener('fetch',event=>{
   if(request.mode==='navigate'&&launch&&['viewport','documentation','control','uvedit'].includes(popup)){event.respondWith(popupDocument(popup));return;}
   if(request.mode==='navigate'&&launch){event.respondWith((async()=>{const cache=await caches.open(CACHE);return await cache.match(SHELL)||await cacheShell(cache);})());return;}
   // Models and scenes remain ordinary files; only application resources and visited textures cache.
-  const resource=CORE.some(p=>url.href===local(p))||['plugins/','models/','textures/'].some(p=>url.href.startsWith(local(p)));
+  const resource=CORE.some(p=>url.href===local(p))||['plugins/','models/','textures/','wasm/'].some(p=>url.href.startsWith(local(p)));
   if(!resource)return;
   event.respondWith((async()=>{const cache=await caches.open(CACHE),cached=await cache.match(request);if(cached)return cached;const response=await download(request);try{await cache.put(request,response.clone());}catch{}return response;})());
 });
