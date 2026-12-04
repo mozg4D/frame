@@ -104,6 +104,10 @@ bool transformUvSelection(CanonicalMesh& mesh,
 // Re-packs existing UV islands tightly into [0,1]^2 preserving their shapes & relative texel density!
 bool packUvIslands(CanonicalMesh& mesh, f32 margin = 0.012f);
 
+// Applies a local 1000mm (1.0m) Cubic UV Projection matrix (`K::projection` 12-Float64 contract) to mesh UVs
+// and persists `mesh.uvProjectionMatrix` + `mesh.hasCustomUvProjection = true` (reflected live in VisBuf & DXR!).
+bool applyCubicBoxProjection(CanonicalMesh& mesh, const Mat4d& localBoxMatrix);
+
 // Renders crisp UV wireframe layout template into RGBA8 pixel buffer (suitable for PNG export / uv.renderTemplate)
 bool renderUvTemplateRgba(const CanonicalMesh& mesh,
                           u32 width,

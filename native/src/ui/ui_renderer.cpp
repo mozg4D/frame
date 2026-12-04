@@ -12,6 +12,7 @@ struct UiPushConstants {
     u32 atlasSrv;
     f32 invWidth;
     f32 invHeight;
+    u32 baseQuadIdx;
 };
 } // namespace
 
@@ -78,6 +79,14 @@ void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale) 
     viewportH_ = std::max(viewportHeight, 1u);
     iconAtlas_.ensureScale(uiScale);
     quads_.clear();
+    passStart_ = 0u;
+}
+
+void UiRenderer::beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale) {
+    viewportW_ = std::max(viewportWidth, 1u);
+    viewportH_ = std::max(viewportHeight, 1u);
+    iconAtlas_.ensureScale(uiScale);
+    passStart_ = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);
 }
 
 void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusPx,
@@ -251,9 +260,11 @@ void UiRenderer::render(ID3D12GraphicsCommandList7* cmd,
     textAtlas_.syncToGpu(cmd, frameIdx);
     iconAtlas_.syncToGpu(cmd, frameIdx);
 
-    if (!quads_.empty()) {
-        const u32 count = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);
-        std::memcpy(quadBuffers_[frameIdx].mapped, quads_.data(), static_cast<size_t>(count) * sizeof(GpuUiQuad));
+    const u32 totalQuads = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);
+    const u32 passCount  = (totalQuads > passStart_) ? (totalQuads - passStart_) : 0u;
+    if (passCount > 0u) {
+        auto* dstBytes = static_cast<u8*>(quadBuffers_[frameIdx].mapped) + static_cast<size_t>(passStart_) * sizeof(GpuUiQuad);
+        std::memcpy(dstBytes, quads_.data() + passStart_, static_cast<size_t>(passCount) * sizeof(GpuUiQuad));
 
         const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(viewportW_), static_cast<f32>(viewportH_), 0.0f, 1.0f};
         const D3D12_RECT sc{0, 0, static_cast<LONG>(viewportW_), static_cast<LONG>(viewportH_)};
@@ -267,13 +278,16 @@ void UiRenderer::render(ID3D12GraphicsCommandList7* cmd,
             quadBuffers_[frameIdx].srvIndex,
             textAtlas_.atlasSrvIndex(),
             1.0f / static_cast<f32>(viewportW_),
-            1.0f / static_cast<f32>(viewportH_)
+            1.0f / static_cast<f32>(viewportH_),
+            passStart_
         };
         cmd->SetGraphicsRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-        cmd->DrawInstanced(6, count, 0, 0);
+        cmd->DrawInstanced(6, passCount, 0, 0);
     }
 
-    ctx_->profiler().mark(cmd, frameIdx, "NativeUI");
+    if (passStart_ == 0u) {
+        ctx_->profiler().mark(cmd, frameIdx, "NativeUI");
+    }
 
     if (transitionToPresent && dstBackBuffer) {
         auto toPresent = gpu::Dx12Context::makeTextureBarrier(

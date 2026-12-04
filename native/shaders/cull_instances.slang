@@ -90,6 +90,28 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     if ((inst.flagsAndMaterial & kEntityVisible) == 0u) return;
     if (inst.meshIndex == kInvalidVisId) return;
 
+    // Stationary transform background cache filter (bit 2 = only moving, bit 3 = only stationary)
+    if ((gPush.lodFlags & 4u) != 0u && (inst.flagsAndMaterial & kEntityMoving) == 0u) return;
+    if ((gPush.lodFlags & 8u) != 0u && (inst.flagsAndMaterial & kEntityMoving) != 0u) return;
+
+    // Transparent-only WBOIT cull filter (bit 4 = skip 100% of pure-opaque instances!)
+    if ((gPush.lodFlags & 16u) != 0u) {
+        GpuMeshDesc mCheck = meshes[inst.meshIndex];
+        bool maybeTrans = (mCheck.matTableCount > 0u);
+        if (!maybeTrans) {
+            if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
+                uint mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
+                if (gFrame.bindless3.x != kInvalidVisId && mid < gFrame.bindless3.z) {
+                    StructuredBuffer<GpuMaterial> mats = ResourceDescriptorHeap[gFrame.bindless3.x];
+                    maybeTrans = (mats[mid].flags.x & 2u) != 0u;
+                }
+            } else {
+                maybeTrans = (((inst.flagsAndMaterial >> 24u) & 0xFFu) == 1u);
+            }
+        }
+        if (!maybeTrans) return;
+    }
+
     float3 centerCamRel = inst.sphereGpuOrigin.xyz - gFrame.cameraOffsetGpuOrigin.xyz;
     float  radius       = inst.sphereGpuOrigin.w;
 

@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/frame_ai_bridge.hpp"
+#include "editor/plugin_host.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/cad_generators.hpp"
@@ -3589,6 +3590,428 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
     std::printf("  Stage 3.10 Full Core Parity verified (Steps 1-7: Ortho, Mask Bits, Droid Sans, DIN, QEF Unite, Plants, Modeling, Morph/Physics/Curves, HASH v1 Chunked+Unknown+Fields+Programs, 11-Format I/O & frameAI $ref)\n");
 }
 
+static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesystem::path& repoRoot) {
+    std::printf("[Test] Stage 3.11 Core Fidelity, Web Parity & 120 frameAI Tools ...\n");
+
+    // 1. Unicode digit expression parsing & independent duplication mesh clone
+    {
+        f64 out = 0.0;
+        CHECK(editor::parseFiniteExpression("\xD9\xA1\xD9\xA2+\xD9\xA3", out) && std::abs(out - 15.0) < 1e-6,
+              "parseFiniteExpression supports Arabic-Indic Unicode digits (12+3=15)");
+        CHECK(editor::parseFiniteExpression("\xEF\xBC\x92\xEF\xBC\x95*\xEF\xBC\x92", out) && std::abs(out - 50.0) < 1e-6,
+              "parseFiniteExpression supports Fullwidth Unicode digits (25*2=50)");
+        CHECK(editor::parseFiniteExpression("\xE2\x88\x92" "7.5+2.5", out) && std::abs(out + 5.0) < 1e-6,
+              "parseFiniteExpression supports Unicode minus sign");
+
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCloneMeshCallback([&meshes](u32 srcIdx) -> u32 {
+            if (srcIdx >= meshes.size()) return kInvalidU32;
+            const u32 ni = static_cast<u32>(meshes.size());
+            meshes.push_back(meshes[srcIdx]);
+            return ni;
+        });
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc d{};
+        d.name = "OrigCube"; d.kind = EntityKind::Mesh; d.meshIndex = 0; d.localSphere = meshes[0].sphere;
+        const EntityId origId = sc.createEntity(d);
+        const auto dups = sc.duplicateEntities(std::span<const EntityId>(&origId, 1), true);
+        CHECK(dups.size() == 1 && sc.meshIndices()[sc.toDense(dups[0])] != sc.meshIndices()[sc.toDense(origId)],
+              "Duplicate clones canonical mesh storage independently");
+        meshes[sc.meshIndices()[sc.toDense(dups[0])]].positions[0].x += 5.0f;
+        CHECK(std::abs(meshes[0].positions[0].x - meshes[1].positions[0].x) > 4.0f,
+              "Mutating duplicated mesh does not alter source mesh");
+    }
+
+    // 2. Default material immutability, Auto-Split/Rejoin & 32-preset FrameNormalMaps
+    {
+        SceneStore sc;
+        MaterialRecord defMat{}; defMat.name = "Default";
+        sc.addMaterial(defMat);
+        CHECK(sc.isDefaultMaterial(0u), "Material 0 is Default");
+        CHECK(!sc.renameMaterialWithUndo(0u, "Hacked"), "Default material rejects rename");
+        CHECK(!sc.deleteMaterialWithUndo(0u), "Default material rejects delete");
+        MaterialRecord modDef = defMat; modDef.rough = 99.0;
+        sc.updateMaterial(0u, modDef);
+        CHECK(std::abs(sc.materials()[0].rough - defMat.rough) < 1e-6, "Default material rejects parameter mutation");
+
+        MaterialRecord m{}; m.name = "SharedPaint"; m.h = 120.0; m.s = 60.0; m.l = 50.0;
+        const u32 matId = sc.addMaterial(m);
+        EntityCreateDesc d1{}; d1.name = "A"; d1.kind = EntityKind::Mesh; d1.materialId = matId;
+        EntityCreateDesc d2{}; d2.name = "B"; d2.kind = EntityKind::Mesh; d2.materialId = matId;
+        const EntityId e1 = sc.createEntity(d1);
+        const EntityId e2 = sc.createEntity(d2);
+        std::vector<std::pair<EntityId, u32>> beforeAssigns;
+        const u32 splitId = sc.beginAutoSplitMaterialEdit(matId, std::span<const EntityId>(&e1, 1), beforeAssigns);
+        CHECK(splitId != matId && splitId < sc.materials().size() && sc.materialIds()[sc.toDense(e1)] == splitId &&
+              sc.materialIds()[sc.toDense(e2)] == matId,
+              "Auto-Split isolates edited entity without affecting sibling");
+        sc.rollbackAutoSplitMaterialEdit(splitId, beforeAssigns);
+        CHECK(sc.materialIds()[sc.toDense(e1)] == matId, "Auto-Split rollback restores original material cleanly");
+
+        const u32 splitId2 = sc.beginAutoSplitMaterialEdit(matId, std::span<const EntityId>(&e1, 1), beforeAssigns);
+        const u32 committedId = sc.commitAutoSplitMaterialEdit(splitId2, matId, beforeAssigns);
+        CHECK(committedId == matId && sc.materialIds()[sc.toDense(e1)] == matId,
+              "Auto-Split rejoin collapses identical split material back to original");
+
+        // Verify distinct presets across 32 FrameNormalMaps (tex-01..tex-32)
+        const auto p01 = render::MaterialSystem::lookupNormalMapPreset("textures/tex-01.webp");
+        const auto p16 = render::MaterialSystem::lookupNormalMapPreset("textures/tex-16.webp");
+        const auto p32 = render::MaterialSystem::lookupNormalMapPreset("textures/tex-32.webp");
+        CHECK(p01.strength > 0.0f && p16.strength > 0.0f && p32.strength > 0.0f &&
+              (p01.strength != p16.strength || p01.bands[0] != p16.bands[0] || p01.mode != p32.mode),
+              "FrameNormalMaps 32-preset table resolves distinct tex-01..tex-32 normal presets");
+    }
+
+    // 3. CAD upgrades: Lathe partial YZ caps, Sweep multi-path + closed holonomy, QEM maxDeviation, Cubic UV Box, Morph reorder, Physics mesh collider
+    {
+        SplineCageData prof = spline_edit::makeLatheProfileSpline(0.5, 1.2);
+        cad::LatheParams lp{}; lp.axis = 2; lp.angleDeg = 180.0; lp.segments = 16; lp.capEnds = true;
+        CanonicalMesh latMesh{};
+        CHECK(cad::generateLathe(prof, lp, latMesh) && latMesh.indices.size() >= 60u,
+              "Lathe partial 180-deg revolution on Z axis builds capped mesh");
+
+        SplineCageData ringProf = spline_edit::makeCircleSpline(0.12, 2);
+        SplineCageData closedPath = spline_edit::makeCircleSpline(1.0, 1);
+        cad::SweepParams sp{}; sp.pathSubdiv = 8; sp.profileSubdiv = 4; sp.capEnds = true;
+        CanonicalMesh swMesh{};
+        CHECK(cad::generateSweep(ringProf, closedPath, sp, swMesh) && swMesh.indices.size() >= 64u,
+              "Sweep closed path distributes RMF holonomy cleanly");
+
+        CanonicalMesh sphere = primitives::makeSphere(1.0f, 24, 16);
+        cad::RetopoParams rp{}; rp.targetRatio = 0.25f; rp.maxDeviation = 0.002;
+        CanonicalMesh qemOut{};
+        CHECK(cad::retopologizeQem(sphere, rp, qemOut) && qemOut.indices.size() > sphere.indices.size() / 4u,
+              "QEM maxDeviation stops collapses that exceed geometric error bound");
+
+        CanonicalMesh boxMesh = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        const Mat4d uvMat = Mat4d::trs({0.25, 0.0, 0.0}, {0.0, 0.5, 0.0}, {2.0, 2.0, 2.0});
+        CHECK(uv_tools::applyCubicBoxProjection(boxMesh, uvMat) && boxMesh.hasCustomUvProjection && boxMesh.hasAuthoredUv,
+              "applyCubicBoxProjection writes authored UVs and persists uvProjectionMatrix");
+
+        MorphTag mt{};
+        mt.capturePolygonRest(boxMesh);
+        CanonicalMesh p1 = boxMesh; p1.positions[0].y += 0.5f;
+        CanonicalMesh p2 = boxMesh; p2.positions[1].y += 0.8f;
+        mt.addPoseFromPolygon(p1, "First");
+        mt.addPoseFromPolygon(p2, "Second");
+        CHECK(mt.renamePose(0, "Alpha") && mt.poses[0].name == "Alpha", "MorphTag::renamePose works");
+        CHECK(mt.reorderPose(0, 1) && mt.poses[1].name == "Alpha" && mt.poses[0].name == "Second", "MorphTag::reorderPose works");
+
+        // XPBD Physics mesh triangle collider push-out
+        SplineCageData dropLine{};
+        const u32 v0 = spline_edit::appendSplinePoint(dropLine, {0.0, 0.2, 0.0}, kInvalidU32);
+        spline_edit::appendSplinePoint(dropLine, {0.5, 0.2, 0.0}, v0);
+        SplinePhysicsTag phys{};
+        phys.enabled = true; phys.hasGroundY = false; phys.vertexMass = 1.5;
+        phys.resetFromCage(dropLine);
+        PhysicsMeshCollider col{};
+        col.boxMin = {-2.0, -0.05, -2.0}; col.boxMax = {2.0, 0.05, 2.0}; col.margin = 0.02;
+        col.tris.push_back({{-2, 0, -2}, {2, 0, 2}, {2, 0, -2}, {0, 1, 0}});
+        col.tris.push_back({{-2, 0, -2}, {-2, 0, 2}, {2, 0, 2}, {0, 1, 0}});
+        phys.meshColliders.push_back(col);
+        for (int s = 0; s < 30; ++s) phys.step(dropLine, 1.0 / 60.0);
+        CHECK(dropLine.vertices[0].pos.y >= -0.02 && dropLine.vertices[1].pos.y >= -0.02,
+              "SplinePhysicsTag triangle mesh collider prevents penetration");
+    }
+
+    // 4. Web-compatible HASH v1 round-trip (27-Float64 K::camera, 3-Float64 Kelvin K::light, K::projection, multi-Curvature K::faces, AuthorData envelope, HTML Player, Analytic STEP, SceneDoc, FileInstance cycle)
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+
+        // Mesh with Cubic UV Box + 2 CurvatureTags with masked faces
+        CanonicalMesh cm = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        uv_tools::applyCubicBoxProjection(cm, Mat4d::scale({2.0, 2.0, 2.0}));
+        meshes.push_back(cm);
+        EntityCreateDesc md{}; md.name = "UvCube"; md.kind = EntityKind::Mesh; md.meshIndex = 0; md.localSphere = cm.sphere;
+        const EntityId cubeId = sc.createEntity(md);
+        CurvatureTag ct0{}; ct0.mode = CurvatureMode::Bend; ct0.angleDeg = 12.0; ct0.maskedFaces = {0, 1, 2};
+        CurvatureTag ct1{}; ct1.mode = CurvatureMode::Gaussian; ct1.angleDeg = 22.0; ct1.maskedFaces = {3, 4};
+        sc.addCurvatureTag(cubeId, ct0);
+        sc.addCurvatureTag(cubeId, ct1);
+
+        // Runtime external material must NOT be exported to saved HASH
+        MaterialRecord extMat{}; extMat.name = "RuntimeExt"; extMat.isRuntimeExternal = true;
+        sc.addMaterial(extMat);
+
+        // Light + Camera + ParamSolid Sphere + ParamSolid Cylinder + SplinePatch (for analytic STEP + HASH!)
+        EntityCreateDesc ld{}; ld.name = "WarmSun"; ld.kind = EntityKind::Light;
+        ld.lightParams.kind = LightKind::Directional; ld.lightParams.intensity = 2.5f; ld.lightParams.radius = 6.0f;
+        ld.lightParams.color = {1.0f, 0.85f, 0.65f};
+        const EntityId lightId = sc.createEntity(ld);
+
+        EntityCreateDesc cd{}; cd.name = "HeroCam"; cd.kind = EntityKind::Camera;
+        cd.cameraParams.fovDeg = 52.0; cd.cameraParams.realtime = true; cd.cameraParams.realtimeDuringNav = true;
+        const EntityId camId = sc.createEntity(cd);
+
+        EntityCreateDesc sd{}; sd.name = "AnalyticSphere"; sd.kind = EntityKind::ParamSolid;
+        sd.paramSolidDesc.shape = SplineShapeType::Sphere; sd.paramSolidDesc.diameter = 1.0; sd.paramSolidDesc.unitScale = 0.001;
+        sc.createEntity(sd);
+
+        EntityCreateDesc cyld{}; cyld.name = "AnalyticCyl"; cyld.kind = EntityKind::ParamSolid;
+        cyld.paramSolidDesc.shape = SplineShapeType::Cylinder; cyld.paramSolidDesc.diameter = 0.8; cyld.paramSolidDesc.height = 1.5; cyld.paramSolidDesc.unitScale = 0.001;
+        sc.createEntity(cyld);
+
+        EntityCreateDesc pd{}; pd.name = "AnalyticPatch"; pd.kind = EntityKind::SplinePatch;
+        pd.splineData.cage = makeTestCurvedCubeCage(0.6f, 0.25f); pd.splineData.isSurfacePatch = true; pd.splineData.subdiv = 4;
+        sc.createEntity(pd);
+
+        // AuthorData envelope + retired tombstone
+        sc.authorData().replace(Guid128{}, AuthorRecord{"rec-live", "note", "text", "hello", 1, "LiveNote", {}});
+        sc.authorData().replace(Guid128{}, AuthorRecord{"rec-dead", "note", "text", "bye", 1, "DeadNote", {}});
+        sc.authorData().remove(Guid128{}, "rec-dead");
+
+        std::vector<u32> reb;
+        sc.evaluateCadGenerators(meshes, reb);
+        sc.evaluateHierarchy(jobs);
+
+        ViewportCamera vpCam;
+        vpCam.setTargetAndAngles({0.0, 0.5, 0.0}, 0.7, 0.4, 8.0);
+        sc.setSavedShadingMode(6u); // Render
+
+        std::vector<u8> hashBytes;
+        CHECK(hash::exportSceneToHash(sc, meshes, hashBytes, 1000.0, true, &vpCam), "Stage 3.11 HASH export succeeds");
+        hash::HashDocument hdoc{};
+        CHECK(hash::decodeHashBytes(hashBytes, hdoc), "Stage 3.11 HASH decode succeeds");
+        // Verify canonical web 27-Float64 K::camera contract (`validNativeCamera`)
+        CHECK(hdoc.camera.size() == 27u && hdoc.camera[2] > 0.0 && hdoc.camera[11] > 0.0 &&
+              hdoc.camera[14] > 0.0 && hdoc.camera[17] > 0.0 && hdoc.camera[20] > 0.0 &&
+              hdoc.camera[23] == 6.0,
+              "Exported K::camera matches web 27-Float64 validNativeCamera layout + shading");
+
+        // Verify RuntimeExt material was NOT serialized
+        bool foundExtMat = false;
+        for (const auto& hm : hdoc.materials) if (hm.name == "RuntimeExt") foundExtMat = true;
+        CHECK(!foundExtMat, "Runtime external FileInstance materials are excluded from saved HASH");
+
+        // Round-trip import
+        SceneStore sc2; std::vector<CanonicalMesh> meshes2; hash::HashImportResult imp{};
+        ViewportCamera vpCam2;
+        CHECK(hash::importHashToScene(hdoc, sc2, meshes2, jobs, imp, 0.001, &vpCam2) && imp.importedCamera,
+              "Stage 3.11 HASH round-trip restores scene and 27-Float64 camera");
+        CHECK(sc2.savedShadingMode() == 6u, "Web shading index mapped back cleanly");
+        const EntityId cube2 = sc2.findByGuid(sc.guids()[sc.toDense(cubeId)]);
+        const auto* cts2 = sc2.curvatureTags(cube2);
+        CHECK(cts2 && cts2->size() == 2u && (*cts2)[0].maskedFaces.size() == 3u && (*cts2)[1].maskedFaces.size() == 2u,
+              "Multiple CurvatureTags + binary K::faces bitmasks round-trip via HASH");
+        const u32 mi2 = sc2.meshIndices()[sc2.toDense(cube2)];
+        CHECK(mi2 < meshes2.size() && meshes2[mi2].hasCustomUvProjection,
+              "Mesh K::projection Cubic UV Box matrix round-trips via HASH");
+        const EntityId cam2 = sc2.findByGuid(sc.guids()[sc.toDense(camId)]);
+        CHECK(cam2.isValid() && sc2.cameraParams(cam2) && std::abs(sc2.cameraParams(cam2)->fovDeg - 52.0) < 1e-4 &&
+              sc2.cameraParams(cam2)->realtime && sc2.cameraParams(cam2)->realtimeDuringNav,
+              "Camera parameters round-trip without colliding on K::projection");
+        const EntityId light2 = sc2.findByGuid(sc.guids()[sc.toDense(lightId)]);
+        CHECK(light2.isValid() && sc2.lightParams(light2) && std::abs(sc2.lightParams(light2)->intensity - 2.5f) < 0.05f,
+              "K::light 3-Float64 Kelvin/intensity/radius round-trips cleanly");
+        const auto* env2 = sc2.authorData().find(Guid128{});
+        CHECK(env2 && env2->records.size() == 1u && env2->retired.contains("rec-dead"),
+              "FrameAuthorData envelope preserves live records and retired tombstones");
+
+        // Standalone Frame WebGPU HTML Player export (if repo index.html is present)
+        std::vector<u8> htmlBytes;
+        CHECK(io::exportSceneToHtmlPlayerBytes(sc, meshes, htmlBytes, "Stage311Scene"), "HTML Player export succeeds");
+        const std::string_view htmlView(reinterpret_cast<const char*>(htmlBytes.data()), htmlBytes.size());
+        if (std::filesystem::exists(repoRoot / "index.html")) {
+            CHECK(htmlView.find("frame-player-manifest") != std::string_view::npos &&
+                  htmlView.find("data-frame-player-bytes") != std::string_view::npos &&
+                  htmlView.find("window.frameHTMLPlayer") != std::string_view::npos,
+                  "HTML Player packages real Frame WebGPU shell + chunked HASH + window.frameHTMLPlayer");
+        }
+
+        // Analytic STEP AP214 export (SPHERICAL_SURFACE, CYLINDRICAL_SURFACE, B_SPLINE_SURFACE_WITH_KNOTS) + import round-trip
+        std::vector<u8> stepBytes;
+        CHECK(io::exportSceneToStepBytes(sc, meshes, stepBytes, 1000.0), "Analytic STEP AP214 export succeeds");
+        const std::string_view stepView(reinterpret_cast<const char*>(stepBytes.data()), stepBytes.size());
+        CHECK(stepView.find("SPHERICAL_SURFACE") != std::string_view::npos &&
+              stepView.find("CYLINDRICAL_SURFACE") != std::string_view::npos &&
+              stepView.find("B_SPLINE_SURFACE_WITH_KNOTS") != std::string_view::npos,
+              "STEP exporter emits analytic Sphere, Cylinder, and bicubic SplinePatch NURBS surfaces");
+        SceneStore sStep; std::vector<CanonicalMesh> mStep; io::MeshImportResult rStep{};
+        CHECK(io::importStepBytes(stepBytes, "AnalyticRT", sStep, mStep, jobs, rStep) && rStep.importedMeshes >= 1u,
+              "Analytic STEP output round-trips through importStepBytes");
+
+        // SceneDocStore compact diff undo + 1s word coalescing + seal barrier + 4M cap
+        SceneDocStore docS;
+        docS.setText("h", true, 10.0);
+        docS.setText("he", true, 10.1);
+        docS.setText("hel", true, 10.2);
+        docS.setText("hell", true, 10.3);
+        docS.setText("hello", true, 10.4);
+        CHECK(docS.undoDepth() == 1u, "SceneDocStore coalesces typing within 1s into 1 word-group Undo");
+        docS.flushUndoGroup();
+        docS.setText("hello world", true, 10.5);
+        CHECK(docS.undoDepth() == 2u, "SceneDocStore flushUndoGroup seals Undo barrier");
+        CHECK(docS.undo() && docS.text() == "hello" && docS.undo() && docS.text().empty() && docS.redo() && docS.text() == "hello",
+              "SceneDocStore compact diff Undo/Redo restores exact text");
+
+        // FileInstance cycle detection -> entityError set (no infinite recursion)
+        const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "frame_stage311_cycle_test";
+        std::filesystem::create_directories(tmpDir);
+        const std::filesystem::path pathA = tmpDir / "cycle_a.hash";
+        const std::filesystem::path pathB = tmpDir / "cycle_b.hash";
+        {
+            SceneStore sa; std::vector<CanonicalMesh> ma;
+            EntityCreateDesc ia{}; ia.name = "RefB"; ia.kind = EntityKind::Instance; ia.instanceParams.externalFile = pathB.string();
+            sa.createEntity(ia);
+            std::vector<u8> ba; hash::exportSceneToHash(sa, ma, ba);
+            std::ofstream(pathA, std::ios::binary).write(reinterpret_cast<const char*>(ba.data()), static_cast<std::streamsize>(ba.size()));
+
+            SceneStore sb; std::vector<CanonicalMesh> mb;
+            EntityCreateDesc ib{}; ib.name = "RefA"; ib.kind = EntityKind::Instance; ib.instanceParams.externalFile = pathA.string();
+            sb.createEntity(ib);
+            std::vector<u8> bb; hash::exportSceneToHash(sb, mb, bb);
+            std::ofstream(pathB, std::ios::binary).write(reinterpret_cast<const char*>(bb.data()), static_cast<std::streamsize>(bb.size()));
+        }
+        SceneStore scCycle; std::vector<CanonicalMesh> mCycle;
+        EntityCreateDesc rootInst{}; rootInst.name = "CycleRoot"; rootInst.kind = EntityKind::Instance; rootInst.instanceParams.externalFile = pathA.string();
+        const EntityId cycId = scCycle.createEntity(rootInst);
+        io::FileInstanceManager fim;
+        fim.setRootScenePath(pathA);
+        std::vector<u32> changedCycle;
+        fim.syncExternalInstances(scCycle, mCycle, jobs, tmpDir, true, changedCycle);
+        CHECK(scCycle.entityError(cycId) != nullptr, "FileInstanceManager detects include cycle and marks entity error");
+        std::error_code rmEc;
+        std::filesystem::remove_all(tmpDir, rmEc);
+    }
+
+    // 5. ALL 120 Canonical Web window.frameAI Tools, uncapped directional measure.gap, diagnostics.normals, PluginHost, Scene Control Formulas & Share URL
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        SceneClipboard clip;
+        editor::PluginHost pluginHost;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &meshes, &pluginHost);
+
+        static constexpr const char* kAll120CanonicalTools[] = {
+            "app.describe", "api.batch",
+            "scene.catalogue", "scene.connect", "scene.convert", "scene.create", "scene.delete", "scene.duplicate",
+            "scene.export", "scene.export.read", "scene.export.release", "scene.file", "scene.file.cancel",
+            "scene.file.changes", "scene.file.reload", "scene.file.request", "scene.file.sync", "scene.group",
+            "scene.host.connect", "scene.host.disconnect", "scene.inspect", "scene.merge", "scene.new", "scene.open",
+            "scene.save", "scene.saveAs", "scene.select", "scene.share", "scene.update",
+            "edit.copy", "edit.history", "edit.paste", "selection.invert", "selection.loop", "selection.pick",
+            "selection.rectangle", "selection.soft", "transform.apply", "transform.set",
+            "geometry.bevel", "mesh.create", "mesh.edit", "mesh.inspect", "mesh.replace", "mesh.retopologize",
+            "mesh.toSplinePatch", "spline.border", "spline.delete", "spline.inspect", "spline.lineCut",
+            "spline.outline", "spline.rebuild", "spline.replace", "spline.tangents", "instance.files",
+            "material.assign", "material.create", "material.remove", "material.rename", "material.texture",
+            "tag.list", "tag.read", "tag.set",
+            "morph.edit", "morph.importSkeleton", "physics.configure", "physics.inspect", "physics.reset",
+            "physics.setMasses", "physics.step",
+            "animation.capture", "animation.inspect", "animation.key", "animation.loop", "animation.pause",
+            "animation.play", "animation.sampleTransforms", "animation.seek", "animation.tangent",
+            "animation.trajectory", "curves.inspect", "curves.view",
+            "uv.inspect", "uv.renderTemplate", "uv.set", "uv.transform", "uv.unwrap", "uv.window",
+            "view.edgeAngles", "view.pick", "view.project", "view.set", "view.solo", "view.window", "view.windows",
+            "render.export", "render.inspect", "render.pixels", "render.start", "render.stop",
+            "measure.gap", "diagnostics.appearance", "diagnostics.frame", "diagnostics.import", "diagnostics.mesh",
+            "diagnostics.normals", "diagnostics.pixels", "diagnostics.replicas", "diagnostics.softSelection",
+            "docs.create", "docs.delete", "docs.get", "docs.inspect", "docs.replace", "docs.search", "docs.update",
+            "plugins.command", "plugins.create", "plugins.describe", "plugins.list"
+        };
+        static_assert(std::size(kAll120CanonicalTools) == 120u);
+        u32 missingTools = 0;
+        for (const char* toolName : kAll120CanonicalTools) {
+            if (!bus.hasCommand(toolName)) {
+                std::fprintf(stderr, "  [MISSING frameAI tool] %s\n", toolName);
+                ++missingTools;
+            }
+        }
+        CHECK(missingTools == 0u, "All 120 canonical web window.frameAI tools are registered on CommandBus");
+
+        // Directional signed measure.gap + uncapped vertex count (> 3000 verts!)
+        CanonicalMesh hiMesh = primitives::makeHeroTorusKnot(1.0f, 128, 16); // >2048 verts!
+        CanonicalMesh cubeA  = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        CanonicalMesh cubeB  = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        meshes.push_back(cubeA); // 0
+        meshes.push_back(cubeB); // 1
+        meshes.push_back(hiMesh);// 2
+        EntityCreateDesc da{}; da.name = "BoxA"; da.kind = EntityKind::Mesh; da.meshIndex = 0; da.localSphere = cubeA.sphere;
+        EntityCreateDesc db{}; db.name = "BoxB"; db.kind = EntityKind::Mesh; db.meshIndex = 1; db.localSphere = cubeB.sphere;
+        db.local = Mat4d::translation({3.0, 0.0, 0.0}); // Gap along +X = 2.0 m (cube half-width 0.5 each -> [ -0.5..0.5 ] vs [ 2.5..3.5 ])
+        const EntityId idA = sc.createEntity(da);
+        const EntityId idB = sc.createEntity(db);
+        const auto gapRes = bus.dispatch("measure.gap", {{"a", idA}, {"b", idB}, {"axis", std::string("x")}});
+        CHECK(gapRes.ok && gapRes.message.find("\"signedGapMeters\":2") != std::string::npos &&
+              gapRes.message.find("\"overlap\":false") != std::string::npos,
+              "measure.gap computes exact directional signed gap along X axis (2.0 m)");
+
+        // Overlapping case produces negative signedGap & overlap:true
+        sc.setLocalTransform(idB, Mat4d::translation({0.6, 0.0, 0.0}));
+        const auto ovRes = bus.dispatch("measure.gap", {{"a", idA}, {"b", idB}, {"axis", std::string("x")}});
+        CHECK(ovRes.ok && ovRes.message.find("\"overlap\":true") != std::string::npos &&
+              ovRes.message.find("\"signedGapMeters\":-") != std::string::npos,
+              "measure.gap detects directional axis overlap with negative signedGap");
+
+        // Uncapped vertex inspection (>2048 vertices)
+        EntityCreateDesc dh{}; dh.name = "HiKnot"; dh.kind = EntityKind::Mesh; dh.meshIndex = 2; dh.localSphere = hiMesh.sphere;
+        dh.local = Mat4d::translation({10.0, 0.0, 0.0});
+        const EntityId idH = sc.createEntity(dh);
+        const auto hiGap = bus.dispatch("measure.gap", {{"a", idA}, {"b", idH}});
+        CHECK(hiGap.ok && hiGap.message.find("\"verticesB\":" + std::to_string(hiMesh.positions.size())) != std::string::npos,
+              "measure.gap inspects ALL vertices without 2048 stride cap");
+
+        // Logical crease-alias diagnostics.normals
+        const auto nrmRes = bus.dispatch("diagnostics.normals", {{"entity", idA}});
+        CHECK(nrmRes.ok && nrmRes.message.find("\"hardEdges\":12") != std::string::npos &&
+              nrmRes.message.find("\"aliasMismatches\":0") != std::string::npos &&
+              nrmRes.message.find("\"cornerSamples\":[") != std::string::npos,
+              "diagnostics.normals validates logical crease aliases, 12 hard cube edges, and corner samples");
+
+        // PluginHost discovery from disk manifest.json + plugins.list/describe/command
+        const std::filesystem::path tmpPlgRoot = std::filesystem::temp_directory_path() / "frame_stage311_plugins";
+        const std::filesystem::path tmpPlgDir  = tmpPlgRoot / "demo-kit";
+        std::filesystem::create_directories(tmpPlgDir);
+        {
+            std::ofstream mf(tmpPlgDir / "manifest.json", std::ios::binary);
+            mf << "{\"id\":\"demo-kit\",\"name\":\"Demo Kit\",\"version\":\"1.2.0\",\"description\":\"Test plugin\","
+               << "\"commands\":[{\"name\":\"spawnGroup\",\"description\":\"Create a group\",\"target\":\"scene.createGroup\"}]}";
+        }
+        CHECK(pluginHost.discover(tmpPlgRoot) == 1u, "PluginHost discovers plugins/*/manifest.json from disk");
+        const auto pList = bus.dispatch("plugins.list");
+        CHECK(pList.ok && pList.message.find("demo-kit") != std::string::npos, "plugins.list exposes discovered plugin");
+        const auto pDesc = bus.dispatch("plugins.describe", {{"id", std::string("demo-kit")}});
+        CHECK(pDesc.ok && pDesc.message.find("spawnGroup") != std::string::npos, "plugins.describe reports plugin commands");
+        const u32 countBeforePlg = sc.count();
+        const auto pCmd = bus.dispatch("plugins.command", {{"id", std::string("demo-kit")}, {"command", std::string("spawnGroup")}});
+        CHECK(pCmd.ok && sc.count() == countBeforePlg + 1u, "plugins.command dispatches target command via CommandBus");
+        std::error_code plgRmEc;
+        std::filesystem::remove_all(tmpPlgRoot, plgRmEc);
+
+        // Scene Control declarative formula runtime (widgets + entity/material/field formulas)
+        MaterialRecord pMat{}; pMat.name = "FormulaMat"; pMat.rough = 50.0;
+        const u32 fMatId = sc.addMaterial(pMat);
+        const std::string progSrc =
+            "slider radius 0.2 5.0 2.0 BoxA scl.x Radius\n"
+            "formula BoxA scl.y = radius * 2.0 + 0.5\n"
+            "formula material:FormulaMat rough = clamp(radius * 15, 0, 100)\n"
+            "formula * field.area = radius * radius\n";
+        CHECK(bus.dispatch("programs.set", {{"id", std::string("fprog")}, {"source", progSrc}}).ok, "programs.set parses widgets & formulas");
+        CHECK(bus.dispatch("programs.run", {{"id", std::string("fprog")}}).ok, "programs.run executes declarative formulas");
+        const Vec3d sclA = sc.localTransforms()[sc.toDense(idA)].columnLengths();
+        CHECK(std::abs(sclA.x - 2.0) < 1e-4 && std::abs(sclA.y - 4.5) < 1e-4, "Scene Control formula computes scl.y = radius*2+0.5");
+        CHECK(std::abs(sc.materials()[fMatId].rough - 30.0) < 1e-4, "Scene Control formula updates non-default material roughness");
+        const auto* areaF = sc.fields().read(Guid128{}, "area");
+        CHECK(areaF && std::abs(areaF->numVal - 4.0) < 1e-4, "Scene Control formula writes FrameField");
+
+        // Share URL (#scene=v1.<gzip+base64url>) round-trip!
+        const auto shRes = bus.dispatch("scene.share");
+        CHECK(shRes.ok && shRes.message.find("#scene=v1.") != std::string::npos, "scene.share emits web-compatible #scene=v1. gzip+base64url link");
+        const size_t uStart = shRes.message.find("https://");
+        const size_t uEnd   = shRes.message.find('"', uStart);
+        CHECK(uStart != std::string::npos && uEnd != std::string::npos, "Share URL parsed cleanly");
+        const std::string shareUrl = shRes.message.substr(uStart, uEnd - uStart);
+        SceneStore scShared; std::vector<CanonicalMesh> mShared; hash::HashImportResult impSh{};
+        CHECK(hash::importShareUrlToScene(shareUrl, scShared, mShared, jobs, impSh) && scShared.count() == sc.count(),
+              "Share URL decodes back into exact SceneStore entity count");
+    }
+
+    std::printf("  Stage 3.11 Core Fidelity & 120 frameAI Tools verified (ALL PASSED)\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -3629,6 +4052,7 @@ int main(int argc, char** argv) {
     testStage38CoreCompleteness(jobs);
     testStage39HtmlUiParity(jobs, repoRoot);
     testStage310FullCoreParity(jobs);
+    testStage311CoreFidelityAndPerf(jobs, repoRoot);
     testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir);
     testCadStage36Dx12HardwareRender(jobs, shaderDir);
     testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);

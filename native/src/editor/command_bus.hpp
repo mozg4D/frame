@@ -108,7 +108,20 @@ private:
     static constexpr size_t                kMaxLogEntries = 256;
 };
 
-// Registers core scene, selection, hierarchy, clipboard, generators, transform, material, diagnostics, and Undo/Redo commands on `bus` bound to `scene`.
-void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboard* clipboard = nullptr);
+class PluginHost;
+
+// Registers core scene, selection, hierarchy, clipboard, generators, transform, material, diagnostics, and Undo/Redo commands on `bus` bound to `scene`,
+// plus all 120 canonical web `window.frameAI` tool registrations (host apps may override GPU/Win32-backed tools afterwards).
+void registerCoreSceneCommands(CommandBus& bus,
+                               SceneStore& scene,
+                               SceneClipboard* clipboard = nullptr,
+                               std::vector<CanonicalMesh>* meshes = nullptr,
+                               PluginHost* plugins = nullptr);
+
+void registerCanonicalFrameAiCommands(CommandBus& bus,
+                                      SceneStore& scene,
+                                      std::vector<CanonicalMesh>* meshes = nullptr,
+                                      SceneClipboard* clipboard = nullptr,
+                                      PluginHost* plugins = nullptr);
 
 } // namespace frame::editor

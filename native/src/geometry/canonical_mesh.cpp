@@ -362,6 +362,7 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     out.isClosedSolid    = detectClosedSolid(mesh);
     out.hasAuthoredUv    = mesh.hasAuthoredUv;
     out.hasCurvatureMask = (mesh.triCurvatureMask.size() == triCount);
+    out.hasSoftWeights   = (mesh.vertexSoftWeights.size() == vCount);
     out.materialTable    = mesh.materialPalette;
 
     // 1. Pack canonical GPU vertices once (shared across LOD0 and compact LOD1!)
@@ -369,13 +370,16 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     const bool hasNormals   = mesh.normals.size() == vCount;
     const bool hasUvs       = mesh.uvs.size() == vCount;
     const bool hasEdgeFlags = mesh.vertexEdgeFlags.size() == vCount;
+    const bool hasSoftW     = out.hasSoftWeights;
     for (size_t i = 0; i < vCount; ++i) {
         GpuVertex& gv = out.vertices[i];
         gv.pos        = mesh.positions[i];
         gv.octNormal  = packOctNormal(hasNormals ? mesh.normals[i] : Vec3f{0.0f, 1.0f, 0.0f});
         gv.uv         = hasUvs ? mesh.uvs[i] : Vec2f{0.0f, 0.0f};
         gv.edgeFlags  = hasEdgeFlags ? mesh.vertexEdgeFlags[i] : 0u;
-        gv.pad        = 0;
+        gv.pad        = hasSoftW
+                            ? static_cast<u32>(std::clamp(mesh.vertexSoftWeights[i], 0.0f, 1.0f) * 65535.0f + 0.5f)
+                            : 0u;
     }
 
     // 2. Exact canonical LOD0 meshlets (preserving per-triangle material mask slots in bits [24..31]!)

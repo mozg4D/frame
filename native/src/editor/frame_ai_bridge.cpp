@@ -189,6 +189,40 @@ std::string jsonEscape(std::string_view s) {
     return out;
 }
 
+std::string jsonSerialize(const JsonVal& v) {
+    switch (v.kind) {
+    case JsonVal::Kind::Null:   return "null";
+    case JsonVal::Kind::Bool:   return v.bVal ? "true" : "false";
+    case JsonVal::Kind::Number: {
+        std::ostringstream oss;
+        oss << v.nVal;
+        return oss.str();
+    }
+    case JsonVal::Kind::String: return jsonEscape(v.sVal);
+    case JsonVal::Kind::Array: {
+        std::ostringstream oss;
+        oss << "[";
+        for (size_t i = 0; i < v.aVal.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << jsonSerialize(v.aVal[i]);
+        }
+        oss << "]";
+        return oss.str();
+    }
+    case JsonVal::Kind::Object: {
+        std::ostringstream oss;
+        oss << "{";
+        for (size_t i = 0; i < v.oVal.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << jsonEscape(v.oVal[i].first) << ":" << jsonSerialize(v.oVal[i].second);
+        }
+        oss << "}";
+        return oss.str();
+    }
+    }
+    return "null";
+}
+
 const char* argTypeName(ArgType t) {
     switch (t) {
     case ArgType::Bool:           return "bool";
@@ -245,9 +279,9 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
         out = static_cast<u32>(std::llround(jv.nVal));
         return true;
     case ArgType::String:
-        if (jv.kind != JsonVal::Kind::String) return false;
-        out = jv.sVal;
-        return true;
+        if (jv.kind == JsonVal::Kind::String) { out = jv.sVal; return true; }
+        if (jv.kind == JsonVal::Kind::Array || jv.kind == JsonVal::Kind::Object) { out = jsonSerialize(jv); return true; }
+        return false;
     case ArgType::Vec3d:
         if (jv.kind != JsonVal::Kind::Array || jv.aVal.size() < 3) return false;
         if (jv.aVal[0].kind != JsonVal::Kind::Number || jv.aVal[1].kind != JsonVal::Kind::Number || jv.aVal[2].kind != JsonVal::Kind::Number) return false;
@@ -476,6 +510,32 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     }
 
     if (op == "call") {
+        if (const JsonVal* tV = root.find("tool"); tV && tV->kind == JsonVal::Kind::String && tV->sVal == "api.batch") {
+            if (const JsonVal* aV = root.find("args"); aV && aV->kind == JsonVal::Kind::Object) {
+                if (const JsonVal* callsV = aV->find("calls"); callsV && callsV->kind == JsonVal::Kind::Array) {
+                    const JsonVal* stopV = aV->find("stopOnError");
+                    const bool stopOnError = (!stopV || stopV->kind != JsonVal::Kind::Bool) ? true : stopV->bVal;
+                    bool allOk = true;
+                    std::vector<CommandResult> prevResults;
+                    prevResults.reserve(callsV->aVal.size());
+                    std::ostringstream oss;
+                    oss << "{\"results\":[";
+                    for (size_t i = 0; i < callsV->aVal.size(); ++i) {
+                        if (i > 0) oss << ",";
+                        const auto& c = callsV->aVal[i];
+                        CommandResult r = (c.kind == JsonVal::Kind::Object)
+                                              ? invokeToolFromJson(c, bus, scene, &prevResults)
+                                              : CommandResult{false, "Batch item must be JSON object"};
+                        if (!r.ok) allOk = false;
+                        oss << serializeResult(r, scene);
+                        prevResults.push_back(std::move(r));
+                        if (!prevResults.back().ok && stopOnError) break;
+                    }
+                    oss << "],\"ok\":" << (allOk ? "true" : "false") << "}";
+                    return oss.str();
+                }
+            }
+        }
         return serializeResult(invokeToolFromJson(root, bus, scene, nullptr), scene);
     }
 

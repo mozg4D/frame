@@ -147,11 +147,13 @@ target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
 add_library(frame_editor STATIC
     src/editor/command_bus.cpp
     src/editor/frame_ai_bridge.cpp
+    src/editor/frame_ai_tools.cpp
+    src/editor/plugin_host.cpp
     src/editor/transform_gizmo.cpp
     src/editor/selection_tools.cpp
 )
 target_include_directories(frame_editor PUBLIC src)
-target_link_libraries(frame_editor PUBLIC frame_core frame_scene frame_geometry)
+target_link_libraries(frame_editor PUBLIC frame_core frame_scene frame_geometry frame_io)
 
 # =============================================================================
 # Windows / DirectX 12 Engine Libraries (No RHI wrapper - Direct DX12 Agility 621)
@@ -227,9 +229,10 @@ target_link_libraries(frame_ui PUBLIC
 
 add_custom_target(frame_shaders ALL)
 set(SLANG_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang")
+set(SLANG_VIS_LIGHT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_lighting.slang")
 set(SLANG_SHARED_PBR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_pbr.slang")
 set(SLANG_SHARED_CURV "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_curvature.slang")
-set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_VIS_LIGHT}" "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
 
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
     ENTRY csCullInstances PROFILE cs_6_6 OUTPUT_NAME cull_instances DEPENDS ${SLANG_SHARED_DEPS})
@@ -242,13 +245,29 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
     ENTRY psVisBuf PROFILE ps_6_6 OUTPUT_NAME visbuf_ps DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
+    ENTRY msMeshletEmitFiltered PROFILE ms_6_6 OUTPUT_NAME visbuf_ms_filtered DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
+    ENTRY psVisBufFiltered PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_filtered DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
     ENTRY psVisBufCutout PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_cutout DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
+    ENTRY psVisBufWboit PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_wboit DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"
     ENTRY csHizMip0 PROFILE cs_6_6 OUTPUT_NAME hiz_mip0 DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"
     ENTRY csHizDownsample PROFILE cs_6_6 OUTPUT_NAME hiz_downsample DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_shade.slang"
     ENTRY csVisBufShade PROFILE cs_6_6 OUTPUT_NAME visbuf_shade DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_shade.slang"
+    ENTRY csWboitComposite PROFILE cs_6_6 OUTPUT_NAME visbuf_wboit_composite DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
+    ENTRY msMeshEdgeLines PROFILE ms_6_6 OUTPUT_NAME line_mesh_ms DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
+    ENTRY psMeshEdgeLines PROFILE ps_6_6 OUTPUT_NAME line_mesh_ps DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
+    ENTRY vsWorldLines PROFILE vs_6_6 OUTPUT_NAME line_world_vs DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/line_overlay.slang"
+    ENTRY psWorldLines PROFILE ps_6_6 OUTPUT_NAME line_world_ps DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pick.slang"
     ENTRY csPick PROFILE cs_6_6 OUTPUT_NAME pick DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/marquee.slang"

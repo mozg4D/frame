@@ -38,6 +38,8 @@ public:
     void shutdown();
 
     void beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale = 1.0f);
+    // Starts an additional window/viewport UI pass within the same frame without overwriting earlier windows' quads!
+    void beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale = 1.0f);
 
     void pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusPx = 0.0f,
                   u32 borderRgba8 = 0, f32 borderWidthPx = 0.0f);
@@ -87,6 +89,7 @@ private:
 
     std::array<gpu::GpuBuffer, gpu::kFramesInFlight> quadBuffers_{};
     std::vector<GpuUiQuad> quads_;
+    u32 passStart_ = 0;
     u32 viewportW_ = 1;
     u32 viewportH_ = 1;
 };

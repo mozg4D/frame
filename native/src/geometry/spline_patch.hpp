@@ -157,12 +157,19 @@ u32 computeAutoLodSubdiv(u32 fullSubdiv, f32 projectedDiameterPx);
 // Returns cage.sourceCells when authored, or extracts manifold cells from closed sequences/cycles.
 std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage);
 
-// Evaluates a SplineCageData (2..5-sided Gregory patches + flat caps + analytical normals + UVs + cage edge flags)
+// Evaluates a SplineCageData (2..5-sided Gregory/Organic patches + flat caps + analytical normals + UVs + cage edge flags)
 // directly into CanonicalMesh.
 bool evaluateSplinePatch(const SplineCageData& cage,
                          const SplinePatchOptions& options,
                          CanonicalMesh& outMesh,
                          std::string* outError = nullptr);
+
+// Held-control partial cell update: re-evaluates ONLY cells incident to `changedVerts` (when cell membership
+// is unchanged) and splices them into `inOutMesh`, preserving unchanged cells & per-cell material masks.
+bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
+                                      const SplinePatchOptions& options,
+                                      std::span<const u32> changedVerts,
+                                      CanonicalMesh& inOutMesh);
 
 // Pure data-only Generator implementation for SYNC-001 (AuthoringBlob -> CanonicalMesh).
 // Accepts either a raw SPL1 SplineAuthoringBlob (type Spline or SplinePatch) in `input.payload`.

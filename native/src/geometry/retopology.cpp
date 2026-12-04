@@ -372,12 +372,19 @@ bool retopologizeQem(const CanonicalMesh& input,
         return false;
     };
 
+    const f64 maxDevSq = (params.maxDeviation > 1e-8) ? (params.maxDeviation * params.maxDeviation) : 0.0;
     while (liveTris > targetTris && !pq.empty()) {
         const EdgeCandidate cand = pq.top();
         pq.pop();
         const u32 a = cand.a, b = cand.b;
         if (!verts[a].alive || !verts[b].alive) continue;
         if (verts[a].version != cand.verA || verts[b].version != cand.verB) continue;
+        // Enforce explicit CurvatureTag geometric deviation bound!
+        if (maxDevSq > 0.0) {
+            const f64 invCurv = 1.0 / std::max(0.5 * (verts[a].curvScale + verts[b].curvScale), 1.0);
+            const f64 rawErr  = cand.cost * invCurv;
+            if (rawErr > maxDevSq) break; // Priority queue is sorted ascending -> remaining collapses also exceed maxDeviation
+        }
         if (wouldFlipNormal(a, b, cand.targetPos) || wouldFlipNormal(b, a, cand.targetPos)) continue;
 
         // Collapse b -> a

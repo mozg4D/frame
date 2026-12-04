@@ -1178,12 +1178,72 @@ u32 meshLineCut(CanonicalMesh& mesh,
         newIndices.reserve(mesh.indices.size() * 2);
         if (hasTriMats) newMats.reserve(triCount * 2);
 
+        // Precompute triangle AABBs when visibleOnly is enabled for exact ray-occluder filtering
+        // (prevents cutting front-facing triangles that are occluded behind closer solid walls!)
+        struct TriBox { Vec3f mn, mx; };
+        std::vector<TriBox> triBoxes;
+        if (visibleOnly) {
+            triBoxes.resize(triCount);
+            for (size_t k = 0; k < triCount; ++k) {
+                const Vec3f& a = mesh.positions[mesh.indices[k * 3 + 0]];
+                const Vec3f& b = mesh.positions[mesh.indices[k * 3 + 1]];
+                const Vec3f& c = mesh.positions[mesh.indices[k * 3 + 2]];
+                triBoxes[k].mn = {std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}), std::min({a.z, b.z, c.z})};
+                triBoxes[k].mx = {std::max({a.x, b.x, c.x}), std::max({a.y, b.y, c.y}), std::max({a.z, b.z, c.z})};
+            }
+        }
+        const Vec3f toCamDir = vd * (-1.0f);
+        auto isPointOccludedTowardCam = [&](Vec3f pt, size_t selfTri) -> bool {
+            for (size_t k = 0; k < triCount; ++k) {
+                if (k == selfTri) continue;
+                // Quick ray-slab rejection along toCamDir
+                const TriBox& tb = triBoxes[k];
+                f32 tMin = 1e-4f, tMax = 1e30f;
+                const f32 o[3] = {pt.x, pt.y, pt.z};
+                const f32 d[3] = {toCamDir.x, toCamDir.y, toCamDir.z};
+                const f32 b0[3] = {tb.mn.x, tb.mn.y, tb.mn.z};
+                const f32 b1[3] = {tb.mx.x, tb.mx.y, tb.mx.z};
+                bool boxHit = true;
+                for (int ax = 0; ax < 3; ++ax) {
+                    if (std::abs(d[ax]) < 1e-9f) {
+                        if (o[ax] < b0[ax] || o[ax] > b1[ax]) { boxHit = false; break; }
+                    } else {
+                        const f32 inv = 1.0f / d[ax];
+                        f32 ta = (b0[ax] - o[ax]) * inv;
+                        f32 tbv = (b1[ax] - o[ax]) * inv;
+                        if (ta > tbv) std::swap(ta, tbv);
+                        tMin = std::max(tMin, ta);
+                        tMax = std::min(tMax, tbv);
+                        if (tMax < tMin) { boxHit = false; break; }
+                    }
+                }
+                if (!boxHit) continue;
+                const Vec3f& a = mesh.positions[mesh.indices[k * 3 + 0]];
+                const Vec3f& b = mesh.positions[mesh.indices[k * 3 + 1]];
+                const Vec3f& c = mesh.positions[mesh.indices[k * 3 + 2]];
+                const Vec3f e1 = b - a, e2 = c - a;
+                const Vec3f h = cross(toCamDir, e2);
+                const f32 det = dot(e1, h);
+                if (std::abs(det) < 1e-10f) continue;
+                const f32 invDet = 1.0f / det;
+                const Vec3f s = pt - a;
+                const f32 u = dot(s, h) * invDet;
+                if (u < -1e-5f || u > 1.0f + 1e-5f) continue;
+                const Vec3f q = cross(s, e1);
+                const f32 v = dot(toCamDir, q) * invDet;
+                if (v < -1e-5f || u + v > 1.0f + 1e-5f) continue;
+                const f32 tHit = dot(e2, q) * invDet;
+                if (tHit > 1e-4f) return true;
+            }
+            return false;
+        };
+
         for (size_t t = 0; t < triCount; ++t) {
             const u32 idx[3] = {mesh.indices[t * 3 + 0], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]};
             const Vec3f p[3] = {mesh.positions[idx[0]], mesh.positions[idx[1]], mesh.positions[idx[2]]};
             const u16 mSlot  = hasTriMats ? mesh.triMaterialIds[t] : 0u;
 
-            // Visible-Only filter: skip back-facing triangles relative to camera forward direction!
+            // Visible-Only filter: reject back-facing triangles immediately!
             if (visibleOnly) {
                 const Vec3f fn = cross(p[1] - p[0], p[2] - p[0]);
                 if (dot(fn, vd) >= 0.0f) {
@@ -1214,18 +1274,27 @@ u32 meshLineCut(CanonicalMesh& mesh,
                 continue;
             }
 
-            // Locate lone vertex on its side of the cut plane -> split triangle into 3 watertight sub-triangles!
+            // Locate lone vertex on its side of the cut plane -> compute exact cut points
             int lone = 0;
             if (posC == 1) { for (int k = 0; k < 3; ++k) if (sd[k] > 1e-6f) lone = k; }
             else           { for (int k = 0; k < 3; ++k) if (sd[k] < -1e-6f) lone = k; }
             const int iB = (lone + 1) % 3, iC = (lone + 2) % 3;
             const f32 t1 = sd[lone] / (sd[lone] - sd[iB]);
             const f32 t2 = sd[lone] / (sd[lone] - sd[iC]);
+            const Vec3f cutP1 = p[lone] + (p[iB] - p[lone]) * t1;
+            const Vec3f cutP2 = p[lone] + (p[iC] - p[lone]) * t2;
+
+            // Exact Visible-Only ray occlusion test: if the cut midpoint is behind another triangle, skip cutting!
+            if (visibleOnly && isPointOccludedTowardCam((cutP1 + cutP2) * 0.5f, t)) {
+                newIndices.push_back(idx[0]); newIndices.push_back(idx[1]); newIndices.push_back(idx[2]);
+                if (hasTriMats) newMats.push_back(mSlot);
+                continue;
+            }
 
             const u32 v1 = static_cast<u32>(mesh.positions.size());
-            mesh.positions.push_back(p[lone] + (p[iB] - p[lone]) * t1);
+            mesh.positions.push_back(cutP1);
             const u32 v2 = static_cast<u32>(mesh.positions.size());
-            mesh.positions.push_back(p[lone] + (p[iC] - p[lone]) * t2);
+            mesh.positions.push_back(cutP2);
             if (hasUv) {
                 mesh.uvs.push_back(mesh.uvs[idx[lone]] + (mesh.uvs[idx[iB]] - mesh.uvs[idx[lone]]) * t1);
                 mesh.uvs.push_back(mesh.uvs[idx[lone]] + (mesh.uvs[idx[iC]] - mesh.uvs[idx[lone]]) * t2);

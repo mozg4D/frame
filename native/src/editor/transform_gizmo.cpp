@@ -387,32 +387,80 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
                                          u32 viewH,
                                          f32 mouseX,
                                          f32 mouseY,
-                                         Vec3d& outWorldPos) const {
+                                         Vec3d& outWorldPos,
+                                         f32 visibleSurfaceDepth) const {
     const f32 snapRadPx = 14.0f;
-    f32 bestDistSq = snapRadPx * snapRadPx;
-    f32 bestDepth  = 1e30f;
-    bool found = false;
+    const f32 snapRadSq = snapRadPx * snapRadPx;
 
-    const u32 n = std::min<u32>(scene.count(), 4096u); // Broad-phase cap for interactive 60-500 FPS safety
-    const auto& ids    = scene.entityIds();
-    const auto& flags  = scene.flags();
-    const auto& kinds  = scene.kinds();
-    const auto& mIdxs  = scene.meshIndices();
-    const auto& worlds = scene.worldTransforms();
-    const auto& sphs   = scene.localSpheres();
+    Vec3d rayO{}, rayD{};
+    cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
+    const Vec3d camEye = cam.positionWorld();
+    const Vec3f cfF    = cam.forward();
+    const Vec3d camFwd{cfF.x, cfF.y, cfF.z};
+    const bool  isOrtho = cam.isOrtho();
 
-    auto testWorldPt = [&](Vec3d wp) {
+    const u32 n = scene.count();
+    const auto& ids      = scene.entityIds();
+    const auto& flags    = scene.flags();
+    const auto& kinds    = scene.kinds();
+    const auto& mIdxs    = scene.meshIndices();
+    const auto& worlds   = scene.worldTransforms();
+    const auto& sphs     = scene.localSpheres();
+    const auto& matIds   = scene.materialIds();
+    const auto& matTypes = scene.matTypes();
+    const auto& colors   = scene.colors();
+
+    auto isMatOpaque = [&](u32 matId, u8 matType, u32 rgba8) -> bool {
+        if (matId < scene.materials().size()) {
+            const auto& m = scene.materials()[matId];
+            if (m.opac > 0.5 || m.alphaMode == 3u) return false;
+        }
+        return matType != 1u && ((rgba8 >> 24u) & 0xFFu) >= 254u;
+    };
+
+    struct SnapMeshCand {
+        u32   stableId = 0;
+        u32   meshIdx  = kInvalidU32;
+        Mat4d world    = Mat4d::identity();
+        Mat4d invWorld = Mat4d::identity();
+        f64   nearT    = 0.0;
+        bool  opaque   = true;
+    };
+    std::vector<SnapMeshCand> meshCands;
+    meshCands.reserve(32);
+
+    // Fast ray-cone bounding-sphere broad-phase over ALL entities (no 4096 cap!)
+    auto sphereHitsCone = [&](Vec3d sc, f64 wr, f64& outNearT) -> bool {
+        const Vec3d rel = sc - rayO;
+        const f64 proj  = dot(rel, rayD);
+        if (!isOrtho && proj + wr < 0.0) return false;
+        const f64 perpSq = std::max(0.0, dot(rel, rel) - proj * proj);
+        const f64 wpp    = cam.worldPerPixelAt(sc, viewH);
+        const f64 rad    = wr + wpp * static_cast<f64>(snapRadPx + 18.0f);
+        if (perpSq > rad * rad) return false;
+        outNearT = proj - wr;
+        return true;
+    };
+
+    struct SnapCandidateVert {
+        Vec3d wp{};
+        f32   d2       = 1e30f;
+        f32   vDepth   = 1e30f;
+        u32   entityId = 0;
+        u32   vertIdx  = 0;
+    };
+    std::vector<SnapCandidateVert> hitVerts;
+    hitVerts.reserve(64);
+
+    auto considerWorldPt = [&](Vec3d wp, u32 stableId, u32 vertIdx) {
         Vec2f vPx{};
         f32 vDepth = 0.0f;
         if (!cam.projectWorldToScreen(wp, viewW, viewH, vPx, &vDepth)) return;
         const f32 dx = vPx.x - mouseX;
         const f32 dy = vPx.y - mouseY;
         const f32 d2 = dx * dx + dy * dy;
-        if (d2 < bestDistSq - 0.5f || (std::abs(d2 - bestDistSq) <= 0.5f && vDepth < bestDepth)) {
-            bestDistSq  = d2;
-            bestDepth   = vDepth;
-            outWorldPos = wp;
-            found       = true;
+        if (d2 <= snapRadSq) {
+            hitVerts.push_back({wp, d2, vDepth, stableId, vertIdx});
         }
     };
 
@@ -429,58 +477,164 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
                 const bool sameSpline = splineDrag_ && (ids[i] == compOwnerId_);
                 for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
                     if (sameSpline && splineSingleVertex_ && vi == splineSingleVertIdx_) continue;
-                    testWorldPt(w.transformPoint(sd->cage.vertices[vi].pos));
+                    considerWorldPt(w.transformPoint(sd->cage.vertices[vi].pos), ids[i].raw, static_cast<u32>(vi));
                 }
             }
         }
 
-        // 2. Snap to visible mesh vertices
+        // 2. Broad-phase visible mesh spheres against cursor snap cone (all scene entities!)
         if (meshes.empty()) continue;
         const u32 mi = mIdxs[i];
-        if (mi == kInvalidU32 || mi >= meshes.size()) continue;
-        const CanonicalMesh& m = meshes[mi];
-        if (m.positions.empty()) continue;
-
-        // Broad-phase sphere screen projection check
+        if (mi == kInvalidU32 || mi >= meshes.size() || meshes[mi].positions.empty()) continue;
         const Vec3d sc = w.transformPoint({sphs[i].x, sphs[i].y, sphs[i].z});
-        Vec2f scPx{};
-        f32 scDepth = 0.0f;
-        if (!cam.projectWorldToScreen(sc, viewW, viewH, scPx, &scDepth)) continue;
-        const f64 wpp = cam.worldPerPixelAt(sc, viewH);
-        const f32 radPx = static_cast<f32>((static_cast<f64>(sphs[i].r) * w.maxAxisScale()) / std::max(wpp, 1e-6)) + snapRadPx + 16.0f;
-        if (std::abs(scPx.x - mouseX) > radPx || std::abs(scPx.y - mouseY) > radPx) continue;
-
-        // Check vertices (stride if extremely dense mesh so snap stays <0.3 ms)
-        const size_t step = std::max<size_t>(1, m.positions.size() / 4096u);
-        for (size_t vi = 0; vi < m.positions.size(); vi += step) {
-            const Vec3f& lp = m.positions[vi];
-            testWorldPt(w.transformPoint({lp.x, lp.y, lp.z}));
-        }
+        const f64   wr = std::max<f64>(static_cast<f64>(sphs[i].r) * w.maxAxisScale(), 1e-4);
+        f64 nearT = 0.0;
+        if (!sphereHitsCone(sc, wr, nearT)) continue;
+        meshCands.push_back({ids[i].raw, mi, w, Mat4d::inverseAffine(w), nearT, isMatOpaque(matIds[i], matTypes[i], colors[i])});
     }
 
-    // 3. Also snap to generator occurrences (Instance / Symmetry / Cloner) when present!
+    // 3. Also broad-phase ALL generator occurrences (Instance / Symmetry / Cloner — zero 4096 cap!)
     if (!meshes.empty() && scene.hasActiveGenerators() && !scene.lastEvaluatedOccurrences().empty()) {
-        const size_t maxOcc = std::min<size_t>(scene.lastEvaluatedOccurrences().size(), 4096u);
-        for (size_t oi = 0; oi < maxOcc; ++oi) {
-            const auto& occ = scene.lastEvaluatedOccurrences()[oi];
+        const auto& occs = scene.lastEvaluatedOccurrences();
+        for (size_t oi = 0; oi < occs.size(); ++oi) {
+            const auto& occ = occs[oi];
             if ((occ.flags & kEntityVisible) == 0 || occ.meshIndex >= meshes.size()) continue;
             if (!componentDrag_ && !splineDrag_ && (occ.flags & kEntitySelected) != 0) continue;
+            if (meshes[occ.meshIndex].positions.empty()) continue;
             const Vec3d sc = occ.world.transformPoint({occ.localSphere.x, occ.localSphere.y, occ.localSphere.z});
-            Vec2f scPx{};
-            f32 scDepth = 0.0f;
-            if (!cam.projectWorldToScreen(sc, viewW, viewH, scPx, &scDepth)) continue;
-            const f64 wpp = cam.worldPerPixelAt(sc, viewH);
-            const f32 radPx = static_cast<f32>((static_cast<f64>(occ.localSphere.r) * occ.world.maxAxisScale()) / std::max(wpp, 1e-6)) + snapRadPx + 16.0f;
-            if (std::abs(scPx.x - mouseX) > radPx || std::abs(scPx.y - mouseY) > radPx) continue;
-            const CanonicalMesh& m = meshes[occ.meshIndex];
-            const size_t step = std::max<size_t>(1, m.positions.size() / 4096u);
-            for (size_t vi = 0; vi < m.positions.size(); vi += step) {
-                const Vec3f& lp = m.positions[vi];
-                testWorldPt(occ.world.transformPoint({lp.x, lp.y, lp.z}));
-            }
+            const f64   wr = std::max<f64>(static_cast<f64>(occ.localSphere.r) * occ.world.maxAxisScale(), 1e-4);
+            f64 nearT = 0.0;
+            if (!sphereHitsCone(sc, wr, nearT)) continue;
+            const u32 sid = (occ.ownerId.raw ^ (static_cast<u32>(oi + 1u) * 2654435761u));
+            meshCands.push_back({sid, occ.meshIndex, occ.world, Mat4d::inverseAffine(occ.world), nearT,
+                                 isMatOpaque(occ.materialId, occ.matType, occ.colorRgba8)});
         }
     }
-    return found;
+
+    // Sort candidate meshes nearest-first and collect ALL vertices within snapRadPx (zero vertex stride cap!)
+    std::sort(meshCands.begin(), meshCands.end(), [](const SnapMeshCand& a, const SnapMeshCand& b) {
+        return a.nearT < b.nearT;
+    });
+    const size_t maxCandMeshes = std::min<size_t>(meshCands.size(), 64u);
+    for (size_t ci = 0; ci < maxCandMeshes; ++ci) {
+        const auto& c = meshCands[ci];
+        const CanonicalMesh& m = meshes[c.meshIdx];
+        for (size_t vi = 0; vi < m.positions.size(); ++vi) {
+            const Vec3f& lp = m.positions[vi];
+            considerWorldPt(c.world.transformPoint({lp.x, lp.y, lp.z}), c.stableId, static_cast<u32>(vi));
+        }
+    }
+
+    if (hitVerts.empty()) return false;
+
+    // Sort candidate vertices by Frame contract: screen distance -> depth -> stable entity/vertex ID
+    std::sort(hitVerts.begin(), hitVerts.end(), [](const SnapCandidateVert& a, const SnapCandidateVert& b) {
+        if (std::abs(a.d2 - b.d2) > 0.25f) return a.d2 < b.d2;
+        if (std::abs(a.vDepth - b.vDepth) > 1e-4f) return a.vDepth < b.vDepth;
+        if (a.entityId != b.entityId) return a.entityId < b.entityId;
+        return a.vertIdx < b.vertIdx;
+    });
+
+    // Exact ray-triangle occlusion check so vertex snap never grabs vertices occluded behind solid opaque walls!
+    auto rayTriangleHit = [](Vec3d ro, Vec3d rd, Vec3d a, Vec3d b, Vec3d c, f64 maxT) -> bool {
+        const Vec3d e1 = b - a;
+        const Vec3d e2 = c - a;
+        const Vec3d p  = cross(rd, e2);
+        const f64 det  = dot(e1, p);
+        if (std::abs(det) < 1e-12) return false;
+        const f64 invD = 1.0 / det;
+        const Vec3d t  = ro - a;
+        const f64 u    = dot(t, p) * invD;
+        if (u < -1e-6 || u > 1.0 + 1e-6) return false;
+        const Vec3d q  = cross(t, e1);
+        const f64 v    = dot(rd, q) * invD;
+        if (v < -1e-6 || u + v > 1.0 + 1e-6) return false;
+        const f64 hitT = dot(e2, q) * invD;
+        return hitT > 1e-5 && hitT < maxT;
+    };
+
+    auto rayAabbLocal = [](Vec3d ro, Vec3d rd, const Aabb3f& b, f64 maxT) -> bool {
+        f64 tMin = 0.0, tMax = maxT;
+        const f64 bmin[3] = {b.min.x, b.min.y, b.min.z};
+        const f64 bmax[3] = {b.max.x, b.max.y, b.max.z};
+        const f64 o[3]    = {ro.x, ro.y, ro.z};
+        const f64 d[3]    = {rd.x, rd.y, rd.z};
+        for (int a = 0; a < 3; ++a) {
+            if (std::abs(d[a]) < 1e-12) {
+                if (o[a] < bmin[a] || o[a] > bmax[a]) return false;
+            } else {
+                const f64 inv = 1.0 / d[a];
+                f64 t0 = (bmin[a] - o[a]) * inv;
+                f64 t1 = (bmax[a] - o[a]) * inv;
+                if (t0 > t1) std::swap(t0, t1);
+                tMin = std::max(tMin, t0);
+                tMax = std::min(tMax, t1);
+                if (tMax < tMin) return false;
+            }
+        }
+        return true;
+    };
+
+    auto isVertexOccluded = [&](const SnapCandidateVert& cand) -> bool {
+        Vec3d ro{}, rd{};
+        f64 distToVert = 0.0;
+        if (isOrtho) {
+            // Ortho ray starts well behind candidate along -camFwd
+            const f64 back = std::max(cam.orthoHalfHeight() * 12.0, 1000.0);
+            ro = cand.wp - camFwd * back;
+            rd = camFwd;
+            distToVert = back;
+        } else {
+            ro = camEye;
+            const Vec3d seg = cand.wp - camEye;
+            distToVert = length(seg);
+            if (distToVert < 1e-5) return false;
+            rd = seg * (1.0 / distToVert);
+        }
+        // Fast GPU visible-depth rejection when GPU VisBuf reported a much closer opaque surface under cursor
+        if (visibleSurfaceDepth > 0.0f && cand.d2 <= 9.0f) {
+            const f64 wpp = cam.worldPerPixelAt(cand.wp, viewH);
+            const f64 gpuTol = std::max<f64>(wpp * 4.0, static_cast<f64>(visibleSurfaceDepth) * 0.015);
+            if (static_cast<f64>(cand.vDepth) > static_cast<f64>(visibleSurfaceDepth) + gpuTol) {
+                return true;
+            }
+        }
+        const f64 maxT = distToVert * (1.0 - 2e-3);
+        for (size_t ci = 0; ci < maxCandMeshes; ++ci) {
+            const auto& oc = meshCands[ci];
+            if (!oc.opaque) continue;
+            if (oc.nearT > distToVert) continue;
+            const CanonicalMesh& m = meshes[oc.meshIdx];
+            if (m.indices.size() < 3) continue;
+            const Vec3d roL = oc.invWorld.transformPoint(ro);
+            const Vec3d rdL = oc.invWorld.transformVector(rd);
+            const f64 rdLen = length(rdL);
+            if (rdLen < 1e-12) continue;
+            const Vec3d rdUnit = rdL * (1.0 / rdLen);
+            const f64 maxLocalT = maxT * rdLen;
+            if (!rayAabbLocal(roL, rdUnit, m.bounds, maxLocalT)) continue;
+            const size_t triCount = m.indices.size() / 3;
+            for (size_t t = 0; t < triCount; ++t) {
+                const Vec3f& p0 = m.positions[m.indices[t * 3 + 0]];
+                const Vec3f& p1 = m.positions[m.indices[t * 3 + 1]];
+                const Vec3f& p2 = m.positions[m.indices[t * 3 + 2]];
+                if (rayTriangleHit(roL, rdUnit, {p0.x, p0.y, p0.z}, {p1.x, p1.y, p1.z}, {p2.x, p2.y, p2.z}, maxLocalT)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Return the first visible (non-occluded) highest-priority candidate!
+    const size_t maxCheck = std::min<size_t>(hitVerts.size(), 64u);
+    for (size_t i = 0; i < maxCheck; ++i) {
+        if (!isVertexOccluded(hitVerts[i])) {
+            outWorldPos = hitVerts[i].wp;
+            return true;
+        }
+    }
+    return false;
 }
 
 f64 TransformGizmo::computeRadialRotateStepDeg(f32 distFromPivotPx, f32 uiScale) {
@@ -499,7 +653,8 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
                                        bool useSnap,
                                        const SceneStore* sceneForSnap,
                                        std::span<const CanonicalMesh> meshesForSnap,
-                                       Mat4d& outWorldDelta) {
+                                       Mat4d& outWorldDelta,
+                                       f32 visibleSurfaceDepth) {
     outWorldDelta  = Mat4d::identity();
     hasSnapTarget_ = false;
     bool deltaValid = false;
@@ -511,7 +666,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
 
     Vec3d vertexSnapPt{};
     const bool hasVertSnap = useSnap && sceneForSnap &&
-                             findSnapVertexWorld(*sceneForSnap, meshesForSnap, cam, viewW, viewH, mouseX, mouseY, vertexSnapPt);
+                             findSnapVertexWorld(*sceneForSnap, meshesForSnap, cam, viewW, viewH, mouseX, mouseY, vertexSnapPt, visibleSurfaceDepth);
 
     switch (activePart_) {
     case GizmoPart::MoveX:
@@ -884,14 +1039,15 @@ void TransformGizmo::updateDrag(SceneStore& scene,
                                 f32 mouseX,
                                 f32 mouseY,
                                 bool tempQuantize,
-                                std::span<const CanonicalMesh> meshes) {
+                                std::span<const CanonicalMesh> meshes,
+                                f32 visibleSurfaceDepth) {
     if (!dragging_ || componentDrag_ || snapshots_.empty()) return;
 
     const bool useQ = quantizeEnabled_ || (tempQuantize && !snapEnabled_);
     const bool useS = snapEnabled_ && !useQ;
 
     Mat4d worldDelta = Mat4d::identity();
-    if (computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, meshes, worldDelta)) {
+    if (computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, meshes, worldDelta, visibleSurfaceDepth)) {
         moved_ = true;
     }
 
@@ -1179,13 +1335,14 @@ bool TransformGizmo::updateComponentDrag(const SceneStore& scene,
                                          f32 mouseX,
                                          f32 mouseY,
                                          bool tempQuantize,
-                                         std::span<const CanonicalMesh> allMeshes) {
+                                         std::span<const CanonicalMesh> allMeshes,
+                                         f32 visibleSurfaceDepth) {
     if (!dragging_ || !componentDrag_) return false;
     const bool useQ = quantizeEnabled_ || (tempQuantize && !snapEnabled_);
     const bool useS = snapEnabled_ && !useQ;
 
     Mat4d worldDelta = Mat4d::identity();
-    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta);
+    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth);
     if (valid) moved_ = true;
 
     // Frame contract: component delta is inverse(world) * worldDelta * world!
@@ -1426,7 +1583,8 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
                                       f32 mouseY,
                                       bool tempQuantize,
                                       std::span<const CanonicalMesh> allMeshes,
-                                      bool breakHandle) {
+                                      bool breakHandle,
+                                      f32 visibleSurfaceDepth) {
     if (!dragging_ || !splineDrag_ || !scene.isAlive(compOwnerId_)) return false;
     SplineNodeData* sd = scene.splineDataMut(compOwnerId_);
     if (!sd) return false;
@@ -1435,7 +1593,7 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
     const bool useS = snapEnabled_ && !useQ;
 
     Mat4d worldDelta = Mat4d::identity();
-    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta);
+    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth);
     if (valid) moved_ = true;
 
     const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));

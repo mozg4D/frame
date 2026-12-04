@@ -164,6 +164,7 @@ struct HashObject {
     std::optional<SplineAuthoringBlob> spline;
     std::optional<FrameValue>          parameters; // Object authoring: creaseAngle, patchUV, physics, curvature/morph tags, library, authorData
     std::vector<HashMaterialTag>       materialTags; // Material tags (ordered, with optional K::faces bitmask)
+    std::unordered_map<Guid128, std::vector<u8>, Guid128Hash> curvatureTagMasks; // Binary bitmasks at address(curvTagUid, K::faces)
 };
 
 struct HashDocument {
@@ -232,5 +233,21 @@ bool exportSceneToHash(const SceneStore& scene,
 
 // Helper: convert Frame material HSL (h:0..360, s:0..100, l:0..100) to RGBA8 color
 u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct = 0.0);
+
+// Share URL (`#scene=v1.<base64url(gzip(hashBytes))>`) helpers (exact web index.html:22996 contract; decode also accepts #hash=)
+std::string encodeBase64Url(std::span<const u8> bytes);
+bool decodeBase64Url(std::string_view input, std::vector<u8>& outBytes);
+bool encodeSceneToShareUrl(const SceneStore& scene,
+                           std::span<const CanonicalMesh> meshes,
+                           std::string& outUrl,
+                           const ViewportCamera* perspectiveCamera = nullptr,
+                           std::string_view baseUrl = "https://mozg4d.github.io/frame/");
+bool importShareUrlToScene(std::string_view urlOrHash,
+                           SceneStore& scene,
+                           std::vector<CanonicalMesh>& outMeshes,
+                           JobSystem& jobs,
+                           HashImportResult& outResult,
+                           f64 mmToSceneScale = 0.001,
+                           ViewportCamera* outCamera = nullptr);
 
 } // namespace frame::hash

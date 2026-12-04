@@ -108,7 +108,11 @@ std::vector<const CommandSchema*> CommandBus::schemas() const {
     return out;
 }
 
-void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboard* clipboard) {
+void registerCoreSceneCommands(CommandBus& bus,
+                               SceneStore& scene,
+                               SceneClipboard* clipboard,
+                               std::vector<CanonicalMesh>* meshes,
+                               PluginHost* plugins) {
     auto readDouble = [](const CommandArgs& args, const std::string& key, f64 def) -> f64 {
         auto it = args.find(key);
         if (it == args.end()) return def;
@@ -121,15 +125,37 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
     // Selection
     // -------------------------------------------------------------------------
     bus.registerCommand(
-        {"scene.select", "Select a single entity (or add/toggle with mode)",
-         {{"entity", ArgType::EntityId, true}, {"mode", ArgType::String, false}}},
+        {"scene.select", "Select entity or entities (or clear/all with mode)",
+         {{"entity", ArgType::EntityId, false}, {"entities", ArgType::EntityList, false},
+          {"mode", ArgType::String, false}, {"clear", ArgType::Bool, false}, {"all", ArgType::Bool, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
-            const EntityId id = *CommandBus::getArg<EntityId>(args, "entity");
-            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity is not alive"};
+            if (const auto* clr = CommandBus::getArg<bool>(args, "clear"); clr && *clr) {
+                scene.clearSelection();
+                return {true, "Selection cleared"};
+            }
+            if (const auto* all = CommandBus::getArg<bool>(args, "all"); all && *all) {
+                std::vector<EntityId> allIds(scene.entityIds().begin(), scene.entityIds().end());
+                scene.setSelection(allIds);
+                return {true, "Selected all (" + std::to_string(allIds.size()) + ")"};
+            }
             std::string mode = "replace";
             if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) mode = *m;
+            if (const auto* list = CommandBus::getArg<std::vector<EntityId>>(args, "entities")) {
+                if (mode == "replace")       scene.setSelection(*list);
+                else if (mode == "add")      { for (EntityId id : *list) if (scene.isAlive(id)) scene.setSelected(id, true); }
+                else if (mode == "toggle")   { for (EntityId id : *list) if (scene.isAlive(id)) scene.toggleSelected(id); }
+                else if (mode == "subtract") { for (EntityId id : *list) if (scene.isAlive(id)) scene.setSelected(id, false); }
+                return {true, "Updated selection (" + std::to_string(scene.selectedCount()) + " selected)"};
+            }
+            const auto* eid = CommandBus::getArg<EntityId>(args, "entity");
+            if (!eid) {
+                return {false, "Missing required parameter 'entity' (or 'entities'/'clear'/'all') for command 'scene.select'"};
+            }
+            const EntityId id = *eid;
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity is not alive"};
             if (mode == "add")           scene.setSelected(id, true);
             else if (mode == "toggle")   scene.toggleSelected(id);
+            else if (mode == "subtract") scene.setSelected(id, false);
             else                         scene.selectSingle(id);
             return {true, "Selected entity", id};
         });
@@ -498,6 +524,7 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
             const u32 matId = *CommandBus::getArg<u32>(args, "materialId");
             const MaterialRecord& mat = *CommandBus::getArg<MaterialRecord>(args, "material");
             if (matId >= scene.materials().size()) return {false, "Material ID out of range"};
+            if (scene.isDefaultMaterial(matId)) return {false, "Default material is immutable"};
             const bool rec = CommandBus::getArg<bool>(args, "recordUndo") ? *CommandBus::getArg<bool>(args, "recordUndo") : false;
             if (rec) {
                 const MaterialRecord before = scene.materials()[matId];
@@ -506,22 +533,6 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
                 scene.updateMaterial(matId, mat);
             }
             return {true, "Material updated"};
-        });
-
-    bus.registerCommand(
-        {"material.create", "Create a new PBR material in the scene library (with Undo)",
-         {{"name", ArgType::String, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
-            MaterialRecord m{};
-            const u32 idx = static_cast<u32>(scene.materials().size()) + 1u;
-            m.name  = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("Mat " + std::to_string(idx));
-            m.h     = static_cast<f64>((idx * 53u) % 360u);
-            m.s     = 52.0;
-            m.l     = 50.0;
-            m.rough = 38.0;
-            m.metal = 15.0;
-            scene.addMaterialWithUndo(std::move(m));
-            return {true, "Created material " + std::to_string(idx)};
         });
 
     // -------------------------------------------------------------------------
@@ -1560,7 +1571,7 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
         });
 
     bus.registerCommand(
-        {"programs.run", "Apply all slider/toggle widgets of a Scene Control program (or single widgetId)",
+        {"programs.run", "Apply all widgets and declarative formulas of a Scene Control program (or single widgetId)",
          {{"id", ArgType::String, true}, {"widgetId", ArgType::String, false}, {"value", ArgType::Double, false}}},
         [&scene, &bus, readDouble](const CommandArgs& args) -> CommandResult {
             auto* p = scene.programs().get(*CommandBus::getArg<std::string>(args, "id"));
@@ -1576,11 +1587,10 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
                 }
                 if (w.kind == "button" && !w.command.empty()) {
                     if (bus.hasCommand(w.command)) { bus.dispatch(w.command); ++applied; }
-                } else if (scene.applySceneControlWidget(w)) {
-                    ++applied;
                 }
             }
-            return {true, "Executed program (" + std::to_string(applied) + " widget(s))"};
+            applied += scene.evaluateSceneControlProgram(*p);
+            return {true, "Executed program (" + std::to_string(applied) + " effect(s))"};
         });
 
     // -------------------------------------------------------------------------
@@ -1667,23 +1677,32 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
         });
 
     bus.registerCommand(
-        {"physics.configure", "Configure SplinePhysicsTag stretch/bend/follow/damping/gravity/ground/iterations",
-         {{"entity", ArgType::EntityId, false}, {"stiffness", ArgType::Double, false}, {"bend", ArgType::Double, false},
-          {"follow", ArgType::Double, false}, {"damping", ArgType::Double, false}, {"gravityY", ArgType::Double, false},
-          {"groundY", ArgType::Double, false}, {"hasGround", ArgType::Bool, false}, {"iterations", ArgType::UInt32, false}}},
+        {"physics.configure", "Configure SplinePhysicsTag enabled/stretch/bend/follow/damping/gravity/mass/ground/iterations",
+         {{"entity", ArgType::EntityId, false}, {"enabled", ArgType::Bool, false}, {"stiffness", ArgType::Double, false},
+          {"bend", ArgType::Double, false}, {"follow", ArgType::Double, false}, {"damping", ArgType::Double, false},
+          {"gravityX", ArgType::Double, false}, {"gravityY", ArgType::Double, false}, {"gravityZ", ArgType::Double, false},
+          {"vertexMass", ArgType::Double, false}, {"groundY", ArgType::Double, false}, {"hasGround", ArgType::Bool, false},
+          {"iterations", ArgType::UInt32, false}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             EntityId target = scene.selectedEntity();
             if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
             auto& pt = scene.ensurePhysicsTag(target);
-            if (args.contains("stiffness")) pt.stretchStiff = std::clamp(readDouble(args, "stiffness", pt.stretchStiff), 0.0, 1.0);
-            if (args.contains("bend"))      pt.bendStiff    = std::clamp(readDouble(args, "bend", pt.bendStiff), 0.0, 1.0);
-            if (args.contains("follow"))    pt.followStiff  = std::clamp(readDouble(args, "follow", pt.followStiff), 0.0, 1.0);
-            if (args.contains("damping"))   pt.damping      = std::clamp(readDouble(args, "damping", pt.damping), 0.0, 1.0);
-            if (args.contains("gravityY"))  pt.gravity.y    = std::clamp(readDouble(args, "gravityY", pt.gravity.y), -100.0, 100.0);
-            if (args.contains("groundY"))   pt.groundY      = readDouble(args, "groundY", pt.groundY);
+            if (const auto* en = CommandBus::getArg<bool>(args, "enabled")) pt.enabled = *en;
+            if (args.contains("stiffness"))  pt.stretchStiff = std::clamp(readDouble(args, "stiffness", pt.stretchStiff), 0.0, 1.0);
+            if (args.contains("bend"))       pt.bendStiff    = std::clamp(readDouble(args, "bend", pt.bendStiff), 0.0, 1.0);
+            if (args.contains("follow"))     pt.followStiff  = std::clamp(readDouble(args, "follow", pt.followStiff), 0.0, 1.0);
+            if (args.contains("damping"))    pt.damping      = std::clamp(readDouble(args, "damping", pt.damping), 0.0, 1.0);
+            if (args.contains("gravityX"))   pt.gravity.x    = std::clamp(readDouble(args, "gravityX", pt.gravity.x), -100.0, 100.0);
+            if (args.contains("gravityY"))   pt.gravity.y    = std::clamp(readDouble(args, "gravityY", pt.gravity.y), -100.0, 100.0);
+            if (args.contains("gravityZ"))   pt.gravity.z    = std::clamp(readDouble(args, "gravityZ", pt.gravity.z), -100.0, 100.0);
+            if (args.contains("vertexMass")) pt.vertexMass   = std::clamp(readDouble(args, "vertexMass", pt.vertexMass), 0.001, 1000.0);
+            if (args.contains("groundY"))    pt.groundY      = readDouble(args, "groundY", pt.groundY);
             if (const auto* hg = CommandBus::getArg<bool>(args, "hasGround")) pt.hasGroundY = *hg;
             if (const auto* it = CommandBus::getArg<u32>(args, "iterations")) pt.iterations = std::clamp(*it, 1u, 32u);
+            if (pt.enabled && !pt.initialized) {
+                if (const auto* sd = scene.splineData(target)) pt.resetFromCage(sd->cage);
+            }
             return {true, "Updated SplinePhysicsTag", target};
         });
 
@@ -1772,6 +1791,8 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
             oss << "]";
             return {true, oss.str()};
         });
+
+    registerCanonicalFrameAiCommands(bus, scene, meshes, clipboard, plugins);
 }
 
 } // namespace frame::editor

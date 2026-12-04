@@ -37,6 +37,12 @@ struct WindowInputState {
     f32  pressStartX        = 0.0f;
     f32  pressStartY        = 0.0f;
     bool dragged            = false;
+    bool focusLost          = false; // True on WM_KILLFOCUS / unexpected WM_CAPTURECHANGED -> cancels active gestures
+    bool focusGained        = false; // True on WM_SETFOCUS -> triggers immediate FileInstance / project reload check!
+    bool touchActive        = false; // True when current left press/drag originates from direct touch (bypasses nav on gizmo)
+    bool touchPanning       = false; // True during 2-finger pinch/pan gesture
+    f32  touchPanDeltaX     = 0.0f;
+    f32  touchPanDeltaY     = 0.0f;
     u32  keyPressed         = 0;     // Virtual key pressed this frame (0 if none)
     u32  keyReleased        = 0;     // Virtual key released this frame (0 if none)
     std::string textInput;           // UTF-8 characters received via WM_CHAR this frame
@@ -56,6 +62,10 @@ struct WindowInputState {
         middleJustPressed  = false;
         middleJustReleased = false;
         middleClicked      = false;
+        focusLost          = false;
+        focusGained        = false;
+        touchPanDeltaX     = 0.0f;
+        touchPanDeltaY     = 0.0f;
         keyPressed         = 0;
         keyReleased        = 0;
         textInput.clear();
@@ -135,9 +145,23 @@ private:
     bool pendingResize_    = false;
     bool resizedThisFrame_ = false;
     bool closed_           = false;
-    bool pointerLocked_    = false;
-    bool rawMouseReg_      = false;
-    wchar_t highSurrogate_ = 0;
+    bool pointerLocked_       = false;
+    bool rawMouseReg_         = false;
+    bool skipFirstRawWarp_    = false;
+    f32  platformMouseGain_   = 1.0f;
+    bool releasingCapture_    = false;
+    wchar_t highSurrogate_    = 0;
+
+    struct TouchContact {
+        UINT32 id     = 0;
+        f32    x      = 0.0f;
+        f32    y      = 0.0f;
+        bool   active = false;
+    };
+    std::array<TouchContact, 2> touchContacts_{};
+    f32  prevPinchDist_       = 0.0f;
+    f32  prevPinchMidX_       = 0.0f;
+    f32  prevPinchMidY_       = 0.0f;
 
     WindowInputState input_{};
 };

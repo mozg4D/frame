@@ -173,7 +173,8 @@ public:
                     f32 mouseX,
                     f32 mouseY,
                     bool tempQuantize = false,
-                    std::span<const CanonicalMesh> meshes = {});
+                    std::span<const CanonicalMesh> meshes = {},
+                    f32 visibleSurfaceDepth = -1.0f);
 
     void endDrag(SceneStore& scene, CommandBus& bus);
     void cancelDrag(SceneStore& scene);
@@ -240,7 +241,8 @@ public:
                              f32 mouseX,
                              f32 mouseY,
                              bool tempQuantize = false,
-                             std::span<const CanonicalMesh> allMeshes = {});
+                             std::span<const CanonicalMesh> allMeshes = {},
+                             f32 visibleSurfaceDepth = -1.0f);
 
     // Returns true if geometry changed; fills `outBeforeMesh` & `outAutoWeldedVert` for Undo commit & GPU re-upload!
     bool endComponentDrag(CanonicalMesh& mesh,
@@ -284,7 +286,8 @@ public:
                           f32 mouseY,
                           bool tempQuantize = false,
                           std::span<const CanonicalMesh> allMeshes = {},
-                          bool breakHandle = false);
+                          bool breakHandle = false,
+                          f32 visibleSurfaceDepth = -1.0f);
 
     // Commits Undo entry directly into SceneStore (auto-welds lone moved vertex when close to neighbor)
     bool endSplineDrag(SceneStore& scene,
@@ -316,7 +319,8 @@ private:
                                          bool useSnap,
                                          const SceneStore* sceneForSnap,
                                          std::span<const CanonicalMesh> meshesForSnap,
-                                         Mat4d& outWorldDelta);
+                                         Mat4d& outWorldDelta,
+                                         f32 visibleSurfaceDepth = -1.0f);
     bool               findSnapVertexWorld(const SceneStore& scene,
                                            std::span<const CanonicalMesh> meshes,
                                            const ViewportCamera& cam,
@@ -324,7 +328,8 @@ private:
                                            u32 viewH,
                                            f32 mouseX,
                                            f32 mouseY,
-                                           Vec3d& outWorldPos) const;
+                                           Vec3d& outWorldPos,
+                                           f32 visibleSurfaceDepth = -1.0f) const;
     static bool intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit);
     static f64  closestParamOnAxis(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir);
 

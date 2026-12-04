@@ -30,10 +30,22 @@ public:
     // Standalone WIC image decoder (PNG/JPEG/BMP/WebP/TIFF/GIF from memory bytes -> RGBA8)
     static bool decodeImageBytes(std::span<const u8> encodedBytes, DecodedImageRgba8& outImage);
 
-    // Generates tangent-space Sobel normal map from base color luminance (matches FrameNormalMaps!)
+    // Exact FrameNormalMaps 32-preset multi-band derived normal map generator (synchronized with index.html!)
+    struct NormalMapPreset {
+        f32  strength   = 3.0f;
+        f32  bands[3]   = {1.0f, 1.0f, 0.35f};
+        u32  mode       = 0u; // 0=Luma, 1=ChromaSat, 2=MorphBevel, 3=FeatureRelief
+        f32  gamma      = 1.0f;
+        bool hasRange   = false;
+        f32  rangeMin   = 0.0f;
+        f32  rangeMax   = 1.0f;
+        f32  feature[4] = {0.2f, 0.6f, 8.0f, 0.03f};
+    };
+    static NormalMapPreset lookupNormalMapPreset(std::string_view pathHint);
     static bool generateDerivedNormalMapRgba8(const DecodedImageRgba8& colorImg,
                                               DecodedImageRgba8& outNormal,
-                                              f32 strength = 2.0f);
+                                              f32 strength = 2.0f,
+                                              std::string_view pathHint = {});
 
     // Standalone Radiance .hdr (RGBE + RLE) decoder -> linear RGBA32F equirectangular environment
     static bool decodeRadianceHdrBytes(std::span<const u8> bytes,
@@ -45,7 +57,8 @@ public:
     bool loadEnvironmentImage(const std::filesystem::path& path);
     void setEnvironmentMode(u32 mode);
     u32  environmentMode() const { return envMode_; }
-    u32  envBindingWord() const; // 0xFFFFFFFF = Default, 0xFFFFFFFE = Off, else bindless Texture2D SRV
+    u32  envBindingWord() const;       // 0xFFFFFFFF = Default (DXR analytic dome), 0xFFFFFFFE = Off, else HDRI SRV
+    u32  envVisBufBindingWord() const; // Uses GGX-prefiltered Studio HDRI in Default mode, 0xFFFFFFFE = Off, else HDRI SRV
     u64  envRevision() const { return envRevision_; }
     const std::filesystem::path& envImagePath() const { return envImagePath_; }
 
@@ -55,11 +68,14 @@ public:
     // Releases cached textures (e.g. when opening a completely new scene).
     void clearTextures();
 
-    u32 materialsSrv() const { return materialsBuf_.srvIndex; }
-    u32 materialCount() const { return materialCount_; }
-    u32 decodedTextureCount() const { return static_cast<u32>(texturesByGuid_.size()); }
+    u32  materialsSrv() const { return materialsBuf_.srvIndex; }
+    u32  materialCount() const { return materialCount_; }
+    u64  syncedRevision() const { return syncedRevision_; }
+    u32  decodedTextureCount() const { return static_cast<u32>(texturesByGuid_.size()); }
     bool hasTransparentMaterials() const { return hasTransparentMaterials_; }
     bool hasAlphaCutoutMaterials() const { return hasAlphaCutoutMaterials_; }
+    bool isMaterialTransparent(u32 matId) const { return matId < matKindFlags_.size() && (matKindFlags_[matId] & 1u) != 0u; }
+    bool isMaterialCutout(u32 matId) const { return matId < matKindFlags_.size() && (matKindFlags_[matId] & 2u) != 0u; }
 
     // Returns ResourceDescriptorHeap SRV index for a SceneStore texture asset index (or kInvalidU32 if unavailable)
     u32 textureSrvForAsset(const SceneStore& scene, u32 assetIdx) const;
@@ -79,6 +95,7 @@ private:
     u64               syncedRevision_   = 0;
     bool              hasTransparentMaterials_ = false;
     bool              hasAlphaCutoutMaterials_ = false;
+    std::vector<u8>   matKindFlags_; // bit 0 = transparent, bit 1 = cutout
 
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> texturesByGuid_;
     std::unordered_map<Guid128, u8, Guid128Hash>              textureAlphaKindByGuid_; // 0=Opaque, 1=BinaryCutout, 2=SoftBlend
@@ -89,6 +106,7 @@ private:
     u64                   envRevision_ = 1u;
     std::filesystem::path envImagePath_;
     gpu::GpuTexture       envTex_;
+    gpu::GpuTexture       studioEnvTex_; // Built-in GGX-prefiltered Studio HDRI IBL!
 };
 
 } // namespace frame::render

@@ -3,6 +3,7 @@
 #include "geometry/spline_edit.hpp"
 #include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
+#include "io/hash_codec.hpp"
 #include "io/step_io.hpp"
 
 #include <algorithm>
@@ -1729,6 +1730,147 @@ bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const Canonic
 bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                                   std::vector<u8>& outBytes, const std::string& title) {
     outBytes.clear();
+
+    // 1. Primary path: Authentic standalone Frame WebGPU HTML Player (exact index.html:16362-16374 contract!)
+    //    Embeds the actual index.html shell + chunked 192 KiB base64 binary HASH scene + referenced stock assets.
+    std::vector<u8> hashBytes;
+    if (hash::exportSceneToHash(scene, meshes, hashBytes, 1000.0, true, nullptr) && !hashBytes.empty()) {
+        const std::filesystem::path tplCandidates[] = {
+            std::filesystem::path("index.html"),
+            std::filesystem::path("..") / "index.html",
+            std::filesystem::path("..") / ".." / "index.html",
+            std::filesystem::path("c:/Framge_gimini/index.html")
+        };
+        std::filesystem::path foundTpl;
+        std::vector<u8> tplBytes;
+        for (const auto& cand : tplCandidates) {
+            if (std::filesystem::exists(cand) && readFileBytes(cand, tplBytes, nullptr) && tplBytes.size() > 65536) {
+                foundTpl = cand;
+                break;
+            }
+        }
+        if (!foundTpl.empty()) {
+            std::string source(reinterpret_cast<const char*>(tplBytes.data()), tplBytes.size());
+            const size_t headOpen = source.find("<head");
+            const size_t headGt   = (headOpen != std::string::npos) ? source.find('>', headOpen) : std::string::npos;
+            const size_t headEnd  = (headGt != std::string::npos) ? source.find("</head>", headGt + 1) : std::string::npos;
+            if (headGt != std::string::npos && headEnd != std::string::npos) {
+                const size_t startAt = headGt + 1;
+                const std::filesystem::path rootDir = foundTpl.parent_path();
+
+                struct EmbeddedBlob {
+                    std::string     path; // empty = null (primary HASH scene)
+                    std::string     mime;
+                    std::vector<u8> data;
+                };
+                std::vector<EmbeddedBlob> blobs;
+                blobs.push_back({"", "application/x-frame-hash", std::move(hashBytes)});
+
+                // Embed referenced stock assets (models/car.hash / models/human-*.hash) if used by scene
+                bool needCar = false, needHuman = false;
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    if (scene.kinds()[i] == EntityKind::StockAsset) {
+                        if (const auto* sap = scene.stockAssetParams(scene.entityIds()[i])) {
+                            if (sap->kind == "car") needCar = true;
+                            else if (sap->kind == "human") needHuman = true;
+                        }
+                    }
+                }
+                auto tryEmbedAsset = [&](const std::string& relPath, const char* mimeType) {
+                    std::vector<u8> ab;
+                    if (readFileBytes(rootDir / relPath, ab, nullptr) && !ab.empty()) {
+                        blobs.push_back({relPath, mimeType, std::move(ab)});
+                    }
+                };
+                if (needCar) tryEmbedAsset("models/car.hash", "application/x-frame-hash");
+                if (needHuman) {
+                    for (const char* sex : {"male", "female"}) {
+                        for (const char* pose : {"standing", "sitting", "walking"}) {
+                            tryEmbedAsset(std::string("models/human-") + sex + "-1-" + pose + ".hash", "application/x-frame-hash");
+                        }
+                    }
+                }
+
+                // Escape scene name for JSON metadata
+                auto escapeJsonStr = [](const std::string& s) {
+                    std::string o;
+                    o.reserve(s.size() + 8);
+                    for (char c : s) {
+                        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(c); }
+                        else if (c == '<') o += "\\u003c";
+                        else if (static_cast<u8>(c) >= 32u) o.push_back(c);
+                    }
+                    return o;
+                };
+                std::string sceneName = title.empty() ? "scene.hash" : (title + ".hash");
+                std::ostringstream meta;
+                meta << "{\"name\":\"" << escapeJsonStr(sceneName)
+                     << "\",\"sourceURL\":\"https://frame.local/index.html\",\"links\":null,\"files\":[";
+                for (size_t i = 0; i < blobs.size(); ++i) {
+                    if (i > 0) meta << ",";
+                    meta << "{\"path\":";
+                    if (blobs[i].path.empty()) meta << "null";
+                    else meta << "\"" << escapeJsonStr(blobs[i].path) << "\"";
+                    meta << ",\"type\":\"" << blobs[i].mime << "\",\"size\":" << blobs[i].data.size() << "}";
+                }
+                meta << "]}";
+
+                // Exact CSP + start() boot contract from index.html:16310-16374!
+                static constexpr const char* kPolicy =
+                    "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: data:; "
+                    "style-src 'unsafe-inline' blob: data:; img-src blob: data:; font-src blob: data:; "
+                    "media-src blob: data:; connect-src blob: data:; worker-src blob: data:; "
+                    "frame-src blob: data:; base-uri 'none'; object-src 'none'; form-action 'none'";
+                static constexpr const char* kBootJs =
+                    "(function(){"
+                    "const manifest=document.getElementById('frame-player-manifest'),info=JSON.parse(manifest.textContent),"
+                    "parts=info.files.map(()=>[]),urls=new Map(),files=new Map(),base=new URL('.',location.href),original=new URL('.',info.sourceURL);"
+                    "function key(value){const raw=String(value),url=new URL(raw,base);"
+                    "for(const root of [base,original])if(url.origin===root.origin&&url.pathname.startsWith(root.pathname))return url.pathname.slice(root.pathname.length)+url.search;"
+                    "throw Error('Resource is not embedded in this player: '+raw);}"
+                    "for(const block of document.querySelectorAll('script[data-frame-player-bytes]')){"
+                    "const index=Number(block.dataset.framePlayerBytes);"
+                    "if(!Number.isInteger(index)||!parts[index])throw Error('Invalid embedded player resource');"
+                    "const bytes=atob(block.textContent.trim()),part=new Uint8Array(bytes.length);"
+                    "for(let i=0;i<bytes.length;i++)part[i]=bytes.charCodeAt(i);parts[index].push(part);block.remove();}"
+                    "const blobs=info.files.map((row,i)=>{const blob=new Blob(parts[i],{type:row.type});parts[i]=null;"
+                    "if(blob.size!==row.size)throw Error('Incomplete embedded player resource: '+(row.path||info.name));"
+                    "if(row.path!==null)files.set(row.path,blob);return blob;});"
+                    "const blob=value=>{const path=key(value),file=files.get(path);if(!file)throw Error('Resource is not embedded in this player: '+String(value));return file;};"
+                    "const resource=value=>{const raw=String(value);if(/^(data:|blob:)/i.test(raw))return raw;"
+                    "const path=key(raw);if(!urls.has(path))urls.set(path,URL.createObjectURL(blob(raw)));return urls.get(path);};"
+                    "document.documentElement.setAttribute('data-frame-player','');"
+                    "window.frameHTMLPlayer={scene:blobs[0],name:info.name,links:info.links,blob,resource};"
+                    "manifest.remove();})();";
+
+                std::ostringstream out;
+                out << source.substr(0, startAt)
+                    << "\n<meta charset=\"utf-8\">\n"
+                    << "<meta name=\"frame-player\" content=\"1\">\n"
+                    << "<meta http-equiv=\"Content-Security-Policy\" content=\"" << kPolicy << "\">\n"
+                    << "<link rel=\"icon\" href=\"data:,\">\n"
+                    << "\n<script id=\"frame-player-manifest\" type=\"application/json\">"
+                    << meta.str() << "</script>\n";
+                constexpr size_t kBlockBytes = 192u * 1024u;
+                for (size_t bi = 0; bi < blobs.size(); ++bi) {
+                    const auto& d = blobs[bi].data;
+                    for (size_t off = 0; off < d.size(); off += kBlockBytes) {
+                        const size_t len = std::min(kBlockBytes, d.size() - off);
+                        out << "<script type=\"application/octet-stream\" data-frame-player-bytes=\"" << bi << "\">"
+                            << encodeBase64(std::span<const u8>(d.data() + off, len))
+                            << "</script>\n";
+                    }
+                }
+                out << "<script>" << kBootJs << "</script>\n"
+                    << source.substr(startAt);
+                const std::string s = out.str();
+                outBytes.assign(s.begin(), s.end());
+                return !outBytes.empty();
+            }
+        }
+    }
+
+    // 2. Lightweight fallback (only if index.html template is unavailable)
     std::vector<EvaluatedOccurrence> occs;
     scene.collectEvaluatedOccurrences(occs, false);
     std::vector<Vec3f> allV;

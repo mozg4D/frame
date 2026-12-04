@@ -30,6 +30,26 @@ Mat4d makeMirrorMatrix(u8 axis, f64 offset) {
 } // namespace
 
 u64 HistoryEntry::approxBytes() const {
+    auto splineCageBytes = [](const SplineCageData& c) -> u64 {
+        u64 b = c.vertices.size() * (sizeof(SplineVertex) + 16u) +
+                c.segments.size() * (sizeof(SplineSegment) + 16u) +
+                c.sourceCells.size() * 64u;
+        for (const auto& cell : c.sourceCells) {
+            for (const auto& lp : cell.loops) b += lp.size() * sizeof(SplineCellEdgeRef) + 24u;
+        }
+        return b;
+    };
+    auto snapHeapBytes = [&](const EntitySnapshot& s) -> u64 {
+        u64 b = s.name.size();
+        if (s.hasSpline) b += splineCageBytes(s.splineData.cage);
+        if (s.hasSplinePatch && s.splinePatchParams.hasPatchUV) {
+            for (const auto& lp : s.splinePatchParams.patchUV.byIndex) b += lp.size() * sizeof(Vec2f);
+            for (const auto& [k, lp] : s.splinePatchParams.patchUV.byKey) b += k.size() + lp.size() * sizeof(Vec2f);
+        }
+        if (s.hasInstance) b += s.instanceParams.externalFile.size();
+        if (s.hasCamera) b += s.cameraParams.environment.size() + s.cameraParams.envImagePath.size();
+        return b;
+    };
     u64 total = sizeof(HistoryEntry) + label.size();
     for (const auto& op : ops) {
         std::visit([&](const auto& item) {
@@ -37,11 +57,15 @@ u64 HistoryEntry::approxBytes() const {
             if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
                 total += item.approxBytes();
             } else if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
-                total += sizeof(HistoryEntityCreateOp) + item.snap.name.size();
+                total += sizeof(HistoryEntityCreateOp) + snapHeapBytes(item.snap);
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
-                total += sizeof(HistoryEntityDeleteOp) + item.snap.name.size() + item.detachedChildren.size() * sizeof(Guid128);
+                total += sizeof(HistoryEntityDeleteOp) + snapHeapBytes(item.snap) +
+                         item.detachedChildren.size() * sizeof(Guid128);
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
                 total += sizeof(HistoryEntityMetaOp) + item.beforeStr.size() + item.afterStr.size();
+                if (item.field == EntityMetaField::SplineData) {
+                    total += splineCageBytes(item.beforeSpline.cage) + splineCageBytes(item.afterSpline.cage);
+                }
             } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
                 total += sizeof(HistoryCustomOp) + item.approxBytes;
             } else {
@@ -114,6 +138,11 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             if (auto it = guidRemap.find(copy.instanceParams.sourceGuid); it != guidRemap.end()) {
                 copy.instanceParams.sourceGuid = it->second;
             }
+        }
+        // Clone canonical mesh geometry on Paste so pasted meshes are independent from source!
+        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32) {
+            const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
+            if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
         }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
         const EntityId nid = scene.restoreEntitySnapshot(copy);
@@ -210,6 +239,7 @@ void SceneStore::clear() {
     physicsTags_.clear();
     curvatureTags_.clear();
     materialTags_.clear();
+    entityErrors_.clear();
     doc_.reset();
     authorData_.clear();
     fields_.clear();
@@ -301,6 +331,7 @@ u32 SceneStore::addMaterialWithUndo(MaterialRecord mat) {
 
 void SceneStore::updateMaterial(u32 materialId, const MaterialRecord& mat) {
     if (materialId >= materials_.size()) return;
+    if (isDefaultMaterial(materialId)) return; // Frame contract: Default material is strictly immutable!
     const Guid128 oldUid = materials_[materialId].uid;
     materials_[materialId] = mat;
     if (!materials_[materialId].uid.isValid()) materials_[materialId].uid = oldUid;
@@ -308,7 +339,7 @@ void SceneStore::updateMaterial(u32 materialId, const MaterialRecord& mat) {
 }
 
 void SceneStore::updateMaterialWithUndo(u32 materialId, const MaterialRecord& beforeMat, const MaterialRecord& afterMat) {
-    if (materialId >= materials_.size()) return;
+    if (materialId >= materials_.size() || isDefaultMaterial(materialId)) return;
     updateMaterial(materialId, afterMat);
     HistoryEntry h{};
     h.label = "Edit Material";
@@ -326,7 +357,7 @@ u32 SceneStore::duplicateMaterialWithUndo(u32 materialId) {
 
 bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
     if (materialId >= materials_.size() || newName.empty()) return false;
-    if (materialId == 0 && materials_[0].name == "Default") return false;
+    if (isDefaultMaterial(materialId)) return false;
     if (materials_[materialId].name == newName) return false;
     const MaterialRecord before = materials_[materialId];
     MaterialRecord after = before;
@@ -336,7 +367,7 @@ bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
 }
 
 bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx) {
-    if (materialId >= materials_.size() || mapSlot >= kMapSlotCount || assetIdx >= textureAssets_.size()) return false;
+    if (materialId >= materials_.size() || isDefaultMaterial(materialId) || mapSlot >= kMapSlotCount || assetIdx >= textureAssets_.size()) return false;
     const MaterialRecord before = materials_[materialId];
     MaterialRecord after = before;
     after.mapAssets[mapSlot] = assetIdx;
@@ -346,7 +377,7 @@ bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 as
 }
 
 bool SceneStore::clearMaterialMapWithUndo(u32 materialId, u32 mapSlot) {
-    if (materialId >= materials_.size() || mapSlot >= kMapSlotCount) return false;
+    if (materialId >= materials_.size() || isDefaultMaterial(materialId) || mapSlot >= kMapSlotCount) return false;
     if (materials_[materialId].mapAssets[mapSlot] == kInvalidU32) return false;
     const MaterialRecord before = materials_[materialId];
     MaterialRecord after = before;
@@ -354,6 +385,184 @@ bool SceneStore::clearMaterialMapWithUndo(u32 materialId, u32 mapSlot) {
     after.mapGuids[mapSlot]  = Guid128{};
     updateMaterialWithUndo(materialId, before, after);
     return true;
+}
+
+namespace {
+bool materialRecordsEquivalent(const MaterialRecord& a, const MaterialRecord& b) {
+    const auto pa = a.toParamsArray();
+    const auto pb = b.toParamsArray();
+    for (size_t i = 0; i < pa.size(); ++i) {
+        if (std::abs(pa[i] - pb[i]) > 1e-4) return false;
+    }
+    return a.mapAssets == b.mapAssets;
+}
+} // namespace
+
+u32 SceneStore::findIdenticalMaterial(u32 matId, bool includeDefault) const {
+    if (matId >= materials_.size()) return kInvalidU32;
+    const u32 start = includeDefault ? 0u : 1u;
+    for (u32 i = start; i < materials_.size(); ++i) {
+        if (i == matId) continue;
+        if (materialRecordsEquivalent(materials_[i], materials_[matId])) return i;
+    }
+    return kInvalidU32;
+}
+
+u32 SceneStore::countMaterialUsers(u32 matId) const {
+    if (matId >= materials_.size()) return 0u;
+    u32 users = 0u;
+    for (u32 i = 0; i < count(); ++i) {
+        if (materialIds_[i] == matId) ++users;
+    }
+    for (const auto& [rawId, tags] : materialTags_) {
+        for (const auto& tg : tags) {
+            if (tg.materialId == matId) ++users;
+        }
+    }
+    return users;
+}
+
+u32 SceneStore::beginAutoSplitMaterialEdit(u32 matId,
+                                           std::span<const EntityId> targetEntities,
+                                           std::vector<std::pair<EntityId, u32>>& outBeforeAssigns) {
+    outBeforeAssigns.clear();
+    if (matId >= materials_.size()) return kInvalidU32;
+
+    std::vector<EntityId> validTargets;
+    validTargets.reserve(targetEntities.size());
+    for (EntityId eid : targetEntities) {
+        if (!isAlive(eid)) continue;
+        const u32 sl = handles_.toDense(eid);
+        const u32 curM = materialIds_[sl];
+        if (curM == matId || (isDefaultMaterial(matId) && curM == kInvalidU32)) {
+            validTargets.push_back(eid);
+        }
+    }
+
+    const bool mustSplitDefault = isDefaultMaterial(matId);
+    const u32  totalUsers       = countMaterialUsers(matId);
+    const bool sharedWithOthers = !validTargets.empty() && (totalUsers > static_cast<u32>(validTargets.size()));
+    if (!mustSplitDefault && !sharedWithOthers) return kInvalidU32;
+
+    MaterialRecord cloned = materials_[matId];
+    cloned.uid  = Guid128{};
+    cloned.name = "mat" + std::to_string(materials_.size());
+    const u32 tempId = addMaterial(std::move(cloned));
+
+    for (EntityId eid : validTargets) {
+        const u32 sl = handles_.toDense(eid);
+        outBeforeAssigns.emplace_back(eid, materialIds_[sl]);
+        materialIds_[sl] = tempId;
+        markDirtySlot(sl);
+    }
+    if (!outBeforeAssigns.empty()) fullGpuUploadPending_ = true;
+    ++materialRevision_;
+    return tempId;
+}
+
+void SceneStore::rollbackAutoSplitMaterialEdit(u32 tempMatId,
+                                               std::span<const std::pair<EntityId, u32>> beforeAssigns) {
+    for (const auto& [eid, prevMat] : beforeAssigns) {
+        if (!isAlive(eid)) continue;
+        const u32 sl = handles_.toDense(eid);
+        materialIds_[sl] = prevMat;
+        markDirtySlot(sl);
+    }
+    if (tempMatId < materials_.size() && !isDefaultMaterial(tempMatId)) {
+        materials_.erase(materials_.begin() + tempMatId);
+        materialGuidMap_.clear();
+        for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+        for (u32 i = 0; i < count(); ++i) {
+            if (materialIds_[i] == tempMatId) {
+                materialIds_[i] = kInvalidU32;
+                markDirtySlot(i);
+            } else if (materialIds_[i] != kInvalidU32 && materialIds_[i] > tempMatId) {
+                --materialIds_[i];
+                markDirtySlot(i);
+            }
+        }
+    }
+    fullGpuUploadPending_ = true;
+    ++materialRevision_;
+}
+
+u32 SceneStore::commitAutoSplitMaterialEdit(u32 tempMatId,
+                                            u32 origMatId,
+                                            std::span<const std::pair<EntityId, u32>> beforeAssigns) {
+    if (tempMatId >= materials_.size()) return origMatId;
+
+    // Auto-rejoin if edited material matches an existing material (including Default or origMatId!)
+    const u32 matchId = findIdenticalMaterial(tempMatId, true);
+    if (matchId != kInvalidU32) {
+        const u32 finalId = (matchId > tempMatId) ? (matchId - 1u) : matchId;
+        rollbackAutoSplitMaterialEdit(tempMatId, beforeAssigns);
+        if (finalId != origMatId && !beforeAssigns.empty()) {
+            std::vector<EntityId> targets;
+            targets.reserve(beforeAssigns.size());
+            for (const auto& [eid, pm] : beforeAssigns) targets.push_back(eid);
+            setEntityMaterialWithUndo(targets, finalId);
+        }
+        return finalId;
+    }
+
+    // Material genuinely diverged -> commit ONE unified Undo entry covering split creation + assignment!
+    const MaterialRecord finalMat = materials_[tempMatId];
+    std::vector<std::pair<Guid128, u32>> beforeGuidAssigns;
+    beforeGuidAssigns.reserve(beforeAssigns.size());
+    for (const auto& [eid, prevMat] : beforeAssigns) {
+        if (isAlive(eid)) beforeGuidAssigns.emplace_back(guids_[handles_.toDense(eid)], prevMat);
+    }
+
+    HistoryCustomOp cop{};
+    cop.approxBytes = sizeof(MaterialRecord) * 2u + beforeGuidAssigns.size() * 24u;
+    cop.undoFn = [this, tempMatId, beforeGuidAssigns]() {
+        std::vector<std::pair<EntityId, u32>> live;
+        live.reserve(beforeGuidAssigns.size());
+        for (const auto& [g, pm] : beforeGuidAssigns) {
+            EntityId eid = findByGuid(g);
+            if (eid.isValid()) live.emplace_back(eid, pm);
+        }
+        rollbackAutoSplitMaterialEdit(tempMatId, live);
+    };
+    cop.redoFn = [this, tempMatId, finalMat, beforeGuidAssigns]() {
+        const u32 insertIdx = std::min<u32>(tempMatId, static_cast<u32>(materials_.size()));
+        materials_.insert(materials_.begin() + insertIdx, finalMat);
+        materialGuidMap_.clear();
+        for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+        for (u32 i = 0; i < count(); ++i) {
+            if (materialIds_[i] != kInvalidU32 && materialIds_[i] >= insertIdx) {
+                ++materialIds_[i];
+                markDirtySlot(i);
+            }
+        }
+        for (const auto& [g, pm] : beforeGuidAssigns) {
+            EntityId eid = findByGuid(g);
+            if (eid.isValid()) {
+                const u32 sl = handles_.toDense(eid);
+                materialIds_[sl] = insertIdx;
+                markDirtySlot(sl);
+            }
+        }
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    };
+    commitHistory(HistoryEntry{"Split & Edit Material", {std::move(cop)}});
+    return tempMatId;
+}
+
+u32 SceneStore::deduplicateMaterialIfIdenticalWithUndo(u32 matId) {
+    if (matId >= materials_.size() || isDefaultMaterial(matId)) return matId;
+    const u32 matchId = findIdenticalMaterial(matId, true);
+    if (matchId == kInvalidU32) return matId;
+
+    const u32 finalId = (matchId > matId) ? (matchId - 1u) : matchId;
+    std::vector<EntityId> users;
+    for (u32 i = 0; i < count(); ++i) {
+        if (materialIds_[i] == matId) users.push_back(entityIds_[i]);
+    }
+    if (!users.empty()) setEntityMaterialWithUndo(users, matchId);
+    deleteMaterialWithUndo(matId);
+    return finalId;
 }
 
 bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
@@ -758,6 +967,7 @@ void SceneStore::destroyEntity(EntityId id) {
     physicsTags_.erase(id.raw);
     curvatureTags_.erase(id.raw);
     materialTags_.erase(id.raw);
+    entityErrors_.erase(id.raw);
     if (lightParams_.erase(id.raw) > 0) ++lightRevision_;
     if (splineData_.erase(id.raw) > 0 || splinePatchParams_.erase(id.raw) > 0 ||
         extrudeParams_.erase(id.raw) > 0 || latheParams_.erase(id.raw) > 0 ||
@@ -1209,15 +1419,39 @@ void SceneStore::removePhysicsTag(EntityId id) {
 
 CurvatureTag* SceneStore::curvatureTag(EntityId id) {
     auto it = curvatureTags_.find(id.raw);
-    return it != curvatureTags_.end() ? &it->second : nullptr;
+    return (it != curvatureTags_.end() && !it->second.empty()) ? &it->second[0] : nullptr;
 }
 const CurvatureTag* SceneStore::curvatureTag(EntityId id) const {
+    auto it = curvatureTags_.find(id.raw);
+    return (it != curvatureTags_.end() && !it->second.empty()) ? &it->second[0] : nullptr;
+}
+std::vector<CurvatureTag>* SceneStore::curvatureTags(EntityId id) {
+    auto it = curvatureTags_.find(id.raw);
+    return it != curvatureTags_.end() ? &it->second : nullptr;
+}
+const std::vector<CurvatureTag>* SceneStore::curvatureTags(EntityId id) const {
     auto it = curvatureTags_.find(id.raw);
     return it != curvatureTags_.end() ? &it->second : nullptr;
 }
 CurvatureTag& SceneStore::ensureCurvatureTag(EntityId id) {
     ++cadGeneratorRevision_;
-    return curvatureTags_[id.raw];
+    auto& vec = curvatureTags_[id.raw];
+    if (vec.empty()) vec.emplace_back();
+    return vec[0];
+}
+CurvatureTag& SceneStore::addCurvatureTag(EntityId id, CurvatureTag tag) {
+    ++cadGeneratorRevision_;
+    auto& vec = curvatureTags_[id.raw];
+    vec.push_back(std::move(tag));
+    return vec.back();
+}
+bool SceneStore::removeCurvatureTagAt(EntityId id, u32 tagIdx) {
+    auto it = curvatureTags_.find(id.raw);
+    if (it == curvatureTags_.end() || tagIdx >= it->second.size()) return false;
+    it->second.erase(it->second.begin() + static_cast<ptrdiff_t>(tagIdx));
+    if (it->second.empty()) curvatureTags_.erase(it);
+    ++cadGeneratorRevision_;
+    return true;
 }
 void SceneStore::removeCurvatureTag(EntityId id) {
     if (curvatureTags_.erase(id.raw) > 0) ++cadGeneratorRevision_;
@@ -2145,6 +2379,11 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
                 copy.instanceParams.sourceGuid = it->second;
             }
         }
+        // Clone canonical mesh geometry on Duplicate (Ctrl+D / Ctrl+Drag / scene.duplicate) so copies are independent!
+        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32 && cloneMeshFn_) {
+            const u32 clonedIdx = cloneMeshFn_(copy.meshIndex);
+            if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
+        }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
         const EntityId nid = restoreEntitySnapshot(copy);
         if (nid.isValid()) {
@@ -2848,6 +3087,51 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
 // Procedural CAD Generator Evaluation (SplinePatch, Extrude, Lathe, Sweep, Boolean)
 // =============================================================================
 
+bool SceneStore::updateSplinePatchAutoLod(Vec3d cameraWorldPos,
+                                          f64 fovYRad,
+                                          f64 viewportHeightPx,
+                                          bool isOrtho,
+                                          f64 orthoHeight) {
+    if (splineData_.empty() && splinePatchParams_.empty()) return false;
+    bool changed = false;
+    const f64 projFactor = isOrtho
+                               ? (viewportHeightPx / std::max(orthoHeight, 1e-4))
+                               : (viewportHeightPx / std::max(2.0 * std::tan(std::max(fovYRad, 0.05) * 0.5), 1e-4));
+
+    auto computeScaleFor = [&](u32 slot, u32 fullSubdiv, f32& curScale) {
+        const BoundingSphere4f ls = localSpheres_[slot];
+        const Mat4d& w = worldTransforms_[slot];
+        const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
+        const f64 wr = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 0.01);
+        const f64 dist = isOrtho ? 1.0 : std::max(length(wc - cameraWorldPos), 0.05);
+        const f32 pxDiam = static_cast<f32>((2.0 * wr * projFactor) / dist);
+        const u32 fullN = std::clamp(fullSubdiv, 1u, kFastPatchMaxSubdiv);
+        const u32 lodN  = computeAutoLodSubdiv(fullN, pxDiam);
+        const f32 nextScale = std::clamp(static_cast<f32>(lodN) / static_cast<f32>(fullN), 0.125f, 1.0f);
+        if (std::abs(nextScale - curScale) > 0.05f) {
+            curScale = nextScale;
+            changed  = true;
+        }
+    };
+
+    for (auto& [raw, sd] : splineData_) {
+        if (!sd.isSurfacePatch || !sd.autoLod) continue;
+        const EntityId id{raw};
+        if (!isAlive(id)) continue;
+        const u32 slot = handles_.toDense(id);
+        if (slot < count()) computeScaleFor(slot, sd.subdiv, sd.runtimeLodScale);
+    }
+    for (auto& [raw, sp] : splinePatchParams_) {
+        if (!sp.autoLod) continue;
+        const EntityId id{raw};
+        if (!isAlive(id)) continue;
+        const u32 slot = handles_.toDense(id);
+        if (slot < count()) computeScaleFor(slot, sp.subdiv, sp.runtimeLodScale);
+    }
+    if (changed) ++cadGeneratorRevision_;
+    return changed;
+}
+
 bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                        std::vector<u32>& outRebuiltMeshIndices,
                                        const GpuSplinePatchFn& gpuPatchFn) {
@@ -2880,6 +3164,15 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         markDirtySlot(slot);
         fullGpuUploadPending_ = true;
         outRebuiltMeshIndices.push_back(mIdx);
+    };
+
+    auto clearGeneratedMesh = [&](EntityId id) {
+        const u32 slot = handles_.toDense(id);
+        if (slot == kInvalidU32 || meshIndices_[slot] == kInvalidU32) return;
+        meshIndices_[slot]  = kInvalidU32;
+        localSpheres_[slot] = {0.0f, 0.0f, 0.0f, 0.0f};
+        markDirtySlot(slot);
+        fullGpuUploadPending_ = true;
     };
 
     auto evalPatch = [&](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outCm) -> bool {
@@ -3064,22 +3357,28 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             if (sd && sd->isSurfacePatch && !sd->cage.vertices.empty()) {
                 CanonicalMesh cm{};
                 SplinePatchOptions opts{};
-                opts.mode    = sd->patchMode;
-                opts.subdiv  = std::clamp(sd->subdiv, 1u, kFastPatchMaxSubdiv);
-                opts.autoLod = sd->autoLod;
+                opts.mode     = sd->patchMode;
+                opts.subdiv   = std::clamp(sd->subdiv, 1u, kFastPatchMaxSubdiv);
+                opts.autoLod  = sd->autoLod;
+                opts.lodScale = sd->autoLod ? sd->runtimeLodScale : 1.0f;
                 if (evalPatch(sd->cage, opts, cm)) {
                     cm.name = names_[i];
                     cm.hasAuthoredUv = !cm.uvs.empty();
                     assignGeneratedMesh(id, std::move(cm));
+                } else {
+                    clearGeneratedMesh(id);
                 }
+            } else if (sd && sd->isSurfacePatch) {
+                clearGeneratedMesh(id);
             }
         } else if (k == EntityKind::SplinePatch) {
             const SplinePatchParams* sp = splinePatchParams(id);
             SplinePatchOptions opts{};
             if (sp) {
-                opts.mode    = sp->mode;
-                opts.subdiv  = std::clamp(sp->subdiv, 1u, kFastPatchMaxSubdiv);
-                opts.autoLod = sp->autoLod;
+                opts.mode     = sp->mode;
+                opts.subdiv   = std::clamp(sp->subdiv, 1u, kFastPatchMaxSubdiv);
+                opts.autoLod  = sp->autoLod;
+                opts.lodScale = sp->autoLod ? sp->runtimeLodScale : 1.0f;
                 if (sp->hasPatchUV) opts.patchUV = &sp->patchUV;
             }
             std::vector<SplineCageData> cages;
@@ -3106,7 +3405,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (mesh_edit::connectMeshes(srcs, merged)) {
                     merged.name = names_[i];
                     assignGeneratedMesh(id, std::move(merged));
+                } else {
+                    clearGeneratedMesh(id);
                 }
+            } else {
+                clearGeneratedMesh(id);
             }
         } else if (k == EntityKind::Extrude) {
             const cad::ExtrudeParams* ep = extrudeParams(id);
@@ -3141,7 +3444,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     merged.name = names_[i];
                     applyExtrudeDefaultPivot(merged);
                     assignGeneratedMesh(id, std::move(merged));
+                } else {
+                    clearGeneratedMesh(id);
                 }
+            } else {
+                clearGeneratedMesh(id);
             }
         } else if (k == EntityKind::Lathe) {
             const cad::LatheParams* lp = latheParams(id);
@@ -3164,7 +3471,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (mesh_edit::connectMeshes(srcs, merged)) {
                     merged.name = names_[i];
                     assignGeneratedMesh(id, std::move(merged));
+                } else {
+                    clearGeneratedMesh(id);
                 }
+            } else {
+                clearGeneratedMesh(id);
             }
         } else if (k == EntityKind::Sweep) {
             const cad::SweepParams* sp = sweepParams(id);
@@ -3179,7 +3490,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (cad::generateSweep(cages[0], cages[1], *sp, cm)) {
                     cm.name = names_[i];
                     assignGeneratedMesh(id, std::move(cm));
+                } else {
+                    clearGeneratedMesh(id);
                 }
+            } else {
+                clearGeneratedMesh(id);
             }
         }
     }
@@ -3245,7 +3560,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (ok && !acc.indices.empty()) {
                     acc.name = names_[i];
                     assignGeneratedMesh(id, std::move(acc));
+                } else {
+                    clearGeneratedMesh(id);
                 }
+            } else {
+                clearGeneratedMesh(id);
             }
         } else if (kinds_[i] == EntityKind::Unite) {
             const cad::UniteParams* up = uniteParams(id);
@@ -3267,31 +3586,44 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (cad::computeMeshUnite(uOps, *up, cm)) {
                     cm.name = names_[i];
                     assignGeneratedMesh(id, std::move(cm));
+                } else {
+                    clearGeneratedMesh(id);
                 }
+            } else {
+                clearGeneratedMesh(id);
             }
         }
     }
 
-    // Pass 3: Live non-destructive CurvatureTag Retopology + per-face CurvatureMask sync
+    // Pass 3: Live non-destructive CurvatureTag Retopology (supports MULTIPLE CurvatureTags per entity!) + per-face CurvatureMask sync
     if (!curvatureTags_.empty()) {
-        for (auto& [rawId, ct] : curvatureTags_) {
+        for (auto& [rawId, tagList] : curvatureTags_) {
+            if (tagList.empty()) continue;
             const EntityId id{rawId};
             if (!isAlive(id)) continue;
             const u32 slot = handles_.toDense(id);
             if (meshIndices_[slot] == kInvalidU32 || meshIndices_[slot] >= meshes.size()) continue;
             CanonicalMesh& m = meshes[meshIndices_[slot]];
             bool meshChanged = false;
-            if (ct.retopology || ct.hasSourceBackup) {
-                if (ct.applyLiveRetopology(m)) {
-                    localSpheres_[slot] = m.sphere;
-                    meshChanged = true;
+            bool anyMasked   = false;
+            bool anyUnmasked = false;
+            for (auto& ct : tagList) {
+                if (ct.retopology || ct.hasSourceBackup) {
+                    if (ct.applyLiveRetopology(m)) {
+                        localSpheres_[slot] = m.sphere;
+                        meshChanged = true;
+                    }
                 }
+                if (!ct.maskedFaces.empty()) anyMasked = true;
+                else anyUnmasked = true;
             }
             const size_t triCount = m.indices.size() / 3;
-            if (!ct.maskedFaces.empty()) {
+            if (anyMasked && !anyUnmasked) {
                 std::vector<u8> wantMask(triCount, 0u);
-                for (u32 fi : ct.maskedFaces) {
-                    if (fi < triCount) wantMask[fi] = 1u;
+                for (const auto& ct : tagList) {
+                    for (u32 fi : ct.maskedFaces) {
+                        if (fi < triCount) wantMask[fi] = 1u;
+                    }
                 }
                 if (m.triCurvatureMask != wantMask) {
                     m.triCurvatureMask = std::move(wantMask);
@@ -3324,14 +3656,43 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
         const EntityId id{rawId};
         if (!isAlive(id)) continue;
         if (auto* sd = splineDataMut(id)) {
-            // Project bound scene-object colliders into spline-local sphere colliders!
+            // Project bound scene-object colliders into spline-local exact Triangle-Mesh colliders (or Sphere fallback)!
             const u32 slot = handles_.toDense(id);
             const Mat4d invOwnerW = Mat4d::inverseAffine(worldTransforms_[slot]);
             const size_t staticCount = pt.colliders.size();
+            pt.meshColliders.clear();
             for (const Guid128& cg : pt.colliderEntityGuids) {
                 const EntityId cid = findByGuid(cg);
                 if (!cid.isValid() || !isAlive(cid) || cid == id) continue;
                 const u32 cSlot = handles_.toDense(cid);
+                const u32 cMeshIdx = meshIndices_[cSlot];
+                if (cMeshIdx < meshes.size() && meshes[cMeshIdx].indices.size() >= 3 && meshes[cMeshIdx].indices.size() <= 48000u) {
+                    const CanonicalMesh& cm = meshes[cMeshIdx];
+                    const Mat4d toLocal = Mat4d::mulAffine(invOwnerW, worldTransforms_[cSlot]);
+                    const bool flipW = (toLocal.determinant3x3() < 0.0);
+                    PhysicsMeshCollider mc{};
+                    const size_t tc = cm.indices.size() / 3;
+                    mc.tris.reserve(tc);
+                    for (size_t t = 0; t < tc; ++t) {
+                        const Vec3f& fa = cm.positions[cm.indices[t * 3 + 0]];
+                        const Vec3f& fb = cm.positions[cm.indices[t * 3 + (flipW ? 2 : 1)]];
+                        const Vec3f& fc = cm.positions[cm.indices[t * 3 + (flipW ? 1 : 2)]];
+                        const Vec3d a = toLocal.transformPoint({fa.x, fa.y, fa.z});
+                        const Vec3d b = toLocal.transformPoint({fb.x, fb.y, fb.z});
+                        const Vec3d c = toLocal.transformPoint({fc.x, fc.y, fc.z});
+                        const Vec3d cr = cross(b - a, c - a);
+                        const f64 l = length(cr);
+                        if (l < 1e-10) continue;
+                        mc.boxMin = {std::min({mc.boxMin.x, a.x, b.x, c.x}), std::min({mc.boxMin.y, a.y, b.y, c.y}), std::min({mc.boxMin.z, a.z, b.z, c.z})};
+                        mc.boxMax = {std::max({mc.boxMax.x, a.x, b.x, c.x}), std::max({mc.boxMax.y, a.y, b.y, c.y}), std::max({mc.boxMax.z, a.z, b.z, c.z})};
+                        mc.tris.push_back({a, b, c, cr * (1.0 / l)});
+                    }
+                    if (!mc.tris.empty()) {
+                        pt.meshColliders.push_back(std::move(mc));
+                        continue;
+                    }
+                }
+                // Fallback sphere collider for non-mesh or very dense colliders
                 const auto& ls = localSpheres_[cSlot];
                 const Vec3d cw = worldTransforms_[cSlot].transformPoint({ls.x, ls.y, ls.z});
                 const Vec3d scl = worldTransforms_[cSlot].columnLengths();
@@ -3346,6 +3707,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
             }
             if (pt.step(sd->cage, dtSec)) anyMoved = true;
             pt.colliders.resize(staticCount);
+            pt.meshColliders.clear();
         }
     }
     if (!anyMoved) return false;
@@ -3566,47 +3928,130 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                 cloneLocals.push_back(Mat4d::translation(cp->spacing * static_cast<f64>(i)));
             }
         } else if (cp->mode == ClonerMode::Surface && cp->targetGuid.isValid() && !surfaceClonerMeshes_.empty()) {
-            // Area-weighted surface triangle sampling with rigid outward-normal frame!
+            // Supports Mesh, Generator, AND Group targets with Surface / Vertex / Edge / Poisson blue-noise distribution!
             const EntityId targetId = findByGuid(cp->targetGuid);
-            if (targetId.isValid() && targetId != genId) {
+            if (targetId.isValid() && targetId != genId && !isAncestorOf(genId, targetId)) {
+                const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
+                struct TargetMeshRef { u32 meshIdx; Mat4d toGen; };
+                std::vector<TargetMeshRef> targetRefs;
                 const u32 tSlot = handles_.toDense(targetId);
-                const u32 tMeshIdx = meshIndices_[tSlot];
-                if (tMeshIdx < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[tMeshIdx].indices.size() >= 3) {
-                    const CanonicalMesh& tm = surfaceClonerMeshes_[tMeshIdx];
-                    const Mat4d targetToGen = Mat4d::mulAffine(Mat4d::inverseAffine(genWorld), worldTransforms_[tSlot]);
-                    const size_t tc = tm.indices.size() / 3;
-                    std::vector<f64> cdf(tc, 0.0);
-                    f64 totalArea = 0.0;
-                    for (size_t t = 0; t < tc; ++t) {
-                        const Vec3d a = targetToGen.transformPoint({tm.positions[tm.indices[t * 3 + 0]].x, tm.positions[tm.indices[t * 3 + 0]].y, tm.positions[tm.indices[t * 3 + 0]].z});
-                        const Vec3d b = targetToGen.transformPoint({tm.positions[tm.indices[t * 3 + 1]].x, tm.positions[tm.indices[t * 3 + 1]].y, tm.positions[tm.indices[t * 3 + 1]].z});
-                        const Vec3d c = targetToGen.transformPoint({tm.positions[tm.indices[t * 3 + 2]].x, tm.positions[tm.indices[t * 3 + 2]].y, tm.positions[tm.indices[t * 3 + 2]].z});
-                        totalArea += 0.5 * length(cross(b - a, c - a));
-                        cdf[t] = totalArea;
+                if (meshIndices_[tSlot] < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[meshIndices_[tSlot]].indices.size() >= 3) {
+                    targetRefs.push_back({meshIndices_[tSlot], Mat4d::mulAffine(invGenW, worldTransforms_[tSlot])});
+                } else {
+                    std::vector<EvaluatedOccurrence> tgtOccs;
+                    collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, depth + 1, false);
+                    for (const auto& o : tgtOccs) {
+                        if (o.meshIndex < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[o.meshIndex].indices.size() >= 3) {
+                            targetRefs.push_back({o.meshIndex, Mat4d::mulAffine(invGenW, o.world)});
+                        }
                     }
-                    if (totalArea > 1e-12) {
-                        const u32 n = std::clamp(cp->countX, 1u, 10000u);
-                        cloneLocals.reserve(n);
-                        for (u32 i = 0; i < n; ++i) {
-                            const f64 r0 = (hashRand(cp->seed, i, 10u) + 1.0) * 0.5 * totalArea;
-                            const size_t ti = std::min<size_t>(tc - 1, static_cast<size_t>(std::lower_bound(cdf.begin(), cdf.end(), r0) - cdf.begin()));
-                            const f64 u1 = std::sqrt(std::clamp((hashRand(cp->seed, i, 11u) + 1.0) * 0.5, 0.0, 1.0));
-                            const f64 u2 = std::clamp((hashRand(cp->seed, i, 12u) + 1.0) * 0.5, 0.0, 1.0);
-                            const f64 w0 = 1.0 - u1, w1 = u1 * (1.0 - u2), w2 = u1 * u2;
-                            const Vec3d a = targetToGen.transformPoint({tm.positions[tm.indices[ti * 3 + 0]].x, tm.positions[tm.indices[ti * 3 + 0]].y, tm.positions[tm.indices[ti * 3 + 0]].z});
-                            const Vec3d b = targetToGen.transformPoint({tm.positions[tm.indices[ti * 3 + 1]].x, tm.positions[tm.indices[ti * 3 + 1]].y, tm.positions[tm.indices[ti * 3 + 1]].z});
-                            const Vec3d c = targetToGen.transformPoint({tm.positions[tm.indices[ti * 3 + 2]].x, tm.positions[tm.indices[ti * 3 + 2]].y, tm.positions[tm.indices[ti * 3 + 2]].z});
-                            const Vec3d p = a * w0 + b * w1 + c * w2;
-                            Vec3d up = normalize(cross(b - a, c - a));
-                            if (length(up) < 1e-6) up = {0.0, 1.0, 0.0};
-                            Vec3d axX = normalize(std::abs(up.x) < 0.8 ? cross({1.0, 0.0, 0.0}, up) : cross({0.0, 0.0, 1.0}, up));
-                            Vec3d axZ = cross(axX, up);
-                            Mat4d m = Mat4d::identity();
-                            m.m[0] = axX.x; m.m[1] = axX.y; m.m[2]  = axX.z;
-                            m.m[4] = up.x;  m.m[5] = up.y;  m.m[6]  = up.z;
-                            m.m[8] = axZ.x; m.m[9] = axZ.y; m.m[10] = axZ.z;
-                            m.m[12] = p.x;  m.m[13] = p.y;  m.m[14] = p.z;
-                            cloneLocals.push_back(m);
+                }
+
+                auto frameFromPosNormal = [](Vec3d p, Vec3d up) -> Mat4d {
+                    if (length(up) < 1e-6) up = {0.0, 1.0, 0.0};
+                    else up = normalize(up);
+                    Vec3d axX = normalize(std::abs(up.x) < 0.8 ? cross({1.0, 0.0, 0.0}, up) : cross({0.0, 0.0, 1.0}, up));
+                    Vec3d axZ = cross(axX, up);
+                    Mat4d m = Mat4d::identity();
+                    m.m[0] = axX.x; m.m[1] = axX.y; m.m[2]  = axX.z;
+                    m.m[4] = up.x;  m.m[5] = up.y;  m.m[6]  = up.z;
+                    m.m[8] = axZ.x; m.m[9] = axZ.y; m.m[10] = axZ.z;
+                    m.m[12] = p.x;  m.m[13] = p.y;  m.m[14] = p.z;
+                    return m;
+                };
+
+                if (!targetRefs.empty()) {
+                    const u32 maxClones = std::clamp(cp->countX, 1u, 50000u);
+                    if (cp->surfaceDistribution == 1u) {
+                        // Vertex mode: unique vertices across target meshes
+                        std::unordered_set<u64> seenV;
+                        for (const auto& tr : targetRefs) {
+                            const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                            for (size_t vi = 0; vi < tm.positions.size() && cloneLocals.size() < maxClones; ++vi) {
+                                const Vec3d p = tr.toGen.transformPoint({tm.positions[vi].x, tm.positions[vi].y, tm.positions[vi].z});
+                                const u64 vk = (static_cast<u64>(static_cast<i64>(std::llround(p.x * 1e4)) & 0x1FFFFF) |
+                                               (static_cast<u64>(static_cast<i64>(std::llround(p.y * 1e4)) & 0x1FFFFF) << 21) |
+                                               (static_cast<u64>(static_cast<i64>(std::llround(p.z * 1e4)) & 0x1FFFFF) << 42));
+                                if (!seenV.insert(vk).second) continue;
+                                Vec3d n{0.0, 1.0, 0.0};
+                                if (vi < tm.normals.size()) n = tr.toGen.transformVector({tm.normals[vi].x, tm.normals[vi].y, tm.normals[vi].z});
+                                cloneLocals.push_back(frameFromPosNormal(p, n));
+                            }
+                        }
+                    } else if (cp->surfaceDistribution == 2u) {
+                        // Edge midpoint mode
+                        std::unordered_set<u64> seenE;
+                        for (const auto& tr : targetRefs) {
+                            const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                            const size_t tc = tm.indices.size() / 3;
+                            for (size_t t = 0; t < tc && cloneLocals.size() < maxClones; ++t) {
+                                const u32 idx[3] = {tm.indices[t * 3 + 0], tm.indices[t * 3 + 1], tm.indices[t * 3 + 2]};
+                                const Vec3d pts[3] = {
+                                    tr.toGen.transformPoint({tm.positions[idx[0]].x, tm.positions[idx[0]].y, tm.positions[idx[0]].z}),
+                                    tr.toGen.transformPoint({tm.positions[idx[1]].x, tm.positions[idx[1]].y, tm.positions[idx[1]].z}),
+                                    tr.toGen.transformPoint({tm.positions[idx[2]].x, tm.positions[idx[2]].y, tm.positions[idx[2]].z}),
+                                };
+                                const Vec3d fn = cross(pts[1] - pts[0], pts[2] - pts[0]);
+                                for (int e = 0; e < 3 && cloneLocals.size() < maxClones; ++e) {
+                                    const Vec3d mid = (pts[e] + pts[(e + 1) % 3]) * 0.5;
+                                    const u64 ek = (static_cast<u64>(static_cast<i64>(std::llround(mid.x * 1e4)) & 0x1FFFFF) |
+                                                   (static_cast<u64>(static_cast<i64>(std::llround(mid.y * 1e4)) & 0x1FFFFF) << 21) |
+                                                   (static_cast<u64>(static_cast<i64>(std::llround(mid.z * 1e4)) & 0x1FFFFF) << 42));
+                                    if (!seenE.insert(ek).second) continue;
+                                    cloneLocals.push_back(frameFromPosNormal(mid, fn));
+                                }
+                            }
+                        }
+                    } else {
+                        // Surface (Area-Weighted) or Poisson Blue-Noise Disk sampling across all target meshes!
+                        struct TriSampleRec { Vec3d a, b, c, up; f64 cdf; };
+                        std::vector<TriSampleRec> tris;
+                        f64 totalArea = 0.0;
+                        for (const auto& tr : targetRefs) {
+                            const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                            const size_t tc = tm.indices.size() / 3;
+                            tris.reserve(tris.size() + tc);
+                            for (size_t t = 0; t < tc; ++t) {
+                                const Vec3d a = tr.toGen.transformPoint({tm.positions[tm.indices[t * 3 + 0]].x, tm.positions[tm.indices[t * 3 + 0]].y, tm.positions[tm.indices[t * 3 + 0]].z});
+                                const Vec3d b = tr.toGen.transformPoint({tm.positions[tm.indices[t * 3 + 1]].x, tm.positions[tm.indices[t * 3 + 1]].y, tm.positions[tm.indices[t * 3 + 1]].z});
+                                const Vec3d c = tr.toGen.transformPoint({tm.positions[tm.indices[t * 3 + 2]].x, tm.positions[tm.indices[t * 3 + 2]].y, tm.positions[tm.indices[t * 3 + 2]].z});
+                                const Vec3d cr = cross(b - a, c - a);
+                                const f64 area = 0.5 * length(cr);
+                                if (area < 1e-12) continue;
+                                totalArea += area;
+                                tris.push_back({a, b, c, cr * (0.5 / area), totalArea});
+                            }
+                        }
+                        if (totalArea > 1e-12 && !tris.empty()) {
+                            const bool isPoisson = (cp->surfaceDistribution == 3u);
+                            const f64 minDist = isPoisson
+                                                    ? (cp->poissonRadius > 1e-5 ? cp->poissonRadius : std::sqrt(totalArea / std::max<f64>(2.0 * maxClones, 1.0)))
+                                                    : 0.0;
+                            const f64 minDistSq = minDist * minDist;
+                            const u32 maxTrials = isPoisson ? std::min<u32>(maxClones * 12u, 200000u) : maxClones;
+                            std::vector<Vec3d> acceptedPts;
+                            if (isPoisson) acceptedPts.reserve(maxClones);
+                            cloneLocals.reserve(maxClones);
+                            for (u32 trial = 0; trial < maxTrials && cloneLocals.size() < maxClones; ++trial) {
+                                const f64 r0 = (hashRand(cp->seed, trial, 10u) + 1.0) * 0.5 * totalArea;
+                                auto it = std::lower_bound(tris.begin(), tris.end(), r0,
+                                                           [](const TriSampleRec& rec, f64 v) { return rec.cdf < v; });
+                                const size_t ti = (it == tris.end()) ? (tris.size() - 1u) : static_cast<size_t>(it - tris.begin());
+                                const f64 u1 = std::sqrt(std::clamp((hashRand(cp->seed, trial, 11u) + 1.0) * 0.5, 0.0, 1.0));
+                                const f64 u2 = std::clamp((hashRand(cp->seed, trial, 12u) + 1.0) * 0.5, 0.0, 1.0);
+                                const f64 w0 = 1.0 - u1, w1 = u1 * (1.0 - u2), w2 = u1 * u2;
+                                const Vec3d p = tris[ti].a * w0 + tris[ti].b * w1 + tris[ti].c * w2;
+                                if (isPoisson) {
+                                    bool tooClose = false;
+                                    for (const Vec3d& ap : acceptedPts) {
+                                        const Vec3d dd = p - ap;
+                                        if (dot(dd, dd) < minDistSq) { tooClose = true; break; }
+                                    }
+                                    if (tooClose) continue;
+                                    acceptedPts.push_back(p);
+                                }
+                                cloneLocals.push_back(frameFromPosNormal(p, tris[ti].up));
+                            }
                         }
                     }
                 }
@@ -3914,25 +4359,204 @@ EntityId SceneStore::resolvePickedOccurrence(u32 instanceIdx,
     return fallbackEntity;
 }
 
-bool SceneStore::applySceneControlWidget(const SceneControlWidget& w) {
+namespace {
+
+struct FormulaParser {
+    std::string_view src;
+    size_t           pos = 0;
+    const std::unordered_map<std::string, f64>& vars;
+    bool             ok  = true;
+
+    void skipWs() {
+        while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
+    }
+    bool match(char c) {
+        skipWs();
+        if (pos < src.size() && src[pos] == c) { ++pos; return true; }
+        return false;
+    }
+    f64 parseExpr(int depth = 0) {
+        if (depth > 32) { ok = false; return 0.0; }
+        f64 v = parseTerm(depth + 1);
+        while (ok) {
+            if (match('+'))      v += parseTerm(depth + 1);
+            else if (match('-')) v -= parseTerm(depth + 1);
+            else break;
+        }
+        return v;
+    }
+    f64 parseTerm(int depth) {
+        f64 v = parsePow(depth + 1);
+        while (ok) {
+            if (match('*')) v *= parsePow(depth + 1);
+            else if (match('/')) {
+                const f64 d = parsePow(depth + 1);
+                if (std::abs(d) < 1e-15) { ok = false; return 0.0; }
+                v /= d;
+            } else break;
+        }
+        return v;
+    }
+    f64 parsePow(int depth) {
+        f64 v = parseUnary(depth + 1);
+        if (ok && match('^')) {
+            const f64 e = parsePow(depth + 1);
+            v = std::pow(v, e);
+        }
+        return v;
+    }
+    f64 parseUnary(int depth) {
+        if (match('+')) return parseUnary(depth + 1);
+        if (match('-')) return -parseUnary(depth + 1);
+        return parsePrimary(depth + 1);
+    }
+    f64 parsePrimary(int depth) {
+        skipWs();
+        if (pos >= src.size()) { ok = false; return 0.0; }
+        if (match('(')) {
+            const f64 v = parseExpr(depth + 1);
+            if (!match(')')) ok = false;
+            return v;
+        }
+        if (std::isdigit(static_cast<unsigned char>(src[pos])) || src[pos] == '.') {
+            const size_t st = pos;
+            while (pos < src.size() && (std::isdigit(static_cast<unsigned char>(src[pos])) || src[pos] == '.')) ++pos;
+            if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
+                ++pos;
+                if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) ++pos;
+                while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
+            }
+            const std::string tok(src.substr(st, pos - st));
+            char* ep = nullptr;
+            const f64 v = std::strtod(tok.c_str(), &ep);
+            if (!ep || ep == tok.c_str() || !std::isfinite(v)) { ok = false; return 0.0; }
+            return v;
+        }
+        if (std::isalpha(static_cast<unsigned char>(src[pos])) || src[pos] == '_') {
+            const size_t st = pos;
+            while (pos < src.size() && (std::isalnum(static_cast<unsigned char>(src[pos])) || src[pos] == '_' || src[pos] == '.')) ++pos;
+            const std::string ident(src.substr(st, pos - st));
+            if (match('(')) {
+                std::vector<f64> args;
+                if (!match(')')) {
+                    for (;;) {
+                        args.push_back(parseExpr(depth + 1));
+                        if (!ok) return 0.0;
+                        if (match(',')) continue;
+                        if (match(')')) break;
+                        ok = false;
+                        return 0.0;
+                    }
+                }
+                if (ident == "sin"   && args.size() == 1) return std::sin(args[0]);
+                if (ident == "cos"   && args.size() == 1) return std::cos(args[0]);
+                if (ident == "tan"   && args.size() == 1) return std::tan(args[0]);
+                if (ident == "abs"   && args.size() == 1) return std::abs(args[0]);
+                if (ident == "sqrt"  && args.size() == 1 && args[0] >= 0.0) return std::sqrt(args[0]);
+                if (ident == "floor" && args.size() == 1) return std::floor(args[0]);
+                if (ident == "ceil"  && args.size() == 1) return std::ceil(args[0]);
+                if (ident == "min"   && args.size() == 2) return std::min(args[0], args[1]);
+                if (ident == "max"   && args.size() == 2) return std::max(args[0], args[1]);
+                if (ident == "clamp" && args.size() == 3) return std::clamp(args[0], std::min(args[1], args[2]), std::max(args[1], args[2]));
+                if (ident == "lerp"  && args.size() == 3) return args[0] + (args[1] - args[0]) * args[2];
+                ok = false;
+                return 0.0;
+            }
+            if (auto it = vars.find(ident); it != vars.end()) return it->second;
+            ok = false;
+            return 0.0;
+        }
+        ok = false;
+        return 0.0;
+    }
+};
+
+bool evalSceneControlFormula(std::string_view expr, const std::unordered_map<std::string, f64>& vars, f64& outVal) {
+    FormulaParser p{expr, 0, vars, true};
+    const f64 v = p.parseExpr(0);
+    p.skipWs();
+    if (!p.ok || p.pos != expr.size() || !std::isfinite(v)) return false;
+    outVal = v;
+    return true;
+}
+
+} // namespace
+
+bool SceneStore::applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& p, f64 v, bool boolVal) {
+    if (!std::isfinite(v)) return false;
+
+    // FrameFields write: property "field.<name>" (target empty = root, or entity GUID/name)
+    if (p.starts_with("field.")) {
+        Guid128 owner{};
+        if (!targetNameOrGuid.empty()) {
+            EntityId te = EntityId::invalid();
+            if (auto g = Guid128::fromHex(targetNameOrGuid)) te = findByGuid(*g);
+            else {
+                for (u32 i = 0; i < count(); ++i) {
+                    if (names_[i] == targetNameOrGuid) { te = entityIds_[i]; break; }
+                }
+            }
+            if (te.isValid() && isAlive(te)) owner = guids_[toDense(te)];
+        }
+        FrameFieldEntry fe{};
+        fe.name   = p.substr(6);
+        fe.kind   = "number";
+        fe.numVal = v;
+        return fields_.write(owner, std::move(fe));
+    }
+
+    // Material write: target "material:<nameOrIdx>" or property "mat.<h|s|l|rough|metal|opac>"
+    if (targetNameOrGuid.starts_with("material:") || p.starts_with("mat.")) {
+        u32 matIdx = kInvalidU32;
+        std::string mKey = targetNameOrGuid.starts_with("material:") ? targetNameOrGuid.substr(9) : targetNameOrGuid;
+        if (!mKey.empty()) {
+            for (u32 i = 0; i < static_cast<u32>(materials_.size()); ++i) {
+                if (materials_[i].name == mKey) { matIdx = i; break; }
+            }
+            if (matIdx == kInvalidU32 && std::isdigit(static_cast<unsigned char>(mKey[0]))) {
+                const u32 idx = static_cast<u32>(std::strtoul(mKey.c_str(), nullptr, 10));
+                if (idx < materials_.size()) matIdx = idx;
+            }
+        }
+        if (matIdx == kInvalidU32 && selectedEntity().isValid() && isAlive(selectedEntity())) {
+            matIdx = materialIds_[toDense(selectedEntity())];
+        }
+        if (matIdx < materials_.size() && !isDefaultMaterial(matIdx)) {
+            MaterialRecord mr = materials_[matIdx];
+            const std::string sub = p.starts_with("mat.") ? p.substr(4) : p;
+            if (sub == "h")          mr.h     = std::fmod(std::fmod(v, 360.0) + 360.0, 360.0);
+            else if (sub == "s")     mr.s     = std::clamp(v, 0.0, 100.0);
+            else if (sub == "l")     mr.l     = std::clamp(v, 0.0, 100.0);
+            else if (sub == "rough") mr.rough = std::clamp(v, 0.0, 100.0);
+            else if (sub == "metal") mr.metal = std::clamp(v, 0.0, 100.0);
+            else if (sub == "opac")  mr.opac  = std::clamp(v, 0.0, 100.0);
+            else return false;
+            updateMaterial(matIdx, mr);
+            return true;
+        }
+        if (targetNameOrGuid.starts_with("material:")) return false;
+    }
+
     EntityId target = selectedEntity();
-    if (!w.targetEntity.empty()) {
-        if (auto g = Guid128::fromHex(w.targetEntity)) {
+    if (!targetNameOrGuid.empty()) {
+        if (auto g = Guid128::fromHex(targetNameOrGuid)) {
             target = findByGuid(*g);
         } else {
             for (u32 i = 0; i < count(); ++i) {
-                if (names_[i] == w.targetEntity) { target = entityIds_[i]; break; }
+                if (names_[i] == targetNameOrGuid) { target = entityIds_[i]; break; }
             }
         }
     }
     if (!target.isValid() || !isAlive(target)) return false;
 
-    const f64 v = (w.kind == "toggle") ? (w.boolVal ? 1.0 : 0.0) : w.value;
-    const std::string& p = w.propertyPath;
-    if (p == "visible") { setVisibleWithUndo(target, w.boolVal); return true; }
-    if (p == "enabled") { setEnabledWithUndo(target, w.boolVal); return true; }
+    if (p == "visible") { setVisibleWithUndo(target, boolVal); return true; }
+    if (p == "enabled") { setEnabledWithUndo(target, boolVal); return true; }
     if (p == "physics.enabled") {
-        if (auto* pt = physicsTag(target)) { pt->enabled = w.boolVal; return true; }
+        if (auto* pt = physicsTag(target)) { pt->enabled = boolVal; return true; }
+        return false;
+    }
+    if (p == "physics.gravityY") {
+        if (auto* pt = physicsTag(target)) { pt->gravity.y = std::clamp(v, -100.0, 100.0); return true; }
         return false;
     }
     if (p == "pos.x" || p == "pos.y" || p == "pos.z") {
@@ -3983,14 +4607,59 @@ bool SceneStore::applySceneControlWidget(const SceneControlWidget& w) {
         if (const auto* cp = cameraParams(target)) { CameraParams n = *cp; n.fovDeg = std::clamp(v, 10.0, 140.0); setCameraParams(target, n, false); return true; }
     } else if (p == "light.intensity") {
         if (const auto* lp = lightParams(target)) { LightParams n = *lp; n.intensity = static_cast<f32>(std::max(0.0, v)); setLightParams(target, n, false); return true; }
+    } else if (p == "light.radius") {
+        if (const auto* lp = lightParams(target)) { LightParams n = *lp; n.radius = static_cast<f32>(std::max(0.01, v)); setLightParams(target, n, false); return true; }
     } else if (p == "lathe.angle") {
         if (const auto* lp = latheParams(target)) { cad::LatheParams n = *lp; n.angleDeg = std::clamp(v, 1.0, 360.0); setLatheParams(target, n, false); return true; }
     } else if (p == "sweep.twist") {
         if (const auto* sp = sweepParams(target)) { cad::SweepParams n = *sp; n.twistDeg = v; setSweepParams(target, n, false); return true; }
-    } else if (p == "cloner.radius") {
-        if (const auto* cp = clonerParams(target)) { ClonerParams n = *cp; n.radius = std::max(0.0, v); setClonerParams(target, n, false); return true; }
+    } else if (p == "cloner.radius" || p == "cloner.countX" || p == "cloner.countZ") {
+        if (const auto* cp = clonerParams(target)) {
+            ClonerParams n = *cp;
+            if (p == "cloner.radius") n.radius = std::max(0.0, v);
+            else if (p == "cloner.countX") n.countX = static_cast<u32>(std::clamp(std::llround(v), 1ll, 64ll));
+            else n.countZ = static_cast<u32>(std::clamp(std::llround(v), 1ll, 64ll));
+            setClonerParams(target, n, false);
+            return true;
+        }
     }
     return false;
+}
+
+bool SceneStore::applySceneControlWidget(const SceneControlWidget& w) {
+    const f64 v = (w.kind == "toggle") ? (w.boolVal ? 1.0 : 0.0) : w.value;
+    return applySceneControlProperty(w.targetEntity, w.propertyPath, v, w.boolVal);
+}
+
+u32 SceneStore::evaluateSceneControlProgram(const SceneControlProgram& prog) {
+    if (!prog.enabled) return 0u;
+    std::unordered_map<std::string, f64> vars;
+    vars["pi"]    = kPiD;
+    vars["frame"] = animation_.timeline().currentFrame;
+    for (const auto& f : fields_.list(Guid128{})) {
+        if (f.kind == "number") vars[f.name] = f.numVal;
+        else if (f.kind == "bool") vars[f.name] = f.boolVal ? 1.0 : 0.0;
+    }
+    u32 applied = 0;
+    for (const auto& w : prog.widgets) {
+        const f64 wv = (w.kind == "toggle") ? (w.boolVal ? 1.0 : 0.0) : w.value;
+        if (!w.id.empty()) vars[w.id] = wv;
+        if (w.kind != "button" && !w.propertyPath.empty()) {
+            f64 evalV = wv;
+            if (!w.formula.empty()) {
+                f64 tmp = 0.0;
+                if (evalSceneControlFormula(w.formula, vars, tmp)) evalV = tmp;
+            }
+            if (applySceneControlProperty(w.targetEntity, w.propertyPath, evalV, evalV > 0.5)) ++applied;
+        }
+    }
+    for (const auto& fm : prog.formulas) {
+        f64 res = 0.0;
+        if (evalSceneControlFormula(fm.expression, vars, res)) {
+            if (applySceneControlProperty(fm.targetEntity, fm.propertyPath, res, res > 0.5)) ++applied;
+        }
+    }
+    return applied;
 }
 
 } // namespace frame
