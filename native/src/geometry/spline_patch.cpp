@@ -528,48 +528,54 @@ SurfSample evalDigonGregory(const CellPacket& pkt, f32 u, f32 v) {
     return {pos, safeNorm(n) * pkt.flipSign};
 }
 
-// Closed-shell component volume orientation (exact port of index.html fastPatchClosedOrient)
+// Closed-shell component volume orientation (consistent edge-manifold BFS + positive signed volume,
+// matching index.html fastPatchClosedOrient so closed SplinePatch solids always have outward winding!)
 std::vector<bool> computeClosedCellFlips(const SplineCageData& cage, const std::vector<SplineCell>& cells) {
     std::vector<bool> flips(cells.size(), false);
     if (cells.empty() || cage.vertices.empty()) return flips;
 
-    std::unordered_map<u32, std::vector<u32>> inc;
+    struct EdgeUse {
+        u32  cell     = 0;
+        bool reversed = false;
+    };
+    std::unordered_map<u32, std::vector<EdgeUse>> inc;
     for (u32 ci = 0; ci < static_cast<u32>(cells.size()); ++ci) {
-        for (const auto& loop : cells[ci].loops) {
-            for (const auto& r : loop) inc[r.edge].push_back(ci);
+        if (cells[ci].loops.empty()) continue;
+        for (const auto& r : cells[ci].loops[0]) {
+            inc[r.edge].push_back(EdgeUse{ci, r.reversed});
         }
     }
     if (inc.empty()) return flips;
-    for (const auto& [edge, list] : inc) {
-        if (list.size() != 2) return flips; // Open shell: keep authored orientation
-    }
 
-    std::vector<u32> parent(cells.size());
-    std::iota(parent.begin(), parent.end(), 0u);
-    auto findRoot = [&](u32 x) {
-        while (parent[x] != x) {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        return x;
+    // Build cell adjacency across manifold edges (exact incidence == 2) and track which cells touch open/non-manifold edges
+    std::vector<bool> cellTouchesBoundary(cells.size(), false);
+    struct AdjEdge {
+        u32  neighbor = 0;
+        bool sameDir  = false; // true if both cells traverse the shared edge in the same direction (one must flip)
     };
+    std::vector<std::vector<AdjEdge>> adj(cells.size());
     for (const auto& [edge, list] : inc) {
-        const u32 ra = findRoot(list[0]);
-        const u32 rb = findRoot(list[1]);
-        if (ra != rb) parent[rb] = ra;
+        if (list.size() == 2u) {
+            const EdgeUse& a = list[0];
+            const EdgeUse& b = list[1];
+            if (a.cell == b.cell) {
+                cellTouchesBoundary[a.cell] = true;
+                continue;
+            }
+            const bool sameDir = (a.reversed == b.reversed);
+            adj[a.cell].push_back(AdjEdge{b.cell, sameDir});
+            adj[b.cell].push_back(AdjEdge{a.cell, sameDir});
+        } else {
+            for (const EdgeUse& u : list) cellTouchesBoundary[u.cell] = true;
+        }
     }
 
-    std::unordered_map<u32, f64> compVol;
-    std::unordered_map<u32, std::vector<u32>> compCells;
     const Vec3d origin = cage.vertices[0].pos;
-
-    for (u32 ci = 0; ci < static_cast<u32>(cells.size()); ++ci) {
-        const u32 root = findRoot(ci);
-        compCells[root].push_back(ci);
-        if (cells[ci].loops.empty()) continue;
+    auto cellSignedVol = [&](u32 ci) -> f64 {
+        if (cells[ci].loops.empty()) return 0.0;
         const auto& loop = cells[ci].loops[0];
         std::vector<Vec3d> pts;
-        pts.reserve(loop.size() * 2);
+        pts.reserve(loop.size() * 2u);
         for (const auto& r : loop) {
             const auto cp = loadNormalizedEdge(cage, r.edge, r.reversed);
             const Vec3f mid = bezEval(cp[0], cp[1], cp[2], cp[3], 0.5f);
@@ -577,7 +583,7 @@ std::vector<bool> computeClosedCellFlips(const SplineCageData& cage, const std::
             pts.push_back({mid.x, mid.y, mid.z});
         }
         const size_t m = pts.size();
-        if (m < 3) continue;
+        if (m < 3u) return 0.0;
         Vec3d centroid{};
         for (const auto& p : pts) centroid = centroid + p;
         centroid = centroid * (1.0 / static_cast<f64>(m));
@@ -585,15 +591,56 @@ std::vector<bool> computeClosedCellFlips(const SplineCageData& cage, const std::
         f64 vol = 0.0;
         for (size_t i = 0; i < m; ++i) {
             const Vec3d a = pts[i] - origin;
-            const Vec3d b = pts[(i + 1) % m] - origin;
+            const Vec3d b = pts[(i + 1u) % m] - origin;
             vol += dot(o, cross(a, b)) / 6.0;
         }
-        compVol[root] += vol;
-    }
+        return vol;
+    };
 
-    for (const auto& [root, vol] : compVol) {
-        if (vol < 0.0) {
-            for (u32 ci : compCells[root]) flips[ci] = true;
+    // Per connected component: orient cells consistently across shared edges via BFS;
+    // if the component is a closed orientable shell, ensure positive signed volume (outward normals).
+    std::vector<u8> visited(cells.size(), 0u);
+    std::vector<u32> queue;
+    queue.reserve(cells.size());
+    for (u32 start = 0; start < static_cast<u32>(cells.size()); ++start) {
+        if (visited[start]) continue;
+        queue.clear();
+        std::vector<u32> comp;
+        visited[start] = 1u;
+        flips[start] = false;
+        queue.push_back(start);
+        bool isClosed = !cellTouchesBoundary[start];
+        bool isOrientable = true;
+
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const u32 u = queue[qi];
+            comp.push_back(u);
+            if (cellTouchesBoundary[u]) isClosed = false;
+            for (const AdjEdge& ae : adj[u]) {
+                const bool wantFlip = ae.sameDir ? !flips[u] : flips[u];
+                if (!visited[ae.neighbor]) {
+                    visited[ae.neighbor] = 1u;
+                    flips[ae.neighbor] = wantFlip;
+                    queue.push_back(ae.neighbor);
+                } else if (flips[ae.neighbor] != wantFlip) {
+                    isOrientable = false;
+                }
+            }
+        }
+
+        if (!isClosed || !isOrientable) {
+            // Open or non-orientable sheet: keep authored orientation
+            for (u32 ci : comp) flips[ci] = false;
+            continue;
+        }
+
+        f64 compVol = 0.0;
+        for (u32 ci : comp) {
+            const f64 v = cellSignedVol(ci);
+            compVol += flips[ci] ? -v : v;
+        }
+        if (compVol < 0.0) {
+            for (u32 ci : comp) flips[ci] = !flips[ci];
         }
     }
     return flips;

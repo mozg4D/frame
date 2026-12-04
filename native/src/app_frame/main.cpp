@@ -2726,11 +2726,14 @@ int main(int argc, char** argv) {
         });
     cmdBus.registerCommand({"scene.file.sync", "Synchronize root document and external FileInstances with disk",
         {{"verify", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const bool verify = editor::CommandBus::getArg<bool>(args, "verify") ? *editor::CommandBus::getArg<bool>(args, "verify") : false;
             std::vector<u32> extChanged;
+            std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
             const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
             fileInstanceMgr.setRootScenePath(currentFilePath);
-            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, extChanged, &statusBanner)) {
+            fileInstanceMgr.pollProjectChanges(scene, currentFilePath);
+            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, verify, extChanged, &statusBanner, &changedParts)) {
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
                     assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -2740,9 +2743,40 @@ int main(int argc, char** argv) {
                 gpuMeshesDirty = true;
             }
             if (!currentFilePath.empty() && rootFileExternalDirty) {
-                return {loadSceneFile(currentFilePath, false), statusBanner};
+                const bool ok = loadSceneFile(currentFilePath, false);
+                return {ok, statusBanner};
             }
-            return {true, statusBanner.empty() ? "Synced" : statusBanner};
+            auto escJson = [](std::string_view s) {
+                std::string out = "\"";
+                for (char c : s) {
+                    if (c == '"') out += "\\\"";
+                    else if (c == '\\') out += "\\\\";
+                    else if (c == '\n') out += "\\n";
+                    else out.push_back(c);
+                }
+                out.push_back('"');
+                return out;
+            };
+            std::ostringstream oss;
+            oss << "{\"synced\":true,\"changed\":" << (!changedParts.empty() ? "true" : "false")
+                << ",\"cursor\":" << fileInstanceMgr.latestWatchCursor()
+                << ",\"message\":" << escJson(statusBanner.empty() ? "Synced" : statusBanner)
+                << ",\"changedFiles\":[";
+            for (size_t k = 0; k < changedParts.size(); ++k) {
+                if (k > 0) oss << ",";
+                oss << escJson(changedParts[k].file);
+            }
+            oss << "],\"changedParts\":[";
+            for (size_t k = 0; k < changedParts.size(); ++k) {
+                if (k > 0) oss << ",";
+                oss << "{\"id\":" << escJson(changedParts[k].guid.toHex())
+                    << ",\"name\":" << escJson(changedParts[k].name)
+                    << ",\"file\":" << escJson(changedParts[k].file)
+                    << ",\"revision\":" << changedParts[k].revision
+                    << ",\"version\":" << escJson(changedParts[k].version) << "}";
+            }
+            oss << "]}";
+            return {true, oss.str()};
         });
     cmdBus.registerCommand({"scene.share", "Encode current scene into exact web #scene=v1. gzip+base64url share link", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {

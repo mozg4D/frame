@@ -136,25 +136,17 @@ void registerCoreSceneCommands(CommandBus& bus,
     // Selection
     // -------------------------------------------------------------------------
     bus.registerCommand(
-        {"scene.select", "Select entities by ids with mode (replace|add|toggle|subtract) and optional components",
+        {"scene.select", "Select entities by ids with Web-canonical mode (object|vertex|edge|polygon) and optional components",
          {{"ids", ArgType::EntityList, true}, {"mode", ArgType::String, false}, {"components", ArgType::Any, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            std::string mode = "replace";
+            std::string mode = "object";
             if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) mode = *m;
-            if (mode != "replace" && mode != "add" && mode != "toggle" && mode != "subtract" && mode != "remove") {
-                return {false, "Invalid selection mode: " + mode};
+            if (mode != "object" && mode != "vertex" && mode != "edge" && mode != "polygon") {
+                return {false, "Invalid selection mode: " + mode + " (expected object|vertex|edge|polygon)"};
             }
-            if (mode == "replace") {
-                scene.setSelection(list);
-            } else if (mode == "add") {
-                for (EntityId id : list) if (scene.isAlive(id)) scene.setSelected(id, true);
-            } else if (mode == "toggle") {
-                for (EntityId id : list) if (scene.isAlive(id)) scene.toggleSelected(id);
-            } else {
-                for (EntityId id : list) if (scene.isAlive(id)) scene.setSelected(id, false);
-            }
-            return {true, "Updated selection (" + std::to_string(scene.selectedCount()) + " selected)",
+            scene.setSelection(list);
+            return {true, "Updated selection (" + std::to_string(scene.selectedCount()) + " selected, mode=" + mode + ")",
                     !list.empty() ? list[0] : EntityId::invalid()};
         });
 

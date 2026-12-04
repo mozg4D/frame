@@ -11,24 +11,33 @@ namespace frame {
 namespace {
 
 // Evaluates 1D value of 2D cubic Bezier (t(u), v(u)) at given target time `targetT` in [t0, t1]
+// Matches index.html frameSegmentControl + frameBezierTime!
 f64 evalCubicBezierSegment(const Keyframe& k0, const Keyframe& k1, f64 targetT) {
     const f64 t0 = k0.frame;
     const f64 t3 = k1.frame;
     const f64 dt = t3 - t0;
     if (dt <= 1e-9) return k0.value;
 
-    // Clamp time handles inside [t0, t3] so t(u) is strictly monotonic!
-    const f64 h0t = std::clamp(k0.outTangent.x, 0.0, dt * 0.999);
-    const f64 h1t = std::clamp(k1.inTangent.x, -dt * 0.999, 0.0);
+    f64 da = (k0.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, k0.outTangent.x);
+    f64 db = (k1.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, -k1.inTangent.x);
+    f64 ha = (k0.interp == InterpMode::Linear) ? 0.0 : k0.outTangent.y;
+    f64 hb = (k1.interp == InterpMode::Linear) ? 0.0 : k1.inTangent.y;
+    if (da + db > dt && (da + db) > 1e-12) {
+        const f64 sc = dt / (da + db);
+        da *= sc;
+        db *= sc;
+        ha *= sc;
+        hb *= sc;
+    }
 
     const f64 x0 = t0;
-    const f64 x1 = t0 + h0t;
-    const f64 x2 = t3 + h1t;
+    const f64 x1 = t0 + da;
+    const f64 x2 = t3 - db;
     const f64 x3 = t3;
 
     const f64 y0 = k0.value;
-    const f64 y1 = k0.value + k0.outTangent.y;
-    const f64 y2 = k1.value + k1.inTangent.y;
+    const f64 y1 = k0.value + ha;
+    const f64 y2 = k1.value + hb;
     const f64 y3 = k1.value;
 
     auto evalX = [&](f64 u) -> f64 {
@@ -42,13 +51,14 @@ f64 evalCubicBezierSegment(const Keyframe& k0, const Keyframe& k1, f64 targetT) 
 
     f64 lo = 0.0, hi = 1.0;
     f64 u  = std::clamp((targetT - t0) / dt, 0.0, 1.0);
-    for (int iter = 0; iter < 8; ++iter) {
+    const f64 tol = 1e-11 * std::max(1.0, std::abs(dt));
+    for (int iter = 0; iter < 32; ++iter) {
         const f64 err = evalX(u) - targetT;
-        if (std::abs(err) < 1e-9) break;
+        if (std::abs(err) <= tol) break;
         if (err < 0.0) lo = u;
         else           hi = u;
         const f64 dx = evalDX(u);
-        if (dx > 1e-9) {
+        if (dx > 1e-18) {
             const f64 next = u - err / dx;
             u = (next > lo && next < hi) ? next : (0.5 * (lo + hi));
         } else {
@@ -105,7 +115,7 @@ f64 AnimationTrack::evaluate(f64 frame) const {
     if (k0.interp == InterpMode::Step) {
         return k0.value;
     }
-    if (k0.interp == InterpMode::Linear) {
+    if (k0.interp == InterpMode::Linear && k1.interp == InterpMode::Linear) {
         const f64 dt = std::max(k1.frame - k0.frame, 1e-9);
         const f64 t  = std::clamp((frame - k0.frame) / dt, 0.0, 1.0);
         return k0.value + (k1.value - k0.value) * t;
