@@ -119,6 +119,9 @@ public:
     // Manual hooking helper: upgrades a base DXGI/D3D12 interface pointer in-place to an SL proxy.
     bool upgradeInterface(void** baseInterface) const;
 
+    // Extracts the underlying native D3D12/DXGI interface pointer from an SL proxy (non-owning; does not AddRef).
+    bool getNativeInterface(void* proxyInterface, void** outNativeInterface) const;
+
     const StreamlineCaps& caps() const { return caps_; }
     bool isReady() const { return caps_.initialized && deviceAttached_; }
 

@@ -1,4 +1,5 @@
 #include "io/gltf_io.hpp"
+#include "core/utf8_path.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1037,7 +1038,7 @@ bool loadGlbFile(const std::filesystem::path& path,
                  std::string* outError) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
-        if (outError) *outError = "Failed to open GLB: " + path.string();
+        if (outError) *outError = "Failed to open GLB: " + pathToUtf8(path);
         return false;
     }
     const auto sz = f.tellg();
@@ -1045,7 +1046,7 @@ bool loadGlbFile(const std::filesystem::path& path,
     std::vector<u8> bytes(static_cast<size_t>(sz));
     f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char*>(bytes.data()), sz);
-    return importGlbBytes(bytes, path.stem().string(), scene, meshes, jobs, outResult, merge, outError);
+    return importGlbBytes(bytes, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, outError);
 }
 
 // =============================================================================
@@ -1247,7 +1248,7 @@ bool saveGlbFile(const std::filesystem::path& path,
     }
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) {
-        if (outError) *outError = "Failed to create GLB file: " + path.string();
+        if (outError) *outError = "Failed to create GLB file: " + pathToUtf8(path);
         return false;
     }
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));

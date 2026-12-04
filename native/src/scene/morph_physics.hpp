@@ -33,6 +33,9 @@ struct MorphPose {
     std::string                      id;
     std::string                      name;
     f64                              weight = 0.0; // Normalized 0..100 (or unbounded override)
+    f64                              minWeight = 0.0;
+    f64                              maxWeight = 1.0;
+    bool                             nativeCurves = false;
     MorphInterp                      interp = MorphInterp::Linear;
     std::vector<std::pair<u32, Vec3f>> deltas;     // (vertexIndex, localDelta)
 };
@@ -42,6 +45,8 @@ struct MorphTag {
     bool                 isSplineDomain = false;
     MorphMode            mode = MorphMode::Modelling;
     u32                  activePoseIndex = 0; // Active pose isolated during MorphMode::Edit
+    std::string          uid;                 // Canonical 32-hex tag UID for HASH round-trip
+    std::string          activePoseId;        // Canonical active pose id for HASH round-trip
     std::vector<Vec3f>   restPositions;     // Rest positions for polygon mesh
     SplineCageData       restCage;          // Rest cage for spline/SplinePatch
     std::vector<MorphPose> poses;
@@ -92,6 +97,7 @@ struct PhysicsMeshCollider {
 };
 
 struct SplinePhysicsTag {
+    u32                          version         = 1;
     bool                         enabled         = false;
     Vec3d                        gravity{0.0, -9.81, 0.0};
     f64                          damping         = 0.985;
@@ -99,10 +105,11 @@ struct SplinePhysicsTag {
     f64                          stretchStiff    = 0.95;
     f64                          bendStiff       = 0.35;
     f64                          followStiff     = 0.06;
-    f64                          vertexMass      = 1.0;  // Default dynamic vertex mass scale
+    f64                          vertexMass      = 1.0;  // Default dynamic vertex mass scale (Web defaultMass)
     bool                         hasGroundY      = true;
     f64                          groundY         = 0.0;
     std::vector<f64>             vertexMasses;   // 0 = pinned/kinematic, >0 = dynamic
+    std::vector<std::pair<std::string, f64>> namedMasses; // Canonical Web vertex-id -> mass overrides
     std::vector<PhysicsCollider> colliders;
     std::vector<PhysicsMeshCollider> meshColliders; // Runtime-populated transformed triangle colliders!
     std::vector<Guid128>         colliderEntityGuids; // Bound scene entities projected as dynamic mesh/sphere colliders!

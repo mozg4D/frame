@@ -242,14 +242,31 @@ const char* argTypeName(ArgType t) {
 
 bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scene, CommandArg& out) {
     auto resolveEntity = [&](const JsonVal& v, EntityId& outId) -> bool {
+        if (v.kind == JsonVal::Kind::Null) {
+            outId = EntityId::invalid();
+            return true;
+        }
         if (v.kind == JsonVal::Kind::Number) {
-            outId = EntityId{static_cast<u32>(std::max<i64>(0, std::llround(v.nVal)))};
+            if (!std::isfinite(v.nVal) || v.nVal < 0.0) return false;
+            outId = EntityId{static_cast<u32>(std::llround(v.nVal))};
             return true;
         }
         if (v.kind == JsonVal::Kind::String) {
+            if (v.sVal.empty()) {
+                outId = EntityId::invalid();
+                return true;
+            }
             if (auto g = Guid128::fromHex(v.sVal)) {
                 outId = scene.findByGuid(*g);
                 return outId.isValid();
+            }
+            {
+                char* endP = nullptr;
+                const unsigned long raw = std::strtoul(v.sVal.c_str(), &endP, 10);
+                if (endP && endP != v.sVal.c_str() && *endP == '\0') {
+                    EntityId cand{static_cast<u32>(raw)};
+                    if (scene.isAlive(cand)) { outId = cand; return true; }
+                }
             }
             for (u32 i = 0; i < scene.count(); ++i) {
                 if (scene.names()[i] == v.sVal) {
@@ -267,31 +284,31 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
         out = jv.bVal;
         return true;
     case ArgType::Int:
-        if (jv.kind != JsonVal::Kind::Number) return false;
+        if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal)) return false;
         out = static_cast<i64>(std::llround(jv.nVal));
         return true;
     case ArgType::Double:
-        if (jv.kind != JsonVal::Kind::Number) return false;
+        if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal)) return false;
         out = jv.nVal;
         return true;
     case ArgType::UInt32:
-        if (jv.kind != JsonVal::Kind::Number || jv.nVal < 0.0) return false;
+        if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal) || jv.nVal < 0.0) return false;
         out = static_cast<u32>(std::llround(jv.nVal));
         return true;
     case ArgType::String:
         if (jv.kind == JsonVal::Kind::String) { out = jv.sVal; return true; }
-        if (jv.kind == JsonVal::Kind::Array || jv.kind == JsonVal::Kind::Object) { out = jsonSerialize(jv); return true; }
         return false;
     case ArgType::Vec3d:
-        if (jv.kind != JsonVal::Kind::Array || jv.aVal.size() < 3) return false;
+        if (jv.kind != JsonVal::Kind::Array || jv.aVal.size() != 3) return false;
         if (jv.aVal[0].kind != JsonVal::Kind::Number || jv.aVal[1].kind != JsonVal::Kind::Number || jv.aVal[2].kind != JsonVal::Kind::Number) return false;
+        if (!std::isfinite(jv.aVal[0].nVal) || !std::isfinite(jv.aVal[1].nVal) || !std::isfinite(jv.aVal[2].nVal)) return false;
         out = Vec3d{jv.aVal[0].nVal, jv.aVal[1].nVal, jv.aVal[2].nVal};
         return true;
     case ArgType::Mat4d: {
-        if (jv.kind != JsonVal::Kind::Array || jv.aVal.size() < 16) return false;
+        if (jv.kind != JsonVal::Kind::Array || jv.aVal.size() != 16) return false;
         Mat4d m{};
         for (int i = 0; i < 16; ++i) {
-            if (jv.aVal[i].kind != JsonVal::Kind::Number) return false;
+            if (jv.aVal[i].kind != JsonVal::Kind::Number || !std::isfinite(jv.aVal[i].nVal)) return false;
             m.m[i] = jv.aVal[i].nVal;
         }
         out = m;
@@ -309,18 +326,114 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
         list.reserve(jv.aVal.size());
         for (const auto& el : jv.aVal) {
             EntityId id{};
-            if (!resolveEntity(el, id)) return false;
+            if (!resolveEntity(el, id) || !id.isValid()) return false;
             list.push_back(id);
         }
         out = std::move(list);
         return true;
     }
     default:
+        if (jv.kind == JsonVal::Kind::Null)   { out = std::monostate{}; return true; }
         if (jv.kind == JsonVal::Kind::Bool)   { out = jv.bVal; return true; }
-        if (jv.kind == JsonVal::Kind::Number) { out = jv.nVal; return true; }
+        if (jv.kind == JsonVal::Kind::Number) { if (!std::isfinite(jv.nVal)) return false; out = jv.nVal; return true; }
         if (jv.kind == JsonVal::Kind::String) { out = jv.sVal; return true; }
+        if (jv.kind == JsonVal::Kind::Array || jv.kind == JsonVal::Kind::Object) { out = jsonSerialize(jv); return true; }
         return false;
     }
+}
+
+bool isValidRefToken(const JsonVal& v, size_t currentIndex) {
+    if (v.kind != JsonVal::Kind::String || !v.sVal.starts_with("$ref:")) return false;
+    const std::string_view spec = std::string_view(v.sVal).substr(5);
+    const size_t dot = spec.find('.');
+    const std::string idxStr(spec.substr(0, dot));
+    char* endP = nullptr;
+    const long idx = std::strtol(idxStr.c_str(), &endP, 10);
+    return endP && endP != idxStr.c_str() && *endP == '\0' && idx >= 0 && static_cast<size_t>(idx) < currentIndex;
+}
+
+bool preflightBatchCall(const JsonVal& callObj,
+                        size_t callIdx,
+                        const CommandBus& bus,
+                        const SceneStore& scene,
+                        std::string& outErr) {
+    if (callObj.kind != JsonVal::Kind::Object) {
+        outErr = "Batch item " + std::to_string(callIdx) + " must be a JSON object";
+        return false;
+    }
+    const JsonVal* toolV = callObj.find("tool");
+    if (!toolV) toolV = callObj.find("name");
+    if (!toolV || toolV->kind != JsonVal::Kind::String || toolV->sVal.empty()) {
+        outErr = "Batch item " + std::to_string(callIdx) + " missing string field 'tool'/'name'";
+        return false;
+    }
+    const std::string& toolName = toolV->sVal;
+    const CommandSchema* foundSchema = nullptr;
+    for (const CommandSchema* s : bus.schemas()) {
+        if (s->name == toolName) { foundSchema = s; break; }
+    }
+    if (!foundSchema) {
+        outErr = "Batch item " + std::to_string(callIdx) + ": unknown tool '" + toolName + "'";
+        return false;
+    }
+    const JsonVal* argsV = callObj.find("args");
+    if (argsV && argsV->kind != JsonVal::Kind::Object) {
+        outErr = "Batch item " + std::to_string(callIdx) + ": 'args' must be a JSON object";
+        return false;
+    }
+    // Verify all provided keys are declared and have valid types (skipping $ref placeholders whose runtime value isn't produced yet)
+    if (argsV) {
+        for (const auto& [k, v] : argsV->oVal) {
+            const CommandParamSchema* param = nullptr;
+            for (const auto& p : foundSchema->params) {
+                if (p.name == k) { param = &p; break; }
+            }
+            if (!param) {
+                outErr = "Batch item " + std::to_string(callIdx) + ": unknown parameter '" + k + "' for tool '" + toolName + "'";
+                return false;
+            }
+            if (v.kind == JsonVal::Kind::String && v.sVal.starts_with("$ref:")) {
+                if (!isValidRefToken(v, callIdx)) {
+                    outErr = "Batch item " + std::to_string(callIdx) + ": invalid $ref '" + v.sVal + "'";
+                    return false;
+                }
+                continue;
+            }
+            if (v.kind == JsonVal::Kind::Array) {
+                bool hasRef = false;
+                for (const auto& el : v.aVal) {
+                    if (el.kind == JsonVal::Kind::String && el.sVal.starts_with("$ref:")) {
+                        if (!isValidRefToken(el, callIdx)) {
+                            outErr = "Batch item " + std::to_string(callIdx) + ": invalid $ref in array '" + el.sVal + "'";
+                            return false;
+                        }
+                        hasRef = true;
+                    }
+                }
+                if (hasRef) continue;
+            }
+            // Note: EntityId/EntityList values referencing entities created earlier in the batch cannot be resolved until runtime if referenced by name,
+            // so only validate structural JSON kind for EntityId/EntityList during preflight if resolution fails on a non-empty scene.
+            CommandArg converted{};
+            if (!coerceJsonToArg(v, param->type, scene, converted)) {
+                const bool deferEntityName =
+                    (param->type == ArgType::EntityId && (v.kind == JsonVal::Kind::String || v.kind == JsonVal::Kind::Number)) ||
+                    (param->type == ArgType::EntityList && v.kind == JsonVal::Kind::Array);
+                if (!deferEntityName) {
+                    outErr = "Batch item " + std::to_string(callIdx) + ": invalid JSON argument type for '" + k + "' in tool '" + toolName + "'";
+                    return false;
+                }
+            }
+        }
+    }
+    // Verify all required parameters are present
+    for (const auto& p : foundSchema->params) {
+        if (p.required && (!argsV || !argsV->find(p.name))) {
+            outErr = "Batch item " + std::to_string(callIdx) + ": missing required parameter '" + p.name + "' for tool '" + toolName + "'";
+            return false;
+        }
+    }
+    return true;
 }
 
 CommandResult invokeToolFromJson(const JsonVal& callObj,
@@ -328,6 +441,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                                  SceneStore& scene,
                                  const std::vector<CommandResult>* prevResults = nullptr) {
     const JsonVal* toolV = callObj.find("tool");
+    if (!toolV) toolV = callObj.find("name");
     if (!toolV || toolV->kind != JsonVal::Kind::String || toolV->sVal.empty()) {
         return {false, "Missing string field 'tool'"};
     }
@@ -378,11 +492,17 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
     };
 
     CommandArgs cargs;
-    if (const JsonVal* argsV = callObj.find("args"); argsV && argsV->kind == JsonVal::Kind::Object) {
+    if (const JsonVal* argsV = callObj.find("args")) {
+        if (argsV->kind != JsonVal::Kind::Object) {
+            return {false, "Field 'args' must be a JSON object"};
+        }
         for (const auto& [k, v] : argsV->oVal) {
-            ArgType expected = ArgType::Any;
+            const CommandParamSchema* param = nullptr;
             for (const auto& p : foundSchema->params) {
-                if (p.name == k) { expected = p.type; break; }
+                if (p.name == k) { param = &p; break; }
+            }
+            if (!param) {
+                return {false, "Unknown parameter '" + k + "' for tool '" + toolName + "'"};
             }
             JsonVal resolvedV{};
             const JsonVal* useV = &v;
@@ -399,7 +519,7 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 useV = &resolvedV;
             }
             CommandArg converted{};
-            if (!coerceJsonToArg(*useV, expected, scene, converted)) {
+            if (!coerceJsonToArg(*useV, param->type, scene, converted)) {
                 return {false, "Invalid JSON argument type for '" + k + "' in tool '" + toolName + "'"};
             }
             cargs[k] = std::move(converted);
@@ -509,55 +629,23 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         return oss.str();
     }
 
-    if (op == "call") {
-        if (const JsonVal* tV = root.find("tool"); tV && tV->kind == JsonVal::Kind::String && tV->sVal == "api.batch") {
-            if (const JsonVal* aV = root.find("args"); aV && aV->kind == JsonVal::Kind::Object) {
-                if (const JsonVal* callsV = aV->find("calls"); callsV && callsV->kind == JsonVal::Kind::Array) {
-                    const JsonVal* stopV = aV->find("stopOnError");
-                    const bool stopOnError = (!stopV || stopV->kind != JsonVal::Kind::Bool) ? true : stopV->bVal;
-                    bool allOk = true;
-                    std::vector<CommandResult> prevResults;
-                    prevResults.reserve(callsV->aVal.size());
-                    std::ostringstream oss;
-                    oss << "{\"results\":[";
-                    for (size_t i = 0; i < callsV->aVal.size(); ++i) {
-                        if (i > 0) oss << ",";
-                        const auto& c = callsV->aVal[i];
-                        CommandResult r = (c.kind == JsonVal::Kind::Object)
-                                              ? invokeToolFromJson(c, bus, scene, &prevResults)
-                                              : CommandResult{false, "Batch item must be JSON object"};
-                        if (!r.ok) allOk = false;
-                        oss << serializeResult(r, scene);
-                        prevResults.push_back(std::move(r));
-                        if (!prevResults.back().ok && stopOnError) break;
-                    }
-                    oss << "],\"ok\":" << (allOk ? "true" : "false") << "}";
-                    return oss.str();
-                }
+    auto executeValidatedBatch = [&](const JsonVal& listArr, bool stopOnError) -> std::string {
+        // Canonical preflight validation: reject ANY invalid call BEFORE executing or mutating scene state (BUG-P004)
+        for (size_t i = 0; i < listArr.aVal.size(); ++i) {
+            std::string err;
+            if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, err)) {
+                return "{\"ok\":false,\"message\":" + jsonEscape(err) + ",\"results\":[]}";
             }
         }
-        return serializeResult(invokeToolFromJson(root, bus, scene, nullptr), scene);
-    }
-
-    if (op == "batch" || op == "api.batch") {
-        const JsonVal* callsV = root.find("calls");
-        if (!callsV || callsV->kind != JsonVal::Kind::Array) {
-            return "{\"ok\":false,\"message\":\"Missing array field 'calls'\"}";
-        }
-        const JsonVal* stopV = root.find("stopOnError");
-        const bool stopOnError = (!stopV || stopV->kind != JsonVal::Kind::Bool) ? true : stopV->bVal;
-
         bool allOk = true;
         std::vector<CommandResult> prevResults;
-        prevResults.reserve(callsV->aVal.size());
+        prevResults.reserve(listArr.aVal.size());
         std::ostringstream oss;
         oss << "{\"results\":[";
-        for (size_t i = 0; i < callsV->aVal.size(); ++i) {
+        for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             if (i > 0) oss << ",";
-            const auto& c = callsV->aVal[i];
-            CommandResult r = (c.kind == JsonVal::Kind::Object)
-                                  ? invokeToolFromJson(c, bus, scene, &prevResults)
-                                  : CommandResult{false, "Batch item must be JSON object"};
+            const auto& c = listArr.aVal[i];
+            CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults);
             if (!r.ok) allOk = false;
             oss << serializeResult(r, scene);
             prevResults.push_back(std::move(r));
@@ -565,6 +653,46 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         }
         oss << "],\"ok\":" << (allOk ? "true" : "false") << "}";
         return oss.str();
+    };
+
+    if (op == "call") {
+        if (const JsonVal* tV = root.find("tool"); tV && tV->kind == JsonVal::Kind::String && tV->sVal == "api.batch") {
+            const JsonVal* aV = root.find("args");
+            if (!aV || aV->kind != JsonVal::Kind::Object) {
+                return "{\"ok\":false,\"message\":\"Missing required parameter 'commands' for tool 'api.batch'\"}";
+            }
+            for (const auto& [k, _] : aV->oVal) {
+                if (k != "commands" && k != "continueOnError") {
+                    return "{\"ok\":false,\"message\":" + jsonEscape("Unknown parameter '" + k + "' for tool 'api.batch'") + "}";
+                }
+            }
+            const JsonVal* cmdsV = aV->find("commands");
+            if (!cmdsV || cmdsV->kind != JsonVal::Kind::Array) {
+                return "{\"ok\":false,\"message\":\"Missing array parameter 'commands' for tool 'api.batch'\"}";
+            }
+            const JsonVal* contV = aV->find("continueOnError");
+            if (contV && contV->kind != JsonVal::Kind::Bool) {
+                return "{\"ok\":false,\"message\":\"Parameter 'continueOnError' must be boolean\"}";
+            }
+            const bool stopOnError = (!contV || !contV->bVal);
+            return executeValidatedBatch(*cmdsV, stopOnError);
+        }
+        return serializeResult(invokeToolFromJson(root, bus, scene, nullptr), scene);
+    }
+
+    if (op == "batch" || op == "api.batch") {
+        const JsonVal* callsV = root.find("commands");
+        if (!callsV) callsV = root.find("calls");
+        if (!callsV || callsV->kind != JsonVal::Kind::Array) {
+            return "{\"ok\":false,\"message\":\"Missing array field 'commands'/'calls'\"}";
+        }
+        bool stopOnError = true;
+        if (const JsonVal* contV = root.find("continueOnError"); contV && contV->kind == JsonVal::Kind::Bool) {
+            stopOnError = !contV->bVal;
+        } else if (const JsonVal* stopV = root.find("stopOnError"); stopV && stopV->kind == JsonVal::Kind::Bool) {
+            stopOnError = stopV->bVal;
+        }
+        return executeValidatedBatch(*callsV, stopOnError);
     }
 
     return "{\"ok\":false,\"message\":\"Unsupported op: " + op + "\"}";

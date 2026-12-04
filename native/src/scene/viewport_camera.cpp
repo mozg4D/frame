@@ -43,7 +43,7 @@ void ViewportCamera::setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight) {
 
 void ViewportCamera::orbit(f64 deltaYawRad, f64 deltaPitchRad) {
     if (isOrtho()) return; // Orthographic views keep fixed canonical axes
-    yaw_ -= deltaYawRad;
+    yaw_ += deltaYawRad;
     pitch_ = std::clamp(pitch_ + deltaPitchRad, -1.55, 1.55);
     recomputePose();
 }
@@ -56,8 +56,10 @@ void computePerspBasisFloat64(f64 yaw, f64 pitch, f64 roll, Vec3d& outR, Vec3d& 
     const f64 sy = std::sin(yaw);
     const Vec3d dirToEye{cp * sy, sp, cp * cy};
     outF = -dirToEye;
-    outR = normalize(cross(outF, Vec3d{0.0, 1.0, 0.0}));
-    outU = cross(outR, outF);
+    // Frame Perspective includes world-Z reflection (parity = -1, index.html rotatePoint & AGENTS.md):
+    // right = -cross(forward, +Y), up = cross(forward, right) preserves +Y up while matching Web horizontal order!
+    outR = -normalize(cross(outF, Vec3d{0.0, 1.0, 0.0}));
+    outU = cross(outF, outR);
     if (std::abs(roll) > 1e-9) {
         const f64 cr = std::cos(roll);
         const f64 sr = std::sin(roll);
@@ -99,7 +101,7 @@ void ViewportCamera::updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDel
         return;
     }
 
-    yaw_   = anchor.startYaw - totalDeltaYawRad;
+    yaw_   = anchor.startYaw + totalDeltaYawRad;
     pitch_ = std::clamp(anchor.startPitch + totalDeltaPitchRad, -1.55, 1.55);
 
     Vec3d r{}, u{}, f{};
@@ -347,8 +349,11 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
     const f64 distMm  = std::max(distance_ * sceneToMmScale, 1e-3);
     const f64 orthoMm = std::max(orthoHalfHeight_ * sceneToMmScale, 1e-3);
     const u8  s0      = std::min<u8>(webShading0, 8u);
+    f64 webYaw = std::fmod(yaw_ + kPiD, 2.0 * kPiD);
+    if (webYaw > kPiD)  webYaw -= 2.0 * kPiD;
+    if (webYaw < -kPiD) webYaw += 2.0 * kPiD;
     return {
-        -yaw_,
+        webYaw,
         pitch_,
         1.0,
         0.0,
@@ -360,9 +365,9 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
         positionWorld_.y * sceneToMmScale,
         positionWorld_.z * sceneToMmScale,
         distMm,
-        target_.x * sceneToMmScale, -target_.z * sceneToMmScale, orthoMm,
-        target_.z * sceneToMmScale,  target_.y * sceneToMmScale, orthoMm,
-        target_.x * sceneToMmScale,  target_.y * sceneToMmScale, orthoMm,
+        target_.x * sceneToMmScale, target_.z * sceneToMmScale, orthoMm,
+        target_.x * sceneToMmScale, target_.y * sceneToMmScale, orthoMm,
+        target_.z * sceneToMmScale, target_.y * sceneToMmScale, orthoMm,
         static_cast<f64>(std::min<u8>(activeView, 3u)),
         singleView ? 1.0 : 0.0,
         static_cast<f64>(s0),
@@ -394,7 +399,7 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
             setTargetAndAngles(pivot, yaw, pitch, dist);
         } else {
             const f64 fallbackDist = std::max(vals[11] * mmToSceneScale, 0.05);
-            setTargetAndAngles(pivot, -vals[0], vals[1], fallbackDist);
+            setTargetAndAngles(pivot, vals[0] + kPiD, vals[1], fallbackDist);
         }
         if (vals.size() >= 23) {
             if (vals[14] > 1e-6) orthoHalfHeight_ = std::clamp(vals[14] * mmToSceneScale, 0.002, 5e5);
@@ -431,7 +436,7 @@ void ViewportCamera::recomputePose() {
     case ViewKind::Top:
         fwdD   = {0.0, -1.0,  0.0};
         rightD = {1.0,  0.0,  0.0};
-        upD    = {0.0,  0.0, -1.0};
+        upD    = {0.0,  0.0,  1.0};
         break;
     case ViewKind::Front:
         fwdD   = {1.0,  0.0,  0.0};
@@ -452,8 +457,8 @@ void ViewportCamera::recomputePose() {
         const Vec3d offset{cp * sy * distance_, sp * distance_, cp * cy * distance_};
         positionWorld_ = target_ + offset;
         fwdD   = normalize(target_ - positionWorld_);
-        rightD = normalize(cross(fwdD, Vec3d{0.0, 1.0, 0.0}));
-        upD    = cross(rightD, fwdD);
+        rightD = -normalize(cross(fwdD, Vec3d{0.0, 1.0, 0.0}));
+        upD    = cross(fwdD, rightD);
         if (std::abs(roll_) > 1e-9) {
             const f64 cr = std::cos(roll_);
             const f64 sr = std::sin(roll_);

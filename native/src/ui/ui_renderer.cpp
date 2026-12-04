@@ -85,7 +85,9 @@ void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale) 
 void UiRenderer::beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale) {
     viewportW_ = std::max(viewportWidth, 1u);
     viewportH_ = std::max(viewportHeight, 1u);
-    iconAtlas_.ensureScale(uiScale);
+    if (quads_.empty()) {
+        iconAtlas_.ensureScale(uiScale);
+    }
     passStart_ = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);
 }
 

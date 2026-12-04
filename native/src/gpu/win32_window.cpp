@@ -98,12 +98,15 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
     scd.Flags       = ctx.caps().tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
     ComPtr<IDXGISwapChain1> sc1;
-    IDXGIFactory7* scFactory = useStreamlineSwapChain ? ctx.swapChainFactory() : ctx.factory();
-    DX_CHECK(scFactory->CreateSwapChainForHwnd(ctx.directQueue(), hwnd_, &scd, nullptr, nullptr, &sc1));
+    // Match DXGI factory & D3D12 queue proxy parity: native factory MUST receive native queue (never an SL proxy queue!).
+    IDXGIFactory7*      scFactory = useStreamlineSwapChain ? ctx.swapChainFactory() : ctx.factory();
+    ID3D12CommandQueue* scQueue   = useStreamlineSwapChain ? ctx.directQueue()      : ctx.nativeDirectQueue();
+    DX_CHECK(scFactory->CreateSwapChainForHwnd(scQueue, hwnd_, &scd, nullptr, nullptr, &sc1));
     DX_CHECK(ctx.factory()->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER));
     DX_CHECK(sc1.As(&swapChain_));
 
     createBackBufferRtvs();
+    pendingResize_    = false;
     resizedThisFrame_ = true;
 
     if (show) {
@@ -172,7 +175,10 @@ void Win32Window::present(bool vsync) {
     if (!swapChain_ || isMinimized()) return;
     const UINT syncInterval = vsync ? 1 : 0;
     const UINT flags        = (!vsync && ctx_->caps().tearingSupported) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    DX_CHECK(swapChain_->Present(syncInterval, flags));
+    const HRESULT hr = swapChain_->Present(syncInterval, flags);
+    if (hr != DXGI_STATUS_OCCLUDED && hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+        DX_CHECK(hr);
+    }
 }
 
 u32 Win32Window::currentBackBufferIndex() const {

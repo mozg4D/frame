@@ -1,6 +1,7 @@
 #include "io/step_io.hpp"
 
 #include "core/math.hpp"
+#include "core/utf8_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -438,6 +439,15 @@ struct StepSceneEval {
     // Samples an oriented edge curve from start -> end (excluding duplicate final vertex)
     void sampleEdgeCurve(const StepEntity& ec, Vec3d pStart, Vec3d pEnd, bool sense, std::vector<Vec3d>& outPts) const {
         const auto* geom = (ec.args.size() >= 4) ? getRef(ec.args[3]) : nullptr;
+        // Unwrap ISO 10303-42 SURFACE_CURVE / SEAM_CURVE / INTERSECTION_CURVE to underlying 3D curve_3d (arg[1])
+        for (int depth = 0; depth < 4 && geom; ++depth) {
+            if ((geom->type == "SURFACE_CURVE" || geom->type == "SEAM_CURVE" || geom->type == "INTERSECTION_CURVE") &&
+                geom->args.size() >= 2 && geom->args[1].kind == StepVal::Kind::Ref) {
+                geom = getRef(geom->args[1]);
+            } else {
+                break;
+            }
+        }
         if (!geom || geom->type == "LINE") {
             outPts.push_back(sense ? pStart : pEnd);
             return;
@@ -1237,18 +1247,18 @@ bool importStepFile(const std::filesystem::path& path,
                     std::string* outError) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
-        if (outError) *outError = "Cannot open STEP file: " + path.string();
+        if (outError) *outError = "Cannot open STEP file: " + pathToUtf8(path);
         return false;
     }
     const auto sz = f.tellg();
     if (sz <= 0) {
-        if (outError) *outError = "Empty STEP file: " + path.string();
+        if (outError) *outError = "Empty STEP file: " + pathToUtf8(path);
         return false;
     }
     std::vector<u8> bytes(static_cast<size_t>(sz));
     f.seekg(0, std::ios::beg);
     f.read(reinterpret_cast<char*>(bytes.data()), sz);
-    return importStepBytes(bytes, path.stem().string(), scene, meshes, jobs, outResult, merge, outError);
+    return importStepBytes(bytes, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, outError);
 }
 
 bool exportSceneToStepBytes(const SceneStore& scene,
@@ -1626,7 +1636,7 @@ bool saveStepFile(const std::filesystem::path& path,
     }
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) {
-        if (outError) *outError = "Cannot write STEP file: " + path.string();
+        if (outError) *outError = "Cannot write STEP file: " + pathToUtf8(path);
         return false;
     }
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));

@@ -464,6 +464,7 @@ public:
 
     EntityId createEntity(const EntityCreateDesc& desc);
     EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
+    void     refreshLastCreateUndoSnapshot(EntityId id);
     void     destroyEntity(EntityId id);
     bool     isAlive(EntityId id) const { return handles_.isAlive(id); }
 

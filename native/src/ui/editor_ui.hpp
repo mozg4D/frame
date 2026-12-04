@@ -242,6 +242,7 @@ enum class EditorHostEvent : u32 {
     DetachUvViewer,
     DetachSceneControl,
     DetachHelp,
+    ToggleUvWindow,
 };
 
 enum class StandaloneToolKind : u8 {
@@ -273,6 +274,7 @@ struct EditorUiState {
     bool                       marqueeMode     = false;
     bool                       vsync           = true;
     bool                       hasDetached     = false;
+    bool                       uvWindowOpen    = false;
     bool                       softSelection       = false;
     f32                        softSelRadius       = 0.5f;
     bool                       meshLineCutActive   = false;
@@ -405,13 +407,12 @@ public:
     bool wantsMouse(const YogaUiContext& yoga) const {
         return yoga.wantsMouse() || scrubFieldId_ != 0 || hslBarDragging_ >= 0 ||
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
-               timelineDragging_ || uvPanning_ || uvDraggingIsland_ ||
+               timelineDragging_ ||
                browserDragging_ || browserMarqueeActive_ || assetDragging_ || menuOpen_ ||
-               showSceneControl_ || showHelp_ || showDoc_ || showUvViewer_;
+               showSceneControl_ || showHelp_ || showDoc_;
     }
 
     void toggleTimeline()     { showCurves_ = !showCurves_; }
-    void toggleUvViewer()     { showUvViewer_ = !showUvViewer_; }
     void toggleDoc()          { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
     void toggleSceneControl() { showSceneControl_ = !showSceneControl_; }
     void toggleHelp()         { showHelp_ = !showHelp_; }
@@ -420,7 +421,6 @@ public:
     void beginRenameSelectedEntity(const SceneStore& scene);
 
     bool isTimelineVisible() const { return showCurves_; }
-    bool isUvViewerVisible() const { return showUvViewer_; }
     bool isDocVisible() const      { return showDoc_; }
     bool isHelpVisible() const     { return showHelp_; }
     bool isSceneControlVisible() const { return showSceneControl_; }
@@ -443,7 +443,6 @@ public:
     u32         pendingDetachedPaneIdx() const { return pendingDetachedPaneIdx_; }
 
     void scrollToSelected(const SceneStore& scene);
-    bool isUvViewerOpen() const { return showUvViewer_; }
     void setPluginHost(editor::PluginHost* host) { pluginHost_ = host; }
 
 private:
@@ -457,6 +456,7 @@ private:
     enum class SelectedTagKind : u8 {
         None = 0,
         Material,
+        Uv,
         Morph,
         Curvature,
         Physics,
@@ -670,8 +670,7 @@ private:
     f32   camBtnPressY_     = 0.0f;
     Vec4f lastCamBtnRect_{};
 
-    // Modals / floating panels
-    bool   showUvViewer_     = false;
+    // Modals / floating panels (UV Editor is always an ordinary OS window owned by the host)
     bool   showDoc_          = false;
     bool   editingDoc_       = false;
     size_t docCaret_         = 0;

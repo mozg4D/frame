@@ -1,5 +1,6 @@
 #include "io/extra_io.hpp"
 
+#include "core/utf8_path.hpp"
 #include "geometry/spline_edit.hpp"
 #include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
@@ -24,7 +25,7 @@ namespace {
 bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* outError) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
-        if (outError) *outError = "Cannot open file: " + path.string();
+        if (outError) *outError = "Cannot open file: " + pathToUtf8(path);
         return false;
     }
     const auto sz = f.tellg();
@@ -38,7 +39,7 @@ bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out, std:
 bool writeFileBytes(const std::filesystem::path& path, std::span<const u8> data, std::string* outError) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) {
-        if (outError) *outError = "Cannot write file: " + path.string();
+        if (outError) *outError = "Cannot write file: " + pathToUtf8(path);
         return false;
     }
     if (!data.empty()) f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
@@ -47,6 +48,16 @@ bool writeFileBytes(const std::filesystem::path& path, std::span<const u8> data,
 
 u16 readU16LE(const u8* p) { u16 v; std::memcpy(&v, p, 2); return v; }
 u32 readU32LE(const u8* p) { u32 v; std::memcpy(&v, p, 4); return v; }
+u16 readU16BE(const u8* p) { return static_cast<u16>((static_cast<u16>(p[0]) << 8) | static_cast<u16>(p[1])); }
+u32 readU32BE(const u8* p) {
+    return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) |
+           (static_cast<u32>(p[2]) << 8)  |  static_cast<u32>(p[3]);
+}
+u64 readU64BE(const u8* p) {
+    return (static_cast<u64>(readU32BE(p)) << 32) | static_cast<u64>(readU32BE(p + 4));
+}
+f32 readF32BE(const u8* p) { const u32 u = readU32BE(p); f32 f = 0.0f; std::memcpy(&f, &u, 4); return f; }
+f64 readF64BE(const u8* p) { const u64 u = readU64BE(p); f64 d = 0.0;  std::memcpy(&d, &u, 8); return d; }
 void appendU16LE(std::vector<u8>& out, u16 v) { out.push_back(static_cast<u8>(v & 0xFFu)); out.push_back(static_cast<u8>((v >> 8) & 0xFFu)); }
 void appendU32LE(std::vector<u8>& out, u32 v) {
     out.push_back(static_cast<u8>(v & 0xFFu));
@@ -236,7 +247,8 @@ bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneSto
     if (bodyStart == std::string_view::npos) return false;
     ++bodyStart;
 
-    bool isBinaryLE = false;
+    bool isBinary = false;
+    bool isBigEndian = false;
     u32 vertCount = 0, faceCount = 0;
     struct Prop { std::string type; std::string name; bool isList = false; std::string countType; std::string itemType; };
     std::vector<Prop> vertProps, faceProps;
@@ -251,7 +263,8 @@ bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         ls >> tok;
         if (tok == "format") {
             std::string fmt; ls >> fmt;
-            if (fmt == "binary_little_endian") isBinaryLE = true;
+            if (fmt == "binary_little_endian") { isBinary = true; isBigEndian = false; }
+            else if (fmt == "binary_big_endian") { isBinary = true; isBigEndian = true; }
             else if (fmt != "ascii") {
                 if (outError) *outError = "Unsupported PLY format: " + fmt;
                 return false;
@@ -292,7 +305,7 @@ bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneSto
     CanonicalMesh cm{};
     cm.positions.resize(vertCount);
 
-    if (!isBinaryLE) {
+    if (!isBinary) {
         std::istringstream body(std::string(sv.substr(bodyStart)));
         for (u32 v = 0; v < vertCount; ++v) {
             f64 x = 0, y = 0, z = 0;
@@ -325,14 +338,27 @@ bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneSto
             if (at + sz > bytes.size()) return false;
             const u8* p = bytes.data() + at;
             at += sz;
-            if (t == "float" || t == "float32") { f32 v; std::memcpy(&v, p, 4); outV = v; }
-            else if (t == "double" || t == "float64") { f64 v; std::memcpy(&v, p, 8); outV = v; }
-            else if (t == "uchar" || t == "uint8") outV = *p;
-            else if (t == "char" || t == "int8") outV = static_cast<i8>(*p);
-            else if (t == "ushort" || t == "uint16") outV = readU16LE(p);
-            else if (t == "short" || t == "int16") { i16 v; std::memcpy(&v, p, 2); outV = v; }
-            else if (t == "uint" || t == "uint32") outV = readU32LE(p);
-            else { i32 v; std::memcpy(&v, p, 4); outV = v; }
+            if (t == "float" || t == "float32") {
+                if (isBigEndian) outV = readF32BE(p);
+                else { f32 v; std::memcpy(&v, p, 4); outV = v; }
+            } else if (t == "double" || t == "float64") {
+                if (isBigEndian) outV = readF64BE(p);
+                else { f64 v; std::memcpy(&v, p, 8); outV = v; }
+            } else if (t == "uchar" || t == "uint8") {
+                outV = *p;
+            } else if (t == "char" || t == "int8") {
+                outV = static_cast<i8>(*p);
+            } else if (t == "ushort" || t == "uint16") {
+                outV = isBigEndian ? readU16BE(p) : readU16LE(p);
+            } else if (t == "short" || t == "int16") {
+                const u16 u = isBigEndian ? readU16BE(p) : readU16LE(p);
+                outV = static_cast<i16>(u);
+            } else if (t == "uint" || t == "uint32") {
+                outV = isBigEndian ? readU32BE(p) : readU32LE(p);
+            } else {
+                const u32 u = isBigEndian ? readU32BE(p) : readU32LE(p);
+                outV = static_cast<i32>(u);
+            }
             return true;
         };
         for (u32 v = 0; v < vertCount; ++v) {
@@ -426,48 +452,206 @@ bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMes
 }
 
 // =============================================================================
-// 2. VTK (Legacy ASCII POLYDATA Import)
+// 2. VTK (Legacy ASCII & BINARY POLYDATA Import, VTK 3.0..5.1 OFFSETS/CONNECTIVITY!)
 // =============================================================================
 
 bool importVtkBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                     bool merge, f64 mmToSceneScale, std::string* outError) {
     outResult = MeshImportResult{};
-    std::istringstream ss(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     CanonicalMesh cm{};
-    std::string tok;
-    while (ss >> tok) {
-        if (tok == "POINTS") {
-            u32 n = 0; std::string dtype;
-            ss >> n >> dtype;
-            cm.positions.resize(n);
-            for (u32 i = 0; i < n; ++i) {
-                f64 x = 0, y = 0, z = 0;
-                ss >> x >> y >> z;
-                cm.positions[i] = {static_cast<f32>(x * mmToSceneScale), static_cast<f32>(y * mmToSceneScale), static_cast<f32>(z * mmToSceneScale)};
+
+    auto readLineAt = [&](size_t& off, std::string& outLine) -> bool {
+        if (off >= bytes.size()) return false;
+        size_t nl = off;
+        while (nl < bytes.size() && bytes[nl] != '\n') ++nl;
+        outLine.assign(reinterpret_cast<const char*>(bytes.data() + off), nl - off);
+        if (!outLine.empty() && outLine.back() == '\r') outLine.pop_back();
+        off = (nl < bytes.size()) ? (nl + 1) : bytes.size();
+        return true;
+    };
+    auto trimCopy = [](std::string s) {
+        size_t a = 0; while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        size_t b = s.size(); while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        return s.substr(a, b - a);
+    };
+    auto emitPoly = [&](const std::vector<u32>& ids, bool isStrip) {
+        const u32 vc = static_cast<u32>(cm.positions.size());
+        const size_t k = ids.size();
+        if (!isStrip) {
+            for (size_t j = 1; j + 1 < k; ++j) {
+                if (ids[0] < vc && ids[j] < vc && ids[j + 1] < vc) {
+                    cm.indices.push_back(ids[0]); cm.indices.push_back(ids[j]); cm.indices.push_back(ids[j + 1]);
+                }
             }
-        } else if (tok == "POLYGONS" || tok == "TRIANGLE_STRIPS") {
-            const bool isStrip = (tok == "TRIANGLE_STRIPS");
-            u32 count = 0, totalInts = 0;
-            ss >> count >> totalInts;
-            const u32 vc = static_cast<u32>(cm.positions.size());
-            for (u32 p = 0; p < count; ++p) {
-                u32 k = 0;
-                if (!(ss >> k)) break;
-                std::vector<u32> ids(k);
-                for (u32 j = 0; j < k; ++j) ss >> ids[j];
-                if (!isStrip) {
-                    for (u32 j = 1; j + 1 < k; ++j) {
-                        if (ids[0] < vc && ids[j] < vc && ids[j + 1] < vc) {
-                            cm.indices.push_back(ids[0]); cm.indices.push_back(ids[j]); cm.indices.push_back(ids[j + 1]);
+        } else {
+            for (size_t j = 0; j + 2 < k; ++j) {
+                const u32 a = ids[j], b = ids[(j & 1) ? j + 2 : j + 1], c = ids[(j & 1) ? j + 1 : j + 2];
+                if (a < vc && b < vc && c < vc) {
+                    cm.indices.push_back(a); cm.indices.push_back(b); cm.indices.push_back(c);
+                }
+            }
+        }
+    };
+
+    // Inspect legacy VTK 4-line header to detect ASCII vs BINARY
+    size_t hdrOff = 0;
+    std::string l0, l1, l2;
+    bool isBinary = false;
+    if (readLineAt(hdrOff, l0) && readLineAt(hdrOff, l1) && readLineAt(hdrOff, l2)) {
+        const std::string fmt = trimCopy(l2);
+        if (fmt == "BINARY") isBinary = true;
+    }
+
+    if (isBinary) {
+        size_t off = hdrOff;
+        auto readBeInt = [&](std::string_view dt, size_t& p, u64& outV) -> bool {
+            std::string lt(dt);
+            for (char& c : lt) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lt == "vtktypeint64" || lt == "long" || lt == "unsigned_long" || lt == "int64" || lt == "uint64") {
+                if (p + 8 > bytes.size()) return false;
+                outV = readU64BE(bytes.data() + p); p += 8; return true;
+            }
+            if (lt == "short" || lt == "unsigned_short" || lt == "int16" || lt == "uint16") {
+                if (p + 2 > bytes.size()) return false;
+                outV = readU16BE(bytes.data() + p); p += 2; return true;
+            }
+            if (lt == "char" || lt == "unsigned_char" || lt == "int8" || lt == "uint8") {
+                if (p + 1 > bytes.size()) return false;
+                outV = bytes[p++]; return true;
+            }
+            if (p + 4 > bytes.size()) return false;
+            outV = readU32BE(bytes.data() + p); p += 4; return true;
+        };
+        auto skipLeadingNewlines = [&](size_t& p) {
+            while (p < bytes.size() && (bytes[p] == '\n' || bytes[p] == '\r')) ++p;
+        };
+
+        std::string line;
+        while (off < bytes.size()) {
+            skipLeadingNewlines(off);
+            if (!readLineAt(off, line)) break;
+            std::istringstream ls(line);
+            std::string kw;
+            if (!(ls >> kw)) continue;
+            if (kw == "POINTS") {
+                u32 n = 0; std::string dtype;
+                if (!(ls >> n >> dtype)) break;
+                for (char& c : dtype) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const bool isDouble = (dtype == "double" || dtype == "float64");
+                const size_t stride = isDouble ? 8u : 4u;
+                if (off + static_cast<size_t>(n) * 3u * stride > bytes.size()) break;
+                cm.positions.resize(n);
+                for (u32 i = 0; i < n; ++i) {
+                    const f64 x = isDouble ? readF64BE(bytes.data() + off)              : static_cast<f64>(readF32BE(bytes.data() + off));
+                    const f64 y = isDouble ? readF64BE(bytes.data() + off + stride)     : static_cast<f64>(readF32BE(bytes.data() + off + stride));
+                    const f64 z = isDouble ? readF64BE(bytes.data() + off + stride * 2) : static_cast<f64>(readF32BE(bytes.data() + off + stride * 2));
+                    off += stride * 3u;
+                    cm.positions[i] = {static_cast<f32>(x * mmToSceneScale), static_cast<f32>(y * mmToSceneScale), static_cast<f32>(z * mmToSceneScale)};
+                }
+            } else if (kw == "POLYGONS" || kw == "TRIANGLE_STRIPS") {
+                const bool isStrip = (kw == "TRIANGLE_STRIPS");
+                u32 count = 0, totalInts = 0;
+                if (!(ls >> count >> totalInts)) break;
+                // Check for VTK 5.1 OFFSETS / CONNECTIVITY encoding vs VTK <= 4.2 flat big-endian int32 stream
+                const size_t savedOff = off;
+                std::string peekLine;
+                if (readLineAt(off, peekLine)) {
+                    std::istringstream ps(peekLine);
+                    std::string subKw, offType;
+                    if ((ps >> subKw >> offType) && subKw == "OFFSETS") {
+                        // VTK 5.1: count is number of offset entries (numCells + 1), totalInts is connectivity count
+                        std::vector<u64> offsets(count);
+                        bool ok = true;
+                        for (u32 i = 0; i < count; ++i) {
+                            if (!readBeInt(offType, off, offsets[i])) { ok = false; break; }
+                        }
+                        skipLeadingNewlines(off);
+                        std::string connLine;
+                        std::string connKw, connType;
+                        if (ok && readLineAt(off, connLine)) {
+                            std::istringstream cs(connLine);
+                            if ((cs >> connKw >> connType) && connKw == "CONNECTIVITY") {
+                                std::vector<u32> conn(totalInts);
+                                for (u32 i = 0; i < totalInts; ++i) {
+                                    u64 v = 0;
+                                    if (!readBeInt(connType, off, v)) { ok = false; break; }
+                                    conn[i] = static_cast<u32>(v);
+                                }
+                                if (ok && offsets.size() >= 2) {
+                                    for (size_t c = 0; c + 1 < offsets.size(); ++c) {
+                                        const u64 a = offsets[c], b = offsets[c + 1];
+                                        if (b > a && b <= conn.size()) {
+                                            std::vector<u32> ids(conn.begin() + static_cast<ptrdiff_t>(a),
+                                                                 conn.begin() + static_cast<ptrdiff_t>(b));
+                                            emitPoly(ids, isStrip);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // VTK <= 4.2 binary POLYGONS: `totalInts` big-endian int32s
+                off = savedOff;
+                if (off + static_cast<size_t>(totalInts) * 4u > bytes.size()) break;
+                size_t endOff = off + static_cast<size_t>(totalInts) * 4u;
+                for (u32 p = 0; p < count && off + 4 <= endOff; ++p) {
+                    const u32 k = readU32BE(bytes.data() + off); off += 4;
+                    if (off + static_cast<size_t>(k) * 4u > endOff) break;
+                    std::vector<u32> ids(k);
+                    for (u32 j = 0; j < k; ++j) { ids[j] = readU32BE(bytes.data() + off); off += 4; }
+                    emitPoly(ids, isStrip);
+                }
+                off = endOff;
+            }
+        }
+    } else {
+        std::istringstream ss(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        std::string tok;
+        while (ss >> tok) {
+            if (tok == "POINTS") {
+                u32 n = 0; std::string dtype;
+                ss >> n >> dtype;
+                cm.positions.resize(n);
+                for (u32 i = 0; i < n; ++i) {
+                    f64 x = 0, y = 0, z = 0;
+                    ss >> x >> y >> z;
+                    cm.positions[i] = {static_cast<f32>(x * mmToSceneScale), static_cast<f32>(y * mmToSceneScale), static_cast<f32>(z * mmToSceneScale)};
+                }
+            } else if (tok == "POLYGONS" || tok == "TRIANGLE_STRIPS") {
+                const bool isStrip = (tok == "TRIANGLE_STRIPS");
+                u32 count = 0, totalInts = 0;
+                ss >> count >> totalInts;
+                const auto posAfter = ss.tellg();
+                std::string peekTok;
+                if ((ss >> peekTok) && peekTok == "OFFSETS") {
+                    std::string offType; ss >> offType;
+                    std::vector<u64> offsets(count);
+                    for (u32 i = 0; i < count; ++i) ss >> offsets[i];
+                    std::string connKw, connType;
+                    if ((ss >> connKw >> connType) && connKw == "CONNECTIVITY") {
+                        std::vector<u32> conn(totalInts);
+                        for (u32 i = 0; i < totalInts; ++i) ss >> conn[i];
+                        for (size_t c = 0; c + 1 < offsets.size(); ++c) {
+                            const u64 a = offsets[c], b = offsets[c + 1];
+                            if (b > a && b <= conn.size()) {
+                                std::vector<u32> ids(conn.begin() + static_cast<ptrdiff_t>(a),
+                                                     conn.begin() + static_cast<ptrdiff_t>(b));
+                                emitPoly(ids, isStrip);
+                            }
                         }
                     }
                 } else {
-                    for (u32 j = 0; j + 2 < k; ++j) {
-                        const u32 a = ids[j], b = ids[(j & 1) ? j + 2 : j + 1], c = ids[(j & 1) ? j + 1 : j + 2];
-                        if (a < vc && b < vc && c < vc) {
-                            cm.indices.push_back(a); cm.indices.push_back(b); cm.indices.push_back(c);
-                        }
+                    ss.clear();
+                    ss.seekg(posAfter);
+                    for (u32 p = 0; p < count; ++p) {
+                        u32 k = 0;
+                        if (!(ss >> k)) break;
+                        std::vector<u32> ids(k);
+                        for (u32 j = 0; j < k; ++j) ss >> ids[j];
+                        emitPoly(ids, isStrip);
                     }
                 }
             }
@@ -482,73 +666,183 @@ bool importVtkBytes(std::span<const u8> bytes, const std::string& name, SceneSto
 }
 
 // =============================================================================
-// 3. 3MF (Native ZIP + XML 3D/3dmodel.model Import & Export)
+// 3. 3MF (ZIP Central Directory + Streamed Data Descriptors + <build>/<components> + Production Ext!)
 // =============================================================================
+
+namespace {
+
+struct ThreeMfAffine {
+    // 3MF row-major 3x4 affine: [x' y' z'] = [x y z 1] * M
+    f64 m[12] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
+    Vec3d transformPoint(Vec3d p) const {
+        return {
+            p.x * m[0] + p.y * m[3] + p.z * m[6] + m[9],
+            p.x * m[1] + p.y * m[4] + p.z * m[7] + m[10],
+            p.x * m[2] + p.y * m[5] + p.z * m[8] + m[11]
+        };
+    }
+    f64 det3x3() const {
+        return m[0] * (m[4] * m[8] - m[5] * m[7])
+             - m[1] * (m[3] * m[8] - m[5] * m[6])
+             + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    }
+    // Row-vector composition: (p * A) * B
+    static ThreeMfAffine mul(const ThreeMfAffine& a, const ThreeMfAffine& b) {
+        ThreeMfAffine r{};
+        for (int row = 0; row < 3; ++row) {
+            for (int col = 0; col < 3; ++col) {
+                r.m[row * 3 + col] = a.m[row * 3 + 0] * b.m[0 * 3 + col]
+                                   + a.m[row * 3 + 1] * b.m[1 * 3 + col]
+                                   + a.m[row * 3 + 2] * b.m[2 * 3 + col];
+            }
+        }
+        r.m[9]  = a.m[9] * b.m[0] + a.m[10] * b.m[3] + a.m[11] * b.m[6] + b.m[9];
+        r.m[10] = a.m[9] * b.m[1] + a.m[10] * b.m[4] + a.m[11] * b.m[7] + b.m[10];
+        r.m[11] = a.m[9] * b.m[2] + a.m[10] * b.m[5] + a.m[11] * b.m[8] + b.m[11];
+        return r;
+    }
+};
+
+ThreeMfAffine parse3mfTransform(const std::string& s) {
+    ThreeMfAffine t{};
+    if (s.empty()) return t;
+    f64 vals[12]{};
+    int n = 0;
+    const char* p = s.c_str();
+    while (*p && n < 12) {
+        while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        const f64 v = std::strtod(p, &end);
+        if (end == p || !std::isfinite(v)) break;
+        vals[n++] = v;
+        p = end;
+    }
+    if (n == 12) {
+        for (int i = 0; i < 12; ++i) t.m[i] = vals[i];
+    }
+    return t;
+}
+
+std::string normalizeZipPath(std::string p) {
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+        else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    while (!p.empty() && p.front() == '/') p.erase(p.begin());
+    return p;
+}
+
+} // namespace
 
 bool import3mfBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                     bool merge, f64 mmToSceneScale, std::string* outError) {
     outResult = MeshImportResult{};
-    // Locate 3D/3dmodel.model (or any .model entry) inside ZIP local headers (0x04034B50)
-    std::string modelXml;
-    size_t at = 0;
-    while (at + 30 <= bytes.size()) {
-        if (readU32LE(bytes.data() + at) != 0x04034B50u) { ++at; continue; }
-        const u16 method  = readU16LE(bytes.data() + at + 8);
-        const u32 compSz  = readU32LE(bytes.data() + at + 18);
-        const u16 nameLen = readU16LE(bytes.data() + at + 26);
-        const u16 extLen  = readU16LE(bytes.data() + at + 28);
-        const size_t nameStart = at + 30;
-        const size_t dataStart = nameStart + nameLen + extLen;
-        if (dataStart > bytes.size()) break;
-        std::string entryName(reinterpret_cast<const char*>(bytes.data() + nameStart), nameLen);
-        for (char& c : entryName) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
+    // Extract ZIP entries using the authoritative Central Directory (supports streamed Data Descriptors where local compSz == 0!)
+    std::unordered_map<std::string, std::string> zipTextFiles;
+    auto extractEntry = [&](const std::string& rawName, u16 method, u32 compSz, size_t localOff) {
+        if (localOff + 30 > bytes.size() || readU32LE(bytes.data() + localOff) != 0x04034B50u) return;
+        const u16 lNameLen = readU16LE(bytes.data() + localOff + 26);
+        const u16 lExtLen  = readU16LE(bytes.data() + localOff + 28);
+        const size_t dataStart = localOff + 30 + lNameLen + lExtLen;
+        if (dataStart > bytes.size()) return;
+        const std::string norm = normalizeZipPath(rawName);
+        if (!norm.ends_with(".model") && !norm.ends_with(".rels")) return;
         const size_t avail = std::min<size_t>(compSz, bytes.size() - dataStart);
-        if (entryName.ends_with(".model")) {
-            if (method == 0u) {
-                modelXml.assign(reinterpret_cast<const char*>(bytes.data() + dataStart), avail);
-                break;
-            } else if (method == 8u) {
-                std::vector<u8> dec;
-                if (rawDeflateDecompress(bytes.subspan(dataStart, avail), dec)) {
-                    modelXml.assign(reinterpret_cast<const char*>(dec.data()), dec.size());
+        if (method == 0u) {
+            zipTextFiles[norm] = std::string(reinterpret_cast<const char*>(bytes.data() + dataStart), avail);
+        } else if (method == 8u) {
+            std::vector<u8> dec;
+            if (rawDeflateDecompress(bytes.subspan(dataStart, avail), dec)) {
+                zipTextFiles[norm] = std::string(reinterpret_cast<const char*>(dec.data()), dec.size());
+            }
+        }
+    };
+
+    bool usedCentralDir = false;
+    if (bytes.size() >= 22) {
+        const size_t minSearch = (bytes.size() > 65558) ? (bytes.size() - 65558) : 0;
+        for (size_t i = bytes.size() - 22; ; --i) {
+            if (readU32LE(bytes.data() + i) == 0x06054B50u) {
+                const u16 cdEntries = readU16LE(bytes.data() + i + 10);
+                const u32 cdSize    = readU32LE(bytes.data() + i + 12);
+                const u32 cdOffset  = readU32LE(bytes.data() + i + 16);
+                if (cdOffset <= bytes.size() && static_cast<size_t>(cdOffset) + cdSize <= bytes.size()) {
+                    size_t at = cdOffset;
+                    for (u32 e = 0; e < cdEntries && at + 46 <= bytes.size(); ++e) {
+                        if (readU32LE(bytes.data() + at) != 0x02014B50u) break;
+                        const u16 method  = readU16LE(bytes.data() + at + 10);
+                        const u32 compSz  = readU32LE(bytes.data() + at + 20);
+                        const u16 nameLen = readU16LE(bytes.data() + at + 28);
+                        const u16 extLen  = readU16LE(bytes.data() + at + 30);
+                        const u16 cmtLen  = readU16LE(bytes.data() + at + 32);
+                        const u32 locOff  = readU32LE(bytes.data() + at + 42);
+                        if (at + 46 + nameLen > bytes.size()) break;
+                        std::string ename(reinterpret_cast<const char*>(bytes.data() + at + 46), nameLen);
+                        extractEntry(ename, method, compSz, locOff);
+                        at += 46 + nameLen + extLen + cmtLen;
+                    }
+                    usedCentralDir = true;
                     break;
                 }
             }
+            if (i == minSearch) break;
         }
-        at = dataStart + (compSz > 0 ? avail : 1);
+    }
+    if (!usedCentralDir) {
+        // Fallback local header scan if EOCD missing
+        size_t at = 0;
+        while (at + 30 <= bytes.size()) {
+            if (readU32LE(bytes.data() + at) != 0x04034B50u) { ++at; continue; }
+            const u16 method  = readU16LE(bytes.data() + at + 8);
+            const u32 compSz  = readU32LE(bytes.data() + at + 18);
+            const u16 nameLen = readU16LE(bytes.data() + at + 26);
+            const u16 extLen  = readU16LE(bytes.data() + at + 28);
+            const size_t dataStart = at + 30 + nameLen + extLen;
+            if (dataStart > bytes.size()) break;
+            std::string ename(reinterpret_cast<const char*>(bytes.data() + at + 30), nameLen);
+            extractEntry(ename, method, compSz, at);
+            at = dataStart + (compSz > 0 ? std::min<size_t>(compSz, bytes.size() - dataStart) : 1);
+        }
     }
 
-    if (modelXml.empty()) {
+    // Resolve root .model path from _rels/.rels (3MF Core Specification), fallback to 3d/3dmodel.model or first .model
+    std::string rootModelPath;
+    if (auto it = zipTextFiles.find("_rels/.rels"); it != zipTextFiles.end()) {
+        const std::string& rels = it->second;
+        size_t rp = 0;
+        while (rp < rels.size()) {
+            size_t lt = rels.find('<', rp); if (lt == std::string::npos) break;
+            size_t gt = rels.find('>', lt); if (gt == std::string::npos) break;
+            std::string_view tag(rels.data() + lt + 1, gt - lt - 1);
+            rp = gt + 1;
+            if (tag.starts_with("Relationship") || tag.starts_with("relationship")) {
+                std::string type, target;
+                extractXmlAttr(tag, "Type", type);
+                extractXmlAttr(tag, "Target", target);
+                if (target.empty()) extractXmlAttr(tag, "target", target);
+                std::string normT = normalizeZipPath(target);
+                if (normT.ends_with(".model") && zipTextFiles.contains(normT)) {
+                    rootModelPath = normT;
+                    if (type.find("3dmodel") != std::string::npos) break;
+                }
+            }
+        }
+    }
+    if (rootModelPath.empty()) {
+        if (zipTextFiles.contains("3d/3dmodel.model")) rootModelPath = "3d/3dmodel.model";
+        else {
+            for (const auto& [k, v] : zipTextFiles) {
+                if (k.ends_with(".model")) { rootModelPath = k; break; }
+            }
+        }
+    }
+    if (rootModelPath.empty() || !zipTextFiles.contains(rootModelPath)) {
         if (outError) *outError = "3MF archive missing valid 3D model XML";
         return false;
     }
-
-    // Determine physical unit multiplier -> mm -> scene units (3MF uses Z-up; map Z-up -> Y-up!)
-    f64 unitToMm = 1.0;
-    if (size_t mp = modelXml.find("<model"); mp != std::string::npos) {
-        size_t me = modelXml.find('>', mp);
-        std::string uStr;
-        if (me != std::string::npos && extractXmlAttr(std::string_view(modelXml).substr(mp, me - mp), "unit", uStr)) {
-            if (uStr == "meter") unitToMm = 1000.0;
-            else if (uStr == "centimeter") unitToMm = 10.0;
-            else if (uStr == "inch") unitToMm = 25.4;
-            else if (uStr == "micron") unitToMm = 0.001;
-        }
-    }
-    const f64 sc = unitToMm * mmToSceneScale;
-
-    // Parse <basematerials> colors & multi-part <object> assemblies!
-    struct ThreeMfPart {
-        std::string   name;
-        i32           matIdx = -1;
-        CanonicalMesh mesh;
-    };
-    std::vector<u32> baseColors;
-    std::vector<std::string> baseNames;
-    std::vector<ThreeMfPart> parts;
-    ThreeMfPart* curPart = nullptr;
 
     auto parseHexColor = [](const std::string& hex) -> u32 {
         if (hex.size() < 7 || hex[0] != '#') return packRgba8(180, 180, 180, 255);
@@ -564,57 +858,198 @@ bool import3mfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         return packRgba8(static_cast<u8>(r), static_cast<u8>(g), static_cast<u8>(b), 255u);
     };
 
-    size_t pos = 0;
-    while (pos < modelXml.size()) {
-        size_t lt = modelXml.find('<', pos);
-        if (lt == std::string::npos) break;
-        size_t gt = modelXml.find('>', lt);
-        if (gt == std::string::npos) break;
-        std::string_view tag(modelXml.data() + lt + 1, gt - lt - 1);
-        pos = gt + 1;
+    struct ThreeMfCompRef {
+        std::string   objectId;
+        std::string   partPath; // Optional Production Extension p:path
+        ThreeMfAffine transform{};
+    };
+    struct ThreeMfObjDef {
+        std::string                 id;
+        std::string                 name;
+        i32                         matIdx = -1;
+        std::vector<Vec3d>          rawVertsZUp;
+        std::vector<u32>            indices;
+        std::vector<ThreeMfCompRef> components;
+    };
+    struct ThreeMfDoc {
+        f64                                          unitToMm = 1.0;
+        std::vector<std::string>                     objOrder;
+        std::unordered_map<std::string, ThreeMfObjDef> objects;
+        std::vector<ThreeMfCompRef>                  buildItems;
+    };
 
-        if (tag.starts_with("base ")) {
-            std::string col, bn;
-            extractXmlAttr(tag, "displaycolor", col);
-            extractXmlAttr(tag, "name", bn);
-            baseColors.push_back(parseHexColor(col));
-            baseNames.push_back(bn.empty() ? ("3MF_Mat_" + std::to_string(baseColors.size())) : bn);
-        } else if (tag.starts_with("object ")) {
-            ThreeMfPart pt{};
-            std::string oname;
-            extractXmlAttr(tag, "name", oname);
-            pt.name = oname.empty() ? ("Part_" + std::to_string(parts.size() + 1)) : oname;
-            std::string pidx;
-            if (extractXmlAttr(tag, "pindex", pidx)) pt.matIdx = std::atoi(pidx.c_str());
-            parts.push_back(std::move(pt));
-            curPart = &parts.back();
-        } else if (tag.starts_with("/object")) {
-            curPart = nullptr;
-        } else if (tag.starts_with("vertex ")) {
-            if (!curPart) {
-                parts.push_back({name.empty() ? "3MF_Model" : name, -1, {}});
-                curPart = &parts.back();
+    std::vector<u32> baseColors;
+    std::vector<std::string> baseNames;
+    std::unordered_map<std::string, ThreeMfDoc> docs;
+
+    auto parseModelDoc = [&](const std::string& pathKey, const std::string& xml) -> ThreeMfDoc {
+        ThreeMfDoc doc{};
+        if (size_t mp = xml.find("<model"); mp != std::string::npos) {
+            size_t me = xml.find('>', mp);
+            std::string uStr;
+            if (me != std::string::npos && extractXmlAttr(std::string_view(xml).substr(mp, me - mp), "unit", uStr)) {
+                if (uStr == "meter") doc.unitToMm = 1000.0;
+                else if (uStr == "centimeter") doc.unitToMm = 10.0;
+                else if (uStr == "inch") doc.unitToMm = 25.4;
+                else if (uStr == "foot") doc.unitToMm = 304.8;
+                else if (uStr == "micron") doc.unitToMm = 0.001;
             }
-            const f64 x = extractXmlDouble(tag, "x") * sc;
-            const f64 y = extractXmlDouble(tag, "y") * sc;
-            const f64 z = extractXmlDouble(tag, "z") * sc;
-            // 3MF Z-up -> Frame Y-up: (x, z, -y)
-            curPart->mesh.positions.push_back({static_cast<f32>(x), static_cast<f32>(z), static_cast<f32>(-y)});
-        } else if (tag.starts_with("triangle ") && curPart) {
-            const u32 v1 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v1"))));
-            const u32 v2 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v2"))));
-            const u32 v3 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v3"))));
-            if (v1 < curPart->mesh.positions.size() && v2 < curPart->mesh.positions.size() && v3 < curPart->mesh.positions.size()) {
-                curPart->mesh.indices.push_back(v1); curPart->mesh.indices.push_back(v2); curPart->mesh.indices.push_back(v3);
+        }
+        ThreeMfObjDef* curObj = nullptr;
+        bool inBuild = false;
+        size_t pos = 0;
+        while (pos < xml.size()) {
+            size_t lt = xml.find('<', pos); if (lt == std::string::npos) break;
+            size_t gt = xml.find('>', lt); if (gt == std::string::npos) break;
+            std::string_view tag(xml.data() + lt + 1, gt - lt - 1);
+            pos = gt + 1;
+            // Strip optional namespace prefix on element name (e.g. m:object)
+            std::string_view elName = tag;
+            size_t sp = 0;
+            while (sp < elName.size() && !std::isspace(static_cast<unsigned char>(elName[sp])) && elName[sp] != '/') ++sp;
+            elName = elName.substr(0, sp);
+            if (size_t col = elName.find(':'); col != std::string_view::npos && !elName.starts_with("/")) {
+                elName = elName.substr(col + 1);
             }
+
+            if (elName == "base") {
+                std::string col, bn;
+                extractXmlAttr(tag, "displaycolor", col);
+                extractXmlAttr(tag, "name", bn);
+                baseColors.push_back(parseHexColor(col));
+                baseNames.push_back(bn.empty() ? ("3MF_Mat_" + std::to_string(baseColors.size())) : bn);
+            } else if (elName == "object") {
+                ThreeMfObjDef obj{};
+                extractXmlAttr(tag, "id", obj.id);
+                if (obj.id.empty()) obj.id = std::to_string(doc.objOrder.size() + 1);
+                extractXmlAttr(tag, "name", obj.name);
+                std::string pidx;
+                if (extractXmlAttr(tag, "pindex", pidx)) obj.matIdx = std::atoi(pidx.c_str());
+                doc.objOrder.push_back(obj.id);
+                doc.objects[obj.id] = std::move(obj);
+                curObj = &doc.objects[doc.objOrder.back()];
+            } else if (elName == "/object") {
+                curObj = nullptr;
+            } else if (elName == "vertex") {
+                if (!curObj) {
+                    const std::string fid = "auto_0";
+                    doc.objOrder.push_back(fid);
+                    doc.objects[fid] = ThreeMfObjDef{fid, name.empty() ? "3MF_Model" : name, -1, {}, {}, {}};
+                    curObj = &doc.objects[fid];
+                }
+                curObj->rawVertsZUp.push_back({
+                    extractXmlDouble(tag, "x"),
+                    extractXmlDouble(tag, "y"),
+                    extractXmlDouble(tag, "z")
+                });
+            } else if (elName == "triangle" && curObj) {
+                const u32 v1 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v1"))));
+                const u32 v2 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v2"))));
+                const u32 v3 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v3"))));
+                if (v1 < curObj->rawVertsZUp.size() && v2 < curObj->rawVertsZUp.size() && v3 < curObj->rawVertsZUp.size()) {
+                    curObj->indices.push_back(v1); curObj->indices.push_back(v2); curObj->indices.push_back(v3);
+                }
+            } else if (elName == "component" && curObj) {
+                ThreeMfCompRef cr{};
+                extractXmlAttr(tag, "objectid", cr.objectId);
+                std::string pth, tf;
+                if (!extractXmlAttr(tag, "p:path", pth)) extractXmlAttr(tag, "path", pth);
+                if (!pth.empty()) cr.partPath = normalizeZipPath(pth);
+                if (extractXmlAttr(tag, "transform", tf)) cr.transform = parse3mfTransform(tf);
+                if (!cr.objectId.empty()) curObj->components.push_back(std::move(cr));
+            } else if (elName == "build") {
+                inBuild = true;
+            } else if (elName == "/build") {
+                inBuild = false;
+            } else if (elName == "item" && inBuild) {
+                ThreeMfCompRef itm{};
+                extractXmlAttr(tag, "objectid", itm.objectId);
+                std::string pth, tf;
+                if (!extractXmlAttr(tag, "p:path", pth)) extractXmlAttr(tag, "path", pth);
+                if (!pth.empty()) itm.partPath = normalizeZipPath(pth);
+                if (extractXmlAttr(tag, "transform", tf)) itm.transform = parse3mfTransform(tf);
+                if (!itm.objectId.empty()) doc.buildItems.push_back(std::move(itm));
+            }
+        }
+        (void)pathKey;
+        return doc;
+    };
+
+    for (const auto& [pathKey, xmlStr] : zipTextFiles) {
+        if (pathKey.ends_with(".model")) {
+            docs[pathKey] = parseModelDoc(pathKey, xmlStr);
         }
     }
 
-    // Keep only non-empty parts
+    struct ThreeMfPart {
+        std::string   name;
+        i32           matIdx = -1;
+        CanonicalMesh mesh;
+    };
     std::vector<ThreeMfPart> validParts;
-    for (auto& pt : parts) {
-        if (!pt.mesh.positions.empty() && pt.mesh.indices.size() >= 3) validParts.push_back(std::move(pt));
+    const f64 rootSc = docs[rootModelPath].unitToMm * mmToSceneScale;
+
+    auto emitObjectInstance = [&](auto& self,
+                                  const std::string& docKey,
+                                  const std::string& objId,
+                                  const ThreeMfAffine& xf,
+                                  const std::string& inheritedName,
+                                  int depth) -> void {
+        if (depth > 16) return;
+        auto dit = docs.find(docKey);
+        if (dit == docs.end()) return;
+        auto oit = dit->second.objects.find(objId);
+        if (oit == dit->second.objects.end()) return;
+        const ThreeMfObjDef& obj = oit->second;
+        const std::string effName = !obj.name.empty() ? obj.name
+                                  : (!inheritedName.empty() ? inheritedName : ("Part_" + std::to_string(validParts.size() + 1)));
+        const f64 sc = dit->second.unitToMm * mmToSceneScale;
+
+        if (!obj.rawVertsZUp.empty() && obj.indices.size() >= 3) {
+            ThreeMfPart pt{};
+            pt.name   = effName;
+            pt.matIdx = obj.matIdx;
+            pt.mesh.positions.reserve(obj.rawVertsZUp.size());
+            for (const Vec3d& rv : obj.rawVertsZUp) {
+                const Vec3d tv = xf.transformPoint(rv);
+                // 3MF Z-up -> Frame Y-up: (x, z, -y)
+                pt.mesh.positions.push_back({
+                    static_cast<f32>(tv.x * sc),
+                    static_cast<f32>(tv.z * sc),
+                    static_cast<f32>(-tv.y * sc)
+                });
+            }
+            const bool flipWinding = (xf.det3x3() < 0.0);
+            pt.mesh.indices.reserve(obj.indices.size());
+            for (size_t t = 0; t + 2 < obj.indices.size(); t += 3) {
+                pt.mesh.indices.push_back(obj.indices[t + 0]);
+                pt.mesh.indices.push_back(obj.indices[t + (flipWinding ? 2 : 1)]);
+                pt.mesh.indices.push_back(obj.indices[t + (flipWinding ? 1 : 2)]);
+            }
+            validParts.push_back(std::move(pt));
+        }
+        for (const auto& cr : obj.components) {
+            const std::string nextDoc = cr.partPath.empty() ? docKey : cr.partPath;
+            const ThreeMfAffine combined = ThreeMfAffine::mul(cr.transform, xf);
+            self(self, nextDoc, cr.objectId, combined, effName, depth + 1);
+        }
+    };
+
+    const ThreeMfDoc& rootDoc = docs[rootModelPath];
+    if (!rootDoc.buildItems.empty()) {
+        for (const auto& itm : rootDoc.buildItems) {
+            const std::string targetDoc = itm.partPath.empty() ? rootModelPath : itm.partPath;
+            emitObjectInstance(emitObjectInstance, targetDoc, itm.objectId, itm.transform, "", 0);
+        }
     }
+    if (validParts.empty()) {
+        // Fallback: emit all mesh objects directly if <build> was omitted or referenced missing IDs
+        for (const auto& oid : rootDoc.objOrder) {
+            emitObjectInstance(emitObjectInstance, rootModelPath, oid, ThreeMfAffine{}, "", 0);
+        }
+    }
+    (void)rootSc;
+
     if (validParts.empty()) {
         if (outError) *outError = "3MF model contained zero triangles";
         return false;
@@ -924,8 +1359,12 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                     bool merge, f64 mmToSceneScale, std::string* outError) {
     outResult = MeshImportResult{};
     std::string_view xml(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    SplineCageData cage{};
-    cage.version = 4;
+
+    struct SvgPart {
+        std::string    name;
+        SplineCageData cage;
+    };
+    std::vector<SvgPart> parts;
 
     std::vector<SvgMat2D> xformStack(1, SvgMat2D{});
     auto toWorld = [&](Vec2d p, const SvgMat2D& m) -> Vec3d {
@@ -933,15 +1372,14 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         return {q.x * mmToSceneScale, -q.y * mmToSceneScale, 0.0};
     };
 
-    auto addSeg = [&](u32 va, u32 vb, Vec3d ha, Vec3d hb, SplineSequence& seq) {
-        SplineSegment s{};
-        s.id = "e" + std::to_string(cage.nextId++);
-        s.a = va; s.b = vb; s.ha = ha; s.hb = hb; s.sequence = seq.id;
-        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
-        cage.segments.push_back(std::move(s));
-    };
-
-    auto parsePathD = [&](std::string_view d, const SvgMat2D& xf) {
+    auto parsePathD = [&](SplineCageData& cage, std::string_view d, const SvgMat2D& xf) {
+        auto addSeg = [&](u32 va, u32 vb, Vec3d ha, Vec3d hb, SplineSequence& seq) {
+            SplineSegment s{};
+            s.id = "e" + std::to_string(cage.nextId++);
+            s.a = va; s.b = vb; s.ha = ha; s.hb = hb; s.sequence = seq.id;
+            seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+            cage.segments.push_back(std::move(s));
+        };
         size_t i = 0;
         auto skipSep = [&]() {
             while (i < d.size() && (std::isspace(static_cast<unsigned char>(d[i])) || d[i] == ',')) ++i;
@@ -1143,21 +1581,37 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         std::string ownTf;
         if (extractXmlAttr(tag, "transform", ownTf)) localXf = SvgMat2D::mul(localXf, parseSvgTransform(ownTf));
 
-        if (tag.starts_with("path")) {
+        auto tagIs = [&](std::string_view kw) -> bool {
+            return tag.starts_with(kw) &&
+                   (tag.size() == kw.size() || std::isspace(static_cast<unsigned char>(tag[kw.size()])) || tag[kw.size()] == '/');
+        };
+        auto emitShapeD = [&](std::string_view dStr, std::string_view fallbackPrefix) {
+            SplineCageData elemCage{};
+            elemCage.version = 4;
+            parsePathD(elemCage, dStr, localXf);
+            if (!elemCage.vertices.empty()) {
+                std::string elemId;
+                extractXmlAttr(tag, "id", elemId);
+                if (elemId.empty()) elemId = std::string(fallbackPrefix) + "_" + std::to_string(parts.size() + 1);
+                parts.push_back({std::move(elemId), std::move(elemCage)});
+            }
+        };
+
+        if (tagIs("path")) {
             std::string d;
-            if (extractXmlAttr(tag, "d", d)) parsePathD(d, localXf);
-        } else if (tag.starts_with("rect")) {
+            if (extractXmlAttr(tag, "d", d)) emitShapeD(d, "Path");
+        } else if (tagIs("rect")) {
             const f64 x = extractXmlDouble(tag, "x"), y = extractXmlDouble(tag, "y");
             const f64 w = extractXmlDouble(tag, "width"), h = extractXmlDouble(tag, "height");
             if (w > 0 && h > 0) {
                 std::ostringstream ds;
                 ds << "M" << x << "," << y << " L" << (x + w) << "," << y << " L" << (x + w) << "," << (y + h) << " L" << x << "," << (y + h) << " Z";
-                parsePathD(ds.str(), localXf);
+                emitShapeD(ds.str(), "Rect");
             }
-        } else if (tag.starts_with("circle") || tag.starts_with("ellipse")) {
+        } else if (tagIs("circle") || tagIs("ellipse")) {
             const f64 cx = extractXmlDouble(tag, "cx"), cy = extractXmlDouble(tag, "cy");
-            const f64 rx = tag.starts_with("circle") ? extractXmlDouble(tag, "r") : extractXmlDouble(tag, "rx");
-            const f64 ry = tag.starts_with("circle") ? rx : extractXmlDouble(tag, "ry");
+            const f64 rx = tagIs("circle") ? extractXmlDouble(tag, "r") : extractXmlDouble(tag, "rx");
+            const f64 ry = tagIs("circle") ? rx : extractXmlDouble(tag, "ry");
             if (rx > 0 && ry > 0) {
                 const f64 kx = rx * 0.55228475, ky = ry * 0.55228475;
                 std::ostringstream ds;
@@ -1166,15 +1620,15 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                    << " C" << (cx - kx) << "," << (cy + ry) << " " << (cx - rx) << "," << (cy + ky) << " " << (cx - rx) << "," << cy
                    << " C" << (cx - rx) << "," << (cy - ky) << " " << (cx - kx) << "," << (cy - ry) << " " << cx << "," << (cy - ry)
                    << " C" << (cx + kx) << "," << (cy - ry) << " " << (cx + rx) << "," << (cy - ky) << " " << (cx + rx) << "," << cy << " Z";
-                parsePathD(ds.str(), localXf);
+                emitShapeD(ds.str(), tagIs("circle") ? "Circle" : "Ellipse");
             }
-        } else if (tag.starts_with("line")) {
+        } else if (tagIs("line")) {
             const f64 x1 = extractXmlDouble(tag, "x1"), y1 = extractXmlDouble(tag, "y1");
             const f64 x2 = extractXmlDouble(tag, "x2"), y2 = extractXmlDouble(tag, "y2");
             std::ostringstream ds;
             ds << "M" << x1 << "," << y1 << " L" << x2 << "," << y2;
-            parsePathD(ds.str(), localXf);
-        } else if (tag.starts_with("polygon") || tag.starts_with("polyline")) {
+            emitShapeD(ds.str(), "Line");
+        } else if (tagIs("polygon") || tagIs("polyline")) {
             std::string pts;
             if (extractXmlAttr(tag, "points", pts)) {
                 std::vector<f64> nums;
@@ -1192,30 +1646,54 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                     std::ostringstream ds;
                     ds << "M" << nums[0] << "," << nums[1];
                     for (size_t k = 2; k + 1 < nums.size(); k += 2) ds << " L" << nums[k] << "," << nums[k + 1];
-                    if (tag.starts_with("polygon")) ds << " Z";
-                    parsePathD(ds.str(), localXf);
+                    if (tagIs("polygon")) ds << " Z";
+                    emitShapeD(ds.str(), tagIs("polygon") ? "Polygon" : "Polyline");
                 }
             }
         }
     }
 
-    if (cage.vertices.empty()) {
+    if (parts.empty()) {
         if (outError) *outError = "SVG contained no supported contours";
         return false;
     }
 
     if (!merge) scene.clear();
-    EntityCreateDesc desc{};
-    desc.name            = name.empty() ? "SVG_Spline" : name;
-    desc.kind            = EntityKind::Spline;
-    desc.splineData.cage = std::move(cage);
-    desc.localSphere     = spline_edit::computeCageSphere(desc.splineData.cage);
-    const EntityId eid = merge ? scene.createEntityWithUndo(desc, "Import SVG") : scene.createEntity(desc);
-    scene.evaluateHierarchy(jobs);
 
-    outResult.importedEntities = 1;
-    outResult.rootEntities     = {eid};
-    outResult.worldBounds      = spline_edit::computeCageAabb(scene.splineData(eid)->cage);
+    Aabb3f totalBounds{};
+    if (parts.size() == 1) {
+        EntityCreateDesc desc{};
+        desc.name            = !name.empty() ? name : parts[0].name;
+        desc.kind            = EntityKind::Spline;
+        desc.splineData.cage = std::move(parts[0].cage);
+        desc.localSphere     = spline_edit::computeCageSphere(desc.splineData.cage);
+        const EntityId eid   = merge ? scene.createEntityWithUndo(desc, "Import SVG") : scene.createEntity(desc);
+        totalBounds          = spline_edit::computeCageAabb(scene.splineData(eid)->cage);
+        outResult.importedEntities = 1;
+        outResult.rootEntities     = {eid};
+    } else {
+        EntityCreateDesc gd{};
+        gd.name = name.empty() ? "SVG" : name;
+        gd.kind = EntityKind::Group;
+        const EntityId parentGroup = merge ? scene.createEntityWithUndo(gd, "Import SVG") : scene.createEntity(gd);
+        outResult.rootEntities     = {parentGroup};
+        outResult.importedEntities = 1;
+        for (auto& pt : parts) {
+            EntityCreateDesc desc{};
+            desc.name            = pt.name;
+            desc.kind            = EntityKind::Spline;
+            desc.parent          = parentGroup;
+            desc.splineData.cage = std::move(pt.cage);
+            desc.localSphere     = spline_edit::computeCageSphere(desc.splineData.cage);
+            const EntityId eid   = scene.createEntity(desc);
+            const Aabb3f b       = spline_edit::computeCageAabb(scene.splineData(eid)->cage);
+            totalBounds.expand(b.min);
+            totalBounds.expand(b.max);
+            ++outResult.importedEntities;
+        }
+    }
+    scene.evaluateHierarchy(jobs);
+    outResult.worldBounds = totalBounds;
     return true;
 }
 
@@ -1295,217 +1773,672 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
 }
 
 // =============================================================================
-// 5. DXF (ASCII LINE, LWPOLYLINE, CIRCLE, ARC, 3DFACE -> Editable Spline & Mesh!)
+// 5. DXF (ASCII & Binary R12/R13+ LINE, LWPOLYLINE, POLYLINE/VERTEX/SEQEND,
+//    SPLINE ctrl+fit, CIRCLE, ARC, ELLIPSE, HATCH, 3DFACE, SOLID, BLOCKS/INSERT!)
 // =============================================================================
+
+namespace {
+
+struct DxfPair {
+    int         code = 0;
+    std::string str;
+    f64         num  = 0.0;
+    bool        isNum = false;
+};
+
+bool isDxfStringCode(int c) {
+    if (c >= 0 && c <= 9) return true;
+    if (c == 100 || c == 102 || c == 105 || c == 999) return true;
+    if (c >= 300 && c <= 309) return true;
+    if (c >= 320 && c <= 369) return true;
+    if (c >= 390 && c <= 399) return true;
+    if (c >= 410 && c <= 419) return true;
+    if (c >= 430 && c <= 439) return true;
+    if (c >= 470 && c <= 479) return true;
+    if (c == 480 || c == 481) return true;
+    if (c >= 1000 && c <= 1009) return true;
+    return false;
+}
+
+bool isDxfDoubleCode(int c) {
+    return (c >= 10 && c <= 59) || (c >= 110 && c <= 149) || (c >= 210 && c <= 239) ||
+           (c >= 460 && c <= 469) || (c >= 1010 && c <= 1059);
+}
+
+bool isDxfInt16Code(int c) {
+    return (c >= 60 && c <= 79) || (c >= 170 && c <= 179) || (c >= 270 && c <= 289) ||
+           (c >= 370 && c <= 389) || (c >= 400 && c <= 409) || (c >= 1060 && c <= 1070);
+}
+
+bool isDxfInt32Code(int c) {
+    return (c >= 90 && c <= 99) || (c >= 420 && c <= 429) || (c >= 440 && c <= 459) || c == 1071;
+}
+
+bool isDxfInt64Code(int c) {
+    return (c >= 160 && c <= 169);
+}
+
+bool isDxfBoolCode(int c) {
+    return (c >= 290 && c <= 299);
+}
+
+bool isDxfBinaryChunkCode(int c) {
+    return (c >= 310 && c <= 319) || c == 1004;
+}
+
+void tokenizeDxf(std::span<const u8> bytes, std::vector<DxfPair>& outPairs) {
+    outPairs.clear();
+    constexpr std::string_view kBinSig = "AutoCAD Binary DXF";
+    if (bytes.size() > 24 &&
+        std::memcmp(bytes.data(), kBinSig.data(), kBinSig.size()) == 0) {
+        // Skip 22-byte header "AutoCAD Binary DXF\r\n\x1a\0"
+        size_t off = 22;
+        if (bytes[21] != 0) {
+            while (off < bytes.size() && bytes[off] != 0) ++off;
+            if (off < bytes.size()) ++off;
+        }
+        // Auto-detect R12 (1-byte group codes, 0xFF escape -> u16) vs R13+ (2-byte LE group codes)
+        const bool isTwoByteCode = (off + 2 <= bytes.size() && bytes[off] == 0 && bytes[off + 1] == 0);
+        while (off < bytes.size()) {
+            int code = 0;
+            if (isTwoByteCode) {
+                if (off + 2 > bytes.size()) break;
+                code = static_cast<i16>(readU16LE(bytes.data() + off));
+                off += 2;
+            } else {
+                const u8 b = bytes[off++];
+                if (b == 0xFFu) {
+                    if (off + 2 > bytes.size()) break;
+                    code = static_cast<i16>(readU16LE(bytes.data() + off));
+                    off += 2;
+                } else {
+                    code = static_cast<int>(b);
+                }
+            }
+            DxfPair p{};
+            p.code = code;
+            if (isDxfStringCode(code)) {
+                size_t end = off;
+                while (end < bytes.size() && bytes[end] != 0) ++end;
+                p.str.assign(reinterpret_cast<const char*>(bytes.data() + off), end - off);
+                off = (end < bytes.size()) ? (end + 1) : bytes.size();
+            } else if (isDxfDoubleCode(code)) {
+                if (off + 8 > bytes.size()) break;
+                f64 d = 0.0;
+                std::memcpy(&d, bytes.data() + off, 8);
+                off += 8;
+                p.num = std::isfinite(d) ? d : 0.0;
+                p.isNum = true;
+            } else if (isDxfInt16Code(code)) {
+                if (off + 2 > bytes.size()) break;
+                p.num = static_cast<f64>(static_cast<i16>(readU16LE(bytes.data() + off)));
+                off += 2;
+                p.isNum = true;
+            } else if (isDxfInt32Code(code)) {
+                if (off + 4 > bytes.size()) break;
+                p.num = static_cast<f64>(static_cast<i32>(readU32LE(bytes.data() + off)));
+                off += 4;
+                p.isNum = true;
+            } else if (isDxfInt64Code(code)) {
+                if (off + 8 > bytes.size()) break;
+                i64 v = 0;
+                std::memcpy(&v, bytes.data() + off, 8);
+                off += 8;
+                p.num = static_cast<f64>(v);
+                p.isNum = true;
+            } else if (isDxfBoolCode(code)) {
+                if (off + 1 > bytes.size()) break;
+                p.num = static_cast<f64>(bytes[off++]);
+                p.isNum = true;
+            } else if (isDxfBinaryChunkCode(code)) {
+                if (off + 1 > bytes.size()) break;
+                const u8 len = bytes[off++];
+                off = std::min(bytes.size(), off + static_cast<size_t>(len));
+            } else {
+                // Unknown code fallback: treat as null-terminated string
+                size_t end = off;
+                while (end < bytes.size() && bytes[end] != 0) ++end;
+                p.str.assign(reinterpret_cast<const char*>(bytes.data() + off), end - off);
+                off = (end < bytes.size()) ? (end + 1) : bytes.size();
+            }
+            outPairs.push_back(std::move(p));
+            if (code == 0 && outPairs.back().str == "EOF") break;
+        }
+        return;
+    }
+
+    // ASCII DXF
+    std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    size_t pos = 0;
+    auto readLine = [&](std::string& out) -> bool {
+        if (pos >= sv.size()) return false;
+        size_t nl = sv.find('\n', pos);
+        if (nl == std::string_view::npos) nl = sv.size();
+        out.assign(sv.substr(pos, nl - pos));
+        if (!out.empty() && out.back() == '\r') out.pop_back();
+        pos = (nl < sv.size()) ? (nl + 1) : sv.size();
+        return true;
+    };
+    auto trim = [](std::string& s) {
+        size_t a = 0; while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        size_t b = s.size(); while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        if (a > 0 || b < s.size()) s = s.substr(a, b - a);
+    };
+    std::string cLine, vLine;
+    while (readLine(cLine) && readLine(vLine)) {
+        trim(cLine);
+        if (cLine.empty()) continue;
+        DxfPair p{};
+        p.code = std::atoi(cLine.c_str());
+        trim(vLine);
+        p.str = vLine;
+        if (!isDxfStringCode(p.code)) {
+            char* end = nullptr;
+            const f64 d = std::strtod(vLine.c_str(), &end);
+            if (end != vLine.c_str() && std::isfinite(d)) {
+                p.num = d;
+                p.isNum = true;
+            }
+        }
+        outPairs.push_back(std::move(p));
+    }
+}
+
+} // namespace
 
 bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                     bool merge, f64 mmToSceneScale, std::string* outError) {
     outResult = MeshImportResult{};
-    std::istringstream ss(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-    std::string codeLine, valLine;
+    std::vector<DxfPair> pairs;
+    tokenizeDxf(bytes, pairs);
+    if (pairs.empty()) {
+        if (outError) *outError = "DXF contained no supported geometry";
+        return false;
+    }
+
+    // Parse BLOCKS section & ENTITIES section ranges
+    struct DxfBlock {
+        Vec3d  basePt{};
+        size_t startIdx = 0;
+        size_t endIdx   = 0;
+    };
+    std::unordered_map<std::string, DxfBlock> blocks;
+    size_t entStart = 0, entEnd = 0;
+
+    {
+        std::string curSec;
+        bool inBlock = false;
+        std::string blkName;
+        DxfBlock curBlk{};
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            const auto& pr = pairs[i];
+            if (pr.code == 0 && pr.str == "SECTION") {
+                curSec.clear();
+                if (i + 1 < pairs.size() && pairs[i + 1].code == 2) {
+                    curSec = pairs[i + 1].str;
+                    if (curSec == "ENTITIES") entStart = i + 2;
+                }
+                continue;
+            }
+            if (pr.code == 0 && pr.str == "ENDSEC") {
+                if (curSec == "ENTITIES" && entEnd == 0) entEnd = i;
+                inBlock = false;
+                curSec.clear();
+                continue;
+            }
+            if (curSec == "BLOCKS") {
+                if (pr.code == 0 && pr.str == "BLOCK") {
+                    inBlock = true;
+                    blkName.clear();
+                    curBlk = DxfBlock{};
+                    curBlk.startIdx = i + 1;
+                } else if (pr.code == 0 && pr.str == "ENDBLK") {
+                    if (inBlock && !blkName.empty()) {
+                        curBlk.endIdx = i;
+                        blocks[blkName] = curBlk;
+                    }
+                    inBlock = false;
+                } else if (inBlock) {
+                    // Header properties of BLOCK before its first child entity
+                    bool beforeFirstChild = (curBlk.startIdx <= i);
+                    for (size_t k = curBlk.startIdx; k < i; ++k) {
+                        if (pairs[k].code == 0) { beforeFirstChild = false; break; }
+                    }
+                    if (beforeFirstChild) {
+                        if (pr.code == 2 && blkName.empty()) blkName = pr.str;
+                        else if (pr.code == 10) curBlk.basePt.x = pr.num;
+                        else if (pr.code == 20) curBlk.basePt.y = pr.num;
+                        else if (pr.code == 30) curBlk.basePt.z = pr.num;
+                    }
+                }
+            }
+        }
+        if (entStart > 0 && entEnd == 0) entEnd = pairs.size();
+    }
+
     SplineCageData cage{};
     cage.version = 4;
     CanonicalMesh faceMesh{};
 
-    auto addLineSeg = [&](Vec3d a, Vec3d b) {
+    auto addLineSeg = [&](Vec3d a, Vec3d b, const Mat4d& xf) {
+        const Vec3d wa = xf.transformPoint(a) * mmToSceneScale;
+        const Vec3d wb = xf.transformPoint(b) * mmToSceneScale;
         const u32 va = static_cast<u32>(cage.vertices.size());
-        cage.vertices.push_back({"v" + std::to_string(cage.nextId++), a * mmToSceneScale});
+        cage.vertices.push_back({"v" + std::to_string(cage.nextId++), wa});
         const u32 vb = static_cast<u32>(cage.vertices.size());
-        cage.vertices.push_back({"v" + std::to_string(cage.nextId++), b * mmToSceneScale});
+        cage.vertices.push_back({"v" + std::to_string(cage.nextId++), wb});
         SplineSegment s{};
         s.id = "e" + std::to_string(cage.nextId++);
         s.a = va; s.b = vb;
         cage.segments.push_back(std::move(s));
     };
 
-    std::string curEnt;
-    bool inEntities = false;
-    Vec3d p0{}, p1{}, p2{}, p3{};
-    f64 radius = 0, aStart = 0, aEnd = 360;
-    f64 ellipseRatio = 1.0, ellipseP0 = 0.0, ellipseP1 = 2.0 * kPiD;
-    std::vector<Vec2d> lwPts;
-    std::vector<f64>   lwBulges;
-    std::vector<Vec3d> splCtrl;
-    bool lwClosed = false;
-    bool haveX = false;
-    f64 curX = 0;
-
-    auto flushEntity = [&]() {
-        if (curEnt == "LINE") {
-            addLineSeg(p0, p1);
-        } else if (curEnt == "LWPOLYLINE" && lwPts.size() >= 2) {
-            const u32 base = static_cast<u32>(cage.vertices.size());
-            SplineSequence seq{};
-            seq.id = "q" + std::to_string(cage.sequences.size());
-            seq.first = base;
-            seq.closed = lwClosed;
-            for (const auto& pt : lwPts) {
-                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), {pt.x * mmToSceneScale, pt.y * mmToSceneScale, 0.0}});
+    auto addPolyline2D = [&](const std::vector<Vec3d>& pts, const std::vector<f64>& bulges, bool closed, const Mat4d& xf) {
+        if (pts.size() < 2) return;
+        const u32 base = static_cast<u32>(cage.vertices.size());
+        SplineSequence seq{};
+        seq.id = "q" + std::to_string(cage.sequences.size());
+        seq.first = base;
+        seq.closed = closed;
+        for (const auto& pt : pts) {
+            cage.vertices.push_back({"v" + std::to_string(cage.nextId++), xf.transformPoint(pt) * mmToSceneScale});
+        }
+        const size_t n = pts.size();
+        const size_t segN = closed ? n : (n - 1);
+        for (size_t i = 0; i < segN; ++i) {
+            const size_t ni = (i + 1) % n;
+            SplineSegment s{};
+            s.id = "e" + std::to_string(cage.nextId++);
+            s.a = base + static_cast<u32>(i);
+            s.b = base + static_cast<u32>(ni);
+            const f64 bulge = (i < bulges.size()) ? bulges[i] : 0.0;
+            if (std::abs(bulge) > 1e-6) {
+                const Vec3d pa = pts[i], pb = pts[ni];
+                const Vec2d chord{pb.x - pa.x, pb.y - pa.y};
+                const f64 cLen = std::hypot(chord.x, chord.y);
+                if (cLen > 1e-6) {
+                    const f64 theta = 4.0 * std::atan(bulge);
+                    const f64 halfT = theta * 0.5;
+                    const f64 sinH  = std::sin(halfT);
+                    if (std::abs(sinH) > 1e-6) {
+                        const f64 R = (cLen * 0.5) / std::abs(sinH);
+                        const f64 hLen = (4.0 / 3.0) * R * std::tan(std::abs(theta) * 0.25);
+                        const f64 chAng = std::atan2(chord.y, chord.x);
+                        const f64 tAngA = chAng - halfT;
+                        const f64 tAngB = chAng + halfT;
+                        s.ha = xf.transformVector({std::cos(tAngA) * hLen, std::sin(tAngA) * hLen, 0.0}) * mmToSceneScale;
+                        s.hb = xf.transformVector({-std::cos(tAngB) * hLen, -std::sin(tAngB) * hLen, 0.0}) * mmToSceneScale;
+                    }
+                }
             }
-            const size_t n = lwPts.size();
-            const size_t segN = lwClosed ? n : (n - 1);
-            for (size_t i = 0; i < segN; ++i) {
-                const size_t ni = (i + 1) % n;
-                SplineSegment s{};
-                s.id = "e" + std::to_string(cage.nextId++);
-                s.a = base + static_cast<u32>(i);
-                s.b = base + static_cast<u32>(ni);
-                const f64 bulge = (i < lwBulges.size()) ? lwBulges[i] : 0.0;
-                if (std::abs(bulge) > 1e-6) {
-                    // Exact DXF LWPOLYLINE bulge = tan(includedAngle / 4) -> cubic Bezier circular arc handles!
-                    const Vec2d pa = lwPts[i], pb = lwPts[ni];
-                    const Vec2d chord{pb.x - pa.x, pb.y - pa.y};
-                    const f64 cLen = std::hypot(chord.x, chord.y);
-                    if (cLen > 1e-6) {
-                        const f64 theta = 4.0 * std::atan(bulge);
-                        const f64 halfT = theta * 0.5;
-                        const f64 sinH  = std::sin(halfT);
-                        if (std::abs(sinH) > 1e-6) {
-                            const f64 R = (cLen * 0.5) / std::abs(sinH);
-                            const f64 hLen = (4.0 / 3.0) * R * std::tan(std::abs(theta) * 0.25);
-                            const f64 chAng = std::atan2(chord.y, chord.x);
-                            const f64 tAngA = chAng - halfT;
-                            const f64 tAngB = chAng + halfT;
-                            s.ha = {std::cos(tAngA) * hLen * mmToSceneScale, std::sin(tAngA) * hLen * mmToSceneScale, 0.0};
-                            s.hb = {-std::cos(tAngB) * hLen * mmToSceneScale, -std::sin(tAngB) * hLen * mmToSceneScale, 0.0};
+            s.sequence = seq.id;
+            seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+            cage.segments.push_back(std::move(s));
+        }
+        cage.sequences.push_back(std::move(seq));
+    };
+
+    auto addCircleOrArc = [&](Vec3d center, f64 radius, f64 deg0, f64 deg1, bool full, const Mat4d& xf) {
+        if (radius <= 1e-6) return;
+        if (!full && deg1 <= deg0) deg1 += 360.0;
+        const u32 segs = full ? 16u : 12u;
+        const u32 base = static_cast<u32>(cage.vertices.size());
+        for (u32 i = 0; i <= (full ? segs - 1 : segs); ++i) {
+            const f64 ang = (deg0 + (deg1 - deg0) * static_cast<f64>(i) / static_cast<f64>(segs)) * (kPiD / 180.0);
+            const Vec3d pt{center.x + radius * std::cos(ang), center.y + radius * std::sin(ang), center.z};
+            cage.vertices.push_back({"v" + std::to_string(cage.nextId++), xf.transformPoint(pt) * mmToSceneScale});
+        }
+        for (u32 i = 0; i < segs; ++i) {
+            SplineSegment s{};
+            s.id = "e" + std::to_string(cage.nextId++);
+            s.a = base + i;
+            s.b = base + (full ? ((i + 1) % segs) : (i + 1));
+            cage.segments.push_back(std::move(s));
+        }
+    };
+
+    auto addQuadOrTriFace = [&](Vec3d a, Vec3d b, Vec3d c, Vec3d d, bool has4th, const Mat4d& xf) {
+        const u32 base = static_cast<u32>(faceMesh.positions.size());
+        auto pushP = [&](Vec3d v) {
+            const Vec3d w = xf.transformPoint(v) * mmToSceneScale;
+            faceMesh.positions.push_back({static_cast<f32>(w.x), static_cast<f32>(w.y), static_cast<f32>(w.z)});
+        };
+        pushP(a); pushP(b); pushP(c);
+        faceMesh.indices.push_back(base); faceMesh.indices.push_back(base + 1); faceMesh.indices.push_back(base + 2);
+        if (has4th && length(d - c) > 1e-6 && length(d - a) > 1e-6) {
+            pushP(d);
+            faceMesh.indices.push_back(base); faceMesh.indices.push_back(base + 2); faceMesh.indices.push_back(base + 3);
+        }
+    };
+
+    auto processRange = [&](auto& self, size_t rStart, size_t rEnd, const Mat4d& xf, int depth) -> void {
+        if (depth > 8 || rStart >= rEnd) return;
+
+        size_t i = rStart;
+        // Skip to first entity marker (code 0)
+        while (i < rEnd && pairs[i].code != 0) ++i;
+
+        while (i < rEnd) {
+            if (pairs[i].code != 0) { ++i; continue; }
+            const std::string ent = pairs[i].str;
+            size_t next = i + 1;
+            while (next < rEnd && pairs[next].code != 0) ++next;
+
+            if (ent == "LINE") {
+                Vec3d p0{}, p1{};
+                for (size_t k = i + 1; k < next; ++k) {
+                    const int c = pairs[k].code; const f64 v = pairs[k].num;
+                    if (c == 10) p0.x = v; else if (c == 20) p0.y = v; else if (c == 30) p0.z = v;
+                    else if (c == 11) p1.x = v; else if (c == 21) p1.y = v; else if (c == 31) p1.z = v;
+                }
+                addLineSeg(p0, p1, xf);
+            } else if (ent == "LWPOLYLINE") {
+                std::vector<Vec3d> pts;
+                std::vector<f64> bulges;
+                bool closed = false;
+                f64 elev = 0.0, curX = 0.0;
+                bool haveX = false;
+                for (size_t k = i + 1; k < next; ++k) {
+                    const int c = pairs[k].code; const f64 v = pairs[k].num;
+                    if (c == 70) closed = (static_cast<int>(v) & 1) != 0;
+                    else if (c == 38) elev = v;
+                    else if (c == 10) { curX = v; haveX = true; }
+                    else if (c == 20 && haveX) { pts.push_back({curX, v, elev}); bulges.push_back(0.0); haveX = false; }
+                    else if (c == 42 && !bulges.empty()) bulges.back() = v;
+                }
+                for (auto& pt : pts) pt.z = elev;
+                addPolyline2D(pts, bulges, closed, xf);
+            } else if (ent == "POLYLINE") {
+                int polyFlags = 0;
+                f64 elev = 0.0;
+                for (size_t k = i + 1; k < next; ++k) {
+                    if (pairs[k].code == 70) polyFlags = static_cast<int>(pairs[k].num);
+                    else if (pairs[k].code == 30) elev = pairs[k].num;
+                }
+                const bool closed = (polyFlags & 1) != 0;
+                const bool isPolyface = (polyFlags & 64) != 0;
+                std::vector<Vec3d> vPts;
+                std::vector<f64>   vBulges;
+                std::vector<std::array<int, 4>> pfFaces;
+                size_t cur = next;
+                while (cur < rEnd) {
+                    if (pairs[cur].code != 0) { ++cur; continue; }
+                    const std::string sub = pairs[cur].str;
+                    size_t subNext = cur + 1;
+                    while (subNext < rEnd && pairs[subNext].code != 0) ++subNext;
+                    if (sub == "SEQEND") { next = subNext; break; }
+                    if (sub == "VERTEX") {
+                        Vec3d vp{0, 0, elev};
+                        f64 bulge = 0.0;
+                        int vflags = 0;
+                        std::array<int, 4> fidx{0, 0, 0, 0};
+                        for (size_t k = cur + 1; k < subNext; ++k) {
+                            const int c = pairs[k].code; const f64 v = pairs[k].num;
+                            if (c == 10) vp.x = v; else if (c == 20) vp.y = v; else if (c == 30) vp.z = v;
+                            else if (c == 42) bulge = v;
+                            else if (c == 70) vflags = static_cast<int>(v);
+                            else if (c == 71) fidx[0] = static_cast<int>(v);
+                            else if (c == 72) fidx[1] = static_cast<int>(v);
+                            else if (c == 73) fidx[2] = static_cast<int>(v);
+                            else if (c == 74) fidx[3] = static_cast<int>(v);
+                        }
+                        if (isPolyface && (vflags & 128) != 0 && (vflags & 64) == 0) {
+                            pfFaces.push_back(fidx);
+                        } else {
+                            vPts.push_back(vp);
+                            vBulges.push_back(bulge);
+                        }
+                    } else {
+                        next = cur;
+                        break;
+                    }
+                    cur = subNext;
+                    next = cur;
+                }
+                if (isPolyface && !pfFaces.empty() && !vPts.empty()) {
+                    for (const auto& f : pfFaces) {
+                        std::vector<Vec3d> fp;
+                        for (int idx : f) {
+                            const int aIdx = std::abs(idx);
+                            if (aIdx >= 1 && static_cast<size_t>(aIdx) <= vPts.size()) fp.push_back(vPts[static_cast<size_t>(aIdx - 1)]);
+                        }
+                        if (fp.size() >= 3) addQuadOrTriFace(fp[0], fp[1], fp[2], fp.size() >= 4 ? fp[3] : fp[2], fp.size() >= 4, xf);
+                    }
+                } else if (vPts.size() >= 2) {
+                    addPolyline2D(vPts, vBulges, closed, xf);
+                }
+            } else if (ent == "CIRCLE" || ent == "ARC") {
+                Vec3d center{}; f64 radius = 0.0, aStart = 0.0, aEnd = 360.0;
+                for (size_t k = i + 1; k < next; ++k) {
+                    const int c = pairs[k].code; const f64 v = pairs[k].num;
+                    if (c == 10) center.x = v; else if (c == 20) center.y = v; else if (c == 30) center.z = v;
+                    else if (c == 40) radius = v; else if (c == 50) aStart = v; else if (c == 51) aEnd = v;
+                }
+                addCircleOrArc(center, radius, ent == "CIRCLE" ? 0.0 : aStart, ent == "CIRCLE" ? 360.0 : aEnd, ent == "CIRCLE", xf);
+            } else if (ent == "ELLIPSE") {
+                Vec3d p0{}, p1{}; f64 ratio = 1.0, ep0 = 0.0, ep1 = 2.0 * kPiD;
+                for (size_t k = i + 1; k < next; ++k) {
+                    const int c = pairs[k].code; const f64 v = pairs[k].num;
+                    if (c == 10) p0.x = v; else if (c == 20) p0.y = v; else if (c == 30) p0.z = v;
+                    else if (c == 11) p1.x = v; else if (c == 21) p1.y = v; else if (c == 31) p1.z = v;
+                    else if (c == 40) ratio = std::clamp(v, 1e-4, 1e4);
+                    else if (c == 41) ep0 = v; else if (c == 42) ep1 = v;
+                }
+                if (length(p1) > 1e-6) {
+                    const Vec3d maj = p1;
+                    const Vec3d min{-maj.y * ratio, maj.x * ratio, 0.0};
+                    if (ep1 <= ep0 + 1e-6) ep1 += 2.0 * kPiD;
+                    const bool full = std::abs((ep1 - ep0) - 2.0 * kPiD) < 1e-3;
+                    const u32 segs = std::max(4u, static_cast<u32>(std::ceil((ep1 - ep0) / (kPiD * 0.5))));
+                    const f64 dt = (ep1 - ep0) / static_cast<f64>(segs);
+                    const f64 alpha = (4.0 / 3.0) * std::tan(dt * 0.25);
+                    const u32 base = static_cast<u32>(cage.vertices.size());
+                    const u32 vc = full ? segs : (segs + 1u);
+                    for (u32 sIdx = 0; sIdx < vc; ++sIdx) {
+                        const f64 a = ep0 + dt * sIdx;
+                        const Vec3d pt = p0 + maj * std::cos(a) + min * std::sin(a);
+                        cage.vertices.push_back({"v" + std::to_string(cage.nextId++), xf.transformPoint(pt) * mmToSceneScale});
+                    }
+                    for (u32 sIdx = 0; sIdx < segs; ++sIdx) {
+                        const f64 a0 = ep0 + dt * sIdx, a1 = ep0 + dt * (sIdx + 1u);
+                        const Vec3d d0 = maj * (-std::sin(a0)) + min * std::cos(a0);
+                        const Vec3d d1 = maj * (-std::sin(a1)) + min * std::cos(a1);
+                        SplineSegment s{};
+                        s.id = "e" + std::to_string(cage.nextId++);
+                        s.a  = base + sIdx;
+                        s.b  = base + (full ? ((sIdx + 1u) % segs) : (sIdx + 1u));
+                        s.ha = xf.transformVector(d0 * alpha) * mmToSceneScale;
+                        s.hb = xf.transformVector(d1 * (-alpha)) * mmToSceneScale;
+                        cage.segments.push_back(std::move(s));
+                    }
+                }
+            } else if (ent == "SPLINE") {
+                std::vector<Vec3d> ctrlPts, fitPts;
+                bool closed = false;
+                for (size_t k = i + 1; k < next; ++k) {
+                    const int c = pairs[k].code; const f64 v = pairs[k].num;
+                    if (c == 70) closed = (static_cast<int>(v) & 1) != 0;
+                    else if (c == 10) ctrlPts.push_back({v, 0.0, 0.0});
+                    else if (c == 20 && !ctrlPts.empty()) ctrlPts.back().y = v;
+                    else if (c == 30 && !ctrlPts.empty()) ctrlPts.back().z = v;
+                    else if (c == 11) fitPts.push_back({v, 0.0, 0.0});
+                    else if (c == 21 && !fitPts.empty()) fitPts.back().y = v;
+                    else if (c == 31 && !fitPts.empty()) fitPts.back().z = v;
+                }
+                const auto& pts = ctrlPts.size() >= 2 ? ctrlPts : fitPts;
+                if (pts.size() >= 2) {
+                    const u32 base = static_cast<u32>(cage.vertices.size());
+                    SplineSequence seq{};
+                    seq.id = "q" + std::to_string(cage.sequences.size());
+                    seq.first = base;
+                    seq.closed = closed;
+                    for (const Vec3d& cp : pts) {
+                        cage.vertices.push_back({"v" + std::to_string(cage.nextId++), xf.transformPoint(cp) * mmToSceneScale});
+                    }
+                    const size_t n = pts.size();
+                    const size_t segN = closed ? n : (n - 1);
+                    for (size_t sIdx = 0; sIdx < segN; ++sIdx) {
+                        const size_t ni = (sIdx + 1) % n;
+                        const Vec3d pm = (sIdx > 0) ? pts[sIdx - 1] : (closed ? pts[n - 1] : pts[sIdx]);
+                        const Vec3d pA = pts[sIdx];
+                        const Vec3d pB = pts[ni];
+                        const Vec3d pn = (sIdx + 2 < n) ? pts[sIdx + 2] : (closed ? pts[(sIdx + 2) % n] : pts[ni]);
+                        SplineSegment s{};
+                        s.id = "e" + std::to_string(cage.nextId++);
+                        s.a  = base + static_cast<u32>(sIdx);
+                        s.b  = base + static_cast<u32>(ni);
+                        s.ha = xf.transformVector((pB - pm) * (1.0 / 6.0)) * mmToSceneScale;
+                        s.hb = xf.transformVector((pA - pn) * (1.0 / 6.0)) * mmToSceneScale;
+                        s.sequence = seq.id;
+                        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+                        cage.segments.push_back(std::move(s));
+                    }
+                    cage.sequences.push_back(std::move(seq));
+                }
+            } else if (ent == "HATCH") {
+                // Parse DXF HATCH boundary loops (polyline boundaries & edge boundaries: line/arc/ellipse/spline)
+                size_t k = i + 1;
+                while (k < next) {
+                    if (pairs[k].code == 92) {
+                        const int pathType = static_cast<int>(pairs[k].num);
+                        ++k;
+                        if ((pathType & 2) != 0) {
+                            // Polyline boundary path
+                            bool hasBulge = false, isClosed = true;
+                            int vCount = 0;
+                            while (k < next && pairs[k].code != 93 && pairs[k].code != 92) {
+                                if (pairs[k].code == 72) hasBulge = (pairs[k].num != 0.0);
+                                else if (pairs[k].code == 73) isClosed = (pairs[k].num != 0.0);
+                                ++k;
+                            }
+                            if (k < next && pairs[k].code == 93) { vCount = static_cast<int>(pairs[k++].num); }
+                            std::vector<Vec3d> pts;
+                            std::vector<f64> bulges;
+                            while (k < next && static_cast<int>(pts.size()) < vCount && pairs[k].code != 92 && pairs[k].code != 97) {
+                                if (pairs[k].code == 10) {
+                                    Vec3d pt{pairs[k].num, 0.0, 0.0};
+                                    f64 b = 0.0;
+                                    ++k;
+                                    if (k < next && pairs[k].code == 20) pt.y = pairs[k++].num;
+                                    if (hasBulge && k < next && pairs[k].code == 42) b = pairs[k++].num;
+                                    pts.push_back(pt);
+                                    bulges.push_back(b);
+                                } else {
+                                    ++k;
+                                }
+                            }
+                            addPolyline2D(pts, bulges, isClosed, xf);
+                            continue;
+                        } else {
+                            // Edge boundary path (93 = number of edges, each begins with 72 = edgeType)
+                            int eCount = 0;
+                            while (k < next && pairs[k].code != 93 && pairs[k].code != 92) ++k;
+                            if (k < next && pairs[k].code == 93) eCount = static_cast<int>(pairs[k++].num);
+                            for (int ei = 0; ei < eCount && k < next; ++ei) {
+                                while (k < next && pairs[k].code != 72 && pairs[k].code != 92 && pairs[k].code != 97) ++k;
+                                if (k >= next || pairs[k].code != 72) break;
+                                const int eType = static_cast<int>(pairs[k++].num);
+                                if (eType == 1) {
+                                    Vec3d a{}, b{};
+                                    while (k < next && pairs[k].code != 72 && pairs[k].code != 92 && pairs[k].code != 97) {
+                                        if (pairs[k].code == 10) a.x = pairs[k].num; else if (pairs[k].code == 20) a.y = pairs[k].num;
+                                        else if (pairs[k].code == 11) b.x = pairs[k].num; else if (pairs[k].code == 21) b.y = pairs[k].num;
+                                        ++k;
+                                    }
+                                    addLineSeg(a, b, xf);
+                                } else if (eType == 2) {
+                                    Vec3d c{}; f64 r = 0.0, a0 = 0.0, a1 = 360.0; int ccw = 1;
+                                    while (k < next && pairs[k].code != 72 && pairs[k].code != 92 && pairs[k].code != 97) {
+                                        if (pairs[k].code == 10) c.x = pairs[k].num; else if (pairs[k].code == 20) c.y = pairs[k].num;
+                                        else if (pairs[k].code == 40) r = pairs[k].num; else if (pairs[k].code == 50) a0 = pairs[k].num;
+                                        else if (pairs[k].code == 51) a1 = pairs[k].num; else if (pairs[k].code == 73) ccw = static_cast<int>(pairs[k].num);
+                                        ++k;
+                                    }
+                                    if (!ccw) { const f64 s0 = 360.0 - a1; const f64 s1 = 360.0 - a0; a0 = s0; a1 = s1; }
+                                    const bool isFull = std::abs(a1 - a0) >= 359.5 || std::abs(a1 - a0) < 1e-4;
+                                    addCircleOrArc(c, r, a0, a1, isFull, xf);
+                                } else if (eType == 3) {
+                                    Vec3d c{}, maj{}; f64 ratio = 1.0, a0 = 0.0, a1 = 360.0;
+                                    while (k < next && pairs[k].code != 72 && pairs[k].code != 92 && pairs[k].code != 97) {
+                                        if (pairs[k].code == 10) c.x = pairs[k].num; else if (pairs[k].code == 20) c.y = pairs[k].num;
+                                        else if (pairs[k].code == 11) maj.x = pairs[k].num; else if (pairs[k].code == 21) maj.y = pairs[k].num;
+                                        else if (pairs[k].code == 40) ratio = std::clamp(pairs[k].num, 1e-4, 1e4);
+                                        else if (pairs[k].code == 50) a0 = pairs[k].num; else if (pairs[k].code == 51) a1 = pairs[k].num;
+                                        ++k;
+                                    }
+                                    const f64 r = length(maj);
+                                    if (r > 1e-6) addCircleOrArc(c, r, a0, a1, std::abs(a1 - a0) >= 359.5, xf);
+                                } else if (eType == 4) {
+                                    std::vector<Vec3d> spts;
+                                    while (k < next && pairs[k].code != 72 && pairs[k].code != 92 && pairs[k].code != 97) {
+                                        if (pairs[k].code == 10) spts.push_back({pairs[k].num, 0.0, 0.0});
+                                        else if (pairs[k].code == 20 && !spts.empty()) spts.back().y = pairs[k].num;
+                                        ++k;
+                                    }
+                                    addPolyline2D(spts, {}, false, xf);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    ++k;
+                }
+            } else if (ent == "3DFACE" || ent == "SOLID" || ent == "TRACE") {
+                Vec3d p0{}, p1{}, p2{}, p3{};
+                bool has3 = false;
+                for (size_t k = i + 1; k < next; ++k) {
+                    const int c = pairs[k].code; const f64 v = pairs[k].num;
+                    if (c == 10) p0.x = v; else if (c == 20) p0.y = v; else if (c == 30) p0.z = v;
+                    else if (c == 11) p1.x = v; else if (c == 21) p1.y = v; else if (c == 31) p1.z = v;
+                    else if (c == 12) p2.x = v; else if (c == 22) p2.y = v; else if (c == 32) p2.z = v;
+                    else if (c == 13) { p3.x = v; has3 = true; } else if (c == 23) p3.y = v; else if (c == 33) p3.z = v;
+                }
+                if (ent == "SOLID" || ent == "TRACE") {
+                    // DXF SOLID/TRACE uses bowtie order (p0, p1, p3, p2)
+                    addQuadOrTriFace(p0, p1, has3 ? p3 : p2, p2, has3, xf);
+                } else {
+                    addQuadOrTriFace(p0, p1, p2, p3, has3, xf);
+                }
+            } else if (ent == "INSERT") {
+                std::string bName;
+                Vec3d insPos{};
+                Vec3d insScl{1.0, 1.0, 1.0};
+                f64 rotDeg = 0.0;
+                int cols = 1, rows = 1;
+                f64 colSp = 0.0, rowSp = 0.0;
+                for (size_t k = i + 1; k < next; ++k) {
+                    const int c = pairs[k].code; const f64 v = pairs[k].num;
+                    if (c == 2) bName = pairs[k].str;
+                    else if (c == 10) insPos.x = v; else if (c == 20) insPos.y = v; else if (c == 30) insPos.z = v;
+                    else if (c == 41) insScl.x = v; else if (c == 42) insScl.y = v; else if (c == 43) insScl.z = v;
+                    else if (c == 50) rotDeg = v;
+                    else if (c == 70) cols = std::clamp(static_cast<int>(v), 1, 64);
+                    else if (c == 71) rows = std::clamp(static_cast<int>(v), 1, 64);
+                    else if (c == 44) colSp = v; else if (c == 45) rowSp = v;
+                }
+                if (auto bit = blocks.find(bName); bit != blocks.end()) {
+                    const DxfBlock& blk = bit->second;
+                    const Mat4d rotM = Mat4d::rotationZ(rotDeg * (kPiD / 180.0));
+                    const Mat4d sclM = Mat4d::scale(insScl);
+                    const Mat4d baseM = Mat4d::translation({-blk.basePt.x, -blk.basePt.y, -blk.basePt.z});
+                    for (int r = 0; r < rows; ++r) {
+                        for (int c = 0; c < cols; ++c) {
+                            const Vec3d gridOff = rotM.transformVector({c * colSp, r * rowSp, 0.0});
+                            const Mat4d trM = Mat4d::translation(insPos + gridOff);
+                            const Mat4d instXf = Mat4d::mulAffine(xf, Mat4d::mulAffine(trM, Mat4d::mulAffine(rotM, Mat4d::mulAffine(sclM, baseM))));
+                            self(self, blk.startIdx, blk.endIdx, instXf, depth + 1);
                         }
                     }
                 }
-                s.sequence = seq.id;
-                seq.segments.push_back(static_cast<u32>(cage.segments.size()));
-                cage.segments.push_back(std::move(s));
             }
-            cage.sequences.push_back(std::move(seq));
-        } else if (curEnt == "ELLIPSE" && length(p1) > 1e-6) {
-            const Vec3d maj = p1;
-            const Vec3d min{-maj.y * ellipseRatio, maj.x * ellipseRatio, 0.0};
-            f64 t0 = ellipseP0, t1 = ellipseP1;
-            if (t1 <= t0 + 1e-6) t1 += 2.0 * kPiD;
-            const bool full = std::abs((t1 - t0) - 2.0 * kPiD) < 1e-3;
-            const u32 segs = std::max(4u, static_cast<u32>(std::ceil((t1 - t0) / (kPiD * 0.5))));
-            const f64 dt = (t1 - t0) / static_cast<f64>(segs);
-            const f64 alpha = (4.0 / 3.0) * std::tan(dt * 0.25);
-            const u32 base = static_cast<u32>(cage.vertices.size());
-            const u32 vc = full ? segs : (segs + 1u);
-            for (u32 i = 0; i < vc; ++i) {
-                const f64 a = t0 + dt * i;
-                const Vec3d pt = p0 + maj * std::cos(a) + min * std::sin(a);
-                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), pt * mmToSceneScale});
-            }
-            for (u32 i = 0; i < segs; ++i) {
-                const f64 a0 = t0 + dt * i, a1 = t0 + dt * (i + 1u);
-                const Vec3d d0 = maj * (-std::sin(a0)) + min * std::cos(a0);
-                const Vec3d d1 = maj * (-std::sin(a1)) + min * std::cos(a1);
-                SplineSegment s{};
-                s.id = "e" + std::to_string(cage.nextId++);
-                s.a  = base + i;
-                s.b  = base + (full ? ((i + 1u) % segs) : (i + 1u));
-                s.ha = d0 * (alpha * mmToSceneScale);
-                s.hb = d1 * (-alpha * mmToSceneScale);
-                cage.segments.push_back(std::move(s));
-            }
-        } else if (curEnt == "SPLINE" && splCtrl.size() >= 2) {
-            // Convert DXF SPLINE control polygon into smooth Catmull-Rom / cubic Bezier segments
-            const u32 base = static_cast<u32>(cage.vertices.size());
-            SplineSequence seq{};
-            seq.id = "q" + std::to_string(cage.sequences.size());
-            seq.first = base;
-            seq.closed = false;
-            for (const Vec3d& cp : splCtrl) {
-                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), cp * mmToSceneScale});
-            }
-            const size_t n = splCtrl.size();
-            for (size_t i = 0; i + 1 < n; ++i) {
-                const Vec3d pm = (i > 0) ? splCtrl[i - 1] : splCtrl[i];
-                const Vec3d pA = splCtrl[i];
-                const Vec3d pB = splCtrl[i + 1];
-                const Vec3d pn = (i + 2 < n) ? splCtrl[i + 2] : splCtrl[i + 1];
-                SplineSegment s{};
-                s.id = "e" + std::to_string(cage.nextId++);
-                s.a  = base + static_cast<u32>(i);
-                s.b  = base + static_cast<u32>(i + 1);
-                s.ha = (pB - pm) * (mmToSceneScale / 6.0);
-                s.hb = (pA - pn) * (mmToSceneScale / 6.0);
-                s.sequence = seq.id;
-                seq.segments.push_back(static_cast<u32>(cage.segments.size()));
-                cage.segments.push_back(std::move(s));
-            }
-            cage.sequences.push_back(std::move(seq));
-        } else if ((curEnt == "CIRCLE" || curEnt == "ARC") && radius > 1e-6) {
-            const bool full = (curEnt == "CIRCLE");
-            const f64 deg0 = full ? 0.0 : aStart;
-            f64 deg1 = full ? 360.0 : aEnd;
-            if (!full && deg1 <= deg0) deg1 += 360.0;
-            const u32 segs = full ? 16u : 12u;
-            const u32 base = static_cast<u32>(cage.vertices.size());
-            for (u32 i = 0; i <= (full ? segs - 1 : segs); ++i) {
-                const f64 ang = (deg0 + (deg1 - deg0) * static_cast<f64>(i) / static_cast<f64>(segs)) * (kPiD / 180.0);
-                cage.vertices.push_back({"v" + std::to_string(cage.nextId++),
-                    {(p0.x + radius * std::cos(ang)) * mmToSceneScale, (p0.y + radius * std::sin(ang)) * mmToSceneScale, p0.z * mmToSceneScale}});
-            }
-            for (u32 i = 0; i < segs; ++i) {
-                SplineSegment s{};
-                s.id = "e" + std::to_string(cage.nextId++);
-                s.a = base + i;
-                s.b = base + (full ? ((i + 1) % segs) : (i + 1));
-                cage.segments.push_back(std::move(s));
-            }
-        } else if (curEnt == "3DFACE") {
-            const u32 b = static_cast<u32>(faceMesh.positions.size());
-            auto pushP = [&](Vec3d v) { faceMesh.positions.push_back({static_cast<f32>(v.x * mmToSceneScale), static_cast<f32>(v.y * mmToSceneScale), static_cast<f32>(v.z * mmToSceneScale)}); };
-            pushP(p0); pushP(p1); pushP(p2);
-            faceMesh.indices.push_back(b); faceMesh.indices.push_back(b + 1); faceMesh.indices.push_back(b + 2);
-            if (length(p3 - p2) > 1e-6) {
-                pushP(p3);
-                faceMesh.indices.push_back(b); faceMesh.indices.push_back(b + 2); faceMesh.indices.push_back(b + 3);
-            }
+            i = next;
         }
-        curEnt.clear();
-        p0 = p1 = p2 = p3 = {};
-        radius = 0; aStart = 0; aEnd = 360;
-        ellipseRatio = 1.0; ellipseP0 = 0.0; ellipseP1 = 2.0 * kPiD;
-        lwPts.clear(); lwBulges.clear(); splCtrl.clear(); lwClosed = false; haveX = false;
     };
 
-    while (std::getline(ss, codeLine) && std::getline(ss, valLine)) {
-        if (!valLine.empty() && valLine.back() == '\r') valLine.pop_back();
-        const int code = std::atoi(codeLine.c_str());
-        if (code == 2 && valLine == "ENTITIES") { inEntities = true; continue; }
-        if (code == 0 && valLine == "ENDSEC") { flushEntity(); inEntities = false; continue; }
-        if (!inEntities) continue;
-        if (code == 0) {
-            flushEntity();
-            curEnt = valLine;
-        } else if (!curEnt.empty()) {
-            const f64 v = std::atof(valLine.c_str());
-            if (curEnt == "LWPOLYLINE") {
-                if (code == 70) lwClosed = (static_cast<int>(v) & 1) != 0;
-                else if (code == 10) { curX = v; haveX = true; }
-                else if (code == 20 && haveX) { lwPts.push_back({curX, v}); lwBulges.push_back(0.0); haveX = false; }
-                else if (code == 42 && !lwBulges.empty()) { lwBulges.back() = v; }
-            } else if (curEnt == "SPLINE") {
-                if (code == 10) { splCtrl.push_back({v, 0.0, 0.0}); }
-                else if (code == 20 && !splCtrl.empty()) { splCtrl.back().y = v; }
-                else if (code == 30 && !splCtrl.empty()) { splCtrl.back().z = v; }
-            } else if (curEnt == "ELLIPSE") {
-                if (code == 10) p0.x = v; else if (code == 20) p0.y = v; else if (code == 30) p0.z = v;
-                else if (code == 11) p1.x = v; else if (code == 21) p1.y = v; else if (code == 31) p1.z = v;
-                else if (code == 40) ellipseRatio = std::clamp(v, 1e-4, 1e4);
-                else if (code == 41) ellipseP0 = v;
-                else if (code == 42) ellipseP1 = v;
-            } else {
-                if (code == 10) p0.x = v; else if (code == 20) p0.y = v; else if (code == 30) p0.z = v;
-                else if (code == 11) p1.x = v; else if (code == 21) p1.y = v; else if (code == 31) p1.z = v;
-                else if (code == 12) p2.x = v; else if (code == 22) p2.y = v; else if (code == 32) p2.z = v;
-                else if (code == 13) p3.x = v; else if (code == 23) p3.y = v; else if (code == 33) p3.z = v;
-                else if (code == 40) radius = v;
-                else if (code == 50) aStart = v;
-                else if (code == 51) aEnd = v;
-            }
-        }
+    if (entEnd > entStart) {
+        processRange(processRange, entStart, entEnd, Mat4d::identity(), 0);
     }
-    flushEntity();
 
     if (cage.vertices.empty() && faceMesh.indices.empty()) {
         if (outError) *outError = "DXF contained no supported geometry";
@@ -1582,7 +2515,7 @@ bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
         appendU32LE(glb, 0x004E4942u); // "BIN\0"
         glb.insert(glb.end(), binData.begin(), binData.end());
     }
-    return importGlbBytes(glb, path.stem().string(), scene, meshes, jobs, outResult, merge, outError);
+    return importGlbBytes(glb, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, outError);
 }
 
 // =============================================================================
@@ -1592,7 +2525,7 @@ bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
                          std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                          bool merge, f64 mmToSceneScale, std::string* outError) {
-    std::string ext = path.extension().string();
+    std::string ext = pathToUtf8(path.extension());
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     if (ext == ".gltf") {
@@ -1603,7 +2536,7 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
     }
     std::vector<u8> bytes;
     if (!readFileBytes(path, bytes, outError)) return false;
-    const std::string stem = path.stem().string();
+    const std::string stem = pathToUtf8(path.stem());
     if (ext == ".ply") return importPlyBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
     if (ext == ".vtk") return importVtkBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
     if (ext == ".3mf") return import3mfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
@@ -1947,7 +2880,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale,
                          std::string* outError) {
-    std::string ext = path.extension().string();
+    std::string ext = pathToUtf8(path.extension());
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::vector<u8> out;
     if (ext == ".ply") {
@@ -1978,7 +2911,7 @@ bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& sc
         return writeFileBytes(path, out, outError);
     }
     if (ext == ".html" || ext == ".htm") {
-        if (!exportSceneToHtmlPlayerBytes(scene, meshes, out, path.stem().string())) return false;
+        if (!exportSceneToHtmlPlayerBytes(scene, meshes, out, pathToUtf8(path.stem()))) return false;
         return writeFileBytes(path, out, outError);
     }
     if (outError) *outError = "Unsupported export format: " + ext;

@@ -159,6 +159,7 @@ public:
     ID3D12Device10*      device() const { return device_.Get(); }
     StreamlineBridge*    streamline() const { return streamline_; }
     ID3D12CommandQueue*  directQueue() const { return directQueue_.Get(); }
+    ID3D12CommandQueue*  nativeDirectQueue() const { return nativeDirectQueue_ ? nativeDirectQueue_ : directQueue_.Get(); }
     ID3D12CommandQueue*  computeQueue() const { return computeQueue_.Get(); }
     ID3D12CommandQueue*  copyQueue() const { return copyQueue_.Get(); }
     D3D12MA::Allocator*  allocator() const { return allocator_.Get(); }
@@ -240,6 +241,7 @@ private:
     ComPtr<ID3D12Device>         proxyDevice_;
     StreamlineBridge*            streamline_ = nullptr;
     ComPtr<ID3D12CommandQueue>   directQueue_;
+    ID3D12CommandQueue*          nativeDirectQueue_ = nullptr; // Non-owning native queue unwrapped from SL proxy directQueue_
     ComPtr<ID3D12CommandQueue>   computeQueue_;
     ComPtr<ID3D12CommandQueue>   copyQueue_;
     ComPtr<D3D12MA::Allocator>   allocator_;
