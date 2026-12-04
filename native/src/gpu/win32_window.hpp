@@ -39,6 +39,7 @@ struct WindowInputState {
     bool dragged            = false;
     bool focusLost          = false; // True on WM_KILLFOCUS / unexpected WM_CAPTURECHANGED -> cancels active gestures
     bool focusGained        = false; // True on WM_SETFOCUS -> triggers immediate FileInstance / project reload check!
+    bool mouseInside        = false; // True while cursor is inside client area (cleared on WM_MOUSELEAVE / WM_KILLFOCUS)
     bool touchActive        = false; // True when current left press/drag originates from direct touch (bypasses nav on gizmo)
     bool touchPanning       = false; // True during 2-finger pinch/pan gesture
     f32  touchPanDeltaX     = 0.0f;
@@ -106,6 +107,9 @@ public:
 
     void setTitle(const std::wstring& title);
 
+    // Reconciles mouseInside against actual OS cursor/window-under-cursor so hover clears reliably on exit/occlusion
+    void syncMouseHoverState();
+
     // Screen-edge pointer lock for infinite held orbit/pan/zoom/scrub (Raw Input, zero synthetic cursor warps!)
     void updateEdgePointerLock(bool gestureHeld);
     void releasePointerLock();
@@ -150,6 +154,7 @@ private:
     bool skipFirstRawWarp_    = false;
     f32  platformMouseGain_   = 1.0f;
     bool releasingCapture_    = false;
+    bool trackingMouseLeave_  = false;
     wchar_t highSurrogate_    = 0;
 
     struct TouchContact {

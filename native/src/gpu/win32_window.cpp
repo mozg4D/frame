@@ -191,6 +191,28 @@ void Win32Window::setTitle(const std::wstring& title) {
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 }
 
+void Win32Window::syncMouseHoverState() {
+    if (!hwnd_ || closed_ || pointerLocked_ || input_.leftDown || input_.rightDown || input_.middleDown || input_.touchActive) {
+        return;
+    }
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return;
+    HWND under = WindowFromPoint(pt);
+    const bool overUs = (under == hwnd_ || (under != nullptr && GetAncestor(under, GA_ROOT) == hwnd_));
+    if (!overUs) {
+        input_.mouseInside  = false;
+        trackingMouseLeave_ = false;
+        return;
+    }
+    ScreenToClient(hwnd_, &pt);
+    const bool inClient = (pt.x >= 0 && pt.y >= 0 &&
+                           pt.x < static_cast<LONG>(width_) && pt.y < static_cast<LONG>(height_));
+    if (!inClient) {
+        input_.mouseInside  = false;
+        trackingMouseLeave_ = false;
+    }
+}
+
 void Win32Window::updateEdgePointerLock(bool gestureHeld) {
     if (!hwnd_) return;
     if (!gestureHeld) {
@@ -533,6 +555,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
             }
             const int cnt = activeCount();
             if (cnt == 1) {
+                input_.mouseInside     = true;
                 input_.touchActive     = true;
                 input_.touchPanning    = false;
                 input_.leftDown        = true;
@@ -623,6 +646,18 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         const f32 nx = static_cast<f32>(GET_X_LPARAM(lp));
         const f32 ny = static_cast<f32>(GET_Y_LPARAM(lp));
+        const bool inClient = (nx >= 0.0f && ny >= 0.0f &&
+                               nx < static_cast<f32>(width_) && ny < static_cast<f32>(height_));
+        input_.mouseInside = inClient;
+        if (inClient && !trackingMouseLeave_) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize    = sizeof(tme);
+            tme.dwFlags   = TME_LEAVE;
+            tme.hwndTrack = hwnd_;
+            if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
+        } else if (!inClient) {
+            trackingMouseLeave_ = false;
+        }
         if (!pointerLocked_) {
             input_.mouseDeltaX += (nx - input_.mouseX);
             input_.mouseDeltaY += (ny - input_.mouseY);
@@ -637,8 +672,19 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_MOUSELEAVE:
+        trackingMouseLeave_ = false;
+        input_.mouseInside  = false;
+        return 0;
+
+    case WM_NCMOUSEMOVE:
+        trackingMouseLeave_ = false;
+        input_.mouseInside  = false;
+        break;
+
     case WM_LBUTTONDOWN:
         SetCapture(hwnd_);
+        input_.mouseInside     = true;
         input_.leftDown        = true;
         input_.leftJustPressed = true;
         input_.dragged         = false;
@@ -652,6 +698,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_LBUTTONDBLCLK:
+        input_.mouseInside       = true;
         input_.leftDoubleClicked = true;
         input_.altDown           = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown          = (wp & MK_CONTROL) != 0;
@@ -660,11 +707,17 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.mouseY            = static_cast<f32>(GET_Y_LPARAM(lp));
         return 0;
 
-    case WM_LBUTTONUP:
+    case WM_LBUTTONUP: {
         releasingCapture_ = true;
         ReleaseCapture();
         releasingCapture_ = false;
         releasePointerLock();
+        const f32 rx = static_cast<f32>(GET_X_LPARAM(lp));
+        const f32 ry = static_cast<f32>(GET_Y_LPARAM(lp));
+        const bool inClient = (rx >= 0.0f && ry >= 0.0f &&
+                               rx < static_cast<f32>(width_) && ry < static_cast<f32>(height_));
+        input_.mouseInside      = inClient;
+        if (!inClient) trackingMouseLeave_ = false;
         input_.leftJustReleased = true;
         input_.altDown          = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown         = (wp & MK_CONTROL) != 0;
@@ -673,9 +726,11 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.leftDown    = false;
         input_.touchActive = false;
         return 0;
+    }
 
     case WM_RBUTTONDOWN:
         SetCapture(hwnd_);
+        input_.mouseInside      = true;
         input_.rightDown        = true;
         input_.rightJustPressed = true;
         input_.dragged          = false;
@@ -688,18 +743,26 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.mouseY           = input_.pressStartY;
         return 0;
 
-    case WM_RBUTTONUP:
+    case WM_RBUTTONUP: {
         releasingCapture_ = true;
         ReleaseCapture();
         releasingCapture_ = false;
         releasePointerLock();
+        const f32 rx = static_cast<f32>(GET_X_LPARAM(lp));
+        const f32 ry = static_cast<f32>(GET_Y_LPARAM(lp));
+        const bool inClient = (rx >= 0.0f && ry >= 0.0f &&
+                               rx < static_cast<f32>(width_) && ry < static_cast<f32>(height_));
+        input_.mouseInside       = inClient;
+        if (!inClient) trackingMouseLeave_ = false;
         input_.rightJustReleased = true;
         if (input_.rightDown && !input_.dragged) input_.rightClicked = true;
         input_.rightDown = false;
         return 0;
+    }
 
     case WM_MBUTTONDOWN:
         SetCapture(hwnd_);
+        input_.mouseInside       = true;
         input_.middleDown        = true;
         input_.middleJustPressed = true;
         input_.dragged           = false;
@@ -712,15 +775,22 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.mouseY            = input_.pressStartY;
         return 0;
 
-    case WM_MBUTTONUP:
+    case WM_MBUTTONUP: {
         releasingCapture_ = true;
         ReleaseCapture();
         releasingCapture_ = false;
         releasePointerLock();
+        const f32 rx = static_cast<f32>(GET_X_LPARAM(lp));
+        const f32 ry = static_cast<f32>(GET_Y_LPARAM(lp));
+        const bool inClient = (rx >= 0.0f && ry >= 0.0f &&
+                               rx < static_cast<f32>(width_) && ry < static_cast<f32>(height_));
+        input_.mouseInside        = inClient;
+        if (!inClient) trackingMouseLeave_ = false;
         input_.middleJustReleased = true;
         if (input_.middleDown && !input_.dragged) input_.middleClicked = true;
         input_.middleDown = false;
         return 0;
+    }
 
     case WM_DROPFILES: {
         HDROP hDrop = reinterpret_cast<HDROP>(wp);
@@ -791,6 +861,8 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KILLFOCUS:
         releasePointerLock();
+        trackingMouseLeave_ = false;
+        input_.mouseInside  = false;
         input_.leftDown = input_.rightDown = input_.middleDown = false;
         input_.altDown = input_.ctrlDown = input_.shiftDown = false;
         input_.touchActive = input_.touchPanning = false;

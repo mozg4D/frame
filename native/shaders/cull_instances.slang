@@ -36,6 +36,7 @@ inline bool isMeshletVisible(GpuInstanceData inst,
                              float sx, float sy, float sz,
                              float maxScale,
                              bool uniformPos,
+                             bool closedSolid,
                              uint passIndex,
                              bool testHiZ) {
     float3 centerGpu  = transformPointGpuOrigin(inst, ml.boundCenter);
@@ -44,8 +45,8 @@ inline bool isMeshletVisible(GpuInstanceData inst,
 
     if (!frustumTestSphere(centerRel, worldRad)) return false;
 
-    // Exact normal-cone backface culling (singularity-free formula from meshoptimizer; perspective only)
-    if (!isOrthoCamera() && uniformPos && ml.coneCutoff < 0.99f) {
+    // Exact normal-cone backface culling (singularity-free formula from meshoptimizer; closed solids in perspective only)
+    if (!isOrthoCamera() && closedSolid && uniformPos && ml.coneCutoff < 0.99f) {
         float3 coneAxisWorld = normalize(transformVectorWorld(inst, ml.coneAxis));
         float dist = length(centerRel);
         if (dot(centerRel, coneAxisWorld) >= ml.coneCutoff * dist + worldRad) {
@@ -56,11 +57,12 @@ inline bool isMeshletVisible(GpuInstanceData inst,
     if (testHiZ) {
         if (passIndex == 0u) {
             float3 prevCenterRel = centerGpu - gFrame.prevCameraOffsetGpuOrigin.xyz;
-            if (isOccludedByHiZ(prevCenterRel, worldRad, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w)) {
+            float  prevNear      = max(gFrame.prevViewProjCameraRel[2][3], 1e-5f);
+            if (isOccludedByHiZ(prevCenterRel, worldRad, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w, prevNear)) {
                 return false;
             }
         } else {
-            if (isOccludedByHiZ(centerRel, worldRad, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y)) {
+            if (isOccludedByHiZ(centerRel, worldRad, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
                 return false;
             }
         }
@@ -123,7 +125,8 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     if (!skipHiZ) {
         if (gPush.passIndex == 0u) {
             float3 prevCenterCamRel = inst.sphereGpuOrigin.xyz - gFrame.prevCameraOffsetGpuOrigin.xyz;
-            if (isOccludedByHiZ(prevCenterCamRel, radius, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w)) {
+            float  prevNear         = max(gFrame.prevViewProjCameraRel[2][3], 1e-5f);
+            if (isOccludedByHiZ(prevCenterCamRel, radius, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w, prevNear)) {
                 uint slot;
                 counters.InterlockedAdd(8, 1u, slot);
                 if (slot < gPush.maxOccluded) {
@@ -133,7 +136,7 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
                 return;
             }
         } else {
-            if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y)) {
+            if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
                 return;
             }
         }
@@ -180,14 +183,15 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
         float  sx = length(c0), sy = length(c1), sz = length(c2);
         float  maxScale = max(max(sx, sy), sz);
         float  det = dot(c0, cross(c1, c2));
-        bool   uniformPos = (det > 0.0f) && (abs(sx - sy) < maxScale * 1e-3f) && (abs(sy - sz) < maxScale * 1e-3f);
+        bool   uniformPos  = (det > 0.0f) && (abs(sx - sy) < maxScale * 1e-3f) && (abs(sy - sz) < maxScale * 1e-3f);
+        bool   closedSolid = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;
 
         uint survivingIds[8];
         uint survCount = 0u;
         for (uint k = 0u; k < mlCount; ++k) {
             uint localMl = mlStart + k;
             GpuMeshlet ml = meshlets[mesh.meshletBase + localMl];
-            if (isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, gPush.passIndex, false)) {
+            if (isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, closedSolid, gPush.passIndex, false)) {
                 survivingIds[survCount++] = localMl;
             }
         }
@@ -263,11 +267,14 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         float  sx = length(c0), sy = length(c1), sz = length(c2);
         float  maxScale = max(max(sx, sy), sz);
         float  det = dot(c0, cross(c1, c2));
-        bool   uniformPos = (det > 0.0f) && (abs(sx - sy) < maxScale * 1e-3f) && (abs(sy - sz) < maxScale * 1e-3f);
+        bool   uniformPos  = (det > 0.0f) && (abs(sx - sy) < maxScale * 1e-3f) && (abs(sy - sz) < maxScale * 1e-3f);
+        bool   closedSolid = (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u;
 
         GpuMeshlet ml = meshlets[mesh.meshletBase + localMl];
         bool skipHiZ = (gPush.lodFlags & 2u) != 0u;
-        visible = isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, gPush.passIndex, !skipHiZ);
+        // Never drop large-mesh meshlets in Pass 1 via prev-Hi-Z without a Pass 2 retest list (prevents 1-frame popping on hero meshes!).
+        bool testMlHiZ = (gPush.passIndex != 0u) && !skipHiZ;
+        visible = isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, closedSolid, gPush.passIndex, testMlHiZ);
     }
 
     uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
@@ -277,8 +284,11 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     if (WaveIsFirstLane() && waveTot > 0u) {
         counters.InterlockedAdd(drawCntOff, waveTot, waveBase);
     }
+    // CRITICAL: WaveReadLaneFirst MUST execute with the exact same active lane mask as WaveIsFirstLane!
+    // Executing it inside `if (visible)` reads a non-zero lane (=0) whenever lane 0 is culled, overwriting drawOut[0..k]!
+    uint dstBase = WaveReadLaneFirst(waveBase);
     if (visible) {
-        uint dst = WaveReadLaneFirst(waveBase) + waveOff;
+        uint dst = dstBase + waveOff;
         if (dst < gFrame.counts.y) {
             RWStructuredBuffer<DrawMeshlet> drawOut = ResourceDescriptorHeap[gPush.drawMeshletsUav];
             DrawMeshlet dm;

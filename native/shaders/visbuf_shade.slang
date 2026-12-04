@@ -406,25 +406,31 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    // Solid + Wire / Solid + Isoparms analytic edges (plain polygons use analytic physical-pixel shader;
-    // classified cage meshes in Solid+Isoparms are drawn by the dedicated 1px native hardware Line-List pass!)
+    // Solid + Wire / Solid + Isoparms analytic edges (matches index.html polygonWireLayer contract:
+    // chooses dark/light ink from unlit albedo, smoothly modulates displayed surface colour and
+    // attenuates closely spaced triangles using physical-pixel barycentric derivatives!)
     if (mode == 1u || (mode == 8u && (packedTri & kTriHasEdgeMaskBit) == 0u)) {
         bool isIsoMode = (mode == 8u);
-        float3 grad = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
-        float3 distPx = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
-        float3 dUse = distPx;
+        float3 span   = max(abs(bd.ddx), abs(bd.ddy));
+        float3 distPx = abs(bd.lambda) / max(span, float3(1e-20f, 1e-20f, 1e-20f));
         if (isIsoMode && (v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
-            if ((v1.edgeFlags & v2.edgeFlags) == 0u) dUse.x = 1e6f;
-            if ((v2.edgeFlags & v0.edgeFlags) == 0u) dUse.y = 1e6f;
-            if ((v0.edgeFlags & v1.edgeFlags) == 0u) dUse.z = 1e6f;
+            if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 2.0f;
+            if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 2.0f;
+            if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 2.0f;
         }
-        float minEdge = min(min(dUse.x, dUse.y), dUse.z);
-        float triScale = isIsoMode ? 1.0f
-                                   : saturate(min(min(rcp(max(grad.x, 1e-5f)), rcp(max(grad.y, 1e-5f))), rcp(max(grad.z, 1e-5f))) * 0.14f);
-        float wireAlpha = (1.0f - smoothstep(0.45f, 1.35f, minEdge)) * (isIsoMode ? 0.68f : 0.55f) * triScale;
-        float luma = dot(col, float3(0.299f, 0.587f, 0.114f));
-        float3 wireColor = luma > 0.45f ? float3(0.06f, 0.07f, 0.09f) : float3(0.86f, 0.90f, 0.95f);
-        col = lerp(col, wireColor, wireAlpha);
+        float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
+        if (coverage > 0.0f) {
+            float frequency = max(span.x, max(span.y, span.z));
+            float strength  = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
+            const float3 kWireLuma = float3(0.2126f, 0.7152f, 0.0722f);
+            bool   lightWire = dot(mat.base, kWireLuma) < 0.09f;
+            float3 display   = saturate(col);
+            float  luma      = dot(display, kWireLuma);
+            float  ink       = lightWire ? 1.0f : 0.0f;
+            float  amount    = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
+            float3 stroke    = lerp(display, float3(ink, ink, ink), amount);
+            col = lerp(col, stroke, strength);
+        }
     } else if (mode == 3u) {
         col = float3(abs(motionUv) * 25.0f, 0.08f);
     }

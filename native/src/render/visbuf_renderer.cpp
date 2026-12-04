@@ -150,6 +150,7 @@ void ViewportTargets::destroy(gpu::Dx12Context& ctx) {
     ctx.destroyTexture(bgCacheVis);
     width = height = hizW = hizH = hizMips = 0;
     hizValid = false;
+    visBufValid = false;
     bgCacheValid = false;
 }
 
@@ -308,6 +309,7 @@ void ViewportTargets::resize(gpu::Dx12Context& ctx, u32 w, u32 h) {
     dev->CreateUnorderedAccessView(motionTex.resource.Get(), nullptr, &mvuav, ctx.bindlessHeap().cpu(motionTex.uavIndex));
 
     hizValid = false;
+    visBufValid = false;
 }
 
 // =============================================================================
@@ -340,6 +342,7 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(indirectArgsBuf_);
     ctx_->destroyBuffer(zero48Buf_);
     ctx_->destroyBuffer(pickResultBuf_);
+    ctx_->destroyBuffer(syncPickReadback_);
     ctx_->destroyBuffer(marqueeBitsBuf_);
     ctx_->destroyBuffer(marqueeOutBuf_);
     ctx_->destroyBuffer(marqueeReadbackBuf_);
@@ -616,10 +619,12 @@ void VisBufRenderer::createWorkingBuffers() {
     zero48Buf_ = ctx_->createBuffer(48, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"Zero48");
     std::memset(zero48Buf_.mapped, 0, 48);
 
-    // 32-byte GPU PickResult buffer
+    // 32-byte GPU PickResult buffer + 32-byte sync readback buffer
     pickResultBuf_ = ctx_->createBuffer(
         sizeof(PickResultCpu), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"PickResult");
     ctx_->createBufferUav(pickResultBuf_, 1, sizeof(PickResultCpu), false);
+    syncPickReadback_ = ctx_->createBuffer(
+        sizeof(PickResultCpu), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"SyncPickReadback");
 
     // GPU Marquee selection working buffers (128 KB bitset + 64 KB output + readback)
     const u32 marqueeWords = (kMaxMarqueeInstances + 31u) / 32u;
@@ -1153,8 +1158,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     fc->projParams = {
         camera.projReverseZ().m[0],
         camera.projReverseZ().m[5],
-        camera.projReverseZ().m[0],
-        camera.projReverseZ().m[5]
+        camera.prevProjReverseZ().m[0],
+        camera.prevProjReverseZ().m[5]
     };
 
     fc->counts[0] = instanceCount;
@@ -1199,13 +1204,27 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     cmd->SetGraphicsRootConstantBufferView(1, cbAlloc.gpu);
     lastFrameConstantsGpu_ = cbAlloc.gpu;
 
-    // 2. Zero cull counters (48 bytes)
+    // 2. Zero cull counters (48 bytes) & synchronize shared cull working buffers from any prior pane/frame
     auto resetCullCounters = [&]() {
-        auto b0 = gpu::Dx12Context::makeBufferBarrier(
-            countersBuf_.resource.Get(),
-            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
-            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST);
-        gpu::Dx12Context::emitBarriers(cmd, {&b0, 1}, {});
+        D3D12_BUFFER_BARRIER preReset[4]{
+            gpu::Dx12Context::makeBufferBarrier(
+                countersBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST),
+            gpu::Dx12Context::makeBufferBarrier(
+                drawMeshletsBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeBufferBarrier(
+                largeItemsBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeBufferBarrier(
+                occludedListBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        };
+        gpu::Dx12Context::emitBarriers(cmd, preReset, {});
         cmd->CopyBufferRegion(countersBuf_.resource.Get(), 0, zero48Buf_.resource.Get(), 0, 48);
         auto b1 = gpu::Dx12Context::makeBufferBarrier(
             countersBuf_.resource.Get(),
@@ -1767,12 +1786,14 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         }
     }
 
+    targets.visBufValid = true;
     if (writePickAndStats) {
         if (!countersCopied) {
             cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0,  countersBuf_.resource.Get(), 0, 48);
         }
         cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 48, pickResultBuf_.resource.Get(), 0, 32);
         readbackWritten_[frameIdx] = true;
+        readbackMeta_[frameIdx]    = {camera.positionWorld(), cursorX, cursorY, opts.pickPaneTag, true};
         lastCullStats_.totalInstances = instanceCount;
     }
 
@@ -1826,6 +1847,91 @@ void VisBufRenderer::readCompletedReadbacks(u32 frameIdx) {
     lastCullStats_.totalCandMeshlets = c[7] + c[8];
 
     std::memcpy(&lastPick_, static_cast<const u8*>(readbackBufs_[frameIdx].mapped) + 48, sizeof(PickResultCpu));
+    lastPickMeta_ = readbackMeta_[frameIdx];
+}
+
+bool VisBufRenderer::pickPixelSync(ViewportTargets& targets,
+                                   const ViewportCamera& camera,
+                                   u32 instanceCount,
+                                   u32 cursorX,
+                                   u32 cursorY,
+                                   PickResultCpu& outPick) {
+    outPick = {};
+    if (!ctx_ || !targets.visBufValid || !targets.visBuf.valid() || !targets.depthBuf.valid() ||
+        !instancesBuf_.valid() || !syncPickReadback_.mapped || instanceCount == 0 ||
+        targets.width == 0 || targets.height == 0) {
+        return false;
+    }
+    const u32 cx = std::min(cursorX, targets.width - 1u);
+    const u32 cy = std::min(cursorY, targets.height - 1u);
+
+    ctx_->waitIdle();
+    auto* cmd = ctx_->beginFrameCommands(0);
+
+    auto cbAlloc = ctx_->allocFrameUpload(0, sizeof(GpuFrameConstants), 256);
+    auto* fc = static_cast<GpuFrameConstants*>(cbAlloc.cpu);
+    std::memset(fc, 0, sizeof(GpuFrameConstants));
+    fc->viewProjCameraRel    = camera.viewProjCameraRel();
+    fc->invViewProjCameraRel = camera.invViewProjCameraRel();
+    fc->viewCameraRel        = camera.viewCameraRel();
+    fc->viewportSize         = {
+        static_cast<f32>(targets.width),
+        static_cast<f32>(targets.height),
+        1.0f / static_cast<f32>(targets.width),
+        1.0f / static_cast<f32>(targets.height)
+    };
+    fc->counts[0]    = instanceCount;
+    fc->bindless0[0] = instancesBuf_.srvIndex;
+    fc->bindless1[3] = targets.visBuf.srvIndex;
+    fc->bindless2[0] = targets.depthBuf.srvIndex;
+    cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
+
+    D3D12_TEXTURE_BARRIER preTex[2]{
+        gpu::Dx12Context::makeTextureBarrier(
+            targets.visBuf.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+        gpu::Dx12Context::makeTextureBarrier(
+            targets.depthBuf.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+    };
+    auto preBuf = gpu::Dx12Context::makeBufferBarrier(
+        pickResultBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    gpu::Dx12Context::emitBarriers(cmd, {&preBuf, 1}, preTex);
+
+    PickPushConstants pickPush{pickResultBuf_.uavIndex, cx, cy, 0u};
+    cmd->SetPipelineState(psoPick_.Get());
+    cmd->SetComputeRoot32BitConstants(0, sizeof(pickPush) / 4, &pickPush, 0);
+    cmd->Dispatch(1u, 1u, 1u);
+
+    auto copyBuf = gpu::Dx12Context::makeBufferBarrier(
+        pickResultBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+    D3D12_TEXTURE_BARRIER postTex[2]{
+        gpu::Dx12Context::makeTextureBarrier(
+            targets.visBuf.resource.Get(),
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+        gpu::Dx12Context::makeTextureBarrier(
+            targets.depthBuf.resource.Get(),
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
+    };
+    gpu::Dx12Context::emitBarriers(cmd, {&copyBuf, 1}, postTex);
+    cmd->CopyBufferRegion(syncPickReadback_.resource.Get(), 0, pickResultBuf_.resource.Get(), 0, sizeof(PickResultCpu));
+
+    const u64 fv = ctx_->submitFrameCommands(0);
+    ctx_->waitForFenceValue(fv);
+    std::memcpy(&outPick, syncPickReadback_.mapped, sizeof(PickResultCpu));
+    return true;
 }
 
 std::vector<u8> VisBufRenderer::readbackColorRgbaSync(ViewportTargets& targets) {

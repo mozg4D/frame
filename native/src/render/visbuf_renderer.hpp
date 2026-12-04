@@ -88,6 +88,7 @@ struct RenderViewportOptions {
     bool                             hideGrid           = false;
     TransformCacheMode               transformCacheMode = TransformCacheMode::None;
     std::span<const WorldLineVertex> worldLines         = {};
+    u32                              pickPaneTag        = 0u;
 };
 
 // Per-viewport GPU render targets (owned per main/detached window so every window has its own VisBuf/Depth/HiZ)
@@ -115,7 +116,8 @@ struct ViewportTargets {
     gpu::GpuTexture bgCacheVis;
     bool            bgCacheValid = false;
 
-    bool hizValid = false;
+    bool hizValid    = false;
+    bool visBufValid = false;
 
     void resize(gpu::Dx12Context& ctx, u32 w, u32 h);
     void ensureWboitTargets(gpu::Dx12Context& ctx);
@@ -175,9 +177,23 @@ public:
     void readCompletedReadbacks(u32 frameIdx);
 
     const PickResultCpu& lastPick() const { return lastPick_; }
+    const Vec3d&         lastPickCamPosWorld() const { return lastPickMeta_.camPosWorld; }
+    u32                  lastPickCursorX() const { return lastPickMeta_.cursorX; }
+    u32                  lastPickCursorY() const { return lastPickMeta_.cursorY; }
+    u32                  lastPickPaneTag() const { return lastPickMeta_.paneTag; }
+    bool                 lastPickHasMeta() const { return lastPickMeta_.valid; }
     const CullStats&     lastCullStats() const { return lastCullStats_; }
     u32                  uploadedInstanceCount() const { return uploadedInstanceCount_; }
     u32                  activeLightCount() const { return activeLightCount_; }
+
+    // Instant synchronous 1-thread GPU pick on an already-rendered viewport's VisBuf+Depth
+    // (invoked ONLY on discrete mouse-press when async hover pick is stale or in detached/inactive panes!)
+    bool pickPixelSync(ViewportTargets& targets,
+                       const ViewportCamera& camera,
+                       u32 instanceCount,
+                       u32 cursorX,
+                       u32 cursorY,
+                       PickResultCpu& outPick);
 
     // Saves RGBA8 buffer to a lossless PNG file via Windows WIC (zero external libraries!)
     static bool saveRgbaToPngFile(const std::filesystem::path& path, u32 width, u32 height, std::span<const u8> rgba);
@@ -263,7 +279,8 @@ private:
     gpu::GpuBuffer countersBuf_;      // 48 bytes
     gpu::GpuBuffer indirectArgsBuf_;  // 80 bytes
     gpu::GpuBuffer zero48Buf_;        // 48 bytes static zeros for fast Clear
-    gpu::GpuBuffer pickResultBuf_;    // 32 bytes GPU UAV
+    gpu::GpuBuffer pickResultBuf_;     // 32 bytes GPU UAV
+    gpu::GpuBuffer syncPickReadback_;  // 32 bytes readback for on-press exact pick
 
     // GPU Marquee selection working buffers (128 KB bitset for 1M instances + 64 KB compacted output)
     static constexpr u32 kMaxMarqueeInstances = 1048576u;
@@ -272,9 +289,18 @@ private:
     gpu::GpuBuffer marqueeOutBuf_;
     gpu::GpuBuffer marqueeReadbackBuf_;
 
-    // Per-frame readback buffers (80 bytes: 48B counters + 32B pick result)
+    // Per-frame readback buffers (80 bytes: 48B counters + 32B pick result) + pick camera/cursor metadata
+    struct PickReadbackMeta {
+        Vec3d camPosWorld{};
+        u32   cursorX = 0;
+        u32   cursorY = 0;
+        u32   paneTag = 0;
+        bool  valid   = false;
+    };
     std::array<gpu::GpuBuffer, gpu::kFramesInFlight> readbackBufs_{};
     std::array<bool, gpu::kFramesInFlight>           readbackWritten_{false, false};
+    std::array<PickReadbackMeta, gpu::kFramesInFlight> readbackMeta_{};
+    PickReadbackMeta                                   lastPickMeta_{};
 
     // Dynamic 3D world-space line buffer (for dangling SplinePatch spans & cages)
     gpu::GpuBuffer worldLinesBuf_;

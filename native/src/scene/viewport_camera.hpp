@@ -38,6 +38,16 @@ struct CameraPoseSnapshot {
     f64      rememberedDepth = 12.0;
 };
 
+struct OrbitDragAnchor {
+    Vec3d pivotWorld{0.0, 0.0, 0.0};
+    f64   startYaw   = 0.0;
+    f64   startPitch = 0.0;
+    f64   localX     = 0.0; // dot(startEye - pivot, startRight)
+    f64   localY     = 0.0; // dot(startEye - pivot, startUp)
+    f64   localZ     = 1.0; // dot(pivot - startEye, startForward) > 0
+    bool  valid      = false;
+};
+
 // Orbit / Pan / Cursor-Anchored Zoom Float64 Viewport Camera supporting Perspective & 3 Orthographic projections
 // with Reverse-Z depth and Camera-Relative Floating Origin matrices.
 class ViewportCamera {
@@ -54,6 +64,9 @@ public:
     void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
     void setFovDeg(f32 deg) { fovYRad_ = std::clamp(deg, 10.0f, 120.0f) * (kPiF / 180.0f); }
     void orbit(f64 deltaYawRad, f64 deltaPitchRad);
+    // Cursor-anchored orbit around an arbitrary 3D world pivot without snapping or jumping the camera!
+    OrbitDragAnchor beginOrbitDrag(Vec3d pivotWorld, bool rememberSurface = false);
+    void            updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDeltaYawRad, f64 totalDeltaPitchRad);
     void pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, f64 overrideDepth = -1.0);
     void zoom(f64 wheelSteps);
     void zoomAtCursor(f64 wheelSteps,
@@ -61,13 +74,25 @@ public:
                       f32 py,
                       u32 viewW,
                       u32 viewH,
-                      const Vec3d* anchorWorld = nullptr);
+                      const Vec3d* anchorWorld = nullptr,
+                      bool rememberAnchorSurface = true);
     void frameBounds(Vec3d center, f64 radius);
 
-    // Remembered surface depth for smooth pan & cursor-anchored zoom on background misses
-    f64  rememberedSurfaceDepth() const { return rememberedDepth_; }
-    void setRememberedSurfaceDepth(f64 d);
-    void resetSurfaceMemory();
+    // Remembered surface point & depth for cursor-anchored orbit, pan & zoom on background misses
+    // (Frame contract: prefer mesh/spline hit -> else camera-normal plane through remembered surface -> else finite XZ guide!)
+    f64   rememberedSurfaceDepth() const { return rememberedDepth_; }
+    void  setRememberedSurfaceDepth(f64 d);
+    void  rememberSurfacePoint(Vec3d worldPos);
+    bool  hasRememberedSurface() const { return hasRememberedSurface_; }
+    Vec3d rememberedSurfacePoint() const { return rememberedSurface_; }
+    void  resetSurfaceMemory();
+    Vec3d resolveNavigationAnchor(f32 px,
+                                  f32 py,
+                                  u32 viewW,
+                                  u32 viewH,
+                                  const Vec3d* surfaceHitWorld,
+                                  bool sceneHasGeometry = true,
+                                  bool* outFromSurface = nullptr) const;
 
     CameraPoseSnapshot capturePose() const;
     void               restorePose(const CameraPoseSnapshot& snap);
@@ -106,6 +131,7 @@ public:
     const Mat4f& viewCameraRel() const { return viewCameraRel_; }
     const Mat4f& prevViewCameraRel() const { return prevViewCameraRel_; }
     const Mat4f& projReverseZ() const { return projReverseZ_; }
+    const Mat4f& prevProjReverseZ() const { return prevProjReverseZ_; }
     const Mat4f& viewProjCameraRel() const { return viewProjCameraRel_; }
     const Mat4f& invViewProjCameraRel() const { return invViewProjCameraRel_; }
     const Mat4f& prevViewProjCameraRel() const { return prevViewProjCameraRel_; }
@@ -138,6 +164,8 @@ private:
     f64   distance_        = 95.0;
     f64   orthoHalfHeight_ = 12.0;
     f64   rememberedDepth_ = 95.0;
+    Vec3d rememberedSurface_{0.0, 0.0, 0.0};
+    bool  hasRememberedSurface_ = false;
 
     f32 fovYRad_    = 45.0f * (kPiF / 180.0f);
     f32 nearPlane_  = 0.05f;
@@ -151,6 +179,7 @@ private:
     Mat4f viewCameraRel_{};
     Mat4f prevViewCameraRel_{};
     Mat4f projReverseZ_{};
+    Mat4f prevProjReverseZ_{};
     Mat4f viewProjCameraRel_{};
     Mat4f invViewProjCameraRel_{};
     Mat4f prevViewProjCameraRel_{};

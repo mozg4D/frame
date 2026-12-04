@@ -263,29 +263,46 @@ inline uint cameraViewKind() {
     return (gFrame.bindless4.z >> 1u) & 3u;
 }
 
-inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat, float P00, float P11) {
+inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat, float P00, float P11, float nearPlane) {
     if (isOrthoCamera() || gFrame.hizParams.w < 0.5f || gFrame.bindless1.z == kInvalidVisId) return false;
     float3 viewPos = mul((float3x3)viewMat, centerCamRel);
     float4 uvRect;
     float nearestRevZ;
-    if (!projectSphereToUv(viewPos, radius, P00, P11, gFrame.cameraOffsetGpuOrigin.w, uvRect, nearestRevZ)) {
+    if (!projectSphereToUv(viewPos, radius, P00, P11, nearPlane, uvRect, nearestRevZ)) {
         return false;
     }
 
-    float2 hizDim = gFrame.hizParams.xy;
-    float2 rectSizePx = max((uvRect.zw - uvRect.xy) * hizDim, float2(1.0f, 1.0f));
-    float maxDim = max(rectSizePx.x, rectSizePx.y);
-    float mip = clamp(ceil(log2(maxDim)), 0.0f, max(gFrame.hizParams.z - 1.0f, 0.0f));
+    uint mipCount = max(uint(gFrame.hizParams.z), 1u);
+    uint hizW     = max(uint(gFrame.hizParams.x), 1u);
+    uint hizH     = max(uint(gFrame.hizParams.y), 1u);
+    float2 rectSizePx = max((uvRect.zw - uvRect.xy) * float2(float(hizW), float(hizH)), float2(1.0f, 1.0f));
+    float  maxDim     = max(rectSizePx.x, rectSizePx.y);
+    uint   mip        = min(uint(ceil(log2(maxDim))), mipCount - 1u);
+
+    uint  mipW = max(hizW >> mip, 1u);
+    uint  mipH = max(hizH >> mip, 1u);
+    uint2 maxC = uint2(mipW - 1u, mipH - 1u);
+    uint2 tMin = min(uint2(floor(uvRect.xy * float2(float(mipW), float(mipH)))), maxC);
+    uint2 tMax = min(uint2(floor(uvRect.zw * float2(float(mipW), float(mipH)))), maxC);
+    // Guarantee the 2x2 corner fetches cover 100% of every overlapped texel (zero skipped middle texel!)
+    if ((tMax.x - tMin.x > 1u || tMax.y - tMin.y > 1u) && (mip + 1u) < mipCount) {
+        mip += 1u;
+        mipW = max(hizW >> mip, 1u);
+        mipH = max(hizH >> mip, 1u);
+        maxC = uint2(mipW - 1u, mipH - 1u);
+        tMin = min(uint2(floor(uvRect.xy * float2(float(mipW), float(mipH)))), maxC);
+        tMax = min(uint2(floor(uvRect.zw * float2(float(mipW), float(mipH)))), maxC);
+    }
 
     Texture2D<float> hizTex = ResourceDescriptorHeap[gFrame.bindless1.z];
-    float d0 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.x, uvRect.y), mip);
-    float d1 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.z, uvRect.y), mip);
-    float d2 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.x, uvRect.w), mip);
-    float d3 = hizTex.SampleLevel(gSampPointClamp, float2(uvRect.z, uvRect.w), mip);
+    float d0 = hizTex.Load(int3(tMin.x, tMin.y, mip));
+    float d1 = hizTex.Load(int3(tMax.x, tMin.y, mip));
+    float d2 = hizTex.Load(int3(tMin.x, tMax.y, mip));
+    float d3 = hizTex.Load(int3(tMax.x, tMax.y, mip));
     float minDepth = min(min(d0, d1), min(d2, d3));
 
-    // In Reverse-Z, smaller depth means farther. If our nearest point is strictly farther than the farthest occluder -> occluded!
-    return nearestRevZ < minDepth;
+    // In Reverse-Z, smaller depth means farther. Keep a tiny conservative margin against FP32 projection jitter.
+    return (nearestRevZ * 1.0005f) < minDepth;
 }
 
 inline float3 hashColor(uint seed) {

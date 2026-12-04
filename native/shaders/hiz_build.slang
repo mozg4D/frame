@@ -22,20 +22,23 @@ void csHizMip0(uint3 dtid : SV_DispatchThreadID) {
     Texture2D<float>   srcDepth = ResourceDescriptorHeap[gPush.srcSrv];
     RWTexture2D<float> dstHiz   = ResourceDescriptorHeap[gPush.dstUav];
 
-    // Map dst texel to 2x2 (or 1x1) region of full-res depth buffer and take conservative MIN (Reverse-Z farthest)
-    float2 scale = float2(float(gPush.srcWidth) / float(gPush.dstWidth),
-                          float(gPush.srcHeight) / float(gPush.dstHeight));
-    uint2 p0 = uint2(floor(float2(dtid.xy) * scale));
-    uint2 p1 = min(p0 + uint2(1, 0), uint2(gPush.srcWidth - 1, gPush.srcHeight - 1));
-    uint2 p2 = min(p0 + uint2(0, 1), uint2(gPush.srcWidth - 1, gPush.srcHeight - 1));
-    uint2 p3 = min(p0 + uint2(1, 1), uint2(gPush.srcWidth - 1, gPush.srcHeight - 1));
+    // Exact conservative MIN over ALL source depth pixels overlapping this Hi-Z mip0 texel
+    // (at most 3x3 since dst = prevPow2(src) >= src/2 -> zero dropped background gaps!)
+    uint x0 = (dtid.x * gPush.srcWidth) / gPush.dstWidth;
+    uint x1 = min(((dtid.x + 1u) * gPush.srcWidth + gPush.dstWidth - 1u) / gPush.dstWidth - 1u, gPush.srcWidth - 1u);
+    uint y0 = (dtid.y * gPush.srcHeight) / gPush.dstHeight;
+    uint y1 = min(((dtid.y + 1u) * gPush.srcHeight + gPush.dstHeight - 1u) / gPush.dstHeight - 1u, gPush.srcHeight - 1u);
+    x1 = max(x1, x0);
+    y1 = max(y1, y0);
 
-    float d0 = srcDepth.Load(int3(p0, 0));
-    float d1 = srcDepth.Load(int3(p1, 0));
-    float d2 = srcDepth.Load(int3(p2, 0));
-    float d3 = srcDepth.Load(int3(p3, 0));
+    float minD = 1.0f;
+    for (uint y = y0; y <= y1; ++y) {
+        for (uint x = x0; x <= x1; ++x) {
+            minD = min(minD, srcDepth.Load(int3(x, y, 0)));
+        }
+    }
 
-    dstHiz[dtid.xy] = min(min(d0, d1), min(d2, d3));
+    dstHiz[dtid.xy] = minD;
 }
 
 [shader("compute")]

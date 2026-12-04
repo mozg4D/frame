@@ -271,26 +271,32 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                 PtBaryDeriv bd = ptComputeBarycentrics(c0, c1, c2, pixelNdc, gFrame.viewportSize.zw);
 
                 if (showWire || showIso) {
-                    float3 grad    = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
-                    float3 distPx  = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
+                    float3 span   = max(abs(bd.ddx), abs(bd.ddy));
+                    float3 distPx = abs(bd.lambda) / max(span, float3(1e-20f, 1e-20f, 1e-20f));
+                    bool   isClassifiedCage = false;
                     if (showIso && !showWire) {
                         if ((packedTri & kTriHasEdgeMaskBit) != 0u) {
-                            if ((packedTri & kTriEdgeBcBit) == 0u) distPx.x = 1e6f;
-                            if ((packedTri & kTriEdgeCaBit) == 0u) distPx.y = 1e6f;
-                            if ((packedTri & kTriEdgeAbBit) == 0u) distPx.z = 1e6f;
+                            isClassifiedCage = true;
+                            if ((packedTri & kTriEdgeBcBit) == 0u) distPx.x = 2.0f;
+                            if ((packedTri & kTriEdgeCaBit) == 0u) distPx.y = 2.0f;
+                            if ((packedTri & kTriEdgeAbBit) == 0u) distPx.z = 2.0f;
                         } else if ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
-                            if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 1e6f;
-                            if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 1e6f;
-                            if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 1e6f;
+                            isClassifiedCage = true;
+                            if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 2.0f;
+                            if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 2.0f;
+                            if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 2.0f;
                         }
                     }
-                    float  minEdge = min(min(distPx.x, distPx.y), distPx.z);
-                    float  triScale = (showIso && !showWire) ? 1.0f
-                                                             : saturate(min(min(rcp(max(grad.x, 1e-5f)), rcp(max(grad.y, 1e-5f))), rcp(max(grad.z, 1e-5f))) * 0.14f);
-                    float  wireAlpha = (1.0f - smoothstep(0.45f, 1.35f, minEdge)) * 0.56f * triScale;
-                    float  luma = dot(col, float3(0.299f, 0.587f, 0.114f));
-                    float3 wireColor = luma > 0.45f ? float3(0.06f, 0.07f, 0.09f) : float3(0.88f, 0.92f, 0.96f);
-                    col = lerp(col, wireColor, wireAlpha);
+                    float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
+                    if (coverage > 0.0f) {
+                        if (isClassifiedCage) {
+                            col = lerp(col, float3(0.18095f, 0.3542f, 0.4158f), coverage);
+                        } else {
+                            float frequency = max(span.x, max(span.y, span.z));
+                            float alpha     = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f)) * 0.46f;
+                            col = lerp(col, float3(0.05f, 0.06f, 0.08f), alpha);
+                        }
+                    }
                 }
 
                 if (isSelected || isHovered) {
