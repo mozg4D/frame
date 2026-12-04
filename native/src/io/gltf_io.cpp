@@ -1069,12 +1069,13 @@ bool exportSceneToGlbBytes(const SceneStore& scene,
         Vec3f mn{}, mx{};
     };
     struct PrimDesc { u32 posAcc, normAcc, uvAcc, idxAcc; i32 matIdx; bool hasUv; };
+    struct MeshOutDesc { std::vector<PrimDesc> prims; };
     struct NodeDesc { std::string name; u32 meshIdx; };
 
-    std::vector<BvDesc>   bvs;
-    std::vector<AccDesc>  accs;
-    std::vector<PrimDesc> prims;
-    std::vector<NodeDesc> nodes;
+    std::vector<BvDesc>      bvs;
+    std::vector<AccDesc>     accs;
+    std::vector<MeshOutDesc> outMeshes;
+    std::vector<NodeDesc>    nodes;
 
     auto appendBin = [&](const void* data, size_t len, u32 target) -> u32 {
         while (bin.size() & 3u) bin.push_back(0u);
@@ -1113,16 +1114,8 @@ bool exportSceneToGlbBytes(const SceneStore& scene,
             wNorm[v] = normalize(wn).toFloat();
         }
 
-        std::vector<u32> idx(tc * 3);
-        for (size_t t = 0; t < tc; ++t) {
-            idx[t * 3 + 0] = m.indices[t * 3 + 0];
-            idx[t * 3 + 1] = m.indices[t * 3 + (flipWinding ? 2 : 1)];
-            idx[t * 3 + 2] = m.indices[t * 3 + (flipWinding ? 1 : 2)];
-        }
-
-        const u32 posBv  = appendBin(wPos.data(),  wPos.size() * 12, 34962u);
-        const u32 nrmBv  = appendBin(wNorm.data(), wNorm.size() * 12, 34962u);
-        const u32 idxBv  = appendBin(idx.data(),   idx.size() * 4,   34963u);
+        const u32 posBv = appendBin(wPos.data(),  wPos.size() * 12, 34962u);
+        const u32 nrmBv = appendBin(wNorm.data(), wNorm.size() * 12, 34962u);
 
         const u32 posAcc = static_cast<u32>(accs.size());
         accs.push_back({posBv, static_cast<u32>(vc), 5126u, "VEC3", true, box.min, box.max});
@@ -1137,18 +1130,55 @@ bool exportSceneToGlbBytes(const SceneStore& scene,
             accs.push_back({uvBv, static_cast<u32>(vc), 5126u, "VEC2", false, {}, {}});
         }
 
-        const u32 idxAcc = static_cast<u32>(accs.size());
-        accs.push_back({idxBv, static_cast<u32>(idx.size()), 5125u, "SCALAR", false, {}, {}});
-
-        const i32 matIdx = (occ.materialId != kInvalidU32 && occ.materialId < scene.materials().size())
-                               ? static_cast<i32>(occ.materialId)
-                               : -1;
-        const u32 meshOutIdx = static_cast<u32>(prims.size());
-        prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, matIdx, hasUv});
+        const i32 baseMatIdx = (occ.materialId != kInvalidU32 && occ.materialId < scene.materials().size())
+                                   ? static_cast<i32>(occ.materialId)
+                                   : -1;
+        MeshOutDesc meshOut{};
+        const bool hasFaceMasks = (m.triMaterialIds.size() == tc && !m.materialPalette.empty());
+        if (!hasFaceMasks) {
+            std::vector<u32> idx(tc * 3);
+            for (size_t t = 0; t < tc; ++t) {
+                idx[t * 3 + 0] = m.indices[t * 3 + 0];
+                idx[t * 3 + 1] = m.indices[t * 3 + (flipWinding ? 2 : 1)];
+                idx[t * 3 + 2] = m.indices[t * 3 + (flipWinding ? 1 : 2)];
+            }
+            const u32 idxBv  = appendBin(idx.data(), idx.size() * 4, 34963u);
+            const u32 idxAcc = static_cast<u32>(accs.size());
+            accs.push_back({idxBv, static_cast<u32>(idx.size()), 5125u, "SCALAR", false, {}, {}});
+            meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, baseMatIdx, hasUv});
+        } else {
+            // Preserve per-face material masks as distinct glTF primitives (BUG-P025).
+            std::vector<i32> matOrder;
+            std::unordered_map<i32, std::vector<u32>> buckets;
+            for (size_t t = 0; t < tc; ++t) {
+                const u16 slot = m.triMaterialIds[t];
+                i32 triMat = baseMatIdx;
+                if (slot > 0u && static_cast<size_t>(slot - 1u) < m.materialPalette.size()) {
+                    const u32 gMat = m.materialPalette[slot - 1u];
+                    triMat = (gMat < scene.materials().size()) ? static_cast<i32>(gMat) : -1;
+                }
+                auto [it, inserted] = buckets.emplace(triMat, std::vector<u32>{});
+                if (inserted) matOrder.push_back(triMat);
+                it->second.push_back(m.indices[t * 3 + 0]);
+                it->second.push_back(m.indices[t * 3 + (flipWinding ? 2 : 1)]);
+                it->second.push_back(m.indices[t * 3 + (flipWinding ? 1 : 2)]);
+            }
+            for (i32 matIdx : matOrder) {
+                const auto& bucket = buckets[matIdx];
+                if (bucket.empty()) continue;
+                const u32 idxBv  = appendBin(bucket.data(), bucket.size() * 4, 34963u);
+                const u32 idxAcc = static_cast<u32>(accs.size());
+                accs.push_back({idxBv, static_cast<u32>(bucket.size()), 5125u, "SCALAR", false, {}, {}});
+                meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, matIdx, hasUv});
+            }
+        }
+        if (meshOut.prims.empty()) continue;
+        const u32 meshOutIdx = static_cast<u32>(outMeshes.size());
+        outMeshes.push_back(std::move(meshOut));
         nodes.push_back({m.name.empty() ? ("Mesh_" + std::to_string(oi)) : m.name, meshOutIdx});
     }
 
-    if (prims.empty()) return false;
+    if (outMeshes.empty()) return false;
     while (bin.size() & 3u) bin.push_back(0u);
 
     std::ostringstream js;
@@ -1180,14 +1210,18 @@ bool exportSceneToGlbBytes(const SceneStore& scene,
     }
 
     js << "\"meshes\":[";
-    for (size_t i = 0; i < prims.size(); ++i) {
-        const auto& p = prims[i];
-        js << (i ? "," : "") << "{\"primitives\":[{\"attributes\":{\"POSITION\":" << p.posAcc
-           << ",\"NORMAL\":" << p.normAcc;
-        if (p.hasUv) js << ",\"TEXCOORD_0\":" << p.uvAcc;
-        js << "},\"indices\":" << p.idxAcc;
-        if (p.matIdx >= 0) js << ",\"material\":" << p.matIdx;
-        js << "}]}";
+    for (size_t i = 0; i < outMeshes.size(); ++i) {
+        js << (i ? "," : "") << "{\"primitives\":[";
+        for (size_t pi = 0; pi < outMeshes[i].prims.size(); ++pi) {
+            const auto& p = outMeshes[i].prims[pi];
+            js << (pi ? "," : "") << "{\"attributes\":{\"POSITION\":" << p.posAcc
+               << ",\"NORMAL\":" << p.normAcc;
+            if (p.hasUv) js << ",\"TEXCOORD_0\":" << p.uvAcc;
+            js << "},\"indices\":" << p.idxAcc;
+            if (p.matIdx >= 0) js << ",\"material\":" << p.matIdx;
+            js << "}";
+        }
+        js << "]}";
     }
     js << "],";
 

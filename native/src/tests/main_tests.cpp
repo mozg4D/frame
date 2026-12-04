@@ -3035,8 +3035,9 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         CHECK(stSc.count() == 1 && stSc.names()[0] == "BracketPart" && !stMeshes.empty(),
               "STEP preserved MANIFOLD_SOLID_BREP part name 'BracketPart'");
         CHECK(stMeshes[0].indices.size() / 3 >= 60, "STEP tessellated planar hole + cylindrical surface cleanly");
-        CHECK(std::abs(stMeshes[0].bounds.max.x - 1.0f) < 0.05f && std::abs(stMeshes[0].bounds.max.z - 1.0f) < 0.05f,
-              "STEP SI_UNIT(.MILLI.,.METRE.) scaled 1000mm -> 1.0m accurately");
+        CHECK(std::abs(stMeshes[0].bounds.max.x - 1.0f) < 0.05f && std::abs(stMeshes[0].bounds.max.y - 1.0f) < 0.05f &&
+                  std::abs(stMeshes[0].bounds.min.z + 1.0f) < 0.05f,
+              "STEP SI_UNIT(.MILLI.,.METRE.) scaled 1000mm -> 1.0m in Frame Y-up (X, Z, -Y) accurately");
     }
 
     // 6. External File Instance Resolution & Live Hot-Reload

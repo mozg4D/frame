@@ -247,6 +247,529 @@ inline f32 smoothMin(f32 a, f32 b, f32 k) {
     return std::min(a, b) - h * h * k * 0.25f;
 }
 
+inline f32 smoothMax(f32 a, f32 b, f32 k) {
+    return -smoothMin(-a, -b, k);
+}
+
+// Compute connected shell components inside an operand's triangle soup (so a single mesh with an enclosed
+// inner shell OR two separate operands both participate in alternating solid/cavity nesting!).
+std::vector<OperandSdf> splitOperandIntoShells(const std::vector<UniteTri>& tris) {
+    std::vector<OperandSdf> out;
+    if (tris.empty()) return out;
+
+    struct QKey {
+        i64 x, y, z;
+        bool operator==(const QKey&) const = default;
+    };
+    struct QKeyHash {
+        size_t operator()(const QKey& k) const noexcept {
+            u64 h = static_cast<u64>(k.x) * 73856093ull ^ static_cast<u64>(k.y) * 19349663ull ^ static_cast<u64>(k.z) * 83492791ull;
+            h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+            return static_cast<size_t>(h);
+        }
+    };
+    auto qpt = [](const Vec3f& p) -> QKey {
+        return {static_cast<i64>(std::llround(static_cast<f64>(p.x) * 1e5)),
+                static_cast<i64>(std::llround(static_cast<f64>(p.y) * 1e5)),
+                static_cast<i64>(std::llround(static_cast<f64>(p.z) * 1e5))};
+    };
+
+    const u32 tc = static_cast<u32>(tris.size());
+    std::unordered_map<QKey, u32, QKeyHash> vMap;
+    vMap.reserve(tc * 2u);
+    std::vector<std::array<u32, 3>> triV(tc);
+    auto getV = [&](const Vec3f& p) -> u32 {
+        const QKey k = qpt(p);
+        auto it = vMap.find(k);
+        if (it != vMap.end()) return it->second;
+        const u32 id = static_cast<u32>(vMap.size());
+        vMap.emplace(k, id);
+        return id;
+    };
+    for (u32 t = 0; t < tc; ++t) {
+        triV[t] = {getV(tris[t].a), getV(tris[t].b), getV(tris[t].c)};
+    }
+    const u32 vc = static_cast<u32>(vMap.size());
+    std::vector<u32> parent(vc);
+    for (u32 i = 0; i < vc; ++i) parent[i] = i;
+    auto findRoot = [&](u32 x) {
+        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        return x;
+    };
+    auto uniteV = [&](u32 a, u32 b) {
+        a = findRoot(a); b = findRoot(b);
+        if (a != b) parent[b] = a;
+    };
+    for (u32 t = 0; t < tc; ++t) {
+        uniteV(triV[t][0], triV[t][1]);
+        uniteV(triV[t][1], triV[t][2]);
+    }
+    std::unordered_map<u32, u32> compIdx;
+    for (u32 t = 0; t < tc; ++t) {
+        const u32 r = findRoot(triV[t][0]);
+        auto [it, ins] = compIdx.emplace(r, static_cast<u32>(out.size()));
+        if (ins) out.emplace_back();
+        out[it->second].tris.push_back(tris[t]);
+    }
+    for (auto& s : out) s.build();
+    return out;
+}
+
+// Determine strictly-enclosed shell nesting depth (AGENTS.md: strictly enclosed disjoint boundaries alternate solid & cavity).
+std::vector<u32> computeShellNestingLevels(const std::vector<OperandSdf>& shells) {
+    const size_t n = shells.size();
+    std::vector<u32> levels(n, 0u);
+    if (n <= 1) return levels;
+
+    auto boxesIntersectStrict = [](const Aabb3f& inner, const Aabb3f& outer) -> bool {
+        const f32 eps = 1e-6f;
+        return inner.min.x > outer.min.x + eps && inner.max.x < outer.max.x - eps &&
+               inner.min.y > outer.min.y + eps && inner.max.y < outer.max.y - eps &&
+               inner.min.z > outer.min.z + eps && inner.max.z < outer.max.z - eps;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        if (shells[i].tris.empty()) continue;
+        // Sample representative points on shell i (first vertex + box center + a few vertices)
+        const Vec3f sampleA = shells[i].tris[0].a;
+        const Vec3f sampleB = shells[i].tris[shells[i].tris.size() / 2].centroid;
+        u32 depth = 0u;
+        for (size_t j = 0; j < n; ++j) {
+            if (i == j || shells[j].tris.empty()) continue;
+            if (!boxesIntersectStrict(shells[i].bounds, shells[j].bounds)) continue;
+            // Verify shell i is genuinely strictly inside shell j (negative SDF at sample points & no boundary overlap)
+            if (shells[j].evalSdf(sampleA) < -1e-6f && shells[j].evalSdf(sampleB) < -1e-6f) {
+                ++depth;
+            }
+        }
+        levels[i] = depth;
+    }
+    return levels;
+}
+
+// Exact rectilinear fast path for closed orthogonal solids when smoothing == 0 (matches Web rectilinearSolid/exact_perimeters,
+// fixing BUG-C004 enclosed cavities & BUG-C005 sub-cell thin walls with 0.000 mm surface error and minimal watertight triangles!).
+bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
+                              const std::vector<u32>& levels,
+                              u32 maxLevel,
+                              CanonicalMesh& outMesh) {
+    size_t totalTris = 0;
+    for (const auto& s : shells) totalTris += s.tris.size();
+    if (totalTris == 0 || totalTris > 4096) return false;
+
+    std::vector<f64> rawX, rawY, rawZ;
+    rawX.reserve(totalTris * 2);
+    rawY.reserve(totalTris * 2);
+    rawZ.reserve(totalTris * 2);
+
+    const f64 axisEps = 1e-5;
+    for (const auto& s : shells) {
+        for (const auto& t : s.tris) {
+            const bool sameX = std::abs(t.a.x - t.b.x) <= axisEps && std::abs(t.a.x - t.c.x) <= axisEps;
+            const bool sameY = std::abs(t.a.y - t.b.y) <= axisEps && std::abs(t.a.y - t.c.y) <= axisEps;
+            const bool sameZ = std::abs(t.a.z - t.b.z) <= axisEps && std::abs(t.a.z - t.c.z) <= axisEps;
+            if (!sameX && !sameY && !sameZ) return false;
+            rawX.push_back(t.a.x); rawX.push_back(t.b.x); rawX.push_back(t.c.x);
+            rawY.push_back(t.a.y); rawY.push_back(t.b.y); rawY.push_back(t.c.y);
+            rawZ.push_back(t.a.z); rawZ.push_back(t.b.z); rawZ.push_back(t.c.z);
+        }
+    }
+
+    auto uniqueSorted = [](std::vector<f64>& arr) {
+        std::sort(arr.begin(), arr.end());
+        std::vector<f64> u;
+        for (f64 v : arr) {
+            if (u.empty() || std::abs(v - u.back()) > 1e-6) u.push_back(v);
+        }
+        arr.swap(u);
+    };
+    uniqueSorted(rawX);
+    uniqueSorted(rawY);
+    uniqueSorted(rawZ);
+    if (rawX.size() < 2 || rawY.size() < 2 || rawZ.size() < 2) return false;
+    const u32 nx = static_cast<u32>(rawX.size() - 1u);
+    const u32 ny = static_cast<u32>(rawY.size() - 1u);
+    const u32 nz = static_cast<u32>(rawZ.size() - 1u);
+    if (static_cast<u64>(nx) * ny * nz > 65536ull) return false;
+
+    // Classify every exact rectilinear cell using alternating solid/cavity shell nesting parity
+    std::vector<u8> inside(static_cast<size_t>(nx) * ny * nz, 0u);
+    auto cellAt = [nx, ny](u32 x, u32 y, u32 z) -> size_t {
+        return (static_cast<size_t>(z) * ny + y) * nx + x;
+    };
+    for (u32 z = 0; z < nz; ++z) {
+        const f32 cz = static_cast<f32>(0.5 * (rawZ[z] + rawZ[z + 1]));
+        for (u32 y = 0; y < ny; ++y) {
+            const f32 cy = static_cast<f32>(0.5 * (rawY[y] + rawY[y + 1]));
+            for (u32 x = 0; x < nx; ++x) {
+                const Vec3f p{static_cast<f32>(0.5 * (rawX[x] + rawX[x + 1])), cy, cz};
+                bool solid = false;
+                for (u32 lv = 0; lv <= maxLevel; ++lv) {
+                    bool hitLevel = false;
+                    for (size_t si = 0; si < shells.size(); ++si) {
+                        if (levels[si] != lv) continue;
+                        if (shells[si].evalSdf(p) < 0.0f) { hitLevel = true; break; }
+                    }
+                    if (hitLevel) solid = ((lv & 1u) == 0u);
+                }
+                inside[cellAt(x, y, z)] = solid ? 1u : 0u;
+            }
+        }
+    }
+
+    auto isSolid = [&](i32 x, i32 y, i32 z) -> bool {
+        if (x < 0 || y < 0 || z < 0 || x >= static_cast<i32>(nx) || y >= static_cast<i32>(ny) || z >= static_cast<i32>(nz)) return false;
+        return inside[cellAt(static_cast<u32>(x), static_cast<u32>(y), static_cast<u32>(z))] != 0u;
+    };
+
+    const u32 gxN = nx + 1u, gyN = ny + 1u, gzN = nz + 1u;
+    auto gVertId = [gxN, gyN](u32 ix, u32 iy, u32 iz) -> u32 {
+        return (iz * gyN + iy) * gxN + ix;
+    };
+    auto gPos = [&](u32 vid) -> Vec3f {
+        const u32 ix = vid % gxN;
+        const u32 iy = (vid / gxN) % gyN;
+        const u32 iz = vid / (gxN * gyN);
+        return {static_cast<f32>(rawX[ix]), static_cast<f32>(rawY[iy]), static_cast<f32>(rawZ[iz])};
+    };
+
+    // For each plane (axis 0..2, normalSign -1/+1, planeIndex k), extract directed 2D boundary loops.
+    struct PlaneSlice {
+        int axis = 0;     // 0=X, 1=Y, 2=Z
+        int sign = 1;     // +1 or -1
+        u32 k    = 0;     // plane coordinate index
+        u32 nu   = 0, nv = 0;
+        std::vector<u8> mask; // nu * nv filled cells
+        std::vector<std::vector<u32>> loops; // loops of 3D grid vertex IDs (gVertId)
+    };
+    auto grid2DTo3D = [&](int axis, u32 k, u32 u, u32 v) -> u32 {
+        if (axis == 0) return gVertId(k, u, v); // X plane: u=Y, v=Z
+        if (axis == 1) return gVertId(u, k, v); // Y plane: u=X, v=Z
+        return gVertId(u, v, k);                // Z plane: u=X, v=Y
+    };
+    auto grid3DTo2D = [&](int axis, u32 vid, f64& outU, f64& outV) {
+        const u32 ix = vid % gxN;
+        const u32 iy = (vid / gxN) % gyN;
+        const u32 iz = vid / (gxN * gyN);
+        if (axis == 0) { outU = rawY[iy]; outV = rawZ[iz]; }
+        else if (axis == 1) { outU = rawX[ix]; outV = rawZ[iz]; }
+        else { outU = rawX[ix]; outV = rawY[iy]; }
+    };
+    // Does (uAxis x vAxis) point in +normalSign?
+    // axis=0 (X): u=Y, v=Z -> Y x Z = +X (+1)
+    // axis=1 (Y): u=X, v=Z -> X x Z = -Y (-1)
+    // axis=2 (Z): u=X, v=Y -> X x Y = +Z (+1)
+    auto planeNeedsFlip = [](int axis, int sign) -> bool {
+        const int naturalSign = (axis == 1) ? -1 : 1;
+        return sign != naturalSign;
+    };
+
+    std::vector<PlaneSlice> slices;
+    std::vector<u8> keepCorner(static_cast<size_t>(gxN) * gyN * gzN, 0u);
+
+    auto collectPlane = [&](int axis, int sign, u32 k, u32 nu, u32 nv) {
+        std::vector<u8> mask(static_cast<size_t>(nu) * nv, 0u);
+        bool any = false;
+        for (u32 v = 0; v < nv; ++v) {
+            for (u32 u = 0; u < nu; ++u) {
+                i32 x0, y0, z0, x1, y1, z1;
+                if (axis == 0) {
+                    x0 = static_cast<i32>(k) - (sign > 0 ? 1 : 0); y0 = static_cast<i32>(u); z0 = static_cast<i32>(v);
+                    x1 = static_cast<i32>(k) - (sign > 0 ? 0 : 1); y1 = y0; z1 = z0;
+                } else if (axis == 1) {
+                    x0 = static_cast<i32>(u); y0 = static_cast<i32>(k) - (sign > 0 ? 1 : 0); z0 = static_cast<i32>(v);
+                    x1 = x0; y1 = static_cast<i32>(k) - (sign > 0 ? 0 : 1); z1 = z0;
+                } else {
+                    x0 = static_cast<i32>(u); y0 = static_cast<i32>(v); z0 = static_cast<i32>(k) - (sign > 0 ? 1 : 0);
+                    x1 = x0; y1 = y0; z1 = static_cast<i32>(k) - (sign > 0 ? 0 : 1);
+                }
+                if (isSolid(x0, y0, z0) && !isSolid(x1, y1, z1)) {
+                    mask[static_cast<size_t>(v) * nu + u] = 1u;
+                    any = true;
+                }
+            }
+        }
+        if (!any) return;
+
+        // Collect CCW directed boundary half-edges in (u, v) space around filled cells
+        struct HEdge { u32 u0, v0, u1, v1; bool used = false; };
+        std::vector<HEdge> hedges;
+        auto mAt = [&](i32 u, i32 v) -> bool {
+            if (u < 0 || v < 0 || u >= static_cast<i32>(nu) || v >= static_cast<i32>(nv)) return false;
+            return mask[static_cast<size_t>(v) * nu + static_cast<size_t>(u)] != 0u;
+        };
+        for (u32 v = 0; v < nv; ++v) {
+            for (u32 u = 0; u < nu; ++u) {
+                if (!mAt(static_cast<i32>(u), static_cast<i32>(v))) continue;
+                if (!mAt(static_cast<i32>(u), static_cast<i32>(v) - 1)) hedges.push_back({u, v, u + 1, v, false});
+                if (!mAt(static_cast<i32>(u) + 1, static_cast<i32>(v))) hedges.push_back({u + 1, v, u + 1, v + 1, false});
+                if (!mAt(static_cast<i32>(u), static_cast<i32>(v) + 1)) hedges.push_back({u + 1, v + 1, u, v + 1, false});
+                if (!mAt(static_cast<i32>(u) - 1, static_cast<i32>(v))) hedges.push_back({u, v + 1, u, v, false});
+            }
+        }
+        const u32 stride = nu + 1u;
+        std::unordered_map<u32, std::vector<size_t>> outEdges;
+        for (size_t i = 0; i < hedges.size(); ++i) {
+            outEdges[hedges[i].v0 * stride + hedges[i].u0].push_back(i);
+        }
+
+        PlaneSlice sl{};
+        sl.axis = axis; sl.sign = sign; sl.k = k; sl.nu = nu; sl.nv = nv; sl.mask = std::move(mask);
+
+        for (size_t i = 0; i < hedges.size(); ++i) {
+            if (hedges[i].used) continue;
+            std::vector<std::pair<u32, u32>> loopUv;
+            size_t cur = i;
+            while (!hedges[cur].used) {
+                hedges[cur].used = true;
+                loopUv.emplace_back(hedges[cur].u0, hedges[cur].v0);
+                const i32 dx = static_cast<i32>(hedges[cur].u1) - static_cast<i32>(hedges[cur].u0);
+                const i32 dy = static_cast<i32>(hedges[cur].v1) - static_cast<i32>(hedges[cur].v0);
+                const u32 nextKey = hedges[cur].v1 * stride + hedges[cur].u1;
+                auto it = outEdges.find(nextKey);
+                if (it == outEdges.end()) break;
+                size_t chosen = hedges.size();
+                // At a 4-way pinch vertex, prefer right-turn (-90 deg) so outer/hole loops never cross!
+                int bestTurn = -999;
+                for (size_t cand : it->second) {
+                    if (hedges[cand].used) continue;
+                    const i32 ndx = static_cast<i32>(hedges[cand].u1) - static_cast<i32>(hedges[cand].u0);
+                    const i32 ndy = static_cast<i32>(hedges[cand].v1) - static_cast<i32>(hedges[cand].v0);
+                    const i32 cr  = dx * ndy - dy * ndx;
+                    const i32 dt  = dx * ndx + dy * ndy;
+                    const int score = (cr < 0) ? 3 : (dt > 0 ? 2 : (cr > 0 ? 1 : 0));
+                    if (score > bestTurn) { bestTurn = score; chosen = cand; }
+                }
+                if (chosen >= hedges.size()) break;
+                cur = chosen;
+            }
+            if (loopUv.size() < 3) continue;
+            std::vector<u32> loop3;
+            loop3.reserve(loopUv.size());
+            const size_t ln = loopUv.size();
+            for (size_t idx = 0; idx < ln; ++idx) {
+                const auto [pu, pv] = loopUv[(idx + ln - 1) % ln];
+                const auto [cu, cv] = loopUv[idx];
+                const auto [nu_, nv_] = loopUv[(idx + 1) % ln];
+                const u32 vid = grid2DTo3D(axis, k, cu, cv);
+                loop3.push_back(vid);
+                const bool collinear = (pu == cu && cu == nu_) || (pv == cv && cv == nv_);
+                if (!collinear || outEdges[cv * stride + cu].size() > 1u) {
+                    keepCorner[vid] = 1u;
+                }
+            }
+            sl.loops.push_back(std::move(loop3));
+        }
+        slices.push_back(std::move(sl));
+    };
+
+    for (u32 ix = 0; ix <= nx; ++ix) { collectPlane(0, +1, ix, ny, nz); collectPlane(0, -1, ix, ny, nz); }
+    for (u32 iy = 0; iy <= ny; ++iy) { collectPlane(1, +1, iy, nx, nz); collectPlane(1, -1, iy, nx, nz); }
+    for (u32 iz = 0; iz <= nz; ++iz) { collectPlane(2, +1, iz, nx, ny); collectPlane(2, -1, iz, nx, ny); }
+
+    // Simplify every plane loop by removing only collinear vertices that are NOT corners on ANY plane (guarantees 0 T-junctions!)
+    // then merge holes into their enclosing outer polygons and ear-clip triangulate.
+    std::unordered_map<u32, u32> outVertMap;
+    auto emitOutVert = [&](u32 gvid) -> u32 {
+        auto it = outVertMap.find(gvid);
+        if (it != outVertMap.end()) return it->second;
+        const u32 ni = static_cast<u32>(outMesh.positions.size());
+        outMesh.positions.push_back(gPos(gvid));
+        outVertMap.emplace(gvid, ni);
+        return ni;
+    };
+
+    auto signedArea2 = [&](int axis, const std::vector<u32>& loop) -> f64 {
+        f64 a = 0.0;
+        const size_t n = loop.size();
+        for (size_t i = 0; i < n; ++i) {
+            f64 x0, y0, x1, y1;
+            grid3DTo2D(axis, loop[i], x0, y0);
+            grid3DTo2D(axis, loop[(i + 1) % n], x1, y1);
+            a += x0 * y1 - x1 * y0;
+        }
+        return a * 0.5;
+    };
+    auto pointInPoly2 = [&](int axis, const std::vector<u32>& poly, f64 px, f64 py) -> bool {
+        bool in = false;
+        const size_t n = poly.size();
+        for (size_t i = 0, j = n - 1; i < n; j = i++) {
+            f64 xi, yi, xj, yj;
+            grid3DTo2D(axis, poly[i], xi, yi);
+            grid3DTo2D(axis, poly[j], xj, yj);
+            if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) in = !in;
+        }
+        return in;
+    };
+
+    auto earClip = [&](int axis, std::vector<u32> poly, bool flip) -> bool {
+        if (poly.size() < 3) return true;
+        // Strip consecutive duplicates
+        std::vector<u32> clean;
+        for (u32 v : poly) {
+            if (clean.empty() || clean.back() != v) clean.push_back(v);
+        }
+        if (clean.size() > 1 && clean.front() == clean.back()) clean.pop_back();
+        poly.swap(clean);
+        if (poly.size() < 3) return true;
+
+        std::vector<std::pair<f64, f64>> pts(poly.size());
+        for (size_t i = 0; i < poly.size(); ++i) grid3DTo2D(axis, poly[i], pts[i].first, pts[i].second);
+
+        auto cross2 = [](const std::pair<f64, f64>& a, const std::pair<f64, f64>& b, const std::pair<f64, f64>& c) {
+            return (b.first - a.first) * (c.second - a.second) - (b.second - a.second) * (c.first - a.first);
+        };
+        auto ptInTri = [&](const std::pair<f64, f64>& p, const std::pair<f64, f64>& a,
+                           const std::pair<f64, f64>& b, const std::pair<f64, f64>& c) {
+            const f64 c1 = cross2(a, b, p), c2 = cross2(b, c, p), c3 = cross2(c, a, p);
+            return c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12;
+        };
+
+        std::vector<size_t> rem(poly.size());
+        for (size_t i = 0; i < poly.size(); ++i) rem[i] = i;
+
+        u32 guard = 0;
+        const u32 maxGuard = static_cast<u32>(poly.size() * poly.size() + 32u);
+        while (rem.size() > 3 && ++guard < maxGuard) {
+            bool clipped = false;
+            const size_t m = rem.size();
+            for (size_t i = 0; i < m; ++i) {
+                const size_t ia = rem[(i + m - 1) % m];
+                const size_t ib = rem[i];
+                const size_t ic = rem[(i + 1) % m];
+                const f64 cr = cross2(pts[ia], pts[ib], pts[ic]);
+                if (cr <= 1e-12) continue;
+                bool containsOther = false;
+                for (size_t j = 0; j < m; ++j) {
+                    const size_t id = rem[j];
+                    if (id == ia || id == ib || id == ic) continue;
+                    if (poly[id] == poly[ia] || poly[id] == poly[ib] || poly[id] == poly[ic]) continue;
+                    if (ptInTri(pts[id], pts[ia], pts[ib], pts[ic])) { containsOther = true; break; }
+                }
+                if (containsOther) continue;
+                const u32 va = emitOutVert(poly[ia]), vb = emitOutVert(poly[ib]), vc = emitOutVert(poly[ic]);
+                if (flip) { outMesh.indices.push_back(va); outMesh.indices.push_back(vc); outMesh.indices.push_back(vb); }
+                else      { outMesh.indices.push_back(va); outMesh.indices.push_back(vb); outMesh.indices.push_back(vc); }
+                rem.erase(rem.begin() + static_cast<ptrdiff_t>(i));
+                clipped = true;
+                break;
+            }
+            if (!clipped) return false;
+        }
+        if (rem.size() == 3) {
+            const size_t ia = rem[0], ib = rem[1], ic = rem[2];
+            if (cross2(pts[ia], pts[ib], pts[ic]) > 1e-12) {
+                const u32 va = emitOutVert(poly[ia]), vb = emitOutVert(poly[ib]), vc = emitOutVert(poly[ic]);
+                if (flip) { outMesh.indices.push_back(va); outMesh.indices.push_back(vc); outMesh.indices.push_back(vb); }
+                else      { outMesh.indices.push_back(va); outMesh.indices.push_back(vb); outMesh.indices.push_back(vc); }
+            }
+            return true;
+        }
+        return false;
+    };
+
+    bool earOk = true;
+    for (auto& sl : slices) {
+        const bool flip = planeNeedsFlip(sl.axis, sl.sign);
+        std::vector<std::vector<u32>> outers, holes;
+        for (const auto& rawLoop : sl.loops) {
+            std::vector<u32> simp;
+            for (u32 vid : rawLoop) {
+                if (keepCorner[vid]) simp.push_back(vid);
+            }
+            if (simp.size() < 3) continue;
+            if (signedArea2(sl.axis, simp) >= 0.0) outers.push_back(std::move(simp));
+            else                                   holes.push_back(std::move(simp));
+        }
+        // Attach each hole to its smallest enclosing outer loop via rightmost-hole-vertex bridge
+        std::vector<std::vector<std::vector<u32>>> holesPerOuter(outers.size());
+        for (auto& h : holes) {
+            f64 hx, hy;
+            grid3DTo2D(sl.axis, h[0], hx, hy);
+            size_t bestO = outers.size();
+            f64 bestArea = 1e30;
+            for (size_t oi = 0; oi < outers.size(); ++oi) {
+                if (pointInPoly2(sl.axis, outers[oi], hx, hy)) {
+                    const f64 a = signedArea2(sl.axis, outers[oi]);
+                    if (a < bestArea) { bestArea = a; bestO = oi; }
+                }
+            }
+            if (bestO < outers.size()) holesPerOuter[bestO].push_back(std::move(h));
+            else earOk = false;
+        }
+        for (size_t oi = 0; oi < outers.size() && earOk; ++oi) {
+            auto& poly = outers[oi];
+            auto& hs = holesPerOuter[oi];
+            // Sort holes by descending max-U so rightmost bridge connects cleanly without crossing unmerged holes
+            auto maxUOf = [&](const std::vector<u32>& lp) -> std::pair<f64, size_t> {
+                f64 mx = -1e30; size_t mi = 0;
+                for (size_t k = 0; k < lp.size(); ++k) {
+                    f64 u, v; grid3DTo2D(sl.axis, lp[k], u, v);
+                    if (u > mx) { mx = u; mi = k; }
+                }
+                return {mx, mi};
+            };
+            std::sort(hs.begin(), hs.end(), [&](const auto& a, const auto& b) { return maxUOf(a).first > maxUOf(b).first; });
+            for (const auto& h : hs) {
+                const auto [hu, hIdx] = maxUOf(h);
+                f64 hv; { f64 tmp; grid3DTo2D(sl.axis, h[hIdx], tmp, hv); }
+                // Find visible outer vertex with smallest distance to (hu, hv) where bridge doesn't intersect edges
+                size_t bestV = poly.size();
+                f64 bestDist = 1e30;
+                for (size_t vi = 0; vi < poly.size(); ++vi) {
+                    f64 vu, vv; grid3DTo2D(sl.axis, poly[vi], vu, vv);
+                    if (vu < hu - 1e-9) continue;
+                    const f64 d2 = (vu - hu) * (vu - hu) + (vv - hv) * (vv - hv);
+                    if (d2 < bestDist) { bestDist = d2; bestV = vi; }
+                }
+                if (bestV >= poly.size()) {
+                    for (size_t vi = 0; vi < poly.size(); ++vi) {
+                        f64 vu, vv; grid3DTo2D(sl.axis, poly[vi], vu, vv);
+                        const f64 d2 = (vu - hu) * (vu - hu) + (vv - hv) * (vv - hv);
+                        if (d2 < bestDist) { bestDist = d2; bestV = vi; }
+                    }
+                }
+                if (bestV >= poly.size()) { earOk = false; break; }
+                std::vector<u32> merged;
+                merged.reserve(poly.size() + h.size() + 2);
+                for (size_t k = 0; k <= bestV; ++k) merged.push_back(poly[k]);
+                for (size_t k = 0; k < h.size(); ++k) merged.push_back(h[(hIdx + k) % h.size()]);
+                merged.push_back(h[hIdx]);
+                merged.push_back(poly[bestV]);
+                for (size_t k = bestV + 1; k < poly.size(); ++k) merged.push_back(poly[k]);
+                poly.swap(merged);
+            }
+            if (earOk && !earClip(sl.axis, poly, flip)) earOk = false;
+        }
+    }
+
+    // Fallback to exact un-merged conforming grid quads if any complex hole bridge failed ear-clipping
+    if (!earOk || outMesh.indices.empty()) {
+        outMesh.positions.clear();
+        outMesh.indices.clear();
+        outVertMap.clear();
+        for (const auto& sl : slices) {
+            const bool flip = planeNeedsFlip(sl.axis, sl.sign);
+            for (u32 v = 0; v < sl.nv; ++v) {
+                for (u32 u = 0; u < sl.nu; ++u) {
+                    if (!sl.mask[static_cast<size_t>(v) * sl.nu + u]) continue;
+                    const u32 a = emitOutVert(grid2DTo3D(sl.axis, sl.k, u, v));
+                    const u32 b = emitOutVert(grid2DTo3D(sl.axis, sl.k, u + 1, v));
+                    const u32 c = emitOutVert(grid2DTo3D(sl.axis, sl.k, u + 1, v + 1));
+                    const u32 d = emitOutVert(grid2DTo3D(sl.axis, sl.k, u, v + 1));
+                    if (flip) {
+                        outMesh.indices.push_back(a); outMesh.indices.push_back(c); outMesh.indices.push_back(b);
+                        outMesh.indices.push_back(a); outMesh.indices.push_back(d); outMesh.indices.push_back(c);
+                    } else {
+                        outMesh.indices.push_back(a); outMesh.indices.push_back(b); outMesh.indices.push_back(c);
+                        outMesh.indices.push_back(a); outMesh.indices.push_back(c); outMesh.indices.push_back(d);
+                    }
+                }
+            }
+        }
+    }
+    return !outMesh.indices.empty();
+}
+
 } // namespace
 
 bool computeMeshUnite(std::span<const UniteOperand> operands,
@@ -260,10 +783,10 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     Aabb3f totalBox{};
     for (const auto& op : operands) {
         if (!op.mesh || op.mesh->indices.size() < 3) continue;
-        OperandSdf osdf;
+        std::vector<UniteTri> opTris;
         const bool flipWinding = (op.relativeTransform.determinant3x3() < 0.0);
         const size_t tc = op.mesh->indices.size() / 3;
-        osdf.tris.reserve(tc);
+        opTris.reserve(tc);
         for (size_t t = 0; t < tc; ++t) {
             const u32 i0 = op.mesh->indices[t * 3 + 0];
             const u32 i1 = op.mesh->indices[t * 3 + (flipWinding ? 2 : 1)];
@@ -283,37 +806,64 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
             tr.centroid = (tr.a + tr.b + tr.c) * (1.0f / 3.0f);
             totalBox.expand(tr.box.min);
             totalBox.expand(tr.box.max);
-            osdf.tris.push_back(tr);
+            opTris.push_back(tr);
         }
-        if (!osdf.tris.empty()) {
-            osdf.build();
-            sdfs.push_back(std::move(osdf));
+        auto shells = splitOperandIntoShells(opTris);
+        for (auto& sh : shells) {
+            if (!sh.tris.empty()) sdfs.push_back(std::move(sh));
         }
     }
     if (sdfs.empty()) return false;
 
-    // Grid sizing: support up to 256 along longest axis with narrow-band AABB culling & multi-threaded sampling!
-    u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 256u);
+    // Classify strictly-enclosed disjoint shells into alternating solid (even) / cavity (odd) nesting levels (BUG-C004)!
+    const std::vector<u32> shellLevels = computeShellNestingLevels(sdfs);
+    u32 maxShellLevel = 0u;
+    for (u32 lv : shellLevels) maxShellLevel = std::max(maxShellLevel, lv);
+
     const f32 smoothR = static_cast<f32>(std::max(params.smoothing, 0.0));
+
+    // Exact orthogonal/rectilinear solid fast path when smoothing == 0 (preserves sub-cell thin walls & exact cavities, BUG-C004 & BUG-C005)!
+    if (smoothR <= 1e-6f && tryExactRectilinearUnite(sdfs, shellLevels, maxShellLevel, outMesh)) {
+        outMesh.creaseAngleDeg = 44.0f;
+        outMesh.computeCreaseNormals();
+        outMesh.recomputeBounds();
+        if (params.optimize > 0) {
+            const f32 frac = std::clamp(1.0f - static_cast<f32>(params.optimize) * 0.0085f, 0.15f, 0.98f);
+            RetopoParams rp{};
+            rp.targetRatio       = frac;
+            rp.curvatureWeight   = 2.0f;
+            rp.preserveHardEdges = true;
+            rp.preserveBoundary  = true;
+            CanonicalMesh simplified{};
+            if (retopologizeQem(outMesh, rp, simplified) && !simplified.indices.empty()) {
+                outMesh = std::move(simplified);
+                outMesh.name = "Unite";
+            }
+        }
+        return !outMesh.indices.empty();
+    }
+
+    // Grid sizing: ALWAYS cover complete operand bounds + full smoothing support at BOTH ends (no resolution+10 clipping, BUG-C006)!
+    u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 256u);
     const Vec3f rawExt = totalBox.max - totalBox.min;
     const f32 longest = std::max({rawExt.x, rawExt.y, rawExt.z, 1e-4f});
     f32 cellSize = longest / static_cast<f32>(targetMaxCells);
-    f32 pad = std::max(cellSize * 2.5f, smoothR * 1.5f + cellSize * 2.0f);
+    f32 pad = std::max(cellSize * 3.0f, smoothR * 2.0f + cellSize * 3.0f);
     Vec3f origin = totalBox.min - Vec3f{pad, pad, pad};
     Vec3f span   = (totalBox.max + Vec3f{pad, pad, pad}) - origin;
 
-    u32 nx = std::clamp<u32>(static_cast<u32>(std::ceil(span.x / cellSize)) + 1u, 4u, targetMaxCells + 10u);
-    u32 ny = std::clamp<u32>(static_cast<u32>(std::ceil(span.y / cellSize)) + 1u, 4u, targetMaxCells + 10u);
-    u32 nz = std::clamp<u32>(static_cast<u32>(std::ceil(span.z / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+    u32 nx = std::max<u32>(4u, static_cast<u32>(std::ceil(span.x / cellSize)) + 1u);
+    u32 ny = std::max<u32>(4u, static_cast<u32>(std::ceil(span.y / cellSize)) + 1u);
+    u32 nz = std::max<u32>(4u, static_cast<u32>(std::ceil(span.z / cellSize)) + 1u);
     while (static_cast<u64>(nx) * ny * nz > 24000000ull && targetMaxCells > 24u) {
         targetMaxCells = (targetMaxCells * 3u) / 4u;
         cellSize = longest / static_cast<f32>(targetMaxCells);
-        pad = std::max(cellSize * 2.5f, smoothR * 1.5f + cellSize * 2.0f);
+        pad = std::max(cellSize * 3.0f, smoothR * 2.0f + cellSize * 3.0f);
         origin = totalBox.min - Vec3f{pad, pad, pad};
         span   = (totalBox.max + Vec3f{pad, pad, pad}) - origin;
-        nx = std::clamp<u32>(static_cast<u32>(std::ceil(span.x / cellSize)) + 1u, 4u, targetMaxCells + 10u);
-        ny = std::clamp<u32>(static_cast<u32>(std::ceil(span.y / cellSize)) + 1u, 4u, targetMaxCells + 10u);
-        nz = std::clamp<u32>(static_cast<u32>(std::ceil(span.z / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+        nx = std::max<u32>(4u, static_cast<u32>(std::ceil(span.x / cellSize)) + 1u);
+        ny = std::max<u32>(4u, static_cast<u32>(std::ceil(span.y / cellSize)) + 1u);
+        nz = std::max<u32>(4u, static_cast<u32>(std::ceil(span.z / cellSize)) + 1u);
     }
     const size_t totalPts = static_cast<size_t>(nx) * ny * nz;
 
@@ -321,7 +871,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         return (static_cast<size_t>(z) * ny + y) * nx + x;
     };
 
-    // Precompute per-operand AABBs for O(1) narrow-band exterior culling (skips far-outside BVH traversals!)
+    // Precompute per-shell AABBs for O(1) narrow-band exterior culling (skips far-outside BVH traversals!)
     std::vector<Aabb3f> opBoxes(sdfs.size());
     for (size_t k = 0; k < sdfs.size(); ++k) {
         if (!sdfs[k].nodes.empty()) opBoxes[k] = sdfs[k].nodes[0].box;
@@ -332,6 +882,43 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         const f32 dy = std::max({b.min.y - p.y, 0.0f, p.y - b.max.y});
         const f32 dz = std::max({b.min.z - p.z, 0.0f, p.z - b.max.z});
         return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+
+    // Combined multi-level SDF evaluator (even nesting levels = solid union, odd levels = cavity subtraction!)
+    auto evalCombinedSdf = [&](const Vec3f& p, Vec3f* outGrad) -> f32 {
+        f32 d = 1e6f;
+        Vec3f bestGrad{0, 1, 0};
+        for (u32 lv = 0; lv <= maxShellLevel; ++lv) {
+            f32 lvD = 1e6f;
+            Vec3f lvGrad{0, 1, 0};
+            bool anyAtLv = false;
+            for (size_t k = 0; k < sdfs.size(); ++k) {
+                if (shellLevels[k] != lv) continue;
+                const f32 bd = boxExteriorDist(p, opBoxes[k]);
+                Vec3f g{};
+                const f32 dk = (!outGrad && bd > narrowBand) ? bd : sdfs[k].evalSdf(p, outGrad ? &g : nullptr);
+                if (!anyAtLv) {
+                    lvD = dk; lvGrad = g; anyAtLv = true;
+                } else {
+                    if (dk < lvD) lvGrad = g;
+                    lvD = smoothMin(lvD, dk, smoothR);
+                }
+            }
+            if (!anyAtLv) continue;
+            if (lv == 0u) {
+                d = lvD; bestGrad = lvGrad;
+            } else if ((lv & 1u) == 1u) {
+                // Cavity: subtract inner shell -> max(d, -lvD)
+                if (-lvD > d) bestGrad = lvGrad * -1.0f;
+                d = smoothMax(d, -lvD, smoothR);
+            } else {
+                // Solid island inside cavity
+                if (lvD < d) bestGrad = lvGrad;
+                d = smoothMin(d, lvD, smoothR);
+            }
+        }
+        if (outGrad) *outGrad = bestGrad;
+        return d;
     };
 
     // Sample combined signed distance field on grid in parallel across CPU cores!
@@ -350,13 +937,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                     field[idx3(x, y, z)] = minBoxD;
                     continue;
                 }
-                f32 d = (boxExteriorDist(p, opBoxes[0]) > narrowBand) ? boxExteriorDist(p, opBoxes[0]) : sdfs[0].evalSdf(p);
-                for (size_t k = 1; k < sdfs.size(); ++k) {
-                    const f32 bd = boxExteriorDist(p, opBoxes[k]);
-                    const f32 dk = (bd > narrowBand) ? bd : sdfs[k].evalSdf(p);
-                    d = smoothMin(d, dk, smoothR);
-                }
-                field[idx3(x, y, z)] = d;
+                field[idx3(x, y, z)] = evalCombinedSdf(p, nullptr);
             }
         }
     };
@@ -481,22 +1062,12 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                         // Evaluate exact analytical SDF gradient (or central difference when smooth-blended)
                         Vec3f nk{0, 1, 0};
                         if (smoothR <= 1e-5f) {
-                            f32 bestD = 1e6f;
-                            for (const auto& s : sdfs) {
-                                Vec3f g{};
-                                const f32 d = s.evalSdf(pk, &g);
-                                if (d < bestD) { bestD = d; nk = g; }
-                            }
+                            evalCombinedSdf(pk, &nk);
                         } else {
                             const f32 eps = cellSize * 0.25f;
-                            auto sampleSmoothed = [&](const Vec3f& q) {
-                                f32 d = sdfs[0].evalSdf(q);
-                                for (size_t k = 1; k < sdfs.size(); ++k) d = smoothMin(d, sdfs[k].evalSdf(q), smoothR);
-                                return d;
-                            };
-                            nk = {sampleSmoothed(pk + Vec3f{eps,0,0}) - sampleSmoothed(pk - Vec3f{eps,0,0}),
-                                  sampleSmoothed(pk + Vec3f{0,eps,0}) - sampleSmoothed(pk - Vec3f{0,eps,0}),
-                                  sampleSmoothed(pk + Vec3f{0,0,eps}) - sampleSmoothed(pk - Vec3f{0,0,eps})};
+                            nk = {evalCombinedSdf(pk + Vec3f{eps,0,0}, nullptr) - evalCombinedSdf(pk - Vec3f{eps,0,0}, nullptr),
+                                  evalCombinedSdf(pk + Vec3f{0,eps,0}, nullptr) - evalCombinedSdf(pk - Vec3f{0,eps,0}, nullptr),
+                                  evalCombinedSdf(pk + Vec3f{0,0,eps}, nullptr) - evalCombinedSdf(pk - Vec3f{0,0,eps}, nullptr)};
                         }
                         const f32 nl = length(nk);
                         if (nl < 1e-6f) continue;

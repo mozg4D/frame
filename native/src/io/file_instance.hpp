@@ -6,6 +6,7 @@
 #include "scene/scene_store.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -35,6 +36,33 @@ public:
                                std::vector<u32>& outChangedMeshes,
                                std::string* outStatus = nullptr);
 
+    // Recursively localizes an external FileInstance into real editable child entities,
+    // materials, textures and parameters under a Group in ONE Undo transaction (BUG-C003).
+    bool localizeFileInstance(SceneStore& scene,
+                              std::vector<CanonicalMesh>& meshes,
+                              JobSystem& jobs,
+                              const std::filesystem::path& sceneBaseDir,
+                              EntityId instanceId,
+                              bool recordUndo,
+                              std::vector<EntityId>& outCreated,
+                              std::string* outError = nullptr);
+
+    // Project-file & linked-part observable change cursor / bounded wait (BUG-C002).
+    void noteRootDocumentEvent(const std::filesystem::path& rootPath,
+                               const std::string& kind,
+                               const SceneStore& scene);
+    u64  pollProjectChanges(const SceneStore& scene, const std::filesystem::path& rootPath);
+    u64  latestWatchCursor() const { return watchCursor_; }
+    std::string formatProjectChangesJson(const SceneStore& scene,
+                                         const std::filesystem::path& rootPath,
+                                         u32 offset = 0u,
+                                         u32 limit = 50u,
+                                         std::optional<u64> requestedCursor = std::nullopt);
+    std::string waitForProjectChangeJson(const SceneStore& scene,
+                                         const std::filesystem::path& rootPath,
+                                         u64 afterCursor,
+                                         u32 timeoutMs);
+
 private:
     struct CachedFileEntry {
         std::filesystem::path           resolvedPath;
@@ -44,8 +72,34 @@ private:
         BoundingSphere4f                localSphere{};
     };
 
-    std::unordered_map<std::string, CachedFileEntry> cache_;
-    std::filesystem::path                            rootScenePath_;
+    struct WatchedFileRecord {
+        std::filesystem::path           resolvedPath;
+        std::string                     displayPath;
+        std::string                     signature;
+        u64                             revision = 1u;
+        bool                            modified = false;
+        EntityId                        entityId = EntityId::invalid();
+        Guid128                         guid{};
+    };
+
+    struct ProjectChangeEvent {
+        u64         cursor = 0u;
+        std::string kind;
+        std::string file;
+        std::string previousVersion;
+        std::string version;
+        std::vector<std::string> changedAddresses;
+    };
+
+    std::unordered_map<std::string, CachedFileEntry>   cache_;
+    std::filesystem::path                              rootScenePath_;
+    u64                                                watchCursor_ = 0u;
+    std::string                                        rootWatchPath_;
+    std::string                                        rootBaseSignature_;
+    std::string                                        rootDiskSignature_;
+    bool                                               rootExternalDirty_ = false;
+    std::unordered_map<std::string, WatchedFileRecord> watchedParts_;
+    std::vector<ProjectChangeEvent>                    changeHistory_;
 };
 
 } // namespace frame::io

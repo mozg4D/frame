@@ -1,4 +1,5 @@
 #include "editor/command_bus.hpp"
+#include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
 
 #include "core/job_system.hpp"
@@ -12,6 +13,7 @@
 #include "geometry/spline_edit.hpp"
 #include "geometry/uv_tools.hpp"
 #include "io/extra_io.hpp"
+#include "io/file_instance.hpp"
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
@@ -20,6 +22,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +32,7 @@
 #include <memory>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace frame::editor {
 
@@ -242,9 +246,57 @@ f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest) {
     return dot(p - outClosest, p - outClosest);
 }
 
+struct CollabRequestRecord {
+    std::string signature;
+    std::string sessionId;
+    std::string requestId;
+    std::string name;
+    std::string documentId;
+    std::string finalDocumentId;
+    std::string state = "complete"; // pending|complete|failed
+    i64         startedAtMs  = 0;
+    i64         finishedAtMs = 0;
+    bool        ok = true;
+    std::string errorCode;
+    std::string errorMessage;
+    std::string resultJson;
+    bool        resultAvailable = true;
+};
+
+struct CollabSession {
+    std::string id;
+    std::string name;
+    std::string task;
+    u32         ttlSeconds  = 1800u;
+    i64         lastSeenMs  = 0;
+    i64         expiresAtMs = 0;
+    u32         pending     = 0u;
+    std::unordered_map<std::string, CollabRequestRecord> requests;
+};
+
+struct CollabClaim {
+    std::string              id;
+    std::string              sessionId;
+    std::vector<std::string> roots;
+    bool                     descendants = true;
+    std::string              task;
+    i64                      createdAtMs = 0;
+};
+
+struct CollabEvent {
+    u64         cursor = 0u;
+    i64         timeMs = 0;
+    std::string type;
+    std::string documentId;
+    std::string sessionId;
+    std::string toSessionId;
+    std::string extraJson; // key-value pairs appended inside event object
+};
+
 struct FrameAiSessionState {
     std::shared_ptr<PluginHost>              ownedPlugins;
     PluginHost*                              plugins = nullptr;
+    io::FileInstanceManager                  fileMgr;
     std::unordered_map<u32, std::vector<u8>> exportHandles;
     u32                                      nextExportHandle = 1;
     std::string                              currentFilePath;
@@ -264,6 +316,20 @@ struct FrameAiSessionState {
     bool                                     renderRunning    = false;
     u32                                      renderSamples    = 64;
     std::vector<std::string>                 extraWindows;
+
+    // Canonical Frame Collaboration state (matches index.html:46718-46784, BUG-C001)
+    std::string                                     collabStreamId;
+    std::string                                     collabDocId;
+    std::string                                     collabDocEpoch;
+    u64                                             collabObservedRev = 0u;
+    u64                                             collabWriteBump   = 0u;
+    u64                                             collabEventCursor = 0u;
+    u64                                             collabNextSeq     = 1u;
+    std::unordered_map<std::string, CollabSession>  collabSessions;
+    std::vector<std::string>                        collabSessionOrder;
+    std::unordered_map<std::string, CollabClaim>    collabClaims;
+    std::vector<std::string>                        collabClaimOrder;
+    std::vector<CollabEvent>                        collabEvents;
 };
 
 } // namespace
@@ -729,11 +795,28 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.convert", "Convert generator/parametric object to editable mesh or spline (Make Editable)",
+        {"scene.convert", "Convert generator/parametric object or external FileInstance to editable entities (Make Editable)",
          {{"id", ArgType::EntityId, true}}},
-        [&bus](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid()) return {false, "Entity not alive"};
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            const u32 slot = scene.toDense(id);
+            if (scene.kinds()[slot] == EntityKind::Instance) {
+                if (const auto* ip = scene.instanceParams(id); ip && !ip->externalFile.empty() && !ip->sourceGuid.isValid()) {
+                    if (!meshes) return {false, "Mesh store unavailable for FileInstance localization"};
+                    JobSystem jobs(2);
+                    const std::filesystem::path baseDir = state->currentFilePath.empty()
+                                                              ? std::filesystem::path{}
+                                                              : pathFromUtf8(state->currentFilePath).parent_path();
+                    std::vector<EntityId> created;
+                    std::string err;
+                    if (!state->fileMgr.localizeFileInstance(scene, *meshes, jobs, baseDir, id, true, created, &err)) {
+                        return {false, err.empty() ? "Failed to localize external FileInstance" : err};
+                    }
+                    return {true, "Localized " + std::to_string(created.size()) + " entity(s)",
+                            created.empty() ? EntityId::invalid() : created[0]};
+                }
+            }
             return bus.dispatch("scene.makeEditable", {{"entity", id}});
         });
 
@@ -744,6 +827,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (meshes) meshes->clear();
             state->currentFilePath.clear();
             state->externalModified = false;
+            state->collabDocId    = scene.allocateFreshGuid().toHex();
+            state->collabDocEpoch = state->collabDocId;
+            state->fileMgr.noteRootDocumentEvent({}, "reset", scene);
             return {true, "Created new empty scene"};
         });
 
@@ -787,6 +873,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (!ok) return {false, err.empty() ? ("Failed to open " + p) : err};
             state->currentFilePath  = p;
             state->externalModified = false;
+            state->collabDocId    = scene.allocateFreshGuid().toHex();
+            state->collabDocEpoch = state->collabDocId;
+            state->fileMgr.noteRootDocumentEvent(fp, "opened", scene);
             return {true, "Opened " + p};
         });
 
@@ -833,6 +922,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         state->currentFilePath  = p;
         state->externalModified = false;
+        state->fileMgr.noteRootDocumentEvent(pathFromUtf8(p), "saved", scene);
         return {true, "Saved " + p + " (" + std::to_string(bytes.size()) + " B)"};
     };
 
@@ -946,27 +1036,34 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     bus.registerCommand(
         {"scene.file", "Inspect active scene file path and watcher state", {}},
-        [state](const CommandArgs&) -> CommandResult {
-            std::ostringstream oss;
-            oss << "{\"path\":" << jsonEscapeStr(state->currentFilePath)
-                << ",\"externalModified\":" << (state->externalModified ? "true" : "false")
-                << ",\"pendingRequest\":" << (state->pendingFileReq ? "true" : "false") << "}";
-            return {true, oss.str()};
+        [&scene, state](const CommandArgs&) -> CommandResult {
+            const std::filesystem::path rp = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
+            return {true, state->fileMgr.formatProjectChangesJson(scene, rp, 0u, 50u, std::nullopt)};
         });
 
     bus.registerCommand(
         {"scene.file.changes", "Report detected external file changes for root document and FileInstances",
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"cursor", ArgType::Int, false}}},
-        [&scene, state](const CommandArgs&) -> CommandResult {
-            u32 extCount = 0;
-            for (u32 i = 0; i < scene.count(); ++i) {
-                if (const auto* ip = scene.instanceParams(scene.entityIds()[i]); ip && !ip->externalFile.empty()) ++extCount;
+        [&scene, state, readDouble](const CommandArgs& args) -> CommandResult {
+            const u32 offset = static_cast<u32>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)))));
+            const u32 limit  = static_cast<u32>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 50.0))), 1, 1000));
+            std::optional<u64> reqCur;
+            if (args.contains("cursor")) {
+                reqCur = static_cast<u64>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "cursor", 0.0)))));
             }
-            std::ostringstream oss;
-            oss << "{\"rootPath\":" << jsonEscapeStr(state->currentFilePath)
-                << ",\"rootModified\":" << (state->externalModified ? "true" : "false")
-                << ",\"fileInstances\":" << extCount << ",\"changes\":[]}";
-            return {true, oss.str()};
+            const std::filesystem::path rp = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
+            return {true, state->fileMgr.formatProjectChangesJson(scene, rp, offset, limit, reqCur)};
+        });
+
+    bus.registerCommand(
+        {"scene.file.wait", "Wait for a saved project or linked-file change after a cursor from scene.file.",
+         {{"after", ArgType::Int, true}, {"timeoutMs", ArgType::Int, false}}},
+        [&scene, state, readDouble](const CommandArgs& args) -> CommandResult {
+            const i64 afterI = static_cast<i64>(std::llround(readDouble(args, "after", 0.0)));
+            const i64 tmoI   = static_cast<i64>(std::llround(readDouble(args, "timeoutMs", 30000.0)));
+            if (afterI < 0 || tmoI < 0 || tmoI > 60000) return {false, "Invalid after or timeoutMs"};
+            const std::filesystem::path rp = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
+            return {true, state->fileMgr.waitForProjectChangeJson(scene, rp, static_cast<u64>(afterI), static_cast<u32>(tmoI))};
         });
 
     bus.registerCommand(
@@ -3045,13 +3142,600 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return state->plugins->invokeCommand(pid, op, fwd, bus);
         });
 
+    // =========================================================================
+    // 13. Full Canonical Collaboration Coordination (`collab.*`, index.html:46718-46784, BUG-C001)
+    // =========================================================================
+    state->collabStreamId = scene.allocateFreshGuid().toHex();
+    state->collabDocId    = scene.allocateFreshGuid().toHex();
+    state->collabDocEpoch = state->collabDocId;
+
+    auto nowMs = []() -> i64 {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    auto liveDocRev = [&scene, state]() -> u64 {
+        return scene.structureRevision() + scene.transformRevision() + scene.materialRevision() +
+               scene.visibilityRevision() + scene.lightRevision() + scene.cadGeneratorRevision() +
+               scene.documentation().revision() + state->collabWriteBump;
+    };
+    auto emitCollabEvent = [state, nowMs](const std::string& type, const std::string& sess,
+                                          const std::string& toSess, const std::string& extraJson) {
+        CollabEvent ev{};
+        ev.cursor      = ++state->collabEventCursor;
+        ev.timeMs      = nowMs();
+        ev.type        = type;
+        ev.documentId  = state->collabDocId;
+        ev.sessionId   = sess;
+        ev.toSessionId = toSess;
+        ev.extraJson   = extraJson;
+        state->collabEvents.push_back(std::move(ev));
+        if (state->collabEvents.size() > 2048u) state->collabEvents.erase(state->collabEvents.begin());
+    };
+    auto dropCollabSession = [state, emitCollabEvent](const std::string& sid, const std::string& reason) {
+        state->collabSessions.erase(sid);
+        state->collabSessionOrder.erase(
+            std::remove(state->collabSessionOrder.begin(), state->collabSessionOrder.end(), sid),
+            state->collabSessionOrder.end());
+        for (auto it = state->collabClaimOrder.begin(); it != state->collabClaimOrder.end();) {
+            auto cit = state->collabClaims.find(*it);
+            if (cit == state->collabClaims.end() || cit->second.sessionId == sid) {
+                if (cit != state->collabClaims.end()) state->collabClaims.erase(cit);
+                it = state->collabClaimOrder.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        emitCollabEvent("participant.left", sid, "", "\"reason\":" + jsonEscapeStr(reason));
+    };
+    auto syncCollab = [&scene, state, nowMs, liveDocRev, emitCollabEvent, dropCollabSession]() {
+        const u64 rev = liveDocRev();
+        if (rev != state->collabObservedRev) {
+            state->collabObservedRev = rev;
+            emitCollabEvent("scene.observed", "", "",
+                            "\"epoch\":" + jsonEscapeStr(state->collabDocEpoch) + ",\"revision\":" + std::to_string(rev));
+        }
+        const i64 now = nowMs();
+        std::vector<std::string> expired;
+        for (const auto& [sid, s] : state->collabSessions) {
+            if (s.pending == 0u && s.expiresAtMs <= now) expired.push_back(sid);
+        }
+        for (const auto& sid : expired) dropCollabSession(sid, "expired");
+        (void)scene;
+    };
+    auto collabStatePrefix = [state, liveDocRev]() -> std::string {
+        std::ostringstream o;
+        o << "\"stream\":" << jsonEscapeStr(state->collabStreamId)
+          << ",\"cursor\":" << state->collabEventCursor
+          << ",\"document\":{\"id\":" << jsonEscapeStr(state->collabDocId)
+          << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
+          << ",\"revision\":" << liveDocRev() << ",\"ready\":true}"
+          << ",\"policy\":{\"defaultTTLSeconds\":1800,\"eventHistory\":2048,\"resultHistory\":128,"
+             "\"resultBytes\":4194304,\"singleResultBytes\":262144,\"advisory\":true}";
+        return o.str();
+    };
+    auto formatParticipant = [](const CollabSession& s) -> std::string {
+        std::ostringstream o;
+        o << "{\"id\":" << jsonEscapeStr(s.id)
+          << ",\"name\":" << jsonEscapeStr(s.name)
+          << ",\"task\":" << jsonEscapeStr(s.task)
+          << ",\"lastSeenAt\":" << s.lastSeenMs
+          << ",\"expiresAt\":" << s.expiresAtMs
+          << ",\"pending\":" << s.pending << "}";
+        return o.str();
+    };
+    auto ownerHashExists = [&scene](const std::string& token) -> bool {
+        if (token == "scene") return true;
+        if (auto g = Guid128::fromHex(token)) return scene.findByGuid(*g).isValid();
+        char* end = nullptr;
+        const unsigned long raw = std::strtoul(token.c_str(), &end, 10);
+        if (end && end != token.c_str() && *end == '\0') return scene.isAlive(EntityId{static_cast<u32>(raw)});
+        return false;
+    };
+    auto normalizeOwnerToken = [&scene](const std::string& token) -> std::string {
+        if (token == "scene") return "scene";
+        if (auto g = Guid128::fromHex(token)) return g->toHex();
+        char* end = nullptr;
+        const unsigned long raw = std::strtoul(token.c_str(), &end, 10);
+        if (end && end != token.c_str() && *end == '\0') {
+            const EntityId eid{static_cast<u32>(raw)};
+            if (scene.isAlive(eid)) return scene.guids()[scene.toDense(eid)].toHex();
+        }
+        return token;
+    };
+    auto claimCovers = [&scene](const CollabClaim& c, const std::string& hash) -> bool {
+        for (const auto& r : c.roots) {
+            if (r == "scene" || r == hash) return true;
+        }
+        if (!c.descendants || hash == "scene") return false;
+        auto g = Guid128::fromHex(hash);
+        if (!g) return false;
+        EntityId cur = scene.findByGuid(*g);
+        u32 guard = 0;
+        while (cur.isValid() && scene.isAlive(cur) && ++guard < 256u) {
+            cur = scene.parentOf(cur);
+            if (!cur.isValid() || !scene.isAlive(cur)) break;
+            const std::string ph = scene.guids()[scene.toDense(cur)].toHex();
+            for (const auto& r : c.roots) if (r == ph) return true;
+        }
+        return false;
+    };
+    auto claimsIntersect = [claimCovers](const CollabClaim& a, const CollabClaim& b) -> bool {
+        for (const auto& id : a.roots) if (claimCovers(b, id)) return true;
+        for (const auto& id : b.roots) if (claimCovers(a, id)) return true;
+        return false;
+    };
+    auto formatClaim = [ownerHashExists](const CollabClaim& c) -> std::string {
+        std::ostringstream o;
+        o << "{\"id\":" << jsonEscapeStr(c.id)
+          << ",\"session\":" << jsonEscapeStr(c.sessionId)
+          << ",\"roots\":[";
+        for (size_t i = 0; i < c.roots.size(); ++i) {
+            if (i > 0) o << ",";
+            o << jsonEscapeStr(c.roots[i]);
+        }
+        o << "],\"descendants\":" << (c.descendants ? "true" : "false")
+          << ",\"task\":" << jsonEscapeStr(c.task)
+          << ",\"createdAt\":" << c.createdAtMs
+          << ",\"missing\":[";
+        bool firstM = true;
+        for (const auto& r : c.roots) {
+            if (r != "scene" && !ownerHashExists(r)) {
+                if (!firstM) o << ",";
+                firstM = false;
+                o << jsonEscapeStr(r);
+            }
+        }
+        o << "]}";
+        return o.str();
+    };
+    auto formatReceipt = [](const CollabRequestRecord& r, bool includeResult) -> std::string {
+        std::ostringstream o;
+        o << "{\"session\":" << jsonEscapeStr(r.sessionId)
+          << ",\"requestId\":" << jsonEscapeStr(r.requestId)
+          << ",\"name\":" << jsonEscapeStr(r.name)
+          << ",\"document\":" << jsonEscapeStr(r.documentId)
+          << ",\"finalDocument\":" << jsonEscapeStr(r.finalDocumentId)
+          << ",\"state\":" << jsonEscapeStr(r.state)
+          << ",\"startedAt\":" << r.startedAtMs
+          << ",\"finishedAt\":" << r.finishedAtMs
+          << ",\"resultAvailable\":" << (r.resultAvailable ? "true" : "false");
+        if (!r.ok) {
+            o << ",\"error\":{\"code\":" << jsonEscapeStr(r.errorCode)
+              << ",\"message\":" << jsonEscapeStr(r.errorMessage) << "}";
+        } else if (includeResult && r.resultAvailable) {
+            o << ",\"result\":" << (r.resultJson.empty() ? "null" : r.resultJson);
+        }
+        o << "}";
+        return o.str();
+    };
+    auto extractJsonStringField = [](std::string_view json, std::string_view key, std::string& outVal) -> bool {
+        const std::string pat = "\"" + std::string(key) + "\"";
+        size_t p = json.find(pat);
+        if (p == std::string_view::npos) return false;
+        p = json.find(':', p + pat.size());
+        if (p == std::string_view::npos) return false;
+        ++p;
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p >= json.size() || json[p] != '"') return false;
+        ++p;
+        outVal.clear();
+        while (p < json.size() && json[p] != '"') {
+            if (json[p] == '\\' && p + 1 < json.size()) { ++p; outVal.push_back(json[p++]); }
+            else outVal.push_back(json[p++]);
+        }
+        return p < json.size() && json[p] == '"';
+    };
+
+    bus.registerCommand(
+        {"collab.join", "Join this Frame instance as a chat/agent participant (advisory presence & attributed requests).",
+         {{"name", ArgType::String, true}, {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
+        [&scene, state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& name = *CommandBus::getArg<std::string>(args, "name");
+            if (name.empty() || name.size() > 256u) return {false, "INVALID_ARGUMENT: name must be 1..256 chars"};
+            const std::string task = CommandBus::getArg<std::string>(args, "task") ? *CommandBus::getArg<std::string>(args, "task") : "";
+            const i64 ttl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
+            if (ttl < 1 || ttl > 86400) return {false, "INVALID_ARGUMENT: ttlSeconds must be 1..86400"};
+            CollabSession s{};
+            s.id          = scene.allocateFreshGuid().toHex();
+            s.name        = name;
+            s.task        = task;
+            s.ttlSeconds  = static_cast<u32>(ttl);
+            s.lastSeenMs  = nowMs();
+            s.expiresAtMs = s.lastSeenMs + static_cast<i64>(s.ttlSeconds) * 1000ll;
+            const std::string sid = s.id;
+            state->collabSessions[sid] = s;
+            state->collabSessionOrder.push_back(sid);
+            emitCollabEvent("participant.joined", sid, "",
+                            "\"name\":" + jsonEscapeStr(name) + ",\"task\":" + jsonEscapeStr(task));
+            return {true, "{" + collabStatePrefix() + ",\"participant\":" + formatParticipant(s) + "}"};
+        });
+
+    bus.registerCommand(
+        {"collab.update", "Heartbeat or update participant name, task, or TTL.",
+         {{"session", ArgType::String, true}, {"name", ArgType::String, false},
+          {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
+        [state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
+            auto it = state->collabSessions.find(sid);
+            if (it == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            auto& s = it->second;
+            if (const auto* n = CommandBus::getArg<std::string>(args, "name")) {
+                if (n->empty() || n->size() > 256u) return {false, "INVALID_ARGUMENT: invalid name"};
+                s.name = *n;
+            }
+            if (const auto* t = CommandBus::getArg<std::string>(args, "task")) s.task = *t;
+            if (args.contains("ttlSeconds")) {
+                const i64 ttl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
+                if (ttl < 1 || ttl > 86400) return {false, "INVALID_ARGUMENT: ttlSeconds out of range"};
+                s.ttlSeconds = static_cast<u32>(ttl);
+            }
+            s.lastSeenMs  = nowMs();
+            s.expiresAtMs = s.lastSeenMs + static_cast<i64>(s.ttlSeconds) * 1000ll;
+            emitCollabEvent("participant.updated", sid, "",
+                            "\"name\":" + jsonEscapeStr(s.name) + ",\"task\":" + jsonEscapeStr(s.task));
+            return {true, "{" + collabStatePrefix() + ",\"participant\":" + formatParticipant(s) + "}"};
+        });
+
+    bus.registerCommand(
+        {"collab.leave", "Leave collaboration and remove this participant's advisory notes.",
+         {{"session", ArgType::String, true}}},
+        [state, syncCollab, dropCollabSession](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
+            const bool existed = state->collabSessions.contains(sid);
+            if (existed) dropCollabSession(sid, "released");
+            return {true, std::string("{\"left\":") + (existed ? "true" : "false") + "}"};
+        });
+
+    bus.registerCommand(
+        {"collab.participants", "List active participants, current document token, and coordination policy.",
+         {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
+        [state, readDouble, syncCollab, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const size_t offset = static_cast<size_t>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)))));
+            const size_t limit  = static_cast<size_t>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 100.0))), 1, 1000));
+            const size_t total  = state->collabSessionOrder.size();
+            const size_t end    = std::min(total, offset + limit);
+            std::ostringstream oss;
+            oss << "{" << collabStatePrefix() << ",\"items\":[";
+            bool first = true;
+            for (size_t i = offset; i < end; ++i) {
+                auto it = state->collabSessions.find(state->collabSessionOrder[i]);
+                if (it == state->collabSessions.end()) continue;
+                if (!first) oss << ",";
+                first = false;
+                oss << formatParticipant(it->second);
+            }
+            oss << "],\"total\":" << total << ",\"nextOffset\":";
+            if (end < total) oss << end; else oss << "null";
+            oss << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"collab.claims", "List advisory work notes, optionally filtered by session or hierarchy scope.",
+         {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"session", ArgType::String, false},
+          {"ids", ArgType::Any, false}, {"descendants", ArgType::Bool, false}}},
+        [state, readDouble, syncCollab, collabStatePrefix, ownerHashExists, normalizeOwnerToken, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const size_t offset = static_cast<size_t>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)))));
+            const size_t limit  = static_cast<size_t>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 100.0))), 1, 1000));
+            const std::string filterSess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
+            const bool desc = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
+            CollabClaim scope{};
+            scope.descendants = desc;
+            if (const auto* idsRaw = CommandBus::getArg<std::string>(args, "ids")) {
+                for (const auto& tok : parseJsonStringList(*idsRaw)) {
+                    if (!ownerHashExists(tok)) return {false, "NOT_FOUND: Claim filter object not found: " + tok};
+                    scope.roots.push_back(normalizeOwnerToken(tok));
+                }
+            }
+            if (scope.roots.empty()) scope.roots.push_back("scene");
+
+            std::vector<const CollabClaim*> matched;
+            for (const auto& cid : state->collabClaimOrder) {
+                auto it = state->collabClaims.find(cid);
+                if (it == state->collabClaims.end()) continue;
+                if (!filterSess.empty() && it->second.sessionId != filterSess) continue;
+                if (claimsIntersect(it->second, scope)) matched.push_back(&it->second);
+            }
+            const size_t total = matched.size();
+            const size_t end   = std::min(total, offset + limit);
+            std::ostringstream oss;
+            oss << "{" << collabStatePrefix() << ",\"items\":[";
+            for (size_t i = offset; i < end; ++i) {
+                if (i > offset) oss << ",";
+                oss << formatClaim(*matched[i]);
+            }
+            oss << "],\"total\":" << total << ",\"nextOffset\":";
+            if (end < total) oss << end; else oss << "null";
+            oss << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"collab.claim", "Mark objects/groups (or scene) as advisory working scope.",
+         {{"session", ArgType::String, true}, {"ids", ArgType::Any, true},
+          {"task", ArgType::String, false}, {"descendants", ArgType::Bool, false}}},
+        [&scene, state, nowMs, syncCollab, emitCollabEvent, ownerHashExists, normalizeOwnerToken, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
+            auto sit = state->collabSessions.find(sid);
+            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            sit->second.lastSeenMs  = nowMs();
+            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+
+            const std::string& idsRaw = *CommandBus::getArg<std::string>(args, "ids");
+            auto rawList = parseJsonStringList(idsRaw);
+            if (rawList.empty()) return {false, "INVALID_ARGUMENT: Provide distinct native hashes or scene"};
+            std::unordered_set<std::string> seen;
+            std::vector<std::string> normRoots;
+            for (const auto& tok : rawList) {
+                if (!ownerHashExists(tok)) return {false, "NOT_FOUND: Claim object not found: " + tok};
+                const std::string n = normalizeOwnerToken(tok);
+                if (!seen.insert(n).second) return {false, "INVALID_ARGUMENT: Duplicate claim id"};
+                normRoots.push_back(n);
+            }
+            CollabClaim c{};
+            c.id          = scene.allocateFreshGuid().toHex();
+            c.sessionId   = sid;
+            c.roots       = std::move(normRoots);
+            c.descendants = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
+            c.task        = CommandBus::getArg<std::string>(args, "task") ? *CommandBus::getArg<std::string>(args, "task") : sit->second.task;
+            c.createdAtMs = nowMs();
+
+            std::vector<const CollabClaim*> overlaps;
+            for (const auto& cid : state->collabClaimOrder) {
+                auto it = state->collabClaims.find(cid);
+                if (it != state->collabClaims.end() && it->second.sessionId != sid && claimsIntersect(c, it->second)) {
+                    overlaps.push_back(&it->second);
+                }
+            }
+            const std::string cid = c.id;
+            state->collabClaims[cid] = c;
+            state->collabClaimOrder.push_back(cid);
+            emitCollabEvent("claim.created", sid, "",
+                            "\"claim\":" + jsonEscapeStr(cid) + ",\"rootCount\":" + std::to_string(c.roots.size()) +
+                            ",\"task\":" + jsonEscapeStr(c.task));
+            std::ostringstream oss;
+            oss << "{\"claim\":" << formatClaim(c) << ",\"advisory\":true,\"overlaps\":[";
+            const size_t ovLim = std::min<size_t>(overlaps.size(), 100u);
+            for (size_t i = 0; i < ovLim; ++i) {
+                if (i > 0) oss << ",";
+                oss << formatClaim(*overlaps[i]);
+            }
+            oss << "],\"overlapCount\":" << overlaps.size() << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"collab.release", "Release one advisory work note or all notes owned by this participant.",
+         {{"session", ArgType::String, true}, {"claim", ArgType::String, false}}},
+        [state, nowMs, syncCollab, emitCollabEvent](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
+            auto sit = state->collabSessions.find(sid);
+            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            sit->second.lastSeenMs  = nowMs();
+            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+
+            const std::string targetClaim = CommandBus::getArg<std::string>(args, "claim") ? *CommandBus::getArg<std::string>(args, "claim") : "";
+            if (!targetClaim.empty()) {
+                auto cit = state->collabClaims.find(targetClaim);
+                if (cit != state->collabClaims.end() && cit->second.sessionId != sid) {
+                    return {false, "NOT_OWNER: Only the participant that made this note can release it"};
+                }
+            }
+            std::vector<std::string> released;
+            for (auto it = state->collabClaimOrder.begin(); it != state->collabClaimOrder.end();) {
+                auto cit = state->collabClaims.find(*it);
+                if (cit != state->collabClaims.end() && cit->second.sessionId == sid &&
+                    (targetClaim.empty() || targetClaim == *it)) {
+                    released.push_back(*it);
+                    state->collabClaims.erase(cit);
+                    it = state->collabClaimOrder.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (!released.empty()) {
+                emitCollabEvent("claim.released", sid, "", "\"count\":" + std::to_string(released.size()));
+            }
+            std::ostringstream oss;
+            oss << "{\"released\":[";
+            for (size_t i = 0; i < released.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << jsonEscapeStr(released[i]);
+            }
+            oss << "]}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"collab.message", "Publish an advisory coordination message, optionally addressed to another participant.",
+         {{"session", ArgType::String, true}, {"to", ArgType::String, false}, {"text", ArgType::String, true}}},
+        [state, nowMs, syncCollab, emitCollabEvent](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
+            auto sit = state->collabSessions.find(sid);
+            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            sit->second.lastSeenMs  = nowMs();
+            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+            const std::string& text = *CommandBus::getArg<std::string>(args, "text");
+            if (text.empty() || text.size() > 4096u) return {false, "INVALID_ARGUMENT: text must be 1..4096 chars"};
+            const std::string to = CommandBus::getArg<std::string>(args, "to") ? *CommandBus::getArg<std::string>(args, "to") : "";
+            if (!to.empty() && !state->collabSessions.contains(to)) return {false, "SESSION_EXPIRED: Recipient session not found"};
+            emitCollabEvent("message", sid, to,
+                            "\"to\":" + (to.empty() ? "null" : jsonEscapeStr(to)) + ",\"text\":" + jsonEscapeStr(text));
+            return {true, "{\"cursor\":" + std::to_string(state->collabEventCursor) + ",\"delivered\":true}"};
+        });
+
+    bus.registerCommand(
+        {"collab.events", "Poll bounded collaboration command/presence/message history using stream and after cursor.",
+         {{"session", ArgType::String, false}, {"stream", ArgType::String, false},
+          {"after", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
+        [state, readDouble, nowMs, syncCollab, collabStatePrefix](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string sess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
+            if (!sess.empty()) {
+                auto sit = state->collabSessions.find(sess);
+                if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+                sit->second.lastSeenMs  = nowMs();
+                sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+            }
+            const std::string reqStream = CommandBus::getArg<std::string>(args, "stream") ? *CommandBus::getArg<std::string>(args, "stream") : "";
+            const u64 reqAfter = static_cast<u64>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "after", 0.0)))));
+            const size_t limit = static_cast<size_t>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 100.0))), 1, 1000));
+            const bool reset   = (!reqStream.empty() && reqStream != state->collabStreamId) || (reqAfter > state->collabEventCursor);
+            const u64 after    = reset ? 0u : reqAfter;
+            const u64 oldest   = state->collabEvents.empty() ? (state->collabEventCursor + 1u) : state->collabEvents.front().cursor;
+            const bool truncated = (after + 1u < oldest);
+
+            std::vector<const CollabEvent*> page;
+            for (const auto& ev : state->collabEvents) {
+                if (ev.cursor > after) {
+                    page.push_back(&ev);
+                    if (page.size() >= limit) break;
+                }
+            }
+            const u64 nextCursor = page.empty() ? state->collabEventCursor : page.back()->cursor;
+            std::ostringstream oss;
+            oss << "{" << collabStatePrefix() << ",\"events\":[";
+            bool first = true;
+            for (const CollabEvent* ev : page) {
+                if (ev->type == "message" && !sess.empty() && !ev->toSessionId.empty() &&
+                    ev->toSessionId != sess && ev->sessionId != sess) continue;
+                if (!first) oss << ",";
+                first = false;
+                oss << "{\"cursor\":" << ev->cursor
+                    << ",\"time\":" << ev->timeMs
+                    << ",\"type\":" << jsonEscapeStr(ev->type)
+                    << ",\"document\":" << jsonEscapeStr(ev->documentId);
+                if (!ev->sessionId.empty()) oss << ",\"session\":" << jsonEscapeStr(ev->sessionId);
+                if (!ev->extraJson.empty()) oss << "," << ev->extraJson;
+                oss << "}";
+            }
+            oss << "],\"nextCursor\":" << nextCursor
+                << ",\"hasMore\":" << (nextCursor < state->collabEventCursor ? "true" : "false")
+                << ",\"truncated\":" << (truncated ? "true" : "false")
+                << ",\"reset\":" << (reset ? "true" : "false") << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"collab.run", "Run one native command or api.batch with participant attribution, idempotent requestId, and document/revision CAS.",
+         {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"name", ArgType::String, true},
+          {"args", ArgType::Any, false}, {"document", ArgType::String, false}, {"expected", ArgType::Any, false}}},
+        [&bus, &scene, state, nowMs, liveDocRev, syncCollab, emitCollabEvent, formatReceipt, extractJsonStringField](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
+            const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
+            const std::string& name  = *CommandBus::getArg<std::string>(args, "name");
+            auto sit = state->collabSessions.find(sid);
+            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            auto& sess = sit->second;
+            sess.lastSeenMs  = nowMs();
+            sess.expiresAtMs = sess.lastSeenMs + static_cast<i64>(sess.ttlSeconds) * 1000ll;
+
+            if (reqId.empty() || reqId.size() > 128u) return {false, "INVALID_ARGUMENT: Invalid requestId"};
+            if (name.starts_with("collab.")) return {false, "INVALID_ARGUMENT: Coordination calls do not need collab.run"};
+
+            const std::string argsJson = CommandBus::getArg<std::string>(args, "args") ? *CommandBus::getArg<std::string>(args, "args") : "{}";
+            const std::string docPin   = CommandBus::getArg<std::string>(args, "document") ? *CommandBus::getArg<std::string>(args, "document") : "";
+            const std::string expJson  = CommandBus::getArg<std::string>(args, "expected") ? *CommandBus::getArg<std::string>(args, "expected") : "";
+            const std::string sig = name + "|" + argsJson + "|" + docPin + "|" + expJson;
+
+            // Idempotent receipt replay / reuse protection
+            auto rit = sess.requests.find(reqId);
+            if (rit != sess.requests.end()) {
+                if (rit->second.signature != sig) {
+                    return {false, "REQUEST_ID_REUSED: Use the same request ID only for the same command and arguments"};
+                }
+                return {true, formatReceipt(rit->second, true)};
+            }
+
+            // Document token & CAS expected {epoch, revision} preflight before any mutation!
+            if (!docPin.empty() && docPin != state->collabDocId) {
+                return {false, "CONFLICT: The document has been replaced; reread collaboration state"};
+            }
+            if (!expJson.empty()) {
+                std::string expEpoch;
+                f64 expRevD = -1.0;
+                if (!extractJsonStringField(expJson, "epoch", expEpoch) || !extractJsonNumberField(expJson, "revision", expRevD)) {
+                    return {false, "INVALID_ARGUMENT: expected must specify epoch and revision"};
+                }
+                const u64 curRev = liveDocRev();
+                if (expEpoch != state->collabDocEpoch || static_cast<u64>(std::llround(expRevD)) != curRev) {
+                    return {false, "CONFLICT: Scene changed since observation; reread before editing"};
+                }
+            }
+
+            CollabRequestRecord rec{};
+            rec.signature  = sig;
+            rec.sessionId  = sid;
+            rec.requestId  = reqId;
+            rec.name       = name;
+            rec.documentId = state->collabDocId;
+            rec.startedAtMs = nowMs();
+            emitCollabEvent("request.queued", sid, "",
+                            "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name));
+
+            const u64 revBefore = liveDocRev();
+            const std::string callPayload = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(name) +
+                                            ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}";
+            const std::string rawResp = executeFrameAiJson(callPayload, bus, scene);
+            const bool callOk = (rawResp.find("\"ok\":true") != std::string::npos);
+
+            rec.finishedAtMs    = nowMs();
+            rec.finalDocumentId = state->collabDocId;
+            rec.ok              = callOk;
+            rec.state           = callOk ? "complete" : "failed";
+            if (callOk) {
+                if (liveDocRev() == revBefore && name != "scene.inspect" && name != "app.describe" && !name.starts_with("diagnostics.")) {
+                    ++state->collabWriteBump;
+                }
+                rec.resultJson = rawResp;
+                rec.resultAvailable = (rawResp.size() <= 262144u);
+                if (!rec.resultAvailable) rec.resultJson.clear();
+            } else {
+                rec.errorCode    = "COMMAND_FAILED";
+                std::string msg;
+                if (extractJsonStringField(rawResp, "message", msg)) rec.errorMessage = msg;
+                else rec.errorMessage = rawResp;
+            }
+            sess.requests[reqId] = rec;
+            syncCollab();
+            emitCollabEvent(callOk ? "request.complete" : "request.failed", sid, "",
+                            "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name));
+            return {true, formatReceipt(rec, true)};
+        });
+
+    bus.registerCommand(
+        {"collab.request", "Inspect an attributed request receipt by session and requestId.",
+         {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"includeResult", ArgType::Bool, false}}},
+        [state, syncCollab, formatReceipt](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
+            const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
+            auto sit = state->collabSessions.find(sid);
+            if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
+            auto rit = sit->second.requests.find(reqId);
+            if (rit == sit->second.requests.end()) return {false, "NOT_FOUND: Request ID has not been admitted in this session"};
+            const bool inc = CommandBus::getArg<bool>(args, "includeResult") ? *CommandBus::getArg<bool>(args, "includeResult") : true;
+            return {true, formatReceipt(rit->second, inc)};
+        });
+
     bus.registerCommand(
         {"collab.status", "Inspect local collaboration/host sync session status", {}},
         [state](const CommandArgs&) -> CommandResult {
             std::ostringstream oss;
             oss << "{\"connected\":" << (state->hostConnected ? "true" : "false")
                 << ",\"sessionId\":" << jsonEscapeStr(state->collabSessionId)
-                << ",\"revision\":" << state->collabRevision << "}";
+                << ",\"revision\":" << state->collabRevision
+                << ",\"participants\":" << state->collabSessions.size()
+                << ",\"stream\":" << jsonEscapeStr(state->collabStreamId) << "}";
             return {true, oss.str()};
         });
 
