@@ -2370,18 +2370,24 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
         meshes.push_back(primitives::makePlane(4.0f, 4.0f, 4, 4));
 
-        // Target constraint: emitter at origin aims +X toward target at (0, 0, 5)
-        EntityCreateDesc ed{}; ed.name = "Emitter"; ed.kind = EntityKind::Mesh; ed.meshIndex = 0; ed.localSphere = meshes[0].sphere;
+        // Target constraint (Web Frame contract): Target locator at (0, 0, 5) aims its referenced `object` (emitter)
+        // +X toward Target's world position while leaving Target's parent group completely untouched! (BUG-D006)
+        EntityCreateDesc rootD{}; rootD.name = "MechRoot"; rootD.kind = EntityKind::Group;
+        const EntityId mechRoot = sc.createEntity(rootD);
+        EntityCreateDesc ed{}; ed.name = "Emitter"; ed.kind = EntityKind::Mesh; ed.parent = mechRoot;
+        ed.meshIndex = 0; ed.localSphere = meshes[0].sphere;
         const EntityId emitter = sc.createEntity(ed);
-        EntityCreateDesc td{}; td.name = "Goal"; td.kind = EntityKind::Group; td.local = Mat4d::translation({0.0, 0.0, 5.0});
-        const EntityId goal = sc.createEntity(td);
-        EntityCreateDesc tcd{}; tcd.name = "Aim"; tcd.kind = EntityKind::Target; tcd.parent = emitter;
-        tcd.targetParams.targetGuid = sc.guids()[sc.toDense(goal)];
+        EntityCreateDesc tcd{}; tcd.name = "Aim"; tcd.kind = EntityKind::Target; tcd.parent = mechRoot;
+        tcd.local = Mat4d::translation({0.0, 0.0, 5.0});
+        tcd.targetParams.targetGuid = sc.guids()[sc.toDense(emitter)];
         sc.createEntity(tcd);
         sc.evaluateHierarchy(jobs);
         const Mat4d ew = sc.worldTransforms()[sc.toDense(emitter)];
         const Vec3d aimX = normalize(Vec3d{ew.m[0], ew.m[1], ew.m[2]});
-        CHECK(aimX.z > 0.99, "Target constraint aligns parent +X toward target world position");
+        const Mat4d rw = sc.worldTransforms()[sc.toDense(mechRoot)];
+        CHECK(aimX.z > 0.99, "Target constraint aligns constrained object +X toward Target locator world position");
+        CHECK(std::abs(rw.m[0] - 1.0) < 1e-9 && std::abs(rw.m[5] - 1.0) < 1e-9 && std::abs(rw.m[10] - 1.0) < 1e-9,
+              "Target constraint leaves Target's parent group and unrelated siblings untouched (BUG-D006)");
 
         // Multi-axis Symmetry (X+Y+Z -> 8 occurrences)
         EntityCreateDesc sym{}; sym.name = "Sym8"; sym.kind = EntityKind::Symmetry;

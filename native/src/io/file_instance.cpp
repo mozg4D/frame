@@ -12,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <sstream>
 #ifndef __EMSCRIPTEN__
 #include <thread>
@@ -528,15 +529,50 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
     return true;
 }
 
+namespace {
+
+std::string computeFileContentSig(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (p.empty() || !std::filesystem::exists(p, ec)) return "";
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (ec) return "";
+    if (sz <= 32u * 1024u * 1024u) {
+        std::ifstream f(p, std::ios::binary);
+        if (f) {
+            u64 h = 14695981039346656037ull;
+            char buf[8192];
+            while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+                const std::streamsize n = f.gcount();
+                for (std::streamsize i = 0; i < n; ++i) {
+                    h ^= static_cast<u8>(buf[i]);
+                    h *= 1099511628211ull;
+                }
+            }
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string hex(16, '0');
+            for (int i = 15; i >= 0; --i) { hex[static_cast<size_t>(i)] = kHex[h & 0xFu]; h >>= 4; }
+            return std::to_string(sz) + ":" + hex;
+        }
+    }
+    const auto wt = std::filesystem::last_write_time(p, ec);
+    if (ec) return std::to_string(sz);
+    return std::to_string(sz) + ":" + std::to_string(static_cast<long long>(wt.time_since_epoch().count()));
+}
+
+} // namespace
+
 bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                                                 std::vector<CanonicalMesh>& meshes,
                                                 JobSystem& jobs,
                                                 const std::filesystem::path& sceneBaseDir,
                                                 bool forceReload,
                                                 std::vector<u32>& outChangedMeshes,
-                                                std::string* outStatus) {
+                                                std::string* outStatus,
+                                                std::vector<SyncedPartInfo>* outChangedParts) {
     outChangedMeshes.clear();
+    if (outChangedParts) outChangedParts->clear();
     bool anyChanged = false;
+    std::vector<std::string> reloadedNames;
 
     const u32 n = scene.count();
     for (u32 i = 0; i < n; ++i) {
@@ -559,13 +595,13 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
         }
         const auto writeTime = std::filesystem::last_write_time(canon, ec);
         const bool haveTime  = !ec;
+        const std::string curSig = computeFileContentSig(canon);
 
         auto& entry = cache_[key];
-        const bool needsLoad =
-            forceReload ||
-            entry.meshIndex == kInvalidU32 ||
-            entry.meshIndex >= meshes.size() ||
-            (haveTime && (!entry.hasWriteTime || writeTime != entry.lastWriteTime));
+        const bool uncached = (entry.meshIndex == kInvalidU32 || entry.meshIndex >= meshes.size());
+        const bool sigChanged = !uncached && !curSig.empty() && curSig != entry.contentSignature;
+        const bool timeChanged = haveTime && (!entry.hasWriteTime || writeTime != entry.lastWriteTime);
+        const bool needsLoad = uncached || sigChanged || (forceReload && sigChanged) || (timeChanged && curSig != entry.contentSignature);
 
         if (needsLoad) {
             CanonicalMesh loaded{};
@@ -583,19 +619,34 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                 } else {
                     meshes[entry.meshIndex] = std::move(loaded);
                 }
-                entry.resolvedPath  = canon;
-                entry.lastWriteTime = writeTime;
-                entry.hasWriteTime  = haveTime;
-                entry.localSphere   = meshes[entry.meshIndex].sphere;
+                entry.resolvedPath     = canon;
+                entry.lastWriteTime    = writeTime;
+                entry.hasWriteTime     = haveTime;
+                entry.contentSignature = curSig;
+                entry.revision         = (entry.revision == 0u) ? 1u : (entry.revision + 1u);
+                entry.localSphere      = meshes[entry.meshIndex].sphere;
                 outChangedMeshes.push_back(entry.meshIndex);
                 scene.clearEntityError(id);
                 anyChanged = true;
-                if (outStatus) *outStatus = "Reloaded File Instance: " + pathToUtf8(canon.filename());
+                const std::string fname = pathToUtf8(canon.filename());
+                reloadedNames.push_back(fname);
+                if (outChangedParts) {
+                    SyncedPartInfo info{};
+                    info.guid     = scene.guids()[i];
+                    info.name     = scene.names()[i];
+                    info.file     = ip->externalFile;
+                    info.version  = curSig;
+                    info.revision = entry.revision;
+                    outChangedParts->push_back(std::move(info));
+                }
             } else {
                 scene.setEntityError(id, err.empty() ? ("Failed to load: " + pathToUtf8(canon.filename())) : err);
                 if (outStatus && !err.empty()) *outStatus = err;
             }
         } else {
+            // Keep timestamp synchronized when mtime bumped without content changes
+            entry.lastWriteTime = writeTime;
+            entry.hasWriteTime  = haveTime;
             scene.clearEntityError(id);
         }
 
@@ -606,6 +657,19 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                 scene.setMeshIndex(id, entry.meshIndex, entry.localSphere);
                 anyChanged = true;
             }
+        }
+    }
+
+    if (outStatus) {
+        if (!reloadedNames.empty()) {
+            std::string joined;
+            for (size_t k = 0; k < reloadedNames.size(); ++k) {
+                if (k > 0) joined += ", ";
+                joined += reloadedNames[k];
+            }
+            *outStatus = "Reloaded File Instance: " + joined;
+        } else if (!anyChanged) {
+            *outStatus = "No external file changes";
         }
     }
 
@@ -633,14 +697,7 @@ std::string jsonEsc(std::string_view s) {
 }
 
 std::string computeFileStamp(const std::filesystem::path& p) {
-    std::error_code ec;
-    if (p.empty() || !std::filesystem::exists(p, ec)) return "";
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec) return "";
-    const auto wt = std::filesystem::last_write_time(p, ec);
-    if (ec) return "";
-    const auto ticks = wt.time_since_epoch().count();
-    return std::to_string(sz) + ":" + std::to_string(static_cast<long long>(ticks));
+    return computeFileContentSig(p);
 }
 
 } // namespace

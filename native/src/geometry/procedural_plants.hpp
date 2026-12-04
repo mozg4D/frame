@@ -30,20 +30,31 @@ enum class PlantPreset : u8 {
     Count     = 16,
 };
 
+struct PlantLibrarySlot {
+    std::string uid;         // 32-char lowercase hex slot tag UID
+    std::string materialUid; // 32-char lowercase hex material UID
+    u32         index = 0;   // 0 = bark, 1 = foliage
+    std::string foliage;     // Optional Web foliage recipe key (e.g. "pinnate/fern/172")
+};
+
 struct PlantParams {
-    PlantPreset preset         = PlantPreset::Oak;
-    f64         heightMm       = 10000.0;
-    u32         trunks         = 1;
-    f64         spread         = 86.0;
-    f64         coniferShape   = 0.0;
-    f64         branching      = 76.0;
-    f64         crookedness    = 61.0;
-    f64         trunkThickness = 74.0;
-    f64         growth         = 100.0; // 0..100 (0 = empty geometry per Frame contract!)
-    f64         dayOfYear      = 172.0; // 1..365 seasonal foliage color/density
-    f64         density        = 100.0; // 0..100 (0 on ground plants = empty geometry!)
-    u32         seed           = 29;
-    f64         unitScale      = 0.001; // mm -> scene units
+    PlantPreset preset          = PlantPreset::Oak;
+    std::string detail          = "procedural";
+    f64         heightMm        = 10000.0;
+    u32         trunks          = 1;
+    f64         spread          = 86.0;
+    f64         coniferShape    = 0.0;
+    f64         branching       = 76.0;
+    f64         crookedness     = 61.0;
+    f64         trunkThickness  = 74.0;
+    f64         growth          = 100.0; // 0..100 (0 = empty geometry per Frame contract!)
+    f64         dayOfYear       = 172.0; // 1..365 seasonal foliage color/density
+    f64         twigThickness   = 43.0;  // 0..100
+    f64         density         = 88.0;  // 0..100 ("leaf density"; 0 on ground plants = empty geometry!)
+    f64         leafSlenderness = 40.0;  // 0..100 ("leaf slenderness")
+    u32         seed            = 29;
+    f64         unitScale       = 0.001; // mm -> scene units
+    std::vector<PlantLibrarySlot> librarySlots; // Preserved Web library.slots (uid, materialUID, index, foliage)
 };
 
 struct PlantSeasonColors {

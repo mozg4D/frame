@@ -103,7 +103,7 @@ struct SplinePatchParams {
 };
 
 struct TargetParams {
-    Guid128 targetGuid{}; // Target entity world position to aim parent +X toward
+    Guid128 targetGuid{}; // Constrained entity GUID aimed toward this Target's world position (matches Web Target.params.object!)
 };
 
 struct CameraParams {
@@ -122,6 +122,7 @@ struct StockAssetParams {
     std::string kind   = "car";   // "car" | "human"
     std::string preset = "blue";  // car paint preset OR human gender ("man"/"woman")
     std::string pose   = "stand"; // human pose ("stand"/"sit"/"walk")
+    std::vector<plants::PlantLibrarySlot> librarySlots; // Preserved Web library.slots
 };
 
 struct MaterialFaceTag {

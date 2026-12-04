@@ -1514,6 +1514,33 @@ bool importHashToSceneImpl(const HashDocument& doc,
             const FrameValue* lt = libVal->findKey("type");
             const std::string ltype = (lt && lt->kind == FrameValue::Kind::String) ? lt->strVal : std::string{};
             const FrameValue* lp = libVal->findKey("params");
+            auto parseLibrarySlots = [&](std::vector<plants::PlantLibrarySlot>& outSlots) {
+                if (const FrameValue* slotsV = libVal->findKey("slots"); slotsV && slotsV->kind == FrameValue::Kind::Array) {
+                    u32 ordinal = 0u;
+                    for (const auto& sv : slotsV->arrayVal) {
+                        if (sv.kind != FrameValue::Kind::Object) { ++ordinal; continue; }
+                        const FrameValue* uv = sv.findKey("uid");
+                        const FrameValue* mv = sv.findKey("materialUID");
+                        if (!uv || uv->kind != FrameValue::Kind::String || !mv || mv->kind != FrameValue::Kind::String) {
+                            ++ordinal;
+                            continue;
+                        }
+                        plants::PlantLibrarySlot sl{};
+                        sl.uid = uv->strVal;
+                        sl.materialUid = mv->strVal;
+                        if (const FrameValue* iv = sv.findKey("index")) {
+                            sl.index = static_cast<u32>(std::clamp<i64>(std::llround(iv->asNumber(ordinal)), 0ll, 9999ll));
+                        } else {
+                            sl.index = ordinal;
+                        }
+                        if (const FrameValue* fv = sv.findKey("foliage"); fv && fv->kind == FrameValue::Kind::String) {
+                            sl.foliage = fv->strVal;
+                        }
+                        outSlots.push_back(std::move(sl));
+                        ++ordinal;
+                    }
+                }
+            };
             if (ltype == "tree") {
                 desc.kind = EntityKind::Plant;
                 plants::PlantPreset preset = plants::PlantPreset::Oak;
@@ -1524,22 +1551,28 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 }
                 plants::PlantParams pp = plants::defaultPlantParams(preset, mmToSceneScale);
                 if (lp && lp->kind == FrameValue::Kind::Object) {
-                    if (const FrameValue* v = lp->findKey("height"))          pp.heightMm       = v->asNumber(pp.heightMm);
-                    if (const FrameValue* v = lp->findKey("trunks"))          pp.trunks         = static_cast<u32>(std::clamp(std::lround(v->asNumber(pp.trunks)), 1l, 7l));
-                    if (const FrameValue* v = lp->findKey("spread"))          pp.spread         = v->asNumber(pp.spread);
-                    if (const FrameValue* v = lp->findKey("conifer shape"))   pp.coniferShape   = v->asNumber(pp.coniferShape);
-                    if (const FrameValue* v = lp->findKey("branching"))       pp.branching      = v->asNumber(pp.branching);
-                    if (const FrameValue* v = lp->findKey("crookedness"))     pp.crookedness    = v->asNumber(pp.crookedness);
-                    if (const FrameValue* v = lp->findKey("trunk thickness")) pp.trunkThickness = v->asNumber(pp.trunkThickness);
-                    if (const FrameValue* v = lp->findKey("growth"))          pp.growth         = v->asNumber(pp.growth);
-                    if (const FrameValue* v = lp->findKey("day of year"))     pp.dayOfYear      = v->asNumber(pp.dayOfYear);
-                    if (const FrameValue* v = lp->findKey("density"))         pp.density        = v->asNumber(pp.density);
-                    if (const FrameValue* v = lp->findKey("seed"))            pp.seed           = static_cast<u32>(std::max<i64>(1, std::llround(v->asNumber(pp.seed))));
+                    if (const FrameValue* v = lp->findKey("detail"); v && v->kind == FrameValue::Kind::String) pp.detail = v->strVal;
+                    if (const FrameValue* v = lp->findKey("height"))           pp.heightMm        = std::clamp(v->asNumber(pp.heightMm), 100.0, 100000.0);
+                    if (const FrameValue* v = lp->findKey("trunks"))           pp.trunks          = static_cast<u32>(std::clamp(std::lround(v->asNumber(pp.trunks)), 1l, 8l));
+                    if (const FrameValue* v = lp->findKey("spread"))           pp.spread          = std::clamp(v->asNumber(pp.spread), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("conifer shape"))    pp.coniferShape    = std::clamp(v->asNumber(pp.coniferShape), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("branching"))        pp.branching       = std::clamp(v->asNumber(pp.branching), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("crookedness"))      pp.crookedness     = std::clamp(v->asNumber(pp.crookedness), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("trunk thickness"))  pp.trunkThickness  = std::clamp(v->asNumber(pp.trunkThickness), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("growth"))           pp.growth          = std::clamp(v->asNumber(pp.growth), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("day of year"))      pp.dayOfYear       = std::clamp(v->asNumber(pp.dayOfYear), 1.0, 365.0);
+                    if (const FrameValue* v = lp->findKey("twig thickness"))   pp.twigThickness   = std::clamp(v->asNumber(pp.twigThickness), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("leaf density"))     pp.density         = std::clamp(v->asNumber(pp.density), 0.0, 100.0);
+                    else if (const FrameValue* v2 = lp->findKey("density"))    pp.density         = std::clamp(v2->asNumber(pp.density), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("leaf slenderness")) pp.leafSlenderness = std::clamp(v->asNumber(pp.leafSlenderness), 0.0, 100.0);
+                    if (const FrameValue* v = lp->findKey("seed"))             pp.seed            = static_cast<u32>(std::clamp<i64>(std::llround(v->asNumber(pp.seed)), 0ll, 99999ll));
                 }
+                parseLibrarySlots(pp.librarySlots);
                 desc.plantParams = pp;
             } else if (ltype == "car" || ltype == "human") {
                 desc.kind = EntityKind::StockAsset;
                 desc.stockAssetParams.kind = ltype;
+                parseLibrarySlots(desc.stockAssetParams.librarySlots);
                 std::string relAsset = "models/car.hash";
                 if (ltype == "human") {
                     std::string gender = "female", pose = "standing";
@@ -2130,7 +2163,86 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 importAuthorDataEnvelope(*adVal, desc.guid, scene);
             }
             // Canonical web per-object parameters.animation (`[[path, framePackTrack], ...]`)
+            // Preserves full Bezier tangents (tin/hin/tout/hout), per-axis modes (soft/hard/step) and auto flags!
             if (const FrameValue* animArr = obj.parameters->findKey("animation"); animArr && animArr->kind == FrameValue::Kind::Array) {
+                auto parseInterpStr = [](std::string_view s) -> InterpMode {
+                    if (s == "hard" || s == "linear") return InterpMode::Linear;
+                    if (s == "step" || s == "discrete") return InterpMode::Step;
+                    return InterpMode::CubicBezier;
+                };
+                auto readAxisNum = [](const FrameValue* fv, size_t axis, f64& out) -> bool {
+                    if (!fv) return false;
+                    if (fv->kind == FrameValue::Kind::Array) {
+                        if (axis < fv->arrayVal.size() && fv->arrayVal[axis].kind != FrameValue::Kind::Null) {
+                            out = fv->arrayVal[axis].asNumber(0.0);
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (fv->kind == FrameValue::Kind::Double || fv->kind == FrameValue::Kind::Int) {
+                        out = fv->asNumber(0.0);
+                        return true;
+                    }
+                    return false;
+                };
+                auto readAxisBool = [](const FrameValue* fv, size_t axis, bool defVal) -> bool {
+                    if (!fv) return defVal;
+                    if (fv->kind == FrameValue::Kind::Array) {
+                        if (axis < fv->arrayVal.size() && fv->arrayVal[axis].kind == FrameValue::Kind::Bool) {
+                            return fv->arrayVal[axis].boolVal;
+                        }
+                        return defVal;
+                    }
+                    if (fv->kind == FrameValue::Kind::Bool) return fv->boolVal;
+                    return defVal;
+                };
+                auto readAxisInterp = [&](const FrameValue& kd, size_t axis) -> InterpMode {
+                    if (const FrameValue* modes = kd.findKey("modes"); modes && modes->kind == FrameValue::Kind::Array &&
+                        axis < modes->arrayVal.size() && modes->arrayVal[axis].kind == FrameValue::Kind::String) {
+                        return parseInterpStr(modes->arrayVal[axis].strVal);
+                    }
+                    if (const FrameValue* iv = kd.findKey("interp"); iv && iv->kind == FrameValue::Kind::String) {
+                        return parseInterpStr(iv->strVal);
+                    }
+                    return InterpMode::CubicBezier;
+                };
+                auto populateKeyTangents = [&](Keyframe& kf, const FrameValue& kd, size_t axis, f64 valScale) {
+                    kf.interp = readAxisInterp(kd, axis);
+                    const FrameValue* autoV = kd.findKey("auto");
+                    const FrameValue* tinV  = kd.findKey("tin");
+                    const FrameValue* hinV  = kd.findKey("hin");
+                    const FrameValue* toutV = kd.findKey("tout");
+                    const FrameValue* houtV = kd.findKey("hout");
+                    f64 tin = 0.0, hin = 0.0, tout = 0.0, hout = 0.0;
+                    const bool hasTin  = readAxisNum(tinV,  axis, tin);
+                    const bool hasHin  = readAxisNum(hinV,  axis, hin);
+                    const bool hasTout = readAxisNum(toutV, axis, tout);
+                    const bool hasHout = readAxisNum(houtV, axis, hout);
+                    const bool hasAnyExplicit = hasTin || hasHin || hasTout || hasHout;
+                    kf.autoTangent = readAxisBool(autoV, axis, !hasAnyExplicit);
+                    if (hasTin || hasHin) {
+                        kf.hasInTangent = true;
+                        kf.inTangent = {-std::max(0.0, hasTin ? tin : 0.0), (hasHin ? hin : 0.0) * valScale};
+                    }
+                    if (hasTout || hasHout) {
+                        kf.hasOutTangent = true;
+                        kf.outTangent = {std::max(0.0, hasTout ? tout : 0.0), (hasHout ? hout : 0.0) * valScale};
+                    }
+                };
+                auto upsertTrack = [&](AnimationTrack&& tr) {
+                    if (tr.keys.empty()) return;
+                    std::sort(tr.keys.begin(), tr.keys.end(), [](const Keyframe& a, const Keyframe& b) { return a.frame < b.frame; });
+                    tr.recomputeAutoTangents(); // Preserves all keys with autoTangent == false verbatim!
+                    auto& existing = scene.animation().tracksMut();
+                    for (auto& et : existing) {
+                        if (et.targetGuid == tr.targetGuid && et.channel == tr.channel && et.propertyPath == tr.propertyPath) {
+                            et = std::move(tr);
+                            return;
+                        }
+                    }
+                    existing.push_back(std::move(tr));
+                };
+
                 for (const auto& row : animArr->arrayVal) {
                     if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() < 2) continue;
                     if (row.arrayVal[0].kind != FrameValue::Kind::String || row.arrayVal[1].kind != FrameValue::Kind::Object) continue;
@@ -2140,6 +2252,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     if (!kArr || kArr->kind != FrameValue::Kind::Array || kArr->arrayVal.empty()) continue;
                     auto addVec3Tracks = [&](AnimChannelKind c0, AnimChannelKind c1, AnimChannelKind c2, f64 valScale) {
                         const AnimChannelKind chs[3] = {c0, c1, c2};
+                        AnimationTrack trs[3]{};
+                        for (int a = 0; a < 3; ++a) {
+                            trs[a].targetGuid = desc.guid;
+                            trs[a].channel = chs[a];
+                        }
                         for (const auto& kv : kArr->arrayVal) {
                             if (kv.kind != FrameValue::Kind::Array || kv.arrayVal.size() < 2) continue;
                             const f64 f = kv.arrayVal[0].asNumber(0.0);
@@ -2147,25 +2264,39 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             if (kd.kind != FrameValue::Kind::Object) continue;
                             const FrameValue* vv = kd.findKey("v");
                             if (vv && vv->kind == FrameValue::Kind::Array && vv->arrayVal.size() >= 3) {
-                                for (int a = 0; a < 3; ++a) {
-                                    scene.animation().setKey(desc.guid, chs[a], f, vv->arrayVal[static_cast<size_t>(a)].asNumber(0.0) * valScale);
+                                for (size_t a = 0; a < 3; ++a) {
+                                    Keyframe kf{};
+                                    kf.frame = f;
+                                    kf.value = vv->arrayVal[a].asNumber(0.0) * valScale;
+                                    populateKeyTangents(kf, kd, a, valScale);
+                                    trs[a].keys.push_back(kf);
                                 }
                             }
                         }
+                        for (int a = 0; a < 3; ++a) upsertTrack(std::move(trs[a]));
                     };
                     if (path == "position")      addVec3Tracks(AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ, mmToSceneScale);
                     else if (path == "rotation") addVec3Tracks(AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0);
                     else if (path == "scale")    addVec3Tracks(AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0);
                     else {
+                        AnimationTrack tr{};
+                        tr.targetGuid   = desc.guid;
+                        tr.channel      = AnimChannelKind::CustomProperty;
+                        tr.propertyPath = path;
                         for (const auto& kv : kArr->arrayVal) {
                             if (kv.kind != FrameValue::Kind::Array || kv.arrayVal.size() < 2) continue;
                             const f64 f = kv.arrayVal[0].asNumber(0.0);
                             const FrameValue& kd = kv.arrayVal[1];
                             if (kd.kind != FrameValue::Kind::Object) continue;
                             if (const FrameValue* vv = kd.findKey("v")) {
-                                scene.animation().setPropertyKey(desc.guid, path, f, vv->asNumber(0.0));
+                                Keyframe kf{};
+                                kf.frame = f;
+                                kf.value = vv->asNumber(0.0);
+                                populateKeyTangents(kf, kd, 0u, 1.0);
+                                tr.keys.push_back(kf);
                             }
                         }
+                        upsertTrack(std::move(tr));
                     }
                 }
             }
@@ -2319,6 +2450,13 @@ bool importHashToSceneImpl(const HashDocument& doc,
                         kf.inTangent   = {kv.arrayVal[3].asNumber(-5.0), kv.arrayVal[4].asNumber(0.0)};
                         kf.outTangent  = {kv.arrayVal[5].asNumber( 5.0), kv.arrayVal[6].asNumber(0.0)};
                         kf.autoTangent = (kv.arrayVal[7].asNumber(1.0) > 0.5);
+                        if (kv.arrayVal.size() >= 10) {
+                            kf.hasInTangent  = (kv.arrayVal[8].asNumber(0.0) > 0.5);
+                            kf.hasOutTangent = (kv.arrayVal[9].asNumber(0.0) > 0.5);
+                        } else if (!kf.autoTangent) {
+                            kf.hasInTangent  = true;
+                            kf.hasOutTangent = true;
+                        }
                     }
                     tr.keys.push_back(kf);
                 }
@@ -2601,6 +2739,8 @@ bool exportSceneToHash(const SceneStore& scene,
                     row.arrayVal.push_back(makeNum(kf.outTangent.x));
                     row.arrayVal.push_back(makeNum(kf.outTangent.y));
                     row.arrayVal.push_back(makeNum(kf.autoTangent ? 1.0 : 0.0));
+                    row.arrayVal.push_back(makeNum(kf.hasInTangent ? 1.0 : 0.0));
+                    row.arrayVal.push_back(makeNum(kf.hasOutTangent ? 1.0 : 0.0));
                     kArr.arrayVal.push_back(std::move(row));
                 }
                 tObj.objectVal.emplace_back("keys", std::move(kArr));
@@ -3003,24 +3143,80 @@ bool exportSceneToHash(const SceneStore& scene,
             auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
             auto makeBool = [](bool b) { FrameValue fv{}; fv.kind = FrameValue::Kind::Bool; fv.boolVal = b; return fv; };
 
+            auto makeInt = [](i64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Int; fv.intVal = v; return fv; };
+            auto isHex32 = [](std::string_view s) -> bool {
+                if (s.size() != 32u) return false;
+                for (char c : s) {
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+                }
+                return true;
+            };
+            auto buildLibrarySlotsVal = [&](const std::vector<plants::PlantLibrarySlot>& preserved) -> FrameValue {
+                FrameValue slotsArr{}; slotsArr.kind = FrameValue::Kind::Array;
+                if (!preserved.empty()) {
+                    for (size_t si = 0; si < preserved.size(); ++si) {
+                        const auto& ps = preserved[si];
+                        const Guid128 fallbackUid{oid.hi ^ (0x534C4F5455494400ull + si), oid.lo ^ static_cast<u64>(si + 1u)};
+                        std::string uidStr = isHex32(ps.uid) ? ps.uid : fallbackUid.toHex();
+                        std::string matStr = isHex32(ps.materialUid) ? ps.materialUid : std::string{};
+                        if (matStr.empty()) {
+                            if (entityMatGuid[i].isValid()) matStr = entityMatGuid[i].toHex();
+                            else if (!sceneMats.empty()) matStr = sceneMats[0].uid.toHex();
+                            else continue;
+                        }
+                        FrameValue sl{}; sl.kind = FrameValue::Kind::Object;
+                        sl.objectVal.push_back({"uid", makeStr(std::move(uidStr))});
+                        sl.objectVal.push_back({"materialUID", makeStr(std::move(matStr))});
+                        sl.objectVal.push_back({"index", makeInt(static_cast<i64>(ps.index))});
+                        if (!ps.foliage.empty()) sl.objectVal.push_back({"foliage", makeStr(ps.foliage)});
+                        slotsArr.arrayVal.push_back(std::move(sl));
+                    }
+                    return slotsArr;
+                }
+                if (hasMesh && !meshes[mIdx].materialPalette.empty()) {
+                    for (size_t si = 0; si < meshes[mIdx].materialPalette.size(); ++si) {
+                        const u32 mid = meshes[mIdx].materialPalette[si];
+                        if (mid >= sceneMats.size()) continue;
+                        FrameValue sl{}; sl.kind = FrameValue::Kind::Object;
+                        const Guid128 sUid{oid.hi ^ (0x534C4F5455494400ull + si), oid.lo ^ sceneMats[mid].uid.lo};
+                        sl.objectVal.push_back({"uid", makeStr(sUid.toHex())});
+                        sl.objectVal.push_back({"materialUID", makeStr(sceneMats[mid].uid.toHex())});
+                        sl.objectVal.push_back({"index", makeInt(static_cast<i64>(si))});
+                        slotsArr.arrayVal.push_back(std::move(sl));
+                    }
+                } else if (entityMatGuid[i].isValid()) {
+                    FrameValue sl{}; sl.kind = FrameValue::Kind::Object;
+                    const Guid128 sUid{oid.hi ^ 0x534C4F5455494400ull, oid.lo ^ entityMatGuid[i].lo};
+                    sl.objectVal.push_back({"uid", makeStr(sUid.toHex())});
+                    sl.objectVal.push_back({"materialUID", makeStr(entityMatGuid[i].toHex())});
+                    sl.objectVal.push_back({"index", makeInt(0)});
+                    slotsArr.arrayVal.push_back(std::move(sl));
+                }
+                return slotsArr;
+            };
+
             if (kinds[i] == EntityKind::Plant) {
                 if (const auto* pp = scene.plantParams(eids[i])) {
                     FrameValue lib{}; lib.kind = FrameValue::Kind::Object;
                     lib.objectVal.push_back({"type", makeStr("tree")});
                     FrameValue pr{}; pr.kind = FrameValue::Kind::Object;
                     pr.objectVal.push_back({"type", makeStr(plants::plantPresetId(pp->preset))});
-                    pr.objectVal.push_back({"height", makeDbl(pp->heightMm)});
-                    pr.objectVal.push_back({"trunks", makeDbl(static_cast<f64>(pp->trunks))});
-                    pr.objectVal.push_back({"spread", makeDbl(pp->spread)});
-                    pr.objectVal.push_back({"conifer shape", makeDbl(pp->coniferShape)});
-                    pr.objectVal.push_back({"branching", makeDbl(pp->branching)});
-                    pr.objectVal.push_back({"crookedness", makeDbl(pp->crookedness)});
-                    pr.objectVal.push_back({"trunk thickness", makeDbl(pp->trunkThickness)});
-                    pr.objectVal.push_back({"growth", makeDbl(pp->growth)});
-                    pr.objectVal.push_back({"day of year", makeDbl(pp->dayOfYear)});
-                    pr.objectVal.push_back({"density", makeDbl(pp->density)});
-                    pr.objectVal.push_back({"seed", makeDbl(static_cast<f64>(pp->seed))});
+                    pr.objectVal.push_back({"detail", makeStr(pp->detail.empty() ? "procedural" : pp->detail)});
+                    pr.objectVal.push_back({"height", makeDbl(std::clamp(pp->heightMm, 100.0, 100000.0))});
+                    pr.objectVal.push_back({"trunks", makeInt(static_cast<i64>(std::clamp(pp->trunks, 1u, 8u)))});
+                    pr.objectVal.push_back({"spread", makeDbl(std::clamp(pp->spread, 0.0, 100.0))});
+                    pr.objectVal.push_back({"conifer shape", makeDbl(std::clamp(pp->coniferShape, 0.0, 100.0))});
+                    pr.objectVal.push_back({"branching", makeDbl(std::clamp(pp->branching, 0.0, 100.0))});
+                    pr.objectVal.push_back({"crookedness", makeDbl(std::clamp(pp->crookedness, 0.0, 100.0))});
+                    pr.objectVal.push_back({"trunk thickness", makeDbl(std::clamp(pp->trunkThickness, 0.0, 100.0))});
+                    pr.objectVal.push_back({"seed", makeInt(static_cast<i64>(std::clamp(pp->seed, 0u, 99999u)))});
+                    pr.objectVal.push_back({"growth", makeDbl(std::clamp(pp->growth, 0.0, 100.0))});
+                    pr.objectVal.push_back({"day of year", makeInt(static_cast<i64>(std::clamp<i64>(std::llround(pp->dayOfYear), 1ll, 365ll)))});
+                    pr.objectVal.push_back({"twig thickness", makeDbl(std::clamp(pp->twigThickness, 0.0, 100.0))});
+                    pr.objectVal.push_back({"leaf density", makeDbl(std::clamp(pp->density, 0.0, 100.0))});
+                    pr.objectVal.push_back({"leaf slenderness", makeDbl(std::clamp(pp->leafSlenderness, 0.0, 100.0))});
                     lib.objectVal.push_back({"params", std::move(pr)});
+                    lib.objectVal.push_back({"slots", buildLibrarySlotsVal(pp->librarySlots)});
                     objParams.objectVal.push_back({"library", std::move(lib)});
                     exportedAuthoringSpline = true; // Rebuild procedural plant on open
                 }
@@ -3038,28 +3234,7 @@ bool exportSceneToHash(const SceneStore& scene,
                         pr.objectVal.push_back({"color preset", makeStr(sap->preset)});
                     }
                     lib.objectVal.push_back({"params", std::move(pr)});
-                    // Emit library.slots matching index.html validateStockCar/stockMaterialSlots!
-                    FrameValue slotsArr{}; slotsArr.kind = FrameValue::Kind::Array;
-                    if (hasMesh && !meshes[mIdx].materialPalette.empty()) {
-                        for (size_t si = 0; si < meshes[mIdx].materialPalette.size(); ++si) {
-                            const u32 mid = meshes[mIdx].materialPalette[si];
-                            if (mid >= sceneMats.size()) continue;
-                            FrameValue sl{}; sl.kind = FrameValue::Kind::Object;
-                            const Guid128 sUid{oid.hi ^ (0x534C4F5455494400ull + si), oid.lo ^ sceneMats[mid].uid.lo};
-                            sl.objectVal.push_back({"uid", makeStr(sUid.toHex())});
-                            sl.objectVal.push_back({"materialUID", makeStr(sceneMats[mid].uid.toHex())});
-                            sl.objectVal.push_back({"index", makeDbl(static_cast<f64>(si))});
-                            slotsArr.arrayVal.push_back(std::move(sl));
-                        }
-                    } else if (entityMatGuid[i].isValid()) {
-                        FrameValue sl{}; sl.kind = FrameValue::Kind::Object;
-                        const Guid128 sUid{oid.hi ^ 0x534C4F5455494400ull, oid.lo ^ entityMatGuid[i].lo};
-                        sl.objectVal.push_back({"uid", makeStr(sUid.toHex())});
-                        sl.objectVal.push_back({"materialUID", makeStr(entityMatGuid[i].toHex())});
-                        sl.objectVal.push_back({"index", makeDbl(0.0)});
-                        slotsArr.arrayVal.push_back(std::move(sl));
-                    }
-                    lib.objectVal.push_back({"slots", std::move(slotsArr)});
+                    lib.objectVal.push_back({"slots", buildLibrarySlotsVal(sap->librarySlots)});
                     objParams.objectVal.push_back({"library", std::move(lib)});
                 }
             }
@@ -3325,15 +3500,31 @@ bool exportSceneToHash(const SceneStore& scene,
                 objParams.objectVal.push_back({"authorData", exportAuthorDataEnvelope(*env)});
             }
             // Emit canonical web per-object parameters.animation (`[[path, framePackTrack], ...]`) for PSR & property tracks
+            // Preserves full Bezier tangents (tin/hin/tout/hout), per-axis modes (soft/hard/step) and auto flags!
             {
+                auto interpToWebStr = [](InterpMode m) -> const char* {
+                    if (m == InterpMode::Linear) return "hard";
+                    if (m == InterpMode::Step)   return "step";
+                    return "soft";
+                };
+                auto findKeyExact = [](const AnimationTrack* t, f64 f) -> const Keyframe* {
+                    if (!t) return nullptr;
+                    for (const auto& k : t->keys) {
+                        if (std::abs(k.frame - f) < 1e-6) return &k;
+                    }
+                    return nullptr;
+                };
+
                 FrameValue animArr{}; animArr.kind = FrameValue::Kind::Array;
                 auto emitVec3Anim = [&](const char* pathName, AnimChannelKind c0, AnimChannelKind c1, AnimChannelKind c2, f64 valScale) {
-                    const AnimationTrack* t0 = scene.animation().findTrack(oid, c0);
-                    const AnimationTrack* t1 = scene.animation().findTrack(oid, c1);
-                    const AnimationTrack* t2 = scene.animation().findTrack(oid, c2);
-                    if ((!t0 || t0->keys.empty()) && (!t1 || t1->keys.empty()) && (!t2 || t2->keys.empty())) return;
+                    const AnimationTrack* ts[3] = {
+                        scene.animation().findTrack(oid, c0),
+                        scene.animation().findTrack(oid, c1),
+                        scene.animation().findTrack(oid, c2)
+                    };
+                    if ((!ts[0] || ts[0]->keys.empty()) && (!ts[1] || ts[1]->keys.empty()) && (!ts[2] || ts[2]->keys.empty())) return;
                     std::vector<f64> fs;
-                    for (const AnimationTrack* t : {t0, t1, t2}) {
+                    for (const AnimationTrack* t : ts) {
                         if (!t) continue;
                         for (const auto& k : t->keys) fs.push_back(k.frame);
                     }
@@ -3341,17 +3532,70 @@ bool exportSceneToHash(const SceneStore& scene,
                     fs.erase(std::unique(fs.begin(), fs.end(), [](f64 a, f64 b) { return std::abs(a - b) < 1e-6; }), fs.end());
                     FrameValue trObj{}; trObj.kind = FrameValue::Kind::Object;
                     trObj.objectVal.push_back({"kind", makeStr("number")});
-                    trObj.objectVal.push_back({"dimensions", makeDbl(3.0)});
+                    trObj.objectVal.push_back({"dimensions", makeInt(3)});
+                    {
+                        FrameValue baseA{}; baseA.kind = FrameValue::Kind::Array;
+                        for (int a = 0; a < 3; ++a) {
+                            baseA.arrayVal.push_back(makeDbl((ts[a] ? ts[a]->evaluate(fs.front()) : 0.0) * valScale));
+                        }
+                        trObj.objectVal.push_back({"base", std::move(baseA)});
+                    }
                     FrameValue keysA{}; keysA.kind = FrameValue::Kind::Array;
-                    for (f64 f : fs) {
+                    for (size_t fi = 0; fi < fs.size(); ++fi) {
+                        const f64 f = fs[fi];
+                        const Keyframe* ks[3] = {findKeyExact(ts[0], f), findKeyExact(ts[1], f), findKeyExact(ts[2], f)};
                         FrameValue kPair{}; kPair.kind = FrameValue::Kind::Array;
                         kPair.arrayVal.push_back(makeDbl(f));
                         FrameValue kObj{}; kObj.kind = FrameValue::Kind::Object;
                         FrameValue vArr{}; vArr.kind = FrameValue::Kind::Array;
-                        vArr.arrayVal.push_back(makeDbl((t0 ? t0->evaluate(f) : 0.0) * valScale));
-                        vArr.arrayVal.push_back(makeDbl((t1 ? t1->evaluate(f) : 0.0) * valScale));
-                        vArr.arrayVal.push_back(makeDbl((t2 ? t2->evaluate(f) : 0.0) * valScale));
+                        FrameValue axArr{}; axArr.kind = FrameValue::Kind::Array;
+                        FrameValue mdArr{}; mdArr.kind = FrameValue::Kind::Array;
+                        FrameValue auArr{}; auArr.kind = FrameValue::Kind::Array;
+                        bool emitIn = false, emitOut = false;
+                        InterpMode primaryMode = InterpMode::CubicBezier;
+                        bool primarySet = false;
+                        for (int a = 0; a < 3; ++a) {
+                            vArr.arrayVal.push_back(makeDbl((ks[a] ? ks[a]->value : (ts[a] ? ts[a]->evaluate(f) : 0.0)) * valScale));
+                            axArr.arrayVal.push_back(makeInt(a));
+                            const InterpMode m = ks[a] ? ks[a]->interp : InterpMode::CubicBezier;
+                            if (!primarySet && ks[a]) { primaryMode = m; primarySet = true; }
+                            mdArr.arrayVal.push_back(makeStr(interpToWebStr(m)));
+                            const bool isAuto = ks[a] ? ks[a]->autoTangent : true;
+                            auArr.arrayVal.push_back(makeBool(isAuto));
+                            if (ks[a] && (ks[a]->hasInTangent || (!ks[a]->autoTangent && fi > 0))) emitIn = true;
+                            if (ks[a] && (ks[a]->hasOutTangent || (!ks[a]->autoTangent && fi + 1u < fs.size()))) emitOut = true;
+                        }
                         kObj.objectVal.push_back({"v", std::move(vArr)});
+                        kObj.objectVal.push_back({"axes", std::move(axArr)});
+                        kObj.objectVal.push_back({"modes", std::move(mdArr)});
+                        kObj.objectVal.push_back({"interp", makeStr(interpToWebStr(primaryMode))});
+                        kObj.objectVal.push_back({"auto", std::move(auArr)});
+                        if (emitIn) {
+                            FrameValue tinA{}; tinA.kind = FrameValue::Kind::Array;
+                            FrameValue hinA{}; hinA.kind = FrameValue::Kind::Array;
+                            const f64 defSpan = (fi > 0) ? ((f - fs[fi - 1u]) / 3.0) : 0.0;
+                            for (int a = 0; a < 3; ++a) {
+                                const f64 tin = ks[a] ? std::max(0.0, -ks[a]->inTangent.x) : defSpan;
+                                const f64 hin = ks[a] ? (ks[a]->inTangent.y * valScale) : 0.0;
+                                tinA.arrayVal.push_back(makeDbl(tin));
+                                hinA.arrayVal.push_back(makeDbl(hin));
+                            }
+                            kObj.objectVal.push_back({"tin", std::move(tinA)});
+                            kObj.objectVal.push_back({"hin", std::move(hinA)});
+                        }
+                        if (emitOut) {
+                            FrameValue toutA{}; toutA.kind = FrameValue::Kind::Array;
+                            FrameValue houtA{}; houtA.kind = FrameValue::Kind::Array;
+                            const f64 defSpan = (fi + 1u < fs.size()) ? ((fs[fi + 1u] - f) / 3.0) : 0.0;
+                            for (int a = 0; a < 3; ++a) {
+                                const f64 tout = ks[a] ? std::max(0.0, ks[a]->outTangent.x) : defSpan;
+                                const f64 hout = ks[a] ? (ks[a]->outTangent.y * valScale) : 0.0;
+                                toutA.arrayVal.push_back(makeDbl(tout));
+                                houtA.arrayVal.push_back(makeDbl(hout));
+                            }
+                            kObj.objectVal.push_back({"tout", std::move(toutA)});
+                            kObj.objectVal.push_back({"hout", std::move(houtA)});
+                        }
                         kPair.arrayVal.push_back(std::move(kObj));
                         keysA.arrayVal.push_back(std::move(kPair));
                     }
@@ -3364,8 +3608,40 @@ bool exportSceneToHash(const SceneStore& scene,
                 emitVec3Anim("position", AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ, sceneToMmScale);
                 emitVec3Anim("rotation", AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0);
                 emitVec3Anim("scale",    AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0);
+                for (const auto& tr : scene.animation().tracks()) {
+                    if (tr.targetGuid != oid || tr.channel != AnimChannelKind::CustomProperty || tr.propertyPath.empty() || tr.keys.empty()) continue;
+                    FrameValue trObj{}; trObj.kind = FrameValue::Kind::Object;
+                    trObj.objectVal.push_back({"kind", makeStr("number")});
+                    trObj.objectVal.push_back({"dimensions", makeInt(1)});
+                    trObj.objectVal.push_back({"base", makeDbl(tr.keys.front().value)});
+                    FrameValue keysA{}; keysA.kind = FrameValue::Kind::Array;
+                    for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
+                        const auto& kf = tr.keys[ki];
+                        FrameValue kPair{}; kPair.kind = FrameValue::Kind::Array;
+                        kPair.arrayVal.push_back(makeDbl(kf.frame));
+                        FrameValue kObj{}; kObj.kind = FrameValue::Kind::Object;
+                        kObj.objectVal.push_back({"v", makeDbl(kf.value)});
+                        kObj.objectVal.push_back({"interp", makeStr(interpToWebStr(kf.interp))});
+                        kObj.objectVal.push_back({"auto", makeBool(kf.autoTangent)});
+                        if (kf.hasInTangent || (!kf.autoTangent && ki > 0)) {
+                            kObj.objectVal.push_back({"tin", makeDbl(std::max(0.0, -kf.inTangent.x))});
+                            kObj.objectVal.push_back({"hin", makeDbl(kf.inTangent.y)});
+                        }
+                        if (kf.hasOutTangent || (!kf.autoTangent && ki + 1u < tr.keys.size())) {
+                            kObj.objectVal.push_back({"tout", makeDbl(std::max(0.0, kf.outTangent.x))});
+                            kObj.objectVal.push_back({"hout", makeDbl(kf.outTangent.y)});
+                        }
+                        kPair.arrayVal.push_back(std::move(kObj));
+                        keysA.arrayVal.push_back(std::move(kPair));
+                    }
+                    trObj.objectVal.push_back({"keys", std::move(keysA)});
+                    FrameValue row{}; row.kind = FrameValue::Kind::Array;
+                    row.arrayVal.push_back(makeStr(tr.propertyPath));
+                    row.arrayVal.push_back(std::move(trObj));
+                    animArr.arrayVal.push_back(std::move(row));
+                }
                 if (!animArr.arrayVal.empty()) {
-                    objParams.objectVal.push_back({"version", makeDbl(1.0)});
+                    objParams.objectVal.push_back({"version", makeInt(1)});
                     objParams.objectVal.push_back({"animation", std::move(animArr)});
                     if (objParams.findKey("tags") == nullptr) {
                         FrameValue emptyT{}; emptyT.kind = FrameValue::Kind::Array;

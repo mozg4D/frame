@@ -61,12 +61,14 @@ enum class InterpMode : u8 {
 };
 
 struct Keyframe {
-    f64        frame       = 0.0;
-    f64        value       = 0.0;
-    InterpMode interp      = InterpMode::CubicBezier;
-    Vec2d      inTangent{-5.0, 0.0};  // Relative (dt, dv) in frame/value space
-    Vec2d      outTangent{+5.0, 0.0}; // Relative (dt, dv) in frame/value space
-    bool       autoTangent = true;
+    f64        frame        = 0.0;
+    f64        value        = 0.0;
+    InterpMode interp       = InterpMode::CubicBezier;
+    Vec2d      inTangent{-5.0, 0.0};  // Relative (dt <= 0, dv) in frame/value space
+    Vec2d      outTangent{+5.0, 0.0}; // Relative (dt >= 0, dv) in frame/value space
+    bool       autoTangent  = true;
+    bool       hasInTangent = false;  // Explicit tin/hin authored on this key
+    bool       hasOutTangent = false; // Explicit tout/hout authored on this key
 };
 
 struct AnimationTrack {

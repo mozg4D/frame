@@ -25,8 +25,17 @@ public:
     void clear() { cache_.clear(); }
     void setRootScenePath(std::filesystem::path p) { rootScenePath_ = std::move(p); }
 
+    struct SyncedPartInfo {
+        Guid128     guid{};
+        std::string name;
+        std::string file;
+        std::string version;
+        u64         revision = 1u;
+    };
+
     // Resolves any uncached or modified External File Instances in `scene`.
-    // If `forceReload` is true, reloads all external files even if timestamp is unchanged.
+    // If `forceReload` is true, reloads all external files even if content signature is unchanged,
+    // while `outChangedParts` reports ONLY files whose content actually changed (or were newly loaded).
     // Returns true if at least one mesh was created or updated (filling `outChangedMeshes`).
     bool syncExternalInstances(SceneStore& scene,
                                std::vector<CanonicalMesh>& meshes,
@@ -34,7 +43,8 @@ public:
                                const std::filesystem::path& sceneBaseDir,
                                bool forceReload,
                                std::vector<u32>& outChangedMeshes,
-                               std::string* outStatus = nullptr);
+                               std::string* outStatus = nullptr,
+                               std::vector<SyncedPartInfo>* outChangedParts = nullptr);
 
     // Recursively localizes an external FileInstance into real editable child entities,
     // materials, textures and parameters under a Group in ONE Undo transaction (BUG-C003).
@@ -68,6 +78,8 @@ private:
         std::filesystem::path           resolvedPath;
         std::filesystem::file_time_type lastWriteTime{};
         bool                            hasWriteTime = false;
+        std::string                     contentSignature;
+        u64                             revision     = 0u;
         u32                             meshIndex    = kInvalidU32;
         BoundingSphere4f                localSphere{};
     };
