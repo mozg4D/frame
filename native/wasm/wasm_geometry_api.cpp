@@ -1,0 +1,512 @@
+#include "frame_wasm_abi.hpp"
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/cad_generators.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "geometry/frame_parametric.hpp"
+#include "geometry/mesh_boolean.hpp"
+#include "geometry/mesh_unite.hpp"
+#include "geometry/procedural_plants.hpp"
+#include "geometry/retopology.hpp"
+#include "geometry/rmf_ribbon_plan.hpp"
+#include "geometry/spline_patch.hpp"
+#include "geometry/uv_tools.hpp"
+
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
+#else
+#define FRAME_WASM_EXPORT extern "C"
+#endif
+
+static_assert(sizeof(frame::Vec2f) == 8, "Vec2f must be tightly packed 2xf32");
+static_assert(sizeof(frame::Vec3f) == 12, "Vec3f must be tightly packed 3xf32");
+static_assert(sizeof(frame::Vec4f) == 16, "Vec4f must be tightly packed 4xf32");
+
+namespace frame::wasm_abi {
+
+namespace {
+
+std::string gLastError;
+uint32_t gNextHandle = 1u;
+
+struct MeshSlot {
+    CanonicalMesh  mesh;
+    WasmMeshHeader header{};
+};
+
+struct RmfPlanSlot {
+    RmfRibbonPlan     plan;
+    WasmRmfPlanHeader header{};
+};
+
+std::unordered_map<uint32_t, std::unique_ptr<MeshSlot>>    gMeshes;
+std::unordered_map<uint32_t, std::vector<uint8_t>>         gBytes;
+std::unordered_map<uint32_t, std::unique_ptr<RmfPlanSlot>> gRmfPlans;
+
+inline uint32_t ptrToU32(const void* p) {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+inline Mat4d readMat4d(const double* m16) {
+    if (!m16) return Mat4d::identity();
+    Mat4d mat{};
+    std::memcpy(mat.m, m16, sizeof(double) * 16);
+    return mat;
+}
+
+bool buildInputMesh(const float* pos, uint32_t nv,
+                    const uint32_t* idx, uint32_t ni,
+                    float creaseAngleDeg,
+                    CanonicalMesh& out) {
+    if (!pos || !idx || nv == 0 || ni < 3 || (ni % 3u) != 0u) {
+        setLastError("Invalid input mesh buffers");
+        return false;
+    }
+    out = CanonicalMesh{};
+    out.creaseAngleDeg = creaseAngleDeg > 0.0f ? creaseAngleDeg : 44.0f;
+    out.positions.resize(nv);
+    std::memcpy(out.positions.data(), pos, sizeof(Vec3f) * nv);
+    out.indices.resize(ni);
+    std::memcpy(out.indices.data(), idx, sizeof(u32) * ni);
+    out.recomputeBounds();
+    return true;
+}
+
+void fillMeshHeader(MeshSlot& slot) {
+    CanonicalMesh& m = slot.mesh;
+    if (m.normals.size() != m.positions.size()) {
+        m.computeCreaseNormals();
+    }
+    m.recomputeBounds();
+    WasmMeshHeader& h = slot.header;
+    h = WasmMeshHeader{};
+    h.vertexCount = static_cast<uint32_t>(m.positions.size());
+    h.triCount    = static_cast<uint32_t>(m.indices.size() / 3u);
+    h.posPtr      = m.positions.empty() ? 0u : ptrToU32(m.positions.data());
+    h.normPtr     = m.normals.empty() ? 0u : ptrToU32(m.normals.data());
+    h.uvPtr       = (m.uvs.size() == m.positions.size() && !m.uvs.empty()) ? ptrToU32(m.uvs.data()) : 0u;
+    h.idxPtr      = m.indices.empty() ? 0u : ptrToU32(m.indices.data());
+    h.triEdgeFlagsPtr = (m.triEdgeFlags.size() == h.triCount && !m.triEdgeFlags.empty()) ? ptrToU32(m.triEdgeFlags.data()) : 0u;
+    h.triCellIdsPtr   = (m.triCellIds.size() == h.triCount && !m.triCellIds.empty()) ? ptrToU32(m.triCellIds.data()) : 0u;
+    h.triMatIdsPtr    = (m.triMaterialIds.size() == h.triCount && !m.triMaterialIds.empty()) ? ptrToU32(m.triMaterialIds.data()) : 0u;
+    h.flags = (m.hasAuthoredUv ? 1u : 0u)
+            | (h.triEdgeFlagsPtr ? 2u : 0u)
+            | (h.triCellIdsPtr ? 4u : 0u)
+            | (h.triMatIdsPtr ? 8u : 0u);
+    h.boundsMin[0] = m.bounds.min.x; h.boundsMin[1] = m.bounds.min.y; h.boundsMin[2] = m.bounds.min.z;
+    h.boundsMax[0] = m.bounds.max.x; h.boundsMax[1] = m.bounds.max.y; h.boundsMax[2] = m.bounds.max.z;
+    h.signedVolume = cad::computeSignedMeshVolume(m);
+}
+
+uint32_t storeMeshResult(CanonicalMesh&& mesh) {
+    auto slot = std::make_unique<MeshSlot>();
+    slot->mesh = std::move(mesh);
+    fillMeshHeader(*slot);
+    const uint32_t h = gNextHandle++;
+    gMeshes.emplace(h, std::move(slot));
+    return h;
+}
+
+uint32_t storeRmfPlanResult(RmfRibbonPlan&& plan) {
+    auto slot = std::make_unique<RmfPlanSlot>();
+    slot->plan = std::move(plan);
+    const RmfRibbonPlan& p = slot->plan;
+    WasmRmfPlanHeader& h = slot->header;
+    h = WasmRmfPlanHeader{};
+    h.mode              = static_cast<uint32_t>(p.mode);
+    h.effectiveSubdiv   = p.effectiveSubdiv;
+    h.lodScale          = p.lodScale;
+    h.edgeCount         = p.edgeCount;
+    h.cellCount         = p.cellCount;
+    h.aliasCount        = p.aliasCount;
+    h.triCount          = p.triCount;
+    h.cageVertsCount    = static_cast<uint32_t>(p.cageVerts.size());
+    h.cageVertsPtr      = p.cageVerts.empty() ? 0u : ptrToU32(p.cageVerts.data());
+    h.cageEdgesPtr      = p.cageEdges.empty() ? 0u : ptrToU32(p.cageEdges.data());
+    h.cellDefsPtr       = p.cellDefs.empty() ? 0u : ptrToU32(p.cellDefs.data());
+    h.aliasTasksPtr     = p.aliasTasks.empty() ? 0u : ptrToU32(p.aliasTasks.data());
+    h.aliasUvsPtr       = p.aliasUvs.empty() ? 0u : ptrToU32(p.aliasUvs.data());
+    h.aliasEdgeFlagsPtr = p.aliasEdgeFlags.empty() ? 0u : ptrToU32(p.aliasEdgeFlags.data());
+    h.indicesPtr        = p.indices.empty() ? 0u : ptrToU32(p.indices.data());
+    h.triCellIdsPtr     = p.triCellIds.empty() ? 0u : ptrToU32(p.triCellIds.data());
+    h.triEdgeFlagsPtr   = p.triEdgeFlags.empty() ? 0u : ptrToU32(p.triEdgeFlags.data());
+    const uint32_t id = gNextHandle++;
+    gRmfPlans.emplace(id, std::move(slot));
+    return id;
+}
+
+} // namespace
+
+void setLastError(std::string msg) {
+    gLastError = std::move(msg);
+}
+
+uint32_t storeBytesResult(std::vector<uint8_t>&& bytes) {
+    const uint32_t h = gNextHandle++;
+    gBytes.emplace(h, std::move(bytes));
+    return h;
+}
+
+} // namespace frame::wasm_abi
+
+using namespace frame;
+using namespace frame::wasm_abi;
+
+// =============================================================================
+// Core Memory & Diagnostics
+// =============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_abi_version() {
+    return kAbiVersion;
+}
+
+FRAME_WASM_EXPORT void* frame_wasm_alloc(uint32_t bytes) {
+    return std::malloc(bytes > 0 ? bytes : 1u);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_free(void* ptr) {
+    std::free(ptr);
+}
+
+FRAME_WASM_EXPORT const char* frame_wasm_last_error_ptr() {
+    return gLastError.c_str();
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_last_error_len() {
+    return static_cast<uint32_t>(gLastError.size());
+}
+
+FRAME_WASM_EXPORT const WasmMeshHeader* frame_wasm_mesh_header(uint32_t handle) {
+    auto it = gMeshes.find(handle);
+    return it != gMeshes.end() ? &it->second->header : nullptr;
+}
+
+FRAME_WASM_EXPORT void frame_wasm_mesh_free(uint32_t handle) {
+    gMeshes.erase(handle);
+}
+
+FRAME_WASM_EXPORT const uint8_t* frame_wasm_bytes_ptr(uint32_t handle) {
+    auto it = gBytes.find(handle);
+    return (it != gBytes.end() && !it->second.empty()) ? it->second.data() : nullptr;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_bytes_len(uint32_t handle) {
+    auto it = gBytes.find(handle);
+    return it != gBytes.end() ? static_cast<uint32_t>(it->second.size()) : 0u;
+}
+
+FRAME_WASM_EXPORT void frame_wasm_bytes_free(uint32_t handle) {
+    gBytes.erase(handle);
+}
+
+FRAME_WASM_EXPORT const WasmRmfPlanHeader* frame_wasm_rmf_plan_header(uint32_t handle) {
+    auto it = gRmfPlans.find(handle);
+    return it != gRmfPlans.end() ? &it->second->header : nullptr;
+}
+
+FRAME_WASM_EXPORT void frame_wasm_rmf_plan_free(uint32_t handle) {
+    gRmfPlans.erase(handle);
+}
+
+// =============================================================================
+// Geometry Kernels
+// =============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_boolean(
+    const float* posA, uint32_t nvA, const uint32_t* idxA, uint32_t niA, const double* xformA16,
+    const float* posB, uint32_t nvB, const uint32_t* idxB, uint32_t niB, const double* xformB16,
+    uint32_t opCode, float creaseAngleDeg) {
+    gLastError.clear();
+    CanonicalMesh meshA{}, meshB{};
+    if (!buildInputMesh(posA, nvA, idxA, niA, creaseAngleDeg, meshA)) return 0u;
+    if (!buildInputMesh(posB, nvB, idxB, niB, creaseAngleDeg, meshB)) return 0u;
+
+    cad::BooleanInput input{};
+    input.meshA  = &meshA;
+    input.xformA = readMat4d(xformA16);
+    input.meshB  = &meshB;
+    input.xformB = readMat4d(xformB16);
+    input.op     = (opCode <= 2u) ? static_cast<cad::BooleanOp>(opCode) : cad::BooleanOp::Subtract;
+
+    CanonicalMesh out{};
+    out.creaseAngleDeg = meshA.creaseAngleDeg;
+    if (!cad::computeMeshBoolean(input, out)) {
+        setLastError("Boolean evaluation failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite(
+    const WasmUniteOperandDesc* descs, uint32_t operandCount,
+    uint32_t resolution, double smoothing, uint32_t optimize, uint32_t fast) {
+    gLastError.clear();
+    if (!descs || operandCount == 0u) {
+        setLastError("Unite requires at least one operand");
+        return 0u;
+    }
+    std::vector<CanonicalMesh> owned(operandCount);
+    std::vector<cad::UniteOperand> ops(operandCount);
+    for (uint32_t i = 0; i < operandCount; ++i) {
+        const auto& d = descs[i];
+        const float* pos = reinterpret_cast<const float*>(static_cast<uintptr_t>(d.posPtr));
+        const uint32_t* idx = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d.idxPtr));
+        if (!buildInputMesh(pos, d.vertexCount, idx, d.triCount * 3u, 44.0f, owned[i])) return 0u;
+        ops[i].mesh = &owned[i];
+        const double* xf = d.xformPtr ? reinterpret_cast<const double*>(static_cast<uintptr_t>(d.xformPtr)) : nullptr;
+        ops[i].relativeTransform = readMat4d(xf);
+        ops[i].baseMaterialId    = d.baseMatId;
+    }
+
+    cad::UniteParams params{};
+    params.resolution = resolution > 0u ? resolution : 64u;
+    params.smoothing  = smoothing;
+    params.optimize   = optimize;
+    params.fast       = (fast != 0u);
+
+    CanonicalMesh out{};
+    if (!cad::computeMeshUnite(ops, params, out)) {
+        setLastError("Unite evaluation failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_retopo_qem(
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni,
+    const uint32_t* selFaces, uint32_t selFaceCount,
+    uint32_t targetTris, float targetRatio, float curvatureWeight,
+    double maxDeviation, double smoothRadius, float creaseAngleDeg,
+    uint32_t flags, uint32_t smoothIterations) {
+    gLastError.clear();
+    CanonicalMesh in{};
+    if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, in)) return 0u;
+
+    cad::RetopoParams p{};
+    p.targetTriangles   = targetTris;
+    p.targetRatio       = targetRatio;
+    p.curvatureWeight   = curvatureWeight;
+    p.maxDeviation      = maxDeviation;
+    p.smoothRadius      = smoothRadius;
+    p.preserveHardEdges = (flags & 1u) != 0u;
+    p.preserveBoundary  = (flags & 2u) != 0u;
+    p.smoothIterations  = smoothIterations;
+
+    CanonicalMesh out{};
+    bool ok = false;
+    if (selFaces && selFaceCount > 0u) {
+        ok = cad::retopologizeSelectedFaces(in, std::span<const u32>(selFaces, selFaceCount), p, out);
+    } else {
+        ok = cad::retopologizeQem(in, p, out);
+    }
+    if (!ok) {
+        setLastError("Retopology QEM failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_isotropic_remesh(
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni,
+    float targetEdgeLength, uint32_t iterations, float creaseAngleDeg, uint32_t preserveHard) {
+    gLastError.clear();
+    CanonicalMesh in{};
+    if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, in)) return 0u;
+    CanonicalMesh out{};
+    if (!cad::isotropicRemesh(in, targetEdgeLength, iterations, preserveHard != 0u, out)) {
+        setLastError("Isotropic remesh failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_subdivide(
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni,
+    uint32_t levels, uint32_t smoothLoop, float creaseAngleDeg) {
+    gLastError.clear();
+    CanonicalMesh in{};
+    if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, in)) return 0u;
+    CanonicalMesh out{};
+    if (!cad::subdivideMesh(in, levels, smoothLoop != 0u, out)) {
+        setLastError("Subdivide failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_taubin_smooth(
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni,
+    uint32_t iterations, float lambda, float mu, uint32_t preserveBoundary, float creaseAngleDeg) {
+    gLastError.clear();
+    CanonicalMesh mesh{};
+    if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, mesh)) return 0u;
+    if (!cad::smoothMeshTaubin(mesh, iterations, lambda, mu, preserveBoundary != 0u)) {
+        setLastError("Taubin smooth failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(mesh));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plane_slice(
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni,
+    float px, float py, float pz, float nx, float ny, float nz,
+    uint32_t discardNeg, uint32_t capCut, float creaseAngleDeg) {
+    gLastError.clear();
+    CanonicalMesh in{};
+    if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, in)) return 0u;
+    CanonicalMesh out{};
+    if (!cad::sliceMeshWithPlane(in, {px, py, pz}, {nx, ny, nz}, discardNeg != 0u, capCut != 0u, out)) {
+        setLastError("Plane slice failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_patch_eval(
+    const uint8_t* spl1Ptr, uint32_t spl1Len,
+    uint32_t mode, uint32_t subdiv, float lodScale) {
+    gLastError.clear();
+    if (!spl1Ptr || spl1Len == 0u) {
+        setLastError("Empty SPL1 payload");
+        return 0u;
+    }
+    SplineAuthoringBlob blob{};
+    std::string err;
+    if (!decodeSplineBlob(std::span<const u8>(spl1Ptr, spl1Len), blob, &err)) {
+        setLastError(err.empty() ? "Invalid SPL1 blob" : err);
+        return 0u;
+    }
+    if (!blob.data.has_value()) {
+        setLastError("SPL1 blob has no cage data");
+        return 0u;
+    }
+    SplinePatchOptions opts{};
+    opts.mode     = (mode == 1u) ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+    opts.subdiv   = subdiv > 0u ? subdiv : 6u;
+    opts.lodScale = lodScale > 0.0f ? lodScale : 1.0f;
+    CanonicalMesh out{};
+    if (!evaluateSplinePatch(*blob.data, opts, out, &err)) {
+        setLastError(err.empty() ? "SplinePatch evaluate failed" : err);
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_patch_rmf_plan(
+    const uint8_t* spl1Ptr, uint32_t spl1Len,
+    uint32_t mode, uint32_t subdiv, float lodScale) {
+    gLastError.clear();
+    if (!spl1Ptr || spl1Len == 0u) {
+        setLastError("Empty SPL1 payload");
+        return 0u;
+    }
+    SplineAuthoringBlob blob{};
+    std::string err;
+    if (!decodeSplineBlob(std::span<const u8>(spl1Ptr, spl1Len), blob, &err)) {
+        setLastError(err.empty() ? "Invalid SPL1 blob" : err);
+        return 0u;
+    }
+    if (!blob.data.has_value()) {
+        setLastError("SPL1 blob has no cage data");
+        return 0u;
+    }
+    SplinePatchOptions opts{};
+    opts.mode     = (mode == 1u) ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+    opts.subdiv   = subdiv > 0u ? subdiv : 6u;
+    opts.lodScale = lodScale > 0.0f ? lodScale : 1.0f;
+    RmfRibbonPlan plan{};
+    if (!buildRmfRibbonPlan(*blob.data, opts, plan, &err)) {
+        setLastError(err.empty() ? "RMF Ribbon plan build failed" : err);
+        return 0u;
+    }
+    return storeRmfPlanResult(std::move(plan));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_from_spl1(
+    const uint8_t* spl1Ptr, uint32_t spl1Len, double mmToSceneScale) {
+    gLastError.clear();
+    if (!spl1Ptr || spl1Len == 0u) {
+        setLastError("Empty SPL1 payload");
+        return 0u;
+    }
+    SplineAuthoringBlob blob{};
+    std::string err;
+    if (!decodeSplineBlob(std::span<const u8>(spl1Ptr, spl1Len), blob, &err)) {
+        setLastError(err.empty() ? "Invalid SPL1 blob" : err);
+        return 0u;
+    }
+    if (!parametric::isParamSolidType(blob.type)) {
+        setLastError("SPL1 type is not a parametric solid");
+        return 0u;
+    }
+    const auto desc = parametric::paramSolidFromSplineBlob(blob, mmToSceneScale > 0.0 ? mmToSceneScale : 0.001);
+    CanonicalMesh out{};
+    if (!parametric::generateParamSolid(desc, out)) {
+        setLastError("Parametric solid generation failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_project(
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni,
+    uint32_t kind, float angleLimitDeg, float margin, float creaseAngleDeg) {
+    gLastError.clear();
+    CanonicalMesh mesh{};
+    if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, mesh)) return 0u;
+    uv_tools::UvUnwrapParams up{};
+    if (angleLimitDeg > 0.0f) up.angleLimitDeg = angleLimitDeg;
+    if (margin >= 0.0f) up.islandMargin = margin;
+    const auto k = (kind <= 7u) ? static_cast<uv_tools::UvProjectionKind>(kind) : uv_tools::UvProjectionKind::SmartUnwrap;
+    if (!uv_tools::applyUvProjection(mesh, k, up)) {
+        setLastError("UV projection failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(mesh));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_procedural_plant(
+    uint32_t preset, uint32_t seed, double dayOfYear,
+    double growth, double density, double heightMm, double unitScale) {
+    gLastError.clear();
+    const auto p = (preset < static_cast<uint32_t>(plants::PlantPreset::Count))
+                       ? static_cast<plants::PlantPreset>(preset)
+                       : plants::PlantPreset::Oak;
+    plants::PlantParams params = plants::defaultPlantParams(p, unitScale > 0.0 ? unitScale : 0.001);
+    params.seed = seed;
+    if (dayOfYear >= 1.0 && dayOfYear <= 365.0) params.dayOfYear = dayOfYear;
+    params.growth = growth;
+    params.density = density;
+    if (heightMm > 0.0) params.heightMm = heightMm;
+
+    CanonicalMesh out{};
+    if (!plants::generateProceduralPlant(params, out, 0u, 1u)) {
+        setLastError("Procedural plant generation failed");
+        return 0u;
+    }
+    return storeMeshResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plant_texture_png(
+    uint32_t preset, uint32_t isFoliage, double dayOfYear) {
+    gLastError.clear();
+    const auto p = (preset < static_cast<uint32_t>(plants::PlantPreset::Count))
+                       ? static_cast<plants::PlantPreset>(preset)
+                       : plants::PlantPreset::Oak;
+    std::vector<u8> png = (isFoliage != 0u)
+                              ? plants::generateProceduralFoliagePng(p, dayOfYear)
+                              : plants::generateProceduralBarkPng(p);
+    if (png.empty()) {
+        setLastError("Procedural plant PNG generation failed");
+        return 0u;
+    }
+    return storeBytesResult(std::move(png));
+}

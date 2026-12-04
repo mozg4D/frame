@@ -456,3 +456,7 @@ tests/hash-save-coalescer-cpu.mjs text eol=lf
 tests/hash-save-coalescer-native.mjs text eol=lf
 tests/hash-physical-record-count.mjs text eol=lf
 tests/hash-streaming-acceleration.mjs text eol=lf
+wasm/*.wasm -text -diff
+tests/wasm-core-phase1.mjs text eol=lf
+tests/wasm-pwa-browser.mjs text eol=lf
+native/wasm/frame_wasm_loader.mjs text eol=lf
