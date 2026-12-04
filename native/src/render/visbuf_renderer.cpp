@@ -92,6 +92,27 @@ struct MarqueePushConstants {
     u32 pad0;
 };
 
+struct WboitCompositePushConstants {
+    u32 accumSrv;
+    u32 revealSrv;
+    u32 colorUav;
+    u32 pad;
+};
+
+struct LineMeshPushConstants {
+    u32 drawMeshletsSrv;
+    u32 countersSrv;
+    u32 passIndex;
+    u32 flags;
+};
+
+struct WorldLinePushConstants {
+    u32 lineVertsSrv;
+    u32 vertexCount;
+    u32 pad0;
+    u32 pad1;
+};
+
 u32 prevPow2(u32 v) {
     if (v <= 1) return 1;
     u32 p = 1;
@@ -118,11 +139,65 @@ u32 calcMipCount(u32 w, u32 h) {
 void ViewportTargets::destroy(gpu::Dx12Context& ctx) {
     ctx.destroyTexture(visBuf);
     ctx.destroyTexture(depthBuf);
+    depthRoDsv = kInvalidU32;
     ctx.destroyTexture(hizTex);
     ctx.destroyTexture(colorTex);
     ctx.destroyTexture(motionTex);
+    ctx.destroyTexture(wboitAccum);
+    ctx.destroyTexture(wboitReveal);
+    ctx.destroyTexture(bgCacheColor);
+    ctx.destroyTexture(bgCacheDepth);
+    ctx.destroyTexture(bgCacheVis);
     width = height = hizW = hizH = hizMips = 0;
     hizValid = false;
+    bgCacheValid = false;
+}
+
+void ViewportTargets::ensureWboitTargets(gpu::Dx12Context& ctx) {
+    if (width == 0 || height == 0) return;
+    if (wboitAccum.valid() && wboitReveal.valid()) return;
+    auto* dev = ctx.device();
+
+    D3D12_CLEAR_VALUE accumClear{};
+    accumClear.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    wboitAccum = ctx.createTexture2D(
+        width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, &accumClear, L"WboitAccum");
+    wboitAccum.rtvIndex = ctx.rtvHeap().allocate();
+    dev->CreateRenderTargetView(wboitAccum.resource.Get(), nullptr, ctx.rtvHeap().cpu(wboitAccum.rtvIndex));
+    wboitAccum.srvIndex = ctx.bindlessHeap().allocate();
+    D3D12_SHADER_RESOURCE_VIEW_DESC aSrv{};
+    aSrv.Format                  = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    aSrv.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+    aSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    aSrv.Texture2D.MipLevels     = 1;
+    dev->CreateShaderResourceView(wboitAccum.resource.Get(), &aSrv, ctx.bindlessHeap().cpu(wboitAccum.srvIndex));
+
+    D3D12_CLEAR_VALUE revClear{};
+    revClear.Format   = DXGI_FORMAT_R16_FLOAT;
+    revClear.Color[0] = revClear.Color[1] = revClear.Color[2] = revClear.Color[3] = 1.0f;
+    wboitReveal = ctx.createTexture2D(
+        width, height, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, &revClear, L"WboitReveal");
+    wboitReveal.rtvIndex = ctx.rtvHeap().allocate();
+    dev->CreateRenderTargetView(wboitReveal.resource.Get(), nullptr, ctx.rtvHeap().cpu(wboitReveal.rtvIndex));
+    wboitReveal.srvIndex = ctx.bindlessHeap().allocate();
+    D3D12_SHADER_RESOURCE_VIEW_DESC rSrv{};
+    rSrv.Format                  = DXGI_FORMAT_R16_FLOAT;
+    rSrv.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+    rSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    rSrv.Texture2D.MipLevels     = 1;
+    dev->CreateShaderResourceView(wboitReveal.resource.Get(), &rSrv, ctx.bindlessHeap().cpu(wboitReveal.srvIndex));
+}
+
+void ViewportTargets::ensureBgCacheTargets(gpu::Dx12Context& ctx) {
+    if (width == 0 || height == 0) return;
+    if (bgCacheColor.valid() && bgCacheDepth.valid() && bgCacheVis.valid()) return;
+    bgCacheColor = ctx.createTexture2D(
+        width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"BgCacheColor");
+    bgCacheDepth = ctx.createTexture2D(
+        width, height, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"BgCacheDepth");
+    bgCacheVis = ctx.createTexture2D(
+        width, height, DXGI_FORMAT_R32G32_UINT, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"BgCacheVis");
+    bgCacheValid = false;
 }
 
 void ViewportTargets::resize(gpu::Dx12Context& ctx, u32 w, u32 h) {
@@ -168,6 +243,9 @@ void ViewportTargets::resize(gpu::Dx12Context& ctx, u32 w, u32 h) {
     dsv.Format        = DXGI_FORMAT_D32_FLOAT;
     dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
     dev->CreateDepthStencilView(depthBuf.resource.Get(), &dsv, ctx.dsvHeap().cpu(depthBuf.dsvIndex));
+    depthRoDsv = ctx.dsvHeap().allocate();
+    dsv.Flags  = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+    dev->CreateDepthStencilView(depthBuf.resource.Get(), &dsv, ctx.dsvHeap().cpu(depthRoDsv));
     depthBuf.srvIndex = ctx.bindlessHeap().allocate();
     D3D12_SHADER_RESOURCE_VIEW_DESC depthSrv{};
     depthSrv.Format                  = DXGI_FORMAT_R32_FLOAT;
@@ -265,6 +343,8 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(marqueeBitsBuf_);
     ctx_->destroyBuffer(marqueeOutBuf_);
     ctx_->destroyBuffer(marqueeReadbackBuf_);
+    ctx_->destroyBuffer(worldLinesBuf_);
+    worldLinesCap_ = 0;
     for (auto& rb : readbackBufs_) ctx_->destroyBuffer(rb);
 
     cmdSigDispatchMesh_.Reset();
@@ -273,7 +353,13 @@ void VisBufRenderer::shutdown() {
     psoCullLargeMeshlets_.Reset();
     psoFinalizeIndirect_.Reset();
     psoVisBufMesh_.Reset();
+    psoVisBufMeshFiltered_.Reset();
     psoVisBufMeshCutout_.Reset();
+    psoVisBufWboit_.Reset();
+    psoWboitComposite_.Reset();
+    psoLineMeshSeeThrough_.Reset();
+    psoLineMeshSolidIso_.Reset();
+    psoWorldLinesDepth_.Reset();
     psoHizMip0_.Reset();
     psoHizDownsample_.Reset();
     psoVisBufShade_.Reset();
@@ -303,12 +389,13 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
     psoFinalizeIndirect_  = makeComputePso("finalize_indirect.dxil",   L"PsoFinalizeIndirect");
     psoHizMip0_           = makeComputePso("hiz_mip0.dxil",            L"PsoHizMip0");
     psoHizDownsample_     = makeComputePso("hiz_downsample.dxil",      L"PsoHizDownsample");
-    psoVisBufShade_       = makeComputePso("visbuf_shade.dxil",        L"PsoVisBufShade");
-    psoPick_              = makeComputePso("pick.dxil",                L"PsoPick");
-    psoMarqueeClear_      = makeComputePso("marquee_clear.dxil",       L"PsoMarqueeClear");
-    psoMarqueeSelect_     = makeComputePso("marquee_select.dxil",      L"PsoMarqueeSelect");
+    psoVisBufShade_       = makeComputePso("visbuf_shade.dxil",           L"PsoVisBufShade");
+    psoWboitComposite_    = makeComputePso("visbuf_wboit_composite.dxil", L"PsoWboitComposite");
+    psoPick_              = makeComputePso("pick.dxil",                   L"PsoPick");
+    psoMarqueeClear_      = makeComputePso("marquee_clear.dxil",          L"PsoMarqueeClear");
+    psoMarqueeSelect_     = makeComputePso("marquee_select.dxil",         L"PsoMarqueeSelect");
 
-    // Direct Mesh Shader + Visibility Buffer Pixel Shader PSO (ZERO Amplification Shader overhead!)
+    // 1. Pure Fast-Path Direct Mesh Shader + Visibility Buffer PSO (ZERO material reads, 12B VisPrimOut!)
     auto msBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms.dxil");
     auto psBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps.dxil");
 
@@ -321,7 +408,7 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
     psoDesc.BlendState                        = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
     psoDesc.SampleMask                        = UINT_MAX;
     psoDesc.RasterizerState                   = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
-    psoDesc.RasterizerState.CullMode          = D3D12_CULL_MODE_NONE; // Closed solids backface-culled via SV_CullPrimitive (det-aware for Symmetry); open CAD sheets remain two-sided!
+    psoDesc.RasterizerState.CullMode          = D3D12_CULL_MODE_NONE;
     psoDesc.RasterizerState.FrontCounterClockwise = TRUE;
 
     psoDesc.DepthStencilState                 = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
@@ -340,13 +427,139 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
     DX_CHECK(dev->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&psoVisBufMesh_)));
     psoVisBufMesh_->SetName(L"PsoVisBufDirectMeshShader");
 
-    // Alpha-cutout variant (bound ONLY when scene contains alphaMode==2 Cutout materials, keeping 500k Early-Z 100% pure!)
+    // 2. Filtered Mesh Shader PSO (opaque/transparent split without cutout discard)
+    auto msFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms_filtered.dxil");
+    auto psFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps_filtered.dxil");
+    psoDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
+    psoDesc.PS = {psFiltBytes.data(), psFiltBytes.size()};
+    auto psoFiltStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
+    D3D12_PIPELINE_STATE_STREAM_DESC filtStreamDesc{sizeof(psoFiltStream), &psoFiltStream};
+    DX_CHECK(dev->CreatePipelineState(&filtStreamDesc, IID_PPV_ARGS(&psoVisBufMeshFiltered_)));
+    psoVisBufMeshFiltered_->SetName(L"PsoVisBufDirectMeshShaderFiltered");
+
+    // 3. Alpha-Cutout Mesh Shader PSO (bound ONLY when active scene has alphaMode==2 Cutout materials!)
     auto psCutoutBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps_cutout.dxil");
     psoDesc.PS = {psCutoutBytes.data(), psCutoutBytes.size()};
     auto psoCutoutStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
     D3D12_PIPELINE_STATE_STREAM_DESC cutoutStreamDesc{sizeof(psoCutoutStream), &psoCutoutStream};
     DX_CHECK(dev->CreatePipelineState(&cutoutStreamDesc, IID_PPV_ARGS(&psoVisBufMeshCutout_)));
     psoVisBufMeshCutout_->SetName(L"PsoVisBufDirectMeshShaderCutout");
+
+    // 4. Multi-Layer WBOIT Transparency Mesh Shader PSO (DepthWrite OFF, RT0=accum ADD, RT1=reveal MUL)
+    {
+        auto psWboitBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps_wboit.dxil");
+        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC wboitDesc = psoDesc;
+        wboitDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
+        wboitDesc.PS = {psWboitBytes.data(), psWboitBytes.size()};
+        wboitDesc.BlendState.IndependentBlendEnable = TRUE;
+        // RT0: Accum (ONE, ONE, ADD)
+        auto& rt0 = wboitDesc.BlendState.RenderTarget[0];
+        rt0.BlendEnable           = TRUE;
+        rt0.SrcBlend              = D3D12_BLEND_ONE;
+        rt0.DestBlend             = D3D12_BLEND_ONE;
+        rt0.BlendOp               = D3D12_BLEND_OP_ADD;
+        rt0.SrcBlendAlpha         = D3D12_BLEND_ONE;
+        rt0.DestBlendAlpha        = D3D12_BLEND_ONE;
+        rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        // RT1: Reveal (ZERO, INV_SRC_COLOR, ADD) -> dst = dst * (1 - src)
+        auto& rt1 = wboitDesc.BlendState.RenderTarget[1];
+        rt1.BlendEnable           = TRUE;
+        rt1.SrcBlend              = D3D12_BLEND_ZERO;
+        rt1.DestBlend             = D3D12_BLEND_INV_SRC_COLOR;
+        rt1.BlendOp               = D3D12_BLEND_OP_ADD;
+        rt1.SrcBlendAlpha         = D3D12_BLEND_ZERO;
+        rt1.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+        rt1.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+        rt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+        wboitDesc.DepthStencilState.DepthEnable    = TRUE;
+        wboitDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        wboitDesc.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        wboitDesc.NumRenderTargets = 2;
+        wboitDesc.RTVFormats[0]    = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        wboitDesc.RTVFormats[1]    = DXGI_FORMAT_R16_FLOAT;
+
+        auto wboitStream = CD3DX12_PIPELINE_STATE_STREAM2(wboitDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC wboitStreamDesc{sizeof(wboitStream), &wboitStream};
+        DX_CHECK(dev->CreatePipelineState(&wboitStreamDesc, IID_PPV_ARGS(&psoVisBufWboit_)));
+        psoVisBufWboit_->SetName(L"PsoVisBufWboit");
+    }
+
+    // 5. Native 1px Hardware Line-List Mesh Shader PSOs (Pure See-Through Wire/Isoparms + Solid Classified Cage Isoparms)
+    {
+        auto lineMsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ms.dxil");
+        auto linePsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ps.dxil");
+        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC lineDesc{};
+        lineDesc.pRootSignature = rootSig;
+        lineDesc.AS             = {nullptr, 0};
+        lineDesc.MS             = {lineMsBytes.data(), lineMsBytes.size()};
+        lineDesc.PS             = {linePsBytes.data(), linePsBytes.size()};
+        lineDesc.BlendState     = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        auto& rt0 = lineDesc.BlendState.RenderTarget[0];
+        rt0.BlendEnable           = TRUE;
+        rt0.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+        rt0.DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+        rt0.BlendOp               = D3D12_BLEND_OP_ADD;
+        rt0.SrcBlendAlpha         = D3D12_BLEND_ONE;
+        rt0.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+        rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        lineDesc.SampleMask              = UINT_MAX;
+        lineDesc.RasterizerState         = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        lineDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        lineDesc.DepthStencilState       = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        lineDesc.DepthStencilState.DepthEnable    = FALSE;
+        lineDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        lineDesc.PrimitiveTopologyType   = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        lineDesc.NumRenderTargets        = 1;
+        lineDesc.RTVFormats[0]           = DXGI_FORMAT_R8G8B8A8_UNORM;
+        lineDesc.DSVFormat               = DXGI_FORMAT_UNKNOWN;
+        lineDesc.SampleDesc              = {1, 0};
+
+        auto lineStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC lineStreamDesc{sizeof(lineStream), &lineStream};
+        DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoLineMeshSeeThrough_)));
+        psoLineMeshSeeThrough_->SetName(L"PsoLineMeshSeeThrough");
+
+        // Solid+Isoparms classified cage overlay (uses SRV VisBuf+Depth certification inside PS -> zero Z-bias!)
+        DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoLineMeshSolidIso_)));
+        psoLineMeshSolidIso_->SetName(L"PsoLineMeshSolidIso");
+    }
+
+    // 6. 3D Depth-Tested World Line-List PSO (for dangling SplinePatch spans & 3D editable cages)
+    {
+        auto wlVsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_world_vs.dxil");
+        auto wlPsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_world_ps.dxil");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC wlDesc{};
+        wlDesc.pRootSignature = rootSig;
+        wlDesc.VS             = {wlVsBytes.data(), wlVsBytes.size()};
+        wlDesc.PS             = {wlPsBytes.data(), wlPsBytes.size()};
+        wlDesc.BlendState     = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        auto& rt0 = wlDesc.BlendState.RenderTarget[0];
+        rt0.BlendEnable           = TRUE;
+        rt0.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+        rt0.DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+        rt0.BlendOp               = D3D12_BLEND_OP_ADD;
+        rt0.SrcBlendAlpha         = D3D12_BLEND_ONE;
+        rt0.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+        rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        wlDesc.SampleMask         = UINT_MAX;
+        wlDesc.RasterizerState    = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        wlDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        wlDesc.DepthStencilState  = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        wlDesc.DepthStencilState.DepthEnable    = TRUE;
+        wlDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        wlDesc.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        wlDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        wlDesc.NumRenderTargets      = 1;
+        wlDesc.RTVFormats[0]         = DXGI_FORMAT_R8G8B8A8_UNORM;
+        wlDesc.DSVFormat             = DXGI_FORMAT_D32_FLOAT;
+        wlDesc.SampleDesc            = {1, 0};
+        DX_CHECK(dev->CreateGraphicsPipelineState(&wlDesc, IID_PPV_ARGS(&psoWorldLinesDepth_)));
+        psoWorldLinesDepth_->SetName(L"PsoWorldLinesDepth");
+    }
 
     // Command signatures for ExecuteIndirect(DispatchMesh) and ExecuteIndirect(Dispatch)
     {
@@ -457,6 +670,10 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     allDescs.reserve(meshes.size());
     meshVertexBases_.clear();
     meshVertexBases_.reserve(meshes.size());
+    meshMaterialPalettes_.clear();
+    meshMaterialPalettes_.reserve(meshes.size());
+    meshStaticFlags_.clear();
+    meshStaticFlags_.reserve(meshes.size());
     for (const auto& m : meshes) {
         GpuMeshDesc d{};
         d.vertexBase          = static_cast<u32>(allVerts.size());
@@ -470,10 +687,21 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
         d.lod1CountAndFlags   = (m.lod1MeshletCount & 0xFFFFu) |
                                 (m.isClosedSolid ? kMeshClosedSolidFlag : 0u) |
                                 (m.hasAuthoredUv ? kMeshHasAuthoredUvFlag : 0u) |
-                                (m.hasCurvatureMask ? kMeshHasCurvatureMaskFlag : 0u);
+                                (m.hasCurvatureMask ? kMeshHasCurvatureMaskFlag : 0u) |
+                                (m.hasSoftWeights ? kMeshHasSoftWeightsFlag : 0u);
         d.matTableBase        = static_cast<u32>(allMatTable.size());
         d.matTableCount       = static_cast<u32>(m.materialTable.size());
         allDescs.push_back(d);
+
+        meshMaterialPalettes_.push_back(m.materialTable);
+        u8 sFlags = m.hasSoftWeights ? 1u : 0u;
+        for (u32 pt : m.meshletTriangles) {
+            if ((pt & kTriHasEdgeMaskBit) != 0u) {
+                sFlags |= 2u;
+                break;
+            }
+        }
+        meshStaticFlags_.push_back(sFlags);
 
         allVerts.insert(allVerts.end(), m.vertices.begin(), m.vertices.end());
         allMeshlets.insert(allMeshlets.end(), m.meshlets.begin(), m.meshlets.end());
@@ -481,6 +709,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
         allMlTris.insert(allMlTris.end(), m.meshletTriangles.begin(), m.meshletTriangles.end());
         allMatTable.insert(allMatTable.end(), m.materialTable.begin(), m.materialTable.end());
     }
+    sceneFlagsDirty_ = true;
 
     auto makeAndUpload = [&]<typename T>(gpu::GpuBuffer& buf, const std::vector<T>& vec, const wchar_t* name) {
         const u32 count = std::max<u32>(static_cast<u32>(vec.size()), 1u);
@@ -533,6 +762,8 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
     }
 
     if (fullUpload) {
+        cachedCpuInstances_ = cpuInstances;
+        sceneFlagsDirty_ = true;
         const u64 bytes = static_cast<u64>(count) * sizeof(GpuInstanceData);
         auto alloc = ctx_->allocFrameUpload(frameIdx, bytes, 16);
         std::memcpy(alloc.cpu, cpuInstances.data(), static_cast<size_t>(bytes));
@@ -549,6 +780,14 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
     }
 
     if (!dirtySlots.empty()) {
+        if (cachedCpuInstances_.size() != cpuInstances.size()) {
+            cachedCpuInstances_ = cpuInstances;
+        } else {
+            for (u32 slot : dirtySlots) {
+                if (slot < cpuInstances.size()) cachedCpuInstances_[slot] = cpuInstances[slot];
+            }
+        }
+        sceneFlagsDirty_ = true;
         // Upload ONLY dirty instances (usually 1..100 objects = a few KB!)
         const u64 bytes = static_cast<u64>(dirtySlots.size()) * sizeof(GpuInstanceData);
         auto alloc = ctx_->allocFrameUpload(frameIdx, bytes, 16);
@@ -572,6 +811,60 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
             D3D12_BARRIER_ACCESS_COPY_DEST,
             D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(cmd, {&bb, 1}, {});
+    }
+}
+
+void VisBufRenderer::refreshSceneActiveFlags(const MaterialSystem* materials) {
+    const u64 matRev = materials ? materials->syncedRevision() : 0u;
+    if (!sceneFlagsDirty_ && matRev == sceneFlagsMatRev_) return;
+
+    sceneFlagsDirty_          = false;
+    sceneFlagsMatRev_         = matRev;
+    sceneHasActiveTransparent_ = false;
+    sceneHasActiveCutout_      = false;
+    sceneHasActiveCurvature_   = false;
+    sceneHasSoftSelection_     = false;
+    sceneHasClassifiedEdges_   = false;
+
+    const size_t meshCount = meshStaticFlags_.size();
+    std::vector<u8> meshMatKind(meshCount, 0u); // bit0=trans, bit1=cutout
+    if (materials) {
+        for (size_t m = 0; m < meshCount; ++m) {
+            if ((meshStaticFlags_[m] & 1u) != 0u) sceneHasSoftSelection_ = true;
+            if ((meshStaticFlags_[m] & 2u) != 0u) sceneHasClassifiedEdges_ = true;
+            for (u32 mid : meshMaterialPalettes_[m]) {
+                if (materials->isMaterialTransparent(mid)) meshMatKind[m] |= 1u;
+                if (materials->isMaterialCutout(mid))      meshMatKind[m] |= 2u;
+            }
+        }
+    } else {
+        for (size_t m = 0; m < meshCount; ++m) {
+            if ((meshStaticFlags_[m] & 1u) != 0u) sceneHasSoftSelection_ = true;
+            if ((meshStaticFlags_[m] & 2u) != 0u) sceneHasClassifiedEdges_ = true;
+        }
+    }
+
+    for (const auto& inst : cachedCpuInstances_) {
+        if ((inst.flagsAndMaterial & kEntityVisible) == 0u || inst.meshIndex == kInvalidU32) continue;
+        if ((inst.flagsAndMaterial & (kEntityCurvatureBend | kEntityCurvatureGaussian)) != 0u) {
+            sceneHasActiveCurvature_ = true;
+        }
+        if (inst.meshIndex < meshCount) {
+            const u8 mk = meshMatKind[inst.meshIndex];
+            if ((mk & 1u) != 0u) sceneHasActiveTransparent_ = true;
+            if ((mk & 2u) != 0u) sceneHasActiveCutout_ = true;
+        }
+        if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
+            if (materials) {
+                const u32 mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
+                if (materials->isMaterialTransparent(mid)) sceneHasActiveTransparent_ = true;
+                if (materials->isMaterialCutout(mid))      sceneHasActiveCutout_ = true;
+            }
+        } else {
+            const u32 inlineMatType = (inst.flagsAndMaterial >> 24u) & 0xFFu;
+            if (inlineMatType == 1u) sceneHasActiveTransparent_ = true;
+        }
+        if (sceneHasActiveTransparent_ && sceneHasActiveCutout_ && sceneHasActiveCurvature_) break;
     }
 }
 
@@ -798,10 +1091,25 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     bool enableAutoLod,
                                     const MaterialSystem* materials,
                                     bool skipShadingAndBlit,
-                                    bool writePickAndStats) {
+                                    bool writePickAndStats,
+                                    const RenderViewportOptions& opts) {
     if (targets.width == 0 || targets.height == 0 || !instancesBuf_.valid()) return;
 
     auto& prof = ctx_->profiler();
+    refreshSceneActiveFlags(materials);
+
+    const bool isPureWireOrIso = (mode == ShadingMode::Wireframe || mode == ShadingMode::IsoparmsOnly);
+    const bool hasCutout       = sceneHasActiveCutout_;
+    const bool doTransLayer    = !skipShadingAndBlit && sceneHasActiveTransparent_ &&
+                                 (mode == ShadingMode::Solid || mode == ShadingMode::SolidWire || mode == ShadingMode::SolidIsoparms);
+    const u32  opaqueFilter    = doTransLayer ? 1u : 0u;
+    const bool useBgCapture    = (opts.transformCacheMode == TransformCacheMode::CaptureStationary) &&
+                                 !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso;
+    const bool useBgReuse      = (opts.transformCacheMode == TransformCacheMode::ReuseStationary) &&
+                                 targets.bgCacheValid && !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso;
+
+    // Disable Hi-Z occlusion culling in Pure Wire/Isoparms (so back edges draw see-through!) & stationary reuse pass
+    const bool effectiveHiZ = enableHiZ && !isPureWireOrIso && !useBgReuse;
 
     // 1. Pack FrameConstants CBV
     auto cbAlloc = ctx_->allocFrameUpload(frameIdx, sizeof(GpuFrameConstants), 256);
@@ -835,7 +1143,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         1.0f / static_cast<f32>(targets.width),
         1.0f / static_cast<f32>(targets.height)
     };
-    const bool useHiZPass1 = enableHiZ && targets.hizValid && !camera.isOrtho();
+    const bool useHiZPass1 = effectiveHiZ && targets.hizValid && !camera.isOrtho();
     fc->hizParams = {
         static_cast<f32>(targets.hizW),
         static_cast<f32>(targets.hizH),
@@ -869,23 +1177,30 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     fc->bindless2[2] = targets.motionTex.uavIndex;
     fc->bindless2[3] = (cursorX & 0xFFFFu) | ((cursorY & 0xFFFFu) << 16u);
 
+    const u32 baseFrameFlags =
+        (sceneHasActiveCurvature_ ? 2u : 0u) |
+        (sceneHasSoftSelection_ ? 4u : 0u) |
+        (opts.hideGrid ? 8u : 0u);
+
     fc->bindless3[0] = (materials && materials->materialCount() > 0) ? materials->materialsSrv() : kInvalidU32;
     fc->bindless3[1] = meshMatTableBuf_.valid() ? meshMatTableBuf_.srvIndex : kInvalidU32;
     fc->bindless3[2] = materials ? materials->materialCount() : 0u;
-    fc->bindless3[3] = 0u;
+    fc->bindless3[3] = baseFrameFlags;
 
     const u32 viewFlags = (camera.isOrtho() ? 1u : 0u) | (static_cast<u32>(camera.viewKind()) << 1u);
     fc->bindless4[0] = lightsBuf_.valid() ? lightsBuf_.srvIndex : kInvalidU32;
     fc->bindless4[1] = activeLightCount_;
     fc->bindless4[2] = viewFlags;
-    fc->bindless4[3] = materials ? materials->envBindingWord() : kInvalidU32;
+    fc->bindless4[3] = materials
+                           ? (skipShadingAndBlit ? materials->envBindingWord() : materials->envVisBufBindingWord())
+                           : kInvalidU32;
 
     cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
     cmd->SetGraphicsRootConstantBufferView(1, cbAlloc.gpu);
     lastFrameConstantsGpu_ = cbAlloc.gpu;
 
     // 2. Zero cull counters (48 bytes)
-    {
+    auto resetCullCounters = [&]() {
         auto b0 = gpu::Dx12Context::makeBufferBarrier(
             countersBuf_.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
@@ -897,9 +1212,9 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
         gpu::Dx12Context::emitBarriers(cmd, {&b1, 1}, {});
-    }
+    };
+    resetCullCounters();
 
-    // Helper: runs Stage0 Finalize -> LargeMeshletCull (64-lane full waves) -> Stage1 Finalize -> Direct MS+PS
     CullPushConstants cullPush{};
     cullPush.drawMeshletsUav = drawMeshletsBuf_.uavIndex;
     cullPush.largeItemsUav   = largeItemsBuf_.uavIndex;
@@ -914,21 +1229,18 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     cullPush.maxLargeItems   = kMaxLargeItems;
     cullPush.lodFlags        = enableAutoLod ? 1u : 0u;
 
-    const bool hasCutout    = materials && materials->hasAlphaCutoutMaterials();
-    const bool doTransLayer = !skipShadingAndBlit && materials && materials->hasTransparentMaterials() &&
-                              (mode == ShadingMode::Solid || mode == ShadingMode::SolidWire || mode == ShadingMode::SolidIsoparms);
-    const u32  opaqueFilter = doTransLayer ? 1u : 0u;
-
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(targets.width), static_cast<f32>(targets.height), 0.0f, 1.0f};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(targets.width), static_cast<LONG>(targets.height)};
-    const D3D12_CPU_DESCRIPTOR_HANDLE visRtv = ctx_->rtvHeap().cpu(targets.visBuf.rtvIndex);
-    const D3D12_CPU_DESCRIPTOR_HANDLE dsv    = ctx_->dsvHeap().cpu(targets.depthBuf.dsvIndex);
+    const D3D12_CPU_DESCRIPTOR_HANDLE visRtv     = ctx_->rtvHeap().cpu(targets.visBuf.rtvIndex);
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv        = ctx_->dsvHeap().cpu(targets.depthBuf.dsvIndex);
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsvRo      = ctx_->dsvHeap().cpu(targets.depthRoDsv);
+    const D3D12_CPU_DESCRIPTOR_HANDLE colorRtv   = ctx_->rtvHeap().cpu(targets.colorTex.rtvIndex);
 
-    auto finishCullAndDrawPass = [&](u32 passIdx, bool clearTargets, u32 passFilter, bool profileMark = true) {
+    // Helper: finalizes cull indirect args (Stage 0 -> LargeMeshletCull -> Stage 1)
+    auto finalizeCullIndirect = [&](u32 passIdx, bool profileMark) {
         cullPush.passIndex  = passIdx;
         cullPush.stageIndex = 0u;
 
-        // Barrier after csCullInstances -> Stage 0 finalize (prepares LargeMeshlets dispatch & Pass 2 occ dispatch)
         D3D12_BUFFER_BARRIER bStage0[3]{
             gpu::Dx12Context::makeBufferBarrier(
                 countersBuf_.resource.Get(),
@@ -949,7 +1261,6 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
         cmd->Dispatch(1u, 1u, 1u);
 
-        // Execute csCullLargeMeshlets for meshes with >8 meshlets (0 groups = free no-op if none!)
         D3D12_BUFFER_BARRIER bLarge[2]{
             gpu::Dx12Context::makeBufferBarrier(
                 indirectArgsBuf_.resource.Get(),
@@ -966,7 +1277,6 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
         cmd->ExecuteIndirect(cmdSigDispatchCompute_.Get(), 1, indirectArgsBuf_.resource.Get(), passIdx == 0u ? 0u : 48u, nullptr, 0);
 
-        // Stage 1 finalize -> Direct DispatchMesh arguments
         D3D12_BUFFER_BARRIER bStage1[2]{
             gpu::Dx12Context::makeBufferBarrier(
                 countersBuf_.resource.Get(),
@@ -986,7 +1296,6 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
 
         if (profileMark && passIdx == 0u) prof.mark(cmd, frameIdx, "CullPass1");
 
-        // Direct MS + PS Visibility Buffer Rasterization (ZERO Amplification Shader!)
         D3D12_BUFFER_BARRIER bDraw[3]{
             gpu::Dx12Context::makeBufferBarrier(
                 drawMeshletsBuf_.resource.Get(),
@@ -1002,6 +1311,10 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
         };
         gpu::Dx12Context::emitBarriers(cmd, bDraw, {});
+    };
+
+    auto finishCullAndDrawPass = [&](u32 passIdx, bool clearTargets, u32 passFilter, bool profileMark = true) {
+        finalizeCullIndirect(passIdx, profileMark);
 
         if (clearTargets) {
             const FLOAT clearVis[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1012,8 +1325,16 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         cmd->RSSetViewports(1, &vp);
         cmd->RSSetScissorRects(1, &scissor);
         cmd->OMSetRenderTargets(1, &visRtv, FALSE, &dsv);
+
         const bool bindCutout = hasCutout && (passFilter != 2u);
-        cmd->SetPipelineState(bindCutout ? psoVisBufMeshCutout_.Get() : psoVisBufMesh_.Get());
+        if (bindCutout) {
+            cmd->SetPipelineState(psoVisBufMeshCutout_.Get());
+        } else if (passFilter != 0u) {
+            cmd->SetPipelineState(psoVisBufMeshFiltered_.Get());
+        } else {
+            // Pure Stage 3.9 Ultra-Fast Path (12B VisPrimOut, ZERO material buffer reads!)
+            cmd->SetPipelineState(psoVisBufMesh_.Get());
+        }
 
         VisMeshPushConstants meshPush{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, passIdx, passFilter | (bindCutout ? 4u : 0u)};
         cmd->SetGraphicsRoot32BitConstants(0, sizeof(meshPush) / 4, &meshPush, 0);
@@ -1021,183 +1342,366 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         if (profileMark) prof.mark(cmd, frameIdx, passIdx == 0u ? "VisBufPass1" : "VisBufPass2");
     };
 
-    // 3. Pass 1: Frustum + Prev-Hi-Z Instance & Inline Meshlet Culling -> Direct MS+PS
-    cmd->SetPipelineState(psoCullInstances_.Get());
-    cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-    cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
-    finishCullAndDrawPass(0u, true, opaqueFilter, true);
+    bool countersCopied = false;
+    bool colorInRtv     = false;
+    bool depthInReadOnly = false;
 
-    // 4. Build Hi-Z Pyramid from Pass 1 Depth (Perspective views only)
-    if (enableHiZ && !camera.isOrtho()) {
-        buildHiZ(cmd, targets);
-        prof.mark(cmd, frameIdx, "HiZBuild1");
-    }
-
-    // 5. Pass 2: Retest Hi-Z Occluded Instances against freshly built current-frame Hi-Z (zero popping!)
-    if (useHiZPass1) {
-        D3D12_BUFFER_BARRIER bPreP2[4]{
-            gpu::Dx12Context::makeBufferBarrier(
-                drawMeshletsBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeBufferBarrier(
-                largeItemsBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeBufferBarrier(
-                countersBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeBufferBarrier(
-                occludedListBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+    if (useBgReuse) {
+        // Stationary Transform Background Cache REUSE: restore stationary color+depth+vis in ~0.04 ms, then draw ONLY moving objects!
+        D3D12_TEXTURE_BARRIER preCopy[6]{
+            gpu::Dx12Context::makeTextureBarrier(targets.bgCacheColor.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+            gpu::Dx12Context::makeTextureBarrier(targets.bgCacheDepth.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+            gpu::Dx12Context::makeTextureBarrier(targets.bgCacheVis.resource.Get(),   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+            gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,   D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_DEST),
+            gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,   D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_COPY_DEST),
+            gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),       D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,   D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_DEST),
         };
-        gpu::Dx12Context::emitBarriers(cmd, bPreP2, {});
+        gpu::Dx12Context::emitBarriers(cmd, {}, preCopy);
+        cmd->CopyResource(targets.colorTex.resource.Get(), targets.bgCacheColor.resource.Get());
+        cmd->CopyResource(targets.depthBuf.resource.Get(), targets.bgCacheDepth.resource.Get());
+        cmd->CopyResource(targets.visBuf.resource.Get(),   targets.bgCacheVis.resource.Get());
 
-        cullPush.passIndex  = 1u;
-        cullPush.stageIndex = 0u;
+        D3D12_TEXTURE_BARRIER postCopy[6]{
+            gpu::Dx12Context::makeTextureBarrier(targets.bgCacheColor.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON),
+            gpu::Dx12Context::makeTextureBarrier(targets.bgCacheDepth.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON),
+            gpu::Dx12Context::makeTextureBarrier(targets.bgCacheVis.resource.Get(),   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON),
+            gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(),     D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),     D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_DEPTH_STENCIL,   D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
+            gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),       D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,   D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+        };
+        gpu::Dx12Context::emitBarriers(cmd, {}, postCopy);
+
+        // Draw ONLY moving instances over restored depth/vis
+        cullPush.lodFlags = (enableAutoLod ? 1u : 0u) | 2u | 4u; // skipHiZ | onlyMoving
         cmd->SetPipelineState(psoCullInstances_.Get());
         cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-        cmd->ExecuteIndirect(cmdSigDispatchCompute_.Get(), 1, indirectArgsBuf_.resource.Get(), 32u, nullptr, 0);
-        finishCullAndDrawPass(1u, false, opaqueFilter, true);
+        cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+        finishCullAndDrawPass(0u, false, 0u, true);
 
-        buildHiZ(cmd, targets);
-        prof.mark(cmd, frameIdx, "HiZBuild2");
-    }
+        // Shade ONLY moving pixels into restored colorTex
+        auto cbMoving = ctx_->allocFrameUpload(frameIdx, sizeof(GpuFrameConstants), 256);
+        std::memcpy(cbMoving.cpu, fc, sizeof(GpuFrameConstants));
+        static_cast<GpuFrameConstants*>(cbMoving.cpu)->bindless3[3] = baseFrameFlags | 16u; // kFrameFlagTransformBgCache
+        cmd->SetComputeRootConstantBufferView(1, cbMoving.gpu);
 
-    bool countersCopied = false;
-
-    // 7. Single-Pass Visibility Buffer Shading + Motion Vectors + World Grid (skipped in DXR Render modes, which run Path Tracer instead!)
-    if (!skipShadingAndBlit) {
-        D3D12_TEXTURE_BARRIER preShade[4]{
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.visBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.depthBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.colorTex.resource.Get(),
-                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.motionTex.resource.Get(),
-                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+        D3D12_TEXTURE_BARRIER preMovShade[3]{
+            gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(targets.motionTex.resource.Get(),D3D12_BARRIER_SYNC_ALL,           D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
         };
-        gpu::Dx12Context::emitBarriers(cmd, {}, preShade);
-
+        gpu::Dx12Context::emitBarriers(cmd, {}, preMovShade);
         cmd->SetPipelineState(psoVisBufShade_.Get());
         cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
+        cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
         prof.mark(cmd, frameIdx, "VisBufShade");
+    } else {
+        // 3. Pass 1: Frustum + Prev-Hi-Z Instance & Inline Meshlet Culling -> Direct MS+PS
+        if (useBgCapture) {
+            targets.ensureBgCacheTargets(*ctx_);
+            cullPush.lodFlags = (enableAutoLod ? 1u : 0u) | 8u; // onlyStationary
+        }
+        cmd->SetPipelineState(psoCullInstances_.Get());
+        cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
+        cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+        finishCullAndDrawPass(0u, true, opaqueFilter, true);
 
-        // 7b. Optional Transparent Layer Composite Pass (runs ONLY when scene has glass/transparent materials! Zero cost on 500k opaque!)
-        if (doTransLayer) {
-            if (writePickAndStats) {
-                auto cbSnap = gpu::Dx12Context::makeBufferBarrier(
-                    countersBuf_.resource.Get(),
-                    D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE);
-                gpu::Dx12Context::emitBarriers(cmd, {&cbSnap, 1}, {});
-                cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0, countersBuf_.resource.Get(), 0, 48);
-                countersCopied = true;
-            }
-            // Reset counters & restore visBuf/depthBuf for transparent draw against opaque depth!
-            D3D12_BUFFER_BARRIER bTransZero[3]{
-                gpu::Dx12Context::makeBufferBarrier(
-                    countersBuf_.resource.Get(),
-                    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST),
-                gpu::Dx12Context::makeBufferBarrier(
-                    drawMeshletsBuf_.resource.Get(),
-                    D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-                gpu::Dx12Context::makeBufferBarrier(
-                    largeItemsBuf_.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
-            };
-            D3D12_TEXTURE_BARRIER tTransDraw[2]{
-                gpu::Dx12Context::makeTextureBarrier(
-                    targets.visBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-                gpu::Dx12Context::makeTextureBarrier(
-                    targets.depthBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
-            };
-            gpu::Dx12Context::emitBarriers(cmd, bTransZero, tTransDraw);
-            cmd->CopyBufferRegion(countersBuf_.resource.Get(), 0, zero48Buf_.resource.Get(), 0, 48);
-            auto bCntReady = gpu::Dx12Context::makeBufferBarrier(
-                countersBuf_.resource.Get(),
-                D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-            gpu::Dx12Context::emitBarriers(cmd, {&bCntReady, 1}, {});
+        // 4. Build Hi-Z Pyramid from Pass 1 Depth (Perspective views only)
+        if (effectiveHiZ && !camera.isOrtho()) {
+            buildHiZ(cmd, targets);
+            prof.mark(cmd, frameIdx, "HiZBuild1");
+        }
 
-            cullPush.passIndex  = 0u;
+        // 5. Pass 2: Retest Hi-Z Occluded Instances against freshly built current-frame Hi-Z
+        if (useHiZPass1) {
+            D3D12_BUFFER_BARRIER bPreP2[4]{
+                gpu::Dx12Context::makeBufferBarrier(drawMeshletsBuf_.resource.Get(), D3D12_BARRIER_SYNC_DRAW,            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                gpu::Dx12Context::makeBufferBarrier(largeItemsBuf_.resource.Get(),   D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                gpu::Dx12Context::makeBufferBarrier(countersBuf_.resource.Get(),     D3D12_BARRIER_SYNC_DRAW,            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                gpu::Dx12Context::makeBufferBarrier(occludedListBuf_.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            };
+            gpu::Dx12Context::emitBarriers(cmd, bPreP2, {});
+
+            cullPush.passIndex  = 1u;
             cullPush.stageIndex = 0u;
-            cullPush.lodFlags   = (enableAutoLod ? 1u : 0u) | 2u; // bit 1 = skipHiZ for exact frustum-only glass pass
             cmd->SetPipelineState(psoCullInstances_.Get());
             cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-            cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
-            finishCullAndDrawPass(0u, false, 2u, false);
+            cmd->ExecuteIndirect(cmdSigDispatchCompute_.Get(), 1, indirectArgsBuf_.resource.Get(), 32u, nullptr, 0);
+            finishCullAndDrawPass(1u, false, opaqueFilter, true);
 
-            // Bind transparent-composite CBV (bindless3[3] = 1u) and blend glass over already-shaded opaque colorTex!
-            auto cbTrans = ctx_->allocFrameUpload(frameIdx, sizeof(GpuFrameConstants), 256);
-            std::memcpy(cbTrans.cpu, fc, sizeof(GpuFrameConstants));
-            static_cast<GpuFrameConstants*>(cbTrans.cpu)->bindless3[3] = 1u;
-            cmd->SetComputeRootConstantBufferView(1, cbTrans.gpu);
+            buildHiZ(cmd, targets);
+            prof.mark(cmd, frameIdx, "HiZBuild2");
+        }
 
-            D3D12_TEXTURE_BARRIER preTransShade[3]{
-                gpu::Dx12Context::makeTextureBarrier(
-                    targets.visBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-                gpu::Dx12Context::makeTextureBarrier(
-                    targets.depthBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-                gpu::Dx12Context::makeTextureBarrier(
-                    targets.colorTex.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+        // 7. Single-Pass Visibility Buffer Shading + Motion Vectors + World Grid
+        if (!skipShadingAndBlit) {
+            D3D12_TEXTURE_BARRIER preShade[4]{
+                gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(), D3D12_BARRIER_SYNC_ALL,           D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+                gpu::Dx12Context::makeTextureBarrier(targets.motionTex.resource.Get(),D3D12_BARRIER_SYNC_ALL,           D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
             };
-            gpu::Dx12Context::emitBarriers(cmd, {}, preTransShade);
+            gpu::Dx12Context::emitBarriers(cmd, {}, preShade);
 
             cmd->SetPipelineState(psoVisBufShade_.Get());
             cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
-            cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
+            prof.mark(cmd, frameIdx, "VisBufShade");
+
+            if (useBgCapture) {
+                // Save stationary shaded color + depth + vis to cache, then draw moving objects on top!
+                D3D12_TEXTURE_BARRIER preCap[6]{
+                    gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(),     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,  D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,  D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),       D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,  D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,  D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.bgCacheColor.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST),
+                    gpu::Dx12Context::makeTextureBarrier(targets.bgCacheDepth.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST),
+                    gpu::Dx12Context::makeTextureBarrier(targets.bgCacheVis.resource.Get(),   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, {}, preCap);
+                cmd->CopyResource(targets.bgCacheColor.resource.Get(), targets.colorTex.resource.Get());
+                cmd->CopyResource(targets.bgCacheDepth.resource.Get(), targets.depthBuf.resource.Get());
+                cmd->CopyResource(targets.bgCacheVis.resource.Get(),   targets.visBuf.resource.Get());
+                targets.bgCacheValid = true;
+
+                D3D12_TEXTURE_BARRIER postCap[6]{
+                    gpu::Dx12Context::makeTextureBarrier(targets.bgCacheColor.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON),
+                    gpu::Dx12Context::makeTextureBarrier(targets.bgCacheDepth.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON),
+                    gpu::Dx12Context::makeTextureBarrier(targets.bgCacheVis.resource.Get(),   D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COMMON),
+                    gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(),     D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),     D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_DEPTH_STENCIL,   D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),       D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_RENDER_TARGET,   D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                };
+                D3D12_BUFFER_BARRIER bCapReset[2]{
+                    gpu::Dx12Context::makeBufferBarrier(drawMeshletsBuf_.resource.Get(), D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                    gpu::Dx12Context::makeBufferBarrier(largeItemsBuf_.resource.Get(),   D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, bCapReset, postCap);
+                resetCullCounters();
+
+                cullPush.passIndex = 0u;
+                cullPush.stageIndex = 0u;
+                cullPush.lodFlags  = (enableAutoLod ? 1u : 0u) | 2u | 4u; // skipHiZ | onlyMoving
+                cmd->SetPipelineState(psoCullInstances_.Get());
+                cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
+                cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+                finishCullAndDrawPass(0u, false, 0u, false);
+
+                auto cbMoving = ctx_->allocFrameUpload(frameIdx, sizeof(GpuFrameConstants), 256);
+                std::memcpy(cbMoving.cpu, fc, sizeof(GpuFrameConstants));
+                static_cast<GpuFrameConstants*>(cbMoving.cpu)->bindless3[3] = baseFrameFlags | 16u;
+                cmd->SetComputeRootConstantBufferView(1, cbMoving.gpu);
+
+                D3D12_TEXTURE_BARRIER preM2[2]{
+                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, {}, preM2);
+                cmd->SetPipelineState(psoVisBufShade_.Get());
+                cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
+                cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
+            }
+
+            // 7a. Native 1px Hardware Line-List Pass (Pure See-Through Wire/Isoparms OR Solid+Classified Cage Isoparms!)
+            const bool doLineMeshPass = isPureWireOrIso || (mode == ShadingMode::SolidIsoparms && sceneHasClassifiedEdges_);
+            if (doLineMeshPass) {
+                auto cToRtv = gpu::Dx12Context::makeTextureBarrier(
+                    targets.colorTex.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+                gpu::Dx12Context::emitBarriers(cmd, {}, {&cToRtv, 1});
+                colorInRtv = true;
+
+                cmd->RSSetViewports(1, &vp);
+                cmd->RSSetScissorRects(1, &scissor);
+                cmd->OMSetRenderTargets(1, &colorRtv, FALSE, nullptr);
+                cmd->SetPipelineState(isPureWireOrIso ? psoLineMeshSeeThrough_.Get() : psoLineMeshSolidIso_.Get());
+
+                const u32 lineFlags =
+                    ((mode == ShadingMode::IsoparmsOnly || mode == ShadingMode::SolidIsoparms) ? 1u : 0u) |
+                    (isPureWireOrIso ? 4u : 2u);
+                LineMeshPushConstants lp{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, 0u, lineFlags};
+                cmd->SetGraphicsRoot32BitConstants(0, sizeof(lp) / 4, &lp, 0);
+                cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 16u, nullptr, 0);
+                if (useHiZPass1 && !isPureWireOrIso) {
+                    lp.passIndex = 1u;
+                    cmd->SetGraphicsRoot32BitConstants(0, sizeof(lp) / 4, &lp, 0);
+                    cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 64u, nullptr, 0);
+                }
+            }
+
+            // 7b. True Multi-Layer WBOIT Transparency Pass (runs ONLY when scene has active transparent instances!)
+            if (doTransLayer) {
+                targets.ensureWboitTargets(*ctx_);
+
+                if (writePickAndStats) {
+                    auto cbSnap = gpu::Dx12Context::makeBufferBarrier(
+                        countersBuf_.resource.Get(),
+                        D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+                    gpu::Dx12Context::emitBarriers(cmd, {&cbSnap, 1}, {});
+                    cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0, countersBuf_.resource.Get(), 0, 48);
+                    countersCopied = true;
+                }
+
+                D3D12_BUFFER_BARRIER bTransReset[2]{
+                    gpu::Dx12Context::makeBufferBarrier(drawMeshletsBuf_.resource.Get(), D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                    gpu::Dx12Context::makeBufferBarrier(largeItemsBuf_.resource.Get(),   D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, bTransReset, {});
+                resetCullCounters();
+
+                // Cull ONLY transparent instances (bit 16 skips 100% of pure-opaque instances!)
+                cullPush.passIndex  = 0u;
+                cullPush.stageIndex = 0u;
+                cullPush.lodFlags   = (enableAutoLod ? 1u : 0u) | 2u | 16u;
+                cmd->SetPipelineState(psoCullInstances_.Get());
+                cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
+                cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+                finalizeCullIndirect(0u, false);
+
+                // Transition WBOIT targets -> RENDER_TARGET and depthBuf -> DEPTH_STENCIL_READ
+                D3D12_TEXTURE_BARRIER preWboit[3]{
+                    gpu::Dx12Context::makeTextureBarrier(targets.wboitAccum.resource.Get(),  D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                    gpu::Dx12Context::makeTextureBarrier(targets.wboitReveal.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, {}, preWboit);
+
+                const D3D12_CPU_DESCRIPTOR_HANDLE wboitRtvs[2] = {
+                    ctx_->rtvHeap().cpu(targets.wboitAccum.rtvIndex),
+                    ctx_->rtvHeap().cpu(targets.wboitReveal.rtvIndex)
+                };
+                const FLOAT clrAccum[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+                const FLOAT clrReveal[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                cmd->ClearRenderTargetView(wboitRtvs[0], clrAccum, 0, nullptr);
+                cmd->ClearRenderTargetView(wboitRtvs[1], clrReveal, 0, nullptr);
+                cmd->RSSetViewports(1, &vp);
+                cmd->RSSetScissorRects(1, &scissor);
+                cmd->OMSetRenderTargets(2, wboitRtvs, FALSE, &dsvRo);
+                cmd->SetPipelineState(psoVisBufWboit_.Get());
+                VisMeshPushConstants wboitMeshPush{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, 0u, 2u};
+                cmd->SetGraphicsRoot32BitConstants(0, sizeof(wboitMeshPush) / 4, &wboitMeshPush, 0);
+                cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 16u, nullptr, 0);
+
+                // Composite multi-layer WBOIT onto colorTex
+                if (colorInRtv) {
+                    auto cToUav = gpu::Dx12Context::makeTextureBarrier(
+                        targets.colorTex.resource.Get(),
+                        D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+                    gpu::Dx12Context::emitBarriers(cmd, {}, {&cToUav, 1});
+                    colorInRtv = false;
+                }
+                D3D12_TEXTURE_BARRIER preComp[2]{
+                    gpu::Dx12Context::makeTextureBarrier(targets.wboitAccum.resource.Get(),  D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.wboitReveal.resource.Get(), D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, {}, preComp);
+
+                WboitCompositePushConstants compPush{targets.wboitAccum.srvIndex, targets.wboitReveal.srvIndex, targets.colorTex.uavIndex, 0u};
+                cmd->SetPipelineState(psoWboitComposite_.Get());
+                cmd->SetComputeRoot32BitConstants(0, sizeof(compPush) / 4, &compPush, 0);
+                cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
+
+                // Restore WBOIT textures -> COMMON and stamp frontmost transparent visId into visBuf for exact glass picking (reuses drawMeshletsBuf_!)
+                D3D12_TEXTURE_BARRIER postWboit[4]{
+                    gpu::Dx12Context::makeTextureBarrier(targets.wboitAccum.resource.Get(),  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COMMON),
+                    gpu::Dx12Context::makeTextureBarrier(targets.wboitReveal.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COMMON),
+                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),      D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),    D3D12_BARRIER_SYNC_DEPTH_STENCIL,   D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, {}, postWboit);
+
+                cmd->RSSetViewports(1, &vp);
+                cmd->RSSetScissorRects(1, &scissor);
+                cmd->OMSetRenderTargets(1, &visRtv, FALSE, &dsv);
+                cmd->SetPipelineState(psoVisBufMeshFiltered_.Get());
+                cmd->SetGraphicsRoot32BitConstants(0, sizeof(wboitMeshPush) / 4, &wboitMeshPush, 0);
+                cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 16u, nullptr, 0);
+
+                D3D12_TEXTURE_BARRIER postGlassPick[2]{
+                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                };
+                gpu::Dx12Context::emitBarriers(cmd, {}, postGlassPick);
+            }
+        } else {
+            D3D12_TEXTURE_BARRIER prePick[2]{
+                gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            };
+            gpu::Dx12Context::emitBarriers(cmd, {}, prePick);
         }
-    } else {
-        D3D12_TEXTURE_BARRIER prePick[2]{
-            gpu::Dx12Context::makeTextureBarrier(
-                targets.visBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(
+    }
+
+    // 7c. Optional 3D Depth-Tested World Lines (dangling SplinePatch spans, unselected cages & 3D curves)
+    if (!skipShadingAndBlit && !opts.worldLines.empty()) {
+        const u32 lvCount = static_cast<u32>(opts.worldLines.size()) & ~1u;
+        if (lvCount >= 2u) {
+            if (!worldLinesBuf_.valid() || worldLinesCap_ < lvCount) {
+                ctx_->waitIdle();
+                ctx_->destroyBuffer(worldLinesBuf_);
+                worldLinesCap_ = std::max(lvCount, 4096u);
+                worldLinesBuf_ = ctx_->createBuffer(
+                    static_cast<u64>(worldLinesCap_) * sizeof(WorldLineVertex),
+                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"WorldLinesBuf");
+                ctx_->createBufferSrv(worldLinesBuf_, worldLinesCap_, sizeof(WorldLineVertex), false);
+            }
+            const u64 bytes = static_cast<u64>(lvCount) * sizeof(WorldLineVertex);
+            auto ul = ctx_->allocFrameUpload(frameIdx, bytes, 16);
+            std::memcpy(ul.cpu, opts.worldLines.data(), static_cast<size_t>(bytes));
+
+            auto wlPre = gpu::Dx12Context::makeBufferBarrier(
+                worldLinesBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST);
+            gpu::Dx12Context::emitBarriers(cmd, {&wlPre, 1}, {});
+            cmd->CopyBufferRegion(worldLinesBuf_.resource.Get(), 0, ul.resource, ul.offset, bytes);
+
+            std::vector<D3D12_TEXTURE_BARRIER> tBars;
+            if (!colorInRtv) {
+                tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
+                    targets.colorTex.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET));
+                colorInRtv = true;
+            }
+            tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
                 targets.depthBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-        };
-        gpu::Dx12Context::emitBarriers(cmd, {}, prePick);
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ));
+            depthInReadOnly = true;
+
+            auto wlPost = gpu::Dx12Context::makeBufferBarrier(
+                worldLinesBuf_.resource.Get(),
+                D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+                D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+            gpu::Dx12Context::emitBarriers(cmd, {&wlPost, 1}, tBars);
+
+            cmd->RSSetViewports(1, &vp);
+            cmd->RSSetScissorRects(1, &scissor);
+            cmd->OMSetRenderTargets(1, &colorRtv, FALSE, &dsvRo);
+            cmd->SetPipelineState(psoWorldLinesDepth_.Get());
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+            WorldLinePushConstants wlPush{worldLinesBuf_.srvIndex, lvCount, 0u, 0u};
+            cmd->SetGraphicsRoot32BitConstants(0, sizeof(wlPush) / 4, &wlPush, 0);
+            cmd->DrawInstanced(lvCount, 1u, 0u, 0u);
+        }
     }
 
     // 8. Instant 1-Thread GPU Picking from VisBuf + Depth
+    if (depthInReadOnly) {
+        auto dToSrv = gpu::Dx12Context::makeTextureBarrier(
+            targets.depthBuf.resource.Get(),
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+        gpu::Dx12Context::emitBarriers(cmd, {}, {&dToSrv, 1});
+        depthInReadOnly = false;
+    }
     {
         auto pb = gpu::Dx12Context::makeBufferBarrier(
             pickResultBuf_.resource.Get(),
@@ -1226,9 +1730,9 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             D3D12_TEXTURE_BARRIER postShade[4]{
                 gpu::Dx12Context::makeTextureBarrier(
                     targets.colorTex.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+                    colorInRtv ? D3D12_BARRIER_SYNC_RENDER_TARGET : D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
+                    colorInRtv ? D3D12_BARRIER_ACCESS_RENDER_TARGET : D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    colorInRtv ? D3D12_BARRIER_LAYOUT_RENDER_TARGET : D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
                 gpu::Dx12Context::makeTextureBarrier(
                     targets.visBuf.resource.Get(),
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,

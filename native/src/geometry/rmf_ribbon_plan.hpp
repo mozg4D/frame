@@ -35,6 +35,8 @@ struct RmfRibbonPlan {
 
     // Mesh topology referencing alias vertices directly (3 * triCount)
     std::vector<u32> indices;
+    std::vector<u32> triCellIds;   // Original cage cell index per triangle (cell selection & K.faces masks!)
+    std::vector<u8>  triEdgeFlags; // Exact per-triangle 3-bit cage seam mask (bit0=bc, bit1=ca, bit2=ab — ZERO false diagonals!)
 
     u32 edgeCount  = 0;
     u32 cellCount  = 0;

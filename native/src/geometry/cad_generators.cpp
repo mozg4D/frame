@@ -640,21 +640,23 @@ bool generateLathe(const SplineCageData& profileCage,
             }
         }
 
-        // End caps for partial lathe revolutions when profile is closed
+        // End caps for partial lathe revolutions when profile is closed (works on XY, YZ, XZ & arbitrary tilted planes!)
         if (!full360 && params.capEnds && pl.closed && np >= 3) {
+            Vec3d pOrig{}, pU{}, pV{}, pN{};
+            std::vector<spline_edit::SampledPolyline> oneLoop{pl};
+            computeBestFitPlane(oneLoop, pOrig, pU, pV, pN);
             std::vector<Vec2d> cap2D;
             cap2D.reserve(np);
             for (const auto& p : pl.points) {
-                if (params.axis == 0)      cap2D.push_back({p.x, p.y});
-                else if (params.axis == 2) cap2D.push_back({p.x, p.z});
-                else                       cap2D.push_back({p.x, p.y});
+                const Vec3d rel = p - pOrig;
+                cap2D.push_back({dot(rel, pU), dot(rel, pV)});
             }
+            if (signedArea2D(cap2D) < 0.0) std::reverse(cap2D.begin(), cap2D.end());
             std::vector<Vec2d> cVerts;
             std::vector<u32>   cTris;
             if (triangulatePolygons2D({cap2D}, cVerts, cTris)) {
                 auto unproj = [&](Vec2d q) -> Vec3d {
-                    if (params.axis == 2) return {q.x, 0.0, q.y};
-                    return {q.x, q.y, 0.0};
+                    return pOrig + pU * q.x + pV * q.y;
                 };
                 for (size_t t = 0; t + 2 < cTris.size(); t += 3) {
                     const Vec2d a = cVerts[cTris[t + 0]];
@@ -694,9 +696,6 @@ bool generateSweep(const SplineCageData& profileCage,
     spline_edit::extractOrderedPolylines(pathCage,    std::clamp(params.pathSubdiv,    2u, 64u), pathLines);
     if (profLines.empty() || pathLines.empty()) return false;
 
-    const auto& path = pathLines[0];
-    if (path.points.size() < 2) return false;
-
     // Project profile(s) into local 2D cross-section coordinates
     Vec3d profOrig{}, profU{}, profV{}, profN{};
     computeBestFitPlane(profLines, profOrig, profU, profV, profN);
@@ -723,72 +722,6 @@ bool generateSweep(const SplineCageData& profileCage,
     }
     if (profiles2D.empty()) return false;
 
-    // Build Double-Reflection Rotation-Minimizing Frames along path (Wang et al., TOG 2008)
-    const size_t m = path.points.size();
-    struct RmfFrame {
-        Vec3d pos;
-        Vec3d t;
-        Vec3d r;
-        Vec3d s;
-        f64   arc;
-    };
-    std::vector<RmfFrame> frames(m);
-
-    auto calcTangent = [&](size_t i) -> Vec3d {
-        if (path.closed) {
-            const Vec3d prev = path.points[(i + m - 1) % m];
-            const Vec3d next = path.points[(i + 1) % m];
-            return normalize(next - prev);
-        }
-        if (i == 0)     return normalize(path.points[1] - path.points[0]);
-        if (i + 1 == m) return normalize(path.points[m - 1] - path.points[m - 2]);
-        return normalize(path.points[i + 1] - path.points[i - 1]);
-    };
-
-    frames[0].pos = path.points[0];
-    frames[0].t   = calcTangent(0);
-    const Vec3d refUp = (std::abs(frames[0].t.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{1.0, 0.0, 0.0};
-    frames[0].r   = normalize(cross(refUp, frames[0].t));
-    frames[0].s   = normalize(cross(frames[0].t, frames[0].r));
-    frames[0].arc = 0.0;
-
-    for (size_t i = 0; i + 1 < m; ++i) {
-        frames[i + 1].pos = path.points[i + 1];
-        frames[i + 1].t   = calcTangent(i + 1);
-        frames[i + 1].arc = frames[i].arc + length(frames[i + 1].pos - frames[i].pos);
-
-        const Vec3d v1 = frames[i + 1].pos - frames[i].pos;
-        const f64 c1 = dot(v1, v1);
-        if (c1 < 1e-14) {
-            frames[i + 1].r = frames[i].r;
-            frames[i + 1].s = frames[i].s;
-            continue;
-        }
-        const Vec3d rL = frames[i].r - v1 * (2.0 * dot(v1, frames[i].r) / c1);
-        const Vec3d tL = frames[i].t - v1 * (2.0 * dot(v1, frames[i].t) / c1);
-        const Vec3d v2 = frames[i + 1].t - tL;
-        const f64 c2 = dot(v2, v2);
-        Vec3d rNext = (c2 > 1e-14) ? (rL - v2 * (2.0 * dot(v2, rL) / c2)) : rL;
-        rNext = normalize(rNext - frames[i + 1].t * dot(rNext, frames[i + 1].t));
-        frames[i + 1].r = rNext;
-        frames[i + 1].s = normalize(cross(frames[i + 1].t, rNext));
-    }
-
-    const f64 totalArc = std::max(frames.back().arc, 1e-6);
-    const f64 twistRad = params.twistDeg * (kPiD / 180.0);
-
-    auto evalRingPt = [&](size_t fi, Vec2d p2) -> Vec3f {
-        const auto& fr = frames[fi];
-        const f64 frac = fr.arc / totalArc;
-        const f64 sc   = params.scaleStart + (params.scaleEnd - params.scaleStart) * frac;
-        const f64 tw   = twistRad * frac;
-        const f64 ct   = std::cos(tw);
-        const f64 st   = std::sin(tw);
-        const f64 rx   = (p2.x * ct - p2.y * st) * sc;
-        const f64 ry   = (p2.x * st + p2.y * ct) * sc;
-        return (fr.pos + fr.r * rx + fr.s * ry).toFloat();
-    };
-
     std::vector<Vec2f> cornerUvs;
     auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
         const Vec3f n = cross(b - a, c - a);
@@ -805,51 +738,138 @@ bool generateSweep(const SplineCageData& profileCage,
         cornerUvs.push_back(uvc);
     };
 
-    const size_t pathSegs = path.closed ? m : (m - 1);
-    for (size_t pi = 0; pi < profiles2D.size(); ++pi) {
-        const auto& prof = profiles2D[pi];
-        const size_t np  = prof.size();
-        const size_t profSegs = profileClosed[pi] ? np : (np - 1);
+    // Sweep across ALL paths in pathCage (multi-path Sweep + closed-path RMF holonomy twist closure!)
+    for (const auto& path : pathLines) {
+        const size_t m = path.points.size();
+        if (m < 2) continue;
 
-        std::vector<f64> profArc(np + 1, 0.0);
-        for (size_t i = 0; i < profSegs; ++i) {
-            profArc[i + 1] = profArc[i] + length(prof[(i + 1) % np] - prof[i]);
+        struct RmfFrame {
+            Vec3d pos;
+            Vec3d t;
+            Vec3d r;
+            Vec3d s;
+            f64   arc;
+        };
+        std::vector<RmfFrame> frames(m);
+
+        auto calcTangent = [&](size_t i) -> Vec3d {
+            if (path.closed) {
+                const Vec3d prev = path.points[(i + m - 1) % m];
+                const Vec3d next = path.points[(i + 1) % m];
+                return normalize(next - prev);
+            }
+            if (i == 0)     return normalize(path.points[1] - path.points[0]);
+            if (i + 1 == m) return normalize(path.points[m - 1] - path.points[m - 2]);
+            return normalize(path.points[i + 1] - path.points[i - 1]);
+        };
+
+        auto transportRmf = [](const RmfFrame& prev, Vec3d nextPos, Vec3d nextT) -> Vec3d {
+            const Vec3d v1 = nextPos - prev.pos;
+            const f64 c1 = dot(v1, v1);
+            if (c1 < 1e-14) return prev.r;
+            const Vec3d rL = prev.r - v1 * (2.0 * dot(v1, prev.r) / c1);
+            const Vec3d tL = prev.t - v1 * (2.0 * dot(v1, prev.t) / c1);
+            const Vec3d v2 = nextT - tL;
+            const f64 c2 = dot(v2, v2);
+            Vec3d rNext = (c2 > 1e-14) ? (rL - v2 * (2.0 * dot(v2, rL) / c2)) : rL;
+            return normalize(rNext - nextT * dot(rNext, nextT));
+        };
+
+        frames[0].pos = path.points[0];
+        frames[0].t   = calcTangent(0);
+        const Vec3d refUp = (std::abs(frames[0].t.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{1.0, 0.0, 0.0};
+        frames[0].r   = normalize(cross(refUp, frames[0].t));
+        frames[0].s   = normalize(cross(frames[0].t, frames[0].r));
+        frames[0].arc = 0.0;
+
+        for (size_t i = 0; i + 1 < m; ++i) {
+            frames[i + 1].pos = path.points[i + 1];
+            frames[i + 1].t   = calcTangent(i + 1);
+            frames[i + 1].arc = frames[i].arc + length(frames[i + 1].pos - frames[i].pos);
+            frames[i + 1].r   = transportRmf(frames[i], frames[i + 1].pos, frames[i + 1].t);
+            frames[i + 1].s   = normalize(cross(frames[i + 1].t, frames[i + 1].r));
         }
 
-        for (size_t fi = 0; fi < pathSegs; ++fi) {
-            const size_t fj = (fi + 1) % m;
-            const f32 v0 = static_cast<f32>(frames[fi].arc);
-            const f32 v1 = static_cast<f32>(fj == 0 ? (frames.back().arc + length(frames[0].pos - frames.back().pos)) : frames[fj].arc);
+        const f64 closeSegLen = path.closed ? length(frames[0].pos - frames.back().pos) : 0.0;
+        const f64 totalArc    = std::max(frames.back().arc + closeSegLen, 1e-6);
 
-            for (size_t i = 0; i < profSegs; ++i) {
-                const size_t j = (i + 1) % np;
-                const Vec3f p00 = evalRingPt(fi, prof[i]);
-                const Vec3f p10 = evalRingPt(fi, prof[j]);
-                const Vec3f p11 = evalRingPt(fj, prof[j]);
-                const Vec3f p01 = evalRingPt(fj, prof[i]);
-                const f32 u0 = static_cast<f32>(profArc[i]);
-                const f32 u1 = static_cast<f32>(profArc[i + 1]);
-                pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1});
-                pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1});
+        // Closed-path RMF holonomy twist distribution: eliminates any frame-rotation discontinuity across seam (m-1 -> 0)!
+        if (path.closed && m >= 3) {
+            const Vec3d rClose = transportRmf(frames.back(), frames[0].pos, frames[0].t);
+            const f64 cosH = std::clamp(dot(rClose, frames[0].r), -1.0, 1.0);
+            const f64 sinH = dot(cross(rClose, frames[0].r), frames[0].t);
+            const f64 holoAngle = std::atan2(sinH, cosH);
+            if (std::abs(holoAngle) > 1e-6) {
+                for (size_t i = 1; i < m; ++i) {
+                    const f64 a = holoAngle * (frames[i].arc / totalArc);
+                    const f64 ca = std::cos(a), sa = std::sin(a);
+                    const Vec3d rNew = frames[i].r * ca + frames[i].s * sa;
+                    frames[i].r = normalize(rNew);
+                    frames[i].s = normalize(cross(frames[i].t, frames[i].r));
+                }
             }
         }
-    }
 
-    // Optional start/end caps for open paths with closed profiles
-    if (params.capEnds && !path.closed) {
-        std::vector<std::vector<Vec2d>> closedLoops;
+        const f64 twistRad = params.twistDeg * (kPiD / 180.0);
+
+        auto evalRingPt = [&](size_t fi, Vec2d p2) -> Vec3f {
+            const auto& fr = frames[fi];
+            const f64 frac = fr.arc / totalArc;
+            const f64 sc   = params.scaleStart + (params.scaleEnd - params.scaleStart) * frac;
+            const f64 tw   = twistRad * frac;
+            const f64 ct   = std::cos(tw);
+            const f64 st   = std::sin(tw);
+            const f64 rx   = (p2.x * ct - p2.y * st) * sc;
+            const f64 ry   = (p2.x * st + p2.y * ct) * sc;
+            return (fr.pos + fr.r * rx + fr.s * ry).toFloat();
+        };
+
+        const size_t pathSegs = path.closed ? m : (m - 1);
         for (size_t pi = 0; pi < profiles2D.size(); ++pi) {
-            if (profileClosed[pi] && profiles2D[pi].size() >= 3) closedLoops.push_back(profiles2D[pi]);
+            const auto& prof = profiles2D[pi];
+            const size_t np  = prof.size();
+            const size_t profSegs = profileClosed[pi] ? np : (np - 1);
+
+            std::vector<f64> profArc(np + 1, 0.0);
+            for (size_t i = 0; i < profSegs; ++i) {
+                profArc[i + 1] = profArc[i] + length(prof[(i + 1) % np] - prof[i]);
+            }
+
+            for (size_t fi = 0; fi < pathSegs; ++fi) {
+                const size_t fj = (fi + 1) % m;
+                const f32 v0 = static_cast<f32>(frames[fi].arc);
+                const f32 v1 = static_cast<f32>(fj == 0 ? (frames.back().arc + closeSegLen) : frames[fj].arc);
+
+                for (size_t i = 0; i < profSegs; ++i) {
+                    const size_t j = (i + 1) % np;
+                    const Vec3f p00 = evalRingPt(fi, prof[i]);
+                    const Vec3f p10 = evalRingPt(fi, prof[j]);
+                    const Vec3f p11 = evalRingPt(fj, prof[j]);
+                    const Vec3f p01 = evalRingPt(fj, prof[i]);
+                    const f32 u0 = static_cast<f32>(profArc[i]);
+                    const f32 u1 = static_cast<f32>(profArc[i + 1]);
+                    pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1});
+                    pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1});
+                }
+            }
         }
-        std::vector<Vec2d> cVerts;
-        std::vector<u32>   cTris;
-        if (!closedLoops.empty() && triangulatePolygons2D(closedLoops, cVerts, cTris)) {
-            for (size_t t = 0; t + 2 < cTris.size(); t += 3) {
-                const Vec2d a = cVerts[cTris[t + 0]];
-                const Vec2d b = cVerts[cTris[t + 1]];
-                const Vec2d c = cVerts[cTris[t + 2]];
-                pushTri(evalRingPt(0, a), evalRingPt(0, c), evalRingPt(0, b), a.toFloat(), c.toFloat(), b.toFloat());
-                pushTri(evalRingPt(m - 1, a), evalRingPt(m - 1, b), evalRingPt(m - 1, c), a.toFloat(), b.toFloat(), c.toFloat());
+
+        // Optional start/end caps for open paths with closed profiles
+        if (params.capEnds && !path.closed) {
+            std::vector<std::vector<Vec2d>> closedLoops;
+            for (size_t pi = 0; pi < profiles2D.size(); ++pi) {
+                if (profileClosed[pi] && profiles2D[pi].size() >= 3) closedLoops.push_back(profiles2D[pi]);
+            }
+            std::vector<Vec2d> cVerts;
+            std::vector<u32>   cTris;
+            if (!closedLoops.empty() && triangulatePolygons2D(closedLoops, cVerts, cTris)) {
+                for (size_t t = 0; t + 2 < cTris.size(); t += 3) {
+                    const Vec2d a = cVerts[cTris[t + 0]];
+                    const Vec2d b = cVerts[cTris[t + 1]];
+                    const Vec2d c = cVerts[cTris[t + 2]];
+                    pushTri(evalRingPt(0, a), evalRingPt(0, c), evalRingPt(0, b), a.toFloat(), c.toFloat(), b.toFloat());
+                    pushTri(evalRingPt(m - 1, a), evalRingPt(m - 1, b), evalRingPt(m - 1, c), a.toFloat(), b.toFloat(), c.toFloat());
+                }
             }
         }
     }

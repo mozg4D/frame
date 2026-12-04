@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 
 namespace frame::render {
 
@@ -85,6 +86,7 @@ public:
     bool refitMeshBlas(u32 meshIdx, D3D12_GPU_VIRTUAL_ADDRESS vertexVa, u32 vertexCount);
 
     void resetAccumulation();
+    void freeViewport(u32 viewportId);
 
     // Records TLAS update (only when scene changed!), DXR Path Trace, DLSS-RR/SR or A-Trous denoise,
     // and AgX + Modeling Overlay resolve into `vpTargets.colorTex`.
@@ -107,38 +109,48 @@ public:
     static Vec2f computeHaltonJitterPx(u32 sampleIndex);
 
 private:
+    struct PerViewportPtState {
+        PathTracerTargets  targets{};
+        Mat4f              lastViewProj{};
+        Vec3f              lastCamOff{};
+        Vec3d              lastGpuOrigin{};
+        u64                lastStructRev     = 0;
+        u64                lastTransformRev  = 0;
+        u64                lastVisRev        = 0;
+        u64                lastMatRev        = 0;
+        u64                lastLightRev      = 0;
+        u64                lastEnvRev        = 0;
+        u64                lastMeshRev       = 0;
+        u32                lastInstanceCount = 0;
+        u32                lastRenderW       = 0;
+        u32                lastRenderH       = 0;
+        u32                lastOutputW       = 0;
+        u32                lastOutputH       = 0;
+        PathTracerDenoiser lastDenoiser      = PathTracerDenoiser::AutoDlssRR;
+        gpu::DlssQuality   lastDlssQuality   = gpu::DlssQuality::Quality;
+        bool               lastGround        = true;
+        bool               forceReset        = true;
+        u32                sampleIndex       = 0;
+        u32                accumulatedSpp    = 0;
+    };
+
     gpu::Dx12Context* ctx_ = nullptr;
     DxrAccelManager   accel_;
-    PathTracerTargets ptTargets_;
+    std::unordered_map<u32, PerViewportPtState> viewStates_;
 
     gpu::ComPtr<ID3D12PipelineState> psoPathTrace_;
     gpu::ComPtr<ID3D12PipelineState> psoAtrous_;
     gpu::ComPtr<ID3D12PipelineState> psoResolve_;
 
-    // Change-tracking state so cursor hover / selection NEVER restarts accumulation!
-    Mat4f              lastViewProj_{};
-    Vec3f              lastCamOff_{};
-    Vec3d              lastGpuOrigin_{};
-    u64                lastStructRev_    = 0;
-    u64                lastTransformRev_ = 0;
-    u64                lastVisRev_        = 0;
-    u64                lastMatRev_        = 0;
-    u64                lastLightRev_      = 0;
-    u64                lastEnvRev_        = 0;
-    u64                lastMeshRev_       = 0;
-    u32                lastInstanceCount_ = 0;
-    u32                lastRenderW_      = 0;
-    u32                lastRenderH_      = 0;
-    u32                lastOutputW_      = 0;
-    u32                lastOutputH_      = 0;
-    PathTracerDenoiser lastDenoiser_     = PathTracerDenoiser::AutoDlssRR;
-    gpu::DlssQuality   lastDlssQuality_  = gpu::DlssQuality::Quality;
-    bool               lastGround_       = true;
-    bool               forceReset_       = true;
-    bool               tlasBuiltOnce_    = false;
+    // Shared TLAS tracking (updated at most once per frame across all 4 Quad-View / detached viewports!)
+    Vec3d lastTlasGpuOrigin_{};
+    u64   lastTlasStructRev_     = 0;
+    u64   lastTlasTransformRev_  = 0;
+    u64   lastTlasVisRev_        = 0;
+    u64   lastTlasMeshRev_       = 0;
+    u32   lastTlasInstanceCount_ = 0;
+    bool  tlasBuiltOnce_         = false;
 
-    u32              sampleIndex_    = 0;
-    u32              accumulatedSpp_ = 0;
     PathTracerStatus status_{};
 };
 

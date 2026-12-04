@@ -17,6 +17,7 @@ struct UiPush {
     uint  atlasSrv;
     float invWidth;
     float invHeight;
+    uint  baseQuadIdx;
 };
 ConstantBuffer<UiPush> gPush : register(b0);
 
@@ -29,8 +30,9 @@ struct UiVertOut {
 
 [shader("vertex")]
 UiVertOut vsUiQuad(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
+    uint qIdx = gPush.baseQuadIdx + iid;
     StructuredBuffer<UiQuad> quads = ResourceDescriptorHeap[gPush.quadsSrv];
-    UiQuad q = quads[iid];
+    UiQuad q = quads[qIdx];
 
     const float2 corners[6] = {
         float2(0, 0), float2(1, 0), float2(0, 1),
@@ -49,7 +51,7 @@ UiVertOut vsUiQuad(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     o.pos     = float4(ndc, 0.0f, 1.0f);
     o.pxPos   = px;
     o.uv      = uv;
-    o.quadIdx = iid;
+    o.quadIdx = qIdx;
     return o;
 }
 

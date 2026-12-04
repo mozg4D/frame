@@ -86,16 +86,18 @@ inline const char* entityKindBadge(EntityKind k) {
 
 struct SplineNodeData {
     SplineCageData  cage{};
-    bool            isSurfacePatch = false; // If true, evaluates live SplinePatch surface mesh!
-    SplinePatchMode patchMode      = SplinePatchMode::Cad;
-    u32             subdiv         = 6;     // 1..256 (Organic mode)
-    bool            autoLod        = true;
+    bool            isSurfacePatch  = false; // If true, evaluates live SplinePatch surface mesh!
+    SplinePatchMode patchMode       = SplinePatchMode::Cad;
+    u32             subdiv          = 6;     // 1..256 (Organic mode)
+    bool            autoLod         = true;
+    f32             runtimeLodScale = 1.0f;  // Driven by computeAutoLodSubdiv from camera distance
 };
 
 struct SplinePatchParams {
-    SplinePatchMode mode    = SplinePatchMode::Cad;
-    u32             subdiv  = 6;     // 1..256
-    bool            autoLod = true;
+    SplinePatchMode mode            = SplinePatchMode::Cad;
+    u32             subdiv          = 6;     // 1..256
+    bool            autoLod         = true;
+    f32             runtimeLodScale = 1.0f;  // Driven by computeAutoLodSubdiv from camera distance
     PatchUvTable    patchUV{};
     bool            hasPatchUV = false;
 };
@@ -139,37 +141,41 @@ struct InstanceParams {
 };
 
 struct SymmetryParams {
-    u8   axis         = 0;     // Legacy single-axis index (0=X,1=Y,2=Z)
-    bool axisX        = true;  // Simultaneous multi-axis mirror flags (matches web Frame Symmetry!)
-    bool axisY        = false;
-    bool axisZ        = false;
-    bool keepOriginal = true;
-    f64  offset       = 0.0;   // Plane offset along primary axis in local space
+    u8   axis          = 0;     // Legacy single-axis index (0=X,1=Y,2=Z)
+    bool axisX         = true;  // Simultaneous multi-axis mirror flags (matches web Frame Symmetry!)
+    bool axisY         = false;
+    bool axisZ         = false;
+    bool keepOriginal  = true;
+    f64  offset        = 0.0;   // Plane offset along primary axis in local space
+    bool weld          = false; // Snap/weld centerline seam vertices on symmetry plane
+    f64  weldTolerance = 1e-3;
 };
 
 enum class ClonerMode : u8 {
     Grid    = 0,
     Linear  = 1,
     Radial  = 2,
-    Surface = 3, // Area-weighted triangle surface sampling on targetGuid!
+    Surface = 3, // Surface/Vertex/Edge/Poisson sampling on targetGuid (supports Mesh, Generator & Group targets!)
 };
 
 struct ClonerParams {
-    ClonerMode mode          = ClonerMode::Grid;
-    u32        countX        = 3;
-    u32        countY        = 1;
-    u32        countZ        = 3;
+    ClonerMode mode                = ClonerMode::Grid;
+    u32        countX              = 3;
+    u32        countY              = 1;
+    u32        countZ              = 3;
     Vec3d      spacing{2.0, 2.0, 2.0};
-    f64        radius        = 3.0;
-    f64        startAngleDeg = 0.0;
-    f64        endAngleDeg   = 360.0;
-    bool       alignToCircle = true;
-    Guid128    targetGuid{};             // Surface cloner target object
+    f64        radius              = 3.0;
+    f64        startAngleDeg       = 0.0;
+    f64        endAngleDeg         = 360.0;
+    bool       alignToCircle       = true;
+    Guid128    targetGuid{};             // Surface cloner target object (Mesh, Generator or Group)
+    u8         surfaceDistribution = 0u; // 0=Surface(Area), 1=Vertex, 2=Edge, 3=Poisson blue-noise
+    f64        poissonRadius       = 0.0;// Minimum spacing for Poisson mode (0 = auto from area/count)
     Vec3d      randomPos{};              // Random position amplitude (scene units)
     Vec3d      randomAngleDeg{};         // Random Euler rotation amplitude (deg)
     Vec3d      randomScale{};            // Random scale % amplitude (0..100)
-    bool       uniformScale  = true;
-    u32        seed          = 1;
+    bool       uniformScale        = true;
+    u32        seed                = 1;
 };
 
 enum class LightKind : u8 {
@@ -536,10 +542,14 @@ public:
     SplinePhysicsTag&       ensurePhysicsTag(EntityId id);
     void                    removePhysicsTag(EntityId id);
 
-    CurvatureTag*       curvatureTag(EntityId id);
-    const CurvatureTag* curvatureTag(EntityId id) const;
-    CurvatureTag&       ensureCurvatureTag(EntityId id);
-    void                removeCurvatureTag(EntityId id);
+    CurvatureTag*                    curvatureTag(EntityId id);
+    const CurvatureTag*              curvatureTag(EntityId id) const;
+    std::vector<CurvatureTag>*       curvatureTags(EntityId id);
+    const std::vector<CurvatureTag>* curvatureTags(EntityId id) const;
+    CurvatureTag&                    ensureCurvatureTag(EntityId id);
+    CurvatureTag&                    addCurvatureTag(EntityId id, CurvatureTag tag = {});
+    bool                             removeCurvatureTagAt(EntityId id, u32 tagIdx);
+    void                             removeCurvatureTag(EntityId id);
 
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
@@ -555,6 +565,17 @@ public:
     const FrameFieldsStore&         fields() const { return fields_; }
     SceneControlProgramStore&       programs() { return programs_; }
     const SceneControlProgramStore& programs() const { return programs_; }
+    // Sparse per-entity diagnostic/link errors (e.g. FileInstance include cycle or missing file -> red name in Browser!)
+    const std::string* entityError(EntityId id) const {
+        auto it = entityErrors_.find(id.raw);
+        return (it != entityErrors_.end() && !it->second.empty()) ? &it->second : nullptr;
+    }
+    void setEntityError(EntityId id, std::string msg) {
+        if (msg.empty()) entityErrors_.erase(id.raw);
+        else entityErrors_[id.raw] = std::move(msg);
+    }
+    void clearEntityError(EntityId id) { entityErrors_.erase(id.raw); }
+
     std::vector<UnknownHashRecord>&       unknownHashRecords() { return unknownHashRecords_; }
     const std::vector<UnknownHashRecord>& unknownHashRecords() const { return unknownHashRecords_; }
 
@@ -563,7 +584,9 @@ public:
     void setSavedShadingMode(u8 m) { savedShadingMode_ = (m <= 8u) ? m : 2u; }
     u8   savedDisplayUnit() const { return savedDisplayUnit_; }
     void setSavedDisplayUnit(u8 u) { savedDisplayUnit_ = (u <= 6u) ? u : 2u; }
+    bool applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& propertyPath, f64 value, bool boolVal);
     bool applySceneControlWidget(const SceneControlWidget& w);
+    u32  evaluateSceneControlProgram(const SceneControlProgram& prog);
 
     // Keyframed Timeline & Animation System
     AnimationSystem&       animation() { return animation_; }
@@ -571,6 +594,9 @@ public:
 
     // Optional GPU SplinePatch evaluator callback (wired to Dx12SplinePatchGenerator in frame_native!)
     using GpuSplinePatchFn = std::function<bool(const SplineCageData&, const SplinePatchOptions&, CanonicalMesh&)>;
+    using CloneMeshFn      = std::function<u32(u32 srcMeshIndex)>;
+    void setCloneMeshCallback(CloneMeshFn fn) { cloneMeshFn_ = std::move(fn); }
+    u32  cloneMeshIndex(u32 srcMeshIndex) const { return cloneMeshFn_ ? cloneMeshFn_(srcMeshIndex) : srcMeshIndex; }
 
     // Procedural CAD Generator & Tag evaluation -> zero cost when absent!
     bool hasCadGenerators() const {
@@ -585,6 +611,7 @@ public:
     bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                std::vector<u32>& outRebuiltMeshIndices,
                                const GpuSplinePatchFn& gpuPatchFn = {});
+    bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
                            const GpuSplinePatchFn& gpuPatchFn = {});
 
@@ -620,6 +647,9 @@ public:
     void clearIsolate();
 
     // Material & Texture Asset Library (WASM-clean authoring store)
+    bool isDefaultMaterial(u32 materialId) const {
+        return materialId == 0u && !materials_.empty() && materials_[0].name == "Default";
+    }
     u32  addTextureAsset(TextureAssetRecord asset);
     u32  findTextureAssetByGuid(Guid128 guid) const;
     u32  addMaterial(MaterialRecord mat);
@@ -627,6 +657,17 @@ public:
     u32  duplicateMaterialWithUndo(u32 materialId);
     bool deleteMaterialWithUndo(u32 materialId);
     u32  cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> meshes);
+    u32  findIdenticalMaterial(u32 matId, bool includeDefault = true) const;
+    u32  countMaterialUsers(u32 matId) const;
+    u32  beginAutoSplitMaterialEdit(u32 matId,
+                                    std::span<const EntityId> targetEntities,
+                                    std::vector<std::pair<EntityId, u32>>& outBeforeAssigns);
+    void rollbackAutoSplitMaterialEdit(u32 tempMatId,
+                                       std::span<const std::pair<EntityId, u32>> beforeAssigns);
+    u32  commitAutoSplitMaterialEdit(u32 tempMatId,
+                                     u32 origMatId,
+                                     std::span<const std::pair<EntityId, u32>> beforeAssigns);
+    u32  deduplicateMaterialIfIdenticalWithUndo(u32 matId);
     u32  pruneUnusedTextureAssets();
     bool renameMaterialWithUndo(u32 materialId, std::string newName);
     bool setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx);
@@ -791,8 +832,9 @@ private:
 
     std::unordered_map<u32, MorphTag>                     morphTags_;
     std::unordered_map<u32, SplinePhysicsTag>             physicsTags_;
-    std::unordered_map<u32, CurvatureTag>                 curvatureTags_;
+    std::unordered_map<u32, std::vector<CurvatureTag>>    curvatureTags_;
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
+    std::unordered_map<u32, std::string>                  entityErrors_;
 
     SceneDocStore                  doc_;
     AuthorDataStore                authorData_;
@@ -803,6 +845,7 @@ private:
     u8                             savedDisplayUnit_ = 2u; // Millimeters
 
     std::span<const CanonicalMesh> surfaceClonerMeshes_{};
+    CloneMeshFn                    cloneMeshFn_;
     AnimationSystem animation_;
     u64             cadGeneratorRevision_   = 1;
     u64             lastCadEvalGenRev_      = 0;

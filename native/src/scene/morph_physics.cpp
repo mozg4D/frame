@@ -151,6 +151,25 @@ bool MorphTag::removePose(u32 poseIdx) {
     return true;
 }
 
+bool MorphTag::renamePose(u32 poseIdx, std::string newName) {
+    if (poseIdx >= poses.size() || newName.empty()) return false;
+    poses[poseIdx].name = std::move(newName);
+    ++evalRevision;
+    return true;
+}
+
+bool MorphTag::reorderPose(u32 fromIdx, u32 toIdx) {
+    if (fromIdx >= poses.size() || toIdx >= poses.size() || fromIdx == toIdx) return false;
+    MorphPose item = std::move(poses[fromIdx]);
+    poses.erase(poses.begin() + static_cast<ptrdiff_t>(fromIdx));
+    poses.insert(poses.begin() + static_cast<ptrdiff_t>(toIdx), std::move(item));
+    if (activePoseIndex == fromIdx) activePoseIndex = toIdx;
+    else if (fromIdx < activePoseIndex && toIdx >= activePoseIndex) --activePoseIndex;
+    else if (fromIdx > activePoseIndex && toIdx <= activePoseIndex) ++activePoseIndex;
+    ++evalRevision;
+    return true;
+}
+
 bool MorphTag::setPoseWeight(u32 poseIdx, f64 weightPct) {
     if (poseIdx >= poses.size() || !std::isfinite(weightPct)) return false;
     poses[poseIdx].weight = std::clamp(weightPct, -200.0, 200.0);
@@ -505,7 +524,8 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec) {
     std::vector<f64> invM(nv, 0.0);
 
     for (size_t i = 0; i < nv; ++i) {
-        const f64 m = (i < vertexMasses.size()) ? vertexMasses[i] : 1.0;
+        const f64 baseM = (i < vertexMasses.size()) ? vertexMasses[i] : 1.0;
+        const f64 m = (baseM <= 1e-9) ? 0.0 : (baseM * std::max(vertexMass, 1e-4));
         if (m <= 1e-9) {
             cur[i]     = cage.vertices[i].pos;
             prevPos[i] = cur[i];
@@ -542,7 +562,27 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec) {
         solveDist(stretchConstraints);
         solveDist(bendConstraints);
 
-        // GroundY and Sphere/Capsule colliders
+        // GroundY, Sphere/Capsule, and exact Triangle-Mesh colliders
+        auto closestPtOnTri = [](Vec3d p, Vec3d a, Vec3d b, Vec3d c) -> Vec3d {
+            const Vec3d ab = b - a, ac = c - a, ap = p - a;
+            const f64 d1 = dot(ab, ap), d2 = dot(ac, ap);
+            if (d1 <= 0.0 && d2 <= 0.0) return a;
+            const Vec3d bp = p - b;
+            const f64 d3 = dot(ab, bp), d4 = dot(ac, bp);
+            if (d3 >= 0.0 && d4 <= d3) return b;
+            const f64 vc = d1 * d4 - d3 * d2;
+            if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) return a + ab * (d1 / (d1 - d3));
+            const Vec3d cp = p - c;
+            const f64 d5 = dot(ab, cp), d6 = dot(ac, cp);
+            if (d6 >= 0.0 && d5 <= d6) return c;
+            const f64 vb = d5 * d2 - d1 * d6;
+            if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) return a + ac * (d2 / (d2 - d6));
+            const f64 va = d3 * d6 - d5 * d4;
+            if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+            const f64 denom = 1.0 / std::max(va + vb + vc, 1e-12);
+            return a + ab * (vb * denom) + ac * (vc * denom);
+        };
+
         for (size_t i = 0; i < nv; ++i) {
             if (invM[i] <= 0.0) continue;
             if (hasGroundY && cur[i].y < groundY) {
@@ -567,6 +607,30 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec) {
                     if (l < col.radius) {
                         const Vec3d n = (l > 1e-9) ? (d * (1.0 / l)) : Vec3d{0.0, 1.0, 0.0};
                         cur[i] = closest + n * col.radius;
+                    }
+                }
+            }
+            for (const auto& mc : meshColliders) {
+                const f64 m = std::max(mc.margin, 1e-4);
+                if (cur[i].x < mc.boxMin.x - m || cur[i].x > mc.boxMax.x + m ||
+                    cur[i].y < mc.boxMin.y - m || cur[i].y > mc.boxMax.y + m ||
+                    cur[i].z < mc.boxMin.z - m || cur[i].z > mc.boxMax.z + m) continue;
+                f64 bestD2 = 1e30;
+                Vec3d bestCp{}, bestN{0.0, 1.0, 0.0};
+                for (const auto& tr : mc.tris) {
+                    const Vec3d cp = closestPtOnTri(cur[i], tr.a, tr.b, tr.c);
+                    const Vec3d diff = cur[i] - cp;
+                    const f64 d2 = dot(diff, diff);
+                    if (d2 < bestD2) {
+                        bestD2 = d2;
+                        bestCp = cp;
+                        bestN  = tr.n;
+                    }
+                }
+                if (bestD2 < 1e29) {
+                    const f64 signedD = dot(cur[i] - bestCp, bestN);
+                    if (signedD < m && bestD2 < (m * 4.0) * (m * 4.0)) {
+                        cur[i] = bestCp + bestN * m;
                     }
                 }
             }
@@ -595,11 +659,16 @@ bool CurvatureTag::applyLiveRetopology(CanonicalMesh& targetMesh) {
     cad::RetopoParams rp{};
     rp.targetRatio       = angRatio;
     rp.curvatureWeight   = 2.5f;
+    rp.maxDeviation      = std::max(deviation, 0.0);
+    rp.smoothRadius      = std::max(smooth, 0.0);
     rp.preserveHardEdges = true;
     rp.preserveBoundary  = true;
-    rp.smoothIterations  = smooth > 1e-5 ? 2u : 0u;
+    rp.smoothIterations  = smooth > 1e-5 ? std::clamp<u32>(static_cast<u32>(std::ceil(smooth * 12.0)), 1u, 6u) : 0u;
     CanonicalMesh out{};
-    if (cad::retopologizeQem(sourceBackup, rp, out) && !out.indices.empty()) {
+    const bool ok = !maskedFaces.empty()
+                        ? cad::retopologizeSelectedFaces(sourceBackup, maskedFaces, rp, out)
+                        : cad::retopologizeQem(sourceBackup, rp, out);
+    if (ok && !out.indices.empty()) {
         targetMesh = std::move(out);
         return true;
     }

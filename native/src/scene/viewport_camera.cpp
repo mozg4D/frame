@@ -210,11 +210,81 @@ std::array<f64, 8> ViewportCamera::toHashCameraArray(f64 sceneToMmScale) const {
     };
 }
 
-bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals, f64 mmToSceneScale) {
+std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
+                                                         u8 webShading0,
+                                                         u8 activeView,
+                                                         bool singleView) const {
+    // Exact index.html:41346-41357 canonical 27-Float64 K::camera layout:
+    // [0] yaw (web Z-reflected -> -yaw_), [1] pitch, [2] zoom (>0), [3] panX, [4] panY,
+    // [5..7] orbitPivot_mm, [8..10] eyeWorld_mm, [11] orbitDepth_mm (>0),
+    // [12..14] Top (panX, panY, halfH_mm), [15..17] Front, [18..20] Right,
+    // [21] activeView (0..3), [22] single (0/1), [23..26] viewShadings[0..3] (0..8)
+    const f64 distMm  = std::max(distance_ * sceneToMmScale, 1e-3);
+    const f64 orthoMm = std::max(orthoHalfHeight_ * sceneToMmScale, 1e-3);
+    const u8  s0      = std::min<u8>(webShading0, 8u);
+    return {
+        -yaw_,
+        pitch_,
+        1.0,
+        0.0,
+        0.0,
+        target_.x * sceneToMmScale,
+        target_.y * sceneToMmScale,
+        target_.z * sceneToMmScale,
+        positionWorld_.x * sceneToMmScale,
+        positionWorld_.y * sceneToMmScale,
+        positionWorld_.z * sceneToMmScale,
+        distMm,
+        target_.x * sceneToMmScale, -target_.z * sceneToMmScale, orthoMm,
+        target_.z * sceneToMmScale,  target_.y * sceneToMmScale, orthoMm,
+        target_.x * sceneToMmScale,  target_.y * sceneToMmScale, orthoMm,
+        static_cast<f64>(std::min<u8>(activeView, 3u)),
+        singleView ? 1.0 : 0.0,
+        static_cast<f64>(s0),
+        3.0, // isoparms
+        3.0, // isoparms
+        3.0  // isoparms
+    };
+}
+
+bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
+                                         f64 mmToSceneScale,
+                                         u8* outWebShading0,
+                                         u8* outActiveView,
+                                         bool* outSingleView) {
     if (vals.size() < 6) return false;
-    for (size_t i = 0; i < std::min<size_t>(vals.size(), 8u); ++i) {
-        if (!std::isfinite(vals[i])) return false;
+    for (f64 v : vals) {
+        if (!std::isfinite(v)) return false;
     }
+
+    // Canonical web index.html format: 12, 23, or 27 Float64s!
+    if (vals.size() == 12 || vals.size() == 23 || vals.size() == 27) {
+        const Vec3d pivot{vals[5] * mmToSceneScale, vals[6] * mmToSceneScale, vals[7] * mmToSceneScale};
+        const Vec3d eye{vals[8] * mmToSceneScale, vals[9] * mmToSceneScale, vals[10] * mmToSceneScale};
+        const Vec3d off = eye - pivot;
+        const f64 dist  = length(off);
+        if (dist > 1e-6) {
+            const f64 pitch = std::asin(std::clamp(off.y / dist, -1.0, 1.0));
+            const f64 yaw   = std::atan2(off.x, off.z);
+            setTargetAndAngles(pivot, yaw, pitch, dist);
+        } else {
+            const f64 fallbackDist = std::max(vals[11] * mmToSceneScale, 0.05);
+            setTargetAndAngles(pivot, -vals[0], vals[1], fallbackDist);
+        }
+        if (vals.size() >= 23) {
+            if (vals[14] > 1e-6) orthoHalfHeight_ = std::clamp(vals[14] * mmToSceneScale, 0.002, 5e5);
+            if (outActiveView) *outActiveView = static_cast<u8>(std::clamp<i64>(std::llround(vals[21]), 0, 3));
+            if (outSingleView) *outSingleView = (vals[22] > 0.5);
+        }
+        if (vals.size() == 27 && outWebShading0) {
+            *outWebShading0 = static_cast<u8>(std::clamp<i64>(std::llround(vals[23]), 0, 8));
+        }
+        hasPrev_ = false;
+        recomputePose();
+        return true;
+    }
+
+    // Legacy native 6/8-Float64 format
     const Vec3d tgt{vals[0] * mmToSceneScale, vals[1] * mmToSceneScale, vals[2] * mmToSceneScale};
     const f64 dist = std::max(vals[5] * mmToSceneScale, 0.05);
     setTargetAndAngles(tgt, vals[3], vals[4], dist);

@@ -53,6 +53,8 @@ struct MorphTag {
     u32  addPoseFromPolygon(const CanonicalMesh& posedMesh, const std::string& name, MorphInterp interp = MorphInterp::Linear);
     u32  addPoseFromSpline(const SplineCageData& posedCage, const std::string& name, MorphInterp interp = MorphInterp::Linear);
     bool removePose(u32 poseIdx);
+    bool renamePose(u32 poseIdx, std::string newName);
+    bool reorderPose(u32 fromIdx, u32 toIdx);
     bool setPoseWeight(u32 poseIdx, f64 weightPct);
     bool setPoseWeightByName(const std::string& name, f64 weightPct);
     bool setPoseInterp(u32 poseIdx, MorphInterp interp);
@@ -81,6 +83,14 @@ struct PhysicsCollider {
     f64   radius = 0.2;
 };
 
+struct PhysicsMeshCollider {
+    struct Tri { Vec3d a, b, c, n; };
+    Vec3d            boxMin{+1e30, +1e30, +1e30};
+    Vec3d            boxMax{-1e30, -1e30, -1e30};
+    f64              margin = 0.015;
+    std::vector<Tri> tris;
+};
+
 struct SplinePhysicsTag {
     bool                         enabled         = false;
     Vec3d                        gravity{0.0, -9.81, 0.0};
@@ -89,11 +99,13 @@ struct SplinePhysicsTag {
     f64                          stretchStiff    = 0.95;
     f64                          bendStiff       = 0.35;
     f64                          followStiff     = 0.06;
+    f64                          vertexMass      = 1.0;  // Default dynamic vertex mass scale
     bool                         hasGroundY      = true;
     f64                          groundY         = 0.0;
     std::vector<f64>             vertexMasses;   // 0 = pinned/kinematic, >0 = dynamic
     std::vector<PhysicsCollider> colliders;
-    std::vector<Guid128>         colliderEntityGuids; // Bound scene entities projected as dynamic sphere colliders!
+    std::vector<PhysicsMeshCollider> meshColliders; // Runtime-populated transformed triangle colliders!
+    std::vector<Guid128>         colliderEntityGuids; // Bound scene entities projected as dynamic mesh/sphere colliders!
 
     // Runtime simulation state (initialized from rest cage on first step or reset)
     bool                         initialized = false;

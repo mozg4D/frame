@@ -221,18 +221,31 @@ void Win32Window::updateEdgePointerLock(bool gestureHeld) {
     }
     if (!rawMouseReg_) return;
 
+    // Query Windows Control Panel pointer speed multiplier (1..20 -> exact Windows gain curve)
+    // so screen-edge raw HID deltas preserve the user's platform mouse acceleration feel!
+    int winSpeed = 10;
+    SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &winSpeed, 0);
+    static constexpr f32 kWinSpeedTable[21] = {
+        0.03125f, 0.03125f, 0.0625f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f,
+        1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f
+    };
+    const int idx = std::clamp(winSpeed, 1, 20);
+    platformMouseGain_ = kWinSpeedTable[idx] * std::max(dpiScale_, 1.0f);
+
     RECT rc{};
     GetWindowRect(hwnd_, &rc);
     ClipCursor(&rc);
     ShowCursor(FALSE);
-    pointerLocked_ = true;
+    pointerLocked_    = true;
+    skipFirstRawWarp_ = true;
 }
 
 void Win32Window::releasePointerLock() {
     if (!pointerLocked_) return;
     ClipCursor(nullptr);
     ShowCursor(TRUE);
-    pointerLocked_ = false;
+    pointerLocked_    = false;
+    skipFirstRawWarp_ = false;
 }
 
 bool Win32Window::showOpenHashDialog(HWND owner, std::filesystem::path& outPath) {
@@ -467,14 +480,144 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
                     const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
                     if (raw->header.dwType == RIM_TYPEMOUSE && (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
-                        input_.mouseDeltaX += static_cast<f32>(raw->data.mouse.lLastX);
-                        input_.mouseDeltaY += static_cast<f32>(raw->data.mouse.lLastY);
+                        f32 rx = static_cast<f32>(raw->data.mouse.lLastX);
+                        f32 ry = static_cast<f32>(raw->data.mouse.lLastY);
+                        // Filter one initial large centre-warp spike on lock engage while preserving genuine small motion
+                        if (skipFirstRawWarp_) {
+                            skipFirstRawWarp_ = false;
+                            if (std::abs(rx) > 64.0f || std::abs(ry) > 64.0f) return 0;
+                        }
+                        // Mild platform-consistent velocity acceleration matching Windows Enhance Pointer Precision
+                        const f32 mag = std::sqrt(rx * rx + ry * ry);
+                        const f32 eppBoost = (mag > 4.0f) ? std::min(2.25f, 1.0f + (mag - 4.0f) * 0.045f) : 1.0f;
+                        const f32 scale = platformMouseGain_ * eppBoost;
+                        input_.mouseDeltaX += rx * scale;
+                        input_.mouseDeltaY += ry * scale;
                         if (raw->data.mouse.lLastX != 0 || raw->data.mouse.lLastY != 0) input_.dragged = true;
                     }
                 }
             }
         }
         return 0;
+    }
+
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+    case WM_POINTERCAPTURECHANGED: {
+        const UINT32 pid = GET_POINTERID_WPARAM(wp);
+        POINTER_INPUT_TYPE ptType = PT_POINTER;
+        if (!GetPointerType(pid, &ptType) || ptType != PT_TOUCH) break;
+
+        POINT scrPt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd_, &scrPt);
+        const f32 cx = static_cast<f32>(scrPt.x);
+        const f32 cy = static_cast<f32>(scrPt.y);
+
+        auto activeCount = [&]() -> int {
+            return (touchContacts_[0].active ? 1 : 0) + (touchContacts_[1].active ? 1 : 0);
+        };
+
+        if (msg == WM_POINTERDOWN) {
+            int slot = -1;
+            for (int i = 0; i < 2; ++i) {
+                if (touchContacts_[i].active && touchContacts_[i].id == pid) { slot = i; break; }
+            }
+            if (slot < 0) {
+                for (int i = 0; i < 2; ++i) {
+                    if (!touchContacts_[i].active) { slot = i; break; }
+                }
+            }
+            if (slot >= 0) {
+                touchContacts_[slot] = {pid, cx, cy, true};
+            }
+            const int cnt = activeCount();
+            if (cnt == 1) {
+                input_.touchActive     = true;
+                input_.touchPanning    = false;
+                input_.leftDown        = true;
+                input_.leftJustPressed = true;
+                input_.dragged         = false;
+                input_.pressStartX     = cx;
+                input_.pressStartY     = cy;
+                input_.mouseX          = cx;
+                input_.mouseY          = cy;
+            } else if (cnt == 2) {
+                // Transition smoothly from 1-finger touch to 2-finger pinch + pan (suppress spurious leftClick)
+                if (input_.leftDown) {
+                    input_.leftDown         = false;
+                    input_.leftJustReleased = true;
+                    input_.dragged          = true;
+                }
+                input_.touchActive  = true;
+                input_.touchPanning = true;
+                prevPinchMidX_ = 0.5f * (touchContacts_[0].x + touchContacts_[1].x);
+                prevPinchMidY_ = 0.5f * (touchContacts_[0].y + touchContacts_[1].y);
+                const f32 dx = touchContacts_[1].x - touchContacts_[0].x;
+                const f32 dy = touchContacts_[1].y - touchContacts_[0].y;
+                prevPinchDist_ = std::max(std::sqrt(dx * dx + dy * dy), 1.0f);
+                input_.mouseX = prevPinchMidX_;
+                input_.mouseY = prevPinchMidY_;
+            }
+            return 0;
+        } else if (msg == WM_POINTERUPDATE) {
+            for (int i = 0; i < 2; ++i) {
+                if (touchContacts_[i].active && touchContacts_[i].id == pid) {
+                    touchContacts_[i].x = cx;
+                    touchContacts_[i].y = cy;
+                    break;
+                }
+            }
+            const int cnt = activeCount();
+            if (cnt == 1 && input_.leftDown) {
+                input_.mouseDeltaX += (cx - input_.mouseX);
+                input_.mouseDeltaY += (cy - input_.mouseY);
+                input_.mouseX = cx;
+                input_.mouseY = cy;
+                const f32 dx = cx - input_.pressStartX;
+                const f32 dy = cy - input_.pressStartY;
+                if (dx * dx + dy * dy > 36.0f) input_.dragged = true;
+            } else if (cnt == 2) {
+                input_.touchPanning = true;
+                const f32 midX = 0.5f * (touchContacts_[0].x + touchContacts_[1].x);
+                const f32 midY = 0.5f * (touchContacts_[0].y + touchContacts_[1].y);
+                const f32 dx   = touchContacts_[1].x - touchContacts_[0].x;
+                const f32 dy   = touchContacts_[1].y - touchContacts_[0].y;
+                const f32 dist = std::max(std::sqrt(dx * dx + dy * dy), 1.0f);
+                input_.touchPanDeltaX += (midX - prevPinchMidX_);
+                input_.touchPanDeltaY += (midY - prevPinchMidY_);
+                if (prevPinchDist_ > 4.0f && dist > 4.0f) {
+                    const f32 ratio = dist / prevPinchDist_;
+                    if (std::abs(ratio - 1.0f) > 0.002f) {
+                        input_.wheelDelta += std::log2(ratio) * 6.0f;
+                    }
+                }
+                prevPinchMidX_ = midX;
+                prevPinchMidY_ = midY;
+                prevPinchDist_ = dist;
+                input_.mouseX  = midX;
+                input_.mouseY  = midY;
+            }
+            return 0;
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                if (touchContacts_[i].active && touchContacts_[i].id == pid) {
+                    touchContacts_[i].active = false;
+                    break;
+                }
+            }
+            const int cnt = activeCount();
+            if (cnt < 2) input_.touchPanning = false;
+            if (cnt == 0) {
+                if (input_.leftDown) {
+                    input_.leftJustReleased = true;
+                    if (!input_.dragged) input_.leftClicked = true;
+                    input_.leftDown = false;
+                }
+                input_.touchActive = false;
+            }
+            return 0;
+        }
     }
 
     case WM_MOUSEMOVE: {
@@ -518,14 +661,17 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_LBUTTONUP:
+        releasingCapture_ = true;
         ReleaseCapture();
+        releasingCapture_ = false;
         releasePointerLock();
         input_.leftJustReleased = true;
         input_.altDown          = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown         = (wp & MK_CONTROL) != 0;
         input_.shiftDown        = (wp & MK_SHIFT) != 0;
         if (input_.leftDown && !input_.dragged) input_.leftClicked = true;
-        input_.leftDown = false;
+        input_.leftDown    = false;
+        input_.touchActive = false;
         return 0;
 
     case WM_RBUTTONDOWN:
@@ -543,7 +689,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_RBUTTONUP:
+        releasingCapture_ = true;
         ReleaseCapture();
+        releasingCapture_ = false;
         releasePointerLock();
         input_.rightJustReleased = true;
         if (input_.rightDown && !input_.dragged) input_.rightClicked = true;
@@ -565,7 +713,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_MBUTTONUP:
+        releasingCapture_ = true;
         ReleaseCapture();
+        releasingCapture_ = false;
         releasePointerLock();
         input_.middleJustReleased = true;
         if (input_.middleDown && !input_.dragged) input_.middleClicked = true;
@@ -635,10 +785,27 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.keyReleased = static_cast<u32>(wp);
         break;
 
+    case WM_SETFOCUS:
+        input_.focusGained = true;
+        break;
+
     case WM_KILLFOCUS:
         releasePointerLock();
         input_.leftDown = input_.rightDown = input_.middleDown = false;
         input_.altDown = input_.ctrlDown = input_.shiftDown = false;
+        input_.touchActive = input_.touchPanning = false;
+        touchContacts_[0].active = touchContacts_[1].active = false;
+        input_.focusLost = true;
+        break;
+
+    case WM_CAPTURECHANGED:
+        if (!releasingCapture_ && reinterpret_cast<HWND>(lp) != hwnd_) {
+            releasePointerLock();
+            if (input_.leftDown || input_.rightDown || input_.middleDown) {
+                input_.leftDown = input_.rightDown = input_.middleDown = false;
+                input_.focusLost = true;
+            }
+        }
         break;
 
     default:

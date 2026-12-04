@@ -1324,6 +1324,66 @@ SurfSample evalOrgTriCpu(const Vec3f c0[4], const Vec3f c1[4], const Vec3f c2[4]
     return {pos, safeNorm(rawN) * flipSign};
 }
 
+SurfSample evalOrgDigonCpu(const Vec3f c0[4], const Vec3f c1[4], f32 uIn, f32 vIn, f32 flipSign) {
+    const f32 u = std::clamp(uIn, 0.0f, 1.0f);
+    const f32 v = std::clamp(vIn, 0.0f, 1.0f);
+    // Edge 1 runs reversed from end back to start, so evaluate c1 at (1 - u)
+    const Vec3f pA = bezEval(c0[0], c0[1], c0[2], c0[3], u);
+    const Vec3f pB = bezEval(c1[0], c1[1], c1[2], c1[3], 1.0f - u);
+    const Vec3f dA = bezDeriv(c0[0], c0[1], c0[2], c0[3], u);
+    const Vec3f dB = -bezDeriv(c1[0], c1[1], c1[2], c1[3], 1.0f - u);
+    const Vec3f pos = pA * (1.0f - v) + pB * v;
+    const Vec3f du  = dA * (1.0f - v) + dB * v;
+    const Vec3f dv  = pB - pA;
+    Vec3f n = cross(du, dv) * flipSign;
+    if (dot(n, n) < 1e-18f) n = Vec3f{0.0f, 1.0f, 0.0f};
+    return {pos, safeNorm(n)};
+}
+
+SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign) {
+    // Charrot-Gregory smooth 5-sided Organic patch matching csOrganicEval in spline_rmf_ribbon.slang
+    auto evalPos = [&](f32 px, f32 py) -> Vec3f {
+        f32 d[5]{};
+        for (int k = 0; k < 5; ++k) {
+            const int nk = (k + 1) % 5;
+            const f32 ex = kPentVX[nk] - kPentVX[k];
+            const f32 ey = kPentVY[nk] - kPentVY[k];
+            const f32 eLen = std::max(std::sqrt(ex * ex + ey * ey), 1e-6f);
+            // Inward perpendicular distance from edge k
+            d[k] = std::max(0.0f, (-(px - kPentVX[k]) * ey + (py - kPentVY[k]) * ex) / eLen);
+        }
+        Vec3f acc{0.0f, 0.0f, 0.0f};
+        f32 wSum = 0.0f;
+        for (int k = 0; k < 5; ++k) {
+            const int prev = (k + 4) % 5;
+            const int e1 = (k + 1) % 5;
+            const int e2 = (k + 2) % 5;
+            const int e3 = (k + 3) % 5;
+            const f32 num = d[e1] * d[e2] * d[e3];
+            const f32 w   = num * num;
+            const f32 u   = std::clamp(d[prev] / std::max(d[prev] + d[e1], 1e-6f), 0.0f, 1.0f);
+            const f32 v   = std::clamp(d[k] / std::max(d[k] + d[e2], 1e-6f), 0.0f, 1.0f);
+            const Vec3f cA = bezEval(ec[k][0], ec[k][1], ec[k][2], ec[k][3], u);
+            const Vec3f cB = bezEval(ec[prev][0], ec[prev][1], ec[prev][2], ec[prev][3], 1.0f - v);
+            const Vec3f corner = ec[k][0];
+            const Vec3f rK = cA + cB - corner;
+            acc = acc + rK * w;
+            wSum += w;
+        }
+        if (wSum > 1e-18f) return acc * (1.0f / wSum);
+        Vec3f avg{0.0f, 0.0f, 0.0f};
+        for (int k = 0; k < 5; ++k) avg = avg + ec[k][0];
+        return avg * 0.2f;
+    };
+    const Vec3f p = evalPos(x, y);
+    const f32 eps = 1e-3f;
+    const Vec3f dpX = evalPos(x + eps, y) - evalPos(x - eps, y);
+    const Vec3f dpY = evalPos(x, y + eps) - evalPos(x, y - eps);
+    Vec3f n = cross(dpX, dpY) * flipSign;
+    if (dot(n, n) < 1e-18f) n = Vec3f{0.0f, 1.0f, 0.0f};
+    return {p, safeNorm(n)};
+}
+
 } // namespace
 
 bool evaluateSplinePatch(const SplineCageData& cage,
@@ -1509,11 +1569,19 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     }
                 }
             } else if (sides == 5) {
-                const u32 vC = pushVertex(evalPentGregory(pkt, 0.0f, 0.0f), evalPentMVC(0.0f, 0.0f, cUV), false);
+                Vec3f oPent[5][4];
+                if (isOrganic) {
+                    for (int k = 0; k < 5; ++k) loadOrientedEdgeCP(cage, loop[k], oPent[k]);
+                }
+                auto evalPentSample = [&](f32 px, f32 py) -> SurfSample {
+                    return isOrganic ? evalOrgPentCpu(oPent, px, py, flip ? -1.0f : 1.0f)
+                                     : evalPentGregory(pkt, px, py);
+                };
+                const u32 vC = pushVertex(evalPentSample(0.0f, 0.0f), evalPentMVC(0.0f, 0.0f, cUV), false);
                 if (subdiv == 1) {
                     u32 cv[5]{};
                     for (int k = 0; k < 5; ++k) {
-                        cv[k] = pushVertex(evalPentGregory(pkt, kPentVX[k], kPentVY[k]),
+                        cv[k] = pushVertex(evalPentSample(kPentVX[k], kPentVY[k]),
                                            evalPentMVC(kPentVX[k], kPentVY[k], cUV), true);
                     }
                     for (int k = 0; k < 5; ++k) {
@@ -1541,7 +1609,7 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                                 const f32 ft = static_cast<f32>(t) / static_cast<f32>(M);
                                 const f32 x = (1.0f - fs) * (1.0f - ft) * kPentVX[k] + fs * (1.0f - ft) * mX[k] + (1.0f - fs) * ft * mX[prev];
                                 const f32 y = (1.0f - fs) * (1.0f - ft) * kPentVY[k] + fs * (1.0f - ft) * mY[k] + (1.0f - fs) * ft * mY[prev];
-                                g[t * m1 + s] = pushVertex(evalPentGregory(pkt, x, y), evalPentMVC(x, y, cUV), t == 0 || s == 0);
+                                g[t * m1 + s] = pushVertex(evalPentSample(x, y), evalPentMVC(x, y, cUV), t == 0 || s == 0);
                             }
                         }
                         for (u32 t = 0; t < M; ++t) {
@@ -1572,7 +1640,7 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                                 const f32 f = static_cast<f32>(j) / static_cast<f32>(segs);
                                 const f32 x = sc * (kPentVX[k] + (kPentVX[nk] - kPentVX[k]) * f);
                                 const f32 y = sc * (kPentVY[k] + (kPentVY[nk] - kPentVY[k]) * f);
-                                ring.verts.push_back(pushVertex(evalPentGregory(pkt, x, y), evalPentMVC(x, y, cUV), r == R));
+                                ring.verts.push_back(pushVertex(evalPentSample(x, y), evalPentMVC(x, y, cUV), r == R));
                             }
                         }
                         rings.push_back(std::move(ring));
@@ -1603,6 +1671,15 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     }
                 }
             } else if (sides == 2) {
+                Vec3f oDig0[4], oDig1[4];
+                if (isOrganic) {
+                    loadOrientedEdgeCP(cage, loop[0], oDig0);
+                    loadOrientedEdgeCP(cage, loop[1], oDig1);
+                }
+                auto evalDigSample = [&](f32 u, f32 v) -> SurfSample {
+                    return isOrganic ? evalOrgDigonCpu(oDig0, oDig1, u, v, flip ? -1.0f : 1.0f)
+                                     : evalDigonGregory(pkt, u, v);
+                };
                 const u32 M = std::max(2u, (subdiv + 1u) / 2u);
                 auto uvDig = [&](f32 u, f32 v) -> Vec2f {
                     if (cUV.size() >= 4) {
@@ -1616,10 +1693,10 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                         cUV[0].y + (cUV[1].y - cUV[0].y) * u + (v - 0.5f) * 0.25f * std::sin(kPiF * u)
                     };
                 };
-                const u32 vStart = pushVertex(evalDigonGregory(pkt, 0.0f, 0.5f), uvDig(0.0f, 0.5f), true);
-                const u32 vEnd   = pushVertex(evalDigonGregory(pkt, 1.0f, 0.5f), uvDig(1.0f, 0.5f), true);
+                const u32 vStart = pushVertex(evalDigSample(0.0f, 0.5f), uvDig(0.0f, 0.5f), true);
+                const u32 vEnd   = pushVertex(evalDigSample(1.0f, 0.5f), uvDig(1.0f, 0.5f), true);
                 if (subdiv == 1) {
-                    const u32 vm = pushVertex(evalDigonGregory(pkt, 0.5f, 0.5f), uvDig(0.5f, 0.5f), false);
+                    const u32 vm = pushVertex(evalDigSample(0.5f, 0.5f), uvDig(0.5f, 0.5f), false);
                     emitTri(vStart, vEnd, vm, flip, 4u);
                 } else {
                     std::vector<std::vector<u32>> cols;
@@ -1629,7 +1706,7 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                         const f32 u = static_cast<f32>(i) / static_cast<f32>(subdiv);
                         for (u32 j = 0; j <= M; ++j) {
                             const f32 v = static_cast<f32>(j) / static_cast<f32>(M);
-                            col[j] = pushVertex(evalDigonGregory(pkt, u, v), uvDig(u, v), j == 0 || j == M);
+                            col[j] = pushVertex(evalDigSample(u, v), uvDig(u, v), j == 0 || j == M);
                         }
                         cols.push_back(std::move(col));
                     }
@@ -1706,6 +1783,134 @@ bool evaluateSplinePatch(const SplineCageData& cage,
         return false;
     }
     outMesh.recomputeBounds();
+    return true;
+}
+
+bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
+                                      const SplinePatchOptions& options,
+                                      std::span<const u32> changedVerts,
+                                      CanonicalMesh& inOutMesh) {
+    if (changedVerts.empty()) return false;
+    const std::vector<SplineCell> cells = resolveSplineCells(cage);
+    const size_t existingTriCount = inOutMesh.indices.size() / 3u;
+    if (cells.empty() || existingTriCount == 0 || inOutMesh.triCellIds.size() != existingTriCount) {
+        return evaluateSplinePatch(cage, options, inOutMesh);
+    }
+
+    // Collect cells incident to any changed control vertex
+    std::unordered_set<u32> changedSet(changedVerts.begin(), changedVerts.end());
+    std::vector<u32> incidentCellIds;
+    std::unordered_set<u32> incidentSet;
+    for (u32 ci = 0; ci < static_cast<u32>(cells.size()); ++ci) {
+        bool touches = false;
+        for (const auto& lp : cells[ci].loops) {
+            for (const auto& er : lp) {
+                if (er.edge < cage.segments.size()) {
+                    const auto& seg = cage.segments[er.edge];
+                    if (changedSet.contains(seg.a) || changedSet.contains(seg.b)) {
+                        touches = true;
+                        break;
+                    }
+                }
+            }
+            if (touches) break;
+        }
+        if (touches) {
+            incidentCellIds.push_back(ci);
+            incidentSet.insert(ci);
+        }
+    }
+    if (incidentCellIds.empty() || incidentCellIds.size() >= cells.size()) {
+        return evaluateSplinePatch(cage, options, inOutMesh);
+    }
+
+    // Build a partial cage containing ONLY incident cells and evaluate them
+    SplineCageData partialCage = cage;
+    partialCage.sourceCells.clear();
+    partialCage.sourceCells.reserve(incidentCellIds.size());
+    for (u32 ci : incidentCellIds) partialCage.sourceCells.push_back(cells[ci]);
+
+    CanonicalMesh partialMesh{};
+    if (!evaluateSplinePatch(partialCage, options, partialMesh) || partialMesh.indices.empty()) {
+        return evaluateSplinePatch(cage, options, inOutMesh);
+    }
+
+    // Preserve per-cell material slot assignments from existing triangles
+    const bool hasTriMats = (inOutMesh.triMaterialIds.size() == existingTriCount);
+    std::unordered_map<u32, u16> cellMatSlot;
+    if (hasTriMats) {
+        for (size_t t = 0; t < existingTriCount; ++t) {
+            if (incidentSet.contains(inOutMesh.triCellIds[t]) && inOutMesh.triMaterialIds[t] != 0u) {
+                cellMatSlot.try_emplace(inOutMesh.triCellIds[t], inOutMesh.triMaterialIds[t]);
+            }
+        }
+    }
+
+    // Keep unchanged cells verbatim and append updated incident cells
+    CanonicalMesh merged{};
+    merged.name            = inOutMesh.name;
+    merged.hasAuthoredUv   = inOutMesh.hasAuthoredUv;
+    merged.creaseAngleDeg  = inOutMesh.creaseAngleDeg;
+    merged.materialPalette = inOutMesh.materialPalette;
+    merged.hasCustomUvProjection = inOutMesh.hasCustomUvProjection;
+    merged.uvProjectionMatrix    = inOutMesh.uvProjectionMatrix;
+
+    const bool hasUvs   = (inOutMesh.uvs.size() == inOutMesh.positions.size());
+    const bool hasVef   = (inOutMesh.vertexEdgeFlags.size() == inOutMesh.positions.size());
+    const bool hasTef   = (inOutMesh.triEdgeFlags.size() == existingTriCount);
+
+    std::vector<u32> vRemap(inOutMesh.positions.size(), kInvalidU32);
+    auto copyOldVert = [&](u32 oldV) -> u32 {
+        if (vRemap[oldV] != kInvalidU32) return vRemap[oldV];
+        const u32 nv = static_cast<u32>(merged.positions.size());
+        vRemap[oldV] = nv;
+        merged.positions.push_back(inOutMesh.positions[oldV]);
+        merged.normals.push_back(oldV < inOutMesh.normals.size() ? inOutMesh.normals[oldV] : Vec3f{0.0f, 1.0f, 0.0f});
+        if (hasUvs) merged.uvs.push_back(inOutMesh.uvs[oldV]);
+        if (hasVef) merged.vertexEdgeFlags.push_back(inOutMesh.vertexEdgeFlags[oldV]);
+        return nv;
+    };
+
+    for (size_t t = 0; t < existingTriCount; ++t) {
+        if (incidentSet.contains(inOutMesh.triCellIds[t])) continue;
+        merged.indices.push_back(copyOldVert(inOutMesh.indices[t * 3 + 0]));
+        merged.indices.push_back(copyOldVert(inOutMesh.indices[t * 3 + 1]));
+        merged.indices.push_back(copyOldVert(inOutMesh.indices[t * 3 + 2]));
+        merged.triCellIds.push_back(inOutMesh.triCellIds[t]);
+        if (hasTef) merged.triEdgeFlags.push_back(inOutMesh.triEdgeFlags[t]);
+        if (hasTriMats) merged.triMaterialIds.push_back(inOutMesh.triMaterialIds[t]);
+    }
+
+    const u32 baseV = static_cast<u32>(merged.positions.size());
+    merged.positions.insert(merged.positions.end(), partialMesh.positions.begin(), partialMesh.positions.end());
+    merged.normals.insert(merged.normals.end(), partialMesh.normals.begin(), partialMesh.normals.end());
+    if (hasUvs) {
+        for (size_t i = 0; i < partialMesh.positions.size(); ++i) {
+            merged.uvs.push_back(i < partialMesh.uvs.size() ? partialMesh.uvs[i] : Vec2f{0.0f, 0.0f});
+        }
+    }
+    if (hasVef) {
+        for (size_t i = 0; i < partialMesh.positions.size(); ++i) {
+            merged.vertexEdgeFlags.push_back(i < partialMesh.vertexEdgeFlags.size() ? partialMesh.vertexEdgeFlags[i] : 0u);
+        }
+    }
+    const size_t partialTriCount = partialMesh.indices.size() / 3u;
+    for (size_t t = 0; t < partialTriCount; ++t) {
+        merged.indices.push_back(baseV + partialMesh.indices[t * 3 + 0]);
+        merged.indices.push_back(baseV + partialMesh.indices[t * 3 + 1]);
+        merged.indices.push_back(baseV + partialMesh.indices[t * 3 + 2]);
+        const u32 localCi = (t < partialMesh.triCellIds.size()) ? partialMesh.triCellIds[t] : 0u;
+        const u32 origCi  = (localCi < incidentCellIds.size()) ? incidentCellIds[localCi] : 0u;
+        merged.triCellIds.push_back(origCi);
+        if (hasTef) merged.triEdgeFlags.push_back(t < partialMesh.triEdgeFlags.size() ? partialMesh.triEdgeFlags[t] : 0u);
+        if (hasTriMats) {
+            auto it = cellMatSlot.find(origCi);
+            merged.triMaterialIds.push_back(it != cellMatSlot.end() ? it->second : 0u);
+        }
+    }
+
+    merged.recomputeBounds();
+    inOutMesh = std::move(merged);
     return true;
 }
 

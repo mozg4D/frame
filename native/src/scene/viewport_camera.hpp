@@ -72,9 +72,19 @@ public:
     CameraPoseSnapshot capturePose() const;
     void               restorePose(const CameraPoseSnapshot& snap);
 
-    // HASH K::camera persistence (stores world-unit Perspective pose)
-    std::array<f64, 8> toHashCameraArray(f64 sceneToMmScale = 1000.0) const;
-    bool               fromHashCameraArray(std::span<const f64> vals, f64 mmToSceneScale = 0.001);
+    // HASH K::camera persistence:
+    // - `toWebHashCameraArray` emits canonical index.html 27-Float64 layout (accepted by validNativeCamera).
+    // - `toHashCameraArray` kept for legacy callers; `fromHashCameraArray` decodes BOTH web 12/23/27 and legacy 6/8!
+    std::array<f64, 8>  toHashCameraArray(f64 sceneToMmScale = 1000.0) const;
+    std::array<f64, 27> toWebHashCameraArray(f64 sceneToMmScale = 1000.0,
+                                             u8 webShading0 = 4u,
+                                             u8 activeView = 0u,
+                                             bool singleView = true) const;
+    bool                fromHashCameraArray(std::span<const f64> vals,
+                                            f64 mmToSceneScale = 0.001,
+                                            u8* outWebShading0 = nullptr,
+                                            u8* outActiveView = nullptr,
+                                            bool* outSingleView = nullptr);
 
     void updateMatrices(f32 aspect, Vec3d gpuOrigin);
 

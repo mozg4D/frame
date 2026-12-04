@@ -10,6 +10,8 @@ struct RetopoParams {
     u32  targetTriangles   = 0;     // If 0, computed from `targetRatio * inputTriangles`
     f32  targetRatio       = 0.5f;  // Fraction of original triangles (0.05 .. 1.0)
     f32  curvatureWeight   = 2.0f;  // Scales QEM cost by discrete mean curvature to preserve fillets/details
+    f64  maxDeviation      = 0.0;   // Optional hard max geometric deviation bound (scene units; 0 = unbounded)
+    f64  smoothRadius      = 0.0;   // Optional physical smoothing radius (scene units)
     bool preserveHardEdges = true;  // Strong plane penalty along edges > creaseAngleDeg
     bool preserveBoundary  = true;  // Strong plane penalty along open mesh boundary edges
     u32  smoothIterations  = 0;     // Optional post-retopo Taubin volume-preserving smooth passes

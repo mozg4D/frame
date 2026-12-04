@@ -22,6 +22,7 @@ namespace frame::io {
 class FileInstanceManager {
 public:
     void clear() { cache_.clear(); }
+    void setRootScenePath(std::filesystem::path p) { rootScenePath_ = std::move(p); }
 
     // Resolves any uncached or modified External File Instances in `scene`.
     // If `forceReload` is true, reloads all external files even if timestamp is unchanged.
@@ -44,6 +45,7 @@ private:
     };
 
     std::unordered_map<std::string, CachedFileEntry> cache_;
+    std::filesystem::path                            rootScenePath_;
 };
 
 } // namespace frame::io

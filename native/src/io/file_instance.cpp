@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <unordered_set>
 
 namespace frame::io {
 
@@ -24,7 +25,16 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
                                     SceneStore& dstScene,
                                     JobSystem& jobs,
                                     CanonicalMesh& outMesh,
+                                    std::unordered_set<std::string>& visitedChain,
                                     std::string* outError) {
+    std::error_code ec;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+    const std::string key = ec ? path.string() : canon.string();
+    if (!visitedChain.insert(key).second) {
+        if (outError) *outError = "File Instance include cycle detected: " + path.filename().string();
+        return false;
+    }
+
     SceneStore tmpScene;
     std::vector<CanonicalMesh> tmpMeshes;
     MeshImportResult res{};
@@ -47,7 +57,29 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
     } else {
         ok = loadExtraFormatFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
     }
-    if (!ok) return false;
+    if (!ok) {
+        visitedChain.erase(key);
+        return false;
+    }
+
+    // Recursively resolve nested FileInstances inside external .hash scenes (with cycle detection!)
+    for (u32 ti = 0; ti < tmpScene.count(); ++ti) {
+        if (tmpScene.kinds()[ti] != EntityKind::Instance) continue;
+        const EntityId tid = tmpScene.entityIds()[ti];
+        const auto* tip = tmpScene.instanceParams(tid);
+        if (!tip || tip->externalFile.empty() || tip->sourceGuid.isValid()) continue;
+        std::filesystem::path childP(tip->externalFile);
+        if (childP.is_relative()) childP = path.parent_path() / childP;
+        CanonicalMesh nestedMesh{};
+        if (!loadExternalFileAsCombinedMesh(childP, tmpScene, jobs, nestedMesh, visitedChain, outError)) {
+            visitedChain.erase(key);
+            return false;
+        }
+        const u32 nIdx = static_cast<u32>(tmpMeshes.size());
+        const BoundingSphere4f sp = nestedMesh.sphere;
+        tmpMeshes.push_back(std::move(nestedMesh));
+        tmpScene.setMeshIndex(tid, nIdx, sp);
+    }
 
     std::vector<u32> rebuilt;
     tmpScene.evaluateHierarchy(jobs);
@@ -56,14 +88,26 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         tmpScene.evaluateHierarchy(jobs);
     }
 
-    // Import & deduplicate external file materials into destination SceneStore (multi-material FileInstance parity!)
+    // Preserve external textures in dstScene (deduplicated by GUID/path!)
+    std::vector<u32> texRemap(tmpScene.textureAssets().size(), kInvalidU32);
+    for (size_t ti = 0; ti < tmpScene.textureAssets().size(); ++ti) {
+        TextureAssetRecord copyT = tmpScene.textureAssets()[ti];
+        if (!copyT.path.empty()) {
+            std::filesystem::path tp(copyT.path);
+            if (tp.is_relative()) copyT.path = (path.parent_path() / tp).string();
+        }
+        if (!copyT.uid.isValid()) copyT.uid = dstScene.allocateFreshGuid();
+        texRemap[ti] = dstScene.addTextureAsset(std::move(copyT));
+    }
+
+    // Import runtime-scoped external materials (isRuntimeExternal = true so they never pollute saved HASH!)
     std::vector<u32> matRemap(tmpScene.materials().size(), kInvalidU32);
     for (size_t mi = 0; mi < tmpScene.materials().size(); ++mi) {
         const MaterialRecord& srcM = tmpScene.materials()[mi];
         u32 found = kInvalidU32;
         for (size_t di = 0; di < dstScene.materials().size(); ++di) {
             const MaterialRecord& dm = dstScene.materials()[di];
-            if (dm.name == srcM.name &&
+            if (dm.name == srcM.name && dm.isRuntimeExternal &&
                 std::abs(dm.h - srcM.h) < 1e-2 && std::abs(dm.s - srcM.s) < 1e-2 &&
                 std::abs(dm.l - srcM.l) < 1e-2 && std::abs(dm.rough - srcM.rough) < 1e-2 &&
                 std::abs(dm.metal - srcM.metal) < 1e-2) {
@@ -75,10 +119,16 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
             matRemap[mi] = found;
         } else {
             MaterialRecord copyM = srcM;
-            copyM.uid = dstScene.allocateFreshGuid();
+            copyM.uid               = dstScene.allocateFreshGuid();
+            copyM.isRuntimeExternal = true;
             for (u32 s = 0; s < kMapSlotCount; ++s) {
-                copyM.mapAssets[s] = kInvalidU32;
-                copyM.mapGuids[s]  = Guid128{};
+                if (srcM.mapAssets[s] != kInvalidU32 && srcM.mapAssets[s] < texRemap.size()) {
+                    copyM.mapAssets[s] = texRemap[srcM.mapAssets[s]];
+                    copyM.mapGuids[s]  = dstScene.textureAssets()[copyM.mapAssets[s]].uid;
+                } else {
+                    copyM.mapAssets[s] = kInvalidU32;
+                    copyM.mapGuids[s]  = Guid128{};
+                }
             }
             matRemap[mi] = dstScene.addMaterial(std::move(copyM));
         }
@@ -104,11 +154,11 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         }
     }
     if (srcs.empty()) {
-        // Fallback: if file had a single raw mesh with no occurrences
         for (const auto& m : tmpMeshes) {
             if (!m.indices.empty()) srcs.push_back({&m, Mat4d::identity(), kInvalidU32});
         }
     }
+    visitedChain.erase(key);
     if (srcs.empty()) {
         if (outError) *outError = "External file contained no mesh geometry: " + path.filename().string();
         return false;
@@ -145,7 +195,10 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
         const std::string key = canon.string();
 
         const bool exists = std::filesystem::exists(canon, ec);
-        if (!exists) continue;
+        if (!exists) {
+            scene.setEntityError(id, "Missing external file: " + ip->externalFile);
+            continue;
+        }
         const auto writeTime = std::filesystem::last_write_time(canon, ec);
         const bool haveTime  = !ec;
 
@@ -158,8 +211,14 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
 
         if (needsLoad) {
             CanonicalMesh loaded{};
+            std::unordered_set<std::string> visitedChain;
+            if (!sceneBaseDir.empty() && !rootScenePath_.empty()) {
+                std::error_code rec;
+                const auto rc = std::filesystem::weakly_canonical(rootScenePath_, rec);
+                visitedChain.insert(rec ? rootScenePath_.string() : rc.string());
+            }
             std::string err;
-            if (loadExternalFileAsCombinedMesh(canon, scene, jobs, loaded, &err)) {
+            if (loadExternalFileAsCombinedMesh(canon, scene, jobs, loaded, visitedChain, &err)) {
                 if (entry.meshIndex == kInvalidU32 || entry.meshIndex >= meshes.size()) {
                     entry.meshIndex = static_cast<u32>(meshes.size());
                     meshes.push_back(std::move(loaded));
@@ -171,9 +230,15 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                 entry.hasWriteTime  = haveTime;
                 entry.localSphere   = meshes[entry.meshIndex].sphere;
                 outChangedMeshes.push_back(entry.meshIndex);
+                scene.clearEntityError(id);
                 anyChanged = true;
                 if (outStatus) *outStatus = "Reloaded File Instance: " + canon.filename().string();
+            } else {
+                scene.setEntityError(id, err.empty() ? ("Failed to load: " + canon.filename().string()) : err);
+                if (outStatus && !err.empty()) *outStatus = err;
             }
+        } else {
+            scene.clearEntityError(id);
         }
 
         if (entry.meshIndex != kInvalidU32 && entry.meshIndex < meshes.size()) {

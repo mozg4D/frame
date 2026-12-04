@@ -166,17 +166,18 @@ bool DxrPathTracer::init(gpu::Dx12Context& ctx, const std::filesystem::path& sha
     psoPathTrace_ = makeComputePso("dxr_pathtrace.dxil",  L"PsoDxrPathTrace");
     psoAtrous_    = makeComputePso("dxr_atrous.dxil",     L"PsoPtAtrousDenoise");
     psoResolve_   = makeComputePso("dxr_resolve.dxil",    L"PsoPtResolveOverlay");
-    forceReset_   = true;
     return true;
 }
 
 void DxrPathTracer::shutdown() {
     if (!ctx_) return;
     ctx_->waitIdle();
-    if (auto* sl = ctx_->streamline(); sl && sl->isReady()) {
-        sl->freeViewportResources(0);
+    auto* sl = ctx_->streamline();
+    for (auto& [vpId, st] : viewStates_) {
+        if (sl && sl->isReady()) sl->freeViewportResources(vpId);
+        st.targets.destroy(*ctx_);
     }
-    ptTargets_.destroy(*ctx_);
+    viewStates_.clear();
     accel_.shutdown();
     psoPathTrace_.Reset();
     psoAtrous_.Reset();
@@ -184,14 +185,26 @@ void DxrPathTracer::shutdown() {
     ctx_ = nullptr;
 }
 
+void DxrPathTracer::freeViewport(u32 viewportId) {
+    if (!ctx_) return;
+    auto it = viewStates_.find(viewportId);
+    if (it == viewStates_.end()) return;
+    ctx_->waitIdle();
+    if (auto* sl = ctx_->streamline(); sl && sl->isReady()) {
+        sl->freeViewportResources(viewportId);
+    }
+    it->second.targets.destroy(*ctx_);
+    viewStates_.erase(it);
+}
+
 bool DxrPathTracer::syncMeshes(std::span<const MeshletizedMesh> meshes,
                                const VisBufRenderer& visBuf,
                                std::span<const bool> allowUpdateFlags) {
     if (!ctx_ || !accel_.isSupported()) return false;
     const bool ok = accel_.buildBlasFromMeshes(meshes, visBuf.verticesBuf(), visBuf.meshVertexBases(), allowUpdateFlags);
-    lastMeshRev_   = visBuf.meshUploadRevision();
-    tlasBuiltOnce_ = false;
-    forceReset_    = true;
+    lastTlasMeshRev_ = visBuf.meshUploadRevision();
+    tlasBuiltOnce_   = false;
+    resetAccumulation();
     return ok;
 }
 
@@ -200,14 +213,16 @@ bool DxrPathTracer::refitMeshBlas(u32 meshIdx, D3D12_GPU_VIRTUAL_ADDRESS vertexV
     const bool ok = accel_.refitBlasOnComputeQueue(meshIdx, vertexVa, vertexCount);
     if (ok) {
         tlasBuiltOnce_ = false; // Force TLAS rebuild/refit next render
-        forceReset_    = true;
+        resetAccumulation();
     }
     return ok;
 }
 
 void DxrPathTracer::resetAccumulation() {
-    forceReset_     = true;
-    accumulatedSpp_ = 0;
+    for (auto& [_, st] : viewStates_) {
+        st.forceReset     = true;
+        st.accumulatedSpp = 0;
+    }
 }
 
 void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
@@ -226,12 +241,13 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
 
     auto& prof = ctx_->profiler();
     auto* sl   = ctx_->streamline();
+    auto& st   = viewStates_[viewportId];
+    auto& ptTargets = st.targets;
 
     const u32 outW = vpTargets.width;
     const u32 outH = vpTargets.height;
 
     // 1. Decide active denoiser & optimal render resolution (DLSS-RR > DLSS-SR > Progressive + A-Trous)
-    // Note: Streamline DLSS motion reprojection assumes perspective; Orthographic uses clean Progressive + A-Trous!
     bool wantDlssRR = !camera.isOrtho() &&
                       (settings.denoiser == PathTracerDenoiser::AutoDlssRR) &&
                       (settings.dlssQuality != gpu::DlssQuality::Off) &&
@@ -258,74 +274,86 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     }
 
     // Resize PT render targets if output or DLSS scale changed (waitIdle + SL free resources safely)
-    if (ptTargets_.renderW != renderW || ptTargets_.renderH != renderH ||
-        ptTargets_.outputW != outW || ptTargets_.outputH != outH) {
+    if (ptTargets.renderW != renderW || ptTargets.renderH != renderH ||
+        ptTargets.outputW != outW || ptTargets.outputH != outH) {
         if (sl && sl->isReady()) {
             ctx_->waitIdle();
             sl->freeViewportResources(viewportId);
         }
-        ptTargets_.resize(*ctx_, renderW, renderH, outW, outH);
-        forceReset_ = true;
+        ptTargets.resize(*ctx_, renderW, renderH, outW, outH);
+        st.forceReset = true;
     }
 
-    // 2. Detect scene / camera / settings mutations (cursor hover & selection intentionally excluded!)
-    const bool structChanged    = (scene.structureRevision()  != lastStructRev_) ||
-                                  (scene.visibilityRevision() != lastVisRev_) ||
-                                  (visBuf.meshUploadRevision() != lastMeshRev_) ||
-                                  (activeInstCount != lastInstanceCount_);
-    const bool originChanged    = (scene.gpuOrigin().x != lastGpuOrigin_.x) ||
-                                  (scene.gpuOrigin().y != lastGpuOrigin_.y) ||
-                                  (scene.gpuOrigin().z != lastGpuOrigin_.z);
-    const bool transformChanged = (scene.transformRevision() != lastTransformRev_) || originChanged;
-    const bool matChanged       = (scene.materialRevision()  != lastMatRev_) || (scene.lightRevision() != lastLightRev_) ||
-                                  (settings.envRevision != lastEnvRev_);
-    const bool camChanged       = !mat4AlmostEqual(camera.viewProjCameraRel(), lastViewProj_) ||
-                                  !vec3AlmostEqual(camera.cameraOffsetFromGpuOrigin(), lastCamOff_);
-    const bool cfgChanged       = (renderW != lastRenderW_) || (renderH != lastRenderH_) ||
-                                  (outW != lastOutputW_) || (outH != lastOutputH_) ||
-                                  (settings.denoiser != lastDenoiser_) ||
-                                  (settings.dlssQuality != lastDlssQuality_) ||
-                                  (settings.enableGround != lastGround_);
-
-    const bool tlasDirty = !tlasBuiltOnce_ || structChanged || transformChanged;
-    const bool resetNow  = forceReset_ || structChanged || transformChanged || matChanged || camChanged || cfgChanged;
-
-    if (resetNow) {
-        accumulatedSpp_ = 0;
-    }
-
-    // 3. Build or refit TLAS only when scene geometry/transforms/visibility actually changed!
-    if (tlasDirty) {
-        accel_.updateTlas(cmd, visBuf.instancesBuf(), activeInstCount, !tlasBuiltOnce_ || structChanged || originChanged);
-        tlasBuiltOnce_ = accel_.hasTlas();
+    // 2. Shared TLAS rebuild/refit check (executes at most ONCE per frame across all Quad/Detached views!)
+    const bool tlasStructChanged = (scene.structureRevision() != lastTlasStructRev_) ||
+                                   (scene.visibilityRevision() != lastTlasVisRev_) ||
+                                   (visBuf.meshUploadRevision() != lastTlasMeshRev_) ||
+                                   (activeInstCount != lastTlasInstanceCount_);
+    const bool tlasOriginChanged = (scene.gpuOrigin().x != lastTlasGpuOrigin_.x) ||
+                                   (scene.gpuOrigin().y != lastTlasGpuOrigin_.y) ||
+                                   (scene.gpuOrigin().z != lastTlasGpuOrigin_.z);
+    const bool tlasTransformChanged = (scene.transformRevision() != lastTlasTransformRev_) || tlasOriginChanged;
+    if (!tlasBuiltOnce_ || tlasStructChanged || tlasTransformChanged) {
+        accel_.updateTlas(cmd, visBuf.instancesBuf(), activeInstCount, !tlasBuiltOnce_ || tlasStructChanged || tlasOriginChanged);
+        tlasBuiltOnce_         = accel_.hasTlas();
+        lastTlasGpuOrigin_     = scene.gpuOrigin();
+        lastTlasStructRev_     = scene.structureRevision();
+        lastTlasTransformRev_  = scene.transformRevision();
+        lastTlasVisRev_        = scene.visibilityRevision();
+        lastTlasMeshRev_       = visBuf.meshUploadRevision();
+        lastTlasInstanceCount_ = activeInstCount;
         prof.mark(cmd, frameIdx, "DxrTLAS");
     }
     if (!accel_.hasTlas()) return;
 
+    // 3. Per-viewport change-tracking (cursor hover & selection intentionally excluded!)
+    const bool structChanged    = (scene.structureRevision()  != st.lastStructRev) ||
+                                  (scene.visibilityRevision() != st.lastVisRev) ||
+                                  (visBuf.meshUploadRevision() != st.lastMeshRev) ||
+                                  (activeInstCount != st.lastInstanceCount);
+    const bool originChanged    = (scene.gpuOrigin().x != st.lastGpuOrigin.x) ||
+                                  (scene.gpuOrigin().y != st.lastGpuOrigin.y) ||
+                                  (scene.gpuOrigin().z != st.lastGpuOrigin.z);
+    const bool transformChanged = (scene.transformRevision() != st.lastTransformRev) || originChanged;
+    const bool matChanged       = (scene.materialRevision()  != st.lastMatRev) || (scene.lightRevision() != st.lastLightRev) ||
+                                  (settings.envRevision != st.lastEnvRev);
+    const bool camChanged       = !mat4AlmostEqual(camera.viewProjCameraRel(), st.lastViewProj) ||
+                                  !vec3AlmostEqual(camera.cameraOffsetFromGpuOrigin(), st.lastCamOff);
+    const bool cfgChanged       = (renderW != st.lastRenderW) || (renderH != st.lastRenderH) ||
+                                  (outW != st.lastOutputW) || (outH != st.lastOutputH) ||
+                                  (settings.denoiser != st.lastDenoiser) ||
+                                  (settings.dlssQuality != st.lastDlssQuality) ||
+                                  (settings.enableGround != st.lastGround);
+
+    const bool resetNow  = st.forceReset || structChanged || transformChanged || matChanged || camChanged || cfgChanged;
+    if (resetNow) {
+        st.accumulatedSpp = 0;
+    }
+
     const u32 spp = std::clamp(settings.sppPerFrame, 1u, 16u);
     const bool useAccum = (!wantDlssRR && !wantDlssSR);
     if (useAccum) {
-        accumulatedSpp_ += spp;
+        st.accumulatedSpp += spp;
     } else {
-        accumulatedSpp_ = resetNow ? spp : std::min(accumulatedSpp_ + spp, 9999u);
+        st.accumulatedSpp = resetNow ? spp : std::min(st.accumulatedSpp + spp, 9999u);
     }
 
     const D3D12_BARRIER_LAYOUT prevLayout =
-        ptTargets_.layoutsInitialized ? D3D12_BARRIER_LAYOUT_SHADER_RESOURCE : D3D12_BARRIER_LAYOUT_COMMON;
+        ptTargets.layoutsInitialized ? D3D12_BARRIER_LAYOUT_SHADER_RESOURCE : D3D12_BARRIER_LAYOUT_COMMON;
     const D3D12_BARRIER_ACCESS prevAccess =
-        ptTargets_.layoutsInitialized ? D3D12_BARRIER_ACCESS_SHADER_RESOURCE : D3D12_BARRIER_ACCESS_COMMON;
+        ptTargets.layoutsInitialized ? D3D12_BARRIER_ACCESS_SHADER_RESOURCE : D3D12_BARRIER_ACCESS_COMMON;
 
     // 4. Transition PT outputs -> UNORDERED_ACCESS & dispatch Hardware DXR 1.1 Path Tracer
     {
         D3D12_TEXTURE_BARRIER prePt[8]{
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.noisyHdr.resource.Get(),        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.accumHdr.resource.Get(),        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.diffuseAlbedo.resource.Get(),   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.specularAlbedo.resource.Get(),  D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.normalRoughness.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.ptDepth.resource.Get(),         D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.ptMotion.resource.Get(),        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.specHitDist.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.noisyHdr.resource.Get(),        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.accumHdr.resource.Get(),        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.diffuseAlbedo.resource.Get(),   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.specularAlbedo.resource.Get(),  D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.normalRoughness.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.ptDepth.resource.Get(),         D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.ptMotion.resource.Get(),        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.specHitDist.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
         };
         gpu::Dx12Context::emitBarriers(cmd, {}, prePt);
     }
@@ -335,17 +363,17 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     ptPush.rtMeshDescsSrv    = accel_.rtMeshDescsSrv();
     ptPush.dxrIndicesSrv     = accel_.dxrIndicesSrv();
     ptPush.dxrTriMatsSrv     = accel_.dxrTriMatsSrv();
-    ptPush.noisyHdrUav       = ptTargets_.noisyHdr.uavIndex;
-    ptPush.accumUav          = ptTargets_.accumHdr.uavIndex;
-    ptPush.diffuseAlbedoUav  = ptTargets_.diffuseAlbedo.uavIndex;
-    ptPush.specularAlbedoUav = ptTargets_.specularAlbedo.uavIndex;
-    ptPush.normalRoughUav    = ptTargets_.normalRoughness.uavIndex;
-    ptPush.ptDepthUav        = ptTargets_.ptDepth.uavIndex;
-    ptPush.ptMotionUav       = ptTargets_.ptMotion.uavIndex;
-    ptPush.specHitDistUav    = ptTargets_.specHitDist.uavIndex;
+    ptPush.noisyHdrUav       = ptTargets.noisyHdr.uavIndex;
+    ptPush.accumUav          = ptTargets.accumHdr.uavIndex;
+    ptPush.diffuseAlbedoUav  = ptTargets.diffuseAlbedo.uavIndex;
+    ptPush.specularAlbedoUav = ptTargets.specularAlbedo.uavIndex;
+    ptPush.normalRoughUav    = ptTargets.normalRoughness.uavIndex;
+    ptPush.ptDepthUav        = ptTargets.ptDepth.uavIndex;
+    ptPush.ptMotionUav       = ptTargets.ptMotion.uavIndex;
+    ptPush.specHitDistUav    = ptTargets.specHitDist.uavIndex;
     ptPush.renderW           = renderW;
     ptPush.renderH           = renderH;
-    ptPush.sampleIndex       = sampleIndex_;
+    ptPush.sampleIndex       = st.sampleIndex;
     ptPush.flagsAndSpp       = (spp & 0xFFu) |
                                (resetNow ? (1u << 8u) : 0u) |
                                (useAccum ? (1u << 9u) : 0u) |
@@ -358,29 +386,28 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     cmd->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
     prof.mark(cmd, frameIdx, "DxrPathTrace");
 
-    // Transition all PT outputs -> SHADER_RESOURCE (exact SRV state expected by DLSS-RR / A-Trous / Resolve!)
     {
         D3D12_TEXTURE_BARRIER postPt[8]{
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.noisyHdr.resource.Get(),        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.accumHdr.resource.Get(),        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.diffuseAlbedo.resource.Get(),   D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.specularAlbedo.resource.Get(),  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.normalRoughness.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.ptDepth.resource.Get(),         D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.ptMotion.resource.Get(),        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.specHitDist.resource.Get(),     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.noisyHdr.resource.Get(),        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.accumHdr.resource.Get(),        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.diffuseAlbedo.resource.Get(),   D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.specularAlbedo.resource.Get(),  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.normalRoughness.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.ptDepth.resource.Get(),         D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.ptMotion.resource.Get(),        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.specHitDist.resource.Get(),     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
         };
         gpu::Dx12Context::emitBarriers(cmd, {}, postPt);
     }
 
     // 5. Denoise / Upscale via NVIDIA Streamline (DLSS-RR or DLSS-SR) OR Progressive + Edge-Stopping A-Trous
-    u32 finalHdrSrv = useAccum ? ptTargets_.accumHdr.srvIndex : ptTargets_.noisyHdr.srvIndex;
+    u32 finalHdrSrv = useAccum ? ptTargets.accumHdr.srvIndex : ptTargets.noisyHdr.srvIndex;
     u32 finalHdrW   = renderW;
     u32 finalHdrH   = renderH;
     bool dlssRROk   = false;
     bool dlssSROk   = false;
 
-    const Vec2f jitterPx = computeHaltonJitterPx(sampleIndex_);
+    const Vec2f jitterPx = computeHaltonJitterPx(st.sampleIndex);
     gpu::DlssCameraParams slCam{};
     slCam.viewCameraRel             = camera.viewCameraRel();
     slCam.projReverseZ              = camera.projReverseZ();
@@ -397,26 +424,25 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     slCam.fovYRad                   = camera.fovYRad();
     slCam.aspect                    = static_cast<f32>(outW) / static_cast<f32>(std::max(outH, 1u));
     slCam.jitterPx                  = jitterPx;
-    // Reset temporal DLSS history on scene/material/resize/mode changes, NOT on smooth camera orbit!
-    slCam.reset                     = forceReset_ || structChanged || matChanged || cfgChanged;
+    slCam.reset                     = st.forceReset || structChanged || matChanged || cfgChanged;
 
     if (wantDlssRR) {
         auto outToUav = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.dlssOut.resource.Get(),
+            ptTargets.dlssOut.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
         gpu::Dx12Context::emitBarriers(cmd, {}, {&outToUav, 1});
 
         gpu::DlssRRInputs rrIn{};
-        rrIn.noisyColor      = ptTargets_.noisyHdr.resource.Get();
-        rrIn.outputColor     = ptTargets_.dlssOut.resource.Get();
-        rrIn.depth           = ptTargets_.ptDepth.resource.Get();
-        rrIn.motionVectors   = ptTargets_.ptMotion.resource.Get();
-        rrIn.diffuseAlbedo   = ptTargets_.diffuseAlbedo.resource.Get();
-        rrIn.specularAlbedo  = ptTargets_.specularAlbedo.resource.Get();
-        rrIn.normalRoughness = ptTargets_.normalRoughness.resource.Get();
-        rrIn.specHitDistance = ptTargets_.specHitDist.resource.Get();
+        rrIn.noisyColor      = ptTargets.noisyHdr.resource.Get();
+        rrIn.outputColor     = ptTargets.dlssOut.resource.Get();
+        rrIn.depth           = ptTargets.ptDepth.resource.Get();
+        rrIn.motionVectors   = ptTargets.ptMotion.resource.Get();
+        rrIn.diffuseAlbedo   = ptTargets.diffuseAlbedo.resource.Get();
+        rrIn.specularAlbedo  = ptTargets.specularAlbedo.resource.Get();
+        rrIn.normalRoughness = ptTargets.normalRoughness.resource.Get();
+        rrIn.specHitDistance = ptTargets.specHitDist.resource.Get();
         rrIn.renderWidth     = renderW;
         rrIn.renderHeight    = renderH;
         rrIn.outputWidth     = outW;
@@ -428,31 +454,31 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
 
         auto outToSrv = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.dlssOut.resource.Get(),
+            ptTargets.dlssOut.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(cmd, {}, {&outToSrv, 1});
 
         if (dlssRROk) {
-            finalHdrSrv = ptTargets_.dlssOut.srvIndex;
+            finalHdrSrv = ptTargets.dlssOut.srvIndex;
             finalHdrW   = outW;
             finalHdrH   = outH;
             prof.mark(cmd, frameIdx, "DLSS-RR");
         }
     } else if (wantDlssSR) {
         auto outToUav = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.dlssOut.resource.Get(),
+            ptTargets.dlssOut.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
         gpu::Dx12Context::emitBarriers(cmd, {}, {&outToUav, 1});
 
         gpu::DlssSRInputs srIn{};
-        srIn.inputColor    = ptTargets_.noisyHdr.resource.Get();
-        srIn.outputColor   = ptTargets_.dlssOut.resource.Get();
-        srIn.depth         = ptTargets_.ptDepth.resource.Get();
-        srIn.motionVectors = ptTargets_.ptMotion.resource.Get();
+        srIn.inputColor    = ptTargets.noisyHdr.resource.Get();
+        srIn.outputColor   = ptTargets.dlssOut.resource.Get();
+        srIn.depth         = ptTargets.ptDepth.resource.Get();
+        srIn.motionVectors = ptTargets.ptMotion.resource.Get();
         srIn.renderWidth   = renderW;
         srIn.renderHeight  = renderH;
         srIn.outputWidth   = outW;
@@ -465,25 +491,23 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
 
         auto outToSrv = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.dlssOut.resource.Get(),
+            ptTargets.dlssOut.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(cmd, {}, {&outToSrv, 1});
 
         if (dlssSROk) {
-            finalHdrSrv = ptTargets_.dlssOut.srvIndex;
+            finalHdrSrv = ptTargets.dlssOut.srvIndex;
             finalHdrW   = outW;
             finalHdrH   = outH;
             prof.mark(cmd, frameIdx, "DLSS-SR");
         }
     }
 
-    // Progressive fallback low-SPP edge-stopping A-Trous spatial filter (2 passes: step 1 & step 2)
-    if (!dlssRROk && !dlssSROk && settings.enableAtrous && accumulatedSpp_ <= 20u) {
-        // Ensure dlssOut & atrousTmp are in known layouts
+    if (!dlssRROk && !dlssSROk && settings.enableAtrous && st.accumulatedSpp <= 20u) {
         auto tmpToUav = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.atrousTmp.resource.Get(),
+            ptTargets.atrousTmp.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             prevAccess, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             prevLayout, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
@@ -491,65 +515,64 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
 
         ResolvePush ap{};
         ap.hdrInputSrv    = finalHdrSrv;
-        ap.normalRoughSrv = ptTargets_.normalRoughness.srvIndex;
-        ap.ptDepthSrv     = ptTargets_.ptDepth.srvIndex;
-        ap.diffAlbedoSrv  = ptTargets_.diffuseAlbedo.srvIndex;
-        ap.dstUav         = ptTargets_.atrousTmp.uavIndex;
+        ap.normalRoughSrv = ptTargets.normalRoughness.srvIndex;
+        ap.ptDepthSrv     = ptTargets.ptDepth.srvIndex;
+        ap.diffAlbedoSrv  = ptTargets.diffuseAlbedo.srvIndex;
+        ap.dstUav         = ptTargets.atrousTmp.uavIndex;
         ap.inW            = renderW;
         ap.inH            = renderH;
         ap.outW           = renderW;
         ap.outH           = renderH;
         ap.stepSize       = 1u;
-        ap.accumSamples   = std::max(accumulatedSpp_, 1u);
+        ap.accumSamples   = std::max(st.accumulatedSpp, 1u);
 
         cmd->SetPipelineState(psoAtrous_.Get());
         cmd->SetComputeRoot32BitConstants(0, sizeof(ap) / 4, &ap, 0);
         cmd->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
 
         D3D12_TEXTURE_BARRIER midAt[2]{
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.atrousTmp.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-            gpu::Dx12Context::makeTextureBarrier(ptTargets_.noisyHdr.resource.Get(),  D3D12_BARRIER_SYNC_ALL_SHADING,     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,  D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,  D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.atrousTmp.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.noisyHdr.resource.Get(),  D3D12_BARRIER_SYNC_ALL_SHADING,     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,  D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,  D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
         };
         gpu::Dx12Context::emitBarriers(cmd, {}, midAt);
 
-        ap.hdrInputSrv = ptTargets_.atrousTmp.srvIndex;
-        ap.dstUav      = ptTargets_.noisyHdr.uavIndex;
+        ap.hdrInputSrv = ptTargets.atrousTmp.srvIndex;
+        ap.dstUav      = ptTargets.noisyHdr.uavIndex;
         ap.stepSize    = 2u;
         cmd->SetComputeRoot32BitConstants(0, sizeof(ap) / 4, &ap, 0);
         cmd->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
 
         auto pongToSrv = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.noisyHdr.resource.Get(),
+            ptTargets.noisyHdr.resource.Get(),
             D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(cmd, {}, {&pongToSrv, 1});
 
-        finalHdrSrv = ptTargets_.noisyHdr.srvIndex;
+        finalHdrSrv = ptTargets.noisyHdr.srvIndex;
         prof.mark(cmd, frameIdx, "PtAtrous");
-    } else if (!ptTargets_.layoutsInitialized) {
-        // Initialize unused helper texture layouts to SHADER_RESOURCE so next frame's prevLayout is always exact
+    } else if (!ptTargets.layoutsInitialized) {
         std::vector<D3D12_TEXTURE_BARRIER> initBars;
         if (!wantDlssRR && !wantDlssSR) {
             initBars.push_back(gpu::Dx12Context::makeTextureBarrier(
-                ptTargets_.dlssOut.resource.Get(), D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                ptTargets.dlssOut.resource.Get(), D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                 D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE));
         }
         initBars.push_back(gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.atrousTmp.resource.Get(), D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            ptTargets.atrousTmp.resource.Get(), D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE));
         gpu::Dx12Context::emitBarriers(cmd, {}, initBars);
     }
-    if (!ptTargets_.layoutsInitialized && !wantDlssRR && !wantDlssSR && settings.enableAtrous && accumulatedSpp_ <= 20u) {
+    if (!ptTargets.layoutsInitialized && !wantDlssRR && !wantDlssSR && settings.enableAtrous && st.accumulatedSpp <= 20u) {
         auto initDlss = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets_.dlssOut.resource.Get(), D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            ptTargets.dlssOut.resource.Get(), D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(cmd, {}, {&initDlss, 1});
     }
-    ptTargets_.layoutsInitialized = true;
+    ptTargets.layoutsInitialized = true;
 
     // 6. Final AgX Tonemap + Modeling Overlays (Render+Wire, Selection/Hover Rim, World Grid) -> vpTargets.colorTex
     {
@@ -563,16 +586,16 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
 
     ResolvePush rp{};
     rp.hdrInputSrv    = finalHdrSrv;
-    rp.normalRoughSrv = ptTargets_.normalRoughness.srvIndex;
-    rp.ptDepthSrv     = ptTargets_.ptDepth.srvIndex;
-    rp.diffAlbedoSrv  = ptTargets_.diffuseAlbedo.srvIndex;
+    rp.normalRoughSrv = ptTargets.normalRoughness.srvIndex;
+    rp.ptDepthSrv     = ptTargets.ptDepth.srvIndex;
+    rp.diffAlbedoSrv  = ptTargets.diffuseAlbedo.srvIndex;
     rp.dstUav         = vpTargets.colorTex.uavIndex;
     rp.inW            = finalHdrW;
     rp.inH            = finalHdrH;
     rp.outW           = outW;
     rp.outH           = outH;
     rp.stepSize       = 0u;
-    rp.accumSamples   = accumulatedSpp_;
+    rp.accumSamples   = st.accumulatedSpp;
     rp.flags          = 1u | (settings.showWireframe ? 2u : 0u) | (settings.showGrid ? 4u : 0u) | (settings.showIsoparms ? 8u : 0u);
 
     cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
@@ -590,27 +613,27 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     }
     prof.mark(cmd, frameIdx, "PtResolve");
 
-    // 7. Update change-tracking and live status telemetry
-    lastViewProj_    = camera.viewProjCameraRel();
-    lastCamOff_      = camera.cameraOffsetFromGpuOrigin();
-    lastGpuOrigin_   = scene.gpuOrigin();
-    lastStructRev_   = scene.structureRevision();
-    lastTransformRev_ = scene.transformRevision();
-    lastVisRev_        = scene.visibilityRevision();
-    lastMatRev_        = scene.materialRevision();
-    lastLightRev_      = scene.lightRevision();
-    lastEnvRev_        = settings.envRevision;
-    lastMeshRev_       = visBuf.meshUploadRevision();
-    lastInstanceCount_ = activeInstCount;
-    lastRenderW_     = renderW;
-    lastRenderH_     = renderH;
-    lastOutputW_     = outW;
-    lastOutputH_     = outH;
-    lastDenoiser_    = settings.denoiser;
-    lastDlssQuality_ = settings.dlssQuality;
-    lastGround_      = settings.enableGround;
-    forceReset_      = false;
-    ++sampleIndex_;
+    // 7. Update per-viewport change-tracking and live status telemetry
+    st.lastViewProj      = camera.viewProjCameraRel();
+    st.lastCamOff        = camera.cameraOffsetFromGpuOrigin();
+    st.lastGpuOrigin     = scene.gpuOrigin();
+    st.lastStructRev     = scene.structureRevision();
+    st.lastTransformRev  = scene.transformRevision();
+    st.lastVisRev        = scene.visibilityRevision();
+    st.lastMatRev        = scene.materialRevision();
+    st.lastLightRev      = scene.lightRevision();
+    st.lastEnvRev        = settings.envRevision;
+    st.lastMeshRev       = visBuf.meshUploadRevision();
+    st.lastInstanceCount = activeInstCount;
+    st.lastRenderW       = renderW;
+    st.lastRenderH       = renderH;
+    st.lastOutputW       = outW;
+    st.lastOutputH       = outH;
+    st.lastDenoiser      = settings.denoiser;
+    st.lastDlssQuality   = settings.dlssQuality;
+    st.lastGround        = settings.enableGround;
+    st.forceReset        = false;
+    ++st.sampleIndex;
 
     status_.dxrActive      = true;
     status_.dlssRRActive   = dlssRROk;
@@ -619,14 +642,14 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     status_.renderHeight   = renderH;
     status_.outputWidth    = outW;
     status_.outputHeight   = outH;
-    status_.accumulatedSpp = accumulatedSpp_;
-    status_.sampleIndex    = sampleIndex_;
+    status_.accumulatedSpp = st.accumulatedSpp;
+    status_.sampleIndex    = st.sampleIndex;
     if (dlssRROk) {
         status_.activeDenoiserLabel = std::string("DLSS-RR ") + gpu::dlssQualityLabel(settings.dlssQuality);
     } else if (dlssSROk) {
         status_.activeDenoiserLabel = std::string("DLSS-SR ") + gpu::dlssQualityLabel(settings.dlssQuality);
     } else {
-        status_.activeDenoiserLabel = (accumulatedSpp_ <= 20u && settings.enableAtrous) ? "Prog+A-Trous" : "Progressive";
+        status_.activeDenoiserLabel = (st.accumulatedSpp <= 20u && settings.enableAtrous) ? "Prog+A-Trous" : "Progressive";
     }
 }
 

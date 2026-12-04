@@ -4,8 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 #include <unordered_map>
 
 namespace frame::cad {
@@ -288,8 +292,8 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     }
     if (sdfs.empty()) return false;
 
-    // Grid sizing: support up to 192 along longest axis while keeping memory bounded (<= 12M samples)
-    u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 192u);
+    // Grid sizing: support up to 256 along longest axis with narrow-band AABB culling & multi-threaded sampling!
+    u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 256u);
     const f32 smoothR = static_cast<f32>(std::max(params.smoothing, 0.0));
     const Vec3f rawExt = totalBox.max - totalBox.min;
     const f32 longest = std::max({rawExt.x, rawExt.y, rawExt.z, 1e-4f});
@@ -301,7 +305,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     u32 nx = std::clamp<u32>(static_cast<u32>(std::ceil(span.x / cellSize)) + 1u, 4u, targetMaxCells + 10u);
     u32 ny = std::clamp<u32>(static_cast<u32>(std::ceil(span.y / cellSize)) + 1u, 4u, targetMaxCells + 10u);
     u32 nz = std::clamp<u32>(static_cast<u32>(std::ceil(span.z / cellSize)) + 1u, 4u, targetMaxCells + 10u);
-    while (static_cast<u64>(nx) * ny * nz > 12000000ull && targetMaxCells > 24u) {
+    while (static_cast<u64>(nx) * ny * nz > 24000000ull && targetMaxCells > 24u) {
         targetMaxCells = (targetMaxCells * 3u) / 4u;
         cellSize = longest / static_cast<f32>(targetMaxCells);
         pad = std::max(cellSize * 2.5f, smoothR * 1.5f + cellSize * 2.0f);
@@ -317,21 +321,66 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         return (static_cast<size_t>(z) * ny + y) * nx + x;
     };
 
-    // Sample combined signed distance field on grid
+    // Precompute per-operand AABBs for O(1) narrow-band exterior culling (skips far-outside BVH traversals!)
+    std::vector<Aabb3f> opBoxes(sdfs.size());
+    for (size_t k = 0; k < sdfs.size(); ++k) {
+        if (!sdfs[k].nodes.empty()) opBoxes[k] = sdfs[k].nodes[0].box;
+    }
+    const f32 narrowBand = smoothR * 2.5f + cellSize * 3.0f;
+    auto boxExteriorDist = [](Vec3f p, const Aabb3f& b) -> f32 {
+        const f32 dx = std::max({b.min.x - p.x, 0.0f, p.x - b.max.x});
+        const f32 dy = std::max({b.min.y - p.y, 0.0f, p.y - b.max.y});
+        const f32 dz = std::max({b.min.z - p.z, 0.0f, p.z - b.max.z});
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+
+    // Sample combined signed distance field on grid in parallel across CPU cores!
     std::vector<f32> field(totalPts, 1e6f);
-    for (u32 z = 0; z < nz; ++z) {
+    auto sampleZSlice = [&](u32 z) {
         const f32 pz = origin.z + static_cast<f32>(z) * cellSize;
         for (u32 y = 0; y < ny; ++y) {
             const f32 py = origin.y + static_cast<f32>(y) * cellSize;
             for (u32 x = 0; x < nx; ++x) {
                 const Vec3f p{origin.x + static_cast<f32>(x) * cellSize, py, pz};
-                f32 d = sdfs[0].evalSdf(p);
+                f32 minBoxD = 1e30f;
+                for (size_t k = 0; k < opBoxes.size(); ++k) {
+                    minBoxD = std::min(minBoxD, boxExteriorDist(p, opBoxes[k]));
+                }
+                if (minBoxD > narrowBand) {
+                    field[idx3(x, y, z)] = minBoxD;
+                    continue;
+                }
+                f32 d = (boxExteriorDist(p, opBoxes[0]) > narrowBand) ? boxExteriorDist(p, opBoxes[0]) : sdfs[0].evalSdf(p);
                 for (size_t k = 1; k < sdfs.size(); ++k) {
-                    d = smoothMin(d, sdfs[k].evalSdf(p), smoothR);
+                    const f32 bd = boxExteriorDist(p, opBoxes[k]);
+                    const f32 dk = (bd > narrowBand) ? bd : sdfs[k].evalSdf(p);
+                    d = smoothMin(d, dk, smoothR);
                 }
                 field[idx3(x, y, z)] = d;
             }
         }
+    };
+
+#ifndef __EMSCRIPTEN__
+    const u32 hwThreads = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), nz));
+    if (hwThreads > 1u && totalPts >= 8192u) {
+        std::atomic<u32> nextZ{0u};
+        std::vector<std::thread> workers;
+        workers.reserve(hwThreads);
+        for (u32 t = 0; t < hwThreads; ++t) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    const u32 z = nextZ.fetch_add(1u, std::memory_order_relaxed);
+                    if (z >= nz) break;
+                    sampleZSlice(z);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    } else
+#endif
+    {
+        for (u32 z = 0; z < nz; ++z) sampleZSlice(z);
     }
 
     // Optional narrow-band 3D smoothing filter when smoothing > cellSize

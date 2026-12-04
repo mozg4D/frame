@@ -411,7 +411,10 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         }
     }
 
-    auto addAlias = [&](u32 gpuCellIdx, f32 u, f32 v, Vec2f uv, u32 edgeFlag, bool isFlatCap = false, u32 packedEdgeForCap = 0u) -> u32 {
+    std::vector<u8> aliasSideMask; // Exact per-alias cell side bitmask (bits 0..4) for zero-false-diagonal triEdgeFlags!
+
+    auto addAlias = [&](u32 gpuCellIdx, f32 u, f32 v, Vec2f uv, u32 edgeFlag,
+                        bool isFlatCap = false, u32 packedEdgeForCap = 0u, u8 sideMask = 0u) -> u32 {
         const u32 aid = static_cast<u32>(outPlan.aliasUvs.size());
         outPlan.aliasTasks.push_back(gpuCellIdx | 0x80000000u);
         outPlan.aliasTasks.push_back(aid);
@@ -419,19 +422,32 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         outPlan.aliasTasks.push_back(isFlatCap ? packedEdgeForCap : f2u(v));
         outPlan.aliasUvs.push_back(uv);
         outPlan.aliasEdgeFlags.push_back(edgeFlag);
+        aliasSideMask.push_back(sideMask);
         return aid;
     };
 
-    auto emitTri = [&](u32 a0, u32 a1, u32 a2, bool flip) {
-        if (flip) {
-            outPlan.indices.push_back(a0);
-            outPlan.indices.push_back(a2);
-            outPlan.indices.push_back(a1);
+    u32 currentOrigCellIdx = 0u;
+    auto emitTri = [&](u32 a0, u32 a1, u32 a2, bool flip, i32 explicitEdgeMask = -1) {
+        const u32 v0 = a0;
+        const u32 v1 = flip ? a2 : a1;
+        const u32 v2 = flip ? a1 : a2;
+        outPlan.indices.push_back(v0);
+        outPlan.indices.push_back(v1);
+        outPlan.indices.push_back(v2);
+        outPlan.triCellIds.push_back(currentOrigCellIdx);
+
+        u8 tef = 0u;
+        if (explicitEdgeMask >= 0) {
+            tef = static_cast<u8>(explicitEdgeMask);
         } else {
-            outPlan.indices.push_back(a0);
-            outPlan.indices.push_back(a1);
-            outPlan.indices.push_back(a2);
+            const u8 m0 = aliasSideMask[v0];
+            const u8 m1 = aliasSideMask[v1];
+            const u8 m2 = aliasSideMask[v2];
+            if ((m1 & m2) != 0u) tef |= 1u; // bc (opposite v0)
+            if ((m2 & m0) != 0u) tef |= 2u; // ca (opposite v1)
+            if ((m0 & m1) != 0u) tef |= 4u; // ab (opposite v2)
         }
+        outPlan.triEdgeFlags.push_back(tef);
     };
 
     // Symmetric midpoint watertight CCW strip stitcher between outer & inner chains
@@ -463,6 +479,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
 
     // 3. Emit GPU cellDefs & aliasTasks for every cell
     for (size_t fi = 0; fi < numCells; ++fi) {
+        currentOrigCellIdx = static_cast<u32>(fi);
         const auto& cell = cells[fi];
         if (cell.loops.empty() || cell.loops[0].size() < 2) continue;
         const auto& loop = cell.loops[0];
@@ -495,10 +512,10 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                 const u32 nv = std::max(n1, n3);
 
                 if (nu == 1 && nv == 1) {
-                    const u32 a0 = addAlias(ci, 0.0f, 0.0f, {0.0f, 0.0f}, 1u);
-                    const u32 a1 = addAlias(ci, 1.0f, 0.0f, {1.0f, 0.0f}, 1u);
-                    const u32 a2 = addAlias(ci, 1.0f, 1.0f, {1.0f, 1.0f}, 1u);
-                    const u32 a3 = addAlias(ci, 0.0f, 1.0f, {0.0f, 1.0f}, 1u);
+                    const u32 a0 = addAlias(ci, 0.0f, 0.0f, {0.0f, 0.0f}, 1u, false, 0u, (1u << 0) | (1u << 3));
+                    const u32 a1 = addAlias(ci, 1.0f, 0.0f, {1.0f, 0.0f}, 1u, false, 0u, (1u << 0) | (1u << 1));
+                    const u32 a2 = addAlias(ci, 1.0f, 1.0f, {1.0f, 1.0f}, 1u, false, 0u, (1u << 1) | (1u << 2));
+                    const u32 a3 = addAlias(ci, 0.0f, 1.0f, {0.0f, 1.0f}, 1u, false, 0u, (1u << 2) | (1u << 3));
                     emitTri(a0, a1, a2, flip != 0);
                     emitTri(a0, a2, a3, flip != 0);
                 } else if (nv == 1 && nu <= 2u * std::min(n0, n2)) {
@@ -507,12 +524,14 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     std::vector<f32> bT, tT;
                     for (u32 i = 0; i <= n0; ++i) {
                         const f32 u = static_cast<f32>(i) / static_cast<f32>(n0);
-                        bA.push_back(addAlias(ci, u, 0.0f, {u, 0.0f}, 1u));
+                        const u8 sm = static_cast<u8>((1u << 0) | (i == 0 ? (1u << 3) : 0u) | (i == n0 ? (1u << 1) : 0u));
+                        bA.push_back(addAlias(ci, u, 0.0f, {u, 0.0f}, 1u, false, 0u, sm));
                         bT.push_back(u);
                     }
                     for (u32 i = 0; i <= n2; ++i) {
                         const f32 u = static_cast<f32>(i) / static_cast<f32>(n2);
-                        tA.push_back(addAlias(ci, u, 1.0f, {u, 1.0f}, 1u));
+                        const u8 sm = static_cast<u8>((1u << 2) | (i == 0 ? (1u << 3) : 0u) | (i == n2 ? (1u << 1) : 0u));
+                        tA.push_back(addAlias(ci, u, 1.0f, {u, 1.0f}, 1u, false, 0u, sm));
                         tT.push_back(u);
                     }
                     stitchStrip(bA, bT, tA, tT, flip != 0);
@@ -521,12 +540,14 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     std::vector<f32> rT, lT;
                     for (u32 j = 0; j <= n1; ++j) {
                         const f32 v = static_cast<f32>(j) / static_cast<f32>(n1);
-                        rA.push_back(addAlias(ci, 1.0f, v, {1.0f, v}, 1u));
+                        const u8 sm = static_cast<u8>((1u << 1) | (j == 0 ? (1u << 0) : 0u) | (j == n1 ? (1u << 2) : 0u));
+                        rA.push_back(addAlias(ci, 1.0f, v, {1.0f, v}, 1u, false, 0u, sm));
                         rT.push_back(v);
                     }
                     for (u32 j = 0; j <= n3; ++j) {
                         const f32 v = static_cast<f32>(j) / static_cast<f32>(n3);
-                        lA.push_back(addAlias(ci, 0.0f, v, {0.0f, v}, 1u));
+                        const u8 sm = static_cast<u8>((1u << 3) | (j == 0 ? (1u << 0) : 0u) | (j == n3 ? (1u << 2) : 0u));
+                        lA.push_back(addAlias(ci, 0.0f, v, {0.0f, v}, 1u, false, 0u, sm));
                         lT.push_back(v);
                     }
                     stitchStrip(rA, rT, lA, lT, flip != 0);
@@ -537,8 +558,10 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         const f32 v = static_cast<f32>(j) / static_cast<f32>(nv);
                         for (u32 i = 0; i <= nu; ++i) {
                             const f32 u = static_cast<f32>(i) / static_cast<f32>(nu);
-                            const u32 ef = (i == 0 || i == nu || j == 0 || j == nv) ? 1u : 0u;
-                            grid[static_cast<size_t>(j) * nx1 + i] = addAlias(ci, u, v, {u, v}, ef);
+                            const u8 sm = static_cast<u8>((j == 0 ? (1u << 0) : 0u) | (i == nu ? (1u << 1) : 0u) |
+                                                          (j == nv ? (1u << 2) : 0u) | (i == 0 ? (1u << 3) : 0u));
+                            const u32 ef = sm != 0u ? 1u : 0u;
+                            grid[static_cast<size_t>(j) * nx1 + i] = addAlias(ci, u, v, {u, v}, ef, false, 0u, sm);
                         }
                     }
                     for (u32 j = 0; j < nv; ++j) {
@@ -575,28 +598,28 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         }
                     }
                     const u32 ca[4] = {
-                        addAlias(ci, 0.0f, 0.0f, {0.0f, 0.0f}, 1u),
-                        addAlias(ci, 1.0f, 0.0f, {1.0f, 0.0f}, 1u),
-                        addAlias(ci, 1.0f, 1.0f, {1.0f, 1.0f}, 1u),
-                        addAlias(ci, 0.0f, 1.0f, {0.0f, 1.0f}, 1u),
+                        addAlias(ci, 0.0f, 0.0f, {0.0f, 0.0f}, 1u, false, 0u, (1u << 0) | (1u << 3)),
+                        addAlias(ci, 1.0f, 0.0f, {1.0f, 0.0f}, 1u, false, 0u, (1u << 0) | (1u << 1)),
+                        addAlias(ci, 1.0f, 1.0f, {1.0f, 1.0f}, 1u, false, 0u, (1u << 1) | (1u << 2)),
+                        addAlias(ci, 0.0f, 1.0f, {0.0f, 1.0f}, 1u, false, 0u, (1u << 2) | (1u << 3)),
                     };
-                    auto buildOuter = [&](u32 sideN, u32 c0, u32 c1, auto uvFn) {
+                    auto buildOuter = [&](u32 sideN, u32 c0, u32 c1, u8 sideBit, auto uvFn) {
                         std::vector<u32> a{ca[c0]};
                         std::vector<f32> t{0.0f};
                         for (u32 k = 1; k < sideN; ++k) {
                             const f32 s = static_cast<f32>(k) / static_cast<f32>(sideN);
                             const Vec2f p = uvFn(s);
-                            a.push_back(addAlias(ci, p.x, p.y, p, 1u));
+                            a.push_back(addAlias(ci, p.x, p.y, p, 1u, false, 0u, sideBit));
                             t.push_back(s);
                         }
                         a.push_back(ca[c1]);
                         t.push_back(1.0f);
                         return std::pair{std::move(a), std::move(t)};
                     };
-                    auto [s0A, s0T] = buildOuter(n0, 0, 1, [](f32 s) { return Vec2f{s, 0.0f}; });
-                    auto [s1A, s1T] = buildOuter(n1, 1, 2, [](f32 s) { return Vec2f{1.0f, s}; });
-                    auto [s2A, s2T] = buildOuter(n2, 2, 3, [](f32 s) { return Vec2f{1.0f - s, 1.0f}; });
-                    auto [s3A, s3T] = buildOuter(n3, 3, 0, [](f32 s) { return Vec2f{0.0f, 1.0f - s}; });
+                    auto [s0A, s0T] = buildOuter(n0, 0, 1, 1u << 0, [](f32 s) { return Vec2f{s, 0.0f}; });
+                    auto [s1A, s1T] = buildOuter(n1, 1, 2, 1u << 1, [](f32 s) { return Vec2f{1.0f, s}; });
+                    auto [s2A, s2T] = buildOuter(n2, 2, 3, 1u << 2, [](f32 s) { return Vec2f{1.0f - s, 1.0f}; });
+                    auto [s3A, s3T] = buildOuter(n3, 3, 0, 1u << 3, [](f32 s) { return Vec2f{0.0f, 1.0f - s}; });
 
                     std::vector<u32> i0A, i1A, i2A, i3A;
                     std::vector<f32> i0T, i1T, i2T, i3T;
@@ -645,8 +668,9 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     for (u32 i = 0; i <= n - j; ++i) {
                         const f32 w1 = static_cast<f32>(i) / static_cast<f32>(n);
                         const f32 w2 = static_cast<f32>(j) / static_cast<f32>(n);
-                        const u32 ef = (i == 0 || j == 0 || i + j == n) ? 1u : 0u;
-                        rows[j][i] = addAlias(ci, w1, w2, {w1, w2}, ef);
+                        const u8 sm = static_cast<u8>((j == 0 ? (1u << 0) : 0u) | (i + j == n ? (1u << 1) : 0u) | (i == 0 ? (1u << 2) : 0u));
+                        const u32 ef = sm != 0u ? 1u : 0u;
+                        rows[j][i] = addAlias(ci, w1, w2, {w1, w2}, ef, false, 0u, sm);
                     }
                 }
                 for (u32 j = 0; j < n; ++j) {
@@ -660,16 +684,17 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
             } else if (sides == 2) {
                 const u32 nu = std::max({ns[0], ns[1], 2u});
                 const u32 nv = std::max<u32>(options.mode == SplinePatchMode::Organic ? fsubdiv : std::min(fsubdiv, nu), 2u);
-                const u32 aStart = addAlias(ci, 0.0f, 0.5f, {0.0f, 0.5f}, 1u);
-                const u32 aEnd   = addAlias(ci, 1.0f, 0.5f, {1.0f, 0.5f}, 1u);
+                const u32 aStart = addAlias(ci, 0.0f, 0.5f, {0.0f, 0.5f}, 1u, false, 0u, (1u << 0) | (1u << 1));
+                const u32 aEnd   = addAlias(ci, 1.0f, 0.5f, {1.0f, 0.5f}, 1u, false, 0u, (1u << 0) | (1u << 1));
                 std::vector<std::vector<u32>> cols(nu - 1u);
                 for (u32 i = 1; i < nu; ++i) {
                     const f32 u = static_cast<f32>(i) / static_cast<f32>(nu);
                     cols[i - 1].resize(nv + 1u);
                     for (u32 j = 0; j <= nv; ++j) {
                         const f32 v = static_cast<f32>(j) / static_cast<f32>(nv);
-                        const u32 ef = (j == 0 || j == nv) ? 1u : 0u;
-                        cols[i - 1][j] = addAlias(ci, u, v, {u, v}, ef);
+                        const u8 sm = static_cast<u8>((j == 0 ? (1u << 0) : 0u) | (j == nv ? (1u << 1) : 0u));
+                        const u32 ef = sm != 0u ? 1u : 0u;
+                        cols[i - 1][j] = addAlias(ci, u, v, {u, v}, ef, false, 0u, sm);
                     }
                 }
                 for (u32 j = 0; j < nv; ++j) emitTri(aStart, cols[0][j], cols[0][j + 1], flip != 0);
@@ -690,12 +715,16 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     rings[r].reserve(5u * r);
                     for (u32 side = 0; side < 5u; ++side) {
                         const u32 next = (side + 1u) % 5u;
+                        const u32 prev = (side + 4u) % 5u;
                         for (u32 k = 0; k < r; ++k) {
                             const f32 t = static_cast<f32>(k) / static_cast<f32>(r);
                             const f32 px = rf * (kPentVx[side] * (1.0f - t) + kPentVx[next] * t);
                             const f32 py = rf * (kPentVy[side] * (1.0f - t) + kPentVy[next] * t);
                             const Vec2f uv{0.5f + 0.45f * px, 0.5f + 0.45f * py};
-                            rings[r].push_back(addAlias(ci, px, py, uv, r == n ? 1u : 0u));
+                            const u8 sm = (r == n)
+                                              ? static_cast<u8>((1u << side) | (k == 0 ? (1u << prev) : 0u))
+                                              : 0u;
+                            rings[r].push_back(addAlias(ci, px, py, uv, r == n ? 1u : 0u, false, 0u, sm));
                         }
                     }
                 }
@@ -798,6 +827,31 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
             std::vector<Vec2d> triVerts2D;
             std::vector<u32> triIndices;
             if (cad::triangulatePolygons2D(loops2D, triVerts2D, triIndices) && triVerts2D.size() == flatSamples.size()) {
+                // Build loop ownership + local index for exact boundary-edge classification on flat caps (zero ear-clip diagonals!)
+                std::vector<u32> flatLoopId(flatSamples.size(), 0u);
+                std::vector<u32> flatLoopPos(flatSamples.size(), 0u);
+                std::vector<u32> flatLoopLen(flatSamples.size(), 0u);
+                {
+                    u32 base = 0u;
+                    for (u32 li = 0; li < static_cast<u32>(loopSamples.size()); ++li) {
+                        const u32 len = static_cast<u32>(loopSamples[li].size());
+                        for (u32 p = 0; p < len; ++p) {
+                            flatLoopId[base + p]  = li;
+                            flatLoopPos[base + p] = p;
+                            flatLoopLen[base + p] = len;
+                        }
+                        base += len;
+                    }
+                }
+                auto isCapBoundary = [&](u32 ia, u32 ib) -> bool {
+                    if (flatLoopId[ia] != flatLoopId[ib]) return false;
+                    const u32 len = flatLoopLen[ia];
+                    if (len < 2u) return false;
+                    const u32 pa = flatLoopPos[ia];
+                    const u32 pb = flatLoopPos[ib];
+                    return ((pa + 1u) % len == pb) || ((pb + 1u) % len == pa);
+                };
+
                 const f64 span = std::max({maxX - minX, maxY - minY, 1e-4});
                 std::vector<u32> capAliases(flatSamples.size());
                 for (size_t k = 0; k < flatSamples.size(); ++k) {
@@ -808,7 +862,14 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     capAliases[k] = addAlias(ci, flatSamples[k].param, 0.0f, uv, 1u, true, flatSamples[k].packedEdge);
                 }
                 for (size_t t = 0; t + 2 < triIndices.size(); t += 3) {
-                    emitTri(capAliases[triIndices[t]], capAliases[triIndices[t + 1]], capAliases[triIndices[t + 2]], flip != 0);
+                    const u32 k0 = triIndices[t];
+                    const u32 k1 = flip ? triIndices[t + 2] : triIndices[t + 1];
+                    const u32 k2 = flip ? triIndices[t + 1] : triIndices[t + 2];
+                    u8 tef = 0u;
+                    if (isCapBoundary(k1, k2)) tef |= 1u; // bc
+                    if (isCapBoundary(k2, k0)) tef |= 2u; // ca
+                    if (isCapBoundary(k0, k1)) tef |= 4u; // ab
+                    emitTri(capAliases[triIndices[t]], capAliases[triIndices[t + 1]], capAliases[triIndices[t + 2]], flip != 0, static_cast<i32>(tef));
                 }
             }
         }

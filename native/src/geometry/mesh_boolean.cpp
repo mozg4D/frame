@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 #include <unordered_map>
 #include <vector>
 
@@ -596,81 +600,123 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         bvhA.build(trisA);
         bvhB.build(trisB);
 
-        // 1. Split A's triangles against intersecting triangles of B, and vice versa
+        // 1. Split A's triangles against intersecting triangles of B, and vice versa (parallelized across CPU cores!)
         std::vector<BoolTri> piecesA, piecesB;
-        piecesA.reserve(trisA.size() * 2);
-        piecesB.reserve(trisB.size() * 2);
-
-        std::vector<u32> overlapBuf;
-        for (const auto& ta : trisA) {
-            overlapBuf.clear();
-            bvhB.queryOverlap({ta.bmin, ta.bmax}, eps * 2.0, overlapBuf);
-            if (overlapBuf.empty()) {
-                piecesA.push_back(ta);
-            } else {
-                splitTriangleByOpponents(ta, overlapBuf, trisB, eps, piecesA);
+        auto splitParallel = [&](const std::vector<BoolTri>& src, const TriBvh& oppBvh,
+                                 const std::vector<BoolTri>& oppTris, std::vector<BoolTri>& outPieces) {
+            outPieces.clear();
+            outPieces.reserve(src.size() * 2);
+#ifndef __EMSCRIPTEN__
+            const u32 hw = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), static_cast<u32>(src.size() / 64u)));
+            if (hw > 1u) {
+                std::vector<std::vector<BoolTri>> locals(hw);
+                std::vector<std::thread> workers;
+                workers.reserve(hw);
+                const size_t chunk = (src.size() + hw - 1u) / hw;
+                for (u32 wi = 0; wi < hw; ++wi) {
+                    const size_t b = wi * chunk;
+                    const size_t e = std::min(src.size(), b + chunk);
+                    workers.emplace_back([&, wi, b, e]() {
+                        std::vector<u32> ov;
+                        locals[wi].reserve((e - b) * 2u);
+                        for (size_t i = b; i < e; ++i) {
+                            ov.clear();
+                            oppBvh.queryOverlap({src[i].bmin, src[i].bmax}, eps * 2.0, ov);
+                            if (ov.empty()) locals[wi].push_back(src[i]);
+                            else            splitTriangleByOpponents(src[i], ov, oppTris, eps, locals[wi]);
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+                for (auto& lv : locals) outPieces.insert(outPieces.end(), lv.begin(), lv.end());
+                return;
             }
-        }
-
-        for (const auto& tb : trisB) {
-            overlapBuf.clear();
-            bvhA.queryOverlap({tb.bmin, tb.bmax}, eps * 2.0, overlapBuf);
-            if (overlapBuf.empty()) {
-                piecesB.push_back(tb);
-            } else {
-                splitTriangleByOpponents(tb, overlapBuf, trisA, eps, piecesB);
+#endif
+            std::vector<u32> overlapBuf;
+            for (const auto& t : src) {
+                overlapBuf.clear();
+                oppBvh.queryOverlap({t.bmin, t.bmax}, eps * 2.0, overlapBuf);
+                if (overlapBuf.empty()) outPieces.push_back(t);
+                else                    splitTriangleByOpponents(t, overlapBuf, oppTris, eps, outPieces);
             }
-        }
+        };
 
-        // 2. Classify each piece via Fast Generalized Winding Number + Coplanar Tie-Breaking
-        kept.reserve(piecesA.size() + piecesB.size());
+        splitParallel(trisA, bvhB, trisB, piecesA);
+        splitParallel(trisB, bvhA, trisA, piecesB);
 
-        for (const auto& p : piecesA) {
-            const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
-            const int copl = bvhB.detectCoplanar(centroid, p.normal, eps * 4.0);
-            bool keep = false;
-            if (copl != 0) {
-                if (input.op == BooleanOp::Union)          keep = (copl > 0);
-                else if (input.op == BooleanOp::Subtract)  keep = (copl < 0);
-                else                                       keep = (copl > 0); // Intersect
-            } else {
-                const bool insideB = (bvhB.windingNumber(centroid) > 0.5);
-                if (input.op == BooleanOp::Union)          keep = !insideB;
-                else if (input.op == BooleanOp::Subtract)  keep = !insideB;
-                else                                       keep =  insideB;
-            }
-            if (keep) kept.push_back(p);
-        }
-
-        for (const auto& p : piecesB) {
-            const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
-            const int copl = bvhA.detectCoplanar(centroid, p.normal, eps * 4.0);
-            bool keep = false;
-            bool flip = false;
-            if (copl != 0) {
-                // A already resolved coplanar faces to avoid duplicate overlapping geometry
-                keep = false;
-            } else {
-                const bool insideA = (bvhA.windingNumber(centroid) > 0.5);
-                if (input.op == BooleanOp::Union) {
-                    keep = !insideA;
-                } else if (input.op == BooleanOp::Subtract) {
-                    keep = insideA;
-                    flip = true;
+        // 2. Classify each piece via Fast Generalized Winding Number + Coplanar Tie-Breaking (parallelized!)
+        std::vector<u8> keepA(piecesA.size(), 0u);
+        std::vector<u8> keepB(piecesB.size(), 0u); // 0=drop, 1=keep, 2=keep+flip
+        auto runClassifyA = [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                const auto& p = piecesA[i];
+                const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
+                const int copl = bvhB.detectCoplanar(centroid, p.normal, eps * 4.0);
+                bool keep = false;
+                if (copl != 0) {
+                    if (input.op == BooleanOp::Union)          keep = (copl > 0);
+                    else if (input.op == BooleanOp::Subtract)  keep = (copl < 0);
+                    else                                       keep = (copl > 0);
                 } else {
-                    keep = insideA;
+                    const bool insideB = (bvhB.windingNumber(centroid) > 0.5);
+                    if (input.op == BooleanOp::Union)          keep = !insideB;
+                    else if (input.op == BooleanOp::Subtract)  keep = !insideB;
+                    else                                       keep =  insideB;
                 }
+                keepA[i] = keep ? 1u : 0u;
             }
-            if (keep) {
-                BoolTri outT = p;
-                if (flip) {
-                    std::swap(outT.v[1], outT.v[2]);
-                    std::swap(outT.uv[1], outT.uv[2]);
-                    outT.edgeFlags = static_cast<u8>((outT.edgeFlags & 1u) | ((outT.edgeFlags & 2u) << 1u) | ((outT.edgeFlags & 4u) >> 1u));
-                    outT.recomputeMeta();
-                }
-                kept.push_back(outT);
+        };
+        auto runClassifyB = [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                const auto& p = piecesB[i];
+                const Vec3d centroid = (p.v[0] + p.v[1] + p.v[2]) * (1.0 / 3.0);
+                const int copl = bvhA.detectCoplanar(centroid, p.normal, eps * 4.0);
+                if (copl != 0) continue;
+                const bool insideA = (bvhA.windingNumber(centroid) > 0.5);
+                if (input.op == BooleanOp::Union)         keepB[i] = !insideA ? 1u : 0u;
+                else if (input.op == BooleanOp::Subtract) keepB[i] = insideA ? 2u : 0u;
+                else                                      keepB[i] = insideA ? 1u : 0u;
             }
+        };
+
+#ifndef __EMSCRIPTEN__
+        const size_t totalPieces = piecesA.size() + piecesB.size();
+        const u32 hwC = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), static_cast<u32>(totalPieces / 128u)));
+        if (hwC > 1u) {
+            std::vector<std::thread> workers;
+            workers.reserve(hwC);
+            const size_t chunkA = (piecesA.size() + hwC - 1u) / hwC;
+            const size_t chunkB = (piecesB.size() + hwC - 1u) / hwC;
+            for (u32 wi = 0; wi < hwC; ++wi) {
+                workers.emplace_back([&, wi]() {
+                    const size_t ba = wi * chunkA, ea = std::min(piecesA.size(), ba + chunkA);
+                    if (ba < ea) runClassifyA(ba, ea);
+                    const size_t bb = wi * chunkB, eb = std::min(piecesB.size(), bb + chunkB);
+                    if (bb < eb) runClassifyB(bb, eb);
+                });
+            }
+            for (auto& w : workers) w.join();
+        } else
+#endif
+        {
+            runClassifyA(0, piecesA.size());
+            runClassifyB(0, piecesB.size());
+        }
+
+        kept.reserve(piecesA.size() + piecesB.size());
+        for (size_t i = 0; i < piecesA.size(); ++i) {
+            if (keepA[i]) kept.push_back(piecesA[i]);
+        }
+        for (size_t i = 0; i < piecesB.size(); ++i) {
+            if (!keepB[i]) continue;
+            BoolTri outT = piecesB[i];
+            if (keepB[i] == 2u) {
+                std::swap(outT.v[1], outT.v[2]);
+                std::swap(outT.uv[1], outT.uv[2]);
+                outT.edgeFlags = static_cast<u8>((outT.edgeFlags & 1u) | ((outT.edgeFlags & 2u) << 1u) | ((outT.edgeFlags & 4u) >> 1u));
+                outT.recomputeMeta();
+            }
+            kept.push_back(outT);
         }
     }
 

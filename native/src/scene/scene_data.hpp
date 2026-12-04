@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
@@ -11,33 +12,75 @@
 namespace frame {
 
 // =============================================================================
-// Scene Documentation Store (FrameDocumentation contract: bounded undo, epoch, HASH persistence)
+// Scene Documentation Store (FrameDocumentation contract: compact diff undo,
+// 1s word-grouped typing coalescing, flush/seal barriers, 4M UTF-16 cap, HASH persistence)
 // =============================================================================
 
 class SceneDocStore {
 public:
+    static constexpr size_t kMaxUtf16CodeUnits = 4u * 1024u * 1024u; // 4M UTF-16 code units
+
     void reset() {
         text_.clear();
         undoStack_.clear();
         redoStack_.clear();
+        lastEditSec_  = -1e30;
+        groupSealed_  = true;
         ++epoch_;
         revision_ = 0;
     }
 
     void loadFromHash(std::string text) {
+        clampToUtf16Cap(text);
         text_ = std::move(text);
         undoStack_.clear();
         redoStack_.clear();
+        lastEditSec_  = -1e30;
+        groupSealed_  = true;
         ++epoch_;
         ++revision_;
     }
 
-    bool setText(std::string newText, bool recordUndo = true) {
+    // Explicit flush/seal barrier so subsequent typing starts a fresh Undo group (e.g. on blur/paste/save)
+    void flushUndoGroup() { groupSealed_ = true; }
+    void sealUndoBarrier() { groupSealed_ = true; }
+
+    bool setText(std::string newText, bool recordUndo = true, f64 nowSec = -1.0) {
+        clampToUtf16Cap(newText);
         if (newText == text_) return false;
         if (recordUndo) {
-            if (undoStack_.size() >= kMaxUndoSteps) undoStack_.erase(undoStack_.begin());
-            undoStack_.push_back(text_);
+            DocPatch patch = computeDiff(text_, newText);
+            const bool isWordBoundary = (patch.inserted.find(' ') != std::string::npos ||
+                                         patch.inserted.find('\n') != std::string::npos ||
+                                         patch.removed.find(' ') != std::string::npos ||
+                                         patch.removed.find('\n') != std::string::npos);
+            const bool withinTime = (nowSec >= 0.0 && lastEditSec_ >= 0.0 && (nowSec - lastEditSec_) <= 1.0);
+            bool coalesced = false;
+            if (!groupSealed_ && !undoStack_.empty() && withinTime && !isWordBoundary) {
+                DocPatch& prev = undoStack_.back();
+                // Coalesce contiguous single-word append typing (prev inserted right before patch.offset)
+                if (patch.removed.empty() && prev.removed.empty() &&
+                    patch.offset == prev.offset + prev.inserted.size() &&
+                    patch.inserted.size() <= 4u) {
+                    prev.inserted += patch.inserted;
+                    coalesced = true;
+                }
+                // Coalesce contiguous backspace deletion
+                else if (patch.inserted.empty() && prev.inserted.empty() &&
+                         patch.offset + patch.removed.size() == prev.offset &&
+                         patch.removed.size() <= 4u) {
+                    prev.removed.insert(0, patch.removed);
+                    prev.offset = patch.offset;
+                    coalesced = true;
+                }
+            }
+            if (!coalesced) {
+                if (undoStack_.size() >= kMaxUndoSteps) undoStack_.erase(undoStack_.begin());
+                undoStack_.push_back(std::move(patch));
+            }
             redoStack_.clear();
+            groupSealed_ = isWordBoundary;
+            if (nowSec >= 0.0) lastEditSec_ = nowSec;
         }
         text_ = std::move(newText);
         ++revision_;
@@ -46,18 +89,26 @@ public:
 
     bool undo() {
         if (undoStack_.empty()) return false;
-        redoStack_.push_back(text_);
-        text_ = std::move(undoStack_.back());
+        groupSealed_ = true;
+        DocPatch p = std::move(undoStack_.back());
         undoStack_.pop_back();
+        if (p.offset <= text_.size() && p.offset + p.inserted.size() <= text_.size()) {
+            text_.replace(p.offset, p.inserted.size(), p.removed);
+        }
+        redoStack_.push_back(std::move(p));
         ++revision_;
         return true;
     }
 
     bool redo() {
         if (redoStack_.empty()) return false;
-        undoStack_.push_back(text_);
-        text_ = std::move(redoStack_.back());
+        groupSealed_ = true;
+        DocPatch p = std::move(redoStack_.back());
         redoStack_.pop_back();
+        if (p.offset <= text_.size() && p.offset + p.removed.size() <= text_.size()) {
+            text_.replace(p.offset, p.removed.size(), p.inserted);
+        }
+        undoStack_.push_back(std::move(p));
         ++revision_;
         return true;
     }
@@ -67,14 +118,65 @@ public:
     u64 revision() const { return revision_; }
     bool canUndo() const { return !undoStack_.empty(); }
     bool canRedo() const { return !redoStack_.empty(); }
+    size_t undoDepth() const { return undoStack_.size(); }
+    size_t redoDepth() const { return redoStack_.size(); }
+    static size_t utf16CodeUnitCount(std::string_view s) {
+        size_t units = 0;
+        for (size_t i = 0; i < s.size();) {
+            const u8 c = static_cast<u8>(s[i]);
+            if (c < 0x80u) { ++units; i += 1u; }
+            else if ((c & 0xE0u) == 0xC0u) { ++units; i += 2u; }
+            else if ((c & 0xF0u) == 0xE0u) { ++units; i += 3u; }
+            else { units += 2u; i += 4u; }
+        }
+        return units;
+    }
 
 private:
-    static constexpr size_t kMaxUndoSteps = 128;
-    std::string              text_;
-    std::vector<std::string> undoStack_;
-    std::vector<std::string> redoStack_;
-    u64                      epoch_    = 1;
-    u64                      revision_ = 0;
+    struct DocPatch {
+        size_t      offset = 0;
+        std::string removed;
+        std::string inserted;
+    };
+
+    static DocPatch computeDiff(const std::string& before, const std::string& after) {
+        size_t pref = 0;
+        const size_t minLen = std::min(before.size(), after.size());
+        while (pref < minLen && before[pref] == after[pref]) ++pref;
+        size_t bEnd = before.size(), aEnd = after.size();
+        while (bEnd > pref && aEnd > pref && before[bEnd - 1] == after[aEnd - 1]) {
+            --bEnd; --aEnd;
+        }
+        return DocPatch{pref, before.substr(pref, bEnd - pref), after.substr(pref, aEnd - pref)};
+    }
+
+    static void clampToUtf16Cap(std::string& s) {
+        size_t units = 0, i = 0;
+        while (i < s.size()) {
+            const u8 c = static_cast<u8>(s[i]);
+            size_t step = 1;
+            size_t addU = 1;
+            if ((c & 0x80u) == 0u)      { step = 1; addU = 1; }
+            else if ((c & 0xE0u) == 0xC0u) { step = 2; addU = 1; }
+            else if ((c & 0xF0u) == 0xE0u) { step = 3; addU = 1; }
+            else if ((c & 0xF8u) == 0xF0u) { step = 4; addU = 2; } // UTF-16 surrogate pair
+            if (i + step > s.size() || units + addU > kMaxUtf16CodeUnits) {
+                s.resize(i);
+                return;
+            }
+            i += step;
+            units += addU;
+        }
+    }
+
+    static constexpr size_t kMaxUndoSteps = 256;
+    std::string             text_;
+    std::vector<DocPatch>   undoStack_;
+    std::vector<DocPatch>   redoStack_;
+    f64                     lastEditSec_ = -1e30;
+    bool                    groupSealed_ = true;
+    u64                     epoch_       = 1;
+    u64                     revision_    = 0;
 };
 
 // =============================================================================
@@ -82,11 +184,13 @@ private:
 // =============================================================================
 
 struct AuthorRecord {
-    std::string id;
-    std::string kind = "data"; // "data" | "source" | "schema" | "binding" | "opaque"
-    std::string format;        // e.g. "frame.scene-control"
-    std::string payload;       // UTF-8 structured/opaque payload (inert by default!)
-    u64         revision = 1;
+    std::string              id;
+    std::string              kind = "opaque"; // "source" | "schema" | "binding" | "opaque" | "data"
+    std::string              format;          // e.g. "frame.scene-control" or language for "source"
+    std::string              payload;         // UTF-8 structured/opaque payload (inert by default!)
+    u64                      revision = 0;
+    std::string              name;            // Human-readable name (web FrameAuthorData r.name)
+    std::vector<std::string> refsJson;        // Preserved typed refs JSON entries for web round-trip
 };
 
 struct AuthorEnvelope {
@@ -163,6 +267,12 @@ public:
 
     u64 globalCasGeneration() const { return globalCasGeneration_; }
     const std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash>& all() const { return envelopes_; }
+
+    // Restores a complete persisted envelope verbatim (version, revision, records, retired tombstones)
+    void restoreEnvelope(Guid128 ownerGuid, AuthorEnvelope env) {
+        envelopes_[ownerGuid] = std::move(env);
+        ++globalCasGeneration_;
+    }
 
 private:
     std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash> envelopes_;
@@ -255,17 +365,25 @@ struct SceneControlWidget {
     f64         value   = 0.0;
     bool        boolVal = false;
     std::string targetEntity; // Entity name or GUID hex (empty = selected entity)
-    std::string propertyPath; // e.g. "pos.y", "rot.y", "scl.x", "morph.0", "plant.growth", "extrude.depth", "camera.fov", "light.intensity", "physics.enabled"
+    std::string propertyPath; // e.g. "pos.y", "rot.y", "scl.x", "morph.0", "plant.growth", "extrude.depth", "camera.fov", "light.intensity", "physics.enabled", "mat.rough", "field.foo"
     std::string command;      // Optional CommandBus command name for buttons
+    std::string formula;      // Optional declarative formula expression (e.g. "radius * 2 + 0.5")
+};
+
+struct SceneControlFormula {
+    std::string targetEntity;
+    std::string propertyPath;
+    std::string expression;
 };
 
 struct SceneControlProgram {
-    std::string                     id;
-    std::string                     title;
-    std::string                     source;
-    bool                            enabled  = true;
-    u64                             revision = 1;
-    std::vector<SceneControlWidget> widgets;
+    std::string                      id;
+    std::string                      title;
+    std::string                      source;
+    bool                             enabled  = true;
+    u64                              revision = 1;
+    std::vector<SceneControlWidget>  widgets;
+    std::vector<SceneControlFormula> formulas;
 };
 
 class SceneControlProgramStore {
@@ -275,12 +393,17 @@ public:
         ++revision_;
     }
 
-    // Parses simple declarative lines when widgets are omitted:
+    // Parses simple declarative lines when widgets/formulas are omitted:
     //   slider <id> <min> <max> <val> <target> <property> [label...]
     //   toggle <id> <0|1> <target> <property> [label...]
     //   button <id> <command> [label...]
-    static std::vector<SceneControlWidget> parseDeclarativeSource(const std::string& source) {
-        std::vector<SceneControlWidget> out;
+    //   formula <target> <property> = <expr...>
+    //   set <target>.<property> = <expr...>
+    static void parseDeclarativeSource(const std::string& source,
+                                       std::vector<SceneControlWidget>& outWidgets,
+                                       std::vector<SceneControlFormula>& outFormulas) {
+        outWidgets.clear();
+        outFormulas.clear();
         size_t pos = 0;
         while (pos < source.size()) {
             size_t end = source.find('\n', pos);
@@ -288,15 +411,59 @@ public:
             std::string line = source.substr(pos, end - pos);
             pos = end + 1;
             if (!line.empty() && line.back() == '\r') line.pop_back();
+            // Strip # comments
+            if (const size_t hashPos = line.find('#'); hashPos != std::string::npos) {
+                line.resize(hashPos);
+            }
+            // Check formula / set lines before tokenizing RHS
+            size_t lead = 0;
+            while (lead < line.size() && (line[lead] == ' ' || line[lead] == '\t')) ++lead;
+            if (lead >= line.size()) continue;
+            const std::string trimmed = line.substr(lead);
+            if (trimmed.starts_with("formula ") || trimmed.starts_with("set ")) {
+                const size_t eq = trimmed.find('=');
+                if (eq != std::string::npos && eq + 1 < trimmed.size()) {
+                    const std::string lhs = trimmed.substr(0, eq);
+                    std::string rhs = trimmed.substr(eq + 1);
+                    size_t r0 = 0;
+                    while (r0 < rhs.size() && (rhs[r0] == ' ' || rhs[r0] == '\t')) ++r0;
+                    rhs = rhs.substr(r0);
+                    std::vector<std::string> ltok;
+                    size_t li = 0;
+                    while (li < lhs.size()) {
+                        while (li < lhs.size() && (lhs[li] == ' ' || lhs[li] == '\t')) ++li;
+                        if (li >= lhs.size()) break;
+                        size_t lj = li;
+                        while (lj < lhs.size() && lhs[lj] != ' ' && lhs[lj] != '\t') ++lj;
+                        ltok.push_back(lhs.substr(li, lj - li));
+                        li = lj;
+                    }
+                    SceneControlFormula fm{};
+                    fm.expression = rhs;
+                    if (ltok.size() >= 3) {
+                        fm.targetEntity = (ltok[1] == "*") ? std::string{} : ltok[1];
+                        fm.propertyPath = ltok[2];
+                        outFormulas.push_back(std::move(fm));
+                    } else if (ltok.size() == 2) {
+                        const size_t dot = ltok[1].find('.');
+                        if (dot != std::string::npos) {
+                            fm.targetEntity = (ltok[1].substr(0, dot) == "*") ? std::string{} : ltok[1].substr(0, dot);
+                            fm.propertyPath = ltok[1].substr(dot + 1);
+                            outFormulas.push_back(std::move(fm));
+                        }
+                    }
+                }
+                continue;
+            }
             // Tokenize whitespace
             std::vector<std::string> tok;
             size_t i = 0;
-            while (i < line.size()) {
-                while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-                if (i >= line.size() || line[i] == '#') break;
+            while (i < trimmed.size()) {
+                while (i < trimmed.size() && (trimmed[i] == ' ' || trimmed[i] == '\t')) ++i;
+                if (i >= trimmed.size()) break;
                 size_t j = i;
-                while (j < line.size() && line[j] != ' ' && line[j] != '\t') ++j;
-                tok.push_back(line.substr(i, j - i));
+                while (j < trimmed.size() && trimmed[j] != ' ' && trimmed[j] != '\t') ++j;
+                tok.push_back(trimmed.substr(i, j - i));
                 i = j;
             }
             if (tok.empty()) continue;
@@ -311,7 +478,7 @@ public:
                 w.propertyPath = tok[6];
                 w.label        = tok.size() >= 8 ? tok[7] : tok[1];
                 for (size_t k = 8; k < tok.size(); ++k) w.label += " " + tok[k];
-                out.push_back(std::move(w));
+                outWidgets.push_back(std::move(w));
             } else if (tok[0] == "toggle" && tok.size() >= 5) {
                 SceneControlWidget w{};
                 w.kind         = "toggle";
@@ -321,7 +488,7 @@ public:
                 w.propertyPath = tok[4];
                 w.label        = tok.size() >= 6 ? tok[5] : tok[1];
                 for (size_t k = 6; k < tok.size(); ++k) w.label += " " + tok[k];
-                out.push_back(std::move(w));
+                outWidgets.push_back(std::move(w));
             } else if (tok[0] == "button" && tok.size() >= 3) {
                 SceneControlWidget w{};
                 w.kind    = "button";
@@ -329,17 +496,27 @@ public:
                 w.command = tok[2];
                 w.label   = tok.size() >= 4 ? tok[3] : tok[1];
                 for (size_t k = 4; k < tok.size(); ++k) w.label += " " + tok[k];
-                out.push_back(std::move(w));
+                outWidgets.push_back(std::move(w));
             }
         }
-        return out;
+    }
+
+    static std::vector<SceneControlWidget> parseDeclarativeSource(const std::string& source) {
+        std::vector<SceneControlWidget> w;
+        std::vector<SceneControlFormula> f;
+        parseDeclarativeSource(source, w, f);
+        return w;
     }
 
     bool set(SceneControlProgram prog) {
         if (prog.id.empty() || prog.id.size() > 128) return false;
         if (prog.title.empty()) prog.title = prog.id;
-        if (prog.widgets.empty() && !prog.source.empty()) {
-            prog.widgets = parseDeclarativeSource(prog.source);
+        if ((prog.widgets.empty() || prog.formulas.empty()) && !prog.source.empty()) {
+            std::vector<SceneControlWidget> parsedW;
+            std::vector<SceneControlFormula> parsedF;
+            parseDeclarativeSource(prog.source, parsedW, parsedF);
+            if (prog.widgets.empty())  prog.widgets  = std::move(parsedW);
+            if (prog.formulas.empty()) prog.formulas = std::move(parsedF);
         }
         for (auto& p : programs_) {
             if (p.id == prog.id) {

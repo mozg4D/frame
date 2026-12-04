@@ -350,7 +350,9 @@ bool Dx12SplinePatchGenerator::readbackToCanonicalMesh(const RmfRibbonPlan& plan
     outMesh.normals.resize(lastAliasCount_);
     outMesh.uvs.resize(lastAliasCount_);
     outMesh.vertexEdgeFlags.resize(lastAliasCount_);
-    outMesh.indices = plan.indices;
+    outMesh.indices      = plan.indices;
+    outMesh.triCellIds   = plan.triCellIds;
+    outMesh.triEdgeFlags = plan.triEdgeFlags;
     outMesh.hasAuthoredUv = true;
 
     const auto* verts = static_cast<const GpuVertex*>(rb.mapped);

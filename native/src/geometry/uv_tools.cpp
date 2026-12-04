@@ -655,6 +655,42 @@ bool packUvIslands(CanonicalMesh& mesh, f32 margin) {
     return true;
 }
 
+bool applyCubicBoxProjection(CanonicalMesh& mesh, const Mat4d& localBoxMatrix) {
+    if (mesh.positions.empty() || mesh.indices.size() < 3) return false;
+    mesh.uvProjectionMatrix    = localBoxMatrix;
+    mesh.hasCustomUvProjection = true;
+    const Mat4d invProj        = Mat4d::inverseAffine(localBoxMatrix);
+
+    const size_t nv = mesh.positions.size();
+    mesh.uvs.assign(nv, Vec2f{0.0f, 0.0f});
+    std::vector<u8> written(nv, 0u);
+    const size_t triCount = mesh.indices.size() / 3;
+    for (size_t t = 0; t < triCount; ++t) {
+        const u32 i0 = mesh.indices[t * 3 + 0];
+        const u32 i1 = mesh.indices[t * 3 + 1];
+        const u32 i2 = mesh.indices[t * 3 + 2];
+        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+        const Vec3d p0 = invProj.transformPoint({mesh.positions[i0].x, mesh.positions[i0].y, mesh.positions[i0].z});
+        const Vec3d p1 = invProj.transformPoint({mesh.positions[i1].x, mesh.positions[i1].y, mesh.positions[i1].z});
+        const Vec3d p2 = invProj.transformPoint({mesh.positions[i2].x, mesh.positions[i2].y, mesh.positions[i2].z});
+        const Vec3d fn = cross(p1 - p0, p2 - p0);
+        const f64 ax = std::abs(fn.x), ay = std::abs(fn.y), az = std::abs(fn.z);
+        const Vec3d pts[3] = {p0, p1, p2};
+        const u32   ids[3] = {i0, i1, i2};
+        for (int c = 0; c < 3; ++c) {
+            Vec2f uv{};
+            if (ax >= ay && ax >= az)      uv = {static_cast<f32>(pts[c].z + 0.5), static_cast<f32>(pts[c].y + 0.5)};
+            else if (ay >= ax && ay >= az) uv = {static_cast<f32>(pts[c].x + 0.5), static_cast<f32>(pts[c].z + 0.5)};
+            else                           uv = {static_cast<f32>(pts[c].x + 0.5), static_cast<f32>(pts[c].y + 0.5)};
+            if (!written[ids[c]]) {
+                mesh.uvs[ids[c]] = uv;
+                written[ids[c]]  = 1u;
+            }
+        }
+    }
+    return true;
+}
+
 bool renderUvTemplateRgba(const CanonicalMesh& mesh,
                           u32 width,
                           u32 height,

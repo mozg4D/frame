@@ -75,6 +75,7 @@ struct MaterialRecord {
         kInvalidU32, kInvalidU32, kInvalidU32, kInvalidU32
     };
     std::array<Guid128, kMapSlotCount> mapGuids{};
+    bool                               isRuntimeExternal = false; // FileInstance scoped material (not persisted as scene library!)
 
     static Vec3f hslToSrgb(f64 hDeg, f64 sPct, f64 lPct) {
         const f64 hh = std::fmod(std::fmod(hDeg, 360.0) + 360.0, 360.0) / 360.0;

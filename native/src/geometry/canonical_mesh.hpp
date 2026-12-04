@@ -37,9 +37,10 @@ struct GpuMeshlet {
 };
 static_assert(sizeof(GpuMeshlet) == 48);
 
-constexpr u32 kMeshClosedSolidFlag      = 1u << 31;
-constexpr u32 kMeshHasAuthoredUvFlag    = 1u << 30;
+constexpr u32 kMeshHasSoftWeightsFlag   = 1u << 28;
 constexpr u32 kMeshHasCurvatureMaskFlag = 1u << 29;
+constexpr u32 kMeshHasAuthoredUvFlag    = 1u << 30;
+constexpr u32 kMeshClosedSolidFlag      = 1u << 31;
 
 // Packed meshletTriangles[] bit layout (since kMaxMeshletVertices == 64, each local vertex index uses 6 bits [0..63]):
 //   bits [0..5]   : i0 (0..63)
@@ -83,12 +84,15 @@ struct CanonicalMesh {
     std::vector<Vec2f> uvs;
     std::vector<u32>   indices; // Triangle list (3 * triCount)
     std::vector<u32>   vertexEdgeFlags; // Optional per-vertex cage/crease hints -> GpuVertex::edgeFlags
+    std::vector<f32>   vertexSoftWeights; // Optional per-vertex [0..1] Soft Selection heatmap weights -> GpuVertex::pad[0..15]
     std::vector<u8>    triEdgeFlags;    // Optional per-triangle 3-bit cage seam mask (bit0=bc, bit1=ca, bit2=ab)
     std::vector<u8>    triCurvatureMask;// Optional per-triangle CurvatureTag face mask (1=show curvature, 0=normal shade)
     std::vector<u32>   triCellIds;      // Optional per-triangle SplinePatch source cell index (preserves cell masks across rebuilds)
     std::vector<u16>   triMaterialIds;  // Optional per-triangle 1-based local slot (0 = inherit instance mat; 1..N = materialPalette[slot-1])
     std::vector<u32>   materialPalette; // Maps 1-based local slot -> global SceneStore material index
     bool               hasAuthoredUv = false; // True when UVs are authored/imported; false uses Frame Cubic Triplanar UV
+    bool               hasCustomUvProjection = false; // True when local K::projection 1000mm Cubic UV frame is customized
+    Mat4d              uvProjectionMatrix    = Mat4d::identity();
     f32                creaseAngleDeg = 44.0f; // Matches Frame default polygon crease angle
 
     Aabb3f           bounds{};
@@ -116,6 +120,7 @@ struct MeshletizedMesh {
     bool                    isClosedSolid     = false;
     bool                    hasAuthoredUv     = false;
     bool                    hasCurvatureMask  = false;
+    bool                    hasSoftWeights    = false;
 
     u32 resolveCanonicalTriangle(u32 localMeshlet, u32 localTri) const {
         if (localMeshlet >= lod0MeshletCount || localMeshlet >= meshlets.size()) return kInvalidU32;

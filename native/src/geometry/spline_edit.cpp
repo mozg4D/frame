@@ -720,14 +720,22 @@ void applySplineTransformDelta(SplineCageData& cage,
         const auto& s = cage.segments[si];
         const u32 vi = sel.activeHandle.isStart ? s.a : s.b;
         if (vi < cage.vertices.size() && vi < beforeVertPositions.size()) {
-            const Vec3d oldAbs = beforeVertPositions[vi] + (sel.activeHandle.isStart ? beforeSegHandles[si].ha : beforeSegHandles[si].hb);
+            const Vec3d oldRel = sel.activeHandle.isStart ? beforeSegHandles[si].ha : beforeSegHandles[si].hb;
+            const Vec3d oldAbs = beforeVertPositions[vi] + oldRel;
             const Vec3d newAbs = localDelta.transformPoint(oldAbs);
-            // Restore handles to pre-drag first so mirrorOpposite stays clean from initial lengths
-            for (size_t k = 0; k < std::min(cage.segments.size(), beforeSegHandles.size()); ++k) {
-                cage.segments[k].ha = beforeSegHandles[k].ha;
-                cage.segments[k].hb = beforeSegHandles[k].hb;
+            const Vec3d newRel = newAbs - cage.vertices[vi].pos;
+            if (breakHandle) {
+                // Mid-drag Ctrl/Shift break: keep sibling handles frozen at their CURRENT dragged state (never snap back!)
+                if (sel.activeHandle.isStart) cage.segments[si].ha = newRel;
+                else                          cage.segments[si].hb = newRel;
+            } else {
+                // Smooth coupled drag: restore from pre-drag baseline and apply coherent mirror / multi-branch star rotation!
+                for (size_t k = 0; k < std::min(cage.segments.size(), beforeSegHandles.size()); ++k) {
+                    cage.segments[k].ha = beforeSegHandles[k].ha;
+                    cage.segments[k].hb = beforeSegHandles[k].hb;
+                }
+                moveSplineHandle(cage, si, sel.activeHandle.isStart, newRel, true);
             }
-            moveSplineHandle(cage, si, sel.activeHandle.isStart, newAbs - cage.vertices[vi].pos, !breakHandle);
         }
         return;
     }
@@ -760,29 +768,44 @@ bool moveSplineHandle(SplineCageData& cage,
     if (segIdx >= cage.segments.size()) return false;
     auto& seg = cage.segments[segIdx];
     const u32 vIdx = isStart ? seg.a : seg.b;
+    const Vec3d oldRelHandle = isStart ? seg.ha : seg.hb;
     if (isStart) seg.ha = newRelHandle;
     else         seg.hb = newRelHandle;
 
     if (mirrorOpposite) {
         const f64 newLen = length(newRelHandle);
+        const f64 oldLen = length(oldRelHandle);
         if (newLen > 1e-9) {
-            const Vec3d oppDir = newRelHandle * (-1.0 / newLen);
-            // Find unique partner segment at `vIdx` (degree-2 smooth knot)
-            u32 partnerSeg = kInvalidU32;
-            bool partnerIsStart = false;
-            u32 incidentCount = 0;
+            const Vec3d newDir = newRelHandle * (1.0 / newLen);
+            struct Sibling { u32 segIdx; bool isStart; };
+            std::vector<Sibling> siblings;
             for (u32 i = 0; i < cage.segments.size(); ++i) {
                 if (i == segIdx) continue;
-                if (cage.segments[i].a == vIdx) {
-                    partnerSeg = i; partnerIsStart = true; ++incidentCount;
-                } else if (cage.segments[i].b == vIdx) {
-                    partnerSeg = i; partnerIsStart = false; ++incidentCount;
-                }
+                if (cage.segments[i].a == vIdx) siblings.push_back({i, true});
+                else if (cage.segments[i].b == vIdx) siblings.push_back({i, false});
             }
-            if (incidentCount == 1 && partnerSeg != kInvalidU32) {
-                Vec3d& pHandle = partnerIsStart ? cage.segments[partnerSeg].ha : cage.segments[partnerSeg].hb;
+            if (siblings.size() == 1) {
+                // Degree-2 smooth knot: preserve opposite direction & sibling length
+                Vec3d& pHandle = siblings[0].isStart ? cage.segments[siblings[0].segIdx].ha : cage.segments[siblings[0].segIdx].hb;
                 const f64 oldPLen = length(pHandle);
-                pHandle = oppDir * (oldPLen > 1e-9 ? oldPLen : newLen);
+                pHandle = (newDir * -1.0) * (oldPLen > 1e-9 ? oldPLen : newLen);
+            } else if (siblings.size() >= 2 && oldLen > 1e-9) {
+                // Multi-branch star (valence >= 3): rotate all sibling handles by minimal-arc Rodrigues rotation
+                // from oldDir -> newDir so relative tangent angles & length ratios stay intact!
+                const Vec3d oldDir = oldRelHandle * (1.0 / oldLen);
+                const Vec3d axis   = cross(oldDir, newDir);
+                const f64   sinA   = length(axis);
+                const f64   cosA   = std::clamp(dot(oldDir, newDir), -1.0, 1.0);
+                if (sinA > 1e-8) {
+                    const Vec3d k = axis * (1.0 / sinA);
+                    auto rotRodrigues = [&](Vec3d v) -> Vec3d {
+                        return v * cosA + cross(k, v) * sinA + k * (dot(k, v) * (1.0 - cosA));
+                    };
+                    for (const auto& sib : siblings) {
+                        Vec3d& h = sib.isStart ? cage.segments[sib.segIdx].ha : cage.segments[sib.segIdx].hb;
+                        if (length(h) > 1e-9) h = rotRodrigues(h);
+                    }
+                }
             }
         }
     }

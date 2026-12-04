@@ -1275,9 +1275,256 @@ bool exportSceneToStepBytes(const SceneStore& scene,
          << idLenUnit << ",#" << idAngUnit << ",#" << idSolUnit << "))REPRESENTATION_CONTEXT('Frame','3D'));\n";
 
     std::vector<u32> brepIds;
-    u32 totalTris = 0;
+    u32 totalFaces = 0;
+
+    auto emitPoint = [&](Vec3d p) -> u32 {
+        const u32 id = allocId();
+        data << "#" << id << "=CARTESIAN_POINT('',(" << p.x << "," << p.y << "," << p.z << "));\n";
+        return id;
+    };
+    auto emitDir = [&](Vec3d d) -> u32 {
+        const f64 l = length(d);
+        const Vec3d u = (l > 1e-12) ? (d * (1.0 / l)) : Vec3d{0.0, 1.0, 0.0};
+        const u32 id = allocId();
+        data << "#" << id << "=DIRECTION('',(" << u.x << "," << u.y << "," << u.z << "));\n";
+        return id;
+    };
+    auto emitAxis2 = [&](Vec3d orig, Vec3d zAxis, Vec3d xAxis) -> u32 {
+        const u32 idO = emitPoint(orig);
+        const u32 idZ = emitDir(zAxis);
+        const u32 idX = emitDir(xAxis);
+        const u32 idA = allocId();
+        data << "#" << idA << "=AXIS2_PLACEMENT_3D('',#" << idO << ",#" << idZ << ",#" << idX << ");\n";
+        return idA;
+    };
+    auto emitCircleEdgeLoop = [&](Vec3d center, Vec3d axisZ, Vec3d axisX, f64 radius, bool sense) -> u32 {
+        const Vec3d p0 = center + normalize(axisX) * radius;
+        const u32 idPt = emitPoint(p0);
+        const u32 idVp = allocId();
+        data << "#" << idVp << "=VERTEX_POINT('',#" << idPt << ");\n";
+        const u32 idAx = emitAxis2(center, axisZ, axisX);
+        const u32 idCi = allocId();
+        data << "#" << idCi << "=CIRCLE('',#" << idAx << "," << radius << ");\n";
+        const u32 idEc = allocId();
+        data << "#" << idEc << "=EDGE_CURVE('',#" << idVp << ",#" << idVp << ",#" << idCi << ",.T.);\n";
+        const u32 idOe = allocId();
+        data << "#" << idOe << "=ORIENTED_EDGE('',*,*,#" << idEc << "," << (sense ? ".T." : ".F.") << ");\n";
+        const u32 idEl = allocId();
+        data << "#" << idEl << "=EDGE_LOOP('',(#" << idOe << "));\n";
+        return idEl;
+    };
 
     for (const auto& occ : occs) {
+        const EntityId owner = occ.ownerId;
+        const bool alive = owner.isValid() && scene.isAlive(owner);
+        const EntityKind kind = alive ? scene.kinds()[scene.toDense(owner)] : EntityKind::Mesh;
+        std::string partName = (alive && !scene.names()[scene.toDense(owner)].empty())
+                                   ? scene.names()[scene.toDense(owner)]
+                                   : ("Part_" + std::to_string(brepIds.size() + 1));
+        for (char& c : partName) if (c == '\'' || c == '\n' || c == '\r') c = '_';
+
+        const Vec3d xCol = occ.world.transformVector({1.0, 0.0, 0.0});
+        const Vec3d yCol = occ.world.transformVector({0.0, 1.0, 0.0});
+        const Vec3d zCol = occ.world.transformVector({0.0, 0.0, 1.0});
+        const f64 sx = length(xCol), sy = length(yCol), sz = length(zCol);
+        const bool uniformRigid = (sx > 1e-9 && std::abs(sx - sy) <= sx * 1e-4 && std::abs(sx - sz) <= sx * 1e-4 &&
+                                   occ.world.determinant3x3() > 0.0);
+
+        // 1. Analytic ParamSolid B-Rep surfaces (SPHERICAL_SURFACE, CYLINDRICAL_SURFACE, exact 6-PLANE Cube)!
+        if (alive && kind == EntityKind::ParamSolid && uniformRigid) {
+            if (const auto* pd = scene.paramSolidDesc(owner)) {
+                const f64 scaleMm = sx * sceneToMmScale;
+                const Vec3d wOrig = occ.world.transformPoint({0.0, 0.0, 0.0}) * sceneToMmScale;
+                const Vec3d wX = normalize(xCol), wY = normalize(yCol), wZ = normalize(zCol);
+                std::vector<u32> analyticFaces;
+
+                if (pd->shape == SplineShapeType::Sphere) {
+                    const f64 rMm = pd->diameter * 0.5 * scaleMm;
+                    const Vec3d cen = wOrig + wY * rMm;
+                    const u32 idAx = emitAxis2(cen, wY, wX);
+                    const u32 idSph = allocId();
+                    data << "#" << idSph << "=SPHERICAL_SURFACE('',#" << idAx << "," << rMm << ");\n";
+                    const u32 idFace = allocId();
+                    data << "#" << idFace << "=ADVANCED_FACE('',(),#" << idSph << ",.T.);\n";
+                    analyticFaces.push_back(idFace);
+                } else if (pd->shape == SplineShapeType::Cylinder || pd->shape == SplineShapeType::Tube) {
+                    const f64 rOut = ((pd->shape == SplineShapeType::Tube) ? pd->outerDiameter : pd->diameter) * 0.5 * scaleMm;
+                    const f64 hMm  = pd->height * scaleMm;
+                    const Vec3d botC = wOrig;
+                    const Vec3d topC = wOrig + wY * hMm;
+                    const u32 idAx = emitAxis2(botC, wY, wX);
+                    const u32 idCyl = allocId();
+                    data << "#" << idCyl << "=CYLINDRICAL_SURFACE('',#" << idAx << "," << rOut << ");\n";
+                    const u32 loopBot = emitCircleEdgeLoop(botC, wY, wX, rOut, false);
+                    const u32 loopTop = emitCircleEdgeLoop(topC, wY, wX, rOut, true);
+                    const u32 fb1 = allocId(), fb2 = allocId(), fCyl = allocId();
+                    data << "#" << fb1  << "=FACE_BOUND('',#" << loopBot << ",.T.);\n";
+                    data << "#" << fb2  << "=FACE_BOUND('',#" << loopTop << ",.T.);\n";
+                    data << "#" << fCyl << "=ADVANCED_FACE('',(#" << fb1 << ",#" << fb2 << "),#" << idCyl << ",.T.);\n";
+                    analyticFaces.push_back(fCyl);
+
+                    if (pd->shape == SplineShapeType::Tube && pd->innerDiameter > 1e-5) {
+                        const f64 rIn = pd->innerDiameter * 0.5 * scaleMm;
+                        const u32 idCylIn = allocId();
+                        data << "#" << idCylIn << "=CYLINDRICAL_SURFACE('',#" << idAx << "," << rIn << ");\n";
+                        const u32 inBot = emitCircleEdgeLoop(botC, wY, wX, rIn, true);
+                        const u32 inTop = emitCircleEdgeLoop(topC, wY, wX, rIn, false);
+                        const u32 ifb1 = allocId(), ifb2 = allocId(), fCylIn = allocId();
+                        data << "#" << ifb1   << "=FACE_BOUND('',#" << inBot << ",.T.);\n";
+                        data << "#" << ifb2   << "=FACE_BOUND('',#" << inTop << ",.T.);\n";
+                        data << "#" << fCylIn << "=ADVANCED_FACE('',(#" << ifb1 << ",#" << ifb2 << "),#" << idCylIn << ",.F.);\n";
+                        analyticFaces.push_back(fCylIn);
+                    }
+                    // Bottom & Top analytic planar caps
+                    const u32 axBot = emitAxis2(botC, wY * -1.0, wX);
+                    const u32 plBot = allocId(), boBot = allocId(), fBot = allocId();
+                    data << "#" << plBot << "=PLANE('',#" << axBot << ");\n";
+                    data << "#" << boBot << "=FACE_OUTER_BOUND('',#" << loopBot << ",.T.);\n";
+                    data << "#" << fBot  << "=ADVANCED_FACE('',(#" << boBot << "),#" << plBot << ",.T.);\n";
+                    analyticFaces.push_back(fBot);
+
+                    const u32 axTop = emitAxis2(topC, wY, wX);
+                    const u32 plTop = allocId(), boTop = allocId(), fTop = allocId();
+                    data << "#" << plTop << "=PLANE('',#" << axTop << ");\n";
+                    data << "#" << boTop << "=FACE_OUTER_BOUND('',#" << loopTop << ",.T.);\n";
+                    data << "#" << fTop  << "=ADVANCED_FACE('',(#" << boTop << "),#" << plTop << ",.T.);\n";
+                    analyticFaces.push_back(fTop);
+                } else if (pd->shape == SplineShapeType::Capsule) {
+                    const f64 rMm = pd->diameter * 0.5 * scaleMm;
+                    const f64 cylH = std::max(0.0, pd->totalHeight - pd->diameter) * scaleMm;
+                    const Vec3d botC = wOrig + wY * rMm;
+                    const Vec3d topC = botC + wY * cylH;
+                    const u32 idAxB = emitAxis2(botC, wY, wX);
+                    const u32 idAxT = emitAxis2(topC, wY, wX);
+                    const u32 idCyl = allocId(), fCyl = allocId();
+                    data << "#" << idCyl << "=CYLINDRICAL_SURFACE('',#" << idAxB << "," << rMm << ");\n";
+                    const u32 lBot = emitCircleEdgeLoop(botC, wY, wX, rMm, false);
+                    const u32 lTop = emitCircleEdgeLoop(topC, wY, wX, rMm, true);
+                    const u32 fb1 = allocId(), fb2 = allocId();
+                    data << "#" << fb1  << "=FACE_BOUND('',#" << lBot << ",.T.);\n";
+                    data << "#" << fb2  << "=FACE_BOUND('',#" << lTop << ",.T.);\n";
+                    data << "#" << fCyl << "=ADVANCED_FACE('',(#" << fb1 << ",#" << fb2 << "),#" << idCyl << ",.T.);\n";
+                    analyticFaces.push_back(fCyl);
+                    const u32 sBot = allocId(), fSBot = allocId();
+                    data << "#" << sBot  << "=SPHERICAL_SURFACE('',#" << idAxB << "," << rMm << ");\n";
+                    data << "#" << fSBot << "=ADVANCED_FACE('',(#" << fb1 << "),#" << sBot << ",.T.);\n";
+                    analyticFaces.push_back(fSBot);
+                    const u32 sTop = allocId(), fSTop = allocId();
+                    data << "#" << sTop  << "=SPHERICAL_SURFACE('',#" << idAxT << "," << rMm << ");\n";
+                    data << "#" << fSTop << "=ADVANCED_FACE('',(#" << fb2 << "),#" << sTop << ",.T.);\n";
+                    analyticFaces.push_back(fSTop);
+                } else if (pd->shape == SplineShapeType::Cube) {
+                    const f64 dx = pd->sizeX * scaleMm, dy = pd->sizeY * scaleMm, dz = pd->sizeZ * scaleMm;
+                    const Vec3d c[8] = {
+                        wOrig, wOrig + wX * dx, wOrig + wX * dx + wY * dy, wOrig + wY * dy,
+                        wOrig + wZ * dz, wOrig + wX * dx + wZ * dz, wOrig + wX * dx + wY * dy + wZ * dz, wOrig + wY * dy + wZ * dz
+                    };
+                    u32 cpId[8]{};
+                    for (int i = 0; i < 8; ++i) cpId[i] = emitPoint(c[i]);
+                    constexpr int kQuads[6][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},{2,3,7,6},{1,2,6,5},{0,4,7,3}};
+                    for (const auto& q : kQuads) {
+                        const Vec3d n = normalize(cross(c[q[1]] - c[q[0]], c[q[2]] - c[q[0]]));
+                        const u32 idAx = emitAxis2(c[q[0]], n, c[q[1]] - c[q[0]]);
+                        const u32 idPl = allocId(), idLp = allocId(), idBd = allocId(), idFc = allocId();
+                        data << "#" << idPl << "=PLANE('',#" << idAx << ");\n";
+                        data << "#" << idLp << "=POLY_LOOP('',(#" << cpId[q[0]] << ",#" << cpId[q[1]] << ",#" << cpId[q[2]] << ",#" << cpId[q[3]] << "));\n";
+                        data << "#" << idBd << "=FACE_OUTER_BOUND('',#" << idLp << ",.T.);\n";
+                        data << "#" << idFc << "=ADVANCED_FACE('',(#" << idBd << "),#" << idPl << ",.T.);\n";
+                        analyticFaces.push_back(idFc);
+                    }
+                }
+                if (!analyticFaces.empty()) {
+                    const u32 idShell = allocId();
+                    data << "#" << idShell << "=CLOSED_SHELL('',(";
+                    for (size_t fi = 0; fi < analyticFaces.size(); ++fi) {
+                        if (fi > 0) data << ",";
+                        data << "#" << analyticFaces[fi];
+                    }
+                    data << "));\n";
+                    const u32 idBrep = allocId();
+                    data << "#" << idBrep << "=MANIFOLD_SOLID_BREP('" << partName << "',#" << idShell << ");\n";
+                    brepIds.push_back(idBrep);
+                    totalFaces += static_cast<u32>(analyticFaces.size());
+                    continue;
+                }
+            }
+        }
+
+        // 2. Analytic Bicubic B_SPLINE_SURFACE_WITH_KNOTS for SplinePatch quad cells!
+        if (alive && (kind == EntityKind::SplinePatch || kind == EntityKind::Spline)) {
+            if (const auto* sd = scene.splineData(owner); sd && sd->isSurfacePatch && !sd->cage.sourceCells.empty()) {
+                std::vector<u32> nurbsFaces;
+                const auto& cage = sd->cage;
+                auto evalEdgeRef = [&](const SplineCellEdgeRef& ref, bool flipDir, Vec3d outC[4]) -> bool {
+                    if (ref.edge >= cage.segments.size()) return false;
+                    const auto& s = cage.segments[ref.edge];
+                    if (s.a >= cage.vertices.size() || s.b >= cage.vertices.size()) return false;
+                    const Vec3d pa = occ.world.transformPoint(cage.vertices[s.a].pos) * sceneToMmScale;
+                    const Vec3d pb = occ.world.transformPoint(cage.vertices[s.b].pos) * sceneToMmScale;
+                    const Vec3d ha = occ.world.transformPoint(s.ha) * sceneToMmScale;
+                    const Vec3d hb = occ.world.transformPoint(s.hb) * sceneToMmScale;
+                    const bool rev = (ref.reversed != flipDir);
+                    if (!rev) { outC[0] = pa; outC[1] = ha; outC[2] = hb; outC[3] = pb; }
+                    else      { outC[0] = pb; outC[1] = hb; outC[2] = ha; outC[3] = pa; }
+                    return true;
+                };
+                for (const auto& cell : cage.sourceCells) {
+                    if (cell.loops.empty() || cell.loops[0].size() != 4) continue;
+                    const auto& lp = cell.loops[0];
+                    // Loop edges: lp[0]=bottom (0->1), lp[1]=right (1->2), lp[2]=top (2->3 -> flip for 3->2), lp[3]=left (3->0 -> flip for 0->3)
+                    Vec3d b0[4], b1[4], l0[4], r0[4];
+                    if (!evalEdgeRef(lp[0], false, b0) || !evalEdgeRef(lp[1], false, r0) ||
+                        !evalEdgeRef(lp[2], true,  b1) || !evalEdgeRef(lp[3], true,  l0)) continue;
+                    Vec3d P[4][4]{};
+                    for (int i = 0; i < 4; ++i) { P[i][0] = b0[i]; P[i][3] = b1[i]; }
+                    for (int j = 0; j < 4; ++j) { P[0][j] = l0[j]; P[3][j] = r0[j]; }
+                    for (int i = 1; i <= 2; ++i) {
+                        const f64 u = static_cast<f64>(i) / 3.0;
+                        for (int j = 1; j <= 2; ++j) {
+                            const f64 v = static_cast<f64>(j) / 3.0;
+                            const Vec3d linU = l0[j] * (1.0 - u) + r0[j] * u;
+                            const Vec3d linV = b0[i] * (1.0 - v) + b1[i] * v;
+                            const Vec3d bil  = b0[0] * ((1.0 - u) * (1.0 - v)) + b0[3] * (u * (1.0 - v)) +
+                                               b1[0] * ((1.0 - u) * v) + b1[3] * (u * v);
+                            P[i][j] = linU + linV - bil;
+                        }
+                    }
+                    u32 pIds[4][4]{};
+                    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) pIds[i][j] = emitPoint(P[i][j]);
+                    const u32 idSurf = allocId();
+                    data << "#" << idSurf << "=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,(";
+                    for (int i = 0; i < 4; ++i) {
+                        if (i > 0) data << ",";
+                        data << "(";
+                        for (int j = 0; j < 4; ++j) {
+                            if (j > 0) data << ",";
+                            data << "#" << pIds[i][j];
+                        }
+                        data << ")";
+                    }
+                    data << "),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.0,1.0),(0.0,1.0),.PIECEWISE_BEZIER_KNOTS.);\n";
+                    const u32 idFace = allocId();
+                    data << "#" << idFace << "=ADVANCED_FACE('',(),#" << idSurf << ",.T.);\n";
+                    nurbsFaces.push_back(idFace);
+                }
+                if (!nurbsFaces.empty()) {
+                    const u32 idShell = allocId();
+                    data << "#" << idShell << "=OPEN_SHELL('',(";
+                    for (size_t fi = 0; fi < nurbsFaces.size(); ++fi) {
+                        if (fi > 0) data << ",";
+                        data << "#" << nurbsFaces[fi];
+                    }
+                    data << "));\n";
+                    const u32 idBrep = allocId();
+                    data << "#" << idBrep << "=SHELL_BASED_SURFACE_MODEL('" << partName << "',(#" << idShell << "));\n";
+                    brepIds.push_back(idBrep);
+                    totalFaces += static_cast<u32>(nurbsFaces.size());
+                    continue;
+                }
+            }
+        }
+
+        // 3. General Polygon Mesh Faceted B-Rep fallback (PLANE ADVANCED_FACE CLOSED_SHELL)
         if (occ.meshIndex >= meshes.size()) continue;
         const CanonicalMesh& cm = meshes[occ.meshIndex];
         if (cm.positions.empty() || cm.indices.size() < 3) continue;
@@ -1288,9 +1535,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         for (size_t v = 0; v < cm.positions.size(); ++v) {
             const Vec3f& p = cm.positions[v];
             wPts[v] = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
-            ptIds[v] = allocId();
-            data << "#" << ptIds[v] << "=CARTESIAN_POINT('',("
-                 << wPts[v].x << "," << wPts[v].y << "," << wPts[v].z << "));\n";
+            ptIds[v] = emitPoint(wPts[v]);
         }
 
         std::vector<u32> faceIds;
@@ -1326,7 +1571,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
             data << "#" << idBound << "=FACE_OUTER_BOUND('',#" << idLoop << ",.T.);\n";
             data << "#" << idFace  << "=ADVANCED_FACE('',(#" << idBound << "),#" << idPlane << ",.T.);\n";
             faceIds.push_back(idFace);
-            ++totalTris;
+            ++totalFaces;
         }
         if (faceIds.empty()) continue;
 
@@ -1338,13 +1583,11 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         }
         data << "));\n";
         const u32 idBrep = allocId();
-        std::string partName = cm.name.empty() ? ("Part_" + std::to_string(brepIds.size() + 1)) : cm.name;
-        for (char& c : partName) if (c == '\'' || c == '\n' || c == '\r') c = '_';
         data << "#" << idBrep << "=MANIFOLD_SOLID_BREP('" << partName << "',#" << idShell << ");\n";
         brepIds.push_back(idBrep);
     }
 
-    if (brepIds.empty() || totalTris == 0) return false;
+    if (brepIds.empty() || totalFaces == 0) return false;
 
     const u32 idShape = allocId();
     data << "#" << idShape << "=ADVANCED_BREP_SHAPE_REPRESENTATION('FrameScene',(";

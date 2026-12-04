@@ -33,6 +33,24 @@ inline bool isRenderShadingMode(ShadingMode m) {
     return m == ShadingMode::Render || m == ShadingMode::RenderWire || m == ShadingMode::RenderIsoparms;
 }
 
+inline const char* shadingModeName(ShadingMode m) {
+    switch (m) {
+    case ShadingMode::Solid:          return "Solid";
+    case ShadingMode::SolidWire:      return "Solid+Wire";
+    case ShadingMode::Meshlets:       return "Meshlets";
+    case ShadingMode::MotionVectors:  return "Motion";
+    case ShadingMode::Curvature:      return "Curvature";
+    case ShadingMode::Render:         return "Render";
+    case ShadingMode::RenderWire:     return "Render+Wire";
+    case ShadingMode::Wireframe:      return "Wire";
+    case ShadingMode::SolidIsoparms:  return "Solid+Iso";
+    case ShadingMode::IsoparmsOnly:   return "Isoparms";
+    case ShadingMode::RenderIsoparms: return "Render+Iso";
+    case ShadingMode::Off:            return "Off";
+    }
+    return "Solid";
+}
+
 struct PickResultCpu {
     u32   entityRaw     = 0;
     u32   instanceIdx   = kInvalidU32;
@@ -54,6 +72,24 @@ struct CullStats {
     u32 pass2DrawMeshlets  = 0;
 };
 
+struct WorldLineVertex {
+    Vec3f posGpuOrigin{};
+    u32   colorRgba8 = 0xFFFFFFFFu;
+};
+static_assert(sizeof(WorldLineVertex) == 16);
+
+enum class TransformCacheMode : u8 {
+    None              = 0,
+    CaptureStationary = 1,
+    ReuseStationary   = 2,
+};
+
+struct RenderViewportOptions {
+    bool                             hideGrid           = false;
+    TransformCacheMode               transformCacheMode = TransformCacheMode::None;
+    std::span<const WorldLineVertex> worldLines         = {};
+};
+
 // Per-viewport GPU render targets (owned per main/detached window so every window has its own VisBuf/Depth/HiZ)
 struct ViewportTargets {
     u32 width  = 0;
@@ -62,15 +98,29 @@ struct ViewportTargets {
     u32 hizH   = 0;
     u32 hizMips = 0;
 
-    gpu::GpuTexture visBuf;    // R32G32_UINT (InstanceID | Meshlet+TriID)
-    gpu::GpuTexture depthBuf;  // D32_FLOAT (Reverse-Z)
-    gpu::GpuTexture hizTex;    // R32_FLOAT mip chain (Min-depth pyramid)
-    gpu::GpuTexture colorTex;  // R8G8B8A8_UNORM shaded viewport output
-    gpu::GpuTexture motionTex; // R16G16_FLOAT motion vectors (DLSS-RR ready)
+    gpu::GpuTexture visBuf;      // R32G32_UINT (InstanceID | Meshlet+TriID)
+    gpu::GpuTexture depthBuf;    // D32_FLOAT (Reverse-Z)
+    u32             depthRoDsv = kInvalidU32; // Read-only DSV for simultaneous depth-test + SRV read
+    gpu::GpuTexture hizTex;      // R32_FLOAT mip chain (Min-depth pyramid)
+    gpu::GpuTexture colorTex;    // R8G8B8A8_UNORM shaded viewport output
+    gpu::GpuTexture motionTex;   // R16G16_FLOAT motion vectors (DLSS-RR ready)
+
+    // Lazily allocated multi-layer WBOIT targets (allocated ONLY on scenes with active transparency!)
+    gpu::GpuTexture wboitAccum;  // R16G16B16A16_FLOAT
+    gpu::GpuTexture wboitReveal; // R16_FLOAT
+
+    // Lazily allocated Stationary Background Cache during transform drags
+    gpu::GpuTexture bgCacheColor;
+    gpu::GpuTexture bgCacheDepth;
+    gpu::GpuTexture bgCacheVis;
+    bool            bgCacheValid = false;
 
     bool hizValid = false;
 
     void resize(gpu::Dx12Context& ctx, u32 w, u32 h);
+    void ensureWboitTargets(gpu::Dx12Context& ctx);
+    void ensureBgCacheTargets(gpu::Dx12Context& ctx);
+    void invalidateBgCache() { bgCacheValid = false; }
     void destroy(gpu::Dx12Context& ctx);
 };
 
@@ -111,7 +161,8 @@ public:
                         bool enableAutoLod = false,
                         const MaterialSystem* materials = nullptr,
                         bool skipShadingAndBlit = false,
-                        bool writePickAndStats = true);
+                        bool writePickAndStats = true,
+                        const RenderViewportOptions& opts = {});
 
     // Copies a pane's `colorTex` into a quadrant `(dstX, dstY)` of `dstTex` (both in RENDER_TARGET layout).
     static void copyColorRegion(ID3D12GraphicsCommandList7* cmd,
@@ -166,7 +217,13 @@ private:
     gpu::ComPtr<ID3D12PipelineState> psoCullLargeMeshlets_;
     gpu::ComPtr<ID3D12PipelineState> psoFinalizeIndirect_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufMesh_;
+    gpu::ComPtr<ID3D12PipelineState> psoVisBufMeshFiltered_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufMeshCutout_;
+    gpu::ComPtr<ID3D12PipelineState> psoVisBufWboit_;
+    gpu::ComPtr<ID3D12PipelineState> psoWboitComposite_;
+    gpu::ComPtr<ID3D12PipelineState> psoLineMeshSeeThrough_;
+    gpu::ComPtr<ID3D12PipelineState> psoLineMeshSolidIso_;
+    gpu::ComPtr<ID3D12PipelineState> psoWorldLinesDepth_;
     gpu::ComPtr<ID3D12PipelineState> psoHizMip0_;
     gpu::ComPtr<ID3D12PipelineState> psoHizDownsample_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufShade_;
@@ -218,6 +275,24 @@ private:
     // Per-frame readback buffers (80 bytes: 48B counters + 32B pick result)
     std::array<gpu::GpuBuffer, gpu::kFramesInFlight> readbackBufs_{};
     std::array<bool, gpu::kFramesInFlight>           readbackWritten_{false, false};
+
+    // Dynamic 3D world-space line buffer (for dangling SplinePatch spans & cages)
+    gpu::GpuBuffer worldLinesBuf_;
+    u32            worldLinesCap_ = 0;
+
+    // Scene-active shader feature flags (cached on upload/sync/material rev -> ZERO cost on 500k opaque orbit!)
+    std::vector<std::vector<u32>> meshMaterialPalettes_;
+    std::vector<u8>               meshStaticFlags_; // bit0=hasSoftWeights, bit1=hasClassifiedEdges
+    std::vector<GpuInstanceData>  cachedCpuInstances_;
+    u64                           sceneFlagsMatRev_         = 0;
+    bool                          sceneFlagsDirty_          = true;
+    bool                          sceneHasActiveTransparent_ = false;
+    bool                          sceneHasActiveCutout_      = false;
+    bool                          sceneHasActiveCurvature_   = false;
+    bool                          sceneHasSoftSelection_     = false;
+    bool                          sceneHasClassifiedEdges_   = false;
+
+    void refreshSceneActiveFlags(const MaterialSystem* materials);
 
     PickResultCpu lastPick_{};
     CullStats     lastCullStats_{};

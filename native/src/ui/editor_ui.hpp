@@ -215,6 +215,7 @@ enum class EditorHostEvent : u32 {
     MeshSlicePlane,
     MorphAddTag,
     MorphCapturePose,
+    MorphUpdateActivePose,
     PhysicsPinSelectedVerts,
     PhysicsUnpinSelectedVerts,
     PhysicsBindCollider,
@@ -237,6 +238,17 @@ enum class EditorHostEvent : u32 {
     AnimToggleLoop,
     AnimPrevKey,
     AnimNextKey,
+    DetachDoc,
+    DetachUvViewer,
+    DetachSceneControl,
+    DetachHelp,
+};
+
+enum class StandaloneToolKind : u8 {
+    Doc          = 0,
+    UvEditor     = 1,
+    SceneControl = 2,
+    Help         = 3,
 };
 
 struct ViewportPaneOverlay {
@@ -253,6 +265,9 @@ struct EditorUiState {
     u32                        activePaneIdx   = 0;
     std::array<ViewportPaneOverlay, 4> panes{};
     Vec4f                      activePaneClipPx{};
+    bool                       hasPassiveVertexPreview    = false;
+    Vec2f                      passiveVertexPreviewPx{};
+    Vec4f                      passiveVertexPreviewClipPx{};
     bool                       enableHiZ       = true;
     bool                       enableAutoLod   = false;
     bool                       marqueeMode     = false;
@@ -337,6 +352,44 @@ public:
                                   std::span<CanonicalMesh> meshes = {},
                                   const mesh_edit::ComponentSelection* compSel = nullptr);
 
+    // Renders 3D viewport overlays (quad dividers, scene helpers, spline/component overlays, 3D gizmo, marquee)
+    // Used by both main viewport AND detached OS viewports!
+    static void emitViewportOverlays(UiRenderer& uiRenderer,
+                                     Vec4f vpRect,
+                                     Vec4f activeClip,
+                                     bool quadView,
+                                     const editor::GizmoDrawList& gizmoDrawList,
+                                     const editor::GizmoDrawList& componentOverlay,
+                                     bool showMarqueeRect,
+                                     Vec4f marqueeRectPx,
+                                     std::string_view topLeftBadge,
+                                     f32 uiScale);
+
+    // Renders a popped-out Doc / UV Editor / Scene Control / Help panel inside its own independent Win32 OS window!
+    EditorHostEvent renderStandaloneToolWindow(StandaloneToolKind kind,
+                                               UiRenderer& uiRenderer,
+                                               YogaUiContext& yoga,
+                                               const gpu::WindowInputState& input,
+                                               u32 viewW,
+                                               u32 viewH,
+                                               f32 uiScale,
+                                               SceneStore& scene,
+                                               editor::CommandBus& bus,
+                                               render::MaterialSystem& matSys,
+                                               const render::CullStats& cullStats,
+                                               const gpu::GpuProfiler& profiler,
+                                               const std::string& adapterName,
+                                               const EditorUiState& state,
+                                               std::span<CanonicalMesh> meshes = {},
+                                               const mesh_edit::ComponentSelection* compSel = nullptr);
+
+    // Cancels any active UI drag/scrub/resize/menu on focus loss (WM_KILLFOCUS / WM_CAPTURECHANGED)
+    void cancelActiveInteractions(SceneStore& scene,
+                                  editor::CommandBus& bus,
+                                  editor::TransformGizmo& gizmo,
+                                  std::span<CanonicalMesh> meshes = {},
+                                  const mesh_edit::ComponentSelection* compSel = nullptr);
+
     // Opens the HTML-matching viewport right-click context menu for Object / Component / Spline modes
     void openViewportContextMenu(f32 mouseX, f32 mouseY, const SceneStore& scene, mesh_edit::EditMode editMode);
 
@@ -353,7 +406,7 @@ public:
         return yoga.wantsMouse() || scrubFieldId_ != 0 || hslBarDragging_ >= 0 ||
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
                timelineDragging_ || uvPanning_ || uvDraggingIsland_ ||
-               browserDragging_ || assetDragging_ || menuOpen_ ||
+               browserDragging_ || browserMarqueeActive_ || assetDragging_ || menuOpen_ ||
                showSceneControl_ || showHelp_ || showDoc_ || showUvViewer_;
     }
 
@@ -391,6 +444,7 @@ public:
 
     void scrollToSelected(const SceneStore& scene);
     bool isUvViewerOpen() const { return showUvViewer_; }
+    void setPluginHost(editor::PluginHost* host) { pluginHost_ = host; }
 
 private:
     enum class TextEditMode : u8 {
@@ -448,7 +502,14 @@ private:
         kPhysGravityY  = 81,
         kPhysGroundY   = 82,
         kPhysIters     = 83,
+        kPhysGravityX  = 84,
+        kPhysGravityZ  = 85,
+        kPhysVertMass  = 86,
         kMorphWeightBase = 90, // 90..121 -> Morph pose weights 0..31
+        kExtCustomDirX = 122,
+        kExtCustomDirY = 123,
+        kExtCustomDirZ = 124,
+        kClnPoissonRad = 125,
     };
 
     static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatHtBump; }
@@ -580,14 +641,29 @@ private:
 
     // Dragging a Material / Texture / Curvature shader onto Browser, Material Slot, or Viewport!
     DragAssetKind         assetDragKind_    = DragAssetKind::None;
-    bool                  assetDragging_    = false;
-    f32                   assetDragStartX_  = 0.0f;
-    f32                   assetDragStartY_  = 0.0f;
-    u32                   assetDragMatIdx_  = 0;
+    bool                  assetDragging_        = false;
+    f32                   assetDragStartX_      = 0.0f;
+    f32                   assetDragStartY_      = 0.0f;
+    u32                   assetDragMatIdx_      = 0;
     std::filesystem::path assetDragTexPath_;
-    u32                   assetDragTexSrv_  = kInvalidU32;
+    u32                   assetDragTexAssetIdx_ = kInvalidU32;
+    u32                   assetDragTexSrv_      = kInvalidU32;
     Vec2f                 pendingDropPx_{};
     std::array<Vec4f, 8>  lastMatTexSlotRects_{};
+
+    // Objects Browser rectangle marquee selection (live preview + Escape cancel restores prior selection!)
+    bool                  browserMarqueeActive_  = false;
+    f32                   browserMarqueeStartX_  = 0.0f;
+    f32                   browserMarqueeStartY_  = 0.0f;
+    bool                  browserMarqueeAdd_     = false;
+    bool                  browserMarqueeToggle_  = false;
+    std::vector<EntityId> browserMarqueePrevSel_;
+
+    // Material Auto-Split live transaction state (clean Escape rollback + deduplicating rejoin on commit!)
+    bool                                  matAutoSplitActive_ = false;
+    u32                                   matAutoSplitTempId_ = kInvalidU32;
+    u32                                   matAutoSplitOrigId_ = kInvalidU32;
+    std::vector<std::pair<EntityId, u32>> matAutoSplitBeforeAssigns_;
 
     // Camera button press-drag-down to open Target popup (#btnRender)
     bool  camBtnPressed_    = false;
@@ -642,14 +718,16 @@ private:
     std::vector<std::filesystem::path> recentFiles_;
     u32                                pendingDetachedPaneIdx_ = 0;
 
-    // Interactive UV Editor state (Pan/Zoom/Fit + Island select/drag!)
+    // Interactive UV Editor state (Pan/Zoom/Fit + Island Move/Rotate/Scale + Cubic Box projection!)
     Vec2f            uvPan_{0.0f, 0.0f};
     f32              uvZoom_            = 1.0f;
     u32              uvSelectedIsland_  = kInvalidU32;
     u32              uvSelectedMeshIdx_ = kInvalidU32;
     bool             uvPanning_         = false;
     bool             uvDraggingIsland_  = false;
+    u8               uvDragOp_          = 0u; // 0=Move, 1=Rotate (Shift), 2=Scale (Ctrl)
     Vec2f            uvDragStartUv_{};
+    Vec2f            uvDragCentroidUv_{};
     std::vector<u32> uvDragVerts_;
     std::vector<Vec2f> uvDragBeforeUvs_;
     CanonicalMesh    uvBeforeMeshSnapshot_{};
@@ -657,12 +735,21 @@ private:
     u32              lastUvEditedMeshIdx_ = kInvalidU32;
     Vec4f            lastUvCanvasRect_{};
 
-    // Timeline / Curve Editor dragging & interactive keyframe/tangent/view state
+    // Timeline / Curve Editor dragging & interactive keyframe/tangent/marquee/2D/3D view state
     bool                        timelineDragging_ = false;
     u8                          curvesViewMode_   = 0u; // 0=1D v(t), 1=2D Y(X), 2=3D Z(X,Y)
     i32                         curvesSelTrack_   = -1;
     i32                         curvesSelKey_     = -1;
-    u8                          curvesDragKind_   = 0u; // 0=none, 1=key, 2=inTangent, 3=outTangent
+    u8                          curvesDragKind_   = 0u; // 0=none, 1=key, 2=inTangent, 3=outTangent, 4=2D point, 5=3D orbit
+    bool                        curvesMarqueeActive_ = false;
+    f32                         curvesMarqueeStartX_ = 0.0f;
+    f32                         curvesMarqueeStartY_ = 0.0f;
+    std::vector<std::pair<i32, i32>> curvesMultiSel_; // (trackIdx, keyIdx)
+    f64                         curvesDragStartFrame_ = 0.0;
+    f64                         curvesDragStartVal_   = 0.0;
+    f64                         curves2dDragFrame_    = 0.0;
+    f32                         curves3dYaw_          = 0.65f;
+    f32                         curves3dPitch_        = 0.55f;
     std::vector<AnimationTrack> curvesBeforeTracks_;
     u32                         numCtxFieldId_    = 0u; // Right-clicked numeric field for Keyframe context menu
     Vec4f                       lastCurvesCanvasRect_{};
@@ -689,6 +776,7 @@ private:
     bool           scrubAffectsPivot_ = false;
     bool           scrubMutated_      = false;
     MaterialRecord scrubBeforeMat_{};
+    editor::PluginHost* pluginHost_   = nullptr;
 };
 
 } // namespace frame::ui

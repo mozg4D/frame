@@ -153,19 +153,56 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     const auto& worlds  = scene.worldTransforms();
     const auto& spheres = scene.localSpheres();
     const auto& mIdxs   = scene.meshIndices();
-    const auto& flags   = scene.flags();
 
     struct Candidate {
         EntityId id;
+        u32      occKey;
         u32      meshIndex;
         Mat4d    world;
         f64      sphereT;
+        bool     transparent;
     };
     std::vector<Candidate> cands;
     cands.reserve(64);
 
+    auto isMatTransparent = [&](u32 matId, u8 matType, u32 rgba8) -> bool {
+        if (matId < scene.materials().size()) {
+            const auto& m = scene.materials()[matId];
+            if (m.opac > 0.5 || m.alphaMode == 3u) return true;
+        }
+        return matType == 1u || ((rgba8 >> 24u) & 0xFFu) < 254u;
+    };
+
+    auto intersectRayAabbLocal = [](Vec3d ro, Vec3d rd, const Aabb3f& b) -> bool {
+        f64 tMin = -1e30, tMax = 1e30;
+        const f64 bmin[3] = {b.min.x, b.min.y, b.min.z};
+        const f64 bmax[3] = {b.max.x, b.max.y, b.max.z};
+        const f64 o[3]    = {ro.x, ro.y, ro.z};
+        const f64 d[3]    = {rd.x, rd.y, rd.z};
+        for (int a = 0; a < 3; ++a) {
+            if (std::abs(d[a]) < 1e-12) {
+                if (o[a] < bmin[a] || o[a] > bmax[a]) return false;
+            } else {
+                const f64 invD = 1.0 / d[a];
+                f64 t0 = (bmin[a] - o[a]) * invD;
+                f64 t1 = (bmax[a] - o[a]) * invD;
+                if (t0 > t1) std::swap(t0, t1);
+                tMin = std::max(tMin, t0);
+                tMax = std::min(tMax, t1);
+                if (tMax < tMin) return false;
+            }
+        }
+        return tMax >= 0.0;
+    };
+
+    const auto& matIds   = scene.materialIds();
+    const auto& matTypes = scene.matTypes();
+    const auto& colors   = scene.colors();
+
     if (scene.hasActiveGenerators() && !scene.lastEvaluatedOccurrences().empty()) {
-        for (const auto& occ : scene.lastEvaluatedOccurrences()) {
+        const auto& occs = scene.lastEvaluatedOccurrences();
+        for (u32 oi = 0; oi < static_cast<u32>(occs.size()); ++oi) {
+            const auto& occ = occs[oi];
             if ((occ.flags & kEntityVisible) == 0 || occ.meshIndex == kInvalidU32) continue;
             const BoundingSphere4f& ls = occ.localSphere;
             const Vec3d wc = occ.world.transformPoint({ls.x, ls.y, ls.z});
@@ -175,19 +212,21 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
                 const EntityId pickId = (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid())
                                             ? occ.symmetrySourceId
                                             : occ.ownerId;
-                cands.push_back({pickId, occ.meshIndex, occ.world, t});
+                const bool transp = isMatTransparent(occ.materialId, occ.matType, occ.colorRgba8);
+                cands.push_back({pickId, oi + 1u, occ.meshIndex, occ.world, t, transp});
             }
         }
     } else {
         for (u32 i = 0; i < n; ++i) {
-            if ((flags[i] & kEntityVisible) == 0) continue;
+            if (!scene.isSlotVisibleEffective(i)) continue;
             if (mIdxs[i] == kInvalidU32) continue;
             const BoundingSphere4f& ls = spheres[i];
             const Vec3d wc = worlds[i].transformPoint({ls.x, ls.y, ls.z});
             const f64 wr = static_cast<f64>(ls.r) * worlds[i].maxAxisScale();
             f64 t = 0.0;
             if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
-                cands.push_back({ids[i], mIdxs[i], worlds[i], t});
+                const bool transp = isMatTransparent(matIds[i], matTypes[i], colors[i]);
+                cands.push_back({ids[i], i + 1u, mIdxs[i], worlds[i], t, transp});
             }
         }
     }
@@ -196,24 +235,33 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
         return a.sphereT < b.sphereT;
     });
 
-    std::vector<RayPickHit> hits;
+    struct LayerHit {
+        EntityId id;
+        u32      occKey;
+        f64      distance;
+        bool     transparent;
+    };
+    std::vector<LayerHit> hits;
     hits.reserve(std::min<size_t>(cands.size(), maxResults));
 
-    // Exact narrow-phase ray-triangle test on up to 256 nearest sphere candidates
-    const size_t limit = std::min<size_t>(cands.size(), 256);
-    for (size_t k = 0; k < limit && hits.size() < maxResults; ++k) {
+    // Exact narrow-phase ray-triangle test across all nearby candidates (AABB broad-phase, zero 300k tri cap!)
+    const size_t limit = std::min<size_t>(cands.size(), 512);
+    for (size_t k = 0; k < limit; ++k) {
         const u32 mIdx = cands[k].meshIndex;
-        if (mIdx >= meshes.size() || meshes[mIdx].indices.size() > 300000) {
-            hits.push_back({cands[k].id, cands[k].sphereT});
+        if (mIdx >= meshes.size()) {
+            hits.push_back({cands[k].id, cands[k].occKey, cands[k].sphereT, cands[k].transparent});
             continue;
         }
         const CanonicalMesh& cm = meshes[mIdx];
+        if (cm.positions.empty() || cm.indices.size() < 3) continue;
         const Mat4d invW = Mat4d::inverseAffine(cands[k].world);
         const Vec3d roL  = invW.transformPoint(rayOriginWorld);
         const Vec3d rdL  = invW.transformVector(rayDirWorld);
         const f64 rdLen  = length(rdL);
         if (rdLen < 1e-12) continue;
         const Vec3d rdUnit = rdL * (1.0 / rdLen);
+
+        if (!intersectRayAabbLocal(roL, rdUnit, cm.bounds)) continue;
 
         f64 bestLocalT = 1e30;
         bool anyTri = false;
@@ -233,19 +281,27 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
         if (anyTri) {
             const Vec3d hitWorld = cands[k].world.transformPoint(roL + rdUnit * bestLocalT);
             const f64 worldT = dot(hitWorld - rayOriginWorld, rayDirWorld);
-            if (worldT > 0.0) hits.push_back({cands[k].id, worldT});
+            if (worldT > 0.0) hits.push_back({cands[k].id, cands[k].occKey, worldT, cands[k].transparent});
         }
     }
 
-    std::sort(hits.begin(), hits.end(), [](const RayPickHit& a, const RayPickHit& b) {
-        return a.distance < b.distance;
+    std::sort(hits.begin(), hits.end(), [](const LayerHit& a, const LayerHit& b) {
+        if (std::abs(a.distance - b.distance) > 1e-5) return a.distance < b.distance;
+        // At equal depth, prefer opaque layer first, then stable occurrence key
+        if (a.transparent != b.transparent) return !a.transparent;
+        return a.occKey < b.occKey;
     });
-    // Deduplicate same entity (keep nearest surface hit so transparent rear faces are skipped cleanly!)
+
+    // Deduplicate identical occurrence hits (preserving distinct Symmetry/Cloner occurrences at different depths!)
     std::vector<RayPickHit> uniqueHits;
-    uniqueHits.reserve(hits.size());
+    uniqueHits.reserve(std::min<size_t>(hits.size(), maxResults));
     for (const auto& h : hits) {
-        if (std::find_if(uniqueHits.begin(), uniqueHits.end(), [&](const RayPickHit& u) { return u.id == h.id; }) == uniqueHits.end()) {
-            uniqueHits.push_back(h);
+        if (uniqueHits.size() >= maxResults) break;
+        const bool dupSameDepth = std::find_if(uniqueHits.begin(), uniqueHits.end(), [&](const RayPickHit& u) {
+            return u.id == h.id && std::abs(u.distance - h.distance) <= 1e-4;
+        }) != uniqueHits.end();
+        if (!dupSameDepth) {
+            uniqueHits.push_back({h.id, h.distance});
         }
     }
     return uniqueHits;
@@ -301,25 +357,59 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
 }
 
 bool parseFiniteExpression(std::string_view input, f64& outValue) {
-    if (input.empty() || input.size() > 128) return false;
+    if (input.empty() || input.size() > 256) return false;
 
-    // Normalize UTF-8 Unicode minus (U+2212: E2 88 92) -> '-', decimal comma ',' -> '.'
+    // Normalize UTF-8 Unicode digits (Fullwidth 0-9, Arabic-Indic, Eastern Arabic/Persian),
+    // Unicode minus/en-dash/multiply/divide, fullwidth operators, and scalar decimal comma -> ASCII!
     std::string norm;
     norm.reserve(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
-        const u8 b = static_cast<u8>(input[i]);
-        if (b == 0xE2 && i + 2 < input.size() &&
-            static_cast<u8>(input[i + 1]) == 0x88 &&
-            static_cast<u8>(input[i + 2]) == 0x92) {
-            norm.push_back('-');
-            i += 2;
-        } else if (b == ',') {
-            norm.push_back('.');
-        } else if (b < 128) {
-            norm.push_back(static_cast<char>(b));
-        } else {
+        const u8 b0 = static_cast<u8>(input[i]);
+        if (b0 < 128) {
+            norm.push_back(b0 == ',' ? '.' : static_cast<char>(b0));
+            continue;
+        }
+        // 2-byte UTF-8 sequences
+        if ((b0 & 0xE0u) == 0xC0u && i + 1 < input.size()) {
+            const u8 b1 = static_cast<u8>(input[i + 1]);
+            if (b0 == 0xD9 && b1 >= 0xA0 && b1 <= 0xA9) { // Arabic-Indic digits U+0660..U+0669
+                norm.push_back(static_cast<char>('0' + (b1 - 0xA0)));
+                i += 1;
+                continue;
+            }
+            if (b0 == 0xDB && b1 >= 0xB0 && b1 <= 0xB9) { // Eastern Arabic / Persian digits U+06F0..U+06F9
+                norm.push_back(static_cast<char>('0' + (b1 - 0xB0)));
+                i += 1;
+                continue;
+            }
+            if (b0 == 0xC3 && b1 == 0x97) { norm.push_back('*'); i += 1; continue; } // × U+00D7
+            if (b0 == 0xC3 && b1 == 0xB7) { norm.push_back('/'); i += 1; continue; } // ÷ U+00F7
+            if (b0 == 0xC2 && b1 == 0xA0) { norm.push_back(' '); i += 1; continue; } // NBSP U+00A0
             return false;
         }
+        // 3-byte UTF-8 sequences
+        if ((b0 & 0xF0u) == 0xE0u && i + 2 < input.size()) {
+            const u8 b1 = static_cast<u8>(input[i + 1]);
+            const u8 b2 = static_cast<u8>(input[i + 2]);
+            if (b0 == 0xE2 && b1 == 0x88 && b2 == 0x92) { norm.push_back('-'); i += 2; continue; } // − U+2212
+            if (b0 == 0xE2 && b1 == 0x80 && (b2 == 0x93 || b2 == 0x94)) { norm.push_back('-'); i += 2; continue; } // –/—
+            if (b0 == 0xEF && b1 == 0xBC) {
+                if (b2 >= 0x90 && b2 <= 0x99) { // Fullwidth digits U+FF10..U+FF19
+                    norm.push_back(static_cast<char>('0' + (b2 - 0x90)));
+                    i += 2;
+                    continue;
+                }
+                if (b2 == 0x8C || b2 == 0x8E) { norm.push_back('.'); i += 2; continue; } // ， / ．
+                if (b2 == 0x8B) { norm.push_back('+'); i += 2; continue; } // ＋
+                if (b2 == 0x8D) { norm.push_back('-'); i += 2; continue; } // －
+                if (b2 == 0x8A) { norm.push_back('*'); i += 2; continue; } // ＊
+                if (b2 == 0x8F) { norm.push_back('/'); i += 2; continue; } // ／
+                if (b2 == 0x88) { norm.push_back('('); i += 2; continue; } // （
+                if (b2 == 0x89) { norm.push_back(')'); i += 2; continue; } // ）
+            }
+            return false;
+        }
+        return false;
     }
 
     ExprParser parser(std::move(norm));
