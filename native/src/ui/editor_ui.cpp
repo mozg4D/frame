@@ -1884,7 +1884,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // -------------------------------------------------------------------------
     // 3. Build Yoga Flexbox Layout Tree (exact HTML #app = #frame-views + #panel)
     // -------------------------------------------------------------------------
-    yoga.beginLayout(uiRenderer, viewW, viewH, sc, input.mouseX, input.mouseY,
+    const bool uiCanHover = input.mouseInside || input.leftJustPressed || input.leftClicked ||
+                            input.rightClicked || input.leftDoubleClicked;
+    const f32 uiMouseX = uiCanHover ? input.mouseX : -1.0e6f;
+    const f32 uiMouseY = uiCanHover ? input.mouseY : -1.0e6f;
+    yoga.beginLayout(uiRenderer, viewW, viewH, sc, uiMouseX, uiMouseY,
                      input.leftClicked, input.leftJustPressed, input.leftDoubleClicked, input.rightClicked);
 
     // Viewport pane open-window 16x16 buttons (.frame-view-open top-right of each visible pane!)
@@ -2175,7 +2179,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     nb.bgColor      = renaming ? packRgba8(0x11, 0x11, 0x11, 255) : 0;
                     yoga.beginBox(nb);
                     const u32 nameCol = renaming ? packRgba8(255, 255, 255, 255) : entityPaletteColor(scene, slot);
-                    yoga.addText(renaming ? (textEditBuffer_ + "_") : names[slot], FontKind::Mono, 13.0f, nameCol);
+                    std::string dispName = renaming ? (textEditBuffer_ + "_") : names[slot];
+                    if (dispName.empty()) dispName = "Object_" + std::to_string(slot);
+                    yoga.addText(std::move(dispName), FontKind::Mono, 13.0f, nameCol);
                     yoga.endBox();
                 }
 
@@ -4947,13 +4953,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 editCaret_      = editBuffer_.size();
                 editDirty_      = false;
             }
-        } else if (showDoc_ && insideRect(input.mouseX, input.mouseY, lastDocBodyRect_)) {
+        } else if (input.mouseInside && showDoc_ && insideRect(input.mouseX, input.mouseY, lastDocBodyRect_)) {
             docScrollLine_ = std::max(0, docScrollLine_ - static_cast<i32>(std::round(input.wheelDelta * 3.0f)));
-        } else if (insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
+        } else if (input.mouseInside && insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
             const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
             browserScrollRows_ = std::clamp(browserScrollRows_ - static_cast<f64>(input.wheelDelta) * 3.0, 0.0, maxScroll);
-        } else if (insideRect(input.mouseX, input.mouseY, lastPanelsRect_)) {
+        } else if (input.mouseInside && insideRect(input.mouseX, input.mouseY, lastPanelsRect_)) {
             const f32 step = input.wheelDelta * 36.0f;
             if (activeTab_ == PanelTab::Materials) {
                 matListScrollDip_ = std::max(0.0f, matListScrollDip_ - step);
@@ -6558,7 +6564,11 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         }
     }
 
-    yoga.beginLayout(uiRenderer, viewW, viewH, sc, input.mouseX, input.mouseY,
+    const bool stCanHover = input.mouseInside || input.leftJustPressed || input.leftClicked ||
+                            input.rightClicked || input.leftDoubleClicked;
+    const f32 stMouseX = stCanHover ? input.mouseX : -1.0e6f;
+    const f32 stMouseY = stCanHover ? input.mouseY : -1.0e6f;
+    yoga.beginLayout(uiRenderer, viewW, viewH, sc, stMouseX, stMouseY,
                      input.leftClicked, input.leftJustPressed, input.leftDoubleClicked, input.rightClicked);
 
     BoxStyle root{};

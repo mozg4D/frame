@@ -46,7 +46,7 @@ void csPick() {
             r.instanceIdx   = instIdx;
             r.meshletAndTri = vis.y;
             r.depth         = depthRevZ;
-            r.hitPosCamRel  = worldH.xyz / max(abs(worldH.w), 1e-6f);
+            r.hitPosCamRel  = worldH.xyz / max(abs(worldH.w), 1e-12f);
             r.hitValid      = 1u;
         }
     }

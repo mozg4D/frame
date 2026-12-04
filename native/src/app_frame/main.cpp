@@ -148,7 +148,7 @@ void populateStressScene(SceneStore& scene,
             for (u32 x = 0; x < sideXZ && created < remaining; ++x) {
                 const f64 wx = static_cast<f64>(x) * spacing - halfSpan;
                 const f64 wz = static_cast<f64>(z) * spacing - halfSpan;
-                if (wx * wx + wz * wz < 240.0) continue;
+                if (wx * wx + wz * wz < 420.0) continue;
 
                 const f64 wy = static_cast<f64>(y) * spacing + 0.6;
                 const u32 h = (created * 2654435761u) ^ (x * 73856093u) ^ (z * 19349663u) ^ (y * 83492791u);
@@ -365,6 +365,88 @@ void buildComponentOverlay(const SceneStore& scene,
             }
         }
     }
+}
+
+// Fast screen-space pick on visible Spline / ParamSpline / SplinePatch cages for navigation anchors
+// (O(1) early-out when scene has no CAD/spline generators — zero overhead on 500k polygon scenes!)
+static bool pickVisibleSplineWorldPoint(const SceneStore& scene,
+                                        const ViewportCamera& cam,
+                                        u32 viewW,
+                                        u32 viewH,
+                                        f32 lx,
+                                        f32 ly,
+                                        f32 uiScale,
+                                        Vec3d& outWorldPos,
+                                        f32* outViewDepth = nullptr) {
+    if (!scene.hasCadGenerators()) return false;
+    const f32 maxDistPx = 12.0f * std::max(uiScale, 1.0f);
+    f32 bestDistPx = maxDistPx;
+    f32 bestDepth  = 1e30f;
+    bool found     = false;
+    Vec3d bestW{};
+
+    const u32 count = scene.count();
+    const auto& kinds = scene.kinds();
+    const auto& ids   = scene.entityIds();
+    const auto& ws    = scene.worldTransforms();
+    for (u32 i = 0; i < count; ++i) {
+        if (!scene.isSlotVisibleEffective(i)) continue;
+        const EntityKind k = kinds[i];
+        if (k != EntityKind::Spline && k != EntityKind::ParamSpline && k != EntityKind::SplinePatch) continue;
+        const SplineNodeData* sd = scene.splineData(ids[i]);
+        if (!sd || sd->cage.vertices.empty()) continue;
+        const Mat4d& w = ws[i];
+
+        for (const auto& v : sd->cage.vertices) {
+            const Vec3d wp = w.transformPoint(v.pos);
+            Vec2f px{}; f32 depth = 0.0f;
+            if (!cam.projectWorldToScreen(wp, viewW, viewH, px, &depth)) continue;
+            const f32 d = std::hypot(px.x - lx, px.y - ly);
+            if (d <= bestDistPx && (!found || depth < bestDepth - 1e-4f || d < bestDistPx - 0.5f)) {
+                bestDistPx = d;
+                bestDepth  = depth;
+                bestW      = wp;
+                found      = true;
+            }
+        }
+        constexpr int kSteps = 12;
+        for (const auto& seg : sd->cage.segments) {
+            if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
+            const Vec3d& pa = sd->cage.vertices[seg.a].pos;
+            const Vec3d& pb = sd->cage.vertices[seg.b].pos;
+            Vec3d prevW = w.transformPoint(pa);
+            Vec2f prevPx{}; f32 prevD = 0.0f;
+            bool prevOk = cam.projectWorldToScreen(prevW, viewW, viewH, prevPx, &prevD);
+            for (int s = 1; s <= kSteps; ++s) {
+                const f64 t = static_cast<f64>(s) / static_cast<f64>(kSteps);
+                const Vec3d curW = w.transformPoint(spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t));
+                Vec2f curPx{}; f32 curD = 0.0f;
+                const bool curOk = cam.projectWorldToScreen(curW, viewW, viewH, curPx, &curD);
+                if (prevOk && curOk) {
+                    const f32 abx = curPx.x - prevPx.x;
+                    const f32 aby = curPx.y - prevPx.y;
+                    const f32 l2  = abx * abx + aby * aby;
+                    const f32 u   = l2 > 1e-6f ? std::clamp(((lx - prevPx.x) * abx + (ly - prevPx.y) * aby) / l2, 0.0f, 1.0f) : 0.0f;
+                    const f32 qx  = prevPx.x + abx * u;
+                    const f32 qy  = prevPx.y + aby * u;
+                    const f32 d   = std::hypot(lx - qx, ly - qy);
+                    const f32 qd  = prevD + (curD - prevD) * u;
+                    if (d <= bestDistPx && (!found || qd < bestDepth - 1e-4f || d < bestDistPx - 0.5f)) {
+                        bestDistPx = d;
+                        bestDepth  = qd;
+                        bestW      = prevW + (curW - prevW) * static_cast<f64>(u);
+                        found      = true;
+                    }
+                }
+                prevW = curW; prevPx = curPx; prevD = curD; prevOk = curOk;
+            }
+        }
+    }
+    if (found) {
+        outWorldPos = bestW;
+        if (outViewDepth) *outViewDepth = bestDepth;
+    }
+    return found;
 }
 
 // Collects 3D depth-tested world lines (in GPU-origin space) for loose/dangling SplinePatch spans
@@ -1032,6 +1114,7 @@ int main(int argc, char** argv) {
                 updateWindowTitle();
                 editorUi.resetForNewScene();
                 stackPicker.reset();
+                for (auto& p : panes) p.cam.resetSurfaceMemory();
                 compSel.clear();
                 compTopoDirty = true;
                 editMode = mesh_edit::EditMode::Object;
@@ -1096,6 +1179,7 @@ int main(int argc, char** argv) {
             updateWindowTitle();
             editorUi.resetForNewScene();
             stackPicker.reset();
+            for (auto& p : panes) p.cam.resetSurfaceMemory();
             compSel.clear();
             compTopoDirty = true;
             editMode = mesh_edit::EditMode::Object;
@@ -2643,7 +2727,7 @@ int main(int argc, char** argv) {
         populateStressScene(scene, assets, renderer, initialCount, jobs);
         if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
         if (overviewCamera) panes[0].cam.setTargetAndAngles({0.0, 5.0, 0.0}, 0.65, 0.58, 420.0);
-        else                panes[0].cam.setTargetAndAngles({0.0, 5.2, 0.0}, 0.65, 0.34, 28.0);
+        else                panes[0].cam.setTargetAndAngles({0.0, 5.2, 0.0}, 0.65, 0.40, 19.5);
         panes[1].cam.setOrthoCenterAndHalfHeight({0.0, 5.2, 0.0}, 18.0);
         panes[2].cam.setOrthoCenterAndHalfHeight({0.0, 5.2, 0.0}, 18.0);
         panes[3].cam.setOrthoCenterAndHalfHeight({0.0, 5.2, 0.0}, 18.0);
@@ -2671,6 +2755,10 @@ int main(int argc, char** argv) {
         bool                              hasRightZoomAnchor  = false;
         Vec3d                             rightZoomAnchor{};
         Vec2f                             rightZoomAnchorPx{};
+        OrbitDragAnchor                   orbitAnchor{};
+        f64                               orbitAccumDx        = 0.0;
+        f64                               orbitAccumDy        = 0.0;
+        f64                               panSurfaceDepth     = -1.0;
         bool                              marqueeDragging     = false;
         Vec4f                             marqueeRectPx{};
         editor::ClickStackPicker          stackPicker{};
@@ -2691,6 +2779,14 @@ int main(int argc, char** argv) {
     bool  mainRightZoomAnchorValid = false;
     Vec3d mainRightZoomAnchor{};
     Vec2f mainRightZoomAnchorPx{};
+    OrbitDragAnchor       mainOrbitAnchor{};
+    f64                   mainOrbitAccumDx        = 0.0;
+    f64                   mainOrbitAccumDy        = 0.0;
+    bool                  mainViewportPressOwned  = false;
+    render::PickResultCpu mainPressPick{};
+    bool                  mainPressPickValid      = false;
+    Vec3d                 mainPressPickWorld{};
+    bool                  mainPressPickHasWorld   = false;
     bool  marqueeAddLatched    = false;
     bool  marqueeToggleLatched = false;
 
@@ -2843,6 +2939,14 @@ int main(int argc, char** argv) {
 
         if (!gpu::Win32Window::pumpMessages()) break;
 
+        mainWin.syncMouseHoverState();
+        for (auto& dw : detachedWindows) {
+            if (dw.win) dw.win->syncMouseHoverState();
+        }
+        for (auto& tw : detachedToolWindows) {
+            if (tw.win) tw.win->syncMouseHoverState();
+        }
+
         mainWin.handleResizeIfNeeded();
         if (mainWin.wasResized() && !mainWin.isMinimized()) {
             mainTargets.resize(dx12, mainWin.width(), mainWin.height());
@@ -2926,9 +3030,15 @@ int main(int argc, char** argv) {
                 syncCameraEntityFromViewport(activeCameraEntity, panes[activePaneIdx].cam, true, &lookThroughNavBeforeLocal);
                 lookThroughNavActive = false;
             }
-            marqueeDragging = false;
-            motionKeyDragging = false;
-            motionKeyDragPart = 0u;
+            marqueeDragging        = false;
+            motionKeyDragging      = false;
+            motionKeyDragPart      = 0u;
+            mainViewportPressOwned = false;
+            mainOrbitAnchor.valid  = false;
+            mainPressPickValid     = false;
+            mainPressPickHasWorld  = false;
+            gizmo.clearHover();
+            scene.setHovered(EntityId::invalid());
             editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
         }
 
@@ -3281,11 +3391,13 @@ int main(int argc, char** argv) {
 
                 // Frame contract: In Vertex mode, Ctrl/Meta previews exact insertion point on selected editable polygon surface/edge (including passive views!)
                 uiState.hasPassiveVertexPreview = false;
-                if (hasCompTarget && editMode == mesh_edit::EditMode::Vertex && in.ctrlDown && !gizmo.isDragging()) {
+                if (hasCompTarget && editMode == mesh_edit::EditMode::Vertex && in.ctrlDown && in.mouseInside && !gizmo.isDragging()) {
                     const u32 hPane = std::min<u32>(hoveredPaneIdx, 3u);
                     const auto& pkPrev = renderer.lastPick();
-                    if (pkPrev.hitValid && pkPrev.entityRaw == compOwner.raw) {
-                        const Vec3d pwHit = panes[hPane].cam.positionWorld() +
+                    const bool pkPaneOk = !renderer.lastPickHasMeta() || renderer.lastPickPaneTag() == hPane;
+                    if (pkPrev.hitValid && pkPaneOk && pkPrev.entityRaw == compOwner.raw) {
+                        const Vec3d pkCamPos = renderer.lastPickHasMeta() ? renderer.lastPickCamPosWorld() : panes[hPane].cam.positionWorld();
+                        const Vec3d pwHit = pkCamPos +
                                             Vec3d{pkPrev.hitPosCamRel.x, pkPrev.hitPosCamRel.y, pkPrev.hitPosCamRel.z};
                         const Mat4d& mw = scene.worldTransforms()[scene.toDense(compOwner)];
                         const Vec3d lhD = Mat4d::inverseAffine(mw).transformPoint(pwHit);
@@ -3360,10 +3472,28 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!in.mouseInside && !in.leftDown && !in.middleDown && !in.rightDown && !gizmo.isDragging()) {
+            gizmo.clearHover();
+            scene.setHovered(EntityId::invalid());
+            uiState.hasPassiveVertexPreview = false;
+        }
+
+        // Keep sidebar icons dark and prevent accidental panel clicks while a viewport drag/gizmo gesture is active!
+        gpu::WindowInputState uiIn = in;
+        if (mainViewportPressOwned || gizmo.isDragging() || marqueeDragging || motionKeyDragging || splineDrawDraggingH) {
+            uiIn.mouseInside       = false;
+            uiIn.leftJustPressed   = false;
+            uiIn.leftClicked       = false;
+            uiIn.leftDoubleClicked = false;
+            uiIn.rightJustPressed  = false;
+            uiIn.rightClicked      = false;
+            uiIn.wheelDelta        = 0.0f;
+        }
+
         const ui::EditorHostEvent hostEv = editorUi.updateAndEmit(
             uiRenderer,
             yogaUi,
-            in,
+            uiIn,
             mainWin.width(),
             mainWin.height(),
             scene,
@@ -3839,16 +3969,19 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::Populate10k:
             populateStressScene(scene, assets, renderer, 10000, jobs);
             if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
+            for (auto& p : panes) p.cam.resetSurfaceMemory();
             editorUi.resetForNewScene();
             break;
         case ui::EditorHostEvent::Populate100k:
             populateStressScene(scene, assets, renderer, 100000, jobs);
             if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
+            for (auto& p : panes) p.cam.resetSurfaceMemory();
             editorUi.resetForNewScene();
             break;
         case ui::EditorHostEvent::Populate500k:
             populateStressScene(scene, assets, renderer, 500000, jobs);
             if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer);
+            for (auto& p : panes) p.cam.resetSurfaceMemory();
             editorUi.resetForNewScene();
             break;
         case ui::EditorHostEvent::UiScaleDown:       userUiScale = std::max(userUiScale - 0.125f, 0.75f); break;
@@ -4266,9 +4399,17 @@ int main(int argc, char** argv) {
 
         // 3. Viewport interaction (Quad-View aware, surface-anchored navigation, Component & Object Gizmo!)
         hoveredPaneIdx = paneIndexAt(in.mouseX, in.mouseY);
-        if (!editorUi.wantsMouse(yogaUi) && !benchmarkMode) {
+        const bool uiBlocksNow     = editorUi.wantsMouse(yogaUi);
+        const bool vpGestureActive = mainViewportPressOwned || gizmo.isDragging() || marqueeDragging ||
+                                     motionKeyDragging || splineDrawDraggingH;
+        if (!uiBlocksNow && !benchmarkMode &&
+            (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed)) {
+            mainViewportPressOwned = true;
+        }
+        if ((!uiBlocksNow || vpGestureActive) && !benchmarkMode) {
             // Activate inactive pane on pointer press or wheel (never on hover!)
-            if (quadView && (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed || std::abs(in.wheelDelta) > 1e-4f)) {
+            if (quadView && !vpGestureActive &&
+                (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed || std::abs(in.wheelDelta) > 1e-4f)) {
                 activePaneIdx = hoveredPaneIdx;
             }
 
@@ -4277,30 +4418,119 @@ int main(int argc, char** argv) {
             u32 pw = 1, ph = 1;
             localMouseInPane(activePaneIdx, in.mouseX, in.mouseY, lx, ly, pw, ph);
 
-            // Reconstruct GPU surface hit world point under cursor (works identically in Persp & Ortho!)
-            const auto& pk = renderer.lastPick();
-            bool  hasPickWorld = (pk.hitValid != 0u);
+            // Pixel-exact GPU pick helper:
+            // - On discrete presses/clicks (`allowSync == true`), queries the active pane's current VisBuf+Depth directly
+            //   so orbit/pan/zoom anchors and fast move+clicks never suffer 2-frame async latency or wrong-pane staleness.
+            // - On hover/wheel/drag (`allowSync == false`), uses the zero-stall async readback with metadata verification.
+            auto resolvePanePick = [&](u32 paneIdx,
+                                       f32 lxP,
+                                       f32 lyP,
+                                       u32 pwP,
+                                       u32 phP,
+                                       bool allowSync,
+                                       render::PickResultCpu& outPk,
+                                       Vec3d& outWorld,
+                                       f32& outDepth) -> bool {
+                outPk    = {};
+                outWorld = {};
+                outDepth = -1.0f;
+                const Vec4f pr = panes[paneIdx].rectPx;
+                const u32 rW = static_cast<u32>(std::max(1.0f, pr.z - pr.x));
+                const u32 rH = static_cast<u32>(std::max(1.0f, pr.w - pr.y));
+                const bool fullMain = (!quadView && rW == mainWin.width() && rH == mainWin.height());
+                render::ViewportTargets& pickTargets = fullMain ? mainTargets : panes[paneIdx].targets;
+                if (pickTargets.width == 0 || pickTargets.height == 0) return false;
+
+                const u32 cx = static_cast<u32>(std::clamp(lxP, 0.0f, static_cast<f32>(pickTargets.width - 1u)));
+                const u32 cy = static_cast<u32>(std::clamp(lyP, 0.0f, static_cast<f32>(pickTargets.height - 1u)));
+
+                Vec3d pickCamPos{};
+                bool  validPick = false;
+                if (allowSync && pickTargets.visBufValid && renderer.uploadedInstanceCount() > 0u) {
+                    if (renderer.pickPixelSync(pickTargets, panes[paneIdx].cam, renderer.uploadedInstanceCount(), cx, cy, outPk)) {
+                        pickCamPos = panes[paneIdx].cam.positionWorld();
+                        validPick  = (outPk.hitValid != 0u);
+                    }
+                } else if (renderer.lastPickHasMeta() &&
+                           renderer.lastPickPaneTag() == paneIdx &&
+                           std::abs(static_cast<i32>(cx) - static_cast<i32>(renderer.lastPickCursorX())) <= 4 &&
+                           std::abs(static_cast<i32>(cy) - static_cast<i32>(renderer.lastPickCursorY())) <= 4) {
+                    outPk      = renderer.lastPick();
+                    pickCamPos = renderer.lastPickCamPosWorld();
+                    validPick  = (outPk.hitValid != 0u);
+                }
+                if (!validPick) return false;
+                outWorld = pickCamPos + Vec3d{outPk.hitPosCamRel.x, outPk.hitPosCamRel.y, outPk.hitPosCamRel.z};
+                Vec2f tmpPx{};
+                if (!panes[paneIdx].cam.projectWorldToScreen(outWorld, pwP, phP, tmpPx, &outDepth)) outDepth = -1.0f;
+                return true;
+            };
+
+            auto resolveNavAnchor = [&](u32 paneIdx,
+                                        f32 lxP,
+                                        f32 lyP,
+                                        u32 pwP,
+                                        u32 phP,
+                                        bool allowSync,
+                                        bool& outFromSurface,
+                                        render::PickResultCpu* outPkOpt = nullptr,
+                                        Vec3d* outMeshWorldOpt = nullptr,
+                                        bool* outHasMeshHitOpt = nullptr) -> Vec3d {
+                render::PickResultCpu tmpPk{};
+                Vec3d meshW{};
+                f32   meshD = -1.0f;
+                const bool hasMesh = resolvePanePick(paneIdx, lxP, lyP, pwP, phP, allowSync, tmpPk, meshW, meshD);
+                if (outPkOpt) *outPkOpt = tmpPk;
+                if (outMeshWorldOpt) *outMeshWorldOpt = meshW;
+                if (outHasMeshHitOpt) *outHasMeshHitOpt = hasMesh;
+
+                Vec3d splineW{};
+                f32   splineD = 1e30f;
+                const bool hasSpline = pickVisibleSplineWorldPoint(
+                    scene, panes[paneIdx].cam, pwP, phP, lxP, lyP, uiState.effUiScale, splineW, &splineD);
+
+                const Vec3d* bestHit = nullptr;
+                Vec3d chosenHit{};
+                if (hasMesh && hasSpline) {
+                    chosenHit = (meshD > 0.0f && meshD <= splineD) ? meshW : splineW;
+                    bestHit   = &chosenHit;
+                } else if (hasMesh) {
+                    chosenHit = meshW;
+                    bestHit   = &chosenHit;
+                } else if (hasSpline) {
+                    chosenHit = splineW;
+                    bestHit   = &chosenHit;
+                }
+                return panes[paneIdx].cam.resolveNavigationAnchor(
+                    lxP, lyP, pwP, phP, bestHit, scene.count() > 0u, &outFromSurface);
+            };
+
+            // Non-blocking async surface hit for live gizmo snap / hover (zero stalls!)
+            render::PickResultCpu pk{};
             Vec3d pickWorld{};
             f32   pickSurfDepth = -1.0f;
-            if (hasPickWorld) {
-                pickWorld = panes[hoveredPaneIdx].cam.positionWorld() +
-                            Vec3d{pk.hitPosCamRel.x, pk.hitPosCamRel.y, pk.hitPosCamRel.z};
-                Vec2f tmpPx{};
-                if (!activeCam.projectWorldToScreen(pickWorld, pw, ph, tmpPx, &pickSurfDepth)) pickSurfDepth = -1.0f;
-            }
+            bool  hasPickWorld  = resolvePanePick(activePaneIdx, lx, ly, pw, ph, false, pk, pickWorld, pickSurfDepth);
 
-            // Capture press anchor for right-drag cursor-anchored zoom!
+            // Capture exact press anchor for right-drag cursor-anchored zoom!
             if (in.rightJustPressed) {
-                mainRightZoomAnchorValid = hasPickWorld;
-                mainRightZoomAnchor      = pickWorld;
+                bool fromSurf = false;
+                const Vec3d anchorW = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, true, fromSurf);
+                if (fromSurf) activeCam.rememberSurfacePoint(anchorW);
+                mainRightZoomAnchorValid = true;
+                mainRightZoomAnchor      = anchorW;
                 mainRightZoomAnchorPx    = {lx, ly};
             }
 
-            // Middle-press captures pre-pan pose; qualifying short middle-click restores it & toggles Quad-View!
+            // Middle-press captures pre-pan pose & exact pan depth; qualifying short middle-click restores it & toggles Quad-View!
             if (in.middleJustPressed) {
                 prePanPose      = activeCam.capturePose();
                 prePanPoseValid = true;
-                panSurfaceDepth = hasPickWorld ? frame::length(pickWorld - activeCam.positionWorld()) : -1.0;
+                bool fromSurf = false;
+                const Vec3d anchorW = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, true, fromSurf);
+                if (fromSurf) activeCam.rememberSurfacePoint(anchorW);
+                const Vec3f fwd = activeCam.forward();
+                const f64 projD = dot(anchorW - activeCam.positionWorld(), Vec3d{fwd.x, fwd.y, fwd.z});
+                panSurfaceDepth = (std::isfinite(projD) && projD > 0.05) ? projD : -1.0;
             }
             if (in.middleClicked) {
                 if (prePanPoseValid) {
@@ -4666,8 +4896,10 @@ int main(int argc, char** argv) {
                 const bool hasCompTarget = ensureComponentTopology(compOwner, compMeshIdx);
                 const EntityId activeSplineId = syncSplineSelOwner();
 
-                // Live hover hit-test on Spline, Component, or Object Gizmo
-                if (activeSplineId.isValid() && !splineSel.empty()) {
+                // Live hover hit-test on Spline, Component, or Object Gizmo (clear immediately on window leave or UI hover!)
+                if (!in.mouseInside || uiBlocksNow) {
+                    gizmo.clearHover();
+                } else if (activeSplineId.isValid() && !splineSel.empty()) {
                     const SplineNodeData* sd = scene.splineData(activeSplineId);
                     Vec3d spPivot{};
                     bool allowRS = false;
@@ -4932,38 +5164,69 @@ int main(int argc, char** argv) {
                 }
 
                 if (!captured) {
-                    const bool navHeld = (in.leftDown && in.dragged) || in.middleDown || in.rightDown || in.touchPanning;
-                    mainWin.updateEdgePointerLock((in.leftDown && in.dragged) || in.middleDown || in.rightDown);
+                    // On fresh uncaptured left-press, lock exact cursor-anchored orbit pivot (surface -> spline -> remembered surface -> XZ guide)
+                    // and cache pixel-exact press pick for zero-latency click selection!
+                    if (in.leftJustPressed) {
+                        bool fromSurf = false;
+                        render::PickResultCpu pressPk{};
+                        Vec3d pressMeshW{};
+                        bool pressHasMesh = false;
+                        const Vec3d anchorW = resolveNavAnchor(
+                            activePaneIdx, lx, ly, pw, ph, true, fromSurf, &pressPk, &pressMeshW, &pressHasMesh);
+                        mainPressPick         = pressPk;
+                        mainPressPickValid    = true;
+                        mainPressPickWorld    = pressMeshW;
+                        mainPressPickHasWorld = pressHasMesh;
+                        if (!activeCam.isOrtho()) {
+                            mainOrbitAnchor  = activeCam.beginOrbitDrag(anchorW, fromSurf);
+                            mainOrbitAccumDx = 0.0;
+                            mainOrbitAccumDy = 0.0;
+                        } else if (fromSurf) {
+                            activeCam.rememberSurfacePoint(anchorW);
+                        }
+                    }
+
+                    const bool navHeld = (mainViewportPressOwned && ((in.leftDown && in.dragged) || in.middleDown || in.rightDown)) || in.touchPanning;
+                    mainWin.updateEdgePointerLock(mainViewportPressOwned && ((in.leftDown && in.dragged) || in.middleDown || in.rightDown));
                     bool camMovedByDrag = false;
                     if (in.touchPanning) {
                         if (std::abs(in.touchPanDeltaX) > 1e-4f || std::abs(in.touchPanDeltaY) > 1e-4f) {
                             activeCam.pan(in.touchPanDeltaX, in.touchPanDeltaY, static_cast<f32>(ph), panSurfaceDepth);
                             camMovedByDrag = true;
                         }
-                    } else if (in.leftDown && in.dragged) {
+                    } else if (mainViewportPressOwned && in.leftDown && in.dragged) {
                         if (activeCam.isOrtho()) {
                             activeCam.pan(in.mouseDeltaX, in.mouseDeltaY, static_cast<f32>(ph));
                         } else {
-                            activeCam.orbit(in.mouseDeltaX * 0.006, in.mouseDeltaY * 0.006);
+                            mainOrbitAccumDx += static_cast<f64>(in.mouseDeltaX);
+                            mainOrbitAccumDy += static_cast<f64>(in.mouseDeltaY);
+                            if (mainOrbitAnchor.valid) {
+                                activeCam.updateOrbitDrag(mainOrbitAnchor, mainOrbitAccumDx * 0.006, mainOrbitAccumDy * 0.006);
+                            } else {
+                                activeCam.orbit(in.mouseDeltaX * 0.006, in.mouseDeltaY * 0.006);
+                            }
                         }
                         camMovedByDrag = true;
-                    } else if (in.middleDown) {
+                    } else if (mainViewportPressOwned && in.middleDown) {
                         activeCam.pan(in.mouseDeltaX, in.mouseDeltaY, static_cast<f32>(ph), panSurfaceDepth);
                         camMovedByDrag = true;
-                    } else if (in.rightDown && in.dragged) {
+                    } else if (mainViewportPressOwned && in.rightDown && in.dragged) {
                         // Frame contract: Right-drag = cursor-anchored Zoom!
                         const f64 zoomDelta = static_cast<f64>(in.mouseDeltaX - in.mouseDeltaY) * 0.025;
                         if (std::abs(zoomDelta) > 1e-6) {
                             activeCam.zoomAtCursor(zoomDelta,
                                                    mainRightZoomAnchorPx.x, mainRightZoomAnchorPx.y,
                                                    pw, ph,
-                                                   mainRightZoomAnchorValid ? &mainRightZoomAnchor : nullptr);
+                                                   mainRightZoomAnchorValid ? &mainRightZoomAnchor : nullptr,
+                                                   false);
                             camMovedByDrag = true;
                         }
                     }
                     bool camMovedByWheel = false;
-                    if (std::abs(in.wheelDelta) > 1e-4f) {
-                        activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, hasPickWorld ? &pickWorld : nullptr);
+                    if (std::abs(in.wheelDelta) > 1e-4f && !uiBlocksNow) {
+                        bool wheelFromSurf = false;
+                        const Vec3d wheelAnchor = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, false, wheelFromSurf);
+                        activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
                         camMovedByWheel = true;
                     }
                     // Camera Look-Through writeback: navigating in Camera View moves the Camera entity smoothly with continuous pivot & Undo!
@@ -4983,7 +5246,7 @@ int main(int argc, char** argv) {
                             syncCameraEntityFromViewport(activeCameraEntity, activeCam, true, &prevL);
                         }
                     }
-                    if (in.rightClicked && !in.dragged) {
+                    if (in.rightClicked && !in.dragged && mainViewportPressOwned) {
                         if (meshLineCutActive && meshLineCutPtsLocal.size() >= 2) {
                             commitMeshLineCut();
                         } else {
@@ -4995,6 +5258,7 @@ int main(int argc, char** argv) {
                     }
                     // Viewport double-click: Connected island / loop / spline chain selection!
                     if (in.leftDoubleClicked && gizmo.hoveredPart() == editor::GizmoPart::None) {
+                        hasPickWorld = resolvePanePick(activePaneIdx, lx, ly, pw, ph, true, pk, pickWorld, pickSurfDepth);
                         if (activeSplineId.isValid()) {
                             if (const auto* sd = scene.splineData(activeSplineId)) {
                                 const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
@@ -5053,7 +5317,14 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    if (in.leftClicked && gizmo.hoveredPart() == editor::GizmoPart::None) {
+                    if (in.leftClicked && mainViewportPressOwned && gizmo.hoveredPart() == editor::GizmoPart::None) {
+                        if (mainPressPickValid) {
+                            pk           = mainPressPick;
+                            hasPickWorld = mainPressPickHasWorld;
+                            pickWorld    = mainPressPickWorld;
+                        } else {
+                            hasPickWorld = resolvePanePick(activePaneIdx, lx, ly, pw, ph, true, pk, pickWorld, pickSurfDepth);
+                        }
                         bool handledSplineClick = false;
                         // Spline Draw is handled directly on leftJustPressed + drag handle pull above.
                         if (splineDrawActive) handledSplineClick = true;
@@ -5284,6 +5555,12 @@ int main(int argc, char** argv) {
                 gizmo.endDrag(scene, cmdBus);
             }
         }
+        if (!in.leftDown && !in.middleDown && !in.rightDown && !in.touchActive) {
+            mainViewportPressOwned = false;
+            mainOrbitAnchor.valid  = false;
+            mainPressPickValid     = false;
+            mainPressPickHasWorld  = false;
+        }
         if (lookThroughNavActive && !in.leftDown && !in.middleDown && !in.rightDown && !in.touchPanning) {
             if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
                 syncCameraEntityFromViewport(activeCameraEntity, panes[activePaneIdx].cam, true, &lookThroughNavBeforeLocal);
@@ -5305,7 +5582,9 @@ int main(int argc, char** argv) {
                     gizmo.cancelDrag(scene);
                     gizmoOwnerWindowId = 0u;
                 }
-                dw.marqueeDragging = false;
+                dw.marqueeDragging    = false;
+                dw.orbitAnchor.valid  = false;
+                gizmo.clearHover();
             }
 
             u32 hoveredDwPane = dw.activePaneIdx;
@@ -5325,12 +5604,57 @@ int main(int argc, char** argv) {
             const f32 dlx = din.mouseX - paneOx;
             const f32 dly = din.mouseY - paneOy;
 
+            auto resolveDetachedNavAnchor = [&](bool allowSync, bool& outFromSurf, render::PickResultCpu* outPkOpt = nullptr) -> Vec3d {
+                render::PickResultCpu dPk{};
+                bool hasMesh = false;
+                Vec3d meshW{};
+                f32   meshD = -1.0f;
+                auto& dTargets = dw.panes[dw.activePaneIdx].targets;
+                if (allowSync && dTargets.visBufValid && dTargets.width > 0 && dTargets.height > 0 && renderer.uploadedInstanceCount() > 0u) {
+                    const u32 dcx = static_cast<u32>(std::clamp(dlx, 0.0f, static_cast<f32>(dTargets.width - 1u)));
+                    const u32 dcy = static_cast<u32>(std::clamp(dly, 0.0f, static_cast<f32>(dTargets.height - 1u)));
+                    if (renderer.pickPixelSync(dTargets, dCam, renderer.uploadedInstanceCount(), dcx, dcy, dPk) && dPk.hitValid != 0u) {
+                        meshW   = dCam.positionWorld() + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
+                        Vec2f tmpPx{};
+                        if (!dCam.projectWorldToScreen(meshW, paneW, paneH, tmpPx, &meshD)) meshD = -1.0f;
+                        hasMesh = true;
+                    }
+                }
+                if (outPkOpt) *outPkOpt = dPk;
+                Vec3d splineW{};
+                f32   splineD = 1e30f;
+                const bool hasSpline = pickVisibleSplineWorldPoint(scene, dCam, paneW, paneH, dlx, dly, dUiScale, splineW, &splineD);
+                const Vec3d* bestHit = nullptr;
+                Vec3d chosen{};
+                if (hasMesh && hasSpline) {
+                    chosen  = (meshD > 0.0f && meshD <= splineD) ? meshW : splineW;
+                    bestHit = &chosen;
+                } else if (hasMesh) {
+                    chosen  = meshW;
+                    bestHit = &chosen;
+                } else if (hasSpline) {
+                    chosen  = splineW;
+                    bestHit = &chosen;
+                }
+                return dCam.resolveNavigationAnchor(dlx, dly, paneW, paneH, bestHit, scene.count() > 0u, &outFromSurf);
+            };
+
             if (din.middleJustPressed) {
                 dw.prePanPose      = dCam.capturePose();
                 dw.prePanPoseValid = true;
+                bool fromSurf = false;
+                const Vec3d anchorW = resolveDetachedNavAnchor(true, fromSurf);
+                if (fromSurf) dCam.rememberSurfacePoint(anchorW);
+                const Vec3f fwd = dCam.forward();
+                const f64 projD = dot(anchorW - dCam.positionWorld(), Vec3d{fwd.x, fwd.y, fwd.z});
+                dw.panSurfaceDepth = (std::isfinite(projD) && projD > 0.05) ? projD : -1.0;
             }
             if (din.rightJustPressed) {
-                dw.hasRightZoomAnchor = false;
+                bool fromSurf = false;
+                const Vec3d anchorW = resolveDetachedNavAnchor(true, fromSurf);
+                if (fromSurf) dCam.rememberSurfacePoint(anchorW);
+                dw.hasRightZoomAnchor = true;
+                dw.rightZoomAnchor    = anchorW;
                 dw.rightZoomAnchorPx  = {dlx, dly};
             }
 
@@ -5381,9 +5705,20 @@ int main(int argc, char** argv) {
                 } else if (gizmo.beginDrag(scene, dCam, paneW, paneH, dUiScale, dlx, dly, din.ctrlDown, assets.canonical)) {
                     gizmoOwnerWindowId = dw.windowId;
                     dCaptured = true;
+                } else {
+                    bool fromSurf = false;
+                    const Vec3d anchorW = resolveDetachedNavAnchor(true, fromSurf);
+                    if (!dCam.isOrtho()) {
+                        dw.orbitAnchor  = dCam.beginOrbitDrag(anchorW, fromSurf);
+                        dw.orbitAccumDx = 0.0;
+                        dw.orbitAccumDy = 0.0;
+                    } else if (fromSurf) {
+                        dCam.rememberSurfacePoint(anchorW);
+                    }
                 }
             } else if (!din.leftDown && !din.middleDown && !din.rightDown && !gizmo.isDragging()) {
-                gizmo.hitTest(scene, dCam, paneW, paneH, dUiScale, dlx, dly);
+                if (din.mouseInside) gizmo.hitTest(scene, dCam, paneW, paneH, dUiScale, dlx, dly);
+                else if (gizmoOwnerWindowId == dw.windowId) gizmo.clearHover();
             }
 
             if (!dCaptured) {
@@ -5392,25 +5727,44 @@ int main(int argc, char** argv) {
                     dw.quadView = !dw.quadView;
                 } else if (din.touchPanning) {
                     if (std::abs(din.touchPanDeltaX) > 1e-4f || std::abs(din.touchPanDeltaY) > 1e-4f) {
-                        dCam.pan(din.touchPanDeltaX, din.touchPanDeltaY, static_cast<f32>(paneH));
+                        dCam.pan(din.touchPanDeltaX, din.touchPanDeltaY, static_cast<f32>(paneH), dw.panSurfaceDepth);
                     }
                 } else if (din.leftDown && din.dragged) {
-                    if (dCam.isOrtho()) dCam.pan(din.mouseDeltaX, din.mouseDeltaY, static_cast<f32>(paneH));
-                    else                dCam.orbit(din.mouseDeltaX * 0.006, din.mouseDeltaY * 0.006);
+                    if (dCam.isOrtho()) {
+                        dCam.pan(din.mouseDeltaX, din.mouseDeltaY, static_cast<f32>(paneH));
+                    } else {
+                        dw.orbitAccumDx += static_cast<f64>(din.mouseDeltaX);
+                        dw.orbitAccumDy += static_cast<f64>(din.mouseDeltaY);
+                        if (dw.orbitAnchor.valid) dCam.updateOrbitDrag(dw.orbitAnchor, dw.orbitAccumDx * 0.006, dw.orbitAccumDy * 0.006);
+                        else                      dCam.orbit(din.mouseDeltaX * 0.006, din.mouseDeltaY * 0.006);
+                    }
                 } else if (din.middleDown) {
-                    dCam.pan(din.mouseDeltaX, din.mouseDeltaY, static_cast<f32>(paneH));
+                    dCam.pan(din.mouseDeltaX, din.mouseDeltaY, static_cast<f32>(paneH), dw.panSurfaceDepth);
                 } else if (din.rightDown && din.dragged) {
                     const f64 zd = static_cast<f64>(din.mouseDeltaX - din.mouseDeltaY) * 0.025;
-                    if (std::abs(zd) > 1e-6) dCam.zoomAtCursor(zd, dw.rightZoomAnchorPx.x, dw.rightZoomAnchorPx.y, paneW, paneH, nullptr);
+                    if (std::abs(zd) > 1e-6) {
+                        dCam.zoomAtCursor(zd, dw.rightZoomAnchorPx.x, dw.rightZoomAnchorPx.y, paneW, paneH,
+                                          dw.hasRightZoomAnchor ? &dw.rightZoomAnchor : nullptr, false);
+                    }
                 }
                 if (std::abs(din.wheelDelta) > 1e-4f) {
-                    dCam.zoomAtCursor(din.wheelDelta, dlx, dly, paneW, paneH, nullptr);
+                    bool wf = false;
+                    const Vec3d wa = resolveDetachedNavAnchor(false, wf);
+                    dCam.zoomAtCursor(din.wheelDelta, dlx, dly, paneW, paneH, &wa, wf);
                 }
                 if (din.leftClicked) {
-                    Vec3d ro{}, rd{};
-                    dCam.screenToWorldRay(dlx, dly, paneW, paneH, ro, rd);
-                    const auto hits = editor::rayPickAllEntities(scene, assets.canonical, ro, rd, 8);
-                    const EntityId front = hits.empty() ? EntityId::invalid() : hits[0].id;
+                    EntityId front = EntityId::invalid();
+                    render::PickResultCpu dPk{};
+                    bool wf = false;
+                    (void)resolveDetachedNavAnchor(true, wf, &dPk);
+                    if (dPk.hitValid != 0u) {
+                        front = scene.resolvePickedOccurrence(dPk.instanceIdx, EntityId{dPk.entityRaw}, nullptr);
+                    } else if (!dw.panes[dw.activePaneIdx].targets.visBufValid) {
+                        Vec3d ro{}, rd{};
+                        dCam.screenToWorldRay(dlx, dly, paneW, paneH, ro, rd);
+                        const auto hits = editor::rayPickAllEntities(scene, assets.canonical, ro, rd, 8);
+                        front = hits.empty() ? EntityId::invalid() : hits[0].id;
+                    }
                     const EntityId resolved = dw.stackPicker.resolveClick(scene, assets.canonical, dCam, paneW, paneH, dlx, dly, front);
                     if (resolved.isValid()) {
                         std::string mode = din.shiftDown ? "add" : (din.ctrlDown ? "toggle" : "replace");
@@ -5421,6 +5775,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (!din.leftDown) dw.orbitAnchor.valid = false;
 
             // Per-window hotkeys (independent shading mode, framing, quad, gizmo toggles, undo/delete!)
             switch (din.keyPressed) {
@@ -5433,10 +5788,10 @@ int main(int argc, char** argv) {
             case '7': dw.shadingMode = render::ShadingMode::RenderWire; break;
             case '8': dw.shadingMode = render::ShadingMode::RenderIsoparms; break;
             case 'Z':
-                if (din.ctrlDown) cmdBus.dispatch("scene.undo");
+                if (din.ctrlDown) cmdBus.dispatch(din.shiftDown ? "history.redo" : "history.undo");
                 else frameSelectionOrScene(scene, dCam);
                 break;
-            case 'Y': if (din.ctrlDown) cmdBus.dispatch("scene.redo"); break;
+            case 'Y': if (din.ctrlDown) cmdBus.dispatch("history.redo"); break;
             case 'W': gizmo.toggleCoordSpace(); break;
             case 'Q': gizmo.toggleQuantize(); break;
             case 'S': gizmo.toggleSnap(); break;
@@ -5686,9 +6041,13 @@ int main(int argc, char** argv) {
         auto* cmd = dx12.beginFrameCommands(frameIdx);
         renderer.readCompletedReadbacks(frameIdx);
 
-        if (!editorUi.wantsMouse(yogaUi) && !gizmo.isDragging() && !benchmarkMode) {
-            const auto& pk = renderer.lastPick();
-            scene.setHovered(pk.hitValid ? EntityId{pk.entityRaw} : EntityId::invalid());
+        if (!benchmarkMode) {
+            if (in.mouseInside && !editorUi.wantsMouse(yogaUi) && !mainViewportPressOwned && !gizmo.isDragging()) {
+                const auto& pk = renderer.lastPick();
+                scene.setHovered(pk.hitValid ? EntityId{pk.entityRaw} : EntityId::invalid());
+            } else {
+                scene.setHovered(EntityId::invalid());
+            }
         }
 
         renderer.syncInstances(cmd, frameIdx, cpuInstances, fullUpload, dirtySlots);
@@ -5697,7 +6056,8 @@ int main(int argc, char** argv) {
         streamline.markSimulationEnd();
         streamline.markRenderSubmitStart();
 
-        const bool mainCamNavigating = (in.leftDown && in.dragged && !gizmo.isDragging()) || in.middleDown || in.rightDown || in.touchPanning || std::abs(in.wheelDelta) > 1e-4f;
+        const bool mainCamNavigating = (mainViewportPressOwned && ((in.leftDown && in.dragged && !gizmo.isDragging()) || in.middleDown || in.rightDown)) ||
+                                       in.touchPanning || std::abs(in.wheelDelta) > 1e-4f;
         bool useDxrRender = render::isRenderShadingMode(uiState.shadingMode) && pathTracer.isSupported();
         const EntityId rtCamEnt = (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity))
                                       ? activeCameraEntity
@@ -5754,6 +6114,7 @@ int main(int argc, char** argv) {
             const u32 cursorX = static_cast<u32>(std::clamp(lx, 0.0f, static_cast<f32>(std::max(dstTargets.width, 1u) - 1u)));
             const u32 cursorY = static_cast<u32>(std::clamp(ly, 0.0f, static_cast<f32>(std::max(dstTargets.height, 1u) - 1u)));
 
+            vpOpts.pickPaneTag = activePaneIdx;
             renderer.renderViewport(cmd,
                                     frameIdx,
                                     dstTargets,
@@ -5810,6 +6171,7 @@ int main(int argc, char** argv) {
                 const u32 cy = static_cast<u32>(std::clamp(ly, 0.0f, static_cast<f32>(p.targets.height - 1)));
 
                 const bool paneUseDxr = useDxrRender;
+                vpOpts.pickPaneTag = pi;
                 renderer.renderViewport(cmd,
                                         frameIdx,
                                         p.targets,
@@ -6066,9 +6428,9 @@ int main(int argc, char** argv) {
             else if (twEv == ui::EditorHostEvent::ToggleHiZ)              uiState.enableHiZ = !uiState.enableHiZ;
             else if (twEv == ui::EditorHostEvent::ToggleAutoLod)          uiState.enableAutoLod = !uiState.enableAutoLod;
             else if (twEv == ui::EditorHostEvent::ToggleVsync)            uiState.vsync = !uiState.vsync;
-            else if (twEv == ui::EditorHostEvent::Populate10k)            { populateStressScene(scene, assets, renderer, 10000, jobs); if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer); }
-            else if (twEv == ui::EditorHostEvent::Populate100k)           { populateStressScene(scene, assets, renderer, 100000, jobs); if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer); }
-            else if (twEv == ui::EditorHostEvent::Populate500k)           { populateStressScene(scene, assets, renderer, 500000, jobs); if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer); }
+            else if (twEv == ui::EditorHostEvent::Populate10k)            { populateStressScene(scene, assets, renderer, 10000, jobs); if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer); for (auto& p : panes) p.cam.resetSurfaceMemory(); editorUi.resetForNewScene(); }
+            else if (twEv == ui::EditorHostEvent::Populate100k)           { populateStressScene(scene, assets, renderer, 100000, jobs); if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer); for (auto& p : panes) p.cam.resetSurfaceMemory(); editorUi.resetForNewScene(); }
+            else if (twEv == ui::EditorHostEvent::Populate500k)           { populateStressScene(scene, assets, renderer, 500000, jobs); if (pathTracer.isSupported()) pathTracer.syncMeshes(assets.meshlets, renderer); for (auto& p : panes) p.cam.resetSurfaceMemory(); editorUi.resetForNewScene(); }
         }
 
         dx12.submitFrameCommands(frameIdx);

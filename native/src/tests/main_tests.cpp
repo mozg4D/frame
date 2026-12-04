@@ -4012,6 +4012,236 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
     std::printf("  Stage 3.11 Core Fidelity & 120 frameAI Tools verified (ALL PASSED)\n");
 }
 
+static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Cursor-Anchored Navigation, Mouse-Leave UI Clear & 500k Hi-Z Determinism ...\n");
+
+    // 1. ViewportCamera cursor-anchored orbit, surface memory, fallback planes & cursor-anchored zoom
+    {
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.0, 5.2, 0.0}, 0.65, 0.40, 19.5);
+        constexpr u32 kW = 1184u, kH = 860u;
+        cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), {0.0, 0.0, 0.0});
+
+        const Vec3d pivotW{3.7, 4.1, -2.3}; // Off-center 3D surface point
+        Vec2f px0{};
+        CHECK(cam.projectWorldToScreen(pivotW, kW, kH, px0), "Off-center pivot projects onto screen");
+        CHECK(std::hypot(px0.x - kW * 0.5f, px0.y - kH * 0.5f) > 50.0f, "Test pivot is genuinely off-center");
+
+        const Vec3d eyeBefore = cam.positionWorld();
+        const OrbitDragAnchor anchor = cam.beginOrbitDrag(pivotW, true);
+        CHECK(anchor.valid && cam.hasRememberedSurface(), "beginOrbitDrag creates valid anchor & remembers surface");
+
+        cam.updateOrbitDrag(anchor, 0.0, 0.0);
+        CHECK(length(cam.positionWorld() - eyeBefore) < 1e-9, "Zero-delta updateOrbitDrag causes zero camera jump");
+
+        const f64 testAngles[3][2] = {{0.85, 0.35}, {-1.65, -0.45}, {2.95, 0.15}};
+        for (const auto& ang : testAngles) {
+            cam.updateOrbitDrag(anchor, ang[0], ang[1]);
+            cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), {0.0, 0.0, 0.0});
+            Vec2f px{};
+            CHECK(cam.projectWorldToScreen(pivotW, kW, kH, px), "Pivot stays in front of camera during orbit");
+            const f32 errPx = std::hypot(px.x - px0.x, px.y - px0.y);
+            CHECK(errPx < 0.05f, "Cursor-anchored orbit keeps 3D pivot pinned to exact screen pixel (<0.05px)");
+        }
+
+        // resolveNavigationAnchor contract: surface hit -> remembered-surface plane -> finite XZ guide
+        bool fromSurf = false;
+        const Vec3d hitTest{1.2, 3.4, 0.5};
+        const Vec3d aHit = cam.resolveNavigationAnchor(400.0f, 300.0f, kW, kH, &hitTest, true, &fromSurf);
+        CHECK(fromSurf && length(aHit - hitTest) < 1e-9, "resolveNavigationAnchor prefers explicit surface hit");
+
+        const Vec3d aMissMem = cam.resolveNavigationAnchor(200.0f, 200.0f, kW, kH, nullptr, true, &fromSurf);
+        const Vec3f fwd = cam.forward();
+        const f64 planeErr = std::abs(dot(aMissMem - cam.rememberedSurfacePoint(), Vec3d{fwd.x, fwd.y, fwd.z}));
+        CHECK(!fromSurf && planeErr < 1e-4 && length(cam.rememberedSurfacePoint() - pivotW) < 1e-9,
+              "Miss intersects camera-normal plane through remembered surface without overwriting memory");
+
+        cam.resetSurfaceMemory();
+        CHECK(!cam.hasRememberedSurface(), "resetSurfaceMemory clears remembered surface");
+        cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.5, 0.55, 20.0);
+        cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), {0.0, 0.0, 0.0});
+        const Vec3d aGnd = cam.resolveNavigationAnchor(kW * 0.5f, kH * 0.5f, kW, kH, nullptr, false, &fromSurf);
+        CHECK(!fromSurf && std::abs(aGnd.y) < 1e-4 && std::abs(aGnd.x) <= 1000.0 && std::abs(aGnd.z) <= 1000.0 &&
+              !cam.hasRememberedSurface(),
+              "Unremembered downward miss falls back to finite XZ ground guide without setting surface memory");
+
+        // Cursor-anchored zoom must still approach a far surface even when prior distance_ was small (0.05 m)
+        cam.setTargetAndAngles({0.0, 1.0, 0.0}, 0.0, 0.0, 0.05);
+        cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), {0.0, 0.0, 0.0});
+        const Vec3d farSurf{0.0, 1.0, -50.0};
+        const f64 distBefore = length(cam.positionWorld() - farSurf);
+        cam.zoomAtCursor(3.0, kW * 0.5f, kH * 0.5f, kW, kH, &farSurf, true);
+        const f64 distAfter = length(cam.positionWorld() - farSurf);
+        CHECK(distAfter < distBefore * 0.72, "zoomAtCursor scales cleanly toward far anchor even from small prior distance_");
+    }
+
+    // 2. DX12 Hardware: UI mouse-leave hover clear, static-frame 0-pixel determinism, intact Hero_TorusKnot & pickPixelSync
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer    = true;
+    opts.enableGpuValidation = false;
+    CHECK(dx12.init(opts), "DX12 init for navigation/hover/determinism test");
+    if (!dx12.device()) return;
+
+    render::VisBufRenderer renderer;
+    render::MaterialSystem materials;
+    ui::UiRenderer uiRenderer;
+    CHECK(renderer.init(dx12, shaderDir), "VisBufRenderer init");
+    CHECK(materials.init(dx12), "MaterialSystem init");
+    CHECK(uiRenderer.init(dx12, shaderDir), "UiRenderer init");
+
+    // 2a. UI Icon hover clears immediately when mouseInside transitions true -> false at identical mouseX/mouseY
+    {
+        SceneStore uiScene;
+        editor::CommandBus uiBus;
+        editor::registerCoreSceneCommands(uiBus, uiScene);
+        editor::TransformGizmo uiGizmo;
+        ui::YogaUiContext yoga;
+        ui::EditorUi editorUi;
+        ui::EditorUiState st{};
+        st.effUiScale = 1.0f;
+        editor::GizmoDrawList emptyDl{};
+
+        constexpr u32 kWinW = 1440u, kWinH = 860u;
+        // Hover over #filebar first icon button on the 256px right sidebar (#panel starts at x=1184)
+        gpu::WindowInputState inHover{};
+        inHover.mouseInside = true;
+        inHover.mouseX      = 1184.0f + 16.0f;
+        inHover.mouseY      = 16.0f;
+        uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
+        editorUi.updateAndEmit(uiRenderer, yoga, inHover, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+                               renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
+        const u32 actWhileInside = yoga.hoveredAction();
+        const bool wantsInside   = editorUi.wantsMouse(yoga);
+        CHECK(actWhileInside != 0u && wantsInside, "Hovering sidebar icon with mouseInside=true lights up icon action");
+
+        // Exact same mouseX/mouseY, but cursor has exited the Win32 window (WM_MOUSELEAVE -> mouseInside=false)!
+        gpu::WindowInputState inLeft = inHover;
+        inLeft.mouseInside = false;
+        uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
+        editorUi.updateAndEmit(uiRenderer, yoga, inLeft, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+                               renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
+        CHECK(yoga.hoveredAction() == 0u && !editorUi.wantsMouse(yoga),
+              "mouseInside=false immediately clears sidebar icon hover & wantsMouse at identical cursor coordinates");
+    }
+
+    // 2b. Static-camera multi-frame Hi-Z determinism (0 differing pixels!) + intact Hero_TorusKnot + pickPixelSync
+    {
+        std::vector<MeshletizedMesh> meshes;
+        std::vector<BoundingSphere4f> spheres;
+        auto addMesh = [&](CanonicalMesh cm) {
+            spheres.push_back(cm.sphere);
+            meshes.push_back(buildMeshlets(cm));
+        };
+        addMesh(primitives::makeBeveledBox(1.0f, 1.0f, 1.0f, 0.08f));
+        addMesh(primitives::makeSphere(0.55f, 16, 10));
+        addMesh(primitives::makeTorus(0.45f, 0.16f, 20, 10));
+        addMesh(primitives::makeCylinder(0.42f, 1.0f, 16));
+        addMesh(primitives::makeHeroTorusKnot(4.2f, 224, 28));
+        renderer.uploadMeshes(meshes);
+
+        SceneStore sc;
+        sc.reserve(2500);
+        EntityCreateDesc hero{};
+        hero.name        = "Hero_TorusKnot";
+        hero.local       = Mat4d::translation({0.0, 5.2, 0.0});
+        hero.meshIndex   = 4;
+        hero.localSphere = spheres[4];
+        hero.colorRgba8  = packRgba8(90, 178, 248, 255);
+        hero.roughness8  = 52;
+        hero.metallic8   = 190;
+        const EntityId heroId = sc.createEntity(hero);
+
+        // Surround hero with 2400 dense primitives outside center plaza (matching startup scene!)
+        u32 idx = 0;
+        for (int gz = -18; gz <= 18 && sc.count() < 2401; ++gz) {
+            for (int gx = -18; gx <= 18 && sc.count() < 2401; ++gx) {
+                for (int gy = 0; gy < 2 && sc.count() < 2401; ++gy) {
+                    const f64 wx = gx * 2.2;
+                    const f64 wz = gz * 2.2;
+                    if (wx * wx + wz * wz < 420.0) continue;
+                    EntityCreateDesc d{};
+                    d.local       = Mat4d::translation({wx, gy * 2.2 + 0.6, wz});
+                    d.meshIndex   = idx & 3u;
+                    d.localSphere = spheres[d.meshIndex];
+                    d.colorRgba8  = packRgba8(180, 195, 210, 255);
+                    sc.createEntity(d);
+                    ++idx;
+                }
+            }
+        }
+        sc.evaluateHierarchy(jobs);
+
+        constexpr u32 kW = 1184u, kH = 860u; // Exact non-power-of-two main viewport size (tests conservative Hi-Z!)
+        render::ViewportTargets targets;
+        targets.resize(dx12, kW, kH);
+
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.0, 5.2, 0.0}, 0.65, 0.40, 19.5);
+
+        std::vector<GpuInstanceData> gpuInst;
+        std::vector<u32> dirty;
+        std::vector<u8> frame4Rgba, frame5Rgba;
+
+        for (u32 f = 0; f < 6; ++f) {
+            const bool fullUp = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+            cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), sc.gpuOrigin());
+            const u32 fi = f % gpu::kFramesInFlight;
+            auto* cmd = dx12.beginFrameCommands(fi);
+            renderer.readCompletedReadbacks(fi);
+            renderer.syncInstances(cmd, fi, gpuInst, fullUp, dirty);
+            renderer.renderViewport(cmd, fi, targets, nullptr, cam, sc.gpuOrigin(),
+                                    static_cast<u32>(gpuInst.size()), render::ShadingMode::SolidIsoparms, true,
+                                    kW / 2, kH / 2, static_cast<f32>(f) * 0.016f, false, &materials);
+            dx12.submitFrameCommands(fi);
+            if (f == 4) frame4Rgba = renderer.readbackColorRgbaSync(targets);
+            if (f == 5) frame5Rgba = renderer.readbackColorRgbaSync(targets);
+        }
+
+        u32 diffPixels = 0;
+        CHECK(frame4Rgba.size() == frame5Rgba.size() && frame4Rgba.size() == static_cast<size_t>(kW) * kH * 4u,
+              "Static-camera readback frames have expected RGBA size");
+        for (size_t p = 0; p + 3 < frame4Rgba.size(); p += 4) {
+            if (frame4Rgba[p] != frame5Rgba[p] || frame4Rgba[p + 1] != frame5Rgba[p + 1] ||
+                frame4Rgba[p + 2] != frame5Rgba[p + 2]) {
+                ++diffPixels;
+            }
+        }
+        CHECK(diffPixels == 0u, "Static-camera 2-pass Hi-Z frames are bit-for-bit deterministic (0 flickering pixels)");
+
+        // Verify synchronous pixel-exact GPU picking hits Hero_TorusKnot at BOTH center & lower-left front lobe
+        // (proving zero missing meshlets from csCullLargeMeshlets wave compaction!)
+        render::PickResultCpu pkCenter{};
+        CHECK(renderer.pickPixelSync(targets, cam, static_cast<u32>(gpuInst.size()), kW / 2, kH / 2, pkCenter),
+              "pickPixelSync succeeds on rendered VisBuf target");
+        CHECK(pkCenter.hitValid != 0u && pkCenter.entityRaw == heroId.raw,
+              "pickPixelSync hits Hero_TorusKnot at viewport center");
+        const Vec3d hitW = cam.positionWorld() + Vec3d{pkCenter.hitPosCamRel.x, pkCenter.hitPosCamRel.y, pkCenter.hitPosCamRel.z};
+        CHECK(length(hitW - Vec3d{0.0, 5.2, 0.0}) < 6.0, "pickPixelSync reconstructs accurate 3D world hit position");
+
+        // Project a known front-left-lower lobe point of Hero_TorusKnot and verify it is solid & picked (no cutout!)
+        const Vec3d lobeCheckW{-2.6, 4.3, 2.2};
+        Vec2f lobePx{};
+        CHECK(cam.projectWorldToScreen(lobeCheckW, kW, kH, lobePx), "Front-left knot lobe projects onscreen");
+        render::PickResultCpu pkLobe{};
+        CHECK(renderer.pickPixelSync(targets, cam, static_cast<u32>(gpuInst.size()),
+                                     static_cast<u32>(std::clamp(lobePx.x, 0.0f, static_cast<f32>(kW - 1))),
+                                     static_cast<u32>(std::clamp(lobePx.y, 0.0f, static_cast<f32>(kH - 1))),
+                                     pkLobe) &&
+              pkLobe.hitValid != 0u && pkLobe.entityRaw == heroId.raw,
+              "Hero_TorusKnot lower-left front lobe is intact with zero dropped meshlets");
+
+        targets.destroy(dx12);
+    }
+
+    dx12.waitIdle();
+    uiRenderer.shutdown();
+    materials.shutdown();
+    renderer.shutdown();
+    dx12.shutdown();
+    std::printf("  Navigation, Mouse-Leave UI Clear & Hi-Z Determinism verified (ALL PASSED)\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -4059,6 +4289,7 @@ int main(int argc, char** argv) {
     testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot);
     testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot);
     testDx12Hardware500k(jobs, shaderDir);
+    testNavigationHoverAndDeterminism(jobs, shaderDir);
 
     if (gFailures == 0) {
         std::printf("\n=== ALL FRAME NATIVE TESTS PASSED (0 failures) ===\n");

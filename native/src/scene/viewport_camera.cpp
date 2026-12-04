@@ -48,6 +48,71 @@ void ViewportCamera::orbit(f64 deltaYawRad, f64 deltaPitchRad) {
     recomputePose();
 }
 
+namespace {
+void computePerspBasisFloat64(f64 yaw, f64 pitch, f64 roll, Vec3d& outR, Vec3d& outU, Vec3d& outF) {
+    const f64 cp = std::cos(pitch);
+    const f64 sp = std::sin(pitch);
+    const f64 cy = std::cos(yaw);
+    const f64 sy = std::sin(yaw);
+    const Vec3d dirToEye{cp * sy, sp, cp * cy};
+    outF = -dirToEye;
+    outR = normalize(cross(outF, Vec3d{0.0, 1.0, 0.0}));
+    outU = cross(outR, outF);
+    if (std::abs(roll) > 1e-9) {
+        const f64 cr = std::cos(roll);
+        const f64 sr = std::sin(roll);
+        const Vec3d r2 = outR * cr + outU * sr;
+        const Vec3d u2 = outU * cr - outR * sr;
+        outR = r2;
+        outU = u2;
+    }
+}
+} // namespace
+
+OrbitDragAnchor ViewportCamera::beginOrbitDrag(Vec3d pivotWorld, bool rememberSurface) {
+    OrbitDragAnchor anchor{};
+    if (isOrtho()) return anchor;
+    if (!std::isfinite(pivotWorld.x) || !std::isfinite(pivotWorld.y) || !std::isfinite(pivotWorld.z)) {
+        pivotWorld = target_;
+    }
+    if (rememberSurface) {
+        rememberSurfacePoint(pivotWorld);
+    }
+    Vec3d r0{}, u0{}, f0{};
+    computePerspBasisFloat64(yaw_, pitch_, roll_, r0, u0, f0);
+    const Vec3d v0 = positionWorld_ - pivotWorld;
+
+    anchor.pivotWorld = pivotWorld;
+    anchor.startYaw   = yaw_;
+    anchor.startPitch = pitch_;
+    anchor.localX     = dot(v0, r0);
+    anchor.localY     = dot(v0, u0);
+    anchor.localZ     = std::clamp(dot(pivotWorld - positionWorld_, f0), 0.05, 1e6);
+    anchor.valid      = true;
+    return anchor;
+}
+
+void ViewportCamera::updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDeltaYawRad, f64 totalDeltaPitchRad) {
+    if (isOrtho()) return;
+    if (!anchor.valid) {
+        orbit(totalDeltaYawRad, totalDeltaPitchRad);
+        return;
+    }
+
+    yaw_   = anchor.startYaw - totalDeltaYawRad;
+    pitch_ = std::clamp(anchor.startPitch + totalDeltaPitchRad, -1.55, 1.55);
+
+    Vec3d r{}, u{}, f{};
+    computePerspBasisFloat64(yaw_, pitch_, roll_, r, u, f);
+
+    // Keep anchor.pivotWorld locked to the exact same view-space offset (and screen pixel!) throughout the orbit!
+    const Vec3d newEye = anchor.pivotWorld + r * anchor.localX + u * anchor.localY - f * anchor.localZ;
+    distance_          = std::clamp(anchor.localZ, 0.05, 1e6);
+    target_            = newEye + f * distance_;
+    orthoHalfHeight_   = std::clamp(distance_ * std::tan(static_cast<f64>(fovYRad_) * 0.5), 0.002, 5e5);
+    recomputePose();
+}
+
 void ViewportCamera::pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, f64 overrideDepth) {
     const f64 h = std::max(static_cast<f64>(viewportHeightPx), 1.0);
     f64 worldPerPx = 0.0;
@@ -80,7 +145,8 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
                                   f32 py,
                                   u32 viewW,
                                   u32 viewH,
-                                  const Vec3d* anchorWorld) {
+                                  const Vec3d* anchorWorld,
+                                  bool rememberAnchorSurface) {
     if (viewW == 0 || viewH == 0) {
         zoom(wheelSteps);
         return;
@@ -109,41 +175,34 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
     }
 
     // Perspective cursor-anchored zoom:
-    // Prefer exact visible mesh hit -> else camera-normal plane at remembered depth -> else XZ ground plane.
-    Vec3d rayO{}, rayD{};
-    screenToWorldRay(px, py, viewW, viewH, rayO, rayD);
-
-    Vec3d anchor{};
-    bool hasAnchor = false;
-    if (anchorWorld) {
-        anchor = *anchorWorld;
-        const f64 d = dot(anchor - positionWorld_, f);
-        if (d > 1e-4 && std::isfinite(d)) {
-            rememberedDepth_ = d;
-            hasAnchor = true;
-        }
+    // Prefer exact visible mesh/spline hit -> else camera-normal plane through remembered surface -> else finite XZ guide.
+    bool fromSurface = false;
+    const Vec3d anchor = resolveNavigationAnchor(px, py, viewW, viewH, anchorWorld, true, &fromSurface);
+    if (fromSurface && rememberAnchorSurface) {
+        rememberSurfacePoint(anchor);
     }
-    if (!hasAnchor) {
-        const f64 fallbackDepth = (rememberedDepth_ > 1e-3 && rememberedDepth_ < 1e6) ? rememberedDepth_ : distance_;
-        const f64 cosRay = std::max(dot(rayD, f), 0.1);
-        anchor = rayO + rayD * (fallbackDepth / cosRay);
-        // If looking down toward the XZ ground plane and anchor is far below/above, check XZ plane as initial guide
-        if (std::abs(rayD.y) > 1e-4 && rememberedDepth_ == distance_) {
-            const f64 tGnd = -rayO.y / rayD.y;
-            if (tGnd > 0.05 && tGnd < distance_ * 6.0) {
-                const Vec3d gHit = rayO + rayD * tGnd;
-                if (std::abs(gHit.x) <= 1000.0 && std::abs(gHit.z) <= 1000.0) {
-                    anchor = gHit;
-                }
-            }
-        }
+
+    // Move both eye and target radially about `anchor` so the pixel under the cursor stays locked!
+    // Scale by distance to `anchor` (not stale `distance_`) so zooming works smoothly at any depth!
+    const Vec3d toEye = positionWorld_ - anchor;
+    const f64 distToAnchor = length(toEye);
+    if (distToAnchor > 1e-6) {
+        const f64 newAnchorDist = std::clamp(distToAnchor * factor, 0.02, 1e6);
+        const f64 scale = newAnchorDist / distToAnchor;
+        const Vec3d newPos = anchor + toEye * scale;
+        const f64 newDepth = std::clamp(dot(anchor - newPos, f), 0.02, 1e6);
+        distance_        = newDepth;
+        target_          = newPos + f * distance_;
+        orthoHalfHeight_ = std::clamp(distance_ * std::tan(static_cast<f64>(fovYRad_) * 0.5), 0.002, 5e5);
+        rememberedDepth_ = newDepth;
+        recomputePose();
+        return;
     }
 
     const f64 oldDist = distance_;
     const f64 newDist = std::clamp(oldDist * factor, 0.02, 1e6);
     const f64 scale   = newDist / std::max(oldDist, 1e-6);
 
-    // Move both eye and target radially about `anchor` so the pixel under the cursor stays locked!
     const Vec3d newPos    = anchor + (positionWorld_ - anchor) * scale;
     const Vec3d newTarget = newPos + f * newDist;
     target_          = newTarget;
@@ -158,7 +217,9 @@ void ViewportCamera::frameBounds(Vec3d center, f64 radius) {
     const f64 r = std::max(radius, 0.25);
     distance_ = std::max(r / std::sin(static_cast<f64>(fovYRad_) * 0.45), 0.5);
     orthoHalfHeight_ = std::max(r * 1.35, 0.25);
-    rememberedDepth_ = distance_;
+    rememberedSurface_    = center;
+    hasRememberedSurface_ = true;
+    rememberedDepth_      = distance_;
     recomputePose();
 }
 
@@ -168,8 +229,72 @@ void ViewportCamera::setRememberedSurfaceDepth(f64 d) {
     }
 }
 
+void ViewportCamera::rememberSurfacePoint(Vec3d worldPos) {
+    if (!std::isfinite(worldPos.x) || !std::isfinite(worldPos.y) || !std::isfinite(worldPos.z)) return;
+    rememberedSurface_    = worldPos;
+    hasRememberedSurface_ = true;
+    const Vec3d f{forward_.x, forward_.y, forward_.z};
+    const f64 d = dot(worldPos - positionWorld_, f);
+    if (std::isfinite(d) && d > 1e-3 && d < 1e6) {
+        rememberedDepth_ = d;
+    }
+}
+
 void ViewportCamera::resetSurfaceMemory() {
-    rememberedDepth_ = distance_;
+    hasRememberedSurface_ = false;
+    rememberedSurface_    = {0.0, 0.0, 0.0};
+    rememberedDepth_      = distance_;
+}
+
+Vec3d ViewportCamera::resolveNavigationAnchor(f32 px,
+                                              f32 py,
+                                              u32 viewW,
+                                              u32 viewH,
+                                              const Vec3d* surfaceHitWorld,
+                                              bool sceneHasGeometry,
+                                              bool* outFromSurface) const {
+    if (outFromSurface) *outFromSurface = false;
+    const Vec3d f{forward_.x, forward_.y, forward_.z};
+
+    if (surfaceHitWorld &&
+        std::isfinite(surfaceHitWorld->x) && std::isfinite(surfaceHitWorld->y) && std::isfinite(surfaceHitWorld->z)) {
+        const f64 d = dot(*surfaceHitWorld - positionWorld_, f);
+        if (isOrtho() || (std::isfinite(d) && d > 1e-4)) {
+            if (outFromSurface) *outFromSurface = true;
+            return *surfaceHitWorld;
+        }
+    }
+
+    Vec3d rayO{}, rayD{};
+    screenToWorldRay(px, py, std::max(viewW, 1u), std::max(viewH, 1u), rayO, rayD);
+    if (isOrtho()) {
+        return rayO + f * distance_;
+    }
+
+    // 1. On miss, intersect camera-normal plane through the remembered surface (if scene has visible geometry)
+    if (hasRememberedSurface_ && sceneHasGeometry) {
+        const f64 num = dot(rememberedSurface_ - rayO, f);
+        const f64 den = dot(rayD, f);
+        if (den > 1e-4 && num > 1e-3 && num < 1e7) {
+            return rayO + rayD * (num / den);
+        }
+    }
+
+    // 2. Otherwise fall back to the finite XZ ground guide ([-1000, 1000] meters; never replaces surface memory!)
+    if (std::abs(rayD.y) > 1e-8) {
+        const f64 tGnd = -rayO.y / rayD.y;
+        if (tGnd > 0.01 && tGnd < 1e6) {
+            const Vec3d gHit = rayO + rayD * tGnd;
+            if (std::abs(gHit.x) <= 1000.0 && std::abs(gHit.z) <= 1000.0) {
+                return gHit;
+            }
+        }
+    }
+
+    // 3. Final fallback: ray at remembered depth / camera distance
+    const f64 fallbackDepth = (rememberedDepth_ > 1e-3 && rememberedDepth_ < 1e6) ? rememberedDepth_ : distance_;
+    const f64 cosRay = std::max(dot(rayD, f), 0.1);
+    return rayO + rayD * (fallbackDepth / cosRay);
 }
 
 CameraPoseSnapshot ViewportCamera::capturePose() const {
@@ -362,6 +487,7 @@ void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
     lastAspect_ = std::max(aspect, 1e-4f);
     if (hasPrev_) {
         prevViewCameraRel_         = viewCameraRel_;
+        prevProjReverseZ_          = projReverseZ_;
         prevViewProjCameraRel_     = viewProjCameraRel_;
         prevCameraOffsetGpuOrigin_ = cameraOffsetGpuOrigin_;
     }
@@ -380,6 +506,7 @@ void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
 
     if (!hasPrev_) {
         prevViewCameraRel_         = viewCameraRel_;
+        prevProjReverseZ_          = projReverseZ_;
         prevViewProjCameraRel_     = viewProjCameraRel_;
         prevCameraOffsetGpuOrigin_ = cameraOffsetGpuOrigin_;
         hasPrev_ = true;
