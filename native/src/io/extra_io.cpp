@@ -148,6 +148,31 @@ bool decodeBase64(std::string_view b64, std::vector<u8>& out) {
     return true;
 }
 
+std::string encodeBase64(std::span<const u8> data) {
+    static constexpr char kEnc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < data.size()) {
+        const u32 n = (static_cast<u32>(data[i]) << 16) | (static_cast<u32>(data[i + 1]) << 8) | data[i + 2];
+        out.push_back(kEnc[(n >> 18) & 63u]);
+        out.push_back(kEnc[(n >> 12) & 63u]);
+        out.push_back(kEnc[(n >> 6)  & 63u]);
+        out.push_back(kEnc[n & 63u]);
+        i += 3;
+    }
+    if (i < data.size()) {
+        const u32 a = data[i];
+        const u32 b = (i + 1 < data.size()) ? data[i + 1] : 0u;
+        const u32 n = (a << 16) | (b << 8);
+        out.push_back(kEnc[(n >> 18) & 63u]);
+        out.push_back(kEnc[(n >> 12) & 63u]);
+        out.push_back((i + 1 < data.size()) ? kEnc[(n >> 6) & 63u] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
 // =============================================================================
 // Minimal XML Attribute Extractor (for 3MF & SVG, zero external deps!)
 // =============================================================================
@@ -513,9 +538,32 @@ bool import3mfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
     }
     const f64 sc = unitToMm * mmToSceneScale;
 
-    CanonicalMesh cm{};
+    // Parse <basematerials> colors & multi-part <object> assemblies!
+    struct ThreeMfPart {
+        std::string   name;
+        i32           matIdx = -1;
+        CanonicalMesh mesh;
+    };
+    std::vector<u32> baseColors;
+    std::vector<std::string> baseNames;
+    std::vector<ThreeMfPart> parts;
+    ThreeMfPart* curPart = nullptr;
+
+    auto parseHexColor = [](const std::string& hex) -> u32 {
+        if (hex.size() < 7 || hex[0] != '#') return packRgba8(180, 180, 180, 255);
+        auto hv = [](char c) -> u32 {
+            if (c >= '0' && c <= '9') return static_cast<u32>(c - '0');
+            if (c >= 'a' && c <= 'f') return static_cast<u32>(10 + c - 'a');
+            if (c >= 'A' && c <= 'F') return static_cast<u32>(10 + c - 'A');
+            return 0u;
+        };
+        const u32 r = (hv(hex[1]) << 4) | hv(hex[2]);
+        const u32 g = (hv(hex[3]) << 4) | hv(hex[4]);
+        const u32 b = (hv(hex[5]) << 4) | hv(hex[6]);
+        return packRgba8(static_cast<u8>(r), static_cast<u8>(g), static_cast<u8>(b), 255u);
+    };
+
     size_t pos = 0;
-    u32 vertBase = 0;
     while (pos < modelXml.size()) {
         size_t lt = modelXml.find('<', pos);
         if (lt == std::string::npos) break;
@@ -524,54 +572,207 @@ bool import3mfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         std::string_view tag(modelXml.data() + lt + 1, gt - lt - 1);
         pos = gt + 1;
 
-        if (tag.starts_with("mesh")) {
-            vertBase = static_cast<u32>(cm.positions.size());
+        if (tag.starts_with("base ")) {
+            std::string col, bn;
+            extractXmlAttr(tag, "displaycolor", col);
+            extractXmlAttr(tag, "name", bn);
+            baseColors.push_back(parseHexColor(col));
+            baseNames.push_back(bn.empty() ? ("3MF_Mat_" + std::to_string(baseColors.size())) : bn);
+        } else if (tag.starts_with("object ")) {
+            ThreeMfPart pt{};
+            std::string oname;
+            extractXmlAttr(tag, "name", oname);
+            pt.name = oname.empty() ? ("Part_" + std::to_string(parts.size() + 1)) : oname;
+            std::string pidx;
+            if (extractXmlAttr(tag, "pindex", pidx)) pt.matIdx = std::atoi(pidx.c_str());
+            parts.push_back(std::move(pt));
+            curPart = &parts.back();
+        } else if (tag.starts_with("/object")) {
+            curPart = nullptr;
         } else if (tag.starts_with("vertex ")) {
+            if (!curPart) {
+                parts.push_back({name.empty() ? "3MF_Model" : name, -1, {}});
+                curPart = &parts.back();
+            }
             const f64 x = extractXmlDouble(tag, "x") * sc;
             const f64 y = extractXmlDouble(tag, "y") * sc;
             const f64 z = extractXmlDouble(tag, "z") * sc;
             // 3MF Z-up -> Frame Y-up: (x, z, -y)
-            cm.positions.push_back({static_cast<f32>(x), static_cast<f32>(z), static_cast<f32>(-y)});
-        } else if (tag.starts_with("triangle ")) {
-            const u32 v1 = vertBase + static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v1"))));
-            const u32 v2 = vertBase + static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v2"))));
-            const u32 v3 = vertBase + static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v3"))));
-            if (v1 < cm.positions.size() && v2 < cm.positions.size() && v3 < cm.positions.size()) {
-                cm.indices.push_back(v1); cm.indices.push_back(v2); cm.indices.push_back(v3);
+            curPart->mesh.positions.push_back({static_cast<f32>(x), static_cast<f32>(z), static_cast<f32>(-y)});
+        } else if (tag.starts_with("triangle ") && curPart) {
+            const u32 v1 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v1"))));
+            const u32 v2 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v2"))));
+            const u32 v3 = static_cast<u32>(std::max<i64>(0, std::llround(extractXmlDouble(tag, "v3"))));
+            if (v1 < curPart->mesh.positions.size() && v2 < curPart->mesh.positions.size() && v3 < curPart->mesh.positions.size()) {
+                curPart->mesh.indices.push_back(v1); curPart->mesh.indices.push_back(v2); curPart->mesh.indices.push_back(v3);
             }
         }
     }
 
-    if (cm.positions.empty() || cm.indices.size() < 3) {
+    // Keep only non-empty parts
+    std::vector<ThreeMfPart> validParts;
+    for (auto& pt : parts) {
+        if (!pt.mesh.positions.empty() && pt.mesh.indices.size() >= 3) validParts.push_back(std::move(pt));
+    }
+    if (validParts.empty()) {
         if (outError) *outError = "3MF model contained zero triangles";
         return false;
     }
-    finalizeImportedMesh(std::move(cm), name.empty() ? "3MF_Model" : name, scene, meshes, jobs, outResult, merge);
+
+    if (!merge) { scene.clear(); meshes.clear(); }
+
+    // Create materials for <basematerials>
+    std::vector<u32> createdMats;
+    for (size_t i = 0; i < baseColors.size(); ++i) {
+        const u32 c = baseColors[i];
+        const f64 r = (c & 0xFFu) / 255.0, g = ((c >> 8) & 0xFFu) / 255.0, b = ((c >> 16) & 0xFFu) / 255.0;
+        const f64 mx = std::max({r, g, b}), mn = std::min({r, g, b}), d = mx - mn;
+        f64 l = (mx + mn) * 0.5, s = 0.0, h = 0.0;
+        if (d > 1e-6) {
+            s = (l > 0.5) ? d / (2.0 - mx - mn) : d / (mx + mn);
+            if (mx == r) h = (g - b) / d + (g < b ? 6.0 : 0.0);
+            else if (mx == g) h = (b - r) / d + 2.0;
+            else h = (r - g) / d + 4.0;
+            h *= 60.0;
+        }
+        MaterialRecord mr{};
+        mr.name = baseNames[i];
+        mr.h = h; mr.s = s * 100.0; mr.l = l * 100.0;
+        createdMats.push_back(scene.addMaterial(std::move(mr)));
+    }
+
+    EntityId parentGroup = EntityId::invalid();
+    if (validParts.size() > 1) {
+        EntityCreateDesc gd{};
+        gd.name = name.empty() ? "3MF_Assembly" : name;
+        gd.kind = EntityKind::Group;
+        parentGroup = merge ? scene.createEntityWithUndo(gd, "Import 3MF") : scene.createEntity(gd);
+        outResult.rootEntities.push_back(parentGroup);
+        ++outResult.importedEntities;
+    }
+
+    Aabb3f totalBounds{};
+    for (auto& pt : validParts) {
+        pt.mesh.name = (validParts.size() == 1 && !name.empty()) ? name : pt.name;
+        pt.mesh.computeCreaseNormals();
+        pt.mesh.recomputeBounds();
+        const u32 meshIdx = static_cast<u32>(meshes.size());
+        const BoundingSphere4f sp = pt.mesh.sphere;
+        totalBounds.expand(pt.mesh.bounds.min);
+        totalBounds.expand(pt.mesh.bounds.max);
+        meshes.push_back(std::move(pt.mesh));
+
+        EntityCreateDesc desc{};
+        desc.name        = (validParts.size() == 1 && !name.empty()) ? name : pt.name;
+        desc.kind        = EntityKind::Mesh;
+        desc.parent      = parentGroup;
+        desc.meshIndex   = meshIdx;
+        desc.localSphere = sp;
+        if (pt.matIdx >= 0 && static_cast<size_t>(pt.matIdx) < createdMats.size()) {
+            desc.materialId = createdMats[static_cast<size_t>(pt.matIdx)];
+            desc.colorRgba8 = baseColors[static_cast<size_t>(pt.matIdx)];
+        }
+        const EntityId eid = (merge && !parentGroup.isValid()) ? scene.createEntityWithUndo(desc, "Import 3MF") : scene.createEntity(desc);
+        if (!parentGroup.isValid()) outResult.rootEntities.push_back(eid);
+        ++outResult.importedEntities;
+        ++outResult.importedMeshes;
+    }
+    scene.evaluateHierarchy(jobs);
+    outResult.worldBounds = totalBounds;
     return true;
 }
 
 bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale) {
     outBytes.clear();
-    std::vector<Vec3f> pos;
-    std::vector<u32> idx;
-    collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx);
-    if (pos.empty() || idx.size() < 3) return false;
+    std::vector<EvaluatedOccurrence> occs;
+    scene.collectEvaluatedOccurrences(occs, false);
+
+    // Collect distinct parts & material colors for multi-part + multi-material 3MF!
+    struct PartOut {
+        u32                objId = 2;
+        std::string        name;
+        u32                pindex = 0;
+        std::vector<Vec3f> pos;
+        std::vector<u32>   idx;
+    };
+    std::vector<u32> matColors;
+    std::vector<std::string> matNames;
+    auto findOrAddMat = [&](u32 rgba, const std::string& mname) -> u32 {
+        for (size_t i = 0; i < matColors.size(); ++i) {
+            if (matColors[i] == rgba) return static_cast<u32>(i);
+        }
+        matColors.push_back(rgba);
+        matNames.push_back(mname.empty() ? ("Mat_" + std::to_string(matColors.size())) : mname);
+        return static_cast<u32>(matColors.size() - 1u);
+    };
+
+    std::vector<PartOut> parts;
+    for (const auto& occ : occs) {
+        if (occ.meshIndex >= meshes.size()) continue;
+        const CanonicalMesh& cm = meshes[occ.meshIndex];
+        if (cm.positions.empty() || cm.indices.size() < 3) continue;
+        PartOut po{};
+        po.objId = static_cast<u32>(parts.size() + 2u);
+        po.name  = cm.name.empty() ? ("Part_" + std::to_string(parts.size() + 1u)) : cm.name;
+        for (char& c : po.name) if (c == '"' || c == '<' || c == '>' || c == '&') c = '_';
+        u32 col = occ.colorRgba8;
+        std::string mname;
+        if (occ.ownerId.isValid() && scene.isAlive(occ.ownerId)) {
+            const u32 mid = scene.effectiveMaterialId(occ.ownerId);
+            if (mid < scene.materials().size()) {
+                col   = scene.materials()[mid].previewRgba8();
+                mname = scene.materials()[mid].name;
+            }
+        }
+        po.pindex = findOrAddMat(col, mname);
+        const bool flip = (occ.world.determinant3x3() < 0.0);
+        po.pos.reserve(cm.positions.size());
+        for (const Vec3f& p : cm.positions) {
+            const Vec3d wp = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
+            po.pos.push_back({static_cast<f32>(wp.x), static_cast<f32>(wp.y), static_cast<f32>(wp.z)});
+        }
+        po.idx.reserve(cm.indices.size());
+        for (size_t t = 0; t + 2 < cm.indices.size(); t += 3) {
+            po.idx.push_back(cm.indices[t + 0]);
+            po.idx.push_back(cm.indices[t + (flip ? 2 : 1)]);
+            po.idx.push_back(cm.indices[t + (flip ? 1 : 2)]);
+        }
+        parts.push_back(std::move(po));
+    }
+    if (parts.empty()) return false;
 
     std::ostringstream xml;
     xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n"
-        << " <resources><object id=\"1\" type=\"model\"><mesh><vertices>\n";
-    for (const Vec3f& p : pos) {
-        // Frame Y-up -> 3MF Z-up: (x, -z, y)
-        xml << "  <vertex x=\"" << p.x << "\" y=\"" << (-p.z) << "\" z=\"" << p.y << "\"/>\n";
+        << " <resources>\n"
+        << "  <basematerials id=\"1\">\n";
+    for (size_t i = 0; i < matColors.size(); ++i) {
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
+                      matColors[i] & 0xFFu, (matColors[i] >> 8) & 0xFFu, (matColors[i] >> 16) & 0xFFu);
+        std::string mn = matNames[i];
+        for (char& c : mn) if (c == '"' || c == '<' || c == '>' || c == '&') c = '_';
+        xml << "   <base name=\"" << mn << "\" displaycolor=\"" << hex << "\"/>\n";
     }
-    xml << " </vertices><triangles>\n";
-    for (size_t t = 0; t + 2 < idx.size(); t += 3) {
-        xml << "  <triangle v1=\"" << idx[t] << "\" v2=\"" << idx[t + 1] << "\" v3=\"" << idx[t + 2] << "\"/>\n";
+    xml << "  </basematerials>\n";
+    for (const auto& po : parts) {
+        xml << "  <object id=\"" << po.objId << "\" name=\"" << po.name << "\" type=\"model\" pid=\"1\" pindex=\"" << po.pindex << "\"><mesh><vertices>\n";
+        for (const Vec3f& p : po.pos) {
+            // Frame Y-up -> 3MF Z-up: (x, -z, y)
+            xml << "   <vertex x=\"" << p.x << "\" y=\"" << (-p.z) << "\" z=\"" << p.y << "\"/>\n";
+        }
+        xml << "  </vertices><triangles>\n";
+        for (size_t t = 0; t + 2 < po.idx.size(); t += 3) {
+            xml << "   <triangle v1=\"" << po.idx[t] << "\" v2=\"" << po.idx[t + 1] << "\" v3=\"" << po.idx[t + 2] << "\"/>\n";
+        }
+        xml << "  </triangles></mesh></object>\n";
     }
-    xml << " </triangles></mesh></object></resources>\n"
-        << " <build><item objectid=\"1\"/></build>\n</model>\n";
+    xml << " </resources>\n <build>\n";
+    for (const auto& po : parts) {
+        xml << "  <item objectid=\"" << po.objId << "\"/>\n";
+    }
+    xml << " </build>\n</model>\n";
 
     const std::string contentTypes =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
@@ -648,8 +849,74 @@ bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMes
 }
 
 // =============================================================================
-// 4. SVG (Outlined Cubic Bezier Contours -> Editable EntityKind::Spline!)
+// 4. SVG (Full Path M/L/H/V/C/S/Q/T/A/Z, Shapes & <g transform> + SVG Export!)
 // =============================================================================
+
+namespace {
+
+struct SvgMat2D {
+    f64 a = 1, b = 0, c = 0, d = 1, e = 0, f = 0; // [a c e; b d f; 0 0 1]
+    Vec2d apply(Vec2d p) const { return {a * p.x + c * p.y + e, b * p.x + d * p.y + f}; }
+    static SvgMat2D mul(const SvgMat2D& m1, const SvgMat2D& m2) {
+        return {
+            m1.a * m2.a + m1.c * m2.b,
+            m1.b * m2.a + m1.d * m2.b,
+            m1.a * m2.c + m1.c * m2.d,
+            m1.b * m2.c + m1.d * m2.d,
+            m1.a * m2.e + m1.c * m2.f + m1.e,
+            m1.b * m2.e + m1.d * m2.f + m1.f,
+        };
+    }
+};
+
+SvgMat2D parseSvgTransform(std::string_view s) {
+    SvgMat2D res{};
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (std::isspace(static_cast<unsigned char>(s[i])) || s[i] == ',')) ++i;
+        size_t fnStart = i;
+        while (i < s.size() && std::isalpha(static_cast<unsigned char>(s[i]))) ++i;
+        std::string_view fn = s.substr(fnStart, i - fnStart);
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size() || s[i] != '(') { ++i; continue; }
+        ++i;
+        size_t close = s.find(')', i);
+        if (close == std::string_view::npos) break;
+        std::string_view args = s.substr(i, close - i);
+        i = close + 1;
+        std::vector<f64> nums;
+        size_t p = 0;
+        while (p < args.size()) {
+            while (p < args.size() && (std::isspace(static_cast<unsigned char>(args[p])) || args[p] == ',')) ++p;
+            if (p >= args.size()) break;
+            char* end = nullptr;
+            const f64 v = std::strtod(args.data() + p, &end);
+            if (end == args.data() + p) { ++p; continue; }
+            nums.push_back(v);
+            p = static_cast<size_t>(end - args.data());
+        }
+        SvgMat2D t{};
+        if (fn == "translate" && !nums.empty()) {
+            t.e = nums[0]; t.f = (nums.size() >= 2) ? nums[1] : 0.0;
+        } else if (fn == "scale" && !nums.empty()) {
+            t.a = nums[0]; t.d = (nums.size() >= 2) ? nums[1] : nums[0];
+        } else if (fn == "rotate" && !nums.empty()) {
+            const f64 r = nums[0] * (kPiD / 180.0);
+            const f64 co = std::cos(r), si = std::sin(r);
+            t.a = co; t.b = si; t.c = -si; t.d = co;
+            if (nums.size() >= 3) {
+                const f64 cx = nums[1], cy = nums[2];
+                t = SvgMat2D::mul({1, 0, 0, 1, cx, cy}, SvgMat2D::mul(t, {1, 0, 0, 1, -cx, -cy}));
+            }
+        } else if (fn == "matrix" && nums.size() >= 6) {
+            t = {nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]};
+        }
+        res = SvgMat2D::mul(res, t);
+    }
+    return res;
+}
+
+} // namespace
 
 bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     JobSystem& jobs, MeshImportResult& outResult,
@@ -659,6 +926,12 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
     SplineCageData cage{};
     cage.version = 4;
 
+    std::vector<SvgMat2D> xformStack(1, SvgMat2D{});
+    auto toWorld = [&](Vec2d p, const SvgMat2D& m) -> Vec3d {
+        const Vec2d q = m.apply(p);
+        return {q.x * mmToSceneScale, -q.y * mmToSceneScale, 0.0};
+    };
+
     auto addSeg = [&](u32 va, u32 vb, Vec3d ha, Vec3d hb, SplineSequence& seq) {
         SplineSegment s{};
         s.id = "e" + std::to_string(cage.nextId++);
@@ -667,7 +940,7 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         cage.segments.push_back(std::move(s));
     };
 
-    auto parsePathD = [&](std::string_view d) {
+    auto parsePathD = [&](std::string_view d, const SvgMat2D& xf) {
         size_t i = 0;
         auto skipSep = [&]() {
             while (i < d.size() && (std::isspace(static_cast<unsigned char>(d[i])) || d[i] == ',')) ++i;
@@ -682,8 +955,14 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
             i = static_cast<size_t>(end - d.data());
             return true;
         };
+        auto readFlag = [&](int& out) -> bool {
+            skipSep();
+            if (i >= d.size() || (d[i] != '0' && d[i] != '1')) return false;
+            out = (d[i++] == '1') ? 1 : 0;
+            return true;
+        };
 
-        char cmd = 0;
+        char cmd = 0, prevUcmd = 0;
         Vec2d cur{0, 0}, startPt{0, 0}, lastCtrl{0, 0};
         u32 curVert = kInvalidU32, startVert = kInvalidU32;
         SplineSequence seq{};
@@ -693,6 +972,18 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                 cage.sequences.push_back(std::move(seq));
                 seq = SplineSequence{};
             }
+        };
+        auto emitCubic = [&](Vec2d p1, Vec2d p2, Vec2d pEnd) {
+            const Vec3d w0 = toWorld(cur, xf);
+            const Vec3d w1 = toWorld(p1, xf);
+            const Vec3d w2 = toWorld(p2, xf);
+            const Vec3d w3 = toWorld(pEnd, xf);
+            const u32 nv = static_cast<u32>(cage.vertices.size());
+            cage.vertices.push_back({"v" + std::to_string(cage.nextId++), w3});
+            if (curVert != kInvalidU32) addSeg(curVert, nv, w1 - w0, w2 - w3, seq);
+            lastCtrl = p2;
+            cur = pEnd;
+            curVert = nv;
         };
 
         while (i < d.size()) {
@@ -711,43 +1002,104 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                 if (rel) { x += cur.x; y += cur.y; }
                 cur = startPt = lastCtrl = {x, y};
                 startVert = curVert = static_cast<u32>(cage.vertices.size());
-                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), {cur.x * mmToSceneScale, -cur.y * mmToSceneScale, 0.0}});
+                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), toWorld(cur, xf)});
                 seq.id = "q" + std::to_string(cage.sequences.size());
                 seq.first = startVert;
-                cmd = rel ? 'l' : 'L'; // Subsequent coords are implicit lineto
+                cmd = rel ? 'l' : 'L';
             } else if (ucmd == 'L' || ucmd == 'H' || ucmd == 'V') {
                 f64 x = cur.x, y = cur.y;
                 if (ucmd == 'L') { if (!readNum(x) || !readNum(y)) break; if (rel) { x += cur.x; y += cur.y; } }
                 else if (ucmd == 'H') { if (!readNum(x)) break; if (rel) x += cur.x; }
                 else { if (!readNum(y)) break; if (rel) y += cur.y; }
                 const u32 nv = static_cast<u32>(cage.vertices.size());
-                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), {x * mmToSceneScale, -y * mmToSceneScale, 0.0}});
+                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), toWorld({x, y}, xf)});
                 if (curVert != kInvalidU32) addSeg(curVert, nv, {}, {}, seq);
                 cur = lastCtrl = {x, y};
                 curVert = nv;
-            } else if (ucmd == 'C' || ucmd == 'Q') {
-                f64 x1 = 0, y1 = 0, x2 = 0, y2 = 0, x = 0, y = 0;
+            } else if (ucmd == 'C' || ucmd == 'S') {
+                f64 x1 = cur.x, y1 = cur.y, x2 = 0, y2 = 0, x = 0, y = 0;
                 if (ucmd == 'C') {
                     if (!readNum(x1) || !readNum(y1) || !readNum(x2) || !readNum(y2) || !readNum(x) || !readNum(y)) break;
                     if (rel) { x1 += cur.x; y1 += cur.y; x2 += cur.x; y2 += cur.y; x += cur.x; y += cur.y; }
                 } else {
-                    f64 qx = 0, qy = 0;
+                    if (prevUcmd == 'C' || prevUcmd == 'S') { x1 = 2.0 * cur.x - lastCtrl.x; y1 = 2.0 * cur.y - lastCtrl.y; }
+                    if (!readNum(x2) || !readNum(y2) || !readNum(x) || !readNum(y)) break;
+                    if (rel) { x2 += cur.x; y2 += cur.y; x += cur.x; y += cur.y; }
+                }
+                emitCubic({x1, y1}, {x2, y2}, {x, y});
+            } else if (ucmd == 'Q' || ucmd == 'T') {
+                f64 qx = cur.x, qy = cur.y, x = 0, y = 0;
+                if (ucmd == 'Q') {
                     if (!readNum(qx) || !readNum(qy) || !readNum(x) || !readNum(y)) break;
                     if (rel) { qx += cur.x; qy += cur.y; x += cur.x; y += cur.y; }
-                    // Exact quadratic -> cubic degree elevation
-                    x1 = cur.x + (2.0 / 3.0) * (qx - cur.x); y1 = cur.y + (2.0 / 3.0) * (qy - cur.y);
-                    x2 = x + (2.0 / 3.0) * (qx - x);         y2 = y + (2.0 / 3.0) * (qy - y);
+                } else {
+                    if (prevUcmd == 'Q' || prevUcmd == 'T') { qx = 2.0 * cur.x - lastCtrl.x; qy = 2.0 * cur.y - lastCtrl.y; }
+                    if (!readNum(x) || !readNum(y)) break;
+                    if (rel) { x += cur.x; y += cur.y; }
                 }
-                const u32 nv = static_cast<u32>(cage.vertices.size());
-                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), {x * mmToSceneScale, -y * mmToSceneScale, 0.0}});
-                if (curVert != kInvalidU32) {
-                    const Vec3d ha{(x1 - cur.x) * mmToSceneScale, -(y1 - cur.y) * mmToSceneScale, 0.0};
-                    const Vec3d hb{(x2 - x) * mmToSceneScale, -(y2 - y) * mmToSceneScale, 0.0};
-                    addSeg(curVert, nv, ha, hb, seq);
+                const Vec2d p1{cur.x + (2.0 / 3.0) * (qx - cur.x), cur.y + (2.0 / 3.0) * (qy - cur.y)};
+                const Vec2d p2{x + (2.0 / 3.0) * (qx - x),         y + (2.0 / 3.0) * (qy - y)};
+                emitCubic(p1, p2, {x, y});
+                lastCtrl = {qx, qy}; // Keep quadratic control for subsequent T!
+            } else if (ucmd == 'A') {
+                // Exact W3C SVG elliptical arc -> cubic Bezier segments!
+                f64 rx = 0, ry = 0, rotDeg = 0, ex = 0, ey = 0;
+                int largeArc = 0, sweep = 0;
+                if (!readNum(rx) || !readNum(ry) || !readNum(rotDeg) || !readFlag(largeArc) || !readFlag(sweep) || !readNum(ex) || !readNum(ey)) break;
+                if (rel) { ex += cur.x; ey += cur.y; }
+                rx = std::abs(rx); ry = std::abs(ry);
+                if (rx < 1e-6 || ry < 1e-6 || std::hypot(ex - cur.x, ey - cur.y) < 1e-6) {
+                    const u32 nv = static_cast<u32>(cage.vertices.size());
+                    cage.vertices.push_back({"v" + std::to_string(cage.nextId++), toWorld({ex, ey}, xf)});
+                    if (curVert != kInvalidU32) addSeg(curVert, nv, {}, {}, seq);
+                    cur = lastCtrl = {ex, ey}; curVert = nv;
+                } else {
+                    const f64 phi = rotDeg * (kPiD / 180.0);
+                    const f64 cp = std::cos(phi), sp = std::sin(phi);
+                    const f64 dx2 = 0.5 * (cur.x - ex), dy2 = 0.5 * (cur.y - ey);
+                    const f64 x1p = cp * dx2 + sp * dy2;
+                    const f64 y1p = -sp * dx2 + cp * dy2;
+                    f64 lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+                    if (lam > 1.0) { const f64 s = std::sqrt(lam); rx *= s; ry *= s; }
+                    const f64 rx2 = rx * rx, ry2 = ry * ry, x1p2 = x1p * x1p, y1p2 = y1p * y1p;
+                    const f64 num = std::max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
+                    const f64 den = std::max(1e-12, rx2 * y1p2 + ry2 * x1p2);
+                    const f64 sgn = (largeArc == sweep) ? -1.0 : 1.0;
+                    const f64 fac = sgn * std::sqrt(num / den);
+                    const f64 cxp = fac * (rx * y1p / ry);
+                    const f64 cyp = fac * (-ry * x1p / rx);
+                    const f64 cx = cp * cxp - sp * cyp + 0.5 * (cur.x + ex);
+                    const f64 cy = sp * cxp + cp * cyp + 0.5 * (cur.y + ey);
+                    auto vecAng = [](f64 ux, f64 uy, f64 vx, f64 vy) -> f64 {
+                        const f64 n = std::hypot(ux, uy) * std::hypot(vx, vy);
+                        const f64 c = std::clamp((ux * vx + uy * vy) / std::max(n, 1e-12), -1.0, 1.0);
+                        return ((ux * vy - uy * vx) < 0.0 ? -1.0 : 1.0) * std::acos(c);
+                    };
+                    const f64 t1 = vecAng(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+                    f64 dt = vecAng((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+                    if (!sweep && dt > 0.0) dt -= 2.0 * kPiD;
+                    if (sweep  && dt < 0.0) dt += 2.0 * kPiD;
+                    const int segs = std::max(1, static_cast<int>(std::ceil(std::abs(dt) / (kPiD * 0.5))));
+                    const f64 step = dt / static_cast<f64>(segs);
+                    const f64 alpha = (4.0 / 3.0) * std::tan(step * 0.25);
+                    auto evalPt = [&](f64 a) -> Vec2d {
+                        const f64 ca = std::cos(a), sa = std::sin(a);
+                        return {cx + cp * rx * ca - sp * ry * sa, cy + sp * rx * ca + cp * ry * sa};
+                    };
+                    auto evalTan = [&](f64 a) -> Vec2d {
+                        const f64 ca = std::cos(a), sa = std::sin(a);
+                        return {-cp * rx * sa - sp * ry * ca, -sp * rx * sa + cp * ry * ca};
+                    };
+                    for (int k = 0; k < segs; ++k) {
+                        const f64 a0 = t1 + step * k;
+                        const f64 a1 = t1 + step * (k + 1);
+                        const Vec2d q0 = (k == 0) ? cur : evalPt(a0);
+                        const Vec2d q3 = (k + 1 == segs) ? Vec2d{ex, ey} : evalPt(a1);
+                        const Vec2d d0 = evalTan(a0), d1 = evalTan(a1);
+                        emitCubic({q0.x + alpha * d0.x, q0.y + alpha * d0.y},
+                                  {q3.x - alpha * d1.x, q3.y - alpha * d1.y}, q3);
+                    }
                 }
-                lastCtrl = {x2, y2};
-                cur = {x, y};
-                curVert = nv;
             } else if (ucmd == 'Z') {
                 if (curVert != kInvalidU32 && startVert != kInvalidU32 && curVert != startVert) {
                     addSeg(curVert, startVert, {}, {}, seq);
@@ -759,6 +1111,7 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
             } else {
                 ++i;
             }
+            prevUcmd = ucmd;
         }
         finishSeq(false);
     };
@@ -771,29 +1124,76 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         if (gt == std::string_view::npos) break;
         std::string_view tag = xml.substr(lt + 1, gt - lt - 1);
         pos = gt + 1;
+        const bool selfClose = !tag.empty() && tag.back() == '/';
+
+        if (tag.starts_with("/g")) {
+            if (xformStack.size() > 1) xformStack.pop_back();
+            continue;
+        }
+        if (tag.starts_with("g") && (tag.size() == 1 || std::isspace(static_cast<unsigned char>(tag[1])))) {
+            SvgMat2D m = xformStack.back();
+            std::string tf;
+            if (extractXmlAttr(tag, "transform", tf)) m = SvgMat2D::mul(m, parseSvgTransform(tf));
+            if (!selfClose) xformStack.push_back(m);
+            continue;
+        }
+
+        SvgMat2D localXf = xformStack.back();
+        std::string ownTf;
+        if (extractXmlAttr(tag, "transform", ownTf)) localXf = SvgMat2D::mul(localXf, parseSvgTransform(ownTf));
 
         if (tag.starts_with("path")) {
             std::string d;
-            if (extractXmlAttr(tag, "d", d)) parsePathD(d);
+            if (extractXmlAttr(tag, "d", d)) parsePathD(d, localXf);
         } else if (tag.starts_with("rect")) {
             const f64 x = extractXmlDouble(tag, "x"), y = extractXmlDouble(tag, "y");
             const f64 w = extractXmlDouble(tag, "width"), h = extractXmlDouble(tag, "height");
             if (w > 0 && h > 0) {
                 std::ostringstream ds;
                 ds << "M" << x << "," << y << " L" << (x + w) << "," << y << " L" << (x + w) << "," << (y + h) << " L" << x << "," << (y + h) << " Z";
-                parsePathD(ds.str());
+                parsePathD(ds.str(), localXf);
             }
-        } else if (tag.starts_with("circle")) {
-            const f64 cx = extractXmlDouble(tag, "cx"), cy = extractXmlDouble(tag, "cy"), r = extractXmlDouble(tag, "r");
-            if (r > 0) {
-                const f64 k = r * 0.55228475;
+        } else if (tag.starts_with("circle") || tag.starts_with("ellipse")) {
+            const f64 cx = extractXmlDouble(tag, "cx"), cy = extractXmlDouble(tag, "cy");
+            const f64 rx = tag.starts_with("circle") ? extractXmlDouble(tag, "r") : extractXmlDouble(tag, "rx");
+            const f64 ry = tag.starts_with("circle") ? rx : extractXmlDouble(tag, "ry");
+            if (rx > 0 && ry > 0) {
+                const f64 kx = rx * 0.55228475, ky = ry * 0.55228475;
                 std::ostringstream ds;
-                ds << "M" << (cx + r) << "," << cy
-                   << " C" << (cx + r) << "," << (cy + k) << " " << (cx + k) << "," << (cy + r) << " " << cx << "," << (cy + r)
-                   << " C" << (cx - k) << "," << (cy + r) << " " << (cx - r) << "," << (cy + k) << " " << (cx - r) << "," << cy
-                   << " C" << (cx - r) << "," << (cy - k) << " " << (cx - k) << "," << (cy - r) << " " << cx << "," << (cy - r)
-                   << " C" << (cx + k) << "," << (cy - r) << " " << (cx + r) << "," << (cy - k) << " " << (cx + r) << "," << cy << " Z";
-                parsePathD(ds.str());
+                ds << "M" << (cx + rx) << "," << cy
+                   << " C" << (cx + rx) << "," << (cy + ky) << " " << (cx + kx) << "," << (cy + ry) << " " << cx << "," << (cy + ry)
+                   << " C" << (cx - kx) << "," << (cy + ry) << " " << (cx - rx) << "," << (cy + ky) << " " << (cx - rx) << "," << cy
+                   << " C" << (cx - rx) << "," << (cy - ky) << " " << (cx - kx) << "," << (cy - ry) << " " << cx << "," << (cy - ry)
+                   << " C" << (cx + kx) << "," << (cy - ry) << " " << (cx + rx) << "," << (cy - ky) << " " << (cx + rx) << "," << cy << " Z";
+                parsePathD(ds.str(), localXf);
+            }
+        } else if (tag.starts_with("line")) {
+            const f64 x1 = extractXmlDouble(tag, "x1"), y1 = extractXmlDouble(tag, "y1");
+            const f64 x2 = extractXmlDouble(tag, "x2"), y2 = extractXmlDouble(tag, "y2");
+            std::ostringstream ds;
+            ds << "M" << x1 << "," << y1 << " L" << x2 << "," << y2;
+            parsePathD(ds.str(), localXf);
+        } else if (tag.starts_with("polygon") || tag.starts_with("polyline")) {
+            std::string pts;
+            if (extractXmlAttr(tag, "points", pts)) {
+                std::vector<f64> nums;
+                size_t p = 0;
+                while (p < pts.size()) {
+                    while (p < pts.size() && (std::isspace(static_cast<unsigned char>(pts[p])) || pts[p] == ',')) ++p;
+                    if (p >= pts.size()) break;
+                    char* end = nullptr;
+                    const f64 v = std::strtod(pts.data() + p, &end);
+                    if (end == pts.data() + p) { ++p; continue; }
+                    nums.push_back(v);
+                    p = static_cast<size_t>(end - pts.data());
+                }
+                if (nums.size() >= 4) {
+                    std::ostringstream ds;
+                    ds << "M" << nums[0] << "," << nums[1];
+                    for (size_t k = 2; k + 1 < nums.size(); k += 2) ds << " L" << nums[k] << "," << nums[k + 1];
+                    if (tag.starts_with("polygon")) ds << " Z";
+                    parsePathD(ds.str(), localXf);
+                }
             }
         }
     }
@@ -815,6 +1215,81 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
     outResult.importedEntities = 1;
     outResult.rootEntities     = {eid};
     outResult.worldBounds      = spline_edit::computeCageAabb(scene.splineData(eid)->cage);
+    return true;
+}
+
+bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, f64 sceneToMmScale) {
+    outBytes.clear();
+    std::ostringstream paths;
+    f64 minX = 1e30, minY = 1e30, maxX = -1e30, maxY = -1e30;
+    auto expand2 = [&](f64 x, f64 y) {
+        minX = std::min(minX, x); maxX = std::max(maxX, x);
+        minY = std::min(minY, y); maxY = std::max(maxY, y);
+    };
+    u32 exportedCount = 0;
+
+    // 1. Export all visible editable Splines & ParamSplines as exact cubic Bezier paths (XY plane, SVG Y-down)!
+    for (u32 i = 0; i < scene.count(); ++i) {
+        if ((scene.flags()[i] & kEntityVisible) == 0) continue;
+        const EntityId eid = scene.entityIds()[i];
+        const auto* sd = scene.splineData(eid);
+        if (!sd || sd->cage.segments.empty()) continue;
+        const Mat4d& w = scene.worldTransforms()[i];
+        paths << " <path fill=\"none\" stroke=\"#111\" stroke-width=\"0.5\" d=\"";
+        for (const auto& seg : sd->cage.segments) {
+            if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
+            const Vec3d pa = w.transformPoint(sd->cage.vertices[seg.a].pos) * sceneToMmScale;
+            const Vec3d pb = w.transformPoint(sd->cage.vertices[seg.b].pos) * sceneToMmScale;
+            const Vec3d c1 = w.transformPoint(sd->cage.vertices[seg.a].pos + seg.ha) * sceneToMmScale;
+            const Vec3d c2 = w.transformPoint(sd->cage.vertices[seg.b].pos + seg.hb) * sceneToMmScale;
+            expand2(pa.x, -pa.y); expand2(pb.x, -pb.y);
+            expand2(c1.x, -c1.y); expand2(c2.x, -c2.y);
+            paths << "M" << pa.x << "," << (-pa.y) << " C" << c1.x << "," << (-c1.y) << " "
+                  << c2.x << "," << (-c2.y) << " " << pb.x << "," << (-pb.y) << " ";
+            ++exportedCount;
+        }
+        paths << "\"/>\n";
+    }
+
+    // 2. Also project triangle mesh wireframe outlines (XY projection) when meshes are present!
+    std::vector<EvaluatedOccurrence> occs;
+    scene.collectEvaluatedOccurrences(occs, false);
+    for (const auto& occ : occs) {
+        if (occ.meshIndex >= meshes.size()) continue;
+        const CanonicalMesh& cm = meshes[occ.meshIndex];
+        if (cm.positions.empty() || cm.indices.size() < 3) continue;
+        const size_t tc = cm.indices.size() / 3;
+        const size_t stride = std::max<size_t>(1, tc / 4000u);
+        paths << " <path fill=\"none\" stroke=\"#444\" stroke-width=\"0.35\" d=\"";
+        for (size_t t = 0; t < tc; t += stride) {
+            const Vec3f& a = cm.positions[cm.indices[t * 3 + 0]];
+            const Vec3f& b = cm.positions[cm.indices[t * 3 + 1]];
+            const Vec3f& c = cm.positions[cm.indices[t * 3 + 2]];
+            const Vec3d wa = occ.world.transformPoint({a.x, a.y, a.z}) * sceneToMmScale;
+            const Vec3d wb = occ.world.transformPoint({b.x, b.y, b.z}) * sceneToMmScale;
+            const Vec3d wc = occ.world.transformPoint({c.x, c.y, c.z}) * sceneToMmScale;
+            expand2(wa.x, -wa.y); expand2(wb.x, -wb.y); expand2(wc.x, -wc.y);
+            paths << "M" << wa.x << "," << (-wa.y) << " L" << wb.x << "," << (-wb.y)
+                  << " L" << wc.x << "," << (-wc.y) << " Z ";
+            ++exportedCount;
+        }
+        paths << "\"/>\n";
+    }
+
+    if (exportedCount == 0) return false;
+    const f64 pad = std::max(5.0, std::max(maxX - minX, maxY - minY) * 0.05);
+    const f64 vx = minX - pad, vy = minY - pad;
+    const f64 vw = std::max(1.0, (maxX - minX) + pad * 2.0);
+    const f64 vh = std::max(1.0, (maxY - minY) + pad * 2.0);
+    std::ostringstream svg;
+    svg << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << vw << "mm\" height=\"" << vh
+        << "mm\" viewBox=\"" << vx << " " << vy << " " << vw << " " << vh << "\">\n"
+        << paths.str()
+        << "</svg>\n";
+    const std::string s = svg.str();
+    outBytes.assign(s.begin(), s.end());
     return true;
 }
 
@@ -847,7 +1322,10 @@ bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
     bool inEntities = false;
     Vec3d p0{}, p1{}, p2{}, p3{};
     f64 radius = 0, aStart = 0, aEnd = 360;
+    f64 ellipseRatio = 1.0, ellipseP0 = 0.0, ellipseP1 = 2.0 * kPiD;
     std::vector<Vec2d> lwPts;
+    std::vector<f64>   lwBulges;
+    std::vector<Vec3d> splCtrl;
     bool lwClosed = false;
     bool haveX = false;
     f64 curX = 0;
@@ -867,10 +1345,87 @@ bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
             const size_t n = lwPts.size();
             const size_t segN = lwClosed ? n : (n - 1);
             for (size_t i = 0; i < segN; ++i) {
+                const size_t ni = (i + 1) % n;
                 SplineSegment s{};
                 s.id = "e" + std::to_string(cage.nextId++);
                 s.a = base + static_cast<u32>(i);
-                s.b = base + static_cast<u32>((i + 1) % n);
+                s.b = base + static_cast<u32>(ni);
+                const f64 bulge = (i < lwBulges.size()) ? lwBulges[i] : 0.0;
+                if (std::abs(bulge) > 1e-6) {
+                    // Exact DXF LWPOLYLINE bulge = tan(includedAngle / 4) -> cubic Bezier circular arc handles!
+                    const Vec2d pa = lwPts[i], pb = lwPts[ni];
+                    const Vec2d chord{pb.x - pa.x, pb.y - pa.y};
+                    const f64 cLen = std::hypot(chord.x, chord.y);
+                    if (cLen > 1e-6) {
+                        const f64 theta = 4.0 * std::atan(bulge);
+                        const f64 halfT = theta * 0.5;
+                        const f64 sinH  = std::sin(halfT);
+                        if (std::abs(sinH) > 1e-6) {
+                            const f64 R = (cLen * 0.5) / std::abs(sinH);
+                            const f64 hLen = (4.0 / 3.0) * R * std::tan(std::abs(theta) * 0.25);
+                            const f64 chAng = std::atan2(chord.y, chord.x);
+                            const f64 tAngA = chAng - halfT;
+                            const f64 tAngB = chAng + halfT;
+                            s.ha = {std::cos(tAngA) * hLen * mmToSceneScale, std::sin(tAngA) * hLen * mmToSceneScale, 0.0};
+                            s.hb = {-std::cos(tAngB) * hLen * mmToSceneScale, -std::sin(tAngB) * hLen * mmToSceneScale, 0.0};
+                        }
+                    }
+                }
+                s.sequence = seq.id;
+                seq.segments.push_back(static_cast<u32>(cage.segments.size()));
+                cage.segments.push_back(std::move(s));
+            }
+            cage.sequences.push_back(std::move(seq));
+        } else if (curEnt == "ELLIPSE" && length(p1) > 1e-6) {
+            const Vec3d maj = p1;
+            const Vec3d min{-maj.y * ellipseRatio, maj.x * ellipseRatio, 0.0};
+            f64 t0 = ellipseP0, t1 = ellipseP1;
+            if (t1 <= t0 + 1e-6) t1 += 2.0 * kPiD;
+            const bool full = std::abs((t1 - t0) - 2.0 * kPiD) < 1e-3;
+            const u32 segs = std::max(4u, static_cast<u32>(std::ceil((t1 - t0) / (kPiD * 0.5))));
+            const f64 dt = (t1 - t0) / static_cast<f64>(segs);
+            const f64 alpha = (4.0 / 3.0) * std::tan(dt * 0.25);
+            const u32 base = static_cast<u32>(cage.vertices.size());
+            const u32 vc = full ? segs : (segs + 1u);
+            for (u32 i = 0; i < vc; ++i) {
+                const f64 a = t0 + dt * i;
+                const Vec3d pt = p0 + maj * std::cos(a) + min * std::sin(a);
+                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), pt * mmToSceneScale});
+            }
+            for (u32 i = 0; i < segs; ++i) {
+                const f64 a0 = t0 + dt * i, a1 = t0 + dt * (i + 1u);
+                const Vec3d d0 = maj * (-std::sin(a0)) + min * std::cos(a0);
+                const Vec3d d1 = maj * (-std::sin(a1)) + min * std::cos(a1);
+                SplineSegment s{};
+                s.id = "e" + std::to_string(cage.nextId++);
+                s.a  = base + i;
+                s.b  = base + (full ? ((i + 1u) % segs) : (i + 1u));
+                s.ha = d0 * (alpha * mmToSceneScale);
+                s.hb = d1 * (-alpha * mmToSceneScale);
+                cage.segments.push_back(std::move(s));
+            }
+        } else if (curEnt == "SPLINE" && splCtrl.size() >= 2) {
+            // Convert DXF SPLINE control polygon into smooth Catmull-Rom / cubic Bezier segments
+            const u32 base = static_cast<u32>(cage.vertices.size());
+            SplineSequence seq{};
+            seq.id = "q" + std::to_string(cage.sequences.size());
+            seq.first = base;
+            seq.closed = false;
+            for (const Vec3d& cp : splCtrl) {
+                cage.vertices.push_back({"v" + std::to_string(cage.nextId++), cp * mmToSceneScale});
+            }
+            const size_t n = splCtrl.size();
+            for (size_t i = 0; i + 1 < n; ++i) {
+                const Vec3d pm = (i > 0) ? splCtrl[i - 1] : splCtrl[i];
+                const Vec3d pA = splCtrl[i];
+                const Vec3d pB = splCtrl[i + 1];
+                const Vec3d pn = (i + 2 < n) ? splCtrl[i + 2] : splCtrl[i + 1];
+                SplineSegment s{};
+                s.id = "e" + std::to_string(cage.nextId++);
+                s.a  = base + static_cast<u32>(i);
+                s.b  = base + static_cast<u32>(i + 1);
+                s.ha = (pB - pm) * (mmToSceneScale / 6.0);
+                s.hb = (pA - pn) * (mmToSceneScale / 6.0);
                 s.sequence = seq.id;
                 seq.segments.push_back(static_cast<u32>(cage.segments.size()));
                 cage.segments.push_back(std::move(s));
@@ -908,7 +1463,8 @@ bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
         curEnt.clear();
         p0 = p1 = p2 = p3 = {};
         radius = 0; aStart = 0; aEnd = 360;
-        lwPts.clear(); lwClosed = false; haveX = false;
+        ellipseRatio = 1.0; ellipseP0 = 0.0; ellipseP1 = 2.0 * kPiD;
+        lwPts.clear(); lwBulges.clear(); splCtrl.clear(); lwClosed = false; haveX = false;
     };
 
     while (std::getline(ss, codeLine) && std::getline(ss, valLine)) {
@@ -925,7 +1481,18 @@ bool importDxfBytes(std::span<const u8> bytes, const std::string& name, SceneSto
             if (curEnt == "LWPOLYLINE") {
                 if (code == 70) lwClosed = (static_cast<int>(v) & 1) != 0;
                 else if (code == 10) { curX = v; haveX = true; }
-                else if (code == 20 && haveX) { lwPts.push_back({curX, v}); haveX = false; }
+                else if (code == 20 && haveX) { lwPts.push_back({curX, v}); lwBulges.push_back(0.0); haveX = false; }
+                else if (code == 42 && !lwBulges.empty()) { lwBulges.back() = v; }
+            } else if (curEnt == "SPLINE") {
+                if (code == 10) { splCtrl.push_back({v, 0.0, 0.0}); }
+                else if (code == 20 && !splCtrl.empty()) { splCtrl.back().y = v; }
+                else if (code == 30 && !splCtrl.empty()) { splCtrl.back().z = v; }
+            } else if (curEnt == "ELLIPSE") {
+                if (code == 10) p0.x = v; else if (code == 20) p0.y = v; else if (code == 30) p0.z = v;
+                else if (code == 11) p1.x = v; else if (code == 21) p1.y = v; else if (code == 31) p1.z = v;
+                else if (code == 40) ellipseRatio = std::clamp(v, 1e-4, 1e4);
+                else if (code == 41) ellipseP0 = v;
+                else if (code == 42) ellipseP1 = v;
             } else {
                 if (code == 10) p0.x = v; else if (code == 20) p0.y = v; else if (code == 30) p0.z = v;
                 else if (code == 11) p1.x = v; else if (code == 21) p1.y = v; else if (code == 31) p1.z = v;
@@ -1070,6 +1637,171 @@ bool exportSceneToVtkBytes(const SceneStore& scene, std::span<const CanonicalMes
     return true;
 }
 
+bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                           std::vector<u8>& outBytes, f64 sceneToMmScale) {
+    outBytes.clear();
+    std::ostringstream ss;
+    ss << "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n"
+       << "0\nSECTION\n2\nENTITIES\n";
+    u32 emitted = 0;
+
+    // 1. Export splines as cubic SPLINE or LINE entities in physical mm
+    for (u32 i = 0; i < scene.count(); ++i) {
+        if ((scene.flags()[i] & kEntityVisible) == 0) continue;
+        const EntityId eid = scene.entityIds()[i];
+        const auto* sd = scene.splineData(eid);
+        if (!sd || sd->cage.segments.empty()) continue;
+        const Mat4d& w = scene.worldTransforms()[i];
+        for (const auto& seg : sd->cage.segments) {
+            if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
+            const Vec3d pa = w.transformPoint(sd->cage.vertices[seg.a].pos) * sceneToMmScale;
+            const Vec3d pb = w.transformPoint(sd->cage.vertices[seg.b].pos) * sceneToMmScale;
+            const bool curved = (length(seg.ha) > 1e-6 || length(seg.hb) > 1e-6);
+            if (!curved) {
+                ss << "0\nLINE\n8\n0\n"
+                   << "10\n" << pa.x << "\n20\n" << pa.y << "\n30\n" << pa.z << "\n"
+                   << "11\n" << pb.x << "\n21\n" << pb.y << "\n31\n" << pb.z << "\n";
+            } else {
+                const Vec3d c1 = w.transformPoint(sd->cage.vertices[seg.a].pos + seg.ha) * sceneToMmScale;
+                const Vec3d c2 = w.transformPoint(sd->cage.vertices[seg.b].pos + seg.hb) * sceneToMmScale;
+                ss << "0\nSPLINE\n8\n0\n70\n8\n71\n3\n72\n8\n73\n4\n74\n0\n"
+                   << "40\n0\n40\n0\n40\n0\n40\n0\n40\n1\n40\n1\n40\n1\n40\n1\n"
+                   << "10\n" << pa.x << "\n20\n" << pa.y << "\n30\n" << pa.z << "\n"
+                   << "10\n" << c1.x << "\n20\n" << c1.y << "\n30\n" << c1.z << "\n"
+                   << "10\n" << c2.x << "\n20\n" << c2.y << "\n30\n" << c2.z << "\n"
+                   << "10\n" << pb.x << "\n20\n" << pb.y << "\n30\n" << pb.z << "\n";
+            }
+            ++emitted;
+        }
+    }
+
+    // 2. Export triangle meshes as 3DFACE entities in physical mm
+    std::vector<Vec3f> pos;
+    std::vector<u32> idx;
+    collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx);
+    for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+        const Vec3f& a = pos[idx[t + 0]];
+        const Vec3f& b = pos[idx[t + 1]];
+        const Vec3f& c = pos[idx[t + 2]];
+        ss << "0\n3DFACE\n8\n0\n"
+           << "10\n" << a.x << "\n20\n" << a.y << "\n30\n" << a.z << "\n"
+           << "11\n" << b.x << "\n21\n" << b.y << "\n31\n" << b.z << "\n"
+           << "12\n" << c.x << "\n22\n" << c.y << "\n32\n" << c.z << "\n"
+           << "13\n" << c.x << "\n23\n" << c.y << "\n33\n" << c.z << "\n";
+        ++emitted;
+    }
+
+    if (emitted == 0) return false;
+    ss << "0\nENDSEC\n0\nEOF\n";
+    const std::string s = ss.str();
+    outBytes.assign(s.begin(), s.end());
+    return true;
+}
+
+bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                std::vector<u8>& outBytes) {
+    outBytes.clear();
+    std::vector<u8> glb;
+    if (!exportSceneToGlbBytes(scene, meshes, glb) || glb.size() < 20) return false;
+    const u32 jsonLen  = readU32LE(glb.data() + 12);
+    const u32 jsonType = readU32LE(glb.data() + 16);
+    if (jsonType != 0x4E4F534Au || 20u + jsonLen > glb.size()) return false;
+    std::string jsonStr(reinterpret_cast<const char*>(glb.data() + 20), jsonLen);
+    while (!jsonStr.empty() && std::isspace(static_cast<unsigned char>(jsonStr.back()))) jsonStr.pop_back();
+
+    const size_t binHdr = 20u + jsonLen;
+    if (binHdr + 8 <= glb.size()) {
+        const u32 binLen  = readU32LE(glb.data() + binHdr);
+        const u32 binType = readU32LE(glb.data() + binHdr + 4);
+        if (binType == 0x004E4942u && binHdr + 8 + binLen <= glb.size()) {
+            const std::string b64 = encodeBase64(std::span<const u8>(glb.data() + binHdr + 8, binLen));
+            const std::string dataUri = "\"uri\":\"data:application/octet-stream;base64," + b64 + "\",";
+            const size_t bPos = jsonStr.find("\"buffers\":[{");
+            if (bPos != std::string::npos) {
+                jsonStr.insert(bPos + 12, dataUri);
+            }
+        }
+    }
+    outBytes.assign(jsonStr.begin(), jsonStr.end());
+    return !outBytes.empty();
+}
+
+bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                  std::vector<u8>& outBytes, const std::string& title) {
+    outBytes.clear();
+    std::vector<EvaluatedOccurrence> occs;
+    scene.collectEvaluatedOccurrences(occs, false);
+    std::vector<Vec3f> allV;
+    std::vector<u32>   allI;
+    std::vector<u32>   triCols;
+    Vec3f mn{1e30f, 1e30f, 1e30f}, mx{-1e30f, -1e30f, -1e30f};
+    for (const auto& occ : occs) {
+        if (occ.meshIndex >= meshes.size()) continue;
+        const CanonicalMesh& cm = meshes[occ.meshIndex];
+        if (cm.positions.empty() || cm.indices.size() < 3) continue;
+        const u32 base = static_cast<u32>(allV.size());
+        const bool flip = (occ.world.determinant3x3() < 0.0);
+        for (const Vec3f& p : cm.positions) {
+            const Vec3d wp = occ.world.transformPoint({p.x, p.y, p.z});
+            const Vec3f wf{static_cast<f32>(wp.x), static_cast<f32>(wp.y), static_cast<f32>(wp.z)};
+            mn = {std::min(mn.x, wf.x), std::min(mn.y, wf.y), std::min(mn.z, wf.z)};
+            mx = {std::max(mx.x, wf.x), std::max(mx.y, wf.y), std::max(mx.z, wf.z)};
+            allV.push_back(wf);
+        }
+        const size_t tc = cm.indices.size() / 3;
+        const size_t stride = std::max<size_t>(1, tc / 8000u);
+        for (size_t t = 0; t < tc; t += stride) {
+            allI.push_back(base + cm.indices[t * 3 + 0]);
+            allI.push_back(base + cm.indices[t * 3 + (flip ? 2 : 1)]);
+            allI.push_back(base + cm.indices[t * 3 + (flip ? 1 : 2)]);
+            triCols.push_back(occ.colorRgba8);
+        }
+    }
+    if (allV.empty() || allI.size() < 3) return false;
+
+    const Vec3f ctr{(mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f};
+    const f32 rad = std::max(0.1f, std::hypot(mx.x - mn.x, std::hypot(mx.y - mn.y, mx.z - mn.z)) * 0.5f);
+    std::ostringstream html;
+    html << "<!doctype html><html><head><meta charset=\"utf-8\"><title>" << title << "</title>"
+         << "<style>html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;background:#101216;display:block}</style>"
+         << "</head><body><canvas id=\"c\"></canvas><script>\n"
+         << "const V=[";
+    for (size_t i = 0; i < allV.size(); ++i) {
+        if (i > 0) html << ",";
+        html << (allV[i].x - ctr.x) << "," << (allV[i].y - ctr.y) << "," << (allV[i].z - ctr.z);
+    }
+    html << "];\nconst I=[";
+    for (size_t i = 0; i < allI.size(); ++i) {
+        if (i > 0) html << ",";
+        html << allI[i];
+    }
+    html << "];\nconst C=[";
+    for (size_t i = 0; i < triCols.size(); ++i) {
+        if (i > 0) html << ",";
+        html << (triCols[i] & 0xFFFFFFu);
+    }
+    html << "];\nconst R=" << rad << ";\n"
+         << "const cv=document.getElementById('c'),g=cv.getContext('2d');let yaw=0.6,pit=0.4,dist=R*2.8,drag=0,lx=0,ly=0;\n"
+         << "cv.onpointerdown=e=>{drag=1;lx=e.clientX;ly=e.clientY};window.onpointerup=()=>drag=0;\n"
+         << "window.onpointermove=e=>{if(!drag)return;yaw-=(e.clientX-lx)*0.008;pit=Math.max(-1.5,Math.min(1.5,pit+(e.clientY-ly)*0.008));lx=e.clientX;ly=e.clientY;draw()};\n"
+         << "cv.onwheel=e=>{dist=Math.max(R*0.4,dist*(e.deltaY>0?1.12:0.89));draw()};\n"
+         << "function draw(){const w=cv.width=innerWidth,h=cv.height=innerHeight;g.fillStyle='#101216';g.fillRect(0,0,w,h);\n"
+         << "const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pit),sp=Math.sin(pit),f=Math.min(w,h)*0.95;\n"
+         << "const P=new Float32Array(V.length);for(let i=0;i<V.length;i+=3){const x=V[i],y=V[i+1],z=V[i+2];\n"
+         << "const x1=x*cy-z*sy,z1=x*sy+z*cy,y2=y*cp-z1*sp,z2=y*sp+z1*cp+dist;P[i]=w*0.5+x1*f/Math.max(0.05,z2);P[i+1]=h*0.5-y2*f/Math.max(0.05,z2);P[i+2]=z2;}\n"
+         << "const ord=[];for(let t=0;t<I.length;t+=3){const a=I[t]*3,b=I[t+1]*3,c=I[t+2]*3;if(P[a+2]>0.05&&P[b+2]>0.05&&P[c+2]>0.05)ord.push([t,(P[a+2]+P[b+2]+P[c+2])/3]);}\n"
+         << "ord.sort((a,b)=>b[1]-a[1]);for(const o of ord){const t=o[0],a=I[t]*3,b=I[t+1]*3,c=I[t+2]*3;\n"
+         << "const ux=V[b]-V[a],uy=V[b+1]-V[a+1],uz=V[b+2]-V[a+2],vx=V[c]-V[a],vy=V[c+1]-V[a+1],vz=V[c+2]-V[a+2];\n"
+         << "let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const nl=Math.hypot(nx,ny,nz)||1;nx/=nl;ny/=nl;nz/=nl;\n"
+         << "const l=0.32+0.68*Math.max(0,nx*0.4+ny*0.8+nz*0.44);const col=C[t/3]|0;\n"
+         << "const r=Math.min(255,((col&255)*l)|0),gr=Math.min(255,(((col>>8)&255)*l)|0),bl=Math.min(255,(((col>>16)&255)*l)|0);\n"
+         << "g.fillStyle='rgb('+r+','+gr+','+bl+')';g.beginPath();g.moveTo(P[a],P[a+1]);g.lineTo(P[b],P[b+1]);g.lineTo(P[c],P[c+1]);g.closePath();g.fill();}}\n"
+         << "window.onresize=draw;draw();</script></body></html>\n";
+    const std::string s = html.str();
+    outBytes.assign(s.begin(), s.end());
+    return true;
+}
+
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale,
                          std::string* outError) {
@@ -1086,6 +1818,25 @@ bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& sc
     }
     if (ext == ".3mf") {
         if (!exportSceneTo3mfBytes(scene, meshes, out, sceneToMmScale)) return false;
+        return writeFileBytes(path, out, outError);
+    }
+    if (ext == ".svg") {
+        if (!exportSceneToSvgBytes(scene, meshes, out, sceneToMmScale)) return false;
+        return writeFileBytes(path, out, outError);
+    }
+    if (ext == ".dxf") {
+        if (!exportSceneToDxfBytes(scene, meshes, out, sceneToMmScale)) return false;
+        return writeFileBytes(path, out, outError);
+    }
+    if (ext == ".step" || ext == ".stp") {
+        return saveStepFile(path, scene, meshes, sceneToMmScale, outError);
+    }
+    if (ext == ".gltf") {
+        if (!exportSceneToGltfJsonBytes(scene, meshes, out)) return false;
+        return writeFileBytes(path, out, outError);
+    }
+    if (ext == ".html" || ext == ".htm") {
+        if (!exportSceneToHtmlPlayerBytes(scene, meshes, out, path.stem().string())) return false;
         return writeFileBytes(path, out, outError);
     }
     if (outError) *outError = "Unsupported export format: " + ext;

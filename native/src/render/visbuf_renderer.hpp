@@ -166,6 +166,7 @@ private:
     gpu::ComPtr<ID3D12PipelineState> psoCullLargeMeshlets_;
     gpu::ComPtr<ID3D12PipelineState> psoFinalizeIndirect_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufMesh_;
+    gpu::ComPtr<ID3D12PipelineState> psoVisBufMeshCutout_;
     gpu::ComPtr<ID3D12PipelineState> psoHizMip0_;
     gpu::ComPtr<ID3D12PipelineState> psoHizDownsample_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufShade_;

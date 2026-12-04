@@ -58,6 +58,8 @@ public:
     u32 materialsSrv() const { return materialsBuf_.srvIndex; }
     u32 materialCount() const { return materialCount_; }
     u32 decodedTextureCount() const { return static_cast<u32>(texturesByGuid_.size()); }
+    bool hasTransparentMaterials() const { return hasTransparentMaterials_; }
+    bool hasAlphaCutoutMaterials() const { return hasAlphaCutoutMaterials_; }
 
     // Returns ResourceDescriptorHeap SRV index for a SceneStore texture asset index (or kInvalidU32 if unavailable)
     u32 textureSrvForAsset(const SceneStore& scene, u32 assetIdx) const;
@@ -75,8 +77,11 @@ private:
     u32               materialCapacity_ = 0;
     u32               materialCount_    = 0;
     u64               syncedRevision_   = 0;
+    bool              hasTransparentMaterials_ = false;
+    bool              hasAlphaCutoutMaterials_ = false;
 
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> texturesByGuid_;
+    std::unordered_map<Guid128, u8, Guid128Hash>              textureAlphaKindByGuid_; // 0=Opaque, 1=BinaryCutout, 2=SoftBlend
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> derivedNormalsByGuid_;
     std::unordered_map<std::string, gpu::GpuTexture>          standaloneTexturesByPath_;
 

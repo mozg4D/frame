@@ -1,6 +1,7 @@
 #include "geometry/frame_parametric.hpp"
 
 #include "geometry/cad_generators.hpp"
+#include "geometry/frame_font_data.hpp"
 #include "geometry/spline_edit.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <unordered_map>
 #include <vector>
 
 namespace frame::parametric {
@@ -19,43 +21,157 @@ u32 segmentsForApproxAngle(f64 approxAngleDeg, u32 minSegs = 12, u32 maxSegs = 9
     return std::clamp<u32>(static_cast<u32>(std::ceil(360.0 / a)), minSegs, maxSegs);
 }
 
-struct DinNutDim { f64 d, s, h, flange, c; };
-constexpr DinNutDim kDinNuts[] = {
-    { 3.0,  5.5,  2.4,  8.0, 0.8},
-    { 4.0,  7.0,  3.2, 10.0, 1.0},
-    { 5.0,  8.0,  4.0, 11.8, 1.1},
-    { 6.0, 10.0,  5.0, 14.2, 1.2},
-    { 8.0, 13.0,  6.5, 17.9, 1.4},
-    {10.0, 17.0,  8.0, 21.8, 1.5},
-    {12.0, 19.0, 10.0, 26.0, 1.8},
-    {16.0, 24.0, 13.0, 34.5, 2.4},
-    {20.0, 30.0, 16.0, 42.8, 3.0},
+// =============================================================================
+// Exact DIN / ISO / MISUMI / BRALO Hardware Tables (from tests/hardware-reference.json)
+// All dimensions in mm, scaled by desc.unitScale. Mounting plane strictly at Y = 0!
+// =============================================================================
+
+struct DinNutRegDim   { f64 d, s, h; };
+struct DinNutLockDim  { f64 d, s, h, m; };
+struct DinNutFlange   { f64 d, s, h, flange, c; };
+struct DinRivetNut    { f64 d, body, L, head, K, hole; };
+struct DinTSlotNut    { f64 slot, d, w, l, h, h1, crown, bevel; };
+
+constexpr DinNutRegDim kDinNutRegular[] = {
+    { 1.6,  3.2,  1.3}, { 2.0,  4.0,  1.6}, { 2.5,  5.0,  2.0},
+    { 3.0,  5.5,  2.4}, { 4.0,  7.0,  3.2}, { 5.0,  8.0,  4.0},
+    { 6.0, 10.0,  5.0}, { 8.0, 13.0,  6.5}, {10.0, 17.0,  8.0},
+    {12.0, 19.0, 10.0}, {16.0, 24.0, 13.0}, {20.0, 30.0, 16.0},
+    {24.0, 36.0, 19.0}, {30.0, 46.0, 24.0},
 };
 
-struct DinWasherDim { f64 d, id, od, t; };
-constexpr DinWasherDim kDinWashers125[] = {
-    { 3.0,  3.2,  7.0, 0.5},
-    { 4.0,  4.3,  9.0, 0.8},
-    { 5.0,  5.3, 10.0, 1.0},
-    { 6.0,  6.4, 12.0, 1.6},
-    { 8.0,  8.4, 16.0, 1.6},
-    {10.0, 10.5, 20.0, 2.0},
-    {12.0, 13.0, 24.0, 2.5},
-    {16.0, 17.0, 30.0, 3.0},
-    {20.0, 21.0, 37.0, 3.0},
+constexpr DinNutLockDim kDinNutSelfLock[] = {
+    { 3.0,  5.5,  4.0,  2.4}, { 4.0,  7.0,  5.0,  2.9}, { 5.0,  8.0,  5.0,  3.2},
+    { 6.0, 10.0,  6.0,  4.0}, { 8.0, 13.0,  8.0,  5.5}, {10.0, 17.0, 10.0,  6.5},
+    {12.0, 19.0, 12.0,  8.0}, {16.0, 24.0, 16.0, 10.5}, {20.0, 30.0, 20.0, 14.0},
+    {24.0, 36.0, 24.0, 15.0}, {30.0, 46.0, 30.0, 19.0},
 };
 
-struct DinBoltDim { f64 d, headCyl, headHex, hCyl, hHex, driveHex; };
-constexpr DinBoltDim kDinBolts[] = {
-    { 3.0,  5.5,  5.5,  3.0,  2.0,  2.5},
-    { 4.0,  7.0,  7.0,  4.0,  2.8,  3.0},
-    { 5.0,  8.5,  8.0,  5.0,  3.5,  4.0},
-    { 6.0, 10.0, 10.0,  6.0,  4.0,  5.0},
-    { 8.0, 13.0, 13.0,  8.0,  5.3,  6.0},
-    {10.0, 16.0, 17.0, 10.0,  6.4,  8.0},
-    {12.0, 18.0, 19.0, 12.0,  7.5, 10.0},
-    {16.0, 24.0, 24.0, 16.0, 10.0, 14.0},
-    {20.0, 30.0, 30.0, 20.0, 12.5, 17.0},
+constexpr DinNutRegDim kDinNutHigh[] = {
+    { 6.0, 10.0, 18.0}, { 8.0, 13.0, 24.0}, {10.0, 17.0, 30.0},
+    {12.0, 19.0, 36.0}, {16.0, 24.0, 48.0}, {20.0, 30.0, 60.0},
+    {24.0, 36.0, 72.0}, {30.0, 46.0, 90.0},
+};
+
+constexpr DinNutFlange kDinNutFlange[] = {
+    { 5.0,  8.0,  5.0, 11.8, 1.0}, { 6.0, 10.0,  6.0, 14.2, 1.1},
+    { 8.0, 13.0,  8.0, 17.9, 1.2}, {10.0, 15.0, 10.0, 21.8, 1.5},
+    {12.0, 18.0, 12.0, 26.0, 1.8}, {16.0, 24.0, 16.0, 34.5, 2.4},
+    {20.0, 30.0, 20.0, 42.8, 3.0},
+};
+
+constexpr DinRivetNut kDinRivetNut[] = {
+    { 3.0,  4.90,  9.2,  8.0, 0.8,  5.1}, { 4.0,  5.90,  9.7,  9.0, 0.8,  6.1},
+    { 5.0,  6.90, 12.0, 10.0, 1.0,  7.1}, { 6.0,  8.95, 14.5, 13.0, 1.5,  9.1},
+    { 8.0, 10.95, 17.0, 16.0, 1.5, 11.1}, {10.0, 12.95, 19.5, 19.0, 2.0, 13.1},
+    {12.0, 15.90, 25.0, 23.0, 2.0, 16.1},
+};
+
+constexpr DinRivetNut kDinRivetNutCsk[] = {
+    { 4.0,  5.95, 11.0,  8.2, 1.4,  6.1}, { 5.0,  6.95, 13.0,  9.6, 1.6,  7.1},
+    { 6.0,  8.95, 16.0, 11.7, 1.6,  9.1}, { 8.0, 10.95, 18.5, 13.5, 1.6, 11.1},
+    {10.0, 12.95, 22.0, 15.8, 1.6, 13.1},
+};
+
+constexpr DinTSlotNut kDinTSlot[] = {
+    {6.0, 3.0, 10.0, 10.0, 4.1, 0.8, 5.8, 1.5},
+    {6.0, 4.0, 10.0, 10.0, 4.1, 0.8, 5.8, 1.5},
+    {6.0, 5.0, 10.0, 10.0, 4.1, 0.8, 5.8, 1.5},
+    {8.0, 3.0, 15.0, 14.0, 6.3, 0.8, 7.8, 2.0},
+    {8.0, 4.0, 15.0, 14.0, 6.3, 0.8, 7.8, 2.0},
+    {8.0, 5.0, 15.0, 14.0, 6.3, 0.8, 7.8, 2.0},
+    {8.0, 6.0, 15.0, 14.0, 6.3, 0.8, 7.8, 2.0},
+};
+
+struct DinWasherDim     { f64 d, id, od, t; };
+struct DinWasherTooth   { f64 d, id, od, t, e; u32 teeth; };
+struct DinWasherSpring  { f64 d, id, od, b, t, h; };
+
+constexpr DinWasherDim kDinWasher125[] = {
+    { 1.6,  1.7,  4.0, 0.3}, { 2.0,  2.2,  5.0, 0.3}, { 2.5,  2.7,  6.0, 0.5},
+    { 3.0,  3.2,  7.0, 0.5}, { 4.0,  4.3,  9.0, 0.8}, { 5.0,  5.3, 10.0, 1.0},
+    { 6.0,  6.4, 12.0, 1.6}, { 8.0,  8.4, 16.0, 1.6}, {10.0, 10.5, 20.0, 2.0},
+    {12.0, 13.0, 24.0, 2.5}, {16.0, 17.0, 30.0, 3.0}, {20.0, 21.0, 37.0, 3.0},
+    {24.0, 25.0, 44.0, 4.0}, {30.0, 31.0, 56.0, 4.0},
+};
+
+constexpr DinWasherDim kDinWasher9021[] = {
+    { 3.0,  3.2,  9.0, 0.8}, { 4.0,  4.3, 12.0, 1.0}, { 5.0,  5.3, 15.0, 1.2},
+    { 6.0,  6.4, 18.0, 1.6}, { 8.0,  8.4, 24.0, 2.0}, {10.0, 10.5, 30.0, 2.5},
+    {12.0, 13.0, 37.0, 3.0}, {16.0, 17.0, 50.0, 3.0}, {20.0, 22.0, 60.0, 4.0},
+};
+
+constexpr DinWasherTooth kDinWasher6797J[] = {
+    { 3.0,  3.2,  6.0, 0.4, 0.8,  6}, { 4.0,  4.3,  8.0, 0.5, 1.2,  8},
+    { 5.0,  5.3, 10.0, 0.6, 1.2,  8}, { 6.0,  6.4, 11.0, 0.7, 1.4,  8},
+    { 8.0,  8.4, 15.0, 0.8, 1.6,  8}, {10.0, 10.5, 18.0, 0.9, 1.8,  9},
+    {12.0, 13.0, 20.5, 1.0, 2.0, 10}, {16.0, 17.0, 26.0, 1.2, 2.4, 12},
+};
+
+constexpr DinWasherSpring kDinWasher127A[] = {
+    { 3.0,  3.1,  6.2, 1.3, 0.8, 2.00}, { 4.0,  4.1,  7.6, 1.5, 0.9, 2.30},
+    { 5.0,  5.1,  9.2, 1.8, 1.2, 2.95}, { 6.0,  6.1, 11.8, 2.5, 1.6, 3.90},
+    { 8.0,  8.1, 14.8, 3.0, 2.0, 5.00}, {10.0, 10.2, 18.1, 3.5, 2.2, 5.45},
+    {12.0, 12.2, 21.1, 4.0, 2.5, 6.30}, {16.0, 16.2, 27.4, 5.0, 3.5, 8.50},
+};
+
+struct DinBoltRow { f64 d, head, h, drive, depth, pitch; };
+
+constexpr DinBoltRow kDinBolt912[] = {
+    { 1.6,  3.0,  1.6,  1.5, 0.7, 0.35}, { 2.0,  3.8,  2.0,  1.5, 1.0, 0.40},
+    { 2.5,  4.5,  2.5,  2.0, 1.1, 0.45}, { 3.0,  5.5,  3.0,  2.5, 1.3, 0.50},
+    { 4.0,  7.0,  4.0,  3.0, 2.0, 0.70}, { 5.0,  8.5,  5.0,  4.0, 2.5, 0.80},
+    { 6.0, 10.0,  6.0,  5.0, 3.0, 1.00}, { 8.0, 13.0,  8.0,  6.0, 4.0, 1.25},
+    {10.0, 16.0, 10.0,  8.0, 5.0, 1.50}, {12.0, 18.0, 12.0, 10.0, 6.0, 1.75},
+    {16.0, 24.0, 16.0, 14.0, 8.0, 2.00}, {20.0, 30.0, 20.0, 17.0, 10.0, 2.50},
+    {24.0, 36.0, 24.0, 19.0, 12.0, 3.00},{30.0, 45.0, 30.0, 22.0, 15.5, 3.50},
+};
+
+constexpr DinBoltRow kDinBolt933[] = {
+    { 3.0, 0.0,  2.0,  5.5, 0.0, 0.50}, { 4.0, 0.0,  2.8,  7.0, 0.0, 0.70},
+    { 5.0, 0.0,  3.5,  8.0, 0.0, 0.80}, { 6.0, 0.0,  4.0, 10.0, 0.0, 1.00},
+    { 8.0, 0.0,  5.3, 13.0, 0.0, 1.25}, {10.0, 0.0,  6.4, 17.0, 0.0, 1.50},
+    {12.0, 0.0,  7.5, 19.0, 0.0, 1.75}, {16.0, 0.0, 10.0, 24.0, 0.0, 2.00},
+    {20.0, 0.0, 12.5, 30.0, 0.0, 2.50}, {24.0, 0.0, 15.0, 36.0, 0.0, 3.00},
+    {30.0, 0.0, 18.7, 46.0, 0.0, 3.50},
+};
+
+constexpr DinBoltRow kDinBolt6921[] = {
+    { 5.0, 11.8,  5.4,  8.0, 1.0, 0.80}, { 6.0, 14.2,  6.6, 10.0, 1.1, 1.00},
+    { 8.0, 18.0,  8.1, 13.0, 1.2, 1.25}, {10.0, 22.3,  9.2, 15.0, 1.5, 1.50},
+    {12.0, 26.6, 11.5, 16.0, 1.8, 1.75}, {16.0, 35.0, 14.4, 21.0, 2.4, 2.00},
+};
+
+constexpr DinBoltRow kDinBolt7991[] = {
+    { 3.0,  6.0, 1.7, 2.0, 1.2, 0.50}, { 4.0,  8.0, 2.3, 2.5, 1.8, 0.70},
+    { 5.0, 10.0, 2.8, 3.0, 2.3, 0.80}, { 6.0, 12.0, 3.3, 4.0, 2.5, 1.00},
+    { 8.0, 16.0, 4.4, 5.0, 3.5, 1.25}, {10.0, 20.0, 5.5, 6.0, 4.4, 1.50},
+    {12.0, 24.0, 6.5, 8.0, 4.6, 1.75}, {16.0, 30.0, 7.5, 10.0, 5.3, 2.00},
+};
+
+constexpr DinBoltRow kIsoBolt7380[] = {
+    { 3.0,  5.7, 1.65, 2.0, 1.04, 0.50}, { 4.0,  7.6, 2.20, 2.5, 1.30, 0.70},
+    { 5.0,  9.5, 2.75, 3.0, 1.56, 0.80}, { 6.0, 10.5, 3.30, 4.0, 2.08, 1.00},
+    { 8.0, 14.0, 4.40, 5.0, 2.60, 1.25}, {10.0, 17.5, 5.50, 6.0, 3.12, 1.50},
+    {12.0, 21.0, 6.60, 8.0, 4.16, 1.75},
+};
+
+constexpr DinBoltRow kDinBolt7985[] = {
+    { 3.0,  6.0, 2.4,  3.1, 1.85, 0.50}, { 4.0,  8.0, 3.1,  4.6, 2.29, 0.70},
+    { 5.0, 10.0, 3.8,  5.3, 3.02, 0.80}, { 6.0, 12.0, 4.6,  6.8, 3.28, 1.00},
+    { 8.0, 16.0, 6.0,  9.0, 4.43, 1.25}, {10.0, 20.0, 7.5, 10.2, 5.63, 1.50},
+};
+
+constexpr DinBoltRow kDinBolt965[] = {
+    { 3.0,  5.6, 1.65, 2.9, 1.60, 0.50}, { 4.0,  7.5, 2.20, 4.4, 2.15, 0.70},
+    { 5.0,  9.2, 2.50, 4.6, 2.35, 0.80}, { 6.0, 11.0, 3.00, 6.6, 3.05, 1.00},
+    { 8.0, 14.5, 4.00, 8.7, 4.15, 1.25}, {10.0, 18.0, 5.00, 9.6, 5.05, 1.50},
+};
+
+constexpr DinBoltRow kDinBolt7982[] = {
+    { 2.9,  5.5, 1.7, 3.0, 1.40, 1.1}, { 3.5,  6.8, 2.1, 4.2, 1.80, 1.3},
+    { 4.2,  8.1, 2.5, 4.7, 2.35, 1.4}, { 4.8,  9.5, 3.0, 5.1, 2.60, 1.6},
+    { 5.5, 10.8, 3.4, 6.8, 3.24, 1.8}, { 6.3, 12.4, 3.8, 7.1, 3.62, 1.8},
 };
 
 template <typename T, size_t N>
@@ -97,7 +213,6 @@ struct MeshBuilder {
         addTri(a, c, d, uva, uvc, uvd, m2);
     }
 
-    // Adds a vertical cylinder / frustum / polygonal prism between y0 (r0) and y1 (r1)
     void addRevolvedWall(u32 segs, f32 r0, f32 y0, f32 r1, f32 y1, bool inward = false,
                          bool sharpVertical = false, f32 phaseRad = 0.0f) {
         std::vector<u32> bRing(segs), tRing(segs);
@@ -123,7 +238,6 @@ struct MeshBuilder {
         }
     }
 
-    // Adds a flat annular disc at height y between rInner and rOuter (outward normal +Y if top, -Y if !top)
     void addAnnulus(u32 segs, f32 rInner, f32 rOuter, f32 y, bool top, f32 phaseRad = 0.0f) {
         std::vector<u32> inR(segs), outR(segs);
         for (u32 i = 0; i < segs; ++i) {
@@ -148,7 +262,6 @@ struct MeshBuilder {
         }
     }
 
-    // Adds a solid flat disc at height y with radius r (top = +Y normal)
     void addDisk(u32 segs, f32 r, f32 y, bool top, f32 phaseRad = 0.0f) {
         const u32 center = addV({0.0f, y, 0.0f});
         std::vector<u32> ring(segs);
@@ -167,7 +280,6 @@ struct MeshBuilder {
         }
     }
 
-    // Connects an outer polygon of `nOut` sides with an inner circle of `nIn` sides at height y (exact ring bridge)
     void addHexToCircleCap(f32 hexAcrossFlats, f32 innerR, u32 circleSegs, f32 y, bool top) {
         const u32 segs = std::max<u32>(6u, (circleSegs / 6u) * 6u);
         const u32 perSide = segs / 6u;
@@ -203,6 +315,80 @@ struct MeshBuilder {
         }
     }
 
+    // Adds an axis-aligned box with sharp edges
+    void addBox(f32 x0, f32 y0, f32 z0, f32 x1, f32 y1, f32 z1) {
+        const u32 v0 = addV({x0, y0, z0}), v1 = addV({x1, y0, z0});
+        const u32 v2 = addV({x1, y1, z0}), v3 = addV({x0, y1, z0});
+        const u32 v4 = addV({x0, y0, z1}), v5 = addV({x1, y0, z1});
+        const u32 v6 = addV({x1, y1, z1}), v7 = addV({x0, y1, z1});
+        addQuad(v4, v5, v6, v7, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+        addQuad(v1, v0, v3, v2, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+        addQuad(v5, v1, v2, v6, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+        addQuad(v0, v4, v7, v3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+        addQuad(v7, v6, v2, v3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+        addQuad(v0, v1, v5, v4, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+    }
+
+    // Adds a recessed hex socket (or Phillips cross recess) at top height yTop
+    void addHexSocketTop(u32 segs, f32 rOuter, f32 rDrive, f32 yTop, f32 sockDepth) {
+        const f32 rD = std::min(rDrive, rOuter * 0.90f);
+        addRevolvedWall(6u, rD, yTop - sockDepth, rD, yTop, true, true);
+        addDisk(6u, rD, yTop - sockDepth, true);
+        // Connect outer circle to inner hex
+        const u32 cSegs = std::max<u32>(24u, (segs / 6u) * 6u);
+        const u32 perSide = cSegs / 6u;
+        std::vector<u32> outR(cSegs), inR(cSegs);
+        for (u32 side = 0; side < 6u; ++side) {
+            const f32 a0 = static_cast<f32>(side) * (kPiF / 3.0f);
+            const f32 a1 = static_cast<f32>(side + 1u) * (kPiF / 3.0f);
+            const Vec2f p0{rD * std::cos(a0), rD * std::sin(a0)};
+            const Vec2f p1{rD * std::cos(a1), rD * std::sin(a1)};
+            for (u32 k = 0; k < perSide; ++k) {
+                const u32 idxS = side * perSide + k;
+                const f32 t = static_cast<f32>(k) / static_cast<f32>(perSide);
+                const Vec2f ip{p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t};
+                const f32 ang = std::atan2(ip.y, ip.x);
+                inR[idxS]  = addV({ip.x, yTop, ip.y});
+                outR[idxS] = addV({rOuter * std::cos(ang), yTop, rOuter * std::sin(ang)});
+            }
+        }
+        for (u32 i = 0; i < cSegs; ++i) {
+            const u32 ni = (i + 1u) % cSegs;
+            const f32 u0 = static_cast<f32>(i) / static_cast<f32>(cSegs);
+            const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(cSegs);
+            addQuad(outR[ni], outR[i], inR[i], inR[ni],
+                    {u1, 1.0f}, {u0, 1.0f}, {u0, 0.0f}, {u1, 0.0f},
+                    true, false, true, false);
+        }
+    }
+
+    // Adds a domed cap with recessed hex socket (for ISO 7380-1 button head / DIN 7985 pan head)
+    void addDomedHeadWithSocket(u32 segs, f32 rHead, f32 hHead, f32 rDrive, f32 sockDepth, bool phillips) {
+        const u32 rings = 4u;
+        const f32 rTop = std::min(rDrive * (phillips ? 0.85f : 1.05f), rHead * 0.72f);
+        f32 prevR = rHead, prevY = hHead * 0.25f;
+        addRevolvedWall(segs, rHead, 0.0f, rHead, prevY, false, false);
+        for (u32 k = 1; k <= rings; ++k) {
+            const f32 t = static_cast<f32>(k) / static_cast<f32>(rings);
+            const f32 ang = t * (0.5f * kPiF);
+            const f32 rr = rTop + (rHead - rTop) * std::cos(ang);
+            const f32 yy = hHead * 0.25f + (hHead * 0.75f) * std::sin(ang);
+            addRevolvedWall(segs, prevR, prevY, rr, yy, false, false);
+            prevR = rr;
+            prevY = yy;
+        }
+        if (phillips) {
+            // Simple recessed cross-slotted center depression
+            const f32 d = std::min(sockDepth, hHead * 0.7f);
+            const f32 rCross = std::min(rDrive * 0.5f, rTop * 0.88f);
+            addRevolvedWall(12u, rCross * 0.35f, hHead - d, rCross, hHead, true, false);
+            addDisk(12u, rCross * 0.35f, hHead - d, true);
+            addAnnulus(segs, rCross, rTop, hHead, true);
+        } else {
+            addHexSocketTop(segs, rTop, rDrive, hHead, std::min(sockDepth, hHead * 0.75f));
+        }
+    }
+
     void finalize(CanonicalMesh& outMesh, const std::string& name, f32 creaseDeg = 44.0f) {
         outMesh = CanonicalMesh{};
         outMesh.name           = name;
@@ -217,89 +403,256 @@ struct MeshBuilder {
 };
 
 // =============================================================================
-// Compact Built-in Closed-Outline Vector Font for Parametric 3D Text Splines
-// Each glyph is defined as 1+ strokes in normalized [0..0.65] x [0..1.0] box,
-// thickened into clean closed clockwise/CCW outline loops ready for Extrude!
+// Exact Embedded Droid Sans Cubic Bezier Font Decoder (591 Unicode glyphs!)
+// Matches index.html #frame-spline-font byte-for-byte.
 // =============================================================================
 
-struct StrokeSeg { f32 x0, y0, x1, y1; };
+struct FontContourVertex {
+    Vec3d point{};
+    Vec3d ha{};
+    Vec3d hb{};
+    bool  soft = false;
+};
 
-void getGlyphStrokes(char ch, std::vector<StrokeSeg>& out) {
-    out.clear();
-    const char c = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    auto S = [&](f64 x0, f64 y0, f64 x1, f64 y1) {
-        out.push_back({static_cast<f32>(x0), static_cast<f32>(y0), static_cast<f32>(x1), static_cast<f32>(y1)});
-    };
-    switch (c) {
-    case 'A': S(0,0,0.3,1); S(0.3,1,0.6,0); S(0.12,0.38,0.48,0.38); break;
-    case 'B': S(0,0,0,1); S(0,1,0.45,1); S(0.45,1,0.58,0.86); S(0.58,0.86,0.58,0.62); S(0.58,0.62,0.45,0.52); S(0,0.52,0.45,0.52); S(0.45,0.52,0.6,0.38); S(0.6,0.38,0.6,0.14); S(0.6,0.14,0.45,0); S(0.45,0,0,0); break;
-    case 'C': S(0.6,0.85,0.45,1); S(0.45,1,0.15,1); S(0.15,1,0,0.82); S(0,0.82,0,0.18); S(0,0.18,0.15,0); S(0.15,0,0.45,0); S(0.45,0,0.6,0.15); break;
-    case 'D': S(0,0,0,1); S(0,1,0.38,1); S(0.38,1,0.6,0.78); S(0.6,0.78,0.6,0.22); S(0.6,0.22,0.38,0); S(0.38,0,0,0); break;
-    case 'E': S(0,0,0,1); S(0,1,0.58,1); S(0,0.52,0.46,0.52); S(0,0,0.58,0); break;
-    case 'F': S(0,0,0,1); S(0,1,0.58,1); S(0,0.52,0.46,0.52); break;
-    case 'G': S(0.6,0.85,0.45,1); S(0.45,1,0.15,1); S(0.15,1,0,0.82); S(0,0.82,0,0.18); S(0,0.18,0.15,0); S(0.15,0,0.48,0); S(0.48,0,0.6,0.16); S(0.6,0.16,0.6,0.46); S(0.6,0.46,0.34,0.46); break;
-    case 'H': S(0,0,0,1); S(0.6,0,0.6,1); S(0,0.52,0.6,0.52); break;
-    case 'I': S(0.1,1,0.5,1); S(0.3,1,0.3,0); S(0.1,0,0.5,0); break;
-    case 'J': S(0.1,1,0.58,1); S(0.45,1,0.45,0.18); S(0.45,0.18,0.3,0); S(0.3,0,0.12,0); S(0.12,0,0,0.16); break;
-    case 'K': S(0,0,0,1); S(0.58,1,0,0.48); S(0.18,0.62,0.6,0); break;
-    case 'L': S(0,1,0,0); S(0,0,0.56,0); break;
-    case 'M': S(0,0,0,1); S(0,1,0.3,0.42); S(0.3,0.42,0.6,1); S(0.6,1,0.6,0); break;
-    case 'N': S(0,0,0,1); S(0,1,0.6,0); S(0.6,0,0.6,1); break;
-    case 'O': S(0.16,1,0.44,1); S(0.44,1,0.6,0.82); S(0.6,0.82,0.6,0.18); S(0.6,0.18,0.44,0); S(0.44,0,0.16,0); S(0.16,0,0,0.18); S(0,0.18,0,0.82); S(0,0.82,0.16,1); break;
-    case 'P': S(0,0,0,1); S(0,1,0.44,1); S(0.44,1,0.6,0.86); S(0.6,0.86,0.6,0.62); S(0.6,0.62,0.44,0.48); S(0.44,0.48,0,0.48); break;
-    case 'Q': S(0.16,1,0.44,1); S(0.44,1,0.6,0.82); S(0.6,0.82,0.6,0.18); S(0.6,0.18,0.44,0); S(0.44,0,0.16,0); S(0.16,0,0,0.18); S(0,0.18,0,0.82); S(0,0.82,0.16,1); S(0.38,0.22,0.64,-0.06); break;
-    case 'R': S(0,0,0,1); S(0,1,0.44,1); S(0.44,1,0.6,0.86); S(0.6,0.86,0.6,0.64); S(0.6,0.64,0.44,0.5); S(0.44,0.5,0,0.5); S(0.32,0.5,0.6,0); break;
-    case 'S': S(0.58,0.86,0.44,1); S(0.44,1,0.14,1); S(0.14,1,0,0.86); S(0,0.86,0,0.64); S(0,0.64,0.16,0.52); S(0.16,0.52,0.44,0.48); S(0.44,0.48,0.6,0.34); S(0.6,0.34,0.6,0.14); S(0.6,0.14,0.44,0); S(0.44,0,0.14,0); S(0.14,0,0,0.14); break;
-    case 'T': S(0,1,0.6,1); S(0.3,1,0.3,0); break;
-    case 'U': S(0,1,0,0.2); S(0,0.2,0.16,0); S(0.16,0,0.44,0); S(0.44,0,0.6,0.2); S(0.6,0.2,0.6,1); break;
-    case 'V': S(0,1,0.3,0); S(0.3,0,0.6,1); break;
-    case 'W': S(0,1,0.14,0); S(0.14,0,0.3,0.52); S(0.3,0.52,0.46,0); S(0.46,0,0.6,1); break;
-    case 'X': S(0,1,0.6,0); S(0.6,1,0,0); break;
-    case 'Y': S(0,1,0.3,0.52); S(0.6,1,0.3,0.52); S(0.3,0.52,0.3,0); break;
-    case 'Z': S(0,1,0.6,1); S(0.6,1,0,0); S(0,0,0.6,0); break;
-    case '0': S(0.16,1,0.44,1); S(0.44,1,0.6,0.82); S(0.6,0.82,0.6,0.18); S(0.6,0.18,0.44,0); S(0.44,0,0.16,0); S(0.16,0,0,0.18); S(0,0.18,0,0.82); S(0,0.82,0.16,1); S(0.12,0.18,0.48,0.82); break;
-    case '1': S(0.12,0.8,0.32,1); S(0.32,1,0.32,0); S(0.1,0,0.54,0); break;
-    case '2': S(0,0.82,0.16,1); S(0.16,1,0.44,1); S(0.44,1,0.6,0.82); S(0.6,0.82,0.6,0.64); S(0.6,0.64,0,0); S(0,0,0.6,0); break;
-    case '3': S(0,0.86,0.16,1); S(0.16,1,0.44,1); S(0.44,1,0.6,0.84); S(0.6,0.84,0.6,0.64); S(0.6,0.64,0.44,0.52); S(0.2,0.52,0.44,0.52); S(0.44,0.52,0.6,0.38); S(0.6,0.38,0.6,0.16); S(0.6,0.16,0.44,0); S(0.44,0,0.16,0); S(0.16,0,0,0.14); break;
-    case '4': S(0.46,0,0.46,1); S(0.46,1,0,0.34); S(0,0.34,0.6,0.34); break;
-    case '5': S(0.58,1,0.06,1); S(0.06,1,0.04,0.54); S(0.04,0.54,0.44,0.54); S(0.44,0.54,0.6,0.4); S(0.6,0.4,0.6,0.16); S(0.6,0.16,0.44,0); S(0.44,0,0.14,0); S(0.14,0,0,0.14); break;
-    case '6': S(0.56,0.88,0.42,1); S(0.42,1,0.16,1); S(0.16,1,0,0.8); S(0,0.8,0,0.18); S(0,0.18,0.16,0); S(0.16,0,0.44,0); S(0.44,0,0.6,0.18); S(0.6,0.18,0.6,0.42); S(0.6,0.42,0.44,0.54); S(0.44,0.54,0,0.54); break;
-    case '7': S(0,1,0.6,1); S(0.6,1,0.2,0); break;
-    case '8': S(0.16,0.52,0.44,0.52); S(0.16,1,0.44,1); S(0.44,1,0.58,0.86); S(0.58,0.86,0.58,0.64); S(0.58,0.64,0.44,0.52); S(0.16,0.52,0.02,0.64); S(0.02,0.64,0.02,0.86); S(0.02,0.86,0.16,1); S(0.44,0.52,0.6,0.38); S(0.6,0.38,0.6,0.14); S(0.6,0.14,0.44,0); S(0.44,0,0.16,0); S(0.16,0,0,0.14); S(0,0.14,0,0.38); S(0,0.38,0.16,0.52); break;
-    case '9': S(0.04,0.12,0.18,0); S(0.18,0,0.44,0); S(0.44,0,0.6,0.2); S(0.6,0.2,0.6,0.82); S(0.6,0.82,0.44,1); S(0.44,1,0.16,1); S(0.16,1,0,0.82); S(0,0.82,0,0.58); S(0,0.58,0.16,0.46); S(0.16,0.46,0.6,0.46); break;
-    case '-': S(0.1,0.5,0.5,0.5); break;
-    case '/': S(0.05,0,0.55,1); break;
-    case '.': S(0.24,0.02,0.34,0.12); break;
-    case ':': S(0.24,0.12,0.34,0.22); S(0.24,0.72,0.34,0.82); break;
-    default: break;
+struct FontGlyph {
+    f64 advance = 0.0;
+    std::vector<u32> contourIndices;
+};
+
+struct EmbeddedFontCache {
+    std::vector<std::vector<FontContourVertex>> contours;
+    std::unordered_map<u32, FontGlyph>          glyphs;
+
+    EmbeddedFontCache() {
+        auto readUint = [](const u8* bytes, size_t len, size_t& at) -> u32 {
+            u32 value = 0;
+            u32 shift = 0;
+            for (int k = 0; k < 5 && at < len; ++k) {
+                const u8 b = bytes[at++];
+                value |= static_cast<u32>(b & 0x7Fu) << shift;
+                if ((b & 0x80u) == 0u) break;
+                shift += 7u;
+            }
+            return value;
+        };
+        auto readNum = [&](const u8* bytes, size_t len, size_t& at) -> f64 {
+            const u32 idx = readUint(bytes, len, at);
+            return idx < embedded_font::kNumberCount ? static_cast<f64>(embedded_font::kNumbers[idx]) : 0.0;
+        };
+
+        // 1. Decode all 744 exact cubic Bezier contours
+        contours.resize(embedded_font::kContourCount);
+        size_t atC = 0;
+        const size_t cLen = sizeof(embedded_font::kContours);
+        for (u32 i = 0; i < embedded_font::kContourCount && atC < cLen; ++i) {
+            const u32 count = readUint(embedded_font::kContours, cLen, atC);
+            auto& ctr = contours[i];
+            ctr.resize(count);
+            for (u32 j = 0; j < count && atC < cLen; ++j) {
+                const f64 px = readNum(embedded_font::kContours, cLen, atC);
+                const f64 py = readNum(embedded_font::kContours, cLen, atC);
+                const u32 fl = readUint(embedded_font::kContours, cLen, atC);
+                ctr[j].point = {px, py, 0.0};
+                ctr[j].soft  = (fl & 1u) != 0u;
+                if (fl & 2u) {
+                    const f64 hax = readNum(embedded_font::kContours, cLen, atC);
+                    const f64 hay = readNum(embedded_font::kContours, cLen, atC);
+                    ctr[j].ha = {hax, hay, 0.0};
+                }
+                if (fl & 4u) {
+                    const f64 hbx = readNum(embedded_font::kContours, cLen, atC);
+                    const f64 hby = readNum(embedded_font::kContours, cLen, atC);
+                    ctr[j].hb = {hbx, hby, 0.0};
+                }
+            }
+        }
+
+        // 2. Decode all 591 Unicode characters
+        glyphs.reserve(embedded_font::kCharacterCount * 2u);
+        size_t atCh = 0;
+        const size_t chLen = sizeof(embedded_font::kCharacters);
+        for (u32 i = 0; i < embedded_font::kCharacterCount && atCh < chLen; ++i) {
+            const u32 cp      = readUint(embedded_font::kCharacters, chLen, atCh);
+            const f64 advance = readNum(embedded_font::kCharacters, chLen, atCh);
+            const u32 pCount  = readUint(embedded_font::kCharacters, chLen, atCh);
+            FontGlyph g{};
+            g.advance = advance;
+            g.contourIndices.reserve(pCount);
+            for (u32 k = 0; k < pCount && atCh < chLen; ++k) {
+                const u32 ci = readUint(embedded_font::kCharacters, chLen, atCh);
+                if (ci < contours.size()) g.contourIndices.push_back(ci);
+            }
+            glyphs.emplace(cp, std::move(g));
+        }
     }
+};
+
+const EmbeddedFontCache& embeddedFont() {
+    static const EmbeddedFontCache kFont{};
+    return kFont;
 }
 
-void appendClosedLoopToCage(SplineCageData& cage, const std::vector<Vec3d>& pts) {
-    if (pts.size() < 3) return;
-    const u32 baseV = static_cast<u32>(cage.vertices.size());
-    const u32 baseS = static_cast<u32>(cage.segments.size());
+// Decodes UTF-8 string into Unicode codepoints (Latin, Cyrillic, Greek, symbols)
+std::vector<u32> decodeUtf8Codepoints(std::string_view s) {
+    std::vector<u32> out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const u8 b0 = static_cast<u8>(s[i]);
+        if (b0 < 0x80u) {
+            out.push_back(b0);
+            ++i;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            const u32 cp = ((b0 & 0x1Fu) << 6) | (static_cast<u8>(s[i + 1]) & 0x3Fu);
+            out.push_back(cp);
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            const u32 cp = ((b0 & 0x0Fu) << 12) |
+                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 6) |
+                           (static_cast<u8>(s[i + 2]) & 0x3Fu);
+            out.push_back(cp);
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            const u32 cp = ((b0 & 0x07u) << 18) |
+                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 12) |
+                           ((static_cast<u8>(s[i + 2]) & 0x3Fu) << 6) |
+                           (static_cast<u8>(s[i + 3]) & 0x3Fu);
+            out.push_back(cp);
+            i += 4;
+        } else {
+            out.push_back(static_cast<u32>('?'));
+            ++i;
+        }
+    }
+    return out;
+}
+
+// =============================================================================
+// Cubic Bezier Loop Builder (used by exact Involute Gear & Timing Pulley)
+// =============================================================================
+
+struct CubicSpan {
+    Vec3d p0, p1, p2, p3;
+    bool  soft = false;
+};
+
+CubicSpan makeCircularArcSpan(f64 radius, f64 a0, f64 a1) {
+    const f64 da = a1 - a0;
+    const f64 k  = (4.0 / 3.0) * std::tan(da * 0.25) * radius;
+    const f64 c0 = std::cos(a0), s0 = std::sin(a0);
+    const f64 c1 = std::cos(a1), s1 = std::sin(a1);
+    const Vec3d p0{radius * c0, radius * s0, 0.0};
+    const Vec3d p3{radius * c1, radius * s1, 0.0};
+    const Vec3d p1{p0.x - s0 * k, p0.y + c0 * k, 0.0};
+    const Vec3d p2{p3.x + s1 * k, p3.y - c1 * k, 0.0};
+    return {p0, p1, p2, p3, true};
+}
+
+void appendCubicSpansClosedLoop(SplineCageData& cage, const std::vector<CubicSpan>& spans) {
+    if (spans.empty()) return;
+    const u32 baseV  = static_cast<u32>(cage.vertices.size());
+    const u32 baseS  = static_cast<u32>(cage.segments.size());
     const u32 seqIdx = static_cast<u32>(cage.sequences.size());
     SplineSequence seq{};
     seq.id     = "q" + std::to_string(seqIdx);
     seq.closed = true;
     seq.first  = baseV;
-    for (size_t i = 0; i < pts.size(); ++i) {
-        cage.vertices.push_back({"v" + std::to_string(baseV + i), pts[i]});
+
+    const u32 n = static_cast<u32>(spans.size());
+    for (u32 i = 0; i < n; ++i) {
+        cage.vertices.push_back({"v" + std::to_string(baseV + i), spans[i].p0});
     }
-    for (size_t i = 0; i < pts.size(); ++i) {
-        const u32 a = baseV + static_cast<u32>(i);
-        const u32 b = baseV + static_cast<u32>((i + 1) % pts.size());
+    for (u32 i = 0; i < n; ++i) {
+        const u32 a = baseV + i;
+        const u32 b = baseV + ((i + 1u) % n);
+        const auto& sp = spans[i];
         SplineSegment s{};
         s.id       = "e" + std::to_string(baseS + i);
         s.a        = a;
         s.b        = b;
+        s.ha       = sp.p1 - sp.p0;
+        s.hb       = sp.p2 - sp.p3;
         s.sequence = seq.id;
+        if (sp.soft) { s.hasSoft = true; s.soft = true; }
         seq.segments.push_back(static_cast<u32>(cage.segments.size()));
         cage.segments.push_back(std::move(s));
     }
     cage.sequences.push_back(std::move(seq));
     cage.nextId = static_cast<u32>(cage.vertices.size() + cage.segments.size() + 1);
+}
+
+void appendCircularHoleLoop(SplineCageData& cage, f64 boreRadius) {
+    if (boreRadius <= 1e-6) return;
+    // Exact 4-span clockwise cubic Bezier circle (opposite winding for inner bore hole)
+    std::vector<CubicSpan> hole;
+    hole.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        const f64 a0 = -0.5 * kPiD * static_cast<f64>(i);
+        const f64 a1 = -0.5 * kPiD * static_cast<f64>(i + 1);
+        hole.push_back(makeCircularArcSpan(boreRadius, a0, a1));
+    }
+    appendCubicSpansClosedLoop(cage, hole);
+}
+
+// =============================================================================
+// Exact Timing Pulley Profile Tables (matching index.html Je profiles in mm)
+// =============================================================================
+
+struct PulleyProfileDef {
+    f64 pitch;
+    f64 pld;
+    const Vec2d* pts;
+    size_t count;
+};
+
+constexpr Vec2d kPulleyGT2[] = {
+    {-0.747183,0.0},{-0.648009,0.037218},{-0.598311,0.130528},{-0.578605,0.238423},
+    {-0.547291,0.343077},{-0.504797,0.443762},{-0.451556,0.53975},{-0.358229,0.636924},
+    {-0.2484,0.707276},{-0.127259,0.750044},{0.0,0.76447},{0.127259,0.750044},
+    {0.2484,0.707276},{0.358229,0.636924},{0.451556,0.53975},{0.504649,0.443762},
+    {0.547158,0.343077},{0.578556,0.238423},{0.598311,0.130528},{0.647876,0.037218},
+    {0.747183,0.0}
+};
+constexpr Vec2d kPulleyGT3[] = {
+    {-1.155171,0.0},{-1.065317,0.016448},{-0.989057,0.062001},{-0.93297,0.130969},
+    {-0.90364,0.217664},{-0.863705,0.408181},{-0.800056,0.591388},{-0.713587,0.765004},
+    {-0.60519,0.926747},{-0.469751,1.032548},{-0.320719,1.108119},{-0.162625,1.153462},
+    {0.0,1.168577},{0.162625,1.153462},{0.320719,1.108119},{0.469751,1.032548},
+    {0.60519,0.926747},{0.713587,0.765004},{0.800056,0.591388},{0.863705,0.408181},
+    {0.90364,0.217664},{0.932921,0.130969},{0.988924,0.062001},{1.065168,0.016448},
+    {1.155171,0.0}
+};
+constexpr Vec2d kPulleyGT5[] = {
+    {-1.975908,0.0},{-1.797959,0.03212},{-1.646634,0.121224},{-1.534534,0.256431},
+    {-1.474258,0.426861},{-1.411774,0.712722},{-1.318597,0.989189},{-1.195654,1.25375},
+    {-1.043869,1.503892},{-0.815,1.72},{-0.555,1.87},{-0.28,1.955},{0.0,1.985},
+    {0.28,1.955},{0.555,1.87},{0.815,1.72},{1.043869,1.503892},{1.195654,1.25375},
+    {1.318597,0.989189},{1.411774,0.712722},{1.474258,0.426861},{1.534534,0.256431},
+    {1.646634,0.121224},{1.797959,0.03212},{1.975908,0.0}
+};
+constexpr Vec2d kPulleyH3M[] = {
+    {-1.135062,0.0},{-1.048362,0.015484},{-0.974328,0.058517},{-0.919014,0.123974},
+    {-0.888471,0.206728},{-0.816857,0.579614},{-0.750022,0.792167},{-0.634307,0.975857},
+    {-0.477831,1.123623},{-0.289019,1.228257},{-0.148854,1.270793},{0.0,1.28905},
+    {0.148515,1.270895},{0.288716,1.228406},{0.477831,1.123623},{0.634307,0.975857},
+    {0.750022,0.792167},{0.816857,0.579614},{0.888471,0.206728},{0.919014,0.123974},
+    {0.974328,0.058517},{1.048362,0.015484},{1.135062,0.0}
+};
+constexpr Vec2d kPulleyH5M[] = {
+    {-1.89036,0.0},{-1.741168,0.02669},{-1.61387,0.100806},{-1.518984,0.21342},
+    {-1.467026,0.3556},{-1.427162,0.960967},{-1.310296,1.332296},{-1.108081,1.653042},
+    {-0.834736,1.910872},{-0.504478,2.09345},{-0.259708,2.167271},{0.0,2.198511},
+    {0.259588,2.167387},{0.504527,2.093648},{0.834934,1.911132},{1.108311,1.653291},
+    {1.310455,1.332457},{1.427162,0.960967},{1.467026,0.3556},{1.518984,0.21342},
+    {1.61387,0.100806},{1.741168,0.02669},{1.89036,0.0}
+};
+
+PulleyProfileDef getPulleyProfile(std::string_view name) {
+    if (name == "GT3") return {3.0, 0.381,  kPulleyGT3, std::size(kPulleyGT3)};
+    if (name == "GT5") return {5.0, 0.5715, kPulleyGT5, std::size(kPulleyGT5)};
+    if (name == "H3M") return {3.0, 0.381,  kPulleyH3M, std::size(kPulleyH3M)};
+    if (name == "H5M") return {5.0, 0.5715, kPulleyH5M, std::size(kPulleyH5M)};
+    return {2.0, 0.254, kPulleyGT2, std::size(kPulleyGT2)};
 }
 
 } // namespace
@@ -354,20 +707,7 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
         const f32 sx = static_cast<f32>(std::max(desc.sizeX, 1e-5));
         const f32 sy = static_cast<f32>(std::max(desc.sizeY, 1e-5));
         const f32 sz = static_cast<f32>(std::max(desc.sizeZ, 1e-5));
-        const u32 v0 = mb.addV({0,  0,  0 });
-        const u32 v1 = mb.addV({sx, 0,  0 });
-        const u32 v2 = mb.addV({sx, sy, 0 });
-        const u32 v3 = mb.addV({0,  sy, 0 });
-        const u32 v4 = mb.addV({0,  0,  sz});
-        const u32 v5 = mb.addV({sx, 0,  sz});
-        const u32 v6 = mb.addV({sx, sy, sz});
-        const u32 v7 = mb.addV({0,  sy, sz});
-        mb.addQuad(v4, v5, v6, v7, {0,0},{1,0},{1,1},{0,1}, true, true, true, true); // +Z
-        mb.addQuad(v1, v0, v3, v2, {0,0},{1,0},{1,1},{0,1}, true, true, true, true); // -Z
-        mb.addQuad(v5, v1, v2, v6, {0,0},{1,0},{1,1},{0,1}, true, true, true, true); // +X
-        mb.addQuad(v0, v4, v7, v3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true); // -X
-        mb.addQuad(v7, v6, v2, v3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true); // +Y
-        mb.addQuad(v0, v1, v5, v4, {0,0},{1,0},{1,1},{0,1}, true, true, true, true); // -Y
+        mb.addBox(0.0f, 0.0f, 0.0f, sx, sy, sz);
         mb.finalize(outMesh, "Cube");
         return true;
     }
@@ -482,97 +822,288 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
     }
 
     case SplineShapeType::Nut: {
-        // Exact DIN hex nut grounded at mounting plane Y=0!
+        // Exact DIN / BRALO / MISUMI Nut grounded at mounting plane Y=0!
         const f64 dMm = parseMetricDiameterMm(desc.hardwareSize, 6.0);
-        const auto& dim = findNearestDin(kDinNuts, dMm);
         const f32 sc = static_cast<f32>(desc.unitScale);
-        const f32 rIn = static_cast<f32>(dim.d * 0.5) * sc;
-        const f32 sFlats = static_cast<f32>(dim.s) * sc;
-        const f32 rHexCorner = sFlats / std::sqrt(3.0f);
-        f32 h = static_cast<f32>(dim.h) * sc;
-        if (desc.hardwareType == "high") h *= 3.0f;
-        else if (desc.hardwareType == "self-locking") h *= 1.2f;
-        const bool isFlange = (desc.hardwareType == "flange");
-        const f32 cFlange = isFlange ? static_cast<f32>(dim.c) * sc : 0.0f;
-        const f32 rFlange = isFlange ? static_cast<f32>(dim.flange * 0.5) * sc : rHexCorner;
+        const u32 cSegs = std::max<u32>(24u, (segs / 6u) * 6u);
 
-        const u32 cSegs = 24u;
-        if (isFlange) {
+        if (desc.hardwareType == "rivet nut" || desc.hardwareType == "rivet") {
+            const auto& dim = findNearestDin(kDinRivetNut, dMm);
+            const f32 rIn   = static_cast<f32>(dim.d * 0.5) * sc;
+            const f32 rBody = static_cast<f32>(dim.body * 0.5) * sc;
+            const f32 rHead = static_cast<f32>(dim.head * 0.5) * sc;
+            const f32 K     = static_cast<f32>(dim.K) * sc;
+            const f32 L     = static_cast<f32>(dim.L) * sc;
+            // Mounting plane at Y=0: flange head in [0..K], knurled cylindrical body in [-L..0]
+            mb.addRevolvedWall(cSegs, rHead, 0.0f, rHead, K, false, false);
+            mb.addAnnulus(cSegs, rIn, rHead, K, true);
+            mb.addAnnulus(cSegs, rBody, rHead, 0.0f, false);
+            mb.addRevolvedWall(cSegs, rBody, -L, rBody, 0.0f, false, false);
+            mb.addAnnulus(cSegs, rIn, rBody, -L, false);
+            mb.addRevolvedWall(cSegs, rIn, -L, rIn, K, true, false);
+        } else if (desc.hardwareType == "rivet nut CSK" || desc.hardwareType == "rivet_csk") {
+            const auto& dim = findNearestDin(kDinRivetNutCsk, dMm);
+            const f32 rIn   = static_cast<f32>(dim.d * 0.5) * sc;
+            const f32 rBody = static_cast<f32>(dim.body * 0.5) * sc;
+            const f32 rHead = static_cast<f32>(dim.head * 0.5) * sc;
+            const f32 K     = static_cast<f32>(dim.K) * sc;
+            const f32 L     = static_cast<f32>(dim.L) * sc;
+            // Flush countersunk head top at Y=0, cone down to -K, body down to -L
+            mb.addAnnulus(cSegs, rIn, rHead, 0.0f, true);
+            mb.addRevolvedWall(cSegs, rBody, -K, rHead, 0.0f, false, false);
+            mb.addRevolvedWall(cSegs, rBody, -L, rBody, -K, false, false);
+            mb.addAnnulus(cSegs, rIn, rBody, -L, false);
+            mb.addRevolvedWall(cSegs, rIn, -L, rIn, 0.0f, true, false);
+        } else if (desc.hardwareType == "T-slot slide" || desc.hardwareType == "tslide") {
+            const auto& dim = findNearestDin(kDinTSlot, dMm);
+            const f32 hw = static_cast<f32>(dim.w * 0.5) * sc;
+            const f32 hl = static_cast<f32>(dim.l * 0.5) * sc;
+            const f32 h  = static_cast<f32>(dim.h) * sc;
+            const f32 h1 = static_cast<f32>(dim.h1) * sc;
+            const f32 hc = static_cast<f32>(dim.crown * 0.5) * sc;
+            // Stepped rectangular T-slot nut body grounded at Y=0..h
+            mb.addBox(-hw, 0.0f, -hl, hw, h - h1, hl);
+            mb.addBox(-hc, h - h1, -hl, hc, h, hl);
+        } else if (desc.hardwareType == "flange") {
+            const auto& dim = findNearestDin(kDinNutFlange, dMm);
+            const f32 rIn      = static_cast<f32>(dim.d * 0.5) * sc;
+            const f32 sFlats   = static_cast<f32>(dim.s) * sc;
+            const f32 rHex     = sFlats / std::sqrt(3.0f);
+            const f32 h        = static_cast<f32>(dim.h) * sc;
+            const f32 cFlange  = static_cast<f32>(dim.c) * sc;
+            const f32 rFlange  = static_cast<f32>(dim.flange * 0.5) * sc;
             mb.addRevolvedWall(cSegs, rFlange, 0.0f, rFlange, cFlange, false, false);
             mb.addAnnulus(cSegs, rIn, rFlange, 0.0f, false);
-            mb.addAnnulus(cSegs, rHexCorner * 0.866f, rFlange, cFlange, true);
-        } else {
+            mb.addAnnulus(cSegs, rHex * 0.866f, rFlange, cFlange, true);
+            mb.addRevolvedWall(6u, rHex, cFlange, rHex, h, false, true);
+            mb.addHexToCircleCap(sFlats, rIn, cSegs, h, true);
+            mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
+        } else if (desc.hardwareType == "self-locking" || desc.hardwareType == "nyloc") {
+            const auto& dim = findNearestDin(kDinNutSelfLock, dMm);
+            const f32 rIn    = static_cast<f32>(dim.d * 0.5) * sc;
+            const f32 sFlats = static_cast<f32>(dim.s) * sc;
+            const f32 rHex   = sFlats / std::sqrt(3.0f);
+            const f32 h      = static_cast<f32>(dim.h) * sc;
+            const f32 m      = static_cast<f32>(dim.m) * sc;
+            const f32 rCollar = sFlats * 0.48f;
+            const f32 rDome   = sFlats * 0.41f;
             mb.addHexToCircleCap(sFlats, rIn, cSegs, 0.0f, false);
+            mb.addRevolvedWall(6u, rHex, 0.0f, rHex, m, false, true);
+            mb.addHexToCircleCap(sFlats, rCollar, cSegs, m, true);
+            mb.addRevolvedWall(cSegs, rCollar, m, rDome, h, false, false);
+            mb.addAnnulus(cSegs, rIn, rDome, h, true);
+            mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
+        } else if (desc.hardwareType == "high") {
+            const auto& dim = findNearestDin(kDinNutHigh, dMm);
+            const f32 rIn    = static_cast<f32>(dim.d * 0.5) * sc;
+            const f32 sFlats = static_cast<f32>(dim.s) * sc;
+            const f32 rHex   = sFlats / std::sqrt(3.0f);
+            const f32 h      = static_cast<f32>(dim.h) * sc;
+            mb.addHexToCircleCap(sFlats, rIn, cSegs, 0.0f, false);
+            mb.addRevolvedWall(6u, rHex, 0.0f, rHex, h, false, true);
+            mb.addHexToCircleCap(sFlats, rIn, cSegs, h, true);
+            mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
+        } else {
+            // Regular DIN 934 hex nut with top/bottom crown bevels
+            const auto& dim = findNearestDin(kDinNutRegular, dMm);
+            const f32 rIn    = static_cast<f32>(dim.d * 0.5) * sc;
+            const f32 sFlats = static_cast<f32>(dim.s) * sc;
+            const f32 rHex   = sFlats / std::sqrt(3.0f);
+            const f32 h      = static_cast<f32>(dim.h) * sc;
+            mb.addHexToCircleCap(sFlats, rIn, cSegs, 0.0f, false);
+            mb.addRevolvedWall(6u, rHex, 0.0f, rHex, h, false, true);
+            mb.addHexToCircleCap(sFlats, rIn, cSegs, h, true);
+            mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
         }
-        mb.addRevolvedWall(6u, rHexCorner, cFlange, rHexCorner, h, false, true);
-        mb.addHexToCircleCap(sFlats, rIn, cSegs, h, true);
-        mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
         mb.finalize(outMesh, "Nut " + desc.hardwareSize);
         return true;
     }
 
     case SplineShapeType::Washer: {
-        // Exact DIN washer grounded at mounting plane Y=0!
+        // Exact DIN 125 / DIN 9021 / DIN 6797J / DIN 127A washer grounded at mounting plane Y=0!
         const f64 dMm = parseMetricDiameterMm(desc.hardwareSize, 6.0);
-        const auto& dim = findNearestDin(kDinWashers125, dMm);
-        const f32 sc = static_cast<f32>(desc.unitScale);
-        f32 rIn  = static_cast<f32>(dim.id * 0.5) * sc;
-        f32 rOut = static_cast<f32>(dim.od * 0.5) * sc;
-        f32 t    = static_cast<f32>(dim.t) * sc;
-        if (desc.hardwareType == "DIN 9021") { rOut *= 1.5f; }
-        else if (desc.hardwareType == "DIN 127A") { t *= 1.35f; }
-        else if (desc.hardwareType == "DIN 6797J") { t *= 0.65f; }
+        const f32 sc  = static_cast<f32>(desc.unitScale);
 
-        mb.addRevolvedWall(segs, rOut, 0.0f, rOut, t, false, false);
-        mb.addRevolvedWall(segs, rIn,  0.0f, rIn,  t, true,  false);
-        mb.addAnnulus(segs, rIn, rOut, t, true);
-        mb.addAnnulus(segs, rIn, rOut, 0.0f, false);
+        if (desc.hardwareType == "DIN 9021" || desc.hardwareType == "DIN9021") {
+            const auto& dim = findNearestDin(kDinWasher9021, dMm);
+            const f32 rIn = static_cast<f32>(dim.id * 0.5) * sc;
+            const f32 rOut = static_cast<f32>(dim.od * 0.5) * sc;
+            const f32 t = static_cast<f32>(dim.t) * sc;
+            mb.addRevolvedWall(segs, rOut, 0.0f, rOut, t, false, false);
+            mb.addRevolvedWall(segs, rIn,  0.0f, rIn,  t, true,  false);
+            mb.addAnnulus(segs, rIn, rOut, t, true);
+            mb.addAnnulus(segs, rIn, rOut, 0.0f, false);
+        } else if (desc.hardwareType == "DIN 127A" || desc.hardwareType == "DIN127A") {
+            // Split helical spring lock washer with open gap and free height h!
+            const auto& dim = findNearestDin(kDinWasher127A, dMm);
+            const f32 rIn  = static_cast<f32>(dim.id * 0.5) * sc;
+            const f32 rOut = static_cast<f32>(dim.od * 0.5) * sc;
+            const f32 t    = static_cast<f32>(dim.t) * sc;
+            const f32 rise = static_cast<f32>(std::max(dim.h - dim.t, dim.t * 0.5)) * sc;
+            const u32 nSeg = std::max<u32>(24u, segs);
+            const f32 gapRad = 0.22f;
+            const f32 sweepRad = 2.0f * kPiF - gapRad;
+            std::vector<std::array<u32, 4>> rings(nSeg + 1);
+            for (u32 i = 0; i <= nSeg; ++i) {
+                const f32 u = static_cast<f32>(i) / static_cast<f32>(nSeg);
+                const f32 ang = gapRad * 0.5f + sweepRad * u;
+                const f32 ca = std::cos(ang), sa = std::sin(ang);
+                const f32 y0 = rise * u;
+                const f32 y1 = y0 + t;
+                rings[i][0] = mb.addV({rIn  * ca, y0, rIn  * sa});
+                rings[i][1] = mb.addV({rOut * ca, y0, rOut * sa});
+                rings[i][2] = mb.addV({rOut * ca, y1, rOut * sa});
+                rings[i][3] = mb.addV({rIn  * ca, y1, rIn  * sa});
+            }
+            for (u32 i = 0; i < nSeg; ++i) {
+                const f32 u0 = static_cast<f32>(i) / static_cast<f32>(nSeg);
+                const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(nSeg);
+                mb.addQuad(rings[i][1], rings[i + 1][1], rings[i + 1][2], rings[i][2], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
+                mb.addQuad(rings[i + 1][0], rings[i][0], rings[i][3], rings[i + 1][3], {u1,0},{u0,0},{u0,1},{u1,1}, true, false, true, false);
+                mb.addQuad(rings[i][2], rings[i + 1][2], rings[i + 1][3], rings[i][3], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
+                mb.addQuad(rings[i][0], rings[i + 1][0], rings[i + 1][1], rings[i][1], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
+            }
+            // Start & end cut faces
+            mb.addQuad(rings[0][0], rings[0][1], rings[0][2], rings[0][3], {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+            mb.addQuad(rings[nSeg][1], rings[nSeg][0], rings[nSeg][3], rings[nSeg][2], {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+        } else if (desc.hardwareType == "DIN 6797J" || desc.hardwareType == "DIN6797J") {
+            // Internal-tooth serrated lock washer
+            const auto& dim = findNearestDin(kDinWasher6797J, dMm);
+            const f32 rIn  = static_cast<f32>(dim.id * 0.5) * sc;
+            const f32 rOut = static_cast<f32>(dim.od * 0.5) * sc;
+            const f32 rMid = rIn + (rOut - rIn) * 0.45f;
+            const f32 t    = static_cast<f32>(dim.t) * sc;
+            const f32 eH   = static_cast<f32>(dim.e) * sc;
+            const u32 nT   = dim.teeth;
+            // Solid outer ring
+            mb.addRevolvedWall(segs, rOut, 0.0f, rOut, t, false, false);
+            mb.addRevolvedWall(segs, rMid, 0.0f, rMid, t, true,  false);
+            mb.addAnnulus(segs, rMid, rOut, t, true);
+            mb.addAnnulus(segs, rMid, rOut, 0.0f, false);
+            // Twisted internal locking teeth
+            for (u32 k = 0; k < nT; ++k) {
+                const f32 a0 = (2.0f * kPiF * static_cast<f32>(k)) / static_cast<f32>(nT);
+                const f32 a1 = a0 + (0.65f * 2.0f * kPiF) / static_cast<f32>(nT);
+                const Vec3f p0{rIn * std::cos(a0), 0.0f, rIn * std::sin(a0)};
+                const Vec3f p1{rIn * std::cos(a1), eH - t, rIn * std::sin(a1)};
+                const Vec3f p2{rMid * std::cos(a1), 0.0f, rMid * std::sin(a1)};
+                const Vec3f p3{rMid * std::cos(a0), 0.0f, rMid * std::sin(a0)};
+                const u32 b0 = mb.addV(p0), b1 = mb.addV(p1), b2 = mb.addV(p2), b3 = mb.addV(p3);
+                const u32 t0 = mb.addV(p0 + Vec3f{0, t, 0}), t1 = mb.addV(p1 + Vec3f{0, t, 0});
+                const u32 t2 = mb.addV(p2 + Vec3f{0, t, 0}), t3 = mb.addV(p3 + Vec3f{0, t, 0});
+                mb.addQuad(t3, t2, t1, t0, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                mb.addQuad(b0, b1, b2, b3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                mb.addQuad(b0, t0, t1, b1, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                mb.addQuad(b1, t1, t2, b2, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                mb.addQuad(b3, b0, t0, t3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+            }
+        } else {
+            const auto& dim = findNearestDin(kDinWasher125, dMm);
+            const f32 rIn  = static_cast<f32>(dim.id * 0.5) * sc;
+            const f32 rOut = static_cast<f32>(dim.od * 0.5) * sc;
+            const f32 t    = static_cast<f32>(dim.t) * sc;
+            mb.addRevolvedWall(segs, rOut, 0.0f, rOut, t, false, false);
+            mb.addRevolvedWall(segs, rIn,  0.0f, rIn,  t, true,  false);
+            mb.addAnnulus(segs, rIn, rOut, t, true);
+            mb.addAnnulus(segs, rIn, rOut, 0.0f, false);
+        }
         mb.finalize(outMesh, "Washer " + desc.hardwareSize);
         return true;
     }
 
     case SplineShapeType::Bolt: {
-        // Exact DIN bolt with mounting plane at Y=0: head extends +Y, threaded shank extends -Y (length under head!)
+        // Exact DIN / ISO bolt with mounting plane strictly at Y=0!
         const f64 dMm = parseMetricDiameterMm(desc.hardwareSize, 6.0);
-        const auto& dim = findNearestDin(kDinBolts, dMm);
         const f32 sc = static_cast<f32>(desc.unitScale);
+        const std::string& ht = desc.hardwareType;
+        const bool isHex933   = (ht.find("933") != std::string::npos);
+        const bool isFlange   = (ht.find("6921") != std::string::npos);
+        const bool isCsk7991  = (ht.find("7991") != std::string::npos);
+        const bool isCsk965   = (ht.find("965") != std::string::npos);
+        const bool isCsk7982  = (ht.find("7982") != std::string::npos);
+        const bool isBtn7380  = (ht.find("7380") != std::string::npos);
+        const bool isPan7985  = (ht.find("7985") != std::string::npos);
+
+        const DinBoltRow& dim =
+            isHex933  ? findNearestDin(kDinBolt933, dMm) :
+            isFlange  ? findNearestDin(kDinBolt6921, dMm) :
+            isCsk7991 ? findNearestDin(kDinBolt7991, dMm) :
+            isCsk965  ? findNearestDin(kDinBolt965, dMm) :
+            isCsk7982 ? findNearestDin(kDinBolt7982, dMm) :
+            isBtn7380 ? findNearestDin(kIsoBolt7380, dMm) :
+            isPan7985 ? findNearestDin(kDinBolt7985, dMm) :
+                        findNearestDin(kDinBolt912, dMm);
+
         const f32 rShank = static_cast<f32>(dim.d * 0.5) * sc;
         const f32 len    = static_cast<f32>(std::max(desc.boltLength, dim.d * sc * 0.5));
-        const bool isHexHead = (desc.hardwareType.find("933") != std::string::npos ||
-                                desc.hardwareType.find("6921") != std::string::npos);
-        const bool isCsk     = (desc.hardwareType.find("7991") != std::string::npos ||
-                                desc.hardwareType.find("965") != std::string::npos);
+        const f32 chamf  = isCsk7982 ? std::min(rShank * 1.4f, len * 0.35f) : std::min(rShank * 0.25f, len * 0.15f);
+        const f32 tipR   = isCsk7982 ? (rShank * 0.12f) : (rShank * 0.8f);
 
-        // Shank (-len .. 0) with small end chamfer
-        const f32 chamf = std::min(rShank * 0.25f, len * 0.15f);
-        mb.addRevolvedWall(segs, rShank * 0.8f, -len, rShank, -len + chamf, false, false);
-        mb.addRevolvedWall(segs, rShank, -len + chamf, rShank, 0.0f, false, false);
-        mb.addDisk(segs, rShank * 0.8f, -len, false);
-
-        if (isHexHead) {
-            const f32 sFlats = static_cast<f32>(dim.headHex) * sc;
-            const f32 rHex   = sFlats / std::sqrt(3.0f);
-            const f32 hHead  = static_cast<f32>(dim.hHex) * sc;
-            mb.addHexToCircleCap(sFlats, rShank, 24u, 0.0f, false);
-            mb.addRevolvedWall(6u, rHex, 0.0f, rHex, hHead, false, true);
-            mb.addDisk(6u, rHex, hHead, true);
-        } else if (isCsk) {
-            const f32 rHead = static_cast<f32>(dim.headCyl * 1.18 * 0.5) * sc;
-            const f32 hHead = static_cast<f32>(dim.hCyl * 0.55) * sc;
-            mb.addRevolvedWall(segs, rShank, -hHead, rHead, 0.0f, false, false);
-            mb.addDisk(segs, rHead, 0.0f, true);
+        if (isCsk7991 || isCsk965 || isCsk7982) {
+            // Countersunk head flush at Y=0, cone descends to -hHead, shank down to -len
+            const f32 rHead = static_cast<f32>(dim.head * 0.5) * sc;
+            const f32 hHead = static_cast<f32>(dim.h) * sc;
+            const f32 shankTop = -hHead;
+            if (len > hHead + chamf) {
+                mb.addRevolvedWall(segs, tipR, -len, rShank, -len + chamf, false, false);
+                mb.addRevolvedWall(segs, rShank, -len + chamf, rShank, shankTop, false, false);
+                mb.addDisk(segs, tipR, -len, false);
+            }
+            mb.addRevolvedWall(segs, rShank, shankTop, rHead, 0.0f, false, false);
+            if (isCsk7991) {
+                const f32 rDrive = (static_cast<f32>(dim.drive) * sc) / std::sqrt(3.0f);
+                const f32 dDepth = static_cast<f32>(dim.depth) * sc;
+                mb.addHexSocketTop(segs, rHead, rDrive, 0.0f, std::min(dDepth, hHead * 0.9f));
+            } else {
+                // Phillips countersunk recess
+                const f32 rDrive = std::min(static_cast<f32>(dim.drive * 0.5) * sc, rHead * 0.85f);
+                const f32 dDepth = std::min(static_cast<f32>(dim.depth) * sc, hHead * 0.95f);
+                mb.addRevolvedWall(12u, rDrive * 0.25f, -dDepth, rDrive, 0.0f, true, false);
+                mb.addDisk(12u, rDrive * 0.25f, -dDepth, true);
+                mb.addAnnulus(segs, rDrive, rHead, 0.0f, true);
+            }
         } else {
-            // DIN 912 socket head cap screw with recessed hex socket!
-            const f32 rHead = static_cast<f32>(dim.headCyl * 0.5) * sc;
-            const f32 hHead = static_cast<f32>(dim.hCyl) * sc;
-            const f32 sDrive = static_cast<f32>(dim.driveHex) * sc;
-            const f32 rDrive = sDrive / std::sqrt(3.0f);
-            const f32 sockDepth = hHead * 0.5f;
-            mb.addAnnulus(segs, rShank, rHead, 0.0f, false);
-            mb.addRevolvedWall(segs, rHead, 0.0f, rHead, hHead, false, false);
-            mb.addRevolvedWall(6u, rDrive, hHead - sockDepth, rDrive, hHead, true, true);
-            mb.addDisk(6u, rDrive, hHead - sockDepth, true);
-            mb.addAnnulus(24u, std::min(rDrive, rHead * 0.95f), rHead, hHead, true);
+            // Standard shank (-len .. 0)
+            mb.addRevolvedWall(segs, tipR, -len, rShank, -len + chamf, false, false);
+            mb.addRevolvedWall(segs, rShank, -len + chamf, rShank, 0.0f, false, false);
+            mb.addDisk(segs, tipR, -len, false);
+
+            if (isHex933) {
+                const f32 sFlats = static_cast<f32>(dim.drive) * sc;
+                const f32 rHex   = sFlats / std::sqrt(3.0f);
+                const f32 hHead  = static_cast<f32>(dim.h) * sc;
+                mb.addHexToCircleCap(sFlats, rShank, 24u, 0.0f, false);
+                mb.addRevolvedWall(6u, rHex, 0.0f, rHex, hHead, false, true);
+                mb.addDisk(6u, rHex, hHead, true);
+            } else if (isFlange) {
+                const f32 rFlange = static_cast<f32>(dim.head * 0.5) * sc;
+                const f32 cFlange = static_cast<f32>(dim.depth) * sc;
+                const f32 sFlats  = static_cast<f32>(dim.drive) * sc;
+                const f32 rHex    = sFlats / std::sqrt(3.0f);
+                const f32 hHead   = static_cast<f32>(dim.h) * sc;
+                mb.addAnnulus(segs, rShank, rFlange, 0.0f, false);
+                mb.addRevolvedWall(segs, rFlange, 0.0f, rFlange, cFlange, false, false);
+                mb.addAnnulus(segs, rHex * 0.866f, rFlange, cFlange, true);
+                mb.addRevolvedWall(6u, rHex, cFlange, rHex, hHead, false, true);
+                mb.addDisk(6u, rHex, hHead, true);
+            } else if (isBtn7380 || isPan7985) {
+                const f32 rHead = static_cast<f32>(dim.head * 0.5) * sc;
+                const f32 hHead = static_cast<f32>(dim.h) * sc;
+                const f32 rDrive = isPan7985 ? (static_cast<f32>(dim.drive * 0.5) * sc)
+                                             : ((static_cast<f32>(dim.drive) * sc) / std::sqrt(3.0f));
+                const f32 dDepth = static_cast<f32>(dim.depth) * sc;
+                mb.addAnnulus(segs, rShank, rHead, 0.0f, false);
+                mb.addDomedHeadWithSocket(segs, rHead, hHead, rDrive, dDepth, isPan7985);
+            } else {
+                // DIN 912 socket head cap screw with exact hex socket depth!
+                const f32 rHead  = static_cast<f32>(dim.head * 0.5) * sc;
+                const f32 hHead  = static_cast<f32>(dim.h) * sc;
+                const f32 rDrive = (static_cast<f32>(dim.drive) * sc) / std::sqrt(3.0f);
+                const f32 dDepth = static_cast<f32>(dim.depth) * sc;
+                mb.addAnnulus(segs, rShank, rHead, 0.0f, false);
+                mb.addRevolvedWall(segs, rHead, 0.0f, rHead, hHead, false, false);
+                mb.addHexSocketTop(segs, rHead, rDrive, hHead, std::min(dDepth, hHead * 0.85f));
+            }
         }
         mb.finalize(outMesh, "Bolt " + desc.hardwareSize);
         return true;
@@ -589,9 +1120,15 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     outCage.approxAngle = std::clamp(desc.approxAngleDeg, 2.0, 60.0);
 
     switch (desc.shape) {
-    case SplineShapeType::Square:
-        outCage = spline_edit::makeSquareSpline(std::max(desc.side1, 1e-5), std::max(desc.side2, 1e-5), 0.0, 2);
+    case SplineShapeType::Square: {
+        // Frame authored origin: Square minimum corner at (0, 0, 0) -> [0..side1] x [0..side2]!
+        const f64 w = std::max(desc.side1, 1e-5);
+        const f64 h = std::max(desc.side2, 1e-5);
+        outCage = spline_edit::makeSquareSpline(w, h, 0.0, 2);
+        const Vec3d shift{0.5 * w, 0.5 * h, 0.0};
+        for (auto& v : outCage.vertices) v.pos = v.pos + shift;
         return true;
+    }
 
     case SplineShapeType::Circle:
         outCage = spline_edit::makeCircleSpline(std::max(desc.diameter * 0.5, 1e-5), 2);
@@ -602,27 +1139,42 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
         return true;
 
     case SplineShapeType::Helix: {
+        // Frame authored origin: Helix first point at (0, 0, 0)!
+        // Exact cubic Bezier quarter-turn arc handles (matching index.html helix formula).
         const f64 r0 = std::max(desc.startDiameter * 0.5, 1e-5);
         const f64 r1 = std::max(desc.endDiameter * 0.5, 1e-5);
-        const f64 turns = std::clamp(desc.turns, 0.25, 64.0);
-        const f64 height = desc.pitch * turns;
-        const u32 totalPts = std::clamp<u32>(static_cast<u32>(std::ceil(turns * 12.0)), 8u, 512u);
+        const f64 turns = std::clamp(desc.turns, 0.01, 64.0);
+        const f64 pitch = std::max(desc.pitch, 0.0);
+        const f64 totalAng = 2.0 * kPiD * turns;
+        const u32 segCount = std::clamp<u32>(static_cast<u32>(std::ceil(4.0 * turns)), 1u, 512u);
+        const f64 drDa = (r1 - r0) / std::max(totalAng, 1e-9);
+        const f64 dyDa = pitch / (2.0 * kPiD);
+
         SplineSequence seq{};
         seq.id = "q0"; seq.closed = false; seq.first = 0;
-        for (u32 i = 0; i <= totalPts; ++i) {
-            const f64 u = static_cast<f64>(i) / static_cast<f64>(totalPts);
-            const f64 ang = u * turns * 2.0 * kPiD;
+        const Vec3d firstPt{r0, 0.0, 0.0};
+        for (u32 i = 0; i <= segCount; ++i) {
+            const f64 u = static_cast<f64>(i) / static_cast<f64>(segCount);
+            const f64 ang = totalAng * u;
             const f64 r = r0 + (r1 - r0) * u;
-            outCage.vertices.push_back({"v" + std::to_string(i), {r * std::cos(ang), u * height, r * std::sin(ang)}});
+            const Vec3d raw{r * std::cos(ang), u * pitch * turns, r * std::sin(ang)};
+            outCage.vertices.push_back({"v" + std::to_string(i), raw - firstPt});
         }
-        for (u32 i = 0; i < totalPts; ++i) {
-            const Vec3d p0 = outCage.vertices[i].pos;
-            const Vec3d p1 = outCage.vertices[i + 1].pos;
-            const Vec3d d = (p1 - p0) * (1.0 / 3.0);
+        for (u32 i = 0; i < segCount; ++i) {
+            const f64 u0 = static_cast<f64>(i) / static_cast<f64>(segCount);
+            const f64 u1 = static_cast<f64>(i + 1u) / static_cast<f64>(segCount);
+            const f64 a0 = totalAng * u0, a1 = totalAng * u1;
+            const f64 da = a1 - a0;
+            const f64 ra = r0 + (r1 - r0) * u0;
+            const f64 rb = r0 + (r1 - r0) * u1;
+            const f64 m  = (4.0 / 3.0) * std::tan(da * 0.25);
+            const f64 c0 = std::cos(a0), s0 = std::sin(a0);
+            const f64 c1 = std::cos(a1), s1 = std::sin(a1);
             SplineSegment s{};
             s.id = "e" + std::to_string(i);
-            s.a = i; s.b = i + 1;
-            s.ha = d; s.hb = -d;
+            s.a = i; s.b = i + 1u;
+            s.ha = {(drDa * c0 - ra * s0) * m,  dyDa * da / 3.0, (drDa * s0 + ra * c0) * m};
+            s.hb = {-(drDa * c1 - rb * s1) * m, -dyDa * da / 3.0, -(drDa * s1 + rb * c1) * m};
             s.sequence = seq.id;
             s.hasSoft = true; s.soft = true;
             seq.segments.push_back(i);
@@ -634,118 +1186,240 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     }
 
     case SplineShapeType::Gear: {
-        // Involute spur gear 2D closed profile (with optional circular center bore!)
-        const u32 z = std::clamp(desc.teeth, 5u, 200u);
-        const f64 m = std::max(desc.moduleMm * desc.unitScale, 1e-5);
-        const f64 rp = 0.5 * m * static_cast<f64>(z); // pitch radius
-        const f64 ra = rp + m;                         // addendum (tip)
-        const f64 rf = std::max(rp - 1.25 * m, m * 0.4); // dedendum (root)
-        const f64 pitchAng = 2.0 * kPiD / static_cast<f64>(z);
+        // Exact 20° pressure-angle mathematical involute spur gear with cubic Bezier flanks & arcs
+        // (direct port of index.html FrameSpline gear builder!).
+        const u32 z = std::clamp(desc.teeth, 4u, 200u);
+        const f64 m = std::max(desc.moduleMm * desc.unitScale, 1e-6);
+        const f64 alpha = 20.0 * (kPiD / 180.0);
+        const f64 pitchAng = (2.0 * kPiD) / static_cast<f64>(z);
+        const f64 rp = 0.5 * m * static_cast<f64>(z);
+        const f64 rb = rp * std::cos(alpha);
+        const f64 ra = rp + m;
+        const f64 rf = std::max(0.05 * m, rp - 1.25 * m);
+        const f64 rootT = std::sqrt(std::max(0.0, (rf / rb) * (rf / rb) - 1.0));
+        const f64 tipT  = std::sqrt(std::max(0.0, (ra / rb) * (ra / rb) - 1.0));
+        const f64 invA  = std::tan(alpha) - alpha;
+        const f64 halfToothAng = kPiD / (2.0 * static_cast<f64>(z));
 
-        std::vector<Vec3d> toothPts;
-        toothPts.reserve(static_cast<size_t>(z) * 6u);
-        for (u32 i = 0; i < z; ++i) {
-            const f64 baseA = static_cast<f64>(i) * pitchAng;
-            const f64 a0 = baseA - 0.34 * pitchAng;
-            const f64 a1 = baseA - 0.25 * pitchAng;
-            const f64 a2 = baseA - 0.14 * pitchAng;
-            const f64 a3 = baseA + 0.14 * pitchAng;
-            const f64 a4 = baseA + 0.25 * pitchAng;
-            const f64 a5 = baseA + 0.34 * pitchAng;
-            toothPts.push_back({rf * std::cos(a0), rf * std::sin(a0), 0.0});
-            toothPts.push_back({rp * std::cos(a1), rp * std::sin(a1), 0.0});
-            toothPts.push_back({ra * std::cos(a2), ra * std::sin(a2), 0.0});
-            toothPts.push_back({ra * std::cos(a3), ra * std::sin(a3), 0.0});
-            toothPts.push_back({rp * std::cos(a4), rp * std::sin(a4), 0.0});
-            toothPts.push_back({rf * std::cos(a5), rf * std::sin(a5), 0.0});
-        }
-        appendClosedLoopToCage(outCage, toothPts);
-
-        const f64 boreR = desc.boreDiameter * 0.5;
-        if (boreR > 1e-5 && boreR < rf * 0.85) {
-            const u32 bSegs = 24u;
-            std::vector<Vec3d> borePts;
-            borePts.reserve(bSegs);
-            for (u32 i = 0; i < bSegs; ++i) {
-                // Opposite winding for hole contour
-                const f64 a = -2.0 * kPiD * static_cast<f64>(i) / static_cast<f64>(bSegs);
-                borePts.push_back({boreR * std::cos(a), boreR * std::sin(a), 0.0});
+        auto rot2 = [](Vec3d p, f64 ang) -> Vec3d {
+            const f64 c = std::cos(ang), s = std::sin(ang);
+            return {p.x * c - p.y * s, p.x * s + p.y * c, 0.0};
+        };
+        auto involutePt = [&](f64 t, f64 side, f64 rot) -> Vec3d {
+            const Vec3d raw{rb * (std::cos(t) + t * std::sin(t)),
+                            rb * (std::sin(t) - t * std::cos(t)), 0.0};
+            const Vec3d s = rot2(raw, -halfToothAng - invA);
+            const Vec3d o = (side < 0.0) ? s : Vec3d{s.x, -s.y, 0.0};
+            return rot2(o, rot);
+        };
+        auto involuteDeriv = [&](f64 t, f64 side, f64 rot) -> Vec3d {
+            const Vec3d v = rot2({rb * t * std::cos(t), rb * t * std::sin(t), 0.0}, -halfToothAng - invA);
+            return rot2((side < 0.0) ? v : Vec3d{v.x, -v.y, 0.0}, rot);
+        };
+        auto evalCubic = [](const CubicSpan& c, f64 u) -> Vec3d {
+            const f64 om = 1.0 - u;
+            return c.p0 * (om * om * om) + c.p1 * (3.0 * om * om * u) +
+                   c.p2 * (3.0 * om * u * u) + c.p3 * (u * u * u);
+        };
+        auto fitFlank = [&](f64 side, f64 rot) -> std::vector<CubicSpan> {
+            std::vector<CubicSpan> curves;
+            auto recurse = [&](auto& self, f64 ta, f64 tb, int depth) -> void {
+                const Vec3d a = involutePt(ta, side, rot);
+                const Vec3d b = involutePt(tb, side, rot);
+                const Vec3d da = involuteDeriv(ta, side, rot);
+                const Vec3d db = involuteDeriv(tb, side, rot);
+                const f64 step = (tb - ta) / 3.0;
+                const CubicSpan cp{a, a + da * step, b - db * step, b, true};
+                f64 maxErr = 0.0;
+                for (f64 u : {0.125, 0.25, 0.5, 0.75, 0.875}) {
+                    maxErr = std::max(maxErr, length(evalCubic(cp, u) - involutePt(ta + (tb - ta) * u, side, rot)));
+                }
+                if (maxErr > m * 0.008 && depth < 8) {
+                    const f64 mid = 0.5 * (ta + tb);
+                    self(self, ta, mid, depth + 1);
+                    self(self, mid, tb, depth + 1);
+                } else {
+                    curves.push_back(cp);
+                }
+            };
+            const f64 pitchT = std::tan(alpha);
+            if (rootT < pitchT && pitchT < tipT) {
+                recurse(recurse, rootT, pitchT, 0);
+                recurse(recurse, pitchT, tipT, 0);
+            } else {
+                recurse(recurse, rootT, tipT, 0);
             }
-            appendClosedLoopToCage(outCage, borePts);
+            return curves;
+        };
+
+        std::vector<CubicSpan> spans;
+        spans.reserve(static_cast<size_t>(z) * 8u);
+        for (u32 i = 0; i < z; ++i) {
+            const f64 rot = static_cast<f64>(i) * pitchAng;
+            const Vec3d pRootL = involutePt(rootT, -1.0, rot);
+            const Vec3d pTipL  = involutePt(tipT,  -1.0, rot);
+            const Vec3d pTipR  = involutePt(tipT,  +1.0, rot);
+            const Vec3d pRootR = involutePt(rootT, +1.0, rot);
+            const f64 aRootL = std::atan2(pRootL.y, pRootL.x);
+            const f64 aRootR = std::atan2(pRootR.y, pRootR.x);
+            const Vec3d hL{rf * std::cos(aRootL), rf * std::sin(aRootL), 0.0};
+            const Vec3d hR{rf * std::cos(aRootR), rf * std::sin(aRootR), 0.0};
+
+            if (length(hL - pRootL) > 1e-9) spans.push_back({hL, hL, pRootL, pRootL, false});
+            auto leftFlank = fitFlank(-1.0, rot);
+            spans.insert(spans.end(), leftFlank.begin(), leftFlank.end());
+
+            f64 aTipL = std::atan2(pTipL.y, pTipL.x);
+            f64 aTipR = std::atan2(pTipR.y, pTipR.x);
+            while (aTipR < aTipL) aTipR += 2.0 * kPiD;
+            spans.push_back(makeCircularArcSpan(ra, aTipL, aTipR));
+
+            auto rightFlank = fitFlank(+1.0, rot);
+            for (auto it = rightFlank.rbegin(); it != rightFlank.rend(); ++it) {
+                spans.push_back({it->p3, it->p2, it->p1, it->p0, true});
+            }
+            if (length(pRootR - hR) > 1e-9) spans.push_back({pRootR, pRootR, hR, hR, false});
+
+            const Vec3d nextRootL = involutePt(rootT, -1.0, rot + pitchAng);
+            f64 aNext = std::atan2(nextRootL.y, nextRootL.x);
+            f64 aCur  = std::atan2(hR.y, hR.x);
+            while (aNext < aCur) aNext += 2.0 * kPiD;
+            spans.push_back(makeCircularArcSpan(rf, aCur, aNext));
         }
+        appendCubicSpansClosedLoop(outCage, spans);
+
+        const f64 boreR = std::min(std::max(0.0, desc.boreDiameter * 0.5), 0.99 * rf);
+        if (boreR > 1e-5) appendCircularHoleLoop(outCage, boreR);
         return true;
     }
 
     case SplineShapeType::Pulley: {
-        // Timing belt pulley (GT2=2mm, GT3=3mm, GT5=5mm, H3M=3mm, H5M=5mm)
-        f64 pitchMm = 2.0;
-        if (desc.pulleyProfile == "GT3" || desc.pulleyProfile == "H3M") pitchMm = 3.0;
-        else if (desc.pulleyProfile == "GT5" || desc.pulleyProfile == "H5M") pitchMm = 5.0;
+        // Exact GT2 / GT3 / GT5 / H3M / H5M timing pulley using index.html Je profiles
+        const auto prof = getPulleyProfile(desc.pulleyProfile);
         const u32 z = std::clamp(desc.teeth, 8u, 200u);
-        const f64 pitch = pitchMm * desc.unitScale;
-        const f64 rp = (static_cast<f64>(z) * pitch) / (2.0 * kPiD);
-        const f64 rOut = rp - 0.12 * pitch;
-        const f64 rIn  = std::max(rOut - 0.38 * pitch, pitch * 0.25);
-        const f64 pitchAng = 2.0 * kPiD / static_cast<f64>(z);
+        const f64 sc = desc.unitScale;
+        const f64 pitchAng = (2.0 * kPiD) / static_cast<f64>(z);
+        const f64 pitchDiam = (static_cast<f64>(z) * prof.pitch) / kPiD;
+        const f64 rOuter = 0.5 * std::max(0.2, pitchDiam - 2.0 * prof.pld);
+        const f64 halfMouth = std::abs(prof.pts[0].x);
+        const f64 uRad = std::sqrt(std::max(rOuter * rOuter - halfMouth * halfMouth, rOuter * rOuter * 1e-4));
 
-        std::vector<Vec3d> pts;
-        pts.reserve(static_cast<size_t>(z) * 4u);
+        // Map local tooth (x, depth) onto polar tooth position at angle theta, scaled to scene units
+        auto mapPt = [&](Vec2d lp, f64 theta) -> Vec3d {
+            const f64 c = std::cos(theta), s = std::sin(theta);
+            const f64 rad = uRad - lp.y;
+            return {(c * rad - s * lp.x) * sc, (s * rad + c * lp.x) * sc, 0.0};
+        };
+
+        // Compress half-profile into smooth Catmull-Rom-derived cubic spans (symmetric left & right)
+        f64 maxDepth = 0.0;
+        for (size_t k = 0; k < prof.count; ++k) maxDepth = std::max(maxDepth, prof.pts[k].y);
+        // Pick 5 key samples across full symmetric valley (0, 25%, 50% bottom, 75%, 100%)
+        const size_t nP = prof.count;
+        const std::array<size_t, 5> keyIdx = {
+            0,
+            nP / 4,
+            nP / 2,
+            (nP * 3) / 4,
+            nP - 1
+        };
+
+        std::vector<CubicSpan> spans;
+        spans.reserve(static_cast<size_t>(z) * 5u);
         for (u32 i = 0; i < z; ++i) {
-            const f64 baseA = static_cast<f64>(i) * pitchAng;
-            pts.push_back({rOut * std::cos(baseA - 0.26 * pitchAng), rOut * std::sin(baseA - 0.26 * pitchAng), 0.0});
-            pts.push_back({rIn  * std::cos(baseA - 0.18 * pitchAng), rIn  * std::sin(baseA - 0.18 * pitchAng), 0.0});
-            pts.push_back({rIn  * std::cos(baseA + 0.18 * pitchAng), rIn  * std::sin(baseA + 0.18 * pitchAng), 0.0});
-            pts.push_back({rOut * std::cos(baseA + 0.26 * pitchAng), rOut * std::sin(baseA + 0.26 * pitchAng), 0.0});
-        }
-        appendClosedLoopToCage(outCage, pts);
-
-        const f64 boreR = desc.boreDiameter * 0.5;
-        if (boreR > 1e-5 && boreR < rIn * 0.85) {
-            const u32 bSegs = 24u;
-            std::vector<Vec3d> borePts;
-            for (u32 i = 0; i < bSegs; ++i) {
-                const f64 a = -2.0 * kPiD * static_cast<f64>(i) / static_cast<f64>(bSegs);
-                borePts.push_back({boreR * std::cos(a), boreR * std::sin(a), 0.0});
+            const f64 theta = static_cast<f64>(i) * pitchAng;
+            Vec3d kp[5];
+            for (int k = 0; k < 5; ++k) kp[k] = mapPt(prof.pts[keyIdx[k]], theta);
+            for (int k = 0; k < 4; ++k) {
+                const Vec3d pPrev = (k > 0) ? kp[k - 1] : mapPt({prof.pts[0].x - 0.15 * prof.pitch, 0.0}, theta);
+                const Vec3d pNext = (k + 2 < 5) ? kp[k + 2] : mapPt({prof.pts[nP - 1].x + 0.15 * prof.pitch, 0.0}, theta);
+                const Vec3d t0 = (kp[k + 1] - pPrev) * (1.0 / 6.0);
+                const Vec3d t1 = (pNext - kp[k]) * (1.0 / 6.0);
+                spans.push_back({kp[k], kp[k] + t0, kp[k + 1] - t1, kp[k + 1], true});
             }
-            appendClosedLoopToCage(outCage, borePts);
+            // Outer circular land arc to next tooth mouth
+            const Vec3d pEnd  = kp[4];
+            const Vec3d pNext = mapPt(prof.pts[0], theta + pitchAng);
+            f64 a0 = std::atan2(pEnd.y, pEnd.x);
+            f64 a1 = std::atan2(pNext.y, pNext.x);
+            while (a1 < a0) a1 += 2.0 * kPiD;
+            spans.push_back(makeCircularArcSpan(rOuter * sc, a0, a1));
         }
+        appendCubicSpansClosedLoop(outCage, spans);
+
+        const f64 rRoot = std::max(0.01, uRad - maxDepth) * sc;
+        const f64 boreR = std::min(std::max(0.0, desc.boreDiameter * 0.5), 0.99 * rRoot);
+        if (boreR > 1e-5) appendCircularHoleLoop(outCage, boreR);
         return true;
     }
 
     case SplineShapeType::Text: {
-        // Thickened closed outline strokes at baseline Y=0, left X=0 (exact Frame Text origin!)
-        const std::string& txt = desc.text.empty() ? std::string("Text") : desc.text;
-        const f64 H = std::max(desc.textHeight, 1e-4);
-        const f64 halfW = H * 0.065;
-        const f64 advance = H * 0.82;
-        f64 cursorX = 0.0;
-        f64 cursorY = 0.0;
-        std::vector<StrokeSeg> strokes;
-        for (char ch : txt) {
-            if (ch == '\n') { cursorX = 0.0; cursorY -= H * 1.35; continue; }
-            if (ch == ' ')  { cursorX += advance * 0.65; continue; }
-            getGlyphStrokes(ch, strokes);
-            for (const auto& s : strokes) {
-                const Vec2d p0{cursorX + static_cast<f64>(s.x0) * H, cursorY + static_cast<f64>(s.y0) * H};
-                const Vec2d p1{cursorX + static_cast<f64>(s.x1) * H, cursorY + static_cast<f64>(s.y1) * H};
-                const Vec2d d{p1.x - p0.x, p1.y - p0.y};
-                const f64 l = std::hypot(d.x, d.y);
-                if (l < 1e-9) continue;
-                const Vec2d t{d.x / l, d.y / l};
-                const Vec2d n{-t.y * halfW, t.x * halfW};
-                const Vec2d e{t.x * (halfW * 0.45), t.y * (halfW * 0.45)};
-                std::vector<Vec3d> quad = {
-                    {p0.x - e.x - n.x, p0.y - e.y - n.y, 0.0},
-                    {p1.x + e.x - n.x, p1.y + e.y - n.y, 0.0},
-                    {p1.x + e.x + n.x, p1.y + e.y + n.y, 0.0},
-                    {p0.x - e.x + n.x, p0.y - e.y + n.y, 0.0},
-                };
-                appendClosedLoopToCage(outCage, quad);
+        // Exact embedded Droid Sans cubic Bezier vector font (591 glyphs: Latin, Cyrillic, Greek, math!)
+        // Frame authored origin: first-line left baseline at (0, 0, 0)!
+        const auto& font = embeddedFont();
+        const std::string& rawTxt = desc.text.empty() ? std::string("Text") : desc.text;
+        const std::vector<u32> cps = decodeUtf8Codepoints(rawTxt);
+        const f64 scale = std::max(desc.textHeight, 1e-4) / 100.0; // Native font cap height = 100 mm
+        const f64 lineH = embedded_font::kLineHeight;
+        const f64 baseY = -embedded_font::kBaseline; // Shifts glyph baseline from -49.3 to Y = 0!
+
+        auto findGlyph = [&](u32 cp) -> const FontGlyph* {
+            if (auto it = font.glyphs.find(cp); it != font.glyphs.end()) return &it->second;
+            if (auto it = font.glyphs.find(static_cast<u32>('?')); it != font.glyphs.end()) return &it->second;
+            return nullptr;
+        };
+
+        f64 x = 0.0;
+        f64 y = baseY;
+        for (u32 cp : cps) {
+            if (cp == '\r') continue;
+            if (cp == '\n') {
+                x = 0.0;
+                y -= lineH;
+                continue;
             }
-            cursorX += advance;
+            const FontGlyph* g = findGlyph(cp);
+            if (!g) continue;
+            const f64 dx = x + 0.5 * g->advance;
+            for (u32 ci : g->contourIndices) {
+                const auto& ctr = font.contours[ci];
+                if (ctr.size() < 2) continue;
+                const u32 baseV  = static_cast<u32>(outCage.vertices.size());
+                const u32 baseS  = static_cast<u32>(outCage.segments.size());
+                const u32 seqIdx = static_cast<u32>(outCage.sequences.size());
+                SplineSequence seq{};
+                seq.id     = "q" + std::to_string(seqIdx);
+                seq.closed = true;
+                seq.first  = baseV;
+                for (size_t k = 0; k < ctr.size(); ++k) {
+                    const Vec3d p{(ctr[k].point.x + dx) * scale,
+                                  (ctr[k].point.y + y) * scale,
+                                  ctr[k].point.z * scale};
+                    outCage.vertices.push_back({"v" + std::to_string(baseV + k), p});
+                }
+                for (size_t k = 0; k < ctr.size(); ++k) {
+                    const u32 a = baseV + static_cast<u32>(k);
+                    const u32 b = baseV + static_cast<u32>((k + 1) % ctr.size());
+                    SplineSegment s{};
+                    s.id       = "e" + std::to_string(baseS + k);
+                    s.a        = a;
+                    s.b        = b;
+                    s.ha       = ctr[k].ha * scale;
+                    s.hb       = ctr[k].hb * scale;
+                    s.sequence = seq.id;
+                    if (ctr[k].soft) { s.hasSoft = true; s.soft = true; }
+                    seq.segments.push_back(static_cast<u32>(outCage.segments.size()));
+                    outCage.segments.push_back(std::move(s));
+                }
+                outCage.sequences.push_back(std::move(seq));
+            }
+            x += g->advance;
         }
+        outCage.nextId = static_cast<u32>(outCage.vertices.size() + outCage.segments.size() + 1);
         if (outCage.vertices.empty()) {
-            outCage = spline_edit::makeSquareSpline(H * 0.5, H, 0.0, 2);
+            const f64 h = std::max(desc.textHeight, 1e-4);
+            outCage = spline_edit::makeSquareSpline(h * 0.5, h, 0.0, 2);
+            for (auto& v : outCage.vertices) v.pos = v.pos + Vec3d{h * 0.25, h * 0.5, 0.0};
         }
         return true;
     }
@@ -792,7 +1466,7 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     d.side1          = 100.0 * mmToSceneScale;
     d.side2          = 100.0 * mmToSceneScale;
     d.diameter       = 100.0 * mmToSceneScale;
-    d.textHeight     =  40.0 * mmToSceneScale;
+    d.textHeight     = 100.0 * mmToSceneScale;
     d.startDiameter  =  20.0 * mmToSceneScale;
     d.endDiameter    =  20.0 * mmToSceneScale;
     d.pitch          =  10.0 * mmToSceneScale;
@@ -803,11 +1477,13 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     if (auto v = blob.findNumberParam("diameter"))            d.diameter = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("faces"))               d.faces = static_cast<u32>(std::clamp(std::lround(*v), 3l, 64l));
     if (auto s = blob.findStringParam("text"))                d.text = *s;
+    if (auto v = blob.findNumberParam("text height"))         d.textHeight = (*v) * mmToSceneScale;
+    else if (auto v2 = blob.findNumberParam("height"))        d.textHeight = (*v2) * mmToSceneScale;
     if (auto v = blob.findNumberParam("start diameter"))      d.startDiameter = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("end diameter"))        d.endDiameter = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("pitch"))               d.pitch = (*v) * mmToSceneScale;
     if (auto v = blob.findNumberParam("turns"))               d.turns = *v;
-    if (auto v = blob.findNumberParam("teeth"))               d.teeth = static_cast<u32>(std::clamp(std::lround(*v), 5l, 200l));
+    if (auto v = blob.findNumberParam("teeth"))               d.teeth = static_cast<u32>(std::clamp(std::lround(*v), 4l, 200l));
     if (auto v = blob.findNumberParam("module"))              d.moduleMm = *v;
     if (auto v = blob.findNumberParam("bore diameter"))       d.boreDiameter = (*v) * mmToSceneScale;
     if (auto s = blob.findStringParam("profile"))             d.pulleyProfile = *s;
@@ -880,6 +1556,7 @@ SplineAuthoringBlob paramSplineToSplineBlob(const ParamSplineDesc& desc, f64 sce
         break;
     case SplineShapeType::Text:
         b.params.push_back({"text", desc.text});
+        b.params.push_back({"text height", desc.textHeight * sceneToMmScale});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Helix:

@@ -25,6 +25,8 @@ struct WindowInputState {
     bool leftJustReleased   = false;
     bool leftClicked        = false; // True on completed non-drag release
     bool leftDoubleClicked  = false;
+    bool rightJustPressed   = false;
+    bool rightJustReleased  = false;
     bool rightClicked       = false;
     bool middleJustPressed  = false;
     bool middleJustReleased = false;
@@ -37,7 +39,7 @@ struct WindowInputState {
     bool dragged            = false;
     u32  keyPressed         = 0;     // Virtual key pressed this frame (0 if none)
     u32  keyReleased        = 0;     // Virtual key released this frame (0 if none)
-    std::string textInput;           // Characters received via WM_CHAR this frame
+    std::string textInput;           // UTF-8 characters received via WM_CHAR this frame
     std::vector<std::filesystem::path> droppedFiles; // Drag-and-drop files via WM_DROPFILES
 
     void beginFrame() {
@@ -48,6 +50,8 @@ struct WindowInputState {
         leftJustReleased   = false;
         leftClicked        = false;
         leftDoubleClicked  = false;
+        rightJustPressed   = false;
+        rightJustReleased  = false;
         rightClicked       = false;
         middleJustPressed  = false;
         middleJustReleased = false;
@@ -106,6 +110,7 @@ public:
                                       const wchar_t* filter, const wchar_t* defExt,
                                       const std::wstring& defaultName, const wchar_t* title = L"Save File");
     static bool copyTextToClipboard(HWND owner, const std::string& utf8);
+    static bool readTextFromClipboard(HWND owner, std::string& outUtf8);
     static bool showOpenTextureDialog(HWND owner, std::filesystem::path& outPath);
     static bool showOpenHdriDialog(HWND owner, std::filesystem::path& outPath);
 
@@ -132,6 +137,7 @@ private:
     bool closed_           = false;
     bool pointerLocked_    = false;
     bool rawMouseReg_      = false;
+    wchar_t highSurrogate_ = 0;
 
     WindowInputState input_{};
 };

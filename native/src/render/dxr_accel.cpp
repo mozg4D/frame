@@ -145,9 +145,9 @@ bool DxrAccelManager::buildBlasFromMeshes(std::span<const MeshletizedMesh> meshe
             const GpuMeshlet& ml = m.meshlets[mlIdx];
             for (u32 t = 0; t < ml.triangleCount; ++t) {
                 const u32 packed = m.meshletTriangles[ml.triangleOffset + t];
-                const u32 v0 = m.meshletVertices[ml.vertexOffset + (packed & 0xFFu)];
-                const u32 v1 = m.meshletVertices[ml.vertexOffset + ((packed >> 8u) & 0xFFu)];
-                const u32 v2 = m.meshletVertices[ml.vertexOffset + ((packed >> 16u) & 0xFFu)];
+                const u32 v0 = m.meshletVertices[ml.vertexOffset + (packed & kTriIdxMask)];
+                const u32 v1 = m.meshletVertices[ml.vertexOffset + ((packed >> 8u) & kTriIdxMask)];
+                const u32 v2 = m.meshletVertices[ml.vertexOffset + ((packed >> 16u) & kTriIdxMask)];
                 const u8  ms = static_cast<u8>((packed >> 24u) & 0xFFu);
                 allIndices.push_back(v0);
                 allIndices.push_back(v1);

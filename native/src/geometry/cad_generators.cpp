@@ -398,37 +398,58 @@ bool generateExtrude(const SplineCageData& profileCage,
         }
     }
 
-    // Build cross-section Z/inset rings along extrusion depth
-    const f64 depthAbs = std::max(std::abs(params.depth), 1e-4);
+    // Build cross-section Z/inset rings along extrusion depth (supports independent start/end fillets & custom dir!)
+    const Vec3d extrudeDir = (params.hasCustomDir && length(params.customDir) > 1e-8)
+                                 ? normalize(params.customDir)
+                                 : normal;
+    const f64 depthAbs  = std::max(std::abs(params.depth), 1e-4);
     const f64 depthSign = params.depth >= 0.0 ? 1.0 : -1.0;
-    const f64 maxBevel = std::min(depthAbs * 0.45, std::sqrt(oriented[0].absArea) * 0.25);
-    const f64 bev = std::clamp(params.bevelSize, 0.0, maxBevel);
-    const u32 bevSegs = (bev > 1e-5) ? std::clamp(params.bevelSegments, 1u, 8u) : 0u;
+    const f64 maxBevel  = std::min(depthAbs * 0.45, std::sqrt(oriented[0].absArea) * 0.25);
+
+    const f64 rawStartBev = (params.startBevelSize >= 0.0) ? params.startBevelSize : params.bevelSize;
+    const f64 rawEndBev   = (params.endBevelSize   >= 0.0) ? params.endBevelSize   : params.bevelSize;
+    f64 startBev = params.capStart ? std::clamp(rawStartBev, 0.0, maxBevel) : 0.0;
+    f64 endBev   = params.capEnd   ? std::clamp(rawEndBev,   0.0, maxBevel) : 0.0;
+    if (startBev + endBev > depthAbs * 0.90) {
+        const f64 s = (depthAbs * 0.90) / std::max(startBev + endBev, 1e-9);
+        startBev *= s;
+        endBev   *= s;
+    }
+    const u32 roundSegs = std::clamp(params.bevelSegments, 1u, 8u);
+    const u32 startSegs = (startBev > 1e-5) ? (params.startBevelRound ? roundSegs : 1u) : 0u;
+    const u32 endSegs   = (endBev   > 1e-5) ? (params.endBevelRound   ? roundSegs : 1u) : 0u;
 
     struct RingSpec { f64 z; f64 inset; };
     std::vector<RingSpec> rings;
-    if (bevSegs == 0) {
+    if (startSegs == 0u) {
         rings.push_back({0.0, 0.0});
-        rings.push_back({depthAbs, 0.0});
     } else {
-        // Start bevel: z from 0 to bev, inset from bev down to 0 (quarter circle!)
-        for (u32 k = 0; k <= bevSegs; ++k) {
-            const f64 ang = (0.5 * kPiD) * (static_cast<f64>(k) / static_cast<f64>(bevSegs));
-            const f64 z   = bev * (1.0 - std::cos(ang));
-            const f64 ins = bev * (1.0 - std::sin(ang));
+        for (u32 k = 0; k <= startSegs; ++k) {
+            const f64 t   = static_cast<f64>(k) / static_cast<f64>(startSegs);
+            const f64 ang = (0.5 * kPiD) * t;
+            const f64 z   = params.startBevelRound ? (startBev * (1.0 - std::cos(ang))) : (startBev * t);
+            const f64 ins = params.startBevelRound ? (startBev * (1.0 - std::sin(ang))) : (startBev * (1.0 - t));
             rings.push_back({z, ins});
         }
-        // End bevel: z from depthAbs - bev to depthAbs, inset from 0 up to bev
-        for (u32 k = 0; k <= bevSegs; ++k) {
-            const f64 ang = (0.5 * kPiD) * (static_cast<f64>(k) / static_cast<f64>(bevSegs));
-            const f64 z   = (depthAbs - bev) + bev * std::sin(ang);
-            const f64 ins = bev * (1.0 - std::cos(ang));
-            rings.push_back({z, ins});
+    }
+    if (endSegs == 0u) {
+        rings.push_back({depthAbs, 0.0});
+    } else {
+        for (u32 k = 0; k <= endSegs; ++k) {
+            const f64 t   = static_cast<f64>(k) / static_cast<f64>(endSegs);
+            const f64 ang = (0.5 * kPiD) * t;
+            const f64 z   = params.endBevelRound ? ((depthAbs - endBev) + endBev * std::sin(ang))
+                                                 : ((depthAbs - endBev) + endBev * t);
+            const f64 ins = params.endBevelRound ? (endBev * (1.0 - std::cos(ang))) : (endBev * t);
+            // Avoid zero-length duplicate ring when startBev + endBev == depthAbs
+            if (rings.empty() || std::abs(z - rings.back().z) > 1e-7 || std::abs(ins - rings.back().inset) > 1e-7) {
+                rings.push_back({z, ins});
+            }
         }
     }
 
     auto toWorld3D = [&](Vec2d p2, f64 z) -> Vec3f {
-        const Vec3d p = origin + uAxis * p2.x + vAxis * p2.y + normal * (z * depthSign);
+        const Vec3d p = origin + uAxis * p2.x + vAxis * p2.y + extrudeDir * (z * depthSign);
         return p.toFloat();
     };
 
@@ -679,6 +700,10 @@ bool generateSweep(const SplineCageData& profileCage,
     // Project profile(s) into local 2D cross-section coordinates
     Vec3d profOrig{}, profU{}, profV{}, profN{};
     computeBestFitPlane(profLines, profOrig, profU, profV, profN);
+    // Preserve authored profile pivot (0,0,0) projected into profile plane when enabled (Frame Sweep contract!)
+    const Vec3d refOrigin = params.preserveProfilePivot
+                                ? (profOrig - profU * dot(profOrig, profU) - profV * dot(profOrig, profV))
+                                : profOrig;
 
     std::vector<std::vector<Vec2d>> profiles2D;
     std::vector<bool> profileClosed;
@@ -687,7 +712,7 @@ bool generateSweep(const SplineCageData& profileCage,
         std::vector<Vec2d> p2;
         p2.reserve(pl.points.size());
         for (const auto& pt : pl.points) {
-            const Vec3d rel = pt - profOrig;
+            const Vec3d rel = pt - refOrigin;
             p2.push_back({dot(rel, profU), dot(rel, profV)});
         }
         if (pl.closed && p2.size() >= 3 && signedArea2D(p2) < 0.0) {

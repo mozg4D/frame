@@ -148,52 +148,82 @@ struct OperandSdf {
             }
         }
 
-        // Fast ray-parity along +X with deterministic jittered direction to classify interior/cavity!
+        // Robust inside/outside classification: 3-axis BVH ray parity vote, with exact Van Oosterom–Strackee
+        // solid-angle Generalized Winding Number fallback when rays disagree (open / non-watertight meshes!).
         bool inside = false;
         if (p.x >= bounds.min.x && p.x <= bounds.max.x &&
             p.y >= bounds.min.y && p.y <= bounds.max.y &&
             p.z >= bounds.min.z && p.z <= bounds.max.z) {
-            const Vec3f dir = normalize(Vec3f{1.0f, 0.0001731f, 0.0002317f});
-            u32 hits = 0;
-            sp = 0;
-            stack[sp++] = 0;
-            while (sp > 0) {
-                const auto& nd = nodes[stack[--sp]];
-                if (nd.box.max.x < p.x - 1e-6f) continue;
-                // Slab test along ray (p + t*dir, t > 0)
+            auto countRayHits = [&](const Vec3f& dir) -> u32 {
+                u32 hits = 0;
                 const Vec3f invD{1.0f / dir.x, 1.0f / dir.y, 1.0f / dir.z};
-                const Vec3f t0 = {(nd.box.min.x - p.x) * invD.x, (nd.box.min.y - p.y) * invD.y, (nd.box.min.z - p.z) * invD.z};
-                const Vec3f t1 = {(nd.box.max.x - p.x) * invD.x, (nd.box.max.y - p.y) * invD.y, (nd.box.max.z - p.z) * invD.z};
-                const f32 tmin = std::max({std::min(t0.x, t1.x), std::min(t0.y, t1.y), std::min(t0.z, t1.z)});
-                const f32 tmax = std::min({std::max(t0.x, t1.x), std::max(t0.y, t1.y), std::max(t0.z, t1.z)});
-                if (tmax < 0.0f || tmin > tmax) continue;
+                u32 rsp = 0;
+                stack[rsp++] = 0;
+                while (rsp > 0) {
+                    const auto& nd = nodes[stack[--rsp]];
+                    const Vec3f t0 = {(nd.box.min.x - p.x) * invD.x, (nd.box.min.y - p.y) * invD.y, (nd.box.min.z - p.z) * invD.z};
+                    const Vec3f t1 = {(nd.box.max.x - p.x) * invD.x, (nd.box.max.y - p.y) * invD.y, (nd.box.max.z - p.z) * invD.z};
+                    const f32 tmin = std::max({std::min(t0.x, t1.x), std::min(t0.y, t1.y), std::min(t0.z, t1.z)});
+                    const f32 tmax = std::min({std::max(t0.x, t1.x), std::max(t0.y, t1.y), std::max(t0.z, t1.z)});
+                    if (tmax < 0.0f || tmin > tmax) continue;
 
-                if (nd.isLeaf()) {
-                    const u32 cnt = nd.count();
-                    for (u32 i = 0; i < cnt; ++i) {
-                        const auto& tr = tris[triOrder[nd.leftOrStart + i]];
-                        const Vec3f e1 = tr.b - tr.a, e2 = tr.c - tr.a;
-                        const Vec3f h = cross(dir, e2);
-                        const f32 det = dot(e1, h);
-                        if (std::abs(det) < 1e-10f) continue;
-                        const f32 invDet = 1.0f / det;
-                        const Vec3f s = p - tr.a;
-                        const f32 u = dot(s, h) * invDet;
-                        if (u < 0.0f || u > 1.0f) continue;
-                        const Vec3f q = cross(s, e1);
-                        const f32 v = dot(dir, q) * invDet;
-                        if (v < 0.0f || u + v > 1.0f) continue;
-                        const f32 tHit = dot(e2, q) * invDet;
-                        if (tHit > 1e-7f) ++hits;
-                    }
-                } else {
-                    if (sp + 2 <= 64) {
-                        stack[sp++] = nd.leftOrStart;
-                        stack[sp++] = nd.rightOrCnt;
+                    if (nd.isLeaf()) {
+                        const u32 cnt = nd.count();
+                        for (u32 i = 0; i < cnt; ++i) {
+                            const auto& tr = tris[triOrder[nd.leftOrStart + i]];
+                            const Vec3f e1 = tr.b - tr.a, e2 = tr.c - tr.a;
+                            const Vec3f h = cross(dir, e2);
+                            const f32 det = dot(e1, h);
+                            if (std::abs(det) < 1e-10f) continue;
+                            const f32 invDet = 1.0f / det;
+                            const Vec3f s = p - tr.a;
+                            const f32 u = dot(s, h) * invDet;
+                            if (u < 0.0f || u > 1.0f) continue;
+                            const Vec3f q = cross(s, e1);
+                            const f32 v = dot(dir, q) * invDet;
+                            if (v < 0.0f || u + v > 1.0f) continue;
+                            const f32 tHit = dot(e2, q) * invDet;
+                            if (tHit > 1e-7f) ++hits;
+                        }
+                    } else {
+                        if (rsp + 2 <= 64) {
+                            stack[rsp++] = nd.leftOrStart;
+                            stack[rsp++] = nd.rightOrCnt;
+                        }
                     }
                 }
+                return hits;
+            };
+            static const Vec3f kDirs[3] = {
+                normalize(Vec3f{1.0f, 0.0001731f, 0.0002317f}),
+                normalize(Vec3f{0.0002113f, 1.0f, 0.0001579f}),
+                normalize(Vec3f{0.0001937f, 0.0002631f, 1.0f}),
+            };
+            const u32 h0 = countRayHits(kDirs[0]) & 1u;
+            const u32 h1 = countRayHits(kDirs[1]) & 1u;
+            if (h0 == h1) {
+                inside = (h0 != 0u);
+            } else {
+                // Disagreement (open shell or grazing edge): compute exact Generalized Winding Number!
+                if (tris.size() <= 4096) {
+                    f64 omega = 0.0;
+                    for (const auto& tr : tris) {
+                        const Vec3d va{tr.a.x - p.x, tr.a.y - p.y, tr.a.z - p.z};
+                        const Vec3d vb{tr.b.x - p.x, tr.b.y - p.y, tr.b.z - p.z};
+                        const Vec3d vc{tr.c.x - p.x, tr.c.y - p.y, tr.c.z - p.z};
+                        const f64 la = length(va), lb = length(vb), lc = length(vc);
+                        if (la < 1e-10 || lb < 1e-10 || lc < 1e-10) continue;
+                        const f64 num = dot(va, cross(vb, vc));
+                        const f64 den = la * lb * lc + dot(va, vb) * lc + dot(vb, vc) * la + dot(vc, va) * lb;
+                        omega += 2.0 * std::atan2(num, den);
+                    }
+                    const f64 wn = omega / (4.0 * kPiD);
+                    inside = (std::abs(wn) > 0.5);
+                } else {
+                    const u32 h2 = countRayHits(kDirs[2]) & 1u;
+                    inside = ((h0 + h1 + h2) >= 2u);
+                }
             }
-            inside = (hits & 1u) != 0u;
         }
 
         const f32 dist = std::sqrt(bestD2);
@@ -258,19 +288,29 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     }
     if (sdfs.empty()) return false;
 
-    // Grid sizing: cap interactive CPU resolution at 96 along longest axis to stay snappy (<40 ms)
-    const u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 96u);
+    // Grid sizing: support up to 192 along longest axis while keeping memory bounded (<= 12M samples)
+    u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 192u);
     const f32 smoothR = static_cast<f32>(std::max(params.smoothing, 0.0));
     const Vec3f rawExt = totalBox.max - totalBox.min;
     const f32 longest = std::max({rawExt.x, rawExt.y, rawExt.z, 1e-4f});
-    const f32 cellSize = longest / static_cast<f32>(targetMaxCells);
-    const f32 pad = std::max(cellSize * 2.5f, smoothR * 1.5f + cellSize * 2.0f);
-    const Vec3f origin = totalBox.min - Vec3f{pad, pad, pad};
-    const Vec3f span   = (totalBox.max + Vec3f{pad, pad, pad}) - origin;
+    f32 cellSize = longest / static_cast<f32>(targetMaxCells);
+    f32 pad = std::max(cellSize * 2.5f, smoothR * 1.5f + cellSize * 2.0f);
+    Vec3f origin = totalBox.min - Vec3f{pad, pad, pad};
+    Vec3f span   = (totalBox.max + Vec3f{pad, pad, pad}) - origin;
 
-    const u32 nx = std::clamp<u32>(static_cast<u32>(std::ceil(span.x / cellSize)) + 1u, 4u, targetMaxCells + 10u);
-    const u32 ny = std::clamp<u32>(static_cast<u32>(std::ceil(span.y / cellSize)) + 1u, 4u, targetMaxCells + 10u);
-    const u32 nz = std::clamp<u32>(static_cast<u32>(std::ceil(span.z / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+    u32 nx = std::clamp<u32>(static_cast<u32>(std::ceil(span.x / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+    u32 ny = std::clamp<u32>(static_cast<u32>(std::ceil(span.y / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+    u32 nz = std::clamp<u32>(static_cast<u32>(std::ceil(span.z / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+    while (static_cast<u64>(nx) * ny * nz > 12000000ull && targetMaxCells > 24u) {
+        targetMaxCells = (targetMaxCells * 3u) / 4u;
+        cellSize = longest / static_cast<f32>(targetMaxCells);
+        pad = std::max(cellSize * 2.5f, smoothR * 1.5f + cellSize * 2.0f);
+        origin = totalBox.min - Vec3f{pad, pad, pad};
+        span   = (totalBox.max + Vec3f{pad, pad, pad}) - origin;
+        nx = std::clamp<u32>(static_cast<u32>(std::ceil(span.x / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+        ny = std::clamp<u32>(static_cast<u32>(std::ceil(span.y / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+        nz = std::clamp<u32>(static_cast<u32>(std::ceil(span.z / cellSize)) + 1u, 4u, targetMaxCells + 10u);
+    }
     const size_t totalPts = static_cast<size_t>(nx) * ny * nz;
 
     auto idx3 = [nx, ny](u32 x, u32 y, u32 z) -> size_t {
@@ -366,24 +406,118 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                 if (crossings == 0) continue;
                 Vec3f vp = acc * (1.0f / static_cast<f32>(crossings));
 
-                // Quality mode (!fast): 2-step Newton projection onto exact zero iso-surface for sharp fidelity!
-                if (!params.fast && smoothR <= 1e-5f) {
+                // True 3x3 Hermite QEF Dual Contouring when !fast (preserves sharp CAD corners & edges!)
+                if (!params.fast) {
                     const Vec3f cMin{origin.x + static_cast<f32>(x) * cellSize,
                                      origin.y + static_cast<f32>(y) * cellSize,
                                      origin.z + static_cast<f32>(z) * cellSize};
                     const Vec3f cMax = cMin + Vec3f{cellSize, cellSize, cellSize};
-                    for (int it = 0; it < 2; ++it) {
-                        f32 bestD = 1e6f;
-                        Vec3f bestG{0, 1, 0};
-                        for (const auto& s : sdfs) {
-                            Vec3f g{};
-                            const f32 d = s.evalSdf(vp, &g);
-                            if (d < bestD) { bestD = d; bestG = g; }
+
+                    // Accumulate A^T A (symmetric 3x3) and A^T b from Hermite (p_k, n_k) at every edge crossing
+                    f64 ata[6] = {0, 0, 0, 0, 0, 0}; // xx, xy, xz, yy, yz, zz
+                    f64 atb[3] = {0, 0, 0};
+                    for (u32 e = 0; e < 12; ++e) {
+                        const u32 c0 = kCubeEdges[e][0], c1 = kCubeEdges[e][1];
+                        if ((val[c0] < 0.0f) == (val[c1] < 0.0f)) continue;
+                        const f32 denom = val[c1] - val[c0];
+                        const f32 t = std::abs(denom) > 1e-12f ? std::clamp(-val[c0] / denom, 0.0f, 1.0f) : 0.5f;
+                        const Vec3f p0{origin.x + static_cast<f32>(x + kCornerOff[c0][0]) * cellSize,
+                                       origin.y + static_cast<f32>(y + kCornerOff[c0][1]) * cellSize,
+                                       origin.z + static_cast<f32>(z + kCornerOff[c0][2]) * cellSize};
+                        const Vec3f p1{origin.x + static_cast<f32>(x + kCornerOff[c1][0]) * cellSize,
+                                       origin.y + static_cast<f32>(y + kCornerOff[c1][1]) * cellSize,
+                                       origin.z + static_cast<f32>(z + kCornerOff[c1][2]) * cellSize};
+                        const Vec3f pk = p0 * (1.0f - t) + p1 * t;
+
+                        // Evaluate exact analytical SDF gradient (or central difference when smooth-blended)
+                        Vec3f nk{0, 1, 0};
+                        if (smoothR <= 1e-5f) {
+                            f32 bestD = 1e6f;
+                            for (const auto& s : sdfs) {
+                                Vec3f g{};
+                                const f32 d = s.evalSdf(pk, &g);
+                                if (d < bestD) { bestD = d; nk = g; }
+                            }
+                        } else {
+                            const f32 eps = cellSize * 0.25f;
+                            auto sampleSmoothed = [&](const Vec3f& q) {
+                                f32 d = sdfs[0].evalSdf(q);
+                                for (size_t k = 1; k < sdfs.size(); ++k) d = smoothMin(d, sdfs[k].evalSdf(q), smoothR);
+                                return d;
+                            };
+                            nk = {sampleSmoothed(pk + Vec3f{eps,0,0}) - sampleSmoothed(pk - Vec3f{eps,0,0}),
+                                  sampleSmoothed(pk + Vec3f{0,eps,0}) - sampleSmoothed(pk - Vec3f{0,eps,0}),
+                                  sampleSmoothed(pk + Vec3f{0,0,eps}) - sampleSmoothed(pk - Vec3f{0,0,eps})};
                         }
-                        vp = vp - bestG * std::clamp(bestD, -cellSize * 0.5f, cellSize * 0.5f);
-                        vp.x = std::clamp(vp.x, cMin.x, cMax.x);
-                        vp.y = std::clamp(vp.y, cMin.y, cMax.y);
-                        vp.z = std::clamp(vp.z, cMin.z, cMax.z);
+                        const f32 nl = length(nk);
+                        if (nl < 1e-6f) continue;
+                        nk = nk * (1.0f / nl);
+
+                        // Shift coordinates relative to mass point `vp` for optimal conditioning!
+                        const f64 rx = static_cast<f64>(pk.x - vp.x);
+                        const f64 ry = static_cast<f64>(pk.y - vp.y);
+                        const f64 rz = static_cast<f64>(pk.z - vp.z);
+                        const f64 nx_ = nk.x, ny_ = nk.y, nz_ = nk.z;
+                        const f64 dPlane = nx_ * rx + ny_ * ry + nz_ * rz;
+                        ata[0] += nx_ * nx_; ata[1] += nx_ * ny_; ata[2] += nx_ * nz_;
+                        ata[3] += ny_ * ny_; ata[4] += ny_ * nz_; ata[5] += nz_ * nz_;
+                        atb[0] += nx_ * dPlane; atb[1] += ny_ * dPlane; atb[2] += nz_ * dPlane;
+                    }
+
+                    // Solve symmetric 3x3 QEF via Jacobi eigendecomposition + truncated SVD pseudoinverse
+                    // (naturally preserves 1D planes, 2D sharp edges, AND 3D sharp corners without blowing up!)
+                    f64 M[3][3] = {
+                        {ata[0], ata[1], ata[2]},
+                        {ata[1], ata[3], ata[4]},
+                        {ata[2], ata[4], ata[5]}
+                    };
+                    f64 V[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+                    for (int sweep = 0; sweep < 8; ++sweep) {
+                        for (int pIdx = 0; pIdx < 3; ++pIdx) {
+                            for (int qIdx = pIdx + 1; qIdx < 3; ++qIdx) {
+                                const f64 mpq = M[pIdx][qIdx];
+                                if (std::abs(mpq) < 1e-12) continue;
+                                const f64 tau = (M[qIdx][qIdx] - M[pIdx][pIdx]) / (2.0 * mpq);
+                                const f64 tRot = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                                              : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                                const f64 cRot = 1.0 / std::sqrt(1.0 + tRot * tRot);
+                                const f64 sRot = tRot * cRot;
+                                for (int k = 0; k < 3; ++k) {
+                                    if (k != pIdx && k != qIdx) {
+                                        const f64 mkp = M[k][pIdx], mkq = M[k][qIdx];
+                                        M[k][pIdx] = M[pIdx][k] = cRot * mkp - sRot * mkq;
+                                        M[k][qIdx] = M[qIdx][k] = sRot * mkp + cRot * mkq;
+                                    }
+                                    const f64 vkp = V[k][pIdx], vkq = V[k][qIdx];
+                                    V[k][pIdx] = cRot * vkp - sRot * vkq;
+                                    V[k][qIdx] = sRot * vkp + cRot * vkq;
+                                }
+                                const f64 mpp = M[pIdx][pIdx], mqq = M[qIdx][qIdx];
+                                M[pIdx][pIdx] = cRot * cRot * mpp - 2.0 * sRot * cRot * mpq + sRot * sRot * mqq;
+                                M[qIdx][qIdx] = sRot * sRot * mpp + 2.0 * sRot * cRot * mpq + cRot * cRot * mqq;
+                                M[pIdx][qIdx] = M[qIdx][pIdx] = 0.0;
+                            }
+                        }
+                    }
+                    const f64 maxEig = std::max({std::abs(M[0][0]), std::abs(M[1][1]), std::abs(M[2][2]), 1e-12});
+                    const f64 svThresh = maxEig * 0.04;
+                    f64 dx[3] = {0, 0, 0};
+                    for (int k = 0; k < 3; ++k) {
+                        if (M[k][k] > svThresh) {
+                            const f64 proj = V[0][k] * atb[0] + V[1][k] * atb[1] + V[2][k] * atb[2];
+                            const f64 scale = proj / (M[k][k] + 1e-6);
+                            dx[0] += V[0][k] * scale;
+                            dx[1] += V[1][k] * scale;
+                            dx[2] += V[2][k] * scale;
+                        }
+                    }
+                    Vec3f solved{vp.x + static_cast<f32>(dx[0]),
+                                 vp.y + static_cast<f32>(dx[1]),
+                                 vp.z + static_cast<f32>(dx[2])};
+                    if (std::isfinite(solved.x) && std::isfinite(solved.y) && std::isfinite(solved.z)) {
+                        vp.x = std::clamp(solved.x, cMin.x, cMax.x);
+                        vp.y = std::clamp(solved.y, cMin.y, cMax.y);
+                        vp.z = std::clamp(solved.z, cMin.z, cMax.z);
                     }
                 }
 

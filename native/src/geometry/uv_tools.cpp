@@ -655,4 +655,85 @@ bool packUvIslands(CanonicalMesh& mesh, f32 margin) {
     return true;
 }
 
+bool renderUvTemplateRgba(const CanonicalMesh& mesh,
+                          u32 width,
+                          u32 height,
+                          std::vector<u8>& outRgba,
+                          bool transparentBg) {
+    if (width < 16 || height < 16 || width > 8192 || height > 8192) return false;
+    outRgba.assign(static_cast<size_t>(width) * height * 4u, 0u);
+    if (!transparentBg) {
+        for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) {
+            outRgba[i * 4 + 0] = 24u;
+            outRgba[i * 4 + 1] = 26u;
+            outRgba[i * 4 + 2] = 30u;
+            outRgba[i * 4 + 3] = 255u;
+        }
+    }
+
+    auto blendPx = [&](i32 x, i32 y, u8 r, u8 g, u8 b, f32 a) {
+        if (x < 0 || y < 0 || x >= static_cast<i32>(width) || y >= static_cast<i32>(height) || a <= 0.0f) return;
+        const f32 alpha = std::clamp(a, 0.0f, 1.0f);
+        u8* dst = &outRgba[(static_cast<size_t>(y) * width + static_cast<size_t>(x)) * 4u];
+        if (transparentBg && dst[3] == 0u) {
+            dst[0] = r; dst[1] = g; dst[2] = b;
+            dst[3] = static_cast<u8>(std::clamp(std::lround(alpha * 255.0f), 0l, 255l));
+        } else {
+            const f32 inv = 1.0f - alpha;
+            dst[0] = static_cast<u8>(std::clamp(std::lround(dst[0] * inv + r * alpha), 0l, 255l));
+            dst[1] = static_cast<u8>(std::clamp(std::lround(dst[1] * inv + g * alpha), 0l, 255l));
+            dst[2] = static_cast<u8>(std::clamp(std::lround(dst[2] * inv + b * alpha), 0l, 255l));
+            dst[3] = static_cast<u8>(std::min<i32>(255, static_cast<i32>(dst[3]) + static_cast<i32>(std::lround(alpha * 255.0f))));
+        }
+    };
+
+    auto drawLine = [&](f32 x0, f32 y0, f32 x1, f32 y1, u8 r, u8 g, u8 b, f32 alpha) {
+        const f32 dx = x1 - x0;
+        const f32 dy = y1 - y0;
+        const f32 steps = std::max(std::abs(dx), std::abs(dy));
+        const i32 n = std::clamp(static_cast<i32>(std::ceil(steps)), 1, 16384);
+        for (i32 s = 0; s <= n; ++s) {
+            const f32 t = static_cast<f32>(s) / static_cast<f32>(n);
+            const f32 fx = x0 + dx * t;
+            const f32 fy = y0 + dy * t;
+            const i32 ix = static_cast<i32>(std::floor(fx));
+            const i32 iy = static_cast<i32>(std::floor(fy));
+            const f32 ex = fx - static_cast<f32>(ix);
+            const f32 ey = fy - static_cast<f32>(iy);
+            blendPx(ix,     iy,     r, g, b, alpha * (1.0f - ex) * (1.0f - ey));
+            blendPx(ix + 1, iy,     r, g, b, alpha * ex * (1.0f - ey));
+            blendPx(ix,     iy + 1, r, g, b, alpha * (1.0f - ex) * ey);
+            blendPx(ix + 1, iy + 1, r, g, b, alpha * ex * ey);
+        }
+    };
+
+    // Draw subtle 8x8 UV domain grid + outer [0,1] border
+    if (!transparentBg) {
+        for (u32 i = 1; i < 8; ++i) {
+            const f32 f = static_cast<f32>(i) / 8.0f;
+            drawLine(f * (width - 1), 0.0f, f * (width - 1), static_cast<f32>(height - 1), 255, 255, 255, 0.10f);
+            drawLine(0.0f, f * (height - 1), static_cast<f32>(width - 1), f * (height - 1), 255, 255, 255, 0.10f);
+        }
+    }
+
+    const size_t triCount = mesh.indices.size() / 3;
+    if (mesh.uvs.size() == mesh.positions.size() && triCount > 0) {
+        const f32 sx = static_cast<f32>(width - 1);
+        const f32 sy = static_cast<f32>(height - 1);
+        for (size_t t = 0; t < triCount; ++t) {
+            const u32 i0 = mesh.indices[t * 3 + 0];
+            const u32 i1 = mesh.indices[t * 3 + 1];
+            const u32 i2 = mesh.indices[t * 3 + 2];
+            if (i0 >= mesh.uvs.size() || i1 >= mesh.uvs.size() || i2 >= mesh.uvs.size()) continue;
+            const Vec2f p0{mesh.uvs[i0].x * sx, mesh.uvs[i0].y * sy};
+            const Vec2f p1{mesh.uvs[i1].x * sx, mesh.uvs[i1].y * sy};
+            const Vec2f p2{mesh.uvs[i2].x * sx, mesh.uvs[i2].y * sy};
+            drawLine(p0.x, p0.y, p1.x, p1.y, 96, 228, 216, 0.92f);
+            drawLine(p1.x, p1.y, p2.x, p2.y, 96, 228, 216, 0.92f);
+            drawLine(p2.x, p2.y, p0.x, p0.y, 96, 228, 216, 0.92f);
+        }
+    }
+    return true;
+}
+
 } // namespace frame::uv_tools

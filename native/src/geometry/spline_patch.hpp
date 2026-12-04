@@ -151,6 +151,9 @@ u32 clampSplinePatchSubdiv(u32 requestedSubdiv, size_t cellCount);
 // Matches index.html fastPatchLodChain(fullN): [N, round(N/2), round(N/4), 1] deduplicated (up to 256).
 std::vector<u32> splinePatchLodChain(u32 fullSubdiv);
 
+// Dynamic Auto-LOD tier selection driven by projected bounding-sphere diameter in viewport pixels.
+u32 computeAutoLodSubdiv(u32 fullSubdiv, f32 projectedDiameterPx);
+
 // Returns cage.sourceCells when authored, or extracts manifold cells from closed sequences/cycles.
 std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage);
 

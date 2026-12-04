@@ -312,11 +312,13 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh, u32 movedLogicalVert, f32 weldTole
     LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
     if (movedLogicalVert >= topo.logicalPositions.size()) return kInvalidU32;
 
+    const Vec3f movedPos = topo.logicalPositions[movedLogicalVert];
+    const f32 coordMag = std::max({std::abs(movedPos.x), std::abs(movedPos.y), std::abs(movedPos.z), 1.0f});
+    // Coordinate-relative Float32 weld tolerance (matches Frame contract across mm..km coordinates)
     const f32 tol = (weldToleranceLocal > 0.0f)
                         ? weldToleranceLocal
-                        : std::max(mesh.sphere.r * 0.015f, 1e-4f);
+                        : std::max({mesh.sphere.r * 0.015f, coordMag * 1e-4f, 1e-5f});
     const f32 tolSq = tol * tol;
-    const Vec3f movedPos = topo.logicalPositions[movedLogicalVert];
 
     u32 targetLog = kInvalidU32;
     f32 bestDistSq = tolSq;
@@ -1150,7 +1152,8 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
 
 u32 meshLineCut(CanonicalMesh& mesh,
                 std::span<const Vec3f> localPolyline,
-                Vec3f viewDirLocal) {
+                Vec3f viewDirLocal,
+                bool visibleOnly) {
     if (mesh.indices.size() < 3 || localPolyline.size() < 2) return 0;
     const Vec3f vd = normalize(viewDirLocal);
     if (length(vd) < 1e-6f) return 0;
@@ -1179,6 +1182,16 @@ u32 meshLineCut(CanonicalMesh& mesh,
             const u32 idx[3] = {mesh.indices[t * 3 + 0], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]};
             const Vec3f p[3] = {mesh.positions[idx[0]], mesh.positions[idx[1]], mesh.positions[idx[2]]};
             const u16 mSlot  = hasTriMats ? mesh.triMaterialIds[t] : 0u;
+
+            // Visible-Only filter: skip back-facing triangles relative to camera forward direction!
+            if (visibleOnly) {
+                const Vec3f fn = cross(p[1] - p[0], p[2] - p[0]);
+                if (dot(fn, vd) >= 0.0f) {
+                    newIndices.push_back(idx[0]); newIndices.push_back(idx[1]); newIndices.push_back(idx[2]);
+                    if (hasTriMats) newMats.push_back(mSlot);
+                    continue;
+                }
+            }
 
             // Check if triangle centroid projects within finite segment interval [0..sLen]
             const Vec3f cen = (p[0] + p[1] + p[2]) * (1.0f / 3.0f);

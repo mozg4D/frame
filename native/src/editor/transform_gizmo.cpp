@@ -301,7 +301,11 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
     if (!primary.isValid() || !scene.isAlive(primary)) return false;
 
     const u32 pSlot = scene.toDense(primary);
-    const Mat4d& primaryWorld = scene.worldTransforms()[pSlot];
+    Mat4d primaryWorld = scene.worldTransforms()[pSlot];
+    const auto& symOcc = scene.activeSymmetryOccurrence();
+    if (scene.selectedCount() == 1 && symOcc.active && symOcc.sourceId == primary) {
+        primaryWorld = Mat4d::mulAffine(symOcc.sourceToOcc, primaryWorld);
+    }
     const Mat4d& primaryPivot = scene.localPivots()[pSlot];
     const Mat4d primaryPivotWorld = Mat4d::mulAffine(primaryWorld, primaryPivot);
 
@@ -451,6 +455,29 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
         for (size_t vi = 0; vi < m.positions.size(); vi += step) {
             const Vec3f& lp = m.positions[vi];
             testWorldPt(w.transformPoint({lp.x, lp.y, lp.z}));
+        }
+    }
+
+    // 3. Also snap to generator occurrences (Instance / Symmetry / Cloner) when present!
+    if (!meshes.empty() && scene.hasActiveGenerators() && !scene.lastEvaluatedOccurrences().empty()) {
+        const size_t maxOcc = std::min<size_t>(scene.lastEvaluatedOccurrences().size(), 4096u);
+        for (size_t oi = 0; oi < maxOcc; ++oi) {
+            const auto& occ = scene.lastEvaluatedOccurrences()[oi];
+            if ((occ.flags & kEntityVisible) == 0 || occ.meshIndex >= meshes.size()) continue;
+            if (!componentDrag_ && !splineDrag_ && (occ.flags & kEntitySelected) != 0) continue;
+            const Vec3d sc = occ.world.transformPoint({occ.localSphere.x, occ.localSphere.y, occ.localSphere.z});
+            Vec2f scPx{};
+            f32 scDepth = 0.0f;
+            if (!cam.projectWorldToScreen(sc, viewW, viewH, scPx, &scDepth)) continue;
+            const f64 wpp = cam.worldPerPixelAt(sc, viewH);
+            const f32 radPx = static_cast<f32>((static_cast<f64>(occ.localSphere.r) * occ.world.maxAxisScale()) / std::max(wpp, 1e-6)) + snapRadPx + 16.0f;
+            if (std::abs(scPx.x - mouseX) > radPx || std::abs(scPx.y - mouseY) > radPx) continue;
+            const CanonicalMesh& m = meshes[occ.meshIndex];
+            const size_t step = std::max<size_t>(1, m.positions.size() / 4096u);
+            for (size_t vi = 0; vi < m.positions.size(); vi += step) {
+                const Vec3f& lp = m.positions[vi];
+                testWorldPt(occ.world.transformPoint({lp.x, lp.y, lp.z}));
+            }
         }
     }
     return found;
@@ -627,10 +654,20 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const int ai = axisIndexForPart(activePart_);
         const Vec3d axisDir = basisAxis(startBasis_, ai) * frozenSigns_[ai];
         const f64 curParam = closestParamOnAxis(rayO, rayD, startPivotWorld_, axisDir);
-        const f64 deltaP = curParam - startAxisParam_;
-        f64 factor = 1.0 + deltaP / startWorldSize_;
-        if (useQuantize) factor = std::round(factor * 10.0) * 0.1;
-        factor = std::max(factor, 1e-4);
+        const f64 span = std::max(startScaleSpan_[ai], 1e-4);
+        f64 deltaP = curParam - startAxisParam_;
+        f64 factor = 1.0 + deltaP / span;
+        constexpr f64 kMinScale = 1e-4;
+        // Frame contract: excess drag below minimum scale must NOT accumulate dead-zone!
+        if (factor < kMinScale) {
+            factor = kMinScale;
+            startAxisParam_ = curParam - (kMinScale - 1.0) * span;
+        }
+        if (useQuantize) {
+            const f64 step = computeAdaptiveStep(cam);
+            const f64 qDelta = std::round((factor - 1.0) * span / step) * step;
+            factor = std::max(1.0 + qDelta / span, kMinScale);
+        }
         Vec3d sc{1.0, 1.0, 1.0};
         if (ai == 0) sc.x = factor;
         else if (ai == 1) sc.y = factor;
@@ -645,10 +682,17 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         break;
     }
     case GizmoPart::ScaleUniform: {
+        constexpr f64 kMinScale = 1e-4;
         const f64 diag = (static_cast<f64>(mouseX - startMouseX_) - static_cast<f64>(mouseY - startMouseY_)) * 0.005;
         f64 factor = 1.0 + diag;
-        if (useQuantize) factor = std::round(factor * 10.0) * 0.1;
-        factor = std::max(factor, 1e-4);
+        // Frame contract: excess drag below minimum scale must NOT accumulate dead-zone!
+        if (factor < kMinScale) {
+            const f64 excessPx = (kMinScale - factor) / 0.005;
+            startMouseX_ -= static_cast<f32>(excessPx * 0.5);
+            startMouseY_ += static_cast<f32>(excessPx * 0.5);
+            factor = kMinScale;
+        }
+        if (useQuantize) factor = std::max(std::round(factor * 10.0) * 0.1, kMinScale);
         const Mat4d toP   = Mat4d::translation(startPivotWorld_);
         const Mat4d fromP = Mat4d::translation(-startPivotWorld_);
         outWorldDelta = Mat4d::mulAffine(toP, Mat4d::mulAffine(Mat4d::scale({factor, factor, factor}), fromP));
@@ -669,7 +713,8 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
                                f32 uiScale,
                                f32 mouseX,
                                f32 mouseY,
-                               bool ctrlDuplicate) {
+                               bool ctrlDuplicate,
+                               std::span<const CanonicalMesh> meshes) {
     const GizmoPart part = hitTest(scene, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (part == GizmoPart::None) return false;
 
@@ -685,6 +730,19 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     startMouseY_    = mouseY;
     startUiScale_   = uiScale;
     startWorldSize_ = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
+
+    // Freeze Symmetry occurrence map at gesture start for delta conjugation back to authored source!
+    symOccActive_   = false;
+    symSourceToOcc_ = Mat4d::identity();
+    symOccToSource_ = Mat4d::identity();
+    if (!ctrlDuplicate && scene.selectedCount() == 1) {
+        const auto& symOcc = scene.activeSymmetryOccurrence();
+        if (symOcc.active && symOcc.sourceId == scene.selectedEntity()) {
+            symOccActive_   = true;
+            symSourceToOcc_ = symOcc.sourceToOcc;
+            symOccToSource_ = Mat4d::inverseAffine(symOcc.sourceToOcc);
+        }
+    }
 
     // Frame contract: Ctrl-drag in Object mode copies selected roots & moves the copies in ONE Undo!
     duplicatedCreateSnaps_.clear();
@@ -710,6 +768,16 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     snapshots_.clear();
     const auto roots = scene.selectedRoots();
     snapshots_.reserve(roots.size());
+    startScaleSpan_ = {0.0, 0.0, 0.0};
+    const Vec3d ax0 = basisAxis(startBasis_, 0);
+    const Vec3d ax1 = basisAxis(startBasis_, 1);
+    const Vec3d ax2 = basisAxis(startBasis_, 2);
+    auto accumBoundPt = [&](Vec3d wp) {
+        const Vec3d d = wp - startPivotWorld_;
+        startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(dot(d, ax0)));
+        startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(dot(d, ax1)));
+        startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(dot(d, ax2)));
+    };
     for (EntityId id : roots) {
         const u32 s = scene.toDense(id);
         DragSnapshot snap{};
@@ -721,6 +789,33 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
         const u32 pSlot  = scene.parentSlots()[s];
         snap.parentWorldInv = (pSlot != kInvalidU32) ? Mat4d::inverseAffine(scene.worldTransforms()[pSlot]) : Mat4d::identity();
         snapshots_.push_back(snap);
+
+        // Measure farthest selected boundary from pivot along basis axes for exact linear scaling!
+        const Mat4d dispW = symOccActive_ ? Mat4d::mulAffine(symSourceToOcc_, snap.beforeWorld) : snap.beforeWorld;
+        const u32 mi = scene.meshIndices()[s];
+        if (!meshes.empty() && mi < meshes.size() && !meshes[mi].positions.empty()) {
+            const Aabb3f& b = meshes[mi].bounds;
+            for (int c = 0; c < 8; ++c) {
+                const Vec3d lp{
+                    (c & 1) ? b.max.x : b.min.x,
+                    (c & 2) ? b.max.y : b.min.y,
+                    (c & 4) ? b.max.z : b.min.z
+                };
+                accumBoundPt(dispW.transformPoint(lp));
+            }
+        } else if (const auto* sd = scene.splineData(id); sd && !sd->cage.vertices.empty()) {
+            for (const auto& v : sd->cage.vertices) accumBoundPt(dispW.transformPoint(v.pos));
+        } else {
+            const auto& ls = scene.localSpheres()[s];
+            const Vec3d wc = dispW.transformPoint({ls.x, ls.y, ls.z});
+            const f64 wr = static_cast<f64>(ls.r) * dispW.maxAxisScale();
+            accumBoundPt(wc + ax0 * wr); accumBoundPt(wc - ax0 * wr);
+            accumBoundPt(wc + ax1 * wr); accumBoundPt(wc - ax1 * wr);
+            accumBoundPt(wc + ax2 * wr); accumBoundPt(wc - ax2 * wr);
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (startScaleSpan_[i] < 1e-4) startScaleSpan_[i] = startWorldSize_;
     }
 
     Vec3d rayO{}, rayD{};
@@ -800,15 +895,20 @@ void TransformGizmo::updateDrag(SceneStore& scene,
         moved_ = true;
     }
 
+    // Frame Symmetry contract: conjugate displayed occurrence delta back to authored source!
+    const Mat4d effectiveDelta = symOccActive_
+                                     ? Mat4d::mulAffine(symOccToSource_, Mat4d::mulAffine(worldDelta, symSourceToOcc_))
+                                     : worldDelta;
+
     for (const auto& snap : snapshots_) {
         if (!scene.isAlive(snap.id)) continue;
         if (pivotEdit_) {
             const Mat4d invBeforeWorld = Mat4d::inverseAffine(snap.beforeWorld);
-            const Mat4d pivotWorldNew  = Mat4d::mulAffine(worldDelta, Mat4d::mulAffine(snap.beforeWorld, snap.beforePivot));
+            const Mat4d pivotWorldNew  = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(snap.beforeWorld, snap.beforePivot));
             const Mat4d newLocalPivot  = Mat4d::mulAffine(invBeforeWorld, pivotWorldNew);
             scene.setLocalPivot(snap.id, newLocalPivot);
         } else {
-            const Mat4d newWorld = Mat4d::mulAffine(worldDelta, snap.beforeWorld);
+            const Mat4d newWorld = Mat4d::mulAffine(effectiveDelta, snap.beforeWorld);
             const Mat4d newLocal = Mat4d::mulAffine(snap.parentWorldInv, newWorld);
             scene.setLocalTransform(snap.id, newLocal);
         }
@@ -819,6 +919,7 @@ void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
     if (!dragging_ || componentDrag_) return;
     dragging_      = false;
     hasSnapTarget_ = false;
+    symOccActive_  = false;
 
     if (ctrlDuplicated_) {
         // Commit ONE combined Undo entry containing created copies at their final transforms!
@@ -884,6 +985,7 @@ void TransformGizmo::cancelDrag(SceneStore& scene) {
     ctrlDuplicated_ = false;
     dragging_       = false;
     hasSnapTarget_  = false;
+    symOccActive_   = false;
     activePart_     = GizmoPart::None;
     moved_          = false;
 }
@@ -1263,6 +1365,58 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     return true;
 }
 
+bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
+                                       EntityId ownerId,
+                                       spline_edit::SplineSelection& sel,
+                                       const ViewportCamera& cam,
+                                       u32 viewW,
+                                       u32 viewH,
+                                       f32 uiScale,
+                                       f32 mouseX,
+                                       f32 mouseY,
+                                       bool ctrlAction,
+                                       bool shiftAction) {
+    if (!scene.isAlive(ownerId) || sel.empty()) return false;
+    SplineNodeData* sd = scene.splineDataMut(ownerId);
+    if (!sd || sd->cage.vertices.empty()) return false;
+
+    const SplineNodeData origBefore = *sd;
+    const spline_edit::SplineSelection origSel = sel;
+    bool topoMutated = false;
+
+    // Only apply Ctrl copy / Shift extrude on non-handle drags!
+    if (!sel.activeHandle.isValid()) {
+        if (!sel.segments.empty() && (ctrlAction || shiftAction)) {
+            // Frame contract: edge Ctrl or Shift extrudes selected segments into quad cells!
+            auto frontier = spline_edit::extrudeSplineSegments(sd->cage, sel.segments, {0.0, 0.0, 0.0});
+            if (!frontier.empty()) {
+                sel.clear();
+                sel.segments = std::move(frontier);
+                topoMutated = true;
+            }
+        } else if (sel.segments.empty() && sel.vertices.size() >= 2 && ctrlAction) {
+            // Frame contract: vertex-group Ctrl copies segments with BOTH endpoints selected!
+            if (spline_edit::duplicateSplineSelection(sd->cage, sel) > 0) {
+                topoMutated = true;
+            }
+        }
+    }
+
+    if (!beginSplineDrag(scene, ownerId, sel, cam, viewW, viewH, uiScale, mouseX, mouseY)) {
+        if (topoMutated) {
+            *sd = origBefore;
+            sel = origSel;
+        }
+        return false;
+    }
+    if (topoMutated) {
+        splineBeforeData_ = origBefore;
+        moved_ = true; // Ensure Escape restores origBefore & release commits 1 Undo!
+        scene.markCadDirty();
+    }
+    return true;
+}
+
 bool TransformGizmo::updateSplineDrag(SceneStore& scene,
                                       const spline_edit::SplineSelection& sel,
                                       const ViewportCamera& cam,
@@ -1271,7 +1425,8 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
                                       f32 mouseX,
                                       f32 mouseY,
                                       bool tempQuantize,
-                                      std::span<const CanonicalMesh> allMeshes) {
+                                      std::span<const CanonicalMesh> allMeshes,
+                                      bool breakHandle) {
     if (!dragging_ || !splineDrag_ || !scene.isAlive(compOwnerId_)) return false;
     SplineNodeData* sd = scene.splineDataMut(compOwnerId_);
     if (!sd) return false;
@@ -1284,7 +1439,7 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
     if (valid) moved_ = true;
 
     const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
-    spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineBeforeHandles_, localDelta);
+    spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineBeforeHandles_, localDelta, breakHandle);
     return valid;
 }
 

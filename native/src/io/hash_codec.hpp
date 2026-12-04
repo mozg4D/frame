@@ -174,8 +174,9 @@ struct HashDocument {
     std::vector<f64>          camera;
     std::array<u8, 2>         units{2, 2}; // Default mm
     bool                      hasUnits = false;
-    std::optional<FrameValue> globalParameters;
-    size_t                    totalRecordCount = 0;
+    std::optional<FrameValue>     globalParameters;
+    std::vector<UnknownHashRecord> unknownRecords; // Unrecognized records preserved verbatim on round-trip
+    size_t                        totalRecordCount = 0;
 };
 
 // Reads & validates a binary HASH byte stream or file into a structured HashDocument.

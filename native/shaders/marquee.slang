@@ -42,9 +42,10 @@ void csMarqueeSelect(uint3 dtid : SV_DispatchThreadID) {
 
     Texture2D<uint2> visBuf = ResourceDescriptorHeap[gPush.visBufSrv];
     uint2 vis = visBuf.Load(int3(px, py, 0));
-    if (vis.x == 0u) return;
+    uint rawVisX = vis.x & 0x7FFFFFFFu;
+    if (rawVisX == 0u) return;
 
-    uint instIdx = vis.x - 1u;
+    uint instIdx = rawVisX - 1u;
     if (instIdx >= gPush.instanceCount) return;
 
     RWByteAddressBuffer bits = ResourceDescriptorHeap[gPush.bitsUav];

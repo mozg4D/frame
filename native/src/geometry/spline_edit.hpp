@@ -126,12 +126,14 @@ struct HandlePair {
     Vec3d hb{};
 };
 
-// Transforms selected vertices (or active handle / tangent-bearing lone vertex) by `localDelta`
+// Transforms selected vertices (or active handle / tangent-bearing lone vertex) by `localDelta`.
+// When `breakHandle` is true (Ctrl/Shift held during handle drag), opposite handle mirroring is suppressed!
 void applySplineTransformDelta(SplineCageData& cage,
                                const SplineSelection& sel,
                                std::span<const Vec3d> beforeVertPositions,
                                std::span<const HandlePair> beforeSegHandles,
-                               const Mat4d& localDelta);
+                               const Mat4d& localDelta,
+                               bool breakHandle = false);
 
 // Moves a single relative handle (ha or hb); if `mirrorOpposite` is true, keeps C1/G1 collinearity across the shared vertex!
 bool moveSplineHandle(SplineCageData& cage,
@@ -161,14 +163,26 @@ std::vector<u32> extrudeSplineSegments(SplineCageData& cage,
                                        std::span<const u32> segIndices,
                                        Vec3d offsetLocal);
 
+// Frame Ctrl+Drag spline copy: duplicates selected segments (or all segments whose BOTH endpoints are in `sel.vertices`),
+// updating `sel` to the newly created detached controls. Returns number of copied segments.
+u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel);
+
+// SplinePatch Polygon-mode cell extrusion: extrudes perimeter edges of `cellIndices` by `offsetLocal`
+// (no interior walls between adjacent selected cells!) and updates `outNewCells` to the moved cap cell indices.
+u32 extrudeSplinePatchCells(SplineCageData& cage,
+                            std::span<const u32> cellIndices,
+                            Vec3d offsetLocal,
+                            std::vector<u32>& outNewCells);
+
 // Single-vertex Move Auto-Weld onto closest stationary vertex within tolerance (uses stationary position!).
 // Returns destination vertex index after compaction, or kInvalidU32 if no weld occurred.
 u32 autoWeldSplineVertex(SplineCageData& cage,
                          u32 movedVert,
                          f64 tolerance = -1.0);
 
-// Deletes selected vertices/segments and cleans sequences & sourceCells. Returns number of removed elements.
-u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel);
+// Deletes selected vertices/segments and cleans sequences & sourceCells.
+// When `dissolveDegree2` is true and deleting vertices only, bridges degree-2 interior vertices smoothly instead of splitting curves.
+u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel, bool dissolveDegree2 = true);
 
 // =============================================================================
 // Advanced Frame Core Spline Tools (Outline, Bevel, Line Cut, Toggle Border, Handle Equal/Hard)

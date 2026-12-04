@@ -11,12 +11,18 @@
 namespace frame::cad {
 
 struct ExtrudeParams {
-    f64 depth          = 0.8;   // Extrusion height along profile normal (or explicit axis)
-    f64 bevelSize      = 0.06;  // Start/end cap chamfer/fillet inset & height (0 = sharp)
-    u32 bevelSegments  = 2;     // 1 = flat chamfer, >=2 = rounded quarter-arc fillet
-    bool capStart      = true;
-    bool capEnd        = true;
-    u32 subdivPerCurve = 12;    // Samples per cubic Bezier segment
+    f64   depth              = 0.8;   // Extrusion height along profile normal (or explicit axis)
+    f64   bevelSize          = 0.06;  // Legacy symmetric cap bevel size (used when start/end bevel < 0)
+    u32   bevelSegments      = 2;     // 1 = flat chamfer, >=2 = rounded quarter-arc fillet
+    f64   startBevelSize     = -1.0;  // Independent start fillet (< 0 falls back to bevelSize)
+    f64   endBevelSize       = -1.0;  // Independent end fillet (< 0 falls back to bevelSize)
+    bool  startBevelRound    = true;  // false = flat chamfer (1 seg), true = rounded quarter-arc
+    bool  endBevelRound      = true;
+    bool  hasCustomDir       = false; // Override best-fit profile normal with explicit direction
+    Vec3d customDir{0.0, 0.0, 1.0};
+    bool  capStart           = true;
+    bool  capEnd             = true;
+    u32   subdivPerCurve     = 12;    // Samples per cubic Bezier segment
 };
 
 struct LatheParams {
@@ -28,12 +34,13 @@ struct LatheParams {
 };
 
 struct SweepParams {
-    f64 scaleStart     = 1.0;
-    f64 scaleEnd       = 1.0;
-    f64 twistDeg       = 0.0;   // Cumulative twist along path in degrees
-    bool capEnds       = true;
-    u32 profileSubdiv  = 10;
-    u32 pathSubdiv     = 14;
+    f64  scaleStart           = 1.0;
+    f64  scaleEnd             = 1.0;
+    f64  twistDeg             = 0.0;   // Cumulative twist along path in degrees
+    bool capEnds              = true;
+    bool preserveProfilePivot = true;  // Keep authored profile pivot (0,0,0) instead of centroid re-centering
+    u32  profileSubdiv        = 10;
+    u32  pathSubdiv           = 14;
 };
 
 // 2D polygon triangulation with holes (automatic outer-vs-hole classification + bridge-cut + ear-clipping).

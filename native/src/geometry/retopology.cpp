@@ -457,6 +457,95 @@ bool retopologizeQem(const CanonicalMesh& input,
     return true;
 }
 
+bool retopologizeSelectedFaces(const CanonicalMesh& input,
+                               std::span<const u32> selectedFaces,
+                               const RetopoParams& params,
+                               CanonicalMesh& outMesh) {
+    if (selectedFaces.empty() || input.indices.size() < 3) {
+        return retopologizeQem(input, params, outMesh);
+    }
+    const u32 tc = static_cast<u32>(input.indices.size() / 3u);
+    std::vector<u8> isSel(tc, 0u);
+    u32 selCount = 0;
+    for (u32 fi : selectedFaces) {
+        if (fi < tc && !isSel[fi]) { isSel[fi] = 1u; ++selCount; }
+    }
+    if (selCount == 0 || selCount >= tc) {
+        return retopologizeQem(input, params, outMesh);
+    }
+
+    // Build selected submesh preserving UVs & K.faces material palette
+    const bool hasUv   = (input.hasAuthoredUv && input.uvs.size() == input.positions.size());
+    const bool hasMats = (input.triMaterialIds.size() == tc);
+    CanonicalMesh sub{};
+    sub.name           = input.name + "_Sel";
+    sub.creaseAngleDeg = input.creaseAngleDeg;
+    sub.hasAuthoredUv  = hasUv;
+    sub.materialPalette = input.materialPalette;
+    std::unordered_map<u32, u32> vRemap;
+    auto addSubV = [&](u32 srcV) -> u32 {
+        auto it = vRemap.find(srcV);
+        if (it != vRemap.end()) return it->second;
+        const u32 nv = static_cast<u32>(sub.positions.size());
+        sub.positions.push_back(input.positions[srcV]);
+        if (hasUv) sub.uvs.push_back(input.uvs[srcV]);
+        vRemap.emplace(srcV, nv);
+        return nv;
+    };
+    for (u32 t = 0; t < tc; ++t) {
+        if (!isSel[t]) continue;
+        sub.indices.push_back(addSubV(input.indices[t * 3 + 0]));
+        sub.indices.push_back(addSubV(input.indices[t * 3 + 1]));
+        sub.indices.push_back(addSubV(input.indices[t * 3 + 2]));
+        if (hasMats) sub.triMaterialIds.push_back(input.triMaterialIds[t]);
+    }
+    sub.recomputeBounds();
+
+    // Simplify selected submesh with preserveBoundary=true so perimeter seam vertices stay fixed!
+    RetopoParams subP = params;
+    subP.preserveBoundary = true;
+    CanonicalMesh simplifiedSub{};
+    if (!retopologizeQem(sub, subP, simplifiedSub) || simplifiedSub.indices.empty()) {
+        return false;
+    }
+
+    // Recombine untouched faces + simplified selected faces cleanly into outMesh
+    outMesh = CanonicalMesh{};
+    outMesh.name            = input.name;
+    outMesh.creaseAngleDeg  = input.creaseAngleDeg;
+    outMesh.hasAuthoredUv   = hasUv;
+    outMesh.materialPalette = input.materialPalette;
+
+    std::vector<Vec2f> cornerUvs;
+    auto appendTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u16 matSlot) {
+        const u32 base = static_cast<u32>(outMesh.positions.size());
+        outMesh.positions.push_back(a); outMesh.positions.push_back(b); outMesh.positions.push_back(c);
+        outMesh.indices.push_back(base); outMesh.indices.push_back(base + 1); outMesh.indices.push_back(base + 2);
+        if (hasUv) { cornerUvs.push_back(uva); cornerUvs.push_back(uvb); cornerUvs.push_back(uvc); }
+        if (hasMats) outMesh.triMaterialIds.push_back(matSlot);
+    };
+    for (u32 t = 0; t < tc; ++t) {
+        if (isSel[t]) continue;
+        const u32 i0 = input.indices[t * 3 + 0], i1 = input.indices[t * 3 + 1], i2 = input.indices[t * 3 + 2];
+        appendTri(input.positions[i0], input.positions[i1], input.positions[i2],
+                  hasUv ? input.uvs[i0] : Vec2f{}, hasUv ? input.uvs[i1] : Vec2f{}, hasUv ? input.uvs[i2] : Vec2f{},
+                  hasMats ? input.triMaterialIds[t] : 0u);
+    }
+    const bool subUv   = (simplifiedSub.hasAuthoredUv && simplifiedSub.uvs.size() == simplifiedSub.positions.size());
+    const bool subMats = (simplifiedSub.triMaterialIds.size() == simplifiedSub.indices.size() / 3u);
+    for (size_t t = 0; t < simplifiedSub.indices.size() / 3u; ++t) {
+        const u32 i0 = simplifiedSub.indices[t * 3 + 0], i1 = simplifiedSub.indices[t * 3 + 1], i2 = simplifiedSub.indices[t * 3 + 2];
+        appendTri(simplifiedSub.positions[i0], simplifiedSub.positions[i1], simplifiedSub.positions[i2],
+                  subUv ? simplifiedSub.uvs[i0] : Vec2f{}, subUv ? simplifiedSub.uvs[i1] : Vec2f{}, subUv ? simplifiedSub.uvs[i2] : Vec2f{},
+                  subMats ? simplifiedSub.triMaterialIds[t] : 0u);
+    }
+
+    if (hasUv) outMesh.computeCreaseNormals(cornerUvs);
+    else       outMesh.computeCreaseNormals();
+    outMesh.recomputeBounds();
+    return !outMesh.indices.empty();
+}
+
 // =============================================================================
 // 2. Isotropic Remeshing with BVH Surface Reprojection
 // =============================================================================

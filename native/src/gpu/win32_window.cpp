@@ -360,6 +360,31 @@ bool Win32Window::copyTextToClipboard(HWND owner, const std::string& utf8) {
     return ok;
 }
 
+bool Win32Window::readTextFromClipboard(HWND owner, std::string& outUtf8) {
+    outUtf8.clear();
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return false;
+    if (!OpenClipboard(owner)) return false;
+    HGLOBAL hMem = GetClipboardData(CF_UNICODETEXT);
+    bool ok = false;
+    if (hMem) {
+        const auto* src = static_cast<const wchar_t*>(GlobalLock(hMem));
+        if (src) {
+            const int wlen = static_cast<int>(wcslen(src));
+            if (wlen > 0) {
+                const int ulen = WideCharToMultiByte(CP_UTF8, 0, src, wlen, nullptr, 0, nullptr, nullptr);
+                if (ulen > 0) {
+                    outUtf8.resize(static_cast<size_t>(ulen));
+                    WideCharToMultiByte(CP_UTF8, 0, src, wlen, outUtf8.data(), ulen, nullptr, nullptr);
+                    ok = true;
+                }
+            }
+            GlobalUnlock(hMem);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
 bool Win32Window::showOpenTextureDialog(HWND owner, std::filesystem::path& outPath) {
     wchar_t fileBuf[MAX_PATH * 4]{};
     OPENFILENAMEW ofn{};
@@ -474,6 +499,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.leftDown        = true;
         input_.leftJustPressed = true;
         input_.dragged         = false;
+        input_.altDown         = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown        = (wp & MK_CONTROL) != 0;
         input_.shiftDown       = (wp & MK_SHIFT) != 0;
         input_.pressStartX     = static_cast<f32>(GET_X_LPARAM(lp));
@@ -484,6 +510,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONDBLCLK:
         input_.leftDoubleClicked = true;
+        input_.altDown           = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        input_.ctrlDown          = (wp & MK_CONTROL) != 0;
+        input_.shiftDown         = (wp & MK_SHIFT) != 0;
         input_.mouseX            = static_cast<f32>(GET_X_LPARAM(lp));
         input_.mouseY            = static_cast<f32>(GET_Y_LPARAM(lp));
         return 0;
@@ -492,6 +521,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         ReleaseCapture();
         releasePointerLock();
         input_.leftJustReleased = true;
+        input_.altDown          = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown         = (wp & MK_CONTROL) != 0;
         input_.shiftDown        = (wp & MK_SHIFT) != 0;
         if (input_.leftDown && !input_.dragged) input_.leftClicked = true;
@@ -500,15 +530,22 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_RBUTTONDOWN:
         SetCapture(hwnd_);
-        input_.rightDown   = true;
-        input_.dragged     = false;
-        input_.pressStartX = static_cast<f32>(GET_X_LPARAM(lp));
-        input_.pressStartY = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.rightDown        = true;
+        input_.rightJustPressed = true;
+        input_.dragged          = false;
+        input_.altDown          = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        input_.ctrlDown         = (wp & MK_CONTROL) != 0;
+        input_.shiftDown        = (wp & MK_SHIFT) != 0;
+        input_.pressStartX      = static_cast<f32>(GET_X_LPARAM(lp));
+        input_.pressStartY      = static_cast<f32>(GET_Y_LPARAM(lp));
+        input_.mouseX           = input_.pressStartX;
+        input_.mouseY           = input_.pressStartY;
         return 0;
 
     case WM_RBUTTONUP:
         ReleaseCapture();
         releasePointerLock();
+        input_.rightJustReleased = true;
         if (input_.rightDown && !input_.dragged) input_.rightClicked = true;
         input_.rightDown = false;
         return 0;
@@ -518,6 +555,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.middleDown        = true;
         input_.middleJustPressed = true;
         input_.dragged           = false;
+        input_.altDown           = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        input_.ctrlDown          = (wp & MK_CONTROL) != 0;
+        input_.shiftDown         = (wp & MK_SHIFT) != 0;
         input_.pressStartX       = static_cast<f32>(GET_X_LPARAM(lp));
         input_.pressStartY       = static_cast<f32>(GET_Y_LPARAM(lp));
         input_.mouseX            = input_.pressStartX;
@@ -564,8 +604,25 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CHAR: {
         const wchar_t wc = static_cast<wchar_t>(wp);
-        if (wc >= 32 && wc < 127) {
-            input_.textInput.push_back(static_cast<char>(wc));
+        if (wc >= 0xD800 && wc <= 0xDBFF) {
+            highSurrogate_ = wc;
+            return 0;
+        }
+        if (wc >= 0xDC00 && wc <= 0xDFFF) {
+            if (highSurrogate_ != 0) {
+                const wchar_t pair[2] = {highSurrogate_, wc};
+                highSurrogate_ = 0;
+                char utf8[8]{};
+                const int n = WideCharToMultiByte(CP_UTF8, 0, pair, 2, utf8, sizeof(utf8), nullptr, nullptr);
+                if (n > 0) input_.textInput.append(utf8, static_cast<size_t>(n));
+            }
+            return 0;
+        }
+        highSurrogate_ = 0;
+        if (wc >= 32 && wc != 127) {
+            char utf8[8]{};
+            const int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, utf8, sizeof(utf8), nullptr, nullptr);
+            if (n > 0) input_.textInput.append(utf8, static_cast<size_t>(n));
         }
         return 0;
     }

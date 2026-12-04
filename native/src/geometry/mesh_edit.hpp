@@ -196,10 +196,12 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
                                   u32& outNewLogicalVert);
 
 // Multi-segment polyline Mesh Line Cut: splits intersected triangles & propagates shared edge splits cleanly.
+// When `visibleOnly` is true, only camera-facing triangles (`dot(normal, viewDirLocal) < 0`) are cut.
 // Returns number of newly created triangles.
 u32 meshLineCut(CanonicalMesh& mesh,
                 std::span<const Vec3f> localPolyline,
-                Vec3f viewDirLocal);
+                Vec3f viewDirLocal,
+                bool visibleOnly = false);
 
 // Assigns `globalMaterialId` strictly to `faceIndices` via per-triangle K.faces palette (Polygon Face Material Painting!).
 bool assignMaterialToFaces(CanonicalMesh& mesh,

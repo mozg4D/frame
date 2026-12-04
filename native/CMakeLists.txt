@@ -241,6 +241,8 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
     ENTRY msMeshletEmit PROFILE ms_6_6 OUTPUT_NAME visbuf_ms DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
     ENTRY psVisBuf PROFILE ps_6_6 OUTPUT_NAME visbuf_ps DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_mesh.slang"
+    ENTRY psVisBufCutout PROFILE ps_6_6 OUTPUT_NAME visbuf_ps_cutout DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"
     ENTRY csHizMip0 PROFILE cs_6_6 OUTPUT_NAME hiz_mip0 DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_build.slang"

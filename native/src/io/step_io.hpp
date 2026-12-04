@@ -43,4 +43,16 @@ bool importStepFile(const std::filesystem::path& path,
                     bool merge = false,
                     std::string* outError = nullptr);
 
+// Native ISO 10303-21 STEP AP214 Faceted B-Rep Exporter (physical millimeters, round-trips with importStepBytes!)
+bool exportSceneToStepBytes(const SceneStore& scene,
+                            std::span<const CanonicalMesh> meshes,
+                            std::vector<u8>& outBytes,
+                            f64 sceneToMmScale = 1000.0);
+
+bool saveStepFile(const std::filesystem::path& path,
+                  const SceneStore& scene,
+                  std::span<const CanonicalMesh> meshes,
+                  f64 sceneToMmScale = 1000.0,
+                  std::string* outError = nullptr);
+
 } // namespace frame::io

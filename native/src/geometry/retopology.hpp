@@ -20,6 +20,13 @@ bool retopologizeQem(const CanonicalMesh& input,
                      const RetopoParams& params,
                      CanonicalMesh& outMesh);
 
+// Selected-face-only QEM Retopology: simplifies ONLY `selectedFaces` while keeping perimeter seam vertices
+// pinned and leaving all unselected triangles untouched.
+bool retopologizeSelectedFaces(const CanonicalMesh& input,
+                               std::span<const u32> selectedFaces,
+                               const RetopoParams& params,
+                               CanonicalMesh& outMesh);
+
 // Botsch-Kobbelt Isotropic Curvature-Aware Remeshing (split/collapse/flip/tangential smooth + BVH surface reprojection).
 bool isotropicRemesh(const CanonicalMesh& input,
                      f32 targetEdgeLength,

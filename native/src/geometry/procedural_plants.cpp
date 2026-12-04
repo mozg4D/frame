@@ -121,7 +121,262 @@ bool isGroundPreset(PlantPreset p) {
     return static_cast<u8>(p) >= static_cast<u8>(PlantPreset::Fern);
 }
 
+bool isEvergreenPreset(PlantPreset p) {
+    return p == PlantPreset::Spruce || p == PlantPreset::Pine || p == PlantPreset::Palm ||
+           p == PlantPreset::Fern   || p == PlantPreset::Grass || p == PlantPreset::TallGrass;
+}
+
+// Self-contained WASM-clean uncompressed RGBA PNG encoder (valid zlib stored blocks + CRC32 + Adler32)
+std::vector<u8> encodeRgbaPng(u32 w, u32 h, const std::vector<u8>& rgba) {
+    auto putBE32 = [](std::vector<u8>& dst, u32 v) {
+        dst.push_back(static_cast<u8>((v >> 24) & 0xFFu));
+        dst.push_back(static_cast<u8>((v >> 16) & 0xFFu));
+        dst.push_back(static_cast<u8>((v >>  8) & 0xFFu));
+        dst.push_back(static_cast<u8>( v        & 0xFFu));
+    };
+    auto crc32 = [](const u8* data, size_t len) -> u32 {
+        u32 c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) {
+            c ^= data[i];
+            for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+    auto appendChunk = [&](std::vector<u8>& dst, const char type[4], const std::vector<u8>& payload) {
+        putBE32(dst, static_cast<u32>(payload.size()));
+        const size_t typeOff = dst.size();
+        dst.insert(dst.end(), type, type + 4);
+        dst.insert(dst.end(), payload.begin(), payload.end());
+        putBE32(dst, crc32(dst.data() + typeOff, 4 + payload.size()));
+    };
+
+    // Build raw filtered scanlines (filter byte 0 per row)
+    const size_t rowBytes = 1u + static_cast<size_t>(w) * 4u;
+    std::vector<u8> raw(rowBytes * h, 0u);
+    for (u32 y = 0; y < h; ++y) {
+        raw[y * rowBytes] = 0u;
+        std::copy_n(&rgba[static_cast<size_t>(y) * w * 4u], static_cast<size_t>(w) * 4u, &raw[y * rowBytes + 1u]);
+    }
+
+    // Wrap raw scanlines in valid zlib stored blocks (max 65535 bytes per block) + Adler-32
+    std::vector<u8> zlib;
+    zlib.reserve(raw.size() + 64);
+    zlib.push_back(0x78u);
+    zlib.push_back(0x01u);
+    u32 s1 = 1u, s2 = 0u;
+    for (u8 b : raw) { s1 = (s1 + b) % 65521u; s2 = (s2 + s1) % 65521u; }
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t blk = std::min<size_t>(65535u, raw.size() - pos);
+        const bool last  = (pos + blk >= raw.size());
+        zlib.push_back(last ? 0x01u : 0x00u);
+        const u16 len16 = static_cast<u16>(blk);
+        const u16 nlen  = static_cast<u16>(~len16);
+        zlib.push_back(static_cast<u8>(len16 & 0xFFu));
+        zlib.push_back(static_cast<u8>((len16 >> 8) & 0xFFu));
+        zlib.push_back(static_cast<u8>(nlen & 0xFFu));
+        zlib.push_back(static_cast<u8>((nlen >> 8) & 0xFFu));
+        zlib.insert(zlib.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
+                    raw.begin() + static_cast<ptrdiff_t>(pos + blk));
+        pos += blk;
+    }
+    putBE32(zlib, (s2 << 16) | s1);
+
+    std::vector<u8> png = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    std::vector<u8> ihdr;
+    putBE32(ihdr, w);
+    putBE32(ihdr, h);
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(6u); // RGBA
+    ihdr.push_back(0u); ihdr.push_back(0u); ihdr.push_back(0u);
+    appendChunk(png, "IHDR", ihdr);
+    appendChunk(png, "IDAT", zlib);
+    appendChunk(png, "IEND", {});
+    return png;
+}
+
+f32 hash2(int x, int y) {
+    u32 h = static_cast<u32>(x) * 374761393u + static_cast<u32>(y) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return static_cast<f32>((h ^ (h >> 16)) & 0xFFFFu) / 65535.0f;
+}
+
+f32 valueNoise2(f32 x, f32 y) {
+    const int xi = static_cast<int>(std::floor(x));
+    const int yi = static_cast<int>(std::floor(y));
+    const f32 fx = x - static_cast<f32>(xi);
+    const f32 fy = y - static_cast<f32>(yi);
+    const f32 ux = fx * fx * (3.0f - 2.0f * fx);
+    const f32 uy = fy * fy * (3.0f - 2.0f * fy);
+    const f32 a = hash2(xi, yi),     b = hash2(xi + 1, yi);
+    const f32 c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+    return (a + (b - a) * ux) * (1.0f - uy) + (c + (d - c) * ux) * uy;
+}
+
 } // namespace
+
+PlantSeasonColors computePlantSeason(PlantPreset preset, f64 dayOfYear) {
+    PlantSeasonColors out{};
+    out.isEvergreen = isEvergreenPreset(preset);
+    const f32 day = static_cast<f32>(std::clamp(dayOfYear, 1.0, 365.0));
+
+    // Species-specific bark color
+    if (preset == PlantPreset::Birch)       out.barkRgb = {0.82f, 0.80f, 0.76f};
+    else if (preset == PlantPreset::Pine)   out.barkRgb = {0.42f, 0.28f, 0.19f};
+    else if (preset == PlantPreset::Palm)   out.barkRgb = {0.46f, 0.37f, 0.27f};
+    else if (preset == PlantPreset::Spruce) out.barkRgb = {0.32f, 0.23f, 0.17f};
+    else                                    out.barkRgb = {0.34f, 0.25f, 0.18f};
+
+    // Base lush summer color per species
+    Vec3f summer{0.23f, 0.42f, 0.15f};
+    if (preset == PlantPreset::Spruce)         summer = {0.13f, 0.29f, 0.16f};
+    else if (preset == PlantPreset::Pine)      summer = {0.17f, 0.33f, 0.17f};
+    else if (preset == PlantPreset::Birch)     summer = {0.30f, 0.50f, 0.18f};
+    else if (preset == PlantPreset::Willow)    summer = {0.32f, 0.48f, 0.20f};
+    else if (preset == PlantPreset::Palm)      summer = {0.22f, 0.44f, 0.14f};
+    else if (preset == PlantPreset::Grass || preset == PlantPreset::TallGrass) summer = {0.28f, 0.47f, 0.16f};
+    else if (preset == PlantPreset::Lavender)  summer = {0.46f, 0.32f, 0.68f};
+    else if (preset == PlantPreset::Poppy)     summer = {0.72f, 0.16f, 0.14f};
+    else if (preset == PlantPreset::Daisy)     summer = {0.86f, 0.86f, 0.78f};
+    else if (preset == PlantPreset::Iris)      summer = {0.38f, 0.28f, 0.72f};
+
+    if (out.isEvergreen) {
+        out.foliageRgb = summer;
+        out.foliageDensity = 1.0f;
+        return out;
+    }
+
+    // Deciduous seasonal cycle: Winter (bare) -> Spring (fresh green bud) -> Summer -> Autumn (gold/crimson) -> Winter
+    if (day < 75.0f || day > 325.0f) {
+        out.foliageDensity = 0.0f; // Deep winter: bare branches!
+        out.foliageRgb = {0.42f, 0.28f, 0.14f};
+    } else if (day < 135.0f) {
+        const f32 t = (day - 75.0f) / 60.0f; // 0..1 spring bud-out
+        out.foliageDensity = 0.25f + 0.75f * t;
+        const Vec3f springBud{0.44f, 0.62f, 0.20f};
+        out.foliageRgb = springBud * (1.0f - t) + summer * t;
+    } else if (day <= 255.0f) {
+        out.foliageDensity = 1.0f;
+        out.foliageRgb = summer;
+    } else {
+        const f32 t = (day - 255.0f) / 70.0f; // 0..1 autumn senescence & leaf drop
+        out.foliageDensity = std::clamp(1.0f - 0.85f * t * t, 0.12f, 1.0f);
+        const Vec3f gold{0.76f, 0.56f, 0.12f};
+        const Vec3f crimson{0.62f, 0.22f, 0.10f};
+        if (t < 0.55f) {
+            const f32 k = t / 0.55f;
+            out.foliageRgb = summer * (1.0f - k) + gold * k;
+        } else {
+            const f32 k = (t - 0.55f) / 0.45f;
+            out.foliageRgb = gold * (1.0f - k) + crimson * k;
+        }
+    }
+    return out;
+}
+
+std::vector<u8> generateProceduralBarkPng(PlantPreset preset) {
+    constexpr u32 kSz = 128u;
+    std::vector<u8> rgba(static_cast<size_t>(kSz) * kSz * 4u);
+    const PlantSeasonColors sc = computePlantSeason(preset, 172.0);
+    const bool isBirch = (preset == PlantPreset::Birch);
+
+    for (u32 y = 0; y < kSz; ++y) {
+        const f32 v = static_cast<f32>(y) / static_cast<f32>(kSz);
+        for (u32 x = 0; x < kSz; ++x) {
+            const f32 u = static_cast<f32>(x) / static_cast<f32>(kSz);
+            f32 shade = 0.85f;
+            if (isBirch) {
+                // White birch paper bark with dark horizontal lenticels
+                const f32 base = 0.86f + 0.12f * valueNoise2(u * 12.0f, v * 20.0f);
+                const f32 lent = valueNoise2(u * 6.0f, v * 42.0f);
+                shade = (lent > 0.78f) ? 0.22f : base;
+            } else {
+                // Vertical fibrous bark ridges
+                const f32 f1 = valueNoise2(u * 28.0f, v * 6.0f);
+                const f32 f2 = valueNoise2(u * 56.0f + 7.0f, v * 14.0f);
+                shade = 0.55f + 0.55f * (0.65f * f1 + 0.35f * f2);
+            }
+            const size_t o = (static_cast<size_t>(y) * kSz + x) * 4u;
+            rgba[o + 0] = static_cast<u8>(std::clamp(sc.barkRgb.x * shade, 0.0f, 1.0f) * 255.0f);
+            rgba[o + 1] = static_cast<u8>(std::clamp(sc.barkRgb.y * shade, 0.0f, 1.0f) * 255.0f);
+            rgba[o + 2] = static_cast<u8>(std::clamp(sc.barkRgb.z * shade, 0.0f, 1.0f) * 255.0f);
+            rgba[o + 3] = 255u;
+        }
+    }
+    return encodeRgbaPng(kSz, kSz, rgba);
+}
+
+std::vector<u8> generateProceduralFoliagePng(PlantPreset preset, f64 dayOfYear) {
+    constexpr u32 kSz = 128u;
+    std::vector<u8> rgba(static_cast<size_t>(kSz) * kSz * 4u, 0u);
+    const PlantSeasonColors sc = computePlantSeason(preset, dayOfYear);
+    const bool isNeedle = (preset == PlantPreset::Spruce || preset == PlantPreset::Pine);
+    const bool isBlade  = (preset == PlantPreset::Grass || preset == PlantPreset::TallGrass);
+    const bool isFrond  = (preset == PlantPreset::Palm || preset == PlantPreset::Fern);
+
+    for (u32 y = 0; y < kSz; ++y) {
+        const f32 v = static_cast<f32>(y) / static_cast<f32>(kSz - 1u); // 0 = base, 1 = tip
+        for (u32 x = 0; x < kSz; ++x) {
+            const f32 u = static_cast<f32>(x) / static_cast<f32>(kSz - 1u);
+            const f32 cx = (u - 0.5f) * 2.0f; // -1..1
+            bool inside = false;
+            f32 shade = 0.9f;
+
+            if (isBlade) {
+                const f32 halfW = (1.0f - v * 0.92f) * 0.65f;
+                inside = (std::abs(cx) < halfW);
+                shade = 0.78f + 0.30f * v - 0.12f * std::abs(cx);
+            } else if (isFrond) {
+                // Pinnate frond: central stem + angled side leaflets
+                const bool stem = std::abs(cx) < 0.06f && v > 0.02f && v < 0.96f;
+                const f32 env = std::sin(v * kPiF) * 0.92f;
+                const f32 rib = std::fmod(v * 14.0f - std::abs(cx) * 2.2f + 10.0f, 1.0f);
+                inside = stem || (std::abs(cx) < env && rib > 0.28f && rib < 0.85f);
+                shade = stem ? 0.72f : (0.82f + 0.26f * valueNoise2(u * 18.0f, v * 18.0f));
+            } else if (isNeedle) {
+                // Conifer needle spray radiating along branchlet
+                const f32 env = std::sin(std::clamp(v * 1.05f, 0.0f, 1.0f) * kPiF) * 0.95f;
+                const f32 rib = std::fmod(v * 22.0f - std::abs(cx) * 3.5f + 20.0f, 1.0f);
+                inside = (std::abs(cx) < 0.07f) || (std::abs(cx) < env && rib > 0.35f);
+                shade = 0.74f + 0.34f * valueNoise2(u * 24.0f, v * 24.0f);
+            } else {
+                // Deciduous / flower clustered leaf spray (central twig + 5 overlapping pointed leaves!)
+                const bool stem = std::abs(cx) < 0.035f && v < 0.82f;
+                struct LeafDisk { f32 lx, ly, rx, ry, ang; };
+                static constexpr LeafDisk kLeaves[5] = {
+                    { 0.00f, 0.78f, 0.28f, 0.22f,  0.00f},
+                    {-0.38f, 0.54f, 0.30f, 0.20f, -0.55f},
+                    { 0.38f, 0.54f, 0.30f, 0.20f,  0.55f},
+                    {-0.34f, 0.26f, 0.28f, 0.19f, -0.75f},
+                    { 0.34f, 0.26f, 0.28f, 0.19f,  0.75f},
+                };
+                inside = stem;
+                for (int li = 0; li < 5; ++li) {
+                    const auto& lf = kLeaves[li];
+                    const f32 dx = cx - lf.lx, dy = v - lf.ly;
+                    const f32 ca = std::cos(lf.ang), sa = std::sin(lf.ang);
+                    const f32 rx = (dx * ca - dy * sa) / lf.rx;
+                    const f32 ry = (dx * sa + dy * ca) / lf.ry;
+                    // Pointed leaf silhouette
+                    const f32 d2 = rx * rx + ry * ry * (1.0f + 0.35f * std::abs(rx));
+                    if (d2 <= 1.0f) {
+                        inside = true;
+                        const f32 vein = 1.0f - 0.14f * std::exp(-std::abs(rx) * 14.0f);
+                        shade = (0.82f + 0.24f * (1.0f - d2) + 0.12f * valueNoise2(u * 16.0f, v * 16.0f)) * vein;
+                    }
+                }
+            }
+
+            const size_t o = (static_cast<size_t>(y) * kSz + x) * 4u;
+            // Always write tinted RGB even in transparent border pixels to prevent dark halo on bilinear filtering!
+            rgba[o + 0] = static_cast<u8>(std::clamp(sc.foliageRgb.x * shade, 0.0f, 1.0f) * 255.0f);
+            rgba[o + 1] = static_cast<u8>(std::clamp(sc.foliageRgb.y * shade, 0.0f, 1.0f) * 255.0f);
+            rgba[o + 2] = static_cast<u8>(std::clamp(sc.foliageRgb.z * shade, 0.0f, 1.0f) * 255.0f);
+            rgba[o + 3] = inside ? 255u : 0u;
+        }
+    }
+    return encodeRgbaPng(kSz, kSz, rgba);
+}
 
 const char* plantPresetId(PlantPreset p) {
     static constexpr const char* kIds[16] = {
@@ -182,8 +437,10 @@ bool generateProceduralPlant(const PlantParams& params,
     // Frame contract: Zero Growth or zero ground-plant Density produces empty geometry!
     const f32 growthFrac  = static_cast<f32>(std::clamp(params.growth, 0.0, 100.0) * 0.01);
     const f32 densityFrac = static_cast<f32>(std::clamp(params.density, 0.0, 100.0) * 0.01);
+    const PlantSeasonColors season = computePlantSeason(params.preset, params.dayOfYear);
+    const f32 effFoliageDensity = densityFrac * season.foliageDensity;
     const bool ground = isGroundPreset(params.preset);
-    if (growthFrac <= 1e-4f || (ground && densityFrac <= 1e-4f)) {
+    if (growthFrac <= 1e-4f || (ground && effFoliageDensity <= 1e-4f)) {
         outMesh.recomputeBounds();
         return true;
     }
@@ -198,7 +455,7 @@ bool generateProceduralPlant(const PlantParams& params,
     if (ground) {
         // Ground presets: NO woody sleeves, fixed soil anchor at Y=0!
         if (params.preset == PlantPreset::Fern) {
-            const u32 fronds = std::max<u32>(3u, static_cast<u32>(std::lround(12.0f * densityFrac * (0.4f + 0.6f * growthFrac))));
+            const u32 fronds = std::max<u32>(3u, static_cast<u32>(std::lround(12.0f * effFoliageDensity * (0.4f + 0.6f * growthFrac))));
             for (u32 i = 0; i < fronds; ++i) {
                 const f32 az = (2.0f * kPiF * static_cast<f32>(i)) / static_cast<f32>(fronds) + rng.nextF(-0.22f, 0.22f);
                 const f32 elev = rng.nextF(0.42f, 0.88f);
@@ -208,7 +465,7 @@ bool generateProceduralPlant(const PlantParams& params,
             }
         } else {
             // Grass / TallGrass / Shrub / Flowers: crossed clumps anchored at Y=0
-            const u32 clumps = std::max<u32>(4u, static_cast<u32>(std::lround(18.0f * densityFrac)));
+            const u32 clumps = std::max<u32>(4u, static_cast<u32>(std::lround(18.0f * effFoliageDensity)));
             const f32 footprint = H * (params.preset == PlantPreset::Shrub ? 0.55f : 0.32f);
             for (u32 i = 0; i < clumps; ++i) {
                 const f32 r = std::sqrt(rng.nextF(0.0f, 1.0f)) * footprint;
@@ -238,7 +495,9 @@ bool generateProceduralPlant(const PlantParams& params,
         }
         acc.addWoodySleeve(spine, radii, 7u);
         const Vec3f crown = spine.back();
-        const u32 fronds = std::max<u32>(6u, static_cast<u32>(std::lround(14.0f * densityFrac)));
+        const u32 fronds = (effFoliageDensity > 1e-4f)
+                               ? std::max<u32>(6u, static_cast<u32>(std::lround(14.0f * effFoliageDensity)))
+                               : 0u;
         for (u32 i = 0; i < fronds; ++i) {
             const f32 az = (2.0f * kPiF * static_cast<f32>(i)) / static_cast<f32>(fronds) + rng.nextF(-0.12f, 0.12f);
             const f32 elev = rng.nextF(0.15f, 0.72f);
@@ -250,6 +509,7 @@ bool generateProceduralPlant(const PlantParams& params,
         // Woody trees (Oak, Pine, Spruce, Birch, Poplar, Willow, Bush)
         const u32 numTrunks = std::clamp(params.trunks, 1u, 7u);
         const bool isConifer = (params.coniferShape > 50.0);
+        const f32 branchF = static_cast<f32>(std::clamp(params.branching, 10.0, 100.0) * 0.01);
         const f32 baseR = H * (params.preset == PlantPreset::Bush ? 0.025f : 0.045f) * (0.5f + 0.7f * thickF);
 
         for (u32 ti = 0; ti < numTrunks; ++ti) {
@@ -271,9 +531,9 @@ bool generateProceduralPlant(const PlantParams& params,
             }
             acc.addWoodySleeve(trunkPts, trunkRad, 6u);
 
-            // Primary branches + crown foliage sprays
+            // Primary branches + seasonal crown foliage sprays (0 sprays in deep winter on deciduous trees!)
             const u32 numBranches = std::max<u32>(
-                4u, static_cast<u32>(std::lround((isConifer ? 14.0f : 9.0f) * (0.5f + 0.5f * densityFrac) / std::sqrt(static_cast<f32>(numTrunks)))));
+                4u, static_cast<u32>(std::lround((isConifer ? 14.0f : 9.0f) * (0.4f + 0.6f * branchF) / std::sqrt(static_cast<f32>(numTrunks)))));
             for (u32 bi = 0; bi < numBranches; ++bi) {
                 const f32 bt = isConifer ? (0.18f + 0.78f * static_cast<f32>(bi) / static_cast<f32>(numBranches))
                                          : (0.42f + 0.58f * static_cast<f32>(bi) / static_cast<f32>(numBranches));
@@ -291,8 +551,10 @@ bool generateProceduralPlant(const PlantParams& params,
                 const f32 br0 = trunkRad[idx0] * 0.58f;
                 acc.addWoodySleeve({bOrigin, bMid, bEnd}, {br0, br0 * 0.55f, br0 * 0.2f}, 4u);
 
+                if (effFoliageDensity <= 1e-4f) continue; // Bare winter branches!
+
                 // Foliage spray cards around distal bough (elevated + oblique views)
-                const u32 sprays = std::max<u32>(2u, static_cast<u32>(std::lround(4.0f * densityFrac)));
+                const u32 sprays = std::max<u32>(1u, static_cast<u32>(std::lround(4.0f * effFoliageDensity)));
                 for (u32 si = 0; si < sprays; ++si) {
                     const f32 st = 0.55f + 0.45f * static_cast<f32>(si) / static_cast<f32>(sprays);
                     const Vec3f spPos = bOrigin * (1.0f - st) + bEnd * st;

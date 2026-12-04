@@ -21,6 +21,7 @@ std::string lowerExt(const std::filesystem::path& p) {
 }
 
 bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
+                                    SceneStore& dstScene,
                                     JobSystem& jobs,
                                     CanonicalMesh& outMesh,
                                     std::string* outError) {
@@ -55,13 +56,51 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         tmpScene.evaluateHierarchy(jobs);
     }
 
+    // Import & deduplicate external file materials into destination SceneStore (multi-material FileInstance parity!)
+    std::vector<u32> matRemap(tmpScene.materials().size(), kInvalidU32);
+    for (size_t mi = 0; mi < tmpScene.materials().size(); ++mi) {
+        const MaterialRecord& srcM = tmpScene.materials()[mi];
+        u32 found = kInvalidU32;
+        for (size_t di = 0; di < dstScene.materials().size(); ++di) {
+            const MaterialRecord& dm = dstScene.materials()[di];
+            if (dm.name == srcM.name &&
+                std::abs(dm.h - srcM.h) < 1e-2 && std::abs(dm.s - srcM.s) < 1e-2 &&
+                std::abs(dm.l - srcM.l) < 1e-2 && std::abs(dm.rough - srcM.rough) < 1e-2 &&
+                std::abs(dm.metal - srcM.metal) < 1e-2) {
+                found = static_cast<u32>(di);
+                break;
+            }
+        }
+        if (found != kInvalidU32) {
+            matRemap[mi] = found;
+        } else {
+            MaterialRecord copyM = srcM;
+            copyM.uid = dstScene.allocateFreshGuid();
+            for (u32 s = 0; s < kMapSlotCount; ++s) {
+                copyM.mapAssets[s] = kInvalidU32;
+                copyM.mapGuids[s]  = Guid128{};
+            }
+            matRemap[mi] = dstScene.addMaterial(std::move(copyM));
+        }
+    }
+    for (auto& tm : tmpMeshes) {
+        for (u32& p : tm.materialPalette) {
+            if (p < matRemap.size() && matRemap[p] != kInvalidU32) p = matRemap[p];
+        }
+    }
+
     std::vector<EvaluatedOccurrence> occs;
     tmpScene.collectEvaluatedOccurrences(occs, false);
     std::vector<mesh_edit::ConnectSource> srcs;
     srcs.reserve(occs.size());
     for (const auto& o : occs) {
         if (o.meshIndex < tmpMeshes.size() && !tmpMeshes[o.meshIndex].indices.empty()) {
-            srcs.push_back({&tmpMeshes[o.meshIndex], o.world, kInvalidU32});
+            u32 dstMat = kInvalidU32;
+            if (o.ownerId.isValid() && tmpScene.isAlive(o.ownerId)) {
+                const u32 sm = tmpScene.materialIds()[tmpScene.toDense(o.ownerId)];
+                if (sm < matRemap.size()) dstMat = matRemap[sm];
+            }
+            srcs.push_back({&tmpMeshes[o.meshIndex], o.world, dstMat});
         }
     }
     if (srcs.empty()) {
@@ -120,7 +159,7 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
         if (needsLoad) {
             CanonicalMesh loaded{};
             std::string err;
-            if (loadExternalFileAsCombinedMesh(canon, jobs, loaded, &err)) {
+            if (loadExternalFileAsCombinedMesh(canon, scene, jobs, loaded, &err)) {
                 if (entry.meshIndex == kInvalidU32 || entry.meshIndex >= meshes.size()) {
                     entry.meshIndex = static_cast<u32>(meshes.size());
                     meshes.push_back(std::move(loaded));

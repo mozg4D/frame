@@ -178,6 +178,7 @@ CameraPoseSnapshot ViewportCamera::capturePose() const {
         target_,
         yaw_,
         pitch_,
+        roll_,
         distance_,
         orthoHalfHeight_,
         rememberedDepth_
@@ -189,6 +190,7 @@ void ViewportCamera::restorePose(const CameraPoseSnapshot& snap) {
     target_          = snap.target;
     yaw_             = snap.yaw;
     pitch_           = snap.pitch;
+    roll_            = snap.roll;
     distance_        = std::max(snap.distance, 0.02);
     orthoHalfHeight_ = std::max(snap.orthoHalfHeight, 0.002);
     rememberedDepth_ = std::max(snap.rememberedDepth, 0.02);
@@ -237,14 +239,14 @@ void ViewportCamera::recomputePose() {
         upD    = {0.0,  0.0, -1.0};
         break;
     case ViewKind::Front:
-        fwdD   = {0.0,  0.0, -1.0};
-        rightD = {1.0,  0.0,  0.0};
+        fwdD   = {1.0,  0.0,  0.0};
+        rightD = {0.0,  0.0,  1.0};
         upD    = {0.0,  1.0,  0.0};
         break;
     case ViewKind::Right:
-        fwdD   = {-1.0, 0.0,  0.0};
-        rightD = { 0.0, 0.0, -1.0};
-        upD    = { 0.0, 1.0,  0.0};
+        fwdD   = {0.0,  0.0, -1.0};
+        rightD = {1.0,  0.0,  0.0};
+        upD    = {0.0,  1.0,  0.0};
         break;
     case ViewKind::Perspective:
     default: {
@@ -257,6 +259,14 @@ void ViewportCamera::recomputePose() {
         fwdD   = normalize(target_ - positionWorld_);
         rightD = normalize(cross(fwdD, Vec3d{0.0, 1.0, 0.0}));
         upD    = cross(rightD, fwdD);
+        if (std::abs(roll_) > 1e-9) {
+            const f64 cr = std::cos(roll_);
+            const f64 sr = std::sin(roll_);
+            const Vec3d r2 = rightD * cr + upD * sr;
+            const Vec3d u2 = upD * cr - rightD * sr;
+            rightD = r2;
+            upD    = u2;
+        }
         break;
     }
     }

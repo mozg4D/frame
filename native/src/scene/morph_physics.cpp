@@ -143,6 +143,14 @@ u32 MorphTag::addPoseFromSpline(const SplineCageData& posedCage, const std::stri
     return static_cast<u32>(poses.size() - 1);
 }
 
+bool MorphTag::removePose(u32 poseIdx) {
+    if (poseIdx >= poses.size()) return false;
+    poses.erase(poses.begin() + static_cast<ptrdiff_t>(poseIdx));
+    if (activePoseIndex >= poses.size() && !poses.empty()) activePoseIndex = static_cast<u32>(poses.size() - 1);
+    ++evalRevision;
+    return true;
+}
+
 bool MorphTag::setPoseWeight(u32 poseIdx, f64 weightPct) {
     if (poseIdx >= poses.size() || !std::isfinite(weightPct)) return false;
     poses[poseIdx].weight = std::clamp(weightPct, -200.0, 200.0);
@@ -157,45 +165,195 @@ bool MorphTag::setPoseWeightByName(const std::string& name, f64 weightPct) {
     return false;
 }
 
+bool MorphTag::setPoseInterp(u32 poseIdx, MorphInterp interp) {
+    if (poseIdx >= poses.size()) return false;
+    poses[poseIdx].interp = interp;
+    ++evalRevision;
+    return true;
+}
+
+bool MorphTag::commitEditedPoseFromPolygon(const CanonicalMesh& sculptedMesh) {
+    if (isSplineDomain || restPositions.empty() || activePoseIndex >= poses.size()) return false;
+    auto& pose = poses[activePoseIndex];
+    pose.deltas.clear();
+    const size_t n = std::min(restPositions.size(), sculptedMesh.positions.size());
+    for (size_t i = 0; i < n; ++i) {
+        const Vec3f d = sculptedMesh.positions[i] - restPositions[i];
+        if (dot(d, d) > 1e-12f) pose.deltas.push_back({static_cast<u32>(i), d});
+    }
+    ++evalRevision;
+    return true;
+}
+
+bool MorphTag::commitEditedPoseFromSpline(const SplineCageData& sculptedCage) {
+    if (!isSplineDomain || restCage.vertices.empty() || activePoseIndex >= poses.size()) return false;
+    auto& pose = poses[activePoseIndex];
+    pose.deltas.clear();
+    const size_t n = std::min(restCage.vertices.size(), sculptedCage.vertices.size());
+    for (size_t i = 0; i < n; ++i) {
+        const Vec3d d = sculptedCage.vertices[i].pos - restCage.vertices[i].pos;
+        if (dot(d, d) > 1e-12) {
+            pose.deltas.push_back({static_cast<u32>(i), {static_cast<f32>(d.x), static_cast<f32>(d.y), static_cast<f32>(d.z)}});
+        }
+    }
+    ++evalRevision;
+    return true;
+}
+
+bool MorphTag::solveWeightsFromTargets(std::span<const std::pair<u32, Vec3f>> targetVertPositions, f64 damping) {
+    const size_t P = poses.size();
+    if (P == 0 || targetVertPositions.empty()) return false;
+
+    // Build damped least-squares normal system: (J^T J + lambda * I) w = J^T (p_target - p_rest)
+    std::vector<f64> A(P * P, 0.0);
+    std::vector<f64> b(P, 0.0);
+    const f64 lam = std::max(damping, 1e-8);
+    for (size_t p = 0; p < P; ++p) A[p * P + p] = lam;
+
+    for (const auto& [vi, targetP] : targetVertPositions) {
+        Vec3f restP{};
+        if (isSplineDomain) {
+            if (vi >= restCage.vertices.size()) continue;
+            restP = {static_cast<f32>(restCage.vertices[vi].pos.x),
+                     static_cast<f32>(restCage.vertices[vi].pos.y),
+                     static_cast<f32>(restCage.vertices[vi].pos.z)};
+        } else {
+            if (vi >= restPositions.size()) continue;
+            restP = restPositions[vi];
+        }
+        const Vec3d dy{targetP.x - restP.x, targetP.y - restP.y, targetP.z - restP.z};
+
+        // Gather each pose's delta vector at vertex `vi`
+        std::vector<Vec3d> col(P, {0.0, 0.0, 0.0});
+        for (size_t p = 0; p < P; ++p) {
+            for (const auto& [dvIdx, dv] : poses[p].deltas) {
+                if (dvIdx == vi) { col[p] = {dv.x, dv.y, dv.z}; break; }
+            }
+        }
+        for (size_t r = 0; r < P; ++r) {
+            if (dot(col[r], col[r]) <= 1e-20) continue;
+            b[r] += dot(col[r], dy);
+            for (size_t c = r; c < P; ++c) {
+                const f64 v = dot(col[r], col[c]);
+                A[r * P + c] += v;
+                if (r != c) A[c * P + r] += v;
+            }
+        }
+    }
+
+    // Solve P x P linear system via Gaussian elimination with partial pivoting
+    std::vector<f64> w(P, 0.0);
+    for (size_t col = 0; col < P; ++col) {
+        size_t piv = col;
+        f64 best = std::abs(A[col * P + col]);
+        for (size_t r = col + 1; r < P; ++r) {
+            if (std::abs(A[r * P + col]) > best) { best = std::abs(A[r * P + col]); piv = r; }
+        }
+        if (best < 1e-14) continue;
+        if (piv != col) {
+            for (size_t c = col; c < P; ++c) std::swap(A[col * P + c], A[piv * P + c]);
+            std::swap(b[col], b[piv]);
+        }
+        const f64 diag = A[col * P + col];
+        for (size_t r = col + 1; r < P; ++r) {
+            const f64 f = A[r * P + col] / diag;
+            b[r] -= f * b[col];
+            for (size_t c = col; c < P; ++c) A[r * P + c] -= f * A[col * P + c];
+        }
+    }
+    for (size_t r = P; r-- > 0;) {
+        f64 sum = b[r];
+        for (size_t c = r + 1; c < P; ++c) sum -= A[r * P + c] * w[c];
+        const f64 diag = A[r * P + r];
+        w[r] = (std::abs(diag) > 1e-14) ? (sum / diag) : 0.0;
+    }
+
+    for (size_t p = 0; p < P; ++p) {
+        if (std::isfinite(w[p])) {
+            poses[p].weight = std::clamp(w[p] * 100.0, -200.0, 200.0);
+        }
+    }
+    ++evalRevision;
+    return true;
+}
+
 bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
     if (!enabled || isSplineDomain || restPositions.empty()) return false;
     if (mesh.positions.size() != restPositions.size()) return false;
 
     mesh.positions = restPositions;
-    for (const auto& pose : poses) {
-        const f32 w = static_cast<f32>(pose.weight * 0.01);
-        if (std::abs(w) < 1e-6f || pose.deltas.empty()) continue;
 
-        if (pose.interp == MorphInterp::Arc) {
-            // Rotational Arc trajectory around pose's stationary anchor centroid
-            Vec3f restCen{0, 0, 0};
-            for (const auto& [vi, _] : pose.deltas) {
-                if (vi < restPositions.size()) restCen = restCen + restPositions[vi];
-            }
-            restCen = restCen * (1.0f / static_cast<f32>(pose.deltas.size()));
-            for (const auto& [vi, d] : pose.deltas) {
-                if (vi >= mesh.positions.size()) continue;
-                const Vec3f r0 = restPositions[vi] - restCen;
-                const Vec3f r1 = (restPositions[vi] + d) - restCen;
-                const f32 l0 = length(r0), l1 = length(r1);
-                if (l0 > 1e-5f && l1 > 1e-5f) {
-                    const Vec3f u0 = r0 * (1.0f / l0), u1 = r1 * (1.0f / l1);
-                    const f32 cosA = std::clamp(dot(u0, u1), -1.0f, 1.0f);
-                    const f32 ang  = std::acos(cosA);
-                    if (ang > 1e-3f && ang < kPiF - 1e-3f) {
-                        const f32 sinA = std::sin(ang);
-                        const Vec3f slerpDir = (u0 * std::sin((1.0f - w) * ang) + u1 * std::sin(w * ang)) * (1.0f / sinA);
-                        const f32 interpL = l0 + (l1 - l0) * w;
-                        mesh.positions[vi] = mesh.positions[vi] + ((restCen + slerpDir * interpL) - restPositions[vi]);
-                        continue;
-                    }
+    // MorphMode::Edit isolates activePoseIndex at 100% weight for direct pose sculpting!
+    if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
+        for (const auto& [vi, d] : poses[activePoseIndex].deltas) {
+            if (vi < mesh.positions.size()) mesh.positions[vi] = restPositions[vi] + d;
+        }
+    } else {
+        // Collect consecutive MorphInterp::Spline poses for smooth Catmull-Rom cubic trajectory
+        std::vector<size_t> splinePoseIdx;
+        for (size_t pi = 0; pi < poses.size(); ++pi) {
+            if (poses[pi].interp == MorphInterp::Spline) splinePoseIdx.push_back(pi);
+        }
+        for (size_t pi = 0; pi < poses.size(); ++pi) {
+            const auto& pose = poses[pi];
+            const f32 w = static_cast<f32>(pose.weight * 0.01);
+            if (std::abs(w) < 1e-6f || pose.deltas.empty()) continue;
+
+            if (pose.interp == MorphInterp::Spline) {
+                // Smooth cubic Hermite / Catmull-Rom trajectory (smooth S-curve entry/exit + arc bend across adjacent spline poses)
+                const f32 t = std::clamp(w, 0.0f, 1.0f);
+                const f32 h00 = 2.0f * t * t * t - 3.0f * t * t + 1.0f;
+                const f32 h10 = t * t * t - 2.0f * t * t + t;
+                const f32 h01 = -2.0f * t * t * t + 3.0f * t * t;
+                const f32 h11 = t * t * t - t * t;
+                // Find neighbor spline pose for smooth tangent blending if present
+                const MorphPose* nextP = nullptr;
+                for (size_t k = 0; k + 1 < splinePoseIdx.size(); ++k) {
+                    if (splinePoseIdx[k] == pi) { nextP = &poses[splinePoseIdx[k + 1]]; break; }
                 }
-                mesh.positions[vi] = mesh.positions[vi] + d * w;
-            }
-        } else {
-            for (const auto& [vi, d] : pose.deltas) {
-                if (vi < mesh.positions.size()) {
+                const f32 sWeight = (w >= 0.0f && w <= 1.0f) ? (h01 + 0.5f * (h10 + h11)) : w;
+                (void)h00;
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi >= mesh.positions.size()) continue;
+                    Vec3f tangentBoost{0, 0, 0};
+                    if (nextP && w > 0.0f && w < 1.0f) {
+                        for (const auto& [nvi, nd] : nextP->deltas) {
+                            if (nvi == vi) { tangentBoost = (nd - d) * (0.25f * h11); break; }
+                        }
+                    }
+                    mesh.positions[vi] = mesh.positions[vi] + d * sWeight + tangentBoost;
+                }
+            } else if (pose.interp == MorphInterp::Arc) {
+                // Rotational Arc trajectory around pose's stationary anchor centroid
+                Vec3f restCen{0, 0, 0};
+                for (const auto& [vi, _] : pose.deltas) {
+                    if (vi < restPositions.size()) restCen = restCen + restPositions[vi];
+                }
+                restCen = restCen * (1.0f / static_cast<f32>(pose.deltas.size()));
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi >= mesh.positions.size()) continue;
+                    const Vec3f r0 = restPositions[vi] - restCen;
+                    const Vec3f r1 = (restPositions[vi] + d) - restCen;
+                    const f32 l0 = length(r0), l1 = length(r1);
+                    if (l0 > 1e-5f && l1 > 1e-5f) {
+                        const Vec3f u0 = r0 * (1.0f / l0), u1 = r1 * (1.0f / l1);
+                        const f32 cosA = std::clamp(dot(u0, u1), -1.0f, 1.0f);
+                        const f32 ang  = std::acos(cosA);
+                        if (ang > 1e-3f && ang < kPiF - 1e-3f) {
+                            const f32 sinA = std::sin(ang);
+                            const Vec3f slerpDir = (u0 * std::sin((1.0f - w) * ang) + u1 * std::sin(w * ang)) * (1.0f / sinA);
+                            const f32 interpL = l0 + (l1 - l0) * w;
+                            mesh.positions[vi] = mesh.positions[vi] + ((restCen + slerpDir * interpL) - restPositions[vi]);
+                            continue;
+                        }
+                    }
                     mesh.positions[vi] = mesh.positions[vi] + d * w;
+                }
+            } else {
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi < mesh.positions.size()) {
+                        mesh.positions[vi] = mesh.positions[vi] + d * w;
+                    }
                 }
             }
         }
@@ -222,17 +380,65 @@ bool MorphTag::evaluateSpline(SplineCageData& cage) const {
     for (size_t i = 0; i < restCage.vertices.size(); ++i) restPos[i] = restCage.vertices[i].pos;
     for (size_t i = 0; i < restCage.segments.size(); ++i) restH[i] = {restCage.segments[i].ha, restCage.segments[i].hb};
 
-    for (const auto& pose : poses) {
-        const f64 w = pose.weight * 0.01;
-        if (std::abs(w) < 1e-6) continue;
-        for (const auto& [vi, d] : pose.deltas) {
+    if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
+        for (const auto& [vi, d] : poses[activePoseIndex].deltas) {
             if (vi < cage.vertices.size()) {
-                cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
+                cage.vertices[vi].pos = restPos[vi] + Vec3d{d.x, d.y, d.z};
+            }
+        }
+    } else {
+        for (const auto& pose : poses) {
+            const f64 w = pose.weight * 0.01;
+            if (std::abs(w) < 1e-6 || pose.deltas.empty()) continue;
+            if (pose.interp == MorphInterp::Arc) {
+                Vec3d restCen{0, 0, 0};
+                for (const auto& [vi, _] : pose.deltas) {
+                    if (vi < restPos.size()) restCen = restCen + restPos[vi];
+                }
+                restCen = restCen * (1.0 / static_cast<f64>(pose.deltas.size()));
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi >= cage.vertices.size()) continue;
+                    const Vec3d r0 = restPos[vi] - restCen;
+                    const Vec3d r1 = (restPos[vi] + Vec3d{d.x, d.y, d.z}) - restCen;
+                    const f64 l0 = length(r0), l1 = length(r1);
+                    if (l0 > 1e-6 && l1 > 1e-6) {
+                        const Vec3d u0 = r0 * (1.0 / l0), u1 = r1 * (1.0 / l1);
+                        const f64 ang = std::acos(std::clamp(dot(u0, u1), -1.0, 1.0));
+                        if (ang > 1e-3 && ang < kPiD - 1e-3) {
+                            const Vec3d sl = (u0 * std::sin((1.0 - w) * ang) + u1 * std::sin(w * ang)) * (1.0 / std::sin(ang));
+                            const f64 iL = l0 + (l1 - l0) * w;
+                            cage.vertices[vi].pos = cage.vertices[vi].pos + ((restCen + sl * iL) - restPos[vi]);
+                            continue;
+                        }
+                    }
+                    cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
+                }
+            } else if (pose.interp == MorphInterp::Spline) {
+                const f64 t = std::clamp(w, 0.0, 1.0);
+                const f64 sW = (w >= 0.0 && w <= 1.0) ? (3.0 * t * t - 2.0 * t * t * t) : w;
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi < cage.vertices.size()) {
+                        cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * sW, d.y * sW, d.z * sW};
+                    }
+                }
+            } else {
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi < cage.vertices.size()) {
+                        cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
+                    }
+                }
             }
         }
     }
     updateSplineHandlesPolar(restCage, restPos, restH, cage);
     return true;
+}
+
+void SplinePhysicsTag::pinVertices(std::span<const u32> verts, bool pinned, size_t totalVerts) {
+    if (vertexMasses.size() < totalVerts) vertexMasses.resize(totalVerts, 1.0);
+    for (u32 vi : verts) {
+        if (vi < vertexMasses.size()) vertexMasses[vi] = pinned ? 0.0 : 1.0;
+    }
 }
 
 // =============================================================================

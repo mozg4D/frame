@@ -27,12 +27,14 @@
 namespace frame {
 
 enum EntityFlags : u8 {
-    kEntityVisible       = 1u << 0,
-    kEntitySelected      = 1u << 1,
-    kEntityHovered       = 1u << 2,
-    kEntityDynamic       = 1u << 3,
-    kEntityUseMaterialId = 1u << 4, // Bits [8..31] of GpuInstanceData::flagsAndMaterial store 24-bit materialId!
-    kEntityEnabled       = 1u << 5, // Generator / light / modifier enable toggle
+    kEntityVisible           = 1u << 0,
+    kEntitySelected          = 1u << 1,
+    kEntityHovered           = 1u << 2,
+    kEntityDynamic           = 1u << 3,
+    kEntityUseMaterialId     = 1u << 4, // Bits [8..31] of GpuInstanceData::flagsAndMaterial store 24-bit materialId!
+    kEntityEnabled           = 1u << 5, // Generator / light / modifier enable toggle
+    kEntityCurvatureBend     = 1u << 6, // Per-entity CurvatureTag GPU shading: Bend (max principal curvature)
+    kEntityCurvatureGaussian = 1u << 7, // Per-entity CurvatureTag GPU shading: Gaussian curvature (signed)
 };
 
 enum class EntityKind : u8 {
@@ -121,9 +123,10 @@ struct StockAssetParams {
 };
 
 struct MaterialFaceTag {
-    Guid128         tagUid{};
-    u32             materialId = kInvalidU32;
-    std::vector<u32> faceIndices; // Empty = unmasked whole-object material tag
+    Guid128          tagUid{};
+    u32              materialId = kInvalidU32;
+    std::vector<u32> faceIndices; // Empty = unmasked whole-object material tag (or cellIndices on SplinePatch)
+    std::vector<u32> cellIndices; // Optional SplinePatch source cell indices (survives subdivision rebuilds!)
 };
 
 struct BooleanParams {
@@ -204,17 +207,28 @@ static_assert(sizeof(GpuInstanceData) == 80);
 
 // Evaluated renderable/exportable mesh occurrence (primary mesh or generator-expanded copy)
 struct EvaluatedOccurrence {
-    EntityId         ownerId = EntityId::invalid();
-    EntityId         sourceId = EntityId::invalid();
-    Mat4d            world   = Mat4d::identity();
-    u32              meshIndex  = kInvalidU32;
-    u32              materialId = kInvalidU32;
+    EntityId         ownerId              = EntityId::invalid();
+    EntityId         sourceId             = EntityId::invalid();
+    EntityId         symmetrySourceId     = EntityId::invalid(); // Authored source leaf through nested Symmetry (stops at Instance/Cloner)
+    Mat4d            world                = Mat4d::identity();
+    Mat4d            sourceToOccurrence   = Mat4d::identity();   // Exact occ.world * inv(sourceWorld) for Symmetry delta conjugation
+    u32              meshIndex            = kInvalidU32;
+    u32              materialId           = kInvalidU32;
     BoundingSphere4f localSphere{};
-    u32              colorRgba8 = packRgba8(185, 195, 210, 255);
-    u8               roughness8 = 115;
-    u8               metallic8  = 20;
-    u8               matType    = 0;
-    u8               flags      = kEntityVisible | kEntityEnabled;
+    u32              colorRgba8           = packRgba8(185, 195, 210, 255);
+    u8               roughness8           = 115;
+    u8               metallic8            = 20;
+    u8               matType              = 0;
+    u8               flags                = kEntityVisible | kEntityEnabled;
+    bool             isSymmetryOccurrence = false;
+};
+
+// Transient clicked Symmetry occurrence (selects authored source, draws gizmo at clicked reflection, conjugates delta back!)
+struct ActiveSymmetryOccurrence {
+    EntityId sourceId    = EntityId::invalid();
+    EntityId ownerId     = EntityId::invalid();
+    Mat4d    sourceToOcc = Mat4d::identity();
+    bool     active      = false;
 };
 
 struct EntityCreateDesc {
@@ -508,6 +522,8 @@ public:
     void setParamSolidDesc(EntityId id, const parametric::ParamSolidDesc& p, bool recordUndo = false);
     void setParamSplineDesc(EntityId id, const parametric::ParamSplineDesc& p, bool recordUndo = false);
     void setPlantParams(EntityId id, const plants::PlantParams& p, bool recordUndo = false);
+    void setStockAssetParams(EntityId id, const StockAssetParams& p, bool recordUndo = false);
+    bool applyStockCarColorPreset(EntityId id, const std::string& presetName, bool recordUndo = true);
 
     // Sparse Tag Stores (Morph, Spline Physics, Curvature, Material Stack) — 0 overhead when unused!
     MorphTag*         morphTag(EntityId id);
@@ -527,13 +543,27 @@ public:
 
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
+    void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const;
     u32  effectiveMaterialId(EntityId id) const; // Resolves own unmasked material or inherited ancestor material!
 
     // Scene Documentation (Doc) & AuthorData stores
-    SceneDocStore&         documentation() { return doc_; }
-    const SceneDocStore&   documentation() const { return doc_; }
-    AuthorDataStore&       authorData() { return authorData_; }
-    const AuthorDataStore& authorData() const { return authorData_; }
+    SceneDocStore&                  documentation() { return doc_; }
+    const SceneDocStore&            documentation() const { return doc_; }
+    AuthorDataStore&                authorData() { return authorData_; }
+    const AuthorDataStore&          authorData() const { return authorData_; }
+    FrameFieldsStore&               fields() { return fields_; }
+    const FrameFieldsStore&         fields() const { return fields_; }
+    SceneControlProgramStore&       programs() { return programs_; }
+    const SceneControlProgramStore& programs() const { return programs_; }
+    std::vector<UnknownHashRecord>&       unknownHashRecords() { return unknownHashRecords_; }
+    const std::vector<UnknownHashRecord>& unknownHashRecords() const { return unknownHashRecords_; }
+
+    // Canonical 9-mode HASH shading persistence (0..5 legacy + 6=render, 7=render-wire, 8=render-isoparms)
+    u8   savedShadingMode() const { return savedShadingMode_; }
+    void setSavedShadingMode(u8 m) { savedShadingMode_ = (m <= 8u) ? m : 2u; }
+    u8   savedDisplayUnit() const { return savedDisplayUnit_; }
+    void setSavedDisplayUnit(u8 u) { savedDisplayUnit_ = (u <= 6u) ? u : 2u; }
+    bool applySceneControlWidget(const SceneControlWidget& w);
 
     // Keyframed Timeline & Animation System
     AnimationSystem&       animation() { return animation_; }
@@ -567,6 +597,9 @@ public:
     std::vector<EntityId> subtreeOf(EntityId root) const;
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
     bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true, bool recordUndo = true);
+    bool                  reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bool placeAfter, bool recordUndo = true);
+    i32                   siblingOrderOf(EntityId id) const;
+    bool                  hasCustomSiblingOrder() const { return !siblingOrder_.empty(); }
     EntityId              groupSelected(const std::string& name = "Group", bool recordUndo = true);
     u32                   ungroupSelected(bool recordUndo = true);
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true);
@@ -593,6 +626,8 @@ public:
     u32  addMaterialWithUndo(MaterialRecord mat);
     u32  duplicateMaterialWithUndo(u32 materialId);
     bool deleteMaterialWithUndo(u32 materialId);
+    u32  cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> meshes);
+    u32  pruneUnusedTextureAssets();
     bool renameMaterialWithUndo(u32 materialId, std::string newName);
     bool setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx);
     bool clearMaterialMapWithUndo(u32 materialId, u32 mapSlot);
@@ -644,6 +679,15 @@ public:
     std::vector<EntityId> selectedRoots() const; // Excludes entities whose ancestor is also selected
     u32                   selectedCount() const { return selectedCount_; }
 
+    // Transient clicked Symmetry occurrence tracking & live generator occurrence lookup
+    const ActiveSymmetryOccurrence&         activeSymmetryOccurrence() const { return activeSymOcc_; }
+    void                                    setActiveSymmetryOccurrence(ActiveSymmetryOccurrence occ) { activeSymOcc_ = occ; }
+    void                                    clearActiveSymmetryOccurrence() { activeSymOcc_ = {}; }
+    const std::vector<EvaluatedOccurrence>& lastEvaluatedOccurrences() const { return lastEvaluatedOccurrences_; }
+    EntityId                                resolvePickedOccurrence(u32 instanceIdx,
+                                                                    EntityId fallbackEntity,
+                                                                    ActiveSymmetryOccurrence* outSymOcc = nullptr) const;
+
     // Evaluates dirty Float64 world matrices level-by-level in parallel.
     // Returns number of updated instances.
     u32 evaluateHierarchy(JobSystem& jobs);
@@ -691,7 +735,8 @@ private:
                               EntityId ownerOverride,
                               u8 ownerFlagsOverride,
                               std::vector<EvaluatedOccurrence>& out,
-                              u32 depth) const;
+                              u32 depth,
+                              bool fromSymmetry = false) const;
 
     HandlePool<EntityTag> handles_;
 
@@ -735,13 +780,27 @@ private:
     std::unordered_map<u32, plants::PlantParams>         plantParams_;
     std::unordered_map<u32, StockAssetParams>            stockAssetParams_;
 
+    struct PlantMaterialBinding {
+        u32                 barkMatId        = kInvalidU32;
+        u32                 foliageMatId     = kInvalidU32;
+        plants::PlantPreset lastPreset       = plants::PlantPreset::Oak;
+        i32                 lastSeasonBucket = -999;
+    };
+    std::unordered_map<u32, PlantMaterialBinding> plantMatBindings_;
+    std::unordered_set<u32>                       extrudeDefaultPivotSet_;
+
     std::unordered_map<u32, MorphTag>                     morphTags_;
     std::unordered_map<u32, SplinePhysicsTag>             physicsTags_;
     std::unordered_map<u32, CurvatureTag>                 curvatureTags_;
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
 
-    SceneDocStore   doc_;
-    AuthorDataStore authorData_;
+    SceneDocStore                  doc_;
+    AuthorDataStore                authorData_;
+    FrameFieldsStore               fields_;
+    SceneControlProgramStore       programs_;
+    std::vector<UnknownHashRecord> unknownHashRecords_;
+    u8                             savedShadingMode_ = 2u; // Solid+Isoparms
+    u8                             savedDisplayUnit_ = 2u; // Millimeters
 
     std::span<const CanonicalMesh> surfaceClonerMeshes_{};
     AnimationSystem animation_;
@@ -776,6 +835,10 @@ private:
     EntityId primarySelected_ = EntityId::invalid();
     EntityId hovered_         = EntityId::invalid();
     u32      selectedCount_   = 0;
+
+    ActiveSymmetryOccurrence         activeSymOcc_{};
+    std::vector<EvaluatedOccurrence> lastEvaluatedOccurrences_;
+    std::unordered_map<u32, i32>     siblingOrder_;
 
     // Non-destructive Isolate Mode (never mutates kEntityVisible or Undo history!)
     bool                    isolated_ = false;

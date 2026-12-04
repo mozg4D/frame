@@ -147,20 +147,54 @@ u32 appendMeshletsForIndices(MeshletizedMesh& out,
         gm.coneCutoff     = bounds.cone_cutoff;
         out.meshlets.push_back(gm);
 
+        const bool hasTriEdges = (mesh.triEdgeFlags.size() == mesh.indices.size() / 3);
+        const bool hasCurvMask = (mesh.triCurvatureMask.size() == mesh.indices.size() / 3);
         for (u32 t = 0; t < rm.triangle_count; ++t) {
-            const u32 i0 = rawTris[rm.triangle_offset + t * 3 + 0];
-            const u32 i1 = rawTris[rm.triangle_offset + t * 3 + 1];
-            const u32 i2 = rawTris[rm.triangle_offset + t * 3 + 2];
-            out.meshletTriangles.push_back(i0 | (i1 << 8) | (i2 << 16) | matBits);
+            const u32 i0 = rawTris[rm.triangle_offset + t * 3 + 0] & kTriIdxMask;
+            const u32 i1 = rawTris[rm.triangle_offset + t * 3 + 1] & kTriIdxMask;
+            const u32 i2 = rawTris[rm.triangle_offset + t * 3 + 2] & kTriIdxMask;
+            u32 canonTri = kInvalidU32;
+            u32 rot      = 0u;
             if (canonTriIds) {
                 const u32 v0 = rawVerts[rm.vertex_offset + i0];
                 const u32 v1 = rawVerts[rm.vertex_offset + i1];
                 const u32 v2 = rawVerts[rm.vertex_offset + i2];
                 auto it = triLookup.find(TriKey{v0, v1, v2});
-                if (it == triLookup.end()) it = triLookup.find(TriKey{v1, v2, v0});
-                if (it == triLookup.end()) it = triLookup.find(TriKey{v2, v0, v1});
-                out.meshletTriToCanonTri.push_back(it != triLookup.end() ? it->second : kInvalidU32);
+                if (it != triLookup.end()) {
+                    canonTri = it->second; rot = 0u;
+                } else if ((it = triLookup.find(TriKey{v1, v2, v0})) != triLookup.end()) {
+                    canonTri = it->second; rot = 1u;
+                } else if ((it = triLookup.find(TriKey{v2, v0, v1})) != triLookup.end()) {
+                    canonTri = it->second; rot = 2u;
+                }
+                out.meshletTriToCanonTri.push_back(canonTri);
             }
+            u32 extraBits = 0u;
+            if (hasTriEdges && canonTri != kInvalidU32 && canonTri < mesh.triEdgeFlags.size()) {
+                const u8 ef = mesh.triEdgeFlags[canonTri];
+                // Rotate per-triangle edge bits (bit0=bc opp v0, bit1=ca opp v1, bit2=ab opp v2) to match meshopt vertex rotation
+                bool bc = (ef & 1u) != 0u;
+                bool ca = (ef & 2u) != 0u;
+                bool ab = (ef & 4u) != 0u;
+                if (rot == 1u) {
+                    // (i0,i1,i2) = (b,c,a) => opp i0 is ca, opp i1 is ab, opp i2 is bc
+                    bool nb = ca, nc = ab, na = bc;
+                    bc = nb; ca = nc; ab = na;
+                } else if (rot == 2u) {
+                    // (i0,i1,i2) = (c,a,b) => opp i0 is ab, opp i1 is bc, opp i2 is ca
+                    bool nb = ab, nc = bc, na = ca;
+                    bc = nb; ca = nc; ab = na;
+                }
+                extraBits |= kTriHasEdgeMaskBit;
+                if (bc) extraBits |= kTriEdgeBcBit;
+                if (ca) extraBits |= kTriEdgeCaBit;
+                if (ab) extraBits |= kTriEdgeAbBit;
+            }
+            if (hasCurvMask && canonTri != kInvalidU32 && canonTri < mesh.triCurvatureMask.size() &&
+                mesh.triCurvatureMask[canonTri] != 0u) {
+                extraBits |= kTriCurvatureMaskBit;
+            }
+            out.meshletTriangles.push_back(i0 | (i1 << 8) | (i2 << 16) | extraBits | matBits);
         }
     }
 
@@ -324,10 +358,11 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
 
     const size_t triCount = iCount / 3;
     out.localSphere    = mesh.sphere;
-    out.totalTriangles = static_cast<u32>(triCount);
-    out.isClosedSolid  = detectClosedSolid(mesh);
-    out.hasAuthoredUv  = mesh.hasAuthoredUv;
-    out.materialTable  = mesh.materialPalette;
+    out.totalTriangles   = static_cast<u32>(triCount);
+    out.isClosedSolid    = detectClosedSolid(mesh);
+    out.hasAuthoredUv    = mesh.hasAuthoredUv;
+    out.hasCurvatureMask = (mesh.triCurvatureMask.size() == triCount);
+    out.materialTable    = mesh.materialPalette;
 
     // 1. Pack canonical GPU vertices once (shared across LOD0 and compact LOD1!)
     out.vertices.resize(vCount);

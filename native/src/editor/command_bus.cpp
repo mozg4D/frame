@@ -1420,6 +1420,358 @@ void registerCoreSceneCommands(CommandBus& bus, SceneStore& scene, SceneClipboar
                 << ",\"gpuOrigin\":[" << scene.gpuOrigin().x << "," << scene.gpuOrigin().y << "," << scene.gpuOrigin().z << "]}";
             return {true, oss.str()};
         });
+
+    // -------------------------------------------------------------------------
+    // FrameFields CAS Store (`fields.list/read/write/delete`)
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"fields.list", "List FrameFields entries for scene root or entity",
+         {{"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            Guid128 owner{};
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity"); e && e->isValid() && scene.isAlive(*e)) {
+                owner = scene.guids()[scene.toDense(*e)];
+            }
+            const auto list = scene.fields().list(owner);
+            std::ostringstream oss;
+            oss << "[";
+            for (size_t i = 0; i < list.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "{\"name\":\"" << list[i].name << "\",\"kind\":\"" << list[i].kind
+                    << "\",\"rev\":" << list[i].revision << "}";
+            }
+            oss << "]";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"fields.read", "Read a typed FrameField value by name",
+         {{"name", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            Guid128 owner{};
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity"); e && e->isValid() && scene.isAlive(*e)) {
+                owner = scene.guids()[scene.toDense(*e)];
+            }
+            const std::string& nm = *CommandBus::getArg<std::string>(args, "name");
+            const auto* fe = scene.fields().read(owner, nm);
+            if (!fe) return {false, "FrameField not found: " + nm};
+            std::ostringstream oss;
+            oss << "{\"name\":\"" << fe->name << "\",\"kind\":\"" << fe->kind << "\",\"rev\":" << fe->revision;
+            if (fe->kind == "number") oss << ",\"value\":" << fe->numVal;
+            else if (fe->kind == "bool") oss << ",\"value\":" << (fe->boolVal ? "true" : "false");
+            else oss << ",\"value\":\"" << fe->strVal << "\"";
+            oss << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"fields.write", "Write a typed FrameField with optional CAS expectedRevision",
+         {{"name", ArgType::String, true}, {"kind", ArgType::String, false},
+          {"numValue", ArgType::Double, false}, {"boolValue", ArgType::Bool, false},
+          {"value", ArgType::String, false}, {"entity", ArgType::EntityId, false},
+          {"expectedRevision", ArgType::Int, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            Guid128 owner{};
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity"); e && e->isValid() && scene.isAlive(*e)) {
+                owner = scene.guids()[scene.toDense(*e)];
+            }
+            FrameFieldEntry fe{};
+            fe.name = *CommandBus::getArg<std::string>(args, "name");
+            if (const auto* k = CommandBus::getArg<std::string>(args, "kind")) fe.kind = *k;
+            else if (args.contains("numValue")) fe.kind = "number";
+            else if (args.contains("boolValue")) fe.kind = "bool";
+            else fe.kind = "string";
+            if (args.contains("numValue")) fe.numVal = readDouble(args, "numValue", 0.0);
+            if (const auto* b = CommandBus::getArg<bool>(args, "boolValue")) fe.boolVal = *b;
+            if (const auto* s = CommandBus::getArg<std::string>(args, "value")) fe.strVal = *s;
+            const u64 expRev = CommandBus::getArg<i64>(args, "expectedRevision")
+                                   ? static_cast<u64>(std::max<i64>(0, *CommandBus::getArg<i64>(args, "expectedRevision")))
+                                   : 0ull;
+            std::string err;
+            if (!scene.fields().write(owner, std::move(fe), expRev, &err)) return {false, err};
+            return {true, "FrameField saved"};
+        });
+
+    bus.registerCommand(
+        {"fields.delete", "Delete a FrameField by name",
+         {{"name", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            Guid128 owner{};
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity"); e && e->isValid() && scene.isAlive(*e)) {
+                owner = scene.guids()[scene.toDense(*e)];
+            }
+            if (!scene.fields().remove(owner, *CommandBus::getArg<std::string>(args, "name"))) {
+                return {false, "FrameField not found"};
+            }
+            return {true, "FrameField deleted"};
+        });
+
+    // -------------------------------------------------------------------------
+    // Declarative Scene Control Programs (`programs.list/get/set/delete/run`)
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"programs.list", "List registered Scene Control programs", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            std::ostringstream oss;
+            oss << "[";
+            const auto& all = scene.programs().all();
+            for (size_t i = 0; i < all.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "{\"id\":\"" << all[i].id << "\",\"title\":\"" << all[i].title
+                    << "\",\"widgets\":" << all[i].widgets.size()
+                    << ",\"enabled\":" << (all[i].enabled ? "true" : "false") << "}";
+            }
+            oss << "]";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"programs.get", "Read a Scene Control program by id",
+         {{"id", ArgType::String, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto* p = scene.programs().get(*CommandBus::getArg<std::string>(args, "id"));
+            if (!p) return {false, "Program not found"};
+            return {true, p->source};
+        });
+
+    bus.registerCommand(
+        {"programs.set", "Create or update a declarative Scene Control program",
+         {{"id", ArgType::String, true}, {"title", ArgType::String, false},
+          {"source", ArgType::String, true}, {"enabled", ArgType::Bool, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            SceneControlProgram prog{};
+            prog.id     = *CommandBus::getArg<std::string>(args, "id");
+            prog.source = *CommandBus::getArg<std::string>(args, "source");
+            if (const auto* t = CommandBus::getArg<std::string>(args, "title")) prog.title = *t;
+            if (const auto* e = CommandBus::getArg<bool>(args, "enabled")) prog.enabled = *e;
+            if (!scene.programs().set(std::move(prog))) return {false, "Invalid program id"};
+            const auto* saved = scene.programs().get(*CommandBus::getArg<std::string>(args, "id"));
+            return {true, "Program saved (" + std::to_string(saved ? saved->widgets.size() : 0u) + " widgets)"};
+        });
+
+    bus.registerCommand(
+        {"programs.delete", "Delete a Scene Control program by id",
+         {{"id", ArgType::String, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            if (!scene.programs().remove(*CommandBus::getArg<std::string>(args, "id"))) {
+                return {false, "Program not found"};
+            }
+            return {true, "Program deleted"};
+        });
+
+    bus.registerCommand(
+        {"programs.run", "Apply all slider/toggle widgets of a Scene Control program (or single widgetId)",
+         {{"id", ArgType::String, true}, {"widgetId", ArgType::String, false}, {"value", ArgType::Double, false}}},
+        [&scene, &bus, readDouble](const CommandArgs& args) -> CommandResult {
+            auto* p = scene.programs().get(*CommandBus::getArg<std::string>(args, "id"));
+            if (!p) return {false, "Program not found"};
+            const std::string* wFilter = CommandBus::getArg<std::string>(args, "widgetId");
+            u32 applied = 0;
+            for (auto& w : p->widgets) {
+                if (wFilter && !wFilter->empty() && w.id != *wFilter) continue;
+                if (args.contains("value")) {
+                    const f64 nv = readDouble(args, "value", w.value);
+                    w.value   = std::clamp(nv, w.minVal, w.maxVal);
+                    w.boolVal = (nv > 0.5);
+                }
+                if (w.kind == "button" && !w.command.empty()) {
+                    if (bus.hasCommand(w.command)) { bus.dispatch(w.command); ++applied; }
+                } else if (scene.applySceneControlWidget(w)) {
+                    ++applied;
+                }
+            }
+            return {true, "Executed program (" + std::to_string(applied) + " widget(s))"};
+        });
+
+    // -------------------------------------------------------------------------
+    // Generic Property Animation, Morph, Physics, Shading & Material AI Tools
+    // -------------------------------------------------------------------------
+    bus.registerCommand(
+        {"anim.setPropertyKey", "Keyframe any generic propertyPath (morph.0, camera.fov, plant.growth, extrude.depth, etc.)",
+         {{"propertyPath", ArgType::String, true}, {"value", ArgType::Double, true},
+          {"frame", ArgType::Double, false}, {"entity", ArgType::EntityId, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
+            const Guid128 g = scene.guids()[scene.toDense(target)];
+            const std::string& pp = *CommandBus::getArg<std::string>(args, "propertyPath");
+            const f64 val = readDouble(args, "value", 0.0);
+            const f64 fr  = args.contains("frame") ? readDouble(args, "frame", 0.0) : scene.animation().timeline().currentFrame;
+            scene.animation().setSingleChannelKeyWithUndo(scene, g, AnimChannelKind::CustomProperty, fr, val, pp);
+            return {true, "Keyed " + pp + " at frame " + std::to_string(static_cast<i64>(std::llround(fr))), target};
+        });
+
+    bus.registerCommand(
+        {"anim.setRange", "Set animation timeline start/end frames and FPS",
+         {{"startFrame", ArgType::Double, false}, {"endFrame", ArgType::Double, false}, {"fps", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            auto& tl = scene.animation().timeline();
+            if (args.contains("startFrame")) tl.startFrame = readDouble(args, "startFrame", tl.startFrame);
+            if (args.contains("endFrame"))   tl.endFrame   = std::max(tl.startFrame + 1.0, readDouble(args, "endFrame", tl.endFrame));
+            if (args.contains("fps"))        tl.fps        = std::clamp(readDouble(args, "fps", tl.fps), 1.0, 240.0);
+            return {true, "Updated timeline range"};
+        });
+
+    bus.registerCommand(
+        {"anim.listTracks", "List all animation tracks and key counts", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            std::ostringstream oss;
+            oss << "[";
+            const auto& trs = scene.animation().tracks();
+            for (size_t i = 0; i < trs.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "{\"target\":\"" << trs[i].targetGuid.toHex()
+                    << "\",\"channel\":" << static_cast<u32>(trs[i].channel)
+                    << ",\"propertyPath\":\"" << trs[i].propertyPath
+                    << "\",\"keys\":" << trs[i].keys.size() << "}";
+            }
+            oss << "]";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"morph.setMode", "Set MorphTag mode (solve/modelling/edit) and optional activePoseIndex",
+         {{"mode", ArgType::String, true}, {"activePose", ArgType::UInt32, false}, {"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
+            auto* mt = scene.morphTag(target);
+            if (!mt) return {false, "Entity has no MorphTag"};
+            const std::string& m = *CommandBus::getArg<std::string>(args, "mode");
+            if (m == "solve") mt->mode = MorphMode::Solve;
+            else if (m == "edit") mt->mode = MorphMode::Edit;
+            else mt->mode = MorphMode::Modelling;
+            if (const auto* ap = CommandBus::getArg<u32>(args, "activePose"); ap && *ap < mt->poses.size()) {
+                mt->activePoseIndex = *ap;
+            }
+            scene.markCadDirty();
+            return {true, "Updated Morph mode", target};
+        });
+
+    bus.registerCommand(
+        {"morph.setInterp", "Set MorphTag pose interpolation (linear/arc/spline)",
+         {{"poseIndex", ArgType::UInt32, true}, {"interp", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
+            auto* mt = scene.morphTag(target);
+            if (!mt) return {false, "Entity has no MorphTag"};
+            const std::string& s = *CommandBus::getArg<std::string>(args, "interp");
+            const MorphInterp mi = (s == "arc") ? MorphInterp::Arc : (s == "spline" ? MorphInterp::Spline : MorphInterp::Linear);
+            if (!mt->setPoseInterp(*CommandBus::getArg<u32>(args, "poseIndex"), mi)) return {false, "Pose index out of range"};
+            scene.markCadDirty();
+            return {true, "Updated Morph interpolation", target};
+        });
+
+    bus.registerCommand(
+        {"physics.configure", "Configure SplinePhysicsTag stretch/bend/follow/damping/gravity/ground/iterations",
+         {{"entity", ArgType::EntityId, false}, {"stiffness", ArgType::Double, false}, {"bend", ArgType::Double, false},
+          {"follow", ArgType::Double, false}, {"damping", ArgType::Double, false}, {"gravityY", ArgType::Double, false},
+          {"groundY", ArgType::Double, false}, {"hasGround", ArgType::Bool, false}, {"iterations", ArgType::UInt32, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
+            auto& pt = scene.ensurePhysicsTag(target);
+            if (args.contains("stiffness")) pt.stretchStiff = std::clamp(readDouble(args, "stiffness", pt.stretchStiff), 0.0, 1.0);
+            if (args.contains("bend"))      pt.bendStiff    = std::clamp(readDouble(args, "bend", pt.bendStiff), 0.0, 1.0);
+            if (args.contains("follow"))    pt.followStiff  = std::clamp(readDouble(args, "follow", pt.followStiff), 0.0, 1.0);
+            if (args.contains("damping"))   pt.damping      = std::clamp(readDouble(args, "damping", pt.damping), 0.0, 1.0);
+            if (args.contains("gravityY"))  pt.gravity.y    = std::clamp(readDouble(args, "gravityY", pt.gravity.y), -100.0, 100.0);
+            if (args.contains("groundY"))   pt.groundY      = readDouble(args, "groundY", pt.groundY);
+            if (const auto* hg = CommandBus::getArg<bool>(args, "hasGround")) pt.hasGroundY = *hg;
+            if (const auto* it = CommandBus::getArg<u32>(args, "iterations")) pt.iterations = std::clamp(*it, 1u, 32u);
+            return {true, "Updated SplinePhysicsTag", target};
+        });
+
+    bus.registerCommand(
+        {"physics.bindCollider", "Bind a scene entity as dynamic sphere collider on a SplinePhysicsTag",
+         {{"collider", ArgType::EntityId, true}, {"entity", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            const EntityId col = *CommandBus::getArg<EntityId>(args, "collider");
+            if (!target.isValid() || !scene.isAlive(target) || !col.isValid() || !scene.isAlive(col)) return {false, "Invalid entity"};
+            auto& pt = scene.ensurePhysicsTag(target);
+            const Guid128 cg = scene.guids()[scene.toDense(col)];
+            if (std::find(pt.colliderEntityGuids.begin(), pt.colliderEntityGuids.end(), cg) == pt.colliderEntityGuids.end()) {
+                pt.colliderEntityGuids.push_back(cg);
+            }
+            return {true, "Bound physics collider", target};
+        });
+
+    bus.registerCommand(
+        {"scene.setShading", "Set scene saved shading mode (0..8 or solid/solid-wire/solid-isoparms/wire/isoparms/off/render/render-wire/render-isoparms)",
+         {{"mode", ArgType::String, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const std::string& s = *CommandBus::getArg<std::string>(args, "mode");
+            u8 m = 2u;
+            if (s == "solid" || s == "0")                m = 0u;
+            else if (s == "solid-wire" || s == "1")      m = 1u;
+            else if (s == "solid-isoparms" || s == "2")  m = 2u;
+            else if (s == "wire" || s == "3")            m = 3u;
+            else if (s == "isoparms" || s == "4")        m = 4u;
+            else if (s == "off" || s == "5")             m = 5u;
+            else if (s == "render" || s == "6")          m = 6u;
+            else if (s == "render-wire" || s == "7")     m = 7u;
+            else if (s == "render-isoparms" || s == "8") m = 8u;
+            else return {false, "Unknown shading mode: " + s};
+            scene.setSavedShadingMode(m);
+            return {true, "Set shading mode " + s};
+        });
+
+    bus.registerCommand(
+        {"material.create", "Create a new PBR material with optional name and HSL/rough/metal/opac",
+         {{"name", ArgType::String, false}, {"h", ArgType::Double, false}, {"s", ArgType::Double, false},
+          {"l", ArgType::Double, false}, {"rough", ArgType::Double, false}, {"metal", ArgType::Double, false},
+          {"opac", ArgType::Double, false}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            MaterialRecord m{};
+            m.name  = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("mat" + std::to_string(scene.materials().size()));
+            m.h     = readDouble(args, "h", 0.0);
+            m.s     = std::clamp(readDouble(args, "s", 0.0), 0.0, 100.0);
+            m.l     = std::clamp(readDouble(args, "l", 50.0), 0.0, 100.0);
+            m.rough = std::clamp(readDouble(args, "rough", 45.0), 0.0, 100.0);
+            m.metal = std::clamp(readDouble(args, "metal", 0.0), 0.0, 100.0);
+            m.opac  = std::clamp(readDouble(args, "opac", 0.0), 0.0, 100.0);
+            const u32 idx = scene.addMaterialWithUndo(std::move(m));
+            return {true, std::to_string(idx)};
+        });
+
+    bus.registerCommand(
+        {"scene.listMaterials", "List all scene materials (index, name, HSL, rough, metal, opac)", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            std::ostringstream oss;
+            oss << "[";
+            const auto& mats = scene.materials();
+            for (size_t i = 0; i < mats.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "{\"index\":" << i << ",\"name\":\"" << mats[i].name
+                    << "\",\"h\":" << mats[i].h << ",\"s\":" << mats[i].s << ",\"l\":" << mats[i].l
+                    << ",\"rough\":" << mats[i].rough << ",\"metal\":" << mats[i].metal << ",\"opac\":" << mats[i].opac << "}";
+            }
+            oss << "]";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"diagnostics.selection", "Report currently selected entity IDs and GUIDs", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            const auto sel = scene.selectedEntities();
+            std::ostringstream oss;
+            oss << "[";
+            for (size_t i = 0; i < sel.size(); ++i) {
+                if (i > 0) oss << ",";
+                const u32 sl = scene.toDense(sel[i]);
+                oss << "{\"id\":" << sel[i].raw << ",\"guid\":\"" << scene.guids()[sl].toHex()
+                    << "\",\"name\":\"" << scene.names()[sl] << "\"}";
+            }
+            oss << "]";
+            return {true, oss.str()};
+        });
 }
 
 } // namespace frame::editor

@@ -5,6 +5,8 @@
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/spline_patch.hpp"
 
+#include <array>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +41,7 @@ struct MorphTag {
     bool                 enabled = true;
     bool                 isSplineDomain = false;
     MorphMode            mode = MorphMode::Modelling;
+    u32                  activePoseIndex = 0; // Active pose isolated during MorphMode::Edit
     std::vector<Vec3f>   restPositions;     // Rest positions for polygon mesh
     SplineCageData       restCage;          // Rest cage for spline/SplinePatch
     std::vector<MorphPose> poses;
@@ -49,8 +52,17 @@ struct MorphTag {
 
     u32  addPoseFromPolygon(const CanonicalMesh& posedMesh, const std::string& name, MorphInterp interp = MorphInterp::Linear);
     u32  addPoseFromSpline(const SplineCageData& posedCage, const std::string& name, MorphInterp interp = MorphInterp::Linear);
+    bool removePose(u32 poseIdx);
     bool setPoseWeight(u32 poseIdx, f64 weightPct);
     bool setPoseWeightByName(const std::string& name, f64 weightPct);
+    bool setPoseInterp(u32 poseIdx, MorphInterp interp);
+
+    // MorphMode::Edit: writes sculpted deltas directly into poses[activePoseIndex]
+    bool commitEditedPoseFromPolygon(const CanonicalMesh& sculptedMesh);
+    bool commitEditedPoseFromSpline(const SplineCageData& sculptedCage);
+
+    // MorphMode::Solve: damped least-squares solver finding optimal pose weights from dragged target vertices!
+    bool solveWeightsFromTargets(std::span<const std::pair<u32, Vec3f>> targetVertPositions, f64 damping = 1e-3);
 
     // Evaluates weighted poses onto target mesh/cage in-place (ready for GPU upload + 0.099ms DXR BLAS Refit!)
     bool evaluatePolygon(CanonicalMesh& mesh) const;
@@ -81,6 +93,7 @@ struct SplinePhysicsTag {
     f64                          groundY         = 0.0;
     std::vector<f64>             vertexMasses;   // 0 = pinned/kinematic, >0 = dynamic
     std::vector<PhysicsCollider> colliders;
+    std::vector<Guid128>         colliderEntityGuids; // Bound scene entities projected as dynamic sphere colliders!
 
     // Runtime simulation state (initialized from rest cage on first step or reset)
     bool                         initialized = false;
@@ -91,6 +104,7 @@ struct SplinePhysicsTag {
     std::vector<DistConstraint>  stretchConstraints;
     std::vector<DistConstraint>  bendConstraints;
 
+    void pinVertices(std::span<const u32> verts, bool pinned, size_t totalVerts);
     void resetFromCage(const SplineCageData& cage);
     bool step(SplineCageData& cage, f64 dtSec);
 };

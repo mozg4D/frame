@@ -9,11 +9,12 @@
 namespace frame {
 
 // Canonical Frame viewport projections (all right-handed with det = +1 matching DX12 CCW winding)
+// Matches Frame AGENTS.md / index.html: Top looks -Y (+X right), Right looks -Z (+X right, +Y up), Front looks +X (+Z right, +Y up)!
 enum class ViewKind : u8 {
     Perspective = 0,
     Top         = 1, // Looking -Y (+X right, -Z up) -> XZ grid
-    Front       = 2, // Looking -Z (+X right, +Y up) -> XY grid
-    Right       = 3, // Looking -X (-Z right, +Y up) -> YZ grid
+    Front       = 2, // Looking +X (+Z right, +Y up) -> YZ grid
+    Right       = 3, // Looking -Z (+X right, +Y up) -> XY grid
 };
 
 inline const char* viewKindLabel(ViewKind k) {
@@ -31,6 +32,7 @@ struct CameraPoseSnapshot {
     Vec3d    target{0.0, 0.0, 0.0};
     f64      yaw             = 0.65;
     f64      pitch           = 0.42;
+    f64      roll            = 0.0;
     f64      distance        = 95.0;
     f64      orthoHalfHeight = 12.0;
     f64      rememberedDepth = 12.0;
@@ -47,6 +49,8 @@ public:
     void     setViewKind(ViewKind kind);
 
     void setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, f64 distance);
+    void setRollRad(f64 rollRad) { roll_ = rollRad; recomputePose(); }
+    f64  rollRad() const { return roll_; }
     void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
     void setFovDeg(f32 deg) { fovYRad_ = std::clamp(deg, 10.0f, 120.0f) * (kPiF / 180.0f); }
     void orbit(f64 deltaYawRad, f64 deltaPitchRad);
@@ -120,6 +124,7 @@ private:
     Vec3d positionWorld_{0.0, 40.0, 90.0};
     f64   yaw_             = 0.65;
     f64   pitch_           = 0.42;
+    f64   roll_            = 0.0;
     f64   distance_        = 95.0;
     f64   orthoHalfHeight_ = 12.0;
     f64   rememberedDepth_ = 95.0;

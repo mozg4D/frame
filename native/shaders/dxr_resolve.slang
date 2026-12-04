@@ -64,7 +64,40 @@ inline float3 ptBlendWorldGrid(float3 baseColor, float2 pixelCenter, float scene
 
     float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
     float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(ndc, 0.01f, 1.0f));
-    float3 rayDir = normalize(pFar.xyz / pFar.w - pNear.xyz / pNear.w);
+    float3 nearP = pNear.xyz / pNear.w;
+    float3 farP  = pFar.xyz / pFar.w;
+    float3 rayDir = normalize(farP - nearP);
+
+    if (isOrthoCamera()) {
+        if (sceneDepthRevZ > 0.0f) return baseColor;
+        uint vk = cameraViewKind();
+        float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
+        float3 pPlane = camWorld + nearP;
+        float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
+        float pxWorld = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-5f);
+
+        float targetStep = max(pxWorld * 24.0f, 1e-4f);
+        float exp10 = floor(log2(targetStep) / log2(10.0f));
+        float minorStep = pow(10.0f, exp10);
+        float majorStep = minorStep * 10.0f;
+
+        float2 gMin = abs(frac(coord2 / minorStep - 0.5f) - 0.5f) * (minorStep / pxWorld);
+        float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
+        float2 gMaj = abs(frac(coord2 / majorStep - 0.5f) - 0.5f) * (majorStep / pxWorld);
+        float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
+
+        float3 col = baseColor;
+        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMin * 0.12f);
+        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMaj * 0.24f);
+
+        float axA = 1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f));
+        float axB = 1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f));
+        float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
+        float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
+        col = lerp(col, colA, axA * 0.85f);
+        col = lerp(col, colB, axB * 0.85f);
+        return col;
+    }
 
     float camY = gFrame.cameraWorldPosFrac.y;
     if (abs(rayDir.y) < 1e-5f) return baseColor;
@@ -195,9 +228,10 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
 
         uint2 vis = visBuf.Load(int3(px, 0));
         float depthRevZ = depthBuf.Load(int3(px, 0));
+        uint rawVisX = vis.x & 0x7FFFFFFFu;
 
-        if (vis.x != 0u) {
-            uint instIdx      = vis.x - 1u;
+        if (rawVisX != 0u) {
+            uint instIdx      = rawVisX - 1u;
             uint localMeshlet = vis.y >> 8u;
             uint localTri     = vis.y & 0xFFu;
 
@@ -217,9 +251,9 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                 GpuMeshDesc mesh = meshes[inst.meshIndex];
                 GpuMeshlet  ml   = meshlets[mesh.meshletBase + localMeshlet];
                 uint packedTri   = meshletTris[mesh.meshletTriangleBase + ml.triangleOffset + localTri];
-                uint i0 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & 0xFFu)];
-                uint i1 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & 0xFFu)];
-                uint i2 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & 0xFFu)];
+                uint i0 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & kTriIdxMask)];
+                uint i1 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & kTriIdxMask)];
+                uint i2 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & kTriIdxMask)];
 
                 GpuVertex v0 = vertices[mesh.vertexBase + i0];
                 GpuVertex v1 = vertices[mesh.vertexBase + i1];
@@ -239,10 +273,16 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                 if (showWire || showIso) {
                     float3 grad    = sqrt(bd.ddx * bd.ddx + bd.ddy * bd.ddy);
                     float3 distPx  = abs(bd.lambda) / max(grad, float3(1e-6f, 1e-6f, 1e-6f));
-                    if (showIso && !showWire && ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u)) {
-                        if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 1e6f;
-                        if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 1e6f;
-                        if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 1e6f;
+                    if (showIso && !showWire) {
+                        if ((packedTri & kTriHasEdgeMaskBit) != 0u) {
+                            if ((packedTri & kTriEdgeBcBit) == 0u) distPx.x = 1e6f;
+                            if ((packedTri & kTriEdgeCaBit) == 0u) distPx.y = 1e6f;
+                            if ((packedTri & kTriEdgeAbBit) == 0u) distPx.z = 1e6f;
+                        } else if ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
+                            if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 1e6f;
+                            if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 1e6f;
+                            if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 1e6f;
+                        }
                     }
                     float  minEdge = min(min(distPx.x, distPx.y), distPx.z);
                     float  triScale = (showIso && !showWire) ? 1.0f
