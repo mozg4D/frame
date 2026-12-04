@@ -191,6 +191,9 @@ struct AuthorRecord {
     u64                      revision = 0;
     std::string              name;            // Human-readable name (web FrameAuthorData r.name)
     std::vector<std::string> refsJson;        // Preserved typed refs JSON entries for web round-trip
+    std::vector<u8>          rawDataValue;    // Verbatim encoded FrameValue for payload.data (structured objects/arrays/primitives)
+    std::vector<u8>          rawRefsValue;    // Verbatim encoded FrameValue for refs array
+    f64                      payloadVersion = 1.0;
 };
 
 struct AuthorEnvelope {

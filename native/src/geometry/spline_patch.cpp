@@ -1138,7 +1138,90 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
         return true;
     }
     bw.writeU8(1);
-    const SplineCageData& d = *blob.data;
+    SplineCageData d = *blob.data;
+
+    // Canonical Web FrameSpline.decodeShape contract (index.html:23137-23140, BUG-P020):
+    // - Every vertex & segment must have a unique non-empty id;
+    // - Every segment must belong to exactly one valid sequence with matching seg.sequence == q.id,
+    //   contiguous chain (prev.b == next.a), q.first == seg[0].a, and (closed => last.b == q.first).
+    {
+        std::unordered_set<std::string> seenV, seenS, seenQ;
+        for (size_t i = 0; i < d.vertices.size(); ++i) {
+            if (d.vertices[i].id.empty() || seenV.contains(d.vertices[i].id)) {
+                d.vertices[i].id = "v" + std::to_string(i + 1u);
+                while (seenV.contains(d.vertices[i].id)) d.vertices[i].id += "_";
+            }
+            seenV.insert(d.vertices[i].id);
+        }
+        for (size_t i = 0; i < d.segments.size(); ++i) {
+            if (d.segments[i].id.empty() || seenS.contains(d.segments[i].id)) {
+                d.segments[i].id = "s" + std::to_string(i + 1u);
+                while (seenS.contains(d.segments[i].id)) d.segments[i].id += "_";
+            }
+            seenS.insert(d.segments[i].id);
+        }
+
+        std::vector<u8> owned(d.segments.size(), 0u);
+        std::vector<SplineSequence> validSeqs;
+        validSeqs.reserve(d.sequences.size());
+        for (const auto& q : d.sequences) {
+            if (q.segments.empty() || q.id.empty() || seenQ.contains(q.id)) continue;
+            bool ok = true;
+            u32 prevB = kInvalidU32;
+            std::vector<u32> tmpUsed;
+            for (u32 si : q.segments) {
+                if (si >= d.segments.size() || owned[si]) { ok = false; break; }
+                const auto& s = d.segments[si];
+                if (s.a >= d.vertices.size() || s.b >= d.vertices.size() || s.a == s.b) { ok = false; break; }
+                if (s.sequence != q.id) { ok = false; break; }
+                if (prevB != kInvalidU32 && prevB != s.a) { ok = false; break; }
+                prevB = s.b;
+                tmpUsed.push_back(si);
+            }
+            if (!ok) continue;
+            const u32 firstV = d.segments[q.segments.front()].a;
+            if (q.first != firstV) continue;
+            if (q.closed && prevB != firstV) continue;
+            seenQ.insert(q.id);
+            for (u32 si : tmpUsed) owned[si] = 1u;
+            validSeqs.push_back(q);
+        }
+        // Synthesize canonical sequences for any unowned segments (e.g. DXF/SVG/procedural cages).
+        u32 nextSeqIdx = 1u;
+        for (u32 i = 0; i < static_cast<u32>(d.segments.size()); ++i) {
+            if (owned[i]) continue;
+            if (d.segments[i].a >= d.vertices.size() || d.segments[i].b >= d.vertices.size() ||
+                d.segments[i].a == d.segments[i].b) continue;
+            std::string qid = "q" + std::to_string(nextSeqIdx++);
+            while (seenQ.contains(qid)) qid = "q" + std::to_string(nextSeqIdx++);
+            seenQ.insert(qid);
+            SplineSequence sq{};
+            sq.id    = qid;
+            sq.first = d.segments[i].a;
+            u32 cur  = i;
+            u32 endV = d.segments[i].b;
+            for (;;) {
+                owned[cur] = 1u;
+                d.segments[cur].sequence = qid;
+                sq.segments.push_back(cur);
+                endV = d.segments[cur].b;
+                if (endV == sq.first) { sq.closed = true; break; }
+                u32 nextSeg = kInvalidU32;
+                for (u32 j = cur + 1u; j < static_cast<u32>(d.segments.size()); ++j) {
+                    if (!owned[j] && d.segments[j].a == endV && d.segments[j].a != d.segments[j].b) {
+                        nextSeg = j;
+                        break;
+                    }
+                }
+                if (nextSeg == kInvalidU32) break;
+                cur = nextSeg;
+            }
+            validSeqs.push_back(std::move(sq));
+        }
+        d.sequences = std::move(validSeqs);
+        if (d.nextId == 0u) d.nextId = static_cast<u32>(d.vertices.size() + d.segments.size() + d.sequences.size() + 1u);
+    }
+
     const u16 ver = (!d.sourceCells.empty() || d.version >= 3) ? 4u : (d.version ? d.version : 2u);
     bw.writeU16(ver);
     bw.writeU32(d.nextId);
@@ -1403,6 +1486,169 @@ bool evaluateSplinePatch(const SplineCageData& cage,
     const u32 scaledReq = static_cast<u32>(std::max<long>(1l, std::lround(static_cast<f64>(options.subdiv) * std::clamp(options.lodScale, 0.125f, 1.0f))));
     const u32 subdiv = clampSplinePatchSubdiv(scaledReq, cells.size());
     const bool isOrganic = (options.mode == SplinePatchMode::Organic);
+    const f32 lodScale = std::clamp(options.lodScale, 0.125f, 1.0f);
+
+    // SYNC-009 CAD per-edge adaptive subdivision (straight edges -> 1, curved -> angular approx + twist)
+    std::vector<u32> edgeSubdivs(cage.segments.size(), subdiv);
+    if (!isOrganic && !cage.segments.empty()) {
+        auto orientedCpD = [&](const SplineCellEdgeRef& ref) -> std::array<Vec3d, 4> {
+            const auto& seg = cage.segments[std::min<u32>(ref.edge, static_cast<u32>(cage.segments.size() - 1))];
+            const Vec3d pa = cage.vertices[seg.a].pos;
+            const Vec3d pb = cage.vertices[seg.b].pos;
+            const f64 ch = length(pb - pa);
+            const bool st = (ch > 1e-12 && length(seg.ha) <= 1e-6 * ch && length(seg.hb) <= 1e-6 * ch);
+            const Vec3d p1 = st ? (pa + (pb - pa) * (1.0 / 3.0)) : (pa + seg.ha);
+            const Vec3d p2 = st ? (pa + (pb - pa) * (2.0 / 3.0)) : (pb + seg.hb);
+            return ref.reversed ? std::array<Vec3d, 4>{pb, p2, p1, pa} : std::array<Vec3d, 4>{pa, p1, p2, pb};
+        };
+        auto evalBezD = [](const std::array<Vec3d, 4>& c, f64 t) -> Vec3d {
+            const f64 s = 1.0 - t;
+            return c[0] * (s * s * s) + c[1] * (3.0 * s * s * t) + c[2] * (3.0 * s * t * t) + c[3] * (t * t * t);
+        };
+        auto derivBezD = [](const std::array<Vec3d, 4>& c, f64 t) -> Vec3d {
+            const f64 s = 1.0 - t;
+            return (c[1] - c[0]) * (3.0 * s * s) + (c[2] - c[1]) * (6.0 * s * t) + (c[3] - c[2]) * (3.0 * t * t);
+        };
+        auto tangentBezD = [&](const std::array<Vec3d, 4>& c, f64 t) -> Vec3d {
+            Vec3d d = derivBezD(c, t);
+            f64 l = length(d);
+            if (l > 1e-12) return d * (1.0 / l);
+            d = (t < 0.5) ? (c[2] - c[0]) : (c[3] - c[1]);
+            l = length(d);
+            if (l > 1e-12) return d * (1.0 / l);
+            d = c[3] - c[0];
+            l = length(d);
+            return l > 1e-12 ? d * (1.0 / l) : Vec3d{1.0, 0.0, 0.0};
+        };
+        auto isStraightSeg = [&](const SplineSegment& seg) -> bool {
+            if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return true;
+            const Vec3d d = cage.vertices[seg.b].pos - cage.vertices[seg.a].pos;
+            const f64 ch = length(d);
+            if (ch <= 1e-12) return true;
+            const f64 tol = 1e-6 * ch;
+            if (length(seg.ha) <= tol && length(seg.hb) <= tol) return true;
+            const Vec3d dir = d * (1.0 / ch);
+            const f64 pa = dot(seg.ha, dir);
+            const f64 pb = dot(seg.hb, -dir);
+            const Vec3d perpA = seg.ha - dir * pa;
+            const Vec3d perpB = seg.hb + dir * pb;
+            return length(perpA) <= 1e-4 * ch && length(perpB) <= 1e-4 * ch && pa >= 0.0 && pb >= 0.0;
+        };
+        for (u32 ei = 0; ei < static_cast<u32>(cage.segments.size()); ++ei) {
+            const auto& seg = cage.segments[ei];
+            if (isStraightSeg(seg)) {
+                edgeSubdivs[ei] = 1u;
+                continue;
+            }
+            const auto cp = orientedCpD({ei, false});
+            Vec3d prevT = tangentBezD(cp, 0.0);
+            f64 turnRad = 0.0;
+            for (u32 s = 1; s <= 16u; ++s) {
+                const Vec3d curT = tangentBezD(cp, static_cast<f64>(s) / 16.0);
+                turnRad += std::acos(std::clamp(dot(prevT, curT), -1.0, 1.0));
+                prevT = curT;
+            }
+            const f64 turnDeg = turnRad * (180.0 / kPiD);
+            if (turnDeg < 0.5) {
+                edgeSubdivs[ei] = 1u;
+                continue;
+            }
+            const f64 angDeg = std::clamp(seg.approxAngle.value_or(cage.approxAngle > 0.0 ? cage.approxAngle : 10.0), 1.0, 90.0);
+            u32 n = std::max<u32>(2u, static_cast<u32>(std::ceil(std::max(0.0, turnDeg - 0.05) / angDeg)));
+            if (lodScale < 0.999f) {
+                n = std::max<u32>(1u, static_cast<u32>(std::lround(static_cast<f64>(n) * static_cast<f64>(lodScale))));
+            }
+            edgeSubdivs[ei] = std::clamp<u32>(n, 1u, kFastPatchMaxSubdiv);
+        }
+        // Apply normal-twist subdivisions for non-planar 4-sided CAD cells
+        for (const auto& cell : cells) {
+            if (cell.loops.size() != 1 || cell.loops[0].size() != 4) continue;
+            const auto& lp = cell.loops[0];
+            std::vector<Vec3d> pts;
+            pts.reserve(16);
+            std::array<std::array<Vec3d, 4>, 4> E{};
+            for (u32 k = 0; k < 4; ++k) {
+                E[k] = orientedCpD(lp[k]);
+                for (int q = 0; q < 4; ++q) pts.push_back(E[k][q]);
+            }
+            const Vec3d o = pts[0];
+            f64 bestD2 = 0.0;
+            Vec3d farP = pts[1];
+            for (size_t i = 1; i < pts.size(); ++i) {
+                const f64 d2 = dot(pts[i] - o, pts[i] - o);
+                if (d2 > bestD2) { bestD2 = d2; farP = pts[i]; }
+            }
+            const f64 scale = std::sqrt(bestD2);
+            bool planar = true;
+            if (scale > 1e-12) {
+                const Vec3d u = farP - o;
+                Vec3d bestN{0, 0, 0};
+                f64 bestN2 = 0.0;
+                for (size_t i = 1; i < pts.size(); ++i) {
+                    const Vec3d c = cross(u, pts[i] - o);
+                    const f64 n2 = dot(c, c);
+                    if (n2 > bestN2) { bestN2 = n2; bestN = c; }
+                }
+                if (bestN2 > 1e-24) {
+                    const Vec3d n = bestN * (1.0 / std::sqrt(bestN2));
+                    const f64 tol = std::max(1e-5, scale * 1e-4);
+                    for (size_t i = 1; i < pts.size(); ++i) {
+                        if (std::abs(dot(pts[i] - o, n)) > tol) { planar = false; break; }
+                    }
+                }
+            }
+            if (planar) continue;
+            for (u32 k = 0; k < 4; ++k) {
+                const u32 eid = lp[k].edge;
+                if (eid >= cage.segments.size()) continue;
+                const auto& cur = E[k];
+                const auto& opp = E[(k + 2) & 3];
+                const auto& prev = E[(k + 3) & 3];
+                const auto& next = E[(k + 1) & 3];
+                bool hasPrevN = false;
+                Vec3d prevN{0, 0, 0};
+                f64 chordTurnRad = 0.0;
+                for (u32 s = 0; s <= 4; ++s) {
+                    const f64 t = static_cast<f64>(s) * 0.25;
+                    const Vec3d ch = evalBezD(opp, 1.0 - t) - evalBezD(cur, t);
+                    const f64 chL = length(ch);
+                    if (chL <= 1e-12) continue;
+                    const Vec3d cr = cross(tangentBezD(cur, t), ch);
+                    const f64 crL = length(cr);
+                    if (crL <= 1e-4 * chL) continue;
+                    const Vec3d cu = cr * (1.0 / crL);
+                    if (hasPrevN) chordTurnRad += std::acos(std::clamp(dot(prevN, cu), -1.0, 1.0));
+                    prevN = cu;
+                    hasPrevN = true;
+                }
+                f64 handleTurnRad = 0.0;
+                const Vec3d d0 = derivBezD(prev, 1.0);
+                const Vec3d d1 = derivBezD(next, 0.0);
+                const f64 d0L = length(d0), d1L = length(d1);
+                if (d0L > 1e-9 && d1L > 1e-9) {
+                    const Vec3d n0 = cross(tangentBezD(cur, 0.0), -d0);
+                    const Vec3d n1 = cross(tangentBezD(cur, 1.0), d1);
+                    const f64 n0L = length(n0), n1L = length(n1);
+                    if (n0L > 1e-4 * d0L && n1L > 1e-4 * d1L) {
+                        handleTurnRad = std::acos(std::clamp(dot(n0 * (1.0 / n0L), n1 * (1.0 / n1L)), -1.0, 1.0));
+                    }
+                }
+                const f64 twistDeg = std::max(chordTurnRad, handleTurnRad) * (180.0 / kPiD);
+                if (twistDeg <= 2.0) continue;
+                const auto& seg = cage.segments[eid];
+                const f64 angDeg = std::clamp(seg.approxAngle.value_or(cage.approxAngle > 0.0 ? cage.approxAngle : 10.0), 1.0, 90.0);
+                u32 nTwist = std::max<u32>(2u, static_cast<u32>(std::ceil(std::max(0.0, twistDeg - 0.05) / angDeg)));
+                if (lodScale < 0.999f) {
+                    nTwist = std::max<u32>(1u, static_cast<u32>(std::lround(static_cast<f64>(nTwist) * static_cast<f64>(lodScale))));
+                }
+                nTwist = std::clamp<u32>(nTwist, 1u, kFastPatchMaxSubdiv);
+                if (nTwist > edgeSubdivs[eid]) edgeSubdivs[eid] = nTwist;
+            }
+        }
+    }
+    auto edgeSub = [&](u32 eid) -> u32 {
+        return (!isOrganic && eid < edgeSubdivs.size()) ? std::max<u32>(1u, edgeSubdivs[eid]) : subdiv;
+    };
 
     const std::vector<bool> flips = computeClosedCellFlips(cage, cells);
 
@@ -1483,17 +1729,19 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     loadOrientedEdgeCP(cage, loop[2], oc2);
                     loadOrientedEdgeCP(cage, loop[3], oc3);
                 }
-                const auto arcB = edgeArcTable(cage, loop[0].edge, loop[0].reversed, subdiv);
-                const auto arcR = edgeArcTable(cage, loop[1].edge, loop[1].reversed, subdiv);
-                const auto arcT = edgeArcTable(cage, loop[2].edge, !loop[2].reversed, subdiv);
-                const auto arcL = edgeArcTable(cage, loop[3].edge, !loop[3].reversed, subdiv);
+                const u32 nu = isOrganic ? subdiv : std::max(edgeSub(loop[0].edge), edgeSub(loop[2].edge));
+                const u32 nv = isOrganic ? subdiv : std::max(edgeSub(loop[1].edge), edgeSub(loop[3].edge));
+                const auto arcB = edgeArcTable(cage, loop[0].edge, loop[0].reversed, nu);
+                const auto arcR = edgeArcTable(cage, loop[1].edge, loop[1].reversed, nv);
+                const auto arcT = edgeArcTable(cage, loop[2].edge, !loop[2].reversed, nu);
+                const auto arcL = edgeArcTable(cage, loop[3].edge, !loop[3].reversed, nv);
 
-                const u32 n1 = subdiv + 1;
-                std::vector<u32> grid(n1 * n1);
-                for (u32 j = 0; j <= subdiv; ++j) {
-                    for (u32 i = 0; i <= subdiv; ++i) {
-                        const f32 u = static_cast<f32>(i) / static_cast<f32>(subdiv);
-                        const f32 v = static_cast<f32>(j) / static_cast<f32>(subdiv);
+                const u32 nx1 = nu + 1;
+                std::vector<u32> grid(static_cast<size_t>(nx1) * (nv + 1));
+                for (u32 j = 0; j <= nv; ++j) {
+                    for (u32 i = 0; i <= nu; ++i) {
+                        const f32 u = static_cast<f32>(i) / static_cast<f32>(nu);
+                        const f32 v = static_cast<f32>(j) / static_cast<f32>(nv);
                         const SurfSample s = isOrganic
                                                  ? evalOrgQuadCpu(oc0, oc1, oc2, oc3, u, v, flip ? -1.0f : 1.0f)
                                                  : evalQuadGregory(pkt, u, v);
@@ -1507,22 +1755,22 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                             static_cast<f32>((1.0 - ua) * (1.0 - va) * cUV[0].x + ua * (1.0 - va) * cUV[1].x + ua * va * cUV[2].x + (1.0 - ua) * va * cUV[3].x),
                             static_cast<f32>((1.0 - ua) * (1.0 - va) * cUV[0].y + ua * (1.0 - va) * cUV[1].y + ua * va * cUV[2].y + (1.0 - ua) * va * cUV[3].y)
                         };
-                        const bool onEdge = (i == 0 || i == subdiv || j == 0 || j == subdiv);
-                        grid[j * n1 + i] = pushVertex(s, uv, onEdge);
+                        const bool onEdge = (i == 0 || i == nu || j == 0 || j == nv);
+                        grid[j * nx1 + i] = pushVertex(s, uv, onEdge);
                     }
                 }
-                for (u32 j = 0; j < subdiv; ++j) {
-                    for (u32 i = 0; i < subdiv; ++i) {
-                        const u32 a = grid[j * n1 + i];
-                        const u32 b = grid[j * n1 + (i + 1)];
-                        const u32 c = grid[(j + 1) * n1 + (i + 1)];
-                        const u32 d = grid[(j + 1) * n1 + i];
+                for (u32 j = 0; j < nv; ++j) {
+                    for (u32 i = 0; i < nu; ++i) {
+                        const u32 a = grid[j * nx1 + i];
+                        const u32 b = grid[j * nx1 + (i + 1)];
+                        const u32 c = grid[(j + 1) * nx1 + (i + 1)];
+                        const u32 d = grid[(j + 1) * nx1 + i];
                         u8 m1 = 0;
-                        if (i + 1 == subdiv) m1 |= 1u; // bc = right cage edge
-                        if (j == 0)          m1 |= 4u; // ab = bottom cage edge
+                        if (i + 1 == nu) m1 |= 1u; // bc = right cage edge
+                        if (j == 0)      m1 |= 4u; // ab = bottom cage edge
                         u8 m2 = 0;
-                        if (j + 1 == subdiv) m2 |= 1u; // cd = top cage edge
-                        if (i == 0)          m2 |= 2u; // da = left cage edge
+                        if (j + 1 == nv) m2 |= 1u; // cd = top cage edge
+                        if (i == 0)      m2 |= 2u; // da = left cage edge
                         emitTri(a, b, c, flip, m1);
                         emitTri(a, c, d, flip, m2);
                     }
@@ -1534,12 +1782,13 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     loadOrientedEdgeCP(cage, loop[1], tc1);
                     loadOrientedEdgeCP(cage, loop[2], tc2);
                 }
-                const u32 n1 = subdiv + 1;
+                const u32 nTri = isOrganic ? subdiv : std::max({edgeSub(loop[0].edge), edgeSub(loop[1].edge), edgeSub(loop[2].edge)});
+                const u32 n1 = nTri + 1;
                 std::vector<u32> grid(n1 * n1, kInvalidU32);
-                for (u32 j = 0; j <= subdiv; ++j) {
-                    for (u32 i = 0; i <= subdiv - j; ++i) {
-                        const f32 w1 = static_cast<f32>(i) / static_cast<f32>(subdiv);
-                        const f32 w2 = static_cast<f32>(j) / static_cast<f32>(subdiv);
+                for (u32 j = 0; j <= nTri; ++j) {
+                    for (u32 i = 0; i <= nTri - j; ++i) {
+                        const f32 w1 = static_cast<f32>(i) / static_cast<f32>(nTri);
+                        const f32 w2 = static_cast<f32>(j) / static_cast<f32>(nTri);
                         const f32 w0 = std::max(0.0f, 1.0f - w1 - w2);
                         const SurfSample s = isOrganic
                                                  ? evalOrgTriCpu(tc0, tc1, tc2, w1, w2, flip ? -1.0f : 1.0f)
@@ -1548,21 +1797,21 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                             w0 * cUV[0].x + w1 * cUV[1].x + w2 * cUV[2].x,
                             w0 * cUV[0].y + w1 * cUV[1].y + w2 * cUV[2].y
                         };
-                        const bool onEdge = (i == 0 || j == 0 || i + j == subdiv);
+                        const bool onEdge = (i == 0 || j == 0 || i + j == nTri);
                         grid[j * n1 + i] = pushVertex(s, uv, onEdge);
                     }
                 }
-                for (u32 j = 0; j < subdiv; ++j) {
-                    for (u32 i = 0; i < subdiv - j; ++i) {
+                for (u32 j = 0; j < nTri; ++j) {
+                    for (u32 i = 0; i < nTri - j; ++i) {
                         const u32 a = grid[j * n1 + i];
                         const u32 b = grid[j * n1 + (i + 1)];
                         const u32 c = grid[(j + 1) * n1 + i];
                         u8 m1 = 0;
-                        if (i + j + 1 == subdiv) m1 |= 1u;
-                        if (i == 0)              m1 |= 2u;
-                        if (j == 0)              m1 |= 4u;
+                        if (i + j + 1 == nTri) m1 |= 1u;
+                        if (i == 0)            m1 |= 2u;
+                        if (j == 0)            m1 |= 4u;
                         emitTri(a, b, c, flip, m1);
-                        if (i + j + 1 < subdiv) {
+                        if (i + j + 1 < nTri) {
                             const u32 d = grid[(j + 1) * n1 + (i + 1)];
                             emitTri(b, d, c, flip, 0u);
                         }
@@ -1573,12 +1822,13 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                 if (isOrganic) {
                     for (int k = 0; k < 5; ++k) loadOrientedEdgeCP(cage, loop[k], oPent[k]);
                 }
+                const u32 nPent = isOrganic ? subdiv : std::max({edgeSub(loop[0].edge), edgeSub(loop[1].edge), edgeSub(loop[2].edge), edgeSub(loop[3].edge), edgeSub(loop[4].edge)});
                 auto evalPentSample = [&](f32 px, f32 py) -> SurfSample {
                     return isOrganic ? evalOrgPentCpu(oPent, px, py, flip ? -1.0f : 1.0f)
                                      : evalPentGregory(pkt, px, py);
                 };
                 const u32 vC = pushVertex(evalPentSample(0.0f, 0.0f), evalPentMVC(0.0f, 0.0f, cUV), false);
-                if (subdiv == 1) {
+                if (nPent == 1) {
                     u32 cv[5]{};
                     for (int k = 0; k < 5; ++k) {
                         cv[k] = pushVertex(evalPentSample(kPentVX[k], kPentVY[k]),
@@ -1587,8 +1837,8 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     for (int k = 0; k < 5; ++k) {
                         emitTri(cv[k], cv[(k + 1) % 5], vC, flip, 4u);
                     }
-                } else if (subdiv % 2 == 0) {
-                    const u32 M = subdiv / 2;
+                } else if (nPent % 2 == 0) {
+                    const u32 M = nPent / 2;
                     f32 mX[5]{}, mY[5]{};
                     for (int k = 0; k < 5; ++k) {
                         const int nk = (k + 1) % 5;
@@ -1625,7 +1875,7 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     }
                 } else {
                     // Odd N >= 3: concentric pentagonal rings (matching index.html lines 42599-42630)
-                    const u32 R = (subdiv + 1) / 2;
+                    const u32 R = (nPent + 1) / 2;
                     struct Ring { u32 segs; std::vector<u32> verts; };
                     std::vector<Ring> rings;
                     rings.reserve(R);
@@ -1680,7 +1930,8 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                     return isOrganic ? evalOrgDigonCpu(oDig0, oDig1, u, v, flip ? -1.0f : 1.0f)
                                      : evalDigonGregory(pkt, u, v);
                 };
-                const u32 M = std::max(2u, (subdiv + 1u) / 2u);
+                const u32 nDig = isOrganic ? subdiv : std::max(edgeSub(loop[0].edge), edgeSub(loop[1].edge));
+                const u32 M = std::max(2u, (nDig + 1u) / 2u);
                 auto uvDig = [&](f32 u, f32 v) -> Vec2f {
                     if (cUV.size() >= 4) {
                         return {
@@ -1695,15 +1946,15 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                 };
                 const u32 vStart = pushVertex(evalDigSample(0.0f, 0.5f), uvDig(0.0f, 0.5f), true);
                 const u32 vEnd   = pushVertex(evalDigSample(1.0f, 0.5f), uvDig(1.0f, 0.5f), true);
-                if (subdiv == 1) {
+                if (nDig == 1) {
                     const u32 vm = pushVertex(evalDigSample(0.5f, 0.5f), uvDig(0.5f, 0.5f), false);
                     emitTri(vStart, vEnd, vm, flip, 4u);
                 } else {
                     std::vector<std::vector<u32>> cols;
-                    cols.reserve(subdiv - 1);
-                    for (u32 i = 1; i < subdiv; ++i) {
+                    cols.reserve(nDig - 1);
+                    for (u32 i = 1; i < nDig; ++i) {
                         std::vector<u32> col(M + 1);
-                        const f32 u = static_cast<f32>(i) / static_cast<f32>(subdiv);
+                        const f32 u = static_cast<f32>(i) / static_cast<f32>(nDig);
                         for (u32 j = 0; j <= M; ++j) {
                             const f32 v = static_cast<f32>(j) / static_cast<f32>(M);
                             col[j] = pushVertex(evalDigSample(u, v), uvDig(u, v), j == 0 || j == M);
@@ -1726,13 +1977,14 @@ bool evaluateSplinePatch(const SplineCageData& cage,
                 }
             }
         } else {
-            // Flat cap (>5 sides): sample boundary cubics uniformly at `subdiv`, project to Newell plane, ear-clip
+            // Flat cap (>5 sides): sample boundary cubics at per-edge subdiv, project to Newell plane, ear-clip
             std::vector<Vec3f> ringPos;
             ringPos.reserve(loop.size() * subdiv);
             for (const auto& r : loop) {
                 const auto cp = loadNormalizedEdge(cage, r.edge, r.reversed);
-                for (u32 k = 0; k < subdiv; ++k) {
-                    const f32 t = static_cast<f32>(k) / static_cast<f32>(subdiv);
+                const u32 es = edgeSub(r.edge);
+                for (u32 k = 0; k < es; ++k) {
+                    const f32 t = static_cast<f32>(k) / static_cast<f32>(es);
                     ringPos.push_back(bezEval(cp[0], cp[1], cp[2], cp[3], t));
                 }
             }

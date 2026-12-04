@@ -2,6 +2,7 @@
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
+#include "core/utf8_path.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
@@ -679,7 +680,7 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     nanMat.m[12] = std::numeric_limits<f64>::quiet_NaN();
     CHECK(!bus.dispatch("transform.setLocal", {{"entity", frontId}, {"matrix", nanMat}}).ok, "CommandBus rejects NaN Mat4d");
 
-    CHECK(bus.dispatch("scene.select", {{"entity", frontId}}).ok, "CommandBus scene.select succeeded");
+    CHECK(bus.dispatch("scene.select", {{"ids", std::vector<EntityId>{frontId}}}).ok, "CommandBus scene.select succeeded");
     CHECK(scene.selectedEntity() == frontId, "FrontBox selected");
 
     // 4. TransformGizmo: draw list, Pivot Edit, drag + Escape cancel, drag + Undo/Redo
@@ -703,10 +704,11 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     const f64 armW = cam.worldPerPixelAt({0.0, 0.0, 0.0}, 720) * 78.0;
     CHECK(cam.projectWorldToScreen({armW, 0.0, 0.0}, 1280, 720, xEndPx), "Project gizmo +X tip");
     const Vec2f midX = (originPx + xEndPx) * 0.5f;
+    const f32 xSign = (xEndPx.x >= originPx.x) ? 1.0f : -1.0f;
     CHECK(gizmo.hitTest(scene, cam, 1280, 720, 1.0f, midX.x, midX.y) == editor::GizmoPart::MoveX, "Gizmo hitTest detects MoveX");
 
     CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo beginDrag MoveX");
-    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 120.0f, midX.y);
+    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 120.0f * xSign, midX.y);
     scene.evaluateHierarchy(jobs);
     CHECK(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x > 0.5, "Gizmo MoveX translated entity");
     gizmo.cancelDrag(scene);
@@ -716,7 +718,7 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
 
     // Drag and commit -> Undo -> Redo
     CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo beginDrag MoveX commit");
-    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 120.0f, midX.y);
+    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 120.0f * xSign, midX.y);
     gizmo.endDrag(scene, bus);
     scene.evaluateHierarchy(jobs);
     const f64 movedX = scene.worldTransforms()[scene.toDense(frontId)].translationVec().x;
@@ -733,7 +735,7 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     scene.evaluateHierarchy(jobs);
     gizmo.setPivotEdit(true);
     CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo Pivot Edit beginDrag");
-    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 80.0f, midX.y);
+    gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 80.0f * xSign, midX.y);
     gizmo.endDrag(scene, bus);
     scene.evaluateHierarchy(jobs);
     CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x) < 1e-9,
@@ -1123,11 +1125,11 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     // Material Create + Assign + Update (Undo-aware!)
     CHECK(bus.dispatch("material.create").ok && scene.materials().size() == 1, "CommandBus material.create");
     scene.selectSingle(idA);
-    CHECK(bus.dispatch("material.assign", {{"materialId", 0u}}).ok, "CommandBus material.assign");
+    CHECK(bus.dispatch("material.assign", {{"id", idA}, {"material", std::string("0")}}).ok, "CommandBus material.assign");
     CHECK(scene.materialIds()[scene.toDense(idA)] == 0u, "Assigned materialId 0 to Chassis");
 
     // Group & Ungroup
-    CHECK(bus.dispatch("scene.group").ok && scene.count() == 3, "CommandBus scene.group created Group parent");
+    CHECK(bus.dispatch("scene.group", {{"ids", scene.selectedRoots()}}).ok && scene.count() == 3, "CommandBus scene.group created Group parent");
     CHECK(bus.dispatch("scene.ungroup").ok && scene.count() == 2, "CommandBus scene.ungroup removed Group");
 
     // Duplicate & Clipboard Copy/Paste
@@ -2650,9 +2652,15 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
             SceneStore ss; io::MeshImportResult rs{};
             CHECK(io::importSvgBytes(std::span<const u8>(reinterpret_cast<const u8*>(svgStr.data()), svgStr.size()), "logo", ss, jobs, rs),
                   "SVG import creates editable Spline entities");
-            const auto* sd = ss.count() > 0 ? ss.splineData(ss.entityIds()[0]) : nullptr;
-            CHECK(ss.count() == 1 && ss.kinds()[0] == EntityKind::Spline && sd && sd->cage.sequences.size() == 2,
-                  "SVG path & circle became editable Spline with 2 closed sequences");
+            u32 splineOwners = 0, totalSeqs = 0;
+            for (u32 i = 0; i < ss.count(); ++i) {
+                if (ss.kinds()[i] == EntityKind::Spline) {
+                    ++splineOwners;
+                    if (const auto* sd = ss.splineData(ss.entityIds()[i])) totalSeqs += static_cast<u32>(sd->cage.sequences.size());
+                }
+            }
+            CHECK(ss.count() == 3 && ss.kinds()[0] == EntityKind::Group && splineOwners == 2 && totalSeqs == 2,
+                  "SVG path & circle became independent editable Spline children under Group (BUG-P010)");
         }
 
         // DXF -> editable Spline + 3DFACE Mesh!
@@ -3533,9 +3541,13 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
                 "<polygon points=\"0,0 10,0 10,10\"/>"
                 "</g></svg>";
             SceneStore sSvg; io::MeshImportResult rSvg{};
-            CHECK(io::importSvgBytes({reinterpret_cast<const u8*>(advSvg.data()), advSvg.size()}, "AdvSvg", sSvg, jobs, rSvg) &&
-                  sSvg.count() == 1 && sSvg.splineData(rSvg.rootEntities[0])->cage.segments.size() >= 10,
-                  "Enhanced SVG import handles S/A arcs, <ellipse>, <polygon> & <g transform>");
+            size_t totalSvgSegs = 0;
+            const bool svgOk = io::importSvgBytes({reinterpret_cast<const u8*>(advSvg.data()), advSvg.size()}, "AdvSvg", sSvg, jobs, rSvg);
+            for (u32 i = 0; i < sSvg.count(); ++i) {
+                if (const auto* sd = sSvg.splineData(sSvg.entityIds()[i])) totalSvgSegs += sd->cage.segments.size();
+            }
+            CHECK(svgOk && sSvg.count() == 4 && totalSvgSegs >= 10,
+                  "Enhanced SVG import handles S/A arcs, <ellipse>, <polygon> & <g transform> as independent owners");
         }
 
         std::vector<u8> dxfBytes;
@@ -3934,14 +3946,14 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         db.local = Mat4d::translation({3.0, 0.0, 0.0}); // Gap along +X = 2.0 m (cube half-width 0.5 each -> [ -0.5..0.5 ] vs [ 2.5..3.5 ])
         const EntityId idA = sc.createEntity(da);
         const EntityId idB = sc.createEntity(db);
-        const auto gapRes = bus.dispatch("measure.gap", {{"a", idA}, {"b", idB}, {"axis", std::string("x")}});
+        const auto gapRes = bus.dispatch("measure.gap", {{"from", idA}, {"to", idB}, {"direction", Vec3d{1.0, 0.0, 0.0}}});
         CHECK(gapRes.ok && gapRes.message.find("\"signedGapMeters\":2") != std::string::npos &&
               gapRes.message.find("\"overlap\":false") != std::string::npos,
               "measure.gap computes exact directional signed gap along X axis (2.0 m)");
 
         // Overlapping case produces negative signedGap & overlap:true
         sc.setLocalTransform(idB, Mat4d::translation({0.6, 0.0, 0.0}));
-        const auto ovRes = bus.dispatch("measure.gap", {{"a", idA}, {"b", idB}, {"axis", std::string("x")}});
+        const auto ovRes = bus.dispatch("measure.gap", {{"from", idA}, {"to", idB}, {"direction", Vec3d{1.0, 0.0, 0.0}}});
         CHECK(ovRes.ok && ovRes.message.find("\"overlap\":true") != std::string::npos &&
               ovRes.message.find("\"signedGapMeters\":-") != std::string::npos,
               "measure.gap detects directional axis overlap with negative signedGap");
@@ -3950,12 +3962,12 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         EntityCreateDesc dh{}; dh.name = "HiKnot"; dh.kind = EntityKind::Mesh; dh.meshIndex = 2; dh.localSphere = hiMesh.sphere;
         dh.local = Mat4d::translation({10.0, 0.0, 0.0});
         const EntityId idH = sc.createEntity(dh);
-        const auto hiGap = bus.dispatch("measure.gap", {{"a", idA}, {"b", idH}});
+        const auto hiGap = bus.dispatch("measure.gap", {{"from", idA}, {"to", idH}, {"direction", Vec3d{1.0, 0.0, 0.0}}});
         CHECK(hiGap.ok && hiGap.message.find("\"verticesB\":" + std::to_string(hiMesh.positions.size())) != std::string::npos,
               "measure.gap inspects ALL vertices without 2048 stride cap");
 
         // Logical crease-alias diagnostics.normals
-        const auto nrmRes = bus.dispatch("diagnostics.normals", {{"entity", idA}});
+        const auto nrmRes = bus.dispatch("diagnostics.normals", {{"id", idA}});
         CHECK(nrmRes.ok && nrmRes.message.find("\"hardEdges\":12") != std::string::npos &&
               nrmRes.message.find("\"aliasMismatches\":0") != std::string::npos &&
               nrmRes.message.find("\"cornerSamples\":[") != std::string::npos,
@@ -3973,10 +3985,10 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         CHECK(pluginHost.discover(tmpPlgRoot) == 1u, "PluginHost discovers plugins/*/manifest.json from disk");
         const auto pList = bus.dispatch("plugins.list");
         CHECK(pList.ok && pList.message.find("demo-kit") != std::string::npos, "plugins.list exposes discovered plugin");
-        const auto pDesc = bus.dispatch("plugins.describe", {{"id", std::string("demo-kit")}});
+        const auto pDesc = bus.dispatch("plugins.describe", {{"plugin", std::string("demo-kit")}});
         CHECK(pDesc.ok && pDesc.message.find("spawnGroup") != std::string::npos, "plugins.describe reports plugin commands");
         const u32 countBeforePlg = sc.count();
-        const auto pCmd = bus.dispatch("plugins.command", {{"id", std::string("demo-kit")}, {"command", std::string("spawnGroup")}});
+        const auto pCmd = bus.dispatch("plugins.command", {{"id", std::string("demo-kit")}, {"operation", std::string("spawnGroup")}});
         CHECK(pCmd.ok && sc.count() == countBeforePlg + 1u, "plugins.command dispatches target command via CommandBus");
         std::error_code plgRmEc;
         std::filesystem::remove_all(tmpPlgRoot, plgRmEc);
@@ -4242,6 +4254,185 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
     std::printf("  Navigation, Mouse-Leave UI Clear & Hi-Z Determinism verified (ALL PASSED)\n");
 }
 
+static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::path& repoRoot) {
+    std::printf("[Test] QA Parity & Regressions (BUG-P001..P021, BUG-F002..F003, UTF-8 paths, Perspective parity) ...\n");
+
+    // 1. BUG-P002, P003, P004, P005, P007: frameAI validation, batch preflight, docs.replace, 1-Undo create, view.project
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        SceneClipboard clip;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &meshes);
+        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, &clip);
+        // BUG-P003: undeclared argument rejected without mutating scene
+        CHECK(bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("Retained")}}).ok, "Setup group");
+        const std::string badNew = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.new\",\"args\":{\"qaUnexpected\":true}}", bus, sc);
+        CHECK(badNew.find("\"ok\":false") != std::string::npos && sc.count() == 1u,
+              "BUG-P003: invalid scene.new with undeclared arg rejected with zero mutation");
+
+        // BUG-P004: batch preflight rejects before executing first command
+        CHECK(bus.dispatch("scene.new").ok && sc.count() == 0u, "Reset scene");
+        const std::string badBatch = editor::executeFrameAiJson(
+            "{\"op\":\"batch\",\"calls\":[{\"tool\":\"scene.create\",\"args\":{\"type\":\"group\",\"name\":\"Witness\"}},"
+            "{\"tool\":\"scene.create\",\"args\":{}}],\"stopOnError\":true}", bus, sc);
+        CHECK(badBatch.find("\"ok\":false") != std::string::npos && sc.count() == 0u,
+              "BUG-P004: batch preflight rejects invalid 2nd command with zero writes");
+
+        // BUG-P005: creating named cube + 1 Undo leaves 0 objects, 1 Redo restores 1
+        CHECK(bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("Named cube")}}).ok && sc.count() == 1u,
+              "Create named cube");
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok && sc.count() == 0u,
+              "BUG-P005: single Undo removes newly created named cube");
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok && sc.count() == 1u,
+              "BUG-P005: single Redo restores named cube");
+
+        // BUG-P002: docs.replace UTF-16 range [0, 5) preserves surrounding text
+        const auto d0 = bus.dispatch("docs.get");
+        CHECK(d0.ok && d0.message.find("\"version\":\"0\"") != std::string::npos, "docs.get emits string version");
+        CHECK(bus.dispatch("docs.update", {{"text", std::string("Frame note")}, {"version", std::string("0")}}).ok, "docs.update sets initial note");
+        CHECK(bus.dispatch("docs.replace", {{"start", i64(0)}, {"end", i64(5)}, {"expected", std::string("Frame")},
+                                            {"text", std::string("Model")}, {"version", std::string("1")}}).ok,
+              "BUG-P002: docs.replace [0,5) succeeds");
+        CHECK(sc.documentation().text() == "Model note", "BUG-P002: docs.replace yields exact 'Model note'");
+
+        // BUG-P007: view.project returns finite [x,y] screen coordinates
+        const auto vp = bus.dispatch("view.project", {{"point", Vec3d{0.0, 0.0, 0.0}}});
+        CHECK(vp.ok && vp.message.find("\"screen\":[") != std::string::npos && vp.message.find("\"visible\":true") != std::string::npos,
+              "BUG-P007: view.project returns finite screen array");
+
+        // BUG-F003: reparent immediately after setLocalTransform preserves live transform
+        CHECK(bus.dispatch("scene.new").ok, "Clear for reparent test");
+        EntityCreateDesc dp{}; dp.name = "Origin"; dp.kind = EntityKind::Group;
+        EntityCreateDesc dc{}; dc.name = "Child";  dc.kind = EntityKind::Group;
+        const EntityId pId = sc.createEntity(dp);
+        const EntityId cId = sc.createEntity(dc);
+        sc.setLocalTransform(cId, Mat4d::translation({3.0, 5.0, 7.0}));
+        CHECK(sc.reparentEntity(cId, pId, true, false), "Reparent after setLocalTransform");
+        sc.evaluateHierarchy(jobs);
+        const Vec3d cw = sc.worldTransforms()[sc.toDense(cId)].translationVec();
+        CHECK(std::abs(cw.x - 3.0) < 1e-9 && std::abs(cw.y - 5.0) < 1e-9 && std::abs(cw.z - 7.0) < 1e-9,
+              "BUG-F003: reparent immediately after setLocalTransform preserves [3,5,7]");
+    }
+
+    // 2. BUG-P006: flat rectangular 4-edge straight CAD SplinePatch evaluates to exact 4 verts / 2 tris
+    {
+        SplineCageData cage{};
+        cage.vertices = {
+            {"v0", {0.0, 0.0, 0.0}}, {"v1", {1.0, 0.0, 0.0}},
+            {"v2", {1.0, 0.0, 1.0}}, {"v3", {0.0, 0.0, 1.0}}
+        };
+        cage.segments = {
+            {"s0", 0, 1, {}, {}, "q0"}, {"s1", 1, 2, {}, {}, "q0"},
+            {"s2", 2, 3, {}, {}, "q0"}, {"s3", 3, 0, {}, {}, "q0"}
+        };
+        SplineSequence sq{}; sq.id = "q0"; sq.closed = true; sq.first = 0; sq.segments = {0, 1, 2, 3};
+        cage.sequences.push_back(sq);
+        SplineCell cell{};
+        cell.loops = {{{0, false}, {1, false}, {2, false}, {3, false}}};
+        cage.sourceCells.push_back(cell);
+
+        CanonicalMesh cm{};
+        SplinePatchOptions opts{};
+        opts.subdiv = 6u;
+        opts.mode   = SplinePatchMode::Cad;
+        CHECK(evaluateSplinePatch(cage, opts, cm), "Evaluate flat 4-edge CAD SplinePatch");
+        CHECK(cm.positions.size() == 4u && cm.indices.size() == 6u,
+              "BUG-P006: flat rectangular 4-edge CAD SplinePatch evaluates to exact 4 verts / 2 tris");
+    }
+
+    // 3. BUG-P017, P018, P020: HASH global materials[], AuthorData refs+structured data, and spline sequence synthesis
+    {
+        SceneStore sc;
+        sc.documentation().setText("Inspection note", false);
+        AuthorEnvelope env{};
+        AuthorRecord ar{};
+        ar.id = "ctrl-1"; ar.name = "Ctrl"; ar.kind = "opaque"; ar.format = "frame.scene-control";
+        hash::FrameValue dataFv{}; dataFv.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue ctxFv{}; ctxFv.kind = hash::FrameValue::Kind::String; ctxFv.strVal = "main";
+        dataFv.objectVal.emplace_back("context", std::move(ctxFv));
+        hash::encodeFrameValue(dataFv, ar.rawDataValue);
+        hash::FrameValue refsFv{}; refsFv.kind = hash::FrameValue::Kind::Array;
+        hash::FrameValue refItem{}; refItem.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue refId{}; refId.kind = hash::FrameValue::Kind::String; refId.strVal = "src-0";
+        refItem.objectVal.emplace_back("id", std::move(refId));
+        refsFv.arrayVal.push_back(std::move(refItem));
+        hash::encodeFrameValue(refsFv, ar.rawRefsValue);
+        env.records[ar.id] = std::move(ar);
+        sc.authorData().restoreEnvelope(hash::K::zero, std::move(env));
+
+        // Unowned spline segment (empty sequences) -> encodeSplineBlob must synthesize canonical sequence (BUG-P020)
+        EntityCreateDesc sp{}; sp.name = "Line"; sp.kind = EntityKind::Spline;
+        sp.splineData.cage.vertices = {{"", {0, 0, 0}}, {"", {0.01, 0.005, 0}}};
+        sp.splineData.cage.segments = {{"", 0, 1, {}, {}, ""}};
+        sc.createEntity(sp);
+
+        std::vector<u8> bytes;
+        CHECK(hash::exportSceneToHash(sc, {}, bytes, 1000.0, true), "Export HASH with Doc + AuthorData + unowned spline");
+        hash::HashDocument doc{};
+        CHECK(hash::decodeHashBytes(bytes, doc), "Decode exported HASH");
+        CHECK(doc.globalParameters.has_value() && doc.globalParameters->findKey("materials") &&
+              doc.globalParameters->findKey("materials")->kind == hash::FrameValue::Kind::Array,
+              "BUG-P017: global K::parameters always emits materials array");
+
+        SceneStore sc2; std::vector<CanonicalMesh> m2; hash::HashImportResult imp{};
+        CHECK(hash::importHashToScene(doc, sc2, m2, jobs, imp), "Import round-tripped HASH");
+        const auto* env2 = sc2.authorData().find(hash::K::zero);
+        CHECK(env2 && env2->records.contains("ctrl-1") &&
+              !env2->records.at("ctrl-1").rawRefsValue.empty() && !env2->records.at("ctrl-1").rawDataValue.empty(),
+              "BUG-P018: AuthorData refs and structured payload.data survive HASH round-trip");
+        bool hasSeq = false;
+        for (u32 i = 0; i < sc2.count(); ++i) {
+            if (const auto* sd = sc2.splineData(sc2.entityIds()[i])) hasSeq = !sd->cage.sequences.empty();
+        }
+        CHECK(hasSeq, "BUG-P020: unowned spline segment receives synthesized canonical sequence on HASH export");
+    }
+
+    // 4. BUG-P019: Web Perspective horizontal parity (world-Z reflection)
+    {
+        ViewportCamera cam(ViewKind::Perspective);
+        const f64 yawW = -kPiD * 0.25, pitchW = kPiD / 6.0, dist = 10.0;
+        const f64 cp = std::cos(pitchW), sp = std::sin(pitchW);
+        const f64 eyeMm[3] = {-cp * std::sin(yawW) * dist * 1000.0, sp * dist * 1000.0, -cp * std::cos(yawW) * dist * 1000.0};
+        const std::array<f64, 12> webCam = {yawW, pitchW, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, eyeMm[0], eyeMm[1], eyeMm[2], dist * 1000.0};
+        CHECK(cam.fromHashCameraArray(webCam, 0.001), "Load Web 12-float64 camera");
+        // Web right vector is [cos(yawW), 0, -sin(yawW)] = [+0.707, 0, +0.707]
+        CHECK(cam.right().x > 0.7f && cam.right().z > 0.7f,
+              "BUG-P019: Perspective camera right basis matches Web world-Z reflection parity");
+    }
+
+    // 5. BUG-P016: Cyrillic UTF-8 filename import + BUG-F002/P008 streamed 3MF + BUG-P021 washer.step
+    {
+        const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "frame_utf8_test";
+        std::filesystem::create_directories(tmpDir);
+        const std::filesystem::path cyrPath = tmpDir / pathFromUtf8("\xD1\x82\xD1\x80\xD0\xB5\xD1\x83\xD0\xB3\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xB8\xD0\xBA.obj");
+        {
+            std::ofstream ofs(cyrPath, std::ios::binary);
+            ofs << "v 0 0 0\nv 10 0 0\nv 0 10 0\nf 1 2 3\n";
+        }
+        SceneStore sc; std::vector<CanonicalMesh> ms; io::MeshImportResult res{}; std::string err;
+        CHECK(io::loadObjFile(cyrPath, sc, ms, jobs, res, false, 0.001, &err) && res.importedEntities == 1u,
+              "BUG-P016: Cyrillic UTF-8 OBJ filename opens cleanly");
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+
+        const std::filesystem::path box3mf = repoRoot / "tests/scenes/print-formats/3mf/box.3mf";
+        if (std::filesystem::exists(box3mf)) {
+            SceneStore s3; std::vector<CanonicalMesh> m3; io::MeshImportResult r3{}; std::string e3;
+            CHECK(io::loadExtraFormatFile(box3mf, s3, m3, jobs, r3, false, 0.001, &e3) && r3.importedMeshes >= 1u,
+                  "BUG-F002/P008: streamed 3MF box.3mf imports cleanly");
+        }
+        const std::filesystem::path washerStep = repoRoot / "tests/scenes/step/washer.step";
+        if (std::filesystem::exists(washerStep)) {
+            SceneStore sw; std::vector<CanonicalMesh> mw; io::MeshImportResult rw{}; std::string ew;
+            CHECK(io::importStepFile(washerStep, sw, mw, jobs, rw, false, &ew) && rw.importedMeshes >= 1u,
+                  "BUG-P021: washer.step (SURFACE_CURVE) imports cleanly");
+        }
+    }
+
+    std::printf("  QA Parity & Regressions verified (ALL PASSED)\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     wchar_t exePathBuf[MAX_PATH]{};
@@ -4290,6 +4481,7 @@ int main(int argc, char** argv) {
     testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot);
     testDx12Hardware500k(jobs, shaderDir);
     testNavigationHoverAndDeterminism(jobs, shaderDir);
+    testQaParityAndRegressions(jobs, repoRoot);
 
     if (gFailures == 0) {
         std::printf("\n=== ALL FRAME NATIVE TESTS PASSED (0 failures) ===\n");

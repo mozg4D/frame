@@ -300,6 +300,13 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
         out->SetName(name);
     };
     makeQueue(D3D12_COMMAND_LIST_TYPE_DIRECT,  L"FrameDirectQueue",  directQueue_,  true);
+    nativeDirectQueue_ = directQueue_.Get();
+    if (streamline_ && streamline_->isReady() && proxyDevice_) {
+        void* rawNativeQueue = nullptr;
+        if (streamline_->getNativeInterface(directQueue_.Get(), &rawNativeQueue) && rawNativeQueue) {
+            nativeDirectQueue_ = static_cast<ID3D12CommandQueue*>(rawNativeQueue);
+        }
+    }
     makeQueue(D3D12_COMMAND_LIST_TYPE_COMPUTE, L"FrameComputeQueue", computeQueue_, false);
     makeQueue(D3D12_COMMAND_LIST_TYPE_COPY,    L"FrameCopyQueue",    copyQueue_,    false);
 
@@ -372,6 +379,7 @@ void Dx12Context::shutdown() {
     allocator_.Reset();
     copyQueue_.Reset();
     computeQueue_.Reset();
+    nativeDirectQueue_ = nullptr;
     directQueue_.Reset();
     proxyDevice_.Reset();
     proxyFactory_.Reset();

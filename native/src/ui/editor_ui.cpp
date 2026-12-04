@@ -660,6 +660,7 @@ bool measureSelectedTrueSizeMeters(const SceneStore& scene,
 } // namespace
 
 void EditorUi::ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus) {
+    (void)bus;
     if (activeMaterial_ >= scene.materials().size()) return;
     const bool isLiveDrag = (scrubFieldId_ != kNumNone) || (hslBarDragging_ >= 0);
     if (isLiveDrag) {
@@ -694,7 +695,7 @@ void EditorUi::ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus
         cloned.name = "mat" + std::to_string(scene.materials().size());
         activeMaterial_ = scene.addMaterialWithUndo(std::move(cloned));
         if (!sel.empty()) {
-            bus.dispatch("material.assign", {{"materialId", activeMaterial_}});
+            scene.setEntityMaterialWithUndo(sel, activeMaterial_);
         }
     }
 }
@@ -1933,7 +1934,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 camBtnNode          = 0;
     u32 curvesDividerNode   = 0;
     u32 curvesCanvasNode    = 0;
-    u32 uvCanvasNode        = 0;
     u32 docBodyNode         = 0;
     u32 matPreviewNode      = 0;
     u32 refDropNode         = 0;
@@ -2209,18 +2209,21 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         yoga.endBox();
                     }
                     if (hasUvTag) {
+                        const bool tSel = (selectedTagKind_ == SelectedTagKind::Uv && selectedTagOwner_ == eid);
                         BoxStyle tg{};
                         tg.dir         = FlexDir::Row;
                         tg.align       = Align::Center;
                         tg.justify     = Justify::Center;
-                        tg.widthDip    = 16.0f;
+                        tg.widthDip    = 18.0f;
                         tg.heightDip   = 16.0f;
                         tg.flexShrink  = 0.0f;
                         tg.radiusDip   = 3.0f;
                         tg.bgColor     = packRgba8(0x3A, 0x3A, 0x3A, 255);
+                        tg.borderColor = tSel ? packRgba8(255, 255, 255, 255) : 0;
+                        tg.borderWidth = tSel ? 1.0f : 0.0f;
                         tg.interactive = true;
                         yoga.beginBox(tg, kActRowTagUvBase + r);
-                        yoga.addText("UV", FontKind::Mono, 9.0f, palette::kTextEdit);
+                        yoga.addText("UV", FontKind::Mono, 13.0f, palette::kTextEdit);
                         yoga.endBox();
                     }
                     if (hasMorph) {
@@ -2238,7 +2241,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.borderWidth = tSel ? 1.0f : 0.0f;
                         tg.interactive = true;
                         yoga.beginBox(tg, kActRowTagMorphBase + r);
-                        yoga.addText("M", FontKind::Mono, 11.5f, packRgba8(0xC7, 0xE3, 0xE8, 255));
+                        yoga.addText("M", FontKind::Mono, 12.5f, packRgba8(0xC7, 0xE3, 0xE8, 255));
                         yoga.endBox();
                     }
                     if (hasCurv) {
@@ -2256,7 +2259,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.borderWidth = tSel ? 1.0f : 0.0f;
                         tg.interactive = true;
                         yoga.beginBox(tg, kActRowTagCurvBase + r);
-                        yoga.addText("C", FontKind::Mono, 11.5f, packRgba8(0xE8, 0xF2, 0xFA, 255));
+                        yoga.addText("C", FontKind::Mono, 12.5f, packRgba8(0xE8, 0xF2, 0xFA, 255));
                         yoga.endBox();
                     }
                     if (hasPhys) {
@@ -2274,7 +2277,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.borderWidth = tSel ? 1.0f : 0.0f;
                         tg.interactive = true;
                         yoga.beginBox(tg, kActRowTagPhysBase + r);
-                        yoga.addText("P", FontKind::Mono, 11.5f, packRgba8(0xE3, 0xFF, 0xF9, 255));
+                        yoga.addText("P", FontKind::Mono, 12.5f, packRgba8(0xE3, 0xFF, 0xF9, 255));
                         yoga.endBox();
                     }
                 }
@@ -3562,7 +3565,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             yoga.addIconButton(IconId::Globe,  kActBaseHost + static_cast<u32>(EditorHostEvent::ToggleCoordSpace), gizmo.coordSpace() == editor::CoordSpace::World, 32, 32, 6);
             yoga.addIconButton(IconId::Arrow,  kActBaseHost + static_cast<u32>(EditorHostEvent::TogglePivotEdit),  gizmo.pivotEdit(),       32, 32, 6);
             yoga.addIconButton(IconId::Cube,   kActBaseHost + static_cast<u32>(EditorHostEvent::AutoPivot),        false,                   32, 32, 6);
-            yoga.addIconButton(IconId::Square, kActToggleUv,                                                       showUvViewer_,           32, 32, 6);
+            yoga.addIconButton(IconId::Square, kActToggleUv,                                                       state.uvWindowOpen,      32, 32, 6);
             yoga.endBox();
         }
 
@@ -3849,58 +3852,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // -------------------------------------------------------------------------
-    // 6. FLOATING MODALS (UV Viewer, Doc Editor, Scene Control, Help Dialog)
+    // 6. FLOATING MODALS (Doc Editor, Scene Control, Help Dialog; UV Editor is always an ordinary OS window!)
     // -------------------------------------------------------------------------
-    if (showUvViewer_) {
-        const f32 uvW = std::min(440.0f, vpRect.z / sc - 24.0f);
-        const f32 uvH = std::min(440.0f, vpRect.w / sc - 24.0f);
-        BoxStyle uv{};
-        uv.dir                 = FlexDir::Column;
-        uv.posLeftDip          = 12.0f;
-        uv.posTopDip           = 12.0f;
-        uv.widthDip            = std::max(260.0f, uvW);
-        uv.heightDip           = std::max(260.0f, uvH);
-        uv.bgColor             = packRgba8(0x19, 0x1B, 0x1F, 250);
-        uv.borderColor         = packRgba8(0x44, 0x44, 0x44, 255);
-        uv.borderWidth         = 1.0f;
-        uv.radiusDip           = 4.0f;
-        uv.blocksViewportInput = true;
-        yoga.beginBox(uv);
-
-        BoxStyle hdr{}; hdr.dir = FlexDir::Row; hdr.align = Align::Center; hdr.justify = Justify::SpaceBetween; hdr.padX = 6.0f; hdr.padY = 4.0f;
-        yoga.beginBox(hdr);
-        yoga.addText("UV", FontKind::Mono, 13.0f, palette::kTextEdit);
-        BoxStyle tb{}; tb.dir = FlexDir::Row; tb.gap = 2.0f; yoga.beginBox(tb);
-        yoga.addButton("Unwrap", kActBaseHost + static_cast<u32>(EditorHostEvent::UvSmartUnwrap), false, 11.5f, 4, 1.5f);
-        yoga.addButton("Box",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectBox),  false, 11.5f, 4, 1.5f);
-        yoga.addButton("Planar", kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectPlanar), false, 11.5f, 4, 1.5f);
-        yoga.addButton("Cyl",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectCylindrical), false, 11.5f, 4, 1.5f);
-        yoga.addButton("Pack",   kActUvPack, false, 11.5f, 4, 1.5f);
-        yoga.addButton("Fit",    kActUvFit,  false, 11.5f, 4, 1.5f);
-        yoga.addButton("Pop",    kActBaseHost + static_cast<u32>(EditorHostEvent::DetachUvViewer), false, 11.0f, 4, 1.5f);
-        yoga.addButton("\xC3\x97", kActToggleUv, false, 12.0f, 5, 1.5f);
-        yoga.endBox(); yoga.endBox();
-
-        BoxStyle sub{}; sub.dir = FlexDir::Row; sub.wrap = true; sub.gap = 3.0f; sub.padX = 6.0f; sub.padBottom = 4.0f;
-        yoga.beginBox(sub);
-        yoga.addButton("R90",  kActUvRot90,      false, 11.0f, 4, 1.5f);
-        yoga.addButton("FlpU", kActUvFlipU,      false, 11.0f, 4, 1.5f);
-        yoga.addButton("FlpV", kActUvFlipV,      false, 11.0f, 4, 1.5f);
-        yoga.addButton("S-",   kActUvScaleDn,    false, 11.0f, 4, 1.5f);
-        yoga.addButton("S+",   kActUvScaleUp,    false, 11.0f, 4, 1.5f);
-        yoga.addButton("Bx-",  kActUvBoxScaleDn, false, 11.0f, 4, 1.5f);
-        yoga.addButton("Bx+",  kActUvBoxScaleUp, false, 11.0f, 4, 1.5f);
-        yoga.addButton("BxR",  kActUvBoxRot45,   false, 11.0f, 4, 1.5f);
-        yoga.addButton("Bx0",  kActUvBoxReset,   false, 11.0f, 4, 1.5f);
-        yoga.addButton("PNG",  kActBaseHost + static_cast<u32>(EditorHostEvent::UvExportTemplatePng), false, 11.0f, 4, 1.5f);
-        yoga.endBox();
-
-        BoxStyle cv{}; cv.flexGrow = 1.0f; cv.bgColor = packRgba8(0x19, 0x1B, 0x1F, 255); cv.interactive = true; cv.blocksViewportInput = true;
-        uvCanvasNode = yoga.beginBox(cv);
-        yoga.endBox();
-
-        yoga.endBox();
-    }
 
     if (showDoc_) {
         BoxStyle doc{};
@@ -4741,164 +4694,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
-    // 8.5 UV Viewer Canvas (exact index.html frame-uvedit-viewer aesthetic!)
-    if (showUvViewer_ && uvCanvasNode) {
-        const Vec4f ur = yoga.nodeRectPx(uvCanvasNode);
-        lastUvCanvasRect_ = ur;
-        const f32 uw = std::max(ur.z - ur.x, 1.0f);
-        const f32 uh = std::max(ur.w - ur.y, 1.0f);
-        const f32 s  = std::min(uw, uh) * 0.84f * uvZoom_;
-        const f32 cx = (ur.x + ur.z) * 0.5f + uvPan_.x;
-        const f32 cy = (ur.y + ur.w) * 0.5f + uvPan_.y;
-
-        auto uvToPx = [&](f32 u, f32 v) -> Vec2f {
-            return {cx + (u - 0.5f) * s, cy + (v - 0.5f) * s};
-        };
-        auto pxToUv = [&](f32 px, f32 py) -> Vec2f {
-            return {0.5f + (px - cx) / std::max(s, 1.0f), 0.5f + (py - cy) / std::max(s, 1.0f)};
-        };
-
-        const Vec2f p00 = uvToPx(0.0f, 0.0f);
-        const Vec2f p11 = uvToPx(1.0f, 1.0f);
-        const Vec4f domR{p00.x, p00.y, p11.x, p11.y};
-        uiRenderer.pushCheckerRect(domR, ur, packRgba8(0x22, 0x25, 0x2B, 255), packRgba8(0x28, 0x2C, 0x34, 255), std::max(8.0f * sc, s / 16.0f));
-
-        // Optional bound color texture inside [0,1]^2
-        if (activeMaterial_ < scene.materials().size()) {
-            const u32 aIdx = scene.materials()[activeMaterial_].mapAssets[kMapColor];
-            const u32 tSrv = (aIdx != kInvalidU32) ? matSys.textureSrvForAsset(scene, aIdx) : kInvalidU32;
-            if (tSrv != kInvalidU32) uiRenderer.pushTextureRect(domR, ur, tSrv);
-        }
-
-        // 8x8 minor grid + [0,1] border
-        for (int i = 1; i < 8; ++i) {
-            const f32 f = static_cast<f32>(i) / 8.0f;
-            const Vec2f gx0 = uvToPx(f, 0.0f), gx1 = uvToPx(f, 1.0f);
-            const Vec2f gy0 = uvToPx(0.0f, f), gy1 = uvToPx(1.0f, f);
-            uiRenderer.pushLine(gx0, gx1, ur, 1.0f, packRgba8(255, 255, 255, 20));
-            uiRenderer.pushLine(gy0, gy1, ur, 1.0f, packRgba8(255, 255, 255, 20));
-        }
-        uiRenderer.pushRect(domR, ur, 0, 0.0f, packRgba8(255, 255, 255, 72), 1.0f);
-
-        // Resolve selected mesh for UV drawing & interactive island drag
-        u32 meshIdx = kInvalidU32;
-        std::string objName = "UV";
-        const EntityId sel = scene.selectedEntity();
-        if (sel.isValid() && scene.isAlive(sel)) {
-            const u32 sl = scene.toDense(sel);
-            objName = scene.names()[sl];
-            if (scene.meshIndices()[sl] < meshes.size()) meshIdx = scene.meshIndices()[sl];
-        }
-
-        if (meshIdx < meshes.size()) {
-            CanonicalMesh& cm = meshes[meshIdx];
-            if (!cm.uvs.empty() && cm.indices.size() >= 3) {
-                // Full UV wireframe (no 2200-tri subsample cap!)
-                const size_t triCount = cm.indices.size() / 3;
-                const u32 wireCol     = packRgba8(92, 226, 214, 185);
-                const u32 selWireCol  = packRgba8(255, 196, 92, 245);
-                for (size_t t = 0; t < triCount; ++t) {
-                    const u32 i0 = cm.indices[t * 3 + 0];
-                    const u32 i1 = cm.indices[t * 3 + 1];
-                    const u32 i2 = cm.indices[t * 3 + 2];
-                    if (i0 >= cm.uvs.size() || i1 >= cm.uvs.size() || i2 >= cm.uvs.size()) continue;
-                    const Vec2f a = uvToPx(cm.uvs[i0].x, cm.uvs[i0].y);
-                    const Vec2f b = uvToPx(cm.uvs[i1].x, cm.uvs[i1].y);
-                    const Vec2f c = uvToPx(cm.uvs[i2].x, cm.uvs[i2].y);
-                    const bool isFaceSel = compSel && std::binary_search(compSel->faces.begin(), compSel->faces.end(), static_cast<u32>(t));
-                    const u32 col = isFaceSel ? selWireCol : wireCol;
-                    uiRenderer.pushLine(a, b, ur, 1.0f, col);
-                    uiRenderer.pushLine(b, c, ur, 1.0f, col);
-                    uiRenderer.pushLine(c, a, ur, 1.0f, col);
-                }
-
-                // UV Pan/Zoom & Interactive Island Move (Drag), Rotate (Shift+Drag), Scale (Ctrl+Drag)!
-                if (insideRect(input.mouseX, input.mouseY, ur) && !menuOpen_) {
-                    if (std::abs(input.wheelDelta) > 1e-4f) {
-                        uvZoom_ = std::clamp(uvZoom_ * (input.wheelDelta > 0 ? 1.15f : 0.87f), 0.25f, 16.0f);
-                    }
-                    if (input.middleJustPressed || input.rightDown) uvPanning_ = true;
-                    if (input.leftJustPressed && !uvDraggingIsland_) {
-                        const Vec2f mUv = pxToUv(input.mouseX, input.mouseY);
-                        const auto islands = uv_tools::computeUvIslands(cm);
-                        const u32 hitIsl = uv_tools::pickUvIsland(cm, islands, mUv);
-                        if (hitIsl < islands.size() && !islands[hitIsl].vertices.empty()) {
-                            uvSelectedIsland_  = hitIsl;
-                            uvSelectedMeshIdx_ = meshIdx;
-                            uvDraggingIsland_  = true;
-                            uvDragOp_          = input.shiftDown ? 1u : (input.ctrlDown ? 2u : 0u);
-                            uvDragStartUv_     = mUv;
-                            uvDragCentroidUv_  = islands[hitIsl].centroid;
-                            uvDragVerts_       = islands[hitIsl].vertices;
-                            uvDragBeforeUvs_.resize(uvDragVerts_.size());
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) uvDragBeforeUvs_[k] = cm.uvs[uvDragVerts_[k]];
-                            uvBeforeMeshSnapshot_ = cm;
-                            hasUvBeforeSnapshot_  = true;
-                        }
-                    }
-                }
-                if (uvPanning_) {
-                    if (input.middleDown || input.rightDown) {
-                        uvPan_.x += input.mouseDeltaX;
-                        uvPan_.y += input.mouseDeltaY;
-                    } else {
-                        uvPanning_ = false;
-                    }
-                }
-                if (uvDraggingIsland_ && uvSelectedMeshIdx_ == meshIdx) {
-                    if (input.keyPressed == VK_ESCAPE) {
-                        for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                            if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k];
-                        }
-                        uvDraggingIsland_ = false;
-                    } else if (input.leftDown) {
-                        const Vec2f curUv = pxToUv(input.mouseX, input.mouseY);
-                        if (uvDragOp_ == 1u) {
-                            // Interactive UV Island Rotate around island centroid
-                            const Vec2f a0 = uvDragStartUv_ - uvDragCentroidUv_;
-                            const Vec2f a1 = curUv - uvDragCentroidUv_;
-                            const f32 ang = std::atan2(a1.y, a1.x) - std::atan2(a0.y, a0.x);
-                            const f32 cs = std::cos(ang), sn = std::sin(ang);
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                                if (uvDragVerts_[k] >= cm.uvs.size()) continue;
-                                const Vec2f r = uvDragBeforeUvs_[k] - uvDragCentroidUv_;
-                                cm.uvs[uvDragVerts_[k]] = {uvDragCentroidUv_.x + r.x * cs - r.y * sn,
-                                                           uvDragCentroidUv_.y + r.x * sn + r.y * cs};
-                            }
-                        } else if (uvDragOp_ == 2u) {
-                            // Interactive UV Island Uniform Scale around island centroid
-                            const f32 d0 = std::max(std::hypot(uvDragStartUv_.x - uvDragCentroidUv_.x, uvDragStartUv_.y - uvDragCentroidUv_.y), 0.02f);
-                            const f32 d1 = std::max(std::hypot(curUv.x - uvDragCentroidUv_.x, curUv.y - uvDragCentroidUv_.y), 0.005f);
-                            const f32 sf = std::clamp(d1 / d0, 0.05f, 20.0f);
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                                if (uvDragVerts_[k] >= cm.uvs.size()) continue;
-                                cm.uvs[uvDragVerts_[k]] = uvDragCentroidUv_ + (uvDragBeforeUvs_[k] - uvDragCentroidUv_) * sf;
-                            }
-                        } else {
-                            const Vec2f dUv = curUv - uvDragStartUv_;
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                                if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k] + dUv;
-                            }
-                        }
-                    } else {
-                        uvDraggingIsland_    = false;
-                        lastUvEditedMeshIdx_ = meshIdx;
-                        hostEvent = EditorHostEvent::UvMeshEdited;
-                    }
-                }
-            } else {
-                uiRenderer.pushText("No UVs (click Unwrap / Box)", cx - 92.0f * sc, cy - 7.0f * sc, ur,
-                                    FontKind::Mono, 12.0f * sc, palette::kTextDim);
-            }
-            // Bottom-left UV HUD (matches index.html #uv-hud!)
-            char hudBuf[128];
-            const Vec2f pUv = pxToUv(input.mouseX, input.mouseY);
-            std::snprintf(hudBuf, sizeof(hudBuf), "%s  \xC2\xB7  %zu tris  \xC2\xB7  U %.3f  V %.3f",
-                          objName.c_str(), cm.indices.size() / 3, pUv.x, pUv.y);
-            uiRenderer.pushText(hudBuf, ur.x + 8.0f * sc, ur.w - 18.0f * sc, ur, FontKind::Mono, 11.0f * sc, packRgba8(210, 218, 228, 195));
-        }
-    }
-
     if (browserMarqueeActive_) {
         const Vec4f mr{
             std::min(browserMarqueeStartX_, input.mouseX),
@@ -5523,7 +5318,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 textEditBuffer_ = scene.names()[sl];
             }
         } else if (actDbl >= kActRowTagUvBase && actDbl < kActRowTagUvBase + 100000u) {
-            showUvViewer_ = true;
+            const u32 off = actDbl - kActRowTagUvBase;
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            if (firstRow + off < totalRows) {
+                const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
+                const EntityId eid = scene.entityIds()[sl];
+                scene.selectSingle(eid);
+                selectedTagKind_  = SelectedTagKind::Uv;
+                selectedTagOwner_ = eid;
+            }
+            hostEvent = EditorHostEvent::DetachUvViewer;
         } else if (actDbl >= kActMatCardBase && actDbl < kActMatCardBase + 2000u) {
             const u32 mi = actDbl - kActMatCardBase;
             if (mi < scene.materials().size()) {
@@ -5589,7 +5394,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         else if (menuContextSlot_ == kMapAo)     m.aoChannel      = ch;
                         bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", m}, {"recordUndo", true}});
                     } else if (item.uiAction == kActMenuMatAssign && scene.selectedCount() > 0) {
-                        bus.dispatch("material.assign", {{"materialId", activeMaterial_}});
+                        scene.setEntityMaterialWithUndo(scene.selectedEntities(), activeMaterial_);
                     } else if (item.uiAction == kActMenuMatDup) {
                         const u32 ni = scene.duplicateMaterialWithUndo(activeMaterial_);
                         if (ni != kInvalidU32) activeMaterial_ = ni;
@@ -5797,7 +5602,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         } else if (actClicked == kActToggleDoc) {
             toggleDoc();
         } else if (actClicked == kActToggleUv) {
-            showUvViewer_ = !showUvViewer_;
+            hostEvent = EditorHostEvent::ToggleUvWindow;
         } else if (actClicked == kActCloseHelp) {
             showHelp_ = false;
         } else if (actClicked == kActDocEditToggle) {
@@ -6005,7 +5810,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 activeTab_        = PanelTab::MatEditor;
             }
         } else if (actClicked >= kActRowTagUvBase && actClicked < kActRowTagUvBase + 100000u) {
-            showUvViewer_ = true;
+            const u32 off = actClicked - kActRowTagUvBase;
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            if (firstRow + off < totalRows) {
+                const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
+                const EntityId eid = scene.entityIds()[sl];
+                scene.selectSingle(eid);
+                selectedTagKind_  = SelectedTagKind::Uv;
+                selectedTagOwner_ = eid;
+            }
+            hostEvent = EditorHostEvent::DetachUvViewer;
         } else if (actClicked >= kActRowTagMorphBase && actClicked < kActRowTagMorphBase + 100000u) {
             const u32 off = actClicked - kActRowTagMorphBase;
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
@@ -6631,24 +6446,34 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         }
         yoga.endBox();
     } else if (kind == StandaloneToolKind::UvEditor) {
+        std::string uvTitle = "UV Editor";
+        const EntityId selHdr = scene.selectedEntity();
+        if (selHdr.isValid() && scene.isAlive(selHdr)) {
+            uvTitle = "UV \xC2\xB7 " + truncStr(scene.names()[scene.toDense(selHdr)], 22);
+        }
         BoxStyle hdr{}; hdr.dir = FlexDir::Row; hdr.align = Align::Center; hdr.justify = Justify::SpaceBetween;
         yoga.beginBox(hdr);
-        yoga.addText("UV Editor (Detached)", FontKind::Mono, 13.0f, palette::kTextEdit);
-        BoxStyle tb{}; tb.dir = FlexDir::Row; tb.gap = 2.0f; yoga.beginBox(tb);
+        yoga.addText(uvTitle, FontKind::Mono, 13.0f, palette::kTextEdit);
+        BoxStyle tb{}; tb.dir = FlexDir::Row; tb.wrap = true; tb.gap = 2.0f; yoga.beginBox(tb);
         yoga.addButton("Unwrap", kActBaseHost + static_cast<u32>(EditorHostEvent::UvSmartUnwrap), false, 11.5f, 4, 1.5f);
         yoga.addButton("Box",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectBox),  false, 11.5f, 4, 1.5f);
         yoga.addButton("Planar", kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectPlanar), false, 11.5f, 4, 1.5f);
         yoga.addButton("Cyl",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectCylindrical), false, 11.5f, 4, 1.5f);
+        yoga.addButton("Sph",    kActBaseHost + static_cast<u32>(EditorHostEvent::UvProjectSpherical), false, 11.5f, 4, 1.5f);
         yoga.addButton("Pack",   kActUvPack, false, 11.5f, 4, 1.5f);
         yoga.addButton("Fit",    kActUvFit,  false, 11.5f, 4, 1.5f);
         yoga.endBox(); yoga.endBox();
 
-        BoxStyle sub{}; sub.dir = FlexDir::Row; sub.gap = 3.0f; yoga.beginBox(sub);
-        yoga.addButton("R90",  kActUvRot90,   false, 11.0f, 4, 1.5f);
-        yoga.addButton("FlpU", kActUvFlipU,   false, 11.0f, 4, 1.5f);
-        yoga.addButton("FlpV", kActUvFlipV,   false, 11.0f, 4, 1.5f);
-        yoga.addButton("S-",   kActUvScaleDn, false, 11.0f, 4, 1.5f);
-        yoga.addButton("S+",   kActUvScaleUp, false, 11.0f, 4, 1.5f);
+        BoxStyle sub{}; sub.dir = FlexDir::Row; sub.wrap = true; sub.gap = 3.0f; yoga.beginBox(sub);
+        yoga.addButton("R90",  kActUvRot90,      false, 11.0f, 4, 1.5f);
+        yoga.addButton("FlpU", kActUvFlipU,      false, 11.0f, 4, 1.5f);
+        yoga.addButton("FlpV", kActUvFlipV,      false, 11.0f, 4, 1.5f);
+        yoga.addButton("S-",   kActUvScaleDn,    false, 11.0f, 4, 1.5f);
+        yoga.addButton("S+",   kActUvScaleUp,    false, 11.0f, 4, 1.5f);
+        yoga.addButton("Bx-",  kActUvBoxScaleDn, false, 11.0f, 4, 1.5f);
+        yoga.addButton("Bx+",  kActUvBoxScaleUp, false, 11.0f, 4, 1.5f);
+        yoga.addButton("BxR",  kActUvBoxRot45,   false, 11.0f, 4, 1.5f);
+        yoga.addButton("Bx0",  kActUvBoxReset,   false, 11.0f, 4, 1.5f);
         yoga.addButton("PNG",  kActBaseHost + static_cast<u32>(EditorHostEvent::UvExportTemplatePng), false, 11.0f, 4, 1.5f);
         yoga.endBox();
 
@@ -6755,16 +6580,20 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
 
         const EntityId sel = scene.selectedEntity();
         u32 meshIdx = kInvalidU32;
-        if (sel.isValid() && scene.isAlive(sel) && scene.meshIndices()[scene.toDense(sel)] < meshes.size()) {
-            meshIdx = scene.meshIndices()[scene.toDense(sel)];
+        std::string objName = "UV";
+        if (sel.isValid() && scene.isAlive(sel)) {
+            const u32 sl = scene.toDense(sel);
+            objName = scene.names()[sl];
+            if (scene.meshIndices()[sl] < meshes.size()) meshIdx = scene.meshIndices()[sl];
         }
         if (meshIdx < meshes.size()) {
             CanonicalMesh& cm = meshes[meshIdx];
             if (!cm.uvs.empty() && cm.indices.size() >= 3) {
                 const size_t triCount = cm.indices.size() / 3;
-                const u32 wireCol    = packRgba8(92, 226, 214, 185);
-                const u32 selWireCol = packRgba8(255, 196, 92, 245);
-                for (size_t t = 0; t < triCount; ++t) {
+                const size_t stride   = std::max<size_t>(1u, triCount / 6000u);
+                const u32 wireCol     = packRgba8(92, 226, 214, 185);
+                const u32 selWireCol  = packRgba8(255, 196, 92, 245);
+                for (size_t t = 0; t < triCount; t += stride) {
                     const u32 i0 = cm.indices[t * 3 + 0], i1 = cm.indices[t * 3 + 1], i2 = cm.indices[t * 3 + 2];
                     if (i0 >= cm.uvs.size() || i1 >= cm.uvs.size() || i2 >= cm.uvs.size()) continue;
                     const Vec2f a = uvToPx(cm.uvs[i0].x, cm.uvs[i0].y);
@@ -6785,8 +6614,11 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                         const u32 hitIsl = uv_tools::pickUvIsland(cm, islands, mUv);
                         if (hitIsl < islands.size() && !islands[hitIsl].vertices.empty()) {
                             uvSelectedIsland_ = hitIsl; uvSelectedMeshIdx_ = meshIdx;
-                            uvDraggingIsland_ = true;   uvDragStartUv_ = mUv;
-                            uvDragVerts_ = islands[hitIsl].vertices;
+                            uvDraggingIsland_ = true;
+                            uvDragOp_         = input.shiftDown ? 1u : (input.ctrlDown ? 2u : 0u);
+                            uvDragStartUv_    = mUv;
+                            uvDragCentroidUv_ = islands[hitIsl].centroid;
+                            uvDragVerts_      = islands[hitIsl].vertices;
                             uvDragBeforeUvs_.resize(uvDragVerts_.size());
                             for (size_t k = 0; k < uvDragVerts_.size(); ++k) uvDragBeforeUvs_[k] = cm.uvs[uvDragVerts_[k]];
                             uvBeforeMeshSnapshot_ = cm; hasUvBeforeSnapshot_ = true;
@@ -6798,17 +6630,55 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                     else uvPanning_ = false;
                 }
                 if (uvDraggingIsland_ && uvSelectedMeshIdx_ == meshIdx) {
-                    if (input.leftDown) {
-                        const Vec2f dUv = pxToUv(input.mouseX, input.mouseY) - uvDragStartUv_;
+                    if (input.keyPressed == VK_ESCAPE) {
                         for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                            if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k] + dUv;
+                            if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k];
+                        }
+                        uvDraggingIsland_ = false;
+                    } else if (input.leftDown) {
+                        const Vec2f curUv = pxToUv(input.mouseX, input.mouseY);
+                        if (uvDragOp_ == 1u) {
+                            const Vec2f a0 = uvDragStartUv_ - uvDragCentroidUv_;
+                            const Vec2f a1 = curUv - uvDragCentroidUv_;
+                            const f32 ang = std::atan2(a1.y, a1.x) - std::atan2(a0.y, a0.x);
+                            const f32 cs = std::cos(ang), sn = std::sin(ang);
+                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
+                                if (uvDragVerts_[k] >= cm.uvs.size()) continue;
+                                const Vec2f r = uvDragBeforeUvs_[k] - uvDragCentroidUv_;
+                                cm.uvs[uvDragVerts_[k]] = {uvDragCentroidUv_.x + r.x * cs - r.y * sn,
+                                                           uvDragCentroidUv_.y + r.x * sn + r.y * cs};
+                            }
+                        } else if (uvDragOp_ == 2u) {
+                            const f32 d0 = std::max(std::hypot(uvDragStartUv_.x - uvDragCentroidUv_.x, uvDragStartUv_.y - uvDragCentroidUv_.y), 0.02f);
+                            const f32 d1 = std::max(std::hypot(curUv.x - uvDragCentroidUv_.x, curUv.y - uvDragCentroidUv_.y), 0.005f);
+                            const f32 sf = std::clamp(d1 / d0, 0.05f, 20.0f);
+                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
+                                if (uvDragVerts_[k] >= cm.uvs.size()) continue;
+                                cm.uvs[uvDragVerts_[k]] = uvDragCentroidUv_ + (uvDragBeforeUvs_[k] - uvDragCentroidUv_) * sf;
+                            }
+                        } else {
+                            const Vec2f dUv = curUv - uvDragStartUv_;
+                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
+                                if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k] + dUv;
+                            }
                         }
                     } else {
                         uvDraggingIsland_ = false; lastUvEditedMeshIdx_ = meshIdx;
                         hostEvent = EditorHostEvent::UvMeshEdited;
                     }
                 }
+            } else {
+                uiRenderer.pushText("No UVs (click Unwrap / Box)", cx - 92.0f * sc, cy - 7.0f * sc, ur,
+                                    FontKind::Mono, 12.0f * sc, palette::kTextDim);
             }
+            char hudBuf[128];
+            const Vec2f pUv = pxToUv(input.mouseX, input.mouseY);
+            std::snprintf(hudBuf, sizeof(hudBuf), "%s  \xC2\xB7  %zu tris  \xC2\xB7  U %.3f  V %.3f",
+                          objName.c_str(), cm.indices.size() / 3, pUv.x, pUv.y);
+            uiRenderer.pushText(hudBuf, ur.x + 8.0f * sc, ur.w - 18.0f * sc, ur, FontKind::Mono, 11.0f * sc, packRgba8(210, 218, 228, 195));
+        } else {
+            uiRenderer.pushText("Select a mesh to inspect or edit UVs", cx - 125.0f * sc, cy - 7.0f * sc, ur,
+                                FontKind::Mono, 12.0f * sc, palette::kTextDim);
         }
     }
 
@@ -6849,23 +6719,33 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
             docCaret_ = std::min(docCaret_, scene.documentation().text().size());
         } else if (actClicked == kActUvFit) {
             uvPan_ = {0.0f, 0.0f}; uvZoom_ = 1.0f;
-        } else if (actClicked >= kActUvPack && actClicked <= kActUvScaleUp) {
+        } else if (actClicked >= kActUvPack && actClicked <= kActUvBoxRot45) {
             const EntityId sel = scene.selectedEntity();
             if (sel.isValid() && scene.isAlive(sel)) {
                 const u32 mi = scene.meshIndices()[scene.toDense(sel)];
                 if (mi < meshes.size()) {
                     uvBeforeMeshSnapshot_ = meshes[mi]; hasUvBeforeSnapshot_ = true;
-                    if (actClicked == kActUvPack) { uv_tools::packUvIslands(meshes[mi]); }
-                    else {
+                    if (actClicked == kActUvBoxReset || actClicked == kActUvBoxScaleDn ||
+                        actClicked == kActUvBoxScaleUp || actClicked == kActUvBoxRot45) {
+                        Mat4d proj = meshes[mi].hasCustomUvProjection ? meshes[mi].uvProjectionMatrix : Mat4d::identity();
+                        if (actClicked == kActUvBoxReset)        proj = Mat4d::identity();
+                        else if (actClicked == kActUvBoxScaleDn) proj = Mat4d::mulAffine(proj, Mat4d::scale({0.8, 0.8, 0.8}));
+                        else if (actClicked == kActUvBoxScaleUp) proj = Mat4d::mulAffine(proj, Mat4d::scale({1.25, 1.25, 1.25}));
+                        else if (actClicked == kActUvBoxRot45)   proj = Mat4d::mulAffine(proj, Mat4d::rotationY(3.14159265358979323846 * 0.25));
+                        uv_tools::applyCubicBoxProjection(meshes[mi], proj);
+                        if (actClicked == kActUvBoxReset) meshes[mi].hasCustomUvProjection = false;
+                    } else if (actClicked == kActUvPack) {
+                        uv_tools::packUvIslands(meshes[mi]);
+                    } else {
                         std::vector<u32> verts;
                         if (uvSelectedIsland_ != kInvalidU32 && uvSelectedMeshIdx_ == mi) {
                             const auto islands = uv_tools::computeUvIslands(meshes[mi]);
                             if (uvSelectedIsland_ < islands.size()) verts = islands[uvSelectedIsland_].vertices;
                         }
                         uv_tools::UvTransformParams tp{};
-                        if (actClicked == kActUvRot90) tp.rotationDeg = 90.0f;
-                        else if (actClicked == kActUvFlipU) tp.flipU = true;
-                        else if (actClicked == kActUvFlipV) tp.flipV = true;
+                        if (actClicked == kActUvRot90)        tp.rotationDeg = 90.0f;
+                        else if (actClicked == kActUvFlipU)   tp.flipU = true;
+                        else if (actClicked == kActUvFlipV)   tp.flipV = true;
                         else if (actClicked == kActUvScaleDn) tp.scale = {0.8f, 0.8f};
                         else if (actClicked == kActUvScaleUp) tp.scale = {1.25f, 1.25f};
                         uv_tools::transformUvSelection(meshes[mi], verts, tp);

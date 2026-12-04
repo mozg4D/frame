@@ -313,6 +313,14 @@ bool StreamlineBridge::upgradeInterface(void** baseInterface) const {
     return impl_->slUpgradeInterface(baseInterface) == sl::Result::eOk;
 }
 
+bool StreamlineBridge::getNativeInterface(void* proxyInterface, void** outNativeInterface) const {
+    if (!impl_ || !caps_.initialized || !impl_->slGetNativeInterface || !proxyInterface || !outNativeInterface) {
+        return false;
+    }
+    *outNativeInterface = nullptr;
+    return impl_->slGetNativeInterface(proxyInterface, outNativeInterface) == sl::Result::eOk && (*outNativeInterface != nullptr);
+}
+
 void StreamlineBridge::setReflexMode(u32 mode) {
     reflexMode_ = std::min(mode, 2u);
     if (!impl_ || !caps_.reflexSupported || !impl_->slReflexSetOptions) return;

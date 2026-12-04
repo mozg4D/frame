@@ -118,6 +118,11 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         guidRemap.emplace(e.guid, scene.allocateFreshGuid());
     }
 
+    std::vector<Guid128> beforeSelGuids;
+    for (EntityId sid : scene.selectedEntities()) {
+        if (scene.isAlive(sid)) beforeSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
+    }
+
     HistoryEntry hist{};
     hist.label = "Paste";
     std::vector<EntityId> created;
@@ -155,11 +160,34 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         }
     }
 
-    if (recordUndo && !hist.ops.empty()) {
-        scene.commitHistory(std::move(hist));
-    }
     if (!newRoots.empty()) {
         scene.setSelection(newRoots);
+    }
+    if (recordUndo && !hist.ops.empty()) {
+        std::vector<Guid128> afterSelGuids;
+        for (EntityId sid : newRoots) {
+            if (scene.isAlive(sid)) afterSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
+        }
+        HistoryCustomOp selOp{};
+        selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
+        selOp.undoFn = [&scene, beforeSelGuids]() {
+            std::vector<EntityId> ids;
+            for (const Guid128& g : beforeSelGuids) {
+                const EntityId eid = scene.findByGuid(g);
+                if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+            }
+            scene.setSelection(ids);
+        };
+        selOp.redoFn = [&scene, afterSelGuids]() {
+            std::vector<EntityId> ids;
+            for (const Guid128& g : afterSelGuids) {
+                const EntityId eid = scene.findByGuid(g);
+                if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+            }
+            scene.setSelection(ids);
+        };
+        hist.ops.push_back(std::move(selOp));
+        scene.commitHistory(std::move(hist));
     }
     return newRoots;
 }
@@ -948,6 +976,18 @@ EntityId SceneStore::createEntityWithUndo(const EntityCreateDesc& desc, const st
     h.ops.push_back(HistoryEntityCreateOp{snapshotEntity(id)});
     commitHistory(std::move(h));
     return id;
+}
+
+void SceneStore::refreshLastCreateUndoSnapshot(EntityId id) {
+    if (!isAlive(id) || undoStack_.empty()) return;
+    const Guid128 g = guids_[handles_.toDense(id)];
+    auto& top = undoStack_.back();
+    for (auto& op : top.ops) {
+        if (auto* cop = std::get_if<HistoryEntityCreateOp>(&op); cop && cop->snap.guid == g) {
+            cop->snap = snapshotEntity(id);
+            break;
+        }
+    }
 }
 
 void SceneStore::destroyEntity(EntityId id) {
@@ -2189,12 +2229,26 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
     const Guid128 oldParentGuid = (oldParentSlot != kInvalidU32) ? guids_[oldParentSlot] : Guid128{};
     const Guid128 newParentGuid = (newParentSlot != kInvalidU32) ? guids_[newParentSlot] : Guid128{};
     const Mat4d   beforeLocal   = localTransforms_[slot];
-    const Mat4d   oldWorld      = worldTransforms_[slot];
+
+    // Compute exact live world transform from authored localTransforms_ chain so reparenting
+    // immediately after setLocalTransform (before evaluateHierarchy) never reads stale worldTransforms_ (BUG-F003).
+    auto computeLiveWorld = [&](u32 s) -> Mat4d {
+        Mat4d w = localTransforms_[s];
+        u32 p = parentSlots_[s];
+        u32 guard = 0;
+        while (p != kInvalidU32 && p < localTransforms_.size() && guard++ < 4096u) {
+            w = Mat4d::mulAffine(localTransforms_[p], w);
+            p = parentSlots_[p];
+        }
+        return w;
+    };
+    const Mat4d oldWorld       = computeLiveWorld(slot);
+    const Mat4d newParentWorld = (newParentSlot != kInvalidU32) ? computeLiveWorld(newParentSlot) : Mat4d::identity();
 
     Mat4d afterLocal = beforeLocal;
     if (preserveWorldFrame) {
         if (newParentSlot != kInvalidU32) {
-            afterLocal = Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[newParentSlot]), oldWorld);
+            afterLocal = Mat4d::mulAffine(Mat4d::inverseAffine(newParentWorld), oldWorld);
         } else {
             afterLocal = oldWorld;
         }
@@ -2203,7 +2257,7 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
     parentSlots_[slot]     = newParentSlot;
     localTransforms_[slot] = afterLocal;
     worldTransforms_[slot] = (newParentSlot != kInvalidU32)
-                                 ? Mat4d::mulAffine(worldTransforms_[newParentSlot], afterLocal)
+                                 ? Mat4d::mulAffine(newParentWorld, afterLocal)
                                  : afterLocal;
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;

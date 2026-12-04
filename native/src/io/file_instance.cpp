@@ -1,5 +1,6 @@
 #include "io/file_instance.hpp"
 
+#include "core/utf8_path.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "io/extra_io.hpp"
 #include "io/gltf_io.hpp"
@@ -16,7 +17,7 @@ namespace frame::io {
 namespace {
 
 std::string lowerExt(const std::filesystem::path& p) {
-    std::string e = p.extension().string();
+    std::string e = pathToUtf8(p.extension());
     for (char& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return e;
 }
@@ -29,9 +30,9 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
                                     std::string* outError) {
     std::error_code ec;
     const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string key = ec ? path.string() : canon.string();
+    const std::string key = ec ? pathToUtf8(path) : pathToUtf8(canon);
     if (!visitedChain.insert(key).second) {
-        if (outError) *outError = "File Instance include cycle detected: " + path.filename().string();
+        if (outError) *outError = "File Instance include cycle detected: " + pathToUtf8(path.filename());
         return false;
     }
 
@@ -94,7 +95,7 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         TextureAssetRecord copyT = tmpScene.textureAssets()[ti];
         if (!copyT.path.empty()) {
             std::filesystem::path tp(copyT.path);
-            if (tp.is_relative()) copyT.path = (path.parent_path() / tp).string();
+            if (tp.is_relative()) copyT.path = pathToUtf8(path.parent_path() / tp);
         }
         if (!copyT.uid.isValid()) copyT.uid = dstScene.allocateFreshGuid();
         texRemap[ti] = dstScene.addTextureAsset(std::move(copyT));
@@ -160,11 +161,11 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
     }
     visitedChain.erase(key);
     if (srcs.empty()) {
-        if (outError) *outError = "External file contained no mesh geometry: " + path.filename().string();
+        if (outError) *outError = "External file contained no mesh geometry: " + pathToUtf8(path.filename());
         return false;
     }
     if (!mesh_edit::connectMeshes(srcs, outMesh)) return false;
-    outMesh.name = path.stem().string();
+    outMesh.name = pathToUtf8(path.stem());
     return !outMesh.indices.empty();
 }
 
@@ -187,12 +188,12 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
         const auto* ip = scene.instanceParams(id);
         if (!ip || ip->externalFile.empty() || ip->sourceGuid.isValid()) continue;
 
-        std::filesystem::path p(ip->externalFile);
+        std::filesystem::path p = pathFromUtf8(ip->externalFile);
         if (p.is_relative() && !sceneBaseDir.empty()) p = sceneBaseDir / p;
         std::error_code ec;
         std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
         if (ec) canon = p;
-        const std::string key = canon.string();
+        const std::string key = pathToUtf8(canon);
 
         const bool exists = std::filesystem::exists(canon, ec);
         if (!exists) {
@@ -215,7 +216,7 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
             if (!sceneBaseDir.empty() && !rootScenePath_.empty()) {
                 std::error_code rec;
                 const auto rc = std::filesystem::weakly_canonical(rootScenePath_, rec);
-                visitedChain.insert(rec ? rootScenePath_.string() : rc.string());
+                visitedChain.insert(rec ? pathToUtf8(rootScenePath_) : pathToUtf8(rc));
             }
             std::string err;
             if (loadExternalFileAsCombinedMesh(canon, scene, jobs, loaded, visitedChain, &err)) {
@@ -232,9 +233,9 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                 outChangedMeshes.push_back(entry.meshIndex);
                 scene.clearEntityError(id);
                 anyChanged = true;
-                if (outStatus) *outStatus = "Reloaded File Instance: " + canon.filename().string();
+                if (outStatus) *outStatus = "Reloaded File Instance: " + pathToUtf8(canon.filename());
             } else {
-                scene.setEntityError(id, err.empty() ? ("Failed to load: " + canon.filename().string()) : err);
+                scene.setEntityError(id, err.empty() ? ("Failed to load: " + pathToUtf8(canon.filename())) : err);
                 if (outStatus && !err.empty()) *outStatus = err;
             }
         } else {

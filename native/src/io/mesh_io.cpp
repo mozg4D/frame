@@ -1,4 +1,5 @@
 #include "io/mesh_io.hpp"
+#include "core/utf8_path.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -16,7 +17,7 @@ namespace {
 bool readFileAllBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* err) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
-        if (err) *err = "Failed to open file: " + path.string();
+        if (err) *err = "Failed to open file: " + pathToUtf8(path);
         return false;
     }
     const auto sz = f.tellg();
@@ -33,14 +34,14 @@ bool readFileAllBytes(const std::filesystem::path& path, std::vector<u8>& out, s
 bool writeFileAllBytes(const std::filesystem::path& path, std::span<const u8> bytes, std::string* err) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) {
-        if (err) *err = "Failed to create file: " + path.string();
+        if (err) *err = "Failed to create file: " + pathToUtf8(path);
         return false;
     }
     if (!bytes.empty()) {
         f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
     if (!f.good()) {
-        if (err) *err = "Failed to write file: " + path.string();
+        if (err) *err = "Failed to write file: " + pathToUtf8(path);
         return false;
     }
     return true;
@@ -294,7 +295,7 @@ bool loadStlFile(const std::filesystem::path& path,
                  std::string* outError) {
     std::vector<u8> bytes;
     if (!readFileAllBytes(path, bytes, outError)) return false;
-    return importStlBytes(bytes, path.stem().string(), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+    return importStlBytes(bytes, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
 }
 
 bool exportSceneToStlBytes(const SceneStore& scene,
@@ -440,7 +441,7 @@ bool importObjBytes(std::span<const u8> bytes,
             std::string mtlRel;
             std::getline(iss >> std::ws, mtlRel);
             if (!mtlRel.empty()) {
-                parseMtlFile(searchDir / mtlRel, scene, matByName, addedMats);
+                parseMtlFile(searchDir / pathFromUtf8(mtlRel), scene, matByName, addedMats);
             }
         } else if (tok == "usemtl") {
             std::getline(iss >> std::ws, activeMatName);
@@ -594,7 +595,7 @@ bool loadObjFile(const std::filesystem::path& path,
                  std::string* outError) {
     std::vector<u8> bytes;
     if (!readFileAllBytes(path, bytes, outError)) return false;
-    return importObjBytes(bytes, path.stem().string(), path.parent_path(), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+    return importObjBytes(bytes, pathToUtf8(path.stem()), path.parent_path(), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
 }
 
 bool exportSceneToObjText(const SceneStore& scene,
@@ -736,10 +737,10 @@ bool saveObjFile(const std::filesystem::path& path,
                  std::string* outError) {
     std::string objText;
     std::string mtlText;
-    const std::filesystem::path mtlPath = path.parent_path() / (path.stem().string() + ".mtl");
+    const std::filesystem::path mtlPath = path.parent_path() / pathFromUtf8(pathToUtf8(path.stem()) + ".mtl");
     const bool hasMats = !scene.materials().empty();
     if (!exportSceneToObjText(scene, meshes, objText, hasMats ? &mtlText : nullptr,
-                              hasMats ? mtlPath.filename().string() : "", sceneToMmScale)) {
+                              hasMats ? pathToUtf8(mtlPath.filename()) : "", sceneToMmScale)) {
         if (outError) *outError = "No visible geometry to export as OBJ";
         return false;
     }

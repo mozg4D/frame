@@ -15,9 +15,9 @@ bool CommandBus::matchesType(const CommandArg& arg, ArgType expected) {
     if (expected == ArgType::Any) return true;
     switch (expected) {
     case ArgType::Bool:           return std::holds_alternative<bool>(arg);
-    case ArgType::Int:            return std::holds_alternative<i64>(arg);
-    case ArgType::Double:         return std::holds_alternative<f64>(arg) || std::holds_alternative<i64>(arg);
-    case ArgType::UInt32:         return std::holds_alternative<u32>(arg);
+    case ArgType::Int:            return std::holds_alternative<i64>(arg) || std::holds_alternative<u32>(arg);
+    case ArgType::Double:         return std::holds_alternative<f64>(arg) || std::holds_alternative<i64>(arg) || std::holds_alternative<u32>(arg);
+    case ArgType::UInt32:         return std::holds_alternative<u32>(arg) || std::holds_alternative<i64>(arg);
     case ArgType::String:         return std::holds_alternative<std::string>(arg);
     case ArgType::Vec3d:          return std::holds_alternative<Vec3d>(arg);
     case ArgType::Mat4d:          return std::holds_alternative<Mat4d>(arg);
@@ -45,6 +45,17 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
         return false;
     }
     const CommandSchema& schema = it->second.schema;
+    // Reject undeclared argument keys BEFORE mutating state (canonical frameAI contract / BUG-P003)
+    for (const auto& [argName, _] : args) {
+        bool declared = false;
+        for (const auto& p : schema.params) {
+            if (p.name == argName) { declared = true; break; }
+        }
+        if (!declared) {
+            outError = "Unknown parameter '" + argName + "' for command '" + schema.name + "'";
+            return false;
+        }
+    }
     for (const auto& p : schema.params) {
         auto ait = args.find(p.name);
         if (ait == args.end()) {
@@ -125,39 +136,26 @@ void registerCoreSceneCommands(CommandBus& bus,
     // Selection
     // -------------------------------------------------------------------------
     bus.registerCommand(
-        {"scene.select", "Select entity or entities (or clear/all with mode)",
-         {{"entity", ArgType::EntityId, false}, {"entities", ArgType::EntityList, false},
-          {"mode", ArgType::String, false}, {"clear", ArgType::Bool, false}, {"all", ArgType::Bool, false}}},
+        {"scene.select", "Select entities by ids with mode (replace|add|toggle|subtract) and optional components",
+         {{"ids", ArgType::EntityList, true}, {"mode", ArgType::String, false}, {"components", ArgType::Any, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
-            if (const auto* clr = CommandBus::getArg<bool>(args, "clear"); clr && *clr) {
-                scene.clearSelection();
-                return {true, "Selection cleared"};
-            }
-            if (const auto* all = CommandBus::getArg<bool>(args, "all"); all && *all) {
-                std::vector<EntityId> allIds(scene.entityIds().begin(), scene.entityIds().end());
-                scene.setSelection(allIds);
-                return {true, "Selected all (" + std::to_string(allIds.size()) + ")"};
-            }
+            const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             std::string mode = "replace";
             if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) mode = *m;
-            if (const auto* list = CommandBus::getArg<std::vector<EntityId>>(args, "entities")) {
-                if (mode == "replace")       scene.setSelection(*list);
-                else if (mode == "add")      { for (EntityId id : *list) if (scene.isAlive(id)) scene.setSelected(id, true); }
-                else if (mode == "toggle")   { for (EntityId id : *list) if (scene.isAlive(id)) scene.toggleSelected(id); }
-                else if (mode == "subtract") { for (EntityId id : *list) if (scene.isAlive(id)) scene.setSelected(id, false); }
-                return {true, "Updated selection (" + std::to_string(scene.selectedCount()) + " selected)"};
+            if (mode != "replace" && mode != "add" && mode != "toggle" && mode != "subtract" && mode != "remove") {
+                return {false, "Invalid selection mode: " + mode};
             }
-            const auto* eid = CommandBus::getArg<EntityId>(args, "entity");
-            if (!eid) {
-                return {false, "Missing required parameter 'entity' (or 'entities'/'clear'/'all') for command 'scene.select'"};
+            if (mode == "replace") {
+                scene.setSelection(list);
+            } else if (mode == "add") {
+                for (EntityId id : list) if (scene.isAlive(id)) scene.setSelected(id, true);
+            } else if (mode == "toggle") {
+                for (EntityId id : list) if (scene.isAlive(id)) scene.toggleSelected(id);
+            } else {
+                for (EntityId id : list) if (scene.isAlive(id)) scene.setSelected(id, false);
             }
-            const EntityId id = *eid;
-            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity is not alive"};
-            if (mode == "add")           scene.setSelected(id, true);
-            else if (mode == "toggle")   scene.toggleSelected(id);
-            else if (mode == "subtract") scene.setSelected(id, false);
-            else                         scene.selectSingle(id);
-            return {true, "Selected entity", id};
+            return {true, "Updated selection (" + std::to_string(scene.selectedCount()) + " selected)",
+                    !list.empty() ? list[0] : EntityId::invalid()};
         });
 
     bus.registerCommand(
@@ -246,12 +244,14 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.group", "Wrap selected roots in a new Group preserving world frames (one Undo)",
-         {{"name", ArgType::String, false}}},
+        {"scene.group", "Wrap specified entity ids in a new Group preserving world frames (one Undo)",
+         {{"ids", ArgType::EntityList, true}}},
         [&scene](const CommandArgs& args) -> CommandResult {
-            std::string nm = "Group";
-            if (const auto* s = CommandBus::getArg<std::string>(args, "name"); s && !s->empty()) nm = *s;
-            const EntityId gid = scene.groupSelected(nm, true);
+            const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            if (ids.empty()) return {false, "No entities provided to group"};
+            for (EntityId id : ids) if (!scene.isAlive(id)) return {false, "Entity not alive"};
+            scene.setSelection(ids);
+            const EntityId gid = scene.groupSelected("Group", true);
             if (!gid.isValid()) return {false, "No entities selected to group"};
             return {true, "Grouped selection", gid};
         });
@@ -265,11 +265,13 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.duplicate", "Duplicate selected root hierarchies (one Undo)", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
-            const auto roots = scene.selectedRoots();
-            if (roots.empty()) return {false, "No entities selected to duplicate"};
-            const auto created = scene.duplicateEntities(roots, true);
+        {"scene.duplicate", "Duplicate specified entity hierarchies (one Undo)",
+         {{"ids", ArgType::EntityList, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            if (ids.empty()) return {false, "No entities provided to duplicate"};
+            for (EntityId id : ids) if (!scene.isAlive(id)) return {false, "Entity not alive"};
+            const auto created = scene.duplicateEntities(ids, true);
             if (created.empty()) return {false, "Duplicate failed"};
             return {true, "Duplicated " + std::to_string(created.size()) + " root(s)", created[0]};
         });
@@ -497,24 +499,42 @@ void registerCoreSceneCommands(CommandBus& bus,
             return {true, lbl.empty() ? "Redo applied" : ("Redo: " + lbl)};
         });
 
+    auto resolveMaterialRef = [&scene](const std::string& token, u32& outIdx) -> bool {
+        if (token.empty()) return false;
+        const auto& mats = scene.materials();
+        if (auto g = Guid128::fromHex(token)) {
+            for (u32 i = 0; i < static_cast<u32>(mats.size()); ++i) {
+                if (mats[i].uid == *g) { outIdx = i; return true; }
+            }
+        }
+        char* end = nullptr;
+        const unsigned long idx = std::strtoul(token.c_str(), &end, 10);
+        if (end && end != token.c_str() && *end == '\0' && idx < mats.size()) {
+            outIdx = static_cast<u32>(idx);
+            return true;
+        }
+        for (u32 i = 0; i < static_cast<u32>(mats.size()); ++i) {
+            if (mats[i].name == token) { outIdx = i; return true; }
+        }
+        return false;
+    };
+
     // -------------------------------------------------------------------------
     // Materials (Undo-aware!)
     // -------------------------------------------------------------------------
     bus.registerCommand(
-        {"material.assign", "Assign a material index to an entity or all selected entities (with Undo)",
-         {{"materialId", ArgType::UInt32, true}, {"entity", ArgType::EntityId, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
-            const u32 matId = *CommandBus::getArg<u32>(args, "materialId");
-            if (matId >= scene.materials().size()) return {false, "Material ID out of range"};
-            if (const auto* eid = CommandBus::getArg<EntityId>(args, "entity")) {
-                if (!scene.isAlive(*eid)) return {false, "Entity not alive"};
-                scene.setEntityMaterialWithUndo(std::span<const EntityId>(eid, 1), matId);
-                return {true, "Assigned material", *eid};
+        {"material.assign", "Assign a material to an entity (or face mask) with Undo",
+         {{"id", ArgType::EntityId, true}, {"material", ArgType::String, true},
+          {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false}}},
+        [&scene, resolveMaterialRef](const CommandArgs& args) -> CommandResult {
+            const EntityId eid = *CommandBus::getArg<EntityId>(args, "id");
+            if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Entity not alive"};
+            u32 matId = 0;
+            if (!resolveMaterialRef(*CommandBus::getArg<std::string>(args, "material"), matId)) {
+                return {false, "Material not found"};
             }
-            auto sel = scene.selectedEntities();
-            if (sel.empty()) return {false, "No entities selected"};
-            scene.setEntityMaterialWithUndo(sel, matId);
-            return {true, "Assigned material to " + std::to_string(sel.size()) + " entities"};
+            scene.setEntityMaterialWithUndo(std::span<const EntityId>(&eid, 1), matId);
+            return {true, "Assigned material", eid};
         });
 
     bus.registerCommand(
@@ -1313,10 +1333,13 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"material.rename", "Rename a non-default material by index (1 Undo)",
-         {{"materialId", ArgType::UInt32, true}, {"name", ArgType::String, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
-            const u32 mid = *CommandBus::getArg<u32>(args, "materialId");
+        {"material.rename", "Rename a non-default material (1 Undo)",
+         {{"material", ArgType::String, true}, {"name", ArgType::String, true}}},
+        [&scene, resolveMaterialRef](const CommandArgs& args) -> CommandResult {
+            u32 mid = 0;
+            if (!resolveMaterialRef(*CommandBus::getArg<std::string>(args, "material"), mid)) {
+                return {false, "Material not found"};
+            }
             const std::string& nm = *CommandBus::getArg<std::string>(args, "name");
             if (!scene.renameMaterialWithUndo(mid, nm)) return {false, "Rename rejected"};
             return {true, "Renamed material"};
@@ -1677,29 +1700,39 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"physics.configure", "Configure SplinePhysicsTag enabled/stretch/bend/follow/damping/gravity/mass/ground/iterations",
-         {{"entity", ArgType::EntityId, false}, {"enabled", ArgType::Bool, false}, {"stiffness", ArgType::Double, false},
-          {"bend", ArgType::Double, false}, {"follow", ArgType::Double, false}, {"damping", ArgType::Double, false},
-          {"gravityX", ArgType::Double, false}, {"gravityY", ArgType::Double, false}, {"gravityZ", ArgType::Double, false},
-          {"vertexMass", ArgType::Double, false}, {"groundY", ArgType::Double, false}, {"hasGround", ArgType::Bool, false},
-          {"iterations", ArgType::UInt32, false}}},
+        {"physics.configure", "Configure SplinePhysicsTag enabled/defaultMass/gravity/damping/stiffness/bendStiffness/followStiffness/substeps/groundY/colliders/remove",
+         {{"id", ArgType::EntityId, true}, {"enabled", ArgType::Bool, false}, {"defaultMass", ArgType::Double, false},
+          {"gravity", ArgType::Vec3d, false}, {"damping", ArgType::Double, false}, {"stiffness", ArgType::Double, false},
+          {"bendStiffness", ArgType::Double, false}, {"followStiffness", ArgType::Double, false},
+          {"substeps", ArgType::Int, false}, {"groundY", ArgType::Any, false},
+          {"colliders", ArgType::Any, false}, {"remove", ArgType::Bool, false}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
-            EntityId target = scene.selectedEntity();
-            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            const EntityId target = *CommandBus::getArg<EntityId>(args, "id");
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
+            if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
+                scene.removePhysicsTag(target);
+                return {true, "Removed SplinePhysicsTag", target};
+            }
             auto& pt = scene.ensurePhysicsTag(target);
             if (const auto* en = CommandBus::getArg<bool>(args, "enabled")) pt.enabled = *en;
-            if (args.contains("stiffness"))  pt.stretchStiff = std::clamp(readDouble(args, "stiffness", pt.stretchStiff), 0.0, 1.0);
-            if (args.contains("bend"))       pt.bendStiff    = std::clamp(readDouble(args, "bend", pt.bendStiff), 0.0, 1.0);
-            if (args.contains("follow"))     pt.followStiff  = std::clamp(readDouble(args, "follow", pt.followStiff), 0.0, 1.0);
-            if (args.contains("damping"))    pt.damping      = std::clamp(readDouble(args, "damping", pt.damping), 0.0, 1.0);
-            if (args.contains("gravityX"))   pt.gravity.x    = std::clamp(readDouble(args, "gravityX", pt.gravity.x), -100.0, 100.0);
-            if (args.contains("gravityY"))   pt.gravity.y    = std::clamp(readDouble(args, "gravityY", pt.gravity.y), -100.0, 100.0);
-            if (args.contains("gravityZ"))   pt.gravity.z    = std::clamp(readDouble(args, "gravityZ", pt.gravity.z), -100.0, 100.0);
-            if (args.contains("vertexMass")) pt.vertexMass   = std::clamp(readDouble(args, "vertexMass", pt.vertexMass), 0.001, 1000.0);
-            if (args.contains("groundY"))    pt.groundY      = readDouble(args, "groundY", pt.groundY);
-            if (const auto* hg = CommandBus::getArg<bool>(args, "hasGround")) pt.hasGroundY = *hg;
-            if (const auto* it = CommandBus::getArg<u32>(args, "iterations")) pt.iterations = std::clamp(*it, 1u, 32u);
+            if (args.contains("defaultMass"))     pt.vertexMass   = std::clamp(readDouble(args, "defaultMass", pt.vertexMass), 0.001, 1000.0);
+            if (const auto* g = CommandBus::getArg<Vec3d>(args, "gravity")) pt.gravity = *g;
+            if (args.contains("damping"))         pt.damping      = std::clamp(readDouble(args, "damping", pt.damping), 0.0, 1.0);
+            if (args.contains("stiffness"))       pt.stretchStiff = std::clamp(readDouble(args, "stiffness", pt.stretchStiff), 0.0, 1.0);
+            if (args.contains("bendStiffness"))   pt.bendStiff    = std::clamp(readDouble(args, "bendStiffness", pt.bendStiff), 0.0, 1.0);
+            if (args.contains("followStiffness")) pt.followStiff  = std::clamp(readDouble(args, "followStiffness", pt.followStiff), 0.0, 1.0);
+            if (args.contains("substeps")) {
+                const f64 sub = readDouble(args, "substeps", static_cast<f64>(pt.iterations));
+                pt.iterations = static_cast<u32>(std::clamp(std::lround(sub), 1l, 32l));
+            }
+            if (auto git = args.find("groundY"); git != args.end()) {
+                if (std::holds_alternative<std::monostate>(git->second)) {
+                    pt.hasGroundY = false;
+                } else {
+                    pt.hasGroundY = true;
+                    pt.groundY = readDouble(args, "groundY", pt.groundY);
+                }
+            }
             if (pt.enabled && !pt.initialized) {
                 if (const auto* sd = scene.splineData(target)) pt.resetFromCage(sd->cage);
             }
@@ -1743,21 +1776,40 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"material.create", "Create a new PBR material with optional name and HSL/rough/metal/opac",
-         {{"name", ArgType::String, false}, {"h", ArgType::Double, false}, {"s", ArgType::Double, false},
-          {"l", ArgType::Double, false}, {"rough", ArgType::Double, false}, {"metal", ArgType::Double, false},
-          {"opac", ArgType::Double, false}}},
-        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+        {"material.create", "Create a new PBR material with optional name and params object",
+         {{"name", ArgType::String, false}, {"params", ArgType::Any, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
             MaterialRecord m{};
+            m.uid   = scene.allocateFreshGuid();
             m.name  = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("mat" + std::to_string(scene.materials().size()));
-            m.h     = readDouble(args, "h", 0.0);
-            m.s     = std::clamp(readDouble(args, "s", 0.0), 0.0, 100.0);
-            m.l     = std::clamp(readDouble(args, "l", 50.0), 0.0, 100.0);
-            m.rough = std::clamp(readDouble(args, "rough", 45.0), 0.0, 100.0);
-            m.metal = std::clamp(readDouble(args, "metal", 0.0), 0.0, 100.0);
-            m.opac  = std::clamp(readDouble(args, "opac", 0.0), 0.0, 100.0);
+            if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); pj && !pj->empty()) {
+                auto findNum = [&](std::string_view key, f64& dst) {
+                    const std::string pat = "\"" + std::string(key) + "\"";
+                    size_t p = pj->find(pat);
+                    if (p == std::string::npos) return;
+                    p = pj->find(':', p + pat.size());
+                    if (p == std::string::npos) return;
+                    ++p;
+                    while (p < pj->size() && std::isspace(static_cast<unsigned char>((*pj)[p]))) ++p;
+                    char* end = nullptr;
+                    const f64 v = std::strtod(pj->c_str() + p, &end);
+                    if (end != pj->c_str() + p && std::isfinite(v)) dst = v;
+                };
+                findNum("h", m.h); findNum("hue", m.h);
+                findNum("s", m.s); findNum("saturation", m.s);
+                findNum("l", m.l); findNum("lightness", m.l);
+                findNum("rough", m.rough); findNum("roughness", m.rough);
+                findNum("metal", m.metal); findNum("metallic", m.metal);
+                findNum("opac", m.opac);   findNum("opacity", m.opac);
+                m.s = std::clamp(m.s, 0.0, 100.0);
+                m.l = std::clamp(m.l, 0.0, 100.0);
+                m.rough = std::clamp(m.rough, 0.0, 100.0);
+                m.metal = std::clamp(m.metal, 0.0, 100.0);
+                m.opac = std::clamp(m.opac, 0.0, 100.0);
+            }
             const u32 idx = scene.addMaterialWithUndo(std::move(m));
-            return {true, std::to_string(idx)};
+            const std::string uidHex = scene.materials()[idx].uid.toHex();
+            return {true, "{\"id\":" + std::to_string(idx) + ",\"material\":\"" + uidHex + "\",\"name\":\"" + scene.materials()[idx].name + "\"}"};
         });
 
     bus.registerCommand(
