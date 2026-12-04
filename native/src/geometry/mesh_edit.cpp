@@ -1150,6 +1150,298 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
     return true;
 }
 
+bool insertVertexOnEdge(CanonicalMesh& mesh,
+                        u32 lvA,
+                        u32 lvB,
+                        f32 t,
+                        u32& outNewLogicalVert) {
+    const size_t triCount = mesh.indices.size() / 3;
+    if (triCount == 0 || lvA == lvB || !std::isfinite(t) || t <= 1e-5f || t >= 1.0f - 1e-5f) return false;
+    const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
+    if (lvA >= topo.logicalVertexCount() || lvB >= topo.logicalVertexCount()) return false;
+
+    const EdgeKey targetEk = EdgeKey::make(lvA, lvB);
+    bool foundEdge = false;
+    for (const EdgeKey& ek : topo.uniqueEdges) {
+        if (ek == targetEk) { foundEdge = true; break; }
+    }
+    if (!foundEdge) return false;
+
+    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
+    const bool hasUv      = (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size());
+    const Vec3f pA = topo.logicalPositions[lvA];
+    const Vec3f pB = topo.logicalPositions[lvB];
+    const Vec3f newPt = pA + (pB - pA) * t;
+
+    std::vector<u32> newIndices;
+    std::vector<u16> newMats;
+    newIndices.reserve(mesh.indices.size() + 12);
+    if (hasTriMats) newMats.reserve(triCount + 4);
+
+    u32 sharedNewV = kInvalidU32;
+    for (size_t ti = 0; ti < triCount; ++ti) {
+        const u32 ci[3] = {mesh.indices[ti * 3 + 0], mesh.indices[ti * 3 + 1], mesh.indices[ti * 3 + 2]};
+        const u32 cl[3] = {topo.vertToLogical[ci[0]], topo.vertToLogical[ci[1]], topo.vertToLogical[ci[2]]};
+        int matchE = -1;
+        for (int e = 0; e < 3; ++e) {
+            if (EdgeKey::make(cl[e], cl[(e + 1) % 3]) == targetEk) { matchE = e; break; }
+        }
+        const u16 mSlot = hasTriMats ? mesh.triMaterialIds[ti] : 0u;
+        if (matchE >= 0) {
+            const u32 va = ci[matchE], vb = ci[(matchE + 1) % 3], vc = ci[(matchE + 2) % 3];
+            const f32 localT = (cl[matchE] == lvA) ? t : (1.0f - t);
+            u32 newV = sharedNewV;
+            if (hasUv || newV == kInvalidU32) {
+                newV = static_cast<u32>(mesh.positions.size());
+                mesh.positions.push_back(newPt);
+                if (hasUv) {
+                    const Vec2f uvA = mesh.uvs[va];
+                    const Vec2f uvB = mesh.uvs[vb];
+                    mesh.uvs.push_back({uvA.x + (uvB.x - uvA.x) * localT, uvA.y + (uvB.y - uvA.y) * localT});
+                }
+                if (!hasUv) sharedNewV = newV;
+            }
+            newIndices.push_back(va);   newIndices.push_back(newV); newIndices.push_back(vc);
+            newIndices.push_back(newV); newIndices.push_back(vb);   newIndices.push_back(vc);
+            if (hasTriMats) { newMats.push_back(mSlot); newMats.push_back(mSlot); }
+        } else {
+            newIndices.push_back(ci[0]); newIndices.push_back(ci[1]); newIndices.push_back(ci[2]);
+            if (hasTriMats) newMats.push_back(mSlot);
+        }
+    }
+
+    mesh.indices = std::move(newIndices);
+    if (hasTriMats) mesh.triMaterialIds = std::move(newMats);
+    recomputeCreaseNormalsPreservingUvs(mesh);
+
+    const LogicalMeshTopology afterTopo = LogicalMeshTopology::build(mesh);
+    f32 bestD = 1e30f;
+    outNewLogicalVert = 0;
+    for (u32 i = 0; i < afterTopo.logicalVertexCount(); ++i) {
+        const f32 d = length(afterTopo.logicalPositions[i] - newPt);
+        if (d < bestD) { bestD = d; outNewLogicalVert = i; }
+    }
+    return true;
+}
+
+u32 meshLineCutPlanes(CanonicalMesh& mesh,
+                      std::span<const CutPlaneSegment> segments,
+                      bool visibleOnly,
+                      std::span<const u32> allowedFaces) {
+    if (mesh.indices.size() < 3 || segments.empty()) return 0;
+    const u32 beforeTris = static_cast<u32>(mesh.indices.size() / 3);
+    const bool hasUv = (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size());
+
+    std::unordered_set<u32> allowedSet;
+    const bool restrictFaces = !allowedFaces.empty();
+    if (restrictFaces) {
+        allowedSet.reserve(allowedFaces.size());
+        for (u32 fi : allowedFaces) allowedSet.insert(fi);
+    }
+
+    for (const CutPlaneSegment& seg : segments) {
+        const Vec3f planeN = normalize(seg.planeNormal);
+        if (length(planeN) < 1e-6f) continue;
+
+        const size_t triCount = mesh.indices.size() / 3;
+        const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
+        const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
+
+        struct TriBox { Vec3f mn, mx; };
+        std::vector<TriBox> triBoxes;
+        if (visibleOnly) {
+            triBoxes.resize(triCount);
+            for (size_t k = 0; k < triCount; ++k) {
+                const Vec3f& a = mesh.positions[mesh.indices[k * 3 + 0]];
+                const Vec3f& b = mesh.positions[mesh.indices[k * 3 + 1]];
+                const Vec3f& c = mesh.positions[mesh.indices[k * 3 + 2]];
+                triBoxes[k].mn = {std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}), std::min({a.z, b.z, c.z})};
+                triBoxes[k].mx = {std::max({a.x, b.x, c.x}), std::max({a.y, b.y, c.y}), std::max({a.z, b.z, c.z})};
+            }
+        }
+
+        auto isPointOccluded = [&](Vec3f pt, size_t selfTri) -> bool {
+            Vec3f rayDir = seg.perspective ? (seg.eyeLocal - pt) : (seg.viewDirLocal * (-1.0f));
+            const f32 maxDist = seg.perspective ? length(rayDir) : 1e30f;
+            if (maxDist < 1e-6f) return false;
+            if (seg.perspective) rayDir = rayDir * (1.0f / maxDist);
+            else rayDir = normalize(rayDir);
+            for (size_t k = 0; k < triCount; ++k) {
+                if (k == selfTri) continue;
+                const TriBox& tb = triBoxes[k];
+                f32 tMin = 1e-4f, tMax = maxDist - 1e-4f;
+                const f32 o[3] = {pt.x, pt.y, pt.z};
+                const f32 d[3] = {rayDir.x, rayDir.y, rayDir.z};
+                const f32 b0[3] = {tb.mn.x, tb.mn.y, tb.mn.z};
+                const f32 b1[3] = {tb.mx.x, tb.mx.y, tb.mx.z};
+                bool boxHit = true;
+                for (int ax = 0; ax < 3; ++ax) {
+                    if (std::abs(d[ax]) < 1e-9f) {
+                        if (o[ax] < b0[ax] || o[ax] > b1[ax]) { boxHit = false; break; }
+                    } else {
+                        const f32 inv = 1.0f / d[ax];
+                        f32 ta = (b0[ax] - o[ax]) * inv;
+                        f32 tbv = (b1[ax] - o[ax]) * inv;
+                        if (ta > tbv) std::swap(ta, tbv);
+                        tMin = std::max(tMin, ta);
+                        tMax = std::min(tMax, tbv);
+                        if (tMax < tMin) { boxHit = false; break; }
+                    }
+                }
+                if (!boxHit) continue;
+                const Vec3f& a = mesh.positions[mesh.indices[k * 3 + 0]];
+                const Vec3f& b = mesh.positions[mesh.indices[k * 3 + 1]];
+                const Vec3f& c = mesh.positions[mesh.indices[k * 3 + 2]];
+                const Vec3f e1 = b - a, e2 = c - a;
+                const Vec3f h = cross(rayDir, e2);
+                const f32 det = dot(e1, h);
+                if (std::abs(det) < 1e-10f) continue;
+                const f32 invDet = 1.0f / det;
+                const Vec3f s = pt - a;
+                const f32 u = dot(s, h) * invDet;
+                if (u < -1e-5f || u > 1.0f + 1e-5f) continue;
+                const Vec3f q = cross(s, e1);
+                const f32 v = dot(rayDir, q) * invDet;
+                if (v < -1e-5f || u + v > 1.0f + 1e-5f) continue;
+                const f32 tHit = dot(e2, q) * invDet;
+                if (tHit > 1e-4f && tHit < maxDist - 1e-4f) return true;
+            }
+            return false;
+        };
+
+        auto segmentOverlapsClip = [&](Vec3f a, Vec3f b) -> bool {
+            f32 uMin = 0.0f, uMax = 1.0f;
+            auto clipPlane = [&](Vec3f orig, Vec3f nrm) -> bool {
+                const f32 da = dot(a - orig, nrm);
+                const f32 db = dot(b - orig, nrm);
+                const f32 eps = 1e-4f;
+                if (da < -eps && db < -eps) return false;
+                if (da >= -eps && db >= -eps) return true;
+                const f32 u = da / (da - db);
+                if (da < -eps) uMin = std::max(uMin, u);
+                else           uMax = std::min(uMax, u);
+                return uMin <= uMax + 1e-5f;
+            };
+            if (!clipPlane(seg.startOrigin, seg.startNormal)) return false;
+            if (!clipPlane(seg.endOrigin, seg.endNormal)) return false;
+            return uMin <= uMax + 1e-5f;
+        };
+
+        std::unordered_map<EdgeKey, u32, EdgeKeyHash> edgeCutVert;
+        auto getOrCreateEdgeVert = [&](u32 ia, u32 ib, Vec3f cutPt, f32 frac) -> u32 {
+            if (!hasUv) {
+                const EdgeKey ek = EdgeKey::make(topo.vertToLogical[ia], topo.vertToLogical[ib]);
+                if (auto it = edgeCutVert.find(ek); it != edgeCutVert.end()) return it->second;
+                const u32 v = static_cast<u32>(mesh.positions.size());
+                mesh.positions.push_back(cutPt);
+                edgeCutVert.emplace(ek, v);
+                return v;
+            }
+            const u32 v = static_cast<u32>(mesh.positions.size());
+            mesh.positions.push_back(cutPt);
+            mesh.uvs.push_back(mesh.uvs[ia] + (mesh.uvs[ib] - mesh.uvs[ia]) * frac);
+            return v;
+        };
+
+        std::vector<u32> newIndices;
+        std::vector<u16> newMats;
+        newIndices.reserve(mesh.indices.size() * 2);
+        if (hasTriMats) newMats.reserve(triCount * 2);
+
+        for (size_t t = 0; t < triCount; ++t) {
+            const u32 idx[3] = {mesh.indices[t * 3 + 0], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]};
+            const Vec3f p[3] = {mesh.positions[idx[0]], mesh.positions[idx[1]], mesh.positions[idx[2]]};
+            const u16 mSlot  = hasTriMats ? mesh.triMaterialIds[t] : 0u;
+
+            if (restrictFaces && !allowedSet.contains(static_cast<u32>(t))) {
+                newIndices.push_back(idx[0]); newIndices.push_back(idx[1]); newIndices.push_back(idx[2]);
+                if (hasTriMats) newMats.push_back(mSlot);
+                continue;
+            }
+
+            if (visibleOnly) {
+                const Vec3f fn = cross(p[1] - p[0], p[2] - p[0]);
+                const Vec3f cen = (p[0] + p[1] + p[2]) * (1.0f / 3.0f);
+                const Vec3f vd = seg.perspective ? normalize(cen - seg.eyeLocal) : seg.viewDirLocal;
+                if (dot(fn, vd) >= 0.0f) {
+                    newIndices.push_back(idx[0]); newIndices.push_back(idx[1]); newIndices.push_back(idx[2]);
+                    if (hasTriMats) newMats.push_back(mSlot);
+                    continue;
+                }
+            }
+
+            const f32 sd[3] = {
+                dot(p[0] - seg.planeOrigin, planeN),
+                dot(p[1] - seg.planeOrigin, planeN),
+                dot(p[2] - seg.planeOrigin, planeN)
+            };
+            const f32 eps = 1e-6f;
+            int posC = 0, negC = 0, zeroIdx = -1;
+            for (int k = 0; k < 3; ++k) {
+                if (sd[k] > eps) ++posC;
+                else if (sd[k] < -eps) ++negC;
+                else zeroIdx = k;
+            }
+            if (posC == 0 || negC == 0) {
+                newIndices.push_back(idx[0]); newIndices.push_back(idx[1]); newIndices.push_back(idx[2]);
+                if (hasTriMats) newMats.push_back(mSlot);
+                continue;
+            }
+
+            if (posC == 1 && negC == 1 && zeroIdx >= 0) {
+                // Cut plane passes through vertex zeroIdx and splits opposite edge (iB, iC) into 2 triangles
+                const int iB = (zeroIdx + 1) % 3, iC = (zeroIdx + 2) % 3;
+                const f32 tCut = sd[iB] / (sd[iB] - sd[iC]);
+                const Vec3f cutP = p[iB] + (p[iC] - p[iB]) * tCut;
+                if (!segmentOverlapsClip(p[zeroIdx], cutP) ||
+                    (visibleOnly && isPointOccluded((p[zeroIdx] + cutP) * 0.5f, t))) {
+                    newIndices.push_back(idx[0]); newIndices.push_back(idx[1]); newIndices.push_back(idx[2]);
+                    if (hasTriMats) newMats.push_back(mSlot);
+                    continue;
+                }
+                const u32 vm = getOrCreateEdgeVert(idx[iB], idx[iC], cutP, tCut);
+                newIndices.push_back(idx[zeroIdx]); newIndices.push_back(idx[iB]); newIndices.push_back(vm);
+                newIndices.push_back(idx[zeroIdx]); newIndices.push_back(vm);      newIndices.push_back(idx[iC]);
+                if (hasTriMats) { newMats.push_back(mSlot); newMats.push_back(mSlot); }
+                continue;
+            }
+
+            // Standard 1-vs-2 split -> 3 triangles
+            int lone = 0;
+            if (posC == 1) { for (int k = 0; k < 3; ++k) if (sd[k] > eps) lone = k; }
+            else           { for (int k = 0; k < 3; ++k) if (sd[k] < -eps) lone = k; }
+            const int iB = (lone + 1) % 3, iC = (lone + 2) % 3;
+            const f32 t1 = sd[lone] / (sd[lone] - sd[iB]);
+            const f32 t2 = sd[lone] / (sd[lone] - sd[iC]);
+            const Vec3f cutP1 = p[lone] + (p[iB] - p[lone]) * t1;
+            const Vec3f cutP2 = p[lone] + (p[iC] - p[lone]) * t2;
+
+            if (!segmentOverlapsClip(cutP1, cutP2) ||
+                (visibleOnly && isPointOccluded((cutP1 + cutP2) * 0.5f, t))) {
+                newIndices.push_back(idx[0]); newIndices.push_back(idx[1]); newIndices.push_back(idx[2]);
+                if (hasTriMats) newMats.push_back(mSlot);
+                continue;
+            }
+
+            const u32 v1 = getOrCreateEdgeVert(idx[lone], idx[iB], cutP1, t1);
+            const u32 v2 = getOrCreateEdgeVert(idx[lone], idx[iC], cutP2, t2);
+            newIndices.push_back(idx[lone]); newIndices.push_back(v1);       newIndices.push_back(v2);
+            newIndices.push_back(v1);        newIndices.push_back(idx[iB]);  newIndices.push_back(idx[iC]);
+            newIndices.push_back(v1);        newIndices.push_back(idx[iC]);  newIndices.push_back(v2);
+            if (hasTriMats) { newMats.push_back(mSlot); newMats.push_back(mSlot); newMats.push_back(mSlot); }
+        }
+
+        mesh.indices = std::move(newIndices);
+        if (hasTriMats) mesh.triMaterialIds = std::move(newMats);
+    }
+
+    const u32 afterTris = static_cast<u32>(mesh.indices.size() / 3);
+    if (afterTris > beforeTris) {
+        recomputeCreaseNormalsPreservingUvs(mesh);
+    }
+    return afterTris - beforeTris;
+}
+
 u32 meshLineCut(CanonicalMesh& mesh,
                 std::span<const Vec3f> localPolyline,
                 Vec3f viewDirLocal,

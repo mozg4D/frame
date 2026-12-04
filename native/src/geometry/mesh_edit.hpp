@@ -195,6 +195,31 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
                                   bool snapToEdge,
                                   u32& outNewLogicalVert);
 
+// Splits exact logical edge (lvA, lvB) at parameter t in (0, 1) from lvA toward lvB across all incident triangles (BUG-P037).
+bool insertVertexOnEdge(CanonicalMesh& mesh,
+                        u32 lvA,
+                        u32 lvB,
+                        f32 t,
+                        u32& outNewLogicalVert);
+
+struct CutPlaneSegment {
+    Vec3f planeOrigin{};
+    Vec3f planeNormal{};
+    Vec3f startOrigin{};
+    Vec3f startNormal{};  // dot(p - startOrigin, startNormal) >= 0 inside segment
+    Vec3f endOrigin{};
+    Vec3f endNormal{};    // dot(p - endOrigin, endNormal) >= 0 inside segment
+    Vec3f viewDirLocal{0.0f, 0.0f, -1.0f};
+    bool  perspective = true;
+    Vec3f eyeLocal{};
+};
+
+// Cuts mesh with one or more view-projected cutting plane segments (BUG-P040), preserving shared edges & UVs/K.faces.
+u32 meshLineCutPlanes(CanonicalMesh& mesh,
+                      std::span<const CutPlaneSegment> segments,
+                      bool visibleOnly = false,
+                      std::span<const u32> allowedFaces = {});
+
 // Multi-segment polyline Mesh Line Cut: splits intersected triangles & propagates shared edge splits cleanly.
 // When `visibleOnly` is true, only camera-facing triangles (`dot(normal, viewDirLocal) < 0`) are cut.
 // Returns number of newly created triangles.

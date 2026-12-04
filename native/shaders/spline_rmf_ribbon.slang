@@ -251,6 +251,39 @@ inline float arcToBezSrv(StructuredBuffer<float4> edgeTables, uint packed, float
     return flipQuery ? (1.0f - tc) : tc;
 }
 
+// BUG-C011: Canonical intrinsic-edge Bezier evaluator for shared patch boundary seams.
+// Evaluating strictly in the edge's intrinsic a0->a3 orientation with dyadic 2^14 snapping
+// eliminates 1-ULP (k/N vs 1-(N-k)/N) and reversed-anchor endpoint mismatches across adjacent cells.
+inline float3 evalEdgeCanonicalArcSrv(StructuredBuffer<float4> edgeTables, uint packed, float sIn) {
+    uint eb        = (packed >> 1u) * EDGE_STRIDE;
+    bool rev       = (packed & 1u) != 0u;
+    bool canonFlip = edgeTables[eb + 1u].w > 0.5f;
+    float3 a0 = edgeTables[eb + 0u].xyz;
+    float3 a1 = edgeTables[eb + 1u].xyz;
+    float3 a2 = edgeTables[eb + 2u].xyz;
+    float3 a3 = edgeTables[eb + 3u].xyz;
+    float sEdge = rev ? (1.0f - saturate(sIn)) : saturate(sIn);
+    if (sEdge <= 1e-6f) return a0;
+    if (sEdge >= 1.0f - 1e-6f) return a3;
+    sEdge = round(sEdge * 16384.0f) * (1.0f / 16384.0f);
+    float tEdge = sEdge;
+    if (edgeTables[eb + 2u].w <= 0.5f) {
+        float tgt = canonFlip ? (1.0f - sEdge) : sEdge;
+        uint lo = 0u, hi = RMF_N;
+        [unroll]
+        for (uint step = 0u; step < 4u; ++step) {
+            uint mid = (lo + hi) >> 1u;
+            if (edgeTables[eb + 4u + mid].w <= tgt) lo = mid; else hi = mid;
+        }
+        float c0 = edgeTables[eb + 4u + lo].w;
+        float c1 = edgeTables[eb + 4u + hi].w;
+        float frac = (c1 > c0 + 1e-12f) ? ((tgt - c0) / (c1 - c0)) : 0.0f;
+        float tc = (float(lo) + frac) / float(RMF_N);
+        tEdge = canonFlip ? (1.0f - tc) : tc;
+    }
+    return bezEval(a0, a1, a2, a3, tEdge);
+}
+
 inline RMFQuery queryRMFSrv(StructuredBuffer<float4> edgeTables, uint packed, float tIn) {
     uint eb        = (packed >> 1u) * EDGE_STRIDE;
     bool rev       = (packed & 1u) != 0u;
@@ -693,6 +726,14 @@ inline float3 evalQuadRibbonDir(StructuredBuffer<float4> edgeTables, StructuredB
 
 inline float3 evalQuadPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> cellDefs,
                           StructuredBuffer<float4> cellPackets, uint ci, uint base, float u, float v) {
+    if (v <= 1e-6f || u >= 1.0f - 1e-6f || v >= 1.0f - 1e-6f || u <= 1e-6f) {
+        uint side = 0u; float sArc = u;
+        if (v <= 1e-6f)            { side = 0u; sArc = u; }
+        else if (u >= 1.0f - 1e-6f){ side = 1u; sArc = v; }
+        else if (v >= 1.0f - 1e-6f){ side = 2u; sArc = 1.0f - u; }
+        else                       { side = 3u; sArc = 1.0f - v; }
+        return evalEdgeCanonicalArcSrv(edgeTables, cellEdgeSrv(cellDefs, ci, side), sArc);
+    }
     float4 hdr = cellPackets[base + 0u];
     uint mode = uint(hdr.y + 0.5f);
     if (mode == 1u) {
@@ -721,17 +762,6 @@ inline float3 evalQuadPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<
         float ym = 1.0f - yArc;
         float sc = 3.0f * ym * ym * yArc * w1 + 3.0f * ym * yArc * yArc * w2 + yArc * yArc * yArc;
         return A + (B - A) * sc;
-    }
-    if (v <= 1e-6f || u >= 1.0f - 1e-6f || v >= 1.0f - 1e-6f || u <= 1e-6f) {
-        uint side = 0u; float sArc = u;
-        if (v <= 1e-6f)            { side = 0u; sArc = u; }
-        else if (u >= 1.0f - 1e-6f){ side = 1u; sArc = v; }
-        else if (v >= 1.0f - 1e-6f){ side = 2u; sArc = 1.0f - u; }
-        else                       { side = 3u; sArc = 1.0f - v; }
-        uint pack = cellEdgeSrv(cellDefs, ci, side);
-        float3 e[4];
-        loadEdgePtsSrv(edgeTables, pack, e);
-        return bezEval(e[0], e[1], e[2], e[3], arcToBezSrv(edgeTables, pack, sArc));
     }
     float3 rV = evalQuadRibbonDir(edgeTables, cellDefs, cellPackets, ci, base, 0u, 2u, false, u, v);
     float3 rU = evalQuadRibbonDir(edgeTables, cellDefs, cellPackets, ci, base, 3u, 1u, true,  v, u);
@@ -770,10 +800,7 @@ inline float3 evalTriPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<u
     if (b[2] <= 1e-6f || b[0] <= 1e-6f || b[1] <= 1e-6f) {
         uint side = (b[2] <= 1e-6f) ? 0u : ((b[0] <= 1e-6f) ? 1u : 2u);
         float bA = b[side], bB = b[(side + 1u) % 3u];
-        uint pack = cellEdgeSrv(cellDefs, ci, side);
-        float3 e[4];
-        loadEdgePtsSrv(edgeTables, pack, e);
-        return bezEval(e[0], e[1], e[2], e[3], arcToBezSrv(edgeTables, pack, bB / max(bA + bB, 1e-12f)));
+        return evalEdgeCanonicalArcSrv(edgeTables, cellEdgeSrv(cellDefs, ci, side), bB / max(bA + bB, 1e-12f));
     }
     float4 hdr = cellPackets[base + 0u];
     int apexIdx = int(round(hdr.y));
@@ -810,17 +837,17 @@ inline float3 evalDigonPos(StructuredBuffer<float4> edgeTables, StructuredBuffer
                            StructuredBuffer<float4> cellPackets, uint ci, uint base, float u, float v) {
     uint pack0 = cellEdgeSrv(cellDefs, ci, 0u);
     uint pack1 = cellEdgeSrv(cellDefs, ci, 1u);
+    if (u <= 1e-6f) return evalEdgeCanonicalArcSrv(edgeTables, pack0, 0.0f);
+    if (u >= 1.0f - 1e-6f) return evalEdgeCanonicalArcSrv(edgeTables, pack0, 1.0f);
+    if (v <= 1e-6f) return evalEdgeCanonicalArcSrv(edgeTables, pack0, u);
+    if (v >= 1.0f - 1e-6f) return evalEdgeCanonicalArcSrv(edgeTables, pack1, 1.0f - u);
     float3 e0[4], e1[4];
     loadEdgePtsSrv(edgeTables, pack0, e0);
-    if (u <= 1e-6f) return e0[0];
-    if (u >= 1.0f - 1e-6f) return e0[3];
     float t0 = arcToBezSrv(edgeTables, pack0, u);
     float3 A = bezEval(e0[0], e0[1], e0[2], e0[3], t0);
-    if (v <= 1e-6f) return A;
     loadEdgePtsSrv(edgeTables, pack1, e1);
     float t1 = arcToBezSrv(edgeTables, pack1, 1.0f - u);
     float3 B = bezEval(e1[0], e1[1], e1[2], e1[3], t1);
-    if (v >= 1.0f - 1e-6f) return B;
     float3 chord = B - A;
     float3 dirs[2];
     for (uint side = 0u; side < 2u; ++side) {
@@ -866,10 +893,7 @@ inline float3 evalPentPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<
     if (minD < 1e-5f) {
         float dp = d[(minK + 4u) % 5u];
         float dn = d[(minK + 1u) % 5u];
-        uint pack = cellEdgeSrv(cellDefs, ci, minK);
-        float3 e[4];
-        loadEdgePtsSrv(edgeTables, pack, e);
-        return bezEval(e[0], e[1], e[2], e[3], arcToBezSrv(edgeTables, pack, dp / max(dp + dn, 1e-12f)));
+        return evalEdgeCanonicalArcSrv(edgeTables, cellEdgeSrv(cellDefs, ci, minK), dp / max(dp + dn, 1e-12f));
     }
     float3 refP = float3(0, 0, 0);
     float sumW = 0.0f;
@@ -954,9 +978,7 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
 
     if (sides == 6u) {
         norm = cellPackets[base + 0u].xyz;
-        float3 e[4];
-        loadEdgePtsSrv(edgeTables, task.w, e);
-        pos = bezEval(e[0], e[1], e[2], e[3], arcToBezSrv(edgeTables, task.w, u));
+        pos = evalEdgeCanonicalArcSrv(edgeTables, task.w, u);
     } else {
         float4 hdr     = cellPackets[base + 0u];
         float flipSign = hdr.x;
@@ -1111,6 +1133,27 @@ inline void loadCageEdgePtsOrg(StructuredBuffer<float4> cageVerts, StructuredBuf
     }
 }
 
+inline float3 evalEdgeCanonicalOrg(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
+                                   uint packed, float tIn) {
+    uint ei = packed >> 1u;
+    bool rev = (packed & 1u) != 0u;
+    float4 e0 = cageEdges[ei * 2u];
+    float4 e1 = cageEdges[ei * 2u + 1u];
+    float3 p0 = cageVerts[asuint(e0.w)].xyz;
+    float3 p3 = cageVerts[asuint(e1.w)].xyz;
+    float tEdge = rev ? (1.0f - saturate(tIn)) : saturate(tIn);
+    if (tEdge <= 1e-6f) return p0;
+    if (tEdge >= 1.0f - 1e-6f) return p3;
+    tEdge = round(tEdge * 16384.0f) * (1.0f / 16384.0f);
+    float3 ha = e0.xyz;
+    float3 hb = e1.xyz;
+    float ch = length(p3 - p0);
+    bool straight = (ch > 1e-12f && length(ha) <= 1e-6f * ch && length(hb) <= 1e-6f * ch);
+    float3 p1 = straight ? lerp(p0, p3, 1.0f / 3.0f) : (p0 + ha);
+    float3 p2 = straight ? lerp(p0, p3, 2.0f / 3.0f) : (p3 + hb);
+    return bezEval(p0, p1, p2, p3, tEdge);
+}
+
 inline OrgSample evalOrgQuadGpu(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
                                 StructuredBuffer<uint4> cellDefs, uint ci, float uIn, float vIn) {
     float3 c0[4], c1[4], c2[4], c3[4];
@@ -1168,6 +1211,10 @@ inline OrgSample evalOrgQuadGpu(StructuredBuffer<float4> cageVerts, StructuredBu
         rawN = cross(cdr0 * cbv0 + cdr1 * cbv1 + cdr2 * cbv2 + cdr3 * cbv3,
                      cr0 * cdbv0 + cr1 * cdbv1 + cr2 * cdbv2 + cr3 * cdbv3);
     }
+    if (v <= 1e-6f)            pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), u);
+    else if (u >= 1.0f - 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), v);
+    else if (v >= 1.0f - 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 2u), 1.0f - u);
+    else if (u <= 1e-6f)       pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 3u), 1.0f - v);
     OrgSample res;
     res.pos  = pos;
     res.norm = safeNorm(rawN);
@@ -1199,6 +1246,9 @@ inline OrgSample evalOrgTriGpu(StructuredBuffer<float4> cageVerts, StructuredBuf
     float3 dp2 = 3.0f * (w0 * w0 * b201 + 2.0f * w0 * w2 * b102 + w2 * w2 * b003 + 2.0f * w1 * w2 * b012 + w1 * w1 * b021 + 2.0f * w0 * w1 * b111);
     float3 rawN = cross(dp1 - dp0, dp2 - dp0);
     if (dot(rawN, rawN) < 1e-18f) rawN = cross(b030 - b300, b003 - b300);
+    if (w2 <= 1e-6f)      pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), w1 / max(w0 + w1, 1e-12f));
+    else if (w0 <= 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), w2 / max(w1 + w2, 1e-12f));
+    else if (w1 <= 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 2u), w0 / max(w2 + w0, 1e-12f));
 
     OrgSample res;
     res.pos  = pos;
@@ -1208,9 +1258,11 @@ inline OrgSample evalOrgTriGpu(StructuredBuffer<float4> cageVerts, StructuredBuf
 
 inline OrgSample evalOrgDigonGpu(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
                                  StructuredBuffer<uint4> cellDefs, uint ci, float uIn, float vIn) {
+    uint pack0 = cellEdgeSrv(cellDefs, ci, 0u);
+    uint pack1 = cellEdgeSrv(cellDefs, ci, 1u);
     float3 e0[4], e1[4];
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), e0);
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), e1);
+    loadCageEdgePtsOrg(cageVerts, cageEdges, pack0, e0);
+    loadCageEdgePtsOrg(cageVerts, cageEdges, pack1, e1);
     float u = clamp(uIn, 0.0f, 1.0f), v = clamp(vIn, 0.0f, 1.0f);
     float3 A = bezEval(e0[0], e0[1], e0[2], e0[3], u);
     float3 B = bezEval(e1[0], e1[1], e1[2], e1[3], 1.0f - u);
@@ -1224,8 +1276,13 @@ inline OrgSample evalOrgDigonGpu(StructuredBuffer<float4> cageVerts, StructuredB
         float3 dB = -bezDeriv(e1[0], e1[1], e1[2], e1[3], 1.0f - u);
         rawN = cross(lerp(dA, dB, v), B - A);
     }
+    float3 pos = A + (B - A) * v;
+    if (u <= 1e-6f)            pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, pack0, 0.0f);
+    else if (u >= 1.0f - 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, pack0, 1.0f);
+    else if (v <= 1e-6f)       pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, pack0, u);
+    else if (v >= 1.0f - 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, pack1, 1.0f - u);
     OrgSample res;
-    res.pos  = A + (B - A) * v;
+    res.pos  = pos;
     res.norm = safeNorm(rawN);
     return res;
 }
@@ -1244,9 +1301,7 @@ inline float3 evalOrgPentPosGpu(StructuredBuffer<float4> cageVerts, StructuredBu
     }
     if (minD < 1e-5f) {
         float dp = d[(minK + 4u) % 5u], dn = d[(minK + 1u) % 5u];
-        float3 e[4];
-        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, minK), e);
-        return bezEval(e[0], e[1], e[2], e[3], dp / max(dp + dn, 1e-12f));
+        return evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, minK), dp / max(dp + dn, 1e-12f));
     }
     float3 refP = float3(0, 0, 0), acc = float3(0, 0, 0);
     float sumW = 0.0f;
@@ -1319,8 +1374,7 @@ void csOrganicEval(uint3 dtid : SV_DispatchThreadID) {
         float3 p1 = bezEval(eB[0], eB[1], eB[2], eB[3], float(d1.z) * (1.0f / 65535.0f));
         float3 p2 = bezEval(eC[0], eC[1], eC[2], eC[3], float(d1.w) * (1.0f / 65535.0f));
         norm = safeNorm(cross(p1 - p0, p2 - p0)) * flipSign;
-        loadCageEdgePtsOrg(cageVerts, cageEdges, task.w, eP);
-        pos = bezEval(eP[0], eP[1], eP[2], eP[3], u);
+        pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, task.w, u);
     } else {
         OrgSample s;
         if (sides == 4u)      s = evalOrgQuadGpu(cageVerts, cageEdges, cellDefs, ci, u, v);

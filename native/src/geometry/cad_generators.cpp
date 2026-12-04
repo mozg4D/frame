@@ -383,7 +383,10 @@ bool generateExtrude(const SplineCageData& profileCage,
     // Orient outer loops CCW and hole loops CW so bevel inset works uniformly
     struct OrientedLoop { std::vector<Vec2d> pts; f64 absArea; u32 depth; };
     std::vector<OrientedLoop> oriented;
-    for (auto& lp : loops2D) oriented.push_back({std::move(lp), std::abs(signedArea2D(lp)), 0});
+    for (auto& lp : loops2D) {
+        const f64 area = std::abs(signedArea2D(lp)); // Compute before moving lp (BUG-C020)
+        oriented.push_back({std::move(lp), area, 0});
+    }
     std::sort(oriented.begin(), oriented.end(), [](const OrientedLoop& a, const OrientedLoop& b) {
         return a.absArea > b.absArea;
     });
@@ -404,7 +407,25 @@ bool generateExtrude(const SplineCageData& profileCage,
                                  : normal;
     const f64 depthAbs  = std::max(std::abs(params.depth), 1e-4);
     const f64 depthSign = params.depth >= 0.0 ? 1.0 : -1.0;
-    const f64 maxBevel  = std::min(depthAbs * 0.45, std::sqrt(oriented[0].absArea) * 0.25);
+    f64 maxBevel = std::min(depthAbs * 0.45, std::sqrt(oriented[0].absArea) * 0.25);
+    if (oriented.size() > 1) {
+        f64 minWallSq = std::numeric_limits<f64>::max();
+        for (size_t i = 0; i < oriented.size(); ++i) {
+            for (size_t j = i + 1; j < oriented.size(); ++j) {
+                if (((oriented[i].depth ^ oriented[j].depth) & 1u) == 0u) continue;
+                for (const Vec2d& pa : oriented[i].pts) {
+                    for (const Vec2d& pb : oriented[j].pts) {
+                        const Vec2d d = pa - pb;
+                        const f64 d2 = d.x * d.x + d.y * d.y;
+                        if (d2 < minWallSq) minWallSq = d2;
+                    }
+                }
+            }
+        }
+        if (minWallSq < std::numeric_limits<f64>::max()) {
+            maxBevel = std::min(maxBevel, std::sqrt(minWallSq) * 0.45);
+        }
+    }
 
     const f64 rawStartBev = (params.startBevelSize >= 0.0) ? params.startBevelSize : params.bevelSize;
     const f64 rawEndBev   = (params.endBevelSize   >= 0.0) ? params.endBevelSize   : params.bevelSize;

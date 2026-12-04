@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 04 dec 17:45">
+<meta name="frame-version" content="2026 04 dec 22:55">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -10073,6 +10073,10 @@ function canonicalizeAndSplit(A, B, hits, { profile = !1, coplanar = null } = {}
           continue;
         }
         cpH[i] = getBy(e.featureA.kind, e.featureA.id, e.featureB.kind, e.featureB.id, q);
+      } else if (v.kind === 3 && v.approxPosition) {
+        let h = ds.add(), o = h * 3;
+        pool[o] = v.approxPosition[0], pool[o + 1] = v.approxPosition[1], pool[o + 2] = v.approxPosition[2];
+        cpH[i] = weldSeam(h);
       } else
         stats.ambiguous = !0;
     }
@@ -10100,9 +10104,13 @@ function canonicalizeAndSplit(A, B, hits, { profile = !1, coplanar = null } = {}
   }
   for (let i = 0; i < hits.count; i++) {
     let fa = A.triFace[hits.triA[i]], fb = B.triFace[hits.triB[i]];
-    if (consA[fa] || consB[fb]) continue;
+    if (consA[fa] && consB[fb]) continue;
     let a = getHit(i * 2), b = getHit(i * 2 + 1);
-    a !== b && (seam.add(edgeKey(a, b)), hitA[fa] = 1, hitB[fb] = 1, (cutsA[fa] ??= []).push([a, b]), (cutsB[fb] ??= []).push([a, b]));
+    if (a !== b) {
+      seam.add(edgeKey(a, b));
+      if (!consA[fa]) { hitA[fa] = 1; (cutsA[fa] ??= []).push([a, b]); }
+      if (!consB[fb]) { hitB[fb] = 1; (cutsB[fb] ??= []).push([a, b]); }
+    }
   }
   for(const all of [cutsA,cutsB])for(let f=0;f<all.length;f++)if(all[f]){const unique=new Map();for(const pair of all[f]){const a=ds.find(pair[0]),b=ds.find(pair[1]);if(a!==b)unique.set(edgeKey(a,b),[a,b]);}all[f]=[...unique.values()];}
   // Node crossing seam constraints once and propagate each split to both source faces.
@@ -10296,7 +10304,7 @@ function nodeEdgeIntersections(edges, cuts, eps, eps2, addCut) {
     for (let oj = oi + 1; oj < order.length; oj++) {
       let j = order[oj], Q = edges[j];
       if (Q.loX > hiX) break;
-      if (E.owner === Q.owner || Q.loY > E.hiY + eps || Q.hiY < E.loY - eps) continue;
+      if ((E.owner === Q.owner && E.owner !== 2) || Q.loY > E.hiY + eps || Q.hiY < E.loY - eps) continue;
       let ax = E.q.x - E.p.x, ay = E.q.y - E.p.y, bx = Q.q.x - Q.p.x, by = Q.q.y - Q.p.y, rx = Q.p.x - E.p.x, ry = Q.p.y - E.p.y, den = ax * by - ay * bx;
       if (Math.abs(den) > eps) {
         let t = (rx * by - ry * bx) / den, u = (rx * ay - ry * ax) / den;
@@ -10783,9 +10791,16 @@ function nodeArrangement(edges, scale) {
 function boolOcc(op, a, b) {
   return op === "union" ? a || b : op === "difference" ? a && !b : a && b;
 }
-function resolveCoplanar(A, B, ca, cb, op, pairs) {
+function resolveCoplanar(A, B, ca, cb, op, pairs, hits = null) {
   let out = { vertices: [], indices: [], consumedFacesA: [], consumedFacesB: [], edgeSplits: [], seamAtoms: [], faceCandidates: [], ambiguous: !1 };
   if (!pairs.length) return { ok: !0, out };
+  let allConsA = new Set(), allConsB = new Set();
+  if (hits && hits.count) {
+    for (let pr of pairs) {
+      for (let f of ca.patches[pr.patchA].faces) allConsA.add(f);
+      for (let f of cb.patches[pr.patchB].faces) allConsB.add(f);
+    }
+  }
   for (let G of groupPairs(pairs, ca, cb)) {
     let emitVertex = function(ni) {
       if (ni >= base) return -1;
@@ -10795,20 +10810,33 @@ function resolveCoplanar(A, B, ca, cb, op, pairs) {
         let q = segD2(p, e.p, e.q);
         q.d <= Math.max(ar.eps2, scale * scale * 1e-18) && on2.push([e, q.t]);
       }
-      let ea = null, eb = null, va = -1, vb = -1;
-      for (let [e, t] of on2)
-        e.owner === 0 ? (ea = e, Math.abs(t) < 1e-9 ? va = e.a : Math.abs(t - 1) < 1e-9 && (va = e.b)) : (eb = e, Math.abs(t) < 1e-9 ? vb = e.a : Math.abs(t - 1) < 1e-9 && (vb = e.b));
+      let ea = null, eb = null, va = -1, vb = -1, et = null, etFp = null;
+      for (let [e, t] of on2) {
+        if (e.owner === 0) { ea = e; Math.abs(t) < 1e-9 ? va = e.a : Math.abs(t - 1) < 1e-9 && (va = e.b); }
+        else if (e.owner === 1) { eb = e; Math.abs(t) < 1e-9 ? vb = e.a : Math.abs(t - 1) < 1e-9 && (vb = e.b); }
+        else if (e.owner === 2) {
+          et = e;
+          if (!etFp) {
+            if (Math.abs(t) < 1e-9) etFp = e.fp0;
+            else if (Math.abs(t - 1) < 1e-9) etFp = e.fp1;
+          }
+        }
+      }
       let xyz = unproj(F, p), r;
       if (va >= 0 && vb >= 0) r = { kind: CoplanarVertexKind.FeaturePair, featurePair: { approxPosition: xyz, featureA: { kind: FeatureKind.Vertex, id: va }, featureB: { kind: FeatureKind.Vertex, id: vb } } };
       else if (va >= 0 && eb) r = { kind: CoplanarVertexKind.FeaturePair, featurePair: { approxPosition: xyz, featureA: { kind: FeatureKind.Vertex, id: va }, featureB: { kind: FeatureKind.Edge, id: eb.id } } };
       else if (vb >= 0 && ea) r = { kind: CoplanarVertexKind.FeaturePair, featurePair: { approxPosition: xyz, featureA: { kind: FeatureKind.Edge, id: ea.id }, featureB: { kind: FeatureKind.Vertex, id: vb } } };
       else if (ea && eb) r = { kind: CoplanarVertexKind.FeaturePair, featurePair: { approxPosition: xyz, featureA: { kind: FeatureKind.Edge, id: ea.id }, featureB: { kind: FeatureKind.Edge, id: eb.id } } };
+      else if (etFp) r = { kind: CoplanarVertexKind.FeaturePair, featurePair: etFp };
+      else if (et && et.hitOwner === 1 && ea) r = { kind: CoplanarVertexKind.FeaturePair, featurePair: { approxPosition: xyz, featureA: { kind: FeatureKind.Edge, id: ea.id }, featureB: { kind: FeatureKind.Face, id: et.faceId } } };
+      else if (et && et.hitOwner === 0 && eb) r = { kind: CoplanarVertexKind.FeaturePair, featurePair: { approxPosition: xyz, featureA: { kind: FeatureKind.Face, id: et.faceId }, featureB: { kind: FeatureKind.Edge, id: eb.id } } };
       else if (va >= 0) r = { kind: CoplanarVertexKind.SourceVertexA, sourceVertex: va };
       else if (vb >= 0) r = { kind: CoplanarVertexKind.SourceVertexB, sourceVertex: vb };
+      else if (et) r = { kind: 3, approxPosition: xyz };
       else return -1;
       let id = out.vertices.length;
       out.vertices.push(r), emitCache[ni] = id;
-      for (let [e, t] of on2) if (t > 1e-9 && t < 1 - 1e-9) {
+      for (let [e, t] of on2) if ((e.owner === 0 || e.owner === 1) && t > 1e-9 && t < 1 - 1e-9) {
         let k = `${e.owner},${e.id},${id}`;
         splitSeen.has(k) || (splitSeen.add(k), out.edgeSplits.push({ operand: e.owner, sourceEdge: e.id, vertex: id }));
       }
@@ -10818,10 +10846,38 @@ function resolveCoplanar(A, B, ca, cb, op, pairs) {
     let F = frame(A, ca.patches[G.aids[0]], ca.normal[G.aids[0]]);
     if (!F) return { ok: !1, out };
     let pa = G.aids.map((id) => patch2(A, ca.patches[id], F)), pb = G.bids.map((id) => patch2(B, cb.patches[id], F)), edges = [];
-    for (let id of G.aids)
+    let gSetA = new Set(), gSetB = new Set();
+    for (let id of G.aids) {
+      for (let f of ca.patches[id].faces) gSetA.add(f);
       out.consumedFacesA.push(...ca.patches[id].faces), addEdges(A, ca.patches[id], F, 0, id, edges);
-    for (let id of G.bids)
+    }
+    for (let id of G.bids) {
+      for (let f of cb.patches[id].faces) gSetB.add(f);
       out.consumedFacesB.push(...cb.patches[id].faces), addEdges(B, cb.patches[id], F, 1, id, edges);
+    }
+    let hasTransA = !1, hasTransB = !1;
+    if (hits && hits.count) {
+      for (let hi = 0; hi < hits.count; hi++) {
+        let fa = A.triFace[hits.triA[hi]], fb = B.triFace[hits.triB[hi]];
+        let inGA = gSetA.has(fa) && !allConsB.has(fb), inGB = gSetB.has(fb) && !allConsA.has(fa);
+        if (!inGA && !inGB) continue;
+        let h0 = hi * 2, h1 = hi * 2 + 1;
+        let p0 = proj(F, hits.pos, h0), p1 = proj(F, hits.pos, h1);
+        if (Math.hypot(p1.x - p0.x, p1.y - p0.y) <= 1e-12) continue;
+        if (inGA) hasTransB = !0;
+        if (inGB) hasTransA = !0;
+        edges.push({
+          owner: 2,
+          hitOwner: inGA ? 1 : 0,
+          faceId: inGA ? fb : fa,
+          p: p0, q: p1,
+          loX: Math.min(p0.x, p1.x), hiX: Math.max(p0.x, p1.x),
+          loY: Math.min(p0.y, p1.y), hiY: Math.max(p0.y, p1.y),
+          fp0: { approxPosition: [hits.pos[h0 * 3], hits.pos[h0 * 3 + 1], hits.pos[h0 * 3 + 2]], featureA: { kind: hits.kindA[h0], id: hits.idA[h0] }, featureB: { kind: hits.kindB[h0], id: hits.idB[h0] } },
+          fp1: { approxPosition: [hits.pos[h1 * 3], hits.pos[h1 * 3 + 1], hits.pos[h1 * 3 + 2]], featureA: { kind: hits.kindA[h1], id: hits.idA[h1] }, featureB: { kind: hits.kindB[h1], id: hits.idB[h1] } }
+        });
+      }
+    }
     let scale = 1;
     for (let e of edges) scale = Math.max(scale, Math.abs(e.p.x), Math.abs(e.p.y), Math.abs(e.q.x), Math.abs(e.q.y));
     let ar = nodeArrangement(edges, scale), nodes = ar.nodes, minx = 1 / 0, miny = 1 / 0, maxx = -1 / 0, maxy = -1 / 0;
@@ -10836,7 +10892,18 @@ function resolveCoplanar(A, B, ca, cb, op, pairs) {
     let selected = [], candidates = [G.aids.flatMap((id) => ca.patches[id].faces), G.bids.flatMap((id) => cb.patches[id].faces)];
     for (let t of tr.tris) {
       let c = { x: (nodes[t[0]].x + nodes[t[1]].x + nodes[t[2]].x) / 3, y: (nodes[t[0]].y + nodes[t[1]].y + nodes[t[2]].y) / 3 }, a = insideA(c), b = insideB(c), keep = !1, flip = !1;
-      if (G.orient ? keep = boolOcc(op, a, b) : op === "union" ? (keep = a !== b, flip = b && !a) : op === "difference" ? keep = a : keep = !1, !keep) continue;
+      if (a && !b && hasTransB) {
+        let inB3D = classifyPoint(B, unproj(F, c)).label === Label.Inside;
+        keep = op === "intersection" ? inB3D : !inB3D;
+      } else if (!a && b && hasTransA) {
+        let inA3D = classifyPoint(A, unproj(F, c)).label === Label.Inside;
+        if (op === "union") { keep = !inA3D; flip = !G.orient; }
+        else if (op === "difference") { keep = inA3D; flip = G.orient; }
+        else { keep = inA3D; flip = !G.orient; }
+      } else {
+        G.orient ? keep = boolOcc(op, a, b) : op === "union" ? (keep = a !== b, flip = b && !a) : op === "difference" ? keep = a : keep = !1;
+      }
+      if (!keep) continue;
       let ia = emitVertex(t[0]), ib = emitVertex(t[1]), ic = emitVertex(t[2]);
       if (ia < 0 || ib < 0 || ic < 0) return { ok: !1, out };
       selected.push([t[0], t[1], t[2]]), out.faceCandidates.push(candidates), flip ? out.indices.push(ia, ic, ib) : out.indices.push(ia, ib, ic);
@@ -10862,23 +10929,35 @@ function resolveCoplanar(A, B, ca, cb, op, pairs) {
 }
 
 
-function resolveCoplanar2(A, B, ca, cb, op, pairs) {
+function resolveCoplanar2(A, B, ca, cb, op, pairs, hits = null) {
+  let hasPiercing = !1;
+  if (hits && hits.count && pairs.length) {
+    const consA = new Set(), consB = new Set();
+    for (const pair of pairs) {
+      for (const f of ca.patches[pair.patchA].faces) consA.add(f);
+      for (const f of cb.patches[pair.patchB].faces) consB.add(f);
+    }
+    for (let i = 0; i < hits.count; i++) {
+      const fa = A.triFace[hits.triA[i]], fb = B.triFace[hits.triB[i]];
+      if ((consA.has(fa) && !consB.has(fb)) || (consB.has(fb) && !consA.has(fa))) { hasPiercing = !0; break; }
+    }
+  }
   // Material boundaries are constraints too. The outline-only fast triangulator
   // can span both operands with one triangle; use the original PSLG arrangement
-  // when coplanar source material IDs differ so provenance is constant within each face.
+  // when coplanar source material IDs differ or transversal faces pierce a coplanar patch.
   let firstMaterial,splitMaterials=false;
-  if(A.faceMaterial||B.faceMaterial){
+  if(!hasPiercing&&(A.faceMaterial||B.faceMaterial)){
     const seenA=new Set(),seenB=new Set();
     outer:for(const pair of pairs){
       if(!seenA.has(pair.patchA)){seenA.add(pair.patchA);for(const f of ca.patches[pair.patchA].faces){const m=A.faceMaterial?.[f]??0;if(firstMaterial===undefined)firstMaterial=m;else if(m!==firstMaterial){splitMaterials=true;break outer;}}}
       if(!seenB.has(pair.patchB)){seenB.add(pair.patchB);for(const f of cb.patches[pair.patchB].faces){const m=B.faceMaterial?.[f]??0;if(firstMaterial===undefined)firstMaterial=m;else if(m!==firstMaterial){splitMaterials=true;break outer;}}}
     }
   }
-  if(splitMaterials){const g=resolveCoplanar(A,B,ca,cb,op,pairs);if(g.ok){const d=buildCoplanarDisplaySeam(A,B,ca,cb,op,pairs);if(d){g.out.displaySeamPositions=Array.from(d.positions);g.out.displaySeamIndices=Array.from(d.indices);}g.path='material-constraints';return g;}}
+  if(hasPiercing||splitMaterials){const g=resolveCoplanar(A,B,ca,cb,op,pairs,hits);if(g.ok){const d=buildCoplanarDisplaySeam(A,B,ca,cb,op,pairs);if(d){g.out.displaySeamPositions=Array.from(d.positions);g.out.displaySeamIndices=Array.from(d.indices);}g.path=hasPiercing?'pierced-coplanar':'material-constraints';return g;}}
   let f = resolveCoplanarFast(A, B, ca, cb, op, pairs);
   if (f.ok)
     return f.path = "fast", f;
-  let g = resolveCoplanar(A, B, ca, cb, op, pairs);
+  let g = resolveCoplanar(A, B, ca, cb, op, pairs, hits);
   if (g.ok) {
     let d = buildCoplanarDisplaySeam(A, B, ca, cb, op, pairs);
     d && (g.out.displaySeamPositions = Array.from(d.positions), g.out.displaySeamIndices = Array.from(d.indices));
@@ -11053,7 +11132,8 @@ function callClass(classifier, operand, p, minConf) {
   let r = classifier(operand, p);
   return { inside: r.label === Label.Inside, ambiguous: r.label === Label.Ambiguous || r.confidence < minConf };
 }
-function classifyActive(M, hit, T, activeFaces, complete, classifier, other, minConf) {
+function classifyActive(M, hit, T, activeFaces, complete, classifier, other, minConf, seam = null, ds = null) {
+  let edgeBlocked = (u, k) => seam && ds && seam.has(ds.find(T.off + T.triV[u * 3 + k]), ds.find(T.off + T.triV[u * 3 + (k + 1) % 3]));
   if (!complete) {
     let id2 = new Int32Array(M.faceCount);
     id2.fill(-1);
@@ -11069,7 +11149,7 @@ function classifyActive(M, hit, T, activeFaces, complete, classifier, other, min
         let u = q2[h++];
         for(let k=0;k<3;k++){
           const v=T.adj[u*3+k];
-          if(v>=0&&!hit[v]&&id2[v]<0){id2[v]=ci;q2[n++]=v;}
+          if(v>=0&&!hit[v]&&id2[v]<0&&!edgeBlocked(u,k)){id2[v]=ci;q2[n++]=v;}
         }
       }
     }
@@ -11089,7 +11169,7 @@ function classifyActive(M, hit, T, activeFaces, complete, classifier, other, min
       let u = q[h++];
       for(let k=0;k<3;k++){
         const v=T.adj[u*3+k];
-        if(v>=0&&!hit[v]){
+        if(v>=0&&!hit[v]&&!edgeBlocked(u,k)){
           if (!active[v]) {
             touchesOutside = !0;
             continue;
@@ -11305,14 +11385,14 @@ async function evaluatePrepared(Aprep, Bprep, op, { profile = !1, forceP32 = -1,
   disc.stats.coplanarPairs = disc.coplanarPairs.length;
   let t2 = profile ? performance.now() : 0, hits = disc.hits, t3 = profile ? performance.now() : 0, cp = null;
   if (disc.coplanarPairs.length) {
-    let copOp = op === Operation.Union ? "union" : op === Operation.Difference ? "difference" : "intersection", rr = resolveCoplanar2(A, B, pca, pcb, copOp, disc.coplanarPairs);
+    let copOp = op === Operation.Union ? "union" : op === Operation.Difference ? "difference" : "intersection", rr = resolveCoplanar2(A, B, pca, pcb, copOp, disc.coplanarPairs, hits);
     if (!rr.ok) return { positions: new Float64Array(0), indices: new Uint32Array(0), ambiguous: !0, topologyValid: !1, stats: { coplanarFailed: !0 }, preflightA: Aprep.stats, preflightB: Bprep.stats, discovery: disc.stats };
     cp = rr.out;
   }
   let topo = canonicalizeAndSplit(A, B, hits, { profile, coplanar: cp }), t4 = profile ? performance.now() : 0;
   if (!topo.ok)
     return { positions: new Float64Array(0), indices: new Uint32Array(0), ambiguous: !0, topologyValid: !1, stats: { ...topo.stats }, preflightA: Aprep.stats, preflightB: Bprep.stats, discovery: disc.stats, topology: topo };
-  let cl = classifier ?? ((operand, p) => classifyPoint(operand ? B : A, p)), TA = buildFaceTopo(A, 0), TB = buildFaceTopo(B, A.pos.length / 3), t5 = profile ? performance.now() : 0, CA = classifyActive(A, topo.hitA, TA, disc.activeFacesA, !0, cl, 1, tolerantConfidence), CB = classifyActive(B, topo.hitB, TB, disc.activeFacesB, !0, cl, 0, tolerantConfidence), t6 = profile ? performance.now() : 0, seam = seamToEdgeSet(topo.seam, topo.seam.size + 16), SA = labelBand(topo.piecesA, seam, TA, topo.hitA, CA, topo.pool, cl, 1, tolerantConfidence), SB = labelBand(topo.piecesB, seam, TB, topo.hitB, CB, topo.pool, cl, 0, tolerantConfidence), t7 = profile ? performance.now() : 0, bandAmbiguous = SA.ambiguous || SB.ambiguous || SA.conflicts > 0 || SB.conflicts > 0, useTwoSided = !1, sideA = null, sideB = null, twoSidedFallbackPieces = 0, queries = CA.seeds + CB.seeds + SA.seeds + SB.seeds;
+  let cl = classifier ?? ((operand, p) => classifyPoint(operand ? B : A, p)), TA = buildFaceTopo(A, 0), TB = buildFaceTopo(B, A.pos.length / 3), seam = seamToEdgeSet(topo.seam, topo.seam.size + 16), t5 = profile ? performance.now() : 0, CA = classifyActive(A, topo.hitA, TA, disc.activeFacesA, !0, cl, 1, tolerantConfidence, seam, topo.dsu), CB = classifyActive(B, topo.hitB, TB, disc.activeFacesB, !0, cl, 0, tolerantConfidence, seam, topo.dsu), t6 = profile ? performance.now() : 0, SA = labelBand(topo.piecesA, seam, TA, topo.hitA, CA, topo.pool, cl, 1, tolerantConfidence), SB = labelBand(topo.piecesB, seam, TB, topo.hitB, CB, topo.pool, cl, 0, tolerantConfidence), t7 = profile ? performance.now() : 0, bandAmbiguous = SA.ambiguous || SB.ambiguous || SA.conflicts > 0 || SB.conflicts > 0, useTwoSided = !1, sideA = null, sideB = null, twoSidedFallbackPieces = 0, queries = CA.seeds + CB.seeds + SA.seeds + SB.seeds;
   if (bandAmbiguous) {
     let ra = resolveTwoSided(topo.piecesA, topo.pool, op, cl, tolerantConfidence, twoSidedEpsilonRel), rb = resolveTwoSided(topo.piecesB, topo.pool, op, cl, tolerantConfidence, twoSidedEpsilonRel);
     twoSidedFallbackPieces = topo.piecesA.length + topo.piecesB.length, queries += ra.queries + rb.queries, ra.ok && rb.ok && (sideA = ra.decision, sideB = rb.decision, useTwoSided = !0, bandAmbiguous = !1);
@@ -11530,6 +11610,32 @@ async function handleBooleanWorkerMessage(data = {}) {
 
 let affineTransform;try{affineTransform=FrameAffineSIMD();}catch{}
 function nativeOperandParts(parts){const positions=new Float32Array(parts.reduce((s,p)=>s+p.positions.length,0)),indices=new Uint32Array(parts.reduce((s,p)=>s+p.indices.length,0)),faceMaterials=new Uint32Array(indices.length/3);let vertex=0,corner=0;for(const p of parts){const m=p.matrix,a=p.positions,transformed=a.length>=120000&&affineTransform?affineTransform(a,m,false,positions,vertex*3):null;if(transformed){}else for(let i=0;i<a.length;i+=3){const x=a[i],y=a[i+1],z=a[i+2];for(let k=0;k<3;k++)positions[vertex*3+i+k]=m[k]*x+m[k+4]*y+m[k+8]*z+m[k+12];}const determinant=m[0]*(m[5]*m[10]-m[6]*m[9])-m[4]*(m[1]*m[10]-m[2]*m[9])+m[8]*(m[1]*m[6]-m[2]*m[5]);for(let i=0;i<p.indices.length;i+=3){indices[corner+i]=p.indices[i]+vertex;indices[corner+i+1]=p.indices[i+(determinant<0?2:1)]+vertex;indices[corner+i+2]=p.indices[i+(determinant<0?1:2)]+vertex;}if(p.faceMaterials)faceMaterials.set(p.faceMaterials,corner/3);vertex+=a.length/3;corner+=p.indices.length;}return {positions,indices,faceMaterials};}
+function operandPartBox(p){const m=p.matrix,a=p.positions;let minx=Infinity,miny=Infinity,minz=Infinity,maxx=-Infinity,maxy=-Infinity,maxz=-Infinity;for(let i=0;i<a.length;i+=3){const x=a[i],y=a[i+1],z=a[i+2],tx=m[0]*x+m[4]*y+m[8]*z+m[12],ty=m[1]*x+m[5]*y+m[9]*z+m[13],tz=m[2]*x+m[6]*y+m[10]*z+m[14];if(tx<minx)minx=tx;if(ty<miny)miny=ty;if(tz<minz)minz=tz;if(tx>maxx)maxx=tx;if(ty>maxy)maxy=ty;if(tz>maxz)maxz=tz;}return [minx,miny,minz,maxx,maxy,maxz];}
+function boxesOverlap(a,b){const sx=Math.max(Math.abs(a[0]),Math.abs(a[3]),Math.abs(b[0]),Math.abs(b[3]),1),sy=Math.max(Math.abs(a[1]),Math.abs(a[4]),Math.abs(b[1]),Math.abs(b[4]),1),sz=Math.max(Math.abs(a[2]),Math.abs(a[5]),Math.abs(b[2]),Math.abs(b[5]),1),ex=sx*1e-6,ey=sy*1e-6,ez=sz*1e-6;return !(a[3]<b[0]-ex||b[3]<a[0]-ex||a[4]<b[1]-ey||b[4]<a[1]-ey||a[5]<b[2]-ez||b[5]<a[2]-ez);}
+function partsBoundsOverlap(parts){if(!parts||parts.length<2)return false;const boxes=parts.map(operandPartBox);for(let i=0;i<boxes.length;i++)for(let j=i+1;j<boxes.length;j++)if(boxesOverlap(boxes[i],boxes[j]))return true;return false;}
+async function resolveOperandParts(parts){
+  if(!parts||parts.length<2||!partsBoundsOverlap(parts))return nativeOperandParts(parts||[]);
+  const items=parts.map(p=>({...nativeOperandParts([p]),box:operandPartBox(p)})),n=items.length,seen=new Uint8Array(n),merged=[];
+  for(let i=0;i<n;i++){
+    if(seen[i])continue;
+    const comp=[i];seen[i]=1;
+    for(let q=0;q<comp.length;q++){const u=comp[q];for(let v=0;v<n;v++)if(!seen[v]&&boxesOverlap(items[u].box,items[v].box)){seen[v]=1;comp.push(v);}}
+    let acc=items[comp[0]];
+    for(let k=1;k<comp.length;k++){
+      const next=items[comp[k]],res=await evaluate(acc.positions,acc.indices,next.positions,next.indices,Operation.Union,{p32Policy:'js',faceMaterialsA:acc.faceMaterials,faceMaterialsB:next.faceMaterials});
+      if(!res.topologyValid||res.ambiguous)return nativeOperandParts(parts);
+      const p=toFloat32(res.positions),ix=toUint32(res.indices),expectsClosed=!(res.preflightA?.boundaryEdges)&&!(res.preflightB?.boundaryEdges);
+      const cleaned=inheritedBooleanMesh(p,ix,res)||cleanBooleanFloatMesh(p,ix,expectsClosed,res.triangleMaterials,res.triangleSources);
+      if(cleaned.nonManifoldEdges||(expectsClosed&&!cleaned.topologyValid))return nativeOperandParts(parts);
+      acc={positions:cleaned.positions,indices:cleaned.indices,faceMaterials:cleaned.triangleMaterials};
+    }
+    merged.push(acc);
+  }
+  const positions=new Float32Array(merged.reduce((s,p)=>s+p.positions.length,0)),indices=new Uint32Array(merged.reduce((s,p)=>s+p.indices.length,0)),faceMaterials=new Uint32Array(indices.length/3);
+  let vertex=0,corner=0;
+  for(const p of merged){positions.set(p.positions,vertex*3);for(let i=0;i<p.indices.length;i++)indices[corner+i]=p.indices[i]+vertex;if(p.faceMaterials)faceMaterials.set(p.faceMaterials,corner/3);vertex+=p.positions.length/3;corner+=p.indices.length;}
+  return {positions,indices,faceMaterials};
+}
 // One Boolean evaluation owns this worker at a time. Transfer temporary grid bounds only.
 let finishBooleanFilter,finishBooleanPreparation;
 function requestBooleanFilter(boxes){
@@ -11543,6 +11649,7 @@ self.onmessage = async (event) => {
   if('preparedOperand' in data){const finish=finishBooleanPreparation;finishBooleanPreparation=null;finish?.(data.preparedOperand);return;}
   if(data.cmd==='prepareOperand'){
     try{
+      if(data.parts&&partsBoundsOverlap(data.parts)){self.postMessage({preparedOperand:null});return;}
       const {positions,indices,faceMaterials}=data.parts?nativeOperandParts(data.parts):data;
       const prepared=prepareMeshFlat(positions,indices,{profile:true,faceMaterials});
       const buffers=[...new Set(Object.values(prepared.mesh).filter(ArrayBuffer.isView).map(v=>v.buffer))];
@@ -11553,7 +11660,7 @@ self.onmessage = async (event) => {
   if(data.parallelSide)data.parallelPreparation={side:data.parallelSide,ready:new Promise(resolve=>{finishBooleanPreparation=resolve;})};
   if('gridMasks' in event.data){const finish=finishBooleanFilter;finishBooleanFilter=null;finish?.(event.data.gridMasks);return;}
   try{
-    if(event.data.partsA){const a=nativeOperandParts(event.data.partsA),b=nativeOperandParts(event.data.partsB);Object.assign(event.data,{positionsA:a.positions,indicesA:a.indices,faceMaterialsA:a.faceMaterials,positionsB:b.positions,indicesB:b.indices,faceMaterialsB:b.faceMaterials});delete event.data.partsA;delete event.data.partsB;}
+    if(event.data.partsA){const a=await resolveOperandParts(event.data.partsA),b=await resolveOperandParts(event.data.partsB);Object.assign(event.data,{positionsA:a.positions,indicesA:a.indices,faceMaterialsA:a.faceMaterials,positionsB:b.positions,indicesB:b.indices,faceMaterialsB:b.faceMaterials});delete event.data.partsA;delete event.data.partsB;}
     let out = await handleBooleanWorkerMessage(event.data || {});
     out && self.postMessage(out.message, out.transfer);
   }catch(error){
@@ -17531,7 +17638,7 @@ function frameCurveValueBounds(ch,frames=null){
   const span=hi-lo>1e-12?hi-lo:Math.max(1,Math.abs(lo)*.1);return {v0:(lo+hi)/2-span*.66,v1:(lo+hi)/2+span*.66};
 }
 function frameCurvesFit(){
-  const c=frameCurves;if(!c.open)return;c.channels=frameCurvesChannels();const selected=c.selection.map(frameCurvesPoint).filter(Boolean),groups=new Map();let f0=Infinity,f1=-Infinity;
+  const c=frameCurves;if(!c.open)return;c.channels=frameCurvesChannels();c.view??=frameCurvesInitialView(c.channels);const selected=c.selection.map(frameCurvesPoint).filter(Boolean),groups=new Map();let f0=Infinity,f1=-Infinity;
   if(selected.length){for(const q of selected){f0=Math.min(f0,q.f);f1=Math.max(f1,q.f);let a=groups.get(q.ch.id);if(!a)groups.set(q.ch.id,a=[]);a.push(q.v);}for(const [id,values] of groups){const lo=Math.min(...values),hi=Math.max(...values),span=hi-lo>1e-12?hi-lo:Math.max(1,Math.abs(lo)*.1);c.ranges.set(id,{v0:(lo+hi)/2-span*.66,v1:(lo+hi)/2+span*.66});}}
   else for(const ch of c.channels){c.ranges.set(ch.id,frameCurveValueBounds(ch));for(const f of frameSortedFrames(ch.t,ch.axis)){f0=Math.min(f0,f);f1=Math.max(f1,f);}}
   if(Number.isFinite(f0)){const xAxis=frameCurvesXAxis(c.channels),span=xAxis?(f1-f0>1e-12?f1-f0:Math.max(1e-3,Math.abs(f0)*.1||1)):Math.max(1,f1-f0);c.view.f0=f0-span*.08;c.view.f1=f1+span*.08;frameCurvesClampView();}c.pivot=null;frameDrawCurves();
@@ -20873,6 +20980,7 @@ function bindNumber(input,o){
     apply(value,false,true);input.value=format(read());getSelection()?.removeAllRanges();
   };
   input._scrubEnd=(e={})=>{if(!drag||e.pointerId!==undefined&&e.pointerId!==drag.id)return false;const {moved,id}=drag;drag=null;try{if(input.hasPointerCapture(id))input.releasePointerCapture(id);}catch{}input.style.userSelect='';document.body.classList.remove('number-dragging');finish(true);display(true);return moved;};
+  input._scrubCancel=(e={})=>{if(!drag||e.pointerId!==undefined&&e.pointerId!==drag.id)return false;const {moved,id}=drag;drag=null;try{if(input.hasPointerCapture(id))input.releasePointerCapture(id);}catch{}input.style.userSelect='';document.body.classList.remove('number-dragging');finish(false);display(true);return moved;};
   input.addEventListener('lostpointercapture',e=>{if(numericDragInput===input&&framePointerLock?.element!==input)finishNumericDrag(e);});
   input.addEventListener('dblclick',e=>{e.preventDefault();input.focus();input.select();});
   input.addEventListener('input',e=>{begin();textEdited=true;if(e.isComposing)return;writing=true;try{typed();}finally{writing=false;}});
@@ -20884,13 +20992,16 @@ function bindNumber(input,o){
 FrameViewWindows.onDocument('pointerdown',e=>{if(numericSession&&!numericSession.input.contains(e.target)){numericSession.input.blur();numericSession?.finish(true);}},{capture:true});
 let numericDragInput=null,numericTextGesture=null,numericClickBlocked=false;
 function finishNumericDrag(e={}){const input=numericDragInput;if(input&&e.pointerId!==undefined&&e.pointerId!==input._scrubPointerId)return;numericTextGesture=null;numericDragInput=null;if(input)numericClickBlocked=input._scrubEnd(e)||numericClickBlocked;}
+function cancelNumericDrag(e={}){const input=numericDragInput;if(input&&e.pointerId!==undefined&&e.pointerId!==input._scrubPointerId)return;numericTextGesture=null;numericDragInput=null;if(input)numericClickBlocked=input._scrubCancel(e)||numericClickBlocked;}
+FrameViewWindows.onDocument('keydown',e=>{if(e.key==='Escape'&&(numericDragInput||numericTextGesture)){e.preventDefault();e.stopImmediatePropagation();const input=numericDragInput;numericTextGesture=null;numericDragInput=null;numericClickBlocked=true;input?._scrubCancel?.();}},true);
 FrameViewWindows.onWindow('blur',()=>finishNumericDrag());
 FrameViewWindows.onDocument('visibilitychange',()=>{if(document.hidden)finishNumericDrag();});
 function numericAt(e){const target=e.target.closest?.('input[data-numeric]');if(target)return target.disabled?null:target;const row=e.target.closest?.('.attr-row,.row,.me-hsl,.me-params,#timeline');if(!row||e.target.closest('button,.attr-cycle,.cloner-object-drop')||e.target.closest('[role=button]:not(.frame-attribute-button)'))return null;if(row.matches('.me-params')&&e.target.closest('.me-plab')&&!e.target.nextElementSibling?.matches('input:not([hidden])'))return null;const fields=all('input[data-numeric]:enabled',row).filter(el=>el.getClientRects().length);return fields.sort((a,b)=>{const distance=input=>{const r=input.getBoundingClientRect();return row.matches('.me-hsl,.me-params')?Math.abs(e.clientY-r.top-r.height/2)*100+Math.abs(e.clientX-r.right):Math.abs(e.clientX-r.left-r.width/2);};return distance(a)-distance(b);})[0]||null;}
 function onNumberText(input,e){return e.target===input;}
 FrameViewWindows.onDocument('pointermove',e=>{if((numericDragInput||numericTextGesture)&&!(e.buttons&1)){finishNumericDrag(e);return;}if(numericTextGesture&&e.pointerId===numericTextGesture.id&&(e.buttons&1)){const g=numericTextGesture,dx=e.clientX-g.x,dy=e.clientY-g.y;if(g.label?Math.abs(dx)+Math.abs(dy)>=2:Math.abs(dy)>=4&&Math.abs(dy)>=Math.abs(dx)*.35){numericTextGesture=null;numericDragInput=g.input;numericDragInput.classList.add('scrub-zone');numericDragInput.classList.remove('number-text');numericDragInput._scrubStart({pointerId:g.id,clientX:g.x,clientY:g.y});}}if(numericDragInput){numericDragInput._scrubMove(e);return;}const input=numericAt(e);if(input){const text=onNumberText(input,e);input.classList.toggle('scrub-zone',!text);input.classList.toggle('number-text',text);}},true);
 FrameViewWindows.onDocument('pointerdown',e=>{numericClickBlocked=false;numericTextGesture=null;if(e.button!==0||e.target.closest('.me-grad'))return;const input=numericAt(e);if(!input)return;const label=!!e.target.closest('.frame-attribute-button');if(label||onNumberText(input,e)){numericTextGesture={input,id:e.pointerId,x:e.clientX,y:e.clientY,label};return;}e.preventDefault();document.activeElement?.blur();numericDragInput=input;input._scrubStart(e);});
-for(const type of ['pointerup','pointercancel'])FrameViewWindows.onDocument(type,finishNumericDrag,true);
+FrameViewWindows.onDocument('pointerup',finishNumericDrag,true);
+FrameViewWindows.onDocument('pointercancel',cancelNumericDrag,true);
 
 FrameViewWindows.onDocument('click',e=>{if(numericClickBlocked){numericClickBlocked=false;e.preventDefault();e.stopPropagation();}},true);
 FrameViewWindows.onDocument('wheel',e=>{if(e.ctrlKey)return;const input=numericAt(e);if(!input)return;e.preventDefault();e.stopPropagation();input._stepWheel(e);},{capture:true,passive:false});
@@ -23086,7 +23197,7 @@ let frameEngineViewGesture=null;
 if(!globalThis.frameHTMLPlayer)$('frame-engine-host').addEventListener('pointerdown',e=>{if(e.button===1)frameEngineViewGesture={x:e.clientX,y:e.clientY,time:performance.now(),distance:0,camera:frameEngine.viewCamera(activeView).camera};},true);
 if(!globalThis.frameHTMLPlayer)$('frame-engine-host').addEventListener('pointerup',e=>{const g=frameEngineViewGesture;frameEngineViewGesture=null;if(g&&e.button===1&&performance.now()-g.time<=350&&Math.max(g.distance,Math.hypot(e.clientX-g.x,e.clientY-g.y))<=(performance.now()-g.time<=180?72:24)){window.frameEngine.restoreViewState(g.camera);frameToggleViewLayout();}});
 if(!globalThis.frameHTMLPlayer)$('frame-engine-host').addEventListener('pointercancel',()=>frameEngineViewGesture=null);if(!globalThis.frameHTMLPlayer)$('frame-engine-host').addEventListener('pointermove',e=>{const g=frameEngineViewGesture;if(g)g.distance=Math.max(g.distance,Math.hypot(e.clientX-g.x,e.clientY-g.y));});
-FrameViewWindows.onWindow('frame-engine-objects',e=>{const old=new Map(nodes.map(n=>[n.nativeHash,n])),next=[],byHash=new Map(),slots=frameUIMaterialSlots();for(const o of e.detail.objects){const n=old.get(o.hash)||create(o.type===0?'group':o.type===2?'infinite':'mesh',null,o.name);n.nativeHash=o.hash;window.FrameSpline?.restore(n,o.spline);n.tags=frameUITags(o.tags,slots);frameRestoreAuthoring(n,o.authoring);if(o.light)n.params={intensity:o.light[0],'temperature K':o.light[1],'angular size':o.light[2]};n.name=o.name;n.engineIndex=o.index;next.push(n);byHash.set(o.hash,n);}nodes=next;for(const o of e.detail.objects)byHash.get(o.hash).parent=byHash.get(o.parent)?.id||null;selected=new Set(e.detail.selection.map(h=>byHash.get(h)?.id).filter(Boolean));focusId=anchorId=[...selected][0]||null;renderTree();renderAttributes();syncHUD();window.FrameSpline?.request();});
+FrameViewWindows.onWindow('frame-engine-objects',e=>{const old=new Map(nodes.map(n=>[n.nativeHash,n])),next=[],byHash=new Map(),slots=frameUIMaterialSlots();for(const o of e.detail.objects){const n=old.get(o.hash)||create(o.type===0?'group':o.type===2?'infinite':'mesh',null,o.name);n.nativeHash=o.hash;window.FrameSpline?.restore(n,o.spline);n.tags=frameUITags(o.tags,slots);frameRestoreAuthoring(n,o.authoring);if(o.light)n.params={intensity:o.light[0],'temperature K':o.light[1],'angular size':o.light[2]};if(o.flags!==undefined){n.visible=!!(o.flags&1);n.enabled=!!(o.flags&2);n.folded=!!(o.flags&4);}n.name=o.name;n.engineIndex=o.index;next.push(n);byHash.set(o.hash,n);}nodes=next;for(const o of e.detail.objects)byHash.get(o.hash).parent=byHash.get(o.parent)?.id||null;selected=new Set(e.detail.selection.map(h=>byHash.get(h)?.id).filter(Boolean));focusId=anchorId=[...selected][0]||null;renderTree();renderAttributes();syncHUD();window.FrameSpline?.request();});
 FrameViewWindows.onWindow('frame-engine-transform',()=>syncHUD());
 FrameViewWindows.onWindow('frame-engine-parents',e=>{const byHash=new Map(nodes.map(n=>[n.nativeHash,n]));let changed=false;for(const o of e.detail){const n=byHash.get(o.hash),parent=byHash.get(o.parent)?.id||null;if(n&&n.parent!==parent){n.parent=parent;changed=true;}}if(changed){renderTree();window.FrameSpline?.request();}});
 FrameViewWindows.onWindow('frame-engine-mode',e=>{
@@ -25180,7 +25291,7 @@ function frameSplineLineCut(K,data,options){
 }
 
 window.FrameSpline=(()=>{
-  let kernel,workerURL,sequence=0,timer=0,running=null,dirty=false,drawing=null,edit=null,drawDrag=null,transformEdit=null,moveFrame=0,pendingMove=null,box=null,boxTask=null,pointerInside=false,hoverFrame=0,hoverPoint=null;
+  let kernel,workerURL,sequence=0,timer=0,running=null,runningSpace=null,dirty=false,drawing=null,edit=null,drawDrag=null,transformEdit=null,moveFrame=0,pendingMove=null,box=null,boxTask=null,pointerInside=false,hoverFrame=0,hoverPoint=null;
   const edits=new Map();
   const directSurfaces=new WeakMap(),displayCages=new WeakMap(),extrusionInputs=new WeakMap(),offsetDisplayBases=new WeakMap();
   const liveChanges=new WeakMap(),liveVersions=new WeakMap(),states=new Map(),bakedHashes=new Set(),lanes=new Map(),solids=new Set(['cube','cylinder','tube','sphere','capsule','nut','washer','bolt']),supported=new Set(['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean',...solids]),generators=new Set(['spline_patch','extrude','sweep','lathe','boolean']);
@@ -25343,7 +25454,7 @@ window.FrameSpline=(()=>{
   let uniteAfterGesture=false;
   function request(){if(window.frameEngine)FrameUnite.retain();if(!states.size&&!nodes.some(n=>supported.has(n.type)||special.has(n.type)))return;dirty=true;if(!timer&&!running)timer=setTimeout(()=>{timer=0;flush(true).catch(fileOperationError);},isEditing()?0:16);}
   function requireEvaluationScene(engine,space){if(engine.scene===space&&!space.gpu?.dead)return;const loss=space.gpu?.loss;throw new DOMException(loss?(loss.message||'GPU device was lost: '+loss.reason):'Native scene changed during spline evaluation','AbortError');}
-  async function flush(live=false){await boxTask;if(!dirty&&!timer&&!running){window.frameEngine?.flushReplicaPublication?.();return;}if(isEditing()&&!live){dirty=true;window.frameEngine?.flushReplicaPublication?.();return;}if(running)return running;if(timer){clearTimeout(timer);timer=0;}const engine=window.frameEngine;if(!engine?.scene||!states.size&&!nodes.some(n=>supported.has(n.type)||special.has(n.type)))return;const evaluationSpace=engine.scene;
+  async function flush(live=false){await boxTask;if(!dirty&&!timer&&!running){window.frameEngine?.flushReplicaPublication?.();return;}if(isEditing()&&!live){dirty=true;window.frameEngine?.flushReplicaPublication?.();return;}if(running){if(runningSpace===window.frameEngine?.scene)return running;try{await running;}catch{}if(!dirty&&!timer){window.frameEngine?.flushReplicaPublication?.();return;}}if(timer){clearTimeout(timer);timer=0;}const engine=window.frameEngine;if(!engine?.scene||!states.size&&!nodes.some(n=>supported.has(n.type)||special.has(n.type)))return;const evaluationSpace=engine.scene;runningSpace=evaluationSpace;
     if(engine.restoringSplines)beginColdBuilds();
     running=(async()=>{do{requireEvaluationScene(engine,evaluationSpace);dirty=false;const alive=new Set(nodes.filter(n=>supported.has(n.type)).map(n=>n.id));cageVersions.retain(alive);FrameUnite.retain();let publicationChanged=false;for(const [id,s]of states)if(!alive.has(id)){engine.removeSpline(s.hash);states.delete(id);publicationChanged=true;}
       const seen=new Set(),evaluating=new Set(),pending=new Map(),graph=new Map(),booleanJobs=nodes.filter(n=>n.enabled&&n.type==='boolean').length;let parallel=!!coldBuilds||booleanJobs>1,constructionSerial=Promise.resolve();
@@ -25490,7 +25601,7 @@ window.FrameSpline=(()=>{
         }
       }
       requireEvaluationScene(engine,evaluationSpace);await engine.updateSplineVisibility();requireEvaluationScene(engine,evaluationSpace);if(!drawing&&selectionArea==='objects'&&[...selected].some(id=>supported.has(node(id)?.type)))await frameSelectEngineObjects(false);if(!isEditing()&&publicationChanged)renderTree();
-    }while(dirty);})().finally(()=>{endColdBuilds();running=null;if(dirty)request();});return running;
+    }while(dirty);})().finally(()=>{endColdBuilds();running=null;runningSpace=null;if(dirty&&engine.scene===evaluationSpace)request();});return running;
   }
   // Resolve native cages, retaining occurrence paths instead of authoring duplicate profiles.
   function inputNode(n){return !!n&&(supported.has(n.type)||n.type==='group'||n.type==='instance');}
@@ -35927,7 +36038,7 @@ window.frameEngine=(()=>{
       const {K,T}=FrameHash,before=new Set(records.keys()),library=await read(K.materials,T.ids),assets=await read(K.assets,T.ids),faces=[],uvs=[],tagOwners=new Set(),objectIDs=new Set(objects.map(o=>o.hash)),limit=ids=>ids&&new Set(ids).size===ids.length&&ids.every(id=>id!==K.zero&&!objectIDs.has(id));
       if(library&&!limit(library)||assets&&!limit(assets))throw Error('Invalid HASH material library');const matIDs=new Set(library||[]),assetIDs=new Set(assets||[]);if([...matIDs].some(id=>assetIDs.has(id)))throw Error('Conflicting HASH appearance identifiers');
       const validName=name=>name===undefined||typeof name==='string'&&name.length<=16384&&!name.includes('\0');
-      for(const uid of library||[]){const values=await read(appearanceId(uid,'parameters'),T.float64),name=await read(appearanceId(uid,'name'),T.text),maps=await read(appearanceId(uid,'maps'),T.ids);if(!values||values.length<8||values.slice(0,materialKeys.length).some(n=>!Number.isFinite(n))||values[0]<0||values[0]>360||[1,2,4,5,6].some(i=>values[i]<0||values[i]>100)||values[3]<0||values[7]<0||[8,9,10,11].some(i=>values[i]!==undefined&&(!Number.isInteger(values[i])||values[i]<0||values[i]>4))||values[12]!==undefined&&(!Number.isInteger(values[12])||values[12]<0||values[12]>3)||[13,14,18].some(i=>values[i]!==undefined&&(values[i]<0||values[i]>100))||[17,19].some(i=>{const v=values[i];if(v===undefined)return false;const {min,max}=materialNumericOptions(materialKeys[i]);return v<min||v>max;})||values[16]!==undefined&&![1,-1].includes(values[16])||!validName(name)||maps&&(maps.length<2||maps.slice(0,8).some(id=>id!==K.zero&&!assetIDs.has(id))))throw Error('Invalid HASH material parameters');if(values.length>materialKeys.length)records.set(appearanceId(uid,'parameters'),nativeRecord(appearanceId(uid,'parameters'),T.float64,values.slice(0,materialKeys.length)));if(maps&&maps.length>8)records.set(appearanceId(uid,'maps'),nativeRecord(appearanceId(uid,'maps'),T.ids,maps.slice(0,8)));}
+      for(const uid of library||[]){let values=await read(appearanceId(uid,'parameters'),T.float64);const name=await read(appearanceId(uid,'name'),T.text),maps=await read(appearanceId(uid,'maps'),T.ids);const validOptics=v=>[13,14,18].every(i=>v[i]===undefined||(v[i]>=0&&v[i]<=100))&&[17,19].every(i=>{const x=v[i];if(x===undefined)return true;const {min,max}=materialNumericOptions(materialKeys[i]);return x>=min&&x<=max;});if(values&&values.length===21&&values.every(Number.isFinite)&&!validOptics(values)&&values[17]>=0&&values[17]<=100&&values[18]>=1&&values[18]<=4&&values[19]>=0&&values[19]<=100&&values[20]>=.001&&values[20]<=1e6){values=Float64Array.from([...values.slice(0,17),values[18],Math.max(values[19],Math.min(100,values[17]*2)),values[20]]);records.set(appearanceId(uid,'parameters'),nativeRecord(appearanceId(uid,'parameters'),T.float64,values));}if(!values||values.length<8||values.slice(0,materialKeys.length).some(n=>!Number.isFinite(n))||values[0]<0||values[0]>360||[1,2,4,5,6].some(i=>values[i]<0||values[i]>100)||values[3]<0||values[7]<0||[8,9,10,11].some(i=>values[i]!==undefined&&(!Number.isInteger(values[i])||values[i]<0||values[i]>4))||values[12]!==undefined&&(!Number.isInteger(values[12])||values[12]<0||values[12]>3)||!validOptics(values)||values[16]!==undefined&&![1,-1].includes(values[16])||!validName(name)||maps&&(maps.length<2||maps.slice(0,8).some(id=>id!==K.zero&&!assetIDs.has(id))))throw Error('Invalid HASH material parameters');if(values.length>materialKeys.length)records.set(appearanceId(uid,'parameters'),nativeRecord(appearanceId(uid,'parameters'),T.float64,values.slice(0,materialKeys.length)));if(maps&&maps.length>8)records.set(appearanceId(uid,'maps'),nativeRecord(appearanceId(uid,'maps'),T.ids,maps.slice(0,8)));}
       const assetList=assets||[];
       for(let first=0;first<assetList.length;first+=8){
         await Promise.all(assetList.slice(first,first+8).map(async uid=>{const [path,image]=await Promise.all([read(appearanceId(uid,'path'),T.text),read(appearanceId(uid,'image'),T.bytes)]);if((path!==undefined)===(image!==undefined)||path!==undefined&&(!path||path.length>16384||path.includes('\0')||/^(blob:|javascript:|data:)/i.test(path))||image&&!image.length)throw Error('Invalid HASH texture source');}));
@@ -40879,6 +40990,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(button.disabled||editDrag||editFinishing||undoBusy)return;button.disabled=true;touchActivity();status.hidden=true;status.textContent='';delete canvas.dataset.operationError;selectionGeneration++;orbitGeneration++;pendingWheel=null;
       let sourceMesh=null,newScene=null;const importStart=performance.now(),parts={};
       try{
+        stop();renderStop();await timelineWork;await FrameGeometry.endOutline();try{await window.FrameSpline?.flush();}catch{}
         await clearEdits();let phase=performance.now();let raw=await readBuffer();parts.read=performance.now()-phase;
         phase=performance.now();let input=await parseInWorker(convertBinarySTL,raw);raw=null;parts.convert=performance.now()-phase;canvas.dataset.importBackend=input.backend||'javascript';
         phase=performance.now();const gpu=await getRenderer();await importCleanupPipelines(gpu);parts.setup=performance.now()-phase;await selectionQueue.catch(()=>{});
@@ -42258,8 +42370,8 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           for(const uid of new Set(ids))if(!reused.has(uid))for(const field of ['name','parameters','maps','path','image','material','tags']){const record=plan.records.get(FrameHash.address(uid,field));if(!record||planHashes.has(uid)&&field!=='tags')continue;const value=record.type===T.ids?record.value.map(remap):record.value;putAppearance(mapping.get(uid),field,record.type,value);}
           for(const field of ['materials','assets']){const current=scene.records.get(K[field])?.value||[],extra=(plan.records.get(K[field])?.value||[]).map(remap);if(extra.length)rememberAppearance(K[field],T.ids,[...new Set([...current,...extra])]);}
           plan.appearance.faces=plan.appearance.faces.map(f=>({...f,uid:mapping.get(f.uid),owner:mapping.get(f.owner)}));plan.appearance.uvs=plan.appearance.uvs.map(f=>({...f,uid:mapping.get(f.uid),owner:mapping.get(f.owner)}));
-        }else if(/\.(gltf|glb|3mf|svg|step|stp|dxf)$/i.test(file.name)){
-          data=await (/\.dxf$/i.test(file.name)?decodeDXF(file):/\.(step|stp)$/i.test(file.name)?decodeSTEP(file):/\.svg$/i.test(file.name)?decodeSVG(file):/\.3mf$/i.test(file.name)?decode3MF(file):decodeGLTF(file,options));guard();unwrapSingleImport(data);catalog=await importedCatalog(data);guard();specs=data.objects;preparedImages=frameStageMaterialImages(data.images.filter(Boolean),'best-effort');warmImportedSurfaces(gpu,specs,catalog);for(const o of specs)if(o.raw){o.index=space.meshes.length+created.length;const mesh=await uploadAndCompute(gpu,{...o.raw});created.push(mesh);guard();mesh.hashId=o.hash;}pruneFailedImportImages(data,catalog,await preparedImages.ready);guard();installImportedCatalog(data,catalog);for(const o of specs)if(o.raw)o.tags=importedAppearance(o.raw,created[o.index-space.meshes.length],catalog);
+        }else if(/\.(gltf|glb|3mf|svg|step|stp|dxf|obj)$/i.test(file.name)){
+          data=await (/\.dxf$/i.test(file.name)?decodeDXF(file):/\.(step|stp)$/i.test(file.name)?decodeSTEP(file):/\.svg$/i.test(file.name)?decodeSVG(file):/\.3mf$/i.test(file.name)?decode3MF(file):/\.obj$/i.test(file.name)?decodeOBJ(file,options):decodeGLTF(file,options));guard();unwrapSingleImport(data);catalog=await importedCatalog(data);guard();specs=data.objects;preparedImages=frameStageMaterialImages(data.images.filter(Boolean),'best-effort');warmImportedSurfaces(gpu,specs,catalog);for(const o of specs)if(o.raw){o.index=space.meshes.length+created.length;const mesh=await uploadAndCompute(gpu,{...o.raw});created.push(mesh);guard();mesh.hashId=o.hash;}pruneFailedImportImages(data,catalog,await preparedImages.ready);guard();installImportedCatalog(data,catalog);for(const o of specs)if(o.raw)o.tags=importedAppearance(o.raw,created[o.index-space.meshes.length],catalog);
         }else{
           const raw=await parseInWorker(meshFileParser(file.name),await file.arrayBuffer());guard();const mesh=await uploadAndCompute(gpu,raw);created.push(mesh);guard();const hash=FrameHash.newId(),uid=raw.uv?FrameHash.newId():null;mesh.hashId=hash;specs=[{hash,type:1,index:space.meshes.length,name:file.name.replace(/\.[^.]+$/,''),flags:3,parent:null,tags:uid?[{uid,kind:'uv',params:{}}]:[]}];if(raw.uv)putAppearance(uid,'uv',FrameHash.T.float32,uploadImportedUV(gpu,mesh,raw.uv));
         }
@@ -42307,6 +42419,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
     async function loadHash(file,name=file.name||'scene.hash'){
       const progress=nativeIOStart('Opening HASH…'),started=performance.now(),stages={};let gpu,preparedImages,newMeshes=[],published=false,disposedOld=false;
       try{
+        stop();renderStop();await timelineWork;await FrameGeometry.endOutline();try{await window.FrameSpline?.flush();}catch{}
         await FrameWasmCore.ready;
         const plan=await nativeDecodePlan(file),cooperate=nativePlanningYield();stages.decodeMs=performance.now()-started;if(plan.records.has(FrameHash.K.assets)){preparedImages=stageHashMaterialImages(plan,renderer);if(!scene?.meshes.length)preparedImages?.start?.();}
         if(plan.meshes){
@@ -42713,21 +42826,71 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         if(!triangles)throw Error('Invalid or self-intersecting polygon');return triangles;
     }
     function parseOBJSource(buffer){
-      const source=new TextDecoder().decode(buffer).replace(/\\\r?\n/g,' '),positions=[],texcoords=[],faces=[],uvs=[],map=new Map(),vertices=[];let withUV=null;
+      const source=new TextDecoder().decode(buffer).replace(/\\\r?\n/g,' '),positions=[],texcoords=[],faces=[],uvs=[],map=new Map(),vertices=[],mtllibs=[],ranges=[];let withUV=null,activeMtl=null;
       const index=(value,length)=>{const n=Number(value),i=n<0?length+n:n-1;if(!Number.isInteger(n)||!n||i<0||i>=length)return -1;return i;};
-      for(const raw of source.split(/\r?\n/)){const line=raw.split('#')[0].trim();if(!line)continue;const parts=line.split(/\s+/),kind=parts.shift();if(kind==='v'){const p=parts.slice(0,3).map(Number);positions.push(p.length===3&&p.every(Number.isFinite)?p:null);}else if(kind==='vt'){const uv=parts.slice(0,2).map(Number);texcoords.push(uv.length===2&&uv.every(Number.isFinite)?[uv[0],1-uv[1]]:null);}else if(kind==='f'){
+      for(const raw of source.split(/\r?\n/)){const line=raw.split('#')[0].trim();if(!line)continue;const parts=line.split(/\s+/),kind=parts.shift();if(kind==='mtllib'){const name=line.slice(6).trim();if(name)mtllibs.push(name);}else if(kind==='usemtl'){activeMtl=line.slice(6).trim()||null;}else if(kind==='v'){const p=parts.slice(0,3).map(Number);positions.push(p.length===3&&p.every(Number.isFinite)?p:null);}else if(kind==='vt'){const uv=parts.slice(0,2).map(Number);texcoords.push(uv.length===2&&uv.every(Number.isFinite)?[uv[0],1-uv[1]]:null);}else if(kind==='f'){
         if(parts.length<3)continue;
         const parsed=[];let ok=true;
         for(const part of parts){const fields=part.split('/'),p=index(fields[0],positions.length);if(p<0||!positions[p]){ok=false;break;}const ti=fields[1]?index(fields[1],texcoords.length):-1;parsed.push({p,uv:ti>=0&&texcoords[ti]?texcoords[ti]:null});}
         if(!ok)continue;
         const polygon=parsed.map(({p,uv})=>{if(uv&&!withUV){withUV=true;for(let i=0;i<faces.length*2;i++)uvs.push(0);}let v=map.get(p);if(v===undefined){v=vertices.length/3;map.set(p,v);vertices.push(...positions[p]);}return {v,uv};});
         let triangles;try{triangles=triangulatePolygon(vertices,polygon);}catch{triangles=[];for(let k=1;k+1<polygon.length;k++)if(polygon[0].v!==polygon[k].v&&polygon[k].v!==polygon[k+1].v&&polygon[0].v!==polygon[k+1].v)triangles.push(0,k,k+1);}
+        const triStart=faces.length/3;
         for(const i of triangles){faces.push(polygon[i].v);if(withUV)uvs.push(...(polygon[i].uv||[0,0]));}
-      }}if(!faces.length)throw Error('OBJ has no polygon faces');return {vertices:new Float32Array(vertices),indices:new Uint32Array(faces),uv:withUV?new Float32Array(uvs):null,vertexCount:vertices.length/3,triangleCount:faces.length/3,nativeExact:true};
+        const added=faces.length/3-triStart;
+        if(added>0&&activeMtl){const prev=ranges.at(-1);if(prev&&prev.materialName===activeMtl&&prev.start+prev.count===triStart)prev.count+=added;else ranges.push({start:triStart,count:added,materialName:activeMtl});}
+      }}if(!faces.length)throw Error('OBJ has no polygon faces');return {vertices:new Float32Array(vertices),indices:new Uint32Array(faces),uv:withUV?new Float32Array(uvs):null,vertexCount:vertices.length/3,triangleCount:faces.length/3,nativeExact:true,mtllibs,ranges};
+    }
+    function parseMTLSource(text){
+      const out=new Map();let cur=null;
+      const clamp01=v=>Number.isFinite(v)?Math.max(0,Math.min(1,v)):0;
+      const finish=()=>{if(!cur)return;const rgb=cur.kd.map(clamp01),hi=Math.max(...rgb),lo=Math.min(...rgb),d=hi-lo,l=(hi+lo)/2;let h=0;if(d)h=(hi===rgb[0]?(rgb[1]-rgb[2])/d+(rgb[1]<rgb[2]?6:0):hi===rgb[1]?(rgb[2]-rgb[0])/d+2:(rgb[0]-rgb[1])/d+4)*60;out.set(cur.name,{...frameMaterialDefaults,name:cur.name,h,s:d?d/(1-Math.abs(2*l-1))*100:0,l:l*100,rough:cur.rough*100,metal:cur.metal*100,emm:cur.emm*100,opac:cur.opac*100,bump:0,ior:cur.ior,alphaMode:cur.opac>0?3:1});};
+      for(const raw of text.split(/\r?\n/)){
+        const line=raw.split('#')[0].trim();if(!line)continue;
+        const parts=line.split(/\s+/),kind=parts.shift();
+        if(kind==='newmtl'){finish();const name=line.slice(6).trim();cur=name?{name,kd:[.5,.5,.5],rough:.5,metal:0,emm:0,opac:0,ior:1.5}:null;}
+        else if(!cur)continue;
+        else if(kind==='Kd'&&parts.length>=3)cur.kd=parts.slice(0,3).map(Number);
+        else if(kind==='Ke'&&parts.length>=3)cur.emm=Math.max(0,Math.min(1,Math.max(...parts.slice(0,3).map(v=>Math.max(0,Number(v)||0)))));
+        else if(kind==='d'&&parts.length>=1)cur.opac=clamp01(1-Number(parts[0]));
+        else if(kind==='Tr'&&parts.length>=1)cur.opac=clamp01(Number(parts[0]));
+        else if(kind==='Pr'&&parts.length>=1)cur.rough=clamp01(Number(parts[0]));
+        else if(kind==='Pm'&&parts.length>=1)cur.metal=clamp01(Number(parts[0]));
+        else if(kind==='Ns'&&parts.length>=1){const ns=Math.max(0,Number(parts[0])||0);cur.rough=clamp01(Math.sqrt(2/(ns+2)));}
+        else if(kind==='Ni'&&parts.length>=1){const ni=Number(parts[0]);if(Number.isFinite(ni))cur.ior=Math.max(1,Math.min(4,ni));}
+      }
+      finish();return out;
+    }
+    async function decodeOBJ(file,{files=[],baseURL=null,readResource=null}={}){
+      const raw=await parseInWorker(parseOBJSource,await file.arrayBuffer()),mtlMap=new Map(),materials=[];
+      const readMTL=async uri=>{
+        if(readResource)return readResource(uri);
+        const path=decodeURIComponent(uri).replaceAll('\\','/'),match=files.find(f=>(f.webkitRelativePath||f.name)===path)||files.find(f=>f.name===path.split('/').pop());
+        if(match)return new Uint8Array(await match.arrayBuffer());
+        if(!baseURL)return null;
+        const u=new URL(uri,baseURL);if(u.origin!==location.origin)return null;
+        const r=await fetch(u);if(!r.ok)return null;
+        return new Uint8Array(await r.arrayBuffer());
+      };
+      if(raw.mtllibs?.length){
+        for(const lib of raw.mtllibs){
+          try{const bytes=await readMTL(lib);if(bytes)for(const [k,v]of parseMTLSource(new TextDecoder().decode(bytes)))if(!mtlMap.has(k))mtlMap.set(k,v);}catch{}
+        }
+      }
+      const indexByName=new Map(),ranges=[];
+      for(const r of raw.ranges||[]){
+        const def=mtlMap.get(r.materialName);if(!def)continue;
+        let idx=indexByName.get(r.materialName);if(idx===undefined){idx=materials.length;indexByName.set(r.materialName,idx);materials.push(def);}
+        ranges.push({start:r.start,count:r.count,material:idx});
+      }
+      const uniqueMats=new Set(ranges.map(r=>r.material)),totalTagged=ranges.reduce((s,r)=>s+r.count,0);
+      if(uniqueMats.size===1&&totalTagged===raw.triangleCount){raw.baseMaterial=[...uniqueMats][0];raw.ranges=[];}
+      else raw.ranges=ranges;
+      return {objects:[{hash:FrameHash.newId(),type:1,name:file.name.replace(/\.[^.]+$/,''),parent:null,flags:3,raw}],materials,images:[]};
     }
     async function loadOBJ(file){
       const format=file.name.split('.').pop().toUpperCase(),progress=nativeIOStart('Reading '+format+'…');let mesh,published=false;
-      try{const raw=await parseInWorker(meshFileParser(file.name),await file.arrayBuffer());progress('Uploading '+format+'…');await selectionQueue;await editSerial;await clearEdits();const gpu=await getRenderer();if(scene){disposeScene(scene);scene=null;}mesh=await uploadAndCompute(gpu,raw);FrameAuthorData.invalidateDocument();scene=sceneFromMeshes(gpu,[mesh]);published=true;resetView();const hash=FrameHash.newId(),uid=raw.uv?FrameHash.newId():null;installNativeRecords([{hash,type:1,index:0,name:file.name.replace(/\.[^.]+$/,''),flags:3,tags:uid?[{uid,kind:'uv',params:{}}]:[]}]);if(raw.uv)putAppearance(uid,'uv',FrameHash.T.float32,uploadImportedUV(gpu,mesh,raw.uv));nativeSceneEvent(file.name);nativeSceneStats(file.name);lastImportReport=null;selectionScope='objects';objectSelection=[];selectedMesh=null;selectedMeshes=[];selectionBox=null;metaUndo=[];metaRedo=[];uvEditing=false;await draw();canvas.dataset.ready='true';status.hidden=true;return scene;
+      try{stop();renderStop();await timelineWork;await FrameGeometry.endOutline();try{await window.FrameSpline?.flush();}catch{}const raw=await parseInWorker(meshFileParser(file.name),await file.arrayBuffer());progress('Uploading '+format+'…');await selectionQueue;await editSerial;await clearEdits();const gpu=await getRenderer();if(scene){disposeScene(scene);scene=null;}mesh=await uploadAndCompute(gpu,raw);FrameAuthorData.invalidateDocument();scene=sceneFromMeshes(gpu,[mesh]);published=true;resetView();const hash=FrameHash.newId(),uid=raw.uv?FrameHash.newId():null;installNativeRecords([{hash,type:1,index:0,name:file.name.replace(/\.[^.]+$/,''),flags:3,tags:uid?[{uid,kind:'uv',params:{}}]:[]}]);if(raw.uv)putAppearance(uid,'uv',FrameHash.T.float32,uploadImportedUV(gpu,mesh,raw.uv));nativeSceneEvent(file.name);nativeSceneStats(file.name);lastImportReport=null;selectionScope='objects';objectSelection=[];selectedMesh=null;selectedMeshes=[];selectionBox=null;metaUndo=[];metaRedo=[];uvEditing=false;await draw();canvas.dataset.ready='true';status.hidden=true;return scene;
       }catch(error){if(mesh&&!published)disposeMesh(mesh);throw error;}finally{nativeIOEnd();}
     }
 
@@ -43078,7 +43241,8 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       nativeIOStart('Reading '+file.name.split('.').pop().toUpperCase()+'…');
       const meshes=[];let published=false,preparedImages;
       try{
-        const data=await (/\.dxf$/i.test(file.name)?decodeDXF(file):/\.(step|stp)$/i.test(file.name)?decodeSTEP(file):/\.svg$/i.test(file.name)?decodeSVG(file):/\.3mf$/i.test(file.name)?decode3MF(file):decodeGLTF(file,options));
+        stop();renderStop();await timelineWork;await FrameGeometry.endOutline();try{await window.FrameSpline?.flush();}catch{}
+        const data=await (/\.dxf$/i.test(file.name)?decodeDXF(file):/\.(step|stp)$/i.test(file.name)?decodeSTEP(file):/\.svg$/i.test(file.name)?decodeSVG(file):/\.3mf$/i.test(file.name)?decode3MF(file):/\.obj$/i.test(file.name)?decodeOBJ(file,options):decodeGLTF(file,options));
         const gpu=await getRenderer(),catalog=await importedCatalog(data);unwrapSingleImport(data);
         preparedImages=frameStageMaterialImages(data.images.filter(Boolean),'best-effort');
         warmImportedSurfaces(gpu,data.objects,catalog);
@@ -48473,7 +48637,7 @@ function FramePolygonKernel(d){
       restoreProjectCamera(value){if(value&&validNativeCamera(value)){applyNativeCamera(value);draw(true);}},
       get viewState(){return scene?nativeCamera():null;},get selectionPivot(){return componentPivot&&Array.from(componentPivot);},
       restoreViewState:value=>{if(!scene||nativeIOBusy||drag||boxDrag||editDrag||editFinishing||selectionBusy||wheelBusy||pendingWheel)return false;const v=Array.from(value);if(v.length!==12||v.some(n=>!Number.isFinite(n))||v[2]<=0||v[11]<=0)return false;restoreCamera(v);viewStates[viewIndex]=captureCamera();deferHoverMaps();draw(true,true);return true;},
-      loadFile:(file,options)=>{const p=options?.merge?mergeFile(file,options):/\.hash$/i.test(file.name)?loadHash(file,file.name):/\.(gltf|glb|3mf|svg|step|stp|dxf)$/i.test(file.name)?loadGLTF(file,options):/\.(obj|ply|vtk)$/i.test(file.name)?loadOBJ(file):runImport(file.name,()=>file.arrayBuffer());return options?.fileSource?p:p.then(result=>{frameClearImportNotice();delete canvas.dataset.operationError;return result;},error=>{if(error?.name!=='AbortError')frameImportNotice('Failed to import');throw error;});},
+      loadFile:(file,options)=>{const p=options?.merge?mergeFile(file,options):/\.hash$/i.test(file.name)?loadHash(file,file.name):/\.(gltf|glb|3mf|svg|step|stp|dxf|obj)$/i.test(file.name)?loadGLTF(file,options):/\.(ply|vtk)$/i.test(file.name)?loadOBJ(file):runImport(file.name,()=>file.arrayBuffer());return options?.fileSource?p:p.then(result=>{frameClearImportNotice();delete canvas.dataset.operationError;return result;},error=>{if(error?.name!=='AbortError')frameImportNotice('Failed to import');throw error;});},
       get transforming(){return !!(gizmoSession||coreNumeric||editDrag||motionDrag);},get transformState(){return coreNumeric?.display||coordinateState();},beginNumeric,applyNumeric,finishNumeric,setTransformOptions,autoPivot,rescaleScene,redoEdit:()=>requestHistory(false),
       get gizmoState(){return publicGizmoState(lastGizmoState);},get gizmoStates(){return [...gizmoViewStates.values()].map(publicGizmoState);},get scene(){return scene;},get renderer(){return renderer;},get selectionBusy(){return selectionBusy;},
       get selectedIndices(){return scene?currentSelectionMeshes().map(mesh=>scene.meshes.indexOf(mesh)):[];},

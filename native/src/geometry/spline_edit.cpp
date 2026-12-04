@@ -1901,12 +1901,14 @@ bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
 
     for (u32 si = 0; si < outCage.segments.size(); ++si) {
         const auto& inc = segIncidentFaces[si];
+        const bool isOpenBoundary = (inc.size() < 2);
         bool isHard = (inc.size() != 2);
         if (inc.size() == 2) {
             if (dot(polyNormals[inc[0]], polyNormals[inc[1]]) < creaseCos) isHard = true;
         }
-        outCage.segments[si].hasBoundary = isHard;
-        outCage.segments[si].boundary    = isHard;
+        // Only true open mesh boundaries (inc.size() < 2) carry `boundary = true`; closed interior creases stay `soft = false` without `boundary` (BUG-C010).
+        outCage.segments[si].hasBoundary = isOpenBoundary;
+        outCage.segments[si].boundary    = isOpenBoundary;
         outCage.segments[si].hasSoft     = !isHard;
         outCage.segments[si].soft        = !isHard;
 

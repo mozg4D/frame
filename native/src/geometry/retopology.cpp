@@ -58,7 +58,8 @@ struct SymQuadric {
         const f64 det = a00 * (a11 * a22 - a12 * a12) -
                         a01 * (a01 * a22 - a12 * a02) +
                         a02 * (a01 * a12 - a11 * a02);
-        if (std::abs(det) > 1e-10) {
+        const f64 trace = std::abs(a00) + std::abs(a11) + std::abs(a22);
+        if (trace > 1e-30 && std::abs(det) > trace * trace * trace * 1e-10) {
             const f64 invD = 1.0 / det;
             const f64 c00 =  (a11 * a22 - a12 * a12);
             const f64 c01 = -(a01 * a22 - a12 * a02);
@@ -73,7 +74,7 @@ struct SymQuadric {
                 (c02 * bx + c12 * by + c22 * bz) * invD
             };
             // Sanity bound: reject wild far-away extrapolations on near-degenerate wedges
-            const f64 edgeLen = std::max(length(v1 - v0), 1e-5);
+            const f64 edgeLen = std::max(length(v1 - v0), 1e-12);
             if (length(sol - (v0 + v1) * 0.5) < edgeLen * 2.0) return sol;
         }
         const Vec3d mid = (v0 + v1) * 0.5;
@@ -208,6 +209,37 @@ struct SurfaceProjector {
         }
         return bestPt;
     }
+
+    // Fast exact upper-bound predicate: returns true iff dist(p, mesh)^2 <= maxDistSq
+    bool withinDistSq(Vec3f p, f32 maxDistSq) const {
+        if (nodes.empty()) return true;
+        u32 stack[64];
+        u32 sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0) {
+            const Node& nd = nodes[stack[--sp]];
+            if (boxDistSq(nd.box, p) > maxDistSq) continue;
+            if (nd.count > 0) {
+                for (u32 i = 0; i < nd.count; ++i) {
+                    const Tri& tr = tris[order[nd.first + i]];
+                    const Vec3f q = closestPointOnTri(p, tr.a, tr.b, tr.c);
+                    const Vec3f d = q - p;
+                    if (dot(d, d) <= maxDistSq) return true;
+                }
+            } else {
+                const f32 dl = boxDistSq(nodes[nd.left].box, p);
+                const f32 dr = boxDistSq(nodes[nd.right].box, p);
+                if (dl < dr) {
+                    if (dr <= maxDistSq && sp < 63) stack[sp++] = nd.right;
+                    if (dl <= maxDistSq && sp < 63) stack[sp++] = nd.left;
+                } else {
+                    if (dl <= maxDistSq && sp < 63) stack[sp++] = nd.left;
+                    if (dr <= maxDistSq && sp < 63) stack[sp++] = nd.right;
+                }
+            }
+        }
+        return false;
+    }
 };
 
 } // namespace
@@ -246,7 +278,8 @@ bool retopologizeQem(const CanonicalMesh& input,
         u32        version   = 0;
         bool       alive     = true;
         bool       locked    = false;
-        std::vector<u32> tris;
+        std::vector<u32>   tris;
+        std::vector<Vec3f> origSamples;
     };
     struct QTri {
         u32  v[3]{};
@@ -254,18 +287,30 @@ bool retopologizeQem(const CanonicalMesh& input,
         bool alive   = true;
     };
 
+    const bool useMaxDev = (params.maxDeviation > 1e-12);
+    SurfaceProjector origBvh{};
+    if (useMaxDev) origBvh.build(input);
+
     std::vector<QVert> verts(nv);
     const bool hasUvs = (input.uvs.size() == input.positions.size());
     for (u32 v = 0; v < nv; ++v) {
         const Vec3f& p = topo.logicalPositions[v];
         verts[v].pos = {p.x, p.y, p.z};
+        if (useMaxDev) verts[v].origSamples.push_back(p);
         if (hasUvs && !topo.logicalToAliases[v].empty()) {
             verts[v].uv = input.uvs[topo.logicalToAliases[v][0]];
         }
     }
 
+    // Scale-invariant area normalization so 1 mm and 100 m meshes behave identically (BUG-C026)
+    const f64 meshScale = std::max<f64>(static_cast<f64>(input.sphere.r), 1e-9);
+    const f64 minArea2  = std::max(1e-24, meshScale * meshScale * 1e-16);
+
     std::vector<QTri> tris(origTriCount);
     std::vector<Vec3d> faceNormals(origTriCount);
+    std::vector<f64>   triAreas(origTriCount, 0.0);
+    f64 totalArea = 0.0;
+    u32 validTriCount = 0;
     for (u32 t = 0; t < origTriCount; ++t) {
         const u32 a = topo.vertToLogical[input.indices[t * 3 + 0]];
         const u32 b = topo.vertToLogical[input.indices[t * 3 + 1]];
@@ -276,11 +321,20 @@ bool retopologizeQem(const CanonicalMesh& input,
 
         const Vec3d cr = cross(verts[b].pos - verts[a].pos, verts[c].pos - verts[a].pos);
         const f64 area2 = length(cr);
-        if (area2 < 1e-14) { tris[t].alive = false; continue; }
-        const Vec3d n = cr * (1.0 / area2);
-        faceNormals[t] = n;
+        if (area2 < minArea2) { tris[t].alive = false; continue; }
+        faceNormals[t] = cr * (1.0 / area2);
+        triAreas[t]    = area2 * 0.5;
+        totalArea     += triAreas[t];
+        ++validTriCount;
+    }
+    const f64 avgArea    = (validTriCount > 0) ? std::max(totalArea / static_cast<f64>(validTriCount), minArea2) : 1.0;
+    const f64 invAvgArea = 1.0 / avgArea;
+    for (u32 t = 0; t < origTriCount; ++t) {
+        if (!tris[t].alive) continue;
+        const u32 a = tris[t].v[0], b = tris[t].v[1], c = tris[t].v[2];
+        const Vec3d& n = faceNormals[t];
         const f64 d = -dot(n, verts[a].pos);
-        const SymQuadric q = SymQuadric::fromPlane(n.x, n.y, n.z, d, area2 * 0.5);
+        const SymQuadric q = SymQuadric::fromPlane(n.x, n.y, n.z, d, triAreas[t] * invAvgArea);
         verts[a].quadric += q;
         verts[b].quadric += q;
         verts[c].quadric += q;
@@ -297,7 +351,7 @@ bool retopologizeQem(const CanonicalMesh& input,
             nbSum[e.a] = nbSum[e.a] + verts[e.b].pos; nbCnt[e.a]++;
             nbSum[e.b] = nbSum[e.b] + verts[e.a].pos; nbCnt[e.b]++;
         }
-        const f64 invScale = 1.0 / std::max(static_cast<f64>(input.sphere.r), 1e-4);
+        const f64 invScale = 1.0 / meshScale;
         for (u32 v = 0; v < nv; ++v) {
             if (nbCnt[v] == 0) continue;
             const Vec3d lap = (nbSum[v] * (1.0 / static_cast<f64>(nbCnt[v]))) - verts[v].pos;
@@ -313,6 +367,10 @@ bool retopologizeQem(const CanonicalMesh& input,
         const auto& e   = topo.uniqueEdges[ei];
         const auto& inc = topo.edgeIncidentTris[ei];
         const bool isBoundary = (inc.size() == 1);
+        if (isBoundary && params.lockBoundaryVertices) {
+            verts[e.a].locked = true;
+            verts[e.b].locked = true;
+        }
         bool isCrease = false;
         if (params.preserveHardEdges && inc.size() == 2 && tris[inc[0]].alive && tris[inc[1]].alive) {
             if (dot(faceNormals[inc[0]], faceNormals[inc[1]]) < cosCrease) isCrease = true;
@@ -323,7 +381,7 @@ bool retopologizeQem(const CanonicalMesh& input,
             const Vec3d fN = tris[inc[0]].alive ? faceNormals[inc[0]] : Vec3d{0.0, 1.0, 0.0};
             const Vec3d wallN = normalize(cross(eDir, fN));
             const f64 d = -dot(wallN, verts[e.a].pos);
-            const f64 weight = isBoundary ? (eLen * eLen * 40.0) : (eLen * eLen * 12.0);
+            const f64 weight = (eLen * eLen * invAvgArea) * (isBoundary ? 40.0 : 12.0);
             const SymQuadric pq = SymQuadric::fromPlane(wallN.x, wallN.y, wallN.z, d, weight);
             verts[e.a].quadric += pq;
             verts[e.b].quadric += pq;
@@ -342,9 +400,13 @@ bool retopologizeQem(const CanonicalMesh& input,
 
     auto pushEdge = [&](u32 a, u32 b) {
         if (a == b || !verts[a].alive || !verts[b].alive) return;
+        if (verts[a].locked && verts[b].locked) return;
         if (a > b) std::swap(a, b);
         const SymQuadric q = verts[a].quadric + verts[b].quadric;
-        const Vec3d opt = q.optimalPosition(verts[a].pos, verts[b].pos);
+        Vec3d opt{};
+        if (verts[a].locked)      opt = verts[a].pos;
+        else if (verts[b].locked) opt = verts[b].pos;
+        else                      opt = q.optimalPosition(verts[a].pos, verts[b].pos);
         const f64 cost = std::max(0.0, q.evaluate(opt));
         pq.push({cost, a, b, verts[a].version, verts[b].version, opt});
     };
@@ -354,6 +416,7 @@ bool retopologizeQem(const CanonicalMesh& input,
     u32 liveTris = 0;
     for (const auto& tr : tris) if (tr.alive) ++liveTris;
 
+    // Scale-invariant normal-flip & sliver guard (BUG-C026)
     auto wouldFlipNormal = [&](u32 movedV, u32 keepV, Vec3d newPos) -> bool {
         for (u32 ti : verts[movedV].tris) {
             const auto& tr = tris[ti];
@@ -367,34 +430,176 @@ bool retopologizeQem(const CanonicalMesh& input,
             const Vec3d newB = (tr.v[1] == movedV) ? newPos : oldB;
             const Vec3d newC = (tr.v[2] == movedV) ? newPos : oldC;
             const Vec3d newN = cross(newB - newA, newC - newA);
-            if (dot(oldN, newN) <= 1e-12) return true;
+            const f64 oldL = length(oldN);
+            const f64 newL = length(newN);
+            if (newL <= oldL * 1e-4 || newL <= minArea2) return true;
+            if (dot(oldN, newN) <= oldL * newL * 0.2) return true;
         }
         return false;
     };
 
-    const f64 maxDevSq = (params.maxDeviation > 1e-8) ? (params.maxDeviation * params.maxDeviation) : 0.0;
+    // Strict topological Link Condition guard so edge collapses never create non-manifold edges or pinched shells (BUG-C014)
+    auto violatesLinkCondition = [&](u32 a, u32 b) -> bool {
+        u32 sharedTris = 0;
+        std::vector<u32> nbsA, nbsB;
+        nbsA.reserve(verts[a].tris.size() * 2);
+        nbsB.reserve(verts[b].tris.size() * 2);
+        for (u32 ti : verts[a].tris) {
+            const auto& tr = tris[ti];
+            if (!tr.alive) continue;
+            if (tr.v[0] == b || tr.v[1] == b || tr.v[2] == b) ++sharedTris;
+            for (int k = 0; k < 3; ++k) {
+                const u32 v = tr.v[k];
+                if (v != a && v != b) nbsA.push_back(v);
+            }
+        }
+        if (sharedTris != 1u && sharedTris != 2u) return true;
+        for (u32 ti : verts[b].tris) {
+            const auto& tr = tris[ti];
+            if (!tr.alive) continue;
+            for (int k = 0; k < 3; ++k) {
+                const u32 v = tr.v[k];
+                if (v != a && v != b) nbsB.push_back(v);
+            }
+        }
+        std::sort(nbsA.begin(), nbsA.end());
+        nbsA.erase(std::unique(nbsA.begin(), nbsA.end()), nbsA.end());
+        std::sort(nbsB.begin(), nbsB.end());
+        nbsB.erase(std::unique(nbsB.begin(), nbsB.end()), nbsB.end());
+        if (nbsA.size() <= 2u && nbsB.size() <= 2u) return true; // Prevent collapsing a tetrahedron into double faces
+
+        u32 commonNbs = 0;
+        size_t ia = 0, ib = 0;
+        while (ia < nbsA.size() && ib < nbsB.size()) {
+            if (nbsA[ia] < nbsB[ib]) ++ia;
+            else if (nbsB[ib] < nbsA[ia]) ++ib;
+            else { ++commonNbs; ++ia; ++ib; }
+        }
+        if (commonNbs != sharedTris) return true;
+
+        if (sharedTris == 2u) {
+            auto isVertOnBoundary = [&](u32 v) -> bool {
+                std::vector<u32> edgeNbs;
+                edgeNbs.reserve(verts[v].tris.size() * 2);
+                for (u32 ti : verts[v].tris) {
+                    const auto& tr = tris[ti];
+                    if (!tr.alive) continue;
+                    for (int k = 0; k < 3; ++k) {
+                        if (tr.v[k] != v) edgeNbs.push_back(tr.v[k]);
+                    }
+                }
+                std::sort(edgeNbs.begin(), edgeNbs.end());
+                for (size_t i = 0; i < edgeNbs.size(); ) {
+                    size_t j = i + 1;
+                    while (j < edgeNbs.size() && edgeNbs[j] == edgeNbs[i]) ++j;
+                    if ((j - i) == 1u) return true;
+                    i = j;
+                }
+                return false;
+            };
+            if (isVertOnBoundary(a) && isVertOnBoundary(b)) return true;
+        }
+        return false;
+    };
+
+    // Exact bidirectional model-space surface deviation guard (BUG-C014)
+    const f32 maxDevSqF = useMaxDev ? static_cast<f32>(params.maxDeviation * params.maxDeviation) : 0.0f;
+    auto exceedsMaxDeviation = [&](u32 a, u32 b, Vec3d newPos) -> bool {
+        if (!useMaxDev) return false;
+        const Vec3f newPf = newPos.toFloat();
+        if (!origBvh.withinDistSq(newPf, maxDevSqF)) return true;
+
+        struct TriPts { Vec3f p0, p1, p2; };
+        std::vector<TriPts> ring;
+        std::vector<u32>    ringNbs;
+        ring.reserve(verts[a].tris.size() + verts[b].tris.size());
+        ringNbs.reserve((verts[a].tris.size() + verts[b].tris.size()) * 2);
+        auto collectRing = [&](u32 v, u32 other) {
+            for (u32 ti : verts[v].tris) {
+                const auto& tr = tris[ti];
+                if (!tr.alive) continue;
+                if (tr.v[0] == other || tr.v[1] == other || tr.v[2] == other) continue;
+                const Vec3f p0 = (tr.v[0] == v) ? newPf : verts[tr.v[0]].pos.toFloat();
+                const Vec3f p1 = (tr.v[1] == v) ? newPf : verts[tr.v[1]].pos.toFloat();
+                const Vec3f p2 = (tr.v[2] == v) ? newPf : verts[tr.v[2]].pos.toFloat();
+                ring.push_back({p0, p1, p2});
+                for (int k = 0; k < 3; ++k) {
+                    if (tr.v[k] != v) ringNbs.push_back(tr.v[k]);
+                }
+            }
+        };
+        collectRing(a, b);
+        collectRing(b, a);
+        if (ring.empty()) return false;
+
+        // Reverse check first (pure local 1-ring math, no BVH)
+        auto checkOrigSamples = [&](const std::vector<Vec3f>& samples) -> bool {
+            for (const Vec3f& sp : samples) {
+                f32 bestD2 = std::numeric_limits<f32>::max();
+                for (const auto& rt : ring) {
+                    const Vec3f cp = SurfaceProjector::closestPointOnTri(sp, rt.p0, rt.p1, rt.p2);
+                    const Vec3f dd = cp - sp;
+                    const f32 d2 = dot(dd, dd);
+                    if (d2 < bestD2) bestD2 = d2;
+                }
+                if (bestD2 > maxDevSqF) return true;
+            }
+            return false;
+        };
+        if (checkOrigSamples(verts[a].origSamples) || checkOrigSamples(verts[b].origSamples)) return true;
+
+        // Forward check: surviving triangle centroids and spoke midpoints -> original surface BVH
+        for (const auto& rt : ring) {
+            const Vec3f cen = (rt.p0 + rt.p1 + rt.p2) * (1.0f / 3.0f);
+            if (!origBvh.withinDistSq(cen, maxDevSqF)) return true;
+        }
+        std::sort(ringNbs.begin(), ringNbs.end());
+        ringNbs.erase(std::unique(ringNbs.begin(), ringNbs.end()), ringNbs.end());
+        for (u32 nb : ringNbs) {
+            const Vec3f mid = (newPf + verts[nb].pos.toFloat()) * 0.5f;
+            if (!origBvh.withinDistSq(mid, maxDevSqF)) return true;
+        }
+        return false;
+    };
+
     while (liveTris > targetTris && !pq.empty()) {
         const EdgeCandidate cand = pq.top();
         pq.pop();
         const u32 a = cand.a, b = cand.b;
         if (!verts[a].alive || !verts[b].alive) continue;
+        if (verts[a].locked && verts[b].locked) continue;
         if (verts[a].version != cand.verA || verts[b].version != cand.verB) continue;
-        // Enforce explicit CurvatureTag geometric deviation bound!
-        if (maxDevSq > 0.0) {
-            const f64 invCurv = 1.0 / std::max(0.5 * (verts[a].curvScale + verts[b].curvScale), 1.0);
-            const f64 rawErr  = cand.cost * invCurv;
-            if (rawErr > maxDevSq) break; // Priority queue is sorted ascending -> remaining collapses also exceed maxDeviation
-        }
+        if (violatesLinkCondition(a, b)) continue;
         if (wouldFlipNormal(a, b, cand.targetPos) || wouldFlipNormal(b, a, cand.targetPos)) continue;
+        if (exceedsMaxDeviation(a, b, cand.targetPos)) continue;
 
         // Collapse b -> a
         const f64 lenAB = length(verts[b].pos - verts[a].pos);
-        const f32 tUv = (lenAB > 1e-10) ? static_cast<f32>(std::clamp(length(cand.targetPos - verts[a].pos) / lenAB, 0.0, 1.0)) : 0.5f;
+        const f32 tUv = (lenAB > 1e-12) ? static_cast<f32>(std::clamp(length(cand.targetPos - verts[a].pos) / lenAB, 0.0, 1.0)) : 0.5f;
         verts[a].pos = cand.targetPos;
-        verts[a].uv  = verts[a].uv + (verts[b].uv - verts[a].uv) * tUv;
+        if (verts[b].locked) {
+            verts[a].locked = true;
+            verts[a].uv     = verts[b].uv;
+        } else if (!verts[a].locked) {
+            verts[a].uv = verts[a].uv + (verts[b].uv - verts[a].uv) * tUv;
+        }
         verts[a].quadric += verts[b].quadric;
         verts[a].version++;
         verts[b].alive = false;
+        if (useMaxDev) {
+            auto& dst = verts[a].origSamples;
+            dst.insert(dst.end(), verts[b].origSamples.begin(), verts[b].origSamples.end());
+            verts[b].origSamples.clear();
+            if (dst.size() > 64u) {
+                std::vector<Vec3f> slim;
+                slim.reserve(64u);
+                const size_t stride = dst.size() / 64u;
+                for (size_t i = 0; i < dst.size() && slim.size() < 64u; i += std::max<size_t>(1, stride)) {
+                    slim.push_back(dst[i]);
+                }
+                dst = std::move(slim);
+            }
+        }
 
         // Remap b's triangles to a and remove degenerate triangles
         for (u32 ti : verts[b].tris) {
@@ -508,9 +713,10 @@ bool retopologizeSelectedFaces(const CanonicalMesh& input,
     }
     sub.recomputeBounds();
 
-    // Simplify selected submesh with preserveBoundary=true so perimeter seam vertices stay fixed!
+    // Simplify selected submesh with lockBoundaryVertices=true so perimeter seam vertices stay bit-identical!
     RetopoParams subP = params;
-    subP.preserveBoundary = true;
+    subP.preserveBoundary     = true;
+    subP.lockBoundaryVertices = true;
     CanonicalMesh simplifiedSub{};
     if (!retopologizeQem(sub, subP, simplifiedSub) || simplifiedSub.indices.empty()) {
         return false;

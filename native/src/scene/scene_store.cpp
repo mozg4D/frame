@@ -4,12 +4,44 @@
 #include "geometry/spline_edit.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#ifndef __EMSCRIPTEN__
+#include <random>
+#endif
 #include <unordered_set>
 
 namespace frame {
 
 namespace {
+
+u64 splitMix64(u64 x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+u64 initialEntropySeed(const void* selfPtr) {
+    static std::atomic<u64> sStoreCounter{1};
+    const u64 seq = sStoreCounter.fetch_add(1, std::memory_order_relaxed);
+    const u64 clk = static_cast<u64>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    const u64 sys = static_cast<u64>(std::chrono::system_clock::now().time_since_epoch().count());
+    u64 ent = splitMix64(clk ^ (sys * 0x9E3779B97F4A7C15ull) ^
+                         static_cast<u64>(reinterpret_cast<std::uintptr_t>(selfPtr)) ^ (seq << 32));
+#ifndef __EMSCRIPTEN__
+    try {
+        std::random_device rd;
+        const u64 r0 = static_cast<u64>(rd());
+        const u64 r1 = static_cast<u64>(rd());
+        ent = splitMix64(ent ^ (r0 | (r1 << 32)));
+    } catch (...) {
+    }
+#endif
+    return ent ? ent : 1ull;
+}
 
 bool mat4dAlmostEqual(const Mat4d& a, const Mat4d& b, f64 eps = 1e-11) {
     for (int i = 0; i < 16; ++i) {
@@ -74,6 +106,19 @@ u64 HistoryEntry::approxBytes() const {
         }, op);
     }
     return total;
+}
+
+SceneStore::SceneStore() : nextGuidSeed_(initialEntropySeed(this)) {}
+
+Guid128 SceneStore::allocateFreshGuid() {
+    for (u32 guard = 0; guard < 1024u; ++guard) {
+        const u64 s = splitMix64(nextGuidSeed_++);
+        const Guid128 g = Guid128::fromSeed(s);
+        if (g.isValid() && !guidMap_.contains(g) && !materialGuidMap_.contains(g) && !assetGuidMap_.contains(g)) {
+            return g;
+        }
+    }
+    return Guid128::fromSeed(splitMix64(nextGuidSeed_++));
 }
 
 // =============================================================================
@@ -268,6 +313,7 @@ void SceneStore::clear() {
     curvatureTags_.clear();
     materialTags_.clear();
     entityErrors_.clear();
+    opaqueObjectParams_.clear();
     doc_.reset();
     authorData_.clear();
     fields_.clear();
@@ -301,6 +347,7 @@ void SceneStore::clear() {
     ++transformRevision_;
     ++visibilityRevision_;
     ++lightRevision_;
+    ++documentGeneration_;
 }
 
 void SceneStore::clearMaterials() {
@@ -313,7 +360,7 @@ void SceneStore::clearMaterials() {
 
 u32 SceneStore::addTextureAsset(TextureAssetRecord asset) {
     if (!asset.uid.isValid()) {
-        asset.uid = Guid128::fromSeed(0x4153534554000000ull ^ (nextGuidSeed_++));
+        asset.uid = allocateFreshGuid();
     }
     if (auto it = assetGuidMap_.find(asset.uid); it != assetGuidMap_.end()) {
         textureAssets_[it->second] = std::move(asset);
@@ -334,7 +381,7 @@ u32 SceneStore::findTextureAssetByGuid(Guid128 guid) const {
 
 u32 SceneStore::addMaterial(MaterialRecord mat) {
     if (!mat.uid.isValid()) {
-        mat.uid = Guid128::fromSeed(0x4D41545249414C00ull ^ (nextGuidSeed_++));
+        mat.uid = allocateFreshGuid();
     }
     if (auto it = materialGuidMap_.find(mat.uid); it != materialGuidMap_.end()) {
         materials_[it->second] = std::move(mat);
@@ -864,7 +911,7 @@ u32 SceneStore::findMaterialByGuid(Guid128 guid) const {
 EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     const u32 slot = static_cast<u32>(entityIds_.size());
     const EntityId id = handles_.allocate(slot);
-    const Guid128 guid = desc.guid.isValid() ? desc.guid : Guid128::fromSeed(nextGuidSeed_++);
+    const Guid128 guid = (desc.guid.isValid() && !guidMap_.contains(desc.guid)) ? desc.guid : allocateFreshGuid();
 
     u32 parentSlot = kInvalidU32;
     u16 depth = 0;
@@ -1008,6 +1055,7 @@ void SceneStore::destroyEntity(EntityId id) {
     curvatureTags_.erase(id.raw);
     materialTags_.erase(id.raw);
     entityErrors_.erase(id.raw);
+    opaqueObjectParams_.erase(id.raw);
     if (lightParams_.erase(id.raw) > 0) ++lightRevision_;
     if (splineData_.erase(id.raw) > 0 || splinePatchParams_.erase(id.raw) > 0 ||
         extrudeParams_.erase(id.raw) > 0 || latheParams_.erase(id.raw) > 0 ||
@@ -1115,6 +1163,29 @@ void SceneStore::setLocalTransform(EntityId id, const Mat4d& local) {
     markDirtySlot(slot);
     if (kinds_[slot] == EntityKind::Light) ++lightRevision_;
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
+    // Moving a descendant of a CAD generator (SplinePatch/Extrude/Lathe/Sweep/Boolean/Unite) or an
+    // Instance source used by one immediately dirties CAD evaluation (BUG-C025) without hurting 500k scenes.
+    if (hasCadGenerators()) {
+        bool affectsCad = false;
+        u32 cur = parentSlots_[slot];
+        u32 guard = 0;
+        while (cur != kInvalidU32 && cur < kinds_.size() && guard++ < 64u) {
+            const EntityKind pk = kinds_[cur];
+            if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude || pk == EntityKind::Lathe ||
+                pk == EntityKind::Sweep || pk == EntityKind::Boolean || pk == EntityKind::Unite) {
+                affectsCad = true;
+                break;
+            }
+            cur = parentSlots_[cur];
+        }
+        if (!affectsCad && !instanceParams_.empty()) {
+            const Guid128 g = guids_[slot];
+            for (const auto& [instRaw, ip] : instanceParams_) {
+                if (ip.sourceGuid == g) { affectsCad = true; break; }
+            }
+        }
+        if (affectsCad) ++cadGeneratorRevision_;
+    }
     ++transformRevision_;
 }
 
@@ -3406,11 +3477,18 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             }
         }
 
-        // Apply active MorphTag on polygon meshes or splines
+        // Apply active MorphTag on polygon meshes or splines (including SplinePatch with editable child Spline!)
         if (auto* mt = morphTag(id); mt && mt->enabled && !mt->poses.empty()) {
             if (mt->isSplineDomain) {
-                if (auto* sd = splineDataMut(id)) {
+                if (auto* sd = splineDataMut(id); sd && !sd->cage.vertices.empty()) {
                     mt->evaluateSpline(sd->cage);
+                } else if (kinds_[i] == EntityKind::SplinePatch) {
+                    for (EntityId child : childrenOf(id)) {
+                        if (auto* csd = splineDataMut(child); csd && !csd->cage.vertices.empty()) {
+                            mt->evaluateSpline(csd->cage);
+                            break;
+                        }
+                    }
                 }
             } else if (meshIndices_[i] != kInvalidU32 && meshIndices_[i] < meshes.size()) {
                 if (mt->evaluatePolygon(meshes[meshIndices_[i]])) {
@@ -4297,7 +4375,7 @@ void SceneStore::packGpuSlot(u32 slot, GpuInstanceData& dst) const {
             effFlags |= (ct->mode == CurvatureMode::Gaussian) ? kEntityCurvatureGaussian : kEntityCurvatureBend;
         }
     }
-    const u32 matId = materialIds_[slot];
+    const u32 matId = effectiveMaterialId(entityIds_[slot]);
     if (matId != kInvalidU32 && matId < materials_.size()) {
         dst.flagsAndMaterial =
             static_cast<u32>(effFlags | kEntityUseMaterialId) |

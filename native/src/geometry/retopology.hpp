@@ -14,6 +14,7 @@ struct RetopoParams {
     f64  smoothRadius      = 0.0;   // Optional physical smoothing radius (scene units)
     bool preserveHardEdges = true;  // Strong plane penalty along edges > creaseAngleDeg
     bool preserveBoundary  = true;  // Strong plane penalty along open mesh boundary edges
+    bool lockBoundaryVertices = false; // Hard-pin open boundary vertices (used by selected-face retopology)
     u32  smoothIterations  = 0;     // Optional post-retopo Taubin volume-preserving smooth passes
 };
 

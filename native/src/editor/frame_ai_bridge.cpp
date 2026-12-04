@@ -342,20 +342,76 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
     }
 }
 
-bool isValidRefToken(const JsonVal& v, size_t currentIndex) {
-    if (v.kind != JsonVal::Kind::String || !v.sVal.starts_with("$ref:")) return false;
-    const std::string_view spec = std::string_view(v.sVal).substr(5);
-    const size_t dot = spec.find('.');
-    const std::string idxStr(spec.substr(0, dot));
+bool extractRefSpec(const JsonVal& v, std::string_view& outSpec) {
+    if (v.kind == JsonVal::Kind::String && v.sVal.starts_with("$ref:")) {
+        outSpec = std::string_view(v.sVal).substr(5);
+        return true;
+    }
+    if (v.kind == JsonVal::Kind::Object && v.oVal.size() == 1u &&
+        v.oVal[0].first == "$ref" && v.oVal[0].second.kind == JsonVal::Kind::String) {
+        outSpec = v.oVal[0].second.sVal;
+        if (outSpec.starts_with("$ref:")) outSpec.remove_prefix(5);
+        return true;
+    }
+    return false;
+}
+
+bool resolveRefTargetIndex(std::string_view target,
+                           size_t currentIndex,
+                           const std::unordered_map<std::string, size_t>* aliases,
+                           size_t& outIdx) {
+    if (target.empty()) return false;
+    if (aliases) {
+        if (auto it = aliases->find(std::string(target)); it != aliases->end() && it->second < currentIndex) {
+            outIdx = it->second;
+            return true;
+        }
+    }
+    const std::string idxStr(target);
     char* endP = nullptr;
     const long idx = std::strtol(idxStr.c_str(), &endP, 10);
-    return endP && endP != idxStr.c_str() && *endP == '\0' && idx >= 0 && static_cast<size_t>(idx) < currentIndex;
+    if (endP && endP != idxStr.c_str() && *endP == '\0' && idx >= 0 && static_cast<size_t>(idx) < currentIndex) {
+        outIdx = static_cast<size_t>(idx);
+        return true;
+    }
+    return false;
+}
+
+bool validateRefsRecursive(const JsonVal& v,
+                           size_t callIdx,
+                           const std::unordered_map<std::string, size_t>& aliases,
+                           bool& outFoundRef,
+                           std::string& outErr) {
+    std::string_view spec;
+    if (extractRefSpec(v, spec)) {
+        outFoundRef = true;
+        const size_t dot = spec.find('.');
+        const std::string_view target = (dot == std::string_view::npos) ? spec : spec.substr(0, dot);
+        size_t idx = 0;
+        if (!resolveRefTargetIndex(target, callIdx, &aliases, idx)) {
+            outErr = "Batch item " + std::to_string(callIdx) + ": invalid $ref '" + std::string(spec) + "'";
+            return false;
+        }
+        return true;
+    }
+    if (v.kind == JsonVal::Kind::Array) {
+        for (const auto& el : v.aVal) {
+            if (!validateRefsRecursive(el, callIdx, aliases, outFoundRef, outErr)) return false;
+        }
+    } else if (v.kind == JsonVal::Kind::Object) {
+        for (const auto& [k, val] : v.oVal) {
+            (void)k;
+            if (!validateRefsRecursive(val, callIdx, aliases, outFoundRef, outErr)) return false;
+        }
+    }
+    return true;
 }
 
 bool preflightBatchCall(const JsonVal& callObj,
                         size_t callIdx,
                         const CommandBus& bus,
                         const SceneStore& scene,
+                        std::unordered_map<std::string, size_t>& aliases,
                         std::string& outErr) {
     if (callObj.kind != JsonVal::Kind::Object) {
         outErr = "Batch item " + std::to_string(callIdx) + " must be a JSON object";
@@ -376,6 +432,16 @@ bool preflightBatchCall(const JsonVal& callObj,
         outErr = "Batch item " + std::to_string(callIdx) + ": unknown tool '" + toolName + "'";
         return false;
     }
+    if (const JsonVal* asV = callObj.find("as")) {
+        if (asV->kind != JsonVal::Kind::String || asV->sVal.empty()) {
+            outErr = "Batch item " + std::to_string(callIdx) + ": 'as' must be a non-empty string";
+            return false;
+        }
+        if (aliases.contains(asV->sVal)) {
+            outErr = "Batch item " + std::to_string(callIdx) + ": duplicate batch alias '" + asV->sVal + "'";
+            return false;
+        }
+    }
     const JsonVal* argsV = callObj.find("args");
     if (argsV && argsV->kind != JsonVal::Kind::Object) {
         outErr = "Batch item " + std::to_string(callIdx) + ": 'args' must be a JSON object";
@@ -392,26 +458,9 @@ bool preflightBatchCall(const JsonVal& callObj,
                 outErr = "Batch item " + std::to_string(callIdx) + ": unknown parameter '" + k + "' for tool '" + toolName + "'";
                 return false;
             }
-            if (v.kind == JsonVal::Kind::String && v.sVal.starts_with("$ref:")) {
-                if (!isValidRefToken(v, callIdx)) {
-                    outErr = "Batch item " + std::to_string(callIdx) + ": invalid $ref '" + v.sVal + "'";
-                    return false;
-                }
-                continue;
-            }
-            if (v.kind == JsonVal::Kind::Array) {
-                bool hasRef = false;
-                for (const auto& el : v.aVal) {
-                    if (el.kind == JsonVal::Kind::String && el.sVal.starts_with("$ref:")) {
-                        if (!isValidRefToken(el, callIdx)) {
-                            outErr = "Batch item " + std::to_string(callIdx) + ": invalid $ref in array '" + el.sVal + "'";
-                            return false;
-                        }
-                        hasRef = true;
-                    }
-                }
-                if (hasRef) continue;
-            }
+            bool hasRef = false;
+            if (!validateRefsRecursive(v, callIdx, aliases, hasRef, outErr)) return false;
+            if (hasRef) continue;
             // Note: EntityId/EntityList values referencing entities created earlier in the batch cannot be resolved until runtime if referenced by name,
             // so only validate structural JSON kind for EntityId/EntityList during preflight if resolution fails on a non-empty scene.
             CommandArg converted{};
@@ -433,13 +482,17 @@ bool preflightBatchCall(const JsonVal& callObj,
             return false;
         }
     }
+    if (const JsonVal* asV = callObj.find("as"); asV && asV->kind == JsonVal::Kind::String && !asV->sVal.empty()) {
+        aliases[asV->sVal] = callIdx;
+    }
     return true;
 }
 
 CommandResult invokeToolFromJson(const JsonVal& callObj,
                                  CommandBus& bus,
                                  SceneStore& scene,
-                                 const std::vector<CommandResult>* prevResults = nullptr) {
+                                 const std::vector<CommandResult>* prevResults = nullptr,
+                                 const std::unordered_map<std::string, size_t>* aliases = nullptr) {
     const JsonVal* toolV = callObj.find("tool");
     if (!toolV) toolV = callObj.find("name");
     if (!toolV || toolV->kind != JsonVal::Kind::String || toolV->sVal.empty()) {
@@ -454,29 +507,28 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
         return {false, "Unknown tool: " + toolName};
     }
 
-    auto resolveRefVal = [&](const JsonVal& v, JsonVal& outResolved) -> bool {
-        if (!prevResults || v.kind != JsonVal::Kind::String || !v.sVal.starts_with("$ref:")) return false;
-        const std::string_view spec = std::string_view(v.sVal).substr(5);
-        size_t dot = spec.find('.');
-        const std::string idxStr(spec.substr(0, dot));
-        const std::string_view field = (dot == std::string_view::npos) ? std::string_view{} : spec.substr(dot + 1);
-        char* endP = nullptr;
-        const long idx = std::strtol(idxStr.c_str(), &endP, 10);
-        if (!endP || endP == idxStr.c_str() || idx < 0 || static_cast<size_t>(idx) >= prevResults->size()) {
-            return false;
-        }
-        const CommandResult& prev = (*prevResults)[static_cast<size_t>(idx)];
+    auto resolveSingleRef = [&](std::string_view spec, JsonVal& outResolved) -> bool {
+        if (!prevResults) return false;
+        const size_t dot = spec.find('.');
+        const std::string_view target = (dot == std::string_view::npos) ? spec : spec.substr(0, dot);
+        std::string_view field = (dot == std::string_view::npos) ? std::string_view{} : spec.substr(dot + 1);
+        size_t idx = 0;
+        if (!resolveRefTargetIndex(target, prevResults->size(), aliases, idx)) return false;
+        const CommandResult& prev = (*prevResults)[idx];
+        if (!prev.ok) return false;
+
+        if (field.starts_with("value.")) field.remove_prefix(6);
         if (field == "message") {
             outResolved.kind = JsonVal::Kind::String;
             outResolved.sVal = prev.message;
             return true;
         }
-        if (field == "guid") {
-            outResolved.kind = JsonVal::Kind::String;
+        if (field == "guid" || field == "hash") {
             if (prev.affectedEntity.isValid() && scene.isAlive(prev.affectedEntity)) {
+                outResolved.kind = JsonVal::Kind::String;
                 outResolved.sVal = scene.guids()[scene.toDense(prev.affectedEntity)].toHex();
+                return true;
             }
-            return true;
         }
         if (field.empty() || field == "entity" || field == "id") {
             if (prev.affectedEntity.isValid()) {
@@ -484,11 +536,77 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 outResolved.nVal = static_cast<f64>(prev.affectedEntity.raw);
                 return true;
             }
-            outResolved.kind = JsonVal::Kind::String;
-            outResolved.sVal = prev.message;
+            if (field.empty()) {
+                JsonParser jp(prev.message);
+                JsonVal parsed{};
+                if (jp.parse(parsed)) { outResolved = std::move(parsed); return true; }
+                outResolved.kind = JsonVal::Kind::String;
+                outResolved.sVal = prev.message;
+                return true;
+            }
+        }
+        // Fallback: parse prev.message JSON and traverse dotted field path (e.g. "hash", "material.uid", "objects.0.hash")
+        JsonParser jp(prev.message);
+        JsonVal cur{};
+        if (!jp.parse(cur)) return false;
+        const JsonVal* ptr = &cur;
+        size_t pos = 0;
+        while (pos < field.size() && ptr) {
+            const size_t nextDot = field.find('.', pos);
+            const std::string_view seg = (nextDot == std::string_view::npos) ? field.substr(pos) : field.substr(pos, nextDot - pos);
+            if (ptr->kind == JsonVal::Kind::Object) {
+                ptr = ptr->find(seg);
+            } else if (ptr->kind == JsonVal::Kind::Array) {
+                char* ep = nullptr;
+                const long ai = std::strtol(std::string(seg).c_str(), &ep, 10);
+                if (ep && *ep == '\0' && ai >= 0 && static_cast<size_t>(ai) < ptr->aVal.size()) ptr = &ptr->aVal[static_cast<size_t>(ai)];
+                else ptr = nullptr;
+            } else {
+                ptr = nullptr;
+            }
+            if (nextDot == std::string_view::npos) break;
+            pos = nextDot + 1;
+        }
+        if (ptr) {
+            outResolved = *ptr;
             return true;
         }
         return false;
+    };
+
+    auto substituteRefsRecursive = [&](auto& self, const JsonVal& v, JsonVal& outV, std::string& errOut) -> bool {
+        std::string_view spec;
+        if (extractRefSpec(v, spec)) {
+            if (!resolveSingleRef(spec, outV)) {
+                errOut = "Failed to resolve $ref '" + std::string(spec) + "'";
+                return false;
+            }
+            return true;
+        }
+        if (v.kind == JsonVal::Kind::Array) {
+            outV.kind = JsonVal::Kind::Array;
+            outV.aVal.clear();
+            outV.aVal.reserve(v.aVal.size());
+            for (const auto& el : v.aVal) {
+                JsonVal sub{};
+                if (!self(self, el, sub, errOut)) return false;
+                outV.aVal.push_back(std::move(sub));
+            }
+            return true;
+        }
+        if (v.kind == JsonVal::Kind::Object) {
+            outV.kind = JsonVal::Kind::Object;
+            outV.oVal.clear();
+            outV.oVal.reserve(v.oVal.size());
+            for (const auto& [ok, ov] : v.oVal) {
+                JsonVal sub{};
+                if (!self(self, ov, sub, errOut)) return false;
+                outV.oVal.emplace_back(ok, std::move(sub));
+            }
+            return true;
+        }
+        outV = v;
+        return true;
     };
 
     CommandArgs cargs;
@@ -506,15 +624,10 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
             }
             JsonVal resolvedV{};
             const JsonVal* useV = &v;
-            if (resolveRefVal(v, resolvedV)) {
-                useV = &resolvedV;
-            } else if (v.kind == JsonVal::Kind::Array && prevResults) {
-                resolvedV.kind = JsonVal::Kind::Array;
-                resolvedV.aVal.reserve(v.aVal.size());
-                for (const auto& el : v.aVal) {
-                    JsonVal rel{};
-                    if (resolveRefVal(el, rel)) resolvedV.aVal.push_back(std::move(rel));
-                    else                        resolvedV.aVal.push_back(el);
+            if (prevResults) {
+                std::string refErr;
+                if (!substituteRefsRecursive(substituteRefsRecursive, v, resolvedV, refErr)) {
+                    return {false, refErr};
                 }
                 useV = &resolvedV;
             }
@@ -630,10 +743,11 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     }
 
     auto executeValidatedBatch = [&](const JsonVal& listArr, bool stopOnError) -> std::string {
-        // Canonical preflight validation: reject ANY invalid call BEFORE executing or mutating scene state (BUG-P004)
+        // Canonical preflight validation: reject ANY invalid call BEFORE executing or mutating scene state (BUG-P004, BUG-C007)
+        std::unordered_map<std::string, size_t> aliases;
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             std::string err;
-            if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, err)) {
+            if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, aliases, err)) {
                 return "{\"ok\":false,\"message\":" + jsonEscape(err) + ",\"results\":[]}";
             }
         }
@@ -645,7 +759,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             if (i > 0) oss << ",";
             const auto& c = listArr.aVal[i];
-            CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults);
+            CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults, &aliases);
             if (!r.ok) allOk = false;
             oss << serializeResult(r, scene);
             prevResults.push_back(std::move(r));
