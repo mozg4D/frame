@@ -1344,7 +1344,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
             auto mit = matIdByGuid.find(t.materialUid);
             if (mit == matIdByGuid.end()) continue;
             if (t.faceMaskBits.empty()) outBaseMatId = mit->second;
-            else if (outBaseMatId == kInvalidU32) outBaseMatId = mit->second;
         }
 
         const size_t triCount = cm.indices.size() / 3;
@@ -1482,6 +1481,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
         if (baseMatId == kInvalidU32 && !effTags.empty()) {
             for (const auto& t : effTags) {
+                if (!t.faceMaskBits.empty()) continue; // Masked tags apply only to their K::faces bits (BUG-P025)!
                 auto mit = matIdByGuid.find(t.materialUid);
                 if (mit != matIdByGuid.end()) baseMatId = mit->second;
             }
@@ -2728,6 +2728,13 @@ bool exportSceneToHash(const SceneStore& scene,
     for (u32 i = 0; i < n; ++i) {
         if (entMats[i] != kInvalidU32 && entMats[i] < sceneMats.size()) {
             entityMatGuid[i] = sceneMats[entMats[i]].uid;
+            continue;
+        }
+        // Do not synthesize a whole-object base material when the mesh uses per-face K::faces masks
+        // without an authored whole-object material tag (BUG-P025).
+        const u32 mi = meshIdxs[i];
+        if (mi != kInvalidU32 && mi < meshes.size() &&
+            !meshes[mi].triMaterialIds.empty() && !meshes[mi].materialPalette.empty()) {
             continue;
         }
         const u64 key = (static_cast<u64>(colors[i]) << 32) |

@@ -1062,6 +1062,11 @@ void weldAndFinalizeMesh(CanonicalMesh& cm) {
     }
     cm.positions = std::move(newPos);
     cm.indices   = std::move(cleanIdx);
+    // Transform STEP CAD Z-up coordinates (X, Y, Z) -> Frame Y-up (X, Z, -Y), det=+1 (index.html:42086, BUG-P027).
+    for (Vec3f& p : cm.positions) {
+        const f32 sx = p.x, sy = p.y, sz = p.z;
+        p = {sx, sz, -sy};
+    }
     cm.computeCreaseNormals();
     cm.recomputeBounds();
 }
@@ -1287,14 +1292,18 @@ bool exportSceneToStepBytes(const SceneStore& scene,
     std::vector<u32> brepIds;
     u32 totalFaces = 0;
 
+    // Frame Y-up (x, y, z) -> STEP Z-up (x, -z, y), exact inverse of import (x, z, -y), det=+1 (BUG-P027).
+    auto toStep = [](Vec3d p) -> Vec3d { return {p.x, -p.z, p.y}; };
     auto emitPoint = [&](Vec3d p) -> u32 {
+        const Vec3d sp = toStep(p);
         const u32 id = allocId();
-        data << "#" << id << "=CARTESIAN_POINT('',(" << p.x << "," << p.y << "," << p.z << "));\n";
+        data << "#" << id << "=CARTESIAN_POINT('',(" << sp.x << "," << sp.y << "," << sp.z << "));\n";
         return id;
     };
     auto emitDir = [&](Vec3d d) -> u32 {
-        const f64 l = length(d);
-        const Vec3d u = (l > 1e-12) ? (d * (1.0 / l)) : Vec3d{0.0, 1.0, 0.0};
+        const Vec3d sd = toStep(d);
+        const f64 l = length(sd);
+        const Vec3d u = (l > 1e-12) ? (sd * (1.0 / l)) : Vec3d{0.0, 0.0, 1.0};
         const u32 id = allocId();
         data << "#" << id << "=DIRECTION('',(" << u.x << "," << u.y << "," << u.z << "));\n";
         return id;
@@ -1306,6 +1315,50 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         const u32 idA = allocId();
         data << "#" << idA << "=AXIS2_PLACEMENT_3D('',#" << idO << ",#" << idZ << ",#" << idX << ");\n";
         return idA;
+    };
+    struct CachedEdge { u32 ecId; u32 startIdx; };
+    auto emitLinearEdgeLoop = [&](const std::vector<Vec3d>& pts,
+                                  const std::vector<u32>& cpIds,
+                                  const std::vector<u32>& vpIds,
+                                  std::unordered_map<u64, CachedEdge>& edgeCache,
+                                  std::span<const u32> ring) -> u32 {
+        std::vector<u32> oeIds;
+        oeIds.reserve(ring.size());
+        for (size_t k = 0; k < ring.size(); ++k) {
+            const u32 a = ring[k];
+            const u32 b = ring[(k + 1) % ring.size()];
+            const u64 eKey = (static_cast<u64>(std::min(a, b)) << 32) | static_cast<u64>(std::max(a, b));
+            u32 ecId = 0;
+            bool sameSense = true;
+            auto it = edgeCache.find(eKey);
+            if (it != edgeCache.end()) {
+                ecId = it->second.ecId;
+                sameSense = (it->second.startIdx == a);
+            } else {
+                const Vec3d diff = pts[b] - pts[a];
+                const f64 segLen = std::max(length(diff), 1e-9);
+                const u32 idDir  = emitDir(diff);
+                const u32 idVec  = allocId();
+                const u32 idLine = allocId();
+                ecId             = allocId();
+                data << "#" << idVec  << "=VECTOR('',#" << idDir << "," << segLen << ");\n";
+                data << "#" << idLine << "=LINE('',#" << cpIds[a] << ",#" << idVec << ");\n";
+                data << "#" << ecId   << "=EDGE_CURVE('',#" << vpIds[a] << ",#" << vpIds[b] << ",#" << idLine << ",.T.);\n";
+                edgeCache.emplace(eKey, CachedEdge{ecId, a});
+                sameSense = true;
+            }
+            const u32 idOe = allocId();
+            data << "#" << idOe << "=ORIENTED_EDGE('',*,*,#" << ecId << "," << (sameSense ? ".T." : ".F.") << ");\n";
+            oeIds.push_back(idOe);
+        }
+        const u32 idLoop = allocId();
+        data << "#" << idLoop << "=EDGE_LOOP('',(";
+        for (size_t k = 0; k < oeIds.size(); ++k) {
+            if (k > 0) data << ",";
+            data << "#" << oeIds[k];
+        }
+        data << "));\n";
+        return idLoop;
     };
     auto emitCircleEdgeLoop = [&](Vec3d center, Vec3d axisZ, Vec3d axisX, f64 radius, bool sense) -> u32 {
         const Vec3d p0 = center + normalize(axisX) * radius;
@@ -1425,19 +1478,25 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                     analyticFaces.push_back(fSTop);
                 } else if (pd->shape == SplineShapeType::Cube) {
                     const f64 dx = pd->sizeX * scaleMm, dy = pd->sizeY * scaleMm, dz = pd->sizeZ * scaleMm;
-                    const Vec3d c[8] = {
+                    std::vector<Vec3d> c = {
                         wOrig, wOrig + wX * dx, wOrig + wX * dx + wY * dy, wOrig + wY * dy,
                         wOrig + wZ * dz, wOrig + wX * dx + wZ * dz, wOrig + wX * dx + wY * dy + wZ * dz, wOrig + wY * dy + wZ * dz
                     };
-                    u32 cpId[8]{};
-                    for (int i = 0; i < 8; ++i) cpId[i] = emitPoint(c[i]);
-                    constexpr int kQuads[6][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},{2,3,7,6},{1,2,6,5},{0,4,7,3}};
+                    std::vector<u32> cpId(8), vpId(8);
+                    for (int i = 0; i < 8; ++i) {
+                        cpId[i] = emitPoint(c[i]);
+                        vpId[i] = allocId();
+                        data << "#" << vpId[i] << "=VERTEX_POINT('',#" << cpId[i] << ");\n";
+                    }
+                    std::unordered_map<u64, CachedEdge> cubeEdges;
+                    constexpr u32 kQuads[6][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},{2,3,7,6},{1,2,6,5},{0,4,7,3}};
                     for (const auto& q : kQuads) {
                         const Vec3d n = normalize(cross(c[q[1]] - c[q[0]], c[q[2]] - c[q[0]]));
                         const u32 idAx = emitAxis2(c[q[0]], n, c[q[1]] - c[q[0]]);
-                        const u32 idPl = allocId(), idLp = allocId(), idBd = allocId(), idFc = allocId();
+                        const u32 idPl = allocId();
                         data << "#" << idPl << "=PLANE('',#" << idAx << ");\n";
-                        data << "#" << idLp << "=POLY_LOOP('',(#" << cpId[q[0]] << ",#" << cpId[q[1]] << ",#" << cpId[q[2]] << ",#" << cpId[q[3]] << "));\n";
+                        const u32 idLp = emitLinearEdgeLoop(c, cpId, vpId, cubeEdges, q);
+                        const u32 idBd = allocId(), idFc = allocId();
                         data << "#" << idBd << "=FACE_OUTER_BOUND('',#" << idLp << ",.T.);\n";
                         data << "#" << idFc << "=ADVANCED_FACE('',(#" << idBd << "),#" << idPl << ",.T.);\n";
                         analyticFaces.push_back(idFc);
@@ -1542,12 +1601,16 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         const bool flip = (occ.world.determinant3x3() < 0.0);
         std::vector<Vec3d> wPts(cm.positions.size());
         std::vector<u32> ptIds(cm.positions.size());
+        std::vector<u32> vpIds(cm.positions.size());
         for (size_t v = 0; v < cm.positions.size(); ++v) {
             const Vec3f& p = cm.positions[v];
-            wPts[v] = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
+            wPts[v]  = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
             ptIds[v] = emitPoint(wPts[v]);
+            vpIds[v] = allocId();
+            data << "#" << vpIds[v] << "=VERTEX_POINT('',#" << ptIds[v] << ");\n";
         }
 
+        std::unordered_map<u64, CachedEdge> meshEdges;
         std::vector<u32> faceIds;
         const size_t tc = cm.indices.size() / 3;
         faceIds.reserve(tc);
@@ -1566,18 +1629,16 @@ bool exportSceneToStepBytes(const SceneStore& scene,
             const f64 rl = length(refD);
             refD = (rl > 1e-12) ? (refD * (1.0 / rl)) : Vec3d{1.0, 0.0, 0.0};
 
-            const u32 idDirN  = allocId();
-            const u32 idDirR  = allocId();
+            const u32 idDirN  = emitDir(n);
+            const u32 idDirR  = emitDir(refD);
             const u32 idAx2   = allocId();
             const u32 idPlane = allocId();
-            const u32 idLoop  = allocId();
-            const u32 idBound = allocId();
-            const u32 idFace  = allocId();
-            data << "#" << idDirN  << "=DIRECTION('',(" << n.x << "," << n.y << "," << n.z << "));\n";
-            data << "#" << idDirR  << "=DIRECTION('',(" << refD.x << "," << refD.y << "," << refD.z << "));\n";
             data << "#" << idAx2   << "=AXIS2_PLACEMENT_3D('',#" << ptIds[i0] << ",#" << idDirN << ",#" << idDirR << ");\n";
             data << "#" << idPlane << "=PLANE('',#" << idAx2 << ");\n";
-            data << "#" << idLoop  << "=POLY_LOOP('',(#" << ptIds[i0] << ",#" << ptIds[i1] << ",#" << ptIds[i2] << "));\n";
+            const u32 triRing[3] = {i0, i1, i2};
+            const u32 idLoop  = emitLinearEdgeLoop(wPts, ptIds, vpIds, meshEdges, triRing);
+            const u32 idBound = allocId();
+            const u32 idFace  = allocId();
             data << "#" << idBound << "=FACE_OUTER_BOUND('',#" << idLoop << ",.T.);\n";
             data << "#" << idFace  << "=ADVANCED_FACE('',(#" << idBound << "),#" << idPlane << ",.T.);\n";
             faceIds.push_back(idFace);

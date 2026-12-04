@@ -695,8 +695,9 @@ int main(int argc, char** argv) {
     bool initialDoc      = false;
     bool initialHelp     = false;
     ui::PanelTab initialTab = ui::PanelTab::Objects;
-    u32  initialSpp      = 1;
-    u32  benchmarkFrames = 90;
+    u32  initialSpp        = 1;
+    u32  benchmarkFrames   = 90;
+    bool hasExplicitFrames = false;
     ViewKind initialViewKind = ViewKind::Perspective;
     gpu::DlssQuality initialDlssQuality = gpu::DlssQuality::Quality;
     render::PathTracerDenoiser initialDenoiser = render::PathTracerDenoiser::AutoDlssRR;
@@ -785,7 +786,8 @@ int main(int argc, char** argv) {
         } else if (arg.starts_with("--count=")) {
             initialCount = static_cast<u32>(std::strtoul(std::string(arg.substr(8)).c_str(), nullptr, 10));
         } else if (arg.starts_with("--frames=")) {
-            benchmarkFrames = static_cast<u32>(std::strtoul(std::string(arg.substr(9)).c_str(), nullptr, 10));
+            benchmarkFrames   = static_cast<u32>(std::strtoul(std::string(arg.substr(9)).c_str(), nullptr, 10));
+            hasExplicitFrames = true;
         } else if (arg.starts_with("--screenshot=")) {
             screenshotPath = pathFromUtf8(arg.substr(13));
         } else if (arg.starts_with("--open=")) {
@@ -809,21 +811,23 @@ int main(int argc, char** argv) {
                 jobs.threadCount(), shaderDir.string().c_str());
 
     const bool isHeadlessAiBoot = aiPipeMode || (!aiScriptPath.empty() && aiExitAfterRun);
+    const bool isStandaloneShot = !isHeadlessAiBoot && !benchmarkMode && !screenshotPath.empty();
+    const bool skipStreamline   = isHeadlessAiBoot || (isStandaloneShot && !initialRender);
 
-    // Initialize NVIDIA Streamline BEFORE DXGI/D3D12 creation (skip in pure headless AI RPC mode for fast startup!)
+    // Initialize NVIDIA Streamline BEFORE DXGI/D3D12 creation (skip in headless AI RPC / non-DXR standalone screenshot for fast startup!)
     gpu::StreamlineBridge streamline;
-    if (!isHeadlessAiBoot) {
+    if (!skipStreamline) {
         streamline.initEarly(exeDir);
     }
 
     gpu::Dx12Context dx12;
     gpu::Dx12InitOptions dxOpts{};
     dxOpts.enableDebugLayer = enableDebugGpu;
-    dxOpts.streamline       = isHeadlessAiBoot ? nullptr : &streamline;
+    dxOpts.streamline       = skipStreamline ? nullptr : &streamline;
     if (!dx12.init(dxOpts)) return 1;
 
     gpu::Win32Window mainWin;
-    if (!mainWin.create(dx12, L"Frame Native — DX12 Core Editor & DXR Path Tracer", 1440, 860, !isHeadlessAiBoot, !isHeadlessAiBoot)) {
+    if (!mainWin.create(dx12, L"Frame Native — DX12 Core Editor & DXR Path Tracer", 1440, 860, !isHeadlessAiBoot, !skipStreamline)) {
         std::fprintf(stderr, "Failed to create main Win32 window\n");
         return 1;
     }
@@ -917,6 +921,7 @@ int main(int argc, char** argv) {
     };
 
     std::filesystem::path currentFilePath = openFilePath;
+    io::FileInstanceManager fileInstanceMgr;
     std::filesystem::file_time_type rootFileLastWrite{};
     u64 rootFileLastSize = 0;
     bool rootFileWatchValid = false;
@@ -1149,6 +1154,7 @@ int main(int argc, char** argv) {
 
                 currentFilePath = path;
                 recordRootFileStamp(path);
+                fileInstanceMgr.noteRootDocumentEvent(path, "opened", scene);
                 recordRecentFile(path);
                 updateWindowTitle();
                 editorUi.resetForNewScene();
@@ -1215,6 +1221,7 @@ int main(int argc, char** argv) {
             for (auto& cm : tempMeshes) assets.addMesh(std::move(cm));
             syncGpuMeshes();
             currentFilePath = path;
+            fileInstanceMgr.noteRootDocumentEvent(path, "opened", scene);
             updateWindowTitle();
             editorUi.resetForNewScene();
             stackPicker.reset();
@@ -1251,6 +1258,7 @@ int main(int argc, char** argv) {
             if (!out.good()) { statusBanner = "Save failed: IO error"; return false; }
             currentFilePath = path;
             recordRootFileStamp(path);
+            fileInstanceMgr.noteRootDocumentEvent(path, "saved", scene);
             recordRecentFile(path);
             updateWindowTitle();
             statusBanner = "Saved " + fileUtf8 + " (" + std::to_string(bytes.size() / 1024) + " KB)";
@@ -1689,7 +1697,6 @@ int main(int argc, char** argv) {
     bool               lookThroughNavActive      = false;
     Mat4d              lookThroughNavBeforeLocal = Mat4d::identity();
     std::unordered_map<u32, f64> cameraPivotDistMap;
-    io::FileInstanceManager fileInstanceMgr;
     f64                lastFilePollSec      = 0.0;
 
     auto performConvertToSplinePatch = [&]() {
@@ -2635,21 +2642,81 @@ int main(int argc, char** argv) {
             msg += "}";
             return {true, msg};
         });
-    cmdBus.registerCommand({"scene.file", "Inspect active root file path and external modification state", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            return {true, "{\"path\":\"" + pathToUtf8(currentFilePath) +
-                          "\",\"externalModified\":" + (rootFileExternalDirty ? "true" : "false") + "}"};
-        });
-    cmdBus.registerCommand({"scene.file.changes", "Report watched external changes on root file and FileInstances",
-        {{"offset", editor::ArgType::Int, false}, {"limit", editor::ArgType::Int, false}, {"cursor", editor::ArgType::Int, false}}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            u32 extCount = 0;
-            for (u32 i = 0; i < scene.count(); ++i) {
-                if (const auto* ip = scene.instanceParams(scene.entityIds()[i]); ip && !ip->externalFile.empty()) ++extCount;
+    auto performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
+        if (!target.isValid() || !scene.isAlive(target)) return {false, "No entity selected"};
+        const u32 slot = scene.toDense(target);
+        if (scene.kinds()[slot] == EntityKind::Instance) {
+            if (const auto* ip = scene.instanceParams(target); ip && !ip->externalFile.empty() && !ip->sourceGuid.isValid()) {
+                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+                fileInstanceMgr.setRootScenePath(currentFilePath);
+                std::vector<EntityId> created;
+                std::string err;
+                if (!fileInstanceMgr.localizeFileInstance(scene, assets.canonical, jobs, baseDir, target, true, created, &err)) {
+                    return {false, err.empty() ? "Failed to localize File Instance" : err};
+                }
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                gpuMeshesDirty = true;
+                return {true, "Localized " + std::to_string(created.size()) + " entity(s)",
+                        created.empty() ? EntityId::invalid() : created[0]};
             }
-            return {true, "{\"rootPath\":\"" + pathToUtf8(currentFilePath) +
-                          "\",\"rootModified\":" + (rootFileExternalDirty ? "true" : "false") +
-                          ",\"fileInstances\":" + std::to_string(extCount) + "}"};
+        }
+        const auto baked = scene.bakeGeneratorToEntities(target, true);
+        if (baked.empty()) return {false, "Selected entity is not an active generator"};
+        return {true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked[0]};
+    };
+    cmdBus.registerCommand({"scene.makeEditable", "Bake selected generator or recursively localize external FileInstance (one Undo)",
+        {{"entity", editor::ArgType::EntityId, false}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            EntityId target = scene.selectedEntity();
+            if (const auto* e = editor::CommandBus::getArg<EntityId>(args, "entity")) target = *e;
+            return performMakeEditableTarget(target);
+        });
+    cmdBus.registerCommand({"scene.convert", "Convert generator/parametric object or recursively localize external FileInstance (Make Editable)",
+        {{"id", editor::ArgType::EntityId, true}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const EntityId target = *editor::CommandBus::getArg<EntityId>(args, "id");
+            return performMakeEditableTarget(target);
+        });
+    cmdBus.registerCommand({"scene.file", "Inspect active root file path, change cursor and external modification state", {}},
+        [&](const editor::CommandArgs&) -> editor::CommandResult {
+            return {true, fileInstanceMgr.formatProjectChangesJson(scene, currentFilePath, 0u, 50u, std::nullopt)};
+        });
+    cmdBus.registerCommand({"scene.file.changes", "Report watched external changes, resumable cursor and per-part revisions",
+        {{"offset", editor::ArgType::Int, false}, {"limit", editor::ArgType::Int, false}, {"cursor", editor::ArgType::Int, false}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            u32 offset = 0u, limit = 50u;
+            std::optional<u64> reqCur;
+            if (const auto* o = editor::CommandBus::getArg<i64>(args, "offset")) offset = static_cast<u32>(std::max<i64>(0, *o));
+            if (const auto* l = editor::CommandBus::getArg<i64>(args, "limit"))  limit  = static_cast<u32>(std::clamp<i64>(*l, 1, 1000));
+            if (const auto* c = editor::CommandBus::getArg<i64>(args, "cursor")) reqCur = static_cast<u64>(std::max<i64>(0, *c));
+            return {true, fileInstanceMgr.formatProjectChangesJson(scene, currentFilePath, offset, limit, reqCur)};
+        });
+    cmdBus.registerCommand({"scene.file.wait", "Wait for a saved project or linked-file change after a cursor from scene.file.",
+        {{"after", editor::ArgType::Int, true}, {"timeoutMs", editor::ArgType::Int, false}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const i64 afterI = *editor::CommandBus::getArg<i64>(args, "after");
+            const i64 tmoI   = editor::CommandBus::getArg<i64>(args, "timeoutMs") ? *editor::CommandBus::getArg<i64>(args, "timeoutMs") : 30000;
+            if (afterI < 0 || tmoI < 0 || tmoI > 60000) return {false, "Invalid after or timeoutMs"};
+            const std::string res = fileInstanceMgr.waitForProjectChangeJson(scene, currentFilePath, static_cast<u64>(afterI), static_cast<u32>(tmoI));
+            // Also refresh any changed FileInstances into live scene geometry so callers see updated bounds immediately!
+            if (fileInstanceMgr.latestWatchCursor() > static_cast<u64>(afterI)) {
+                std::vector<u32> extChanged;
+                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner)) {
+                    while (assets.meshlets.size() < assets.canonical.size()) {
+                        const u32 idx = static_cast<u32>(assets.meshlets.size());
+                        assets.spheres.push_back(assets.canonical[idx].sphere);
+                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                    }
+                    for (u32 mi : extChanged) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
+                }
+            }
+            return {true, res};
         });
     cmdBus.registerCommand({"scene.file.reload", "Reload active root file and external FileInstances from disk",
         {{"baseVersion", editor::ArgType::String, true}, {"version", editor::ArgType::String, true}}},
@@ -2882,6 +2949,277 @@ int main(int argc, char** argv) {
             return {true, buf};
         });
 
+    // Real synchronous DXR / VisBuf offscreen rendering for render.start / render.export / render.pixels / render.inspect (BUG-D002).
+    bool            aiRenderRunning = false;
+    u32             aiRenderSamples = 1u;
+    u32             aiLastRenderW   = 0u;
+    u32             aiLastRenderH   = 0u;
+    std::vector<u8> aiLastRenderRgba;
+    bool            aiLastRenderDxr = false;
+
+    auto base64EncodeBytes = [](std::span<const u8> in) -> std::string {
+        static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((in.size() + 2u) / 3u) * 4u);
+        size_t i = 0;
+        while (i + 2u < in.size()) {
+            const u32 v = (static_cast<u32>(in[i]) << 16) | (static_cast<u32>(in[i + 1]) << 8) | static_cast<u32>(in[i + 2]);
+            out.push_back(kTbl[(v >> 18) & 63u]);
+            out.push_back(kTbl[(v >> 12) & 63u]);
+            out.push_back(kTbl[(v >> 6)  & 63u]);
+            out.push_back(kTbl[v & 63u]);
+            i += 3u;
+        }
+        if (i < in.size()) {
+            u32 v = static_cast<u32>(in[i]) << 16;
+            out.push_back(kTbl[(v >> 18) & 63u]);
+            if (i + 1u < in.size()) {
+                v |= static_cast<u32>(in[i + 1]) << 8;
+                out.push_back(kTbl[(v >> 12) & 63u]);
+                out.push_back(kTbl[(v >> 6)  & 63u]);
+                out.push_back('=');
+            } else {
+                out.push_back(kTbl[(v >> 12) & 63u]);
+                out.push_back('=');
+                out.push_back('=');
+            }
+        }
+        return out;
+    };
+
+    auto renderAiOffscreenSync = [&](u32 reqW, u32 reqH, u32 reqSpp, bool preferDxr) -> bool {
+        // Ensure all CAD generators, meshes, materials and GPU instance buffers are fresh!
+        if (scene.hasCadGenerators()) {
+            std::vector<u32> reb;
+            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : reb) assets.rebuildMesh(mi);
+                gpuMeshesDirty = true;
+            }
+        }
+        if (assets.meshlets.size() < assets.canonical.size()) {
+            while (assets.meshlets.size() < assets.canonical.size()) {
+                const u32 idx = static_cast<u32>(assets.meshlets.size());
+                assets.spheres.push_back(assets.canonical[idx].sphere);
+                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+            }
+            gpuMeshesDirty = true;
+        }
+        scene.evaluateHierarchy(jobs);
+        syncGpuMeshes();
+        materials.syncFromScene(scene, currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
+        scene.setSurfaceClonerMeshes(assets.canonical);
+
+        // Choose active Camera entity if present, otherwise active Perspective viewport camera
+        EntityId camEnt = EntityId::invalid();
+        CameraParams camParams{};
+        for (u32 si = 0; si < scene.count(); ++si) {
+            if (scene.kinds()[si] == EntityKind::Camera && (scene.flags()[si] & kEntityEnabled) != 0u) {
+                camEnt = scene.entityIds()[si];
+                if (const auto* cp = scene.cameraParams(camEnt)) camParams = *cp;
+                break;
+            }
+        }
+        const u32 rw = std::clamp<u32>(reqW > 0u ? reqW : (camEnt.isValid() ? camParams.resX : 512u), 16u, 2048u);
+        const u32 rh = std::clamp<u32>(reqH > 0u ? reqH : (camEnt.isValid() ? camParams.resY : 384u), 16u, 2048u);
+        const u32 spp = std::clamp<u32>(reqSpp > 0u ? reqSpp : (camEnt.isValid() ? camParams.samples : 2u), 1u, 64u);
+        const bool doDxr = preferDxr && (!camEnt.isValid() || camParams.usePathTracer) && pathTracer.isSupported();
+
+        ViewportCamera rCam = panes[activePaneIdx].cam;
+        if (camEnt.isValid()) syncViewportFromCameraEntity(camEnt, rCam);
+        const Vec3d rebaseFocus = rCam.isOrtho() ? rCam.targetWorld() : rCam.positionWorld();
+        std::vector<GpuInstanceData> tmpInst;
+        std::vector<u32> tmpDirty;
+        std::vector<GpuSceneLight> tmpLights;
+        scene.syncGpuInstances(rebaseFocus, jobs, tmpInst, tmpDirty);
+        scene.collectGpuLights(tmpLights);
+        rCam.updateMatrices(static_cast<f32>(rw) / static_cast<f32>(rh), scene.gpuOrigin());
+
+        dx12.waitIdle();
+        render::ViewportTargets offTargets;
+        offTargets.resize(dx12, rw, rh);
+        if (doDxr) pathTracer.resetAccumulation();
+
+        const u32 batchSpp = doDxr ? std::min(spp, 4u) : 1u;
+        const u32 batches  = doDxr ? ((spp + batchSpp - 1u) / batchSpp) : 1u;
+        for (u32 b = 0; b < batches; ++b) {
+            const u32 curSpp = std::min(batchSpp, spp - b * batchSpp);
+            auto* rcmd = dx12.beginFrameCommands(0u);
+            renderer.syncInstances(rcmd, 0u, tmpInst, true, tmpDirty);
+            renderer.syncLights(rcmd, 0u, tmpLights);
+            renderer.renderViewport(rcmd, 0u, offTargets, nullptr, rCam, scene.gpuOrigin(),
+                                    static_cast<u32>(tmpInst.size()),
+                                    doDxr ? render::ShadingMode::Render : render::ShadingMode::Solid,
+                                    true, rw / 2, rh / 2, static_cast<f32>(Clock::nowSeconds()),
+                                    false, &materials, doDxr, false);
+            if (doDxr) {
+                render::PathTracerSettings ptCfg{};
+                ptCfg.denoiser     = render::PathTracerDenoiser::Progressive;
+                ptCfg.dlssQuality  = gpu::DlssQuality::Off;
+                ptCfg.sppPerFrame  = curSpp;
+                ptCfg.maxBounces   = 4u;
+                ptCfg.enableGround = true;
+                ptCfg.showGrid     = false;
+                ptCfg.enableAtrous = true;
+                ptCfg.envRevision  = materials.envRevision();
+                pathTracer.render(rcmd, 0u, offTargets, renderer, scene, rCam, ptCfg, 2u);
+            }
+            dx12.submitFrameCommands(0u);
+            dx12.waitIdle();
+        }
+        aiLastRenderRgba = renderer.readbackColorRgbaSync(offTargets);
+        pathTracer.freeViewport(2u);
+        offTargets.destroy(dx12);
+        aiLastRenderW   = rw;
+        aiLastRenderH   = rh;
+        aiRenderSamples = spp;
+        aiLastRenderDxr = doDxr;
+        return aiLastRenderRgba.size() >= static_cast<size_t>(rw) * rh * 4u;
+    };
+
+    cmdBus.registerCommand({"render.start", "Start Camera / DXR Path Tracer rendering", {}},
+        [&](const editor::CommandArgs&) -> editor::CommandResult {
+            aiRenderRunning = true;
+            const bool ok = renderAiOffscreenSync(0u, 0u, 2u, true);
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "{\"running\":true,\"ready\":%s,\"samples\":%u,\"width\":%u,\"height\":%u,\"dxr\":%s}",
+                ok ? "true" : "false", aiRenderSamples, aiLastRenderW, aiLastRenderH, aiLastRenderDxr ? "true" : "false");
+            return {true, buf};
+        });
+    cmdBus.registerCommand({"render.stop", "Stop Camera rendering or export", {}},
+        [&](const editor::CommandArgs&) -> editor::CommandResult {
+            aiRenderRunning = false;
+            return {true, "{\"running\":false}"};
+        });
+    cmdBus.registerCommand({"render.inspect", "Inspect Camera viewport preview and export status", {}},
+        [&](const editor::CommandArgs&) -> editor::CommandResult {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "{\"running\":%s,\"samples\":%u,\"width\":%u,\"height\":%u,\"renderer\":\"%s\",\"shadingMode\":%u}",
+                aiRenderRunning ? "true" : "false", aiRenderSamples, aiLastRenderW, aiLastRenderH,
+                aiLastRenderDxr ? "Path tracer" : "Viewport", static_cast<u32>(scene.savedShadingMode()));
+            return {true, buf};
+        });
+    cmdBus.registerCommand({"render.export", "Render current frame or sequence synchronously and return PNG bytes/metadata",
+        {{"kind", editor::ArgType::String, true}, {"start", editor::ArgType::Int, false},
+         {"end", editor::ArgType::Int, false}, {"download", editor::ArgType::Bool, false}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const std::string& k = *editor::CommandBus::getArg<std::string>(args, "kind");
+            if (k != "image" && k != "png" && k != "video" && k != "sequence") {
+                return {false, "Invalid render.export kind: " + k};
+            }
+            if (!renderAiOffscreenSync(0u, 0u, std::max(aiRenderSamples, 2u), true)) {
+                return {false, "Render readback failed"};
+            }
+            std::error_code ec;
+            const auto tmpPng = std::filesystem::temp_directory_path(ec) /
+                                ("frame_native_render_" + std::to_string(GetCurrentProcessId()) + ".png");
+            if (!render::VisBufRenderer::saveRgbaToPngFile(tmpPng, aiLastRenderW, aiLastRenderH, aiLastRenderRgba)) {
+                return {false, "Failed to encode rendered PNG"};
+            }
+            std::vector<u8> pngBytes;
+            {
+                std::ifstream pf(tmpPng, std::ios::binary | std::ios::ate);
+                if (pf.is_open()) {
+                    const auto sz = pf.tellg();
+                    if (sz > 0) {
+                        pngBytes.resize(static_cast<size_t>(sz));
+                        pf.seekg(0, std::ios::beg);
+                        pf.read(reinterpret_cast<char*>(pngBytes.data()), sz);
+                    }
+                }
+            }
+            std::filesystem::remove(tmpPng, ec);
+            std::ostringstream oss;
+            oss << "{\"kind\":\"" << k << "\",\"status\":\"complete\",\"ready\":true"
+                << ",\"width\":" << aiLastRenderW << ",\"height\":" << aiLastRenderH
+                << ",\"samples\":" << aiRenderSamples
+                << ",\"dxr\":" << (aiLastRenderDxr ? "true" : "false")
+                << ",\"mime\":\"image/png\",\"bytes\":" << pngBytes.size()
+                << ",\"dataUrl\":\"data:image/png;base64," << base64EncodeBytes(pngBytes) << "\"}";
+            return {true, oss.str()};
+        });
+    cmdBus.registerCommand({"render.pixels", "Sample display RGBA or linear radiance at coordinates in the rendered buffer",
+        {{"points", editor::ArgType::Any, true}, {"linear", editor::ArgType::Bool, false}, {"view", editor::ArgType::Int, false}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            if (aiLastRenderRgba.empty() || aiLastRenderW == 0u || aiLastRenderH == 0u) {
+                renderAiOffscreenSync(0u, 0u, 2u, true);
+            }
+            const bool linear = editor::CommandBus::getArg<bool>(args, "linear") && *editor::CommandBus::getArg<bool>(args, "linear");
+            std::vector<std::pair<f64, f64>> pts;
+            if (const auto* raw = editor::CommandBus::getArg<std::string>(args, "points")) {
+                // Parse JSON array of [x, y] pairs
+                size_t p = 0;
+                while (p < raw->size() && pts.size() < 64u) {
+                    const size_t lb = raw->find('[', p);
+                    if (lb == std::string::npos) break;
+                    if (lb + 1 < raw->size() && (*raw)[lb + 1] == '[') { p = lb + 1; continue; }
+                    const size_t rb = raw->find(']', lb + 1);
+                    if (rb == std::string::npos) break;
+                    const std::string inner = raw->substr(lb + 1, rb - lb - 1);
+                    const size_t comma = inner.find(',');
+                    if (comma != std::string::npos) {
+                        char* e1 = nullptr; char* e2 = nullptr;
+                        const f64 x = std::strtod(inner.c_str(), &e1);
+                        const f64 y = std::strtod(inner.c_str() + comma + 1, &e2);
+                        if (e1 != inner.c_str() && e2 != inner.c_str() + comma + 1 && std::isfinite(x) && std::isfinite(y)) {
+                            pts.emplace_back(x, y);
+                        }
+                    }
+                    p = rb + 1;
+                }
+            }
+            std::ostringstream oss;
+            oss << "{\"sampled\":true,\"width\":" << aiLastRenderW << ",\"height\":" << aiLastRenderH << ",\"pixels\":[";
+            f64 lumaSum = 0.0;
+            u32 lumaCnt = 0;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (i > 0) oss << ",";
+                f64 sx = pts[i].first, sy = pts[i].second;
+                u32 px = 0, py = 0;
+                if (aiLastRenderW > 0 && aiLastRenderH > 0) {
+                    if (sx >= 0.0 && sx <= 1.0 && sy >= 0.0 && sy <= 1.0) {
+                        px = std::min(aiLastRenderW - 1u, static_cast<u32>(std::llround(sx * static_cast<f64>(aiLastRenderW - 1u))));
+                        py = std::min(aiLastRenderH - 1u, static_cast<u32>(std::llround(sy * static_cast<f64>(aiLastRenderH - 1u))));
+                    } else {
+                        px = std::min(aiLastRenderW - 1u, static_cast<u32>(std::max(0.0, std::floor(sx))));
+                        py = std::min(aiLastRenderH - 1u, static_cast<u32>(std::max(0.0, std::floor(sy))));
+                    }
+                }
+                const size_t off = (static_cast<size_t>(py) * aiLastRenderW + px) * 4u;
+                f64 r = 0, g = 0, b = 0, a = 1;
+                if (off + 3u < aiLastRenderRgba.size()) {
+                    r = aiLastRenderRgba[off + 0] / 255.0;
+                    g = aiLastRenderRgba[off + 1] / 255.0;
+                    b = aiLastRenderRgba[off + 2] / 255.0;
+                    a = aiLastRenderRgba[off + 3] / 255.0;
+                    if (linear) {
+                        auto toLin = [](f64 c) { return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4); };
+                        r = toLin(r); g = toLin(g); b = toLin(b);
+                    }
+                }
+                const f64 luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                lumaSum += luma; ++lumaCnt;
+                if (linear) {
+                    oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r << "," << g << "," << b << "," << a << "]}";
+                } else {
+                    oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":["
+                        << static_cast<u32>(std::llround(r * 255.0)) << ","
+                        << static_cast<u32>(std::llround(g * 255.0)) << ","
+                        << static_cast<u32>(std::llround(b * 255.0)) << ","
+                        << static_cast<u32>(std::llround(a * 255.0)) << "]}";
+                }
+            }
+            const f64 meanLuma = lumaCnt > 0 ? (lumaSum / static_cast<f64>(lumaCnt)) : 0.0;
+            oss << "],\"meanLuma\":" << meanLuma << "}";
+            return {true, oss.str()};
+        });
+
     // Initial scene boot BEFORE --ai-pipe / --ai-script so CLI automation sees --open / --merge documents!
     if (!openFilePath.empty()) {
         if (!loadSceneFile(openFilePath, false)) {
@@ -3010,7 +3348,7 @@ int main(int argc, char** argv) {
     else                      uiState.shadingMode = render::ShadingMode::SolidIsoparms;
     uiState.enableHiZ     = true;
     uiState.enableAutoLod = initialAutoLod;
-    uiState.vsync         = !benchmarkMode;
+    uiState.vsync         = !benchmarkMode && !isStandaloneShot;
     uiState.ptDenoiser    = initialDenoiser;
     uiState.dlssQuality   = initialDlssQuality;
     uiState.reflexMode    = streamline.reflexMode();
@@ -6687,6 +7025,18 @@ int main(int argc, char** argv) {
         }
 
         ++frameCounter;
+        const u32 standaloneShotFrames = hasExplicitFrames ? std::max(benchmarkFrames, 1u) : 4u;
+        if (!benchmarkMode && !screenshotPath.empty() && frameCounter >= standaloneShotFrames) {
+            dx12.waitIdle();
+            auto rgba = renderer.readbackColorRgbaSync(mainTargets);
+            if (lowerExtension(screenshotPath) == ".png") {
+                render::VisBufRenderer::saveRgbaToPngFile(screenshotPath, mainTargets.width, mainTargets.height, rgba);
+            } else {
+                writeBmpRgba(screenshotPath, mainTargets.width, mainTargets.height, rgba);
+            }
+            std::printf("Saved screenshot: %s\n", pathToUtf8(screenshotPath).c_str());
+            break;
+        }
         if (benchmarkMode && frameCounter >= benchmarkFrames) {
             dx12.waitIdle();
             renderer.readCompletedReadbacks(frameIdx);

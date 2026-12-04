@@ -1366,10 +1366,134 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
     };
     std::vector<SvgPart> parts;
 
-    std::vector<SvgMat2D> xformStack(1, SvgMat2D{});
+    // Canonical Web SVG physical unit & viewBox mapping (index.html:42255-42276, BUG-P026):
+    // CSS px = 25.4/96 mm; SVG imports as editable XZ contours in Top orientation in millimetres.
+    constexpr f64 kPxToMm = 25.4 / 96.0;
+    auto parseCssLength = [&](std::string_view raw, f64 pctRef, bool& ok) -> f64 {
+        ok = false;
+        size_t p = 0;
+        while (p < raw.size() && std::isspace(static_cast<unsigned char>(raw[p]))) ++p;
+        if (p >= raw.size()) return 0.0;
+        char* end = nullptr;
+        const f64 val = std::strtod(raw.data() + p, &end);
+        if (end == raw.data() + p || !std::isfinite(val)) return 0.0;
+        size_t u = static_cast<size_t>(end - raw.data());
+        while (u < raw.size() && std::isspace(static_cast<unsigned char>(raw[u]))) ++u;
+        size_t uEnd = raw.size();
+        while (uEnd > u && std::isspace(static_cast<unsigned char>(raw[uEnd - 1]))) --uEnd;
+        std::string unit(raw.substr(u, uEnd - u));
+        for (char& c : unit) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        ok = true;
+        if (unit.empty() || unit == "px") return val * kPxToMm;
+        if (unit == "mm") return val;
+        if (unit == "cm") return val * 10.0;
+        if (unit == "in") return val * 25.4;
+        if (unit == "pt") return val * (25.4 / 72.0);
+        if (unit == "pc") return val * (25.4 / 6.0);
+        if (unit == "q")  return val * 0.25;
+        if (unit == "%")  return val * pctRef * 0.01;
+        ok = false;
+        return 0.0;
+    };
+
+    // Parse root <svg> width, height, viewBox, preserveAspectRatio to build user-unit -> mm affine matrix.
+    SvgMat2D rootMmMap{kPxToMm, 0.0, 0.0, kPxToMm, 0.0, 0.0};
+    f64 vpUserW = 300.0, vpUserH = 150.0;
+    {
+        size_t sp = 0;
+        while (sp < xml.size()) {
+            size_t lt = xml.find('<', sp);
+            if (lt == std::string_view::npos) break;
+            size_t gt = xml.find('>', lt);
+            if (gt == std::string_view::npos) break;
+            std::string_view t = xml.substr(lt + 1, gt - lt - 1);
+            sp = gt + 1;
+            if (t.starts_with("svg") && (t.size() == 3 || std::isspace(static_cast<unsigned char>(t[3])) || t[3] == '/')) {
+                bool hasVb = false;
+                f64 vb[4] = {0.0, 0.0, 0.0, 0.0};
+                std::string vbStr;
+                if (extractXmlAttr(t, "viewBox", vbStr)) {
+                    size_t k = 0;
+                    int cnt = 0;
+                    while (k < vbStr.size() && cnt < 4) {
+                        while (k < vbStr.size() && (std::isspace(static_cast<unsigned char>(vbStr[k])) || vbStr[k] == ',')) ++k;
+                        if (k >= vbStr.size()) break;
+                        char* end = nullptr;
+                        const f64 v = std::strtod(vbStr.data() + k, &end);
+                        if (end == vbStr.data() + k || !std::isfinite(v)) break;
+                        vb[cnt++] = v;
+                        k = static_cast<size_t>(end - vbStr.data());
+                    }
+                    if (cnt == 4 && vb[2] > 0.0 && vb[3] > 0.0) hasVb = true;
+                }
+                std::string wStr, hStr;
+                bool okW = false, okH = false;
+                f64 widthMm  = hasVb ? (vb[2] * kPxToMm) : (300.0 * kPxToMm);
+                f64 heightMm = hasVb ? (vb[3] * kPxToMm) : (150.0 * kPxToMm);
+                if (extractXmlAttr(t, "width", wStr)) {
+                    const f64 v = parseCssLength(wStr, 0.0, okW);
+                    if (okW && v > 0.0) widthMm = v;
+                }
+                if (extractXmlAttr(t, "height", hStr)) {
+                    const f64 v = parseCssLength(hStr, 0.0, okH);
+                    if (okH && v > 0.0) heightMm = v;
+                }
+                vpUserW = hasVb ? vb[2] : (widthMm / kPxToMm);
+                vpUserH = hasVb ? vb[3] : (heightMm / kPxToMm);
+                if (hasVb) {
+                    f64 sx = widthMm / vb[2];
+                    f64 sy = heightMm / vb[3];
+                    f64 tx = 0.0, ty = 0.0;
+                    std::string par;
+                    extractXmlAttr(t, "preserveAspectRatio", par);
+                    if (par.find("none") == std::string::npos) {
+                        const f64 s = std::min(sx, sy);
+                        sx = sy = s;
+                        f64 ax = 0.5, ay = 0.5;
+                        if (par.find("xMin") != std::string::npos) ax = 0.0;
+                        else if (par.find("xMax") != std::string::npos) ax = 1.0;
+                        if (par.find("YMin") != std::string::npos) ay = 0.0;
+                        else if (par.find("YMax") != std::string::npos) ay = 1.0;
+                        tx = (widthMm - vb[2] * sx) * ax;
+                        ty = (heightMm - vb[3] * sy) * ay;
+                    }
+                    rootMmMap = SvgMat2D{sx, 0.0, 0.0, sy, tx - vb[0] * sx, ty - vb[1] * sy};
+                }
+                break;
+            }
+        }
+    }
+
+    auto extractShapeLen = [&](std::string_view tag, std::string_view attr, int axis, f64 fallback = 0.0) -> f64 {
+        std::string raw;
+        if (!extractXmlAttr(tag, attr, raw)) return fallback;
+        // Convert CSS length into user-space units (px-equivalent before rootMmMap):
+        const f64 pctRef = (axis == 2) ? (std::hypot(vpUserW, vpUserH) / std::sqrt(2.0))
+                                       : ((axis == 1) ? vpUserH : vpUserW);
+        size_t p = 0;
+        while (p < raw.size() && std::isspace(static_cast<unsigned char>(raw[p]))) ++p;
+        if (p >= raw.size()) return fallback;
+        char* end = nullptr;
+        const f64 val = std::strtod(raw.data() + p, &end);
+        if (end == raw.data() + p || !std::isfinite(val)) return fallback;
+        size_t u = static_cast<size_t>(end - raw.data());
+        while (u < raw.size() && std::isspace(static_cast<unsigned char>(raw[u]))) ++u;
+        size_t uEnd = raw.size();
+        while (uEnd > u && std::isspace(static_cast<unsigned char>(raw[uEnd - 1]))) --uEnd;
+        std::string unit(raw.substr(u, uEnd - u));
+        for (char& c : unit) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (unit.empty() || unit == "px") return val;
+        if (unit == "%") return val * pctRef * 0.01;
+        bool ok = false;
+        const f64 mm = parseCssLength(raw, 0.0, ok);
+        return ok ? (mm / kPxToMm) : val;
+    };
+
+    std::vector<SvgMat2D> xformStack(1, rootMmMap);
+    // Map SVG 2D mm coordinates (x right, y down) into Frame's Top (XZ) plane: (x, 0, -y) (index.html:42258 & 42276).
     auto toWorld = [&](Vec2d p, const SvgMat2D& m) -> Vec3d {
         const Vec2d q = m.apply(p);
-        return {q.x * mmToSceneScale, -q.y * mmToSceneScale, 0.0};
+        return {q.x * mmToSceneScale, 0.0, -q.y * mmToSceneScale};
     };
 
     auto parsePathD = [&](SplineCageData& cage, std::string_view d, const SvgMat2D& xf) {
@@ -1601,17 +1725,17 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
             std::string d;
             if (extractXmlAttr(tag, "d", d)) emitShapeD(d, "Path");
         } else if (tagIs("rect")) {
-            const f64 x = extractXmlDouble(tag, "x"), y = extractXmlDouble(tag, "y");
-            const f64 w = extractXmlDouble(tag, "width"), h = extractXmlDouble(tag, "height");
+            const f64 x = extractShapeLen(tag, "x", 0), y = extractShapeLen(tag, "y", 1);
+            const f64 w = extractShapeLen(tag, "width", 0), h = extractShapeLen(tag, "height", 1);
             if (w > 0 && h > 0) {
                 std::ostringstream ds;
                 ds << "M" << x << "," << y << " L" << (x + w) << "," << y << " L" << (x + w) << "," << (y + h) << " L" << x << "," << (y + h) << " Z";
                 emitShapeD(ds.str(), "Rect");
             }
         } else if (tagIs("circle") || tagIs("ellipse")) {
-            const f64 cx = extractXmlDouble(tag, "cx"), cy = extractXmlDouble(tag, "cy");
-            const f64 rx = tagIs("circle") ? extractXmlDouble(tag, "r") : extractXmlDouble(tag, "rx");
-            const f64 ry = tagIs("circle") ? rx : extractXmlDouble(tag, "ry");
+            const f64 cx = extractShapeLen(tag, "cx", 0), cy = extractShapeLen(tag, "cy", 1);
+            const f64 rx = tagIs("circle") ? extractShapeLen(tag, "r", 2) : extractShapeLen(tag, "rx", 0);
+            const f64 ry = tagIs("circle") ? rx : extractShapeLen(tag, "ry", 1);
             if (rx > 0 && ry > 0) {
                 const f64 kx = rx * 0.55228475, ky = ry * 0.55228475;
                 std::ostringstream ds;
@@ -1623,8 +1747,8 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                 emitShapeD(ds.str(), tagIs("circle") ? "Circle" : "Ellipse");
             }
         } else if (tagIs("line")) {
-            const f64 x1 = extractXmlDouble(tag, "x1"), y1 = extractXmlDouble(tag, "y1");
-            const f64 x2 = extractXmlDouble(tag, "x2"), y2 = extractXmlDouble(tag, "y2");
+            const f64 x1 = extractShapeLen(tag, "x1", 0), y1 = extractShapeLen(tag, "y1", 1);
+            const f64 x2 = extractShapeLen(tag, "x2", 0), y2 = extractShapeLen(tag, "y2", 1);
             std::ostringstream ds;
             ds << "M" << x1 << "," << y1 << " L" << x2 << "," << y2;
             emitShapeD(ds.str(), "Line");
