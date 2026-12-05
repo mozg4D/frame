@@ -24,7 +24,12 @@ inline float2 cubeAxisUVDeriv(float3 dp, float3 n, uint axis) {
 }
 
 inline float3 srgbToLinear(float3 c) {
-    return pow(max(c, float3(0.0f, 0.0f, 0.0f)), float3(2.2f, 2.2f, 2.2f));
+    c = max(c, float3(0.0f, 0.0f, 0.0f));
+    float3 lo = c / 12.92f;
+    float3 hi = pow((c + 0.055f) / 1.055f, float3(2.4f, 2.4f, 2.4f));
+    return float3(c.x <= 0.04045f ? lo.x : hi.x,
+                  c.y <= 0.04045f ? lo.y : hi.y,
+                  c.z <= 0.04045f ? lo.z : hi.z);
 }
 
 inline float mapChannel(float4 s, uint ch) {
@@ -72,7 +77,7 @@ inline float3 perturbWorldNormal(float3 N, float3 pDdx, float3 pDdy, float2 uvDd
     if (dot(tang, tang) < 1e-20f) return N;
     float3 T = normalize(tang);
     float3 B = cross(N, T) * (dot(cross(N, T), b) > 0.0f ? 1.0f : -1.0f);
-    return normalize(T * (q.x * strength) + B * (q.y * strength) + N * q.z);
+    return normalize(T * (q.x * strength) + B * (q.y * strength) + N * max(0.05f, q.z));
 }
 
 inline float3 sampleBindlessNormal(uint srvIdx, float3 worldN, bool hasUv,
@@ -103,9 +108,15 @@ inline float3 sampleBindlessNormal(uint srvIdx, float3 worldN, bool hasUv,
 }
 
 inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 N, float3 V, float ao, float3 emissive) {
-    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), mat.base, mat.metal);
+    float r0 = (mat.ior - 1.0f) / max(1e-4f, mat.ior + 1.0f);
+    float3 F0 = lerp(float3(r0 * r0, r0 * r0, r0 * r0), mat.base, mat.metal);
     float3 R = reflect(-V, N);
     float NdotV = max(dot(N, V), 0.001f);
+    uint envWord = gFrame.bindless4.w;
+    // Bit 31 identifies the prefiltered default Studio SRV without changing the
+    // FrameConstants layout. Off and user images must not create fallback lights.
+    bool studio = envWord == 0xFFFFFFFFu ||
+                  (envWord < 0xFFFFFFFEu && (envWord & 0x80000000u) != 0u);
 
     float3 total = float3(0.0f, 0.0f, 0.0f);
     uint lightCount = min(gFrame.bindless4.y, 16u);
@@ -126,14 +137,14 @@ inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 
             }
             total += evalBrdfDirect(mat, N, V, L) * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten);
         }
-    } else {
+    } else if (studio) {
         // Default 3 studio directional lights (Key warm, Rim cool, Fill subtle) using shared Frame BRDF
-        const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
-        const float3 C0 = float3(2.35f, 2.28f, 2.18f);
-        const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
-        const float3 C1 = float3(0.82f, 0.96f, 1.25f);
-        const float3 L2 = normalize(float3( 0.10f, -0.85f,  0.45f));
-        const float3 C2 = float3(0.32f, 0.35f, 0.40f);
+        const float3 L0 = normalize(float3(-1.0f, 0.85f,  0.2f));
+        const float3 C0 = float3(1.05f, 1.01f, 0.95f) * 2.85f;
+        const float3 L1 = normalize(float3(0.75f, 0.65f, -0.45f));
+        const float3 C1 = float3(0.92f, 0.97f, 1.06f) * 1.25f;
+        const float3 L2 = normalize(float3(0.2f, 0.72f, 0.95f));
+        const float3 C2 = float3(1.0f, 1.0f, 1.03f) * 1.45f;
 
         float3 dirs[3] = {L0, L1, L2};
         float3 cols[3] = {C0, C1, C2};
@@ -144,14 +155,14 @@ inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 
     }
 
     // GGX Prefiltered Specular + Cosine-Convolved Diffuse IBL Environment (Studio HDRI or User Equirectangular HDRI)
-    uint envWord = gFrame.bindless4.w;
     float3 envDiff = float3(0.0f, 0.0f, 0.0f);
     float3 envSpec = float3(0.0f, 0.0f, 0.0f);
     if (envWord == 0xFFFFFFFEu) {
-        envDiff = float3(0.015f, 0.017f, 0.020f) * ao;
-        envSpec = float3(0.012f, 0.014f, 0.018f) * ao;
+        // Off affects illumination, while the viewport owns its backdrop.
+        envDiff = float3(0.0f, 0.0f, 0.0f);
+        envSpec = float3(0.0f, 0.0f, 0.0f);
     } else if (envWord < 0xFFFFFFFEu) {
-        Texture2D<float4> envTex = ResourceDescriptorHeap[envWord];
+        Texture2D<float4> envTex = ResourceDescriptorHeap[envWord & 0x7FFFFFFFu];
         uint envW = 1u, envH = 1u, envMips = 1u;
         envTex.GetDimensions(0, envW, envH, envMips);
         float maxSpecMip = max(float(envMips) - 2.0f, 1.0f);
@@ -169,7 +180,7 @@ inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 
     float3 Fenv = F0 + (max(float3(1.0f - mat.rough, 1.0f - mat.rough, 1.0f - mat.rough), F0) - F0) * pow(1.0f - NdotV, 5.0f);
     if (mat.transmission > 0.01f) {
         float fg = evalSmartGlassFresnel(NdotV, mat.ior, true, mat.isClosed);
-        float3 transTint = lerp(float3(0.20f, 0.24f, 0.29f), mat.base, 0.35f) * (1.0f - fg);
+        float3 transTint = lerp(float3(1.0f, 1.0f, 1.0f), mat.base, 0.35f) * envDiff * (1.0f - fg);
         total += lerp(
             (1.0f - mat.metal) * mat.base * envDiff + Fenv * envSpec * (1.0f - mat.rough * 0.55f),
             transTint * (1.0f - mat.metal) + float3(fg, fg, fg) * envSpec * 1.4f,
