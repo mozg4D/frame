@@ -15,13 +15,16 @@
 #include "geometry/uv_tools.hpp"
 
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#include <emscripten/heap.h>
 #define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
 #else
 #define FRAME_WASM_EXPORT extern "C"
@@ -57,11 +60,33 @@ inline uint32_t ptrToU32(const void* p) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
 }
 
-inline Mat4d readMat4d(const double* m16) {
-    if (!m16) return Mat4d::identity();
-    Mat4d mat{};
-    std::memcpy(mat.m, m16, sizeof(double) * 16);
-    return mat;
+bool readableInputRange(const void* ptr, size_t count, size_t width, size_t alignment = 1u) {
+    if (!ptr) return count == 0u;
+    if (count > std::numeric_limits<size_t>::max() / width) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    const size_t bytes = count * width;
+    if (start % alignment != 0u) return false;
+#ifdef __EMSCRIPTEN__
+    const size_t heapSize = emscripten_get_heap_size();
+    return start <= heapSize && bytes <= heapSize - start;
+#else
+    return bytes <= UINTPTR_MAX - start;
+#endif
+}
+
+bool readMat4d(const double* m16, Mat4d& mat) {
+    mat = Mat4d::identity();
+    if (!m16) return true;
+    if (!readableInputRange(m16, 16u, sizeof(double), alignof(double))) {
+        setLastError("Transform buffer exceeds addressable memory");
+        return false;
+    }
+    std::memcpy(mat.m, m16, sizeof(mat.m));
+    for (double value : mat.m) if (!std::isfinite(value)) {
+        setLastError("Transform contains non-finite values");
+        return false;
+    }
+    return true;
 }
 
 bool buildInputMesh(const float* pos, uint32_t nv,
@@ -71,6 +96,23 @@ bool buildInputMesh(const float* pos, uint32_t nv,
     if (!pos || !idx || nv == 0 || ni < 3 || (ni % 3u) != 0u) {
         setLastError("Invalid input mesh buffers");
         return false;
+    }
+    if (!readableInputRange(pos, nv, sizeof(Vec3f), alignof(float)) ||
+        !readableInputRange(idx, ni, sizeof(u32), alignof(u32))) {
+        setLastError("Input mesh buffers exceed addressable memory");
+        return false;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(nv) * 3u; ++i) {
+        if (!std::isfinite(pos[i])) {
+            setLastError("Input mesh contains non-finite coordinates");
+            return false;
+        }
+    }
+    for (size_t i = 0; i < ni; ++i) {
+        if (idx[i] >= nv) {
+            setLastError("Input mesh index is out of bounds");
+            return false;
+        }
     }
     out = CanonicalMesh{};
     out.creaseAngleDeg = creaseAngleDeg > 0.0f ? creaseAngleDeg : 44.0f;
@@ -227,15 +269,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean(
     const float* posB, uint32_t nvB, const uint32_t* idxB, uint32_t niB, const double* xformB16,
     uint32_t opCode, float creaseAngleDeg) {
     gLastError.clear();
+    cad::BooleanInput input{};
+    if (!readMat4d(xformA16, input.xformA) || !readMat4d(xformB16, input.xformB)) return 0u;
     CanonicalMesh meshA{}, meshB{};
     if (!buildInputMesh(posA, nvA, idxA, niA, creaseAngleDeg, meshA)) return 0u;
     if (!buildInputMesh(posB, nvB, idxB, niB, creaseAngleDeg, meshB)) return 0u;
 
-    cad::BooleanInput input{};
     input.meshA  = &meshA;
-    input.xformA = readMat4d(xformA16);
     input.meshB  = &meshB;
-    input.xformB = readMat4d(xformB16);
     input.op     = (opCode <= 2u) ? static_cast<cad::BooleanOp>(opCode) : cad::BooleanOp::Subtract;
 
     CanonicalMesh out{};
@@ -255,8 +296,37 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_unite(
         setLastError("Unite requires at least one operand");
         return 0u;
     }
-    std::vector<CanonicalMesh> owned(operandCount);
-    std::vector<cad::UniteOperand> ops(operandCount);
+    if (!readableInputRange(descs, operandCount, sizeof(WasmUniteOperandDesc), alignof(WasmUniteOperandDesc))) {
+        setLastError("Unite operand descriptors exceed addressable memory");
+        return 0u;
+    }
+    std::vector<CanonicalMesh> owned;
+    std::vector<cad::UniteOperand> ops;
+    if (operandCount > owned.max_size() || operandCount > ops.max_size()) {
+        setLastError("Unite operand count exceeds addressable storage");
+        return 0u;
+    }
+    // Validate descriptor arithmetic before any count-driven allocation.
+    for (uint32_t i = 0; i < operandCount; ++i) {
+        const auto& d = descs[i];
+        const float* pos = reinterpret_cast<const float*>(static_cast<uintptr_t>(d.posPtr));
+        const uint32_t* idx = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d.idxPtr));
+        if (!pos || !idx || !d.vertexCount || !d.triCount) {
+            setLastError("Invalid input mesh buffers");
+            return 0u;
+        }
+        if (d.triCount > std::numeric_limits<uint32_t>::max() / 3u ||
+            !readableInputRange(pos, d.vertexCount, sizeof(Vec3f), alignof(float)) ||
+            !readableInputRange(idx, static_cast<size_t>(d.triCount) * 3u, sizeof(u32), alignof(u32))) {
+            setLastError("Invalid Unite operand mesh range or triangle count");
+            return 0u;
+        }
+        Mat4d transform;
+        const double* xf = d.xformPtr ? reinterpret_cast<const double*>(static_cast<uintptr_t>(d.xformPtr)) : nullptr;
+        if (!readMat4d(xf, transform)) return 0u;
+    }
+    owned.resize(operandCount);
+    ops.resize(operandCount);
     for (uint32_t i = 0; i < operandCount; ++i) {
         const auto& d = descs[i];
         const float* pos = reinterpret_cast<const float*>(static_cast<uintptr_t>(d.posPtr));
@@ -264,7 +334,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_unite(
         if (!buildInputMesh(pos, d.vertexCount, idx, d.triCount * 3u, 44.0f, owned[i])) return 0u;
         ops[i].mesh = &owned[i];
         const double* xf = d.xformPtr ? reinterpret_cast<const double*>(static_cast<uintptr_t>(d.xformPtr)) : nullptr;
-        ops[i].relativeTransform = readMat4d(xf);
+        if (!readMat4d(xf, ops[i].relativeTransform)) return 0u;
         ops[i].baseMaterialId    = d.baseMatId;
     }
 
@@ -289,6 +359,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_retopo_qem(
     double maxDeviation, double smoothRadius, float creaseAngleDeg,
     uint32_t flags, uint32_t smoothIterations) {
     gLastError.clear();
+    if (selFaceCount && !readableInputRange(selFaces, selFaceCount, sizeof(u32), alignof(u32))) {
+        setLastError("Selected face buffer exceeds addressable memory");
+        return 0u;
+    }
+    for (size_t i = 0; i < selFaceCount; ++i) if (selFaces[i] >= ni / 3u) {
+        setLastError("Selected face index is out of bounds");
+        return 0u;
+    }
     CanonicalMesh in{};
     if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, in)) return 0u;
 
@@ -380,6 +458,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_patch_eval(
         setLastError("Empty SPL1 payload");
         return 0u;
     }
+    if (!readableInputRange(spl1Ptr, spl1Len, 1u)) {
+        setLastError("Out-of-bounds SPL1 payload");
+        return 0u;
+    }
     SplineAuthoringBlob blob{};
     std::string err;
     if (!decodeSplineBlob(std::span<const u8>(spl1Ptr, spl1Len), blob, &err)) {
@@ -410,6 +492,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_patch_rmf_plan(
         setLastError("Empty SPL1 payload");
         return 0u;
     }
+    if (!readableInputRange(spl1Ptr, spl1Len, 1u)) {
+        setLastError("Out-of-bounds SPL1 payload");
+        return 0u;
+    }
     SplineAuthoringBlob blob{};
     std::string err;
     if (!decodeSplineBlob(std::span<const u8>(spl1Ptr, spl1Len), blob, &err)) {
@@ -437,6 +523,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_from_spl1(
     gLastError.clear();
     if (!spl1Ptr || spl1Len == 0u) {
         setLastError("Empty SPL1 payload");
+        return 0u;
+    }
+    if (!readableInputRange(spl1Ptr, spl1Len, 1u)) {
+        setLastError("Out-of-bounds SPL1 payload");
         return 0u;
     }
     SplineAuthoringBlob blob{};
