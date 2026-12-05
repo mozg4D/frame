@@ -160,6 +160,7 @@ struct HashObject {
     std::vector<f32> positions; // 3 * vertexCount
     std::vector<u32> indices;   // 3 * triCount
     std::vector<f32> uv;        // 6 * triCount (face-varying corner UVs)
+    Guid128          uvTagUid{}; // Identity of the authored corner-UV tag
 
     std::optional<SplineAuthoringBlob> spline;
     std::optional<FrameValue>          parameters; // Object authoring: creaseAngle, patchUV, physics, curvature/morph tags, library, authorData
@@ -223,6 +224,13 @@ bool mergeHashToScene(const HashDocument& doc,
                       f64 mmToSceneScale = 0.001,
                       bool recordUndo = true);
 
+// Extend transient import provenance after a normal pass appends shading
+// aliases. The exact index correspondence is validated; authored geometry is
+// not copied or inferred from coordinates. No provenance is written to HASH.
+void extendImportedMeshAliases(SceneStore& scene, EntityId owner,
+                               size_t beforeVertexCount, std::span<const u32> beforeIndices,
+                               const CanonicalMesh& after, std::span<const u32> afterVertexToBefore);
+
 // Exports a native SceneStore + CanonicalMesh list into a canonical binary HASH v1 byte stream.
 bool exportSceneToHash(const SceneStore& scene,
                        std::span<const CanonicalMesh> meshes,
@@ -234,7 +242,11 @@ bool exportSceneToHash(const SceneStore& scene,
 // Helper: convert Frame material HSL (h:0..360, s:0..100, l:0..100) to RGBA8 color
 u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct = 0.0);
 
-// Share URL (`#scene=v1.<base64url(gzip(hashBytes))>`) helpers (exact web index.html:22996 contract; decode also accepts #hash=)
+// Share links use canonical unpadded base64url(gzip(HASH)) under #scene=v1.
+// Import validates the fragment-local version, alphabet/pad bits and gzip header
+// before replacing the scene; limits are 16 MiB packed and 512 MiB decoded.
+// Legacy #hash= accepts raw HASH or gzip. Generic decodeBase64Url additionally
+// accepts standard base64 (for native binary API payloads) without Share limits.
 std::string encodeBase64Url(std::span<const u8> bytes);
 bool decodeBase64Url(std::string_view input, std::vector<u8>& outBytes);
 bool encodeSceneToShareUrl(const SceneStore& scene,

@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <type_traits>
 #include <unordered_set>
 
 namespace frame::hash {
@@ -852,6 +854,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
                 } else if (obj.uv.empty() && readTyped(address(tid, K::uv), RecordType::Float32, tmp) && !tmp.empty()) {
                     obj.uv.resize(tmp.size() / 4);
                     std::memcpy(obj.uv.data(), tmp.data(), tmp.size());
+                    obj.uvTagUid = tid;
                 }
             }
         }
@@ -1132,7 +1135,13 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                                             prog.widgets.push_back(std::move(w));
                                         }
                                     }
-                                    if (!prog.id.empty()) scene.programs().set(std::move(prog));
+                                    // Canonical Web source is an index into refs, not a
+                                    // Native declarative program. Keep that opaque record
+                                    // without inventing a second empty program.
+                                    const FrameValue* source = d->findKey("source");
+                                    if (!prog.id.empty() && source && source->kind == FrameValue::Kind::String) {
+                                        scene.programs().set(std::move(prog));
+                                    }
                                 }
                             }
                         }
@@ -1240,6 +1249,129 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
     return ad;
 }
 
+// Transient import layout lives beside opaque authoring, never in exported
+// HASH. It records only shading-alias provenance, not another polygon scene.
+constexpr std::string_view kImportLayout = "__frameHashImportLayout";
+constexpr std::string_view kOpaqueAuthoring = "__frameHashOpaqueAuthoring";
+
+u64 meshTopologySignature(size_t vertexCount, std::span<const u32> indices) {
+    u64 h = 1469598103934665603ull;
+    auto mix = [&](u64 value) { h ^= value; h *= 1099511628211ull; };
+    mix(vertexCount);
+    mix(indices.size());
+    for (u32 index : indices) mix(index);
+    return h;
+}
+
+u64 meshTopologySignature(const CanonicalMesh& mesh) {
+    return meshTopologySignature(mesh.positions.size(), mesh.indices);
+}
+
+FrameValue* unwrapOpaqueAuthoring(FrameValue& value) {
+    for (auto& [key, child] : value.objectVal) {
+        if (key == kOpaqueAuthoring && child.kind == FrameValue::Kind::Object && value.findKey(kImportLayout)) return &child;
+    }
+    return &value;
+}
+
+// Owner-scoped, inert AuthorData extension for authored native controls that
+// the shared SPL1 schema does not declare. Web preserves AuthorData on load/save;
+// it need not interpret these controls. No geometry, evaluated state or GUID
+// references live in this record, so owner copy/remapping cannot stale a link.
+constexpr std::string_view kNativeParametersFormat = "frame.native-parameters";
+
+bool validNativeParameters(const FrameValue& data) {
+    if (data.kind != FrameValue::Kind::Object) return false;
+    const auto* kind = data.findKey("kind");
+    if (!kind || kind->kind != FrameValue::Kind::String) return false;
+    auto number = [](const FrameValue& v) {
+        return (v.kind == FrameValue::Kind::Int || v.kind == FrameValue::Kind::Double) && std::isfinite(v.asNumber());
+    };
+    std::unordered_set<std::string_view> keys;
+    for (const auto& [key, value] : data.objectVal) {
+        if (!keys.insert(key).second) return false;
+        if (key == "kind") continue;
+        if (kind->strVal == "camera") {
+            if (key == "projection") {
+                if (value.kind != FrameValue::Kind::String || (value.strVal != "perspective" && value.strVal != "orthographic")) return false;
+            } else if (key == "fov" || key == "near" || key == "far") {
+                if (!number(value) || value.asNumber() <= 0.0 || (key == "fov" && value.asNumber() >= 180.0)) return false;
+            } else return false;
+        } else if (kind->strVal == "lathe") {
+            if (key == "capEnds") { if (value.kind != FrameValue::Kind::Bool) return false; }
+            else if (key == "segments" || key == "axis" || key == "subdivPerCurve") {
+                if (!number(value) || value.asNumber() < 0.0 || value.asNumber() > 4294967295.0 || std::floor(value.asNumber()) != value.asNumber()) return false;
+                if (key == "axis" && value.asNumber() > 2.0) return false;
+                if (key == "segments" && value.asNumber() < 3.0) return false;
+            } else return false;
+        } else if (kind->strVal == "sweep") {
+            if (key == "capEnds" || key == "preserveProfilePivot") { if (value.kind != FrameValue::Kind::Bool) return false; }
+            else if (key == "scaleStart" || key == "scaleEnd" || key == "twistDeg") { if (!number(value)) return false; }
+            else if (key == "profileSubdiv" || key == "pathSubdiv") {
+                if (!number(value) || value.asNumber() < 0.0 || value.asNumber() > 4294967295.0 || std::floor(value.asNumber()) != value.asNumber()) return false;
+            } else return false;
+        } else if (kind->strVal == "light") {
+            if (key == "point") { if (value.kind != FrameValue::Kind::Bool) return false; }
+            else if (key == "rgb") {
+                if (value.kind != FrameValue::Kind::Array || value.arrayVal.size() != 3u) return false;
+                for (const auto& channel : value.arrayVal) if (!number(channel) || channel.asNumber() < 0.0 || channel.asNumber() > std::numeric_limits<f32>::max()) return false;
+            } else return false;
+        } else return false;
+    }
+    if (kind->strVal == "camera") {
+        const auto* near = data.findKey("near");
+        const auto* far = data.findKey("far");
+        if ((far ? far->asNumber() : 10000.0) <= (near ? near->asNumber() : 0.05)) return false;
+    }
+    return kind->strVal == "camera" || kind->strVal == "lathe" || kind->strVal == "sweep" || kind->strVal == "light";
+}
+
+bool sameNativeParameters(const FrameValue& a, const FrameValue& b) {
+    if (!validNativeParameters(a) || !validNativeParameters(b) || a.objectVal.size() != b.objectVal.size()) return false;
+    for (const auto& [key, value] : a.objectVal) {
+        const auto* other = b.findKey(key);
+        if (!other) return false;
+        if (value.kind == FrameValue::Kind::String) {
+            if (other->kind != value.kind || other->strVal != value.strVal) return false;
+        } else if (value.kind == FrameValue::Kind::Bool) {
+            if (other->kind != value.kind || other->boolVal != value.boolVal) return false;
+        } else if (value.kind == FrameValue::Kind::Array) {
+            if (other->kind != value.kind || other->arrayVal.size() != value.arrayVal.size()) return false;
+            for (size_t i = 0; i < value.arrayVal.size(); ++i) if (value.arrayVal[i].asNumber() != other->arrayVal[i].asNumber()) return false;
+        } else if (value.asNumber() != other->asNumber()) return false;
+    }
+    return true;
+}
+
+std::string_view nativeParameterKind(EntityKind kind) {
+    switch (kind) {
+        case EntityKind::Camera: return "camera";
+        case EntityKind::Lathe: return "lathe";
+        case EntityKind::Sweep: return "sweep";
+        case EntityKind::Light: return "light";
+        default: return {};
+    }
+}
+
+const FrameValue* nativeParameters(const HashObject& object, EntityKind entityKind) {
+    if (!object.parameters) return nullptr;
+    const auto* envelope = object.parameters->findKey("authorData");
+    const auto* records = envelope ? envelope->findKey("records") : nullptr;
+    if (!records || records->kind != FrameValue::Kind::Array) return nullptr;
+    for (const auto& record : records->arrayVal) {
+        const auto* kind = record.findKey("kind");
+        const auto* payload = record.findKey("payload");
+        const auto* format = payload ? payload->findKey("format") : nullptr;
+        const auto* version = payload ? payload->findKey("version") : nullptr;
+        const auto* data = payload ? payload->findKey("data") : nullptr;
+        if (kind && kind->kind == FrameValue::Kind::String && kind->strVal == "opaque" &&
+            format && format->kind == FrameValue::Kind::String && format->strVal == kNativeParametersFormat &&
+            version && (version->kind == FrameValue::Kind::Int || version->kind == FrameValue::Kind::Double) && version->asNumber() == 1.0 &&
+            data && validNativeParameters(*data) && data->findKey("kind")->strVal == nativeParameterKind(entityKind)) return data;
+    }
+    return nullptr;
+}
+
 bool importHashToSceneImpl(const HashDocument& doc,
                            SceneStore& scene,
                            std::vector<CanonicalMesh>& outMeshes,
@@ -1254,7 +1386,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
         scene.clear();
         outMeshes.clear();
         scene.unknownHashRecords() = doc.unknownRecords;
-        if (doc.hasUnits) scene.setSavedDisplayUnit(doc.units[0]);
+        if (doc.hasUnits) {
+            scene.setSavedDisplayUnit(doc.units[0]);
+            scene.setSavedRescaleUnit(doc.units[1]);
+        }
+        scene.setSavedHashCamera(doc.camera);
     }
 
     // 1. Import texture assets (K::assets)
@@ -1392,6 +1528,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
         u32 meshIdx = kInvalidU32;
         u32 baseMatId = kInvalidU32;
         BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 0.0f};
+        std::vector<std::vector<u32>> importedVertexAliases;
+        bool hasQuadPatch = false;
+        if (obj.parameters) {
+            if (const auto* tags = obj.parameters->findKey("tags"); tags && tags->kind == FrameValue::Kind::Array) {
+                for (const auto& tag : tags->arrayVal) {
+                    const auto* kind = tag.findKey("kind");
+                    if (kind && kind->kind == FrameValue::Kind::String && kind->strVal == "quad_patch") hasQuadPatch = true;
+                }
+            }
+        }
 
         if (!obj.positions.empty() && !obj.indices.empty()) {
             CanonicalMesh cm{};
@@ -1422,7 +1568,54 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
 
             applyMaterialMasksToMesh(cm, effTags, baseMatId);
-            cm.computeCreaseNormals(cornerUvs);
+            // QuadPatch consumes authored topology. Splitting it for shading
+            // before the non-destructive generator changes its source mesh.
+            if (hasQuadPatch && cornerUvs.empty()) {
+                cm.computeSmoothNormals();
+                importedVertexAliases.resize(vc);
+                for (u32 v = 0; v < vc; ++v) importedVertexAliases[v].push_back(v);
+            } else {
+                const std::vector<Vec3f> authoredPositions = cm.positions;
+                cm.computeCreaseNormals(cornerUvs);
+                importedVertexAliases.resize(vc);
+                for (size_t corner = 0; corner < obj.indices.size(); ++corner) {
+                    const u32 source = obj.indices[corner];
+                    const u32 alias = cm.indices[corner];
+                    if (source >= importedVertexAliases.size()) continue;
+                    auto& aliases = importedVertexAliases[source];
+                    if (std::find(aliases.begin(), aliases.end(), alias) == aliases.end()) aliases.push_back(alias);
+                }
+                // Keep the first shading alias at the authored vertex index.
+                // This also retains unused authored vertices, which a shading
+                // pass must not silently delete from a HASH source mesh.
+                std::vector<u32> remap(cm.positions.size(), kInvalidU32);
+                std::vector<Vec3f> orderedPositions = authoredPositions;
+                std::vector<Vec3f> orderedNormals(vc, Vec3f{0.0f, 1.0f, 0.0f});
+                std::vector<Vec2f> orderedUvs;
+                if (!cm.uvs.empty()) orderedUvs.resize(vc);
+                for (u32 source = 0; source < vc; ++source) {
+                    auto& aliases = importedVertexAliases[source];
+                    for (size_t ai = 0; ai < aliases.size(); ++ai) {
+                        const u32 old = aliases[ai];
+                        const u32 mapped = ai == 0 ? source : static_cast<u32>(orderedPositions.size());
+                        remap[old] = mapped;
+                        if (ai == 0) {
+                            orderedNormals[mapped] = cm.normals[old];
+                            if (!orderedUvs.empty()) orderedUvs[mapped] = cm.uvs[old];
+                        } else {
+                            orderedPositions.push_back(cm.positions[old]);
+                            orderedNormals.push_back(cm.normals[old]);
+                            if (!orderedUvs.empty()) orderedUvs.push_back(cm.uvs[old]);
+                        }
+                        aliases[ai] = mapped;
+                    }
+                    if (aliases.empty()) aliases.push_back(source);
+                }
+                for (u32& index : cm.indices) index = remap[index];
+                cm.positions = std::move(orderedPositions);
+                cm.normals = std::move(orderedNormals);
+                if (!orderedUvs.empty()) cm.uvs = std::move(orderedUvs);
+            }
             // Canonical web K::projection (12 Float64s): local Cubic UV projection box matrix!
             if (obj.projection.size() == 12) {
                 Mat4d projM = unpackFrameMatrix12(obj.projection);
@@ -1494,6 +1687,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
         pivot.m[14] *= mmToSceneScale;
 
         EntityCreateDesc desc{};
+        // Parent-first construction must not replace the authored flat K::all
+        // ordering. Explicit browser reordering still takes precedence later.
+        if (!merge && idx < static_cast<size_t>(std::numeric_limits<i32>::max() / 16 - 1)) desc.siblingOrder = static_cast<i32>(idx * 16);
         desc.name        = obj.name;
         desc.guid        = (merge && scene.findByGuid(obj.id).isValid()) ? scene.allocateFreshGuid() : obj.id;
         desc.local       = local;
@@ -1726,6 +1922,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
         } else if (obj.spline.has_value() && parametric::isParamSolidType(obj.spline->type)) {
             desc.kind           = EntityKind::ParamSolid;
             desc.paramSolidDesc = parametric::paramSolidFromSplineBlob(*obj.spline, mmToSceneScale);
+            // SPL1 omits values equal to Web defaults; do not substitute the
+            // unrelated native constructor defaults for those omitted fields.
+            const auto shape = obj.spline->type;
+            if (shape == SplineShapeType::Nut || shape == SplineShapeType::Washer || shape == SplineShapeType::Bolt) {
+                if (!obj.spline->findNumberParam("angle approximation")) desc.paramSolidDesc.approxAngleDeg = 20.0;
+                if (!obj.spline->findStringParam("type")) {
+                    if (shape == SplineShapeType::Washer) desc.paramSolidDesc.hardwareType = "DIN 125";
+                    if (shape == SplineShapeType::Bolt) desc.paramSolidDesc.hardwareType = "DIN 912";
+                }
+            }
         } else if (obj.spline.has_value() && parametric::isParamSplineType(obj.spline->type)) {
             desc.kind            = EntityKind::ParamSpline;
             desc.paramSplineDesc = parametric::paramSplineFromSplineBlob(*obj.spline, mmToSceneScale);
@@ -1888,6 +2094,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Render) {
             desc.kind = EntityKind::Camera;
+            desc.cameraParams.environment = "off"; // Omitted SPL1 Web default.
             if (auto v = obj.spline->findNumberParam("resolution x")) desc.cameraParams.resX = static_cast<u32>(std::clamp(std::lround(*v), 64l, 8192l));
             if (auto v = obj.spline->findNumberParam("resolution y")) desc.cameraParams.resY = static_cast<u32>(std::clamp(std::lround(*v), 64l, 8192l));
             if (auto v = obj.spline->findNumberParam("samples"))      desc.cameraParams.samples = static_cast<u32>(std::clamp(std::lround(*v), 1l, 4096l));
@@ -1924,6 +2131,39 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.kind = EntityKind::Mesh;
         }
 
+        if (const auto* native = nativeParameters(obj, desc.kind)) {
+            const std::string& kind = native->findKey("kind")->strVal;
+            auto readNum = [&](const char* key, auto& destination) {
+                if (const auto* v = native->findKey(key)) destination = static_cast<std::remove_reference_t<decltype(destination)>>(v->asNumber());
+            };
+            auto readBool = [&](const char* key, bool& destination) {
+                if (const auto* v = native->findKey(key)) destination = v->boolVal;
+            };
+            if (kind == "camera" && desc.kind == EntityKind::Camera) {
+                readNum("fov", desc.cameraParams.fovDeg);
+                readNum("near", desc.cameraParams.nearClip);
+                readNum("far", desc.cameraParams.farClip);
+                if (const auto* v = native->findKey("projection")) desc.cameraParams.projection = v->strVal;
+            } else if (kind == "lathe" && desc.kind == EntityKind::Lathe) {
+                readNum("segments", desc.latheParams.segments);
+                readNum("axis", desc.latheParams.axis);
+                readNum("subdivPerCurve", desc.latheParams.subdivPerCurve);
+                readBool("capEnds", desc.latheParams.capEnds);
+            } else if (kind == "sweep" && desc.kind == EntityKind::Sweep) {
+                readNum("scaleStart", desc.sweepParams.scaleStart);
+                readNum("scaleEnd", desc.sweepParams.scaleEnd);
+                readNum("twistDeg", desc.sweepParams.twistDeg);
+                readNum("profileSubdiv", desc.sweepParams.profileSubdiv);
+                readNum("pathSubdiv", desc.sweepParams.pathSubdiv);
+                readBool("capEnds", desc.sweepParams.capEnds);
+                readBool("preserveProfilePivot", desc.sweepParams.preserveProfilePivot);
+            } else if (kind == "light" && desc.kind == EntityKind::Light) {
+                if (const auto* rgb = native->findKey("rgb")) desc.lightParams.color = {
+                    static_cast<f32>(rgb->arrayVal[0].asNumber()), static_cast<f32>(rgb->arrayVal[1].asNumber()), static_cast<f32>(rgb->arrayVal[2].asNumber())};
+                if (const auto* point = native->findKey("point")) desc.lightParams.kind = point->boolVal ? LightKind::Point : LightKind::Directional;
+            }
+        }
+
         if (obj.parent.isValid()) {
             auto pit = entityByGuid.find(obj.parent);
             if (pit != entityByGuid.end()) desc.parent = pit->second;
@@ -1940,6 +2180,26 @@ bool importHashToSceneImpl(const HashDocument& doc,
 
         const EntityId eid = scene.createEntity(desc);
         entityByGuid[obj.id] = eid;
+        // Binary appearance tags are authoring (including their identities and
+        // precedence), even when their evaluated mesh will be rebuilt.
+        if (!obj.materialTags.empty()) {
+            std::vector<MaterialFaceTag> tags;
+            for (const auto& authored : obj.materialTags) {
+                const auto mat = matIdByGuid.find(authored.materialUid);
+                if (mat == matIdByGuid.end()) continue;
+                MaterialFaceTag tag{};
+                tag.tagUid = authored.tagUid;
+                tag.materialId = mat->second;
+                tag.authoredFaceMaskBytes = static_cast<u32>(authored.faceMaskBits.size());
+                for (size_t byte = 0; byte < authored.faceMaskBits.size(); ++byte) {
+                    for (u32 bit = 0; bit < 8u; ++bit) {
+                        if (authored.faceMaskBits[byte] & (1u << bit)) tag.faceIndices.push_back(static_cast<u32>(byte * 8u + bit));
+                    }
+                }
+                tags.push_back(std::move(tag));
+            }
+            scene.setMaterialTags(eid, std::move(tags));
+        }
 
         // Restore per-object binary FrameValue authoring tags (Morph, Curvature, Physics, AuthorData)
         if (obj.parameters && obj.parameters->kind == FrameValue::Kind::Object) {
@@ -2005,6 +2265,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                     }
                                     if (const FrameValue* hb = sval.findKey("hb"); hb && hb->kind == FrameValue::Kind::Array && hb->arrayVal.size() >= 3) {
                                         seg.hb = {hb->arrayVal[0].asNumber(0.0) * mmToSceneScale, hb->arrayVal[1].asNumber(0.0) * mmToSceneScale, hb->arrayVal[2].asNumber(0.0) * mmToSceneScale};
+                                    }
+                                    if (const FrameValue* v = sval.findKey("soft"); v && v->kind == FrameValue::Kind::Bool) {
+                                        seg.hasSoft = true;
+                                        seg.soft = v->boolVal;
+                                    }
+                                    if (const FrameValue* v = sval.findKey("boundary"); v && v->kind == FrameValue::Kind::Bool) {
+                                        seg.hasBoundary = true;
+                                        seg.boundary = v->boolVal;
                                     }
                                     if (const FrameValue* sq = sval.findKey("sequence"); sq && sq->kind == FrameValue::Kind::String) seg.sequence = sq->strVal;
                                     if (const FrameValue* ap = sval.findKey("approximation"); ap && ap->kind == FrameValue::Kind::Object) {
@@ -2087,11 +2355,18 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                         }
                                         const FrameValue& dv = row.arrayVal[1];
                                         if (dv.kind == FrameValue::Kind::Array && dv.arrayVal.size() >= 3) {
-                                            mp.deltas.push_back({vi, {
+                                            const Vec3f delta{
                                                 static_cast<f32>(dv.arrayVal[0].asNumber(0.0) * mmToSceneScale),
                                                 static_cast<f32>(dv.arrayVal[1].asNumber(0.0) * mmToSceneScale),
                                                 static_cast<f32>(dv.arrayVal[2].asNumber(0.0) * mmToSceneScale)
-                                            }});
+                                            };
+                                            if (!mt.isSplineDomain && vi < importedVertexAliases.size()) {
+                                                // Shading may reorder and split a logical source
+                                                // vertex. Every alias must receive the same delta.
+                                                for (u32 alias : importedVertexAliases[vi]) mp.deltas.push_back({alias, delta});
+                                            } else if (mt.isSplineDomain) {
+                                                mp.deltas.push_back({vi, delta});
+                                            }
                                         }
                                     }
                                 }
@@ -2172,7 +2447,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     }
                 }
                 if (const FrameValue* gv = phVal->findKey("gravity"); gv && gv->kind == FrameValue::Kind::Array && gv->arrayVal.size() >= 3) {
-                    pt.gravity = {gv->arrayVal[0].asNumber(0.0), gv->arrayVal[1].asNumber(-9.81), gv->arrayVal[2].asNumber(0.0)};
+                    pt.gravity = {gv->arrayVal[0].asNumber(0.0) * mmToSceneScale,
+                                  gv->arrayVal[1].asNumber(-9810.0) * mmToSceneScale,
+                                  gv->arrayVal[2].asNumber(0.0) * mmToSceneScale};
                 }
                 if (const FrameValue* mm = phVal->findKey("masses"); mm && mm->kind == FrameValue::Kind::Object) {
                     pt.namedMasses.clear();
@@ -2195,6 +2472,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             if (const FrameValue* cmVal = obj.parameters->findKey("cellMasks"); cmVal && cmVal->kind == FrameValue::Kind::Array) {
                 std::vector<MaterialFaceTag> mTags;
+                if (const auto* existing = scene.materialTags(eid)) mTags = *existing;
+                std::unordered_set<size_t> pairedTags;
                 for (const auto& entry : cmVal->arrayVal) {
                     if (entry.kind != FrameValue::Kind::Object) continue;
                     const FrameValue* mHex = entry.findKey("material");
@@ -2207,7 +2486,17 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     MaterialFaceTag tag{};
                     tag.materialId = mit->second;
                     for (const auto& c : cells->arrayVal) tag.cellIndices.push_back(static_cast<u32>(std::max<i64>(0, std::llround(c.asNumber(0.0)))));
-                    if (!tag.cellIndices.empty()) mTags.push_back(std::move(tag));
+                    if (!tag.cellIndices.empty()) {
+                        bool paired = false;
+                        for (size_t ti = 0; ti < mTags.size(); ++ti) {
+                            if (pairedTags.contains(ti) || mTags[ti].materialId != tag.materialId || mTags[ti].faceIndices.empty()) continue;
+                            mTags[ti].cellIndices = std::move(tag.cellIndices);
+                            pairedTags.insert(ti);
+                            paired = true;
+                            break;
+                        }
+                        if (!paired) mTags.push_back(std::move(tag));
+                    }
                 }
                 if (!mTags.empty()) scene.setMaterialTags(eid, std::move(mTags));
             }
@@ -2331,6 +2620,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     else if (path == "rotation") addVec3Tracks(AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0);
                     else if (path == "scale")    addVec3Tracks(AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0);
                     else {
+                        const FrameValue* dimensions = trObj.findKey("dimensions");
+                        const FrameValue* base = trObj.findKey("base");
+                        if ((dimensions && dimensions->asNumber(1.0) > 1.0) ||
+                            (base && base->kind == FrameValue::Kind::Array)) continue;
                         AnimationTrack tr{};
                         tr.targetGuid   = desc.guid;
                         tr.channel      = AnimChannelKind::CustomProperty;
@@ -2366,6 +2659,18 @@ bool importHashToSceneImpl(const HashDocument& doc,
                         opaqueObj.objectVal.push_back({pk, pv});
                     }
                 }
+                if (const FrameValue* animation = obj.parameters->findKey("animation"); animation && animation->kind == FrameValue::Kind::Array) {
+                    FrameValue retained{}; retained.kind = FrameValue::Kind::Array;
+                    for (const auto& row : animation->arrayVal) {
+                        if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() < 2 || row.arrayVal[0].kind != FrameValue::Kind::String) continue;
+                        const std::string& path = row.arrayVal[0].strVal;
+                        if (path == "position" || path == "rotation" || path == "scale") continue;
+                        const FrameValue* dims = row.arrayVal[1].findKey("dimensions");
+                        const FrameValue* base = row.arrayVal[1].findKey("base");
+                        if ((dims && dims->asNumber(1.0) > 1.0) || (base && base->kind == FrameValue::Kind::Array)) retained.arrayVal.push_back(row);
+                    }
+                    if (!retained.arrayVal.empty()) opaqueObj.objectVal.push_back({"animation", std::move(retained)});
+                }
                 if (const FrameValue* tagsArr = obj.parameters->findKey("tags"); tagsArr && tagsArr->kind == FrameValue::Kind::Array) {
                     FrameValue extraTags{};
                     extraTags.kind = FrameValue::Kind::Array;
@@ -2374,6 +2679,15 @@ bool importHashToSceneImpl(const HashDocument& doc,
                         const FrameValue* kv = tv.findKey("kind");
                         if (kv && kv->kind == FrameValue::Kind::String &&
                             (kv->strVal == "morph" || kv->strVal == "curvature" || kv->strVal == "quad_patch")) {
+                            // Keep source identities/order and metadata absent
+                            // from native runtime tags, without duplicating pose
+                            // deltas or the complete reference cage.
+                            FrameValue metadata{}; metadata.kind = FrameValue::Kind::Object;
+                            for (const auto& [key, value] : tv.objectVal) {
+                                if (key == "poses" || key == "reference" || key == "domain" || key == "active" || key == "params" || key == "mask") continue;
+                                metadata.objectVal.emplace_back(key, value);
+                            }
+                            extraTags.arrayVal.push_back(std::move(metadata));
                             continue;
                         }
                         extraTags.arrayVal.push_back(tv);
@@ -2391,6 +2705,50 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
         }
 
+        {
+            FrameValue wrapper{}; wrapper.kind = FrameValue::Kind::Object;
+            FrameValue opaque{}; opaque.kind = FrameValue::Kind::Object;
+            if (const auto* bytes = scene.opaqueObjectParams(eid)) decodeFrameValue(*bytes, opaque);
+            FrameValue layout{}; layout.kind = FrameValue::Kind::Object;
+            if (obj.uvTagUid.isValid()) {
+                FrameValue uid{}; uid.kind = FrameValue::Kind::String; uid.strVal = obj.uvTagUid.toHex();
+                layout.objectVal.emplace_back("uvTag", std::move(uid));
+            }
+            if (baseMatId == kInvalidU32 && desc.kind != EntityKind::Group && desc.kind != EntityKind::Light &&
+                desc.kind != EntityKind::Camera && desc.kind != EntityKind::Target) {
+                // An imported unbound owner has no authored material. Retain
+                // that distinction from a native color-only owner until its
+                // appearance is actually edited.
+                const u64 appearance = (static_cast<u64>(desc.colorRgba8) << 32) |
+                                       (static_cast<u64>(desc.roughness8) << 16) |
+                                       (static_cast<u64>(desc.metallic8) << 8) | desc.matType;
+                FrameValue value{}; value.kind = FrameValue::Kind::String; value.strVal = std::to_string(appearance);
+                layout.objectVal.emplace_back("unboundAppearance", std::move(value));
+            }
+            if (!importedVertexAliases.empty() && meshIdx < outMeshes.size()) {
+                const auto& mesh = outMeshes[meshIdx];
+                std::vector<u32> sourceIndices(mesh.positions.size(), kInvalidU32);
+                for (u32 source = 0; source < importedVertexAliases.size(); ++source) {
+                    for (u32 alias : importedVertexAliases[source]) if (alias < sourceIndices.size()) sourceIndices[alias] = source;
+                }
+                FrameValue count{}; count.kind = FrameValue::Kind::Int; count.intVal = static_cast<i64>(importedVertexAliases.size());
+                FrameValue signature{}; signature.kind = FrameValue::Kind::String; signature.strVal = std::to_string(meshTopologySignature(mesh));
+                FrameValue map{}; map.kind = FrameValue::Kind::TypedBytes; map.typedVal.arrayKind = 4u;
+                map.typedVal.bytes.resize(sourceIndices.size() * sizeof(u32));
+                if (!sourceIndices.empty()) std::memcpy(map.typedVal.bytes.data(), sourceIndices.data(), map.typedVal.bytes.size());
+                layout.objectVal.emplace_back("count", std::move(count));
+                layout.objectVal.emplace_back("topology", std::move(signature));
+                layout.objectVal.emplace_back("aliases", std::move(map));
+            }
+            // Avoid adding an allocation to owners with neither opaque data nor
+            // imported polygon aliases.
+            if (!layout.objectVal.empty() || !opaque.objectVal.empty()) {
+                wrapper.objectVal.emplace_back(std::string(kImportLayout), std::move(layout));
+                wrapper.objectVal.emplace_back(std::string(kOpaqueAuthoring), std::move(opaque));
+                std::vector<u8> bytes;
+                if (encodeFrameValue(wrapper, bytes)) scene.setOpaqueObjectParams(eid, std::move(bytes));
+            }
+        }
         if (!desc.parent.isValid()) outResult.rootEntities.push_back(eid);
         if (merge && recordUndo) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         ++outResult.importedEntities;
@@ -2619,6 +2977,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     if (!merge && doc.camera.size() >= 6) {
+        if (doc.camera.size() >= 23u) {
+            scene.setSavedActiveViewIndex(static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[21]), 0, 3)));
+            scene.setSavedSingleView(doc.camera[22] > 0.5);
+        }
         u8 webShade0 = 255u;
         if (outCamera) {
             outResult.importedCamera = outCamera->fromHashCameraArray(doc.camera, mmToSceneScale, &webShade0);
@@ -2643,6 +3005,49 @@ bool importHashToSceneImpl(const HashDocument& doc,
 }
 
 } // namespace
+
+void extendImportedMeshAliases(SceneStore& scene, EntityId owner,
+                               size_t beforeVertexCount, std::span<const u32> beforeIndices,
+                               const CanonicalMesh& after, std::span<const u32> afterVertexToBefore) {
+    const auto* bytes = scene.opaqueObjectParams(owner);
+    if (!bytes || beforeVertexCount == 0 || after.positions.size() < beforeVertexCount ||
+        afterVertexToBefore.size() != after.positions.size() || beforeIndices.size() != after.indices.size()) return;
+    FrameValue state;
+    if (!decodeFrameValue(*bytes, state)) return;
+    FrameValue* layout = nullptr;
+    for (auto& [key, value] : state.objectVal) if (key == kImportLayout) layout = &value;
+    if (!layout || layout->kind != FrameValue::Kind::Object) return;
+    const auto* count = layout->findKey("count");
+    FrameValue* topology = nullptr;
+    FrameValue* aliases = nullptr;
+    for (auto& [key, value] : layout->objectVal) {
+        if (key == "topology") topology = &value;
+        if (key == "aliases") aliases = &value;
+    }
+    if (!count || count->kind != FrameValue::Kind::Int || count->intVal <= 0 || static_cast<u64>(count->intVal) > beforeVertexCount ||
+        !topology || topology->kind != FrameValue::Kind::String || topology->strVal != std::to_string(meshTopologySignature(beforeVertexCount, beforeIndices)) ||
+        !aliases || aliases->kind != FrameValue::Kind::TypedBytes || aliases->typedVal.arrayKind != 4u ||
+        aliases->typedVal.bytes.size() != beforeVertexCount * sizeof(u32)) return;
+    std::vector<u32> oldMap(beforeVertexCount), nextMap(afterVertexToBefore.size());
+    std::memcpy(oldMap.data(), aliases->typedVal.bytes.data(), aliases->typedVal.bytes.size());
+    const size_t originalCount = static_cast<size_t>(count->intVal);
+    for (size_t v = 0; v < beforeVertexCount; ++v) {
+        if (oldMap[v] >= originalCount || (v < originalCount && oldMap[v] != v) || afterVertexToBefore[v] != v) return;
+    }
+    for (size_t v = 0; v < nextMap.size(); ++v) {
+        const u32 parent = afterVertexToBefore[v];
+        if (parent >= beforeVertexCount) return;
+        nextMap[v] = oldMap[parent];
+    }
+    for (size_t c = 0; c < beforeIndices.size(); ++c) {
+        if (after.indices[c] >= afterVertexToBefore.size() || afterVertexToBefore[after.indices[c]] != beforeIndices[c]) return;
+    }
+    topology->strVal = std::to_string(meshTopologySignature(after));
+    aliases->typedVal.bytes.resize(nextMap.size() * sizeof(u32));
+    std::memcpy(aliases->typedVal.bytes.data(), nextMap.data(), aliases->typedVal.bytes.size());
+    std::vector<u8> encoded;
+    if (encodeFrameValue(state, encoded)) scene.setOpaqueObjectParams(owner, std::move(encoded));
+}
 
 bool importHashToScene(const HashDocument& doc,
                        SceneStore& scene,
@@ -2724,13 +3129,35 @@ bool exportSceneToHash(const SceneStore& scene,
 
     // Header global records: K::version = 1, K::all = ordered guids, K::units, optional K::camera (canonical web 27-Float64!)
     addU32(K::version, 1u);
-    const std::vector<Guid128> orderedAll = scene.orderedGuids();
+    std::vector<Guid128> orderedAll;
+    if (scene.hasCustomSiblingOrder()) orderedAll = scene.orderedGuids();
+    else {
+        std::vector<EntityId> ids = scene.entityIds();
+        std::stable_sort(ids.begin(), ids.end(), [&](EntityId a, EntityId b) { return scene.siblingOrderOf(a) < scene.siblingOrderOf(b); });
+        orderedAll.reserve(ids.size());
+        for (EntityId id : ids) orderedAll.push_back(scene.guids()[scene.toDense(id)]);
+    }
     addIds(K::all, orderedAll);
-    recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedDisplayUnit()}});
+    recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedRescaleUnit()}});
     if (perspectiveCamera) {
         const u8 webShade = nativeShadingToWebIndex(scene.savedShadingMode());
-        const auto camArr = perspectiveCamera->toWebHashCameraArray(sceneToMmScale, webShade, 0u, true);
+        auto camArr = perspectiveCamera->toWebHashCameraArray(sceneToMmScale, webShade, scene.savedActiveViewIndex(), scene.savedSingleView());
+        const auto& retained = scene.savedHashCamera();
+        // A single supplied camera can update only the perspective pose. It
+        // cannot describe the other three saved views or their shading modes.
+        if (retained.size() >= 23u) std::copy(retained.begin() + 12, retained.begin() + 21, camArr.begin() + 12);
+        if (retained.size() == 27u) std::copy(retained.begin() + 24, retained.end(), camArr.begin() + 24);
         addF64(K::camera, camArr);
+    } else if (!scene.savedHashCamera().empty()) {
+        // Headless/API saves retain exact camera pose and expose layout/shading
+        // updates through the independent SceneStore settings.
+        auto camera = scene.savedHashCamera();
+        if (camera.size() >= 23u) {
+            camera[21] = scene.savedActiveViewIndex();
+            camera[22] = scene.savedSingleView() ? 1.0 : 0.0;
+        }
+        if (camera.size() == 27u) camera[23] = nativeShadingToWebIndex(scene.savedShadingMode());
+        addF64(K::camera, camera);
     }
 
     // Export Scene Documentation, Shading Mode (9 modes), Fields, Programs, Root AuthorData, Timeline & Animation tracks
@@ -2813,22 +3240,11 @@ bool exportSceneToHash(const SceneStore& scene,
             }
             rootParams.objectVal.emplace_back("programs", std::move(pArr));
         }
-        if (hasRootAd || hasPrograms) {
-            AuthorEnvelope mergedRoot = rootAd ? *rootAd : AuthorEnvelope{};
-            // Also mirror declarative Scene Control programs as canonical frame.scene-control opaque authorData records!
-            if (hasPrograms) {
-                for (const auto& prog : scene.programs().all()) {
-                    if (prog.id.empty() || mergedRoot.records.contains(prog.id)) continue;
-                    AuthorRecord ar{};
-                    ar.id      = prog.id;
-                    ar.name    = prog.title.empty() ? prog.id : prog.title;
-                    ar.kind    = "opaque";
-                    ar.format  = "frame.scene-control";
-                    ar.payload = prog.source;
-                    mergedRoot.records[ar.id] = std::move(ar);
-                }
-            }
-            rootParams.objectVal.emplace_back("authorData", exportAuthorDataEnvelope(mergedRoot));
+        if (hasRootAd) {
+            // Native declarative programs already persist in global.programs.
+            // They are not canonical Web source/ref SceneControl records;
+            // saving must not append a second authored representation.
+            rootParams.objectVal.emplace_back("authorData", exportAuthorDataEnvelope(*rootAd));
         }
 
         if (scene.animation().hasTracks()) {
@@ -3009,6 +3425,14 @@ bool exportSceneToHash(const SceneStore& scene,
                         (static_cast<u64>(roughs[i]) << 16) |
                         (static_cast<u64>(metals[i]) << 8) |
                         static_cast<u64>(matTypes[i]);
+        if (const auto* bytes = scene.opaqueObjectParams(scene.entityIds()[i])) {
+            FrameValue state;
+            if (decodeFrameValue(*bytes, state)) {
+                const auto* layout = state.findKey(kImportLayout);
+                const auto* appearance = layout ? layout->findKey("unboundAppearance") : nullptr;
+                if (appearance && appearance->kind == FrameValue::Kind::String && appearance->strVal == std::to_string(key)) continue;
+            }
+        }
         auto it = synthMatGuidByKey.find(key);
         if (it == synthMatGuidByKey.end()) {
             const u64 idx = static_cast<u64>(matOrder.size() + 1);
@@ -3045,7 +3469,60 @@ bool exportSceneToHash(const SceneStore& scene,
     for (u32 i = 0; i < n; ++i) {
         const Guid128 oid = guids[i];
         const u32 mIdx = meshIdxs[i];
-        const bool hasMesh = (mIdx != kInvalidU32 && mIdx < meshes.size() && !meshes[mIdx].positions.empty() && !meshes[mIdx].indices.empty());
+        const CanonicalMesh* sourceMesh = mIdx < meshes.size() ? &meshes[mIdx] : nullptr;
+        if (const auto* qt = scene.quadPatchTag(eids[i]); qt && qt->hasSourceBackup && qt->sourceBackup) sourceMesh = qt->sourceBackup.get();
+        if (const auto* tags = scene.curvatureTags(eids[i])) {
+            for (const auto& tag : *tags) {
+                if (tag.hasSourceBackup) { sourceMesh = &tag.sourceBackup; break; }
+            }
+        }
+        const bool hasMesh = sourceMesh && !sourceMesh->positions.empty() && !sourceMesh->indices.empty();
+        Guid128 authoredUvTag{};
+        std::vector<u32> sourceVertexMap;
+        size_t sourceVertexCount = hasMesh ? sourceMesh->positions.size() : 0u;
+        if (hasMesh) {
+            FrameValue stored;
+            const auto* bytes = scene.opaqueObjectParams(eids[i]);
+            if (bytes && decodeFrameValue(*bytes, stored)) {
+                const auto* layout = stored.findKey(kImportLayout);
+                if (const auto* uvTag = layout ? layout->findKey("uvTag") : nullptr; uvTag && uvTag->kind == FrameValue::Kind::String) {
+                    authoredUvTag = Guid128::fromHex(uvTag->strVal).value_or(Guid128{});
+                }
+                const auto* count = layout ? layout->findKey("count") : nullptr;
+                const auto* topology = layout ? layout->findKey("topology") : nullptr;
+                const auto* aliases = layout ? layout->findKey("aliases") : nullptr;
+                if (count && count->kind == FrameValue::Kind::Int && count->intVal > 0 && static_cast<u64>(count->intVal) <= sourceVertexCount &&
+                    topology && topology->kind == FrameValue::Kind::String && topology->strVal == std::to_string(meshTopologySignature(*sourceMesh)) &&
+                    aliases && aliases->kind == FrameValue::Kind::TypedBytes && aliases->typedVal.arrayKind == 4u && aliases->typedVal.bytes.size() == sourceVertexCount * sizeof(u32)) {
+                    std::vector<u32> mapping(sourceVertexCount);
+                    std::memcpy(mapping.data(), aliases->typedVal.bytes.data(), aliases->typedVal.bytes.size());
+                    const size_t originalCount = static_cast<size_t>(count->intVal);
+                    const auto* morph = scene.morphTag(eids[i]);
+                    const auto& positions = morph && !morph->isSplineDomain && morph->restPositions.size() == sourceVertexCount ? morph->restPositions : sourceMesh->positions;
+                    auto same = [](Vec3f a, Vec3f b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+                    bool valid = true;
+                    for (size_t v = 0; v < mapping.size(); ++v) {
+                        if (mapping[v] >= originalCount || (v < originalCount && mapping[v] != v) || !same(positions[v], positions[mapping[v]])) { valid = false; break; }
+                    }
+                    if (valid && morph && !morph->isSplineDomain) {
+                        // A later edit may intentionally split former aliases in
+                        // a pose even while their rest coordinates still match.
+                        for (const auto& pose : morph->poses) {
+                            std::unordered_map<u32, Vec3f> deltas;
+                            for (const auto& [vertex, delta] : pose.deltas) deltas[vertex] = delta;
+                            for (size_t v = originalCount; v < mapping.size(); ++v) {
+                                const auto a = deltas.find(static_cast<u32>(v)), b = deltas.find(mapping[v]);
+                                const Vec3f da = a == deltas.end() ? Vec3f{} : a->second;
+                                const Vec3f db = b == deltas.end() ? Vec3f{} : b->second;
+                                if (!same(da, db)) { valid = false; break; }
+                            }
+                            if (!valid) break;
+                        }
+                    }
+                    if (valid) { sourceVertexCount = originalCount; sourceVertexMap = std::move(mapping); }
+                }
+            }
+        }
         const bool isLight = (kinds[i] == EntityKind::Light);
         const bool isPlant = (kinds[i] == EntityKind::Plant);
         const u8 objType = isLight ? 2u : ((hasMesh && !isPlant) ? 1u : 0u);
@@ -3258,7 +3735,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"samples", static_cast<f64>(cp->samples)});
                 sb.params.push_back({"renderer", std::string(cp->usePathTracer ? "Path tracer" : "Viewport")});
                 sb.params.push_back({"realtime", std::string(cp->realtime ? "on" : "off")});
-                sb.params.push_back({"realtime during navigation", std::string(cp->realtimeDuringNav ? "on" : "off")});
+                sb.params.push_back({"realtime during navigation", cp->realtimeDuringNav});
                 sb.params.push_back({"environment", cp->environment});
                 if (!cp->envImagePath.empty()) sb.params.push_back({"environment image", cp->envImagePath});
                 sb.params.push_back({"fov", cp->fovDeg});
@@ -3414,10 +3891,26 @@ bool exportSceneToHash(const SceneStore& scene,
                 }
                 if (!cmArr.arrayVal.empty()) objParams.objectVal.push_back({"cellMasks", std::move(cmArr)});
             }
-            if (hasMesh && std::abs(meshes[mIdx].creaseAngleDeg - 44.0f) > 1e-3f) {
-                objParams.objectVal.push_back({"creaseAngle", makeDbl(meshes[mIdx].creaseAngleDeg)});
+            if (hasMesh && sourceMesh->creaseAngleDeg != 44.0f) {
+                objParams.objectVal.push_back({"creaseAngle", makeDbl(sourceMesh->creaseAngleDeg)});
             }
             FrameValue tagsArr{}; tagsArr.kind = FrameValue::Kind::Array;
+            FrameValue opaqueState;
+            const FrameValue* retainedTags = nullptr;
+            if (const auto* bytes = scene.opaqueObjectParams(eids[i]); bytes && decodeFrameValue(*bytes, opaqueState)) retainedTags = unwrapOpaqueAuthoring(opaqueState)->findKey("tags");
+            auto retainedTagUid = [&](std::string_view kind, size_t ordinal, Guid128 fallback) {
+                if (!retainedTags || retainedTags->kind != FrameValue::Kind::Array) return fallback;
+                size_t index = 0;
+                for (const auto& tag : retainedTags->arrayVal) {
+                    const auto* tagKind = tag.findKey("kind");
+                    if (!tagKind || tagKind->kind != FrameValue::Kind::String || tagKind->strVal != kind) continue;
+                    if (index++ != ordinal) continue;
+                    const auto* uid = tag.findKey("uid");
+                    if (uid && uid->kind == FrameValue::Kind::String) if (const auto id = Guid128::fromHex(uid->strVal); id && id->isValid()) return *id;
+                    break;
+                }
+                return fallback;
+            };
             if (const MorphTag* mt = scene.morphTag(eids[i])) {
                 const Guid128 morphUid{oid.hi ^ 0x4D4F525048544147ull, oid.lo ^ 0x517CC1B727220A95ull};
                 FrameValue tv{}; tv.kind = FrameValue::Kind::Object;
@@ -3466,7 +3959,7 @@ bool exportSceneToHash(const SceneStore& scene,
                         } else if (mt->isSplineDomain) {
                             keyStr = "v:v" + std::to_string(vi);
                         } else {
-                            keyStr = std::to_string(vi);
+                            keyStr = std::to_string(vi < sourceVertexMap.size() ? sourceVertexMap[vi] : vi);
                         }
                         if (!emittedKeys.insert(keyStr).second) continue;
                         FrameValue row{}; row.kind = FrameValue::Kind::Array;
@@ -3526,6 +4019,8 @@ bool exportSceneToHash(const SceneStore& scene,
                             hbV.arrayVal.push_back(makeDbl(sg.hb.y * sceneToMmScale));
                             hbV.arrayVal.push_back(makeDbl(sg.hb.z * sceneToMmScale));
                             sgObj.objectVal.push_back({"hb", std::move(hbV)});
+                            if (sg.hasSoft) sgObj.objectVal.push_back({"soft", makeBool(sg.soft)});
+                            if (sg.hasBoundary) sgObj.objectVal.push_back({"boundary", makeBool(sg.boundary)});
                             if (!sg.sequence.empty()) sgObj.objectVal.push_back({"sequence", makeStr(sg.sequence)});
                             FrameValue sapObj{}; sapObj.kind = FrameValue::Kind::Object;
                             sapObj.objectVal.push_back({"angle", makeDbl(sg.approxAngle.value_or(refCage->approxAngle > 0.0 ? refCage->approxAngle : 10.0))});
@@ -3555,8 +4050,9 @@ bool exportSceneToHash(const SceneStore& scene,
             if (const auto* cts = scene.curvatureTags(eids[i])) {
                 for (size_t ci = 0; ci < cts->size(); ++ci) {
                     const CurvatureTag& ct = (*cts)[ci];
-                    const Guid128 tagUid{oid.hi ^ (0x4355525654414700ull + ci * 0x9E3779B9ull),
-                                         oid.lo ^ (static_cast<u64>(ci + 1) * 0xBF58476D1CE4E5B9ull)};
+                    const Guid128 tagUid = retainedTagUid("curvature", ci,
+                        Guid128{oid.hi ^ (0x4355525654414700ull + ci * 0x9E3779B9ull),
+                                oid.lo ^ (static_cast<u64>(ci + 1) * 0xBF58476D1CE4E5B9ull)});
                     FrameValue tv{}; tv.kind = FrameValue::Kind::Object;
                     tv.objectVal.push_back({"kind", makeStr("curvature")});
                     tv.objectVal.push_back({"uid", makeStr(tagUid.toHex())});
@@ -3580,7 +4076,8 @@ bool exportSceneToHash(const SceneStore& scene,
                 }
             }
             if (const QuadPatchTag* qt = scene.quadPatchTag(eids[i])) {
-                const Guid128 tagUid{oid.hi ^ 0x5155414450415443ull, oid.lo ^ 0x9E3779B97F4A7C15ull};
+                const Guid128 tagUid = retainedTagUid("quad_patch", 0u,
+                    Guid128{oid.hi ^ 0x5155414450415443ull, oid.lo ^ 0x9E3779B97F4A7C15ull});
                 FrameValue tv{}; tv.kind = FrameValue::Kind::Object;
                 tv.objectVal.push_back({"kind", makeStr("quad_patch")});
                 tv.objectVal.push_back({"uid", makeStr(tagUid.toHex())});
@@ -3593,9 +4090,30 @@ bool exportSceneToHash(const SceneStore& scene,
             if (const auto* opBytes = scene.opaqueObjectParams(eids[i]); opBytes && !opBytes->empty()) {
                 FrameValue opVal{};
                 if (decodeFrameValue(*opBytes, opVal) && opVal.kind == FrameValue::Kind::Object) {
-                    for (auto& [pk, pv] : opVal.objectVal) {
+                    for (auto& [pk, pv] : unwrapOpaqueAuthoring(opVal)->objectVal) {
                         if (pk == "tags" && pv.kind == FrameValue::Kind::Array) {
-                            for (auto& tv : pv.arrayVal) tagsArr.arrayVal.push_back(std::move(tv));
+                            std::vector<FrameValue> ordered;
+                            std::vector<bool> used(tagsArr.arrayVal.size(), false);
+                            for (auto& metadata : pv.arrayVal) {
+                                const auto* kind = metadata.findKey("kind");
+                                if (!kind || kind->kind != FrameValue::Kind::String) continue;
+                                const bool nativeTag = kind->strVal == "morph" || kind->strVal == "curvature" || kind->strVal == "quad_patch";
+                                if (!nativeTag) { ordered.push_back(std::move(metadata)); continue; }
+                                for (size_t t = 0; t < tagsArr.arrayVal.size(); ++t) {
+                                    auto& tag = tagsArr.arrayVal[t];
+                                    const auto* generatedKind = tag.findKey("kind");
+                                    if (used[t] || !generatedKind || generatedKind->strVal != kind->strVal) continue;
+                                    for (auto& [key, value] : metadata.objectVal) {
+                                        if (key == "vertexIds" && value.kind == FrameValue::Kind::Array && value.arrayVal.size() != sourceVertexCount) continue;
+                                        if (!tag.findKey(key)) tag.objectVal.emplace_back(key, std::move(value));
+                                    }
+                                    used[t] = true;
+                                    ordered.push_back(std::move(tag));
+                                    break;
+                                }
+                            }
+                            for (size_t t = 0; t < tagsArr.arrayVal.size(); ++t) if (!used[t]) ordered.push_back(std::move(tagsArr.arrayVal[t]));
+                            tagsArr.arrayVal = std::move(ordered);
                         } else if (objParams.findKey(pk) == nullptr) {
                             objParams.objectVal.push_back({pk, std::move(pv)});
                         }
@@ -3622,9 +4140,9 @@ bool exportSceneToHash(const SceneStore& scene,
                     ph.objectVal.push_back({"groundY", std::move(nullV)});
                 }
                 FrameValue gv{}; gv.kind = FrameValue::Kind::Array;
-                gv.arrayVal.push_back(makeDbl(pt->gravity.x));
-                gv.arrayVal.push_back(makeDbl(pt->gravity.y));
-                gv.arrayVal.push_back(makeDbl(pt->gravity.z));
+                gv.arrayVal.push_back(makeDbl(pt->gravity.x * sceneToMmScale));
+                gv.arrayVal.push_back(makeDbl(pt->gravity.y * sceneToMmScale));
+                gv.arrayVal.push_back(makeDbl(pt->gravity.z * sceneToMmScale));
                 ph.objectVal.push_back({"gravity", std::move(gv)});
                 FrameValue massesObj{}; massesObj.kind = FrameValue::Kind::Object;
                 if (!pt->namedMasses.empty()) {
@@ -3652,8 +4170,90 @@ bool exportSceneToHash(const SceneStore& scene,
                 ph.objectVal.push_back({"colliders", std::move(cv)});
                 objParams.objectVal.push_back({"physics", std::move(ph)});
             }
-            if (const AuthorEnvelope* env = scene.authorData().find(oid); env && (!env->records.empty() || !env->retired.empty())) {
-                objParams.objectVal.push_back({"authorData", exportAuthorDataEnvelope(*env)});
+            // Keep native-only authored controls in a standard typed opaque
+            // AuthorData record, which survives the Web's SPL1 default filter.
+            FrameValue native{}; native.kind = FrameValue::Kind::Object;
+            if (const auto* camera = scene.cameraParams(eids[i]); camera && kinds[i] == EntityKind::Camera) {
+                const CameraParams defaults{};
+                if (camera->fovDeg != defaults.fovDeg) native.objectVal.emplace_back("fov", makeDbl(camera->fovDeg));
+                if (camera->nearClip != defaults.nearClip) native.objectVal.emplace_back("near", makeDbl(camera->nearClip));
+                if (camera->farClip != defaults.farClip) native.objectVal.emplace_back("far", makeDbl(camera->farClip));
+                if (camera->projection != defaults.projection) native.objectVal.emplace_back("projection", makeStr(camera->projection));
+                if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("camera"));
+            } else if (const auto* lathe = scene.latheParams(eids[i]); lathe && kinds[i] == EntityKind::Lathe) {
+                const cad::LatheParams defaults{};
+                if (lathe->segments != defaults.segments) native.objectVal.emplace_back("segments", makeDbl(lathe->segments));
+                if (lathe->axis != defaults.axis) native.objectVal.emplace_back("axis", makeDbl(lathe->axis));
+                if (lathe->subdivPerCurve != defaults.subdivPerCurve) native.objectVal.emplace_back("subdivPerCurve", makeDbl(lathe->subdivPerCurve));
+                if (lathe->capEnds != defaults.capEnds) native.objectVal.emplace_back("capEnds", makeBool(lathe->capEnds));
+                if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("lathe"));
+            } else if (const auto* sweep = scene.sweepParams(eids[i]); sweep && kinds[i] == EntityKind::Sweep) {
+                const cad::SweepParams defaults{};
+                if (sweep->scaleStart != defaults.scaleStart) native.objectVal.emplace_back("scaleStart", makeDbl(sweep->scaleStart));
+                if (sweep->scaleEnd != defaults.scaleEnd) native.objectVal.emplace_back("scaleEnd", makeDbl(sweep->scaleEnd));
+                if (sweep->twistDeg != defaults.twistDeg) native.objectVal.emplace_back("twistDeg", makeDbl(sweep->twistDeg));
+                if (sweep->profileSubdiv != defaults.profileSubdiv) native.objectVal.emplace_back("profileSubdiv", makeDbl(sweep->profileSubdiv));
+                if (sweep->pathSubdiv != defaults.pathSubdiv) native.objectVal.emplace_back("pathSubdiv", makeDbl(sweep->pathSubdiv));
+                if (sweep->capEnds != defaults.capEnds) native.objectVal.emplace_back("capEnds", makeBool(sweep->capEnds));
+                if (sweep->preserveProfilePivot != defaults.preserveProfilePivot) native.objectVal.emplace_back("preserveProfilePivot", makeBool(sweep->preserveProfilePivot));
+                if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("sweep"));
+            } else if (const auto* light = scene.lightParams(eids[i]); light && isLight) {
+                const Vec3f kelvin = kelvinToLinearRgb(linearRgbToKelvin(light->color));
+                if (light->color.x != kelvin.x || light->color.y != kelvin.y || light->color.z != kelvin.z) {
+                    FrameValue rgb{}; rgb.kind = FrameValue::Kind::Array;
+                    rgb.arrayVal = {makeDbl(light->color.x), makeDbl(light->color.y), makeDbl(light->color.z)};
+                    native.objectVal.emplace_back("rgb", std::move(rgb));
+                }
+                if (light->kind == LightKind::Point) native.objectVal.emplace_back("point", makeBool(true));
+                if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("light"));
+            }
+            const AuthorEnvelope* originalEnvelope = scene.authorData().find(oid);
+            AuthorEnvelope authoring;
+            if (originalEnvelope) authoring = *originalEnvelope;
+            std::string extensionId;
+            for (auto it = authoring.records.begin(); it != authoring.records.end();) {
+                FrameValue prior;
+                if (it->second.kind == "opaque" && it->second.format == kNativeParametersFormat && it->second.payloadVersion == 1.0 &&
+                    decodeFrameValue(it->second.rawDataValue, prior) && validNativeParameters(prior) &&
+                    prior.findKey("kind")->strVal == nativeParameterKind(kinds[i])) {
+                    if (!extensionId.empty()) return false; // Conflicting reserved records are not overwritten.
+                    extensionId = it->first;
+                    it = authoring.records.erase(it);
+                } else ++it;
+            }
+            if (!native.objectVal.empty()) {
+                if (!validNativeParameters(native) || authoring.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) return false;
+                if (extensionId.empty()) {
+                    // Never overwrite a user-authored record or reuse a tombstone.
+                    for (u64 attempt = 0;; ++attempt) {
+                        Guid128 id{mixHash64(oid.hi ^ 0x4E41544956455041ull ^ attempt), mixHash64(oid.lo ^ 0x52414D4554455253ull ^ attempt)};
+                        extensionId = id.toHex();
+                        if (id.isValid() && !authoring.records.contains(extensionId) && !authoring.retired.contains(extensionId)) break;
+                    }
+                }
+                const AuthorRecord* previous = originalEnvelope && originalEnvelope->records.contains(extensionId)
+                    ? &originalEnvelope->records.at(extensionId) : nullptr;
+                AuthorRecord record = previous ? *previous : AuthorRecord{};
+                record.id = extensionId;
+                if (record.name.empty()) record.name = "Native authoring parameters";
+                record.kind = "opaque";
+                record.format = kNativeParametersFormat;
+                record.payloadVersion = 1.0;
+                FrameValue prior;
+                const bool changed = !previous || !decodeFrameValue(previous->rawDataValue, prior) || !sameNativeParameters(prior, native);
+                if (changed && !encodeFrameValue(native, record.rawDataValue)) return false;
+                record.revision = changed ? ++authoring.revision : previous->revision;
+                authoring.records.emplace(extensionId, std::move(record));
+            } else if (!extensionId.empty()) {
+                if (authoring.retired.size() >= AuthorDataStore::kMaxRetiredPerOwner) return false;
+                authoring.retired.insert(extensionId);
+                ++authoring.revision;
+            }
+            if (!authoring.records.empty() || !authoring.retired.empty()) {
+                FrameValue envelope = exportAuthorDataEnvelope(authoring);
+                std::vector<u8> encodedEnvelope;
+                if (!encodeFrameValue(envelope, encodedEnvelope) || encodedEnvelope.size() > 4u * 1024u * 1024u) return false;
+                objParams.objectVal.push_back({"authorData", std::move(envelope)});
             }
             // Emit canonical web per-object parameters.animation (`[[path, framePackTrack], ...]`) for PSR & property tracks
             // Preserves full Bezier tangents (tin/hin/tout/hout), per-axis modes (soft/hard/step) and auto flags!
@@ -3796,6 +4396,14 @@ bool exportSceneToHash(const SceneStore& scene,
                     row.arrayVal.push_back(std::move(trObj));
                     animArr.arrayVal.push_back(std::move(row));
                 }
+                // Vector/non-native channels retained by import belong in the
+                // same canonical animation array as the native scalar tracks.
+                for (auto it = objParams.objectVal.begin(); it != objParams.objectVal.end(); ++it) {
+                    if (it->first != "animation" || it->second.kind != FrameValue::Kind::Array) continue;
+                    for (auto& row : it->second.arrayVal) animArr.arrayVal.push_back(std::move(row));
+                    objParams.objectVal.erase(it);
+                    break;
+                }
                 if (!animArr.arrayVal.empty()) {
                     objParams.objectVal.push_back({"version", makeInt(1)});
                     objParams.objectVal.push_back({"animation", std::move(animArr)});
@@ -3834,8 +4442,8 @@ bool exportSceneToHash(const SceneStore& scene,
             addF64(address(oid, K::pivot), packed);
         }
 
-        if (hasMesh && meshes[mIdx].hasCustomUvProjection) {
-            Mat4d projMm = meshes[mIdx].uvProjectionMatrix;
+        if (hasMesh && sourceMesh->hasCustomUvProjection) {
+            Mat4d projMm = sourceMesh->uvProjectionMatrix;
             projMm.m[12] *= sceneToMmScale;
             projMm.m[13] *= sceneToMmScale;
             projMm.m[14] *= sceneToMmScale;
@@ -3843,27 +4451,70 @@ bool exportSceneToHash(const SceneStore& scene,
             addF64(address(oid, K::projection), packedP);
         }
 
-        if (exportedAuthoringSpline) {
-            const Guid128 baseUid = entityMatGuid[i];
-            if (baseUid.isValid()) {
-                const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
-                addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
-                addIds(address(oid, K::tags), std::span<const Guid128>(&tagUid, 1));
+        auto exportAuthoredMaterialTags = [&](std::vector<Guid128>& tagList) {
+            const auto* tags = scene.materialTags(eids[i]);
+            if (!tags) return false;
+            const Guid128 base = entityMatGuid[i];
+            size_t lastUnmasked = tags->size();
+            for (size_t t = 0; t < tags->size(); ++t) {
+                const auto& tag = (*tags)[t];
+                if (tag.materialId < sceneMats.size() && tag.faceIndices.empty() && tag.cellIndices.empty() && tag.authoredFaceMaskBytes == 0u) lastUnmasked = t;
             }
+            if (lastUnmasked == tags->size() && base.isValid()) {
+                const Guid128 uid = makeUniqueTagUid(oid, base, 0x5441474D41544552ull, 0xA5A55A5Au);
+                tagList.push_back(uid);
+                addIds(address(uid, K::material), std::span<const Guid128>(&base, 1));
+            }
+            for (size_t t = 0; t < tags->size(); ++t) {
+                const auto& tag = (*tags)[t];
+                if (tag.materialId >= sceneMats.size()) continue;
+                const bool unmasked = tag.faceIndices.empty() && tag.cellIndices.empty() && tag.authoredFaceMaskBytes == 0u;
+                if (unmasked && !base.isValid()) continue; // An explicit material removal must remain removed.
+                const Guid128 material = t == lastUnmasked && base.isValid() ? base : sceneMats[tag.materialId].uid;
+                const Guid128 uid = tag.tagUid.isValid() && usedTagUids.insert(tag.tagUid).second
+                    ? tag.tagUid : makeUniqueTagUid(oid, material, 0x5441474641434553ull, tagList.size());
+                tagList.push_back(uid);
+                addIds(address(uid, K::material), std::span<const Guid128>(&material, 1));
+                std::vector<u32> faces = tag.faceIndices;
+                if (faces.empty() && !tag.cellIndices.empty() && sourceMesh && sourceMesh->triCellIds.size() == sourceMesh->indices.size() / 3u) {
+                    const std::unordered_set<u32> cells(tag.cellIndices.begin(), tag.cellIndices.end());
+                    for (u32 f = 0; f < sourceMesh->triCellIds.size(); ++f) if (cells.contains(sourceMesh->triCellIds[f])) faces.push_back(f);
+                }
+                if (!faces.empty() || tag.authoredFaceMaskBytes != 0u) {
+                    const size_t needed = faces.empty() ? 0u : (static_cast<size_t>(*std::max_element(faces.begin(), faces.end())) + 8u) / 8u;
+                    std::vector<u8> mask(std::max<size_t>(needed, tag.authoredFaceMaskBytes), 0u);
+                    for (u32 face : faces) mask[face >> 3u] |= static_cast<u8>(1u << (face & 7u));
+                    recs.push_back(RawHashRecord{address(uid, K::faces), RecordType::Bytes, 0, std::move(mask)});
+                }
+            }
+            return !tagList.empty();
+        };
+        if (exportedAuthoringSpline) {
+            std::vector<Guid128> tagList;
+            if (!exportAuthoredMaterialTags(tagList)) {
+                const Guid128 baseUid = entityMatGuid[i];
+                if (baseUid.isValid()) {
+                    const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
+                    addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
+                    tagList.push_back(tagUid);
+                }
+            }
+            if (!tagList.empty()) addIds(address(oid, K::tags), tagList);
         } else if (hasMesh) {
-            const CanonicalMesh& cm = meshes[mIdx];
+            const CanonicalMesh& cm = *sourceMesh;
             const size_t triCount = cm.indices.size() / 3;
 
             std::vector<Guid128> tagList;
+            const bool hasAuthoredTags = exportAuthoredMaterialTags(tagList);
             const Guid128 baseUid = entityMatGuid[i];
-            if (baseUid.isValid()) {
+            if (!hasAuthoredTags && baseUid.isValid()) {
                 const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
                 tagList.push_back(tagUid);
                 addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
             }
 
             // Export per-triangle K::faces material masks if present
-            if (cm.triMaterialIds.size() == triCount && !cm.materialPalette.empty()) {
+            if (!hasAuthoredTags && cm.triMaterialIds.size() == triCount && !cm.materialPalette.empty()) {
                 const size_t maskBytes = (triCount + 7u) / 8u;
                 for (size_t s = 0; s < cm.materialPalette.size(); ++s) {
                     const u32 gMatId = cm.materialPalette[s];
@@ -3888,7 +4539,8 @@ bool exportSceneToHash(const SceneStore& scene,
 
             // Export face-varying UVs if authored
             if (cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size() && triCount > 0) {
-                const Guid128 uvTagUid = makeUniqueTagUid(oid, Guid128{}, 0x5441475556434F52ull, 0x5556555655565556ull);
+                const Guid128 uvTagUid = authoredUvTag.isValid() && usedTagUids.insert(authoredUvTag).second
+                    ? authoredUvTag : makeUniqueTagUid(oid, Guid128{}, 0x5441475556434F52ull, 0x5556555655565556ull);
                 tagList.push_back(uvTagUid);
                 RawHashRecord uvRec{address(uvTagUid, K::uv), RecordType::Float32, 0, {}};
                 uvRec.payload.resize(triCount * 6 * 4);
@@ -3907,13 +4559,18 @@ bool exportSceneToHash(const SceneStore& scene,
                 addIds(address(oid, K::tags), tagList);
             }
 
+            const std::vector<Vec3f>* authoringPositions = &cm.positions;
+            if (const auto* morph = scene.morphTag(eids[i]); morph && !morph->isSplineDomain && morph->restPositions.size() == cm.positions.size()) {
+                authoringPositions = &morph->restPositions;
+            }
             RawHashRecord posRec{address(oid, K::positions), RecordType::Float32, 0, {}};
-            posRec.payload.resize(cm.positions.size() * 12);
-            for (size_t v = 0; v < cm.positions.size(); ++v) {
+            posRec.payload.resize(sourceVertexCount * 12);
+            for (size_t v = 0; v < sourceVertexCount; ++v) {
+                const Vec3f& point = (*authoringPositions)[v];
                 const f32 p[3] = {
-                    static_cast<f32>(static_cast<f64>(cm.positions[v].x) * sceneToMmScale),
-                    static_cast<f32>(static_cast<f64>(cm.positions[v].y) * sceneToMmScale),
-                    static_cast<f32>(static_cast<f64>(cm.positions[v].z) * sceneToMmScale)
+                    static_cast<f32>(static_cast<f64>(point.x) * sceneToMmScale),
+                    static_cast<f32>(static_cast<f64>(point.y) * sceneToMmScale),
+                    static_cast<f32>(static_cast<f64>(point.z) * sceneToMmScale)
                 };
                 std::memcpy(posRec.payload.data() + v * 12, p, 12);
             }
@@ -3921,14 +4578,21 @@ bool exportSceneToHash(const SceneStore& scene,
 
             RawHashRecord idxRec{address(oid, K::indices), RecordType::Uint32, 0, {}};
             idxRec.payload.resize(cm.indices.size() * 4);
-            std::memcpy(idxRec.payload.data(), cm.indices.data(), cm.indices.size() * 4);
+            for (size_t corner = 0; corner < cm.indices.size(); ++corner) {
+                const u32 index = sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]];
+                std::memcpy(idxRec.payload.data() + corner * sizeof(u32), &index, sizeof(u32));
+            }
             recs.push_back(std::move(idxRec));
-        } else if (entityMatGuid[i].isValid()) {
-            // Preserve explicit material tags on Groups and other non-mesh/non-spline entities (BUG-P033)
-            const Guid128 baseUid = entityMatGuid[i];
-            const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
-            addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
-            addIds(address(oid, K::tags), std::span<const Guid128>(&tagUid, 1));
+        } else {
+            // Groups and empty owners retain their authored tag identities too.
+            std::vector<Guid128> tagList;
+            if (!exportAuthoredMaterialTags(tagList) && entityMatGuid[i].isValid()) {
+                const Guid128 baseUid = entityMatGuid[i];
+                const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
+                addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
+                tagList.push_back(tagUid);
+            }
+            if (!tagList.empty()) addIds(address(oid, K::tags), tagList);
         }
     }
 
@@ -3978,50 +4642,82 @@ std::string encodeBase64Url(std::span<const u8> bytes) {
     return out;
 }
 
-bool decodeBase64Url(std::string_view input, std::vector<u8>& outBytes) {
-    outBytes.clear();
-    // Strip optional full URL / #scene=v1. or #hash= prefix
-    if (const size_t spos = input.find("#scene="); spos != std::string_view::npos) {
-        input = input.substr(spos + 7u);
-    } else if (input.starts_with("scene=")) {
-        input = input.substr(6u);
-    } else if (const size_t hpos = input.find("#hash="); hpos != std::string_view::npos) {
-        input = input.substr(hpos + 6u);
-    } else if (input.starts_with("hash=")) {
-        input = input.substr(5u);
-    }
-    if (const size_t amp = input.find('&'); amp != std::string_view::npos) {
-        input = input.substr(0, amp);
-    }
-    if (input.starts_with("v1.")) input = input.substr(3u);
-    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) input.remove_prefix(1);
-    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back())))  input.remove_suffix(1);
-    if (input.empty()) return false;
+namespace {
 
-    auto decodeChar = [](char c) -> int {
+struct ShareInput {
+    std::string_view payload;
+    bool versioned = false;
+};
+
+// Interpret only the fragment, never a hostname/path containing "v1.".
+// A scene= link requires the v1 envelope; legacy hash= permits raw HASH.
+bool parseShareInput(std::string_view input, ShareInput& parsed) {
+    if (const size_t hash = input.find('#'); hash != std::string_view::npos) input.remove_prefix(hash + 1u);
+    bool scene = false;
+    bool parameter = false;
+    for (size_t start = 0; start < input.size();) {
+        const size_t end = input.find('&', start);
+        const auto part = input.substr(start, end == std::string_view::npos ? input.size() - start : end - start);
+        if (part.starts_with("scene=") || part.starts_with("hash=")) {
+            if (parameter) return false; // Ambiguous duplicate scene fragments.
+            parameter = true;
+            scene = part.starts_with("scene=");
+            parsed.payload = part.substr(scene ? 6u : 5u);
+        }
+        if (end == std::string_view::npos) break;
+        start = end + 1u;
+    }
+    if (!parameter) parsed.payload = input;
+    parsed.versioned = parsed.payload.starts_with("v1.");
+    if (scene && !parsed.versioned) return false;
+    if (parsed.versioned) parsed.payload.remove_prefix(3u);
+    return !parsed.payload.empty();
+}
+
+bool decodeShareBase64(std::string_view input, bool canonical, std::vector<u8>& outBytes) {
+    outBytes.clear();
+    if (canonical && (input.empty() || input.size() % 4u == 1u)) return false;
+    auto decodeChar = [&](char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
         if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '-' || c == '+') return 62;
-        if (c == '_' || c == '/') return 63;
+        if (c == '-' || (!canonical && c == '+')) return 62;
+        if (c == '_' || (!canonical && c == '/')) return 63;
         return -1;
     };
-
-    outBytes.reserve((input.size() * 3u) / 4u + 2u);
+    outBytes.reserve(input.size() / 4u * 3u + 2u);
     u32 accum = 0;
-    int bits  = 0;
+    int bits = 0;
+    size_t digits = 0, padding = 0;
     for (char c : input) {
-        if (c == '=' || std::isspace(static_cast<unsigned char>(c))) continue;
+        if (!canonical && std::isspace(static_cast<unsigned char>(c))) continue;
+        if (!canonical && c == '=') { if (++padding > 2u) { outBytes.clear(); return false; } continue; }
         const int v = decodeChar(c);
-        if (v < 0) return false;
+        if (v < 0 || padding != 0u) { outBytes.clear(); return false; }
         accum = (accum << 6) | static_cast<u32>(v);
         bits += 6;
+        ++digits;
         if (bits >= 8) {
             bits -= 8;
             outBytes.push_back(static_cast<u8>((accum >> bits) & 0xFFu));
         }
     }
-    return !outBytes.empty();
+    const bool badPadding = padding && ((digits + padding) % 4u != 0u || (padding == 1u ? bits != 2 : bits != 4));
+    // Canonical base64url has zero unused low bits; alternate spellings must
+    // not silently replace the scene with a different accepted envelope.
+    if (outBytes.empty() || bits == 6 || badPadding || (canonical && bits && (accum & ((1u << bits) - 1u)))) {
+        outBytes.clear();
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool decodeBase64Url(std::string_view input, std::vector<u8>& outBytes) {
+    ShareInput parsed{};
+    if (!parseShareInput(input, parsed)) { outBytes.clear(); return false; }
+    return decodeShareBase64(parsed.payload, parsed.versioned, outBytes);
 }
 
 bool encodeSceneToShareUrl(const SceneStore& scene,
@@ -4049,11 +4745,19 @@ bool importShareUrlToScene(std::string_view urlOrHash,
                            HashImportResult& outResult,
                            f64 mmToSceneScale,
                            ViewportCamera* outCamera) {
-    const bool isV1Gzip = (urlOrHash.find("v1.") != std::string_view::npos);
+    ShareInput parsed{};
+    if (!parseShareInput(urlOrHash, parsed)) return false;
+    constexpr size_t packedLimit = 16u * 1024u * 1024u;
+    // Check before allocating the decoded buffer. Padding-free base64url needs
+    // ceil(n * 4 / 3) characters, with no arbitrary larger text allowance.
+    if (parsed.payload.size() > ((packedLimit + 2u) / 3u) * 4u) return false;
     std::vector<u8> bytes;
-    if (!decodeBase64Url(urlOrHash, bytes)) return false;
+    if (!decodeShareBase64(parsed.payload, parsed.versioned, bytes) || bytes.size() > packedLimit) return false;
     std::vector<u8> hashPayload;
-    if (isV1Gzip || (bytes.size() >= 2u && bytes[0] == 0x1Fu && bytes[1] == 0x8Bu)) {
+    const bool gzip = bytes.size() >= 2u && bytes[0] == 0x1Fu && bytes[1] == 0x8Bu;
+    if (parsed.versioned && !gzip) return false;
+    if (gzip) {
+        if (bytes.size() < 18u || (bytes[3] & 0xE0u) != 0u) return false;
         if (!io::gzipDecompress(bytes, hashPayload, 512ull * 1024ull * 1024ull)) return false;
     } else {
         hashPayload = std::move(bytes);

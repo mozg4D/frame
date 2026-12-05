@@ -133,6 +133,7 @@ struct MaterialFaceTag {
     u32              materialId = kInvalidU32;
     std::vector<u32> faceIndices; // Empty = unmasked whole-object material tag (or cellIndices on SplinePatch)
     std::vector<u32> cellIndices; // Optional SplinePatch source cell indices (survives subdivision rebuilds!)
+    u32 authoredFaceMaskBytes = 0; // A serialized all-zero mask is distinct from an unmasked whole-object tag.
 };
 
 struct BooleanParams {
@@ -345,7 +346,7 @@ struct TransformDeltaEntry {
         Guid128  guid{}; // Optional stable GUID fallback if entity was recreated via Undo
     };
     std::vector<Item> items;
-    u64 approxBytes() const { return sizeof(TransformDeltaEntry) + items.size() * sizeof(Item); }
+    u64 approxBytes() const { return sizeof(TransformDeltaEntry) + items.capacity() * sizeof(Item); }
 };
 
 // =============================================================================
@@ -359,6 +360,9 @@ struct HistoryEntityCreateOp {
 struct HistoryEntityDeleteOp {
     EntitySnapshot       snap;
     std::vector<Guid128> detachedChildren;
+    // Saving only child GUIDs requires inverse(parentWorld)*world on Undo, which
+    // loses authored Float64 bits (and shear fidelity after repeated replay).
+    std::vector<Mat4d>   detachedChildLocals;
 };
 
 struct HistoryReparentOp {
@@ -428,9 +432,14 @@ struct HistoryMaterialOp {
 };
 
 struct HistoryCustomOp {
+    // Heap payload owned by the callbacks. The producer must include ALL nested
+    // buffers: std::function does not expose the memory owned by its captures.
     u64                   approxBytes = 256;
     std::function<void()> undoFn;
     std::function<void()> redoFn;
+    // Stable leases for material snapshots hidden inside callbacks. Their map
+    // GUIDs are resolved after replay, so asset compaction cannot stale indices.
+    std::vector<Guid128>   textureLeases;
 };
 
 using HistoryOp = std::variant<
@@ -445,7 +454,9 @@ using HistoryOp = std::variant<
 struct HistoryEntry {
     std::string            label;
     std::vector<HistoryOp> ops;
+    std::vector<Guid128>   textureLeases; // Filled on admission, deduplicated across this entry.
     u64 approxBytes() const;
+    bool isTransformOnly() const;
 };
 
 class SceneStore;
@@ -458,6 +469,7 @@ public:
     void clear() {
         entries_.clear();
         frozenMaterials_.clear();
+        frozenTextures_.clear();
     }
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
@@ -465,6 +477,7 @@ public:
 private:
     std::vector<EntitySnapshot>              entries_;
     std::unordered_map<u32, MaterialRecord>  frozenMaterials_;
+    std::vector<TextureAssetRecord>         frozenTextures_;
 };
 
 class SceneStore {
@@ -606,6 +619,10 @@ public:
     void setSavedSingleView(bool s) { savedSingleView_ = s; }
     u8   savedDisplayUnit() const { return savedDisplayUnit_; }
     void setSavedDisplayUnit(u8 u) { savedDisplayUnit_ = (u <= 6u) ? u : 2u; }
+    u8   savedRescaleUnit() const { return savedRescaleUnit_; }
+    void setSavedRescaleUnit(u8 u) { savedRescaleUnit_ = (u <= 6u) ? u : 2u; }
+    const std::vector<f64>& savedHashCamera() const { return savedHashCamera_; }
+    void setSavedHashCamera(std::vector<f64> camera) { savedHashCamera_ = std::move(camera); }
     bool applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& propertyPath, f64 value, bool boolVal);
     bool applySceneControlWidget(const SceneControlWidget& w);
     u32  evaluateSceneControlProgram(const SceneControlProgram& prog);
@@ -730,7 +747,11 @@ public:
     void clearHistory();
     u32  undoDepth() const { return static_cast<u32>(undoStack_.size()); }
     u32  redoDepth() const { return static_cast<u32>(redoStack_.size()); }
-    u64  historyBytes() const { return historyBytes_; }
+    u64  historyBytes() const {
+        return historyBytes_ + historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef) +
+                               ((undoStack_.capacity() - undoStack_.size()) +
+                                (redoStack_.capacity() - redoStack_.size())) * sizeof(HistoryEntry);
+    }
     std::string lastUndoLabel() const { return undoStack_.empty() ? std::string{} : undoStack_.back().label; }
     std::string lastRedoLabel() const { return redoStack_.empty() ? std::string{} : redoStack_.back().label; }
 
@@ -748,7 +769,7 @@ public:
     const std::vector<u8>&               metallic() const { return metallic8_; }
     const std::vector<u8>&               matTypes() const { return matTypes_; }
     const std::vector<u32>&              parentSlots() const { return parentSlots_; }
-    const std::vector<u16>&              depths() const { return depths_; }
+    const std::vector<u32>&              depths() const { return depths_; }
     const std::vector<Mat4d>&            localPivots() const { return localPivots_; }
     const std::vector<u8>&               flags() const { return flags_; }
     const std::vector<std::string>&      names() const { return names_; }
@@ -818,11 +839,20 @@ public:
     Guid128  allocateFreshGuid();
 
 private:
+    void ensureChildIndex() const;
+    std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();
     void markDirtySlot(u32 denseSlot);
     void packGpuSlot(u32 denseSlot, GpuInstanceData& dst) const;
     void packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData& dst) const;
     void applyHistoryOp(const HistoryOp& op, bool isUndo);
+    void enforceHistoryBudget();
+    void prepareHistoryTextureLeases(HistoryEntry& entry) const;
+    void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);
+    void refreshHistoryTextureBytes();
+    void resolveMaterialTextureGuids(MaterialRecord& material) const;
+    void captureMaterialTextureGuids(MaterialRecord& material) const;
+    std::vector<Guid128> materialTextureLeases(std::span<const MaterialRecord> materials) const;
     void collectSubtreeMeshes(EntityId root,
                               const Mat4d& transformPrefix,
                               EntityId ownerOverride,
@@ -838,7 +868,7 @@ private:
     std::vector<Guid128>          guids_;
     std::vector<EntityKind>       kinds_;
     std::vector<u32>              parentSlots_;
-    std::vector<u16>              depths_;
+    std::vector<u32>              depths_;
     std::vector<Mat4d>            localTransforms_;
     std::vector<Mat4d>            localPivots_;
     std::vector<Mat4d>            worldTransforms_;
@@ -900,6 +930,8 @@ private:
     u8                             savedActiveViewIndex_ = 0u;
     bool                           savedSingleView_ = true;
     u8                             savedDisplayUnit_ = 2u; // Millimeters
+    u8                             savedRescaleUnit_ = 2u;
+    std::vector<f64>                savedHashCamera_;
     u64                            documentGeneration_ = 1;
 
     std::span<const CanonicalMesh> surfaceClonerMeshes_{};
@@ -917,6 +949,12 @@ private:
     std::unordered_map<Guid128, u32, Guid128Hash> assetGuidMap_;
     u64                                           materialRevision_ = 1;
 
+    // Ordered child adjacency is shared by hierarchy updates and occurrence collection.
+    // Structure revisions invalidate dense slots and sibling order together.
+    mutable std::vector<u32> childOffsets_;
+    mutable std::vector<u32> childSlots_;
+    mutable u64             childIndexRevision_ = 0;
+
     // Topological depth-sorted execution order (parent depth < child depth)
     std::vector<u32> depthOrder_;
     std::vector<u32> levelOffsets_;
@@ -925,6 +963,7 @@ private:
     bool             fullGpuUploadPending_ = true;
 
     std::vector<u32> dirtyTransformList_;
+    std::vector<u32> hierarchyWork_;
     std::vector<u32> dirtyGpuList_;
 
     std::unordered_map<Guid128, EntityId, Guid128Hash> guidMap_;
@@ -957,7 +996,16 @@ private:
     std::vector<HistoryEntry> undoStack_;
     std::vector<HistoryEntry> redoStack_;
     u64 historyBytes_ = 0;
+    struct HistoryTextureRef {
+        Guid128 guid{};
+        u64 references = 0;
+    };
+    std::vector<HistoryTextureRef> historyTextureRefs_;
+    u64 historyTextureBytes_ = 0;
+    u32 historyTransformActions_ = 0;
+    bool historyReplay_ = false;
     static constexpr u64 kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
+    static constexpr u32 kMaxHistoryTransformActions = 100u;
 };
 
 } // namespace frame
