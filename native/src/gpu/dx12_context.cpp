@@ -510,8 +510,17 @@ void Dx12Context::createGlobalRootSignature() {
     desc.Desc_1_1.pStaticSamplers   = samplers;
     desc.Desc_1_1.Flags             = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
 
+    // Use ID3D12DeviceConfiguration::SerializeVersionedRootSignature from the already-created device
+    // (Microsoft Independent Devices spec) so standalone Frame.exe serializes through the same
+    // ID3D12DeviceFactory / Agility SDK 621 instance instead of triggering a global .\D3D12\ lookup (0x887E0003).
     ComPtr<ID3DBlob> blob, err;
-    HRESULT hr = D3D12SerializeVersionedRootSignature(&desc, &blob, &err);
+    ComPtr<ID3D12DeviceConfiguration> devConfig;
+    HRESULT hr = E_FAIL;
+    if (SUCCEEDED(device_.As(&devConfig)) && devConfig) {
+        hr = devConfig->SerializeVersionedRootSignature(&desc, &blob, &err);
+    } else {
+        hr = D3D12SerializeVersionedRootSignature(&desc, &blob, &err);
+    }
     if (FAILED(hr)) {
         if (err) std::fprintf(stderr, "[DX12 RootSig] %s\n", static_cast<const char*>(err->GetBufferPointer()));
         DX_CHECK(hr);

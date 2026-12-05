@@ -3939,6 +3939,12 @@ int main(int argc, char** argv) {
     if (aiPipeMode) {
         std::string line;
         while (std::getline(std::cin, line)) {
+            if (line.size() >= 3u &&
+                static_cast<u8>(line[0]) == 0xEFu &&
+                static_cast<u8>(line[1]) == 0xBBu &&
+                static_cast<u8>(line[2]) == 0xBFu) {
+                line.erase(0, 3u);
+            }
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (line.find("\"op\":\"quit\"") != std::string::npos || line.find("\"op\": \"quit\"") != std::string::npos) {
@@ -3982,7 +3988,13 @@ int main(int argc, char** argv) {
     if (!aiScriptPath.empty()) {
         std::ifstream sf(aiScriptPath, std::ios::binary);
         if (sf.is_open()) {
-            const std::string req((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+            std::string req((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+            if (req.size() >= 3u &&
+                static_cast<u8>(req[0]) == 0xEFu &&
+                static_cast<u8>(req[1]) == 0xBBu &&
+                static_cast<u8>(req[2]) == 0xBFu) {
+                req.erase(0, 3u);
+            }
             const std::string resp = editor::executeFrameAiJson(req, cmdBus, scene);
             scene.setSurfaceClonerMeshes(assets.canonical);
             scene.evaluateHierarchy(jobs);
