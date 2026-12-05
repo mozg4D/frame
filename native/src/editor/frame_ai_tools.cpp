@@ -1342,6 +1342,91 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 slot = scene.toDense(id);
+            if (const QuadPatchTag* qt = scene.quadPatchTag(id); qt != nullptr && meshes) {
+                const u32 mIdx = scene.meshIndices()[slot];
+                if (mIdx < meshes->size()) {
+                    const u32 cells  = std::clamp<u32>(qt->cells, 6u, 6000u);
+                    const u32 subdiv = (cells <= 200u) ? 6u : (cells <= 800u ? 5u : (cells <= 2500u ? 4u : 3u));
+                    const CanonicalMesh& srcMesh = (qt->hasSourceBackup && qt->sourceBackup) ? *qt->sourceBackup : (*meshes)[mIdx];
+                    SplineCageData bakedCage{};
+                    if (qt->liveCage && qt->appliedCells == cells) {
+                        bakedCage = *qt->liveCage;
+                    } else {
+                        JobSystem jobs(2);
+                        cad::QuadSplinePatchParams qp{};
+                        qp.targetCells    = cells;
+                        qp.creaseAngleDeg = std::clamp(srcMesh.creaseAngleDeg, 5.0f, 175.0f);
+                        qp.organicMode    = true;
+                        qp.subdiv         = subdiv;
+                        if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr, {}, qt->cachedBvh.get())) {
+                            return {false, "Quad Patch bake failed"};
+                        }
+                    }
+                    if (qt->hasSourceBackup && qt->sourceBackup) {
+                        (*meshes)[mIdx] = *qt->sourceBackup;
+                    }
+                    EntityCreateDesc origDesc{};
+                    origDesc.name        = scene.names()[slot];
+                    origDesc.guid        = scene.guids()[slot];
+                    origDesc.kind        = scene.kinds()[slot];
+                    origDesc.parent      = scene.parentOf(id);
+                    origDesc.local       = scene.localTransforms()[slot];
+                    origDesc.pivot       = scene.localPivots()[slot];
+                    origDesc.meshIndex   = mIdx;
+                    origDesc.materialId  = scene.materialIds()[slot];
+                    origDesc.localSphere = (*meshes)[mIdx].sphere;
+                    origDesc.colorRgba8  = scene.colors()[slot];
+                    origDesc.flags       = scene.flags()[slot];
+
+                    EntityCreateDesc patchDesc{};
+                    patchDesc.name                      = origDesc.name;
+                    patchDesc.guid                      = scene.allocateFreshGuid();
+                    patchDesc.kind                      = EntityKind::SplinePatch;
+                    patchDesc.parent                    = origDesc.parent;
+                    patchDesc.local                     = origDesc.local;
+                    patchDesc.pivot                     = origDesc.pivot;
+                    patchDesc.materialId                = origDesc.materialId;
+                    patchDesc.colorRgba8                = origDesc.colorRgba8;
+                    patchDesc.flags                     = origDesc.flags;
+                    patchDesc.splineData.cage           = std::move(bakedCage);
+                    patchDesc.splineData.isSurfacePatch = true;
+                    patchDesc.splineData.subdiv         = subdiv;
+                    patchDesc.splinePatchParams.mode    = SplinePatchMode::Organic;
+                    patchDesc.splinePatchParams.subdiv  = subdiv;
+                    patchDesc.splinePatchParams.autoLod = false;
+                    patchDesc.localSphere               = spline_edit::computeCageSphere(patchDesc.splineData.cage);
+
+                    const u32 savedCells   = cells;
+                    const Guid128 origGuid = origDesc.guid;
+                    const Guid128 patchGuid = patchDesc.guid;
+                    scene.destroyEntity(id);
+                    const EntityId pid = scene.createEntity(patchDesc);
+                    scene.selectSingle(pid);
+                    scene.markCadDirty();
+
+                    HistoryEntry he{};
+                    he.label = "Bake Quad Patch";
+                    HistoryCustomOp op{};
+                    op.approxBytes = 4096u;
+                    op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
+                        if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
+                        EntityId e = s->createEntity(origDesc);
+                        auto& q = s->ensureQuadPatchTag(e);
+                        q.cells = savedCells;
+                        s->selectSingle(e);
+                        s->markCadDirty();
+                    };
+                    op.redoFn = [s = &scene, patchDesc, origGuid]() {
+                        if (EntityId e = s->findByGuid(origGuid); e.isValid()) s->destroyEntity(e);
+                        EntityId p = s->createEntity(patchDesc);
+                        s->selectSingle(p);
+                        s->markCadDirty();
+                    };
+                    he.ops.push_back(std::move(op));
+                    scene.commitHistory(std::move(he));
+                    return {true, "Baked Quad Patch to editable SplinePatch", pid};
+                }
+            }
             if (scene.kinds()[slot] == EntityKind::Instance) {
                 if (const auto* ip = scene.instanceParams(id); ip && !ip->externalFile.empty() && !ip->sourceGuid.isValid()) {
                     if (!meshes) return {false, "Mesh store unavailable for FileInstance localization"};
@@ -2388,6 +2473,47 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 << ",\"meanFitError\":" << stats.meanFitError
                 << ",\"elapsedMs\":" << stats.elapsedMs << "}";
             return {true, oss.str(), pid};
+        });
+
+    bus.registerCommand(
+        {"shader.quadPatch",
+         "Set or inspect a non-destructive GPU Quad Patch shader tag on a scene object. Omit enabled to inspect status.",
+         {{"id", ArgType::EntityId, false},
+          {"enabled", ArgType::Bool, false},
+          {"cells", ArgType::Int, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId id = EntityId::invalid();
+            if (const auto* argId = CommandBus::getArg<EntityId>(args, "id")) id = *argId;
+            else id = scene.selectedEntity();
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Choose a scene object"};
+
+            const auto* en = CommandBus::getArg<bool>(args, "enabled");
+            const auto* cellsArg = CommandBus::getArg<i64>(args, "cells");
+            if (en != nullptr) {
+                if (*en) {
+                    auto& qt = scene.ensureQuadPatchTag(id);
+                    if (cellsArg != nullptr) {
+                        qt.cells = static_cast<u32>(std::clamp<i64>(*cellsArg, 6, 6000));
+                    }
+                    scene.markCadDirty();
+                } else {
+                    scene.removeQuadPatchTag(id);
+                }
+            } else if (cellsArg != nullptr) {
+                if (auto* qt = scene.quadPatchTag(id)) {
+                    qt->cells = static_cast<u32>(std::clamp<i64>(*cellsArg, 6, 6000));
+                    scene.markCadDirty();
+                }
+            }
+
+            const QuadPatchTag* qt = scene.quadPatchTag(id);
+            std::ostringstream oss;
+            oss << "{\"enabled\":" << (qt ? "true" : "false")
+                << ",\"cells\":" << (qt ? static_cast<int>(qt->cells) : 0)
+                << ",\"outCells\":" << ((qt && qt->liveCage) ? static_cast<int>(qt->liveCage->sourceCells.size()) : 0)
+                << ",\"outVerts\":" << ((qt && qt->liveCage) ? static_cast<int>(qt->liveCage->vertices.size()) : 0)
+                << "}";
+            return {true, oss.str(), id};
         });
 
     bus.registerCommand(
@@ -3459,7 +3585,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 if (box.min.x <= box.max.x) {
                     const Vec3f c = box.center();
-                    const f64 r = std::max<f64>(box.radius() * 1.45, 0.05);
+                    const f64 r = std::max<f64>(box.radius() * 1.45, 1e-4);
                     state->activeViewCam.frameBounds({c.x, c.y, c.z}, r);
                 }
             };

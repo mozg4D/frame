@@ -171,6 +171,7 @@ public:
     DescriptorAllocator& dsvHeap()      { return dsvHeap_; }
     GpuProfiler&         profiler()     { return profiler_; }
     const GpuCapabilities& caps() const { return caps_; }
+    const std::string&     lastError() const { return lastError_; }
 
     // Resource creation helpers
     GpuBuffer createBuffer(u64 sizeBytes,
@@ -271,6 +272,7 @@ private:
     DescriptorAllocator dsvHeap_;
     GpuProfiler         profiler_;
     GpuCapabilities     caps_{};
+    std::string         lastError_;
     bool                initialized_ = false;
 };
 

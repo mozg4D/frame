@@ -3,7 +3,9 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/quad_spline_patch.hpp"
 #include "geometry/spline_patch.hpp"
+#include <memory>
 
 #include <array>
 #include <span>
@@ -151,6 +153,18 @@ struct CurvatureTag {
 
     bool applyLiveRetopology(CanonicalMesh& targetMesh);
     void restoreSource(CanonicalMesh& targetMesh);
+};
+
+// Non-destructive GPU Quad-to-SplinePatch shader tag (`Q` badge, single numeric `cells` attribute)
+struct QuadPatchTag {
+    u32 cells = 64u; // Target approximate SplinePatch cell count (6..6000)
+
+    // Preserved canonical source mesh + cached full-res BVH + live SplineCageData (for instant C bake!)
+    bool                                  hasSourceBackup = false;
+    u32                                   appliedCells    = 0u;
+    std::shared_ptr<CanonicalMesh>        sourceBackup;
+    std::shared_ptr<cad::QuadPatchGpuBvh> cachedBvh;
+    std::shared_ptr<SplineCageData>       liveCage;
 };
 
 } // namespace frame

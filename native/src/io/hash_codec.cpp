@@ -2131,6 +2131,15 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             }
                         }
                         scene.addCurvatureTag(eid, std::move(ct));
+                    } else if (kv->strVal == "quad_patch") {
+                        u32 cells = 64u;
+                        if (const FrameValue* pv = tv.findKey("params"); pv && pv->kind == FrameValue::Kind::Object) {
+                            if (const FrameValue* cv = pv->findKey("cells")) {
+                                cells = static_cast<u32>(std::clamp<i64>(std::llround(cv->asNumber(64.0)), 6, 6000));
+                            }
+                        }
+                        auto& qt = scene.ensureQuadPatchTag(eid);
+                        qt.cells = cells;
                     }
                 }
             }
@@ -2358,7 +2367,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     for (const auto& tv : tagsArr->arrayVal) {
                         if (tv.kind != FrameValue::Kind::Object) continue;
                         const FrameValue* kv = tv.findKey("kind");
-                        if (kv && kv->kind == FrameValue::Kind::String && (kv->strVal == "morph" || kv->strVal == "curvature")) {
+                        if (kv && kv->kind == FrameValue::Kind::String &&
+                            (kv->strVal == "morph" || kv->strVal == "curvature" || kv->strVal == "quad_patch")) {
                             continue;
                         }
                         extraTags.arrayVal.push_back(tv);
@@ -3537,6 +3547,16 @@ bool exportSceneToHash(const SceneStore& scene,
                     }
                     tagsArr.arrayVal.push_back(std::move(tv));
                 }
+            }
+            if (const QuadPatchTag* qt = scene.quadPatchTag(eids[i])) {
+                const Guid128 tagUid{oid.hi ^ 0x5155414450415443ull, oid.lo ^ 0x9E3779B97F4A7C15ull};
+                FrameValue tv{}; tv.kind = FrameValue::Kind::Object;
+                tv.objectVal.push_back({"kind", makeStr("quad_patch")});
+                tv.objectVal.push_back({"uid", makeStr(tagUid.toHex())});
+                FrameValue pr{}; pr.kind = FrameValue::Kind::Object;
+                pr.objectVal.push_back({"cells", makeDbl(static_cast<f64>(qt->cells))});
+                tv.objectVal.push_back({"params", std::move(pr)});
+                tagsArr.arrayVal.push_back(std::move(tv));
             }
             // Re-merge opaque per-object parameters (plugin, pluginRecords, non-native tags, etc., BUG-C017)
             if (const auto* opBytes = scene.opaqueObjectParams(eids[i]); opBytes && !opBytes->empty()) {

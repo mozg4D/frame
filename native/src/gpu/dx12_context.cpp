@@ -223,7 +223,14 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
     if (FAILED(CreateDXGIFactory2(factoryFlags, IID_PPV_ARGS(&factory_)))) {
         // Fallback when Windows Graphics Tools optional feature (dxgidebug.dll) is not installed;
         // D3D12 Agility SDK's bundled d3d12SDKLayers.dll still provides full D3D12 debug validation!
-        DX_CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)));
+        const HRESULT fhr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_));
+        if (FAILED(fhr)) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "Failed to create DXGI Factory (HRESULT=0x%08X).", static_cast<unsigned>(fhr));
+            lastError_ = buf;
+            std::fprintf(stderr, "[DX12] %s\n", lastError_.c_str());
+            return false;
+        }
     }
 
     BOOL allowTearing = FALSE;
@@ -256,6 +263,8 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
     }
 
     if (!device_) {
+        lastError_ = "No DirectX 12 (Feature Level 12.1) hardware GPU was found.\n"
+                     "Please update your graphics driver or use the web version of Frame.";
         std::fprintf(stderr, "[DX12] Failed to create D3D12Device10 on any hardware adapter.\n");
         return false;
     }
@@ -289,8 +298,26 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
                 caps_.raytracing11 ? 1 : 0,
                 caps_.tearingSupported ? 1 : 0);
 
-    FRAME_ASSERT_MSG(caps_.meshShaders, "GPU does not support Mesh Shaders (DX12 Ultimate required)");
-    FRAME_ASSERT_MSG(caps_.enhancedBarriers, "GPU/Agility SDK does not support Enhanced Barriers");
+    if (!caps_.meshShaders) {
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "GPU '%s' (SM %u.%u) does not support DirectX 12 Mesh Shaders.\n"
+                      "Frame Native DX12 requires a DirectX 12 Ultimate GPU (NVIDIA RTX 20/30/40/50, AMD RX 6000/7000/9000, Intel Arc) and up-to-date GPU drivers.",
+                      caps_.adapterName.c_str(), caps_.shaderModelMajor, caps_.shaderModelMinor);
+        lastError_ = buf;
+        std::fprintf(stderr, "[DX12] %s\n", lastError_.c_str());
+        return false;
+    }
+    if (!caps_.enhancedBarriers) {
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "GPU '%s' / Windows D3D12 runtime does not support Enhanced Barriers.\n"
+                      "Please update Windows and your graphics driver to the latest version.",
+                      caps_.adapterName.c_str());
+        lastError_ = buf;
+        std::fprintf(stderr, "[DX12] %s\n", lastError_.c_str());
+        return false;
+    }
 
     // Print all D3D12 Debug Layer messages directly to stderr and break on severe errors
     if (opts.enableDebugLayer) {

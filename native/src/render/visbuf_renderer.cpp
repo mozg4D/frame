@@ -1522,8 +1522,9 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
             }
 
-            // 7a. Native 1px Hardware Line-List Pass (Pure See-Through Wire/Isoparms OR Solid+Classified Cage Isoparms!)
-            const bool doLineMeshPass = isPureWireOrIso || (mode == ShadingMode::SolidIsoparms && sceneHasClassifiedEdges_);
+            // 7a. Native 1px Hardware Line-List Pass (Pure See-Through Wire/Isoparms OR Solid+Classified Cage Isoparms/Wire!)
+            const bool doLineMeshPass = isPureWireOrIso ||
+                ((mode == ShadingMode::SolidIsoparms || mode == ShadingMode::SolidWire) && sceneHasClassifiedEdges_);
             if (doLineMeshPass) {
                 auto cToRtv = gpu::Dx12Context::makeTextureBarrier(
                     targets.colorTex.resource.Get(),

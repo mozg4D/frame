@@ -162,18 +162,20 @@ def main() -> None:
             f.write(gz_b)
 
     # Only touch output if bytes changed (keeps incremental builds fast!)
-    if not os.path.exists(bundle_path) or open(bundle_path, "rb").read() != open(tmp_bundle, "rb").read():
+    bundle_changed = (not os.path.exists(bundle_path) or open(bundle_path, "rb").read() != open(tmp_bundle, "rb").read())
+    if bundle_changed:
         os.replace(tmp_bundle, bundle_path)
     else:
         os.remove(tmp_bundle)
 
     ico_path = os.path.join(args.out_dir, "frame.ico")
-    if not os.path.exists(ico_path):
+    ico_changed = not os.path.exists(ico_path)
+    if ico_changed:
         write_frame_ico(ico_path)
 
     rc_path = os.path.join(args.out_dir, "frame_bundle.rc")
     rc_text = '1 ICON "frame.ico"\n101 RCDATA "frame_bundle.bin"\n'
-    if not os.path.exists(rc_path) or open(rc_path, "r", encoding="utf-8").read() != rc_text:
+    if bundle_changed or ico_changed or not os.path.exists(rc_path) or open(rc_path, "r", encoding="utf-8").read() != rc_text:
         with open(rc_path, "w", encoding="utf-8") as f:
             f.write(rc_text)
 

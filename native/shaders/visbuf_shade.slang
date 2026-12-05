@@ -141,7 +141,7 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
     fade *= fade;
     if (fade <= 0.001f) return baseColor;
 
-    float pxWorld = max(dist * gFrame.viewportSize.w * 2.0f * tan(gFrame.prevCameraOffsetGpuOrigin.w * 0.5f), 1e-4f);
+    float pxWorld = max(dist * gFrame.viewportSize.w * 2.0f * tan(gFrame.prevCameraOffsetGpuOrigin.w * 0.5f), 1e-7f);
 
     float2 g1  = abs(frac(worldXZ - 0.5f) - 0.5f) / pxWorld;
     float  l1  = 1.0f - saturate(min(g1.x, g1.y));

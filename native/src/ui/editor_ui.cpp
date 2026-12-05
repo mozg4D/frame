@@ -45,6 +45,7 @@ constexpr u32 kActDocEditToggle   = 475u;
 constexpr u32 kActDocUndo         = 476u;
 constexpr u32 kActDocRedo         = 477u;
 constexpr u32 kActShaderCurv      = 478u;
+constexpr u32 kActShaderQuadPatch = 479u;
 
 // Attribute toggles / cycles
 constexpr u32 kActSymToggleX      = 480u;
@@ -126,6 +127,7 @@ constexpr u32 kActMenuAddPhys     = 702u;
 constexpr u32 kActMenuRemCurv     = 703u;
 constexpr u32 kActMenuRemMorph    = 704u;
 constexpr u32 kActMenuRemPhys     = 705u;
+constexpr u32 kActMenuRemQuadPatch = 707u;
 constexpr u32 kActMenuClearMap    = 706u;
 constexpr u32 kActMenuMapChBase   = 710u;   // 710..714 -> R,G,B,A,Luma
 constexpr u32 kActMenuMatAssign   = 720u;
@@ -140,7 +142,6 @@ constexpr u32 kActMorphInterpBase = 762u;   // 762..793 -> cycle pose interp Lin
 constexpr u32 kActMorphDelBase    = 794u;   // 794..825 -> delete morph pose 0..31
 constexpr u32 kActProgWidgetBase  = 830u;   // 830..925 -> 32 declarative SceneControl widgets (3 slots each: dec/act/inc)
 constexpr u32 kActMenuRecentBase  = 930u;   // 930..941 -> Recent Files MRU menu items
-constexpr u32 kActQuadPatchCellsBase = 950u; // 950..955 -> Quad SplinePatch target cell presets
 
 constexpr u32 kActNumEditBase     = 1000u;  // 1000 + NumericFieldId
 constexpr u32 kActNumScrubBase    = 1200u;  // 1200 + NumericFieldId
@@ -161,6 +162,7 @@ constexpr u32 kActRowTagUvBase    = 600000u;
 constexpr u32 kActRowTagMorphBase = 700000u;
 constexpr u32 kActRowTagCurvBase  = 800000u;
 constexpr u32 kActRowTagPhysBase  = 900000u;
+constexpr u32 kActRowTagQuadPatchBase = 1000000u;
 
 // Compact HTML-style numeric formatting (matches index.html compactNumberText!)
 std::string fmtCompact(f64 v, int maxDecimals = 4) {
@@ -437,6 +439,7 @@ void EditorUi::openViewportContextMenu(f32 mouseX, f32 mouseY, const SceneStore&
         }
         if (k == EntityKind::Mesh) {
             items.push_back({"Curvature Tag",     EditorHostEvent::CurvatureAttachToggle});
+            items.push_back({"Quad Patch Tag",    EditorHostEvent::QuadPatchAttachToggle});
             items.push_back({"To Spline Patch",   EditorHostEvent::ConvertToSplinePatch});
         }
         items.push_back({"Delete",                EditorHostEvent::DeleteSelected});
@@ -1032,6 +1035,26 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 scene.commitHistory(std::move(he));
             }
         }
+    } else if (fieldId == kQuadPatchCells) {
+        if (auto* qt = scene.quadPatchTag(sel)) {
+            const u32 beforeCells = qt->cells;
+            const u32 afterCells  = static_cast<u32>(std::clamp(std::lround(newValue), 6l, 6000l));
+            qt->cells = afterCells;
+            scene.markCadDirty();
+            if (recordUndo && beforeCells != afterCells) {
+                const Guid128 g = scene.guids()[scene.toDense(sel)];
+                HistoryEntry he{}; he.label = "Edit Quad Patch";
+                HistoryCustomOp op{}; op.approxBytes = 64u;
+                op.undoFn = [s = &scene, g, beforeCells]() {
+                    if (EntityId e = s->findByGuid(g); e.isValid()) { if (auto* q = s->quadPatchTag(e)) { q->cells = beforeCells; s->markCadDirty(); } }
+                };
+                op.redoFn = [s = &scene, g, afterCells]() {
+                    if (EntityId e = s->findByGuid(g); e.isValid()) { if (auto* q = s->quadPatchTag(e)) { q->cells = afterCells; s->markCadDirty(); } }
+                };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+            }
+        }
     } else if (fieldId == kCurvSmooth || fieldId == kCurvAngle || fieldId == kCurvDev) {
         if (auto* ct = scene.curvatureTag(sel)) {
             const CurvatureTag before = *ct;
@@ -1274,6 +1297,9 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
         if (fieldId == kCurvSmooth) return ct->smooth * sc;
         if (fieldId == kCurvAngle)  return ct->angleDeg;
         if (fieldId == kCurvDev)    return ct->deviation * sc;
+    }
+    if (const QuadPatchTag* qt = scene.quadPatchTag(sel)) {
+        if (fieldId == kQuadPatchCells) return static_cast<f64>(qt->cells);
     }
     if (const SplinePhysicsTag* pt = scene.physicsTag(sel)) {
         if (fieldId == kPhysStiff)    return pt->stretchStiff;
@@ -2191,9 +2217,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const u32 matId = matIds[slot];
                     const bool hasMatTag = (matId != kInvalidU32 && matId < scene.materials().size());
                     const bool hasUvTag  = (mIdxs[slot] < meshes.size() && !meshes[mIdxs[slot]].uvs.empty());
-                    const bool hasMorph  = (scene.morphTag(eid) != nullptr);
-                    const bool hasCurv   = (scene.curvatureTag(eid) != nullptr);
-                    const bool hasPhys   = (scene.physicsTag(eid) != nullptr);
+                    const bool hasMorph     = (scene.morphTag(eid) != nullptr);
+                    const bool hasCurv      = (scene.curvatureTag(eid) != nullptr);
+                    const bool hasQuadPatch = (scene.quadPatchTag(eid) != nullptr);
+                    const bool hasPhys      = (scene.physicsTag(eid) != nullptr);
 
                     if (hasMatTag) {
                         const bool tSel = (selectedTagKind_ == SelectedTagKind::Material && selectedTagOwner_ == eid);
@@ -2261,6 +2288,24 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         tg.interactive = true;
                         yoga.beginBox(tg, kActRowTagCurvBase + r);
                         yoga.addText("C", FontKind::Mono, 12.5f, packRgba8(0xE8, 0xF2, 0xFA, 255));
+                        yoga.endBox();
+                    }
+                    if (hasQuadPatch) {
+                        const bool tSel = (selectedTagKind_ == SelectedTagKind::QuadPatch && selectedTagOwner_ == eid);
+                        BoxStyle tg{};
+                        tg.dir         = FlexDir::Row;
+                        tg.align       = Align::Center;
+                        tg.justify     = Justify::Center;
+                        tg.widthDip    = 16.0f;
+                        tg.heightDip   = 16.0f;
+                        tg.flexShrink  = 0.0f;
+                        tg.radiusDip   = 3.0f;
+                        tg.bgColor     = packRgba8(0x2D, 0x5C, 0x66, 255);
+                        tg.borderColor = tSel ? packRgba8(255, 255, 255, 255) : 0;
+                        tg.borderWidth = tSel ? 1.0f : 0.0f;
+                        tg.interactive = true;
+                        yoga.beginBox(tg, kActRowTagQuadPatchBase + r);
+                        yoga.addText("Q", FontKind::Mono, 12.5f, packRgba8(0xD6, 0xF4, 0xFA, 255));
                         yoga.endBox();
                     }
                     if (hasPhys) {
@@ -2460,6 +2505,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             emitAttrNumRow("angle \xC2\xB0", kCurvAngle, ct->angleDeg, 1);
                             emitAttrNumRow((std::string("deviation ") + displayUnitSuffix(displayUnit_)).c_str(), kCurvDev, ct->deviation * uSc, 3);
                         }
+                    } else if (selectedTagKind_ == SelectedTagKind::QuadPatch && selectedTagOwner_ == sel && scene.quadPatchTag(sel)) {
+                        const QuadPatchTag* qt = scene.quadPatchTag(sel);
+                        emitAttrNumRow("cells", kQuadPatchCells, static_cast<f64>(qt->cells), 0);
                     } else if (selectedTagKind_ == SelectedTagKind::Physics && selectedTagOwner_ == sel && scene.physicsTag(sel)) {
                         const SplinePhysicsTag* pt = scene.physicsTag(sel);
                         BoxStyle r{}; r.dir = FlexDir::Row; r.align = Align::Center; r.justify = Justify::SpaceBetween; r.heightDip = 20.0f;
@@ -3481,19 +3529,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
 
             // -----------------------------------------------------------------
-            // TAB 6: Shaders (#shadersPanel — exact Curvature icon + experimental Quad Patch!)
+            // TAB 6: Shaders (#shadersPanel — Frame standard 32x32 drag-and-drop icons only!)
             // -----------------------------------------------------------------
             else if (activeTab_ == PanelTab::Shaders) {
-                BoxStyle col{};
-                col.dir  = FlexDir::Column;
-                col.padX = 4.0f;
-                col.padY = 4.0f;
-                col.gap  = 6.0f;
-                yoga.beginBox(col);
-
                 BoxStyle sg{};
-                sg.dir = FlexDir::Row;
+                sg.dir  = FlexDir::Row;
+                sg.wrap = true;
+                sg.padX = 2.0f;
+                sg.padY = 2.0f;
                 yoga.beginBox(sg);
+
                 BoxStyle ci{};
                 ci.widthDip            = 32.0f;
                 ci.heightDip           = 32.0f;
@@ -3504,33 +3549,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 ci.icon                = IconId::CurvatureShader;
                 yoga.beginBox(ci, kActShaderCurv);
                 yoga.endBox();
-                yoga.endBox();
 
-                yoga.addText("Quad SplinePatch", FontKind::Mono, 12.0f, palette::kTextDim);
-                BoxStyle qrow{};
-                qrow.dir  = FlexDir::Row;
-                qrow.wrap = true;
-                qrow.gap  = 3.0f;
-                yoga.beginBox(qrow);
-                yoga.addButton("To Quad Patch",
-                               kActBaseHost + static_cast<u32>(EditorHostEvent::ConvertToQuadSplinePatch),
-                               false, 12.0f, 6, 3.0f);
-                yoga.endBox();
-
-                yoga.addText("Target Cells", FontKind::Mono, 11.0f, palette::kTextDim);
-                BoxStyle prow{};
-                prow.dir  = FlexDir::Row;
-                prow.wrap = true;
-                prow.gap  = 3.0f;
-                yoga.beginBox(prow);
-                static constexpr u32 kQuadCellPresets[6] = {6u, 24u, 64u, 250u, 1000u, 2000u};
-                for (u32 pi = 0; pi < 6u; ++pi) {
-                    const u32 c = kQuadCellPresets[pi];
-                    yoga.addButton(std::to_string(c),
-                                   kActQuadPatchCellsBase + pi,
-                                   quadPatchTargetCells_ == c,
-                                   11.0f, 5, 2.0f);
-                }
+                BoxStyle qi = ci;
+                qi.icon     = IconId::QuadPatchShader;
+                yoga.beginBox(qi, kActShaderQuadPatch);
                 yoga.endBox();
 
                 yoga.endBox();
@@ -4757,6 +4779,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const f32 hs = 16.0f * sc;
             uiRenderer.pushIcon(IconId::CurvatureShader, {input.mouseX - hs, input.mouseY - hs, input.mouseX + hs, input.mouseY + hs},
                                 fullClip, 0.85f);
+        } else if (assetDragKind_ == DragAssetKind::QuadPatch) {
+            const f32 hs = 16.0f * sc;
+            uiRenderer.pushIcon(IconId::QuadPatchShader, {input.mouseX - hs, input.mouseY - hs, input.mouseX + hs, input.mouseY + hs},
+                                fullClip, 0.85f);
         }
     }
 
@@ -4928,6 +4954,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
         } else if (actPressed == kActShaderCurv) {
             assetDragKind_   = DragAssetKind::Curvature;
+            assetDragging_   = false;
+            assetDragStartX_ = input.mouseX;
+            assetDragStartY_ = input.mouseY;
+        } else if (actPressed == kActShaderQuadPatch) {
+            assetDragKind_   = DragAssetKind::QuadPatch;
             assetDragging_   = false;
             assetDragStartX_ = input.mouseX;
             assetDragStartY_ = input.mouseY;
@@ -5114,6 +5145,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         pendingDropPx_ = {input.mouseX, input.mouseY};
                         hostEvent      = EditorHostEvent::ApplyCurvatureAtViewport;
                     }
+                } else if (assetDragKind_ == DragAssetKind::QuadPatch) {
+                    if (dropRowEnt.isValid()) {
+                        scene.selectSingle(dropRowEnt);
+                        hostEvent = EditorHostEvent::QuadPatchAttachToggle;
+                    } else if (droppedInVp) {
+                        pendingDropPx_ = {input.mouseX, input.mouseY};
+                        hostEvent      = EditorHostEvent::ApplyQuadPatchAtViewport;
+                    }
                 }
             }
             assetDragKind_        = DragAssetKind::None;
@@ -5279,6 +5318,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 menuContextEntity_ = scene.entityIds()[flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot];
                 openMenu(input.mouseX, input.mouseY, "tag", {{"Remove Curvature", EditorHostEvent::None, kActMenuRemCurv}});
             }
+        } else if (actRight >= kActRowTagQuadPatchBase && actRight < kActRowTagQuadPatchBase + 100000u) {
+            const u32 off = actRight - kActRowTagQuadPatchBase;
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            if (firstRow + off < totalRows) {
+                menuContextEntity_ = scene.entityIds()[flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot];
+                openMenu(input.mouseX, input.mouseY, "tag", {{"Remove Quad Patch", EditorHostEvent::None, kActMenuRemQuadPatch}});
+            }
         } else if (actRight >= kActRowTagMorphBase && actRight < kActRowTagMorphBase + 100000u) {
             const u32 off = actRight - kActRowTagMorphBase;
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
@@ -5319,6 +5366,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
                 if (k == EntityKind::Mesh) {
                     items.push_back({"Curvature Tag",   EditorHostEvent::CurvatureAttachToggle});
+                    items.push_back({"Quad Patch Tag",  EditorHostEvent::QuadPatchAttachToggle});
                     items.push_back({"To Spline Patch", EditorHostEvent::ConvertToSplinePatch});
                 }
                 if (k == EntityKind::Spline || k == EntityKind::SplinePatch) {
@@ -5410,6 +5458,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         activeTab_        = PanelTab::Attributes;
                     } else if (item.uiAction == kActMenuRemCurv && menuContextEntity_.isValid()) {
                         scene.removeCurvatureTag(menuContextEntity_);
+                        selectedTagKind_ = SelectedTagKind::None;
+                    } else if (item.uiAction == kActMenuRemQuadPatch && menuContextEntity_.isValid()) {
+                        scene.removeQuadPatchTag(menuContextEntity_);
                         selectedTagKind_ = SelectedTagKind::None;
                     } else if (item.uiAction == kActMenuRemMorph && menuContextEntity_.isValid()) {
                         scene.removeMorphTag(menuContextEntity_);
@@ -5727,9 +5778,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
         } else if (actClicked == kActShaderCurv) {
             hostEvent = EditorHostEvent::CurvatureAttachToggle;
-        } else if (actClicked >= kActQuadPatchCellsBase && actClicked < kActQuadPatchCellsBase + 6u) {
-            static constexpr u32 kQuadCellPresets[6] = {6u, 24u, 64u, 250u, 1000u, 2000u};
-            quadPatchTargetCells_ = kQuadCellPresets[actClicked - kActQuadPatchCellsBase];
+        } else if (actClicked == kActShaderQuadPatch) {
+            hostEvent = EditorHostEvent::QuadPatchAttachToggle;
         } else if (actClicked == kActUnitDec) {
             stepDisplayUnit(-1);
         } else if (actClicked == kActUnitInc) {
@@ -5880,6 +5930,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 scene.selectSingle(scene.entityIds()[sl]);
                 selectedTagKind_  = SelectedTagKind::Curvature;
+                selectedTagOwner_ = scene.entityIds()[sl];
+                activeTab_        = PanelTab::Attributes;
+            }
+        } else if (actClicked >= kActRowTagQuadPatchBase && actClicked < kActRowTagQuadPatchBase + 100000u) {
+            const u32 off = actClicked - kActRowTagQuadPatchBase;
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            if (firstRow + off < totalRows) {
+                const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
+                scene.selectSingle(scene.entityIds()[sl]);
+                selectedTagKind_  = SelectedTagKind::QuadPatch;
                 selectedTagOwner_ = scene.entityIds()[sl];
                 activeTab_        = PanelTab::Attributes;
             }
@@ -6798,6 +6859,37 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
     }
 
     return hostEvent;
+}
+
+bool EditorUi::deleteSelectedTag(SceneStore& scene) {
+    if (selectedTagKind_ == SelectedTagKind::None || !selectedTagOwner_.isValid() || !scene.isAlive(selectedTagOwner_)) {
+        return false;
+    }
+    const EntityId owner = selectedTagOwner_;
+    switch (selectedTagKind_) {
+    case SelectedTagKind::QuadPatch:
+        if (!scene.quadPatchTag(owner)) return false;
+        scene.removeQuadPatchTag(owner);
+        selectedTagKind_ = SelectedTagKind::None;
+        return true;
+    case SelectedTagKind::Curvature:
+        if (!scene.curvatureTag(owner)) return false;
+        scene.removeCurvatureTag(owner);
+        selectedTagKind_ = SelectedTagKind::None;
+        return true;
+    case SelectedTagKind::Morph:
+        if (!scene.morphTag(owner)) return false;
+        scene.removeMorphTag(owner);
+        selectedTagKind_ = SelectedTagKind::None;
+        return true;
+    case SelectedTagKind::Physics:
+        if (!scene.physicsTag(owner)) return false;
+        scene.removePhysicsTag(owner);
+        selectedTagKind_ = SelectedTagKind::None;
+        return true;
+    default:
+        return false;
+    }
 }
 
 } // namespace frame::ui

@@ -553,6 +553,11 @@ public:
     bool                             removeCurvatureTagAt(EntityId id, u32 tagIdx);
     void                             removeCurvatureTag(EntityId id);
 
+    QuadPatchTag*                    quadPatchTag(EntityId id);
+    const QuadPatchTag*              quadPatchTag(EntityId id) const;
+    QuadPatchTag&                    ensureQuadPatchTag(EntityId id);
+    void                             removeQuadPatchTag(EntityId id);
+
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
     void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const;
@@ -605,14 +610,17 @@ public:
         return !splineData_.empty() || !splinePatchParams_.empty() || !extrudeParams_.empty() ||
                !latheParams_.empty() || !sweepParams_.empty() || !booleanParams_.empty() ||
                !uniteParams_.empty() || !paramSolidDescs_.empty() || !paramSplineDescs_.empty() ||
-               !plantParams_.empty() || !morphTags_.empty() || !curvatureTags_.empty();
+               !plantParams_.empty() || !morphTags_.empty() || !curvatureTags_.empty() ||
+               !quadPatchTags_.empty() || !pendingQuadPatchRestores_.empty();
     }
     bool hasActivePhysics() const { return !physicsTags_.empty(); }
     void markCadDirty() { ++cadGeneratorRevision_; }
     u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
     bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                std::vector<u32>& outRebuiltMeshIndices,
-                               const GpuSplinePatchFn& gpuPatchFn = {});
+                               const GpuSplinePatchFn& gpuPatchFn = {},
+                               const cad::QuadPatchGpuSolveFn& quadPatchGpuFn = {},
+                               JobSystem* jobs = nullptr);
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
                            const GpuSplinePatchFn& gpuPatchFn = {});
@@ -848,6 +856,8 @@ private:
     std::unordered_map<u32, MorphTag>                     morphTags_;
     std::unordered_map<u32, SplinePhysicsTag>             physicsTags_;
     std::unordered_map<u32, std::vector<CurvatureTag>>    curvatureTags_;
+    std::unordered_map<u32, QuadPatchTag>                 quadPatchTags_;
+    std::vector<std::pair<EntityId, std::shared_ptr<CanonicalMesh>>> pendingQuadPatchRestores_;
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
     std::unordered_map<u32, std::string>                  entityErrors_;
     std::unordered_map<u32, std::vector<u8>>              opaqueObjectParams_;

@@ -196,6 +196,7 @@ target_compile_definitions(frame_gpu PUBLIC USE_PIX=1)
 add_library(frame_render STATIC
     src/render/dxr_accel.cpp
     src/render/dxr_pathtracer.cpp
+    src/render/gpu_quad_patch.cpp
     src/render/gpu_spline_patch.cpp
     src/render/material_system.cpp
     src/render/visbuf_renderer.cpp
@@ -294,6 +295,12 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
     ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
     ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
+    ENTRY csQuadRelax PROFILE cs_6_6 OUTPUT_NAME quad_patch_relax DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
+    ENTRY csQuadBezierFit PROFILE cs_6_6 OUTPUT_NAME quad_patch_bezier DEPENDS ${SLANG_SHARED_DEPS})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
+    ENTRY csQuadG1Align PROFILE cs_6_6 OUTPUT_NAME quad_patch_g1 DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_tlas_build.slang"
     ENTRY csBuildTlasInstances PROFILE cs_6_6 OUTPUT_NAME dxr_tlas_build DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_pathtrace.slang"
@@ -371,6 +378,7 @@ if(Python3_Interpreter_FOUND)
         VERBATIM
     )
     add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
+    set_source_files_properties("${FRAME_BUNDLE_RC}" PROPERTIES OBJECT_DEPENDS "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO}")
     set(FRAME_NATIVE_RC_SRC "${FRAME_BUNDLE_RC}")
 endif()
 

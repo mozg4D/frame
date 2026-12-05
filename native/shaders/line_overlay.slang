@@ -25,12 +25,14 @@ struct LineVertOut {
 struct LinePrimOut {
     nointerpolation uint  colorRgba8 : LINECOL;
     nointerpolation uint  instAndBit : INSTBIT; // low 31 bits = instIdx + 1, bit 31 = isClassified
+    nointerpolation uint  triId      : TRIID;   // (localMeshlet << 8) | localTri for exact self-occlusion
     bool                  cull       : SV_CullPrimitive;
 };
 
 struct LinePrimPsIn {
     nointerpolation uint colorRgba8 : LINECOL;
     nointerpolation uint instAndBit : INSTBIT;
+    nointerpolation uint triId      : TRIID;
 };
 
 inline uint packRgba8Unorm(float4 c) {
@@ -43,7 +45,7 @@ inline uint packRgba8Unorm(float4 c) {
 
 inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     if ((inst.flagsAndMaterial & kEntitySelected) != 0u) {
-        return packRgba8Unorm(float4(0.36f, 0.84f, 1.0f, solidOverlay ? 0.90f : 0.95f));
+        return packRgba8Unorm(float4(0.30f, 0.80f, 0.96f, solidOverlay ? 0.78f : 0.95f));
     }
     if ((inst.flagsAndMaterial & kEntityHovered) != 0u) {
         return packRgba8Unorm(float4(1.0f, 0.80f, 0.34f, solidOverlay ? 0.88f : 0.95f));
@@ -145,15 +147,16 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
 
         uint col8 = resolvePartLineColor(inst, classifiedOnly);
         uint instWord = (dm.instanceIdx + 1u) | (hasMask ? 0x80000000u : 0u);
+        uint triWord  = (dm.localMeshlet << 8u) | (gtid & 0xFFu);
 
         uint baseP = gtid * 3u;
         outLines[baseP + 0u] = uint2(i0, i1);
         outLines[baseP + 1u] = uint2(i1, i2);
         outLines[baseP + 2u] = uint2(i2, i0);
 
-        LinePrimOut p0; p0.colorRgba8 = col8; p0.instAndBit = instWord; p0.cull = !drawAb || (sLineClip[i0].w <= 0.0f && sLineClip[i1].w <= 0.0f);
-        LinePrimOut p1; p1.colorRgba8 = col8; p1.instAndBit = instWord; p1.cull = !drawBc || (sLineClip[i1].w <= 0.0f && sLineClip[i2].w <= 0.0f);
-        LinePrimOut p2; p2.colorRgba8 = col8; p2.instAndBit = instWord; p2.cull = !drawCa || (sLineClip[i2].w <= 0.0f && sLineClip[i0].w <= 0.0f);
+        LinePrimOut p0; p0.colorRgba8 = col8; p0.instAndBit = instWord; p0.triId = triWord; p0.cull = !drawAb || (sLineClip[i0].w <= 0.0f && sLineClip[i1].w <= 0.0f);
+        LinePrimOut p1; p1.colorRgba8 = col8; p1.instAndBit = instWord; p1.triId = triWord; p1.cull = !drawBc || (sLineClip[i1].w <= 0.0f && sLineClip[i2].w <= 0.0f);
+        LinePrimOut p2; p2.colorRgba8 = col8; p2.instAndBit = instWord; p2.triId = triWord; p2.cull = !drawCa || (sLineClip[i2].w <= 0.0f && sLineClip[i0].w <= 0.0f);
 
         outPrims[baseP + 0u] = p0;
         outPrims[baseP + 1u] = p1;
@@ -163,7 +166,8 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
 
 [shader("pixel")]
 float4 psMeshEdgeLines(LineVertOut pin, LinePrimPsIn primIn) : SV_Target0 {
-    // In Solid+Isoparms classified overlay mode, certify visibility using incident-instance VisBuf OR geometric Reverse-Z!
+    // In Solid+Isoparms / Solid+Wire classified overlay mode, certify visibility using EXACT incident-triangle VisBuf
+    // OR strict Reverse-Z geometric depth (so back-side splines behind front faces of the SAME object are cleanly occluded!).
     if ((gLinePush.p3 & 2u) != 0u) {
         int2 px = int2(pin.pos.xy);
         Texture2D<uint2> visBuf   = ResourceDescriptorHeap[gFrame.bindless1.w];
@@ -171,20 +175,22 @@ float4 psMeshEdgeLines(LineVertOut pin, LinePrimPsIn primIn) : SV_Target0 {
         uint2 vis = visBuf.Load(int3(px, 0));
         uint lineInst = primIn.instAndBit & 0x7FFFFFFFu;
         uint pixInst  = vis.x & 0x7FFFFFFFu;
-        if (pixInst != lineInst) {
-            // Check 4-neighborhood for incident silhouette certification, else require strict geometric depth visibility
-            bool nearIncident = false;
-            int2 offsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
-            [unroll]
-            for (int k = 0; k < 4; ++k) {
-                uint2 nv = visBuf.Load(int3(px + offsets[k], 0));
-                if ((nv.x & 0x7FFFFFFFu) == lineInst) nearIncident = true;
-            }
+        bool sameTri  = (pixInst == lineInst) && (vis.y == primIn.triId);
+        if (!sameTri) {
             float pixZ = depthBuf.Load(int3(px, 0));
-            // Bound only geometric Float32 roundoff (never artificial depth lift!)
-            float tol = max(pixZ * 1e-4f, 1e-6f);
-            if (!nearIncident && pin.pos.z + tol < pixZ) discard;
-            if (nearIncident && pin.pos.z + tol * 4.0f < pixZ) discard;
+            // Bound only geometric Float32 roundoff (Reverse-Z: closer fragments have LARGER z!).
+            float tol = max(pixZ * 2.5e-3f, 2e-5f);
+            if (pin.pos.z + tol < pixZ) {
+                // Allow 1px silhouette pixel ONLY when a 4-neighbor belongs to THIS exact triangle and is not deeply occluded
+                bool nearSameTri = false;
+                int2 offsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+                [unroll]
+                for (int k = 0; k < 4; ++k) {
+                    uint2 nv = visBuf.Load(int3(px + offsets[k], 0));
+                    if ((nv.x & 0x7FFFFFFFu) == lineInst && nv.y == primIn.triId) nearSameTri = true;
+                }
+                if (!nearSameTri || pin.pos.z + tol * 3.0f < pixZ) discard;
+            }
         }
     }
     return unpackRgba8(primIn.colorRgba8);
