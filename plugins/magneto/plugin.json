@@ -100,6 +100,7 @@
         },
         "Permeability": {
           "minimum": 1,
+          "maximum": 3.4028234663852886e38,
           "visibleWhen": {
             "field": "Material",
             "equals": "Custom"

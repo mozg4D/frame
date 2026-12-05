@@ -126,6 +126,7 @@
         "Conductivity": {
           "unit": "W/m·K",
           "minimum": 0.0001,
+          "maximum": 3.4028234663852886e38,
           "visibleWhen": {
             "field": "Material",
             "equals": "Custom"

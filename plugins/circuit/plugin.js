@@ -154,11 +154,12 @@ export async function activate(context){
  };
  const create=async(hash,args)=>{
   const n=owner(hash),kind=args.kind||'resistor',model=models[kind];if(!model)throw fail('INVALID_ARGUMENT','Unknown component kind.');
+  if(args.name!==undefined&&(typeof args.name!=='string'||!args.name.trim()||args.name.length>128||!args.name.isWellFormed()||/[\u0000-\u001f\u007f]/u.test(args.name)))throw fail('INVALID_ARGUMENT','Component name must contain 1 to 128 characters and no control characters.');
   readData(D,n);
   const count=members(n).length;if(count>=LIMITS.components)throw fail('LIMIT_EXCEEDED','Circuit supports at most 512 preview components.');
   if(args.pins&&kind!=='custom')throw fail('INVALID_ARGUMENT','Custom pins require the custom component kind.');
   const pins=args.pins?pinsFor(kind,args.pins):null;let created;
-  update(()=>{created=D.create('circuit_'+kind,hash,args.name||model.label+(members(n).filter(q=>q.type==='circuit_'+kind).length+1));created.params.Circuit=hash;if(pins)saveData(D,created,{version:1,pins});const frame=M.I();frame[12]=(count%8)*30;frame[14]=Math.floor(count/8)*-30;created.creationFrame=Array.from(M.pack(frame));D.select(created.nativeHash,'objects');});
+  update(()=>{created=D.create('circuit_'+kind,hash,args.name??model.label+(members(n).filter(q=>q.type==='circuit_'+kind).length+1));created.params.Circuit=hash;if(pins)saveData(D,created,{version:1,pins});const frame=M.I();frame[12]=(count%8)*30;frame[14]=Math.floor(count/8)*-30;created.creationFrame=Array.from(M.pack(frame));D.select(created.nativeHash,'objects');});
   await context.editor.selectOwner(created.nativeHash);
   return inspect(created.nativeHash);
  };

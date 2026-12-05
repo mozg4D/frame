@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -216,12 +218,14 @@ private:
         ++pos_; // '{'
         out.kind = JsonVal::Kind::Object;
         out.oVal.clear();
+        std::unordered_set<std::string> keys;
         skipWs();
         if (pos_ < src_.size() && src_[pos_] == '}') { ++pos_; return true; }
         while (pos_ < src_.size()) {
             skipWs();
             std::string key;
             if (!parseString(key)) return false;
+            if (!keys.insert(key).second) return false;
             skipWs();
             if (pos_ >= src_.size() || src_[pos_] != ':') return false;
             ++pos_;
@@ -451,11 +455,10 @@ bool resolveRefTargetIndex(std::string_view target,
             return true;
         }
     }
-    const std::string idxStr(target);
-    char* endP = nullptr;
-    const long idx = std::strtol(idxStr.c_str(), &endP, 10);
-    if (endP && endP != idxStr.c_str() && *endP == '\0' && idx >= 0 && static_cast<size_t>(idx) < currentIndex) {
-        outIdx = static_cast<size_t>(idx);
+    size_t index = 0;
+    const auto result = std::from_chars(target.data(), target.data() + target.size(), index);
+    if (result.ec == std::errc{} && result.ptr == target.data() + target.size() && index < currentIndex) {
+        outIdx = index;
         return true;
     }
     return false;
@@ -491,6 +494,32 @@ bool validateRefsRecursive(const JsonVal& v,
     return true;
 }
 
+bool preflightArgumentShape(const JsonVal& value, ArgType type, const SceneStore& scene) {
+    std::string_view ref;
+    if (extractRefSpec(value, ref)) return true;
+    const auto entityShape = [](const JsonVal& entity, bool allowNull) {
+        if (entity.kind == JsonVal::Kind::String) return allowNull || !entity.sVal.empty();
+        if (entity.kind == JsonVal::Kind::Null) return allowNull;
+        return entity.kind == JsonVal::Kind::Number && std::isfinite(entity.nVal) &&
+               entity.nVal >= 0 && entity.nVal <= 4294967295.0 && std::trunc(entity.nVal) == entity.nVal;
+    };
+    if (type == ArgType::EntityId) return entityShape(value, true);
+    if (type == ArgType::EntityList || type == ArgType::Vec3d || type == ArgType::Mat4d) {
+        if (value.kind != JsonVal::Kind::Array) return false;
+        if (type == ArgType::Vec3d && value.aVal.size() != 3) return false;
+        if (type == ArgType::Mat4d && value.aVal.size() != 16) return false;
+        for (const auto& item : value.aVal) {
+            if (extractRefSpec(item, ref)) continue;
+            if (type == ArgType::EntityList) {
+                if (!entityShape(item, false)) return false;
+            } else if (item.kind != JsonVal::Kind::Number || !std::isfinite(item.nVal)) return false;
+        }
+        return true;
+    }
+    CommandArg converted{};
+    return coerceJsonToArg(value, type, scene, converted);
+}
+
 bool preflightBatchCall(const JsonVal& callObj,
                         size_t callIdx,
                         const CommandBus& bus,
@@ -521,8 +550,10 @@ bool preflightBatchCall(const JsonVal& callObj,
         return false;
     }
     if (const JsonVal* asV = callObj.find("as")) {
-        if (asV->kind != JsonVal::Kind::String || asV->sVal.empty()) {
-            outErr = "Batch item " + std::to_string(callIdx) + ": 'as' must be a non-empty string";
+        const auto letter = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+        if (asV->kind != JsonVal::Kind::String || asV->sVal.empty() || !letter(asV->sVal.front()) ||
+            !std::all_of(asV->sVal.begin(), asV->sVal.end(), [&](char c) { return letter(c) || (c >= '0' && c <= '9') || c == '_'; })) {
+            outErr = "Batch item " + std::to_string(callIdx) + ": 'as' must match [A-Za-z][A-Za-z0-9_]*";
             return false;
         }
         if (aliases.contains(asV->sVal)) {
@@ -548,18 +579,12 @@ bool preflightBatchCall(const JsonVal& callObj,
             }
             bool hasRef = false;
             if (!validateRefsRecursive(v, callIdx, aliases, hasRef, outErr)) return false;
-            if (hasRef) continue;
-            // Note: EntityId/EntityList values referencing entities created earlier in the batch cannot be resolved until runtime if referenced by name,
-            // so only validate structural JSON kind for EntityId/EntityList during preflight if resolution fails on a non-empty scene.
-            CommandArg converted{};
-            if (!coerceJsonToArg(v, param->type, scene, converted)) {
-                const bool deferEntityName =
-                    (param->type == ArgType::EntityId && (v.kind == JsonVal::Kind::String || v.kind == JsonVal::Kind::Number)) ||
-                    (param->type == ArgType::EntityList && v.kind == JsonVal::Kind::Array);
-                if (!deferEntityName) {
-                    outErr = "Batch item " + std::to_string(callIdx) + ": invalid JSON argument type for '" + k + "' in tool '" + toolName + "'";
-                    return false;
-                }
+            // Defer only unresolved values, never direct siblings/array shape.
+            // Earlier steps may create referenced entities; their existence is
+            // checked at dispatch, while direct scalar types are known now.
+            if (!preflightArgumentShape(v, param->type, scene)) {
+                outErr = "Batch item " + std::to_string(callIdx) + ": invalid JSON argument type for '" + k + "' in tool '" + toolName + "'";
+                return false;
             }
         }
     }
@@ -645,9 +670,9 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
             if (ptr->kind == JsonVal::Kind::Object) {
                 ptr = ptr->find(seg);
             } else if (ptr->kind == JsonVal::Kind::Array) {
-                char* ep = nullptr;
-                const long ai = std::strtol(std::string(seg).c_str(), &ep, 10);
-                if (ep && *ep == '\0' && ai >= 0 && static_cast<size_t>(ai) < ptr->aVal.size()) ptr = &ptr->aVal[static_cast<size_t>(ai)];
+                size_t index = 0;
+                const auto parsed = std::from_chars(seg.data(), seg.data() + seg.size(), index);
+                if (parsed.ec == std::errc{} && parsed.ptr == seg.data() + seg.size() && index < ptr->aVal.size()) ptr = &ptr->aVal[index];
                 else ptr = nullptr;
             } else {
                 ptr = nullptr;
@@ -831,7 +856,9 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     }
 
     auto executeValidatedBatch = [&](const JsonVal& listArr, bool stopOnError) -> std::string {
-        // Canonical preflight validation: reject ANY invalid call BEFORE executing or mutating scene state (BUG-P004, BUG-C007)
+        // Preflight direct schemas and reference dependencies before admission.
+        // Result-dependent/handler failures retain completed commands and their
+        // individual Undo entries, as documented; this is not an atomic batch.
         std::unordered_map<std::string, size_t> aliases;
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             std::string err;
@@ -860,7 +887,9 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
     };
 
     if (op == "call") {
-        if (const JsonVal* tV = root.find("tool"); tV && tV->kind == JsonVal::Kind::String && tV->sVal == "api.batch") {
+        const JsonVal* callTool = root.find("tool");
+        if (!callTool) callTool = root.find("name");
+        if (callTool && callTool->kind == JsonVal::Kind::String && callTool->sVal == "api.batch") {
             const JsonVal* aV = root.find("args");
             if (!aV || aV->kind != JsonVal::Kind::Object) {
                 return "{\"ok\":false,\"message\":\"Missing required parameter 'commands' for tool 'api.batch'\"}";
@@ -891,15 +920,19 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             return "{\"ok\":false,\"message\":\"Missing array field 'commands'/'calls'\"}";
         }
         bool stopOnError = true;
-        if (const JsonVal* contV = root.find("continueOnError"); contV && contV->kind == JsonVal::Kind::Bool) {
+        const JsonVal* contV = root.find("continueOnError");
+        const JsonVal* stopV = root.find("stopOnError");
+        if ((contV && contV->kind != JsonVal::Kind::Bool) || (stopV && stopV->kind != JsonVal::Kind::Bool))
+            return "{\"ok\":false,\"message\":\"Batch continuation flags must be boolean\",\"results\":[]}";
+        if (contV) {
             stopOnError = !contV->bVal;
-        } else if (const JsonVal* stopV = root.find("stopOnError"); stopV && stopV->kind == JsonVal::Kind::Bool) {
+        } else if (stopV) {
             stopOnError = stopV->bVal;
         }
         return executeValidatedBatch(*callsV, stopOnError);
     }
 
-    return "{\"ok\":false,\"message\":\"Unsupported op: " + op + "\"}";
+    return "{\"ok\":false,\"message\":" + jsonEscape("Unsupported op: " + op) + "}";
 }
 
 } // namespace frame::editor
