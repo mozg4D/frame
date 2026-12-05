@@ -266,7 +266,7 @@ u64 snapshotHeapBytes(const EntitySnapshot& snap) {
            patchUvHeapBytes(snap.splinePatchParams.patchUV) + stringHeapBytes(snap.instanceParams.externalFile) +
            cameraHeapBytes(snap.cameraParams) + solidHeapBytes(snap.paramSolidDesc) +
            paramSplineHeapBytes(snap.paramSplineDesc) + plantHeapBytes(snap.plantParams) +
-           stockAssetHeapBytes(snap.stockAssetParams);
+           stockAssetHeapBytes(snap.stockAssetParams) + vectorHeapBytes(snap.opaqueObjectParams);
 }
 
 bool guidLess(Guid128 lhs, Guid128 rhs) {
@@ -1096,7 +1096,8 @@ bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
 }
 
 u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> meshes) {
-    if (materials_.size() <= 1u) return 0u;
+    const bool hasDefault = isDefaultMaterial(0u);
+    if (materials_.size() <= (hasDefault ? 1u : 0u)) return 0u;
 
     auto matsEqual = [](const MaterialRecord& a, const MaterialRecord& b) -> bool {
         const auto pa = a.toParamsArray();
@@ -1108,11 +1109,12 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
     };
 
     const u32 origCount = static_cast<u32>(materials_.size());
+    const u32 firstMutable = hasDefault ? 1u : 0u;
     std::vector<u32> dedupRemap(origCount);
     for (u32 i = 0; i < origCount; ++i) dedupRemap[i] = i;
 
-    for (u32 i = 1; i < origCount; ++i) {
-        for (u32 j = 1; j < i; ++j) {
+    for (u32 i = firstMutable; i < origCount; ++i) {
+        for (u32 j = firstMutable; j < i; ++j) {
             if (dedupRemap[j] == j && matsEqual(materials_[i], materials_[j])) {
                 dedupRemap[i] = j;
                 break;
@@ -1122,7 +1124,7 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
 
     // Collect all materials referenced by entities, face tags, OR CanonicalMesh::materialPalette!
     std::vector<bool> used(origCount, false);
-    used[0] = true;
+    if (hasDefault) used[0] = true;
     for (u32 i = 0; i < count(); ++i) {
         const u32 mid = materialIds_[i];
         if (mid < origCount) used[dedupRemap[mid]] = true;
@@ -1452,15 +1454,15 @@ u32 SceneStore::pruneUnusedTextureAssets() {
 
 bool SceneStore::isSlotVisibleEffective(u32 denseSlot) const {
     if (denseSlot >= flags_.size()) return false;
-    if ((flags_[denseSlot] & kEntityVisible) == 0) return false;
-    if (!isolated_) return true;
+    bool inIsolated = !isolated_;
     u32 cur = denseSlot;
     u32 guard = 0;
     while (cur != kInvalidU32 && cur < entityIds_.size() && guard++ < count()) {
-        if (isolatedEntityRaw_.contains(entityIds_[cur].raw)) return true;
+        if ((flags_[cur] & kEntityVisible) == 0) return false;
+        if (isolated_ && isolatedEntityRaw_.contains(entityIds_[cur].raw)) inIsolated = true;
         cur = parentSlots_[cur];
     }
-    return false;
+    return inIsolated;
 }
 
 bool SceneStore::setIsolated(std::span<const EntityId> ids) {
@@ -1654,6 +1656,32 @@ void SceneStore::refreshLastCreateUndoSnapshot(EntityId id) {
 void SceneStore::destroyEntity(EntityId id) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
+
+    // Frame contract (AGENTS.md / W4C-04): deleting an active Target freezes the
+    // constrained owner's evaluated affine pose into its authored local frame
+    // (direct destruction outside history replay; deleteEntitiesWithUndo freezes
+    // and records the paired TransformDeltaEntry before calling destroyEntity).
+    if (!historyReplay_ && (flags_[slot] & kEntityEnabled) != 0) {
+        if (auto tit = targetParams_.find(id.raw); tit != targetParams_.end() && tit->second.targetGuid.isValid()) {
+            const EntityId ownerId = findByGuid(tit->second.targetGuid);
+            if (ownerId.isValid() && ownerId != id && !isAncestorOf(ownerId, id)) {
+                const u32 ownerSlot = handles_.toDense(ownerId);
+                if (ownerSlot != kInvalidU32) {
+                    const u32 pSlot = parentSlots_[ownerSlot];
+                    const bool parentInherits = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner);
+                    const Mat4d frozenLocal = parentInherits
+                        ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
+                        : worldTransforms_[ownerSlot];
+                    localTransforms_[ownerSlot] = frozenLocal;
+                    if (!dirtyTransform_[ownerSlot]) {
+                        dirtyTransform_[ownerSlot] = 1;
+                        dirtyTransformList_.push_back(ownerSlot);
+                    }
+                    markDirtySlot(ownerSlot);
+                }
+            }
+        }
+    }
 
     guidMap_.erase(guids_[slot]);
     instanceParams_.erase(id.raw);
@@ -2978,6 +3006,9 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     if (auto it = stockAssetParams_.find(id.raw); it != stockAssetParams_.end()) {
         snap.hasStockAsset = true; snap.stockAssetParams = it->second;
     }
+    if (auto it = opaqueObjectParams_.find(id.raw); it != opaqueObjectParams_.end()) {
+        snap.opaqueObjectParams = it->second;
+    }
     return snap;
 }
 
@@ -3015,7 +3046,11 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     if (snap.hasParamSpline) d.paramSplineDesc   = snap.paramSplineDesc;
     if (snap.hasPlant)       d.plantParams       = snap.plantParams;
     if (snap.hasStockAsset)  d.stockAssetParams  = snap.stockAssetParams;
-    return createEntity(d);
+    const EntityId restored = createEntity(d);
+    if (restored.isValid() && !snap.opaqueObjectParams.empty()) {
+        opaqueObjectParams_[restored.raw] = snap.opaqueObjectParams;
+    }
+    return restored;
 }
 
 bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo) {
@@ -3409,6 +3444,45 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 
     HistoryEntry hist{};
     hist.label = "Delete";
+
+    // Freeze any surviving entity constrained by an enabled Target being deleted,
+    // recording the transform delta BEFORE the delete op in the same history entry
+    // so Undo restores the Target then authored local, and Redo freezes then deletes.
+    std::unordered_set<u32> deleteRawSet;
+    deleteRawSet.reserve(toDelete.size());
+    for (EntityId id : toDelete) deleteRawSet.insert(id.raw);
+    TransformDeltaEntry freezeDelta{};
+    std::unordered_set<u32> frozenOwners;
+    for (EntityId id : toDelete) {
+        if (!isAlive(id)) continue;
+        const u32 tSlot = handles_.toDense(id);
+        if ((flags_[tSlot] & kEntityEnabled) == 0) continue;
+        auto tit = targetParams_.find(id.raw);
+        if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
+        const EntityId ownerId = findByGuid(tit->second.targetGuid);
+        if (!ownerId.isValid() || deleteRawSet.contains(ownerId.raw) ||
+            ownerId == id || isAncestorOf(ownerId, id) || !frozenOwners.insert(ownerId.raw).second) {
+            continue;
+        }
+        const u32 ownerSlot = handles_.toDense(ownerId);
+        const Mat4d beforeLocal = localTransforms_[ownerSlot];
+        const u32 pSlot = parentSlots_[ownerSlot];
+        const bool parentInherits = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner);
+        const Mat4d frozenLocal = parentInherits
+            ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
+            : worldTransforms_[ownerSlot];
+        TransformDeltaEntry::Item item{};
+        item.id          = ownerId;
+        item.guid        = guids_[ownerSlot];
+        item.beforeLocal = beforeLocal;
+        item.afterLocal  = frozenLocal;
+        freezeDelta.items.push_back(item);
+        setLocalTransform(ownerId, frozenLocal);
+    }
+    if (!freezeDelta.items.empty()) {
+        hist.ops.push_back(std::move(freezeDelta));
+    }
+
     for (EntityId id : toDelete) {
         if (!isAlive(id)) continue;
         EntitySnapshot snap = snapshotEntity(id);
@@ -3981,6 +4055,7 @@ bool SceneStore::undo() {
     if (undoStack_.empty()) return false;
     HistoryEntry entry = std::move(undoStack_.back());
     undoStack_.pop_back();
+    if (undoStack_.empty()) std::vector<HistoryEntry>{}.swap(undoStack_);
     {
         ScopedHistoryReplay replay(historyReplay_);
         for (auto it = entry.ops.rbegin(); it != entry.ops.rend(); ++it) {
@@ -3997,6 +4072,7 @@ bool SceneStore::redo() {
     if (redoStack_.empty()) return false;
     HistoryEntry entry = std::move(redoStack_.back());
     redoStack_.pop_back();
+    if (redoStack_.empty()) std::vector<HistoryEntry>{}.swap(redoStack_);
     {
         ScopedHistoryReplay replay(historyReplay_);
         for (const auto& op : entry.ops) {
@@ -4260,10 +4336,13 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                                                       Mat4d::mulAffine(rotDelta, Mat4d::translation(-pivotPos)));
             Mat4d constrainedW = Mat4d::mulAffine(pivotDelta, ownerW);
 
-            // Camera horizon leveling matching index.html orientWorldFrame (lines 31454-31459)
+            // Camera horizon leveling matching index.html orientWorldFrame (lines 31454-31459),
+            // applied about the constrained custom pivot so leveling preserves both the
+            // pivot world position and the aimed pivot +X direction.
             if (kinds_[ownerSlot] == EntityKind::Camera) {
-                Mat4d rig = Mat4d::polarDecomposeBasis(constrainedW);
-                rig.m[12] = constrainedW.m[12]; rig.m[13] = constrainedW.m[13]; rig.m[14] = constrainedW.m[14];
+                const Mat4d aimedPivotW = Mat4d::mulAffine(constrainedW, localPivots_[ownerSlot]);
+                Mat4d rig = Mat4d::polarDecomposeBasis(aimedPivotW);
+                rig.m[12] = 0.0; rig.m[13] = 0.0; rig.m[14] = 0.0;
                 const Vec3d rx{rig.m[0], rig.m[1], rig.m[2]};
                 const Vec3d oldZ{rig.m[8], rig.m[9], rig.m[10]};
                 const Vec3d cx = cross(rx, Vec3d{0.0, 1.0, 0.0});
@@ -4276,8 +4355,11 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                 level.m[0] = rx.x; level.m[1] = rx.y; level.m[2] = rx.z;
                 level.m[4] = ry.x; level.m[5] = ry.y; level.m[6] = ry.z;
                 level.m[8] = rz.x; level.m[9] = rz.y; level.m[10] = rz.z;
-                level.m[12] = constrainedW.m[12]; level.m[13] = constrainedW.m[13]; level.m[14] = constrainedW.m[14];
-                constrainedW = Mat4d::mulAffine(level, Mat4d::mulAffine(Mat4d::inverseAffine(rig), constrainedW));
+                const Mat4d levelRot = Mat4d::mulAffine(level, Mat4d::inverseAffine(rig));
+                const Mat4d levelPivotDelta = Mat4d::mulAffine(
+                    Mat4d::translation(pivotPos),
+                    Mat4d::mulAffine(levelRot, Mat4d::translation(-pivotPos)));
+                constrainedW = Mat4d::mulAffine(levelPivotDelta, constrainedW);
             }
 
             worldTransforms_[ownerSlot] = constrainedW;
@@ -4497,59 +4579,107 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (needMatUpdate) {
                     const plants::PlantSeasonColors sc = plants::computePlantSeason(pp->preset, pp->dayOfYear);
                     const std::string pName = plants::plantPresetDisplayName(pp->preset);
+                    const std::string barkPath = "procedural://" + pName + "_bark.png";
+                    const std::string folPath  = "procedural://" + pName + "_foliage.png";
+                    const std::string barkName = pName + " Bark";
+                    const std::string folName  = pName + " Foliage";
 
-                    // Procedural Bark PNG + Material
-                    TextureAssetRecord barkTex{};
-                    barkTex.uid          = Guid128{};
-                    barkTex.path         = "procedural://" + pName + "_bark.png";
-                    barkTex.encodedBytes = plants::generateProceduralBarkPng(pp->preset);
-                    const u32 barkTexIdx = addTextureAsset(std::move(barkTex));
-                    const Guid128 barkTexGuid = textureAssets_[barkTexIdx].uid;
+                    auto findOrAddProceduralTex = [&](const std::string& path, std::vector<u8> bytes) -> u32 {
+                        for (u32 ti = 0; ti < static_cast<u32>(textureAssets_.size()); ++ti) {
+                            const auto& existing = textureAssets_[ti];
+                            if (existing.path == path && existing.encodedBytes == bytes) return ti;
+                        }
+                        TextureAssetRecord rec{};
+                        rec.uid          = Guid128{};
+                        rec.path         = path;
+                        rec.encodedBytes = std::move(bytes);
+                        return addTextureAsset(std::move(rec));
+                    };
 
+                    auto resolveLibrarySlotMat = [&](bool foliageSlot) -> u32 {
+                        for (const auto& sl : pp->librarySlots) {
+                            const bool isFol = !sl.foliage.empty() || sl.index == 1u;
+                            if (isFol != foliageSlot) continue;
+                            if (auto mg = Guid128::fromHex(sl.materialUid)) {
+                                const u32 mid = findMaterialByGuid(*mg);
+                                if (mid < materials_.size() && !materials_[mid].isRuntimeExternal) return mid;
+                            }
+                        }
+                        return kInvalidU32;
+                    };
+
+                    auto findExistingPlantMat = [&](const std::string& expectedName, u32 texIdx, Guid128 texGuid) -> u32 {
+                        for (u32 mi = 0; mi < static_cast<u32>(materials_.size()); ++mi) {
+                            const auto& m = materials_[mi];
+                            if (m.isRuntimeExternal) continue;
+                            if (m.name == expectedName && (m.mapAssets[kMapColor] == texIdx || m.mapGuids[kMapColor] == texGuid)) {
+                                return mi;
+                            }
+                        }
+                        return kInvalidU32;
+                    };
+
+                    const bool freshBinding = (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size() ||
+                                               bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size());
+
+                    // Procedural Bark PNG + Material (deduplicated against existing scene assets/materials across HASH reload)
                     if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
-                        MaterialRecord bm{};
-                        bm.uid       = Guid128{};
-                        bm.name      = pName + " Bark";
-                        bm.h = 0.0; bm.s = 0.0; bm.l = 100.0; // White tint so color texture drives exact bark tone
-                        bm.rough     = 88.0;
-                        bm.metal     = 0.0;
-                        bm.alphaMode = 1u; // Opaque
-                        bm.mapAssets[kMapColor] = barkTexIdx;
-                        bm.mapGuids[kMapColor]  = barkTexGuid;
-                        bind.barkMatId = addMaterial(std::move(bm));
-                    } else {
+                        bind.barkMatId = resolveLibrarySlotMat(false);
+                    }
+                    if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
+                        const u32 barkTexIdx = findOrAddProceduralTex(barkPath, plants::generateProceduralBarkPng(pp->preset));
+                        const Guid128 barkTexGuid = textureAssets_[barkTexIdx].uid;
+                        bind.barkMatId = findExistingPlantMat(barkName, barkTexIdx, barkTexGuid);
+                        if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
+                            MaterialRecord bm{};
+                            bm.uid       = Guid128{};
+                            bm.name      = barkName;
+                            bm.h = 0.0; bm.s = 0.0; bm.l = 100.0; // White tint so color texture drives exact bark tone
+                            bm.rough     = 88.0;
+                            bm.metal     = 0.0;
+                            bm.alphaMode = 1u; // Opaque
+                            bm.mapAssets[kMapColor] = barkTexIdx;
+                            bm.mapGuids[kMapColor]  = barkTexGuid;
+                            bind.barkMatId = addMaterial(std::move(bm));
+                        }
+                    } else if (!freshBinding) {
+                        const u32 barkTexIdx = findOrAddProceduralTex(barkPath, plants::generateProceduralBarkPng(pp->preset));
+                        const Guid128 barkTexGuid = textureAssets_[barkTexIdx].uid;
                         MaterialRecord bm = materials_[bind.barkMatId];
-                        bm.name      = pName + " Bark";
+                        bm.name      = barkName;
                         bm.h = 0.0; bm.s = 0.0; bm.l = 100.0;
                         bm.mapAssets[kMapColor] = barkTexIdx;
                         bm.mapGuids[kMapColor]  = barkTexGuid;
                         updateMaterial(bind.barkMatId, bm);
                     }
 
-                    // Procedural Alpha-Cutout Foliage PNG + SSS=100% Material
-                    TextureAssetRecord folTex{};
-                    folTex.uid          = Guid128{};
-                    folTex.path         = "procedural://" + pName + "_foliage.png";
-                    folTex.encodedBytes = plants::generateProceduralFoliagePng(pp->preset, pp->dayOfYear);
-                    const u32 folTexIdx = addTextureAsset(std::move(folTex));
-                    const Guid128 folTexGuid = textureAssets_[folTexIdx].uid;
-
+                    // Procedural Alpha-Cutout Foliage PNG + SSS=100% Material (deduplicated across HASH reload)
                     if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
-                        MaterialRecord fm{};
-                        fm.uid         = Guid128{};
-                        fm.name        = pName + " Foliage";
-                        fm.h = 0.0; fm.s = 0.0; fm.l = 100.0; // White tint so seasonal foliage PNG drives exact RGB+A
-                        fm.rough       = 62.0;
-                        fm.metal       = 0.0;
-                        fm.sss         = 100.0; // Frame Plants contract: SSS = 100%!
-                        fm.alphaMode   = 2u;    // Binary alpha cutout (Early-Z cutout PSO + DXR cutout!)
-                        fm.alphaCutoff = 45.0;
-                        fm.mapAssets[kMapColor] = folTexIdx;
-                        fm.mapGuids[kMapColor]  = folTexGuid;
-                        bind.foliageMatId = addMaterial(std::move(fm));
-                    } else {
+                        bind.foliageMatId = resolveLibrarySlotMat(true);
+                    }
+                    if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
+                        const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(pp->preset, pp->dayOfYear));
+                        const Guid128 folTexGuid = textureAssets_[folTexIdx].uid;
+                        bind.foliageMatId = findExistingPlantMat(folName, folTexIdx, folTexGuid);
+                        if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
+                            MaterialRecord fm{};
+                            fm.uid         = Guid128{};
+                            fm.name        = folName;
+                            fm.h = 0.0; fm.s = 0.0; fm.l = 100.0; // White tint so seasonal foliage PNG drives exact RGB+A
+                            fm.rough       = 62.0;
+                            fm.metal       = 0.0;
+                            fm.sss         = 100.0; // Frame Plants contract: SSS = 100%!
+                            fm.alphaMode   = 2u;    // Binary alpha cutout (Early-Z cutout PSO + DXR cutout!)
+                            fm.alphaCutoff = 45.0;
+                            fm.mapAssets[kMapColor] = folTexIdx;
+                            fm.mapGuids[kMapColor]  = folTexGuid;
+                            bind.foliageMatId = addMaterial(std::move(fm));
+                        }
+                    } else if (!freshBinding) {
+                        const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(pp->preset, pp->dayOfYear));
+                        const Guid128 folTexGuid = textureAssets_[folTexIdx].uid;
                         MaterialRecord fm = materials_[bind.foliageMatId];
-                        fm.name        = pName + " Foliage";
+                        fm.name        = folName;
                         fm.h = 0.0; fm.s = 0.0; fm.l = 100.0;
                         fm.sss         = 100.0;
                         fm.alphaMode   = 2u;
@@ -5526,7 +5656,7 @@ void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
         const EntityId id{rawId};
         if (!isAlive(id)) continue;
         const u32 slot = handles_.toDense(id);
-        if ((flags_[slot] & kEntityVisible) == 0 || (flags_[slot] & kEntityEnabled) == 0) continue;
+        if (!isSlotVisibleEffective(slot) || (flags_[slot] & kEntityEnabled) == 0) continue;
 
         const Mat4d& w = worldTransforms_[slot];
         GpuSceneLight gl{};
@@ -5541,7 +5671,6 @@ void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
         gl.colorAndIntensity = {lp.color.x, lp.color.y, lp.color.z, std::max(lp.intensity, 0.0f)};
         gl.params            = {std::max(lp.radius, 0.01f), 1.0f, 0.0f, 0.0f};
         outLights.push_back(gl);
-        if (outLights.size() >= 16u) break;
     }
 }
 

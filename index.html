@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 05 dec 22:55">
+<meta name="frame-version" content="2026 06 dec 01:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -23201,8 +23201,15 @@ let shareNoticeTimer;
 async function frameShareURL(){
   const blob=await window.frameEngine.saveHash(),packed=await new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();if(packed.byteLength>16*1024*1024)throw Error('Scene exceeds the 16 MiB share-link payload limit; save the HASH file instead.');const bytes=new Uint8Array(packed),parts=[];for(let i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode(...bytes.subarray(i,i+16384)));return 'https://mozg4d.github.io/frame/#scene=v1.'+btoa(parts.join('')).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
 }
-async function frameDecodeShare(value){
-  if(!/^v1\.[A-Za-z0-9_-]+$/.test(value)||value.length>24*1024*1024)throw Error('Invalid or unsupported scene link');const text=value.slice(3).replaceAll('-','+').replaceAll('_','/'),bytes=Uint8Array.from(atob(text),c=>c.charCodeAt(0)),reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader(),chunks=[];let size=0;try{for(;;){const {value,done}=await reader.read();if(done)break;size+=value.byteLength;if(size>512*1024*1024)throw Error('Unpacked scene link exceeds 512 MiB');chunks.push(value);}}finally{await reader.cancel();}return new Blob(chunks,{type:'application/octet-stream'});
+async function frameDecodeShare(value,legacy=false){
+  if(typeof value!=='string'||!value.length||value.length>24*1024*1024)throw Error('Invalid or unsupported scene link');
+  if(!legacy&&!/^v1\.[A-Za-z0-9_-]+$/.test(value))throw Error('Invalid or unsupported scene link');
+  if(legacy&&!/^[A-Za-z0-9_-]+$/.test(value))throw Error('Invalid or unsupported scene link');
+  const rawToken=legacy?value:value.slice(3);if(rawToken.length%4===1)throw Error('Invalid or unsupported scene link');
+  const text=rawToken.replaceAll('-','+').replaceAll('_','/'),bytes=Uint8Array.from(atob(text),c=>c.charCodeAt(0));
+  if(bytes.byteLength>16*1024*1024)throw Error('Scene link exceeds the 16 MiB packed payload limit');
+  if(legacy&&!(bytes.length>=2&&bytes[0]===0x1f&&bytes[1]===0x8b))return new Blob([bytes],{type:'application/octet-stream'});
+  const reader=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader(),chunks=[];let size=0;try{for(;;){const {value:chunk,done}=await reader.read();if(done)break;size+=chunk.byteLength;if(size>512*1024*1024)throw Error('Unpacked scene link exceeds 512 MiB');chunks.push(chunk);}}finally{await reader.cancel();}return new Blob(chunks,{type:'application/octet-stream'});
 }
 $('btnShare').onclick=async()=>{try{const {url}=await window.frameAI.call('scene.share');try{await navigator.clipboard.writeText(url);}catch{const input=document.createElement('textarea');input.value=url;input.style.cssText='position:fixed;left:-9999px';document.body.append(input);input.select();const copied=document.execCommand('copy');input.remove();if(!copied)throw Error('Could not copy scene link');}let notice=$('shareNotice');if(!notice){notice=document.createElement('div');notice.id='shareNotice';notice.setAttribute('role','status');document.body.append(notice);}notice.textContent='Scene link copied';const r=$('btnShare').getBoundingClientRect();notice.style.top=r.bottom+2+'px';notice.style.right=Math.max(2,innerWidth-r.right)+'px';notice.hidden=false;clearTimeout(shareNoticeTimer);shareNoticeTimer=setTimeout(()=>notice.hidden=true,1500);}catch(e){fileOperationError(e);}};
 
@@ -36922,7 +36929,7 @@ window.frameEngine=(()=>{
     function ensureImportedUVNow(mesh){
       let owner=mesh,uid;while(owner){uid=appearanceUVTag(owner.hashId);if(uid)break;owner=owner.replicaSource;}if(!owner)return null;
       const old=appearanceValue(uid,'uv');if(!old||old.count===owner.count*2)return old;
-      const count=owner.count*2,d=renderer.device,resource=makeGPUBuffer(d,{label:'resized canonical UV corners',size:count*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST}),e=d.createCommandEncoder();e.copyBufferToBuffer(old.resource,0,resource,0,Math.min(old.count,count)*4);d.queue.submit([e.finish()]);const uv={...old,resource,count};putAppearance(uid,'uv',FrameHash.T.float32,uv);owner.uvSource=uv;owner.materialBindings=null;releaseGPU(old.resource);return uv;
+      const count=owner.count*2,d=renderer.device,resource=makeGPUBuffer(d,{label:'resized canonical UV corners',size:count*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST}),e=d.createCommandEncoder();e.copyBufferToBuffer(old.resource,0,resource,0,Math.min(old.count,count)*4);d.queue.submit([e.finish()]);const uv={...old,resource,count};putAppearance(uid,'uv',FrameHash.T.float32,uv);owner.uvSource=uv;owner.materialBindings=null;const keepFastPatchUv=owner.fastPatch&&[...owner.fastPatch.lods.values()].some(l=>l.uvResource===old.resource);if(!keepFastPatchUv)releaseGPU(old.resource);return uv;
     }
     function uploadImportedUV(gpu,mesh,uv){const resource=makeGPUBuffer(gpu.device,{label:'canonical imported UV corners',size:uv.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});writeBufferChunked(gpu.device,resource,0,uv);mesh.uvSource={kind:'imported-uv',gpu:true,resource,count:uv.length};return mesh.uvSource;}
     function uploadPolygonSets(plan,gpu){for(const s of plan.appearance.faces){const size=Math.ceil(s.bytes.length/4)*4,bytes=new Uint8Array(size);bytes.set(s.bytes);const resource=makeGPUBuffer(gpu.device,{label:'material polygon mask',size:Math.max(16,size),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});writeBufferChunked(gpu.device,resource,0,bytes);setPolygonRecord(s.uid,resource,s.bytes.length);putAppearance(s.recordUid||s.uid,'faces',FrameHash.T.bytes,polygonSet(s.uid));}if(plan.appearance.uvs.length){const byHash=new Map(scene.meshes.map(m=>[m.hashId,m]));for(const uv of plan.appearance.uvs){const m=byHash.get(uv.owner);if(m?.uvSource)putAppearance(uv.uid,'uv',FrameHash.T.float32,m.uvSource);else scene.records.delete(appearanceId(uv.uid,'uv'));}}}
@@ -43363,7 +43370,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
 
     async function start(){
       if(globalThis.frameHTMLPlayer){const player=globalThis.frameHTMLPlayer;await player.ready;await loadHash(await player.scene,player.name||'scene.hash');document.title=(player.name||'Frame').replace(/\.hash$/i,'');return;}
-      const shared=new URLSearchParams(location.hash.slice(1)).get('scene');if(shared){const data=await frameDecodeShare(shared);sceneFileHandle=null;await loadHash(data,'shared.hash');return;}
+      const hashParams=new URLSearchParams(location.hash.slice(1)),shared=hashParams.get('scene'),legacyHash=shared===null?hashParams.get('hash'):null;if(shared!==null||legacyHash!==null){const data=await frameDecodeShare(shared!==null?shared:legacyHash,shared===null);sceneFileHandle=null;await loadHash(data,'shared.hash');return;}
 
       canvas.dataset.ready='loading';
       if(!new URL(location.href).searchParams.get('scene')||new URL(location.href).searchParams.has('empty')){const [gpu]=await Promise.all([getRenderer(),FrameWasmCore.ready]);FrameAuthorData.invalidateDocument();scene=sceneFromMeshes(gpu,[]);installNativeRecords([]);resetView();nativeSceneEvent('scene.hash');canvas.dataset.ready='true';status.hidden=true;button.disabled=false;await draw();return;}
@@ -46125,7 +46132,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         }
       }
       if(lod.patchHardEdgeBuffer){mesh.patchHardEdges=lod.patchHardEdges;mesh.patchHardEdgeBuffer=lod.patchHardEdgeBuffer;mesh.computeGroups=null;if(mesh.creaseSettings)writeCreaseSettings(gpu,mesh);}
-      if(lod.uvResource){mesh.uvSource={kind:'imported-uv',gpu:true,resource:lod.uvResource,count:lod.uvCount};}
+      if(lod.uvResource){mesh.uvSource={kind:'imported-uv',gpu:true,resource:lod.uvResource,count:lod.uvCount};const owner=frameNodeByHash(mesh.hashId),uvTag=owner?.tags?.find(t=>t.kind==='uv');if(uvTag&&scene?.meshes?.includes(mesh))putAppearance(uvTag.uid,'uv',FrameHash.T.float32,mesh.uvSource);}
       if(mesh.materialBindings){
         if(mesh.materialBindings.grouped)mesh.materialBindings=null;
         else{mesh.materialBindings.positions=mesh.positions;mesh.materialBindings.uv=lod.uvResource||mesh.materialBindings.uv;mesh.materialBindings.groups.clear();}
@@ -46263,8 +46270,6 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         if(!nodes.includes(n)||scene!==space||!current()){disposeMesh(next);return false;}
         if(b)applyFastPatchExactBounds(next,b.min,b.max);
       }
-      const uvTag=n.tags?.find(t=>t.kind==='uv');
-      if(uvTag&&lodFull.uvResource){putAppearance(uvTag.uid,'uv',FrameHash.T.float32,next.uvSource);}
       if(!nodes.includes(n)||scene!==space||!current()){disposeMesh(next);return false;}
       const oldPre=scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
       const publishMaterials=await prepareSplineMaterials(n,oldPre,next);
@@ -46274,6 +46279,8 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       const old=scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
       next.version=(old?.version||0)+1;
       publishMaterials?.();
+      const uvTag=n.tags?.find(t=>t.kind==='uv');
+      if(uvTag&&lodFull.uvResource){putAppearance(uvTag.uid,'uv',FrameHash.T.float32,next.uvSource);}
       if(n.type==='spline_patch')next.patchCage=patchCageCoverage(n,next);
       if(old)publishTopology(gpu,[{mesh:old,next}]);else{scene.meshes.push(next);publishTopology(gpu,[]);}
       n.engineIndex=scene.meshes.findIndex(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
@@ -48287,10 +48294,11 @@ function FramePolygonKernel(d){
       frameNativeFileTask=(run,{replace=false,prepare}={})=>enqueueCommand(async seal=>{await settleDocument(replace);await prepare?.();await seal();const result=await run();await settle();return result;},{documentation:replace?'replace':'save'});
       const fail=(code,message)=>{const e=new Error(message);e.code=code;throw e;},obj=properties=>({type:'object',properties,additionalProperties:false}),str={type:'string',maxLength:4096},bool={type:'boolean'},num={type:'number'},integer={type:'integer',minimum:0},array=(items,maxItems=100000)=>({type:'array',items,maxItems}),vector={...array(num,3),minItems:3},choice=(...values)=>({enum:values}),required=(schema,...keys)=>({...schema,required:keys});
       function validate(s,v,path='arguments'){
+        if(Array.isArray(s.anyOf)){let matched=false;for(const sub of s.anyOf){try{validate(sub,v,path);matched=true;break;}catch{}}if(!matched)fail('INVALID_ARGUMENT',path+' does not match any allowed schema');}
         if(s.enum&&!s.enum.includes(v))fail('INVALID_ARGUMENT',path+' must be one of '+s.enum.join(', '));
-        if(s.type){const types=Array.isArray(s.type)?s.type:[s.type],valid=types.some(t=>t==='object'?v!==null&&typeof v==='object'&&!Array.isArray(v):t==='array'?Array.isArray(v):t==='integer'?Number.isSafeInteger(v):t==='number'?typeof v==='number'&&Number.isFinite(v):typeof v===t);if(!valid)fail('INVALID_ARGUMENT',path+' must be '+types.join('/'));}
+        if(s.type){const types=Array.isArray(s.type)?s.type:[s.type],valid=types.some(t=>t==='null'?v===null:t==='object'?v!==null&&typeof v==='object'&&!Array.isArray(v):t==='array'?Array.isArray(v):t==='integer'?Number.isSafeInteger(v):t==='number'?typeof v==='number'&&Number.isFinite(v):typeof v===t);if(!valid)fail('INVALID_ARGUMENT',path+' must be '+types.join('/'));}
         if(typeof v==='number'&&(s.minimum!==undefined&&v<s.minimum||s.maximum!==undefined&&v>s.maximum||s.exclusiveMinimum!==undefined&&v<=s.exclusiveMinimum||s.exclusiveMaximum!==undefined&&v>=s.exclusiveMaximum))fail('INVALID_ARGUMENT',path+' is out of range');
-        if(typeof v==='string'&&v.length>(s.maxLength??Infinity))fail('INVALID_ARGUMENT',path+' is too long');
+        if(typeof v==='string'){if(v.length<(s.minLength??0))fail('INVALID_ARGUMENT',path+' is too short');if(v.length>(s.maxLength??Infinity))fail('INVALID_ARGUMENT',path+' is too long');if(s.pattern!==undefined&&!new RegExp(s.pattern).test(v))fail('INVALID_ARGUMENT',path+' does not match required pattern');}
         if(Array.isArray(v)){if(v.length<(s.minItems??0)||v.length>(s.maxItems??Infinity))fail('INVALID_ARGUMENT',path+' has invalid length');if(s.items)v.forEach((x,i)=>validate(s.items,x,path+'['+i+']'));}
         if(s.type==='object'){for(const k of s.required||[])if(!Object.hasOwn(v,k))fail('INVALID_ARGUMENT',path+'.'+k+' is required');for(const [k,x]of Object.entries(v)){if(!Object.hasOwn(s.properties,k)){if(s.additionalProperties===false)fail('INVALID_ARGUMENT','Unknown '+path+'.'+k);}else validate(s.properties[k],x,path+'.'+k);}}
       }
@@ -49392,7 +49400,7 @@ function FramePolygonKernel(d){
           return bytes;
         }catch{fail('INVALID_ARGUMENT','Invalid base64');}
       }
-      register('scene.open','Open an authorized local HASH path through the file host, or a same-origin HASH/OBJ/STL/glTF/GLB/PLY/VTK/3MF/SVG/STEP/DXF URL, or base64 + filename (no inline file-size cap). Replaces the current scene using the normal importer.',obj({path:str,url:{type:'string'},base64:{type:'string'},name:str}),false,async a=>{if(a.path!==undefined){if(!a.path.trim())fail('INVALID_ARGUMENT','A nonempty local path is required');if(a.url||a.base64||a.name)fail('INVALID_ARGUMENT','Provide path alone');if(!/\.hash$/i.test(a.path))fail('INVALID_ARGUMENT','Local project path must end in .hash');const handle=frameHostFileHandle(a.path);await FrameProjectFile.open(handle);await settle();await rememberSceneFile(handle);return {objects:describeMany(nodes),file:frameFileInfo()};}if(!!a.url===!!a.base64)fail('INVALID_ARGUMENT','Provide exactly one of url/base64');let file,baseURL;if(a.url){const u=new URL(a.url,location.href),shared=new URLSearchParams(u.hash.slice(1)).get('scene');if(shared){const data=await frameDecodeShare(shared);sceneFileHandle=null;await loadHash(data,'shared.hash');await settle();return {objects:describeMany(nodes)};}if(u.origin!==location.origin||!['http:','https:'].includes(u.protocol))fail('INVALID_ARGUMENT','Only same-origin scene URLs are supported');baseURL=u.href;if(!frameIsModelFile(u.pathname))fail('UNSUPPORTED','Expected HASH, OBJ, STL, glTF, GLB, PLY, VTK, 3MF, SVG, STEP or DXF');const response=await fetch(u);if(!response.ok)fail('IO_ERROR','HTTP '+response.status);file=new File([await response.blob()],decodeURIComponent(u.pathname.split('/').pop()));}else{if(!a.name||!frameIsModelFile(a.name))fail('INVALID_ARGUMENT','A HASH/OBJ/STL/glTF/GLB/PLY/VTK/3MF/SVG/STEP/DXF filename is required');file=new File([sceneBase64Bytes(a.base64)],a.name);}sceneFileHandle=null;await api.loadFile(file,{baseURL});if(!status.hidden)fail('IO_ERROR',status.textContent||'Import failed');await settle();return {objects:describeMany(nodes)};});
+      register('scene.open','Open an authorized local HASH path through the file host, or a same-origin HASH/OBJ/STL/glTF/GLB/PLY/VTK/3MF/SVG/STEP/DXF URL, or base64 + filename (no inline file-size cap). Replaces the current scene using the normal importer.',obj({path:str,url:{type:'string'},base64:{type:'string'},name:str}),false,async a=>{if(a.path!==undefined){if(!a.path.trim())fail('INVALID_ARGUMENT','A nonempty local path is required');if(a.url||a.base64||a.name)fail('INVALID_ARGUMENT','Provide path alone');if(!/\.hash$/i.test(a.path))fail('INVALID_ARGUMENT','Local project path must end in .hash');const handle=frameHostFileHandle(a.path);await FrameProjectFile.open(handle);await settle();await rememberSceneFile(handle);return {objects:describeMany(nodes),file:frameFileInfo()};}if(!!a.url===!!a.base64)fail('INVALID_ARGUMENT','Provide exactly one of url/base64');let file,baseURL;if(a.url){const u=new URL(a.url,location.href),hp=new URLSearchParams(u.hash.slice(1)),shared=hp.get('scene'),legacyHash=shared===null?hp.get('hash'):null;if(shared!==null||legacyHash!==null){const data=await frameDecodeShare(shared!==null?shared:legacyHash,shared===null);sceneFileHandle=null;await loadHash(data,'shared.hash');await settle();return {objects:describeMany(nodes)};}if(u.origin!==location.origin||!['http:','https:'].includes(u.protocol))fail('INVALID_ARGUMENT','Only same-origin scene URLs are supported');baseURL=u.href;if(!frameIsModelFile(u.pathname))fail('UNSUPPORTED','Expected HASH, OBJ, STL, glTF, GLB, PLY, VTK, 3MF, SVG, STEP or DXF');const response=await fetch(u);if(!response.ok)fail('IO_ERROR','HTTP '+response.status);file=new File([await response.blob()],decodeURIComponent(u.pathname.split('/').pop()));}else{if(!a.name||!frameIsModelFile(a.name))fail('INVALID_ARGUMENT','A HASH/OBJ/STL/glTF/GLB/PLY/VTK/3MF/SVG/STEP/DXF filename is required');file=new File([sceneBase64Bytes(a.base64)],a.name);}sceneFileHandle=null;await api.loadFile(file,{baseURL});if(!status.hidden)fail('IO_ERROR',status.textContent||'Import failed');await settle();return {objects:describeMany(nodes)};});
       register('scene.share','Return a portable v1 scene link containing gzip-compressed HASH, without uploading or changing clipboard.',obj({}),true,async()=>({url:await frameShareURL()}));
       register('diagnostics.pixels','Read up to 64 RGBA pixels at active-view CSS coordinates. presentation includes native component hover; SVG overlays are excluded.',required(obj({points:array({...array(num,2),minItems:2},64),presentation:bool}),'points'),true,async a=>{
         const before=renderer.lastFrameRaw?.id??-1,start=performance.now();do{await draw(true);if(renderer.materialState?.pending.size){await Promise.all([...renderer.materialState.pending.values()]);await draw(true);}await renderer.device.queue.onSubmittedWorkDone();await new Promise(r=>setTimeout(r,0));if(performance.now()-start>30000)fail('TIMEOUT','No fresh pixel frame');}while((renderer.lastFrameRaw?.id??-1)<=before);const rect=canvas.getBoundingClientRect(),d=renderer.device,sample=a.presentation?d.createTexture({label:'AI presented hover pixels',size:[renderer.width,renderer.height],format:renderer.format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC}):null,read=makeGPUBuffer(d,{label:'AI pixel samples',size:Math.max(256,a.points.length*256),usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ}),e=d.createCommandEncoder();

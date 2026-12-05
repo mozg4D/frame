@@ -859,16 +859,14 @@ u32 MaterialSystem::envVisBufBindingWord() const {
     return kInvalidU32;
 }
 
-bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
-    if (!ctx_ || path.empty()) return false;
-    std::vector<u8> diskBytes;
-    if (!readFileBytes(path, diskBytes) || diskBytes.empty()) return false;
+bool MaterialSystem::loadEnvironmentImageFromMemory(std::span<const u8> encodedBytes, const std::filesystem::path& cacheKey) {
+    if (!ctx_ || encodedBytes.empty()) return false;
 
     u32 w = 0, h = 0;
     std::vector<f32> rgba32f;
-    if (!decodeRadianceHdrBytes(diskBytes, w, h, rgba32f)) {
+    if (!decodeRadianceHdrBytes(encodedBytes, w, h, rgba32f)) {
         DecodedImageRgba8 img{};
-        if (!decodeImageBytes(diskBytes, img) || img.width == 0 || img.height == 0) return false;
+        if (!decodeImageBytes(encodedBytes, img) || img.width == 0 || img.height == 0) return false;
         w = img.width;
         h = img.height;
         rgba32f.resize(static_cast<size_t>(w) * h * 4u);
@@ -883,10 +881,17 @@ bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
     ctx_->waitIdle();
     uploadPrefilteredEnvTexture(*ctx_, w, h, std::move(rgba32f), envTex_, L"EnvironmentHdriGgx");
 
-    envImagePath_ = path;
+    envImagePath_ = cacheKey;
     envMode_      = 2u;
     ++envRevision_;
     return true;
+}
+
+bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
+    if (!ctx_ || path.empty()) return false;
+    std::vector<u8> diskBytes;
+    if (!readFileBytes(path, diskBytes) || diskBytes.empty()) return false;
+    return loadEnvironmentImageFromMemory(diskBytes, path);
 }
 
 u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {

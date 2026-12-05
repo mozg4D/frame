@@ -780,7 +780,12 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             obj.name = (obj.type == 0) ? "Scene" : "Mesh";
         }
         std::vector<Guid128> parents;
-        if (readIds(address(oid, K::parent), parents) && parents.size() == 1) {
+        const Guid128 parentRecId = address(oid, K::parent);
+        if (index.contains(parentRecId)) {
+            if (!readIds(parentRecId, parents) || parents.size() != 1) {
+                if (outError) *outError = "Invalid HASH parent record";
+                return false;
+            }
             obj.parent = parents[0];
         }
         if (readTyped(address(oid, K::flags), RecordType::Bytes, tmp) && tmp.size() == 1) {
@@ -788,25 +793,86 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
 
         std::vector<f64> f64buf;
-        if (readF64Vec(address(oid, K::matrix), f64buf) && f64buf.size() == 12) {
+        const Guid128 matrixRecId = address(oid, K::matrix);
+        if (index.contains(matrixRecId)) {
+            if (!readF64Vec(matrixRecId, f64buf) || f64buf.size() != 12) {
+                if (outError) *outError = "Invalid HASH affine matrix record";
+                return false;
+            }
+            for (f64 v : f64buf) {
+                if (!std::isfinite(v)) {
+                    if (outError) *outError = "Non-finite value in HASH affine matrix";
+                    return false;
+                }
+            }
             obj.matrix = unpackFrameMatrix12(f64buf);
             obj.hasMatrix = true;
         }
-        if (readF64Vec(address(oid, K::pivot), f64buf) && f64buf.size() == 12) {
+        const Guid128 pivotRecId = address(oid, K::pivot);
+        if (index.contains(pivotRecId)) {
+            if (!readF64Vec(pivotRecId, f64buf) || f64buf.size() != 12) {
+                if (outError) *outError = "Invalid HASH pivot matrix record";
+                return false;
+            }
+            for (f64 v : f64buf) {
+                if (!std::isfinite(v)) {
+                    if (outError) *outError = "Non-finite value in HASH pivot matrix";
+                    return false;
+                }
+            }
             obj.pivot = unpackFrameMatrix12(f64buf);
             obj.hasPivot = true;
         }
-        readF64Vec(address(oid, K::projection), obj.projection);
+        const Guid128 projRecId = address(oid, K::projection);
+        if (index.contains(projRecId)) {
+            if (!readF64Vec(projRecId, obj.projection)) {
+                if (outError) *outError = "Invalid HASH projection record";
+                return false;
+            }
+            for (f64 v : obj.projection) {
+                if (!std::isfinite(v)) {
+                    if (outError) *outError = "Non-finite value in HASH projection";
+                    return false;
+                }
+            }
+        }
         readF64Vec(address(oid, K::light), obj.light);
 
-        // Geometry positions + indices
-        if (readTyped(address(oid, K::positions), RecordType::Float32, tmp) && !tmp.empty()) {
-            obj.positions.resize(tmp.size() / 4);
-            std::memcpy(obj.positions.data(), tmp.data(), tmp.size());
+        // Geometry positions + indices (strict alignment, finiteness and index-bounds validation)
+        const Guid128 posRecId = address(oid, K::positions);
+        if (index.contains(posRecId)) {
+            if (!readTyped(posRecId, RecordType::Float32, tmp) || (tmp.size() % 12u) != 0u) {
+                if (outError) *outError = "Invalid or misaligned HASH positions payload";
+                return false;
+            }
+            if (!tmp.empty()) {
+                obj.positions.resize(tmp.size() / 4u);
+                std::memcpy(obj.positions.data(), tmp.data(), tmp.size());
+                for (f32 v : obj.positions) {
+                    if (!std::isfinite(v)) {
+                        if (outError) *outError = "Non-finite vertex position in HASH";
+                        return false;
+                    }
+                }
+            }
         }
-        if (readTyped(address(oid, K::indices), RecordType::Uint32, tmp) && !tmp.empty()) {
-            obj.indices.resize(tmp.size() / 4);
-            std::memcpy(obj.indices.data(), tmp.data(), tmp.size());
+        const Guid128 idxRecId = address(oid, K::indices);
+        if (index.contains(idxRecId)) {
+            if (!readTyped(idxRecId, RecordType::Uint32, tmp) || (tmp.size() % 12u) != 0u) {
+                if (outError) *outError = "Invalid or misaligned HASH indices payload";
+                return false;
+            }
+            if (!tmp.empty()) {
+                obj.indices.resize(tmp.size() / 4u);
+                std::memcpy(obj.indices.data(), tmp.data(), tmp.size());
+                const size_t vertexCount = obj.positions.size() / 3u;
+                for (u32 vi : obj.indices) {
+                    if (static_cast<size_t>(vi) >= vertexCount) {
+                        if (outError) *outError = "Out-of-range triangle vertex index in HASH";
+                        return false;
+                    }
+                }
+            }
         }
 
         // Spline blob (K::spline)
@@ -860,6 +926,35 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
 
         outDoc.objects.push_back(std::move(obj));
+    }
+
+    // Reject self-parent and multi-node parent cycles before returning a decoded document.
+    {
+        std::unordered_map<Guid128, size_t, Guid128Hash> objIdxById;
+        objIdxById.reserve(outDoc.objects.size());
+        for (size_t i = 0; i < outDoc.objects.size(); ++i) objIdxById.emplace(outDoc.objects[i].id, i);
+        std::vector<u8> state(outDoc.objects.size(), 0u); // 0=unvisited, 1=visiting, 2=done
+        std::vector<size_t> chain;
+        for (size_t i = 0; i < outDoc.objects.size(); ++i) {
+            if (state[i] != 0u) continue;
+            chain.clear();
+            size_t cur = i;
+            while (cur < outDoc.objects.size()) {
+                if (state[cur] == 1u) {
+                    if (outError) *outError = "Parent cycle detected in HASH hierarchy";
+                    return false;
+                }
+                if (state[cur] == 2u) break;
+                state[cur] = 1u;
+                chain.push_back(cur);
+                const Guid128 p = outDoc.objects[cur].parent;
+                if (!p.isValid()) break;
+                const auto pit = objIdxById.find(p);
+                if (pit == objIdxById.end()) break;
+                cur = pit->second;
+            }
+            for (size_t node : chain) state[node] = 2u;
+        }
     }
 
     // Preserve any unknown / future extension HASH records verbatim for lossless Save round-trip!
@@ -1311,7 +1406,7 @@ bool validNativeParameters(const FrameValue& data) {
                 if (!number(value) || value.asNumber() < 0.0 || value.asNumber() > 4294967295.0 || std::floor(value.asNumber()) != value.asNumber()) return false;
             } else return false;
         } else if (kind->strVal == "light") {
-            if (key == "point") { if (value.kind != FrameValue::Kind::Bool) return false; }
+            if (key == "point" || key == "showHelper") { if (value.kind != FrameValue::Kind::Bool) return false; }
             else if (key == "rgb") {
                 if (value.kind != FrameValue::Kind::Array || value.arrayVal.size() != 3u) return false;
                 for (const auto& channel : value.arrayVal) if (!number(channel) || channel.asNumber() < 0.0 || channel.asNumber() > std::numeric_limits<f32>::max()) return false;
@@ -1543,6 +1638,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
             CanonicalMesh cm{};
             cm.name = obj.name;
             const size_t vc = obj.positions.size() / 3;
+            for (u32 vi : obj.indices) {
+                if (static_cast<size_t>(vi) >= vc) return false;
+            }
             cm.positions.resize(vc);
             for (size_t v = 0; v < vc; ++v) {
                 cm.positions[v] = {
@@ -2129,6 +2227,13 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.kind = EntityKind::Group;
         } else {
             desc.kind = EntityKind::Mesh;
+            if (meshIdx == kInvalidU32) {
+                CanonicalMesh cm{};
+                cm.name = obj.name;
+                meshIdx = static_cast<u32>(outMeshes.size());
+                outMeshes.push_back(std::move(cm));
+                desc.meshIndex = meshIdx;
+            }
         }
 
         if (const auto* native = nativeParameters(obj, desc.kind)) {
@@ -2161,6 +2266,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 if (const auto* rgb = native->findKey("rgb")) desc.lightParams.color = {
                     static_cast<f32>(rgb->arrayVal[0].asNumber()), static_cast<f32>(rgb->arrayVal[1].asNumber()), static_cast<f32>(rgb->arrayVal[2].asNumber())};
                 if (const auto* point = native->findKey("point")) desc.lightParams.kind = point->boolVal ? LightKind::Point : LightKind::Directional;
+                if (const auto* sh = native->findKey("showHelper")) desc.lightParams.showHelper = sh->boolVal;
             }
         }
 
@@ -2483,19 +2589,45 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     if (!mg) continue;
                     auto mit = matIdByGuid.find(*mg);
                     if (mit == matIdByGuid.end()) continue;
+                    Guid128 explicitTagUid{};
+                    if (const FrameValue* tv = entry.findKey("tagUid"); tv && tv->kind == FrameValue::Kind::String) {
+                        if (auto tg = Guid128::fromHex(tv->strVal)) explicitTagUid = *tg;
+                    }
+                    bool cellOnly = false;
+                    if (const FrameValue* co = entry.findKey("cellOnly"); co && co->kind == FrameValue::Kind::Bool) {
+                        cellOnly = co->boolVal;
+                    }
                     MaterialFaceTag tag{};
+                    tag.tagUid = explicitTagUid;
                     tag.materialId = mit->second;
                     for (const auto& c : cells->arrayVal) tag.cellIndices.push_back(static_cast<u32>(std::max<i64>(0, std::llround(c.asNumber(0.0)))));
                     if (!tag.cellIndices.empty()) {
-                        bool paired = false;
-                        for (size_t ti = 0; ti < mTags.size(); ++ti) {
-                            if (pairedTags.contains(ti) || mTags[ti].materialId != tag.materialId || mTags[ti].faceIndices.empty()) continue;
-                            mTags[ti].cellIndices = std::move(tag.cellIndices);
-                            pairedTags.insert(ti);
-                            paired = true;
-                            break;
+                        size_t matchedIdx = mTags.size();
+                        if (explicitTagUid.isValid()) {
+                            for (size_t ti = 0; ti < mTags.size(); ++ti) {
+                                if (!pairedTags.contains(ti) && mTags[ti].tagUid == explicitTagUid && mTags[ti].materialId == tag.materialId) {
+                                    matchedIdx = ti;
+                                    break;
+                                }
+                            }
                         }
-                        if (!paired) mTags.push_back(std::move(tag));
+                        if (matchedIdx == mTags.size()) {
+                            for (size_t ti = 0; ti < mTags.size(); ++ti) {
+                                if (pairedTags.contains(ti) || mTags[ti].materialId != tag.materialId || mTags[ti].faceIndices.empty()) continue;
+                                matchedIdx = ti;
+                                break;
+                            }
+                        }
+                        if (matchedIdx < mTags.size()) {
+                            mTags[matchedIdx].cellIndices = std::move(tag.cellIndices);
+                            if (cellOnly) {
+                                mTags[matchedIdx].faceIndices.clear();
+                                mTags[matchedIdx].authoredFaceMaskBytes = 0u;
+                            }
+                            pairedTags.insert(matchedIdx);
+                        } else {
+                            mTags.push_back(std::move(tag));
+                        }
                     }
                 }
                 if (!mTags.empty()) scene.setMaterialTags(eid, std::move(mTags));
@@ -2605,7 +2737,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             if (kd.kind != FrameValue::Kind::Object) continue;
                             const FrameValue* vv = kd.findKey("v");
                             if (vv && vv->kind == FrameValue::Kind::Array && vv->arrayVal.size() >= 3) {
+                                bool axisEnabled[3] = {true, true, true};
+                                if (const FrameValue* axVal = kd.findKey("axes"); axVal && axVal->kind == FrameValue::Kind::Array) {
+                                    axisEnabled[0] = axisEnabled[1] = axisEnabled[2] = false;
+                                    for (const auto& av : axVal->arrayVal) {
+                                        const i64 ai = static_cast<i64>(std::llround(av.asNumber(-1.0)));
+                                        if (ai >= 0 && ai < 3) axisEnabled[ai] = true;
+                                    }
+                                }
                                 for (size_t a = 0; a < 3; ++a) {
+                                    if (!axisEnabled[a]) continue;
                                     Keyframe kf{};
                                     kf.frame = f;
                                     kf.value = vv->arrayVal[a].asNumber(0.0) * valScale;
@@ -2879,19 +3020,21 @@ bool importHashToSceneImpl(const HashDocument& doc,
             auto& tl = scene.animation().timeline();
             if (const FrameValue* v = tlVal->findKey("fps"))          tl.fps          = std::clamp(v->asNumber(60.0), 1.0, 240.0);
             if (const FrameValue* v = tlVal->findKey("startFrame"))   tl.startFrame   = v->asNumber(0.0);
-            if (const FrameValue* v = tlVal->findKey("endFrame"))     tl.endFrame     = std::max(tl.startFrame + 1.0, v->asNumber(240.0));
+            if (const FrameValue* v = tlVal->findKey("endFrame"))     tl.endFrame     = std::max(tl.startFrame, v->asNumber(240.0));
             if (const FrameValue* v = tlVal->findKey("currentFrame")) tl.currentFrame = std::clamp(v->asNumber(0.0), tl.startFrame, tl.endFrame);
             if (const FrameValue* v = tlVal->findKey("loop"); v && v->kind == FrameValue::Kind::Bool) tl.loop = v->boolVal;
         }
         if (const FrameValue* trArr = doc.globalParameters->findKey("tracks"); trArr && trArr->kind == FrameValue::Kind::Array) {
+            std::vector<AnimationTrack> parsedTracks;
+            bool authoritative = true;
             for (const auto& tv : trArr->arrayVal) {
-                if (tv.kind != FrameValue::Kind::Object) continue;
+                if (tv.kind != FrameValue::Kind::Object) { authoritative = false; continue; }
                 const FrameValue* gVal = tv.findKey("target");
                 const FrameValue* cVal = tv.findKey("channel");
                 const FrameValue* kArr = tv.findKey("keys");
-                if (!gVal || gVal->kind != FrameValue::Kind::String || !cVal || !kArr || kArr->kind != FrameValue::Kind::Array) continue;
+                if (!gVal || gVal->kind != FrameValue::Kind::String || !cVal || !kArr || kArr->kind != FrameValue::Kind::Array) { authoritative = false; continue; }
                 const auto tgOpt = Guid128::fromHex(gVal->strVal);
-                if (!tgOpt.has_value()) continue;
+                if (!tgOpt.has_value()) { authoritative = false; continue; }
                 const Guid128 tg = *tgOpt;
                 const auto ch = static_cast<AnimChannelKind>(std::clamp<i64>(static_cast<i64>(std::llround(cVal->asNumber(0.0))), 0, 15));
                 AnimationTrack tr{};
@@ -2922,7 +3065,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 }
                 if (!tr.keys.empty()) {
                     tr.recomputeAutoTangents();
-                    auto& existingTracks = scene.animation().tracksMut();
+                    parsedTracks.push_back(std::move(tr));
+                }
+            }
+            auto& existingTracks = scene.animation().tracksMut();
+            if (!merge && authoritative) {
+                existingTracks = std::move(parsedTracks);
+            } else {
+                for (auto& tr : parsedTracks) {
                     bool replaced = false;
                     for (auto& et : existingTracks) {
                         if (et.targetGuid == tr.targetGuid &&
@@ -2969,11 +3119,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 if (!pt.keys.empty()) scene.animation().pointTracksMut().push_back(std::move(pt));
             }
         }
-        if (scene.animation().hasTracks()) {
-            scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-            scene.animation().evaluatePointDeforms(scene, outMeshes, scene.animation().timeline().currentFrame);
-            scene.evaluateHierarchy(jobs);
-        }
+    }
+    if (scene.animation().hasTracks()) {
+        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+        scene.animation().evaluatePointDeforms(scene, outMeshes, scene.animation().timeline().currentFrame);
+        scene.evaluateHierarchy(jobs);
     }
 
     if (!merge && doc.camera.size() >= 6) {
@@ -3168,7 +3318,12 @@ bool exportSceneToHash(const SceneStore& scene,
     const bool hasPrograms = !scene.programs().all().empty();
     const bool hasShading  = (scene.savedShadingMode() != 2u);
     const auto& tlGlobal   = scene.animation().timeline();
-    const bool hasTimelineMeta = (tlGlobal.currentFrame != 0.0 || std::abs(tlGlobal.endFrame - 120.0) > 1e-6);
+    const TimelineState tlDefault{};
+    const bool hasTimelineMeta = (tlGlobal.fps != tlDefault.fps ||
+                                  tlGlobal.startFrame != tlDefault.startFrame ||
+                                  tlGlobal.endFrame != tlDefault.endFrame ||
+                                  tlGlobal.currentFrame != tlDefault.currentFrame ||
+                                  tlGlobal.loop != tlDefault.loop);
     if (scene.animation().hasTracks() || hasTimelineMeta || hasDoc || hasRootAd || hasFields || hasPrograms || hasShading) {
         auto makeNum  = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
         auto makeStr  = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
@@ -3197,17 +3352,17 @@ bool exportSceneToHash(const SceneStore& scene,
         }
         if (hasFields) {
             FrameValue fArr{}; fArr.kind = FrameValue::Kind::Array;
-            for (const auto& [owner, fmap] : scene.fields().all()) {
-                for (const auto& [fname, fe] : fmap) {
-                    FrameValue fo{}; fo.kind = FrameValue::Kind::Object;
-                    if (owner.isValid()) fo.objectVal.emplace_back("owner", makeStr(owner.toHex()));
-                    fo.objectVal.emplace_back("name", makeStr(fe.name));
-                    fo.objectVal.emplace_back("kind", makeStr(fe.kind));
-                    fo.objectVal.emplace_back("numVal", makeNum(fe.numVal));
-                    fo.objectVal.emplace_back("boolVal", makeBool(fe.boolVal));
-                    fo.objectVal.emplace_back("strVal", makeStr(fe.strVal));
-                    fArr.arrayVal.push_back(std::move(fo));
-                }
+            for (const auto& [owner, fname] : scene.fields().order()) {
+                const auto* fe = scene.fields().read(owner, fname);
+                if (!fe) continue;
+                FrameValue fo{}; fo.kind = FrameValue::Kind::Object;
+                if (owner.isValid()) fo.objectVal.emplace_back("owner", makeStr(owner.toHex()));
+                fo.objectVal.emplace_back("name", makeStr(fe->name));
+                fo.objectVal.emplace_back("kind", makeStr(fe->kind));
+                fo.objectVal.emplace_back("numVal", makeNum(fe->numVal));
+                fo.objectVal.emplace_back("boolVal", makeBool(fe->boolVal));
+                fo.objectVal.emplace_back("strVal", makeStr(fe->strVal));
+                fArr.arrayVal.push_back(std::move(fo));
             }
             rootParams.objectVal.emplace_back("fields", std::move(fArr));
         }
@@ -3247,7 +3402,7 @@ bool exportSceneToHash(const SceneStore& scene,
             rootParams.objectVal.emplace_back("authorData", exportAuthorDataEnvelope(*rootAd));
         }
 
-        if (scene.animation().hasTracks()) {
+        if (scene.animation().hasTracks() || hasTimelineMeta) {
             const auto& tl = scene.animation().timeline();
             FrameValue tlObj{};
             tlObj.kind = FrameValue::Kind::Object;
@@ -3256,7 +3411,10 @@ bool exportSceneToHash(const SceneStore& scene,
             tlObj.objectVal.emplace_back("endFrame", makeNum(tl.endFrame));
             tlObj.objectVal.emplace_back("currentFrame", makeNum(tl.currentFrame));
             tlObj.objectVal.emplace_back("loop", makeBool(tl.loop));
+            rootParams.objectVal.emplace_back("timeline", std::move(tlObj));
+        }
 
+        if (scene.animation().hasTracks()) {
             FrameValue tracksArr{};
             tracksArr.kind = FrameValue::Kind::Array;
             for (const auto& tr : scene.animation().tracks()) {
@@ -3288,7 +3446,6 @@ bool exportSceneToHash(const SceneStore& scene,
                 tracksArr.arrayVal.push_back(std::move(tObj));
             }
 
-            rootParams.objectVal.emplace_back("timeline", std::move(tlObj));
             rootParams.objectVal.emplace_back("tracks", std::move(tracksArr));
 
             if (!scene.animation().pointTracks().empty()) {
@@ -3338,12 +3495,36 @@ bool exportSceneToHash(const SceneStore& scene,
     const auto& metals   = scene.metallic();
     const auto& matTypes = scene.matTypes();
 
-    // 1. Export Texture Assets (K::assets)
+    // 1. Export Texture Assets (K::assets), excluding textures referenced ONLY
+    // by runtime external FileInstance materials (W4E-008).
     const auto& texAssets = scene.textureAssets();
     if (!texAssets.empty()) {
+        std::unordered_set<u32> runtimeOnlyAssets;
+        std::unordered_set<u32> authoredAssets;
+        for (const auto& m : scene.materials()) {
+            auto& bucket = m.isRuntimeExternal ? runtimeOnlyAssets : authoredAssets;
+            for (u32 s = 0; s < kMapSlotCount; ++s) {
+                if (m.mapAssets[s] != kInvalidU32 && m.mapAssets[s] < texAssets.size()) {
+                    bucket.insert(m.mapAssets[s]);
+                } else if (m.mapGuids[s].isValid() && m.mapGuids[s] != K::zero) {
+                    for (u32 ai = 0; ai < static_cast<u32>(texAssets.size()); ++ai) {
+                        if (texAssets[ai].uid == m.mapGuids[s]) { bucket.insert(ai); break; }
+                    }
+                }
+            }
+        }
+        for (u32 i = 0; i < n; ++i) {
+            if (const CameraParams* cp = scene.cameraParams(scene.entityIds()[i]); cp && !cp->envImagePath.empty()) {
+                for (u32 ai = 0; ai < static_cast<u32>(texAssets.size()); ++ai) {
+                    if (texAssets[ai].path == cp->envImagePath) authoredAssets.insert(ai);
+                }
+            }
+        }
         std::vector<Guid128> assetIds;
         assetIds.reserve(texAssets.size());
-        for (const auto& a : texAssets) {
+        for (u32 ai = 0; ai < static_cast<u32>(texAssets.size()); ++ai) {
+            if (runtimeOnlyAssets.contains(ai) && !authoredAssets.contains(ai)) continue;
+            const auto& a = texAssets[ai];
             assetIds.push_back(a.uid);
             if (!a.encodedBytes.empty()) {
                 recs.push_back(RawHashRecord{address(a.uid, K::image), RecordType::Bytes, 0, a.encodedBytes});
@@ -3351,7 +3532,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 addText(address(a.uid, K::path), a.path);
             }
         }
-        addIds(K::assets, assetIds);
+        if (!assetIds.empty()) addIds(K::assets, assetIds);
     }
 
     // 2. Export SceneStore materials + synthesize materials for any unindexed entities
@@ -3525,7 +3706,10 @@ bool exportSceneToHash(const SceneStore& scene,
         }
         const bool isLight = (kinds[i] == EntityKind::Light);
         const bool isPlant = (kinds[i] == EntityKind::Plant);
-        const u8 objType = isLight ? 2u : ((hasMesh && !isPlant) ? 1u : 0u);
+        const bool isPolygonOwner = (kinds[i] == EntityKind::Mesh);
+        const bool isExternalInstance = (kinds[i] == EntityKind::Instance &&
+            scene.instanceParams(eids[i]) && !scene.instanceParams(eids[i])->externalFile.empty());
+        const u8 objType = isLight ? 2u : (((hasMesh || isPolygonOwner) && !isPlant && !isExternalInstance) ? 1u : 0u);
 
         if (objType != 1u) addU8(address(oid, K::type), objType);
         const std::string& nm = names[i];
@@ -3884,6 +4068,8 @@ bool exportSceneToHash(const SceneStore& scene,
                     if (mt.cellIndices.empty() || mt.materialId >= sceneMats.size()) continue;
                     FrameValue entry{}; entry.kind = FrameValue::Kind::Object;
                     entry.objectVal.push_back({"material", makeStr(sceneMats[mt.materialId].uid.toHex())});
+                    if (mt.tagUid.isValid()) entry.objectVal.push_back({"tagUid", makeStr(mt.tagUid.toHex())});
+                    if (mt.faceIndices.empty() && mt.authoredFaceMaskBytes == 0u) entry.objectVal.push_back({"cellOnly", makeBool(true)});
                     FrameValue cArr{}; cArr.kind = FrameValue::Kind::Array;
                     for (u32 ci : mt.cellIndices) cArr.arrayVal.push_back(makeDbl(static_cast<f64>(ci)));
                     entry.objectVal.push_back({"cells", std::move(cArr)});
@@ -4022,9 +4208,11 @@ bool exportSceneToHash(const SceneStore& scene,
                             if (sg.hasSoft) sgObj.objectVal.push_back({"soft", makeBool(sg.soft)});
                             if (sg.hasBoundary) sgObj.objectVal.push_back({"boundary", makeBool(sg.boundary)});
                             if (!sg.sequence.empty()) sgObj.objectVal.push_back({"sequence", makeStr(sg.sequence)});
-                            FrameValue sapObj{}; sapObj.kind = FrameValue::Kind::Object;
-                            sapObj.objectVal.push_back({"angle", makeDbl(sg.approxAngle.value_or(refCage->approxAngle > 0.0 ? refCage->approxAngle : 10.0))});
-                            sgObj.objectVal.push_back({"approximation", std::move(sapObj)});
+                            if (sg.approxAngle.has_value()) {
+                                FrameValue sapObj{}; sapObj.kind = FrameValue::Kind::Object;
+                                sapObj.objectVal.push_back({"angle", makeDbl(*sg.approxAngle)});
+                                sgObj.objectVal.push_back({"approximation", std::move(sapObj)});
+                            }
                             segsObj.objectVal.push_back({sIds[si], std::move(sgObj)});
                         }
                         refObj.objectVal.push_back({"segments", std::move(segsObj)});
@@ -4205,6 +4393,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     native.objectVal.emplace_back("rgb", std::move(rgb));
                 }
                 if (light->kind == LightKind::Point) native.objectVal.emplace_back("point", makeBool(true));
+                if (!light->showHelper) native.objectVal.emplace_back("showHelper", makeBool(false));
                 if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("light"));
             }
             const AuthorEnvelope* originalEnvelope = scene.authorData().find(oid);
@@ -4272,13 +4461,14 @@ bool exportSceneToHash(const SceneStore& scene,
                 };
 
                 FrameValue animArr{}; animArr.kind = FrameValue::Kind::Array;
-                auto emitVec3Anim = [&](const char* pathName, AnimChannelKind c0, AnimChannelKind c1, AnimChannelKind c2, f64 valScale) {
+                auto emitVec3Anim = [&](const char* pathName, AnimChannelKind c0, AnimChannelKind c1, AnimChannelKind c2, f64 valScale, const Vec3d& authoredFallback) {
                     const AnimationTrack* ts[3] = {
                         scene.animation().findTrack(oid, c0),
                         scene.animation().findTrack(oid, c1),
                         scene.animation().findTrack(oid, c2)
                     };
                     if ((!ts[0] || ts[0]->keys.empty()) && (!ts[1] || ts[1]->keys.empty()) && (!ts[2] || ts[2]->keys.empty())) return;
+                    const f64 fallback[3] = {authoredFallback.x, authoredFallback.y, authoredFallback.z};
                     std::vector<f64> fs;
                     for (const AnimationTrack* t : ts) {
                         if (!t) continue;
@@ -4292,7 +4482,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     {
                         FrameValue baseA{}; baseA.kind = FrameValue::Kind::Array;
                         for (int a = 0; a < 3; ++a) {
-                            baseA.arrayVal.push_back(makeDbl((ts[a] ? ts[a]->evaluate(fs.front()) : 0.0) * valScale));
+                            baseA.arrayVal.push_back(makeDbl((ts[a] ? ts[a]->evaluate(fs.front()) : fallback[a]) * valScale));
                         }
                         trObj.objectVal.push_back({"base", std::move(baseA)});
                     }
@@ -4311,8 +4501,8 @@ bool exportSceneToHash(const SceneStore& scene,
                         InterpMode primaryMode = InterpMode::CubicBezier;
                         bool primarySet = false;
                         for (int a = 0; a < 3; ++a) {
-                            vArr.arrayVal.push_back(makeDbl((ks[a] ? ks[a]->value : (ts[a] ? ts[a]->evaluate(f) : 0.0)) * valScale));
-                            axArr.arrayVal.push_back(makeInt(a));
+                            vArr.arrayVal.push_back(makeDbl((ks[a] ? ks[a]->value : (ts[a] ? ts[a]->evaluate(f) : fallback[a])) * valScale));
+                            if (ks[a]) axArr.arrayVal.push_back(makeInt(a));
                             const InterpMode m = ks[a] ? ks[a]->interp : InterpMode::CubicBezier;
                             if (!primarySet && ks[a]) { primaryMode = m; primarySet = true; }
                             mdArr.arrayVal.push_back(makeStr(interpToWebStr(m)));
@@ -4361,9 +4551,9 @@ bool exportSceneToHash(const SceneStore& scene,
                     row.arrayVal.push_back(std::move(trObj));
                     animArr.arrayVal.push_back(std::move(row));
                 };
-                emitVec3Anim("position", AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ, sceneToMmScale);
-                emitVec3Anim("rotation", AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0);
-                emitVec3Anim("scale",    AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0);
+                emitVec3Anim("position", AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ, sceneToMmScale, locals[i].translationVec());
+                emitVec3Anim("rotation", AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0, Mat4d::extractEulerXYZ(locals[i]) * (180.0 / kPiD));
+                emitVec3Anim("scale",    AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0, locals[i].columnLengths());
                 for (const auto& tr : scene.animation().tracks()) {
                     if (tr.targetGuid != oid || tr.channel != AnimChannelKind::CustomProperty || tr.propertyPath.empty() || tr.keys.empty()) continue;
                     FrameValue trObj{}; trObj.kind = FrameValue::Kind::Object;

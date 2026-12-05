@@ -1643,35 +1643,41 @@ ParamSolidDesc paramSolidFromSplineBlob(const SplineAuthoringBlob& blob, f64 mmT
     ParamSolidDesc d{};
     d.shape     = blob.type;
     d.unitScale = mmToSceneScale;
-    d.sizeX         = 100.0 * mmToSceneScale;
-    d.sizeY         = 100.0 * mmToSceneScale;
-    d.sizeZ         = 100.0 * mmToSceneScale;
-    d.diameter      = 100.0 * mmToSceneScale;
-    d.outerDiameter = 100.0 * mmToSceneScale;
-    d.innerDiameter =  50.0 * mmToSceneScale;
-    d.height        = 100.0 * mmToSceneScale;
-    d.totalHeight   = 200.0 * mmToSceneScale;
-    d.boltLength    =  20.0 * mmToSceneScale;
+    auto setMm = [&](f64& field, ExactMmEntry& exact, f64 mm) {
+        field = mm * mmToSceneScale;
+        exact.record(mm, field);
+    };
+    setMm(d.sizeX,         d.exactSizeX,         100.0);
+    setMm(d.sizeY,         d.exactSizeY,         100.0);
+    setMm(d.sizeZ,         d.exactSizeZ,         100.0);
+    setMm(d.diameter,      d.exactDiameter,      100.0);
+    setMm(d.outerDiameter, d.exactOuterDiameter, 100.0);
+    setMm(d.innerDiameter, d.exactInnerDiameter,  50.0);
+    setMm(d.height,        d.exactHeight,        100.0);
+    setMm(d.totalHeight,   d.exactTotalHeight,   200.0);
+    setMm(d.boltLength,    d.exactBoltLength,     20.0);
 
-    if (auto v = blob.findNumberParam("size x"))              d.sizeX = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("size y"))              d.sizeY = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("size z"))              d.sizeZ = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("diameter"))            d.diameter = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("outer diameter"))      d.outerDiameter = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("inner diameter"))      d.innerDiameter = (*v) * mmToSceneScale;
+    if (auto v = blob.findNumberParam("size x"))              setMm(d.sizeX, d.exactSizeX, *v);
+    if (auto v = blob.findNumberParam("size y"))              setMm(d.sizeY, d.exactSizeY, *v);
+    if (auto v = blob.findNumberParam("size z"))              setMm(d.sizeZ, d.exactSizeZ, *v);
+    if (auto v = blob.findNumberParam("diameter"))            setMm(d.diameter, d.exactDiameter, *v);
+    if (auto v = blob.findNumberParam("outer diameter"))      setMm(d.outerDiameter, d.exactOuterDiameter, *v);
+    if (auto v = blob.findNumberParam("inner diameter"))      setMm(d.innerDiameter, d.exactInnerDiameter, *v);
     const bool hasCylH = blob.findNumberParam("height").has_value() || blob.findNumberParam("cylinder height").has_value();
     const bool hasTotH = blob.findNumberParam("total height").has_value();
-    if (auto v = blob.findNumberParam("height"))              d.height = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("cylinder height"))     d.height = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("total height"))        d.totalHeight = (*v) * mmToSceneScale;
+    if (auto v = blob.findNumberParam("height"))              setMm(d.height, d.exactHeight, *v);
+    if (auto v = blob.findNumberParam("cylinder height"))     setMm(d.height, d.exactHeight, *v);
+    if (auto v = blob.findNumberParam("total height"))        setMm(d.totalHeight, d.exactTotalHeight, *v);
     if (d.shape == SplineShapeType::Capsule) {
         if (hasTotH && !hasCylH) {
-            d.height = std::max(0.0, d.totalHeight - d.diameter);
+            const f64 hMm = std::max(0.0, d.exactTotalHeight.resolve(d.totalHeight, 1.0 / std::max(mmToSceneScale, 1e-12)) - d.exactDiameter.resolve(d.diameter, 1.0 / std::max(mmToSceneScale, 1e-12)));
+            setMm(d.height, d.exactHeight, hMm);
         } else {
-            d.totalHeight = d.height + d.diameter;
+            const f64 tMm = d.exactHeight.resolve(d.height, 1.0 / std::max(mmToSceneScale, 1e-12)) + d.exactDiameter.resolve(d.diameter, 1.0 / std::max(mmToSceneScale, 1e-12));
+            setMm(d.totalHeight, d.exactTotalHeight, tMm);
         }
     }
-    if (auto v = blob.findNumberParam("length"))              d.boltLength = (*v) * mmToSceneScale;
+    if (auto v = blob.findNumberParam("length"))              setMm(d.boltLength, d.exactBoltLength, *v);
     if (auto v = blob.findNumberParam("angle approximation")) d.approxAngleDeg = std::clamp(*v, 3.0, 60.0);
     if (auto s = blob.findStringParam("type"))                d.hardwareType = *s;
     if (auto s = blob.findStringParam("size"))                d.hardwareSize = *s;
@@ -1682,29 +1688,33 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     ParamSplineDesc d{};
     d.shape          = blob.type;
     d.unitScale      = mmToSceneScale;
-    d.side1          = 100.0 * mmToSceneScale;
-    d.side2          = 100.0 * mmToSceneScale;
-    d.diameter       = 100.0 * mmToSceneScale;
-    d.textHeight     = 100.0 * mmToSceneScale;
-    d.startDiameter  =  20.0 * mmToSceneScale;
-    d.endDiameter    =  20.0 * mmToSceneScale;
-    d.pitch          =  10.0 * mmToSceneScale;
-    d.boreDiameter   =   5.0 * mmToSceneScale;
+    auto setMm = [&](f64& field, ExactMmEntry& exact, f64 mm) {
+        field = mm * mmToSceneScale;
+        exact.record(mm, field);
+    };
+    setMm(d.side1,         d.exactSide1,         100.0);
+    setMm(d.side2,         d.exactSide2,         100.0);
+    setMm(d.diameter,      d.exactDiameter,      100.0);
+    setMm(d.textHeight,    d.exactTextHeight,    100.0);
+    setMm(d.startDiameter, d.exactStartDiameter,  20.0);
+    setMm(d.endDiameter,   d.exactEndDiameter,    20.0);
+    setMm(d.pitch,         d.exactPitch,          10.0);
+    setMm(d.boreDiameter,  d.exactBoreDiameter,    5.0);
 
-    if (auto v = blob.findNumberParam("side 1"))              d.side1 = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("side 2"))              d.side2 = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("diameter"))            d.diameter = (*v) * mmToSceneScale;
+    if (auto v = blob.findNumberParam("side 1"))              setMm(d.side1, d.exactSide1, *v);
+    if (auto v = blob.findNumberParam("side 2"))              setMm(d.side2, d.exactSide2, *v);
+    if (auto v = blob.findNumberParam("diameter"))            setMm(d.diameter, d.exactDiameter, *v);
     if (auto v = blob.findNumberParam("faces"))               d.faces = static_cast<u32>(std::clamp(std::lround(*v), 3l, 64l));
     if (auto s = blob.findStringParam("text"))                d.text = *s;
-    if (auto v = blob.findNumberParam("text height"))         d.textHeight = (*v) * mmToSceneScale;
-    else if (auto v2 = blob.findNumberParam("height"))        d.textHeight = (*v2) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("start diameter"))      d.startDiameter = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("end diameter"))        d.endDiameter = (*v) * mmToSceneScale;
-    if (auto v = blob.findNumberParam("pitch"))               d.pitch = (*v) * mmToSceneScale;
+    if (auto v = blob.findNumberParam("text height"))         setMm(d.textHeight, d.exactTextHeight, *v);
+    else if (auto v2 = blob.findNumberParam("height"))        setMm(d.textHeight, d.exactTextHeight, *v2);
+    if (auto v = blob.findNumberParam("start diameter"))      setMm(d.startDiameter, d.exactStartDiameter, *v);
+    if (auto v = blob.findNumberParam("end diameter"))        setMm(d.endDiameter, d.exactEndDiameter, *v);
+    if (auto v = blob.findNumberParam("pitch"))               setMm(d.pitch, d.exactPitch, *v);
     if (auto v = blob.findNumberParam("turns"))               d.turns = *v;
     if (auto v = blob.findNumberParam("teeth"))               d.teeth = static_cast<u32>(std::clamp(std::lround(*v), 4l, 200l));
     if (auto v = blob.findNumberParam("module"))              d.moduleMm = *v;
-    if (auto v = blob.findNumberParam("bore diameter"))       d.boreDiameter = (*v) * mmToSceneScale;
+    if (auto v = blob.findNumberParam("bore diameter"))       setMm(d.boreDiameter, d.exactBoreDiameter, *v);
     if (auto s = blob.findStringParam("profile"))             d.pulleyProfile = *s;
     if (auto v = blob.findNumberParam("angle approximation")) d.approxAngleDeg = std::clamp(*v, 3.0, 60.0);
     return d;
@@ -1715,29 +1725,29 @@ SplineAuthoringBlob paramSolidToSplineBlob(const ParamSolidDesc& desc, f64 scene
     b.type = desc.shape;
     switch (desc.shape) {
     case SplineShapeType::Cube:
-        b.params.push_back({"size x", desc.sizeX * sceneToMmScale});
-        b.params.push_back({"size y", desc.sizeY * sceneToMmScale});
-        b.params.push_back({"size z", desc.sizeZ * sceneToMmScale});
+        b.params.push_back({"size x", desc.exactSizeX.resolve(desc.sizeX, sceneToMmScale)});
+        b.params.push_back({"size y", desc.exactSizeY.resolve(desc.sizeY, sceneToMmScale)});
+        b.params.push_back({"size z", desc.exactSizeZ.resolve(desc.sizeZ, sceneToMmScale)});
         break;
     case SplineShapeType::Cylinder:
-        b.params.push_back({"diameter", desc.diameter * sceneToMmScale});
-        b.params.push_back({"height", desc.height * sceneToMmScale});
+        b.params.push_back({"diameter", desc.exactDiameter.resolve(desc.diameter, sceneToMmScale)});
+        b.params.push_back({"height", desc.exactHeight.resolve(desc.height, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Tube:
-        b.params.push_back({"outer diameter", desc.outerDiameter * sceneToMmScale});
-        b.params.push_back({"inner diameter", desc.innerDiameter * sceneToMmScale});
-        b.params.push_back({"height", desc.height * sceneToMmScale});
+        b.params.push_back({"outer diameter", desc.exactOuterDiameter.resolve(desc.outerDiameter, sceneToMmScale)});
+        b.params.push_back({"inner diameter", desc.exactInnerDiameter.resolve(desc.innerDiameter, sceneToMmScale)});
+        b.params.push_back({"height", desc.exactHeight.resolve(desc.height, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Sphere:
-        b.params.push_back({"diameter", desc.diameter * sceneToMmScale});
+        b.params.push_back({"diameter", desc.exactDiameter.resolve(desc.diameter, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Capsule:
-        b.params.push_back({"diameter", desc.diameter * sceneToMmScale});
-        b.params.push_back({"cylinder height", desc.height * sceneToMmScale});
-        b.params.push_back({"total height", desc.totalHeight * sceneToMmScale});
+        b.params.push_back({"diameter", desc.exactDiameter.resolve(desc.diameter, sceneToMmScale)});
+        b.params.push_back({"cylinder height", desc.exactHeight.resolve(desc.height, sceneToMmScale)});
+        b.params.push_back({"total height", desc.exactTotalHeight.resolve(desc.totalHeight, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Nut:
@@ -1749,7 +1759,7 @@ SplineAuthoringBlob paramSolidToSplineBlob(const ParamSolidDesc& desc, f64 scene
     case SplineShapeType::Bolt:
         b.params.push_back({"type", desc.hardwareType});
         b.params.push_back({"size", desc.hardwareSize});
-        b.params.push_back({"length", desc.boltLength * sceneToMmScale});
+        b.params.push_back({"length", desc.exactBoltLength.resolve(desc.boltLength, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     default: break;
@@ -1762,39 +1772,39 @@ SplineAuthoringBlob paramSplineToSplineBlob(const ParamSplineDesc& desc, f64 sce
     b.type = desc.shape;
     switch (desc.shape) {
     case SplineShapeType::Square:
-        b.params.push_back({"side 1", desc.side1 * sceneToMmScale});
-        b.params.push_back({"side 2", desc.side2 * sceneToMmScale});
+        b.params.push_back({"side 1", desc.exactSide1.resolve(desc.side1, sceneToMmScale)});
+        b.params.push_back({"side 2", desc.exactSide2.resolve(desc.side2, sceneToMmScale)});
         break;
     case SplineShapeType::Circle:
-        b.params.push_back({"diameter", desc.diameter * sceneToMmScale});
+        b.params.push_back({"diameter", desc.exactDiameter.resolve(desc.diameter, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Polyhedron:
         b.params.push_back({"faces", static_cast<f64>(desc.faces)});
-        b.params.push_back({"diameter", desc.diameter * sceneToMmScale});
+        b.params.push_back({"diameter", desc.exactDiameter.resolve(desc.diameter, sceneToMmScale)});
         break;
     case SplineShapeType::Text:
         b.params.push_back({"text", desc.text});
-        b.params.push_back({"text height", desc.textHeight * sceneToMmScale});
+        b.params.push_back({"text height", desc.exactTextHeight.resolve(desc.textHeight, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Helix:
-        b.params.push_back({"start diameter", desc.startDiameter * sceneToMmScale});
-        b.params.push_back({"end diameter", desc.endDiameter * sceneToMmScale});
-        b.params.push_back({"pitch", desc.pitch * sceneToMmScale});
+        b.params.push_back({"start diameter", desc.exactStartDiameter.resolve(desc.startDiameter, sceneToMmScale)});
+        b.params.push_back({"end diameter", desc.exactEndDiameter.resolve(desc.endDiameter, sceneToMmScale)});
+        b.params.push_back({"pitch", desc.exactPitch.resolve(desc.pitch, sceneToMmScale)});
         b.params.push_back({"turns", desc.turns});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Gear:
         b.params.push_back({"teeth", static_cast<f64>(desc.teeth)});
         b.params.push_back({"module", desc.moduleMm});
-        b.params.push_back({"bore diameter", desc.boreDiameter * sceneToMmScale});
+        b.params.push_back({"bore diameter", desc.exactBoreDiameter.resolve(desc.boreDiameter, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     case SplineShapeType::Pulley:
         b.params.push_back({"profile", desc.pulleyProfile});
         b.params.push_back({"teeth", static_cast<f64>(desc.teeth)});
-        b.params.push_back({"bore diameter", desc.boreDiameter * sceneToMmScale});
+        b.params.push_back({"bore diameter", desc.exactBoreDiameter.resolve(desc.boreDiameter, sceneToMmScale)});
         b.params.push_back({"angle approximation", desc.approxAngleDeg});
         break;
     default: break;

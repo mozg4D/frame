@@ -497,7 +497,9 @@ bool generateProceduralPlant(const PlantParams& params,
                 const Vec3f side{-std::sin(az), 0.0f, std::cos(az)};
                 const f32 bladeW = (params.preset == PlantPreset::Grass || params.preset == PlantPreset::TallGrass)
                                        ? H * 0.07f : H * 0.22f;
-                acc.addBentFoliageCard(base, dir, side, H * rng.nextF(0.65f, 1.12f), bladeW, H * rng.nextF(0.08f, 0.25f), 3u, 2u);
+                const f32 bladeLen = H * rng.nextF(0.65f, 1.12f);
+                const f32 bladeDroop = H * rng.nextF(0.08f, 0.25f);
+                acc.addBentFoliageCard(base, dir, side, bladeLen, bladeW, bladeDroop, 3u, 2u);
             }
         }
     } else if (params.preset == PlantPreset::Palm) {

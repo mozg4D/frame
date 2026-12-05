@@ -649,14 +649,41 @@ void VisBufRenderer::createWorkingBuffers() {
         readbackWritten_[i] = false;
     }
 
-    // Dynamic scene lights buffer (up to 16 GpuSceneLight records)
+    // Dynamic scene lights & instances buffers (pre-allocate tiny 64-slot instance buffer so empty/isolated scenes clear & shade the CAD grid!)
+    ensureInstancesBuffer(1u);
+    ensureLightsBuffer(kInitialSceneLights);
+    activeLightCount_ = 0;
+}
+
+void VisBufRenderer::ensureInstancesBuffer(u32 minCapacity) {
+    if (instancesBuf_.valid() && minCapacity <= instanceCapacity_) return;
+    if (instancesBuf_.valid()) {
+        ctx_->waitIdle();
+        ctx_->destroyBuffer(instancesBuf_);
+    }
+    const u32 initialCap = (minCapacity <= 64u && instanceCapacity_ == 0u) ? 64u : 65536u;
+    instanceCapacity_ = std::max(minCapacity, std::max(initialCap, instanceCapacity_ * 2u));
+    instancesBuf_ = ctx_->createBuffer(
+        static_cast<u64>(instanceCapacity_) * sizeof(GpuInstanceData),
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_NONE,
+        L"GpuInstances");
+    ctx_->createBufferSrv(instancesBuf_, instanceCapacity_, sizeof(GpuInstanceData), false);
+}
+
+void VisBufRenderer::ensureLightsBuffer(u32 minCapacity) {
+    if (lightsBuf_.valid() && minCapacity <= lightsCapacity_) return;
+    if (lightsBuf_.valid()) {
+        ctx_->waitIdle();
+        ctx_->destroyBuffer(lightsBuf_);
+    }
+    lightsCapacity_ = std::max(minCapacity, std::max(kInitialSceneLights, lightsCapacity_ * 2u));
     lightsBuf_ = ctx_->createBuffer(
-        static_cast<u64>(kMaxSceneLights) * sizeof(GpuSceneLight),
+        static_cast<u64>(lightsCapacity_) * sizeof(GpuSceneLight),
         D3D12_HEAP_TYPE_DEFAULT,
         D3D12_RESOURCE_FLAG_NONE,
         L"SceneLights");
-    ctx_->createBufferSrv(lightsBuf_, kMaxSceneLights, sizeof(GpuSceneLight), false);
-    activeLightCount_ = 0;
+    ctx_->createBufferSrv(lightsBuf_, lightsCapacity_, sizeof(GpuSceneLight), false);
 }
 
 void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
@@ -702,6 +729,8 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
                                 (m.hasSoftWeights ? kMeshHasSoftWeightsFlag : 0u);
         d.matTableBase        = static_cast<u32>(allMatTable.size());
         d.matTableCount       = static_cast<u32>(m.materialTable.size());
+        d.curvBendInvMax      = m.curvBendInvMax;
+        d.curvGaussInvMax     = m.curvGaussInvMax;
         allDescs.push_back(d);
 
         meshMaterialPalettes_.push_back(m.materialTable);
@@ -878,19 +907,17 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
                                    const std::vector<u32>& dirtySlots) {
     const u32 count = static_cast<u32>(cpuInstances.size());
     uploadedInstanceCount_ = count;
-    if (count == 0) return;
+    if (count == 0) {
+        if (!cachedCpuInstances_.empty()) {
+            cachedCpuInstances_.clear();
+            sceneFlagsDirty_ = true;
+        }
+        return;
+    }
 
     // Grow instance buffer if needed
-    if (count > instanceCapacity_) {
-        ctx_->waitIdle();
-        ctx_->destroyBuffer(instancesBuf_);
-        instanceCapacity_ = std::max(count, 65536u);
-        instancesBuf_ = ctx_->createBuffer(
-            static_cast<u64>(instanceCapacity_) * sizeof(GpuInstanceData),
-            D3D12_HEAP_TYPE_DEFAULT,
-            D3D12_RESOURCE_FLAG_NONE,
-            L"GpuInstances");
-        ctx_->createBufferSrv(instancesBuf_, instanceCapacity_, sizeof(GpuInstanceData), false);
+    if (!instancesBuf_.valid() || count > instanceCapacity_) {
+        ensureInstancesBuffer(count);
         fullUpload = true;
     }
 
@@ -1093,9 +1120,11 @@ void VisBufRenderer::buildHiZ(ID3D12GraphicsCommandList7* cmd, ViewportTargets& 
 void VisBufRenderer::syncLights(ID3D12GraphicsCommandList7* cmd,
                                 u32 frameIdx,
                                 std::span<const GpuSceneLight> lights) {
-    const u32 count = static_cast<u32>(std::min<size_t>(lights.size(), kMaxSceneLights));
+    const u32 count = static_cast<u32>(lights.size());
     activeLightCount_ = count;
-    if (count == 0 || !lightsBuf_.valid()) return;
+    if (count == 0) return;
+
+    ensureLightsBuffer(count);
 
     const u64 bytes = static_cast<u64>(count) * sizeof(GpuSceneLight);
     auto alloc = ctx_->allocFrameUpload(frameIdx, bytes, 16);
@@ -1231,18 +1260,19 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     auto& prof = ctx_->profiler();
     refreshSceneActiveFlags(materials);
 
+    const bool hasInstances    = (instanceCount > 0u);
     const bool isPureWireOrIso = (mode == ShadingMode::Wireframe || mode == ShadingMode::IsoparmsOnly);
-    const bool hasCutout       = sceneHasActiveCutout_;
-    const bool doTransLayer    = !skipShadingAndBlit && sceneHasActiveTransparent_ &&
+    const bool hasCutout       = hasInstances && sceneHasActiveCutout_;
+    const bool doTransLayer    = hasInstances && !skipShadingAndBlit && sceneHasActiveTransparent_ &&
                                  (mode == ShadingMode::Solid || mode == ShadingMode::SolidWire || mode == ShadingMode::SolidIsoparms);
     const u32  opaqueFilter    = doTransLayer ? 1u : 0u;
-    const bool useBgCapture    = (opts.transformCacheMode == TransformCacheMode::CaptureStationary) &&
+    const bool useBgCapture    = hasInstances && (opts.transformCacheMode == TransformCacheMode::CaptureStationary) &&
                                  !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso;
-    const bool useBgReuse      = (opts.transformCacheMode == TransformCacheMode::ReuseStationary) &&
+    const bool useBgReuse      = hasInstances && (opts.transformCacheMode == TransformCacheMode::ReuseStationary) &&
                                  targets.bgCacheValid && !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso;
 
     // Disable Hi-Z occlusion culling in Pure Wire/Isoparms (so back edges draw see-through!) & stationary reuse pass
-    const bool effectiveHiZ = enableHiZ && !isPureWireOrIso && !useBgReuse;
+    const bool effectiveHiZ = hasInstances && enableHiZ && !isPureWireOrIso && !useBgReuse;
 
     // 1. Pack FrameConstants CBV
     auto cbAlloc = ctx_->allocFrameUpload(frameIdx, sizeof(GpuFrameConstants), 256);
@@ -1547,10 +1577,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             targets.ensureBgCacheTargets(*ctx_);
             cullPush.lodFlags = (enableAutoLod ? 1u : 0u) | 8u; // onlyStationary
         }
-        cmd->SetPipelineState(psoCullInstances_.Get());
-        cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-        cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
-        finishCullAndDrawPass(0u, true, opaqueFilter, true);
+        if (hasInstances) {
+            cmd->SetPipelineState(psoCullInstances_.Get());
+            cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
+            cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+        }
+        finishCullAndDrawPass(0u, true, opaqueFilter, hasInstances);
 
         // 4. Build Hi-Z Pyramid from Pass 1 Depth (Perspective views only)
         if (effectiveHiZ && !camera.isOrtho()) {
@@ -1648,8 +1680,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             }
 
             // 7a. Native 1px Hardware Line-List Pass (Pure See-Through Wire/Isoparms OR Solid+Classified Cage Isoparms/Wire!)
-            const bool doLineMeshPass = isPureWireOrIso ||
-                ((mode == ShadingMode::SolidIsoparms || mode == ShadingMode::SolidWire) && sceneHasClassifiedEdges_);
+            const bool doLineMeshPass = hasInstances && (isPureWireOrIso ||
+                ((mode == ShadingMode::SolidIsoparms || mode == ShadingMode::SolidWire) && sceneHasClassifiedEdges_));
             if (doLineMeshPass) {
                 auto cToRtv = gpu::Dx12Context::makeTextureBarrier(
                     targets.colorTex.resource.Get(),

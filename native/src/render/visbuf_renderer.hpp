@@ -238,6 +238,8 @@ public:
 private:
     void createPipelines(const std::filesystem::path& shaderDir);
     void createWorkingBuffers();
+    void ensureInstancesBuffer(u32 minCapacity);
+    void ensureLightsBuffer(u32 minCapacity);
     void buildHiZ(ID3D12GraphicsCommandList7* cmd, ViewportTargets& targets);
 
     gpu::Dx12Context* ctx_ = nullptr;
@@ -277,9 +279,10 @@ private:
     u32            instanceCapacity_      = 0;
     u32            uploadedInstanceCount_ = 0;
 
-    // Dynamic scene lights buffer (up to 16 lights)
-    static constexpr u32 kMaxSceneLights = 16u;
+    // Dynamic scene lights buffer (grows on demand to match Web's unbounded light list)
+    static constexpr u32 kInitialSceneLights = 64u;
     gpu::GpuBuffer lightsBuf_;
+    u32            lightsCapacity_   = 0;
     u32            activeLightCount_ = 0;
 
     // GPU-driven culling working buffers (Packed Compute Meshlet Cull -> Direct MS+PS)

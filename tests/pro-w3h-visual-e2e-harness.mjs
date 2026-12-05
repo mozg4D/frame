@@ -436,7 +436,7 @@ async function killTree(child) {
         };
         timer=setTimeout(()=>{try{killer.kill('SIGKILL');}catch{}killer.unref();finish({success:false,error:'taskkill cleanup deadline exceeded'});},5000);
         killer.once('error',e=>finish({success:false,error:e.message}));
-        killer.once('close',(code,signal)=>finish({success:code===0,code,signal,...code===0?{}:{error:`taskkill failed: code=${code} signal=${signal}`}}));
+        killer.once('close',(code,signal)=>finish({success:code===0||code===128,code,signal,...(code===128?{alreadyExited:true}:{}),...(code===0||code===128?{}:{error:`taskkill failed: code=${code} signal=${signal}`})}));
       });
     }
     try {process.kill(-child.pid,'SIGKILL');return {attempted:true,success:true};}
@@ -492,7 +492,7 @@ async function runProcess(executable,args,{cwd=ROOT,env=process.env,timeoutMs=18
   child.once('exit',()=>{
     // A native Agility relaunch or an accidental helper may inherit stdout.
     // Normal parent exit must not leave the harness awaiting pipe EOF forever.
-    drainTimer=setTimeout(()=>{if(!closed)terminate('inherited-pipes');},1000);
+    drainTimer=setTimeout(()=>{if(!closed)terminate('inherited-pipes');},5000);
   });
   child.once('close',(code,signal)=>{
     closed=true;cleanup.closeObserved=true;clearTimeout(hardTimer);clearTimeout(drainTimer);
@@ -1074,7 +1074,7 @@ async function runWeb(o,scenes,budgets,out,report,rec) {
   try {
     browser=await chromium.launch({headless:!o.headed,channel:'chrome',executablePath:o.browser||process.env.FRAME_BROWSER||undefined,
       ignoreDefaultArgs:['--enable-unsafe-swiftshader'],timeout:o.timeoutMs,
-      args:['--enable-unsafe-webgpu','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows']});
+      args:['--enable-unsafe-webgpu','--enable-webgpu-developer-features','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows']});
     const cdp=await boundedWebOperation(browser.newBrowserCDPSession(),o.timeoutMs,'Chrome CDP initialization');
     let gpu;
     try {gpu=(await boundedWebOperation(cdp.send('SystemInfo.getInfo'),o.timeoutMs,'Chrome GPU inventory')).gpu;}

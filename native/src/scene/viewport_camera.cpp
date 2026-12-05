@@ -424,6 +424,25 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
             const f64 pitch = retainAngles ? pitchHint : pitchHint + std::remainder(pitchBase - pitchHint, 2.0 * kPiD);
             setTargetAndAngles(pivot, yaw, pitch, dist);
         } else {
+            // Detect legacy unframed normalized default camera [yaw, pitch, 1, 0,0, 0,0,0, 0,0,0, 3.2]
+            // (used in stock human-*.hash and release-1000-10m.hash before world-mm eye serialization).
+            // Retain its view layout/shading metadata, but return false so callers auto-frame scene bounds
+            // instead of placing the camera 3.2 mm from the world origin.
+            const bool isUnframedPlaceholder =
+                length(pivot) <= 1e-9 && length(eye) <= 1e-9 &&
+                std::abs(vals[3]) <= 1e-9 && std::abs(vals[4]) <= 1e-9 &&
+                std::abs(vals[11] - 3.2) <= 1e-6;
+            if (isUnframedPlaceholder) {
+                if (vals.size() >= 23) {
+                    if (vals[14] > 1e-6) orthoHalfHeight_ = std::clamp(vals[14] * mmToSceneScale, 1e-4, 5e5);
+                    if (outActiveView) *outActiveView = static_cast<u8>(std::clamp<i64>(std::llround(vals[21]), 0, 3));
+                    if (outSingleView) *outSingleView = (vals[22] > 0.5);
+                }
+                if (vals.size() == 27 && outWebShading0) {
+                    *outWebShading0 = static_cast<u8>(std::clamp<i64>(std::llround(vals[23]), 0, 8));
+                }
+                return false;
+            }
             const f64 fallbackDist = std::max(vals[11] * mmToSceneScale, 1e-4);
             setTargetAndAngles(pivot, vals[0] + kPiD, vals[1], fallbackDist);
         }

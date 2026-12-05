@@ -119,7 +119,7 @@ inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 
                   (envWord < 0xFFFFFFFEu && (envWord & 0x80000000u) != 0u);
 
     float3 total = float3(0.0f, 0.0f, 0.0f);
-    uint lightCount = min(gFrame.bindless4.y, 16u);
+    uint lightCount = gFrame.bindless4.y;
     if (lightCount > 0u && gFrame.bindless4.x != kInvalidVisId) {
         StructuredBuffer<GpuSceneLight> lights = ResourceDescriptorHeap[gFrame.bindless4.x];
         for (uint li = 0u; li < lightCount; ++li) {

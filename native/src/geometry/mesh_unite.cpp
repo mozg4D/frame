@@ -96,7 +96,8 @@ bool closedSurface(const CanonicalMesh& mesh, bool allowContact = false) {
 // Every shared lattice edge (including face diagonals) has one crossing vertex;
 // neighbouring tetrahedra therefore use exactly the same boundary triangulation.
 bool contourTetrahedra(const std::vector<f32>& field, u32 nx, u32 ny, u32 nz,
-                      Vec3f origin, Vec3f cellSize, CanonicalMesh& mesh) {
+                      Vec3f origin, Vec3f cellSize, Vec3d worldCenter, f64 worldScale,
+                      CanonicalMesh& mesh) {
     mesh.positions.clear();
     mesh.indices.clear();
     static constexpr u32 corners[8][3] = {
@@ -110,10 +111,11 @@ bool contourTetrahedra(const std::vector<f32>& field, u32 nx, u32 ny, u32 nz,
     auto gridIndex = [nx, ny](u32 x, u32 y, u32 z) {
         return (z * ny + y) * nx + x;
     };
-    auto gridPosition = [nx, ny, origin, cellSize](u32 index) {
-        return Vec3d{static_cast<f64>(origin.x) + (index % nx) * static_cast<f64>(cellSize.x),
-                     static_cast<f64>(origin.y) + ((index / nx) % ny) * static_cast<f64>(cellSize.y),
-                     static_cast<f64>(origin.z) + (index / (nx * ny)) * static_cast<f64>(cellSize.z)};
+    auto gridPosition = [nx, ny, origin, cellSize, worldCenter, worldScale](u32 index) {
+        const Vec3d local{static_cast<f64>(origin.x) + (index % nx) * static_cast<f64>(cellSize.x),
+                          static_cast<f64>(origin.y) + ((index / nx) % ny) * static_cast<f64>(cellSize.y),
+                          static_cast<f64>(origin.z) + (index / (nx * ny)) * static_cast<f64>(cellSize.z)};
+        return worldCenter + local * worldScale;
     };
     std::unordered_map<u64, u32> crossings;
     auto vertex = [&](u32 a, u32 b) {
@@ -122,14 +124,14 @@ bool contourTetrahedra(const std::vector<f32>& field, u32 nx, u32 ny, u32 nz,
         if (const auto it = crossings.find(key); it != crossings.end()) return it->second;
         const f64 va = field[a], vb = field[b];
         const Vec3d pa = gridPosition(a), pb = gridPosition(b);
-        // Keep crossings representably inside their edges. A lattice zero or
-        // a rounded endpoint would otherwise identify several distinct contour
-        // vertices. The margin is two Float32 steps, not a physical tolerance.
+        // Keep crossings representably inside their world-space edges so
+        // Float32 publication never merges distinct contour vertices onto a
+        // shared lattice corner after translating by worldCenter.
         auto interiorMargin = [](f64 lo, f64 hi) {
             if (lo == hi) return 0.0;
-            const f32 a = static_cast<f32>(lo), b = static_cast<f32>(hi);
-            const f64 da = std::abs(static_cast<f64>(std::nextafter(a, b)) - a);
-            const f64 db = std::abs(static_cast<f64>(std::nextafter(b, a)) - b);
+            const f32 fa = static_cast<f32>(lo), fb = static_cast<f32>(hi);
+            const f64 da = std::abs(static_cast<f64>(std::nextafter(fa, fb)) - lo);
+            const f64 db = std::abs(static_cast<f64>(std::nextafter(fb, fa)) - hi);
             return 2.0 * std::max(da, db) / std::abs(hi - lo);
         };
         const f64 margin = std::min(0.25, std::max({interiorMargin(pa.x, pb.x),
@@ -176,8 +178,16 @@ bool contourTetrahedra(const std::vector<f32>& field, u32 nx, u32 ny, u32 nz,
                     } else {
                         const u32 a = vertex(inside[0], outside[0]), b = vertex(inside[0], outside[1]);
                         const u32 c = vertex(inside[1], outside[1]), d = vertex(inside[1], outside[0]);
-                        emitTriangle(a, b, c, outward);
-                        emitTriangle(a, c, d, outward);
+                        const auto pa = mesh.positions[a], pb = mesh.positions[b];
+                        const auto pc = mesh.positions[c], pd = mesh.positions[d];
+                        const Vec3d da{pa.x, pa.y, pa.z}, db{pb.x, pb.y, pb.z};
+                        const Vec3d dc{pc.x, pc.y, pc.z}, dd{pd.x, pd.y, pd.z};
+                        const Vec3d quadN = cross(db - da, dc - da) + cross(dc - da, dd - da);
+                        if (dot(quadN, outward) < 0.0) {
+                            mesh.indices.insert(mesh.indices.end(), {a, c, b, a, d, c});
+                        } else {
+                            mesh.indices.insert(mesh.indices.end(), {a, b, c, a, c, d});
+                        }
                     }
                 }
             }
@@ -950,6 +960,8 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
 
 static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
                       const UniteParams& params,
+                      Vec3d worldCenter,
+                      f64 worldScale,
                       CanonicalMesh& outMesh) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Unite";
@@ -1000,23 +1012,33 @@ static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
 
     // Exact orthogonal/rectilinear solid fast path when smoothing == 0 (preserves sub-cell thin walls & exact cavities, BUG-C004 & BUG-C005)!
     if (smoothR <= 1e-6f && tryExactRectilinearUnite(sdfs, shellLevels, maxShellLevel, outMesh)) {
-        outMesh.creaseAngleDeg = 44.0f;
-        outMesh.computeCreaseNormals();
-        outMesh.recomputeBounds();
-        if (params.optimize > 0) {
-            const f32 frac = std::clamp(1.0f - static_cast<f32>(params.optimize) * 0.0085f, 0.15f, 0.98f);
-            RetopoParams rp{};
-            rp.targetRatio       = frac;
-            rp.curvatureWeight   = 2.0f;
-            rp.preserveHardEdges = true;
-            rp.preserveBoundary  = true;
-            CanonicalMesh simplified{};
-            if (retopologizeQem(outMesh, rp, simplified) && closedSurface(simplified, true)) {
-                outMesh = std::move(simplified);
-                outMesh.name = "Unite";
+        for (auto& p : outMesh.positions) {
+            p = (worldCenter + Vec3d{p.x, p.y, p.z} * worldScale).toFloat();
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                outMesh.positions.clear();
+                outMesh.indices.clear();
+                break;
             }
         }
-        return !outMesh.indices.empty();
+        if (closedSurface(outMesh, true)) {
+            outMesh.creaseAngleDeg = 44.0f;
+            outMesh.computeCreaseNormals();
+            outMesh.recomputeBounds();
+            if (params.optimize > 0) {
+                const f32 frac = std::clamp(1.0f - static_cast<f32>(params.optimize) * 0.0085f, 0.15f, 0.98f);
+                RetopoParams rp{};
+                rp.targetRatio       = frac;
+                rp.curvatureWeight   = 2.0f;
+                rp.preserveHardEdges = true;
+                rp.preserveBoundary  = true;
+                CanonicalMesh simplified{};
+                if (retopologizeQem(outMesh, rp, simplified) && closedSurface(simplified, true)) {
+                    outMesh = std::move(simplified);
+                    outMesh.name = "Unite";
+                }
+            }
+            return !outMesh.indices.empty();
+        }
     }
 
     // An unsuccessful exact candidate is not part of the sampled replacement.
@@ -1414,7 +1436,19 @@ static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
         }
     }
 
-    if (!closedSurface(outMesh) && !contourTetrahedra(field, nx, ny, nz, origin, cellSz, outMesh)) return false;
+    bool worldFinite = true;
+    for (auto& p : outMesh.positions) {
+        p = (worldCenter + Vec3d{p.x, p.y, p.z} * worldScale).toFloat();
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            worldFinite = false;
+            break;
+        }
+    }
+    if ((!worldFinite || !closedSurface(outMesh)) &&
+        !contourTetrahedra(field, nx, ny, nz, origin, cellSz, worldCenter, worldScale, outMesh)) return false;
+    for (const auto& p : outMesh.positions) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+    }
 
     outMesh.creaseAngleDeg = 44.0f;
     outMesh.computeCreaseNormals();
@@ -1477,20 +1511,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     UniteParams localParams = params;
     localParams.smoothing /= scale;
     if (!std::isfinite(localParams.smoothing) || localParams.smoothing > std::numeric_limits<f32>::max()) return false;
-    if (!computeMeshUniteNormalized(normalized, localParams, outMesh)) {
-        outMesh = CanonicalMesh{};
-        outMesh.name = "Unite";
-        return false;
-    }
-    const bool permitsContact = !closedSurface(outMesh);
-    for (auto& p : outMesh.positions) {
-        p = (center + Vec3d{p.x, p.y, p.z} * scale).toFloat();
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-            outMesh = CanonicalMesh{};
-            return false;
-        }
-    }
-    if (!closedSurface(outMesh, permitsContact)) {
+    if (!computeMeshUniteNormalized(normalized, localParams, center, scale, outMesh)) {
         outMesh = CanonicalMesh{};
         outMesh.name = "Unite";
         return false;

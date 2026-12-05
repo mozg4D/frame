@@ -1933,15 +1933,14 @@ SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign) {
 
 } // namespace
 
-bool evaluateSplinePatch(const SplineCageData& cage,
-                         const SplinePatchOptions& options,
-                         CanonicalMesh& outMesh,
-                         std::string* outError) {
+static bool evaluateSplinePatchInternal(const SplineCageData& cage,
+                                        const SplinePatchOptions& options,
+                                        const std::vector<SplineCell>& cells,
+                                        std::span<const u32> subsetCellIds,
+                                        CanonicalMesh& outMesh,
+                                        std::string* outError) {
     outMesh = CanonicalMesh{};
     outMesh.name = "SplinePatch";
-
-    std::vector<SplineCell> fallback;
-    const std::vector<SplineCell>& cells = !cage.sourceCells.empty() ? cage.sourceCells : (fallback = resolveFallbackCells(cage));
     if (cells.empty()) {
         if (outError) *outError = "SplinePatch cage contains no resolved cells";
         return false;
@@ -2229,7 +2228,10 @@ bool evaluateSplinePatch(const SplineCageData& cage,
         outMesh.triCellIds.push_back(activeCellId);
     };
 
-    for (size_t ci = 0; ci < cells.size(); ++ci) {
+    const size_t evalCount = subsetCellIds.empty() ? cells.size() : subsetCellIds.size();
+    for (size_t evalIdx = 0; evalIdx < evalCount; ++evalIdx) {
+        const size_t ci = subsetCellIds.empty() ? evalIdx : static_cast<size_t>(subsetCellIds[evalIdx]);
+        if (ci >= cells.size()) continue;
         activeCellId = static_cast<u32>(ci);
         const SplineCell& cell = cells[ci];
         if (cell.loops.empty() || cell.loops[0].size() < 2) continue;
@@ -2576,15 +2578,25 @@ bool evaluateSplinePatch(const SplineCageData& cage,
     return true;
 }
 
+bool evaluateSplinePatch(const SplineCageData& cage,
+                         const SplinePatchOptions& options,
+                         CanonicalMesh& outMesh,
+                         std::string* outError) {
+    std::vector<SplineCell> fallback;
+    const std::vector<SplineCell>& cells = !cage.sourceCells.empty() ? cage.sourceCells : (fallback = resolveFallbackCells(cage));
+    return evaluateSplinePatchInternal(cage, options, cells, {}, outMesh, outError);
+}
+
 bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
                                       const SplinePatchOptions& options,
                                       std::span<const u32> changedVerts,
                                       CanonicalMesh& inOutMesh) {
     if (changedVerts.empty()) return false;
-    const std::vector<SplineCell> cells = resolveSplineCells(cage);
+    std::vector<SplineCell> fallback;
+    const std::vector<SplineCell>& cells = !cage.sourceCells.empty() ? cage.sourceCells : (fallback = resolveFallbackCells(cage));
     const size_t existingTriCount = inOutMesh.indices.size() / 3u;
     if (cells.empty() || existingTriCount == 0 || inOutMesh.triCellIds.size() != existingTriCount) {
-        return evaluateSplinePatch(cage, options, inOutMesh);
+        return evaluateSplinePatchInternal(cage, options, cells, {}, inOutMesh, nullptr);
     }
 
     // Collect cells incident to any changed control vertex
@@ -2610,19 +2622,66 @@ bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
             incidentSet.insert(ci);
         }
     }
-    if (incidentCellIds.empty() || incidentCellIds.size() >= cells.size()) {
-        return evaluateSplinePatch(cage, options, inOutMesh);
+    if (incidentCellIds.empty()) {
+        return evaluateSplinePatchInternal(cage, options, cells, {}, inOutMesh, nullptr);
     }
 
-    // Build a partial cage containing ONLY incident cells and evaluate them
-    SplineCageData partialCage = cage;
-    partialCage.sourceCells.clear();
-    partialCage.sourceCells.reserve(incidentCellIds.size());
-    for (u32 ci : incidentCellIds) partialCage.sourceCells.push_back(cells[ci]);
+    // In CAD mode, adaptive per-edge subdivision couples opposite edges of 4-sided
+    // cells (and all boundary edges of 2/3/5-sided cells). Expand to the full
+    // coupled-edge adaptive dependency closure so partial publication matches a
+    // fresh full evaluation cell-for-cell with zero T-junctions.
+    if (options.mode != SplinePatchMode::Organic && !cage.segments.empty()) {
+        std::vector<std::vector<u32>> edgeToCells(cage.segments.size());
+        for (u32 ci = 0; ci < static_cast<u32>(cells.size()); ++ci) {
+            for (const auto& lp : cells[ci].loops) {
+                for (const auto& er : lp) {
+                    if (er.edge < edgeToCells.size()) edgeToCells[er.edge].push_back(ci);
+                }
+            }
+        }
+        std::vector<u8> visitedEdge(cage.segments.size(), 0u);
+        std::vector<u32> edgeQueue;
+        auto pushEdge = [&](u32 eid) {
+            if (eid < visitedEdge.size() && !visitedEdge[eid]) {
+                visitedEdge[eid] = 1u;
+                edgeQueue.push_back(eid);
+            }
+        };
+        for (u32 ci : incidentCellIds) {
+            for (const auto& lp : cells[ci].loops) {
+                for (const auto& er : lp) pushEdge(er.edge);
+            }
+        }
+        for (size_t q = 0; q < edgeQueue.size(); ++q) {
+            const u32 eid = edgeQueue[q];
+            for (u32 ci : edgeToCells[eid]) {
+                if (incidentSet.insert(ci).second) {
+                    incidentCellIds.push_back(ci);
+                }
+                if (cells[ci].loops.size() == 1u) {
+                    const auto& lp = cells[ci].loops[0];
+                    if (lp.size() == 4u) {
+                        for (size_t k = 0; k < 4u; ++k) {
+                            if (lp[k].edge == eid) pushEdge(lp[(k + 2u) & 3u].edge);
+                        }
+                    } else if (lp.size() == 2u || lp.size() == 3u || lp.size() == 5u) {
+                        for (const auto& er : lp) pushEdge(er.edge);
+                    }
+                }
+            }
+        }
+        std::sort(incidentCellIds.begin(), incidentCellIds.end());
+    }
 
+    if (incidentCellIds.size() >= cells.size()) {
+        return evaluateSplinePatchInternal(cage, options, cells, {}, inOutMesh, nullptr);
+    }
+
+    // Evaluate ONLY the dependency-closure cells using the full-cage adaptive
+    // edge subdivisions, cell orientations, subdivision clamp and UV table.
     CanonicalMesh partialMesh{};
-    if (!evaluateSplinePatch(partialCage, options, partialMesh) || partialMesh.indices.empty()) {
-        return evaluateSplinePatch(cage, options, inOutMesh);
+    if (!evaluateSplinePatchInternal(cage, options, cells, incidentCellIds, partialMesh, nullptr) || partialMesh.indices.empty()) {
+        return evaluateSplinePatchInternal(cage, options, cells, {}, inOutMesh, nullptr);
     }
 
     // Preserve per-cell material slot assignments from existing triangles
@@ -2689,8 +2748,7 @@ bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
         merged.indices.push_back(baseV + partialMesh.indices[t * 3 + 0]);
         merged.indices.push_back(baseV + partialMesh.indices[t * 3 + 1]);
         merged.indices.push_back(baseV + partialMesh.indices[t * 3 + 2]);
-        const u32 localCi = (t < partialMesh.triCellIds.size()) ? partialMesh.triCellIds[t] : 0u;
-        const u32 origCi  = (localCi < incidentCellIds.size()) ? incidentCellIds[localCi] : 0u;
+        const u32 origCi = (t < partialMesh.triCellIds.size()) ? partialMesh.triCellIds[t] : 0u;
         merged.triCellIds.push_back(origCi);
         if (hasTef) merged.triEdgeFlags.push_back(t < partialMesh.triEdgeFlags.size() ? partialMesh.triEdgeFlags[t] : 0u);
         if (hasTriMats) {

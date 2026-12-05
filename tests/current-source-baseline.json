@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 05 dec 22:55",
+  "version": "2026 06 dec 01:15",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -556,23 +556,23 @@
   "files": {
     "frame-sw.js": {
       "bytes": 6021,
-      "sha256": "c0ebadb9ce09960d4aae10f1048335c479835e8154bde0141fc5cb100cc749b9"
+      "sha256": "15678700c3187cc99cae80c4cc816f7d81c51ec322409ffd0cb979fb71ca36f5"
     },
     "index.html": {
-      "bytes": 4886064,
-      "sha256": "9b6518313f32e9ebf1d6ff9eb71051bd6a4dc64fc1839d2da330ab56bc441d1d"
+      "bytes": 4887643,
+      "sha256": "173f6c8c1fed4caf1232a45ab3da8db71a38b49c3cbe45390574b1a9ced74504"
     },
     "plugins/index.json": {
       "bytes": 266,
       "sha256": "5f699acc28d7deaeaf177bbfd24e5617a372182478b35c42369bf25113c88331"
     },
     "plugins/thermal/plugin.js": {
-      "bytes": 183881,
-      "sha256": "4b71743af25196ea052abc20350dbdcec88cbfb809457b08814b84591b0ef6e9"
+      "bytes": 184282,
+      "sha256": "db5e2491f473c3163f67a2e07313b68b54b2cd8be8cdba2a73cc9181312cc1f3"
     },
     "plugins/thermal/plugin.json": {
-      "bytes": 4107,
-      "sha256": "84afa8e02f3aa52365eec5a5034b30f5fd304a603e7091f63938ca3884bf2ce5"
+      "bytes": 4151,
+      "sha256": "d6856e5e6f6cd2a4d9148efd51bf2bf2daee5aac1b61947daa957f0397d915a7"
     },
     "plugins/thermal/tests/authoring-browser.mjs": {
       "bytes": 19430,
@@ -707,12 +707,12 @@
       "sha256": "b57d825b138b956ef1508d475b0467b0026ca010a3c1826025b224571326cef9"
     },
     "plugins/magneto/plugin.json": {
-      "bytes": 3112,
-      "sha256": "d9e5516d53277b9a9adbfcbf61f6d41b5f4a4e9dec87d956998a5fd7a4434b6b"
+      "bytes": 3156,
+      "sha256": "5a72bb6030225a4c5327fe5a4ff1e0d7b7f00bda2579e5d1bbd1282bfe5c15f2"
     },
     "plugins/magneto/plugin.js": {
-      "bytes": 208401,
-      "sha256": "ef58a8333f615216ba00701f92f7e3a719065c49c112dba51b95214772ffdbd1"
+      "bytes": 208858,
+      "sha256": "cf0874e89b87fe1b2950f0e472cf77110c435c93753a9ffeaf5498e9e075d846"
     },
     "plugins/magneto/icon.svg": {
       "bytes": 214,
@@ -776,7 +776,7 @@
     },
     "plugins/cut/icon.svg": {
       "bytes": 304,
-      "sha256": "c6af478ba10693b934d7604033fd7727611e2c3295bafe251e9085935fbed746"
+      "sha256": "98407d4af5a19a9b81b4ba52b56b6cbf53dabebd90c9514c1c7b41bf57e6593d"
     },
     "tests/compact-icon-artwork.mjs": {
       "bytes": 10715,
@@ -999,8 +999,8 @@
       "sha256": "3d8d092c34cf34ff20bf8dd60ec526042b6f23b62c846c3b5c34ec99efe3b3e9"
     },
     "plugins/3d-printer/plugin.js": {
-      "bytes": 93214,
-      "sha256": "a3b7884a630516c07a24104f2b4e21221229cfe07ebd96eed576164ad69ca5cb"
+      "bytes": 93213,
+      "sha256": "25f9678e88757510b517a39aa3e2ac06a37b42e6cfb2b63da4689bc03c8106b8"
     },
     "plugins/mill/plugin.js": {
       "bytes": 266889,
@@ -1163,16 +1163,16 @@
       "sha256": "7e99007c9817f684ee1caa03d3ebfdb46d656690bd9072904703857fc2234bc9"
     },
     "plugins/circuit/plugin.js": {
-      "bytes": 24365,
-      "sha256": "b0d9ee0cff92aad45611316dd63eefbb5764a7af4d6adc6fb0fdf05aa62cf5c1"
+      "bytes": 24642,
+      "sha256": "25df70276f4f97db719bd5cc48192172291d86fb8f34a77c7e0757a2d4e3aa61"
     },
     "plugins/cut/plugin.js": {
       "bytes": 112537,
       "sha256": "5167a92603889f4c465591bbd97fc7da61fb492e5c37501735c6b6e4cf5a00ef"
     },
     "plugins/optics/plugin.js": {
-      "bytes": 208832,
-      "sha256": "0275409ab6d98a15773ccfd06b77a29371b6fe61a88e329afbf92ad8f769d01f"
+      "bytes": 209780,
+      "sha256": "5a94cb67f6ef115750a2948dd21c88c3b7eff2614a9d0609a4eeb5e4a77814a8"
     },
     "tests/test-policy.mjs": {
       "bytes": 905,
@@ -1543,12 +1543,12 @@
       "sha256": "f76e29235964edbcd7127fc0f7ea6e5fcf55fe6b9b302ae5cc66e9aa7c61098b"
     },
     "plugins/rf/plugin.json": {
-      "bytes": 4251,
-      "sha256": "38358fd97c22c768b132f58632d7527d2e0823cd4135521be4665587564a532d"
+      "bytes": 4295,
+      "sha256": "0645e26102249f5284e96047ede960ca576930da229b6a193d00ac91e51975ec"
     },
     "plugins/rf/plugin.js": {
-      "bytes": 247417,
-      "sha256": "531ba0d9add879e68084ff608acce56dcce702dc13d9118ce15503be611ae7d8"
+      "bytes": 247883,
+      "sha256": "b09a238f4f28b506974cafb05d05dc80a0b4e076f602e3529111cde6d3d147a5"
     },
     "plugins/rf/icon.svg": {
       "bytes": 317,
@@ -1567,20 +1567,20 @@
       "sha256": "eca2517a6ea7f8eee4ecf8f7533f96a3a6b4b30cd5b48e8671aa243d7a8620e4"
     },
     "native/shaders/dxr_pathtrace.slang": {
-      "bytes": 53890,
-      "sha256": "8543348a983838b9c85ea775be36191a273ec0363af1b614b6a5635c96bfffbf"
+      "bytes": 54898,
+      "sha256": "efc99c36a9d1ec74e538b6fef08cb8478ef02157ce98fdebeae2562c04a5cf86"
     },
     "native/shaders/visbuf_lighting.slang": {
-      "bytes": 9346,
-      "sha256": "cfeeb18d9605cb3c73d6afabeef9e4971025d14cd4d3bee4cbf2bee6163b8016"
+      "bytes": 9529,
+      "sha256": "6d3c68bd46e497f7bee5e3e8ca2268ab751af7b048dd109a9de77b14ec18a30d"
     },
     "native/src/render/material_system.cpp": {
-      "bytes": 59613,
-      "sha256": "e8a1c8c05a53e78d169ea3dc3aba85d5ebef6d195bd097908369e9e77d4c16ef"
+      "bytes": 61111,
+      "sha256": "19995e5ec17fafab64fe21fb87e27ea395b46b5a0030ba67f58c59a918cffd18"
     },
     "native/src/render/material_system.hpp": {
-      "bytes": 6074,
-      "sha256": "98e99d586d87644eaeb7ad838e43fd4a2957b7fdfe58354aa7a759510ceab96a"
+      "bytes": 6308,
+      "sha256": "6edfd9e6fb45078ce12b6454be0be6e4c6503c2cea1bb9c306a3be22e9c39734"
     }
   },
   "sourceBindingRefreshes": [

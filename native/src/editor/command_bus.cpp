@@ -896,17 +896,102 @@ void registerCoreSceneCommands(CommandBus& bus,
          {{"materialId", ArgType::UInt32, true}, {"material", ArgType::Material, true}, {"recordUndo", ArgType::Bool, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const u32 matId = *CommandBus::getArg<u32>(args, "materialId");
-            const MaterialRecord& mat = *CommandBus::getArg<MaterialRecord>(args, "material");
+            MaterialRecord mat = *CommandBus::getArg<MaterialRecord>(args, "material");
             if (matId >= scene.materials().size()) return {false, "Material ID out of range"};
             if (scene.isDefaultMaterial(matId)) return {false, "Default material is immutable"};
+            const MaterialRecord before = scene.materials()[matId];
+            // Updating parameters over JSON omits UID/name/map bindings; preserve them intact.
+            if (!mat.uid.isValid()) {
+                mat.uid = before.uid;
+                if (mat.name.empty()) mat.name = before.name;
+                bool anyMapProvided = false;
+                for (u32 k = 0; k < kMapSlotCount; ++k) {
+                    if (mat.mapAssets[k] != kInvalidU32 || mat.mapGuids[k].isValid()) { anyMapProvided = true; break; }
+                }
+                if (!anyMapProvided) {
+                    mat.mapAssets = before.mapAssets;
+                    mat.mapGuids  = before.mapGuids;
+                }
+            }
             const bool rec = CommandBus::getArg<bool>(args, "recordUndo") ? *CommandBus::getArg<bool>(args, "recordUndo") : false;
             if (rec) {
-                const MaterialRecord before = scene.materials()[matId];
                 scene.updateMaterialWithUndo(matId, before, mat);
             } else {
                 scene.updateMaterial(matId, mat);
             }
             return {true, "Material updated"};
+        });
+
+    bus.registerCommand(
+        {"material.autoSplitEdit", "Edit a material for target entities using SceneStore auto-split / auto-rejoin transactions",
+         {{"materialId", ArgType::UInt32, true}, {"targets", ArgType::EntityList, true}, {"material", ArgType::Material, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const u32 matId = *CommandBus::getArg<u32>(args, "materialId");
+            const auto& targets = *CommandBus::getArg<std::vector<EntityId>>(args, "targets");
+            const MaterialRecord incoming = *CommandBus::getArg<MaterialRecord>(args, "material");
+            if (matId >= scene.materials().size()) return {false, "Material ID out of range"};
+            if (targets.empty()) return {false, "Target entities list must not be empty"};
+            for (EntityId eid : targets) {
+                if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Target entity not alive"};
+            }
+            auto applyIncoming = [](MaterialRecord& dst, const MaterialRecord& src) {
+                const Guid128 keepUid = dst.uid;
+                const std::string keepName = dst.name;
+                const auto keepMapAssets = dst.mapAssets;
+                const auto keepMapGuids  = dst.mapGuids;
+                dst = src;
+                if (!dst.uid.isValid()) {
+                    dst.uid = keepUid;
+                    if (dst.name.empty()) dst.name = keepName;
+                    bool anyMap = false;
+                    for (u32 k = 0; k < kMapSlotCount; ++k) {
+                        if (dst.mapAssets[k] != kInvalidU32 || dst.mapGuids[k].isValid()) { anyMap = true; break; }
+                    }
+                    if (!anyMap) {
+                        dst.mapAssets = keepMapAssets;
+                        dst.mapGuids  = keepMapGuids;
+                    }
+                }
+            };
+            std::vector<std::pair<EntityId, u32>> beforeAssigns;
+            const u32 tempId = scene.beginAutoSplitMaterialEdit(matId, targets, beforeAssigns);
+            u32 finalId = matId;
+            bool didSplit = false;
+            bool didRejoin = false;
+            if (tempId != kInvalidU32) {
+                MaterialRecord edited = scene.materials()[tempId];
+                applyIncoming(edited, incoming);
+                scene.updateMaterial(tempId, edited);
+                finalId = scene.commitAutoSplitMaterialEdit(tempId, matId, beforeAssigns);
+                didSplit = (finalId == tempId);
+                didRejoin = (finalId != tempId);
+            } else {
+                if (scene.isDefaultMaterial(matId)) {
+                    return {false, "Default material requires target entities assigned to it"};
+                }
+                const MaterialRecord before = scene.materials()[matId];
+                MaterialRecord edited = before;
+                applyIncoming(edited, incoming);
+                scene.updateMaterialWithUndo(matId, before, edited);
+                finalId = scene.deduplicateMaterialIfIdenticalWithUndo(matId);
+                didRejoin = (finalId != matId);
+            }
+            const std::string uidStr = (finalId < scene.materials().size())
+                ? scene.materials()[finalId].uid.toHex() : std::string{};
+            return {true, "{\"materialId\":" + std::to_string(finalId) +
+                          ",\"uid\":" + commandJsonString(uidStr) +
+                          ",\"split\":" + (didSplit ? "true" : "false") +
+                          ",\"rejoined\":" + (didRejoin ? "true" : "false") + "}"};
+        });
+
+    bus.registerCommand(
+        {"material.cleanup", "Cleanup unused materials and deduplicate identical materials with 1 Undo",
+         {}},
+        [&scene, meshes](const CommandArgs&) -> CommandResult {
+            std::span<CanonicalMesh> meshSpan = meshes ? std::span<CanonicalMesh>(*meshes) : std::span<CanonicalMesh>{};
+            const u32 removed = scene.cleanupAndDeduplicateMaterialsWithUndo(meshSpan);
+            return {true, "{\"removed\":" + std::to_string(removed) +
+                          ",\"remaining\":" + std::to_string(scene.materials().size()) + "}"};
         });
 
     // -------------------------------------------------------------------------
@@ -2077,11 +2162,15 @@ void registerCoreSceneCommands(CommandBus& bus,
     const auto unavailableManagedProgram = [](const CommandArgs&) -> CommandResult {
         return {false, "UNAVAILABLE: Managed Scene Control requires an attached JavaScript/Worker runtime; persisted source remains inert"};
     };
-    for (const char* command : {"programs.start", "programs.stop", "programs.restart"}) {
-        bus.registerCommand(
-            {command, "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
-             {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, unavailableManagedProgram);
-    }
+    bus.registerCommand(
+        {"programs.start", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, unavailableManagedProgram);
+    bus.registerCommand(
+        {"programs.stop", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, unavailableManagedProgram);
+    bus.registerCommand(
+        {"programs.restart", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, unavailableManagedProgram);
     bus.registerCommand(
         {"programs.invoke", "Invoke a managed program method (requires an attached JavaScript/Worker runtime)",
          {{"owner", ArgType::String, true}, {"id", ArgType::String, true},
@@ -2117,9 +2206,26 @@ void registerCoreSceneCommands(CommandBus& bus,
          {{"startFrame", ArgType::Double, false}, {"endFrame", ArgType::Double, false}, {"fps", ArgType::Double, false}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             auto& tl = scene.animation().timeline();
-            if (args.contains("startFrame")) tl.startFrame = readDouble(args, "startFrame", tl.startFrame);
-            if (args.contains("endFrame"))   tl.endFrame   = std::max(tl.startFrame + 1.0, readDouble(args, "endFrame", tl.endFrame));
-            if (args.contains("fps"))        tl.fps        = std::clamp(readDouble(args, "fps", tl.fps), 1.0, 240.0);
+            auto next = tl;
+            if (args.contains("startFrame")) {
+                const f64 v = readDouble(args, "startFrame", next.startFrame);
+                if (!std::isfinite(v)) return {false, "Invalid startFrame"};
+                next.startFrame = v;
+            }
+            if (args.contains("endFrame")) {
+                const f64 v = readDouble(args, "endFrame", next.endFrame);
+                if (!std::isfinite(v)) return {false, "Invalid endFrame"};
+                next.endFrame = std::max(next.startFrame + 1.0, v);
+            }
+            if (args.contains("fps")) {
+                const f64 v = readDouble(args, "fps", next.fps);
+                if (!std::isfinite(v)) return {false, "Invalid fps"};
+                next.fps = std::clamp(v, 1.0, 240.0);
+            }
+            if (!(next.startFrame <= next.endFrame)) {
+                return {false, "Timeline startFrame cannot exceed endFrame"};
+            }
+            tl = next;
             return {true, "Updated timeline range"};
         });
 
@@ -2207,7 +2313,8 @@ void registerCoreSceneCommands(CommandBus& bus,
                     pt.hasGroundY = false;
                 } else {
                     pt.hasGroundY = true;
-                    pt.groundY = readDouble(args, "groundY", pt.groundY);
+                    // Canonical API/HASH groundY is authored in millimetres; store metres internally.
+                    pt.groundY = readDouble(args, "groundY", pt.groundY * 1000.0) * 0.001;
                 }
             }
             if (pt.enabled && !pt.initialized) {

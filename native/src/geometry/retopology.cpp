@@ -406,7 +406,13 @@ bool retopologizeQem(const CanonicalMesh& input,
         u32   a, b;
         u32   verA, verB;
         Vec3d targetPos;
-        bool operator>(const EdgeCandidate& o) const { return cost > o.cost; }
+        bool operator>(const EdgeCandidate& o) const {
+            if (cost != o.cost) return cost > o.cost;
+            if (a != o.a) return a > o.a;
+            if (b != o.b) return b > o.b;
+            if (verA != o.verA) return verA > o.verA;
+            return verB > o.verB;
+        }
     };
 
     std::priority_queue<EdgeCandidate, std::vector<EdgeCandidate>, std::greater<EdgeCandidate>> pq;
@@ -420,7 +426,8 @@ bool retopologizeQem(const CanonicalMesh& input,
         if (verts[a].locked)      opt = verts[a].pos;
         else if (verts[b].locked) opt = verts[b].pos;
         else                      opt = q.optimalPosition(verts[a].pos, verts[b].pos);
-        const f64 cost = std::max(0.0, q.evaluate(opt));
+        const f64 rawCost = q.evaluate(opt);
+        const f64 cost = (rawCost <= 1e-15) ? 0.0 : rawCost;
         pq.push({cost, a, b, verts[a].version, verts[b].version, opt});
     };
 
@@ -635,15 +642,18 @@ bool retopologizeQem(const CanonicalMesh& input,
         // Compact & deduplicate verts[a].tris and re-enqueue affected neighbor edges
         std::sort(verts[a].tris.begin(), verts[a].tris.end());
         verts[a].tris.erase(std::unique(verts[a].tris.begin(), verts[a].tris.end()), verts[a].tris.end());
-        std::unordered_set<u32> nbs;
+        std::vector<u32> nbs;
+        nbs.reserve(verts[a].tris.size() * 2);
         std::vector<u32> cleanT;
         cleanT.reserve(verts[a].tris.size());
         for (u32 ti : verts[a].tris) {
             if (!tris[ti].alive) continue;
             cleanT.push_back(ti);
-            for (int k = 0; k < 3; ++k) if (tris[ti].v[k] != a) nbs.insert(tris[ti].v[k]);
+            for (int k = 0; k < 3; ++k) if (tris[ti].v[k] != a) nbs.push_back(tris[ti].v[k]);
         }
         verts[a].tris = std::move(cleanT);
+        std::sort(nbs.begin(), nbs.end());
+        nbs.erase(std::unique(nbs.begin(), nbs.end()), nbs.end());
         for (u32 nb : nbs) pushEdge(a, nb);
     }
 

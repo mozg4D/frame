@@ -841,6 +841,14 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Prevent GPU driver / NVIDIA NGX helpers (e.g., nvngx_update.exe) from inheriting our stdout/stderr pipes.
+    for (DWORD stdId : {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}) {
+        HANDLE h = GetStdHandle(stdId);
+        if (h && h != INVALID_HANDLE_VALUE) {
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+
     // Hide the empty auto-created console window when double-clicked directly from Windows Explorer
     // (preserves stdout/stderr when launched from cmd/PowerShell or with CLI flags like --ai-pipe / --screenshot!)
     if (argc <= 1) {
@@ -858,11 +866,14 @@ int main(int argc, char** argv) {
     JobSystem jobs;
     std::printf("[FrameNative] JobSystem ready with %u threads | Shaders: %s\n",
                 jobs.threadCount(),
-                std::filesystem::is_directory(shaderDir) ? shaderDir.string().c_str() : "<embedded>");
+                std::filesystem::is_directory(shaderDir) ? pathToUtf8(shaderDir).c_str() : "<embedded>");
 
     const bool isHeadlessAiBoot = aiPipeMode || (!aiScriptPath.empty() && aiExitAfterRun);
     const bool isStandaloneShot = !isHeadlessAiBoot && !benchmarkMode && !screenshotPath.empty();
-    const bool skipStreamline   = isHeadlessAiBoot || (isStandaloneShot && !initialRender);
+    const bool wantInitialRender = initialRender || initialRenderW || initialRenderI;
+    const bool skipStreamline   = isHeadlessAiBoot ||
+                                  ((isStandaloneShot || benchmarkMode) &&
+                                   (!wantInitialRender || initialDlssQuality == gpu::DlssQuality::Off));
 
     // Initialize NVIDIA Streamline BEFORE DXGI/D3D12 creation (skip in headless AI RPC / non-DXR standalone screenshot for fast startup!)
     gpu::StreamlineBridge streamline;
@@ -2585,9 +2596,16 @@ int main(int argc, char** argv) {
                              : std::clamp(length(pos), 0.1, 10000.0);
         const Vec3d tgt = pos + fwd * dist;
         const Vec3d toEye = pos - tgt;
-        const f64 yaw   = std::atan2(toEye.x, toEye.z);
         const f64 horiz = std::sqrt(toEye.x * toEye.x + toEye.z * toEye.z);
-        const f64 pitch = std::atan2(toEye.y, std::max(horiz, 1e-6));
+        const f64 pitch = std::atan2(toEye.y, horiz);
+        // Pole-safe yaw & roll extraction: when looking straight up/down, derive yaw from authored camUp hemisphere.
+        f64 yaw = 0.0;
+        if (horiz > 1e-5) {
+            yaw = std::atan2(toEye.x, toEye.z);
+        } else {
+            const f64 sign = (toEye.y >= 0.0) ? -1.0 : 1.0;
+            yaw = std::atan2(sign * camUp.x, sign * camUp.z);
+        }
         // Compute exact camera roll angle relative to Frame Perspective's Z-reflected basis (right = -cross(fwd, +Y), up = cross(fwd, right))
         Vec3d baseRight = -cross(fwd, Vec3d{0.0, 1.0, 0.0});
         f64 roll = 0.0;
@@ -2655,9 +2673,18 @@ int main(int argc, char** argv) {
         if (cp->environment == "off") {
             materials.setEnvironmentMode(1u);
         } else if (cp->environment == "image" && !cp->envImagePath.empty()) {
-            const std::filesystem::path p = pathFromUtf8(cp->envImagePath);
-            if (materials.envImagePath() != p) {
-                materials.loadEnvironmentImage(p);
+            const std::filesystem::path key = pathFromUtf8(cp->envImagePath);
+            if (materials.envImagePath() != key) {
+                bool loadedEmbedded = false;
+                if (auto g = Guid128::fromHex(cp->envImagePath)) {
+                    const u32 ai = scene.findTextureAssetByGuid(*g);
+                    if (ai < scene.textureAssets().size() && !scene.textureAssets()[ai].encodedBytes.empty()) {
+                        loadedEmbedded = materials.loadEnvironmentImageFromMemory(scene.textureAssets()[ai].encodedBytes, key);
+                    }
+                }
+                if (!loadedEmbedded) {
+                    materials.loadEnvironmentImage(key);
+                }
             }
             materials.setEnvironmentMode(2u);
         } else {
@@ -4013,7 +4040,7 @@ int main(int argc, char** argv) {
             }
             std::printf("[frameAI] %s\n", resp.c_str());
         } else {
-            std::fprintf(stderr, "[frameAI] Failed to open script: %s\n", aiScriptPath.string().c_str());
+            std::fprintf(stderr, "[frameAI] Failed to open script: %s\n", pathToUtf8(aiScriptPath).c_str());
         }
         if (aiExitAfterRun) {
             dx12.waitIdle();
@@ -4251,7 +4278,9 @@ int main(int argc, char** argv) {
             if (!gpuMeshesDirty && mi < assets.meshlets.size() && mi < renderer.meshVertexBases().size()) {
                 auto& ml = assets.meshlets[mi];
                 const u32 triCount = static_cast<u32>(cm.indices.size() / 3u);
-                if (ml.vertices.size() == cm.positions.size() && ml.totalTriangles == triCount) {
+                u64 idxHash = 1469598103934665603ull;
+                for (u32 idx : cm.indices) { idxHash ^= static_cast<u64>(idx); idxHash *= 1099511628211ull; }
+                if (ml.vertices.size() == cm.positions.size() && ml.totalTriangles == triCount && ml.indicesHash == idxHash) {
                     const bool hasNormals = (cm.normals.size() == cm.positions.size());
                     for (size_t vi = 0; vi < cm.positions.size(); ++vi) {
                         ml.vertices[vi].pos       = cm.positions[vi];
@@ -7308,7 +7337,7 @@ int main(int argc, char** argv) {
                         rootFileLastWrite     = wt;
                         rootFileLastSize      = sz;
                         rootFileExternalDirty = true;
-                        statusBanner          = "External change detected: " + currentFilePath.filename().string() + " (use scene.file.reload)";
+                        statusBanner          = "External change detected: " + pathToUtf8(currentFilePath.filename()) + " (use scene.file.reload)";
                         editorUi.showToast("File modified on disk");
                     }
                 }
@@ -7617,21 +7646,12 @@ int main(int argc, char** argv) {
         const CameraParams* rtCamParams = (rtCamEnt.isValid() && scene.isAlive(rtCamEnt)) ? scene.cameraParams(rtCamEnt) : nullptr;
         auto resolvePaneUseDxr = [&](render::ShadingMode paneMode, bool isLookThroughPane) -> bool {
             bool want = render::isRenderShadingMode(paneMode) && pathTracer.isSupported();
-            if (rtCamParams) {
-                if (isLookThroughPane && lookThroughCamera) {
-                    if (rtCamParams->usePathTracer && pathTracer.isSupported()) {
-                        if (!rtCamParams->realtime) {
-                            want = false;
-                        } else if ((mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing) && !rtCamParams->realtimeDuringNav) {
-                            want = false;
-                        } else {
-                            want = true;
-                        }
-                    } else {
-                        want = false;
-                    }
-                } else if (want && rtCamParams->usePathTracer && !rtCamParams->realtimeDuringNav &&
-                           (mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing)) {
+            if (rtCamParams && pathTracer.isSupported()) {
+                if (!want && isLookThroughPane && lookThroughCamera && rtCamParams->usePathTracer && rtCamParams->realtime) {
+                    want = true;
+                }
+                if (want && rtCamParams->usePathTracer && !rtCamParams->realtimeDuringNav &&
+                    (mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing)) {
                     want = false;
                 }
             }
@@ -8002,7 +8022,7 @@ int main(int argc, char** argv) {
                             std::vector<u8> rgba;
                             const bool ok = uv_tools::renderUvTemplateRgba(assets.canonical[mi], 1024u, 1024u, rgba, false) &&
                                             render::VisBufRenderer::saveRgbaToPngFile(chosen, 1024u, 1024u, rgba);
-                            statusBanner = ok ? ("Exported 1024x1024 UV template: " + chosen.filename().string()) : "UV template export failed";
+                            statusBanner = ok ? ("Exported 1024x1024 UV template: " + pathToUtf8(chosen.filename())) : "UV template export failed";
                             editorUi.showToast(statusBanner);
                         }
                     }
@@ -8072,7 +8092,7 @@ int main(int argc, char** argv) {
                 } else {
                     writeBmpRgba(screenshotPath, mainTargets.width, mainTargets.height, rgba);
                 }
-                std::printf("Saved screenshot: %s\n", screenshotPath.string().c_str());
+                std::printf("Saved screenshot: %s\n", pathToUtf8(screenshotPath).c_str());
             }
             break;
         }
@@ -8102,5 +8122,6 @@ int main(int argc, char** argv) {
     renderer.shutdown();
     mainWin.destroy();
     dx12.shutdown();
+    streamline.shutdown();
     return 0;
 }

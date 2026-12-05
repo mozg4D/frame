@@ -332,6 +332,7 @@ struct EntitySnapshot {
     parametric::ParamSplineDesc paramSplineDesc{};
     plants::PlantParams        plantParams{};
     StockAssetParams           stockAssetParams{};
+    std::vector<u8>            opaqueObjectParams;
 };
 
 // Compact column-delta Undo/Redo record (stores only mutated transforms/pivots).

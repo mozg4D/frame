@@ -55,6 +55,7 @@ public:
 
     // Environment dome control: 0 = Default Studio, 1 = Off, 2 = Equirectangular HDRI/Image
     bool loadEnvironmentImage(const std::filesystem::path& path);
+    bool loadEnvironmentImageFromMemory(std::span<const u8> encodedBytes, const std::filesystem::path& cacheKey);
     void setEnvironmentMode(u32 mode);
     u32  environmentMode() const { return envMode_; }
     u32  envBindingWord() const;       // 0xFFFFFFFF = Default (DXR analytic dome), 0xFFFFFFFE = Off, else HDRI SRV

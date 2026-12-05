@@ -299,6 +299,7 @@ class FrameFieldsStore {
 public:
     void clear() {
         buckets_.clear();
+        order_.clear();
         ++globalRev_;
     }
 
@@ -325,13 +326,16 @@ public:
         }
         auto& map = buckets_[owner];
         auto it = map.find(entry.name);
-        const u64 curRev = (it != map.end()) ? it->second.revision : 0ull;
+        const bool isNew = (it == map.end());
+        const u64 curRev = !isNew ? it->second.revision : 0ull;
         if (expectedRevision != 0 && curRev != expectedRevision) {
             if (outError) *outError = "FrameField CAS revision mismatch";
             return false;
         }
         entry.revision = curRev + 1ull;
-        map[entry.name] = std::move(entry);
+        const std::string fieldName = entry.name;
+        map[fieldName] = std::move(entry);
+        if (isNew) order_.emplace_back(owner, fieldName);
         ++globalRev_;
         return true;
     }
@@ -340,6 +344,7 @@ public:
         auto it = buckets_.find(owner);
         if (it == buckets_.end()) return false;
         if (it->second.erase(name) == 0) return false;
+        std::erase_if(order_, [&](const auto& p) { return p.first == owner && p.second == name; });
         ++globalRev_;
         return true;
     }
@@ -348,9 +353,11 @@ public:
     const std::unordered_map<Guid128, std::unordered_map<std::string, FrameFieldEntry>, Guid128Hash>& all() const {
         return buckets_;
     }
+    const std::vector<std::pair<Guid128, std::string>>& order() const { return order_; }
 
 private:
     std::unordered_map<Guid128, std::unordered_map<std::string, FrameFieldEntry>, Guid128Hash> buckets_;
+    std::vector<std::pair<Guid128, std::string>> order_;
     u64 globalRev_ = 1;
 };
 
