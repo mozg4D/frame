@@ -44,7 +44,7 @@ public:
     static NormalMapPreset lookupNormalMapPreset(std::string_view pathHint);
     static bool generateDerivedNormalMapRgba8(const DecodedImageRgba8& colorImg,
                                               DecodedImageRgba8& outNormal,
-                                              f32 strength = 2.0f,
+                                              f32 strength = 3.0f,
                                               std::string_view pathHint = {});
 
     // Standalone Radiance .hdr (RGBE + RLE) decoder -> linear RGBA32F equirectangular environment
@@ -58,7 +58,7 @@ public:
     void setEnvironmentMode(u32 mode);
     u32  environmentMode() const { return envMode_; }
     u32  envBindingWord() const;       // 0xFFFFFFFF = Default (DXR analytic dome), 0xFFFFFFFE = Off, else HDRI SRV
-    u32  envVisBufBindingWord() const; // Uses GGX-prefiltered Studio HDRI in Default mode, 0xFFFFFFFE = Off, else HDRI SRV
+    u32  envVisBufBindingWord() const; // Studio SRV | 0x80000000, 0xFFFFFFFE = Off, else image HDRI SRV
     u64  envRevision() const { return envRevision_; }
     const std::filesystem::path& envImagePath() const { return envImagePath_; }
 
@@ -108,7 +108,12 @@ private:
     u64                   envRevision_ = 1u;
     std::filesystem::path envImagePath_;
     gpu::GpuTexture       envTex_;
-    gpu::GpuTexture       studioEnvTex_; // Built-in GGX-prefiltered Studio HDRI IBL!
+    gpu::GpuTexture       studioEnvTex_; // Built-in GGX-prefiltered Studio dome and panels
+    gpu::GpuTexture       studioAmbientEnvTex_; // Same dome without panels when authored lights are present
+    bool                  studioHasUserLights_ = false;
+    u64                   studioLightRevision_ = 0;
+    u64                   studioVisibilityRevision_ = 0;
+    u64                   studioStructureRevision_ = 0;
 };
 
 } // namespace frame::render

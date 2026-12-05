@@ -1,4 +1,4 @@
-#include "common.slang"
+#include "visbuf_lighting.slang"
 
 // Hardware DXR 1.1 Inline RayQuery Path Tracer (SM 6.6 Bindless):
 // - Shares unified PBR GGX + Multi-Scatter + Smart Glass + Smart SSS math with web Frame (shared/frame_pbr.slang)
@@ -137,44 +137,41 @@ inline float3 evalStudioEnv(float3 dir, bool isPrimaryRay) {
     uint envWord = gFrame.bindless4.w;
     if (envWord == 0xFFFFFFFEu) {
         // Environment OFF: dark neutral backdrop, zero dome emission for indirect bounces
-        return isPrimaryRay ? float3(0.012f, 0.014f, 0.018f) : float3(0.0f, 0.0f, 0.0f);
+        return isPrimaryRay ? float3(0.005f, 0.005f, 0.005f) : float3(0.0f, 0.0f, 0.0f);
     }
     if (envWord < 0xFFFFFFFEu) {
-        Texture2D<float4> envTex = ResourceDescriptorHeap[envWord];
+        Texture2D<float4> envTex = ResourceDescriptorHeap[envWord & 0x7FFFFFFFu];
         float2 uv = float2(atan2(d.z, d.x) * (0.5f / FRAME_PI) + 0.5f,
                            acos(clamp(d.y, -1.0f, 1.0f)) * FRAME_INV_PI);
-        float3 hdr = envTex.SampleLevel(gSampLinearWrap, uv, isPrimaryRay ? 0.0f : 1.0f).rgb;
+        float3 hdr = envTex.SampleLevel(gSampLinearWrap, uv, 0.0f).rgb;
         return max(hdr, float3(0.0f, 0.0f, 0.0f));
     }
-    if (isPrimaryRay) {
-        // Linear studio backdrop matching Frame viewport's clean neutral dark gradient
-        float t = saturate(0.5f - d.y * 0.75f);
-        float3 topLin = float3(0.030f, 0.035f, 0.044f);
-        float3 botLin = float3(0.015f, 0.018f, 0.024f);
-        return lerp(topLin, botLin, t);
+    // Same linear sky/ground and four soft panels as FramePathTracer's environment.
+    float3 baseDome = d.y >= 0.0f
+        ? lerp(float3(0.30f, 0.31f, 0.32f), float3(0.22f, 0.27f, 0.35f), pow(d.y, 0.6f))
+        : lerp(float3(0.24f, 0.24f, 0.25f), float3(0.055f, 0.058f, 0.064f), pow(-d.y, 0.55f));
+    if (gFrame.bindless4.y == 0u) {
+        const float3 dirs[4] = {
+            normalize(float3(-1.0f, 0.85f, 0.2f)),
+            normalize(float3(0.75f, 0.65f, -0.45f)),
+            normalize(float3(0.2f, 0.72f, 0.95f)),
+            normalize(float3(-0.4f, 0.35f, -0.85f))
+        };
+        const float3 colors[4] = {
+            float3(1.05f, 1.01f, 0.95f), float3(0.92f, 0.97f, 1.06f),
+            float3(1.0f, 1.0f, 1.03f), float3(0.96f, 0.98f, 1.02f)
+        };
+        const float sharp[4] = {32.0f, 14.0f, 18.0f, 10.0f};
+        const float energy[4] = {0.95f, 0.55f, 0.62f, 0.32f};
+        [unroll]
+        for (uint panel = 0u; panel < 4u; ++panel) {
+            float cosine = dot(d, dirs[panel]);
+            if (cosine > 0.0f) {
+                float q = max(0.0f, sharp[panel] * (1.0f - cosine));
+                baseDome += colors[panel] * (exp(-q * q * 0.45f) * energy[panel]);
+            }
+        }
     }
-
-    // Soft studio dome for glossy & diffuse IBL reflections (Key overhead softbox, Cool rim strip, Ground bounce)
-    float hemi = saturate(d.y * 0.5f + 0.5f);
-    float3 baseDome = lerp(float3(0.08f, 0.09f, 0.11f), float3(0.42f, 0.46f, 0.54f), pow(hemi, 1.35f));
-
-    // Overhead studio softbox strip (creates crisp car hood/roof studio reflection lines!)
-    float overhead = smoothstep(0.62f, 0.86f, d.y) * smoothstep(0.55f, 0.18f, abs(d.z));
-    baseDome += float3(1.45f, 1.42f, 1.36f) * overhead;
-
-    // Warm key softbox lobe
-    const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
-    float keyLobe = pow(max(0.0f, dot(d, L0)), 28.0f);
-    baseDome += float3(2.40f, 2.30f, 2.15f) * keyLobe;
-
-    // Cool rim softbox lobe
-    const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
-    float rimLobe = pow(max(0.0f, dot(d, L1)), 18.0f);
-    baseDome += float3(0.95f, 1.12f, 1.48f) * rimLobe;
-
-    // Horizon studio bounce band
-    float horizon = exp(-abs(d.y) * 9.0f);
-    baseDome += float3(0.16f, 0.18f, 0.22f) * horizon;
     return baseDome;
 }
 
@@ -193,7 +190,7 @@ inline float2 ptCubeAxisUV(float3 p, float3 n, uint axis) {
 }
 
 inline float3 ptSrgbToLinear(float3 c) {
-    return pow(max(c, float3(0.0f, 0.0f, 0.0f)), float3(2.2f, 2.2f, 2.2f));
+    return srgbToLinear(c);
 }
 
 inline float ptMapChannel(float4 s, uint ch) {
@@ -231,6 +228,11 @@ struct HitSurface {
     float  sssRadiusMm;
     bool   frontFace;
     bool   alphaCutout;
+    bool   isCutoutMaterial;
+    float  sssThin;
+    float3 sssThinTint;
+    float3 sssExitPos;
+    float3 sssExitNg;
     FrameMaterialParams mat;
 };
 
@@ -292,6 +294,11 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
     s.alpha         = 1.0f;
     s.sssRadiusMm   = 1.0f;
     s.alphaCutout   = false;
+    s.isCutoutMaterial = false;
+    s.sssThin       = 0.0f;
+    s.sssThinTint   = float3(0.0f, 0.0f, 0.0f);
+    s.sssExitPos    = s.posGpu;
+    s.sssExitNg     = -s.geoN;
 
     uint resolvedMatId = kInvalidVisId;
     if (triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
@@ -312,6 +319,7 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
         s.mat.ior          = max(gm.opticalParams.x, 1.0f);
         s.mat.sss          = saturate(gm.opticalParams.y);
         s.sssRadiusMm      = max(gm.opticalParams.z, 0.05f);
+        s.isCutoutMaterial = gm.alphaNormalParams.x == 2.0f;
 
         float emmStrength = gm.baseColorAndEmissive.a;
         if (emmStrength > 0.0f) {
@@ -380,7 +388,7 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
                             float3 B = cross(s.shadingN, T) * (dot(cross(s.shadingN, T), bRaw) > 0.0f ? 1.0f : -1.0f);
                             float3 q = (nTex.SampleLevel(gSampLinearWrap, aUv, lod).rgb * 2.0f - 1.0f) *
                                        float3(1.0f, gm.alphaNormalParams.w, 1.0f);
-                            pertN = normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * q.z);
+                            pertN = normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * max(0.05f, q.z));
                         }
                     }
                 } else {
@@ -403,7 +411,7 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
                             if (dot(tang, tang) > 1e-18f) {
                                 float3 T = normalize(tang);
                                 float3 B = cross(s.shadingN, T) * (dot(cross(s.shadingN, T), bW) > 0.0f ? 1.0f : -1.0f);
-                                accN += normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * q.z) * wa;
+                                accN += normalize(T * (q.x * bumpStrength) + B * (q.y * bumpStrength) + s.shadingN * max(0.05f, q.z)) * wa;
                             } else {
                                 accN += s.shadingN * wa;
                             }
@@ -435,6 +443,53 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
     }
 
     return s;
+}
+
+// Match the Web ULP offset, with its millimetre constants converted to metres.
+// In particular, a fixed 0.3 mm offset must not skip the minimum 0.05 mm SSS radius.
+inline float3 ptOffsetRay(float3 p, float3 n) {
+    int3 offset = int3(n * 256.0f);
+    float3 shifted = float3(
+        asfloat(asint(p.x) + (p.x < 0.0f ? -offset.x : offset.x)),
+        asfloat(asint(p.y) + (p.y < 0.0f ? -offset.y : offset.y)),
+        asfloat(asint(p.z) + (p.z < 0.0f ? -offset.z : offset.z))
+    );
+    return float3(
+        abs(p.x) < 0.00003125f ? p.x + 1.5258789e-8f * n.x : shifted.x,
+        abs(p.y) < 0.00003125f ? p.y + 1.5258789e-8f * n.y : shifted.y,
+        abs(p.z) < 0.00003125f ? p.z + 1.5258789e-8f * n.z : shifted.z
+    );
+}
+
+struct InstanceSurfaceHit {
+    bool hit;
+    float distance;
+    uint primitive;
+    float2 bary;
+};
+
+inline InstanceSurfaceHit traceInstanceSurface(RaytracingAccelerationStructure tlas, uint instanceId, RayDesc ray) {
+    // The host exposes a TLAS. Force candidate callbacks even for opaque BLAS
+    // geometry, and reject foreign instances before they can become closest hits.
+    // ACCEPT_FIRST_HIT is deliberately absent: thickness needs the nearest wall.
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(tlas, RAY_FLAG_NONE, 0xFFu, ray);
+    while (query.Proceed()) {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            query.CandidateInstanceID() == instanceId) {
+            // Match Web traceInstance's alpha test before a candidate can bound
+            // traversal: a masked texel is a hole, not a measured SSS exit.
+            HitSurface candidateSurface = resolveHitSurface(instanceId, query.CandidatePrimitiveIndex(),
+                query.CandidateTriangleBarycentrics(), ray.Direction, 0u);
+            if (!candidateSurface.alphaCutout) query.CommitNonOpaqueTriangleHit();
+        }
+    }
+    InstanceSurfaceHit result;
+    result.hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    result.distance = result.hit ? query.CommittedRayT() : ray.TMax;
+    result.primitive = result.hit ? query.CommittedPrimitiveIndex() : 0u;
+    result.bary = result.hit ? query.CommittedTriangleBarycentrics() : float2(0.0f, 0.0f);
+    return result;
 }
 
 // --- Shadow visibility ray with Smart Glass translucent transmission attenuation ---
@@ -491,6 +546,44 @@ inline float3 jitterLightDir(float3 L, float coneSin, inout uint rng) {
     return normalize(L + T * (r * cos(phi)) + B * (r * sin(phi)));
 }
 
+// Reuse the shared GGX BRDF, with the path tracer's measured thin/volume split.
+// The raster BRDF has no thickness query; its half-weight sheet approximation
+// must not supply backlighting through an arbitrarily thick closed object.
+inline float3 evalSurfaceBrdfDirect(HitSurface s, float3 V, float3 L) {
+    if (!s.frontFace && s.mat.isClosed && s.mat.transmission > 0.0f) {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    float nv = max(1e-4f, dot(s.shadingN, V));
+    float nl = dot(s.shadingN, L);
+    float r0 = (s.mat.ior - 1.0f) / max(1e-4f, s.mat.ior + 1.0f);
+    float3 f0 = lerp(float3(r0 * r0, r0 * r0, r0 * r0), s.mat.base, s.mat.metal);
+    float diffWeight = (1.0f - s.mat.metal) * (1.0f - s.mat.transmission);
+    if (nl <= 0.0f) {
+        float nlBack = max(0.0f, dot(s.sssExitNg, L));
+        if (s.sssThin > 0.0f && diffWeight > 0.0f && dot(s.geoN, L) <= 0.0f) {
+            return (1.0f - fresnelSchlick(nv, f0)) * s.sssThinTint *
+                   (diffWeight * s.sssThin * FRAME_INV_PI * nlBack);
+        }
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+    if (dot(s.geoN, L) <= 0.0f) return float3(0.0f, 0.0f, 0.0f);
+
+    FrameMaterialParams surface = s.mat;
+    surface.sss = 0.0f;
+    float3 brdf = evalBrdfDirect(surface, s.shadingN, V, L);
+    float sssWeight = s.sssThin > 0.0f ? s.sssThin : s.mat.sss * (1.0f - s.mat.metal);
+    if (sssWeight > 0.0f) {
+        float vh = max(0.0f, dot(V, normalize(V + L)));
+        float3 F = fresnelSchlick(vh, f0);
+        if (s.mat.transmission > 0.0f) {
+            float fg = evalSmartGlassFresnel(vh, s.mat.ior, s.frontFace, s.mat.isClosed);
+            F = lerp(float3(fg, fg, fg), fresnelSchlick(vh, s.mat.base), s.mat.metal);
+        }
+        brdf -= (1.0f - F) * s.mat.base * (diffWeight * sssWeight * FRAME_INV_PI * nl);
+    }
+    return max(brdf, float3(0.0f, 0.0f, 0.0f));
+}
+
 // --- Direct Light Sampling (Dynamic Scene Lights when present, else 3-point Studio NEE) ---
 inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, float3 V, float3 offsetOrigin, inout uint rng) {
     uint lightCount = min(gFrame.bindless4.y, 16u);
@@ -516,44 +609,56 @@ inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, 
             maxT  = max(dist - 2e-3f, 1e-4f);
             atten = rcp(1.0f + dist * dist * 0.25f);
         }
-        float3 brdf = evalBrdfDirect(s.mat, s.shadingN, V, L);
+        float3 brdf = evalSurfaceBrdfDirect(s, V, L);
         if (max(brdf.x, max(brdf.y, brdf.z)) <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
         bool isBack = dot(s.shadingN, L) < 0.0f;
-        float3 shadowOrig = isBack ? (s.posGpu - s.geoN * 5e-4f) : offsetOrigin;
+        float3 shadowOrig = isBack ? ptOffsetRay(s.sssExitPos, s.sssExitNg) : offsetOrigin;
         float3 vis = traceShadowVisibility(tlas, shadowOrig, L, maxT);
         return brdf * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten) * vis / pdfL;
     }
 
-    const float3 L0 = normalize(float3( 0.55f,  0.78f,  0.42f));
-    const float3 C0 = float3(2.45f, 2.36f, 2.24f);
-    const float3 L1 = normalize(float3(-0.72f,  0.35f, -0.58f));
-    const float3 C1 = float3(0.92f, 1.08f, 1.40f);
-    const float3 L2 = normalize(float3( 0.10f, -0.85f,  0.45f));
-    const float3 C2 = float3(0.28f, 0.31f, 0.36f);
+    uint envWord = gFrame.bindless4.w;
+    bool studio = envWord == 0xFFFFFFFFu ||
+                  (envWord < 0xFFFFFFFEu && (envWord & 0x80000000u) != 0u);
+    if (!studio) return float3(0.0f, 0.0f, 0.0f);
+
+    const float3 L0 = normalize(float3(-1.0f, 0.85f, 0.2f));
+    const float3 C0 = float3(1.05f, 1.01f, 0.95f) * 2.85f;
+    const float3 L1 = normalize(float3(0.75f, 0.65f, -0.45f));
+    const float3 C1 = float3(0.92f, 0.97f, 1.06f) * 1.25f;
+    const float3 L2 = normalize(float3(0.2f, 0.72f, 0.95f));
+    const float3 C2 = float3(1.0f, 1.0f, 1.03f) * 1.45f;
 
     // Pick 1 of the 3 lights weighted by luminance (keeps 1 shadow ray per bounce -> blazing fast!)
-    float p0 = 0.65f;
-    float p1 = 0.25f;
-    float p2 = 0.10f;
+    float totalPower = frameLuminance(C0 + C1 + C2);
+    float p0 = frameLuminance(C0) / totalPower;
+    float p1 = frameLuminance(C1) / totalPower;
+    float p2 = frameLuminance(C2) / totalPower;
     float u  = rand01(rng);
 
     float3 baseL = L0;
     float3 colL  = C0;
     float  pdfL  = p0;
-    float  cone  = 0.14f; // Soft studio softbox penumbra!
+    float  halfAngle = 6.5f * (FRAME_PI / 180.0f);
     if (u >= p0 && u < p0 + p1) {
-        baseL = L1; colL = C1; pdfL = p1; cone = 0.18f;
+        baseL = L1; colL = C1; pdfL = p1; halfAngle = 22.0f * (FRAME_PI / 180.0f);
     } else if (u >= p0 + p1) {
-        baseL = L2; colL = C2; pdfL = p2; cone = 0.22f;
+        baseL = L2; colL = C2; pdfL = p2; halfAngle = 18.0f * (FRAME_PI / 180.0f);
     }
 
-    float3 L = jitterLightDir(baseL, cone, rng);
-    float3 brdf = evalBrdfDirect(s.mat, s.shadingN, V, L);
+    // Both radiance and directional PDF divide by the disk's solid angle.
+    float3 T, B;
+    buildOrthonormalBasis(baseL, T, B);
+    float cosTheta = lerp(cos(halfAngle), 1.0f, rand01(rng));
+    float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
+    float phi = 2.0f * FRAME_PI * rand01(rng);
+    float3 L = normalize(baseL * cosTheta + T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta));
+    float3 brdf = evalSurfaceBrdfDirect(s, V, L);
     if (max(brdf.x, max(brdf.y, brdf.z)) <= 1e-6f) return float3(0.0f, 0.0f, 0.0f);
 
     // Flip shadow ray origin to back side for Smart SSS backside illumination
     bool isBack = dot(s.shadingN, L) < 0.0f;
-    float3 shadowOrig = isBack ? (s.posGpu - s.geoN * 5e-4f) : offsetOrigin;
+    float3 shadowOrig = isBack ? ptOffsetRay(s.sssExitPos, s.sssExitNg) : offsetOrigin;
     float3 vis = traceShadowVisibility(tlas, shadowOrig, L, 1e5f);
     return brdf * colL * vis / pdfL;
 }
@@ -626,7 +731,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
             RayDesc ray;
             ray.Origin    = rayOrig;
             ray.Direction = rayDir;
-            ray.TMin      = (bounce == 0) ? gFrame.cameraOffsetGpuOrigin.w * 0.5f : 2e-4f;
+            ray.TMin      = (bounce == 0) ? gFrame.cameraOffsetGpuOrigin.w * 0.5f : 0.0f;
             ray.TMax      = 1e5f;
 
             RayQuery<RAY_FLAG_NONE> q;
@@ -635,7 +740,10 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
 
             if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
                 // Optional subtle studio shadow-catcher ground plane at Y = 0 (only when camera is above Y = 0)
-                if (bounce == 0 && groundOn && gFrame.cameraWorldPosFrac.y > 0.01f && rayDir.y < -1e-4f) {
+                if (bounce == 0 && groundOn &&
+                    (gFrame.bindless4.y > 0u || gFrame.bindless4.w == 0xFFFFFFFFu ||
+                     (gFrame.bindless4.w < 0xFFFFFFFEu && (gFrame.bindless4.w & 0x80000000u) != 0u)) &&
+                    gFrame.cameraWorldPosFrac.y > 0.01f && rayDir.y < -1e-4f) {
                     float tFloor = -gFrame.cameraWorldPosFrac.y / rayDir.y;
                     if (tFloor > 0.01f && tFloor < 250.0f) {
                         float3 hitGpu = rayOrig + rayDir * tFloor;
@@ -644,7 +752,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                         radialFade *= radialFade;
                         if (radialFade > 0.005f) {
                             // Trace soft shadow ray toward active scene light (or default studio key light) for crisp contact shadow!
-                            float3 Lkey = jitterLightDir(normalize(float3(0.55f, 0.78f, 0.42f)), 0.16f, rng);
+                            float3 Lkey = jitterLightDir(normalize(float3(-1.0f, 0.85f, 0.2f)), sin(6.5f * (FRAME_PI / 180.0f)), rng);
                             float  shadowMaxT = 500.0f;
                             uint   lCnt = min(gFrame.bindless4.y, 16u);
                             if (lCnt > 0u && gFrame.bindless4.x != kInvalidVisId) {
@@ -712,7 +820,9 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
 
             float hitT = q.CommittedRayT();
             if (insideGlass) {
-                throughput *= evalSmartGlassAbsorption(glassTint, hitT * 1000.0f, 0.004f);
+                // GPU rays are in metres; the shared physical absorption rate is per mm.
+                float3 absorb = -log(max(glassTint, float3(0.02f, 0.02f, 0.02f))) * (hitT * 1000.0f * 0.004f);
+                throughput *= exp(-absorb);
             }
             if (trackSpecHit && sIdx == 0u) {
                 gbSpecDist = hitT;
@@ -728,7 +838,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
 
             // Transparent alpha cutout skip (foliage/decals) without burning bounce depth
             if (surf.alphaCutout && cutoutSkips < 4u) {
-                rayOrig = surf.posGpu + rayDir * 3e-4f;
+                rayOrig = ptOffsetRay(surf.posGpu, rayDir);
                 ++cutoutSkips;
                 --bounce;
                 continue;
@@ -760,15 +870,44 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
             // Emissive contribution
             radiance += throughput * surf.emissive;
 
-            // Surface bias scaled smoothly by world distance to prevent self-intersection acne
-            float bias = max(3e-4f, hitT * 1.5e-4f);
-            float3 posFront = surf.posGpu + surf.geoN * bias;
-            float3 posBack  = surf.posGpu - surf.geoN * bias;
+            // ULP offsets keep sub-millimetre walls reachable by secondary rays.
+            float3 posFront = ptOffsetRay(surf.posGpu, surf.geoN);
+            float3 posBack  = ptOffsetRay(surf.posGpu, -surf.geoN);
+
+            // Thin/open materials need no query. Closed solids measure the nearest
+            // wall of this instance within 2.5 mean free paths (radii are in mm).
+            if (surf.mat.sss > 0.0f && surf.mat.metal < 0.99f && surf.mat.transmission < 0.999f) {
+                bool isThinOrOpen = surf.isCutoutMaterial || !surf.mat.isClosed;
+                bool hasExit = isThinOrOpen;
+                float wallDistMm = 0.0f;
+                if (!isThinOrOpen) {
+                    RayDesc sssRay;
+                    sssRay.Origin = ptOffsetRay(surf.posGpu, -surf.geoN);
+                    sssRay.Direction = -surf.geoN;
+                    sssRay.TMin = 0.0f;
+                    sssRay.TMax = max(0.05f, surf.sssRadiusMm) * 0.001f * 2.5f;
+                    InstanceSurfaceHit wall = traceInstanceSurface(tlas, q.CommittedInstanceID(), sssRay);
+                    if (wall.hit) {
+                        HitSurface exitSurface = resolveHitSurface(q.CommittedInstanceID(), wall.primitive, wall.bary, sssRay.Direction, uint(bounce));
+                        if (!exitSurface.frontFace) {
+                            wallDistMm = wall.distance * 1000.0f;
+                            surf.sssExitPos = exitSurface.posGpu;
+                            surf.sssExitNg = -exitSurface.geoN;
+                            hasExit = true;
+                        }
+                    }
+                }
+                SmartSssResult sssRes = evalSmartSssSlab(surf.mat.base, surf.mat.sss, surf.mat.metal, wallDistMm, surf.sssRadiusMm, isThinOrOpen);
+                if (hasExit) {
+                    surf.sssThin = sssRes.thinWeight;
+                    surf.sssThinTint = sssRes.thinTint;
+                }
+            }
 
             // 1. Smart Glass Branch (transmission > 0.01)
             if (surf.mat.transmission > 0.01f && rand01(rng) < surf.mat.transmission) {
-                float alpha = max(0.002f, surf.mat.rough * surf.mat.rough);
-                float3 H = (surf.mat.rough < 0.05f)
+                float alpha = max(0.0004f, surf.mat.rough * surf.mat.rough);
+                float3 H = (surf.mat.rough < 0.03f)
                     ? surf.shadingN
                     : sampleGgxVndf(surf.shadingN, V, alpha, rand01(rng), rand01(rng));
                 float vh = max(dot(V, H), 1e-4f);
@@ -787,11 +926,11 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                 } else if (!surf.mat.isClosed) {
                     // Thin open sheet (car windows / windshields): double-interface undistorted transmission!
                     float3 Tdir = rayDir;
-                    if (surf.mat.rough > 0.05f) {
-                        float p;
-                        Tdir = normalize(lerp(rayDir, -sampleCosineHemisphere(surf.shadingN, rand01(rng), rand01(rng), p), surf.mat.rough * 0.45f));
+                    if (surf.mat.rough >= 0.03f && surf.mat.ior > 1.001f) {
+                        float3 candidate = normalize(rayDir - (H - surf.shadingN) * min(1.5f, surf.mat.ior - 1.0f));
+                        if (dot(candidate, -surf.geoN) > 0.01f) Tdir = candidate;
                     }
-                    throughput *= lerp(float3(1.0f, 1.0f, 1.0f), surf.mat.base, 0.30f);
+                    throughput *= lerp(float3(1.0f, 1.0f, 1.0f), surf.mat.base, 0.35f);
                     rayOrig = posBack;
                     rayDir  = Tdir;
                 } else {
@@ -815,39 +954,14 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
             // 2. Direct Lighting (NEE with soft studio shadows + Smart SSS backside)
             radiance += throughput * evalStudioNEE(tlas, surf, V, posFront, rng);
 
-            // 3. Smart SSS Local-BLAS Thickness Probe on Closed Solids (skin / wax / translucent plastics)
-            if (surf.mat.sss > 0.05f && surf.mat.metal < 0.5f && bounce < 2) {
-                float wallDistMm = 0.0f;
-                if (surf.mat.isClosed) {
-                    RayDesc sssRay;
-                    sssRay.Origin    = posBack;
-                    sssRay.Direction = -surf.geoN;
-                    sssRay.TMin      = 1e-4f;
-                    sssRay.TMax      = max(surf.sssRadiusMm * 0.008f, 0.05f);
-                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
-                    sq.TraceRayInline(tlas, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, sssRay);
-                    while (sq.Proceed()) { }
-                    wallDistMm = (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? (sq.CommittedRayT() * 1000.0f) : (surf.sssRadiusMm * 6.0f);
-                }
-                SmartSssResult sssRes = evalSmartSssSlab(surf.mat.base, surf.mat.sss, surf.mat.metal, wallDistMm, surf.sssRadiusMm, !surf.mat.isClosed);
-                if (sssRes.thinWeight > 0.01f && rand01(rng) < sssRes.thinWeight) {
-                    float pdfBack;
-                    float3 backDir = sampleCosineHemisphere(-surf.shadingN, rand01(rng), rand01(rng), pdfBack);
-                    throughput *= sssRes.thinTint;
-                    rayOrig = posBack;
-                    rayDir  = backDir;
-                    continue;
-                }
-            }
-
-            // 4. Indirect BSDF Bounce (GGX VNDF Specular vs Cosine Diffuse)
+            // 3. Indirect BSDF Bounce (GGX VNDF Specular vs Diffuse/Smart SSS)
             float3 Fv = fresnelSchlick(NdotV, F0);
             float  specLuma = frameLuminance(Fv);
             float  diffLuma = frameLuminance(surf.mat.base * (1.0f - surf.mat.metal)) * (1.0f - specLuma);
             float  specProb = clamp(specLuma / max(specLuma + diffLuma, 1e-5f), 0.06f, 0.95f);
 
             if (rand01(rng) < specProb) {
-                float  alpha = max(0.0016f, surf.mat.rough * surf.mat.rough);
+                float  alpha = max(0.0004f, surf.mat.rough * surf.mat.rough);
                 float3 H = sampleGgxVndf(surf.shadingN, V, alpha, rand01(rng), rand01(rng));
                 float3 L = reflect(-V, H);
                 float  nl = dot(surf.shadingN, L);
@@ -863,14 +977,74 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                 rayDir  = normalize(L);
                 if (bounce == 0) trackSpecHit = true;
             } else {
-                float  pdfDiff;
-                float3 L = sampleCosineHemisphere(surf.shadingN, rand01(rng), rand01(rng), pdfDiff);
-                if (dot(surf.geoN, L) <= 0.0f) break;
-                float3 H = normalize(V + L);
-                float3 F = fresnelSchlick(max(dot(V, H), 0.0f), F0);
-                throughput *= ((1.0f - F) * surf.mat.base * (1.0f - surf.mat.metal) * surf.ao) / (1.0f - specProb);
-                rayOrig = posFront;
-                rayDir  = L;
+                float3 bodyWeight = (1.0f - Fv) * ((1.0f - surf.mat.metal) * surf.ao / (1.0f - specProb));
+                if (surf.sssThin > 0.0f && rand01(rng) < surf.sssThin) {
+                    float pdfBack;
+                    throughput *= bodyWeight * surf.sssThinTint;
+                    rayOrig = ptOffsetRay(surf.sssExitPos, surf.sssExitNg);
+                    rayDir = sampleCosineHemisphere(surf.sssExitNg, rand01(rng), rand01(rng), pdfBack);
+                } else if (surf.sssThin <= 0.0f && surf.mat.sss > 0.0f &&
+                           rand01(rng) < surf.mat.sss * (1.0f - surf.mat.metal)) {
+                    // Bounded volumetric random walk. Every segment is scoped to
+                    // the original instance, including overlapping objects.
+                    float pdfIn;
+                    float3 volumeWalkPos = ptOffsetRay(surf.posGpu, -surf.geoN);
+                    float3 volumeWalkDir = sampleCosineHemisphere(-surf.shadingN, rand01(rng), rand01(rng), pdfIn);
+                    float3 walkTint = surf.mat.base;
+                    float3 stepAlbedo = lerp(float3(0.92f, 0.92f, 0.92f), sqrt(max(surf.mat.base, float3(0.02f, 0.02f, 0.02f))), 0.35f);
+                    float mfpMeters = max(0.05f, surf.sssRadiusMm) * 0.001f;
+                    float3 exitPos = surf.posGpu;
+                    float3 exitNg = surf.geoN;
+                    float3 exitN = surf.shadingN;
+                    for (uint step = 0u; step < 6u; ++step) {
+                        float distance = -log(max(1e-4f, 1.0f - rand01(rng))) * mfpMeters;
+                        RayDesc walkRay;
+                        walkRay.Origin = volumeWalkPos;
+                        walkRay.Direction = volumeWalkDir;
+                        walkRay.TMin = 0.0f;
+                        walkRay.TMax = distance;
+                        InstanceSurfaceHit walkHit = traceInstanceSurface(tlas, q.CommittedInstanceID(), walkRay);
+                        if (walkHit.hit) {
+                            HitSurface wallSurface = resolveHitSurface(q.CommittedInstanceID(), walkHit.primitive, walkHit.bary, volumeWalkDir, uint(bounce));
+                            exitPos = wallSurface.posGpu;
+                            exitNg = -wallSurface.geoN;
+                            exitN = exitNg;
+                            break;
+                        }
+                        volumeWalkPos += volumeWalkDir * distance;
+                        float cz = 1.0f - 2.0f * rand01(rng);
+                        float sz = sqrt(max(0.0f, 1.0f - cz * cz));
+                        float phi = 2.0f * FRAME_PI * rand01(rng);
+                        volumeWalkDir = float3(sz * cos(phi), sz * sin(phi), cz);
+                        walkTint *= stepAlbedo;
+                    }
+                    // If the six-step budget expires, emerge at the original
+                    // front surface with the accumulated tint, as in Web Frame.
+                    throughput *= bodyWeight * walkTint;
+                    HitSurface exitSurface = surf;
+                    exitSurface.posGpu = exitPos;
+                    exitSurface.geoN = exitNg;
+                    exitSurface.shadingN = exitN;
+                    exitSurface.frontFace = true;
+                    exitSurface.mat.base = float3(1.0f, 1.0f, 1.0f);
+                    exitSurface.mat.rough = 1.0f;
+                    exitSurface.mat.metal = 0.0f;
+                    exitSurface.mat.transmission = 0.0f;
+                    exitSurface.mat.ior = 1.0f;
+                    exitSurface.mat.sss = 0.0f;
+                    exitSurface.sssThin = 0.0f;
+                    rayOrig = ptOffsetRay(exitPos, exitNg);
+                    radiance += throughput * evalStudioNEE(tlas, exitSurface, exitN, rayOrig, rng);
+                    float pdfOut;
+                    rayDir = sampleCosineHemisphere(exitN, rand01(rng), rand01(rng), pdfOut);
+                } else {
+                    float pdfDiff;
+                    float3 L = sampleCosineHemisphere(surf.shadingN, rand01(rng), rand01(rng), pdfDiff);
+                    if (dot(surf.geoN, L) <= 0.0f) break;
+                    throughput *= bodyWeight * surf.mat.base;
+                    rayOrig = posFront;
+                    rayDir = L;
+                }
             }
 
             // Clamp secondary fireflies gently so DLSS-RR & progressive accumulation stay silky smooth

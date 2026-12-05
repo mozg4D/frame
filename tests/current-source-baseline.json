@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 05 dec 20:16",
+  "version": "2026 05 dec 22:55",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -543,16 +543,24 @@
       "plugins/rf/tests/authoring.mjs",
       "plugins/rf/tests/native-helpers.mjs",
       "plugins/rf/tests/index.mjs"
+    ],
+    "materials-lighting": [
+      "index.html",
+      "frame-sw.js",
+      "native/src/render/material_system.hpp",
+      "native/src/render/material_system.cpp",
+      "native/shaders/visbuf_lighting.slang",
+      "native/shaders/dxr_pathtrace.slang"
     ]
   },
   "files": {
     "frame-sw.js": {
       "bytes": 6021,
-      "sha256": "112e8857f7908435a6c2454c656a3f6dc59d6bad28a1b2e0d344975c01f816f3"
+      "sha256": "c0ebadb9ce09960d4aae10f1048335c479835e8154bde0141fc5cb100cc749b9"
     },
     "index.html": {
-      "bytes": 4876961,
-      "sha256": "a64ae7ee26638a829e1db45a9f81a12c66bae3d91239f98732f1bdf72dc08b6c"
+      "bytes": 4886064,
+      "sha256": "9b6518313f32e9ebf1d6ff9eb71051bd6a4dc64fc1839d2da330ab56bc441d1d"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -1557,6 +1565,22 @@
     "plugins/rf/tests/index.mjs": {
       "bytes": 19374,
       "sha256": "eca2517a6ea7f8eee4ecf8f7533f96a3a6b4b30cd5b48e8671aa243d7a8620e4"
+    },
+    "native/shaders/dxr_pathtrace.slang": {
+      "bytes": 53890,
+      "sha256": "8543348a983838b9c85ea775be36191a273ec0363af1b614b6a5635c96bfffbf"
+    },
+    "native/shaders/visbuf_lighting.slang": {
+      "bytes": 9346,
+      "sha256": "cfeeb18d9605cb3c73d6afabeef9e4971025d14cd4d3bee4cbf2bee6163b8016"
+    },
+    "native/src/render/material_system.cpp": {
+      "bytes": 59613,
+      "sha256": "e8a1c8c05a53e78d169ea3dc3aba85d5ebef6d195bd097908369e9e77d4c16ef"
+    },
+    "native/src/render/material_system.hpp": {
+      "bytes": 6074,
+      "sha256": "98e99d586d87644eaeb7ad838e43fd4a2957b7fdfe58354aa7a759510ceab96a"
     }
   },
   "sourceBindingRefreshes": [
