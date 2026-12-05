@@ -9,6 +9,7 @@
 #include "geometry/mesh_edit.hpp"
 #include "geometry/primitives.hpp"
 #include "geometry/procedural_plants.hpp"
+#include "geometry/quad_spline_patch.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/uv_tools.hpp"
@@ -2319,6 +2320,74 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             scene.markCadDirty();
             scene.selectSingle(pid);
             return {true, "Converted mesh to SplinePatch", pid};
+        });
+
+    bus.registerCommand(
+        {"mesh.toQuadSplinePatch",
+         "Multi-resolution Instant-Meshes quad remesh + BVH cubic Bezier refit into native SplinePatch (1 Undo)",
+         {{"id", ArgType::EntityId, true},
+          {"targetCells", ArgType::Int, false},
+          {"creaseAngle", ArgType::Double, false},
+          {"mode", ArgType::String, false},
+          {"subdiv", ArgType::Int, false}}},
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            const u32 slot = scene.toDense(id);
+            const u32 mi   = scene.meshIndices()[slot];
+            if (mi >= meshes->size() || (*meshes)[mi].indices.size() < 3u)
+                return {false, "Entity has no polygon mesh"};
+            cad::QuadSplinePatchParams qp{};
+            if (const auto* tc = CommandBus::getArg<i64>(args, "targetCells")) {
+                qp.targetCells = static_cast<u32>(std::clamp<i64>(*tc, 6, 6000));
+            }
+            if (const auto* ca = CommandBus::getArg<f64>(args, "creaseAngle")) {
+                qp.creaseAngleDeg = static_cast<f32>(std::clamp(*ca, 5.0, 175.0));
+            } else {
+                qp.creaseAngleDeg = std::clamp((*meshes)[mi].creaseAngleDeg, 5.0f, 175.0f);
+            }
+            if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
+                qp.organicMode = (toLowerCopy(*m) != "cad");
+            }
+            if (const auto* sd = CommandBus::getArg<i64>(args, "subdiv")) {
+                qp.subdiv = static_cast<u32>(std::clamp<i64>(*sd, 2, 16));
+            } else {
+                qp.subdiv = (qp.targetCells > 500u) ? 4u : 6u;
+            }
+            SplineCageData cage{};
+            cad::QuadSplinePatchStats stats{};
+            std::string err;
+            JobSystem jobs;
+            if (!cad::convertMeshToQuadSplinePatch((*meshes)[mi], qp, cage, &jobs, &stats, &err)) {
+                return {false, err.empty() ? "Quad SplinePatch failed" : err};
+            }
+            EntityCreateDesc d{};
+            d.name                      = scene.names()[slot] + "_QuadPatch";
+            d.kind                      = EntityKind::SplinePatch;
+            d.parent                    = scene.parentOf(id);
+            d.local                     = scene.localTransforms()[slot];
+            d.pivot                     = scene.localPivots()[slot];
+            d.materialId                = scene.materialIds()[slot];
+            d.colorRgba8                = scene.colors()[slot];
+            d.splineData.cage           = std::move(cage);
+            d.splineData.isSurfacePatch = true;
+            d.splineData.subdiv         = qp.subdiv;
+            d.splinePatchParams.mode    = qp.organicMode ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+            d.splinePatchParams.subdiv  = qp.subdiv;
+            d.splinePatchParams.autoLod = false;
+            d.localSphere               = spline_edit::computeCageSphere(d.splineData.cage);
+            const EntityId pid = scene.createEntityWithUndo(d, "To Quad Spline Patch");
+            scene.markCadDirty();
+            scene.selectSingle(pid);
+            std::ostringstream oss;
+            oss << "{\"cells\":" << stats.outCells
+                << ",\"vertices\":" << stats.outVerts
+                << ",\"segments\":" << stats.outSegments
+                << ",\"inputTris\":" << stats.inputTris
+                << ",\"proxyTris\":" << stats.proxyTris
+                << ",\"meanFitError\":" << stats.meanFitError
+                << ",\"elapsedMs\":" << stats.elapsedMs << "}";
+            return {true, oss.str(), pid};
         });
 
     bus.registerCommand(

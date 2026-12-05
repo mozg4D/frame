@@ -138,9 +138,10 @@ private:
 };
 
 struct Dx12InitOptions {
-    bool              enableDebugLayer    = false;
-    bool              enableGpuValidation = false;
-    StreamlineBridge* streamline          = nullptr; // Optional: already initEarly()'d Streamline bridge
+    bool                  enableDebugLayer    = false;
+    bool                  enableGpuValidation = false;
+    StreamlineBridge*     streamline          = nullptr; // Optional: already initEarly()'d Streamline bridge
+    std::filesystem::path agilitySdkDir;                 // Optional: absolute dir containing Agility SDK 621 D3D12Core.dll
 };
 
 class Dx12Context {
@@ -237,6 +238,7 @@ private:
     ComPtr<IDXGIFactory7>        factory_;
     ComPtr<IDXGIFactory7>        proxyFactory_;
     ComPtr<IDXGIAdapter4>        adapter_;
+    ComPtr<ID3D12DeviceFactory>  deviceFactory_;
     ComPtr<ID3D12Device10>       device_;
     ComPtr<ID3D12Device>         proxyDevice_;
     StreamlineBridge*            streamline_ = nullptr;

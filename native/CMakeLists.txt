@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.28)
+cmake_policy(SET CMP0091 NEW)
 project(FrameNative VERSION 0.1.0 LANGUAGES C CXX)
+
+option(FRAME_STATIC_CRT "Link MSVC static runtime (/MT) for zero-dependency single-file Frame.exe" OFF)
+if(FRAME_STATIC_CRT)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -101,6 +107,7 @@ endif()
 
 add_library(frame_core STATIC
     src/core/job_system.cpp
+    src/io/gzip_codec.cpp
 )
 target_include_directories(frame_core PUBLIC src)
 target_link_libraries(frame_core PUBLIC frame_compile_opts)
@@ -114,6 +121,7 @@ add_library(frame_geometry STATIC
     src/geometry/mesh_unite.cpp
     src/geometry/primitives.cpp
     src/geometry/procedural_plants.cpp
+    src/geometry/quad_spline_patch.cpp
     src/geometry/retopology.cpp
     src/geometry/rmf_ribbon_plan.cpp
     src/geometry/spline_edit.cpp
@@ -136,7 +144,6 @@ add_library(frame_io STATIC
     src/io/extra_io.cpp
     src/io/file_instance.cpp
     src/io/gltf_io.cpp
-    src/io/gzip_codec.cpp
     src/io/hash_codec.cpp
     src/io/mesh_io.cpp
     src/io/step_io.cpp
@@ -161,6 +168,7 @@ target_link_libraries(frame_editor PUBLIC frame_core frame_scene frame_geometry 
 
 add_library(frame_gpu STATIC
     src/gpu/dx12_context.cpp
+    src/gpu/embedded_bundle.cpp
     src/gpu/streamline_bridge.cpp
     src/gpu/win32_window.cpp
 )
@@ -338,12 +346,45 @@ function(frame_deploy_runtime_dlls TARGET_NAME)
 endfunction()
 
 # =============================================================================
+# Embedded Single-File Runtime Resource Bundle (Shaders + Agility 621 + Stock Assets + Icon)
+# =============================================================================
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+set(FRAME_BUNDLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/embedded_bundle")
+set(FRAME_BUNDLE_BIN "${FRAME_BUNDLE_DIR}/frame_bundle.bin")
+set(FRAME_BUNDLE_ICO "${FRAME_BUNDLE_DIR}/frame.ico")
+set(FRAME_BUNDLE_RC  "${FRAME_BUNDLE_DIR}/frame_bundle.rc")
+set(FRAME_NATIVE_RC_SRC "")
+if(Python3_Interpreter_FOUND)
+    add_custom_command(
+        OUTPUT "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+            --shaders "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+            --agility "${FRAME_AGILITY_DIR}/bin/x64"
+            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            --out-dir "${FRAME_BUNDLE_DIR}"
+        DEPENDS ${ALL_DXIL_SHADERS}
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+            "${FRAME_AGILITY_DIR}/bin/x64/D3D12Core.dll"
+            "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll"
+        COMMENT "Packing standalone embedded resource bundle (shaders + Agility SDK 621 + stock assets + icon)"
+        VERBATIM
+    )
+    add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
+    set(FRAME_NATIVE_RC_SRC "${FRAME_BUNDLE_RC}")
+endif()
+
+# =============================================================================
 # Executables
 # =============================================================================
 
 add_executable(frame_native
     src/app_frame/main.cpp
+    ${FRAME_NATIVE_RC_SRC}
 )
+if(TARGET frame_bundle_gen)
+    add_dependencies(frame_native frame_bundle_gen)
+endif()
 target_link_libraries(frame_native PRIVATE
     frame_render
     frame_ui

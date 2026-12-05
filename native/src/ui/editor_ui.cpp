@@ -140,6 +140,7 @@ constexpr u32 kActMorphInterpBase = 762u;   // 762..793 -> cycle pose interp Lin
 constexpr u32 kActMorphDelBase    = 794u;   // 794..825 -> delete morph pose 0..31
 constexpr u32 kActProgWidgetBase  = 830u;   // 830..925 -> 32 declarative SceneControl widgets (3 slots each: dec/act/inc)
 constexpr u32 kActMenuRecentBase  = 930u;   // 930..941 -> Recent Files MRU menu items
+constexpr u32 kActQuadPatchCellsBase = 950u; // 950..955 -> Quad SplinePatch target cell presets
 
 constexpr u32 kActNumEditBase     = 1000u;  // 1000 + NumericFieldId
 constexpr u32 kActNumScrubBase    = 1200u;  // 1200 + NumericFieldId
@@ -3480,9 +3481,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
 
             // -----------------------------------------------------------------
-            // TAB 6: Shaders (#shadersPanel — exact Curvature icon!)
+            // TAB 6: Shaders (#shadersPanel — exact Curvature icon + experimental Quad Patch!)
             // -----------------------------------------------------------------
             else if (activeTab_ == PanelTab::Shaders) {
+                BoxStyle col{};
+                col.dir  = FlexDir::Column;
+                col.padX = 4.0f;
+                col.padY = 4.0f;
+                col.gap  = 6.0f;
+                yoga.beginBox(col);
+
                 BoxStyle sg{};
                 sg.dir = FlexDir::Row;
                 yoga.beginBox(sg);
@@ -3496,6 +3504,35 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 ci.icon                = IconId::CurvatureShader;
                 yoga.beginBox(ci, kActShaderCurv);
                 yoga.endBox();
+                yoga.endBox();
+
+                yoga.addText("Quad SplinePatch", FontKind::Mono, 12.0f, palette::kTextDim);
+                BoxStyle qrow{};
+                qrow.dir  = FlexDir::Row;
+                qrow.wrap = true;
+                qrow.gap  = 3.0f;
+                yoga.beginBox(qrow);
+                yoga.addButton("To Quad Patch",
+                               kActBaseHost + static_cast<u32>(EditorHostEvent::ConvertToQuadSplinePatch),
+                               false, 12.0f, 6, 3.0f);
+                yoga.endBox();
+
+                yoga.addText("Target Cells", FontKind::Mono, 11.0f, palette::kTextDim);
+                BoxStyle prow{};
+                prow.dir  = FlexDir::Row;
+                prow.wrap = true;
+                prow.gap  = 3.0f;
+                yoga.beginBox(prow);
+                static constexpr u32 kQuadCellPresets[6] = {6u, 24u, 64u, 250u, 1000u, 2000u};
+                for (u32 pi = 0; pi < 6u; ++pi) {
+                    const u32 c = kQuadCellPresets[pi];
+                    yoga.addButton(std::to_string(c),
+                                   kActQuadPatchCellsBase + pi,
+                                   quadPatchTargetCells_ == c,
+                                   11.0f, 5, 2.0f);
+                }
+                yoga.endBox();
+
                 yoga.endBox();
             }
 
@@ -5690,6 +5727,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
         } else if (actClicked == kActShaderCurv) {
             hostEvent = EditorHostEvent::CurvatureAttachToggle;
+        } else if (actClicked >= kActQuadPatchCellsBase && actClicked < kActQuadPatchCellsBase + 6u) {
+            static constexpr u32 kQuadCellPresets[6] = {6u, 24u, 64u, 250u, 1000u, 2000u};
+            quadPatchTargetCells_ = kQuadCellPresets[actClicked - kActQuadPatchCellsBase];
         } else if (actClicked == kActUnitDec) {
             stepDisplayUnit(-1);
         } else if (actClicked == kActUnitInc) {

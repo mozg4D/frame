@@ -38,6 +38,8 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
         wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
         wc.lpfnWndProc   = &Win32Window::wndProc;
         wc.hInstance     = hInst;
+        wc.hIcon         = LoadIconW(hInst, MAKEINTRESOURCEW(1));
+        wc.hIconSm       = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
         wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = kWindowClassName;
         if (!RegisterClassExW(&wc)) return false;

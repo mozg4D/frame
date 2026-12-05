@@ -15,11 +15,13 @@
 #include "geometry/mesh_unite.hpp"
 #include "geometry/primitives.hpp"
 #include "geometry/procedural_plants.hpp"
+#include "geometry/quad_spline_patch.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_patch.hpp"
 #include "geometry/uv_tools.hpp"
 #include "gpu/dx12_context.hpp"
+#include "gpu/embedded_bundle.hpp"
 #include "gpu/streamline_bridge.hpp"
 #include "gpu/win32_window.hpp"
 #include "io/extra_io.hpp"
@@ -799,16 +801,36 @@ int main(int argc, char** argv) {
         }
     }
 
-    gpu::Win32Window::initProcessDpiAwareness();
-
     wchar_t exePathBuf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePathBuf, MAX_PATH);
-    const std::filesystem::path exeDir    = std::filesystem::path(exePathBuf).parent_path();
+    const std::filesystem::path exePath   = std::filesystem::path(exePathBuf);
+    const std::filesystem::path exeDir    = exePath.parent_path();
+    const std::filesystem::path agilitySdkDir = gpu::ensureEmbeddedAgilitySdk(exeDir);
+    if (!agilitySdkDir.empty()) {
+        int forwardedCode = 0;
+        if (gpu::relaunchFromAgilityCacheIfNeeded(exePath, agilitySdkDir, forwardedCode)) {
+            return forwardedCode;
+        }
+    }
+
+    // Hide the empty auto-created console window when double-clicked directly from Windows Explorer
+    // (preserves stdout/stderr when launched from cmd/PowerShell or with CLI flags like --ai-pipe / --screenshot!)
+    if (argc <= 1) {
+        DWORD procIds[4]{};
+        if (GetConsoleProcessList(procIds, 4u) == 1u) {
+            FreeConsole();
+        }
+    }
+
+    gpu::Win32Window::initProcessDpiAwareness();
+
     const std::filesystem::path shaderDir = exeDir / "shaders";
+    const std::filesystem::path embeddedAssetsDir = gpu::ensureEmbeddedAssets(exeDir);
 
     JobSystem jobs;
     std::printf("[FrameNative] JobSystem ready with %u threads | Shaders: %s\n",
-                jobs.threadCount(), shaderDir.string().c_str());
+                jobs.threadCount(),
+                std::filesystem::is_directory(shaderDir) ? shaderDir.string().c_str() : "<embedded>");
 
     const bool isHeadlessAiBoot = aiPipeMode || (!aiScriptPath.empty() && aiExitAfterRun);
     const bool isStandaloneShot = !isHeadlessAiBoot && !benchmarkMode && !screenshotPath.empty();
@@ -824,6 +846,7 @@ int main(int argc, char** argv) {
     gpu::Dx12InitOptions dxOpts{};
     dxOpts.enableDebugLayer = enableDebugGpu;
     dxOpts.streamline       = skipStreamline ? nullptr : &streamline;
+    dxOpts.agilitySdkDir    = agilitySdkDir;
     if (!dx12.init(dxOpts)) return 1;
 
     gpu::Win32Window mainWin;
@@ -1744,6 +1767,59 @@ int main(int argc, char** argv) {
                        std::to_string(scene.splineData(pid)->cage.sourceCells.size()) + " cells)";
     };
 
+    auto performConvertToQuadSplinePatch = [&]() {
+        const EntityId sel = scene.selectedEntity();
+        if (!sel.isValid() || !scene.isAlive(sel)) {
+            statusBanner = "Select a polygon mesh for To Quad Patch";
+            editorUi.showToast(statusBanner);
+            return;
+        }
+        const u32 slot = scene.toDense(sel);
+        const u32 mIdx = scene.meshIndices()[slot];
+        if (mIdx >= assets.canonical.size() || assets.canonical[mIdx].indices.size() < 3u) {
+            statusBanner = "Select a polygon mesh for To Quad Patch";
+            editorUi.showToast(statusBanner);
+            return;
+        }
+        cad::QuadSplinePatchParams qp{};
+        qp.targetCells    = editorUi.quadPatchTargetCells();
+        qp.creaseAngleDeg = std::clamp(assets.canonical[mIdx].creaseAngleDeg, 5.0f, 175.0f);
+        qp.organicMode    = true;
+        qp.subdiv         = (qp.targetCells > 500u) ? 4u : 6u;
+        SplineCageData cage{};
+        cad::QuadSplinePatchStats stats{};
+        std::string err;
+        if (!cad::convertMeshToQuadSplinePatch(assets.canonical[mIdx], qp, cage, &jobs, &stats, &err)) {
+            statusBanner = err.empty() ? "Quad SplinePatch conversion failed" : ("Quad Patch: " + err);
+            editorUi.showToast(statusBanner);
+            return;
+        }
+        EntityCreateDesc d{};
+        d.name                      = scene.names()[slot] + "_QuadPatch";
+        d.kind                      = EntityKind::SplinePatch;
+        d.parent                    = scene.parentOf(sel);
+        d.local                     = scene.localTransforms()[slot];
+        d.pivot                     = scene.localPivots()[slot];
+        d.materialId                = scene.materialIds()[slot];
+        d.colorRgba8                = scene.colors()[slot];
+        d.splineData.cage           = std::move(cage);
+        d.splineData.isSurfacePatch = true;
+        d.splineData.subdiv         = qp.subdiv;
+        d.splinePatchParams.mode    = SplinePatchMode::Organic;
+        d.splinePatchParams.subdiv  = qp.subdiv;
+        d.splinePatchParams.autoLod = false;
+        d.localSphere               = spline_edit::computeCageSphere(d.splineData.cage);
+        const EntityId pid = scene.createEntityWithUndo(d, "To Quad Spline Patch");
+        scene.markCadDirty();
+        scene.selectSingle(pid);
+        editorUi.scrollToSelected(scene);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "Quad SplinePatch: %u cells (%u verts, %.0f ms)",
+                      stats.outCells, stats.outVerts, stats.elapsedMs);
+        statusBanner = buf;
+        editorUi.showToast(statusBanner, 2.5);
+    };
+
     auto performMeshCloseHole = [&]() {
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
@@ -2070,11 +2146,13 @@ int main(int argc, char** argv) {
     auto findStockFile = [&](const std::string& rel) -> std::filesystem::path {
         const std::filesystem::path candidates[] = {
             std::filesystem::path(rel),
+            exeDir / rel,
             exeDir / ".." / ".." / ".." / rel,
+            embeddedAssetsDir.empty() ? std::filesystem::path{} : (embeddedAssetsDir / rel),
             std::filesystem::path("c:/Framge_gimini") / rel,
         };
         for (const auto& cand : candidates) {
-            if (std::filesystem::exists(cand)) return cand;
+            if (!cand.empty() && std::filesystem::exists(cand)) return cand;
         }
         return {};
     };
@@ -3501,10 +3579,11 @@ int main(int argc, char** argv) {
             std::filesystem::path("textures"),
             exeDir / "textures",
             exeDir / ".." / ".." / ".." / "textures",
+            embeddedAssetsDir.empty() ? std::filesystem::path{} : (embeddedAssetsDir / "textures"),
             std::filesystem::path("c:/Framge_gimini/textures"),
         };
         for (const auto& tc : texCandidates) {
-            if (std::filesystem::is_directory(tc)) {
+            if (!tc.empty() && std::filesystem::is_directory(tc)) {
                 uiState.texturesRootDir = tc;
                 break;
             }
@@ -4416,6 +4495,9 @@ int main(int argc, char** argv) {
             break;
         case ui::EditorHostEvent::ConvertToSplinePatch:
             performConvertToSplinePatch();
+            break;
+        case ui::EditorHostEvent::ConvertToQuadSplinePatch:
+            performConvertToQuadSplinePatch();
             break;
         case ui::EditorHostEvent::LoadMaterialMap:
             loadMaterialTexture(editorUi.activeMapSlot());
