@@ -119,6 +119,18 @@ struct HostViewportAccessor {
     std::function<void(const ViewportCamera& cam)>                    setActive;
 };
 
+// Creation commands restore their before/after selection in the same history
+// entry as the authored entities. GUIDs survive Undo/Redo handle replacement;
+// the primary selection is last so restoring a multi-selection preserves it.
+std::vector<Guid128> captureSelectionGuids(const SceneStore& scene);
+void commitCreationWithSelection(SceneStore& scene,
+                                 HistoryEntry&& history,
+                                 EntityId created,
+                                 std::vector<Guid128> beforeSelection);
+EntityId createSelectedEntityWithUndo(SceneStore& scene,
+                                     const EntityCreateDesc& desc,
+                                     const std::string& label);
+
 // Registers core scene, selection, hierarchy, clipboard, generators, transform, material, diagnostics, and Undo/Redo commands on `bus` bound to `scene`,
 // plus all 120 canonical web `window.frameAI` tool registrations (host apps may override GPU/Win32-backed tools afterwards).
 void registerCoreSceneCommands(CommandBus& bus,

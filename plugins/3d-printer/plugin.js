@@ -619,12 +619,13 @@ class LDISlicer{
 export async function activate(context){
  if(context.version!==1)throw Error('Unsupported Frame plugin API');const slicer=new LDISlicer(context);let preview=null;
  let previewPending=null;slicer.preparePreview=()=>preview?.device===context.device?Promise.resolve():previewPending??=(async()=>{const device=context.device,draw=await createPreview(context,slicer);preview={device,draw};})().finally(()=>{previewPending=null;});
+ await slicer.preparePreview();
  context.operations.register(slicer.operations());context.attributes.register(hash=>slicer.attributes(hash));
  context.editor.register({navigation:(x,y)=>slicer.navigation(x,y),documentChanged:()=>slicer.sync(),frames:()=>slicer.sync()});
  const corners=[[-500,0,-500],[500,0,-500],[500,0,500],[-500,0,500],[-500,1000,-500],[500,1000,-500],[500,1000,500],[-500,1000,500]],edges=[];
  for(let i=0;i<4;i++)edges.push(...corners[i],...corners[(i+1)%4],...corners[i+4],...corners[(i+1)%4+4],...corners[i],...corners[i+4]);
  const boxColor=[.45,.62,.58,.65],selectedBoxColor=[.75,.65,.43,.65];
- slicer.preparePreview().then(()=>context.requestDraw());
+ context.requestDraw();
  await context.viewport.register({renderStage:'opaque',renderKind:'overlay',surfaceWarningBlend:true,pivot:[-500,0,-500],bounds:{min:[-500,0,-500],max:[500,1000,500]},surfaceSelection:'last-active',lines:new Float32Array(edges),axisLines:[0,2,9],color:boxColor,selectedColor:selectedBoxColor,settings:params=>[Math.sin(Math.max(0,Math.min(90,params['Overhang angle']))*Math.PI/180),params['Line width'],0,0],retire:hash=>slicer.retire(hash),render:state=>{if(preview?.device!==state.device){slicer.preparePreview().then(()=>context.requestDraw());return;}preview.draw(state);},shader:`fn pluginSurface(local:vec3f,normal:vec3f,build:vec3f,settings:vec4f)->vec4f{
   if(local.y<=0.001||local.y>1000.||abs(local.x)>500.||abs(local.z)>500.){discard;}
   if(-dot(normal,build)<=settings.x+0.000001){discard;}return vec4f(1.,.12,.12,.3);
