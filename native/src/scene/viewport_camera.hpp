@@ -58,6 +58,7 @@ public:
     bool     isOrtho() const { return viewKind_ != ViewKind::Perspective; }
     void     setViewKind(ViewKind kind);
 
+    // Yaw/pitch remain continuous and unwrapped, including through either pole.
     void setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, f64 distance);
     void setRollRad(f64 rollRad) { roll_ = rollRad; recomputePose(); }
     f64  rollRad() const { return roll_; }

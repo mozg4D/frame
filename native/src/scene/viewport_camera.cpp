@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace frame {
 
@@ -26,7 +27,7 @@ void ViewportCamera::setViewKind(ViewKind kind) {
 void ViewportCamera::setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, f64 distance) {
     target_          = target;
     yaw_             = yawRad;
-    pitch_           = std::clamp(pitchRad, -1.55, 1.55);
+    pitch_           = pitchRad;
     distance_        = std::max(distance, 1e-4);
     orthoHalfHeight_ = std::clamp(distance_ * std::tan(static_cast<f64>(fovYRad_) * 0.5), 1e-4, 5e5);
     rememberedDepth_ = distance_;
@@ -44,7 +45,7 @@ void ViewportCamera::setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight) {
 void ViewportCamera::orbit(f64 deltaYawRad, f64 deltaPitchRad) {
     if (isOrtho()) return; // Orthographic views keep fixed canonical axes
     yaw_ += deltaYawRad;
-    pitch_ = std::clamp(pitch_ + deltaPitchRad, -1.55, 1.55);
+    pitch_ += deltaPitchRad;
     recomputePose();
 }
 
@@ -56,10 +57,12 @@ void computePerspBasisFloat64(f64 yaw, f64 pitch, f64 roll, Vec3d& outR, Vec3d& 
     const f64 sy = std::sin(yaw);
     const Vec3d dirToEye{cp * sy, sp, cp * cy};
     outF = -dirToEye;
-    // Frame Perspective includes world-Z reflection (parity = -1, index.html rotatePoint & AGENTS.md):
-    // right = -cross(forward, +Y), up = cross(forward, right) preserves +Y up while matching Web horizontal order!
-    outR = -normalize(cross(outF, Vec3d{0.0, 1.0, 0.0}));
-    outU = cross(outF, outR);
+    // Keep the authored yaw/pitch hemisphere through both poles. Normalizing
+    // cross(forward, worldUp) flips right when cos(pitch) changes sign and is
+    // undefined at the poles. This analytic basis stays orthonormal there and
+    // retains Frame's reflected screen-right convention (Camera +Z = -right).
+    outR = {-cy, 0.0, sy};
+    outU = {-sp * sy, cp, -sp * cy};
     if (std::abs(roll) > 1e-9) {
         const f64 cr = std::cos(roll);
         const f64 sr = std::sin(roll);
@@ -102,7 +105,7 @@ void ViewportCamera::updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDel
     }
 
     yaw_   = anchor.startYaw + totalDeltaYawRad;
-    pitch_ = std::clamp(anchor.startPitch + totalDeltaPitchRad, -1.55, 1.55);
+    pitch_ = anchor.startPitch + totalDeltaPitchRad;
 
     Vec3d r{}, u{}, f{};
     computePerspBasisFloat64(yaw_, pitch_, roll_, r, u, f);
@@ -342,7 +345,7 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
                                                          u8 activeView,
                                                          bool singleView) const {
     // Exact index.html:41346-41357 canonical 27-Float64 K::camera layout:
-    // [0] yaw (web Z-reflected -> -yaw_), [1] pitch, [2] zoom (>0), [3] panX, [4] panY,
+    // [0] yaw (web Z-reflected -> yaw_ + pi), [1] pitch, [2] zoom (>0), [3] panX, [4] panY,
     // [5..7] orbitPivot_mm, [8..10] eyeWorld_mm, [11] orbitDepth_mm (>0),
     // [12..14] Top (panX, panY, halfH_mm), [15..17] Front, [18..20] Right,
     // [21] activeView (0..3), [22] single (0/1), [23..26] viewShadings[0..3] (0..8)
@@ -394,8 +397,31 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
         const Vec3d off = eye - pivot;
         const f64 dist  = length(off);
         if (dist > 1e-6) {
-            const f64 pitch = std::asin(std::clamp(off.y / dist, -1.0, 1.0));
-            const f64 yaw   = std::atan2(off.x, off.z);
+            // Eye/pivot retain the actual orbit placement; the stored angles
+            // choose its authored hemisphere. Principal asin/atan2 alone loses
+            // the up/right direction after crossing a pole. At a pole the eye
+            // contains no reliable horizontal heading, so retain authored yaw.
+            const f64 yawHint = vals[0] + kPiD;
+            const f64 pitchHint = vals[1];
+            Vec3d hintRight{}, hintUp{}, hintForward{};
+            computePerspBasisFloat64(yawHint, pitchHint, 0.0, hintRight, hintUp, hintForward);
+            const Vec3d residual = off + hintForward * dist;
+            const f64 coordinateScale = std::max({dist,
+                std::abs(eye.x), std::abs(eye.y), std::abs(eye.z),
+                std::abs(pivot.x), std::abs(pivot.y), std::abs(pivot.z)});
+            const f64 roundoff = coordinateScale * (8.0 * std::numeric_limits<f64>::epsilon());
+            const bool retainAngles = std::max({std::abs(residual.x), std::abs(residual.y), std::abs(residual.z)}) <= roundoff;
+            const f64 hemisphere = std::cos(pitchHint) < 0.0 ? -1.0 : 1.0;
+            const f64 horizontal = std::hypot(off.x, off.z);
+            const f64 yawBase = horizontal > roundoff
+                                    ? std::atan2(hemisphere * off.x, hemisphere * off.z)
+                                    : yawHint;
+            const f64 pitchBase = std::atan2(off.y, hemisphere * horizontal);
+            // Near a pole even a representable horizontal offset can lose many
+            // heading bits in eye - pivot. Consistent authored angles are exact
+            // orientation metadata and need no inversion of those coordinates.
+            const f64 yaw = retainAngles ? yawHint : yawHint + std::remainder(yawBase - yawHint, 2.0 * kPiD);
+            const f64 pitch = retainAngles ? pitchHint : pitchHint + std::remainder(pitchBase - pitchHint, 2.0 * kPiD);
             setTargetAndAngles(pivot, yaw, pitch, dist);
         } else {
             const f64 fallbackDist = std::max(vals[11] * mmToSceneScale, 1e-4);
@@ -450,23 +476,8 @@ void ViewportCamera::recomputePose() {
         break;
     case ViewKind::Perspective:
     default: {
-        const f64 cp = std::cos(pitch_);
-        const f64 sp = std::sin(pitch_);
-        const f64 cy = std::cos(yaw_);
-        const f64 sy = std::sin(yaw_);
-        const Vec3d offset{cp * sy * distance_, sp * distance_, cp * cy * distance_};
-        positionWorld_ = target_ + offset;
-        fwdD   = normalize(target_ - positionWorld_);
-        rightD = -normalize(cross(fwdD, Vec3d{0.0, 1.0, 0.0}));
-        upD    = cross(fwdD, rightD);
-        if (std::abs(roll_) > 1e-9) {
-            const f64 cr = std::cos(roll_);
-            const f64 sr = std::sin(roll_);
-            const Vec3d r2 = rightD * cr + upD * sr;
-            const Vec3d u2 = upD * cr - rightD * sr;
-            rightD = r2;
-            upD    = u2;
-        }
+        computePerspBasisFloat64(yaw_, pitch_, roll_, rightD, upD, fwdD);
+        positionWorld_ = target_ - fwdD * distance_;
         break;
     }
     }
