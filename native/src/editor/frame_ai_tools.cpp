@@ -31,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -65,6 +66,399 @@ std::string jsonEscapeStr(std::string_view s) {
     }
     out.push_back('"');
     return out;
+}
+
+struct MiniJson {
+    enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
+    bool bVal = false;
+    f64  nVal = 0.0;
+    std::string sVal;
+    std::string raw;
+    std::vector<MiniJson> arr;
+    std::vector<std::pair<std::string, MiniJson>> obj;
+    const MiniJson* get(std::string_view k) const {
+        if (kind != Kind::Object) return nullptr;
+        for (const auto& [key, val] : obj) if (key == k) return &val;
+        return nullptr;
+    }
+};
+bool parseMiniJsonValue(std::string_view src, MiniJson& out) {
+    size_t p = 0;
+    auto skipWs = [&]() { while (p < src.size() && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n')) ++p; };
+    auto parseStr = [&](std::string& dst) -> bool {
+        if (p >= src.size() || src[p] != '"') return false;
+        ++p;
+        dst.clear();
+        while (p < src.size()) {
+            const char c = src[p++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= src.size()) return false;
+                const char e = src[p++];
+                switch (e) {
+                case '"': dst.push_back('"'); break;
+                case '\\': dst.push_back('\\'); break;
+                case '/': dst.push_back('/'); break;
+                case 'b': dst.push_back('\b'); break;
+                case 'f': dst.push_back('\f'); break;
+                case 'n': dst.push_back('\n'); break;
+                case 'r': dst.push_back('\r'); break;
+                case 't': dst.push_back('\t'); break;
+                case 'u': {
+                    if (p + 4 > src.size()) return false;
+                    u32 cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        const char h = src[p++];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9') cp |= static_cast<u32>(h - '0');
+                        else if (h >= 'a' && h <= 'f') cp |= static_cast<u32>(10 + h - 'a');
+                        else if (h >= 'A' && h <= 'F') cp |= static_cast<u32>(10 + h - 'A');
+                        else return false;
+                    }
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (p + 6 > src.size() || src[p] != '\\' || src[p + 1] != 'u') return false;
+                        p += 2;
+                        u32 lo = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const char h = src[p++];
+                            lo <<= 4;
+                            if (h >= '0' && h <= '9') lo |= static_cast<u32>(h - '0');
+                            else if (h >= 'a' && h <= 'f') lo |= static_cast<u32>(10 + h - 'a');
+                            else if (h >= 'A' && h <= 'F') lo |= static_cast<u32>(10 + h - 'A');
+                            else return false;
+                        }
+                        if (lo < 0xDC00u || lo > 0xDFFFu) return false;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    }
+                    if (cp >= 0xDC00u && cp <= 0xDFFFu) return false;
+                    if (cp < 0x80u) dst.push_back(static_cast<char>(cp));
+                    else if (cp < 0x800u) {
+                        dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    } else if (cp < 0x10000u) {
+                        dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                        dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    } else {
+                        dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                        dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+                        dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    }
+                    break;
+                }
+                default: return false;
+                }
+            } else {
+                if (static_cast<unsigned char>(c) < 0x20u) return false;
+                dst.push_back(c);
+            }
+        }
+        return false;
+    };
+    auto parseVal = [&](auto& self, MiniJson& dst, int depth) -> bool {
+        if (depth > 64) return false;
+        skipWs();
+        if (p >= src.size()) return false;
+        const size_t start = p;
+        const char c = src[p];
+        if (c == 'n' && src.substr(p, 4) == "null") {
+            p += 4; dst.kind = MiniJson::Kind::Null; dst.raw = "null"; return true;
+        }
+        if (c == 't' && src.substr(p, 4) == "true") {
+            p += 4; dst.kind = MiniJson::Kind::Bool; dst.bVal = true; dst.raw = "true"; return true;
+        }
+        if (c == 'f' && src.substr(p, 5) == "false") {
+            p += 5; dst.kind = MiniJson::Kind::Bool; dst.bVal = false; dst.raw = "false"; return true;
+        }
+        if (c == '"') {
+            dst.kind = MiniJson::Kind::String;
+            if (!parseStr(dst.sVal)) return false;
+            dst.raw = std::string(src.substr(start, p - start));
+            return true;
+        }
+        if (c == '[') {
+            ++p; dst.kind = MiniJson::Kind::Array; dst.arr.clear();
+            skipWs();
+            if (p < src.size() && src[p] == ']') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
+            while (p < src.size()) {
+                MiniJson elem;
+                if (!self(self, elem, depth + 1)) return false;
+                dst.arr.push_back(std::move(elem));
+                skipWs();
+                if (p < src.size() && src[p] == ',') { ++p; continue; }
+                if (p < src.size() && src[p] == ']') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '{') {
+            ++p; dst.kind = MiniJson::Kind::Object; dst.obj.clear();
+            skipWs();
+            if (p < src.size() && src[p] == '}') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
+            while (p < src.size()) {
+                skipWs();
+                std::string k;
+                if (!parseStr(k)) return false;
+                skipWs();
+                if (p >= src.size() || src[p] != ':') return false;
+                ++p;
+                MiniJson v;
+                if (!self(self, v, depth + 1)) return false;
+                if (dst.get(k)) return false;
+                dst.obj.emplace_back(std::move(k), std::move(v));
+                skipWs();
+                if (p < src.size() && src[p] == ',') { ++p; continue; }
+                if (p < src.size() && src[p] == '}') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            if (src[p] == '-') ++p;
+            if (p >= src.size()) return false;
+            if (src[p] == '0') ++p;
+            else {
+                if (src[p] < '1' || src[p] > '9') return false;
+                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+            }
+            if (p < src.size() && src[p] == '.') {
+                ++p;
+                const size_t digits = p;
+                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+                if (p == digits) return false;
+            }
+            if (p < src.size() && (src[p] == 'e' || src[p] == 'E')) {
+                ++p;
+                if (p < src.size() && (src[p] == '+' || src[p] == '-')) ++p;
+                const size_t digits = p;
+                while (p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+                if (p == digits) return false;
+            }
+            const std::string sub(src.substr(start, p - start));
+            char* ep = nullptr;
+            const f64 v = std::strtod(sub.c_str(), &ep);
+            if (!ep || ep != sub.c_str() + sub.size() || !std::isfinite(v)) return false;
+            dst.kind = MiniJson::Kind::Number;
+            dst.nVal = v;
+            dst.raw = std::string(src.substr(start, p - start));
+            return true;
+        }
+        return false;
+    };
+    if (!parseVal(parseVal, out, 0)) return false;
+    skipWs();
+    return p == src.size();
+}
+
+hash::FrameValue jsonFrameValue(const MiniJson& value) {
+    hash::FrameValue out{};
+    using K = hash::FrameValue::Kind;
+    switch (value.kind) {
+    case MiniJson::Kind::Null: break;
+    case MiniJson::Kind::Bool: out.kind = K::Bool; out.boolVal = value.bVal; break;
+    case MiniJson::Kind::Number: out.kind = K::Double; out.dblVal = value.nVal; break;
+    case MiniJson::Kind::String: out.kind = K::String; out.strVal = value.sVal; break;
+    case MiniJson::Kind::Array:
+        out.kind = K::Array;
+        for (const auto& item : value.arr) out.arrayVal.push_back(jsonFrameValue(item));
+        break;
+    case MiniJson::Kind::Object:
+        out.kind = K::Object;
+        for (const auto& [key, item] : value.obj) out.objectVal.emplace_back(key, jsonFrameValue(item));
+        break;
+    }
+    return out;
+}
+
+std::optional<std::string> frameValueJson(const hash::FrameValue& value) {
+    using K = hash::FrameValue::Kind;
+    std::ostringstream out;
+    out.precision(std::numeric_limits<f64>::max_digits10);
+    switch (value.kind) {
+    case K::Null: out << "null"; break;
+    case K::Bool: out << (value.boolVal ? "true" : "false"); break;
+    case K::Int:
+        if (value.intVal < -9007199254740991ll || value.intVal > 9007199254740991ll) return std::nullopt;
+        out << value.intVal;
+        break;
+    case K::Double:
+        if (!std::isfinite(value.dblVal)) return std::nullopt;
+        out << value.dblVal;
+        break;
+    case K::String: out << jsonEscapeStr(value.strVal); break;
+    case K::Array:
+        out << '[';
+        for (size_t i = 0; i < value.arrayVal.size(); ++i) {
+            const auto item = frameValueJson(value.arrayVal[i]);
+            if (!item) return std::nullopt;
+            if (i) out << ',';
+            out << *item;
+        }
+        out << ']';
+        break;
+    case K::Object:
+        out << '{';
+        for (size_t i = 0; i < value.objectVal.size(); ++i) {
+            const auto item = frameValueJson(value.objectVal[i].second);
+            if (!item) return std::nullopt;
+            if (i) out << ',';
+            out << jsonEscapeStr(value.objectVal[i].first) << ':' << *item;
+        }
+        out << '}';
+        break;
+    default:
+        // Canonical author data is JSON, so these binary-only kinds have no
+        // valid representation at this API boundary.
+        return std::nullopt;
+    }
+    return out.str();
+}
+
+std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityId id) {
+    const auto* bytes = scene.opaqueObjectParams(id);
+    hash::FrameValue object{};
+    if (!bytes || !hash::decodeFrameValue(*bytes, object)) return std::nullopt;
+    const auto* plugin = object.findKey("plugin");
+    if (!plugin || plugin->kind != hash::FrameValue::Kind::Object) return std::nullopt;
+    const auto* pid = plugin->findKey("id");
+    const auto* type = plugin->findKey("type");
+    if (!pid || pid->kind != hash::FrameValue::Kind::String ||
+        !type || type->kind != hash::FrameValue::Kind::String) return std::nullopt;
+    return *plugin;
+}
+
+std::optional<size_t> wellFormedUtf16Length(std::string_view text) {
+    size_t units = 0;
+    for (size_t i = 0; i < text.size();) {
+        const u8 first = static_cast<u8>(text[i++]);
+        if (first < 0x80u) { ++units; continue; }
+        size_t count = 0; u32 cp = 0; u32 minimum = 0;
+        if (first >= 0xC2u && first <= 0xDFu) { count = 1; cp = first & 0x1Fu; minimum = 0x80u; }
+        else if (first >= 0xE0u && first <= 0xEFu) { count = 2; cp = first & 0x0Fu; minimum = 0x800u; }
+        else if (first >= 0xF0u && first <= 0xF4u) { count = 3; cp = first & 7u; minimum = 0x10000u; }
+        else return std::nullopt;
+        if (count > text.size() - i) return std::nullopt;
+        for (size_t j = 0; j < count; ++j) {
+            const u8 next = static_cast<u8>(text[i++]);
+            if ((next & 0xC0u) != 0x80u) return std::nullopt;
+            cp = (cp << 6) | (next & 0x3Fu);
+        }
+        if (cp < minimum || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return std::nullopt;
+        units += cp >= 0x10000u ? 2u : 1u;
+    }
+    return units;
+}
+
+bool authorId(std::string_view id) {
+    return id.size() == 32u && std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+bool jsonKeys(const MiniJson& value, std::initializer_list<std::string_view> allowed) {
+    if (value.kind != MiniJson::Kind::Object) return false;
+    for (const auto& [key, _] : value.obj) {
+        if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) return false;
+    }
+    return true;
+}
+
+bool validAuthorJson(const MiniJson& value, std::string& error) {
+    size_t count = 0, textBytes = 0;
+    auto visit = [&](auto& self, const MiniJson& item, size_t depth) -> bool {
+        if (++count > 100000u || depth > 24u) return false;
+        if (item.kind == MiniJson::Kind::String) {
+            const auto length = wellFormedUtf16Length(item.sVal);
+            if (!length || *length > 1048576u) return false;
+            textBytes += *length * 2u;
+        }
+        for (const auto& child : item.arr) if (!self(self, child, depth + 1u)) return false;
+        for (const auto& [key, child] : item.obj) {
+            const auto length = wellFormedUtf16Length(key);
+            if (!length || *length > 256u || key == "__proto__" || key == "constructor" || key == "prototype") return false;
+            textBytes += *length * 2u;
+            if (!self(self, child, depth + 1u)) return false;
+        }
+        return textBytes <= 4u * 1024u * 1024u;
+    };
+    std::vector<u8> encoded;
+    if (!visit(visit, value, 0) || !hash::encodeFrameValue(jsonFrameValue(value), encoded) || encoded.size() > 4u * 1024u * 1024u) {
+        error = "Author data exceeds structural, Unicode or encoded capacity limits";
+        return false;
+    }
+    return true;
+}
+
+bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& error) {
+    const auto* id = item.get("id");
+    const auto* revision = item.get("revision");
+    const auto* name = item.get("name");
+    const auto* kind = item.get("kind");
+    const auto* refs = item.get("refs");
+    const auto* payload = item.get("payload");
+    if (!jsonKeys(item, {"id", "revision", "name", "kind", "refs", "payload"}) ||
+        !id || id->kind != MiniJson::Kind::String || !authorId(id->sVal) ||
+        (revision && (revision->kind != MiniJson::Kind::Number || revision->nVal < 0 ||
+         revision->nVal >= 9007199254740991.0 || std::trunc(revision->nVal) != revision->nVal)) ||
+        !name || name->kind != MiniJson::Kind::String || wellFormedUtf16Length(name->sVal).value_or(257u) > 256u ||
+        !kind || kind->kind != MiniJson::Kind::String || !refs || refs->kind != MiniJson::Kind::Array ||
+        refs->arr.size() > 256u || !payload || payload->kind != MiniJson::Kind::Object) {
+        error = "Invalid author record shape, identity or revision";
+        return false;
+    }
+    record.id = id->sVal; record.name = name->sVal; record.kind = kind->sVal;
+    record.revision = revision ? static_cast<u64>(revision->nVal) : 0u;
+    for (const auto& ref : refs->arr) {
+        const auto* rk = ref.get("kind"); const auto* owner = ref.get("owner");
+        const auto* rid = ref.get("id"); const auto* field = ref.get("field");
+        const auto* unresolved = ref.get("unresolved");
+        if (!jsonKeys(ref, {"kind", "owner", "id", "field", "unresolved"}) ||
+            !rk || rk->kind != MiniJson::Kind::String || !owner || owner->kind != MiniJson::Kind::String ||
+            (owner->sVal != "scene" && !authorId(owner->sVal)) ||
+            (unresolved && (unresolved->kind != MiniJson::Kind::Bool || !unresolved->bVal))) {
+            error = "Invalid typed author reference"; return false;
+        }
+        const bool valid = rk->sVal == "object" ? owner->sVal != "scene" && !rid && !field :
+                           rk->sVal == "field" ? owner->sVal != "scene" && !rid && field && field->kind == MiniJson::Kind::String &&
+                                                   !field->sVal.empty() && wellFormedUtf16Length(field->sVal).value_or(129u) <= 128u :
+                           rk->sVal == "record" && rid && rid->kind == MiniJson::Kind::String && authorId(rid->sVal) && !field;
+        if (!valid) { error = "Invalid typed author reference target"; return false; }
+        const auto refJson = frameValueJson(jsonFrameValue(ref));
+        if (!refJson) { error = "Author reference contains a non-JSON value"; return false; }
+        record.refsJson.push_back(*refJson);
+    }
+    hash::encodeFrameValue(jsonFrameValue(*refs), record.rawRefsValue);
+    if (record.kind == "source") {
+        const auto* language = payload->get("language"); const auto* text = payload->get("text");
+        if (!jsonKeys(*payload, {"language", "text"}) || !language || language->kind != MiniJson::Kind::String ||
+            (language->sVal != "javascript" && language->sVal != "html" && language->sVal != "css" && language->sVal != "text") ||
+            !text || text->kind != MiniJson::Kind::String) { error = "Invalid inert source payload"; return false; }
+        record.format = language->sVal; record.payload = text->sVal;
+    } else if (record.kind == "opaque") {
+        const auto* format = payload->get("format"); const auto* version = payload->get("version"); const auto* data = payload->get("data");
+        if (!jsonKeys(*payload, {"format", "version", "data"}) || !format || format->kind != MiniJson::Kind::String || format->sVal.empty() ||
+            wellFormedUtf16Length(format->sVal).value_or(129u) > 128u || !version || version->kind != MiniJson::Kind::Number ||
+            version->nVal < 1 || version->nVal > 9007199254740991.0 || std::trunc(version->nVal) != version->nVal || !data) {
+            error = "Invalid declared opaque record: expected {format, version, data}"; return false;
+        }
+        record.format = format->sVal; record.payloadVersion = version->nVal;
+        hash::encodeFrameValue(jsonFrameValue(*data), record.rawDataValue);
+        if (data->kind == MiniJson::Kind::String) record.payload = data->sVal;
+    } else if (record.kind == "schema") {
+        const auto* format = payload->get("format"); const auto* definition = payload->get("definition");
+        if (!jsonKeys(*payload, {"format", "definition"}) || !format || format->kind != MiniJson::Kind::String || format->sVal != "json-schema" ||
+            !definition || definition->kind != MiniJson::Kind::Object) { error = "Invalid inert schema payload"; return false; }
+        record.format = "json-schema";
+        hash::encodeFrameValue(jsonFrameValue(*payload), record.rawDataValue);
+    } else if (record.kind == "binding") {
+        const auto* target = payload->get("target");
+        if (!jsonKeys(*payload, {"target"}) || !target || target->kind != MiniJson::Kind::Number || target->nVal < 0 ||
+            target->nVal >= static_cast<f64>(refs->arr.size()) || std::trunc(target->nVal) != target->nVal ||
+            refs->arr[static_cast<size_t>(target->nVal)].get("kind")->sVal != "field") { error = "Binding requires a typed field target"; return false; }
+        hash::encodeFrameValue(jsonFrameValue(*payload), record.rawDataValue);
+    } else { error = "Unsupported author record kind"; return false; }
+    return true;
 }
 
 std::string toLowerCopy(std::string_view s) {
@@ -834,7 +1228,16 @@ struct FrameAiSessionState {
     std::unordered_map<std::string, CollabClaim>    collabClaims;
     std::vector<std::string>                        collabClaimOrder;
     std::vector<CollabEvent>                        collabEvents;
-    std::unordered_map<std::string, u64>            fieldCasRevisions;
+    u64                                             fieldCasGeneration = 0;
+    std::array<u64, 12>                             fieldObservedRevisions{};
+    // The legacy numeric-only CAS form has no epoch. Its global runtime token
+    // therefore survives document replacement and never rewinds or wraps.
+    u64                                             typedFieldCasGeneration = 0;
+    bool                                            typedFieldCasExhausted = false;
+    // Identity reservations are runtime document state: Undo can restore data,
+    // but cannot make an already allocated author identity available again.
+    u64                                             authorReservationDocGen = ~u64{0};
+    std::unordered_map<std::string, std::unordered_set<std::string>> authorAllocations;
 };
 
 } // namespace
@@ -1011,6 +1414,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto list = bus.schemas();
             std::ostringstream oss;
             oss << "{\"version\":\"1.3.0\",\"app\":\"Frame Native\",\"engine\":\"DX12 Agility 621 + Slang + C++23\""
+                << ",\"units\":\"millimetres; rotation degrees; screen CSS pixels\""
                 << ",\"toolCount\":" << list.size()
                 << ",\"entities\":" << scene.count()
                 << ",\"materials\":" << scene.materials().size()
@@ -1028,8 +1432,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"api.batch", "Execute a batch of Frame AI tool calls sequentially with canonical preflight validation",
          {{"commands", ArgType::Any, true}, {"continueOnError", ArgType::Bool, false}}},
-        [](const CommandArgs&) -> CommandResult {
-            return {true, "{\"results\":[],\"ok\":true}"};
+        [&bus, &scene](const CommandArgs& args) -> CommandResult {
+            const auto* commands = CommandBus::getArg<std::string>(args, "commands");
+            if (!commands) return {false, "Batch commands must be an array"};
+            const auto* keepGoing = CommandBus::getArg<bool>(args, "continueOnError");
+            const std::string response = executeFrameAiJson("{\"op\":\"batch\",\"commands\":" + *commands +
+                ",\"continueOnError\":" + (keepGoing && *keepGoing ? "true" : "false") + "}", bus, scene);
+            MiniJson result{};
+            if (!parseMiniJsonValue(response, result)) return {false, "Invalid batch response"};
+            const auto* ok = result.get("ok");
+            return {ok && ok->kind == MiniJson::Kind::Bool && ok->bVal, response};
         });
 
     // =========================================================================
@@ -1161,8 +1573,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 d.meshIndex = static_cast<u32>(meshes->size());
                 meshes->push_back(std::move(combined));
             }
-            const EntityId id = scene.createEntityWithUndo(d, "Create " + displayName);
-            scene.selectSingle(id);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + displayName);
             return {true, "Created stock " + kind + " (" + displayName + ")", id};
         });
 
@@ -1585,8 +1996,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     d.localSphere = cm.sphere;
                     meshes->push_back(std::move(cm));
                 }
-                const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
-                scene.selectSingle(id);
+                const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
                 res = {true, "Created " + d.name, id};
             } else {
                 return {false, "Unknown scene.create type: " + t};
@@ -2110,6 +2520,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     oss << "{\"kind\":\"uv\"}";
                 }
                 oss << "]";
+                if (const auto plugin = pluginAuthoring(scene, eid)) {
+                    const auto pluginJson = frameValueJson(*plugin);
+                    if (!pluginJson) return {false, "Plugin authoring metadata contains a non-JSON binary value"};
+                    oss << ",\"plugin\":" << *pluginJson;
+                }
                 if (meshes && mi < meshes->size()) {
                     const auto& cm = (*meshes)[mi];
                     const u32 vc = static_cast<u32>(cm.positions.size());
@@ -2371,7 +2786,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->viewShadings     = {"solid-isoparms", "isoparms", "isoparms", "isoparms"};
             state->selectionMode    = "object";
             state->selectedComponents.clear();
-            state->fieldCasRevisions.clear();
+            state->fieldCasGeneration = 0;
+            state->fieldObservedRevisions.fill(0);
             state->fileMgr.noteRootDocumentEvent({}, "reset", scene);
             return {true, "Created new empty scene"};
         });
@@ -2624,6 +3040,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->exportHandles[handle] = std::move(bytes);
             std::ostringstream oss;
             oss << "{\"id\":" << jsonEscapeStr(std::to_string(handle))
+                << ",\"transfer\":{\"id\":" << jsonEscapeStr(std::to_string(handle)) << "}"
                 << ",\"handle\":" << handle
                 << ",\"format\":" << jsonEscapeStr(fmt)
                 << ",\"bytes\":" << totalBytes
@@ -3244,10 +3661,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = nm;
             d.kind = EntityKind::Mesh;
-            const EntityId id = scene.createEntityWithUndo(d, "Create Mesh");
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Mesh");
             ensureMeshSlot(id, std::move(cm));
             scene.refreshLastCreateUndoSnapshot(id);
-            scene.selectSingle(id);
             const std::string hx = scene.guids()[scene.toDense(id)].toHex();
             const std::string stOut = (CommandBus::getArg<std::string>(args, "storage") &&
                                        toLowerCopy(*CommandBus::getArg<std::string>(args, "storage")) == "texture")
@@ -6691,71 +7107,134 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"plugins.create", "Load or instantiate a plugin object (or register manifest if unknown)",
+        {"plugins.create", "Create a declared plugin authoring owner; native JavaScript execution is unavailable",
          {{"plugin", ArgType::String, true}, {"type", ArgType::String, false}}},
         [&scene, state](const CommandArgs& args) -> CommandResult {
             const std::string& pid = *CommandBus::getArg<std::string>(args, "plugin");
-            if (pid.empty()) return {false, "plugin id must not be empty"};
-            const std::string ptype = CommandBus::getArg<std::string>(args, "type") ? *CommandBus::getArg<std::string>(args, "type") : pid;
-            if (!state->plugins->find(pid)) {
-                PluginManifest m{};
-                m.id = pid;
-                m.name = pid;
-                m.version = "1.0.0";
-                std::string err;
-                if (!state->plugins->registerManifest(std::move(m), &err)) return {false, err};
+            const PluginManifest* manifest = state->plugins->find(pid);
+            if (!manifest) return {false, "Plugin not found: " + pid};
+            if (!manifest->enabled) return {false, "Plugin is disabled: " + pid};
+            const auto* requested = CommandBus::getArg<std::string>(args, "type");
+            const std::string type = requested ? *requested : manifest->objects.empty() ? "" : manifest->objects.front();
+            if (type.empty() || std::find(manifest->objects.begin(), manifest->objects.end(), type) == manifest->objects.end()) {
+                return {false, "Undeclared plugin object type: " + type};
             }
-            EntityCreateDesc d{};
-            d.name = ptype.empty() ? pid : ptype;
-            d.kind = EntityKind::Group;
-            const EntityId eid = scene.createEntityWithUndo(d, "Create Plugin Object");
-            scene.selectSingle(eid);
-            return {true, "{\"plugin\":" + jsonEscapeStr(pid) + ",\"type\":" + jsonEscapeStr(ptype) +
-                          ",\"id\":" + std::to_string(eid.raw) + "}", eid};
+            MiniJson parsed{};
+            if (!parseMiniJsonValue(manifest->rawJson, parsed)) return {false, "Plugin manifest metadata is unavailable"};
+            const MiniJson* definitions = parsed.get("objects");
+            const MiniJson* definition = nullptr;
+            if (definitions && definitions->kind == MiniJson::Kind::Array) {
+                for (const auto& candidate : definitions->arr) {
+                    const auto* candidateType = candidate.get("type");
+                    if (candidateType && candidateType->kind == MiniJson::Kind::String && candidateType->sVal == type) {
+                        definition = &candidate; break;
+                    }
+                }
+            }
+            if (!definition) return {false, "Canonical plugin object definition is unavailable"};
+            hash::FrameValue parameters{}; parameters.kind = hash::FrameValue::Kind::Object;
+            if (const auto* fields = definition->get("fields"); fields && fields->kind == MiniJson::Kind::Object) {
+                for (const auto& [key, value] : fields->obj) {
+                    const MiniJson* initial = &value;
+                    if (value.kind == MiniJson::Kind::Array) {
+                        if (value.arr.empty()) return {false, "Plugin choices must not be empty"};
+                        initial = &value.arr.front();
+                    }
+                    parameters.objectVal.emplace_back(key, jsonFrameValue(*initial));
+                }
+            }
+            auto stringValue = [](const std::string& text) {
+                hash::FrameValue value{}; value.kind = hash::FrameValue::Kind::String; value.strVal = text; return value;
+            };
+            hash::FrameValue plugin{}; plugin.kind = hash::FrameValue::Kind::Object;
+            plugin.objectVal.emplace_back("id", stringValue(pid));
+            plugin.objectVal.emplace_back("type", stringValue(type));
+            plugin.objectVal.emplace_back("params", std::move(parameters));
+            hash::FrameValue authoring{}; authoring.kind = hash::FrameValue::Kind::Object;
+            authoring.objectVal.emplace_back("plugin", std::move(plugin));
+            std::vector<u8> encoded;
+            if (!hash::encodeFrameValue(authoring, encoded)) return {false, "Failed to encode plugin authoring"};
+            std::vector<Guid128> previousSelection;
+            for (EntityId selected : scene.selectedEntities()) previousSelection.push_back(scene.guids()[scene.toDense(selected)]);
+            EntityCreateDesc desc{};
+            const auto* name = definition->get("name");
+            desc.name = name && name->kind == MiniJson::Kind::String ? name->sVal : type;
+            desc.kind = EntityKind::Group;
+            const EntityId id = scene.createEntity(desc);
+            scene.setOpaqueObjectParams(id, encoded);
+            scene.selectSingle(id);
+            const EntitySnapshot snapshot = scene.snapshotEntity(id);
+            HistoryCustomOp operation{};
+            operation.approxBytes = sizeof(EntitySnapshot) + snapshot.name.size() + encoded.size() + previousSelection.size() * sizeof(Guid128) + 256u;
+            operation.undoFn = [&scene, guid = snapshot.guid, previousSelection]() {
+                const EntityId current = scene.findByGuid(guid);
+                if (scene.isAlive(current)) scene.destroyEntity(current);
+                scene.clearSelection();
+                for (Guid128 selected : previousSelection) {
+                    const EntityId restored = scene.findByGuid(selected);
+                    if (scene.isAlive(restored)) scene.setSelected(restored, true);
+                }
+            };
+            operation.redoFn = [&scene, snapshot, encoded]() {
+                const EntityId restored = scene.restoreEntitySnapshot(snapshot);
+                scene.setOpaqueObjectParams(restored, encoded);
+                scene.selectSingle(restored);
+            };
+            scene.commitHistory(HistoryEntry{"Create Plugin Authoring", {std::move(operation)}});
+            return {true, "{\"plugin\":" + jsonEscapeStr(pid) + ",\"type\":" + jsonEscapeStr(type) +
+                          ",\"id\":" + std::to_string(id.raw) + ",\"runtime\":\"unavailable\",\"authoringOnly\":true}", id};
         });
 
     bus.registerCommand(
-        {"plugins.command", "Invoke a declared operation on a plugin or plugin object",
+        {"plugins.command", "Invoke a declared native plugin command or host availability diagnostic",
          {{"id", ArgType::String, true}, {"operation", ArgType::String, true}, {"args", ArgType::Any, false}}},
         [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
-            const std::string& pid = *CommandBus::getArg<std::string>(args, "id");
-            const std::string& op  = *CommandBus::getArg<std::string>(args, "operation");
-            const PluginManifest* p = state->plugins->find(pid);
-            if (!p) return {false, "Plugin not found: " + pid};
-            if (!p->enabled) return {false, "Plugin is disabled: " + pid};
-
-            std::string targetCmd;
-            for (const auto& c : p->commands) {
-                if (c.name == op && !c.targetCommand.empty() && bus.hasCommand(c.targetCommand)) {
-                    targetCmd = c.targetCommand;
-                    break;
+            const std::string& token = *CommandBus::getArg<std::string>(args, "id");
+            const std::string& operation = *CommandBus::getArg<std::string>(args, "operation");
+            std::string pid = token;
+            std::optional<hash::FrameValue> owner;
+            if (const auto guid = Guid128::fromHex(token)) {
+                const EntityId id = scene.findByGuid(*guid);
+                if (!scene.isAlive(id) || !(owner = pluginAuthoring(scene, id))) return {false, "Plugin owner not found: " + token};
+                pid = owner->findKey("id")->strVal;
+            }
+            const PluginManifest* manifest = state->plugins->find(pid);
+            if (!manifest) return {false, "Plugin not found: " + pid};
+            if (!manifest->enabled) return {false, "Plugin is disabled: " + pid};
+            if (owner && std::find(manifest->objects.begin(), manifest->objects.end(), owner->findKey("type")->strVal) == manifest->objects.end()) {
+                return {false, "Plugin owner type is not declared by this plugin"};
+            }
+            const auto declared = std::find_if(manifest->commands.begin(), manifest->commands.end(), [&](const PluginCommandDesc& command) {
+                return command.name == operation;
+            });
+            if (declared == manifest->commands.end()) return {false, "Undeclared plugin operation: " + operation};
+            const std::string input = CommandBus::getArg<std::string>(args, "args") ? *CommandBus::getArg<std::string>(args, "args") : "{}";
+            MiniJson parsed{};
+            if (!parseMiniJsonValue(input, parsed) || parsed.kind != MiniJson::Kind::Object) return {false, "Plugin args must be an object"};
+            std::string target = declared->targetCommand;
+            if (target.empty() && bus.hasCommand(pid + "." + operation)) target = pid + "." + operation;
+            if (!target.empty() && bus.hasCommand(target)) {
+                // Only an explicitly declared operation can reach a native
+                // handler. Never reinterpret an arbitrary operation as core API.
+                const std::string request = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(target) + ",\"args\":" + input + "}";
+                const std::string response = executeFrameAiJson(request, bus, scene);
+                MiniJson result{};
+                if (!parseMiniJsonValue(response, result)) return {false, "Invalid native plugin response"};
+                const auto* ok = result.get("ok"); const auto* message = result.get("message");
+                const bool success = ok && ok->kind == MiniJson::Kind::Bool && ok->bVal;
+                return {success, message && message->kind == MiniJson::Kind::String ? message->sVal : response};
+            }
+            CommandArgs forwarded;
+            forwarded["args"] = parsed.obj.empty() ? std::string("{}") : input;
+            CommandResult result = state->plugins->invokeCommand(pid, operation, forwarded, bus);
+            if (result.ok && owner && declared->nativeHostDiagnostic) {
+                MiniJson diagnostic{};
+                if (parseMiniJsonValue(result.message, diagnostic) && diagnostic.kind == MiniJson::Kind::Object) {
+                    result.message.pop_back();
+                    result.message += ",\"owner\":" + jsonEscapeStr(token) + ",\"type\":" + jsonEscapeStr(owner->findKey("type")->strVal) + '}';
                 }
             }
-            if (targetCmd.empty() && bus.hasCommand(pid + "." + op)) targetCmd = pid + "." + op;
-            if (targetCmd.empty() && bus.hasCommand(op)) targetCmd = op;
-
-            if (!targetCmd.empty()) {
-                const std::string argsJson = CommandBus::getArg<std::string>(args, "args")
-                                                 ? *CommandBus::getArg<std::string>(args, "args")
-                                                 : "{}";
-                const std::string req = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(targetCmd) +
-                                        ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}";
-                const std::string resp = executeFrameAiJson(req, bus, scene);
-                const bool ok = (resp.find("\"ok\":true") != std::string::npos);
-                std::string msg;
-                if (!extractJsonStringField(resp, "message", msg)) msg = resp;
-                EntityId affected = EntityId::invalid();
-                f64 entRaw = 0.0;
-                if (extractJsonNumberField(resp, "entity", entRaw) && entRaw > 0.0) {
-                    const EntityId cand{static_cast<u32>(std::llround(entRaw))};
-                    if (scene.isAlive(cand)) affected = cand;
-                }
-                return {ok, msg, affected};
-            }
-
-            CommandArgs fwd;
-            if (const auto* a = CommandBus::getArg<std::string>(args, "args")) fwd["args"] = *a;
-            return state->plugins->invokeCommand(pid, op, fwd, bus);
+            return result;
         });
 
     // =========================================================================
@@ -7382,163 +7861,32 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     // 14. Canonical Web FrameFields (`fields.read/readBatch/write/list`) & AuthorData (`authorData.get/inspect/replace`)
     //     Preserves legacy native parameter forms while conforming to canonical Web CAS + Undo contracts.
     // =========================================================================
-    struct MiniJson {
-        enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
-        bool bVal = false;
-        f64  nVal = 0.0;
-        std::string sVal;
-        std::string raw;
-        std::vector<MiniJson> arr;
-        std::vector<std::pair<std::string, MiniJson>> obj;
-        const MiniJson* get(std::string_view k) const {
-            if (kind != Kind::Object) return nullptr;
-            for (const auto& [key, val] : obj) if (key == k) return &val;
-            return nullptr;
+    const auto parseMiniJson = parseMiniJsonValue;
+
+    auto fieldGeneration = [&scene, state]() -> u64 {
+        const std::array<u64, 12> observed = {
+            scene.documentGeneration(), scene.structureRevision(), scene.transformRevision(), scene.materialRevision(),
+            scene.visibilityRevision(), scene.lightRevision(), scene.cadGeneratorRevision(), scene.fields().revision(),
+            scene.authorData().globalCasGeneration(), scene.documentation().revision(), scene.programs().revision(), scene.animation().revision()
+        };
+        if (observed != state->fieldObservedRevisions) {
+            state->fieldObservedRevisions = observed;
+            if (state->typedFieldCasGeneration >= 9007199254740991ull) state->typedFieldCasExhausted = true;
+            else ++state->typedFieldCasGeneration;
+            if (state->fieldCasGeneration >= 9007199254740990ull) {
+                state->collabDocEpoch = scene.allocateFreshGuid().toHex();
+                state->fieldCasGeneration = 0;
+            } else ++state->fieldCasGeneration;
         }
+        return state->fieldCasGeneration;
     };
-    auto parseMiniJson = [](std::string_view src, MiniJson& out) -> bool {
-        size_t p = 0;
-        auto skipWs = [&]() { while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p; };
-        auto parseStr = [&](std::string& dst) -> bool {
-            if (p >= src.size() || src[p] != '"') return false;
-            ++p;
-            dst.clear();
-            while (p < src.size()) {
-                const char c = src[p++];
-                if (c == '"') return true;
-                if (c == '\\') {
-                    if (p >= src.size()) return false;
-                    const char e = src[p++];
-                    switch (e) {
-                    case '"': dst.push_back('"'); break;
-                    case '\\': dst.push_back('\\'); break;
-                    case '/': dst.push_back('/'); break;
-                    case 'b': dst.push_back('\b'); break;
-                    case 'f': dst.push_back('\f'); break;
-                    case 'n': dst.push_back('\n'); break;
-                    case 'r': dst.push_back('\r'); break;
-                    case 't': dst.push_back('\t'); break;
-                    case 'u': {
-                        if (p + 4 > src.size()) return false;
-                        u32 cp = 0;
-                        for (int k = 0; k < 4; ++k) {
-                            const char h = src[p++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= static_cast<u32>(h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= static_cast<u32>(10 + h - 'a');
-                            else if (h >= 'A' && h <= 'F') cp |= static_cast<u32>(10 + h - 'A');
-                            else return false;
-                        }
-                        if (cp >= 0xD800u && cp <= 0xDBFFu && p + 6 <= src.size() && src[p] == '\\' && src[p + 1] == 'u') {
-                            p += 2;
-                            u32 lo = 0;
-                            for (int k = 0; k < 4; ++k) {
-                                const char h = src[p++];
-                                lo <<= 4;
-                                if (h >= '0' && h <= '9') lo |= static_cast<u32>(h - '0');
-                                else if (h >= 'a' && h <= 'f') lo |= static_cast<u32>(10 + h - 'a');
-                                else if (h >= 'A' && h <= 'F') lo |= static_cast<u32>(10 + h - 'A');
-                                else return false;
-                            }
-                            if (lo >= 0xDC00u && lo <= 0xDFFFu) cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                        }
-                        if (cp < 0x80u) dst.push_back(static_cast<char>(cp));
-                        else if (cp < 0x800u) {
-                            dst.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                        } else if (cp < 0x10000u) {
-                            dst.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                        } else {
-                            dst.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-                            dst.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-                            dst.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                            dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                        }
-                        break;
-                    }
-                    default: return false;
-                    }
-                } else {
-                    dst.push_back(c);
-                }
-            }
-            return false;
-        };
-        auto parseVal = [&](auto& self, MiniJson& dst, int depth) -> bool {
-            if (depth > 64) return false;
-            skipWs();
-            if (p >= src.size()) return false;
-            const size_t start = p;
-            const char c = src[p];
-            if (c == 'n' && src.substr(p, 4) == "null") {
-                p += 4; dst.kind = MiniJson::Kind::Null; dst.raw = "null"; return true;
-            }
-            if (c == 't' && src.substr(p, 4) == "true") {
-                p += 4; dst.kind = MiniJson::Kind::Bool; dst.bVal = true; dst.raw = "true"; return true;
-            }
-            if (c == 'f' && src.substr(p, 5) == "false") {
-                p += 5; dst.kind = MiniJson::Kind::Bool; dst.bVal = false; dst.raw = "false"; return true;
-            }
-            if (c == '"') {
-                dst.kind = MiniJson::Kind::String;
-                if (!parseStr(dst.sVal)) return false;
-                dst.raw = std::string(src.substr(start, p - start));
-                return true;
-            }
-            if (c == '[') {
-                ++p; dst.kind = MiniJson::Kind::Array; dst.arr.clear();
-                skipWs();
-                if (p < src.size() && src[p] == ']') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-                while (p < src.size()) {
-                    MiniJson elem;
-                    if (!self(self, elem, depth + 1)) return false;
-                    dst.arr.push_back(std::move(elem));
-                    skipWs();
-                    if (p < src.size() && src[p] == ',') { ++p; continue; }
-                    if (p < src.size() && src[p] == ']') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-                    return false;
-                }
-                return false;
-            }
-            if (c == '{') {
-                ++p; dst.kind = MiniJson::Kind::Object; dst.obj.clear();
-                skipWs();
-                if (p < src.size() && src[p] == '}') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-                while (p < src.size()) {
-                    skipWs();
-                    std::string k;
-                    if (!parseStr(k)) return false;
-                    skipWs();
-                    if (p >= src.size() || src[p] != ':') return false;
-                    ++p;
-                    MiniJson v;
-                    if (!self(self, v, depth + 1)) return false;
-                    dst.obj.emplace_back(std::move(k), std::move(v));
-                    skipWs();
-                    if (p < src.size() && src[p] == ',') { ++p; continue; }
-                    if (p < src.size() && src[p] == '}') { ++p; dst.raw = std::string(src.substr(start, p - start)); return true; }
-                    return false;
-                }
-                return false;
-            }
-            if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
-                const std::string sub(src.substr(p));
-                char* ep = nullptr;
-                const f64 v = std::strtod(sub.c_str(), &ep);
-                if (!ep || ep == sub.c_str() || !std::isfinite(v)) return false;
-                p += static_cast<size_t>(ep - sub.c_str());
-                dst.kind = MiniJson::Kind::Number;
-                dst.nVal = v;
-                dst.raw = std::string(src.substr(start, p - start));
-                return true;
-            }
-            return false;
-        };
-        if (!parseVal(parseVal, out, 0)) return false;
-        skipWs();
-        return p == src.size();
+
+    auto typedFieldRevision = [state, fieldGeneration]() -> std::optional<u64> {
+        // fieldGeneration observes documentGeneration itself, including when
+        // scene.new resets the separate canonical epoch/revision pair.
+        fieldGeneration();
+        if (state->typedFieldCasExhausted) return std::nullopt;
+        return state->typedFieldCasGeneration;
     };
 
     auto resolveOwnerEntity = [&scene](const std::string& token, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> bool {
@@ -7562,7 +7910,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         std::string valueJson;
         u64         revision = 0;
     };
-    auto readCanonicalField = [&scene, state, resolveOwnerEntity](const std::string& ownerTok, const std::string& field,
+    auto readCanonicalField = [&scene, state, resolveOwnerEntity, fieldGeneration](const std::string& ownerTok, const std::string& field,
                                                                   FieldObservation& out, std::string& outErr) -> bool {
         EntityId eid{};
         Guid128 guid{};
@@ -7572,10 +7920,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return false;
         }
         const u32 sl = scene.toDense(eid);
-        const std::string key = guid.toHex() + "|" + field;
         out.ownerToken = guid.toHex();
         out.field      = field;
-        out.revision   = state->fieldCasRevisions[key];
+        out.revision   = fieldGeneration();
 
         if (field == "name") {
             out.valueJson = jsonEscapeStr(scene.names()[sl]);
@@ -7592,7 +7939,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (field.starts_with("param:")) {
             const std::string pName = field.substr(6);
             std::ostringstream nv;
-            nv.precision(12);
+            nv.precision(std::numeric_limits<f64>::max_digits10);
             if (const auto* ps = scene.paramSolidDesc(eid)) {
                 if (pName == "size x") { nv << (ps->sizeX * 1000.0); out.valueJson = nv.str(); return true; }
                 if (pName == "size y") { nv << (ps->sizeY * 1000.0); out.valueJson = nv.str(); return true; }
@@ -7621,10 +7968,62 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     };
 
     bus.registerCommand(
+        {"fields.list", "List canonical owner fields, or native typed fields when owner is omitted",
+         {{"owner", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
+        [&scene, state, syncCollab, resolveOwnerEntity, readCanonicalField, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+            syncCollab();
+            std::ostringstream out;
+            if (const auto* owner = CommandBus::getArg<std::string>(args, "owner")) {
+                EntityId id{}; Guid128 guid{}; bool root = false;
+                if (!resolveOwnerEntity(*owner, id, guid, root) || root) return {false, "Unknown field owner: " + *owner};
+                static constexpr std::string_view fields[] = {
+                    "name", "visible", "enabled", "param:size x", "param:size y", "param:size z", "param:diameter",
+                    "param:outer diameter", "param:inner diameter", "param:height", "param:total height", "param:length",
+                    "param:angle approximation", "param:side 1", "param:side 2", "param:turns", "param:pitch", "param:offset"
+                };
+                out << "{\"owner\":" << jsonEscapeStr(guid.toHex()) << ",\"fields\":[";
+                bool first = true;
+                for (std::string_view field : fields) {
+                    FieldObservation observation{};
+                    std::string error;
+                    if (!readCanonicalField(*owner, std::string(field), observation, error)) continue;
+                    if (!first) out << ',';
+                    first = false;
+                    out << "{\"owner\":" << jsonEscapeStr(observation.ownerToken)
+                        << ",\"field\":" << jsonEscapeStr(field) << ",\"id\":" << jsonEscapeStr(field)
+                        << ",\"label\":" << jsonEscapeStr(field.starts_with("param:") ? field.substr(6) : field)
+                        << ",\"type\":" << jsonEscapeStr(field == "name" ? "string" : field == "visible" || field == "enabled" ? "boolean" : "number")
+                        << ",\"access\":\"read-write\",\"phase\":\"authoring\",\"availability\":\"available\""
+                        << ",\"value\":" << observation.valueJson << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
+                        << ",\"revision\":" << observation.revision << '}';
+                }
+                out << "]}";
+            } else {
+                Guid128 ownerGuid{};
+                if (const auto* id = CommandBus::getArg<EntityId>(args, "entity")) {
+                    if (!scene.isAlive(*id)) return {false, "Unknown FrameField owner"};
+                    ownerGuid = scene.guids()[scene.toDense(*id)];
+                }
+                auto fields = scene.fields().list(ownerGuid);
+                std::sort(fields.begin(), fields.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+                const auto revision = typedFieldRevision();
+                if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
+                out << '[';
+                for (size_t i = 0; i < fields.size(); ++i) {
+                    if (i) out << ',';
+                    out << "{\"name\":" << jsonEscapeStr(fields[i].name) << ",\"kind\":" << jsonEscapeStr(fields[i].kind)
+                        << ",\"rev\":" << *revision << '}';
+                }
+                out << ']';
+            }
+            return {true, out.str()};
+        });
+
+    bus.registerCommand(
         {"fields.read", "Read a native metadata/parameter field (Web canonical owner+field or legacy typed name)",
          {{"owner", ArgType::String, false}, {"field", ArgType::String, false},
           {"name", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncCollab, readCanonicalField](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, readCanonicalField, typedFieldRevision](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
             const auto* field = CommandBus::getArg<std::string>(args, "field");
@@ -7643,15 +8042,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* nm = CommandBus::getArg<std::string>(args, "name");
             if (!nm) return {false, "Provide owner+field or name"};
             Guid128 ownerG{};
-            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity"); e && e->isValid() && scene.isAlive(*e)) {
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) {
+                if (!scene.isAlive(*e)) return {false, "Unknown FrameField owner"};
                 ownerG = scene.guids()[scene.toDense(*e)];
             }
             const auto* fe = scene.fields().read(ownerG, *nm);
             if (!fe) return {false, "FrameField not found: " + *nm};
+            const auto revision = typedFieldRevision();
+            if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
             std::ostringstream oss;
             oss.precision(17);
             oss << "{\"name\":" << jsonEscapeStr(fe->name) << ",\"kind\":" << jsonEscapeStr(fe->kind)
-                << ",\"rev\":" << fe->revision;
+                << ",\"rev\":" << *revision;
             if (fe->kind == "number") oss << ",\"value\":" << fe->numVal;
             else if (fe->kind == "bool") oss << ",\"value\":" << (fe->boolVal ? "true" : "false");
             else oss << ",\"value\":" << jsonEscapeStr(fe->strVal);
@@ -7701,7 +8103,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
           {"numValue", ArgType::Double, false}, {"boolValue", ArgType::Bool, false},
           {"value", ArgType::String, false}, {"entity", ArgType::EntityId, false},
           {"expectedRevision", ArgType::Int, false}}},
-        [&scene, meshes, state, readDouble, syncCollab, parseMiniJson, resolveOwnerEntity](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble, syncCollab, parseMiniJson, resolveOwnerEntity, readCanonicalField, typedFieldRevision, fieldGeneration](const CommandArgs& args) -> CommandResult {
             syncCollab();
             if (const auto* writesStr = CommandBus::getArg<std::string>(args, "writes"); writesStr && !writesStr->empty()) {
                 MiniJson arr{};
@@ -7722,9 +8124,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     std::optional<cad::ExtrudeParams>          afterExtrude;
                     std::string afterName;
                     bool afterBool = false;
+                    bool publishParameters = true;
                 };
                 std::vector<PendingWrite> plan;
                 plan.reserve(arr.arr.size());
+                std::unordered_set<std::string> targets;
+                std::unordered_map<Guid128, size_t, Guid128Hash> parameterPlans;
                 // Strict preflight across ALL items before mutating anything!
                 for (const auto& item : arr.arr) {
                     const MiniJson* ow = item.get("owner");
@@ -7734,7 +8139,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const MiniJson* rv = item.get("revision");
                     if (!ow || ow->kind != MiniJson::Kind::String || !fl || fl->kind != MiniJson::Kind::String ||
                         !vl || !ep || ep->kind != MiniJson::Kind::String || !rv || rv->kind != MiniJson::Kind::Number ||
-                        std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0) {
+                        std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0 || rv->nVal >= 9007199254740991.0) {
                         return {false, "Invalid field write item"};
                     }
                     if (ep->sVal != state->collabDocEpoch) return {false, "CONFLICT: Field epoch mismatch"};
@@ -7745,7 +8150,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         return {false, "Unknown field owner: " + ow->sVal};
                     }
                     const std::string key = guid.toHex() + "|" + fl->sVal;
-                    const u64 curRev = state->fieldCasRevisions[key];
+                    if (!targets.insert(key).second) return {false, "Duplicate field target"};
+                    const u64 curRev = fieldGeneration();
                     if (static_cast<u64>(rv->nVal) != curRev) return {false, "CONFLICT: Stale field revision"};
 
                     const u32 sl = scene.toDense(eid);
@@ -7773,6 +8179,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         if (const auto* ps = scene.paramSolidDesc(eid)) {
                             pw.beforeSolid = *ps;
                             auto ns = *ps;
+                            if (const auto it = parameterPlans.find(guid); it != parameterPlans.end() && plan[it->second].afterSolid) {
+                                ns = *plan[it->second].afterSolid;
+                            }
                             if (pName == "size x" || pName == "size y" || pName == "size z" || pName == "diameter" ||
                                 pName == "outer diameter" || pName == "inner diameter" || pName == "height" ||
                                 pName == "cylinder height" || pName == "total height" || pName == "length") {
@@ -7796,6 +8205,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         } else if (const auto* sp = scene.paramSplineDesc(eid)) {
                             pw.beforeSpline = *sp;
                             auto ns = *sp;
+                            if (const auto it = parameterPlans.find(guid); it != parameterPlans.end() && plan[it->second].afterSpline) {
+                                ns = *plan[it->second].afterSpline;
+                            }
                             if (vl->nVal <= 0.0) return {false, "Spline dimension must be > 0"};
                             if (pName == "side 1") ns.side1 = vl->nVal * 0.001;
                             else if (pName == "side 2") ns.side2 = vl->nVal * 0.001;
@@ -7807,6 +8219,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         } else if (const auto* exP = scene.extrudeParams(eid)) {
                             pw.beforeExtrude = *exP;
                             auto ne = *exP;
+                            if (const auto it = parameterPlans.find(guid); it != parameterPlans.end() && plan[it->second].afterExtrude) {
+                                ne = *plan[it->second].afterExtrude;
+                            }
                             if (pName == "offset") ne.depth = vl->nVal * 0.001;
                             else return {false, "Unknown extrude parameter: " + pName};
                             pw.afterExtrude = ne;
@@ -7815,6 +8230,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         }
                     } else {
                         return {false, "Unsupported field: " + pw.field};
+                    }
+                    FieldObservation before{};
+                    std::string error;
+                    MiniJson observed{};
+                    if (!readCanonicalField(ow->sVal, fl->sVal, before, error) || !parseMiniJson(before.valueJson, observed)) {
+                        return {false, error.empty() ? "Field value is unavailable" : error};
+                    }
+                    const bool unchanged = (vl->kind == MiniJson::Kind::String && observed.kind == vl->kind && observed.sVal == vl->sVal) ||
+                                           (vl->kind == MiniJson::Kind::Bool && observed.kind == vl->kind && observed.bVal == vl->bVal) ||
+                                           (vl->kind == MiniJson::Kind::Number && observed.kind == vl->kind && observed.nVal == vl->nVal);
+                    if (unchanged) continue;
+                    if (pw.afterSolid || pw.afterSpline || pw.afterExtrude) {
+                        if (const auto it = parameterPlans.find(guid); it != parameterPlans.end()) plan[it->second].publishParameters = false;
+                        parameterPlans[guid] = plan.size();
                     }
                     plan.push_back(std::move(pw));
                 }
@@ -7827,17 +8256,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         if (pw.field == "name") scene.setName(eid, forward ? pw.afterName : pw.beforeName);
                         else if (pw.field == "visible") scene.setVisible(eid, forward ? pw.afterBool : pw.beforeBool);
                         else if (pw.field == "enabled") scene.setEnabled(eid, forward ? pw.afterBool : pw.beforeBool);
-                        else if (pw.beforeSolid && pw.afterSolid) {
+                        else if (pw.publishParameters && pw.beforeSolid && pw.afterSolid) {
                             scene.setParamSolidDesc(eid, forward ? *pw.afterSolid : *pw.beforeSolid, false);
                             cadDirty = true;
-                        } else if (pw.beforeSpline && pw.afterSpline) {
+                        } else if (pw.publishParameters && pw.beforeSpline && pw.afterSpline) {
                             scene.setParamSplineDesc(eid, forward ? *pw.afterSpline : *pw.beforeSpline, false);
                             cadDirty = true;
-                        } else if (pw.beforeExtrude && pw.afterExtrude) {
+                        } else if (pw.publishParameters && pw.beforeExtrude && pw.afterExtrude) {
                             scene.setExtrudeParams(eid, forward ? *pw.afterExtrude : *pw.beforeExtrude, false);
                             cadDirty = true;
                         }
-                        ++state->fieldCasRevisions[pw.guid.toHex() + "|" + pw.field];
                     }
                     if (cadDirty) {
                         scene.markCadDirty();
@@ -7847,6 +8275,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         }
                     }
                 };
+                if (plan.empty()) return {true, "{\"epoch\":" + jsonEscapeStr(state->collabDocEpoch) + ",\"written\":0}"};
                 applyPlan(plan, true);
                 HistoryCustomOp op{};
                 op.approxBytes = plan.size() * 256u + 256u;
@@ -7861,7 +8290,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* nm = CommandBus::getArg<std::string>(args, "name");
             if (!nm) return {false, "Provide writes array or name"};
             Guid128 ownerG{};
-            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity"); e && e->isValid() && scene.isAlive(*e)) {
+            if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) {
+                if (!scene.isAlive(*e)) return {false, "Unknown FrameField owner"};
                 ownerG = scene.guids()[scene.toDense(*e)];
             }
             FrameFieldEntry fe{};
@@ -7873,18 +8303,133 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (args.contains("numValue")) fe.numVal = readDouble(args, "numValue", 0.0);
             if (const auto* b = CommandBus::getArg<bool>(args, "boolValue")) fe.boolVal = *b;
             if (const auto* s = CommandBus::getArg<std::string>(args, "value")) fe.strVal = *s;
+            if (fe.kind != "number" && fe.kind != "bool" && fe.kind != "string" && fe.kind != "json") {
+                return {false, "Unsupported FrameField kind"};
+            }
+            if (!std::isfinite(fe.numVal)) return {false, "FrameField number must be finite"};
+            if (const auto* r = CommandBus::getArg<i64>(args, "expectedRevision");
+                r && (*r < 0 || *r > 9007199254740991ll)) {
+                return {false, "FrameField expectedRevision must be a nonnegative safe integer"};
+            }
             const u64 expRev = CommandBus::getArg<i64>(args, "expectedRevision")
                                    ? static_cast<u64>(std::max<i64>(0, *CommandBus::getArg<i64>(args, "expectedRevision")))
                                    : 0ull;
+            const auto* old = scene.fields().read(ownerG, *nm);
+            const std::optional<FrameFieldEntry> before = old ? std::optional<FrameFieldEntry>(*old) : std::nullopt;
+            const auto currentRevision = typedFieldRevision();
+            if (!currentRevision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
+            if (expRev && (!before || *currentRevision != expRev)) return {false, "FrameField CAS revision mismatch"};
+            if (before && before->kind == fe.kind && before->numVal == fe.numVal &&
+                before->boolVal == fe.boolVal && before->strVal == fe.strVal) return {true, "FrameField unchanged"};
+            if (*currentRevision >= 9007199254740991ull) return {false, "Legacy FrameField CAS revision capacity exhausted"};
             std::string err;
-            if (!scene.fields().write(ownerG, std::move(fe), expRev, &err)) return {false, err};
+            if (!scene.fields().write(ownerG, std::move(fe), 0, &err)) return {false, err};
+            typedFieldRevision();
+            const FrameFieldEntry after = *scene.fields().read(ownerG, *nm);
+            HistoryCustomOp op{};
+            op.approxBytes = sizeof(FrameFieldEntry) * 2u + after.name.size() + after.kind.size() + after.strVal.size() +
+                             (before ? before->name.size() + before->kind.size() + before->strVal.size() : 0u);
+            op.undoFn = [&scene, ownerG, name = *nm, before, typedFieldRevision]() {
+                if (before) scene.fields().write(ownerG, *before);
+                else scene.fields().remove(ownerG, name);
+                typedFieldRevision();
+            };
+            op.redoFn = [&scene, ownerG, after, typedFieldRevision]() { scene.fields().write(ownerG, after); typedFieldRevision(); };
+            scene.commitHistory(HistoryEntry{"Write FrameField", {std::move(op)}});
             return {true, "FrameField saved"};
         });
 
-    auto serializeAuthorEnvelope = [&scene, state](const std::string& ownerTok, Guid128 ownerGuid) -> std::string {
+    bus.registerCommand(
+        {"fields.delete", "Delete a native typed field with chronological Undo and monotonic API revisions",
+         {{"name", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
+        [&scene, typedFieldRevision](const CommandArgs& args) -> CommandResult {
+            Guid128 owner{};
+            if (const auto* entity = CommandBus::getArg<EntityId>(args, "entity")) {
+                if (!scene.isAlive(*entity)) return {false, "Unknown FrameField owner"};
+                owner = scene.guids()[scene.toDense(*entity)];
+            }
+            const auto& name = *CommandBus::getArg<std::string>(args, "name");
+            const auto* entry = scene.fields().read(owner, name);
+            if (!entry) return {false, "FrameField not found: " + name};
+            const FrameFieldEntry before = *entry;
+            const auto revision = typedFieldRevision();
+            if (!revision || *revision >= 9007199254740991ull) return {false, "Legacy FrameField CAS revision capacity exhausted"};
+            scene.fields().remove(owner, name);
+            typedFieldRevision();
+            HistoryCustomOp operation{};
+            operation.approxBytes = sizeof(FrameFieldEntry) + before.name.size() + before.kind.size() + before.strVal.size() + 256u;
+            operation.undoFn = [&scene, owner, before, typedFieldRevision]() {
+                scene.fields().write(owner, before);
+                typedFieldRevision();
+            };
+            operation.redoFn = [&scene, owner, name, typedFieldRevision]() {
+                scene.fields().remove(owner, name);
+                typedFieldRevision();
+            };
+            scene.commitHistory(HistoryEntry{"Delete FrameField", {std::move(operation)}});
+            return {true, "FrameField removed"};
+        });
+
+    using AuthorAllocations = std::unordered_map<std::string, std::unordered_set<std::string>>;
+    auto syncAuthorReservations = [&scene, state]() {
+        if (state->authorReservationDocGen != scene.documentGeneration()) {
+            state->authorAllocations.clear();
+            state->authorReservationDocGen = scene.documentGeneration();
+        }
+        // Observe committed/restored records only. Proposed IDs are reserved by
+        // the successful writer after the entire envelope has passed preflight.
+        for (const auto& [owner, envelope] : scene.authorData().all()) {
+            auto& ids = state->authorAllocations[owner.toHex()];
+            for (const auto& [id, _] : envelope.records) ids.insert(id);
+            ids.insert(envelope.retired.begin(), envelope.retired.end());
+            if (ids.empty()) state->authorAllocations.erase(owner.toHex());
+        }
+    };
+    auto authorAllocationPlan = [state](Guid128 owner, const AuthorEnvelope& envelope, AuthorAllocations& next,
+                                       std::string& error) -> bool {
+        next = state->authorAllocations;
+        auto& ids = next[owner.toHex()];
+        for (const auto& [id, _] : envelope.records) ids.insert(id);
+        ids.insert(envelope.retired.begin(), envelope.retired.end());
+        if (ids.empty()) next.erase(owner.toHex());
+        size_t count = 0;
+        for (const auto& [_, allocated] : next) {
+            if (allocated.size() > 4608u) { error = "Author identity reservation owner limit"; return false; }
+            count += allocated.size();
+        }
+        if (next.size() > 4096u || count > 65536u) { error = "Author identity reservation document limit"; return false; }
+        return true;
+    };
+    auto authorEnvelopeBytes = [](const AuthorEnvelope& envelope) -> u64 {
+        u64 size = sizeof(AuthorEnvelope);
+        for (const auto& [id, record] : envelope.records) {
+            size += sizeof(AuthorRecord) + id.size() + record.id.size() + record.name.size() + record.kind.size() +
+                    record.format.size() + record.payload.size() + record.rawDataValue.size() + record.rawRefsValue.size();
+            for (const auto& ref : record.refsJson) size += sizeof(std::string) + ref.size();
+        }
+        for (const auto& id : envelope.retired) size += sizeof(std::string) + id.size();
+        return size;
+    };
+    auto commitAuthorEnvelope = [&scene, state, authorEnvelopeBytes](Guid128 owner, const AuthorEnvelope& before,
+                                                                    const AuthorEnvelope& after, const std::string& label) {
+        scene.authorData().restoreEnvelope(owner, after);
+        auto restore = [&scene, state, owner](const AuthorEnvelope& envelope) {
+            // Runtime reservations deliberately outlive this restoration, and
+            // a new observation epoch prevents CAS tokens from surviving ABA.
+            state->collabDocEpoch = scene.allocateFreshGuid().toHex();
+            scene.authorData().restoreEnvelope(owner, envelope);
+        };
+        HistoryCustomOp operation{};
+        operation.approxBytes = authorEnvelopeBytes(before) + authorEnvelopeBytes(after) + 256u;
+        operation.undoFn = [restore, before]() { restore(before); };
+        operation.redoFn = [restore, after]() { restore(after); };
+        scene.commitHistory(HistoryEntry{label, {std::move(operation)}});
+    };
+    auto serializeAuthorEnvelope = [&scene, state](const std::string& ownerTok, Guid128 ownerGuid) -> CommandResult {
         const AuthorEnvelope* env = scene.authorData().find(ownerGuid);
         const u64 rev = env ? env->revision : 0ull;
         std::ostringstream oss;
+        oss.precision(std::numeric_limits<f64>::max_digits10);
         oss << "{\"owner\":" << jsonEscapeStr(ownerTok)
             << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
             << ",\"data\":{\"version\":" << (env ? env->version : 1u)
@@ -7902,19 +8447,55 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     << ",\"revision\":" << r.revision
                     << ",\"name\":" << jsonEscapeStr(r.name)
                     << ",\"kind\":" << jsonEscapeStr(r.kind)
-                    << ",\"refs\":[";
-                for (size_t ri = 0; ri < r.refsJson.size(); ++ri) {
-                    if (ri > 0) oss << ",";
-                    oss << r.refsJson[ri];
+                    << ",\"refs\":";
+                hash::FrameValue refs{};
+                if (!r.rawRefsValue.empty()) {
+                    if (!hash::decodeFrameValue(r.rawRefsValue, refs) || refs.kind != hash::FrameValue::Kind::Array) {
+                        return {false, "Author references contain an invalid binary value"};
+                    }
+                    const auto refsJson = frameValueJson(refs);
+                    if (!refsJson) return {false, "Author references contain a non-JSON binary value"};
+                    oss << *refsJson;
+                } else {
+                    oss << '[';
+                    for (size_t ri = 0; ri < r.refsJson.size(); ++ri) { if (ri) oss << ','; oss << r.refsJson[ri]; }
+                    oss << ']';
                 }
-                oss << "],\"payload\":";
-                if (r.format == "application/json" && !r.payload.empty()) oss << r.payload;
+                oss << ",\"payload\":";
+                hash::FrameValue data{};
+                const bool hasData = !r.rawDataValue.empty();
+                if (hasData && !hash::decodeFrameValue(r.rawDataValue, data)) {
+                    return {false, "Author payload contains an invalid binary value"};
+                }
+                const auto dataJson = hasData ? frameValueJson(data) : std::optional<std::string>{};
+                if (hasData && !dataJson) return {false, "Author payload contains a non-JSON binary value"};
+                if (r.kind == "source") {
+                    oss << "{\"language\":" << jsonEscapeStr(r.format) << ",\"text\":" << jsonEscapeStr(r.payload) << '}';
+                } else if (r.kind == "opaque" && hasData) {
+                    oss << "{\"format\":" << jsonEscapeStr(r.format) << ",\"version\":" << r.payloadVersion
+                        << ",\"data\":" << *dataJson << '}';
+                } else if (hasData) oss << *dataJson;
+                else if (r.format == "application/json") {
+                    MiniJson legacyPayload{};
+                    std::string error;
+                    if (!parseMiniJsonValue(r.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
+                    if (!validAuthorJson(legacyPayload, error)) return {false, error};
+                    oss << r.payload;
+                }
                 else oss << jsonEscapeStr(r.payload);
                 oss << "}";
             }
         }
-        oss << "]}}";
-        return oss.str();
+        oss << ']';
+        if (env && !env->retired.empty()) {
+            std::vector<std::string> retired(env->retired.begin(), env->retired.end());
+            std::sort(retired.begin(), retired.end());
+            oss << ",\"retired\":[";
+            for (size_t i = 0; i < retired.size(); ++i) { if (i) oss << ','; oss << jsonEscapeStr(retired[i]); }
+            oss << ']';
+        }
+        oss << "}}";
+        return {true, oss.str()};
     };
 
     bus.registerCommand(
@@ -7927,7 +8508,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             Guid128 guid{};
             bool isScene = false;
             if (!resolveOwnerEntity(ow, eid, guid, isScene)) return {false, "Unknown authorData owner: " + ow};
-            return {true, serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid)};
+            return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
         });
 
     bus.registerCommand(
@@ -7940,7 +8521,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             Guid128 guid{};
             bool isScene = false;
             if (!resolveOwnerEntity(ow, eid, guid, isScene)) return {false, "Unknown authorData owner: " + ow};
-            return {true, serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid)};
+            return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
         });
 
     bus.registerCommand(
@@ -7949,8 +8530,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
           {"id", ArgType::String, false}, {"payload", ArgType::String, false},
           {"kind", ArgType::String, false}, {"format", ArgType::String, false},
           {"entity", ArgType::EntityId, false}, {"expectedRevision", ArgType::Int, false}}},
-        [&scene, state, syncCollab, parseMiniJson, resolveOwnerEntity, serializeAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, parseMiniJson, resolveOwnerEntity, serializeAuthorEnvelope,
+         syncAuthorReservations, authorAllocationPlan, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
             syncCollab();
+            syncAuthorReservations();
             const auto* owStr   = CommandBus::getArg<std::string>(args, "owner");
             const auto* expStr  = CommandBus::getArg<std::string>(args, "expected");
             const auto* recsStr = CommandBus::getArg<std::string>(args, "records");
@@ -7966,7 +8549,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const MiniJson* ep = expJ.get("epoch");
                 const MiniJson* rv = expJ.get("revision");
                 if (!ep || ep->kind != MiniJson::Kind::String || !rv || rv->kind != MiniJson::Kind::Number ||
-                    std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0) {
+                    std::trunc(rv->nVal) != rv->nVal || rv->nVal < 0.0 || rv->nVal >= 9007199254740991.0) {
                     return {false, "expected requires string epoch and integer revision"};
                 }
                 if (ep->sVal != state->collabDocEpoch) return {false, "CONFLICT: authorData epoch mismatch"};
@@ -7978,36 +8561,41 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!parseMiniJson(*recsStr, recsJ) || recsJ.kind != MiniJson::Kind::Array || recsJ.arr.size() > AuthorDataStore::kMaxRecordsPerOwner) {
                     return {false, "records must be an array of at most 512 records"};
                 }
+                std::string validationError;
+                if (!validAuthorJson(recsJ, validationError)) return {false, validationError};
                 AuthorEnvelope afterEnv = beforeEnv;
                 afterEnv.records.clear();
-                afterEnv.revision = beforeEnv.revision + 1u;
+                bool changed = recsJ.arr.size() != beforeEnv.records.size();
                 for (const auto& item : recsJ.arr) {
-                    if (item.kind != MiniJson::Kind::Object) return {false, "Each authorData record must be an object"};
-                    const MiniJson* rid = item.get("id");
-                    if (!rid || rid->kind != MiniJson::Kind::String || rid->sVal.empty() || rid->sVal.size() > 128u) {
-                        return {false, "Each authorData record requires a valid id"};
+                    AuthorRecord record{};
+                    if (!parseAuthorRecord(item, record, validationError)) return {false, validationError};
+                    if (afterEnv.records.contains(record.id)) return {false, "Duplicate author record identity"};
+                    const auto previous = beforeEnv.records.find(record.id);
+                    const auto reserved = state->authorAllocations.find(guid.toHex());
+                    if (beforeEnv.retired.contains(record.id) ||
+                        (previous == beforeEnv.records.end() && reserved != state->authorAllocations.end() && reserved->second.contains(record.id))) {
+                        return {false, "CONFLICT: Author record identity was retired; use a fresh ID"};
                     }
-                    AuthorRecord r{};
-                    r.id       = rid->sVal;
-                    r.revision = afterEnv.revision;
-                    if (const auto* rn = item.get("name"); rn && rn->kind == MiniJson::Kind::String) r.name = rn->sVal;
-                    if (const auto* rk = item.get("kind"); rk && rk->kind == MiniJson::Kind::String) r.kind = rk->sVal;
-                    if (const auto* rr = item.get("refs"); rr && rr->kind == MiniJson::Kind::Array) {
-                        for (const auto& refItem : rr->arr) r.refsJson.push_back(refItem.raw);
-                    }
-                    if (const auto* rp = item.get("payload")) {
-                        r.format  = "application/json";
-                        r.payload = rp->raw;
-                    }
-                    afterEnv.records[r.id] = std::move(r);
+                    const bool same = previous != beforeEnv.records.end() &&
+                        previous->second.name == record.name && previous->second.kind == record.kind &&
+                        previous->second.format == record.format && previous->second.payload == record.payload &&
+                        previous->second.payloadVersion == record.payloadVersion &&
+                        previous->second.rawDataValue == record.rawDataValue && previous->second.rawRefsValue == record.rawRefsValue;
+                    // Preserve the native server-assigned record revision form;
+                    // canonical payloads and references use the Web data model.
+                    record.revision = previous == beforeEnv.records.end() ? 0u : previous->second.revision + (same ? 0u : 1u);
+                    changed = changed || !same;
+                    afterEnv.records.emplace(record.id, std::move(record));
                 }
-                scene.authorData().restoreEnvelope(guid, afterEnv);
-                HistoryCustomOp op{};
-                op.approxBytes = 512u + recsStr->size();
-                op.undoFn = [&scene, guid, b = beforeEnv]() { scene.authorData().restoreEnvelope(guid, b); };
-                op.redoFn = [&scene, guid, a = afterEnv]() { scene.authorData().restoreEnvelope(guid, a); };
-                scene.commitHistory(HistoryEntry{"Replace AuthorData", {std::move(op)}});
-                return {true, serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid)};
+                if (!changed) return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
+                for (const auto& [id, _] : beforeEnv.records) if (!afterEnv.records.contains(id)) afterEnv.retired.insert(id);
+                if (afterEnv.retired.size() > AuthorDataStore::kMaxRetiredPerOwner) return {false, "Owner retired tombstone cap (4096) reached"};
+                afterEnv.revision = beforeEnv.revision + 1u;
+                AuthorAllocations allocations;
+                if (!authorAllocationPlan(guid, afterEnv, allocations, validationError)) return {false, validationError};
+                commitAuthorEnvelope(guid, beforeEnv, afterEnv, "Replace AuthorData");
+                state->authorAllocations = std::move(allocations);
+                return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
             }
 
             // Legacy single-record replace path (command_bus.cpp compatibility)
@@ -8015,7 +8603,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* rpl = CommandBus::getArg<std::string>(args, "payload");
             if (!rid || !rpl) return {false, "Provide owner+expected+records or id+payload"};
             Guid128 ownerG{};
-            if (const auto* eid = CommandBus::getArg<EntityId>(args, "entity"); eid && eid->isValid() && scene.isAlive(*eid)) {
+            if (const auto* eid = CommandBus::getArg<EntityId>(args, "entity")) {
+                if (!scene.isAlive(*eid)) return {false, "Unknown authorData owner"};
                 ownerG = scene.guids()[scene.toDense(*eid)];
             }
             AuthorRecord rec{};
@@ -8023,12 +8612,71 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             rec.payload = *rpl;
             if (const auto* k = CommandBus::getArg<std::string>(args, "kind")) rec.kind = *k;
             if (const auto* f = CommandBus::getArg<std::string>(args, "format")) rec.format = *f;
+            if (rec.format == "application/json") {
+                MiniJson legacyPayload{};
+                std::string error;
+                if (!parseMiniJsonValue(rec.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
+                if (!validAuthorJson(legacyPayload, error)) return {false, error};
+            }
+            if (const auto* revision = CommandBus::getArg<i64>(args, "expectedRevision"); revision && *revision < 0) {
+                return {false, "AuthorData expectedRevision must be nonnegative"};
+            }
             const u64 expRev = CommandBus::getArg<i64>(args, "expectedRevision")
                                    ? static_cast<u64>(std::max<i64>(0, *CommandBus::getArg<i64>(args, "expectedRevision")))
                                    : 0ull;
+            syncAuthorReservations();
+            const auto* before = scene.authorData().find(ownerG);
+            const AuthorEnvelope beforeEnv = before ? *before : AuthorEnvelope{};
+            if (expRev && expRev != beforeEnv.revision) return {false, "CAS revision mismatch"};
+            if (rec.id.empty() || rec.id.size() > 128u) return {false, "Invalid authorData record id"};
+            const auto allocated = state->authorAllocations.find(ownerG.toHex());
+            if (beforeEnv.retired.contains(rec.id) || (!beforeEnv.records.contains(rec.id) &&
+                allocated != state->authorAllocations.end() && allocated->second.contains(rec.id))) {
+                return {false, "Record id is permanently retired in this document"};
+            }
+            const auto old = beforeEnv.records.find(rec.id);
+            if (old != beforeEnv.records.end() && old->second.kind == rec.kind && old->second.format == rec.format && old->second.payload == rec.payload) {
+                return {true, "AuthorData unchanged"};
+            }
+            AuthorEnvelope afterEnv = beforeEnv;
+            if (!afterEnv.records.contains(rec.id) && afterEnv.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) {
+                return {false, "Owner authorData record limit (512) reached"};
+            }
+            rec.revision = ++afterEnv.revision;
+            afterEnv.records[rec.id] = std::move(rec);
             std::string err;
-            if (!scene.authorData().replace(ownerG, std::move(rec), expRev, &err)) return {false, err};
+            AuthorAllocations allocations;
+            if (!authorAllocationPlan(ownerG, afterEnv, allocations, err)) return {false, err};
+            commitAuthorEnvelope(ownerG, beforeEnv, afterEnv, "Replace AuthorData");
+            state->authorAllocations = std::move(allocations);
             return {true, "AuthorData saved"};
+        });
+
+    bus.registerCommand(
+        {"authorData.remove", "Remove an inert author record with a tombstone and one chronological Undo",
+         {{"id", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
+        [&scene, state, syncAuthorReservations, authorAllocationPlan, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
+            syncAuthorReservations();
+            Guid128 owner{};
+            if (const auto* entity = CommandBus::getArg<EntityId>(args, "entity")) {
+                if (!scene.isAlive(*entity)) return {false, "Unknown authorData owner"};
+                owner = scene.guids()[scene.toDense(*entity)];
+            }
+            const auto& id = *CommandBus::getArg<std::string>(args, "id");
+            const auto* current = scene.authorData().find(owner);
+            if (!current || !current->records.contains(id)) return {false, "AuthorData record not found"};
+            AuthorEnvelope after = *current;
+            after.records.erase(id);
+            after.retired.insert(id);
+            if (after.retired.size() > AuthorDataStore::kMaxRetiredPerOwner) return {false, "Owner retired tombstone cap (4096) reached"};
+            ++after.revision;
+            AuthorAllocations allocations;
+            std::string error;
+            if (!authorAllocationPlan(owner, after, allocations, error)) return {false, error};
+            const AuthorEnvelope before = *current;
+            commitAuthorEnvelope(owner, before, after, "Remove AuthorData");
+            state->authorAllocations = std::move(allocations);
+            return {true, "AuthorData removed"};
         });
 
     (void)clipboard;

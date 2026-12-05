@@ -115,6 +115,8 @@ export function resolveMaterialProps(tagParams) {
     if (!Number.isFinite(epsR) || epsR < 1) throw fail('INVALID_MATERIAL', 'Custom Permittivity must be >= 1.');
     if (!Number.isFinite(tanD) || tanD < 0) throw fail('INVALID_MATERIAL', 'Custom Loss tangent must be >= 0.');
     if (!Number.isFinite(sigma) || sigma < 0) throw fail('INVALID_MATERIAL', 'Custom Conductivity must be >= 0 S/m.');
+    if ([epsR, tanD].some(v => !Number.isFinite(Math.fround(v))))
+      throw fail('INVALID_MATERIAL', 'Custom dielectric material exceeds the Float32 solver range.');
     const isMetal = sigma >= 1e5;
     return {
       name: 'Custom', custom: true,
@@ -820,6 +822,9 @@ export function buildYeeModel(domain, bodies, terminals, targets, avoids, optSpa
     const sig = isMetal
       ? conductorSheetSigma(b.material, freqPlan.fCenterHz, pitchMin)
       : dielectricEffectiveSigma(b.material, freqPlan.fCenterHz);
+    // Infinity is an intentional PEC/conductor limit; dielectric overflow is not.
+    if (!isMetal && (!Number.isFinite(Math.fround(b.material.epsR)) || !Number.isFinite(Math.fround(sig))))
+      throw fail('INVALID_MATERIAL', 'Dielectric material coefficients exceed the Float32 solver range.');
     if (!isMetal && b.material.epsR > maxEpsR) maxEpsR = b.material.epsR;
     for (let c = 0; c < count; c++) {
       if (!((occ[c >>> 5] >>> (c & 31)) & 1)) continue;

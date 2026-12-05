@@ -77,6 +77,12 @@
         "Force z": 0,
         "Speed limit": 1
       },
+      "fieldOptions": {
+        "Force x": {"unit": "eV/Å", "access": "read-write"},
+        "Force y": {"unit": "eV/Å", "access": "read-write"},
+        "Force z": {"unit": "eV/Å", "access": "read-write"},
+        "Speed limit": {"unit": "Å/fs", "minimum": 5e-324, "access": "read-write"}
+      },
       "disable": true
     },
     {

@@ -387,14 +387,28 @@ export function buildGoalDensity(targetParams, customMask, size = 64) {
 
 export function summarizePowerLedger(sources, terminals, tolerance = {absoluteWatts: 1e-5, relative: 1e-4}) {
   const ch = ['usefulWatts', 'unwantedWatts', 'absorbedWatts', 'escapedWatts', 'unresolvedWatts'];
+  const nonnegative = (value, label) => {
+    if (!Number.isFinite(value) || value < 0) throw fail('OPTICS_LEDGER_INVALID', label + ' must be finite and nonnegative.');
+    return value;
+  };
+  const finite = value => {
+    if (!Number.isFinite(value)) throw fail('OPTICS_LEDGER_OVERFLOW', 'Power ledger arithmetic exceeds the finite numeric range.');
+    return value;
+  };
+  if (!Array.isArray(sources) || !Array.isArray(terminals) || sources.length !== terminals.length)
+    throw fail('OPTICS_LEDGER_INVALID', 'Expected one terminal aggregate per source.');
+  const absoluteWatts = nonnegative(tolerance?.absoluteWatts, 'Absolute tolerance');
+  const relative = nonnegative(tolerance?.relative, 'Relative tolerance');
   const perSource = [];
   const tot = {emittedWatts: 0, usefulWatts: 0, unwantedWatts: 0, absorbedWatts: 0, escapedWatts: 0, unresolvedWatts: 0};
   for (let i = 0; i < sources.length; i++) {
     const s = sources[i], t = terminals[i];
-    const emitted = Math.max(0, s.emittedWatts);
-    const accounted = ch.reduce((acc, k) => acc + Math.max(0, t[k] || 0), 0);
+    if (!s || !t || typeof s.hash !== 'string' || t.sourceHash !== s.hash)
+      throw fail('OPTICS_LEDGER_INVALID', 'Terminal aggregate must match its source.');
+    const emitted = nonnegative(s.emittedWatts, 'Emitted power');
+    const accounted = ch.reduce((acc, k) => finite(acc + nonnegative(t[k], k)), 0);
     const residual = emitted - accounted;
-    const tolW = tolerance.absoluteWatts + tolerance.relative * emitted;
+    const tolW = finite(absoluteWatts + relative * emitted);
     const balanced = (emitted > 0 || accounted === 0) && Math.abs(residual) <= tolW;
     perSource.push({
       sourceHash: s.hash,
@@ -407,16 +421,16 @@ export function summarizePowerLedger(sources, terminals, tolerance = {absoluteWa
       accountedWatts: accounted,
       residualWatts: residual,
       toleranceWatts: tolW,
-      efficiency: emitted > 0 ? t.usefulWatts / emitted : null,
-      unresolvedFraction: emitted > 0 ? t.unresolvedWatts / emitted : null,
+      efficiency: emitted > 0 ? finite(t.usefulWatts / emitted) : null,
+      unresolvedFraction: emitted > 0 ? finite(t.unresolvedWatts / emitted) : null,
       balanced
     });
-    tot.emittedWatts += emitted;
-    for (const k of ch) tot[k] += Math.max(0, t[k] || 0);
+    tot.emittedWatts = finite(tot.emittedWatts + emitted);
+    for (const k of ch) tot[k] = finite(tot[k] + t[k]);
   }
-  const accounted = ch.reduce((acc, k) => acc + tot[k], 0);
+  const accounted = ch.reduce((acc, k) => finite(acc + tot[k]), 0);
   const residual = tot.emittedWatts - accounted;
-  const tolW = tolerance.absoluteWatts + tolerance.relative * tot.emittedWatts;
+  const tolW = finite(absoluteWatts + relative * tot.emittedWatts);
   const totBalanced = (tot.emittedWatts > 0 || accounted === 0) && Math.abs(residual) <= tolW;
   return {
     sourceCount: perSource.length,
@@ -426,8 +440,8 @@ export function summarizePowerLedger(sources, terminals, tolerance = {absoluteWa
       accountedWatts: accounted,
       residualWatts: residual,
       toleranceWatts: tolW,
-      efficiency: tot.emittedWatts > 0 ? tot.usefulWatts / tot.emittedWatts : null,
-      unresolvedFraction: tot.emittedWatts > 0 ? tot.unresolvedWatts / tot.emittedWatts : null,
+      efficiency: tot.emittedWatts > 0 ? finite(tot.usefulWatts / tot.emittedWatts) : null,
+      unresolvedFraction: tot.emittedWatts > 0 ? finite(tot.unresolvedWatts / tot.emittedWatts) : null,
       balanced: totBalanced
     },
     balanced: totBalanced && perSource.every(r => r.balanced)

@@ -43,6 +43,19 @@
         "Start G-code": "G21\nG90\nG17\nG94",
         "Tool Change G-code": "M5\nM0",
         "Progress": 0
+      },
+      "fieldOptions": {
+        "Diameter": {"unit": "mm", "access": "read-write"},
+        "Angle": {"unit": "°", "access": "read-write"},
+        "Step Down": {"unit": "mm", "access": "read-write"},
+        "Step Over": {"unit": "mm", "access": "read-write"},
+        "Ramp Angle": {"unit": "°", "minimum": 0, "maximum": 90, "access": "read-write"},
+        "Feed": {"unit": "mm/min", "access": "read-write"},
+        "Plunge": {"unit": "mm/min", "access": "read-write"},
+        "Spindle": {"unit": "RPM", "access": "read-write"},
+        "Safe Dist": {"unit": "mm", "minimum": 0, "access": "read-write"},
+        "Tolerance": {"unit": "mm", "minimum": 0.0001, "maximum": 100, "access": "read-write"},
+        "Progress": {"unit": ""}
       }
     }
   ]

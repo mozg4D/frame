@@ -22,6 +22,17 @@
         "Perimeters": 1,
         "Max deviation": 0.02
       },
+      "fieldOptions": {
+        "Start layer": {"unit": ""},
+        "Finish layer": {"unit": ""},
+        "Layer position": {"unit": ""},
+        "Overhang angle": {"unit": "°", "minimum": 0, "maximum": 90, "access": "read-write"},
+        "Line width": {"unit": "mm", "minimum": 0.1, "maximum": 100, "access": "read-write"},
+        "Layer height": {"unit": "mm", "minimum": 0.1, "maximum": 100, "access": "read-write"},
+        "Initial layer height": {"unit": "mm", "minimum": 0.1, "maximum": 100, "access": "read-write"},
+        "Perimeters": {"unit": "", "minimum": 1, "maximum": 1000, "integer": true, "access": "read-write"},
+        "Max deviation": {"unit": "mm", "minimum": 0.0001, "maximum": 10, "access": "read-write"}
+      },
       "parameterResets": {
         "Start layer": {
           "Layer position": 0

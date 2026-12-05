@@ -15,7 +15,9 @@ namespace frame::editor {
 //   {"op":"call","tool":"<name>","args":{...}}
 //   {"op":"batch","calls":[{"tool":"...","args":{...}}, ...],"stopOnError":true}
 //
-// Validates every tool call against its registered CommandSchema before mutation!
+// Preflights direct schemas and earlier-result references before batch admission.
+// Batches are sequential and non-atomic: handler/result-dependent errors retain
+// partial completion and each successful command's independent Undo entry.
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene);
 
 } // namespace frame::editor
