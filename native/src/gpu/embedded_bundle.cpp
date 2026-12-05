@@ -1,0 +1,327 @@
+#include "gpu/embedded_bundle.hpp"
+
+#include "io/gzip_codec.hpp"
+
+#include <d3d12.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <span>
+#include <string>
+#include <unordered_map>
+
+namespace frame::gpu {
+
+namespace {
+
+constexpr WORD kBundleResId = 101;
+
+struct BundleEntry {
+    u32 rawSize    = 0u;
+    u32 gzSize     = 0u;
+    u64 dataOffset = 0u;
+};
+
+struct BundleIndex {
+    bool initialized = false;
+    const u8* base   = nullptr;
+    size_t    size   = 0u;
+    std::unordered_map<std::string, BundleEntry> entries;
+};
+
+std::mutex  gBundleMutex;
+BundleIndex gBundle;
+
+void ensureIndexLocked() {
+    if (gBundle.initialized) return;
+    gBundle.initialized = true;
+
+    HMODULE mod = GetModuleHandleW(nullptr);
+    HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(kBundleResId), RT_RCDATA);
+    if (!res) return;
+    const DWORD resSize = SizeofResource(mod, res);
+    if (resSize < 8u) return;
+    HGLOBAL loaded = LoadResource(mod, res);
+    if (!loaded) return;
+    const u8* ptr = static_cast<const u8*>(LockResource(loaded));
+    if (!ptr || std::memcmp(ptr, "FRMB", 4) != 0) return;
+
+    u32 count = 0u;
+    std::memcpy(&count, ptr + 4, sizeof(u32));
+    size_t pos = 8u;
+    gBundle.base = ptr;
+    gBundle.size = static_cast<size_t>(resSize);
+    gBundle.entries.reserve(count);
+
+    for (u32 i = 0u; i < count; ++i) {
+        if (pos + 20u > gBundle.size) {
+            gBundle.entries.clear();
+            gBundle.base = nullptr;
+            return;
+        }
+        u32 nameLen = 0u, rawSz = 0u, gzSz = 0u;
+        u64 dataOff = 0u;
+        std::memcpy(&nameLen, ptr + pos + 0u, 4u);
+        std::memcpy(&rawSz,   ptr + pos + 4u, 4u);
+        std::memcpy(&gzSz,    ptr + pos + 8u, 4u);
+        std::memcpy(&dataOff, ptr + pos + 12u, 8u);
+        pos += 20u;
+        if (pos + nameLen > gBundle.size || dataOff + gzSz > gBundle.size) {
+            gBundle.entries.clear();
+            gBundle.base = nullptr;
+            return;
+        }
+        std::string key(reinterpret_cast<const char*>(ptr + pos), nameLen);
+        pos += nameLen;
+        gBundle.entries.emplace(std::move(key), BundleEntry{rawSz, gzSz, dataOff});
+    }
+}
+
+std::filesystem::path getFrameRuntimeCacheDir() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        return std::filesystem::path(buf) / L"Frame" / L"runtime_621";
+    }
+    const DWORD tn = GetTempPathW(MAX_PATH, buf);
+    if (tn > 0u && tn < MAX_PATH) {
+        return std::filesystem::path(buf) / L"Frame" / L"runtime_621";
+    }
+    return std::filesystem::temp_directory_path() / L"Frame" / L"runtime_621";
+}
+
+bool extractEntryIfNeeded(const std::string& key, const BundleEntry& ent, const u8* base, const std::filesystem::path& dstPath) {
+    std::error_code ec;
+    if (std::filesystem::exists(dstPath, ec) && !ec) {
+        const auto existingSz = std::filesystem::file_size(dstPath, ec);
+        if (!ec && existingSz == static_cast<uintmax_t>(ent.rawSize)) {
+            return true;
+        }
+    }
+    std::filesystem::create_directories(dstPath.parent_path(), ec);
+
+    std::vector<u8> raw;
+    std::string err;
+    if (!io::gzipDecompress(std::span<const u8>(base + ent.dataOffset, ent.gzSize), raw,
+                            static_cast<u64>(ent.rawSize) + 1024u, &err)) {
+        std::fprintf(stderr, "[FrameBundle] Failed to decompress %s: %s\n", key.c_str(), err.c_str());
+        return false;
+    }
+
+    // Write atomically via sibling temp file so concurrent launches never see a half-written DLL
+    std::filesystem::path tmpPath = dstPath;
+    tmpPath += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    {
+        std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        if (!f.good()) return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        // Another concurrent instance may already have extracted & locked the DLL — verify target size
+        std::filesystem::remove(tmpPath, ec);
+        const auto existingSz = std::filesystem::file_size(dstPath, ec);
+        return (!ec && existingSz == static_cast<uintmax_t>(ent.rawSize));
+    }
+    return true;
+}
+
+} // namespace
+
+bool hasEmbeddedBundle() {
+    std::lock_guard<std::mutex> lk(gBundleMutex);
+    ensureIndexLocked();
+    return gBundle.base != nullptr && !gBundle.entries.empty();
+}
+
+bool readEmbeddedFile(std::string_view key, std::vector<u8>& outBytes) {
+    const u8* base = nullptr;
+    BundleEntry ent{};
+    {
+        std::lock_guard<std::mutex> lk(gBundleMutex);
+        ensureIndexLocked();
+        if (!gBundle.base) return false;
+        auto it = gBundle.entries.find(std::string(key));
+        if (it == gBundle.entries.end()) return false;
+        base = gBundle.base;
+        ent  = it->second;
+    }
+    outBytes.clear();
+    outBytes.reserve(ent.rawSize);
+    std::string err;
+    if (!io::gzipDecompress(std::span<const u8>(base + ent.dataOffset, ent.gzSize), outBytes,
+                            static_cast<u64>(ent.rawSize) + 1024u, &err)) {
+        std::fprintf(stderr, "[FrameBundle] Decompress failed for %.*s: %s\n",
+                     static_cast<int>(key.size()), key.data(), err.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::filesystem::path ensureEmbeddedAgilitySdk(const std::filesystem::path& exeDir) {
+    std::error_code ec;
+    // If local D3D12\D3D12Core.dll sits beside the exe (dev builds), use the standard PE export path!
+    if (std::filesystem::exists(exeDir / "D3D12" / "D3D12Core.dll", ec) && !ec) {
+        return {};
+    }
+
+    const u8* base = nullptr;
+    std::vector<std::pair<std::string, BundleEntry>> dllEntries;
+    {
+        std::lock_guard<std::mutex> lk(gBundleMutex);
+        ensureIndexLocked();
+        if (!gBundle.base) return {};
+        base = gBundle.base;
+        for (const auto& [k, v] : gBundle.entries) {
+            if (k.starts_with("D3D12/")) dllEntries.push_back({k, v});
+        }
+    }
+    if (dllEntries.empty()) return {};
+
+    const std::filesystem::path d3dDir = getFrameRuntimeCacheDir() / L"D3D12";
+    bool coreOk = false;
+    for (const auto& [k, ent] : dllEntries) {
+        const std::string fname = k.substr(6u);
+        const std::filesystem::path dst = d3dDir / std::filesystem::path(fname);
+        const bool ok = extractEntryIfNeeded(k, ent, base, dst);
+        if (fname == "D3D12Core.dll" && ok) coreOk = true;
+    }
+    return coreOk ? d3dDir : std::filesystem::path{};
+}
+
+bool relaunchFromAgilityCacheIfNeeded(const std::filesystem::path& exePath,
+                                      const std::filesystem::path& agilitySdkDir,
+                                      int& outExitCode) {
+    outExitCode = 0;
+    if (agilitySdkDir.empty()) return false;
+
+    // If OS natively supports ID3D12SDKConfiguration1 (Windows 11 23H2/24H2+), no relaunch is needed!
+    Microsoft::WRL::ComPtr<ID3D12SDKConfiguration1> sdkConfig;
+    if (SUCCEEDED(D3D12GetInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(&sdkConfig))) && sdkConfig) {
+        return false;
+    }
+
+    const std::filesystem::path runtimeRoot = agilitySdkDir.parent_path();
+    std::error_code ec;
+    if (std::filesystem::equivalent(exePath.parent_path(), runtimeRoot, ec) && !ec) {
+        return false; // Already running from the Agility cache directory (avoid recursion)
+    }
+
+    const std::filesystem::path cachedExe = runtimeRoot / L"Frame.exe";
+    bool needCopy = true;
+    if (std::filesystem::exists(cachedExe, ec) && !ec) {
+        const auto srcSz = std::filesystem::file_size(exePath, ec);
+        const auto dstSz = std::filesystem::file_size(cachedExe, ec);
+        const auto srcTm = std::filesystem::last_write_time(exePath, ec);
+        const auto dstTm = std::filesystem::last_write_time(cachedExe, ec);
+        if (!ec && srcSz == dstSz && srcTm == dstTm) {
+            needCopy = false;
+        }
+    }
+    if (needCopy) {
+        if (!CopyFileW(exePath.c_str(), cachedExe.c_str(), FALSE)) {
+            // If cachedExe is locked by another running Frame instance, use a size-stamped copy
+            const auto srcSz = std::filesystem::file_size(exePath, ec);
+            const std::filesystem::path altExe = runtimeRoot / (L"Frame_" + std::to_wstring(srcSz) + L".exe");
+            if (!std::filesystem::exists(altExe, ec) && !CopyFileW(exePath.c_str(), altExe.c_str(), FALSE)) {
+                return false;
+            }
+            // Launch altExe below
+            std::wstring rawCmd = GetCommandLineW();
+            std::wstring tail;
+            if (!rawCmd.empty()) {
+                size_t p = 0;
+                if (rawCmd[0] == L'"') {
+                    const size_t q = rawCmd.find(L'"', 1);
+                    p = (q == std::wstring::npos) ? rawCmd.size() : q + 1;
+                } else {
+                    while (p < rawCmd.size() && rawCmd[p] != L' ' && rawCmd[p] != L'\t') ++p;
+                }
+                tail = rawCmd.substr(p);
+            }
+            std::wstring cmdLine = L"\"" + altExe.wstring() + L"\"" + tail;
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(altExe.c_str(), cmdLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+                return false;
+            }
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            DWORD code = 0;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            outExitCode = static_cast<int>(code);
+            return true;
+        }
+        // Preserve timestamp so subsequent runs skip CopyFileW cleanly
+        const auto srcTm = std::filesystem::last_write_time(exePath, ec);
+        if (!ec) std::filesystem::last_write_time(cachedExe, srcTm, ec);
+    }
+
+    // Extract original command-line arguments after argv[0]
+    std::wstring rawCmd = GetCommandLineW();
+    std::wstring tail;
+    if (!rawCmd.empty()) {
+        size_t p = 0;
+        if (rawCmd[0] == L'"') {
+            const size_t q = rawCmd.find(L'"', 1);
+            p = (q == std::wstring::npos) ? rawCmd.size() : q + 1;
+        } else {
+            while (p < rawCmd.size() && rawCmd[p] != L' ' && rawCmd[p] != L'\t') ++p;
+        }
+        tail = rawCmd.substr(p);
+    }
+    std::wstring cmdLine = L"\"" + cachedExe.wstring() + L"\"" + tail;
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(cachedExe.c_str(), cmdLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    // Wait for child process when invoked with CLI flags (headless/pipe/screenshot), or return immediately on GUI double-click!
+    const bool hasArgs = tail.find_first_not_of(L" \t") != std::wstring::npos;
+    if (hasArgs) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        outExitCode = static_cast<int>(code);
+    } else {
+        outExitCode = 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+std::filesystem::path ensureEmbeddedAssets(const std::filesystem::path& exeDir) {
+    (void)exeDir;
+    const u8* base = nullptr;
+    std::vector<std::pair<std::string, BundleEntry>> assetEntries;
+    {
+        std::lock_guard<std::mutex> lk(gBundleMutex);
+        ensureIndexLocked();
+        if (!gBundle.base) return {};
+        base = gBundle.base;
+        for (const auto& [k, v] : gBundle.entries) {
+            if (k.starts_with("models/") || k.starts_with("textures/")) {
+                assetEntries.push_back({k, v});
+            }
+        }
+    }
+    if (assetEntries.empty()) return {};
+
+    const std::filesystem::path assetsRoot = getFrameRuntimeCacheDir() / L"assets";
+    for (const auto& [k, ent] : assetEntries) {
+        const std::filesystem::path dst = assetsRoot / std::filesystem::path(k);
+        extractEntryIfNeeded(k, ent, base, dst);
+    }
+    return assetsRoot;
+}
+
+} // namespace frame::gpu

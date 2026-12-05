@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 04 dec 22:55">
+<meta name="frame-version" content="2026 05 dec 03:58">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -129,6 +129,7 @@ padding:0;text-align:center;outline:none;overflow:hidden;text-overflow:ellipsis;
 .me-preview .me-tex-btn{outline:1px solid #080808;outline-offset:-1px}
 .view{background:#101010;min-width:0;min-height:0}.frame-viewport-canvas{position:absolute;inset:0;width:100%;height:100%;display:block}#frame-curves{background:#101010}
 #panel,#panels,.panel-content,#obWrap,#obScroll,.tabbtn.on{background:#101010}
+#frameDesktopLink{display:flex;align-items:center;justify-content:space-between;height:22px;padding:0 6px;flex-shrink:0;text-decoration:none;background:#15181e;border-bottom:1px solid #222;color:#b8c7dc!important;white-space:nowrap;cursor:pointer}#frameDesktopLink span{color:inherit!important}#frameDesktopLink .exe-meta{color:#788496!important}#frameDesktopLink:hover{background:#293747;color:#fff!important;box-shadow:inset 0 -1px 0 #6681ad}#frameDesktopLink:hover .exe-meta{color:#c9d8ee!important}#frameDesktopLink:focus-visible{outline:1px solid #8fb8ff;outline-offset:-1px}
 #materialsPanel{background:repeating-conic-gradient(#101010 0 25%,#0c0c0c 0 50%) 0/16px 16px}
 button.on,button[aria-pressed=true],.frame-attribute-button[aria-pressed=true]{background:#293747!important;box-shadow:inset 0 0 0 1px #6681ad}
 #btnSolid,#btnShading{background:transparent!important;box-shadow:none}
@@ -180,6 +181,7 @@ html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-en
 </main>
 
 <div id="panel">
+<a id="frameDesktopLink" href="./Frame.exe" download="Frame.exe" title="Download standalone Frame Native for Windows (DX12, single .exe)"><span>↓ Frame.exe</span><span class="exe-meta">Win DX12</span></a>
 <div id="filebar">
 <button type="button" class="tbtn" id="btnNew" aria-label="New file" title="New file"></button>
 <button type="button" class="tbtn" id="btnOpen" aria-label="Open (.hash)"     title="Open (.hash)"></button>

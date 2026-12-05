@@ -107,6 +107,7 @@ enum class EditorHostEvent : u32 {
     ToggleSplineDraw,
     ToggleSplineLineCut,
     ConvertToSplinePatch,
+    ConvertToQuadSplinePatch,
     LoadMaterialMap,
     ApplyLibraryTexture,
     AssignMaterialAtViewport,
@@ -430,6 +431,7 @@ public:
     u32         activeMapSlot() const { return activeMapSlot_; }
     f32         pendingCreaseDeg() const { return pendingCreaseDeg_; }
     f32         pendingSoftSelRadius() const { return pendingSoftSelRadius_; }
+    u32         quadPatchTargetCells() const { return quadPatchTargetCells_; }
     u32         lastUvEditedMeshIndex() const { return lastUvEditedMeshIdx_; }
     bool        takeUvBeforeSnapshot(CanonicalMesh& outBefore);
     DisplayUnit displayUnit() const { return displayUnit_; }
@@ -756,6 +758,7 @@ private:
     // Pending mesh/soft-selection numeric edits communicated to host
     f32 pendingCreaseDeg_     = 44.0f;
     f32 pendingSoftSelRadius_ = 0.5f;
+    u32 quadPatchTargetCells_ = 64u;
 
     // Numeric text editing state (separates displayed rounding from authored value; dirty flag prevents writeback on bare focus!)
     u32         editFieldId_    = kNumNone;

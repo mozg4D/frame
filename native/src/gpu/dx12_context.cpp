@@ -1,4 +1,5 @@
 #include "gpu/dx12_context.hpp"
+#include "gpu/embedded_bundle.hpp"
 #include "gpu/streamline_bridge.hpp"
 
 #include <algorithm>
@@ -150,9 +151,43 @@ void GpuProfiler::readCompleted(u32 frameIdx) {
 bool Dx12Context::init(const Dx12InitOptions& opts) {
     if (initialized_) return true;
 
+    // IMPORTANT: When loading Agility SDK 621 from an absolute cache directory (standalone single-file Frame.exe),
+    // call D3D12GetInterface(CLSID_D3D12SDKConfiguration) + CreateDeviceFactory BEFORE any global D3D12 call
+    // (such as D3D12GetDebugInterface), otherwise d3d12.dll tries to bind the PE-exported .\D3D12\ path first!
+    if (!opts.agilitySdkDir.empty()) {
+        ComPtr<ID3D12SDKConfiguration1> sdkConfig;
+        const HRESULT ihr = D3D12GetInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(&sdkConfig));
+        if (SUCCEEDED(ihr) && sdkConfig) {
+            std::wstring wDir = opts.agilitySdkDir.wstring();
+            wchar_t shortBuf[MAX_PATH]{};
+            if (const DWORD sn = GetShortPathNameW(wDir.c_str(), shortBuf, MAX_PATH); sn > 0u && sn < MAX_PATH) {
+                wDir.assign(shortBuf, sn);
+            }
+            if (!wDir.empty() && wDir.back() != L'\\' && wDir.back() != L'/') wDir.push_back(L'\\');
+            const int needed = WideCharToMultiByte(CP_ACP, 0, wDir.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (needed > 1) {
+                std::string ansiDir(static_cast<size_t>(needed - 1), '\0');
+                WideCharToMultiByte(CP_ACP, 0, wDir.c_str(), -1, ansiDir.data(), needed, nullptr, nullptr);
+                const HRESULT fhr = sdkConfig->CreateDeviceFactory(621u, ansiDir.c_str(), IID_PPV_ARGS(&deviceFactory_));
+                if (SUCCEEDED(fhr) && deviceFactory_) {
+                    std::printf("[DX12] Loaded Agility SDK 621 via DeviceFactory (%s)\n", ansiDir.c_str());
+                } else {
+                    std::fprintf(stderr, "[DX12] CreateDeviceFactory(621, '%s') failed (HRESULT=0x%08X)\n",
+                                 ansiDir.c_str(), static_cast<unsigned>(fhr));
+                    deviceFactory_.Reset();
+                }
+            }
+        } else {
+            std::fprintf(stderr, "[DX12] D3D12GetInterface(ID3D12SDKConfiguration1) failed (HRESULT=0x%08X)\n",
+                         static_cast<unsigned>(ihr));
+        }
+    }
+
     if (opts.enableDebugLayer) {
         ComPtr<ID3D12Debug6> debug6;
-        HRESULT dhr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug6));
+        HRESULT dhr = deviceFactory_
+            ? deviceFactory_->GetConfigurationInterface(CLSID_D3D12Debug, IID_PPV_ARGS(&debug6))
+            : D3D12GetDebugInterface(IID_PPV_ARGS(&debug6));
         if (SUCCEEDED(dhr)) {
             debug6->EnableDebugLayer();
             if (opts.enableGpuValidation) {
@@ -161,7 +196,9 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
             std::printf("[DX12] Debug Layer enabled (ID3D12Debug6, GPU validation=%d)\n", opts.enableGpuValidation ? 1 : 0);
         } else {
             ComPtr<ID3D12Debug> debug0;
-            dhr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug0));
+            dhr = deviceFactory_
+                ? deviceFactory_->GetConfigurationInterface(CLSID_D3D12Debug, IID_PPV_ARGS(&debug0))
+                : D3D12GetDebugInterface(IID_PPV_ARGS(&debug0));
             if (SUCCEEDED(dhr)) {
                 debug0->EnableDebugLayer();
                 std::printf("[DX12] Debug Layer enabled (ID3D12Debug)\n");
@@ -174,7 +211,10 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
 
     // Enable DRED (Device Removed Extended Data) for post-mortem GPU crash diagnostics
     ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> dred;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+    const HRESULT dredHr = deviceFactory_
+        ? deviceFactory_->GetConfigurationInterface(CLSID_D3D12DeviceRemovedExtendedData, IID_PPV_ARGS(&dred))
+        : D3D12GetDebugInterface(IID_PPV_ARGS(&dred));
+    if (SUCCEEDED(dredHr) && dred) {
         dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
     }
@@ -200,7 +240,10 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
         DXGI_ADAPTER_DESC3 desc{};
         cand->GetDesc3(&desc);
         if (desc.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE) continue;
-        if (SUCCEEDED(D3D12CreateDevice(cand.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_)))) {
+        const HRESULT chr = deviceFactory_
+            ? deviceFactory_->CreateDevice(cand.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_))
+            : D3D12CreateDevice(cand.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device_));
+        if (SUCCEEDED(chr)) {
             adapter_ = cand;
             char narrowName[256]{};
             WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, narrowName, sizeof(narrowName), nullptr, nullptr);
@@ -389,6 +432,7 @@ void Dx12Context::shutdown() {
         streamline_ = nullptr;
     }
     device_.Reset();
+    deviceFactory_.Reset();
     adapter_.Reset();
     factory_.Reset();
     initialized_ = false;
@@ -730,15 +774,23 @@ void Dx12Context::uploadTexture2DMipsSync(GpuTexture& dstTex, std::span<const st
 
 std::vector<u8> Dx12Context::loadShaderBinary(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) {
-        std::fprintf(stderr, "[DX12] Failed to open shader binary: %s\n", path.string().c_str());
-        std::abort();
+    if (f.is_open()) {
+        const auto sz = f.tellg();
+        if (sz > 0) {
+            std::vector<u8> bytes(static_cast<size_t>(sz));
+            f.seekg(0, std::ios::beg);
+            f.read(reinterpret_cast<char*>(bytes.data()), sz);
+            return bytes;
+        }
     }
-    const auto sz = f.tellg();
-    std::vector<u8> bytes(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    f.read(reinterpret_cast<char*>(bytes.data()), sz);
-    return bytes;
+    // Fallback to embedded FRMB shader bundle inside standalone Frame.exe
+    std::vector<u8> embedded;
+    const std::string key = "shaders/" + path.filename().string();
+    if (readEmbeddedFile(key, embedded) && !embedded.empty()) {
+        return embedded;
+    }
+    std::fprintf(stderr, "[DX12] Failed to open shader binary (disk & embedded): %s\n", path.string().c_str());
+    std::abort();
 }
 
 ID3D12GraphicsCommandList7* Dx12Context::beginFrameCommands(u32 frameIdx) {
