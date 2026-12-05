@@ -13,6 +13,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# The engine core is platform independent. This explicit test build never loads
+# the Windows renderer and cannot qualify DX12, native UI or hardware timings.
+option(FRAME_CPU_TESTS_ONLY "Build portable native core tests and the real frameAI pipe" OFF)
+if(FRAME_CPU_TESTS_ONLY)
+    include(CTest)
+    add_subdirectory(tests)
+    return()
+endif()
+
 set(FRAME_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 set(FRAME_AGILITY_DIR "${FRAME_THIRD_PARTY}/agility_sdk/build/native")
 set(FRAME_WINPIX_DIR  "${FRAME_THIRD_PARTY}/winpix")
@@ -405,6 +414,8 @@ frame_deploy_runtime_dlls(frame_native)
 
 add_executable(frame_tests
     src/tests/main_tests.cpp
+    src/tests/core_coverage_combinations.cpp
+    src/tests/surface_coverage.cpp
 )
 target_link_libraries(frame_tests PRIVATE
     frame_core
@@ -418,3 +429,14 @@ target_link_libraries(frame_tests PRIVATE
 )
 add_dependencies(frame_tests frame_shaders)
 frame_deploy_runtime_dlls(frame_tests)
+
+include(CTest)
+if(BUILD_TESTING)
+    # The desktop gate still executes every real DX12/UI suite. CPU builds have
+    # separate labels and must never be reported as this hardware qualification.
+    add_test(NAME native.windows.hardware COMMAND frame_tests
+        "--repo-root=${CMAKE_CURRENT_SOURCE_DIR}/..")
+    set_tests_properties(native.windows.hardware PROPERTIES
+        LABELS "native;windows;hardware" TIMEOUT 1800 RUN_SERIAL TRUE
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+endif()

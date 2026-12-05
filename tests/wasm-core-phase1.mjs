@@ -6,6 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { loadFrameWasm, WasmFormat, WasmBooleanOp, WasmUvKind } from '../native/wasm/frame_wasm_loader.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -149,10 +150,11 @@ function measureMs(fn) {
     return { res, ms: performance.now() - t0 };
 }
 
-async function runSuiteForProfile(profileName) {
+export async function runSuiteForProfile(profileName) {
     console.log(`\n==================== Profile: ${profileName} ====================`);
-    const geomPath = path.join(ROOT, 'native/out', profileName, 'frame_geometry_wasm.wasm');
-    const ioPath   = path.join(ROOT, 'native/out', profileName, 'frame_core_io_wasm.wasm');
+    const shipped = profileName === 'shipped';
+    const geomPath = shipped ? path.join(ROOT, 'wasm/frame-core.wasm') : path.join(ROOT, 'native/out', profileName, 'frame_geometry_wasm.wasm');
+    const ioPath   = shipped ? geomPath : path.join(ROOT, 'native/out', profileName, 'frame_core_io_wasm.wasm');
     const geomBytes = fs.readFileSync(geomPath);
     const ioBytes   = fs.readFileSync(ioPath);
 
@@ -166,7 +168,7 @@ async function runSuiteForProfile(profileName) {
 
     assert.equal(geom.abiVersion(), 1);
     assert.equal(coreIo.abiVersion(), 1);
-    assert.equal(geom.hasIo, false);
+    assert.equal(geom.hasIo, shipped);
     assert.equal(coreIo.hasIo, true);
     console.log(`Load+instantiate: geometry=${geomLoadMs.toFixed(1)}ms, core_io=${ioLoadMs.toFixed(1)}ms`);
 
@@ -390,6 +392,11 @@ async function runSuiteForProfile(profileName) {
 
     return {
         profile: profileName,
+        artifactKind: shipped ? 'committed-WASM-artifact' : 'local-build',
+        // A prebuilt artifact is not evidence that current C++ sources were rebuilt.
+        nativeSourceRebuilt: false,
+        geometrySHA256: createHash('sha256').update(geomBytes).digest('hex'),
+        ioSHA256: createHash('sha256').update(ioBytes).digest('hex'),
         geomRawKB: +(geomBytes.length / 1024).toFixed(1),
         geomBrKB,
         ioRawKB: +(ioBytes.length / 1024).toFixed(1),
@@ -404,10 +411,19 @@ async function runSuiteForProfile(profileName) {
     };
 }
 
-const results = [];
-for (const prof of ['wasm-speed', 'wasm-balanced', 'wasm-size']) {
-    results.push(await runSuiteForProfile(prof));
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+    const arg = process.argv.find(value => value.startsWith('--profiles='));
+    const profiles = arg ? arg.slice('--profiles='.length).split(',') : ['shipped'];
+    const allowed = ['shipped', 'wasm-speed', 'wasm-balanced', 'wasm-size'];
+    assert(profiles.length && profiles.every(profile => allowed.includes(profile)), 'Use --profiles=shipped,wasm-speed,wasm-balanced,wasm-size');
+    const results = [];
+    for (const profile of profiles) {
+        try { results.push({pass: true, ...await runSuiteForProfile(profile)}); }
+        catch (error) { results.push({profile, pass: false, error: error.stack || error.message}); }
+    }
+    const report = {pass: results.every(result => result.pass), scope: 'C++ WASM and JS CPU only', results};
+    fs.mkdirSync(path.join(ROOT, 'tests/results'), {recursive: true});
+    fs.writeFileSync(path.join(ROOT, 'tests/results/wasm-core-phase1.json'), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify(report, null, 2));
+    process.exitCode = report.pass ? 0 : 1;
 }
-console.log('\n==================== 3-Profile Summary ====================');
-console.table(results);
-console.log('ALL PHASE 1 WASM TESTS PASSED.');

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <sstream>
 
 namespace frame::editor {
@@ -69,6 +70,13 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
             outError = "Type mismatch for parameter '" + p.name + "' in command '" + schema.name + "'";
             return false;
         }
+        if (p.type == ArgType::UInt32) {
+            if (const auto* n = std::get_if<i64>(&ait->second);
+                n && (*n < 0 || static_cast<u64>(*n) > std::numeric_limits<u32>::max())) {
+                outError = "Out-of-range UInt32 for parameter '" + p.name + "'";
+                return false;
+            }
+        }
         if (const auto* d = std::get_if<f64>(&ait->second)) {
             if (!std::isfinite(*d)) {
                 outError = "Non-finite Double for parameter '" + p.name + "'";
@@ -86,6 +94,23 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
                     return false;
                 }
             }
+        } else if (const auto* delta = std::get_if<TransformDeltaEntry>(&ait->second)) {
+            for (const auto& item : delta->items) {
+                const Mat4d* matrices[] = {&item.beforeLocal, &item.afterLocal, &item.beforePivot, &item.afterPivot};
+                for (const Mat4d* matrix : matrices) for (f64 e : matrix->m) {
+                    if (!std::isfinite(e)) {
+                        outError = "Non-finite TransformDelta for parameter '" + p.name + "'";
+                        return false;
+                    }
+                }
+            }
+        } else if (const auto* material = std::get_if<MaterialRecord>(&ait->second)) {
+            for (f64 e : material->toParamsArray()) {
+                if (!std::isfinite(e)) {
+                    outError = "Non-finite Material for parameter '" + p.name + "'";
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -99,7 +124,28 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
         res.message = std::move(err);
     } else {
         auto it = registry_.find(std::string(name));
-        res = it->second.handler(args);
+        // matchesType accepts safe numeric alternatives. Handlers consume the schema's
+        // exact variant type, so normalize those alternatives after successful validation.
+        // Canonically typed calls avoid copying their argument map.
+        std::optional<CommandArgs> normalized;
+        for (const auto& p : it->second.schema.params) {
+            const auto arg = args.find(p.name);
+            if (arg == args.end()) continue;
+            std::optional<CommandArg> value;
+            if (p.type == ArgType::UInt32) {
+                if (const auto* n = std::get_if<i64>(&arg->second)) value = static_cast<u32>(*n);
+            } else if (p.type == ArgType::Int) {
+                if (const auto* n = std::get_if<u32>(&arg->second)) value = static_cast<i64>(*n);
+            } else if (p.type == ArgType::Double) {
+                if (const auto* n = std::get_if<i64>(&arg->second)) value = static_cast<f64>(*n);
+                else if (const auto* n = std::get_if<u32>(&arg->second)) value = static_cast<f64>(*n);
+            }
+            if (value) {
+                if (!normalized) normalized = args;
+                (*normalized)[p.name] = std::move(*value);
+            }
+        }
+        res = it->second.handler(normalized ? *normalized : args);
     }
 
     if (log_.size() >= kMaxLogEntries) {

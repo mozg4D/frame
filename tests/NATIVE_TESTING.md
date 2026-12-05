@@ -1,0 +1,183 @@
+# JS and native regression testing
+
+See [NATIVE_TEST_RESULTS.md](NATIVE_TEST_RESULTS.md) for the initial measured
+results, active failures, scope limitations, and evidence snapshot identities.
+
+Frame has three execution environments: the browser application, the portable
+C++ core, and the Windows/DX12 application. The test entry points keep their
+results separate. A portable CPU pass does not qualify desktop input, GPU shaders,
+rendered pixels, DXR/DLSS, or browser performance.
+
+The suites enumerate finite combinations and report measured execution coverage.
+They do not claim every possible parameter value, operation sequence, race, or
+platform combination is covered. Registered commands and rejected inputs are
+listed separately from commands exercised successfully by behavioral tests.
+
+## Entry points
+
+Run commands from the repository root with Node 22+ and `npm ci` installed.
+
+| Command | Scope |
+| --- | --- |
+| `npm run test:complete` | All portable and hardware lanes; continues after failed stages and records unavailable environments |
+| `npm run test:cpu` | Existing JS CPU suites, shipped WASM, native CPU suites, original JS API suite through native, and new shared contracts |
+| `npm run test:js:cpu` | Existing JS CPU checks, shipped WASM checks, and runner regressions |
+| `npm run test:native` | Source-bound native CPU build, native suites, HASH interoperability, shared and original API suites |
+| `npm run test:native:shared` | New common API scenarios on the real portable C++ CommandBus |
+| `npm run test:native:legacy` | Existing `suite.js`, `features-suite.js`, and `view-suite.js` through native |
+| `npm run test:web:shared` | Identical common API scenarios in an actual hardware WebGPU browser |
+| `npm run test:complete:hardware` | Existing Windows/DX12 tests, shared and original API suites through the desktop, browser standard/stress, and polygon gestures |
+| `npm run test:wasm` | Existing C++/WASM regression suite on the shipped artifact |
+| `npm run test:wasm:matrix` | Additional cross-codec, corruption, Boolean, UV, slicing, and subdivision matrices |
+| `npm run test:coverage:inventory` | Command/test inventory with explicit behavioral coverage gaps |
+
+Existing `npm test`, `test:stress`, and focused scripts retain their purposes.
+`test:complete` opts into all plugin checks. Use `-- --fixtures` to include the
+existing heavy browser fixtures. It does not silently download or rewrite private
+user scenes. `--scope=all|cpu|js-cpu|native|hardware` and `--only=<id,prefix,...>` are
+available on `tests/comprehensive.mjs`. Selecting a dependent stage includes its
+environment prerequisites.
+
+The comprehensive runner exits 0 for PASS, 1 for FAIL, and 2 for BLOCKED. Missing
+dependencies, fixtures, and hardware cannot become passing checks. Native
+standalone suites use exit 77 for an unavailable requested scope; the outer runner
+records that as BLOCKED. A crash, timeout, malformed receipt, or failed assertion
+remains a failure even when another report says PASS.
+
+## Build the actual C++ core
+
+Requirements are CMake 3.28+, a C++23 compiler, threads, and meshoptimizer v1.3.
+CI pins meshoptimizer commit `9e1f07b159d3cb777f1c67ed31fc11fd117986f4`.
+
+```sh
+npm ci
+git clone --depth=1 --branch v1.3 https://github.com/zeux/meshoptimizer.git native/third_party/meshoptimizer
+python3 native/tests/build_cpu.py
+npm run test:native
+```
+
+On Windows, `py -3 native/tests/build_cpu.py` can be used if Python is exposed by
+the Python launcher. A multi-configuration generator may place executables in
+`native/build/cpu/Release`; set the executable and receipt paths accordingly.
+
+The wrapper clean-builds `frame_core_tests` and `frame_core_bridge`, checks source
+and dependency identities before and after the build, and writes
+`native/build/cpu/build-receipt.json`. The comprehensive runner verifies executable
+hashes and current source hashes against the receipt. This establishes build
+provenance; it does not assert that tests passed.
+
+```sh
+FRAME_NATIVE_TESTS=/absolute/build/frame_core_tests \
+FRAME_NATIVE_CORE_BRIDGE=/absolute/build/frame_core_bridge \
+FRAME_NATIVE_BUILD_RECEIPT=/absolute/build/build-receipt.json \
+node tests/comprehensive.mjs --scope=native
+```
+
+`frame_core_tests --list` reports every native suite and its CPU/mixed/hardware
+scope. `--suite=CoreCoverageCombinations` runs a single suite. CTest runs suites
+in separate processes and keeps them serial because some existing fixtures use
+fixed temporary names. Missing fixture paths and excluded Windows blocks appear
+in structured receipts. The runner requires every CPU suite declared by CMake.
+
+## Same API scenarios in both applications
+
+`shared-contract-suite.mjs` contains one browser-safe set of scenarios, without
+implementation imports. `web-shared.mjs` uses `window.frameAI` in Chromium;
+`native-shared.mjs` uses the real production C++ JSON bridge. The transport decodes
+the wire envelope and preserves native data. It does not invent web fields,
+emulate native geometry, or claim rendering results from CPU geometry.
+
+The Windows desktop can run exactly the same scenarios:
+
+```powershell
+native\build.cmd RelWithDebInfo
+node tests/native-shared.mjs --desktop --binary=native/build/RelWithDebInfo/frame_native.exe
+node tests/native-shared.mjs --desktop --binary=native/build/RelWithDebInfo/frame_native.exe --legacy-only
+npm run test:complete:hardware -- --fixtures
+```
+
+Desktop mode starts the real `--ai-pipe` host, preserves startup/GPU diagnostics,
+exercises host command overrides, and sends the actual quit request.
+`FRAME_NATIVE_DESKTOP`, `FRAME_NATIVE_HARDWARE_TESTS`, and `FRAME_BROWSER` select
+desktop, native test, and browser executables. Desktop execution is BLOCKED on
+non-Windows systems. Playwright Chromium must be installed locally or selected
+with `FRAME_BROWSER`; software adapters do not qualify hardware tests.
+
+The original JS suite is also executed through native. Missing API data or host
+features remain failed assertions. A failed startup contract no longer prevents
+the remaining groups from being attempted. Browser-only DOM assertions remain
+visible as incompatibilities when that original suite runs on the portable core.
+
+## Added coverage
+
+| Area | Finite matrix or independent oracle |
+| --- | --- |
+| Lifecycle | All 15 canonical library primitives × visibility × enabled state, rename, delete, Undo/Redo |
+| History/hierarchy | All orders of three metadata edits; branch invalidation; nested world transforms, reparent, duplicate and delete |
+| Modifiers/generators | Instance/Symmetry/Cloner orderings, Extrude/Lathe/Sweep inputs, sizes and crease angles |
+| Geometry | Explicit tetrahedron topology, replacement, face deletion, empty Boolean outputs, analytic signed volumes and clipping |
+| UV | Six common projections × five affine changes; independent area determinants, exact corners and history; all eight WASM modes |
+| Persistence/formats | Seven HASH value types × four encoding routes, compressed lengths/levels, seven canonical API export headers, existing full I/O tests |
+| Precision | Reflections, shear, world-axis changes, 10 km offsets, complete affine/history/HASH snapshots |
+| Schemas/JSON | Every discovered native schema; required/type/range/finite rejection before mutation; JSON numbers, Unicode and surrogate pairs |
+| Scene data | Documentation, fields, author records, material, view, animation, transfer assembly and release |
+| RMF surfaces | CAD/Organic 2–6-sided boundaries, exact planar area and cube volume, holes, warped/narrow curves, subdivision 256 and LOD |
+| Quad Patch | Quad-only public contract, BVH inclusion, fit error, boundaries/corners, serial/parallel identity, staged solve and callback rejection |
+| Runtime lifecycle | Repeated New/create/inspect/history, retained parameter callbacks, readiness/resource retirement, actual current Quad Patch admission logic |
+| Infrastructure | Process crashes/timeouts and resistant descendants, missing fixtures, mixed scope, malformed catalogs, changed source/executable provenance |
+
+Original native assertions are retained. The light test checks unordered records
+by kind and value instead of relying on map iteration order. Existing JS
+extraction fixtures receive their real current helper dependencies while retaining
+the original checks and negative controls.
+
+## Execution coverage and inventory
+
+```sh
+python3 native/tests/build_cpu.py --build-dir=native/build/coverage --coverage
+FRAME_NATIVE_TESTS="$PWD/native/build/coverage/frame_core_tests" \
+FRAME_NATIVE_CORE_BRIDGE="$PWD/native/build/coverage/frame_core_bridge" \
+node tests/comprehensive.mjs --scope=cpu
+python3 native/tests/collect_coverage.py
+npm run test:coverage:inventory
+```
+
+GCC/gcov measures executable lines and compiler-emitted functions in the real
+portable production sources. The denominator includes instrumented but unexecuted
+translation units. Test code, dependencies, the standard library, Windows UI and
+GPU code are excluded and named in the report. Templates and lambdas can produce
+multiple compiler functions. Coverage is execution evidence, not proof of correct
+behavior for all inputs. The collector requires matching build/source/executable
+and coverage-note identities. Clean builds clear stale execution counters.
+
+The inventory reports successful behavioral cases, rejection-only/schema checks,
+missing invoked APIs, native suite availability, and statically discovered test
+entry points. Static imports are an inventory rather than proof of execution;
+runtime test receipts remain authoritative. Setup calls and expected-error checks
+are distinguished from passing behavioral oracles.
+
+## Reports, known failures, and CI
+
+Each comprehensive run writes isolated logs and `report.json` below
+`tests/results/comprehensive/<timestamp>/`, plus a latest summary for its scope.
+Shared API reports retain individual failures, timings, source/binary identity,
+command evidence, and process restarts. WASM reports identify the shipped artifact
+and explicitly state that native source changes do not rebuild it.
+
+The newly exposed contract failures are active. They include native absolute-PSR,
+descendant deletion, generator parameters, animation and canonical API response
+mismatches; valid empty CSG results rejected by the shipped WASM wrapper; and
+low-budget Quad Patch outputs violating the advertised quad-only contract. A
+successful narrow suite does not override these failures. Generated reports give
+the exact case IDs and observed values.
+
+The GitHub workflow runs JS, shipped WASM, native CPU, source-bound builds, actual
+execution coverage, and the inventory on pushes/PRs. It uploads reports even when
+tests fail. Detected application defects leave CI red until corrected; there is no
+success override or failure allowlist.
+
+The Windows/DX12 and hardware WebGPU job is an explicit workflow-dispatch option
+for a provisioned self-hosted runner labelled `frame-hardware`. Its desktop SDKs,
+compiler, shaders, browser and physical GPU must already be available. The job
+builds current Windows source before running the hardware profile. Declaring this
+workflow does not claim that such a runner is connected or has run.

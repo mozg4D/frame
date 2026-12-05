@@ -1,5 +1,23 @@
 # Web (`index.html`) ↔ Native (`native/`) Sync Log
 
+## Current automated qualification
+
+The historical implementation status below is not a current all-features test
+certificate. [JS/native testing](../tests/NATIVE_TESTING.md) describes the common
+API scenarios, original JS suite reuse, real desktop `--ai-pipe` mode, portable
+CTest suites, source-bound build receipts, and measured GCC execution coverage.
+Schema rejection coverage is recorded separately from successful behavior.
+
+The regression suite exposes remaining API mismatches and invalid empty Boolean
+results in the shipped WASM artifact. Native callback lifetime, numeric/JSON
+validation, effective-crease history, and `view.project.point` fixes are covered
+by focused CPU regressions; the desktop projection override has the same world-mm
+correction. Native source edits do not rebuild the shipped WASM or `Frame.exe`.
+Actual Windows/DX12 and browser WebGPU qualification requires those dedicated
+hardware lanes. `tests/web-sync-contract.mjs` checks shader source constants and
+HASH interoperability; its source inspection is not shader compilation or a GPU
+execution pass.
+
 Журнал архитектурных, форматных и шейдерных контрактов, синхронизированных между нативным DX12-движком (`native/`) и веб-версией Frame (`index.html`).
 
 > **Правило работы:** при изменении общего формата, геометрии, камеры или шейдерной математики обновлять оба движка и подтверждать паритет тестами `tests/web-sync-contract.mjs` и `native/build/<cfg>/frame_tests.exe`.

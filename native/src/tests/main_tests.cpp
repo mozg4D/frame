@@ -22,8 +22,12 @@
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_patch.hpp"
 #include "geometry/uv_tools.hpp"
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/dx12_context.hpp"
+#endif
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/streamline_bridge.hpp"
+#endif
 #include "io/extra_io.hpp"
 #include "io/file_instance.hpp"
 #include "io/gltf_io.hpp"
@@ -31,17 +35,38 @@
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
 #include "io/step_io.hpp"
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/dxr_accel.hpp"
+#endif
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/dxr_pathtracer.hpp"
+#endif
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/gpu_spline_patch.hpp"
+#endif
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/material_system.hpp"
+#endif
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/visbuf_renderer.hpp"
+#endif
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "ui/editor_ui.hpp"
+#endif
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "ui/svg_icon_atlas.hpp"
+#endif
+#if !defined(FRAME_TEST_CPU_ONLY)
 #include "ui/svg_icons.hpp"
+#endif
 
+#include "tests/core_coverage_combinations.hpp"
+#include "tests/surface_coverage.hpp"
+
+#include <functional>
+#include <exception>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -51,14 +76,52 @@
 #include <string_view>
 #include <vector>
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 FRAME_EXPORT_DX12_AGILITY_SDK()
+#endif
 
 using namespace frame;
 
 static int gFailures = 0;
+static size_t gAssertions = 0;
+static std::vector<std::string> gSkippedHardware;
+static std::vector<std::string> gBlockedFixtures;
+static std::vector<std::string> gBlockedHardware;
+
+static void reportUnavailable(const char* reason) {
+    gSkippedHardware.emplace_back(reason);
+    std::printf("[UNAVAILABLE] %s\n", reason);
+}
+
+static bool requireFixture(const std::filesystem::path& path) {
+    if (std::filesystem::exists(path)) return true;
+    gBlockedFixtures.push_back(path.string());
+    std::printf("[BLOCKED fixture] %s\n", path.string().c_str());
+    return false;
+}
+
+static void printJsonString(const std::string& value) {
+    std::putchar('"');
+    for (unsigned char c : value) {
+        if (c == '"' || c == '\\') std::printf("\\%c", c);
+        else if (c < 0x20) std::printf("\\u%04x", static_cast<unsigned>(c));
+        else std::putchar(c);
+    }
+    std::putchar('"');
+}
+
+static void printJsonStrings(const std::vector<std::string>& values, size_t start = 0) {
+    std::putchar('[');
+    for (size_t i = start; i < values.size(); ++i) {
+        if (i != start) std::putchar(',');
+        printJsonString(values[i]);
+    }
+    std::putchar(']');
+}
 
 #define CHECK(cond, msg)                                                              \
     do {                                                                              \
+        ++gAssertions;                                                               \
         if (!(cond)) {                                                                \
             std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));    \
             ++gFailures;                                                              \
@@ -194,6 +257,7 @@ static void testMeshletizer() {
                 ml.lod1MeshletCount, ml.isClosedSolid ? 1 : 0);
 }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& shaderDir) {
     std::printf("[Test] DX12 Agility 621 + Debug Layer Hardware 500k VisBuf Test ...\n");
     gpu::Dx12Context dx12;
@@ -333,6 +397,7 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
     renderer.shutdown();
     dx12.shutdown();
 }
+#endif
 
 static void testSplinePatchGenerator() {
     std::printf("[Test] SYNC-001 SplinePatch SPL1 Codec & Gregory Evaluator ...\n");
@@ -574,7 +639,7 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
     };
     for (const auto& fx : fixtures) {
         const auto path = repoRoot / fx.rel;
-        if (!std::filesystem::exists(path)) continue;
+        if (!requireFixture(path)) continue;
         hash::HashDocument doc{};
         std::string loadErr;
         CHECK(hash::loadHashFile(path, doc, &loadErr), (std::string("loadHashFile ") + fx.rel + ": " + loadErr).c_str());
@@ -602,6 +667,7 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
     }
 }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 static void testSharedSlangParity(const std::filesystem::path& shaderDir) {
     std::printf("[Test] SYNC-003 Shared Slang -> DXIL & WGSL Build Outputs ...\n");
     const std::filesystem::path pbrDxil  = shaderDir / "shared_pbr_eval.dxil";
@@ -626,6 +692,7 @@ static void testSharedSlangParity(const std::filesystem::path& shaderDir) {
           "frame_curvature_shared.wgsl contains @compute csSharedCurvatureEval");
     std::printf("  Slang dual outputs: PBR WGSL=%zu B, Curvature WGSL=%zu B\n", pbrText.size(), curvText.size());
 }
+#endif
 
 static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     std::printf("[Test] Stage 2 Editor Core: CommandBus, Polar Decomposition, Gizmo, Click-Stack & Expr Parser ...\n");
@@ -750,6 +817,7 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     CHECK(click1 == frontId && click2 == backId, "Click-stacking cycles front -> occluded back object");
 }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
                                                     const std::filesystem::path& shaderDir,
                                                     const std::filesystem::path& repoRoot) {
@@ -766,7 +834,7 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
     CHECK(matSys.init(dx12), "MaterialSystem init");
 
     const auto zooPath = repoRoot / "tests/scenes/spline-surface-zoo.hash";
-    if (std::filesystem::exists(zooPath)) {
+    if (requireFixture(zooPath)) {
         hash::HashDocument doc{};
         std::string err;
         CHECK(hash::loadHashFile(zooPath, doc, &err), "loadHashFile spline-surface-zoo.hash");
@@ -782,7 +850,7 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
     }
 
     const auto carPath = repoRoot / "models/car.hash";
-    if (std::filesystem::exists(carPath)) {
+    if (requireFixture(carPath)) {
         hash::HashDocument doc{};
         std::string err;
         CHECK(hash::loadHashFile(carPath, doc, &err), "loadHashFile car.hash");
@@ -880,7 +948,7 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
 
     // 2b. Real heavy SplinePatch fixture (unique-patches.hash: 2,304 curved cells!) on DX12 Compute Queue
     const auto uniquePath = repoRoot / "tests/scenes/unique-patches.hash";
-    if (std::filesystem::exists(uniquePath)) {
+    if (requireFixture(uniquePath)) {
         hash::HashDocument doc{};
         CHECK(hash::loadHashFile(uniquePath, doc), "loadHashFile unique-patches.hash for GPU RMF test");
         for (const auto& obj : doc.objects) {
@@ -902,7 +970,9 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
     matSys.shutdown();
     dx12.shutdown();
 }
+#endif
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
                                                  const std::filesystem::path& exeDir,
                                                  const std::filesystem::path& shaderDir,
@@ -945,7 +1015,7 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
 
     // 2. Test models/car.hash: BLAS compaction + DLSS-RR + Progressive + Non-resetting Hover/Selection + Transform Reset
     const auto carPath = repoRoot / "models/car.hash";
-    if (std::filesystem::exists(carPath)) {
+    if (requireFixture(carPath)) {
         hash::HashDocument doc{};
         std::string err;
         CHECK(hash::loadHashFile(carPath, doc, &err), "loadHashFile car.hash for DXR");
@@ -1074,6 +1144,7 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
     visBuf.shutdown();
     dx12.shutdown(); // Automatically shuts down Streamline BEFORE destroying D3D12Device!
 }
+#endif
 
 static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     std::printf("[Test] Core Application: Unified Chronological History, Clipboard, Generators & CommandBus ...\n");
@@ -1195,7 +1266,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     EntityCreateDesc symDesc{};
     symDesc.kind = EntityKind::Symmetry;
     symDesc.name = "SymX";
-    symDesc.symmetryParams = {0, true, 0.0};
+    symDesc.symmetryParams = {.axis = 0, .axisX = true, .axisY = false};
     const EntityId symId = genScene.createEntity(symDesc);
 
     EntityCreateDesc symChild{};
@@ -1279,8 +1350,25 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     // GPU Light collection
     std::vector<GpuSceneLight> gLights;
     genScene.collectGpuLights(gLights);
-    CHECK(gLights.size() == 2u && gLights[0].posOrDirGpuOrigin.w < 0.5f && gLights[1].posOrDirGpuOrigin.w > 0.5f,
+    // lightParams_ is an unordered map: its iteration order differs between
+    // standard libraries. Identify each light by its actual packed contract.
+    const auto directional = std::find_if(gLights.begin(), gLights.end(), [](const GpuSceneLight& light) {
+        return light.posOrDirGpuOrigin.w == 0.0f;
+    });
+    const auto point = std::find_if(gLights.begin(), gLights.end(), [](const GpuSceneLight& light) {
+        return light.posOrDirGpuOrigin.w == 1.0f;
+    });
+    CHECK(gLights.size() == 2u && directional != gLights.end() && point != gLights.end(),
           "collectGpuLights packed Directional & Point lights");
+    if (directional != gLights.end() && point != gLights.end()) {
+        CHECK(directional->colorAndIntensity.w == 4.5f && directional->params.x == 0.05f &&
+              directional->colorAndIntensity.y == 0.95f,
+              "Directional light retains intensity, radius and color");
+        CHECK(point->posOrDirGpuOrigin.x == 0.0f && point->posOrDirGpuOrigin.y == 3.0f &&
+              point->posOrDirGpuOrigin.z == 0.0f && point->colorAndIntensity.w == 18.0f &&
+              point->colorAndIntensity.y == 0.2f && point->params.x == 0.2f,
+              "Point light retains world position, intensity, radius and color");
+    }
 
     // Make Editable baking on Radial Cloner -> 1 Group containing 6 concrete meshes + generator disabled + 1 Undo re-enables Cloner!
     const auto baked = genScene.bakeGeneratorToEntities(clnId, true);
@@ -1653,6 +1741,7 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
     }
 }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesystem::path& shaderDir) {
     std::printf("[Test] Core Application DX12: Ortho Views, Wireframe-Only, Dynamic Lights, Generators in VisBuf/DXR & WIC PNG ...\n");
 
@@ -1682,7 +1771,7 @@ static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesy
     EntityCreateDesc symDesc{};
     symDesc.kind = EntityKind::Symmetry;
     symDesc.name = "SymRoot";
-    symDesc.symmetryParams = {0, true, 0.0};
+    symDesc.symmetryParams = {.axis = 0, .axisX = true, .axisY = false};
     const EntityId symId = sc.createEntity(symDesc);
 
     EntityCreateDesc child{};
@@ -1799,6 +1888,7 @@ static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesy
     visBuf.shutdown();
     dx12.shutdown();
 }
+#endif
 
 static int runCliExportSample(const std::filesystem::path& outPath, JobSystem& jobs) {
     SceneStore sc;
@@ -2149,6 +2239,7 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
                 diag.islandCount, diag.uvCoverage * 100.0f, sc2.animation().tracks().size(), hashBytes.size());
 }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 static void testCadStage36Dx12HardwareRender(JobSystem& jobs, const std::filesystem::path& shaderDir) {
     std::printf("[Test] Stage 3.6 DX12 Hardware: Beveled Extrude + Boolean Subtract + SmartUV Lathe in VisBuf & DXR ...\n");
     gpu::Dx12Context ctx;
@@ -2256,6 +2347,7 @@ static void testCadStage36Dx12HardwareRender(JobSystem& jobs, const std::filesys
     renderer.shutdown();
     ctx.shutdown();
 }
+#endif
 
 // =============================================================================
 // Full Frame Core Parity Tests: 27 Shapes, 16 Plants, Unite/Target/Camera,
@@ -2696,7 +2788,7 @@ static void testRealWebCoreHashFixtures(JobSystem& jobs, const std::filesystem::
         repoRoot / "tests/scenes/stock-sedan.hash",
     };
     for (const auto& fp : fixtures) {
-        if (!std::filesystem::exists(fp)) continue;
+        if (!requireFixture(fp)) continue;
         const f64 t0 = Clock::nowMs();
         hash::HashDocument doc{};
         std::string err;
@@ -2720,12 +2812,14 @@ static void testRealWebCoreHashFixtures(JobSystem& jobs, const std::filesystem::
     }
 }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
 static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, const std::filesystem::path& shaderDir) {
     std::printf("[Test] Full Core DX12 Hardware: SYNC-009 GPU Organic SplinePatch, SolidIsoparms & Viewport Smart Glass ...\n");
     gpu::Dx12Context ctx;
     gpu::Dx12InitOptions opts{};
     if (!ctx.init(opts)) {
-        std::printf("  [Skip] DX12 unavailable\n");
+        gBlockedHardware.emplace_back("DX12 context initialization failed");
+        std::printf("[BLOCKED hardware] DX12 context initialization failed\n");
         return;
     }
 
@@ -2820,6 +2914,7 @@ static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, cons
     visBuf.shutdown();
     ctx.shutdown();
 }
+#endif
 
 static void testStage38CoreCompleteness(JobSystem& jobs) {
     std::printf("[Test] Stage 3.8 Core Completeness (Isolate, Gizmo/SoftSel/Helpers, Materials/HDRI, UV Islands, To-Patch, STEP, FileInstance) ...\n");
@@ -2875,6 +2970,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         CHECK(sc.undo() && sc.materials().size() == 3 && sc.materialIds()[sc.toDense(eid)] == 2u,
               "Undo of material delete atomically restored material list & entity assignments");
 
+#if !defined(FRAME_TEST_CPU_ONLY)
         // Derived Sobel normal map from high-contrast step pattern
         render::DecodedImageRgba8 img{};
         img.width = 8; img.height = 8;
@@ -2902,6 +2998,10 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         u32 hw = 0, hh = 0; std::vector<f32> hFloats;
         CHECK(render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats) && hw == 2 && hh == 1 && hFloats[0] > 5.0f,
               "Radiance .hdr RGBE decoder recovers linear HDR values > 1.0");
+#else
+    reportUnavailable("Stage38: Windows MaterialSystem image decode and derived normal maps");
+#endif
+
     }
 
     // 3. Gizmo Radial 10/5/1° Quantization, 3D Scene Helpers, Soft Selection Drag & Ctrl+Drag Face Copy
@@ -3092,10 +3192,11 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
 static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
     std::printf("[Test] Stage 3.9 HTML UI Parity (Direct2D SVG Atlas, WebP Decode, DisplayUnits, ViewportRect, HTML Gizmo, VTK Export) ...\n");
 
+#if !defined(FRAME_TEST_CPU_ONLY)
     // 0. Native WebP decoder (libwebp) decodes built-in textures/tex-01.*.webp on all Windows machines
     {
         const std::filesystem::path texPath = repoRoot / "textures" / ui::kBuiltinTextureFiles[0];
-        if (std::filesystem::exists(texPath)) {
+        if (requireFixture(texPath)) {
             std::ifstream tf(texPath, std::ios::binary | std::ios::ate);
             const std::streamsize sz = tf.tellg();
             tf.seekg(0, std::ios::beg);
@@ -3154,6 +3255,9 @@ static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path
               "Docked #frame-curves reduces #vp height beneath viewport");
     }
 
+#else
+    reportUnavailable("Stage39: Windows WIC/WebP, Direct2D SVG atlas, native UI layout");
+#endif
     // 3. HTML Gizmo Screen-Plane Move & Uniform Center Scale hit-testing
     {
         SceneStore sc;
@@ -3677,6 +3781,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         CHECK(committedId == matId && sc.materialIds()[sc.toDense(e1)] == matId,
               "Auto-Split rejoin collapses identical split material back to original");
 
+#if !defined(FRAME_TEST_CPU_ONLY)
         // Verify distinct presets across 32 FrameNormalMaps (tex-01..tex-32)
         const auto p01 = render::MaterialSystem::lookupNormalMapPreset("textures/tex-01.webp");
         const auto p16 = render::MaterialSystem::lookupNormalMapPreset("textures/tex-16.webp");
@@ -3684,6 +3789,10 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         CHECK(p01.strength > 0.0f && p16.strength > 0.0f && p32.strength > 0.0f &&
               (p01.strength != p16.strength || p01.bands[0] != p16.bands[0] || p01.mode != p32.mode),
               "FrameNormalMaps 32-preset table resolves distinct tex-01..tex-32 normal presets");
+#else
+    reportUnavailable("Stage311: Windows MaterialSystem normal map preset lookup");
+#endif
+
     }
 
     // 3. CAD upgrades: Lathe partial YZ caps, Sweep multi-path + closed holonomy, QEM maxDeviation, Cubic UV Box, Morph reorder, Physics mesh collider
@@ -3836,7 +3945,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         std::vector<u8> htmlBytes;
         CHECK(io::exportSceneToHtmlPlayerBytes(sc, meshes, htmlBytes, "Stage311Scene"), "HTML Player export succeeds");
         const std::string_view htmlView(reinterpret_cast<const char*>(htmlBytes.data()), htmlBytes.size());
-        if (std::filesystem::exists(repoRoot / "index.html")) {
+        if (requireFixture(repoRoot / "index.html")) {
             CHECK(htmlView.find("frame-player-manifest") != std::string_view::npos &&
                   htmlView.find("data-frame-player-bytes") != std::string_view::npos &&
                   htmlView.find("window.frameHTMLPlayer") != std::string_view::npos,
@@ -4032,7 +4141,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
               "Share URL decodes back into exact SceneStore entity count");
     }
 
-    std::printf("  Stage 3.11 Core Fidelity & 120 frameAI Tools verified (ALL PASSED)\n");
+    std::printf("  Stage 3.11 Core Fidelity & 120 frameAI Tools completed (see suite verdict)\n");
 }
 
 static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesystem::path& shaderDir) {
@@ -4098,6 +4207,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         CHECK(distAfter < distBefore * 0.72, "zoomAtCursor scales cleanly toward far anchor even from small prior distance_");
     }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
     // 2. DX12 Hardware: UI mouse-leave hover clear, static-frame 0-pixel determinism, intact Hero_TorusKnot & pickPixelSync
     gpu::Dx12Context dx12;
     gpu::Dx12InitOptions opts{};
@@ -4262,7 +4372,11 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
     materials.shutdown();
     renderer.shutdown();
     dx12.shutdown();
-    std::printf("  Navigation, Mouse-Leave UI Clear & Hi-Z Determinism verified (ALL PASSED)\n");
+    std::printf("  Navigation, Mouse-Leave UI Clear & Hi-Z Determinism completed (see suite verdict)\n");
+#else
+    reportUnavailable("Navigation: DX12 hover, picking, render determinism and native UI");
+#endif
+
 }
 
 static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::path& repoRoot) {
@@ -4428,76 +4542,183 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         std::filesystem::remove_all(tmpDir, ec);
 
         const std::filesystem::path box3mf = repoRoot / "tests/scenes/print-formats/3mf/box.3mf";
-        if (std::filesystem::exists(box3mf)) {
+        if (requireFixture(box3mf)) {
             SceneStore s3; std::vector<CanonicalMesh> m3; io::MeshImportResult r3{}; std::string e3;
             CHECK(io::loadExtraFormatFile(box3mf, s3, m3, jobs, r3, false, 0.001, &e3) && r3.importedMeshes >= 1u,
                   "BUG-F002/P008: streamed 3MF box.3mf imports cleanly");
         }
         const std::filesystem::path washerStep = repoRoot / "tests/scenes/step/washer.step";
-        if (std::filesystem::exists(washerStep)) {
+        if (requireFixture(washerStep)) {
             SceneStore sw; std::vector<CanonicalMesh> mw; io::MeshImportResult rw{}; std::string ew;
             CHECK(io::importStepFile(washerStep, sw, mw, jobs, rw, false, &ew) && rw.importedMeshes >= 1u,
                   "BUG-P021: washer.step (SURFACE_CURVE) imports cleanly");
         }
     }
 
-    std::printf("  QA Parity & Regressions verified (ALL PASSED)\n");
+    std::printf("  QA Parity & Regressions completed (see suite verdict)\n");
 }
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(FRAME_TEST_CPU_ONLY)
+    const std::filesystem::path exeDir = std::filesystem::absolute(argv[0]).parent_path();
+    std::filesystem::path repoRoot(FRAME_TEST_REPO_ROOT);
+#else
     wchar_t exePathBuf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePathBuf, MAX_PATH);
-    const std::filesystem::path exeDir    = std::filesystem::path(exePathBuf).parent_path();
+    const std::filesystem::path exeDir = std::filesystem::path(exePathBuf).parent_path();
+    std::filesystem::path repoRoot = exeDir.parent_path().parent_path().parent_path();
+#endif
     const std::filesystem::path shaderDir = exeDir / "shaders";
-    // Repo root: exe is at <repo>/native/build/<cfg>/frame_tests.exe
-    const std::filesystem::path repoRoot  = exeDir.parent_path().parent_path().parent_path();
-
-    JobSystem jobs;
+    std::string requestedSuite;
+    bool listOnly = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        if (arg.starts_with("--export-sample=")) {
+        if (arg.starts_with("--repo-root=")) repoRoot = arg.substr(12);
+        else if (arg.starts_with("--suite=")) requestedSuite = arg.substr(8);
+        else if (arg == "--list") listOnly = true;
+        else if (!arg.starts_with("--export-sample=") && !arg.starts_with("--verify-hash=")) {
+            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+#if defined(FRAME_TEST_CPU_ONLY)
+    JobSystem jobs(2);
+#else
+    JobSystem jobs;
+#endif
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg.starts_with("--export-sample="))
             return runCliExportSample(std::filesystem::path(arg.substr(16)), jobs);
-        }
-        if (arg.starts_with("--verify-hash=")) {
+        if (arg.starts_with("--verify-hash="))
             return runCliVerifyHash(std::filesystem::path(arg.substr(14)), jobs);
+    }
+    struct Suite { const char* name; const char* scope; std::function<void()> run; };
+    const std::vector<Suite> suites = {
+        {"CoreMath", "cpu", [&]{ testCoreMath(); }},
+        {"SoaScene500k", "cpu", [&]{ testSoaScene500k(jobs); }},
+        {"Meshletizer", "cpu", [&]{ testMeshletizer(); }},
+        {"SplinePatchGenerator", "cpu", [&]{ testSplinePatchGenerator(); }},
+        {"HashCodecAndRealFiles", "cpu", [&]{ testHashCodecAndRealFiles(jobs, repoRoot); }},
+        {"EditorCoreGizmoCommandBus", "cpu", [&]{ testEditorCoreGizmoCommandBus(jobs); }},
+        {"CoreSceneHistoryGeneratorsAndCommands", "cpu", [&]{ testCoreSceneHistoryGeneratorsAndCommands(jobs); }},
+        {"CorePolygonModelingAndPrimitives", "cpu", [&]{ testCorePolygonModelingAndPrimitives(); }},
+        {"CoreIoAndCamerasAndGizmo", "cpu", [&]{ testCoreIoAndCamerasAndGizmo(jobs); }},
+        {"CadInteractiveSplinesAndGenerators", "cpu", [&]{ testCadInteractiveSplinesAndGenerators(jobs); }},
+        {"CadBooleanAndRetopology", "cpu", [&]{ testCadBooleanAndRetopology(jobs); }},
+        {"CadUvToolsAndAnimationHashRoundTrip", "cpu", [&]{ testCadUvToolsAndAnimationHashRoundTrip(jobs); }},
+        {"FullCoreParametricShapesAndPlants", "cpu", [&]{ testFullCoreParametricShapesAndPlants(); }},
+        {"FullCoreGeneratorsTagsDocAndFrameAi", "cpu", [&]{ testFullCoreGeneratorsTagsDocAndFrameAi(jobs); }},
+        {"FullCoreModelingToolsAndExtraIo", "cpu", [&]{ testFullCoreModelingToolsAndExtraIo(jobs); }},
+        {"RealWebCoreHashFixtures", "cpu", [&]{ testRealWebCoreHashFixtures(jobs, repoRoot); }},
+        {"Stage38CoreCompleteness", "mixed", [&]{ testStage38CoreCompleteness(jobs); }},
+        {"Stage39HtmlUiParity", "mixed", [&]{ testStage39HtmlUiParity(jobs, repoRoot); }},
+        {"Stage310FullCoreParity", "cpu", [&]{ testStage310FullCoreParity(jobs); }},
+        {"Stage311CoreFidelityAndPerf", "mixed", [&]{ testStage311CoreFidelityAndPerf(jobs, repoRoot); }},
+        {"NavigationHoverAndDeterminism", "mixed", [&]{ testNavigationHoverAndDeterminism(jobs, shaderDir); }},
+        {"QaParityAndRegressions", "cpu", [&]{ testQaParityAndRegressions(jobs, repoRoot); }},
+        {"CoreCoverageCombinations", "cpu", [&]{
+            gFailures += runCoreCoverageCombinations(jobs, repoRoot);
+            gAssertions += coreCoverageAssertionCount();
+        }},
+        {"SurfaceCoverage", "cpu", [&]{
+            gFailures += runSurfaceCoverage(jobs);
+            gAssertions += surfaceCoverageAssertionCount();
+        }},
+#if defined(FRAME_TEST_CPU_ONLY)
+        {"SharedSlangParity", "hardware", {}},
+        {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", {}},
+        {"CadStage36Dx12HardwareRender", "hardware", {}},
+        {"CoreDx12OrthoWireLightsAndPng", "hardware", {}},
+        {"Stage2MaterialsAndGpuRmfSplinePatch", "hardware", {}},
+        {"Stage3DxrPathTracerAndStreamline", "hardware", {}},
+        {"Dx12Hardware500k", "hardware", {}},
+#else
+        {"SharedSlangParity", "hardware", [&]{ testSharedSlangParity(shaderDir); }},
+        {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", [&]{ testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir); }},
+        {"CadStage36Dx12HardwareRender", "hardware", [&]{ testCadStage36Dx12HardwareRender(jobs, shaderDir); }},
+        {"CoreDx12OrthoWireLightsAndPng", "hardware", [&]{ testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir); }},
+        {"Stage2MaterialsAndGpuRmfSplinePatch", "hardware", [&]{ testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot); }},
+        {"Stage3DxrPathTracerAndStreamline", "hardware", [&]{ testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot); }},
+        {"Dx12Hardware500k", "hardware", [&]{ testDx12Hardware500k(jobs, shaderDir); }},
+#endif
+    };
+    bool matched = false;
+    size_t executed = 0;
+    size_t blockedSuites = 0;
+#if defined(FRAME_TEST_CPU_ONLY)
+    constexpr const char* buildScope = "native-cpu-core";
+#else
+    constexpr const char* buildScope = "native-windows-full";
+#endif
+    for (const Suite& suite : suites) {
+        if (!requestedSuite.empty() && requestedSuite != suite.name) continue;
+        matched = true;
+        if (listOnly) {
+            std::printf("%s\t%s\t%s\n", suite.name, suite.scope, suite.run ? "available" : "unavailable");
+            continue;
         }
+        if (!suite.run) {
+            const std::string reason = std::string(suite.name) + ": requires Windows/DX12 build and hardware";
+            if (!requestedSuite.empty()) {
+                gBlockedHardware.push_back(reason);
+                ++blockedSuites;
+            } else reportUnavailable(reason.c_str());
+            std::printf("[SUITE_JSON] {\"name\":\"%s\",\"status\":\"%s\",\"requestedScope\":\"hardware\",\"availableScope\":\"%s\",\"assertions\":0,\"failures\":0,\"skippedHardware\":",
+                        suite.name, requestedSuite.empty() ? "EXCLUDED" : "BLOCKED", buildScope);
+            if (requestedSuite.empty()) printJsonStrings(gSkippedHardware, gSkippedHardware.size() - 1);
+            else std::printf("[]");
+            std::printf(",\"blockedFixtures\":[],\"blockedHardware\":");
+            if (!requestedSuite.empty()) printJsonStrings(gBlockedHardware, gBlockedHardware.size() - 1);
+            else std::printf("[]");
+            std::printf("}\n");
+            continue;
+        }
+        const int before = gFailures;
+        const size_t checksBefore = gAssertions;
+        const size_t skippedBefore = gSkippedHardware.size();
+        const size_t fixturesBefore = gBlockedFixtures.size();
+        const size_t hardwareBefore = gBlockedHardware.size();
+        const f64 started = Clock::nowMs();
+        ++executed;
+        try { suite.run(); }
+        catch (const std::exception& e) {
+            ++gFailures;
+            std::fprintf(stderr, "[FAIL] %s threw: %s\n", suite.name, e.what());
+        }
+        const bool blocked = gBlockedFixtures.size() != fixturesBefore ||
+                             gBlockedHardware.size() != hardwareBefore || gAssertions == checksBefore;
+        if (blocked) ++blockedSuites;
+        const char* status = gFailures != before ? "FAIL" : blocked ? "BLOCKED" : "PASS";
+        const f64 elapsed = Clock::nowMs() - started;
+        std::printf("[SUITE] %s %s assertions=%zu failures=%d unavailable=%zu elapsedMs=%.3f\n",
+                    suite.name, status, gAssertions - checksBefore, gFailures - before,
+                    gSkippedHardware.size() - skippedBefore + gBlockedFixtures.size() - fixturesBefore +
+                        gBlockedHardware.size() - hardwareBefore, elapsed);
+        std::printf("[SUITE_JSON] {\"name\":\"%s\",\"status\":\"%s\",\"requestedScope\":\"%s\",\"availableScope\":\"%s\",\"assertions\":%zu,\"failures\":%d,\"elapsedMs\":%.3f,\"skippedHardware\":",
+                    suite.name, status, suite.scope, buildScope, gAssertions - checksBefore, gFailures - before, elapsed);
+        printJsonStrings(gSkippedHardware, skippedBefore);
+        std::printf(",\"blockedFixtures\":"); printJsonStrings(gBlockedFixtures, fixturesBefore);
+        std::printf(",\"blockedHardware\":"); printJsonStrings(gBlockedHardware, hardwareBefore);
+        std::printf(",\"emptySuite\":%s}\n", gAssertions == checksBefore ? "true" : "false");
     }
-
-    testCoreMath();
-    testSoaScene500k(jobs);
-    testMeshletizer();
-    testSplinePatchGenerator();
-    testHashCodecAndRealFiles(jobs, repoRoot);
-    testSharedSlangParity(shaderDir);
-    testEditorCoreGizmoCommandBus(jobs);
-    testCoreSceneHistoryGeneratorsAndCommands(jobs);
-    testCorePolygonModelingAndPrimitives();
-    testCoreIoAndCamerasAndGizmo(jobs);
-    testCadInteractiveSplinesAndGenerators(jobs);
-    testCadBooleanAndRetopology(jobs);
-    testCadUvToolsAndAnimationHashRoundTrip(jobs);
-    testFullCoreParametricShapesAndPlants();
-    testFullCoreGeneratorsTagsDocAndFrameAi(jobs);
-    testFullCoreModelingToolsAndExtraIo(jobs);
-    testRealWebCoreHashFixtures(jobs, repoRoot);
-    testStage38CoreCompleteness(jobs);
-    testStage39HtmlUiParity(jobs, repoRoot);
-    testStage310FullCoreParity(jobs);
-    testStage311CoreFidelityAndPerf(jobs, repoRoot);
-    testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir);
-    testCadStage36Dx12HardwareRender(jobs, shaderDir);
-    testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir);
-    testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot);
-    testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot);
-    testDx12Hardware500k(jobs, shaderDir);
-    testNavigationHoverAndDeterminism(jobs, shaderDir);
-    testQaParityAndRegressions(jobs, repoRoot);
-
-    if (gFailures == 0) {
-        std::printf("\n=== ALL FRAME NATIVE TESTS PASSED (0 failures) ===\n");
-        return 0;
+    if (!matched) {
+        std::fprintf(stderr, "Unknown suite: %s\n", requestedSuite.c_str());
+        return 2;
     }
-    std::fprintf(stderr, "\n=== FRAME NATIVE TESTS FAILED (%d failures) ===\n", gFailures);
-    return 1;
+    if (listOnly) return 0;
+#if defined(FRAME_TEST_CPU_ONLY)
+    std::printf("[SCOPE] Native CPU core only; no DX12, native UI, GPU pixels or hardware timing qualification.\n");
+#endif
+    std::printf("[SUMMARY] suites=%zu assertions=%zu failures=%d unavailable=%zu blockedSuites=%zu\n",
+                executed, gAssertions, gFailures,
+                gSkippedHardware.size() + gBlockedFixtures.size() + gBlockedHardware.size(), blockedSuites);
+    std::printf("[SUMMARY_JSON] {\"status\":\"%s\",\"scope\":\"%s\",\"suites\":%zu,\"assertions\":%zu,\"failures\":%d,\"blockedSuites\":%zu,\"skippedHardware\":",
+                gFailures ? "FAIL" : blockedSuites ? "BLOCKED" : "PASS", buildScope, executed, gAssertions, gFailures, blockedSuites);
+    printJsonStrings(gSkippedHardware);
+    std::printf(",\"blockedFixtures\":"); printJsonStrings(gBlockedFixtures);
+    std::printf(",\"blockedHardware\":"); printJsonStrings(gBlockedHardware);
+    std::printf("}\n");
+    return gFailures ? 1 : blockedSuites ? 77 : 0;
 }

@@ -1,0 +1,104 @@
+name: Frame JS and native tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: Run the provisioned Windows DX12 and hardware WebGPU runner
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frame-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: JS, shipped WASM and native CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      GCOV: gcov-14
+      FRAME_NATIVE_TESTS: ${{ github.workspace }}/native/build/coverage/frame_core_tests
+      FRAME_NATIVE_CORE_BRIDGE: ${{ github.workspace }}/native/build/coverage/frame_core_bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install compiler and pinned JS dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-14
+          npm ci
+      - name: Fetch the desktop meshoptimizer revision
+        run: |
+          git clone --depth=1 --branch v1.3 https://github.com/zeux/meshoptimizer.git native/third_party/meshoptimizer
+          test "$(git -C native/third_party/meshoptimizer rev-parse HEAD)" = '9e1f07b159d3cb777f1c67ed31fc11fd117986f4'
+      - name: Clean native build with execution coverage
+        run: python3 native/tests/build_cpu.py --build-dir=native/build/coverage --coverage --jobs=3
+      - name: Run existing and new portable contracts
+        run: npm run test:cpu
+      - name: Collect actual execution coverage
+        if: always()
+        run: python3 native/tests/collect_coverage.py --gcov=gcov-14
+      - name: Audit command and test inventory
+        if: always()
+        run: npm run test:coverage:inventory
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frame-portable-test-evidence
+          path: |
+            tests/results/**/*.json
+            tests/results/**/*.log
+            tests/results/**/*.xml
+            native/build/coverage/build-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+
+  hardware:
+    name: Windows DX12 and hardware WebGPU
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    # This label must identify a provisioned physical GPU runner. GitHub-hosted
+    # software rendering is not an accepted replacement for this lane.
+    runs-on: [self-hosted, Windows, X64, frame-hardware]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install JS dependencies
+        run: npm ci
+      - name: Build current Windows application and tests
+        shell: cmd
+        run: native\build.cmd RelWithDebInfo
+      - name: Run actual DX12, WebGPU, input and visual suites
+        shell: pwsh
+        run: npm run test:complete:hardware -- --fixtures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frame-hardware-test-evidence
+          path: |
+            tests/results/**/*.json
+            tests/results/**/*.log
+            tests/results/**/*.xml
+            tests/results/**/*.png
+            tests/results/**/*.jpg
+          if-no-files-found: error
+          retention-days: 14

@@ -11,7 +11,8 @@ export async function sceneRefreshWorkChecks(){
   window:{frameEngine:{draw:count('draw'),requestLibrary:count('library')},FrameSpline:{request:count('spline')}},document:{},definitions:{},FrameSceneControl:{},FrameAuthorData:{},FrameFields:{},FrameParameters:{},FramePlugins:{dispatch:count('dispatch')},
   frameReadHierarchy:run=>run(),renderTree:count('tree'),renderAttributes:count('attributes'),frameSyncMaterialUV:count('uv'),syncHUD:count('hud'),refreshTabActions:count('actions'),frameRefreshAnimationUI:count('animation'),frameSyncEngineVisibility:count('visibility'),frameSyncMaterials:count('materials')
  };
- const core=Function(...Object.keys(dependencies),line('function render(){')+'\n'+line(' const core={get engine(){')+';return core;')(...Object.values(dependencies));
+ const core=Function(...Object.keys(dependencies),line('function frameResourceURL(')+'\n'+line('function render(){')+'\n'+line(' const core={get engine(){')+';return core;')(...Object.values(dependencies));
+ assert.equal(core.resourceURL('models/car.hash'),'models/car.hash','The actual resource resolver retains ordinary relative paths');
  core.refresh();
  assert.equal(counts.tree,1,'One refresh renders the Objects Browser once');
  assert.equal(counts.visibility,1,'One refresh synchronizes native authoring exactly once');

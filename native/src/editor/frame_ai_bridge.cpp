@@ -52,7 +52,9 @@ private:
     size_t           pos_ = 0;
 
     void skipWs() {
-        while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+        // JSON admits exactly these four whitespace bytes, not locale-dependent C whitespace.
+        while (pos_ < src_.size() &&
+               (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' || src_[pos_] == '\n')) ++pos_;
     }
 
     bool parseValue(JsonVal& out, int depth) {
@@ -89,10 +91,70 @@ private:
                 case 'n': out.push_back('\n'); break;
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
-                default: out.push_back(e); break;
+                case 'u': {
+                    auto hexUnit = [&](u32& value) {
+                        if (src_.size() - pos_ < 4) return false;
+                        value = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = src_[pos_++];
+                            int digit = -1;
+                            if (h >= '0' && h <= '9') digit = h - '0';
+                            else if (h >= 'a' && h <= 'f') digit = h - 'a' + 10;
+                            else if (h >= 'A' && h <= 'F') digit = h - 'A' + 10;
+                            if (digit < 0) return false;
+                            value = value * 16u + static_cast<u32>(digit);
+                        }
+                        return true;
+                    };
+                    u32 cp = 0;
+                    if (!hexUnit(cp)) return false;
+                    if (cp >= 0xd800u && cp <= 0xdbffu) {
+                        if (src_.size() - pos_ < 2 || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') return false;
+                        pos_ += 2;
+                        u32 low = 0;
+                        if (!hexUnit(low) || low < 0xdc00u || low > 0xdfffu) return false;
+                        cp = 0x10000u + ((cp - 0xd800u) << 10) + low - 0xdc00u;
+                    } else if (cp >= 0xdc00u && cp <= 0xdfffu) return false;
+                    if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+                    else if (cp < 0x800u) {
+                        out.push_back(static_cast<char>(0xc0u | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+                    } else if (cp < 0x10000u) {
+                        out.push_back(static_cast<char>(0xe0u | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+                    } else {
+                        out.push_back(static_cast<char>(0xf0u | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3fu)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+                    }
+                    break;
+                }
+                default: return false;
                 }
             } else {
-                out.push_back(c);
+                const u8 lead = static_cast<u8>(c);
+                if (lead < 0x20u) return false;
+                if (lead < 0x80u) out.push_back(c);
+                else {
+                    // Reject malformed UTF-8 rather than admitting corrupt authoring strings.
+                    const size_t start = pos_ - 1;
+                    unsigned extra = 0;
+                    u32 cp = 0, minimum = 0;
+                    if (lead >= 0xc2u && lead <= 0xdfu) { extra = 1; cp = lead & 0x1fu; minimum = 0x80u; }
+                    else if (lead >= 0xe0u && lead <= 0xefu) { extra = 2; cp = lead & 0x0fu; minimum = 0x800u; }
+                    else if (lead >= 0xf0u && lead <= 0xf4u) { extra = 3; cp = lead & 0x07u; minimum = 0x10000u; }
+                    else return false;
+                    if (src_.size() - pos_ < extra) return false;
+                    for (unsigned i = 0; i < extra; ++i) {
+                        const u8 next = static_cast<u8>(src_[pos_++]);
+                        if ((next & 0xc0u) != 0x80u) return false;
+                        cp = (cp << 6) | (next & 0x3fu);
+                    }
+                    if (cp < minimum || cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
+                    out.append(src_.substr(start, extra + 1));
+                }
             }
         }
         return false;
@@ -101,20 +163,30 @@ private:
     bool parseNumber(JsonVal& out) {
         const size_t start = pos_;
         if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
-        while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+        auto digit = [](char c) { return c >= '0' && c <= '9'; };
+        if (pos_ >= src_.size()) return false;
+        if (src_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < src_.size() && digit(src_[pos_])) return false;
+        } else {
+            if (src_[pos_] < '1' || src_[pos_] > '9') return false;
+            while (pos_ < src_.size() && digit(src_[pos_])) ++pos_;
+        }
         if (pos_ < src_.size() && src_[pos_] == '.') {
             ++pos_;
-            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+            if (pos_ >= src_.size() || !digit(src_[pos_])) return false;
+            while (pos_ < src_.size() && digit(src_[pos_])) ++pos_;
         }
         if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
             ++pos_;
             if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
-            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+            if (pos_ >= src_.size() || !digit(src_[pos_])) return false;
+            while (pos_ < src_.size() && digit(src_[pos_])) ++pos_;
         }
         const std::string sub(src_.substr(start, pos_ - start));
         char* endPtr = nullptr;
         const f64 v = std::strtod(sub.c_str(), &endPtr);
-        if (!endPtr || endPtr == sub.c_str() || !std::isfinite(v)) return false;
+        if (!endPtr || endPtr != sub.c_str() + sub.size() || !std::isfinite(v)) return false;
         out.kind = JsonVal::Kind::Number;
         out.nVal = v;
         return true;
@@ -247,8 +319,8 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
             return true;
         }
         if (v.kind == JsonVal::Kind::Number) {
-            if (!std::isfinite(v.nVal) || v.nVal < 0.0) return false;
-            outId = EntityId{static_cast<u32>(std::llround(v.nVal))};
+            if (!std::isfinite(v.nVal) || v.nVal < 0.0 || v.nVal > 4294967295.0 || std::trunc(v.nVal) != v.nVal) return false;
+            outId = EntityId{static_cast<u32>(v.nVal)};
             return true;
         }
         if (v.kind == JsonVal::Kind::String) {
@@ -261,9 +333,16 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
                 return outId.isValid();
             }
             {
-                char* endP = nullptr;
-                const unsigned long raw = std::strtoul(v.sVal.c_str(), &endP, 10);
-                if (endP && endP != v.sVal.c_str() && *endP == '\0') {
+                // Decimal handle strings must not wrap or accept signs/whitespace.
+                u64 raw = 0;
+                bool decimal = true;
+                for (char digit : v.sVal) {
+                    if (digit < '0' || digit > '9' || raw > (4294967295ull - static_cast<u64>(digit - '0')) / 10ull) {
+                        decimal = false; break;
+                    }
+                    raw = raw * 10u + static_cast<u64>(digit - '0');
+                }
+                if (decimal) {
                     EntityId cand{static_cast<u32>(raw)};
                     if (scene.isAlive(cand)) { outId = cand; return true; }
                 }
@@ -284,16 +363,18 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
         out = jv.bVal;
         return true;
     case ArgType::Int:
-        if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal)) return false;
-        out = static_cast<i64>(std::llround(jv.nVal));
+        if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal) || std::trunc(jv.nVal) != jv.nVal ||
+            jv.nVal < -9223372036854775808.0 || jv.nVal >= 9223372036854775808.0) return false;
+        out = static_cast<i64>(jv.nVal);
         return true;
     case ArgType::Double:
         if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal)) return false;
         out = jv.nVal;
         return true;
     case ArgType::UInt32:
-        if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal) || jv.nVal < 0.0) return false;
-        out = static_cast<u32>(std::llround(jv.nVal));
+        if (jv.kind != JsonVal::Kind::Number || !std::isfinite(jv.nVal) || jv.nVal < 0.0 ||
+            jv.nVal > 4294967295.0 || std::trunc(jv.nVal) != jv.nVal) return false;
+        out = static_cast<u32>(jv.nVal);
         return true;
     case ArgType::String:
         if (jv.kind == JsonVal::Kind::String) { out = jv.sVal; return true; }

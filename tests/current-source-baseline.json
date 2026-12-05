@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 04 dec 22:55",
+  "version": "2026 05 dec 05:26",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -548,11 +548,11 @@
   "files": {
     "frame-sw.js": {
       "bytes": 6021,
-      "sha256": "9829aabfbca908aed9f6d583c4c9c58720aff5dee9c1a2e514719e488fda8849"
+      "sha256": "0f625e13c15fc7eaf7b86c8893d61217cc6d43120ed63dc00069cfcc54d9bd97"
     },
     "index.html": {
-      "bytes": 4820485,
-      "sha256": "d0c60d56a283932c19d1716f72c542f0e6c8b8b1e2a87aaa243e9dcc4ab9eecd"
+      "bytes": 4872977,
+      "sha256": "89bb427ac60c6bcddede1a1cc746bbba79f1372232609ffc7af262c8fa5acdfa"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -611,8 +611,8 @@
       "sha256": "c700170ff25b7726ae819ea4b4d8b99c4f54832ec9caf1e233893a31307d61a3"
     },
     "tests/scene-control-data-review.mjs": {
-      "bytes": 50114,
-      "sha256": "8de3012a926aa8d3e9f40240d649260b80b7367e23e0ed06a9d0889b461841b4"
+      "bytes": 50347,
+      "sha256": "b4e7c61bce630c22f6f8ec2c9c6c30d482666abe9aea7ea9a4c1bbaa4e93fc61"
     },
     "tests/scene-control-data.mjs": {
       "bytes": 20187,
@@ -743,8 +743,8 @@
       "sha256": "bbb74bf7e6cc52974603a9e97f405b22b287fa6e5d3c5d1d82b46f3f6620118f"
     },
     "package.json": {
-      "bytes": 9973,
-      "sha256": "82de47b376effa9fa318052e99d4e7a33eca18ba83681456602c8496980c6043"
+      "bytes": 11044,
+      "sha256": "d3b0aeff0a0ff78da18189c83af3ee2a1a1094b0bb53385aa1a7ce9b905a0cdc"
     },
     "tests/run.mjs": {
       "bytes": 39712,
@@ -851,8 +851,8 @@
       "sha256": "4852a26c582f1ac59d10c87992d859e3cc5e0390d55f949994239e69cc24974b"
     },
     "tests/README.md": {
-      "bytes": 62567,
-      "sha256": "aa0b3e27ec48ee1a47cf320806ef521b301582e894e533e6c09d11929f710849"
+      "bytes": 62976,
+      "sha256": "d49ed56e95ae19150713dfa8a710ea211997bfc712d466600fe86ff65d2edb2d"
     },
     "tests/selection-bounds-flash.mjs": {
       "bytes": 6505,
@@ -887,8 +887,8 @@
       "sha256": "24c538ba49968016a88dbe0e15acde143673b9d1e6f78699004ddf34c79d7dfd"
     },
     "tests/texture-dnd-source-contract.json": {
-      "bytes": 22390,
-      "sha256": "aa2197f15309cdb75bb76f2418e7bf0d64f95f7b50b6c0c1499c377223a0fe58"
+      "bytes": 23716,
+      "sha256": "48ae8281a0f4b6013b861aa5cb1fe132f44b62654c53dde6ad5eab0010134824"
     },
     "tests/texture-slot-drag-browser.mjs": {
       "bytes": 21910,
@@ -1227,8 +1227,8 @@
       "sha256": "0815bdd36ce597da2f3abc0d3c25259d853e5772c95e42169ed539659bd5cb40"
     },
     "tests/suite.js": {
-      "bytes": 18719,
-      "sha256": "0359cceb7dfe79945215ae81a15045e2b76809c5e4e742c686ed36ea27058038"
+      "bytes": 18843,
+      "sha256": "9c9138ef85d99c53fd83b2247e2ee4d4a2e84814e6949c8eb386b549496ae25d"
     },
     "tests/ai-collaboration.mjs": {
       "bytes": 12830,
@@ -1558,5 +1558,92 @@
       "bytes": 19374,
       "sha256": "eca2517a6ea7f8eee4ecf8f7533f96a3a6b4b30cd5b48e8671aa243d7a8620e4"
     }
-  }
+  },
+  "sourceBindingRefreshes": [
+    {
+      "kind": "committed-head-drift",
+      "commit": "987439c5474e3f06d5c80257eeb5a7a6116943b1",
+      "previousVersion": "2026 04 dec 22:55",
+      "version": "2026 05 dec 05:26",
+      "reason": "The HTML, service worker release stamp and package manifest had already changed in committed HEAD while these identity bindings remained stale. Bind only those committed bytes; source identity does not establish behavioral, browser or GPU qualification.",
+      "sourceBindingOnly": true,
+      "browserVerified": false,
+      "gpuVerified": false,
+      "historicalBehavioralEvidenceReused": false,
+      "files": [
+        {
+          "path": "index.html",
+          "previousBytes": 4820485,
+          "previousSHA256": "d0c60d56a283932c19d1716f72c542f0e6c8b8b1e2a87aaa243e9dcc4ab9eecd",
+          "bytes": 4872977,
+          "sha256": "89bb427ac60c6bcddede1a1cc746bbba79f1372232609ffc7af262c8fa5acdfa"
+        },
+        {
+          "path": "frame-sw.js",
+          "previousBytes": 6021,
+          "previousSHA256": "9829aabfbca908aed9f6d583c4c9c58720aff5dee9c1a2e514719e488fda8849",
+          "bytes": 6021,
+          "sha256": "0f625e13c15fc7eaf7b86c8893d61217cc6d43120ed63dc00069cfcc54d9bd97"
+        },
+        {
+          "path": "package.json",
+          "previousBytes": 9973,
+          "previousSHA256": "82de47b376effa9fa318052e99d4e7a33eca18ba83681456602c8496980c6043",
+          "bytes": 10058,
+          "sha256": "8ac4fbe87c72591055a5317ce5fbee59102581623cd33efe9f1157ce52f909fb"
+        }
+      ]
+    },
+    {
+      "kind": "current-task-test-adapters",
+      "baseCommit": "987439c5474e3f06d5c80257eeb5a7a6116943b1",
+      "reason": "These task-local test and source-binding changes are recorded separately from inherited committed-source drift. This entry binds their exact bytes only; behavioral results live in the independent test reports.",
+      "sourceBindingOnly": true,
+      "browserVerified": false,
+      "gpuVerified": false,
+      "historicalBehavioralEvidenceReused": false,
+      "files": [
+        {
+          "path": "tests/scene-control-data-review.mjs",
+          "reason": "Supply the newly referenced WASM readiness dependency and patch ownership set in the extracted lifecycle fixture; retain every original assertion and negative control.",
+          "previousBytes": 50114,
+          "previousSHA256": "8de3012a926aa8d3e9f40240d649260b80b7367e23e0ed06a9d0889b461841b4",
+          "bytes": 50347,
+          "sha256": "b4e7c61bce630c22f6f8ec2c9c6c30d482666abe9aea7ea9a4c1bbaa4e93fc61"
+        },
+        {
+          "path": "tests/suite.js",
+          "reason": "Report startup API contract failure and pass an explicit nullable document to the shared suite so the original assertions can run against the native transport.",
+          "previousBytes": 18719,
+          "previousSHA256": "0359cceb7dfe79945215ae81a15045e2b76809c5e4e742c686ed36ea27058038",
+          "bytes": 18843,
+          "sha256": "9c9138ef85d99c53fd83b2247e2ee4d4a2e84814e6949c8eb386b549496ae25d"
+        },
+        {
+          "path": "tests/texture-dnd-source-contract.json",
+          "reason": "Rebind only the two stale committed source regions and retain their previous identity and historical evidence separately.",
+          "previousBytes": 22390,
+          "previousSHA256": "aa2197f15309cdb75bb76f2418e7bf0d64f95f7b50b6c0c1499c377223a0fe58",
+          "bytes": 23716,
+          "sha256": "48ae8281a0f4b6013b861aa5cb1fe132f44b62654c53dde6ad5eab0010134824"
+        },
+        {
+          "path": "package.json",
+          "reason": "Add portable native, shared API, hardware, inventory and coverage entry points without replacing existing scripts or dependency pins.",
+          "previousBytes": 10058,
+          "previousSHA256": "8ac4fbe87c72591055a5317ce5fbee59102581623cd33efe9f1157ce52f909fb",
+          "bytes": 11044,
+          "sha256": "d3b0aeff0a0ff78da18189c83af3ee2a1a1094b0bb53385aa1a7ce9b905a0cdc"
+        },
+        {
+          "path": "tests/README.md",
+          "reason": "Document the new native/shared test entry points; documentation identity only.",
+          "previousBytes": 62567,
+          "previousSHA256": "aa0b3e27ec48ee1a47cf320806ef521b301582e894e533e6c09d11929f710849",
+          "bytes": 62976,
+          "sha256": "d49ed56e95ae19150713dfa8a710ea211997bfc712d466600fe86ff65d2edb2d"
+        }
+      ]
+    }
+  ]
 }

@@ -2530,7 +2530,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 const auto tgOpt = Guid128::fromHex(gVal->strVal);
                 if (!tgOpt.has_value()) continue;
                 const Guid128 tg = *tgOpt;
-                const auto ch = static_cast<AnimChannelKind>(std::clamp(static_cast<i64>(std::llround(cVal->asNumber(0.0))), 0ll, 15ll));
+                const auto ch = static_cast<AnimChannelKind>(std::clamp<i64>(static_cast<i64>(std::llround(cVal->asNumber(0.0))), 0, 15));
                 AnimationTrack tr{};
                 tr.targetGuid = tg;
                 tr.channel    = ch;
@@ -2542,7 +2542,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     Keyframe kf{};
                     kf.frame  = kv.arrayVal[0].asNumber(0.0);
                     kf.value  = kv.arrayVal[1].asNumber(0.0);
-                    kf.interp = static_cast<InterpMode>(std::clamp(static_cast<i64>(std::llround(kv.arrayVal[2].asNumber(0.0))), 0ll, 2ll));
+                    kf.interp = static_cast<InterpMode>(std::clamp<i64>(static_cast<i64>(std::llround(kv.arrayVal[2].asNumber(0.0))), 0, 2));
                     if (kv.arrayVal.size() >= 8) {
                         kf.inTangent   = {kv.arrayVal[3].asNumber(-5.0), kv.arrayVal[4].asNumber(0.0)};
                         kf.outTangent  = {kv.arrayVal[5].asNumber( 5.0), kv.arrayVal[6].asNumber(0.0)};
