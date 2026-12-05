@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <limits>
 #ifndef __EMSCRIPTEN__
@@ -15,6 +16,175 @@
 namespace frame::cad {
 
 namespace {
+
+// Validate the geometric topology, including exact coincident shading aliases.
+// A fitted dual vertex can otherwise collapse two different sheets (or land on
+// its neighbour), even when all grid-edge quads were emitted successfully.
+bool closedSurface(const CanonicalMesh& mesh, bool allowContact = false) {
+    struct PointKey {
+        std::array<u32, 3> bits;
+        bool operator==(const PointKey&) const = default;
+    };
+    struct PointHash {
+        size_t operator()(const PointKey& key) const noexcept {
+            return (static_cast<size_t>(key.bits[0]) * 73856093u) ^
+                   (static_cast<size_t>(key.bits[1]) * 19349663u) ^
+                   (static_cast<size_t>(key.bits[2]) * 83492791u);
+        }
+    };
+    std::unordered_map<PointKey, u32, PointHash> points;
+    std::vector<u32> logical(mesh.positions.size());
+    for (size_t i = 0; i < mesh.positions.size(); ++i) {
+        const auto p = mesh.positions[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        const PointKey key{{std::bit_cast<u32>(p.x == 0 ? 0.0f : p.x),
+                            std::bit_cast<u32>(p.y == 0 ? 0.0f : p.y),
+                            std::bit_cast<u32>(p.z == 0 ? 0.0f : p.z)}};
+        logical[i] = points.try_emplace(key, static_cast<u32>(points.size())).first->second;
+    }
+    struct Incidence { u32 count = 0; i32 balance = 0; };
+    std::unordered_map<u64, Incidence> edges;
+    std::vector<std::vector<std::pair<u32, u32>>> links(points.size());
+    if (mesh.indices.empty() || mesh.indices.size() % 3 != 0) return false;
+    for (size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const u32 ia = mesh.indices[i], ib = mesh.indices[i + 1], ic = mesh.indices[i + 2];
+        if (ia >= logical.size() || ib >= logical.size() || ic >= logical.size()) return false;
+        const u32 v[3]{logical[ia], logical[ib], logical[ic]};
+        if (v[0] == v[1] || v[1] == v[2] || v[2] == v[0]) return false;
+        const auto pa = mesh.positions[ia], pb = mesh.positions[ib], pc = mesh.positions[ic];
+        const Vec3d a{pa.x, pa.y, pa.z}, b{pb.x, pb.y, pb.z}, c{pc.x, pc.y, pc.z};
+        const auto n = cross(b - a, c - a);
+        if (dot(n, n) == 0.0) return false;
+        for (u32 j = 0; j < 3; ++j) {
+            const u32 from = v[j], to = v[(j + 1) % 3];
+            auto& e = edges[(static_cast<u64>(std::min(from, to)) << 32) | std::max(from, to)];
+            ++e.count;
+            e.balance += from < to ? 1 : -1;
+            if (!allowContact) links[from].emplace_back(to, v[(j + 2) % 3]);
+        }
+    }
+    for (const auto& [key, e] : edges) {
+        (void)key;
+        if (e.balance != 0 || e.count < 2 || (!allowContact && e.count != 2)) return false;
+    }
+    if (allowContact) return true;
+    for (const auto& link : links) {
+        if (link.empty()) continue;
+        std::unordered_map<u32, std::vector<u32>> graph;
+        for (const auto& [a, b] : link) { graph[a].push_back(b); graph[b].push_back(a); }
+        for (const auto& [vertex, adjacent] : graph) {
+            (void)vertex;
+            if (adjacent.size() != 2) return false;
+        }
+        const u32 start = graph.begin()->first;
+        u32 previous = kInvalidU32, current = start;
+        size_t visited = 0;
+        do {
+            const auto& adjacent = graph.at(current);
+            const u32 next = adjacent[0] == previous ? adjacent[1] : adjacent[0];
+            previous = current;
+            current = next;
+            if (++visited > graph.size()) return false;
+        } while (current != start);
+        if (visited != graph.size()) return false;
+    }
+    return true;
+}
+
+// A conforming Freudenthal subdivision supplies a manifold sampled fallback
+// when a cell contains several contour sheets or its QEF fit collapses them.
+// Every shared lattice edge (including face diagonals) has one crossing vertex;
+// neighbouring tetrahedra therefore use exactly the same boundary triangulation.
+bool contourTetrahedra(const std::vector<f32>& field, u32 nx, u32 ny, u32 nz,
+                      Vec3f origin, Vec3f cellSize, CanonicalMesh& mesh) {
+    mesh.positions.clear();
+    mesh.indices.clear();
+    static constexpr u32 corners[8][3] = {
+        {0,0,0},{1,0,0},{0,1,0},{1,1,0},
+        {0,0,1},{1,0,1},{0,1,1},{1,1,1}
+    };
+    static constexpr u32 tetrahedra[6][4] = {
+        {0,1,3,7},{0,3,2,7},{0,2,6,7},
+        {0,6,4,7},{0,4,5,7},{0,5,1,7}
+    };
+    auto gridIndex = [nx, ny](u32 x, u32 y, u32 z) {
+        return (z * ny + y) * nx + x;
+    };
+    auto gridPosition = [nx, ny, origin, cellSize](u32 index) {
+        return Vec3d{static_cast<f64>(origin.x) + (index % nx) * static_cast<f64>(cellSize.x),
+                     static_cast<f64>(origin.y) + ((index / nx) % ny) * static_cast<f64>(cellSize.y),
+                     static_cast<f64>(origin.z) + (index / (nx * ny)) * static_cast<f64>(cellSize.z)};
+    };
+    std::unordered_map<u64, u32> crossings;
+    auto vertex = [&](u32 a, u32 b) {
+        if (b < a) std::swap(a, b);
+        const u64 key = (static_cast<u64>(a) << 32) | b;
+        if (const auto it = crossings.find(key); it != crossings.end()) return it->second;
+        const f64 va = field[a], vb = field[b];
+        const Vec3d pa = gridPosition(a), pb = gridPosition(b);
+        // Keep crossings representably inside their edges. A lattice zero or
+        // a rounded endpoint would otherwise identify several distinct contour
+        // vertices. The margin is two Float32 steps, not a physical tolerance.
+        auto interiorMargin = [](f64 lo, f64 hi) {
+            if (lo == hi) return 0.0;
+            const f32 a = static_cast<f32>(lo), b = static_cast<f32>(hi);
+            const f64 da = std::abs(static_cast<f64>(std::nextafter(a, b)) - a);
+            const f64 db = std::abs(static_cast<f64>(std::nextafter(b, a)) - b);
+            return 2.0 * std::max(da, db) / std::abs(hi - lo);
+        };
+        const f64 margin = std::min(0.25, std::max({interiorMargin(pa.x, pb.x),
+                                                  interiorMargin(pa.y, pb.y),
+                                                  interiorMargin(pa.z, pb.z)}));
+        const f64 t = std::clamp(va / (va - vb), margin, 1.0 - margin);
+        const u32 result = static_cast<u32>(mesh.positions.size());
+        mesh.positions.push_back((pa + (pb - pa) * t).toFloat());
+        crossings.emplace(key, result);
+        return result;
+    };
+    auto emitTriangle = [&](u32 a, u32 b, u32 c, Vec3d outward) {
+        const auto pa = mesh.positions[a], pb = mesh.positions[b], pc = mesh.positions[c];
+        const Vec3d da{pa.x, pa.y, pa.z}, db{pb.x, pb.y, pb.z}, dc{pc.x, pc.y, pc.z};
+        if (dot(cross(db - da, dc - da), outward) < 0.0) std::swap(b, c);
+        mesh.indices.insert(mesh.indices.end(), {a, b, c});
+    };
+    for (u32 z = 0; z + 1 < nz; ++z) {
+        for (u32 y = 0; y + 1 < ny; ++y) {
+            for (u32 x = 0; x + 1 < nx; ++x) {
+                u32 ids[8], mask = 0;
+                for (u32 c = 0; c < 8; ++c) {
+                    ids[c] = gridIndex(x + corners[c][0], y + corners[c][1], z + corners[c][2]);
+                    if (field[ids[c]] < 0.0f) mask |= 1u << c;
+                }
+                if (mask == 0 || mask == 255) continue;
+                for (const auto& tetra : tetrahedra) {
+                    u32 inside[4], outside[4], ni = 0, no = 0;
+                    Vec3d innerCenter{}, outerCenter{};
+                    for (u32 c : tetra) {
+                        if (mask & (1u << c)) { inside[ni++] = ids[c]; innerCenter = innerCenter + gridPosition(ids[c]); }
+                        else { outside[no++] = ids[c]; outerCenter = outerCenter + gridPosition(ids[c]); }
+                    }
+                    if (ni == 0 || no == 0) continue;
+                    const Vec3d outward = outerCenter * (1.0 / no) - innerCenter * (1.0 / ni);
+                    if (ni == 1) {
+                        const u32 a = vertex(inside[0], outside[0]), b = vertex(inside[0], outside[1]);
+                        const u32 c = vertex(inside[0], outside[2]);
+                        emitTriangle(a, b, c, outward);
+                    } else if (no == 1) {
+                        const u32 a = vertex(outside[0], inside[0]), b = vertex(outside[0], inside[1]);
+                        const u32 c = vertex(outside[0], inside[2]);
+                        emitTriangle(a, b, c, outward);
+                    } else {
+                        const u32 a = vertex(inside[0], outside[0]), b = vertex(inside[0], outside[1]);
+                        const u32 c = vertex(inside[1], outside[1]), d = vertex(inside[1], outside[0]);
+                        emitTriangle(a, b, c, outward);
+                        emitTriangle(a, c, d, outward);
+                    }
+                }
+            }
+        }
+    }
+    return closedSurface(mesh);
+}
 
 struct UniteTri {
     Vec3f a, b, c;
@@ -465,6 +635,7 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
 
     std::vector<PlaneSlice> slices;
     std::vector<u8> keepCorner(static_cast<size_t>(gxN) * gyN * gzN, 0u);
+    bool contoursComplete = true;
 
     auto collectPlane = [&](int axis, int sign, u32 k, u32 nu, u32 nv) {
         std::vector<u8> mask(static_cast<size_t>(nu) * nv, 0u);
@@ -518,6 +689,8 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
         for (size_t i = 0; i < hedges.size(); ++i) {
             if (hedges[i].used) continue;
             std::vector<std::pair<u32, u32>> loopUv;
+            const u32 startKey = hedges[i].v0 * stride + hedges[i].u0;
+            bool closed = false;
             size_t cur = i;
             while (!hedges[cur].used) {
                 hedges[cur].used = true;
@@ -525,10 +698,13 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
                 const i32 dx = static_cast<i32>(hedges[cur].u1) - static_cast<i32>(hedges[cur].u0);
                 const i32 dy = static_cast<i32>(hedges[cur].v1) - static_cast<i32>(hedges[cur].v0);
                 const u32 nextKey = hedges[cur].v1 * stride + hedges[cur].u1;
+                if (nextKey == startKey) { closed = true; break; }
                 auto it = outEdges.find(nextKey);
                 if (it == outEdges.end()) break;
                 size_t chosen = hedges.size();
-                // At a 4-way pinch vertex, prefer right-turn (-90 deg) so outer/hole loops never cross!
+                // Filled cells lie on the left of their CCW boundary. At a
+                // diagonal contact, keep that cell on the left instead of
+                // joining two contours into a self-touching figure eight.
                 int bestTurn = -999;
                 for (size_t cand : it->second) {
                     if (hedges[cand].used) continue;
@@ -536,13 +712,13 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
                     const i32 ndy = static_cast<i32>(hedges[cand].v1) - static_cast<i32>(hedges[cand].v0);
                     const i32 cr  = dx * ndy - dy * ndx;
                     const i32 dt  = dx * ndx + dy * ndy;
-                    const int score = (cr < 0) ? 3 : (dt > 0 ? 2 : (cr > 0 ? 1 : 0));
+                    const int score = (cr > 0) ? 3 : (dt > 0 ? 2 : (cr < 0 ? 1 : 0));
                     if (score > bestTurn) { bestTurn = score; chosen = cand; }
                 }
                 if (chosen >= hedges.size()) break;
                 cur = chosen;
             }
-            if (loopUv.size() < 3) continue;
+            if (!closed || loopUv.size() < 3) { contoursComplete = false; continue; }
             std::vector<u32> loop3;
             loop3.reserve(loopUv.size());
             const size_t ln = loopUv.size();
@@ -667,7 +843,7 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
         return false;
     };
 
-    bool earOk = true;
+    bool earOk = contoursComplete;
     for (auto& sl : slices) {
         const bool flip = planeNeedsFlip(sl.axis, sl.sign);
         std::vector<std::vector<u32>> outers, holes;
@@ -743,7 +919,7 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
     }
 
     // Fallback to exact un-merged conforming grid quads if any complex hole bridge failed ear-clipping
-    if (!earOk || outMesh.indices.empty()) {
+    if (!earOk || !closedSurface(outMesh, true)) {
         outMesh.positions.clear();
         outMesh.indices.clear();
         outVertMap.clear();
@@ -767,12 +943,12 @@ bool tryExactRectilinearUnite(const std::vector<OperandSdf>& shells,
             }
         }
     }
-    return !outMesh.indices.empty();
+    return closedSurface(outMesh, true);
 }
 
 } // namespace
 
-bool computeMeshUnite(std::span<const UniteOperand> operands,
+static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
                       const UniteParams& params,
                       CanonicalMesh& outMesh) {
     outMesh = CanonicalMesh{};
@@ -835,13 +1011,17 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
             rp.preserveHardEdges = true;
             rp.preserveBoundary  = true;
             CanonicalMesh simplified{};
-            if (retopologizeQem(outMesh, rp, simplified) && !simplified.indices.empty()) {
+            if (retopologizeQem(outMesh, rp, simplified) && closedSurface(simplified, true)) {
                 outMesh = std::move(simplified);
                 outMesh.name = "Unite";
             }
         }
         return !outMesh.indices.empty();
     }
+
+    // An unsuccessful exact candidate is not part of the sampled replacement.
+    outMesh.positions.clear();
+    outMesh.indices.clear();
 
     // Grid sizing: ALWAYS cover complete operand bounds + full smoothing support at BOTH ends.
     // Refine individual thin axes so sub-cell plates/walls stay resolved without blowing up memory!
@@ -1234,7 +1414,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         }
     }
 
-    if (outMesh.indices.empty()) return false;
+    if (!closedSurface(outMesh) && !contourTetrahedra(field, nx, ny, nz, origin, cellSz, outMesh)) return false;
 
     outMesh.creaseAngleDeg = 44.0f;
     outMesh.computeCreaseNormals();
@@ -1249,13 +1429,74 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         rp.preserveHardEdges = true;
         rp.preserveBoundary  = true;
         CanonicalMesh simplified{};
-        if (retopologizeQem(outMesh, rp, simplified) && !simplified.indices.empty()) {
+        if (retopologizeQem(outMesh, rp, simplified) && closedSurface(simplified)) {
             outMesh = std::move(simplified);
             outMesh.name = "Unite";
         }
     }
 
     return !outMesh.indices.empty();
+}
+
+bool computeMeshUnite(std::span<const UniteOperand> operands,
+                      const UniteParams& params,
+                      CanonicalMesh& outMesh) {
+    outMesh = CanonicalMesh{};
+    outMesh.name = "Unite";
+    // Evaluate the field in a translated, unit-extent frame. Distance, area,
+    // ray and lattice thresholds must have the same meaning for a millimetre
+    // part and a kilometre part; authored placement remains Float64 until here.
+    Vec3d minimum{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+    Vec3d maximum{-minimum.x, -minimum.y, -minimum.z};
+    bool any = false;
+    for (const auto& op : operands) {
+        if (!op.mesh || op.mesh->indices.size() < 3) continue;
+        if (op.mesh->indices.size() % 3 != 0) return false;
+        for (u32 index : op.mesh->indices) {
+            if (index >= op.mesh->positions.size()) return false;
+            const auto v = op.mesh->positions[index];
+            const Vec3d p = op.relativeTransform.transformPoint({v.x, v.y, v.z});
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+            minimum = {std::min(minimum.x, p.x), std::min(minimum.y, p.y), std::min(minimum.z, p.z)};
+            maximum = {std::max(maximum.x, p.x), std::max(maximum.y, p.y), std::max(maximum.z, p.z)};
+            any = true;
+        }
+    }
+    if (!any || !std::isfinite(params.smoothing)) return false;
+    const Vec3d extent = maximum - minimum;
+    const f64 scale = std::max({extent.x, extent.y, extent.z});
+    if (!(scale > 0) || !std::isfinite(scale) || !std::isfinite(1.0 / scale)) return false;
+    const Vec3d center = minimum + extent * 0.5;
+    const Mat4d normalization = Mat4d::mul(Mat4d::scale({1.0 / scale, 1.0 / scale, 1.0 / scale}),
+                                         Mat4d::translation(-center));
+    std::vector<UniteOperand> normalized;
+    normalized.reserve(operands.size());
+    for (const auto& op : operands) {
+        normalized.push_back({op.mesh, Mat4d::mul(normalization, op.relativeTransform), op.baseMaterialId});
+    }
+    UniteParams localParams = params;
+    localParams.smoothing /= scale;
+    if (!std::isfinite(localParams.smoothing) || localParams.smoothing > std::numeric_limits<f32>::max()) return false;
+    if (!computeMeshUniteNormalized(normalized, localParams, outMesh)) {
+        outMesh = CanonicalMesh{};
+        outMesh.name = "Unite";
+        return false;
+    }
+    const bool permitsContact = !closedSurface(outMesh);
+    for (auto& p : outMesh.positions) {
+        p = (center + Vec3d{p.x, p.y, p.z} * scale).toFloat();
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            outMesh = CanonicalMesh{};
+            return false;
+        }
+    }
+    if (!closedSurface(outMesh, permitsContact)) {
+        outMesh = CanonicalMesh{};
+        outMesh.name = "Unite";
+        return false;
+    }
+    outMesh.recomputeBounds();
+    return true;
 }
 
 } // namespace frame::cad

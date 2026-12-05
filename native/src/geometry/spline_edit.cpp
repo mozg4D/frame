@@ -77,6 +77,69 @@ void rebuildSequenceSegmentList(SplineCageData& cage, u32 oldSegIdx, u32 newSegI
     }
 }
 
+// Filtering a closed sequence does not leave an ordered open path: its last
+// surviving run can precede its first one. Keep each surviving run connected,
+// join that wraparound pair, and give disconnected runs their own identities.
+void repairSequenceRuns(SplineCageData& cage) {
+    std::vector<SplineSequence> repaired;
+    for (auto& seq : cage.sequences) {
+        struct Run { u32 first; u32 last; std::vector<u32> segments; };
+        std::vector<Run> runs;
+        for (size_t i = 0; i < seq.segments.size(); ++i) {
+            const u32 si = seq.segments[i];
+            if (si >= cage.segments.size()) continue;
+            const auto& seg = cage.segments[si];
+            if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) continue;
+            if (!runs.empty() && (runs.back().last == seg.a || runs.back().last == seg.b)) {
+                auto& run = runs.back();
+                run.last = run.last == seg.a ? seg.b : seg.a;
+                run.segments.push_back(si);
+                continue;
+            }
+            u32 first = seg.a;
+            if (i == 0 && (seq.first == seg.a || seq.first == seg.b)) first = seq.first;
+            if (i + 1 < seq.segments.size() && seq.segments[i + 1] < cage.segments.size()) {
+                const auto& next = cage.segments[seq.segments[i + 1]];
+                const bool atA = next.a == seg.a || next.b == seg.a;
+                const bool atB = next.a == seg.b || next.b == seg.b;
+                if (atA != atB) first = atA ? seg.b : seg.a;
+            }
+            runs.push_back({first, first == seg.a ? seg.b : seg.a, {si}});
+        }
+        if (seq.closed && runs.size() > 1 && runs.back().last == runs.front().first) {
+            Run joined = std::move(runs.back());
+            runs.pop_back();
+            joined.segments.insert(joined.segments.end(), runs.front().segments.begin(), runs.front().segments.end());
+            joined.last = runs.front().last;
+            runs.front() = std::move(joined);
+        }
+        for (size_t i = 0; i < runs.size(); ++i) {
+            SplineSequence out;
+            out.id = i == 0 ? seq.id : nextIdStr(cage, "q");
+            out.first = runs[i].first;
+            out.closed = runs[i].first == runs[i].last && runs[i].segments.size() >= 2;
+            out.segments = std::move(runs[i].segments);
+            for (u32 si : out.segments) {
+                auto& owner = cage.segments[si].sequence;
+                if (owner.empty() || owner == seq.id) owner = out.id;
+            }
+            repaired.push_back(std::move(out));
+        }
+    }
+    cage.sequences = std::move(repaired);
+}
+
+void remapFreeHandles(SplineCageData& cage, const std::vector<u32>& vertRemap) {
+    std::vector<SplineFreeHandle> handles;
+    handles.reserve(cage.freeHandles.size());
+    for (auto handle : cage.freeHandles) {
+        if (handle.vertex >= vertRemap.size() || vertRemap[handle.vertex] == kInvalidU32) continue;
+        handle.vertex = vertRemap[handle.vertex];
+        handles.push_back(handle);
+    }
+    cage.freeHandles = std::move(handles);
+}
+
 } // namespace
 
 void SplineSelection::selectVertex(u32 vIdx, bool add, bool toggle) {
@@ -1174,6 +1237,8 @@ u32 autoWeldSplineVertex(SplineCageData& cage, u32 movedVert, f64 tolerance) {
         newSeqs.push_back(std::move(seq));
     }
     cage.sequences = std::move(newSeqs);
+    repairSequenceRuns(cage);
+    remapFreeHandles(cage, vertRemap);
 
     std::vector<SplineCell> newCells;
     for (auto& cell : cage.sourceCells) {
@@ -1244,6 +1309,7 @@ u32 duplicateSplineSelection(SplineCageData& cage, SplineSelection& sel) {
         newSeq.closed = true;
     }
     if (!newSeq.segments.empty()) cage.sequences.push_back(std::move(newSeq));
+    repairSequenceRuns(cage);
 
     const bool hadSegs = !sel.segments.empty();
     sel.clear();
@@ -1515,7 +1581,6 @@ u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel, bool disso
             if (si < segRemap.size() && segRemap[si] != kInvalidU32) mapped.push_back(segRemap[si]);
         }
         if (mapped.empty()) continue;
-        if (mapped.size() != seq.segments.size()) seq.closed = false;
         seq.segments = std::move(mapped);
         if (seq.first != kInvalidU32 && seq.first < vertRemap.size() && vertRemap[seq.first] != kInvalidU32) {
             seq.first = vertRemap[seq.first];
@@ -1525,6 +1590,8 @@ u32 deleteSplineSelection(SplineCageData& cage, SplineSelection& sel, bool disso
         newSeqs.push_back(std::move(seq));
     }
     cage.sequences = std::move(newSeqs);
+    repairSequenceRuns(cage);
+    remapFreeHandles(cage, vertRemap);
 
     std::vector<SplineCell> newCells;
     for (auto& cell : cage.sourceCells) {
@@ -1768,6 +1835,7 @@ u32 bevelSplineVertices(SplineCageData& cage,
         }
         ++beveled;
     }
+    if (beveled) repairSequenceRuns(cage);
     return beveled;
 }
 
@@ -1830,20 +1898,42 @@ u32 splineLineCut(SplineCageData& cage,
     }
     if (hits.empty()) return 0;
 
+    // Work on resolved cell loops even for implicit cages. Their authored
+    // sequences stay intact; the geometric resolver derives the new partition
+    // from the inserted chords on subsequent evaluation.
+    const bool explicitCells = !cage.sourceCells.empty();
+    auto cells = resolveSplineCells(cage);
     std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.alongCut < b.alongCut; });
     std::vector<u32> newVerts;
     for (const auto& h : hits) {
+        const u32 newSegment = static_cast<u32>(cage.segments.size());
         const u32 nv = subdivideSegmentAt(cage, h.segIdx, h.t);
-        if (nv != kInvalidU32) newVerts.push_back(nv);
+        if (nv == kInvalidU32) continue;
+        newVerts.push_back(nv);
+        for (auto& cell : cells) for (auto& loop : cell.loops) {
+            for (size_t k = 0; k < loop.size(); ++k) {
+                if (loop[k].edge != h.segIdx) continue;
+                const bool reversed = loop[k].reversed;
+                loop.insert(loop.begin() + static_cast<ptrdiff_t>(k + (reversed ? 0 : 1)),
+                            SplineCellEdgeRef{newSegment, reversed});
+                ++k;
+            }
+        }
     }
-    // Connect consecutive cut vertices across interior with straight segments
+    // Edge-restricted cuts refine only those edges. A surface cut may connect
+    // two hits only through the same filled cell, never across holes or between
+    // unrelated contours.
+    if (!allowedSegments.empty()) return static_cast<u32>(newVerts.size());
     for (size_t i = 0; i + 1 < newVerts.size(); ++i) {
         SplineSegment bridge{};
-        bridge.id = "e" + std::to_string(cage.nextId++);
         bridge.a  = newVerts[i];
         bridge.b  = newVerts[i + 1];
+        const u32 si = static_cast<u32>(cage.segments.size());
         cage.segments.push_back(std::move(bridge));
+        if (insertSplineCellChord(cage, cells, si)) cage.segments.back().id = nextIdStr(cage, "e");
+        else cage.segments.pop_back();
     }
+    if (explicitCells) cage.sourceCells = std::move(cells);
     return static_cast<u32>(newVerts.size());
 }
 
