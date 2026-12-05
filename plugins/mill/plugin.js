@@ -396,13 +396,66 @@ fn edgeSlot(edge:u32,insert:bool)->u32{let key=edgeKey(edge);var slot=mixHash(ke
 @compute @workgroup_size(64) fn closed(@builtin(global_invocation_id) id:vec3u){let t=id.x;if(t>=cfg.size.y){return;}for(var k=0u;k<3u;k++){let slot=edgeSlot(t*3u+k,false);if(atomicLoad(&memory[cfg.weld.w+slot])!=2u){atomicOr(&metrics[0],4u);}if(atomicLoad(&memory[cfg.topology.x+slot])!=0u){atomicOr(&metrics[0],8u);}}if(parent(t)==t){let slot=atomicAdd(&metrics[1],1u);atomicStore(&memory[cfg.topology.z+t],slot);if(slot>=cfg.roots.w){atomicOr(&metrics[0],64u);}else{atomicStore(&memory[cfg.roots.x+slot],t);}}}
 @compute @workgroup_size(64) fn labels(@builtin(global_invocation_id) id:vec3u){let t=id.x;if(t>=cfg.size.y){return;}let c=atomicLoad(&memory[cfg.topology.z+parent(t)]);atomicStore(&memory[cfg.topology.w+t],c);let base=cfg.roots.z+cfg.roots.w*cfg.roots.w+c*6u;let triangle=sourceTriangle(t);for(var k=0u;k<3u;k++){for(var axis=0u;axis<3u;axis++){let v=solidOrdered(triangle[k][axis]);atomicMin(&memory[base+axis],v);atomicMax(&memory[base+3u+axis],v);}}}
 fn samePoint(a:vec3f,b:vec3f)->bool{let x=bitcast<vec3u>(a);let y=bitcast<vec3u>(b);return all(select(x,vec3u(0u),(x&vec3u(0x7fffffffu))==vec3u(0u))==select(y,vec3u(0u),(y&vec3u(0x7fffffffu))==vec3u(0u)));}
-fn selfHit(a:array<vec3f,3>,b:array<vec3f,3>)->bool{var sharedCount=0u;var sharedPoint:vec3f;var uniqueA=0u;var uniqueB=0u;for(var i=0u;i<3u;i++){var found=false;for(var j=0u;j<3u;j++){if(samePoint(a[i],b[j])){found=true;sharedPoint=a[i];break;}}if(found){sharedCount++;}else{uniqueA=i;}}for(var j=0u;j<3u;j++){var found=false;for(var i=0u;i<3u;i++){found=found||samePoint(a[i],b[j]);}if(!found){uniqueB=j;}}
- if(sharedCount==3u){return true;}if(sharedCount==2u){if(solidOrient(a[0],a[1],a[2],b[uniqueB])!=0){return false;}let axis=solidProjection(a[0],a[1],a[2]);let u=solidProject(a[(uniqueA+1u)%3u],axis);let v=solidProject(a[(uniqueA+2u)%3u],axis);return solidOrient2(u,v,solidProject(a[uniqueA],axis))*solidOrient2(u,v,solidProject(b[uniqueB],axis))>=0;}
- if(sharedCount==1u){var x:array<vec3f,2>;var y:array<vec3f,2>;var n=0u;var m=0u;for(var i=0u;i<3u;i++){if(!samePoint(a[i],sharedPoint)){x[n]=a[i];n++;}if(!samePoint(b[i],sharedPoint)){y[m]=b[i];m++;}}return solidSegmentTriangle(x[0],x[1],b[0],b[1],b[2])||solidSegmentTriangle(y[0],y[1],a[0],a[1],a[2]);}
- return solidTriangleHit(a[0],a[1],a[2],b[0],b[1],b[2]);
+// A single segment/triangle test supplies both contact and strict crossing.
+// The same cached orientation predicates serve every edge and both endpoints.
+fn contactProjection(t:array<vec3f,3>)->u32{
+ for(var axis=0u;axis<cfg.exact.z/6u;axis++){
+  if(solidOrient2(solidProject(t[0],axis),solidProject(t[1],axis),solidProject(t[2],axis))!=0){return axis;}
+ }return 2u;
 }
-fn strictEdge(p:vec3f,q:vec3f,a:vec3f,b:vec3f,c:vec3f)->bool{if(solidOrient(a,b,c,p)*solidOrient(a,b,c,q)>=0){return false;}let x=solidOrient(p,q,a,b);let y=solidOrient(p,q,b,c);let z=solidOrient(p,q,c,a);return (x>0&&y>0&&z>0)||(x<0&&y<0&&z<0);}
-@compute @workgroup_size(64) fn intersections(@builtin(global_invocation_id) id:vec3u){let t=id.x;if(t>=cfg.size.y){return;}let a=sourceTriangle(t);let ca=component(t);for(var u=max(t+1u,cfg.work.x);u<min(cfg.work.y,cfg.size.y);u++){solidPending=false;let b=sourceTriangle(u);let cb=component(u);if(ca!=cb){let alo=min(a[0],min(a[1],a[2]));let ahi=max(a[0],max(a[1],a[2]));let blo=min(b[0],min(b[1],b[2]));let bhi=max(b[0],max(b[1],b[2]));let difference=max(max(alo-bhi,blo-ahi),vec3f(0));let magnitude=max(max(abs(alo),abs(ahi)),max(abs(blo),abs(bhi)));let lower=max(vec3f(0),difference-magnitude*9.5367432e-7-vec3f(1e-30));let gap=max(lower.x,max(lower.y,lower.z))*.5;atomicMin(&memory[cfg.grid.w],bitcast<u32>(gap));}if(!solidBoxHit(a[0],a[1],a[2],b[0],b[1],b[2])){continue;}if(ca==cb){let hit=selfHit(a,b);if(hit&&!solidPending){atomicOr(&metrics[0],16u);}continue;}if(!solidTriangleHit(a[0],a[1],a[2],b[0],b[1],b[2])){continue;}var flags=1u;var points=array<vec3f,6>(a[0],a[1],a[2],b[0],b[1],b[2]);for(var k=0u;k<cfg.exact.z/2u;k++){let base=select(3u,0u,k>=3u);let next=(k/3u)*3u+(k+1u)%3u;if(strictEdge(points[k],points[next],points[base],points[base+1u],points[base+2u])){flags|=2u;}}if(solidPending){continue;}atomicOr(&memory[cfg.roots.z+ca*cfg.work.z+cb],flags);atomicOr(&memory[cfg.roots.z+cb*cfg.work.z+ca],flags);}}
+fn coplanarSegment(p:vec3f,q:vec3f,t:array<vec3f,3>)->bool{
+ let axis=contactProjection(t);let P=solidProject(p,axis);let Q=solidProject(q,axis);
+ var v=array<vec2f,3>(solidProject(t[0],axis),solidProject(t[1],axis),solidProject(t[2],axis));
+ var orientation:array<i32,9>;
+ for(var k=0u;k<cfg.exact.z*3u/4u;k++){
+  let i=k%3u;var a=v[i];var b=v[(i+1u)%3u];var c=select(P,Q,k>=3u);
+  if(k>=6u){a=P;b=Q;c=v[i];}orientation[k]=solidOrient2(a,b,c);
+ }
+ for(var e=0u;e<2u;e++){let i=e*3u;
+  if(min(orientation[i],min(orientation[i+1u],orientation[i+2u]))>=0||max(orientation[i],max(orientation[i+1u],orientation[i+2u]))<=0){return true;}
+ }
+ for(var i=0u;i<3u;i++){let j=(i+1u)%3u;
+  if(orientation[i]*orientation[i+3u]>0||orientation[i+6u]*orientation[j+6u]>0){continue;}
+  var overlaps=true;for(var k=0u;k<2u;k++){
+   let x=solidOrdered(P[k]);let y=solidOrdered(Q[k]);let a=solidOrdered(v[i][k]);let b=solidOrdered(v[j][k]);
+   overlaps=overlaps&&min(x,y)<=max(a,b)&&min(a,b)<=max(x,y);
+  }if(overlaps){return true;}
+ }return false;
+}
+fn segmentContact(p:vec3f,q:vec3f,t:array<vec3f,3>)->u32{
+ var signs:array<i32,5>;
+ for(var i=0u;i<cfg.exact.z/3u+1u;i++){
+  var a=t[0];var b=t[1];var c=t[2];var d=select(p,q,i==1u);
+  if(i>=2u){a=p;b=q;c=t[i-2u];d=t[(i-1u)%3u];}
+  signs[i]=solidOrient(a,b,c,d);
+  if(i==1u){if(signs[0]*signs[1]>0){return 0u;}if(signs[0]==0&&signs[1]==0){return u32(coplanarSegment(p,q,t));}}
+ }
+ let lo=min(signs[2],min(signs[3],signs[4]));let hi=max(signs[2],max(signs[3],signs[4]));
+ if(lo<0&&hi>0){return 0u;}return select(1u,3u,signs[0]*signs[1]<0&&(lo>0||hi<0));
+}
+fn triangleContact(a:array<vec3f,3>,b:array<vec3f,3>,same:bool)->u32{
+ var sharedCount=0u;var sharedPoint:vec3f;var uniqueA=0u;var uniqueB=0u;
+ if(same){
+  for(var i=0u;i<3u;i++){var foundA=false;var foundB=false;
+   for(var j=0u;j<3u;j++){foundA=foundA||samePoint(a[i],b[j]);foundB=foundB||samePoint(b[i],a[j]);}
+   if(foundA){sharedCount++;sharedPoint=a[i];}else{uniqueA=i;}if(!foundB){uniqueB=i;}
+  }
+  if(sharedCount==3u){return 1u;}
+  if(sharedCount==2u){
+   if(solidOrient(a[0],a[1],a[2],b[uniqueB])!=0){return 0u;}
+   let axis=contactProjection(a);let u=solidProject(a[(uniqueA+1u)%3u],axis);let v=solidProject(a[(uniqueA+2u)%3u],axis);
+   var signs:array<i32,2>;for(var i=0u;i<cfg.exact.z/6u;i++){signs[i]=solidOrient2(u,v,solidProject(select(a[uniqueA],b[uniqueB],i==1u),axis));}
+   return u32(signs[0]*signs[1]>=0);
+  }
+ }
+ var flags=0u;
+ for(var k=0u;k<cfg.exact.z/2u;k++){
+  let i=k%3u;let j=(i+1u)%3u;var t=b;var p=a[i];var q=a[j];if(k>=3u){t=a;p=b[i];q=b[j];}
+  if(sharedCount==1u&&(samePoint(p,sharedPoint)||samePoint(q,sharedPoint))){continue;}
+  flags|=segmentContact(p,q,t);if(flags==3u||(same&&flags!=0u)){break;}
+ }return flags;
+}
+@compute @workgroup_size(64) fn intersections(@builtin(global_invocation_id) id:vec3u){let t=id.x;if(t>=cfg.size.y){return;}let a=sourceTriangle(t);let ca=component(t);for(var u=max(t+1u,cfg.work.x);u<min(cfg.work.y,cfg.size.y);u++){solidPending=false;let b=sourceTriangle(u);let cb=component(u);if(ca!=cb){let alo=min(a[0],min(a[1],a[2]));let ahi=max(a[0],max(a[1],a[2]));let blo=min(b[0],min(b[1],b[2]));let bhi=max(b[0],max(b[1],b[2]));let difference=max(max(alo-bhi,blo-ahi),vec3f(0));let magnitude=max(max(abs(alo),abs(ahi)),max(abs(blo),abs(bhi)));let lower=max(vec3f(0),difference-magnitude*9.5367432e-7-vec3f(1e-30));let gap=max(lower.x,max(lower.y,lower.z))*.5;atomicMin(&memory[cfg.grid.w],bitcast<u32>(gap));}if(!solidBoxHit(a[0],a[1],a[2],b[0],b[1],b[2])){continue;}let flags=triangleContact(a,b,ca==cb);if(solidPending||flags==0u){continue;}if(ca==cb){atomicOr(&metrics[0],16u);continue;}atomicOr(&memory[cfg.roots.z+ca*cfg.work.z+cb],flags);atomicOr(&memory[cfg.roots.z+cb*cfg.work.z+ca],flags);}}
 fn topLeft(a:vec2f,b:vec2f)->bool{return solidLess(a.y,b.y)||(!solidLess(a.y,b.y)&&!solidLess(b.y,a.y)&&solidLess(b.x,a.x));}
 fn crossing(p:vec3f,t:u32)->u32{var a=sourcePoint(sourceIndex(t*3u));var b=sourcePoint(sourceIndex(t*3u+1u));var d=sourcePoint(sourceIndex(t*3u+2u));for(var axis=1u;axis<3u;axis++){let value=solidOrdered(p[axis]);if(value<min(solidOrdered(a[axis]),min(solidOrdered(b[axis]),solidOrdered(d[axis])))||value>max(solidOrdered(a[axis]),max(solidOrdered(b[axis]),solidOrdered(d[axis])))){return 0u;}}let plane=solidOrient(a,b,d,p);if(plane==0){let axis=solidProjection(a,b,d);if(solidPoint2(solidProject(p,axis),solidProject(a,axis),solidProject(b,axis),solidProject(d,axis))){return 2u;}}let area=solidOrient2(a.yz,b.yz,d.yz);if(area==0){return 0u;}if(area<0){let swap=b;b=d;d=swap;}let x=solidOrient2(a.yz,b.yz,p.yz);let y=solidOrient2(b.yz,d.yz,p.yz);let z=solidOrient2(d.yz,a.yz,p.yz);if(x<0||y<0||z<0||(x==0&&!topLeft(a.yz,b.yz))||(y==0&&!topLeft(b.yz,d.yz))||(z==0&&!topLeft(d.yz,a.yz))){return 0u;}return u32(plane*area<0);}
 fn member(p:vec3f,c:u32)->u32{var parity=0u;for(var t=0u;t<cfg.size.y;t++){if(component(t)!=c){continue;}let state=crossing(p,t);if(state==2u){return 2u;}parity^=state;}return parity;}
@@ -943,7 +996,7 @@ export async function activate(context){
  const validate=(n,changes)=>{const p={...n.params,...changes};for(const [key,schema]of Object.entries(settingsSchema)){const v=p[key];if(schema.enum?!schema.enum.includes(v):schema.type==='string'?typeof v!=='string'||v.length>schema.maxLength:typeof v!=='number'||!Number.isFinite(v)||schema.exclusiveMinimum!==undefined&&v<=schema.exclusiveMinimum||schema.exclusiveMaximum!==undefined&&v>=schema.exclusiveMaximum||schema.minimum!==undefined&&v<schema.minimum||schema.maximum!==undefined&&v>schema.maximum)throw error('INVALID_ARGUMENT','Invalid CNC attribute: '+key);}if(Object.hasOwn(changes,'Progress')){const job=jobs.get(rootOf(n).nativeHash);if(n!==rootOf(n)||!Number.isInteger(p.Progress)||p.Progress<0||p.Progress>(job?.state==='complete'?job.stream.events.length:0))throw error('INVALID_ARGUMENT','Progress is outside the completed root job.');}return {};};
  let localDefaults={};try{const saved=context.hash.values.fromStorage(localStorage.getItem(defaultsKey)),candidate={...defaults,...Object.fromEntries(Object.entries(saved).filter(([k])=>Object.hasOwn(settingsSchema,k)))};validate({params:candidate},{});localDefaults=candidate;}catch{}
  const persist=n=>{localDefaults=Object.fromEntries(Object.keys(settingsSchema).map(k=>[k,n.params[k]]));try{localStorage.setItem(defaultsKey,context.hash.values.storage(localDefaults));}catch{}};
- const signature=hash=>{const root=find(hash);if(root?.type!=='cnc')return null;return context.hash.values.key([context.scene.signature(hash,KEYS),D.nodes.map(n=>[n.nativeHash,n.parent,n.type==='cnc'?Object.fromEntries(Object.entries(n.params).filter(([k])=>k!=='Progress')):null,n.enabled,n.tags.filter(t=>t.kind==='stock'||t.kind==='protected').map(t=>t.kind)]),hierarchy(root).map(n=>[n.nativeHash,frame(n.nativeHash).scale.map(v=>Math.round(v*1e9)/1e9),Array.from(M.mul(M.inv(D.world(hash)),D.world(n.nativeHash)),v=>Math.round(v*1e9)/1e9)])]);};
+ const signature=hash=>{const root=find(hash);if(root?.type!=='cnc')return null;return context.hash.values.key([context.scene.signature(hash,KEYS),D.nodes.map(n=>[n.nativeHash,n.parent,n.type==='cnc'?Object.fromEntries(Object.entries(n.params).filter(([k])=>k!=='Progress')):null,n.enabled,n.tags.filter(t=>t.kind==='stock'||t.kind==='protected').map(t=>t.kind)]),hierarchy(root).map(n=>[n.nativeHash,frame(n.nativeHash).scale.map(v=>Math.round(v*1e9)/1e9),n===root?null:Array.from(M.mul(M.inv(D.world(hash)),D.world(n.nativeHash)),v=>Math.round(v*1e9)/1e9+0)])]);};
  const release=job=>{if(!job)return;job.retired=true;job.certifier?.destroy();job.certifier=null;job.partWork?.audit.destroy();job.partWork=null;job.partAudit=null;for(const work of job.audits?.values()||[])work.audit.destroy();job.audits?.clear();job.auditControl=null;job.replay?.destroy();job.tiles?.destroy();job.volumes?.destroy();job.auditVolume?.destroy();job.auditVolume=null;job.preview?.destroy();for(const solid of [...job.solids,...job.operations.flatMap(op=>op.solids)])for(const b of solid.resources)b.destroy();job.solids=[];job.operations=[];job.stockRevision=null;job.stream=null;job.cuts=[];job.replay=null;job.tiles=null;job.volumes=null;job.preview=null;const n=find(job.hash);if(n&&jobs.get(job.hash)===job)n.params.Progress=0;};
  const check=job=>{if(job.cancelled)throw error('CANCELLED','Mill job cancelled.');if(job.retired)throw error('STALE_JOB','Mill resources were retired.');if(job.device!==context.device||job.signature!==signature(job.hash))throw error('STALE_JOB','CNC geometry, roles, hierarchy or attributes changed.');};
  const builder=new SolidBuilder(context,check);

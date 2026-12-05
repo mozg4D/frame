@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 05 dec 05:26",
+  "version": "2026 05 dec 20:16",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -548,11 +548,11 @@
   "files": {
     "frame-sw.js": {
       "bytes": 6021,
-      "sha256": "0f625e13c15fc7eaf7b86c8893d61217cc6d43120ed63dc00069cfcc54d9bd97"
+      "sha256": "112e8857f7908435a6c2454c656a3f6dc59d6bad28a1b2e0d344975c01f816f3"
     },
     "index.html": {
-      "bytes": 4872977,
-      "sha256": "89bb427ac60c6bcddede1a1cc746bbba79f1372232609ffc7af262c8fa5acdfa"
+      "bytes": 4876961,
+      "sha256": "a64ae7ee26638a829e1db45a9f81a12c66bae3d91239f98732f1bdf72dc08b6c"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -891,8 +891,8 @@
       "sha256": "48ae8281a0f4b6013b861aa5cb1fe132f44b62654c53dde6ad5eab0010134824"
     },
     "tests/texture-slot-drag-browser.mjs": {
-      "bytes": 21910,
-      "sha256": "1627e7b49185d555612e048acc985a4cd87442edb6b9f7c41d3b0686896eec9d"
+      "bytes": 24469,
+      "sha256": "47b8621002efd8ed7d4cc132122904a3c1b0336afcb53704b05c6fd94f6faf3d"
     },
     "tools/README.md": {
       "bytes": 38035,
@@ -995,16 +995,16 @@
       "sha256": "a3b7884a630516c07a24104f2b4e21221229cfe07ebd96eed576164ad69ca5cb"
     },
     "plugins/mill/plugin.js": {
-      "bytes": 265453,
-      "sha256": "b2a57e6100f22f7afe67d77236886dd6a91a97841fd0ab504371985c2b6ae1f6"
+      "bytes": 266889,
+      "sha256": "9848b89faf5d8f4b9baec3fff8c5dcf7f11ba0cf492e1351c216aacf2da9f5cb"
     },
     "tests/camera-relative-depth.mjs": {
-      "bytes": 13449,
-      "sha256": "7a9215b5685ea4111a3b266cefd1be105a46cdd2c51c1ce885352cf559330c7f"
+      "bytes": 13865,
+      "sha256": "a972b94d2329335847c852b0dfcd5c4b661578e91876a24306445137b28d20fc"
     },
     "tests/camera-shader-order.mjs": {
-      "bytes": 11314,
-      "sha256": "b7662f9d30064a64a3e49afa1ee6b79dbd974981426070a57992f08926710ac0"
+      "bytes": 12333,
+      "sha256": "41f01928a035fdc23d4366c502ea69ef1e1ce7a7be97492593adf5d8a5707bf0"
     },
     "tests/spline-shader-source-contract.mjs": {
       "bytes": 4285,

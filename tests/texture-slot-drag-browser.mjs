@@ -65,6 +65,33 @@ export async function textureSlotDragBrowserChecks(page){
   await call('edit.history',{action:'undo'});
   check('Undo removes the assignment and leaves its image in Textures',await page.evaluate(url=>
     !materials.some(m=>m.texture===url)&&[...document.querySelectorAll('#texGrid .tex-card')].some(c=>c.dataset.texture===url),shelfURL));
+  await call('scene.new');
+  const cube=await call('scene.create',{type:'cube'}),green=await call('material.create',{name:'Green ordered',params:{h:120,s:100,l:50}});
+  await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:cube.hash});
+  const {screen}=await call('view.project',{id:cube.hash,point:[10,10,10]}),image=await transfer([{name:'ordered-drop.png',base64}]);
+  try{
+   const originalOwner=await page.evaluate(async({data,screen})=>{
+    const original=frameEngine.materialDropTarget;
+    const hold=new Promise(resolve=>{window.__releaseTexturePick=resolve;});
+    let found,failed;const picked=new Promise((resolve,reject)=>{found=resolve;failed=reject;});
+    const deadline=setTimeout(()=>failed(Error('The viewport drop did not resolve its native pick')),3000);
+    frameEngine.materialDropTarget=async(...args)=>{try{const hit=await original(...args);found(hit);await hold;return hit;}catch(error){failed(error);throw error;}};
+    try{
+     document.getElementById('frame-engine-canvas').dispatchEvent(new DragEvent('drop',{clientX:screen[0],clientY:screen[1],dataTransfer:data,bubbles:true,cancelable:true}));
+     return await picked;
+    }finally{clearTimeout(deadline);frameEngine.materialDropTarget=original;}
+   },{data:image,screen});
+   check('The delayed native texture drop picked the cube',originalOwner===cube.hash,originalOwner);
+   const assignment=call('material.assign',{id:cube.hash,material:green.uid});
+   // Give a later command the opportunity to finish while the original GPU pick is held.
+   await Promise.race([assignment,page.waitForTimeout(300)]);
+   await page.evaluate(()=>__releaseTexturePick());await assignment;
+   await page.waitForFunction(()=>materials.some(m=>m.texture===document.querySelector('#texGrid .tex-card[title="ordered-drop.png"]')?.dataset.texture));
+   const bound=async()=>{const state=await inspect(),tag=state.objects.find(n=>n.hash===cube.hash).tags.find(t=>t.kind==='material');return state.materials[tag?.material];};
+   check('A later material assignment survives an earlier asynchronous image drop',(await bound())?.uid===green.uid);
+   await call('edit.history',{action:'undo'});const dropped=await bound();check('One Undo restores the dropped image',!!dropped?.colorAsset&&dropped.uid!==green.uid,dropped);
+   await call('edit.history',{action:'redo'});check('Redo restores the later material',(await bound())?.uid===green.uid);
+  }finally{await page.evaluate(()=>{window.__releaseTexturePick?.();delete window.__releaseTexturePick;});await image.dispose();}
   await call('scene.new');return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,frames,error:error.stack};}finally{await page.evaluate(()=>{delete window.__textureInstanceAtlas;}).catch(()=>{});}
 }

@@ -49,6 +49,8 @@ export async function retopologyBrowserChecks(page){
   const beforeTopo=(await call('mesh.inspect',{id:hoodHash,topology:true,faces:[0]})).topology;
   const res=await call('mesh.retopologize',{id:hoodHash,faces:selFaces,angle:10,deviation:0.8,creaseAngle:15});
   const afterHash=res.object.hash;
+  check('Replacing and retopologizing geometry preserves the original owner hash',
+    hoodHash===hood.hash&&afterHash===hood.hash,{created:hood.hash,replaced:hoodHash,retopologized:afterHash});
   const afterTopo=(await call('mesh.inspect',{id:afterHash,topology:true,faces:[0]})).topology;
   const appAfter=await call('diagnostics.appearance',{id:afterHash,corners:[0,1,2],faces:[0]});
   const curvAfter=await call('view.edgeAngles',{id:afterHash});
@@ -161,6 +163,30 @@ export async function retopologyBrowserChecks(page){
   check('Smooth mm suppresses >44-deg micro-bump noise and collapses noisy flat slab far more cleanly than smooth=0',
     rawRet.report.outputTriangles>800&&smoothRet.report.sheets===1&&smoothRet.report.outputTriangles<160&&smoothRet.report.lockedEdgesPreserved===smoothRet.report.lockedEdges,
     {rawTris:rawRet.report.outputTriangles,smoothTris:smoothRet.report.outputTriangles,rawSheets:rawRet.report.sheets,smoothSheets:smoothRet.report.sheets});
+
+  for(const storage of ['auto','texture']){
+    await call('scene.new');
+    const vertices=[0,0,0,4,0,0,0,4,0],indices=[0,1,2],uv=[0,0,1,0,0,1];
+    const {hash:id}=await call('mesh.create',{vertices,indices,storage});
+    const instance=await call('scene.create',{type:'instance',params:{object:id}});
+    const corners=async()=>(await call('uv.inspect',{id,includeTriangles:true})).triangles.flatMap(t=>t.uv.flat());
+    const history=action=>call('edit.history',{action});
+    await call('mesh.replace',{id,vertices,indices,uv});
+    await call('uv.transform',{id,translate:[0.5,-0.25]});
+    const shifted=[0.5,-0.25,1.5,-0.25,0.5,0.75];
+    assert.deepEqual(await corners(),shifted);
+    await history('undo');assert.deepEqual(await corners(),uv);
+    await history('redo');assert.deepEqual(await corners(),shifted);
+    await call('mesh.edit',{id,op:'delete',mode:'polygon',faces:[0],useSelection:false});
+    const faceCount=async()=>(await call('mesh.inspect',{id,topology:true})).faces.length;
+    assert.equal(await faceCount(),0);
+    await history('undo');assert.equal(await faceCount(),1);assert.deepEqual(await corners(),shifted);
+    await history('redo');assert.equal(await faceCount(),0);
+    await history('undo');assert.deepEqual(await corners(),shifted);
+    const objects=(await call('scene.inspect')).objects;
+    check(storage+' topology and UV history restore exact corners and keep the Instance source',
+      objects.find(o=>o.hash===instance.hash)?.params.object===id&&objects.some(o=>o.hash===id),{storage,id});
+  }
 
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__retopoGpuErrors}));
   check('Zero GPU validation, uncaptured, or page errors',!gpu.validation&&!gpu.uncaptured.length&&!errors.length,{gpu,errors});

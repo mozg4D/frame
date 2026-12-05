@@ -28,7 +28,23 @@ export async function pluginWarningModeChecks(page){
   for(const row of policies){const expected=row.kind==='helper'||(row.kind==='overlay'?row.shading!=='off':['solid','solid-wire','solid-isoparms'].includes(row.shading));check(row.kind+' callback eligibility in '+row.shading,(row.count>0)===expected&&row.ms<2000,row);}
   await call('scene.delete',{ids:[cover.hash,cube.hash,printer.hash]});
   const cut=await call('plugins.create',{plugin:'cut'}),optics=await call('plugins.create',{plugin:'optics'}),circuit=await call('plugins.create',{plugin:'circuit'});await call('plugins.command',{id:circuit.hash,operation:'create-component',args:{kind:'resistor'}});await call('scene.select',{ids:[]});await call('view.set',{shading:'solid',focus:cut.hash});await call('diagnostics.frame',{frames:4});await page.waitForTimeout(100);
-  for(const shading of modes){await call('view.set',{shading});const labels=await page.evaluate(async()=>{const p=GPURenderPassEncoder.prototype,original={setPipeline:p.setPipeline,draw:p.draw,drawIndexed:p.drawIndexed},current=new WeakMap(),labels=[];p.setPipeline=function(value){current.set(this,value);return original.setPipeline.call(this,value);};for(const method of ['draw','drawIndexed'])p[method]=function(...args){labels.push(current.get(this)?.label);return original[method].apply(this,args);};try{await frameAI.call('diagnostics.frame',{frames:3});return labels;}finally{Object.assign(p,original);}});check(shading+' draws native Cut, Circuit and Optics helpers',['Cut local axes','Circuit symbol lines','Optics authoring lines'].every(label=>labels.includes(label)),labels);}
+  for(const shading of modes){
+   await call('view.set',{shading});
+   const draws=await page.evaluate(async()=>{
+    const [optics,viewport]=[...frameEngine.renderer.pluginViewports].find(([entry])=>entry.manifest.id==='optics');
+    const expected=optics.viewport.lines.length/3,first=viewport.helperOffsets.get(optics.viewport);
+    const p=GPURenderPassEncoder.prototype,original={setPipeline:p.setPipeline,draw:p.draw,drawIndexed:p.drawIndexed},current=new WeakMap(),labels=[];
+    let lens=false;
+    p.setPipeline=function(value){current.set(this,value);return original.setPipeline.call(this,value);};
+    for(const method of ['draw','drawIndexed'])p[method]=function(...args){
+     const pipeline=current.get(this);labels.push(pipeline?.label);
+     if(method==='draw'&&viewport.lines.includes(pipeline)&&expected>0&&args[0]===expected&&args[1]===1&&args[2]===first)lens=true;
+     return original[method].apply(this,args);
+    };
+    try{await frameAI.call('diagnostics.frame',{frames:3});return {labels,lens,expected,first};}finally{Object.assign(p,original);}
+   });
+   check(shading+' draws native Cut, Circuit and Optics helpers',draws.lens&&['Cut local axes','Circuit symbol lines'].every(label=>draws.labels.includes(label)),draws);
+  }
   const left=await call('scene.inspect');await call('scene.delete',{ids:left.objects.filter(n=>!n.parent).map(n=>n.hash)});return {pass:true,checks,timings};
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }

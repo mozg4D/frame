@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 05 dec 05:26">
+<meta name="frame-version" content="2026 05 dec 20:16">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13441,9 +13441,12 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
   if (wSum <= 0.0) { return vec3f(0.0); }
 
   let sel = randF(rng) * wSum;
+  var L: vec3f;
+  var radiance: vec3f;
+  var pdf: f32;
+  var tMax = 1e20;
   if (sel < wA) {
-    // 1. Analytic Infinite / Studio Softbox Disk Lights
-    let pSel = wA / wSum;
+    // Analytic disk lights.
     let lCnt = params.offsets.y;
     let base = params.offsets.x;
     let pickU = randF(rng);
@@ -13459,93 +13462,57 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
     let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
     let phi = TWO_PI * u2.y;
     let onb = makeONB(l0.xyz);
-    let L = normalize(onb * vec3f(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta));
-    let side = dot(m.ng, L);
-    let allowBack = m.sssThin > 0.0 && side < 0.0 && dot(m.sssExitNg, L) > 0.0;
-    if (side > 0.0 || allowBack) {
-      var bsdfPdf = 0.0;
-      let f = evalBSDF(m, V, L, &bsdfPdf);
-      if (max(f.r, max(f.g, f.b)) > 1e-6) {
-        let lightPdf = l2.y / max(1e-7, l1.w);
-        let origin = select(offsetRay(m.sssExitPos, m.sssExitNg), offsetRay(pos, m.ng), side > 0.0);
-        let vis = traceShadowTransmittance(origin, L, 1e20, rng);
-        if (max(vis.r, max(vis.g, vis.b)) > 1e-4) {
-          let w = misPower(lightPdf * pSel, bsdfPdf);
-          return f * l1.rgb * vis * (w / max(1e-7, lightPdf * pSel));
-        }
-      }
+    L = normalize(onb * vec3f(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta));
+    radiance = l1.rgb;
+    pdf = (l2.y / max(1e-7, l1.w)) * (wA / wSum);
+  } else if (sel < wA + wE) {
+    // Environment map, sampled from its 2D CDF.
+    var envPdf = 0.0;
+    radiance = sampleEnvironment(rand2(rng), &L, &envPdf);
+    if (!(envPdf > 1e-7 && max(radiance.r, max(radiance.g, radiance.b)) > 1e-5)) { return vec3f(0.0); }
+    pdf = envPdf * (wE / wSum);
+  } else {
+    // Emissive triangle, with the area density converted to solid angle.
+    let eCnt = params.offsets.w;
+    let eBase = params.offsets.z;
+    let pick = randF(rng);
+    var lo = 0u; var hi = eCnt - 1u;
+    while (lo < hi) {
+      let mid = (lo + hi) >> 1u;
+      if (matLights[eBase + mid * 4u + 1u].w < pick) { lo = mid + 1u; } else { hi = mid; }
     }
-    return vec3f(0.0);
-  }
-
-  if (sel < wA + wE) {
-    // 2. Environment Map 2D CDF Importance Sampling
-    let pSel = wE / wSum;
-    var envL = vec3f(0.0);
-    var ePdf = 0.0;
-    let envRad = sampleEnvironment(rand2(rng), &envL, &ePdf);
-    if (ePdf > 1e-7 && max(envRad.r, max(envRad.g, envRad.b)) > 1e-5) {
-      let side = dot(m.ng, envL);
-      let allowBack = m.sssThin > 0.0 && side < 0.0 && dot(m.sssExitNg, envL) > 0.0;
-      if (side > 0.0 || allowBack) {
-        var bsdfPdf = 0.0;
-        let f = evalBSDF(m, V, envL, &bsdfPdf);
-        if (max(f.r, max(f.g, f.b)) > 1e-6) {
-          let origin = select(offsetRay(m.sssExitPos, m.sssExitNg), offsetRay(pos, m.ng), side > 0.0);
-          let vis = traceShadowTransmittance(origin, envL, 1e20, rng);
-          if (max(vis.r, max(vis.g, vis.b)) > 1e-4) {
-            let w = misPower(ePdf * pSel, bsdfPdf);
-            return f * envRad * vis * (w / max(1e-7, ePdf * pSel));
-          }
-        }
-      }
-    }
-    return vec3f(0.0);
-  }
-
-  // 3. Emissive Mesh Triangles
-  let pSel = wM / wSum;
-  let eCnt = params.offsets.w;
-  let eBase = params.offsets.z;
-  let pick = randF(rng);
-  var lo = 0u; var hi = eCnt - 1u;
-  while (lo < hi) {
-    let mid = (lo + hi) >> 1u;
-    if (matLights[eBase + mid * 4u + 1u].w < pick) { lo = mid + 1u; } else { hi = mid; }
-  }
-  let e0 = matLights[eBase + lo * 4u];
-  let e1 = matLights[eBase + lo * 4u + 1u];
-  let e2 = matLights[eBase + lo * 4u + 2u];
-  let e3 = matLights[eBase + lo * 4u + 3u];
-  let u2 = rand2(rng);
-  let su = sqrt(u2.x);
-  let targetP = e0.xyz + e1.xyz * (1.0 - su) + e2.xyz * (su * u2.y);
-  let useBack = m.sssThin > 0.0 && dot(m.ng, targetP - pos) < 0.0;
-  let lightPos = select(pos, m.sssExitPos, useBack);
-  let toL = targetP - lightPos;
-  let dist2 = dot(toL, toL);
-  if (dist2 > 1e-6) {
+    let e0 = matLights[eBase + lo * 4u];
+    let e1 = matLights[eBase + lo * 4u + 1u];
+    let e2 = matLights[eBase + lo * 4u + 2u];
+    let e3 = matLights[eBase + lo * 4u + 3u];
+    let u2 = rand2(rng);
+    let su = sqrt(u2.x);
+    let targetP = e0.xyz + e1.xyz * (1.0 - su) + e2.xyz * (su * u2.y);
+    let useBack = m.sssThin > 0.0 && dot(m.ng, targetP - pos) < 0.0;
+    let lightPos = select(pos, m.sssExitPos, useBack);
+    let toL = targetP - lightPos;
+    let dist2 = dot(toL, toL);
+    if (!(dist2 > 1e-6)) { return vec3f(0.0); }
     let dist = sqrt(dist2);
-    let L = toL / dist;
-    let side = dot(m.ng, L);
-    let ln = normalize(cross(e1.xyz, e2.xyz));
-    let cosLight = abs(dot(ln, L));
-    let allowBack = m.sssThin > 0.0 && side < 0.0 && dot(m.sssExitNg, L) > 0.0;
-    if ((side > 0.0 || allowBack) && cosLight > 1e-4) {
-      var bsdfPdf = 0.0;
-      let f = evalBSDF(m, V, L, &bsdfPdf);
-      if (max(f.r, max(f.g, f.b)) > 1e-6) {
-        let lightPdf = (e2.w / max(1e-7, e0.w)) * (dist2 / cosLight);
-        let origin = select(offsetRay(m.sssExitPos, m.sssExitNg), offsetRay(pos, m.ng), side > 0.0);
-        let vis = traceShadowTransmittance(origin, L, dist * 0.999, rng);
-        if (max(vis.r, max(vis.g, vis.b)) > 1e-4) {
-          let w = misPower(lightPdf * pSel, bsdfPdf);
-          return f * e3.rgb * vis * (w / max(1e-7, lightPdf * pSel));
-        }
-      }
-    }
+    L = toL / dist;
+    let cosLight = abs(dot(normalize(cross(e1.xyz, e2.xyz)), L));
+    if (!(cosLight > 1e-4)) { return vec3f(0.0); }
+    radiance = e3.rgb;
+    pdf = (e2.w / max(1e-7, e0.w)) * (dist2 / cosLight) * (wM / wSum);
+    tMax = dist * 0.999;
   }
-  return vec3f(0.0);
+
+  // Every light sample uses the same BSDF, shadow traversal and MIS estimator.
+  let side = dot(m.ng, L);
+  let allowBack = m.sssThin > 0.0 && side < 0.0 && dot(m.sssExitNg, L) > 0.0;
+  if (!(side > 0.0 || allowBack)) { return vec3f(0.0); }
+  var bsdfPdf = 0.0;
+  let f = evalBSDF(m, V, L, &bsdfPdf);
+  if (!(max(f.r, max(f.g, f.b)) > 1e-6)) { return vec3f(0.0); }
+  let origin = select(offsetRay(m.sssExitPos, m.sssExitNg), offsetRay(pos, m.ng), side > 0.0);
+  let vis = traceShadowTransmittance(origin, L, tMax, rng);
+  if (!(max(vis.r, max(vis.g, vis.b)) > 1e-4)) { return vec3f(0.0); }
+  return f * radiance * vis * (misPower(pdf, bsdfPdf) / max(1e-7, pdf));
 }
 
 @compute @workgroup_size(8, 8)
@@ -14769,12 +14736,19 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       vs.bindGroupsDirty = true;
     }
 
-    cancelPendingSlice(viewKey = null) {
+    cancelPendingSlice(viewKey = null, discardImage = false) {
       if (viewKey === null) {
         for (const vs of this.views.values()) vs.pendingSlice = null;
       } else {
         const vs = this.views.get(viewKey);
-        if (vs) vs.pendingSlice = null;
+        if (vs) {
+          vs.pendingSlice = null;
+          if (discardImage) {
+            // Raster navigation replaces this view until a trace for the new camera is ready.
+            this.resetAccumulation(true, viewKey);
+            vs.hasImage = false;
+          }
+        }
       }
     }
 
@@ -20670,7 +20644,7 @@ function demo() {
 }
 function snapshot(){return FrameHash.snapshot({authorData:FrameAuthorData.root(),morphEditor:FrameMorph.historyState(),timeline:{frame:timelineFrame,total:timelineTotal},nativeFrames:window.frameEngine?.uiFrames?.(),nativePivot:window.frameEngine?.selectionPivot,nodes:window.frameFiles?.persistentNodes(nodes)||nodes,selection:[...selected],focusId,selectedTag,selectedTags:[...selectedTags],activeMaterial,selectedMaterials:[...selectedMaterials],animation:frameSerializeChannels(false),materials:window.frameFiles?.persistentMaterials(materials.map(({map,opacityMap,...m})=>m))||materials.map(({map,opacityMap,...m})=>m)},FramePluginRecords.replacer);}
 window.frameUIUndoBytes=()=>[...undoStack,...redoStack].reduce((sum,s)=>sum+s.byteLength,0)+FramePluginRecords.bytes();
-function frameTrimUIUndo(){const snapshotBytes=()=>[...undoStack,...redoStack].reduce((sum,s)=>sum+s.byteLength,0);let total=window.frameUIUndoBytes(),limit=window.frameEngine?.reserveUIUndo?.(total)??256*1024*1024;for(const [stack,sequences]of [[undoStack,frameUIUndoSequence],[redoStack,frameUIRedoSequence]])while(stack.length&&(snapshotBytes()>64*1024*1024||total>limit)){stack.shift();sequences.shift();total=window.frameUIUndoBytes();}while(total>limit&&window.frameEngine?.retirePluginHistory?.()){total=window.frameUIUndoBytes();limit=window.frameEngine.reserveUIUndo(total);}FramePluginRecords.collect();}
+function frameTrimUIUndo(){const snapshotBytes=()=>[...undoStack,...redoStack].reduce((sum,s)=>sum+s.byteLength,0);let total=window.frameUIUndoBytes(),limit=window.frameEngine?.reserveUIUndo?.(total)??256*1024*1024;for(const [stack,sequences]of [[undoStack,frameUIUndoSequence],[redoStack,frameUIRedoSequence]])while(stack.length&&(snapshotBytes()>64*1024*1024||total>limit)){stack.shift();sequences.shift();total=window.frameUIUndoBytes();}while(total>limit&&window.frameEngine?.retirePluginHistory?.()){total=window.frameUIUndoBytes();limit=window.frameEngine.reserveUIUndo(total);}FramePluginRecords.collect();window.frameEngine?.collectPolygonVersions?.();}
 
 let frameUITransaction=0,frameBatchDepth=0;const frameHistoryPins=new Set();
 function checkpoint(before){if(frameBatchDepth)return;const old=FrameHash.openSnapshot(before),aliases=frameChangedMaterials.size?frameShareBoundMaterials(frameChangedMaterials):undefined;frameChangedMaterials.clear();const removedCards=framePruneRemovedMaterials(old),after=snapshot();if(FrameHash.sameSnapshotContent(before,after))return aliases;FrameAuthorData.changed();const timeline=old.timeline;if(timeline&&timeline.frame!==timelineFrame)timeline.restoreFrame=true;if(timeline&&timeline.total!==timelineTotal)timeline.restoreTotal=true;const cameras=old.nodes.filter(n=>n.type==='render'&&nodes.some(q=>q.nativeHash===n.nativeHash));if(cameras.length){const nativeFrames=window.frameEngine?.uiFrames?.();old.preserveCameraFrames=cameras.filter(n=>old.nativeFrames?.find(f=>f.hash===n.nativeHash)?.navigation!==nativeFrames?.find(f=>f.hash===n.nativeHash)?.navigation||frameValueKey(old.nativeFrames?.find(f=>f.hash===n.nativeHash)?.matrix)===frameValueKey(nativeFrames?.find(f=>f.hash===n.nativeHash)?.matrix)).map(n=>n.nativeHash);}if(cameras.length||timeline?.restoreFrame||timeline?.restoreTotal)before=FrameHash.snapshot(old);undoStack.push(before);if(removedCards)frameTextureRemovalHistory.set(before,removedCards);frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.()||0);if(undoStack.length>50){undoStack.shift();frameUIUndoSequence.shift();}redoStack=[];frameUIRedoSequence=[];frameTrimUIUndo();frameSyncMaterials();window.FrameSpline?.request();window.frameEngine?.requestLibrary();window.frameEngine?.draw(false);return aliases;}
@@ -20877,7 +20851,7 @@ function selectTag(owner,index,event={}){
   if(tag.kind==='material')activeMaterial=tag.material||0;else if(selectedTag)selected.add(owner);
   if(tag.kind!=='uv'&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey)activateTab(tag.kind==='material'?'tabMaterialMgr':'tabAttributes');refreshSelection();syncMaterial();
 }
-function render(){FramePlugins.dispatch('documentChanged');frameReadHierarchy(()=>{renderTree();renderAttributes();frameSyncMaterialUV();syncHUD();refreshTabActions();frameRefreshAnimationUI();});frameSyncEngineVisibility();frameSyncMaterials();window.FrameSpline?.request();window.frameEngine?.requestLibrary();window.frameEngine?.draw(false);window.frameFiles?.request();}
+function render(){window.frameEngine?.restorePolygonVersions?.(nodes);FramePlugins.dispatch('documentChanged');frameReadHierarchy(()=>{renderTree();renderAttributes();frameSyncMaterialUV();syncHUD();refreshTabActions();frameRefreshAnimationUI();});frameSyncEngineVisibility();frameSyncMaterials();window.FrameSpline?.request();window.frameEngine?.requestLibrary();window.frameEngine?.draw(false);window.frameFiles?.request();}
 function frameBrowserReveal(id){
   const w=frameBrowserWindow;if(!w)return;
   const i=w.index.get(id);if(i===undefined)return;
@@ -21962,7 +21936,9 @@ function frameSetMaterialTag(n,index,mask=null,target=null){
   if(!target.mask)n.tags=n.tags.filter(t=>t.kind!=='material'||t.mask||t===target);return target;
 }
 async function frameAssignMaterial(owner,index,fromEditor=false,targetIndex=null){
-  const picked=node(owner),n=frameMaterialOwner(picked,targetIndex===null),material=materials[index];if(!n?.nativeHash||!material)return;let target=targetIndex===null?null:n.tags[targetIndex];
+  const picked=node(owner),n=frameMaterialOwner(picked,targetIndex===null),material=materials[index];if(!n?.nativeHash||!material)return;
+  await frameTextureDrops;if(node(owner)!==picked||!nodes.includes(n)||!materials.includes(material))return;
+  let target=targetIndex===null?null:n.tags[targetIndex];
   const mask=target?.kind==='material'?target.mask:await window.frameEngine?.capturePolygonSelection(n.nativeHash);if(node(owner)!==picked||!nodes.includes(n)||!materials.includes(material))return;
   commit(()=>{index=materials.indexOf(material);if(fromEditor&&material.uid===frameDefaultMaterials[0].uid)index=materials.indexOf(editableMaterial(material,null));const pluginTarget=FramePlugins.dispatch('materialTarget',n,index);frameSetMaterialTag(pluginTarget?.()||n,index,mask||null,target);});syncMaterial();
 }
@@ -22035,6 +22011,24 @@ async function loadMaterialTexture(url,slot='map',material=materials[activeMater
   commit(()=>{const m=editableMaterial(material,target);if((slot==='roughAsset'||slot==='metalAsset')&&m.metalRoughAsset){m.roughAsset??=m.metalRoughAsset;m.metalAsset??=m.metalRoughAsset;m.roughChannel??=1;m.metalChannel??=2;delete m.metalRoughAsset;}m[field]=asset;if(ch)m[ch]=channel??(slot==='opacityMap'?4:0);if(slot==='map'){m.texture=url;m.map=img;if(!instance){m.alphaMode=0;if(alpha&&(!m.opacityAsset||m.opacityAsset===previousColor)){m.opacityTexture=url;m.opacityMap=img;m.opacityAsset=asset;m.opacityChannel=3;}else if(m.opacityAsset===previousColor){m.opacityTexture=null;m.opacityMap=null;delete m.opacityAsset;}}}if(slot==='opacityMap'){m.opacityTexture=url;m.opacityMap=img;}if(slot==='normalAsset'&&!m.bump&&(!instance||!previousNormal))m.bump=100;if(packed){m.roughAsset=m.metalAsset=asset;m.roughChannel=1;m.metalChannel=2;if(frameMaterialUV(m)){m.aoAsset=asset;m.aoChannel=0;}delete m.metalRoughAsset;}},false);frameTextureRefresh();
 }
 function removeMaterialTexture(slot,target=frameMaterialEditTarget(materials[activeMaterial])){const material=materials[activeMaterial],previous=[{...material}],[field]=frameTextureSlots[slot],before=undoStack.at(-1);commit(()=>{const m=editableMaterial(material,target);if((slot==='roughAsset'||slot==='metalAsset')&&m.metalRoughAsset){m.roughAsset??=m.metalRoughAsset;m.metalAsset??=m.metalRoughAsset;m.roughChannel??=1;m.metalChannel??=2;delete m.metalRoughAsset;}if(slot==='opacityMap'&&m.opacityAsset===m.colorAsset&&m.opacityChannel===3)m.alphaMode=1;if(slot==='map'&&m.opacityAsset===m.colorAsset&&m.opacityChannel===3){delete m.opacityAsset;m.opacityTexture=null;m.opacityMap=null;}delete m[field];if(slot==='map'){m.texture=null;m.map=null;}if(slot==='opacityMap'){m.opacityTexture=null;m.opacityMap=null;}},false);const entry=undoStack.at(-1),cards=framePruneTextureCards(previous);if(entry&&entry!==before)frameTextureRemovalHistory.set(entry,cards);frameTextureRefresh();}
+let frameTextureDrops=Promise.resolve();
+async function frameDropFiles(e){const files=[...e.dataTransfer.files];if(!files.length)return;e.preventDefault();e.stopImmediatePropagation();closeMenu();const supported=files.filter(f=>frameIsModelFile(f.name));if(supported.length){const handles=[...e.dataTransfer.items].filter(item=>item.kind==='file').map(item=>item.getAsFileSystemHandle?.().catch(()=>null));const open=async merge=>{for(let i=0;i<supported.length;i++){const f=supported[i],handle=await handles[files.indexOf(f)];await openSceneFile(f,files,merge||i>0,handle?.kind==='file'?handle:f);}};if(nodes.length)showMenu(e.clientX,e.clientY,[['Open',()=>open(false)],['Merge',()=>open(true)]]);else await open(false);return;}const library=!!e.target.closest?.('#texturesPanel,#tabTextures'),material=materials[activeMaterial],slot=e.target.closest?.('.me-tex-btn')?.dataset.slot||'map',targetOwner=e.target.closest?.('.ob-row')?.dataset.id,viewport=!e.target.closest?.('#matEditorContent')&&!library&&frameViewportAt(e.clientX,e.clientY)!==null,documentNodes=nodes,pick=viewport&&!targetOwner?window.frameEngine?.materialDropTarget(e.clientX,e.clientY).then(hash=>({hash}),error=>({error})):null,anchor=$('texGrid').firstChild,imports=files.filter(f=>f.type.startsWith('image/')).map(file=>({file,ready:frameImportTexture(file,anchor).then(url=>({url}),error=>({error}))}));
+  if(!imports.length)return;
+  if(library){for(const {ready}of imports){const result=await ready;if(result.error)fileOperationError(result.error);}return;}
+  const applyImages=async()=>{
+    for(const {file,ready}of imports){
+      try{
+        const result=await ready;if(result.error)throw result.error;if(nodes!==documentNodes)continue;
+        let owner=targetOwner;
+        if(pick){const target=await pick;if(target.error)throw target.error;if(nodes!==documentNodes)continue;owner=frameNodeByHash(target.hash)?.id;}
+        if(owner)await assignTexture(owner,result.url);
+        else if(!viewport)await loadMaterialTexture(result.url,slot,material,null,/(?:^|[_. -])(?:orm|arm)(?:[_. -]|$)/i.test(file.name));
+      }catch(error){fileOperationError(error);}
+    }
+  };
+  frameTextureDrops=frameTextureDrops.then(applyImages,applyImages);
+  await frameTextureDrops;
+}
 function assignMaterial(owner,index,fromEditor=false){return frameAssignMaterial(owner,index,fromEditor).catch(fileOperationError);}
 async function assignTexture(owner,url){
   const n=frameMaterialOwner(node(owner)),documentNodes=nodes;if(!n)return;const img=frameMaterialImage(url);if(!img.complete||!img.naturalWidth)await frameDecodeMaterialImage(url,img);if(nodes!==documentNodes||!nodes.includes(n))return;const uid=await window.frameEngine?.capturePolygonSelection(n.nativeHash);if(nodes!==documentNodes||!nodes.includes(n))return;
@@ -23068,7 +23062,7 @@ function fileOperationError(error){if(error.name==='AbortError')return;$('frame-
 async function openSceneFile(file,files=[],merge=false,source=file){frameClearImportNotice();try{await frameNativeFileTask(async()=>{if(!merge&&source.getFile&&/\.hash$/i.test(source.name))await FrameProjectFile.open(source,file);
 else{await window.frameEngine.loadFile(file,{files,merge});if(!$('frame-engine-status').hidden)throw Error($('frame-engine-status').textContent||'Import failed');}await rememberSceneFile(source,source.name,files);},{replace:!merge});return true;}catch(error){fileOperationError(error);if(error.name==='AbortError')return null;frameImportNotice('Failed to import');return false;}}
 FrameViewWindows.onWindow('dragover',e=>{if([...e.dataTransfer.types].includes('Files')){e.preventDefault();e.dataTransfer.dropEffect='copy';if(!e.dataTransfer.items?.length||[...e.dataTransfer.items].some(item=>item.kind==='file'&&(!item.type||item.type.startsWith('image/'))))frameTextureDragTab(e.target);}},true);
-FrameViewWindows.onWindow('drop',async e=>{const files=[...e.dataTransfer.files];if(!files.length)return;e.preventDefault();e.stopImmediatePropagation();closeMenu();const supported=files.filter(f=>frameIsModelFile(f.name));if(supported.length){const handles=[...e.dataTransfer.items].filter(item=>item.kind==='file').map(item=>item.getAsFileSystemHandle?.().catch(()=>null));const open=async merge=>{for(let i=0;i<supported.length;i++){const f=supported[i],handle=await handles[files.indexOf(f)];await openSceneFile(f,files,merge||i>0,handle?.kind==='file'?handle:f);}};if(nodes.length)showMenu(e.clientX,e.clientY,[['Open',()=>open(false)],['Merge',()=>open(true)]]);else await open(false);return;}const library=!!e.target.closest?.('#texturesPanel,#tabTextures'),material=materials[activeMaterial],slot=e.target.closest?.('.me-tex-btn')?.dataset.slot||'map',targetOwner=e.target.closest?.('.ob-row')?.dataset.id,viewport=!e.target.closest?.('#matEditorContent')&&!library&&frameViewportAt(e.clientX,e.clientY)!==null,documentNodes=nodes,pick=viewport&&!targetOwner?window.frameEngine?.materialDropTarget(e.clientX,e.clientY).then(hash=>({hash}),error=>({error})):null,anchor=$('texGrid').firstChild,imports=files.filter(f=>f.type.startsWith('image/')).map(file=>({file,ready:frameImportTexture(file,anchor).then(url=>({url}),error=>({error}))}));for(const {file,ready}of imports){try{const result=await ready;if(result.error)throw result.error;const url=result.url;if(library||nodes!==documentNodes)continue;let owner=targetOwner;if(pick){const target=await pick;if(target.error)throw target.error;if(nodes!==documentNodes)continue;owner=frameNodeByHash(target.hash)?.id;}if(owner)await assignTexture(owner,url);else if(!viewport)await loadMaterialTexture(url,slot,material,null,/(?:^|[_. -])(?:orm|arm)(?:[_. -]|$)/i.test(file.name));}catch(error){fileOperationError(error);}}},true);
+FrameViewWindows.onWindow('drop',frameDropFiles,true);
 sceneInput.onchange=()=>{const files=[...sceneInput.files],file=files.find(f=>frameIsModelFile(f.name));sceneInput.value='';if(file)openSceneFile(file,files);};
 function frameChooseEnvironment(n){const input=document.createElement('input');input.type='file';input.accept='image/*,.hdr,.rgbe';input.onchange=async()=>{const file=input.files[0];if(!file)return;try{const bytes=new Uint8Array(await file.arrayBuffer());if(bytes.length>16*1024*1024)throw Error('Environment image exceeds 16 MiB');if(!/\.(hdr|rgbe)$/i.test(file.name)){const bitmap=await createImageBitmap(file);bitmap.close();}if(!nodes.includes(n))return;const url=URL.createObjectURL(file),asset=frameMaterialAsset(url,bytes);commit(()=>{n.params.environment='image';n.params['environment image']=asset;});renderAttributes();}catch(error){fileOperationError(error);}};input.click();}
 // Optional opaque author records declare files used dynamically by Scene Control.
@@ -27575,6 +27569,8 @@ struct Tasks { groupsX: atomic<u32>, groupsY: u32, groupsZ: u32, count: atomic<u
 @group(0) @binding(5) var<uniform> p: Params;
 @group(0) @binding(6) var<storage,read_write> hermiteOut: array<u32>;
 @group(0) @binding(7) var<storage,read_write> hermiteHead: array<atomic<u32>>;
+struct RayRange { total: atomic<i32>, firstFromEnd: atomic<u32>, lastPlusOne: atomic<u32> };
+@group(0) @binding(8) var<storage,read_write> rayRanges: array<RayRange>;
 
 struct Proj {
     a: vec2<i32>, b: vec2<i32>, c: vec2<i32>,
@@ -27641,6 +27637,10 @@ fn deposit(t:Proj,uv:vec2<i32>){
     let end=clamp(localEnd,0,i32(p.dims[axis])-1);
     let id=u32(uv.x)*stride(u)+u32(uv.y)*stride(v)+u32(end)*stride(axis);
     let frac=clamp(hit-f32(globalEnd-1),0.,1.);
+    let col=u32(uv.x)+p.dims[u]*u32(uv.y);
+    atomicAdd(&rayRanges[col].total,t.delta);
+    atomicMax(&rayRanges[col].firstFromEnd,p.dims[axis]-u32(end));
+    atomicMax(&rayRanges[col].lastPlusOne,u32(end)+1u);
     atomicAdd(&events[id].winding,t.delta);
     // Highest normal weight gives the least grazing hit. The second key makes ties deterministic.
     if(end==localEnd){
@@ -27682,18 +27682,26 @@ fn scan(@builtin(global_invocation_id) g:vec3<u32>){
     let slabLayers=(p.mode.x>>2u)&32767u;let slabDepth=p.mode.x>>17u;
     let zBase=i32(p.mode.z)-6;
     let col=linear(g);if(col>=p.dims[u]*p.dims[v]){return;}
-    let cu=col%p.dims[u];let cv=col/p.dims[u];
+    let cu=select(col%p.dims[u],col/p.dims[v],axis==1u);
+    let cv=select(col/p.dims[u],col%p.dims[v],axis==1u);
+    let ray=cu+cv*p.dims[u];
+    let last=atomicLoad(&rayRanges[ray].lastPlusOne);
+    if(last==0u){return;}
     let base=cu*stride(u)+cv*stride(v);
     let step=stride(axis);let n=p.dims[axis];
-    var total=0i;
-    for(var j=0u;j<n;j++){total+=atomicLoad(&events[base+j*step].winding);}
+    let total=atomicLoad(&rayRanges[ray].total);
+    // Closed rays contribute only between their crossings and the left proximity sample.
+    // Open rays keep both directional winding votes outside the crossing interval.
+    let first=n-atomicLoad(&rayRanges[ray].firstFromEnd);
+    let start=select(0u,max(first,1u)-1u,total==0i);
+    let stop=select(n,last,total==0i);
     var w=0i;
-    var cur=atomicLoad(&events[base].winding);
-    for(var j=0u;j<n;j++){
+    var cur=atomicLoad(&events[base+start*step].winding);
+    for(var j=start;j<stop;j++){
         let id=base+j*step;let old=w;w+=cur;
         let score=votes(w,total);var near=0u;
-        let samp=atomicLoad(&events[id].sample);
         if(votes(old,total)!=score){
+            let samp=atomicLoad(&events[id].sample);
             near=proximity(samp,true);
             let norm=atomicLoad(&events[id].normal);
             if(j>=1u&&samp!=0u&&norm!=0u){
@@ -29840,7 +29848,7 @@ const FrameUnite=(()=>{
     if(!promise){
       promise=(async()=>{
         const module=device.createShaderModule({label:'Unite directional volume',code:$('frame-unite-wgsl').textContent});
-        const bindings=['read-only-storage','storage','storage','storage','storage','uniform','storage','storage'];
+        const bindings=['read-only-storage','storage','storage','storage','storage','uniform','storage','storage','storage'];
         const layout=device.createBindGroupLayout({entries:bindings.map((type,binding)=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type}}))});
         const pl=device.createPipelineLayout({bindGroupLayouts:[layout]}),out={layout};
         try{
@@ -30396,6 +30404,7 @@ const FrameUnite=(()=>{
         return {level:range.level,chunks};
       });
       prepared.triangles=null;
+      const rayRanges=buffer('ray winding ranges',12*Math.max(plane,Math.max(nx,ny)*(maxDepth+extra)));
       const events=buffer('crossing events',capacity*12),state=buffer('ray votes',capacity*4,U.STORAGE|U.COPY_DST|U.COPY_SRC);
       const tasks=buffer('large projections',20+4*Math.max(...groups.flatMap(r=>r.chunks.map(c=>c.count))),U.STORAGE|U.COPY_DST|U.COPY_SRC);
       const taskReset=buffer('task header',20,U.COPY_SRC|U.COPY_DST),taskIndirect=buffer('large indirect',12,U.INDIRECT|U.COPY_DST);
@@ -30413,7 +30422,7 @@ const FrameUnite=(()=>{
       const reads=Array.from({length:readSlots},()=>buffer('field readback',bytesPerSlab,U.COPY_DST|U.MAP_READ));
       for(const group of groups)for(const chunk of group.chunks)chunk.axes=[0,1,2].map(()=>{
         const uniform=buffer('projection settings',48,U.UNIFORM|U.COPY_DST);
-        const binding=device.createBindGroup({layout:pipes.layout,entries:[chunk.buffer,events,state,tasks,packed,uniform,hermiteOut,hermiteHead].map((b,i)=>({binding:i,resource:{buffer:b}}))});
+        const binding=device.createBindGroup({layout:pipes.layout,entries:[chunk.buffer,events,state,tasks,packed,uniform,hermiteOut,hermiteHead,rayRanges].map((b,i)=>({binding:i,resource:{buffer:b}}))});
         return {uniform,binding};
       });
       await request('begin',{dims,origin,pitch});cache.radius=0;cache.hermiteOverflow=false;
@@ -30433,6 +30442,7 @@ const FrameUnite=(()=>{
           encoder.clearBuffer(state,0,n*4);
           for(let axis=0;axis<3;axis++){
             encoder.clearBuffer(events,0,n*12);
+            encoder.clearBuffer(rayRanges,0,12*[ny*localZ,nx*localZ,plane][axis]);
             const mode0=(axis&3)|((layers&32767)<<2)|((depth&32767)<<17);
             for(const chunk of group.chunks){
               const {uniform,binding}=chunk.axes[axis];
@@ -31392,7 +31402,7 @@ window.frameEngine=(()=>{
       }
     }
     function disposeMesh(mesh){creasePolicyJobs.delete(mesh);clearPatchPreview(mesh);disposeFastPatch(mesh);releaseMaterialTable(mesh);disposeCurvSource(mesh);disposeCurvMesh(mesh);disposeQuadPatchSource(mesh);disposeQuadPatchMesh(mesh);for(const b of mesh.buffers)releaseGPU(b);mesh.buffers=[];releaseBorrowed(mesh);}
-    function disposeScene(value){if(value===scene){restorePreviewMesh();if(typeof renderExportJob!=='undefined')renderExportJob?.controller.abort();if(typeof lastViewportOutput!=='undefined')lastViewportOutput=null;if(typeof previewCamera!=='undefined')previewCamera=null;if(typeof renderStoppedCamera!=='undefined')renderStoppedCamera=null;if(typeof lastSeenCameraHash!=='undefined')lastSeenCameraHash=null;if(typeof lastCameraAutoEnabled!=='undefined')lastCameraAutoEnabled=false;if(typeof lastNavReleaseAt!=='undefined'){lastNavReleaseAt=0;lastNavReleaseView=-1;}if(typeof detachedRenderViews!=='undefined')detachedRenderViews.clear();if(typeof pathTracerSyncGeneration!=='undefined'){pathTracerSyncGeneration++;pathTracerSyncPromise=null;}if(typeof pathTracerCancelRefine==='function')pathTracerCancelRefine();if(typeof pathTracer!=='undefined'){pathTracer?.releaseDetachedViews();pathTracer?.resetAccumulation(true);}if(typeof updateRenderProgressUI==='function')updateRenderProgressUI();curvActiveMeshes.clear();curvTagStats.clear();quadPatchActiveMeshes.clear();}if(renderer?.orderedReplicas?.scene===value)retireOrderedReplicas(renderer);if(renderer?.validatedNavigation?.scene===value)renderer.validatedNavigation=null;if(renderer?.cageNavigation?.scene===value)renderer.cageNavigation=null;if(renderer?.navigationCurves?.space===value)renderer.navigationCurves=null;if(renderer?.navigationAtlas?.scene===value)retireNavigationAtlas(renderer);if(renderer?.patchPreview&&value===scene)clearPatchPreview();if(replicaAuthoringIndexCache?.space===value)replicaAuthoringIndexCache=null;cancelReplicaPublication(value);objectPickCycle=null;objectSelectionOccurrence=null;if(value&&value===scene)FrameAuthorData.invalidateDocument();navigationSurfaces.clear();animationPending.clear();animationSamples.clear();if(value)for(const m of value.curveReplicas||[])for(const b of m.buffers)releaseGPU(b);replicaPlacements.clear();for(const state of surfaceSamplers.values())disposeSurfaceSampler(state);surfaceSamplers.clear();for(const state of morphStates.values())for(const b of state.buffers)releaseGPU(b);morphStates.clear();clearSplineDisplays();if(!value)return;releaseAppearance(value);if(value.gpu){if(value.gpu.geometryBundles?.scene===value)value.gpu.geometryBundles=null;if(value.gpu.boxSelection?.space===value)clearBoxSelection(value.gpu);clearPickGroups(value.gpu);if(value.gpu.featureScene===value)clearFeatureDraws(value.gpu);}for(const mesh of value.meshes)disposeMesh(mesh);releaseGPU(value.grid);}
+    function disposeScene(value){if(value===scene){restorePreviewMesh();if(typeof renderExportJob!=='undefined')renderExportJob?.controller.abort();if(typeof lastViewportOutput!=='undefined')lastViewportOutput=null;if(typeof previewCamera!=='undefined')previewCamera=null;if(typeof renderStoppedCamera!=='undefined')renderStoppedCamera=null;if(typeof lastSeenCameraHash!=='undefined')lastSeenCameraHash=null;if(typeof lastCameraAutoEnabled!=='undefined')lastCameraAutoEnabled=false;if(typeof lastNavReleaseAt!=='undefined'){lastNavReleaseAt=0;lastNavReleaseView=-1;}if(typeof detachedRenderViews!=='undefined')detachedRenderViews.clear();if(typeof pathTracerSyncGeneration!=='undefined'){pathTracerSyncGeneration++;pathTracerSyncPromise=null;}if(typeof pathTracerCancelRefine==='function')pathTracerCancelRefine();if(typeof pathTracer!=='undefined'){pathTracer?.releaseDetachedViews();pathTracer?.resetAccumulation(true);}if(typeof updateRenderProgressUI==='function')updateRenderProgressUI();curvActiveMeshes.clear();curvTagStats.clear();quadPatchActiveMeshes.clear();}if(renderer?.orderedReplicas?.scene===value)retireOrderedReplicas(renderer);if(renderer?.validatedNavigation?.scene===value)renderer.validatedNavigation=null;if(renderer?.cageNavigation?.scene===value)renderer.cageNavigation=null;if(renderer?.navigationCurves?.space===value)renderer.navigationCurves=null;if(renderer?.navigationAtlas?.scene===value)retireNavigationAtlas(renderer);if(renderer?.patchPreview&&value===scene)clearPatchPreview();if(replicaAuthoringIndexCache?.space===value)replicaAuthoringIndexCache=null;cancelReplicaPublication(value);objectPickCycle=null;objectSelectionOccurrence=null;if(value&&value===scene)FrameAuthorData.invalidateDocument();navigationSurfaces.clear();animationPending.clear();animationSamples.clear();if(value)for(const m of value.curveReplicas||[])for(const b of m.buffers)releaseGPU(b);replicaPlacements.clear();for(const state of surfaceSamplers.values())disposeSurfaceSampler(state);surfaceSamplers.clear();for(const state of morphStates.values())for(const b of state.buffers)releaseGPU(b);morphStates.clear();clearSplineDisplays();if(!value)return;for(const mesh of value.polygonHistory?.values()||[])disposeMesh(mesh);releaseAppearance(value);if(value.gpu){if(value.gpu.geometryBundles?.scene===value)value.gpu.geometryBundles=null;if(value.gpu.boxSelection?.space===value)clearBoxSelection(value.gpu);clearPickGroups(value.gpu);if(value.gpu.featureScene===value)clearFeatureDraws(value.gpu);}for(const mesh of value.meshes)disposeMesh(mesh);releaseGPU(value.grid);}
 
     async function createNormalPacking(device){
       const module=device.createShaderModule({label:'dense shading records',code:computeCommon+`
@@ -35685,7 +35695,7 @@ window.frameEngine=(()=>{
     function pathTracerPreemptForInput(view=null){
       if(pathTracerRefineRAF){FrameViewWindows.cancelFrame(pathTracerRefineRAF);pathTracerRefineRAF=0;}
       if(pathTracerSettleTimer){clearTimeout(pathTracerSettleTimer);pathTracerSettleTimer=0;}
-      pathTracer?.cancelPendingSlice(view);
+      pathTracer?.cancelPendingSlice(view,view!==null&&!pathTracerSettings().rtDuringNav);
     }
     function syncActiveCameraAutoStart(){
       const cam=cameraConfig(),hash=cam?.nativeHash||null;
@@ -36923,20 +36933,20 @@ window.frameEngine=(()=>{
       const gpu=renderer,mesh=scene?.meshes.find(m=>m.hashId===hash&&!m.replicaMatrix);
       if(!gpu||gpu.dead||!mesh)return null;
       const n=frameNodeByHash(hash);if(!n)return null;
-      let uvTag=n.tags.find(t=>t.kind==='uv');
+      const uvTag=n.tags.find(t=>t.kind==='uv');
       if(!uvArray){
-        if(uvTag){n.tags=n.tags.filter(t=>t.kind!=='uv');mesh.uvSource=null;mesh.materialBindings=null;syncMaterials();}
+        if(uvTag){n.tags=n.tags.filter(t=>t.kind!=='uv');mesh.uvSource=null;mesh.materialBindings=null;}
         return null;
       }
       const f32=uvArray instanceof Float32Array?uvArray:Float32Array.from(uvArray);
       if(f32.length!==mesh.triangleCount*6)throw Error('UV array length must equal triangleCount * 6');
-      if(!uvTag){uvTag={uid:FrameHash.newId(),kind:'uv',params:{}};n.tags.push(uvTag);}
-      const old=appearanceValue(uvTag.uid,'uv'),nextUV=uploadImportedUV(gpu,mesh,f32);
-      putAppearance(uvTag.uid,'uv',FrameHash.T.float32,nextUV);
-      if(old?.resource&&old.resource!==nextUV.resource)releaseGPU(old.resource);
+      // UI history leases immutable corner buffers by the UV tag in each snapshot.
+      const uid=FrameHash.newId(),nextUV=uploadImportedUV(gpu,mesh,f32);
+      putAppearance(uid,'uv',FrameHash.T.float32,nextUV);
+      if(uvTag)uvTag.uid=uid;
+      else n.tags.push({uid,kind:'uv',params:{}});
       mesh.materialBindings=null;for(const rep of scene.meshes)if(rep.replicaSource===mesh)rep.materialBindings=null;
-      syncMaterials();draw(true);
-      return uvTag.uid;
+      return uid;
     }
 
 // END native-materials-core
@@ -38330,10 +38340,11 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
     function pluginSnapshot(hash,keys=[],resources=true,includeHidden=false,clipBounds=null,includeTags=false){
       const n=frameNodeByHash(hash);if(!n||!FramePlugins.owner(n)||!scene||!renderer)throw Error('Plugin object is unavailable');
       if(clipBounds&&(![clipBounds.min,clipBounds.max].every(a=>Array.isArray(a)&&a.length===3&&a.every(Number.isFinite))||clipBounds.min.some((v,i)=>v>=clipBounds.max[i])))throw Error('Invalid plugin capture bounds');
-      const inverse=FM.inv(objectWorld(hash)),owners=new Map(nodes.map(n=>[n.nativeHash,n])),accuracyCache=new Map(),alive=new Set(nodes.map(n=>n.nativeHash)),meshes=[],signature=[pluginIdentity(scene),pluginIdentity(renderer.device),hash,...keys.map(k=>n.params[k])],contentSignature=signature.slice();if(clipBounds){signature.push(...clipBounds.min,...clipBounds.max);contentSignature.push(...clipBounds.min,...clipBounds.max);}
+      const relativeFrames=new Map(),owners=new Map(nodes.map(n=>[n.nativeHash,n])),accuracyCache=new Map(),alive=new Set(nodes.map(n=>n.nativeHash)),meshes=[],signature=[pluginIdentity(scene),pluginIdentity(renderer.device),hash,...keys.map(k=>n.params[k])],contentSignature=signature.slice();if(clipBounds){signature.push(...clipBounds.min,...clipBounds.max);contentSignature.push(...clipBounds.min,...clipBounds.max);}
       const sourceNodes=new Map(nodes.map(n=>[n.id,n])),enabledCache=new Map(),tagCache=includeTags?new Map():null;
       const sourceEnabled=(n,parent=false)=>{if(!n)return false;const key=n.id+':'+parent;if(enabledCache.has(key))return enabledCache.get(key);const enabled=(n.enabled||FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility===false||parent&&(FrameSpline.generators.has(n.type)||['cloner','symmetry'].includes(n.type)))&&(!n.parent||sourceEnabled(sourceNodes.get(n.parent),true));enabledCache.set(key,!!enabled);return !!enabled;};
-      for(const m of nativeSurfaceOccurrences(includeHidden)){if(!m.triangleCount||!alive.has(m.hashId)||(includeHidden?m.frameSourceConsumed||!sourceEnabled(owners.get(m.hashId)):m.frameVisible===false))continue;const world=m.frameWorld||objectWorld(m.hashId),matrix=FM.mul(inverse,world),bounds=resources||clipBounds?transformedBox(localMeshBox(m),matrix):null;if(clipBounds&&bounds.min.some((v,i)=>v>=clipBounds.max[i]||bounds.max[i]<=clipBounds.min[i]))continue;const solid=meshes.length,sourceAccuracy=pluginGeometryAccuracy(m,owners,accuracyCache),tags=includeTags?pluginEffectiveTags(owners.get(m.hashId),sourceNodes,tagCache):null,content=[m.hashId,pluginIdentity(m.positions),pluginIdentity(m.indices),(m.version||0)-(m.frameRevision||0),frameValueKey(sourceAccuracy)];if(tags){const tagSig=[Object.entries(tags.nearest).map(([k,v])=>[k,v.ownerHash,v.uid,v.params]),Object.entries(tags.additive).map(([k,list])=>[k,list.map(v=>[v.ownerHash,v.uid,v.params])])];content.push(frameValueKey(tagSig));signature.push(frameValueKey(Object.entries(tags.additive).map(([k,list])=>[k,list.map(v=>[v.ownerHash,v.uid,v.world.map(x=>Math.round(x*1e9)/1e9),v.pivot.map(x=>Math.round(x*1e9)/1e9)])])));}contentSignature.push(...content);signature.push(...content,...Array.from(matrix,v=>Math.round(v*1e9)/1e9));meshes.push(resources?Object.freeze({hash:m.hashId,solid,matrix:Array.from(matrix),...includeTags?{worldMatrix:Array.from(world),tags}:{},bounds,positions:m.positions,indices:m.indices,vertexCount:m.vertexCount,triangleCount:m.triangleCount,storage:m.paged?'texture':'buffer',sourceAccuracy}):null);}
+      for(const m of nativeSurfaceOccurrences(includeHidden)){if(!m.triangleCount||!alive.has(m.hashId)||(includeHidden?m.frameSourceConsumed||!sourceEnabled(owners.get(m.hashId)):m.frameVisible===false))continue;let relative=relativeFrames.get(m.hashId);if(!relative){relative=objectRelativeFrame(m.hashId,hash);relativeFrames.set(m.hashId,relative);}
+        const matrix=m.replicaMatrix?FM.mul(relative,m.replicaMatrix):relative,bounds=resources||clipBounds?transformedBox(localMeshBox(m),matrix):null;if(clipBounds&&bounds.min.some((v,i)=>v>=clipBounds.max[i]||bounds.max[i]<=clipBounds.min[i]))continue;const solid=meshes.length,sourceAccuracy=pluginGeometryAccuracy(m,owners,accuracyCache),tags=includeTags?pluginEffectiveTags(owners.get(m.hashId),sourceNodes,tagCache):null,content=[m.hashId,pluginIdentity(m.positions),pluginIdentity(m.indices),(m.version||0)-(m.frameRevision||0),frameValueKey(sourceAccuracy)];if(tags){const tagSig=[Object.entries(tags.nearest).map(([k,v])=>[k,v.ownerHash,v.uid,v.params]),Object.entries(tags.additive).map(([k,list])=>[k,list.map(v=>[v.ownerHash,v.uid,v.params])])];content.push(frameValueKey(tagSig));signature.push(frameValueKey(Object.entries(tags.additive).map(([k,list])=>[k,list.map(v=>[v.ownerHash,v.uid,v.world.map(x=>Math.round(x*1e9)/1e9),v.pivot.map(x=>Math.round(x*1e9)/1e9)])])));}contentSignature.push(...content);signature.push(...content,...Array.from(matrix,v=>Math.round(v*1e9)/1e9+0));meshes.push(resources?Object.freeze({hash:m.hashId,solid,matrix:Array.from(matrix),...includeTags?{worldMatrix:Array.from(m.frameWorld||objectWorld(m.hashId)),tags}:{},bounds,positions:m.positions,indices:m.indices,vertexCount:m.vertexCount,triangleCount:m.triangleCount,storage:m.paged?'texture':'buffer',sourceAccuracy}):null);}
       return Object.freeze({scene:pluginIdentity(scene),device:renderer.device,params:{...n.params},signature:frameValueKey(signature),contentSignature:frameValueKey(contentSignature),meshes});
     }
     function pluginViewport(n){return FramePlugins.owner(n)?.viewport;}
@@ -38427,10 +38438,25 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         state.camera=d.createBindGroup({layout:cameraLayout,entries:[{binding:0,resource:{buffer:r.uniform}}]});
         const surfaceLayout=d.createPipelineLayout({bindGroupLayouts:[r.pipeline.getBindGroupLayout(0),r.pipeline.getBindGroupLayout(1),state.layout]}),lineLayout=d.createPipelineLayout({bindGroupLayouts:[cameraLayout,state.layout]});
         const warningTargets=v.surfaceWarningBlend?r.surfaceTargets.map((target,i)=>i?target:{...target,blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}):r.surfaceTargets;
-        const compiles=[];for(const orthographic of [false,true]){
-          for(const posed of [false,true]){const index=(orthographic?2:0)+(posed?1:0);compiles.push(d.createRenderPipelineAsync({label:entry.manifest.id+' occlusion depth',layout:surfaceLayout,vertex:{module:surfaceModule,entryPoint:'vs',constants:{orthographic,posed}},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less-equal'}}).then(p=>state.depths[index]=p));compiles.push(d.createRenderPipelineAsync({label:entry.manifest.id+' warning',layout:surfaceLayout,vertex:{module:surfaceModule,entryPoint:'vs',constants:{orthographic,posed}},fragment:{module:surfaceModule,entryPoint:'pluginFS',targets:warningTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}).then(p=>state.surfaces[index]=p));
-            if(v.surfaceWarningBlend)for(let kind=0;kind<4;kind++){const plainSurfaceWire=kind===0||kind===3;compiles.push(d.createRenderPipelineAsync({label:entry.manifest.id+' warning',layout:surfaceLayout,vertex:{module:surfaceModule,entryPoint:'wireSurfaceVS',constants:{orthographic,posed,plainSurfaceWire}},fragment:{module:surfaceModule,entryPoint:'pluginFS',constants:{plainSurfaceWire,pluginWarningLines:true,pluginWarningCagesOnly:kind===2,pluginWarningWireOnly:kind===3},targets:warningTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}).then(p=>state.warningLines[index*4+kind]=p));}
+        // Warning and depth pipelines read the projection of the current view from its camera uniform.
+        const compiles=[];
+        for(const posed of [false,true]){
+          const index=Number(posed),constants={posed,viewportProjection:true};
+          compiles.push(d.createRenderPipelineAsync({label:entry.manifest.id+' occlusion depth',layout:surfaceLayout,
+            vertex:{module:surfaceModule,entryPoint:'vs',constants},primitive:{topology:'triangle-list',cullMode:'none'},
+            depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less-equal'}}).then(p=>state.depths[index]=p));
+          compiles.push(d.createRenderPipelineAsync({label:entry.manifest.id+' warning',layout:surfaceLayout,
+            vertex:{module:surfaceModule,entryPoint:'vs',constants},fragment:{module:surfaceModule,entryPoint:'pluginFS',targets:warningTargets},
+            primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}).then(p=>state.surfaces[index]=p));
+          if(v.surfaceWarningBlend)for(let kind=0;kind<4;kind++){
+            const plainSurfaceWire=kind===0||kind===3;
+            compiles.push(d.createRenderPipelineAsync({label:entry.manifest.id+' warning',layout:surfaceLayout,
+              vertex:{module:surfaceModule,entryPoint:'wireSurfaceVS',constants:{...constants,plainSurfaceWire}},
+              fragment:{module:surfaceModule,entryPoint:'pluginFS',constants:{plainSurfaceWire,pluginWarningLines:true,pluginWarningCagesOnly:kind===2,pluginWarningWireOnly:kind===3},targets:warningTargets},
+              primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}).then(p=>state.warningLines[index*4+kind]=p));
           }
+        }
+        for(const orthographic of [false,true]){
           compiles.push(d.createRenderPipelineAsync({label:entry.manifest.id+' box',layout:lineLayout,vertex:{module:lineModule,entryPoint:'vs',constants:{orthographic},buffers:[{arrayStride:helpers.stride*4,attributes:[{shaderLocation:0,offset:0,format:helpers.stride===4?'float32x4':'float32x3'}]}]},fragment:{module:lineModule,entryPoint:'fs',targets:[{format:r.format,blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}).then(p=>state.lines[orthographic?1:0]=p));
         }
         await Promise.all(compiles);state.vertices=makeGPUBuffer(d,{label:entry.manifest.id+' local helper',size:helpers.values.byteLength,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});d.queue.writeBuffer(state.vertices,0,helpers.values);state.loaded=true;draw(true);
@@ -38446,9 +38472,9 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           let row=state.nodes.get(hash);if(!row){const uniform=makeGPUBuffer(r.device,{label:entry.manifest.id+' viewport frame',size:160,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});row={uniform,group:r.device.createBindGroup({layout:state.layout,entries:[{binding:0,resource:{buffer:uniform}}]})};state.nodes.set(hash,row);}
           const values=new Float32Array(40),world=objectWorld(hash),settings=v.settings(n.params,hash);values.set(world);values.set(FM.inv(world),16);values.set(v.colorFor?.(hash,n.params,!globalThis.frameHTMLPlayer&&selected.has(n.id))||(!globalThis.frameHTMLPlayer&&selected.has(n.id)?v.selectedColor:v.color),32);values.set(settings,36);r.device.queue.writeBuffer(row.uniform,0,values);
           const helper=pluginHelper(n),showBox=!v.showHelper||!!v.showHelper(hash,n.params),warning=drawHelpers&&showBox&&shadingMode!=='off'&&v.surfaceWarnings!==false&&!!helper.lines.length&&(v.surfaceSelection!=='last-active'||hash===state.activeHash);
-          if(warning&&['wireframe','isoparms'].includes(shadingMode)){const p=encoder.beginRenderPass({colorAttachments:[],depthStencilAttachment:{view:depth.createView(),depthLoadOp:'load',depthStoreOp:'store'}});p.setBindGroup(0,r.bindGroup);p.setBindGroup(2,row.group);for(const mesh of scene.meshes){if(!meshVisible(mesh))continue;if(!mesh.shadingBindGroup)meshRenderGroups(r,mesh);p.setPipeline(state.depths[(frameViewKind(viewIndex)?2:0)+(mesh.posed?1:0)]);for(const part of mesh.parts||[mesh]){if(mesh.paged&&!meshVisible(part))continue;p.setBindGroup(1,part.shadingBindGroup);p.setIndexBuffer(part.renderIndices,'uint32');p.drawIndexed(part.count);}}p.end();}
+          if(warning&&['wireframe','isoparms'].includes(shadingMode)){const p=encoder.beginRenderPass({colorAttachments:[],depthStencilAttachment:{view:depth.createView(),depthLoadOp:'load',depthStoreOp:'store'}});p.setBindGroup(0,r.bindGroup);p.setBindGroup(2,row.group);for(const mesh of scene.meshes){if(!meshVisible(mesh))continue;if(!mesh.shadingBindGroup)meshRenderGroups(r,mesh);p.setPipeline(state.depths[Number(!!mesh.posed)]);for(const part of mesh.parts||[mesh]){if(mesh.paged&&!meshVisible(part))continue;p.setBindGroup(1,part.shadingBindGroup);p.setIndexBuffer(part.renderIndices,'uint32');p.drawIndexed(part.count);}}p.end();}
           const pass=encoder.beginRenderPass({label:entry.manifest.id+' viewport '+stage,colorAttachments:[{view:color.createView(),loadOp:'load',storeOp:'store'}],depthStencilAttachment:{view:depth.createView(),depthLoadOp:'load',depthStoreOp:'store'}});
-          if(warning){pass.setBindGroup(0,r.bindGroup);pass.setBindGroup(2,row.group);const protectLines=v.surfaceWarningBlend&&['solid-wire','solid-isoparms','render-wire','render-isoparms','wireframe','isoparms'].includes(shadingMode);for(const mesh of scene.meshes){if(!meshVisible(mesh))continue;const index=(frameViewKind(viewIndex)?2:0)+(mesh.posed?1:0),kind=shadingMode==='wireframe'?3:!classifiedSurfaceWire(mesh)?(shadingMode==='isoparms'?3:0):['isoparms','solid-isoparms','render-isoparms'].includes(shadingMode)?2:1;if(!mesh.shadingBindGroup)meshRenderGroups(r,mesh);pass.setPipeline(protectLines?state.warningLines[index*4+kind]:state.surfaces[index]);for(const part of mesh.parts||[mesh]){if(mesh.paged&&!meshVisible(part))continue;pass.setBindGroup(1,part.shadingBindGroup);if(protectLines)pass.draw(part.count);else{pass.setIndexBuffer(part.renderIndices,'uint32');pass.drawIndexed(part.count);}}}}
+          if(warning){pass.setBindGroup(0,r.bindGroup);pass.setBindGroup(2,row.group);const protectLines=v.surfaceWarningBlend&&['solid-wire','solid-isoparms','render-wire','render-isoparms','wireframe','isoparms'].includes(shadingMode);for(const mesh of scene.meshes){if(!meshVisible(mesh))continue;const index=Number(!!mesh.posed),kind=shadingMode==='wireframe'?3:!classifiedSurfaceWire(mesh)?(shadingMode==='isoparms'?3:0):['isoparms','solid-isoparms','render-isoparms'].includes(shadingMode)?2:1;if(!mesh.shadingBindGroup)meshRenderGroups(r,mesh);pass.setPipeline(protectLines?state.warningLines[index*4+kind]:state.surfaces[index]);for(const part of mesh.parts||[mesh]){if(mesh.paged&&!meshVisible(part))continue;pass.setBindGroup(1,part.shadingBindGroup);if(protectLines)pass.draw(part.count);else{pass.setIndexBuffer(part.renderIndices,'uint32');pass.drawIndexed(part.count);}}}}
           if(drawHelpers&&showBox&&helper.lines.length){pass.setPipeline(state.lines[frameViewKind(viewIndex)?1:0]);pass.setBindGroup(0,state.camera);pass.setBindGroup(1,row.group);pass.setVertexBuffer(0,state.vertices);pass.draw(helper.lines.length/3,1,state.helperOffsets.get(helper));}const render=drawCallback,renderState={camera:r.uniform,frame:row.uniform,shading:shadingMode,orthographic:!!frameViewKind(viewIndex),hash,params:n.params,device:r.device,format:r.format};if(render&&!v.independentDepth)v.render({...renderState,pass});pass.end();if(render&&v.independentDepth){const target=depth===r.depth?r:passiveViews.get(viewIndex);if(!target.pluginDepth){const width=depth.width,height=depth.height;target.pluginDepth=r.device.createTexture({label:'plugin independent overlay depth',size:[width,height],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT});gpuAllocations.set(target.pluginDepth,width*height*4);allocatedBytes+=width*height*4;gpuAllocationPeak=Math.max(gpuAllocationPeak,allocatedBytes);}const ownPass=encoder.beginRenderPass({label:entry.manifest.id+' independent overlay',colorAttachments:[{view:color.createView(),loadOp:'load',storeOp:'store'}],depthStencilAttachment:{view:target.pluginDepth.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});v.render({...renderState,pass:ownPass});ownPass.end();}
         }
       }
@@ -39182,12 +39208,12 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         const shaderSource = `
           ${CAMERA_RELATIVE_WGSL}
           ${ENVIRONMENT_WGSL}
-          override orthographic:bool=false;override posed:bool=false;override plainSurfaceWire:bool=false;
+          override orthographic:bool=false;override viewportProjection:bool=false;override posed:bool=false;override plainSurfaceWire:bool=false;
           ${POSE_WGSL}
           @group(1) @binding(9) var<uniform> objectFrame:ObjectFrame;
           struct Params { rotation: mat4x4f, centerScale: vec4f, viewport: vec4f, clip:vec4f, frame:vec4f, modes:vec4f }
           @group(0) @binding(0) var<uniform> params: Params;
-          fn frameProject(p:vec3f)->vec4f{let xy=p.xy+params.viewport.zw;let depth=-p.z;if(orthographic){return vec4f(xy.x*params.viewport.y/params.viewport.x,xy.y*params.viewport.y,(depth-params.clip.x)/(params.clip.y-params.clip.x),1);}return vec4f(xy.x*params.clip.w/params.viewport.x,xy.y*params.clip.w,(params.clip.y*depth-params.clip.x*params.clip.y)/(params.clip.y-params.clip.x),depth);}
+          fn frameProject(p:vec3f)->vec4f{let xy=p.xy+params.viewport.zw;let depth=-p.z;if(select(orthographic,params.clip.z!=0.,viewportProjection)){return vec4f(xy.x*params.viewport.y/params.viewport.x,xy.y*params.viewport.y,(depth-params.clip.x)/(params.clip.y-params.clip.x),1);}return vec4f(xy.x*params.clip.w/params.viewport.x,xy.y*params.clip.w,(params.clip.y*depth-params.clip.x*params.clip.y)/(params.clip.y-params.clip.x),depth);}
           // Preserve homogeneous clipping; remove perspective below using fragment reciprocal W.
           struct Output { @builtin(position) position: vec4f, @location(0) normal: vec3f, @location(1) viewPosition: vec3f, @location(2) @interpolate(flat) selected:u32, @location(3) @interpolate(perspective) bary:vec3f, @location(8) @interpolate(flat) wireEdges:u32,@location(9) @interpolate(flat) triangleID:u32,@location(10) @interpolate(flat) instance:u32 }
           fn decodeOct(e: vec2f) -> vec3f {
@@ -40823,7 +40849,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       // Readers require the actual topology revision before using its ranges.
       scene.topologyRevision=(scene.topologyRevision||0)+1;clearBoxSelection(gpu);clearFeatureDraws(gpu);clearPickGroups(gpu);
       for(const {mesh,next}of replacements){
-        clearPatchPreview(mesh);disposeFastPatch(mesh);const old=mesh.buffers,nativeId=mesh.hashId,frameVisible=mesh.frameVisible,frameWorld=mesh.frameWorld;releaseBorrowed(mesh);releaseMaterialTable(mesh);creaseJobs.delete(mesh);for(const key of Object.keys(mesh))delete mesh[key];Object.assign(mesh,next,{hashId:nativeId,frameVisible});mesh.localBoundsMin=[...mesh.boundsMin];mesh.localBoundsMax=[...mesh.boundsMax];writePoseUniform(mesh,frameWorld||FM.I());const worldBounds=transformedBox(localMeshBox(mesh),mesh.frameWorld);mesh.boundsMin=worldBounds.min;mesh.boundsMax=worldBounds.max;for(const p of mesh.parts||[]){p.owner=mesh;p.localBoundsMin=[...p.boundsMin];p.localBoundsMax=[...p.boundsMax];const b=transformedBox({min:p.localBoundsMin,max:p.localBoundsMax},mesh.frameWorld);p.boundsMin=b.min;p.boundsMax=b.max;}
+        clearPatchPreview(mesh);disposeFastPatch(mesh);const old=mesh.buffers,nativeId=mesh.hashId,polygonRevision=mesh.polygonRevision,frameVisible=mesh.frameVisible,frameWorld=mesh.frameWorld;releaseBorrowed(mesh);releaseMaterialTable(mesh);creaseJobs.delete(mesh);for(const key of Object.keys(mesh))delete mesh[key];Object.assign(mesh,next,{hashId:nativeId,frameVisible});if(polygonRevision)mesh.polygonRevision=polygonRevision;mesh.localBoundsMin=[...mesh.boundsMin];mesh.localBoundsMax=[...mesh.boundsMax];writePoseUniform(mesh,frameWorld||FM.I());const worldBounds=transformedBox(localMeshBox(mesh),mesh.frameWorld);mesh.boundsMin=worldBounds.min;mesh.boundsMax=worldBounds.max;for(const p of mesh.parts||[]){p.owner=mesh;p.localBoundsMin=[...p.boundsMin];p.localBoundsMax=[...p.boundsMax];const b=transformedBox({min:p.localBoundsMin,max:p.localBoundsMax},mesh.frameWorld);p.boundsMin=b.min;p.boundsMax=b.max;}
         for(const value of old)if(!retained.has(value))releaseGPU(value);
       }
       if(splineLoadBatch)return;
@@ -43727,7 +43753,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         const r=await fetch(u);if(!r.ok)return null;
         return new Uint8Array(await r.arrayBuffer());
       };
-      if(raw.mtllibs?.length){
+      if(raw.ranges?.length && raw.mtllibs?.length){
         for(const lib of raw.mtllibs){
           try{const bytes=await readMTL(lib);if(bytes)for(const [k,v]of parseMTLSource(new TextDecoder().decode(bytes)))if(!mtlMap.has(k))mtlMap.set(k,v);}catch{}
         }
@@ -47607,6 +47633,49 @@ function FramePolygonKernel(d){
     async function componentSnapshot(list){
       const value=FrameHash.openSnapshot(snapshot());if(elementMode==='object')return FrameHash.snapshot(value);const rows=[];for(const n of list){const mesh=scene.meshes.find(m=>m.hashId===n.nativeHash);if(!mesh)continue;let ids=[];if(elementMode==='polygon'){const token=await capturePolygonSelection(n.nativeHash),set=token&&polygonSet(token);if(set){try{const bits=new Uint32Array((await nativeReadGPU(renderer,set.resource,set.count)).buffer);for(let f=0;f<mesh.triangleCount;f++)if(bits[f>>5]>>>(f&31)&1)ids.push(f);}finally{polygonResources.delete(token);releaseGPU(set.resource);}}}else{const selection=await polygonSelection(mesh);ids=elementMode==='edge'?selection.edges:selection.vertices;}if(ids.length)rows.push({hash:n.nativeHash,ids});}value.nativeComponents={mode:elementMode,area:selectionArea,pivot:componentPivot&&Array.from(componentPivot),rows};return FrameHash.snapshot(value);
     }
+    // A topology edit swaps the resident mesh. UI history holds revision IDs and
+    // restores the original GPU objects, including their component edit buffers.
+    function polygonVersionKey(hash,revision){return hash+':'+(revision||hash);}
+    function swapPolygonVersion(n,current,next){
+      const history=scene.polygonHistory??=new Map(),index=current?scene.meshes.indexOf(current):-1;
+      if(current)history.set(polygonVersionKey(n.nativeHash,current.polygonRevision),current);
+      if(next){
+        history.delete(polygonVersionKey(n.nativeHash,next.polygonRevision));
+        if(index<0){n.engineIndex=scene.meshes.length;scene.meshes.push(next);}
+        else{n.engineIndex=index;scene.meshes[index]=next;}
+      }else{
+        if(index>=0)scene.meshes.splice(index,1);
+        delete n.engineIndex;
+      }
+    }
+    function restorePolygonVersions(owners){
+      const history=scene?.polygonHistory;if(!history||scene.polygonOwners===owners)return;
+      scene.polygonOwners=owners;
+      const canonical=new Map(scene.meshes.filter(mesh=>!mesh.replicaMatrix).map(mesh=>[mesh.hashId,mesh]));let changed=false;
+      for(const n of owners){
+        if(n.type!=='mesh')continue;
+        const next=history.get(polygonVersionKey(n.nativeHash,n.polygonRevision));
+        if(!next&&!n.emptyMesh)continue;
+        const current=canonical.get(n.nativeHash);
+        if(!current&&!next)continue;
+        swapPolygonVersion(n,current,n.emptyMesh?null:next);
+        changed=true;
+      }
+      if(changed)publishTopology(renderer,[]);
+    }
+    function collectPolygonVersions(){
+      const history=scene?.polygonHistory;if(!history?.size)return;
+      const unused=new Set(history.keys());
+      for(const state of [...frameHistoryPins,...undoStack.toReversed(),...redoStack.toReversed()]){
+        const refs=FrameHash.references(state);
+        if(!Array.from(unused).some(key=>{const mesh=history.get(key);return refs.has(mesh.polygonRevision||mesh.hashId);}))continue;
+        for(const n of FrameHash.openSnapshot(state).nodes||[]){
+          if(n.type==='mesh'&&!n.emptyMesh)unused.delete(polygonVersionKey(n.nativeHash,n.polygonRevision));
+        }
+        if(!unused.size)return;
+      }
+      for(const key of unused){disposeMesh(history.get(key));history.delete(key);}
+    }
     async function polygonEdit(n,options,active=()=>true){if(n.type!=='mesh')throw Error('Use an editable polygon object');const morphBefore=await FrameMorph.topologyState(n);const hash=n.nativeHash,space=scene,mesh=scene.meshes.find(m=>m.hashId===hash),version=mesh?.version;if(!mesh)throw Error('Object has no mesh');
       const selectNewPoint=options.op==='addPoint'&&elementMode==='vertex'&&selected.has(n.id);
       function polygonHistory(){return !frameUITransaction&&(selectNewPoint||options.op==='replace'||selectionScope==='components'&&selectedMeshes.includes(mesh))?componentSnapshot(nodes.filter(q=>selected.has(q.id))):snapshot();}
@@ -47617,12 +47686,63 @@ function FramePolygonKernel(d){
         if(options.faces?.some(f=>!Number.isSafeInteger(f)||f<0||f>=mesh.triangleCount)||options.edges?.some(e=>!/^\d+:\d+$/.test(e)||e.split(':').some(v=>+v>=mesh.vertexCount)))throw Error('Invalid Line Cut selection');
         if(options.faces?.length)raw.cutFaces=options.faces;else if(options.edges?.length)raw.cutEdges=options.edges;else if(options.useSelection!==false&&elementMode==='polygon'){const token=await capturePolygonSelection(hash),set=token&&polygonSet(token);if(set){try{const bits=new Uint32Array((await nativeReadGPU(renderer,set.resource,set.count)).buffer);raw.cutFaces=[];for(let f=0;f<mesh.triangleCount;f++)if(bits[f>>5]>>(f&31)&1)raw.cutFaces.push(f);}finally{polygonResources.delete(token);releaseGPU(set.resource);}}}else if(options.useSelection!==false&&elementMode==='edge')raw.cutEdges=(await polygonSelection(mesh)).edges;
         if(options.visibleOnly)raw.visibleLines=await visiblePolygonLines(mesh,options.line);const world=objectWorld(hash),project=p=>rotatePoint(FM.point(world,p).map((v,k)=>(v-scene.center[k])*scene.scale)),origin=project([0,0,0]),matrix=[...[[1,0,0],[0,1,0],[0,0,1]].flatMap(p=>project(p).map((v,k)=>v-origin[k])),...origin],rect=canvas.getBoundingClientRect();raw.projection={matrix,rect:[rect.left,rect.top,rect.width,rect.height],offset:[orbitOffset[0]+panX,orbitOffset[1]+panY,orbitOffset[2]],orthographic:!!frameViewKind(viewIndex),zoom,focal:cameraFocal()};}
-      const masks=[];for(const t of n.tags.filter(t=>(t.kind==='material'||t.kind==='curvature')&&t.mask)){const set=polygonSet(t.mask);if(set)masks.push([t.mask,new Uint32Array((await nativeReadGPU(renderer,set.resource,set.count)).buffer)]);}const result=options.op==='replace'?{...options,vertexCount:options.vertices.length/3,triangleCount:options.indices.length/3,nativeExact:true}:await polygonWorker({...raw,...options});if(scene!==space||n.nativeHash!==hash||mesh.version!==version||!nodes.includes(n))throw Error('Geometry changed during polygon operation');if(!active())return {id:hash,changed:false};if(options.op!=='replace'&&result.vertexCount===mesh.vertexCount&&result.triangleCount===mesh.triangleCount)return {id:hash,changed:false};if(result.triangleCount===0){const before=await polygonHistory();if(!active()||scene!==space||n.nativeHash!==hash||mesh.version!==version||!nodes.includes(n))return {id:hash,changed:false};n.creationFrame=Array.from(FM.pack(objectLocal(hash)));n.creationPivot=Array.from(FM.pack(objectPivot(hash)));n.nativeHash=FrameHash.newId();for(const q of nodes)if(q.params.object===hash)q.params.object=n.nativeHash;delete n.engineIndex;n.emptyMesh=true;n.tags=n.tags.filter(t=>t.kind!=='uv'&&!t.mask);if(morphBefore)await FrameMorph.adaptPolygon(n,morphBefore,{vertices:new Float32Array(),indices:new Uint32Array()});if(!frameUITransaction)checkpoint(before);render();await selectObjects([],{objectHashes:[n.nativeHash],flash:false});return {id:n.nativeHash,changed:true,vertices:0,triangles:0};}const gpu=renderer,next=await (mesh.paged?uploadPagedAndCompute:uploadAndCompute)(gpu,{...result,...inheritCreaseSettings(mesh)}),before=await polygonHistory(),frame=FM.pack(objectLocal(hash)),pivot=FM.pack(objectPivot(hash));if(!active()||scene!==space||n.nativeHash!==hash||mesh.version!==version||!nodes.includes(n)){disposeMesh(next);return {id:hash,changed:false};}let published=false;try{n.creationPivot=Array.from(pivot);n.nativeHash=FrameHash.newId();for(const q of nodes)if(q.params.object===hash)q.params.object=n.nativeHash;n.creationFrame=Array.from(frame);next.hashId=n.nativeHash;scene.meshes.push(next);published=true;n.engineIndex=scene.meshes.length-1;n.tags=n.tags.filter(t=>t.kind!=='uv').map(t=>({...t}));for(const t of n.tags)if(t.kind==='material'||t.kind==='curvature'){t.uid=FrameHash.newId();if(t.mask){const bits=masks.find(([token])=>token===t.mask)?.[1];if(bits){const words=new Uint32Array(Math.ceil(result.triangleCount/32));for(let f=0;f<result.triangleCount;f++){const source=result.sourceFaces[f];if(source>=0&&(bits[source>>5]>>(source&31)&1))words[f>>5]|=1<<(f&31);}const token=FrameHash.newId(),buffer=makeGPUBuffer(gpu.device,{size:Math.max(4,words.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});gpu.device.queue.writeBuffer(buffer,0,words);setPolygonRecord(token,buffer,Math.ceil(result.triangleCount/8));t.mask=token;}}}
-
-        if(result.uv){const uid=FrameHash.newId();putAppearance(uid,'uv',FrameHash.T.float32,uploadImportedUV(gpu,next,result.uv));n.tags.push({uid,kind:'uv',params:{}});}publishTopology(gpu,[]);if(morphBefore)await FrameMorph.adaptPolygon(n,morphBefore,{vertices:result.vertices,indices:result.indices});if(!frameUITransaction)checkpoint(before);render();
-        if(selectNewPoint&&elementMode==='vertex')await polygonSelect(next,'vertex',[result.createdVertex]);
-        else await selectObjects([n.engineIndex],{objectHashes:[n.nativeHash],flash:false});
-        return {id:n.nativeHash,changed:true,vertices:result.vertexCount,triangles:result.triangleCount,createdVertex:result.createdVertex};}catch(error){if(!published)disposeMesh(next);throw error;}}
+      const masks=new Map();
+      for(const tag of n.tags){
+        if(!tag.mask||masks.has(tag.mask)||(tag.kind!=='material'&&tag.kind!=='curvature'))continue;
+        const set=polygonSet(tag.mask);
+        if(set)masks.set(tag.mask,new Uint32Array((await nativeReadGPU(renderer,set.resource,set.count)).buffer));
+      }
+      const result=options.op==='replace'?{...options,vertexCount:options.vertices.length/3,triangleCount:options.indices.length/3,nativeExact:true}:await polygonWorker({...raw,...options});
+      const current=()=>scene===space&&space.meshes.includes(mesh)&&n.nativeHash===hash&&mesh.version===version&&nodes.includes(n);
+      if(!current())throw Error('Geometry changed during polygon operation');
+      if(!active()||options.op!=='replace'&&result.vertexCount===mesh.vertexCount&&result.triangleCount===mesh.triangleCount)return {id:hash,changed:false};
+      const gpu=renderer,before=await polygonHistory(),staged=[];
+      let next=null,published=false;
+      frameHistoryPins.add(before);
+      try{
+        if(result.triangleCount){
+          const input={...result,...inheritCreaseSettings(mesh)};
+          next=mesh.paged?await uploadPagedAndCompute(gpu,input,mesh.partOptions||{}):await uploadAndCompute(gpu,input);
+        }
+        if(!active()||!current())return {id:hash,changed:false};
+        const pivot=Array.from(FM.pack(objectPivot(hash)));
+        const tags=n.tags.filter(t=>t.kind!=='uv'&&(next||!t.mask)).map(tag=>{
+          const bits=masks.get(tag.mask);if(!bits)return tag;
+          const words=new Uint32Array(Math.ceil(result.triangleCount/32));
+          for(let f=0;f<result.triangleCount;f++){
+            const source=result.sourceFaces[f];
+            if(source>=0&&((bits[source>>>5]>>>(source&31))&1))words[f>>>5]|=1<<(f&31);
+          }
+          const mask=FrameHash.newId(),buffer=makeGPUBuffer(gpu.device,{size:Math.max(4,words.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
+          staged.push({resource:buffer,install:()=>setPolygonRecord(mask,buffer,Math.ceil(result.triangleCount/8))});
+          gpu.device.queue.writeBuffer(buffer,0,words);
+          return {...tag,mask};
+        });
+        if(next&&result.uv){
+          const uid=FrameHash.newId(),uv=uploadImportedUV(gpu,next,result.uv);
+          staged.push({resource:uv.resource,install:()=>putAppearance(uid,'uv',FrameHash.T.float32,uv)});
+          tags.push({uid,kind:'uv',params:{}});
+        }
+        if(next){
+          next.hashId=hash;next.polygonRevision=FrameHash.newId();next.version=(mesh.version||0)+1;
+          n.polygonRevision=next.polygonRevision;delete n.emptyMesh;
+        }else{delete n.polygonRevision;n.emptyMesh=true;}
+        n.creationFrame=Array.from(FM.pack(objectLocal(hash)));n.creationPivot=pivot;n.tags=tags;
+        swapPolygonVersion(n,mesh,next);
+        for(const item of staged)item.install();
+        published=true;publishTopology(gpu,[]);
+        if(morphBefore)await FrameMorph.adaptPolygon(n,morphBefore,result);
+        if(!frameUITransaction)checkpoint(before);
+        render();
+        if(next&&selectNewPoint&&elementMode==='vertex')await polygonSelect(next,'vertex',[result.createdVertex]);
+        else await selectObjects(next?[n.engineIndex]:[],{objectHashes:[hash],flash:false});
+        return {id:hash,changed:true,vertices:result.vertexCount,triangles:result.triangleCount,createdVertex:result.createdVertex};
+      }catch(error){if(published)restore(before);throw error;}
+      finally{
+        frameHistoryPins.delete(before);
+        if(!published){if(next)disposeMesh(next);for(const item of staged)releaseGPU(item.resource);}
+      }
+    }
     async function deletePolygonComponents(){
       const rows=[];for(const mesh of currentSelectionMeshes()){const n=frameNodeByHash(mesh.hashId);if(!n||n.type!=='mesh')continue;let selection={vertices:[],edges:[],faces:[]};if(elementMode==='polygon'){const token=await capturePolygonSelection(mesh.hashId),set=token&&polygonSet(token);if(set){try{const bits=new Uint32Array((await nativeReadGPU(renderer,set.resource,set.count)).buffer);for(let f=0;f<mesh.triangleCount;f++)if(bits[f>>5]>>(f&31)&1)selection.faces.push(f);}finally{polygonResources.delete(token);releaseGPU(set.resource);}}}else selection={...selection,...await polygonSelection(mesh)};if(selection.vertices.length||selection.edges.length||selection.faces.length)rows.push({n,options:{op:'delete',mode:elementMode,...selection}});}
       if(!rows.length)return;const before=FrameHash.snapshot({...FrameHash.openSnapshot(snapshot()),nativeComponents:{mode:elementMode,area:selectionArea,pivot:componentPivot&&Array.from(componentPivot),rows:rows.map(({n,options})=>({hash:n.nativeHash,ids:options[elementMode==='vertex'?'vertices':elementMode==='edge'?'edges':'faces']}))}});frameHistoryPins.add(before);frameUITransaction++;try{for(const row of rows)await polygonEdit(row.n,row.options);checkpoint(before);}catch(error){restore(before);throw error;}finally{frameUITransaction--;frameHistoryPins.delete(before);}
@@ -48169,7 +48289,7 @@ function FramePolygonKernel(d){
       register('curves.inspect','Inspect open Curves channels, dependency plot mode (time, 2d or 3d surface), axis assignment and computed surface triangulation.',obj({}),true,()=>{const c=frameCurves,raw=c.open?frameCurvesChannels():[],channels=raw.map((ch,index)=>({index,id:ch.id,label:frameCurvesChannelLabel(ch),path:ch.path,axis:ch.axis,readOnly:!!ch.readOnly,unit:ch.unit||null}));const dep=c.open&&c.mode!=='time'?frameCurvesDependencyData(raw,c.mode):null;return {open:!!c.open,mode:c.mode||'time',xAxis:frameCurvesXAxis(raw)||null,channels,axes:dep?.axes||null,labels:dep?.labels||null,samples:dep?.points.length??0,triangles:dep?.triangles.length??0,bounds:dep?.bounds||null};});
       register('curves.view','Open or close Curves and switch between Time, 2D Y(X) curve and 3D Z(X,Y) surface dependency modes.',obj({open:bool,mode:choice('time','2d','3d'),axes:array(integer,3),fit:bool}),false,a=>{const c=frameCurves;if(a.open===false){frameShowCurves(false);return {open:false,mode:'time'};}if(a.open===true&&!c.open)frameShowCurves(true);const chs=c.open?frameCurvesChannels():[];if(a.mode==='2d'&&chs.length<2)fail('INVALID_ARGUMENT','2D dependency view requires at least 2 open Curves channels');if(a.mode==='3d'&&chs.length<3)fail('INVALID_ARGUMENT','3D surface dependency view requires at least 3 open Curves channels');if(a.axes){if(a.axes.some(i=>i<0||i>=chs.length)||new Set(a.axes).size!==a.axes.length)fail('INVALID_ARGUMENT','Choose distinct valid channel indices for axes');c.depAxes=a.axes.slice();}if(a.mode){c.mode=a.mode;c.depView=null;c.depHover=null;}if(a.fit){c.depView=null;c.depOrbit={yaw:-.68,pitch:.48,zoom:1,panX:0,panY:0};if(c.mode==='time')frameCurvesFit();}if(c.open){framePaintCurves();}const dep=c.open&&c.mode!=='time'?frameCurvesDependencyData(frameCurvesChannels(),c.mode):null;return {open:!!c.open,mode:c.mode,axes:dep?.axes||null,samples:dep?.points.length??0,triangles:dep?.triangles.length??0};});
       const resolve=ref=>frameNodeByReference(ref)||fail('NOT_FOUND','Object not found: '+ref),refs=ids=>ids.map(resolve),copy=v=>structuredClone(v),meshOf=n=>scene.meshes.find(m=>m.hashId===n.nativeHash);
-      async function settle(allowGesture=false){await api.ready;await historySerial;await FramePlugins.loadUsed();await objectActionQueue;await clipboardSerial;await FrameMorph.flush();if(canvas.dataset.ready==='error'||!scene)fail('NOT_READY',canvas.dataset.operationError||'WebGPU is unavailable');await loadLibraryObjects();let pending;do{pending=selectionPending;await pending;await selectionQueue;}while(pending!==selectionPending);await gizmoSession?.completion;await editSerial;await appearanceQueue;if(allowGesture){if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF);gizmoRAF=0;if(gizmoSession&&!gizmoSession.ending)applyGizmoEvent(gizmoSession,gizmoSession.event);}await editSerial;flushTransform();}await FrameMorph.flush();if(api.transforming||heldPointers.size||boxDrag||drag){if(allowGesture)return;fail('BUSY','Finish the active editor gesture first');}let click;do{click=polygonClick;await click;}while(click!==polygonClick);await loopSerial;await FrameFileSources.flush();await FrameGeometry.flush();await FrameSpline.flush();await replicaQueue;await animationSerial;await FramePlugins.flush();for(const n of nodes)if(n.type==='mesh'&&n.tags.some(t=>t.kind==='morph'&&t.params.mode==='Solve'))await FrameMorph.apply(n);await selectionQueue;await editSerial;await appearanceQueue;await measureQueue;for(const m of scene?.meshes||[])if(m.fastPatch&&(m.fastPatch.normalTask||m.fastPatch.boundsDirty))await refreshFastPatchBounds(m);await flushCreasePolicies();const started=performance.now();while(wheelBusy||pendingWheel){if(performance.now()-started>30000)fail('BUSY','Navigation has not settled');await new Promise(requestAnimationFrame);}}
+      async function settle(allowGesture=false){await api.ready;await historySerial;await FramePlugins.loadUsed();await objectActionQueue;await api.pendingTextureDrops;await clipboardSerial;await FrameMorph.flush();if(canvas.dataset.ready==='error'||!scene)fail('NOT_READY',canvas.dataset.operationError||'WebGPU is unavailable');await loadLibraryObjects();let pending;do{pending=selectionPending;await pending;await selectionQueue;}while(pending!==selectionPending);await gizmoSession?.completion;await editSerial;await appearanceQueue;if(allowGesture){if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF);gizmoRAF=0;if(gizmoSession&&!gizmoSession.ending)applyGizmoEvent(gizmoSession,gizmoSession.event);}await editSerial;flushTransform();}await FrameMorph.flush();if(api.transforming||heldPointers.size||boxDrag||drag){if(allowGesture)return;fail('BUSY','Finish the active editor gesture first');}let click;do{click=polygonClick;await click;}while(click!==polygonClick);await loopSerial;await FrameFileSources.flush();await FrameGeometry.flush();await FrameSpline.flush();await replicaQueue;await animationSerial;await FramePlugins.flush();for(const n of nodes)if(n.type==='mesh'&&n.tags.some(t=>t.kind==='morph'&&t.params.mode==='Solve'))await FrameMorph.apply(n);await selectionQueue;await editSerial;await appearanceQueue;await measureQueue;for(const m of scene?.meshes||[])if(m.fastPatch&&(m.fastPatch.normalTask||m.fastPatch.boundsDirty))await refreshFastPatchBounds(m);await flushCreasePolicies();const started=performance.now();while(wheelBusy||pendingWheel){if(performance.now()-started>30000)fail('BUSY','Navigation has not settled');await new Promise(requestAnimationFrame);}}
       function describe(n,inspection=null){inspection=inspection?.meshes?inspection:null;const m=inspection?inspection.meshes.get(n.nativeHash)?.[0]:meshOf(n),fullLod=m?.fastPatch?.lods?.get(m.fastPatch.fullLod),state=FrameSpline.states.get(n.id),d=n.splineData||state?.data;return {id:n.id,hash:n.nativeHash||null,type:n.type,name:n.name,buildError:n.fileError||n.splineError||null,...n.type==='instance'&&n.params.file?{file:FrameFileSources.state(n)}:{},parent:node(n.parent)?.nativeHash||n.parent,visible:n.visible,enabled:n.enabled,selected:selected.has(n.id),editable:n.type==='mesh'||FrameSpline.isEditable(n),sources:nativeInputHashes(n,inspection?.children),params:copy(n.params),evaluation:state?.report?{report:copy(state.report),empty:!!state.empty}:null,matrix:n.nativeHash?Array.from(FM.pack(objectLocal(n.nativeHash))):null,pivot:n.nativeHash?Array.from(FM.pack(objectPivot(n.nativeHash,inspection))):null,worldMatrix:n.nativeHash?Array.from(objectWorld(n.nativeHash)):null,bounds:n.nativeHash?nodeBounds(n.nativeHash,inspection):null,mesh:m?{vertices:fullLod?fullLod.vertexCount:m.vertexCount,triangles:fullLod?fullLod.triangleCount:m.triangleCount,storage:m.paged?'texture':'buffer',generated:!!(m.splineGenerated||m.plantGeometryKey),visible:m.frameVisible!==false}:null,spline:d?{vertices:Object.keys(d.vertices).length,segments:Object.keys(d.segments).length,cells:state?.report?.cells??null}:null,tags:copy(n.tags),...n.ignoredAuthoring?{ignored:{plugin:n.ignoredAuthoring.plugin?{id:n.ignoredAuthoring.plugin.id,type:n.ignoredAuthoring.plugin.type,referencesUnresolved:!!n.ignoredAuthoring.pluginReferencesUnresolved}:null,tags:n.ignoredAuthoring.tags.map(t=>({uid:t.uid||null,kind:t.kind,referencesUnresolved:!!t.referencesUnresolved})),animationPaths:n.ignoredAuthoring.animation.map(row=>row[0])}}:{}};}
       function inspectionIndex(){const index=boundsOwnerIndex();index.children=new Map();for(const n of nodes){let list=index.children.get(n.parent);if(!list)index.children.set(n.parent,list=[]);list.push(n);}return index;}
       function describeMany(list){const inspection=inspectionIndex();return list.map(n=>describe(n,inspection));}
@@ -49084,7 +49204,7 @@ function FramePolygonKernel(d){
           const f=subset[i],tri=dst[i],o=f*6;
           out[o]=tri[0][0];out[o+1]=tri[0][1];out[o+2]=tri[1][0];out[o+3]=tri[1][1];out[o+4]=tri[2][0];out[o+5]=tri[2][1];
         }
-        commit(()=>{setMeshUV(n.nativeHash,out);});
+        if(!out.every((value,i)=>value===uv[i]))commit(()=>{setMeshUV(n.nativeHash,out);});
         await settle();FrameUVWindow.refresh(n.nativeHash);
         const allLoops=[];for(let f=0;f<T;f++){const o=f*6;allLoops.push([[out[o],out[o+1]],[out[o+2],out[o+3]],[out[o+4],out[o+5]]]);}
         return {id:n.nativeHash,domain:'mesh',transformed:subset.length,...uvComputeStats(allLoops)};
@@ -49147,8 +49267,8 @@ function FramePolygonKernel(d){
       register('spline.outline','Offset segments whose two endpoints are selected, or explicitly supplied cubic segments, on a Float64 worker with one Undo transaction.',required(obj({id:str,distance:num,segments:array(str,200000),inner:bool}),'id','distance'),false,async a=>FrameGeometry.outline(resolve(a.id),a.distance,a.segments,a.inner));
       register('spline.lineCut','Cut editable cubic splines with a finite screen polyline, preserving curves and connecting intersections inside filled cells in one Undo. Explicit segments restrict subdivision to those edges. Set useSelection to false to cut across the editable surface.',required(obj({id:str,line:{...array({...array(num,2),minItems:2},1000),minItems:2},visibleOnly:bool,useSelection:bool,segments:array(str,200000)}),'id','line'),false,async a=>{const owner=resolve(a.id),n=FrameSpline.sourceNode(owner)||owner;if(!FrameSpline.isEditable(n))fail('UNSUPPORTED','Choose an editable spline or one Spline Patch source');if(a.segments?.some(id=>!n.splineData.segments[id]))fail('INVALID_ARGUMENT','Unknown spline segment');const result=await cutSpline(owner,a.line,a.visibleOnly??true,a.segments,a.useSelection??true);await settle();return result;});
       register('mesh.inspect','Read explicit native vertex/triangle IDs and positions (up to 32 MiB). Topology reports exact-position welded incidence, raw dihedral angles and the applicable crease policy. An optional angle override is only for polygons.',required(obj({id:str,vertices:array(integer,10000),faces:array(integer,10000),topology:bool,angle:{...num,minimum:0,maximum:180}}),'id'),true,async a=>{
-        const started=performance.now(),n=resolve(a.id),mesh=meshOf(n);if(!mesh)fail('UNSUPPORTED','Object has no mesh');if((mesh.vertexCount*3+mesh.count)*4>32*1024*1024||a.topology&&mesh.triangleCount>100000)fail('LIMIT','Inspection exceeds bounded readback/topology limits');if(a.vertices?.some(v=>v>=mesh.vertexCount)||a.faces?.some(f=>f>=mesh.triangleCount))fail('INVALID_ARGUMENT','IDs must address the current mesh');if(!a.vertices&&!a.faces&&(mesh.vertexCount>10000||mesh.triangleCount>10000))fail('LIMIT','Request explicit IDs for large meshes');
-        const raw=await readGeometry(mesh),p=raw.vertices,ix=raw.indices,vertices=a.vertices||(!a.faces?Array.from({length:mesh.vertexCount},(_,i)=>i):[]),faces=a.faces||(!a.vertices?Array.from({length:mesh.triangleCount},(_,i)=>i):[]),point=i=>Array.from(p.subarray(i*3,i*3+3)),result={id:n.nativeHash,vertices:vertices.map(id=>({id,position:point(id)})),faces:faces.map(id=>({id,vertices:Array.from(ix.subarray(id*3,id*3+3))})),vertexCount:mesh.vertexCount,triangleCount:mesh.triangleCount};
+        const started=performance.now(),n=resolve(a.id),mesh=meshOf(n)||(n.emptyMesh?{vertexCount:0,triangleCount:0,count:0}:null);if(!mesh)fail('UNSUPPORTED','Object has no mesh');if((mesh.vertexCount*3+mesh.count)*4>32*1024*1024||a.topology&&mesh.triangleCount>100000)fail('LIMIT','Inspection exceeds bounded readback/topology limits');if(a.vertices?.some(v=>v>=mesh.vertexCount)||a.faces?.some(f=>f>=mesh.triangleCount))fail('INVALID_ARGUMENT','IDs must address the current mesh');if(!a.vertices&&!a.faces&&(mesh.vertexCount>10000||mesh.triangleCount>10000))fail('LIMIT','Request explicit IDs for large meshes');
+        const raw=n.emptyMesh?{vertices:[],indices:[]}:await readGeometry(mesh),p=raw.vertices,ix=raw.indices,vertices=a.vertices||(!a.faces?Array.from({length:mesh.vertexCount},(_,i)=>i):[]),faces=a.faces||(!a.vertices?Array.from({length:mesh.triangleCount},(_,i)=>i):[]),point=i=>Array.from(p.subarray(i*3,i*3+3)),result={id:n.nativeHash,vertices:vertices.map(id=>({id,position:point(id)})),faces:faces.map(id=>({id,vertices:Array.from(ix.subarray(id*3,id*3+3))})),vertexCount:mesh.vertexCount,triangleCount:mesh.triangleCount};
         if(a.topology){const patch=n.type==='spline_patch'||mesh.creasePolicy===2;if(patch&&a.angle!==undefined)fail('UNSUPPORTED','Spline Patch creases use cross tangents, not an angle');const threshold=patch?null:a.angle??framePolygonCreaseAngle(n),aliases=[],pool=new Map(),edges=new Map(),normals=[],degenerate=[],boundary=[],nonmanifold=[],creases=[];let volume=0,maxAngle=0;for(let i=0;i<mesh.vertexCount;i++){const key=point(i).join(':');if(!pool.has(key))pool.set(key,i);aliases[i]=pool.get(key);}const patchEdges=new Set(),hard=patch?mesh.patchHardEdges:null;if(hard)for(let i=0;i<hard.length;i+=2){const a=aliases[hard[i]],b=aliases[hard[i+1]];patchEdges.add(Math.min(a,b)+':'+Math.max(a,b));}for(let f=0;f<mesh.triangleCount;f++){const ids=Array.from(ix.subarray(f*3,f*3+3)),P=ids.map(point),A=FM.sub(P[1],P[0]),B=FM.sub(P[2],P[0]),N=FM.cross(A,B),length=Math.hypot(...N);normals[f]=length?N.map(v=>v/length):[0,0,0];if(!length)degenerate.push(f);volume+=FM.dot(P[0],FM.cross(P[1],P[2]))/6;for(let k=0;k<3;k++){const x=aliases[ids[k]],y=aliases[ids[(k+1)%3]],key=Math.min(x,y)+':'+Math.max(x,y);if(!edges.has(key))edges.set(key,{vertices:[Math.min(x,y),Math.max(x,y)],faces:[],directions:[]});const e=edges.get(key);e.faces.push(f);e.directions.push(x<y?1:-1);}}let orientationWarnings=0;for(const e of edges.values()){if(e.faces.length===1)boundary.push(e.vertices);else if(e.faces.length!==2)nonmanifold.push(e.vertices);else{if(e.directions[0]===e.directions[1])orientationWarnings++;const angle=Math.acos(Math.max(-1,Math.min(1,FM.dot(normals[e.faces[0]],normals[e.faces[1]]))))*180/Math.PI;maxAngle=Math.max(maxAngle,angle);if(patch?patchEdges.has(e.vertices.join(':')):angle>threshold)creases.push({vertices:e.vertices,faces:e.faces,angle});}}result.topology={uniqueVertices:pool.size,edges:edges.size,boundary,nonmanifold,orientationWarnings,degenerate,creases,maxAngle,signedVolume:volume,angle:threshold,creaseMethod:patch?'cross-tangents':'dihedral'};}result.completedMs=performance.now()-started;return result;
       });
       register('mesh.replace','Replace an editable polygon mesh through native topology publication and one Undo. sourceFaces maps each new triangle to its old material selection; -1 is unassigned. Existing UV requires explicit new corner UVs. Morph owners reject.',required(obj({id:str,vertices:array(num,750000),indices:array(integer,1500000),sourceFaces:array({type:'integer',minimum:-1},500000),uv:array(num,3000000)}),'id','vertices','indices'),false,async a=>{
@@ -49489,7 +49609,7 @@ function FramePolygonKernel(d){
       publishTopology(renderer,[]);syncPoseWorld();await frameSelectEngineObjects();draw(true);
       return {id:created.id,hash:created.nativeHash,name:created.name,vertices:mesh.vertexCount,triangles:mesh.triangleCount};
     }
-    const api={publishPluginMesh,dropCurvature,syncCurvature,waitCurvSettle,curvatureReadoutText,curvDefaultDeviation,bakeCurvConversion,dropQuadPatch,syncQuadPatch,waitQuadPatchSettle,bakeQuadPatchConversion,quadPatchStatus,setQuadPatch,ensureSourceSurfaceGPU,readMeshSurfacePrediction,captureSelectedFaces,readMeshUV,previewMeshReplace,restorePreviewMesh,polygonEdit,bendAdmission:()=>({reason:null}),setMeshCreaseAngle:(hash,angle)=>{const n=frameNodeByHash(hash);if(!framePolygonCreaseType(n?.type)||!scene)return;const owned=m=>m?.hashId===hash&&!m.replicaMatrix&&!m.replicaSource,candidate=scene.meshes[n.engineIndex],m=owned(candidate)?candidate:scene.meshes.find(owned);if(m)setPolygonCreaseAngle(m,angle);},get restoringSplines(){return splineLoadBatch;},get nativeLoading(){return splineLoadBatch||splineLoadFinalizing;},pluginCameraWGSL:CAMERA_RELATIVE_WGSL,materialHistoryReferences,snapshotComponents:()=>componentSnapshot(nodes.filter(n=>selected.has(n.id))),restoreComponents,animationFlush:async()=>{await animationSerial;await FrameMorph.flush();await FrameSpline.flush();},noteSplineTopology:(hash,edges)=>splineMaterialOrigins.set(hash,new Map([...edges].map(([a,b])=>[b,a]))),invertSelection,get polygonNavigation(){return !!polygonClickGesture;},bakeLibrary,cancelPolygonTool:()=>{if(polygonTools.mode){endPolygonTool();renderAttributes();}},polygonSelection:hash=>polygonSelection(scene.meshes.find(m=>m.hashId===hash)),splineDelta:(m,from,to)=>FM.mul(FM.inv(objectWorld(to)),FM.mul(FM.mul(objectWorld(from),m),FM.mul(FM.inv(objectWorld(from)),objectWorld(to)))),connectMeshes,connectReplicas,bakeCloner,unpackInstance,loadFileSource,retireFileSource,polygonTool,polygonAttributes,requestLibrary,loadLibraryObjects,instanceCreationFrame,orientEmptySpline:hash=>{const frame=FM.unpack(splineCreationFrame(true)),world=objectWorld(hash),parent=nativeValue(hash,'parent')?.[0];const pivot=splineCreationPivot(FM.pack(frame));frame.set(world.slice(12,15),12);putFrame(hash,'matrix',parent?FM.mul(FM.inv(objectWorld(parent)),frame):frame);putFrame(hash,'pivot',FM.unpack(pivot));FrameAuthorData.changed();syncPoseWorld();},copySelection,pasteSelection,morphInvalidate:hash=>{const state=morphStates.get(hash);if(state)state.signature=null;},duplicateRows,animationVertex,animationSelection,get animationQueue(){return animationSerial;},get replicaQueue(){return replicaQueue;},morphReferenceData,morphEnsure,morphReference,morphCapture,morphApply,syncReplicas,prepareBooleanReplicas,flushReplicaPublication,animationTransform,animationFinish,duplicateSelection,bakeBooleanMaterials,readGeometry,readUV,setMeshUV,prepareRecognitionRemainder,evaluateBoolean,evaluateUnite,packLocalPivot:hash=>Array.from(FM.pack(objectPivot(hash))),packLocalFrame:hash=>Array.from(FM.pack(objectLocal(hash))),renderStart,renderStop,renderState,renderStatus,renderExport,resumeCameraRender,cameraSettingsChanged,viewRendering:i=>pathTracerWantsDisplay(i),reserveUIUndo,installSplineSurface,installFastPatch,updateFastPatchInPlace,ensureFastPatchFullLOD,refreshFastPatchBounds,fastPatchTopoKey,fastPatchSubdivKey,compileFastPatchTopology,patchPreviewEligible,installPatchPreview,clearPatchPreview,setSplineDisplay,visibleSplinePoints,previewSplineData,removeSpline,updateSplineVisibility,splinePivotInFrame:(source,target)=>Array.from(FM.rigid(FM.mul(FM.inv(objectWorld(target)),FM.mul(objectWorld(source),objectPivot(source))))),splineInFrame,splineOccurrenceInFrame,splineOccurrencePivot,splineOccurrenceFrame,splineLocalFrame,splinePlanePoint,hitSpline,projectSplinePoint,refreshSplineSelection,focusSpline,focusSelection,cameraPlacement,pluginSnapshot,pluginAuthoringStamp,pluginPrepareAccuracy,pluginDisplayed,preparePluginViewport,startViewTransform,clearMotionSelection,get quantizing(){return quantize;},get dragOperation(){return lastGizmoOperation;},setSplineError,get splineDisplays(){return splineDisplays;},splineDisplaysForData:data=>splineDisplayLookup.get(data),splineCreationFrame,splineCreationPivot,initializeSplineCreation,hoverSplineAt,splineSnapPoint,infinitePlacement,initializeLight,setUVEditing,get uvEditing(){return uvEditing;},get navigationMenuSuppressed(){return navigationMenuSuppressed;},syncLights,materialDropTarget,noteUIUndo:()=>{releaseRedo();return ++transformSequence;},uiFrames:()=>poseObjects().map(o=>({hash:o.hash,navigation:cameraNavigationRevisions.get(o.hash)||0,matrix:o.matrix&&Array.from(o.matrix),pivot:o.pivot&&Array.from(o.pivot),projection:o.projection&&Array.from(o.projection)})),restoreUIFrames:(values,pivot)=>{componentPivot=pivot?Float64Array.from(pivot):null;if(!values||!scene)return;poseRecordCache=null;const owners=new Set(poseObjects().map(o=>o.hash));for(const o of values)if(owners.has(o.hash))for(const field of ['matrix','pivot','projection']){if(o[field])nativePut(scene.records,o.hash,field,FrameHash.T.float64,Float64Array.from(o[field]));else scene.records.delete(FrameHash.address(o.hash,field));}syncPoseWorld();notifyTransformUI();draw();},syncMaterials,beginSplineRecordBatch,capturePolygonSelection,restorePolygonSelection,selectMaterialPolygons,emptyMaterialMasks,copyPolygonSet,selectionName:uid=>nativeValue(uid,'name'),get materialQueue(){return appearanceQueue;},start,draw,setView,layoutChanged,setViewerMode,selectObjects,setVisibility,selectConnected,undoEdit:()=>requestHistory(true),saveHash,saveSTL,savePLY,saveVTK,save3MF,saveGLB,loadHash,syncObjects:syncNativeObjects,
+    const api={restorePolygonVersions,collectPolygonVersions,publishPluginMesh,dropCurvature,syncCurvature,waitCurvSettle,curvatureReadoutText,curvDefaultDeviation,bakeCurvConversion,dropQuadPatch,syncQuadPatch,waitQuadPatchSettle,bakeQuadPatchConversion,quadPatchStatus,setQuadPatch,ensureSourceSurfaceGPU,readMeshSurfacePrediction,captureSelectedFaces,readMeshUV,previewMeshReplace,restorePreviewMesh,polygonEdit,bendAdmission:()=>({reason:null}),setMeshCreaseAngle:(hash,angle)=>{const n=frameNodeByHash(hash);if(!framePolygonCreaseType(n?.type)||!scene)return;const owned=m=>m?.hashId===hash&&!m.replicaMatrix&&!m.replicaSource,candidate=scene.meshes[n.engineIndex],m=owned(candidate)?candidate:scene.meshes.find(owned);if(m)setPolygonCreaseAngle(m,angle);},get restoringSplines(){return splineLoadBatch;},get nativeLoading(){return splineLoadBatch||splineLoadFinalizing;},pluginCameraWGSL:CAMERA_RELATIVE_WGSL,materialHistoryReferences,snapshotComponents:()=>componentSnapshot(nodes.filter(n=>selected.has(n.id))),restoreComponents,animationFlush:async()=>{await animationSerial;await FrameMorph.flush();await FrameSpline.flush();},noteSplineTopology:(hash,edges)=>splineMaterialOrigins.set(hash,new Map([...edges].map(([a,b])=>[b,a]))),invertSelection,get polygonNavigation(){return !!polygonClickGesture;},bakeLibrary,cancelPolygonTool:()=>{if(polygonTools.mode){endPolygonTool();renderAttributes();}},polygonSelection:hash=>polygonSelection(scene.meshes.find(m=>m.hashId===hash)),splineDelta:(m,from,to)=>FM.mul(FM.inv(objectWorld(to)),FM.mul(FM.mul(objectWorld(from),m),FM.mul(FM.inv(objectWorld(from)),objectWorld(to)))),connectMeshes,connectReplicas,bakeCloner,unpackInstance,loadFileSource,retireFileSource,polygonTool,polygonAttributes,requestLibrary,loadLibraryObjects,instanceCreationFrame,orientEmptySpline:hash=>{const frame=FM.unpack(splineCreationFrame(true)),world=objectWorld(hash),parent=nativeValue(hash,'parent')?.[0];const pivot=splineCreationPivot(FM.pack(frame));frame.set(world.slice(12,15),12);putFrame(hash,'matrix',parent?FM.mul(FM.inv(objectWorld(parent)),frame):frame);putFrame(hash,'pivot',FM.unpack(pivot));FrameAuthorData.changed();syncPoseWorld();},copySelection,pasteSelection,morphInvalidate:hash=>{const state=morphStates.get(hash);if(state)state.signature=null;},duplicateRows,animationVertex,animationSelection,get animationQueue(){return animationSerial;},get replicaQueue(){return replicaQueue;},morphReferenceData,morphEnsure,morphReference,morphCapture,morphApply,syncReplicas,prepareBooleanReplicas,flushReplicaPublication,animationTransform,animationFinish,duplicateSelection,bakeBooleanMaterials,readGeometry,readUV,setMeshUV,prepareRecognitionRemainder,evaluateBoolean,evaluateUnite,packLocalPivot:hash=>Array.from(FM.pack(objectPivot(hash))),packLocalFrame:hash=>Array.from(FM.pack(objectLocal(hash))),renderStart,renderStop,renderState,renderStatus,renderExport,resumeCameraRender,cameraSettingsChanged,viewRendering:i=>pathTracerWantsDisplay(i),reserveUIUndo,installSplineSurface,installFastPatch,updateFastPatchInPlace,ensureFastPatchFullLOD,refreshFastPatchBounds,fastPatchTopoKey,fastPatchSubdivKey,compileFastPatchTopology,patchPreviewEligible,installPatchPreview,clearPatchPreview,setSplineDisplay,visibleSplinePoints,previewSplineData,removeSpline,updateSplineVisibility,splinePivotInFrame:(source,target)=>Array.from(FM.rigid(FM.mul(FM.inv(objectWorld(target)),FM.mul(objectWorld(source),objectPivot(source))))),splineInFrame,splineOccurrenceInFrame,splineOccurrencePivot,splineOccurrenceFrame,splineLocalFrame,splinePlanePoint,hitSpline,projectSplinePoint,refreshSplineSelection,focusSpline,focusSelection,cameraPlacement,pluginSnapshot,pluginAuthoringStamp,pluginPrepareAccuracy,pluginDisplayed,preparePluginViewport,startViewTransform,clearMotionSelection,get quantizing(){return quantize;},get dragOperation(){return lastGizmoOperation;},setSplineError,get splineDisplays(){return splineDisplays;},splineDisplaysForData:data=>splineDisplayLookup.get(data),splineCreationFrame,splineCreationPivot,initializeSplineCreation,hoverSplineAt,splineSnapPoint,infinitePlacement,initializeLight,setUVEditing,get uvEditing(){return uvEditing;},get navigationMenuSuppressed(){return navigationMenuSuppressed;},syncLights,materialDropTarget,noteUIUndo:()=>{releaseRedo();return ++transformSequence;},uiFrames:()=>poseObjects().map(o=>({hash:o.hash,navigation:cameraNavigationRevisions.get(o.hash)||0,matrix:o.matrix&&Array.from(o.matrix),pivot:o.pivot&&Array.from(o.pivot),projection:o.projection&&Array.from(o.projection)})),restoreUIFrames:(values,pivot)=>{componentPivot=pivot?Float64Array.from(pivot):null;if(!values||!scene)return;poseRecordCache=null;const owners=new Set(poseObjects().map(o=>o.hash));for(const o of values)if(owners.has(o.hash))for(const field of ['matrix','pivot','projection']){if(o[field])nativePut(scene.records,o.hash,field,FrameHash.T.float64,Float64Array.from(o[field]));else scene.records.delete(FrameHash.address(o.hash,field));}syncPoseWorld();notifyTransformUI();draw();},syncMaterials,beginSplineRecordBatch,capturePolygonSelection,restorePolygonSelection,selectMaterialPolygons,emptyMaterialMasks,copyPolygonSet,selectionName:uid=>nativeValue(uid,'name'),get materialQueue(){return appearanceQueue;},start,draw,setView,layoutChanged,setViewerMode,selectObjects,setVisibility,selectConnected,undoEdit:()=>requestHistory(true),saveHash,saveSTL,savePLY,saveVTK,save3MF,saveGLB,loadHash,syncObjects:syncNativeObjects,
       pluginHistoryRecords:()=>[...metaUndo,...metaRedo].flatMap(action=>[...action.before?.objects||[],...action.after?.objects||[]].flatMap(o=>Object.values(o.authoring?.recordValues||{}))),retirePluginHistory:()=>{const stack=metaUndo.length?metaUndo:metaRedo;if(!stack.length)return false;releaseMetadataAction(stack.shift());return true;},detachInstances,pluginPivot:hash=>Array.from(objectPivot(hash)),pluginSetPivot:(hash,m)=>{putFrame(hash,'pivot',Float64Array.from(m));if(!gizmoSession&&!coreNumeric)FrameAuthorData.changed();notifyTransformUI();draw(true);},pluginMath:FM,pluginAnimationInputs,pluginSampleTransforms,pluginWorld:hash=>Array.from(objectWorld(hash)),pluginLocal:hash=>Array.from(objectLocal(hash)),pluginSetLocal:(hash,m)=>{putFrame(hash,'matrix',Float64Array.from(m));if(!gizmoSession&&!coreNumeric)FrameAuthorData.changed();syncPoseWorld();},get pluginExporting(){return !!renderExportJob;},
       pluginComponents:(hash,bounds)=>{selectionGeneration++;selectionScope='components';objectSelection=[];selectedMeshes=[];selectedMesh=null;componentPivot=null;measurementCache=coordinateCache=null;selectionBox=bounds?transformedBox(bounds,objectWorld(hash)):null;notifyTransformUI();draw(true);},
       pluginProject:p=>worldScreen(p),pluginView:()=>({index:frameViewKind(viewIndex),instance:viewIndex,shading:shadingMode,depth:renderer.depth,camera:Array.from(new Float32Array(cameraUniform(renderer.width,renderer.height))),rect:(()=>{const r=canvas.getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height};})()}),
@@ -49503,7 +49623,7 @@ function FramePolygonKernel(d){
       get viewState(){return scene?nativeCamera():null;},get selectionPivot(){return componentPivot&&Array.from(componentPivot);},
       restoreViewState:value=>{if(!scene||nativeIOBusy||drag||boxDrag||editDrag||editFinishing||selectionBusy||wheelBusy||pendingWheel)return false;const v=Array.from(value);if(v.length!==12||v.some(n=>!Number.isFinite(n))||v[2]<=0||v[11]<=0)return false;restoreCamera(v);viewStates[viewIndex]=captureCamera();deferHoverMaps();draw(true,true);return true;},
       loadFile:(file,options)=>{const p=options?.merge?mergeFile(file,options):/\.hash$/i.test(file.name)?loadHash(file,file.name):/\.(gltf|glb|3mf|svg|step|stp|dxf|obj)$/i.test(file.name)?loadGLTF(file,options):/\.(ply|vtk)$/i.test(file.name)?loadOBJ(file):runImport(file.name,()=>file.arrayBuffer());return options?.fileSource?p:p.then(result=>{frameClearImportNotice();delete canvas.dataset.operationError;return result;},error=>{if(error?.name!=='AbortError')frameImportNotice('Failed to import');throw error;});},
-      get transforming(){return !!(gizmoSession||coreNumeric||editDrag||motionDrag);},get transformState(){return coreNumeric?.display||coordinateState();},beginNumeric,applyNumeric,finishNumeric,setTransformOptions,autoPivot,rescaleScene,redoEdit:()=>requestHistory(false),
+      get pendingTextureDrops(){return frameTextureDrops;},get transforming(){return !!(gizmoSession||coreNumeric||editDrag||motionDrag);},get transformState(){return coreNumeric?.display||coordinateState();},beginNumeric,applyNumeric,finishNumeric,setTransformOptions,autoPivot,rescaleScene,redoEdit:()=>requestHistory(false),
       get gizmoState(){return publicGizmoState(lastGizmoState);},get gizmoStates(){return [...gizmoViewStates.values()].map(publicGizmoState);},get scene(){return scene;},get renderer(){return renderer;},get selectionBusy(){return selectionBusy;},
       get selectedIndices(){return scene?currentSelectionMeshes().map(mesh=>scene.meshes.indexOf(mesh)):[];},
       get idle(){return !historyRequests&&!nativeIOBusy&&!selectionBusy&&!editDrag&&!editFinishing&&!undoBusy&&!button.disabled;},
