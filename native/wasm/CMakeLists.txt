@@ -66,6 +66,7 @@ add_library(frame_geometry STATIC
     "${FRAME_SRC_DIR}/geometry/mesh_unite.cpp"
     "${FRAME_SRC_DIR}/geometry/primitives.cpp"
     "${FRAME_SRC_DIR}/geometry/procedural_plants.cpp"
+    "${FRAME_SRC_DIR}/geometry/quad_spline_patch.cpp"
     "${FRAME_SRC_DIR}/geometry/retopology.cpp"
     "${FRAME_SRC_DIR}/geometry/rmf_ribbon_plan.cpp"
     "${FRAME_SRC_DIR}/geometry/spline_edit.cpp"
@@ -119,7 +120,7 @@ endfunction()
 
 # Target A: Pure Geometry Engine WASM (Boolean, Unite, Retopo, SplinePatch, RMF-Ribbon Plan, CAD, UV, Plants)
 set(GEOM_EXPORTS
-    "['_frame_wasm_abi_version','_frame_wasm_alloc','_frame_wasm_free','_frame_wasm_last_error_ptr','_frame_wasm_last_error_len','_frame_wasm_mesh_header','_frame_wasm_mesh_free','_frame_wasm_bytes_ptr','_frame_wasm_bytes_len','_frame_wasm_bytes_free','_frame_wasm_rmf_plan_header','_frame_wasm_rmf_plan_free','_frame_wasm_boolean','_frame_wasm_unite','_frame_wasm_retopo_qem','_frame_wasm_isotropic_remesh','_frame_wasm_subdivide','_frame_wasm_taubin_smooth','_frame_wasm_plane_slice','_frame_wasm_spline_patch_eval','_frame_wasm_spline_patch_rmf_plan','_frame_wasm_param_solid_from_spl1','_frame_wasm_uv_project','_frame_wasm_procedural_plant','_frame_wasm_plant_texture_png']"
+    "['_frame_wasm_abi_version','_frame_wasm_alloc','_frame_wasm_free','_frame_wasm_last_error_ptr','_frame_wasm_last_error_len','_frame_wasm_mesh_header','_frame_wasm_mesh_free','_frame_wasm_bytes_ptr','_frame_wasm_bytes_len','_frame_wasm_bytes_free','_frame_wasm_rmf_plan_header','_frame_wasm_rmf_plan_free','_frame_wasm_boolean','_frame_wasm_unite','_frame_wasm_retopo_qem','_frame_wasm_isotropic_remesh','_frame_wasm_subdivide','_frame_wasm_taubin_smooth','_frame_wasm_plane_slice','_frame_wasm_spline_patch_eval','_frame_wasm_spline_patch_rmf_plan','_frame_wasm_quad_patch_bvh','_frame_wasm_quad_patch_bvh_bytes','_frame_wasm_quad_patch_bvh_free','_frame_wasm_quad_patch_topo','_frame_wasm_param_solid_from_spl1','_frame_wasm_uv_project','_frame_wasm_procedural_plant','_frame_wasm_plant_texture_png']"
 )
 add_executable(frame_geometry_wasm
     wasm_geometry_api.cpp
@@ -130,7 +131,7 @@ frame_configure_standalone_wasm(frame_geometry_wasm "${GEOM_EXPORTS}")
 
 # Target B: Full Geometry + Scene + 11-Format I/O WASM (+ HASH v1, STEP, GLB, STL, OBJ, 3MF, PLY, VTK, SVG, DXF)
 set(CORE_IO_EXPORTS
-    "['_frame_wasm_abi_version','_frame_wasm_alloc','_frame_wasm_free','_frame_wasm_last_error_ptr','_frame_wasm_last_error_len','_frame_wasm_mesh_header','_frame_wasm_mesh_free','_frame_wasm_bytes_ptr','_frame_wasm_bytes_len','_frame_wasm_bytes_free','_frame_wasm_rmf_plan_header','_frame_wasm_rmf_plan_free','_frame_wasm_boolean','_frame_wasm_unite','_frame_wasm_retopo_qem','_frame_wasm_isotropic_remesh','_frame_wasm_subdivide','_frame_wasm_taubin_smooth','_frame_wasm_plane_slice','_frame_wasm_spline_patch_eval','_frame_wasm_spline_patch_rmf_plan','_frame_wasm_param_solid_from_spl1','_frame_wasm_uv_project','_frame_wasm_procedural_plant','_frame_wasm_plant_texture_png','_frame_wasm_io_convert','_frame_wasm_io_import_flat','_frame_wasm_flat_scene_header','_frame_wasm_flat_scene_mesh','_frame_wasm_flat_scene_free','_frame_wasm_hash_to_share_url','_frame_wasm_share_url_to_hash','_frame_wasm_gzip_compress','_frame_wasm_gzip_decompress','_frame_wasm_hash_prepare_predict','_frame_wasm_hash_restore_predict','_frame_wasm_hash_decode_block','_frame_wasm_hash_encode_block']"
+    "['_frame_wasm_abi_version','_frame_wasm_alloc','_frame_wasm_free','_frame_wasm_last_error_ptr','_frame_wasm_last_error_len','_frame_wasm_mesh_header','_frame_wasm_mesh_free','_frame_wasm_bytes_ptr','_frame_wasm_bytes_len','_frame_wasm_bytes_free','_frame_wasm_rmf_plan_header','_frame_wasm_rmf_plan_free','_frame_wasm_boolean','_frame_wasm_unite','_frame_wasm_retopo_qem','_frame_wasm_isotropic_remesh','_frame_wasm_subdivide','_frame_wasm_taubin_smooth','_frame_wasm_plane_slice','_frame_wasm_spline_patch_eval','_frame_wasm_spline_patch_rmf_plan','_frame_wasm_quad_patch_bvh','_frame_wasm_quad_patch_bvh_bytes','_frame_wasm_quad_patch_bvh_free','_frame_wasm_quad_patch_topo','_frame_wasm_param_solid_from_spl1','_frame_wasm_uv_project','_frame_wasm_procedural_plant','_frame_wasm_plant_texture_png','_frame_wasm_io_convert','_frame_wasm_io_import_flat','_frame_wasm_flat_scene_header','_frame_wasm_flat_scene_mesh','_frame_wasm_flat_scene_free','_frame_wasm_hash_to_share_url','_frame_wasm_share_url_to_hash','_frame_wasm_gzip_compress','_frame_wasm_gzip_decompress','_frame_wasm_hash_prepare_predict','_frame_wasm_hash_restore_predict','_frame_wasm_hash_decode_block','_frame_wasm_hash_encode_block']"
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

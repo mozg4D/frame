@@ -8,6 +8,7 @@
 #include "geometry/mesh_boolean.hpp"
 #include "geometry/mesh_unite.hpp"
 #include "geometry/procedural_plants.hpp"
+#include "geometry/quad_spline_patch.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_patch.hpp"
@@ -47,9 +48,10 @@ struct RmfPlanSlot {
     WasmRmfPlanHeader header{};
 };
 
-std::unordered_map<uint32_t, std::unique_ptr<MeshSlot>>    gMeshes;
-std::unordered_map<uint32_t, std::vector<uint8_t>>         gBytes;
-std::unordered_map<uint32_t, std::unique_ptr<RmfPlanSlot>> gRmfPlans;
+std::unordered_map<uint32_t, std::unique_ptr<MeshSlot>>         gMeshes;
+std::unordered_map<uint32_t, std::vector<uint8_t>>              gBytes;
+std::unordered_map<uint32_t, std::unique_ptr<RmfPlanSlot>>      gRmfPlans;
+std::unordered_map<uint32_t, std::unique_ptr<cad::QuadPatchGpuBvh>> gQuadBvhs;
 
 inline uint32_t ptrToU32(const void* p) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
@@ -509,4 +511,146 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plant_texture_png(
         return 0u;
     }
     return storeBytesResult(std::move(png));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_quad_patch_bvh(
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni) {
+    gLastError.clear();
+    CanonicalMesh mesh{};
+    if (!buildInputMesh(pos, nv, idx, ni, 44.0f, mesh)) return 0u;
+    auto bvh = std::make_unique<cad::QuadPatchGpuBvh>();
+    std::string err;
+    if (!cad::buildQuadPatchGpuBvh(mesh, *bvh, &err)) {
+        setLastError(err.empty() ? "QuadPatch BVH build failed" : err);
+        return 0u;
+    }
+    const uint32_t handle = gNextHandle++;
+    gQuadBvhs.emplace(handle, std::move(bvh));
+    return handle;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_quad_patch_bvh_bytes(uint32_t bvhHandle) {
+    gLastError.clear();
+    const auto it = gQuadBvhs.find(bvhHandle);
+    if (it == gQuadBvhs.end() || !it->second) {
+        setLastError("Invalid QuadPatch BVH handle");
+        return 0u;
+    }
+    const cad::QuadPatchGpuBvh& bvh = *it->second;
+    const uint32_t nodeCount = static_cast<uint32_t>(bvh.nodes.size());
+    const uint32_t triCount  = static_cast<uint32_t>(bvh.tris.size());
+    const size_t nodeBytes   = static_cast<size_t>(nodeCount) * sizeof(cad::GpuBvhNode);
+    const size_t triBytes    = static_cast<size_t>(triCount) * sizeof(cad::GpuBvhTri);
+    std::vector<uint8_t> out(48u + nodeBytes + triBytes, 0u);
+    const uint32_t hdr[4] = {0x56425246u /*"FRBV"*/, 1u, nodeCount, triCount};
+    std::memcpy(out.data(), hdr, 16u);
+    const double norm[4] = {bvh.normCenter.x, bvh.normCenter.y, bvh.normCenter.z, bvh.normScale};
+    std::memcpy(out.data() + 16u, norm, 32u);
+    if (nodeBytes > 0u) std::memcpy(out.data() + 48u, bvh.nodes.data(), nodeBytes);
+    if (triBytes > 0u)  std::memcpy(out.data() + 48u + nodeBytes, bvh.tris.data(), triBytes);
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT void frame_wasm_quad_patch_bvh_free(uint32_t bvhHandle) {
+    gQuadBvhs.erase(bvhHandle);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_quad_patch_topo(
+    uint32_t bvhHandle,
+    const float* pos, uint32_t nv, const uint32_t* idx, uint32_t ni,
+    uint32_t targetCells, float creaseAngleDeg) {
+    gLastError.clear();
+    CanonicalMesh mesh{};
+    if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg > 0.0f ? creaseAngleDeg : 40.0f, mesh)) return 0u;
+
+    cad::QuadPatchGpuBvh localBvh;
+    const cad::QuadPatchGpuBvh* bvhPtr = nullptr;
+    if (bvhHandle != 0u) {
+        const auto it = gQuadBvhs.find(bvhHandle);
+        if (it != gQuadBvhs.end() && it->second && !it->second->nodes.empty()) {
+            bvhPtr = it->second.get();
+        }
+    }
+    std::string err;
+    if (!bvhPtr) {
+        if (!cad::buildQuadPatchGpuBvh(mesh, localBvh, &err)) {
+            setLastError(err.empty() ? "QuadPatch BVH build failed" : err);
+            return 0u;
+        }
+        bvhPtr = &localBvh;
+    }
+
+    cad::QuadSplinePatchParams qp{};
+    qp.targetCells    = targetCells > 0u ? targetCells : 64u;
+    qp.creaseAngleDeg = creaseAngleDeg > 0.0f ? creaseAngleDeg : 40.0f;
+    cad::QuadPatchGpuTopo topo{};
+    if (!cad::buildQuadPatchGpuTopo(mesh, *bvhPtr, qp, topo, nullptr, &err)) {
+        setLastError(err.empty() ? "QuadPatch topology build failed" : err);
+        return 0u;
+    }
+
+    const uint32_t qv = static_cast<uint32_t>(topo.posScale.size());
+    const uint32_t numSegs = static_cast<uint32_t>(topo.segs.size());
+    const uint32_t numFaces = static_cast<uint32_t>(topo.faceLoops.size());
+    const uint32_t adjCount = static_cast<uint32_t>(topo.adjData.size());
+    const uint32_t diagCount = static_cast<uint32_t>(topo.diagData.size());
+    const uint32_t incCount = static_cast<uint32_t>(topo.incSegData.size());
+    uint32_t faceLoopRefsCount = 0u;
+    for (const auto& fl : topo.faceLoops) faceLoopRefsCount += static_cast<uint32_t>(fl.size());
+
+    auto a16 = [](size_t n) -> size_t { return (n + 15u) & ~size_t(15u); };
+    const size_t bPosScale  = static_cast<size_t>(qv) * 16u;
+    const size_t bNrmLock   = static_cast<size_t>(qv) * 16u;
+    const size_t bOrigPos   = static_cast<size_t>(qv) * 16u;
+    const size_t bVertTopo  = static_cast<size_t>(qv) * sizeof(cad::GpuQuadVertTopo);
+    const size_t bVertHard  = static_cast<size_t>(qv) * sizeof(cad::GpuQuadVertHard);
+    const size_t bVertInc   = a16(static_cast<size_t>(std::max<uint32_t>(1u, qv)) * 4u);
+    const size_t bAdj       = a16(static_cast<size_t>(std::max<uint32_t>(1u, adjCount)) * 4u);
+    const size_t bDiag      = a16(static_cast<size_t>(std::max<uint32_t>(1u, diagCount)) * 4u);
+    const size_t bIncSeg    = a16(static_cast<size_t>(std::max<uint32_t>(1u, incCount)) * 4u);
+    const size_t bSegs      = static_cast<size_t>(std::max<uint32_t>(1u, numSegs)) * sizeof(cad::GpuQuadSeg);
+    const size_t bFaceSizes = a16(static_cast<size_t>(std::max<uint32_t>(1u, numFaces)) * 4u);
+    const size_t bFaceRefs  = a16(static_cast<size_t>(std::max<uint32_t>(1u, faceLoopRefsCount)) * 4u);
+
+    const size_t totalBytes = 64u + bPosScale + bNrmLock + bOrigPos + bVertTopo + bVertHard +
+                              bVertInc + bAdj + bDiag + bIncSeg + bSegs + bFaceSizes + bFaceRefs;
+    std::vector<uint8_t> out(totalBytes, 0u);
+    const uint32_t hdr[16] = {
+        0x54515246u /*"FRQT"*/, 1u,
+        qv, numSegs, numFaces,
+        topo.relaxIters, topo.ultraCoarseSmooth ? 1u : 0u,
+        adjCount, diagCount, incCount, faceLoopRefsCount, topo.proxyTris,
+        0u, 0u, 0u, 0u
+    };
+    std::memcpy(out.data(), hdr, 64u);
+
+    size_t off = 64u;
+    auto writeRaw = [&](const void* src, size_t rawBytes, size_t paddedBytes) {
+        if (rawBytes > 0u && src) std::memcpy(out.data() + off, src, rawBytes);
+        off += paddedBytes;
+    };
+    writeRaw(topo.posScale.data(),     topo.posScale.size() * 16u, bPosScale);
+    writeRaw(topo.nrmLock.data(),      topo.nrmLock.size() * 16u,  bNrmLock);
+    writeRaw(topo.origPos.data(),      topo.origPos.size() * 16u,  bOrigPos);
+    writeRaw(topo.vertTopo.data(),     topo.vertTopo.size() * sizeof(cad::GpuQuadVertTopo), bVertTopo);
+    writeRaw(topo.vertHard.data(),     topo.vertHard.size() * sizeof(cad::GpuQuadVertHard), bVertHard);
+    writeRaw(topo.vertIncCount.data(), topo.vertIncCount.size() * 4u, bVertInc);
+    writeRaw(topo.adjData.data(),      topo.adjData.size() * 4u,   bAdj);
+    writeRaw(topo.diagData.data(),     topo.diagData.size() * 4u,  bDiag);
+    writeRaw(topo.incSegData.data(),   topo.incSegData.size() * 4u, bIncSeg);
+    writeRaw(topo.segs.data(),         topo.segs.size() * sizeof(cad::GpuQuadSeg), bSegs);
+
+    std::vector<uint32_t> flSizes;
+    std::vector<uint32_t> flRefs;
+    flSizes.reserve(numFaces);
+    flRefs.reserve(faceLoopRefsCount);
+    for (const auto& fl : topo.faceLoops) {
+        flSizes.push_back(static_cast<uint32_t>(fl.size()));
+        for (const auto& r : fl) {
+            flRefs.push_back((r.segIdx << 1u) | (r.rev ? 1u : 0u));
+        }
+    }
+    writeRaw(flSizes.data(), flSizes.size() * 4u, bFaceSizes);
+    writeRaw(flRefs.data(),  flRefs.size() * 4u,  bFaceRefs);
+    return storeBytesResult(std::move(out));
 }

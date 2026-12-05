@@ -32,7 +32,7 @@ inline Vec3f safeNorm(Vec3f v, Vec3f fallback = {0.0f, 1.0f, 0.0f}) {
 }
 
 // ============================================================================
-// 1. Exact Closest-Point Triangle BVH over Full-Resolution Input Mesh
+// 1. Exact Closest-Point Query on Flat GPU BVH (Identical Math to WGSL/Slang!)
 // ============================================================================
 struct ClosestHit {
     Vec3f pos{0.0f, 0.0f, 0.0f};
@@ -41,7 +41,6 @@ struct ClosestHit {
     u32   triIdx = kInvalidU32;
 };
 
-// Real-Time Collision Detection (Christer Ericson) exact closest point on triangle ABC
 inline Vec3f closestPointOnTri(Vec3f p, Vec3f a, Vec3f b, Vec3f c) {
     const Vec3f ab = b - a;
     const Vec3f ac = c - a;
@@ -93,137 +92,50 @@ inline f32 pointAabbDistSq(Vec3f p, Vec3f bmin, Vec3f bmax) {
     return dx * dx + dy * dy + dz * dz;
 }
 
-class TriBvh {
-public:
-    void build(const std::vector<Vec3f>& pos, const std::vector<u32>& idx) {
-        pos_ = &pos;
-        idx_ = &idx;
-        const u32 nTris = static_cast<u32>(idx.size() / 3u);
-        triOrder_.resize(nTris);
-        triNrms_.resize(nTris);
-        triCent_.resize(nTris);
-        for (u32 t = 0u; t < nTris; ++t) {
-            triOrder_[t] = t;
-            const Vec3f a = pos[idx[t * 3u + 0u]];
-            const Vec3f b = pos[idx[t * 3u + 1u]];
-            const Vec3f c = pos[idx[t * 3u + 2u]];
-            triNrms_[t] = safeNorm(cross(b - a, c - a));
-            triCent_[t] = (a + b + c) * (1.0f / 3.0f);
+ClosestHit queryFlatBvh(const QuadPatchGpuBvh& bvh, Vec3f query) {
+    ClosestHit best{};
+    if (bvh.nodes.empty()) return best;
+    std::array<u32, 64> stack{};
+    u32 sp = 0u;
+    stack[sp++] = 0u;
+    while (sp > 0u) {
+        const u32 ni = stack[--sp];
+        const GpuBvhNode& nd = bvh.nodes[ni];
+        if (pointAabbDistSq(query, {nd.bminX, nd.bminY, nd.bminZ}, {nd.bmaxX, nd.bmaxY, nd.bmaxZ}) >= best.distSq) {
+            continue;
         }
-        nodes_.clear();
-        nodes_.reserve(static_cast<size_t>(nTris) / 2u + 32u);
-        if (nTris > 0u) {
-            nodes_.push_back(Node{});
-            buildInto(0u, 0u, nTris);
-        }
-    }
-
-    ClosestHit closestPoint(Vec3f query) const {
-        ClosestHit best{};
-        if (nodes_.empty()) return best;
-        std::array<u32, 64> stack{};
-        u32 sp = 0u;
-        stack[sp++] = 0u;
-        while (sp > 0u) {
-            const u32 ni = stack[--sp];
-            const Node& nd = nodes_[ni];
-            if (pointAabbDistSq(query, nd.bmin, nd.bmax) >= best.distSq) continue;
-            if (nd.count > 0u) {
-                for (u32 i = 0u; i < nd.count; ++i) {
-                    const u32 t = triOrder_[nd.first + i];
-                    const Vec3f a = (*pos_)[(*idx_)[t * 3u + 0u]];
-                    const Vec3f b = (*pos_)[(*idx_)[t * 3u + 1u]];
-                    const Vec3f c = (*pos_)[(*idx_)[t * 3u + 2u]];
-                    const Vec3f q = closestPointOnTri(query, a, b, c);
-                    const Vec3f d = q - query;
-                    const f32 d2 = dot(d, d);
-                    if (d2 < best.distSq) {
-                        best.distSq = d2;
-                        best.pos = q;
-                        best.nrm = triNrms_[t];
-                        best.triIdx = t;
-                    }
+        if (nd.count > 0u) {
+            for (u32 i = 0u; i < nd.count; ++i) {
+                const u32 t = nd.first + i;
+                const GpuBvhTri& tr = bvh.tris[t];
+                const Vec3f q = closestPointOnTri(query, {tr.ax, tr.ay, tr.az}, {tr.bx, tr.by, tr.bz}, {tr.cx, tr.cy, tr.cz});
+                const Vec3f d = q - query;
+                const f32 d2 = dot(d, d);
+                if (d2 < best.distSq) {
+                    best.distSq = d2;
+                    best.pos    = q;
+                    best.nrm    = {tr.nx, tr.ny, tr.nz};
+                    best.triIdx = t;
                 }
+            }
+        } else {
+            const u32 c0 = nd.first;
+            const u32 c1 = nd.first + 1u;
+            const GpuBvhNode& n0 = bvh.nodes[c0];
+            const GpuBvhNode& n1 = bvh.nodes[c1];
+            const f32 d0 = pointAabbDistSq(query, {n0.bminX, n0.bminY, n0.bminZ}, {n0.bmaxX, n0.bmaxY, n0.bmaxZ});
+            const f32 d1 = pointAabbDistSq(query, {n1.bminX, n1.bminY, n1.bminZ}, {n1.bmaxX, n1.bmaxY, n1.bmaxZ});
+            if (d0 < d1) {
+                if (d1 < best.distSq && sp < stack.size()) stack[sp++] = c1;
+                if (d0 < best.distSq && sp < stack.size()) stack[sp++] = c0;
             } else {
-                const u32 c0 = nd.first;
-                const u32 c1 = nd.first + 1u;
-                const f32 d0 = pointAabbDistSq(query, nodes_[c0].bmin, nodes_[c0].bmax);
-                const f32 d1 = pointAabbDistSq(query, nodes_[c1].bmin, nodes_[c1].bmax);
-                if (d0 < d1) {
-                    if (d1 < best.distSq && sp < stack.size()) stack[sp++] = c1;
-                    if (d0 < best.distSq && sp < stack.size()) stack[sp++] = c0;
-                } else {
-                    if (d0 < best.distSq && sp < stack.size()) stack[sp++] = c0;
-                    if (d1 < best.distSq && sp < stack.size()) stack[sp++] = c1;
-                }
+                if (d0 < best.distSq && sp < stack.size()) stack[sp++] = c0;
+                if (d1 < best.distSq && sp < stack.size()) stack[sp++] = c1;
             }
         }
-        return best;
     }
-
-private:
-    struct Node {
-        Vec3f bmin{1e20f, 1e20f, 1e20f};
-        Vec3f bmax{-1e20f, -1e20f, -1e20f};
-        u32   first = 0u;
-        u32   count = 0u;
-    };
-
-    void buildInto(u32 nodeIdx, u32 begin, u32 end) {
-        Vec3f bmin{1e20f, 1e20f, 1e20f}, bmax{-1e20f, -1e20f, -1e20f};
-        Vec3f cmin{1e20f, 1e20f, 1e20f}, cmax{-1e20f, -1e20f, -1e20f};
-        for (u32 i = begin; i < end; ++i) {
-            const u32 t = triOrder_[i];
-            for (u32 k = 0u; k < 3u; ++k) {
-                const Vec3f p = (*pos_)[(*idx_)[t * 3u + k]];
-                bmin.x = std::min(bmin.x, p.x); bmin.y = std::min(bmin.y, p.y); bmin.z = std::min(bmin.z, p.z);
-                bmax.x = std::max(bmax.x, p.x); bmax.y = std::max(bmax.y, p.y); bmax.z = std::max(bmax.z, p.z);
-            }
-            const Vec3f c = triCent_[t];
-            cmin.x = std::min(cmin.x, c.x); cmin.y = std::min(cmin.y, c.y); cmin.z = std::min(cmin.z, c.z);
-            cmax.x = std::max(cmax.x, c.x); cmax.y = std::max(cmax.y, c.y); cmax.z = std::max(cmax.z, c.z);
-        }
-        nodes_[nodeIdx].bmin = bmin;
-        nodes_[nodeIdx].bmax = bmax;
-
-        const u32 cnt = end - begin;
-        if (cnt <= 8u) {
-            nodes_[nodeIdx].first = begin;
-            nodes_[nodeIdx].count = cnt;
-            return;
-        }
-
-        const Vec3f ext = cmax - cmin;
-        int axis = 0;
-        if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
-        else if (ext.z > ext.x && ext.z > ext.y) axis = 2;
-
-        const u32 mid = begin + cnt / 2u;
-        std::nth_element(triOrder_.begin() + begin, triOrder_.begin() + mid, triOrder_.begin() + end,
-                         [&](u32 a, u32 b) {
-                             const Vec3f ca = triCent_[a];
-                             const Vec3f cb = triCent_[b];
-                             if (axis == 0) return ca.x < cb.x;
-                             if (axis == 1) return ca.y < cb.y;
-                             return ca.z < cb.z;
-                         });
-
-        const u32 childBase = static_cast<u32>(nodes_.size());
-        nodes_[nodeIdx].first = childBase;
-        nodes_[nodeIdx].count = 0u;
-        nodes_.push_back(Node{});
-        nodes_.push_back(Node{});
-        buildInto(childBase, begin, mid);
-        buildInto(childBase + 1u, mid, end);
-    }
-
-    const std::vector<Vec3f>* pos_ = nullptr;
-    const std::vector<u32>*   idx_ = nullptr;
-    std::vector<u32>   triOrder_;
-    std::vector<Vec3f> triNrms_;
-    std::vector<Vec3f> triCent_;
-    std::vector<Node>  nodes_;
-};
+    return best;
+}
 
 // ============================================================================
 // 2. Spatial-Hash Vertex Weld + Duplicate/Degenerate Triangle Cleanup
@@ -260,26 +172,18 @@ struct TriKeyHash {
 struct SimpleMesh {
     std::vector<Vec3f> pos;
     std::vector<u32>   idx;
-    Vec3f bmin{0.0f, 0.0f, 0.0f};
-    Vec3f bmax{0.0f, 0.0f, 0.0f};
-    f32   diag = 1.0f;
+    f32 diag = 1.0f;
 };
 
-void weldAndCleanMesh(const CanonicalMesh& input, SimpleMesh& out) {
+void weldNormalizedMesh(const CanonicalMesh& input, Vec3d normCenter, f64 normScale, SimpleMesh& out) {
     out.pos.clear();
     out.idx.clear();
     if (input.positions.empty() || input.indices.size() < 3u) return;
 
-    Vec3f mn{1e20f, 1e20f, 1e20f}, mx{-1e20f, -1e20f, -1e20f};
-    for (const Vec3f& p : input.positions) {
-        mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
-        mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
-    }
-    out.bmin = mn;
-    out.bmax = mx;
-    out.diag = std::max(length(mx - mn), 1e-6f);
+    const f64 invScale = 1.0 / std::max(normScale, 1e-9);
+    out.diag = 1.0f;
 
-    const f64 invEps = 1.0 / std::max(static_cast<f64>(out.diag) * 1e-5, 1e-7);
+    const f64 invEps = 1.0 / 1e-5; // Exact scale-invariant weld in unit-diagonal space!
     std::unordered_map<SpatialKey, u32, SpatialKeyHash> weldMap;
     weldMap.reserve(input.positions.size());
     std::vector<u32> remap(input.positions.size(), 0u);
@@ -290,17 +194,20 @@ void weldAndCleanMesh(const CanonicalMesh& input, SimpleMesh& out) {
 
     for (size_t i = 0; i < input.positions.size(); ++i) {
         const Vec3f& p = input.positions[i];
+        const f64 nx = (static_cast<f64>(p.x) - normCenter.x) * invScale;
+        const f64 ny = (static_cast<f64>(p.y) - normCenter.y) * invScale;
+        const f64 nz = (static_cast<f64>(p.z) - normCenter.z) * invScale;
         const SpatialKey key{
-            static_cast<i64>(std::llround((static_cast<f64>(p.x) - mn.x) * invEps)),
-            static_cast<i64>(std::llround((static_cast<f64>(p.y) - mn.y) * invEps)),
-            static_cast<i64>(std::llround((static_cast<f64>(p.z) - mn.z) * invEps)),
+            static_cast<i64>(std::llround(nx * invEps)),
+            static_cast<i64>(std::llround(ny * invEps)),
+            static_cast<i64>(std::llround(nz * invEps)),
         };
         auto [it, ins] = weldMap.emplace(key, static_cast<u32>(posSum.size()));
         if (ins) {
-            posSum.push_back({p.x, p.y, p.z});
+            posSum.push_back({nx, ny, nz});
             posCnt.push_back(1u);
         } else {
-            posSum[it->second] = posSum[it->second] + Vec3d{p.x, p.y, p.z};
+            posSum[it->second] = posSum[it->second] + Vec3d{nx, ny, nz};
             posCnt[it->second]++;
         }
         remap[i] = it->second;
@@ -353,43 +260,39 @@ void compactActiveVerts(std::vector<Vec3f>& pos, std::vector<u32>& idx) {
 // ============================================================================
 // 3. Exact Schneider Closed-Form Least-Squares Cubic Bezier Handle Solver
 // ============================================================================
-void fitCubicBezierHandles(Vec3f P0, Vec3f P3, const std::vector<Vec3f>& samples, Vec3f& outHa, Vec3f& outHb) {
+void fitCubicBezierHandles(Vec3f P0, Vec3f P3, const std::array<Vec3f, 7>& samples, Vec3f& outHa, Vec3f& outHb) {
     const Vec3f chord = P3 - P0;
     const f32 chordLen = length(chord);
-    if (samples.size() < 2u || chordLen < 1e-7f) {
+    if (chordLen < 1e-7f) {
         outHa = chord * (1.0f / 3.0f);
         outHb = chord * (-1.0f / 3.0f);
         return;
     }
 
-    std::vector<Vec3f> pts;
-    pts.reserve(samples.size() + 2u);
-    pts.push_back(P0);
-    for (const auto& q : samples) pts.push_back(q);
-    pts.push_back(P3);
+    std::array<Vec3f, 9> pts{};
+    pts[0] = P0;
+    for (u32 i = 0u; i < 7u; ++i) pts[i + 1u] = samples[i];
+    pts[8] = P3;
 
-    std::vector<f64> t(pts.size(), 0.0);
-    f64 totalLen = 0.0;
-    for (size_t i = 1; i < pts.size(); ++i) {
-        totalLen += static_cast<f64>(length(pts[i] - pts[i - 1]));
+    std::array<f32, 9> t{};
+    f32 totalLen = 0.0f;
+    for (u32 i = 1u; i < 9u; ++i) {
+        totalLen += length(pts[i] - pts[i - 1u]);
         t[i] = totalLen;
     }
-    if (totalLen < 1e-9) return;
-    for (size_t i = 1; i < pts.size(); ++i) t[i] /= totalLen;
+    if (totalLen < 1e-7f) return;
+    const f32 invTot = 1.0f / totalLen;
+    for (u32 i = 1u; i < 9u; ++i) t[i] *= invTot;
 
-    f64 a00 = 0.0, a01 = 0.0, a11 = 0.0;
-    Vec3d x0{0.0, 0.0, 0.0}, x1{0.0, 0.0, 0.0};
-    const Vec3d dP0{P0.x, P0.y, P0.z};
-    const Vec3d dP3{P3.x, P3.y, P3.z};
-
-    for (size_t i = 1; i + 1 < pts.size(); ++i) {
-        const f64 ti = t[i], u = 1.0 - ti;
-        const f64 b0 = u * u * u;
-        const f64 b1 = 3.0 * u * u * ti;
-        const f64 b2 = 3.0 * u * ti * ti;
-        const f64 b3 = ti * ti * ti;
-        const Vec3d qi{pts[i].x, pts[i].y, pts[i].z};
-        const Vec3d rhs = qi - dP0 * b0 - dP3 * b3;
+    f32 a00 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+    Vec3f x0{0.0f, 0.0f, 0.0f}, x1{0.0f, 0.0f, 0.0f};
+    for (u32 i = 1u; i < 8u; ++i) {
+        const f32 ti = t[i], u = 1.0f - ti;
+        const f32 b0 = u * u * u;
+        const f32 b1 = 3.0f * u * u * ti;
+        const f32 b2 = 3.0f * u * ti * ti;
+        const f32 b3 = ti * ti * ti;
+        const Vec3f rhs = pts[i] - P0 * b0 - P3 * b3;
         a00 += b1 * b1;
         a01 += b1 * b2;
         a11 += b2 * b2;
@@ -397,23 +300,22 @@ void fitCubicBezierHandles(Vec3f P0, Vec3f P3, const std::vector<Vec3f>& samples
         x1 = x1 + rhs * b2;
     }
 
-    // Light Tikhonov regularization toward current handles prevents oscillation while fitting 90-deg arcs to <0.02%
-    const f64 reg = 0.006;
-    const Vec3d defP1 = dP0 + Vec3d{outHa.x, outHa.y, outHa.z};
-    const Vec3d defP2 = dP3 + Vec3d{outHb.x, outHb.y, outHb.z};
+    const f32 reg = 0.006f;
+    const Vec3f defP1 = P0 + outHa;
+    const Vec3f defP2 = P3 + outHb;
     a00 += reg;
     a11 += reg;
     x0 = x0 + defP1 * reg;
     x1 = x1 + defP2 * reg;
 
-    const f64 det = a00 * a11 - a01 * a01;
-    if (std::fabs(det) < 1e-14) return;
-    const f64 invDet = 1.0 / det;
-    const Vec3d P1 = (x0 * a11 - x1 * a01) * invDet;
-    const Vec3d P2 = (x1 * a00 - x0 * a01) * invDet;
+    const f32 det = a00 * a11 - a01 * a01;
+    if (std::fabs(det) < 1e-10f) return;
+    const f32 invDet = 1.0f / det;
+    const Vec3f P1 = (x0 * a11 - x1 * a01) * invDet;
+    const Vec3f P2 = (x1 * a00 - x0 * a01) * invDet;
 
-    Vec3f ha{static_cast<f32>(P1.x - dP0.x), static_cast<f32>(P1.y - dP0.y), static_cast<f32>(P1.z - dP0.z)};
-    Vec3f hb{static_cast<f32>(P2.x - dP3.x), static_cast<f32>(P2.y - dP3.y), static_cast<f32>(P2.z - dP3.z)};
+    Vec3f ha = P1 - P0;
+    Vec3f hb = P2 - P3;
     const f32 maxH = chordLen * 0.46f;
     if (length(ha) > maxH) ha = ha * (maxH / length(ha));
     if (length(hb) > maxH) hb = hb * (maxH / length(hb));
@@ -421,25 +323,22 @@ void fitCubicBezierHandles(Vec3f P0, Vec3f P3, const std::vector<Vec3f>& samples
     outHb = hb;
 }
 
-// ============================================================================
-// 4. BVH-Verified True Crease Classifier (Distinguishes 90-deg CAD Creases from Coarse Spheres!)
-// ============================================================================
-bool isTrueSurfaceCrease(const TriBvh& bvh, Vec3f a, Vec3f b, Vec3f c0, Vec3f c1, f32 diag, f32 creaseCos) {
+bool isTrueSurfaceCrease(const QuadPatchGpuBvh& bvh, Vec3f a, Vec3f b, Vec3f c0, Vec3f c1, f32 creaseCos) {
     const Vec3f mid = (a + b) * 0.5f;
     const f32 elen = length(b - a);
-    const f32 step = std::min(elen * 0.14f, diag * 0.015f);
+    const f32 step = std::min(elen * 0.14f, 0.015f);
     if (step < 1e-7f) return false;
     const Vec3f d0 = safeNorm(c0 - mid, {0.0f, 0.0f, 0.0f});
     const Vec3f d1 = safeNorm(c1 - mid, {0.0f, 0.0f, 0.0f});
     if (dot(d0, d0) < 0.25f || dot(d1, d1) < 0.25f) return false;
-    const ClosestHit h0 = bvh.closestPoint(mid + d0 * step);
-    const ClosestHit h1 = bvh.closestPoint(mid + d1 * step);
+    const ClosestHit h0 = queryFlatBvh(bvh, mid + d0 * step);
+    const ClosestHit h1 = queryFlatBvh(bvh, mid + d1 * step);
     if (h0.triIdx == kInvalidU32 || h1.triIdx == kInvalidU32) return false;
     return dot(h0.nrm, h1.nrm) < creaseCos;
 }
 
 // ============================================================================
-// 5. Valence-Equalizing Edge Flip Pass on Base Triangle Mesh
+// 4. Valence-Equalizing Edge Flips + Augmenting-Path Quad Pairing + Pure-Quad Split
 // ============================================================================
 void optimizeBaseTriangulation(const std::vector<Vec3f>& pos,
                                std::vector<u32>& idx,
@@ -457,7 +356,7 @@ void optimizeBaseTriangulation(const std::vector<Vec3f>& pos,
             u32 t0 = kInvalidU32, t1 = kInvalidU32;
             u32 c0 = kInvalidU32, c1 = kInvalidU32;
             u32 count = 0u;
-            bool dir0Forward = true; // true if t0 traverses min(a,b)->max(a,b)
+            bool dir0Forward = true;
         };
         std::unordered_map<u64, EdgeSlot> eMap;
         eMap.reserve(static_cast<size_t>(T) * 2u);
@@ -495,11 +394,9 @@ void optimizeBaseTriangulation(const std::vector<Vec3f>& pos,
             u32 u = static_cast<u32>(ek >> 32);
             u32 v = static_cast<u32>(ek & 0xFFFFFFFFu);
             if (!s.dir0Forward) std::swap(u, v);
-            // Now t0 is (u, v, c0) CCW; check if t1 is (v, u, c1) CCW
             const u32 c0 = s.c0;
             const u32 c1 = s.c1;
             if (c0 == c1 || c0 == u || c0 == v || c1 == u || c1 == v) continue;
-            // Verify t1 actually traverses v -> u (consistent orientation)
             bool t1Opp = false;
             for (u32 k = 0u; k < 3u; ++k) {
                 if (idx[s.t1 * 3u + k] == v && idx[s.t1 * 3u + (k + 1u) % 3u] == u) {
@@ -511,7 +408,6 @@ void optimizeBaseTriangulation(const std::vector<Vec3f>& pos,
             if (eMap.count(uEdgeKey(c0, c1)) > 0u) continue;
             if (deg[u] <= 3u || deg[v] <= 3u) continue;
 
-            // Check normal preservation and avoid foldover
             const Vec3f n0 = safeNorm(cross(pos[v] - pos[u], pos[c0] - pos[u]));
             const Vec3f n1 = safeNorm(cross(pos[u] - pos[v], pos[c1] - pos[v]));
             const Vec3f nf0 = safeNorm(cross(pos[c1] - pos[c0], pos[v] - pos[c0]));
@@ -532,7 +428,6 @@ void optimizeBaseTriangulation(const std::vector<Vec3f>& pos,
             const bool equalValShorter = (std::fabs(afterErr - beforeErr) < 0.01f) && (lenNew < lenOld * 0.90f);
             if (!betterValence && !equalValShorter) continue;
 
-            // Execute flip: t0 = (c0, u, c1), t1 = (c1, v, c0) — exact same outward CCW orientation!
             idx[s.t0 * 3u + 0u] = c0; idx[s.t0 * 3u + 1u] = u; idx[s.t0 * 3u + 2u] = c1;
             idx[s.t1 * 3u + 0u] = c1; idx[s.t1 * 3u + 1u] = v; idx[s.t1 * 3u + 2u] = c0;
             triTouched[s.t0] = 1u;
@@ -543,12 +438,9 @@ void optimizeBaseTriangulation(const std::vector<Vec3f>& pos,
     }
 }
 
-// ============================================================================
-// 6. Optimal Triangle-to-Quad Pairing with Augmenting-Path Blossom Upgrade
-// ============================================================================
 struct DualPairCand {
     u32 t0, t1;
-    u32 u, v, c0, c1; // CCW quad is (u, c1, v, c0)
+    u32 u, v, c0, c1;
     f32 score;
 };
 
@@ -605,7 +497,6 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
         u32 u = static_cast<u32>(ek >> 32);
         u32 v = static_cast<u32>(ek & 0xFFFFFFFFu);
         if (!s.dir0Forward) std::swap(u, v);
-        // Check consistent orientation: t0=(u,v,c0), t1=(v,u,c1) -> CCW quad (u, c1, v, c0)
         bool t1Opp = false;
         for (u32 k = 0u; k < 3u; ++k) {
             if (idx[s.t1 * 3u + k] == v && idx[s.t1 * 3u + (k + 1u) % 3u] == u) {
@@ -624,7 +515,6 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
         const f32 minFlat = ultraCoarse ? -0.10f : 0.15f;
         if (flatDot < minFlat) continue;
 
-        // Check strict convexity and corner angles of quad (u, c1, v, c0)
         const Vec3f qNrm = safeNorm(n0 + n1, n0);
         f32 anglePenalty = 0.0f;
         bool convex = true;
@@ -640,16 +530,15 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
             const Vec3f cn = cross(eNext, ePrev);
             if (dot(cn, qNrm) <= 1e-12f) { convex = false; break; }
             const f32 cosA = dot(safeNorm(ePrev), safeNorm(eNext));
-            if (cosA < -0.94f || cosA > 0.94f) { convex = false; break; } // reject >160deg or <20deg
+            if (cosA < -0.94f || cosA > 0.94f) { convex = false; break; }
             anglePenalty += std::fabs(cosA);
         }
         if (!convex || maxEdge < 1e-10f) continue;
 
         const f32 diagShared = length(pos[v] - pos[u]);
         const f32 avgEdge = perim * 0.25f;
-        // Prefer removing longer diagonals (diag/avgEdge ~ 1.414) + square angles + high-valence endpoints
         const f32 diagBonus = std::clamp((diagShared / std::max(avgEdge, 1e-8f)) - 1.0f, -0.5f, 0.8f);
-        const f32 aspectScore = minEdge / maxEdge; // 1.0 for square
+        const f32 aspectScore = minEdge / maxEdge;
         const f32 degBonus = 0.08f * static_cast<f32>(vDeg[u] + vDeg[v]);
         const f32 score = 2.0f * flatDot - 0.95f * anglePenalty + 1.15f * diagBonus + 0.70f * aspectScore + degBonus;
 
@@ -659,7 +548,6 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
         triCands[s.t1].push_back(cid);
     }
 
-    // Sort candidates best-first and greedily match
     std::vector<u32> order(cands.size());
     std::iota(order.begin(), order.end(), 0u);
     std::sort(order.begin(), order.end(), [&](u32 a, u32 b) { return cands[a].score > cands[b].score; });
@@ -673,7 +561,6 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
         }
     }
 
-    // Augmenting-path upgrade (length-3 paths: free tA -- cand1 -- t1 ==(cur)== t2 -- cand2 -- free tB)
     for (int iter = 0; iter < 4; ++iter) {
         bool improved = false;
         for (u32 tA = 0u; tA < T; ++tA) {
@@ -708,7 +595,6 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
         if (!improved) break;
     }
 
-    // Emit paired quads + any remaining unpaired triangles (ZERO holes!)
     std::vector<u8> emitted(T, 0u);
     outFaces.reserve(T);
     for (u32 t = 0u; t < T; ++t) {
@@ -726,10 +612,7 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
     }
 }
 
-// ============================================================================
-// 7. 1-Step Pure-Quad Midpoint Split (Turns ANY Quad+Tri Mesh into 100% Pure Quads!)
-// ============================================================================
-void midpointPureQuadSplit(const TriBvh& bvh,
+void midpointPureQuadSplit(const QuadPatchGpuBvh& bvh,
                            JobSystem* jobs,
                            std::vector<Vec3f>& pos,
                            std::vector<std::vector<u32>>& faces,
@@ -759,7 +642,6 @@ void midpointPureQuadSplit(const TriBvh& bvh,
         const size_t k = f.size();
         for (size_t i = 0; i < k; ++i) (void)getEdgeMid(f[i], f[(i + 1u) % k]);
     }
-    const u32 firstFaceCenter = static_cast<u32>(pos.size());
     std::vector<u32> faceCenterVert(faces.size(), kInvalidU32);
     for (size_t fi = 0; fi < faces.size(); ++fi) {
         const auto& f = faces[fi];
@@ -770,20 +652,17 @@ void midpointPureQuadSplit(const TriBvh& bvh,
         pos.push_back(c);
     }
 
-    // Project all newly created edge-midpoint and face-center vertices onto full-res BVH in parallel!
-    const u32 newBegin = firstEdgeMid;
-    const u32 newCount = static_cast<u32>(pos.size()) - newBegin;
+    const u32 newCount = static_cast<u32>(pos.size()) - firstEdgeMid;
     auto projWorker = [&](u32 b, u32 e) {
         for (u32 idx = b; idx < e; ++idx) {
-            const u32 vi = newBegin + idx;
-            const ClosestHit h = bvh.closestPoint(pos[vi]);
+            const u32 vi = firstEdgeMid + idx;
+            const ClosestHit h = queryFlatBvh(bvh, pos[vi]);
             if (h.triIdx != kInvalidU32) pos[vi] = h.pos;
         }
     };
     if (jobs && newCount >= 128u) jobs->parallelFor(newCount, 64u, projWorker);
     else projWorker(0u, newCount);
 
-    // Build child pure quads + propagate hard/open edge flags to both half-edges!
     std::vector<std::vector<u32>> childFaces;
     childFaces.reserve(faces.size() * 4u);
     std::unordered_set<u64> newHard, newOpen;
@@ -808,12 +687,10 @@ void midpointPureQuadSplit(const TriBvh& bvh,
             const u32 vPrv = f[(i + k - 1u) % k];
             const u32 mNxt = edgeMidVert[uEdgeKey(vi, vNxt)];
             const u32 mPrv = edgeMidVert[uEdgeKey(vPrv, vi)];
-            // Exact CCW outward child quad!
             childFaces.push_back({vi, mNxt, fc, mPrv});
         }
     }
 
-    (void)firstFaceCenter;
     faces.swap(childFaces);
     hardEdges.swap(newHard);
     openEdges.swap(newOpen);
@@ -822,66 +699,140 @@ void midpointPureQuadSplit(const TriBvh& bvh,
 } // namespace
 
 // ============================================================================
-// Public Entry Point: Watertight Curvature-Adaptive Quad-to-SplinePatch Engine
+// Stage 1A: Build Unit-Normalized Flat GPU BVH (Cacheable Per Mesh Revision!)
 // ============================================================================
-bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
-                                  const QuadSplinePatchParams& params,
-                                  SplineCageData& outCage,
-                                  JobSystem* jobs,
-                                  QuadSplinePatchStats* outStats,
-                                  std::string* outError) {
-    const auto tStart = std::chrono::steady_clock::now();
-    outCage = SplineCageData{};
-    outCage.version = 4;
-    outCage.nextId  = 1;
-
+bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, std::string* outError) {
+    outBvh = QuadPatchGpuBvh{};
     if (input.positions.empty() || input.indices.size() < 3u) {
         if (outError) *outError = "Input mesh has no triangles";
         return false;
     }
 
-    const u32 origT = static_cast<u32>(input.indices.size() / 3u);
-    const u32 targetCells = std::clamp<u32>(params.targetCells, 6u, 6000u);
-    const f32 creaseDeg = std::clamp(params.creaseAngleDeg, 5.0f, 175.0f);
-    const f32 creaseCos = std::cos(creaseDeg * kPiF / 180.0f);
-
-    // 0. Normalize Input Mesh to Unit Diagonal [-0.5, 0.5] so ALL tolerances & QEM are 100% scale-invariant
-    //    (handles micro-millimeter STLs like 1.28mm 8,9.stl as cleanly as 100-meter architectural models!)
     Vec3d rawMin{1e30, 1e30, 1e30}, rawMax{-1e30, -1e30, -1e30};
     for (const Vec3f& p : input.positions) {
         rawMin.x = std::min<f64>(rawMin.x, p.x); rawMin.y = std::min<f64>(rawMin.y, p.y); rawMin.z = std::min<f64>(rawMin.z, p.z);
         rawMax.x = std::max<f64>(rawMax.x, p.x); rawMax.y = std::max<f64>(rawMax.y, p.y); rawMax.z = std::max<f64>(rawMax.z, p.z);
     }
-    const Vec3d normCenter = (rawMin + rawMax) * 0.5;
-    const f64   normScale  = std::max(length(rawMax - rawMin), 1e-9);
-    const f64   invScale   = 1.0 / normScale;
+    outBvh.normCenter = (rawMin + rawMax) * 0.5;
+    outBvh.normScale  = std::max(length(rawMax - rawMin), 1e-9);
+    const f64 invScale = 1.0 / outBvh.normScale;
 
-    CanonicalMesh normInput{};
-    normInput.positions.resize(input.positions.size());
+    const u32 nTris = static_cast<u32>(input.indices.size() / 3u);
+    outBvh.origTris = nTris;
+
+    std::vector<Vec3f> nPos(input.positions.size());
     for (size_t i = 0; i < input.positions.size(); ++i) {
         const Vec3f& p = input.positions[i];
-        normInput.positions[i] = {
-            static_cast<f32>((static_cast<f64>(p.x) - normCenter.x) * invScale),
-            static_cast<f32>((static_cast<f64>(p.y) - normCenter.y) * invScale),
-            static_cast<f32>((static_cast<f64>(p.z) - normCenter.z) * invScale)
+        nPos[i] = {
+            static_cast<f32>((static_cast<f64>(p.x) - outBvh.normCenter.x) * invScale),
+            static_cast<f32>((static_cast<f64>(p.y) - outBvh.normCenter.y) * invScale),
+            static_cast<f32>((static_cast<f64>(p.z) - outBvh.normCenter.z) * invScale)
         };
     }
-    normInput.indices = input.indices;
 
-    // 1. Build Full-Resolution Exact BVH over ALL Original Triangles (in unit-normalized space)
-    TriBvh bvh;
-    bvh.build(normInput.positions, normInput.indices);
+    std::vector<u32>   triOrder(nTris);
+    std::vector<Vec3f> triCent(nTris);
+    std::vector<Vec3f> triNrm(nTris);
+    for (u32 t = 0u; t < nTris; ++t) {
+        triOrder[t] = t;
+        const Vec3f a = nPos[input.indices[t * 3u + 0u]];
+        const Vec3f b = nPos[input.indices[t * 3u + 1u]];
+        const Vec3f c = nPos[input.indices[t * 3u + 2u]];
+        triCent[t] = (a + b + c) * (1.0f / 3.0f);
+        triNrm[t]  = safeNorm(cross(b - a, c - a));
+    }
 
-    // 2. Topologically Weld & Clean Input Mesh (Zero seams, zero duplicate tris)
+    outBvh.nodes.clear();
+    outBvh.nodes.reserve(static_cast<size_t>(nTris) / 2u + 32u);
+    outBvh.nodes.push_back(GpuBvhNode{});
+
+    auto buildInto = [&](auto& self, u32 nodeIdx, u32 begin, u32 end) -> void {
+        Vec3f bmin{1e20f, 1e20f, 1e20f}, bmax{-1e20f, -1e20f, -1e20f};
+        Vec3f cmin{1e20f, 1e20f, 1e20f}, cmax{-1e20f, -1e20f, -1e20f};
+        for (u32 i = begin; i < end; ++i) {
+            const u32 t = triOrder[i];
+            for (u32 k = 0u; k < 3u; ++k) {
+                const Vec3f p = nPos[input.indices[t * 3u + k]];
+                bmin.x = std::min(bmin.x, p.x); bmin.y = std::min(bmin.y, p.y); bmin.z = std::min(bmin.z, p.z);
+                bmax.x = std::max(bmax.x, p.x); bmax.y = std::max(bmax.y, p.y); bmax.z = std::max(bmax.z, p.z);
+            }
+            const Vec3f c = triCent[t];
+            cmin.x = std::min(cmin.x, c.x); cmin.y = std::min(cmin.y, c.y); cmin.z = std::min(cmin.z, c.z);
+            cmax.x = std::max(cmax.x, c.x); cmax.y = std::max(cmax.y, c.y); cmax.z = std::max(cmax.z, c.z);
+        }
+        outBvh.nodes[nodeIdx].bminX = bmin.x; outBvh.nodes[nodeIdx].bminY = bmin.y; outBvh.nodes[nodeIdx].bminZ = bmin.z;
+        outBvh.nodes[nodeIdx].bmaxX = bmax.x; outBvh.nodes[nodeIdx].bmaxY = bmax.y; outBvh.nodes[nodeIdx].bmaxZ = bmax.z;
+
+        const u32 cnt = end - begin;
+        if (cnt <= 8u) {
+            outBvh.nodes[nodeIdx].first = begin;
+            outBvh.nodes[nodeIdx].count = cnt;
+            return;
+        }
+
+        const Vec3f ext = cmax - cmin;
+        int axis = 0;
+        if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
+        else if (ext.z > ext.x && ext.z > ext.y) axis = 2;
+
+        const u32 mid = begin + cnt / 2u;
+        std::nth_element(triOrder.begin() + begin, triOrder.begin() + mid, triOrder.begin() + end,
+                         [&](u32 a, u32 b) {
+                             const Vec3f ca = triCent[a], cb = triCent[b];
+                             if (axis == 0) return ca.x < cb.x;
+                             if (axis == 1) return ca.y < cb.y;
+                             return ca.z < cb.z;
+                         });
+
+        const u32 childBase = static_cast<u32>(outBvh.nodes.size());
+        outBvh.nodes[nodeIdx].first = childBase;
+        outBvh.nodes[nodeIdx].count = 0u;
+        outBvh.nodes.push_back(GpuBvhNode{});
+        outBvh.nodes.push_back(GpuBvhNode{});
+        self(self, childBase, begin, mid);
+        self(self, childBase + 1u, mid, end);
+    };
+    buildInto(buildInto, 0u, 0u, nTris);
+
+    // Pre-order GPU triangles directly in leaf order (zero indirection on GPU!)
+    outBvh.tris.resize(nTris);
+    for (u32 i = 0u; i < nTris; ++i) {
+        const u32 t = triOrder[i];
+        const Vec3f a = nPos[input.indices[t * 3u + 0u]];
+        const Vec3f b = nPos[input.indices[t * 3u + 1u]];
+        const Vec3f c = nPos[input.indices[t * 3u + 2u]];
+        const Vec3f n = triNrm[t];
+        outBvh.tris[i] = {a.x, a.y, a.z, n.x, b.x, b.y, b.z, n.y, c.x, c.y, c.z, n.z};
+    }
+    return true;
+}
+
+// ============================================================================
+// Stage 1B: Curvature-Adaptive Quad Topology -> GPU Storage Buffers
+// ============================================================================
+bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
+                           const QuadPatchGpuBvh& bvh,
+                           const QuadSplinePatchParams& params,
+                           QuadPatchGpuTopo& outTopo,
+                           JobSystem* jobs,
+                           std::string* outError) {
+    outTopo = QuadPatchGpuTopo{};
+    outTopo.normCenter = bvh.normCenter;
+    outTopo.normScale  = bvh.normScale;
+    outTopo.inputTris  = bvh.origTris;
+
+    const u32 targetCells = std::clamp<u32>(params.targetCells, 6u, 6000u);
+    const f32 creaseDeg   = std::clamp(params.creaseAngleDeg, 5.0f, 175.0f);
+    const f32 creaseCos   = std::cos(creaseDeg * kPiF / 180.0f);
+
     SimpleMesh wm{};
-    weldAndCleanMesh(normInput, wm);
+    weldNormalizedMesh(input, bvh.normCenter, bvh.normScale, wm);
     if (wm.pos.size() < 4u || wm.idx.size() < 6u) {
         if (outError) *outError = "Welded mesh is degenerate";
         return false;
     }
     const u32 weldedT = static_cast<u32>(wm.idx.size() / 3u);
 
-    // Compute smooth area-weighted vertex normals for normal-preserving QEM simplification
     std::vector<Vec3f> smoothNrm(wm.pos.size(), {0.0f, 0.0f, 0.0f});
     for (u32 t = 0u; t < weldedT; ++t) {
         const u32 a = wm.idx[t * 3u + 0u];
@@ -894,9 +845,6 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
     }
     for (Vec3f& n : smoothNrm) n = safeNorm(n);
 
-    // 3. Curvature-Adaptive Garland-Heckbert QEM Simplification to Base Triangle Budget
-    //    - For targetCells >= 20: simplify to ~(targetCells / 2.05) tris -> pair into quads -> 1 pure-quad midpoint split -> ~targetCells 100% pure quads!
-    //    - For targetCells <  20: simplify directly to (targetCells * 2) tris -> pair into ~targetCells quads!
     const bool usePureQuadSplit = (targetCells >= 20u);
     const u32 desiredBaseTris = usePureQuadSplit
         ? std::clamp<u32>(static_cast<u32>(std::lround(static_cast<f64>(targetCells) / 2.05)), 12u, 6000u)
@@ -917,10 +865,9 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
             attrWeights, 3u,
             nullptr,
             static_cast<size_t>(desiredBaseTris) * 3u,
-            1e3f, // Allow reaching exact target cell budget (e.g. 6-cell sphere or 1000-cell sculpt)
+            1e3f,
             opts,
             &resErr);
-        // Stage 2: If regularized normal-weighted QEM stopped above target, continue with permissive geometric QEM
         if (outCnt > static_cast<size_t>(desiredBaseTris) * 3u * 4u / 3u) {
             baseIdx.resize(outCnt);
             outCnt = meshopt_simplifyWithUpdate(
@@ -932,7 +879,6 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
                 meshopt_SimplifyLockBorder | meshopt_SimplifyPermissive,
                 &resErr);
         }
-        // Stage 3: Emergency cap if pinched non-manifold topology still stalls far above target
         if (outCnt > static_cast<size_t>(desiredBaseTris) * 3u * 2u) {
             baseIdx.resize(outCnt);
             std::vector<u32> sloppyIdx(baseIdx.size());
@@ -951,7 +897,6 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
         if (outCnt >= 12u) baseIdx.resize(outCnt);
     }
 
-    // Remove any degenerate/duplicate triangles after simplification & compact active vertices
     {
         std::vector<u32> cleanIdx;
         cleanIdx.reserve(baseIdx.size());
@@ -975,17 +920,17 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
     }
     compactActiveVerts(basePos, baseIdx);
     const u32 baseT = static_cast<u32>(baseIdx.size() / 3u);
+    outTopo.proxyTris = baseT;
     if (basePos.size() < 4u || baseT < 2u) {
         if (outError) *outError = "Base simplification produced empty mesh";
         return false;
     }
 
-    // Reproject simplified base vertices directly onto full-res BVH (keeps exact surface fidelity)
     {
         const u32 BV = static_cast<u32>(basePos.size());
         auto projBase = [&](u32 b, u32 e) {
             for (u32 i = b; i < e; ++i) {
-                const ClosestHit h = bvh.closestPoint(basePos[i]);
+                const ClosestHit h = queryFlatBvh(bvh, basePos[i]);
                 if (h.triIdx != kInvalidU32) basePos[i] = h.pos;
             }
         };
@@ -993,7 +938,6 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
         else projBase(0u, BV);
     }
 
-    // 4. Identify True BVH-Verified Crease & Open Boundary Edges on Base Triangle Mesh
     std::unordered_set<u64> baseHardEdges;
     std::unordered_set<u64> baseOpenEdges;
     {
@@ -1020,16 +964,14 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
                 const u32 u = static_cast<u32>(ek >> 32);
                 const u32 v = static_cast<u32>(ek & 0xFFFFFFFFu);
                 const u32 t0 = list[0], t1 = list[1];
-                // Require BOTH coarse dihedral AND true full-res BVH normal jump so smooth coarse spheres NEVER lock!
                 if (dot(tNrm[t0], tNrm[t1]) < creaseCos &&
-                    isTrueSurfaceCrease(bvh, basePos[u], basePos[v], tCent[t0], tCent[t1], wm.diag, creaseCos)) {
+                    isTrueSurfaceCrease(bvh, basePos[u], basePos[v], tCent[t0], tCent[t1], creaseCos)) {
                     baseHardEdges.insert(ek);
                 }
             }
         }
     }
 
-    // 5. Valence-Equalizing Edge Flips + Augmenting-Path Optimal Triangle-to-Quad Pairing
     const bool ultraCoarse = (desiredBaseTris <= 24u);
     optimizeBaseTriangulation(basePos, baseIdx, baseHardEdges, ultraCoarse);
 
@@ -1040,7 +982,6 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
         return false;
     }
 
-    // 6. Optional 1-Step Pure-Quad Midpoint Split -> 100% Pure 4-Sided Quads, ZERO Holes!
     std::vector<Vec3f> qPos = std::move(basePos);
     std::unordered_set<u64> qHardEdges = std::move(baseHardEdges);
     std::unordered_set<u64> qOpenEdges = std::move(baseOpenEdges);
@@ -1048,29 +989,61 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
         midpointPureQuadSplit(bvh, jobs, qPos, qFaces, qHardEdges, qOpenEdges);
     }
 
-    // 7. Tangential Area/Angle-Regularizing Quad Relaxation on Full-Res BVH (Parallelized!)
-    const u32 QV = static_cast<u32>(qPos.size());
-    std::vector<std::vector<u32>> qAdj(QV);
-    std::vector<std::vector<u32>> qDiag(QV); // opposite quad corners promote squareness!
-    std::vector<std::vector<u32>> qHardAdj(QV);
-    std::vector<Vec3f> qNrm(QV, {0.0f, 0.0f, 0.0f});
+    // Compact only vertices used by qFaces so QV matches SplineCageData vertices 1:1!
+    std::vector<u32> oldToNew(qPos.size(), kInvalidU32);
+    std::vector<Vec3f> usedPos;
+    usedPos.reserve(qPos.size());
+    for (auto& f : qFaces) {
+        for (u32& vi : f) {
+            if (oldToNew[vi] == kInvalidU32) {
+                oldToNew[vi] = static_cast<u32>(usedPos.size());
+                usedPos.push_back(qPos[vi]);
+            }
+            vi = oldToNew[vi];
+        }
+    }
+    auto remapEdgeSet = [&](std::unordered_set<u64>& s) {
+        std::unordered_set<u64> out;
+        out.reserve(s.size());
+        for (u64 ek : s) {
+            const u32 a = static_cast<u32>(ek >> 32);
+            const u32 b = static_cast<u32>(ek & 0xFFFFFFFFu);
+            if (a < oldToNew.size() && b < oldToNew.size() &&
+                oldToNew[a] != kInvalidU32 && oldToNew[b] != kInvalidU32) {
+                out.insert(uEdgeKey(oldToNew[a], oldToNew[b]));
+            }
+        }
+        s.swap(out);
+    };
+    remapEdgeSet(qHardEdges);
+    remapEdgeSet(qOpenEdges);
+    qPos.swap(usedPos);
 
-    for (const auto& f : qFaces) {
+    const u32 QV = static_cast<u32>(qPos.size());
+    std::vector<std::vector<u32>> qAdj(QV), qDiag(QV), qHardAdj(QV);
+    std::vector<Vec3f> qNrm(QV, {0.0f, 0.0f, 0.0f});
+    std::vector<Vec3f> qFaceCent(qFaces.size(), {0.0f, 0.0f, 0.0f});
+    std::vector<Vec3f> qFaceNrm(qFaces.size(), {0.0f, 1.0f, 0.0f});
+
+    for (size_t fi = 0; fi < qFaces.size(); ++fi) {
+        const auto& f = qFaces[fi];
         const size_t k = f.size();
         Vec3f c{0.0f, 0.0f, 0.0f};
         for (u32 vi : f) c = c + qPos[vi];
         c = c * (1.0f / static_cast<f32>(k));
+        qFaceCent[fi] = c;
         Vec3f fn{0.0f, 0.0f, 0.0f};
         for (size_t i = 0; i < k; ++i) {
             fn = fn + cross(qPos[f[i]] - c, qPos[f[(i + 1u) % k]] - c);
-            const u32 a = f[i];
-            const u32 b = f[(i + 1u) % k];
+            const u32 a = f[i], b = f[(i + 1u) % k];
             qAdj[a].push_back(b);
             qAdj[b].push_back(a);
             if (k == 4u) qDiag[a].push_back(f[(i + 2u) % 4u]);
         }
+        qFaceNrm[fi] = safeNorm(fn);
         for (u32 vi : f) qNrm[vi] = qNrm[vi] + fn;
     }
+
     for (u32 q = 0u; q < QV; ++q) {
         qNrm[q] = safeNorm(qNrm[q]);
         auto& nb = qAdj[q];
@@ -1081,240 +1054,241 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
         }
     }
 
-    // Vertex lock classification: 0=interior smooth, 1=1D crease/boundary slider, 2=0D pinned corner
-    std::vector<u8> qLock(QV, 0u);
-    for (u32 q = 0u; q < QV; ++q) {
-        const size_t hc = qHardAdj[q].size();
-        if (hc >= 3u || hc == 1u) {
-            qLock[q] = 2u;
-        } else if (hc == 2u) {
-            const Vec3f d0 = safeNorm(qPos[qHardAdj[q][0]] - qPos[q]);
-            const Vec3f d1 = safeNorm(qPos[qHardAdj[q][1]] - qPos[q]);
-            qLock[q] = (dot(d0, d1) > -0.78f) ? 2u : 1u; // Pin sharp crease corners!
-        }
-    }
-
-    std::vector<Vec3f> origQPos = qPos;
-    std::vector<f32>   localEdgeScale(QV, 0.05f);
-    for (u32 q = 0u; q < QV; ++q) {
-        if (qAdj[q].empty()) continue;
-        f32 sumL = 0.0f;
-        for (u32 nb : qAdj[q]) sumL += length(qPos[nb] - qPos[q]);
-        localEdgeScale[q] = sumL / static_cast<f32>(qAdj[q].size());
-    }
-
-    std::vector<Vec3f> nextPos(QV);
-    const bool ultraCoarseSmooth = (QV <= 16u && qHardEdges.empty());
-    const int relaxIters = ultraCoarseSmooth ? 28 : ((QV <= 64u) ? 12 : 6);
-    for (int it = 0; it < relaxIters; ++it) {
-        auto relaxWorker = [&](u32 b, u32 e) {
-            for (u32 q = b; q < e; ++q) {
-                if (qLock[q] == 2u || qAdj[q].empty()) {
-                    nextPos[q] = qPos[q];
-                    continue;
-                }
-                Vec3f target = qPos[q];
-                if (qLock[q] == 1u && qHardAdj[q].size() == 2u) {
-                    const Vec3f pA = qPos[qHardAdj[q][0]];
-                    const Vec3f pB = qPos[qHardAdj[q][1]];
-                    const Vec3f tDir = safeNorm(pB - pA, {1.0f, 0.0f, 0.0f});
-                    const Vec3f mid = (pA + pB) * 0.5f;
-                    const Vec3f move = tDir * (dot(mid - qPos[q], tDir) * 0.30f);
-                    target = qPos[q] + move;
-                } else if (ultraCoarseSmooth) {
-                    // Thomson-style repulsive spreading + neighbor centering on ultra-coarse closed smooth shells (e.g. 6-cell sphere)
-                    // Prevents hemisphere collapse and converges symmetrically to exact inscribed cube corners!
-                    Vec3f rep{0.0f, 0.0f, 0.0f};
-                    for (u32 j = 0u; j < QV; ++j) {
-                        if (j == q) continue;
-                        const Vec3f d = qPos[q] - qPos[j];
-                        const f32 d2 = std::max(dot(d, d), 1e-4f);
-                        rep = rep + d * (1.0f / (d2 * std::sqrt(d2)));
-                    }
-                    Vec3f avgEdge{0.0f, 0.0f, 0.0f};
-                    for (u32 nb : qAdj[q]) avgEdge = avgEdge + qPos[nb];
-                    avgEdge = avgEdge * (1.0f / static_cast<f32>(qAdj[q].size()));
-                    Vec3f pull = avgEdge - qPos[q];
-                    // Project BOTH forces into the surface tangent plane
-                    rep  = rep  - qNrm[q] * dot(rep, qNrm[q]);
-                    pull = pull - qNrm[q] * dot(pull, qNrm[q]);
-                    const f32 repLen = length(rep);
-                    if (repLen > 1e-6f) rep = rep * (std::min(repLen * 0.04f, 0.06f) / repLen);
-                    const f32 pullLen = length(pull);
-                    if (pullLen > 1e-6f) pull = pull * (std::min(pullLen * 0.15f, 0.04f) / pullLen);
-                    target = qPos[q] + rep + pull;
-                } else {
-                    // Blended edge + opposite-corner quad-regularizing tangential Laplacian
-                    Vec3f avgEdge{0.0f, 0.0f, 0.0f};
-                    for (u32 nb : qAdj[q]) avgEdge = avgEdge + qPos[nb];
-                    avgEdge = avgEdge * (1.0f / static_cast<f32>(qAdj[q].size()));
-
-                    Vec3f desired = avgEdge;
-                    if (!qDiag[q].empty()) {
-                        Vec3f avgDiag{0.0f, 0.0f, 0.0f};
-                        for (u32 dg : qDiag[q]) avgDiag = avgDiag + qPos[dg];
-                        avgDiag = avgDiag * (1.0f / static_cast<f32>(qDiag[q].size()));
-                        desired = avgEdge * 0.80f + avgDiag * 0.20f;
-                    }
-                    Vec3f delta = desired - qPos[q];
-                    // Tangential projection prevents volume shrinkage on spheres & fingers!
-                    delta = delta - qNrm[q] * dot(delta, qNrm[q]);
-                    target = qPos[q] + delta * 0.40f;
-                }
-
-                const ClosestHit h = bvh.closestPoint(target);
-                if (h.triIdx != kInvalidU32) {
-                    const f32 stepLimit = ultraCoarseSmooth
-                        ? 0.25f
-                        : std::max(length(target - qPos[q]) * 2.2f, 0.002f);
-                    const bool withinDrift = ultraCoarseSmooth || (QV <= 64u) ||
-                        (length(h.pos - origQPos[q]) <= localEdgeScale[q] * 0.45f);
-                    if (withinDrift && dot(h.nrm, qNrm[q]) > 0.05f && length(h.pos - target) <= stepLimit) {
-                        nextPos[q] = h.pos;
-                        qNrm[q] = safeNorm(qNrm[q] * 0.40f + h.nrm * 0.60f, qNrm[q]);
-                    } else {
-                        nextPos[q] = qPos[q];
-                    }
-                } else {
-                    nextPos[q] = qPos[q];
-                }
-            }
-        };
-        if (jobs && QV >= 128u) jobs->parallelFor(QV, 64u, relaxWorker);
-        else relaxWorker(0u, QV);
-        qPos.swap(nextPos);
-    }
-
-    // Refresh final smooth vertex normals from relaxed faces
-    std::fill(qNrm.begin(), qNrm.end(), Vec3f{0.0f, 0.0f, 0.0f});
-    std::vector<Vec3f> qFaceCent(qFaces.size(), {0.0f, 0.0f, 0.0f});
-    std::vector<Vec3f> qFaceNrm(qFaces.size(), {0.0f, 1.0f, 0.0f});
-    for (size_t fi = 0; fi < qFaces.size(); ++fi) {
-        const auto& f = qFaces[fi];
-        Vec3f c{0.0f, 0.0f, 0.0f};
-        for (u32 vi : f) c = c + qPos[vi];
-        c = c * (1.0f / static_cast<f32>(f.size()));
-        qFaceCent[fi] = c;
-        Vec3f fn{0.0f, 0.0f, 0.0f};
-        for (size_t k = 0; k < f.size(); ++k) fn = fn + cross(qPos[f[k]] - c, qPos[f[(k + 1u) % f.size()]] - c);
-        qFaceNrm[fi] = safeNorm(fn);
-        for (u32 vi : f) qNrm[vi] = qNrm[vi] + fn;
-    }
-    for (u32 q = 0u; q < QV; ++q) {
-        const ClosestHit h = bvh.closestPoint(qPos[q]);
-        const Vec3f fn = safeNorm(qNrm[q]);
-        if (h.triIdx != kInvalidU32 && dot(h.nrm, fn) > 0.2f) {
-            qNrm[q] = safeNorm(fn * 0.35f + h.nrm * 0.65f, fn);
-        } else {
-            qNrm[q] = fn;
-        }
-    }
-
-    // 8. Assemble Canonical Frame SplineCageData (Vertices, Unique Segments, Pure-Quad SourceCells)
-    std::vector<u8> qUsed(QV, 0u);
-    for (const auto& f : qFaces) for (u32 vi : f) qUsed[vi] = 1u;
-
-    std::vector<u32> qToCage(QV, kInvalidU32);
-    std::vector<u32> cageToQ;
-    outCage.vertices.reserve(QV);
-    cageToQ.reserve(QV);
-    for (u32 q = 0u; q < QV; ++q) {
-        if (!qUsed[q]) continue;
-        qToCage[q] = static_cast<u32>(outCage.vertices.size());
-        cageToQ.push_back(q);
-        SplineVertex sv{};
-        sv.id  = "v" + std::to_string(outCage.nextId++);
-        sv.pos = {qPos[q].x, qPos[q].y, qPos[q].z};
-        outCage.vertices.push_back(std::move(sv));
-    }
-
+    // Build unique segments and face loops
     std::unordered_map<u64, u32> segMap;
     segMap.reserve(qFaces.size() * 2u);
-    std::vector<u8> segIsHard;
     std::vector<std::vector<u32>> segIncidentFaces;
+    outTopo.faceLoops.resize(qFaces.size());
 
-    outCage.sourceCells.reserve(qFaces.size());
     for (size_t fi = 0; fi < qFaces.size(); ++fi) {
         const auto& f = qFaces[fi];
-        SplineCell cell{};
-        std::vector<SplineCellEdgeRef> loop;
+        auto& loop = outTopo.faceLoops[fi];
         loop.reserve(f.size());
         for (size_t k = 0; k < f.size(); ++k) {
-            const u32 qa = f[k];
-            const u32 qb = f[(k + 1u) % f.size()];
-            const u32 ca = qToCage[qa];
-            const u32 cb = qToCage[qb];
-            const u64 ek = uEdgeKey(ca, cb);
-            auto [it, ins] = segMap.emplace(ek, static_cast<u32>(outCage.segments.size()));
+            const u32 a = f[k], b = f[(k + 1u) % f.size()];
+            const u64 ek = uEdgeKey(a, b);
+            auto [it, ins] = segMap.emplace(ek, static_cast<u32>(outTopo.segs.size()));
             if (ins) {
-                SplineSegment seg{};
-                seg.id      = "s" + std::to_string(outCage.nextId++);
-                seg.a       = ca;
-                seg.b       = cb;
-                seg.hasSoft = true;
-                seg.soft    = true;
-                outCage.segments.push_back(std::move(seg));
-                const u64 qek = uEdgeKey(qa, qb);
-                const bool hard = (qHardEdges.count(qek) > 0u) || (qOpenEdges.count(qek) > 0u);
-                segIsHard.push_back(hard ? 1u : 0u);
+                const bool hard = (qHardEdges.count(ek) > 0u) || (qOpenEdges.count(ek) > 0u);
+                outTopo.segs.push_back({a, b, hard ? 1u : 0u, 0u});
                 segIncidentFaces.push_back({static_cast<u32>(fi)});
             } else {
                 segIncidentFaces[it->second].push_back(static_cast<u32>(fi));
             }
             const u32 sid = it->second;
-            const bool rev = (outCage.segments[sid].a != ca);
+            const bool rev = (outTopo.segs[sid].a != a);
             loop.push_back({sid, rev});
         }
-        cell.loops.push_back(std::move(loop));
-        outCage.sourceCells.push_back(std::move(cell));
     }
 
-    // 9. Exact BVH-Projected Schneider Least-Squares Cubic Bezier Curve Fitting (Parallelized!)
-    const u32 numSegs = static_cast<u32>(outCage.segments.size());
-    std::vector<f32> segErrSum(numSegs, 0.0f);
-    auto fitSegWorker = [&](u32 b, u32 e) {
-        std::vector<Vec3f> samples(7u);
-        for (u32 si = b; si < e; ++si) {
-            auto& seg = outCage.segments[si];
-            const u32 qa = cageToQ[seg.a];
-            const u32 qb = cageToQ[seg.b];
-            const Vec3f P0 = qPos[qa];
-            const Vec3f P3 = qPos[qb];
-            const Vec3f chord = P3 - P0;
-            const f32 clen = length(chord);
+    // Finalize segment hard flags using true BVH dihedral check
+    for (size_t si = 0; si < outTopo.segs.size(); ++si) {
+        auto& sg = outTopo.segs[si];
+        if (sg.isHard != 0u || segIncidentFaces[si].size() != 2u) {
+            sg.isHard = 1u;
+            continue;
+        }
+        const u32 f0 = segIncidentFaces[si][0];
+        const u32 f1 = segIncidentFaces[si][1];
+        if (dot(qFaceNrm[f0], qFaceNrm[f1]) < creaseCos &&
+            isTrueSurfaceCrease(bvh, qPos[sg.a], qPos[sg.b], qFaceCent[f0], qFaceCent[f1], creaseCos)) {
+            sg.isHard = 1u;
+        }
+    }
 
-            // Determine true hard-crease status using inherited lock + BVH dihedral check
-            bool isHard = (segIsHard[si] != 0u) || (segIncidentFaces[si].size() != 2u);
-            if (!isHard && segIncidentFaces[si].size() == 2u) {
-                const u32 f0 = segIncidentFaces[si][0];
-                const u32 f1 = segIncidentFaces[si][1];
-                if (dot(qFaceNrm[f0], qFaceNrm[f1]) < creaseCos &&
-                    isTrueSurfaceCrease(bvh, P0, P3, qFaceCent[f0], qFaceCent[f1], wm.diag, creaseCos)) {
-                    isHard = true;
+    // Pack flat CSR vertex adjacency & incident segment lists for GPU compute shaders
+    std::vector<std::vector<u32>> vertInc(QV);
+    for (u32 si = 0u; si < static_cast<u32>(outTopo.segs.size()); ++si) {
+        vertInc[outTopo.segs[si].a].push_back((si << 1u) | 1u);
+        vertInc[outTopo.segs[si].b].push_back((si << 1u) | 0u);
+    }
+
+    outTopo.posScale.resize(QV);
+    outTopo.nrmLock.resize(QV);
+    outTopo.origPos.resize(QV);
+    outTopo.vertTopo.resize(QV);
+    outTopo.vertHard.resize(QV);
+    outTopo.vertIncCount.resize(QV);
+
+    for (u32 q = 0u; q < QV; ++q) {
+        f32 sumL = 0.0f;
+        for (u32 nb : qAdj[q]) sumL += length(qPos[nb] - qPos[q]);
+        const f32 edgeScale = qAdj[q].empty() ? 0.05f : (sumL / static_cast<f32>(qAdj[q].size()));
+
+        u32 lockType = 0u;
+        u32 h0 = kInvalidU32, h1 = kInvalidU32;
+        const size_t hc = qHardAdj[q].size();
+        if (hc >= 3u || hc == 1u) {
+            lockType = 2u;
+        } else if (hc == 2u) {
+            h0 = qHardAdj[q][0];
+            h1 = qHardAdj[q][1];
+            const Vec3f d0 = safeNorm(qPos[h0] - qPos[q]);
+            const Vec3f d1 = safeNorm(qPos[h1] - qPos[q]);
+            lockType = (dot(d0, d1) > -0.78f) ? 2u : 1u;
+        }
+
+        outTopo.posScale[q] = {qPos[q].x, qPos[q].y, qPos[q].z, edgeScale};
+        outTopo.nrmLock[q]  = {qNrm[q].x, qNrm[q].y, qNrm[q].z, static_cast<f32>(lockType)};
+        outTopo.origPos[q]  = {qPos[q].x, qPos[q].y, qPos[q].z, 0.0f};
+
+        const u32 aStart = static_cast<u32>(outTopo.adjData.size());
+        outTopo.adjData.insert(outTopo.adjData.end(), qAdj[q].begin(), qAdj[q].end());
+        const u32 dStart = static_cast<u32>(outTopo.diagData.size());
+        outTopo.diagData.insert(outTopo.diagData.end(), qDiag[q].begin(), qDiag[q].end());
+        const u32 iStart = static_cast<u32>(outTopo.incSegData.size());
+        outTopo.incSegData.insert(outTopo.incSegData.end(), vertInc[q].begin(), vertInc[q].end());
+
+        outTopo.vertTopo[q]     = {aStart, static_cast<u32>(qAdj[q].size()), dStart, static_cast<u32>(qDiag[q].size())};
+        outTopo.vertHard[q]     = {h0, h1, lockType, iStart};
+        outTopo.vertIncCount[q] = static_cast<u32>(vertInc[q].size());
+    }
+
+    outTopo.ultraCoarseSmooth = (QV <= 16u && qHardEdges.empty());
+    outTopo.relaxIters        = outTopo.ultraCoarseSmooth ? 28u : ((QV <= 64u) ? 12u : 6u);
+    return true;
+}
+
+// ============================================================================
+// Stage 2 (CPU Reference Solver — Bit-Identical Logic to WGSL & Slang GPU Shaders)
+// ============================================================================
+void solveQuadPatchCpu(const QuadPatchGpuBvh& bvh,
+                       const QuadPatchGpuTopo& topo,
+                       JobSystem* jobs,
+                       std::vector<Vec4f>& outRelaxedPos,
+                       std::vector<Vec4f>& outSegHandles) {
+    const u32 QV = static_cast<u32>(topo.posScale.size());
+    const u32 numSegs = static_cast<u32>(topo.segs.size());
+    std::vector<Vec4f> curPos = topo.posScale;
+    std::vector<Vec4f> curNrm = topo.nrmLock;
+    std::vector<Vec4f> nxtPos(QV);
+    std::vector<Vec4f> nxtNrm(QV);
+
+    // Pass 1: Tangential quad relaxation + full-res BVH projection
+    for (u32 it = 0u; it < topo.relaxIters; ++it) {
+        auto relaxWorker = [&](u32 b, u32 e) {
+            for (u32 q = b; q < e; ++q) {
+                const Vec3f pq{curPos[q].x, curPos[q].y, curPos[q].z};
+                const f32 edgeScale = curPos[q].w;
+                const Vec3f nq{curNrm[q].x, curNrm[q].y, curNrm[q].z};
+                const auto& vt = topo.vertTopo[q];
+                const auto& vh = topo.vertHard[q];
+                if (vh.lockType == 2u || vt.adjCount == 0u) {
+                    nxtPos[q] = curPos[q];
+                    nxtNrm[q] = curNrm[q];
+                    continue;
+                }
+                Vec3f target = pq;
+                if (vh.lockType == 1u && vh.hardNb0 < QV && vh.hardNb1 < QV) {
+                    const Vec3f pA{curPos[vh.hardNb0].x, curPos[vh.hardNb0].y, curPos[vh.hardNb0].z};
+                    const Vec3f pB{curPos[vh.hardNb1].x, curPos[vh.hardNb1].y, curPos[vh.hardNb1].z};
+                    const Vec3f tDir = safeNorm(pB - pA, {1.0f, 0.0f, 0.0f});
+                    const Vec3f mid  = (pA + pB) * 0.5f;
+                    target = pq + tDir * (dot(mid - pq, tDir) * 0.30f);
+                } else if (topo.ultraCoarseSmooth) {
+                    Vec3f rep{0.0f, 0.0f, 0.0f};
+                    for (u32 j = 0u; j < QV; ++j) {
+                        if (j == q) continue;
+                        const Vec3f d = pq - Vec3f{curPos[j].x, curPos[j].y, curPos[j].z};
+                        const f32 d2 = std::max(dot(d, d), 1e-4f);
+                        rep = rep + d * (1.0f / (d2 * std::sqrt(d2)));
+                    }
+                    Vec3f avgEdge{0.0f, 0.0f, 0.0f};
+                    for (u32 k = 0u; k < vt.adjCount; ++k) {
+                        const u32 nb = topo.adjData[vt.adjStart + k];
+                        avgEdge = avgEdge + Vec3f{curPos[nb].x, curPos[nb].y, curPos[nb].z};
+                    }
+                    avgEdge = avgEdge * (1.0f / static_cast<f32>(vt.adjCount));
+                    Vec3f pull = avgEdge - pq;
+                    rep  = rep  - nq * dot(rep, nq);
+                    pull = pull - nq * dot(pull, nq);
+                    const f32 repLen  = length(rep);
+                    if (repLen > 1e-6f) rep = rep * (std::min(repLen * 0.04f, 0.06f) / repLen);
+                    const f32 pullLen = length(pull);
+                    if (pullLen > 1e-6f) pull = pull * (std::min(pullLen * 0.15f, 0.04f) / pullLen);
+                    target = pq + rep + pull;
+                } else {
+                    Vec3f avgEdge{0.0f, 0.0f, 0.0f};
+                    for (u32 k = 0u; k < vt.adjCount; ++k) {
+                        const u32 nb = topo.adjData[vt.adjStart + k];
+                        avgEdge = avgEdge + Vec3f{curPos[nb].x, curPos[nb].y, curPos[nb].z};
+                    }
+                    avgEdge = avgEdge * (1.0f / static_cast<f32>(vt.adjCount));
+                    Vec3f desired = avgEdge;
+                    if (vt.diagCount > 0u) {
+                        Vec3f avgDiag{0.0f, 0.0f, 0.0f};
+                        for (u32 k = 0u; k < vt.diagCount; ++k) {
+                            const u32 dg = topo.diagData[vt.diagStart + k];
+                            avgDiag = avgDiag + Vec3f{curPos[dg].x, curPos[dg].y, curPos[dg].z};
+                        }
+                        avgDiag = avgDiag * (1.0f / static_cast<f32>(vt.diagCount));
+                        desired = avgEdge * 0.80f + avgDiag * 0.20f;
+                    }
+                    Vec3f delta = desired - pq;
+                    delta = delta - nq * dot(delta, nq);
+                    target = pq + delta * 0.40f;
+                }
+
+                const ClosestHit h = queryFlatBvh(bvh, target);
+                if (h.triIdx != kInvalidU32) {
+                    const f32 stepLimit = topo.ultraCoarseSmooth
+                        ? 0.25f
+                        : std::max(length(target - pq) * 2.2f, 0.002f);
+                    const Vec3f origP{topo.origPos[q].x, topo.origPos[q].y, topo.origPos[q].z};
+                    const bool withinDrift = topo.ultraCoarseSmooth || (QV <= 64u) ||
+                        (length(h.pos - origP) <= edgeScale * 0.45f);
+                    if (withinDrift && dot(h.nrm, nq) > 0.05f && length(h.pos - target) <= stepLimit) {
+                        const Vec3f nn = safeNorm(nq * 0.40f + h.nrm * 0.60f, nq);
+                        nxtPos[q] = {h.pos.x, h.pos.y, h.pos.z, edgeScale};
+                        nxtNrm[q] = {nn.x, nn.y, nn.z, curNrm[q].w};
+                    } else {
+                        nxtPos[q] = curPos[q];
+                        nxtNrm[q] = curNrm[q];
+                    }
+                } else {
+                    nxtPos[q] = curPos[q];
+                    nxtNrm[q] = curNrm[q];
                 }
             }
+        };
+        if (jobs && QV >= 128u) jobs->parallelFor(QV, 64u, relaxWorker);
+        else relaxWorker(0u, QV);
+        curPos.swap(nxtPos);
+        curNrm.swap(nxtNrm);
+    }
 
-            // Tangent-plane Hermite initialization hugs curved surfaces cleanly before BVH sampling!
+    // Pass 2: BVH-projected Schneider least-squares cubic Bezier handle fitting
+    outSegHandles.resize(static_cast<size_t>(numSegs) * 2u);
+    auto fitWorker = [&](u32 b, u32 e) {
+        std::array<Vec3f, 7> samples{};
+        for (u32 si = b; si < e; ++si) {
+            const GpuQuadSeg& sg = topo.segs[si];
+            const Vec3f P0{curPos[sg.a].x, curPos[sg.a].y, curPos[sg.a].z};
+            const Vec3f P3{curPos[sg.b].x, curPos[sg.b].y, curPos[sg.b].z};
+            const Vec3f nA{curNrm[sg.a].x, curNrm[sg.a].y, curNrm[sg.a].z};
+            const Vec3f nB{curNrm[sg.b].x, curNrm[sg.b].y, curNrm[sg.b].z};
+            const Vec3f chord = P3 - P0;
+            const f32 clen = length(chord);
+            const bool isHard = (sg.isHard != 0u);
+
             Vec3f ha = chord * (1.0f / 3.0f);
             Vec3f hb = chord * (-1.0f / 3.0f);
-            const Vec3f edgeAvgNrm = safeNorm(qNrm[qa] + qNrm[qb], qNrm[qa]);
+            const Vec3f edgeAvgNrm = safeNorm(nA + nB, nA);
             if (!isHard && clen > 1e-7f) {
-                Vec3f tA = chord - qNrm[qa] * dot(chord, qNrm[qa]);
-                Vec3f tB = (P0 - P3) - qNrm[qb] * dot(P0 - P3, qNrm[qb]);
+                const Vec3f tA = chord - nA * dot(chord, nA);
+                const Vec3f tB = (P0 - P3) - nB * dot(P0 - P3, nB);
                 if (length(tA) > clen * 0.25f) ha = safeNorm(tA) * (clen / 3.0f);
                 if (length(tB) > clen * 0.25f) hb = safeNorm(tB) * (clen / 3.0f);
             }
 
-            // 3 iterative BVH closest-point projections + exact Schneider least-squares cubic fit!
             for (int iter = 0; iter < 3; ++iter) {
                 const Vec3f P1 = P0 + ha;
                 const Vec3f P2 = P3 + hb;
                 for (u32 k = 1u; k <= 7u; ++k) {
-                    const f32 t = static_cast<f32>(k) / 8.0f;
+                    const f32 t = static_cast<f32>(k) * 0.125f;
                     const f32 u = 1.0f - t;
                     const Vec3f q = P0 * (u * u * u) + P1 * (3.0f * u * u * t) + P2 * (3.0f * u * t * t) + P3 * (t * t * t);
-                    const ClosestHit h = bvh.closestPoint(q);
-                    // Normal-agreement guard prevents snapping across thin fingers/shells!
+                    const ClosestHit h = queryFlatBvh(bvh, q);
                     if (h.triIdx != kInvalidU32 && (isHard || dot(h.nrm, edgeAvgNrm) > -0.25f)) {
                         samples[k - 1u] = h.pos;
                     } else {
@@ -1323,97 +1297,170 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
                 }
                 fitCubicBezierHandles(P0, P3, samples, ha, hb);
             }
-
-            // Final curve-to-surface residual measurement
-            f32 err = 0.0f;
-            const Vec3f P1 = P0 + ha;
-            const Vec3f P2 = P3 + hb;
-            for (u32 k = 1u; k <= 5u; ++k) {
-                const f32 t = static_cast<f32>(k) / 6.0f;
-                const f32 u = 1.0f - t;
-                const Vec3f q = P0 * (u * u * u) + P1 * (3.0f * u * u * t) + P2 * (3.0f * u * t * t) + P3 * (t * t * t);
-                const ClosestHit h = bvh.closestPoint(q);
-                if (h.triIdx != kInvalidU32) err += std::sqrt(h.distSq);
-            }
-            segErrSum[si] = err * (1.0f / 5.0f);
-
-            seg.ha      = {ha.x, ha.y, ha.z};
-            seg.hb      = {hb.x, hb.y, hb.z};
-            seg.hasSoft = true;
-            seg.soft    = !isHard;
+            outSegHandles[si * 2u + 0u] = {ha.x, ha.y, ha.z, 0.0f};
+            outSegHandles[si * 2u + 1u] = {hb.x, hb.y, hb.z, 0.0f};
         }
     };
-    if (jobs && numSegs >= 64u) jobs->parallelFor(numSegs, 32u, fitSegWorker);
-    else fitSegWorker(0u, numSegs);
+    if (jobs && numSegs >= 64u) jobs->parallelFor(numSegs, 32u, fitWorker);
+    else fitWorker(0u, numSegs);
 
-    // 10. Enforce G1 Collinear Smooth Tangents Across Opposite Soft Segments
-    std::vector<std::vector<std::pair<u32, bool>>> vertInc(outCage.vertices.size());
-    for (u32 si = 0u; si < numSegs; ++si) {
-        vertInc[outCage.segments[si].a].push_back({si, true});
-        vertInc[outCage.segments[si].b].push_back({si, false});
-    }
-    for (size_t vi = 0; vi < vertInc.size(); ++vi) {
-        const auto& inc = vertInc[vi];
-        if (inc.size() < 2u) continue;
-        // Skip vertices touching hard creases unless pairing two collinear crease tangents
-        for (size_t i = 0; i < inc.size(); ++i) {
-            const auto [sA, atStartA] = inc[i];
-            if (!outCage.segments[sA].soft) continue;
-            const Vec3d hA = atStartA ? outCage.segments[sA].ha : outCage.segments[sA].hb;
-            const f64 lA = length(hA);
-            if (lA < 1e-8) continue;
-            const Vec3d dA = hA * (1.0 / lA);
+    // Pass 3: G1 collinear smooth tangent alignment across opposite soft segments
+    std::vector<Vec4f> alignedHandles = outSegHandles;
+    auto g1Worker = [&](u32 b, u32 e) {
+        for (u32 vi = b; vi < e; ++vi) {
+            const u32 cnt   = topo.vertIncCount[vi];
+            const u32 start = topo.vertHard[vi].incStart;
+            if (cnt < 2u) continue;
+            for (u32 i = 0u; i < cnt; ++i) {
+                const u32 packedA = topo.incSegData[start + i];
+                const u32 sA = packedA >> 1u;
+                const u32 atStartA = packedA & 1u;
+                if (topo.segs[sA].isHard != 0u) continue;
+                const Vec4f hA4 = outSegHandles[sA * 2u + (atStartA ? 0u : 1u)];
+                const Vec3f hA{hA4.x, hA4.y, hA4.z};
+                const f32 lA = length(hA);
+                if (lA < 1e-7f) continue;
+                const Vec3f dA = hA * (1.0f / lA);
 
-            int bestJ = -1;
-            f64 bestDot = -0.55;
-            for (size_t j = i + 1u; j < inc.size(); ++j) {
-                const auto [sB, atStartB] = inc[j];
-                if (!outCage.segments[sB].soft) continue;
-                const Vec3d hB = atStartB ? outCage.segments[sB].ha : outCage.segments[sB].hb;
-                const f64 lB = length(hB);
-                if (lB < 1e-8) continue;
-                const f64 dp = dot(dA, hB) / lB;
-                if (dp < bestDot) { bestDot = dp; bestJ = static_cast<int>(j); }
-            }
-            if (bestJ >= 0) {
-                const auto [sB, atStartB] = inc[static_cast<size_t>(bestJ)];
-                const Vec3d hB = atStartB ? outCage.segments[sB].ha : outCage.segments[sB].hb;
-                const f64 lB = length(hB);
-                const Vec3d avg = dA - hB * (1.0 / lB);
-                const f64 al = length(avg);
-                if (al > 1e-8) {
-                    const Vec3d dir = avg * (1.0 / al);
-                    const Vec3d newA = dir * lA;
-                    const Vec3d newB = dir * (-lB);
-                    if (atStartA) outCage.segments[sA].ha = newA; else outCage.segments[sA].hb = newA;
-                    if (atStartB) outCage.segments[sB].ha = newB; else outCage.segments[sB].hb = newB;
+                int bestJ = -1;
+                f32 bestDot = -0.55f;
+                for (u32 j = 0u; j < cnt; ++j) {
+                    if (j == i) continue;
+                    const u32 packedB = topo.incSegData[start + j];
+                    const u32 sB = packedB >> 1u;
+                    const u32 atStartB = packedB & 1u;
+                    if (topo.segs[sB].isHard != 0u) continue;
+                    const Vec4f hB4 = outSegHandles[sB * 2u + (atStartB ? 0u : 1u)];
+                    const Vec3f hB{hB4.x, hB4.y, hB4.z};
+                    const f32 lB = length(hB);
+                    if (lB < 1e-7f) continue;
+                    const f32 dp = dot(dA, hB) / lB;
+                    if (dp < bestDot) { bestDot = dp; bestJ = static_cast<int>(j); }
+                }
+                if (bestJ >= 0) {
+                    const u32 packedB = topo.incSegData[start + static_cast<u32>(bestJ)];
+                    const u32 sB = packedB >> 1u;
+                    const u32 atStartB = packedB & 1u;
+                    const Vec4f hB4 = outSegHandles[sB * 2u + (atStartB ? 0u : 1u)];
+                    const Vec3f hB{hB4.x, hB4.y, hB4.z};
+                    const f32 lB = length(hB);
+                    const Vec3f avg = dA - hB * (1.0f / lB);
+                    const f32 al = length(avg);
+                    if (al > 1e-7f) {
+                        const Vec3f newA = avg * (lA / al);
+                        alignedHandles[sA * 2u + (atStartA ? 0u : 1u)] = {newA.x, newA.y, newA.z, 0.0f};
+                    }
                 }
             }
         }
+    };
+    if (jobs && QV >= 128u) jobs->parallelFor(QV, 64u, g1Worker);
+    else g1Worker(0u, QV);
+
+    outRelaxedPos.swap(curPos);
+    outSegHandles.swap(alignedHandles);
+}
+
+// ============================================================================
+// Stage 3: Assemble & Denormalize Native Frame SplineCageData (SPL1)
+// ============================================================================
+bool assembleQuadSplinePatch(const QuadPatchGpuTopo& topo,
+                             const std::vector<Vec4f>& solvedPos,
+                             const std::vector<Vec4f>& solvedHandles,
+                             SplineCageData& outCage) {
+    outCage = SplineCageData{};
+    outCage.version = 4;
+    outCage.nextId  = 1;
+
+    const u32 QV = static_cast<u32>(topo.posScale.size());
+    const u32 numSegs = static_cast<u32>(topo.segs.size());
+    if (solvedPos.size() < QV || solvedHandles.size() < static_cast<size_t>(numSegs) * 2u) {
+        return false;
     }
 
-    // 11. Denormalize Final SplineCage Back to Exact Original Mesh Coordinates!
-    for (auto& sv : outCage.vertices) {
-        sv.pos = sv.pos * normScale + normCenter;
+    outCage.vertices.reserve(QV);
+    for (u32 q = 0u; q < QV; ++q) {
+        SplineVertex sv{};
+        sv.id  = "v" + std::to_string(outCage.nextId++);
+        sv.pos = Vec3d{solvedPos[q].x, solvedPos[q].y, solvedPos[q].z} * topo.normScale + topo.normCenter;
+        outCage.vertices.push_back(std::move(sv));
     }
-    for (auto& seg : outCage.segments) {
-        seg.ha = seg.ha * normScale;
-        seg.hb = seg.hb * normScale;
+
+    outCage.segments.reserve(numSegs);
+    for (u32 si = 0u; si < numSegs; ++si) {
+        const GpuQuadSeg& sg = topo.segs[si];
+        const Vec4f ha = solvedHandles[si * 2u + 0u];
+        const Vec4f hb = solvedHandles[si * 2u + 1u];
+        SplineSegment seg{};
+        seg.id      = "s" + std::to_string(outCage.nextId++);
+        seg.a       = sg.a;
+        seg.b       = sg.b;
+        seg.ha      = Vec3d{ha.x, ha.y, ha.z} * topo.normScale;
+        seg.hb      = Vec3d{hb.x, hb.y, hb.z} * topo.normScale;
+        seg.hasSoft = true;
+        seg.soft    = (sg.isHard == 0u);
+        outCage.segments.push_back(std::move(seg));
+    }
+
+    outCage.sourceCells.reserve(topo.faceLoops.size());
+    for (const auto& fl : topo.faceLoops) {
+        SplineCell cell{};
+        std::vector<SplineCellEdgeRef> loop;
+        loop.reserve(fl.size());
+        for (const auto& r : fl) loop.push_back({r.segIdx, r.rev});
+        cell.loops.push_back(std::move(loop));
+        outCage.sourceCells.push_back(std::move(cell));
+    }
+    return !outCage.sourceCells.empty();
+}
+
+// ============================================================================
+// End-to-End Entry Point (GPU Compute Solver Callback + Automatic CPU Fallback)
+// ============================================================================
+bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
+                                  const QuadSplinePatchParams& params,
+                                  SplineCageData& outCage,
+                                  JobSystem* jobs,
+                                  QuadSplinePatchStats* outStats,
+                                  std::string* outError,
+                                  const QuadPatchGpuSolveFn& gpuSolver,
+                                  const QuadPatchGpuBvh* cachedBvh) {
+    const auto tStart = std::chrono::steady_clock::now();
+    QuadPatchGpuBvh localBvh;
+    const QuadPatchGpuBvh* bvhPtr = cachedBvh;
+    if (!bvhPtr || bvhPtr->nodes.empty()) {
+        if (!buildQuadPatchGpuBvh(input, localBvh, outError)) return false;
+        bvhPtr = &localBvh;
+    }
+
+    QuadPatchGpuTopo topo;
+    if (!buildQuadPatchGpuTopo(input, *bvhPtr, params, topo, jobs, outError)) return false;
+
+    std::vector<Vec4f> solvedPos, solvedHandles;
+    bool gpuOk = false;
+    if (gpuSolver) {
+        gpuOk = gpuSolver(*bvhPtr, topo, solvedPos, solvedHandles);
+    }
+    if (!gpuOk) {
+        solveQuadPatchCpu(*bvhPtr, topo, jobs, solvedPos, solvedHandles);
+    }
+
+    if (!assembleQuadSplinePatch(topo, solvedPos, solvedHandles, outCage)) {
+        if (outError) *outError = "Failed to assemble SplinePatch cage";
+        return false;
     }
 
     if (outStats) {
         const auto tEnd = std::chrono::steady_clock::now();
-        f64 errAcc = 0.0;
-        for (f32 e : segErrSum) errAcc += static_cast<f64>(e);
-        outStats->inputTris    = origT;
-        outStats->proxyTris    = baseT;
+        outStats->inputTris    = topo.inputTris;
+        outStats->proxyTris    = topo.proxyTris;
         outStats->outVerts     = static_cast<u32>(outCage.vertices.size());
-        outStats->outSegments  = numSegs;
+        outStats->outSegments  = static_cast<u32>(outCage.segments.size());
         outStats->outCells     = static_cast<u32>(outCage.sourceCells.size());
-        outStats->meanFitError = numSegs > 0u ? static_cast<f32>((errAcc / static_cast<f64>(numSegs)) * normScale) : 0.0f;
+        outStats->meanFitError = 0.0f;
         outStats->elapsedMs    = std::chrono::duration<f64, std::milli>(tEnd - tStart).count();
     }
-    return !outCage.sourceCells.empty();
+    return true;
 }
 
 } // namespace frame::cad

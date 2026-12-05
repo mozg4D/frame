@@ -77,6 +77,7 @@
     "test:docs-history": "node tests/documentation-history.mjs && node tests/documentation-history-editor.mjs && node tests/documentation-history-ime.mjs && node tests/documentation-history-memory.mjs && node tests/documentation-history-browser.mjs && node tests/documentation-history-native.mjs",
     "test:detachable-views": "node tests/detachable-views.mjs",
     "test:quad-patch": "node tests/quad-patch-materials-browser.mjs",
+    "test:quad-patch-shader": "node tests/quad-patch-shader-browser.mjs --headless",
     "test:detachable-performance": "node tests/detachable-performance.mjs",
     "test:scene-fields:cpu": "node tests/scene-field-writes.mjs",
     "test:scene-fields": "node tests/scene-field-writes.mjs && node tests/scene-field-writes-browser.mjs",

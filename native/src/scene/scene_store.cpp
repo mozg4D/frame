@@ -311,6 +311,8 @@ void SceneStore::clear() {
     morphTags_.clear();
     physicsTags_.clear();
     curvatureTags_.clear();
+    quadPatchTags_.clear();
+    pendingQuadPatchRestores_.clear();
     materialTags_.clear();
     entityErrors_.clear();
     opaqueObjectParams_.clear();
@@ -1053,6 +1055,7 @@ void SceneStore::destroyEntity(EntityId id) {
     morphTags_.erase(id.raw);
     physicsTags_.erase(id.raw);
     curvatureTags_.erase(id.raw);
+    quadPatchTags_.erase(id.raw);
     materialTags_.erase(id.raw);
     entityErrors_.erase(id.raw);
     opaqueObjectParams_.erase(id.raw);
@@ -1566,6 +1569,28 @@ bool SceneStore::removeCurvatureTagAt(EntityId id, u32 tagIdx) {
 }
 void SceneStore::removeCurvatureTag(EntityId id) {
     if (curvatureTags_.erase(id.raw) > 0) ++cadGeneratorRevision_;
+}
+
+QuadPatchTag* SceneStore::quadPatchTag(EntityId id) {
+    auto it = quadPatchTags_.find(id.raw);
+    return it != quadPatchTags_.end() ? &it->second : nullptr;
+}
+const QuadPatchTag* SceneStore::quadPatchTag(EntityId id) const {
+    auto it = quadPatchTags_.find(id.raw);
+    return it != quadPatchTags_.end() ? &it->second : nullptr;
+}
+QuadPatchTag& SceneStore::ensureQuadPatchTag(EntityId id) {
+    ++cadGeneratorRevision_;
+    return quadPatchTags_[id.raw];
+}
+void SceneStore::removeQuadPatchTag(EntityId id) {
+    auto it = quadPatchTags_.find(id.raw);
+    if (it == quadPatchTags_.end()) return;
+    if (it->second.hasSourceBackup && it->second.sourceBackup) {
+        pendingQuadPatchRestores_.emplace_back(id, it->second.sourceBackup);
+    }
+    quadPatchTags_.erase(it);
+    ++cadGeneratorRevision_;
 }
 
 const std::vector<MaterialFaceTag>* SceneStore::materialTags(EntityId id) const {
@@ -3282,7 +3307,9 @@ bool SceneStore::updateSplinePatchAutoLod(Vec3d cameraWorldPos,
 
 bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                        std::vector<u32>& outRebuiltMeshIndices,
-                                       const GpuSplinePatchFn& gpuPatchFn) {
+                                       const GpuSplinePatchFn& gpuPatchFn,
+                                       const cad::QuadPatchGpuSolveFn& quadPatchGpuFn,
+                                       JobSystem* jobs) {
     outRebuiltMeshIndices.clear();
     if (!hasCadGenerators()) return false;
 
@@ -3792,6 +3819,76 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 outRebuiltMeshIndices.push_back(meshIndices_[slot]);
                 markDirtySlot(slot);
                 fullGpuUploadPending_ = true;
+            }
+        }
+    }
+
+    // Pass 4: Drain removed QuadPatchTag source-mesh restores, then evaluate active live GPU QuadPatchTags!
+    if (!pendingQuadPatchRestores_.empty()) {
+        auto restores = std::move(pendingQuadPatchRestores_);
+        pendingQuadPatchRestores_.clear();
+        for (auto& [eid, backup] : restores) {
+            if (!backup || !isAlive(eid)) continue;
+            if (quadPatchTags_.find(eid.raw) != quadPatchTags_.end()) continue;
+            const u32 slot = handles_.toDense(eid);
+            const u32 mIdx = meshIndices_[slot];
+            if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
+            meshes[mIdx] = *backup;
+            meshes[mIdx].recomputeBounds();
+            localSpheres_[slot] = meshes[mIdx].sphere;
+            outRebuiltMeshIndices.push_back(mIdx);
+            markDirtySlot(slot);
+            fullGpuUploadPending_ = true;
+        }
+    }
+
+    if (!quadPatchTags_.empty()) {
+        for (auto& [rawId, qt] : quadPatchTags_) {
+            const EntityId id{rawId};
+            if (!isAlive(id)) continue;
+            const u32 slot = handles_.toDense(id);
+            const u32 mIdx = meshIndices_[slot];
+            if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
+            CanonicalMesh& m = meshes[mIdx];
+            if (m.positions.empty() || m.indices.size() < 3u) continue;
+            qt.cells = std::clamp<u32>(qt.cells, 6u, 6000u);
+
+            if (!qt.hasSourceBackup || !qt.sourceBackup) {
+                qt.sourceBackup    = std::make_shared<CanonicalMesh>(m);
+                qt.hasSourceBackup = true;
+                qt.appliedCells    = 0u;
+                qt.cachedBvh       = std::make_shared<cad::QuadPatchGpuBvh>();
+                cad::buildQuadPatchGpuBvh(*qt.sourceBackup, *qt.cachedBvh);
+            }
+
+            if (qt.appliedCells != qt.cells || !qt.liveCage) {
+                const u32 subdiv = (qt.cells <= 200u) ? 6u : (qt.cells <= 800u ? 5u : (qt.cells <= 2500u ? 4u : 3u));
+                cad::QuadSplinePatchParams qp{};
+                qp.targetCells    = qt.cells;
+                qp.creaseAngleDeg = std::clamp(qt.sourceBackup->creaseAngleDeg, 5.0f, 175.0f);
+                qp.organicMode    = true;
+                qp.subdiv         = subdiv;
+
+                auto cage = std::make_shared<SplineCageData>();
+                if (cad::convertMeshToQuadSplinePatch(*qt.sourceBackup, qp, *cage, jobs, nullptr, nullptr,
+                                                      quadPatchGpuFn, qt.cachedBvh.get())) {
+                    SplinePatchOptions spOpts{};
+                    spOpts.mode    = SplinePatchMode::Organic;
+                    spOpts.subdiv  = subdiv;
+                    spOpts.autoLod = false;
+                    CanonicalMesh evalMesh{};
+                    if (evaluateSplinePatch(*cage, spOpts, evalMesh)) {
+                        applyMaterialTagsToMesh(id, evalMesh);
+                        evalMesh.recomputeBounds();
+                        m = std::move(evalMesh);
+                        localSpheres_[slot] = m.sphere;
+                        qt.liveCage     = std::move(cage);
+                        qt.appliedCells = qt.cells;
+                        outRebuiltMeshIndices.push_back(mIdx);
+                        markDirtySlot(slot);
+                        fullGpuUploadPending_ = true;
+                    }
+                }
             }
         }
     }

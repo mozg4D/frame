@@ -31,6 +31,7 @@
 #include "io/mesh_io.hpp"
 #include "io/step_io.hpp"
 #include "render/dxr_pathtracer.hpp"
+#include "render/gpu_quad_patch.hpp"
 #include "render/gpu_spline_patch.hpp"
 #include "render/material_system.hpp"
 #include "render/visbuf_renderer.hpp"
@@ -227,7 +228,7 @@ bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox) {
         const auto& ls = scene.localSpheres()[slot];
         const Mat4d& w = scene.worldTransforms()[slot];
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
-        const f32 r = static_cast<f32>(std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 0.25));
+        const f32 r = static_cast<f32>(std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4));
         outBox.expand({static_cast<f32>(wc.x) - r, static_cast<f32>(wc.y) - r, static_cast<f32>(wc.z) - r});
         outBox.expand({static_cast<f32>(wc.x) + r, static_cast<f32>(wc.y) + r, static_cast<f32>(wc.z) + r});
         any = true;
@@ -254,7 +255,7 @@ void frameSelectionOrScene(const SceneStore& scene, ViewportCamera& cam) {
     Aabb3f box{};
     if (computeSelectionOrSceneBounds(scene, box)) {
         const Vec3f c = box.center();
-        cam.frameBounds({c.x, c.y, c.z}, std::max(box.radius() * 1.45f, 0.5f));
+        cam.frameBounds({c.x, c.y, c.z}, std::max(box.radius() * 1.45f, 1e-4f));
     } else if (cam.isOrtho()) {
         cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
     } else {
@@ -268,7 +269,7 @@ void frameAllPanes(const SceneStore& scene, std::array<ViewportPane, 4>& panes) 
     for (auto& p : panes) {
         if (any) {
             const Vec3f c = box.center();
-            p.cam.frameBounds({c.x, c.y, c.z}, std::max(box.radius() * 1.45f, 0.5f));
+            p.cam.frameBounds({c.x, c.y, c.z}, std::max(box.radius() * 1.45f, 1e-4f));
         } else if (p.cam.isOrtho()) {
             p.cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
         } else {
@@ -452,11 +453,14 @@ static bool pickVisibleSplineWorldPoint(const SceneStore& scene,
     return found;
 }
 
-// Collects 3D depth-tested world lines (in GPU-origin space) for loose/dangling SplinePatch spans
-// and unselected SplinePatch cages so they render with exact Reverse-Z depth occlusion against surfaces!
+// Collects 3D depth-tested world lines (in GPU-origin space) for standalone splines,
+// selected spline segments, dangling SplinePatch spans, and unselected wire/iso cages
+// so EVERY spline renders with exact Reverse-Z hardware depth occlusion against polygons!
 void collectWorldSplineLines(const SceneStore& scene,
                              Vec3d gpuOrigin,
                              render::ShadingMode mode,
+                             EntityId splineSelOwner,
+                             const spline_edit::SplineSelection& splineSel,
                              std::vector<render::WorldLineVertex>& outLines) {
     outLines.clear();
     if (!scene.hasCadGenerators()) return;
@@ -465,39 +469,63 @@ void collectWorldSplineLines(const SceneStore& scene,
     std::vector<Vec3d> pts;
     for (u32 slot = 0; slot < n; ++slot) {
         const EntityKind ek = scene.kinds()[slot];
-        if (ek != EntityKind::Spline && ek != EntityKind::SplinePatch) continue;
+        if (ek != EntityKind::Spline && ek != EntityKind::ParamSpline && ek != EntityKind::SplinePatch) continue;
         if (!scene.isSlotVisibleEffective(slot)) continue;
         const EntityId eid = scene.entityIds()[slot];
         const SplineNodeData* sd = scene.splineData(eid);
         if (!sd || sd->cage.segments.empty()) continue;
 
-        const bool isPatch = (ek == EntityKind::SplinePatch) || sd->isSurfacePatch;
-        if (!isPatch) continue;
+        const bool isPatch       = (ek == EntityKind::SplinePatch) || sd->isSurfacePatch;
+        const bool isActiveOwner = (eid == splineSelOwner);
+        const bool isSelected    = (scene.flags()[slot] & kEntitySelected) != 0;
 
-        // Identify segments belonging to at least one emitted surface cell vs dangling/loose spans!
-        std::vector<u8> inCell(sd->cage.segments.size(), 0u);
-        for (const auto& cell : sd->cage.sourceCells) {
-            for (const auto& lp : cell.loops) {
-                for (const auto& er : lp) {
-                    if (er.edge < inCell.size()) inCell[er.edge] = 1u;
+        // Skip child splines consumed by an enabled CAD generator unless directly selected/edited
+        if (!isPatch && !isSelected && !isActiveOwner) {
+            const u32 pSlot = scene.parentSlots()[slot];
+            if (pSlot != kInvalidU32) {
+                const EntityKind pk = scene.kinds()[pSlot];
+                if ((pk == EntityKind::SplinePatch || pk == EntityKind::Extrude || pk == EntityKind::Lathe || pk == EntityKind::Sweep) &&
+                    (scene.flags()[pSlot] & kEntityEnabled) != 0 && (scene.flags()[pSlot] & kEntitySelected) == 0) {
+                    continue;
                 }
             }
         }
 
-        const bool isSelected = (scene.flags()[slot] & kEntitySelected) != 0;
-        const Mat4d& world = scene.worldTransforms()[slot];
+        // Identify segments belonging to at least one emitted surface cell vs dangling/loose spans!
+        std::vector<u8> inCell;
+        if (isPatch) {
+            inCell.assign(sd->cage.segments.size(), 0u);
+            for (const auto& cell : sd->cage.sourceCells) {
+                for (const auto& lp : cell.loops) {
+                    for (const auto& er : lp) {
+                        if (er.edge < inCell.size()) inCell[er.edge] = 1u;
+                    }
+                }
+            }
+        }
+
+        const Mat4d& world    = scene.worldTransforms()[slot];
+        const u32 curveCol    = isSelected ? packRgba8(74, 214, 255, 240) : packRgba8(64, 158, 212, 185);
+        const u32 selSegCol   = packRgba8(255, 224, 92, 255);
         const u32 danglingCol = isSelected ? packRgba8(84, 224, 255, 245) : packRgba8(92, 184, 232, 225);
         const u32 cageCol     = packRgba8(72, 160, 210, 170);
+        const u32 segCount    = static_cast<u32>(sd->cage.segments.size());
+        const u32 sampleSteps = (segCount > 1000u) ? 6u : (segCount > 250u ? 10u : 14u);
 
-        for (u32 si = 0; si < static_cast<u32>(sd->cage.segments.size()); ++si) {
-            const bool isDangling = (inCell[si] == 0u);
-            // Always draw dangling/loose spans with 3D depth occlusion; draw full cage on unselected patches in Wire/Iso modes
-            if (!isDangling && (isSelected || (mode != render::ShadingMode::Wireframe && mode != render::ShadingMode::IsoparmsOnly))) {
-                continue;
+        for (u32 si = 0; si < segCount; ++si) {
+            const bool segSel = isActiveOwner &&
+                std::binary_search(splineSel.segments.begin(), splineSel.segments.end(), si);
+            if (isPatch) {
+                const bool isDangling = (inCell[si] == 0u);
+                // SplinePatch cell seams already render depth-certified via msMeshEdgeLines!
+                // Emit via worldLines only for dangling spans, explicitly selected segments, or pure Wire/Iso on unselected patches.
+                if (!isDangling && !segSel && (isSelected || (mode != render::ShadingMode::Wireframe && mode != render::ShadingMode::IsoparmsOnly))) {
+                    continue;
+                }
             }
             pts.clear();
-            spline_edit::sampleSegment(sd->cage, si, 14u, pts);
-            const u32 col = isDangling ? danglingCol : cageCol;
+            spline_edit::sampleSegment(sd->cage, si, sampleSteps, pts);
+            const u32 col = segSel ? selSegCol : (isPatch ? (inCell[si] == 0u ? danglingCol : cageCol) : curveCol);
             for (size_t k = 0; k + 1 < pts.size(); ++k) {
                 const Vec3d w0 = world.transformPoint(pts[k]) - gpuOrigin;
                 const Vec3d w1 = world.transformPoint(pts[k + 1]) - gpuOrigin;
@@ -511,16 +539,20 @@ void collectWorldSplineLines(const SceneStore& scene,
 void appendSplineAndMotionOverlays(const SceneStore& scene,
                                    EntityId splineSelOwner,
                                    const spline_edit::SplineSelection& splineSel,
+                                   mesh_edit::EditMode editMode,
                                    const ViewportCamera& cam,
                                    u32 paneW,
                                    u32 paneH,
                                    f32 uiScale,
                                    editor::GizmoDrawList& out) {
-    // 1. Render all visible editable Spline / ParamSpline / SplinePatch curves, vertices & Bezier handles (0 cost on 500k plain scenes!)
+    // 1. Control vertices & Bezier handles only (all 3D spline curves render hardware depth-tested via
+    //    msMeshEdgeLines + collectWorldSplineLines!). Strictly bounded so UiRenderer::kMaxQuads never overflows
+    //    and UI + Transform Gizmo remain 100% visible even on 6000-cell SplinePatches!
+    constexpr size_t kMaxSplineOverlayQuads = 1024u;
+    size_t emittedSplineQuads = 0u;
     if (scene.hasCadGenerators()) {
         const u32 n = scene.count();
-        std::vector<Vec3d> curvePts;
-        for (u32 slot = 0; slot < n; ++slot) {
+        for (u32 slot = 0; slot < n && emittedSplineQuads < kMaxSplineOverlayQuads; ++slot) {
             const EntityKind ek = scene.kinds()[slot];
             if (ek != EntityKind::Spline && ek != EntityKind::ParamSpline && ek != EntityKind::SplinePatch) continue;
             if (!scene.isSlotVisibleEffective(slot)) continue;
@@ -530,70 +562,64 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
 
             const bool isActiveOwner = (eid == splineSelOwner);
             const bool isSelected    = (scene.flags()[slot] & kEntitySelected) != 0;
-            // Unselected SplinePatches & child splines of enabled CAD surface builders already render their GPU Isoparms (zero CPU cost!)
-            if (ek == EntityKind::SplinePatch && !isSelected && !isActiveOwner) continue;
-            if (!isSelected && !isActiveOwner) {
-                const u32 pSlot = scene.parentSlots()[slot];
-                if (pSlot != kInvalidU32) {
-                    const EntityKind pk = scene.kinds()[pSlot];
-                    if ((pk == EntityKind::SplinePatch || pk == EntityKind::Extrude || pk == EntityKind::Lathe || pk == EntityKind::Sweep) &&
-                        (scene.flags()[pSlot] & kEntityEnabled) != 0 && (scene.flags()[pSlot] & kEntitySelected) == 0) {
-                        continue;
-                    }
-                }
-            }
-            const Mat4d& world = scene.worldTransforms()[slot];
+            if (!isSelected && !isActiveOwner) continue;
 
+            // In Object mode, dense SplinePatch cages (e.g. Quad Patch outputs) render clean depth-occluded
+            // cyan isoparms without flooding the 2D overlay with thousands of unoccluded vertex dots!
+            const bool isPatch = (ek == EntityKind::SplinePatch) || sd->isSurfacePatch;
+            if (isPatch && editMode == mesh_edit::EditMode::Object && (!isActiveOwner || splineSel.empty())) {
+                continue;
+            }
+            const bool onlySelectedVerts = (sd->cage.vertices.size() > 128u);
+
+            const Mat4d& world = scene.worldTransforms()[slot];
             auto projW = [&](Vec3d lp, Vec2f& outPx) -> bool {
                 return cam.projectWorldToScreen(world.transformPoint(lp), paneW, paneH, outPx);
             };
 
-            const u32 curveCol    = isSelected ? packRgba8(74, 214, 255, 240) : packRgba8(64, 158, 212, 185);
-            const u32 selSegCol   = packRgba8(255, 224, 92, 255);
-            const u32 handleLine  = packRgba8(248, 174, 72, 215);
-            const u32 handleKnob  = packRgba8(255, 198, 86, 255);
-            const u32 activeKnob  = packRgba8(255, 244, 152, 255);
+            const u32 handleLine = packRgba8(248, 174, 72, 215);
+            const u32 handleKnob = packRgba8(255, 198, 86, 255);
+            const u32 activeKnob = packRgba8(255, 244, 152, 255);
 
-            // Cubic curve segments
-            for (u32 si = 0; si < sd->cage.segments.size(); ++si) {
-                const bool segSel = isActiveOwner &&
-                    std::binary_search(splineSel.segments.begin(), splineSel.segments.end(), si);
-                curvePts.clear();
-                spline_edit::sampleSegment(sd->cage, si, 14u, curvePts);
-                const f32 thick = (segSel ? 3.0f : (isSelected ? 2.1f : 1.5f)) * uiScale;
-                const u32 col   = segSel ? selSegCol : curveCol;
-                for (size_t k = 0; k + 1 < curvePts.size(); ++k) {
-                    Vec2f p0{}, p1{};
-                    if (projW(curvePts[k], p0) && projW(curvePts[k + 1], p1)) {
-                        out.lines.push_back({p0, p1, thick, col});
+            for (u32 si = 0; si < sd->cage.segments.size() && emittedSplineQuads < kMaxSplineOverlayQuads; ++si) {
+                const auto& s = sd->cage.segments[si];
+                if (s.a >= sd->cage.vertices.size() || s.b >= sd->cage.vertices.size()) continue;
+                auto drawHandle = [&](u32 vIdx, Vec3d relH, bool isStart) {
+                    if (emittedSplineQuads >= kMaxSplineOverlayQuads) return;
+                    if (dot(relH, relH) < 1e-12) return;
+                    const bool vSel = isActiveOwner &&
+                        (std::binary_search(splineSel.vertices.begin(), splineSel.vertices.end(), vIdx) ||
+                         (splineSel.activeHandle.segIdx == si && splineSel.activeHandle.isStart == isStart));
+                    if (!vSel && sd->cage.vertices.size() > 16) return;
+                    Vec2f vp{}, hp{};
+                    if (projW(sd->cage.vertices[vIdx].pos, vp) && projW(sd->cage.vertices[vIdx].pos + relH, hp)) {
+                        out.lines.push_back({vp, hp, 1.3f * uiScale, handleLine});
+                        const bool isActH = isActiveOwner && splineSel.activeHandle.segIdx == si && splineSel.activeHandle.isStart == isStart;
+                        out.quads.push_back({hp, (isActH ? 4.4f : 3.4f) * uiScale, 4.0f * uiScale, 1.0f,
+                                             isActH ? activeKnob : handleKnob, packRgba8(24, 18, 10, 230)});
+                        emittedSplineQuads += 2u;
                     }
-                }
+                };
+                drawHandle(s.a, s.ha, true);
+                drawHandle(s.b, s.hb, false);
             }
 
-            // Control vertices & Bezier handles when spline is selected
-            if (isSelected || isActiveOwner) {
-                for (u32 si = 0; si < sd->cage.segments.size(); ++si) {
-                    const auto& s = sd->cage.segments[si];
-                    if (s.a >= sd->cage.vertices.size() || s.b >= sd->cage.vertices.size()) continue;
-                    auto drawHandle = [&](u32 vIdx, Vec3d relH, bool isStart) {
-                        if (dot(relH, relH) < 1e-12) return;
-                        const bool vSel = isActiveOwner &&
-                            (std::binary_search(splineSel.vertices.begin(), splineSel.vertices.end(), vIdx) ||
-                             (splineSel.activeHandle.segIdx == si && splineSel.activeHandle.isStart == isStart));
-                        if (!vSel && sd->cage.vertices.size() > 16) return;
-                        Vec2f vp{}, hp{};
-                        if (projW(sd->cage.vertices[vIdx].pos, vp) && projW(sd->cage.vertices[vIdx].pos + relH, hp)) {
-                            out.lines.push_back({vp, hp, 1.3f * uiScale, handleLine});
-                            const bool isActH = isActiveOwner && splineSel.activeHandle.segIdx == si && splineSel.activeHandle.isStart == isStart;
-                            out.quads.push_back({hp, (isActH ? 4.4f : 3.4f) * uiScale, 4.0f * uiScale, 1.0f,
-                                                 isActH ? activeKnob : handleKnob, packRgba8(24, 18, 10, 230)});
-                        }
-                    };
-                    drawHandle(s.a, s.ha, true);
-                    drawHandle(s.b, s.hb, false);
+            if (onlySelectedVerts) {
+                if (isActiveOwner) {
+                    for (u32 vi : splineSel.vertices) {
+                        if (vi >= sd->cage.vertices.size() || emittedSplineQuads >= kMaxSplineOverlayQuads) break;
+                        Vec2f vp{};
+                        if (!projW(sd->cage.vertices[vi].pos, vp)) continue;
+                        out.quads.push_back({
+                            vp, 4.5f * uiScale, 1.0f, 1.2f,
+                            packRgba8(255, 226, 96, 255),
+                            packRgba8(14, 22, 32, 240)
+                        });
+                        ++emittedSplineQuads;
+                    }
                 }
-
-                for (u32 vi = 0; vi < sd->cage.vertices.size(); ++vi) {
+            } else {
+                for (u32 vi = 0; vi < sd->cage.vertices.size() && emittedSplineQuads < kMaxSplineOverlayQuads; ++vi) {
                     Vec2f vp{};
                     if (!projW(sd->cage.vertices[vi].pos, vp)) continue;
                     const bool vSel = isActiveOwner &&
@@ -603,6 +629,7 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
                         vSel ? packRgba8(255, 226, 96, 255) : packRgba8(96, 224, 255, 235),
                         packRgba8(14, 22, 32, 240)
                     });
+                    ++emittedSplineQuads;
                 }
             }
         }
@@ -842,16 +869,31 @@ int main(int argc, char** argv) {
         streamline.initEarly(exeDir);
     }
 
+    auto showStartupErrorDialog = [&](const std::string& msg) {
+        if (isHeadlessAiBoot) return;
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, msg.c_str(), -1, nullptr, 0);
+        std::wstring wmsg(static_cast<size_t>(std::max(wlen, 1)), L'\0');
+        if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, msg.c_str(), -1, wmsg.data(), wlen);
+        MessageBoxW(nullptr, wmsg.c_str(), L"Frame Native — Startup Error", MB_OK | MB_ICONERROR);
+    };
+
     gpu::Dx12Context dx12;
     gpu::Dx12InitOptions dxOpts{};
     dxOpts.enableDebugLayer = enableDebugGpu;
     dxOpts.streamline       = skipStreamline ? nullptr : &streamline;
     dxOpts.agilitySdkDir    = agilitySdkDir;
-    if (!dx12.init(dxOpts)) return 1;
+    if (!dx12.init(dxOpts)) {
+        const std::string err = dx12.lastError().empty()
+            ? "DirectX 12 initialization failed. Please check that your GPU supports DirectX 12 Ultimate (Mesh Shaders) and drivers are up to date."
+            : dx12.lastError();
+        showStartupErrorDialog(err);
+        return 1;
+    }
 
     gpu::Win32Window mainWin;
     if (!mainWin.create(dx12, L"Frame Native — DX12 Core Editor & DXR Path Tracer", 1440, 860, !isHeadlessAiBoot, !skipStreamline)) {
         std::fprintf(stderr, "Failed to create main Win32 window\n");
+        showStartupErrorDialog("Failed to create DirectX 12 application window / swapchain.");
         return 1;
     }
 
@@ -867,6 +909,21 @@ int main(int argc, char** argv) {
     if (gpuSplineReady) {
         gpuPatchFn = [&gpuSplineGen](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outMesh) -> bool {
             return gpuSplineGen.evaluateCageOnGpu(cage, opts, 1.0f, outMesh);
+        };
+    }
+
+    render::Dx12QuadPatchSolver quadPatchSolver;
+    const bool quadPatchGpuReady = quadPatchSolver.init(dx12, shaderDir);
+    cad::QuadPatchGpuSolveFn quadPatchGpuFn;
+    if (quadPatchGpuReady) {
+        quadPatchGpuFn = [&quadPatchSolver](const cad::QuadPatchGpuBvh& bvh,
+                                            const cad::QuadPatchGpuTopo& topo,
+                                            std::vector<Vec4f>& outPos,
+                                            std::vector<Vec4f>& outHandles) -> bool {
+            const u64 bvhKey = reinterpret_cast<uintptr_t>(bvh.nodes.data()) ^
+                               (static_cast<u64>(bvh.tris.size()) << 32) ^
+                               static_cast<u64>(bvh.nodes.size());
+            return quadPatchSolver.solve(bvhKey, bvh, topo, outPos, outHandles);
         };
     }
 
@@ -1206,7 +1263,7 @@ int main(int argc, char** argv) {
                     Aabb3f box{};
                     if (computeSelectionOrSceneBounds(scene, box)) {
                         const Vec3f c = box.center();
-                        const f32   r = std::max(box.radius() * 1.45f, 0.5f);
+                        const f32   r = std::max(box.radius() * 1.45f, 1e-4f);
                         for (u32 i = 1; i < 4; ++i) panes[i].cam.frameBounds({c.x, c.y, c.z}, r);
                     }
                 }
@@ -1265,6 +1322,7 @@ int main(int argc, char** argv) {
             compSel.clear();
             compTopoDirty = true;
             editMode = mesh_edit::EditMode::Object;
+            scene.evaluateHierarchy(jobs);
             frameAllPanes(scene, panes);
             statusBanner = "Opened " + fileUtf8 + " (" + std::to_string(res.importedEntities) + " objs, " +
                            std::to_string(res.importedMaterials) + " mats)";
@@ -1471,6 +1529,97 @@ int main(int argc, char** argv) {
     auto performConnectOrMakeEditable = [&]() {
         const EntityId sel = scene.selectedEntity();
         if (!sel.isValid() || !scene.isAlive(sel)) return;
+        if (auto* qt = scene.quadPatchTag(sel)) {
+            const u32 slot = scene.toDense(sel);
+            const u32 mIdx = scene.meshIndices()[slot];
+            if (mIdx < assets.canonical.size()) {
+                const u32 cells  = std::clamp<u32>(qt->cells, 6u, 6000u);
+                const u32 subdiv = (cells <= 200u) ? 6u : (cells <= 800u ? 5u : (cells <= 2500u ? 4u : 3u));
+                const CanonicalMesh& srcMesh = (qt->hasSourceBackup && qt->sourceBackup) ? *qt->sourceBackup : assets.canonical[mIdx];
+                SplineCageData bakedCage{};
+                if (qt->liveCage && qt->appliedCells == cells) {
+                    bakedCage = *qt->liveCage;
+                } else {
+                    cad::QuadSplinePatchParams qp{};
+                    qp.targetCells    = cells;
+                    qp.creaseAngleDeg = std::clamp(srcMesh.creaseAngleDeg, 5.0f, 175.0f);
+                    qp.organicMode    = true;
+                    qp.subdiv         = subdiv;
+                    if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr,
+                                                           quadPatchGpuFn, qt->cachedBvh.get())) {
+                        statusBanner = "Quad Patch bake failed";
+                        return;
+                    }
+                }
+                if (qt->hasSourceBackup && qt->sourceBackup) {
+                    assets.canonical[mIdx] = *qt->sourceBackup;
+                    assets.rebuildMesh(mIdx);
+                    gpuMeshesDirty = true;
+                }
+                EntityCreateDesc origDesc{};
+                origDesc.name        = scene.names()[slot];
+                origDesc.guid        = scene.guids()[slot];
+                origDesc.kind        = scene.kinds()[slot];
+                origDesc.parent      = scene.parentOf(sel);
+                origDesc.local       = scene.localTransforms()[slot];
+                origDesc.pivot       = scene.localPivots()[slot];
+                origDesc.meshIndex   = mIdx;
+                origDesc.materialId  = scene.materialIds()[slot];
+                origDesc.localSphere = assets.spheres[mIdx];
+                origDesc.colorRgba8  = scene.colors()[slot];
+                origDesc.flags       = scene.flags()[slot];
+
+                EntityCreateDesc patchDesc{};
+                patchDesc.name                      = origDesc.name;
+                patchDesc.guid                      = scene.allocateFreshGuid();
+                patchDesc.kind                      = EntityKind::SplinePatch;
+                patchDesc.parent                    = origDesc.parent;
+                patchDesc.local                     = origDesc.local;
+                patchDesc.pivot                     = origDesc.pivot;
+                patchDesc.materialId                = origDesc.materialId;
+                patchDesc.colorRgba8                = origDesc.colorRgba8;
+                patchDesc.flags                     = origDesc.flags;
+                patchDesc.splineData.cage           = std::move(bakedCage);
+                patchDesc.splineData.isSurfacePatch = true;
+                patchDesc.splineData.subdiv         = subdiv;
+                patchDesc.splinePatchParams.mode    = SplinePatchMode::Organic;
+                patchDesc.splinePatchParams.subdiv  = subdiv;
+                patchDesc.splinePatchParams.autoLod = false;
+                patchDesc.localSphere               = spline_edit::computeCageSphere(patchDesc.splineData.cage);
+
+                const u32 savedCells = cells;
+                const Guid128 origGuid  = origDesc.guid;
+                const Guid128 patchGuid = patchDesc.guid;
+                scene.destroyEntity(sel);
+                const EntityId pid = scene.createEntity(patchDesc);
+                scene.selectSingle(pid);
+                scene.markCadDirty();
+
+                HistoryEntry he{};
+                he.label = "Bake Quad Patch";
+                HistoryCustomOp op{};
+                op.approxBytes = 4096u;
+                op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
+                    if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
+                    EntityId e = s->createEntity(origDesc);
+                    auto& q = s->ensureQuadPatchTag(e);
+                    q.cells = savedCells;
+                    s->selectSingle(e);
+                    s->markCadDirty();
+                };
+                op.redoFn = [s = &scene, patchDesc, origGuid]() {
+                    if (EntityId e = s->findByGuid(origGuid); e.isValid()) s->destroyEntity(e);
+                    EntityId p = s->createEntity(patchDesc);
+                    s->selectSingle(p);
+                    s->markCadDirty();
+                };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+                editorUi.scrollToSelected(scene);
+                statusBanner = "Baked Quad Patch to editable Spline Patch";
+                return;
+            }
+        }
         const EntityKind k = scene.kinds()[scene.toDense(sel)];
         if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner ||
             k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
@@ -1767,57 +1916,31 @@ int main(int argc, char** argv) {
                        std::to_string(scene.splineData(pid)->cage.sourceCells.size()) + " cells)";
     };
 
-    auto performConvertToQuadSplinePatch = [&]() {
-        const EntityId sel = scene.selectedEntity();
-        if (!sel.isValid() || !scene.isAlive(sel)) {
-            statusBanner = "Select a polygon mesh for To Quad Patch";
-            editorUi.showToast(statusBanner);
+    auto attachQuadPatchTagWithUndo = [&](EntityId target) {
+        if (!target.isValid() || !scene.isAlive(target)) return;
+        if (scene.quadPatchTag(target)) {
+            scene.selectSingle(target);
+            editorUi.selectQuadPatchTag(target);
             return;
         }
-        const u32 slot = scene.toDense(sel);
-        const u32 mIdx = scene.meshIndices()[slot];
-        if (mIdx >= assets.canonical.size() || assets.canonical[mIdx].indices.size() < 3u) {
-            statusBanner = "Select a polygon mesh for To Quad Patch";
-            editorUi.showToast(statusBanner);
-            return;
-        }
-        cad::QuadSplinePatchParams qp{};
-        qp.targetCells    = editorUi.quadPatchTargetCells();
-        qp.creaseAngleDeg = std::clamp(assets.canonical[mIdx].creaseAngleDeg, 5.0f, 175.0f);
-        qp.organicMode    = true;
-        qp.subdiv         = (qp.targetCells > 500u) ? 4u : 6u;
-        SplineCageData cage{};
-        cad::QuadSplinePatchStats stats{};
-        std::string err;
-        if (!cad::convertMeshToQuadSplinePatch(assets.canonical[mIdx], qp, cage, &jobs, &stats, &err)) {
-            statusBanner = err.empty() ? "Quad SplinePatch conversion failed" : ("Quad Patch: " + err);
-            editorUi.showToast(statusBanner);
-            return;
-        }
-        EntityCreateDesc d{};
-        d.name                      = scene.names()[slot] + "_QuadPatch";
-        d.kind                      = EntityKind::SplinePatch;
-        d.parent                    = scene.parentOf(sel);
-        d.local                     = scene.localTransforms()[slot];
-        d.pivot                     = scene.localPivots()[slot];
-        d.materialId                = scene.materialIds()[slot];
-        d.colorRgba8                = scene.colors()[slot];
-        d.splineData.cage           = std::move(cage);
-        d.splineData.isSurfacePatch = true;
-        d.splineData.subdiv         = qp.subdiv;
-        d.splinePatchParams.mode    = SplinePatchMode::Organic;
-        d.splinePatchParams.subdiv  = qp.subdiv;
-        d.splinePatchParams.autoLod = false;
-        d.localSphere               = spline_edit::computeCageSphere(d.splineData.cage);
-        const EntityId pid = scene.createEntityWithUndo(d, "To Quad Spline Patch");
-        scene.markCadDirty();
-        scene.selectSingle(pid);
-        editorUi.scrollToSelected(scene);
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "Quad SplinePatch: %u cells (%u verts, %.0f ms)",
-                      stats.outCells, stats.outVerts, stats.elapsedMs);
-        statusBanner = buf;
-        editorUi.showToast(statusBanner, 2.5);
+        const Guid128 g = scene.guids()[scene.toDense(target)];
+        auto& qt = scene.ensureQuadPatchTag(target);
+        qt.cells = 64u;
+        scene.selectSingle(target);
+        editorUi.selectQuadPatchTag(target);
+        HistoryEntry he{};
+        he.label = "Add Quad Patch";
+        HistoryCustomOp op{};
+        op.approxBytes = 64u;
+        op.undoFn = [s = &scene, g]() {
+            if (EntityId e = s->findByGuid(g); e.isValid()) s->removeQuadPatchTag(e);
+        };
+        op.redoFn = [s = &scene, g]() {
+            if (EntityId e = s->findByGuid(g); e.isValid()) { auto& q = s->ensureQuadPatchTag(e); q.cells = 64u; }
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
+        statusBanner = "Applied Quad Patch to " + scene.names()[scene.toDense(target)];
     };
 
     auto performMeshCloseHole = [&]() {
@@ -2762,6 +2885,93 @@ int main(int argc, char** argv) {
     auto performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
         if (!target.isValid() || !scene.isAlive(target)) return {false, "No entity selected"};
         const u32 slot = scene.toDense(target);
+        if (auto* qt = scene.quadPatchTag(target)) {
+            const u32 mIdx = scene.meshIndices()[slot];
+            if (mIdx < assets.canonical.size()) {
+                const u32 cells  = std::clamp<u32>(qt->cells, 6u, 6000u);
+                const u32 subdiv = (cells <= 200u) ? 6u : (cells <= 800u ? 5u : (cells <= 2500u ? 4u : 3u));
+                const CanonicalMesh& srcMesh = (qt->hasSourceBackup && qt->sourceBackup) ? *qt->sourceBackup : assets.canonical[mIdx];
+                SplineCageData bakedCage{};
+                if (qt->liveCage && qt->appliedCells == cells) {
+                    bakedCage = *qt->liveCage;
+                } else {
+                    cad::QuadSplinePatchParams qp{};
+                    qp.targetCells    = cells;
+                    qp.creaseAngleDeg = std::clamp(srcMesh.creaseAngleDeg, 5.0f, 175.0f);
+                    qp.organicMode    = true;
+                    qp.subdiv         = subdiv;
+                    if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr,
+                                                           quadPatchGpuFn, qt->cachedBvh.get())) {
+                        return {false, "Quad Patch bake failed"};
+                    }
+                }
+                if (qt->hasSourceBackup && qt->sourceBackup) {
+                    assets.canonical[mIdx] = *qt->sourceBackup;
+                    assets.rebuildMesh(mIdx);
+                    gpuMeshesDirty = true;
+                }
+                EntityCreateDesc origDesc{};
+                origDesc.name        = scene.names()[slot];
+                origDesc.guid        = scene.guids()[slot];
+                origDesc.kind        = scene.kinds()[slot];
+                origDesc.parent      = scene.parentOf(target);
+                origDesc.local       = scene.localTransforms()[slot];
+                origDesc.pivot       = scene.localPivots()[slot];
+                origDesc.meshIndex   = mIdx;
+                origDesc.materialId  = scene.materialIds()[slot];
+                origDesc.localSphere = assets.spheres[mIdx];
+                origDesc.colorRgba8  = scene.colors()[slot];
+                origDesc.flags       = scene.flags()[slot];
+
+                EntityCreateDesc patchDesc{};
+                patchDesc.name                      = origDesc.name;
+                patchDesc.guid                      = scene.allocateFreshGuid();
+                patchDesc.kind                      = EntityKind::SplinePatch;
+                patchDesc.parent                    = origDesc.parent;
+                patchDesc.local                     = origDesc.local;
+                patchDesc.pivot                     = origDesc.pivot;
+                patchDesc.materialId                = origDesc.materialId;
+                patchDesc.colorRgba8                = origDesc.colorRgba8;
+                patchDesc.flags                     = origDesc.flags;
+                patchDesc.splineData.cage           = std::move(bakedCage);
+                patchDesc.splineData.isSurfacePatch = true;
+                patchDesc.splineData.subdiv         = subdiv;
+                patchDesc.splinePatchParams.mode    = SplinePatchMode::Organic;
+                patchDesc.splinePatchParams.subdiv  = subdiv;
+                patchDesc.splinePatchParams.autoLod = false;
+                patchDesc.localSphere               = spline_edit::computeCageSphere(patchDesc.splineData.cage);
+
+                const u32 savedCells   = cells;
+                const Guid128 origGuid = origDesc.guid;
+                const Guid128 patchGuid = patchDesc.guid;
+                scene.destroyEntity(target);
+                const EntityId pid = scene.createEntity(patchDesc);
+                scene.selectSingle(pid);
+                scene.markCadDirty();
+
+                HistoryEntry he{};
+                he.label = "Bake Quad Patch";
+                HistoryCustomOp op{};
+                op.approxBytes = 4096u;
+                op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
+                    if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
+                    EntityId e = s->createEntity(origDesc);
+                    auto& q = s->ensureQuadPatchTag(e);
+                    q.cells = savedCells;
+                    s->selectSingle(e);
+                    s->markCadDirty();
+                };
+                op.redoFn = [s = &scene, patchDesc, origGuid]() {
+                    if (EntityId e = s->findByGuid(origGuid); e.isValid()) s->destroyEntity(e);
+                    EntityId p = s->createEntity(patchDesc);
+                    s->selectSingle(p);
+                    s->markCadDirty();
+                };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+                return {true, "Baked Quad Patch to editable SplinePatch", pid};
+            }
+        }
         if (scene.kinds()[slot] == EntityKind::Instance) {
             if (const auto* ip = scene.instanceParams(target); ip && !ip->externalFile.empty() && !ip->sourceGuid.isValid()) {
                 const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
@@ -3205,7 +3415,7 @@ int main(int argc, char** argv) {
         // Ensure all CAD generators, meshes, materials and GPU instance buffers are fresh!
         if (scene.hasCadGenerators()) {
             std::vector<u32> reb;
-            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn)) {
+            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
                     assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -3473,13 +3683,14 @@ int main(int argc, char** argv) {
             scene.evaluateHierarchy(jobs);
             if (scene.hasCadGenerators()) {
                 std::vector<u32> reb;
-                if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn)) {
+                if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                     while (assets.meshlets.size() < assets.canonical.size()) {
                         const u32 idx = static_cast<u32>(assets.meshlets.size());
                         assets.spheres.push_back(assets.canonical[idx].sphere);
                         assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
                     }
                     for (u32 mi : reb) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
                     scene.evaluateHierarchy(jobs);
                 }
             }
@@ -3487,6 +3698,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         dx12.waitIdle();
+        quadPatchSolver.shutdown();
         gpuSplineGen.shutdown();
         pathTracer.shutdown();
         mainTargets.destroy(dx12);
@@ -3508,13 +3720,14 @@ int main(int argc, char** argv) {
             scene.evaluateHierarchy(jobs);
             if (scene.hasCadGenerators()) {
                 std::vector<u32> reb;
-                if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn)) {
+                if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                     while (assets.meshlets.size() < assets.canonical.size()) {
                         const u32 idx = static_cast<u32>(assets.meshlets.size());
                         assets.spheres.push_back(assets.canonical[idx].sphere);
                         assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
                     }
                     for (u32 mi : reb) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
                     scene.evaluateHierarchy(jobs);
                 }
             }
@@ -3524,6 +3737,7 @@ int main(int argc, char** argv) {
         }
         if (aiExitAfterRun) {
             dx12.waitIdle();
+            quadPatchSolver.shutdown();
             gpuSplineGen.shutdown();
             pathTracer.shutdown();
             mainTargets.destroy(dx12);
@@ -3872,6 +4086,15 @@ int main(int argc, char** argv) {
             } else if (in.ctrlDown && in.keyPressed == 'C') {
                 auto r = cmdBus.dispatch("scene.copy");
                 statusBanner = r.message;
+            } else if (in.ctrlDown && in.keyPressed == 'A') {
+                std::vector<EntityId> allIds;
+                allIds.reserve(scene.count());
+                for (u32 si = 0; si < scene.count(); ++si) {
+                    const EntityId eid = scene.entityIds()[si];
+                    if (scene.isAlive(eid)) allIds.push_back(eid);
+                }
+                scene.setSelection(allIds);
+                statusBanner = "Selected " + std::to_string(allIds.size()) + " object(s)";
             } else if (in.ctrlDown && in.keyPressed == 'V') {
                 auto r = cmdBus.dispatch("scene.paste");
                 statusBanner = r.message;
@@ -3959,9 +4182,16 @@ int main(int argc, char** argv) {
                     statusBanner = std::string("Mode: ") + mesh_edit::editModeLabel(editMode);
                     break;
                 case VK_DELETE:
-                    if (syncSplineSelOwner().isValid() && !splineSel.empty()) performSplineDeleteSel();
-                    else if (editMode != mesh_edit::EditMode::Object && !compSel.empty(editMode)) performComponentDelete();
-                    else { auto r = cmdBus.dispatch("scene.deleteSelected"); statusBanner = r.message; }
+                    if (editorUi.deleteSelectedTag(scene)) {
+                        statusBanner = "Removed tag";
+                    } else if (syncSplineSelOwner().isValid() && !splineSel.empty()) {
+                        performSplineDeleteSel();
+                    } else if (editMode != mesh_edit::EditMode::Object && !compSel.empty(editMode)) {
+                        performComponentDelete();
+                    } else {
+                        auto r = cmdBus.dispatch("scene.deleteSelected");
+                        statusBanner = r.message;
+                    }
                     break;
                 case VK_OEM_PLUS:  userUiScale = std::min(userUiScale + 0.125f, 2.0f); break;
                 case VK_OEM_MINUS: userUiScale = std::max(userUiScale - 0.125f, 0.75f); break;
@@ -4089,7 +4319,7 @@ int main(int argc, char** argv) {
                     componentOverlay);
 
                 const EntityId activeSplineId = syncSplineSelOwner();
-                appendSplineAndMotionOverlays(scene, activeSplineId, splineSel, apCam, apW, apH, uiState.effUiScale, componentOverlay);
+                appendSplineAndMotionOverlays(scene, activeSplineId, splineSel, editMode, apCam, apW, apH, uiState.effUiScale, componentOverlay);
 
                 // Frame 1000mm (1.0m) Cubic UV Projection Box Helper transformed by mw * cm.uvProjectionMatrix!
                 if (uiState.uvWindowOpen) {
@@ -4496,9 +4726,17 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::ConvertToSplinePatch:
             performConvertToSplinePatch();
             break;
-        case ui::EditorHostEvent::ConvertToQuadSplinePatch:
-            performConvertToQuadSplinePatch();
+        case ui::EditorHostEvent::QuadPatchAttachToggle:
+            attachQuadPatchTagWithUndo(scene.selectedEntity());
             break;
+        case ui::EditorHostEvent::ApplyQuadPatchAtViewport: {
+            const auto& pk = renderer.lastPick();
+            if (pk.hitValid != 0u) {
+                const EntityId hitId{pk.entityRaw};
+                if (scene.isAlive(hitId)) attachQuadPatchTagWithUndo(hitId);
+            }
+            break;
+        }
         case ui::EditorHostEvent::LoadMaterialMap:
             loadMaterialTexture(editorUi.activeMapSlot());
             break;
@@ -4966,7 +5204,7 @@ int main(int argc, char** argv) {
                 scene.evaluateHierarchy(jobs);
                 if (scene.hasCadGenerators()) {
                     std::vector<u32> rebuilt;
-                    if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn)) {
+                    if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                         while (assets.meshlets.size() < assets.canonical.size()) {
                             const u32 idx = static_cast<u32>(assets.meshlets.size());
                             assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -6551,7 +6789,20 @@ int main(int argc, char** argv) {
             case 'S': gizmo.toggleSnap(); break;
             case 'P': gizmo.togglePivotEdit(); break;
             case VK_SPACE: dw.quadView = !dw.quadView; break;
-            case VK_DELETE: cmdBus.dispatch("scene.deleteSelected"); break;
+            case 'A':
+                if (din.ctrlDown) {
+                    std::vector<EntityId> allIds;
+                    allIds.reserve(scene.count());
+                    for (u32 si = 0; si < scene.count(); ++si) {
+                        const EntityId eid = scene.entityIds()[si];
+                        if (scene.isAlive(eid)) allIds.push_back(eid);
+                    }
+                    scene.setSelection(allIds);
+                }
+                break;
+            case VK_DELETE:
+                if (!editorUi.deleteSelectedTag(scene)) cmdBus.dispatch("scene.deleteSelected");
+                break;
             case VK_ESCAPE:
                 if (gizmoOwnerWindowId == dw.windowId && gizmo.isDragging()) { gizmo.cancelDrag(scene); gizmoOwnerWindowId = 0u; }
                 else if (dw.marqueeDragging) dw.marqueeDragging = false;
@@ -6567,7 +6818,7 @@ int main(int argc, char** argv) {
             dw.componentOverlay.clear();
             dw.gizmoDrawList.clear();
             editor::TransformGizmo::buildSceneHelpersDrawList(scene, dCam, paneW, paneH, dUiScale, EntityId::invalid(), dw.componentOverlay);
-            appendSplineAndMotionOverlays(scene, syncSplineSelOwner(), splineSel, dCam, paneW, paneH, dUiScale, dw.componentOverlay);
+            appendSplineAndMotionOverlays(scene, syncSplineSelOwner(), splineSel, editMode, dCam, paneW, paneH, dUiScale, dw.componentOverlay);
             if (!gizmo.isComponentDragging() && !gizmo.isSplineDragging()) {
                 gizmo.buildDrawList(scene, dCam, paneW, paneH, dUiScale, dw.gizmoDrawList);
             }
@@ -6667,7 +6918,7 @@ int main(int argc, char** argv) {
         }
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
             std::vector<u32> rebuiltMeshes;
-            if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn)) {
+            if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
                     assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -6790,7 +7041,7 @@ int main(int argc, char** argv) {
         }
 
         if (!benchmarkMode) {
-            collectWorldSplineLines(scene, scene.gpuOrigin(), uiState.shadingMode, worldSplineLines);
+            collectWorldSplineLines(scene, scene.gpuOrigin(), uiState.shadingMode, syncSplineSelOwner(), splineSel, worldSplineLines);
         } else {
             worldSplineLines.clear();
         }
@@ -7324,6 +7575,7 @@ int main(int argc, char** argv) {
         if (tw.win) tw.win->destroy();
     }
     detachedToolWindows.clear();
+    quadPatchSolver.shutdown();
     gpuSplineGen.shutdown();
     pathTracer.shutdown();
     mainTargets.destroy(dx12);
