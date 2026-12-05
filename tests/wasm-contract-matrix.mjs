@@ -1,0 +1,209 @@
+// Real C++ WASM + shipped JS codec. No DOM/GPU simulation and no implementation
+// copies: geometry expectations come from analytic volumes and direct input bytes.
+import assert from 'node:assert/strict';
+import {readFile, writeFile, mkdir} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {gzipSync, gunzipSync} from 'node:zlib';
+import {fileURLToPath} from 'node:url';
+import {loadFrameWasm, WasmBooleanOp, WasmUvKind} from '../native/wasm/frame_wasm_loader.mjs';
+import {H, codecSource} from './hash-codec-fixture.mjs';
+
+const root = new URL('../', import.meta.url);
+const bytesOf = value => new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+const digest = value => createHash('sha256').update(value).digest('hex');
+const equalBytes = (a, b, label) => assert.deepEqual(Buffer.from(a), Buffer.from(b), label);
+
+function box(scale = 1, x = 0, y = 0, z = 0) {
+  return {
+    positions: Float32Array.from([x,y,z, x+scale,y,z, x+scale,y+scale,z, x,y+scale,z,
+      x,y,z+scale, x+scale,y,z+scale, x+scale,y+scale,z+scale, x,y+scale,z+scale]),
+    indices: Uint32Array.from([0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,3,6,2,3,7,6,0,4,7,0,7,3,1,2,6,1,6,5]),
+  };
+}
+
+function validateMesh(mesh, {empty = false} = {}) {
+  assert.equal(mesh.positions.length % 3, 0);
+  assert.equal(mesh.indices.length % 3, 0);
+  assert(mesh.positions.every(Number.isFinite), 'All output coordinates are finite');
+  assert(mesh.indices.every(i => i < mesh.positions.length / 3), 'Every index addresses an output vertex');
+  if (!empty) assert(mesh.indices.length > 0, 'Expected a nonempty surface');
+  // Independent oriented-tetrahedra volume, not the native signedVolume field.
+  let volume6 = 0;
+  for (let t = 0; t < mesh.indices.length; t += 3) {
+    const [ia, ib, ic] = Array.from(mesh.indices.subarray(t, t + 3), i => i * 3);
+    const p = mesh.positions;
+    volume6 += p[ia] * (p[ib+1]*p[ic+2] - p[ib+2]*p[ic+1])
+      + p[ia+1] * (p[ib+2]*p[ic] - p[ib]*p[ic+2])
+      + p[ia+2] * (p[ib]*p[ic+1] - p[ib+1]*p[ic]);
+  }
+  return volume6 / 6;
+}
+
+function record(type, raw, flags = 0) {
+  const head = new Uint8Array(26), dv = new DataView(head.buffer);
+  dv.setUint16(0, type | flags, true);
+  head.set(Buffer.from('0123456789abcdef0123456789abcdef', 'hex'), 2);
+  dv.setBigUint64(18, BigInt(raw.length), true);
+  return new Blob([head, raw]);
+}
+
+export async function wasmContractMatrix() {
+  const wasmBytes = await readFile(new URL('wasm/frame-core.wasm', root));
+  const api = await loadFrameWasm(wasmBytes);
+  const accelerated = Function(codecSource + ';return createFrameHashCodec();')();
+  accelerated.attachWasm(api);
+  const checks = [], calls = new Map(), started = performance.now();
+  const invoke = (name, ...args) => {calls.set(name, (calls.get(name) || 0) + 1); return api[name](...args);};
+  const check = async (name, run, budgetMs = 5000) => {
+    const at = performance.now();
+    try { await run(); const ms = performance.now() - at; assert(ms < budgetMs, `Completed operation took ${ms.toFixed(1)} ms, budget ${budgetMs} ms`); checks.push({name, pass: true, ms, budgetMs}); }
+    catch (error) { checks.push({name, pass: false, ms: performance.now() - at, budgetMs, error: error.stack || error.message}); }
+  };
+
+  // Every integer/floating word boundary, both byte alignments and raw bit patterns.
+  const lengths = [0, 1, 2, 3, 7, 31, 32, 33, 1023, 1024, 1025];
+  for (const [label, type] of [['uint32', H.T.uint32], ['float32', H.T.float32]]) {
+    for (const length of lengths) for (const offset of [0, 1, 3]) {
+      await check(`HASH prediction ${label} words=${length} byteOffset=${offset}`, () => {
+        const storage = new Uint8Array(length * 4 + offset + 5), raw = storage.subarray(offset, offset + length * 4);
+        const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        const words = [0, 0x80000000, 0xffffffff, 1, 0x7f7fffff, 0x7f800000, 0x7fc01234, 0xff800000, 0x12345678];
+        for (let i = 0; i < length; i++) view.setUint32(i * 4, words[i % words.length], true);
+        const before = raw.slice(), js = H.prepare(raw, type), native = invoke('hashPreparePredict', raw, type);
+        equalBytes(native, js, 'Prediction must preserve exact word bits across engines');
+        equalBytes(invoke('hashRestorePredict', js, type), raw, 'JS -> native prediction');
+        equalBytes(H.restore(native, type), raw, 'Native -> JS prediction');
+        equalBytes(raw, before, 'Inputs are not mutated');
+      });
+    }
+  }
+
+  // Bidirectional compression/record decoding for all seven on-disk value types.
+  const values = [
+    ['bytes', H.T.bytes, Uint8Array.from({length: 8197}, (_, i) => (i * 13) & 255)],
+    ['uint32', H.T.uint32, Uint32Array.from({length: 2051}, (_, i) => (i * 104729) >>> 0)],
+    ['float32', H.T.float32, Float32Array.from({length: 2051}, (_, i) => i % 17 ? Math.sin(i) : -0)],
+    ['float64', H.T.float64, Float64Array.from({length: 1031}, (_, i) => i % 19 ? Math.PI * i : -0)],
+    ['text', H.T.text, 'Frame / Кириллица / Ω / 😀 / \u0000\n'.repeat(101)],
+    ['ids', H.T.ids, Array.from({length: 257}, (_, i) => i.toString(16).padStart(32, '0'))],
+    ['value', H.T.value, {name: 'Frame Ω 😀', empty: [], nested: {a: true, b: null, c: [-0, 1 / 3, 42]}, bytes: new Uint8Array([0, 127, 255])}],
+  ];
+  for (const [label, type, value] of values) {
+    const raw = type === H.T.text ? new TextEncoder().encode(value) : type === H.T.ids ? Buffer.concat(value.map(id => Buffer.from(id, 'hex'))) : type === H.T.value ? H.values.encode(value) : bytesOf(value);
+    for (const compression of ['raw', 'gzip', 'native-choice', 'js-choice']) {
+      await check(`HASH ${label} encoding=${compression} both readers`, async () => {
+        let packed = raw, flags = 0;
+        if (compression === 'gzip') {packed = gzipSync(raw); flags = H.ZIP;}
+        if (compression === 'native-choice') ({bytes: packed, flags} = invoke('hashEncodeBlock', raw, type));
+        if (compression === 'js-choice') {const result = await H.encodeBlock(raw, type); flags = result.flags; packed = result.bytes instanceof Blob ? new Uint8Array(await result.bytes.arrayBuffer()) : result.bytes;}
+        equalBytes(invoke('hashDecodeBlock', packed, type, flags, raw.length), raw, 'Native decoded bytes equal original input');
+        const file = record(type, packed, flags);
+        for (const codec of [H, accelerated]) {
+          const reader = codec.reader(file), index = await reader.index();
+          assert.equal(index.size, 1);
+          const actual = await reader.read([...index.values()][0]);
+          if (ArrayBuffer.isView(value)) equalBytes(bytesOf(actual), raw, 'Exact typed values including signed zero');
+          else assert.deepEqual(actual, value);
+        }
+      });
+    }
+  }
+
+  for (const length of [0, 1, 127, 128, 4095, 4096, 65535, 65536, 65537]) {
+    for (const pattern of ['zero', 'seeded']) await check(`gzip length=${length} pattern=${pattern}`, () => {
+      let state = 0x5eed1234;
+      const raw = Uint8Array.from({length}, () => {state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return pattern === 'zero' ? 0 : state >>> 24;});
+      equalBytes(gunzipSync(invoke('gzipCompress', raw)), raw, 'Independent zlib decoder reads native gzip');
+      for (const level of [0, 1, 9]) equalBytes(invoke('gzipDecompress', gzipSync(raw, {level})), raw, 'Native reads stored/fixed/dynamic zlib streams');
+    });
+  }
+
+  await check('gzip corruption, truncation and decoded-size limit reject, then recover', () => {
+    const raw = Uint8Array.from({length: 4096}, (_, i) => i & 255), valid = gzipSync(raw);
+    for (const length of [0, 1, 9, valid.length - 1]) assert.throws(() => invoke('gzipDecompress', valid.subarray(0, length)));
+    const corrupt = Uint8Array.from(valid); corrupt[corrupt.length - 8] ^= 0x40;
+    assert.throws(() => invoke('gzipDecompress', corrupt), 'CRC corruption is rejected');
+    assert.throws(() => invoke('gzipDecompress', valid, raw.length - 1), 'Decoded-size cap is enforced');
+    equalBytes(invoke('gzipDecompress', valid, raw.length), raw, 'A rejected request does not poison the next call');
+  });
+  for (const type of [H.T.uint32, H.T.float32]) await check(`HASH malformed prediction type=${type} is rejected`, () => {
+    const good = H.prepare(bytesOf(new Uint32Array([0, 1, 2, 0xffffffff])), type);
+    for (const malformed of [good.subarray(0, 3), good.subarray(0, good.length - 1), Uint8Array.from([...good, 0])]) {
+      assert.throws(() => H.restore(malformed, type));
+      assert.throws(() => invoke('hashRestorePredict', malformed, type));
+    }
+    equalBytes(invoke('hashRestorePredict', good, type), bytesOf(new Uint32Array([0,1,2,0xffffffff])));
+  });
+  await check('HASH fused validation checks finite geometry and maximum vertex index', () => {
+    for (const value of [Infinity, -Infinity, NaN]) {
+      const predicted = H.prepare(bytesOf(new Float32Array([1, 2, value])), H.T.float32);
+      assert.throws(() => H.restore(predicted, H.T.float32, {checkFinite: true}));
+      assert.throws(() => invoke('hashRestorePredict', predicted, H.T.float32, {checkFinite: true}));
+    }
+    const predicted = H.prepare(bytesOf(new Uint32Array([0, 7, 2])), H.T.uint32);
+    for (const codec of ['js', 'native']) {
+      const options = {trackMax: true, maxExclusive: 8};
+      if (codec === 'js') H.restore(predicted, H.T.uint32, options); else invoke('hashRestorePredict', predicted, H.T.uint32, options);
+      assert.equal(options.max, 7);
+      assert.throws(() => codec === 'js' ? H.restore(predicted, H.T.uint32, {maxExclusive: 7}) : invoke('hashRestorePredict', predicted, H.T.uint32, {maxExclusive: 7}));
+    }
+  });
+
+  // Analytic CSG matrix: every operation, input order, scale and overlap class.
+  for (const scale of [0.001, 1, 1000]) for (const shift of [0, 0.5, 1, 2, -0.5]) {
+    for (const [name, op] of Object.entries(WasmBooleanOp)) for (const reversed of [false, true]) {
+      await check(`Boolean ${name} scale=${scale} shift=${shift} reversed=${reversed}`, () => {
+        const a = box(scale), b = box(scale, shift * scale), beforeA = digest(a.positions), beforeB = digest(b.positions);
+        const intersection = Math.max(0, 1 - Math.abs(shift)) * scale ** 3;
+        const expected = name === 'UNION' ? 2 * scale ** 3 - intersection : name === 'SUBTRACT' ? scale ** 3 - intersection : intersection;
+        const output = invoke('boolean', reversed ? b : a, reversed ? a : b, op);
+        const volume = validateMesh(output, {empty: expected === 0});
+        if (expected === 0) assert.equal(output.indices.length, 0, 'An empty solid must contain no triangles, including cancelling or degenerate faces');
+        assert(Math.abs(volume - expected) <= Math.max(scale ** 3 * 2e-5, 1e-14), `Independent volume ${volume}, expected ${expected}`);
+        assert.equal(digest(a.positions), beforeA); assert.equal(digest(b.positions), beforeB);
+      });
+    }
+  }
+  for (const axis of [0, 1, 2]) for (const sign of [-1, 1]) for (const keepPositive of [false, true]) {
+    await check(`Plane slice axis=${axis} sign=${sign} positive=${keepPositive}`, () => {
+      const normal = [0,0,0]; normal[axis] = sign;
+      const result = invoke('planeSlice', box(), [0.5,0.5,0.5], normal, {discardNegativeHalf: keepPositive, capCut: true});
+      // discardNegativeHalf=false is the documented split-only operation: both
+      // halves remain. It is not a switch selecting the opposite half.
+      assert(Math.abs(validateMesh(result) - (keepPositive ? 0.5 : 1)) < 1e-5,
+        'Clipping keeps half the volume; a split without discard keeps all of it');
+      if (keepPositive) for (let i = axis; i < result.positions.length; i += 3) assert((result.positions[i] - 0.5) * sign >= -1e-6);
+    });
+  }
+  for (const [name, kind] of Object.entries(WasmUvKind)) await check(`UV ${name} preserves geometry and returns finite coordinates`, () => {
+    const input = box(), output = invoke('projectUv', input, {kind});
+    assert(Math.abs(validateMesh(output) - 1) < 1e-5);
+    assert(output.hasAuthoredUv && output.uvs?.length === output.vertexCount * 2);
+    assert(output.uvs.every(Number.isFinite));
+  });
+  for (const smoothLoop of [false, true]) for (const levels of [1, 2]) await check(`Subdivision levels=${levels} smooth=${smoothLoop}`, () => {
+    const input = box(), output = invoke('subdivide', input, {levels, smoothLoop});
+    validateMesh(output);
+    assert.equal(output.triCount, 12 * 4 ** levels);
+    if (!smoothLoop) assert(Math.abs(validateMesh(output) - 1) < 1e-5);
+  });
+
+  const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
+    sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
+    nativeSourceRebuilt: false, elapsedMs: performance.now() - started,
+    declaredAxes: {prediction: {types: 2, lengths, byteOffsets: [0,1,3]}, recordTypes: values.map(v => v[0]), compression: ['raw','gzip','native-choice','js-choice'],
+      boolean: {operations: Object.keys(WasmBooleanOp), scales: [0.001,1,1000], relativeOffsets: [0,0.5,1,2,-0.5], inputOrders: 2}},
+    calls: Object.fromEntries([...calls].sort()), checks};
+  return report;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    const report = await wasmContractMatrix();
+    await mkdir(new URL('results/', import.meta.url), {recursive: true});
+    await writeFile(new URL('results/wasm-contract-matrix.json', import.meta.url), JSON.stringify(report, null, 2));
+    console.log(JSON.stringify({pass: report.pass, checks: report.checks.length, elapsedMs: report.elapsedMs, calls: report.calls,
+      failures: report.checks.filter(c => !c.pass), report: 'tests/results/wasm-contract-matrix.json'}, null, 2));
+    process.exitCode = report.pass ? 0 : 1;
+  } catch (error) { console.error(error.stack || error); process.exitCode = 1; }
+}

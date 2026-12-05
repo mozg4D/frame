@@ -3360,15 +3360,16 @@ int main(int argc, char** argv) {
             cam.updateMatrices(static_cast<f32>(vpW) / static_cast<f32>(vpH), scene.gpuOrigin());
             Vec2f screenPx{};
             const bool vis = cam.projectWorldToScreen(worldPt, vpW, vpH, screenPx);
-            char buf[256];
+            const Vec3d worldMm = worldPt * 1000.0;
+            char buf[384];
             if (vis && std::isfinite(screenPx.x) && std::isfinite(screenPx.y)) {
                 std::snprintf(buf, sizeof(buf),
-                    "{\"point\":[%.6f,%.6f,%.6f],\"screen\":[%.6f,%.6f],\"visible\":true,\"viewport\":[%u,%u]}",
-                    pMm.x, pMm.y, pMm.z, screenPx.x, screenPx.y, vpW, vpH);
+                    "{\"point\":[%.17g,%.17g,%.17g],\"screen\":[%.6f,%.6f],\"visible\":true,\"viewport\":[%u,%u]}",
+                    worldMm.x, worldMm.y, worldMm.z, screenPx.x, screenPx.y, vpW, vpH);
             } else {
                 std::snprintf(buf, sizeof(buf),
-                    "{\"point\":[%.6f,%.6f,%.6f],\"screen\":null,\"visible\":false,\"viewport\":[%u,%u]}",
-                    pMm.x, pMm.y, pMm.z, vpW, vpH);
+                    "{\"point\":[%.17g,%.17g,%.17g],\"screen\":null,\"visible\":false,\"viewport\":[%u,%u]}",
+                    worldMm.x, worldMm.y, worldMm.z, vpW, vpH);
             }
             return {true, buf};
         });

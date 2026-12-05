@@ -5,8 +5,8 @@
     {
       "prefix": "function createFrameHashCodec(){",
       "nextPrefix": "const FrameHash=createFrameHashCodec();",
-      "bytes": 34490,
-      "sha256": "7f53b9afbed84098ecbfb160324a8c349e4e8115348f1565cd41fc0b43947699",
+      "bytes": 36444,
+      "sha256": "b660c4eee003c122290da0ea18190867488c228ee1a1ba78587e0c157f0f04c2",
       "change": {
         "reason": "Native binary value records, history snapshots and bounded file readers are verified by the HASH and file gates.",
         "baseCommit": "0f18ab1",
@@ -240,8 +240,8 @@
     {
       "prefix": "    async function decodeAppearancePlan(",
       "nextPrefix": "    function validatePolygonSets(plan,o,input){",
-      "bytes": 4589,
-      "sha256": "364f51943d6d7bab0d9ddf37b4ae447939639edd80ab258cb0aaafc1b71bc423",
+      "bytes": 5060,
+      "sha256": "bcf2d882e6232bceae1c12576af0c3152f469f032efb19ed26f85f0ac610fafa",
       "sourceBindingUpdate": {
         "reason": "Removes foliage translucency parameter validation and aligns material parameter indices for Smart SSS and Transparency.",
         "previousBytes": 3865,
@@ -476,5 +476,33 @@
       "bytes": 25366,
       "sha256": "725f23f3c52726b32d017ad70d58e7a3c9dfeca1cd16df2c6e30118ad242d218"
     }
-  }
+  },
+  "sourceBindingRefreshes": [
+    {
+      "kind": "committed-head-drift",
+      "commit": "987439c5474e3f06d5c80257eeb5a7a6116943b1",
+      "indexSHA256": "89bb427ac60c6bcddede1a1cc746bbba79f1372232609ffc7af262c8fa5acdfa",
+      "reason": "These two exact source regions already differed from their stored bindings in committed HEAD. The current index is byte-identical to that commit; this refresh changes source identity metadata only and preserves all earlier change and qualification records.",
+      "sourceBindingOnly": true,
+      "browserVerified": false,
+      "gpuVerified": false,
+      "historicalBehavioralEvidenceReused": false,
+      "regions": [
+        {
+          "prefix": "function createFrameHashCodec(){",
+          "previousBytes": 34490,
+          "previousSHA256": "7f53b9afbed84098ecbfb160324a8c349e4e8115348f1565cd41fc0b43947699",
+          "bytes": 36444,
+          "sha256": "b660c4eee003c122290da0ea18190867488c228ee1a1ba78587e0c157f0f04c2"
+        },
+        {
+          "prefix": "    async function decodeAppearancePlan(",
+          "previousBytes": 4589,
+          "previousSHA256": "364f51943d6d7bab0d9ddf37b4ae447939639edd80ab258cb0aaafc1b71bc423",
+          "bytes": 5060,
+          "sha256": "bcf2d882e6232bceae1c12576af0c3152f469f032efb19ed26f85f0ac610fafa"
+        }
+      ]
+    }
+  ]
 }

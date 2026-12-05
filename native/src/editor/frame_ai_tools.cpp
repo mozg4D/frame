@@ -454,7 +454,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return meshes ? *meshes : fallbackMeshes;
     };
 
-    auto ensureMeshSlot = [&](EntityId id, CanonicalMesh cm) -> u32 {
+    // Command handlers outlive this registration frame. Keep the helper by
+    // value: capturing its local lambda by reference leaves dangling state.
+    auto ensureMeshSlot = [&scene, ensureMeshVec](EntityId id, CanonicalMesh cm) -> u32 {
         auto& mv = ensureMeshVec();
         const u32 slot = scene.toDense(id);
         u32 mi = scene.meshIndices()[slot];
@@ -521,7 +523,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
-    auto applyCanonicalParamsJson = [&](EntityId id, const std::string& pj) -> bool {
+    auto applyCanonicalParamsJson = [&scene, meshes](EntityId id, const std::string& pj) -> bool {
         if (pj.empty() || !id.isValid() || !scene.isAlive(id)) return false;
         const u32 sl = scene.toDense(id);
         const EntityKind kind = scene.kinds()[sl];
@@ -756,9 +758,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         const u32 mi = scene.meshIndices()[scene.toDense(id)];
         if ((extractJsonNumberField(pj, "crease angle", nv) || extractJsonNumberField(pj, "creaseAngle", nv)) &&
             meshes && mi < meshes->size()) {
-            (*meshes)[mi].creaseAngleDeg = static_cast<f32>(std::clamp(nv, 0.0, 180.0));
-            mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mi]);
-            changed = true;
+            const f32 angle = static_cast<f32>(std::clamp(nv, 0.0, 180.0));
+            if ((*meshes)[mi].creaseAngleDeg != angle) {
+                (*meshes)[mi].creaseAngleDeg = angle;
+                mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mi]);
+                changed = true;
+            }
         }
         return changed;
     };
@@ -3529,7 +3534,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             Vec2f px{};
             const bool vis = cam.projectWorldToScreen(worldM, vw, vh, px);
             std::ostringstream oss;
-            oss << "{\"point\":[" << pMm.x << "," << pMm.y << "," << pMm.z << "]";
+            oss.precision(std::numeric_limits<f64>::max_digits10);
+            const Vec3d worldMm = worldM * 1000.0;
+            oss << "{\"point\":[" << worldMm.x << "," << worldMm.y << "," << worldMm.z << "]";
             if (vis && std::isfinite(px.x) && std::isfinite(px.y)) {
                 oss << ",\"screen\":[" << px.x << "," << px.y << "],\"visible\":true";
             } else {

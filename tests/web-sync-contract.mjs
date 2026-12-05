@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {createHash} from 'node:crypto';
 import {H} from './hash-codec-fixture.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -22,15 +23,17 @@ function extractBetween(src, startAnchor, endAnchor) {
   return src.slice(a, b);
 }
 
-export async function webSyncContractChecks() {
+export async function webSyncContractChecks(options = {}) {
   const html = await readFile(join(root, 'index.html'), 'utf8');
   const checks = [];
   const check = async (name, fn) => {
     try {
       const detail = await fn();
-      checks.push({name, pass: true, ...(detail ? {detail} : {})});
+      // Missing prerequisites are not successful interop evidence.
+      const blocked = detail?.skipped || detail?.blocked;
+      checks.push({name, pass: !blocked, status: blocked ? 'blocked' : 'passed', ...(detail ? {detail} : {})});
     } catch (error) {
-      checks.push({name, pass: false, error: error.stack || error.message});
+      checks.push({name, pass: false, status: 'failed', error: error.stack || error.message});
     }
   };
 
@@ -203,7 +206,7 @@ export async function webSyncContractChecks() {
   // ---------------------------------------------------------------------------
   // 3. SYNC-003: Shared Slang PBR / SmartGlass / SmartSSS / AgX / Curvature Parity
   // ---------------------------------------------------------------------------
-  await check('Shared Slang PBR/AgX/Curvature modules match Web constants and emit valid WGSL', async () => {
+  await check('Shared Slang PBR/AgX/Curvature source constants (not shader compiler or GPU validation)', async () => {
     const pbrPath = join(root, 'native/shaders/shared/frame_pbr.slang');
     const curvPath = join(root, 'native/shaders/shared/frame_curvature.slang');
     if (!existsSync(pbrPath) || !existsSync(curvPath)) {
@@ -246,16 +249,22 @@ export async function webSyncContractChecks() {
       }
       wgslBytes = {pbr: wgslPbr.length, curvature: wgslCurv.length};
     }
-    return {wgslBytes};
+    return {wgslBytes, compiledWgslSource: wgslBytes ? 'inspected' : 'unavailable', shaderExecution: 'not-run'};
   });
 
   // ---------------------------------------------------------------------------
   // 4. SYNC-004 & SYNC-001: Bidirectional Web <-> Native Binary HASH Interop
   // ---------------------------------------------------------------------------
   await check('Bidirectional binary HASH v1 + SplinePatch interop (Web FrameHash <-> Native C++ hash_codec)', async () => {
-    const nativeExe = join(root, 'native/build/RelWithDebInfo/frame_tests.exe');
-    if (!existsSync(nativeExe)) {
-      return {skipped: 'frame_tests.exe not built'};
+    const candidates = [
+      options.nativeExe || process.env.FRAME_NATIVE_TESTS,
+      join(root, 'native/build/cpu/frame_core_tests' + (process.platform === 'win32' ? '.exe' : '')),
+      join(root, 'native/build/RelWithDebInfo/frame_tests.exe'),
+    ].filter(Boolean);
+    // An explicitly selected missing executable must not fall back to another build.
+    const nativeExe = options.nativeExe || process.env.FRAME_NATIVE_TESTS || candidates.find(existsSync);
+    if (!nativeExe || !existsSync(nativeExe)) {
+      return {blocked: 'Native test executable is unavailable; set FRAME_NATIVE_TESTS or build native CPU tests', candidates};
     }
     const dir = await mkdtemp(join(tmpdir(), 'frame-web-sync-'));
     try {
@@ -333,17 +342,20 @@ export async function webSyncContractChecks() {
       assert.equal(verOut.totalVertices, 121);
       assert.equal(verOut.totalTriangles, 200);
 
-      return {nativeToWebBytes: nativeBuf.length, webToNative: verOut};
+      return {nativeToWebBytes: nativeBuf.length, webToNative: verOut, executable: nativeExe,
+        executableSHA256: createHash('sha256').update(await readFile(nativeExe)).digest('hex')};
     } finally {
       await rm(dir, {recursive: true, force: true});
     }
   });
 
-  return {pass: checks.every(c => c.pass), checks};
+  return {pass: checks.every(c => c.pass), status: checks.some(c => c.status === 'failed') ? 'failed' : checks.some(c => c.status === 'blocked') ? 'blocked' : 'passed',
+    scope: 'CPU/source and real native HASH interop; no GPU or Windows UI qualification',
+    sourceSHA256: createHash('sha256').update(html).digest('hex'), checks};
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const result = await webSyncContractChecks();
   console.log(JSON.stringify(result, null, 2));
-  process.exitCode = result.pass ? 0 : 1;
+  process.exitCode = result.pass ? 0 : result.status === 'blocked' ? 77 : 1;
 }
