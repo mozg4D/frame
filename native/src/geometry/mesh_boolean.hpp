@@ -33,8 +33,9 @@ struct BooleanInput {
     BooleanOp            op       = BooleanOp::Subtract;
 };
 
-// Exact 3D polygon CSG Boolean (BVH-accelerated triangle-triangle intersection + convex sub-polygon splitting
-// + Fast Generalized Winding Number classification + coplanar tie-breaking + UV & K.faces material preservation).
+// Polygon CSG Boolean (BVH triangle intersections + finite-segment constrained triangulation,
+// winding classification and coplanar tie-breaking). Preserves UVs, cage edges and K.faces;
+// incomplete triangulation or newly introduced exact Float32 edge defects reject publication.
 bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh);
 
 // Computes signed volume of a closed triangle mesh (positive for outward CCW winding).

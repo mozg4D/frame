@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <unordered_set>
 
@@ -764,6 +765,228 @@ void triangulatePlanarPolygon2D(const std::vector<Vec2f>& poly, std::vector<u32>
     }
 }
 
+using CellLoop = std::vector<SplineCellEdgeRef>;
+
+u32 cellEdgeStart(const SplineCageData& cage, SplineCellEdgeRef ref) {
+    const auto& edge = cage.segments[ref.edge];
+    return ref.reversed ? edge.b : edge.a;
+}
+
+Vec3d cellCurvePoint(const SplineCageData& cage, SplineCellEdgeRef ref, f64 t) {
+    const auto& edge = cage.segments[ref.edge];
+    if (ref.reversed) t = 1.0 - t;
+    const Vec3d a = cage.vertices[edge.a].pos, b = cage.vertices[edge.b].pos;
+    const f64 u = 1.0 - t;
+    return a * (u*u*u) + (a + edge.ha) * (3*u*u*t)
+         + (b + edge.hb) * (3*u*t*t) + b * (t*t*t);
+}
+
+int cellProjectionAxis(const SplineCageData& cage, const CellLoop& loop) {
+    const Vec3d origin = cage.vertices[cellEdgeStart(cage, loop.front())].pos;
+    Vec3d normal{};
+    Vec3d prev = cellCurvePoint(cage, loop.back(), 0.875) - origin;
+    for (auto ref : loop) for (u32 k = 0; k < 8; ++k) {
+        const Vec3d p = cellCurvePoint(cage, ref, f64(k) / 8.0) - origin;
+        normal = normal + cross(prev, p);
+        prev = p;
+    }
+    if (std::abs(normal.x) >= std::abs(normal.y) && std::abs(normal.x) >= std::abs(normal.z)) return 0;
+    return std::abs(normal.y) >= std::abs(normal.z) ? 1 : 2;
+}
+
+std::array<f64, 2> cellProject(Vec3d p, int axis) {
+    if (axis == 0) return {p.y, p.z};
+    if (axis == 1) return {p.z, p.x};
+    return {p.x, p.y};
+}
+
+f64 scalarCubic(const std::array<f64, 4>& c, f64 t) {
+    const f64 u = 1.0 - t;
+    return u*u*u*c[0] + 3*u*u*t*c[1] + 3*u*t*t*c[2] + t*t*t*c[3];
+}
+
+// Split the cubic at its Y extrema. Each resulting interval has at most one
+// ray crossing, including arbitrarily small holes; no sampled-polyline fill
+// approximation can accidentally classify a chord through a hole as material.
+bool cellLoopContains(const SplineCageData& cage, const CellLoop& loop, Vec3d point, int axis) {
+    bool inside = false;
+    for (auto ref : loop) {
+        const auto& edge = cage.segments[ref.edge];
+        const Vec3d a = cage.vertices[edge.a].pos - point;
+        const Vec3d b = cage.vertices[edge.b].pos - point;
+        const std::array<Vec3d, 4> cp{a, a + edge.ha, b + edge.hb, b};
+        std::array<f64, 4> x{}, y{};
+        for (u32 i = 0; i < 4; ++i) {
+            const auto p = cellProject(cp[i], axis);
+            x[i] = p[0]; y[i] = p[1];
+        }
+        const f64 d0 = y[1]-y[0], d1 = y[2]-y[1], d2 = y[3]-y[2];
+        const f64 qa = d0 - 2*d1 + d2, qb = 2*(d1-d0), qc = d0;
+        const f64 eps = 32 * std::numeric_limits<f64>::epsilon()
+                      * std::max({std::abs(qa), std::abs(qb), std::abs(qc)});
+        std::array<f64, 4> knots{0.0, 1.0};
+        size_t knotCount = 2;
+        const auto addRoot = [&](f64 t) { if (t > 0.0 && t < 1.0) knots[knotCount++] = t; };
+        if (std::abs(qa) <= eps) {
+            if (std::abs(qb) > eps) addRoot(-qc / qb);
+        } else {
+            const f64 disc = qb*qb - 4*qa*qc;
+            if (disc >= 0.0) {
+                const f64 q = -0.5 * (qb + std::copysign(std::sqrt(disc), qb));
+                addRoot(q / qa);
+                if (q != 0.0) addRoot(qc / q);
+            }
+        }
+        std::sort(knots.begin(), knots.begin() + static_cast<ptrdiff_t>(knotCount));
+        for (size_t i = 1; i < knotCount; ++i) {
+            f64 lo = knots[i-1], hi = knots[i];
+            const bool positive = scalarCubic(y, lo) > 0.0;
+            if (positive == (scalarCubic(y, hi) > 0.0)) continue;
+            for (u32 it = 0; it < 52; ++it) {
+                const f64 mid = (lo + hi) * 0.5;
+                if ((scalarCubic(y, mid) > 0.0) == positive) lo = mid;
+                else hi = mid;
+            }
+            if (scalarCubic(x, (lo + hi) * 0.5) > 0.0) inside = !inside;
+        }
+    }
+    return inside;
+}
+
+f64 cellLoopSignedArea(const SplineCageData& cage, const CellLoop& loop, int axis) {
+    const Vec3d origin = cage.vertices[cellEdgeStart(cage, loop.front())].pos;
+    // Three-point Gauss integration is exact for the degree-five cubic area
+    // integrand. Translation removes cancellation for distant small cages.
+    constexpr f64 nodes[]{0.112701665379258311, 0.5, 0.887298334620741689};
+    constexpr f64 weights[]{5.0/18.0, 4.0/9.0, 5.0/18.0};
+    f64 area = 0.0;
+    for (auto ref : loop) {
+        const auto& edge = cage.segments[ref.edge];
+        const Vec3d a = cage.vertices[edge.a].pos - origin;
+        const Vec3d b = cage.vertices[edge.b].pos - origin;
+        const std::array<Vec3d, 4> cp{a, a + edge.ha, b + edge.hb, b};
+        for (u32 k = 0; k < 3; ++k) {
+            const f64 t = nodes[k], u = 1.0 - t;
+            const auto p = cellProject(cp[0]*(u*u*u) + cp[1]*(3*u*u*t) + cp[2]*(3*u*t*t) + cp[3]*(t*t*t), axis);
+            const auto d = cellProject((cp[1]-cp[0])*(3*u*u) + (cp[2]-cp[1])*(6*u*t) + (cp[3]-cp[2])*(3*t*t), axis);
+            area += (ref.reversed ? -1.0 : 1.0) * weights[k] * (p[0]*d[1] - p[1]*d[0]);
+        }
+    }
+    return area * 0.5;
+}
+
+using ProjectedCubic = std::array<Vec2d, 4>;
+
+ProjectedCubic cellProjectedCubic(const SplineCageData& cage, u32 si, Vec3d origin, int axis) {
+    const auto& edge = cage.segments[si];
+    const Vec3d a = cage.vertices[edge.a].pos - origin;
+    const Vec3d b = cage.vertices[edge.b].pos - origin;
+    ProjectedCubic result;
+    const std::array<Vec3d, 4> points{a, a + edge.ha, b + edge.hb, b};
+    for (u32 k = 0; k < 4; ++k) {
+        const auto p = cellProject(points[k], axis);
+        result[k] = {p[0], p[1]};
+    }
+    return result;
+}
+
+std::pair<ProjectedCubic, ProjectedCubic> splitProjectedCubic(const ProjectedCubic& c) {
+    const auto a = (c[0]+c[1])*0.5, b = (c[1]+c[2])*0.5, d = (c[2]+c[3])*0.5;
+    const auto e = (a+b)*0.5, f = (b+d)*0.5, m = (e+f)*0.5;
+    return {{c[0], a, e, m}, {m, f, d, c[3]}};
+}
+
+// Conservative Bezier-hull intersection certificate. Only common authored
+// endpoints may touch. Unresolved contact at floating-point precision rejects
+// the path; midpoint membership alone must never admit a path through a hole.
+bool cellCurvesIntersect(const SplineCageData& cage, u32 pathEdge, u32 boundaryEdge, int axis) {
+    const auto& a = cage.segments[pathEdge];
+    const auto& b = cage.segments[boundaryEdge];
+    const Vec3d origin = cage.vertices[a.a].pos;
+    const auto ac = cellProjectedCubic(cage, pathEdge, origin, axis);
+    const auto bc = cellProjectedCubic(cage, boundaryEdge, origin, axis);
+    f64 scale = 0.0;
+    for (const auto& c : {ac, bc}) for (auto p : c) scale = std::max({scale, std::abs(p.x), std::abs(p.y)});
+    const f64 tolerance = 128 * std::numeric_limits<f64>::epsilon() * scale;
+    std::vector<Vec2d> shared;
+    if (a.a == b.a || a.a == b.b) shared.push_back(ac[0]);
+    if (a.b == b.a || a.b == b.b) shared.push_back(ac[3]);
+    struct Pair { ProjectedCubic a, b; u32 depth; Vec2d origin; };
+    std::vector<Pair> pending{{ac, bc, 0, {}}};
+    const auto bounds = [](const ProjectedCubic& c) {
+        std::array<f64, 4> r{c[0].x, c[0].y, c[0].x, c[0].y};
+        for (auto p : c) {
+            r[0] = std::min(r[0], p.x); r[1] = std::min(r[1], p.y);
+            r[2] = std::max(r[2], p.x); r[3] = std::max(r[3], p.y);
+        }
+        return r;
+    };
+    while (!pending.empty()) {
+        Pair pair = pending.back();
+        pending.pop_back();
+        auto x = bounds(pair.a), y = bounds(pair.b);
+        if (!shared.empty()) {
+            // A tangent leaving a shared endpoint has a second-order distance
+            // from its boundary. Subdivide relative to that endpoint so the
+            // distance is not rounded away by an unrelated opposite endpoint.
+            const Vec2d centre{(std::max(x[0], y[0])+std::min(x[2], y[2]))*0.5,
+                               (std::max(x[1], y[1])+std::min(x[3], y[3]))*0.5};
+            Vec2d nearest = shared.front();
+            f64 best = std::numeric_limits<f64>::max();
+            for (auto p : shared) {
+                const Vec2d d = p - pair.origin - centre;
+                const f64 distance = std::max(std::abs(d.x), std::abs(d.y));
+                if (distance < best) { best = distance; nearest = p; }
+            }
+            const Vec2d delta = nearest - pair.origin;
+            if (delta.x != 0.0 || delta.y != 0.0) {
+                for (auto& p : pair.a) p = p - delta;
+                for (auto& p : pair.b) p = p - delta;
+                pair.origin = nearest;
+                x = bounds(pair.a); y = bounds(pair.b);
+            }
+        }
+        const f64 loX = std::max(x[0], y[0]);
+        const f64 loY = std::max(x[1], y[1]);
+        const f64 hiX = std::min(x[2], y[2]);
+        const f64 hiY = std::min(x[3], y[3]);
+        if (loX > hiX || loY > hiY) continue;
+        bool endpointOnly = false;
+        for (auto absolute : shared) {
+            const Vec2d p = absolute - pair.origin;
+            endpointOnly |= loX >= p.x-4*tolerance && hiX <= p.x+4*tolerance
+                         && loY >= p.y-4*tolerance && hiY <= p.y+4*tolerance;
+        }
+        if (endpointOnly) continue;
+        const f64 spanA = std::max(x[2]-x[0], x[3]-x[1]);
+        const f64 spanB = std::max(y[2]-y[0], y[3]-y[1]);
+        if (std::max(spanA, spanB) <= tolerance || pair.depth >= 128) return true;
+        if (spanA >= spanB) {
+            const auto halves = splitProjectedCubic(pair.a);
+            pending.push_back({halves.second, pair.b, pair.depth+1, pair.origin});
+            pending.push_back({halves.first, pair.b, pair.depth+1, pair.origin});
+        } else {
+            const auto halves = splitProjectedCubic(pair.b);
+            pending.push_back({pair.a, halves.second, pair.depth+1, pair.origin});
+            pending.push_back({pair.a, halves.first, pair.depth+1, pair.origin});
+        }
+    }
+    return false;
+}
+
+CellLoop cellLoopPath(const CellLoop& loop, size_t from, size_t to) {
+    CellLoop result;
+    size_t i = from;
+    do {
+        result.push_back(loop[i]);
+        i = (i + 1) % loop.size();
+    } while (i != to);
+    return result;
+}
+
+bool insertSplineCellPath(const SplineCageData& cage, std::vector<SplineCell>& cells,
+                          std::span<const SplineCellEdgeRef> path);
+
 // Fallback cell builder when a SplineCageData has no explicit sourceCells:
 // 1) Closed authored sequences (fixing edge reversal so loop vertices chain end-to-end).
 // 2) Minimal chordless cycles (2..5 sides) over the 3D segment graph for wireframe cages.
@@ -784,6 +1007,7 @@ std::vector<SplineCell> resolveFallbackCells(const SplineCageData& cage) {
                 curV = s0.a;
             }
         }
+        const u32 firstV = curV;
         bool ok = true;
         for (u32 segIdx : seq.segments) {
             if (segIdx >= cage.segments.size()) { ok = false; break; }
@@ -795,16 +1019,92 @@ std::vector<SplineCell> resolveFallbackCells(const SplineCageData& cage) {
                 loop.push_back({segIdx, true});
                 curV = seg.a;
             } else {
-                loop.push_back({segIdx, false});
-                curV = seg.b;
+                ok = false;
+                break;
             }
         }
-        if (ok && loop.size() >= 2) {
+        if (ok && curV == firstV && loop.size() >= 2) {
             cell.loops.push_back(std::move(loop));
             cells.push_back(std::move(cell));
         }
     }
-    if (!cells.empty() || cage.vertices.empty() || cage.segments.empty()) return cells;
+    if (!cells.empty()) {
+        // Closed source sequences describe their perimeter, not the current
+        // filled partition. Resolve new graph chords without persisting a fill
+        // list into cages that did not have explicit cells.
+        std::vector<bool> boundary(cage.segments.size(), false);
+        std::vector<bool> boundaryVertex(cage.vertices.size(), false);
+        for (const auto& cell : cells) for (const auto& loop : cell.loops)
+            for (auto ref : loop) {
+                boundary[ref.edge] = true;
+                boundaryVertex[cellEdgeStart(cage, ref)] = true;
+            }
+        std::vector<std::vector<u32>> links(cage.vertices.size());
+        for (u32 si = 0; si < cage.segments.size(); ++si) {
+            if (boundary[si]) continue;
+            const auto& edge = cage.segments[si];
+            if (edge.a >= links.size() || edge.b >= links.size() || edge.a == edge.b) continue;
+            links[edge.a].push_back(si);
+            links[edge.b].push_back(si);
+        }
+        // A later cut can split an earlier chord at an interior vertex. Trace
+        // whole graph paths to the current boundary, so both that case and
+        // authored polyline bends partition the surface without lost cells.
+        bool progress = true;
+        std::vector<u32> parent(links.size()), incoming(links.size()), visited(links.size(), 0);
+        std::vector<u32> queue;
+        u32 visit = 0;
+        while (progress) {
+            progress = false;
+            for (u32 si = 0; si < cage.segments.size(); ++si) {
+                if (boundary[si]) continue;
+                const auto& edge = cage.segments[si];
+                if (edge.a >= links.size() || edge.b >= links.size()) continue;
+                if (!boundaryVertex[edge.a] && !boundaryVertex[edge.b]) continue;
+                const u32 first = boundaryVertex[edge.a] ? edge.a : edge.b;
+                const u32 next = edge.a == first ? edge.b : edge.a;
+                if (++visit == 0) { std::fill(visited.begin(), visited.end(), 0); ++visit; }
+                queue.clear();
+                queue.push_back(next);
+                parent[first] = first;
+                parent[next] = first;
+                visited[first] = visited[next] = visit;
+                incoming[next] = si;
+                bool inserted = false;
+                for (size_t qi = 0; qi < queue.size() && !inserted; ++qi) {
+                    const u32 vertex = queue[qi];
+                    if (boundaryVertex[vertex]) {
+                        CellLoop path;
+                        for (u32 v = vertex; v != first; v = parent[v]) {
+                            const u32 e = incoming[v];
+                            path.push_back({e, cage.segments[e].a != parent[v]});
+                        }
+                        std::reverse(path.begin(), path.end());
+                        inserted = insertSplineCellPath(cage, cells, path);
+                        if (inserted) for (auto ref : path) {
+                            boundary[ref.edge] = true;
+                            boundaryVertex[cage.segments[ref.edge].a] = true;
+                            boundaryVertex[cage.segments[ref.edge].b] = true;
+                        }
+                        continue;
+                    }
+                    for (u32 e : links[vertex]) {
+                        if (boundary[e]) continue;
+                        const auto& s = cage.segments[e];
+                        const u32 other = s.a == vertex ? s.b : s.a;
+                        if (visited[other] == visit) continue;
+                        visited[other] = visit;
+                        parent[other] = vertex;
+                        incoming[other] = e;
+                        queue.push_back(other);
+                    }
+                }
+                progress |= inserted;
+            }
+        }
+        return cells;
+    }
+    if (cage.vertices.empty() || cage.segments.empty()) return cells;
 
     // Build adjacency list: vertex -> [(neighborVertex, segIndex, reversed)]
     struct Adj { u32 to; u32 seg; bool rev; };
@@ -1355,6 +1655,123 @@ u32 computeAutoLodSubdiv(u32 fullSubdiv, f32 projectedDiameterPx) {
 
 std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage) {
     return !cage.sourceCells.empty() ? cage.sourceCells : resolveFallbackCells(cage);
+}
+
+namespace {
+
+bool insertSplineCellPath(const SplineCageData& cage, std::vector<SplineCell>& cells,
+                          std::span<const SplineCellEdgeRef> path) {
+    if (path.empty()) return false;
+    std::unordered_set<u32> pathEdges;
+    u32 start = kInvalidU32, end = kInvalidU32;
+    for (auto ref : path) {
+        if (ref.edge >= cage.segments.size() || !pathEdges.insert(ref.edge).second) return false;
+        const auto& edge = cage.segments[ref.edge];
+        if (edge.a >= cage.vertices.size() || edge.b >= cage.vertices.size()) return false;
+        const u32 a = ref.reversed ? edge.b : edge.a;
+        const u32 b = ref.reversed ? edge.a : edge.b;
+        if (start == kInvalidU32) start = a;
+        else if (a != end) return false;
+        end = b;
+    }
+    if (start == end) return false;
+    CellLoop reversedPath;
+    reversedPath.reserve(path.size());
+    for (auto it = path.rbegin(); it != path.rend(); ++it) reversedPath.push_back({it->edge, !it->reversed});
+    for (size_t ci = 0; ci < cells.size(); ++ci) {
+        const auto& cell = cells[ci];
+        if (cell.loops.empty() || cell.loops[0].empty()) continue;
+        size_t la = cell.loops.size(), lb = cell.loops.size(), ia = 0, ib = 0;
+        bool used = false;
+        for (size_t li = 0; li < cell.loops.size(); ++li) {
+            for (size_t k = 0; k < cell.loops[li].size(); ++k) {
+                const auto ref = cell.loops[li][k];
+                if (ref.edge >= cage.segments.size()) { used = true; break; }
+                used |= pathEdges.contains(ref.edge);
+                const u32 vertex = cellEdgeStart(cage, ref);
+                if (vertex == start) { la = li; ia = k; }
+                if (vertex == end) { lb = li; ib = k; }
+            }
+        }
+        if (used || la == cell.loops.size() || lb == cell.loops.size()) continue;
+        const int axis = cellProjectionAxis(cage, cell.loops[0]);
+        bool inside = true;
+        for (auto ref : path) {
+            const Vec3d midpoint = cellCurvePoint(cage, ref, 0.5);
+            inside &= cellLoopContains(cage, cell.loops[0], midpoint, axis);
+            for (size_t li = 1; li < cell.loops.size(); ++li)
+                inside &= !cellLoopContains(cage, cell.loops[li], midpoint, axis);
+            if (!inside) break;
+            for (const auto& loop : cell.loops) for (auto boundary : loop)
+                inside &= !cellCurvesIntersect(cage, ref.edge, boundary.edge, axis);
+            if (!inside) break;
+        }
+        if (!inside) continue;
+
+        if (la != lb) {
+            // A cut from outer boundary to a hole opens that hole into the
+            // same oriented boundary. A later chord can split this weakly
+            // simple loop into the two real filled regions.
+            const bool reversed = la > lb;
+            if (reversed) { std::swap(la, lb); std::swap(ia, ib); }
+            CellLoop joined = cellLoopPath(cell.loops[la], ia, ia);
+            const auto forward = reversed ? std::span<const SplineCellEdgeRef>(reversedPath) : path;
+            const auto backward = reversed ? path : std::span<const SplineCellEdgeRef>(reversedPath);
+            joined.insert(joined.end(), forward.begin(), forward.end());
+            const auto inner = cellLoopPath(cell.loops[lb], ib, ib);
+            joined.insert(joined.end(), inner.begin(), inner.end());
+            joined.insert(joined.end(), backward.begin(), backward.end());
+            SplineCell replacement = cell;
+            replacement.loops[la] = std::move(joined);
+            replacement.loops.erase(replacement.loops.begin() + static_cast<ptrdiff_t>(lb));
+            cells[ci] = std::move(replacement);
+            return true;
+        }
+        if (ia == ib) continue;
+        SplineCell left, right;
+        left.loops.push_back(cellLoopPath(cell.loops[la], ia, ib));
+        left.loops[0].insert(left.loops[0].end(), reversedPath.begin(), reversedPath.end());
+        right.loops.push_back(cellLoopPath(cell.loops[la], ib, ia));
+        right.loops[0].insert(right.loops[0].end(), path.begin(), path.end());
+        if (la != 0) {
+            // A path across the mouth of a concave hole separates a material
+            // pocket. The opposite-wound loop remains a hole of the main cell.
+            const f64 outerArea = cellLoopSignedArea(cage, cell.loops[0], axis);
+            const bool leftOuter = cellLoopSignedArea(cage, left.loops[0], axis) * outerArea > 0.0;
+            const bool rightOuter = cellLoopSignedArea(cage, right.loops[0], axis) * outerArea > 0.0;
+            if (leftOuter == rightOuter) continue;
+            if (!leftOuter) std::swap(left, right);
+            SplineCell main;
+            main.loops.push_back(cell.loops[0]);
+            for (size_t li = 1; li < cell.loops.size(); ++li) {
+                if (li == la) { main.loops.push_back(std::move(right.loops[0])); continue; }
+                if (cell.loops[li].empty()) continue;
+                const Vec3d sample = cellCurvePoint(cage, cell.loops[li][0], 0.5);
+                auto& target = cellLoopContains(cage, left.loops[0], sample, axis) ? left : main;
+                target.loops.push_back(cell.loops[li]);
+            }
+            cells[ci] = std::move(main);
+            cells.push_back(std::move(left));
+            return true;
+        }
+        for (size_t li = 1; li < cell.loops.size(); ++li) {
+            if (cell.loops[li].empty()) continue;
+            const Vec3d sample = cellCurvePoint(cage, cell.loops[li][0], 0.5);
+            auto& target = cellLoopContains(cage, left.loops[0], sample, axis) ? left : right;
+            target.loops.push_back(cell.loops[li]);
+        }
+        cells[ci] = std::move(left);
+        cells.push_back(std::move(right));
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool insertSplineCellChord(const SplineCageData& cage, std::vector<SplineCell>& cells, u32 segment) {
+    const SplineCellEdgeRef ref{segment, false};
+    return insertSplineCellPath(cage, cells, std::span<const SplineCellEdgeRef>(&ref, 1));
 }
 
 namespace {
