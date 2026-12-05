@@ -13,6 +13,9 @@ struct PluginCommandDesc {
     std::string name;
     std::string description;
     std::string targetCommand; // Optional underlying CommandBus command name
+    std::string inputSchemaJson; // Manifest/API JSON; never scene authoring
+    bool        readOnly = false;
+    bool        nativeHostDiagnostic = false;
 };
 
 struct PluginManifest {
@@ -22,16 +25,21 @@ struct PluginManifest {
     std::string                    description;
     std::string                    entry;
     std::string                    rootDir;
+    std::string                    icon;
+    std::string                    color;
     bool                           enabled     = true;
     bool                           builtin     = false;
     std::vector<PluginCommandDesc> commands;
     std::vector<std::string>       objects;
     std::vector<std::string>       tags;
+    std::string                    objectDefinitionsJson = "[]";
+    std::string                    tagDefinitionsJson = "[]";
     std::string                    rawJson;
 };
 
-// WASM-clean Core Plugin Host: discovers `plugins/*/manifest.json`, registers manifests,
-// manages enable/disable state, and invokes plugin commands through CommandBus.
+// WASM-clean Core Plugin Host: discovers canonical `plugins/*/plugin.json` packages
+// (and existing native manifest.json packages), preserves declarations and invokes
+// explicitly declared native CommandBus handlers. Discovery does not execute JS.
 class PluginHost {
 public:
     u32 discover(const std::filesystem::path& pluginsRoot);

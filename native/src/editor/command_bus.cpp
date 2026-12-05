@@ -6,11 +6,329 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <sstream>
 
 namespace frame::editor {
+
+namespace {
+
+std::string commandJsonString(std::string_view text) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result = "\"";
+    result.reserve(text.size() + 2);
+    for (const unsigned char c : text) {
+        if (c == '"' || c == '\\') {
+            result.push_back('\\');
+            result.push_back(static_cast<char>(c));
+        } else if (c < 0x20) {
+            result += "\\u00";
+            result.push_back(hex[c >> 4]);
+            result.push_back(hex[c & 15]);
+        } else result.push_back(static_cast<char>(c));
+    }
+    result.push_back('"');
+    return result;
+}
+
+// Admission-time formula validation is pure: it never changes the scene, widget
+// values, fields or history. Keep its grammar aligned with SceneStore's scalar
+// evaluator. Only after every expression and target passes does the existing
+// native evaluator apply the plan and create its usual single history entry.
+class ProgramFormulaPreflight {
+public:
+    ProgramFormulaPreflight(std::string_view source,
+                            const std::unordered_map<std::string, f64>& variables)
+        : source_(source), variables_(variables) {}
+
+    bool evaluate(f64& value) {
+        value = expression(0);
+        whitespace();
+        return valid_ && at_ == source_.size() && std::isfinite(value);
+    }
+
+private:
+    std::string_view source_;
+    const std::unordered_map<std::string, f64>& variables_;
+    size_t at_ = 0;
+    bool valid_ = true;
+
+    bool enter(unsigned depth) {
+        if (depth > 64) valid_ = false;
+        return valid_;
+    }
+    void whitespace() {
+        while (at_ < source_.size() && std::isspace(static_cast<unsigned char>(source_[at_]))) ++at_;
+    }
+    bool take(char c) {
+        whitespace();
+        if (at_ == source_.size() || source_[at_] != c) return false;
+        ++at_;
+        return true;
+    }
+    f64 finite(f64 value) {
+        if (!std::isfinite(value)) valid_ = false;
+        return value;
+    }
+    f64 expression(unsigned depth) {
+        // Match the native evaluator's expression nesting limit exactly.
+        if (depth > 32) { valid_ = false; return 0; }
+        if (!enter(depth)) return 0;
+        f64 value = term(depth + 1);
+        while (valid_) {
+            if (take('+')) value = finite(value + term(depth + 1));
+            else if (take('-')) value = finite(value - term(depth + 1));
+            else break;
+        }
+        return value;
+    }
+    f64 term(unsigned depth) {
+        if (!enter(depth)) return 0;
+        f64 value = power(depth + 1);
+        while (valid_) {
+            if (take('*')) value = finite(value * power(depth + 1));
+            else if (take('/')) {
+                const f64 divisor = power(depth + 1);
+                if (!valid_ || std::abs(divisor) < 1e-15) { valid_ = false; return 0; }
+                value = finite(value / divisor);
+            } else break;
+        }
+        return value;
+    }
+    f64 power(unsigned depth) {
+        if (!enter(depth)) return 0;
+        f64 value = unary(depth + 1);
+        if (valid_ && take('^')) value = finite(std::pow(value, power(depth + 1)));
+        return value;
+    }
+    f64 unary(unsigned depth) {
+        if (!enter(depth)) return 0;
+        if (take('+')) return unary(depth + 1);
+        if (take('-')) return -unary(depth + 1);
+        return primary(depth + 1);
+    }
+    f64 primary(unsigned depth) {
+        if (!enter(depth)) return 0;
+        whitespace();
+        if (at_ == source_.size()) { valid_ = false; return 0; }
+        if (take('(')) {
+            const f64 value = expression(depth + 1);
+            if (!take(')')) valid_ = false;
+            return value;
+        }
+        const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+        if (digit(source_[at_]) || source_[at_] == '.') {
+            const size_t start = at_;
+            bool hasDigit = false;
+            while (at_ < source_.size() && digit(source_[at_])) { hasDigit = true; ++at_; }
+            if (at_ < source_.size() && source_[at_] == '.') {
+                ++at_;
+                while (at_ < source_.size() && digit(source_[at_])) { hasDigit = true; ++at_; }
+            }
+            if (!hasDigit) { valid_ = false; return 0; }
+            if (at_ < source_.size() && (source_[at_] == 'e' || source_[at_] == 'E')) {
+                ++at_;
+                if (at_ < source_.size() && (source_[at_] == '+' || source_[at_] == '-')) ++at_;
+                const size_t exponent = at_;
+                while (at_ < source_.size() && digit(source_[at_])) ++at_;
+                if (at_ == exponent) { valid_ = false; return 0; }
+            }
+            f64 value = 0;
+            const auto result = std::from_chars(source_.data() + start, source_.data() + at_, value);
+            if (result.ec != std::errc{} || result.ptr != source_.data() + at_) valid_ = false;
+            return finite(value);
+        }
+        if (std::isalpha(static_cast<unsigned char>(source_[at_])) || source_[at_] == '_') {
+            const size_t start = at_;
+            while (at_ < source_.size() &&
+                   (std::isalnum(static_cast<unsigned char>(source_[at_])) || source_[at_] == '_' || source_[at_] == '.')) ++at_;
+            const std::string name(source_.substr(start, at_ - start));
+            if (!take('(')) {
+                const auto found = variables_.find(name);
+                if (found != variables_.end()) return finite(found->second);
+                valid_ = false;
+                return 0;
+            }
+            std::vector<f64> args;
+            if (!take(')')) {
+                do {
+                    args.push_back(expression(depth + 1));
+                    if (!valid_ || args.size() > 3) { valid_ = false; return 0; }
+                } while (take(','));
+                if (!take(')')) { valid_ = false; return 0; }
+            }
+            if (args.size() == 1) {
+                if (name == "sin") return finite(std::sin(args[0]));
+                if (name == "cos") return finite(std::cos(args[0]));
+                if (name == "tan") return finite(std::tan(args[0]));
+                if (name == "abs") return std::abs(args[0]);
+                if (name == "sqrt" && args[0] >= 0) return std::sqrt(args[0]);
+                if (name == "floor") return std::floor(args[0]);
+                if (name == "ceil") return std::ceil(args[0]);
+            } else if (args.size() == 2) {
+                if (name == "min") return std::min(args[0], args[1]);
+                if (name == "max") return std::max(args[0], args[1]);
+            } else if (args.size() == 3) {
+                if (name == "clamp") return std::clamp(args[0], std::min(args[1], args[2]), std::max(args[1], args[2]));
+                if (name == "lerp") return finite(args[0] + (args[1] - args[0]) * args[2]);
+            }
+        }
+        valid_ = false;
+        return 0;
+    }
+};
+
+EntityId programTargetEntity(const SceneStore& scene, const std::string& token) {
+    if (token.empty()) return scene.selectedEntity();
+    if (const auto guid = Guid128::fromHex(token)) return scene.findByGuid(*guid);
+    for (u32 slot = 0; slot < scene.count(); ++slot)
+        if (scene.names()[slot] == token) return scene.entityIds()[slot];
+    return EntityId::invalid();
+}
+
+bool validateProgramProperty(const SceneStore& scene, const std::string& target,
+                             const std::string& property, f64 value) {
+    if (!std::isfinite(value)) return false;
+    const EntityId entity = programTargetEntity(scene, target);
+    const bool alive = entity.isValid() && scene.isAlive(entity);
+    if (property.starts_with("field."))
+        return property.size() > 6 && property.size() <= 134 && (target.empty() || alive);
+    if (target.starts_with("material:") || property.starts_with("mat.")) {
+        const std::string key = target.starts_with("material:") ? target.substr(9) : target;
+        u32 index = kInvalidU32;
+        for (u32 i = 0; i < scene.materials().size(); ++i)
+            if (scene.materials()[i].name == key) { index = i; break; }
+        if (index == kInvalidU32 && !key.empty()) {
+            u32 parsed = 0;
+            const auto result = std::from_chars(key.data(), key.data() + key.size(), parsed);
+            if (result.ec == std::errc{} && result.ptr == key.data() + key.size()) index = parsed;
+        }
+        if (index == kInvalidU32 && target.empty() && alive) index = scene.materialIds()[scene.toDense(entity)];
+        const std::string sub = property.starts_with("mat.") ? property.substr(4) : property;
+        return index < scene.materials().size() && !scene.isDefaultMaterial(index) &&
+               (sub == "h" || sub == "s" || sub == "l" || sub == "rough" || sub == "metal" || sub == "opac");
+    }
+    if (!alive) return false;
+    if (property == "visible" || property == "enabled" ||
+        property == "pos.x" || property == "pos.y" || property == "pos.z" ||
+        property == "rot.x" || property == "rot.y" || property == "rot.z" ||
+        property == "scl.x" || property == "scl.y" || property == "scl.z") return true;
+    if (property == "physics.enabled" || property == "physics.gravityY") return scene.physicsTag(entity) != nullptr;
+    if (property.starts_with("morph.")) {
+        const auto* tag = scene.morphTag(entity);
+        const std::string_view suffix(property.data() + 6, property.size() - 6);
+        u32 index = 0;
+        const auto result = std::from_chars(suffix.data(), suffix.data() + suffix.size(), index);
+        return tag && result.ec == std::errc{} && result.ptr == suffix.data() + suffix.size() && index < tag->poses.size();
+    }
+    if (property == "extrude.depth" || property == "extrude.bevel") return scene.extrudeParams(entity) != nullptr;
+    if (property == "plant.growth" || property == "plant.day" || property == "plant.density") return scene.plantParams(entity) != nullptr;
+    if (property == "camera.fov") return scene.cameraParams(entity) != nullptr;
+    if (property == "light.intensity" || property == "light.radius")
+        return scene.lightParams(entity) && value <= std::numeric_limits<f32>::max();
+    if (property == "lathe.angle") return scene.latheParams(entity) != nullptr;
+    if (property == "sweep.twist") return scene.sweepParams(entity) != nullptr;
+    if (property == "cloner.radius" || property == "cloner.countX" || property == "cloner.countZ")
+        return scene.clonerParams(entity) &&
+               (property == "cloner.radius" || (value >= static_cast<f64>(std::numeric_limits<i64>::min()) &&
+                                                value < static_cast<f64>(std::numeric_limits<i64>::max())));
+    return false;
+}
+
+bool preflightSceneControlProgram(const SceneStore& scene, const SceneControlProgram& plan, std::string& error) {
+    std::unordered_map<std::string, f64> variables{{"pi", kPiD}, {"frame", scene.animation().timeline().currentFrame}};
+    for (const auto& field : scene.fields().list()) {
+        if (field.kind == "number") variables[field.name] = field.numVal;
+        else if (field.kind == "bool") variables[field.name] = field.boolVal ? 1.0 : 0.0;
+    }
+    const auto prepare = [&](const std::string& target, const std::string& property,
+                             const std::string& expression, f64 fallback) -> bool {
+        f64 value = fallback;
+        if (!expression.empty() && !ProgramFormulaPreflight(expression, variables).evaluate(value)) {
+            error = "Invalid Scene Control expression: " + expression;
+            return false;
+        }
+        if (!validateProgramProperty(scene, target, property, value)) {
+            error = "Unavailable Scene Control binding: " + target + " " + property;
+            return false;
+        }
+        return true;
+    };
+    for (const auto& widget : plan.widgets) {
+        const f64 value = widget.kind == "toggle" ? (widget.boolVal ? 1.0 : 0.0) : widget.value;
+        if (!std::isfinite(value) || !std::isfinite(widget.minVal) || !std::isfinite(widget.maxVal) ||
+            widget.minVal > widget.maxVal) {
+            error = "Invalid Scene Control widget bounds/value";
+            return false;
+        }
+        if (!widget.id.empty()) variables[widget.id] = value;
+        if (widget.kind != "button" && !widget.propertyPath.empty() &&
+            !prepare(widget.targetEntity, widget.propertyPath, widget.formula, value)) return false;
+    }
+    for (const auto& formula : plan.formulas)
+        if (formula.expression.empty() || !prepare(formula.targetEntity, formula.propertyPath, formula.expression, 0)) {
+            if (error.empty()) error = "Empty Scene Control expression";
+            return false;
+        }
+    return true;
+}
+
+} // namespace
+
+std::vector<Guid128> captureSelectionGuids(const SceneStore& scene) {
+    const auto selected = scene.selectedEntities();
+    const EntityId primary = scene.selectedEntity();
+    std::vector<Guid128> guids;
+    guids.reserve(selected.size());
+    for (EntityId id : selected) {
+        if (id != primary) guids.push_back(scene.guids()[scene.toDense(id)]);
+    }
+    if (std::find(selected.begin(), selected.end(), primary) != selected.end()) {
+        guids.push_back(scene.guids()[scene.toDense(primary)]);
+    }
+    return guids;
+}
+
+void commitCreationWithSelection(SceneStore& scene,
+                                 HistoryEntry&& history,
+                                 EntityId created,
+                                 std::vector<Guid128> beforeSelection) {
+    const Guid128 createdGuid = scene.guids()[scene.toDense(created)];
+    HistoryCustomOp selection{};
+    selection.approxBytes = static_cast<u64>(beforeSelection.capacity() + 1) * sizeof(Guid128);
+    selection.undoFn = [&scene, beforeSelection = std::move(beforeSelection)]() {
+        std::vector<EntityId> selected;
+        selected.reserve(beforeSelection.size());
+        for (const Guid128& guid : beforeSelection) {
+            const EntityId id = scene.findByGuid(guid);
+            if (id.isValid()) selected.push_back(id);
+        }
+        scene.setSelection(selected);
+    };
+    selection.redoFn = [&scene, createdGuid]() {
+        scene.selectSingle(scene.findByGuid(createdGuid));
+    };
+    // Undo runs this last operation first, before deleting created entities.
+    // Redo runs it after all snapshots/reparents, replacing any selected flags
+    // restored by refreshLastCreateUndoSnapshot with the actual final selection.
+    history.ops.push_back(std::move(selection));
+    scene.selectSingle(created);
+    scene.commitHistory(std::move(history));
+}
+
+EntityId createSelectedEntityWithUndo(SceneStore& scene,
+                                     const EntityCreateDesc& desc,
+                                     const std::string& label) {
+    auto beforeSelection = captureSelectionGuids(scene);
+    const EntityId id = scene.createEntity(desc);
+    HistoryEntry history{};
+    history.label = label;
+    history.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
+    commitCreationWithSelection(scene, std::move(history), id, std::move(beforeSelection));
+    return id;
+}
 
 bool CommandBus::matchesType(const CommandArg& arg, ArgType expected) {
     if (expected == ArgType::Any) return true;
@@ -358,8 +676,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : "Group";
             d.kind = EntityKind::Group;
-            const EntityId id = scene.createEntityWithUndo(d, "Create Group");
-            scene.selectSingle(id);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Group");
             return {true, "Created Group", id};
         });
 
@@ -378,8 +695,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             const Mat4d srcPivotW = Mat4d::mulAffine(scene.worldTransforms()[sSlot], scene.localPivots()[sSlot]);
             d.local = Mat4d::mulAffine(Mat4d::translation({1.8, 0.0, 0.0}), srcPivotW);
             d.instanceParams.sourceGuid = scene.guids()[sSlot];
-            const EntityId id = scene.createEntityWithUndo(d, "Create Instance");
-            scene.selectSingle(id);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Instance");
             return {true, "Created Instance", id};
         });
 
@@ -394,6 +710,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.kind = EntityKind::Symmetry;
             d.symmetryParams.axis = static_cast<u8>(axis);
             d.symmetryParams.keepOriginal = true;
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId symId = scene.createEntity(d);
             HistoryEntry hist{};
             hist.label = "Create Symmetry";
@@ -407,8 +724,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                     hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(symId)], bLoc, scene.localTransforms()[scene.toDense(r)]});
                 }
             }
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(symId);
+            commitCreationWithSelection(scene, std::move(hist), symId, std::move(beforeSelection));
             return {true, "Created Symmetry", symId};
         });
 
@@ -423,6 +739,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (const auto* m = CommandBus::getArg<u32>(args, "mode")) d.clonerParams.mode = static_cast<ClonerMode>(std::min(*m, 2u));
             if (const auto* cx = CommandBus::getArg<u32>(args, "countX")) d.clonerParams.countX = std::clamp(*cx, 1u, 64u);
             if (const auto* cz = CommandBus::getArg<u32>(args, "countZ")) d.clonerParams.countZ = std::clamp(*cz, 1u, 64u);
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId clId = scene.createEntity(d);
             HistoryEntry hist{};
             hist.label = "Create Cloner";
@@ -436,8 +753,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                     hist.ops.push_back(HistoryReparentOp{rGuid, oldP, scene.guids()[scene.toDense(clId)], bLoc, scene.localTransforms()[scene.toDense(r)]});
                 }
             }
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(clId);
+            commitCreationWithSelection(scene, std::move(hist), clId, std::move(beforeSelection));
             return {true, "Created Cloner", clId};
         });
 
@@ -453,8 +769,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                               : Mat4d::trs({0.0, 6.0, 0.0}, {0.0, -0.65, 0.85}, {1.0, 1.0, 1.0});
             d.lightParams.kind      = isPoint ? LightKind::Point : LightKind::Directional;
             d.lightParams.intensity = static_cast<f32>(std::clamp(readDouble(args, "intensity", isPoint ? 28.0 : 2.8), 0.0, 1000.0));
-            const EntityId lid = scene.createEntityWithUndo(d, "Create Light");
-            scene.selectSingle(lid);
+            const EntityId lid = createSelectedEntityWithUndo(scene, d, "Create Light");
             return {true, "Created " + d.name, lid};
         });
 
@@ -633,8 +948,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             }
             d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
             d.colorRgba8  = packRgba8(102, 208, 248, 255);
-            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
-            scene.selectSingle(id);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             return {true, "Created " + d.name, id};
         });
 
@@ -656,6 +970,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.extrudeParams.depth     = readDouble(args, "depth", 0.85);
             d.extrudeParams.bevelSize = readDouble(args, "bevelSize", 0.06);
             d.colorRgba8 = packRgba8(118, 198, 246, 255);
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId exId = scene.createEntity(d);
 
             HistoryEntry hist{};
@@ -683,8 +998,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 }
             }
             scene.markCadDirty();
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(exId);
+            commitCreationWithSelection(scene, std::move(hist), exId, std::move(beforeSelection));
             return {true, "Created Extrude", exId};
         });
 
@@ -706,6 +1020,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (const auto* s = CommandBus::getArg<u32>(args, "segments")) d.latheParams.segments = std::clamp(*s, 3u, 128u);
             d.latheParams.angleDeg = std::clamp(readDouble(args, "angleDeg", 360.0), 1.0, 360.0);
             d.colorRgba8 = packRgba8(140, 212, 198, 255);
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId latId = scene.createEntity(d);
 
             HistoryEntry hist{};
@@ -731,8 +1046,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 }
             }
             scene.markCadDirty();
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(latId);
+            commitCreationWithSelection(scene, std::move(hist), latId, std::move(beforeSelection));
             return {true, "Created Lathe", latId};
         });
 
@@ -754,6 +1068,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.sweepParams.twistDeg = readDouble(args, "twistDeg", 0.0);
             d.sweepParams.scaleEnd = std::clamp(readDouble(args, "scaleEnd", 1.0), 0.05, 10.0);
             d.colorRgba8 = packRgba8(122, 186, 246, 255);
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId swId = scene.createEntity(d);
 
             HistoryEntry hist{};
@@ -791,8 +1106,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 }
             }
             scene.markCadDirty();
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(swId);
+            commitCreationWithSelection(scene, std::move(hist), swId, std::move(beforeSelection));
             return {true, "Created Sweep", swId};
         });
 
@@ -823,6 +1137,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.booleanParams.op = static_cast<cad::BooleanOp>(opVal);
             d.local = scene.worldTransforms()[scene.toDense(solids[0])];
             d.colorRgba8 = scene.colors()[scene.toDense(solids[0])];
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId boolId = scene.createEntity(d);
 
             HistoryEntry hist{};
@@ -840,8 +1155,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 }
             }
             scene.markCadDirty();
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(boolId);
+            commitCreationWithSelection(scene, std::move(hist), boolId, std::move(beforeSelection));
             return {true, "Created " + d.name, boolId};
         });
 
@@ -961,9 +1275,8 @@ void registerCoreSceneCommands(CommandBus& bus,
                 return {false, "Unknown parametric solid type: " + t};
             }
             d.colorRgba8 = packRgba8(112, 194, 246, 255);
-            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             scene.markCadDirty();
-            scene.selectSingle(id);
             return {true, "Created " + d.name, id};
         });
 
@@ -1022,9 +1335,8 @@ void registerCoreSceneCommands(CommandBus& bus,
                 return {false, "Unknown parametric spline type: " + t};
             }
             d.colorRgba8 = packRgba8(96, 224, 248, 255);
-            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             scene.markCadDirty();
-            scene.selectSingle(id);
             return {true, "Created " + d.name, id};
         });
 
@@ -1045,9 +1357,8 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (const auto* s = CommandBus::getArg<u32>(args, "seed")) d.plantParams.seed = std::max(*s, 1u);
             d.name = plants::plantPresetDisplayName(preset);
             d.colorRgba8 = packRgba8(92, 186, 114, 255);
-            const EntityId id = scene.createEntityWithUndo(d, "Create " + d.name);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             scene.markCadDirty();
-            scene.selectSingle(id);
             return {true, "Created Plant (" + d.name + ")", id};
         });
 
@@ -1082,6 +1393,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 d.splineData.autoLod = d.splinePatchParams.autoLod;
             }
             d.colorRgba8 = packRgba8(96, 204, 248, 255);
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId pid = scene.createEntity(d);
             HistoryEntry hist{};
             hist.label = "Create SplinePatch";
@@ -1096,8 +1408,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 }
             }
             scene.markCadDirty();
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(pid);
+            commitCreationWithSelection(scene, std::move(hist), pid, std::move(beforeSelection));
             return {true, "Created SplinePatch", pid};
         });
 
@@ -1141,6 +1452,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (const auto* o = CommandBus::getArg<u32>(args, "optimize")) d.uniteParams.optimize = std::min(*o, 100u);
             if (const auto* f = CommandBus::getArg<bool>(args, "fast")) d.uniteParams.fast = *f;
             d.colorRgba8 = packRgba8(138, 198, 252, 255);
+            auto beforeSelection = captureSelectionGuids(scene);
             const EntityId uid = scene.createEntity(d);
             HistoryEntry hist{};
             hist.label = "Create Unite";
@@ -1155,8 +1467,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 }
             }
             scene.markCadDirty();
-            scene.commitHistory(std::move(hist));
-            scene.selectSingle(uid);
+            commitCreationWithSelection(scene, std::move(hist), uid, std::move(beforeSelection));
             return {true, "Created Unite", uid};
         });
 
@@ -1181,8 +1492,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (tgt.isValid() && scene.isAlive(tgt)) {
                 d.targetParams.targetGuid = scene.guids()[scene.toDense(tgt)];
             }
-            const EntityId id = scene.createEntityWithUndo(d, "Create Target");
-            scene.selectSingle(id);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Target");
             return {true, "Created Target constraint", id};
         });
 
@@ -1198,8 +1508,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (const auto* h = CommandBus::getArg<u32>(args, "resY")) d.cameraParams.resY = std::clamp(*h, 64u, 8192u);
             if (const auto* s = CommandBus::getArg<u32>(args, "samples")) d.cameraParams.samples = std::clamp(*s, 1u, 4096u);
             d.cameraParams.fovDeg = std::clamp(readDouble(args, "fov", 45.0), 10.0, 120.0);
-            const EntityId cid = scene.createEntityWithUndo(d, "Create Camera");
-            scene.selectSingle(cid);
+            const EntityId cid = createSelectedEntityWithUndo(scene, d, "Create Camera");
             return {true, "Created Camera", cid};
         });
 
@@ -1363,8 +1672,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.kind = EntityKind::Instance;
             d.instanceParams.externalFile = p;
             d.flags = kEntityVisible | kEntityEnabled;
-            const EntityId id = scene.createEntityWithUndo(d, "Create File Instance");
-            scene.selectSingle(id);
+            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create File Instance");
             return {true, "Created External File Instance", id};
         });
 
@@ -1619,8 +1927,8 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto& all = scene.programs().all();
             for (size_t i = 0; i < all.size(); ++i) {
                 if (i > 0) oss << ",";
-                oss << "{\"id\":\"" << all[i].id << "\",\"title\":\"" << all[i].title
-                    << "\",\"widgets\":" << all[i].widgets.size()
+                oss << "{\"id\":" << commandJsonString(all[i].id) << ",\"title\":" << commandJsonString(all[i].title)
+                    << ",\"widgets\":" << all[i].widgets.size()
                     << ",\"enabled\":" << (all[i].enabled ? "true" : "false") << "}";
             }
             oss << "]";
@@ -1699,22 +2007,91 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (!p) return {false, "Program not found"};
             if (!p->enabled) return {true, "Executed program (0 effect(s); disabled)"};
             const SceneControlProgram beforeProg = *p;
+            SceneControlProgram plan = beforeProg;
             const std::string* wFilter = CommandBus::getArg<std::string>(args, "widgetId");
-            u32 applied = 0;
-            for (auto& w : p->widgets) {
+            bool foundWidget = !wFilter || wFilter->empty();
+            std::vector<std::string> buttonCommands;
+            for (auto& w : plan.widgets) {
                 if (wFilter && !wFilter->empty() && w.id != *wFilter) continue;
+                foundWidget = true;
+                if (!std::isfinite(w.minVal) || !std::isfinite(w.maxVal) || w.minVal > w.maxVal)
+                    return {false, "Invalid Scene Control widget bounds"};
                 if (args.contains("value")) {
                     const f64 nv = readDouble(args, "value", w.value);
                     w.value   = std::clamp(nv, w.minVal, w.maxVal);
                     w.boolVal = (nv > 0.5);
                 }
                 if (w.kind == "button" && !w.command.empty()) {
-                    if (bus.hasCommand(w.command)) { bus.dispatch(w.command); ++applied; }
+                    std::string error;
+                    if (w.command == "programs.run" || !bus.validate(w.command, {}, error))
+                        return {false, "Invalid Scene Control button command: " + w.command + (error.empty() ? "" : ": " + error)};
+                    buttonCommands.push_back(w.command);
                 }
             }
-            applied += scene.evaluateSceneControlProgramWithUndo(*p, "Run Program", &beforeProg);
+            if (!foundWidget) return {false, "Scene Control widget not found"};
+            std::string error;
+            if (!preflightSceneControlProgram(scene, plan, error)) return {false, std::move(error)};
+            *p = plan;
+            u32 applied = scene.evaluateSceneControlProgramWithUndo(*p, "Run Program", &beforeProg);
+            // Buttons dispatch ordinary native commands after the scalar pass.
+            // Their effects retain their commands' history/lifecycle semantics;
+            // keep no program-store pointers across a possible scene replacement.
+            for (const auto& command : buttonCommands) {
+                const auto result = bus.dispatch(command);
+                if (!result.ok) return {false, "Scene Control button failed: " + result.message};
+                ++applied;
+            }
             return {true, "Executed program (" + std::to_string(applied) + " effect(s))"};
         });
+
+    // Managed ESM/DOM execution is a host capability, separate from the native
+    // declarative evaluator above. Expose the canonical API without claiming
+    // that the portable CPU core owns a JavaScript realm or a popup host. A host
+    // with an actual runtime can replace these registrations on the same bus.
+    bus.registerCommand(
+        {"programs.describe", "Describe Scene Control execution and native host capabilities without running source", {}},
+        [](const CommandArgs&) -> CommandResult {
+            return {true, "{\"format\":\"frame.scene-control\",\"version\":1,"
+                          "\"declarative\":{\"available\":true,\"widgets\":[\"slider\",\"toggle\",\"button\"]},"
+                          "\"managed\":{\"available\":false,\"reason\":\"No JavaScript/Worker runtime is attached\"},"
+                          "\"panel\":{\"available\":false},\"sourceExecution\":false}"};
+        });
+    bus.registerCommand(
+        {"programs.status", "Inspect managed Scene Control runtime availability without executing source",
+         {{"owner", ArgType::String, false}, {"id", ArgType::String, false}}},
+        [](const CommandArgs&) -> CommandResult {
+            return {true, "{\"available\":false,\"runtime\":\"unavailable\",\"instances\":[],\"contexts\":[],"
+                          "\"reason\":\"No JavaScript/Worker runtime is attached\"}"};
+        });
+    bus.registerCommand(
+        {"programs.panel", "Inspect Scene Control panel host availability",
+         {{"action", ArgType::String, false}}},
+        [](const CommandArgs& args) -> CommandResult {
+            const auto* action = CommandBus::getArg<std::string>(args, "action");
+            if (!action || *action == "inspect")
+                return {true, "{\"available\":false,\"open\":false,\"reason\":\"No Scene Control panel host is attached\"}"};
+            if (*action != "open" && *action != "focus" && *action != "close")
+                return {false, "Invalid Scene Control panel action"};
+            return {false, "UNAVAILABLE: No Scene Control panel host is attached"};
+        });
+    const auto unavailableManagedProgram = [](const CommandArgs&) -> CommandResult {
+        return {false, "UNAVAILABLE: Managed Scene Control requires an attached JavaScript/Worker runtime; persisted source remains inert"};
+    };
+    for (const char* command : {"programs.start", "programs.stop", "programs.restart"}) {
+        bus.registerCommand(
+            {command, "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
+             {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, unavailableManagedProgram);
+    }
+    bus.registerCommand(
+        {"programs.invoke", "Invoke a managed program method (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true},
+          {"method", ArgType::String, true}, {"args", ArgType::Any, false}}}, unavailableManagedProgram);
+    bus.registerCommand(
+        {"programs.job", "Read a managed program job (requires an attached JavaScript/Worker runtime)",
+         {{"jobId", ArgType::String, true}}}, unavailableManagedProgram);
+    bus.registerCommand(
+        {"programs.terminateContext", "Terminate a managed Worker (requires an attached JavaScript/Worker runtime)",
+         {{"context", ArgType::String, true}}}, unavailableManagedProgram);
 
     // -------------------------------------------------------------------------
     // Generic Property Animation, Morph, Physics, Shading & Material AI Tools

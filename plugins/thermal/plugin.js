@@ -119,6 +119,8 @@ export function resolveMaterialProps(tagParams) {
     if (!Number.isFinite(rho) || rho <= 0) throw fail('INVALID_MATERIAL', 'Custom material Density must be positive kg/m³.');
     if (!Number.isFinite(cp) || cp <= 0) throw fail('INVALID_MATERIAL', 'Custom material Specific heat must be positive J/(kg·K).');
     if (!Number.isFinite(emissivity) || emissivity < 0 || emissivity > 1) throw fail('INVALID_MATERIAL', 'Custom material Emissivity must be in [0, 1].');
+    if ([k, rho, cp, rho * cp].some(v => !Number.isFinite(Math.fround(v)) || Math.fround(v) <= 0))
+      throw fail('INVALID_MATERIAL', 'Custom thermal material exceeds the positive Float32 solver range.');
     return {name: 'Custom', k, rho, cp, emissivity, color: [0.60, 0.74, 0.84], fallback: false, custom: true};
   }
   const preset = MATERIALS[tagParams.Material];
@@ -772,6 +774,8 @@ export function buildThermalModel({domain, mediumName, ambientC, initialC, solid
     const isFixed = body.fixedTempC !== null && body.fixedTempC !== undefined;
     const fixedTheta = isFixed ? (body.fixedTempC - ambientC) : 0;
     const rhoCp = props.rho * props.cp;
+    if ([props.k, rhoCp].some(v => !Number.isFinite(Math.fround(v)) || Math.fround(v) <= 0))
+      throw fail('INVALID_MATERIAL', 'Thermal material exceeds the positive Float32 solver range.');
     for (let i = 0; i < count; i++) {
       if (!((occ[i >> 5] >>> (i & 31)) & 1)) continue;
       cellType[i] = isFixed ? CELL_TYPE.FIXED_T : CELL_TYPE.SOLID;

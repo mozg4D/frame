@@ -113,6 +113,9 @@ export function resolveMaterialProps(tagParams) {
     else if (Br > 0) kind = 'hard';
     const satBs = kind === 'hard' ? Math.max(Bs, Br) : Bs;
     const Ms = (kind === 'hard' ? Br : satBs) * INV_MU0;
+    // Material fields are packed into Float32 solver arrays, including SI conversions.
+    if ([muR0, Bs, Br, Hcj, sigma, Ms].some(v => !Number.isFinite(Math.fround(v))))
+      throw fail('INVALID_MATERIAL', 'Custom magnetic material exceeds the Float32 solver range.');
     const color = kind === 'hard' ? [0.64, 0.58, 0.72] : kind === 'soft' ? [0.46, 0.50, 0.56] : [0.76, 0.62, 0.44];
     return {
       name: 'Custom', custom: true, kind,
@@ -814,6 +817,8 @@ export function buildMagnetoModel({domain, bodies, currentPlanes = [], probes = 
   for (let bIdx = 0; bIdx < bodies.length; bIdx++) {
     const b = bodies[bIdx];
     const mat = b.material;
+    if ([mat.muR0, mat.Ms, mat.Hcj, mat.sigma].some(v => !Number.isFinite(Math.fround(v))))
+      throw fail('INVALID_MATERIAL', 'Magnetic material exceeds the Float32 solver range.');
     const kindCode = mat.kind === 'soft' ? CELL_KIND.SOFT : mat.kind === 'hard' ? CELL_KIND.HARD : CELL_KIND.CONDUCTOR;
     const rotBasis = b.rotBasis || extractRotationBasis(b.worldMatrix);
     const invWorldMm = b.invWorldMm || null;
