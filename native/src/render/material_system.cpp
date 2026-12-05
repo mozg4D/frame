@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,47 @@
 namespace frame::render {
 
 namespace {
+
+u32 normalMapPresetIndex(std::string_view pathHint) {
+    // Match the first /tex-<digits> segment, exactly as FrameNormalMaps.settings.
+    // A longer digit run or an unknown first match must not select a later recipe.
+    size_t pos = 0;
+    while ((pos = pathHint.find("tex-", pos)) != std::string_view::npos) {
+        const size_t first = pos + 4;
+        if ((pos == 0 || pathHint[pos - 1] == '/') && first < pathHint.size() &&
+            pathHint[first] >= '0' && pathHint[first] <= '9') {
+            size_t end = first + 1;
+            while (end < pathHint.size() && pathHint[end] >= '0' && pathHint[end] <= '9') ++end;
+            if (end - first != 2) return 0;
+            const u32 index = static_cast<u32>((pathHint[first] - '0') * 10 + pathHint[first + 1] - '0');
+            return index >= 1u && index <= 32u ? index : 0u;
+        }
+        pos = first;
+    }
+    return 0;
+}
+
+// Match the rgba16float intermediates of the Web normal-map compute passes.
+// The inputs are finite and bounded (heights <= 1, distance seeds <= 60032).
+f32 normalMapHalf(f32 value) {
+    const u32 bits = std::bit_cast<u32>(value);
+    const u32 sign = bits & 0x80000000u;
+    const u32 magnitude = bits & 0x7fffffffu;
+    if (magnitude < 0x38800000u) {
+        if (magnitude <= 0x33000000u) return std::bit_cast<f32>(sign);
+        const u32 shift = 126u - (magnitude >> 23u);
+        const u32 mantissa = (magnitude & 0x7fffffu) | 0x800000u;
+        const u32 rounded = (mantissa + ((1u << (shift - 1u)) - 1u) + ((mantissa >> shift) & 1u)) >> shift;
+        const f32 result = static_cast<f32>(rounded) * (1.0f / 16777216.0f);
+        return sign ? -result : result;
+    }
+    const u32 rounded = (magnitude + 0xfffu + ((magnitude >> 13u) & 1u)) & 0xffffe000u;
+    return std::bit_cast<f32>(sign | rounded);
+}
+
+f32 srgbTextureToLinear(f32 value) {
+    return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+}
 
 u64 computeAssetContentHash(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
     u64 h = 14695981039346656037ull;
@@ -127,12 +169,7 @@ u16 floatToHalf(f32 f) {
 MaterialSystem::NormalMapPreset MaterialSystem::lookupNormalMapPreset(std::string_view pathHint) {
     // Exact 32 built-in texture normal map recipes synchronized with index.html FrameNormalMaps!
     NormalMapPreset p{};
-    const size_t pos = pathHint.rfind("tex-");
-    if (pos == std::string_view::npos || pos + 6 > pathHint.size()) return p;
-    const char d0 = pathHint[pos + 4];
-    const char d1 = pathHint[pos + 5];
-    if (d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9') return p;
-    const int idx = (d0 - '0') * 10 + (d1 - '0');
+    const u32 idx = normalMapPresetIndex(pathHint);
     switch (idx) {
     case 1:  p.strength = 2.1f; p.bands[0] = 0.65f; p.bands[1] = 1.0f;  p.bands[2] = 0.15f; break;
     case 2:  p.strength = 0.65f;p.bands[0] = 1.0f;  p.bands[1] = 0.35f; p.bands[2] = 0.0f;  break;
@@ -176,135 +213,203 @@ bool MaterialSystem::generateDerivedNormalMapRgba8(const DecodedImageRgba8& colo
                                                    f32 strength,
                                                    std::string_view pathHint) {
     outNormal = DecodedImageRgba8{};
-    if (colorImg.width == 0 || colorImg.height == 0 ||
-        colorImg.pixels.size() < static_cast<size_t>(colorImg.width) * colorImg.height * 4u) {
-        return false;
-    }
     const u32 w = colorImg.width;
     const u32 h = colorImg.height;
-    outNormal.width  = w;
-    outNormal.height = h;
-    outNormal.pixels.resize(static_cast<size_t>(w) * h * 4u);
-
+    const u64 pixelCount = static_cast<u64>(w) * h;
+    if (w == 0 || h == 0 || pixelCount > colorImg.pixels.size() / 4u || !std::isfinite(strength)) return false;
+    const size_t pxCount = static_cast<size_t>(pixelCount);
     const NormalMapPreset preset = lookupNormalMapPreset(pathHint);
-    const bool hasNamedPreset = (pathHint.rfind("tex-") != std::string_view::npos);
-    const f32 effStrength = hasNamedPreset ? preset.strength : std::max(strength, 0.1f);
+    constexpr f32 denoise = 0.85f; // Shared FrameNormalMaps default; none of the 32 recipes overrides it.
+    const f32 scale = normalMapPresetIndex(pathHint) != 0u ? preset.strength : std::max(strength, 0.0f);
+    const auto wrap = [](i64 coordinate, u32 size) -> u32 {
+        const i64 period = static_cast<i64>(size);
+        return static_cast<u32>((coordinate % period + period) % period);
+    };
+    const auto luma = [](Vec3f c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; };
+    const auto channel = [&](Vec3f c) {
+        return preset.mode == 1u ? std::max({c.x, c.y, c.z}) - std::min({c.x, c.y, c.z}) : luma(c);
+    };
+    const auto colorAt = [&](size_t i) -> Vec3f {
+        return {static_cast<f32>(colorImg.pixels[i * 4u]) / 255.0f,
+                static_cast<f32>(colorImg.pixels[i * 4u + 1u]) / 255.0f,
+                static_cast<f32>(colorImg.pixels[i * 4u + 2u]) / 255.0f};
+    };
 
-    // 1. Extract raw height channel (Luma for mode 0/2/3, Chroma saturation for mode 1)
-    const size_t pxCount = static_cast<size_t>(w) * h;
-    std::vector<f32> rawH(pxCount);
-    for (size_t i = 0; i < pxCount; ++i) {
-        const f32 r = static_cast<f32>(colorImg.pixels[i * 4u + 0]) * (1.0f / 255.0f);
-        const f32 g = static_cast<f32>(colorImg.pixels[i * 4u + 1]) * (1.0f / 255.0f);
-        const f32 b = static_cast<f32>(colorImg.pixels[i * 4u + 2]) * (1.0f / 255.0f);
-        rawH[i] = (preset.mode == 1u)
-                      ? (std::max({r, g, b}) - std::min({r, g, b}))
-                      : (0.2126f * r + 0.7152f * g + 0.0722f * b);
-    }
-
-    // 2. Range normalization (explicit preset range or 2%-98% quantile analysis matching FrameNormalMaps.analyze!)
-    f32 rMin = preset.rangeMin;
-    f32 rMax = preset.rangeMax;
+    f32 rMin = preset.rangeMin, rMax = preset.rangeMax;
     if (!preset.hasRange) {
+        // FrameNormalMaps.analyze uses a bounded 128x128 RGBA8 image. Resample in
+        // premultiplied alpha so hidden RGB cannot contaminate the visible quantiles.
+        constexpr u32 side = 128u;
         std::vector<f32> samples;
-        const size_t step = std::max<size_t>(1u, pxCount / 16384u);
-        samples.reserve(pxCount / step + 1u);
-        for (size_t i = 0; i < pxCount; i += step) samples.push_back(rawH[i]);
+        samples.reserve(side * side);
+        for (u32 y = 0; y < side; ++y) {
+            const f64 sy = (static_cast<f64>(y) + 0.5) * h / side - 0.5;
+            const i64 y0 = static_cast<i64>(std::floor(sy));
+            const f32 fy = static_cast<f32>(sy - y0);
+            for (u32 x = 0; x < side; ++x) {
+                const f64 sx = (static_cast<f64>(x) + 0.5) * w / side - 0.5;
+                const i64 x0 = static_cast<i64>(std::floor(sx));
+                const f32 fx = static_cast<f32>(sx - x0);
+                Vec3f rgb{};
+                f32 alpha = 0.0f;
+                for (u32 j = 0; j < 2; ++j) for (u32 i = 0; i < 2; ++i) {
+                    const u32 cx = static_cast<u32>(std::clamp<i64>(x0 + i, 0, static_cast<i64>(w) - 1));
+                    const u32 cy = static_cast<u32>(std::clamp<i64>(y0 + j, 0, static_cast<i64>(h) - 1));
+                    const size_t at = static_cast<size_t>(cy) * w + cx;
+                    const f32 weight = (i ? fx : 1.0f - fx) * (j ? fy : 1.0f - fy);
+                    const f32 coverage = static_cast<f32>(colorImg.pixels[at * 4u + 3u]) / 255.0f;
+                    rgb = rgb + colorAt(at) * (weight * coverage);
+                    alpha += weight * coverage;
+                }
+                if (std::lround(alpha * 255.0f) == 0) continue;
+                const auto unpremultiply = [alpha](f32 v) {
+                    return static_cast<f32>(std::clamp(std::lround(v * 255.0f / alpha), 0l, 255l)) / 255.0f;
+                };
+                samples.push_back(channel({unpremultiply(rgb.x), unpremultiply(rgb.y), unpremultiply(rgb.z)}));
+            }
+        }
         std::sort(samples.begin(), samples.end());
-        if (!samples.empty()) {
-            rMin = samples[std::min(samples.size() - 1u, static_cast<size_t>(samples.size() * 0.02))];
-            rMax = samples[std::min(samples.size() - 1u, static_cast<size_t>(samples.size() * 0.98))];
+        rMin = samples.empty() ? 0.0f : samples[samples.size() * 2u / 100u];
+        rMax = samples.empty() ? 0.0f : samples[samples.size() * 98u / 100u];
+    }
+    const f32 span = std::max(rMax - rMin, 0.02f);
+
+    struct HeightMip { u32 width, height; std::vector<Vec2f> pixels; };
+    std::vector<HeightMip> pyramid;
+    pyramid.reserve(6);
+    pyramid.push_back({w, h, std::vector<Vec2f>(pxCount)});
+    auto& prepared = pyramid.front().pixels;
+    {
+        std::vector<f32> values(pxCount);
+        for (size_t i = 0; i < pxCount; ++i) {
+            const f32 t = std::clamp((channel(colorAt(i)) - rMin) / span, 0.0f, 1.0f);
+            values[i] = preset.gamma == 1.0f ? t : std::pow(t, preset.gamma);
+        }
+        for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+            const size_t at = static_cast<size_t>(y) * w + x;
+            const f32 center = values[at];
+            f32 total = 0.0f, sum = 0.0f;
+            for (i64 dy = -1; dy <= 1; ++dy) for (i64 dx = -1; dx <= 1; ++dx) {
+                const f32 v = values[static_cast<size_t>(wrap(static_cast<i64>(y) + dy, h)) * w + wrap(static_cast<i64>(x) + dx, w)];
+                const f32 spatial = static_cast<f32>((dx == 0 ? 2 : 1) * (dy == 0 ? 2 : 1));
+                const f32 weight = spatial / (1.0f + 60.0f * (v - center) * (v - center));
+                sum += weight * v;
+                total += weight;
+            }
+            f32 value = center * (1.0f - denoise) + (sum / total) * denoise;
+            const f32 raw = luma(colorAt(at));
+            if (preset.mode == 2u) value = std::abs(raw - preset.feature[1]) > preset.feature[0] ? 1.0f : 0.0f;
+            if (preset.mode == 3u) {
+                const f32 t = std::clamp((raw - (preset.feature[0] - 0.025f)) / 0.05f, 0.0f, 1.0f);
+                value = t * t * (3.0f - 2.0f * t);
+            }
+            prepared[at] = {normalMapHalf(value), normalMapHalf(raw)};
         }
     }
-    const f32 invSpan = 1.0f / std::max(rMax - rMin, 1e-4f);
 
-    std::vector<f32> h0(pxCount);
-    for (size_t i = 0; i < pxCount; ++i) {
-        f32 v = std::clamp((rawH[i] - rMin) * invSpan, 0.0f, 1.0f);
-        if (preset.gamma != 1.0f) v = std::pow(v, preset.gamma);
-        if (preset.mode >= 2u) {
-            // Smooth threshold relief shaping for brick/tile/embossed presets (tex-03, tex-22)
-            const f32 lo = preset.feature[0];
-            const f32 hi = std::max(lo + 0.05f, preset.feature[1] > lo ? preset.feature[1] : lo + 0.35f);
-            const f32 t = std::clamp((v - lo) / (hi - lo), 0.0f, 1.0f);
-            v = t * t * (3.0f - 2.0f * t);
+    if (preset.mode == 2u) {
+        // Separable morphology closes lit/shadowed halves before the bevel pass.
+        std::vector<Vec2f> scratch(pxCount);
+        for (const int morphology : {1, -1}) for (u32 axis = 0; axis < 2; ++axis) {
+            for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+                f32 value = morphology > 0 ? 0.0f : 1.0f;
+                for (i64 k = -3; k <= 3; ++k) {
+                    const u32 cx = wrap(static_cast<i64>(x) + (axis == 0 ? k : 0), w);
+                    const u32 cy = wrap(static_cast<i64>(y) + (axis == 1 ? k : 0), h);
+                    const f32 v = prepared[static_cast<size_t>(cy) * w + cx].x;
+                    value = morphology > 0 ? std::max(value, v) : std::min(value, v);
+                }
+                const size_t at = static_cast<size_t>(y) * w + x;
+                scratch[at] = {value, prepared[at].y};
+            }
+            prepared.swap(scratch);
         }
-        h0[i] = v;
     }
-
-    // 3. Build 2-level separable 3x3 Gaussian blur pyramid for multi-band (fine / mid / coarse) gradients!
-    auto boxBlurWrap = [&](const std::vector<f32>& src, u32 radius) -> std::vector<f32> {
-        std::vector<f32> tmp(pxCount, 0.0f), dst(pxCount, 0.0f);
-        const i32 rad = static_cast<i32>(radius);
-        const f32 inv = 1.0f / static_cast<f32>(2 * rad + 1);
-        for (u32 y = 0; y < h; ++y) {
-            const size_t row = static_cast<size_t>(y) * w;
-            for (u32 x = 0; x < w; ++x) {
-                f32 s = 0.0f;
-                for (i32 k = -rad; k <= rad; ++k) {
-                    const u32 cx = static_cast<u32>((static_cast<i32>(x) + k + static_cast<i32>(w)) % static_cast<i32>(w));
-                    s += src[row + cx];
+    if (preset.mode >= 2u) {
+        std::vector<Vec2f> nearest(pxCount), scratch(pxCount);
+        for (size_t i = 0; i < pxCount; ++i) nearest[i] = prepared[i].x < 0.5f ? Vec2f{0.0f, 0.0f} : Vec2f{60000.0f, 60000.0f};
+        const auto distance = [&](u32 step) {
+            for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+                const size_t at = static_cast<size_t>(y) * w + x;
+                Vec2f best = nearest[at];
+                f32 bestSquared = best.x * best.x + best.y * best.y;
+                for (i64 dy = -1; dy <= 1; ++dy) for (i64 dx = -1; dx <= 1; ++dx) {
+                    const i64 ox = dx * step, oy = dy * step;
+                    const Vec2f candidate = nearest[static_cast<size_t>(wrap(static_cast<i64>(y) + oy, h)) * w + wrap(static_cast<i64>(x) + ox, w)] + Vec2f{static_cast<f32>(ox), static_cast<f32>(oy)};
+                    const f32 squared = candidate.x * candidate.x + candidate.y * candidate.y;
+                    if (squared < bestSquared) { best = candidate; bestSquared = squared; }
                 }
-                tmp[row + x] = s * inv;
+                scratch[at] = {normalMapHalf(best.x), normalMapHalf(best.y)};
             }
-        }
-        for (u32 y = 0; y < h; ++y) {
-            for (u32 x = 0; x < w; ++x) {
-                f32 s = 0.0f;
-                for (i32 k = -rad; k <= rad; ++k) {
-                    const u32 cy = static_cast<u32>((static_cast<i32>(y) + k + static_cast<i32>(h)) % static_cast<i32>(h));
-                    s += tmp[static_cast<size_t>(cy) * w + x];
-                }
-                dst[static_cast<size_t>(y) * w + x] = s * inv;
-            }
-        }
-        return dst;
-    };
-
-    const std::vector<f32> h1 = (preset.bands[1] > 1e-4f || preset.bands[2] > 1e-4f) ? boxBlurWrap(h0, 2u) : std::vector<f32>{};
-    const std::vector<f32> h2 = (preset.bands[2] > 1e-4f) ? boxBlurWrap(h1, 4u) : std::vector<f32>{};
-
-    auto scharrGrad = [&](const std::vector<f32>& field, i32 ix, i32 iy, i32 stride, f32& outDx, f32& outDy) {
-        auto at = [&](i32 x, i32 y) -> f32 {
-            const u32 cx = static_cast<u32>((x % static_cast<i32>(w) + static_cast<i32>(w)) % static_cast<i32>(w));
-            const u32 cy = static_cast<u32>((y % static_cast<i32>(h) + static_cast<i32>(h)) % static_cast<i32>(h));
-            return field[static_cast<size_t>(cy) * w + cx];
+            nearest.swap(scratch);
         };
-        const f32 tl = at(ix - stride, iy - stride);
-        const f32 tc = at(ix,          iy - stride);
-        const f32 tr = at(ix + stride, iy - stride);
-        const f32 ml = at(ix - stride, iy);
-        const f32 mr = at(ix + stride, iy);
-        const f32 bl = at(ix - stride, iy + stride);
-        const f32 bc = at(ix,          iy + stride);
-        const f32 br = at(ix + stride, iy + stride);
-        // Rotationally isotropic 3x3 Scharr derivative
-        outDx = ((3.0f * tr + 10.0f * mr + 3.0f * br) - (3.0f * tl + 10.0f * ml + 3.0f * bl)) * (1.0f / 16.0f);
-        outDy = ((3.0f * bl + 10.0f * bc + 3.0f * br) - (3.0f * tl + 10.0f * tc + 3.0f * tr)) * (1.0f / 16.0f);
-    };
-
-    const f32 b0 = preset.bands[0];
-    const f32 b1 = preset.bands[1];
-    const f32 b2 = preset.bands[2];
-    const f32 bandSum = std::max(b0 + b1 + b2, 1e-4f);
-    const f32 scale = effStrength / bandSum;
-
-    for (u32 y = 0; y < h; ++y) {
-        const i32 iy = static_cast<i32>(y);
-        for (u32 x = 0; x < w; ++x) {
-            const i32 ix = static_cast<i32>(x);
-            f32 dx = 0.0f, dy = 0.0f;
-            if (b0 > 1e-4f) { f32 gx, gy; scharrGrad(h0, ix, iy, 1, gx, gy); dx += gx * b0; dy += gy * b0; }
-            if (b1 > 1e-4f) { f32 gx, gy; scharrGrad(h1, ix, iy, 2, gx, gy); dx += gx * b1; dy += gy * b1; }
-            if (b2 > 1e-4f) { f32 gx, gy; scharrGrad(h2, ix, iy, 4, gx, gy); dx += gx * b2; dy += gy * b2; }
-
-            Vec3f n = normalize(Vec3f{-dx * scale, -dy * scale, 1.0f});
-            const size_t di = (static_cast<size_t>(y) * w + x) * 4u;
-            outNormal.pixels[di + 0] = static_cast<u8>(std::clamp(std::lround((n.x * 0.5f + 0.5f) * 255.0f), 0l, 255l));
-            outNormal.pixels[di + 1] = static_cast<u8>(std::clamp(std::lround((n.y * 0.5f + 0.5f) * 255.0f), 0l, 255l));
-            outNormal.pixels[di + 2] = static_cast<u8>(std::clamp(std::lround((n.z * 0.5f + 0.5f) * 255.0f), 0l, 255l));
-            outNormal.pixels[di + 3] = 255u;
+        u32 firstStep = 1u;
+        while (static_cast<f32>(firstStep) < preset.feature[2]) firstStep <<= 1u;
+        for (u32 step = firstStep; step != 0u; step >>= 1u) distance(step);
+        distance(1u);
+        for (size_t i = 0; i < pxCount; ++i) {
+            const Vec2f d = nearest[i];
+            const f32 distanceFromEdge = std::max(0.0f, std::sqrt(d.x * d.x + d.y * d.y) - 0.5f);
+            const f32 bevel = std::sin(std::min(distanceFromEdge / preset.feature[2], 1.0f) * 1.570796327f);
+            prepared[i].x = normalMapHalf(bevel * prepared[i].x);
         }
+    }
+
+    const auto bilinear = [&](const HeightMip& mip, f32 x, f32 y) -> Vec2f {
+        const i64 x0 = static_cast<i64>(std::floor(x)), y0 = static_cast<i64>(std::floor(y));
+        const f32 tx = x - static_cast<f32>(x0), ty = y - static_cast<f32>(y0);
+        const auto at = [&](i64 px, i64 py) { return mip.pixels[static_cast<size_t>(wrap(py, mip.height)) * mip.width + wrap(px, mip.width)]; };
+        const Vec2f a = at(x0, y0) * (1.0f - tx) + at(x0 + 1, y0) * tx;
+        const Vec2f b = at(x0, y0 + 1) * (1.0f - tx) + at(x0 + 1, y0 + 1) * tx;
+        return a * (1.0f - ty) + b * ty;
+    };
+    // Four bilinear taps implement the same low pass for odd and even dimensions.
+    for (u32 size = std::min(w, h); size > 1u && pyramid.size() < 6u; size >>= 1u) {
+        const HeightMip& source = pyramid.back();
+        const u32 mw = std::max(1u, source.width >> 1u), mh = std::max(1u, source.height >> 1u);
+        HeightMip mip{mw, mh, std::vector<Vec2f>(static_cast<size_t>(mw) * mh)};
+        for (u32 y = 0; y < mh; ++y) for (u32 x = 0; x < mw; ++x) {
+            const f32 centerX = (static_cast<f32>(x) + 0.5f) * source.width / mw - 0.5f;
+            const f32 centerY = (static_cast<f32>(y) + 0.5f) * source.height / mh - 0.5f;
+            Vec2f sum{};
+            for (const f32 dy : {-0.75f, 0.75f}) for (const f32 dx : {-0.75f, 0.75f}) sum = sum + bilinear(source, centerX + dx, centerY + dy);
+            mip.pixels[static_cast<size_t>(y) * mw + x] = {normalMapHalf(sum.x * 0.25f), normalMapHalf(sum.y * 0.25f)};
+        }
+        pyramid.push_back(std::move(mip));
+    }
+    const u32 maxLevel = static_cast<u32>(pyramid.size() - 1u);
+    const auto gradient = [&](f32 u, f32 v, u32 level) -> Vec2f {
+        level = std::min(level, maxLevel);
+        const HeightMip& mip = pyramid[level];
+        const f32 step = static_cast<f32>(1u << level);
+        const f32 du = step / w, dv = step / h;
+        const f32 dx = bilinear(mip, (u + du) * mip.width - 0.5f, v * mip.height - 0.5f).x - bilinear(mip, (u - du) * mip.width - 0.5f, v * mip.height - 0.5f).x;
+        const f32 dy = bilinear(mip, u * mip.width - 0.5f, (v + dv) * mip.height - 0.5f).x - bilinear(mip, u * mip.width - 0.5f, (v - dv) * mip.height - 0.5f).x;
+        return {dx * (0.5f / step), dy * (0.5f / step)};
+    };
+    outNormal.width = w;
+    outNormal.height = h;
+    outNormal.pixels.resize(pxCount * 4u);
+    for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+        const f32 u = (static_cast<f32>(x) + 0.5f) / w, v = (static_cast<f32>(y) + 0.5f) / h;
+        const Vec2f g0 = gradient(u, v, 0u), g1 = gradient(u, v, 1u), g3 = gradient(u, v, 3u), g5 = gradient(u, v, 5u);
+        Vec2f g = (g0 - g1) * preset.bands[0] + (g1 - g3) * preset.bands[1] + (g3 - g5) * preset.bands[2];
+        if (preset.mode >= 2u && preset.feature[3] > 0.0f) {
+            const auto raw = [&](i64 px, i64 py) { return pyramid.front().pixels[static_cast<size_t>(wrap(py, h)) * w + wrap(px, w)].y; };
+            const Vec2f micro{(raw(static_cast<i64>(x) + 1, y) - raw(static_cast<i64>(x) - 1, y)) * 0.5f,
+                              (raw(x, static_cast<i64>(y) + 1) - raw(x, static_cast<i64>(y) - 1)) * 0.5f};
+            g = g + micro * preset.feature[3];
+        }
+        // Image +Y is down; OpenGL tangent +Y is up. Double precision here also
+        // keeps a caller-supplied finite large strength from overflowing normalization.
+        const f64 nx = -static_cast<f64>(g.x) * scale, ny = static_cast<f64>(g.y) * scale;
+        const f64 length = std::hypot(nx, ny, 1.0);
+        const Vec3f n{static_cast<f32>(nx / length), static_cast<f32>(ny / length), static_cast<f32>(1.0 / length)};
+        const size_t at = (static_cast<size_t>(y) * w + x) * 4u;
+        outNormal.pixels[at] = static_cast<u8>(std::clamp(std::lround((n.x * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+        outNormal.pixels[at + 1u] = static_cast<u8>(std::clamp(std::lround((n.y * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+        outNormal.pixels[at + 2u] = static_cast<u8>(std::clamp(std::lround((n.z * 0.5f + 0.5f) * 255.0f), 0l, 255l));
+        outNormal.pixels[at + 3u] = 255u;
     }
     return true;
 }
@@ -656,43 +761,44 @@ bool MaterialSystem::init(gpu::Dx12Context& ctx) {
     GpuMaterial defMat{};
     ctx_->uploadBufferDataSync(materialsBuf_, 0, &defMat, sizeof(GpuMaterial));
 
-    // Synthesize built-in Frame Studio HDRI (128x64) with GGX prefiltered specular + diffuse irradiance mips!
-    constexpr u32 kStudioW = 128u;
-    constexpr u32 kStudioH = 64u;
+    // The Web procedural dome and its four fill panels, prefiltered for VisBuf IBL.
+    // Keep an ambient-only variant: authored lights suppress the default panels.
+    constexpr u32 kStudioW = 256u, kStudioH = 128u;
     std::vector<f32> studioMip0(static_cast<size_t>(kStudioW) * kStudioH * 4u, 0.0f);
-    const Vec3f keyDir  = normalize(Vec3f{ 0.55f, 0.78f,  0.42f});
-    const Vec3f rimDir  = normalize(Vec3f{-0.72f, 0.35f, -0.58f});
-    const Vec3f topDir  = Vec3f{0.0f, 1.0f, 0.0f};
+    std::vector<f32> ambientMip0(studioMip0.size());
+    const Vec3f directions[] = {
+        normalize(Vec3f{-1.0f, 0.85f, 0.2f}), normalize(Vec3f{0.75f, 0.65f, -0.45f}),
+        normalize(Vec3f{0.2f, 0.72f, 0.95f}), normalize(Vec3f{-0.4f, 0.35f, -0.85f})
+    };
+    const Vec3f colors[] = {{1.05f, 1.01f, 0.95f}, {0.92f, 0.97f, 1.06f}, {1.0f, 1.0f, 1.03f}, {0.96f, 0.98f, 1.02f}};
+    const f32 sharpness[] = {32.0f, 14.0f, 18.0f, 10.0f};
+    const f32 energy[] = {0.95f, 0.55f, 0.62f, 0.32f};
     for (u32 y = 0; y < kStudioH; ++y) {
-        const f32 v = (static_cast<f32>(y) + 0.5f) / static_cast<f32>(kStudioH);
-        const f32 theta = v * 3.14159265f;
-        const f32 sinT = std::sin(theta);
-        const f32 cosT = std::cos(theta);
+        const f32 theta = (static_cast<f32>(y) + 0.5f) * kPiF / kStudioH;
+        const f32 sinT = std::sin(theta), cosT = std::cos(theta);
         for (u32 x = 0; x < kStudioW; ++x) {
-            const f32 u = (static_cast<f32>(x) + 0.5f) / static_cast<f32>(kStudioW);
-            const f32 phi = (u - 0.5f) * (2.0f * 3.14159265f);
+            const f32 phi = ((static_cast<f32>(x) + 0.5f) / kStudioW - 0.5f) * (2.0f * kPiF);
             const Vec3f d{sinT * std::cos(phi), cosT, sinT * std::sin(phi)};
-
-            const f32 hemi = d.y * 0.5f + 0.5f;
-            Vec3f rad = Vec3f{0.10f, 0.11f, 0.13f} * (1.0f - hemi) + Vec3f{0.34f, 0.38f, 0.45f} * hemi;
-            // Warm studio key softbox
-            const f32 dk = std::max(0.0f, dot(d, keyDir));
-            rad = rad + Vec3f{2.60f, 2.45f, 2.25f} * std::pow(dk, 14.0f);
-            // Cool studio rim softbox
-            const f32 dr = std::max(0.0f, dot(d, rimDir));
-            rad = rad + Vec3f{0.95f, 1.15f, 1.55f} * std::pow(dr, 10.0f);
-            // Soft overhead cyclorama strip
-            const f32 dt = std::max(0.0f, dot(d, topDir));
-            rad = rad + Vec3f{0.42f, 0.46f, 0.52f} * std::pow(dt, 4.0f);
-
-            const size_t idx = (static_cast<size_t>(y) * kStudioW + x) * 4u;
-            studioMip0[idx + 0] = rad.x;
-            studioMip0[idx + 1] = rad.y;
-            studioMip0[idx + 2] = rad.z;
-            studioMip0[idx + 3] = 1.0f;
+            const f32 t = std::pow(std::abs(d.y), d.y >= 0.0f ? 0.6f : 0.55f);
+            Vec3f rad = d.y >= 0.0f
+                ? Vec3f{0.30f, 0.31f, 0.32f} * (1.0f - t) + Vec3f{0.22f, 0.27f, 0.35f} * t
+                : Vec3f{0.24f, 0.24f, 0.25f} * (1.0f - t) + Vec3f{0.055f, 0.058f, 0.064f} * t;
+            const size_t at = (static_cast<size_t>(y) * kStudioW + x) * 4u;
+            ambientMip0[at] = rad.x; ambientMip0[at + 1u] = rad.y; ambientMip0[at + 2u] = rad.z; ambientMip0[at + 3u] = 1.0f;
+            for (u32 panel = 0; panel < 4u; ++panel) {
+                const f32 cosine = dot(d, directions[panel]);
+                if (cosine > 0.0f) {
+                    const f32 q = std::max(0.0f, sharpness[panel] * (1.0f - cosine));
+                    rad = rad + colors[panel] * (std::exp(-q * q * 0.45f) * energy[panel]);
+                }
+            }
+            studioMip0[at] = rad.x; studioMip0[at + 1u] = rad.y; studioMip0[at + 2u] = rad.z; studioMip0[at + 3u] = 1.0f;
         }
     }
     uploadPrefilteredEnvTexture(*ctx_, kStudioW, kStudioH, std::move(studioMip0), studioEnvTex_, L"StudioPrefilteredHdri");
+    uploadPrefilteredEnvTexture(*ctx_, kStudioW, kStudioH, std::move(ambientMip0), studioAmbientEnvTex_, L"StudioAmbientPrefilteredHdri");
+    studioHasUserLights_ = false;
+    studioLightRevision_ = studioVisibilityRevision_ = studioStructureRevision_ = 0;
     return true;
 }
 
@@ -711,6 +817,7 @@ void MaterialSystem::clearTextures() {
     derivedNormalsByGuid_.clear();
     derivedNormalHashByGuid_.clear();
     syncedRevision_ = 0;
+    studioLightRevision_ = studioVisibilityRevision_ = studioStructureRevision_ = 0;
 }
 
 void MaterialSystem::shutdown() {
@@ -722,6 +829,7 @@ void MaterialSystem::shutdown() {
     standaloneTexturesByPath_.clear();
     if (envTex_.valid()) ctx_->destroyTexture(envTex_);
     if (studioEnvTex_.valid()) ctx_->destroyTexture(studioEnvTex_);
+    if (studioAmbientEnvTex_.valid()) ctx_->destroyTexture(studioAmbientEnvTex_);
     ctx_->destroyBuffer(materialsBuf_);
     matKindFlags_.clear();
     materialCapacity_ = 0;
@@ -739,14 +847,15 @@ void MaterialSystem::setEnvironmentMode(u32 mode) {
 
 u32 MaterialSystem::envBindingWord() const {
     if (envMode_ == 1u) return 0xFFFFFFFEu; // Environment OFF
-    if (envMode_ == 2u && envTex_.valid() && envTex_.srvIndex != kInvalidU32) return envTex_.srvIndex;
+    if (envMode_ == 2u) return envTex_.valid() && envTex_.srvIndex != kInvalidU32 ? envTex_.srvIndex : 0xFFFFFFFEu;
     return kInvalidU32; // Default procedural Frame studio dome (DXR analytic backdrop)
 }
 
 u32 MaterialSystem::envVisBufBindingWord() const {
     if (envMode_ == 1u) return 0xFFFFFFFEu;
-    if (envMode_ == 2u && envTex_.valid() && envTex_.srvIndex != kInvalidU32) return envTex_.srvIndex;
-    if (studioEnvTex_.valid() && studioEnvTex_.srvIndex != kInvalidU32) return studioEnvTex_.srvIndex;
+    if (envMode_ == 2u) return envTex_.valid() && envTex_.srvIndex != kInvalidU32 ? envTex_.srvIndex : 0xFFFFFFFEu;
+    const auto& studio = studioHasUserLights_ ? studioAmbientEnvTex_ : studioEnvTex_;
+    if (studio.valid() && studio.srvIndex != kInvalidU32) return studio.srvIndex | 0x80000000u;
     return kInvalidU32;
 }
 
@@ -764,9 +873,9 @@ bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
         h = img.height;
         rgba32f.resize(static_cast<size_t>(w) * h * 4u);
         for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
-            rgba32f[i * 4 + 0] = std::pow(static_cast<f32>(img.pixels[i * 4 + 0]) / 255.0f, 2.2f);
-            rgba32f[i * 4 + 1] = std::pow(static_cast<f32>(img.pixels[i * 4 + 1]) / 255.0f, 2.2f);
-            rgba32f[i * 4 + 2] = std::pow(static_cast<f32>(img.pixels[i * 4 + 2]) / 255.0f, 2.2f);
+            rgba32f[i * 4 + 0] = srgbTextureToLinear(static_cast<f32>(img.pixels[i * 4 + 0]) / 255.0f);
+            rgba32f[i * 4 + 1] = srgbTextureToLinear(static_cast<f32>(img.pixels[i * 4 + 1]) / 255.0f);
+            rgba32f[i * 4 + 2] = srgbTextureToLinear(static_cast<f32>(img.pixels[i * 4 + 2]) / 255.0f);
             rgba32f[i * 4 + 3] = 1.0f;
         }
     }
@@ -782,7 +891,8 @@ bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
 
 u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
     if (!ctx_) return kInvalidU32;
-    const u64 contentHash = computeAssetContentHash(asset, assetBaseDir);
+    // Embedded assets can retain identical bytes while their path selects another recipe.
+    const u64 contentHash = (computeAssetContentHash(asset, assetBaseDir) ^ normalMapPresetIndex(asset.path)) * 1099511628211ull;
     if (auto it = derivedNormalsByGuid_.find(asset.uid); it != derivedNormalsByGuid_.end()) {
         auto hit = derivedNormalHashByGuid_.find(asset.uid);
         if (hit != derivedNormalHashByGuid_.end() && hit->second == contentHash) {
@@ -807,7 +917,7 @@ u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset,
     if (!ok) return kInvalidU32;
 
     DecodedImageRgba8 normImg{};
-    if (!generateDerivedNormalMapRgba8(colorImg, normImg, 2.5f, asset.path)) return kInvalidU32;
+    if (!generateDerivedNormalMapRgba8(colorImg, normImg, 3.0f, asset.path)) return kInvalidU32;
     auto mips = generateMipChainRgba8(normImg);
     if (mips.empty()) return kInvalidU32;
 
@@ -992,6 +1102,16 @@ u32 MaterialSystem::ensureStandaloneTextureSrv(const std::filesystem::path& path
 
 void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesystem::path& assetBaseDir) {
     if (!ctx_) return;
+    if (studioLightRevision_ != scene.lightRevision() || studioVisibilityRevision_ != scene.visibilityRevision() ||
+        studioStructureRevision_ != scene.structureRevision()) {
+        std::vector<GpuSceneLight> lights;
+        scene.collectGpuLights(lights);
+        const bool hasLights = !lights.empty();
+        if (hasLights != studioHasUserLights_) { studioHasUserLights_ = hasLights; ++envRevision_; }
+        studioLightRevision_ = scene.lightRevision();
+        studioVisibilityRevision_ = scene.visibilityRevision();
+        studioStructureRevision_ = scene.structureRevision();
+    }
     const u64 rev = scene.materialRevision();
     if (rev == syncedRevision_) return;
 
@@ -1081,12 +1201,13 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
             gm.mapSrv1[s] = (a1 < assetSrvs.size()) ? assetSrvs[a1] : kInvalidU32;
             if (gm.mapSrv0[s] != kInvalidU32 || gm.mapSrv1[s] != kInvalidU32) anyMap = true;
         }
-        // Auto-derive Sobel normal map from base color texture when bump/heightBump > 0 and no explicit normal map is set!
+        // Reuse a derived OpenGL normal map when no explicit normal map is connected.
         if (gm.mapSrv1[2] == kInvalidU32 && m.mapAssets[kMapColor] < assets.size() &&
             (m.bump > 1e-4 || m.heightBump > 1e-4)) {
             const u32 dSrv = ensureDerivedNormalUploaded(assets[m.mapAssets[kMapColor]], assetBaseDir);
             if (dSrv != kInvalidU32) {
                 gm.mapSrv1[2] = dSrv;
+                gm.alphaNormalParams.w = 1.0f;
                 anyMap = true;
             }
         }
