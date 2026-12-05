@@ -3,10 +3,36 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
+#include <new>
+#include <stdexcept>
 
 namespace frame::io {
 
 namespace {
+
+template<class F> bool checkedDecode(std::vector<u8>& out, std::string* error, F&& decode) {
+    if (error) error->clear();
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        if (decode()) return true;
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        if (error) *error = "Deflate allocation failed";
+    } catch (const std::length_error&) {
+        if (error) *error = "Deflate exceeds addressable storage";
+    }
+#endif
+    out.clear();
+    if (error && error->empty()) *error = "Invalid or truncated deflate stream";
+    return false;
+}
+
+bool canAppend(const std::vector<u8>& out, size_t count, u64 limit) {
+    return count <= out.max_size() - out.size() &&
+           (!limit || (out.size() <= limit && count <= limit - out.size()));
+}
 
 constexpr std::array<u32, 256> makeCrc32Table() {
     std::array<u32, 256> table{};
@@ -64,7 +90,7 @@ struct BitReader {
             nbits -= 8;
         }
         const size_t rem = count - copied;
-        if (pos + rem > size) return false;
+        if (rem > size - pos) return false;
         if (rem > 0) {
             std::memcpy(dst + copied, data + pos, rem);
             pos += rem;
@@ -83,7 +109,7 @@ struct HuffmanTree {
     std::array<u16, 320>          symbols{};
     u16                           maxLen = 0;
 
-    bool build(std::span<const u8> lengths) {
+    bool build(std::span<const u8> lengths, bool requireComplete = false) {
         counts.fill(0);
         maxLen = 0;
         for (u8 len : lengths) {
@@ -102,6 +128,9 @@ struct HuffmanTree {
             if (left < 0) return false; // Oversubscribed Huffman tree
         }
 
+        // RFC 1951 permits an incomplete one-symbol literal/distance tree,
+        // but no longer incomplete trees.
+        if (left > 0 && (requireComplete || !(maxLen == 1 && counts[1] == 1))) return false;
         std::array<u16, kMaxBits + 1> offsets{};
         for (int len = 1; len < kMaxBits; ++len) {
             offsets[len + 1] = static_cast<u16>(offsets[len] + counts[len]);
@@ -184,7 +213,7 @@ bool inflateBlockHuffman(BitReader& br,
             return false;
         }
         if (sym < 256) {
-            if (maxDecodedBytes && out.size() >= maxDecodedBytes) {
+            if (!canAppend(out, 1, maxDecodedBytes)) {
                 if (outError) *outError = "Decoded gzip exceeds limit";
                 return false;
             }
@@ -219,7 +248,7 @@ bool inflateBlockHuffman(BitReader& br,
                 if (outError) *outError = "Invalid deflate back-reference distance";
                 return false;
             }
-            if (maxDecodedBytes && out.size() + length > maxDecodedBytes) {
+            if (!canAppend(out, length, maxDecodedBytes)) {
                 if (outError) *outError = "Decoded gzip exceeds limit";
                 return false;
             }
@@ -314,6 +343,7 @@ bool gzipDecompress(std::span<const u8> input,
                     std::vector<u8>& out,
                     u64 maxDecodedBytes,
                     std::string* outError) {
+    return checkedDecode(out, outError, [&]() -> bool {
     out.clear();
     if (input.size() < 18) {
         if (outError) *outError = "Truncated gzip stream";
@@ -325,29 +355,32 @@ bool gzipDecompress(std::span<const u8> input,
     }
 
     const u8 flg = input[3];
+    if (flg & 0xE0u) { if (outError) *outError = "Reserved gzip flags"; return false; }
+    const size_t payloadEnd = input.size() - 8;
+    constexpr size_t kMaxHeaderBytes = 1024u * 1024u;
     size_t at = 10;
-    if (flg & 0x04u) { // FEXTRA
-        if (at + 2 > input.size()) return false;
+    if (flg & 0x04u) { // FEXTRA: XLEN itself and its bytes must precede the trailer.
+        if (at > payloadEnd || payloadEnd-at < 2) return false;
         const u16 xlen = static_cast<u16>(input[at] | (input[at + 1] << 8));
-        at += 2 + xlen;
-        if (at > input.size()) return false;
-    }
-    if (flg & 0x08u) { // FNAME
-        while (at < input.size() && input[at] != 0) ++at;
-        if (at >= input.size()) return false;
-        ++at;
-    }
-    if (flg & 0x10u) { // FCOMMENT
-        while (at < input.size() && input[at] != 0) ++at;
-        if (at >= input.size()) return false;
-        ++at;
-    }
-    if (flg & 0x02u) { // FHCRC
         at += 2;
-        if (at > input.size()) return false;
+        if (xlen > payloadEnd-at) return false;
+        at += xlen;
     }
-    if (at + 8 > input.size()) {
-        if (outError) *outError = "Truncated gzip payload";
+    auto terminatedHeaderField = [&]() {
+        while (at < payloadEnd && at < kMaxHeaderBytes && input[at]) ++at;
+        if (at >= payloadEnd || at >= kMaxHeaderBytes) return false;
+        ++at; return true;
+    };
+    if ((flg & 0x08u) && !terminatedHeaderField()) return false;
+    if ((flg & 0x10u) && !terminatedHeaderField()) return false;
+    if (flg & 0x02u) { // FHCRC is the low 16 bits of CRC32 over the header.
+        if (at > payloadEnd || payloadEnd-at < 2) return false;
+        const u16 expected = static_cast<u16>(input[at] | (input[at+1] << 8));
+        if (static_cast<u16>(crc32(input.first(at))) != expected) { if (outError) *outError = "Gzip header CRC mismatch"; return false; }
+        at += 2;
+    }
+    if (at >= payloadEnd || at > kMaxHeaderBytes) {
+        if (outError) *outError = "Truncated or oversized gzip header";
         return false;
     }
 
@@ -362,9 +395,14 @@ bool gzipDecompress(std::span<const u8> input,
         (static_cast<u32>(input[input.size() - 6]) << 16) |
         (static_cast<u32>(input[input.size() - 5]) << 24);
 
-    if (expectedIsize > 0 && (!maxDecodedBytes || expectedIsize <= maxDecodedBytes) && expectedIsize <= 256u * 1024u * 1024u) {
-        out.reserve(expectedIsize);
+    if (maxDecodedBytes && expectedIsize > maxDecodedBytes) {
+        if (outError) *outError = "Decoded gzip exceeds limit";
+        return false;
     }
+    // ISIZE is untrusted and modulo 2^32: never reserve its claimed output.
+    // Input-proportional small capacity avoids an allocation bomb in the trailer.
+    const size_t reserveHint = std::min<size_t>(input.size(), 64u * 1024u);
+    out.reserve(std::min<size_t>(expectedIsize, reserveHint));
 
     BitReader br{input.data() + at, input.size() - at - 8, 0, 0, 0};
 
@@ -390,10 +428,11 @@ bool gzipDecompress(std::span<const u8> input,
                 if (outError) *outError = "Corrupt stored deflate length";
                 return false;
             }
-            if (maxDecodedBytes && out.size() + len > maxDecodedBytes) {
+            if (!canAppend(out, len, maxDecodedBytes)) {
                 if (outError) *outError = "Decoded gzip exceeds limit";
                 return false;
             }
+            if (len > br.remainingBytes()) { if (outError) *outError = "Truncated stored deflate data"; return false; }
             const size_t start = out.size();
             out.resize(start + len);
             if (len > 0 && !br.readAlignedBytes(out.data() + start, len)) {
@@ -417,7 +456,7 @@ bool gzipDecompress(std::span<const u8> input,
             const u32 numLit  = hlit + 257u;
             const u32 numDist = hdist + 1u;
             const u32 numCode = hclen + 4u;
-            if (numLit > 286u || numDist > 30u) {
+            if (numLit > 286u || numDist > 32u) {
                 if (outError) *outError = "Invalid dynamic Huffman counts";
                 return false;
             }
@@ -432,7 +471,7 @@ bool gzipDecompress(std::span<const u8> input,
                 codeLens[kCodeLenOrder[i]] = static_cast<u8>(v);
             }
             HuffmanTree codeTree{};
-            if (!codeTree.build(codeLens)) {
+            if (!codeTree.build(codeLens, true)) {
                 if (outError) *outError = "Invalid dynamic Huffman code-length tree";
                 return false;
             }
@@ -474,6 +513,7 @@ bool gzipDecompress(std::span<const u8> input,
                 }
             }
 
+            if (allLens[256] == 0) { if (outError) *outError = "Deflate tree has no end-of-block code"; return false; }
             HuffmanTree dynLitLen{};
             HuffmanTree dynDist{};
             if (!dynLitLen.build(std::span<const u8>(allLens.data(), numLit)) ||
@@ -491,6 +531,8 @@ bool gzipDecompress(std::span<const u8> input,
         if (bfinal) break;
     }
 
+    br.alignToByte();
+    if (br.remainingBytes() != 0) { if (outError) *outError = "Trailing gzip deflate data"; return false; }
     const u32 actualCrc = crc32(out);
     if (actualCrc != expectedCrc) {
         if (outError) *outError = "Gzip CRC32 mismatch";
@@ -501,6 +543,7 @@ bool gzipDecompress(std::span<const u8> input,
         return false;
     }
     return true;
+    });
 }
 
 bool gzipCompress(std::span<const u8> input, std::vector<u8>& out) {
@@ -603,6 +646,7 @@ bool rawDeflateDecompress(std::span<const u8> input,
                           std::vector<u8>& out,
                           u64 maxDecodedBytes,
                           std::string* outError) {
+    return checkedDecode(out, outError, [&]() -> bool {
     out.clear();
     BitReader br{input.data(), input.size(), 0, 0, 0};
     HuffmanTree fixedLitLen{};
@@ -621,7 +665,8 @@ bool rawDeflateDecompress(std::span<const u8> input,
             const u16 len  = static_cast<u16>(hdr[0] | (hdr[1] << 8));
             const u16 nlen = static_cast<u16>(hdr[2] | (hdr[3] << 8));
             if (static_cast<u16>(~len) != nlen) return false;
-            if (maxDecodedBytes && out.size() + len > maxDecodedBytes) return false;
+            if (!canAppend(out, len, maxDecodedBytes)) return false;
+            if (len > br.remainingBytes()) { if (outError) *outError = "Truncated stored deflate data"; return false; }
             const size_t start = out.size();
             out.resize(start + len);
             if (len > 0 && !br.readAlignedBytes(out.data() + start, len)) return false;
@@ -632,7 +677,7 @@ bool rawDeflateDecompress(std::span<const u8> input,
             u32 hlit = 0, hdist = 0, hclen = 0;
             if (!br.readBits(5, hlit) || !br.readBits(5, hdist) || !br.readBits(4, hclen)) return false;
             const u32 numLit = hlit + 257u, numDist = hdist + 1u, numCode = hclen + 4u;
-            if (numLit > 286u || numDist > 30u) return false;
+            if (numLit > 286u || numDist > 32u) return false;
             std::array<u8, 19> codeLens{};
             for (u32 i = 0; i < numCode; ++i) {
                 u32 v = 0;
@@ -640,7 +685,7 @@ bool rawDeflateDecompress(std::span<const u8> input,
                 codeLens[kCodeLenOrder[i]] = static_cast<u8>(v);
             }
             HuffmanTree codeTree{};
-            if (!codeTree.build(codeLens)) return false;
+            if (!codeTree.build(codeLens, true)) return false;
             std::vector<u8> allLens(numLit + numDist, 0);
             u32 idx = 0;
             while (idx < numLit + numDist) {
@@ -651,17 +696,21 @@ bool rawDeflateDecompress(std::span<const u8> input,
                     if (idx == 0) return false;
                     u32 rep = 0; if (!br.readBits(2, rep)) return false;
                     rep += 3; const u8 prev = allLens[idx - 1];
-                    while (rep-- > 0 && idx < allLens.size()) allLens[idx++] = prev;
+                    if (rep > allLens.size()-idx) return false;
+                    while (rep-- > 0) allLens[idx++] = prev;
                 } else if (sym == 17) {
                     u32 rep = 0; if (!br.readBits(3, rep)) return false;
                     rep += 3;
-                    while (rep-- > 0 && idx < allLens.size()) allLens[idx++] = 0;
+                    if (rep > allLens.size()-idx) return false;
+                    while (rep-- > 0) allLens[idx++] = 0;
                 } else if (sym == 18) {
                     u32 rep = 0; if (!br.readBits(7, rep)) return false;
                     rep += 11;
-                    while (rep-- > 0 && idx < allLens.size()) allLens[idx++] = 0;
+                    if (rep > allLens.size()-idx) return false;
+                    while (rep-- > 0) allLens[idx++] = 0;
                 } else return false;
             }
+            if (!allLens[256]) return false;
             HuffmanTree dynLitLen{}, dynDist{};
             if (!dynLitLen.build(std::span<const u8>(allLens.data(), numLit)) ||
                 !dynDist.build(std::span<const u8>(allLens.data() + numLit, numDist))) return false;
@@ -671,7 +720,10 @@ bool rawDeflateDecompress(std::span<const u8> input,
         }
         if (bfinal) break;
     }
+    br.alignToByte();
+    if (br.remainingBytes()) return false;
     return true;
+    });
 }
 
 bool rawDeflateCompress(std::span<const u8> input, std::vector<u8>& out) {

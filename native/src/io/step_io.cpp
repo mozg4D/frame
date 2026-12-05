@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <charconv>
+#include <new>
+#include <stdexcept>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -63,231 +67,176 @@ class StepParser {
 public:
     explicit StepParser(std::string_view src) : src_(src) {}
 
-    void parseDataSection(std::unordered_map<u32, StepEntity>& outEntities) {
-        const size_t dataPos = findDataKeyword();
-        if (dataPos == std::string_view::npos) return;
-        pos_ = dataPos;
-
-        while (pos_ < src_.size()) {
+    bool parseDataSection(std::unordered_map<u32, StepEntity>& outEntities) {
+        skipWsAndComments();
+        if (!matchWord("ISO-10303-21") || !take(';')) return false;
+        // Scan the header lexically so quoted descriptions/comments cannot
+        // manufacture a DATA delimiter or an end marker.
+        bool haveData = false;
+        while (!failed_ && pos_ < src_.size()) {
             skipWsAndComments();
-            if (pos_ >= src_.size()) break;
-            if (matchWord("ENDSEC")) break;
-
-            if (src_[pos_] != '#') {
-                // Skip unknown statement until ';'
-                skipToSemicolon();
-                continue;
+            if (matchWord("DATA")) { haveData = take(';'); break; }
+            if (!skipStatement()) return false;
+        }
+        if (!haveData) return false;
+        while (!failed_ && pos_ < src_.size()) {
+            skipWsAndComments();
+            if (matchWord("ENDSEC")) {
+                if (!take(';')) return false;
+                skipWsAndComments();
+                if (!matchWord("END-ISO-10303-21") || !take(';')) return false;
+                skipWsAndComments();
+                return !failed_ && pos_ == src_.size();
             }
-            ++pos_;
+            if (!take('#')) return false;
             const u32 id = parseUint();
+            if (!id || !take('=')) return false;
             skipWsAndComments();
-            if (pos_ >= src_.size() || src_[pos_] != '=') { skipToSemicolon(); continue; }
-            ++pos_;
-            skipWsAndComments();
-
             StepEntity ent{};
             ent.id = id;
             if (pos_ < src_.size() && src_[pos_] == '(') {
-                // Complex / compound entity instance: (TYPE1(args) TYPE2(args) ...)
                 ++pos_;
                 ent.type = "COMPOUND";
-                while (pos_ < src_.size()) {
+                while (!failed_) {
                     skipWsAndComments();
-                    if (pos_ >= src_.size() || src_[pos_] == ')') { if (pos_ < src_.size()) ++pos_; break; }
-                    std::string pName = toUpperAscii(parseIdent());
-                    skipWsAndComments();
-                    std::vector<StepVal> pArgs;
-                    if (pos_ < src_.size() && src_[pos_] == '(') {
-                        pArgs = parseArgList();
-                    }
-                    if (!pName.empty()) ent.parts.emplace_back(std::move(pName), std::move(pArgs));
+                    if (pos_ >= src_.size()) return false;
+                    if (src_[pos_] == ')') { ++pos_; break; }
+                    std::string type = toUpperAscii(parseIdent());
+                    if (type.empty()) return false;
+                    auto args = parseArgList(0);
+                    ent.parts.emplace_back(std::move(type), std::move(args));
                 }
+                if (ent.parts.empty()) return false;
             } else {
                 ent.type = toUpperAscii(parseIdent());
-                skipWsAndComments();
-                if (pos_ < src_.size() && src_[pos_] == '(') {
-                    ent.args = parseArgList();
-                }
+                if (ent.type.empty()) return false;
+                ent.args = parseArgList(0);
             }
-            skipToSemicolon();
-            if (id != 0 && (!ent.type.empty() || !ent.parts.empty())) {
-                outEntities.emplace(id, std::move(ent));
-            }
+            if (failed_ || !take(';') || !outEntities.emplace(id, std::move(ent)).second) return false;
         }
+        return false;
     }
 
 private:
     std::string_view src_;
-    size_t           pos_ = 0;
-
-    size_t findDataKeyword() const {
-        for (size_t i = 0; i + 5 <= src_.size(); ++i) {
-            if ((src_[i] == 'D' || src_[i] == 'd') &&
-                (src_[i + 1] == 'A' || src_[i + 1] == 'a') &&
-                (src_[i + 2] == 'T' || src_[i + 2] == 't') &&
-                (src_[i + 3] == 'A' || src_[i + 3] == 'a')) {
-                size_t j = i + 4;
-                while (j < src_.size() && std::isspace(static_cast<unsigned char>(src_[j]))) ++j;
-                if (j < src_.size() && src_[j] == ';') return j + 1;
-            }
-        }
-        return std::string_view::npos;
-    }
+    size_t pos_ = 0;
+    bool failed_ = false;
 
     void skipWsAndComments() {
         while (pos_ < src_.size()) {
             if (std::isspace(static_cast<unsigned char>(src_[pos_]))) { ++pos_; continue; }
             if (pos_ + 1 < src_.size() && src_[pos_] == '/' && src_[pos_ + 1] == '*') {
-                pos_ += 2;
-                while (pos_ + 1 < src_.size() && !(src_[pos_] == '*' && src_[pos_ + 1] == '/')) ++pos_;
-                if (pos_ + 1 < src_.size()) pos_ += 2;
+                const size_t end = src_.find("*/", pos_ + 2);
+                if (end == std::string_view::npos) { failed_ = true; pos_ = src_.size(); return; }
+                pos_ = end + 2;
                 continue;
             }
             break;
         }
     }
-
-    void skipToSemicolon() {
-        bool inStr = false;
-        while (pos_ < src_.size()) {
-            const char c = src_[pos_++];
-            if (c == '\'') {
-                if (inStr && pos_ < src_.size() && src_[pos_] == '\'') { ++pos_; continue; }
-                inStr = !inStr;
-            } else if (!inStr && c == ';') {
-                return;
-            }
-        }
+    bool take(char c) {
+        skipWsAndComments();
+        if (failed_ || pos_ >= src_.size() || src_[pos_] != c) { failed_ = true; return false; }
+        ++pos_; return true;
     }
-
     bool matchWord(std::string_view word) {
-        if (pos_ + word.size() > src_.size()) return false;
-        for (size_t i = 0; i < word.size(); ++i) {
+        if (word.size() > src_.size() - pos_) return false;
+        for (size_t i = 0; i < word.size(); ++i)
             if (std::toupper(static_cast<unsigned char>(src_[pos_ + i])) != word[i]) return false;
-        }
-        if (pos_ + word.size() < src_.size() &&
-            (std::isalnum(static_cast<unsigned char>(src_[pos_ + word.size()])) || src_[pos_ + word.size()] == '_')) {
-            return false;
-        }
-        pos_ += word.size();
-        return true;
+        const size_t end = pos_ + word.size();
+        if (end < src_.size() && (std::isalnum(static_cast<unsigned char>(src_[end])) || src_[end] == '_')) return false;
+        pos_ = end; return true;
     }
-
-    u32 parseUint() {
-        u32 v = 0;
-        while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
-            v = v * 10u + static_cast<u32>(src_[pos_++] - '0');
-        }
-        return v;
-    }
-
-    std::string parseIdent() {
-        const size_t start = pos_;
-        while (pos_ < src_.size() &&
-               (std::isalnum(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) {
-            ++pos_;
-        }
-        return std::string(src_.substr(start, pos_ - start));
-    }
-
-    std::string parseString() {
-        std::string out;
-        if (pos_ >= src_.size() || src_[pos_] != '\'') return out;
-        ++pos_;
-        while (pos_ < src_.size()) {
-            const char c = src_[pos_++];
-            if (c == '\'') {
-                if (pos_ < src_.size() && src_[pos_] == '\'') {
-                    out.push_back('\'');
-                    ++pos_;
-                } else {
-                    break;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        return out;
-    }
-
-    std::vector<StepVal> parseArgList(int depth = 0) {
-        std::vector<StepVal> out;
-        if (pos_ >= src_.size() || src_[pos_] != '(' || depth > 24) return out;
-        ++pos_;
-        while (pos_ < src_.size()) {
+    bool skipStatement() {
+        while (pos_ < src_.size() && !failed_) {
             skipWsAndComments();
             if (pos_ >= src_.size()) break;
-            if (src_[pos_] == ')') { ++pos_; break; }
-            out.push_back(parseValue(depth + 1));
-            skipWsAndComments();
-            if (pos_ < src_.size() && src_[pos_] == ',') { ++pos_; continue; }
-            if (pos_ < src_.size() && src_[pos_] == ')') { ++pos_; break; }
+            if (src_[pos_] == '\'') { parseString(); continue; }
+            if (src_[pos_++] == ';') return true;
         }
+        return false;
+    }
+    u32 parseUint() {
+        const size_t start = pos_;
+        while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
+        u32 value = 0;
+        const auto result = std::from_chars(src_.data()+start, src_.data()+pos_, value);
+        if (result.ec != std::errc{} || result.ptr != src_.data()+pos_ || !value) failed_ = true;
+        return value;
+    }
+    std::string parseIdent() {
+        skipWsAndComments();
+        const size_t start = pos_;
+        if (pos_ >= src_.size() || !(std::isalpha(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) return {};
+        while (pos_ < src_.size() && (std::isalnum(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) ++pos_;
+        return std::string(src_.substr(start, pos_-start));
+    }
+    std::string parseString() {
+        std::string out;
+        if (!take('\'')) return out;
+        while (pos_ < src_.size()) {
+            const char c = src_[pos_++];
+            if (c == '\'') {
+                if (pos_ < src_.size() && src_[pos_] == '\'') ++pos_;
+                else return out;
+            }
+            out.push_back(c);
+        }
+        failed_ = true;
         return out;
     }
-
-    StepVal parseValue(int depth) {
-        StepVal v{};
+    std::vector<StepVal> parseArgList(unsigned depth) {
+        std::vector<StepVal> result;
+        if (depth > 64 || !take('(')) { failed_ = true; return result; }
         skipWsAndComments();
-        if (pos_ >= src_.size() || depth > 24) return v;
+        if (pos_ < src_.size() && src_[pos_] == ')') { ++pos_; return result; }
+        while (!failed_) {
+            result.push_back(parseValue(depth + 1));
+            skipWsAndComments();
+            if (failed_ || pos_ >= src_.size()) { failed_ = true; break; }
+            if (src_[pos_] == ')') { ++pos_; return result; }
+            if (!take(',')) break;
+        }
+        return result;
+    }
+    StepVal parseValue(unsigned depth) {
+        StepVal value{};
+        skipWsAndComments();
+        if (failed_ || depth > 64 || pos_ >= src_.size()) { failed_ = true; return value; }
         const char c = src_[pos_];
-
-        if (c == '$') { ++pos_; v.kind = StepVal::Kind::Null; return v; }
-        if (c == '*') { ++pos_; v.kind = StepVal::Kind::Unset; return v; }
-        if (c == '#') {
-            ++pos_;
-            v.kind = StepVal::Kind::Ref;
-            v.refId = parseUint();
-            return v;
+        if (c == '$' || c == '*') { ++pos_; value.kind = c == '$' ? StepVal::Kind::Null : StepVal::Kind::Unset; return value; }
+        if (c == '#') { ++pos_; value.kind = StepVal::Kind::Ref; value.refId = parseUint(); return value; }
+        if (c == '\'') { value.kind = StepVal::Kind::String; value.str = parseString(); return value; }
+        if (c == '(') { value.kind = StepVal::Kind::List; value.list = parseArgList(depth + 1); return value; }
+        if (c == '.' && (pos_+1 >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_+1])))) {
+            ++pos_; const size_t start = pos_;
+            while (pos_ < src_.size() && (std::isalnum(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) ++pos_;
+            value.kind = StepVal::Kind::Enum; value.str = toUpperAscii(src_.substr(start,pos_-start));
+            if (value.str.empty() || !take('.')) failed_ = true;
+            return value;
         }
-        if (c == '\'') {
-            v.kind = StepVal::Kind::String;
-            v.str  = parseString();
-            return v;
-        }
-        if (c == '.') {
-            ++pos_;
-            const size_t st = pos_;
-            while (pos_ < src_.size() && src_[pos_] != '.') ++pos_;
-            v.kind = StepVal::Kind::Enum;
-            v.str  = toUpperAscii(src_.substr(st, pos_ - st));
-            if (pos_ < src_.size() && src_[pos_] == '.') ++pos_;
-            return v;
-        }
-        if (c == '(') {
-            v.kind = StepVal::Kind::List;
-            v.list = parseArgList(depth + 1);
-            return v;
-        }
-        if (c == '-' || c == '+' || std::isdigit(static_cast<unsigned char>(c))) {
-            const size_t st = pos_;
-            if (src_[pos_] == '-' || src_[pos_] == '+') ++pos_;
-            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
-            if (pos_ < src_.size() && src_[pos_] == '.') {
+        if (c == '-' || c == '+' || c == '.' || std::isdigit(static_cast<unsigned char>(c))) {
+            const size_t start = pos_;
+            while (pos_ < src_.size()) {
+                const char n = src_[pos_];
+                if (!(std::isdigit(static_cast<unsigned char>(n)) || n == '+' || n == '-' || n == '.' || n == 'e' || n == 'E')) break;
                 ++pos_;
-                while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
             }
-            if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
-                ++pos_;
-                if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
-                while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
-            }
-            std::string sub(src_.substr(st, pos_ - st));
-            v.kind = StepVal::Kind::Number;
-            v.num  = std::strtod(sub.c_str(), nullptr);
-            return v;
+            const std::string number(src_.substr(start,pos_-start));
+            char* end = nullptr;
+            value.kind = StepVal::Kind::Number;
+            value.num = std::strtod(number.c_str(), &end);
+            if (end != number.c_str()+number.size() || end == number.c_str() || !std::isfinite(value.num)) failed_ = true;
+            return value;
         }
         if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
-            v.kind = StepVal::Kind::Typed;
-            v.str  = toUpperAscii(parseIdent());
-            skipWsAndComments();
-            if (pos_ < src_.size() && src_[pos_] == '(') {
-                v.list = parseArgList(depth + 1);
-            }
-            return v;
+            value.kind = StepVal::Kind::Typed;
+            value.str = toUpperAscii(parseIdent());
+            value.list = parseArgList(depth + 1);
+            return value;
         }
-        ++pos_;
-        return v;
+        failed_ = true;
+        return value;
     }
 };
 
@@ -360,20 +309,23 @@ struct StepSceneEval {
     }
 
     bool readVec3(const StepVal& listVal, Vec3d& out, bool applyUnit) const {
-        if (listVal.kind != StepVal::Kind::List || listVal.list.size() < 3) return false;
+        if (listVal.kind != StepVal::Kind::List || listVal.list.size() < 2 || listVal.list.size() > 3) return false;
         const f64 s = applyUnit ? unitScale : 1.0;
-        out = {listVal.list[0].num * s, listVal.list[1].num * s, listVal.list[2].num * s};
-        return true;
+        for (const auto& v : listVal.list) if (v.kind != StepVal::Kind::Number) return false;
+        out = {listVal.list[0].num * s, listVal.list[1].num * s, listVal.list.size() == 3 ? listVal.list[2].num * s : 0.0};
+        return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z) &&
+               std::abs(out.x) <= std::numeric_limits<f32>::max() && std::abs(out.y) <= std::numeric_limits<f32>::max() && std::abs(out.z) <= std::numeric_limits<f32>::max();
     }
 
-    bool evalPoint(u32 id, Vec3d& out) const {
+    bool evalPoint(u32 id, Vec3d& out, unsigned depth = 0) const {
+        if (depth > 16) return false;
         const auto* e = get(id);
         if (!e) return false;
         if (e->type == "CARTESIAN_POINT" && e->args.size() >= 2) {
             return readVec3(e->args[1], out, true);
         }
         if (e->type == "VERTEX_POINT" && e->args.size() >= 2 && e->args[1].kind == StepVal::Kind::Ref) {
-            return evalPoint(e->args[1].refId, out);
+            return evalPoint(e->args[1].refId, out, depth + 1);
         }
         return false;
     }
@@ -498,7 +450,9 @@ struct StepSceneEval {
             if (srcArgs && srcArgs->size() >= 3) {
                 const size_t offset = (geom->type == "COMPOUND") ? 0u : 1u; // Standalone has name at [0]
                 if (srcArgs->size() >= offset + 2) {
-                    const int deg = static_cast<int>((*srcArgs)[offset].num);
+                    const f64 degree = (*srcArgs)[offset].num;
+                    if (degree < 0 || degree > std::numeric_limits<int>::max()-1.0 || degree != std::floor(degree) || degree >= (*srcArgs)[offset+1].list.size()) return;
+                    const int deg = static_cast<int>(degree);
                     const auto& cpList = (*srcArgs)[offset + 1].list;
                     std::vector<Vec3d> cps;
                     cps.reserve(cpList.size());
@@ -522,7 +476,7 @@ struct StepSceneEval {
                             const auto& mults = (*kwk)[mIdx].list;
                             const auto& kvals = (*kwk)[mIdx + 1].list;
                             for (size_t i = 0; i < std::min(mults.size(), kvals.size()); ++i) {
-                                const int m = std::clamp(static_cast<int>(mults[i].num), 1, 16);
+                                const int m = static_cast<int>(std::clamp(mults[i].num, 1.0, 16.0));
                                 for (int r = 0; r < m; ++r) knots.push_back(kvals[i].num);
                             }
                         }
@@ -918,13 +872,17 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
         const auto* src = bss ? bss : base;
         const size_t off = (surf->type == "COMPOUND") ? 0u : 1u;
         if (src && src->size() >= off + 3) {
-            const int degU = static_cast<int>((*src)[off + 0].num);
-            const int degV = static_cast<int>((*src)[off + 1].num);
+            const f64 du = (*src)[off].num, dv = (*src)[off+1].num;
+            if (du < 0 || dv < 0 || du != std::floor(du) || dv != std::floor(dv) ||
+                du > std::numeric_limits<int>::max()-1.0 || dv > std::numeric_limits<int>::max()-1.0) return;
+            const int degU = static_cast<int>(du);
+            const int degV = static_cast<int>(dv);
             const auto& cpGridVal = (*src)[off + 2];
             if (cpGridVal.kind == StepVal::Kind::List && !cpGridVal.list.empty()) {
                 const int nuCtrl = static_cast<int>(cpGridVal.list.size());
                 const int nvCtrl = static_cast<int>(cpGridVal.list[0].list.size());
                 if (nuCtrl >= degU + 1 && nvCtrl >= degV + 1) {
+                    for (const auto& row : cpGridVal.list) if (row.kind != StepVal::Kind::List || row.list.size() != static_cast<size_t>(nvCtrl)) return;
                     std::vector<Vec3d> cps(static_cast<size_t>(nuCtrl) * nvCtrl);
                     std::vector<f64> wts(static_cast<size_t>(nuCtrl) * nvCtrl, 1.0);
                     for (int iu = 0; iu < nuCtrl; ++iu) {
@@ -960,7 +918,7 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
                                 const auto& ms = (*kwk)[mi].list;
                                 const auto& vs = (*kwk)[ki].list;
                                 for (size_t i = 0; i < std::min(ms.size(), vs.size()); ++i) {
-                                    const int m = std::clamp(static_cast<int>(ms[i].num), 1, 16);
+                                    const int m = static_cast<int>(std::clamp(ms[i].num, 1.0, 16.0));
                                     for (int r = 0; r < m; ++r) tmp.push_back(vs[i].num);
                                 }
                                 if (static_cast<int>(tmp.size()) >= nc + deg + 1) dst = std::move(tmp);
@@ -1020,16 +978,20 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
     }
 }
 
-void weldAndFinalizeMesh(CanonicalMesh& cm) {
-    if (cm.positions.empty() || cm.indices.size() < 3) return;
+bool weldAndFinalizeMesh(CanonicalMesh& cm) {
+    if (cm.indices.size() % 3 || cm.positions.size() >= kInvalidU32) return false;
+    for (u32 index : cm.indices) if (index >= cm.positions.size()) return false;
+    for (const Vec3f p : cm.positions) if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+    if (cm.positions.empty() || cm.indices.size() < 3) return true;
     // Spatial weld within 1e-5 m so B-Rep faces share logical vertices for crisp 44° crease normals!
     struct VKey {
-        i64 x, y, z;
+        u64 x, y, z;
+        bool exact;
         bool operator==(const VKey&) const = default;
     };
     struct VKeyHash {
         size_t operator()(const VKey& k) const noexcept {
-            return static_cast<size_t>((k.x * 73856093ll) ^ (k.y * 19349663ll) ^ (k.z * 83492791ll));
+            return static_cast<size_t>((k.x * 73856093ull) ^ (k.y * 19349663ull) ^ (k.z * 83492791ull) ^ static_cast<u64>(k.exact));
         }
     };
     std::unordered_map<VKey, u32, VKeyHash> map;
@@ -1038,9 +1000,10 @@ void weldAndFinalizeMesh(CanonicalMesh& cm) {
     constexpr f64 kScale = 100000.0; // 0.01 mm weld tolerance
     for (size_t i = 0; i < cm.positions.size(); ++i) {
         const Vec3f& p = cm.positions[i];
-        const VKey key{static_cast<i64>(std::llround(p.x * kScale)),
-                       static_cast<i64>(std::llround(p.y * kScale)),
-                       static_cast<i64>(std::llround(p.z * kScale))};
+        constexpr f64 safeQuant = static_cast<f64>(std::numeric_limits<i64>::max()) / (2.0 * kScale);
+        const bool exact = std::max({std::abs(static_cast<f64>(p.x)), std::abs(static_cast<f64>(p.y)), std::abs(static_cast<f64>(p.z))}) > safeQuant;
+        auto keyCoord = [&](f32 v) -> u64 { return exact ? static_cast<u64>(std::bit_cast<u32>(v == 0 ? 0.0f : v)) : static_cast<u64>(std::llround(v * kScale)); };
+        const VKey key{keyCoord(p.x), keyCoord(p.y), keyCoord(p.z), exact};
         auto it = map.find(key);
         if (it != map.end()) {
             remap[i] = it->second;
@@ -1070,18 +1033,20 @@ void weldAndFinalizeMesh(CanonicalMesh& cm) {
     }
     cm.computeCreaseNormals();
     cm.recomputeBounds();
+    return finiteImportMeshMetrics(cm);
 }
 
 } // namespace
 
-bool importStepBytes(std::span<const u8> bytes,
+static bool importStepBytesImpl(std::span<const u8> bytes,
                      const std::string& name,
                      SceneStore& scene,
                      std::vector<CanonicalMesh>& meshes,
                      JobSystem& jobs,
                      MeshImportResult& outResult,
                      bool merge,
-                     std::string* outError) {
+                     std::string* outError,
+                     size_t meshBase) {
     outResult = MeshImportResult{};
     if (bytes.empty()) {
         if (outError) *outError = "Empty STEP input";
@@ -1091,14 +1056,32 @@ bool importStepBytes(std::span<const u8> bytes,
     std::string_view src(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::unordered_map<u32, StepEntity> ents;
     StepParser parser(src);
-    parser.parseDataSection(ents);
-    if (ents.empty()) {
+    if (!parser.parseDataSection(ents) || ents.empty()) {
         if (outError) *outError = "Invalid STEP file: no DATA entities found";
         return false;
     }
 
     StepSceneEval ev{ents, 0.001};
     ev.unitScale = ev.detectUnitScale();
+    auto fail = [&](const char* reason) { if (outError) *outError = reason; return false; };
+    // Any dangling reference is a corrupt document, including a bad face beside
+    // a valid one. Bound point indirections separately; general STEP metadata
+    // may legitimately have cyclic references.
+    auto validValue = [&](const auto& self, const StepVal& v) -> bool {
+        if (v.kind == StepVal::Kind::Ref && !ents.contains(v.refId)) return false;
+        for (const auto& child : v.list) if (!self(self, child)) return false;
+        return true;
+    };
+    std::vector<u32> entityOrder;
+    entityOrder.reserve(ents.size());
+    for (const auto& [id, e] : ents) {
+        entityOrder.push_back(id);
+        if (e.type == "MAPPED_ITEM") return fail("Unsupported STEP mapped assembly placement");
+        for (const auto& v : e.args) if (!validValue(validValue, v)) return fail("Invalid STEP reference");
+        for (const auto& part : e.parts) for (const auto& v : part.second) if (!validValue(validValue, v)) return fail("Invalid STEP reference");
+        if (e.type == "CARTESIAN_POINT" || e.type == "VERTEX_POINT") { Vec3d p{}; if (!ev.evalPoint(id,p)) return fail("Invalid STEP point or cyclic point reference"); }
+    }
+    std::sort(entityOrder.begin(), entityOrder.end());
 
     // Collect named solids/shells
     struct StepPart {
@@ -1124,11 +1107,12 @@ bool importStepBytes(std::span<const u8> bytes,
     };
 
     // 1. MANIFOLD_SOLID_BREP -> named solids
-    for (const auto& [id, e] : ents) {
+    for (u32 id : entityOrder) {
+            const auto& e = ents.at(id);
         if (e.type != "MANIFOLD_SOLID_BREP" || e.args.size() < 2) continue;
         CanonicalMesh cm{};
         if (e.args[1].kind == StepVal::Kind::Ref) tessellateShell(e.args[1].refId, cm);
-        weldAndFinalizeMesh(cm);
+        if (!weldAndFinalizeMesh(cm)) return fail("Invalid STEP mesh indices or coordinates");
         if (!cm.indices.empty()) {
             std::string pName = (!e.args[0].str.empty() && e.args[0].str != "NONE") ? e.args[0].str : (name.empty() ? "STEP_Solid" : name);
             parts.push_back({std::move(pName), std::move(cm)});
@@ -1136,11 +1120,12 @@ bool importStepBytes(std::span<const u8> bytes,
     }
 
     // 2. Remaining CLOSED_SHELL / OPEN_SHELL not inside a MANIFOLD_SOLID_BREP
-    for (const auto& [id, e] : ents) {
+    for (u32 id : entityOrder) {
+            const auto& e = ents.at(id);
         if ((e.type != "CLOSED_SHELL" && e.type != "OPEN_SHELL") || consumedShells.contains(id)) continue;
         CanonicalMesh cm{};
         tessellateShell(id, cm);
-        weldAndFinalizeMesh(cm);
+        if (!weldAndFinalizeMesh(cm)) return fail("Invalid STEP mesh indices or coordinates");
         if (!cm.indices.empty()) {
             std::string pName = (!e.args.empty() && !e.args[0].str.empty()) ? e.args[0].str : (name.empty() ? "STEP_Shell" : name);
             parts.push_back({std::move(pName), std::move(cm)});
@@ -1150,33 +1135,31 @@ bool importStepBytes(std::span<const u8> bytes,
     // 3. AP242 TRIANGULATED_FACE (pre-tessellated STEP!)
     {
         CanonicalMesh tessCm{};
-        for (const auto& [id, e] : ents) {
-            if (e.type != "TRIANGULATED_FACE" || e.args.size() < 6) continue;
+        for (u32 id : entityOrder) {
+            const auto& e = ents.at(id);
+            if (e.type != "TRIANGULATED_FACE") continue;
+            if (e.args.size() < 6) return fail("Truncated STEP triangulated face");
             const auto* coords = ev.getRef(e.args[1]);
-            if (!coords || coords->type != "COORDINATES_LIST" || coords->args.size() < 3) continue;
+            if (!coords || coords->type != "COORDINATES_LIST" || coords->args.size() < 3 || coords->args[2].kind != StepVal::Kind::List)
+                return fail("Invalid STEP coordinates list");
+            const size_t count = coords->args[2].list.size();
+            if (coords->args[1].kind != StepVal::Kind::Number || coords->args[1].num != static_cast<f64>(count) || count > kInvalidU32-tessCm.positions.size()) return fail("Invalid STEP coordinate count");
             const u32 base = static_cast<u32>(tessCm.positions.size());
             for (const auto& ptVal : coords->args[2].list) {
                 Vec3d p{};
-                if (ev.readVec3(ptVal, p, true)) {
-                    tessCm.positions.push_back({static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z)});
-                }
+                if (!ev.readVec3(ptVal, p, true)) return fail("Invalid STEP coordinate");
+                tessCm.positions.push_back({static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z)});
             }
-            if (e.args[5].kind == StepVal::Kind::List) {
-                for (const auto& triVal : e.args[5].list) {
-                    if (triVal.kind == StepVal::Kind::List && triVal.list.size() >= 3) {
-                        const u32 a = static_cast<u32>(triVal.list[0].num);
-                        const u32 b = static_cast<u32>(triVal.list[1].num);
-                        const u32 c = static_cast<u32>(triVal.list[2].num);
-                        if (a >= 1 && b >= 1 && c >= 1) {
-                            tessCm.indices.push_back(base + a - 1u);
-                            tessCm.indices.push_back(base + b - 1u);
-                            tessCm.indices.push_back(base + c - 1u);
-                        }
-                    }
+            if (e.args[5].kind != StepVal::Kind::List) return fail("Invalid STEP triangle list");
+            for (const auto& triVal : e.args[5].list) {
+                if (triVal.kind != StepVal::Kind::List || triVal.list.size() != 3) return fail("Invalid STEP triangle");
+                for (const auto& v : triVal.list) {
+                    if (v.kind != StepVal::Kind::Number || v.num < 1 || v.num > static_cast<f64>(count) || v.num != std::floor(v.num)) return fail("STEP triangle index out of range");
+                    tessCm.indices.push_back(base + static_cast<u32>(v.num) - 1u);
                 }
             }
         }
-        weldAndFinalizeMesh(tessCm);
+        if (!weldAndFinalizeMesh(tessCm)) return fail("Invalid STEP tessellated mesh");
         if (!tessCm.indices.empty()) {
             parts.push_back({name.empty() ? "STEP_Tessellated" : name, std::move(tessCm)});
         }
@@ -1185,12 +1168,13 @@ bool importStepBytes(std::span<const u8> bytes,
     // 4. Loose ADVANCED_FACE entities not belonging to any shell
     {
         CanonicalMesh looseCm{};
-        for (const auto& [id, e] : ents) {
+        for (u32 id : entityOrder) {
+            const auto& e = ents.at(id);
             if (e.type == "ADVANCED_FACE" && !consumedFaces.contains(id)) {
                 tessellateAdvancedFace(ev, e, looseCm);
             }
         }
-        weldAndFinalizeMesh(looseCm);
+        if (!weldAndFinalizeMesh(looseCm)) return fail("Invalid STEP surface mesh");
         if (!looseCm.indices.empty()) {
             parts.push_back({name.empty() ? "STEP_Surface" : name, std::move(looseCm)});
         }
@@ -1209,6 +1193,7 @@ bool importStepBytes(std::span<const u8> bytes,
     EntityId parentGroup = EntityId::invalid();
     if (parts.size() > 1) {
         EntityCreateDesc gd{};
+        gd.guid = nextImportGuid();
         gd.name = name.empty() ? "STEP_Assembly" : name;
         gd.kind = EntityKind::Group;
         parentGroup = merge ? scene.createEntityWithUndo(gd, "Import STEP") : scene.createEntity(gd);
@@ -1219,13 +1204,15 @@ bool importStepBytes(std::span<const u8> bytes,
     Aabb3f totalBounds{};
     for (auto& part : parts) {
         part.mesh.name = part.name;
-        const u32 mIdx = static_cast<u32>(meshes.size());
+        if (meshes.size() >= kInvalidU32 - meshBase) return fail("Too many imported STEP meshes");
+        const u32 mIdx = static_cast<u32>(meshBase + meshes.size());
         const BoundingSphere4f sp = part.mesh.sphere;
         totalBounds.expand(part.mesh.bounds.min);
         totalBounds.expand(part.mesh.bounds.max);
         meshes.push_back(std::move(part.mesh));
 
         EntityCreateDesc md{};
+        md.guid = nextImportGuid();
         md.name        = part.name;
         md.kind        = EntityKind::Mesh;
         md.parent      = parentGroup;
@@ -1244,6 +1231,56 @@ bool importStepBytes(std::span<const u8> bytes,
     return true;
 }
 
+bool importStepBytes(std::span<const u8> bytes,
+                     const std::string& name,
+                     SceneStore& scene,
+                     std::vector<CanonicalMesh>& meshes,
+                     JobSystem& jobs,
+                     MeshImportResult& outResult,
+                     bool merge,
+                     std::string* outError) {
+    outResult = {};
+    if (outError) outError->clear();
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        // Stage authoring only; old canonical polygon buffers remain in place
+        // until all source geometry, metrics and new entities are validated.
+        SceneStore staged = scene;
+        staged.setCanonicalMeshesRef(nullptr);
+        staged.setSurfaceClonerMeshes({});
+        std::vector<CanonicalMesh> importedMeshes;
+        MeshImportResult importedResult{};
+        const size_t meshBase = merge ? meshes.size() : 0;
+        if (meshBase >= kInvalidU32) {
+            if (outError) *outError = "Too many STEP destination meshes";
+            return false;
+        }
+        if (!importStepBytesImpl(bytes, name, staged, importedMeshes, jobs, importedResult,
+                                merge, outError, meshBase)) return false;
+        if (merge) {
+            if (importedMeshes.size() > meshes.max_size() - meshes.size()) {
+                if (outError) *outError = "STEP mesh array exceeds addressable storage";
+                return false;
+            }
+            meshes.reserve(meshes.size() + importedMeshes.size());
+            for (auto& mesh : importedMeshes) meshes.push_back(std::move(mesh));
+        } else meshes = std::move(importedMeshes);
+        scene = std::move(staged);
+        scene.setCanonicalMeshesRef(&meshes);
+        scene.setSurfaceClonerMeshes(meshes);
+        outResult = std::move(importedResult);
+        return true;
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        if (outError) *outError = "STEP allocation failed";
+    } catch (const std::length_error&) {
+        if (outError) *outError = "STEP size exceeds addressable storage";
+    }
+    return false;
+#endif
+}
+
 bool importStepFile(const std::filesystem::path& path,
                     SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes,
@@ -1251,6 +1288,9 @@ bool importStepFile(const std::filesystem::path& path,
                     MeshImportResult& outResult,
                     bool merge,
                     std::string* outError) {
+#if defined(__cpp_exceptions)
+    try {
+#endif
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
         if (outError) *outError = "Cannot open STEP file: " + pathToUtf8(path);
@@ -1261,10 +1301,29 @@ bool importStepFile(const std::filesystem::path& path,
         if (outError) *outError = "Empty STEP file: " + pathToUtf8(path);
         return false;
     }
-    std::vector<u8> bytes(static_cast<size_t>(sz));
+    const u64 byteCount = static_cast<u64>(static_cast<std::streamoff>(sz));
+    std::vector<u8> bytes;
+    if (byteCount > std::numeric_limits<size_t>::max() ||
+        byteCount > static_cast<u64>(std::numeric_limits<std::streamsize>::max()) ||
+        byteCount > bytes.max_size()) {
+        if (outError) *outError = "STEP file size exceeds addressable storage";
+        return false;
+    }
+    bytes.resize(static_cast<size_t>(byteCount));
     f.seekg(0, std::ios::beg);
-    f.read(reinterpret_cast<char*>(bytes.data()), sz);
+    if (!f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        if (outError) *outError = "Truncated STEP file read";
+        return false;
+    }
     return importStepBytes(bytes, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, outError);
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        if (outError) *outError = "STEP file allocation failed";
+    } catch (const std::length_error&) {
+        if (outError) *outError = "STEP file size exceeds addressable storage";
+    }
+    return false;
+#endif
 }
 
 bool exportSceneToStepBytes(const SceneStore& scene,

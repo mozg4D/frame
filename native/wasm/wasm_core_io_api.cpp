@@ -11,14 +11,18 @@
 #include "io/step_io.hpp"
 #include "scene/scene_store.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <memory>
+#include <limits>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#include <emscripten/heap.h>
 #define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
 #else
 #define FRAME_WASM_EXPORT extern "C"
@@ -40,6 +44,17 @@ std::unordered_map<uint32_t, std::unique_ptr<FlatSceneSlot>> gScenes;
 
 inline uint32_t ptrToU32(const void* p) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+bool validInputBytes(const void* p, size_t size) {
+    if (!p) return size == 0;
+#ifdef __EMSCRIPTEN__
+    const uintptr_t start = reinterpret_cast<uintptr_t>(p);
+    const size_t heapSize = emscripten_get_heap_size();
+    return start <= heapSize && size <= heapSize - start;
+#else
+    return size <= UINTPTR_MAX - reinterpret_cast<uintptr_t>(p);
+#endif
 }
 
 bool importFormatIntoScene(uint32_t fmt, std::span<const u8> bytes, double mmScale,
@@ -137,6 +152,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_io_convert(
         setLastError("Empty input bytes");
         return 0u;
     }
+    if (!validInputBytes(srcPtr, srcLen)) {
+        setLastError("Out-of-bounds input bytes");
+        return 0u;
+    }
+    if (!std::isfinite(mmToSceneScale)) {
+        setLastError("Import scale must be finite");
+        return 0u;
+    }
+    // Conversion is content-addressed. Normal editor imports still receive fresh
+    // identities, and an existing HASH keeps its authored GUIDs unchanged.
+    std::optional<io::ScopedImportIdentity> identity;
+    if (srcFormat != kFormatHash) identity.emplace(srcFormat, std::span<const u8>(srcPtr, srcLen));
     JobSystem jobs(0);
     SceneStore scene;
     std::vector<CanonicalMesh> meshes;
@@ -165,6 +192,16 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_io_import_flat(
         setLastError("Empty input bytes");
         return 0u;
     }
+    if (!validInputBytes(srcPtr, srcLen)) {
+        setLastError("Out-of-bounds input bytes");
+        return 0u;
+    }
+    if (!std::isfinite(mmToSceneScale)) {
+        setLastError("Import scale must be finite");
+        return 0u;
+    }
+    std::optional<io::ScopedImportIdentity> identity;
+    if (srcFormat != kFormatHash) identity.emplace(srcFormat, std::span<const u8>(srcPtr, srcLen));
     auto slot = std::make_unique<FlatSceneSlot>();
     JobSystem jobs(0);
     std::string err;
@@ -221,7 +258,7 @@ FRAME_WASM_EXPORT void frame_wasm_flat_scene_free(uint32_t sceneHandle) {
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_to_share_url(const uint8_t* hashPtr, uint32_t hashLen) {
     setLastError("");
-    if (!hashPtr || hashLen == 0u) {
+    if (!hashPtr || hashLen == 0u || !validInputBytes(hashPtr, hashLen)) {
         setLastError("Empty HASH bytes");
         return 0u;
     }
@@ -250,7 +287,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_to_share_url(const uint8_t* hashPtr, 
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_share_url_to_hash(const uint8_t* urlPtr, uint32_t urlLen) {
     setLastError("");
-    if (!urlPtr || urlLen == 0u) {
+    if (!urlPtr || urlLen == 0u || !validInputBytes(urlPtr, urlLen)) {
         setLastError("Empty Share URL");
         return 0u;
     }
@@ -308,6 +345,10 @@ bool restorePredictWebParity(std::span<const u8> encoded, uint32_t recordType,
     if (encoded.size() < 4) { err = "Truncated HASH prediction"; return false; }
     uint32_t n = 0;
     std::memcpy(&n, encoded.data(), 4);
+    if (n > (std::numeric_limits<size_t>::max() - 4u) / 4u) {
+        err = "HASH prediction exceeds addressable storage";
+        return false;
+    }
 
     if (recordType == 5u) { // Float32
         if (encoded.size() != 4u + static_cast<size_t>(n) * 4u) {
@@ -415,6 +456,7 @@ bool restorePredictWebParity(std::span<const u8> encoded, uint32_t recordType,
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_gzip_compress(const uint8_t* rawPtr, uint32_t rawLen) {
     setLastError("");
+    if (!validInputBytes(rawPtr, rawLen)) { setLastError("Invalid gzip input range"); return 0u; }
     std::vector<u8> out;
     if (!io::gzipCompress(std::span<const u8>(rawPtr, rawLen), out)) {
         setLastError("Gzip compression failed");
@@ -425,6 +467,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_gzip_compress(const uint8_t* rawPtr, uint3
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_gzip_decompress(const uint8_t* gzPtr, uint32_t gzLen, uint32_t maxDecoded) {
     setLastError("");
+    if (!validInputBytes(gzPtr, gzLen)) { setLastError("Invalid gzip input range"); return 0u; }
     std::vector<u8> out;
     std::string err;
     if (!io::gzipDecompress(std::span<const u8>(gzPtr, gzLen), out, static_cast<u64>(maxDecoded), &err)) {
@@ -436,6 +479,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_gzip_decompress(const uint8_t* gzPtr, uint
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_prepare_predict(const uint8_t* rawPtr, uint32_t rawLen, uint32_t recordType) {
     setLastError("");
+    if (!validInputBytes(rawPtr, rawLen)) { setLastError("Invalid HASH input range"); return 0u; }
     std::vector<u8> out;
     if (!hash::preparePredict(std::span<const u8>(rawPtr, rawLen), static_cast<hash::RecordType>(recordType), out)) {
         setLastError("Unsupported or invalid HASH prediction input");
@@ -448,6 +492,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_restore_predict(
     const uint8_t* encPtr, uint32_t encLen, uint32_t recordType,
     uint32_t valFlags, uint32_t maxExclusive, int64_t* outMaxPtr) {
     setLastError("");
+    if (!validInputBytes(encPtr, encLen) || (outMaxPtr && !validInputBytes(outMaxPtr, sizeof(*outMaxPtr)))) {
+        setLastError("Invalid HASH prediction buffer range"); return 0u;
+    }
     std::vector<u8> out;
     std::string err;
     if (!restorePredictWebParity(std::span<const u8>(encPtr, encLen), recordType, valFlags, maxExclusive, out, outMaxPtr, err)) {
@@ -465,6 +512,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block(
     uint32_t maxDecoded, uint32_t valFlags,
     uint32_t maxExclusive, int64_t* outMaxPtr) {
     setLastError("");
+    if (!validInputBytes(packedPtr, packedLen) || (outMaxPtr && !validInputBytes(outMaxPtr, sizeof(*outMaxPtr)))) {
+        setLastError("Invalid HASH decode buffer range"); return 0u;
+    }
     const uint32_t width = hashTypeWidth(recordType);
     if (width == 0u) {
         setLastError("Unsupported HASH record type");
@@ -490,6 +540,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block(
     std::vector<u8> out;
     if (isPredict) {
         std::string err;
+        if (maxDecoded > 0u && stage.size() >= sizeof(uint32_t)) {
+            uint32_t values = 0;
+            std::memcpy(&values, stage.data(), sizeof(values));
+            if (static_cast<uint64_t>(values) * 4u > maxDecoded) {
+                setLastError("HASH decoded record limit"); return 0u;
+            }
+        }
         if (!restorePredictWebParity(stage, recordType, valFlags, maxExclusive, out, outMaxPtr, err)) {
             setLastError(err.empty() ? "HASH prediction restore failed" : err);
             return 0u;
@@ -549,6 +606,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block(
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_encode_block(
     const uint8_t* rawPtr, uint32_t rawLen, uint32_t recordType, uint32_t* outFlagsPtr) {
     setLastError("");
+    if (!validInputBytes(rawPtr, rawLen) || (outFlagsPtr && !validInputBytes(outFlagsPtr, sizeof(*outFlagsPtr)))) {
+        setLastError("Invalid HASH encode buffer range"); return 0u;
+    }
     std::span<const u8> raw(rawPtr, rawLen);
     uint32_t bestFlags = 0u;
     std::vector<u8> bestBytes;
