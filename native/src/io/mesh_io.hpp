@@ -13,6 +13,27 @@
 
 namespace frame::io {
 
+// Scoped IDs for reproducible format-to-HASH conversion. Outside a scope the
+// ordinary SceneStore ID allocator remains authoritative. No input is retained.
+class ScopedImportIdentity {
+public:
+    ScopedImportIdentity(u32 format, std::span<const u8> source);
+    ~ScopedImportIdentity();
+    ScopedImportIdentity(const ScopedImportIdentity&) = delete;
+    ScopedImportIdentity& operator=(const ScopedImportIdentity&) = delete;
+    ScopedImportIdentity(ScopedImportIdentity&&) = delete;
+    ScopedImportIdentity& operator=(ScopedImportIdentity&&) = delete;
+private:
+    ScopedImportIdentity* previous_ = nullptr;
+    u64 hashA_ = 0, hashB_ = 0, ordinal_ = 0;
+    friend Guid128 nextImportGuid();
+};
+Guid128 nextImportGuid();
+
+// Float32 positions can still overflow derived normals or bounding spheres.
+// Validate generated metrics before publishing an imported mesh.
+bool finiteImportMeshMetrics(const CanonicalMesh& mesh);
+
 struct MeshImportResult {
     u32                   importedEntities  = 0;
     u32                   importedMeshes    = 0;
