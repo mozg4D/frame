@@ -3,37 +3,55 @@
 #include "scene/scene_store.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <tuple>
 #include <unordered_map>
 
 namespace frame {
 
 namespace {
 
+f64 segmentFraction(f64 first, f64 last, f64 frame) {
+    const f64 duration = last - first;
+    if (!(duration > 0.0)) return 0.0;
+    // Halving only on overflow also supports intervals spanning finite values
+    // of opposite signs, without sacrificing subnormal interval precision.
+    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
+    return std::clamp((frame * scale - first * scale) /
+                      (last * scale - first * scale), 0.0, 1.0);
+}
+
 // Evaluates 1D value of 2D cubic Bezier (t(u), v(u)) at given target time `targetT` in [t0, t1]
 // Matches index.html frameSegmentControl + frameBezierTime!
 f64 evalCubicBezierSegment(const Keyframe& k0, const Keyframe& k1, f64 targetT) {
-    const f64 t0 = k0.frame;
-    const f64 t3 = k1.frame;
-    const f64 dt = t3 - t0;
-    if (dt <= 1e-9) return k0.value;
+    const f64 duration = k1.frame - k0.frame;
+    if (!(duration > 0.0)) return k0.value;
+    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
+    const f64 dt = k1.frame * scale - k0.frame * scale;
 
-    f64 da = (k0.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, k0.outTangent.x);
-    f64 db = (k1.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, -k1.inTangent.x);
+    const f64 da = (k0.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, k0.outTangent.x) * scale;
+    const f64 db = (k1.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, -k1.inTangent.x) * scale;
     f64 ha = (k0.interp == InterpMode::Linear) ? 0.0 : k0.outTangent.y;
     f64 hb = (k1.interp == InterpMode::Linear) ? 0.0 : k1.inTangent.y;
-    if (da + db > dt && (da + db) > 1e-12) {
-        const f64 sc = dt / (da + db);
-        da *= sc;
-        db *= sc;
+    f64 x1, x2;
+    if (da > dt || db > dt - da) {
+        // Avoid overflowing da + db, and clip both components of each handle
+        // by the same factor so authored slopes survive time clamping.
+        const f64 largest = std::max(da, db);
+        const f64 sum = da / largest + db / largest;
+        const f64 sc = (dt / largest) / sum;
+        x1 = (da / largest) / sum;
+        x2 = 1.0 - (db / largest) / sum;
         ha *= sc;
         hb *= sc;
+    } else {
+        x1 = da / dt;
+        x2 = 1.0 - db / dt;
     }
-
-    const f64 x0 = t0;
-    const f64 x1 = t0 + da;
-    const f64 x2 = t3 - db;
-    const f64 x3 = t3;
 
     const f64 y0 = k0.value;
     const f64 y1 = k0.value + ha;
@@ -42,32 +60,255 @@ f64 evalCubicBezierSegment(const Keyframe& k0, const Keyframe& k1, f64 targetT) 
 
     auto evalX = [&](f64 u) -> f64 {
         const f64 m = 1.0 - u;
-        return m*m*m*x0 + 3.0*m*m*u*x1 + 3.0*m*u*u*x2 + u*u*u*x3;
+        return 3.0*m*m*u*x1 + 3.0*m*u*u*x2 + u*u*u;
     };
     auto evalDX = [&](f64 u) -> f64 {
         const f64 m = 1.0 - u;
-        return 3.0*m*m*(x1 - x0) + 6.0*m*u*(x2 - x1) + 3.0*u*u*(x3 - x2);
+        return 3.0*m*m*x1 + 6.0*m*u*(x2 - x1) + 3.0*u*u*(1.0 - x2);
     };
 
+    // Solve in the unit time interval: an absolute frame epsilon loses short
+    // curves, while evaluating absolute times loses precision far from zero.
+    const f64 target = segmentFraction(k0.frame, k1.frame, targetT);
     f64 lo = 0.0, hi = 1.0;
-    f64 u  = std::clamp((targetT - t0) / dt, 0.0, 1.0);
-    const f64 tol = 1e-11 * std::max(1.0, std::abs(dt));
-    for (int iter = 0; iter < 32; ++iter) {
-        const f64 err = evalX(u) - targetT;
-        if (std::abs(err) <= tol) break;
+    if (target < 1e-8) {
+        // A stationary time endpoint can put the inverse many orders of
+        // magnitude below 1. For monotone controls x(u) >= u^3, so this tight
+        // upper bracket keeps the fixed iteration budget at the root's scale.
+        hi = std::min(1.0, std::cbrt(target) * (1.0 + 8.0 * std::numeric_limits<f64>::epsilon()));
+        if (evalX(hi) < target) hi = 1.0;
+    }
+    f64 u = target;
+    for (int iter = 0; iter < 64; ++iter) {
+        const f64 err = evalX(u) - target;
+        if (err == 0.0) break;
         if (err < 0.0) lo = u;
         else           hi = u;
         const f64 dx = evalDX(u);
-        if (dx > 1e-18) {
-            const f64 next = u - err / dx;
-            u = (next > lo && next < hi) ? next : (0.5 * (lo + hi));
-        } else {
-            u = 0.5 * (lo + hi);
-        }
+        const f64 candidate = dx > 0.0 ? u - err / dx : lo;
+        const f64 next = (candidate > lo && candidate < hi) ? candidate : std::midpoint(lo, hi);
+        if (next == u) break;
+        u = next;
     }
 
-    const f64 m = 1.0 - u;
-    return m*m*m*y0 + 3.0*m*m*u*y1 + 3.0*m*u*u*y2 + u*u*u*y3;
+    const f64 a = std::lerp(y0, y1, u), b = std::lerp(y1, y2, u), c = std::lerp(y2, y3, u);
+    return std::lerp(std::lerp(a, b, u), std::lerp(b, c, u), u);
+}
+
+struct PsrEval {
+    bool touched = false;
+    Vec3d pos{}, rotDeg{}, scl{1.0, 1.0, 1.0};
+    u16 mask = 0;
+};
+
+struct PointAliasAttributes {
+    u32 vertex, edgeFlags, softWeight, u, v;
+    bool operator==(const PointAliasAttributes&) const = default;
+};
+struct PointAliasAttributesHash {
+    size_t operator()(const PointAliasAttributes& a) const noexcept {
+        u64 h = a.vertex;
+        for (u32 value : {a.edgeFlags, a.softWeight, a.u, a.v})
+            h ^= value + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+};
+
+void setPsrValue(PsrEval& pe, const Mat4d& local, AnimChannelKind channel, f64 value) {
+    const u8 bit = static_cast<u8>(channel);
+    if (bit > 8u) return;
+    if (!pe.touched) {
+        pe.pos = local.translationVec();
+        pe.rotDeg = Mat4d::extractEulerXYZ(local) * (180.0 / kPiD);
+        pe.scl = local.columnLengths();
+        pe.touched = true;
+    }
+    pe.mask |= static_cast<u16>(1u << bit);
+    switch (channel) {
+    case AnimChannelKind::PosX: pe.pos.x = value; break;
+    case AnimChannelKind::PosY: pe.pos.y = value; break;
+    case AnimChannelKind::PosZ: pe.pos.z = value; break;
+    case AnimChannelKind::RotX: pe.rotDeg.x = value; break;
+    case AnimChannelKind::RotY: pe.rotDeg.y = value; break;
+    case AnimChannelKind::RotZ: pe.rotDeg.z = value; break;
+    case AnimChannelKind::SclX: pe.scl.x = std::max(value, 1e-4); break;
+    case AnimChannelKind::SclY: pe.scl.y = std::max(value, 1e-4); break;
+    case AnimChannelKind::SclZ: pe.scl.z = std::max(value, 1e-4); break;
+    default: break;
+    }
+}
+
+Mat4d applyPsrValues(const Mat4d& original, const PsrEval& pe) {
+    Mat4d result = original;
+    const bool anyRot = (pe.mask & 0x0038u) != 0u;
+    const bool anyScl = (pe.mask & 0x01C0u) != 0u;
+    // Scene evaluation and motion paths share the exact affine policy:
+    // M = R_polar * U_stretch, retaining shear and all unkeyed components.
+    if (anyRot || anyScl) {
+        Mat4d linear = original;
+        linear.m[12] = linear.m[13] = linear.m[14] = 0.0;
+        const Mat4d oldRotation = Mat4d::polarDecomposeBasis(linear);
+        Mat4d stretch = Mat4d::mulAffine(Mat4d::inverseAffine(oldRotation), linear);
+        if (anyScl) {
+            const Vec3d lengths = original.columnLengths();
+            const f64 sx = ((pe.mask & (1u << 6)) != 0u && lengths.x > 1e-9) ? pe.scl.x / lengths.x : 1.0;
+            const f64 sy = ((pe.mask & (1u << 7)) != 0u && lengths.y > 1e-9) ? pe.scl.y / lengths.y : 1.0;
+            const f64 sz = ((pe.mask & (1u << 8)) != 0u && lengths.z > 1e-9) ? pe.scl.z / lengths.z : 1.0;
+            stretch = Mat4d::mulAffine(stretch, Mat4d::scale({sx, sy, sz}));
+        }
+        const Mat4d rotation = anyRot
+            ? Mat4d::trs({}, pe.rotDeg * (kPiD / 180.0), {1.0, 1.0, 1.0}) : oldRotation;
+        result = Mat4d::mulAffine(rotation, stretch);
+        result.m[12] = original.m[12];
+        result.m[13] = original.m[13];
+        result.m[14] = original.m[14];
+    }
+    if (pe.mask & (1u << 0)) result.m[12] = pe.pos.x;
+    if (pe.mask & (1u << 1)) result.m[13] = pe.pos.y;
+    if (pe.mask & (1u << 2)) result.m[14] = pe.pos.z;
+    return result;
+}
+
+using RestoreAuthoring = std::function<void()>;
+using AuthoringRestorers = std::vector<RestoreAuthoring>;
+
+// Capture only the affected fields, never an entity/geometry/material snapshot.
+// Re-resolve GUIDs when replayed so delete/restore history cannot leave stale IDs.
+template<class Params, class... Values>
+RestoreAuthoring captureParameterFields(SceneStore& scene, Guid128 target,
+                                        const Params* (SceneStore::*get)(EntityId) const,
+                                        void (SceneStore::*set)(EntityId, const Params&, bool),
+                                        Values Params::*... members) {
+    const EntityId id = scene.findByGuid(target);
+    if (!id.isValid() || !scene.isAlive(id)) return {};
+    const Params* params = (scene.*get)(id);
+    if (!params) return {};
+    const auto fields = std::make_tuple(std::pair{members, params->*members}...);
+    return [&scene, target, get, set, fields]() {
+        const EntityId currentId = scene.findByGuid(target);
+        if (!currentId.isValid() || !scene.isAlive(currentId)) return;
+        const Params* current = (scene.*get)(currentId);
+        if (!current) return;
+        Params next = *current;
+        std::apply([&](const auto&... field) { ((next.*(field.first) = field.second), ...); }, fields);
+        (scene.*set)(currentId, next, false);
+    };
+}
+
+RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
+                                         AnimChannelKind channel, std::string_view path = {}) {
+    const auto* track = scene.animation().findTrack(target, channel, path);
+    if (track && !track->keys.empty()) return {};
+    const u8 bit = static_cast<u8>(channel);
+    if (bit <= 8u) {
+        const EntityId id = scene.findByGuid(target);
+        if (!id.isValid() || !scene.isAlive(id)) return {};
+        const Mat4d before = scene.localTransforms()[scene.toDense(id)];
+        return [&scene, target, bit, before]() {
+            const EntityId currentId = scene.findByGuid(target);
+            if (!currentId.isValid() || !scene.isAlive(currentId)) return;
+            Mat4d next = scene.localTransforms()[scene.toDense(currentId)];
+            if (bit < 3u) next.m[12u + bit] = before.m[12u + bit];
+            else {
+                // Restore the exact authored stretch as well as rotation. Other
+                // surviving PSR tracks are sampled at the current playhead below.
+                for (u32 column = 0; column < 3; ++column)
+                    for (u32 row = 0; row < 3; ++row) next.m[column * 4 + row] = before.m[column * 4 + row];
+            }
+            scene.setLocalTransform(currentId, next);
+        };
+    }
+    if (channel >= AnimChannelKind::MatHue && channel <= AnimChannelKind::MatOpac) {
+        const u32 material = scene.findMaterialByGuid(target);
+        if (material >= scene.materials().size()) return {};
+        f64 MaterialRecord::* member = &MaterialRecord::h;
+        if (channel == AnimChannelKind::MatRough) member = &MaterialRecord::rough;
+        if (channel == AnimChannelKind::MatMetal) member = &MaterialRecord::metal;
+        if (channel == AnimChannelKind::MatOpac) member = &MaterialRecord::opac;
+        const f64 before = scene.materials()[material].*member;
+        return [&scene, target, member, before]() {
+            const u32 current = scene.findMaterialByGuid(target);
+            if (current >= scene.materials().size()) return;
+            MaterialRecord next = scene.materials()[current];
+            next.*member = before;
+            scene.updateMaterial(current, next);
+        };
+    }
+    if (channel == AnimChannelKind::LightIntensity ||
+        (channel == AnimChannelKind::CustomProperty && path == "light.intensity"))
+        return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::intensity);
+    if (channel == AnimChannelKind::ExtrudeDepth ||
+        (channel == AnimChannelKind::CustomProperty && path == "extrude.depth"))
+        return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams, &cad::ExtrudeParams::depth);
+    if (channel != AnimChannelKind::CustomProperty) return {};
+    if (path == "camera.fov")
+        return captureParameterFields(scene, target, &SceneStore::cameraParams, &SceneStore::setCameraParams, &CameraParams::fovDeg);
+    if (path == "plant.growth")
+        return captureParameterFields(scene, target, &SceneStore::plantParams, &SceneStore::setPlantParams, &plants::PlantParams::growth);
+    if (path == "plant.day")
+        return captureParameterFields(scene, target, &SceneStore::plantParams, &SceneStore::setPlantParams, &plants::PlantParams::dayOfYear);
+    if (path == "plant.density")
+        return captureParameterFields(scene, target, &SceneStore::plantParams, &SceneStore::setPlantParams, &plants::PlantParams::density);
+    if (path == "lathe.angle")
+        return captureParameterFields(scene, target, &SceneStore::latheParams, &SceneStore::setLatheParams, &cad::LatheParams::angleDeg);
+    if (path == "sweep.twist")
+        return captureParameterFields(scene, target, &SceneStore::sweepParams, &SceneStore::setSweepParams, &cad::SweepParams::twistDeg);
+    if (path == "sweep.scale")
+        return captureParameterFields(scene, target, &SceneStore::sweepParams, &SceneStore::setSweepParams, &cad::SweepParams::scaleEnd);
+    if (path == "extrude.bevel")
+        return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams,
+                                      &cad::ExtrudeParams::bevelSize, &cad::ExtrudeParams::startBevelSize, &cad::ExtrudeParams::endBevelSize);
+    if (path == "unite.smoothing")
+        return captureParameterFields(scene, target, &SceneStore::uniteParams, &SceneStore::setUniteParams, &cad::UniteParams::smoothing);
+    if (path == "cloner.radius")
+        return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::radius);
+    if (path == "cloner.angle")
+        return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::endAngleDeg);
+    if (path == "light.radius")
+        return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::radius);
+    if (path.starts_with("morph.")) {
+        const EntityId id = scene.findByGuid(target);
+        if (!id.isValid() || !scene.isAlive(id)) return {};
+        const u32 pose = static_cast<u32>(std::max(0, std::atoi(std::string(path.substr(6)).c_str())));
+        const MorphTag* morph = scene.morphTag(id);
+        if (!morph || pose >= morph->poses.size()) return {};
+        const f64 before = morph->poses[pose].weight;
+        return [&scene, target, pose, before]() {
+            const EntityId currentId = scene.findByGuid(target);
+            if (!currentId.isValid() || !scene.isAlive(currentId)) return;
+            if (MorphTag* current = scene.morphTag(currentId); current && current->setPoseWeight(pose, before))
+                scene.markCadDirty();
+        };
+    }
+    return {};
+}
+
+u64 trackSnapshotBytes(const std::vector<AnimationTrack>& tracks) {
+    u64 bytes = sizeof(tracks) + tracks.capacity() * sizeof(AnimationTrack);
+    for (const auto& track : tracks)
+        bytes += track.keys.capacity() * sizeof(Keyframe) + track.propertyPath.capacity();
+    return bytes;
+}
+
+void commitTrackHistory(SceneStore& scene, std::string label, std::vector<AnimationTrack> before,
+                        std::vector<AnimationTrack> after, AuthoringRestorers restoreBefore = {},
+                        AuthoringRestorers restoreAfter = {}) {
+    HistoryCustomOp op{};
+    // Include key/handle payloads and conservative bounds for the small field
+    // captures, so animation history participates in the shared RAM budget.
+    op.approxBytes = trackSnapshotBytes(before) + trackSnapshotBytes(after) + sizeof(op) +
+                    (restoreBefore.capacity() + restoreAfter.capacity()) * (sizeof(RestoreAuthoring) + 256u) + 256u;
+    op.undoFn = [&scene, tracks = std::move(before), restore = std::move(restoreBefore)]() {
+        scene.animation().tracksMut() = tracks;
+        for (const auto& apply : restore) apply();
+        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+    };
+    op.redoFn = [&scene, tracks = std::move(after), restore = std::move(restoreAfter)]() {
+        scene.animation().tracksMut() = tracks;
+        for (const auto& apply : restore) apply();
+        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+    };
+    scene.commitHistory(HistoryEntry{std::move(label), {std::move(op)}});
 }
 
 } // namespace
@@ -85,24 +326,38 @@ void AnimationTrack::recomputeAutoTangents() {
         const f64 dtPrev = (i > 0) ? (keys[i].frame - keys[i - 1].frame) : 0.0;
         const f64 dtNext = (i + 1 < n) ? (keys[i + 1].frame - keys[i].frame) : 0.0;
 
-        f64 slope = 0.0;
-        if (i > 0 && i + 1 < n && dtPrev > 1e-6 && dtNext > 1e-6) {
-            const f64 s0 = (keys[i].value - keys[i - 1].value) / dtPrev;
-            const f64 s1 = (keys[i + 1].value - keys[i].value) / dtNext;
-            // Monotone Fritsch-Carlson harmonic slope prevents overshoot on CAD plateaus!
-            if (s0 * s1 > 0.0) {
-                slope = (2.0 * s0 * s1) / (s0 + s1);
-            } else {
-                slope = 0.0;
+        const f64 thirdPrev = std::isfinite(dtPrev) ? dtPrev / 3.0
+            : keys[i].frame / 3.0 - keys[i - 1].frame / 3.0;
+        const f64 thirdNext = std::isfinite(dtNext) ? dtNext / 3.0
+            : keys[i + 1].frame / 3.0 - keys[i].frame / 3.0;
+        keys[i].inTangent  = {-thirdPrev, 0.0};
+        keys[i].outTangent = { thirdNext, 0.0};
+        if (i > 0 && i + 1 < n && dtPrev > 0.0 && dtNext > 0.0) {
+            const f64 dvPrev = keys[i].value - keys[i - 1].value;
+            const f64 dvNext = keys[i + 1].value - keys[i].value;
+            // The same monotone harmonic slope, expressed as handle deltas:
+            // no absolute time cutoff, overflowing slopes or slope products.
+            if ((dvPrev > 0.0 && dvNext > 0.0) || (dvPrev < 0.0 && dvNext < 0.0)) {
+                const f64 valueScale = std::max(std::abs(dvPrev), std::abs(dvNext));
+                const bool overflow = !std::isfinite(dtPrev) || !std::isfinite(dtNext);
+                const f64 prev = overflow ? keys[i].frame * 0.5 - keys[i - 1].frame * 0.5 : dtPrev;
+                const f64 next = overflow ? keys[i + 1].frame * 0.5 - keys[i].frame * 0.5 : dtNext;
+                const f64 timeScale = std::max(prev, next);
+                const f64 a = std::abs(dvPrev) / valueScale;
+                const f64 b = std::abs(dvNext) / valueScale;
+                const f64 p = prev / timeScale, q = next / timeScale;
+                const f64 denominator = a * q + b * p;
+                if (denominator > 0.0) {
+                    keys[i].inTangent.y = -dvPrev * ((2.0 / 3.0) * (b * p / denominator));
+                    keys[i].outTangent.y = dvNext * ((2.0 / 3.0) * (a * q / denominator));
+                }
             }
         }
-        keys[i].inTangent  = {-dtPrev / 3.0, -slope * (dtPrev / 3.0)};
-        keys[i].outTangent = { dtNext / 3.0,  slope * (dtNext / 3.0)};
     }
 }
 
 f64 AnimationTrack::evaluate(f64 frame) const {
-    if (keys.empty()) return 0.0;
+    if (keys.empty() || std::isnan(frame)) return 0.0;
     if (keys.size() == 1 || frame <= keys.front().frame) return keys.front().value;
     if (frame >= keys.back().frame) return keys.back().value;
 
@@ -116,9 +371,7 @@ f64 AnimationTrack::evaluate(f64 frame) const {
         return k0.value;
     }
     if (k0.interp == InterpMode::Linear && k1.interp == InterpMode::Linear) {
-        const f64 dt = std::max(k1.frame - k0.frame, 1e-9);
-        const f64 t  = std::clamp((frame - k0.frame) / dt, 0.0, 1.0);
-        return k0.value + (k1.value - k0.value) * t;
+        return std::lerp(k0.value, k1.value, segmentFraction(k0.frame, k1.frame, frame));
     }
     return evalCubicBezierSegment(k0, k1, frame);
 }
@@ -131,7 +384,7 @@ bool AnimationTrack::hasKeyNear(f64 frame, f64 tol) const {
 }
 
 bool PointDeformTrack::evaluate(f64 frame, std::vector<Vec3f>& outPos) const {
-    if (keys.empty()) return false;
+    if (keys.empty() || std::isnan(frame)) return false;
     if (keys.size() == 1 || frame <= keys.front().frame) {
         outPos = keys.front().positions;
         return !outPos.empty();
@@ -149,8 +402,7 @@ bool PointDeformTrack::evaluate(f64 frame, std::vector<Vec3f>& outPos) const {
         outPos = k0.positions;
         return !outPos.empty();
     }
-    const f64 dt = std::max(k1.frame - k0.frame, 1e-9);
-    const f32 t  = static_cast<f32>(std::clamp((frame - k0.frame) / dt, 0.0, 1.0));
+    const f32 t = static_cast<f32>(segmentFraction(k0.frame, k1.frame, frame));
     outPos.resize(k0.positions.size());
     for (size_t i = 0; i < k0.positions.size(); ++i) {
         outPos[i] = k0.positions[i] * (1.0f - t) + k1.positions[i] * t;
@@ -165,6 +417,7 @@ bool PointDeformTrack::evaluate(f64 frame, std::vector<Vec3f>& outPos) const {
 void AnimationSystem::clear() {
     tracks_.clear();
     pointTracks_.clear();
+    pointBindings_.clear();
     timeline_ = TimelineState{};
     ++revision_;
 }
@@ -202,6 +455,7 @@ void AnimationSystem::setKey(Guid128 target, AnimChannelKind ch, f64 frame, f64 
     }
     for (auto& k : tr->keys) {
         if (std::abs(k.frame - frame) < 0.25) {
+            if (k.frame == frame && k.value == value && k.interp == interp) return;
             k.frame  = frame;
             k.value  = value;
             k.interp = interp;
@@ -254,7 +508,10 @@ bool AnimationSystem::setKeyInterpolation(Guid128 target, AnimChannelKind ch, f6
 }
 
 void AnimationSystem::setPointDeformKey(Guid128 target, bool isSpline, f64 frame, std::vector<Vec3f> positions, InterpMode interp) {
-    if (!target.isValid() || positions.empty()) return;
+    if (!target.isValid() || !std::isfinite(frame) || positions.empty() ||
+        std::any_of(positions.begin(), positions.end(), [](const Vec3f& p) {
+            return !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z);
+        })) return;
     PointDeformTrack* pt = nullptr;
     for (auto& t : pointTracks_) {
         if (t.targetGuid == target && t.isSpline == isSpline) { pt = &t; break; }
@@ -268,6 +525,9 @@ void AnimationSystem::setPointDeformKey(Guid128 target, bool isSpline, f64 frame
             k.frame     = frame;
             k.interp    = interp;
             k.positions = std::move(positions);
+            std::sort(pt->keys.begin(), pt->keys.end(), [](const PointDeformKey& a, const PointDeformKey& b) {
+                return a.frame < b.frame;
+            });
             ++revision_;
             return;
         }
@@ -280,6 +540,7 @@ void AnimationSystem::setPointDeformKey(Guid128 target, bool isSpline, f64 frame
 }
 
 void AnimationSystem::removeAllTracksFor(Guid128 target) {
+    pointBindings_.erase(target);
     auto it = std::remove_if(tracks_.begin(), tracks_.end(), [&](const AnimationTrack& tr) {
         return tr.targetGuid == target;
     });
@@ -297,21 +558,14 @@ void AnimationSystem::removeAllTracksFor(Guid128 target) {
 }
 
 bool AnimationSystem::setSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, f64 value, std::string_view propertyPath) {
-    if (!target.isValid()) return false;
+    if (!target.isValid() || !std::isfinite(frame) || !std::isfinite(value)) return false;
+    AuthoringRestorers restoreBefore;
+    if (auto restore = captureUnkeyedAuthoring(scene, target, ch, propertyPath)) restoreBefore.push_back(std::move(restore));
     std::vector<AnimationTrack> beforeTracks = tracks_;
+    const u64 beforeRevision = revision_;
     setKey(target, ch, frame, value, InterpMode::CubicBezier, propertyPath);
-    std::vector<AnimationTrack> afterTracks = tracks_;
-    HistoryCustomOp op{};
-    op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u + 256u;
-    op.undoFn = [&scene, b = std::move(beforeTracks)]() {
-        scene.animation().tracksMut() = b;
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    op.redoFn = [&scene, a = std::move(afterTracks)]() {
-        scene.animation().tracksMut() = a;
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    scene.commitHistory(HistoryEntry{"Set Channel Key", {std::move(op)}});
+    if (revision_ == beforeRevision) return true;
+    commitTrackHistory(scene, "Set Channel Key", std::move(beforeTracks), tracks_, std::move(restoreBefore));
     return true;
 }
 
@@ -319,23 +573,14 @@ bool AnimationSystem::deleteSingleChannelKeyWithUndo(SceneStore& scene, Guid128 
     if (!target.isValid()) return false;
     std::vector<AnimationTrack> beforeTracks = tracks_;
     if (!removeKey(target, ch, frame, 0.25, propertyPath)) return false;
-    std::vector<AnimationTrack> afterTracks = tracks_;
-    HistoryCustomOp op{};
-    op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u + 256u;
-    op.undoFn = [&scene, b = std::move(beforeTracks)]() {
-        scene.animation().tracksMut() = b;
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    op.redoFn = [&scene, a = std::move(afterTracks)]() {
-        scene.animation().tracksMut() = a;
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    scene.commitHistory(HistoryEntry{"Delete Channel Key", {std::move(op)}});
+    AuthoringRestorers restoreAfter;
+    if (auto restore = captureUnkeyedAuthoring(scene, target, ch, propertyPath)) restoreAfter.push_back(std::move(restore));
+    commitTrackHistory(scene, "Delete Channel Key", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter));
     return true;
 }
 
 bool AnimationSystem::setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f64 frame, InterpMode interp) {
-    if (!id.isValid() || !scene.isAlive(id)) return false;
+    if (!id.isValid() || !scene.isAlive(id) || !std::isfinite(frame)) return false;
     const u32 slot = scene.toDense(id);
     const Guid128 guid = scene.guids()[slot];
     const Mat4d& loc = scene.localTransforms()[slot];
@@ -344,6 +589,12 @@ bool AnimationSystem::setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f
     const Vec3d scl = loc.columnLengths();
 
     std::vector<AnimationTrack> beforeTracks = tracks_;
+    AuthoringRestorers restoreBefore;
+    for (u8 c = 0; c <= static_cast<u8>(AnimChannelKind::ExtrudeDepth); ++c) {
+        if (auto restore = captureUnkeyedAuthoring(scene, guid, static_cast<AnimChannelKind>(c)))
+            restoreBefore.push_back(std::move(restore));
+    }
+    const u64 beforeRevision = revision_;
 
     setKey(guid, AnimChannelKind::PosX, frame, pos.x, interp);
     setKey(guid, AnimChannelKind::PosY, frame, pos.y, interp);
@@ -362,23 +613,8 @@ bool AnimationSystem::setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f
         setKey(guid, AnimChannelKind::ExtrudeDepth, frame, ep->depth, interp);
     }
 
-    std::vector<AnimationTrack> afterTracks = tracks_;
-
-    HistoryEntry he{};
-    he.label = "Set Keyframe";
-    HistoryCustomOp op{};
-    op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 256u + 512u;
-    op.undoFn = [&scene, b = std::move(beforeTracks)]() {
-        scene.animation().tracksMut() = b;
-        // Frame contract: preserve current playhead & evaluate tracks at current playhead!
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    op.redoFn = [&scene, a = std::move(afterTracks)]() {
-        scene.animation().tracksMut() = a;
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    he.ops.push_back(std::move(op));
-    scene.commitHistory(std::move(he));
+    if (revision_ == beforeRevision) return true;
+    commitTrackHistory(scene, "Set Keyframe", std::move(beforeTracks), tracks_, std::move(restoreBefore));
     return true;
 }
 
@@ -388,39 +624,22 @@ bool AnimationSystem::deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityI
     std::vector<AnimationTrack> beforeTracks = tracks_;
 
     bool anyRemoved = false;
+    AuthoringRestorers restoreAfter;
     for (u8 c = 0; c <= static_cast<u8>(AnimChannelKind::ExtrudeDepth); ++c) {
-        if (removeKey(guid, static_cast<AnimChannelKind>(c), frame)) anyRemoved = true;
+        const auto channel = static_cast<AnimChannelKind>(c);
+        if (removeKey(guid, channel, frame)) {
+            anyRemoved = true;
+            if (auto restore = captureUnkeyedAuthoring(scene, guid, channel)) restoreAfter.push_back(std::move(restore));
+        }
     }
     if (!anyRemoved) return false;
 
-    std::vector<AnimationTrack> afterTracks = tracks_;
-    HistoryEntry he{};
-    he.label = "Delete Keyframe";
-    HistoryCustomOp op{};
-    op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 256u + 512u;
-    op.undoFn = [&scene, b = std::move(beforeTracks)]() {
-        scene.animation().tracksMut() = b;
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    op.redoFn = [&scene, a = std::move(afterTracks)]() {
-        scene.animation().tracksMut() = a;
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-    };
-    he.ops.push_back(std::move(op));
-    scene.commitHistory(std::move(he));
+    commitTrackHistory(scene, "Delete Keyframe", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter));
     return true;
 }
 
 bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame) {
-    if (tracks_.empty()) return false;
-
-    struct PsrEval {
-        bool  touched = false;
-        Vec3d pos{};
-        Vec3d rotDeg{};
-        Vec3d scl{1.0, 1.0, 1.0};
-        u16   mask = 0; // bits 0..8 for PosX..SclZ
-    };
+    if (tracks_.empty() || !std::isfinite(frame)) return false;
     std::unordered_map<u32, PsrEval> psrByEntityRaw;
     bool anyMutated = false;
 
@@ -539,65 +758,14 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame) {
         const u8 bit = static_cast<u8>(tr.channel);
         if (bit <= 8u) {
             auto& pe = psrByEntityRaw[eid.raw];
-            if (!pe.touched) {
-                const Mat4d& loc = scene.localTransforms()[scene.toDense(eid)];
-                pe.pos    = loc.translationVec();
-                pe.rotDeg = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
-                pe.scl    = loc.columnLengths();
-                pe.touched = true;
-            }
-            pe.mask |= static_cast<u16>(1u << bit);
-            switch (tr.channel) {
-            case AnimChannelKind::PosX: pe.pos.x    = val; break;
-            case AnimChannelKind::PosY: pe.pos.y    = val; break;
-            case AnimChannelKind::PosZ: pe.pos.z    = val; break;
-            case AnimChannelKind::RotX: pe.rotDeg.x = val; break;
-            case AnimChannelKind::RotY: pe.rotDeg.y = val; break;
-            case AnimChannelKind::RotZ: pe.rotDeg.z = val; break;
-            case AnimChannelKind::SclX: pe.scl.x    = std::max(val, 1e-4); break;
-            case AnimChannelKind::SclY: pe.scl.y    = std::max(val, 1e-4); break;
-            case AnimChannelKind::SclZ: pe.scl.z    = std::max(val, 1e-4); break;
-            default: break;
-            }
+            setPsrValue(pe, scene.localTransforms()[scene.toDense(eid)], tr.channel, val);
         }
     }
 
     for (const auto& [raw, pe] : psrByEntityRaw) {
         const EntityId eid{raw};
         if (!scene.isAlive(eid)) continue;
-        const Mat4d orig = scene.localTransforms()[scene.toDense(eid)];
-        Mat4d nextLocal = orig;
-        const bool anyPos = (pe.mask & 0x0007u) != 0u;
-        const bool anyRot = (pe.mask & 0x0038u) != 0u;
-        const bool anyScl = (pe.mask & 0x01C0u) != 0u;
-
-        // Preserve exact affine shear: decompose M3x3 = R_polar * U_stretch so only animated components change!
-        if (anyRot || anyScl) {
-            Mat4d lin = orig;
-            lin.m[12] = lin.m[13] = lin.m[14] = 0.0;
-            const Mat4d rOld = Mat4d::polarDecomposeBasis(lin);
-            Mat4d uStretch = Mat4d::mulAffine(Mat4d::inverseAffine(rOld), lin);
-            if (anyScl) {
-                const Vec3d oldLens = orig.columnLengths();
-                const f64 sx = ((pe.mask & (1u << 6)) != 0u && oldLens.x > 1e-9) ? (pe.scl.x / oldLens.x) : 1.0;
-                const f64 sy = ((pe.mask & (1u << 7)) != 0u && oldLens.y > 1e-9) ? (pe.scl.y / oldLens.y) : 1.0;
-                const f64 sz = ((pe.mask & (1u << 8)) != 0u && oldLens.z > 1e-9) ? (pe.scl.z / oldLens.z) : 1.0;
-                uStretch = Mat4d::mulAffine(uStretch, Mat4d::scale({sx, sy, sz}));
-            }
-            const Mat4d rNew = anyRot
-                ? Mat4d::trs({0.0, 0.0, 0.0}, pe.rotDeg * (kPiD / 180.0), {1.0, 1.0, 1.0})
-                : rOld;
-            nextLocal = Mat4d::mulAffine(rNew, uStretch);
-            nextLocal.m[12] = orig.m[12];
-            nextLocal.m[13] = orig.m[13];
-            nextLocal.m[14] = orig.m[14];
-        }
-        if (anyPos) {
-            if (pe.mask & (1u << 0)) nextLocal.m[12] = pe.pos.x;
-            if (pe.mask & (1u << 1)) nextLocal.m[13] = pe.pos.y;
-            if (pe.mask & (1u << 2)) nextLocal.m[14] = pe.pos.z;
-        }
-        scene.setLocalTransform(eid, nextLocal);
+        scene.setLocalTransform(eid, applyPsrValues(scene.localTransforms()[scene.toDense(eid)], pe));
         anyMutated = true;
     }
 
@@ -608,12 +776,16 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
                                            std::vector<CanonicalMesh>& meshes,
                                            f64 frame,
                                            std::vector<u32>* outRebuiltMeshes) {
-    if (pointTracks_.empty()) return false;
+    if (!std::isfinite(frame)) return false;
+    if (pointTracks_.empty()) { pointBindings_.clear(); return false; }
+    for (auto& [target, binding] : pointBindings_) binding.visited = false;
     bool anyChanged = false;
     std::vector<Vec3f> evalPos;
     for (const auto& pt : pointTracks_) {
         const EntityId eid = scene.findByGuid(pt.targetGuid);
         if (!eid.isValid() || !scene.isAlive(eid)) continue;
+        auto bindingIt = pointBindings_.find(pt.targetGuid);
+        if (!pt.isSpline && bindingIt != pointBindings_.end()) bindingIt->second.visited = true;
         if (!pt.evaluate(frame, evalPos)) continue;
         if (pt.isSpline) {
             if (SplineNodeData* sd = scene.splineDataMut(eid); sd && sd->cage.vertices.size() == evalPos.size()) {
@@ -626,33 +798,154 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
         } else {
             const u32 slot = scene.toDense(eid);
             const u32 mIdx = scene.meshIndices()[slot];
-            if (mIdx < meshes.size() && meshes[mIdx].positions.size() == evalPos.size()) {
-                CanonicalMesh& cm = meshes[mIdx];
-                cm.positions = evalPos;
-                std::vector<Vec2f> cornerUvs;
-                if (cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size()) {
-                    cornerUvs.resize(cm.indices.size());
-                    for (size_t i = 0; i < cm.indices.size(); ++i) cornerUvs[i] = cm.uvs[cm.indices[i]];
-                }
-                cm.computeCreaseNormals(cornerUvs);
-                cm.recomputeBounds();
-                if (outRebuiltMeshes) outRebuiltMeshes->push_back(mIdx);
-                anyChanged = true;
+            if (mIdx >= meshes.size()) continue;
+            CanonicalMesh& cm = meshes[mIdx];
+            if (cm.indices.size() % 3 != 0 ||
+                std::any_of(cm.indices.begin(), cm.indices.end(), [&](u32 i) { return i >= cm.positions.size(); })) continue;
+
+            if (bindingIt == pointBindings_.end()) {
+                // The public key API addresses the vertex order at first
+                // application. Never guess lost provenance by proximity welding.
+                if (cm.positions.size() != evalPos.size()) continue;
+                PointDeformBinding binding;
+                binding.meshIndex = mIdx;
+                binding.keyCount = evalPos.size();
+                binding.aliasToKey.resize(evalPos.size());
+                std::iota(binding.aliasToKey.begin(), binding.aliasToKey.end(), 0u);
+                binding.publishedIndices = cm.indices;
+                binding.visited = true;
+                bindingIt = pointBindings_.emplace(pt.targetGuid, std::move(binding)).first;
             }
+            auto& binding = bindingIt->second;
+            // A topology edit must supply its own point remapping; equal vertex
+            // counts alone cannot certify identity. Keep the prior binding on a
+            // failed check so the next call cannot silently rebind altered data.
+            if (binding.meshIndex != mIdx || binding.keyCount != evalPos.size() ||
+                binding.aliasToKey.size() != cm.positions.size() || binding.publishedIndices != cm.indices) continue;
+
+            const bool hasUv = cm.uvs.size() == cm.positions.size();
+            const bool hasFlags = cm.vertexEdgeFlags.size() == cm.positions.size();
+            const bool hasWeights = cm.vertexSoftWeights.size() == cm.positions.size();
+            std::vector<u32> logicalCorners(cm.indices.size());
+            std::vector<Vec2f> cornerUvs(hasUv ? cm.indices.size() : 0);
+            for (size_t i = 0; i < cm.indices.size(); ++i) {
+                logicalCorners[i] = binding.aliasToKey[cm.indices[i]];
+                if (hasUv) cornerUvs[i] = cm.uvs[cm.indices[i]];
+            }
+            CanonicalMesh posed;
+            posed.creaseAngleDeg = cm.creaseAngleDeg;
+            posed.positions = evalPos;
+            posed.indices = logicalCorners;
+            posed.computeCreaseNormals(cornerUvs);
+            std::vector<u32> aliasToKey(posed.positions.size(), kInvalidU32);
+            if (hasFlags) posed.vertexEdgeFlags.resize(posed.positions.size());
+            if (hasWeights) posed.vertexSoftWeights.resize(posed.positions.size());
+            if (hasUv) posed.uvs.resize(posed.positions.size());
+
+            // Preserve exact corner metadata even if a smooth pose rejoins
+            // aliases with different UVs, edge hints or soft-selection weights.
+            const size_t baseCount = posed.positions.size();
+            std::vector<bool> assigned(baseCount, false);
+            std::unordered_map<PointAliasAttributes, u32, PointAliasAttributesHash> attributes;
+            const bool hasAttributes = hasUv || hasFlags || hasWeights;
+            if (hasAttributes) attributes.reserve(baseCount);
+            for (size_t i = 0; i < posed.indices.size(); ++i) {
+                const u32 oldAlias = cm.indices[i], base = posed.indices[i];
+                u32 alias = base;
+                const PointAliasAttributes key{base,
+                    hasFlags ? cm.vertexEdgeFlags[oldAlias] : 0u,
+                    hasWeights ? std::bit_cast<u32>(cm.vertexSoftWeights[oldAlias]) : 0u,
+                    hasUv ? std::bit_cast<u32>(cornerUvs[i].x) : 0u,
+                    hasUv ? std::bit_cast<u32>(cornerUvs[i].y) : 0u};
+                if (hasAttributes) {
+                    const auto found = attributes.find(key);
+                    if (found != attributes.end()) alias = found->second;
+                    else {
+                        if (assigned[base]) {
+                            alias = static_cast<u32>(posed.positions.size());
+                            posed.positions.push_back(posed.positions[base]);
+                            posed.normals.push_back(posed.normals[base]);
+                            if (hasUv) posed.uvs.emplace_back();
+                            if (hasFlags) posed.vertexEdgeFlags.push_back(0u);
+                            if (hasWeights) posed.vertexSoftWeights.push_back(0.0f);
+                            aliasToKey.push_back(kInvalidU32);
+                        }
+                        assigned[base] = true;
+                        attributes.emplace(key, alias);
+                    }
+                }
+                aliasToKey[alias] = logicalCorners[i];
+                posed.indices[i] = alias;
+                if (hasUv) posed.uvs[alias] = cornerUvs[i];
+                if (hasFlags) posed.vertexEdgeFlags[alias] = cm.vertexEdgeFlags[oldAlias];
+                if (hasWeights) posed.vertexSoftWeights[alias] = cm.vertexSoftWeights[oldAlias];
+            }
+
+            // Crease rebuilding visits faces only; retain authored isolated
+            // points as well, including the point-only (no faces) case.
+            std::vector<bool> represented(evalPos.size(), false);
+            for (u32 key : aliasToKey) if (key != kInvalidU32) represented[key] = true;
+            for (size_t oldAlias = 0; oldAlias < binding.aliasToKey.size(); ++oldAlias) {
+                const u32 key = binding.aliasToKey[oldAlias];
+                if (represented[key]) continue;
+                u32 alias;
+                if (posed.indices.empty()) {
+                    alias = key;
+                    aliasToKey[alias] = key;
+                } else {
+                    alias = static_cast<u32>(posed.positions.size());
+                    posed.positions.push_back(evalPos[key]);
+                    posed.normals.push_back({0.0f, 1.0f, 0.0f});
+                    aliasToKey.push_back(key);
+                    if (hasUv) posed.uvs.emplace_back();
+                    if (hasFlags) posed.vertexEdgeFlags.push_back(0u);
+                    if (hasWeights) posed.vertexSoftWeights.push_back(0.0f);
+                }
+                if (hasUv) posed.uvs[alias] = cm.uvs[oldAlias];
+                if (hasFlags) posed.vertexEdgeFlags[alias] = cm.vertexEdgeFlags[oldAlias];
+                if (hasWeights) posed.vertexSoftWeights[alias] = cm.vertexSoftWeights[oldAlias];
+                represented[key] = true;
+            }
+            posed.recomputeBounds();
+            binding.aliasToKey = std::move(aliasToKey);
+            binding.publishedIndices = posed.indices;
+            cm.positions = std::move(posed.positions);
+            cm.normals = std::move(posed.normals);
+            cm.indices = std::move(posed.indices);
+            if (hasUv) cm.uvs = std::move(posed.uvs);
+            if (hasFlags) cm.vertexEdgeFlags = std::move(posed.vertexEdgeFlags);
+            if (hasWeights) cm.vertexSoftWeights = std::move(posed.vertexSoftWeights);
+            cm.bounds = posed.bounds;
+            cm.sphere = posed.sphere;
+            if (outRebuiltMeshes) outRebuiltMeshes->push_back(mIdx);
+            anyChanged = true;
         }
     }
+    std::erase_if(pointBindings_, [](const auto& entry) { return !entry.second.visited; });
     return anyChanged;
 }
 
 bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
-    if (!timeline_.playing) return false;
-    const f64 span = std::max(timeline_.endFrame - timeline_.startFrame, 1.0);
+    if (!timeline_.playing || !std::isfinite(dtSec) || !std::isfinite(timeline_.fps) || timeline_.fps <= 0.0 ||
+        !std::isfinite(timeline_.startFrame) || !std::isfinite(timeline_.endFrame) ||
+        !std::isfinite(timeline_.currentFrame) || timeline_.endFrame < timeline_.startFrame) return false;
+    const f64 span = timeline_.endFrame - timeline_.startFrame;
     f64 next = timeline_.currentFrame + dtSec * timeline_.fps;
-    if (next > timeline_.endFrame) {
+    if (!std::isfinite(span) || !std::isfinite(next)) return false;
+    if (span == 0.0) {
+        next = timeline_.startFrame;
+        timeline_.playing = false;
+    } else if (next > timeline_.endFrame || next < timeline_.startFrame) {
         if (timeline_.loop) {
-            next = timeline_.startFrame + std::fmod(next - timeline_.startFrame, span);
+            // Modulo each operand first so a finite jump across opposite-sign
+            // extremes cannot overflow in next - startFrame.
+            f64 a = std::fmod(next, span), b = std::fmod(timeline_.startFrame, span);
+            if (a < 0.0) a += span;
+            if (b < 0.0) b += span;
+            const f64 phase = a >= b ? a - b : span - (b - a);
+            next = std::clamp(timeline_.startFrame + phase, timeline_.startFrame, timeline_.endFrame);
         } else {
-            next = timeline_.endFrame;
+            next = std::clamp(next, timeline_.startFrame, timeline_.endFrame);
             timeline_.playing = false;
         }
     }
@@ -701,27 +994,12 @@ bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
             const u32 ns = scene.toDense(node);
             const Guid128 ng = scene.guids()[ns];
             const Mat4d& loc = scene.localTransforms()[ns];
-            Vec3d p = loc.translationVec();
-            Vec3d r = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
-            Vec3d s = loc.columnLengths();
-            bool anim = false;
+            PsrEval pe;
             for (const auto& tr : tracks_) {
                 if (tr.targetGuid != ng || tr.keys.empty()) continue;
-                const f64 v = tr.evaluate(f);
-                switch (tr.channel) {
-                case AnimChannelKind::PosX: p.x = v; anim = true; break;
-                case AnimChannelKind::PosY: p.y = v; anim = true; break;
-                case AnimChannelKind::PosZ: p.z = v; anim = true; break;
-                case AnimChannelKind::RotX: r.x = v; anim = true; break;
-                case AnimChannelKind::RotY: r.y = v; anim = true; break;
-                case AnimChannelKind::RotZ: r.z = v; anim = true; break;
-                case AnimChannelKind::SclX: s.x = std::max(v, 1e-4); anim = true; break;
-                case AnimChannelKind::SclY: s.y = std::max(v, 1e-4); anim = true; break;
-                case AnimChannelKind::SclZ: s.z = std::max(v, 1e-4); anim = true; break;
-                default: break;
-                }
+                setPsrValue(pe, loc, tr.channel, tr.evaluate(f));
             }
-            acc = Mat4d::mulAffine(acc, anim ? Mat4d::trs(p, r * (kPiD / 180.0), s) : loc);
+            acc = Mat4d::mulAffine(acc, applyPsrValues(loc, pe));
         }
         return acc.translationVec();
     };
@@ -729,9 +1007,10 @@ bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
     const u32 n = std::clamp(samples, 8u, 256u);
     outWorldPts.reserve(n + 1);
     const f64 f0 = timeline_.startFrame;
-    const f64 f1 = std::max(timeline_.endFrame, f0 + 1.0);
+    const f64 f1 = timeline_.endFrame;
+    if (!std::isfinite(f0) || !std::isfinite(f1) || f1 < f0) return false;
     for (u32 i = 0; i <= n; ++i) {
-        const f64 f = f0 + (f1 - f0) * (static_cast<f64>(i) / static_cast<f64>(n));
+        const f64 f = std::lerp(f0, f1, static_cast<f64>(i) / static_cast<f64>(n));
         outWorldPts.push_back(evalWorldAt(f));
     }
 
@@ -746,20 +1025,21 @@ std::vector<f64> AnimationSystem::collectKeyFrames(Guid128 filterTarget) const {
     std::vector<f64> frames;
     for (const auto& tr : tracks_) {
         if (filterTarget.isValid() && tr.targetGuid != filterTarget) continue;
-        for (const auto& k : tr.keys) frames.push_back(k.frame);
+        for (const auto& k : tr.keys) if (std::isfinite(k.frame)) frames.push_back(k.frame);
+    }
+    for (const auto& tr : pointTracks_) {
+        if (filterTarget.isValid() && tr.targetGuid != filterTarget) continue;
+        for (const auto& k : tr.keys) if (std::isfinite(k.frame)) frames.push_back(k.frame);
     }
     std::sort(frames.begin(), frames.end());
-    std::vector<f64> unique;
-    for (f64 f : frames) {
-        if (unique.empty() || std::abs(f - unique.back()) > 0.25) unique.push_back(f);
-    }
-    return unique;
+    frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+    return frames;
 }
 
 f64 AnimationSystem::findNextKeyFrame(f64 fromFrame, Guid128 filterTarget) const {
     const auto kfs = collectKeyFrames(filterTarget);
     for (f64 f : kfs) {
-        if (f > fromFrame + 0.25) return f;
+        if (f > fromFrame) return f;
     }
     return kfs.empty() ? timeline_.endFrame : kfs.front();
 }
@@ -767,7 +1047,7 @@ f64 AnimationSystem::findNextKeyFrame(f64 fromFrame, Guid128 filterTarget) const
 f64 AnimationSystem::findPrevKeyFrame(f64 fromFrame, Guid128 filterTarget) const {
     const auto kfs = collectKeyFrames(filterTarget);
     for (auto it = kfs.rbegin(); it != kfs.rend(); ++it) {
-        if (*it < fromFrame - 0.25) return *it;
+        if (*it < fromFrame) return *it;
     }
     return kfs.empty() ? timeline_.startFrame : kfs.back();
 }

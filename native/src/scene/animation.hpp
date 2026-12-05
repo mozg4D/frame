@@ -6,6 +6,7 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace frame {
@@ -163,9 +164,19 @@ public:
     f64              findPrevKeyFrame(f64 fromFrame, Guid128 filterTarget = {}) const;
 
 private:
+    // Runtime provenance only: crease/UV aliases can split, merge and reorder
+    // without changing authored point IDs. No duplicate positions are retained.
+    struct PointDeformBinding {
+        u32 meshIndex = kInvalidU32;
+        size_t keyCount = 0;
+        std::vector<u32> aliasToKey;
+        std::vector<u32> publishedIndices;
+        bool visited = false;
+    };
     TimelineState                 timeline_{};
     std::vector<AnimationTrack>   tracks_;
     std::vector<PointDeformTrack> pointTracks_;
+    std::unordered_map<Guid128, PointDeformBinding, Guid128Hash> pointBindings_;
     u64                           revision_ = 1;
 };
 
