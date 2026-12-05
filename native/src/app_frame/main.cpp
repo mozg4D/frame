@@ -90,6 +90,7 @@ struct ViewportPane {
     ViewportCamera          cam{ViewKind::Perspective};
     render::ViewportTargets targets;
     Vec4f                   rectPx{};
+    render::ShadingMode     shadingMode = render::ShadingMode::SolidIsoparms;
 };
 
 std::string lowerExtension(const std::filesystem::path& p) {
@@ -938,6 +939,7 @@ int main(int argc, char** argv) {
     SceneStore             scene;
     SceneClipboard         clipboard;
     SceneAssets            assets;
+    scene.setCanonicalMeshesRef(&assets.canonical);
     editor::CommandBus     cmdBus;
     editor::PluginHost     pluginHost;
     editor::TransformGizmo gizmo;
@@ -1052,9 +1054,22 @@ int main(int argc, char** argv) {
             for (u32 s = 0; s < scene.count(); ++s) {
                 const EntityId eid = scene.entityIds()[s];
                 const u32 mi = scene.meshIndices()[s];
-                if (mi < mc && (scene.morphTag(eid) || scene.physicsTag(eid))) {
-                    allowUpdate[mi] = true;
+                if (mi >= mc) continue;
+                bool dyn = (scene.morphTag(eid) != nullptr) || (scene.physicsTag(eid) != nullptr);
+                if (!dyn && !scene.animation().pointTracks().empty()) {
+                    const Guid128 g = scene.guids()[s];
+                    for (const auto& pt : scene.animation().pointTracks()) {
+                        if (pt.targetGuid == g) { dyn = true; break; }
+                    }
                 }
+                if (!dyn && scene.hasActivePhysics()) {
+                    const EntityKind ek = scene.kinds()[s];
+                    if (ek == EntityKind::SplinePatch || ek == EntityKind::Extrude ||
+                        ek == EntityKind::Lathe || ek == EntityKind::Sweep) {
+                        dyn = true;
+                    }
+                }
+                if (dyn) allowUpdate[mi] = true;
             }
             pathTracer.syncMeshes(assets.meshlets, renderer, std::span<const bool>(allowUpdate.get(), mc));
         }
@@ -1124,7 +1139,7 @@ int main(int argc, char** argv) {
         const u64 estBytes = (beforeMesh.positions.size() + afterMesh.positions.size()) * sizeof(Vec3f) +
                              (beforeMesh.indices.size() + afterMesh.indices.size()) * sizeof(u32) + 512u;
 
-        auto restoreSelectionSafe = [&](const mesh_edit::ComponentSelection& srcSel, const CanonicalMesh& m) {
+        auto restoreSelectionSafe = [&compSel, meshIdx](const mesh_edit::ComponentSelection& srcSel, const CanonicalMesh& m) {
             compSel = srcSel;
             compSel.meshIndex = meshIdx;
             const u32 tc = static_cast<u32>(m.indices.size() / 3u);
@@ -1151,9 +1166,18 @@ int main(int argc, char** argv) {
         scene.commitHistory(std::move(he));
     };
 
+    EntityId    lastSyncedEnvCam     = EntityId::invalid();
+    std::string lastSyncedEnvModeStr{};
+    std::string lastSyncedEnvPath{};
+
     auto clearToNewScene = [&]() {
         scene.clear();
         materials.clearTextures();
+        materials.setEnvironmentMode(0u);
+        lastSyncedEnvCam = EntityId::invalid();
+        lastSyncedEnvModeStr.clear();
+        lastSyncedEnvPath.clear();
+        pathTracer.resetAccumulation();
         buildDefaultPrimitiveAssets(assets);
         syncGpuMeshes();
         compSel.clear();
@@ -1209,7 +1233,7 @@ int main(int argc, char** argv) {
     };
     loadRecentFiles();
 
-    auto loadSceneFile = [&](const std::filesystem::path& path, bool merge) -> bool {
+    auto loadSceneFile = [&](const std::filesystem::path& path, bool merge, bool recordMergeUndo = true) -> bool {
         const std::string ext = lowerExtension(path);
         const std::string pathUtf8 = pathToUtf8(path);
         const std::string fileUtf8 = pathToUtf8(path.filename());
@@ -1224,7 +1248,7 @@ int main(int argc, char** argv) {
             }
             hash::HashImportResult imp{};
             if (merge) {
-                if (!hash::mergeHashToScene(doc, scene, assets.canonical, jobs, imp, 0.001, true)) {
+                if (!hash::mergeHashToScene(doc, scene, assets.canonical, jobs, imp, 0.001, recordMergeUndo)) {
                     statusBanner = "Merge failed";
                     return false;
                 }
@@ -1239,6 +1263,10 @@ int main(int argc, char** argv) {
                 std::vector<CanonicalMesh> hashMeshes;
                 hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam);
                 materials.clearTextures();
+                materials.setEnvironmentMode(0u);
+                lastSyncedEnvCam = EntityId::invalid();
+                lastSyncedEnvModeStr.clear();
+                lastSyncedEnvPath.clear();
                 assets.clear();
                 for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
                 scene.setSurfaceClonerMeshes(assets.canonical);
@@ -1309,6 +1337,10 @@ int main(int argc, char** argv) {
             statusBanner = "Merged " + fileUtf8 + " (+" + std::to_string(res.importedEntities) + " objs)";
         } else {
             materials.clearTextures();
+            materials.setEnvironmentMode(0u);
+            lastSyncedEnvCam = EntityId::invalid();
+            lastSyncedEnvModeStr.clear();
+            lastSyncedEnvPath.clear();
             assets.clear();
             for (auto& cm : tempMeshes) assets.addMesh(std::move(cm));
             scene.setSurfaceClonerMeshes(assets.canonical);
@@ -2174,28 +2206,108 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto performMorphAddTag = [&]() {
+    auto toggleCurvatureTagWithUndo = [&](EntityId target, bool fromViewport) {
+        if (!target.isValid() || !scene.isAlive(target)) return;
+        const Guid128 g = scene.guids()[scene.toDense(target)];
+        const auto* beforePtr = scene.curvatureTags(target);
+        const bool hadBefore = (beforePtr != nullptr && !beforePtr->empty());
+        const std::vector<CurvatureTag> beforeTags = hadBefore ? *beforePtr : std::vector<CurvatureTag>{};
+        if (hadBefore) {
+            scene.removeCurvatureTag(target);
+            statusBanner = fromViewport
+                               ? ("Removed Curvature from " + scene.names()[scene.toDense(target)])
+                               : "Removed Curvature tag";
+        } else {
+            scene.ensureCurvatureTag(target);
+            statusBanner = fromViewport
+                               ? ("Applied Curvature to " + scene.names()[scene.toDense(target)])
+                               : "Attached Curvature tag";
+        }
+        const auto* afterPtr = scene.curvatureTags(target);
+        const std::vector<CurvatureTag> afterTags = afterPtr ? *afterPtr : std::vector<CurvatureTag>{};
+        scene.markCadDirty();
+        HistoryEntry he{};
+        he.label = hadBefore ? "Remove Curvature Tag" : "Add Curvature Tag";
+        HistoryCustomOp op{};
+        op.approxBytes = 128u;
+        op.undoFn = [s = &scene, g, hadBefore, beforeTags]() {
+            if (EntityId e = s->findByGuid(g); e.isValid()) {
+                s->removeCurvatureTag(e);
+                if (hadBefore) {
+                    for (const auto& t : beforeTags) s->addCurvatureTag(e, t);
+                }
+                s->markCadDirty();
+            }
+        };
+        op.redoFn = [s = &scene, g, hadBefore, afterTags]() {
+            if (EntityId e = s->findByGuid(g); e.isValid()) {
+                s->removeCurvatureTag(e);
+                if (!hadBefore) {
+                    for (const auto& t : afterTags) s->addCurvatureTag(e, t);
+                }
+                s->markCadDirty();
+            }
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
+        editorUi.showToast(statusBanner);
+    };
+
+    auto performMorphAddTag = [&](bool recordUndo = true) {
         const EntityId sel = scene.selectedEntity();
         if (!sel.isValid() || !scene.isAlive(sel)) return;
         const u32 slot = scene.toDense(sel);
+        const Guid128 g = scene.guids()[slot];
+        const bool hadBefore = (scene.morphTag(sel) != nullptr);
+        const MorphTag beforeMt = hadBefore ? *scene.morphTag(sel) : MorphTag{};
         auto& mt = scene.ensureMorphTag(sel);
+        bool bound = false;
+        bool isPoly = false;
         if (const auto* sd = scene.splineData(sel)) {
             mt.isSplineDomain = true;
             mt.captureSplineRest(sd->cage);
             statusBanner = "MorphTag bound to Spline cage";
+            bound = true;
         } else if (scene.meshIndices()[slot] < assets.canonical.size()) {
             mt.isSplineDomain = false;
             mt.capturePolygonRest(assets.canonical[scene.meshIndices()[slot]]);
             gpuMeshesDirty = true; // Ensures DXR BLAS is rebuilt with ALLOW_UPDATE for 0.096ms refit!
             statusBanner = "MorphTag bound to Polygon mesh";
+            bound = true;
+            isPoly = true;
+        }
+        if (bound && recordUndo) {
+            const MorphTag afterMt = mt;
+            HistoryEntry he{};
+            he.label = "Add Morph Tag";
+            HistoryCustomOp op{};
+            op.approxBytes = afterMt.restCage.vertices.size() * 24u + afterMt.restPositions.size() * 12u + 256u;
+            op.undoFn = [s = &scene, &gpuMeshesDirty, g, hadBefore, beforeMt, isPoly]() {
+                if (EntityId e = s->findByGuid(g); e.isValid()) {
+                    if (hadBefore) s->ensureMorphTag(e) = beforeMt;
+                    else s->removeMorphTag(e);
+                    s->markCadDirty();
+                    if (isPoly) gpuMeshesDirty = true;
+                }
+            };
+            op.redoFn = [s = &scene, &gpuMeshesDirty, g, afterMt, isPoly]() {
+                if (EntityId e = s->findByGuid(g); e.isValid()) {
+                    s->ensureMorphTag(e) = afterMt;
+                    s->markCadDirty();
+                    if (isPoly) gpuMeshesDirty = true;
+                }
+            };
+            he.ops.push_back(std::move(op));
+            scene.commitHistory(std::move(he));
         }
     };
 
     auto performMorphCapturePose = [&]() {
         const EntityId sel = scene.selectedEntity();
         if (!sel.isValid() || !scene.isAlive(sel)) return;
+        const bool hadBefore = (scene.morphTag(sel) != nullptr);
         auto* mt = scene.morphTag(sel);
-        if (!mt) { performMorphAddTag(); mt = scene.morphTag(sel); }
+        if (!mt) { performMorphAddTag(false); mt = scene.morphTag(sel); }
         if (!mt) return;
         const MorphTag before = *mt;
         const std::string poseName = "Pose " + std::to_string(mt->poses.size() + 1u);
@@ -2219,8 +2331,19 @@ int main(int argc, char** argv) {
             const Guid128 g = scene.guids()[scene.toDense(sel)];
             HistoryEntry he{}; he.label = "Capture Morph Pose";
             HistoryCustomOp op{}; op.approxBytes = after.poses.size() * 2048u + 256u;
-            op.undoFn = [&scene, g, before]() { if (EntityId e = scene.findByGuid(g); e.isValid()) if (auto* m = scene.morphTag(e)) { *m = before; scene.markCadDirty(); } };
-            op.redoFn = [&scene, g, after]()  { if (EntityId e = scene.findByGuid(g); e.isValid()) if (auto* m = scene.morphTag(e)) { *m = after;  scene.markCadDirty(); } };
+            op.undoFn = [&scene, g, hadBefore, before]() {
+                if (EntityId e = scene.findByGuid(g); e.isValid()) {
+                    if (hadBefore) { if (auto* m = scene.morphTag(e)) *m = before; }
+                    else { scene.removeMorphTag(e); }
+                    scene.markCadDirty();
+                }
+            };
+            op.redoFn = [&scene, g, after]() {
+                if (EntityId e = scene.findByGuid(g); e.isValid()) {
+                    scene.ensureMorphTag(e) = after;
+                    scene.markCadDirty();
+                }
+            };
             he.ops.push_back(std::move(op));
             scene.commitHistory(std::move(he));
         }
@@ -2289,9 +2412,10 @@ int main(int argc, char** argv) {
         const auto cand = findStockFile(rel);
         if (cand.empty()) { statusBanner = "Stock asset not found: " + rel; return; }
 
+        // P1-12: Stage stock HASH import without intermediate Undo, then commit ONE unified HistoryEntry!
         std::unordered_set<u32> beforeIds;
         for (u32 i = 0; i < scene.count(); ++i) beforeIds.insert(scene.entityIds()[i].raw);
-        if (!loadSceneFile(cand, true)) return;
+        if (!loadSceneFile(cand, true, false)) return;
 
         // Wrap newly imported root(s) under a single EntityKind::StockAsset parent so Car color & Human pose stay live!
         std::vector<EntityId> newRoots;
@@ -2311,6 +2435,17 @@ int main(int argc, char** argv) {
         }
         scene.evaluateHierarchy(jobs);
         scene.selectSingle(rootId);
+        {
+            HistoryEntry he{};
+            he.label = "Add Stock " + sd.name;
+            const auto tree = scene.subtreeOf(rootId);
+            for (EntityId eid : tree) {
+                if (scene.isAlive(eid)) {
+                    he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
+                }
+            }
+            if (!he.ops.empty()) scene.commitHistory(std::move(he));
+        }
         statusBanner = "Added Stock " + sd.name;
         editorUi.scrollToSelected(scene);
     };
@@ -2324,14 +2459,18 @@ int main(int argc, char** argv) {
         if (cand.empty()) { statusBanner = "Stock asset not found: " + rel; return; }
 
         // Remove old child hierarchy under stockId while preserving stockId's world transform & pivot!
+        std::vector<EntitySnapshot> oldSnaps;
         const auto oldChildren = scene.childrenOf(stockId);
         for (EntityId ch : oldChildren) {
             const auto sub = scene.subtreeOf(ch);
+            for (EntityId eid : sub) {
+                if (scene.isAlive(eid)) oldSnaps.push_back(scene.snapshotEntity(eid));
+            }
             for (auto it = sub.rbegin(); it != sub.rend(); ++it) scene.destroyEntity(*it);
         }
         std::unordered_set<u32> beforeIds;
         for (u32 i = 0; i < scene.count(); ++i) beforeIds.insert(scene.entityIds()[i].raw);
-        if (!loadSceneFile(cand, true)) return;
+        if (!loadSceneFile(cand, true, false)) return;
 
         for (u32 i = 0; i < scene.count(); ++i) {
             const EntityId eid = scene.entityIds()[i];
@@ -2341,6 +2480,23 @@ int main(int argc, char** argv) {
         }
         scene.evaluateHierarchy(jobs);
         scene.selectSingle(stockId);
+        {
+            HistoryEntry he{};
+            he.label = "Update Stock " + paramsCopy.kind;
+            // Forward (Redo): delete old children (leaves->roots), create new children (roots->leaves).
+            // Reverse (Undo): delete new children (leaves->roots), restore old children (roots->leaves).
+            for (auto it = oldSnaps.rbegin(); it != oldSnaps.rend(); ++it) {
+                he.ops.push_back(HistoryEntityDeleteOp{*it, {}});
+            }
+            const auto newChildren = scene.childrenOf(stockId);
+            for (EntityId ch : newChildren) {
+                const auto sub = scene.subtreeOf(ch);
+                for (EntityId eid : sub) {
+                    if (scene.isAlive(eid)) he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
+                }
+            }
+            if (!he.ops.empty()) scene.commitHistory(std::move(he));
+        }
         statusBanner = "Updated " + paramsCopy.kind + " (" + paramsCopy.preset + " / " + paramsCopy.pose + ")";
     };
 
@@ -2466,6 +2622,49 @@ int main(int argc, char** argv) {
         }
     };
     u64 lastCameraSyncDocGen = scene.documentGeneration();
+
+    // P1-19: Sync renderer environment dome from authoritative CameraParams (honoring Undo/Redo, Load & New!)
+    auto syncEnvironmentFromActiveCamera = [&]() {
+        EntityId envCam = EntityId::invalid();
+        if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity) &&
+            scene.kinds()[scene.toDense(activeCameraEntity)] == EntityKind::Camera) {
+            envCam = activeCameraEntity;
+        } else if (const EntityId sel = scene.selectedEntity();
+                   sel.isValid() && scene.isAlive(sel) && scene.kinds()[scene.toDense(sel)] == EntityKind::Camera) {
+            envCam = sel;
+        } else if (activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity) &&
+                   scene.kinds()[scene.toDense(activeCameraEntity)] == EntityKind::Camera) {
+            envCam = activeCameraEntity;
+        } else {
+            for (u32 si = 0; si < scene.count(); ++si) {
+                if (scene.kinds()[si] == EntityKind::Camera && (scene.flags()[si] & kEntityEnabled) != 0u) {
+                    envCam = scene.entityIds()[si];
+                    break;
+                }
+            }
+        }
+        if (!envCam.isValid()) return;
+        const auto* cp = scene.cameraParams(envCam);
+        if (!cp) return;
+        if (envCam == lastSyncedEnvCam && cp->environment == lastSyncedEnvModeStr && cp->envImagePath == lastSyncedEnvPath) {
+            return;
+        }
+        lastSyncedEnvCam     = envCam;
+        lastSyncedEnvModeStr = cp->environment;
+        lastSyncedEnvPath    = cp->envImagePath;
+        if (cp->environment == "off") {
+            materials.setEnvironmentMode(1u);
+        } else if (cp->environment == "image" && !cp->envImagePath.empty()) {
+            const std::filesystem::path p = pathFromUtf8(cp->envImagePath);
+            if (materials.envImagePath() != p) {
+                materials.loadEnvironmentImage(p);
+            }
+            materials.setEnvironmentMode(2u);
+        } else {
+            materials.setEnvironmentMode(0u);
+        }
+        pathTracer.resetAccumulation();
+    };
 
     auto syncCameraEntityFromViewport = [&](EntityId camId, const ViewportCamera& srcCam, bool commitUndo, const Mat4d* beforeLocalOpt = nullptr) {
         if (!camId.isValid() || !scene.isAlive(camId)) return;
@@ -2629,7 +2828,7 @@ int main(int argc, char** argv) {
         render::ViewportTargets offTargets;
         offTargets.resize(dx12, rw, rh);
 
-        const bool doDxr = cp.usePathTracer && pathTracer.isSupported();
+        const bool doDxr = cp.usePathTracer && pathTracer.isSupported() && instCount > 0u;
         const u32 targetSamples = std::clamp(cp.samples, 1u, 4096u);
         const u32 batchSpp = doDxr ? std::min(targetSamples, 8u) : 1u;
         const u32 batches  = doDxr ? ((targetSamples + batchSpp - 1u) / batchSpp) : 1u;
@@ -2654,7 +2853,10 @@ int main(int argc, char** argv) {
                 ptCfg.showGrid     = false;
                 ptCfg.enableAtrous = (targetSamples <= 16u);
                 ptCfg.envRevision  = materials.envRevision();
-                pathTracer.render(rcmd, 0u, offTargets, renderer, scene, renderCam, ptCfg, 1u);
+                if (!pathTracer.render(rcmd, 0u, offTargets, renderer, scene, renderCam, ptCfg, 1u)) {
+                    const float clearBg[4] = {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 1.0f};
+                    rcmd->ClearRenderTargetView(dx12.rtvHeap().cpu(offTargets.colorTex.rtvIndex), clearBg, 0, nullptr);
+                }
             }
             dx12.submitFrameCommands(0u);
             dx12.waitIdle();
@@ -2858,6 +3060,10 @@ int main(int argc, char** argv) {
                     return {false, "Invalid share URL"};
                 }
                 materials.clearTextures();
+                materials.setEnvironmentMode(0u);
+                lastSyncedEnvCam = EntityId::invalid();
+                lastSyncedEnvModeStr.clear();
+                lastSyncedEnvPath.clear();
                 assets.clear();
                 for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
                 scene.setSurfaceClonerMeshes(assets.canonical);
@@ -3269,11 +3475,13 @@ int main(int argc, char** argv) {
     cmdBus.registerCommand({"render.start", "Switch active viewport to DXR Path Tracer Render mode", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             scene.setSavedShadingMode(6u);
+            panes[activePaneIdx].shadingMode = render::ShadingMode::Render;
             return {true, "{\"running\":true,\"mode\":\"render\"}"};
         });
     cmdBus.registerCommand({"render.stop", "Exit DXR Path Tracer Render mode back to Solid viewport", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             scene.setSavedShadingMode(2u);
+            panes[activePaneIdx].shadingMode = render::ShadingMode::SolidIsoparms;
             return {true, "{\"running\":false,\"mode\":\"solid\"}"};
         });
     cmdBus.registerCommand({"render.inspect", "Inspect live DX12 VisBuf/DXR and Streamline DLSS-RR/SR/Reflex state", {}},
@@ -3841,6 +4049,7 @@ int main(int argc, char** argv) {
     else if (initialWireOnly) uiState.shadingMode = render::ShadingMode::Wireframe;
     else if (initialSolid)    uiState.shadingMode = render::ShadingMode::Solid;
     else                      uiState.shadingMode = render::ShadingMode::SolidIsoparms;
+    for (auto& p : panes) p.shadingMode = uiState.shadingMode;
     uiState.enableHiZ     = true;
     uiState.enableAutoLod = initialAutoLod;
     uiState.vsync         = !benchmarkMode && !isStandaloneShot;
@@ -3965,11 +4174,110 @@ int main(int argc, char** argv) {
     bool  marqueeDragging = false;
     Vec4f marqueeRectPx{};
 
-    u64 frameCounter = 0;
-    f64 lastTimeMs   = Clock::nowMs();
-    f64 benchGpuSum  = 0.0;
-    f64 benchCpuSum  = 0.0;
-    u32 benchSamples = 0;
+    u64 frameCounter        = 0;
+    u64 lastMeshPaletteRev  = scene.meshPaletteRevision();
+    f64 lastTimeMs          = Clock::nowMs();
+    f64 benchGpuSum         = 0.0;
+    f64 benchCpuSum         = 0.0;
+    u32 benchSamples        = 0;
+
+    // P1-06: Serialize Undo/Redo behind any in-flight interactive gesture or modal tool!
+    auto admitHistoryBarrier = [&]() {
+        if (splineDragToolMode != 0 && splineDragToolEntity.isValid()) {
+            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+            splineDragToolMode = 0u;
+        }
+        if (meshLineCutActive) {
+            meshLineCutActive = false;
+            meshLineCutPtsLocal.clear();
+        }
+        if (splineLineCutActive) {
+            splineLineCutActive   = false;
+            splineLineCutHasStart = false;
+        }
+        if (motionKeyDragging) {
+            scene.animation().tracksMut() = motionKeyBeforeTracks;
+            scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+            motionKeyDragging = false;
+            motionKeyDragPart = 0u;
+            motionKeyBeforeTracks.clear();
+        }
+        if (gizmo.isSplineDragging()) {
+            gizmo.cancelSplineDrag(scene);
+            if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
+            gizmoOwnerWindowId = 0u;
+        } else if (gizmo.isComponentDragging()) {
+            EntityId ow{}; u32 mi = kInvalidU32;
+            if (ensureComponentTopology(ow, mi)) {
+                gizmo.cancelComponentDrag(assets.canonical[mi]);
+                assets.rebuildMesh(mi);
+                gpuMeshesDirty = true;
+                compTopoDirty  = true;
+            }
+            gizmoOwnerWindowId = 0u;
+        } else if (gizmo.isDragging()) {
+            gizmo.cancelDrag(scene);
+            gizmoOwnerWindowId = 0u;
+        }
+        marqueeDragging = false;
+        for (auto& dw : detachedWindows) dw.marqueeDragging = false;
+        editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
+    };
+
+    // P1-22: In-place vertex & meshlet-bound upload + ComputeQueue BLAS refit for physics / point-deform animations!
+    auto updateDeformedMeshesFast = [&](std::span<const u32> meshIndices) {
+        for (u32 mi : meshIndices) {
+            if (mi >= assets.canonical.size()) continue;
+            const auto& cm = assets.canonical[mi];
+            assets.spheres[mi] = cm.sphere;
+            for (u32 s = 0; s < scene.count(); ++s) {
+                if (scene.meshIndices()[s] == mi) {
+                    scene.setMeshIndex(scene.entityIds()[s], mi, cm.sphere);
+                }
+            }
+            bool fastOk = false;
+            if (!gpuMeshesDirty && mi < assets.meshlets.size() && mi < renderer.meshVertexBases().size()) {
+                auto& ml = assets.meshlets[mi];
+                const u32 triCount = static_cast<u32>(cm.indices.size() / 3u);
+                if (ml.vertices.size() == cm.positions.size() && ml.totalTriangles == triCount) {
+                    const bool hasNormals = (cm.normals.size() == cm.positions.size());
+                    for (size_t vi = 0; vi < cm.positions.size(); ++vi) {
+                        ml.vertices[vi].pos       = cm.positions[vi];
+                        ml.vertices[vi].octNormal = packOctNormal(hasNormals ? cm.normals[vi] : Vec3f{0.0f, 1.0f, 0.0f});
+                    }
+                    ml.localSphere = cm.sphere;
+                    for (auto& gml : ml.meshlets) {
+                        Aabb3f bb{};
+                        for (u32 k = 0; k < gml.vertexCount; ++k) {
+                            const u32 idxPos = gml.vertexOffset + k;
+                            if (idxPos < ml.meshletVertices.size()) {
+                                const u32 vIdx = ml.meshletVertices[idxPos];
+                                if (vIdx < ml.vertices.size()) bb.expand(ml.vertices[vIdx].pos);
+                            }
+                        }
+                        gml.boundCenter = bb.center();
+                        gml.boundRadius = std::max(bb.radius(), 1e-4f);
+                        gml.coneCutoff  = 1.0f; // Conservative: deformed normals may flip orientation
+                    }
+                    if (renderer.updateMeshVerticesInPlace(mi, ml, false, true)) {
+                        fastOk = true;
+                        if (pathTracer.isSupported() && !ml.vertices.empty()) {
+                            const D3D12_GPU_VIRTUAL_ADDRESS va =
+                                renderer.verticesBuf().gpuAddress() +
+                                static_cast<u64>(renderer.meshVertexBases()[mi]) * sizeof(GpuVertex);
+                            if (!pathTracer.refitMeshBlas(mi, va, static_cast<u32>(ml.vertices.size()))) {
+                                fastOk = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!fastOk) {
+                assets.rebuildMesh(mi);
+                gpuMeshesDirty = true;
+            }
+        }
+    };
 
     while (mainWin.isOpen()) {
         mainWin.input().beginFrame();
@@ -4033,14 +4341,30 @@ int main(int argc, char** argv) {
             ++ti;
         }
 
-        if (mainWin.isMinimized()) {
+        bool anyDetachedVisible = false;
+        for (const auto& dw : detachedWindows) {
+            if (dw.win && dw.win->isOpen() && !dw.win->isMinimized() && dw.win->width() > 0 && dw.win->height() > 0) {
+                anyDetachedVisible = true;
+                break;
+            }
+        }
+        if (!anyDetachedVisible) {
+            for (const auto& tw : detachedToolWindows) {
+                if (tw.win && tw.win->isOpen() && !tw.win->isMinimized() && tw.win->width() > 0 && tw.win->height() > 0) {
+                    anyDetachedVisible = true;
+                    break;
+                }
+            }
+        }
+        const bool mainMin = mainWin.isMinimized() || mainWin.width() == 0 || mainWin.height() == 0;
+        if (mainMin && !anyDetachedVisible) {
             Sleep(16);
             continue;
         }
 
         uiState.osDpiScale = mainWin.dpiScale();
         uiState.effUiScale = mainWin.dpiScale() * userUiScale;
-        updatePaneRects();
+        if (!mainMin) updatePaneRects();
 
         const f64 frameStartMs = Clock::nowMs();
         streamline.beginFrame(static_cast<u32>(frameCounter), !benchmarkMode && uiState.reflexMode > 0);
@@ -4072,12 +4396,17 @@ int main(int argc, char** argv) {
                 }
             }
             if (lookThroughNavActive && lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
-                syncCameraEntityFromViewport(activeCameraEntity, panes[activePaneIdx].cam, true, &lookThroughNavBeforeLocal);
+                syncCameraEntityFromViewport(activeCameraEntity, panes[activePaneIdx].cam, false);
                 lookThroughNavActive = false;
             }
             marqueeDragging        = false;
-            motionKeyDragging      = false;
-            motionKeyDragPart      = 0u;
+            if (motionKeyDragging) {
+                scene.animation().tracksMut() = motionKeyBeforeTracks;
+                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                motionKeyDragging = false;
+                motionKeyDragPart = 0u;
+                motionKeyBeforeTracks.clear();
+            }
             mainViewportPressOwned = false;
             mainOrbitAnchor.valid  = false;
             mainPressPickValid     = false;
@@ -4087,6 +4416,7 @@ int main(int argc, char** argv) {
             editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
         }
 
+        if (!mainMin) {
         // Handle Drag-and-Drop files onto the Win32 window (Shift held -> Merge, otherwise Open first & Merge rest!)
         if (!in.droppedFiles.empty() && !benchmarkMode) {
             for (size_t di = 0; di < in.droppedFiles.size(); ++di) {
@@ -4106,10 +4436,12 @@ int main(int argc, char** argv) {
             }
 
             if (in.ctrlDown && in.keyPressed == 'Z') {
+                admitHistoryBarrier();
                 if (in.shiftDown) cmdBus.dispatch("history.redo");
                 else              cmdBus.dispatch("history.undo");
                 compTopoDirty = true;
             } else if (in.ctrlDown && in.keyPressed == 'Y') {
+                admitHistoryBarrier();
                 cmdBus.dispatch("history.redo");
                 compTopoDirty = true;
             } else if (in.ctrlDown && in.keyPressed == 'N') {
@@ -4161,16 +4493,16 @@ int main(int argc, char** argv) {
                 editorUi.scrollToSelected(scene);
             } else if (!in.ctrlDown) {
                 switch (in.keyPressed) {
-                case '1': uiState.shadingMode = render::ShadingMode::Solid; break;
-                case '2': uiState.shadingMode = render::ShadingMode::SolidWire; break;
-                case '3': uiState.shadingMode = render::ShadingMode::Meshlets; break;
-                case '4': uiState.shadingMode = render::ShadingMode::MotionVectors; break;
-                case '5': uiState.shadingMode = render::ShadingMode::Curvature; break;
-                case '6': uiState.shadingMode = render::ShadingMode::Render; break;
-                case '7': uiState.shadingMode = render::ShadingMode::RenderWire; break;
-                case '8': uiState.shadingMode = render::ShadingMode::Wireframe; break;
-                case '9': uiState.shadingMode = render::ShadingMode::SolidIsoparms; break;
-                case '0': uiState.shadingMode = render::ShadingMode::RenderIsoparms; break;
+                case '1': panes[activePaneIdx].shadingMode = render::ShadingMode::Solid; break;
+                case '2': panes[activePaneIdx].shadingMode = render::ShadingMode::SolidWire; break;
+                case '3': panes[activePaneIdx].shadingMode = render::ShadingMode::Meshlets; break;
+                case '4': panes[activePaneIdx].shadingMode = render::ShadingMode::MotionVectors; break;
+                case '5': panes[activePaneIdx].shadingMode = render::ShadingMode::Curvature; break;
+                case '6': panes[activePaneIdx].shadingMode = render::ShadingMode::Render; break;
+                case '7': panes[activePaneIdx].shadingMode = render::ShadingMode::RenderWire; break;
+                case '8': panes[activePaneIdx].shadingMode = render::ShadingMode::Wireframe; break;
+                case '9': panes[activePaneIdx].shadingMode = render::ShadingMode::SolidIsoparms; break;
+                case '0': panes[activePaneIdx].shadingMode = render::ShadingMode::RenderIsoparms; break;
                 case VK_F1: editorUi.toggleHelp(); break;
                 case VK_F2: editorUi.beginRenameSelectedEntity(scene); break;
                 case VK_F3: editorUi.toggleDoc(); break;
@@ -4351,6 +4683,7 @@ int main(int argc, char** argv) {
         uiState.quadView       = quadView;
         uiState.activePaneIdx  = activePaneIdx;
         uiState.activeViewKind = panes[activePaneIdx].cam.viewKind();
+        uiState.shadingMode    = panes[activePaneIdx].shadingMode;
         uiState.selectedCompCnt = (editMode == mesh_edit::EditMode::Vertex)  ? static_cast<u32>(compSel.vertices.size())
                                 : (editMode == mesh_edit::EditMode::Edge)    ? static_cast<u32>(compSel.edges.size())
                                 : (editMode == mesh_edit::EditMode::Polygon) ? static_cast<u32>(compSel.faces.size())
@@ -4371,6 +4704,8 @@ int main(int argc, char** argv) {
             gizmoDrawList.clear();
 
             // Clean Camera preview hides 3D helpers & gizmo while looking through a Camera entity!
+            // P1-09: When both Surface and Lines are Off, suppress geometry/component/spline overlays while keeping grid/axes/helpers!
+            const bool paneGeomHidden = (panes[activePaneIdx].shadingMode == render::ShadingMode::Off);
             if (!lookThroughCamera) {
                 // 3D Wireframe Helpers for visible Lights (Directional/Point), Cameras (FOV frustum), and Targets!
                 editor::TransformGizmo::buildSceneHelpersDrawList(
@@ -4379,7 +4714,9 @@ int main(int argc, char** argv) {
                     componentOverlay);
 
                 const EntityId activeSplineId = syncSplineSelOwner();
-                appendSplineAndMotionOverlays(scene, activeSplineId, splineSel, editMode, apCam, apW, apH, uiState.effUiScale, componentOverlay);
+                if (!paneGeomHidden) {
+                    appendSplineAndMotionOverlays(scene, activeSplineId, splineSel, editMode, apCam, apW, apH, uiState.effUiScale, componentOverlay);
+                }
 
                 // Frame 1000mm (1.0m) Cubic UV Projection Box Helper transformed by mw * cm.uvProjectionMatrix!
                 if (uiState.uvWindowOpen) {
@@ -4453,7 +4790,7 @@ int main(int argc, char** argv) {
 
                 // Frame contract: In Vertex mode, Ctrl/Meta previews exact insertion point on selected editable polygon surface/edge (including passive views!)
                 uiState.hasPassiveVertexPreview = false;
-                if (hasCompTarget && editMode == mesh_edit::EditMode::Vertex && in.ctrlDown && in.mouseInside && !gizmo.isDragging()) {
+                if (!paneGeomHidden && hasCompTarget && editMode == mesh_edit::EditMode::Vertex && in.ctrlDown && in.mouseInside && !gizmo.isDragging()) {
                     const u32 hPane = std::min<u32>(hoveredPaneIdx, 3u);
                     const auto& pkPrev = renderer.lastPick();
                     const bool pkPaneOk = !renderer.lastPickHasMeta() || renderer.lastPickPaneTag() == hPane;
@@ -4497,7 +4834,13 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                if (activeSplineId.isValid() && !splineSel.empty()) {
+                if (paneGeomHidden) {
+                    offsetDrawList(componentOverlay, apRect.x, apRect.y);
+                    if (editMode == mesh_edit::EditMode::Object) {
+                        gizmo.buildDrawList(scene, apCam, apW, apH, uiState.effUiScale, gizmoDrawList);
+                        offsetDrawList(gizmoDrawList, apRect.x, apRect.y);
+                    }
+                } else if (activeSplineId.isValid() && !splineSel.empty()) {
                     const SplineNodeData* sd = scene.splineData(activeSplineId);
                     Vec3d spPivot{};
                     bool allowRS = false;
@@ -4734,8 +5077,8 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::Undo:              cmdBus.dispatch("history.undo"); compTopoDirty = true; break;
-        case ui::EditorHostEvent::Redo:              cmdBus.dispatch("history.redo"); compTopoDirty = true; break;
+        case ui::EditorHostEvent::Undo:              admitHistoryBarrier(); cmdBus.dispatch("history.undo"); compTopoDirty = true; break;
+        case ui::EditorHostEvent::Redo:              admitHistoryBarrier(); cmdBus.dispatch("history.redo"); compTopoDirty = true; break;
         case ui::EditorHostEvent::CreateCube:        cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("cube")}}); break;
         case ui::EditorHostEvent::CreateSphere:      cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("sphere")}}); break;
         case ui::EditorHostEvent::CreateCylinder:    cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("cylinder")}}); break;
@@ -4845,17 +5188,7 @@ int main(int argc, char** argv) {
             const auto& pk = renderer.lastPick();
             if (pk.hitValid != 0u) {
                 const EntityId hitId{pk.entityRaw};
-                if (scene.isAlive(hitId)) {
-                    if (scene.curvatureTag(hitId)) {
-                        scene.removeCurvatureTag(hitId);
-                        statusBanner = "Removed Curvature from " + scene.names()[scene.toDense(hitId)];
-                    } else {
-                        scene.ensureCurvatureTag(hitId);
-                        statusBanner = "Applied Curvature to " + scene.names()[scene.toDense(hitId)];
-                    }
-                    scene.markCadDirty();
-                    editorUi.showToast(statusBanner);
-                }
+                if (scene.isAlive(hitId)) toggleCurvatureTagWithUndo(hitId, true);
             }
             break;
         }
@@ -4937,10 +5270,24 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::ApplyMeshCreaseAngle: {
             u32 mIdx = kInvalidU32;
             if (resolveSelectedMeshIndex(mIdx)) {
-                CanonicalMesh before = assets.canonical[mIdx];
-                assets.canonical[mIdx].creaseAngleDeg = editorUi.pendingCreaseDeg();
-                mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
-                commitMeshMutationWithUndo(mIdx, std::move(before), "Crease Angle");
+                const f32 targetDeg = editorUi.pendingCreaseDeg();
+                if (!editorUi.pendingCreaseRecordUndo()) {
+                    assets.canonical[mIdx].creaseAngleDeg = targetDeg;
+                    mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
+                    assets.rebuildMesh(mIdx);
+                    compTopoDirty  = true;
+                    gpuMeshesDirty = true;
+                } else {
+                    CanonicalMesh before = assets.canonical[mIdx];
+                    const f32 beforeDeg = editorUi.pendingCreaseBeforeDeg();
+                    if (beforeDeg >= 0.0f && std::abs(before.creaseAngleDeg - beforeDeg) > 1e-4f) {
+                        before.creaseAngleDeg = beforeDeg;
+                        mesh_edit::recomputeCreaseNormalsPreservingUvs(before);
+                    }
+                    assets.canonical[mIdx].creaseAngleDeg = targetDeg;
+                    mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
+                    commitMeshMutationWithUndo(mIdx, std::move(before), "Crease Angle");
+                }
                 statusBanner = "Crease Angle: " + std::to_string(static_cast<int>(assets.canonical[mIdx].creaseAngleDeg)) + " deg";
             }
             break;
@@ -4962,20 +5309,20 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::SetModeSolid:      uiState.shadingMode = render::ShadingMode::Solid; break;
-        case ui::EditorHostEvent::SetModeWire:       uiState.shadingMode = render::ShadingMode::SolidWire; break;
-        case ui::EditorHostEvent::SetModeSolidIsoparms: uiState.shadingMode = render::ShadingMode::SolidIsoparms; break;
-        case ui::EditorHostEvent::SetModeWireframeOnly: uiState.shadingMode = render::ShadingMode::Wireframe; break;
-        case ui::EditorHostEvent::SetModeIsoparmsOnly:  uiState.shadingMode = render::ShadingMode::IsoparmsOnly; break;
-        case ui::EditorHostEvent::SetModeMeshlets:   uiState.shadingMode = render::ShadingMode::Meshlets; break;
-        case ui::EditorHostEvent::SetModeMotion:     uiState.shadingMode = render::ShadingMode::MotionVectors; break;
-        case ui::EditorHostEvent::SetModeCurvature:  uiState.shadingMode = render::ShadingMode::Curvature; break;
-        case ui::EditorHostEvent::SetModeRender:     uiState.shadingMode = render::ShadingMode::Render; break;
-        case ui::EditorHostEvent::SetModeRenderWire: uiState.shadingMode = render::ShadingMode::RenderWire; break;
-        case ui::EditorHostEvent::SetModeRenderIsoparms: uiState.shadingMode = render::ShadingMode::RenderIsoparms; break;
-        case ui::EditorHostEvent::SetModeOff:        uiState.shadingMode = render::ShadingMode::Off; break;
-        case ui::EditorHostEvent::CycleSurfaceMode:  uiState.shadingMode = cycleSurfaceMode(uiState.shadingMode); pathTracer.resetAccumulation(); break;
-        case ui::EditorHostEvent::CycleLinesMode:    uiState.shadingMode = cycleLinesMode(uiState.shadingMode); break;
+        case ui::EditorHostEvent::SetModeSolid:          panes[activePaneIdx].shadingMode = render::ShadingMode::Solid; break;
+        case ui::EditorHostEvent::SetModeWire:           panes[activePaneIdx].shadingMode = render::ShadingMode::SolidWire; break;
+        case ui::EditorHostEvent::SetModeSolidIsoparms:  panes[activePaneIdx].shadingMode = render::ShadingMode::SolidIsoparms; break;
+        case ui::EditorHostEvent::SetModeWireframeOnly:  panes[activePaneIdx].shadingMode = render::ShadingMode::Wireframe; break;
+        case ui::EditorHostEvent::SetModeIsoparmsOnly:   panes[activePaneIdx].shadingMode = render::ShadingMode::IsoparmsOnly; break;
+        case ui::EditorHostEvent::SetModeMeshlets:       panes[activePaneIdx].shadingMode = render::ShadingMode::Meshlets; break;
+        case ui::EditorHostEvent::SetModeMotion:         panes[activePaneIdx].shadingMode = render::ShadingMode::MotionVectors; break;
+        case ui::EditorHostEvent::SetModeCurvature:      panes[activePaneIdx].shadingMode = render::ShadingMode::Curvature; break;
+        case ui::EditorHostEvent::SetModeRender:         panes[activePaneIdx].shadingMode = render::ShadingMode::Render; break;
+        case ui::EditorHostEvent::SetModeRenderWire:     panes[activePaneIdx].shadingMode = render::ShadingMode::RenderWire; break;
+        case ui::EditorHostEvent::SetModeRenderIsoparms: panes[activePaneIdx].shadingMode = render::ShadingMode::RenderIsoparms; break;
+        case ui::EditorHostEvent::SetModeOff:            panes[activePaneIdx].shadingMode = render::ShadingMode::Off; break;
+        case ui::EditorHostEvent::CycleSurfaceMode:      panes[activePaneIdx].shadingMode = cycleSurfaceMode(panes[activePaneIdx].shadingMode); pathTracer.resetAccumulation(); break;
+        case ui::EditorHostEvent::CycleLinesMode:        panes[activePaneIdx].shadingMode = cycleLinesMode(panes[activePaneIdx].shadingMode); break;
         case ui::EditorHostEvent::CycleDlssMode:     cycleDlssMode(); break;
         case ui::EditorHostEvent::ToggleReflex:
             uiState.reflexMode = (uiState.reflexMode + 1u) % 3u;
@@ -5088,9 +5435,10 @@ int main(int argc, char** argv) {
             const EntityId newCam = scene.selectedEntity();
             if (newCam.isValid() && scene.isAlive(newCam)) {
                 if (const auto* cp = scene.cameraParams(newCam); cp && cp->usePathTracer && pathTracer.isSupported()) {
-                    if (!render::isRenderShadingMode(uiState.shadingMode)) {
-                        uiState.shadingMode = render::ShadingMode::Render;
+                    if (!render::isRenderShadingMode(panes[0].shadingMode)) {
+                        panes[0].shadingMode = render::ShadingMode::Render;
                     }
+                    uiState.shadingMode = panes[activePaneIdx].shadingMode;
                     activeCameraEntity = newCam;
                 }
             }
@@ -5170,7 +5518,26 @@ int main(int argc, char** argv) {
                     if (colEnt.isValid() && scene.isAlive(colEnt)) {
                         const Guid128 cg = scene.guids()[scene.toDense(colEnt)];
                         if (std::find(pt->colliderEntityGuids.begin(), pt->colliderEntityGuids.end(), cg) == pt->colliderEntityGuids.end()) {
+                            const SplinePhysicsTag beforePt = *pt;
                             pt->colliderEntityGuids.push_back(cg);
+                            const SplinePhysicsTag afterPt = *pt;
+                            const Guid128 ownerG = scene.guids()[scene.toDense(sel)];
+                            HistoryEntry he{};
+                            he.label = "Bind Physics Collider";
+                            HistoryCustomOp op{};
+                            op.approxBytes = 128u;
+                            op.undoFn = [s = &scene, ownerG, beforePt]() {
+                                if (EntityId e = s->findByGuid(ownerG); e.isValid()) {
+                                    if (auto* p = s->physicsTag(e)) *p = beforePt;
+                                }
+                            };
+                            op.redoFn = [s = &scene, ownerG, afterPt]() {
+                                if (EntityId e = s->findByGuid(ownerG); e.isValid()) {
+                                    if (auto* p = s->physicsTag(e)) *p = afterPt;
+                                }
+                            };
+                            he.ops.push_back(std::move(op));
+                            scene.commitHistory(std::move(he));
                         }
                         statusBanner = "Bound physics collider: " + scene.names()[scene.toDense(colEnt)];
                     } else {
@@ -5182,18 +5549,7 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::CurvatureAttachToggle: {
-            const EntityId sel = scene.selectedEntity();
-            if (sel.isValid() && scene.isAlive(sel)) {
-                if (scene.curvatureTag(sel)) {
-                    scene.removeCurvatureTag(sel);
-                    statusBanner = "Removed Curvature tag";
-                } else {
-                    scene.ensureCurvatureTag(sel);
-                    statusBanner = "Attached Curvature tag";
-                }
-                scene.markCadDirty();
-                editorUi.showToast(statusBanner);
-            }
+            toggleCurvatureTagWithUndo(scene.selectedEntity(), false);
             break;
         }
         case ui::EditorHostEvent::LoadMaterialTexture: loadMaterialTexture(kMapColor); break;
@@ -5391,11 +5747,11 @@ int main(int argc, char** argv) {
             } else {
                 DetachedViewportWindow dw{};
                 dw.windowId    = nextDetachedWinId++;
-                dw.shadingMode = uiState.shadingMode;
-                dw.panes[0].cam = panes[0].cam;
-                dw.panes[1].cam = panes[1].cam;
-                dw.panes[2].cam = panes[2].cam;
-                dw.panes[3].cam = panes[3].cam;
+                dw.shadingMode = panes[activePaneIdx].shadingMode;
+                for (u32 i = 0; i < 4; ++i) {
+                    dw.panes[i].cam         = panes[i].cam;
+                    dw.panes[i].shadingMode = panes[i].shadingMode;
+                }
                 dw.activePaneIdx = activePaneIdx;
                 dw.win = std::make_unique<gpu::Win32Window>();
                 if (dw.win->create(dx12, L"Frame Native — Viewport", 800, 600, true, false)) {
@@ -5410,8 +5766,11 @@ int main(int argc, char** argv) {
             const u32 pIdx = std::min(editorUi.pendingDetachedPaneIdx(), 3u);
             DetachedViewportWindow dw{};
             dw.windowId    = nextDetachedWinId++;
-            dw.shadingMode = uiState.shadingMode;
-            for (u32 i = 0; i < 4; ++i) dw.panes[i].cam = panes[i].cam;
+            dw.shadingMode = panes[pIdx].shadingMode;
+            for (u32 i = 0; i < 4; ++i) {
+                dw.panes[i].cam         = panes[i].cam;
+                dw.panes[i].shadingMode = panes[i].shadingMode;
+            }
             dw.activePaneIdx = pIdx;
             const ViewKind vk = dw.panes[pIdx].cam.viewKind();
             const std::wstring title = std::wstring(L"Frame Native — ") +
@@ -6281,7 +6640,7 @@ int main(int argc, char** argv) {
                         activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
                         camMovedByWheel = true;
                     }
-                    // Camera Look-Through writeback: navigating in Camera View moves the Camera entity smoothly with continuous pivot & Undo!
+                    // Camera Look-Through writeback: navigating in Camera View moves the Camera entity smoothly with continuous pivot & 0 Undo!
                     if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
                         if (navHeld && camMovedByDrag) {
                             if (!lookThroughNavActive) {
@@ -6290,12 +6649,11 @@ int main(int argc, char** argv) {
                             }
                             syncCameraEntityFromViewport(activeCameraEntity, activeCam, false);
                         } else if (!navHeld && lookThroughNavActive) {
-                            syncCameraEntityFromViewport(activeCameraEntity, activeCam, true, &lookThroughNavBeforeLocal);
+                            syncCameraEntityFromViewport(activeCameraEntity, activeCam, false);
                             lookThroughNavActive = false;
                         }
                         if (camMovedByWheel && !lookThroughNavActive) {
-                            const Mat4d prevL = scene.localTransforms()[scene.toDense(activeCameraEntity)];
-                            syncCameraEntityFromViewport(activeCameraEntity, activeCam, true, &prevL);
+                            syncCameraEntityFromViewport(activeCameraEntity, activeCam, false);
                         }
                     }
                     if (in.rightClicked && !in.dragged && mainViewportPressOwned) {
@@ -6615,10 +6973,11 @@ int main(int argc, char** argv) {
         }
         if (lookThroughNavActive && !in.leftDown && !in.middleDown && !in.rightDown && !in.touchPanning) {
             if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
-                syncCameraEntityFromViewport(activeCameraEntity, panes[activePaneIdx].cam, true, &lookThroughNavBeforeLocal);
+                syncCameraEntityFromViewport(activeCameraEntity, panes[activePaneIdx].cam, false);
             }
             lookThroughNavActive = false;
         }
+        } // if (!mainMin)
 
         // Full independent editor interaction for every detached viewport OS window
         // (3D Gizmo, Helpers, Marquee, Click-Stack, Touch, Orbit/Pan/Right-Zoom, Shading 1..8, DXR!)
@@ -6829,25 +7188,41 @@ int main(int argc, char** argv) {
             }
             if (!din.leftDown) dw.orbitAnchor.valid = false;
 
-            // Per-window hotkeys (independent shading mode, framing, quad, gizmo toggles, undo/delete!)
+            // Per-window hotkeys (independent per-pane shading mode, framing, quad, gizmo toggles, undo/delete!)
+            if (din.keyReleased == 'P' || din.keyReleased == 'L') {
+                gizmo.onPivotKeyUp(Clock::nowSeconds());
+            }
             switch (din.keyPressed) {
-            case '1': dw.shadingMode = render::ShadingMode::Solid; break;
-            case '2': dw.shadingMode = render::ShadingMode::SolidWire; break;
-            case '3': dw.shadingMode = render::ShadingMode::SolidIsoparms; break;
-            case '4': dw.shadingMode = render::ShadingMode::Wireframe; break;
-            case '5': dw.shadingMode = render::ShadingMode::IsoparmsOnly; break;
-            case '6': dw.shadingMode = render::ShadingMode::Render; break;
-            case '7': dw.shadingMode = render::ShadingMode::RenderWire; break;
-            case '8': dw.shadingMode = render::ShadingMode::RenderIsoparms; break;
+            case '1': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::Solid; break;
+            case '2': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::SolidWire; break;
+            case '3': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::SolidIsoparms; break;
+            case '4': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::Wireframe; break;
+            case '5': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::IsoparmsOnly; break;
+            case '6': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::Render; break;
+            case '7': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::RenderWire; break;
+            case '8': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::RenderIsoparms; break;
+            case '9': dw.panes[dw.activePaneIdx].shadingMode = render::ShadingMode::Off; break;
             case 'Z':
-                if (din.ctrlDown) cmdBus.dispatch(din.shiftDown ? "history.redo" : "history.undo");
-                else frameSelectionOrScene(scene, dCam);
+                if (din.ctrlDown) {
+                    admitHistoryBarrier();
+                    cmdBus.dispatch(din.shiftDown ? "history.redo" : "history.undo");
+                    compTopoDirty = true;
+                } else {
+                    frameSelectionOrScene(scene, dCam);
+                }
                 break;
-            case 'Y': if (din.ctrlDown) cmdBus.dispatch("history.redo"); break;
+            case 'Y':
+                if (din.ctrlDown) {
+                    admitHistoryBarrier();
+                    cmdBus.dispatch("history.redo");
+                    compTopoDirty = true;
+                }
+                break;
             case 'W': gizmo.toggleCoordSpace(); break;
             case 'Q': gizmo.toggleQuantize(); break;
             case 'S': gizmo.toggleSnap(); break;
-            case 'P': gizmo.togglePivotEdit(); break;
+            case 'P':
+            case 'L': gizmo.onPivotKeyDown(Clock::nowSeconds()); break;
             case VK_SPACE: dw.quadView = !dw.quadView; break;
             case 'A':
                 if (din.ctrlDown) {
@@ -6875,11 +7250,16 @@ int main(int argc, char** argv) {
             if (!din.leftDown && !din.middleDown && !din.rightDown) dw.win->releasePointerLock();
 
             // Build detached viewport's 3D Scene Helpers, Spline Overlays & 3D Gizmo for its active pane!
+            dw.shadingMode = dw.panes[dw.activePaneIdx].shadingMode;
+            const bool dGeomHidden = (dw.panes[dw.activePaneIdx].shadingMode == render::ShadingMode::Off);
             dw.componentOverlay.clear();
             dw.gizmoDrawList.clear();
             editor::TransformGizmo::buildSceneHelpersDrawList(scene, dCam, paneW, paneH, dUiScale, EntityId::invalid(), dw.componentOverlay);
-            appendSplineAndMotionOverlays(scene, syncSplineSelOwner(), splineSel, editMode, dCam, paneW, paneH, dUiScale, dw.componentOverlay);
-            if (!gizmo.isComponentDragging() && !gizmo.isSplineDragging()) {
+            if (!dGeomHidden) {
+                appendSplineAndMotionOverlays(scene, syncSplineSelOwner(), splineSel, editMode, dCam, paneW, paneH, dUiScale, dw.componentOverlay);
+            }
+            if (!gizmo.isComponentDragging() && !gizmo.isSplineDragging() &&
+                (!dGeomHidden || editMode == mesh_edit::EditMode::Object)) {
                 gizmo.buildDrawList(scene, dCam, paneW, paneH, dUiScale, dw.gizmoDrawList);
             }
             if (dw.quadView && (paneOx != 0.0f || paneOy != 0.0f)) {
@@ -6893,9 +7273,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (editorUi.isScrubbing()) {
-            mainWin.updateEdgePointerLock(in.leftDown);
-        } else if (!in.leftDown && !in.middleDown && !in.rightDown) {
+        if (!mainMin) {
+            if (editorUi.isScrubbing()) {
+                mainWin.updateEdgePointerLock(in.leftDown);
+            } else if (!in.leftDown && !in.middleDown && !in.rightDown) {
+                mainWin.releasePointerLock();
+            }
+        } else {
             mainWin.releasePointerLock();
         }
 
@@ -6937,13 +7321,15 @@ int main(int argc, char** argv) {
             if (scene.hasActivePhysics()) {
                 std::vector<u32> physRebuilt;
                 if (scene.stepSplinePhysics(static_cast<f64>(dtSec), assets.canonical, physRebuilt, gpuPatchFn)) {
+                    bool addedNewMesh = false;
                     while (assets.meshlets.size() < assets.canonical.size()) {
                         const u32 idx = static_cast<u32>(assets.meshlets.size());
                         assets.spheres.push_back(assets.canonical[idx].sphere);
                         assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                        addedNewMesh = true;
                     }
-                    for (u32 mi : physRebuilt) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
+                    if (addedNewMesh) gpuMeshesDirty = true;
+                    updateDeformedMeshesFast(physRebuilt);
                 }
             }
         }
@@ -6955,26 +7341,46 @@ int main(int argc, char** argv) {
                 lastPointDeformRev   = animRev;
                 std::vector<u32> pdReb;
                 if (scene.animation().evaluatePointDeforms(scene, assets.canonical, curF, &pdReb)) {
-                    for (u32 mi : pdReb) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
+                    updateDeformedMeshesFast(pdReb);
                 }
             }
         }
         scene.evaluateHierarchy(jobs);
+        syncEnvironmentFromActiveCamera();
         if (scene.documentGeneration() != lastCameraSyncDocGen) {
             lastCameraSyncDocGen = scene.documentGeneration();
             syncEnabledCameraOnDocumentLoad();
+            syncEnvironmentFromActiveCamera();
         }
         // Sync Camera entity -> Viewport ONLY when entity transform changed externally (Undo/Inspector/Animation), never clobbering user Look-Through nav!
         if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity) &&
             !lookThroughNavActive && scene.transformRevision() != lookThroughSyncedTransRev) {
             syncViewportFromCameraEntity(activeCameraEntity, panes[activePaneIdx].cam);
         }
-        // Dynamic SplinePatch Auto-LOD driven by camera distance & projected pixel diameter
+        // P1-20: Dynamic SplinePatch Auto-LOD driven by the finest requirement across ALL visible main, quad & detached views!
         if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive) {
-            const auto& lodCam = panes[activePaneIdx].cam;
-            const f64 lodH = std::max<f64>(1.0, panes[activePaneIdx].rectPx.w - panes[activePaneIdx].rectPx.y);
-            scene.updateSplinePatchAutoLod(lodCam.positionWorld(), lodCam.fovYRad(), lodH, lodCam.isOrtho(), lodCam.orthoHalfHeight() * 2.0);
+            std::vector<SceneStore::AutoLodView> lodViews;
+            lodViews.reserve(8u);
+            auto pushPaneView = [&](const ViewportCamera& c, f64 vpH) {
+                lodViews.push_back({c.positionWorld(), c.fovYRad(), std::max(vpH, 1.0), c.isOrtho(), c.orthoHalfHeight() * 2.0});
+            };
+            if (!mainMin) {
+                if (!quadView) {
+                    pushPaneView(panes[activePaneIdx].cam, panes[activePaneIdx].rectPx.w - panes[activePaneIdx].rectPx.y);
+                } else {
+                    for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(panes[pi].cam, panes[pi].rectPx.w - panes[pi].rectPx.y);
+                }
+            }
+            for (const auto& dw : detachedWindows) {
+                if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
+                const f64 dh = static_cast<f64>(dw.quadView ? std::max(dw.win->height() / 2u, 1u) : dw.win->height());
+                if (!dw.quadView) {
+                    pushPaneView(dw.panes[dw.activePaneIdx].cam, dh);
+                } else {
+                    for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(dw.panes[pi].cam, dh);
+                }
+            }
+            if (!lodViews.empty()) scene.updateSplinePatchAutoLodViews(lodViews);
         }
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
             std::vector<u32> rebuiltMeshes;
@@ -6988,8 +7394,25 @@ int main(int argc, char** argv) {
                 gpuMeshesDirty = true;
             }
         }
-        // Per-vertex GPU Soft Selection surface heatmap (works on meshes of ANY vertex count — zero 6000-vertex cap!)
+        // P1-14: Per-vertex GPU Soft Selection heatmap updated IN-PLACE (zero mega-buffer rebuild, zero DXR reset!)
         if (!benchmarkMode) {
+            auto applySoftWeightsFast = [&](u32 mi) {
+                if (mi >= assets.canonical.size()) return;
+                const auto& cm = assets.canonical[mi];
+                if (!gpuMeshesDirty && mi < assets.meshlets.size() && assets.meshlets[mi].vertices.size() == cm.positions.size()) {
+                    auto& ml = assets.meshlets[mi];
+                    const bool hasW = (cm.vertexSoftWeights.size() == cm.positions.size());
+                    ml.hasSoftWeights = hasW;
+                    for (size_t vi = 0; vi < ml.vertices.size(); ++vi) {
+                        ml.vertices[vi].pad = hasW
+                            ? static_cast<u32>(std::clamp(cm.vertexSoftWeights[vi], 0.0f, 1.0f) * 65535.0f + 0.5f)
+                            : 0u;
+                    }
+                    if (renderer.updateMeshVerticesInPlace(mi, ml, true, false)) return;
+                }
+                assets.rebuildMesh(mi);
+                gpuMeshesDirty = true;
+            };
             EntityId ssOwner{}; u32 ssMeshIdx = kInvalidU32;
             const bool wantSoftHeat = softSelectionEnabled && (softSelectionRadius > 1e-5f) &&
                                       (editMode != mesh_edit::EditMode::Object) &&
@@ -7007,7 +7430,7 @@ int main(int argc, char** argv) {
                     if (softHeatmapMeshIdx != kInvalidU32 && softHeatmapMeshIdx != ssMeshIdx &&
                         softHeatmapMeshIdx < assets.canonical.size() && !assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.empty()) {
                         assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.clear();
-                        assets.rebuildMesh(softHeatmapMeshIdx);
+                        applySoftWeightsFast(softHeatmapMeshIdx);
                     }
                     auto& cm = assets.canonical[ssMeshIdx];
                     const auto seeds = compSel.affectedLogicalVertices(cm, compTopo, editMode);
@@ -7017,19 +7440,29 @@ int main(int argc, char** argv) {
                         const u32 lv = compTopo.vertToLogical[vi];
                         if (lv < logWeights.size()) cm.vertexSoftWeights[vi] = logWeights[lv];
                     }
-                    assets.rebuildMesh(ssMeshIdx);
-                    gpuMeshesDirty     = true;
+                    applySoftWeightsFast(ssMeshIdx);
                     softHeatmapMeshIdx = ssMeshIdx;
                     softHeatmapSig     = sig;
                 }
             } else if (softHeatmapMeshIdx != kInvalidU32) {
                 if (softHeatmapMeshIdx < assets.canonical.size() && !assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.empty()) {
                     assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.clear();
-                    assets.rebuildMesh(softHeatmapMeshIdx);
-                    gpuMeshesDirty = true;
+                    applySoftWeightsFast(softHeatmapMeshIdx);
                 }
                 softHeatmapMeshIdx = kInvalidU32;
                 softHeatmapSig     = 0;
+            }
+        }
+        // P1-04: Propagate material palette remaps (e.g. Cleanup/Dedup + Undo/Redo) into resident meshMaterialTable[]
+        if (scene.meshPaletteRevision() != lastMeshPaletteRev) {
+            lastMeshPaletteRev = scene.meshPaletteRevision();
+            for (u32 mi = 0; mi < assets.canonical.size() && mi < assets.meshlets.size(); ++mi) {
+                if (assets.meshlets[mi].materialTable != assets.canonical[mi].materialPalette) {
+                    assets.meshlets[mi].materialTable = assets.canonical[mi].materialPalette;
+                    if (!gpuMeshesDirty && !renderer.updateMeshMaterialTableInPlace(mi, assets.meshlets[mi].materialTable)) {
+                        gpuMeshesDirty = true;
+                    }
+                }
             }
         }
         if (gpuMeshesDirty) syncGpuMeshes();
@@ -7045,7 +7478,8 @@ int main(int argc, char** argv) {
 
         // Stationary Background Transform Cache: mark moving & touching instances with kEntityDynamic during object drag!
         render::TransformCacheMode bgCacheMode = render::TransformCacheMode::None;
-        const bool isObjDrag = !benchmarkMode && !quadView && !render::isRenderShadingMode(uiState.shadingMode) &&
+        const render::ShadingMode activeMainMode = panes[activePaneIdx].shadingMode;
+        const bool isObjDrag = !mainMin && !benchmarkMode && !quadView && !render::isRenderShadingMode(activeMainMode) &&
                                gizmo.isDragging() && !gizmo.isComponentDragging() && !gizmo.isSplineDragging() &&
                                !scene.hasActiveGenerators() && activeInstanceCount > 1u;
         if (isObjDrag) {
@@ -7072,13 +7506,13 @@ int main(int argc, char** argv) {
                 }
                 const ViewportCamera& ac = panes[activePaneIdx].cam;
                 const bool camSame = (bgDragCacheActive && bgDragCachePane == activePaneIdx &&
-                                      bgDragCacheMode == uiState.shadingMode &&
+                                      bgDragCacheMode == activeMainMode &&
                                       std::memcmp(&bgDragCacheViewProj, &ac.viewProjCameraRel(), sizeof(Mat4f)) == 0);
                 if (!camSame) {
                     bgCacheMode         = render::TransformCacheMode::CaptureStationary;
                     bgDragCacheActive   = true;
                     bgDragCachePane     = activePaneIdx;
-                    bgDragCacheMode     = uiState.shadingMode;
+                    bgDragCacheMode     = activeMainMode;
                     bgDragCacheViewProj = ac.viewProjCameraRel();
                     fullUpload          = true;
                 } else {
@@ -7100,11 +7534,19 @@ int main(int argc, char** argv) {
             for (auto& p : panes) p.targets.invalidateBgCache();
         }
 
-        if (!benchmarkMode) {
-            collectWorldSplineLines(scene, scene.gpuOrigin(), uiState.shadingMode, syncSplineSelOwner(), splineSel, worldSplineLines);
-        } else {
-            worldSplineLines.clear();
-        }
+        // P1-16: Per-frame ShadingMode-keyed cache for world spline lines (each main/quad/detached pane uses its OWN mode!)
+        std::vector<std::pair<render::ShadingMode, std::vector<render::WorldLineVertex>>> worldLinesByMode;
+        const EntityId frameSplineOwner = syncSplineSelOwner();
+        auto getWorldLinesForMode = [&](render::ShadingMode m) -> std::span<const render::WorldLineVertex> {
+            if (benchmarkMode || m == render::ShadingMode::Off || !scene.hasCadGenerators()) return {};
+            for (const auto& kv : worldLinesByMode) {
+                if (kv.first == m) return kv.second;
+            }
+            std::vector<render::WorldLineVertex> buf;
+            collectWorldSplineLines(scene, scene.gpuOrigin(), m, frameSplineOwner, splineSel, buf);
+            worldLinesByMode.emplace_back(m, std::move(buf));
+            return worldLinesByMode.back().second;
+        };
 
         // Resize all detached viewport render targets BEFORE opening the frame command list
         // (ViewportTargets::resize calls dx12.waitIdle() and destroys old GPU resources).
@@ -7129,15 +7571,15 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (hideUi && (!detachedWindows.empty() || !detachedToolWindows.empty())) {
-            uiRenderer.beginFrame(mainWin.width(), mainWin.height(), uiState.effUiScale);
+        if ((hideUi || mainMin) && (!detachedWindows.empty() || !detachedToolWindows.empty())) {
+            uiRenderer.beginFrame(std::max(mainWin.width(), 1u), std::max(mainWin.height(), 1u), uiState.effUiScale);
         }
 
         const u32 frameIdx = static_cast<u32>(frameCounter % gpu::kFramesInFlight);
         auto* cmd = dx12.beginFrameCommands(frameIdx);
         renderer.readCompletedReadbacks(frameIdx);
 
-        if (!benchmarkMode) {
+        if (!mainMin && !benchmarkMode) {
             if (in.mouseInside && !editorUi.wantsMouse(yogaUi) && !mainViewportPressOwned && !gizmo.isDragging()) {
                 const auto& pk = renderer.lastPick();
                 scene.setHovered(pk.hitValid ? EntityId{pk.entityRaw} : EntityId::invalid());
@@ -7152,37 +7594,93 @@ int main(int argc, char** argv) {
         streamline.markSimulationEnd();
         streamline.markRenderSubmitStart();
 
-        const bool mainCamNavigating = (mainViewportPressOwned && ((in.leftDown && in.dragged && !gizmo.isDragging()) || in.middleDown || in.rightDown)) ||
-                                       in.touchPanning || std::abs(in.wheelDelta) > 1e-4f;
-        bool useDxrRender = render::isRenderShadingMode(uiState.shadingMode) && pathTracer.isSupported();
+        const bool mainCamNavigating = !mainMin && ((mainViewportPressOwned && ((in.leftDown && in.dragged && !gizmo.isDragging()) || in.middleDown || in.rightDown)) ||
+                                                    in.touchPanning || std::abs(in.wheelDelta) > 1e-4f);
         const EntityId rtCamEnt = (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity))
                                       ? activeCameraEntity
                                       : ((scene.selectedEntity().isValid() && scene.isAlive(scene.selectedEntity()) &&
                                           scene.kinds()[scene.toDense(scene.selectedEntity())] == EntityKind::Camera)
                                              ? scene.selectedEntity()
                                              : activeCameraEntity);
-        if (rtCamEnt.isValid() && scene.isAlive(rtCamEnt)) {
-            if (const auto* cp = scene.cameraParams(rtCamEnt)) {
-                if (lookThroughCamera) {
-                    if (cp->usePathTracer && pathTracer.isSupported()) {
-                        if (!cp->realtime) {
-                            useDxrRender = false;
-                        } else if ((mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing) && !cp->realtimeDuringNav) {
-                            useDxrRender = false;
+        const CameraParams* rtCamParams = (rtCamEnt.isValid() && scene.isAlive(rtCamEnt)) ? scene.cameraParams(rtCamEnt) : nullptr;
+        auto resolvePaneUseDxr = [&](render::ShadingMode paneMode, bool isLookThroughPane) -> bool {
+            bool want = render::isRenderShadingMode(paneMode) && pathTracer.isSupported();
+            if (rtCamParams) {
+                if (isLookThroughPane && lookThroughCamera) {
+                    if (rtCamParams->usePathTracer && pathTracer.isSupported()) {
+                        if (!rtCamParams->realtime) {
+                            want = false;
+                        } else if ((mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing) && !rtCamParams->realtimeDuringNav) {
+                            want = false;
                         } else {
-                            useDxrRender = true;
+                            want = true;
                         }
                     } else {
-                        useDxrRender = false;
+                        want = false;
                     }
-                } else if (useDxrRender && cp->usePathTracer && !cp->realtimeDuringNav &&
+                } else if (want && rtCamParams->usePathTracer && !rtCamParams->realtimeDuringNav &&
                            (mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing)) {
-                    useDxrRender = false;
+                    want = false;
                 }
             }
-        }
-        const f32  timeSec      = static_cast<f32>(Clock::nowSeconds());
+            return want;
+        };
+        const f32 timeSec = static_cast<f32>(Clock::nowSeconds());
 
+        // P0-03 + P1-15: Unified viewport render helper that handles empty-scene / skipped-DXR clear and post-DXR spline lines!
+        auto renderPaneWithOptionalDxr = [&](render::ViewportTargets& dstT,
+                                             const ViewportCamera& rCam,
+                                             render::ShadingMode paneMode,
+                                             bool wantDxr,
+                                             u32 cursorX,
+                                             u32 cursorY,
+                                             bool writePickAndStats,
+                                             render::RenderViewportOptions& rOpts,
+                                             bool ptShowGrid,
+                                             u32 ptViewportId) {
+            rOpts.worldLines = getWorldLinesForMode(paneMode);
+            const bool doDxr = wantDxr && activeInstanceCount > 0u;
+            renderer.renderViewport(cmd,
+                                    frameIdx,
+                                    dstT,
+                                    nullptr,
+                                    rCam,
+                                    scene.gpuOrigin(),
+                                    activeInstanceCount,
+                                    paneMode,
+                                    uiState.enableHiZ,
+                                    cursorX,
+                                    cursorY,
+                                    timeSec,
+                                    uiState.enableAutoLod,
+                                    &materials,
+                                    doDxr,
+                                    writePickAndStats,
+                                    rOpts);
+            if (doDxr) {
+                render::PathTracerSettings ptCfg{};
+                ptCfg.denoiser      = uiState.ptDenoiser;
+                ptCfg.dlssQuality   = uiState.dlssQuality;
+                ptCfg.sppPerFrame   = initialSpp;
+                ptCfg.maxBounces    = 4u;
+                ptCfg.enableGround  = true;
+                ptCfg.showGrid      = ptShowGrid;
+                ptCfg.showWireframe = (paneMode == render::ShadingMode::RenderWire);
+                ptCfg.showIsoparms  = (paneMode == render::ShadingMode::RenderIsoparms);
+                ptCfg.enableAtrous  = true;
+                ptCfg.envRevision   = materials.envRevision();
+                const bool produced = pathTracer.render(cmd, frameIdx, dstT, renderer, scene, rCam, ptCfg, ptViewportId);
+                if (!produced) {
+                    const float clearBg[4] = {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 1.0f};
+                    cmd->ClearRenderTargetView(dx12.rtvHeap().cpu(dstT.colorTex.rtvIndex), clearBg, 0, nullptr);
+                }
+                if (!rOpts.worldLines.empty()) {
+                    renderer.renderWorldLinesOverlay(cmd, frameIdx, dstT, rOpts.worldLines);
+                }
+            }
+        };
+
+        if (!mainMin) {
         const Vec4f apRectRender = panes[activePaneIdx].rectPx;
         const u32   apRenderW    = static_cast<u32>(std::max(1.0f, apRectRender.z - apRectRender.x));
         const u32   apRenderH    = static_cast<u32>(std::max(1.0f, apRectRender.w - apRectRender.y));
@@ -7197,7 +7695,6 @@ int main(int argc, char** argv) {
         render::RenderViewportOptions vpOpts{};
         vpOpts.hideGrid           = lookThroughCamera;
         vpOpts.transformCacheMode = bgCacheMode;
-        vpOpts.worldLines         = worldSplineLines;
 
         if (!quadView) {
             ViewportCamera& cam = panes[activePaneIdx].cam;
@@ -7211,38 +7708,18 @@ int main(int argc, char** argv) {
             const u32 cursorY = static_cast<u32>(std::clamp(ly, 0.0f, static_cast<f32>(std::max(dstTargets.height, 1u) - 1u)));
 
             vpOpts.pickPaneTag = activePaneIdx;
-            renderer.renderViewport(cmd,
-                                    frameIdx,
-                                    dstTargets,
-                                    nullptr,
-                                    cam,
-                                    scene.gpuOrigin(),
-                                    activeInstanceCount,
-                                    uiState.shadingMode,
-                                    uiState.enableHiZ,
-                                    benchmarkMode ? (dstTargets.width / 2) : cursorX,
-                                    benchmarkMode ? (dstTargets.height / 2) : cursorY,
-                                    timeSec,
-                                    uiState.enableAutoLod,
-                                    &materials,
-                                    useDxrRender,
-                                    true,
-                                    vpOpts);
-
-            if (useDxrRender) {
-                render::PathTracerSettings ptCfg{};
-                ptCfg.denoiser      = uiState.ptDenoiser;
-                ptCfg.dlssQuality   = uiState.dlssQuality;
-                ptCfg.sppPerFrame   = initialSpp;
-                ptCfg.maxBounces    = 4u;
-                ptCfg.enableGround  = true;
-                ptCfg.showGrid      = !hideUi && !lookThroughCamera;
-                ptCfg.showWireframe = (uiState.shadingMode == render::ShadingMode::RenderWire);
-                ptCfg.showIsoparms  = (uiState.shadingMode == render::ShadingMode::RenderIsoparms);
-                ptCfg.enableAtrous  = true;
-                ptCfg.envRevision   = materials.envRevision();
-                pathTracer.render(cmd, frameIdx, dstTargets, renderer, scene, cam, ptCfg, 0u);
-            }
+            const render::ShadingMode paneMode = panes[activePaneIdx].shadingMode;
+            const bool paneUseDxr = resolvePaneUseDxr(paneMode, true);
+            renderPaneWithOptionalDxr(dstTargets,
+                                      cam,
+                                      paneMode,
+                                      paneUseDxr,
+                                      benchmarkMode ? (dstTargets.width / 2) : cursorX,
+                                      benchmarkMode ? (dstTargets.height / 2) : cursorY,
+                                      true,
+                                      vpOpts,
+                                      !hideUi && !lookThroughCamera,
+                                      0u);
 
             if (!useDirectMainTarget) {
                 render::VisBufRenderer::copyColorRegion(
@@ -7253,7 +7730,7 @@ int main(int argc, char** argv) {
                     dstTargets);
             }
         } else {
-            // 4-Pane Quad-View: render all 4 cameras (Persp/Top/Right/Front) with full VisBuf + DXR 1.1 Path Tracing!
+            // 4-Pane Quad-View: render all 4 cameras (Persp/Top/Right/Front) with independent per-pane ShadingMode + DXR!
             vpOpts.transformCacheMode = render::TransformCacheMode::None;
             for (u32 pi = 0; pi < 4; ++pi) {
                 auto& p = panes[pi];
@@ -7266,40 +7743,20 @@ int main(int argc, char** argv) {
                 const u32 cx = static_cast<u32>(std::clamp(lx, 0.0f, static_cast<f32>(p.targets.width - 1)));
                 const u32 cy = static_cast<u32>(std::clamp(ly, 0.0f, static_cast<f32>(p.targets.height - 1)));
 
-                const bool paneUseDxr = useDxrRender;
+                const bool isLookPane = (pi == activePaneIdx);
+                vpOpts.hideGrid    = isLookPane && lookThroughCamera;
                 vpOpts.pickPaneTag = pi;
-                renderer.renderViewport(cmd,
-                                        frameIdx,
-                                        p.targets,
-                                        nullptr,
-                                        p.cam,
-                                        scene.gpuOrigin(),
-                                        activeInstanceCount,
-                                        uiState.shadingMode,
-                                        uiState.enableHiZ,
-                                        cx,
-                                        cy,
-                                        timeSec,
-                                        uiState.enableAutoLod,
-                                        &materials,
-                                        paneUseDxr,
-                                        pi == hoveredPaneIdx,
-                                        vpOpts);
-
-                if (paneUseDxr) {
-                    render::PathTracerSettings ptCfg{};
-                    ptCfg.denoiser      = uiState.ptDenoiser;
-                    ptCfg.dlssQuality   = uiState.dlssQuality;
-                    ptCfg.sppPerFrame   = initialSpp;
-                    ptCfg.maxBounces    = 4u;
-                    ptCfg.enableGround  = true;
-                    ptCfg.showGrid      = !hideUi && !lookThroughCamera;
-                    ptCfg.showWireframe = (uiState.shadingMode == render::ShadingMode::RenderWire);
-                    ptCfg.showIsoparms  = (uiState.shadingMode == render::ShadingMode::RenderIsoparms);
-                    ptCfg.enableAtrous  = true;
-                    ptCfg.envRevision   = materials.envRevision();
-                    pathTracer.render(cmd, frameIdx, p.targets, renderer, scene, p.cam, ptCfg, pi + 1u);
-                }
+                const bool paneUseDxr = resolvePaneUseDxr(p.shadingMode, isLookPane);
+                renderPaneWithOptionalDxr(p.targets,
+                                          p.cam,
+                                          p.shadingMode,
+                                          paneUseDxr,
+                                          cx,
+                                          cy,
+                                          pi == hoveredPaneIdx,
+                                          vpOpts,
+                                          !hideUi && !(isLookPane && lookThroughCamera),
+                                          pi + 1u);
 
                 render::VisBufRenderer::copyColorRegion(
                     cmd,
@@ -7344,41 +7801,35 @@ int main(int argc, char** argv) {
             };
             gpu::Dx12Context::emitBarriers(cmd, {}, postBlit);
         }
+        } // if (!mainMin)
 
         // Detached secondary OS viewports sharing the exact same DX12 device & command list
-        // (independent Single/Quad layout, independent ShadingMode, full DXR Path Tracer, 3D Gizmo, Helpers & Marquee!)
+        // (independent Single/Quad layout, independent per-pane ShadingMode, full DXR Path Tracer, 3D Gizmo, Helpers & Marquee!)
         render::RenderViewportOptions detVpOpts{};
-        detVpOpts.worldLines = worldSplineLines;
         for (auto& dw : detachedWindows) {
             if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
             const u32 dwW = dw.win->width();
             const u32 dwH = dw.win->height();
-            const bool dwUseDxr = render::isRenderShadingMode(dw.shadingMode) && pathTracer.isSupported();
             const f32 dUiScale = dw.win->dpiScale() * userUiScale;
 
             if (!dw.quadView) {
                 auto& dp = dw.panes[dw.activePaneIdx];
+                const render::ShadingMode dMode = dp.shadingMode;
+                const bool dwUseDxr = render::isRenderShadingMode(dMode) && pathTracer.isSupported();
                 const f32 detAspect = static_cast<f32>(dwW) / static_cast<f32>(dwH);
                 dp.cam.updateMatrices(detAspect, scene.gpuOrigin());
-                renderer.renderViewport(cmd, frameIdx, dp.targets, nullptr, dp.cam,
-                                        scene.gpuOrigin(), activeInstanceCount, dw.shadingMode, uiState.enableHiZ,
-                                        dwW / 2, dwH / 2, timeSec, uiState.enableAutoLod, &materials, dwUseDxr, false, detVpOpts);
-                if (dwUseDxr) {
-                    render::PathTracerSettings ptCfg{};
-                    ptCfg.denoiser      = uiState.ptDenoiser;
-                    ptCfg.dlssQuality   = uiState.dlssQuality;
-                    ptCfg.sppPerFrame   = initialSpp;
-                    ptCfg.maxBounces    = 4u;
-                    ptCfg.enableGround  = true;
-                    ptCfg.showGrid      = true;
-                    ptCfg.showWireframe = (dw.shadingMode == render::ShadingMode::RenderWire);
-                    ptCfg.showIsoparms  = (dw.shadingMode == render::ShadingMode::RenderIsoparms);
-                    ptCfg.enableAtrous  = true;
-                    ptCfg.envRevision   = materials.envRevision();
-                    pathTracer.render(cmd, frameIdx, dp.targets, renderer, scene, dp.cam, ptCfg, 100u + dw.windowId * 4u + dw.activePaneIdx);
-                }
+                renderPaneWithOptionalDxr(dp.targets,
+                                          dp.cam,
+                                          dMode,
+                                          dwUseDxr,
+                                          dwW / 2,
+                                          dwH / 2,
+                                          false,
+                                          detVpOpts,
+                                          true,
+                                          100u + dw.windowId * 4u + dw.activePaneIdx);
                 // Composite 3D Gizmo, Scene Helpers, Splines & Marquee onto dp.targets.colorTex!
-                const std::string badge = std::string(viewKindLabel(dp.cam.viewKind())) + " · " + render::shadingModeName(dw.shadingMode);
+                const std::string badge = std::string(viewKindLabel(dp.cam.viewKind())) + " · " + render::shadingModeName(dMode);
                 const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
                 uiRenderer.beginSubPass(dwW, dwH, dUiScale);
                 ui::EditorUi::emitViewportOverlays(uiRenderer, fullR, fullR, false, dw.gizmoDrawList, dw.componentOverlay,
@@ -7422,24 +7873,19 @@ int main(int argc, char** argv) {
                 const u32 qh[4] = {hh, hh, dwH - hh, dwH - hh};
                 for (u32 pi = 0; pi < 4; ++pi) {
                     auto& dp = dw.panes[pi];
+                    const render::ShadingMode dMode = dp.shadingMode;
+                    const bool dwUseDxr = render::isRenderShadingMode(dMode) && pathTracer.isSupported();
                     dp.cam.updateMatrices(static_cast<f32>(qw[pi]) / static_cast<f32>(std::max(qh[pi], 1u)), scene.gpuOrigin());
-                    renderer.renderViewport(cmd, frameIdx, dp.targets, nullptr, dp.cam,
-                                            scene.gpuOrigin(), activeInstanceCount, dw.shadingMode, uiState.enableHiZ,
-                                            qw[pi] / 2, qh[pi] / 2, timeSec, uiState.enableAutoLod, &materials, dwUseDxr, false, detVpOpts);
-                    if (dwUseDxr) {
-                        render::PathTracerSettings ptCfg{};
-                        ptCfg.denoiser      = uiState.ptDenoiser;
-                        ptCfg.dlssQuality   = uiState.dlssQuality;
-                        ptCfg.sppPerFrame   = initialSpp;
-                        ptCfg.maxBounces    = 4u;
-                        ptCfg.enableGround  = true;
-                        ptCfg.showGrid      = true;
-                        ptCfg.showWireframe = (dw.shadingMode == render::ShadingMode::RenderWire);
-                        ptCfg.showIsoparms  = (dw.shadingMode == render::ShadingMode::RenderIsoparms);
-                        ptCfg.enableAtrous  = true;
-                        ptCfg.envRevision   = materials.envRevision();
-                        pathTracer.render(cmd, frameIdx, dp.targets, renderer, scene, dp.cam, ptCfg, 100u + dw.windowId * 4u + pi);
-                    }
+                    renderPaneWithOptionalDxr(dp.targets,
+                                              dp.cam,
+                                              dMode,
+                                              dwUseDxr,
+                                              qw[pi] / 2,
+                                              qh[pi] / 2,
+                                              false,
+                                              detVpOpts,
+                                              true,
+                                              100u + dw.windowId * 4u + pi);
                     render::VisBufRenderer::copyColorRegion(cmd, dw.compositeTargets.colorTex.resource.Get(), qx[pi], qy[pi], dp.targets);
                 }
                 const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
@@ -7447,7 +7893,7 @@ int main(int argc, char** argv) {
                     static_cast<f32>(qx[dw.activePaneIdx]), static_cast<f32>(qy[dw.activePaneIdx]),
                     static_cast<f32>(qx[dw.activePaneIdx] + qw[dw.activePaneIdx]), static_cast<f32>(qy[dw.activePaneIdx] + qh[dw.activePaneIdx])
                 };
-                const std::string badge = std::string("Quad · ") + render::shadingModeName(dw.shadingMode);
+                const std::string badge = std::string("Quad · ") + render::shadingModeName(dw.panes[dw.activePaneIdx].shadingMode);
                 uiRenderer.beginSubPass(dwW, dwH, dUiScale);
                 ui::EditorUi::emitViewportOverlays(uiRenderer, fullR, activeClip, true, dw.gizmoDrawList, dw.componentOverlay,
                                                    dw.marqueeDragging, dw.marqueeRectPx, badge, dUiScale);
@@ -7511,7 +7957,7 @@ int main(int argc, char** argv) {
         dx12.submitFrameCommands(frameIdx);
         streamline.markRenderSubmitEnd();
         streamline.markPresentStart();
-        mainWin.present(uiState.vsync);
+        if (!mainMin) mainWin.present(uiState.vsync);
         streamline.markPresentEnd();
         for (auto& dw : detachedWindows) {
             if (dw.win && dw.win->isOpen() && !dw.win->isMinimized()) dw.win->present(false);

@@ -56,18 +56,18 @@ private:
     gpu::GpuBuffer bvhNodesBuf_;    u32 bvhNodesCap_ = 0u;
     gpu::GpuBuffer bvhTrisBuf_;     u32 bvhTrisCap_  = 0u;
 
-    // Topology + ping-pong compute buffers
-    gpu::GpuBuffer posBuf_[2];      u32 posCap_       = 0u;
-    gpu::GpuBuffer nrmBuf_[2];      u32 nrmCap_       = 0u;
-    gpu::GpuBuffer origPosBuf_;     u32 origPosCap_   = 0u;
-    gpu::GpuBuffer vertTopoBuf_;    u32 vertTopoCap_  = 0u;
-    gpu::GpuBuffer vertHardBuf_;    u32 vertHardCap_  = 0u;
-    gpu::GpuBuffer vertIncCntBuf_;  u32 vertIncCap_   = 0u;
-    gpu::GpuBuffer adjBuf_;         u32 adjCap_       = 0u;
-    gpu::GpuBuffer diagBuf_;        u32 diagCap_      = 0u;
-    gpu::GpuBuffer incSegBuf_;      u32 incSegCap_    = 0u;
-    gpu::GpuBuffer segsBuf_;        u32 segsCap_      = 0u;
-    gpu::GpuBuffer handlesBuf_[2];  u32 handlesCap_   = 0u;
+    // Topology + ping-pong compute buffers (per-buffer capacities prevent ping-pong size mismatch!)
+    gpu::GpuBuffer posBuf_[2];      u32 posCap_[2]     = {0u, 0u};
+    gpu::GpuBuffer nrmBuf_[2];      u32 nrmCap_[2]     = {0u, 0u};
+    gpu::GpuBuffer origPosBuf_;     u32 origPosCap_    = 0u;
+    gpu::GpuBuffer vertTopoBuf_;    u32 vertTopoCap_   = 0u;
+    gpu::GpuBuffer vertHardBuf_;    u32 vertHardCap_   = 0u;
+    gpu::GpuBuffer vertIncCntBuf_;  u32 vertIncCap_    = 0u;
+    gpu::GpuBuffer adjBuf_;         u32 adjCap_        = 0u;
+    gpu::GpuBuffer diagBuf_;        u32 diagCap_       = 0u;
+    gpu::GpuBuffer incSegBuf_;      u32 incSegCap_     = 0u;
+    gpu::GpuBuffer segsBuf_;        u32 segsCap_       = 0u;
+    gpu::GpuBuffer handlesBuf_[2];  u32 handlesCap_[2] = {0u, 0u};
 
     // Staging rings
     gpu::GpuBuffer uploadStaging_;   u64 uploadCap_   = 0ull;

@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace frame::uv_tools {
@@ -404,24 +406,10 @@ UvDiagnostics computeUvDiagnostics(const CanonicalMesh& mesh) {
     f64 totalUvArea = 0.0;
     f64 totalWorldArea = 0.0;
 
-    // Count UV islands via vertex-index connectivity (since UV seams split vertex indices in CanonicalMesh!)
-    std::vector<u32> parent(mesh.positions.size());
-    for (u32 i = 0; i < parent.size(); ++i) parent[i] = i;
-    auto findRoot = [&](u32 x) {
-        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
-        return x;
-    };
-    auto unite = [&](u32 a, u32 b) {
-        a = findRoot(a); b = findRoot(b);
-        if (a != b) parent[a] = b;
-    };
-
     for (size_t t = 0; t < tc; ++t) {
         const u32 i0 = mesh.indices[t * 3 + 0];
         const u32 i1 = mesh.indices[t * 3 + 1];
         const u32 i2 = mesh.indices[t * 3 + 2];
-        unite(i0, i1);
-        unite(i1, i2);
 
         const Vec2f& u0 = mesh.uvs[i0];
         const Vec2f& u1 = mesh.uvs[i1];
@@ -445,12 +433,7 @@ UvDiagnostics computeUvDiagnostics(const CanonicalMesh& mesh) {
         totalWorldArea += 0.5 * static_cast<f64>(length(cross(p1 - p0, p2 - p0)));
     }
 
-    std::vector<u8> seenRoot(mesh.positions.size(), 0u);
-    for (u32 idx : mesh.indices) {
-        const u32 r = findRoot(idx);
-        if (!seenRoot[r]) { seenRoot[r] = 1u; ++d.islandCount; }
-    }
-
+    d.islandCount     = static_cast<u32>(computeUvIslands(mesh).size());
     d.uvCoverage      = static_cast<f32>(totalUvArea);
     d.avgTexelDensity = (totalWorldArea > 1e-8) ? static_cast<f32>(std::sqrt(totalUvArea / totalWorldArea)) : 0.0f;
     return d;
@@ -462,32 +445,70 @@ std::vector<UvIslandInfo> computeUvIslands(const CanonicalMesh& mesh) {
     const size_t tc = mesh.indices.size() / 3;
     if (nv == 0 || tc == 0 || mesh.uvs.size() != nv) return out;
 
-    std::vector<u32> parent(nv);
-    for (u32 i = 0; i < nv; ++i) parent[i] = i;
+    // Identify unique (exact position, exact UV) corner vertices so shading-alias creases stay in ONE continuous UV chart!
+    struct PosUvKey {
+        u32 px, py, pz, u, v;
+        bool operator==(const PosUvKey&) const = default;
+    };
+    struct PosUvHash {
+        size_t operator()(const PosUvKey& k) const noexcept {
+            u64 h = static_cast<u64>(k.px) * 0x9e3779b97f4a7c15ull;
+            h ^= static_cast<u64>(k.py) * 0xbf58476d1ce4e5b9ull + (h << 6) + (h >> 2);
+            h ^= static_cast<u64>(k.pz) * 0x94d049bb133111ebull + (h << 6) + (h >> 2);
+            h ^= static_cast<u64>(k.u)  * 0x517cc1b727220a95ull + (h << 6) + (h >> 2);
+            h ^= static_cast<u64>(k.v)  * 0x2545f4914f6cdd1dull + (h << 6) + (h >> 2);
+            return static_cast<size_t>(h);
+        }
+    };
+    auto fbits = [](f32 x) -> u32 {
+        if (x == 0.0f) return 0u;
+        u32 b = 0;
+        std::memcpy(&b, &x, sizeof(b));
+        return b;
+    };
+
+    std::unordered_map<PosUvKey, u32, PosUvHash> posUvToId;
+    posUvToId.reserve(nv);
+    std::vector<u32> vertToPosUv(nv, 0u);
+    for (size_t i = 0; i < nv; ++i) {
+        const PosUvKey k{fbits(mesh.positions[i].x), fbits(mesh.positions[i].y), fbits(mesh.positions[i].z),
+                         fbits(mesh.uvs[i].x), fbits(mesh.uvs[i].y)};
+        auto [it, ins] = posUvToId.emplace(k, static_cast<u32>(posUvToId.size()));
+        vertToPosUv[i] = it->second;
+    }
+
+    // DSU over triangles: unite two triangles iff they share a complete undirected (pos, UV) edge!
+    std::vector<u32> triParent(tc);
+    for (u32 t = 0; t < tc; ++t) triParent[t] = t;
     auto findRoot = [&](u32 x) {
-        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        while (triParent[x] != x) { triParent[x] = triParent[triParent[x]]; x = triParent[x]; }
         return x;
     };
     auto unite = [&](u32 a, u32 b) {
         a = findRoot(a); b = findRoot(b);
-        if (a != b) parent[a] = b;
+        if (a != b) triParent[a] = b;
     };
 
-    for (size_t t = 0; t < tc; ++t) {
+    std::unordered_map<u64, u32> edgeOwner;
+    edgeOwner.reserve(tc * 3);
+    for (u32 t = 0; t < tc; ++t) {
         const u32 i0 = mesh.indices[t * 3 + 0];
         const u32 i1 = mesh.indices[t * 3 + 1];
         const u32 i2 = mesh.indices[t * 3 + 2];
-        if (i0 < nv && i1 < nv && i2 < nv) {
-            unite(i0, i1);
-            unite(i1, i2);
+        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+        const u32 ks[3] = {vertToPosUv[i0], vertToPosUv[i1], vertToPosUv[i2]};
+        for (int e = 0; e < 3; ++e) {
+            const u32 a = ks[e], b = ks[(e + 1) % 3];
+            if (a == b) continue;
+            const u64 ek = (static_cast<u64>(std::min(a, b)) << 32) | static_cast<u64>(std::max(a, b));
+            auto [it, ins] = edgeOwner.emplace(ek, t);
+            if (!ins) unite(t, it->second);
         }
     }
 
     std::unordered_map<u32, u32> rootToIsland;
-    for (size_t t = 0; t < tc; ++t) {
-        const u32 i0 = mesh.indices[t * 3 + 0];
-        if (i0 >= nv) continue;
-        const u32 r = findRoot(i0);
+    for (u32 t = 0; t < tc; ++t) {
+        const u32 r = findRoot(t);
         auto it = rootToIsland.find(r);
         u32 islIdx = 0;
         if (it == rootToIsland.end()) {
@@ -500,17 +521,16 @@ std::vector<UvIslandInfo> computeUvIslands(const CanonicalMesh& mesh) {
         } else {
             islIdx = it->second;
         }
-        out[islIdx].tris.push_back(static_cast<u32>(t));
+        out[islIdx].tris.push_back(t);
     }
 
-    std::vector<u8> seenV(nv, 0);
     for (auto& isl : out) {
+        std::unordered_set<u32> seenV;
         Vec2d sum{0.0, 0.0};
         for (u32 t : isl.tris) {
             for (int k = 0; k < 3; ++k) {
                 const u32 vi = mesh.indices[t * 3 + k];
-                if (vi < nv && !seenV[vi]) {
-                    seenV[vi] = 1;
+                if (vi < nv && seenV.insert(vi).second) {
                     isl.vertices.push_back(vi);
                     const Vec2f uv = mesh.uvs[vi];
                     isl.uvMin.x = std::min(isl.uvMin.x, uv.x); isl.uvMin.y = std::min(isl.uvMin.y, uv.y);
@@ -643,12 +663,37 @@ bool packUvIslands(CanonicalMesh& mesh, f32 margin) {
     }
     tryPackIslands(islands, order, lo, m);
 
+    // If two separate edge-disconnected islands share a vertex index at a kissing corner, split it before packing
+    std::vector<u8> claimed(mesh.positions.size(), 0u);
+    const bool hasNrm = (mesh.normals.size() == mesh.positions.size());
+    const bool hasEf  = (mesh.vertexEdgeFlags.size() == mesh.positions.size());
     for (size_t ii = 0; ii < infoList.size(); ++ii) {
         const auto& inf = infoList[ii];
         const auto& pk  = islands[ii];
+        std::unordered_map<u32, u32> splitMap;
         for (u32 vi : inf.vertices) {
-            const Vec2f rel = mesh.uvs[vi] - inf.uvMin;
-            mesh.uvs[vi] = {pk.packX + rel.x * lo, pk.packY + rel.y * lo};
+            u32 dstV = vi;
+            if (claimed[vi]) {
+                dstV = static_cast<u32>(mesh.positions.size());
+                mesh.positions.push_back(mesh.positions[vi]);
+                if (hasNrm) mesh.normals.push_back(mesh.normals[vi]);
+                mesh.uvs.push_back(mesh.uvs[vi]);
+                if (hasEf) mesh.vertexEdgeFlags.push_back(mesh.vertexEdgeFlags[vi]);
+                claimed.push_back(1u);
+                splitMap[vi] = dstV;
+            } else {
+                claimed[vi] = 1u;
+            }
+            const Vec2f rel = mesh.uvs[dstV] - inf.uvMin;
+            mesh.uvs[dstV] = {pk.packX + rel.x * lo, pk.packY + rel.y * lo};
+        }
+        if (!splitMap.empty()) {
+            for (u32 t : inf.tris) {
+                for (int k = 0; k < 3; ++k) {
+                    auto it = splitMap.find(mesh.indices[t * 3 + k]);
+                    if (it != splitMap.end()) mesh.indices[t * 3 + k] = it->second;
+                }
+            }
         }
     }
     mesh.hasAuthoredUv = true;

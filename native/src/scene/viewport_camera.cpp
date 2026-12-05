@@ -494,7 +494,8 @@ void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
         prevViewCameraRel_         = viewCameraRel_;
         prevProjReverseZ_          = projReverseZ_;
         prevViewProjCameraRel_     = viewProjCameraRel_;
-        prevCameraOffsetGpuOrigin_ = cameraOffsetGpuOrigin_;
+        // Always express previous camera offset in the CURRENT floating-origin sector (P1-13)!
+        prevCameraOffsetGpuOrigin_ = (prevPositionWorld_ - gpuOrigin).toFloat();
     }
 
     cameraOffsetGpuOrigin_ = (positionWorld_ - gpuOrigin).toFloat();
@@ -516,6 +517,7 @@ void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
         prevCameraOffsetGpuOrigin_ = cameraOffsetGpuOrigin_;
         hasPrev_ = true;
     }
+    prevPositionWorld_ = positionWorld_;
 
     extractFrustumPlanes();
 }

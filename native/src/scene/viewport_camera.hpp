@@ -186,6 +186,7 @@ private:
 
     Vec3f cameraOffsetGpuOrigin_{};
     Vec3f prevCameraOffsetGpuOrigin_{};
+    Vec3d prevPositionWorld_{0.0, 40.0, 90.0};
     bool  hasPrev_ = false;
 
     std::array<Vec4f, 6> frustumPlanes_{};

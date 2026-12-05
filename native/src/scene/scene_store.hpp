@@ -114,8 +114,11 @@ struct CameraParams {
     bool        realtime          = true;
     bool        realtimeDuringNav = true;
     f64         fovDeg            = 45.0;
-    std::string environment       = "default"; // "off" | "default" | "image"
-    std::string envImagePath;                  // Optional HDR/PNG/JPG equirectangular environment image path
+    f64         nearClip          = 0.05;
+    f64         farClip           = 10000.0;
+    std::string projection        = "perspective"; // "perspective" | "orthographic"
+    std::string environment       = "default";     // "off" | "default" | "image"
+    std::string envImagePath;                      // Optional HDR/PNG/JPG equirectangular environment image path
 };
 
 struct StockAssetParams {
@@ -238,6 +241,8 @@ struct ActiveSymmetryOccurrence {
     bool     active      = false;
 };
 
+static constexpr i32 kInvalidSiblingOrder = (-2147483647 - 1);
+
 struct EntityCreateDesc {
     std::string name;
     Guid128     guid{}; // Optional explicit 128-bit HASH GUID (auto-generated if invalid/zero)
@@ -253,6 +258,7 @@ struct EntityCreateDesc {
     u8          metallic8   = 20;
     u8          matType     = 0; // 0=PBR, 1=SmartGlass, 2=SmartSSS
     u8          flags       = kEntityVisible | kEntityEnabled;
+    i32         siblingOrder = kInvalidSiblingOrder;
 
     InstanceParams             instanceParams{};
     SymmetryParams             symmetryParams{};
@@ -289,6 +295,7 @@ struct EntitySnapshot {
     u8               metallic8   = 20;
     u8               matType     = 0;
     u8               flags       = kEntityVisible | kEntityEnabled;
+    i32              siblingOrder = kInvalidSiblingOrder;
 
     bool               hasInstance    = false;
     bool               hasSymmetry    = false;
@@ -448,12 +455,16 @@ class SceneClipboard {
 public:
     bool copySelected(const SceneStore& scene);
     std::vector<EntityId> paste(SceneStore& scene, bool recordUndo = true) const;
-    void clear() { entries_.clear(); }
+    void clear() {
+        entries_.clear();
+        frozenMaterials_.clear();
+    }
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
 
 private:
-    std::vector<EntitySnapshot> entries_;
+    std::vector<EntitySnapshot>              entries_;
+    std::unordered_map<u32, MaterialRecord>  frozenMaterials_;
 };
 
 class SceneStore {
@@ -598,6 +609,9 @@ public:
     bool applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& propertyPath, f64 value, bool boolVal);
     bool applySceneControlWidget(const SceneControlWidget& w);
     u32  evaluateSceneControlProgram(const SceneControlProgram& prog);
+    u32  evaluateSceneControlProgramWithUndo(const SceneControlProgram& prog,
+                                             const std::string& label = "Run Program",
+                                             const SceneControlProgram* beforeProgSnapshot = nullptr);
 
     // Keyframed Timeline & Animation System
     AnimationSystem&       animation() { return animation_; }
@@ -625,7 +639,15 @@ public:
                                const GpuSplinePatchFn& gpuPatchFn = {},
                                const cad::QuadPatchGpuSolveFn& quadPatchGpuFn = {},
                                JobSystem* jobs = nullptr);
+    struct AutoLodView {
+        Vec3d cameraWorldPos{};
+        f64   fovYRad          = 0.8;
+        f64   viewportHeightPx = 720.0;
+        bool  isOrtho          = false;
+        f64   orthoHeight      = 1.0;
+    };
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
+    bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views);
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
                            const GpuSplinePatchFn& gpuPatchFn = {});
 
@@ -640,7 +662,8 @@ public:
     bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true, bool recordUndo = true);
     bool                  reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bool placeAfter, bool recordUndo = true);
     i32                   siblingOrderOf(EntityId id) const;
-    bool                  hasCustomSiblingOrder() const { return !siblingOrder_.empty(); }
+    bool                  hasCustomSiblingOrder() const { return hasCustomSiblingOrder_; }
+    std::vector<Guid128>  orderedGuids() const;
     EntityId              groupSelected(const std::string& name = "Group", bool recordUndo = true);
     u32                   ungroupSelected(bool recordUndo = true);
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true);
@@ -696,6 +719,8 @@ public:
     const std::vector<TextureAssetRecord>& textureAssets() const { return textureAssets_; }
     u64                                    materialRevision() const { return materialRevision_; }
     void                                   bumpMaterialRevision() { ++materialRevision_; }
+    u64                                    meshPaletteRevision() const { return meshPaletteRevision_; }
+    void                                   setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) { canonicalMeshesMut_ = meshes; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
     void commitTransformDelta(TransformDeltaEntry&& entry);
@@ -914,16 +939,20 @@ private:
 
     ActiveSymmetryOccurrence         activeSymOcc_{};
     std::vector<EvaluatedOccurrence> lastEvaluatedOccurrences_;
-    std::unordered_map<u32, i32>     siblingOrder_;
+    std::vector<i32>                 siblingOrders_;
+    i32                              nextSiblingOrder_      = 16;
+    bool                             hasCustomSiblingOrder_ = false;
 
     // Non-destructive Isolate Mode (never mutates kEntityVisible or Undo history!)
     bool                    isolated_ = false;
     std::unordered_set<u32> isolatedEntityRaw_;
 
-    u64 structureRevision_  = 1;
-    u64 transformRevision_  = 1;
-    u64 visibilityRevision_ = 1;
-    u64 lightRevision_      = 1;
+    u64 structureRevision_   = 1;
+    u64 transformRevision_   = 1;
+    u64 visibilityRevision_  = 1;
+    u64 lightRevision_       = 1;
+    u64 meshPaletteRevision_ = 1;
+    std::vector<CanonicalMesh>* canonicalMeshesMut_ = nullptr;
 
     std::vector<HistoryEntry> undoStack_;
     std::vector<HistoryEntry> redoStack_;

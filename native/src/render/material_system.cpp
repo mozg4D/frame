@@ -11,10 +11,38 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <unordered_set>
 
 namespace frame::render {
 
 namespace {
+
+u64 computeAssetContentHash(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
+    u64 h = 14695981039346656037ull;
+    auto mix = [&](const u8* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) { h ^= static_cast<u64>(p[i]); h *= 1099511628211ull; }
+    };
+    if (!asset.encodedBytes.empty()) {
+        const u8 tag = 1u;
+        mix(&tag, 1u);
+        mix(asset.encodedBytes.data(), asset.encodedBytes.size());
+    } else if (!asset.path.empty()) {
+        const u8 tag = 2u;
+        mix(&tag, 1u);
+        mix(reinterpret_cast<const u8*>(asset.path.data()), asset.path.size());
+        std::filesystem::path p(asset.path);
+        if (p.is_relative() && !assetBaseDir.empty()) p = assetBaseDir / p;
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(p, ec);
+        if (!ec) mix(reinterpret_cast<const u8*>(&sz), sizeof(sz));
+        const auto mt = std::filesystem::last_write_time(p, ec);
+        if (!ec) {
+            const auto ticks = mt.time_since_epoch().count();
+            mix(reinterpret_cast<const u8*>(&ticks), sizeof(ticks));
+        }
+    }
+    return h;
+}
 
 u32 calcMipLevels(u32 w, u32 h) {
     u32 m = 1;
@@ -675,11 +703,13 @@ void MaterialSystem::clearTextures() {
         ctx_->destroyTexture(tex);
     }
     texturesByGuid_.clear();
+    textureHashByGuid_.clear();
     textureAlphaKindByGuid_.clear();
     for (auto& [uid, tex] : derivedNormalsByGuid_) {
         ctx_->destroyTexture(tex);
     }
     derivedNormalsByGuid_.clear();
+    derivedNormalHashByGuid_.clear();
     syncedRevision_ = 0;
 }
 
@@ -752,8 +782,16 @@ bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
 
 u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
     if (!ctx_) return kInvalidU32;
+    const u64 contentHash = computeAssetContentHash(asset, assetBaseDir);
     if (auto it = derivedNormalsByGuid_.find(asset.uid); it != derivedNormalsByGuid_.end()) {
-        return it->second.srvIndex;
+        auto hit = derivedNormalHashByGuid_.find(asset.uid);
+        if (hit != derivedNormalHashByGuid_.end() && hit->second == contentHash) {
+            return it->second.srvIndex;
+        }
+        ctx_->waitIdle();
+        ctx_->destroyTexture(it->second);
+        derivedNormalsByGuid_.erase(it);
+        derivedNormalHashByGuid_.erase(asset.uid);
     }
 
     DecodedImageRgba8 colorImg{};
@@ -792,13 +830,29 @@ u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset,
 
     const u32 srvIdx = tex.srvIndex;
     derivedNormalsByGuid_.emplace(asset.uid, std::move(tex));
+    derivedNormalHashByGuid_[asset.uid] = contentHash;
     return srvIdx;
 }
 
 u32 MaterialSystem::ensureTextureUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
     if (!ctx_) return kInvalidU32;
+    const u64 contentHash = computeAssetContentHash(asset, assetBaseDir);
     if (auto it = texturesByGuid_.find(asset.uid); it != texturesByGuid_.end()) {
-        return it->second.srvIndex;
+        auto hit = textureHashByGuid_.find(asset.uid);
+        if (hit != textureHashByGuid_.end() && hit->second == contentHash) {
+            return it->second.srvIndex;
+        }
+        // P1-17: Content replaced under existing GUID -> retire stale color & derived normal jointly!
+        ctx_->waitIdle();
+        ctx_->destroyTexture(it->second);
+        texturesByGuid_.erase(it);
+        textureHashByGuid_.erase(asset.uid);
+        textureAlphaKindByGuid_.erase(asset.uid);
+        if (auto dit = derivedNormalsByGuid_.find(asset.uid); dit != derivedNormalsByGuid_.end()) {
+            ctx_->destroyTexture(dit->second);
+            derivedNormalsByGuid_.erase(dit);
+            derivedNormalHashByGuid_.erase(asset.uid);
+        }
     }
 
     DecodedImageRgba8 decoded{};
@@ -865,6 +919,7 @@ u32 MaterialSystem::ensureTextureUploaded(const TextureAssetRecord& asset, const
 
     const u32 srvIdx = tex.srvIndex;
     texturesByGuid_.emplace(asset.uid, std::move(tex));
+    textureHashByGuid_[asset.uid] = contentHash;
     return srvIdx;
 }
 
@@ -941,6 +996,35 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
     if (rev == syncedRevision_) return;
 
     const auto& assets = scene.textureAssets();
+    // P1-18: Retire GPU cache entries whose TextureAssetRecord was pruned from SceneStore
+    std::unordered_set<Guid128, Guid128Hash> liveUids;
+    liveUids.reserve(assets.size());
+    for (const auto& a : assets) liveUids.insert(a.uid);
+
+    std::vector<Guid128> staleUids;
+    for (const auto& [uid, _] : texturesByGuid_) {
+        if (!liveUids.contains(uid)) staleUids.push_back(uid);
+    }
+    for (const auto& [uid, _] : derivedNormalsByGuid_) {
+        if (!liveUids.contains(uid)) staleUids.push_back(uid);
+    }
+    if (!staleUids.empty()) {
+        ctx_->waitIdle();
+        for (const Guid128& uid : staleUids) {
+            if (auto it = texturesByGuid_.find(uid); it != texturesByGuid_.end()) {
+                ctx_->destroyTexture(it->second);
+                texturesByGuid_.erase(it);
+            }
+            textureHashByGuid_.erase(uid);
+            textureAlphaKindByGuid_.erase(uid);
+            if (auto dit = derivedNormalsByGuid_.find(uid); dit != derivedNormalsByGuid_.end()) {
+                ctx_->destroyTexture(dit->second);
+                derivedNormalsByGuid_.erase(dit);
+            }
+            derivedNormalHashByGuid_.erase(uid);
+        }
+    }
+
     std::vector<u32> assetSrvs(assets.size(), kInvalidU32);
     for (size_t i = 0; i < assets.size(); ++i) {
         assetSrvs[i] = ensureTextureUploaded(assets[i], assetBaseDir);

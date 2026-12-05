@@ -78,8 +78,8 @@ CanonicalMesh makeTube(f32 outerR, f32 innerR, f32 height, u32 segs) {
     m.name = "Tube";
     m.hasAuthoredUv = true;
     segs = std::max(segs, 6u);
-    const f32 rOut = std::max(outerR, 0.02f);
-    const f32 rIn  = std::clamp(innerR, 0.005f, rOut * 0.96f);
+    const f32 rOut = std::max(outerR, 1e-9f);
+    const f32 rIn  = std::clamp(innerR, 0.5e-9f, rOut * 0.99f);
     const f32 hy   = height * 0.5f;
 
     // Outer wall

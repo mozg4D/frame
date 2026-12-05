@@ -73,6 +73,185 @@ std::string toLowerCopy(std::string_view s) {
     return out;
 }
 
+// Lightweight WASM-clean JSON DOM parser for strict validation & canonical signatures
+struct SimpleJson {
+    enum class K : u8 { Null, Bool, Num, Str, Arr, Obj };
+    K k = K::Null;
+    bool b = false;
+    f64  n = 0.0;
+    std::string s;
+    std::vector<SimpleJson> a;
+    std::vector<std::pair<std::string, SimpleJson>> o;
+
+    const SimpleJson* find(std::string_view key) const {
+        if (k != K::Obj) return nullptr;
+        for (const auto& kv : o) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    bool asExactInt(i64& out) const {
+        if (k != K::Num || !std::isfinite(n)) return false;
+        const f64 r = std::round(n);
+        if (std::abs(n - r) > 1e-9 || r < -9e15 || r > 9e15) return false;
+        out = static_cast<i64>(r);
+        return true;
+    }
+};
+
+bool parseSimpleJson(std::string_view src, SimpleJson& outRoot) {
+    size_t pos = 0;
+    auto ws = [&]() { while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos; };
+    auto parseStr = [&](std::string& out) -> bool {
+        ws();
+        if (pos >= src.size() || src[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < src.size()) {
+            char c = src[pos++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos >= src.size()) return false;
+                char e = src[pos++];
+                switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (pos + 4 > src.size()) return false;
+                    out.push_back('\\'); out.push_back('u');
+                    out.append(src.substr(pos, 4));
+                    pos += 4;
+                    break;
+                }
+                default: return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    };
+    auto parseVal = [&](auto& self, SimpleJson& out, int depth) -> bool {
+        if (depth > 32) return false;
+        ws();
+        if (pos >= src.size()) return false;
+        const char c = src[pos];
+        if (c == '"') { out.k = SimpleJson::K::Str; return parseStr(out.s); }
+        if (c == '{') {
+            ++pos; out.k = SimpleJson::K::Obj; ws();
+            if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
+            while (pos < src.size()) {
+                std::string key;
+                if (!parseStr(key)) return false;
+                ws();
+                if (pos >= src.size() || src[pos] != ':') return false;
+                ++pos;
+                SimpleJson v{};
+                if (!self(self, v, depth + 1)) return false;
+                out.o.emplace_back(std::move(key), std::move(v));
+                ws();
+                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
+                if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++pos; out.k = SimpleJson::K::Arr; ws();
+            if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
+            while (pos < src.size()) {
+                SimpleJson v{};
+                if (!self(self, v, depth + 1)) return false;
+                out.a.push_back(std::move(v));
+                ws();
+                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
+                if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (src.substr(pos, 4) == "true")  { pos += 4; out.k = SimpleJson::K::Bool; out.b = true;  return true; }
+        if (src.substr(pos, 5) == "false") { pos += 5; out.k = SimpleJson::K::Bool; out.b = false; return true; }
+        if (src.substr(pos, 4) == "null")  { pos += 4; out.k = SimpleJson::K::Null; return true; }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            const size_t st = pos;
+            if (src[pos] == '-') ++pos;
+            while (pos < src.size() && (std::isdigit(static_cast<unsigned char>(src[pos])) || src[pos] == '.' || src[pos] == 'e' || src[pos] == 'E' || src[pos] == '+' || src[pos] == '-')) ++pos;
+            out.k = SimpleJson::K::Num;
+            const std::string tok(src.substr(st, pos - st));
+            char* ep = nullptr;
+            const f64 dv = std::strtod(tok.c_str(), &ep);
+            if (!ep || ep != tok.c_str() + tok.size() || !std::isfinite(dv)) return false;
+            out.n = dv;
+            std::ostringstream no;
+            no.precision(std::numeric_limits<f64>::max_digits10);
+            no << dv;
+            out.s = no.str();
+            return true;
+        }
+        return false;
+    };
+    outRoot = SimpleJson{};
+    ws();
+    if (src.empty() || !parseVal(parseVal, outRoot, 0)) return false;
+    ws();
+    return pos == src.size();
+}
+
+// Canonical key-sorted JSON serializer for semantic idempotency signatures (P03, WASM-clean)
+std::string canonicalizeJsonText(std::string_view src) {
+    if (src.empty()) return "";
+    SimpleJson root{};
+    if (!parseSimpleJson(src, root)) return std::string(src);
+    auto serialize = [](auto& self, const SimpleJson& v, std::ostringstream& oss) -> void {
+        switch (v.k) {
+        case SimpleJson::K::Null: oss << "null"; break;
+        case SimpleJson::K::Bool: oss << (v.b ? "true" : "false"); break;
+        case SimpleJson::K::Num:  oss << v.s; break;
+        case SimpleJson::K::Str:  oss << jsonEscapeStr(v.s); break;
+        case SimpleJson::K::Arr:
+            oss << "[";
+            for (size_t i = 0; i < v.a.size(); ++i) { if (i > 0) oss << ","; self(self, v.a[i], oss); }
+            oss << "]";
+            break;
+        case SimpleJson::K::Obj: {
+            std::vector<size_t> idx(v.o.size());
+            for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+            std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return v.o[a].first < v.o[b].first; });
+            oss << "{";
+            for (size_t i = 0; i < idx.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << jsonEscapeStr(v.o[idx[i]].first) << ":";
+                self(self, v.o[idx[i]].second, oss);
+            }
+            oss << "}";
+            break;
+        }
+        }
+    };
+    std::ostringstream oss;
+    serialize(serialize, root, oss);
+    return oss.str();
+}
+
+size_t utf8ByteOffsetToUtf16(std::string_view s, size_t bytePos) {
+    size_t u16 = 0;
+    const size_t lim = std::min(bytePos, s.size());
+    for (size_t i = 0; i < lim;) {
+        const u8 c = static_cast<u8>(s[i]);
+        if (c < 0x80u) { i += 1; u16 += 1; }
+        else if ((c & 0xE0u) == 0xC0u) { i += 2; u16 += 1; }
+        else if ((c & 0xF0u) == 0xE0u) { i += 3; u16 += 1; }
+        else if ((c & 0xF8u) == 0xF0u) { i += 4; u16 += 2; }
+        else { i += 1; u16 += 1; }
+    }
+    return u16;
+}
+
 std::string sha256Hex(const u8* data, size_t len) {
     static constexpr u32 kK[64] = {
         0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
@@ -363,6 +542,24 @@ bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj,
             return false;
         }
     }
+    if (t == "boolean") {
+        SimpleJson obj{};
+        if (parseSimpleJson(pj, obj) && obj.k == SimpleJson::K::Obj) {
+            const SimpleJson* opV = obj.find("op");
+            if (!opV) opV = obj.find("operation");
+            if (opV) {
+                if (opV->k != SimpleJson::K::Str) {
+                    outErr = "Boolean op must be one of union|subtract|intersect";
+                    return false;
+                }
+                const std::string lo = toLowerCopy(opV->s);
+                if (lo != "union" && lo != "subtract" && lo != "intersect") {
+                    outErr = "Invalid boolean operation '" + opV->s + "' (expected union|subtract|intersect)";
+                    return false;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -609,7 +806,8 @@ struct FrameAiSessionState {
     std::string                              selectionMode    = "object";
     std::vector<std::string>                 selectedComponents;
     bool                                     curvesVisible    = false;
-    std::string                              curvesMode       = "1d";
+    std::string                              curvesMode       = "time";
+    std::vector<u32>                         curvesAxes;
     bool                                     uvWindowOpen     = false;
     bool                                     renderRunning    = false;
     u32                                      renderSamples    = 64;
@@ -721,7 +919,38 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return scene.selectedEntity();
     };
 
-    auto commitMeshUndo = [&scene, meshes](EntityId id, u32 mi, CanonicalMesh before, const std::string& label) {
+    struct CompSelSnap {
+        std::vector<Guid128>     owners;
+        std::string              mode;
+        std::vector<std::string> components;
+    };
+    auto captureCompSel = [&scene, state]() -> CompSelSnap {
+        CompSelSnap s{};
+        for (EntityId eid : scene.selectedEntities()) {
+            if (eid.isValid() && scene.isAlive(eid)) s.owners.push_back(scene.guids()[scene.toDense(eid)]);
+        }
+        s.mode = state->selectionMode;
+        s.components = state->selectedComponents;
+        return s;
+    };
+    auto restoreCompSel = [&scene, state](const CompSelSnap& s) {
+        std::vector<EntityId> ids;
+        ids.reserve(s.owners.size());
+        for (const Guid128& og : s.owners) {
+            const EntityId eid = scene.findByGuid(og);
+            if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+        }
+        scene.setSelection(ids);
+        state->selectionMode = s.mode;
+        state->selectedComponents = s.components;
+    };
+
+    auto commitMeshUndo = [&scene, meshes, restoreCompSel](EntityId id,
+                                                           u32 mi,
+                                                           CanonicalMesh before,
+                                                           const std::string& label,
+                                                           std::optional<CompSelSnap> beforeSel = std::nullopt,
+                                                           std::optional<CompSelSnap> afterSel = std::nullopt) {
         if (!meshes || mi >= meshes->size()) return;
         CanonicalMesh after = (*meshes)[mi];
         HistoryEntry he{};
@@ -730,19 +959,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         op.approxBytes = (before.positions.size() + after.positions.size()) * sizeof(Vec3f) +
                          (before.indices.size() + after.indices.size()) * sizeof(u32) + 256u;
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
-        op.undoFn = [&scene, meshes, mi, g, b = std::move(before)]() {
+        op.undoFn = [&scene, meshes, restoreCompSel, mi, g, b = std::move(before), bSel = std::move(beforeSel)]() {
             if (mi < meshes->size()) {
                 (*meshes)[mi] = b;
                 const EntityId eid = scene.findByGuid(g);
                 if (eid.isValid() && scene.isAlive(eid)) scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
             }
+            if (bSel) restoreCompSel(*bSel);
         };
-        op.redoFn = [&scene, meshes, mi, g, a = std::move(after)]() {
+        op.redoFn = [&scene, meshes, restoreCompSel, mi, g, a = std::move(after), aSel = std::move(afterSel)]() {
             if (mi < meshes->size()) {
                 (*meshes)[mi] = a;
                 const EntityId eid = scene.findByGuid(g);
                 if (eid.isValid() && scene.isAlive(eid)) scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
             }
+            if (aSel) restoreCompSel(*aSel);
         };
         he.ops.push_back(std::move(op));
         scene.commitHistory(std::move(he));
@@ -817,8 +1048,122 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 "\"splines\":[\"spline\",\"circle\",\"square\",\"polyhedron\",\"text\",\"helix\",\"gear\",\"pulley\",\"arc\",\"hole\"],"
                 "\"generators\":[\"splinePatch\",\"extrude\",\"lathe\",\"sweep\",\"boolean\",\"unite\",\"group\",\"instance\",\"symmetry\",\"cloner\",\"fileInstance\"],"
                 "\"scene\":[\"light\",\"pointLight\",\"camera\",\"target\"],"
-                "\"plants\":[\"oak\",\"spruce\",\"pine\",\"birch\",\"palm\",\"willow\",\"bush\",\"fern\",\"grass\",\"daisy\",\"poppy\",\"lavender\",\"iris\",\"bamboo\",\"cactus\",\"ivy\"],"
+                "\"plants\":[\"oak\",\"spruce\",\"pine\",\"birch\",\"palm\",\"willow\",\"bush\",\"fern\",\"grass\",\"daisy\",\"poppy\",\"lavender\",\"iris\",\"poplar\",\"shrub\",\"tall-grass\"],"
                 "\"stock\":[\"car\",\"human\"]}"};
+        });
+
+    bus.registerCommand(
+        {"stock.create", "Create a stock Car or Human asset loaded from models/",
+         {{"type", ArgType::String, true}, {"name", ArgType::String, false},
+          {"preset", ArgType::String, false}, {"pose", ArgType::String, false}}},
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+            const std::string kind = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
+            if (kind != "car" && kind != "human") {
+                return {false, "Unknown stock asset type (expected car|human): " + kind};
+            }
+            StockAssetParams sap{};
+            sap.kind = kind;
+            std::string relAsset = "models/car.hash";
+            if (kind == "human") {
+                std::string gender = "female";
+                std::string pose   = "standing";
+                if (const auto* pr = CommandBus::getArg<std::string>(args, "preset")) {
+                    const std::string g = toLowerCopy(*pr);
+                    if (g == "man" || g == "male") gender = "male";
+                    else if (g == "woman" || g == "female") gender = "female";
+                }
+                if (const auto* po = CommandBus::getArg<std::string>(args, "pose")) {
+                    const std::string ps = toLowerCopy(*po);
+                    if (ps == "sit" || ps == "sitting") pose = "sitting";
+                    else if (ps == "walk" || ps == "walking") pose = "walking";
+                    else pose = "standing";
+                }
+                sap.preset = gender;
+                sap.pose   = pose;
+                relAsset   = "models/human-" + gender + "-1-" + pose + ".hash";
+            } else {
+                sap.preset = CommandBus::getArg<std::string>(args, "preset")
+                                 ? *CommandBus::getArg<std::string>(args, "preset")
+                                 : "blue";
+            }
+
+            const std::filesystem::path candidates[] = {
+                pathFromUtf8(relAsset),
+                std::filesystem::path("..") / pathFromUtf8(relAsset),
+                std::filesystem::path("../..") / pathFromUtf8(relAsset)
+            };
+            std::filesystem::path foundPath;
+            for (const auto& c : candidates) {
+                std::error_code ec;
+                if (std::filesystem::exists(c, ec)) { foundPath = c; break; }
+            }
+            if (foundPath.empty()) {
+                return {false, "Stock asset file not found: " + relAsset};
+            }
+
+            hash::HashDocument stockDoc{};
+            std::string err;
+            if (!hash::loadHashFile(foundPath, stockDoc, &err) || stockDoc.objects.empty()) {
+                return {false, err.empty() ? ("Failed to load stock asset: " + relAsset) : err};
+            }
+
+            SceneStore tmpScene;
+            std::vector<CanonicalMesh> tmpMeshes;
+            JobSystem jobs(2);
+            hash::HashImportResult ir{};
+            if (!hash::importHashToScene(stockDoc, tmpScene, tmpMeshes, jobs, ir, 0.001, nullptr)) {
+                return {false, "Failed to import stock asset: " + relAsset};
+            }
+            tmpScene.evaluateHierarchy(jobs);
+
+            // Deduplicate imported stock materials into scene
+            std::vector<u32> matRemap(tmpScene.materials().size(), kInvalidU32);
+            for (size_t mi = 0; mi < tmpScene.materials().size(); ++mi) {
+                const auto& sm = tmpScene.materials()[mi];
+                const u32 existing = scene.findMaterialByGuid(sm.uid);
+                if (existing != kInvalidU32) matRemap[mi] = existing;
+                else                         matRemap[mi] = scene.addMaterial(sm);
+            }
+            for (auto& tm : tmpMeshes) {
+                for (u32& p : tm.materialPalette) {
+                    if (p < matRemap.size() && matRemap[p] != kInvalidU32) p = matRemap[p];
+                }
+            }
+
+            std::vector<EvaluatedOccurrence> occs;
+            tmpScene.collectEvaluatedOccurrences(occs, false);
+            std::vector<mesh_edit::ConnectSource> srcs;
+            srcs.reserve(occs.size());
+            for (const auto& o : occs) {
+                if (o.meshIndex < tmpMeshes.size() && !tmpMeshes[o.meshIndex].indices.empty()) {
+                    u32 dstMat = kInvalidU32;
+                    if (o.materialId < matRemap.size()) dstMat = matRemap[o.materialId];
+                    srcs.push_back({&tmpMeshes[o.meshIndex], o.world, dstMat});
+                }
+            }
+            CanonicalMesh combined{};
+            if (srcs.empty() || !mesh_edit::connectMeshes(srcs, combined) || combined.indices.empty()) {
+                return {false, "Stock asset contained no geometry: " + relAsset};
+            }
+            const std::string displayName =
+                (CommandBus::getArg<std::string>(args, "name") && !CommandBus::getArg<std::string>(args, "name")->empty())
+                    ? *CommandBus::getArg<std::string>(args, "name")
+                    : (kind == "human" ? "Human" : "Car");
+            combined.name = displayName;
+
+            EntityCreateDesc d{};
+            d.name             = displayName;
+            d.kind             = EntityKind::StockAsset;
+            d.stockAssetParams = std::move(sap);
+            d.localSphere      = combined.sphere;
+            d.flags            = kEntityVisible | kEntityEnabled;
+            if (meshes) {
+                d.meshIndex = static_cast<u32>(meshes->size());
+                meshes->push_back(std::move(combined));
+            }
+            const EntityId id = scene.createEntityWithUndo(d, "Create " + displayName);
+            scene.selectSingle(id);
+            return {true, "Created stock " + kind + " (" + displayName + ")", id};
         });
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
@@ -1071,7 +1416,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.create", "Create any Frame scene object by canonical type name in ONE Undo transaction",
          {{"type", ArgType::String, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"inputs", ArgType::EntityList, false}, {"params", ArgType::Any, false}}},
-        [&bus, &scene, meshes, applyCanonicalParamsJson](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, meshes, state, applyCanonicalParamsJson](const CommandArgs& args) -> CommandResult {
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
             const std::string* paramsJson = CommandBus::getArg<std::string>(args, "params");
             const std::string pView = paramsJson ? *paramsJson : std::string{};
@@ -1170,6 +1515,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     a["path"] = fileP;
                     if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) a["name"] = *nm;
                     res = bus.dispatch("scene.createFileInstance", a);
+                    if (res.ok && meshes) {
+                        JobSystem jobs(2);
+                        std::vector<u32> changedMeshes;
+                        const std::filesystem::path baseDir = state->currentFilePath.empty()
+                                                                  ? std::filesystem::path{}
+                                                                  : pathFromUtf8(state->currentFilePath).parent_path();
+                        state->fileMgr.syncExternalInstances(scene, *meshes, jobs, baseDir, false, changedMeshes);
+                    }
                 } else {
                     res = bus.dispatch("scene.createInstance", {});
                 }
@@ -1180,6 +1533,22 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 a["path"] = pth;
                 if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) a["name"] = *nm;
                 res = bus.dispatch("scene.createFileInstance", a);
+                if (res.ok && meshes) {
+                    JobSystem jobs(2);
+                    std::vector<u32> changedMeshes;
+                    const std::filesystem::path baseDir = state->currentFilePath.empty()
+                                                              ? std::filesystem::path{}
+                                                              : pathFromUtf8(state->currentFilePath).parent_path();
+                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, baseDir, false, changedMeshes);
+                }
+            } else if (t == "car" || t == "human") {
+                CommandArgs a;
+                a["type"] = t;
+                if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) a["name"] = *nm;
+                std::string pr, po;
+                if (extractJsonStringField(pView, "preset", pr) || extractJsonStringField(pView, "color preset", pr)) a["preset"] = pr;
+                if (extractJsonStringField(pView, "pose", po)) a["pose"] = po;
+                res = bus.dispatch("stock.create", a);
             } else if (t == "symmetry") {
                 res = bus.dispatch("scene.createSymmetry", {});
             } else if (t == "cloner") {
@@ -1392,6 +1761,43 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     return {false, "Invalid parent or cycle"};
                 }
                 afterPar = *p;
+            }
+            if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); pj && !pj->empty()) {
+                SimpleJson pobj{};
+                if (!parseSimpleJson(*pj, pobj) || pobj.k != SimpleJson::K::Obj) {
+                    return {false, "params must be a JSON object"};
+                }
+                if (kind == EntityKind::Boolean) {
+                    const SimpleJson* opV = pobj.find("op");
+                    if (!opV) opV = pobj.find("operation");
+                    if (opV) {
+                        if (opV->k != SimpleJson::K::Str) return {false, "Invalid boolean operation"};
+                        const std::string lo = toLowerCopy(opV->s);
+                        if (lo != "union" && lo != "subtract" && lo != "intersect") {
+                            return {false, "Invalid boolean operation: " + opV->s};
+                        }
+                    }
+                } else if (kind == EntityKind::Target) {
+                    if (const SimpleJson* objV = pobj.find("object"); objV && objV->k == SimpleJson::K::Str && !objV->s.empty() && objV->s != "Drop object") {
+                        Guid128 refG{};
+                        if (auto parsedG = Guid128::fromHex(objV->s)) {
+                            refG = *parsedG;
+                        } else {
+                            for (u32 k = 0; k < scene.count(); ++k) {
+                                if (scene.names()[k] == objV->s) { refG = scene.guids()[k]; break; }
+                            }
+                        }
+                        if (refG == g) {
+                            return {false, "Target cannot reference itself (cycle rejected)"};
+                        }
+                        const EntityId targetE = refG.isValid() ? scene.findByGuid(refG) : EntityId::invalid();
+                        if (targetE.isValid() && scene.isAlive(targetE)) {
+                            if (scene.isAncestorOf(id, targetE) || scene.isAncestorOf(targetE, id)) {
+                                return {false, "Target reference would create a hierarchy cycle"};
+                            }
+                        }
+                    }
+                }
             }
 
             if (afterName != beforeName) scene.setName(id, afterName);
@@ -1752,14 +2158,22 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return {false, "Select >=2 meshes or a generator to connect"};
             }
             if (!meshes) return {false, "Mesh store unavailable"};
+            for (EntityId id : list) {
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            }
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
             const Mat4d baseInv = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(list[0])]);
             std::vector<mesh_edit::ConnectSource> srcs;
+            std::vector<EntityId> consumedIds;
+            std::unordered_set<u32> consumedSet;
             for (EntityId id : list) {
-                if (!scene.isAlive(id)) continue;
+                if (!scene.isAlive(id) || !consumedSet.insert(id.raw).second) continue;
                 const u32 sl = scene.toDense(id);
                 const u32 mi = scene.meshIndices()[sl];
                 if (mi >= meshes->size()) continue;
                 srcs.push_back({&(*meshes)[mi], Mat4d::mulAffine(baseInv, scene.worldTransforms()[sl]), scene.materialIds()[sl]});
+                consumedIds.push_back(id);
             }
             if (srcs.size() < 2) return {false, "Need at least 2 meshes to connect"};
             CanonicalMesh combined{};
@@ -1775,7 +2189,39 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             d.meshIndex = newMi;
             d.localSphere = sph;
             d.materialId = scene.materialIds()[scene.toDense(list[0])];
-            const EntityId nid = scene.createEntityWithUndo(d, "Connect Meshes");
+
+            // Determine ordinary independent sources with no external dependants (AGENTS.md Connect contract)
+            std::unordered_set<Guid128, Guid128Hash> externallyReferenced;
+            for (u32 i = 0; i < scene.count(); ++i) {
+                const EntityId eid = scene.entityIds()[i];
+                if (consumedSet.contains(eid.raw)) continue;
+                const EntityId par = scene.parentOf(eid);
+                if (par.isValid() && consumedSet.contains(par.raw)) {
+                    externallyReferenced.insert(scene.guids()[scene.toDense(par)]);
+                }
+                if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) externallyReferenced.insert(ip->sourceGuid);
+                if (const auto* tp = scene.targetParams(eid); tp && tp->targetGuid.isValid()) externallyReferenced.insert(tp->targetGuid);
+                if (const auto* cp = scene.clonerParams(eid); cp && cp->targetGuid.isValid()) externallyReferenced.insert(cp->targetGuid);
+                if (const auto* pt = scene.physicsTag(eid)) {
+                    for (const auto& cg : pt->colliderEntityGuids) if (cg.isValid()) externallyReferenced.insert(cg);
+                }
+            }
+
+            HistoryEntry he{};
+            he.label = "Connect Meshes";
+            const EntityId nid = scene.createEntity(d);
+            he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+            for (EntityId srcId : consumedIds) {
+                if (!scene.isAlive(srcId)) continue;
+                const u32 sl = scene.toDense(srcId);
+                if (scene.kinds()[sl] != EntityKind::Mesh) continue;
+                if (externallyReferenced.contains(scene.guids()[sl])) continue;
+                HistoryEntityDeleteOp delOp{};
+                delOp.snap = scene.snapshotEntity(srcId);
+                scene.destroyEntity(srcId);
+                he.ops.push_back(std::move(delOp));
+            }
+            scene.commitHistory(std::move(he));
             scene.selectSingle(nid);
             return {true, "Connected " + std::to_string(srcs.size()) + " meshes", nid};
         });
@@ -2021,7 +2467,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 ok = io::loadExtraFormatFile(fp, scene, mv, jobs, ir, false, 0.001, &err);
             }
             if (!ok) return {false, err.empty() ? ("Failed to open " + p) : err};
-            if (meshes) scene.setSurfaceClonerMeshes(*meshes);
+            if (meshes) {
+                state->fileMgr.setRootScenePath(fp);
+                std::vector<u32> changedMeshes;
+                state->fileMgr.syncExternalInstances(scene, *meshes, jobs, fp.parent_path(), false, changedMeshes);
+                scene.evaluateHierarchy(jobs);
+                scene.setSurfaceClonerMeshes(*meshes);
+            }
             state->currentFilePath  = p;
             state->externalModified = false;
             state->collabDocId    = scene.allocateFreshGuid().toHex();
@@ -2072,9 +2524,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         std::vector<u8> bytes;
         const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
         if (!hash::exportSceneToHash(scene, ms, bytes, 1000.0, true)) return {false, "HASH export failed"};
-        std::ofstream ofs(pathFromUtf8(p), std::ios::binary);
-        if (!ofs.is_open()) return {false, "Failed to write file: " + p};
-        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        {
+            std::ofstream ofs(pathFromUtf8(p), std::ios::binary);
+            if (!ofs.is_open()) return {false, "Failed to write file: " + p};
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            ofs.flush();
+            if (!ofs.good()) return {false, "Failed to write file: " + p};
+        }
         state->currentFilePath  = p;
         state->externalModified = false;
         state->fileMgr.noteRootDocumentEvent(pathFromUtf8(p), "saved", scene);
@@ -2116,6 +2572,28 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             std::string fmt = CommandBus::getArg<std::string>(args, "format") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "format")) : "hash";
             if (!fmt.empty() && fmt[0] == '.') fmt.erase(0, 1);
             if (fmt.empty()) fmt = "hash";
+            // Ensure any uncached external FileInstances are resolved before export (P14)!
+            if (meshes && fmt != "hash") {
+                bool hasUnresolved = false;
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    if (scene.kinds()[i] == EntityKind::Instance && scene.meshIndices()[i] == kInvalidU32) {
+                        if (const auto* ip = scene.instanceParams(scene.entityIds()[i]); ip && !ip->externalFile.empty() && !ip->sourceGuid.isValid()) {
+                            hasUnresolved = true; break;
+                        }
+                    }
+                }
+                if (hasUnresolved) {
+                    const bool wasDirty = state->fileMgr.isLocalDirty(scene);
+                    JobSystem jobs(2);
+                    std::vector<u32> changedMeshes;
+                    const std::filesystem::path baseDir = state->currentFilePath.empty()
+                                                              ? std::filesystem::path{}
+                                                              : pathFromUtf8(state->currentFilePath).parent_path();
+                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, baseDir, false, changedMeshes);
+                    scene.evaluateHierarchy(jobs);
+                    if (!wasDirty) state->fileMgr.refreshLocalSavedRev(scene);
+                }
+            }
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
             std::vector<u8> bytes;
             bool ok = false;
@@ -2232,8 +2710,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.reload", "Reload current root file from disk",
          {{"baseVersion", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [&bus, state](const CommandArgs&) -> CommandResult {
+        [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
             if (state->currentFilePath.empty()) return {false, "No open file to reload"};
+            const std::string& reqBase = *CommandBus::getArg<std::string>(args, "baseVersion");
+            const std::string& reqVer  = *CommandBus::getArg<std::string>(args, "version");
+            const std::filesystem::path rp = pathFromUtf8(state->currentFilePath);
+            state->fileMgr.pollProjectChanges(scene, rp);
+            if (reqBase != state->fileMgr.rootBaseSignature()) {
+                return {false, "CONFLICT: Stale baseVersion token; reread scene.file before reloading"};
+            }
+            if (reqVer != state->fileMgr.rootDiskSignature()) {
+                return {false, "CONFLICT: Stale version token; reread scene.file.changes before reloading"};
+            }
             return bus.dispatch("scene.open", {{"path", state->currentFilePath}});
         });
 
@@ -2242,7 +2730,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"action", ArgType::String, true}, {"name", ArgType::String, false}}},
         [state](const CommandArgs& args) -> CommandResult {
             const std::string& act = *CommandBus::getArg<std::string>(args, "action");
-            if (act.empty()) return {false, "action must not be empty"};
+            if (act != "open" && act != "save" && act != "saveAs" && act != "export") {
+                return {false, "Invalid file request action (expected open|save|saveAs|export): " + act};
+            }
             state->requestedFilePath = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : act;
             state->pendingFileReq    = true;
             return {true, "{\"action\":" + jsonEscapeStr(act) + ",\"pending\":true}"};
@@ -2259,10 +2749,38 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.sync", "Synchronize current document with disk",
          {{"verify", ArgType::Bool, false}}},
-        [&bus, state](const CommandArgs&) -> CommandResult {
-            if (state->currentFilePath.empty()) return {true, "No file bound; nothing to sync"};
-            if (state->externalModified) return bus.dispatch("scene.open", {{"path", state->currentFilePath}});
-            return bus.dispatch("scene.save", {{"path", state->currentFilePath}});
+        [&bus, &scene, meshes, state](const CommandArgs&) -> CommandResult {
+            if (state->currentFilePath.empty()) {
+                if (meshes) {
+                    JobSystem jobs(2);
+                    std::vector<u32> changedMeshes;
+                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, {}, true, changedMeshes);
+                    scene.evaluateHierarchy(jobs);
+                }
+                return {true, "No file bound; synced external instances"};
+            }
+            const std::filesystem::path rp = pathFromUtf8(state->currentFilePath);
+            state->fileMgr.pollProjectChanges(scene, rp);
+            const bool localDirtyBeforeSync = state->fileMgr.isLocalDirty(scene);
+            if (meshes) {
+                JobSystem jobs(2);
+                std::vector<u32> changedMeshes;
+                state->fileMgr.setRootScenePath(rp);
+                state->fileMgr.syncExternalInstances(scene, *meshes, jobs, rp.parent_path(), true, changedMeshes);
+                scene.evaluateHierarchy(jobs);
+                state->fileMgr.clearModifiedPartsAfterSync(scene, rp);
+                if (!localDirtyBeforeSync) state->fileMgr.refreshLocalSavedRev(scene);
+            }
+            if (state->fileMgr.isRootExternalDirty() || state->externalModified) {
+                if (localDirtyBeforeSync) {
+                    return {false, "CONFLICT: External disk modification detected while local changes exist; reload or saveAs"};
+                }
+                return bus.dispatch("scene.open", {{"path", state->currentFilePath}});
+            }
+            if (localDirtyBeforeSync) {
+                return bus.dispatch("scene.save", {{"path", state->currentFilePath}});
+            }
+            return {true, "Synchronized " + state->currentFilePath};
         });
 
     bus.registerCommand(
@@ -2365,19 +2883,39 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"selection.loop", "Select continuous edge loop from seed edge ('a:b') on entity mesh",
          {{"id", ArgType::EntityId, true}, {"edge", ArgType::String, true}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Select a mesh entity"};
             const u32 mi = scene.meshIndices()[scene.toDense(id)];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const auto topo = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]);
             if (topo.uniqueEdges.empty()) return {false, "Mesh has no edges"};
-            const auto nums = parseFlatNumbers(*CommandBus::getArg<std::string>(args, "edge"));
-            if (nums.size() < 2u) return {false, "edge must specify 'vA:vB'"};
-            const mesh_edit::EdgeKey seed = mesh_edit::EdgeKey::make(
-                static_cast<u32>(std::max<i64>(0, std::llround(nums[0]))),
-                static_cast<u32>(std::max<i64>(0, std::llround(nums[1]))));
+            const std::string& edgeStr = *CommandBus::getArg<std::string>(args, "edge");
+            const size_t colon = edgeStr.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= edgeStr.size()) {
+                return {false, "edge must specify 'vA:vB'"};
+            }
+            char* e1 = nullptr; char* e2 = nullptr;
+            const long vA = std::strtol(edgeStr.substr(0, colon).c_str(), &e1, 10);
+            const long vB = std::strtol(edgeStr.substr(colon + 1).c_str(), &e2, 10);
+            const u32 nVerts = topo.logicalVertexCount();
+            if (!e1 || *e1 != '\0' || !e2 || *e2 != '\0' || vA < 0 || vB < 0 || vA == vB ||
+                static_cast<u32>(vA) >= nVerts || static_cast<u32>(vB) >= nVerts) {
+                return {false, "Edge endpoint out of range"};
+            }
+            const mesh_edit::EdgeKey seed = mesh_edit::EdgeKey::make(static_cast<u32>(vA), static_cast<u32>(vB));
+            if (std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), seed) == topo.uniqueEdges.end()) {
+                return {false, "Edge not found in mesh"};
+            }
             const auto loop = mesh_edit::selectEdgeLoop((*meshes)[mi], topo, seed);
+            if (loop.empty()) return {false, "Edge loop selection empty"};
+            scene.selectSingle(id);
+            state->selectionMode = "edge";
+            state->selectedComponents.clear();
+            state->selectedComponents.reserve(loop.size());
+            for (const auto& ek : loop) {
+                state->selectedComponents.push_back(std::to_string(ek.a) + ":" + std::to_string(ek.b));
+            }
             return {true, "{\"loopEdges\":" + std::to_string(loop.size()) + "}", id};
         });
 
@@ -2404,12 +2942,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"selection.soft", "Configure geodesic Soft Selection (enabled, radius)",
          {{"enabled", ArgType::Bool, true}, {"radius", ArgType::Double, false}}},
         [state, readDouble](const CommandArgs& args) -> CommandResult {
-            state->softSelEnabled = *CommandBus::getArg<bool>(args, "enabled");
+            const bool nextEnabled = *CommandBus::getArg<bool>(args, "enabled");
+            f64 nextRadius = state->softSelRadius;
             if (args.contains("radius")) {
-                const f64 r = readDouble(args, "radius", state->softSelRadius);
-                if (r < 0.0) return {false, "radius must be non-negative"};
-                state->softSelRadius = std::max(0.001, r);
+                const f64 r = readDouble(args, "radius", -1.0);
+                if (!std::isfinite(r) || r < 0.0) return {false, "radius must be finite and non-negative"};
+                nextRadius = std::max(0.001, r);
             }
+            state->softSelEnabled = nextEnabled;
+            state->softSelRadius  = nextRadius;
             std::ostringstream oss;
             oss << "{\"enabled\":" << (state->softSelEnabled ? "true" : "false")
                 << ",\"radius\":" << state->softSelRadius << "}";
@@ -2648,20 +3189,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 scene.setSplineData(id, next, true);
                 return {true, "Beveled " + std::to_string(count) + " spline corner(s)", id};
             }
-            if (meshes) {
-                const u32 mi = scene.meshIndices()[scene.toDense(id)];
-                if (mi < meshes->size()) {
-                    CanonicalMesh before = (*meshes)[mi];
-                    CanonicalMesh out{};
-                    if (cad::subdivideMesh(before, 1u, true, out)) {
-                        (*meshes)[mi] = std::move(out);
-                        scene.setMeshIndex(id, mi, (*meshes)[mi].sphere);
-                        commitMeshUndo(id, mi, std::move(before), "Bevel Mesh");
-                        return {true, "Applied bevel subdivision to mesh", id};
-                    }
-                }
-            }
-            return {false, "Entity has neither spline nor polygon mesh"};
+            return {false, "Polygon bevel is unavailable; select an editable spline"};
         });
 
     bus.registerCommand(
@@ -2906,14 +3434,49 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
           {"t", ArgType::Double, false}, {"face", ArgType::Int, false}, {"barycentric", ArgType::Vec3d, false},
           {"visibleOnly", ArgType::Bool, false}, {"useSelection", ArgType::Bool, false}, {"edges", ArgType::Any, false},
           {"vertex", ArgType::Int, false}, {"line", ArgType::Any, false}}},
-        [&scene, meshes, state, commitMeshUndo, readDouble, parseStrictJsonIntArray](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, commitMeshUndo, captureCompSel, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 mi = scene.meshIndices()[scene.toDense(id)];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const std::string op = toLowerCopy(*CommandBus::getArg<std::string>(args, "op"));
             CanonicalMesh& cm = (*meshes)[mi];
+            const CompSelSnap beforeSel = captureCompSel();
+            bool captureSelHistory = false;
             CanonicalMesh before = cm;
+
+            auto parseEdgeToken = [&](std::string_view tok, u32 maxVerts, mesh_edit::EdgeKey& outEk) -> bool {
+                const size_t colon = tok.find(':');
+                if (colon == std::string_view::npos || colon == 0 || colon + 1 >= tok.size()) return false;
+                char* e1 = nullptr; char* e2 = nullptr;
+                const std::string sa(tok.substr(0, colon));
+                const std::string sb(tok.substr(colon + 1));
+                const long a = std::strtol(sa.c_str(), &e1, 10);
+                const long b = std::strtol(sb.c_str(), &e2, 10);
+                if (!e1 || *e1 != '\0' || !e2 || *e2 != '\0' || a < 0 || b < 0 || a == b) return false;
+                if (static_cast<u32>(a) >= maxVerts || static_cast<u32>(b) >= maxVerts) return false;
+                outEk = mesh_edit::EdgeKey::make(static_cast<u32>(a), static_cast<u32>(b));
+                return true;
+            };
+            auto parseStrictIntList = [&](const std::string& jsonText, u32 limit, std::vector<u32>& out, std::string& err) -> bool {
+                SimpleJson arr{};
+                if (!parseSimpleJson(jsonText, arr) || arr.k != SimpleJson::K::Arr) {
+                    err = "Expected JSON array of integers";
+                    return false;
+                }
+                out.clear();
+                out.reserve(arr.a.size());
+                for (const auto& el : arr.a) {
+                    i64 iv = -1;
+                    if (!el.asExactInt(iv) || iv < 0 || static_cast<u32>(iv) >= limit) {
+                        err = "Component index must be a valid integer in range";
+                        return false;
+                    }
+                    out.push_back(static_cast<u32>(iv));
+                }
+                return true;
+            };
+
             if (op == "subdivide") {
                 CanonicalMesh out{};
                 if (!cad::subdivideMesh(cm, 1u, true, out)) return {false, "Subdivide failed"};
@@ -2936,10 +3499,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         return {false, "Failed to insert vertex on edge"};
                     }
                 } else if (args.contains("face")) {
-                    const i64 fi = static_cast<i64>(std::llround(readDouble(args, "face", -1.0)));
+                    const i64 fi = *CommandBus::getArg<i64>(args, "face");
                     if (fi < 0 || static_cast<size_t>(fi) * 3u >= cm.indices.size()) return {false, "Invalid face index"};
                     Vec3d bary{1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0};
-                    if (const auto* bv = CommandBus::getArg<Vec3d>(args, "barycentric")) bary = *bv;
+                    if (const auto* bv = CommandBus::getArg<Vec3d>(args, "barycentric")) {
+                        bary = *bv;
+                        const f64 bSum = bary.x + bary.y + bary.z;
+                        if (!std::isfinite(bary.x) || !std::isfinite(bary.y) || !std::isfinite(bary.z) ||
+                            bary.x <= 0.0 || bary.y <= 0.0 || bary.z <= 0.0 || std::abs(bSum - 1.0) > 1e-4) {
+                            return {false, "barycentric coordinates must be strictly positive and sum to 1"};
+                        }
+                    }
                     const Vec3f p0 = cm.positions[cm.indices[static_cast<size_t>(fi) * 3u + 0u]];
                     const Vec3f p1 = cm.positions[cm.indices[static_cast<size_t>(fi) * 3u + 1u]];
                     const Vec3f p2 = cm.positions[cm.indices[static_cast<size_t>(fi) * 3u + 2u]];
@@ -3033,6 +3603,42 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (!cad::sliceMeshWithPlane(cm, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, out)) return {false, "Slice failed"};
                     cm = std::move(out);
                 }
+            } else if (op == "bridge") {
+                const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                const u32 nVerts = topo.logicalVertexCount();
+                std::vector<mesh_edit::EdgeKey> edgePair;
+                if (const auto* eStr = CommandBus::getArg<std::string>(args, "edges"); eStr && !eStr->empty()) {
+                    SimpleJson arr{};
+                    if (!parseSimpleJson(*eStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "edges must be a JSON array"};
+                    for (const auto& el : arr.a) {
+                        mesh_edit::EdgeKey ek{};
+                        if (el.k == SimpleJson::K::Str) {
+                            if (!parseEdgeToken(el.s, nVerts, ek)) return {false, "Invalid bridge edge token"};
+                        } else if (el.k == SimpleJson::K::Arr && el.a.size() == 2) {
+                            i64 va = -1, vb = -1;
+                            if (!el.a[0].asExactInt(va) || !el.a[1].asExactInt(vb) || va < 0 || vb < 0 || va == vb ||
+                                static_cast<u32>(va) >= nVerts || static_cast<u32>(vb) >= nVerts) {
+                                return {false, "Invalid bridge edge pair"};
+                            }
+                            ek = mesh_edit::EdgeKey::make(static_cast<u32>(va), static_cast<u32>(vb));
+                        } else {
+                            return {false, "Invalid bridge edge entry"};
+                        }
+                        if (std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), ek) == topo.uniqueEdges.end()) {
+                            return {false, "Bridge edge not found in mesh"};
+                        }
+                        edgePair.push_back(ek);
+                    }
+                } else if (const auto* useSel = CommandBus::getArg<bool>(args, "useSelection"); useSel && *useSel &&
+                           state->selectionMode == "edge" && scene.selectedEntity() == id) {
+                    for (const auto& tok : state->selectedComponents) {
+                        mesh_edit::EdgeKey ek{};
+                        if (parseEdgeToken(tok, nVerts, ek)) edgePair.push_back(ek);
+                    }
+                }
+                if (edgePair.size() != 2u) return {false, "bridge requires exactly 2 boundary edges"};
+                const u32 added = mesh_edit::bridgeEdges(cm, edgePair[0], edgePair[1]);
+                if (added == 0u) return {false, "Bridge failed: edges must be disjoint open boundary edges"};
             } else if (op == "flipnormals" || op == "flip" || op == "reverse") {
                 for (size_t i = 0; i + 2 < cm.indices.size(); i += 3) std::swap(cm.indices[i + 1], cm.indices[i + 2]);
                 mesh_edit::recomputeCreaseNormalsPreservingUvs(cm);
@@ -3040,10 +3646,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 mesh_edit::ComponentSelection sel{};
                 sel.meshIndex = mi;
                 if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
-                    for (f64 fv : parseFlatNumbers(*fStr)) {
-                        const i64 fi = std::llround(fv);
-                        if (fi >= 0 && static_cast<size_t>(fi) * 3u < cm.indices.size()) sel.faces.push_back(static_cast<u32>(fi));
-                    }
+                    std::string err;
+                    if (!parseStrictIntList(*fStr, static_cast<u32>(cm.indices.size() / 3u), sel.faces, err)) return {false, err};
                 }
                 if (sel.faces.empty() && !cm.indices.empty()) sel.faces.push_back(0u);
                 mesh_edit::extrudeSelectedFaces(cm, sel, 0.25f);
@@ -3056,20 +3660,93 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 }
             } else if (op == "delete") {
+                const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                const u32 nVerts = topo.logicalVertexCount();
+                const u32 nTris  = static_cast<u32>(cm.indices.size() / 3u);
+                const bool useSel = CommandBus::getArg<bool>(args, "useSelection") ? *CommandBus::getArg<bool>(args, "useSelection") : false;
+                std::string modeStr = CommandBus::getArg<std::string>(args, "mode") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "mode")) : "";
+                if (modeStr.empty()) {
+                    if (args.contains("vertices")) modeStr = "vertex";
+                    else if (args.contains("edges")) modeStr = "edge";
+                    else if (args.contains("faces")) modeStr = "polygon";
+                    else if (useSel && !state->selectionMode.empty()) modeStr = state->selectionMode;
+                    else modeStr = "polygon";
+                }
+                mesh_edit::EditMode editMode = mesh_edit::EditMode::Polygon;
+                if (modeStr == "vertex") editMode = mesh_edit::EditMode::Vertex;
+                else if (modeStr == "edge") editMode = mesh_edit::EditMode::Edge;
+                else if (modeStr == "polygon" || modeStr == "face") editMode = mesh_edit::EditMode::Polygon;
+                else return {false, "Invalid delete mode: " + modeStr};
+
                 mesh_edit::ComponentSelection sel{};
                 sel.meshIndex = mi;
                 if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
-                    for (f64 fv : parseFlatNumbers(*fStr)) {
-                        const i64 fi = std::llround(fv);
-                        if (fi >= 0 && static_cast<size_t>(fi) * 3u < cm.indices.size()) sel.faces.push_back(static_cast<u32>(fi));
+                    std::string err;
+                    if (!parseStrictIntList(*fStr, nTris, sel.faces, err)) return {false, err};
+                }
+                if (const auto* vStr = CommandBus::getArg<std::string>(args, "vertices"); vStr && !vStr->empty()) {
+                    std::string err;
+                    if (!parseStrictIntList(*vStr, nVerts, sel.vertices, err)) return {false, err};
+                }
+                if (const auto* eStr = CommandBus::getArg<std::string>(args, "edges"); eStr && !eStr->empty()) {
+                    SimpleJson arr{};
+                    if (!parseSimpleJson(*eStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "edges must be a JSON array"};
+                    for (const auto& el : arr.a) {
+                        mesh_edit::EdgeKey ek{};
+                        if (el.k == SimpleJson::K::Str) {
+                            if (!parseEdgeToken(el.s, nVerts, ek)) return {false, "Invalid edge token"};
+                        } else if (el.k == SimpleJson::K::Arr && el.a.size() == 2) {
+                            i64 va = -1, vb = -1;
+                            if (!el.a[0].asExactInt(va) || !el.a[1].asExactInt(vb) || va < 0 || vb < 0 || va == vb ||
+                                static_cast<u32>(va) >= nVerts || static_cast<u32>(vb) >= nVerts) {
+                                return {false, "Invalid edge pair"};
+                            }
+                            ek = mesh_edit::EdgeKey::make(static_cast<u32>(va), static_cast<u32>(vb));
+                        } else {
+                            return {false, "Invalid edge entry"};
+                        }
+                        if (std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), ek) == topo.uniqueEdges.end()) {
+                            return {false, "Edge not found in mesh"};
+                        }
+                        sel.edges.push_back(ek);
                     }
                 }
-                if (!sel.faces.empty()) mesh_edit::deleteSelectedComponents(cm, sel, mesh_edit::EditMode::Polygon);
+                if (useSel && scene.selectedEntity() == id) {
+                    if (editMode == mesh_edit::EditMode::Polygon && sel.faces.empty() && state->selectionMode == "polygon") {
+                        for (const auto& ck : state->selectedComponents) {
+                            char* ep = nullptr;
+                            const long fi = std::strtol(ck.c_str(), &ep, 10);
+                            if (ep && *ep == '\0' && fi >= 0 && static_cast<u32>(fi) < nTris) sel.faces.push_back(static_cast<u32>(fi));
+                        }
+                    } else if (editMode == mesh_edit::EditMode::Vertex && sel.vertices.empty() && state->selectionMode == "vertex") {
+                        for (const auto& ck : state->selectedComponents) {
+                            char* ep = nullptr;
+                            const long vi = std::strtol(ck.c_str(), &ep, 10);
+                            if (ep && *ep == '\0' && vi >= 0 && static_cast<u32>(vi) < nVerts) sel.vertices.push_back(static_cast<u32>(vi));
+                        }
+                    } else if (editMode == mesh_edit::EditMode::Edge && sel.edges.empty() && state->selectionMode == "edge") {
+                        for (const auto& ck : state->selectedComponents) {
+                            mesh_edit::EdgeKey ek{};
+                            if (parseEdgeToken(ck, nVerts, ek)) sel.edges.push_back(ek);
+                        }
+                    }
+                }
+                const bool hasTarget = (editMode == mesh_edit::EditMode::Vertex && !sel.vertices.empty()) ||
+                                       (editMode == mesh_edit::EditMode::Edge && !sel.edges.empty()) ||
+                                       (editMode == mesh_edit::EditMode::Polygon && !sel.faces.empty());
+                if (!hasTarget) return {false, "No valid components specified for delete"};
+                mesh_edit::deleteSelectedComponents(cm, sel, editMode);
+                if (scene.selectedEntity() == id) state->selectedComponents.clear();
+                captureSelHistory = true;
             } else {
                 return {false, "Unsupported mesh.edit op: " + op};
             }
             scene.setMeshIndex(id, mi, cm.sphere);
-            commitMeshUndo(id, mi, std::move(before), "Mesh Edit (" + op + ")");
+            if (captureSelHistory) {
+                commitMeshUndo(id, mi, std::move(before), "Mesh Edit (" + op + ")", beforeSel, captureCompSel());
+            } else {
+                commitMeshUndo(id, mi, std::move(before), "Mesh Edit (" + op + ")");
+            }
             return {true, "Executed mesh.edit (" + op + ")", id};
         });
 
@@ -3089,6 +3766,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const f64 ang = std::clamp(readDouble(args, "angle", 15.0), 1.0, 90.0);
             rp.targetRatio  = static_cast<f32>(std::clamp(1.0 - ang / 120.0, 0.2, 0.95));
             rp.maxDeviation = std::max(0.0, readDouble(args, "deviation", 0.0) * 0.001);
+            rp.lockBoundaryVertices = true;
 
             // Honor explicit `faces` array or active `selection: true` face subset (BUG-C012)
             std::vector<u32> subsetFaces;
@@ -3162,10 +3840,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             SplineCageData cage{};
             const f32 ang = std::clamp((*meshes)[mi].creaseAngleDeg, 1.0f, 180.0f);
             if (!spline_edit::convertMeshToSplinePatch((*meshes)[mi], cage, ang)) return {false, "To SplinePatch failed"};
+            const u32 slot = scene.toDense(id);
             EntityCreateDesc d{};
-            d.name = scene.names()[scene.toDense(id)] + "_Patch";
+            d.name = scene.names()[slot] + "_Patch";
             d.kind = EntityKind::SplinePatch;
-            d.local = scene.localTransforms()[scene.toDense(id)];
+            d.parent = scene.parentOf(id);
+            d.local = scene.localTransforms()[slot];
+            d.pivot = scene.localPivots()[slot];
+            d.materialId = scene.materialIds()[slot];
+            d.colorRgba8 = scene.colors()[slot];
             d.splineData.cage = std::move(cage);
             d.splineData.isSurfacePatch = true;
             d.splineData.subdiv = 6;
@@ -3249,7 +3932,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"id", ArgType::EntityId, false},
           {"enabled", ArgType::Bool, false},
           {"cells", ArgType::Int, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
             EntityId id = EntityId::invalid();
             if (const auto* argId = CommandBus::getArg<EntityId>(args, "id")) id = *argId;
             else id = scene.selectedEntity();
@@ -3257,24 +3940,123 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
             const auto* en = CommandBus::getArg<bool>(args, "enabled");
             const auto* cellsArg = CommandBus::getArg<i64>(args, "cells");
+            if (cellsArg != nullptr && (*cellsArg < 1 || *cellsArg > 6000)) {
+                return {false, "cells must be between 1 and 6000"};
+            }
+
+            bool beforePresent = false;
+            u32  beforeCells   = 0u;
+            std::shared_ptr<SplineCageData> beforeCage;
+            if (const QuadPatchTag* beforeQt = scene.quadPatchTag(id)) {
+                beforePresent = true;
+                beforeCells   = beforeQt->cells;
+                if (beforeQt->liveCage) beforeCage = std::make_shared<SplineCageData>(*beforeQt->liveCage);
+            }
+            const u32  mi            = scene.meshIndices()[scene.toDense(id)];
+            const bool hasMesh       = (meshes && mi < meshes->size());
+            const CanonicalMesh beforeMesh = hasMesh ? (*meshes)[mi] : CanonicalMesh{};
+
+            bool mutated = false;
             if (en != nullptr) {
                 if (*en) {
-                    auto& qt = scene.ensureQuadPatchTag(id);
-                    if (cellsArg != nullptr) {
-                        qt.cells = static_cast<u32>(std::clamp<i64>(*cellsArg, 6, 6000));
+                    const u32 targetCells = (cellsArg != nullptr)
+                                                ? static_cast<u32>(std::clamp<i64>(*cellsArg, 6, 6000))
+                                                : (beforePresent ? beforeCells : 64u);
+                    if (!beforePresent || beforeCells != targetCells) {
+                        auto& qt = scene.ensureQuadPatchTag(id);
+                        qt.cells = targetCells;
+                        scene.markCadDirty();
+                        mutated = true;
                     }
-                    scene.markCadDirty();
                 } else {
-                    scene.removeQuadPatchTag(id);
+                    if (beforePresent) {
+                        scene.removeQuadPatchTag(id);
+                        mutated = true;
+                    }
                 }
             } else if (cellsArg != nullptr) {
                 if (auto* qt = scene.quadPatchTag(id)) {
-                    qt->cells = static_cast<u32>(std::clamp<i64>(*cellsArg, 6, 6000));
-                    scene.markCadDirty();
+                    const u32 targetCells = static_cast<u32>(std::clamp<i64>(*cellsArg, 6, 6000));
+                    if (qt->cells != targetCells) {
+                        qt->cells = targetCells;
+                        scene.markCadDirty();
+                        mutated = true;
+                    }
                 }
             }
 
+            if (mutated && meshes) {
+                std::vector<u32> reb;
+                scene.evaluateCadGenerators(*meshes, reb);
+            }
+
             const QuadPatchTag* qt = scene.quadPatchTag(id);
+            const bool afterPresent = (qt != nullptr);
+            const u32  afterCells   = afterPresent ? qt->cells : 0u;
+            if (mutated) {
+                const Guid128 g = scene.guids()[scene.toDense(id)];
+                const CanonicalMesh afterMesh = hasMesh ? (*meshes)[mi] : CanonicalMesh{};
+                auto afterCage = (qt && qt->liveCage) ? std::make_shared<SplineCageData>(*qt->liveCage) : std::shared_ptr<SplineCageData>{};
+                HistoryEntry he{};
+                he.label = "Quad Patch";
+                HistoryCustomOp op{};
+                op.approxBytes = 1024u + (hasMesh ? (beforeMesh.positions.size() + afterMesh.positions.size()) * sizeof(Vec3f) : 0u);
+                op.undoFn = [&scene, meshes, g, mi, hasMesh, beforePresent, beforeCells, beforeMesh, beforeCage]() {
+                    const EntityId eid = scene.findByGuid(g);
+                    if (!eid.isValid() || !scene.isAlive(eid)) return;
+                    if (beforePresent) {
+                        auto& t = scene.ensureQuadPatchTag(eid);
+                        t.cells = beforeCells;
+                        t.appliedCells = beforeCells;
+                        if (beforeCage) t.liveCage = std::make_shared<SplineCageData>(*beforeCage);
+                        if (hasMesh && mi < meshes->size()) {
+                            (*meshes)[mi] = beforeMesh;
+                            scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                        }
+                    } else {
+                        scene.removeQuadPatchTag(eid);
+                        if (meshes) {
+                            std::vector<u32> reb;
+                            scene.evaluateCadGenerators(*meshes, reb);
+                            if (hasMesh && mi < meshes->size()) {
+                                (*meshes)[mi] = beforeMesh;
+                                scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                            }
+                        }
+                    }
+                };
+                op.redoFn = [&scene, meshes, g, mi, hasMesh, afterPresent, afterCells, beforeMesh, afterMesh, afterCage]() {
+                    const EntityId eid = scene.findByGuid(g);
+                    if (!eid.isValid() || !scene.isAlive(eid)) return;
+                    if (afterPresent) {
+                        auto& t = scene.ensureQuadPatchTag(eid);
+                        t.cells = afterCells;
+                        t.appliedCells = afterCells;
+                        if (hasMesh && !t.hasSourceBackup) {
+                            t.sourceBackup = std::make_shared<CanonicalMesh>(beforeMesh);
+                            t.hasSourceBackup = true;
+                        }
+                        if (afterCage) t.liveCage = std::make_shared<SplineCageData>(*afterCage);
+                        if (hasMesh && mi < meshes->size()) {
+                            (*meshes)[mi] = afterMesh;
+                            scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                        }
+                    } else {
+                        scene.removeQuadPatchTag(eid);
+                        if (meshes) {
+                            std::vector<u32> reb;
+                            scene.evaluateCadGenerators(*meshes, reb);
+                            if (hasMesh && mi < meshes->size()) {
+                                (*meshes)[mi] = afterMesh;
+                                scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                            }
+                        }
+                    }
+                };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+            }
+
             std::ostringstream oss;
             oss << "{\"enabled\":" << (qt ? "true" : "false")
                 << ",\"cells\":" << (qt ? static_cast<int>(qt->cells) : 0)
@@ -3308,6 +4090,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return "e" + std::to_string(si);
             };
 
+            auto cleanZero = [](f64 v) -> f64 { return (v == 0.0) ? 0.0 : v; };
             std::ostringstream oss;
             oss.precision(12);
             oss << "{\"owner\":" << jsonEscapeStr(scene.guids()[ownerSl].toHex())
@@ -3322,7 +4105,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             for (u32 i = 0; i < cage.vertices.size(); ++i) {
                 if (i > 0) oss << ",";
                 const Vec3d p = cage.vertices[i].pos * 1000.0;
-                oss << jsonEscapeStr(vertKey(i)) << ":[" << p.x << "," << p.y << "," << p.z << "]";
+                oss << jsonEscapeStr(vertKey(i)) << ":[" << cleanZero(p.x) << "," << cleanZero(p.y) << "," << cleanZero(p.z) << "]";
             }
             oss << "},\"segments\":{";
             for (u32 i = 0; i < cage.segments.size(); ++i) {
@@ -3332,8 +4115,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const Vec3d hb = s.hb * 1000.0;
                 oss << jsonEscapeStr(segKey(i)) << ":{\"a\":" << jsonEscapeStr(vertKey(s.a))
                     << ",\"b\":" << jsonEscapeStr(vertKey(s.b))
-                    << ",\"ha\":[" << ha.x << "," << ha.y << "," << ha.z << "]"
-                    << ",\"hb\":[" << hb.x << "," << hb.y << "," << hb.z << "]";
+                    << ",\"ha\":[" << cleanZero(ha.x) << "," << cleanZero(ha.y) << "," << cleanZero(ha.z) << "]"
+                    << ",\"hb\":[" << cleanZero(hb.x) << "," << cleanZero(hb.y) << "," << cleanZero(hb.z) << "]";
                 if (s.hasBoundary) oss << ",\"boundary\":" << (s.boundary ? "true" : "false");
                 oss << "}";
             }
@@ -3365,21 +4148,33 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
             SplineNodeData next = *sd;
             std::vector<u32> segs;
-            if (const auto* sStr = CommandBus::getArg<std::string>(args, "segments")) {
-                for (f64 n : parseFlatNumbers(*sStr)) {
-                    const i64 iv = std::llround(n);
-                    if (iv >= 0 && static_cast<size_t>(iv) < next.cage.segments.size()) segs.push_back(static_cast<u32>(iv));
-                }
-                if (segs.empty()) {
-                    for (const std::string& tok : parseJsonStringList(*sStr)) {
-                        for (u32 i = 0; i < next.cage.segments.size(); ++i) {
-                            if (next.cage.segments[i].id == tok) { segs.push_back(i); break; }
+            const auto* sStr = CommandBus::getArg<std::string>(args, "segments");
+            if (!sStr || sStr->empty()) return {false, "segments array is required"};
+            SimpleJson arr{};
+            if (!parseSimpleJson(*sStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
+                return {false, "segments must be a non-empty JSON array"};
+            }
+            for (const auto& el : arr.a) {
+                i64 iv = -1;
+                if (el.asExactInt(iv)) {
+                    if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) {
+                        return {false, "Spline segment index out of range"};
+                    }
+                    segs.push_back(static_cast<u32>(iv));
+                } else if (el.k == SimpleJson::K::Str) {
+                    bool matched = false;
+                    for (u32 i = 0; i < next.cage.segments.size(); ++i) {
+                        const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
+                        if (sk == el.s || next.cage.segments[i].id == el.s) {
+                            segs.push_back(i);
+                            matched = true;
+                            break;
                         }
                     }
+                    if (!matched) return {false, "Unknown spline segment: " + el.s};
+                } else {
+                    return {false, "Invalid spline segment reference"};
                 }
-            }
-            if (segs.empty()) {
-                for (u32 i = 0; i < next.cage.segments.size(); ++i) segs.push_back(i);
             }
             for (u32 si : segs) {
                 next.cage.segments[si].hasBoundary = true;
@@ -3399,33 +4194,52 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             SplineNodeData next = *sd;
             spline_edit::SplineSelection sel{};
             if (const auto* vStr = CommandBus::getArg<std::string>(args, "vertices"); vStr && !vStr->empty()) {
-                for (f64 n : parseFlatNumbers(*vStr)) {
-                    const i64 iv = std::llround(n);
-                    if (iv >= 0 && static_cast<size_t>(iv) < next.cage.vertices.size()) sel.vertices.push_back(static_cast<u32>(iv));
-                }
-                if (sel.vertices.empty()) {
-                    for (const std::string& tok : parseJsonStringList(*vStr)) {
+                SimpleJson arr{};
+                if (!parseSimpleJson(*vStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "vertices must be a JSON array"};
+                for (const auto& el : arr.a) {
+                    i64 iv = -1;
+                    if (el.asExactInt(iv)) {
+                        if (iv < 0 || static_cast<size_t>(iv) >= next.cage.vertices.size()) return {false, "Spline vertex index out of range"};
+                        sel.vertices.push_back(static_cast<u32>(iv));
+                    } else if (el.k == SimpleJson::K::Str) {
+                        bool matched = false;
                         for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
-                            if (next.cage.vertices[i].id == tok) { sel.vertices.push_back(i); break; }
+                            const std::string vk = next.cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : next.cage.vertices[i].id;
+                            if (vk == el.s || next.cage.vertices[i].id == el.s) { sel.vertices.push_back(i); matched = true; break; }
                         }
+                        if (!matched) return {false, "Unknown spline vertex: " + el.s};
+                    } else {
+                        return {false, "Invalid spline vertex reference"};
                     }
                 }
             }
             if (const auto* sStr = CommandBus::getArg<std::string>(args, "segments"); sStr && !sStr->empty()) {
-                for (f64 n : parseFlatNumbers(*sStr)) {
-                    const i64 iv = std::llround(n);
-                    if (iv >= 0 && static_cast<size_t>(iv) < next.cage.segments.size()) sel.segments.push_back(static_cast<u32>(iv));
-                }
-                if (sel.segments.empty()) {
-                    for (const std::string& tok : parseJsonStringList(*sStr)) {
+                SimpleJson arr{};
+                if (!parseSimpleJson(*sStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "segments must be a JSON array"};
+                for (const auto& el : arr.a) {
+                    i64 iv = -1;
+                    if (el.asExactInt(iv)) {
+                        if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) return {false, "Spline segment index out of range"};
+                        sel.segments.push_back(static_cast<u32>(iv));
+                    } else if (el.k == SimpleJson::K::Str) {
+                        bool matched = false;
                         for (u32 i = 0; i < next.cage.segments.size(); ++i) {
-                            if (next.cage.segments[i].id == tok) { sel.segments.push_back(i); break; }
+                            const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
+                            if (sk == el.s || next.cage.segments[i].id == el.s) { sel.segments.push_back(i); matched = true; break; }
                         }
+                        if (!matched) return {false, "Unknown spline segment: " + el.s};
+                    } else {
+                        return {false, "Invalid spline segment reference"};
                     }
                 }
             }
             if (sel.empty()) return {false, "Specify vertices or segments to delete"};
             const u32 removed = spline_edit::deleteSplineSelection(next.cage, sel, true);
+            if (next.cage.segments.empty()) {
+                // AGENTS.md Component Delete: deleting the last spline segment removes its source owner in the same transaction!
+                scene.deleteEntitiesWithUndo(std::span<const EntityId>(&id, 1), true);
+                return {true, "Deleted last spline segment and owner", reqId};
+            }
             scene.setSplineData(id, next, true);
             return {true, "Deleted " + std::to_string(removed) + " spline element(s)", reqId};
         });
@@ -3434,7 +4248,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"spline.lineCut", "Cut spline segments with a projected line segment (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"line", ArgType::Any, true},
           {"visibleOnly", ArgType::Bool, false}, {"useSelection", ArgType::Bool, false}, {"segments", ArgType::Any, false}}},
-        [&scene, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
+        [&scene, state, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
@@ -3450,8 +4264,37 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 b = {nums[2] * 0.001, nums[3] * 0.001, 0.0};
             }
             SplineNodeData next = *sd;
-            const u32 cuts = spline_edit::splineLineCut(next.cage, a, b, Vec3d{0, 0, -1});
-            scene.setSplineData(id, next, true);
+            std::vector<u32> allowedSegs;
+            if (const auto* sStr = CommandBus::getArg<std::string>(args, "segments"); sStr && !sStr->empty()) {
+                SimpleJson arr{};
+                if (!parseSimpleJson(*sStr, arr) || arr.k != SimpleJson::K::Arr) return {false, "segments must be a JSON array"};
+                for (const auto& el : arr.a) {
+                    i64 iv = -1;
+                    if (el.asExactInt(iv)) {
+                        if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) return {false, "Spline segment index out of range"};
+                        allowedSegs.push_back(static_cast<u32>(iv));
+                    } else if (el.k == SimpleJson::K::Str) {
+                        bool matched = false;
+                        for (u32 i = 0; i < next.cage.segments.size(); ++i) {
+                            const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
+                            if (sk == el.s || next.cage.segments[i].id == el.s) { allowedSegs.push_back(i); matched = true; break; }
+                        }
+                        if (!matched) return {false, "Unknown spline segment: " + el.s};
+                    } else {
+                        return {false, "Invalid spline segment reference"};
+                    }
+                }
+            } else if (const auto* useSel = CommandBus::getArg<bool>(args, "useSelection"); useSel && *useSel &&
+                       state->selectionMode == "edge" && scene.selectedEntity() == id) {
+                for (const auto& tok : state->selectedComponents) {
+                    for (u32 i = 0; i < next.cage.segments.size(); ++i) {
+                        const std::string sk = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
+                        if (sk == tok || std::to_string(i) == tok) { allowedSegs.push_back(i); break; }
+                    }
+                }
+            }
+            const u32 cuts = spline_edit::splineLineCut(next.cage, a, b, Vec3d{0, 0, -1}, allowedSegs);
+            if (cuts > 0u) scene.setSplineData(id, next, true);
             return {true, "{\"cuts\":" + std::to_string(cuts) + "}", reqId};
         });
 
@@ -3477,7 +4320,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             const bool inner = CommandBus::getArg<bool>(args, "inner") ? *CommandBus::getArg<bool>(args, "inner") : false;
             const f64 dist = readDouble(args, "distance", 200.0) * 0.001 * (inner ? -1.0 : 1.0);
-            const auto added = spline_edit::outlineSplineSelection(next.cage, segs, dist, false);
+            const auto added = spline_edit::outlineSplineSelection(next.cage, segs, dist, inner);
             scene.setSplineData(id, next, true);
             return {true, "{\"addedSegments\":" + std::to_string(added.size()) + "}", reqId};
         });
@@ -3513,19 +4356,131 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const EntityId id = resId.isValid() ? resId : reqId;
             const auto* dStr = CommandBus::getArg<std::string>(args, "data");
             if (!dStr || dStr->empty()) return {false, "data is required"};
-            const auto nums = parseFlatNumbers(*dStr);
-            if (nums.size() < 6u) return {false, "data must include at least 2 control points"};
+            SimpleJson root{};
+            if (!parseSimpleJson(*dStr, root)) return {false, "data must be valid JSON"};
+
+            auto parseVec3Mm = [](const SimpleJson& j, Vec3d& out) -> bool {
+                if (j.k != SimpleJson::K::Arr || j.a.size() != 3u) return false;
+                for (size_t i = 0; i < 3u; ++i) {
+                    if (j.a[i].k != SimpleJson::K::Num || !std::isfinite(j.a[i].n)) return false;
+                }
+                out = {j.a[0].n * 0.001, j.a[1].n * 0.001, j.a[2].n * 0.001};
+                return true;
+            };
+
             SplineNodeData next{};
             if (curSd) next = *curSd;
             next.cage = SplineCageData{};
-            u32 prev = kInvalidU32;
-            const size_t n = nums.size() / 3u;
-            for (size_t i = 0; i < n; ++i) {
-                prev = spline_edit::appendSplinePoint(
-                    next.cage, {nums[i * 3] * 0.001, nums[i * 3 + 1] * 0.001, nums[i * 3 + 2] * 0.001}, prev, false, false);
+
+            if (root.k == SimpleJson::K::Arr) {
+                if (root.a.size() < 2u) return {false, "data must include at least 2 control points"};
+                std::vector<Vec3d> pts;
+                pts.reserve(root.a.size());
+                for (const auto& el : root.a) {
+                    Vec3d p{};
+                    if (!parseVec3Mm(el, p)) return {false, "Each spline point must be a finite [x,y,z] triple"};
+                    pts.push_back(p);
+                }
+                u32 prev = kInvalidU32;
+                for (const Vec3d& p : pts) {
+                    prev = spline_edit::appendSplinePoint(next.cage, p, prev, false, false);
+                }
+                scene.setSplineData(id, next, true);
+                return {true, "Replaced spline cage (" + std::to_string(pts.size()) + " pts)", reqId};
             }
-            scene.setSplineData(id, next, true);
-            return {true, "Replaced spline cage (" + std::to_string(n) + " pts)", reqId};
+
+            if (root.k == SimpleJson::K::Obj) {
+                const SimpleJson* vertsJ = root.find("vertices");
+                const SimpleJson* segsJ  = root.find("segments");
+                if (!vertsJ || vertsJ->k != SimpleJson::K::Obj || vertsJ->o.empty()) {
+                    return {false, "Structured spline data requires non-empty 'vertices' object"};
+                }
+                if (!segsJ || segsJ->k != SimpleJson::K::Obj) {
+                    return {false, "Structured spline data requires 'segments' object"};
+                }
+                std::unordered_map<std::string, u32> vertIdxById;
+                std::unordered_map<std::string, u32> segIdxById;
+                u32 maxNumSuffix = 0u;
+                auto bumpSuffix = [&](const std::string& idStr) {
+                    if (idStr.size() > 1u) {
+                        char* ep = nullptr;
+                        const unsigned long v = std::strtoul(idStr.c_str() + 1, &ep, 10);
+                        if (ep && *ep == '\0') maxNumSuffix = std::max<u32>(maxNumSuffix, static_cast<u32>(v) + 1u);
+                    }
+                };
+                for (const auto& [vk, vv] : vertsJ->o) {
+                    Vec3d p{};
+                    if (!parseVec3Mm(vv, p)) return {false, "Structured vertex '" + vk + "' must be a finite [x,y,z] triple"};
+                    const u32 idx = static_cast<u32>(next.cage.vertices.size());
+                    next.cage.vertices.push_back({vk, p});
+                    vertIdxById[vk] = idx;
+                    bumpSuffix(vk);
+                }
+                for (const auto& [sk, sv] : segsJ->o) {
+                    if (sv.k != SimpleJson::K::Obj) return {false, "Segment '" + sk + "' must be a JSON object"};
+                    const SimpleJson* aJ = sv.find("a");
+                    const SimpleJson* bJ = sv.find("b");
+                    if (!aJ || aJ->k != SimpleJson::K::Str || !bJ || bJ->k != SimpleJson::K::Str) {
+                        return {false, "Segment '" + sk + "' requires string endpoints 'a' and 'b'"};
+                    }
+                    auto itA = vertIdxById.find(aJ->s);
+                    auto itB = vertIdxById.find(bJ->s);
+                    if (itA == vertIdxById.end() || itB == vertIdxById.end()) {
+                        return {false, "Segment '" + sk + "' references unknown vertex"};
+                    }
+                    SplineSegment seg{};
+                    seg.id = sk;
+                    seg.a  = itA->second;
+                    seg.b  = itB->second;
+                    if (const SimpleJson* haJ = sv.find("ha")) {
+                        if (!parseVec3Mm(*haJ, seg.ha)) return {false, "Segment '" + sk + "' has invalid 'ha'"};
+                    }
+                    if (const SimpleJson* hbJ = sv.find("hb")) {
+                        if (!parseVec3Mm(*hbJ, seg.hb)) return {false, "Segment '" + sk + "' has invalid 'hb'"};
+                    }
+                    if (const SimpleJson* bdJ = sv.find("boundary")) {
+                        if (bdJ->k != SimpleJson::K::Bool) return {false, "Segment '" + sk + "' has invalid 'boundary'"};
+                        seg.hasBoundary = true;
+                        seg.boundary    = bdJ->b;
+                    }
+                    const u32 idx = static_cast<u32>(next.cage.segments.size());
+                    next.cage.segments.push_back(std::move(seg));
+                    segIdxById[sk] = idx;
+                    bumpSuffix(sk);
+                }
+                if (const SimpleJson* seqsJ = root.find("sequences")) {
+                    if (seqsJ->k != SimpleJson::K::Arr) return {false, "sequences must be a JSON array"};
+                    for (size_t i = 0; i < seqsJ->a.size(); ++i) {
+                        const auto& sqJ = seqsJ->a[i];
+                        if (sqJ.k != SimpleJson::K::Obj) return {false, "Each sequence must be a JSON object"};
+                        SplineSequence seq{};
+                        if (const SimpleJson* idJ = sqJ.find("id"); idJ && idJ->k == SimpleJson::K::Str) seq.id = idJ->s;
+                        else seq.id = "s" + std::to_string(i);
+                        if (const SimpleJson* clJ = sqJ.find("closed"); clJ && clJ->k == SimpleJson::K::Bool) seq.closed = clJ->b;
+                        if (const SimpleJson* fiJ = sqJ.find("first"); fiJ && fiJ->k == SimpleJson::K::Str) {
+                            auto itF = vertIdxById.find(fiJ->s);
+                            if (itF == vertIdxById.end()) return {false, "Sequence first vertex not found"};
+                            seq.first = itF->second;
+                        }
+                        if (const SimpleJson* ssJ = sqJ.find("segments")) {
+                            if (ssJ->k != SimpleJson::K::Arr) return {false, "Sequence segments must be an array"};
+                            for (const auto& sIdJ : ssJ->a) {
+                                if (sIdJ.k != SimpleJson::K::Str) return {false, "Sequence segment ID must be a string"};
+                                auto itS = segIdxById.find(sIdJ.s);
+                                if (itS == segIdxById.end()) return {false, "Sequence references unknown segment"};
+                                seq.segments.push_back(itS->second);
+                            }
+                        }
+                        bumpSuffix(seq.id);
+                        next.cage.sequences.push_back(std::move(seq));
+                    }
+                }
+                next.cage.nextId = std::max<u32>(maxNumSuffix, static_cast<u32>(next.cage.vertices.size() + next.cage.segments.size() + next.cage.sequences.size() + 1u));
+                scene.setSplineData(id, next, true);
+                return {true, "Replaced structured spline cage (" + std::to_string(next.cage.vertices.size()) + " pts)", reqId};
+            }
+
+            return {false, "data must be a point array or structured cage object"};
         });
 
     bus.registerCommand(
@@ -3541,30 +4496,33 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             SplineNodeData next = *sd;
             std::vector<u32> verts;
-            if (const auto* vStr = CommandBus::getArg<std::string>(args, "vertices")) {
-                const auto toks = parseJsonStringList(*vStr);
-                if (!toks.empty()) {
-                    for (const std::string& tok : toks) {
-                        bool matched = false;
-                        for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
-                            const std::string vk = next.cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : next.cage.vertices[i].id;
-                            if (vk == tok || next.cage.vertices[i].id == tok) {
-                                verts.push_back(i);
-                                matched = true;
-                                break;
-                            }
-                        }
-                        if (!matched) return {false, "Unknown spline vertex: " + tok};
-                    }
-                } else {
-                    for (f64 n : parseFlatNumbers(*vStr)) {
-                        const i64 iv = std::llround(n);
-                        if (iv >= 0 && static_cast<size_t>(iv) < next.cage.vertices.size()) verts.push_back(static_cast<u32>(iv));
-                    }
-                }
+            const auto* vStr = CommandBus::getArg<std::string>(args, "vertices");
+            if (!vStr || vStr->empty()) return {false, "vertices array is required"};
+            SimpleJson arr{};
+            if (!parseSimpleJson(*vStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
+                return {false, "vertices must be a non-empty JSON array"};
             }
-            if (verts.empty()) {
-                for (u32 i = 0; i < next.cage.vertices.size(); ++i) verts.push_back(i);
+            for (const auto& el : arr.a) {
+                i64 iv = -1;
+                if (el.asExactInt(iv)) {
+                    if (iv < 0 || static_cast<size_t>(iv) >= next.cage.vertices.size()) {
+                        return {false, "Spline vertex index out of range"};
+                    }
+                    verts.push_back(static_cast<u32>(iv));
+                } else if (el.k == SimpleJson::K::Str) {
+                    bool matched = false;
+                    for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
+                        const std::string vk = next.cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : next.cage.vertices[i].id;
+                        if (vk == el.s || next.cage.vertices[i].id == el.s) {
+                            verts.push_back(i);
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) return {false, "Unknown spline vertex: " + el.s};
+                } else {
+                    return {false, "Invalid spline vertex reference"};
+                }
             }
             for (u32 vi : verts) {
                 if (m == "hard" || m == "break") spline_edit::setVertexHandlesHard(next.cage, vi);
@@ -3662,6 +4620,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 rec.uid  = scene.allocateFreshGuid();
                 rec.path = (url && !url->empty()) ? *url
                          : (CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : "embedded.png");
+                if (b64 && !b64->empty()) {
+                    if (!decodeBase64Any(*b64, rec.encodedBytes) || rec.encodedBytes.empty()) {
+                        return {false, "Invalid base64 texture payload"};
+                    }
+                }
                 const u32 aid = scene.addTextureAsset(std::move(rec));
                 if (!scene.setMaterialMapAssetWithUndo(mid, slot, aid)) return {false, "Failed to assign texture"};
                 return {true, "Assigned texture to slot " + slotS};
@@ -3732,26 +4695,147 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
             const std::string k = toLowerCopy(*CommandBus::getArg<std::string>(args, "kind"));
-            const bool en = *CommandBus::getArg<bool>(args, "enabled");
-            const std::string* pStr = CommandBus::getArg<std::string>(args, "params");
+            if (k != "morph" && k != "physics" && k != "curvature") {
+                return {false, "Unknown tag kind: " + k};
+            }
             for (EntityId id : ids) {
                 if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            }
+            const bool en = *CommandBus::getArg<bool>(args, "enabled");
+            const std::string* pStr = CommandBus::getArg<std::string>(args, "params");
+            SimpleJson pObj{};
+            const bool hasParams = (pStr && !pStr->empty());
+            if (hasParams) {
+                if (!parseSimpleJson(*pStr, pObj) || pObj.k != SimpleJson::K::Obj) {
+                    return {false, "params must be a JSON object"};
+                }
+                if (k == "physics") {
+                    if (const SimpleJson* dv = pObj.find("damping")) {
+                        if (dv->k != SimpleJson::K::Num || !std::isfinite(dv->n) || dv->n < 0.0 || dv->n > 1.0) {
+                            return {false, "damping must be a finite number in [0, 1]"};
+                        }
+                    }
+                    if (const SimpleJson* dm = pObj.find("defaultMass")) {
+                        if (dm->k != SimpleJson::K::Num || !std::isfinite(dm->n) || dm->n <= 0.0) {
+                            return {false, "defaultMass must be > 0"};
+                        }
+                    }
+                } else if (k == "curvature") {
+                    if (const SimpleJson* sv = pObj.find("smooth")) {
+                        if (sv->k != SimpleJson::K::Num || !std::isfinite(sv->n) || sv->n < 0.0) {
+                            return {false, "smooth must be non-negative"};
+                        }
+                    }
+                }
+            }
+
+            struct TagSnap {
+                Guid128 guid{};
+                std::optional<MorphTag>                  morph;
+                std::optional<SplinePhysicsTag>          physics;
+                std::optional<std::vector<CurvatureTag>> curvature;
+            };
+            auto captureTag = [&](EntityId id) -> TagSnap {
+                TagSnap s{};
+                s.guid = scene.guids()[scene.toDense(id)];
+                if (k == "morph") {
+                    if (const auto* mt = scene.morphTag(id)) s.morph = *mt;
+                } else if (k == "physics") {
+                    if (const auto* pt = scene.physicsTag(id)) s.physics = *pt;
+                } else if (k == "curvature") {
+                    if (const auto* cts = scene.curvatureTags(id)) s.curvature = *cts;
+                }
+                return s;
+            };
+            auto restoreTag = [&scene, k](const TagSnap& s) {
+                const EntityId eid = scene.findByGuid(s.guid);
+                if (!eid.isValid() || !scene.isAlive(eid)) return;
+                if (k == "morph") {
+                    if (s.morph) scene.ensureMorphTag(eid) = *s.morph;
+                    else scene.removeMorphTag(eid);
+                } else if (k == "physics") {
+                    if (s.physics) scene.ensurePhysicsTag(eid) = *s.physics;
+                    else scene.removePhysicsTag(eid);
+                } else if (k == "curvature") {
+                    scene.removeCurvatureTag(eid);
+                    if (s.curvature) {
+                        for (const auto& ct : *s.curvature) scene.addCurvatureTag(eid, ct);
+                    }
+                }
+                scene.markCadDirty();
+            };
+
+            std::vector<TagSnap> beforeSnaps;
+            beforeSnaps.reserve(ids.size());
+            for (EntityId id : ids) beforeSnaps.push_back(captureTag(id));
+
+            for (EntityId id : ids) {
                 if (k == "morph") {
                     auto& mt = scene.ensureMorphTag(id);
                     mt.enabled = en;
                 } else if (k == "physics") {
                     auto& pt = scene.ensurePhysicsTag(id);
                     pt.enabled = en;
+                    if (hasParams) {
+                        if (const SimpleJson* dv = pObj.find("damping"); dv && dv->k == SimpleJson::K::Num) {
+                            pt.damping = std::clamp(dv->n, 0.0, 1.0);
+                        }
+                        if (const SimpleJson* sv = pObj.find("stiffness"); sv && sv->k == SimpleJson::K::Num) {
+                            pt.stretchStiff = std::clamp(sv->n, 0.0, 1.0);
+                        }
+                        if (const SimpleJson* bv = pObj.find("bendStiffness"); bv && bv->k == SimpleJson::K::Num) {
+                            pt.bendStiff = std::clamp(bv->n, 0.0, 1.0);
+                        }
+                        if (const SimpleJson* fv = pObj.find("followStiffness"); fv && fv->k == SimpleJson::K::Num) {
+                            pt.followStiff = std::clamp(fv->n, 0.0, 1.0);
+                        }
+                        if (const SimpleJson* mv = pObj.find("defaultMass"); mv && mv->k == SimpleJson::K::Num) {
+                            pt.vertexMass = mv->n;
+                        }
+                        if (const SimpleJson* iv = pObj.find("substeps"); iv && iv->k == SimpleJson::K::Num) {
+                            pt.iterations = static_cast<u32>(std::clamp(std::lround(iv->n), 1l, 64l));
+                        }
+                        if (const SimpleJson* gv = pObj.find("gravity"); gv && gv->k == SimpleJson::K::Arr && gv->a.size() == 3u) {
+                            pt.gravity = {gv->a[0].n, gv->a[1].n, gv->a[2].n};
+                        }
+                    }
                 } else if (k == "curvature") {
                     auto& ct = scene.ensureCurvatureTag(id);
                     ct.retopology = en;
-                    f64 ang = 0.0;
-                    if (pStr && extractJsonNumberField(*pStr, "angle", ang)) ct.angleDeg = std::clamp(ang, 1.0, 60.0);
+                    if (hasParams) {
+                        if (const SimpleJson* av = pObj.find("angle"); av && av->k == SimpleJson::K::Num) {
+                            ct.angleDeg = std::clamp(av->n, 1.0, 60.0);
+                        }
+                        if (const SimpleJson* sv = pObj.find("smooth"); sv && sv->k == SimpleJson::K::Num) {
+                            ct.smooth = std::max(0.0, sv->n * 0.001);
+                        }
+                        if (const SimpleJson* dv = pObj.find("deviation"); dv && dv->k == SimpleJson::K::Num) {
+                            ct.deviation = std::max(0.0, dv->n * 0.001);
+                        }
+                        if (const SimpleJson* mv = pObj.find("mode"); mv && mv->k == SimpleJson::K::Str) {
+                            ct.mode = (toLowerCopy(mv->s) == "gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
+                        }
+                    }
                     scene.markCadDirty();
-                } else {
-                    return {false, "Unknown tag kind: " + k};
                 }
             }
+
+            std::vector<TagSnap> afterSnaps;
+            afterSnaps.reserve(ids.size());
+            for (EntityId id : ids) afterSnaps.push_back(captureTag(id));
+
+            HistoryEntry he{};
+            he.label = "Set " + k + " Tag";
+            HistoryCustomOp op{};
+            op.approxBytes = 512u * ids.size();
+            op.undoFn = [restoreTag, bs = std::move(beforeSnaps)]() {
+                for (const auto& s : bs) restoreTag(s);
+            };
+            op.redoFn = [restoreTag, as = std::move(afterSnaps)]() {
+                for (const auto& s : as) restoreTag(s);
+            };
+            he.ops.push_back(std::move(op));
+            scene.commitHistory(std::move(he));
             return {true, "Updated " + k + " tag", ids[0]};
         });
 
@@ -3787,11 +4871,55 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 oss << "]}";
                 return {true, oss.str(), id};
             }
+
+            struct MorphSnap {
+                Guid128                       guid{};
+                std::optional<MorphTag>       tag;
+                u32                           meshIdx = kInvalidU32;
+                std::optional<CanonicalMesh>  mesh;
+                std::optional<SplineNodeData> spline;
+            };
+            auto captureMorphSnap = [&]() -> MorphSnap {
+                MorphSnap s{};
+                s.guid = scene.guids()[scene.toDense(id)];
+                if (const auto* cur = scene.morphTag(id)) s.tag = *cur;
+                s.meshIdx = scene.meshIndices()[scene.toDense(id)];
+                if (meshes && s.meshIdx < meshes->size()) s.mesh = (*meshes)[s.meshIdx];
+                if (const auto* sd = scene.splineData(id)) s.spline = *sd;
+                return s;
+            };
+            auto restoreMorphSnap = [&scene, meshes](const MorphSnap& s) {
+                const EntityId eid = scene.findByGuid(s.guid);
+                if (!eid.isValid() || !scene.isAlive(eid)) return;
+                if (s.tag) scene.ensureMorphTag(eid) = *s.tag;
+                else scene.removeMorphTag(eid);
+                if (s.mesh && meshes && s.meshIdx < meshes->size()) {
+                    (*meshes)[s.meshIdx] = *s.mesh;
+                    scene.setMeshIndex(eid, s.meshIdx, (*meshes)[s.meshIdx].sphere);
+                }
+                if (s.spline) scene.setSplineData(eid, *s.spline, false);
+                scene.markCadDirty();
+            };
+            auto commitMorphUndo = [&](const MorphSnap& before, const std::string& label) {
+                MorphSnap after = captureMorphSnap();
+                HistoryEntry he{};
+                he.label = label;
+                HistoryCustomOp op{};
+                op.approxBytes = 1024u;
+                op.undoFn = [restoreMorphSnap, b = before]() { restoreMorphSnap(b); };
+                op.redoFn = [restoreMorphSnap, a = std::move(after)]() { restoreMorphSnap(a); };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+            };
+
+            const MorphSnap beforeSnap = captureMorphSnap();
+
             if (act == "addtag" || act == "create" || act == "add") {
                 auto& mt = scene.ensureMorphTag(id);
                 const u32 mi = scene.meshIndices()[scene.toDense(id)];
                 if (meshes && mi < meshes->size()) mt.capturePolygonRest((*meshes)[mi]);
                 else if (const auto* sd = scene.splineData(id)) mt.captureSplineRest(sd->cage);
+                commitMorphUndo(beforeSnap, "Attach Morph Tag");
                 return {true, "Attached MorphTag", id};
             }
             auto* mt = scene.morphTag(id);
@@ -3812,39 +4940,61 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const u32 mi = scene.meshIndices()[scene.toDense(id)];
                 if (meshes && mi < meshes->size()) mt->addPoseFromPolygon((*meshes)[mi], nm);
                 else if (const auto* sd = scene.splineData(id)) mt->addPoseFromSpline(sd->cage, nm);
+                commitMorphUndo(beforeSnap, "Add Morph Pose");
                 return {true, "Captured pose " + nm, id};
             }
             if (act == "setmode" || act == "mode") {
-                const std::string m = CommandBus::getArg<std::string>(args, "mode") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "mode")) : "solve";
-                mt->mode = (m == "edit") ? MorphMode::Edit : (m == "modelling" ? MorphMode::Modelling : MorphMode::Solve);
+                const auto* modeArg = CommandBus::getArg<std::string>(args, "mode");
+                if (!modeArg || modeArg->empty()) return {false, "mode is required (Solve|Edit|Modelling)"};
+                const std::string m = toLowerCopy(*modeArg);
+                if (m == "solve") mt->mode = MorphMode::Solve;
+                else if (m == "edit") mt->mode = MorphMode::Edit;
+                else if (m == "modelling" || m == "modeling") mt->mode = MorphMode::Modelling;
+                else return {false, "Unknown Morph mode: " + *modeArg + " (expected Solve|Edit|Modelling)"};
                 scene.markCadDirty();
+                commitMorphUndo(beforeSnap, "Set Morph Mode");
                 return {true, "Updated Morph mode", id};
             }
             const u32 idx = resolvePoseIdx(poseTok);
             if (act == "renamepose" || act == "rename") {
                 const auto* nm = CommandBus::getArg<std::string>(args, "name");
                 if (idx >= mt->poses.size() || !nm || !mt->renamePose(idx, *nm)) return {false, "Rename pose failed"};
+                commitMorphUndo(beforeSnap, "Rename Morph Pose");
                 return {true, "Renamed pose", id};
             }
             if (act == "deletepose" || act == "delete" || act == "remove") {
                 if (idx >= mt->poses.size()) return {false, "Pose not found"};
-                mt->poses.erase(mt->poses.begin() + static_cast<std::ptrdiff_t>(idx));
+                mt->removePose(idx);
                 scene.markCadDirty();
+                commitMorphUndo(beforeSnap, "Delete Morph Pose");
                 return {true, "Deleted pose", id};
             }
             if (act == "setweight" || act == "weights" || act == "values" || act == "set") {
                 if (const auto* vals = CommandBus::getArg<std::string>(args, "values"); vals && !vals->empty()) {
-                    for (u32 i = 0; i < mt->poses.size(); ++i) {
-                        f64 w = 0.0;
-                        if (extractJsonNumberField(*vals, mt->poses[i].name, w) || extractJsonNumberField(*vals, mt->poses[i].id, w)) {
-                            mt->setPoseWeight(i, w);
-                        }
+                    SimpleJson obj{};
+                    if (!parseSimpleJson(*vals, obj) || obj.k != SimpleJson::K::Obj) {
+                        return {false, "values must be a JSON object mapping pose names to finite numbers"};
                     }
+                    std::vector<std::pair<u32, f64>> updates;
+                    updates.reserve(obj.o.size());
+                    for (const auto& [pk, pv] : obj.o) {
+                        if (pv.k != SimpleJson::K::Num || !std::isfinite(pv.n)) {
+                            return {false, "Morph weight for '" + pk + "' must be a finite number"};
+                        }
+                        u32 foundIdx = kInvalidU32;
+                        for (u32 i = 0; i < mt->poses.size(); ++i) {
+                            if (mt->poses[i].name == pk || mt->poses[i].id == pk) { foundIdx = i; break; }
+                        }
+                        if (foundIdx == kInvalidU32) return {false, "Unknown morph pose: " + pk};
+                        updates.emplace_back(foundIdx, pv.n);
+                    }
+                    for (const auto& [pi, w] : updates) mt->setPoseWeight(pi, w);
                     scene.markCadDirty();
                     if (meshes) {
                         std::vector<u32> reb;
                         scene.evaluateCadGenerators(*meshes, reb);
                     }
+                    commitMorphUndo(beforeSnap, "Set Morph Weights");
                     return {true, "Updated pose weights", id};
                 }
                 if (idx >= mt->poses.size()) return {false, "Pose not found"};
@@ -3854,13 +5004,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     std::vector<u32> reb;
                     scene.evaluateCadGenerators(*meshes, reb);
                 }
+                commitMorphUndo(beforeSnap, "Set Morph Weight");
                 return {true, "Updated pose weight", id};
             }
             if (act == "setinterp" || act == "interpolation") {
-                const std::string s = CommandBus::getArg<std::string>(args, "interpolation") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "interpolation")) : "linear";
+                const auto* interpArg = CommandBus::getArg<std::string>(args, "interpolation");
+                const std::string s = interpArg ? toLowerCopy(*interpArg) : "linear";
+                if (s != "linear" && s != "arc" && s != "spline") return {false, "Unknown Morph interpolation: " + s};
                 const MorphInterp mi = (s == "arc") ? MorphInterp::Arc : (s == "spline" ? MorphInterp::Spline : MorphInterp::Linear);
                 if (idx >= mt->poses.size() || !mt->setPoseInterp(idx, mi)) return {false, "Pose not found"};
                 scene.markCadDirty();
+                commitMorphUndo(beforeSnap, "Set Morph Interpolation");
                 return {true, "Updated Morph interp", id};
             }
             return {false, "Unknown morph.edit action: " + act};
@@ -3918,9 +5072,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [&scene, resolveEntity](const CommandArgs& args) -> CommandResult {
             const EntityId id = resolveEntity(args, "id");
             auto* pt = (id.isValid() && scene.isAlive(id)) ? scene.physicsTag(id) : nullptr;
-            const auto* sd = (id.isValid() && scene.isAlive(id)) ? scene.splineData(id) : nullptr;
+            auto* sd = (id.isValid() && scene.isAlive(id)) ? scene.splineDataMut(id) : nullptr;
             if (!pt || !sd) return {false, "Entity requires Spline + SplinePhysicsTag"};
-            pt->resetFromCage(sd->cage);
+            pt->restoreToRest(sd->cage);
+            scene.markCadDirty();
             return {true, "Physics reset to rest cage", id};
         });
 
@@ -3931,48 +5086,48 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            auto& pt = scene.ensurePhysicsTag(id);
+            // Validate ALL inputs BEFORE implicitly creating a physics tag or clearing existing pin maps!
+            std::optional<f64> newDefaultMass;
             if (args.contains("defaultMass")) {
-                const f64 dm = readDouble(args, "defaultMass", pt.vertexMass);
-                if (!std::isfinite(dm) || dm <= 0.0) return {false, "defaultMass must be > 0"};
-                pt.vertexMass = dm;
+                const f64 dm = readDouble(args, "defaultMass", -1.0);
+                if (!std::isfinite(dm) || dm <= 0.0) return {false, "defaultMass must be finite and > 0"};
+                newDefaultMass = dm;
             }
+            std::vector<std::pair<std::string, f64>> parsedMasses;
+            if (const auto* mStr = CommandBus::getArg<std::string>(args, "masses"); mStr && !mStr->empty()) {
+                SimpleJson obj{};
+                if (!parseSimpleJson(*mStr, obj) || obj.k != SimpleJson::K::Obj) {
+                    return {false, "masses must be a JSON object mapping vertex IDs to non-negative numbers"};
+                }
+                parsedMasses.reserve(obj.o.size());
+                for (const auto& [mk, mv] : obj.o) {
+                    if (mv.k != SimpleJson::K::Num || !std::isfinite(mv.n) || mv.n < 0.0) {
+                        return {false, "Per-vertex mass for '" + mk + "' must be finite and non-negative"};
+                    }
+                    parsedMasses.emplace_back(mk, mv.n);
+                }
+            }
+            auto& pt = scene.ensurePhysicsTag(id);
+            if (newDefaultMass) pt.vertexMass = *newDefaultMass;
             if (const auto* rep = CommandBus::getArg<bool>(args, "replace"); rep && *rep) {
                 pt.namedMasses.clear();
                 pt.vertexMasses.clear();
             }
-            if (const auto* mStr = CommandBus::getArg<std::string>(args, "masses"); mStr && !mStr->empty()) {
+            if (!parsedMasses.empty()) {
                 const auto* sd = scene.splineData(id);
-                size_t p = 0;
-                while (p < mStr->size()) {
-                    const size_t q1 = mStr->find('"', p);
-                    if (q1 == std::string::npos) break;
-                    const size_t q2 = mStr->find('"', q1 + 1);
-                    if (q2 == std::string::npos) break;
-                    const std::string key = mStr->substr(q1 + 1, q2 - q1 - 1);
-                    const size_t col = mStr->find(':', q2 + 1);
-                    if (col == std::string::npos) break;
-                    size_t vs = col + 1;
-                    while (vs < mStr->size() && std::isspace(static_cast<unsigned char>((*mStr)[vs]))) ++vs;
-                    char* end = nullptr;
-                    const f64 mv = std::strtod(mStr->c_str() + vs, &end);
-                    if (end && end != mStr->c_str() + vs && std::isfinite(mv) && mv >= 0.0) {
-                        bool updatedNamed = false;
-                        for (auto& kv : pt.namedMasses) {
-                            if (kv.first == key) { kv.second = mv; updatedNamed = true; break; }
-                        }
-                        if (!updatedNamed) pt.namedMasses.emplace_back(key, mv);
-                        if (sd) {
-                            for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
-                                if (sd->cage.vertices[vi].id == key || std::to_string(vi) == key) {
-                                    if (pt.vertexMasses.size() <= vi) pt.vertexMasses.resize(vi + 1u, pt.vertexMass);
-                                    pt.vertexMasses[vi] = mv;
-                                }
+                for (const auto& [key, mv] : parsedMasses) {
+                    bool updatedNamed = false;
+                    for (auto& kv : pt.namedMasses) {
+                        if (kv.first == key) { kv.second = mv; updatedNamed = true; break; }
+                    }
+                    if (!updatedNamed) pt.namedMasses.emplace_back(key, mv);
+                    if (sd) {
+                        for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
+                            if (sd->cage.vertices[vi].id == key || std::to_string(vi) == key) {
+                                if (pt.vertexMasses.size() <= vi) pt.vertexMasses.resize(vi + 1u, pt.vertexMass);
+                                pt.vertexMasses[vi] = mv;
                             }
                         }
-                        p = static_cast<size_t>(end - mStr->c_str());
-                    } else {
-                        p = vs + 1;
                     }
                 }
             }
@@ -4137,7 +5292,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
+            // Validate every entity BEFORE temporarily evaluating another frame!
+            for (EntityId eid : ids) {
+                if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Entity not alive"};
+            }
             const f64 tSec = readDouble(args, "timeSec", 0.0);
+            if (!std::isfinite(tSec)) return {false, "timeSec must be finite"};
             const auto& tl = scene.animation().timeline();
             const f64 savedF = tl.currentFrame;
             const f64 targetF = tSec * std::max(1.0, tl.fps);
@@ -4145,12 +5305,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             scene.animation().evaluateIntoScene(scene, targetF);
             scene.evaluateHierarchy(jobs);
             std::ostringstream oss;
+            oss.precision(12);
             oss << "{\"timeSec\":" << tSec << ",\"items\":[";
             for (size_t i = 0; i < ids.size(); ++i) {
-                if (!ids[i].isValid() || !scene.isAlive(ids[i])) return {false, "Entity not alive"};
-                const Vec3d wp = scene.worldTransforms()[scene.toDense(ids[i])].translationVec();
+                const Mat4d& wm = scene.worldTransforms()[scene.toDense(ids[i])];
+                const Vec3d wp = wm.translationVec();
                 if (i > 0) oss << ",";
-                oss << "{\"id\":" << ids[i].raw << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]}";
+                oss << "{\"id\":" << ids[i].raw
+                    << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]"
+                    << ",\"matrix\":[";
+                for (int c = 0; c < 16; ++c) {
+                    if (c > 0) oss << ",";
+                    const f64 val = (c == 12 || c == 13 || c == 14) ? (wm.m[c] * 1000.0) : wm.m[c];
+                    oss << val;
+                }
+                oss << "]}";
             }
             oss << "]}";
             scene.animation().evaluateIntoScene(scene, savedF);
@@ -4168,24 +5337,89 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const Guid128 g = scene.guids()[scene.toDense(id)];
             const f64 targetF = static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"));
             const std::string side = toLowerCopy(*CommandBus::getArg<std::string>(args, "side"));
+            if (side != "in" && side != "out") {
+                return {false, "Invalid tangent side: " + side + " (expected in|out)"};
+            }
             const Vec3d vec = *CommandBus::getArg<Vec3d>(args, "vector");
+            if (!std::isfinite(vec.x) || !std::isfinite(vec.y) || !std::isfinite(vec.z)) {
+                return {false, "Tangent vector must be finite"};
+            }
             const bool indep = CommandBus::getArg<bool>(args, "independent") ? *CommandBus::getArg<bool>(args, "independent") : false;
+
+            // Locate matching position tracks at targetF BEFORE mutating
+            bool foundAny = false;
+            for (const auto& tr : scene.animation().tracks()) {
+                if (tr.targetGuid != g) continue;
+                if (tr.channel != AnimChannelKind::PosX && tr.channel != AnimChannelKind::PosY && tr.channel != AnimChannelKind::PosZ) continue;
+                for (const auto& k : tr.keys) {
+                    if (std::abs(k.frame - targetF) <= 1e-3) { foundAny = true; break; }
+                }
+            }
+            if (!foundAny) return {false, "No position keyframe found at frame"};
+
+            struct TrackKeysSnap {
+                AnimChannelKind       channel;
+                std::vector<Keyframe> keys;
+            };
+            std::vector<TrackKeysSnap> beforeSnaps, afterSnaps;
             u32 touched = 0;
             for (auto& tr : scene.animation().tracksMut()) {
                 if (tr.targetGuid != g) continue;
-                for (auto& k : tr.keys) {
-                    if (std::abs(k.frame - targetF) > 1e-3) continue;
+                f64 dvMeters = 0.0;
+                if (tr.channel == AnimChannelKind::PosX) dvMeters = vec.x * 0.001;
+                else if (tr.channel == AnimChannelKind::PosY) dvMeters = vec.y * 0.001;
+                else if (tr.channel == AnimChannelKind::PosZ) dvMeters = vec.z * 0.001;
+                else continue;
+
+                bool hitTrack = false;
+                for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
+                    if (std::abs(tr.keys[ki].frame - targetF) > 1e-3) continue;
+                    if (!hitTrack) {
+                        beforeSnaps.push_back({tr.channel, tr.keys});
+                        hitTrack = true;
+                    }
+                    auto& k = tr.keys[ki];
                     k.autoTangent = false;
                     k.interp = InterpMode::CubicBezier;
-                    if (side == "in" || side == "left") {
-                        k.inTangent = {vec.x, vec.y};
-                        if (!indep) k.outTangent = {-vec.x, -vec.y};
+                    const f64 dtPrev = (ki > 0) ? (k.frame - tr.keys[ki - 1].frame) / 3.0 : 5.0;
+                    const f64 dtNext = (ki + 1 < tr.keys.size()) ? (tr.keys[ki + 1].frame - k.frame) / 3.0 : 5.0;
+                    const f64 inDt  = (k.inTangent.x < -1e-6) ? k.inTangent.x : -dtPrev;
+                    const f64 outDt = (k.outTangent.x >  1e-6) ? k.outTangent.x :  dtNext;
+                    if (side == "in") {
+                        k.inTangent = {inDt, dvMeters};
+                        k.hasInTangent = true;
+                        if (!indep) { k.outTangent = {outDt, -dvMeters}; k.hasOutTangent = true; }
                     } else {
-                        k.outTangent = {vec.x, vec.y};
-                        if (!indep) k.inTangent = {-vec.x, -vec.y};
+                        k.outTangent = {outDt, dvMeters};
+                        k.hasOutTangent = true;
+                        if (!indep) { k.inTangent = {inDt, -dvMeters}; k.hasInTangent = true; }
                     }
                     ++touched;
                 }
+                if (hitTrack) afterSnaps.push_back({tr.channel, tr.keys});
+            }
+            if (touched > 0) {
+                HistoryEntry he{};
+                he.label = "Edit Animation Tangent";
+                HistoryCustomOp op{};
+                op.approxBytes = 512u;
+                auto applySnap = [&scene, g](const std::vector<TrackKeysSnap>& snaps) {
+                    for (const auto& s : snaps) {
+                        if (auto* tr = scene.animation().findTrack(g, s.channel)) {
+                            tr->keys = s.keys;
+                        }
+                    }
+                    scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                    JobSystem jobs(1);
+                    scene.evaluateHierarchy(jobs);
+                };
+                op.undoFn = [applySnap, bs = std::move(beforeSnaps)]() { applySnap(bs); };
+                op.redoFn = [applySnap, as = std::move(afterSnaps)]() { applySnap(as); };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                JobSystem jobs(1);
+                scene.evaluateHierarchy(jobs);
             }
             return {touched > 0, "{\"updatedKeys\":" + std::to_string(touched) + "}", id};
         });
@@ -4197,10 +5431,64 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             std::vector<Vec3d> pts, keys;
-            if (!scene.animation().sampleEntityMotionPath(scene, id, 32u, pts, keys)) {
-                return {true, "{\"samples\":0,\"keys\":0}", id};
+            std::vector<f64> keyFrames;
+            if (!scene.animation().sampleEntityMotionPath(scene, id, 32u, pts, keys, &keyFrames)) {
+                return {true, "{\"samples\":[],\"keys\":[],\"sample\":null}", id};
             }
-            return {true, "{\"samples\":" + std::to_string(pts.size()) + ",\"keys\":" + std::to_string(keys.size()) + "}", id};
+            const f64 reqFrame = CommandBus::getArg<i64>(args, "frame")
+                                     ? static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"))
+                                     : scene.animation().timeline().currentFrame;
+            // Read-only world evaluation at reqFrame without mutating SceneStore
+            std::vector<EntityId> chain;
+            for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.parentOf(cur)) {
+                chain.push_back(cur);
+                if (chain.size() > 64) break;
+            }
+            std::reverse(chain.begin(), chain.end());
+            Mat4d acc = Mat4d::identity();
+            for (EntityId node : chain) {
+                const u32 ns = scene.toDense(node);
+                const Guid128 ng = scene.guids()[ns];
+                const Mat4d& loc = scene.localTransforms()[ns];
+                Vec3d p = loc.translationVec();
+                Vec3d r = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
+                Vec3d s = loc.columnLengths();
+                bool anim = false;
+                for (const auto& tr : scene.animation().tracks()) {
+                    if (tr.targetGuid != ng || tr.keys.empty()) continue;
+                    const f64 v = tr.evaluate(reqFrame);
+                    switch (tr.channel) {
+                    case AnimChannelKind::PosX: p.x = v; anim = true; break;
+                    case AnimChannelKind::PosY: p.y = v; anim = true; break;
+                    case AnimChannelKind::PosZ: p.z = v; anim = true; break;
+                    case AnimChannelKind::RotX: r.x = v; anim = true; break;
+                    case AnimChannelKind::RotY: r.y = v; anim = true; break;
+                    case AnimChannelKind::RotZ: r.z = v; anim = true; break;
+                    case AnimChannelKind::SclX: s.x = std::max(v, 1e-4); anim = true; break;
+                    case AnimChannelKind::SclY: s.y = std::max(v, 1e-4); anim = true; break;
+                    case AnimChannelKind::SclZ: s.z = std::max(v, 1e-4); anim = true; break;
+                    default: break;
+                    }
+                }
+                acc = Mat4d::mulAffine(acc, anim ? Mat4d::trs(p, r * (kPiD / 180.0), s) : loc);
+            }
+            const Vec3d sampleW = acc.translationVec() * 1000.0;
+
+            std::ostringstream oss;
+            oss.precision(12);
+            oss << "{\"samples\":[";
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "[" << (pts[i].x * 1000.0) << "," << (pts[i].y * 1000.0) << "," << (pts[i].z * 1000.0) << "]";
+            }
+            oss << "],\"keys\":[";
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (i > 0) oss << ",";
+                const f64 kf = (i < keyFrames.size()) ? keyFrames[i] : 0.0;
+                oss << "{\"frame\":" << kf << ",\"world\":[" << (keys[i].x * 1000.0) << "," << (keys[i].y * 1000.0) << "," << (keys[i].z * 1000.0) << "]}";
+            }
+            oss << "],\"sample\":{\"frame\":" << reqFrame << ",\"world\":[" << sampleW.x << "," << sampleW.y << "," << sampleW.z << "]}}";
+            return {true, oss.str(), id};
         });
 
     bus.registerCommand(
@@ -4210,7 +5498,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             oss << "{\"open\":" << (state->curvesVisible ? "true" : "false")
                 << ",\"visible\":" << (state->curvesVisible ? "true" : "false")
                 << ",\"mode\":" << jsonEscapeStr(state->curvesMode)
-                << ",\"tracks\":" << scene.animation().tracks().size() << "}";
+                << ",\"axes\":[";
+            for (size_t i = 0; i < state->curvesAxes.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << state->curvesAxes[i];
+            }
+            oss << "],\"tracks\":" << scene.animation().tracks().size() << "}";
             return {true, oss.str()};
         });
 
@@ -4218,11 +5511,67 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"curves.view", "Configure Curves Editor visibility, mode, axes, and fit",
          {{"open", ArgType::Bool, false}, {"mode", ArgType::String, false},
           {"axes", ArgType::Any, false}, {"fit", ArgType::Bool, false}}},
-        [state](const CommandArgs& args) -> CommandResult {
-            if (const auto* v = CommandBus::getArg<bool>(args, "open")) state->curvesVisible = *v;
-            if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) state->curvesMode = *m;
-            return {true, "{\"open\":" + std::string(state->curvesVisible ? "true" : "false") +
-                          ",\"mode\":" + jsonEscapeStr(state->curvesMode) + "}"};
+        [&scene, state](const CommandArgs& args) -> CommandResult {
+            std::string nextMode = state->curvesMode;
+            if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
+                const std::string lm = toLowerCopy(*m);
+                if (lm != "time" && lm != "2d" && lm != "3d") {
+                    return {false, "Invalid curves mode: " + *m + " (expected time|2d|3d)"};
+                }
+                nextMode = lm;
+            }
+            const size_t trackCount = scene.animation().tracks().size();
+            const bool nextOpen = CommandBus::getArg<bool>(args, "open") ? *CommandBus::getArg<bool>(args, "open") : state->curvesVisible;
+            if (nextOpen || CommandBus::getArg<std::string>(args, "mode") != nullptr) {
+                if (nextMode == "2d" && trackCount < 2u) {
+                    return {false, "2d dependency mode requires at least 2 animation channels"};
+                }
+                if (nextMode == "3d" && trackCount < 3u) {
+                    return {false, "3d dependency mode requires at least 3 animation channels"};
+                }
+            }
+            std::vector<u32> nextAxes = state->curvesAxes;
+            if (const auto* aStr = CommandBus::getArg<std::string>(args, "axes"); aStr && !aStr->empty()) {
+                SimpleJson arr{};
+                if (!parseSimpleJson(*aStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
+                    return {false, "axes must be a non-empty JSON array of channel indices"};
+                }
+                std::vector<u32> parsed;
+                std::unordered_set<u32> seen;
+                for (const auto& el : arr.a) {
+                    i64 iv = -1;
+                    if (!el.asExactInt(iv) || iv < 0 || static_cast<size_t>(iv) >= trackCount) {
+                        return {false, "Curves axis index out of range"};
+                    }
+                    const u32 idx = static_cast<u32>(iv);
+                    if (!seen.insert(idx).second) {
+                        return {false, "Duplicate curves axis index"};
+                    }
+                    parsed.push_back(idx);
+                }
+                if (nextMode == "2d" && parsed.size() != 2u) return {false, "2d mode requires exactly 2 distinct axes"};
+                if (nextMode == "3d" && parsed.size() != 3u) return {false, "3d mode requires exactly 3 distinct axes"};
+                nextAxes = std::move(parsed);
+            } else if (nextMode == "2d" && nextAxes.size() != 2u && trackCount >= 2u) {
+                nextAxes = {0u, 1u};
+            } else if (nextMode == "3d" && nextAxes.size() != 3u && trackCount >= 3u) {
+                nextAxes = {0u, 1u, 2u};
+            }
+
+            state->curvesVisible = nextOpen;
+            state->curvesMode    = nextMode;
+            state->curvesAxes    = std::move(nextAxes);
+
+            std::ostringstream oss;
+            oss << "{\"open\":" << (state->curvesVisible ? "true" : "false")
+                << ",\"mode\":" << jsonEscapeStr(state->curvesMode)
+                << ",\"axes\":[";
+            for (size_t i = 0; i < state->curvesAxes.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << state->curvesAxes[i];
+            }
+            oss << "]}";
+            return {true, oss.str()};
         });
 
     // =========================================================================
@@ -4446,11 +5795,73 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
           {"smooth", ArgType::Double, false}, {"retopology", ArgType::Bool, false}, {"angle", ArgType::Double, false},
           {"deviation", ArgType::Double, false}, {"add", ArgType::Bool, false}, {"tag", ArgType::String, false},
           {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false}}},
-        [&scene, meshes, resolveEntity](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, resolveEntity, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId id = resolveEntity(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 mi = scene.meshIndices()[scene.toDense(id)];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+
+            // Validate configuration parameters BEFORE mutating!
+            const bool hasConfig = args.contains("enabled") || args.contains("mode") || args.contains("smooth") ||
+                                   args.contains("retopology") || args.contains("angle") || args.contains("deviation") ||
+                                   args.contains("add");
+            if (args.contains("smooth")) {
+                const f64 sm = readDouble(args, "smooth", -1.0);
+                if (!std::isfinite(sm) || sm < 0.0) return {false, "smooth radius must be finite and non-negative"};
+            }
+            if (args.contains("angle")) {
+                const f64 an = readDouble(args, "angle", -1.0);
+                if (!std::isfinite(an) || an <= 0.0 || an > 180.0) return {false, "angle must be in (0, 180]"};
+            }
+            if (args.contains("deviation")) {
+                const f64 dv = readDouble(args, "deviation", -1.0);
+                if (!std::isfinite(dv) || dv < 0.0) return {false, "deviation must be non-negative"};
+            }
+            if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
+                const std::string lm = toLowerCopy(*m);
+                if (lm != "bend" && lm != "gaussian") return {false, "Invalid curvature mode: " + *m};
+            }
+
+            if (hasConfig) {
+                const Guid128 g = scene.guids()[scene.toDense(id)];
+                std::optional<std::vector<CurvatureTag>> beforeTags;
+                if (const auto* cts = scene.curvatureTags(id)) beforeTags = *cts;
+                const bool wantEnabled = CommandBus::getArg<bool>(args, "enabled") ? *CommandBus::getArg<bool>(args, "enabled") : true;
+                const bool wantAdd = CommandBus::getArg<bool>(args, "add") ? *CommandBus::getArg<bool>(args, "add") : false;
+                if (!wantEnabled && !wantAdd) {
+                    scene.removeCurvatureTag(id);
+                } else {
+                    CurvatureTag& ct = wantAdd ? scene.addCurvatureTag(id, CurvatureTag{}) : scene.ensureCurvatureTag(id);
+                    if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
+                        ct.mode = (toLowerCopy(*m) == "gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
+                    }
+                    if (args.contains("smooth")) ct.smooth = readDouble(args, "smooth", 0.0) * 0.001;
+                    if (const auto* ret = CommandBus::getArg<bool>(args, "retopology")) ct.retopology = *ret;
+                    if (args.contains("angle")) ct.angleDeg = std::clamp(readDouble(args, "angle", 10.0), 1.0, 60.0);
+                    if (args.contains("deviation")) ct.deviation = readDouble(args, "deviation", 0.0) * 0.001;
+                    scene.markCadDirty();
+                }
+                std::optional<std::vector<CurvatureTag>> afterTags;
+                if (const auto* cts = scene.curvatureTags(id)) afterTags = *cts;
+                HistoryEntry he{};
+                he.label = "Configure Edge Angles";
+                HistoryCustomOp op{};
+                op.approxBytes = 512u;
+                auto restore = [&scene, g](const std::optional<std::vector<CurvatureTag>>& tags) {
+                    const EntityId eid = scene.findByGuid(g);
+                    if (!eid.isValid() || !scene.isAlive(eid)) return;
+                    scene.removeCurvatureTag(eid);
+                    if (tags) {
+                        for (const auto& t : *tags) scene.addCurvatureTag(eid, t);
+                    }
+                    scene.markCadDirty();
+                };
+                op.undoFn = [restore, bt = std::move(beforeTags)]() { restore(bt); };
+                op.redoFn = [restore, at = std::move(afterTags)]() { restore(at); };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+            }
+
             const CanonicalMesh& cm = (*meshes)[mi];
             const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
             const size_t tc = cm.indices.size() / 3u;
@@ -4500,8 +5911,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 scene.evaluateHierarchy(jobs);
                 worldM = scene.worldTransforms()[scene.toDense(*id)].transformPoint(worldM);
             }
-            ViewportCamera& cam = state->activeViewCam;
-            const u32 vw = state->activeViewW, vh = state->activeViewH;
+            ViewportCamera cam = state->activeViewCam;
+            u32 vw = state->activeViewW, vh = state->activeViewH;
+            if (state->viewport.getActive) {
+                state->viewport.getActive(cam, vw, vh);
+            }
+            vw = std::max(vw, 1u);
+            vh = std::max(vh, 1u);
             cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
             Vec2f px{};
             const bool vis = cam.projectWorldToScreen(worldM, vw, vh, px);
@@ -4732,19 +6148,37 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
-            auto gatherWorld = [&](EntityId id, std::vector<Vec3d>& outVerts, std::vector<u32>& outIdx) {
-                const u32 sl = scene.toDense(id);
-                const Mat4d& w = scene.worldTransforms()[sl];
-                const u32 mi = scene.meshIndices()[sl];
-                if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                    const auto& cm = (*meshes)[mi];
-                    outVerts.resize(cm.positions.size());
-                    for (size_t i = 0; i < cm.positions.size(); ++i) {
-                        outVerts[i] = w.transformPoint({cm.positions[i].x, cm.positions[i].y, cm.positions[i].z});
+            auto gatherWorld = [&](EntityId rootId, std::vector<Vec3d>& outVerts, std::vector<u32>& outIdx) {
+                auto appendNode = [&](auto& self, EntityId nid, u32 depth) -> void {
+                    if (depth > 32u || !nid.isValid() || !scene.isAlive(nid)) return;
+                    const u32 sl = scene.toDense(nid);
+                    const Mat4d& w = scene.worldTransforms()[sl];
+                    const u32 mi = scene.meshIndices()[sl];
+                    if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                        const auto& cm = (*meshes)[mi];
+                        const u32 base = static_cast<u32>(outVerts.size());
+                        outVerts.reserve(outVerts.size() + cm.positions.size());
+                        for (const Vec3f& p : cm.positions) {
+                            outVerts.push_back(w.transformPoint({p.x, p.y, p.z}));
+                        }
+                        outIdx.reserve(outIdx.size() + cm.indices.size());
+                        for (u32 idx : cm.indices) outIdx.push_back(base + idx);
+                    } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty()) {
+                        outVerts.reserve(outVerts.size() + sd->cage.vertices.size());
+                        for (const auto& v : sd->cage.vertices) outVerts.push_back(w.transformPoint(v.pos));
                     }
-                    outIdx = cm.indices;
-                } else {
-                    outVerts.push_back(w.translationVec());
+                    const EntityKind k = scene.kinds()[sl];
+                    if (k == EntityKind::Group || (mi >= (meshes ? meshes->size() : 0u) && k != EntityKind::Boolean && k != EntityKind::Unite)) {
+                        for (EntityId child : scene.childrenOf(nid)) {
+                            if (scene.isAlive(child) && (scene.flags()[scene.toDense(child)] & kEntityVisible) != 0u) {
+                                self(self, child, depth + 1u);
+                            }
+                        }
+                    }
+                };
+                appendNode(appendNode, rootId, 0u);
+                if (outVerts.empty() && rootId.isValid() && scene.isAlive(rootId)) {
+                    outVerts.push_back(scene.worldTransforms()[scene.toDense(rootId)].translationVec());
                 }
             };
 
@@ -4840,13 +6274,42 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             u64 totalVerts = cm.positions.size(), totalTris = cm.indices.size() / 3u;
             u64 invalidNormals = 0, hardEdges = 0, softEdges = 0, aliasMismatches = 0;
             std::vector<std::array<f32, 3>> samples;
-            samples.reserve(16);
+
+            bool hasRequestedCorners = false;
+            std::vector<u32> requestedCorners;
+            if (const auto* cStr = CommandBus::getArg<std::string>(args, "corners"); cStr && !cStr->empty()) {
+                SimpleJson arr{};
+                if (!parseSimpleJson(*cStr, arr) || arr.k != SimpleJson::K::Arr) {
+                    return {false, "corners must be a JSON array of corner indices"};
+                }
+                hasRequestedCorners = true;
+                requestedCorners.reserve(arr.a.size());
+                for (const auto& el : arr.a) {
+                    i64 ci = -1;
+                    if (!el.asExactInt(ci) || ci < 0 || static_cast<size_t>(ci) >= cm.indices.size()) {
+                        return {false, "Corner index out of range"};
+                    }
+                    requestedCorners.push_back(static_cast<u32>(ci));
+                }
+            }
 
             for (size_t i = 0; i < cm.normals.size(); ++i) {
                 const Vec3f& n = cm.normals[i];
                 const f32 len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
                 if (!std::isfinite(len) || len < 0.9f || len > 1.1f) ++invalidNormals;
-                if (samples.size() < 16u) samples.push_back({n.x, n.y, n.z});
+                if (!hasRequestedCorners && samples.size() < 16u) samples.push_back({n.x, n.y, n.z});
+            }
+            if (hasRequestedCorners) {
+                samples.reserve(requestedCorners.size());
+                for (u32 ci : requestedCorners) {
+                    const u32 vi = cm.indices[ci];
+                    if (vi < cm.normals.size()) {
+                        const Vec3f& n = cm.normals[vi];
+                        samples.push_back({n.x, n.y, n.z});
+                    } else {
+                        samples.push_back({0.0f, 0.0f, 0.0f});
+                    }
+                }
             }
             const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
             const u64 totalLogical = topo.logicalVertexCount();
@@ -5011,12 +6474,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [&scene](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            std::vector<EvaluatedOccurrence> occs;
-            scene.collectEvaluatedOccurrences(occs, true);
+            std::vector<EvaluatedOccurrence> allOccs;
+            scene.collectEvaluatedOccurrences(allOccs, true);
+            u32 scopedCount = 0;
             u32 mirrored = 0;
-            for (const auto& o : occs) if (o.world.determinant3x3() < 0.0) ++mirrored;
+            for (const auto& o : allOccs) {
+                if (o.ownerId != id && !scene.isAncestorOf(id, o.ownerId)) continue;
+                ++scopedCount;
+                if (o.world.determinant3x3() < 0.0) ++mirrored;
+            }
             std::ostringstream oss;
-            oss << "{\"id\":" << id.raw << ",\"occurrences\":" << occs.size() << ",\"mirrored\":" << mirrored
+            oss << "{\"id\":" << id.raw << ",\"occurrences\":" << scopedCount << ",\"mirrored\":" << mirrored
                 << ",\"hasActiveGenerators\":" << (scene.hasActiveGenerators() ? "true" : "false") << "}";
             return {true, oss.str(), id};
         });
@@ -5024,14 +6492,57 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"diagnostics.softSelection", "Report Soft Selection state, radius, and weights for requested vertices",
          {{"id", ArgType::EntityId, true}, {"vertices", ArgType::Any, true}}},
-        [&scene, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            const auto* vStr = CommandBus::getArg<std::string>(args, "vertices");
+            if (!vStr || vStr->empty()) return {false, "vertices array is required"};
+            SimpleJson arr{};
+            if (!parseSimpleJson(*vStr, arr) || arr.k != SimpleJson::K::Arr) {
+                return {false, "vertices must be a JSON array of vertex indices"};
+            }
+            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+            std::vector<f32> outWeights;
+            if (!arr.a.empty()) {
+                if (!meshes || mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+                const auto topo = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]);
+                const u32 nVerts = topo.logicalVertexCount();
+                std::vector<u32> reqVerts;
+                reqVerts.reserve(arr.a.size());
+                for (const auto& el : arr.a) {
+                    i64 vi = -1;
+                    if (!el.asExactInt(vi) || vi < 0 || static_cast<u32>(vi) >= nVerts) {
+                        return {false, "Vertex index out of range"};
+                    }
+                    reqVerts.push_back(static_cast<u32>(vi));
+                }
+                std::vector<u32> seeds;
+                if (state->selectionMode == "vertex" && scene.selectedEntity() == id) {
+                    for (const auto& tok : state->selectedComponents) {
+                        char* ep = nullptr;
+                        const long vi = std::strtol(tok.c_str(), &ep, 10);
+                        if (ep && *ep == '\0' && vi >= 0 && static_cast<u32>(vi) < nVerts) {
+                            seeds.push_back(static_cast<u32>(vi));
+                        }
+                    }
+                }
+                const f32 radMeters = state->softSelEnabled ? static_cast<f32>(state->softSelRadius * 0.001) : 0.0f;
+                const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters);
+                outWeights.reserve(reqVerts.size());
+                for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
+            }
             std::ostringstream oss;
+            oss.precision(9);
             oss << "{\"id\":" << id.raw
                 << ",\"enabled\":" << (state->softSelEnabled ? "true" : "false")
                 << ",\"radius\":" << state->softSelRadius
-                << ",\"falloff\":" << jsonEscapeStr(state->softSelFalloff) << "}";
+                << ",\"falloff\":" << jsonEscapeStr(state->softSelFalloff)
+                << ",\"weights\":[";
+            for (size_t i = 0; i < outWeights.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << outWeights[i];
+            }
+            oss << "]}";
             return {true, oss.str(), id};
         });
 
@@ -5140,8 +6651,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             u32 matches = 0;
             while ((pos = src.find(q, pos)) != std::string::npos && matches < 1000u) {
                 const u32 line = 1u + static_cast<u32>(std::count(src.begin(), src.begin() + static_cast<std::ptrdiff_t>(pos), '\n'));
+                const size_t u16Offset = utf8ByteOffsetToUtf16(src, pos);
                 if (matches > 0) oss << ",";
-                oss << "{\"offset\":" << pos << ",\"line\":" << line << "}";
+                oss << "{\"offset\":" << u16Offset << ",\"line\":" << line << "}";
                 pos += q.size();
                 ++matches;
             }
@@ -5205,9 +6717,42 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"plugins.command", "Invoke a declared operation on a plugin or plugin object",
          {{"id", ArgType::String, true}, {"operation", ArgType::String, true}, {"args", ArgType::Any, false}}},
-        [&bus, state](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
             const std::string& pid = *CommandBus::getArg<std::string>(args, "id");
             const std::string& op  = *CommandBus::getArg<std::string>(args, "operation");
+            const PluginManifest* p = state->plugins->find(pid);
+            if (!p) return {false, "Plugin not found: " + pid};
+            if (!p->enabled) return {false, "Plugin is disabled: " + pid};
+
+            std::string targetCmd;
+            for (const auto& c : p->commands) {
+                if (c.name == op && !c.targetCommand.empty() && bus.hasCommand(c.targetCommand)) {
+                    targetCmd = c.targetCommand;
+                    break;
+                }
+            }
+            if (targetCmd.empty() && bus.hasCommand(pid + "." + op)) targetCmd = pid + "." + op;
+            if (targetCmd.empty() && bus.hasCommand(op)) targetCmd = op;
+
+            if (!targetCmd.empty()) {
+                const std::string argsJson = CommandBus::getArg<std::string>(args, "args")
+                                                 ? *CommandBus::getArg<std::string>(args, "args")
+                                                 : "{}";
+                const std::string req = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(targetCmd) +
+                                        ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}";
+                const std::string resp = executeFrameAiJson(req, bus, scene);
+                const bool ok = (resp.find("\"ok\":true") != std::string::npos);
+                std::string msg;
+                if (!extractJsonStringField(resp, "message", msg)) msg = resp;
+                EntityId affected = EntityId::invalid();
+                f64 entRaw = 0.0;
+                if (extractJsonNumberField(resp, "entity", entRaw) && entRaw > 0.0) {
+                    const EntityId cand{static_cast<u32>(std::llround(entRaw))};
+                    if (scene.isAlive(cand)) affected = cand;
+                }
+                return {ok, msg, affected};
+            }
+
             CommandArgs fwd;
             if (const auto* a = CommandBus::getArg<std::string>(args, "args")) fwd["args"] = *a;
             return state->plugins->invokeCommand(pid, op, fwd, bus);
@@ -5441,16 +6986,19 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             auto it = state->collabSessions.find(sid);
             if (it == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
             auto& s = it->second;
-            if (const auto* n = CommandBus::getArg<std::string>(args, "name")) {
-                if (n->empty() || n->size() > 256u) return {false, "INVALID_ARGUMENT: invalid name"};
-                s.name = *n;
+            // Validate all fields BEFORE mutating participant presence (P04)!
+            const auto* nArg = CommandBus::getArg<std::string>(args, "name");
+            if (nArg && (nArg->empty() || nArg->size() > 256u)) {
+                return {false, "INVALID_ARGUMENT: invalid name"};
             }
-            if (const auto* t = CommandBus::getArg<std::string>(args, "task")) s.task = *t;
+            i64 newTtl = static_cast<i64>(s.ttlSeconds);
             if (args.contains("ttlSeconds")) {
-                const i64 ttl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
-                if (ttl < 1 || ttl > 86400) return {false, "INVALID_ARGUMENT: ttlSeconds out of range"};
-                s.ttlSeconds = static_cast<u32>(ttl);
+                newTtl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
+                if (newTtl < 1 || newTtl > 86400) return {false, "INVALID_ARGUMENT: ttlSeconds out of range"};
             }
+            if (nArg) s.name = *nArg;
+            if (const auto* t = CommandBus::getArg<std::string>(args, "task")) s.task = *t;
+            if (args.contains("ttlSeconds")) s.ttlSeconds = static_cast<u32>(newTtl);
             s.lastSeenMs  = nowMs();
             s.expiresAtMs = s.lastSeenMs + static_cast<i64>(s.ttlSeconds) * 1000ll;
             emitCollabEvent("participant.updated", sid, "",
@@ -5725,7 +7273,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const std::string argsJson = CommandBus::getArg<std::string>(args, "args") ? *CommandBus::getArg<std::string>(args, "args") : "{}";
             const std::string docPin   = CommandBus::getArg<std::string>(args, "document") ? *CommandBus::getArg<std::string>(args, "document") : "";
             const std::string expJson  = CommandBus::getArg<std::string>(args, "expected") ? *CommandBus::getArg<std::string>(args, "expected") : "";
-            const std::string sig = name + "|" + argsJson + "|" + docPin + "|" + expJson;
+            const std::string sig = name + "|" + canonicalizeJsonText(argsJson) + "|" + docPin + "|" + canonicalizeJsonText(expJson);
 
             // Idempotent receipt replay / reuse protection
             auto rit = sess.requests.find(reqId);

@@ -98,8 +98,10 @@ private:
     std::vector<u8>   matKindFlags_; // bit 0 = transparent, bit 1 = cutout
 
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> texturesByGuid_;
+    std::unordered_map<Guid128, u64, Guid128Hash>             textureHashByGuid_;
     std::unordered_map<Guid128, u8, Guid128Hash>              textureAlphaKindByGuid_; // 0=Opaque, 1=BinaryCutout, 2=SoftBlend
     std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> derivedNormalsByGuid_;
+    std::unordered_map<Guid128, u64, Guid128Hash>             derivedNormalHashByGuid_;
     std::unordered_map<std::string, gpu::GpuTexture>          standaloneTexturesByPath_;
 
     u32                   envMode_     = 0u; // 0=Default, 1=Off, 2=Image

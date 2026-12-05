@@ -227,12 +227,12 @@ struct MeshBuilder {
             const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs);
             const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs);
             if (!inward) {
-                addQuad(bRing[i], bRing[ni], tRing[ni], tRing[i],
-                        {u0, 0.0f}, {u1, 0.0f}, {u1, 1.0f}, {u0, 1.0f},
-                        true, sharpVertical, true, sharpVertical);
-            } else {
                 addQuad(bRing[ni], bRing[i], tRing[i], tRing[ni],
                         {u1, 0.0f}, {u0, 0.0f}, {u0, 1.0f}, {u1, 1.0f},
+                        true, sharpVertical, true, sharpVertical);
+            } else {
+                addQuad(bRing[i], bRing[ni], tRing[ni], tRing[i],
+                        {u0, 0.0f}, {u1, 0.0f}, {u1, 1.0f}, {u0, 1.0f},
                         true, sharpVertical, true, sharpVertical);
             }
         }
@@ -280,24 +280,102 @@ struct MeshBuilder {
         }
     }
 
-    void addHexToCircleCap(f32 hexAcrossFlats, f32 innerR, u32 circleSegs, f32 y, bool top) {
-        const u32 segs = std::max<u32>(6u, (circleSegs / 6u) * 6u);
-        const u32 perSide = segs / 6u;
-        const f32 rCorner = hexAcrossFlats / std::sqrt(3.0f);
-        std::vector<u32> outR(segs), inR(segs);
+    static std::vector<Vec2f> makeHexLoop2D(f32 rCorner, u32 segs) {
+        const u32 s = std::max<u32>(6u, (segs / 6u) * 6u);
+        const u32 perSide = s / 6u;
+        std::vector<Vec2f> out(s);
         for (u32 side = 0; side < 6u; ++side) {
             const f32 a0 = static_cast<f32>(side) * (kPiF / 3.0f);
             const f32 a1 = static_cast<f32>(side + 1u) * (kPiF / 3.0f);
             const Vec2f p0{rCorner * std::cos(a0), rCorner * std::sin(a0)};
             const Vec2f p1{rCorner * std::cos(a1), rCorner * std::sin(a1)};
             for (u32 k = 0; k < perSide; ++k) {
-                const u32 idxS = side * perSide + k;
                 const f32 t = static_cast<f32>(k) / static_cast<f32>(perSide);
-                const Vec2f op{p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t};
-                const f32 ang = std::atan2(op.y, op.x);
-                outR[idxS] = addV({op.x, y, op.y});
-                inR[idxS]  = addV({innerR * std::cos(ang), y, innerR * std::sin(ang)});
+                out[side * perSide + k] = {p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t};
             }
+        }
+        return out;
+    }
+
+    void addSubdividedHexWall(u32 segs, f32 rCorner, f32 y0, f32 y1, bool inward = false) {
+        const u32 s = std::max<u32>(6u, (segs / 6u) * 6u);
+        const u32 perSide = s / 6u;
+        const auto loop = makeHexLoop2D(rCorner, s);
+        std::vector<u32> bRing(s), tRing(s);
+        for (u32 i = 0; i < s; ++i) {
+            bRing[i] = addV({loop[i].x, y0, loop[i].y});
+            tRing[i] = addV({loop[i].x, y1, loop[i].y});
+        }
+        for (u32 i = 0; i < s; ++i) {
+            const u32 ni = (i + 1u) % s;
+            const f32 u0 = static_cast<f32>(i) / static_cast<f32>(s);
+            const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(s);
+            const bool sharpStart = (i % perSide) == 0u;
+            const bool sharpEnd   = (ni % perSide) == 0u;
+            if (!inward) {
+                addQuad(bRing[ni], bRing[i], tRing[i], tRing[ni],
+                        {u1, 0.0f}, {u0, 0.0f}, {u0, 1.0f}, {u1, 1.0f},
+                        true, sharpStart, true, sharpEnd);
+            } else {
+                addQuad(bRing[i], bRing[ni], tRing[ni], tRing[i],
+                        {u0, 0.0f}, {u1, 0.0f}, {u1, 1.0f}, {u0, 1.0f},
+                        true, sharpEnd, true, sharpStart);
+            }
+        }
+    }
+
+    void addHexDisk(u32 segs, f32 rCorner, f32 y, bool top) {
+        const u32 s = std::max<u32>(6u, (segs / 6u) * 6u);
+        const auto loop = makeHexLoop2D(rCorner, s);
+        const u32 center = addV({0.0f, y, 0.0f});
+        std::vector<u32> ring(s);
+        for (u32 i = 0; i < s; ++i) ring[i] = addV({loop[i].x, y, loop[i].y});
+        for (u32 i = 0; i < s; ++i) {
+            const u32 ni = (i + 1u) % s;
+            const Vec2f uv0{0.5f + 0.5f * (loop[i].x / std::max(rCorner, 1e-9f)),
+                            0.5f + 0.5f * (loop[i].y / std::max(rCorner, 1e-9f))};
+            const Vec2f uv1{0.5f + 0.5f * (loop[ni].x / std::max(rCorner, 1e-9f)),
+                            0.5f + 0.5f * (loop[ni].y / std::max(rCorner, 1e-9f))};
+            if (top) addTri(center, ring[ni], ring[i], {0.5f, 0.5f}, uv1, uv0, 1u);
+            else     addTri(center, ring[i], ring[ni], {0.5f, 0.5f}, uv0, uv1, 1u);
+        }
+    }
+
+    void addHexToCircleCap(f32 hexAcrossFlats, f32 innerR, u32 circleSegs, f32 y, bool top) {
+        const u32 segs = std::max<u32>(6u, (circleSegs / 6u) * 6u);
+        const f32 rCorner = hexAcrossFlats / std::sqrt(3.0f);
+        const auto hexLoop = makeHexLoop2D(rCorner, segs);
+        std::vector<u32> outR(segs), inR(segs);
+        for (u32 i = 0; i < segs; ++i) {
+            const f32 ang = (2.0f * kPiF * static_cast<f32>(i)) / static_cast<f32>(segs);
+            outR[i] = addV({hexLoop[i].x, y, hexLoop[i].y});
+            inR[i]  = addV({innerR * std::cos(ang), y, innerR * std::sin(ang)});
+        }
+        for (u32 i = 0; i < segs; ++i) {
+            const u32 ni = (i + 1u) % segs;
+            const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs);
+            const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs);
+            if (top) {
+                addQuad(outR[ni], outR[i], inR[i], inR[ni],
+                        {u1, 1.0f}, {u0, 1.0f}, {u0, 0.0f}, {u1, 0.0f},
+                        true, false, true, false);
+            } else {
+                addQuad(outR[i], outR[ni], inR[ni], inR[i],
+                        {u0, 1.0f}, {u1, 1.0f}, {u1, 0.0f}, {u0, 0.0f},
+                        true, false, true, false);
+            }
+        }
+    }
+
+    void addCircleToHexCap(f32 outerR, f32 hexAcrossFlats, u32 circleSegs, f32 y, bool top) {
+        const u32 segs = std::max<u32>(6u, (circleSegs / 6u) * 6u);
+        const f32 rCorner = hexAcrossFlats / std::sqrt(3.0f);
+        const auto hexLoop = makeHexLoop2D(rCorner, segs);
+        std::vector<u32> outR(segs), inR(segs);
+        for (u32 i = 0; i < segs; ++i) {
+            const f32 ang = (2.0f * kPiF * static_cast<f32>(i)) / static_cast<f32>(segs);
+            outR[i] = addV({outerR * std::cos(ang), y, outerR * std::sin(ang)});
+            inR[i]  = addV({hexLoop[i].x, y, hexLoop[i].y});
         }
         for (u32 i = 0; i < segs; ++i) {
             const u32 ni = (i + 1u) % segs;
@@ -331,26 +409,17 @@ struct MeshBuilder {
 
     // Adds a recessed hex socket (or Phillips cross recess) at top height yTop
     void addHexSocketTop(u32 segs, f32 rOuter, f32 rDrive, f32 yTop, f32 sockDepth) {
+        const u32 cSegs = std::max<u32>(6u, (segs / 6u) * 6u);
         const f32 rD = std::min(rDrive, rOuter * 0.90f);
-        addRevolvedWall(6u, rD, yTop - sockDepth, rD, yTop, true, true);
-        addDisk(6u, rD, yTop - sockDepth, true);
-        // Connect outer circle to inner hex
-        const u32 cSegs = std::max<u32>(24u, (segs / 6u) * 6u);
-        const u32 perSide = cSegs / 6u;
+        addSubdividedHexWall(cSegs, rD, yTop - sockDepth, yTop, true);
+        addHexDisk(cSegs, rD, yTop - sockDepth, true);
+        // Connect outer circle (uniform angles) to inner hex (matching subdivided hex wall)
+        const auto hexLoop = makeHexLoop2D(rD, cSegs);
         std::vector<u32> outR(cSegs), inR(cSegs);
-        for (u32 side = 0; side < 6u; ++side) {
-            const f32 a0 = static_cast<f32>(side) * (kPiF / 3.0f);
-            const f32 a1 = static_cast<f32>(side + 1u) * (kPiF / 3.0f);
-            const Vec2f p0{rD * std::cos(a0), rD * std::sin(a0)};
-            const Vec2f p1{rD * std::cos(a1), rD * std::sin(a1)};
-            for (u32 k = 0; k < perSide; ++k) {
-                const u32 idxS = side * perSide + k;
-                const f32 t = static_cast<f32>(k) / static_cast<f32>(perSide);
-                const Vec2f ip{p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t};
-                const f32 ang = std::atan2(ip.y, ip.x);
-                inR[idxS]  = addV({ip.x, yTop, ip.y});
-                outR[idxS] = addV({rOuter * std::cos(ang), yTop, rOuter * std::sin(ang)});
-            }
+        for (u32 i = 0; i < cSegs; ++i) {
+            const f32 ang = (2.0f * kPiF * static_cast<f32>(i)) / static_cast<f32>(cSegs);
+            inR[i]  = addV({hexLoop[i].x, yTop, hexLoop[i].y});
+            outR[i] = addV({rOuter * std::cos(ang), yTop, rOuter * std::sin(ang)});
         }
         for (u32 i = 0; i < cSegs; ++i) {
             const u32 ni = (i + 1u) % cSegs;
@@ -378,11 +447,11 @@ struct MeshBuilder {
             prevY = yy;
         }
         if (phillips) {
-            // Simple recessed cross-slotted center depression
+            // Simple recessed cross-slotted center depression matching `segs` watertightly
             const f32 d = std::min(sockDepth, hHead * 0.7f);
             const f32 rCross = std::min(rDrive * 0.5f, rTop * 0.88f);
-            addRevolvedWall(12u, rCross * 0.35f, hHead - d, rCross, hHead, true, false);
-            addDisk(12u, rCross * 0.35f, hHead - d, true);
+            addRevolvedWall(segs, rCross * 0.35f, hHead - d, rCross, hHead, true, false);
+            addDisk(segs, rCross * 0.35f, hHead - d, true);
             addAnnulus(segs, rCross, rTop, hHead, true);
         } else {
             addHexSocketTop(segs, rTop, rDrive, hHead, std::min(sockDepth, hHead * 0.75f));
@@ -659,7 +728,14 @@ PulleyProfileDef getPulleyProfile(std::string_view name) {
 
 f64 parseMetricDiameterMm(std::string_view sizeStr, f64 fallbackMm) {
     if (sizeStr.empty()) return fallbackMm;
-    size_t i = 0;
+    size_t start = 0;
+    if (const size_t slash = sizeStr.find('/'); slash != std::string_view::npos) {
+        start = slash + 1u;
+    }
+    for (size_t k = start; k < sizeStr.size(); ++k) {
+        if (sizeStr[k] == 'M' || sizeStr[k] == 'm') { start = k + 1u; break; }
+    }
+    size_t i = start;
     while (i < sizeStr.size() && !std::isdigit(static_cast<unsigned char>(sizeStr[i])) && sizeStr[i] != '.') ++i;
     if (i >= sizeStr.size()) return fallbackMm;
     const f64 v = std::atof(std::string(sizeStr.substr(i)).c_str());
@@ -704,9 +780,9 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
     switch (desc.shape) {
     case SplineShapeType::Cube: {
         // Frame authored origin: Cube minimum corner at (0, 0, 0) -> [0..sx] x [0..sy] x [0..sz]!
-        const f32 sx = static_cast<f32>(std::max(desc.sizeX, 1e-5));
-        const f32 sy = static_cast<f32>(std::max(desc.sizeY, 1e-5));
-        const f32 sz = static_cast<f32>(std::max(desc.sizeZ, 1e-5));
+        const f32 sx = static_cast<f32>(std::max(desc.sizeX, 1e-9));
+        const f32 sy = static_cast<f32>(std::max(desc.sizeY, 1e-9));
+        const f32 sz = static_cast<f32>(std::max(desc.sizeZ, 1e-9));
         mb.addBox(0.0f, 0.0f, 0.0f, sx, sy, sz);
         mb.finalize(outMesh, "Cube");
         return true;
@@ -714,8 +790,8 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
 
     case SplineShapeType::Cylinder: {
         // Frame authored origin: Cylinder bottom centre at (0, 0, 0) -> Y in [0..h]!
-        const f32 r = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-5));
-        const f32 h = static_cast<f32>(std::max(desc.height, 1e-5));
+        const f32 r = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
+        const f32 h = static_cast<f32>(std::max(desc.height, 1e-9));
         mb.addRevolvedWall(segs, r, 0.0f, r, h, false, false);
         mb.addDisk(segs, r, h, true);
         mb.addDisk(segs, r, 0.0f, false);
@@ -725,9 +801,11 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
 
     case SplineShapeType::Tube: {
         // Frame authored origin: Tube bottom centre at (0, 0, 0) -> Y in [0..h]!
-        const f32 rOut = static_cast<f32>(std::max(desc.outerDiameter * 0.5, 2e-5));
-        const f32 rIn  = static_cast<f32>(std::clamp(desc.innerDiameter * 0.5, 1e-5, desc.outerDiameter * 0.49));
-        const f32 h    = static_cast<f32>(std::max(desc.height, 1e-5));
+        const f64 rOutD = std::max(desc.outerDiameter * 0.5, 2e-9);
+        const f64 rInD  = std::clamp(desc.innerDiameter * 0.5, 1e-9, rOutD * 0.99);
+        const f32 rOut  = static_cast<f32>(rOutD);
+        const f32 rIn   = static_cast<f32>(rInD);
+        const f32 h     = static_cast<f32>(std::max(desc.height, 1e-9));
         mb.addRevolvedWall(segs, rOut, 0.0f, rOut, h, false, false);
         mb.addRevolvedWall(segs, rIn,  0.0f, rIn,  h, true,  false);
         mb.addAnnulus(segs, rIn, rOut, h, true);
@@ -737,7 +815,7 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
     }
 
     case SplineShapeType::Sphere: {
-        const f32 r = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-5));
+        const f32 r = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
         const u32 rings = std::max<u32>(8u, segs / 2u);
         const u32 topV = mb.addV({0.0f, +r, 0.0f});
         const u32 botV = mb.addV({0.0f, -r, 0.0f});
@@ -776,7 +854,7 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
     }
 
     case SplineShapeType::Capsule: {
-        const f32 r     = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-5));
+        const f32 r     = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
         const f32 cylH  = static_cast<f32>(std::max(desc.height, 0.0));
         const f32 halfC = 0.5f * cylH;
         const u32 hemi  = std::max<u32>(5u, segs / 4u);
@@ -982,8 +1060,8 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             const f32 rFlange  = static_cast<f32>(dim.flange * 0.5) * sc;
             mb.addRevolvedWall(cSegs, rFlange, 0.0f, rFlange, cFlange, false, false);
             mb.addAnnulus(cSegs, rIn, rFlange, 0.0f, false);
-            mb.addAnnulus(cSegs, rHex * 0.866f, rFlange, cFlange, true);
-            mb.addRevolvedWall(6u, rHex, cFlange, rHex, h, false, true);
+            mb.addCircleToHexCap(rFlange, sFlats, cSegs, cFlange, true);
+            mb.addSubdividedHexWall(cSegs, rHex, cFlange, h, false);
             mb.addHexToCircleCap(sFlats, rIn, cSegs, h, true);
             mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
         } else if (desc.hardwareType == "self-locking" || desc.hardwareType == "nyloc") {
@@ -996,7 +1074,7 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             const f32 rCollar = sFlats * 0.48f;
             const f32 rDome   = sFlats * 0.41f;
             mb.addHexToCircleCap(sFlats, rIn, cSegs, 0.0f, false);
-            mb.addRevolvedWall(6u, rHex, 0.0f, rHex, m, false, true);
+            mb.addSubdividedHexWall(cSegs, rHex, 0.0f, m, false);
             mb.addHexToCircleCap(sFlats, rCollar, cSegs, m, true);
             mb.addRevolvedWall(cSegs, rCollar, m, rDome, h, false, false);
             mb.addAnnulus(cSegs, rIn, rDome, h, true);
@@ -1008,7 +1086,7 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             const f32 rHex   = sFlats / std::sqrt(3.0f);
             const f32 h      = static_cast<f32>(dim.h) * sc;
             mb.addHexToCircleCap(sFlats, rIn, cSegs, 0.0f, false);
-            mb.addRevolvedWall(6u, rHex, 0.0f, rHex, h, false, true);
+            mb.addSubdividedHexWall(cSegs, rHex, 0.0f, h, false);
             mb.addHexToCircleCap(sFlats, rIn, cSegs, h, true);
             mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
         } else {
@@ -1019,7 +1097,7 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             const f32 rHex   = sFlats / std::sqrt(3.0f);
             const f32 h      = static_cast<f32>(dim.h) * sc;
             mb.addHexToCircleCap(sFlats, rIn, cSegs, 0.0f, false);
-            mb.addRevolvedWall(6u, rHex, 0.0f, rHex, h, false, true);
+            mb.addSubdividedHexWall(cSegs, rHex, 0.0f, h, false);
             mb.addHexToCircleCap(sFlats, rIn, cSegs, h, true);
             mb.addRevolvedWall(cSegs, rIn, 0.0f, rIn, h, true, false);
         }
@@ -1066,16 +1144,16 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             for (u32 i = 0; i < nSeg; ++i) {
                 const f32 u0 = static_cast<f32>(i) / static_cast<f32>(nSeg);
                 const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(nSeg);
-                mb.addQuad(rings[i][1], rings[i + 1][1], rings[i + 1][2], rings[i][2], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
-                mb.addQuad(rings[i + 1][0], rings[i][0], rings[i][3], rings[i + 1][3], {u1,0},{u0,0},{u0,1},{u1,1}, true, false, true, false);
-                mb.addQuad(rings[i][2], rings[i + 1][2], rings[i + 1][3], rings[i][3], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
-                mb.addQuad(rings[i][0], rings[i + 1][0], rings[i + 1][1], rings[i][1], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
+                mb.addQuad(rings[i + 1][1], rings[i][1], rings[i][2], rings[i + 1][2], {u1,0},{u0,0},{u0,1},{u1,1}, true, false, true, false);
+                mb.addQuad(rings[i][0], rings[i + 1][0], rings[i + 1][3], rings[i][3], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
+                mb.addQuad(rings[i + 1][2], rings[i][2], rings[i][3], rings[i + 1][3], {u1,0},{u0,0},{u0,1},{u1,1}, true, false, true, false);
+                mb.addQuad(rings[i][1], rings[i + 1][1], rings[i + 1][0], rings[i][0], {u0,0},{u1,0},{u1,1},{u0,1}, true, false, true, false);
             }
-            // Start & end cut faces
-            mb.addQuad(rings[0][0], rings[0][1], rings[0][2], rings[0][3], {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
-            mb.addQuad(rings[nSeg][1], rings[nSeg][0], rings[nSeg][3], rings[nSeg][2], {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+            // Start & end cut faces (outward normals)
+            mb.addQuad(rings[0][1], rings[0][0], rings[0][3], rings[0][2], {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+            mb.addQuad(rings[nSeg][0], rings[nSeg][1], rings[nSeg][2], rings[nSeg][3], {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
         } else if (desc.hardwareType == "DIN 6797J" || desc.hardwareType == "DIN6797J") {
-            // Internal-tooth serrated lock washer
+            // Internal-tooth serrated lock washer: single watertight 2-manifold solid
             const auto& dim = findNearestDin(kDinWasher6797J, dMm);
             const f32 rIn  = static_cast<f32>(dim.id * 0.5) * sc;
             const f32 rOut = static_cast<f32>(dim.od * 0.5) * sc;
@@ -1083,27 +1161,45 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             const f32 t    = static_cast<f32>(dim.t) * sc;
             const f32 eH   = static_cast<f32>(dim.e) * sc;
             const u32 nT   = dim.teeth;
-            // Solid outer ring
-            mb.addRevolvedWall(segs, rOut, 0.0f, rOut, t, false, false);
-            mb.addRevolvedWall(segs, rMid, 0.0f, rMid, t, true,  false);
-            mb.addAnnulus(segs, rMid, rOut, t, true);
-            mb.addAnnulus(segs, rMid, rOut, 0.0f, false);
-            // Twisted internal locking teeth
+            const u32 nStations = nT * 2u;
+            std::vector<f32> angs(nStations);
+            std::vector<u32> outBot(nStations), outTop(nStations), midBot(nStations), midTop(nStations);
             for (u32 k = 0; k < nT; ++k) {
-                const f32 a0 = (2.0f * kPiF * static_cast<f32>(k)) / static_cast<f32>(nT);
-                const f32 a1 = a0 + (0.65f * 2.0f * kPiF) / static_cast<f32>(nT);
-                const Vec3f p0{rIn * std::cos(a0), 0.0f, rIn * std::sin(a0)};
-                const Vec3f p1{rIn * std::cos(a1), eH - t, rIn * std::sin(a1)};
-                const Vec3f p2{rMid * std::cos(a1), 0.0f, rMid * std::sin(a1)};
-                const Vec3f p3{rMid * std::cos(a0), 0.0f, rMid * std::sin(a0)};
-                const u32 b0 = mb.addV(p0), b1 = mb.addV(p1), b2 = mb.addV(p2), b3 = mb.addV(p3);
-                const u32 t0 = mb.addV(p0 + Vec3f{0, t, 0}), t1 = mb.addV(p1 + Vec3f{0, t, 0});
-                const u32 t2 = mb.addV(p2 + Vec3f{0, t, 0}), t3 = mb.addV(p3 + Vec3f{0, t, 0});
-                mb.addQuad(t3, t2, t1, t0, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
-                mb.addQuad(b0, b1, b2, b3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
-                mb.addQuad(b0, t0, t1, b1, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
-                mb.addQuad(b1, t1, t2, b2, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
-                mb.addQuad(b3, b0, t0, t3, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                const f32 step = (2.0f * kPiF) / static_cast<f32>(nT);
+                angs[2u * k]      = step * static_cast<f32>(k);
+                angs[2u * k + 1u] = angs[2u * k] + 0.65f * step;
+            }
+            for (u32 i = 0; i < nStations; ++i) {
+                const f32 ca = std::cos(angs[i]), sa = std::sin(angs[i]);
+                outBot[i] = mb.addV({rOut * ca, 0.0f, rOut * sa});
+                outTop[i] = mb.addV({rOut * ca, t,    rOut * sa});
+                midBot[i] = mb.addV({rMid * ca, 0.0f, rMid * sa});
+                midTop[i] = mb.addV({rMid * ca, t,    rMid * sa});
+            }
+            for (u32 i = 0; i < nStations; ++i) {
+                const u32 ni = (i + 1u) % nStations;
+                const f32 u0 = static_cast<f32>(i) / static_cast<f32>(nStations);
+                const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(nStations);
+                // Outer solid ring: outer wall, top annulus, bottom annulus
+                mb.addQuad(outBot[ni], outBot[i], outTop[i], outTop[ni], {u1,0},{u0,0},{u0,1},{u1,1}, true, false, true, false);
+                mb.addQuad(outTop[ni], outTop[i], midTop[i], midTop[ni], {u1,1},{u0,1},{u0,0},{u1,0}, true, false, true, false);
+                mb.addQuad(outBot[i], outBot[ni], midBot[ni], midBot[i], {u0,1},{u1,1},{u1,0},{u0,0}, true, false, true, false);
+                if ((i & 1u) == 1u) {
+                    // Gap between teeth: inward bore wall at rMid
+                    mb.addQuad(midBot[i], midBot[ni], midTop[ni], midTop[i], {u0,0},{u1,0},{u1,1},{u0,1}, true, true, true, true);
+                } else {
+                    // Twisted internal locking tooth seamlessly attached to the open rMid port [i..ni]
+                    const f32 a0 = angs[i], a1 = angs[ni];
+                    const u32 tipBot0 = mb.addV({rIn * std::cos(a0), 0.0f,   rIn * std::sin(a0)});
+                    const u32 tipTop0 = mb.addV({rIn * std::cos(a0), t,      rIn * std::sin(a0)});
+                    const u32 tipBot1 = mb.addV({rIn * std::cos(a1), eH - t, rIn * std::sin(a1)});
+                    const u32 tipTop1 = mb.addV({rIn * std::cos(a1), eH,     rIn * std::sin(a1)});
+                    mb.addQuad(midTop[ni], midTop[i], tipTop0, tipTop1, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                    mb.addQuad(midBot[i], midBot[ni], tipBot1, tipBot0, {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                    mb.addQuad(tipBot0, tipBot1, tipTop1, tipTop0,      {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                    mb.addQuad(midTop[i], midBot[i], tipBot0, tipTop0,  {0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                    mb.addQuad(midBot[ni], midTop[ni], tipTop1, tipBot1,{0,0},{1,0},{1,1},{0,1}, true, true, true, true);
+                }
             }
         } else {
             const auto& dim = findNearestDin(kDinWasher125, dMm);
@@ -1146,6 +1242,7 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
         const f32 len    = static_cast<f32>(std::max(desc.boltLength, dim.d * sc * 0.5));
         const f32 chamf  = isCsk7982 ? std::min(rShank * 1.4f, len * 0.35f) : std::min(rShank * 0.25f, len * 0.15f);
         const f32 tipR   = isCsk7982 ? (rShank * 0.12f) : (rShank * 0.8f);
+        const u32 cSegs  = std::max<u32>(24u, (segs / 6u) * 6u);
 
         if (isCsk7991 || isCsk965 || isCsk7982) {
             // Countersunk head flush at Y=0, cone descends to -hHead, shank down to -len
@@ -1153,64 +1250,69 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
             const f32 hHead = static_cast<f32>(dim.h) * sc;
             const f32 shankTop = -hHead;
             if (len > hHead + chamf) {
-                mb.addRevolvedWall(segs, tipR, -len, rShank, -len + chamf, false, false);
-                mb.addRevolvedWall(segs, rShank, -len + chamf, rShank, shankTop, false, false);
-                mb.addDisk(segs, tipR, -len, false);
+                mb.addRevolvedWall(cSegs, tipR, -len, rShank, -len + chamf, false, false);
+                mb.addRevolvedWall(cSegs, rShank, -len + chamf, rShank, shankTop, false, false);
+                mb.addDisk(cSegs, tipR, -len, false);
+            } else if (len > hHead + 1e-6f * sc) {
+                mb.addRevolvedWall(cSegs, tipR, -len, rShank, shankTop, false, false);
+                mb.addDisk(cSegs, tipR, -len, false);
+            } else {
+                mb.addDisk(cSegs, rShank, shankTop, false);
             }
-            mb.addRevolvedWall(segs, rShank, shankTop, rHead, 0.0f, false, false);
+            mb.addRevolvedWall(cSegs, rShank, shankTop, rHead, 0.0f, false, false);
             if (isCsk7991) {
                 const f32 rDrive = (static_cast<f32>(dim.drive) * sc) / std::sqrt(3.0f);
                 const f32 dDepth = static_cast<f32>(dim.depth) * sc;
-                mb.addHexSocketTop(segs, rHead, rDrive, 0.0f, std::min(dDepth, hHead * 0.9f));
+                mb.addHexSocketTop(cSegs, rHead, rDrive, 0.0f, std::min(dDepth, hHead * 0.9f));
             } else {
-                // Phillips countersunk recess
+                // Phillips countersunk recess matching cSegs watertightly
                 const f32 rDrive = std::min(static_cast<f32>(dim.drive * 0.5) * sc, rHead * 0.85f);
                 const f32 dDepth = std::min(static_cast<f32>(dim.depth) * sc, hHead * 0.95f);
-                mb.addRevolvedWall(12u, rDrive * 0.25f, -dDepth, rDrive, 0.0f, true, false);
-                mb.addDisk(12u, rDrive * 0.25f, -dDepth, true);
-                mb.addAnnulus(segs, rDrive, rHead, 0.0f, true);
+                mb.addRevolvedWall(cSegs, rDrive * 0.25f, -dDepth, rDrive, 0.0f, true, false);
+                mb.addDisk(cSegs, rDrive * 0.25f, -dDepth, true);
+                mb.addAnnulus(cSegs, rDrive, rHead, 0.0f, true);
             }
         } else {
             // Standard shank (-len .. 0)
-            mb.addRevolvedWall(segs, tipR, -len, rShank, -len + chamf, false, false);
-            mb.addRevolvedWall(segs, rShank, -len + chamf, rShank, 0.0f, false, false);
-            mb.addDisk(segs, tipR, -len, false);
+            mb.addRevolvedWall(cSegs, tipR, -len, rShank, -len + chamf, false, false);
+            mb.addRevolvedWall(cSegs, rShank, -len + chamf, rShank, 0.0f, false, false);
+            mb.addDisk(cSegs, tipR, -len, false);
 
             if (isHex933) {
                 const f32 sFlats = static_cast<f32>(dim.drive) * sc;
                 const f32 rHex   = sFlats / std::sqrt(3.0f);
                 const f32 hHead  = static_cast<f32>(dim.h) * sc;
-                mb.addHexToCircleCap(sFlats, rShank, 24u, 0.0f, false);
-                mb.addRevolvedWall(6u, rHex, 0.0f, rHex, hHead, false, true);
-                mb.addDisk(6u, rHex, hHead, true);
+                mb.addHexToCircleCap(sFlats, rShank, cSegs, 0.0f, false);
+                mb.addSubdividedHexWall(cSegs, rHex, 0.0f, hHead, false);
+                mb.addHexDisk(cSegs, rHex, hHead, true);
             } else if (isFlange) {
                 const f32 rFlange = static_cast<f32>(dim.head * 0.5) * sc;
                 const f32 cFlange = static_cast<f32>(dim.depth) * sc;
                 const f32 sFlats  = static_cast<f32>(dim.drive) * sc;
                 const f32 rHex    = sFlats / std::sqrt(3.0f);
                 const f32 hHead   = static_cast<f32>(dim.h) * sc;
-                mb.addAnnulus(segs, rShank, rFlange, 0.0f, false);
-                mb.addRevolvedWall(segs, rFlange, 0.0f, rFlange, cFlange, false, false);
-                mb.addAnnulus(segs, rHex * 0.866f, rFlange, cFlange, true);
-                mb.addRevolvedWall(6u, rHex, cFlange, rHex, hHead, false, true);
-                mb.addDisk(6u, rHex, hHead, true);
+                mb.addAnnulus(cSegs, rShank, rFlange, 0.0f, false);
+                mb.addRevolvedWall(cSegs, rFlange, 0.0f, rFlange, cFlange, false, false);
+                mb.addCircleToHexCap(rFlange, sFlats, cSegs, cFlange, true);
+                mb.addSubdividedHexWall(cSegs, rHex, cFlange, hHead, false);
+                mb.addHexDisk(cSegs, rHex, hHead, true);
             } else if (isBtn7380 || isPan7985) {
                 const f32 rHead = static_cast<f32>(dim.head * 0.5) * sc;
                 const f32 hHead = static_cast<f32>(dim.h) * sc;
                 const f32 rDrive = isPan7985 ? (static_cast<f32>(dim.drive * 0.5) * sc)
                                              : ((static_cast<f32>(dim.drive) * sc) / std::sqrt(3.0f));
                 const f32 dDepth = static_cast<f32>(dim.depth) * sc;
-                mb.addAnnulus(segs, rShank, rHead, 0.0f, false);
-                mb.addDomedHeadWithSocket(segs, rHead, hHead, rDrive, dDepth, isPan7985);
+                mb.addAnnulus(cSegs, rShank, rHead, 0.0f, false);
+                mb.addDomedHeadWithSocket(cSegs, rHead, hHead, rDrive, dDepth, isPan7985);
             } else {
                 // DIN 912 socket head cap screw with exact hex socket depth!
                 const f32 rHead  = static_cast<f32>(dim.head * 0.5) * sc;
                 const f32 hHead  = static_cast<f32>(dim.h) * sc;
                 const f32 rDrive = (static_cast<f32>(dim.drive) * sc) / std::sqrt(3.0f);
                 const f32 dDepth = static_cast<f32>(dim.depth) * sc;
-                mb.addAnnulus(segs, rShank, rHead, 0.0f, false);
-                mb.addRevolvedWall(segs, rHead, 0.0f, rHead, hHead, false, false);
-                mb.addHexSocketTop(segs, rHead, rDrive, hHead, std::min(dDepth, hHead * 0.85f));
+                mb.addAnnulus(cSegs, rShank, rHead, 0.0f, false);
+                mb.addRevolvedWall(cSegs, rHead, 0.0f, rHead, hHead, false, false);
+                mb.addHexSocketTop(cSegs, rHead, rDrive, hHead, std::min(dDepth, hHead * 0.85f));
             }
         }
         mb.finalize(outMesh, "Bolt " + desc.hardwareSize);
@@ -1230,8 +1332,8 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     switch (desc.shape) {
     case SplineShapeType::Square: {
         // Frame authored origin: Square minimum corner at (0, 0, 0) -> [0..side1] x [0..side2]!
-        const f64 w = std::max(desc.side1, 1e-5);
-        const f64 h = std::max(desc.side2, 1e-5);
+        const f64 w = std::max(desc.side1, 1e-9);
+        const f64 h = std::max(desc.side2, 1e-9);
         outCage = spline_edit::makeSquareSpline(w, h, 0.0, 2);
         const Vec3d shift{0.5 * w, 0.5 * h, 0.0};
         for (auto& v : outCage.vertices) v.pos = v.pos + shift;
@@ -1239,18 +1341,18 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     }
 
     case SplineShapeType::Circle:
-        outCage = spline_edit::makeCircleSpline(std::max(desc.diameter * 0.5, 1e-5), 2);
+        outCage = spline_edit::makeCircleSpline(std::max(desc.diameter * 0.5, 1e-9), 2);
         return true;
 
     case SplineShapeType::Polyhedron:
-        outCage = spline_edit::makeNGonSpline(std::max(desc.diameter * 0.5, 1e-5), std::clamp(desc.faces, 3u, 64u), 2);
+        outCage = spline_edit::makeNGonSpline(std::max(desc.diameter * 0.5, 1e-9), std::clamp(desc.faces, 3u, 64u), 2);
         return true;
 
     case SplineShapeType::Helix: {
         // Frame authored origin: Helix first point at (0, 0, 0)!
         // Exact cubic Bezier quarter-turn arc handles (matching index.html helix formula).
-        const f64 r0 = std::max(desc.startDiameter * 0.5, 1e-5);
-        const f64 r1 = std::max(desc.endDiameter * 0.5, 1e-5);
+        const f64 r0 = std::max(desc.startDiameter * 0.5, 1e-9);
+        const f64 r1 = std::max(desc.endDiameter * 0.5, 1e-9);
         const f64 turns = std::clamp(desc.turns, 0.01, 64.0);
         const f64 pitch = std::max(desc.pitch, 0.0);
         const f64 totalAng = 2.0 * kPiD * turns;

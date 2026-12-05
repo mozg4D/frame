@@ -1773,7 +1773,8 @@ async function writeReport(summary, results, schemas) {
 async function main() {
   const startedAt = new Date().toISOString();
   const filter = process.argv.find(arg => arg.startsWith('--filter='))?.slice(9);
-  const args = {executable: 'native/build/cpu/frame_core_bridge', repoRoot: process.cwd(), mode: 'cpu-core'};
+  const exePath = process.env.FRAME_NATIVE_CORE_BRIDGE || (process.platform === 'win32' ? 'native/build/cpu/frame_core_bridge.exe' : 'native/build/cpu/frame_core_bridge');
+  const args = {executable: exePath, repoRoot: process.cwd(), mode: 'cpu-core'};
   const discovery = await connectNativeBridge(args);
   const tools = discovery.listTools();
   const schemas = new Map(tools.map(tool => [tool.name, tool]));

@@ -43,12 +43,14 @@ struct PlantMeshAccum {
     }
 
     // Tapered woody sleeve along polyline `pts` with radii `rad` (open sleeves grounded at Y=0!)
-    void addWoodySleeve(const std::vector<Vec3f>& pts, const std::vector<f32>& rad, u32 sides) {
+    void addWoodySleeve(const std::vector<Vec3f>& pts, const std::vector<f32>& rad, u32 sides,
+                        bool groundedBase = false, f32 basePhaseRad = 0.0f) {
         if (pts.size() < 2 || sides < 3) return;
         std::vector<std::vector<u32>> rings(pts.size());
-        Vec3f prevUp{1.0f, 0.0f, 0.0f};
+        Vec3f prevUp{std::cos(basePhaseRad), 0.0f, std::sin(basePhaseRad)};
         for (size_t i = 0; i < pts.size(); ++i) {
-            Vec3f t = (i == 0) ? (pts[1] - pts[0])
+            Vec3f t = (i == 0 && groundedBase) ? Vec3f{0.0f, 1.0f, 0.0f}
+                    : (i == 0) ? (pts[1] - pts[0])
                     : (i + 1 == pts.size() ? (pts[i] - pts[i - 1]) : (pts[i + 1] - pts[i - 1]));
             t = normalize(t);
             if (length(t) < 1e-5f) t = {0.0f, 1.0f, 0.0f};
@@ -63,7 +65,9 @@ struct PlantMeshAccum {
             rings[i].resize(sides);
             for (u32 k = 0; k < sides; ++k) {
                 const f32 ang = (2.0f * kPiF * static_cast<f32>(k)) / static_cast<f32>(sides);
-                rings[i][k] = addV(pts[i] + (u * std::cos(ang) + v * std::sin(ang)) * r);
+                Vec3f p = pts[i] + (u * std::cos(ang) + v * std::sin(ang)) * r;
+                if (i == 0 && groundedBase) p.y = 0.0f;
+                rings[i][k] = addV(p);
             }
         }
         for (size_t i = 0; i + 1 < pts.size(); ++i) {
@@ -394,10 +398,26 @@ const char* plantPresetDisplayName(PlantPreset p) {
     return kNames[std::min<u8>(static_cast<u8>(p), 15u)];
 }
 
-PlantPreset parsePlantPreset(std::string_view id) {
-    for (u8 i = 0; i < static_cast<u8>(PlantPreset::Count); ++i) {
-        if (id == plantPresetId(static_cast<PlantPreset>(i))) return static_cast<PlantPreset>(i);
+bool tryParsePlantPreset(std::string_view id, PlantPreset& out) {
+    if (id.empty()) return false;
+    std::string norm;
+    norm.reserve(id.size());
+    for (char c : id) {
+        if (c == '_' || c == ' ') norm.push_back('-');
+        else norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
+    for (u8 i = 0; i < static_cast<u8>(PlantPreset::Count); ++i) {
+        if (norm == plantPresetId(static_cast<PlantPreset>(i))) {
+            out = static_cast<PlantPreset>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+PlantPreset parsePlantPreset(std::string_view id) {
+    PlantPreset out = PlantPreset::Oak;
+    if (tryParsePlantPreset(id, out)) return out;
     return PlantPreset::Oak;
 }
 
@@ -493,7 +513,7 @@ bool generateProceduralPlant(const PlantParams& params,
             spine[i] = {std::cos(leanA) * leanMag * t * t, H * 0.85f * t, std::sin(leanA) * leanMag * t * t};
             radii[i] = baseR * (1.0f - 0.58f * t);
         }
-        acc.addWoodySleeve(spine, radii, 7u);
+        acc.addWoodySleeve(spine, radii, 7u, true);
         const Vec3f crown = spine.back();
         const u32 fronds = (effFoliageDensity > 1e-4f)
                                ? std::max<u32>(6u, static_cast<u32>(std::lround(14.0f * effFoliageDensity)))
@@ -529,7 +549,8 @@ bool generateProceduralPlant(const PlantParams& params,
                 trunkPts[s] = cur;
                 trunkRad[s] = baseR * (1.0f - 0.78f * t);
             }
-            acc.addWoodySleeve(trunkPts, trunkRad, 6u);
+            const f32 basePhase = (numTrunks == 1) ? 0.0f : (static_cast<f32>(ti) * (2.0f * kPiF / (6.0f * static_cast<f32>(numTrunks))));
+            acc.addWoodySleeve(trunkPts, trunkRad, 6u, true, basePhase);
 
             // Primary branches + seasonal crown foliage sprays (0 sprays in deep winter on deciduous trees!)
             const u32 numBranches = std::max<u32>(

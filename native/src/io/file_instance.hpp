@@ -63,6 +63,12 @@ public:
                                const SceneStore& scene);
     u64  pollProjectChanges(const SceneStore& scene, const std::filesystem::path& rootPath);
     u64  latestWatchCursor() const { return watchCursor_; }
+    bool isRootExternalDirty() const { return rootExternalDirty_; }
+    bool isLocalDirty(const SceneStore& scene) const;
+    void refreshLocalSavedRev(const SceneStore& scene);
+    void clearModifiedPartsAfterSync(const SceneStore& scene, const std::filesystem::path& rootPath);
+    const std::string& rootBaseSignature() const { return rootBaseSignature_; }
+    const std::string& rootDiskSignature() const { return rootDiskSignature_; }
     std::string formatProjectChangesJson(const SceneStore& scene,
                                          const std::filesystem::path& rootPath,
                                          u32 offset = 0u,
@@ -110,6 +116,8 @@ private:
     std::string                                        rootBaseSignature_;
     std::string                                        rootDiskSignature_;
     bool                                               rootExternalDirty_ = false;
+    u64                                                rootSavedLocalRev_ = 0u;
+    bool                                               hasRootSavedRev_   = false;
     std::unordered_map<std::string, WatchedFileRecord> watchedParts_;
     std::vector<ProjectChangeEvent>                    changeHistory_;
 };

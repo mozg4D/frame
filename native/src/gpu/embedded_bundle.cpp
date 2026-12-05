@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <mutex>
 #include <span>
@@ -30,11 +31,21 @@ struct BundleIndex {
     bool initialized = false;
     const u8* base   = nullptr;
     size_t    size   = 0u;
+    std::wstring bundleTag = L"runtime_621";
     std::unordered_map<std::string, BundleEntry> entries;
 };
 
 std::mutex  gBundleMutex;
 BundleIndex gBundle;
+
+u64 fnv1a64(const u8* data, size_t len) {
+    u64 h = 14695981039346656037ull;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<u64>(data[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
 
 void ensureIndexLocked() {
     if (gBundle.initialized) return;
@@ -79,19 +90,24 @@ void ensureIndexLocked() {
         pos += nameLen;
         gBundle.entries.emplace(std::move(key), BundleEntry{rawSz, gzSz, dataOff});
     }
+    const u64 digest = fnv1a64(ptr, gBundle.size);
+    wchar_t hexBuf[32]{};
+    std::swprintf(hexBuf, 32, L"runtime_621_%016llx", static_cast<unsigned long long>(digest));
+    gBundle.bundleTag = hexBuf;
 }
 
 std::filesystem::path getFrameRuntimeCacheDir() {
+    std::wstring tag = gBundle.bundleTag.empty() ? L"runtime_621" : gBundle.bundleTag;
     wchar_t buf[MAX_PATH]{};
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     if (n > 0u && n < MAX_PATH) {
-        return std::filesystem::path(buf) / L"Frame" / L"runtime_621";
+        return std::filesystem::path(buf) / L"Frame" / tag;
     }
     const DWORD tn = GetTempPathW(MAX_PATH, buf);
     if (tn > 0u && tn < MAX_PATH) {
-        return std::filesystem::path(buf) / L"Frame" / L"runtime_621";
+        return std::filesystem::path(buf) / L"Frame" / tag;
     }
-    return std::filesystem::temp_directory_path() / L"Frame" / L"runtime_621";
+    return std::filesystem::temp_directory_path() / L"Frame" / tag;
 }
 
 bool extractEntryIfNeeded(const std::string& key, const BundleEntry& ent, const u8* base, const std::filesystem::path& dstPath) {

@@ -92,7 +92,8 @@ public:
     // and AgX + Modeling Overlay resolve into `vpTargets.colorTex`.
     // Assumes `visBuf.renderViewport(..., skipShadingAndBlit=true)` has already filled `vpTargets.visBuf`/`depthBuf`
     // and `visBuf.lastFrameConstantsGpu()` for this frame.
-    void render(ID3D12GraphicsCommandList7* cmd,
+    // Returns true if color was produced into `vpTargets.colorTex`; false when skipped (e.g. empty scene / no TLAS).
+    bool render(ID3D12GraphicsCommandList7* cmd,
                 u32 frameIdx,
                 ViewportTargets& vpTargets,
                 const VisBufRenderer& visBuf,

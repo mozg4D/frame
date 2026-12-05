@@ -127,6 +127,7 @@ struct SplinePhysicsTag {
 
     void pinVertices(std::span<const u32> verts, bool pinned, size_t totalVerts);
     void resetFromCage(const SplineCageData& cage);
+    bool restoreToRest(SplineCageData& cage);
     bool step(SplineCageData& cage, f64 dtSec);
 };
 

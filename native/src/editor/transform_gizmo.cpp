@@ -644,6 +644,21 @@ f64 TransformGizmo::computeRadialRotateStepDeg(f32 distFromPivotPx, f32 uiScale)
     return 1.0;
 }
 
+static bool isMoveGizmoPart(GizmoPart part) {
+    switch (part) {
+    case GizmoPart::MoveX:
+    case GizmoPart::MoveY:
+    case GizmoPart::MoveZ:
+    case GizmoPart::PlaneXY:
+    case GizmoPart::PlaneXZ:
+    case GizmoPart::PlaneYZ:
+    case GizmoPart::MoveScreen:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
                                        u32 viewW,
                                        u32 viewH,
@@ -659,14 +674,26 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
     hasSnapTarget_ = false;
     bool deltaValid = false;
 
+    const ViewportCamera& effCam = hasStartCam_ ? startCam_ : cam;
+    const u32 effViewW = hasStartCam_ ? startViewW_ : viewW;
+    const u32 effViewH = hasStartCam_ ? startViewH_ : viewH;
+
     Vec3d rayO{}, rayD{};
-    cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
+    effCam.screenToWorldRay(mouseX, mouseY, effViewW, effViewH, rayO, rayD);
 
-    const f64 qStep = computeAdaptiveStep(cam);
+    const f64 qStep = computeAdaptiveStep(effCam);
 
-    Vec3d vertexSnapPt{};
-    const bool hasVertSnap = useSnap && sceneForSnap &&
-                             findSnapVertexWorld(*sceneForSnap, meshesForSnap, cam, viewW, viewH, mouseX, mouseY, vertexSnapPt, visibleSurfaceDepth);
+    // Measure snap distance from the projected Move target first, falling back to pointer ray for off-axis alignment.
+    auto findMoveSnap = [&](Vec3d projTargetWorld, Vec3d& outSnapPt) -> bool {
+        if (!useSnap || !sceneForSnap) return false;
+        Vec2f projPx{};
+        if (effCam.projectWorldToScreen(projTargetWorld, effViewW, effViewH, projPx)) {
+            if (findSnapVertexWorld(*sceneForSnap, meshesForSnap, effCam, effViewW, effViewH, projPx.x, projPx.y, outSnapPt, visibleSurfaceDepth)) {
+                return true;
+            }
+        }
+        return findSnapVertexWorld(*sceneForSnap, meshesForSnap, effCam, effViewW, effViewH, mouseX, mouseY, outSnapPt, visibleSurfaceDepth);
+    };
 
     switch (activePart_) {
     case GizmoPart::MoveX:
@@ -676,17 +703,18 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const Vec3d axisDir = basisAxis(startBasis_, ai) * frozenSigns_[ai];
         const f64 curParam = closestParamOnAxis(rayO, rayD, startPivotWorld_, axisDir);
         f64 dist = curParam - startAxisParam_;
-        if (hasVertSnap) {
+        Vec3d vertexSnapPt{};
+        const Vec3d projTarget = startPivotWorld_ + axisDir * dist;
+        if (findMoveSnap(projTarget, vertexSnapPt)) {
             dist = dot(vertexSnapPt - startPivotWorld_, axisDir);
             hasSnapTarget_   = true;
             snapTargetWorld_ = startPivotWorld_ + axisDir * dist;
         } else if (useSnap) {
             // World-grid snap along constrained axis
-            const Vec3d target = startPivotWorld_ + axisDir * dist;
             const Vec3d snapped{
-                std::round(target.x / qStep) * qStep,
-                std::round(target.y / qStep) * qStep,
-                std::round(target.z / qStep) * qStep
+                std::round(projTarget.x / qStep) * qStep,
+                std::round(projTarget.y / qStep) * qStep,
+                std::round(projTarget.z / qStep) * qStep
             };
             dist = dot(snapped - startPivotWorld_, axisDir);
             hasSnapTarget_   = true;
@@ -702,30 +730,36 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
     case GizmoPart::PlaneXZ:
     case GizmoPart::PlaneYZ: {
         const int normalAxis = (activePart_ == GizmoPart::PlaneXY) ? 2 : ((activePart_ == GizmoPart::PlaneXZ) ? 1 : 0);
+        const int uIdx = (normalAxis + 1) % 3;
+        const int vIdx = (normalAxis + 2) % 3;
         const Vec3d planeN = basisAxis(startBasis_, normalAxis);
+        const Vec3d uAxis  = basisAxis(startBasis_, uIdx);
+        const Vec3d vAxis  = basisAxis(startBasis_, vIdx);
         Vec3d hit{};
         if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit)) {
             Vec3d delta = hit - startPlaneHit_;
-            if (hasVertSnap) {
+            const Vec3d projTarget = startPivotWorld_ + delta;
+            Vec3d vertexSnapPt{};
+            if (findMoveSnap(projTarget, vertexSnapPt)) {
                 Vec3d raw = vertexSnapPt - startPivotWorld_;
                 delta = raw - planeN * dot(raw, planeN); // Keep movement strictly in constrained plane!
                 hasSnapTarget_   = true;
                 snapTargetWorld_ = startPivotWorld_ + delta;
             } else if (useSnap) {
-                const Vec3d tgt = startPivotWorld_ + delta;
                 Vec3d snapped{
-                    std::round(tgt.x / qStep) * qStep,
-                    std::round(tgt.y / qStep) * qStep,
-                    std::round(tgt.z / qStep) * qStep
+                    std::round(projTarget.x / qStep) * qStep,
+                    std::round(projTarget.y / qStep) * qStep,
+                    std::round(projTarget.z / qStep) * qStep
                 };
                 Vec3d raw = snapped - startPivotWorld_;
                 delta = raw - planeN * dot(raw, planeN);
                 hasSnapTarget_   = true;
                 snapTargetWorld_ = startPivotWorld_ + delta;
             } else if (useQuantize) {
-                delta.x = std::round(delta.x / qStep) * qStep;
-                delta.y = std::round(delta.y / qStep) * qStep;
-                delta.z = std::round(delta.z / qStep) * qStep;
+                // Quantize in the plane's local orthonormal axes so oblique Object planes keep zero normal drift!
+                const f64 du = std::round(dot(delta, uAxis) / qStep) * qStep;
+                const f64 dv = std::round(dot(delta, vAxis) / qStep) * qStep;
+                delta = uAxis * du + vAxis * dv;
             }
             outWorldDelta = Mat4d::translation(delta);
             deltaValid = dot(delta, delta) > 1e-16;
@@ -733,15 +767,23 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         break;
     }
     case GizmoPart::MoveScreen: {
-        const Vec3f cf = cam.forward();
+        const Vec3f cf = effCam.forward();
         const Vec3d planeN = normalize(Vec3d{cf.x, cf.y, cf.z});
         Vec3d hit{};
         if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit)) {
             Vec3d delta = hit - startPlaneHit_;
-            if (hasVertSnap) {
-                delta = vertexSnapPt - startPivotWorld_;
-                hasSnapTarget_   = true;
-                snapTargetWorld_ = vertexSnapPt;
+            const Vec3d projTarget = startPivotWorld_ + delta;
+            Vec3d vertexSnapPt{};
+            if (findMoveSnap(projTarget, vertexSnapPt)) {
+                if (effCam.isOrtho()) {
+                    const Vec3d raw = vertexSnapPt - startPivotWorld_;
+                    delta = raw - planeN * dot(raw, planeN);
+                    snapTargetWorld_ = startPivotWorld_ + delta;
+                } else {
+                    delta = vertexSnapPt - startPivotWorld_;
+                    snapTargetWorld_ = vertexSnapPt;
+                }
+                hasSnapTarget_ = true;
             } else if (useQuantize) {
                 delta.x = std::round(delta.x / qStep) * qStep;
                 delta.y = std::round(delta.y / qStep) * qStep;
@@ -753,11 +795,11 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         break;
     }
     case GizmoPart::RotateScreen: {
-        const Vec3f cf = cam.forward();
+        const Vec3f cf = effCam.forward();
         const Vec3d axisDir = normalize(Vec3d{-cf.x, -cf.y, -cf.z});
         Vec2f pivPx{};
         f64 angle = 0.0;
-        if (cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, pivPx)) {
+        if (effCam.projectWorldToScreen(startPivotWorld_, effViewW, effViewH, pivPx)) {
             const f64 curAng = std::atan2(static_cast<f64>(-(mouseY - pivPx.y)), static_cast<f64>(mouseX - pivPx.x));
             angle = curAng - startAngleRad_;
         }
@@ -791,7 +833,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
             // Frame radial rotation quantization contract: 10° (close) / 5° (mid) / 1° (far)
             f32 rPx = 120.0f * startUiScale_;
             Vec2f pivPx{};
-            if (cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, pivPx)) {
+            if (effCam.projectWorldToScreen(startPivotWorld_, effViewW, effViewH, pivPx)) {
                 rPx = std::hypot(mouseX - pivPx.x, mouseY - pivPx.y);
             }
             const f64 step = computeRadialRotateStepDeg(rPx, startUiScale_) * (kPiD / 180.0);
@@ -819,7 +861,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
             startAxisParam_ = curParam - (kMinScale - 1.0) * span;
         }
         if (useQuantize) {
-            const f64 step = computeAdaptiveStep(cam);
+            const f64 step = computeAdaptiveStep(effCam);
             const f64 qDelta = std::round((factor - 1.0) * span / step) * step;
             factor = std::max(1.0 + qDelta / span, kMinScale);
         }
@@ -874,6 +916,11 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     if (part == GizmoPart::None) return false;
 
     if (!computeFrame(scene, startPivotWorld_, startBasis_)) return false;
+    startCam_       = cam;
+    startViewW_     = viewW;
+    startViewH_     = viewH;
+    hasStartCam_    = true;
+    dragPivotEdit_  = pivotEdit_;
     frozenSigns_    = computeReflectionSigns(startPivotWorld_, startBasis_, cam);
     activePart_     = part;
     dragging_       = true;
@@ -942,7 +989,9 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
         snap.beforeLocal = scene.localTransforms()[s];
         snap.beforePivot = scene.localPivots()[s];
         const u32 pSlot  = scene.parentSlots()[s];
-        snap.parentWorldInv = (pSlot != kInvalidU32) ? Mat4d::inverseAffine(scene.worldTransforms()[pSlot]) : Mat4d::identity();
+        snap.parentWorldInv = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
+                                  ? Mat4d::inverseAffine(scene.worldTransforms()[pSlot])
+                                  : Mat4d::identity();
         snapshots_.push_back(snap);
 
         // Measure farthest selected boundary from pivot along basis axes for exact linear scaling!
@@ -1058,7 +1107,7 @@ void TransformGizmo::updateDrag(SceneStore& scene,
 
     for (const auto& snap : snapshots_) {
         if (!scene.isAlive(snap.id)) continue;
-        if (pivotEdit_) {
+        if (dragPivotEdit_) {
             const Mat4d invBeforeWorld = Mat4d::inverseAffine(snap.beforeWorld);
             const Mat4d pivotWorldNew  = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(snap.beforeWorld, snap.beforePivot));
             const Mat4d newLocalPivot  = Mat4d::mulAffine(invBeforeWorld, pivotWorldNew);
@@ -1076,20 +1125,30 @@ void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
     dragging_      = false;
     hasSnapTarget_ = false;
     symOccActive_  = false;
+    hasStartCam_   = false;
 
     if (ctrlDuplicated_) {
-        // Commit ONE combined Undo entry containing created copies at their final transforms!
-        HistoryEntry hist{};
-        hist.label = "Ctrl-Duplicate";
-        for (auto& sn : duplicatedCreateSnaps_) {
-            EntityId eid = scene.findByGuid(sn.guid);
-            if (eid.isValid()) {
-                sn.local = scene.localTransforms()[scene.toDense(eid)];
-                sn.pivot = scene.localPivots()[scene.toDense(eid)];
+        if (!moved_) {
+            // Zero-motion Ctrl press/release must not retain temporary copies or create Undo!
+            for (auto it = duplicatedCreateSnaps_.rbegin(); it != duplicatedCreateSnaps_.rend(); ++it) {
+                EntityId eid = scene.findByGuid(it->guid);
+                if (eid.isValid()) scene.destroyEntity(eid);
             }
-            hist.ops.push_back(HistoryEntityCreateOp{sn});
+            scene.setSelection(preDupSelection_);
+        } else {
+            // Commit ONE combined Undo entry containing created copies at their final transforms!
+            HistoryEntry hist{};
+            hist.label = "Ctrl-Duplicate";
+            for (auto& sn : duplicatedCreateSnaps_) {
+                EntityId eid = scene.findByGuid(sn.guid);
+                if (eid.isValid()) {
+                    sn.local = scene.localTransforms()[scene.toDense(eid)];
+                    sn.pivot = scene.localPivots()[scene.toDense(eid)];
+                }
+                hist.ops.push_back(HistoryEntityCreateOp{sn});
+            }
+            if (!hist.ops.empty()) scene.commitHistory(std::move(hist));
         }
-        if (!hist.ops.empty()) scene.commitHistory(std::move(hist));
     } else if (moved_ && !snapshots_.empty()) {
         TransformDeltaEntry entry{};
         entry.items.reserve(snapshots_.size());
@@ -1103,7 +1162,7 @@ void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
             item.afterLocal   = scene.localTransforms()[slot];
             item.beforePivot  = snap.beforePivot;
             item.afterPivot   = scene.localPivots()[slot];
-            item.affectsPivot = pivotEdit_;
+            item.affectsPivot = dragPivotEdit_;
             entry.items.push_back(item);
         }
         if (!entry.items.empty()) {
@@ -1115,6 +1174,7 @@ void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
     duplicatedCreateSnaps_.clear();
     preDupSelection_.clear();
     ctrlDuplicated_ = false;
+    dragPivotEdit_  = false;
     activePart_     = GizmoPart::None;
     moved_          = false;
 }
@@ -1129,16 +1189,19 @@ void TransformGizmo::cancelDrag(SceneStore& scene) {
         }
         scene.setSelection(preDupSelection_);
     } else {
+        // Restore BOTH authored local transform and local pivot regardless of current Pivot Edit toggle state!
         for (const auto& snap : snapshots_) {
             if (!scene.isAlive(snap.id)) continue;
-            if (pivotEdit_) scene.setLocalPivot(snap.id, snap.beforePivot);
-            else            scene.setLocalTransform(snap.id, snap.beforeLocal);
+            scene.setLocalTransform(snap.id, snap.beforeLocal);
+            scene.setLocalPivot(snap.id, snap.beforePivot);
         }
     }
     snapshots_.clear();
     duplicatedCreateSnaps_.clear();
     preDupSelection_.clear();
     ctrlDuplicated_ = false;
+    dragPivotEdit_  = false;
+    hasStartCam_    = false;
     dragging_       = false;
     hasSnapTarget_  = false;
     symOccActive_   = false;
@@ -1175,9 +1238,16 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     if (affected.empty()) return false;
 
     const bool loneVert = (mode == mesh_edit::EditMode::Vertex && affected.size() == 1);
-    const GizmoPart part = hitTestFrame(pivotWorld, basis, !loneVert, !loneVert, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    const bool allowScale  = !loneVert && !pivotEdit_;
+    const bool allowRotate = !loneVert || pivotEdit_;
+    const GizmoPart part = hitTestFrame(pivotWorld, basis, allowScale, allowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (part == GizmoPart::None) return false;
 
+    startCam_             = cam;
+    startViewW_           = viewW;
+    startViewH_           = viewH;
+    hasStartCam_          = true;
+    dragPivotEdit_        = pivotEdit_;
     startPivotWorld_      = pivotWorld;
     startBasis_           = basis;
     frozenSigns_          = computeReflectionSigns(startPivotWorld_, startBasis_, cam);
@@ -1190,12 +1260,35 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     startMouseY_          = mouseY;
     startUiScale_         = uiScale;
     startWorldSize_       = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
+
+    // Measure farthest selected boundary from pivot along basis axes for exact linear axis scaling!
+    startScaleSpan_ = {0.0, 0.0, 0.0};
+    {
+        const Vec3d ax0 = basisAxis(startBasis_, 0);
+        const Vec3d ax1 = basisAxis(startBasis_, 1);
+        const Vec3d ax2 = basisAxis(startBasis_, 2);
+        for (u32 lv : affected) {
+            if (lv >= topo.logicalPositions.size()) continue;
+            const Vec3f& lp = topo.logicalPositions[lv];
+            const Vec3d wp = ownerWorld.transformPoint({lp.x, lp.y, lp.z});
+            const Vec3d d = wp - startPivotWorld_;
+            startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(dot(d, ax0)));
+            startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(dot(d, ax1)));
+            startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(dot(d, ax2)));
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (startScaleSpan_[i] < 1e-4) startScaleSpan_[i] = startWorldSize_;
+        }
+    }
+
     compOwnerId_          = ownerId;
     compOwnerWorld_       = ownerWorld;
     compOwnerWorldInv_    = Mat4d::inverseAffine(ownerWorld);
     compBeforeMesh_       = mesh;
+    compBeforeSel_        = sel;
     compStartPositions_   = mesh.positions;
     compAffectedLogVerts_ = affected;
+    compDirectVertIndices_.clear();
     compUseSoftSel_       = softSelection && (softRadius > 1e-5f);
     compSoftWeights_.clear();
     if (compUseSoftSel_) {
@@ -1279,7 +1372,9 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
     const Mat4d basis = (coordSpace_ == CoordSpace::Object) ? Mat4d::polarDecomposeBasis(ownerWorld) : Mat4d::identity();
     const auto preAffected = sel.affectedLogicalVertices(mesh, topo, mode);
     const bool preLoneVert = (mode == mesh_edit::EditMode::Vertex && preAffected.size() == 1);
-    const GizmoPart testPart = hitTestFrame(pivotWorld, basis, !preLoneVert, !preLoneVert, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    const bool preAllowScale  = !preLoneVert && !pivotEdit_;
+    const bool preAllowRotate = !preLoneVert || pivotEdit_;
+    const GizmoPart testPart = hitTestFrame(pivotWorld, basis, preAllowScale, preAllowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (testPart == GizmoPart::None) return false;
 
     // Frame contract: Ctrl wins over Shift!
@@ -1287,25 +1382,30 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
     // - Edge + Ctrl/Shift: extrude selected edges
     // - Polygon + Shift: extrude perimeter walls (no interior walls)
     CanonicalMesh savedPreOp;
+    const mesh_edit::ComponentSelection savedPreSel = sel;
     bool mutated = false;
-    if (ctrlCopy && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
-        savedPreOp = mesh;
-        if (mesh_edit::duplicateSelectedFaces(mesh, sel) > 0) {
-            topo = mesh_edit::LogicalMeshTopology::build(mesh);
-            mutated = true;
-        }
-    } else if ((ctrlCopy || shiftExtrude) && mode == mesh_edit::EditMode::Edge && !sel.edges.empty()) {
-        savedPreOp = mesh;
-        if (mesh_edit::extrudeSelectedEdges(mesh, sel, Vec3f{0.0f, 0.0f, 0.0f}) > 0) {
-            topo = mesh_edit::LogicalMeshTopology::build(mesh);
-            mutated = true;
-        }
-    } else if (shiftExtrude && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
-        savedPreOp = mesh;
-        const Vec3f zeroOff{0.0f, 0.0f, 0.0f};
-        if (mesh_edit::extrudeSelectedFaces(mesh, sel, 0.0f, &zeroOff) > 0) {
-            topo = mesh_edit::LogicalMeshTopology::build(mesh);
-            mutated = true;
+    bool isFaceCopy = false;
+    if (!pivotEdit_) {
+        if (ctrlCopy && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
+            savedPreOp = mesh;
+            if (mesh_edit::duplicateSelectedFaces(mesh, sel) > 0) {
+                topo = mesh_edit::LogicalMeshTopology::build(mesh);
+                mutated = true;
+                isFaceCopy = true;
+            }
+        } else if ((ctrlCopy || shiftExtrude) && mode == mesh_edit::EditMode::Edge && !sel.edges.empty()) {
+            savedPreOp = mesh;
+            if (mesh_edit::extrudeSelectedEdges(mesh, sel, Vec3f{0.0f, 0.0f, 0.0f}) > 0) {
+                topo = mesh_edit::LogicalMeshTopology::build(mesh);
+                mutated = true;
+            }
+        } else if (shiftExtrude && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
+            savedPreOp = mesh;
+            const Vec3f zeroOff{0.0f, 0.0f, 0.0f};
+            if (mesh_edit::extrudeSelectedFaces(mesh, sel, 0.0f, &zeroOff) > 0) {
+                topo = mesh_edit::LogicalMeshTopology::build(mesh);
+                mutated = true;
+            }
         }
     }
 
@@ -1313,6 +1413,7 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
                             mutated ? false : softSelection, softRadius)) {
         if (mutated) {
             mesh = std::move(savedPreOp);
+            sel  = savedPreSel;
             topo = mesh_edit::LogicalMeshTopology::build(mesh);
         }
         return false;
@@ -1320,8 +1421,23 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
 
     if (mutated) {
         compBeforeMesh_      = std::move(savedPreOp);
+        compBeforeSel_       = savedPreSel;
         compTopologyMutated_ = true;
-        moved_               = true;
+        if (isFaceCopy) {
+            // Move ONLY the copied faces' alias vertices, never the coincident original faces!
+            std::vector<u32> copiedVerts;
+            copiedVerts.reserve(sel.faces.size() * 3);
+            const u32 triCount = static_cast<u32>(mesh.indices.size() / 3);
+            for (u32 f : sel.faces) {
+                if (f >= triCount) continue;
+                copiedVerts.push_back(mesh.indices[f * 3 + 0]);
+                copiedVerts.push_back(mesh.indices[f * 3 + 1]);
+                copiedVerts.push_back(mesh.indices[f * 3 + 2]);
+            }
+            std::sort(copiedVerts.begin(), copiedVerts.end());
+            copiedVerts.erase(std::unique(copiedVerts.begin(), copiedVerts.end()), copiedVerts.end());
+            compDirectVertIndices_ = std::move(copiedVerts);
+        }
     }
     return true;
 }
@@ -1345,9 +1461,25 @@ bool TransformGizmo::updateComponentDrag(const SceneStore& scene,
     const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth);
     if (valid) moved_ = true;
 
+    // Frame contract: Component Pivot Edit updates only the temporary component pivot, leaving geometry fixed!
+    if (dragPivotEdit_) {
+        hasTempCompPivot_   = true;
+        tempCompPivotWorld_ = worldDelta.transformPoint(startPivotWorld_);
+        tempCompBasis_      = Mat4d::polarDecomposeBasis(Mat4d::mulAffine(worldDelta, startBasis_));
+        return valid;
+    }
+
     // Frame contract: component delta is inverse(world) * worldDelta * world!
     const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
-    if (compUseSoftSel_ && !compSoftWeights_.empty()) {
+    if (!compDirectVertIndices_.empty()) {
+        for (u32 vi : compDirectVertIndices_) {
+            if (vi < mesh.positions.size() && vi < compStartPositions_.size()) {
+                const Vec3f& p0 = compStartPositions_[vi];
+                mesh.positions[vi] = localDelta.transformPoint({p0.x, p0.y, p0.z}).toFloat();
+            }
+        }
+        mesh.recomputeBounds();
+    } else if (compUseSoftSel_ && !compSoftWeights_.empty()) {
         mesh_edit::applySoftLogicalVertexDelta(mesh, topo, compSoftWeights_, compStartPositions_, localDelta);
     } else {
         mesh_edit::applyLogicalVertexDelta(mesh, topo, compAffectedLogVerts_, compStartPositions_, localDelta);
@@ -1361,23 +1493,36 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
                                       CanonicalMesh& outBeforeMesh,
                                       u32* outAutoWeldedVert) {
     if (!dragging_ || !componentDrag_) return false;
+    const GizmoPart finishedPart = activePart_;
+    const bool wasPivotEdit = dragPivotEdit_;
     dragging_      = false;
     componentDrag_ = false;
     hasSnapTarget_ = false;
+    hasStartCam_   = false;
+    dragPivotEdit_ = false;
     activePart_    = GizmoPart::None;
 
-    if (!moved_ && !compTopologyMutated_) {
+    if (wasPivotEdit || !moved_) {
+        if (!wasPivotEdit && compTopologyMutated_) {
+            mesh = std::move(compBeforeMesh_);
+            sel  = compBeforeSel_;
+        }
         compBeforeMesh_ = CanonicalMesh{};
+        compBeforeSel_.clear();
         compStartPositions_.clear();
         compAffectedLogVerts_.clear();
+        compDirectVertIndices_.clear();
         compSoftWeights_.clear();
-        compUseSoftSel_ = false;
+        compUseSoftSel_      = false;
+        compTopologyMutated_ = false;
+        moved_               = false;
         return false;
     }
 
     // Frame contract: Only completed single-vertex Move may auto-weld within its editable owner!
     u32 weldedDest = kInvalidU32;
-    if (compSingleVertex_ && !compTopologyMutated_ && mode == mesh_edit::EditMode::Vertex && compAffectedLogVerts_.size() == 1) {
+    if (isMoveGizmoPart(finishedPart) && compSingleVertex_ && !compTopologyMutated_ &&
+        mode == mesh_edit::EditMode::Vertex && compAffectedLogVerts_.size() == 1) {
         weldedDest = mesh_edit::autoWeldSingleVertex(mesh, compAffectedLogVerts_[0]);
         if (weldedDest != kInvalidU32) {
             sel.vertices = {weldedDest};
@@ -1391,8 +1536,10 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
     if (outAutoWeldedVert) *outAutoWeldedVert = weldedDest;
     outBeforeMesh = std::move(compBeforeMesh_);
     compBeforeMesh_ = CanonicalMesh{};
+    compBeforeSel_.clear();
     compStartPositions_.clear();
     compAffectedLogVerts_.clear();
+    compDirectVertIndices_.clear();
     compSoftWeights_.clear();
     compUseSoftSel_      = false;
     compTopologyMutated_ = false;
@@ -1404,11 +1551,15 @@ void TransformGizmo::cancelComponentDrag(CanonicalMesh& mesh) {
     if (!dragging_ || !componentDrag_) return;
     mesh           = std::move(compBeforeMesh_);
     compBeforeMesh_ = CanonicalMesh{};
+    compBeforeSel_.clear();
     compStartPositions_.clear();
     compAffectedLogVerts_.clear();
+    compDirectVertIndices_.clear();
     compSoftWeights_.clear();
     compUseSoftSel_      = false;
     compTopologyMutated_ = false;
+    hasStartCam_         = false;
+    dragPivotEdit_       = false;
     dragging_      = false;
     componentDrag_ = false;
     hasSnapTarget_ = false;
@@ -1441,9 +1592,16 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     if (!spline_edit::computeSplineSelectionFrame(sd->cage, sel, ownerWorld, pivotWorld, allowRotScale)) return false;
 
     const Mat4d basis = (coordSpace_ == CoordSpace::Object) ? Mat4d::polarDecomposeBasis(ownerWorld) : Mat4d::identity();
-    const GizmoPart part = hitTestFrame(pivotWorld, basis, allowRotScale, allowRotScale, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    const bool allowScale  = allowRotScale && !pivotEdit_;
+    const bool allowRotate = allowRotScale || pivotEdit_;
+    const GizmoPart part = hitTestFrame(pivotWorld, basis, allowScale, allowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (part == GizmoPart::None) return false;
 
+    startCam_          = cam;
+    startViewW_        = viewW;
+    startViewH_        = viewH;
+    hasStartCam_       = true;
+    dragPivotEdit_     = pivotEdit_;
     startPivotWorld_   = pivotWorld;
     startBasis_        = basis;
     frozenSigns_       = computeReflectionSigns(startPivotWorld_, startBasis_, cam);
@@ -1461,6 +1619,8 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     compOwnerWorld_    = ownerWorld;
     compOwnerWorldInv_ = Mat4d::inverseAffine(ownerWorld);
     splineBeforeData_  = *sd;
+    splineBeforeSel_   = sel;
+    splineTopologyMutated_ = false;
 
     splineBeforePos_.resize(sd->cage.vertices.size());
     for (size_t i = 0; i < sd->cage.vertices.size(); ++i) splineBeforePos_[i] = sd->cage.vertices[i].pos;
@@ -1472,6 +1632,49 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     const auto affVerts = sel.affectedVertices(sd->cage);
     splineSingleVertex_  = !sel.activeHandle.isValid() && affVerts.size() == 1;
     splineSingleVertIdx_ = splineSingleVertex_ ? affVerts[0] : kInvalidU32;
+
+    // Measure farthest selected control / tangent boundary from pivot along basis axes for linear axis scaling!
+    startScaleSpan_ = {0.0, 0.0, 0.0};
+    {
+        const Vec3d ax0 = basisAxis(startBasis_, 0);
+        const Vec3d ax1 = basisAxis(startBasis_, 1);
+        const Vec3d ax2 = basisAxis(startBasis_, 2);
+        auto accumSpanPt = [&](Vec3d wp) {
+            const Vec3d d = wp - startPivotWorld_;
+            startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(dot(d, ax0)));
+            startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(dot(d, ax1)));
+            startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(dot(d, ax2)));
+        };
+        if (sel.activeHandle.isValid() && sel.activeHandle.segIdx < sd->cage.segments.size()) {
+            const auto& seg = sd->cage.segments[sel.activeHandle.segIdx];
+            const u32 vi = sel.activeHandle.isStart ? seg.a : seg.b;
+            const Vec3d h = sel.activeHandle.isStart ? seg.ha : seg.hb;
+            if (vi < sd->cage.vertices.size()) {
+                accumSpanPt(ownerWorld.transformPoint(sd->cage.vertices[vi].pos + h));
+            }
+        } else {
+            for (u32 vi : affVerts) {
+                if (vi < sd->cage.vertices.size()) {
+                    accumSpanPt(ownerWorld.transformPoint(sd->cage.vertices[vi].pos));
+                }
+            }
+            if (affVerts.size() == 1) {
+                const u32 vi = affVerts[0];
+                const Vec3d vp = sd->cage.vertices[vi].pos;
+                for (const auto& seg : sd->cage.segments) {
+                    if (seg.a == vi && length(seg.ha) > 1e-9) {
+                        accumSpanPt(ownerWorld.transformPoint(vp + seg.ha));
+                    }
+                    if (seg.b == vi && length(seg.hb) > 1e-9) {
+                        accumSpanPt(ownerWorld.transformPoint(vp + seg.hb));
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (startScaleSpan_[i] < 1e-4) startScaleSpan_[i] = startWorldSize_;
+        }
+    }
 
     Vec3d rayO{}, rayD{};
     cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
@@ -1541,8 +1744,8 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
     const spline_edit::SplineSelection origSel = sel;
     bool topoMutated = false;
 
-    // Only apply Ctrl copy / Shift extrude on non-handle drags!
-    if (!sel.activeHandle.isValid()) {
+    // Only apply Ctrl copy / Shift extrude on non-handle, non-pivot-edit drags!
+    if (!pivotEdit_ && !sel.activeHandle.isValid()) {
         if (!sel.segments.empty() && (ctrlAction || shiftAction)) {
             // Frame contract: edge Ctrl or Shift extrudes selected segments into quad cells!
             auto frontier = spline_edit::extrudeSplineSegments(sd->cage, sel.segments, {0.0, 0.0, 0.0});
@@ -1567,8 +1770,9 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
         return false;
     }
     if (topoMutated) {
-        splineBeforeData_ = origBefore;
-        moved_ = true; // Ensure Escape restores origBefore & release commits 1 Undo!
+        splineBeforeData_      = origBefore;
+        splineBeforeSel_       = origSel;
+        splineTopologyMutated_ = true;
         scene.markCadDirty();
     }
     return true;
@@ -1596,6 +1800,13 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
     const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth);
     if (valid) moved_ = true;
 
+    if (dragPivotEdit_) {
+        hasTempCompPivot_   = true;
+        tempCompPivotWorld_ = worldDelta.transformPoint(startPivotWorld_);
+        tempCompBasis_      = Mat4d::polarDecomposeBasis(Mat4d::mulAffine(worldDelta, startBasis_));
+        return valid;
+    }
+
     const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
     spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineBeforeHandles_, localDelta, breakHandle);
     return valid;
@@ -1605,14 +1816,24 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
                                    spline_edit::SplineSelection& sel,
                                    u32* outAutoWeldedVert) {
     if (!dragging_ || !splineDrag_) return false;
+    const GizmoPart finishedPart = activePart_;
+    const bool wasPivotEdit = dragPivotEdit_;
     dragging_      = false;
     splineDrag_    = false;
     hasSnapTarget_ = false;
+    hasStartCam_   = false;
+    dragPivotEdit_ = false;
     activePart_    = GizmoPart::None;
 
-    if (!moved_ || !scene.isAlive(compOwnerId_)) {
+    if (wasPivotEdit || !moved_ || !scene.isAlive(compOwnerId_)) {
+        if (!wasPivotEdit && splineTopologyMutated_ && scene.isAlive(compOwnerId_)) {
+            scene.setSplineData(compOwnerId_, splineBeforeData_, false);
+            sel = splineBeforeSel_;
+        }
         splineBeforePos_.clear();
         splineBeforeHandles_.clear();
+        splineBeforeSel_.clear();
+        splineTopologyMutated_ = false;
         moved_ = false;
         return false;
     }
@@ -1621,7 +1842,7 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
     if (!sd) return false;
 
     u32 weldedDest = kInvalidU32;
-    if (splineSingleVertex_ && splineSingleVertIdx_ != kInvalidU32) {
+    if (isMoveGizmoPart(finishedPart) && splineSingleVertex_ && splineSingleVertIdx_ != kInvalidU32) {
         weldedDest = spline_edit::autoWeldSplineVertex(sd->cage, splineSingleVertIdx_);
         if (weldedDest != kInvalidU32) {
             sel.vertices = {weldedDest};
@@ -1638,6 +1859,8 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
 
     splineBeforePos_.clear();
     splineBeforeHandles_.clear();
+    splineBeforeSel_.clear();
+    splineTopologyMutated_ = false;
     moved_ = false;
     return true;
 }
@@ -1649,6 +1872,10 @@ void TransformGizmo::cancelSplineDrag(SceneStore& scene) {
     }
     splineBeforePos_.clear();
     splineBeforeHandles_.clear();
+    splineBeforeSel_.clear();
+    splineTopologyMutated_ = false;
+    hasStartCam_   = false;
+    dragPivotEdit_ = false;
     dragging_      = false;
     splineDrag_    = false;
     hasSnapTarget_ = false;

@@ -66,6 +66,7 @@ struct PlantSeasonColors {
 
 const char* plantPresetId(PlantPreset p);
 const char* plantPresetDisplayName(PlantPreset p);
+bool        tryParsePlantPreset(std::string_view id, PlantPreset& out);
 PlantPreset parsePlantPreset(std::string_view id);
 PlantParams defaultPlantParams(PlantPreset preset, f64 unitScale = 0.001);
 PlantSeasonColors computePlantSeason(PlantPreset preset, f64 dayOfYear);

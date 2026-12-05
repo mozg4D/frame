@@ -474,9 +474,10 @@ bool generateExtrude(const SplineCageData& profileCage,
         return p.toFloat();
     };
 
+    const bool flipExtrudeWinding = dot(cross(uAxis, vAxis), extrudeDir * depthSign) < 0.0;
     std::vector<Vec2f> cornerUvs;
     auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
-        if (depthSign < 0.0) {
+        if (flipExtrudeWinding) {
             std::swap(b, c);
             std::swap(uvb, uvc);
         }
@@ -667,26 +668,44 @@ bool generateLathe(const SplineCageData& profileCage,
             std::vector<spline_edit::SampledPolyline> oneLoop{pl};
             computeBestFitPlane(oneLoop, pOrig, pU, pV, pN);
             std::vector<Vec2d> cap2D;
+            std::vector<Vec3d> cap3D;
             cap2D.reserve(np);
+            cap3D.reserve(np);
             for (const auto& p : pl.points) {
                 const Vec3d rel = p - pOrig;
                 cap2D.push_back({dot(rel, pU), dot(rel, pV)});
+                cap3D.push_back(p);
             }
-            if (signedArea2D(cap2D) < 0.0) std::reverse(cap2D.begin(), cap2D.end());
+            const bool reversedCap = (signedArea2D(cap2D) < 0.0);
+            if (reversedCap) {
+                std::reverse(cap2D.begin(), cap2D.end());
+                std::reverse(cap3D.begin(), cap3D.end());
+            }
             std::vector<Vec2d> cVerts;
             std::vector<u32>   cTris;
             if (triangulatePolygons2D({cap2D}, cVerts, cTris)) {
-                auto unproj = [&](Vec2d q) -> Vec3d {
+                auto mapPt = [&](u32 idx) -> Vec3d {
+                    if (idx < cap3D.size()) return cap3D[idx];
+                    const Vec2d q = cVerts[idx];
                     return pOrig + pU * q.x + pV * q.y;
                 };
+                // Wall boundary at ang=0 runs pl[j]->pl[i], so start cap needs pl[i]->pl[j] (flip iff reversedCap).
+                // Wall boundary at ang=totalRad runs pl[i]->pl[j], so end cap needs pl[j]->pl[i] (flip iff !reversedCap).
                 for (size_t t = 0; t + 2 < cTris.size(); t += 3) {
-                    const Vec2d a = cVerts[cTris[t + 0]];
-                    const Vec2d b = cVerts[cTris[t + 1]];
-                    const Vec2d c = cVerts[cTris[t + 2]];
-                    pushTri(revolvePt(unproj(a), 0.0), revolvePt(unproj(c), 0.0), revolvePt(unproj(b), 0.0),
-                            a.toFloat(), c.toFloat(), b.toFloat());
-                    pushTri(revolvePt(unproj(a), totalRad), revolvePt(unproj(b), totalRad), revolvePt(unproj(c), totalRad),
-                            a.toFloat(), b.toFloat(), c.toFloat());
+                    const u32 ia = cTris[t + 0], ib = cTris[t + 1], ic = cTris[t + 2];
+                    const Vec2d a = cVerts[ia], b = cVerts[ib], c = cVerts[ic];
+                    const Vec3d pa = mapPt(ia), pb = mapPt(ib), pc = mapPt(ic);
+                    if (reversedCap) {
+                        pushTri(revolvePt(pa, 0.0), revolvePt(pc, 0.0), revolvePt(pb, 0.0),
+                                a.toFloat(), c.toFloat(), b.toFloat());
+                        pushTri(revolvePt(pa, totalRad), revolvePt(pb, totalRad), revolvePt(pc, totalRad),
+                                a.toFloat(), b.toFloat(), c.toFloat());
+                    } else {
+                        pushTri(revolvePt(pa, 0.0), revolvePt(pb, 0.0), revolvePt(pc, 0.0),
+                                a.toFloat(), b.toFloat(), c.toFloat());
+                        pushTri(revolvePt(pa, totalRad), revolvePt(pc, totalRad), revolvePt(pb, totalRad),
+                                a.toFloat(), c.toFloat(), b.toFloat());
+                    }
                 }
             }
         }
@@ -714,8 +733,41 @@ bool generateSweep(const SplineCageData& profileCage,
     std::vector<spline_edit::SampledPolyline> profLines;
     std::vector<spline_edit::SampledPolyline> pathLines;
     spline_edit::extractOrderedPolylines(profileCage, std::clamp(params.profileSubdiv, 2u, 48u), profLines);
-    spline_edit::extractOrderedPolylines(pathCage,    std::clamp(params.pathSubdiv,    2u, 64u), pathLines);
+    const u32 pathSubdiv = std::clamp(params.pathSubdiv, 2u, 64u);
+    spline_edit::extractOrderedPolylines(pathCage, pathSubdiv, pathLines);
     if (profLines.empty() || pathLines.empty()) return false;
+
+    // Subdivide straight/coarse path polylines when twist or taper requires dense intermediate rings!
+    if (std::abs(params.twistDeg) > 1e-6) {
+        const u32 minRings = std::clamp<u32>(
+            std::max<u32>(pathSubdiv, static_cast<u32>(std::ceil(std::abs(params.twistDeg) / 3.0))),
+            8u, 256u);
+        for (auto& pl : pathLines) {
+            const size_t origN = pl.points.size();
+            const size_t origSegs = pl.closed ? origN : (origN > 0 ? origN - 1 : 0);
+            if (origN < 2 || origSegs >= minRings) continue;
+            std::vector<f64> cum(origSegs + 1, 0.0);
+            for (size_t i = 0; i < origSegs; ++i) {
+                cum[i + 1] = cum[i] + length(pl.points[(i + 1) % origN] - pl.points[i]);
+            }
+            const f64 totalL = cum.back();
+            if (totalL < 1e-12) continue;
+            std::vector<Vec3d> resampled;
+            const u32 outCount = pl.closed ? minRings : (minRings + 1u);
+            resampled.reserve(outCount);
+            size_t seg = 0;
+            for (u32 k = 0; k < outCount; ++k) {
+                const f64 targetL = (static_cast<f64>(k) / static_cast<f64>(minRings)) * totalL;
+                while (seg + 1 < origSegs && cum[seg + 1] < targetL) ++seg;
+                const f64 segL = std::max(cum[seg + 1] - cum[seg], 1e-12);
+                const f64 frac = std::clamp((targetL - cum[seg]) / segL, 0.0, 1.0);
+                const Vec3d& a = pl.points[seg];
+                const Vec3d& b = pl.points[(seg + 1) % origN];
+                resampled.push_back(a + (b - a) * frac);
+            }
+            pl.points = std::move(resampled);
+        }
+    }
 
     // Project profile(s) into local 2D cross-section coordinates
     Vec3d profOrig{}, profU{}, profV{}, profN{};

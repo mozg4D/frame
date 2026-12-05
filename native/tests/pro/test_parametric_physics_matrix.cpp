@@ -1115,11 +1115,9 @@ void testMorph(Suite& s) {
         s.check(ok&&again,"both evaluations succeed");
         s.check(spline?sameCage(ca,cb):sameMesh(a,b),"repeated builds byte-identical");
         auto expected=f.rest();
-        // Independent Bernstein cubic: polygon endpoint slopes are d/2;
-        // cage endpoint slopes are zero. Cross-domain parity is tested below.
+        // Independent Bernstein cubic: unified half-slope Hermite (endpoint slopes d/2) across polygon and spline domains.
         const double one=1-weight;
-        const double curve=spline?(3*one*weight*weight+weight*weight*weight)
-            :(3*one*one*weight/6+3*one*weight*weight*5/6+weight*weight*weight);
+        const double curve=3*one*one*weight/6+3*one*weight*weight*5/6+weight*weight*weight;
         for(auto& p:expected)p=interpolation==MorphInterp::Arc?mpRotateZ(p,pi*weight/2)
             :p+delta*(interpolation==MorphInterp::Spline?curve:weight);
         mpComparePoints(s,"analytic trajectory",f.points(a,ca),expected,spline?2e-12:8e-7);
@@ -1208,7 +1206,7 @@ void testMorph(Suite& s) {
                 for(auto& p:expected)p=mpRotateZ(p,pi/8);
             } else {
                 f.add("Lift",interpolation,[](Vec3d p){return p+Vec3d{0,0,1};});
-                const double quarter=spline?0.15625:0.203125;
+                const double quarter=0.203125;
                 for(auto& p:expected)p=p+Vec3d{0,0,quarter};
             }
             for(u32 i=0;i<expected.size();++i)targets.push_back({i,{float(expected[i].x),float(expected[i].y),float(expected[i].z)}});

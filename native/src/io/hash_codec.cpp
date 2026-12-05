@@ -1902,6 +1902,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
             else if (obj.projection.size() == 4 && obj.projection[0] >= 10.0 && obj.projection[0] <= 140.0) {
                 desc.cameraParams.fovDeg = obj.projection[0]; // Legacy native 4-double fallback
             }
+            if (auto v = obj.spline->findNumberParam("near"))         desc.cameraParams.nearClip = std::clamp(*v, 1e-4, 1e6);
+            if (auto v = obj.spline->findNumberParam("far"))          desc.cameraParams.farClip  = std::clamp(*v, 1e-3, 1e9);
+            if (auto s = obj.spline->findStringParam("projection"); s && (*s == "perspective" || *s == "orthographic")) {
+                desc.cameraParams.projection = *s;
+            }
         } else if (obj.spline.has_value() && obj.spline->data.has_value() &&
                    obj.spline->type == SplineShapeType::Spline) {
             desc.kind = EntityKind::Spline;
@@ -2666,6 +2671,28 @@ bool exportSceneToHash(const SceneStore& scene,
                        bool compress,
                        const ViewportCamera* perspectiveCamera) {
     std::vector<RawHashRecord> recs;
+    // Collision-free 128-bit synthetic tag GUID generator (mixes all 4 u64 halves + checks uniqueness!)
+    std::unordered_set<Guid128, Guid128Hash> usedTagUids;
+    usedTagUids.reserve(scene.guids().size() * 3u + scene.materials().size() + scene.textureAssets().size() + 16u);
+    for (const Guid128& g : scene.guids()) usedTagUids.insert(g);
+    for (const auto& m : scene.materials()) usedTagUids.insert(m.uid);
+    for (const auto& a : scene.textureAssets()) usedTagUids.insert(a.uid);
+    auto mixHash64 = [](u64 x) -> u64 {
+        x += 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    auto makeUniqueTagUid = [&](Guid128 oid, Guid128 refUid, u64 domain, u64 extra) -> Guid128 {
+        for (u64 attempt = 0; ; ++attempt) {
+            const u64 a = mixHash64(oid.hi ^ mixHash64(refUid.lo ^ domain ^ attempt));
+            const u64 b = mixHash64(oid.lo ^ mixHash64(refUid.hi ^ extra ^ (attempt * 0x9E3779B97F4A7C15ull)));
+            Guid128 cand{a ^ mixHash64(b ^ domain), b ^ mixHash64(a ^ extra)};
+            if (!cand.isValid()) cand.lo = 1ull;
+            if (usedTagUids.insert(cand).second) return cand;
+        }
+    };
+
     const u32 n = scene.count();
     recs.reserve(static_cast<size_t>(n) * 6u + scene.materials().size() * 4u + scene.textureAssets().size() * 2u + 10u);
 
@@ -2695,9 +2722,10 @@ bool exportSceneToHash(const SceneStore& scene,
         recs.push_back(std::move(r));
     };
 
-    // Header global records: K::version = 1, K::all = guids, K::units, optional K::camera (canonical web 27-Float64!)
+    // Header global records: K::version = 1, K::all = ordered guids, K::units, optional K::camera (canonical web 27-Float64!)
     addU32(K::version, 1u);
-    addIds(K::all, scene.guids());
+    const std::vector<Guid128> orderedAll = scene.orderedGuids();
+    addIds(K::all, orderedAll);
     recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedDisplayUnit()}});
     if (perspectiveCamera) {
         const u8 webShade = nativeShadingToWebIndex(scene.savedShadingMode());
@@ -3234,6 +3262,9 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"environment", cp->environment});
                 if (!cp->envImagePath.empty()) sb.params.push_back({"environment image", cp->envImagePath});
                 sb.params.push_back({"fov", cp->fovDeg});
+                if (std::abs(cp->nearClip - 0.05) > 1e-9) sb.params.push_back({"near", cp->nearClip});
+                if (std::abs(cp->farClip - 10000.0) > 1e-6) sb.params.push_back({"far", cp->farClip});
+                if (cp->projection != "perspective") sb.params.push_back({"projection", cp->projection});
                 writeSplineBlob(sb);
             }
         }
@@ -3815,7 +3846,7 @@ bool exportSceneToHash(const SceneStore& scene,
         if (exportedAuthoringSpline) {
             const Guid128 baseUid = entityMatGuid[i];
             if (baseUid.isValid()) {
-                const Guid128 tagUid{oid.hi ^ 0x5441474D41544552ull, oid.lo ^ baseUid.lo ^ 0xA5A55A5Au};
+                const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
                 addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
                 addIds(address(oid, K::tags), std::span<const Guid128>(&tagUid, 1));
             }
@@ -3826,7 +3857,7 @@ bool exportSceneToHash(const SceneStore& scene,
             std::vector<Guid128> tagList;
             const Guid128 baseUid = entityMatGuid[i];
             if (baseUid.isValid()) {
-                const Guid128 tagUid{oid.hi ^ 0x5441474D41544552ull, oid.lo ^ baseUid.lo ^ 0xA5A55A5Au};
+                const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
                 tagList.push_back(tagUid);
                 addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
             }
@@ -3848,8 +3879,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     }
                     if (!anySet) continue;
                     const Guid128 mUid = sceneMats[gMatId].uid;
-                    const Guid128 tagUid{oid.hi ^ (0x5441474641434553ull + s * 0x9E3779B9ull),
-                                         oid.lo ^ mUid.lo ^ (static_cast<u64>(s + 1) * 0xBF58476D1CE4E5B9ull)};
+                    const Guid128 tagUid = makeUniqueTagUid(oid, mUid, 0x5441474641434553ull, static_cast<u64>(s + 1u));
                     tagList.push_back(tagUid);
                     addIds(address(tagUid, K::material), std::span<const Guid128>(&mUid, 1));
                     recs.push_back(RawHashRecord{address(tagUid, K::faces), RecordType::Bytes, 0, std::move(mask)});
@@ -3858,7 +3888,7 @@ bool exportSceneToHash(const SceneStore& scene,
 
             // Export face-varying UVs if authored
             if (cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size() && triCount > 0) {
-                const Guid128 uvTagUid{oid.hi ^ 0x5441475556434F52ull, oid.lo ^ 0x5556555655565556ull};
+                const Guid128 uvTagUid = makeUniqueTagUid(oid, Guid128{}, 0x5441475556434F52ull, 0x5556555655565556ull);
                 tagList.push_back(uvTagUid);
                 RawHashRecord uvRec{address(uvTagUid, K::uv), RecordType::Float32, 0, {}};
                 uvRec.payload.resize(triCount * 6 * 4);
@@ -3896,7 +3926,7 @@ bool exportSceneToHash(const SceneStore& scene,
         } else if (entityMatGuid[i].isValid()) {
             // Preserve explicit material tags on Groups and other non-mesh/non-spline entities (BUG-P033)
             const Guid128 baseUid = entityMatGuid[i];
-            const Guid128 tagUid{oid.hi ^ 0x5441474D41544552ull, oid.lo ^ baseUid.lo ^ 0xA5A55A5Au};
+            const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
             addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
             addIds(address(oid, K::tags), std::span<const Guid128>(&tagUid, 1));
         }

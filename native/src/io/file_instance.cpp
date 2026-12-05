@@ -700,7 +700,52 @@ std::string computeFileStamp(const std::filesystem::path& p) {
     return computeFileContentSig(p);
 }
 
+u64 computeLocalAuthoringRev(const SceneStore& scene) {
+    return scene.structureRevision() +
+           scene.transformRevision() +
+           scene.materialRevision() +
+           scene.visibilityRevision() +
+           scene.lightRevision() +
+           scene.cadGeneratorRevision() +
+           scene.documentation().revision() +
+           scene.fields().revision() +
+           scene.programs().revision() +
+           scene.documentGeneration() * 1315423911ull;
+}
+
 } // namespace
+
+bool FileInstanceManager::isLocalDirty(const SceneStore& scene) const {
+    return !rootWatchPath_.empty() && hasRootSavedRev_ &&
+           (computeLocalAuthoringRev(scene) != rootSavedLocalRev_);
+}
+
+void FileInstanceManager::refreshLocalSavedRev(const SceneStore& scene) {
+    if (!rootWatchPath_.empty()) {
+        rootSavedLocalRev_ = computeLocalAuthoringRev(scene);
+        hasRootSavedRev_   = true;
+    }
+}
+
+void FileInstanceManager::clearModifiedPartsAfterSync(const SceneStore& scene, const std::filesystem::path& rootPath) {
+    const std::filesystem::path baseDir = rootPath.empty() ? std::filesystem::path{} : rootPath.parent_path();
+    for (u32 i = 0; i < scene.count(); ++i) {
+        if (scene.kinds()[i] != EntityKind::Instance) continue;
+        const EntityId eid = scene.entityIds()[i];
+        const auto* ip = scene.instanceParams(eid);
+        if (!ip || ip->externalFile.empty() || ip->sourceGuid.isValid()) continue;
+        std::filesystem::path p = pathFromUtf8(ip->externalFile);
+        if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
+        std::error_code ec;
+        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        const std::filesystem::path res = ec ? p : canon;
+        const std::string key = pathToUtf8(res);
+        if (auto it = watchedParts_.find(key); it != watchedParts_.end()) {
+            it->second.signature = computeFileStamp(res);
+            it->second.modified  = false;
+        }
+    }
+}
 
 void FileInstanceManager::noteRootDocumentEvent(const std::filesystem::path& rootPath,
                                                 const std::string& kind,
@@ -711,6 +756,8 @@ void FileInstanceManager::noteRootDocumentEvent(const std::filesystem::path& roo
     rootBaseSignature_     = computeFileStamp(rootPath);
     rootDiskSignature_     = rootBaseSignature_;
     rootExternalDirty_     = false;
+    hasRootSavedRev_       = !rootWatchPath_.empty();
+    rootSavedLocalRev_     = hasRootSavedRev_ ? computeLocalAuthoringRev(scene) : 0u;
 
     const std::filesystem::path baseDir = rootPath.empty() ? std::filesystem::path{} : rootPath.parent_path();
     watchedParts_.clear();
@@ -893,10 +940,12 @@ std::string FileInstanceManager::formatProjectChangesJson(const SceneStore& scen
         return o.str();
     };
 
+    const bool localDirty = !rootPath.empty() && hasRootSavedRev_ &&
+                            (computeLocalAuthoringRev(scene) != rootSavedLocalRev_);
     const char* stateStr = rootPath.empty() ? "unbound" : (rootExternalDirty_ ? "conflict" : "current");
     std::ostringstream oss;
     oss << "{\"state\":" << jsonEsc(stateStr)
-        << ",\"dirty\":false"
+        << ",\"dirty\":" << (localDirty ? "true" : "false")
         << ",\"rootPath\":" << jsonEsc(pathToUtf8(rootPath))
         << ",\"rootModified\":" << (rootExternalDirty_ ? "true" : "false")
         << ",\"fileInstances\":" << extCount

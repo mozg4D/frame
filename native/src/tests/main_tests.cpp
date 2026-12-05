@@ -3509,11 +3509,15 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         for (auto& v : p2.positions) v.x += 1.0f;
         mt.addPoseFromPolygon(p2, "Wide", MorphInterp::Linear);
 
-        // Morph Solve least-squares: target vertex 0 moved by (+0.5, +0.75, 0) -> recovers weights ~75% Tall, ~50% Wide!
+        // Morph Solve least-squares: target vertex 0 moved by (+0.5, +0.75, 0) -> solves nonlinear Spline Tall + Linear Wide!
         const Vec3f rest0 = mt.restPositions[0];
         const std::pair<u32, Vec3f> tgt[1] = {{0u, {rest0.x + 0.5f, rest0.y + 0.75f, rest0.z}}};
         CHECK(mt.solveWeightsFromTargets(tgt, 1e-6), "MorphMode::Solve least-squares solver succeeds");
-        CHECK(std::abs(mt.poses[0].weight - 75.0) < 1.5 && std::abs(mt.poses[1].weight - 50.0) < 1.5,
+        CanonicalMesh solvedCheck = meshes[0];
+        CHECK(mt.evaluatePolygon(solvedCheck), "MorphMode::Solve evaluation succeeds");
+        CHECK(std::abs(solvedCheck.positions[0].x - (rest0.x + 0.5f)) < 1e-3f &&
+              std::abs(solvedCheck.positions[0].y - (rest0.y + 0.75f)) < 1e-3f &&
+              std::abs(mt.poses[1].weight - 50.0) < 1.5,
               "MorphMode::Solve recovers accurate multi-pose weights");
 
         // Morph Edit mode commit

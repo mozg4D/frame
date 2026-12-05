@@ -541,7 +541,8 @@ u32 extrudeSelectedFaces(CanonicalMesh& mesh,
     const bool hasNrm = (mesh.normals.size() == mesh.positions.size());
     const bool hasEf  = (mesh.vertexEdgeFlags.size() == mesh.positions.size());
 
-    // First preserve original base vertex indices for perimeter walls, and allocate extruded vertex per logical vertex
+    // First preserve original base vertex indices for perimeter walls, and allocate extruded vertex per original shading/UV alias
+    std::unordered_map<u32, u32> origToExtrudedVert;
     std::unordered_map<u32, u32> logToExtrudedVert;
     std::unordered_map<u32, u32> logToBaseVert;
 
@@ -552,16 +553,23 @@ u32 extrudeSelectedFaces(CanonicalMesh& mesh,
             if (!logToBaseVert.contains(lv)) {
                 logToBaseVert[lv] = origV;
             }
-            if (!logToExtrudedVert.contains(lv)) {
-                const u32 newV = static_cast<u32>(mesh.positions.size());
+            auto itExt = origToExtrudedVert.find(origV);
+            u32 newV = 0;
+            if (itExt == origToExtrudedVert.end()) {
+                newV = static_cast<u32>(mesh.positions.size());
                 mesh.positions.push_back(topo.logicalPositions[lv] + offset);
                 if (hasNrm) mesh.normals.push_back(mesh.normals[origV]);
                 if (hasUvs) mesh.uvs.push_back(mesh.uvs[origV]);
                 if (hasEf)  mesh.vertexEdgeFlags.push_back(mesh.vertexEdgeFlags[origV]);
+                origToExtrudedVert.emplace(origV, newV);
+            } else {
+                newV = itExt->second;
+            }
+            if (!logToExtrudedVert.contains(lv)) {
                 logToExtrudedVert[lv] = newV;
             }
-            // Re-point the selected cap face to the extruded vertices (leaves non-selected neighbor faces anchored at base!)
-            mesh.indices[f * 3 + c] = logToExtrudedVert[lv];
+            // Re-point the selected cap face to the extruded alias vertex (preserves distinct cap UV seams!)
+            mesh.indices[f * 3 + c] = newV;
         }
     }
 
@@ -622,10 +630,35 @@ u32 extrudeSelectedEdges(CanonicalMesh& mesh, ComponentSelection& sel, Vec3f off
 
     for (const EdgeKey& ek : sel.edges) {
         if (ek.a >= topo.logicalPositions.size() || ek.b >= topo.logicalPositions.size()) continue;
-        const u32 bA = topo.logicalToAliases[ek.a].front();
-        const u32 bB = topo.logicalToAliases[ek.b].front();
-        const u32 tA = getNewVert(ek.a);
-        const u32 tB = getNewVert(ek.b);
+        // Derive consistent winding from the incident face half-edge (opposite direction so shared edge cancels!)
+        u32 dirA = ek.a;
+        u32 dirB = ek.b;
+        const auto itEdge = std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), ek);
+        if (itEdge != topo.uniqueEdges.end()) {
+            const auto& inc = topo.edgeIncidentTris[static_cast<size_t>(itEdge - topo.uniqueEdges.begin())];
+            if (!inc.empty()) {
+                const u32 ti = inc[0];
+                const u32 ls[3] = {
+                    topo.vertToLogical[mesh.indices[ti * 3 + 0]],
+                    topo.vertToLogical[mesh.indices[ti * 3 + 1]],
+                    topo.vertToLogical[mesh.indices[ti * 3 + 2]]
+                };
+                for (int e = 0; e < 3; ++e) {
+                    const u32 u = ls[e];
+                    const u32 v = ls[(e + 1) % 3];
+                    if (EdgeKey::make(u, v) == ek) {
+                        // Incident face runs u -> v; emit extruded quad with base edge v -> u for coherent winding!
+                        dirA = v;
+                        dirB = u;
+                        break;
+                    }
+                }
+            }
+        }
+        const u32 bA = topo.logicalToAliases[dirA].front();
+        const u32 bB = topo.logicalToAliases[dirB].front();
+        const u32 tA = getNewVert(dirA);
+        const u32 tB = getNewVert(dirB);
 
         mesh.indices.push_back(bA); mesh.indices.push_back(bB); mesh.indices.push_back(tB);
         mesh.indices.push_back(bA); mesh.indices.push_back(tB); mesh.indices.push_back(tA);
@@ -879,20 +912,55 @@ u32 bridgeEdges(CanonicalMesh& mesh, EdgeKey edgeA, EdgeKey edgeB) {
     // Reject shared vertex overlap
     if (edgeA.a == edgeB.a || edgeA.a == edgeB.b || edgeA.b == edgeB.a || edgeA.b == edgeB.b) return 0;
 
-    const Vec3f a0 = topo.logicalPositions[edgeA.a], a1 = topo.logicalPositions[edgeA.b];
-    const Vec3f b0 = topo.logicalPositions[edgeB.a], b1 = topo.logicalPositions[edgeB.b];
-    // Pick untwisted pairing (minimize sum of diagonal/bridge edge lengths)
-    const f32 dDirect = length(a0 - b0) + length(a1 - b1);
-    const f32 dCross  = length(a0 - b1) + length(a1 - b0);
-    const u32 va0 = topo.logicalToAliases[edgeA.a][0];
-    const u32 va1 = topo.logicalToAliases[edgeA.b][0];
-    const u32 vb0 = topo.logicalToAliases[dDirect <= dCross ? edgeB.a : edgeB.b][0];
-    const u32 vb1 = topo.logicalToAliases[dDirect <= dCross ? edgeB.b : edgeB.a][0];
+    // Require BOTH edges to be true boundary edges (exactly 1 incident face each!)
+    const auto itA = std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), edgeA);
+    const auto itB = std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), edgeB);
+    if (itA == topo.uniqueEdges.end() || itB == topo.uniqueEdges.end()) return 0;
+    const auto& incA = topo.edgeIncidentTris[static_cast<size_t>(itA - topo.uniqueEdges.begin())];
+    const auto& incB = topo.edgeIncidentTris[static_cast<size_t>(itB - topo.uniqueEdges.begin())];
+    if (incA.size() != 1u || incB.size() != 1u) return 0;
+
+    auto findHalfEdge = [&](u32 triIdx, EdgeKey ek, u32& outU, u32& outV) -> bool {
+        const u32 ls[3] = {
+            topo.vertToLogical[mesh.indices[triIdx * 3 + 0]],
+            topo.vertToLogical[mesh.indices[triIdx * 3 + 1]],
+            topo.vertToLogical[mesh.indices[triIdx * 3 + 2]]
+        };
+        for (int e = 0; e < 3; ++e) {
+            if (EdgeKey::make(ls[e], ls[(e + 1) % 3]) == ek) {
+                outU = ls[e];
+                outV = ls[(e + 1) % 3];
+                return true;
+            }
+        }
+        return false;
+    };
+
+    u32 aU = edgeA.a, aV = edgeA.b;
+    u32 bU = edgeB.a, bV = edgeB.b;
+    if (!findHalfEdge(incA[0], edgeA, aU, aV) || !findHalfEdge(incB[0], edgeB, bU, bV)) return 0;
+
+    // Incident face A runs aU -> aV; bridge must run opposite: aV -> aU.
+    // Incident face B runs bU -> bV; bridge must run opposite: bV -> bU.
+    // So the coherent quad loop is (aV -> aU -> bV -> bU), connecting aU-bV and aV-bU!
+    const Vec3f paU = topo.logicalPositions[aU], paV = topo.logicalPositions[aV];
+    const Vec3f pbU = topo.logicalPositions[bU], pbV = topo.logicalPositions[bV];
+    const f32 dCoherent = length(paU - pbV) + length(paV - pbU);
+    const f32 dSwapped  = length(paU - pbU) + length(paV - pbV);
+
+    const u32 va0 = topo.logicalToAliases[aV][0];
+    const u32 va1 = topo.logicalToAliases[aU][0];
+    u32 vb0 = topo.logicalToAliases[bV][0];
+    u32 vb1 = topo.logicalToAliases[bU][0];
+    if (dSwapped + 1e-5f < dCoherent * 0.95f) {
+        // Fallback if the two input faces themselves have opposing orientation (avoid bow-tie twist)
+        std::swap(vb0, vb1);
+    }
 
     const size_t triCount = mesh.indices.size() / 3;
     const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
-    mesh.indices.push_back(va0); mesh.indices.push_back(va1); mesh.indices.push_back(vb1);
-    mesh.indices.push_back(va0); mesh.indices.push_back(vb1); mesh.indices.push_back(vb0);
+    mesh.indices.push_back(va0); mesh.indices.push_back(va1); mesh.indices.push_back(vb0);
+    mesh.indices.push_back(va0); mesh.indices.push_back(vb0); mesh.indices.push_back(vb1);
     if (hasTriMats) {
         mesh.triMaterialIds.push_back(0u);
         mesh.triMaterialIds.push_back(0u);
@@ -1086,8 +1154,7 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
         if (d < bestEdgeDist) { bestEdgeDist = d; bestEdge = e; bestEdgeT = t; bestEdgePt = proj; }
     }
 
-    const f32 triScale = std::max({length(p[1] - p[0]), length(p[2] - p[1]), length(p[0] - p[2]), 1e-4f});
-    const bool doEdgeSplit = snapToEdge || (bestEdgeDist < triScale * 0.14f);
+    const bool doEdgeSplit = snapToEdge;
 
     if (doEdgeSplit) {
         const EdgeKey targetEk = EdgeKey::make(lv[bestEdge], lv[(bestEdge + 1) % 3]);
@@ -1128,7 +1195,17 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
         const u32 newV = static_cast<u32>(mesh.positions.size());
         mesh.positions.push_back(hitLocal);
         if (hasUv) {
-            mesh.uvs.push_back((mesh.uvs[i0] + mesh.uvs[i1] + mesh.uvs[i2]) * (1.0f / 3.0f));
+            const Vec3f v0 = p[1] - p[0], v1 = p[2] - p[0], v2 = hitLocal - p[0];
+            const f32 d00 = dot(v0, v0), d01 = dot(v0, v1), d11 = dot(v1, v1);
+            const f32 d20 = dot(v2, v0), d21 = dot(v2, v1);
+            const f32 denom = d00 * d11 - d01 * d01;
+            f32 w0 = 1.0f / 3.0f, w1 = 1.0f / 3.0f, w2 = 1.0f / 3.0f;
+            if (std::abs(denom) > 1e-12f) {
+                w1 = (d11 * d20 - d01 * d21) / denom;
+                w2 = (d00 * d21 - d01 * d20) / denom;
+                w0 = 1.0f - w1 - w2;
+            }
+            mesh.uvs.push_back(mesh.uvs[i0] * w0 + mesh.uvs[i1] * w1 + mesh.uvs[i2] * w2);
         }
         const u16 mSlot = hasTriMats ? mesh.triMaterialIds[triIdx] : 0u;
         mesh.indices[triIdx * 3 + 2] = newV; // (i0, i1, newV)

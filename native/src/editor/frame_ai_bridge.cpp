@@ -1,5 +1,7 @@
 #include "editor/frame_ai_bridge.hpp"
 
+#include "core/job_system.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -267,6 +269,7 @@ std::string jsonSerialize(const JsonVal& v) {
     case JsonVal::Kind::Bool:   return v.bVal ? "true" : "false";
     case JsonVal::Kind::Number: {
         std::ostringstream oss;
+        oss.precision(std::numeric_limits<f64>::max_digits10);
         oss << v.nVal;
         return oss.str();
     }
@@ -505,6 +508,10 @@ bool preflightBatchCall(const JsonVal& callObj,
         return false;
     }
     const std::string& toolName = toolV->sVal;
+    if (toolName == "api.batch" || toolName.starts_with("collab.")) {
+        outErr = "Batch item " + std::to_string(callIdx) + ": forbidden nested command '" + toolName + "' inside api.batch";
+        return false;
+    }
     const CommandSchema* foundSchema = nullptr;
     for (const CommandSchema* s : bus.schemas()) {
         if (s->name == toolName) { foundSchema = s; break; }
@@ -835,12 +842,14 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         bool allOk = true;
         std::vector<CommandResult> prevResults;
         prevResults.reserve(listArr.aVal.size());
+        JobSystem batchJobs(1);
         std::ostringstream oss;
         oss << "{\"results\":[";
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             if (i > 0) oss << ",";
             const auto& c = listArr.aVal[i];
             CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults, &aliases);
+            scene.evaluateHierarchy(batchJobs);
             if (!r.ok) allOk = false;
             oss << serializeResult(r, scene);
             prevResults.push_back(std::move(r));

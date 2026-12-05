@@ -354,6 +354,11 @@ private:
     Vec3d snapTargetWorld_{};
 
     // Frozen gesture-start state
+    ViewportCamera     startCam_{};
+    u32                startViewW_ = 1;
+    u32                startViewH_ = 1;
+    bool               hasStartCam_ = false;
+    bool               dragPivotEdit_ = false;
     Vec3d              startPivotWorld_{};
     Mat4d              startBasis_ = Mat4d::identity();
     std::array<f64, 3> frozenSigns_{1.0, 1.0, 1.0};
@@ -366,6 +371,11 @@ private:
     std::array<f64, 3> startScaleSpan_{1.0, 1.0, 1.0}; // Farthest selected boundary distance from pivot along basis X/Y/Z
     bool               moved_          = false;
 
+    // Temporary component pivot (modified by component Pivot Edit without touching geometry)
+    bool               hasTempCompPivot_   = false;
+    Vec3d              tempCompPivotWorld_{};
+    Mat4d              tempCompBasis_      = Mat4d::identity();
+
     // Frozen Symmetry occurrence map for delta conjugation back to authored source
     bool               symOccActive_   = false;
     Mat4d              symSourceToOcc_ = Mat4d::identity();
@@ -377,24 +387,28 @@ private:
     std::vector<EntityId>       preDupSelection_;
 
     // Component-mode snapshots
-    EntityId           compOwnerId_       = EntityId::invalid();
-    Mat4d              compOwnerWorld_    = Mat4d::identity();
-    Mat4d              compOwnerWorldInv_ = Mat4d::identity();
-    CanonicalMesh      compBeforeMesh_{};
-    std::vector<Vec3f> compStartPositions_;
-    std::vector<u32>   compAffectedLogVerts_;
-    std::vector<f32>   compSoftWeights_;
-    bool               compUseSoftSel_    = false;
-    bool               compTopologyMutated_ = false;
-    bool               compSingleVertex_  = false;
-    f32                startUiScale_      = 1.0f;
+    EntityId                        compOwnerId_         = EntityId::invalid();
+    Mat4d                           compOwnerWorld_      = Mat4d::identity();
+    Mat4d                           compOwnerWorldInv_   = Mat4d::identity();
+    CanonicalMesh                   compBeforeMesh_{};
+    mesh_edit::ComponentSelection   compBeforeSel_{};
+    std::vector<Vec3f>              compStartPositions_;
+    std::vector<u32>                compAffectedLogVerts_;
+    std::vector<u32>                compDirectVertIndices_;
+    std::vector<f32>                compSoftWeights_;
+    bool                            compUseSoftSel_      = false;
+    bool                            compTopologyMutated_ = false;
+    bool                            compSingleVertex_    = false;
+    f32                             startUiScale_        = 1.0f;
 
     // Spline-mode snapshots
-    SplineNodeData                     splineBeforeData_{};
-    std::vector<Vec3d>                 splineBeforePos_;
+    SplineNodeData                       splineBeforeData_{};
+    spline_edit::SplineSelection         splineBeforeSel_{};
+    std::vector<Vec3d>                   splineBeforePos_;
     std::vector<spline_edit::HandlePair> splineBeforeHandles_;
-    bool                               splineSingleVertex_ = false;
-    u32                                splineSingleVertIdx_ = kInvalidU32;
+    bool                                 splineTopologyMutated_ = false;
+    bool                                 splineSingleVertex_    = false;
+    u32                                  splineSingleVertIdx_   = kInvalidU32;
 };
 
 } // namespace frame::editor

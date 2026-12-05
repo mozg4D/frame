@@ -678,6 +678,8 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     allDescs.reserve(meshes.size());
     meshVertexBases_.clear();
     meshVertexBases_.reserve(meshes.size());
+    meshVertexCounts_.clear();
+    meshVertexCounts_.reserve(meshes.size());
     meshMaterialPalettes_.clear();
     meshMaterialPalettes_.reserve(meshes.size());
     meshStaticFlags_.clear();
@@ -686,6 +688,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
         GpuMeshDesc d{};
         d.vertexBase          = static_cast<u32>(allVerts.size());
         meshVertexBases_.push_back(d.vertexBase);
+        meshVertexCounts_.push_back(static_cast<u32>(m.vertices.size()));
         d.meshletBase         = static_cast<u32>(allMeshlets.size());
         d.meshletCount        = m.lod0MeshletCount > 0 ? m.lod0MeshletCount : static_cast<u32>(m.meshlets.size());
         d.meshletVertexBase   = static_cast<u32>(allMlVerts.size());
@@ -734,6 +737,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     makeAndUpload(meshletVertsBuf_, allMlVerts,  L"MegaMeshletVerts");
     makeAndUpload(meshletTrisBuf_,  allMlTris,   L"MegaMeshletTris");
     makeAndUpload(meshMatTableBuf_, allMatTable, L"MegaMeshMatTable");
+    uploadedMeshDescs_ = std::move(allDescs);
     ++meshUploadRevision_;
 
     std::printf("[VisBuf] Uploaded %zu meshes | %zu verts | %zu meshlets | %.2f MB geometry\n",
@@ -744,6 +748,127 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
                                  allMeshlets.size() * sizeof(GpuMeshlet) +
                                  allMlVerts.size() * sizeof(u32) +
                                  allMlTris.size() * sizeof(u32)) / (1024.0 * 1024.0));
+}
+
+bool VisBufRenderer::updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool updateSoftFlag, bool updateMeshletBounds) {
+    if (!ctx_ || !verticesBuf_.valid() || meshIdx >= meshVertexBases_.size() || meshIdx >= meshVertexCounts_.size()) {
+        return false;
+    }
+    if (mesh.vertices.size() != meshVertexCounts_[meshIdx]) {
+        return false;
+    }
+    if (!mesh.vertices.empty()) {
+        const u64 byteOff = static_cast<u64>(meshVertexBases_[meshIdx]) * sizeof(GpuVertex);
+        ctx_->uploadBufferDataSync(verticesBuf_, byteOff, mesh.vertices.data(), mesh.vertices.size() * sizeof(GpuVertex));
+    }
+    if (updateMeshletBounds && meshIdx < uploadedMeshDescs_.size() && meshletsBuf_.valid()) {
+        const GpuMeshDesc& d = uploadedMeshDescs_[meshIdx];
+        const u32 expectedMl = d.meshletCount + (d.lod1CountAndFlags & 0xFFFFu);
+        if (!mesh.meshlets.empty() && mesh.meshlets.size() == expectedMl) {
+            ctx_->uploadBufferDataSync(meshletsBuf_,
+                                       static_cast<u64>(d.meshletBase) * sizeof(GpuMeshlet),
+                                       mesh.meshlets.data(),
+                                       mesh.meshlets.size() * sizeof(GpuMeshlet));
+        }
+    }
+    if (updateSoftFlag && meshIdx < uploadedMeshDescs_.size() && meshesBuf_.valid()) {
+        GpuMeshDesc& d = uploadedMeshDescs_[meshIdx];
+        const u32 oldFlags = d.lod1CountAndFlags;
+        if (mesh.hasSoftWeights) d.lod1CountAndFlags |= kMeshHasSoftWeightsFlag;
+        else                     d.lod1CountAndFlags &= ~kMeshHasSoftWeightsFlag;
+        if (d.lod1CountAndFlags != oldFlags) {
+            ctx_->uploadBufferDataSync(meshesBuf_, static_cast<u64>(meshIdx) * sizeof(GpuMeshDesc), &d, sizeof(GpuMeshDesc));
+        }
+        if (meshIdx < meshStaticFlags_.size()) {
+            if (mesh.hasSoftWeights) meshStaticFlags_[meshIdx] |= 1u;
+            else                     meshStaticFlags_[meshIdx] &= ~static_cast<u8>(1u);
+            sceneFlagsDirty_ = true;
+        }
+    }
+    return true;
+}
+
+bool VisBufRenderer::updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const u32> matTable) {
+    if (!ctx_ || !meshMatTableBuf_.valid() || meshIdx >= uploadedMeshDescs_.size()) return false;
+    const GpuMeshDesc& d = uploadedMeshDescs_[meshIdx];
+    if (matTable.size() != d.matTableCount) return false;
+    if (meshIdx < meshMaterialPalettes_.size()) {
+        meshMaterialPalettes_[meshIdx].assign(matTable.begin(), matTable.end());
+    }
+    if (!matTable.empty()) {
+        ctx_->uploadBufferDataSync(meshMatTableBuf_, static_cast<u64>(d.matTableBase) * sizeof(u32),
+                                   matTable.data(), matTable.size() * sizeof(u32));
+    }
+    sceneFlagsDirty_ = true;
+    return true;
+}
+
+void VisBufRenderer::renderWorldLinesOverlay(ID3D12GraphicsCommandList7* cmd,
+                                             u32 frameIdx,
+                                             ViewportTargets& targets,
+                                             std::span<const WorldLineVertex> worldLines) {
+    if (!ctx_ || !cmd || worldLines.size() < 2u || targets.width == 0 || targets.height == 0) return;
+    if (!psoWorldLinesDepth_ || lastFrameConstantsGpu_ == 0ull) return;
+    const u32 lvCount = static_cast<u32>(worldLines.size()) & ~1u;
+    if (lvCount < 2u) return;
+
+    if (!worldLinesBuf_.valid() || worldLinesCap_ < lvCount) {
+        ctx_->waitIdle();
+        ctx_->destroyBuffer(worldLinesBuf_);
+        worldLinesCap_ = std::max(lvCount, 4096u);
+        worldLinesBuf_ = ctx_->createBuffer(
+            static_cast<u64>(worldLinesCap_) * sizeof(WorldLineVertex),
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"WorldLinesBuf");
+        ctx_->createBufferSrv(worldLinesBuf_, worldLinesCap_, sizeof(WorldLineVertex), false);
+    }
+    const u64 bytes = static_cast<u64>(lvCount) * sizeof(WorldLineVertex);
+    auto ul = ctx_->allocFrameUpload(frameIdx, bytes, 16);
+    std::memcpy(ul.cpu, worldLines.data(), static_cast<size_t>(bytes));
+
+    auto wlPre = gpu::Dx12Context::makeBufferBarrier(
+        worldLinesBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST);
+    gpu::Dx12Context::emitBarriers(cmd, {&wlPre, 1}, {});
+    cmd->CopyBufferRegion(worldLinesBuf_.resource.Get(), 0, ul.resource, ul.offset, bytes);
+
+    auto wlPost = gpu::Dx12Context::makeBufferBarrier(
+        worldLinesBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    auto depthToRo = gpu::Dx12Context::makeTextureBarrier(
+        targets.depthBuf.resource.Get(),
+        D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ);
+    gpu::Dx12Context::emitBarriers(cmd, {&wlPost, 1}, {&depthToRo, 1});
+
+    ID3D12DescriptorHeap* heaps[] = {ctx_->bindlessHeap().heap()};
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootSignature(ctx_->globalRootSignature());
+    const VisBufRenderer& visBuf = *this;
+    cmd->SetGraphicsRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
+
+    D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(targets.width), static_cast<f32>(targets.height), 0.0f, 1.0f};
+    D3D12_RECT scissor{0, 0, static_cast<LONG>(targets.width), static_cast<LONG>(targets.height)};
+    const D3D12_CPU_DESCRIPTOR_HANDLE colorRtv = ctx_->rtvHeap().cpu(targets.colorTex.rtvIndex);
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsvRo    = ctx_->dsvHeap().cpu(targets.depthRoDsv);
+
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &scissor);
+    cmd->OMSetRenderTargets(1, &colorRtv, FALSE, &dsvRo);
+    cmd->SetPipelineState(psoWorldLinesDepth_.Get());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+    WorldLinePushConstants wlPush{worldLinesBuf_.srvIndex, lvCount, 0u, 0u};
+    cmd->SetGraphicsRoot32BitConstants(0, sizeof(wlPush) / 4, &wlPush, 0);
+    cmd->DrawInstanced(lvCount, 1u, 0u, 0u);
+
+    auto depthToWrite = gpu::Dx12Context::makeTextureBarrier(
+        targets.depthBuf.resource.Get(),
+        D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
+    gpu::Dx12Context::emitBarriers(cmd, {}, {&depthToWrite, 1});
 }
 
 void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,

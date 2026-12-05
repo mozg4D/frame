@@ -431,6 +431,8 @@ public:
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
     u32         activeMapSlot() const { return activeMapSlot_; }
     f32         pendingCreaseDeg() const { return pendingCreaseDeg_; }
+    bool        pendingCreaseRecordUndo() const { return pendingCreaseRecordUndo_; }
+    f32         pendingCreaseBeforeDeg() const { return pendingCreaseBeforeDeg_; }
     f32         pendingSoftSelRadius() const { return pendingSoftSelRadius_; }
     void        selectQuadPatchTag(EntityId owner) {
         selectedTagKind_  = SelectedTagKind::QuadPatch;
@@ -765,8 +767,10 @@ private:
     Vec4f                       lastCurvesCanvasRect_{};
 
     // Pending mesh/soft-selection numeric edits communicated to host
-    f32 pendingCreaseDeg_     = 44.0f;
-    f32 pendingSoftSelRadius_ = 0.5f;
+    f32  pendingCreaseDeg_        = 44.0f;
+    f32  pendingCreaseBeforeDeg_  = 44.0f;
+    bool pendingCreaseRecordUndo_ = true;
+    f32  pendingSoftSelRadius_    = 0.5f;
 
     // Numeric text editing state (separates displayed rounding from authored value; dirty flag prevents writeback on bare focus!)
     u32         editFieldId_    = kNumNone;
@@ -780,6 +784,7 @@ private:
     f32            scrubStartMouseX_  = 0.0f;
     f32            scrubStartMouseY_  = 0.0f;
     f64            scrubStartValue_   = 0.0;
+    f64            scrubLastValue_    = 0.0;
     EntityId       scrubEntity_       = EntityId::invalid();
     Mat4d          scrubBeforeLocal_  = Mat4d::identity();
     Mat4d          scrubBeforePivot_  = Mat4d::identity();
