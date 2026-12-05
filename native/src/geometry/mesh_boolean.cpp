@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <limits>
 #ifndef __EMSCRIPTEN__
@@ -15,6 +16,22 @@
 namespace frame::cad {
 
 namespace {
+
+// Test area against arithmetic roundoff, not a length expressed in world units.
+// A fixed area cutoff drops valid seams when the same model is scaled down.
+bool hasTriangleArea(Vec3d a, Vec3d b, Vec3d c) {
+    const Vec3d u = b - a, v = c - a;
+    const Vec3d n = cross(u, v);
+    const f64 productScale = length(u) * length(v);
+    const f64 roundoff = 32.0 * std::numeric_limits<f64>::epsilon() * productScale;
+    return length(n) > roundoff;
+}
+
+bool finitePublicationPosition(Vec3d p) {
+    constexpr f64 limit = static_cast<f64>(std::numeric_limits<f32>::max());
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+        std::abs(p.x) <= limit && std::abs(p.y) <= limit && std::abs(p.z) <= limit;
+}
 
 struct BoolTri {
     Vec3d v[3]{};
@@ -107,7 +124,7 @@ struct TriBvh {
 
         nodes[nodeIdx].box           = box;
         nodes[nodeIdx].areaNormalSum = anSum;
-        nodes[nodeIdx].areaCentroid  = (wAccum > 1e-18) ? (cAccum * (1.0 / wAccum)) : box.center();
+        nodes[nodeIdx].areaCentroid  = (wAccum > 0.0) ? (cAccum * (1.0 / wAccum)) : box.center();
         nodes[nodeIdx].radius        = box.radius();
 
         if (count <= 8) {
@@ -145,7 +162,7 @@ struct TriBvh {
         const f64 la = length(da);
         const f64 lb = length(db);
         const f64 lc = length(dc);
-        if (la < 1e-12 || lb < 1e-12 || lc < 1e-12) return 0.0;
+        if (la == 0.0 || lb == 0.0 || lc == 0.0) return 0.0;
         const f64 num = dot(da, cross(db, dc));
         const f64 den = la * lb * lc + dot(da, db) * lc + dot(db, dc) * la + dot(dc, da) * lb;
         return 2.0 * std::atan2(num, den);
@@ -168,7 +185,7 @@ struct TriBvh {
                 const Vec3d toC = nd.areaCentroid - p;
                 const f64 dist  = length(toC);
                 // Far-field monopole dipole approximation (Jacobson et al. SIGGRAPH 2018)
-                if (dist > 3.5 * nd.radius && dist > 1e-6) {
+                if (dist > 3.5 * nd.radius && dist > 0.0) {
                     sumOmega += dot(nd.areaNormalSum, toC) / (dist * dist * dist);
                 } else {
                     if (nd.right != kInvalidU32 && sp < 63) stack[sp++] = nd.right;
@@ -216,7 +233,7 @@ struct TriBvh {
                 for (u32 i = 0; i < nd.count; ++i) {
                     const BoolTri& tr = (*tris)[order[nd.first + i]];
                     const f64 ndot = dot(n, tr.normal);
-                    if (std::abs(ndot) < 0.995) continue;
+                    if (std::abs(ndot) < 1.0 - 1e-10) continue;
                     const f64 planeDist = std::abs(dot(p - tr.v[0], tr.normal));
                     if (planeDist > eps * 4.0) continue;
 
@@ -230,11 +247,12 @@ struct TriBvh {
                     const f64 d20 = dot(vp, e0);
                     const f64 d21 = dot(vp, e1);
                     const f64 denom = d00 * d11 - d01 * d01;
-                    if (std::abs(denom) < 1e-18) continue;
+                    if (denom <= 0.0) continue;
                     const f64 invD = 1.0 / denom;
                     const f64 u = (d11 * d20 - d01 * d21) * invD;
                     const f64 v = (d00 * d21 - d01 * d20) * invD;
-                    if (u >= -1e-4 && v >= -1e-4 && (u + v) <= 1.0 + 1e-4) {
+                    const f64 baryEps = eps / std::sqrt(std::max(d00, d11));
+                    if (u >= -baryEps && v >= -baryEps && (u + v) <= 1.0 + baryEps) {
                         return ndot > 0.0 ? +1 : -1;
                     }
                 }
@@ -259,7 +277,7 @@ struct TriPlaneBasis {
         b.normal = t.normal;
         Vec3d e0 = t.v[1] - t.v[0];
         const f64 len0 = length(e0);
-        b.uAxis = (len0 > 1e-12) ? (e0 * (1.0 / len0)) : Vec3d{1.0, 0.0, 0.0};
+        b.uAxis = (len0 > 0.0) ? (e0 * (1.0 / len0)) : Vec3d{1.0, 0.0, 0.0};
         b.vAxis = normalize(cross(b.normal, b.uAxis));
         return b;
     }
@@ -274,6 +292,160 @@ struct PolyVert2D {
     Vec2d p2{};
     Vec3d pos3{};
     Vec2f uv{};
+};
+
+f64 orient2D(Vec2d a, Vec2d b, Vec2d c) {
+    const Vec2d u = b - a, v = c - a;
+    return u.x * v.y - u.y * v.x;
+}
+
+f64 orientRoundoff2D(Vec2d a, Vec2d b, Vec2d c) {
+    const Vec2d u = b - a, v = c - a;
+    return 32.0 * std::numeric_limits<f64>::epsilon() *
+        (std::abs(u.x * v.y) + std::abs(u.y * v.x));
+}
+
+// Small, face-local constrained triangulation. Extending every intersection
+// segment to an infinite line produces artificial sliver fans where adjacent
+// opponent facets are almost coplanar. Insert the actual endpoints, then
+// retriangulate the crossed triangle corridor on either side of each segment.
+// The constraints are split at intersections before insertion, so a corridor
+// never removes a previously accepted constraint.
+struct FaceTriangulation {
+    struct Triangle { u32 v[3]; };
+    std::vector<PolyVert2D> vertices;
+    std::vector<Triangle> triangles{{{0, 1, 2}}};
+    f64 eps = 0.0;
+
+    static u64 edgeKey(u32 a, u32 b) {
+        return (static_cast<u64>(std::min(a, b)) << 32) | std::max(a, b);
+    }
+
+    bool insertPoint(u32 id) {
+        const Vec2d p = vertices[id].p2;
+        for (size_t t = 0; t < triangles.size(); ++t) {
+            const Triangle old = triangles[t];
+            bool inside = true;
+            int onEdge = -1;
+            for (int e = 0; e < 3; ++e) {
+                const Vec2d a = vertices[old.v[e]].p2, b = vertices[old.v[(e + 1) % 3]].p2;
+                const f64 d = orient2D(a, b, p), tol = eps * length(b - a);
+                if (d < -tol) { inside = false; break; }
+                if (std::abs(d) <= tol) onEdge = e;
+            }
+            if (!inside) continue;
+            if (onEdge < 0) {
+                triangles[t] = {{old.v[0], old.v[1], id}};
+                triangles.push_back({{old.v[1], old.v[2], id}});
+                triangles.push_back({{old.v[2], old.v[0], id}});
+            } else {
+                const u64 split = edgeKey(old.v[onEdge], old.v[(onEdge + 1) % 3]);
+                const size_t count = triangles.size();
+                for (size_t j = 0; j < count; ++j) {
+                    const Triangle tr = triangles[j];
+                    for (int e = 0; e < 3; ++e) {
+                        if (edgeKey(tr.v[e], tr.v[(e + 1) % 3]) != split) continue;
+                        const u32 a = tr.v[e], b = tr.v[(e + 1) % 3], c = tr.v[(e + 2) % 3];
+                        triangles[j] = {{a, id, c}};
+                        triangles.push_back({{id, b, c}});
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool triangulateLoop(std::vector<u32> loop, std::vector<Triangle>& out) const {
+        if (loop.size() < 3) return true;
+        f64 area = 0.0;
+        for (size_t i = 1; i + 1 < loop.size(); ++i)
+            area += orient2D(vertices[loop[0]].p2, vertices[loop[i]].p2, vertices[loop[i + 1]].p2);
+        if (area < 0.0) std::reverse(loop.begin(), loop.end());
+        while (loop.size() > 3) {
+            size_t best = loop.size();
+            f64 bestQuality = -1.0;
+            for (size_t i = 0; i < loop.size(); ++i) {
+                const size_t before = (i + loop.size() - 1) % loop.size(), after = (i + 1) % loop.size();
+                const Vec2d a = vertices[loop[before]].p2, b = vertices[loop[i]].p2, c = vertices[loop[after]].p2;
+                const f64 ar = orient2D(a, b, c);
+                if (ar <= orientRoundoff2D(a, b, c)) continue;
+                bool blocked = false;
+                for (size_t k = 0; k < loop.size(); ++k) {
+                    if (k == before || k == i || k == after) continue;
+                    const Vec2d p = vertices[loop[k]].p2;
+                    if (orient2D(a, b, p) >= -orientRoundoff2D(a, b, p) &&
+                        orient2D(b, c, p) >= -orientRoundoff2D(b, c, p) &&
+                        orient2D(c, a, p) >= -orientRoundoff2D(c, a, p)) { blocked = true; break; }
+                }
+                if (blocked) continue;
+                const f64 quality = ar / (dot(b - a, b - a) + dot(c - b, c - b) + dot(a - c, a - c));
+                if (quality > bestQuality) { bestQuality = quality; best = i; }
+            }
+            if (best == loop.size()) return false;
+            out.push_back({{loop[(best + loop.size() - 1) % loop.size()], loop[best], loop[(best + 1) % loop.size()]}});
+            loop.erase(loop.begin() + best);
+        }
+        if (orient2D(vertices[loop[0]].p2, vertices[loop[1]].p2, vertices[loop[2]].p2) <= 0.0) return false;
+        out.push_back({{loop[0], loop[1], loop[2]}});
+        return true;
+    }
+
+    bool insertConstraint(u32 a, u32 b) {
+        const u64 requested = edgeKey(a, b);
+        for (const Triangle& tr : triangles)
+            for (int e = 0; e < 3; ++e)
+                if (edgeKey(tr.v[e], tr.v[(e + 1) % 3]) == requested) return true;
+        const Vec2d pa = vertices[a].p2, pb = vertices[b].p2;
+        std::vector<bool> crossed(triangles.size(), false);
+        struct Edge { u32 a = 0, b = 0, count = 0; };
+        std::unordered_map<u64, Edge> boundary;
+        for (size_t t = 0; t < triangles.size(); ++t) {
+            const Triangle& tr = triangles[t];
+            f64 lo = 0.0, hi = 1.0;
+            bool miss = false;
+            for (int e = 0; e < 3; ++e) {
+                const Vec2d x = vertices[tr.v[e]].p2, y = vertices[tr.v[(e + 1) % 3]].p2;
+                f64 da = orient2D(x, y, pa), db = orient2D(x, y, pb);
+                if (std::abs(da) <= orientRoundoff2D(x, y, pa)) da = 0.0;
+                if (std::abs(db) <= orientRoundoff2D(x, y, pb)) db = 0.0;
+                if (da <= 0.0 && db <= 0.0) { miss = true; break; }
+                if (da < 0.0) lo = std::max(lo, da / (da - db));
+                if (db < 0.0) hi = std::min(hi, da / (da - db));
+                if (lo >= hi) { miss = true; break; }
+            }
+            if (miss || hi <= lo) continue;
+            crossed[t] = true;
+            for (int e = 0; e < 3; ++e) {
+                const u32 x = tr.v[e], y = tr.v[(e + 1) % 3];
+                auto& edge = boundary[edgeKey(x, y)];
+                edge.a = x; edge.b = y; ++edge.count;
+            }
+        }
+        std::unordered_map<u32, u32> next;
+        for (const auto& [key, edge] : boundary) {
+            if (edge.count == 1 && !next.emplace(edge.a, edge.b).second) return false;
+        }
+        auto trace = [&](u32 from, u32 to, std::vector<u32>& loop) {
+            loop.push_back(from);
+            for (size_t i = 0; i < next.size(); ++i) {
+                const auto at = next.find(loop.back());
+                if (at == next.end()) return false;
+                loop.push_back(at->second);
+                if (at->second == to) return true;
+            }
+            return false;
+        };
+        std::vector<u32> left, right;
+        if (!trace(a, b, left) || !trace(b, a, right)) return false;
+        std::vector<Triangle> result;
+        result.reserve(triangles.size());
+        for (size_t t = 0; t < triangles.size(); ++t) if (!crossed[t]) result.push_back(triangles[t]);
+        if (!triangulateLoop(std::move(left), result) || !triangulateLoop(std::move(right), result)) return false;
+        triangles = std::move(result);
+        return true;
+    }
 };
 
 // Computes 2D segment(s) where opponent triangle `opp` cuts triangle `host` (projected into host's 2D plane)
@@ -336,161 +508,120 @@ void collectCutSegmentsOnHost(const BoolTri& host,
     }
 }
 
-// Clips a 2D line segment against a convex 2D polygon; returns true if segment has positive overlap inside polygon
-bool segmentOverlapsConvexPoly(Vec2d s0, Vec2d s1, const std::vector<PolyVert2D>& poly, f64 eps) {
-    f64 tMin = 0.0, tMax = 1.0;
-    const Vec2d dir = s1 - s0;
-    const size_t n = poly.size();
-    for (size_t i = 0; i < n; ++i) {
-        const Vec2d a = poly[i].p2;
-        const Vec2d b = poly[(i + 1) % n].p2;
-        const Vec2d e = b - a;
-        // Left inward normal for CCW polygon: (-e.y, e.x)
-        const Vec2d inN{-e.y, e.x};
-        const f64 num = dot(inN, s0 - a) + eps * length(e);
-        const f64 den = dot(inN, dir);
-        if (std::abs(den) < 1e-14) {
-            if (num < 0.0) return false;
-        } else {
-            const f64 t = -num / den;
-            if (den > 0.0) tMin = std::max(tMin, t);
-            else           tMax = std::min(tMax, t);
-            if (tMin > tMax + 1e-9) return false;
-        }
-    }
-    return tMax > tMin + 1e-7;
-}
-
-// Splits convex polygon `poly` by infinite line passing through (l0 -> l1) into left & right convex polygons
-bool splitConvexPolyByLine(const std::vector<PolyVert2D>& poly,
-                           Vec2d l0,
-                           Vec2d l1,
-                           f64 eps,
-                           std::vector<PolyVert2D>& outPos,
-                           std::vector<PolyVert2D>& outNeg) {
-    const Vec2d dir = l1 - l0;
-    const f64 len = length(dir);
-    if (len < eps) return false;
-    const Vec2d n{-dir.y / len, dir.x / len};
-
-    std::vector<f64> dists(poly.size());
-    bool hasPos = false, hasNeg = false;
-    for (size_t i = 0; i < poly.size(); ++i) {
-        dists[i] = dot(poly[i].p2 - l0, n);
-        if (dists[i] > eps)  hasPos = true;
-        if (dists[i] < -eps) hasNeg = true;
-    }
-    if (!hasPos || !hasNeg) return false;
-
-    outPos.clear();
-    outNeg.clear();
-
-    auto lerpV = [](const PolyVert2D& a, const PolyVert2D& b, f64 t) -> PolyVert2D {
-        return {
-            a.p2 + (b.p2 - a.p2) * t,
-            a.pos3 + (b.pos3 - a.pos3) * t,
-            a.uv + (b.uv - a.uv) * static_cast<f32>(t)
-        };
-    };
-
-    const size_t cnt = poly.size();
-    for (size_t i = 0; i < cnt; ++i) {
-        const size_t j = (i + 1) % cnt;
-        const PolyVert2D& va = poly[i];
-        const PolyVert2D& vb = poly[j];
-        const f64 da = dists[i];
-        const f64 db = dists[j];
-
-        if (da >= -eps) outPos.push_back(va);
-        if (da <=  eps) outNeg.push_back(va);
-
-        if ((da > eps && db < -eps) || (da < -eps && db > eps)) {
-            const f64 t = da / (da - db);
-            const PolyVert2D mid = lerpV(va, vb, t);
-            outPos.push_back(mid);
-            outNeg.push_back(mid);
-        }
-    }
-
-    auto dedupPoly = [eps](std::vector<PolyVert2D>& pv) {
-        std::vector<PolyVert2D> clean;
-        clean.reserve(pv.size());
-        for (const auto& v : pv) {
-            if (clean.empty() || length(v.p2 - clean.back().p2) > eps * 0.5) clean.push_back(v);
-        }
-        if (clean.size() >= 2 && length(clean.front().p2 - clean.back().p2) <= eps * 0.5) clean.pop_back();
-        pv = std::move(clean);
-    };
-    dedupPoly(outPos);
-    dedupPoly(outNeg);
-    return outPos.size() >= 3 && outNeg.size() >= 3;
-}
-
-void splitTriangleByOpponents(const BoolTri& host,
+bool splitTriangleByOpponents(const BoolTri& host,
                               const std::vector<u32>& oppIndices,
                               const std::vector<BoolTri>& oppTris,
                               f64 eps,
                               std::vector<BoolTri>& outPieces) {
     const TriPlaneBasis basis = TriPlaneBasis::fromTri(host);
     std::vector<std::pair<Vec2d, Vec2d>> cutSegs;
-    for (u32 oi : oppIndices) {
-        collectCutSegmentsOnHost(host, basis, oppTris[oi], eps, cutSegs);
+    for (u32 oi : oppIndices) collectCutSegmentsOnHost(host, basis, oppTris[oi], eps, cutSegs);
+    if (cutSegs.empty()) { outPieces.push_back(host); return true; }
+
+    FaceTriangulation face;
+    face.eps = eps;
+    for (int i = 0; i < 3; ++i) face.vertices.push_back({basis.proj(host.v[i]), host.v[i], host.uv[i]});
+    const Vec2d p0 = face.vertices[0].p2, p1 = face.vertices[1].p2, p2 = face.vertices[2].p2;
+    const f64 hostArea = orient2D(p0, p1, p2);
+    if (hostArea <= 0.0) return false;
+    auto addPoint = [&](Vec2d p) -> u32 {
+        for (u32 i = 0; i < face.vertices.size(); ++i) {
+            const Vec2d d = p - face.vertices[i].p2;
+            if (dot(d, d) <= eps * eps) return i;
+        }
+        const f64 b = orient2D(p0, p, p2) / hostArea;
+        const f64 c = orient2D(p0, p1, p) / hostArea;
+        const Vec3d pos = host.v[0] + (host.v[1] - host.v[0]) * b + (host.v[2] - host.v[0]) * c;
+        const Vec2f uv = host.uv[0] + (host.uv[1] - host.uv[0]) * static_cast<f32>(b) +
+            (host.uv[2] - host.uv[0]) * static_cast<f32>(c);
+        face.vertices.push_back({p, pos, uv});
+        return static_cast<u32>(face.vertices.size() - 1);
+    };
+    std::vector<std::pair<u32, u32>> cuts;
+    cuts.reserve(cutSegs.size());
+    for (const auto& [a, b] : cutSegs) {
+        f64 lo = 0.0, hi = 1.0;
+        bool miss = false;
+        for (int e = 0; e < 3; ++e) {
+            const Vec2d x = face.vertices[e].p2, y = face.vertices[(e + 1) % 3].p2;
+            f64 da = orient2D(x, y, a), db = orient2D(x, y, b);
+            const f64 tolerance = eps * length(y - x);
+            if (std::abs(da) <= tolerance) da = 0.0;
+            if (std::abs(db) <= tolerance) db = 0.0;
+            if (da < 0.0 && db < 0.0) { miss = true; break; }
+            if (da < 0.0) lo = std::max(lo, da / (da - db));
+            if (db < 0.0) hi = std::min(hi, da / (da - db));
+            if (lo >= hi) { miss = true; break; }
+        }
+        if (miss || hi <= lo) continue;
+        const u32 ia = addPoint(a + (b - a) * lo), ib = addPoint(a + (b - a) * hi);
+        if (ia != ib) cuts.emplace_back(ia, ib);
     }
-    if (cutSegs.empty()) {
-        outPieces.push_back(host);
-        return;
+    if (cuts.empty()) { outPieces.push_back(host); return true; }
+    // Coplanar operand edges may cross one another inside this face. All
+    // constraints use the same intersection vertex before any is inserted.
+    for (size_t i = 0; i < cuts.size(); ++i) {
+        const Vec2d a = face.vertices[cuts[i].first].p2, b = face.vertices[cuts[i].second].p2;
+        const Vec2d u = b - a;
+        for (size_t j = i + 1; j < cuts.size(); ++j) {
+            const Vec2d c = face.vertices[cuts[j].first].p2, d = face.vertices[cuts[j].second].p2;
+            const Vec2d v = d - c;
+            const f64 den = u.x * v.y - u.y * v.x;
+            const f64 denError = 32.0 * std::numeric_limits<f64>::epsilon() *
+                (std::abs(u.x * v.y) + std::abs(u.y * v.x));
+            if (std::abs(den) <= denError) continue;
+            const Vec2d w = c - a;
+            const f64 t = (w.x * v.y - w.y * v.x) / den;
+            const f64 q = (w.x * u.y - w.y * u.x) / den;
+            if (t > 0.0 && t < 1.0 && q > 0.0 && q < 1.0) addPoint(a + u * t);
+        }
     }
-
-    std::vector<std::vector<PolyVert2D>> polys;
-    polys.push_back({
-        {basis.proj(host.v[0]), host.v[0], host.uv[0]},
-        {basis.proj(host.v[1]), host.v[1], host.uv[1]},
-        {basis.proj(host.v[2]), host.v[2], host.uv[2]},
-    });
-
-    // Guard cap so adversarial sliver fans stay bounded and instant
-    constexpr size_t kMaxSubPolys = 128;
-    std::vector<PolyVert2D> posHalf, negHalf;
-
-    for (const auto& [s0, s1] : cutSegs) {
-        if (polys.size() >= kMaxSubPolys) break;
-        std::vector<std::vector<PolyVert2D>> nextPolys;
-        nextPolys.reserve(polys.size() + 4);
-        for (auto& poly : polys) {
-            if (nextPolys.size() < kMaxSubPolys &&
-                segmentOverlapsConvexPoly(s0, s1, poly, eps * 2.0) &&
-                splitConvexPolyByLine(poly, s0, s1, eps, posHalf, negHalf)) {
-                nextPolys.push_back(posHalf);
-                nextPolys.push_back(negHalf);
-            } else {
-                nextPolys.push_back(std::move(poly));
+    for (u32 i = 3; i < face.vertices.size(); ++i) if (!face.insertPoint(i)) return false;
+    std::unordered_set<u64> inserted;
+    for (const auto& [ia, ib] : cuts) {
+        const Vec2d a = face.vertices[ia].p2, b = face.vertices[ib].p2, ab = b - a;
+        const f64 lenSq = dot(ab, ab), len = std::sqrt(lenSq);
+        std::vector<std::pair<f64, u32>> along;
+        for (u32 i = 0; i < face.vertices.size(); ++i) {
+            const Vec2d p = face.vertices[i].p2;
+            const f64 t = dot(p - a, ab) / lenSq;
+            if (t < -eps / len || t > 1.0 + eps / len || std::abs(orient2D(a, b, p)) > eps * len) continue;
+            along.emplace_back(t, i);
+        }
+        std::sort(along.begin(), along.end());
+        for (size_t j = 1; j < along.size(); ++j) {
+            const u32 x = along[j - 1].second, y = along[j].second;
+            if (x != y && inserted.insert(FaceTriangulation::edgeKey(x, y)).second &&
+                !face.insertConstraint(x, y)) return false;
+        }
+    }
+    for (const auto& tr : face.triangles) {
+        BoolTri piece{};
+        for (int i = 0; i < 3; ++i) {
+            piece.v[i] = face.vertices[tr.v[i]].pos3;
+            piece.uv[i] = face.vertices[tr.v[i]].uv;
+        }
+        if (!hasTriangleArea(piece.v[0], piece.v[1], piece.v[2])) return false;
+        piece.matSlot = host.matSlot;
+        piece.srcOperand = host.srcOperand;
+        for (int e = 0; e < 3; ++e) {
+            const Vec2d a = face.vertices[tr.v[e]].p2, b = face.vertices[tr.v[(e + 1) % 3]].p2;
+            for (int h = 0; h < 3; ++h) {
+                const u8 sourceBit = static_cast<u8>(1u << ((h + 2) % 3));
+                if (!(host.edgeFlags & sourceBit)) continue;
+                const Vec2d x = face.vertices[h].p2, y = face.vertices[(h + 1) % 3].p2;
+                if (std::abs(orient2D(x, y, a)) <= eps * length(y - x) &&
+                    std::abs(orient2D(x, y, b)) <= eps * length(y - x))
+                    piece.edgeFlags |= static_cast<u8>(1u << ((e + 2) % 3));
             }
         }
-        polys = std::move(nextPolys);
+        piece.recomputeMeta();
+        outPieces.push_back(piece);
     }
-
-    // Fan-triangulate each convex sub-polygon
-    for (const auto& poly : polys) {
-        if (poly.size() < 3) continue;
-        for (size_t i = 1; i + 1 < poly.size(); ++i) {
-            const Vec3d& a = poly[0].pos3;
-            const Vec3d& b = poly[i].pos3;
-            const Vec3d& c = poly[i + 1].pos3;
-            const Vec3d cr = cross(b - a, c - a);
-            if (dot(cr, cr) < eps * eps * eps * eps) continue;
-            BoolTri bt{};
-            bt.v[0] = a; bt.v[1] = b; bt.v[2] = c;
-            bt.uv[0] = poly[0].uv; bt.uv[1] = poly[i].uv; bt.uv[2] = poly[i + 1].uv;
-            bt.matSlot    = host.matSlot;
-            bt.srcOperand = host.srcOperand;
-            bt.edgeFlags  = 0u;
-            bt.recomputeMeta();
-            outPieces.push_back(bt);
-        }
-    }
+    return true;
 }
 
-void extractTransformedTris(const CanonicalMesh& src,
+bool extractTransformedTris(const CanonicalMesh& src,
                             const Mat4d& xform,
                             u32 baseMatId,
                             u8 srcOperand,
@@ -524,7 +655,8 @@ void extractTransformedTris(const CanonicalMesh& src,
         bt.v[0] = xform.transformPoint({src.positions[i0].x, src.positions[i0].y, src.positions[i0].z});
         bt.v[1] = xform.transformPoint({src.positions[i1].x, src.positions[i1].y, src.positions[i1].z});
         bt.v[2] = xform.transformPoint({src.positions[i2].x, src.positions[i2].y, src.positions[i2].z});
-        if (length(cross(bt.v[1] - bt.v[0], bt.v[2] - bt.v[0])) < 1e-12) continue;
+        for (const Vec3d p : bt.v) if (!finitePublicationPosition(p)) return false;
+        if (!hasTriangleArea(bt.v[0], bt.v[1], bt.v[2])) continue;
 
         bt.uv[0] = hasUvs ? src.uvs[i0] : Vec2f{0.0f, 0.0f};
         bt.uv[1] = hasUvs ? src.uvs[i1] : Vec2f{0.0f, 0.0f};
@@ -548,6 +680,7 @@ void extractTransformedTris(const CanonicalMesh& src,
         bt.recomputeMeta();
         outTris.push_back(bt);
     }
+    return true;
 }
 
 } // namespace
@@ -573,15 +706,17 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     std::vector<u32> combinedPalette;
     std::unordered_map<u32, u16> matToSlot;
     std::vector<BoolTri> trisA, trisB;
-    extractTransformedTris(*input.meshA, input.xformA, input.baseMatA, 0u, combinedPalette, matToSlot, trisA);
-    extractTransformedTris(*input.meshB, input.xformB, input.baseMatB, 1u, combinedPalette, matToSlot, trisB);
+    if (!extractTransformedTris(*input.meshA, input.xformA, input.baseMatA, 0u, combinedPalette, matToSlot, trisA) ||
+        !extractTransformedTris(*input.meshB, input.xformB, input.baseMatB, 1u, combinedPalette, matToSlot, trisB)) return false;
     if (trisA.empty() || trisB.empty()) return false;
 
     AabbD boxA{}, boxB{}, sceneBox{};
     for (const auto& t : trisA) { boxA.expand(t.bmin); boxA.expand(t.bmax); sceneBox.expand(t.bmin); sceneBox.expand(t.bmax); }
     for (const auto& t : trisB) { boxB.expand(t.bmin); boxB.expand(t.bmax); sceneBox.expand(t.bmin); sceneBox.expand(t.bmax); }
-    const f64 scale = std::max(sceneBox.radius(), 1e-3);
-    const f64 eps   = scale * 1e-5;
+    const f64 scale = sceneBox.radius();
+    const f64 coordinateScale = std::max({scale, std::abs(sceneBox.min.x), std::abs(sceneBox.min.y),
+        std::abs(sceneBox.min.z), std::abs(sceneBox.max.x), std::abs(sceneBox.max.y), std::abs(sceneBox.max.z)});
+    const f64 eps = std::max(scale * 1e-10, coordinateScale * 64.0 * std::numeric_limits<f64>::epsilon());
 
     std::vector<BoolTri> kept;
     const bool aabbDisjoint = !boxA.overlaps(boxB, eps * 4.0);
@@ -608,6 +743,7 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
                                  const std::vector<BoolTri>& oppTris, std::vector<BoolTri>& outPieces) {
             outPieces.clear();
             outPieces.reserve(src.size() * 2);
+            std::atomic<bool> splitOk{true};
 #ifndef __EMSCRIPTEN__
             const u32 hw = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), static_cast<u32>(src.size() / 64u)));
             if (hw > 1u) {
@@ -625,13 +761,13 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
                             ov.clear();
                             oppBvh.queryOverlap({src[i].bmin, src[i].bmax}, eps * 2.0, ov);
                             if (ov.empty()) locals[wi].push_back(src[i]);
-                            else            splitTriangleByOpponents(src[i], ov, oppTris, eps, locals[wi]);
+                            else if (!splitTriangleByOpponents(src[i], ov, oppTris, eps, locals[wi])) splitOk.store(false);
                         }
                     });
                 }
                 for (auto& w : workers) w.join();
                 for (auto& lv : locals) outPieces.insert(outPieces.end(), lv.begin(), lv.end());
-                return;
+                return splitOk.load();
             }
 #endif
             std::vector<u32> overlapBuf;
@@ -639,12 +775,12 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
                 overlapBuf.clear();
                 oppBvh.queryOverlap({t.bmin, t.bmax}, eps * 2.0, overlapBuf);
                 if (overlapBuf.empty()) outPieces.push_back(t);
-                else                    splitTriangleByOpponents(t, overlapBuf, oppTris, eps, outPieces);
+                else if (!splitTriangleByOpponents(t, overlapBuf, oppTris, eps, outPieces)) return false;
             }
+            return true;
         };
 
-        splitParallel(trisA, bvhB, trisB, piecesA);
-        splitParallel(trisB, bvhA, trisA, piecesB);
+        if (!splitParallel(trisA, bvhB, trisB, piecesA) || !splitParallel(trisB, bvhA, trisA, piecesB)) return false;
 
         // 2. Classify each piece via Fast Generalized Winding Number + Coplanar Tie-Breaking (parallelized!)
         std::vector<u8> keepA(piecesA.size(), 0u);
@@ -739,27 +875,53 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
 
     std::unordered_map<u64, std::vector<u32>> weldBuckets;
     weldBuckets.reserve(kept.size() * 2);
+    struct FloatPosition {
+        u32 x, y, z;
+        bool operator==(const FloatPosition&) const = default;
+    };
+    struct FloatPositionHash {
+        size_t operator()(const FloatPosition& p) const {
+            return (static_cast<size_t>(p.x) * 73856093u) ^
+                (static_cast<size_t>(p.y) * 19349663u) ^ (static_cast<size_t>(p.z) * 83492791u);
+        }
+    };
+    auto floatPositionKey = [](Vec3f p) {
+        return FloatPosition{std::bit_cast<u32>(p.x == 0 ? 0.0f : p.x),
+            std::bit_cast<u32>(p.y == 0 ? 0.0f : p.y), std::bit_cast<u32>(p.z == 0 ? 0.0f : p.z)};
+    };
+    std::unordered_map<FloatPosition, u32, FloatPositionHash> roundedVertices;
+    roundedVertices.reserve(kept.size() * 2);
+    std::vector<Vec3d> seamPositions;
+    seamPositions.reserve(kept.size() * 2);
 
     auto weldVertex = [&](Vec3d p) -> u32 {
-        const i64 cx = static_cast<i64>(std::llround(p.x * invGrid));
-        const i64 cy = static_cast<i64>(std::llround(p.y * invGrid));
-        const i64 cz = static_cast<i64>(std::llround(p.z * invGrid));
-        const f64 maxD2 = weldEps * weldEps * 4.0;
+        const Vec3f rounded = p.toFloat();
+        const FloatPosition key = floatPositionKey(rounded);
+        if (const auto found = roundedVertices.find(key); found != roundedVertices.end()) return found->second;
+        const Vec3d local = p - sceneBox.min;
+        const i64 cx = static_cast<i64>(std::llround(local.x * invGrid));
+        const i64 cy = static_cast<i64>(std::llround(local.y * invGrid));
+        const i64 cz = static_cast<i64>(std::llround(local.z * invGrid));
+        const f64 maxD2 = weldEps * weldEps;
         for (i64 dx = -1; dx <= 1; ++dx) {
             for (i64 dy = -1; dy <= 1; ++dy) {
                 for (i64 dz = -1; dz <= 1; ++dz) {
                     auto it = weldBuckets.find(packCell(cx + dx, cy + dy, cz + dz));
                     if (it == weldBuckets.end()) continue;
                     for (u32 idx : it->second) {
-                        const Vec3f& existing = outMesh.positions[idx];
-                        const Vec3d d = p - Vec3d{existing.x, existing.y, existing.z};
-                        if (dot(d, d) <= maxD2) return idx;
+                        const Vec3d d = p - seamPositions[idx];
+                        if (dot(d, d) <= maxD2) {
+                            roundedVertices.emplace(key, idx);
+                            return idx;
+                        }
                     }
                 }
             }
         }
         const u32 idx = static_cast<u32>(outMesh.positions.size());
-        outMesh.positions.push_back(p.toFloat());
+        outMesh.positions.push_back(rounded);
+        roundedVertices.emplace(key, idx);
+        seamPositions.push_back(p);
         weldBuckets[packCell(cx, cy, cz)].push_back(idx);
         return idx;
     };
@@ -780,15 +942,19 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     }
 
     for (const auto& t : kept) {
+        for (const Vec3d p : t.v) if (!finitePublicationPosition(p)) {
+            outMesh = CanonicalMesh{};
+            return false;
+        }
         const u32 i0 = weldVertex(t.v[0]);
         const u32 i1 = weldVertex(t.v[1]);
         const u32 i2 = weldVertex(t.v[2]);
         if (i0 == i1 || i1 == i2 || i2 == i0) continue;
-        const Vec3f e1 = outMesh.positions[i1] - outMesh.positions[i0];
-        const Vec3f e2 = outMesh.positions[i2] - outMesh.positions[i0];
-        const Vec3f cr = cross(e1, e2);
-        const f32   l2 = dot(cr, cr);
-        if (l2 < 1e-14f) continue;
+        const Vec3d a = seamPositions[i0], b = seamPositions[i1], c = seamPositions[i2];
+        if (!hasTriangleArea(a, b, c)) continue;
+        const auto fa = outMesh.positions[i0], fb = outMesh.positions[i1], fc = outMesh.positions[i2];
+        if (!hasTriangleArea({fa.x, fa.y, fa.z}, {fb.x, fb.y, fb.z}, {fc.x, fc.y, fc.z})) continue;
+        const Vec3d cr = cross(b - a, c - a);
 
         outMesh.indices.push_back(i0);
         outMesh.indices.push_back(i1);
@@ -797,7 +963,7 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         cornerUvs.push_back(t.uv[1]);
         cornerUvs.push_back(t.uv[2]);
         triOperands.push_back(t.srcOperand);
-        triNormals.push_back(cr / std::sqrt(l2));
+        triNormals.push_back(normalize(cr).toFloat());
         outMesh.triEdgeFlags.push_back(t.edgeFlags);
         if (anyPalette) outMesh.triMaterialIds.push_back(t.matSlot);
     }
@@ -836,14 +1002,14 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
             std::vector<u32> openVerts;
             std::unordered_set<u32> openVertSet;
             std::unordered_set<u64> openEdgeSet;
-            Aabb3f openBox{};
+            AabbD openBox{};
             for (const auto& [ek, cnt] : edgeCount) {
                 if (cnt == 2u) continue;
                 openEdgeSet.insert(ek);
                 const u32 u = static_cast<u32>(ek >> 32);
                 const u32 v = static_cast<u32>(ek & 0xFFFFFFFFull);
-                if (openVertSet.insert(u).second) { openVerts.push_back(u); openBox.expand(outMesh.positions[u]); }
-                if (openVertSet.insert(v).second) { openVerts.push_back(v); openBox.expand(outMesh.positions[v]); }
+                if (openVertSet.insert(u).second) { openVerts.push_back(u); openBox.expand(seamPositions[u]); }
+                if (openVertSet.insert(v).second) { openVerts.push_back(v); openBox.expand(seamPositions[v]); }
             }
             if (openVerts.empty()) break;
 
@@ -860,20 +1026,17 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
             bool anySplit = false;
 
             auto findCollinearSplit = [&](u32 va, u32 vb, u32 vc, u32& outVert, f64& outT) -> bool {
-                const Vec3f paF = outMesh.positions[va];
-                const Vec3f pbF = outMesh.positions[vb];
-                const Vec3d pa{paF.x, paF.y, paF.z};
-                const Vec3d pb{pbF.x, pbF.y, pbF.z};
+                const Vec3d pa = seamPositions[va];
+                const Vec3d pb = seamPositions[vb];
                 const Vec3d ab = pb - pa;
                 const f64 lenSq = dot(ab, ab);
                 if (lenSq <= weldEps * weldEps * 16.0) return false;
                 const f64 len = std::sqrt(lenSq);
-                const f64 tol = std::max(weldEps * 4.0, len * 2e-5);
+                const f64 tol = weldEps * 4.0;
                 const f64 tolSq = tol * tol;
-                const f32 pad = static_cast<f32>(tol);
-                const f32 minX = std::min(paF.x, pbF.x) - pad, maxX = std::max(paF.x, pbF.x) + pad;
-                const f32 minY = std::min(paF.y, pbF.y) - pad, maxY = std::max(paF.y, pbF.y) + pad;
-                const f32 minZ = std::min(paF.z, pbF.z) - pad, maxZ = std::max(paF.z, pbF.z) + pad;
+                const f64 minX = std::min(pa.x, pb.x) - tol, maxX = std::max(pa.x, pb.x) + tol;
+                const f64 minY = std::min(pa.y, pb.y) - tol, maxY = std::max(pa.y, pb.y) + tol;
+                const f64 minZ = std::min(pa.z, pb.z) - tol, maxZ = std::max(pa.z, pb.z) + tol;
                 if (maxX < openBox.min.x || minX > openBox.max.x ||
                     maxY < openBox.min.y || minY > openBox.max.y ||
                     maxZ < openBox.min.z || minZ > openBox.max.z) return false;
@@ -882,16 +1045,26 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
                 bool found = false;
                 for (u32 cand : openVerts) {
                     if (cand == va || cand == vb || cand == vc) continue;
-                    const Vec3f pf = outMesh.positions[cand];
-                    if (pf.x < minX || pf.x > maxX || pf.y < minY || pf.y > maxY || pf.z < minZ || pf.z > maxZ) continue;
-                    const Vec3d p{pf.x, pf.y, pf.z};
+                    const Vec3d p = seamPositions[cand];
+                    if (p.x < minX || p.x > maxX || p.y < minY || p.y > maxY || p.z < minZ || p.z > maxZ) continue;
                     const Vec3d ap = p - pa;
                     const f64 t = dot(ap, ab) / lenSq;
-                    if (t <= 1e-5 || t >= 1.0 - 1e-5) continue;
+                    if (t <= 0.0 || t >= 1.0) continue;
                     if (t * len <= tol || (1.0 - t) * len <= tol) continue;
                     const Vec3d proj = pa + ab * t;
                     const Vec3d diff = p - proj;
                     if (dot(diff, diff) <= tolSq) {
+                        // The publication format is Float32. A split which
+                        // collapses or flips either child after conversion is
+                        // not a conforming edge split.
+                        const auto af = outMesh.positions[va], bf = outMesh.positions[vb];
+                        const auto cf = outMesh.positions[vc], pf = outMesh.positions[cand];
+                        const Vec3d a{af.x, af.y, af.z}, b{bf.x, bf.y, bf.z};
+                        const Vec3d c{cf.x, cf.y, cf.z}, q{pf.x, pf.y, pf.z};
+                        const Vec3d n = cross(b - a, c - a);
+                        if (!hasTriangleArea(a, q, c) || !hasTriangleArea(q, b, c) ||
+                            dot(cross(q - a, c - a), n) <= 0.0 ||
+                            dot(cross(b - q, c - q), n) <= 0.0) continue;
                         const f64 dm = std::abs(t - 0.5);
                         if (!found || dm < bestDistFromMid) {
                             bestDistFromMid = dm;
@@ -1009,7 +1182,83 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
             edgeMap[edgeKey(c, a)].push_back({static_cast<u32>(t), 2u}); // opp v1 = ca
             edgeMap[edgeKey(a, b)].push_back({static_cast<u32>(t), 4u}); // opp v2 = ab
         }
+        // Validate the exact publication edges, including directed incidence.
+        // Existing open/nonmanifold source edges may survive or be subdivided;
+        // an arbitrary new gap must not be reported as a successful Boolean.
+        struct InheritedEdge { Vec3d a, b; size_t count; int balance; };
+        std::vector<InheritedEdge> inheritedEdges;
+        bool inheritedLoaded = false;
+        auto loadInheritedEdges = [&]() {
+            if (inheritedLoaded) return;
+            inheritedLoaded = true;
+            auto collect = [&](const std::vector<BoolTri>& source) {
+                std::unordered_map<FloatPosition, u32, FloatPositionHash> ids;
+                std::vector<Vec3d> positions;
+                struct Incidence { size_t count = 0; int balance = 0; };
+                std::unordered_map<u64, Incidence> edges;
+                for (const BoolTri& tr : source) {
+                    u32 v[3];
+                    for (int c = 0; c < 3; ++c) {
+                        const Vec3f p = tr.v[c].toFloat();
+                        auto [at, added] = ids.emplace(floatPositionKey(p), static_cast<u32>(positions.size()));
+                        if (added) positions.push_back({p.x, p.y, p.z});
+                        v[c] = at->second;
+                    }
+                    for (int e = 0; e < 3; ++e) {
+                        const u32 a = v[e], b = v[(e + 1) % 3];
+                        auto& use = edges[edgeKey(a, b)];
+                        ++use.count; use.balance += a < b ? 1 : -1;
+                    }
+                }
+                for (const auto& [key, use] : edges) if (use.count != 2 || use.balance != 0)
+                    inheritedEdges.push_back({positions[static_cast<u32>(key >> 32)],
+                        positions[static_cast<u32>(key)], use.count, use.balance});
+            };
+            collect(trisA.empty() ? kept : trisA); // disjoint Subtract moves A into kept
+            collect(trisB);
+        };
+        auto liesOnSourceEdge = [&](Vec3d p, const InheritedEdge& e) {
+            const Vec3d ab = e.b - e.a;
+            const f64 lenSq = dot(ab, ab);
+            if (lenSq == 0.0) return false;
+            const f64 coordinate = std::max({length(ab), std::abs(e.a.x), std::abs(e.a.y), std::abs(e.a.z),
+                std::abs(e.b.x), std::abs(e.b.y), std::abs(e.b.z)});
+            const f64 tolerance = coordinate * 4.0 * std::numeric_limits<f32>::epsilon();
+            const f64 t = dot(p - e.a, ab) / lenSq;
+            if (t < -tolerance / std::sqrt(lenSq) || t > 1.0 + tolerance / std::sqrt(lenSq)) return false;
+            return length(p - (e.a + ab * t)) <= tolerance;
+        };
         for (const auto& [ek, refs] : edgeMap) {
+            int balance[2]{};
+            size_t counts[2]{};
+            for (const EdgeRef& r : refs) {
+                const int e = r.bit == 4u ? 0 : (r.bit == 1u ? 1 : 2);
+                const u32 a = outMesh.indices[r.tri * 3 + e], b = outMesh.indices[r.tri * 3 + (e + 1) % 3];
+                ++counts[triOperands[r.tri]];
+                balance[triOperands[r.tri]] += a < b ? 1 : -1;
+            }
+            if (refs.size() != 2 || balance[0] + balance[1] != 0) {
+                // Regularized unions can contain two closed shells touching
+                // along an edge. Their own directed incidences remain paired.
+                const bool contact = input.op == BooleanOp::Union && counts[0] == 2 && counts[1] == 2 &&
+                    balance[0] == 0 && balance[1] == 0;
+                if (!contact) {
+                    loadInheritedEdges();
+                    const auto af = outMesh.positions[static_cast<u32>(ek >> 32)];
+                    const auto bf = outMesh.positions[static_cast<u32>(ek)];
+                    const Vec3d a{af.x, af.y, af.z}, b{bf.x, bf.y, bf.z};
+                    size_t inheritedCount = 0;
+                    int inheritedBalance = 0;
+                    for (const auto& edge : inheritedEdges) if (liesOnSourceEdge(a, edge) && liesOnSourceEdge(b, edge)) {
+                        inheritedCount += edge.count;
+                        inheritedBalance += std::abs(edge.balance);
+                    }
+                    if (refs.size() > inheritedCount || std::abs(balance[0] + balance[1]) > inheritedBalance) {
+                        outMesh = CanonicalMesh{};
+                        return false;
+                    }
+                }
+            }
             bool markSeam = (refs.size() != 2);
             if (!markSeam && refs.size() == 2) {
                 const u32 t0 = refs[0].tri, t1 = refs[1].tri;
@@ -1027,6 +1276,14 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     outMesh.creaseAngleDeg = 44.0f;
     outMesh.computeCreaseNormals(cornerUvs);
     outMesh.recomputeBounds();
+    auto finite3 = [](Vec3f p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
+    bool finiteOutput = finite3(outMesh.bounds.min) && finite3(outMesh.bounds.max) &&
+        std::isfinite(outMesh.sphere.x) && std::isfinite(outMesh.sphere.y) &&
+        std::isfinite(outMesh.sphere.z) && std::isfinite(outMesh.sphere.r);
+    for (Vec3f p : outMesh.positions) finiteOutput = finiteOutput && finite3(p);
+    for (Vec3f n : outMesh.normals) finiteOutput = finiteOutput && finite3(n);
+    for (Vec2f uv : outMesh.uvs) finiteOutput = finiteOutput && std::isfinite(uv.x) && std::isfinite(uv.y);
+    if (!finiteOutput) { outMesh = CanonicalMesh{}; return false; }
     return true;
 }
 
