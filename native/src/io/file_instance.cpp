@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <sstream>
 #ifndef __EMSCRIPTEN__
 #include <thread>
@@ -29,19 +31,194 @@ std::string lowerExt(const std::filesystem::path& p) {
     return e;
 }
 
+std::filesystem::path resolvedFilePath(const std::filesystem::path& path) {
+    std::error_code ec;
+    auto resolved = std::filesystem::weakly_canonical(path, ec);
+    if (ec) resolved = path;
+    if (resolved.is_relative()) {
+        const auto absolute = std::filesystem::absolute(resolved, ec);
+        if (!ec) resolved = absolute;
+    }
+    return resolved.lexically_normal();
+}
+
+std::string computeFileContentSig(const std::filesystem::path& path);
+using DependencySignatures = std::map<std::string, std::string>;
+
+void recordDependency(DependencySignatures& dependencies, const std::filesystem::path& path) {
+    const auto resolved = resolvedFilePath(path);
+    const auto key = pathToUtf8(resolved);
+    if (!dependencies.contains(key)) dependencies.emplace(key, computeFileContentSig(resolved));
+}
+
+std::string hexSignature(u64 hash) {
+    static constexpr char hexDigits[] = "0123456789abcdef";
+    std::string result(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        result[static_cast<size_t>(i)] = hexDigits[hash & 0xFu];
+        hash >>= 4;
+    }
+    return result;
+}
+
+std::string dependencyVersion(const DependencySignatures& dependencies) {
+    if (dependencies.empty()) return {};
+    if (dependencies.size() == 1u) return dependencies.begin()->second;
+    u64 hash = 14695981039346656037ull;
+    const auto mix = [&](std::string_view value) {
+        for (const unsigned char c : value) {
+            hash ^= c;
+            hash *= 1099511628211ull;
+        }
+        // Paths and signatures cannot contain NUL; frame each field independently.
+        hash ^= 0u;
+        hash *= 1099511628211ull;
+    };
+    for (const auto& [path, signature] : dependencies) {
+        mix(path);
+        mix(signature); // An absent/unreadable dependency is a distinct version too.
+    }
+    return "dependencies:" + hexSignature(hash);
+}
+
+const std::string& observedFileSignature(const std::filesystem::path& path,
+                                       DependencySignatures& observed) {
+    auto [entry, first] = observed.try_emplace(pathToUtf8(path));
+    if (first) entry->second = computeFileContentSig(path);
+    return entry->second;
+}
+
+std::string dependencyVersion(const std::vector<std::filesystem::path>& paths,
+                              DependencySignatures* observed = nullptr) {
+    DependencySignatures signatures;
+    for (const auto& path : paths) {
+        if (observed) signatures.emplace(pathToUtf8(path), observedFileSignature(path, *observed));
+        else recordDependency(signatures, path);
+    }
+    return dependencyVersion(signatures);
+}
+
+void collectCompanionDependencies(const std::filesystem::path& path,
+                                  DependencySignatures& dependencies) {
+    const auto ext = lowerExt(path);
+    if (ext == ".obj") {
+        // Match importObjText's whole-line mtllib filename (including spaces/UTF-8).
+        std::ifstream input(path);
+        std::string line;
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::istringstream fields(line);
+            std::string token;
+            if (!(fields >> token) || token != "mtllib") continue;
+            std::string name;
+            std::getline(fields >> std::ws, name);
+            if (!name.empty()) recordDependency(dependencies, path.parent_path() / pathFromUtf8(name));
+        }
+    } else if (ext == ".gltf") {
+        // importGltfJsonFile consumes the first buffer URI; it exposes no resource list.
+        std::ifstream input(path, std::ios::binary);
+        const std::string json{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        const auto buffers = json.find("\"buffers\"");
+        const auto uri = buffers == std::string::npos ? std::string::npos : json.find("\"uri\"", buffers);
+        const auto start = uri == std::string::npos ? std::string::npos : json.find('"', uri + 5u);
+        const auto end = start == std::string::npos ? std::string::npos : json.find('"', start + 1u);
+        if (end != std::string::npos) {
+            const auto name = json.substr(start + 1u, end - start - 1u);
+            if (!name.empty() && name.find("base64,") == std::string::npos) {
+                recordDependency(dependencies, path.parent_path() / pathFromUtf8(name));
+            }
+        }
+    }
+}
+
+std::vector<u32> importExternalAppearance(const SceneStore& source,
+                                         SceneStore& destination,
+                                         const std::filesystem::path& sourcePath,
+                                         bool runtimeExternal,
+                                         DependencySignatures* dependencies = nullptr) {
+    std::vector<u32> textures(source.textureAssets().size(), kInvalidU32);
+    for (size_t i = 0; i < source.textureAssets().size(); ++i) {
+        TextureAssetRecord asset = source.textureAssets()[i];
+        if (!asset.path.empty()) {
+            auto path = pathFromUtf8(asset.path);
+            if (path.is_relative()) path = sourcePath.parent_path() / path;
+            path = resolvedFilePath(path);
+            asset.path = pathToUtf8(path);
+            if (asset.encodedBytes.empty() && dependencies) {
+                recordDependency(*dependencies, path);
+                // Snapshot path-backed images so same-size/same-mtime replacements
+                // get a new payload identity and do not depend on renderer mtime caches.
+                std::ifstream input(path, std::ios::binary);
+                if (input) {
+                    asset.encodedBytes.assign(std::istreambuf_iterator<char>(input),
+                                              std::istreambuf_iterator<char>());
+                    if (input.bad()) asset.encodedBytes.clear();
+                }
+            }
+        }
+        for (size_t j = 0; j < destination.textureAssets().size(); ++j) {
+            const auto& existing = destination.textureAssets()[j];
+            if (existing.path == asset.path && existing.encodedBytes == asset.encodedBytes &&
+                existing.width == asset.width && existing.height == asset.height) {
+                textures[i] = static_cast<u32>(j);
+                break;
+            }
+        }
+        if (textures[i] == kInvalidU32) {
+            // External GUIDs are scoped to their document: never overwrite a local
+            // asset or another linked file's different payload under the same GUID.
+            asset.uid = destination.allocateFreshGuid();
+            textures[i] = destination.addTextureAsset(std::move(asset));
+        }
+    }
+
+    std::vector<u32> materials(source.materials().size(), kInvalidU32);
+    for (size_t i = 0; i < source.materials().size(); ++i) {
+        MaterialRecord material = source.materials()[i];
+        material.isRuntimeExternal = runtimeExternal;
+        for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+            const u32 sourceAsset = material.mapAssets[slot];
+            material.mapAssets[slot] = sourceAsset < textures.size() ? textures[sourceAsset] : kInvalidU32;
+            material.mapGuids[slot] = material.mapAssets[slot] != kInvalidU32
+                ? destination.textureAssets()[material.mapAssets[slot]].uid : Guid128{};
+        }
+        for (size_t j = 0; j < destination.materials().size(); ++j) {
+            const auto& existing = destination.materials()[j];
+            if (existing.isRuntimeExternal == material.isRuntimeExternal &&
+                existing.name == material.name && existing.toParamsArray() == material.toParamsArray() &&
+                existing.mapAssets == material.mapAssets && existing.mapGuids == material.mapGuids) {
+                materials[i] = static_cast<u32>(j);
+                break;
+            }
+        }
+        if (materials[i] == kInvalidU32) {
+            material.uid = destination.allocateFreshGuid();
+            materials[i] = destination.addMaterial(std::move(material));
+        }
+    }
+    return materials;
+}
+
+void remapMeshMaterials(CanonicalMesh& mesh, const std::vector<u32>& materials) {
+    for (u32& material : mesh.materialPalette) {
+        material = material < materials.size() ? materials[material] : kInvalidU32;
+    }
+}
+
 bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
                                     SceneStore& dstScene,
                                     JobSystem& jobs,
                                     CanonicalMesh& outMesh,
                                     std::unordered_set<std::string>& visitedChain,
+                                    DependencySignatures& dependencies,
                                     std::string* outError) {
-    std::error_code ec;
-    const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string key = ec ? pathToUtf8(path) : pathToUtf8(canon);
+    const std::string key = pathToUtf8(resolvedFilePath(path));
     if (!visitedChain.insert(key).second) {
         if (outError) *outError = "File Instance include cycle detected: " + pathToUtf8(path.filename());
         return false;
     }
+    recordDependency(dependencies, path);
+    collectCompanionDependencies(path, dependencies);
 
     SceneStore tmpScene;
     std::vector<CanonicalMesh> tmpMeshes;
@@ -76,10 +253,10 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         const EntityId tid = tmpScene.entityIds()[ti];
         const auto* tip = tmpScene.instanceParams(tid);
         if (!tip || tip->externalFile.empty() || tip->sourceGuid.isValid()) continue;
-        std::filesystem::path childP(tip->externalFile);
+        std::filesystem::path childP = pathFromUtf8(tip->externalFile);
         if (childP.is_relative()) childP = path.parent_path() / childP;
         CanonicalMesh nestedMesh{};
-        if (!loadExternalFileAsCombinedMesh(childP, tmpScene, jobs, nestedMesh, visitedChain, outError)) {
+        if (!loadExternalFileAsCombinedMesh(childP, tmpScene, jobs, nestedMesh, visitedChain, dependencies, outError)) {
             visitedChain.erase(key);
             return false;
         }
@@ -96,84 +273,37 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         tmpScene.evaluateHierarchy(jobs);
     }
 
-    // Preserve external textures in dstScene (deduplicated by GUID/path!)
-    std::vector<u32> texRemap(tmpScene.textureAssets().size(), kInvalidU32);
-    for (size_t ti = 0; ti < tmpScene.textureAssets().size(); ++ti) {
-        TextureAssetRecord copyT = tmpScene.textureAssets()[ti];
-        if (!copyT.path.empty()) {
-            std::filesystem::path tp(copyT.path);
-            if (tp.is_relative()) copyT.path = pathToUtf8(path.parent_path() / tp);
-        }
-        if (!copyT.uid.isValid()) copyT.uid = dstScene.allocateFreshGuid();
-        texRemap[ti] = dstScene.addTextureAsset(std::move(copyT));
-    }
-
-    // Import runtime-scoped external materials (isRuntimeExternal = true so they never pollute saved HASH!)
-    std::vector<u32> matRemap(tmpScene.materials().size(), kInvalidU32);
-    for (size_t mi = 0; mi < tmpScene.materials().size(); ++mi) {
-        const MaterialRecord& srcM = tmpScene.materials()[mi];
-        u32 found = kInvalidU32;
-        for (size_t di = 0; di < dstScene.materials().size(); ++di) {
-            const MaterialRecord& dm = dstScene.materials()[di];
-            if (dm.name == srcM.name && dm.isRuntimeExternal &&
-                std::abs(dm.h - srcM.h) < 1e-2 && std::abs(dm.s - srcM.s) < 1e-2 &&
-                std::abs(dm.l - srcM.l) < 1e-2 && std::abs(dm.rough - srcM.rough) < 1e-2 &&
-                std::abs(dm.metal - srcM.metal) < 1e-2) {
-                found = static_cast<u32>(di);
-                break;
-            }
-        }
-        if (found != kInvalidU32) {
-            matRemap[mi] = found;
-        } else {
-            MaterialRecord copyM = srcM;
-            copyM.uid               = dstScene.allocateFreshGuid();
-            copyM.isRuntimeExternal = true;
-            for (u32 s = 0; s < kMapSlotCount; ++s) {
-                if (srcM.mapAssets[s] != kInvalidU32 && srcM.mapAssets[s] < texRemap.size()) {
-                    copyM.mapAssets[s] = texRemap[srcM.mapAssets[s]];
-                    copyM.mapGuids[s]  = dstScene.textureAssets()[copyM.mapAssets[s]].uid;
-                } else {
-                    copyM.mapAssets[s] = kInvalidU32;
-                    copyM.mapGuids[s]  = Guid128{};
-                }
-            }
-            matRemap[mi] = dstScene.addMaterial(std::move(copyM));
-        }
-    }
-    for (auto& tm : tmpMeshes) {
-        for (u32& p : tm.materialPalette) {
-            if (p < matRemap.size() && matRemap[p] != kInvalidU32) p = matRemap[p];
-        }
-    }
-
     std::vector<EvaluatedOccurrence> occs;
     tmpScene.collectEvaluatedOccurrences(occs, false);
     std::vector<mesh_edit::ConnectSource> srcs;
     srcs.reserve(occs.size());
     for (const auto& o : occs) {
         if (o.meshIndex < tmpMeshes.size() && !tmpMeshes[o.meshIndex].indices.empty()) {
-            u32 dstMat = kInvalidU32;
-            if (o.ownerId.isValid() && tmpScene.isAlive(o.ownerId)) {
-                const u32 sm = tmpScene.materialIds()[tmpScene.toDense(o.ownerId)];
-                if (sm < matRemap.size()) dstMat = matRemap[sm];
-            }
-            srcs.push_back({&tmpMeshes[o.meshIndex], o.world, dstMat});
-        }
-    }
-    if (srcs.empty()) {
-        for (const auto& m : tmpMeshes) {
-            if (!m.indices.empty()) srcs.push_back({&m, Mat4d::identity(), kInvalidU32});
+            srcs.push_back({&tmpMeshes[o.meshIndex], o.world, o.materialId});
         }
     }
     visitedChain.erase(key);
+    outMesh = CanonicalMesh{};
     if (srcs.empty()) {
-        if (outError) *outError = "External file contained no mesh geometry: " + pathToUtf8(path.filename());
+        // A valid scene with no visible surfaces is a successful empty publication.
+        outMesh.name = pathToUtf8(path.stem());
+        return true;
+    }
+    // Deduplicate before Connect allocates its finite face-material palette.
+    // dstScene is always temporary here, so a failed Connect still cannot change
+    // the live scene; syncExternalInstances publishes appearance after validation.
+    const auto materials = importExternalAppearance(tmpScene, dstScene, path, true, &dependencies);
+    for (auto& mesh : tmpMeshes) remapMeshMaterials(mesh, materials);
+    for (auto& source : srcs) {
+        source.baseMaterialId = source.baseMaterialId < materials.size()
+            ? materials[source.baseMaterialId] : kInvalidU32;
+    }
+    if (!mesh_edit::connectMeshes(srcs, outMesh)) {
+        if (outError) *outError = "Failed to combine external geometry: " + pathToUtf8(path.filename());
         return false;
     }
-    if (!mesh_edit::connectMeshes(srcs, outMesh)) return false;
     outMesh.name = pathToUtf8(path.stem());
-    return !outMesh.indices.empty();
+    return true;
 }
 
 bool localizeExternalFileRecursive(const std::filesystem::path& path,
@@ -186,9 +316,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
                                    HistoryEntry& hist,
                                    bool recordUndo,
                                    std::string* outError) {
-    std::error_code ec;
-    const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
-    const std::string key = ec ? pathToUtf8(path) : pathToUtf8(canon);
+    const std::string key = pathToUtf8(resolvedFilePath(path));
     if (!visitedChain.insert(key).second) {
         if (outError) *outError = "File Instance include cycle detected: " + pathToUtf8(path.filename());
         return false;
@@ -205,7 +333,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         hash::HashImportResult hr{};
         ok = hash::loadHashFile(path, doc, outError) &&
              hash::importHashToScene(doc, tmpScene, tmpMeshes, jobs, hr, 0.001, nullptr);
-    } else if (ext == ".glb" || ext == ".gltf") {
+    } else if (ext == ".glb") {
         ok = loadGlbFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
     } else if (ext == ".stl") {
         ok = loadStlFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
@@ -221,51 +349,9 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         return false;
     }
 
-    // 1. Localize texture assets (resolving relative paths against this external file's directory)
-    std::vector<u32> texRemap(tmpScene.textureAssets().size(), kInvalidU32);
-    for (size_t ti = 0; ti < tmpScene.textureAssets().size(); ++ti) {
-        TextureAssetRecord copyT = tmpScene.textureAssets()[ti];
-        if (!copyT.path.empty()) {
-            std::filesystem::path tp = pathFromUtf8(copyT.path);
-            if (tp.is_relative()) copyT.path = pathToUtf8(path.parent_path() / tp);
-        }
-        if (!copyT.uid.isValid()) copyT.uid = dstScene.allocateFreshGuid();
-        texRemap[ti] = dstScene.addTextureAsset(std::move(copyT));
-    }
-
-    // 2. Localize materials as real scene-authored materials (isRuntimeExternal = false!)
-    std::vector<u32> matRemap(tmpScene.materials().size(), kInvalidU32);
-    for (size_t mi = 0; mi < tmpScene.materials().size(); ++mi) {
-        const MaterialRecord& srcM = tmpScene.materials()[mi];
-        u32 found = kInvalidU32;
-        for (size_t di = 0; di < dstScene.materials().size(); ++di) {
-            const MaterialRecord& dm = dstScene.materials()[di];
-            if (!dm.isRuntimeExternal && dm.name == srcM.name &&
-                std::abs(dm.h - srcM.h) < 1e-2 && std::abs(dm.s - srcM.s) < 1e-2 &&
-                std::abs(dm.l - srcM.l) < 1e-2 && std::abs(dm.rough - srcM.rough) < 1e-2 &&
-                std::abs(dm.metal - srcM.metal) < 1e-2) {
-                found = static_cast<u32>(di);
-                break;
-            }
-        }
-        if (found != kInvalidU32) {
-            matRemap[mi] = found;
-        } else {
-            MaterialRecord copyM = srcM;
-            copyM.uid               = dstScene.allocateFreshGuid();
-            copyM.isRuntimeExternal = false;
-            for (u32 s = 0; s < kMapSlotCount; ++s) {
-                if (srcM.mapAssets[s] != kInvalidU32 && srcM.mapAssets[s] < texRemap.size()) {
-                    copyM.mapAssets[s] = texRemap[srcM.mapAssets[s]];
-                    copyM.mapGuids[s]  = dstScene.textureAssets()[copyM.mapAssets[s]].uid;
-                } else {
-                    copyM.mapAssets[s] = kInvalidU32;
-                    copyM.mapGuids[s]  = Guid128{};
-                }
-            }
-            matRemap[mi] = dstScene.addMaterial(std::move(copyM));
-        }
-    }
+    // Localized materials are authored, but use the same complete appearance
+    // comparison and document-scoped texture remapping as runtime imports.
+    const auto matRemap = importExternalAppearance(tmpScene, dstScene, path, false);
 
     // 3. Copy canonical meshes into dstMeshes (remapping per-face materialPalette indices)
     std::vector<u32> meshRemap(tmpMeshes.size(), kInvalidU32);
@@ -456,8 +542,7 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
     std::filesystem::path p = pathFromUtf8(ip->externalFile);
     if (p.is_relative() && !sceneBaseDir.empty()) p = sceneBaseDir / p;
     std::error_code ec;
-    const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-    const std::filesystem::path resolved = ec ? p : canon;
+    const auto resolved = resolvedFilePath(p);
     if (!std::filesystem::exists(resolved, ec)) {
         if (outError) *outError = "Missing external file: " + ip->externalFile;
         return false;
@@ -486,10 +571,8 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
     }
 
     std::unordered_set<std::string> visitedChain;
-    if (!sceneBaseDir.empty() && !rootScenePath_.empty()) {
-        std::error_code rec;
-        const auto rc = std::filesystem::weakly_canonical(rootScenePath_, rec);
-        visitedChain.insert(rec ? pathToUtf8(rootScenePath_) : pathToUtf8(rc));
+    if (!rootScenePath_.empty()) {
+        visitedChain.insert(pathToUtf8(resolvedFilePath(rootScenePath_)));
     }
 
     if (!localizeExternalFileRecursive(resolved, scene, meshes, jobs, localGroup,
@@ -533,33 +616,36 @@ namespace {
 
 std::string computeFileContentSig(const std::filesystem::path& p) {
     std::error_code ec;
-    if (p.empty() || !std::filesystem::exists(p, ec)) return "";
+    if (p.empty()) return {};
     const auto sz = std::filesystem::file_size(p, ec);
-    if (ec) return "";
-    if (sz <= 32u * 1024u * 1024u) {
-        std::ifstream f(p, std::ios::binary);
-        if (f) {
-            u64 h = 14695981039346656037ull;
-            char buf[8192];
-            while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
-                const std::streamsize n = f.gcount();
-                for (std::streamsize i = 0; i < n; ++i) {
-                    h ^= static_cast<u8>(buf[i]);
-                    h *= 1099511628211ull;
-                }
-            }
-            static constexpr char kHex[] = "0123456789abcdef";
-            std::string hex(16, '0');
-            for (int i = 15; i >= 0; --i) { hex[static_cast<size_t>(i)] = kHex[h & 0xFu]; h >>= 4; }
-            return std::to_string(sz) + ":" + hex;
+    if (ec) return {};
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    u64 h = 14695981039346656037ull;
+    std::uintmax_t readSize = 0;
+    char buf[8192];
+    while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+        const std::streamsize n = f.gcount();
+        readSize += static_cast<std::uintmax_t>(n);
+        for (std::streamsize i = 0; i < n; ++i) {
+            h ^= static_cast<u8>(buf[i]);
+            h *= 1099511628211ull;
         }
     }
-    const auto wt = std::filesystem::last_write_time(p, ec);
-    if (ec) return std::to_string(sz);
-    return std::to_string(sz) + ":" + std::to_string(static_cast<long long>(wt.time_since_epoch().count()));
+    // Stream every size with bounded memory. Size/mtime cannot detect an in-place
+    // replacement, and an interrupted read must never become an accepted version.
+    if (f.bad() || readSize != sz) return {};
+    return std::to_string(sz) + ":" + hexSignature(h);
 }
 
 } // namespace
+
+std::string FileInstanceManager::linkedFileSignature(const std::filesystem::path& path) const {
+    const auto resolved = resolvedFilePath(path);
+    const auto entry = cache_.find(pathToUtf8(resolved));
+    if (entry == cache_.end() || entry->second.dependencyPaths.empty()) return computeFileContentSig(resolved);
+    return dependencyVersion(entry->second.dependencyPaths);
+}
 
 bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                                                 std::vector<CanonicalMesh>& meshes,
@@ -573,6 +659,13 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
     if (outChangedParts) outChangedParts->clear();
     bool anyChanged = false;
     std::vector<std::string> reloadedNames;
+    std::vector<std::string> failures;
+    struct SyncResult {
+        bool reloaded = false;
+        std::string error;
+    };
+    std::unordered_map<std::string, SyncResult> processed;
+    DependencySignatures observed;
 
     const u32 n = scene.count();
     for (u32 i = 0; i < n; ++i) {
@@ -583,77 +676,106 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
 
         std::filesystem::path p = pathFromUtf8(ip->externalFile);
         if (p.is_relative() && !sceneBaseDir.empty()) p = sceneBaseDir / p;
-        std::error_code ec;
-        std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-        if (ec) canon = p;
+        const auto canon = resolvedFilePath(p);
         const std::string key = pathToUtf8(canon);
 
-        const bool exists = std::filesystem::exists(canon, ec);
-        if (!exists) {
-            scene.setEntityError(id, "Missing external file: " + ip->externalFile);
-            continue;
-        }
-        const auto writeTime = std::filesystem::last_write_time(canon, ec);
-        const bool haveTime  = !ec;
-        const std::string curSig = computeFileContentSig(canon);
-
         auto& entry = cache_[key];
-        const bool uncached = (entry.meshIndex == kInvalidU32 || entry.meshIndex >= meshes.size());
-        const bool sigChanged = !uncached && !curSig.empty() && curSig != entry.contentSignature;
-        const bool timeChanged = haveTime && (!entry.hasWriteTime || writeTime != entry.lastWriteTime);
-        const bool needsLoad = uncached || sigChanged || (forceReload && sigChanged) || (timeChanged && curSig != entry.contentSignature);
-
-        if (needsLoad) {
-            CanonicalMesh loaded{};
-            std::unordered_set<std::string> visitedChain;
-            if (!sceneBaseDir.empty() && !rootScenePath_.empty()) {
-                std::error_code rec;
-                const auto rc = std::filesystem::weakly_canonical(rootScenePath_, rec);
-                visitedChain.insert(rec ? pathToUtf8(rootScenePath_) : pathToUtf8(rc));
-            }
-            std::string err;
-            if (loadExternalFileAsCombinedMesh(canon, scene, jobs, loaded, visitedChain, &err)) {
-                if (entry.meshIndex == kInvalidU32 || entry.meshIndex >= meshes.size()) {
-                    entry.meshIndex = static_cast<u32>(meshes.size());
-                    meshes.push_back(std::move(loaded));
-                } else {
-                    meshes[entry.meshIndex] = std::move(loaded);
-                }
-                entry.resolvedPath     = canon;
-                entry.lastWriteTime    = writeTime;
-                entry.hasWriteTime     = haveTime;
-                entry.contentSignature = curSig;
-                entry.revision         = (entry.revision == 0u) ? 1u : (entry.revision + 1u);
-                entry.localSphere      = meshes[entry.meshIndex].sphere;
-                outChangedMeshes.push_back(entry.meshIndex);
-                scene.clearEntityError(id);
-                anyChanged = true;
-                const std::string fname = pathToUtf8(canon.filename());
-                reloadedNames.push_back(fname);
-                if (outChangedParts) {
-                    SyncedPartInfo info{};
-                    info.guid     = scene.guids()[i];
-                    info.name     = scene.names()[i];
-                    info.file     = ip->externalFile;
-                    info.version  = curSig;
-                    info.revision = entry.revision;
-                    outChangedParts->push_back(std::move(info));
-                }
+        auto [resultIt, first] = processed.try_emplace(key);
+        auto& result = resultIt->second;
+        if (first) {
+            std::error_code ec;
+            if (!std::filesystem::exists(canon, ec)) {
+                result.error = "Missing external file: " + ip->externalFile;
             } else {
-                scene.setEntityError(id, err.empty() ? ("Failed to load: " + pathToUtf8(canon.filename())) : err);
-                if (outStatus && !err.empty()) *outStatus = err;
+                const bool uncached = entry.meshIndex == kInvalidU32 || entry.meshIndex >= meshes.size();
+                const std::string curSig = entry.dependencyPaths.empty()
+                    ? observedFileSignature(canon, observed) : dependencyVersion(entry.dependencyPaths, &observed);
+                const bool needsLoad = uncached || forceReload || curSig != entry.contentSignature;
+                if (needsLoad) {
+                    CanonicalMesh loaded{};
+                    SceneStore appearance;
+                    DependencySignatures dependencies;
+                    std::unordered_set<std::string> visitedChain;
+                    if (!rootScenePath_.empty()) {
+                        visitedChain.insert(pathToUtf8(resolvedFilePath(rootScenePath_)));
+                    }
+                    bool ok = loadExternalFileAsCombinedMesh(canon, appearance, jobs, loaded,
+                                                            visitedChain, dependencies, &result.error);
+                    if (ok) {
+                        for (const auto& [dependency, signature] : dependencies) {
+                            if (computeFileContentSig(pathFromUtf8(dependency)) != signature) {
+                                result.error = "External dependency changed during load: " + dependency;
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        // Only a completely validated load may touch live appearance.
+                        // Nested failures cannot overwrite last-good textures/materials.
+                        const auto materials = importExternalAppearance(appearance, scene, canon, true);
+                        remapMeshMaterials(loaded, materials);
+                        const std::string version = dependencyVersion(dependencies);
+                        const bool contentChanged = uncached || version != entry.contentSignature;
+                        if (entry.dependencyPaths.empty()) {
+                            // Opening a root installs its watcher before the first
+                            // sync. Discovering that link's dependency graph is not
+                            // an on-disk change if its observed root bytes agree.
+                            auto watched = watchedParts_.find(key);
+                            const auto direct = dependencies.find(key);
+                            if (watched != watchedParts_.end() && !watched->second.modified &&
+                                direct != dependencies.end() && watched->second.signature == direct->second) {
+                                watched->second.signature = version;
+                            }
+                        }
+                        if (uncached) {
+                            entry.meshIndex = static_cast<u32>(meshes.size());
+                            meshes.push_back(std::move(loaded));
+                        } else {
+                            meshes[entry.meshIndex] = std::move(loaded);
+                        }
+                        entry.resolvedPath = canon;
+                        entry.dependencyPaths.clear();
+                        entry.dependencyPaths.reserve(dependencies.size());
+                        for (const auto& dependency : dependencies) {
+                            entry.dependencyPaths.push_back(pathFromUtf8(dependency.first));
+                        }
+                        entry.contentSignature = version;
+                        for (const auto& [dependency, signature] : dependencies) observed[dependency] = signature;
+                        if (contentChanged) ++entry.revision;
+                        entry.localSphere = meshes[entry.meshIndex].sphere;
+                        outChangedMeshes.push_back(entry.meshIndex);
+                        result.reloaded = true;
+                        result.error.clear();
+                        anyChanged = true;
+                        reloadedNames.push_back(pathToUtf8(canon.filename()));
+                        if (outChangedParts && contentChanged) {
+                            SyncedPartInfo info{};
+                            info.guid     = scene.guids()[i];
+                            info.name     = scene.names()[i];
+                            info.file     = ip->externalFile;
+                            info.version  = version;
+                            info.revision = entry.revision;
+                            outChangedParts->push_back(std::move(info));
+                        }
+                    } else if (result.error.empty()) {
+                        result.error = "Failed to load: " + pathToUtf8(canon.filename());
+                    }
+                }
             }
-        } else {
-            // Keep timestamp synchronized when mtime bumped without content changes
-            entry.lastWriteTime = writeTime;
-            entry.hasWriteTime  = haveTime;
-            scene.clearEntityError(id);
+            if (!result.error.empty()) failures.push_back(result.error);
         }
+        if (result.error.empty()) scene.clearEntityError(id);
+        else scene.setEntityError(id, result.error);
 
         if (entry.meshIndex != kInvalidU32 && entry.meshIndex < meshes.size()) {
             const u32 slot = scene.toDense(id);
-            if (scene.meshIndices()[slot] != entry.meshIndex ||
-                std::abs(scene.localSpheres()[slot].r - entry.localSphere.r) > 1e-5f) {
+            const auto sphere = scene.localSpheres()[slot];
+            if (result.reloaded || scene.meshIndices()[slot] != entry.meshIndex ||
+                sphere.x != entry.localSphere.x || sphere.y != entry.localSphere.y ||
+                sphere.z != entry.localSphere.z || sphere.r != entry.localSphere.r) {
+                // Refresh every alias, including centre-only changes and identical
+                // bounds with new geometry, so enclosing generators are invalidated.
                 scene.setMeshIndex(id, entry.meshIndex, entry.localSphere);
                 anyChanged = true;
             }
@@ -661,15 +783,21 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
     }
 
     if (outStatus) {
+        outStatus->clear();
+        for (const auto& failure : failures) {
+            if (!outStatus->empty()) *outStatus += "; ";
+            *outStatus += failure;
+        }
         if (!reloadedNames.empty()) {
             std::string joined;
             for (size_t k = 0; k < reloadedNames.size(); ++k) {
                 if (k > 0) joined += ", ";
                 joined += reloadedNames[k];
             }
-            *outStatus = "Reloaded File Instance: " + joined;
-        } else if (!anyChanged) {
-            *outStatus = "No external file changes";
+            if (!outStatus->empty()) *outStatus += "; ";
+            *outStatus += "Reloaded File Instance: " + joined;
+        } else if (outStatus->empty()) {
+            *outStatus = anyChanged ? "Updated File Instance bindings" : "No external file changes";
         }
     }
 
@@ -729,6 +857,7 @@ void FileInstanceManager::refreshLocalSavedRev(const SceneStore& scene) {
 
 void FileInstanceManager::clearModifiedPartsAfterSync(const SceneStore& scene, const std::filesystem::path& rootPath) {
     const std::filesystem::path baseDir = rootPath.empty() ? std::filesystem::path{} : rootPath.parent_path();
+    std::unordered_set<std::string> acknowledged;
     for (u32 i = 0; i < scene.count(); ++i) {
         if (scene.kinds()[i] != EntityKind::Instance) continue;
         const EntityId eid = scene.entityIds()[i];
@@ -736,12 +865,15 @@ void FileInstanceManager::clearModifiedPartsAfterSync(const SceneStore& scene, c
         if (!ip || ip->externalFile.empty() || ip->sourceGuid.isValid()) continue;
         std::filesystem::path p = pathFromUtf8(ip->externalFile);
         if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
-        std::error_code ec;
-        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-        const std::filesystem::path res = ec ? p : canon;
+        const auto res = resolvedFilePath(p);
         const std::string key = pathToUtf8(res);
         if (auto it = watchedParts_.find(key); it != watchedParts_.end()) {
-            it->second.signature = computeFileStamp(res);
+            if (scene.entityError(eid) || !acknowledged.insert(key).second) continue;
+            // Acknowledgement refers to accepted content, never a later disk edit
+            // that happened after sync and has not yet been loaded successfully.
+            const auto accepted = cache_.find(key);
+            if (accepted == cache_.end() || accepted->second.meshIndex == kInvalidU32) continue;
+            it->second.signature = accepted->second.contentSignature;
             it->second.modified  = false;
         }
     }
@@ -768,14 +900,13 @@ void FileInstanceManager::noteRootDocumentEvent(const std::filesystem::path& roo
         if (!ip || ip->externalFile.empty() || ip->sourceGuid.isValid()) continue;
         std::filesystem::path p = pathFromUtf8(ip->externalFile);
         if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
-        std::error_code ec;
-        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-        const std::filesystem::path res = ec ? p : canon;
+        const auto res = resolvedFilePath(p);
         const std::string key = pathToUtf8(res);
+        if (watchedParts_.contains(key)) continue;
         WatchedFileRecord rec{};
         rec.resolvedPath = res;
         rec.displayPath  = ip->externalFile;
-        rec.signature    = computeFileStamp(res);
+        rec.signature    = linkedFileSignature(res);
         rec.revision     = 1u;
         rec.modified     = false;
         rec.entityId     = eid;
@@ -820,6 +951,8 @@ u64 FileInstanceManager::pollProjectChanges(const SceneStore& scene, const std::
 
     // 2. Check every linked FileInstance part independently (tracking per-part revision + object address!)
     const std::filesystem::path baseDir = rootPath.empty() ? std::filesystem::path{} : rootPath.parent_path();
+    std::unordered_map<std::string, std::string> polledVersions;
+    DependencySignatures observed;
     for (u32 i = 0; i < scene.count(); ++i) {
         if (scene.kinds()[i] != EntityKind::Instance) continue;
         const EntityId eid = scene.entityIds()[i];
@@ -827,11 +960,15 @@ u64 FileInstanceManager::pollProjectChanges(const SceneStore& scene, const std::
         if (!ip || ip->externalFile.empty() || ip->sourceGuid.isValid()) continue;
         std::filesystem::path p = pathFromUtf8(ip->externalFile);
         if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
-        std::error_code ec;
-        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-        const std::filesystem::path res = ec ? p : canon;
+        const auto res = resolvedFilePath(p);
         const std::string key = pathToUtf8(res);
-        const std::string curSig = computeFileStamp(res);
+        auto [version, first] = polledVersions.try_emplace(key);
+        if (first) {
+            const auto cached = cache_.find(key);
+            version->second = cached == cache_.end() || cached->second.dependencyPaths.empty()
+                ? observedFileSignature(res, observed) : dependencyVersion(cached->second.dependencyPaths, &observed);
+        }
+        const std::string& curSig = version->second;
         const Guid128 g = scene.guids()[i];
 
         auto it = watchedParts_.find(key);
@@ -848,7 +985,7 @@ u64 FileInstanceManager::pollProjectChanges(const SceneStore& scene, const std::
         } else {
             it->second.entityId = eid;
             it->second.guid     = g;
-            if (!curSig.empty() && curSig != it->second.signature) {
+            if (curSig != it->second.signature) {
                 const std::string prev = it->second.signature;
                 it->second.signature = curSig;
                 ++it->second.revision;
@@ -899,9 +1036,7 @@ std::string FileInstanceManager::formatProjectChangesJson(const SceneStore& scen
         ++extCount;
         std::filesystem::path p = pathFromUtf8(ip->externalFile);
         if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
-        std::error_code ec;
-        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-        const std::string key = pathToUtf8(ec ? p : canon);
+        const std::string key = pathToUtf8(resolvedFilePath(p));
         const auto wit = watchedParts_.find(key);
         const u64 rev = (wit != watchedParts_.end()) ? wit->second.revision : 1u;
         const std::string sig = (wit != watchedParts_.end()) ? wit->second.signature : "";
