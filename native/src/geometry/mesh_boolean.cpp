@@ -588,7 +588,8 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     if (aabbDisjoint) {
         // O(N) AABB-disjoint Boolean fast path (zero BVH or winding queries!)
         if (input.op == BooleanOp::Intersect) {
-            return false;
+            outMesh.recomputeBounds();
+            return true;
         } else if (input.op == BooleanOp::Subtract) {
             kept = std::move(trisA);
         } else {
@@ -721,7 +722,10 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         }
     }
 
-    if (kept.empty()) return false;
+    if (kept.empty()) {
+        outMesh.recomputeBounds();
+        return true;
+    }
 
     // 3. Weld coincident seam vertices within relative epsilon (27-neighbor hash) and emit CanonicalMesh preserving UVs & K.faces
     const f64 weldEps = eps * 2.5;
@@ -798,7 +802,16 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         if (anyPalette) outMesh.triMaterialIds.push_back(t.matSlot);
     }
 
-    if (outMesh.indices.empty()) return false;
+    if (outMesh.indices.empty()) {
+        outMesh.positions.clear();
+        outMesh.normals.clear();
+        outMesh.uvs.clear();
+        outMesh.triEdgeFlags.clear();
+        outMesh.triMaterialIds.clear();
+        outMesh.materialPalette.clear();
+        outMesh.recomputeBounds();
+        return true;
+    }
 
     // 3b. Conforming collinear T-junction split pass (BUG-C028)
     // Splits any triangle edge containing an existing welded vertex collinearly inside (0, 1)

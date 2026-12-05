@@ -208,9 +208,10 @@ u32 splineLineCut(SplineCageData& cage,
 // Frame Toggle Border contract: sets `boundary = true` on all `segIndices` if any is unmarked, otherwise clears all.
 bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices);
 
-// Equalizes opposite handle directions & lengths (Equal) or zeroes handles (Hard) at `vertIdx`.
+// Equalizes opposite handle directions & lengths (Equal), sets smooth Catmull-Rom handles (Soft), or zeroes handles (Hard) at `vertIdx`.
 bool equalizeVertexHandles(SplineCageData& cage, u32 vertIdx);
 bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx);
+bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx);
 
 // Manual "To Spline Patch": recognizes quad/polygon topology & crease seams from a CanonicalMesh
 // and converts it into a clean editable SplineCageData with sourceCells!

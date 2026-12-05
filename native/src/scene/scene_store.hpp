@@ -589,6 +589,10 @@ public:
     // Canonical 9-mode HASH shading persistence (0..5 legacy + 6=render, 7=render-wire, 8=render-isoparms)
     u8   savedShadingMode() const { return savedShadingMode_; }
     void setSavedShadingMode(u8 m) { savedShadingMode_ = (m <= 8u) ? m : 2u; }
+    u8   savedActiveViewIndex() const { return savedActiveViewIndex_; }
+    void setSavedActiveViewIndex(u8 idx) { savedActiveViewIndex_ = (idx <= 3u) ? idx : 0u; }
+    bool savedSingleView() const { return savedSingleView_; }
+    void setSavedSingleView(bool s) { savedSingleView_ = s; }
     u8   savedDisplayUnit() const { return savedDisplayUnit_; }
     void setSavedDisplayUnit(u8 u) { savedDisplayUnit_ = (u <= 6u) ? u : 2u; }
     bool applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& propertyPath, f64 value, bool boolVal);
@@ -868,6 +872,8 @@ private:
     SceneControlProgramStore       programs_;
     std::vector<UnknownHashRecord> unknownHashRecords_;
     u8                             savedShadingMode_ = 2u; // Solid+Isoparms
+    u8                             savedActiveViewIndex_ = 0u;
+    bool                           savedSingleView_ = true;
     u8                             savedDisplayUnit_ = 2u; // Millimeters
     u64                            documentGeneration_ = 1;
 

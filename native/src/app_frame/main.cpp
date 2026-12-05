@@ -2809,24 +2809,46 @@ int main(int argc, char** argv) {
             else if (const auto* ua = editor::CommandBus::getArg<std::string>(args, "url"); ua && !ua->empty()) p = *ua;
             else if (const auto* b64 = editor::CommandBus::getArg<std::string>(args, "base64"); b64 && !b64->empty()) {
                 std::vector<u8> bytes;
-                if (!hash::decodeBase64Url(*b64, bytes)) return {false, "Invalid base64 payload"};
-                hash::HashDocument doc{};
-                hash::HashImportResult imp{};
-                std::vector<CanonicalMesh> hashMeshes;
-                std::string err;
-                if (!hash::decodeHashBytes(bytes, doc, &err) || !hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
-                    return {false, err.empty() ? "Invalid HASH payload" : err};
+                if (!hash::decodeBase64Url(*b64, bytes) || bytes.empty()) return {false, "Invalid base64 payload"};
+                const auto* nm = editor::CommandBus::getArg<std::string>(args, "name");
+                const std::string fileName = (nm && !nm->empty()) ? *nm : "scene.hash";
+                std::string ext = pathToUtf8(pathFromUtf8(fileName).extension());
+                for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (ext == ".hash" || ext.empty()) {
+                    hash::HashDocument doc{};
+                    hash::HashImportResult imp{};
+                    std::vector<CanonicalMesh> hashMeshes;
+                    std::string err;
+                    if (!hash::decodeHashBytes(bytes, doc, &err) || !hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
+                        return {false, err.empty() ? "Invalid HASH payload" : err};
+                    }
+                    materials.clearTextures();
+                    assets.clear();
+                    for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
+                    scene.setSurfaceClonerMeshes(assets.canonical);
+                    syncGpuMeshes();
+                    currentFilePath.clear();
+                    recordRootFileStamp({});
+                    editorUi.resetForNewScene();
+                    if (!imp.importedCamera) frameAllPanes(scene, panes);
+                    return {true, "Opened base64 HASH (" + std::to_string(imp.importedEntities) + " entities)"};
                 }
-                materials.clearTextures();
-                assets.clear();
-                for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
-                scene.setSurfaceClonerMeshes(assets.canonical);
-                syncGpuMeshes();
+                const auto tmpPath = std::filesystem::temp_directory_path() /
+                                     ("frame_desktop_open_" + scene.allocateFreshGuid().toHex() + ext);
+                struct TempGuard {
+                    std::filesystem::path path;
+                    ~TempGuard() { std::error_code ec; std::filesystem::remove(path, ec); }
+                } guard{tmpPath};
+                {
+                    std::ofstream ofs(tmpPath, std::ios::binary);
+                    if (!ofs.is_open()) return {false, "Failed to stage base64 import"};
+                    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                }
+                const bool loaded = loadSceneFile(tmpPath, false);
+                if (!loaded) return {false, statusBanner.empty() ? ("Failed to open " + fileName) : statusBanner};
                 currentFilePath.clear();
                 recordRootFileStamp({});
-                editorUi.resetForNewScene();
-                if (!imp.importedCamera) frameAllPanes(scene, panes);
-                return {true, "Opened base64 HASH (" + std::to_string(imp.importedEntities) + " entities)"};
+                return {true, "Opened " + fileName};
             }
             if (p.empty()) return {false, "Provide path, url, or base64"};
             if (p.find("#scene=") != std::string::npos || p.find("#hash=") != std::string::npos) {
@@ -3006,7 +3028,20 @@ int main(int argc, char** argv) {
         {{"id", editor::ArgType::EntityId, true}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             const EntityId target = *editor::CommandBus::getArg<EntityId>(args, "id");
-            return performMakeEditableTarget(target);
+            auto res = performMakeEditableTarget(target);
+            if (res.ok) {
+                const EntityId eid = (res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) ? res.affectedEntity
+                                   : (scene.isAlive(target) ? target : EntityId::invalid());
+                if (eid.isValid() && scene.isAlive(eid)) {
+                    const u32 sl = scene.toDense(eid);
+                    const std::string hx = scene.guids()[sl].toHex();
+                    res.affectedEntity = eid;
+                    res.message = "{\"id\":" + std::to_string(eid.raw) +
+                                  ",\"hash\":\"" + hx + "\",\"guid\":\"" + hx +
+                                  "\",\"type\":\"" + std::string(entityKindBadge(scene.kinds()[sl])) + "\"}";
+                }
+            }
+            return res;
         });
     cmdBus.registerCommand({"scene.file", "Inspect active root file path, change cursor and external modification state", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
@@ -3119,13 +3154,28 @@ int main(int argc, char** argv) {
          {"snap", editor::ArgType::Bool, false}, {"quantize", editor::ArgType::Bool, false}, {"pivot", editor::ArgType::Bool, false},
          {"uv", editor::ArgType::Bool, false}, {"focus", editor::ArgType::String, false}, {"focusSelection", editor::ArgType::Bool, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            // Validate all inputs BEFORE mutating viewport state!
             if (const auto* idx = editor::CommandBus::getArg<i64>(args, "index")) {
-                activePaneIdx = static_cast<u32>(std::clamp<i64>(*idx, 0, 3));
+                if (*idx < 0 || *idx > 3) return {false, "Unknown view instance: " + std::to_string(*idx)};
             }
-            if (const auto* sg = editor::CommandBus::getArg<bool>(args, "single")) quadView = !(*sg);
+            if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode")) {
+                std::string lm = *m;
+                for (char& ch : lm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lm != "object" && lm != "vertex" && lm != "edge" && lm != "polygon") {
+                    return {false, "Invalid selection mode: " + *m};
+                }
+            }
             if (const auto* s = editor::CommandBus::getArg<std::string>(args, "shading")) {
                 auto r = cmdBus.dispatch("scene.setShading", {{"mode", *s}});
                 if (!r.ok) return r;
+            }
+            if (const auto* idx = editor::CommandBus::getArg<i64>(args, "index")) {
+                activePaneIdx = static_cast<u32>(*idx);
+                scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+            }
+            if (const auto* sg = editor::CommandBus::getArg<bool>(args, "single")) {
+                quadView = !(*sg);
+                scene.setSavedSingleView(*sg);
             }
             if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode"); m && !m->empty()) {
                 std::string lm = *m;
@@ -3197,7 +3247,16 @@ int main(int argc, char** argv) {
             const u32 vpH = std::max(mainWin.height(), 1u);
             panes[activePaneIdx].cam.updateMatrices(static_cast<f32>(vpW) / static_cast<f32>(vpH), scene.gpuOrigin());
             const auto camArr = panes[activePaneIdx].cam.toWebHashCameraArray(1000.0, scene.savedShadingMode(), static_cast<u8>(activePaneIdx), !quadView);
-            std::string camJson = "{\"camera\":[";
+            static const char* kShadingNames[9] = {"solid", "solid-wire", "solid-isoparms", "wireframe", "isoparms", "off", "render", "render-wire", "render-isoparms"};
+            const char* shName = kShadingNames[scene.savedShadingMode() < 9u ? scene.savedShadingMode() : 2u];
+            const char* modeName = (editMode == mesh_edit::EditMode::Vertex) ? "vertex"
+                                 : (editMode == mesh_edit::EditMode::Edge) ? "edge"
+                                 : (editMode == mesh_edit::EditMode::Polygon) ? "polygon" : "object";
+            std::string camJson = "{\"index\":" + std::to_string(activePaneIdx) +
+                                  ",\"single\":" + (quadView ? "false" : "true") +
+                                  ",\"shading\":\"" + shName + "\"" +
+                                  ",\"mode\":\"" + modeName + "\"" +
+                                  ",\"camera\":[";
             for (size_t i = 0; i < camArr.size(); ++i) {
                 if (i > 0) camJson += ",";
                 char numBuf[48];

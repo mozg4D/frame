@@ -3734,6 +3734,13 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     CanonicalMesh next{};
                     if (cad::computeMeshBoolean(bi, next)) {
                         acc = std::move(next);
+                        if (acc.indices.empty()) {
+                            if (bp->op != cad::BooleanOp::Union) break;
+                            if (biIdx + 1 < branchMeshes.size()) {
+                                acc = std::move(branchMeshes[++biIdx]);
+                                accMat = branchMats[biIdx];
+                            }
+                        }
                     } else {
                         ok = false;
                         break;

@@ -645,7 +645,9 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto roots = scene.selectedRoots();
             std::vector<EntityId> splineKids;
             for (EntityId r : roots) {
-                if (scene.isAlive(r) && scene.kinds()[scene.toDense(r)] == EntityKind::Spline) splineKids.push_back(r);
+                if (!scene.isAlive(r)) continue;
+                const EntityKind rk = scene.kinds()[scene.toDense(r)];
+                if (rk == EntityKind::Spline || rk == EntityKind::ParamSpline) splineKids.push_back(r);
             }
 
             EntityCreateDesc d{};
@@ -693,7 +695,9 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto roots = scene.selectedRoots();
             EntityId prof = EntityId::invalid();
             for (EntityId r : roots) {
-                if (scene.isAlive(r) && scene.kinds()[scene.toDense(r)] == EntityKind::Spline) { prof = r; break; }
+                if (!scene.isAlive(r)) continue;
+                const EntityKind rk = scene.kinds()[scene.toDense(r)];
+                if (rk == EntityKind::Spline || rk == EntityKind::ParamSpline) { prof = r; break; }
             }
 
             EntityCreateDesc d{};
@@ -739,7 +743,9 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto roots = scene.selectedRoots();
             std::vector<EntityId> splineKids;
             for (EntityId r : roots) {
-                if (scene.isAlive(r) && scene.kinds()[scene.toDense(r)] == EntityKind::Spline) splineKids.push_back(r);
+                if (!scene.isAlive(r)) continue;
+                const EntityKind rk = scene.kinds()[scene.toDense(r)];
+                if (rk == EntityKind::Spline || rk == EntityKind::ParamSpline) splineKids.push_back(r);
             }
 
             EntityCreateDesc d{};
@@ -799,7 +805,14 @@ void registerCoreSceneCommands(CommandBus& bus,
             for (EntityId r : roots) {
                 if (!scene.isAlive(r)) continue;
                 const u32 s = scene.toDense(r);
-                if (scene.meshIndices()[s] != kInvalidU32) solids.push_back(r);
+                const EntityKind rk = scene.kinds()[s];
+                const bool isSolidCapable =
+                    scene.meshIndices()[s] != kInvalidU32 ||
+                    rk == EntityKind::Group || rk == EntityKind::ParamSolid || rk == EntityKind::SplinePatch ||
+                    rk == EntityKind::Extrude || rk == EntityKind::Lathe || rk == EntityKind::Sweep ||
+                    rk == EntityKind::Boolean || rk == EntityKind::Unite ||
+                    rk == EntityKind::Instance || rk == EntityKind::Symmetry || rk == EntityKind::Cloner;
+                if (isSolidCapable) solids.push_back(r);
             }
             if (solids.size() < 2) return {false, "Select 2 solid meshes for Boolean"};
 
@@ -1800,15 +1813,15 @@ void registerCoreSceneCommands(CommandBus& bus,
         [&scene](const CommandArgs& args) -> CommandResult {
             const std::string& s = *CommandBus::getArg<std::string>(args, "mode");
             u8 m = 2u;
-            if (s == "solid" || s == "0")                m = 0u;
-            else if (s == "solid-wire" || s == "1")      m = 1u;
-            else if (s == "solid-isoparms" || s == "2")  m = 2u;
-            else if (s == "wire" || s == "3")            m = 3u;
-            else if (s == "isoparms" || s == "4")        m = 4u;
-            else if (s == "off" || s == "5")             m = 5u;
-            else if (s == "render" || s == "6")          m = 6u;
-            else if (s == "render-wire" || s == "7")     m = 7u;
-            else if (s == "render-isoparms" || s == "8") m = 8u;
+            if (s == "solid" || s == "0")                     m = 0u;
+            else if (s == "solid-wire" || s == "1")           m = 1u;
+            else if (s == "solid-isoparms" || s == "2")       m = 2u;
+            else if (s == "wire" || s == "wireframe" || s == "3") m = 3u;
+            else if (s == "isoparms" || s == "4")             m = 4u;
+            else if (s == "off" || s == "5")                  m = 5u;
+            else if (s == "render" || s == "6")               m = 6u;
+            else if (s == "render-wire" || s == "7")          m = 7u;
+            else if (s == "render-isoparms" || s == "8")      m = 8u;
             else return {false, "Unknown shading mode: " + s};
             scene.setSavedShadingMode(m);
             return {true, "Set shading mode " + s};
@@ -1822,33 +1835,111 @@ void registerCoreSceneCommands(CommandBus& bus,
             m.uid   = scene.allocateFreshGuid();
             m.name  = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("mat" + std::to_string(scene.materials().size()));
             if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); pj && !pj->empty()) {
-                auto findNum = [&](std::string_view key, f64& dst) {
-                    const std::string pat = "\"" + std::string(key) + "\"";
-                    size_t p = pj->find(pat);
-                    if (p == std::string::npos) return;
-                    p = pj->find(':', p + pat.size());
-                    if (p == std::string::npos) return;
-                    ++p;
-                    while (p < pj->size() && std::isspace(static_cast<unsigned char>((*pj)[p]))) ++p;
-                    char* end = nullptr;
-                    const f64 v = std::strtod(pj->c_str() + p, &end);
-                    if (end != pj->c_str() + p && std::isfinite(v)) dst = v;
+                // Strictly validate every top-level key & numeric range before mutating scene.
+                const std::string& src = *pj;
+                size_t p = 0;
+                auto skipWs = [&]() {
+                    while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
                 };
-                findNum("h", m.h); findNum("hue", m.h);
-                findNum("s", m.s); findNum("saturation", m.s);
-                findNum("l", m.l); findNum("lightness", m.l);
-                findNum("rough", m.rough); findNum("roughness", m.rough);
-                findNum("metal", m.metal); findNum("metallic", m.metal);
-                findNum("opac", m.opac);   findNum("opacity", m.opac);
-                m.s = std::clamp(m.s, 0.0, 100.0);
-                m.l = std::clamp(m.l, 0.0, 100.0);
-                m.rough = std::clamp(m.rough, 0.0, 100.0);
-                m.metal = std::clamp(m.metal, 0.0, 100.0);
-                m.opac = std::clamp(m.opac, 0.0, 100.0);
+                skipWs();
+                if (p >= src.size() || src[p] != '{') return {false, "material.create params must be a JSON object"};
+                ++p;
+                skipWs();
+                while (p < src.size() && src[p] != '}') {
+                    if (src[p] != '"') return {false, "Invalid JSON key in material.create params"};
+                    ++p;
+                    std::string key;
+                    while (p < src.size() && src[p] != '"') {
+                        if (src[p] == '\\' && p + 1 < src.size()) { ++p; key.push_back(src[p++]); }
+                        else key.push_back(src[p++]);
+                    }
+                    if (p >= src.size() || src[p] != '"') return {false, "Unterminated key in material.create params"};
+                    ++p;
+                    skipWs();
+                    if (p >= src.size() || src[p] != ':') return {false, "Expected ':' in material.create params"};
+                    ++p;
+                    skipWs();
+                    const char* numStart = src.c_str() + p;
+                    char* numEnd = nullptr;
+                    const f64 v = std::strtod(numStart, &numEnd);
+                    if (!numEnd || numEnd == numStart || !std::isfinite(v)) {
+                        return {false, "Invalid numeric value for material parameter: " + key};
+                    }
+                    p = static_cast<size_t>(numEnd - src.c_str());
+                    auto inRange = [&](f64 lo, f64 hi) { return v >= lo && v <= hi; };
+                    if (key == "h" || key == "hue") {
+                        if (!inRange(-360000.0, 360000.0)) return {false, "Invalid material parameter: " + key};
+                        m.h = v;
+                    } else if (key == "s" || key == "saturation") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.s = v;
+                    } else if (key == "l" || key == "lightness") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.l = v;
+                    } else if (key == "emm" || key == "emission") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.emm = v;
+                    } else if (key == "rough" || key == "roughness") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.rough = v;
+                    } else if (key == "metal" || key == "metallic") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.metal = v;
+                    } else if (key == "opac" || key == "opacity") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.opac = v;
+                    } else if (key == "bump") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.bump = v;
+                    } else if (key == "heightBump") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.heightBump = v;
+                    } else if (key == "sss") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.sss = v;
+                    } else if (key == "sssRadius") {
+                        if (v < 0.0 || v > 100000.0) return {false, "Invalid material parameter: " + key};
+                        m.sssRadius = v;
+                    } else if (key == "ior") {
+                        if (!inRange(1.0, 4.0)) return {false, "Invalid material parameter: " + key};
+                        m.ior = v;
+                    } else if (key == "aoStrength") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.aoStrength = v;
+                    } else if (key == "alphaCutoff") {
+                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
+                        m.alphaCutoff = v;
+                    } else if (key == "alphaMode") {
+                        if (std::trunc(v) != v || !inRange(0.0, 2.0)) return {false, "Invalid material parameter: " + key};
+                        m.alphaMode = static_cast<u32>(v);
+                    } else if (key == "normalY") {
+                        if (v != 1.0 && v != -1.0) return {false, "Invalid material parameter: " + key};
+                        m.normalY = v;
+                    } else if (key == "opacityChannel" || key == "roughChannel" || key == "metalChannel" || key == "aoChannel") {
+                        if (std::trunc(v) != v || !inRange(0.0, 4.0)) return {false, "Invalid material parameter: " + key};
+                        if (key == "opacityChannel") m.opacityChannel = static_cast<u32>(v);
+                        else if (key == "roughChannel") m.roughChannel = static_cast<u32>(v);
+                        else if (key == "metalChannel") m.metalChannel = static_cast<u32>(v);
+                        else m.aoChannel = static_cast<u32>(v);
+                    } else {
+                        return {false, "Invalid material parameter: " + key};
+                    }
+                    skipWs();
+                    if (p < src.size() && src[p] == ',') { ++p; skipWs(); }
+                    else if (p < src.size() && src[p] != '}') return {false, "Expected ',' or '}' in material.create params"};
+                }
             }
             const u32 idx = scene.addMaterialWithUndo(std::move(m));
             const std::string uidHex = scene.materials()[idx].uid.toHex();
-            return {true, "{\"id\":" + std::to_string(idx) + ",\"material\":\"" + uidHex + "\",\"name\":\"" + scene.materials()[idx].name + "\"}"};
+            std::string escapedName;
+            escapedName.reserve(scene.materials()[idx].name.size() + 2);
+            for (char c : scene.materials()[idx].name) {
+                if (c == '"') escapedName += "\\\"";
+                else if (c == '\\') escapedName += "\\\\";
+                else escapedName.push_back(c);
+            }
+            return {true, "{\"id\":" + std::to_string(idx) + ",\"uid\":\"" + uidHex +
+                          "\",\"material\":\"" + uidHex + "\",\"name\":\"" + escapedName + "\"}"};
         });
 
     bus.registerCommand(
