@@ -35,7 +35,8 @@ public:
 
     // Resolves any uncached or modified External File Instances in `scene`.
     // If `forceReload` is true, reloads all external files even if content signature is unchanged,
-    // while `outChangedParts` reports ONLY files whose content actually changed (or were newly loaded).
+    // while `outChangedParts` reports ONLY files whose content or transitive resources
+    // actually changed (or were newly loaded). Canonical aliases share one load per call.
     // Returns true if at least one mesh was created or updated (filling `outChangedMeshes`).
     bool syncExternalInstances(SceneStore& scene,
                                std::vector<CanonicalMesh>& meshes,
@@ -82,13 +83,16 @@ public:
 private:
     struct CachedFileEntry {
         std::filesystem::path           resolvedPath;
-        std::filesystem::file_time_type lastWriteTime{};
-        bool                            hasWriteTime = false;
+        // Accepted dependency graph, including this file, nested links and companion
+        // resources. Failed refreshes retain it together with the last complete mesh.
+        std::vector<std::filesystem::path> dependencyPaths;
         std::string                     contentSignature;
         u64                             revision     = 0u;
         u32                             meshIndex    = kInvalidU32;
         BoundingSphere4f                localSphere{};
     };
+
+    std::string linkedFileSignature(const std::filesystem::path& path) const;
 
     struct WatchedFileRecord {
         std::filesystem::path           resolvedPath;
