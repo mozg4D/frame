@@ -7,14 +7,93 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <new>
+#include <stdexcept>
 #include <sstream>
 #include <unordered_map>
 
 namespace frame::io {
 
+namespace { thread_local ScopedImportIdentity* activeImportIdentity = nullptr; }
+
+ScopedImportIdentity::ScopedImportIdentity(u32 format, std::span<const u8> source)
+    : previous_(activeImportIdentity), hashA_(14695981039346656037ull ^ format),
+      hashB_(0x9e3779b97f4a7c15ull ^ static_cast<u64>(source.size())) {
+    for (u8 byte : source) {
+        hashA_ = (hashA_ ^ byte) * 1099511628211ull;
+        hashB_ = (hashB_ ^ (static_cast<u64>(byte) + 1u)) * 0x100000001b3ull;
+        hashB_ = (hashB_ << 7) | (hashB_ >> 57);
+    }
+    hashB_ ^= static_cast<u64>(format) << 32;
+    activeImportIdentity = this;
+}
+ScopedImportIdentity::~ScopedImportIdentity() { activeImportIdentity = previous_; }
+Guid128 nextImportGuid() {
+    auto* scope = activeImportIdentity;
+    if (!scope) return {};
+    // fromSeed's first lane is a bijection of its input: each ordinal has a
+    // unique ID within the document, even when object names/geometry repeat.
+    return {Guid128::fromSeed(scope->hashA_ + ++scope->ordinal_).lo, scope->hashB_ | 1ull};
+}
+
+bool finiteImportMeshMetrics(const CanonicalMesh& mesh) {
+    auto finite3 = [](Vec3f value) {
+        return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+    };
+    for (Vec3f normal : mesh.normals) if (!finite3(normal)) return false;
+    if (mesh.positions.empty()) return true;
+    const auto& bounds = mesh.bounds;
+    const auto& sphere = mesh.sphere;
+    return finite3(bounds.min) && finite3(bounds.max) &&
+           bounds.min.x <= bounds.max.x && bounds.min.y <= bounds.max.y && bounds.min.z <= bounds.max.z &&
+           std::isfinite(sphere.x) && std::isfinite(sphere.y) && std::isfinite(sphere.z) &&
+           std::isfinite(sphere.r) && sphere.r >= 0.0f;
+}
+
 namespace {
 
+template<class F> bool checkedImport(F&& f, std::string* error) {
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        return f();
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        if (error) *error = "Import allocation failed";
+    } catch (const std::length_error&) {
+        if (error) *error = "Import size exceeds addressable storage";
+    }
+    return false;
+#endif
+}
+
+bool scaledPosition(f64 x, f64 y, f64 z, f64 scale, Vec3f& out) {
+    const f64 sx = x * scale, sy = y * scale, sz = z * scale;
+    const f64 max = std::numeric_limits<f32>::max();
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz) ||
+        std::abs(sx) > max || std::abs(sy) > max || std::abs(sz) > max) return false;
+    out = {static_cast<f32>(sx), static_cast<f32>(sy), static_cast<f32>(sz)};
+    return true;
+}
+
+// Keep companion names relative, deterministic and separate from user paths.
+std::string objTextureName(const TextureAssetRecord& asset, size_t index, std::string_view mtlName) {
+    std::string ext = pathToUtf8(pathFromUtf8(asset.path).extension());
+    const auto& b = asset.encodedBytes;
+    if (b.size() >= 8 && b[0] == 137 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') ext = ".png";
+    else if (b.size() >= 3 && b[0] == 255 && b[1] == 216 && b[2] == 255) ext = ".jpg";
+    else if (b.size() >= 12 && std::memcmp(b.data(), "RIFF", 4) == 0 && std::memcmp(b.data()+8, "WEBP", 4) == 0) ext = ".webp";
+    else if (b.size() >= 2 && b[0] == 'B' && b[1] == 'M') ext = ".bmp";
+    if (ext.empty() || ext.size() > 8 || ext.find_first_not_of(".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos) ext = ".bin";
+    return pathToUtf8(pathFromUtf8(std::string(mtlName)).stem()) + "_texture_" + std::to_string(index) + ext;
+}
+
+constexpr const char* objMapKeys[kMapSlotCount] = {"map_Kd", "map_d", "map_Ke", "map_ORM", "map_Pr", "map_Pm", "norm", "map_AO"};
+
 bool readFileAllBytes(const std::filesystem::path& path, std::vector<u8>& out, std::string* err) {
+    const bool success = checkedImport([&]() -> bool {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
         if (err) *err = "Failed to open file: " + pathToUtf8(path);
@@ -25,10 +104,24 @@ bool readFileAllBytes(const std::filesystem::path& path, std::vector<u8>& out, s
         if (err) *err = "Failed to read file size";
         return false;
     }
-    out.resize(static_cast<size_t>(sz));
+    const u64 byteCount = static_cast<u64>(static_cast<std::streamoff>(sz));
+    if (byteCount > std::numeric_limits<size_t>::max() ||
+        byteCount > static_cast<u64>(std::numeric_limits<std::streamsize>::max()) ||
+        byteCount > out.max_size()) {
+        if (err) *err = "File size exceeds addressable storage";
+        return false;
+    }
+    out.resize(static_cast<size_t>(byteCount));
     f.seekg(0, std::ios::beg);
-    if (sz > 0) f.read(reinterpret_cast<char*>(out.data()), sz);
+    if (byteCount > 0 && !f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()))) {
+        if (err) *err = "Truncated file read";
+        out.clear();
+        return false;
+    }
     return true;
+    }, err);
+    if (!success) out.clear();
+    return success;
 }
 
 bool writeFileAllBytes(const std::filesystem::path& path, std::span<const u8> bytes, std::string* err) {
@@ -109,6 +202,7 @@ bool parseMtlFile(const std::filesystem::path& mtlPath,
     auto flush = [&]() {
         if (!hasCur || curName.empty()) return;
         curMat.name = curName;
+        curMat.uid = nextImportGuid();
         const u32 idx = scene.addMaterial(curMat);
         outMatByName[curName] = idx;
         ++outAddedMats;
@@ -145,6 +239,28 @@ bool parseMtlFile(const std::filesystem::path& mtlPath,
         } else if (hasCur && tok == "Ni") {
             f64 ni = 1.5;
             if (iss >> ni) curMat.ior = std::clamp(ni, 1.0, 4.0);
+        } else if (hasCur) {
+            for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+                if (tok != objMapKeys[slot] && !(slot == kMapNormal && (tok == "map_Bump" || tok == "bump"))) continue;
+                std::string rel;
+                std::getline(iss >> std::ws, rel);
+                while (!rel.empty() && (rel.back() == '\r' || rel.back() == ' ')) rel.pop_back();
+                // A plain map path is lossless; unsupported MTL map options are not filenames.
+                if (rel.empty() || rel.front() == '-') break;
+                if (rel.size() >= 2 && rel.front() == '"' && rel.back() == '"') rel = rel.substr(1, rel.size() - 2);
+                TextureAssetRecord asset{};
+                asset.uid = nextImportGuid();
+                asset.path = rel;
+                // A missing external image is still an authored map reference.
+                // Keep its URI and binding, while available companions become
+                // bytes-backed assets independent of the MTL location.
+                if (!readFileAllBytes(mtlPath.parent_path() / pathFromUtf8(rel), asset.encodedBytes, nullptr))
+                    asset.encodedBytes.clear();
+                const u32 ai = scene.addTextureAsset(std::move(asset));
+                curMat.mapAssets[slot] = ai;
+                curMat.mapGuids[slot] = scene.textureAssets()[ai].uid;
+                break;
+            }
         }
     }
     flush();
@@ -166,7 +282,9 @@ bool importStlBytes(std::span<const u8> bytes,
                     bool merge,
                     f64 mmToSceneScale,
                     std::string* outError) {
+    return checkedImport([&]() -> bool {
     outResult = MeshImportResult{};
+    if (!std::isfinite(mmToSceneScale)) { if (outError) *outError = "Non-finite STL scale"; return false; }
     if (bytes.size() < 15) {
         if (outError) *outError = "STL buffer too small";
         return false;
@@ -189,11 +307,8 @@ bool importStlBytes(std::span<const u8> bytes,
 
     auto addWeldedVert = [&](f32 sx, f32 sy, f32 sz) -> u32 {
         // Frame contract: STL Z-up -> Frame Y-up: (x, y, z)_stl -> (x, z, -y)_frame
-        const Vec3f p{
-            static_cast<f32>(static_cast<f64>(sx) * mmToSceneScale),
-            static_cast<f32>(static_cast<f64>(sz) * mmToSceneScale),
-            static_cast<f32>(static_cast<f64>(-sy) * mmToSceneScale)
-        };
+        Vec3f p{};
+        if (!scaledPosition(sx, sz, -sy, mmToSceneScale, p) || cm.positions.size() >= kInvalidU32) return kInvalidU32;
         const ExactVec3Key key = makeExactPosKey(p);
         auto [it, inserted] = vertWeld.emplace(key, static_cast<u32>(cm.positions.size()));
         if (inserted) cm.positions.push_back(p);
@@ -212,42 +327,51 @@ bool importStlBytes(std::span<const u8> bytes,
             ptr += 50;
             bool finite = true;
             for (f32 f : v) if (!std::isfinite(f)) { finite = false; break; }
-            if (!finite) continue;
+            if (!finite) { if (outError) *outError = "Non-finite STL vertex"; return false; }
             const u32 i0 = addWeldedVert(v[0], v[1], v[2]);
             const u32 i1 = addWeldedVert(v[3], v[4], v[5]);
             const u32 i2 = addWeldedVert(v[6], v[7], v[8]);
+            if (i0 == kInvalidU32 || i1 == kInvalidU32 || i2 == kInvalidU32) {
+                if (outError) *outError = "STL coordinate or index exceeds storage range";
+                return false;
+            }
             if (i0 == i1 || i1 == i2 || i2 == i0) continue;
             cm.indices.push_back(i0);
             cm.indices.push_back(i1);
             cm.indices.push_back(i2);
         }
     } else {
-        // ASCII STL parser
-        std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        std::istringstream iss(text);
-        std::string tok;
-        u32 triVerts[3]{};
-        u32 vc = 0;
+        // A facet is published only after its complete grammar has been read.
+        std::istringstream iss(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        std::string tok, tail;
+        auto token = [&](std::string_view expected) { return (iss >> tok) && tok == expected; };
+        auto malformed = [&]() { if (outError) *outError = "Malformed or truncated ASCII STL"; return false; };
+        bool haveSolid = false;
         while (iss >> tok) {
-            if (tok == "vertex") {
-                f32 x = 0.0f, y = 0.0f, z = 0.0f;
-                if (iss >> x >> y >> z) {
-                    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
-                        triVerts[vc++] = addWeldedVert(x, y, z);
-                        if (vc == 3) {
-                            if (triVerts[0] != triVerts[1] && triVerts[1] != triVerts[2] && triVerts[2] != triVerts[0]) {
-                                cm.indices.push_back(triVerts[0]);
-                                cm.indices.push_back(triVerts[1]);
-                                cm.indices.push_back(triVerts[2]);
-                            }
-                            vc = 0;
-                        }
-                    }
+            if (tok != "solid") return malformed();
+            haveSolid = true;
+            std::getline(iss, tail);
+            bool ended = false;
+            while (iss >> tok) {
+                if (tok == "endsolid") { std::getline(iss, tail); ended = true; break; }
+                if (tok != "facet" || !token("normal")) return malformed();
+                f64 nx, ny, nz;
+                if (!(iss >> nx >> ny >> nz) || !token("outer") || !token("loop")) return malformed();
+                u32 tri[3]{};
+                for (u32 c = 0; c < 3; ++c) {
+                    f32 x, y, z;
+                    if (!token("vertex") || !(iss >> x >> y >> z) ||
+                        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return malformed();
+                    tri[c] = addWeldedVert(x, y, z);
+                    if (tri[c] == kInvalidU32) return malformed();
                 }
-            } else if (tok == "endloop" || tok == "endfacet") {
-                vc = 0;
+                if (!token("endloop") || !token("endfacet")) return malformed();
+                if (tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2])
+                    cm.indices.insert(cm.indices.end(), tri, tri + 3);
             }
+            if (!ended) return malformed();
         }
+        if (!haveSolid) return malformed();
     }
 
     if (cm.indices.size() < 3) {
@@ -258,6 +382,10 @@ bool importStlBytes(std::span<const u8> bytes,
     cm.creaseAngleDeg = 44.0f;
     cm.computeCreaseNormals();
     cm.recomputeBounds();
+    if (!finiteImportMeshMetrics(cm)) {
+        if (outError) *outError = "STL normals or bounds exceed finite geometry range";
+        return false;
+    }
 
     if (!merge) {
         scene.clear();
@@ -270,6 +398,7 @@ bool importStlBytes(std::span<const u8> bytes,
     meshes.push_back(std::move(cm));
 
     EntityCreateDesc desc{};
+    desc.guid        = nextImportGuid();
     desc.name        = meshes[meshIdx].name;
     desc.kind        = EntityKind::Mesh;
     desc.meshIndex   = meshIdx;
@@ -283,6 +412,7 @@ bool importStlBytes(std::span<const u8> bytes,
     outResult.rootEntities.push_back(eid);
     outResult.worldBounds = box;
     return true;
+    }, outError);
 }
 
 bool loadStlFile(const std::filesystem::path& path,
@@ -362,7 +492,7 @@ bool saveStlFile(const std::filesystem::path& path,
 // Wavefront OBJ (+ optional .mtl) Import / Export
 // =============================================================================
 
-bool importObjBytes(std::span<const u8> bytes,
+static bool importObjBytesImpl(std::span<const u8> bytes,
                     const std::string& baseName,
                     const std::filesystem::path& searchDir,
                     SceneStore& scene,
@@ -371,17 +501,18 @@ bool importObjBytes(std::span<const u8> bytes,
                     MeshImportResult& outResult,
                     bool merge,
                     f64 mmToSceneScale,
-                    std::string* outError) {
+                    std::string* outError,
+                    size_t meshBase) {
     outResult = MeshImportResult{};
     if (bytes.empty()) {
         if (outError) *outError = "OBJ buffer is empty";
         return false;
     }
 
-    if (!merge) {
-        scene.clear();
-        meshes.clear();
-    }
+    if (!std::isfinite(mmToSceneScale)) { if (outError) *outError = "Non-finite OBJ scale"; return false; }
+    auto malformed = [&](const char* reason) { if (outError) *outError = reason; return false; };
+    std::vector<std::filesystem::path> mtlPaths;
+    size_t normalCount = 0;
 
     std::vector<Vec3f> allPos;
     std::vector<Vec2f> allUv;
@@ -406,8 +537,9 @@ bool importObjBytes(std::span<const u8> bytes,
 
     auto resolveIndex = [](i64 raw, size_t count) -> u32 {
         if (raw > 0) {
-            const size_t idx = static_cast<size_t>(raw - 1);
-            return idx < count ? static_cast<u32>(idx) : kInvalidU32;
+            // Validate before narrowing: size_t is only 32 bits in WASM.
+            if (static_cast<u64>(raw) > count) return kInvalidU32;
+            return static_cast<u32>(raw - 1);
         }
         if (raw < 0) {
             const i64 idx = static_cast<i64>(count) + raw;
@@ -418,6 +550,23 @@ bool importObjBytes(std::span<const u8> bytes,
 
     while (std::getline(stream, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        // Wavefront exporters such as Rhino split long faces with an explicit
+        // backslash-newline. Validate the complete logical record together.
+        auto stripContinuation = [](std::string& part) {
+            const size_t last = part.find_last_not_of(" \t\r");
+            if (last == std::string::npos || part[last] != '\\' || part.find('#') != std::string::npos) return false;
+            part.resize(last);
+            return true;
+        };
+        bool continued = stripContinuation(line);
+        while (continued) {
+            std::string continuation;
+            if (!std::getline(stream, continuation)) return malformed("Truncated OBJ line continuation");
+            if (!continuation.empty() && continuation.back() == '\r') continuation.pop_back();
+            continued = stripContinuation(continuation);
+            line.push_back(' ');
+            line += continuation;
+        }
         size_t first = line.find_first_not_of(" \t");
         if (first == std::string::npos || line[first] == '#') continue;
 
@@ -427,22 +576,27 @@ bool importObjBytes(std::span<const u8> bytes,
 
         if (tok == "v") {
             f64 x = 0, y = 0, z = 0;
-            if (iss >> x >> y >> z) {
-                allPos.push_back({
-                    static_cast<f32>(x * mmToSceneScale),
-                    static_cast<f32>(y * mmToSceneScale),
-                    static_cast<f32>(z * mmToSceneScale)
-                });
-            }
+            if (!(iss >> x >> y >> z)) return malformed("Invalid OBJ vertex");
+            Vec3f p{};
+            if (!scaledPosition(x, y, z, mmToSceneScale, p) || allPos.size() >= kInvalidU32) return malformed("OBJ vertex exceeds finite storage range");
+            allPos.push_back(p);
         } else if (tok == "vt") {
             f32 u = 0, v = 0;
-            if (iss >> u >> v) allUv.push_back({u, 1.0f - v}); // Flip V to Frame/DX top-left convention
+            if (!(iss >> u)) return malformed("Invalid OBJ texture coordinate");
+            iss >> std::ws;
+            if (iss.peek() != std::char_traits<char>::eof() && iss.peek() != '#' && !(iss >> v)) return malformed("Invalid OBJ texture coordinate");
+            if (!std::isfinite(u) || !std::isfinite(v) || allUv.size() >= kInvalidU32) return malformed("Non-finite OBJ texture coordinate");
+            allUv.push_back({u, 1.0f - v});
+        } else if (tok == "vn") {
+            f64 x, y, z;
+            if (!(iss >> x >> y >> z) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || normalCount >= kInvalidU32) return malformed("Invalid OBJ normal");
+            ++normalCount;
         } else if (tok == "mtllib" && !searchDir.empty()) {
 #ifndef __EMSCRIPTEN__
             std::string mtlRel;
             std::getline(iss >> std::ws, mtlRel);
             if (!mtlRel.empty()) {
-                parseMtlFile(searchDir / pathFromUtf8(mtlRel), scene, matByName, addedMats);
+                mtlPaths.push_back(searchDir / pathFromUtf8(mtlRel));
             }
 #endif
         } else if (tok == "usemtl") {
@@ -461,22 +615,35 @@ bool importObjBytes(std::span<const u8> bytes,
             std::vector<u32> polyT;
             std::string corner;
             while (iss >> corner) {
-                i64 vi = 0, ti = 0;
+                if (!corner.empty() && corner[0] == '#') break;
+                auto parseIndex = [](std::string_view v, i64& out) {
+                    if (!v.empty() && v.front() == '+') v.remove_prefix(1);
+                    if (v.empty()) return false;
+                    const auto r = std::from_chars(v.data(), v.data()+v.size(), out);
+                    return r.ec == std::errc{} && r.ptr == v.data()+v.size() && out != 0;
+                };
+                i64 vi = 0, ti = 0, ni = 0;
                 const size_t s1 = corner.find('/');
-                if (s1 == std::string::npos) {
-                    vi = std::strtoll(corner.c_str(), nullptr, 10);
-                } else {
-                    vi = std::strtoll(corner.substr(0, s1).c_str(), nullptr, 10);
-                    const size_t s2 = corner.find('/', s1 + 1);
-                    const std::string tSub = (s2 == std::string::npos) ? corner.substr(s1 + 1) : corner.substr(s1 + 1, s2 - s1 - 1);
-                    if (!tSub.empty()) ti = std::strtoll(tSub.c_str(), nullptr, 10);
+                const size_t s2 = s1 == std::string::npos ? std::string::npos : corner.find('/', s1 + 1);
+                if (!parseIndex(std::string_view(corner).substr(0, s1), vi)) return malformed("Invalid OBJ vertex index");
+                u32 rt = kInvalidU32;
+                if (s1 != std::string::npos) {
+                    const auto uv = std::string_view(corner).substr(s1 + 1, s2 == std::string::npos ? s2 : s2-s1-1);
+                    if (!uv.empty()) {
+                        if (!parseIndex(uv, ti) || (rt = resolveIndex(ti, allUv.size())) == kInvalidU32) return malformed("OBJ UV index out of range");
+                    } else if (s2 == std::string::npos) return malformed("Incomplete OBJ corner");
+                    // Some exporters spell absent optional fields as v// or
+                    // v/vt/. Only a supplied normal index needs a record.
+                    if (s2 != std::string::npos && s2 + 1 < corner.size() &&
+                        (!parseIndex(std::string_view(corner).substr(s2+1), ni) || resolveIndex(ni, normalCount) == kInvalidU32))
+                        return malformed("OBJ normal index out of range");
                 }
                 const u32 rp = resolveIndex(vi, allPos.size());
-                if (rp == kInvalidU32) continue;
-                const u32 rt = (ti != 0) ? resolveIndex(ti, allUv.size()) : kInvalidU32;
+                if (rp == kInvalidU32) return malformed("OBJ vertex index out of range");
                 polyP.push_back(rp);
                 polyT.push_back(rt);
             }
+            if (polyP.size() < 3) return malformed("OBJ face has fewer than three corners");
             if (polyP.size() >= 3) {
                 auto& part = parts.back();
                 for (size_t k = 1; k + 1 < polyP.size(); ++k) {
@@ -494,6 +661,12 @@ bool importObjBytes(std::span<const u8> bytes,
             }
         }
     }
+
+    if (std::none_of(parts.begin(), parts.end(), [](const ObjPart& p) { return p.posIdx.size() >= 3; }))
+        return malformed("OBJ contains no valid geometry");
+    // Parsing/validation above never mutates the loaded document.
+    if (!merge) { scene.clear(); meshes.clear(); }
+    for (const auto& path : mtlPaths) parseMtlFile(path, scene, matByName, addedMats);
 
     HistoryEntry mergeHist{};
     mergeHist.label = "Import OBJ";
@@ -553,15 +726,18 @@ bool importObjBytes(std::span<const u8> bytes,
         cm.creaseAngleDeg = 44.0f;
         cm.computeCreaseNormals(part.hasAnyUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
         cm.recomputeBounds();
+        if (!finiteImportMeshMetrics(cm)) return malformed("OBJ normals or bounds exceed finite geometry range");
 
-        const u32 meshIdx = static_cast<u32>(meshes.size());
+        if (meshes.size() >= kInvalidU32 - meshBase) return malformed("Too many imported OBJ meshes");
+        const u32 meshIdx = static_cast<u32>(meshBase + meshes.size());
         const BoundingSphere4f sph = cm.sphere;
         outResult.worldBounds.expand(cm.bounds.min);
         outResult.worldBounds.expand(cm.bounds.max);
         meshes.push_back(std::move(cm));
 
         EntityCreateDesc desc{};
-        desc.name        = meshes[meshIdx].name;
+        desc.guid        = nextImportGuid();
+        desc.name        = meshes.back().name;
         desc.kind        = EntityKind::Mesh;
         desc.meshIndex   = meshIdx;
         desc.materialId  = baseMatId;
@@ -585,6 +761,49 @@ bool importObjBytes(std::span<const u8> bytes,
     scene.evaluateHierarchy(jobs);
     outResult.importedMaterials = addedMats;
     return true;
+}
+
+bool importObjBytes(std::span<const u8> bytes,
+                    const std::string& baseName,
+                    const std::filesystem::path& searchDir,
+                    SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes,
+                    JobSystem& jobs,
+                    MeshImportResult& outResult,
+                    bool merge,
+                    f64 mmToSceneScale,
+                    std::string* outError) {
+    outResult = {};
+    if (outError) outError->clear();
+    return checkedImport([&]() -> bool {
+        // Stage authoring and new geometry; existing polygon buffers are never
+        // copied or changed before every imported part has passed validation.
+        SceneStore staged = scene;
+        staged.setCanonicalMeshesRef(nullptr);
+        staged.setSurfaceClonerMeshes({});
+        std::vector<CanonicalMesh> importedMeshes;
+        MeshImportResult importedResult{};
+        const size_t meshBase = merge ? meshes.size() : 0;
+        if (meshBase >= kInvalidU32) {
+            if (outError) *outError = "Too many OBJ destination meshes";
+            return false;
+        }
+        if (!importObjBytesImpl(bytes, baseName, searchDir, staged, importedMeshes, jobs,
+                                importedResult, merge, mmToSceneScale, outError, meshBase)) return false;
+        if (merge) {
+            if (importedMeshes.size() > meshes.max_size() - meshes.size()) {
+                if (outError) *outError = "OBJ mesh array exceeds addressable storage";
+                return false;
+            }
+            meshes.reserve(meshes.size() + importedMeshes.size());
+            for (auto& mesh : importedMeshes) meshes.push_back(std::move(mesh));
+        } else meshes = std::move(importedMeshes);
+        scene = std::move(staged);
+        scene.setCanonicalMeshesRef(&meshes);
+        scene.setSurfaceClonerMeshes(meshes);
+        outResult = std::move(importedResult);
+        return true;
+    }, outError);
 }
 
 bool loadObjFile(const std::filesystem::path& path,
@@ -630,11 +849,13 @@ bool exportSceneToObjText(const SceneStore& scene,
     }
 
     std::ostringstream obj;
+    obj << std::setprecision(std::numeric_limits<f64>::max_digits10);
     obj << "# Frame Native OBJ Export (mm)\n";
     if (!mtlFileName.empty()) obj << "mtllib " << mtlFileName << "\n";
 
     if (outMtlText) {
         std::ostringstream mtl;
+        mtl << std::setprecision(std::numeric_limits<f64>::max_digits10);
         mtl << "# Frame Native MTL Export\n";
         for (size_t i = 0; i < scene.materials().size(); ++i) {
             const auto& m = scene.materials()[i];
@@ -644,7 +865,17 @@ bool exportSceneToObjText(const SceneStore& scene,
             mtl << "d " << (1.0 - std::clamp(m.opac * 0.01, 0.0, 1.0)) << "\n";
             mtl << "Pr " << (m.rough * 0.01) << "\n";
             mtl << "Pm " << (m.metal * 0.01) << "\n";
-            mtl << "Ni " << m.ior << "\n\n";
+            mtl << "Ni " << m.ior << "\n";
+            for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+                const u32 assetId = m.mapAssets[slot];
+                if (assetId < scene.textureAssets().size()) {
+                    const auto& asset = scene.textureAssets()[assetId];
+                    const std::string path = asset.encodedBytes.empty() || mtlFileName.empty()
+                        ? asset.path : objTextureName(asset, assetId, mtlFileName);
+                    if (!path.empty()) mtl << objMapKeys[slot] << ' ' << path << "\n";
+                }
+            }
+            mtl << "\n";
         }
         *outMtlText = mtl.str();
     }
@@ -747,7 +978,17 @@ bool saveObjFile(const std::filesystem::path& path,
         return false;
     }
     if (hasMats && !mtlText.empty()) {
-        writeFileAllBytes(mtlPath, {reinterpret_cast<const u8*>(mtlText.data()), mtlText.size()}, nullptr);
+        std::vector<bool> written(scene.textureAssets().size(), false);
+        for (const auto& mat : scene.materials()) for (u32 ai : mat.mapAssets) {
+            if (ai >= scene.textureAssets().size() || written[ai]) continue;
+            const auto& asset = scene.textureAssets()[ai];
+            written[ai] = true;
+            // OBJ/MTL permits unresolved external maps. Only embedded images
+            // need generated companions; path-only maps remain external URIs.
+            if (asset.encodedBytes.empty()) continue;
+            if (!writeFileAllBytes(path.parent_path() / pathFromUtf8(objTextureName(asset, ai, pathToUtf8(mtlPath.filename()))), asset.encodedBytes, outError)) return false;
+        }
+        if (!writeFileAllBytes(mtlPath, {reinterpret_cast<const u8*>(mtlText.data()), mtlText.size()}, outError)) return false;
     }
     return writeFileAllBytes(path, {reinterpret_cast<const u8*>(objText.data()), objText.size()}, outError);
 }

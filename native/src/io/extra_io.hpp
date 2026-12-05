@@ -6,6 +6,7 @@
 #include "geometry/canonical_mesh.hpp"
 #include "io/mesh_io.hpp"
 #include "scene/scene_store.hpp"
+#include "scene/viewport_camera.hpp"
 
 #include <filesystem>
 #include <span>
@@ -62,9 +63,15 @@ bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
 bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                                 std::vector<u8>& outBytes);
 
-// Standalone self-contained interactive 3D HTML Player export!
+// Packages the matching application source, HASH and required local resources.
+// Pass the saved Perspective camera; SceneStore does not own viewport poses.
+// Missing source/resources return false, never a partial geometry-only player.
 bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                                   std::vector<u8>& outBytes, const std::string& title = "Frame Scene");
+bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                  std::vector<u8>& outBytes, const std::string& title,
+                                  const ViewportCamera* perspectiveCamera,
+                                  std::string* outError = nullptr);
 
 // File path convenience wrappers (auto-dispatching by extension for .ply/.vtk/.3mf/.svg/.dxf/.step/.gltf/.html)
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
