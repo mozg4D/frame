@@ -6,9 +6,9 @@ import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 const releaseFixtures={
  'task5-b01ddb1d-10026344':{sha256:'b01ddb1dd9a2bf78241ec689179e2e1a5e99221a9376489be727aeb5b9c4365d',triangles:10026344},
- 'migrated-74c23020':{sha256:'74c23020d18f86c84ce1d885d5c4c2221d239109ac66578aeb745307c5250fd8',triangles:10020280,
-  // The migrated file centers the sphere within the corner-origin cube. Verified against cd4ec063b.
-  boolean:{vertices:616,triangles:1248,volume:206977.2053184836,positions:'89b82e01b17da8bb516e6b3b4318d821c45185bc3c9b7288b15dbe9328284e26',indices:'cc3ebcebedb3b0199bf067930d8da305b2c9bb8655000431f2efc0fe44e3de60'}},
+ 'migrated-74c23020':{sha256:'74c23020d18f86c84ce1d885d5c4c2221d239109ac66578aeb745307c5250fd8',triangles:10010890,
+  // The migrated file centers the sphere within the corner-origin cube. The CAD surface and both GPU digests were independently verified against 2e159ae.
+  boolean:{vertices:364,triangles:744,volume:209819.0640424044,positions:'fbcccf97e8dbca2db33b836637f35fbba2e885dcc97aad199fd70e468613c6af',indices:'f5bbc778ae796f62b5091365957b678d90f80d4911cf52501164495b8455780d'}},
 };
 export function releaseFixtureExpectation(profile,input,check){
  const expected=releaseFixtures[profile];

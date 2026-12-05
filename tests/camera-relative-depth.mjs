@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
-import {cameraShaderOrderChecks} from './camera-shader-order.mjs';
+import {cameraShaderOrderChecks,viewportShaderModules} from './camera-shader-order.mjs';
 const f=Math.fround,sha=s=>createHash('sha256').update(s).digest('hex'),N=2**24-1;
 const helper='fn frameCameraRelative(rotation:mat4x4f)->mat4x4f{var relative=rotation;relative[3].z=rotation[3].z-3.2;return relative;}\n';
 const extract=(s,name,next)=>s.slice(s.indexOf('    function '+name+'('),s.indexOf('    function '+next+'('));
@@ -27,8 +27,23 @@ export async function cameraRelativeDepthChecks(root=new URL('../',import.meta.u
  const test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(error){checks.push({name,pass:false,error:error.stack});}};
  test('Shared helper is exact affine reordering, with no bias or comparator change',()=>{assert.equal(html.match(/const CAMERA_RELATIVE_WGSL=`([\s\S]*?)`;/)?.[1],helper);assert.ok(html.includes('get cameraWGSL(){return window.frameEngine.pluginCameraWGSL;}'));assert.ok(html.includes('pluginCameraWGSL:CAMERA_RELATIVE_WGSL'));assert.equal((html.match(/\$\{CAMERA_RELATIVE_WGSL\}/g)||[]).length,10);assert.ok(html.includes("code:CAMERA_RELATIVE_WGSL+uniform+`"));});
  test('Every direct core point projection and both inverse world reconstructions use the helper',()=>{assert.equal((html.match(/frameCameraRelative\((?:params|camera|c)\.rotation\)\s*\*\s*vec4f/g)||[]).length,19);assert.equal((html.match(/input\.viewPosition\.z\)-frameCameraRelative\(params\.rotation\)\[3\]\.xyz/g)||[]).length,2);assert.ok(html.includes('out.viewPosition = vec3f(viewXY, z);'));assert.ok(html.includes('let z = p.z;'));assert.ok(!/(?:let (?:depth|z)=3\.2-[pq]\.z|input\.viewPosition\.z\+3\.2)/.test(html));assert.ok(html.includes('(params.rotation * vec4f(worldNormal, 0.0)).xyz'));});
- function pluginContract(p,s){const count=p.startsWith('atomic')||p.startsWith('3d-printer')?2:1;assert.equal((s.match(/frameCameraRelative\((?:camera|query)\.rotation\)\s*\*\s*vec4f/g)||[]).length,count,p);assert.ok(s.includes('context.viewport.cameraWGSL'),p);assert.ok(!/3\.2-(?:[pq]|point)\.z|3\.2-\(eye\+t\*direction\)\.z/.test(s),p);}
- test('Selected plugin projectors opt into identical helper, and missing-consumer negatives are rejected',()=>{for(const [p,s]of Object.entries(plugins)){pluginContract(p,s);assert.throws(()=>pluginContract(p,s.replace(/frameCameraRelative\(((?:camera|query)\.rotation)\)/,'$1')));}});
+ function pluginContract(name,source,expected){
+  assert.equal((source.match(/frameCameraRelative\((?:camera|query)\.rotation\)\s*\*\s*vec4f/g)||[]).length,expected,name);
+  assert.ok(!/3\.2-(?:[pq]|point)\.z|3\.2-\(eye\+t\*direction\)\.z/.test(source),name);
+ }
+ test('Selected plugin projectors opt into identical helper, and missing-consumer negatives are rejected',()=>{
+  for(const [path,source] of Object.entries(plugins)){
+   assert.ok(source.includes('context.viewport.cameraWGSL'),path);
+   const modules=viewportShaderModules(path,source,helper);
+   for(const module of modules)assert.ok(module.code.includes(helper.trim()),module.name);
+   const inputs=modules.length?modules:[{name:path,code:source}];
+   for(const {name,code} of inputs){
+    const count=path.startsWith('atomic')||path.startsWith('3d-printer')?2:1;
+    pluginContract(name,code,count);
+    assert.throws(()=>pluginContract(name,code.replace(/frameCameraRelative\(((?:camera|query)\.rotation)\)(?=\s*\*\s*vec4f)/,'$1'),count));
+   }
+  }
+ });
  test('Atomic render/query rays and core inverse reconstruction use the same relative origin',()=>{const s=plugins['atomic/plugin.js'];for(const text of ['eye=vec3f(-camera.viewport.zw,0.)','-camera.clip.x);direction','eye-frameCameraRelative(camera.rotation)[3].xyz','let depth=-point.z','eye=vec3f(-query.viewport.zw,0.)','-query.clip.x);direction','eye-frameCameraRelative(query.rotation)[3].xyz','(centerDepth+eye.z)/max(.00001,-direction.z)','let hitDepth=-(eye+t*direction).z'])assert.ok(s.includes(text),text);assert.ok(s.includes('new Float32Array(80);data.set(view.camera,0);data.set(D.world(w.hash),36)'));assert.ok(s.includes('size:320,usage:GPUBufferUsage.UNIFORM'));});
  test('Public144 bytes and native camera convention remain unchanged, including appended Atomic query offsets',()=>{const body=extract(html,'cameraUniform','orthoGridData');assert.ok(body.includes('return new Float32Array([...x,0,...y,0,...z,0,...orbitOffset,1'));assert.ok(html.includes('size: 144, usage: GPUBufferUsage.UNIFORM'));assert.ok(html.includes('device.queue.writeBuffer(r.uniform,140,new Float32Array([surfaceCurrent?1:0]))'));const e=fixture(html,{orbitOffset:[.1,-.2,3.2-.05*.011547005383792516]});const u=Array.from(e.cameraUniform(744,760));assert.equal(u.length,36);assert.equal(u[14],f(e.orbitOffset[2]));assert.deepEqual(u.slice(3,16).filter((v,i)=>[0,4,8,12].includes(i)),[0,0,0,1]);});
  const e=fixture(html);e.orbitOffset[2]=3.2-.05*e.scene.scale;

@@ -60,8 +60,35 @@ export async function zooPerformanceChecks(page,metadata,{phase='all',frames=16,
  const measure=async(name,fn)=>{const started=performance.now();let completed=false;try{const value=await fn();completed=true;return value;}finally{const ms=performance.now()-started;report.operations.push({name,ms,completed});if(ms>=1000)console.log('[zoo] '+name+' '+(completed?'completed':'interrupted')+' '+Math.round(ms)+' ms');await onProgress(report);}};
  const state=()=>call('scene.inspect');
  const get=async hash=>(await state()).objects.find(n=>n.hash===hash);
- const captureAffineResources=(label,hash)=>page.evaluate(({label,hash})=>{const refs=new Map();for(const m of frameEngine.scene.meshes)if(label==='sceneRoot'||m.hashId===hash){let row=refs.get(m.hashId);if(!row)refs.set(m.hashId,row=[]);row.push([m.positions,m.indices]);}window.__zooAffineResources=refs;},{label,hash});
- const verifyAffineResources=async name=>{const resources=await page.evaluate(()=>{const refs=window.__zooAffineResources,current=new Map();for(const m of frameEngine.scene.meshes)if(refs.has(m.hashId)){let row=current.get(m.hashId);if(!row)current.set(m.hashId,row=[]);row.push(m);}const changed=[];for(const [hash,rows]of refs)if(rows.length!==(current.get(hash)?.length||0)||rows.some(([positions,indices])=>!current.get(hash)?.some(m=>m.positions===positions&&m.indices===indices)))changed.push(hash);window.__zooAffineResources=null;return {owners:refs.size,changed:changed.slice(0,20),changedCount:changed.length};});check(name+' preserves canonical geometry resources',resources.owners>0&&!resources.changedCount,resources);};
+ const affineResources=(target=null)=>page.evaluate(target=>{
+  const saved=window.__zooAffineResources;
+  const all=target?target.label==='sceneRoot':saved.all,hash=target?target.hash:saved.hash;
+  const current=new Map();
+  for(const mesh of frameEngine.scene.meshes){
+   if(!all&&mesh.hashId!==hash)continue;
+   let source=mesh;while(source.replicaSource)source=source.replicaSource;
+   const patch=source.fastPatch,full=patch?.lods.get(patch.fullLod);
+   if(patch&&!full)throw Error('Missing canonical patch LOD for '+mesh.hashId);
+   if(patch&&![...patch.lods.values()].some(tier=>tier.positions===mesh.positions&&tier.indices===mesh.indices))throw Error('Occurrence has no matching patch display buffers for '+mesh.hashId);
+   const geometry=full||mesh;
+   let rows=current.get(mesh.hashId);if(!rows)current.set(mesh.hashId,rows=[]);
+   rows.push([geometry.positions,geometry.indices]);
+  }
+  if(target){window.__zooAffineResources={all,hash,refs:current};return;}
+  const changed=[];
+  for(const owner of new Set([...saved.refs.keys(),...current.keys()])){
+   const before=saved.refs.get(owner)||[],after=current.get(owner)||[];
+   if(before.length!==after.length||before.some(([positions,indices])=>{
+    const index=after.findIndex(pair=>pair[0]===positions&&pair[1]===indices);
+    if(index<0)return true;
+    after.splice(index,1);return false;
+   }))changed.push(owner);
+  }
+  window.__zooAffineResources=null;
+  return {owners:saved.refs.size,changed:changed.slice(0,20),changedCount:changed.length};
+ },target);
+ const captureAffineResources=(label,hash)=>affineResources({label,hash});
+ const verifyAffineResources=async name=>{const resources=await affineResources();check(name+' preserves canonical geometry resources',resources.owners>0&&!resources.changedCount,resources);};
  const history=action=>measure('history.'+action,()=>call('edit.history',{action}));
  const settleGPU=()=>page.evaluate(()=>frameEngine.renderer.device.queue.onSubmittedWorkDone());
  const frameSample=async(name,count=frames)=>{

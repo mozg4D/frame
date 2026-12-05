@@ -278,16 +278,17 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
   }
   add('formats/transfer-chunks-release','formats',async()=>{
     await mesh();const exported=await call('scene.export',{format:'hash',includeData:true,transfer:true}),expected=decode64(exported.base64),parts=[];
-    check('transfer exposes an addressable id',typeof exported.id==='string'&&exported.id.length>0,exported);
+    const id=exported.transfer?.id ?? exported.id;
+    check('transfer exposes an addressable id',typeof id==='string'&&id.length>0,exported);
     for(let offset=0;offset<expected.length;){
-      const chunk=await call('scene.export.read',{id:exported.id,offset,length:31});
+      const chunk=await call('scene.export.read',{id,offset,length:31});
       check('transfer chunk offset and byte count advance exactly',chunk.offset===offset&&chunk.nextOffset>offset&&chunk.nextOffset<=expected.length&&chunk.bytes===chunk.nextOffset-offset,chunk);
       parts.push(...decode64(chunk.base64));offset=chunk.nextOffset;
     }
     check('chunk assembly is byte-for-byte identical to export',parts.length===expected.length&&parts.every((b,i)=>b===expected[i]));
-    await rejected('scene.export.read',{id:exported.id,offset:expected.length+1,length:1});
-    await call('scene.export.release',{id:exported.id});await rejected('scene.export.read',{id:exported.id,offset:0,length:1});
-    await call('scene.export.release',{id:exported.id});
+    await rejected('scene.export.read',{id,offset:expected.length+1,length:1});
+    await call('scene.export.release',{id});await rejected('scene.export.read',{id,offset:0,length:1});
+    await call('scene.export.release',{id});
   });
 
   for(const generator of ['extrude','lathe','sweep'])for(const profileType of ['square','circle'])for(const nested of [false,true]){
@@ -396,13 +397,15 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
   for(const ownerKind of ['scene','object']){
     add('author-data/CAS-history/'+ownerKind,'author-data',async()=>{
       const owner=ownerKind==='scene'?'scene':(await create('group','Records')).hash;
-      const before=await call('authorData.get',{owner}),record={id:'a'.repeat(32),revision:0,name:'Inert record',kind:'opaque',refs:[],payload:{text:'Unicode 🔩',nested:[1,true,null]}};
+      const before=await call('authorData.get',{owner}),record={id:'a'.repeat(32),revision:0,name:'Inert record',kind:'opaque',refs:[],payload:{format:'frame.shared-test',version:1,data:{text:'Unicode 🔩',nested:[1,true,null]}}};
+      const payloadJSON=value=>JSON.stringify(value,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)
+        ? Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])) : item);
       await call('authorData.replace',{owner,expected:{epoch:before.epoch,revision:before.data.revision},records:[record]});
-      const written=await call('authorData.get',{owner});check('opaque record payload is preserved',stringify(written.data.records[0]?.payload)===stringify(record.payload),written);
+      const written=await call('authorData.get',{owner});check('opaque record payload is preserved',payloadJSON(written.data.records[0]?.payload)===payloadJSON(record.payload),written);
       await rejected('authorData.replace',{owner,expected:{epoch:before.epoch,revision:before.data.revision},records:[]});
       check('failed CAS retains accepted record',(await call('authorData.get',{owner})).data.records.length===1);
       await history('undo');check('one Undo restores empty record set',(await call('authorData.get',{owner})).data.records.length===0);
-      await history('redo');check('Redo restores record payload',stringify((await call('authorData.get',{owner})).data.records[0].payload)===stringify(record.payload));
+      await history('redo');check('Redo restores record payload',payloadJSON((await call('authorData.get',{owner})).data.records[0].payload)===payloadJSON(record.payload));
     });
   }
 
