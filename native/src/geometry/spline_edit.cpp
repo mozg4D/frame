@@ -1733,6 +1733,50 @@ bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx) {
     return any;
 }
 
+bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx) {
+    if (vertIdx >= cage.vertices.size()) return false;
+    struct Inc { u32 segIdx; bool isStart; u32 otherVert; };
+    std::vector<Inc> incs;
+    for (u32 i = 0; i < cage.segments.size(); ++i) {
+        if (cage.segments[i].a == vertIdx) incs.push_back({i, true, cage.segments[i].b});
+        if (cage.segments[i].b == vertIdx) incs.push_back({i, false, cage.segments[i].a});
+    }
+    if (incs.empty()) return false;
+
+    // Preserve already-smooth vertices instead of toggling them hard; only synthesize handles
+    // if any incident handle at this vertex is currently zero, or align degree-2 handles smoothly.
+    bool anyMissing = false;
+    for (const auto& inc : incs) {
+        const Vec3d h = inc.isStart ? cage.segments[inc.segIdx].ha : cage.segments[inc.segIdx].hb;
+        if (dot(h, h) <= 1e-18) { anyMissing = true; break; }
+    }
+    if (!anyMissing) return false;
+
+    const Vec3d p = cage.vertices[vertIdx].pos;
+    if (incs.size() == 2) {
+        const Vec3d p0 = cage.vertices[incs[0].otherVert].pos;
+        const Vec3d p1 = cage.vertices[incs[1].otherVert].pos;
+        Vec3d dir = p1 - p0;
+        const f64 dLen = length(dir);
+        if (dLen > 1e-9) {
+            dir = dir * (1.0 / dLen);
+            const f64 l0 = length(p0 - p) * (1.0 / 3.0);
+            const f64 l1 = length(p1 - p) * (1.0 / 3.0);
+            if (incs[0].isStart) cage.segments[incs[0].segIdx].ha = -dir * l0;
+            else                 cage.segments[incs[0].segIdx].hb = -dir * l0;
+            if (incs[1].isStart) cage.segments[incs[1].segIdx].ha =  dir * l1;
+            else                 cage.segments[incs[1].segIdx].hb =  dir * l1;
+            return true;
+        }
+    }
+    for (const auto& inc : incs) {
+        const Vec3d d = (cage.vertices[inc.otherVert].pos - p) * (1.0 / 3.0);
+        if (inc.isStart) cage.segments[inc.segIdx].ha = d;
+        else             cage.segments[inc.segIdx].hb = d;
+    }
+    return true;
+}
+
 bool convertMeshToSplinePatch(const CanonicalMesh& mesh,
                               SplineCageData& outCage,
                               f32 creaseAngleDeg) {

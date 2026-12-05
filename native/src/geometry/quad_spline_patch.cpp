@@ -985,7 +985,9 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     std::vector<Vec3f> qPos = std::move(basePos);
     std::unordered_set<u64> qHardEdges = std::move(baseHardEdges);
     std::unordered_set<u64> qOpenEdges = std::move(baseOpenEdges);
-    if (usePureQuadSplit) {
+    const bool hasNonQuadFace = std::any_of(qFaces.begin(), qFaces.end(),
+        [](const std::vector<u32>& f) { return f.size() != 4u; });
+    if (usePureQuadSplit || hasNonQuadFace) {
         midpointPureQuadSplit(bvh, jobs, qPos, qFaces, qHardEdges, qOpenEdges);
     }
 
