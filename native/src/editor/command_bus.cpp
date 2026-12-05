@@ -137,8 +137,8 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
             } else if (p.type == ArgType::Int) {
                 if (const auto* n = std::get_if<u32>(&arg->second)) value = static_cast<i64>(*n);
             } else if (p.type == ArgType::Double) {
-                if (const auto* n = std::get_if<i64>(&arg->second)) value = static_cast<f64>(*n);
-                else if (const auto* n = std::get_if<u32>(&arg->second)) value = static_cast<f64>(*n);
+                if (const auto* ni = std::get_if<i64>(&arg->second)) value = static_cast<f64>(*ni);
+                else if (const auto* nu = std::get_if<u32>(&arg->second)) value = static_cast<f64>(*nu);
             }
             if (value) {
                 if (!normalized) normalized = args;
@@ -1033,7 +1033,10 @@ void registerCoreSceneCommands(CommandBus& bus,
          {{"preset", ArgType::String, false}, {"growth", ArgType::Double, false}, {"density", ArgType::Double, false}, {"seed", ArgType::UInt32, false}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             const std::string pStr = CommandBus::getArg<std::string>(args, "preset") ? *CommandBus::getArg<std::string>(args, "preset") : "oak";
-            const auto preset = plants::parsePlantPreset(pStr);
+            plants::PlantPreset preset = plants::PlantPreset::Oak;
+            if (!plants::tryParsePlantPreset(pStr, preset)) {
+                return {false, "Unknown plant preset: " + pStr};
+            }
             EntityCreateDesc d{};
             d.kind = EntityKind::Plant;
             d.plantParams = plants::defaultPlantParams(preset, 0.001);
@@ -1420,10 +1423,12 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"camera.configure", "Configure Camera resolution, samples, FOV, renderer, realtime, and environment",
+        {"camera.configure", "Configure Camera resolution, samples, FOV, clip planes, projection, renderer, realtime, and environment",
          {{"entity", ArgType::EntityId, false}, {"resX", ArgType::UInt32, false}, {"resY", ArgType::UInt32, false},
-          {"samples", ArgType::UInt32, false}, {"fov", ArgType::Double, false}, {"usePathTracer", ArgType::Bool, false},
-          {"realtime", ArgType::Bool, false}, {"realtimeDuringNav", ArgType::Bool, false},
+          {"samples", ArgType::UInt32, false}, {"fov", ArgType::Double, false},
+          {"near", ArgType::Double, false}, {"far", ArgType::Double, false}, {"projection", ArgType::String, false},
+          {"usePathTracer", ArgType::Bool, false}, {"realtime", ArgType::Bool, false},
+          {"realtimeDuringNav", ArgType::Bool, false},
           {"environment", ArgType::String, false}, {"envImagePath", ArgType::String, false}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             EntityId target = scene.selectedEntity();
@@ -1432,10 +1437,21 @@ void registerCoreSceneCommands(CommandBus& bus,
             const auto* cp = scene.cameraParams(target);
             if (!cp) return {false, "Entity is not a Camera"};
             CameraParams np = *cp;
+            if (const auto* proj = CommandBus::getArg<std::string>(args, "projection")) {
+                std::string pLow = *proj;
+                for (char& ch : pLow) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (pLow != "perspective" && pLow != "orthographic") {
+                    return {false, "Invalid camera projection (expected perspective|orthographic): " + *proj};
+                }
+                np.projection = std::move(pLow);
+            }
             if (const auto* w = CommandBus::getArg<u32>(args, "resX")) np.resX = std::clamp(*w, 64u, 8192u);
             if (const auto* h = CommandBus::getArg<u32>(args, "resY")) np.resY = std::clamp(*h, 64u, 8192u);
             if (const auto* s = CommandBus::getArg<u32>(args, "samples")) np.samples = std::clamp(*s, 1u, 4096u);
-            if (args.contains("fov")) np.fovDeg = std::clamp(readDouble(args, "fov", np.fovDeg), 10.0, 140.0);
+            if (args.contains("fov"))  np.fovDeg   = std::clamp(readDouble(args, "fov", np.fovDeg), 10.0, 140.0);
+            if (args.contains("near")) np.nearClip = std::clamp(readDouble(args, "near", np.nearClip), 1e-4, 1e6);
+            if (args.contains("far"))  np.farClip  = std::clamp(readDouble(args, "far", np.farClip), 1e-3, 1e9);
+            if (np.farClip <= np.nearClip) np.farClip = np.nearClip + 1.0;
             if (const auto* pt = CommandBus::getArg<bool>(args, "usePathTracer")) np.usePathTracer = *pt;
             if (const auto* rt = CommandBus::getArg<bool>(args, "realtime")) np.realtime = *rt;
             if (const auto* nr = CommandBus::getArg<bool>(args, "realtimeDuringNav")) np.realtimeDuringNav = *nr;
@@ -1625,13 +1641,33 @@ void registerCoreSceneCommands(CommandBus& bus,
          {{"id", ArgType::String, true}, {"title", ArgType::String, false},
           {"source", ArgType::String, true}, {"enabled", ArgType::Bool, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
+            const std::string& pid = *CommandBus::getArg<std::string>(args, "id");
+            const SceneControlProgram* existing = scene.programs().get(pid);
+            const bool existed = (existing != nullptr);
+            const SceneControlProgram beforeProg = existed ? *existing : SceneControlProgram{};
             SceneControlProgram prog{};
-            prog.id     = *CommandBus::getArg<std::string>(args, "id");
+            prog.id     = pid;
             prog.source = *CommandBus::getArg<std::string>(args, "source");
             if (const auto* t = CommandBus::getArg<std::string>(args, "title")) prog.title = *t;
             if (const auto* e = CommandBus::getArg<bool>(args, "enabled")) prog.enabled = *e;
             if (!scene.programs().set(std::move(prog))) return {false, "Invalid program id"};
-            const auto* saved = scene.programs().get(*CommandBus::getArg<std::string>(args, "id"));
+            const SceneControlProgram* saved = scene.programs().get(pid);
+            if (saved) {
+                SceneControlProgram afterProg = *saved;
+                HistoryEntry hist{};
+                hist.label = existed ? "Update Program" : "Create Program";
+                HistoryCustomOp op{};
+                op.approxBytes = beforeProg.source.size() + afterProg.source.size() + 256u;
+                op.undoFn = [&scene, existed, pid, beforeProg]() {
+                    if (existed) scene.programs().set(beforeProg);
+                    else         scene.programs().remove(pid);
+                };
+                op.redoFn = [&scene, afterProg]() {
+                    scene.programs().set(afterProg);
+                };
+                hist.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(hist));
+            }
             return {true, "Program saved (" + std::to_string(saved ? saved->widgets.size() : 0u) + " widgets)"};
         });
 
@@ -1639,9 +1675,19 @@ void registerCoreSceneCommands(CommandBus& bus,
         {"programs.delete", "Delete a Scene Control program by id",
          {{"id", ArgType::String, true}}},
         [&scene](const CommandArgs& args) -> CommandResult {
-            if (!scene.programs().remove(*CommandBus::getArg<std::string>(args, "id"))) {
-                return {false, "Program not found"};
-            }
+            const std::string& pid = *CommandBus::getArg<std::string>(args, "id");
+            const SceneControlProgram* existing = scene.programs().get(pid);
+            if (!existing) return {false, "Program not found"};
+            SceneControlProgram beforeProg = *existing;
+            if (!scene.programs().remove(pid)) return {false, "Program not found"};
+            HistoryEntry hist{};
+            hist.label = "Delete Program";
+            HistoryCustomOp op{};
+            op.approxBytes = beforeProg.source.size() + 256u;
+            op.undoFn = [&scene, beforeProg]() { scene.programs().set(beforeProg); };
+            op.redoFn = [&scene, pid]()        { scene.programs().remove(pid); };
+            hist.ops.push_back(std::move(op));
+            scene.commitHistory(std::move(hist));
             return {true, "Program deleted"};
         });
 
@@ -1651,6 +1697,8 @@ void registerCoreSceneCommands(CommandBus& bus,
         [&scene, &bus, readDouble](const CommandArgs& args) -> CommandResult {
             auto* p = scene.programs().get(*CommandBus::getArg<std::string>(args, "id"));
             if (!p) return {false, "Program not found"};
+            if (!p->enabled) return {true, "Executed program (0 effect(s); disabled)"};
+            const SceneControlProgram beforeProg = *p;
             const std::string* wFilter = CommandBus::getArg<std::string>(args, "widgetId");
             u32 applied = 0;
             for (auto& w : p->widgets) {
@@ -1664,7 +1712,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                     if (bus.hasCommand(w.command)) { bus.dispatch(w.command); ++applied; }
                 }
             }
-            applied += scene.evaluateSceneControlProgram(*p);
+            applied += scene.evaluateSceneControlProgramWithUndo(*p, "Run Program", &beforeProg);
             return {true, "Executed program (" + std::to_string(applied) + " effect(s))"};
         });
 

@@ -134,6 +134,20 @@ public:
     // Uploads all meshletized assets into the unified bindless mega-heap.
     void uploadMeshes(std::span<const MeshletizedMesh> meshes);
 
+    // P1-14 / P1-22: Updates a single mesh's resident vertices (and optional soft-weight flag / meshlet bounds)
+    // in-place without destroying mega-buffers or resetting DXR accumulation. Returns false if full upload is required.
+    bool updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool updateSoftFlag = false, bool updateMeshletBounds = false);
+
+    // P1-04: Updates a single mesh's resident material palette table in-place. Returns false if full upload is required.
+    bool updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const u32> matTable);
+
+    // P1-15: Draws depth-tested 3D world lines (standalone splines & dangling patch spans) after DXR resolve.
+    // Expects `targets.colorTex` in RENDER_TARGET and `targets.depthBuf` in DEPTH_STENCIL_WRITE.
+    void renderWorldLinesOverlay(ID3D12GraphicsCommandList7* cmd,
+                                 u32 frameIdx,
+                                 ViewportTargets& targets,
+                                 std::span<const WorldLineVertex> worldLines);
+
     // Syncs SceneStore GPU instances into VRAM (0 bytes copied on camera orbit!).
     void syncInstances(ID3D12GraphicsCommandList7* cmd,
                        u32 frameIdx,
@@ -308,6 +322,8 @@ private:
 
     // Scene-active shader feature flags (cached on upload/sync/material rev -> ZERO cost on 500k opaque orbit!)
     std::vector<std::vector<u32>> meshMaterialPalettes_;
+    std::vector<u32>              meshVertexCounts_;
+    std::vector<GpuMeshDesc>      uploadedMeshDescs_;
     std::vector<u8>               meshStaticFlags_; // bit0=hasSoftWeights, bit1=hasClassifiedEdges
     std::vector<GpuInstanceData>  cachedCpuInstances_;
     u64                           sceneFlagsMatRev_         = 0;

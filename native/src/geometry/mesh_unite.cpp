@@ -843,40 +843,64 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         return !outMesh.indices.empty();
     }
 
-    // Grid sizing: ALWAYS cover complete operand bounds + full smoothing support at BOTH ends (no resolution+10 clipping, BUG-C006)!
+    // Grid sizing: ALWAYS cover complete operand bounds + full smoothing support at BOTH ends.
+    // Refine individual thin axes so sub-cell plates/walls stay resolved without blowing up memory!
     u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 256u);
     const Vec3f rawExt = totalBox.max - totalBox.min;
     const f32 longest = std::max({rawExt.x, rawExt.y, rawExt.z, 1e-4f});
-    f32 cellSize = longest / static_cast<f32>(targetMaxCells);
-    f32 pad = std::max(cellSize * 3.0f, smoothR * 2.0f + cellSize * 3.0f);
-    Vec3f origin = totalBox.min - Vec3f{pad, pad, pad};
-    Vec3f span   = (totalBox.max + Vec3f{pad, pad, pad}) - origin;
 
-    u32 nx = std::max<u32>(4u, static_cast<u32>(std::ceil(span.x / cellSize)) + 1u);
-    u32 ny = std::max<u32>(4u, static_cast<u32>(std::ceil(span.y / cellSize)) + 1u);
-    u32 nz = std::max<u32>(4u, static_cast<u32>(std::ceil(span.z / cellSize)) + 1u);
+    // Precompute per-shell AABBs & minimum positive thickness per axis across all operands
+    std::vector<Aabb3f> opBoxes(sdfs.size());
+    Vec3f minAxisThick{longest, longest, longest};
+    for (size_t k = 0; k < sdfs.size(); ++k) {
+        if (!sdfs[k].nodes.empty()) {
+            opBoxes[k] = sdfs[k].nodes[0].box;
+            const Vec3f ext = opBoxes[k].max - opBoxes[k].min;
+            if (ext.x > 1e-6f) minAxisThick.x = std::min(minAxisThick.x, ext.x);
+            if (ext.y > 1e-6f) minAxisThick.y = std::min(minAxisThick.y, ext.y);
+            if (ext.z > 1e-6f) minAxisThick.z = std::min(minAxisThick.z, ext.z);
+        }
+    }
+
+    auto computeGridDims = [&](u32 maxCells, Vec3f& outCellSz, Vec3f& outOrigin, u32& outNx, u32& outNy, u32& outNz) {
+        const f32 baseCell = longest / static_cast<f32>(maxCells);
+        auto axisCell = [&](f32 thick, f32 ext) -> f32 {
+            f32 c = baseCell;
+            if (thick > 1e-6f && c > thick * 0.45f) {
+                c = std::max(thick * 0.35f, ext / 128.0f);
+            }
+            return std::max(c, 1e-6f);
+        };
+        outCellSz = {axisCell(minAxisThick.x, rawExt.x),
+                     axisCell(minAxisThick.y, rawExt.y),
+                     axisCell(minAxisThick.z, rawExt.z)};
+        const Vec3f pad{
+            std::max(outCellSz.x * 3.0f, smoothR * 2.0f + outCellSz.x * 3.0f),
+            std::max(outCellSz.y * 3.0f, smoothR * 2.0f + outCellSz.y * 3.0f),
+            std::max(outCellSz.z * 3.0f, smoothR * 2.0f + outCellSz.z * 3.0f)
+        };
+        outOrigin = totalBox.min - pad;
+        const Vec3f span = (totalBox.max + pad) - outOrigin;
+        outNx = std::max<u32>(4u, static_cast<u32>(std::ceil(span.x / outCellSz.x)) + 1u);
+        outNy = std::max<u32>(4u, static_cast<u32>(std::ceil(span.y / outCellSz.y)) + 1u);
+        outNz = std::max<u32>(4u, static_cast<u32>(std::ceil(span.z / outCellSz.z)) + 1u);
+    };
+
+    Vec3f cellSz{}, origin{};
+    u32 nx = 4, ny = 4, nz = 4;
+    computeGridDims(targetMaxCells, cellSz, origin, nx, ny, nz);
     while (static_cast<u64>(nx) * ny * nz > 24000000ull && targetMaxCells > 24u) {
         targetMaxCells = (targetMaxCells * 3u) / 4u;
-        cellSize = longest / static_cast<f32>(targetMaxCells);
-        pad = std::max(cellSize * 3.0f, smoothR * 2.0f + cellSize * 3.0f);
-        origin = totalBox.min - Vec3f{pad, pad, pad};
-        span   = (totalBox.max + Vec3f{pad, pad, pad}) - origin;
-        nx = std::max<u32>(4u, static_cast<u32>(std::ceil(span.x / cellSize)) + 1u);
-        ny = std::max<u32>(4u, static_cast<u32>(std::ceil(span.y / cellSize)) + 1u);
-        nz = std::max<u32>(4u, static_cast<u32>(std::ceil(span.z / cellSize)) + 1u);
+        computeGridDims(targetMaxCells, cellSz, origin, nx, ny, nz);
     }
+    const f32 maxCellSize = std::max({cellSz.x, cellSz.y, cellSz.z});
     const size_t totalPts = static_cast<size_t>(nx) * ny * nz;
 
     auto idx3 = [nx, ny](u32 x, u32 y, u32 z) -> size_t {
         return (static_cast<size_t>(z) * ny + y) * nx + x;
     };
 
-    // Precompute per-shell AABBs for O(1) narrow-band exterior culling (skips far-outside BVH traversals!)
-    std::vector<Aabb3f> opBoxes(sdfs.size());
-    for (size_t k = 0; k < sdfs.size(); ++k) {
-        if (!sdfs[k].nodes.empty()) opBoxes[k] = sdfs[k].nodes[0].box;
-    }
-    const f32 narrowBand = smoothR * 2.5f + cellSize * 3.0f;
+    const f32 narrowBand = smoothR * 2.5f + maxCellSize * 3.0f;
     auto boxExteriorDist = [](Vec3f p, const Aabb3f& b) -> f32 {
         const f32 dx = std::max({b.min.x - p.x, 0.0f, p.x - b.max.x});
         const f32 dy = std::max({b.min.y - p.y, 0.0f, p.y - b.max.y});
@@ -924,11 +948,11 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     // Sample combined signed distance field on grid in parallel across CPU cores!
     std::vector<f32> field(totalPts, 1e6f);
     auto sampleZSlice = [&](u32 z) {
-        const f32 pz = origin.z + static_cast<f32>(z) * cellSize;
+        const f32 pz = origin.z + static_cast<f32>(z) * cellSz.z;
         for (u32 y = 0; y < ny; ++y) {
-            const f32 py = origin.y + static_cast<f32>(y) * cellSize;
+            const f32 py = origin.y + static_cast<f32>(y) * cellSz.y;
             for (u32 x = 0; x < nx; ++x) {
-                const Vec3f p{origin.x + static_cast<f32>(x) * cellSize, py, pz};
+                const Vec3f p{origin.x + static_cast<f32>(x) * cellSz.x, py, pz};
                 f32 minBoxD = 1e30f;
                 for (size_t k = 0; k < opBoxes.size(); ++k) {
                     minBoxD = std::min(minBoxD, boxExteriorDist(p, opBoxes[k]));
@@ -964,9 +988,9 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         for (u32 z = 0; z < nz; ++z) sampleZSlice(z);
     }
 
-    // Optional narrow-band 3D smoothing filter when smoothing > cellSize
-    if (smoothR > cellSize * 0.5f) {
-        const u32 passes = std::clamp<u32>(static_cast<u32>(std::lround(smoothR / cellSize)), 1u, 4u);
+    // Optional narrow-band 3D smoothing filter when smoothing > maxCellSize * 0.5
+    if (smoothR > maxCellSize * 0.5f) {
+        const u32 passes = std::clamp<u32>(static_cast<u32>(std::lround(smoothR / maxCellSize)), 1u, 4u);
         std::vector<f32> tmp(field.size());
         for (u32 pass = 0; pass < passes; ++pass) {
             tmp = field;
@@ -974,7 +998,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                 for (u32 y = 1; y + 1 < ny; ++y) {
                     for (u32 x = 1; x + 1 < nx; ++x) {
                         const size_t id = idx3(x, y, z);
-                        if (std::abs(field[id]) > smoothR * 2.5f + cellSize * 2.0f) continue;
+                        if (std::abs(field[id]) > smoothR * 2.5f + maxCellSize * 2.0f) continue;
                         const f32 avg = (field[idx3(x - 1, y, z)] + field[idx3(x + 1, y, z)] +
                                          field[idx3(x, y - 1, z)] + field[idx3(x, y + 1, z)] +
                                          field[idx3(x, y, z - 1)] + field[idx3(x, y, z + 1)] +
@@ -1024,12 +1048,12 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                     if (s0 == s1) continue;
                     const f32 denom = val[c1] - val[c0];
                     const f32 t = std::abs(denom) > 1e-12f ? std::clamp(-val[c0] / denom, 0.0f, 1.0f) : 0.5f;
-                    const Vec3f p0{origin.x + static_cast<f32>(x + kCornerOff[c0][0]) * cellSize,
-                                   origin.y + static_cast<f32>(y + kCornerOff[c0][1]) * cellSize,
-                                   origin.z + static_cast<f32>(z + kCornerOff[c0][2]) * cellSize};
-                    const Vec3f p1{origin.x + static_cast<f32>(x + kCornerOff[c1][0]) * cellSize,
-                                   origin.y + static_cast<f32>(y + kCornerOff[c1][1]) * cellSize,
-                                   origin.z + static_cast<f32>(z + kCornerOff[c1][2]) * cellSize};
+                    const Vec3f p0{origin.x + static_cast<f32>(x + kCornerOff[c0][0]) * cellSz.x,
+                                   origin.y + static_cast<f32>(y + kCornerOff[c0][1]) * cellSz.y,
+                                   origin.z + static_cast<f32>(z + kCornerOff[c0][2]) * cellSz.z};
+                    const Vec3f p1{origin.x + static_cast<f32>(x + kCornerOff[c1][0]) * cellSz.x,
+                                   origin.y + static_cast<f32>(y + kCornerOff[c1][1]) * cellSz.y,
+                                   origin.z + static_cast<f32>(z + kCornerOff[c1][2]) * cellSz.z};
                     acc = acc + (p0 * (1.0f - t) + p1 * t);
                     ++crossings;
                 }
@@ -1038,10 +1062,10 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
 
                 // True 3x3 Hermite QEF Dual Contouring when !fast (preserves sharp CAD corners & edges!)
                 if (!params.fast) {
-                    const Vec3f cMin{origin.x + static_cast<f32>(x) * cellSize,
-                                     origin.y + static_cast<f32>(y) * cellSize,
-                                     origin.z + static_cast<f32>(z) * cellSize};
-                    const Vec3f cMax = cMin + Vec3f{cellSize, cellSize, cellSize};
+                    const Vec3f cMin{origin.x + static_cast<f32>(x) * cellSz.x,
+                                     origin.y + static_cast<f32>(y) * cellSz.y,
+                                     origin.z + static_cast<f32>(z) * cellSz.z};
+                    const Vec3f cMax = cMin + cellSz;
 
                     // Accumulate A^T A (symmetric 3x3) and A^T b from Hermite (p_k, n_k) at every edge crossing
                     f64 ata[6] = {0, 0, 0, 0, 0, 0}; // xx, xy, xz, yy, yz, zz
@@ -1051,12 +1075,12 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                         if ((val[c0] < 0.0f) == (val[c1] < 0.0f)) continue;
                         const f32 denom = val[c1] - val[c0];
                         const f32 t = std::abs(denom) > 1e-12f ? std::clamp(-val[c0] / denom, 0.0f, 1.0f) : 0.5f;
-                        const Vec3f p0{origin.x + static_cast<f32>(x + kCornerOff[c0][0]) * cellSize,
-                                       origin.y + static_cast<f32>(y + kCornerOff[c0][1]) * cellSize,
-                                       origin.z + static_cast<f32>(z + kCornerOff[c0][2]) * cellSize};
-                        const Vec3f p1{origin.x + static_cast<f32>(x + kCornerOff[c1][0]) * cellSize,
-                                       origin.y + static_cast<f32>(y + kCornerOff[c1][1]) * cellSize,
-                                       origin.z + static_cast<f32>(z + kCornerOff[c1][2]) * cellSize};
+                        const Vec3f p0{origin.x + static_cast<f32>(x + kCornerOff[c0][0]) * cellSz.x,
+                                       origin.y + static_cast<f32>(y + kCornerOff[c0][1]) * cellSz.y,
+                                       origin.z + static_cast<f32>(z + kCornerOff[c0][2]) * cellSz.z};
+                        const Vec3f p1{origin.x + static_cast<f32>(x + kCornerOff[c1][0]) * cellSz.x,
+                                       origin.y + static_cast<f32>(y + kCornerOff[c1][1]) * cellSz.y,
+                                       origin.z + static_cast<f32>(z + kCornerOff[c1][2]) * cellSz.z};
                         const Vec3f pk = p0 * (1.0f - t) + p1 * t;
 
                         // Evaluate exact analytical SDF gradient (or central difference when smooth-blended)
@@ -1064,10 +1088,12 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                         if (smoothR <= 1e-5f) {
                             evalCombinedSdf(pk, &nk);
                         } else {
-                            const f32 eps = cellSize * 0.25f;
-                            nk = {evalCombinedSdf(pk + Vec3f{eps,0,0}, nullptr) - evalCombinedSdf(pk - Vec3f{eps,0,0}, nullptr),
-                                  evalCombinedSdf(pk + Vec3f{0,eps,0}, nullptr) - evalCombinedSdf(pk - Vec3f{0,eps,0}, nullptr),
-                                  evalCombinedSdf(pk + Vec3f{0,0,eps}, nullptr) - evalCombinedSdf(pk - Vec3f{0,0,eps}, nullptr)};
+                            const f32 ex = cellSz.x * 0.25f;
+                            const f32 ey = cellSz.y * 0.25f;
+                            const f32 ez = cellSz.z * 0.25f;
+                            nk = {(evalCombinedSdf(pk + Vec3f{ex,0,0}, nullptr) - evalCombinedSdf(pk - Vec3f{ex,0,0}, nullptr)) / ex,
+                                  (evalCombinedSdf(pk + Vec3f{0,ey,0}, nullptr) - evalCombinedSdf(pk - Vec3f{0,ey,0}, nullptr)) / ey,
+                                  (evalCombinedSdf(pk + Vec3f{0,0,ez}, nullptr) - evalCombinedSdf(pk - Vec3f{0,0,ez}, nullptr)) / ez};
                         }
                         const f32 nl = length(nk);
                         if (nl < 1e-6f) continue;

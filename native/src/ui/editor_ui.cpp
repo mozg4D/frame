@@ -865,29 +865,107 @@ void EditorUi::applyMaterialField(SceneStore& scene,
                                   f64 newValue,
                                   bool recordUndo) {
     if (activeMaterial_ >= scene.materials().size()) return;
+    auto mutateRecord = [&](MaterialRecord& m) -> bool {
+        switch (fieldId) {
+        case kMatHue:      m.h           = std::fmod(std::fmod(newValue, 360.0) + 360.0, 360.0); return true;
+        case kMatSat:      m.s           = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatLit:      m.l           = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatEmm:      m.emm         = std::clamp(newValue, 0.0, 10000.0); return true;
+        case kMatRough:    m.rough       = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatMetal:    m.metal       = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatOpac:     m.opac        = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatBump:     m.bump        = std::clamp(newValue, 0.0, 500.0); return true;
+        case kMatIor:      m.ior         = std::clamp(newValue, 1.0, 4.0); return true;
+        case kMatSss:      m.sss         = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatSssRad:   m.sssRadius   = std::clamp(newValue, 0.001, 1000.0); return true;
+        case kMatAoStr:    m.aoStrength  = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatAlphaCut: m.alphaCutoff = std::clamp(newValue, 0.0, 100.0); return true;
+        case kMatHtBump:   m.heightBump  = std::clamp(newValue, 0.0, 500.0); return true;
+        default: return false;
+        }
+    };
+
+    // P1-03: One-shot edits group Auto-Split + assignment + property update + optional rejoin into ONE Undo entry!
+    if (recordUndo && !matAutoSplitActive_) {
+        const u32 origId = activeMaterial_;
+        const auto sel = scene.selectedEntities();
+        std::vector<std::pair<EntityId, u32>> beforeAssigns;
+        const u32 tempId = scene.beginAutoSplitMaterialEdit(origId, sel, beforeAssigns);
+        if (tempId != kInvalidU32) {
+            MaterialRecord m = scene.materials()[tempId];
+            if (!mutateRecord(m)) {
+                scene.rollbackAutoSplitMaterialEdit(tempId, beforeAssigns);
+                return;
+            }
+            scene.updateMaterial(tempId, m);
+            activeMaterial_ = scene.commitAutoSplitMaterialEdit(tempId, origId, beforeAssigns);
+            return;
+        }
+        const MaterialRecord beforeMat = scene.materials()[origId];
+        MaterialRecord afterMat = beforeMat;
+        if (!mutateRecord(afterMat)) return;
+        scene.updateMaterial(origId, afterMat);
+        const u32 matchId = scene.findIdenticalMaterial(origId, true);
+        if (matchId == kInvalidU32 || scene.isDefaultMaterial(origId)) {
+            scene.updateMaterialWithUndo(origId, beforeMat, afterMat);
+            return;
+        }
+        // Single Undo entry for value change + deduplicating rejoin to existing identical material
+        std::vector<std::pair<Guid128, u32>> reassignedEnts;
+        for (u32 i = 0; i < scene.count(); ++i) {
+            if (scene.materialIds()[i] == origId) {
+                reassignedEnts.emplace_back(scene.guids()[i], origId);
+                scene.setEntityMaterial(scene.entityIds()[i], matchId);
+            }
+        }
+        scene.updateMaterial(origId, beforeMat);
+        const u32 finalMatId = (matchId > origId) ? (matchId - 1u) : matchId;
+        const u32 removedIdx = origId;
+        HistoryEntry he{};
+        he.label = "Edit & Rejoin Material";
+        HistoryCustomOp op{};
+        op.approxBytes = sizeof(MaterialRecord) * 2u + reassignedEnts.size() * 24u;
+        op.undoFn = [s = &scene, removedIdx, beforeMat, reassignedEnts]() {
+            auto& mats = s->materialsMut();
+            const u32 ins = std::min(removedIdx, static_cast<u32>(mats.size()));
+            mats.insert(mats.begin() + ins, beforeMat);
+            for (u32 i = 0; i < s->count(); ++i) {
+                const u32 cur = s->materialIds()[i];
+                if (cur != kInvalidU32 && cur >= ins) s->setEntityMaterial(s->entityIds()[i], cur + 1u);
+            }
+            for (const auto& [g, oldM] : reassignedEnts) {
+                const EntityId eid = s->findByGuid(g);
+                if (eid.isValid() && s->isAlive(eid)) s->setEntityMaterial(eid, oldM);
+            }
+            s->bumpMaterialRevision();
+        };
+        op.redoFn = [s = &scene, removedIdx, finalMatId, reassignedEnts]() {
+            auto& mats = s->materialsMut();
+            if (removedIdx < mats.size() && !s->isDefaultMaterial(removedIdx)) {
+                mats.erase(mats.begin() + removedIdx);
+                for (u32 i = 0; i < s->count(); ++i) {
+                    const u32 cur = s->materialIds()[i];
+                    if (cur == removedIdx) s->setEntityMaterial(s->entityIds()[i], finalMatId);
+                    else if (cur != kInvalidU32 && cur > removedIdx) s->setEntityMaterial(s->entityIds()[i], cur - 1u);
+                }
+            }
+            for (const auto& [g, _] : reassignedEnts) {
+                const EntityId eid = s->findByGuid(g);
+                if (eid.isValid() && s->isAlive(eid)) s->setEntityMaterial(eid, finalMatId);
+            }
+            s->bumpMaterialRevision();
+        };
+        op.redoFn();
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
+        activeMaterial_ = finalMatId;
+        return;
+    }
+
     ensureEditableMaterial(scene, bus);
     MaterialRecord m = scene.materials()[activeMaterial_];
-    switch (fieldId) {
-    case kMatHue:      m.h           = std::fmod(std::fmod(newValue, 360.0) + 360.0, 360.0); break;
-    case kMatSat:      m.s           = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatLit:      m.l           = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatEmm:      m.emm         = std::clamp(newValue, 0.0, 10000.0); break;
-    case kMatRough:    m.rough       = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatMetal:    m.metal       = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatOpac:     m.opac        = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatBump:     m.bump        = std::clamp(newValue, 0.0, 500.0); break;
-    case kMatIor:      m.ior         = std::clamp(newValue, 1.0, 4.0); break;
-    case kMatSss:      m.sss         = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatSssRad:   m.sssRadius   = std::clamp(newValue, 0.001, 1000.0); break;
-    case kMatAoStr:    m.aoStrength  = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatAlphaCut: m.alphaCutoff = std::clamp(newValue, 0.0, 100.0); break;
-    case kMatHtBump:   m.heightBump  = std::clamp(newValue, 0.0, 500.0); break;
-    default: return;
-    }
+    if (!mutateRecord(m)) return;
     bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", m}, {"recordUndo", recordUndo}});
-    if (recordUndo && !matAutoSplitActive_) {
-        activeMaterial_ = scene.deduplicateMaterialIfIdenticalWithUndo(activeMaterial_);
-    }
 }
 
 EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f64 newValue, bool recordUndo) {
@@ -904,7 +982,9 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
         return EditorHostEvent::None;
     }
     if (fieldId == kMeshCreaseDeg) {
-        pendingCreaseDeg_ = static_cast<f32>(std::clamp(newValue, 0.0, 180.0));
+        pendingCreaseDeg_        = static_cast<f32>(std::clamp(newValue, 0.0, 180.0));
+        pendingCreaseRecordUndo_ = recordUndo;
+        pendingCreaseBeforeDeg_  = -1.0f;
         return EditorHostEvent::ApplyMeshCreaseAngle;
     }
     if (fieldId == kSoftSelRadius) {
@@ -1702,19 +1782,25 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     // Continuous numeric scrub (horizontal/diagonal, Escape reverts with zero orphan materials, release commits 1 Undo!)
     if (scrubFieldId_ != kNumNone) {
+        const bool isCoordScrub = (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ);
+        const bool isMatScrub   = isMaterialField(scrubFieldId_);
         if (input.keyPressed == VK_ESCAPE) {
-            if (isMaterialField(scrubFieldId_) && matAutoSplitActive_) {
+            if (isMatScrub && matAutoSplitActive_) {
                 scene.rollbackAutoSplitMaterialEdit(matAutoSplitTempId_, matAutoSplitBeforeAssigns_);
                 activeMaterial_ = std::min(matAutoSplitOrigId_, static_cast<u32>(scene.materials().size() - 1u));
                 matAutoSplitActive_ = false;
                 matAutoSplitTempId_ = kInvalidU32;
                 matAutoSplitBeforeAssigns_.clear();
             } else if (scrubMutated_) {
-                if (isMaterialField(scrubFieldId_) && activeMaterial_ < scene.materials().size()) {
+                if (isMatScrub && activeMaterial_ < scene.materials().size()) {
                     bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", scrubBeforeMat_}, {"recordUndo", false}});
-                } else if (scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
+                } else if (isCoordScrub && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
                     if (scrubAffectsPivot_) bus.dispatch("transform.setPivot", {{"entity", scrubEntity_}, {"pivot", scrubBeforePivot_}, {"recordUndo", false}});
                     else                    bus.dispatch("transform.setLocal", {{"entity", scrubEntity_}, {"matrix", scrubBeforeLocal_}, {"recordUndo", false}});
+                } else {
+                    // P1-01: Property-aware rollback for ALL generic numeric fields (Extrude/Plant/Light/Camera/Tag/Crease/etc.)!
+                    const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
+                    if (ev != EditorHostEvent::None) hostEvent = ev;
                 }
             }
             scrubFieldId_ = kNumNone;
@@ -1727,7 +1813,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 else if (scrubFieldId_ >= kSclX && scrubFieldId_ <= kSclZ)      step = 0.01;
                 else if (scrubFieldId_ == kMatIor || scrubFieldId_ == kMatSssRad) step = 0.005;
                 else if (scrubFieldId_ == kMatHue)                              step = 0.5;
-                else if (isMaterialField(scrubFieldId_))                        step = 0.25;
+                else if (isMatScrub)                                            step = 0.25;
                 else if (scrubFieldId_ == kTlCurFrame || scrubFieldId_ == kTlTotalFrames ||
                          scrubFieldId_ == kClnCountX || scrubFieldId_ == kClnCountY || scrubFieldId_ == kClnCountZ ||
                          scrubFieldId_ == kClnSeed || scrubFieldId_ == kPlantSeed || scrubFieldId_ == kSplineSubdiv ||
@@ -1738,9 +1824,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     step = base;
                 }
                 const f64 nextVal = scrubStartValue_ + deltaPx * step;
-                if (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ) {
+                scrubLastValue_ = nextVal;
+                if (isCoordScrub) {
                     applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), scrubFieldId_, nextVal, false, meshes, compSel);
-                } else if (isMaterialField(scrubFieldId_)) {
+                } else if (isMatScrub) {
                     applyMaterialField(scene, bus, scrubFieldId_, nextVal, false);
                 } else {
                     const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, nextVal, false);
@@ -1749,7 +1836,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 scrubMutated_ = true;
             }
         } else {
-            if (isMaterialField(scrubFieldId_) && matAutoSplitActive_) {
+            if (isMatScrub && matAutoSplitActive_) {
                 if (scrubMutated_) {
                     activeMaterial_ = scene.commitAutoSplitMaterialEdit(matAutoSplitTempId_, matAutoSplitOrigId_, matAutoSplitBeforeAssigns_);
                 } else {
@@ -1760,10 +1847,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 matAutoSplitTempId_ = kInvalidU32;
                 matAutoSplitBeforeAssigns_.clear();
             } else if (scrubMutated_) {
-                if (isMaterialField(scrubFieldId_) && activeMaterial_ < scene.materials().size()) {
+                if (isMatScrub && activeMaterial_ < scene.materials().size()) {
                     scene.updateMaterialWithUndo(activeMaterial_, scrubBeforeMat_, scene.materials()[activeMaterial_]);
                     activeMaterial_ = scene.deduplicateMaterialIfIdenticalWithUndo(activeMaterial_);
-                } else if (scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
+                } else if (isCoordScrub && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
                     const u32 slot = scene.toDense(scrubEntity_);
                     TransformDeltaEntry entry{};
                     TransformDeltaEntry::Item item{};
@@ -1776,6 +1863,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     item.afterPivot   = scene.localPivots()[slot];
                     entry.items.push_back(item);
                     scene.commitTransformDelta(std::move(entry));
+                } else if (std::abs(scrubLastValue_ - scrubStartValue_) > 1e-9) {
+                    // P1-01: Revert to exact pre-scrub value, then commit ONE typed Undo transaction!
+                    if (scrubFieldId_ == kMeshCreaseDeg) {
+                        const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
+                        pendingCreaseBeforeDeg_ = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
+                        if (ev != EditorHostEvent::None) hostEvent = ev;
+                    } else {
+                        applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
+                        const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
+                        if (ev != EditorHostEvent::None) hostEvent = ev;
+                    }
                 }
             }
             scrubFieldId_ = kNumNone;
@@ -4890,6 +4988,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 scrubStartMouseX_ = input.mouseX;
                 scrubStartMouseY_ = input.mouseY;
                 scrubStartValue_  = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
+                scrubLastValue_   = scrubStartValue_;
+                if (fid == kMeshCreaseDeg) pendingCreaseBeforeDeg_ = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
                 scrubMutated_     = false;
                 scrubEntity_      = scene.selectedEntity();
                 scrubAffectsPivot_ = gizmo.pivotEdit();
@@ -5645,13 +5745,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 for (auto& w : prog.widgets) {
                     if (wIdx == targetW) {
                         if (w.kind == "slider") {
+                            const SceneControlProgram beforeProg = prog;
                             const f64 step = (w.step > 1e-6) ? w.step : std::max(0.01, (w.maxVal - w.minVal) * 0.05);
                             const f64 mult = input.shiftDown ? 5.0 : (input.ctrlDown ? 0.2 : 1.0);
                             w.value = std::clamp(w.value + (subOp == 0u ? -step * mult : step * mult), w.minVal, w.maxVal);
-                            scene.evaluateSceneControlProgram(prog);
+                            scene.evaluateSceneControlProgramWithUndo(prog, "Scene Control Widget", &beforeProg);
                         } else if (w.kind == "toggle") {
+                            const SceneControlProgram beforeProg = prog;
                             w.boolVal = !w.boolVal;
-                            scene.evaluateSceneControlProgram(prog);
+                            scene.evaluateSceneControlProgramWithUndo(prog, "Scene Control Widget", &beforeProg);
                         } else if (!w.command.empty() && bus.hasCommand(w.command)) {
                             const auto res = bus.dispatch(w.command);
                             if (!res.message.empty()) showToast(res.message);
@@ -6027,9 +6129,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         else                                       next.realtimeDuringNav = !next.realtimeDuringNav;
                         scene.setCameraParams(sel, next, true);
                     }
-                } else if (actClicked == kActCamEnvOff)     { matSys.setEnvironmentMode(1u); }
-                  else if (actClicked == kActCamEnvDefault) { matSys.setEnvironmentMode(0u); }
-                  else if (actClicked == kActCamEnvImage)   { hostEvent = EditorHostEvent::LoadEnvironmentHdri; }
+                } else if (actClicked == kActCamEnvOff || actClicked == kActCamEnvDefault) {
+                    // P1-19: Route environment buttons through authored camera parameters + unified Undo!
+                    const std::string targetEnv = (actClicked == kActCamEnvOff) ? "Off" : "Default";
+                    if (const auto* cp = scene.cameraParams(sel)) {
+                        CameraParams next = *cp;
+                        next.environment = targetEnv;
+                        scene.setCameraParams(sel, next, true);
+                    }
+                    matSys.setEnvironmentMode(actClicked == kActCamEnvOff ? 1u : 0u);
+                  } else if (actClicked == kActCamEnvImage) { hostEvent = EditorHostEvent::LoadEnvironmentHdri; }
                   else if (actClicked == kActSplinePatchTog) {
                     if (const auto* sd = scene.splineData(sel)) {
                         SplineNodeData next = *sd; next.isSurfacePatch = !next.isSurfacePatch;
@@ -6379,9 +6488,19 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         if (scrubMutated_) {
             if (isMaterialField(scrubFieldId_) && activeMaterial_ < scene.materials().size()) {
                 bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", scrubBeforeMat_}, {"recordUndo", false}});
-            } else if (scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
+            } else if (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
                 if (scrubAffectsPivot_) bus.dispatch("transform.setPivot", {{"entity", scrubEntity_}, {"pivot", scrubBeforePivot_}, {"recordUndo", false}});
                 else                    bus.dispatch("transform.setLocal", {{"entity", scrubEntity_}, {"matrix", scrubBeforeLocal_}, {"recordUndo", false}});
+            } else {
+                // P1-01: Focus-loss rollback for generic numeric fields & Crease Angle
+                applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
+                if (scrubFieldId_ == kMeshCreaseDeg && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
+                    const u32 mi = scene.meshIndices()[scene.toDense(scrubEntity_)];
+                    if (mi < meshes.size()) {
+                        meshes[mi].creaseAngleDeg = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
+                        mesh_edit::recomputeCreaseNormalsPreservingUvs(meshes[mi]);
+                    }
+                }
             }
         }
     }
@@ -6398,13 +6517,29 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         browserMarqueeActive_ = false;
         browserMarqueePrevSel_.clear();
     }
+    // P1-11: Focus-loss shares exact Escape rollback for Curves drag and UV drag!
+    if (curvesDragKind_ != 0u) {
+        if (!curvesBeforeTracks_.empty()) {
+            scene.animation().tracksMut() = curvesBeforeTracks_;
+            scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+            curvesBeforeTracks_.clear();
+        }
+        curvesDragKind_ = 0u;
+    }
+    if (uvDraggingIsland_) {
+        if (uvSelectedMeshIdx_ < meshes.size()) {
+            auto& cm = meshes[uvSelectedMeshIdx_];
+            for (size_t k = 0; k < uvDragVerts_.size() && k < uvDragBeforeUvs_.size(); ++k) {
+                if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k];
+            }
+        }
+        uvDraggingIsland_ = false;
+    }
     treeResizing_         = false;
     curvesResizing_       = false;
-    curvesDragKind_       = 0;
     treePainting_         = false;
     timelineDragging_     = false;
     uvPanning_            = false;
-    uvDraggingIsland_     = false;
     browserDragging_      = false;
     browserDragEntity_    = EntityId::invalid();
     assetDragging_        = false;
@@ -6731,8 +6866,8 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                     else uvPanning_ = false;
                 }
                 if (uvDraggingIsland_ && uvSelectedMeshIdx_ == meshIdx) {
-                    if (input.keyPressed == VK_ESCAPE) {
-                        for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
+                    if (input.keyPressed == VK_ESCAPE || input.focusLost) {
+                        for (size_t k = 0; k < uvDragVerts_.size() && k < uvDragBeforeUvs_.size(); ++k) {
                             if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k];
                         }
                         uvDraggingIsland_ = false;
@@ -6795,12 +6930,15 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                 for (auto& w : prog.widgets) {
                     if (wIdx == targetW) {
                         if (w.kind == "slider") {
+                            const SceneControlProgram beforeProg = prog;
                             const f64 step = (w.step > 1e-6) ? w.step : std::max(0.01, (w.maxVal - w.minVal) * 0.05);
                             const f64 mult = input.shiftDown ? 5.0 : (input.ctrlDown ? 0.2 : 1.0);
                             w.value = std::clamp(w.value + (subOp == 0u ? -step * mult : step * mult), w.minVal, w.maxVal);
-                            scene.evaluateSceneControlProgram(prog);
+                            scene.evaluateSceneControlProgramWithUndo(prog, "Scene Control Widget", &beforeProg);
                         } else if (w.kind == "toggle") {
-                            w.boolVal = !w.boolVal; scene.evaluateSceneControlProgram(prog);
+                            const SceneControlProgram beforeProg = prog;
+                            w.boolVal = !w.boolVal;
+                            scene.evaluateSceneControlProgramWithUndo(prog, "Scene Control Widget", &beforeProg);
                         } else if (!w.command.empty() && bus.hasCommand(w.command)) {
                             bus.dispatch(w.command);
                         }
@@ -6866,27 +7004,85 @@ bool EditorUi::deleteSelectedTag(SceneStore& scene) {
         return false;
     }
     const EntityId owner = selectedTagOwner_;
+    const Guid128 ownerGuid = scene.guids()[scene.toDense(owner)];
+    // P1-02: Route UI tag deletion through unified chronological Undo/Redo!
     switch (selectedTagKind_) {
-    case SelectedTagKind::QuadPatch:
-        if (!scene.quadPatchTag(owner)) return false;
+    case SelectedTagKind::QuadPatch: {
+        const auto* qt = scene.quadPatchTag(owner);
+        if (!qt) return false;
+        const QuadPatchTag saved = *qt;
         scene.removeQuadPatchTag(owner);
         selectedTagKind_ = SelectedTagKind::None;
+        HistoryEntry he{}; he.label = "Delete Quad Patch Tag";
+        HistoryCustomOp op{}; op.approxBytes = 512u;
+        op.undoFn = [s = &scene, ownerGuid, saved]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) { s->ensureQuadPatchTag(e) = saved; s->markCadDirty(); }
+        };
+        op.redoFn = [s = &scene, ownerGuid]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) { s->removeQuadPatchTag(e); }
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
         return true;
-    case SelectedTagKind::Curvature:
-        if (!scene.curvatureTag(owner)) return false;
+    }
+    case SelectedTagKind::Curvature: {
+        const auto* cts = scene.curvatureTags(owner);
+        if (!cts || cts->empty()) return false;
+        const std::vector<CurvatureTag> saved = *cts;
         scene.removeCurvatureTag(owner);
         selectedTagKind_ = SelectedTagKind::None;
+        HistoryEntry he{}; he.label = "Delete Curvature Tag";
+        HistoryCustomOp op{}; op.approxBytes = 512u;
+        op.undoFn = [s = &scene, ownerGuid, saved]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) {
+                s->removeCurvatureTag(e);
+                for (const auto& t : saved) s->addCurvatureTag(e, t);
+                s->markCadDirty();
+            }
+        };
+        op.redoFn = [s = &scene, ownerGuid]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) { s->removeCurvatureTag(e); }
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
         return true;
-    case SelectedTagKind::Morph:
-        if (!scene.morphTag(owner)) return false;
+    }
+    case SelectedTagKind::Morph: {
+        const auto* mt = scene.morphTag(owner);
+        if (!mt) return false;
+        const MorphTag saved = *mt;
         scene.removeMorphTag(owner);
         selectedTagKind_ = SelectedTagKind::None;
+        HistoryEntry he{}; he.label = "Delete Morph Tag";
+        HistoryCustomOp op{}; op.approxBytes = 1024u;
+        op.undoFn = [s = &scene, ownerGuid, saved]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) { s->ensureMorphTag(e) = saved; s->markCadDirty(); }
+        };
+        op.redoFn = [s = &scene, ownerGuid]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) { s->removeMorphTag(e); }
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
         return true;
-    case SelectedTagKind::Physics:
-        if (!scene.physicsTag(owner)) return false;
+    }
+    case SelectedTagKind::Physics: {
+        const auto* pt = scene.physicsTag(owner);
+        if (!pt) return false;
+        const SplinePhysicsTag saved = *pt;
         scene.removePhysicsTag(owner);
         selectedTagKind_ = SelectedTagKind::None;
+        HistoryEntry he{}; he.label = "Delete Physics Tag";
+        HistoryCustomOp op{}; op.approxBytes = 512u;
+        op.undoFn = [s = &scene, ownerGuid, saved]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) { s->ensurePhysicsTag(e) = saved; s->markCadDirty(); }
+        };
+        op.redoFn = [s = &scene, ownerGuid]() {
+            if (EntityId e = s->findByGuid(ownerGuid); e.isValid() && s->isAlive(e)) { s->removePhysicsTag(e); }
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
         return true;
+    }
     default:
         return false;
     }

@@ -92,7 +92,7 @@ private:
             if (!parseUnary(rhs)) return false;
             if (c == '*') out *= rhs;
             else {
-                if (std::abs(rhs) < 1e-300) return false;
+                if (rhs == 0.0) return false;
                 out /= rhs;
             }
             if (!std::isfinite(out)) return false;
@@ -315,24 +315,78 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
                                         f32 mouseX,
                                         f32 mouseY,
                                         EntityId gpuFrontHit) {
-    const bool sameSpot = hasLastClick_ &&
-                          (std::abs(mouseX - lastX_) <= 8.0f) &&
-                          (std::abs(mouseY - lastY_) <= 8.0f);
+    auto vecEq = [](const Vec3d& a, const Vec3d& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    };
+    const CameraPoseSnapshot curPose = cam.capturePose();
+    const Vec3d curEye = cam.positionWorld();
+    const f32 curFovY = cam.fovYRad();
+    const auto curSelection = scene.selectedEntities();
+
+    const bool cameraSame =
+        hasLastClick_ &&
+        curPose.kind == lastCamPose_.kind &&
+        vecEq(curPose.target, lastCamPose_.target) &&
+        vecEq(curEye, lastCamEye_) &&
+        curPose.yaw == lastCamPose_.yaw &&
+        curPose.pitch == lastCamPose_.pitch &&
+        curPose.roll == lastCamPose_.roll &&
+        curPose.distance == lastCamPose_.distance &&
+        curPose.orthoHalfHeight == lastCamPose_.orthoHalfHeight &&
+        curFovY == lastCamFovY_ &&
+        viewW == lastViewW_ &&
+        viewH == lastViewH_;
+
+    const bool sceneSame =
+        hasLastClick_ &&
+        scene.structureRevision() == lastStructureRev_ &&
+        scene.transformRevision() == lastTransformRev_ &&
+        scene.visibilityRevision() == lastVisibilityRev_ &&
+        scene.documentGeneration() == lastDocumentGen_;
+
+    const bool selectionSame =
+        hasLastClick_ &&
+        (curSelection == lastSelection_ ||
+         (lastReturned_.isValid() && curSelection.size() == 1 && curSelection[0] == lastReturned_));
+
+    const f32 dx = mouseX - lastX_;
+    const f32 dy = mouseY - lastY_;
+    const bool sameSpot =
+        hasLastClick_ &&
+        cameraSame &&
+        sceneSame &&
+        selectionSame &&
+        (dx * dx + dy * dy <= 64.0f);
 
     if (sameSpot && stack_.size() > 1) {
         stackIndex_ = (stackIndex_ + 1) % stack_.size();
         const EntityId next = stack_[stackIndex_];
-        if (scene.isAlive(next)) return next;
+        if (scene.isAlive(next)) {
+            lastSelection_ = curSelection;
+            lastReturned_  = next;
+            return next;
+        }
     }
 
-    // Fresh spot (or first repeated click): build stacked hits along the ray
-    lastX_ = mouseX;
-    lastY_ = mouseY;
-    hasLastClick_ = true;
-    stack_.clear();
-    stackIndex_ = 0;
+    auto saveContext = [&]() {
+        lastCamPose_       = curPose;
+        lastCamEye_        = curEye;
+        lastCamFovY_       = curFovY;
+        lastViewW_         = viewW;
+        lastViewH_         = viewH;
+        lastStructureRev_  = scene.structureRevision();
+        lastTransformRev_  = scene.transformRevision();
+        lastVisibilityRev_ = scene.visibilityRevision();
+        lastDocumentGen_   = scene.documentGeneration();
+        lastSelection_     = curSelection;
+    };
 
     if (sameSpot) {
+        // Keep initial click anchor (lastX_, lastY_) intact while building stacked hits!
+        saveContext();
+        stack_.clear();
+        stackIndex_ = 0;
+
         Vec3d ro{}, rd{};
         cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, ro, rd);
         const auto all = rayPickAllEntities(scene, meshes, ro, rd, 32);
@@ -345,14 +399,34 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
         if (stack_.size() > 1) {
             // Advance past front hit onto the next occluded/transparent layer!
             if (stack_[0] == gpuFrontHit) stackIndex_ = 1;
-            return stack_[stackIndex_];
+            lastReturned_ = stack_[stackIndex_];
+            return lastReturned_;
         }
+        if (gpuFrontHit.isValid() && scene.isAlive(gpuFrontHit)) {
+            if (stack_.empty()) stack_.push_back(gpuFrontHit);
+            lastReturned_ = gpuFrontHit;
+            return gpuFrontHit;
+        }
+        hasLastClick_ = false;
+        lastReturned_ = EntityId::invalid();
+        return EntityId::invalid();
     }
 
+    // Fresh spot (or invalidated by camera / scene / selection change): restart stack at new anchor
+    stack_.clear();
+    stackIndex_ = 0;
     if (gpuFrontHit.isValid() && scene.isAlive(gpuFrontHit)) {
+        lastX_        = mouseX;
+        lastY_        = mouseY;
+        hasLastClick_ = true;
+        saveContext();
         stack_.push_back(gpuFrontHit);
+        lastReturned_ = gpuFrontHit;
         return gpuFrontHit;
     }
+    hasLastClick_ = false;
+    lastSelection_.clear();
+    lastReturned_ = EntityId::invalid();
     return EntityId::invalid();
 }
 

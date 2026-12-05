@@ -203,7 +203,8 @@ u32 bevelSplineVertices(SplineCageData& cage,
 u32 splineLineCut(SplineCageData& cage,
                   Vec3d cutA,
                   Vec3d cutB,
-                  Vec3d viewDir);
+                  Vec3d viewDir,
+                  std::span<const u32> allowedSegments = {});
 
 // Frame Toggle Border contract: sets `boundary = true` on all `segIndices` if any is unmarked, otherwise clears all.
 bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices);

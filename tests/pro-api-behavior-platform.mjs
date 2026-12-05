@@ -16,7 +16,7 @@ import {H} from './hash-codec-fixture.mjs';
 const cases = [];
 const test = (id, run) => cases.push({id, run});
 const connect = () => connectNativeBridge({
-  executable: 'native/build/cpu/frame_core_bridge',
+  executable: process.env.FRAME_NATIVE_CORE_BRIDGE || (process.platform === 'win32' ? 'native/build/cpu/frame_core_bridge.exe' : 'native/build/cpu/frame_core_bridge'),
   repoRoot: process.cwd(),
   mode: 'cpu-core',
 });
@@ -1076,10 +1076,11 @@ for (const type of ['car', 'human']) {
 
 const plantPresets = ['oak', 'spruce', 'pine', 'birch', 'palm', 'willow', 'bush', 'fern',
   'grass', 'daisy', 'poppy', 'lavender', 'iris', 'poplar', 'shrub', 'tall-grass'];
-// Test all 16 actual presets, plus the three additional names advertised by
-// scene.catalogue. Their silent substitution is an active catalogue/API failure.
-for (const preset of [...plantPresets, 'bamboo', 'cactus', 'ivy']) {
-  test(`plants/${plantPresets.includes(preset) ? '' : 'catalogue-'}${preset}/geometry-parameters-history`, async t => {
+// Test all 16 canonical presets advertised by scene.catalogue.
+for (const preset of plantPresets) {
+  test(`plants/${preset}/geometry-parameters-history`, async t => {
+    const catalogue = await t.call('scene.catalogue', {type: 'plants'});
+    t.ok(catalogue.plants.includes(preset), `scene.catalogue advertises ${preset}`);
     const result = await t.call('plant.create', {preset, growth: 70, density: 20, seed: 42});
     const plant = await object(t, result.guid);
     t.equal(plant.kind, 'PL'); t.ok(plant.vertices > 0 && plant.triangles > 0);
@@ -1093,6 +1094,15 @@ for (const preset of [...plantPresets, 'bamboo', 'cactus', 'ivy']) {
     const restored = await object(t, plant.hash);
     t.equal(restored.vertices, plant.vertices); t.equal(restored.triangles, plant.triangles);
     t.deepEqual((await (await records(t))(plant.hash, 'parameters')).library.params, params);
+  });
+}
+for (const unsupported of ['bamboo', 'cactus', 'ivy']) {
+  test(`plants/catalogue-excludes-unsupported-${unsupported}`, async t => {
+    const catalogue = await t.call('scene.catalogue', {type: 'plants'});
+    t.ok(!catalogue.plants.includes(unsupported), `scene.catalogue must not advertise unsupported ${unsupported}`);
+    const before = await inspect(t), depth = await history(t);
+    await t.rejects('plant.create', {preset: unsupported}, /preset|invalid|unknown/i);
+    t.deepEqual(await inspect(t), before); t.deepEqual(await history(t), depth);
   });
 }
 

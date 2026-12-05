@@ -94,8 +94,9 @@ void Dx12QuadPatchSolver::shutdown() {
     ctx_->destroyBuffer(uploadStaging_);
     ctx_->destroyBuffer(readbackStaging_);
 
-    bvhNodesCap_ = bvhTrisCap_ = posCap_ = nrmCap_ = origPosCap_ = 0u;
-    vertTopoCap_ = vertHardCap_ = vertIncCap_ = adjCap_ = diagCap_ = incSegCap_ = segsCap_ = handlesCap_ = 0u;
+    bvhNodesCap_ = bvhTrisCap_ = origPosCap_ = 0u;
+    posCap_[0] = posCap_[1] = nrmCap_[0] = nrmCap_[1] = handlesCap_[0] = handlesCap_[1] = 0u;
+    vertTopoCap_ = vertHardCap_ = vertIncCap_ = adjCap_ = diagCap_ = incSegCap_ = segsCap_ = 0u;
     uploadCap_ = readbackCap_ = 0ull;
     invalidateBvhCache();
 
@@ -165,10 +166,10 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
         ensureDefaultBuf(bvhTrisBuf_,  bvhTrisCap_,  triCount,  sizeof(cad::GpuBvhTri),  D3D12_RESOURCE_FLAG_NONE, true, false, L"QpBvhTris");
     }
 
-    ensureDefaultBuf(posBuf_[0],    posCap_,      qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpPos0");
-    ensureDefaultBuf(posBuf_[1],    posCap_,      qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpPos1");
-    ensureDefaultBuf(nrmBuf_[0],    nrmCap_,      qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpNrm0");
-    ensureDefaultBuf(nrmBuf_[1],    nrmCap_,      qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpNrm1");
+    ensureDefaultBuf(posBuf_[0],    posCap_[0],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpPos0");
+    ensureDefaultBuf(posBuf_[1],    posCap_[1],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpPos1");
+    ensureDefaultBuf(nrmBuf_[0],    nrmCap_[0],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpNrm0");
+    ensureDefaultBuf(nrmBuf_[1],    nrmCap_[1],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpNrm1");
     ensureDefaultBuf(origPosBuf_,   origPosCap_,  qv,          16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpOrigPos");
     ensureDefaultBuf(vertTopoBuf_,  vertTopoCap_, qv,          16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpVertTopo");
     ensureDefaultBuf(vertHardBuf_,  vertHardCap_, qv,          16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpVertHard");
@@ -177,8 +178,8 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     ensureDefaultBuf(diagBuf_,      diagCap_,     diagCnt,      4u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpDiag");
     ensureDefaultBuf(incSegBuf_,    incSegCap_,   incCnt,       4u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpIncSeg");
     ensureDefaultBuf(segsBuf_,      segsCap_,     numSegs,     16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpSegs");
-    ensureDefaultBuf(handlesBuf_[0],handlesCap_,  numSegs * 2u,16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpHandles0");
-    ensureDefaultBuf(handlesBuf_[1],handlesCap_,  numSegs * 2u,16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpHandles1");
+    ensureDefaultBuf(handlesBuf_[0],handlesCap_[0],numSegs * 2u,16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpHandles0");
+    ensureDefaultBuf(handlesBuf_[1],handlesCap_[1],numSegs * 2u,16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpHandles1");
 
     // Pack combined upload staging
     const u64 bBvhNodes = needBvhUpload ? static_cast<u64>(nodeCount) * sizeof(cad::GpuBvhNode) : 0ull;

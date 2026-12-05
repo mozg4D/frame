@@ -225,7 +225,7 @@ void DxrPathTracer::resetAccumulation() {
     }
 }
 
-void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
+bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
                            u32 frameIdx,
                            ViewportTargets& vpTargets,
                            const VisBufRenderer& visBuf,
@@ -236,7 +236,7 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     status_ = PathTracerStatus{};
     const u32 activeInstCount = visBuf.uploadedInstanceCount() > 0 ? visBuf.uploadedInstanceCount() : scene.count();
     if (!ctx_ || !accel_.isSupported() || vpTargets.width == 0 || vpTargets.height == 0 || activeInstCount == 0) {
-        return;
+        return false;
     }
 
     auto& prof = ctx_->profiler();
@@ -304,7 +304,7 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         lastTlasInstanceCount_ = activeInstCount;
         prof.mark(cmd, frameIdx, "DxrTLAS");
     }
-    if (!accel_.hasTlas()) return;
+    if (!accel_.hasTlas()) return false;
 
     // 3. Per-viewport change-tracking (cursor hover & selection intentionally excluded!)
     const bool structChanged    = (scene.structureRevision()  != st.lastStructRev) ||
@@ -424,7 +424,7 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     slCam.fovYRad                   = camera.fovYRad();
     slCam.aspect                    = static_cast<f32>(outW) / static_cast<f32>(std::max(outH, 1u));
     slCam.jitterPx                  = jitterPx;
-    slCam.reset                     = st.forceReset || structChanged || matChanged || cfgChanged;
+    slCam.reset                     = st.forceReset || structChanged || transformChanged || matChanged || cfgChanged;
 
     if (wantDlssRR) {
         auto outToUav = gpu::Dx12Context::makeTextureBarrier(
@@ -651,6 +651,7 @@ void DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     } else {
         status_.activeDenoiserLabel = (st.accumulatedSpp <= 20u && settings.enableAtrous) ? "Prog+A-Trous" : "Progressive";
     }
+    return true;
 }
 
 } // namespace frame::render

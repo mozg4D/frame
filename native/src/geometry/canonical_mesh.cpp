@@ -255,11 +255,12 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     const bool useCornerUvs = (cornerUvs.size() == triCount * 3);
     const bool keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
     const bool keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
-    const f32  cosThresh    = std::cos(std::clamp(creaseAngleDeg, 0.0f, 180.0f) * (kPiF / 180.0f));
+    const f64  creaseDegD   = static_cast<f64>(std::clamp(creaseAngleDeg, 0.0f, 180.0f));
+    const f64  cosThreshD   = std::cos((creaseDegD + 1e-5) * (kPiD / 180.0));
 
-    // 1. Face normals (area-weighted + unit) and vertex -> incident triangle CSR
+    // 1. Face normals (area-weighted + exact f64 unit) and vertex -> incident triangle CSR
     std::vector<Vec3f> faceAreaN(triCount);
-    std::vector<Vec3f> faceUnitN(triCount);
+    std::vector<Vec3d> faceUnitND(triCount);
     std::vector<u32>   incCount(origVCount, 0u);
 
     for (size_t t = 0; t < triCount; ++t) {
@@ -267,10 +268,13 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
         const u32 i1 = indices[t * 3 + 1];
         const u32 i2 = indices[t * 3 + 2];
         if (i0 >= origVCount || i1 >= origVCount || i2 >= origVCount) continue;
-        const Vec3f fn = cross(positions[i1] - positions[i0], positions[i2] - positions[i0]);
-        faceAreaN[t] = fn;
-        const f32 len = length(fn);
-        faceUnitN[t] = len > 1e-18f ? (fn / len) : Vec3f{0.0f, 1.0f, 0.0f};
+        const Vec3d p0{positions[i0].x, positions[i0].y, positions[i0].z};
+        const Vec3d p1{positions[i1].x, positions[i1].y, positions[i1].z};
+        const Vec3d p2{positions[i2].x, positions[i2].y, positions[i2].z};
+        const Vec3d fnD = cross(p1 - p0, p2 - p0);
+        faceAreaN[t] = fnD.toFloat();
+        const f64 lenD = length(fnD);
+        faceUnitND[t] = lenD > 1e-24 ? (fnD * (1.0 / lenD)) : Vec3d{0.0, 1.0, 0.0};
         ++incCount[i0];
         ++incCount[i1];
         ++incCount[i2];
@@ -307,7 +311,7 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     std::vector<std::vector<AliasEntry>> aliases(origVCount);
 
     for (size_t t = 0; t < triCount; ++t) {
-        const Vec3f fnT = faceUnitN[t];
+        const Vec3d fnT = faceUnitND[t];
         for (u32 c = 0; c < 3; ++c) {
             const u32 v = indices[t * 3 + c];
             if (v >= origVCount) continue;
@@ -317,19 +321,19 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
             const u32 end = incOff[v + 1];
             for (u32 k = beg; k < end; ++k) {
                 const u32 t2 = incTris[k];
-                if (t2 == t || dot(fnT, faceUnitN[t2]) >= cosThresh - 1e-5f) {
+                if (t2 == t || dot(fnT, faceUnitND[t2]) >= cosThreshD) {
                     acc = acc + faceAreaN[t2];
                 }
             }
             const f32 accLen = length(acc);
-            const Vec3f cornerN = accLen > 1e-18f ? (acc / accLen) : fnT;
+            const Vec3f cornerN = accLen > 1e-18f ? (acc / accLen) : fnT.toFloat();
             const Vec2f cornerUv = useCornerUvs ? cornerUvs[t * 3 + c] : (keepOrigUvs ? uvs[v] : Vec2f{0.0f, 0.0f});
 
             // Reuse existing shading alias at logical vertex `v` if normal & UV match within epsilon
             u32 matchedIdx = kInvalidU32;
             auto& list = aliases[v];
             for (const AliasEntry& a : list) {
-                if (dot(a.norm, cornerN) > 0.99985f &&
+                if (dot(a.norm, cornerN) > 0.99999f &&
                     (!useCornerUvs || (std::abs(a.uv.x - cornerUv.x) < 1e-5f && std::abs(a.uv.y - cornerUv.y) < 1e-5f))) {
                     matchedIdx = a.newVertIdx;
                     break;

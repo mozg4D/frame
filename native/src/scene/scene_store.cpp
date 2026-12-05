@@ -127,6 +127,7 @@ Guid128 SceneStore::allocateFreshGuid() {
 
 bool SceneClipboard::copySelected(const SceneStore& scene) {
     entries_.clear();
+    frozenMaterials_.clear();
     const auto roots = scene.selectedRoots();
     if (roots.empty()) return false;
 
@@ -139,6 +140,21 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             const u32 s = scene.toDense(id);
             snap.local      = scene.worldTransforms()[s];
             snap.parentGuid = Guid128{};
+        }
+        // Freeze canonical mesh geometry at Copy time so later source edits never affect Paste!
+        if (snap.meshIndex != kInvalidU32) {
+            const u32 frozenIdx = scene.cloneMeshIndex(snap.meshIndex);
+            if (frozenIdx != kInvalidU32) snap.meshIndex = frozenIdx;
+        }
+        // Freeze assigned (or root-inherited) material appearance at Copy time!
+        const u32 matToFreeze = (snap.materialId != kInvalidU32)
+                                    ? snap.materialId
+                                    : (isRoot ? scene.effectiveMaterialId(id) : kInvalidU32);
+        if (matToFreeze != kInvalidU32 && matToFreeze < scene.materials().size()) {
+            snap.materialId = matToFreeze;
+            if (!frozenMaterials_.contains(matToFreeze)) {
+                frozenMaterials_.emplace(matToFreeze, scene.materials()[matToFreeze]);
+            }
         }
         entries_.push_back(std::move(snap));
         for (EntityId child : scene.childrenOf(id)) {
@@ -170,12 +186,32 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
 
     HistoryEntry hist{};
     hist.label = "Paste";
+
+    // Create independent material copies from Copy-time snapshots so editing original materials never alters pasted appearance!
+    std::unordered_map<u32, u32> matIdRemap;
+    if (!frozenMaterials_.empty()) {
+        std::vector<u32> matKeys;
+        matKeys.reserve(frozenMaterials_.size());
+        for (const auto& [k, _] : frozenMaterials_) matKeys.push_back(k);
+        std::sort(matKeys.begin(), matKeys.end());
+        for (u32 origMatId : matKeys) {
+            MaterialRecord mCopy = frozenMaterials_.at(origMatId);
+            mCopy.uid = scene.allocateFreshGuid();
+            const u32 newMatId = scene.addMaterial(mCopy);
+            matIdRemap.emplace(origMatId, newMatId);
+            if (recordUndo) {
+                hist.ops.push_back(HistoryMaterialOp{newMatId, true, {}, mCopy});
+            }
+        }
+    }
+
     std::vector<EntityId> created;
     created.reserve(entries_.size());
 
     for (const auto& orig : entries_) {
         EntitySnapshot copy = orig;
         copy.guid = guidRemap[orig.guid];
+        copy.siblingOrder = kInvalidSiblingOrder;
         if (orig.parentGuid.isValid()) {
             if (auto it = guidRemap.find(orig.parentGuid); it != guidRemap.end()) {
                 copy.parentGuid = it->second;
@@ -189,8 +225,17 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
                 copy.instanceParams.sourceGuid = it->second;
             }
         }
-        // Clone canonical mesh geometry on Paste so pasted meshes are independent from source!
-        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32) {
+        // Remap frozen material IDs to this paste's independent material copies
+        if (copy.materialId != kInvalidU32) {
+            if (auto mit = matIdRemap.find(copy.materialId); mit != matIdRemap.end()) {
+                copy.materialId = mit->second;
+                if (copy.materialId < scene.materials().size()) {
+                    copy.colorRgba8 = scene.materials()[copy.materialId].previewRgba8();
+                }
+            }
+        }
+        // Clone frozen mesh geometry on Paste so repeated pastes also own independent mesh slots!
+        if (copy.meshIndex != kInvalidU32) {
             const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
         }
@@ -200,7 +245,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             created.push_back(nid);
             if (!orig.parentGuid.isValid()) newRoots.push_back(nid);
             if (recordUndo) {
-                hist.ops.push_back(HistoryEntityCreateOp{copy});
+                hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
             }
         }
     }
@@ -262,6 +307,7 @@ void SceneStore::reserve(u32 cap) {
     dirtyTransform_.reserve(cap);
     dirtyGpu_.reserve(cap);
     names_.reserve(cap);
+    siblingOrders_.reserve(cap);
     guidMap_.reserve(cap);
 }
 
@@ -292,7 +338,9 @@ void SceneStore::clear() {
     lightParams_.clear();
     activeSymOcc_ = {};
     lastEvaluatedOccurrences_.clear();
-    siblingOrder_.clear();
+    siblingOrders_.clear();
+    nextSiblingOrder_      = 16;
+    hasCustomSiblingOrder_ = false;
     cameraParams_.clear();
     splineData_.clear();
     splinePatchParams_.clear();
@@ -445,6 +493,10 @@ bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
 
 bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx) {
     if (materialId >= materials_.size() || isDefaultMaterial(materialId) || mapSlot >= kMapSlotCount || assetIdx >= textureAssets_.size()) return false;
+    if (materials_[materialId].mapAssets[mapSlot] == assetIdx &&
+        materials_[materialId].mapGuids[mapSlot] == textureAssets_[assetIdx].uid) {
+        return true;
+    }
     const MaterialRecord before = materials_[materialId];
     MaterialRecord after = before;
     after.mapAssets[mapSlot] = assetIdx;
@@ -774,6 +826,8 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
     auto beforeMats     = materials_;
     auto beforeEntMats  = materialIds_;
     auto beforeFaceTags = materialTags_;
+    std::vector<std::pair<u32, std::vector<u32>>> beforeMeshPalettes;
+    std::vector<std::pair<u32, std::vector<u32>>> afterMeshPalettes;
 
     auto applyRemap = [&](const std::vector<MaterialRecord>& targetMats, const std::vector<u32>& remap) {
         materials_ = targetMats;
@@ -790,13 +844,24 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
                 if (tg.materialId < remap.size()) tg.materialId = remap[tg.materialId];
             }
         }
-        for (auto& m : meshes) {
-            for (u32& gMid : m.materialPalette) {
-                if (gMid < remap.size()) gMid = remap[gMid];
+        for (u32 mi = 0; mi < meshes.size(); ++mi) {
+            auto& pal = meshes[mi].materialPalette;
+            bool palChanged = false;
+            std::vector<u32> oldPal;
+            for (u32& gMid : pal) {
+                if (gMid < remap.size() && remap[gMid] != gMid) {
+                    if (!palChanged) { oldPal = pal; palChanged = true; }
+                    gMid = remap[gMid];
+                }
+            }
+            if (palChanged) {
+                beforeMeshPalettes.emplace_back(mi, std::move(oldPal));
+                afterMeshPalettes.emplace_back(mi, pal);
             }
         }
         fullGpuUploadPending_ = true;
         ++materialRevision_;
+        if (!afterMeshPalettes.empty()) ++meshPaletteRevision_;
     };
 
     applyRemap(newMats, finalRemap);
@@ -804,16 +869,23 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
     HistoryCustomOp cop{};
     cop.approxBytes = sizeof(MaterialRecord) * (beforeMats.size() + newMats.size()) + 1024u;
     cop.undoFn = [this, beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
-                  beforeFaceTags = std::move(beforeFaceTags)]() {
+                  beforeFaceTags = std::move(beforeFaceTags), beforeMeshPalettes = std::move(beforeMeshPalettes)]() {
         materials_ = beforeMats;
         materialGuidMap_.clear();
         for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
         if (beforeEntMats.size() == materialIds_.size()) materialIds_ = beforeEntMats;
         materialTags_ = beforeFaceTags;
+        if (canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
+            for (const auto& [mi, pal] : beforeMeshPalettes) {
+                if (mi < canonicalMeshesMut_->size()) (*canonicalMeshesMut_)[mi].materialPalette = pal;
+            }
+            ++meshPaletteRevision_;
+        }
         fullGpuUploadPending_ = true;
         ++materialRevision_;
     };
-    cop.redoFn = [this, newMats = std::move(newMats), finalRemap = std::move(finalRemap)]() {
+    cop.redoFn = [this, newMats = std::move(newMats), finalRemap = std::move(finalRemap),
+                  afterMeshPalettes = std::move(afterMeshPalettes)]() {
         materials_ = newMats;
         materialGuidMap_.clear();
         for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
@@ -824,6 +896,12 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
             for (auto& tg : tags) {
                 if (tg.materialId < finalRemap.size()) tg.materialId = finalRemap[tg.materialId];
             }
+        }
+        if (canonicalMeshesMut_ && !afterMeshPalettes.empty()) {
+            for (const auto& [mi, pal] : afterMeshPalettes) {
+                if (mi < canonicalMeshesMut_->size()) (*canonicalMeshesMut_)[mi].materialPalette = pal;
+            }
+            ++meshPaletteRevision_;
         }
         fullGpuUploadPending_ = true;
         ++materialRevision_;
@@ -841,6 +919,19 @@ u32 SceneStore::pruneUnusedTextureAssets() {
             if (ai < orig) used[ai] = true;
         }
     }
+    // Retain texture assets still leased by Undo/Redo history entries (P1-18 / AGENTS.md history lease)
+    auto markHistoryAssets = [&](const std::vector<HistoryEntry>& stack) {
+        for (const auto& he : stack) {
+            for (const auto& op : he.ops) {
+                if (const auto* mop = std::get_if<HistoryMaterialOp>(&op)) {
+                    for (u32 ai : mop->beforeMat.mapAssets) if (ai < orig) used[ai] = true;
+                    for (u32 ai : mop->afterMat.mapAssets)  if (ai < orig) used[ai] = true;
+                }
+            }
+        }
+    };
+    markHistoryAssets(undoStack_);
+    markHistoryAssets(redoStack_);
     std::vector<TextureAssetRecord> kept;
     std::vector<u32> remap(orig, kInvalidU32);
     for (u32 i = 0; i < orig; ++i) {
@@ -921,7 +1012,10 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     if (desc.parent.isValid() && handles_.isAlive(desc.parent)) {
         parentSlot = handles_.toDense(desc.parent);
         depth      = static_cast<u16>(depths_[parentSlot] + 1u);
-        initWorld  = Mat4d::mulAffine(worldTransforms_[parentSlot], desc.local);
+        // Frame contract: direct children of a Cloner are input links whose authored world frames do not inherit Cloner transform!
+        initWorld  = (kinds_[parentSlot] == EntityKind::Cloner)
+                         ? desc.local
+                         : Mat4d::mulAffine(worldTransforms_[parentSlot], desc.local);
     }
 
     EntityKind resolvedKind = desc.kind;
@@ -949,6 +1043,14 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     dirtyTransform_.push_back(1);
     dirtyGpu_.push_back(1);
     names_.push_back(desc.name);
+    i32 assignedOrder = desc.siblingOrder;
+    if (assignedOrder == kInvalidSiblingOrder) {
+        assignedOrder = nextSiblingOrder_;
+        nextSiblingOrder_ += 16;
+    } else if (assignedOrder >= nextSiblingOrder_) {
+        nextSiblingOrder_ = assignedOrder + 16;
+    }
+    siblingOrders_.push_back(assignedOrder);
 
     if (resolvedKind == EntityKind::Instance) {
         instanceParams_[id.raw] = desc.instanceParams;
@@ -1111,6 +1213,7 @@ void SceneStore::destroyEntity(EntityId id) {
         dirtyTransform_[slot]  = 1;
         dirtyGpu_[slot]        = 1;
         names_[slot]           = std::move(names_[last]);
+        siblingOrders_[slot]   = siblingOrders_[last];
         handles_.updateDense(movedId, slot);
     }
 
@@ -1133,6 +1236,7 @@ void SceneStore::destroyEntity(EntityId id) {
     dirtyTransform_.pop_back();
     dirtyGpu_.pop_back();
     names_.pop_back();
+    siblingOrders_.pop_back();
 
     handles_.free(id);
     if (!primarySelected_.isValid() && selectedCount_ > 0) {
@@ -1166,6 +1270,24 @@ void SceneStore::setLocalTransform(EntityId id, const Mat4d& local) {
     markDirtySlot(slot);
     if (kinds_[slot] == EntityKind::Light) ++lightRevision_;
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
+    // Moving a Target (or an ancestor of a Target) must dirty the constrained owner so evaluateHierarchy
+    // recomputes its authored world matrix before reapplying the Target constraint!
+    if (!targetParams_.empty()) {
+        for (const auto& [rawId, tp] : targetParams_) {
+            const EntityId tid{rawId};
+            if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
+            if (tid == id || isAncestorOf(id, tid)) {
+                const EntityId ownerId = findByGuid(tp.targetGuid);
+                if (ownerId.isValid()) {
+                    const u32 oSlot = handles_.toDense(ownerId);
+                    if (oSlot != kInvalidU32 && !dirtyTransform_[oSlot]) {
+                        dirtyTransform_[oSlot] = 1;
+                        dirtyTransformList_.push_back(oSlot);
+                    }
+                }
+            }
+        }
+    }
     // Moving a descendant of a CAD generator (SplinePatch/Extrude/Lathe/Sweep/Boolean/Unite) or an
     // Instance source used by one immediately dirties CAD evaluation (BUG-C025) without hurting 500k scenes.
     if (hasCadGenerators()) {
@@ -1260,6 +1382,22 @@ void SceneStore::setEnabled(EntityId id, bool enabled) {
     else flags_[slot] &= static_cast<u8>(~kEntityEnabled);
     markDirtySlot(slot);
     if (kinds_[slot] == EntityKind::Light) ++lightRevision_;
+    if (kinds_[slot] == EntityKind::Target) {
+        if (auto it = targetParams_.find(id.raw); it != targetParams_.end() && it->second.targetGuid.isValid()) {
+            const EntityId ownerId = findByGuid(it->second.targetGuid);
+            if (ownerId.isValid()) {
+                const u32 oSlot = handles_.toDense(ownerId);
+                if (oSlot != kInvalidU32) {
+                    if (!dirtyTransform_[oSlot]) {
+                        dirtyTransform_[oSlot] = 1;
+                        dirtyTransformList_.push_back(oSlot);
+                    }
+                    markDirtySlot(oSlot);
+                }
+            }
+        }
+        ++transformRevision_;
+    }
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     ++visibilityRevision_;
@@ -2088,7 +2226,7 @@ std::vector<EntityId> SceneStore::childrenOf(EntityId id) const {
     for (u32 i = 0; i < n; ++i) {
         if (parentSlots_[i] == slot) out.push_back(entityIds_[i]);
     }
-    if (!siblingOrder_.empty() && out.size() > 1) {
+    if (out.size() > 1) {
         std::stable_sort(out.begin(), out.end(), [&](EntityId a, EntityId b) {
             return siblingOrderOf(a) < siblingOrderOf(b);
         });
@@ -2097,10 +2235,36 @@ std::vector<EntityId> SceneStore::childrenOf(EntityId id) const {
 }
 
 i32 SceneStore::siblingOrderOf(EntityId id) const {
-    auto it = siblingOrder_.find(id.raw);
-    if (it != siblingOrder_.end()) return it->second;
     const u32 s = handles_.toDense(id);
-    return (s != kInvalidU32) ? static_cast<i32>(s * 16u) : 0;
+    return (s != kInvalidU32 && s < siblingOrders_.size()) ? siblingOrders_[s] : 0;
+}
+
+std::vector<Guid128> SceneStore::orderedGuids() const {
+    const u32 n = count();
+    std::vector<EntityId> roots;
+    roots.reserve(n);
+    for (u32 i = 0; i < n; ++i) {
+        if (parentSlots_[i] == kInvalidU32) roots.push_back(entityIds_[i]);
+    }
+    if (roots.size() > 1) {
+        std::stable_sort(roots.begin(), roots.end(), [&](EntityId a, EntityId b) {
+            return siblingOrderOf(a) < siblingOrderOf(b);
+        });
+    }
+    std::vector<Guid128> out;
+    out.reserve(n);
+    std::unordered_set<u32> seen;
+    seen.reserve(n);
+    auto visit = [&](auto& self, EntityId id) -> void {
+        if (!isAlive(id) || !seen.insert(id.raw).second) return;
+        out.push_back(guids_[handles_.toDense(id)]);
+        for (EntityId c : childrenOf(id)) self(self, c);
+    };
+    for (EntityId r : roots) visit(visit, r);
+    for (u32 i = 0; i < n; ++i) {
+        if (seen.insert(entityIds_[i].raw).second) out.push_back(guids_[i]);
+    }
+    return out;
 }
 
 bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bool placeAfter, bool recordUndo) {
@@ -2110,12 +2274,13 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
     const EntityId targetParent = parentOf(targetSibling);
     const EntityId oldParent    = parentOf(id);
 
-    const auto beforeOrder = siblingOrder_;
     const u32 slot = handles_.toDense(id);
     const Guid128 eGuid = guids_[slot];
     const Guid128 oldPGuid = oldParent.isValid() ? guids_[handles_.toDense(oldParent)] : Guid128{};
     const Guid128 newPGuid = targetParent.isValid() ? guids_[handles_.toDense(targetParent)] : Guid128{};
     const Mat4d beforeLocal = localTransforms_[slot];
+    const i32 movedBeforeOrder = siblingOrders_[slot];
+    const bool wasCustom = hasCustomSiblingOrder_;
 
     bool reparented = false;
     if (oldParent != targetParent) {
@@ -2132,15 +2297,33 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
     std::stable_sort(sibs.begin(), sibs.end(), [&](EntityId a, EntityId b) {
         return siblingOrderOf(a) < siblingOrderOf(b);
     });
+
+    // Capture exact GUID-keyed sibling orders before mutation (survives destroy+restore cycles!)
+    std::vector<std::pair<Guid128, i32>> beforeOrders;
+    beforeOrders.reserve(sibs.size() + 1u);
+    for (EntityId sId : sibs) {
+        const u32 ss = handles_.toDense(sId);
+        beforeOrders.emplace_back(guids_[ss], (sId == id) ? movedBeforeOrder : siblingOrders_[ss]);
+    }
+
     sibs.erase(std::remove(sibs.begin(), sibs.end(), id), sibs.end());
     auto posIt = std::find(sibs.begin(), sibs.end(), targetSibling);
     if (posIt == sibs.end()) return false;
     if (placeAfter) ++posIt;
     sibs.insert(posIt, id);
 
+    std::vector<std::pair<Guid128, i32>> afterOrders;
+    afterOrders.reserve(sibs.size());
     for (size_t i = 0; i < sibs.size(); ++i) {
-        siblingOrder_[sibs[i].raw] = static_cast<i32>(i * 16u);
+        const u32 ss = handles_.toDense(sibs[i]);
+        const i32 ord = static_cast<i32>(i * 16u);
+        siblingOrders_[ss] = ord;
+        afterOrders.emplace_back(guids_[ss], ord);
     }
+    if (static_cast<i32>(sibs.size() * 16u + 16u) > nextSiblingOrder_) {
+        nextSiblingOrder_ = static_cast<i32>(sibs.size() * 16u + 16u);
+    }
+    hasCustomSiblingOrder_ = true;
     ++structureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     fullGpuUploadPending_ = true;
@@ -2151,17 +2334,24 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
         if (reparented) {
             h.ops.push_back(HistoryReparentOp{eGuid, oldPGuid, newPGuid, beforeLocal, localTransforms_[handles_.toDense(id)]});
         }
-        auto afterOrder = siblingOrder_;
         HistoryCustomOp cop{};
-        cop.approxBytes = (beforeOrder.size() + afterOrder.size()) * 16u + 64u;
-        cop.undoFn = [this, b = beforeOrder]() {
-            siblingOrder_ = b;
+        cop.approxBytes = (beforeOrders.size() + afterOrders.size()) * sizeof(std::pair<Guid128, i32>) + 64u;
+        cop.undoFn = [this, b = std::move(beforeOrders), wasCustom]() {
+            for (const auto& [g, ord] : b) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+            }
+            hasCustomSiblingOrder_ = wasCustom;
             ++structureRevision_;
             if (hasCadGenerators()) ++cadGeneratorRevision_;
             fullGpuUploadPending_ = true;
         };
-        cop.redoFn = [this, a = std::move(afterOrder)]() {
-            siblingOrder_ = a;
+        cop.redoFn = [this, a = std::move(afterOrders)]() {
+            for (const auto& [g, ord] : a) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+            }
+            hasCustomSiblingOrder_ = true;
             ++structureRevision_;
             if (hasCadGenerators()) ++cadGeneratorRevision_;
             fullGpuUploadPending_ = true;
@@ -2217,8 +2407,9 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     snap.colorRgba8  = colorRgba8_[slot];
     snap.roughness8  = roughness8_[slot];
     snap.metallic8   = metallic8_[slot];
-    snap.matType     = matTypes_[slot];
-    snap.flags       = flags_[slot];
+    snap.matType      = matTypes_[slot];
+    snap.flags        = flags_[slot];
+    snap.siblingOrder = siblingOrders_[slot];
     if (auto it = instanceParams_.find(id.raw); it != instanceParams_.end()) {
         snap.hasInstance = true; snap.instanceParams = it->second;
     }
@@ -2287,8 +2478,9 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     d.colorRgba8  = snap.colorRgba8;
     d.roughness8  = snap.roughness8;
     d.metallic8   = snap.metallic8;
-    d.matType     = snap.matType;
-    d.flags       = static_cast<u8>(snap.flags & ~kEntityHovered);
+    d.matType      = snap.matType;
+    d.flags        = static_cast<u8>(snap.flags & ~kEntityHovered);
+    d.siblingOrder = snap.siblingOrder;
     if (snap.hasInstance)    d.instanceParams    = snap.instanceParams;
     if (snap.hasSymmetry)    d.symmetryParams    = snap.symmetryParams;
     if (snap.hasCloner)      d.clonerParams      = snap.clonerParams;
@@ -2328,22 +2520,27 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
 
     // Compute exact live world transform from authored localTransforms_ chain so reparenting
     // immediately after setLocalTransform (before evaluateHierarchy) never reads stale worldTransforms_ (BUG-F003).
+    // Frame contract: direct children of a Cloner do NOT inherit the Cloner's transform!
     auto computeLiveWorld = [&](u32 s) -> Mat4d {
         Mat4d w = localTransforms_[s];
         u32 p = parentSlots_[s];
         u32 guard = 0;
         while (p != kInvalidU32 && p < localTransforms_.size() && guard++ < 4096u) {
+            if (kinds_[p] == EntityKind::Cloner) break;
             w = Mat4d::mulAffine(localTransforms_[p], w);
             p = parentSlots_[p];
         }
         return w;
     };
+    const bool newParentIsCloner = (newParentSlot != kInvalidU32 && kinds_[newParentSlot] == EntityKind::Cloner);
     const Mat4d oldWorld       = computeLiveWorld(slot);
-    const Mat4d newParentWorld = (newParentSlot != kInvalidU32) ? computeLiveWorld(newParentSlot) : Mat4d::identity();
+    const Mat4d newParentWorld = (newParentSlot != kInvalidU32 && !newParentIsCloner)
+                                     ? computeLiveWorld(newParentSlot)
+                                     : Mat4d::identity();
 
     Mat4d afterLocal = beforeLocal;
     if (preserveWorldFrame) {
-        if (newParentSlot != kInvalidU32) {
+        if (newParentSlot != kInvalidU32 && !newParentIsCloner) {
             afterLocal = Mat4d::mulAffine(Mat4d::inverseAffine(newParentWorld), oldWorld);
         } else {
             afterLocal = oldWorld;
@@ -2352,7 +2549,7 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
 
     parentSlots_[slot]     = newParentSlot;
     localTransforms_[slot] = afterLocal;
-    worldTransforms_[slot] = (newParentSlot != kInvalidU32)
+    worldTransforms_[slot] = (newParentSlot != kInvalidU32 && !newParentIsCloner)
                                  ? Mat4d::mulAffine(newParentWorld, afterLocal)
                                  : afterLocal;
     depthOrderDirty_      = true;
@@ -2371,11 +2568,27 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
 }
 
 EntityId SceneStore::groupSelected(const std::string& name, bool recordUndo) {
-    const auto roots = selectedRoots();
+    auto roots = selectedRoots();
     if (roots.empty()) return EntityId::invalid();
 
-    // Group inherits first selected root's parent and centers at centroid of selected roots' world pivots
+    // Order selected roots in authored hierarchy preorder so Group occupies the first selected row
+    // and retains authored selected-root order inside the new Group!
+    if (roots.size() > 1) {
+        std::unordered_map<u32, u32> preorderRank;
+        const auto ordered = orderedGuids();
+        preorderRank.reserve(ordered.size());
+        for (u32 i = 0; i < static_cast<u32>(ordered.size()); ++i) {
+            const EntityId eid = findByGuid(ordered[i]);
+            if (eid.isValid()) preorderRank[eid.raw] = i;
+        }
+        std::stable_sort(roots.begin(), roots.end(), [&](EntityId a, EntityId b) {
+            return preorderRank[a.raw] < preorderRank[b.raw];
+        });
+    }
+
+    // Group inherits first selected root's parent and sibling row, centered at centroid of selected roots' world pivots
     const u32 firstSlot = handles_.toDense(roots[0]);
+    const i32 firstOrder = siblingOrders_[firstSlot];
     const EntityId groupParent = parentOf(roots[0]);
     Vec3d centroid{0.0, 0.0, 0.0};
     for (EntityId r : roots) {
@@ -2389,15 +2602,18 @@ EntityId SceneStore::groupSelected(const std::string& name, bool recordUndo) {
     Mat4d groupLocal = groupWorld;
     if (groupParent.isValid()) {
         const u32 pSlot = handles_.toDense(groupParent);
-        groupLocal = Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), groupWorld);
+        if (kinds_[pSlot] != EntityKind::Cloner) {
+            groupLocal = Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), groupWorld);
+        }
     }
 
     EntityCreateDesc gd{};
-    gd.name   = name;
-    gd.kind   = EntityKind::Group;
-    gd.parent = groupParent;
-    gd.local  = groupLocal;
-    gd.flags  = kEntityVisible | kEntityEnabled;
+    gd.name         = name;
+    gd.kind         = EntityKind::Group;
+    gd.parent       = groupParent;
+    gd.local        = groupLocal;
+    gd.flags        = kEntityVisible | kEntityEnabled;
+    gd.siblingOrder = firstOrder;
     const EntityId groupId = createEntity(gd);
     const u32 gSlot = handles_.toDense(groupId);
     worldTransforms_[gSlot] = groupWorld;
@@ -2410,20 +2626,48 @@ EntityId SceneStore::groupSelected(const std::string& name, bool recordUndo) {
 
     const Guid128 groupGuid = guids_[gSlot];
     const Mat4d invGroupWorld = Mat4d::inverseAffine(groupWorld);
-    for (EntityId r : roots) {
+    std::vector<std::pair<Guid128, i32>> beforeChildOrders;
+    std::vector<std::pair<Guid128, i32>> afterChildOrders;
+    beforeChildOrders.reserve(roots.size());
+    afterChildOrders.reserve(roots.size());
+
+    for (size_t idx = 0; idx < roots.size(); ++idx) {
+        const EntityId r = roots[idx];
         const u32 rs = handles_.toDense(r);
         const Guid128 rGuid = guids_[rs];
         const Guid128 oldPGuid = (parentSlots_[rs] != kInvalidU32) ? guids_[parentSlots_[rs]] : Guid128{};
         const Mat4d beforeLocal = localTransforms_[rs];
         const Mat4d afterLocal  = Mat4d::mulAffine(invGroupWorld, worldTransforms_[rs]);
+        beforeChildOrders.emplace_back(rGuid, siblingOrders_[rs]);
+        const i32 newChildOrder = static_cast<i32>(idx * 16u);
+        siblingOrders_[rs]   = newChildOrder;
+        afterChildOrders.emplace_back(rGuid, newChildOrder);
         parentSlots_[rs]     = gSlot;
         localTransforms_[rs] = afterLocal;
         if (recordUndo) {
             hist.ops.push_back(HistoryReparentOp{rGuid, oldPGuid, groupGuid, beforeLocal, afterLocal});
         }
     }
+    if (recordUndo && !beforeChildOrders.empty()) {
+        HistoryCustomOp ordOp{};
+        ordOp.approxBytes = (beforeChildOrders.size() + afterChildOrders.size()) * sizeof(std::pair<Guid128, i32>) + 64u;
+        ordOp.undoFn = [this, b = std::move(beforeChildOrders)]() {
+            for (const auto& [g, ord] : b) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+            }
+            ++structureRevision_;
+        };
+        ordOp.redoFn = [this, a = std::move(afterChildOrders)]() {
+            for (const auto& [g, ord] : a) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+            }
+            ++structureRevision_;
+        };
+        hist.ops.push_back(std::move(ordOp));
+    }
 
-    (void)firstSlot;
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
@@ -2450,21 +2694,87 @@ u32 SceneStore::ungroupSelected(bool recordUndo) {
         if (kinds_[gSlot] != EntityKind::Group) continue;
 
         const EntityId grandParent = parentOf(gid);
+        const u32 gpSlot = grandParent.isValid() ? handles_.toDense(grandParent) : kInvalidU32;
+        const bool gpIsCloner = (gpSlot != kInvalidU32 && kinds_[gpSlot] == EntityKind::Cloner);
         const Guid128  gGuid       = guids_[gSlot];
-        const Guid128  gpGuid      = grandParent.isValid() ? guids_[handles_.toDense(grandParent)] : Guid128{};
-        const Mat4d    invGpWorld  = grandParent.isValid()
-                                         ? Mat4d::inverseAffine(worldTransforms_[handles_.toDense(grandParent)])
+        const Guid128  gpGuid      = (gpSlot != kInvalidU32) ? guids_[gpSlot] : Guid128{};
+        const Mat4d    invGpWorld  = (gpSlot != kInvalidU32 && !gpIsCloner)
+                                         ? Mat4d::inverseAffine(worldTransforms_[gpSlot])
                                          : Mat4d::identity();
 
+        // Gather current grandparent siblings in display order so kids replace Group in place!
+        std::vector<EntityId> gpSibs;
+        for (u32 i = 0; i < count(); ++i) {
+            if (parentSlots_[i] == gpSlot) gpSibs.push_back(entityIds_[i]);
+        }
+        std::stable_sort(gpSibs.begin(), gpSibs.end(), [&](EntityId a, EntityId b) {
+            return siblingOrderOf(a) < siblingOrderOf(b);
+        });
         const auto kids = childrenOf(gid);
+
+        // Capture GUID-keyed sibling orders before ungrouping (for exact Undo!)
+        std::vector<std::pair<Guid128, i32>> beforeOrders;
+        beforeOrders.reserve(gpSibs.size() + kids.size());
+        for (EntityId sId : gpSibs) {
+            const u32 ss = handles_.toDense(sId);
+            beforeOrders.emplace_back(guids_[ss], siblingOrders_[ss]);
+        }
+        for (EntityId cId : kids) {
+            const u32 cs = handles_.toDense(cId);
+            beforeOrders.emplace_back(guids_[cs], siblingOrders_[cs]);
+        }
+
+        // Build flattened sibling list replacing `gid` with `kids` in exact authored order
+        std::vector<EntityId> flattened;
+        flattened.reserve(gpSibs.size() + kids.size());
+        for (EntityId sId : gpSibs) {
+            if (sId == gid) {
+                flattened.insert(flattened.end(), kids.begin(), kids.end());
+            } else {
+                flattened.push_back(sId);
+            }
+        }
+        std::vector<std::pair<Guid128, i32>> afterOrders;
+        afterOrders.reserve(flattened.size());
+        for (size_t idx = 0; idx < flattened.size(); ++idx) {
+            const u32 fs = handles_.toDense(flattened[idx]);
+            const i32 ord = static_cast<i32>(idx * 16u);
+            siblingOrders_[fs] = ord;
+            afterOrders.emplace_back(guids_[fs], ord);
+        }
+        if (static_cast<i32>(flattened.size() * 16u + 16u) > nextSiblingOrder_) {
+            nextSiblingOrder_ = static_cast<i32>(flattened.size() * 16u + 16u);
+        }
+
+        // Push order restoration op BEFORE reparent/delete so Undo restores Group first, then exact siblingOrders!
+        if (recordUndo && !beforeOrders.empty()) {
+            HistoryCustomOp ordOp{};
+            ordOp.approxBytes = (beforeOrders.size() + afterOrders.size()) * sizeof(std::pair<Guid128, i32>) + 64u;
+            ordOp.undoFn = [this, b = std::move(beforeOrders)]() {
+                for (const auto& [g, ord] : b) {
+                    const EntityId eid = findByGuid(g);
+                    if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+                }
+                ++structureRevision_;
+            };
+            ordOp.redoFn = [this, a = std::move(afterOrders)]() {
+                for (const auto& [g, ord] : a) {
+                    const EntityId eid = findByGuid(g);
+                    if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+                }
+                ++structureRevision_;
+            };
+            hist.ops.push_back(std::move(ordOp));
+        }
+
         for (EntityId child : kids) {
             const u32 cs = handles_.toDense(child);
             const Guid128 cGuid = guids_[cs];
             const Mat4d beforeLocal = localTransforms_[cs];
-            const Mat4d afterLocal  = grandParent.isValid()
+            const Mat4d afterLocal  = (gpSlot != kInvalidU32 && !gpIsCloner)
                                           ? Mat4d::mulAffine(invGpWorld, worldTransforms_[cs])
                                           : worldTransforms_[cs];
-            parentSlots_[cs]     = grandParent.isValid() ? handles_.toDense(grandParent) : kInvalidU32;
+            parentSlots_[cs]     = gpSlot;
             localTransforms_[cs] = afterLocal;
             lifted.push_back(child);
             if (recordUndo) {
@@ -2521,6 +2831,7 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
     for (const auto& orig : snaps) {
         EntitySnapshot copy = orig;
         copy.guid = remap[orig.guid];
+        copy.siblingOrder = kInvalidSiblingOrder;
         if (auto it = remap.find(orig.parentGuid); it != remap.end()) {
             copy.parentGuid = it->second;
         }
@@ -2538,7 +2849,7 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         const EntityId nid = restoreEntitySnapshot(copy);
         if (nid.isValid()) {
             if (rootGuidSet.contains(orig.guid)) newRoots.push_back(nid);
-            if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{copy});
+            if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(nid)});
         }
     }
 
@@ -2626,7 +2937,7 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
         }
 
         const u32 pSlot = parentSlots_[slot];
-        const Mat4d afterLocal = (pSlot != kInvalidU32)
+        const Mat4d afterLocal = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner)
                                      ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), afterWorld)
                                      : afterWorld;
 
@@ -2707,7 +3018,11 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             ed.pivot       = localPivots_[gSlot];
             ed.splineData.cage = std::move(bakedCage);
             ed.localSphere = spline_edit::computeCageSphere(ed.splineData.cage);
+            ed.materialId  = materialIds_[gSlot];
             ed.colorRgba8  = colorRgba8_[gSlot];
+            ed.roughness8  = roughness8_[gSlot];
+            ed.metallic8   = metallic8_[gSlot];
+            ed.matType     = matTypes_[gSlot];
             ed.flags       = kEntityVisible | kEntityEnabled;
             const EntityId eid = createEntity(ed);
             baked.push_back(eid);
@@ -2781,15 +3096,100 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
     if (k != EntityKind::Instance && k != EntityKind::Symmetry && k != EntityKind::Cloner) return baked;
 
+    const EntityId genParent = parentOf(genId);
+    const u32 gpSlot = genParent.isValid() ? handles_.toDense(genParent) : kInvalidU32;
+    const bool gpIsCloner = (gpSlot != kInvalidU32 && kinds_[gpSlot] == EntityKind::Cloner);
+    const Mat4d invParentW = (gpSlot != kInvalidU32 && !gpIsCloner)
+                                 ? Mat4d::inverseAffine(worldTransforms_[gpSlot])
+                                 : Mat4d::identity();
+    const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
+
+    // Frame contract: Unpacking an internal Instance clones the complete independent source hierarchy
+    // (preserving Groups, Meshes, ParamSplines, parameters, pivots) at the Instance's evaluated placement!
+    if (k == EntityKind::Instance) {
+        if (const auto* ip = instanceParams(genId); ip && ip->sourceGuid.isValid()) {
+            const EntityId src = findByGuid(ip->sourceGuid);
+            if (src.isValid() && src != genId && !isAncestorOf(src, genId)) {
+                const auto srcTree = subtreeOf(src);
+                if (!srcTree.empty()) {
+                    std::unordered_map<Guid128, Guid128, Guid128Hash> remap;
+                    remap.reserve(srcTree.size());
+                    std::vector<EntitySnapshot> snaps;
+                    snaps.reserve(srcTree.size());
+                    for (EntityId sid : srcTree) {
+                        EntitySnapshot sn = snapshotEntity(sid);
+                        remap.emplace(sn.guid, allocateFreshGuid());
+                        snaps.push_back(std::move(sn));
+                    }
+
+                    const u32 srcSlot = handles_.toDense(src);
+                    const Mat4d genWorld = worldTransforms_[gSlot];
+                    const Mat4d srcPivotInv = Mat4d::inverseAffine(localPivots_[srcSlot]);
+                    const Mat4d clonedRootWorld = Mat4d::mulAffine(genWorld, srcPivotInv);
+                    const Mat4d clonedRootLocal = Mat4d::mulAffine(invParentW, clonedRootWorld);
+                    const u32 ownMat = effectiveMaterialId(genId);
+
+                    HistoryEntry hist{};
+                    hist.label = "Make Editable";
+                    EntityId clonedRoot = EntityId::invalid();
+
+                    for (size_t si = 0; si < snaps.size(); ++si) {
+                        EntitySnapshot copy = snaps[si];
+                        copy.guid = remap[snaps[si].guid];
+                        copy.siblingOrder = kInvalidSiblingOrder;
+                        if (si == 0) {
+                            copy.parentGuid = (gpSlot != kInvalidU32) ? guids_[gpSlot] : Guid128{};
+                            copy.local      = clonedRootLocal;
+                        } else if (auto it = remap.find(snaps[si].parentGuid); it != remap.end()) {
+                            copy.parentGuid = it->second;
+                        }
+                        if (copy.hasInstance && copy.instanceParams.sourceGuid.isValid()) {
+                            if (auto it = remap.find(copy.instanceParams.sourceGuid); it != remap.end()) {
+                                copy.instanceParams.sourceGuid = it->second;
+                            }
+                        }
+                        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32 && cloneMeshFn_) {
+                            const u32 clonedIdx = cloneMeshFn_(copy.meshIndex);
+                            if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
+                        }
+                        if (ownMat != kInvalidU32 && copy.materialId == kInvalidU32 && si == 0) {
+                            copy.materialId = ownMat;
+                            if (ownMat < materials_.size()) copy.colorRgba8 = materials_[ownMat].previewRgba8();
+                        }
+                        copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
+                        const EntityId nid = restoreEntitySnapshot(copy);
+                        if (nid.isValid()) {
+                            if (si == 0) clonedRoot = nid;
+                            if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(nid)});
+                        }
+                    }
+
+                    if (clonedRoot.isValid()) {
+                        baked.push_back(clonedRoot);
+                        const bool wasEnabled = (flags_[gSlot] & kEntityEnabled) != 0;
+                        if (wasEnabled) {
+                            setEnabled(genId, false);
+                            if (recordUndo) {
+                                HistoryEntityMetaOp mop{};
+                                mop.entityGuid = guids_[gSlot];
+                                mop.field      = EntityMetaField::Enabled;
+                                mop.beforeBool = true;
+                                mop.afterBool  = false;
+                                hist.ops.push_back(std::move(mop));
+                            }
+                        }
+                        if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
+                        setSelection(baked);
+                        return baked;
+                    }
+                }
+            }
+        }
+    }
+
     std::vector<EvaluatedOccurrence> occs;
     collectGeneratorOccurrencesFor(genId, occs, 0);
     if (occs.empty()) return baked;
-
-    const EntityId genParent = parentOf(genId);
-    const Mat4d invParentW = genParent.isValid()
-                                 ? Mat4d::inverseAffine(worldTransforms_[handles_.toDense(genParent)])
-                                 : Mat4d::identity();
-    const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
 
     HistoryEntry hist{};
     hist.label = "Make Editable";
@@ -2916,8 +3316,10 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
                         if (cid.isValid() && !isAncestorOf(cid, restored)) {
                             const u32 cs = handles_.toDense(cid);
                             parentSlots_[cs] = rSlot;
-                            // Restore local transform relative to restored parent
-                            localTransforms_[cs] = Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[rSlot]), worldTransforms_[cs]);
+                            // Restore local transform relative to restored parent (Cloner children stay in world frame)
+                            localTransforms_[cs] = (kinds_[rSlot] == EntityKind::Cloner)
+                                                       ? worldTransforms_[cs]
+                                                       : Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[rSlot]), worldTransforms_[cs]);
                         }
                     }
                     depthOrderDirty_      = true;
@@ -2977,7 +3379,9 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
                         ++materialRevision_;
                     }
                 } else {
-                    addMaterial(item.afterMat);
+                    if (findMaterialByGuid(item.afterMat.uid) == kInvalidU32) {
+                        addMaterial(item.afterMat);
+                    }
                 }
             } else {
                 updateMaterial(item.materialIndex, isUndo ? item.beforeMat : item.afterMat);
@@ -3129,7 +3533,9 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                     for (u32 k = a; k < b; ++k) {
                         const u32 slot = depthOrder_[begin + k];
                         const u32 parent = parentSlots_[slot];
-                        worldTransforms_[slot] = Mat4d::mulAffine(worldTransforms_[parent], localTransforms_[slot]);
+                        worldTransforms_[slot] = (kinds_[parent] == EntityKind::Cloner)
+                                                     ? localTransforms_[slot]
+                                                     : Mat4d::mulAffine(worldTransforms_[parent], localTransforms_[slot]);
                         dirtyTransform_[slot] = 0;
                     }
                 });
@@ -3146,9 +3552,10 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
             for (u32 idx = begin; idx < end; ++idx) {
                 const u32 slot = depthOrder_[idx];
                 const u32 parent = parentSlots_[slot];
-                const bool parentDirty = (parent != kInvalidU32) && (dirtyTransform_[parent] != 0);
+                const bool parentIsCloner = (parent != kInvalidU32) && (kinds_[parent] == EntityKind::Cloner);
+                const bool parentDirty = (parent != kInvalidU32) && !parentIsCloner && (dirtyTransform_[parent] != 0);
                 if (dirtyTransform_[slot] || parentDirty) {
-                    if (parent == kInvalidU32) {
+                    if (parent == kInvalidU32 || parentIsCloner) {
                         worldTransforms_[slot] = localTransforms_[slot];
                     } else {
                         worldTransforms_[slot] = Mat4d::mulAffine(worldTransforms_[parent], localTransforms_[slot]);
@@ -3244,7 +3651,7 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                 if (desc == ownerId) continue;
                 const u32 ds = handles_.toDense(desc);
                 const u32 ps = parentSlots_[ds];
-                if (ps != kInvalidU32 && ps < n) {
+                if (ps != kInvalidU32 && ps < n && kinds_[ps] != EntityKind::Cloner) {
                     worldTransforms_[ds] = Mat4d::mulAffine(worldTransforms_[ps], localTransforms_[ds]);
                     markDirtySlot(ds);
                 }
@@ -3265,21 +3672,30 @@ bool SceneStore::updateSplinePatchAutoLod(Vec3d cameraWorldPos,
                                           f64 viewportHeightPx,
                                           bool isOrtho,
                                           f64 orthoHeight) {
-    if (splineData_.empty() && splinePatchParams_.empty()) return false;
+    const AutoLodView view{cameraWorldPos, fovYRad, viewportHeightPx, isOrtho, orthoHeight};
+    return updateSplinePatchAutoLodViews(std::span<const AutoLodView>(&view, 1));
+}
+
+bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> views) {
+    if ((splineData_.empty() && splinePatchParams_.empty()) || views.empty()) return false;
     bool changed = false;
-    const f64 projFactor = isOrtho
-                               ? (viewportHeightPx / std::max(orthoHeight, 1e-4))
-                               : (viewportHeightPx / std::max(2.0 * std::tan(std::max(fovYRad, 0.05) * 0.5), 1e-4));
 
     auto computeScaleFor = [&](u32 slot, u32 fullSubdiv, f32& curScale) {
         const BoundingSphere4f ls = localSpheres_[slot];
         const Mat4d& w = worldTransforms_[slot];
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
         const f64 wr = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 0.01);
-        const f64 dist = isOrtho ? 1.0 : std::max(length(wc - cameraWorldPos), 0.05);
-        const f32 pxDiam = static_cast<f32>((2.0 * wr * projFactor) / dist);
+        f32 maxPxDiam = 0.0f;
+        for (const auto& v : views) {
+            const f64 projFactor = v.isOrtho
+                                       ? (v.viewportHeightPx / std::max(v.orthoHeight, 1e-4))
+                                       : (v.viewportHeightPx / std::max(2.0 * std::tan(std::max(v.fovYRad, 0.05) * 0.5), 1e-4));
+            const f64 dist = v.isOrtho ? 1.0 : std::max(length(wc - v.cameraWorldPos), 0.05);
+            const f32 pxDiam = static_cast<f32>((2.0 * wr * projFactor) / dist);
+            if (pxDiam > maxPxDiam) maxPxDiam = pxDiam;
+        }
         const u32 fullN = std::clamp(fullSubdiv, 1u, kFastPatchMaxSubdiv);
-        const u32 lodN  = computeAutoLodSubdiv(fullN, pxDiam);
+        const u32 lodN  = computeAutoLodSubdiv(fullN, maxPxDiam);
         const f32 nextScale = std::clamp(static_cast<f32>(lodN) / static_cast<f32>(fullN), 0.125f, 1.0f);
         if (std::abs(nextScale - curScale) > 0.05f) {
             curScale = nextScale;
@@ -3328,7 +3744,17 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (slot == kInvalidU32) return;
         applyMaterialTagsToMesh(id, generated);
         u32 mIdx = meshIndices_[slot];
-        if (mIdx == kInvalidU32 || mIdx >= meshes.size()) {
+        bool sharedWithOther = false;
+        if (mIdx != kInvalidU32 && mIdx < meshes.size()) {
+            const u32 nEnt = count();
+            for (u32 oi = 0; oi < nEnt; ++oi) {
+                if (oi != slot && meshIndices_[oi] == mIdx) {
+                    sharedWithOther = true;
+                    break;
+                }
+            }
+        }
+        if (mIdx == kInvalidU32 || mIdx >= meshes.size() || sharedWithOther) {
             mIdx = static_cast<u32>(meshes.size());
             meshes.push_back(std::move(generated));
         } else {
@@ -3971,7 +4397,8 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
     }
     if (!anyMoved) return false;
     ++cadGeneratorRevision_;
-    return evaluateCadGenerators(meshes, outRebuiltMeshIndices, gpuPatchFn);
+    evaluateCadGenerators(meshes, outRebuiltMeshIndices, gpuPatchFn);
+    return true;
 }
 
 // =============================================================================
@@ -4739,9 +5166,53 @@ bool evalSceneControlFormula(std::string_view expr, const std::unordered_map<std
     return true;
 }
 
+struct ProgramChangeLog {
+    std::unordered_map<Guid128, std::pair<Mat4d, Mat4d>, Guid128Hash> transforms;
+    std::unordered_map<u32, std::pair<MaterialRecord, MaterialRecord>> materials;
+    struct FieldDelta {
+        Guid128         owner{};
+        std::string     name;
+        bool            existedBefore = false;
+        FrameFieldEntry before{};
+        FrameFieldEntry after{};
+    };
+    std::vector<FieldDelta>          fields;
+    std::vector<HistoryEntityMetaOp> metaOps;
+    struct TagDelta {
+        Guid128          guid{};
+        bool             isMorph = false;
+        MorphTag         beforeMorph{}, afterMorph{};
+        SplinePhysicsTag beforePhys{}, afterPhys{};
+    };
+    std::vector<TagDelta> tagOps;
+
+    void noteTransform(Guid128 g, const Mat4d& before, const Mat4d& after) {
+        auto it = transforms.find(g);
+        if (it == transforms.end()) transforms.emplace(g, std::make_pair(before, after));
+        else it->second.second = after;
+    }
+    void noteMaterial(u32 idx, const MaterialRecord& before, const MaterialRecord& after) {
+        auto it = materials.find(idx);
+        if (it == materials.end()) materials.emplace(idx, std::make_pair(before, after));
+        else it->second.second = after;
+    }
+    void noteField(Guid128 owner, const std::string& name, bool existed,
+                   const FrameFieldEntry& before, const FrameFieldEntry& after) {
+        for (auto& f : fields) {
+            if (f.owner == owner && f.name == name) { f.after = after; return; }
+        }
+        fields.push_back({owner, name, existed, before, after});
+    }
+};
+
 } // namespace
 
-bool SceneStore::applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& p, f64 v, bool boolVal) {
+static bool applySceneControlPropertyImpl(SceneStore& self,
+                                          const std::string& targetNameOrGuid,
+                                          const std::string& p,
+                                          f64 v,
+                                          bool boolVal,
+                                          ProgramChangeLog* log) {
     if (!std::isfinite(v)) return false;
 
     // FrameFields write: property "field.<name>" (target empty = root, or entity GUID/name)
@@ -4749,19 +5220,28 @@ bool SceneStore::applySceneControlProperty(const std::string& targetNameOrGuid, 
         Guid128 owner{};
         if (!targetNameOrGuid.empty()) {
             EntityId te = EntityId::invalid();
-            if (auto g = Guid128::fromHex(targetNameOrGuid)) te = findByGuid(*g);
+            if (auto g = Guid128::fromHex(targetNameOrGuid)) te = self.findByGuid(*g);
             else {
-                for (u32 i = 0; i < count(); ++i) {
-                    if (names_[i] == targetNameOrGuid) { te = entityIds_[i]; break; }
+                for (u32 i = 0; i < self.count(); ++i) {
+                    if (self.names()[i] == targetNameOrGuid) { te = self.entityIds()[i]; break; }
                 }
             }
-            if (te.isValid() && isAlive(te)) owner = guids_[toDense(te)];
+            if (te.isValid() && self.isAlive(te)) owner = self.guids()[self.toDense(te)];
         }
+        const std::string fname = p.substr(6);
+        const FrameFieldEntry* prev = self.fields().read(owner, fname);
+        const bool existed = (prev != nullptr);
+        const FrameFieldEntry before = existed ? *prev : FrameFieldEntry{};
         FrameFieldEntry fe{};
-        fe.name   = p.substr(6);
+        fe.name   = fname;
         fe.kind   = "number";
         fe.numVal = v;
-        return fields_.write(owner, std::move(fe));
+        if (!self.fields().write(owner, fe)) return false;
+        if (log) {
+            const FrameFieldEntry* cur = self.fields().read(owner, fname);
+            log->noteField(owner, fname, existed, before, cur ? *cur : fe);
+        }
+        return true;
     }
 
     // Material write: target "material:<nameOrIdx>" or property "mat.<h|s|l|rough|metal|opac>"
@@ -4769,19 +5249,20 @@ bool SceneStore::applySceneControlProperty(const std::string& targetNameOrGuid, 
         u32 matIdx = kInvalidU32;
         std::string mKey = targetNameOrGuid.starts_with("material:") ? targetNameOrGuid.substr(9) : targetNameOrGuid;
         if (!mKey.empty()) {
-            for (u32 i = 0; i < static_cast<u32>(materials_.size()); ++i) {
-                if (materials_[i].name == mKey) { matIdx = i; break; }
+            for (u32 i = 0; i < static_cast<u32>(self.materials().size()); ++i) {
+                if (self.materials()[i].name == mKey) { matIdx = i; break; }
             }
             if (matIdx == kInvalidU32 && std::isdigit(static_cast<unsigned char>(mKey[0]))) {
                 const u32 idx = static_cast<u32>(std::strtoul(mKey.c_str(), nullptr, 10));
-                if (idx < materials_.size()) matIdx = idx;
+                if (idx < self.materials().size()) matIdx = idx;
             }
         }
-        if (matIdx == kInvalidU32 && selectedEntity().isValid() && isAlive(selectedEntity())) {
-            matIdx = materialIds_[toDense(selectedEntity())];
+        if (matIdx == kInvalidU32 && self.selectedEntity().isValid() && self.isAlive(self.selectedEntity())) {
+            matIdx = self.materialIds()[self.toDense(self.selectedEntity())];
         }
-        if (matIdx < materials_.size() && !isDefaultMaterial(matIdx)) {
-            MaterialRecord mr = materials_[matIdx];
+        if (matIdx < self.materials().size() && !self.isDefaultMaterial(matIdx)) {
+            const MaterialRecord before = self.materials()[matIdx];
+            MaterialRecord mr = before;
             const std::string sub = p.starts_with("mat.") ? p.substr(4) : p;
             if (sub == "h")          mr.h     = std::fmod(std::fmod(v, 360.0) + 360.0, 360.0);
             else if (sub == "s")     mr.s     = std::clamp(v, 0.0, 100.0);
@@ -4790,99 +5271,206 @@ bool SceneStore::applySceneControlProperty(const std::string& targetNameOrGuid, 
             else if (sub == "metal") mr.metal = std::clamp(v, 0.0, 100.0);
             else if (sub == "opac")  mr.opac  = std::clamp(v, 0.0, 100.0);
             else return false;
-            updateMaterial(matIdx, mr);
+            self.updateMaterial(matIdx, mr);
+            if (log) log->noteMaterial(matIdx, before, mr);
             return true;
         }
         if (targetNameOrGuid.starts_with("material:")) return false;
     }
 
-    EntityId target = selectedEntity();
+    EntityId target = self.selectedEntity();
     if (!targetNameOrGuid.empty()) {
         if (auto g = Guid128::fromHex(targetNameOrGuid)) {
-            target = findByGuid(*g);
+            target = self.findByGuid(*g);
         } else {
-            for (u32 i = 0; i < count(); ++i) {
-                if (names_[i] == targetNameOrGuid) { target = entityIds_[i]; break; }
+            for (u32 i = 0; i < self.count(); ++i) {
+                if (self.names()[i] == targetNameOrGuid) { target = self.entityIds()[i]; break; }
             }
         }
     }
-    if (!target.isValid() || !isAlive(target)) return false;
+    if (!target.isValid() || !self.isAlive(target)) return false;
+    const u32 sl = self.toDense(target);
+    const Guid128 tGuid = self.guids()[sl];
 
-    if (p == "visible") { setVisibleWithUndo(target, boolVal); return true; }
-    if (p == "enabled") { setEnabledWithUndo(target, boolVal); return true; }
+    if (p == "visible") {
+        const bool before = (self.flags()[sl] & kEntityVisible) != 0;
+        if (log) {
+            self.setVisible(target, boolVal);
+            if (before != boolVal) {
+                HistoryEntityMetaOp op{};
+                op.entityGuid = tGuid; op.field = EntityMetaField::Visible;
+                op.beforeBool = before; op.afterBool = boolVal;
+                log->metaOps.push_back(std::move(op));
+            }
+        } else {
+            self.setVisibleWithUndo(target, boolVal);
+        }
+        return true;
+    }
+    if (p == "enabled") {
+        const bool before = (self.flags()[sl] & kEntityEnabled) != 0;
+        if (log) {
+            self.setEnabled(target, boolVal);
+            if (before != boolVal) {
+                HistoryEntityMetaOp op{};
+                op.entityGuid = tGuid; op.field = EntityMetaField::Enabled;
+                op.beforeBool = before; op.afterBool = boolVal;
+                log->metaOps.push_back(std::move(op));
+            }
+        } else {
+            self.setEnabledWithUndo(target, boolVal);
+        }
+        return true;
+    }
     if (p == "physics.enabled") {
-        if (auto* pt = physicsTag(target)) { pt->enabled = boolVal; return true; }
+        if (auto* pt = self.physicsTag(target)) {
+            const SplinePhysicsTag before = *pt;
+            pt->enabled = boolVal;
+            if (log) log->tagOps.push_back({tGuid, false, {}, {}, before, *pt});
+            return true;
+        }
         return false;
     }
     if (p == "physics.gravityY") {
-        if (auto* pt = physicsTag(target)) { pt->gravity.y = std::clamp(v, -100.0, 100.0); return true; }
+        if (auto* pt = self.physicsTag(target)) {
+            const SplinePhysicsTag before = *pt;
+            pt->gravity.y = std::clamp(v, -100.0, 100.0);
+            if (log) log->tagOps.push_back({tGuid, false, {}, {}, before, *pt});
+            return true;
+        }
         return false;
     }
     if (p == "pos.x" || p == "pos.y" || p == "pos.z") {
-        const u32 sl = toDense(target);
-        Mat4d m = localTransforms_[sl];
+        const Mat4d before = self.localTransforms()[sl];
+        Mat4d m = before;
         if (p == "pos.x") m.m[12] = v;
         else if (p == "pos.y") m.m[13] = v;
         else m.m[14] = v;
-        setLocalTransform(target, m);
+        self.setLocalTransform(target, m);
+        if (log) log->noteTransform(tGuid, before, m);
         return true;
     }
     if (p == "rot.x" || p == "rot.y" || p == "rot.z" || p == "scl.x" || p == "scl.y" || p == "scl.z") {
-        const u32 sl = toDense(target);
-        const Mat4d& cur = localTransforms_[sl];
-        const Vec3d t = cur.translationVec();
-        Vec3d r = Mat4d::extractEulerXYZ(cur);
-        Vec3d s = cur.columnLengths();
+        const Mat4d before = self.localTransforms()[sl];
+        const Vec3d t = before.translationVec();
+        Vec3d r = Mat4d::extractEulerXYZ(before);
+        Vec3d s = before.columnLengths();
         if (p == "rot.x") r.x = v * (kPiD / 180.0);
         else if (p == "rot.y") r.y = v * (kPiD / 180.0);
         else if (p == "rot.z") r.z = v * (kPiD / 180.0);
         else if (p == "scl.x") s.x = std::max(v, 1e-4);
         else if (p == "scl.y") s.y = std::max(v, 1e-4);
         else s.z = std::max(v, 1e-4);
-        setLocalTransform(target, Mat4d::trs(t, r, s));
+        const Mat4d after = Mat4d::trs(t, r, s);
+        self.setLocalTransform(target, after);
+        if (log) log->noteTransform(tGuid, before, after);
         return true;
     }
     if (p.starts_with("morph.")) {
-        if (auto* mt = morphTag(target)) {
+        if (auto* mt = self.morphTag(target)) {
+            const MorphTag before = *mt;
             const u32 pi = static_cast<u32>(std::strtoul(p.c_str() + 6, nullptr, 10));
-            if (mt->setPoseWeight(pi, v)) { markCadDirty(); return true; }
+            if (mt->setPoseWeight(pi, v)) {
+                self.markCadDirty();
+                if (log) log->tagOps.push_back({tGuid, true, before, *mt, {}, {}});
+                return true;
+            }
         }
         return false;
     }
-    if (p == "extrude.depth") {
-        if (const auto* ep = extrudeParams(target)) { cad::ExtrudeParams n = *ep; n.depth = v; setExtrudeParams(target, n, false); return true; }
-    } else if (p == "extrude.bevel") {
-        if (const auto* ep = extrudeParams(target)) { cad::ExtrudeParams n = *ep; n.bevelSize = std::max(0.0, v); setExtrudeParams(target, n, false); return true; }
+    if (p == "extrude.depth" || p == "extrude.bevel") {
+        if (const auto* ep = self.extrudeParams(target)) {
+            const cad::ExtrudeParams before = *ep;
+            cad::ExtrudeParams n = before;
+            if (p == "extrude.depth") n.depth = v;
+            else n.bevelSize = std::max(0.0, v);
+            self.setExtrudeParams(target, n, false);
+            if (log) {
+                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::ExtrudeParams;
+                op.beforeExtrude = before; op.afterExtrude = n; log->metaOps.push_back(std::move(op));
+            }
+            return true;
+        }
     } else if (p == "plant.growth" || p == "plant.day" || p == "plant.density") {
-        if (const auto* pp = plantParams(target)) {
-            plants::PlantParams n = *pp;
+        if (const auto* pp = self.plantParams(target)) {
+            const plants::PlantParams before = *pp;
+            plants::PlantParams n = before;
             if (p == "plant.growth") n.growth = std::clamp(v, 0.0, 100.0);
             else if (p == "plant.day") n.dayOfYear = std::clamp(v, 1.0, 365.0);
             else n.density = std::clamp(v, 0.0, 100.0);
-            setPlantParams(target, n, false);
+            self.setPlantParams(target, n, false);
+            if (log) {
+                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::PlantParams;
+                op.beforePlant = before; op.afterPlant = n; log->metaOps.push_back(std::move(op));
+            }
             return true;
         }
     } else if (p == "camera.fov") {
-        if (const auto* cp = cameraParams(target)) { CameraParams n = *cp; n.fovDeg = std::clamp(v, 10.0, 140.0); setCameraParams(target, n, false); return true; }
-    } else if (p == "light.intensity") {
-        if (const auto* lp = lightParams(target)) { LightParams n = *lp; n.intensity = static_cast<f32>(std::max(0.0, v)); setLightParams(target, n, false); return true; }
-    } else if (p == "light.radius") {
-        if (const auto* lp = lightParams(target)) { LightParams n = *lp; n.radius = static_cast<f32>(std::max(0.01, v)); setLightParams(target, n, false); return true; }
+        if (const auto* cp = self.cameraParams(target)) {
+            const CameraParams before = *cp;
+            CameraParams n = before; n.fovDeg = std::clamp(v, 10.0, 140.0);
+            self.setCameraParams(target, n, false);
+            if (log) {
+                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::CameraParams;
+                op.beforeCam = before; op.afterCam = n; log->metaOps.push_back(std::move(op));
+            }
+            return true;
+        }
+    } else if (p == "light.intensity" || p == "light.radius") {
+        if (const auto* lp = self.lightParams(target)) {
+            const LightParams before = *lp;
+            LightParams n = before;
+            if (p == "light.intensity") n.intensity = static_cast<f32>(std::max(0.0, v));
+            else n.radius = static_cast<f32>(std::max(0.01, v));
+            self.setLightParams(target, n, false);
+            if (log) {
+                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::LightParams;
+                op.beforeLight = before; op.afterLight = n; log->metaOps.push_back(std::move(op));
+            }
+            return true;
+        }
     } else if (p == "lathe.angle") {
-        if (const auto* lp = latheParams(target)) { cad::LatheParams n = *lp; n.angleDeg = std::clamp(v, 1.0, 360.0); setLatheParams(target, n, false); return true; }
+        if (const auto* lp = self.latheParams(target)) {
+            const cad::LatheParams before = *lp;
+            cad::LatheParams n = before; n.angleDeg = std::clamp(v, 1.0, 360.0);
+            self.setLatheParams(target, n, false);
+            if (log) {
+                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::LatheParams;
+                op.beforeLathe = before; op.afterLathe = n; log->metaOps.push_back(std::move(op));
+            }
+            return true;
+        }
     } else if (p == "sweep.twist") {
-        if (const auto* sp = sweepParams(target)) { cad::SweepParams n = *sp; n.twistDeg = v; setSweepParams(target, n, false); return true; }
+        if (const auto* sp = self.sweepParams(target)) {
+            const cad::SweepParams before = *sp;
+            cad::SweepParams n = before; n.twistDeg = v;
+            self.setSweepParams(target, n, false);
+            if (log) {
+                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::SweepParams;
+                op.beforeSweep = before; op.afterSweep = n; log->metaOps.push_back(std::move(op));
+            }
+            return true;
+        }
     } else if (p == "cloner.radius" || p == "cloner.countX" || p == "cloner.countZ") {
-        if (const auto* cp = clonerParams(target)) {
-            ClonerParams n = *cp;
+        if (const auto* cp = self.clonerParams(target)) {
+            const ClonerParams before = *cp;
+            ClonerParams n = before;
             if (p == "cloner.radius") n.radius = std::max(0.0, v);
             else if (p == "cloner.countX") n.countX = static_cast<u32>(std::clamp(std::llround(v), 1ll, 64ll));
             else n.countZ = static_cast<u32>(std::clamp(std::llround(v), 1ll, 64ll));
-            setClonerParams(target, n, false);
+            self.setClonerParams(target, n, false);
+            if (log) {
+                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::ClonerParams;
+                op.beforeCloner = before; op.afterCloner = n; log->metaOps.push_back(std::move(op));
+            }
             return true;
         }
     }
     return false;
+}
+
+bool SceneStore::applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& p, f64 v, bool boolVal) {
+    return applySceneControlPropertyImpl(*this, targetNameOrGuid, p, v, boolVal, nullptr);
 }
 
 bool SceneStore::applySceneControlWidget(const SceneControlWidget& w) {
@@ -4890,12 +5478,12 @@ bool SceneStore::applySceneControlWidget(const SceneControlWidget& w) {
     return applySceneControlProperty(w.targetEntity, w.propertyPath, v, w.boolVal);
 }
 
-u32 SceneStore::evaluateSceneControlProgram(const SceneControlProgram& prog) {
+static u32 evaluateSceneControlProgramImpl(SceneStore& self, const SceneControlProgram& prog, ProgramChangeLog* log) {
     if (!prog.enabled) return 0u;
     std::unordered_map<std::string, f64> vars;
     vars["pi"]    = kPiD;
-    vars["frame"] = animation_.timeline().currentFrame;
-    for (const auto& f : fields_.list(Guid128{})) {
+    vars["frame"] = self.animation().timeline().currentFrame;
+    for (const auto& f : self.fields().list(Guid128{})) {
         if (f.kind == "number") vars[f.name] = f.numVal;
         else if (f.kind == "bool") vars[f.name] = f.boolVal ? 1.0 : 0.0;
     }
@@ -4909,15 +5497,125 @@ u32 SceneStore::evaluateSceneControlProgram(const SceneControlProgram& prog) {
                 f64 tmp = 0.0;
                 if (evalSceneControlFormula(w.formula, vars, tmp)) evalV = tmp;
             }
-            if (applySceneControlProperty(w.targetEntity, w.propertyPath, evalV, evalV > 0.5)) ++applied;
+            if (applySceneControlPropertyImpl(self, w.targetEntity, w.propertyPath, evalV, evalV > 0.5, log)) ++applied;
         }
     }
     for (const auto& fm : prog.formulas) {
         f64 res = 0.0;
         if (evalSceneControlFormula(fm.expression, vars, res)) {
-            if (applySceneControlProperty(fm.targetEntity, fm.propertyPath, res, res > 0.5)) ++applied;
+            if (applySceneControlPropertyImpl(self, fm.targetEntity, fm.propertyPath, res, res > 0.5, log)) ++applied;
         }
     }
+    return applied;
+}
+
+u32 SceneStore::evaluateSceneControlProgram(const SceneControlProgram& prog) {
+    return evaluateSceneControlProgramImpl(*this, prog, nullptr);
+}
+
+u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& prog,
+                                                    const std::string& label,
+                                                    const SceneControlProgram* beforeProgSnapshot) {
+    if (!prog.enabled) return 0u;
+    ProgramChangeLog log{};
+    const u32 applied = evaluateSceneControlProgramImpl(*this, prog, &log);
+
+    HistoryEntry hist{};
+    hist.label = label;
+
+    if (!log.transforms.empty()) {
+        TransformDeltaEntry tde{};
+        for (const auto& [g, pair] : log.transforms) {
+            if (mat4dAlmostEqual(pair.first, pair.second)) continue;
+            const EntityId eid = findByGuid(g);
+            TransformDeltaEntry::Item item{};
+            item.id           = eid;
+            item.guid         = g;
+            item.beforeLocal  = pair.first;
+            item.afterLocal   = pair.second;
+            item.affectsPivot = false;
+            tde.items.push_back(item);
+        }
+        if (!tde.items.empty()) hist.ops.push_back(std::move(tde));
+    }
+
+    for (const auto& [matIdx, pair] : log.materials) {
+        if (pair.first.toParamsArray() != pair.second.toParamsArray()) {
+            hist.ops.push_back(HistoryMaterialOp{matIdx, false, pair.first, pair.second});
+        }
+    }
+
+    for (auto& mop : log.metaOps) {
+        hist.ops.push_back(std::move(mop));
+    }
+
+    if (!log.fields.empty()) {
+        HistoryCustomOp fop{};
+        fop.approxBytes = log.fields.size() * 128u + 64u;
+        auto deltas = std::move(log.fields);
+        fop.undoFn = [this, deltas]() {
+            for (auto it = deltas.rbegin(); it != deltas.rend(); ++it) {
+                if (it->existedBefore) fields_.write(it->owner, it->before);
+                else                   fields_.remove(it->owner, it->name);
+            }
+        };
+        fop.redoFn = [this, deltas]() {
+            for (const auto& d : deltas) {
+                fields_.write(d.owner, d.after);
+            }
+        };
+        hist.ops.push_back(std::move(fop));
+    }
+
+    if (!log.tagOps.empty()) {
+        HistoryCustomOp top{};
+        top.approxBytes = log.tagOps.size() * 256u + 64u;
+        auto tdeltas = std::move(log.tagOps);
+        top.undoFn = [this, tdeltas]() {
+            for (auto it = tdeltas.rbegin(); it != tdeltas.rend(); ++it) {
+                const EntityId eid = findByGuid(it->guid);
+                if (!eid.isValid()) continue;
+                if (it->isMorph) {
+                    if (auto* mt = morphTag(eid)) { *mt = it->beforeMorph; markCadDirty(); }
+                } else {
+                    if (auto* pt = physicsTag(eid)) { *pt = it->beforePhys; }
+                }
+            }
+        };
+        top.redoFn = [this, tdeltas]() {
+            for (const auto& d : tdeltas) {
+                const EntityId eid = findByGuid(d.guid);
+                if (!eid.isValid()) continue;
+                if (d.isMorph) {
+                    if (auto* mt = morphTag(eid)) { *mt = d.afterMorph; markCadDirty(); }
+                } else {
+                    if (auto* pt = physicsTag(eid)) { *pt = d.afterPhys; }
+                }
+            }
+        };
+        hist.ops.push_back(std::move(top));
+    }
+
+    if (beforeProgSnapshot && !prog.id.empty()) {
+        bool widgetChanged = (beforeProgSnapshot->widgets.size() != prog.widgets.size());
+        for (size_t i = 0; !widgetChanged && i < prog.widgets.size(); ++i) {
+            if (beforeProgSnapshot->widgets[i].value != prog.widgets[i].value ||
+                beforeProgSnapshot->widgets[i].boolVal != prog.widgets[i].boolVal) {
+                widgetChanged = true;
+            }
+        }
+        if (widgetChanged) {
+            HistoryCustomOp pop{};
+            pop.approxBytes = 512u;
+            SceneControlProgram beforeP = *beforeProgSnapshot;
+            SceneControlProgram afterP  = prog;
+            pop.undoFn = [this, beforeP]() { programs_.set(beforeP); };
+            pop.redoFn = [this, afterP]()  { programs_.set(afterP); };
+            hist.ops.push_back(std::move(pop));
+        }
+    }
+
+    if (!hist.ops.empty()) commitHistory(std::move(hist));
     return applied;
 }
 

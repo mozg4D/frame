@@ -25,7 +25,7 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
                                            Vec3d rayDirWorld,
                                            u32 maxResults = 32);
 
-// Stateful click-stacking picker: clicking repeatedly at the same screen spot (<= 3 px) cycles through
+// Stateful click-stacking picker: clicking repeatedly at the same screen spot (<= 8 px) cycles through
 // overlapping / transparent / occluded objects along the camera ray.
 class ClickStackPicker {
 public:
@@ -42,14 +42,27 @@ public:
         stack_.clear();
         stackIndex_ = 0;
         hasLastClick_ = false;
+        lastSelection_.clear();
+        lastReturned_ = EntityId::invalid();
     }
 
 private:
-    bool                  hasLastClick_ = false;
-    f32                   lastX_        = 0.0f;
-    f32                   lastY_        = 0.0f;
+    bool                  hasLastClick_      = false;
+    f32                   lastX_             = 0.0f;
+    f32                   lastY_             = 0.0f;
+    CameraPoseSnapshot    lastCamPose_{};
+    Vec3d                 lastCamEye_{};
+    f32                   lastCamFovY_       = 0.0f;
+    u32                   lastViewW_         = 0;
+    u32                   lastViewH_         = 0;
+    u64                   lastStructureRev_  = 0;
+    u64                   lastTransformRev_  = 0;
+    u64                   lastVisibilityRev_ = 0;
+    u64                   lastDocumentGen_   = 0;
+    std::vector<EntityId> lastSelection_;
+    EntityId              lastReturned_      = EntityId::invalid();
     std::vector<EntityId> stack_;
-    size_t                stackIndex_   = 0;
+    size_t                stackIndex_        = 0;
 };
 
 // Bounded finite arithmetic expression parser (supports +, -, *, /, parentheses, unary +/-, decimal comma, Unicode minus).
