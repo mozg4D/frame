@@ -16,6 +16,16 @@ namespace frame::parametric {
 // All dimensions are in scene units (meters when mmToSceneScale=0.001, or mm at 1.0).
 // =============================================================================
 
+struct ExactMmEntry {
+    f64  mm    = 0.0;
+    f64  scene = 0.0;
+    bool set   = false;
+    void record(f64 mmVal, f64 sceneVal) { mm = mmVal; scene = sceneVal; set = true; }
+    f64  resolve(f64 sceneVal, f64 sceneToMmScale) const {
+        return (set && sceneVal == scene) ? mm : (sceneVal * sceneToMmScale);
+    }
+};
+
 struct ParamSolidDesc {
     SplineShapeType shape = SplineShapeType::Cube; // Cube, Cylinder, Tube, Sphere, Capsule, Nut, Washer, Bolt
 
@@ -35,6 +45,17 @@ struct ParamSolidDesc {
     std::string hardwareSize = "M6";      // "M3".."M20"
     f64         boltLength   = 0.02;      // Bolt length (default 20 mm)
     f64         unitScale    = 0.001;     // mm -> scene units scale (0.001 = meters, 1.0 = mm)
+
+    // Bit-exact authored millimetre cache (prevents *0.001 / *1000.0 ULP drift on HASH roundtrip)
+    ExactMmEntry exactSizeX{};
+    ExactMmEntry exactSizeY{};
+    ExactMmEntry exactSizeZ{};
+    ExactMmEntry exactDiameter{};
+    ExactMmEntry exactOuterDiameter{};
+    ExactMmEntry exactInnerDiameter{};
+    ExactMmEntry exactHeight{};
+    ExactMmEntry exactTotalHeight{};
+    ExactMmEntry exactBoltLength{};
 };
 
 struct ParamSplineDesc {
@@ -56,6 +77,16 @@ struct ParamSplineDesc {
     std::string pulleyProfile  = "GT2"; // "GT2", "GT3", "GT5", "H3M", "H5M"
     f64         approxAngleDeg = 15.0;
     f64         unitScale      = 0.001;
+
+    // Bit-exact authored millimetre cache (prevents *0.001 / *1000.0 ULP drift on HASH roundtrip)
+    ExactMmEntry exactSide1{};
+    ExactMmEntry exactSide2{};
+    ExactMmEntry exactDiameter{};
+    ExactMmEntry exactTextHeight{};
+    ExactMmEntry exactStartDiameter{};
+    ExactMmEntry exactEndDiameter{};
+    ExactMmEntry exactPitch{};
+    ExactMmEntry exactBoreDiameter{};
 };
 
 // Parses standard metric thread size string ("M3".."M20" or numeric) -> nominal diameter in mm

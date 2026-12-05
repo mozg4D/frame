@@ -139,7 +139,7 @@ bool validatePlan(const SplineCageData& cage, const RmfRibbonPlan& plan) {
         const u32* ids = &plan.indices[triangle*3];
         for (u32 k=0;k<3;++k) {
             const bool boundary = incidence[std::minmax(ids[(k+1)%3],ids[(k+2)%3])] == 1;
-            check(((plan.triEdgeFlags[triangle] >> k)&1u) == boundary,
+            check((((plan.triEdgeFlags[triangle] >> k) & 1u) != 0u) == boundary,
                   "cage flags mark only boundary edges, never an interior triangulation diagonal");
         }
     }

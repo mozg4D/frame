@@ -315,6 +315,7 @@ struct FaceTriangulation {
     struct Triangle { u32 v[3]; };
     std::vector<PolyVert2D> vertices;
     std::vector<Triangle> triangles{{{0, 1, 2}}};
+    std::unordered_set<u64> constraints;
     f64 eps = 0.0;
 
     static u64 edgeKey(u32 a, u32 b) {
@@ -323,38 +324,114 @@ struct FaceTriangulation {
 
     bool insertPoint(u32 id) {
         const Vec2d p = vertices[id].p2;
+        auto edgeSplitPositive = [&](u64 splitKey, bool allowZero) -> bool {
+            bool foundAny = false;
+            for (const Triangle& tr : triangles) {
+                for (int e = 0; e < 3; ++e) {
+                    if (edgeKey(tr.v[e], tr.v[(e + 1) % 3]) != splitKey) continue;
+                    foundAny = true;
+                    const Vec2d a = vertices[tr.v[e]].p2;
+                    const Vec2d b = vertices[tr.v[(e + 1) % 3]].p2;
+                    const Vec2d c = vertices[tr.v[(e + 2) % 3]].p2;
+                    const f64 o1 = orient2D(a, p, c);
+                    const f64 o2 = orient2D(p, b, c);
+                    if (allowZero) {
+                        if (o1 < 0.0 || o2 < 0.0) return false;
+                    } else {
+                        if (o1 <= 0.0 || o2 <= 0.0) return false;
+                    }
+                    break;
+                }
+            }
+            return foundAny;
+        };
+
+        // Pass 1: exact strict interior or non-inverting edge split (zero folded triangles!)
+        size_t bestTri = triangles.size();
+        int bestOnEdge = -1;
+        f64 bestMinDist = -std::numeric_limits<f64>::infinity();
         for (size_t t = 0; t < triangles.size(); ++t) {
             const Triangle old = triangles[t];
-            bool inside = true;
+            const Vec2d p0 = vertices[old.v[0]].p2, p1 = vertices[old.v[1]].p2, p2 = vertices[old.v[2]].p2;
+            const f64 o[3] = {orient2D(p0, p1, p), orient2D(p1, p2, p), orient2D(p2, p0, p)};
+            if (o[0] < 0.0 || o[1] < 0.0 || o[2] < 0.0) continue;
+            f64 minDist = std::numeric_limits<f64>::infinity();
             int onEdge = -1;
+            f64 bestEdgeAbs = std::numeric_limits<f64>::infinity();
             for (int e = 0; e < 3; ++e) {
                 const Vec2d a = vertices[old.v[e]].p2, b = vertices[old.v[(e + 1) % 3]].p2;
-                const f64 d = orient2D(a, b, p), tol = eps * length(b - a);
-                if (d < -tol) { inside = false; break; }
-                if (std::abs(d) <= tol) onEdge = e;
-            }
-            if (!inside) continue;
-            if (onEdge < 0) {
-                triangles[t] = {{old.v[0], old.v[1], id}};
-                triangles.push_back({{old.v[1], old.v[2], id}});
-                triangles.push_back({{old.v[2], old.v[0], id}});
-            } else {
-                const u64 split = edgeKey(old.v[onEdge], old.v[(onEdge + 1) % 3]);
-                const size_t count = triangles.size();
-                for (size_t j = 0; j < count; ++j) {
-                    const Triangle tr = triangles[j];
-                    for (int e = 0; e < 3; ++e) {
-                        if (edgeKey(tr.v[e], tr.v[(e + 1) % 3]) != split) continue;
-                        const u32 a = tr.v[e], b = tr.v[(e + 1) % 3], c = tr.v[(e + 2) % 3];
-                        triangles[j] = {{a, id, c}};
-                        triangles.push_back({{id, b, c}});
-                        break;
+                const f64 len = length(b - a);
+                if (len <= 0.0) { minDist = -1.0; break; }
+                const f64 dist = o[e] / len;
+                if (dist < minDist) minDist = dist;
+                if (dist <= eps && dist < bestEdgeAbs) {
+                    const u64 ek = edgeKey(old.v[e], old.v[(e + 1) % 3]);
+                    if (edgeSplitPositive(ek, o[e] == 0.0)) {
+                        bestEdgeAbs = dist;
+                        onEdge = e;
                     }
                 }
             }
-            return true;
+            if (minDist < 0.0) continue;
+            if (onEdge < 0 && (o[0] == 0.0 || o[1] == 0.0 || o[2] == 0.0)) continue;
+            if (minDist > bestMinDist) {
+                bestMinDist = minDist;
+                bestTri = t;
+                bestOnEdge = onEdge;
+            }
         }
-        return false;
+        // Pass 2: tolerance fallback for host boundary points with tiny negative roundoff
+        if (bestTri == triangles.size()) {
+            for (size_t t = 0; t < triangles.size(); ++t) {
+                const Triangle old = triangles[t];
+                bool inside = true;
+                int onEdge = -1;
+                f64 minDist = std::numeric_limits<f64>::infinity();
+                f64 bestEdgeAbs = std::numeric_limits<f64>::infinity();
+                for (int e = 0; e < 3; ++e) {
+                    const Vec2d a = vertices[old.v[e]].p2, b = vertices[old.v[(e + 1) % 3]].p2;
+                    const f64 len = length(b - a);
+                    if (len <= 0.0) { inside = false; break; }
+                    const f64 dist = orient2D(a, b, p) / len;
+                    if (dist < -eps) { inside = false; break; }
+                    if (dist < minDist) minDist = dist;
+                    if (std::abs(dist) <= eps && std::abs(dist) < bestEdgeAbs) {
+                        const u64 ek = edgeKey(old.v[e], old.v[(e + 1) % 3]);
+                        if (edgeSplitPositive(ek, true)) {
+                            bestEdgeAbs = std::abs(dist);
+                            onEdge = e;
+                        }
+                    }
+                }
+                if (!inside) continue;
+                if (minDist > bestMinDist) {
+                    bestMinDist = minDist;
+                    bestTri = t;
+                    bestOnEdge = onEdge;
+                }
+            }
+        }
+        if (bestTri == triangles.size()) return false;
+        const Triangle old = triangles[bestTri];
+        if (bestOnEdge < 0) {
+            triangles[bestTri] = {{old.v[0], old.v[1], id}};
+            triangles.push_back({{old.v[1], old.v[2], id}});
+            triangles.push_back({{old.v[2], old.v[0], id}});
+        } else {
+            const u64 split = edgeKey(old.v[bestOnEdge], old.v[(bestOnEdge + 1) % 3]);
+            const size_t count = triangles.size();
+            for (size_t j = 0; j < count; ++j) {
+                const Triangle tr = triangles[j];
+                for (int e = 0; e < 3; ++e) {
+                    if (edgeKey(tr.v[e], tr.v[(e + 1) % 3]) != split) continue;
+                    const u32 a = tr.v[e], b = tr.v[(e + 1) % 3], c = tr.v[(e + 2) % 3];
+                    triangles[j] = {{a, id, c}};
+                    triangles.push_back({{id, b, c}});
+                    break;
+                }
+            }
+        }
+        return true;
     }
 
     bool triangulateLoop(std::vector<u32> loop, std::vector<Triangle>& out) const {
@@ -380,8 +457,19 @@ struct FaceTriangulation {
                         orient2D(c, a, p) >= -orientRoundoff2D(c, a, p)) { blocked = true; break; }
                 }
                 if (blocked) continue;
-                const f64 quality = ar / (dot(b - a, b - a) + dot(c - b, c - b) + dot(a - c, a - c));
-                if (quality > bestQuality) { bestQuality = quality; best = i; }
+                f64 quality = ar / (dot(b - a, b - a) + dot(c - b, c - b) + dot(a - c, a - c));
+                if (loop.size() == 4) {
+                    const size_t other = (after + 1) % 4;
+                    const Vec2d d = vertices[loop[other]].p2;
+                    const f64 remAr = orient2D(a, c, d);
+                    if (remAr <= orientRoundoff2D(a, c, d)) continue;
+                    const f64 remQ = remAr / (dot(c - a, c - a) + dot(d - c, d - c) + dot(a - d, a - d));
+                    quality = std::min(quality, remQ);
+                }
+                if (best == loop.size() || quality > bestQuality + 1e-12 * std::abs(bestQuality)) {
+                    bestQuality = quality;
+                    best = i;
+                }
             }
             if (best == loop.size()) return false;
             out.push_back({{loop[(best + loop.size() - 1) % loop.size()], loop[best], loop[(best + 1) % loop.size()]}});
@@ -392,37 +480,69 @@ struct FaceTriangulation {
         return true;
     }
 
-    bool insertConstraint(u32 a, u32 b) {
+    bool insertConstraint(u32 a, u32 b, u32 depth = 0u) {
+        if (a == b || depth > 64u) return a == b;
         const u64 requested = edgeKey(a, b);
         for (const Triangle& tr : triangles)
             for (int e = 0; e < 3; ++e)
-                if (edgeKey(tr.v[e], tr.v[(e + 1) % 3]) == requested) return true;
+                if (edgeKey(tr.v[e], tr.v[(e + 1) % 3]) == requested) {
+                    constraints.insert(requested);
+                    return true;
+                }
         const Vec2d pa = vertices[a].p2, pb = vertices[b].p2;
+        const Vec2d ab = pb - pa;
+        const f64 abLenSq = dot(ab, ab);
+        if (abLenSq <= 0.0) return true;
+        // If an intermediate vertex sits collinearly on open segment (a, b),
+        // split the constraint at the closest such vertex so corridor tracing
+        // never passes through a triangulation vertex.
+        u32 splitMid = kInvalidU32;
+        f64 bestMidT = 2.0;
+        for (u32 w = 0; w < vertices.size(); ++w) {
+            if (w == a || w == b) continue;
+            const Vec2d pw = vertices[w].p2;
+            const f64 t = dot(pw - pa, ab) / abLenSq;
+            if (t <= 0.0 || t >= 1.0) continue;
+            const f64 o = std::abs(orient2D(pa, pb, pw));
+            const f64 tol = orientRoundoff2D(pa, pb, pw);
+            if (o <= tol && t < bestMidT) {
+                bestMidT = t;
+                splitMid = w;
+            }
+        }
+        if (splitMid != kInvalidU32) {
+            return insertConstraint(a, splitMid, depth + 1u) && insertConstraint(splitMid, b, depth + 1u);
+        }
+        // Identify the crossed corridor topologically: every triangle sharing
+        // an edge (u, v) properly crossed by open segment (a, b).
         std::vector<bool> crossed(triangles.size(), false);
+        auto edgeCrossed = [&](u32 u, u32 v) -> bool {
+            if (u == a || u == b || v == a || v == b) return false;
+            const Vec2d pu = vertices[u].p2, pv = vertices[v].p2;
+            const f64 sU = orient2D(pa, pb, pu), sV = orient2D(pa, pb, pv);
+            if (!((sU > 0.0 && sV < 0.0) || (sU < 0.0 && sV > 0.0))) return false;
+            const f64 sA = orient2D(pu, pv, pa), sB = orient2D(pu, pv, pb);
+            return (sA > 0.0 && sB < 0.0) || (sA < 0.0 && sB > 0.0);
+        };
         struct Edge { u32 a = 0, b = 0, count = 0; };
         std::unordered_map<u64, Edge> boundary;
+        bool anyCrossed = false;
         for (size_t t = 0; t < triangles.size(); ++t) {
             const Triangle& tr = triangles[t];
-            f64 lo = 0.0, hi = 1.0;
-            bool miss = false;
+            bool hit = false;
             for (int e = 0; e < 3; ++e) {
-                const Vec2d x = vertices[tr.v[e]].p2, y = vertices[tr.v[(e + 1) % 3]].p2;
-                f64 da = orient2D(x, y, pa), db = orient2D(x, y, pb);
-                if (std::abs(da) <= orientRoundoff2D(x, y, pa)) da = 0.0;
-                if (std::abs(db) <= orientRoundoff2D(x, y, pb)) db = 0.0;
-                if (da <= 0.0 && db <= 0.0) { miss = true; break; }
-                if (da < 0.0) lo = std::max(lo, da / (da - db));
-                if (db < 0.0) hi = std::min(hi, da / (da - db));
-                if (lo >= hi) { miss = true; break; }
+                if (edgeCrossed(tr.v[e], tr.v[(e + 1) % 3])) { hit = true; break; }
             }
-            if (miss || hi <= lo) continue;
+            if (!hit) continue;
             crossed[t] = true;
+            anyCrossed = true;
             for (int e = 0; e < 3; ++e) {
                 const u32 x = tr.v[e], y = tr.v[(e + 1) % 3];
                 auto& edge = boundary[edgeKey(x, y)];
                 edge.a = x; edge.b = y; ++edge.count;
             }
         }
+        if (!anyCrossed) return false;
         std::unordered_map<u32, u32> next;
         for (const auto& [key, edge] : boundary) {
             if (edge.count == 1 && !next.emplace(edge.a, edge.b).second) return false;
@@ -439,11 +559,41 @@ struct FaceTriangulation {
         };
         std::vector<u32> left, right;
         if (!trace(a, b, left) || !trace(b, a, right)) return false;
+        // Collect any triangulation vertex strictly enclosed by the crossed
+        // corridor (all its incident edges are internal to `crossed`) and any
+        // previously inserted constraint whose edge was enclosed inside `crossed`.
+        std::unordered_set<u32> lostVerts;
+        std::vector<std::pair<u32, u32>> lostConstraints;
+        for (size_t t = 0; t < triangles.size(); ++t) {
+            if (!crossed[t]) continue;
+            for (int e = 0; e < 3; ++e) {
+                const u32 v = triangles[t].v[e];
+                if (v != a && v != b && !next.contains(v)) lostVerts.insert(v);
+            }
+        }
+        if (!lostVerts.empty()) {
+            for (const auto& [key, edge] : boundary) {
+                if (edge.count == 2 && constraints.contains(key) &&
+                    (lostVerts.contains(edge.a) || lostVerts.contains(edge.b))) {
+                    lostConstraints.emplace_back(edge.a, edge.b);
+                }
+            }
+        }
         std::vector<Triangle> result;
         result.reserve(triangles.size());
         for (size_t t = 0; t < triangles.size(); ++t) if (!crossed[t]) result.push_back(triangles[t]);
         if (!triangulateLoop(std::move(left), result) || !triangulateLoop(std::move(right), result)) return false;
         triangles = std::move(result);
+        constraints.insert(requested);
+        std::vector<u32> lostVertsList(lostVerts.begin(), lostVerts.end());
+        std::sort(lostVertsList.begin(), lostVertsList.end());
+        std::sort(lostConstraints.begin(), lostConstraints.end());
+        for (u32 v : lostVertsList) {
+            if (!insertPoint(v)) return false;
+        }
+        for (const auto& [ca, cb] : lostConstraints) {
+            if (!insertConstraint(ca, cb, depth + 1u)) return false;
+        }
         return true;
     }
 };
@@ -529,6 +679,23 @@ bool splitTriangleByOpponents(const BoolTri& host,
             const Vec2d d = p - face.vertices[i].p2;
             if (dot(d, d) <= eps * eps) return i;
         }
+        // Snap points lying within eps of a host boundary edge directly onto
+        // that edge so floating-point noise never creates concave boundary dents.
+        for (int e = 0; e < 3; ++e) {
+            const Vec2d a = face.vertices[e].p2, b = face.vertices[(e + 1) % 3].p2;
+            const Vec2d ab = b - a;
+            const f64 lenSq = dot(ab, ab);
+            if (lenSq <= 0.0) continue;
+            if (std::abs(orient2D(a, b, p)) <= eps * std::sqrt(lenSq)) {
+                const f64 t = std::clamp(dot(p - a, ab) / lenSq, 0.0, 1.0);
+                p = a + ab * t;
+                for (u32 i = 0; i < face.vertices.size(); ++i) {
+                    const Vec2d d = p - face.vertices[i].p2;
+                    if (dot(d, d) <= eps * eps) return i;
+                }
+                break;
+            }
+        }
         const f64 b = orient2D(p0, p, p2) / hostArea;
         const f64 c = orient2D(p0, p1, p) / hostArea;
         const Vec3d pos = host.v[0] + (host.v[1] - host.v[0]) * b + (host.v[2] - host.v[0]) * c;
@@ -594,6 +761,48 @@ bool splitTriangleByOpponents(const BoolTri& host,
             if (x != y && inserted.insert(FaceTriangulation::edgeKey(x, y)).second &&
                 !face.insertConstraint(x, y)) return false;
         }
+    }
+    // Repair any remaining collinear sliver triangles by flipping their longest
+    // unconstrained diagonal with the adjacent face-local triangle.
+    for (int pass = 0; pass < 8; ++pass) {
+        bool flipped = false;
+        for (size_t ti = 0; ti < face.triangles.size(); ++ti) {
+            const auto tr = face.triangles[ti];
+            if (hasTriangleArea(face.vertices[tr.v[0]].pos3, face.vertices[tr.v[1]].pos3, face.vertices[tr.v[2]].pos3)) continue;
+            int bestE = 0;
+            f64 bestLenSq = -1.0;
+            for (int e = 0; e < 3; ++e) {
+                const Vec2d d = face.vertices[tr.v[(e + 1) % 3]].p2 - face.vertices[tr.v[e]].p2;
+                const f64 l2 = dot(d, d);
+                if (l2 > bestLenSq) { bestLenSq = l2; bestE = e; }
+            }
+            const u32 u = tr.v[bestE], v = tr.v[(bestE + 1) % 3], w = tr.v[(bestE + 2) % 3];
+            const u64 ek = FaceTriangulation::edgeKey(u, v);
+            if (inserted.contains(ek)) continue;
+            for (size_t tj = 0; tj < face.triangles.size(); ++tj) {
+                if (tj == ti) continue;
+                const auto ot = face.triangles[tj];
+                int matchE = -1;
+                for (int e = 0; e < 3; ++e) {
+                    if (ot.v[e] == v && ot.v[(e + 1) % 3] == u) { matchE = e; break; }
+                }
+                if (matchE < 0) continue;
+                const u32 d = ot.v[(matchE + 2) % 3];
+                if (d == w) break;
+                const FaceTriangulation::Triangle n1{{u, d, w}};
+                const FaceTriangulation::Triangle n2{{d, v, w}};
+                if (orient2D(face.vertices[n1.v[0]].p2, face.vertices[n1.v[1]].p2, face.vertices[n1.v[2]].p2) > 0.0 &&
+                    orient2D(face.vertices[n2.v[0]].p2, face.vertices[n2.v[1]].p2, face.vertices[n2.v[2]].p2) > 0.0 &&
+                    hasTriangleArea(face.vertices[n1.v[0]].pos3, face.vertices[n1.v[1]].pos3, face.vertices[n1.v[2]].pos3) &&
+                    hasTriangleArea(face.vertices[n2.v[0]].pos3, face.vertices[n2.v[1]].pos3, face.vertices[n2.v[2]].pos3)) {
+                    face.triangles[ti] = n1;
+                    face.triangles[tj] = n2;
+                    flipped = true;
+                }
+                break;
+            }
+        }
+        if (!flipped) break;
     }
     for (const auto& tr : face.triangles) {
         BoolTri piece{};
@@ -743,8 +952,8 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
                                  const std::vector<BoolTri>& oppTris, std::vector<BoolTri>& outPieces) {
             outPieces.clear();
             outPieces.reserve(src.size() * 2);
-            std::atomic<bool> splitOk{true};
 #ifndef __EMSCRIPTEN__
+            std::atomic<bool> splitOk{true};
             const u32 hw = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), static_cast<u32>(src.size() / 64u)));
             if (hw > 1u) {
                 std::vector<std::vector<BoolTri>> locals(hw);
@@ -760,6 +969,7 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
                         for (size_t i = b; i < e; ++i) {
                             ov.clear();
                             oppBvh.queryOverlap({src[i].bmin, src[i].bmax}, eps * 2.0, ov);
+                            std::sort(ov.begin(), ov.end());
                             if (ov.empty()) locals[wi].push_back(src[i]);
                             else if (!splitTriangleByOpponents(src[i], ov, oppTris, eps, locals[wi])) splitOk.store(false);
                         }
@@ -774,6 +984,7 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
             for (const auto& t : src) {
                 overlapBuf.clear();
                 oppBvh.queryOverlap({t.bmin, t.bmax}, eps * 2.0, overlapBuf);
+                std::sort(overlapBuf.begin(), overlapBuf.end());
                 if (overlapBuf.empty()) outPieces.push_back(t);
                 else if (!splitTriangleByOpponents(t, overlapBuf, oppTris, eps, outPieces)) return false;
             }

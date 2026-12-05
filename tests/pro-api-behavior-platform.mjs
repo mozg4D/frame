@@ -438,7 +438,7 @@ test('programs/invalid-formulas-are-inert-and-disabled-formula', async t => {
   const control = await create(t, 'group', 'Control');
   for (const expression of ['1 / 0', 'missingVariable', 'sqrt(-1)']) {
     await t.call('programs.set', {id: 'invalid', source: `formula Control pos.x = ${expression}`});
-    await t.call('programs.run', {id: 'invalid'});
+    await t.rejects('programs.run', {id: 'invalid'}, /Invalid|expression|binding/i);
     t.vector((await object(t, control.hash)).pos, [0, 0, 0]);
   }
   await t.call('programs.set', {id: 'disabled', enabled: false, source: 'formula Control pos.x = 50'});
@@ -601,16 +601,16 @@ test('docs/search-repeated-ascii-and-empty-query', async t => {
 
 test('plugins/registration-list-describe-and-history', async t => {
   const before = await t.call('plugins.list');
-  t.ok(Array.isArray(before), 'Plugin list is a real manifest array');
-  const id = 'platform_probe';
-  const first = await t.call('plugins.create', {plugin: id, type: 'Probe object'});
-  t.equal(first.plugin, id); t.equal(first.type, 'Probe object');
-  t.equal((await object(t, first.id)).name, 'Probe object');
-  t.ok((await t.call('plugins.list')).some(p => p.id === id && p.enabled === true));
+  t.ok(Array.isArray(before) && before.length > 0, 'Plugin list discovers real canonical repository manifests');
+  const id = 'circuit';
+  t.ok(before.some(p => p.id === id && p.enabled === true), 'Circuit plugin is discovered from plugins/circuit/plugin.json');
+  const first = await t.call('plugins.create', {plugin: id, type: 'circuit'});
+  t.equal(first.plugin, id); t.equal(first.type, 'circuit');
+  t.equal((await object(t, first.id)).name, 'Circuit');
   const desc = await t.call('plugins.describe', {plugin: id});
-  t.equal(desc.id, id); t.equal(desc.version, '1.0.0');
-  t.deepEqual(desc.commands, []); t.deepEqual(desc.objects, []);
-  await t.call('plugins.create', {plugin: id, type: 'Second object'});
+  t.equal(desc.id, id); t.ok(Array.isArray(desc.objects) && desc.objects.includes('circuit'));
+  t.ok(Array.isArray(desc.commands));
+  await t.call('plugins.create', {plugin: id, type: 'circuit_resistor'});
   t.equal((await t.call('plugins.list')).filter(p => p.id === id).length, 1,
     'Creating another plugin object does not duplicate its registration');
   await history(t, 'undo'); t.equal((await inspect(t)).count, 1);
@@ -622,31 +622,38 @@ test('plugins/registration-list-describe-and-history', async t => {
 
 test('plugins/invalid-registration-and-unknown-operation', async t => {
   const before = await t.call('plugins.list');
-  for (const plugin of ['', '../outside', 'contains spaces'])
-    await t.rejects('plugins.create', {plugin}, /plugin|Invalid/i);
+  for (const plugin of ['', '../outside', 'contains spaces', 'nonexistent_platform_probe'])
+    await t.rejects('plugins.create', {plugin}, /plugin|Invalid|not found/i);
   t.deepEqual(await t.call('plugins.list'), before);
   t.equal((await inspect(t)).count, 0);
   await t.rejects('plugins.describe', {plugin: 'missing_platform_plugin'}, /not found/i);
-  await t.rejects('plugins.command', {id: 'missing_platform_plugin', operation: 'scene.inspect'}, /not found/i);
-  await t.call('plugins.create', {plugin: 'platform_probe'});
+  await t.rejects('plugins.command', {id: 'missing_platform_plugin', operation: 'status'}, /not found/i);
+  await t.rejects('plugins.create', {plugin: 'circuit', type: 'undeclared_object_type'}, /does not declare|object/i);
+  await t.call('plugins.create', {plugin: 'circuit', type: 'circuit'});
   const state = sceneSignature(await inspect(t));
-  await t.rejects('plugins.command', {id: 'platform_probe', operation: 'missing_operation'}, /does not declare/i);
+  await t.rejects('plugins.command', {id: 'circuit', operation: 'missing_operation'}, /Undeclared|does not declare/i);
   t.deepEqual(sceneSignature(await inspect(t)), state);
 });
 
 test('plugins/native-no-argument-invocation', async t => {
-  await t.call('plugins.create', {plugin: 'platform_probe'});
-  const before = await inspect(t);
-  const result = await t.call('plugins.command', {id: 'platform_probe', operation: 'scene.inspect'});
-  t.deepEqual(result, before, 'PluginHost forwards a supported CPU command to the same scene');
+  await t.call('plugins.create', {plugin: 'circuit', type: 'circuit'});
+  const result = await t.call('plugins.command', {id: 'circuit', operation: 'status'});
+  t.equal(result.plugin, 'circuit');
+  t.equal(result.runtime, 'unavailable');
+  t.equal(result.available, false);
 });
 
 test('plugins/native-argument-forwarding', async t => {
-  await t.call('plugins.create', {plugin: 'platform_probe'});
-  const result = await t.call('plugins.command', {
-    id: 'platform_probe', operation: 'scene.create', args: {type: 'group', name: 'ViaPlugin'},
-  });
-  t.equal((await object(t, result.hash)).name, 'ViaPlugin', 'Nested args must reach the native target schema');
+  await t.call('plugins.create', {plugin: 'circuit', type: 'circuit'});
+  const before = sceneSignature(await inspect(t));
+  // Per plugins/AGENTS.md, undeclared core commands must not be reachable through plugins.command
+  await t.rejects('plugins.command', {
+    id: 'circuit', operation: 'scene.create', args: {type: 'group', name: 'ViaPlugin'},
+  }, /Undeclared|does not declare/i);
+  await t.rejects('plugins.command', {
+    id: 'circuit', operation: 'status', args: {unexpected: true},
+  }, /Invalid plugin status arguments/i);
+  t.deepEqual(sceneSignature(await inspect(t)), before);
 });
 
 test('isolation/authored-visibility-selection-and-history', async t => {
@@ -997,7 +1004,7 @@ test('camera/configure-all-registered-properties-and-history', async t => {
     environment: 'off', envImagePath: 'authored-environment.hdr'});
   const after = await cameraState(t, camera.hash);
   t.deepEqual(after.params, {'resolution x': 720, 'resolution y': 480, samples: 8,
-    renderer: 'Viewport', realtime: 'off', 'realtime during navigation': 'off',
+    renderer: 'Viewport', realtime: 'off', 'realtime during navigation': false,
     environment: 'off', 'environment image': 'authored-environment.hdr', fov: 76});
   t.deepEqual(after.matrix, before.matrix, 'Optical configuration preserves authored placement');
   t.equal((await history(t)).undoDepth, 1);

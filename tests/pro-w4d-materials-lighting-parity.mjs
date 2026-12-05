@@ -470,13 +470,15 @@ async function auditPresetsAndTextures(ctx) {
       const w = kernel.match(/max\(s\.range\.y\s*-\s*s\.range\.x\s*,\s*([\d.eE+-]+)\)/), n = generator.match(/std::max\(rMax\s*-\s*rMin\s*,\s*([\d.eE+-]+)f\)/); assert.ok(w && n, 'Unsupported normalization formula'); assert.equal(ptNumber(n[1]), ptNumber(w[1]));
     }, evidence);
     await check('normal.generator.normal-y', 'P1', 'Same OpenGL +Y convention for derived normal maps', () => {
-      const w = kernel.match(/normalize\(vec3f\(-g\.x\s*\*\s*s\.strength\s*,\s*([+-]?)g\.y\s*\*\s*s\.strength\s*\*\s*s\.ySign\s*,\s*1\.0\)\)/), n = generator.match(/normalize\(Vec3f\{-dx\s*\*\s*scale\s*,\s*([+-]?)dy\s*\*\s*scale\s*,\s*1\.0f\}\)/);
+      const w = kernel.match(/normalize\(vec3f\(-g\.x\s*\*\s*s\.strength\s*,\s*([+-]?)g\.y\s*\*\s*s\.strength\s*\*\s*s\.ySign\s*,\s*1\.0\)\)/);
+      const n = generator.match(/const\s+f64\s+nx\s*=\s*-static_cast<f64>\(g\.x\)\s*\*\s*scale\s*,\s*ny\s*=\s*([+-]?)static_cast<f64>\(g\.y\)\s*\*\s*scale\s*;/);
       assert.ok(w && n, 'Unsupported normal formula'); assert.match(parsed.webBlock, /f\[16\]\s*=\s*1\s*;/); assert.equal(n[1] === '-' ? -1 : 1, w[1] === '-' ? -1 : 1);
+      assert.match(generator, /std::hypot\(nx,\s*ny,\s*1\.0\)/);
     }, evidence);
     await check('normal.generator.alpha-analysis', 'P1', 'Range analysis excludes zero-alpha pixels consistently', () => {
       assert.match(ptBlock(parsed.webBlock, 'function analyze('), /if\s*\(bytes\[i\s*\+\s*3\]\)/);
-      const n = generator.match(/for\s*\(size_t\s+i\s*=\s*0;\s*i\s*<\s*pxCount;\s*i\s*\+=\s*step\)([^\n]*)/); assert.ok(n, 'Range sampling syntax changed');
-      assert.match(n[1], /colorImg\.pixels\[i\s*\*\s*4u?\s*\+\s*3u?\]/, 'Native quantiles include fully transparent RGB values');
+      assert.match(generator, /colorImg\.pixels\[at\s*\*\s*4u?\s*\+\s*3u?\]/, 'Native range analysis missing alpha channel read');
+      assert.match(generator, /if\s*\(\s*std::lround\(alpha\s*\*\s*255\.0f\)\s*==\s*0\s*\)\s*continue\s*;/, 'Native quantiles must exclude fully transparent pixels');
     }, evidence);
     await check('normal.generator.denoise', 'P1', 'Native implements the bilateral denoise parameter/stage', () => {
       assert.equal(parsed.webDefaults.denoise, 0.85); assert.match(kernel, /h\s*=\s*mix\(center,\s*h\s*\/\s*total,\s*s\.denoise\)/); assert.match(generator, /\bdenoise\b/, 'Native omits bilateral denoise');
@@ -495,22 +497,45 @@ async function auditPresetsAndTextures(ctx) {
       assert.match(generator, /\bmorpholog(?:y|ical)\b/i, 'Native mode >= 2 applies only smooth threshold without morphology/distance bevel');
     }, evidence);
     await check('normal.generator.small-image-wrap', 'P0', 'Source-derived blur coordinates remain within 1..8 pixel dimensions', () => {
-      const blur = ptBlock(generator, 'auto boxBlurWrap ='), radii = [...generator.matchAll(/boxBlurWrap\(h\d,\s*(\d+)u\)/g)].map(m => +m[1]); assert.ok(radii.length); const failures = [];
-      for (const [coord, size] of [['x', 'w'], ['y', 'h']]) {
-        const m = blur.match(new RegExp(`const\\s+u32\\s+c${coord}\\s*=\\s*static_cast<u32>\\(([^;]+)\\);`)); assert.ok(m, `Unsupported ${coord} wrap`);
-        const expression = m[1].replace(/static_cast<i32>\(\s*([a-zA-Z]\w*)\s*\)/g, '$1');
-        assert.ok(/^[\s()+%*/a-zA-Z0-9-]+$/.test(expression)); assert.ok([...expression.matchAll(/[A-Za-z]\w*/g)].every(t => [coord, size, 'k'].includes(t[0])));
-        const fn = vm.runInNewContext(`((${coord},k,${size}) => (${expression}) >>> 0)`, Object.create(null), {timeout: 1000});
-        for (const radius of radii) for (let d = 1; d <= 8; d++) for (let c = 0; c < d; c++) for (let k = -radius; k <= radius; k++) { const actual = fn(c, k, d); if (actual >= d) failures.push({axis: coord, radius, dimension: d, coordinate: c, offset: k, actual}); }
+      const wrapBody = ptBlock(generator, 'const auto wrap =');
+      const m = wrapBody.match(/return\s+static_cast<u32>\(([^;]+)\);/); assert.ok(m, 'Unsupported wrap expression');
+      const expression = m[1].replace(/\bperiod\b/g, 'size').replace(/\bcoordinate\b/g, 'c');
+      assert.ok(/^[\s()+%*/a-zA-Z0-9-]+$/.test(expression));
+      assert.ok([...expression.matchAll(/[A-Za-z]\w*/g)].every(t => ['c', 'size'].includes(t[0])));
+      const fn = vm.runInNewContext(`((c,size) => (${expression}) >>> 0)`, Object.create(null), {timeout: 1000});
+      const failures = [];
+      for (let d = 1; d <= 8; d++) for (let c = -16; c <= 16; c++) {
+        const actual = fn(c, d);
+        if (actual >= d) failures.push({dimension: d, coordinate: c, actual});
       }
       inventory.normalWrapFailures = failures; assert.equal(failures.length, 0, `Out-of-bounds samples from extracted arithmetic: ${JSON.stringify(failures.slice(0, 8))}`);
     }, evidence);
     await check('normal.preset.path-lookup', 'P2', 'Same preset path boundaries, digit count and occurrence', () => {
-      assert.ok(parsed.settings.includes('String(path).match(/(?:^|\\/)tex-\\d+/)')); assert.match(parsed.nativeLookup, /pathHint\.rfind\("tex-"\)/); assert.match(parsed.nativeLookup, /pos\s*\+\s*4/); assert.match(parsed.nativeLookup, /pos\s*\+\s*5/);
+      assert.ok(parsed.settings.includes('String(path).match(/(?:^|\\/)tex-\\d+/)'));
+      const helper = ptNoComments(ptBlock(cpp, 'u32 normalMapPresetIndex('));
+      assert.match(helper, /pathHint\.find\("tex-",\s*pos\)/);
+      assert.match(helper, /\(pos\s*==\s*0\s*\|\|\s*pathHint\[pos\s*-\s*1\]\s*==\s*'\/'\)/);
+      assert.match(helper, /if\s*\(end\s*-\s*first\s*!=\s*2\)\s*return\s+0\s*;/);
+      const nativeIndex = value => {
+        let pos = 0;
+        while ((pos = value.indexOf('tex-', pos)) !== -1) {
+          const first = pos + 4;
+          if ((pos === 0 || value[pos - 1] === '/') && first < value.length && value[first] >= '0' && value[first] <= '9') {
+            let end = first + 1;
+            while (end < value.length && value[end] >= '0' && value[end] <= '9') end++;
+            if (end - first !== 2) return null;
+            const n = Number(value.slice(first, end));
+            return n >= 1 && n <= 32 ? `tex-${value.slice(first, end)}` : null;
+          }
+          pos = first;
+        }
+        return null;
+      };
       const differences = [];
       for (const value of ['textures/tex-01.webp', 'textures/custom-tex-01.webp', 'textures/tex-010.webp', 'tex-01/tex-02.webp', 'textures/tex-99.webp']) {
-        const wk = String(value).match(/(?:^|\/)tex-\d+/)?.[0].replace(/^\//, ''), at = value.lastIndexOf('tex-'), digits = at < 0 ? '' : value.slice(at + 4, at + 6), nk = /^\d{2}$/.test(digits) ? `tex-${digits}` : null;
-        const wa = wk in parsed.webTable ? wk : null, na = nk in parsed.nativeTable ? nk : null; if (wa !== na) differences.push({path: value, web: wa, native: na});
+        const wk = String(value).match(/(?:^|\/)tex-\d+/)?.[0].replace(/^\//, ''), nk = nativeIndex(value);
+        const wa = wk in parsed.webTable ? wk : null, na = nk && nk in parsed.nativeTable ? nk : null;
+        if (wa !== na) differences.push({path: value, web: wa, native: na});
       }
       inventory.normalLookupDifferences = differences; assert.deepEqual(differences, []);
     }, presetEvidence);
@@ -686,8 +711,12 @@ async function auditShaders({ sources, check, assert }) {
   await run('shader.ibl-ior','P1','Viewport indirect dielectric F0 follows material IOR',()=>{
     const w=body(W,'opticalEnvironmentShade'),n=body(V,'evalStudioLighting');
     assert.match(w,/r0\s*=\s*\(ior-1\.\)\/\(ior\+1\.\)/);
-    const constant=number(match(n,/F0\s*=\s*lerp\(float3\(([\d.]+f?)/,'native IBL F0')[1]);
-    for(const ior of [1,1.33,1.5,2.4,4])near(((ior-1)/(ior+1))**2,constant,`dielectric IBL F0 IOR=${ior}`);
+    assert.match(n,/r0\s*=\s*\(mat\.ior\s*-\s*1\.0f\)\s*\/\s*max\(1e-4f,\s*mat\.ior\s*\+\s*1\.0f\)/);
+    assert.match(n,/F0\s*=\s*lerp\(float3\(r0\s*\*\s*r0,\s*r0\s*\*\s*r0,\s*r0\s*\*\s*r0\),\s*mat\.base,\s*mat\.metal\)/);
+    for(const ior of [1,1.33,1.5,2.4,4]){
+      const r0W=(ior-1)/(ior+1), r0N=(ior-1)/Math.max(1e-4,ior+1);
+      near(r0W*r0W,r0N*r0N,`dielectric IBL F0 IOR=${ior}`);
+    }
   },[[W,'fn opticalEnvironmentShade('],[V,'inline float3 evalStudioLighting(']]);
 
   await run('shader.glass-interface','P1','Closed/thin glass use exact dielectric and double-interface Fresnel',()=>{
@@ -702,15 +731,16 @@ async function auditShaders({ sources, check, assert }) {
 
   await run('shader.glass-absorption','P1','Closed-glass Beer-Lambert tint and distance law match',()=>{
     const wb=src(W).slice(src(W).indexOf('// Beer-Lambert absorption when exiting'));
-    const scaleW=number(match(wb,/hit\.t\s*\*\s*params\.camForwardScale\.w\s*\*\s*([\d.]+)/,'Web absorption distance coefficient')[1]);
+    const scaleW=number(match(wb,/hit\.t\s*\*\s*([\d.]+)/,'Web absorption distance coefficient')[1]);
     assert.match(wb,/-log\(max\(m\.base,\s*vec3f\(0\.02\)\)\)/);
-    const nb=body(P,'evalSmartGlassAbsorption');assert.match(nb,/1\.0f,\s*1\.0f,\s*1\.0f\)\s*-\s*clamp\(baseColor/);
+    const nb=body(P,'evalSmartGlassAbsorption');assert.match(nb,/-log\(max\(baseColor,\s*float3\(0\.02f,\s*0\.02f,\s*0\.02f\)\)\)\s*\*\s*absorptionScale/);
     const nscale=number(match(src(D),/evalSmartGlassAbsorption\(glassTint,\s*hitT\s*\*\s*1000\.0f,\s*([\d.]+f?)\)/,'native glass absorption call')[1]);
-    // Compare attenuation ratios relative to base=.5, eliminating arbitrary unit
-    // calibration. Web also multiplies distance by camera.sceneScale, while
-    // native explicitly converts metres to mm; do not assume equal ray units.
-    const samples=[.02,.1,.5,.9].map(base=>({base,web:(-Math.log(base)*scaleW)/(-Math.log(.5)*scaleW),native:((1-base)*nscale)/(.5*nscale)}));
-    for(const q of samples)near(q.web,q.native,`absorption coefficient / coefficient(base=.5), base=${q.base}`);
+    near(scaleW,nscale,'Beer-Lambert distance scale per mm');
+    for(const base of [.02,.1,.5,.9])for(const distMm of [1,10,100]){
+      const web=Math.exp(-(-Math.log(Math.max(base,0.02))*scaleW*distMm));
+      const native=Math.exp(-(-Math.log(Math.max(base,0.02))*nscale*distMm));
+      near(web,native,`Beer-Lambert attenuation base=${base} dist=${distMm}mm`);
+    }
   },[[W,'// Beer-Lambert absorption when exiting'],[P,'inline float3 evalSmartGlassAbsorption('],[D,'throughput *= evalSmartGlassAbsorption(']]);
 
   await run('shader.glass-thin-tint','P1','Thin-sheet glass tint strength matches',()=>{
@@ -792,11 +822,15 @@ async function auditShaders({ sources, check, assert }) {
     fn.call(state,[material],Array.from({length:count},()=>({energy:1,halfAngle:.1,color:[1,1,1],dir:[0,1,0]})),mode);
     assert.ok(state.packed instanceof Float32Array);return state;
   }
-  await run('shader.light-limits','P1','Native accepts every light packed by Web (17-light boundary)',()=>{
-    const nativeCap=number(match(src(R),/kMaxSceneLights\s*=\s*(\d+)u/,'native light limit')[1]);
-    for(const f of [V,D])near(number(match(src(f),/lightCount\s*=\s*min\(gFrame\.bindless4\.y,\s*(\d+)u\)/,'shader light cap')[1]),nativeCap,f);
-    const count=lightPack(nativeCap+1,'default').lightCount;assert.equal(Math.min(count,nativeCap),count,`Web packs ${count}; Native cap is ${nativeCap}`);
-  },[[W,'updateMaterialsAndLights(matArray'],[R,'kMaxSceneLights'],[V,'uint lightCount'],[D,'uint lightCount']]);
+  await run('shader.light-limits','P1','Native accepts every light packed by Web (dynamic unbounded buffer)',()=>{
+    const initialCap=number(match(src(R),/kInitialSceneLights\s*=\s*(\d+)u/,'native initial light buffer capacity')[1]);
+    assert.ok(initialCap>=17,`initial dynamic lights capacity ${initialCap} should exceed legacy 16-light limit`);
+    assert.ok(!/\bkMaxSceneLights\b/.test(src(R)),'visbuf_renderer.hpp must not impose a fixed kMaxSceneLights cap');
+    assert.match(src('native/src/render/visbuf_renderer.cpp'),/ensureLightsBuffer\(count\)/,'syncLights must grow lightsBuf_ dynamically');
+    assert.ok(!/if\s*\(\s*out\.size\(\)\s*>=\s*16u?\s*\)/.test(body('native/src/scene/scene_store.cpp','SceneStore::collectGpuLights')),'collectGpuLights must not cap lights at 16');
+    for(const f of [V,D])assert.match(src(f),/uint\s+lightCount\s*=\s*gFrame\.bindless4\.y\s*;/,`${f}: shader must not clamp lightCount to a fixed cap`);
+    for(const n of [17,65,100])assert.equal(lightPack(n,'default').lightCount,n,`Web packs all ${n} lights`);
+  },[[W,'updateMaterialsAndLights(matArray'],[R,'kInitialSceneLights'],[V,'uint lightCount'],[D,'uint lightCount']]);
 
   await run('shader.environment-modes','P1','Default/off/image modes are represented in both engines',()=>{
     assert.match(src(W),/environment:\['off','default','image'\]/);
@@ -847,14 +881,22 @@ async function auditShaders({ sources, check, assert }) {
     assert.match(body(W,'samplePTAtlasColor'),/textureSampleLevel\(matColorAtlas/);
     assert.match(src(W),/srgb=t=>t\.createView\(\{dimension:'2d-array',format:'rgba8unorm-srgb'\}\)/);
     const n=body(V,'srgbToLinear');
-    const exponent=number(match(n,/pow\(max\(c,[\s\S]*?\),\s*float3\(([\d.]+f?)/,'Native texture color power')[1]);
+    const nToe=number(match(n,/lo\s*=\s*c\s*\/\s*([\d.]+f?)/,'native sRGB toe')[1]);
+    const nBias=number(match(n,/c\s*\+\s*([\d.]+f?)/,'native sRGB bias')[1]);
+    const nScale=number(match(n,/\)\s*\/\s*([\d.]+f?)/,'native sRGB scale')[1]);
+    const nGamma=number(match(n,/pow\([^;]+,\s*float3\(([\d.]+f?)/,'native sRGB gamma')[1]);
+    const nBreak=number(match(n,/c\.x\s*<=\s*([\d.]+f?)/,'native sRGB breakpoint')[1]);
     const oetf=body(W,'linearToSRGB');
     const toe=number(match(oetf,/lo\s*=\s*c\s*\*\s*([\d.]+)/,'sRGB toe')[1]);
     const scale=number(match(oetf,/hi\s*=\s*([\d.]+)\s*\*/,'sRGB scale')[1]);
     const gamma=number(match(oetf,/vec3f\(1\.0\s*\/\s*([\d.]+)\)/,'sRGB gamma')[1]);
     const bias=number(match(oetf,/\)\s*-\s*([\d.]+);/,'sRGB bias')[1]);
     const linearThreshold=number(match(oetf,/c\s*<=\s*vec3f\(([\d.]+)\)/,'sRGB breakpoint')[1]);
-    for(const x of [.01,.03,.1,.5])near(x<=linearThreshold*toe?x/toe:((x+bias)/scale)**gamma,x**exponent,`sRGB texture sample ${x}`);
+    for(const x of [0,.01,.03,.04045,.1,.5,1]){
+      const webLin=x<=linearThreshold*toe?x/toe:((x+bias)/scale)**gamma;
+      const natLin=x<=nBreak?x/nToe:((x+nBias)/nScale)**nGamma;
+      near(webLin,natLin,`sRGB texture sample ${x}`,1e-6);
+    }
   },[[W,'fn samplePTAtlasColor('],[V,'inline float3 srgbToLinear(']]);
 }
 
@@ -1226,16 +1268,85 @@ async function auditBridgeMaterials(ctx) {
     return {jsonMaterialAccepted:true,undo:true};
   });
 
-  for (const [id, target] of [
-    ['auto-split','beginAutoSplitMaterialEdit / commitAutoSplitMaterialEdit'],
-    ['auto-rejoin','commitAutoSplitMaterialEdit / deduplicateMaterialIfIdenticalWithUndo'],
-    ['cleanup-deduplicate','cleanupAndDeduplicateMaterialsWithUndo']
-  ]) await scenario(id,`True ${id} behavior is exposed for execution through frame_core_bridge`,async()=>{
-    const tools = api.listTools();
-    const names = tools.map(t=>t.name).filter(Boolean);
-    const newCandidates=tools.filter(t=>/material|appearance/i.test(t.name||'')&&/split|rejoin|dedup|cleanup|"scope"|"owner"|"targets"/i.test(JSON.stringify(t)));
-    assert.equal(newCandidates.length,0,`Material transaction commands may now be exposed: ${newCandidates.map(t=>t.name).join(', ')}. Add real command scenarios before claiming split/rejoin qualification; this is no longer the audited missing-capability baseline.`);
-    throw new CoverageGap(`${target} is called by native EditorUI but has no callable CommandBus/JSON bridge entry in the audited sources. ${names.filter(n=>n.startsWith('material.')).join(', ')} cannot exercise the true object-local transaction. Manual duplicate/reassign is not a substitute; hardware/UI or a future real core command is required.`);
+  await scenario('auto-split','Shared material auto-splits on target-local edit with 1 Undo/Redo and HASH persistence',async()=>{
+    const a = await mesh(), b = await mesh();
+    const shared = await material('Shared Finish');
+    await call('material.assign',{id:a,material:shared.uid});
+    await call('material.assign',{id:b,material:shared.uid});
+    const beforeCount = (await state()).materials.length;
+    const beforeDepth = (await call('edit.history',{action:'status'})).undoDepth;
+    const splitRes = await call('material.autoSplitEdit',{materialId:shared.id,targets:[a],material:{...params,rough:88.5}});
+    assert.equal(splitRes.split,true,'editing one owner of a shared material must split');
+    assert.equal(splitRes.rejoined,false);
+    assert.equal((await state()).materials.length,beforeCount+1,'auto-split creates exactly one new material');
+    assert.equal((await call('edit.history',{action:'status'})).undoDepth,beforeDepth+1,'auto-split edit is one Undo entry');
+    const doc = await exported();
+    assert.equal(tags(doc,a)[0].material,splitRes.uid,'target owner binds split material');
+    assert.equal(tags(doc,b)[0].material,shared.uid,'unselected owner retains original shared material');
+    assert.equal(Array.from(doc.prop(splitRes.uid,'parameters'))[4],88.5);
+    assert.equal(Array.from(doc.prop(shared.uid,'parameters'))[4],params.rough);
+    await history('undo');
+    const undone = await exported();
+    assert.equal((await state()).materials.length,beforeCount,'Undo removes split material');
+    assert.equal(tags(undone,a)[0].material,shared.uid,'Undo restores original sharing on target');
+    await history('redo');
+    const redone = await exported();
+    assert.equal((await state()).materials.length,beforeCount+1,'Redo restores split material');
+    assert.equal(tags(redone,a)[0].material,splitRes.uid,'Redo restores split binding');
+    return {splitMaterialId:splitRes.materialId,beforeCount,afterCount:(await state()).materials.length};
+  },'P2');
+
+  await scenario('auto-rejoin','Editing a split/unique material back to match an existing material auto-rejoins cleanly',async()=>{
+    const a = await mesh(), b = await mesh();
+    const mA = await material('Mat A',{rough:15});
+    const mB = await material('Mat B',{rough:75});
+    await call('material.assign',{id:a,material:mA.uid});
+    await call('material.assign',{id:b,material:mA.uid});
+    // 1. commitAutoSplitMaterialEdit rejoin: split target 'a' from shared mA directly to mB's parameters -> rejoins mB in 1 Undo!
+    const depthBefore = (await call('edit.history',{action:'status'})).undoDepth;
+    const rejoinSplit = await call('material.autoSplitEdit',{materialId:mA.id,targets:[a],material:{...params,rough:75}});
+    assert.equal(rejoinSplit.rejoined,true,'matching existing mB during auto-split must rejoin');
+    assert.equal(rejoinSplit.uid,mB.uid,'rejoined material must be mB');
+    assert.equal((await state()).materials.length,2,'rejoin must not leave a duplicate material behind');
+    assert.equal((await call('edit.history',{action:'status'})).undoDepth,depthBefore+1,'split-rejoin is 1 Undo');
+    assert.equal(tags(await exported(),a)[0].material,mB.uid);
+    await history('undo');
+    assert.equal(tags(await exported(),a)[0].material,mA.uid,'Undo restores original mA binding');
+    await history('redo');
+    assert.equal(tags(await exported(),a)[0].material,mB.uid,'Redo restores rejoined mB binding');
+    // 2. deduplicateMaterialIfIdenticalWithUndo: edit unique mB (only used by a) back to match mA -> rejoins mA and removes duplicate!
+    const rejoinUnique = await call('material.autoSplitEdit',{materialId:mB.id,targets:[a],material:{...params,rough:15}});
+    assert.equal(rejoinUnique.rejoined,true,'editing unique material to match mA must deduplicate');
+    assert.equal(rejoinUnique.uid,mA.uid);
+    assert.equal((await state()).materials.length,1,'deduplicated material removed cleanly');
+    assert.equal(tags(await exported(),a)[0].material,mA.uid);
+    return {rejoinSplitUid:rejoinSplit.uid,rejoinUniqueUid:rejoinUnique.uid,finalMaterials:(await state()).materials.length};
+  },'P2');
+
+  await scenario('cleanup-deduplicate','material.cleanup removes unused and duplicate materials while preserving face masks with 1 Undo/Redo',async()=>{
+    const owner = await mesh();
+    const base = await material('Base',{rough:20});
+    const dup = await material('Base Duplicate',{rough:20});
+    const unused = await material('Unused',{rough:90});
+    const masked = await material('Face Masked',{rough:55});
+    await call('material.assign',{id:owner,material:dup.uid});
+    await call('material.assign',{id:owner,material:masked.uid,faces:[0]});
+    assert.equal((await state()).materials.length,4);
+    const depthBefore = (await call('edit.history',{action:'status'})).undoDepth;
+    const res = await call('material.cleanup',{});
+    assert.equal(res.removed,2,'cleanup removes unused + duplicate material');
+    assert.equal(res.remaining,2,'base + face-masked material remain');
+    assert.equal((await call('edit.history',{action:'status'})).undoDepth,depthBefore+1,'cleanup is 1 Undo');
+    const afterDoc = await exported();
+    const afterTags = tags(afterDoc,owner);
+    assert.ok(afterTags.some(t=>t.material===base.uid&&!t.faces),'duplicate base remapped onto canonical base');
+    assert.ok(afterTags.some(t=>t.material===masked.uid&&t.faces&&bit(t.faces,0)),'face-masked material preserved');
+    assert.ok(!(afterDoc.get(H.K.materials)||[]).includes(unused.uid),'unused material removed');
+    await history('undo');
+    assert.equal((await state()).materials.length,4,'Undo restores all 4 materials');
+    await history('redo');
+    assert.equal((await state()).materials.length,2,'Redo re-applies cleanup');
+    return {removed:res.removed,remaining:res.remaining};
   },'P2');
 
   return {scope:'Production CPU bridge only; source/encoded-byte/authoring/history/HASH checks do not qualify WIC, GPU shading, material previews, or DX12 UI'};

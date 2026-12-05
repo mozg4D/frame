@@ -65,8 +65,8 @@ struct GpuMeshDesc {
     uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 30 = kMeshHasAuthoredUvFlag; bit 31 = kMeshClosedSolidFlag
     uint matTableBase;       // Offset into meshMatTable[]
     uint matTableCount;
-    uint pad0;
-    uint pad1;
+    float curvBendInvMax;    // 1 / 95th-percentile local Bend curvature (Web parity)
+    float curvGaussInvMax;   // 1 / 95th-percentile local Gaussian sqrt(|K|) curvature
 };
 
 struct GpuMaterial {

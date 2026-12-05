@@ -37,6 +37,18 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+#undef near
+#undef far
 #endif
 
 namespace matrix_runner {
@@ -98,7 +110,7 @@ std::string readLog(const fs::path& path, size_t limit = 8192) {
     return text;
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 struct Packet {
     std::uint32_t magic = 0x49334d58;
     std::uint32_t code = 0;
@@ -106,7 +118,9 @@ struct Packet {
     char message[3000]{};
 };
 static_assert(sizeof(Packet) < 4096);
+#endif
 
+#if defined(__linux__)
 bool setLimit(int resource, std::uint64_t value) {
     const rlimit r{static_cast<rlim_t>(value), static_cast<rlim_t>(value)};
     return ::setrlimit(resource, &r) == 0;
@@ -230,6 +244,182 @@ void verifyIsolation(const fs::path& temp) {
     verify("control-timeout", [] { for (;;) ::pause(); }, "TIMEOUT", 100);
     verify("control-allocation", [] { std::vector<unsigned char> data(1024 * MiB); data.back() = 1; }, "FAIL");
 }
+#elif defined(_WIN32)
+struct WinChildConfig {
+    fs::path repo;
+    fs::path tempRoot;
+    unsigned fixtureTimeoutMs = 90'000;
+};
+WinChildConfig gWinChildConfig;
+
+std::wstring quoteWinArg(const std::wstring& s) {
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t ch : s) {
+        if (ch == L'\\') { ++backslashes; }
+        else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(ch);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+std::wstring utf8ToWide(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(std::max(0, n)), L'\0');
+    if (n > 0) ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+Result isolatedWinSpawn(const std::string& id, const std::string& group, const Limits& limits,
+                        const std::wstring& childArgFlag, const fs::path& logFile) {
+    Result r;
+    r.id = id; r.group = group;
+    std::cout.flush(); std::cerr.flush();
+    wchar_t exePath[32768]{};
+    const DWORD exeLen = ::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    if (exeLen == 0 || exeLen >= std::size(exePath)) throw std::runtime_error("GetModuleFileNameW failed");
+    const fs::path pktFile = logFile.parent_path() / (logFile.filename().string() + ".pkt");
+    { std::error_code ec; fs::remove(pktFile, ec); }
+
+    std::wstring cmd = quoteWinArg(std::wstring(exePath, exeLen));
+    cmd += L" " + childArgFlag;
+    cmd += L" " + quoteWinArg(L"--repo-root=" + gWinChildConfig.repo.wstring());
+    cmd += L" " + quoteWinArg(L"--win-temp=" + gWinChildConfig.tempRoot.wstring());
+    cmd += L" " + quoteWinArg(L"--win-pkt=" + pktFile.wstring());
+    cmd += L" --fixture-timeout-ms=" + std::to_wstring(gWinChildConfig.fixtureTimeoutMs);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hLog = ::CreateFileW(logFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hLog == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create child log file");
+
+    HANDLE hJob = ::CreateJobObjectW(nullptr, nullptr);
+    if (!hJob) { ::CloseHandle(hLog); throw std::runtime_error("CreateJobObjectW failed"); }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    jeli.ProcessMemoryLimit = static_cast<SIZE_T>(limits.addressBytes);
+    if (!::SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+        ::CloseHandle(hJob); ::CloseHandle(hLog);
+        throw std::runtime_error("SetInformationJobObject failed");
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput  = INVALID_HANDLE_VALUE;
+    si.hStdOutput = hLog;
+    si.hStdError  = hLog;
+    PROCESS_INFORMATION pi{};
+    const auto started = Clock::now();
+    const BOOL ok = ::CreateProcessW(
+        nullptr, cmd.data(), nullptr, nullptr, TRUE,
+        CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    ::CloseHandle(hLog);
+    if (!ok) {
+        ::CloseHandle(hJob);
+        throw std::runtime_error("CreateProcessW failed: " + std::to_string(::GetLastError()));
+    }
+    if (!::AssignProcessToJobObject(hJob, pi.hProcess)) {
+        ::TerminateProcess(pi.hProcess, 1);
+        ::CloseHandle(pi.hThread); ::CloseHandle(pi.hProcess); ::CloseHandle(hJob);
+        throw std::runtime_error("AssignProcessToJobObject failed");
+    }
+    ::ResumeThread(pi.hThread);
+    ::CloseHandle(pi.hThread);
+
+    const DWORD waitRes = ::WaitForSingleObject(pi.hProcess, limits.wallMs);
+    bool timedOut = false;
+    if (waitRes == WAIT_TIMEOUT) {
+        timedOut = true;
+        ::TerminateJobObject(hJob, 124);
+        ::WaitForSingleObject(pi.hProcess, 5000);
+    }
+    r.elapsedMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+
+    FILETIME ftCreate{}, ftExit{}, ftKernel{}, ftUser{};
+    if (::GetProcessTimes(pi.hProcess, &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+        auto toMs = [](FILETIME ft) -> double {
+            ULARGE_INTEGER u{}; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+            return static_cast<double>(u.QuadPart) / 10000.0;
+        };
+        r.cpuMs = toMs(ftKernel) + toMs(ftUser);
+    }
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (::GetProcessMemoryInfo(pi.hProcess, &pmc, sizeof(pmc))) {
+        r.peakRssKiB = static_cast<std::uint64_t>(pmc.PeakWorkingSetSize / 1024u);
+    }
+    DWORD exitCode = 0;
+    ::GetExitCodeProcess(pi.hProcess, &exitCode);
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(hJob);
+
+    Packet p{};
+    bool gotPacket = false;
+    {
+        std::ifstream pin(pktFile, std::ios::binary);
+        if (pin && pin.read(reinterpret_cast<char*>(&p), sizeof(p)) && pin.gcount() == sizeof(p) &&
+            p.magic == Packet{}.magic && p.length < sizeof(p.message)) {
+            gotPacket = true;
+        }
+        std::error_code ec; fs::remove(pktFile, ec);
+    }
+    r.log = readLog(logFile);
+    if (timedOut) {
+        r.status = "TIMEOUT";
+        r.message = "Wall watchdog exceeded " + std::to_string(limits.wallMs) + " ms; child job terminated";
+    } else if (!gotPacket && (exitCode >= 0x80000000u || exitCode == 3u)) {
+        r.status = "CRASH";
+        r.signal = static_cast<int>(exitCode);
+        r.message = "Child crashed with exit code " + std::to_string(exitCode);
+    } else if (!gotPacket) {
+        r.status = "ERROR";
+        r.message = "Child exited without a complete result packet (exitCode=" + std::to_string(exitCode) + ")";
+    } else {
+        r.exitCode = static_cast<int>(exitCode);
+        r.status = (p.code == 0 && exitCode == 0) ? "PASS" : (p.code == 3 ? "ERROR" : "FAIL");
+        r.message.assign(p.message, p.length);
+    }
+    if (limits.maxRssKiB && r.peakRssKiB > limits.maxRssKiB) {
+        if (r.status == "PASS") r.status = "FAIL";
+        r.message += "; peak RSS " + std::to_string(r.peakRssKiB) + " KiB exceeds tiny-input budget " +
+            std::to_string(limits.maxRssKiB) + " KiB";
+    }
+    return r;
+}
+
+Result isolated(const TestCase& test, const fs::path& logFile) {
+    return isolatedWinSpawn(test.id, test.group, test.limits,
+                            quoteWinArg(L"--win-child-id=" + utf8ToWide(test.id)), logFile);
+}
+
+void verifyIsolation(const fs::path& temp) {
+    auto verify = [&](std::string id, std::string expected, unsigned wallMs = 1000) {
+        const Limits lim{wallMs, 128 * MiB, 0, MiB};
+        const auto r = isolatedWinSpawn(id, "harness", lim,
+                                        quoteWinArg(L"--win-selftest=" + utf8ToWide(id)),
+                                        temp / (id + ".log"));
+        if (r.status != expected) {
+            throw std::runtime_error("Isolation self-check " + id + ": expected " + expected + ", got " + r.status + " " + r.message);
+        }
+    };
+    verify("control-pass", "PASS", 5000);
+    verify("control-failure", "FAIL", 5000);
+    verify("control-signal", "CRASH", 5000);
+    verify("control-timeout", "TIMEOUT", 250);
+    verify("control-allocation", "FAIL", 5000);
+}
 #endif
 
 std::string resultJson(const Result& r) {
@@ -249,6 +439,12 @@ struct Options {
     std::string filter, exact;
     unsigned fixtureTimeoutMs = 90'000;
     bool list = false, keepTemp = false, selfTestOnly = false;
+#if defined(_WIN32)
+    std::string winChildId;
+    std::string winSelfTest;
+    fs::path winTemp;
+    fs::path winPkt;
+#endif
 };
 Options parseOptions(int argc, char** argv) {
     Options o;
@@ -258,6 +454,12 @@ Options parseOptions(int argc, char** argv) {
         else if (a.starts_with("--json=")) o.json = a.substr(7);
         else if (a.starts_with("--filter=")) o.filter = a.substr(9);
         else if (a.starts_with("--case=")) o.exact = a.substr(7);
+#if defined(_WIN32)
+        else if (a.starts_with("--win-child-id=")) o.winChildId = a.substr(15);
+        else if (a.starts_with("--win-selftest=")) o.winSelfTest = a.substr(15);
+        else if (a.starts_with("--win-temp=")) o.winTemp = a.substr(11);
+        else if (a.starts_with("--win-pkt=")) o.winPkt = a.substr(10);
+#endif
         else if (a.starts_with("--fixture-timeout-ms=")) {
             size_t consumed = 0;
             const auto value = std::stoul(a.substr(21), &consumed);
@@ -560,14 +762,31 @@ std::vector<u8> extractPlayerHash(std::span<const u8> data) {
         std::vector<u8> part;expect(hash::decodeBase64Url(std::string_view(s).substr(pos,end-pos),part),"HTML embedded base64 block");hashBytes.insert(hashBytes.end(),part.begin(),part.end());pos=end+9;++blocks; }
     expect(blocks>0&&!hashBytes.empty(),"HTML contains primary HASH bytes"); return hashBytes;
 }
-void hashRoundtrip(Bundle& a,Bundle& b,const std::string& transport) {
+void hashRoundtrip(Bundle& a,Bundle& b,const std::string& transport,const std::filesystem::path& repo={},const std::filesystem::path& temp={}) {
     makeRich(a); std::vector<u8> packed; std::string error; hash::HashImportResult result;
     if (transport=="share") {
         std::string url;expect(hash::encodeSceneToShareUrl(a.scene,a.meshes,url,&a.viewport),"ShareURL export");
         expect(url.find("#scene=v1.")!=std::string::npos,"ShareURL v1 prefix");
         expect(hash::importShareUrlToScene(url,b.scene,b.meshes,b.jobs,result,.001,&b.viewport),"ShareURL import");return;
     }
-    if (transport=="html") {expect(io::exportSceneToHtmlPlayerBytes(a.scene,a.meshes,packed,"Matrix кириллица"),"HTML Player export");packed=extractPlayerHash(packed);}
+    if (transport=="html") {
+        // W4A-02 requires HTML Player export to embed every referenced external texture asset (and fail if missing).
+        // Stage an isolated temporary application root with the fixture's UTF-8 external PNG companion so the repo stays clean.
+        const auto htmlRoot = temp / "html-app-root";
+        std::filesystem::create_directories(htmlRoot / "wasm");
+        std::filesystem::create_directories(htmlRoot / "textures");
+        std::filesystem::copy_file(repo / "index.html", htmlRoot / "index.html", std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(repo / "wasm" / "frame-core.wasm", htmlRoot / "wasm" / "frame-core.wasm", std::filesystem::copy_options::overwrite_existing);
+        std::vector<u8> extPng;
+        expect(hash::decodeBase64Url("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII=", extPng), "decode external PNG fixture");
+        writeBytes(htmlRoot / pathFromUtf8("textures/внешняя.png"), extPng);
+        const auto prevCwd = std::filesystem::current_path();
+        std::filesystem::current_path(htmlRoot);
+        const bool ok = io::exportSceneToHtmlPlayerBytes(a.scene,a.meshes,packed,"Matrix кириллица",nullptr,&error);
+        std::filesystem::current_path(prevCwd);
+        expect(ok,"HTML Player export: "+error);
+        packed=extractPlayerHash(packed);
+    }
     else expect(hash::exportSceneToHash(a.scene,a.meshes,packed,1000,transport=="compressed",&a.viewport),"HASH export");
     hash::HashDocument doc;expect(hash::decodeHashBytes(packed,doc,&error),"HASH decode: "+error);
     expect(hash::importHashToScene(doc,b.scene,b.meshes,b.jobs,result,.001,&b.viewport),"HASH scene installation");
@@ -741,7 +960,7 @@ std::vector<Case> buildRoundtripCases(const std::filesystem::path& repo,const st
     const std::vector<std::string> properties={"identity_hierarchy","float64_affine_pivots","geometry_bbox_volume","crease_uv_projection","materials_textures","face_masks","spline_cells","camera_light","viewport_camera","animation","tags","unknown_records"};
     for(const std::string transport:{"uncompressed","compressed","share","html"})for(const auto& property:properties){
         if(transport=="html"&&property=="viewport_camera")continue; // Native HTML export has no viewport argument; its own contract is tested below.
-        cases.emplace_back("roundtrip/"+transport+"/"+property,[transport,property,repo]{std::filesystem::current_path(repo);Bundle a,b;hashRoundtrip(a,b,transport);compareHashProperty(a,b,property);});
+        cases.emplace_back("roundtrip/"+transport+"/"+property,[transport,property,repo,temp]{std::filesystem::current_path(repo);Bundle a,b;hashRoundtrip(a,b,transport,repo,temp);compareHashProperty(a,b,property);});
     }
     for(const std::string format:{"glb","gltf","obj","stl","ply","ply_ascii","vtk","3mf","step","dxf"})for(bool reflected:{false,true})
         cases.emplace_back("roundtrip/"+format+(reflected?"/reflected_geometry":"/geometry"),[format,reflected,temp]{Bundle a,b;exchangeRoundtrip(format,a,b,temp,reflected);compareGeometry(a,b,1e-6);});
@@ -1836,16 +2055,76 @@ std::string inventoryJson(const std::vector<corpus::Fixture>& inventory, const s
 }
 
 int run(int argc, char** argv) {
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
     (void)argc; (void)argv;
-    std::cerr << "This matrix requires Linux fork/wait4/RLIMIT process isolation; no unsafe in-process fallback.\n";
+    std::cerr << "This matrix requires Linux or Windows process isolation; no unsafe in-process fallback.\n";
     return 2;
 #else
     const Options o = parseOptions(argc, argv);
-    const auto suffix = std::to_string(::getpid()) + "-" + std::to_string(Clock::now().time_since_epoch().count());
+#if defined(_WIN32)
+    if (!o.winSelfTest.empty() || !o.winChildId.empty()) {
+        ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        ::_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+        Packet p{};
+        auto fail = [&](unsigned code, const char* text) {
+            p.code = code;
+            p.length = static_cast<std::uint32_t>(std::min(std::strlen(text), sizeof(p.message) - 1));
+            std::memcpy(p.message, text, p.length);
+        };
+        auto writePktAndExit = [&]() -> int {
+            std::cout.flush(); std::cerr.flush();
+            if (!o.winPkt.empty()) {
+                std::ofstream pout(o.winPkt, std::ios::binary | std::ios::trunc);
+                if (pout) pout.write(reinterpret_cast<const char*>(&p), sizeof(p));
+            }
+            std::_Exit(p.code == 0 ? 0 : (p.code == 3 ? 2 : 1));
+        };
+        try {
+            if (!o.winSelfTest.empty()) {
+                if (o.winSelfTest == "control-pass") {}
+                else if (o.winSelfTest == "control-failure") throw std::runtime_error("intentional harness assertion");
+                else if (o.winSelfTest == "control-signal") { ::raise(SIGABRT); std::_Exit(3); }
+                else if (o.winSelfTest == "control-timeout") { for (;;) ::Sleep(1000); }
+                else if (o.winSelfTest == "control-allocation") { std::vector<unsigned char> data(1024 * MiB); data.back() = 1; }
+                else throw InfrastructureError("Unknown self-test control: " + o.winSelfTest);
+            } else {
+                std::vector<TestCase> all;
+                auto add = [&](CaseList cases) {
+                    for (auto& [id, body] : cases) {
+                        const auto group = id.substr(0, id.find('/'));
+                        all.push_back({std::move(id), group, std::move(body), {}});
+                    }
+                };
+                add(rt::buildRoundtripCases(o.repo, o.winTemp / "roundtrip"));
+                add(supplemental::buildPlantCases());
+                add(supplemental_images::buildCases(o.repo));
+                add(supplemental_animation::buildCases());
+                add(neg::buildNegativeCases(o.repo, o.winTemp / "negative"));
+                add(corpus::buildFixtureCases(o.repo, o.winTemp / "corpus"));
+                bool found = false;
+                for (const auto& tc : all) {
+                    if (tc.id == o.winChildId) { found = true; tc.body(); break; }
+                }
+                if (!found) throw InfrastructureError("Unknown child case id: " + o.winChildId);
+            }
+        }
+        catch (const InfrastructureError& e) { fail(3, e.what()); }
+        catch (const std::bad_alloc&) { fail(2, "Importer escaped with std::bad_alloc under the address-space budget"); }
+        catch (const std::exception& e) { fail(1, e.what()); }
+        catch (...) { fail(1, "Unexpected non-standard exception"); }
+        return writePktAndExit();
+    }
+    const auto pidVal = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+    const auto pidVal = static_cast<unsigned long>(::getpid());
+#endif
+    const auto suffix = std::to_string(pidVal) + "-" + std::to_string(Clock::now().time_since_epoch().count());
     TempDirectory temp{fs::temp_directory_path() / ("frame-io-w3a-" + suffix), o.keepTemp};
     if (!fs::create_directory(temp.path)) throw std::runtime_error("Cannot create isolated temporary directory");
     fs::create_directory(temp.path / "roundtrip"); fs::create_directory(temp.path / "corpus");
+#if defined(_WIN32)
+    gWinChildConfig = {o.repo, temp.path, o.fixtureTimeoutMs};
+#endif
 
     // Control failures are checked separately and never added to product PASS totals.
     verifyIsolation(temp.path);
@@ -1937,7 +2216,15 @@ int run(int argc, char** argv) {
         if (!o.json.parent_path().empty()) fs::create_directories(o.json.parent_path());
         std::ofstream out(o.json, std::ios::binary);
         if (!out) throw std::runtime_error("Cannot create JSON report: " + o.json.string());
-        out << "{\"schema_version\":1,\"suite\":\"pro-w3a-io-roundtrip-matrix\",\"compiler\":" << jsonString(__VERSION__)
+#if defined(__VERSION__)
+        const char* compilerVer = __VERSION__;
+#elif defined(_MSC_FULL_VER)
+        const std::string compilerVerStr = "MSVC " + std::to_string(_MSC_FULL_VER);
+        const char* compilerVer = compilerVerStr.c_str();
+#else
+        const char* compilerVer = "unknown";
+#endif
+        out << "{\"schema_version\":1,\"suite\":\"pro-w3a-io-roundtrip-matrix\",\"compiler\":" << jsonString(compilerVer)
             << ",\"cxx\":" << __cplusplus << ",\"harness_self_test\":\"PASS\",\"partial_run\":"
             << ((!o.filter.empty() || !o.exact.empty()) ? "true" : "false")
             << ",\"limits\":{\"negative_wall_ms\":5000,\"negative_address_mib\":512,\"negative_peak_rss_mib\":128,\"corpus_wall_ms\":"

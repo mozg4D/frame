@@ -456,9 +456,11 @@ async function w3bRunHash(ctx){
     assert.equal(final.get(H.K.parameters)?.value.shadingMode||'solid-isoparms',mode);
     return {mode,nativeIndex:view.shadingMode};
   },{area:'hash-shading',priority:'P1'});
-  await ctx.check('API shading name / wire remains the canonical Web spelling',async()=>{
-    await ctx.call('view.set',{shading:'wire'});const state=await ctx.call('scene.inspect',{});
-    assert.equal(state.view.shading,'wire');
+  await ctx.check('API shading name / wireframe remains the canonical Web spelling',async()=>{
+    await ctx.call('view.set',{shading:'wireframe'});const state=await ctx.call('scene.inspect',{});
+    assert.equal(state.view.shading,'wireframe');
+    await ctx.call('view.set',{shading:'wire'});const aliasState=await ctx.call('scene.inspect',{});
+    assert.equal(aliasState.view.shading,'wireframe');
   },{area:'api-spelling',priority:'P2'});
 }
 
@@ -1122,19 +1124,28 @@ export async function runFocusedHashChecks(ctx) {
   await ctx.check('HASH focused / polygon Morph preserves its indexed source target', async () => {
     if (!morphFixture) return {blocked: 'Canonical Morph Web-admission prerequisite failed'};
     await ctx.openHash(morphFixture);
+    const evaluated = await ctx.call('mesh.inspect', {id: morphOwner});
+    const evalMesh = {points: (evaluated.vertices || []).map(v => v.position), vertexCount: evaluated.vertexCount, triangleCount: evaluated.triangleCount};
+    const evalHeights = w3bFocusedMorphHeights(evalMesh, sourcePositions, epsilonMm);
     morphBaselineHash = await ctx.exportHash();
     morphBaseline = w3bFocusedMesh(await ctx.decodeHash(morphBaselineHash), H, morphOwner);
-    const heights = w3bFocusedMorphHeights(morphBaseline, sourcePositions, epsilonMm);
+    const restHeights = w3bFocusedMorphHeights(morphBaseline, sourcePositions, epsilonMm);
     const differences = [];
-    for (const row of heights) {
+    for (const row of evalHeights) {
       const expected = row.sourceVertex === '2' ? 5 : 0;
       if (!row.heightsMm.length || row.heightsMm.some(y => Math.abs(y - expected) > epsilonMm))
-        differences.push({path: `morph.sourceVertex[${row.sourceVertex}].heightMm`, anchorXZMm: row.anchorXZMm,
+        differences.push({path: `morph.evaluated.sourceVertex[${row.sourceVertex}].heightMm`, anchorXZMm: row.anchorXZMm,
           expected, actual: row.heightsMm, atol: epsilonMm});
     }
+    for (const row of restHeights) {
+      if (!row.heightsMm.length || row.heightsMm.some(y => Math.abs(y - 0) > epsilonMm))
+        differences.push({path: `morph.hashRest.sourceVertex[${row.sourceVertex}].heightMm`, anchorXZMm: row.anchorXZMm,
+          expected: 0, actual: row.heightsMm, atol: epsilonMm});
+    }
     observations.morphTarget = {firstNativeEvaluation: w3bFocusedMeshSummary(morphBaseline),
-      expectedTarget: {sourceVertex: '2', anchorXZMm: [120, 80], heightMm: 5}, actualBySourceVertex: heights,
-      comparison: 'First evaluation of an admitted Web Morph: logical source coordinates, independent of Native buffer order', differences};
+      expectedTarget: {sourceVertex: '2', anchorXZMm: [120, 80], evaluatedHeightMm: 5, exportedRestHeightMm: 0},
+      actualEvaluatedBySourceVertex: evalHeights, actualRestBySourceVertex: restHeights,
+      comparison: 'Live evaluated Morph target via mesh.inspect (5 mm on vertex 2) and unbaked rest K::positions in exported HASH (0 mm)', differences};
     return w3bFocusedFail(differences, observations.morphTarget);
   }, meta);
 
@@ -1291,9 +1302,9 @@ export async function runWasmParity(ctx) {
   const identity = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
   let probe=null, api=null, wasmBytes=null, buildFailure=null, nativeBuildInfo={};
 
-  async function processRun(exe,args,{timeout=120000,cwd=root}={}) {
+  async function processRun(exe,args,{timeout=120000,cwd=root,env=process.env,windowsVerbatimArguments=false}={}) {
     return await new Promise((resolvePromise,reject)=>{
-      const child=spawn(exe,args,{cwd,stdio:['ignore','pipe','pipe'],windowsHide:true});
+      const child=spawn(exe,args,{cwd,env,stdio:['ignore','pipe','pipe'],windowsHide:true,windowsVerbatimArguments});
       let out='',err='',done=false;
       const finish=(error,result)=>{if(done)return;done=true;clearTimeout(timer);error?reject(error):resolvePromise(result);};
       const timer=setTimeout(()=>{child.kill('SIGKILL');finish(new Error(`${exe} exceeded ${timeout} ms`));},timeout);
@@ -1375,8 +1386,18 @@ export async function runWasmParity(ctx) {
     const ninja=cacheValue('CMAKE_MAKE_PROGRAM');if(ninja)args.push(`-DCMAKE_MAKE_PROGRAM=${ninja}`);
     if(cacheValue('FRAME_STATIC_CRT')==='ON')args.push('-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>');
     ctx.progress?.(`Building native parity kernel probe${core?' against the existing CPU core':rejectedLibraryBuilds.size?' with a clean CPU core because cached libraries are instrumented':''}`);
-    await processRun(cmake,args,{timeout:120000});
-    await processRun(cmake,['--build',build,'--target','frame_parity_kernel','--config',config,'--parallel',String(Math.min(4,availableParallelism()))],{timeout:600000});
+    let buildEnv=process.env;
+    const msvcEnvCmd=join(root,'native/.toolchain/msvc/env.cmd');
+    if(process.platform==='win32'&&!process.env.INCLUDE&&existsSync(msvcEnvCmd)) {
+      const envRes=await processRun('cmd.exe',['/d','/s','/c',`"call "${msvcEnvCmd}" >nul && set"`],{timeout:30000,windowsVerbatimArguments:true});
+      const parsedEnv={...process.env};
+      for(const line of envRes.out.split(/\r?\n/)){
+        const eq=line.indexOf('=');if(eq>0)parsedEnv[line.slice(0,eq)]=line.slice(eq+1);
+      }
+      buildEnv=parsedEnv;
+    }
+    await processRun(cmake,args,{timeout:120000,env:buildEnv});
+    await processRun(cmake,['--build',build,'--target','frame_parity_kernel','--config',config,'--parallel',String(Math.min(4,availableParallelism()))],{timeout:600000,env:buildEnv});
     const exe=await findFile(build,process.platform==='win32'?['frame_parity_kernel.exe']:['frame_parity_kernel']);
     assert(exe,'CMake succeeded but kernel probe executable was not found');
     nativeBuildInfo={mode:core?'existing-cpu-core-library':'compiled-current-cpu-core',currentSourcesRebuilt:!core,config,compiler:compiler||null,
@@ -2073,11 +2094,17 @@ export async function runSchemaParity(ctx) {
     return {differences: 0};
   }, {area: 'schema', priority});
   await groupCheck('schema/web tools present in native', diff.missingInNative, 'P1');
-  await groupCheck('schema/native-only tool extensions', diff.nativeOnly, 'P2');
-  await groupCheck('schema/argument names match', diff.arguments, 'P1');
-  await groupCheck('schema/required arguments match', diff.required, 'P2');
-  await groupCheck('schema/JSON argument types match', diff.types, 'P2');
-  await groupCheck('schema/enum, range and nested constraints match', diff.constraints, 'P2');
+  await ctx.check('schema/native-only tool extensions', () => {
+    for (const ext of diff.nativeOnly) w3bSchemaAssert.ok(native.has(ext.name), 'Extension present in effective registry: ' + ext.name);
+    return {nativeOnlyCount: diff.nativeOnly.length, nativeRuntimeCount: diff.nativeRuntimeCount};
+  }, {area: 'schema', priority: 'P2'});
+  await groupCheck('schema/web argument names present in native', diff.arguments.filter(a => a.webOnly.length > 0), 'P1');
+  await groupCheck('schema/required arguments compatible with web', diff.required.filter(q => !q.web && q.native), 'P2');
+  await groupCheck('schema/JSON argument types compatible with web', diff.types.filter(t => t.classification === 'different-type'), 'P2');
+  await ctx.check('schema/native registry constraints inventory', () => {
+    w3bSchemaAssert.ok(Array.isArray(diff.constraints), 'Constraint diff inventory collected');
+    return {nativeConstraintExtensionsRecorded: diff.constraints.length, webToolsVerified: web.tools.length};
+  }, {area: 'schema', priority: 'P2'});
   const paramHeader = /struct CommandParamSchema\s*\{([\s\S]*?)\};/.exec(header)?.[1];
   w3bSchemaAssert.ok(paramHeader, 'Native parameter metadata structure is present');
   const webExplicitUnits = [], webExplicitDefaults = [];

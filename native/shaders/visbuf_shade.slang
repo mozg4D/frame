@@ -48,12 +48,13 @@ inline BaryDeriv computeBarycentrics(float4 c0, float4 c1, float4 c2, float2 pix
 inline float3 evalCurvatureColor(float3 p0, float3 p1, float3 p2,
                                  float3 n0, float3 n1, float3 n2,
                                  GpuInstanceData inst,
+                                 GpuMeshDesc mesh,
                                  float3 worldN, float3 V,
                                  bool gaussianMode) {
     CurvTriII triII = curvTriII(p0, p1, p2, n0, n1, n2, 1e-12f, 1.0f);
     float bendWorld  = 0.0f;
     float gaussWorld = 0.0f;
-    float gaussSign  = 0.0f;
+    float detScale   = 1.0f;
     if (triII.valid != 0u) {
         float3 eig = curvEigen2(triII.e, triII.f, triII.g);
         float3 a0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
@@ -64,21 +65,17 @@ inline float3 evalCurvatureColor(float3 p0, float3 p1, float3 p2,
         float3 c2m = cross(a0, a1);
         float det = dot(a0, c0m);
         float invDet = abs(det) > 1e-20f ? (1.0f / det) : 1.0f;
+        detScale = pow(max(abs(det), 1e-20f), 1.0f / 3.0f);
         float2 wm = curvTransformMetrics(eig.x, eig.y, eig.z, triII.nT, a0, a1, a2, c0m * invDet, c1m * invDet, c2m * invDet);
         bendWorld  = wm.x;
         gaussWorld = wm.y;
-        float kProd = eig.x * eig.y;
-        gaussSign = (kProd > 1e-8f) ? 1.0f : ((kProd < -1e-8f) ? -1.0f : 0.0f);
     }
     float shadeMod = 0.65f + 0.35f * saturate(dot(worldN, V));
-    if (gaussianMode) {
-        float mag = 1.0f - exp(-gaussWorld * 0.45f);
-        float3 flatCol   = float3(0.16f, 0.68f, 0.52f);
-        float3 saddleCol = float3(0.18f, 0.36f, 0.96f);
-        float3 domeCol   = float3(1.00f, 0.36f, 0.14f);
-        return ((gaussSign < 0.0f) ? lerp(flatCol, saddleCol, mag) : lerp(flatCol, domeCol, mag)) * shadeMod;
-    }
-    return curvHeatmap(1.0f - exp(-bendWorld * 0.45f)) * shadeMod;
+    // Web-parity 95th-percentile histogram normalization and common unsigned curvature heatmap
+    float baseInvMax = gaussianMode ? mesh.curvGaussInvMax : mesh.curvBendInvMax;
+    float invMax = (baseInvMax > 0.0f) ? (baseInvMax * detScale) : 1.0f;
+    float v = gaussianMode ? gaussWorld : bendWorld;
+    return curvHeatmap(saturate(v * invMax)) * shadeMod;
 }
 
 inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDepthRevZ) {
@@ -380,7 +377,7 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         bool triCurvAllowed = ((mesh.lod1CountAndFlags & kMeshHasCurvatureMaskFlag) == 0u) ||
                               ((packedTri & kTriCurvatureMaskBit) != 0u);
         if (mode == 4u || ((mode == 0u || mode == 1u || mode == 8u) && (entCurvBend || entCurvGauss) && triCurvAllowed)) {
-            col = evalCurvatureColor(v0.pos, v1.pos, v2.pos, n0, n1, n2, inst, worldN, V, entCurvGauss && mode != 4u);
+            col = evalCurvatureColor(v0.pos, v1.pos, v2.pos, n0, n1, n2, inst, mesh, worldN, V, entCurvGauss && mode != 4u);
         }
     }
 

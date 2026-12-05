@@ -3190,6 +3190,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
 }
 
 static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
+    (void)jobs; (void)repoRoot;
     std::printf("[Test] Stage 3.9 HTML UI Parity (Direct2D SVG Atlas, WebP Decode, DisplayUnits, ViewportRect, HTML Gizmo, VTK Export) ...\n");
 
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -4149,6 +4150,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
 }
 
 static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    (void)jobs; (void)shaderDir;
     std::printf("[Test] Cursor-Anchored Navigation, Mouse-Leave UI Clear & 500k Hi-Z Determinism ...\n");
 
     // 1. ViewportCamera cursor-anchored orbit, surface memory, fallback planes & cursor-anchored zoom

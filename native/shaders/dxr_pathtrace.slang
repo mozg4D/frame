@@ -586,7 +586,7 @@ inline float3 evalSurfaceBrdfDirect(HitSurface s, float3 V, float3 L) {
 
 // --- Direct Light Sampling (Dynamic Scene Lights when present, else 3-point Studio NEE) ---
 inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, float3 V, float3 offsetOrigin, inout uint rng) {
-    uint lightCount = min(gFrame.bindless4.y, 16u);
+    uint lightCount = gFrame.bindless4.y;
     if (lightCount > 0u && gFrame.bindless4.x != kInvalidVisId) {
         StructuredBuffer<GpuSceneLight> lights = ResourceDescriptorHeap[gFrame.bindless4.x];
         uint li = min(uint(rand01(rng) * float(lightCount)), lightCount - 1u);
@@ -754,7 +754,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                             // Trace soft shadow ray toward active scene light (or default studio key light) for crisp contact shadow!
                             float3 Lkey = jitterLightDir(normalize(float3(-1.0f, 0.85f, 0.2f)), sin(6.5f * (FRAME_PI / 180.0f)), rng);
                             float  shadowMaxT = 500.0f;
-                            uint   lCnt = min(gFrame.bindless4.y, 16u);
+                            uint   lCnt = gFrame.bindless4.y;
                             if (lCnt > 0u && gFrame.bindless4.x != kInvalidVisId) {
                                 StructuredBuffer<GpuSceneLight> lights = ResourceDescriptorHeap[gFrame.bindless4.x];
                                 uint li = min(uint(rand01(rng) * float(lCnt)), lCnt - 1u);
@@ -821,8 +821,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
             float hitT = q.CommittedRayT();
             if (insideGlass) {
                 // GPU rays are in metres; the shared physical absorption rate is per mm.
-                float3 absorb = -log(max(glassTint, float3(0.02f, 0.02f, 0.02f))) * (hitT * 1000.0f * 0.004f);
-                throughput *= exp(-absorb);
+                throughput *= evalSmartGlassAbsorption(glassTint, hitT * 1000.0f, 0.004f);
             }
             if (trackSpecHit && sIdx == 0u) {
                 gbSpecDist = hitT;

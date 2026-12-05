@@ -109,7 +109,7 @@ inline float evalSmartGlassFresnel(float cosT, float ior, bool frontFace, bool i
 }
 
 inline float3 evalSmartGlassAbsorption(float3 baseColor, float distanceMm, float absorptionScale) {
-    float3 sigma = (float3(1.0f, 1.0f, 1.0f) - clamp(baseColor, float3(0.02f, 0.02f, 0.02f), float3(1.0f, 1.0f, 1.0f))) * absorptionScale;
+    float3 sigma = -log(max(baseColor, float3(0.02f, 0.02f, 0.02f))) * absorptionScale;
     return exp(-sigma * max(distanceMm, 0.0f));
 }
 

@@ -420,6 +420,84 @@ bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scen
         out = std::move(list);
         return true;
     }
+    case ArgType::Material: {
+        if (jv.kind != JsonVal::Kind::Object) return false;
+        MaterialRecord m{};
+        auto readNum = [](const JsonVal& v, f64& dst) -> bool {
+            if (v.kind != JsonVal::Kind::Number || !std::isfinite(v.nVal)) return false;
+            dst = v.nVal;
+            return true;
+        };
+        for (const auto& [k, v] : jv.oVal) {
+            f64 num = 0.0;
+            if (k == "name") {
+                if (v.kind != JsonVal::Kind::String) return false;
+                m.name = v.sVal;
+            } else if (k == "uid") {
+                if (v.kind != JsonVal::Kind::String) return false;
+                if (auto g = Guid128::fromHex(v.sVal)) m.uid = *g;
+                else return false;
+            } else if (k == "h" || k == "hue") {
+                if (!readNum(v, num) || num < -360000.0 || num > 360000.0) return false;
+                m.h = num;
+            } else if (k == "s" || k == "saturation") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.s = num;
+            } else if (k == "l" || k == "lightness") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.l = num;
+            } else if (k == "emm" || k == "emission") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.emm = num;
+            } else if (k == "rough" || k == "roughness") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.rough = num;
+            } else if (k == "metal" || k == "metallic") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.metal = num;
+            } else if (k == "opac" || k == "opacity") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.opac = num;
+            } else if (k == "bump") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.bump = num;
+            } else if (k == "heightBump") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.heightBump = num;
+            } else if (k == "sss") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.sss = num;
+            } else if (k == "sssRadius") {
+                if (!readNum(v, num) || num < 0.0 || num > 100000.0) return false;
+                m.sssRadius = num;
+            } else if (k == "ior") {
+                if (!readNum(v, num) || num < 1.0 || num > 4.0) return false;
+                m.ior = num;
+            } else if (k == "aoStrength") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.aoStrength = num;
+            } else if (k == "alphaCutoff") {
+                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
+                m.alphaCutoff = num;
+            } else if (k == "alphaMode") {
+                if (!readNum(v, num) || std::trunc(num) != num || num < 0.0 || num > 2.0) return false;
+                m.alphaMode = static_cast<u32>(num);
+            } else if (k == "normalY") {
+                if (!readNum(v, num) || (num != 1.0 && num != -1.0)) return false;
+                m.normalY = num;
+            } else if (k == "opacityChannel" || k == "roughChannel" || k == "metalChannel" || k == "aoChannel") {
+                if (!readNum(v, num) || std::trunc(num) != num || num < 0.0 || num > 4.0) return false;
+                if (k == "opacityChannel") m.opacityChannel = static_cast<u32>(num);
+                else if (k == "roughChannel") m.roughChannel = static_cast<u32>(num);
+                else if (k == "metalChannel") m.metalChannel = static_cast<u32>(num);
+                else m.aoChannel = static_cast<u32>(num);
+            } else {
+                return false;
+            }
+        }
+        out = std::move(m);
+        return true;
+    }
     default:
         if (jv.kind == JsonVal::Kind::Null)   { out = std::monostate{}; return true; }
         if (jv.kind == JsonVal::Kind::Bool)   { out = jv.bVal; return true; }

@@ -54,6 +54,20 @@
 #include <utility>
 #include <vector>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #include <malloc.h>
 #endif
 #if defined(__linux__)
@@ -137,7 +151,12 @@ double percentile(std::vector<double> samples, double quantile) {
     return samples[static_cast<std::size_t>(quantile * static_cast<double>(samples.size() - 1))];
 }
 std::uint64_t rssBytes() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<std::uint64_t>(pmc.WorkingSetSize);
+    }
+#elif defined(__linux__)
     std::ifstream in("/proc/self/statm");
     std::uint64_t virtualPages = 0, residentPages = 0;
     if (in >> virtualPages >> residentPages) return residentPages * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
@@ -145,7 +164,12 @@ std::uint64_t rssBytes() {
     return 0;
 }
 std::uint64_t peakRssBytes() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<std::uint64_t>(pmc.PeakWorkingSetSize);
+    }
+#elif defined(__linux__)
     rusage usage{};
     if (getrusage(RUSAGE_SELF, &usage) == 0) return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024;
 #endif

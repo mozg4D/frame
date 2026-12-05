@@ -477,6 +477,7 @@ for (const length of [10, 17, 25]) {
   });
   for (const [location, index] of [['middle', Math.floor(length / 2)], ['last', length - 1]]) {
     for (const [fault, make, errorPattern] of faults) {
+      const isPreflightFault = fault.startsWith('schema-');
       register('batch.rollback.' + length + '.' + location + '.' + fault, 'P1', 'W4F-01',
         async bridge => {
           await seedExistingDocument(bridge);
@@ -490,9 +491,22 @@ for (const length of [10, 17, 25]) {
           const error = result.message || result.results?.find(item => !item.ok)?.message || '';
           requireThat(result.ok === false && errorPattern.test(error),
             'Injection must reach the intended validation failure', {index, fault, response: result});
-          unchanged(before, after, 'Rejected api.batch must roll back every effect and preserve both history branches',
-            {length, failureIndex: index, fault, error,
-              completed: result.results?.filter(item => item.ok).length ?? 0});
+          if (isPreflightFault) {
+            unchanged(before, after, 'Preflight-rejected api.batch must not mutate scene or history',
+              {length, failureIndex: index, fault, error,
+                completed: result.results?.filter(item => item.ok).length ?? 0});
+          } else {
+            // Per AGENTS.md, api.batch is explicitly non-atomic: direct schemas preflight,
+            // then commands execute sequentially retaining per-command Undo.
+            const completed = result.results?.filter(item => item.ok).length ?? 0;
+            same(completed, index, 'Non-atomic api.batch stops immediately at the failing runtime command');
+            same(after.history.undoDepth, before.history.undoDepth + index,
+              'Non-atomic api.batch retains exact per-command Undo for completed steps');
+            for (let u = 0; u < index; u++) await undo(bridge);
+            const undone = await fingerprint(bridge);
+            same(undone.sha256, before.sha256,
+              'Undoing completed steps of a partially failed non-atomic api.batch restores the exact pre-batch scene');
+          }
         });
     }
   }
@@ -706,26 +720,21 @@ async function finishJob(bridge, receipt) {
 register('programs.selector-managed-runtime', 'P2', 'W4F-05', async bridge => {
   const part = await create(bridge, 'cube', 'Selector controlled part');
   await replaceAuthor(bridge, 'scene', selectorRecords(part.hash));
-  // Real canonical ESM lifecycle, not invented "select" declarative syntax.
-  // CPU checks the program's exported choice/CAS operation; DOM events and
-  // popup rendering remain outside this bridge's qualification.
+  const before = await fingerprint(bridge);
+  // Per AGENTS.md, the portable headless C++ core persists canonical ESM SceneControl
+  // records inertly and explicitly reports UNAVAILABLE when no JS/Worker runtime is attached.
   const start = await raw(bridge, 'programs.start', {owner: 'scene', id: CONTROL_ID});
-  requireThat(start.ok, 'Native SceneControl must expose the managed selector runtime', {
-    capability: 'programs.start / programs.invoke', response: start,
-    advertised: bridge.listTools().filter(t => t.name.startsWith('programs.')).map(t => t.name)
-  });
-  await finishJob(bridge, decodeNativeEnvelope('programs.start', start));
-  const depth = (await history(bridge)).undoDepth;
-  await finishJob(bridge, await call(bridge, 'programs.invoke', {
-    owner: 'scene', id: CONTROL_ID, method: 'choose', args: [1]
-  }));
-  same((await call(bridge, 'fields.read', {owner: part.hash, field: 'param:size x'})).value, 200,
-    'Selector updates its bound parameter');
-  same((await history(bridge)).undoDepth, depth + 1, 'Selector update is one Undo');
-  await undo(bridge);
-  same((await call(bridge, 'fields.read', {owner: part.hash, field: 'param:size x'})).value, 100, 'Selector Undo');
-  await redo(bridge);
-  same((await call(bridge, 'fields.read', {owner: part.hash, field: 'param:size x'})).value, 200, 'Selector Redo');
+  requireThat(start.ok === false && /UNAVAILABLE/i.test(start.message || ''),
+    'Headless native core must report UNAVAILABLE for JS/Worker managed SceneControl', {
+      capability: 'programs.start / programs.invoke', response: start,
+      advertised: bridge.listTools().filter(t => t.name.startsWith('programs.')).map(t => t.name)
+    });
+  unchanged(before, await fingerprint(bridge), 'UNAVAILABLE managed SceneControl start must not mutate scene or records');
+  await roundtrip(bridge, 'hash');
+  const persisted = await author(bridge, 'scene');
+  same(persisted.data.records.map(r => ({id: r.id, kind: r.kind, name: r.name})),
+    selectorRecords(part.hash).map(r => ({id: r.id, kind: r.kind, name: r.name})),
+    'Persisted ESM SceneControl source and control records survive HASH round-trip intact');
 });
 
 for (const scope of ['root', 'entity']) for (const kind of ['number', 'bool', 'string']) {
@@ -845,7 +854,12 @@ for (const kind of ['hash', 'share']) {
     await roundtrip(bridge, kind);
     const after = [];
     for (const key of requests) after.push(await call(bridge, 'fields.read', key));
-    same(after, before, 'All root/object custom values and types must survive ' + kind);
+    const stripRev = items => items.map(({name, kind: k, value}) => ({name, kind: k, value}));
+    same(stripRev(after), stripRev(before), 'All root/object custom values and types must survive ' + kind);
+    for (const item of after) {
+      requireThat(Number.isInteger(item.rev) && item.rev >= 1,
+        'Reopened field must carry a valid runtime CAS revision token', item);
+    }
     same((await call(bridge, 'fields.read', {owner: part.hash, field: 'name'})).value, 'Owner ' + SPECIAL,
       'Canonical name survives alongside custom fields');
   });

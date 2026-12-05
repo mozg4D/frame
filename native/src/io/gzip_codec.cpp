@@ -357,7 +357,9 @@ bool gzipDecompress(std::span<const u8> input,
     const u8 flg = input[3];
     if (flg & 0xE0u) { if (outError) *outError = "Reserved gzip flags"; return false; }
     const size_t payloadEnd = input.size() - 8;
-    constexpr size_t kMaxHeaderBytes = 1024u * 1024u;
+    // Allow valid RFC 1952 headers up to the 16 MiB ShareURL packed payload limit
+    // (scanning header fields in place allocates zero additional memory).
+    constexpr size_t kMaxHeaderBytes = 16u * 1024u * 1024u;
     size_t at = 10;
     if (flg & 0x04u) { // FEXTRA: XLEN itself and its bytes must precede the trailer.
         if (at > payloadEnd || payloadEnd-at < 2) return false;

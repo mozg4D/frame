@@ -1348,19 +1348,34 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         state->selectedComponents = s.components;
     };
 
-    auto commitMeshUndo = [&scene, meshes, restoreCompSel](EntityId id,
-                                                           u32 mi,
-                                                           CanonicalMesh before,
-                                                           const std::string& label,
-                                                           std::optional<CompSelSnap> beforeSel = std::nullopt,
-                                                           std::optional<CompSelSnap> afterSel = std::nullopt) {
+    auto canonicalMeshBytes = [](const CanonicalMesh& m) -> u64 {
+        return sizeof(CanonicalMesh) +
+               m.name.capacity() +
+               m.positions.size() * sizeof(Vec3f) +
+               m.normals.size() * sizeof(Vec3f) +
+               m.uvs.size() * sizeof(Vec2f) +
+               m.indices.size() * sizeof(u32) +
+               m.vertexEdgeFlags.size() * sizeof(u32) +
+               m.vertexSoftWeights.size() * sizeof(f32) +
+               m.triEdgeFlags.size() * sizeof(u8) +
+               m.triCurvatureMask.size() * sizeof(u8) +
+               m.triCellIds.size() * sizeof(u32) +
+               m.triMaterialIds.size() * sizeof(u16) +
+               m.materialPalette.size() * sizeof(u32);
+    };
+
+    auto commitMeshUndo = [&scene, meshes, restoreCompSel, canonicalMeshBytes](EntityId id,
+                                                                               u32 mi,
+                                                                               CanonicalMesh before,
+                                                                               const std::string& label,
+                                                                               std::optional<CompSelSnap> beforeSel = std::nullopt,
+                                                                               std::optional<CompSelSnap> afterSel = std::nullopt) {
         if (!meshes || mi >= meshes->size()) return;
         CanonicalMesh after = (*meshes)[mi];
         HistoryEntry he{};
         he.label = label;
         HistoryCustomOp op{};
-        op.approxBytes = (before.positions.size() + after.positions.size()) * sizeof(Vec3f) +
-                         (before.indices.size() + after.indices.size()) * sizeof(u32) + 256u;
+        op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) + 256u;
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
         op.undoFn = [&scene, meshes, restoreCompSel, mi, g, b = std::move(before), bSel = std::move(beforeSel)]() {
             if (mi < meshes->size()) {
@@ -1600,28 +1615,31 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (kind == EntityKind::ParamSolid) {
             if (const auto* cur = scene.paramSolidDesc(id)) {
                 auto ps = *cur;
-                if (extractJsonNumberField(pj, "size x", nv))              { ps.sizeX = std::max(nv * kMmToM, 1e-6); changed = true; }
-                else if (extractJsonNumberField(pj, "sizeX", nv))          { ps.sizeX = std::max(nv * kMmToM, 1e-6); changed = true; }
-                else if (extractJsonNumberField(pj, "width", nv))          { ps.sizeX = std::max(nv * kMmToM, 1e-6); changed = true; }
-                if (extractJsonNumberField(pj, "size y", nv))              { ps.sizeY = std::max(nv * kMmToM, 1e-6); changed = true; }
-                else if (extractJsonNumberField(pj, "sizeY", nv))          { ps.sizeY = std::max(nv * kMmToM, 1e-6); changed = true; }
-                if (extractJsonNumberField(pj, "size z", nv))              { ps.sizeZ = std::max(nv * kMmToM, 1e-6); changed = true; }
-                else if (extractJsonNumberField(pj, "sizeZ", nv))          { ps.sizeZ = std::max(nv * kMmToM, 1e-6); changed = true; }
-                else if (extractJsonNumberField(pj, "depth", nv))          { ps.sizeZ = std::max(nv * kMmToM, 1e-6); changed = true; }
+                if (extractJsonNumberField(pj, "size x", nv))              { ps.sizeX = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeX.record(nv, ps.sizeX); changed = true; }
+                else if (extractJsonNumberField(pj, "sizeX", nv))          { ps.sizeX = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeX.record(nv, ps.sizeX); changed = true; }
+                else if (extractJsonNumberField(pj, "width", nv))          { ps.sizeX = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeX.record(nv, ps.sizeX); changed = true; }
+                if (extractJsonNumberField(pj, "size y", nv))              { ps.sizeY = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeY.record(nv, ps.sizeY); changed = true; }
+                else if (extractJsonNumberField(pj, "sizeY", nv))          { ps.sizeY = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeY.record(nv, ps.sizeY); changed = true; }
+                if (extractJsonNumberField(pj, "size z", nv))              { ps.sizeZ = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeZ.record(nv, ps.sizeZ); changed = true; }
+                else if (extractJsonNumberField(pj, "sizeZ", nv))          { ps.sizeZ = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeZ.record(nv, ps.sizeZ); changed = true; }
+                else if (extractJsonNumberField(pj, "depth", nv))          { ps.sizeZ = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeZ.record(nv, ps.sizeZ); changed = true; }
                 bool hasDiam = false, hasCylH = false, hasTotH = false;
-                if (extractJsonNumberField(pj, "diameter", nv))            { ps.diameter = std::max(nv * kMmToM, 1e-6); hasDiam = true; changed = true; }
+                if (extractJsonNumberField(pj, "diameter", nv))            { ps.diameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactDiameter.record(nv, ps.diameter); hasDiam = true; changed = true; }
                 if (extractJsonNumberField(pj, "outer diameter", nv) || extractJsonNumberField(pj, "outerDiameter", nv)) {
-                    ps.outerDiameter = std::max(nv * kMmToM, 1e-6); changed = true;
+                    ps.outerDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactOuterDiameter.record(nv, ps.outerDiameter); changed = true;
                 }
                 if (extractJsonNumberField(pj, "inner diameter", nv) || extractJsonNumberField(pj, "innerDiameter", nv)) {
-                    ps.innerDiameter = std::max(nv * kMmToM, 1e-6); changed = true;
+                    ps.innerDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactInnerDiameter.record(nv, ps.innerDiameter); changed = true;
                 }
                 if (extractJsonNumberField(pj, "height", nv) || extractJsonNumberField(pj, "cylinder height", nv)) {
-                    ps.height = std::max(nv * kMmToM, (ps.shape == SplineShapeType::Capsule) ? 0.0 : 1e-6);
+                    const f64 minH = (ps.shape == SplineShapeType::Capsule) ? 0.0 : 1e-6;
+                    ps.height = std::max(nv * kMmToM, minH);
+                    if (nv * kMmToM >= minH) ps.exactHeight.record(nv, ps.height);
                     hasCylH = true; changed = true;
                 }
                 if (extractJsonNumberField(pj, "total height", nv)) {
                     ps.totalHeight = std::max(nv * kMmToM, 1e-6);
+                    if (nv * kMmToM >= 1e-6) ps.exactTotalHeight.record(nv, ps.totalHeight);
                     hasTotH = true; changed = true;
                 }
                 // Synchronize Capsule cylinder height / total height / diameter (BUG-P034)
@@ -1633,7 +1651,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         ps.totalHeight = ps.height + ps.diameter;
                     }
                 }
-                if (extractJsonNumberField(pj, "length", nv))              { ps.boltLength = std::max(nv * kMmToM, 1e-6); changed = true; }
+                if (extractJsonNumberField(pj, "length", nv))              { ps.boltLength = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactBoltLength.record(nv, ps.boltLength); changed = true; }
                 if (extractJsonNumberField(pj, "angle approximation", nv)) { ps.approxAngleDeg = std::clamp(nv, 3.0, 60.0); changed = true; }
                 if (extractJsonStringField(pj, "type", sv))                { ps.hardwareType = sv; changed = true; }
                 if (extractJsonStringField(pj, "size", sv))                { ps.hardwareSize = sv; changed = true; }
@@ -1645,21 +1663,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::ParamSpline) {
             if (const auto* cur = scene.paramSplineDesc(id)) {
                 auto ps = *cur;
-                if (extractJsonNumberField(pj, "side 1", nv))              { ps.side1 = std::max(nv * kMmToM, 1e-6); changed = true; }
-                if (extractJsonNumberField(pj, "side 2", nv))              { ps.side2 = std::max(nv * kMmToM, 1e-6); changed = true; }
-                if (extractJsonNumberField(pj, "diameter", nv))            { ps.diameter = std::max(nv * kMmToM, 1e-6); changed = true; }
+                if (extractJsonNumberField(pj, "side 1", nv))              { ps.side1 = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSide1.record(nv, ps.side1); changed = true; }
+                if (extractJsonNumberField(pj, "side 2", nv))              { ps.side2 = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSide2.record(nv, ps.side2); changed = true; }
+                if (extractJsonNumberField(pj, "diameter", nv))            { ps.diameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactDiameter.record(nv, ps.diameter); changed = true; }
                 if (extractJsonNumberField(pj, "faces", nv))               { ps.faces = static_cast<u32>(std::clamp(std::lround(nv), 3l, 64l)); changed = true; }
                 if (extractJsonStringField(pj, "text", sv))                { ps.text = sv; changed = true; }
                 if (extractJsonNumberField(pj, "text height", nv) || extractJsonNumberField(pj, "height", nv)) {
-                    ps.textHeight = std::max(nv * kMmToM, 1e-6); changed = true;
+                    ps.textHeight = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactTextHeight.record(nv, ps.textHeight); changed = true;
                 }
-                if (extractJsonNumberField(pj, "start diameter", nv))      { ps.startDiameter = std::max(nv * kMmToM, 1e-6); changed = true; }
-                if (extractJsonNumberField(pj, "end diameter", nv))        { ps.endDiameter = std::max(nv * kMmToM, 1e-6); changed = true; }
-                if (extractJsonNumberField(pj, "pitch", nv))               { ps.pitch = std::max(nv * kMmToM, 1e-6); changed = true; }
+                if (extractJsonNumberField(pj, "start diameter", nv))      { ps.startDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactStartDiameter.record(nv, ps.startDiameter); changed = true; }
+                if (extractJsonNumberField(pj, "end diameter", nv))        { ps.endDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactEndDiameter.record(nv, ps.endDiameter); changed = true; }
+                if (extractJsonNumberField(pj, "pitch", nv))               { ps.pitch = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactPitch.record(nv, ps.pitch); changed = true; }
                 if (extractJsonNumberField(pj, "turns", nv))               { ps.turns = std::clamp(nv, 0.1, 256.0); changed = true; }
                 if (extractJsonNumberField(pj, "teeth", nv))               { ps.teeth = static_cast<u32>(std::clamp(std::lround(nv), 4l, 256l)); changed = true; }
                 if (extractJsonNumberField(pj, "module", nv))              { ps.moduleMm = std::clamp(nv, 0.1, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "bore diameter", nv))       { ps.boreDiameter = std::max(nv * kMmToM, 0.0); changed = true; }
+                if (extractJsonNumberField(pj, "bore diameter", nv))       { ps.boreDiameter = std::max(nv * kMmToM, 0.0); if (nv >= 0.0) ps.exactBoreDiameter.record(nv, ps.boreDiameter); changed = true; }
                 if (extractJsonStringField(pj, "profile", sv))             { ps.pulleyProfile = sv; changed = true; }
                 if (extractJsonNumberField(pj, "angle approximation", nv)) { ps.approxAngleDeg = std::clamp(nv, 3.0, 60.0); changed = true; }
                 if (changed) {
@@ -2530,9 +2548,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const u32 vc = static_cast<u32>(cm.positions.size());
                     const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
                     totalVerts += vc; totalTris += tc; ++totalMeshes;
+                    const bool isGeneratedMesh = (scene.kinds()[i] != EntityKind::Mesh) || (scene.quadPatchTag(eid) != nullptr);
                     oss << ",\"vertices\":" << vc << ",\"triangles\":" << tc
                         << ",\"mesh\":{\"vertices\":" << vc << ",\"triangles\":" << tc
-                        << ",\"storage\":\"buffer\",\"generated\":" << (scene.kinds()[i] != EntityKind::Mesh ? "true" : "false") << "}";
+                        << ",\"storage\":\"buffer\",\"generated\":" << (isGeneratedMesh ? "true" : "false") << "}";
                 }
                 if (const auto* sd = scene.splineData(eid)) {
                     oss << ",\"spline\":{\"vertices\":" << sd->cage.vertices.size()
@@ -3027,7 +3046,22 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             else if (fmt == "step" || fmt == "stp") ok = io::exportSceneToStepBytes(scene, ms, bytes, 1000.0);
             else if (fmt == "svg")         ok = io::exportSceneToSvgBytes(scene, ms, bytes, 1000.0);
             else if (fmt == "dxf")         ok = io::exportSceneToDxfBytes(scene, ms, bytes, 1000.0);
-            else if (fmt == "html")        ok = io::exportSceneToHtmlPlayerBytes(scene, ms, bytes, "Frame Scene");
+            else if (fmt == "html") {
+                std::string exportTitle = "Frame Scene";
+                if (const auto* reqName = CommandBus::getArg<std::string>(args, "name"); reqName && !reqName->empty()) {
+                    exportTitle = *reqName;
+                }
+                ViewportCamera cam = state->activeViewCam;
+                const ViewportCamera* camPtr = nullptr;
+                if (scene.savedHashCamera().empty() && state->viewport.getActive) {
+                    u32 vw = state->activeViewW, vh = state->activeViewH;
+                    state->viewport.getActive(cam, vw, vh);
+                    camPtr = &cam;
+                }
+                std::string htmlErr;
+                ok = io::exportSceneToHtmlPlayerBytes(scene, ms, bytes, exportTitle, camPtr, &htmlErr);
+                if (!ok && !htmlErr.empty()) return {false, htmlErr};
+            }
             else return {false, "Unsupported export format: " + fmt};
 
             if (!ok) return {false, "Export failed for format: " + fmt};
@@ -3312,9 +3346,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (colon == std::string::npos || colon == 0 || colon + 1 >= edgeStr.size()) {
                 return {false, "edge must specify 'vA:vB'"};
             }
+            const std::string edgeA = edgeStr.substr(0, colon);
+            const std::string edgeB = edgeStr.substr(colon + 1);
             char* e1 = nullptr; char* e2 = nullptr;
-            const long vA = std::strtol(edgeStr.substr(0, colon).c_str(), &e1, 10);
-            const long vB = std::strtol(edgeStr.substr(colon + 1).c_str(), &e2, 10);
+            const long vA = std::strtol(edgeA.c_str(), &e1, 10);
+            const long vB = std::strtol(edgeB.c_str(), &e2, 10);
             const u32 nVerts = topo.logicalVertexCount();
             if (!e1 || *e1 != '\0' || !e2 || *e2 != '\0' || vA < 0 || vB < 0 || vA == vB ||
                 static_cast<u32>(vA) >= nVerts || static_cast<u32>(vB) >= nVerts) {
@@ -3527,7 +3563,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"transform.set", "Set absolute channel (position|rotation|size) axis (0|1|2) value on entities (1 Undo)",
          {{"ids", ArgType::EntityList, false}, {"channel", ArgType::String, true}, {"axis", ArgType::Int, true},
           {"value", ArgType::Double, true}, {"coordinates", ArgType::String, false}}},
-        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, readDouble](const CommandArgs& args) -> CommandResult {
             std::vector<EntityId> roots;
             if (const auto* list = CommandBus::getArg<std::vector<EntityId>>(args, "ids")) {
                 for (EntityId id : *list) {
@@ -3542,38 +3578,124 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const i64 axis = static_cast<i64>(std::llround(readDouble(args, "axis", -1.0)));
             const f64 val  = readDouble(args, "value", 0.0);
             if (axis < 0 || axis > 2) return {false, "axis must be 0, 1, or 2"};
+            if (!std::isfinite(val)) return {false, "value must be finite"};
             if (ch != "position" && ch != "rotation" && ch != "size" && ch != "scale") {
                 return {false, "channel must be position, rotation, or size"};
             }
             const bool worldSpace = CommandBus::getArg<std::string>(args, "coordinates") &&
                                     toLowerCopy(*CommandBus::getArg<std::string>(args, "coordinates")) == "world";
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+
+            auto aboutPivot = [](const Mat4d& linearW, const Vec3d& pivotW) {
+                return Mat4d::mulAffine(Mat4d::translation(pivotW),
+                                        Mat4d::mulAffine(linearW, Mat4d::translation(pivotW * -1.0)));
+            };
+
+            const EntityId lead = roots[0];
+            const u32 leadSl = scene.toDense(lead);
+            const Mat4d leadFrame = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
+            const u32 leadParentSl = scene.parentSlots()[leadSl];
+            const Mat4d ref = (!worldSpace && leadParentSl != kInvalidU32)
+                                  ? scene.worldTransforms()[leadParentSl]
+                                  : Mat4d::identity();
+            const Mat4d refInv = Mat4d::inverseAffine(ref);
+            const Mat4d relFrame = Mat4d::mulAffine(refInv, leadFrame);
+            const Vec3d pivotW = leadFrame.translationVec();
+            const Vec3d curPosMm = relFrame.translationVec() * 1000.0;
+            const Mat4d curRotR  = Mat4d::polarDecomposeBasis(relFrame);
+
+            Mat4d basis = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(leadFrame);
+            basis.m[12] = basis.m[13] = basis.m[14] = 0.0;
+            const Mat4d basisInv = Mat4d::inverseAffine(basis);
+
+            auto measureSizeMm = [&]() -> Vec3d {
+                Vec3d bmin{ 1e30,  1e30,  1e30};
+                Vec3d bmax{-1e30, -1e30, -1e30};
+                bool any = false;
+                for (EntityId eid : roots) {
+                    const u32 sl = scene.toDense(eid);
+                    const Mat4d m = Mat4d::mulAffine(basisInv, scene.worldTransforms()[sl]);
+                    const u32 mi = scene.meshIndices()[sl];
+                    if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                        for (const Vec3f& p : (*meshes)[mi].positions) {
+                            const Vec3d q = m.transformPoint({p.x, p.y, p.z});
+                            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
+                            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
+                            any = true;
+                        }
+                    } else if (const auto* sd = scene.splineData(eid); sd && !sd->cage.vertices.empty()) {
+                        for (const auto& v : sd->cage.vertices) {
+                            const Vec3d q = m.transformPoint(v.pos);
+                            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
+                            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
+                            any = true;
+                        }
+                    }
+                }
+                if (any) return (bmax - bmin) * 1000.0;
+                return leadFrame.columnLengths() * 1000.0;
+            };
+
+            Mat4d deltaW = Mat4d::identity();
+            if (ch == "position") {
+                Vec3d reqPos = curPosMm;
+                if (axis == 0) reqPos.x = val; else if (axis == 1) reqPos.y = val; else reqPos.z = val;
+                const Vec3d dPosM = ref.transformVector((reqPos - curPosMm) * 0.001);
+                deltaW = Mat4d::mulAffine(Mat4d::translation(dPosM), deltaW);
+            } else if (ch == "rotation") {
+                Vec3d reqDeg = Mat4d::extractEulerXYZ(relFrame) * (180.0 / kPiD);
+                if (axis == 0) reqDeg.x = val; else if (axis == 1) reqDeg.y = val; else reqDeg.z = val;
+                const Mat4d reqR = Mat4d::trs({0, 0, 0}, reqDeg * (kPiD / 180.0), {1, 1, 1});
+                const Mat4d relDeltaR = Mat4d::mulAffine(reqR, Mat4d::inverseAffine(curRotR));
+                Mat4d refR = Mat4d::polarDecomposeBasis(ref);
+                refR.m[12] = refR.m[13] = refR.m[14] = 0.0;
+                const Mat4d worldDeltaR = Mat4d::mulAffine(refR, Mat4d::mulAffine(relDeltaR, Mat4d::inverseAffine(refR)));
+                deltaW = Mat4d::mulAffine(aboutPivot(worldDeltaR, pivotW), deltaW);
+            } else {
+                const Vec3d curSizeMm = measureSizeMm();
+                const f64 curExtent = (axis == 0) ? curSizeMm.x : ((axis == 1) ? curSizeMm.y : curSizeMm.z);
+                f64 sfAxis = 1.0;
+                if (curExtent > 1e-9) {
+                    if (val <= 1e-9) return {false, "Size is below minimum for non-flat dimension"};
+                    sfAxis = val / curExtent;
+                } else {
+                    if (std::abs(val) > 1e-9) return {false, "Cannot scale a zero-thickness dimension"};
+                    sfAxis = 1.0;
+                }
+                Vec3d sf{1.0, 1.0, 1.0};
+                if (axis == 0) sf.x = sfAxis; else if (axis == 1) sf.y = sfAxis; else sf.z = sfAxis;
+                const Mat4d scLocal = Mat4d::mulAffine(basis, Mat4d::mulAffine(Mat4d::scale(sf), basisInv));
+                deltaW = Mat4d::mulAffine(aboutPivot(scLocal, pivotW), deltaW);
+            }
+
+            if (std::abs(deltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
+
             TransformDeltaEntry entry{};
             for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
                 const Mat4d before = scene.localTransforms()[sl];
-                const Mat4d cur = worldSpace ? scene.worldTransforms()[sl] : before;
-                Vec3d t = cur.translationVec();
-                Vec3d r = Mat4d::extractEulerXYZ(cur);
-                Vec3d s = cur.columnLengths();
-                if (ch == "position") {
-                    if (axis == 0) t.x = val * 0.001; else if (axis == 1) t.y = val * 0.001; else t.z = val * 0.001;
-                } else if (ch == "rotation") {
-                    const f64 rad = val * (kPiD / 180.0);
-                    if (axis == 0) r.x = rad; else if (axis == 1) r.y = rad; else r.z = rad;
-                } else {
-                    if (val <= 1e-6) return {false, "size must be positive"};
-                    if (axis == 0) s.x = val; else if (axis == 1) s.y = val; else s.z = val;
-                }
-                const Mat4d targetM = Mat4d::trs(t, r, s);
                 const u32 pSlot = scene.parentSlots()[sl];
-                const Mat4d after = (worldSpace && pSlot != kInvalidU32)
-                                        ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[pSlot]), targetM)
-                                        : targetM;
+                const Mat4d parentW = (pSlot != kInvalidU32) ? scene.worldTransforms()[pSlot] : Mat4d::identity();
+                const Mat4d newW = Mat4d::mulAffine(deltaW, scene.worldTransforms()[sl]);
+                const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
                 scene.setLocalTransform(id, after);
                 entry.items.push_back({id, before, after, Mat4d::identity(), Mat4d::identity(), false, scene.guids()[sl]});
             }
             if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
-            return {true, "Transform set", roots[0]};
+            scene.evaluateHierarchy(jobs);
+
+            const Mat4d afterFrame = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
+            const Mat4d afterRel = Mat4d::mulAffine(refInv, afterFrame);
+            const Vec3d outPos = afterRel.translationVec() * 1000.0;
+            const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
+            const Vec3d outSz  = measureSizeMm();
+            std::ostringstream oss;
+            oss.precision(12);
+            oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
+                << ",\"rotation\":[" << outRot.x << "," << outRot.y << "," << outRot.z << "]"
+                << ",\"size\":[" << outSz.x << "," << outSz.y << "," << outSz.z << "]}";
+            return {true, oss.str(), roots[0]};
         });
 
     // =========================================================================
@@ -3904,9 +4026,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* edgeStr = CommandBus::getArg<std::string>(args, "edge"); edgeStr && !edgeStr->empty()) {
                     const size_t colon = edgeStr->find(':');
                     if (colon == std::string::npos) return {false, "edge must be 'u:v'"};
+                    const std::string sa = edgeStr->substr(0, colon);
+                    const std::string sb = edgeStr->substr(colon + 1);
                     char* e1 = nullptr; char* e2 = nullptr;
-                    const long a = std::strtol(edgeStr->substr(0, colon).c_str(), &e1, 10);
-                    const long b = std::strtol(edgeStr->substr(colon + 1).c_str(), &e2, 10);
+                    const long a = std::strtol(sa.c_str(), &e1, 10);
+                    const long b = std::strtol(sb.c_str(), &e2, 10);
                     if (!e1 || *e1 != '\0' || !e2 || *e2 != '\0' || a < 0 || b < 0 || a == b) {
                         return {false, "Invalid edge vertex indices"};
                     }
@@ -4157,10 +4281,46 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else {
                 return {false, "Unsupported mesh.edit op: " + op};
             }
+            auto meshUnchanged = [](const CanonicalMesh& a, const CanonicalMesh& b) -> bool {
+                auto sameVec3 = [](const std::vector<Vec3f>& x, const std::vector<Vec3f>& y) {
+                    if (x.size() != y.size()) return false;
+                    for (size_t i = 0; i < x.size(); ++i) {
+                        if (x[i].x != y[i].x || x[i].y != y[i].y || x[i].z != y[i].z) return false;
+                    }
+                    return true;
+                };
+                auto sameVec2 = [](const std::vector<Vec2f>& x, const std::vector<Vec2f>& y) {
+                    if (x.size() != y.size()) return false;
+                    for (size_t i = 0; i < x.size(); ++i) {
+                        if (x[i].x != y[i].x || x[i].y != y[i].y) return false;
+                    }
+                    return true;
+                };
+                return sameVec3(a.positions, b.positions) &&
+                       sameVec3(a.normals, b.normals) &&
+                       sameVec2(a.uvs, b.uvs) &&
+                       a.indices == b.indices &&
+                       a.vertexEdgeFlags == b.vertexEdgeFlags &&
+                       a.vertexSoftWeights == b.vertexSoftWeights &&
+                       a.triEdgeFlags == b.triEdgeFlags &&
+                       a.triCurvatureMask == b.triCurvatureMask &&
+                       a.triCellIds == b.triCellIds &&
+                       a.triMaterialIds == b.triMaterialIds &&
+                       a.materialPalette == b.materialPalette &&
+                       a.hasAuthoredUv == b.hasAuthoredUv &&
+                       a.hasCustomUvProjection == b.hasCustomUvProjection &&
+                       a.creaseAngleDeg == b.creaseAngleDeg;
+            };
             scene.setMeshIndex(id, mi, cm.sphere);
+            const bool didMutate = !meshUnchanged(before, cm);
             if (captureSelHistory) {
-                commitMeshUndo(id, mi, std::move(before), "Mesh Edit (" + op + ")", beforeSel, captureCompSel());
-            } else {
+                const CompSelSnap afterSel = captureCompSel();
+                const bool selChanged = (beforeSel.mode != afterSel.mode || beforeSel.components != afterSel.components ||
+                                         beforeSel.owners != afterSel.owners);
+                if (didMutate || selChanged) {
+                    commitMeshUndo(id, mi, std::move(before), "Mesh Edit (" + op + ")", beforeSel, afterSel);
+                }
+            } else if (didMutate) {
                 commitMeshUndo(id, mi, std::move(before), "Mesh Edit (" + op + ")");
             }
             return {true, "Executed mesh.edit (" + op + ")", id};
@@ -4996,6 +5156,139 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
+        {"material.assign", "Assign a material to an entity (or face/cell mask) with Undo",
+         {{"id", ArgType::EntityId, true}, {"material", ArgType::String, true},
+          {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false}}},
+        [&scene, meshes, state, parseStrictJsonIntArray](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            u32 matId = kInvalidU32;
+            if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), matId) ||
+                matId >= scene.materials().size()) {
+                return {false, "Material not found"};
+            }
+            const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
+            const std::string* facesStr = CommandBus::getArg<std::string>(args, "faces");
+            const bool hasFacesArg = (facesStr != nullptr);
+            if (!useSel && !hasFacesArg) {
+                scene.setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1), matId);
+                return {true, "Assigned material", id};
+            }
+
+            const u32 slot = scene.toDense(id);
+            const u32 mi = scene.meshIndices()[slot];
+            const size_t triCount = (meshes && mi < meshes->size()) ? ((*meshes)[mi].indices.size() / 3u) : 0u;
+
+            std::vector<u32> maskFaces;
+            std::vector<u32> maskCells;
+            if (hasFacesArg) {
+                std::string_view sv = *facesStr;
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+                std::vector<i64> rawFaces;
+                if (sv.size() < 2 || sv.front() != '[' || sv.back() != ']' ||
+                    !parseStrictJsonIntArray(sv.substr(1, sv.size() - 2), rawFaces) || rawFaces.empty()) {
+                    return {false, "faces must be a non-empty array of valid triangle indices"};
+                }
+                std::unordered_set<u32> seen;
+                for (i64 fi : rawFaces) {
+                    if (fi < 0 || static_cast<size_t>(fi) >= triCount) {
+                        return {false, "Face index out of range"};
+                    }
+                    const u32 ufi = static_cast<u32>(fi);
+                    if (seen.insert(ufi).second) maskFaces.push_back(ufi);
+                }
+                std::sort(maskFaces.begin(), maskFaces.end());
+            } else {
+                if (scene.selectedEntity() != id || state->selectedComponents.empty()) {
+                    return {false, "No selected faces or cells on target entity"};
+                }
+                const SplineNodeData* sd = scene.splineData(id);
+                if (!sd && scene.kinds()[slot] == EntityKind::SplinePatch) {
+                    for (EntityId ch : scene.childrenOf(id)) {
+                        if (const auto* chSd = scene.splineData(ch); chSd && !chSd->cage.sourceCells.empty()) { sd = chSd; break; }
+                    }
+                }
+                bool anyCell = false, anyFace = false;
+                std::unordered_set<u32> seen;
+                for (const auto& ck : state->selectedComponents) {
+                    if (ck.rfind("cell:", 0) == 0) {
+                        anyCell = true;
+                        const std::string numStr = ck.substr(5);
+                        char* ep = nullptr;
+                        const long ci = std::strtol(numStr.c_str(), &ep, 10);
+                        const size_t cellLimit = sd ? sd->cage.sourceCells.size() : 0u;
+                        if (numStr.empty() || !ep || *ep != '\0' || ci < 0 || static_cast<size_t>(ci) >= cellLimit) {
+                            return {false, "Selected cell index out of range"};
+                        }
+                        if (seen.insert(static_cast<u32>(ci)).second) maskCells.push_back(static_cast<u32>(ci));
+                    } else {
+                        anyFace = true;
+                        char* ep = nullptr;
+                        const long fi = std::strtol(ck.c_str(), &ep, 10);
+                        if (ck.empty() || !ep || *ep != '\0' || fi < 0 || static_cast<size_t>(fi) >= triCount) {
+                            return {false, "Selected face index out of range"};
+                        }
+                        if (seen.insert(static_cast<u32>(fi)).second) maskFaces.push_back(static_cast<u32>(fi));
+                    }
+                }
+                if (anyCell && anyFace) return {false, "Cannot mix polygon face and spline cell selections"};
+                std::sort(maskFaces.begin(), maskFaces.end());
+                std::sort(maskCells.begin(), maskCells.end());
+                if (maskFaces.empty() && maskCells.empty()) return {false, "No valid selected faces or cells"};
+            }
+
+            std::vector<MaterialFaceTag> beforeTags;
+            if (const auto* existing = scene.materialTags(id)) beforeTags = *existing;
+            std::vector<MaterialFaceTag> afterTags = beforeTags;
+            const u32 baseMat = scene.materialIds()[slot];
+            bool hasUnmasked = false;
+            for (const auto& t : afterTags) {
+                if (t.faceIndices.empty() && t.cellIndices.empty() && t.authoredFaceMaskBytes == 0u) {
+                    hasUnmasked = true;
+                    break;
+                }
+            }
+            if (!hasUnmasked && baseMat != kInvalidU32 && baseMat < scene.materials().size()) {
+                MaterialFaceTag baseTag{};
+                baseTag.tagUid     = scene.allocateFreshGuid();
+                baseTag.materialId = baseMat;
+                afterTags.insert(afterTags.begin(), std::move(baseTag));
+            }
+            MaterialFaceTag newTag{};
+            newTag.tagUid      = scene.allocateFreshGuid();
+            newTag.materialId  = matId;
+            newTag.faceIndices = std::move(maskFaces);
+            newTag.cellIndices = std::move(maskCells);
+            if (!newTag.faceIndices.empty() && triCount > 0u) {
+                newTag.authoredFaceMaskBytes = static_cast<u32>((triCount + 7u) / 8u);
+            }
+            afterTags.push_back(std::move(newTag));
+
+            const Guid128 ownerGuid = scene.guids()[slot];
+            auto applyTags = [&scene, meshes, ownerGuid](const std::vector<MaterialFaceTag>& tags) {
+                const EntityId eid = scene.findByGuid(ownerGuid);
+                if (!eid.isValid() || !scene.isAlive(eid)) return;
+                scene.setMaterialTags(eid, tags);
+                const u32 sl = scene.toDense(eid);
+                const u32 mIdx = scene.meshIndices()[sl];
+                if (meshes && mIdx < meshes->size()) {
+                    (*meshes)[mIdx].triMaterialIds.clear();
+                    (*meshes)[mIdx].materialPalette.clear();
+                    scene.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                }
+            };
+
+            applyTags(afterTags);
+            HistoryCustomOp op{};
+            op.approxBytes = sizeof(MaterialFaceTag) * (beforeTags.size() + afterTags.size()) + 256u;
+            op.undoFn = [applyTags, b = std::move(beforeTags)]() { applyTags(b); };
+            op.redoFn = [applyTags, a = std::move(afterTags)]() { applyTags(a); };
+            scene.commitHistory(HistoryEntry{"Assign Material Mask", {std::move(op)}});
+            return {true, "Assigned masked material", id};
+        });
+
+    bus.registerCommand(
         {"material.texture", "Assign, instance, or remove a texture slot on a non-default material (1 Undo)",
          {{"material", ArgType::String, true}, {"slot", ArgType::String, true}, {"url", ArgType::String, false},
           {"asset", ArgType::String, false}, {"base64", ArgType::String, false}, {"name", ArgType::String, false},
@@ -5005,28 +5298,92 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), mid) || mid >= scene.materials().size()) return {false, "Material not found"};
             const std::string slotS = toLowerCopy(*CommandBus::getArg<std::string>(args, "slot"));
             u32 slot = kInvalidU32;
-            if (slotS == "basecolor" || slotS == "color" || slotS == "albedo" || slotS == "0") slot = 0u;
-            else if (slotS == "roughness" || slotS == "1") slot = 1u;
-            else if (slotS == "metalness" || slotS == "metallic" || slotS == "2") slot = 2u;
-            else if (slotS == "normal" || slotS == "3") slot = 3u;
-            else if (slotS == "emissive" || slotS == "emission" || slotS == "4") slot = 4u;
-            else if (slotS == "opacity" || slotS == "5") slot = 5u;
-            else if (slotS == "ao" || slotS == "occlusion" || slotS == "6") slot = 6u;
-            else if (slotS == "bump" || slotS == "7") slot = 7u;
+            bool isNumericSlot = false;
+            if (slotS == "0") { slot = kMapColor; isNumericSlot = true; }
+            else if (slotS == "1") { slot = kMapOpacity; isNumericSlot = true; }
+            else if (slotS == "2") { slot = kMapEmission; isNumericSlot = true; }
+            else if (slotS == "3") { slot = kMapMetalRough; isNumericSlot = true; }
+            else if (slotS == "4") { slot = kMapRough; isNumericSlot = true; }
+            else if (slotS == "5") { slot = kMapMetal; isNumericSlot = true; }
+            else if (slotS == "6") { slot = kMapNormal; isNumericSlot = true; }
+            else if (slotS == "7") { slot = kMapAo; isNumericSlot = true; }
+            else if (slotS == "basecolor" || slotS == "color" || slotS == "albedo") slot = kMapColor;
+            else if (slotS == "opacity" || slotS == "alpha") slot = kMapOpacity;
+            else if (slotS == "emissive" || slotS == "emission") slot = kMapEmission;
+            else if (slotS == "metalrough" || slotS == "metalroughness" || slotS == "mr") slot = kMapMetalRough;
+            else if (slotS == "roughness" || slotS == "rough") slot = kMapRough;
+            else if (slotS == "metalness" || slotS == "metallic" || slotS == "metal") slot = kMapMetal;
+            else if (slotS == "normal" || slotS == "bump") slot = kMapNormal;
+            else if (slotS == "ao" || slotS == "occlusion") slot = kMapAo;
             if (slot >= kMapSlotCount) return {false, "Unsupported texture slot: " + slotS};
+
+            std::optional<u32> reqChannel;
+            if (const auto* chStr = CommandBus::getArg<std::string>(args, "channel"); chStr && !chStr->empty()) {
+                const std::string ch = toLowerCopy(*chStr);
+                if (ch == "r" || ch == "0") reqChannel = 0u;
+                else if (ch == "g" || ch == "1") reqChannel = 1u;
+                else if (ch == "b" || ch == "2") reqChannel = 2u;
+                else if (ch == "a" || ch == "3") reqChannel = 3u;
+                else if (ch == "l" || ch == "luma" || ch == "4") reqChannel = 4u;
+                else return {false, "Unsupported texture channel: " + *chStr};
+            }
+            const bool packedOrm = CommandBus::getArg<bool>(args, "packed") ? *CommandBus::getArg<bool>(args, "packed") : false;
 
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
                 if (!scene.clearMaterialMapWithUndo(mid, slot)) return {false, "Cannot modify Default material"};
                 return {true, "Cleared texture slot"};
             }
+
+            auto applyTextureBinding = [&](u32 aid) -> CommandResult {
+                if (scene.isDefaultMaterial(mid)) return {false, "Default material is immutable"};
+                const MaterialRecord before = scene.materials()[mid];
+                MaterialRecord after = before;
+                const Guid128 aGuid = scene.textureAssets()[aid].uid;
+                if (packedOrm) {
+                    after.mapAssets[kMapRough]      = aid;
+                    after.mapGuids[kMapRough]       = aGuid;
+                    after.mapAssets[kMapMetal]      = aid;
+                    after.mapGuids[kMapMetal]       = aGuid;
+                    after.mapAssets[kMapAo]         = aid;
+                    after.mapGuids[kMapAo]          = aGuid;
+                    after.mapAssets[kMapMetalRough] = kInvalidU32;
+                    after.mapGuids[kMapMetalRough]  = Guid128{};
+                    after.roughChannel = 1u; // G
+                    after.metalChannel = 2u; // B
+                    after.aoChannel    = 0u; // R
+                } else {
+                    after.mapAssets[slot] = aid;
+                    after.mapGuids[slot]  = aGuid;
+                    if (reqChannel) {
+                        if (slot == kMapOpacity) after.opacityChannel = *reqChannel;
+                        else if (slot == kMapRough) after.roughChannel = *reqChannel;
+                        else if (slot == kMapMetal) after.metalChannel = *reqChannel;
+                        else if (slot == kMapAo) after.aoChannel = *reqChannel;
+                    }
+                    if (slot == kMapNormal && !isNumericSlot && after.bump == 0.0) {
+                        after.bump = 100.0;
+                    }
+                }
+                const bool unchanged = (before.mapAssets == after.mapAssets &&
+                                        before.mapGuids == after.mapGuids &&
+                                        before.opacityChannel == after.opacityChannel &&
+                                        before.roughChannel == after.roughChannel &&
+                                        before.metalChannel == after.metalChannel &&
+                                        before.aoChannel == after.aoChannel &&
+                                        before.bump == after.bump);
+                if (!unchanged) {
+                    scene.updateMaterialWithUndo(mid, before, after);
+                }
+                return {true, "Assigned texture to slot " + slotS};
+            };
+
             if (const auto* assetTok = CommandBus::getArg<std::string>(args, "asset"); assetTok && !assetTok->empty()) {
                 u32 aid = kInvalidU32;
                 for (u32 i = 0; i < scene.textureAssets().size(); ++i) {
                     if (scene.textureAssets()[i].uid.toHex() == *assetTok || std::to_string(i) == *assetTok) { aid = i; break; }
                 }
                 if (aid == kInvalidU32) return {false, "Texture asset not found"};
-                if (!scene.setMaterialMapAssetWithUndo(mid, slot, aid)) return {false, "Failed to assign texture asset"};
-                return {true, "Assigned texture asset"};
+                return applyTextureBinding(aid);
             }
             const std::string* url = CommandBus::getArg<std::string>(args, "url");
             const std::string* b64 = CommandBus::getArg<std::string>(args, "base64");
@@ -5042,8 +5399,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 }
                 const u32 aid = scene.addTextureAsset(std::move(rec));
-                if (!scene.setMaterialMapAssetWithUndo(mid, slot, aid)) return {false, "Failed to assign texture"};
-                return {true, "Assigned texture to slot " + slotS};
+                return applyTextureBinding(aid);
             }
             const auto& m = scene.materials()[mid];
             return {true, "{\"materialId\":" + std::to_string(mid) + ",\"slot\":" + jsonEscapeStr(slotS) +
@@ -7941,23 +8297,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             std::ostringstream nv;
             nv.precision(std::numeric_limits<f64>::max_digits10);
             if (const auto* ps = scene.paramSolidDesc(eid)) {
-                if (pName == "size x") { nv << (ps->sizeX * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "size y") { nv << (ps->sizeY * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "size z") { nv << (ps->sizeZ * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "diameter") { nv << (ps->diameter * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "outer diameter") { nv << (ps->outerDiameter * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "inner diameter") { nv << (ps->innerDiameter * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "height" || pName == "cylinder height") { nv << (ps->height * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "total height") { nv << (ps->totalHeight * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "length") { nv << (ps->boltLength * 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "size x") { nv << ps->exactSizeX.resolve(ps->sizeX, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "size y") { nv << ps->exactSizeY.resolve(ps->sizeY, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "size z") { nv << ps->exactSizeZ.resolve(ps->sizeZ, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "diameter") { nv << ps->exactDiameter.resolve(ps->diameter, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "outer diameter") { nv << ps->exactOuterDiameter.resolve(ps->outerDiameter, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "inner diameter") { nv << ps->exactInnerDiameter.resolve(ps->innerDiameter, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "height" || pName == "cylinder height") { nv << ps->exactHeight.resolve(ps->height, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "total height") { nv << ps->exactTotalHeight.resolve(ps->totalHeight, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "length") { nv << ps->exactBoltLength.resolve(ps->boltLength, 1000.0); out.valueJson = nv.str(); return true; }
                 if (pName == "angle approximation") { nv << ps->approxAngleDeg; out.valueJson = nv.str(); return true; }
             }
             if (const auto* sp = scene.paramSplineDesc(eid)) {
-                if (pName == "side 1") { nv << (sp->side1 * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "side 2") { nv << (sp->side2 * 1000.0); out.valueJson = nv.str(); return true; }
-                if (pName == "diameter") { nv << (sp->diameter * 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "side 1") { nv << sp->exactSide1.resolve(sp->side1, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "side 2") { nv << sp->exactSide2.resolve(sp->side2, 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "diameter") { nv << sp->exactDiameter.resolve(sp->diameter, 1000.0); out.valueJson = nv.str(); return true; }
                 if (pName == "turns") { nv << sp->turns; out.valueJson = nv.str(); return true; }
-                if (pName == "pitch") { nv << (sp->pitch * 1000.0); out.valueJson = nv.str(); return true; }
+                if (pName == "pitch") { nv << sp->exactPitch.resolve(sp->pitch, 1000.0); out.valueJson = nv.str(); return true; }
             }
             if (const auto* ep = scene.extrudeParams(eid)) {
                 if (pName == "offset") { nv << (ep->depth * 1000.0); out.valueJson = nv.str(); return true; }
@@ -8055,7 +8411,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             oss << "{\"name\":" << jsonEscapeStr(fe->name) << ",\"kind\":" << jsonEscapeStr(fe->kind)
                 << ",\"rev\":" << *revision;
             if (fe->kind == "number") oss << ",\"value\":" << fe->numVal;
-            else if (fe->kind == "bool") oss << ",\"value\":" << (fe->boolVal ? "true" : "false");
+            else if (fe->kind == "bool" || fe->kind == "boolean") oss << ",\"value\":" << (fe->boolVal ? "true" : "false");
             else oss << ",\"value\":" << jsonEscapeStr(fe->strVal);
             oss << "}";
             return {true, oss.str()};
@@ -8186,15 +8542,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 pName == "outer diameter" || pName == "inner diameter" || pName == "height" ||
                                 pName == "cylinder height" || pName == "total height" || pName == "length") {
                                 if (vl->nVal <= 0.0) return {false, "Dimension parameter must be > 0"};
-                                if (pName == "size x") ns.sizeX = vl->nVal * 0.001;
-                                else if (pName == "size y") ns.sizeY = vl->nVal * 0.001;
-                                else if (pName == "size z") ns.sizeZ = vl->nVal * 0.001;
-                                else if (pName == "diameter") ns.diameter = vl->nVal * 0.001;
-                                else if (pName == "outer diameter") ns.outerDiameter = vl->nVal * 0.001;
-                                else if (pName == "inner diameter") ns.innerDiameter = vl->nVal * 0.001;
-                                else if (pName == "height" || pName == "cylinder height") ns.height = vl->nVal * 0.001;
-                                else if (pName == "total height") ns.totalHeight = vl->nVal * 0.001;
-                                else if (pName == "length") ns.boltLength = vl->nVal * 0.001;
+                                if (pName == "size x") { ns.sizeX = vl->nVal * 0.001; ns.exactSizeX.record(vl->nVal, ns.sizeX); }
+                                else if (pName == "size y") { ns.sizeY = vl->nVal * 0.001; ns.exactSizeY.record(vl->nVal, ns.sizeY); }
+                                else if (pName == "size z") { ns.sizeZ = vl->nVal * 0.001; ns.exactSizeZ.record(vl->nVal, ns.sizeZ); }
+                                else if (pName == "diameter") { ns.diameter = vl->nVal * 0.001; ns.exactDiameter.record(vl->nVal, ns.diameter); }
+                                else if (pName == "outer diameter") { ns.outerDiameter = vl->nVal * 0.001; ns.exactOuterDiameter.record(vl->nVal, ns.outerDiameter); }
+                                else if (pName == "inner diameter") { ns.innerDiameter = vl->nVal * 0.001; ns.exactInnerDiameter.record(vl->nVal, ns.innerDiameter); }
+                                else if (pName == "height" || pName == "cylinder height") { ns.height = vl->nVal * 0.001; ns.exactHeight.record(vl->nVal, ns.height); }
+                                else if (pName == "total height") { ns.totalHeight = vl->nVal * 0.001; ns.exactTotalHeight.record(vl->nVal, ns.totalHeight); }
+                                else if (pName == "length") { ns.boltLength = vl->nVal * 0.001; ns.exactBoltLength.record(vl->nVal, ns.boltLength); }
                             } else if (pName == "angle approximation") {
                                 if (vl->nVal < 3.0 || vl->nVal > 60.0) return {false, "angle approximation must be in 3..60"};
                                 ns.approxAngleDeg = vl->nVal;
@@ -8209,11 +8565,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 ns = *plan[it->second].afterSpline;
                             }
                             if (vl->nVal <= 0.0) return {false, "Spline dimension must be > 0"};
-                            if (pName == "side 1") ns.side1 = vl->nVal * 0.001;
-                            else if (pName == "side 2") ns.side2 = vl->nVal * 0.001;
-                            else if (pName == "diameter") ns.diameter = vl->nVal * 0.001;
+                            if (pName == "side 1") { ns.side1 = vl->nVal * 0.001; ns.exactSide1.record(vl->nVal, ns.side1); }
+                            else if (pName == "side 2") { ns.side2 = vl->nVal * 0.001; ns.exactSide2.record(vl->nVal, ns.side2); }
+                            else if (pName == "diameter") { ns.diameter = vl->nVal * 0.001; ns.exactDiameter.record(vl->nVal, ns.diameter); }
                             else if (pName == "turns") ns.turns = vl->nVal;
-                            else if (pName == "pitch") ns.pitch = vl->nVal * 0.001;
+                            else if (pName == "pitch") { ns.pitch = vl->nVal * 0.001; ns.exactPitch.record(vl->nVal, ns.pitch); }
                             else return {false, "Unknown spline parameter: " + pName};
                             pw.afterSpline = ns;
                         } else if (const auto* exP = scene.extrudeParams(eid)) {
@@ -8303,7 +8659,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (args.contains("numValue")) fe.numVal = readDouble(args, "numValue", 0.0);
             if (const auto* b = CommandBus::getArg<bool>(args, "boolValue")) fe.boolVal = *b;
             if (const auto* s = CommandBus::getArg<std::string>(args, "value")) fe.strVal = *s;
-            if (fe.kind != "number" && fe.kind != "bool" && fe.kind != "string" && fe.kind != "json") {
+            if (fe.kind != "number" && fe.kind != "bool" && fe.kind != "boolean" && fe.kind != "string" && fe.kind != "json") {
                 return {false, "Unsupported FrameField kind"};
             }
             if (!std::isfinite(fe.numVal)) return {false, "FrameField number must be finite"};

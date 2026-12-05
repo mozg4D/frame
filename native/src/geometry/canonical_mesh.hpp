@@ -72,8 +72,8 @@ struct GpuMeshDesc {
     u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 29 = CurvMask; bit 30 = AuthoredUv; bit 31 = ClosedSolid
     u32 matTableBase        = 0; // Offset into global meshMaterialTable[] (maps 1-based triMatSlot -> global materialId)
     u32 matTableCount       = 0; // Number of entries in meshMaterialTable[] for this mesh
-    u32 pad0                = 0;
-    u32 pad1                = 0;
+    f32 curvBendInvMax      = 0.0f; // 1 / 95th-percentile local Bend curvature (matches Web 256-bin log2 histogram)
+    f32 curvGaussInvMax     = 0.0f; // 1 / 95th-percentile local Gaussian sqrt(|K|) curvature
 };
 static_assert(sizeof(GpuMeshDesc) == 48);
 
@@ -121,6 +121,9 @@ struct MeshletizedMesh {
     bool                    hasAuthoredUv     = false;
     bool                    hasCurvatureMask  = false;
     bool                    hasSoftWeights    = false;
+    f32                     curvBendInvMax    = 0.0f;
+    f32                     curvGaussInvMax   = 0.0f;
+    u64                     indicesHash       = 0;
 
     u32 resolveCanonicalTriangle(u32 localMeshlet, u32 localTri) const {
         if (localMeshlet >= lod0MeshletCount || localMeshlet >= meshlets.size()) return kInvalidU32;

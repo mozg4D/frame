@@ -825,7 +825,9 @@ std::vector<u8> Dx12Context::loadShaderBinary(const std::filesystem::path& path)
     if (readEmbeddedFile(key, embedded) && !embedded.empty()) {
         return embedded;
     }
-    std::fprintf(stderr, "[DX12] Failed to open shader binary (disk & embedded): %s\n", path.string().c_str());
+    const auto u8p = path.u8string();
+    std::fprintf(stderr, "[DX12] Failed to open shader binary (disk & embedded): %.*s\n",
+                 static_cast<int>(u8p.size()), reinterpret_cast<const char*>(u8p.data()));
     std::abort();
 }
 
