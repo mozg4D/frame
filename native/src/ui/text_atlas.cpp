@@ -215,6 +215,19 @@ const GlyphInfo& DirectWriteTextAtlas::getGlyph(u32 codepoint, FontKind font, u3
     return cache_.emplace(key, g).first->second;
 }
 
+f32 DirectWriteTextAtlas::baselineOffsetPx(FontKind font, f32 sizePx) const {
+    const f32 clamped = std::clamp(sizePx, 8.0f, 72.0f);
+    const f32 lineH   = lineHeightPx(clamped);
+    IDWriteFontFace* face = (font == FontKind::Mono && fontMono_) ? fontMono_.Get() : fontSans_.Get();
+    if (!face) return std::round(clamped * 0.86f);
+    DWRITE_FONT_METRICS fm{};
+    face->GetMetrics(&fm);
+    const f32 scale     = clamped / static_cast<f32>(std::max<UINT16>(fm.designUnitsPerEm, 1u));
+    const f32 ascentPx  = static_cast<f32>(fm.ascent) * scale;
+    const f32 descentPx = static_cast<f32>(fm.descent) * scale;
+    return std::round((lineH - (ascentPx + descentPx)) * 0.5f + ascentPx);
+}
+
 Vec2f DirectWriteTextAtlas::measureUtf8(std::string_view utf8, FontKind font, f32 sizePx) {
     const u32 sz = static_cast<u32>(std::lround(std::clamp(sizePx, 8.0f, 72.0f)));
     f32 w = 0.0f;
@@ -225,7 +238,7 @@ Vec2f DirectWriteTextAtlas::measureUtf8(std::string_view utf8, FontKind font, f3
         const GlyphInfo& g = getGlyph(cp, font, sz);
         w += g.advanceX;
     }
-    return {w, static_cast<f32>(sz) * 1.32f};
+    return {w, lineHeightPx(static_cast<f32>(sz))};
 }
 
 void DirectWriteTextAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {

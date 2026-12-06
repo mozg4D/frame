@@ -3,6 +3,7 @@
 #include "geometry/frame_parametric.hpp"
 #include "geometry/procedural_plants.hpp"
 #include "geometry/spline_edit.hpp"
+#include "scene/viewport_camera.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -31,6 +32,25 @@ std::string commandJsonString(std::string_view text) {
     }
     result.push_back('"');
     return result;
+}
+
+// Match index.html splineCreationFrame() / splineCreationPivot() for Native ViewKind:
+// 0=Perspective (XZ + compensating pivot), 1=Top (XZ), 2=Front (YZ), 3=Right (XY).
+void splineCreationFrameAndPivot(u32 viewKindRaw, Mat4d& outLocal, Mat4d& outPivot) {
+    outLocal = Mat4d::identity();
+    outPivot = Mat4d::identity();
+    if (viewKindRaw == 2u) {
+        // Front (+X view, YZ plane): col0=(0,0,-1), col1=(0,1,0), col2=(1,0,0)
+        outLocal.m[0] = 0.0; outLocal.m[2] = -1.0;
+        outLocal.m[8] = 1.0; outLocal.m[10] = 0.0;
+    } else if (viewKindRaw != 3u) {
+        // Perspective (0) & Top (1) -> XZ plane: col0=(1,0,0), col1=(0,0,1), col2=(0,-1,0)
+        outLocal.m[5] = 0.0; outLocal.m[6]  = 1.0;
+        outLocal.m[9] = -1.0; outLocal.m[10] = 0.0;
+        if (viewKindRaw == 0u) {
+            outPivot = Mat4d::inverseAffine(outLocal);
+        }
+    }
 }
 
 // Admission-time formula validation is pure: it never changes the scene, widget
@@ -661,9 +681,27 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.autoPivot", "Auto-set local pivot to farthest bounds corner without moving geometry", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
-            if (!scene.autoPivotSelected(true)) return {false, "No selection for Auto Pivot"};
+        {"scene.autoPivot", "Auto-set local pivot to farthest bounds corner from camera without moving geometry",
+         {{"eye", ArgType::Vec3d, false}}},
+        [&scene, meshes, getActiveCam = viewport.getActive](const CommandArgs& args) -> CommandResult {
+            Vec3d eyeW{};
+            bool hasEye = false;
+            if (const auto* e = CommandBus::getArg<Vec3d>(args, "eye")) {
+                eyeW = *e;
+                hasEye = true;
+            } else if (getActiveCam) {
+                ViewportCamera cam;
+                u32 vw = 0, vh = 0;
+                if (getActiveCam(cam, vw, vh)) {
+                    eyeW = cam.positionWorld();
+                    hasEye = true;
+                }
+            }
+            const std::span<const CanonicalMesh> meshSpan =
+                meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
+            if (!scene.autoPivotSelected(true, hasEye ? &eyeW : nullptr, meshSpan)) {
+                return {false, "No selection for Auto Pivot"};
+            }
             return {true, "Auto Pivot updated"};
         });
 
@@ -999,9 +1037,10 @@ void registerCoreSceneCommands(CommandBus& bus,
     // -------------------------------------------------------------------------
     bus.registerCommand(
         {"spline.create", "Create an editable cubic Bezier spline (circle/square/ngon/helix/latheProfile/arc/hole/patch)",
-         {{"kind", ArgType::String, false}}},
+         {{"kind", ArgType::String, false}, {"viewKind", ArgType::UInt32, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const std::string kind = CommandBus::getArg<std::string>(args, "kind") ? *CommandBus::getArg<std::string>(args, "kind") : "circle";
+            const u32 viewKindRaw = CommandBus::getArg<u32>(args, "viewKind") ? *CommandBus::getArg<u32>(args, "viewKind") : 0u;
             EntityCreateDesc d{};
             d.kind = EntityKind::Spline;
             if (kind == "square") {
@@ -1030,6 +1069,9 @@ void registerCoreSceneCommands(CommandBus& bus,
             } else {
                 d.name = "CircleSpline";
                 d.splineData.cage = spline_edit::makeCircleSpline(0.9, 2);
+            }
+            if (kind != "patch") {
+                splineCreationFrameAndPivot(viewKindRaw, d.local, d.pivot);
             }
             d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
             d.colorRgba8  = packRgba8(102, 208, 248, 255);
@@ -1152,6 +1194,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.kind = EntityKind::Sweep;
             d.sweepParams.twistDeg = readDouble(args, "twistDeg", 0.0);
             d.sweepParams.scaleEnd = std::clamp(readDouble(args, "scaleEnd", 1.0), 0.05, 10.0);
+            d.sweepParams.parallelMovement = true;
             d.colorRgba8 = packRgba8(122, 186, 246, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId swId = scene.createEntity(d);
@@ -1312,54 +1355,56 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.kind = EntityKind::ParamSolid;
             auto& ps = d.paramSolidDesc;
             ps.unitScale = 0.001;
+            ps.approxAngleDeg = 10.0;
             if (t == "cube") {
                 ps.shape = SplineShapeType::Cube;
-                ps.sizeX = std::max(readDouble(args, "sizeX", 1.0), 1e-4);
-                ps.sizeY = std::max(readDouble(args, "sizeY", 1.0), 1e-4);
-                ps.sizeZ = std::max(readDouble(args, "sizeZ", 1.0), 1e-4);
+                ps.sizeX = std::max(readDouble(args, "sizeX", 0.1), 1e-4);
+                ps.sizeY = std::max(readDouble(args, "sizeY", 0.1), 1e-4);
+                ps.sizeZ = std::max(readDouble(args, "sizeZ", 0.1), 1e-4);
                 d.name = "Cube";
             } else if (t == "cylinder") {
                 ps.shape = SplineShapeType::Cylinder;
-                ps.diameter = std::max(readDouble(args, "diameter", 1.0), 1e-4);
-                ps.height   = std::max(readDouble(args, "height", 1.0), 1e-4);
+                ps.diameter = std::max(readDouble(args, "diameter", 0.1), 1e-4);
+                ps.height   = std::max(readDouble(args, "height", 0.1), 1e-4);
                 d.name = "Cylinder";
             } else if (t == "tube") {
                 ps.shape = SplineShapeType::Tube;
-                ps.outerDiameter = std::max(readDouble(args, "outerDiameter", 1.0), 1e-4);
-                ps.innerDiameter = std::clamp(readDouble(args, "innerDiameter", 0.55), 1e-4, ps.outerDiameter * 0.98);
-                ps.height        = std::max(readDouble(args, "height", 1.0), 1e-4);
+                ps.outerDiameter = std::max(readDouble(args, "outerDiameter", 0.1), 1e-4);
+                ps.innerDiameter = std::clamp(readDouble(args, "innerDiameter", 0.05), 1e-4, ps.outerDiameter * 0.98);
+                ps.height        = std::max(readDouble(args, "height", 0.1), 1e-4);
                 d.name = "Tube";
             } else if (t == "sphere") {
                 ps.shape = SplineShapeType::Sphere;
-                ps.diameter = std::max(readDouble(args, "diameter", 1.0), 1e-4);
+                ps.diameter = std::max(readDouble(args, "diameter", 0.1), 1e-4);
                 d.name = "Sphere";
             } else if (t == "capsule") {
                 ps.shape = SplineShapeType::Capsule;
-                ps.diameter    = std::max(readDouble(args, "diameter", 0.6), 1e-4);
-                ps.height      = std::max(readDouble(args, "height", 0.8), 1e-4);
+                ps.diameter    = std::max(readDouble(args, "diameter", 0.1), 1e-4);
+                ps.height      = std::max(readDouble(args, "height", 0.1), 1e-4);
                 ps.totalHeight = ps.height + ps.diameter;
                 d.name = "Capsule";
             } else if (t == "nut" || t == "washer" || t == "bolt") {
-                ps.unitScale = 0.01; // 10x visual scale in meter viewport unless specified
-                ps.hardwareSize = CommandBus::getArg<std::string>(args, "hardwareSize") ? *CommandBus::getArg<std::string>(args, "hardwareSize") : "M8";
+                ps.approxAngleDeg = 20.0;
+                ps.hardwareSize = CommandBus::getArg<std::string>(args, "hardwareSize") ? *CommandBus::getArg<std::string>(args, "hardwareSize") : "M6";
                 if (t == "nut") {
                     ps.shape = SplineShapeType::Nut;
                     ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "regular";
-                    d.name = "Nut_" + ps.hardwareSize;
+                    d.name = "Nut";
                 } else if (t == "washer") {
                     ps.shape = SplineShapeType::Washer;
                     ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "DIN 125";
-                    d.name = "Washer_" + ps.hardwareSize;
+                    d.name = "Washer";
                 } else {
                     ps.shape = SplineShapeType::Bolt;
                     ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "DIN 912";
-                    ps.boltLength   = std::max(readDouble(args, "boltLength", 0.25), 1e-3);
-                    d.name = "Bolt_" + ps.hardwareSize;
+                    ps.boltLength   = std::max(readDouble(args, "boltLength", 0.02), 1e-3);
+                    d.name = "Bolt";
                 }
             } else {
                 return {false, "Unknown parametric solid type: " + t};
             }
-            d.colorRgba8 = packRgba8(112, 194, 246, 255);
+            d.materialId = kInvalidU32;
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             scene.markCadDirty();
             return {true, "Created " + d.name, id};
@@ -1367,58 +1412,62 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(
         {"param.createSpline", "Create a live parametric spline (square/circle/polyhedron/text/helix/gear/pulley)",
-         {{"type", ArgType::String, true},
+         {{"type", ArgType::String, true}, {"viewKind", ArgType::UInt32, false},
           {"text", ArgType::String, false}, {"teeth", ArgType::UInt32, false}, {"faces", ArgType::UInt32, false},
           {"diameter", ArgType::Double, false}, {"module", ArgType::Double, false}, {"turns", ArgType::Double, false},
           {"pitch", ArgType::Double, false}, {"profile", ArgType::String, false}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             std::string t = *CommandBus::getArg<std::string>(args, "type");
             for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const u32 viewKindRaw = CommandBus::getArg<u32>(args, "viewKind") ? *CommandBus::getArg<u32>(args, "viewKind") : 0u;
             EntityCreateDesc d{};
             d.kind = EntityKind::ParamSpline;
             auto& ps = d.paramSplineDesc;
-            ps.unitScale = 0.01;
+            ps.unitScale = 0.001;
+            ps.approxAngleDeg = 10.0;
             if (t == "square") {
                 ps.shape = SplineShapeType::Square;
-                ps.side1 = std::max(readDouble(args, "diameter", 1.2), 1e-4);
+                ps.side1 = std::max(readDouble(args, "diameter", 0.1), 1e-4);
                 ps.side2 = ps.side1;
-                d.name = "ParamSquare";
+                d.name = "Square";
             } else if (t == "circle") {
                 ps.shape = SplineShapeType::Circle;
-                ps.diameter = std::max(readDouble(args, "diameter", 1.2), 1e-4);
-                d.name = "ParamCircle";
+                ps.diameter = std::max(readDouble(args, "diameter", 0.1), 1e-4);
+                d.name = "Circle";
             } else if (t == "polyhedron" || t == "ngon") {
                 ps.shape = SplineShapeType::Polyhedron;
                 ps.faces = CommandBus::getArg<u32>(args, "faces") ? std::clamp(*CommandBus::getArg<u32>(args, "faces"), 3u, 64u) : 6u;
-                ps.diameter = std::max(readDouble(args, "diameter", 1.2), 1e-4);
+                ps.diameter = std::max(readDouble(args, "diameter", 0.1), 1e-4);
                 d.name = "Polyhedron";
             } else if (t == "text") {
                 ps.shape = SplineShapeType::Text;
-                ps.text = CommandBus::getArg<std::string>(args, "text") ? *CommandBus::getArg<std::string>(args, "text") : "FRAME";
-                ps.textHeight = std::max(readDouble(args, "diameter", 0.65), 1e-3);
-                d.name = "Text_" + ps.text;
+                ps.text = CommandBus::getArg<std::string>(args, "text") ? *CommandBus::getArg<std::string>(args, "text") : "Text";
+                ps.textHeight = std::max(readDouble(args, "diameter", 0.1), 1e-3);
+                d.name = "Text";
             } else if (t == "helix") {
                 ps.shape = SplineShapeType::Helix;
-                ps.startDiameter = std::max(readDouble(args, "diameter", 1.0), 1e-3);
+                ps.startDiameter = std::max(readDouble(args, "diameter", 0.02), 1e-4);
                 ps.endDiameter   = ps.startDiameter;
-                ps.pitch         = std::max(readDouble(args, "pitch", 0.35), 1e-3);
-                ps.turns         = std::clamp(readDouble(args, "turns", 4.0), 0.25, 64.0);
-                d.name = "ParamHelix";
+                ps.pitch         = std::max(readDouble(args, "pitch", 0.01), 0.0);
+                ps.turns         = std::clamp(readDouble(args, "turns", 5.0), 0.001, 256.0);
+                d.name = "Helix";
             } else if (t == "gear") {
                 ps.shape = SplineShapeType::Gear;
-                ps.teeth        = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 6u, 128u) : 18u;
-                ps.moduleMm     = std::clamp(readDouble(args, "module", 4.0), 0.2, 50.0);
-                ps.boreDiameter = 0.18;
-                d.name = "Gear_" + std::to_string(ps.teeth) + "T";
+                ps.teeth        = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 4u, 200u) : 20u;
+                ps.moduleMm     = std::clamp(readDouble(args, "module", 2.0), 0.05, 100.0);
+                ps.boreDiameter = 0.005;
+                d.name = "Gear";
             } else if (t == "pulley") {
                 ps.shape = SplineShapeType::Pulley;
-                ps.teeth         = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 8u, 128u) : 20u;
+                ps.teeth         = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 8u, 200u) : 20u;
                 ps.pulleyProfile = CommandBus::getArg<std::string>(args, "profile") ? *CommandBus::getArg<std::string>(args, "profile") : "GT2";
-                ps.boreDiameter  = 0.14;
-                d.name = "Pulley_" + ps.pulleyProfile;
+                ps.boreDiameter  = 0.005;
+                d.name = "Pulley";
             } else {
                 return {false, "Unknown parametric spline type: " + t};
             }
+            splineCreationFrameAndPivot(viewKindRaw, d.local, d.pivot);
+            d.materialId = kInvalidU32;
             d.colorRgba8 = packRgba8(96, 224, 248, 255);
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             scene.markCadDirty();

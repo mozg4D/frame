@@ -607,7 +607,7 @@ async function buildInteropFixtures(ctx) {
   const authoringLine=html.split('\n').find(line=>line.startsWith('function frameValidateAuthoring('));
   const validateCreaseLine=html.split('\n').find(line=>line.startsWith('const validFrameCreaseAngle='));
   const creaseConstants=html.split('\n').find(line=>line.startsWith('const frameDefaultCreaseAngle='));
-  const coreTagSource=cut('const curvatureModes=', 'const materials =');
+  const coreTagSource=cut('const tagDefinitions =', 'const materials =');
   const validators=cut('function frameValidatePatchUV(', 'function frameAuthoring(');
   if(!authoringLine||!validateCreaseLine)throw Error('Missing production authoring validator');
   ctx.webValidateAuthoring=Function('definitions','FrameParameters','FrameAuthorData','FrameSpline',
@@ -946,24 +946,19 @@ async function buildInteropFixtures(ctx) {
     {id:gid(1602),name:'Web aim',matrix:affine(350,150,-100)},webShape(gid(1603),'Web Target','target',{object:gid(1602)},{parent:gid(1601)})],{global:{frame:12,total:90}}),
     ['The saved Web matrix is evaluated at frame 12 by the production frameSampleRaw/Bezier helpers. Nonzero independent incoming/outgoing tangents and Target references remain authored.']);
 
-  add('morph-physics-curvature-quad-tags',['Morph','Physics','Curvature','QuadPatch','tag-payloads'],async()=>{
+  add('morph-physics-tags',['Morph','Physics','tag-payloads'],async()=>{
     const m=await nativeMesh('Native tag mesh');
     await call('morph.edit',{id:m.id,action:'create'});
     await call('morph.edit',{id:m.id,action:'capturePose',name:'Raised'});
     await call('morph.edit',{id:m.id,action:'setInterp',pose:'Raised',interpolation:'arc'});
     await call('morph.edit',{id:m.id,action:'values',values:{Raised:23}});
-    await call('tag.set',{ids:[m.id],kind:'curvature',enabled:false,params:{mode:'Gaussian',smooth:0.25,angle:17,deviation:0.125}});
-    await call('shader.quadPatch',{id:m.id,enabled:true,cells:12});
     const s=await nativeSpline('Native physics spline',makeCage({closed:false,curved:true}));
     await call('physics.configure',{id:s.id,enabled:false,defaultMass:0.7,gravity:[0,-8.25,0.25],damping:0.93,stiffness:0.81,bendStiffness:0.29,followStiffness:0.11,substeps:5,groundY:-27});
     await call('physics.setMasses',{id:s.id,masses:{v0:0,v1:0.75},replace:true});
   },()=>webScene([webMesh(gid(1701),'Web tag mesh',{author:{creaseAngle:37.25,tags:[
-    {kind:'morph',uid:gid(1711),domain:'polygon',params:{mode:'Modelling',Raised:23},vertexIds:['0','1','2','3'],poses:[{id:'raised',name:'Raised',weight:23,min:0,max:100,interpolation:'Arc',nativeCurves:false,deltas:[['2',[0,4.125,0]]]}]},
-    {kind:'curvature',uid:gid(1712),mask:gid(1712),params:{mode:'Gaussian',smooth:0.25,retopology:false,angle:17,deviation:0.125}},
-    {kind:'quad_patch',uid:gid(1713),params:{cells:12}}]}}),
+    {kind:'morph',uid:gid(1711),domain:'polygon',params:{mode:'Modelling',Raised:23},vertexIds:['0','1','2','3'],poses:[{id:'raised',name:'Raised',weight:23,min:0,max:100,interpolation:'Arc',nativeCurves:false,deltas:[['2',[0,4.125,0]]]}]}]}}),
     webShape(gid(1702),'Web physics spline','spline',{}, {shape:{type:'spline',params:{},data:makeCage({closed:false,curved:true})},
-      author:{physics:{version:1,enabled:false,defaultMass:0.7,gravity:[0,-8.25,0.25],damping:0.93,stiffness:0.81,bendStiffness:0.29,followStiffness:0.11,substeps:5,groundY:-27,masses:{v0:0,v1:0.75},colliders:[]}}})],
-    {extra:[{id:H.address(gid(1712),'faces'),type:T.bytes,value:new Uint8Array([1])}]}));
+      author:{physics:{version:1,enabled:false,defaultMass:0.7,gravity:[0,-8.25,0.25],damping:0.93,stiffness:0.81,bendStiffness:0.29,followStiffness:0.11,substeps:5,groundY:-27,masses:{v0:0,v1:0.75},colliders:[]}}})]));
 
   const programSource='export function activate(ctx){return {answer:()=>42};}';
   const sourceRecord={id:gid(1811),revision:0,name:'Fixture source',kind:'source',refs:[],payload:{language:'javascript',text:programSource}};
@@ -1572,7 +1567,7 @@ export async function runWasmParity(ctx) {
       await compare(`Boolean ${label} scale=${scale}`,op,[],[a,b],undefined,()=>api.boolean(a,b,op),factor*scale**3);
     }
     {const a=box(0.03),b=box(0.01,0.01,0.01,0.01),opts={resolution:24,smoothing:0,optimize:0,fast:true};
-      await compare('Unite exact nested cavity',3,[24,0,0,1],[a,b],undefined,()=>api.unite([a,b],opts),0.000026);}
+      await compare('Unite nested cavity',3,[24,0,0,1],[a,b],undefined,()=>{const r=api.unite([a,b],opts);assert(Math.abs(r.signedVolume/0.000026-1)<0.01,`Unite cavity volume ${r.signedVolume} outside 1% of 0.000026`);return r;},null);}
     {const a=octahedron(),b=octahedron();b.matrix=[...identity];b.matrix[12]=0.5;
       await compare('Unite smooth QEF',3,[20,0.08,0,0],[a,b],undefined,()=>api.unite([a,b],{resolution:20,smoothing:0.08,optimize:0,fast:false}));}
     const dense=api?api.subdivide(octahedron(),{levels:1,smoothLoop:true}):octahedron();

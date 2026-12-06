@@ -92,7 +92,8 @@ void UiRenderer::beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale
 }
 
 void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusPx,
-                          u32 borderRgba8, f32 borderWidthPx) {
+                          u32 borderRgba8, f32 borderWidthPx,
+                          bool topOnlyRadius, u32 borderTopRgba8, f32 borderTopWidthPx) {
     if (quads_.size() >= kMaxQuads) return;
     GpuUiQuad q{};
     q.rectPx        = rectPx;
@@ -102,7 +103,9 @@ void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusP
     q.borderRgba8   = borderRgba8;
     q.radiusPx      = radiusPx;
     q.borderWidthPx = borderWidthPx;
-    q.kindAndTex    = 0u;
+    q.kindAndTex    = topOnlyRadius ? 0x100u : 0u;
+    q.pad0          = borderTopRgba8;
+    std::memcpy(&q.pad1, &borderTopWidthPx, sizeof(f32));
     quads_.push_back(q);
 }
 
@@ -171,7 +174,7 @@ void UiRenderer::pushHslGradient(Vec4f rectPx, Vec4f clipPx, f32 hDeg, f32 sPct,
     quads_.push_back(q);
 }
 
-void UiRenderer::pushMaterialSphere(Vec4f rectPx, Vec4f clipPx, const MaterialRecord& mat, u32 albedoSrv) {
+void UiRenderer::pushMaterialSphere(Vec4f rectPx, Vec4f clipPx, const MaterialRecord& mat, u32 albedoSrv, bool darkPreviewBg) {
     if (quads_.size() >= kMaxQuads) return;
     const u32 r8 = static_cast<u32>(std::clamp(std::lround(mat.rough * 2.55), 0l, 255l));
     const u32 m8 = static_cast<u32>(std::clamp(std::lround(mat.metal * 2.55), 0l, 255l));
@@ -184,7 +187,7 @@ void UiRenderer::pushMaterialSphere(Vec4f rectPx, Vec4f clipPx, const MaterialRe
     q.uvRect     = {static_cast<f32>(mat.h), static_cast<f32>(mat.s), static_cast<f32>(mat.l), static_cast<f32>(mat.opac)};
     q.clipRectPx = clipPx;
     q.colorRgba8 = 0xFFFFFFFFu;
-    q.kindAndTex = 7u;
+    q.kindAndTex = 7u | (darkPreviewBg ? 0x100u : 0u);
     q.pad0       = r8 | (m8 << 8u) | (e8 << 16u) | (s8 << 24u);
     std::memcpy(&q.pad1, &iorF, sizeof(f32));
     q.pad2       = albedoSrv;
@@ -231,7 +234,7 @@ void UiRenderer::pushTriangle(Vec2f aPx, Vec2f bPx, Vec2f cPx, Vec4f clipPx, u32
 void UiRenderer::pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
                           FontKind font, f32 sizePx, u32 colorRgba8) {
     const u32 szInt = static_cast<u32>(std::lround(std::clamp(sizePx, 8.0f, 72.0f)));
-    const f32 baselineY = std::floor(yPx + static_cast<f32>(szInt) * 0.92f);
+    const f32 baselineY = std::floor(yPx + textAtlas_.baselineOffsetPx(font, static_cast<f32>(szInt)));
     f32 penX = std::floor(xPx);
 
     size_t pos = 0;

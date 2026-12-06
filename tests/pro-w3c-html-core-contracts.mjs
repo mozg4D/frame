@@ -1492,7 +1492,7 @@ function gestureRenderChecks() {
     assert.match(line('          @fragment fn wireSurfaceFS('), /input\.triangleID,fragmentSurfacePlane\(input\.viewPosition\)/);
     assert.match(line('    function classifiedSurfaceWire('), /mesh\.parts\.some/);
     const lines = take('    function drawNativeSurfaceLines(', '    // Only the edited meshes change');
-    assert.match(lines, /!classifiedSurfaceWire\(lineMesh\)/);
+    assert.match(lines, /!classifiedSurfaceWire\(mesh\)/);
   });
 
   function backgroundFixture() {
@@ -1506,7 +1506,7 @@ function gestureRenderChecks() {
     const encoder = {beginRenderPass(descriptor) {passes.push(descriptor); return {end() {}};}};
     const c = load(line('    function makeWireIDTarget(') + line('    function makeWirePlaneTarget(') +
       nativeFunction('expandTransformTouching', 'restoreTransformBackground') + line('    function clearTransformBackgrounds('), {
-      r, scene, encoder, viewIndex: 0, frameNavigation: null, curvActiveMeshes: new Set(), shadingMode: 'solid-wire',
+      r, scene, encoder, viewIndex: 0, frameNavigation: null, shadingMode: 'solid-wire',
       moving: new Set([scene.meshes[0]]), movingMeshes() {return c.moving;}, materialTransparent: m => !!m.transparent,
       ensureTransformBackground() {}, polygonWire: () => ['solid-wire', 'solid-isoparms', 'render-wire', 'render-isoparms'].includes(c.shadingMode),
       releaseGPU: release, GPUTextureUsage: {RENDER_ATTACHMENT: 1, TEXTURE_BINDING: 2, COPY_SRC: 4},
@@ -1584,7 +1584,6 @@ function gestureRenderChecks() {
       owned, shared, mesh: {buffers: [owned, shared]}, gpuAllocations: new Map([[owned, 64], [shared, 128]]), allocatedBytes: 192,
       scheduleMemoryStats() {}, creasePolicyJobs: new Set(), clearPatchPreview() {calls.push('preview');},
       disposeFastPatch() {calls.push('patch');}, releaseMaterialTable() {calls.push('material');},
-      disposeCurvSource() {}, disposeCurvMesh() {}, disposeQuadPatchSource() {}, disposeQuadPatchMesh() {},
       releaseBorrowed() {calls.push('borrowed');},
     });
     run(c, 'gpuLeases.set(shared,{count:1});disposeMesh(mesh)');

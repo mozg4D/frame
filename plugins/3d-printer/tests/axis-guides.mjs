@@ -24,7 +24,7 @@ export async function axisGuideChecks(page){
         await call('scene.select',{ids:selected?[printer.hash]:[]});
         await call('diagnostics.frame',{frames:3});
         for(const axis of axes){
-          const local=[-500,0,-500],reference=[0,0,0];local[axis]+=264;reference[axis]=397;
+          const local=[0,0,0],reference=[0,0,0];local[axis]+=264;reference[axis]=397;
           const edge=await axisPixel(local.map((v,k)=>v+world[12+k]),axis);
           const guide=await axisPixel(reference,axis);
           const pass=guide.saturation>20&&edge.rgb.every((v,k)=>v===guide.rgb[k]);

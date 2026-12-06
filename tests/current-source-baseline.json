@@ -1,6 +1,6 @@
 {
   "format": "frame-current-source-baseline-v1",
-  "version": "2026 06 dec 01:15",
+  "version": "2026 06 dec 11:30",
   "scope": "Exact actual release bytes only. Source-binding checks do not replace native behavioral/GPU qualification.",
   "scopes": {
     "thermal-ui": [
@@ -434,10 +434,7 @@
       "tests/scenes/hgr15-normal-bug.hash",
       "tests/scenes/nema23-normals.hash",
       ".gitattributes",
-      "tests/polygon-crease-angle-browser.mjs",
-      "tests/curvature-prediction-browser.mjs",
-      "tests/curvature-prediction-fixtures.mjs",
-      "tests/curvature-prediction.mjs"
+      "tests/polygon-crease-angle-browser.mjs"
     ],
     "plain-polygon-lines": [
       "index.html",
@@ -509,19 +506,12 @@
       "tools/unite-field.h",
       "tools/unite-quality.h",
       "tools/unite-regions.h",
-      "tools/unite-planes.h",
-      "tools/unite-perimeter.h",
-      "tools/unite-field-outlines.h",
-      "tools/unite-rims.h",
-      "tools/unite-box-outlines.h",
-      "tools/unite-facets.h",
       "tools/vendor/earcut/earcut.hpp",
       "tools/vendor/earcut/LICENSE",
       "tools/build-unite.mjs",
       "tests/unite-generator.mjs",
       "tests/unite-deviation.mjs",
       "tests/unite-regions.mjs",
-      "tests/unite-facets.mjs",
       "tests/file-controls.mjs",
       "tests/run.mjs"
     ],
@@ -556,11 +546,11 @@
   "files": {
     "frame-sw.js": {
       "bytes": 6021,
-      "sha256": "15678700c3187cc99cae80c4cc816f7d81c51ec322409ffd0cb979fb71ca36f5"
+      "sha256": "a30ee6f1961f17caa2dfe46b895759a74c34f846f4bf140eb558941dd47a1f8b"
     },
     "index.html": {
-      "bytes": 4887643,
-      "sha256": "173f6c8c1fed4caf1232a45ab3da8db71a38b49c3cbe45390574b1a9ced74504"
+      "bytes": 4404385,
+      "sha256": "a7867eb3c33af172e6f7af4cf93cdafa88212bff4ac7854b56344d75ce51b664"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -619,8 +609,8 @@
       "sha256": "c700170ff25b7726ae819ea4b4d8b99c4f54832ec9caf1e233893a31307d61a3"
     },
     "tests/scene-control-data-review.mjs": {
-      "bytes": 50347,
-      "sha256": "b4e7c61bce630c22f6f8ec2c9c6c30d482666abe9aea7ea9a4c1bbaa4e93fc61"
+      "bytes": 50239,
+      "sha256": "e81e98d36a56cc8a005da0e192bd728928d0d13cc63fc34fd1b7681de036036e"
     },
     "tests/scene-control-data.mjs": {
       "bytes": 20187,
@@ -671,8 +661,8 @@
       "sha256": "b518de7bf34bd8e71014f752ae2960b574cf3faf0184e10f6f825b74077038fe"
     },
     "tests/viewport-pointer-priority.mjs": {
-      "bytes": 5786,
-      "sha256": "66c0f14c52d9ebc0b37705d39b2c3f74fb4310e84dbddb75210b58187a696d8c"
+      "bytes": 5772,
+      "sha256": "408a26f13bcff1c30266168bdbd18e8d076749fd344f16a4a0d127ed87ab74da"
     },
     "plugins/atomic/plugin.js": {
       "bytes": 3917443,
@@ -751,8 +741,8 @@
       "sha256": "bbb74bf7e6cc52974603a9e97f405b22b287fa6e5d3c5d1d82b46f3f6620118f"
     },
     "package.json": {
-      "bytes": 11044,
-      "sha256": "d3b0aeff0a0ff78da18189c83af3ee2a1a1094b0bb53385aa1a7ce9b905a0cdc"
+      "bytes": 10811,
+      "sha256": "34f58962c370a0cc055d7b06e4a1482d9f0164895d132e7dae53465fad02ef46"
     },
     "tests/run.mjs": {
       "bytes": 39712,
@@ -896,7 +886,7 @@
     },
     "tests/texture-dnd-source-contract.json": {
       "bytes": 23716,
-      "sha256": "48ae8281a0f4b6013b861aa5cb1fe132f44b62654c53dde6ad5eab0010134824"
+      "sha256": "031ed3c5129ca51b72751ab8a7aaecefcc73672c1bb0e6b9c83b6244ba790645"
     },
     "tests/texture-slot-drag-browser.mjs": {
       "bytes": 24469,
@@ -999,8 +989,8 @@
       "sha256": "3d8d092c34cf34ff20bf8dd60ec526042b6f23b62c846c3b5c34ec99efe3b3e9"
     },
     "plugins/3d-printer/plugin.js": {
-      "bytes": 93213,
-      "sha256": "25f9678e88757510b517a39aa3e2ac06a37b42e6cfb2b63da4689bc03c8106b8"
+      "bytes": 93235,
+      "sha256": "adef8ff289af5c6ba9c1120fed476e95b9676a769e516bac85fe1da5ec72aeee"
     },
     "plugins/mill/plugin.js": {
       "bytes": 266889,
@@ -1127,12 +1117,12 @@
       "sha256": "bd0e9b47be390a6850210841bc95bf2e26874a7103a714781a4f2e9dab289be4"
     },
     "AGENTS.md": {
-      "bytes": 112343,
-      "sha256": "f4821394007ada89c5f0b6d381ae7bcf915a13ac79bfd5ed67856d3c66bd342e"
+      "bytes": 108083,
+      "sha256": "1b331ecb00b25541a0b4dfd96e4fa1b2e39f4434826c30099a8294cc2df9fe0d"
     },
     "plugins/3d-printer/AGENTS.md": {
-      "bytes": 13113,
-      "sha256": "cdea7fcd4653da108f0f4e247dfab31b12994fefe14ae3af37c2e7c2fdc4c7b1"
+      "bytes": 13095,
+      "sha256": "b07979f7b04f211a343c10c16eec42d558783359dac1da88fda386ce3d533399"
     },
     "manifest.webmanifest": {
       "bytes": 1017,
@@ -1327,24 +1317,24 @@
       "sha256": "d4fd9914cfb39ab8ba59635858d93dc505317c1aeabe9df701ee0bf033f2cdc4"
     },
     "tools/build-unite.mjs": {
-      "bytes": 1632,
-      "sha256": "b5f2d7bc635be7f0799b515b131f284c08a056666c5710d84d9957a8e5fb633d"
+      "bytes": 1592,
+      "sha256": "a837a0347029a1de803498a6a8a8fdf54105454c1a01fad8e476646a05d0abb6"
     },
     "tools/unite-kernel.cpp": {
-      "bytes": 22724,
-      "sha256": "ab68a2a61561b76d2d614db80a166953e5fab056360f52ee212be3abac0c9a42"
+      "bytes": 22451,
+      "sha256": "07489709a8b049ff8cc41c15e7319b3913e9a9c479a2122266d43e055d7067c1"
     },
     "tests/unite-generator.mjs": {
-      "bytes": 38024,
-      "sha256": "9f044f9d87fcccbcc63a837256564732f1a4e7282a2a79402cd5660b5bd86d07"
+      "bytes": 37976,
+      "sha256": "26c40cd69c3ec72f319dbf5ec51d64f0d35c9881cf98ecaecb33f222ff63d90e"
     },
     "tools/unite-surface.h": {
       "bytes": 4443,
       "sha256": "1118586bcc6a8617763a6270f500389f09adff9504945a82adc40979b65d8628"
     },
     "tools/unite-contour.h": {
-      "bytes": 26081,
-      "sha256": "2141ccd2f30e39d7e623a5c6eb41eaa1cb928ccccb4f345b9b50fc1ceede6523"
+      "bytes": 22660,
+      "sha256": "13bea5803b878f2f8c146332aa81e595768de17a21f42716edf04822c6d02aca"
     },
     "tests/surface-recognition.mjs": {
       "bytes": 26195,
@@ -1363,8 +1353,8 @@
       "sha256": "cf04285018bf105cf55c557ddd99936448cdfda79286f18cba63cc0618260c5a"
     },
     "tools/unite-field.h": {
-      "bytes": 10485,
-      "sha256": "f9b977e5878e2faeaae31f9cd4daace5268bad0ad2ed63173c28e0cc017c239f"
+      "bytes": 9891,
+      "sha256": "8251c59765a415b97511b0ae671731e83055dd322f929584496bfcd39d4e3fb1"
     },
     "tools/unite-quality.h": {
       "bytes": 11074,
@@ -1379,32 +1369,8 @@
       "sha256": "10e3f2a1801c89c025beb76452e54da995a54dcef5382227bb3e8952bba21611"
     },
     "tests/unite-regions.mjs": {
-      "bytes": 10027,
-      "sha256": "835b2bb6be7153ca4a9e6f4825b34f9fd5a4230fd719fefef5467d08460f60d8"
-    },
-    "tools/unite-planes.h": {
-      "bytes": 3385,
-      "sha256": "a73d666c59de918267ac9469fbc952be2e72e3d80e093e08477ac2e539e94884"
-    },
-    "tools/unite-perimeter.h": {
-      "bytes": 11566,
-      "sha256": "c12d99c2dd2ed3f89185aaa134b4290722b0b45b9868321be55efc4662795275"
-    },
-    "tools/unite-field-outlines.h": {
-      "bytes": 10407,
-      "sha256": "3a9560f0adf0495550d78f6852b7bd89df7a567f4da08c11377052f6c2206e20"
-    },
-    "tools/unite-rims.h": {
-      "bytes": 6611,
-      "sha256": "ce1e5297fab5378b98b55b3edcb008eaf490d86e59a1504a85ea260225ce4518"
-    },
-    "tools/unite-box-outlines.h": {
-      "bytes": 3580,
-      "sha256": "8e79464340ea48a7b4c7c162fdfd4e01f051a3a024b08ab65193798e1f0b6fd6"
-    },
-    "tools/unite-facets.h": {
-      "bytes": 8319,
-      "sha256": "635d6ddc8f2ae30720710890aeccdd7260cd492be78e60704723579d738c6a01"
+      "bytes": 9464,
+      "sha256": "1829e6f5e163019e2a98fbd567300eca28fb016e09ec3325d3625de79ad2526d"
     },
     "tools/vendor/earcut/earcut.hpp": {
       "bytes": 25024,
@@ -1414,10 +1380,6 @@
       "bytes": 738,
       "sha256": "828f2aed51b6526881a236758ec9b08cd69928fbfc70346d9d44a0b3a3444fe1"
     },
-    "tests/unite-facets.mjs": {
-      "bytes": 9251,
-      "sha256": "15b44094dd0955f811c5a04e2a89777c4f75cd60eaec03c18b44f80d2d83e3d8"
-    },
     "tests/scene-insertion-browser.mjs": {
       "bytes": 11823,
       "sha256": "275c5c86c43e7b4547502859076fd4d1c29ac9b829537445e03919ed1e330d3d"
@@ -1425,42 +1387,6 @@
     "tests/polygon-crease-angle-browser.mjs": {
       "bytes": 9461,
       "sha256": "ac54133e4faf854c190c23f5a08363366e579fa2bfb0a8dde5aeaf8c27458a76"
-    },
-    "tests/curvature-prediction-browser.mjs": {
-      "bytes": 9689,
-      "sha256": "82e4dfe56f85a28575808abd06ac4ed2a644b855a279b5102ad1c98a507dc321"
-    },
-    "tests/curvature-prediction-fixtures.mjs": {
-      "bytes": 1732,
-      "sha256": "617da2354a99ef5944d68bd17bf454c195cdd72bc09487f0a72efaf72f6c8b9d"
-    },
-    "tests/curvature-prediction.mjs": {
-      "bytes": 6948,
-      "sha256": "60170b57325ac32c9c7dc976aecc2cb417a33394dae9d3e2f6eca876b4c73ea8"
-    },
-    "tests/curvature-native-seams.mjs": {
-      "bytes": 1547,
-      "sha256": "5a6e24c100398dbc221efbf6609de8a5da61666fea1d2d95f2508343ac7d65c2"
-    },
-    "tests/curvature-live-surface-browser.mjs": {
-      "bytes": 7013,
-      "sha256": "48e9d616199197478d4bac062307eabc8e2faeb35251824c2e2d573132938bd8"
-    },
-    "tests/curvature-library-angles-browser.mjs": {
-      "bytes": 8950,
-      "sha256": "3325dc2c8a44a3bf49ebaea7e74ded9decbddf3da3459d38fded5a07034d2f83"
-    },
-    "tests/curvature-single-instance-browser.mjs": {
-      "bytes": 5154,
-      "sha256": "695b337f3bd91cf50b5a7a3d57cb78b0cd634b492397e90f421f2b5c727ee6c1"
-    },
-    "tests/curvature-derived-groups-cpu.mjs": {
-      "bytes": 11547,
-      "sha256": "bd64bf385cdbce6daaf17a110cc901af558ced1712f73125cfc08608a4039e66"
-    },
-    "tests/curvature-derived-groups-browser.mjs": {
-      "bytes": 7790,
-      "sha256": "c37c5042f24e2620ac7a78ae95130a2086da14b57d5f97fb356c497a9e39f971"
     },
     "tests/cloner-copy-capacity-cpu.mjs": {
       "bytes": 4994,
@@ -1471,8 +1397,8 @@
       "sha256": "7eca162f866a657cc39f2f27c18e627730dc7f72c2e1aeadb842a208a67155a5"
     },
     "tests/cloner-warning-dom.mjs": {
-      "bytes": 7117,
-      "sha256": "e8963b084eea834c1ceb06d2a3101ad9246d324cfe240d64c595012deee4ca8e"
+      "bytes": 5751,
+      "sha256": "fda3f8247d8f95c8df0351e88f742ebb503f7163c8444219c568ae7a5c76dea9"
     },
     "tests/cloner-large-counts-browser.mjs": {
       "bytes": 6236,
@@ -1489,14 +1415,6 @@
     "tests/cloner-device-capacity-browser.mjs": {
       "bytes": 5348,
       "sha256": "8e6f3f6790bd2168077064b2896e58f9af4e143ab5f7c1d35a92e99ca4548d92"
-    },
-    "tests/curvature-ordered-shared-cpu.mjs": {
-      "bytes": 9654,
-      "sha256": "70f78366aabd648b5f1a888219b5271ab3f8bc6282f6669b77dcbf2a157a2065"
-    },
-    "tests/curvature-ordered-shared-browser.mjs": {
-      "bytes": 13799,
-      "sha256": "4d0d5a1fa06e72a256ed17b8efa826c06ccd9bc996ed8e6da5ca42e4a8e61830"
     },
     "tests/ai-workflows-browser.mjs": {
       "bytes": 11938,

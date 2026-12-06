@@ -160,6 +160,9 @@ struct ConnectSource {
 // authored UVs, and remapped per-triangle K.faces material palettes.
 bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMesh);
 
+// Returns true if the canonical mesh has at least one open boundary edge (exactly 1 incident triangle).
+bool hasBoundaryHole(const CanonicalMesh& mesh);
+
 // =============================================================================
 // Advanced Frame Core Polygon Tools (Close Hole, Bridge, Loop, Island, Soft Selection, Line Cut, Insert, K.faces Paint)
 // =============================================================================

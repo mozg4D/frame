@@ -134,6 +134,11 @@ u32 canonicalVirtualKey(WPARAM wp, LPARAM lp) {
 }
 } // namespace
 
+bool Win32Window::isQualifyingMiddleClick(f64 elapsedMs, f32 maxDistDip) {
+    return elapsedMs >= 0.0 && elapsedMs <= 350.0 &&
+           maxDistDip <= ((elapsedMs <= 180.0) ? 72.0f : 24.0f);
+}
+
 void Win32Window::initProcessDpiAwareness() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 }
@@ -643,6 +648,13 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
                         const f32 scale = platformMouseGain_ * eppBoost;
                         input_.mouseDeltaX += rx * scale;
                         input_.mouseDeltaY += ry * scale;
+                        if (pointerLocked_ && input_.middleDown) {
+                            middleLockAccumX_ += rx * scale;
+                            middleLockAccumY_ += ry * scale;
+                            middleMaxDistPx_ = std::max(
+                                middleMaxDistPx_,
+                                std::hypot(middleLockAccumX_, middleLockAccumY_));
+                        }
                         if (raw->data.mouse.lLastX != 0 || raw->data.mouse.lLastY != 0) input_.dragged = true;
                     }
                 }
@@ -795,6 +807,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (input_.leftDown || input_.rightDown || input_.middleDown) {
             const f32 dx = nx - input_.pressStartX;
             const f32 dy = ny - input_.pressStartY;
+            if (input_.middleDown && !pointerLocked_) {
+                middleMaxDistPx_ = std::max(middleMaxDistPx_, std::hypot(dx, dy));
+            }
             if (dx * dx + dy * dy > 16.0f) input_.dragged = true;
         }
         return 0;
@@ -901,6 +916,10 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.pressStartY       = static_cast<f32>(GET_Y_LPARAM(lp));
         input_.mouseX            = input_.pressStartX;
         input_.mouseY            = input_.pressStartY;
+        middlePressTimeMs_       = Clock::nowMs();
+        middleMaxDistPx_         = 0.0f;
+        middleLockAccumX_        = 0.0f;
+        middleLockAccumY_        = 0.0f;
         return 0;
 
     case WM_MBUTTONUP: {
@@ -915,7 +934,14 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.mouseInside        = inClient;
         if (!inClient) trackingMouseLeave_ = false;
         input_.middleJustReleased = true;
-        if (input_.middleDown && !input_.dragged) input_.middleClicked = true;
+        const f64 elapsedMs = Clock::nowMs() - middlePressTimeMs_;
+        const f32 finalDistPx = std::max(
+            middleMaxDistPx_,
+            std::hypot(rx - input_.pressStartX, ry - input_.pressStartY));
+        const f32 maxDistDip = finalDistPx / std::max(dpiScale_, 1.0f);
+        if (input_.middleDown && isQualifyingMiddleClick(elapsedMs, maxDistDip)) {
+            input_.middleClicked = true;
+        }
         input_.middleDown = false;
         return 0;
     }

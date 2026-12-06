@@ -87,7 +87,9 @@ void msMeshletEmit(uint gtid : SV_GroupThreadID,
                    OutputPrimitives<VisPrimOutFast, 64> outPrims) {
     ByteAddressBuffer counters = ResourceDescriptorHeap[gPush.countersSrv];
     uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
-    uint totalDraw  = min(counters.Load(drawCntOff), gFrame.counts.y);
+    uint passBase   = (gPush.passIndex == 0u) ? 0u : min(counters.Load(0), gFrame.counts.y);
+    uint maxAvail   = (passBase < gFrame.counts.y) ? (gFrame.counts.y - passBase) : 0u;
+    uint totalDraw  = min(counters.Load(drawCntOff), maxAvail);
     uint itemIdx    = gid.y * kMeshDispatchDimX + gid.x;
     bool validItem  = (itemIdx < totalDraw);
 
@@ -99,7 +101,7 @@ void msMeshletEmit(uint gtid : SV_GroupThreadID,
     StructuredBuffer<uint>            meshletVerts = ResourceDescriptorHeap[gFrame.bindless1.x];
     StructuredBuffer<uint>            meshletTris  = ResourceDescriptorHeap[gFrame.bindless1.y];
 
-    DrawMeshlet     dm   = validItem ? drawList[itemIdx] : drawList[0];
+    DrawMeshlet     dm   = validItem ? drawList[passBase + itemIdx] : drawList[0];
     GpuInstanceData inst = instances[dm.instanceIdx];
     GpuMeshDesc     mesh = meshes[inst.meshIndex];
     GpuMeshlet      ml   = meshlets[mesh.meshletBase + dm.localMeshlet];
@@ -158,7 +160,9 @@ void msMeshletEmitFiltered(uint gtid : SV_GroupThreadID,
                            OutputPrimitives<VisPrimOutFiltered, 64> outPrims) {
     ByteAddressBuffer counters = ResourceDescriptorHeap[gPush.countersSrv];
     uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
-    uint totalDraw  = min(counters.Load(drawCntOff), gFrame.counts.y);
+    uint passBase   = (gPush.passIndex == 0u) ? 0u : min(counters.Load(0), gFrame.counts.y);
+    uint maxAvail   = (passBase < gFrame.counts.y) ? (gFrame.counts.y - passBase) : 0u;
+    uint totalDraw  = min(counters.Load(drawCntOff), maxAvail);
     uint itemIdx    = gid.y * kMeshDispatchDimX + gid.x;
     bool validItem  = (itemIdx < totalDraw);
 
@@ -170,7 +174,7 @@ void msMeshletEmitFiltered(uint gtid : SV_GroupThreadID,
     StructuredBuffer<uint>            meshletVerts = ResourceDescriptorHeap[gFrame.bindless1.x];
     StructuredBuffer<uint>            meshletTris  = ResourceDescriptorHeap[gFrame.bindless1.y];
 
-    DrawMeshlet     dm   = validItem ? drawList[itemIdx] : drawList[0];
+    DrawMeshlet     dm   = validItem ? drawList[passBase + itemIdx] : drawList[0];
     GpuInstanceData inst = instances[dm.instanceIdx];
     GpuMeshDesc     mesh = meshes[inst.meshIndex];
     GpuMeshlet      ml   = meshlets[mesh.meshletBase + dm.localMeshlet];

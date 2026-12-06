@@ -27,7 +27,7 @@ await mkdir(output, {recursive: true});
 
 async function sourceIdentity() {
   const paths = execFileSync('git', ['ls-files', '-co', '--exclude-standard', '-z'], {cwd: root, encoding: 'utf8'})
-    .split('\0').filter(path => /\.(?:html|mjs|js|cpp|hpp|h|slang|cmake|wasm|json|py|yml|yaml|cmd|ps1)$/.test(path) || path.endsWith('CMakeLists.txt'));
+    .split('\0').filter(path => existsSync(join(root, path)) && (/\.(?:html|mjs|js|cpp|hpp|h|slang|cmake|wasm|json|py|yml|yaml|cmd|ps1)$/.test(path) || path.endsWith('CMakeLists.txt')));
   const hashes = {};
   for (const path of [...new Set(paths)].sort()) hashes[path] = createHash('sha256').update(await readFile(join(root, path))).digest('hex');
   return {commit: execFileSync('git', ['rev-parse', 'HEAD'], {cwd: root, encoding: 'utf8'}).trim(),

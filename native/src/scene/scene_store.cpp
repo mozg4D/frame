@@ -748,6 +748,54 @@ u32 SceneStore::findTextureAssetByGuid(Guid128 guid) const {
     return it != assetGuidMap_.end() ? it->second : kInvalidU32;
 }
 
+u32 SceneStore::ensureDefaultMaterial() {
+    if (isDefaultMaterial(0u)) return 0u;
+    MaterialRecord def{};
+    def.uid  = allocateFreshGuid();
+    def.name = "Default";
+    def.h = 0.0; def.s = 0.0; def.l = 50.0;
+    def.emm = 0.0; def.rough = 50.0; def.metal = 0.0;
+    def.opac = 0.0; def.bump = 0.0;
+    def.ior = 1.5; def.sss = 0.0; def.sssRadius = 1.0;
+
+    if (materials_.empty()) {
+        return addMaterial(std::move(def));
+    }
+
+    materials_.insert(materials_.begin(), std::move(def));
+    materialGuidMap_.clear();
+    for (u32 i = 0; i < static_cast<u32>(materials_.size()); ++i) {
+        materialGuidMap_[materials_[i].uid] = i;
+    }
+    for (u32 i = 0; i < count(); ++i) {
+        if (materialIds_[i] != kInvalidU32) {
+            ++materialIds_[i];
+            markDirtySlot(i);
+        }
+    }
+    for (auto& [rawId, tags] : materialTags_) {
+        (void)rawId;
+        for (auto& tg : tags) {
+            if (tg.materialId != kInvalidU32) ++tg.materialId;
+        }
+    }
+    for (auto& [rawId, bind] : plantMatBindings_) {
+        (void)rawId;
+        if (bind.barkMatId != kInvalidU32) ++bind.barkMatId;
+        if (bind.foliageMatId != kInvalidU32) ++bind.foliageMatId;
+    }
+    if (canonicalMeshesMut_) {
+        for (auto& m : *canonicalMeshesMut_) {
+            for (u32& gMid : m.materialPalette) {
+                if (gMid != kInvalidU32) ++gMid;
+            }
+        }
+    }
+    fullGpuUploadPending_ = true;
+    ++materialRevision_;
+    return 0u;
+}
+
 u32 SceneStore::addMaterial(MaterialRecord mat) {
     captureMaterialTextureGuids(mat);
     if (!mat.uid.isValid()) {
@@ -4097,9 +4145,83 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
     return true;
 }
 
-bool SceneStore::autoPivotSelected(bool recordUndo) {
+bool SceneStore::autoPivotSelected(bool recordUndo,
+                                   const Vec3d* cameraEyeWorld,
+                                   std::span<const CanonicalMesh> meshes) {
     const auto roots = selectedRoots();
     if (roots.empty()) return false;
+    if (meshes.empty() && canonicalMeshesMut_) meshes = *canonicalMeshesMut_;
+
+    const EntityId primary = selectedEntity();
+    const bool applySym = (selectedCount() == 1 && activeSymOcc_.active && activeSymOcc_.sourceId == primary);
+
+    Vec3d boxMin{+1e30, +1e30, +1e30};
+    Vec3d boxMax{-1e30, -1e30, -1e30};
+    bool anyPt = false;
+    auto pushPt = [&](Vec3d p) {
+        boxMin.x = std::min(boxMin.x, p.x); boxMin.y = std::min(boxMin.y, p.y); boxMin.z = std::min(boxMin.z, p.z);
+        boxMax.x = std::max(boxMax.x, p.x); boxMax.y = std::max(boxMax.y, p.y); boxMax.z = std::max(boxMax.z, p.z);
+        anyPt = true;
+    };
+
+    for (EntityId root : roots) {
+        for (EntityId nid : subtreeOf(root)) {
+            if (!isAlive(nid)) continue;
+            const u32 ns = handles_.toDense(nid);
+            const Mat4d dispW = applySym
+                                    ? Mat4d::mulAffine(activeSymOcc_.sourceToOcc, worldTransforms_[ns])
+                                    : worldTransforms_[ns];
+            const u32 mi = meshIndices_[ns];
+            if (mi < meshes.size() && !meshes[mi].positions.empty()) {
+                const Aabb3f& b = meshes[mi].bounds;
+                for (int c = 0; c < 8; ++c) {
+                    pushPt(dispW.transformPoint({
+                        (c & 1) ? b.max.x : b.min.x,
+                        (c & 2) ? b.max.y : b.min.y,
+                        (c & 4) ? b.max.z : b.min.z
+                    }));
+                }
+            } else if (const auto* sd = splineData(nid); sd && !sd->cage.vertices.empty()) {
+                for (const auto& v : sd->cage.vertices) pushPt(dispW.transformPoint(v.pos));
+            } else {
+                const auto& ls = localSpheres_[ns];
+                const Vec3d wc = dispW.transformPoint({ls.x, ls.y, ls.z});
+                const f64 wr = static_cast<f64>(ls.r) * dispW.maxAxisScale();
+                if (wr > 1e-6) {
+                    for (int c = 0; c < 8; ++c) {
+                        pushPt({
+                            wc.x + ((c & 1) ? wr : -wr),
+                            wc.y + ((c & 2) ? wr : -wr),
+                            wc.z + ((c & 4) ? wr : -wr)
+                        });
+                    }
+                } else {
+                    pushPt(dispW.translationVec());
+                }
+            }
+        }
+    }
+    if (!anyPt) return false;
+
+    const Vec3d eye = cameraEyeWorld ? *cameraEyeWorld : Vec3d{-7.0710678, 5.0, -7.0710678};
+    Vec3d best = boxMin;
+    f64 bestDistSq = -1.0;
+    for (int mask = 0; mask < 8; ++mask) {
+        const Vec3d corner{
+            (mask & 1) ? boxMax.x : boxMin.x,
+            (mask & 2) ? boxMax.y : boxMin.y,
+            (mask & 4) ? boxMax.z : boxMin.z
+        };
+        const Vec3d diff = corner - eye;
+        const f64 d2 = dot(diff, diff);
+        if (d2 > bestDistSq) {
+            bestDistSq = d2;
+            best = corner;
+        }
+    }
+    if (applySym) {
+        best = Mat4d::inverseAffine(activeSymOcc_.sourceToOcc).transformPoint(best);
+    }
 
     TransformDeltaEntry delta{};
     delta.items.reserve(roots.size());
@@ -4107,26 +4229,18 @@ bool SceneStore::autoPivotSelected(bool recordUndo) {
     for (EntityId id : roots) {
         const u32 slot = handles_.toDense(id);
         const Mat4d beforePivot = localPivots_[slot];
-        const auto& ls = localSpheres_[slot];
-        // Frame contract: Auto Pivot selects farthest corner of local geometry bounds without moving geometry!
-        const Vec3d curP = beforePivot.translationVec();
-        const f64 r = std::max(static_cast<f64>(ls.r), 0.5);
-        const Vec3d corners[2] = {
-            {static_cast<f64>(ls.x) - r, static_cast<f64>(ls.y) - r, static_cast<f64>(ls.z) - r},
-            {static_cast<f64>(ls.x) + r, static_cast<f64>(ls.y) + r, static_cast<f64>(ls.z) + r}
-        };
-        const f64 d0 = length(corners[0] - curP);
-        const f64 d1 = length(corners[1] - curP);
-        const Vec3d chosen = (d0 >= d1) ? corners[0] : corners[1];
-        const Mat4d afterPivot = Mat4d::translation(chosen);
+        Mat4d afterPivot = beforePivot;
+        const Vec3d chosenLocal = Mat4d::inverseAffine(worldTransforms_[slot]).transformPoint(best);
+        afterPivot.m[12] = chosenLocal.x;
+        afterPivot.m[13] = chosenLocal.y;
+        afterPivot.m[14] = chosenLocal.z;
         if (mat4dAlmostEqual(beforePivot, afterPivot)) continue;
 
         setLocalPivot(id, afterPivot);
         delta.items.push_back({id, localTransforms_[slot], localTransforms_[slot], beforePivot, afterPivot, true, guids_[slot]});
     }
 
-    if (delta.items.empty()) return false;
-    if (recordUndo) {
+    if (!delta.items.empty() && recordUndo) {
         HistoryEntry h{};
         h.label = "Auto Pivot";
         h.ops.push_back(std::move(delta));
@@ -5353,18 +5467,21 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         } else if (k == EntityKind::Plant && (flags_[i] & kEntityEnabled)) {
             if (const auto* pp = plantParams(id)) {
                 auto& bind = plantMatBindings_[id.raw];
+                const std::string foliageKey = plants::computePlantFoliageKey(*pp);
                 const i32 seasonBucket = static_cast<i32>(std::floor(std::clamp(pp->dayOfYear, 1.0, 365.0) / 10.0));
                 const bool needMatUpdate =
                     (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size() ||
                      bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size() ||
-                     bind.lastPreset != pp->preset || bind.lastSeasonBucket != seasonBucket);
+                     bind.lastPreset != pp->preset || bind.lastSeasonBucket != seasonBucket ||
+                     bind.lastFoliageKey != foliageKey);
                 if (needMatUpdate) {
                     const plants::PlantSeasonColors sc = plants::computePlantSeason(pp->preset, pp->dayOfYear);
                     const std::string pName = plants::plantPresetDisplayName(pp->preset);
-                    const std::string barkPath = "procedural://" + pName + "_bark.png";
-                    const std::string folPath  = "procedural://" + pName + "_foliage.png";
-                    const std::string barkName = pName + " Bark";
-                    const std::string folName  = pName + " Foliage";
+                    const std::string barkPath  = "procedural://" + pName + "_bark.png";
+                    const std::string barkNPath = "procedural://" + pName + "_bark_normal.png";
+                    const std::string folPath   = "procedural://" + foliageKey + ".png";
+                    const std::string barkName  = pName + " Bark";
+                    const std::string folName   = pName + " Foliage";
 
                     auto findOrAddProceduralTex = [&](const std::string& path, std::vector<u8> bytes) -> u32 {
                         for (u32 ti = 0; ti < static_cast<u32>(textureAssets_.size()); ++ti) {
@@ -5411,6 +5528,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
                         const u32 barkTexIdx = findOrAddProceduralTex(barkPath, plants::generateProceduralBarkPng(pp->preset));
                         const Guid128 barkTexGuid = textureAssets_[barkTexIdx].uid;
+                        const u32 barkNormIdx = findOrAddProceduralTex(barkNPath, plants::generateProceduralBarkNormalPng(pp->preset));
+                        const Guid128 barkNormGuid = textureAssets_[barkNormIdx].uid;
                         bind.barkMatId = findExistingPlantMat(barkName, barkTexIdx, barkTexGuid);
                         if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
                             MaterialRecord bm{};
@@ -5419,19 +5538,29 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                             bm.h = 0.0; bm.s = 0.0; bm.l = 100.0; // White tint so color texture drives exact bark tone
                             bm.rough     = 88.0;
                             bm.metal     = 0.0;
+                            bm.bump      = 100.0;
+                            bm.normalY   = 1.0;
                             bm.alphaMode = 1u; // Opaque
-                            bm.mapAssets[kMapColor] = barkTexIdx;
-                            bm.mapGuids[kMapColor]  = barkTexGuid;
+                            bm.mapAssets[kMapColor]  = barkTexIdx;
+                            bm.mapGuids[kMapColor]   = barkTexGuid;
+                            bm.mapAssets[kMapNormal] = barkNormIdx;
+                            bm.mapGuids[kMapNormal]  = barkNormGuid;
                             bind.barkMatId = addMaterial(std::move(bm));
                         }
                     } else if (!freshBinding) {
                         const u32 barkTexIdx = findOrAddProceduralTex(barkPath, plants::generateProceduralBarkPng(pp->preset));
                         const Guid128 barkTexGuid = textureAssets_[barkTexIdx].uid;
+                        const u32 barkNormIdx = findOrAddProceduralTex(barkNPath, plants::generateProceduralBarkNormalPng(pp->preset));
+                        const Guid128 barkNormGuid = textureAssets_[barkNormIdx].uid;
                         MaterialRecord bm = materials_[bind.barkMatId];
                         bm.name      = barkName;
                         bm.h = 0.0; bm.s = 0.0; bm.l = 100.0;
-                        bm.mapAssets[kMapColor] = barkTexIdx;
-                        bm.mapGuids[kMapColor]  = barkTexGuid;
+                        bm.bump      = 100.0;
+                        bm.normalY   = 1.0;
+                        bm.mapAssets[kMapColor]  = barkTexIdx;
+                        bm.mapGuids[kMapColor]   = barkTexGuid;
+                        bm.mapAssets[kMapNormal] = barkNormIdx;
+                        bm.mapGuids[kMapNormal]  = barkNormGuid;
                         updateMaterial(bind.barkMatId, bm);
                     }
 
@@ -5440,7 +5569,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         bind.foliageMatId = resolveLibrarySlotMat(true);
                     }
                     if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
-                        const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(pp->preset, pp->dayOfYear));
+                        const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(*pp));
                         const Guid128 folTexGuid = textureAssets_[folTexIdx].uid;
                         bind.foliageMatId = findExistingPlantMat(folName, folTexIdx, folTexGuid);
                         if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
@@ -5458,7 +5587,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                             bind.foliageMatId = addMaterial(std::move(fm));
                         }
                     } else if (!freshBinding) {
-                        const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(pp->preset, pp->dayOfYear));
+                        const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(*pp));
                         const Guid128 folTexGuid = textureAssets_[folTexIdx].uid;
                         MaterialRecord fm = materials_[bind.foliageMatId];
                         fm.name        = folName;
@@ -5472,6 +5601,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     }
                     bind.lastPreset       = pp->preset;
                     bind.lastSeasonBucket = seasonBucket;
+                    bind.lastFoliageKey   = foliageKey;
                     (void)sc;
                 }
                 CanonicalMesh cm{};
@@ -6125,15 +6255,98 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
             cloneCount = static_cast<u32>(std::min<u64>(static_cast<u64>(gridX) * gridY * gridZ, 100000ull));
         } else if (cp->mode == ClonerMode::Linear) {
             cloneCount = std::clamp(cp->countX, 1u, 4096u);
-        } else if (cp->mode == ClonerMode::Surface && cp->targetGuid.isValid() && !surfaceClonerMeshes_.empty()) {
+        } else if (cp->mode == ClonerMode::Surface && cp->targetGuid.isValid()) {
             surfaceLocals = true;
-            // Supports Mesh, Generator, AND Group targets with Surface / Vertex / Edge / Poisson blue-noise distribution!
+            // Supports Spline/ParamSpline (step/offset/align) AND Mesh/Generator/Group targets!
             const EntityId targetId = findByGuid(cp->targetGuid);
             if (targetId.isValid() && targetId != genId && !isAncestorOf(genId, targetId)) {
                 const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
+                const u32 tSlot = handles_.toDense(targetId);
+                const EntityKind tKind = kinds_[tSlot];
+                if (tKind == EntityKind::Spline || tKind == EntityKind::ParamSpline) {
+                    const SplineNodeData* tsd = splineData(targetId);
+                    if (tsd && !tsd->cage.vertices.empty()) {
+                        std::vector<spline_edit::SampledPolyline> pls;
+                        spline_edit::extractOrderedPolylines(tsd->cage, 24u, pls);
+                        const Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot]);
+                        const f64 step = std::max(cp->splineStep, 1e-6);
+                        const f64 offset = cp->splineOffset;
+                        const u32 maxClones = 50000u;
+                        for (const auto& pl : pls) {
+                            if (pl.points.size() < 2u || cloneLocals.size() >= maxClones) continue;
+                            std::vector<Vec3d> pts;
+                            pts.reserve(pl.points.size());
+                            for (const auto& lp : pl.points) {
+                                const Vec3d gp = toGen.transformPoint(lp);
+                                if (pts.empty() || length(gp - pts.back()) > 1e-10) pts.push_back(gp);
+                            }
+                            if (pts.size() < 2u) continue;
+                            if (pl.closed && length(pts.front() - pts.back()) > 1e-10) pts.push_back(pts.front());
+                            std::vector<f64> cum(pts.size(), 0.0);
+                            for (size_t i = 1; i < pts.size(); ++i) cum[i] = cum[i - 1] + length(pts[i] - pts[i - 1]);
+                            const f64 totalLen = cum.back();
+                            if (!(totalLen > 1e-12)) continue;
+                            const size_t approxCount = std::min<size_t>(maxClones - cloneLocals.size(),
+                                                                        static_cast<size_t>(std::floor(totalLen / step)) + 2u);
+                            auto evalAtDist = [&](f64 d, Vec3d& outPos, Vec3d& outTan) {
+                                size_t lo = 1, hi = pts.size() - 1;
+                                while (lo < hi) {
+                                    const size_t mid = lo + (hi - lo) / 2;
+                                    if (cum[mid] < d) lo = mid + 1;
+                                    else hi = mid;
+                                }
+                                const f64 segL = std::max(cum[lo] - cum[lo - 1], 1e-12);
+                                const f64 frac = std::clamp((d - cum[lo - 1]) / segL, 0.0, 1.0);
+                                outPos = pts[lo - 1] + (pts[lo] - pts[lo - 1]) * frac;
+                                outTan = pts[lo] - pts[lo - 1];
+                            };
+                            auto pushSplineFrame = [&](const Vec3d& p, const Vec3d& dir) {
+                                if (!cp->splineAlignTangent) {
+                                    cloneLocals.push_back(Mat4d::translation(p));
+                                    return;
+                                }
+                                const f64 dl = length(dir);
+                                if (dl < 1e-10) {
+                                    cloneLocals.push_back(Mat4d::translation(p));
+                                    return;
+                                }
+                                const Vec3d axX = dir * (1.0 / dl);
+                                const Vec3d refUp = (std::abs(axX.y) < 0.95) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
+                                const Vec3d axZ = normalize(cross(axX, refUp));
+                                const Vec3d axY = cross(axZ, axX);
+                                Mat4d m = Mat4d::identity();
+                                m.m[0] = axX.x; m.m[1] = axX.y; m.m[2]  = axX.z;
+                                m.m[4] = axY.x; m.m[5] = axY.y; m.m[6]  = axY.z;
+                                m.m[8] = axZ.x; m.m[9] = axZ.y; m.m[10] = axZ.z;
+                                m.m[12] = p.x;  m.m[13] = p.y;  m.m[14] = p.z;
+                                cloneLocals.push_back(m);
+                            };
+                            if (pl.closed) {
+                                const size_t cnt = std::min<size_t>(maxClones - cloneLocals.size(),
+                                                                    std::max<size_t>(1u, static_cast<size_t>(std::floor(totalLen / step))));
+                                for (size_t si = 0; si < cnt; ++si) {
+                                    f64 d = std::fmod(static_cast<f64>(si) * step + offset, totalLen);
+                                    if (d < 0.0) d += totalLen;
+                                    Vec3d p{}, t{};
+                                    evalAtDist(d, p, t);
+                                    pushSplineFrame(p, t);
+                                }
+                            } else {
+                                const i64 firstIdx = static_cast<i64>(std::ceil((-offset - 1e-12) / step));
+                                for (size_t si = 0; si < approxCount; ++si) {
+                                    const f64 d = static_cast<f64>(firstIdx + static_cast<i64>(si)) * step + offset;
+                                    if (d < 0.0) continue;
+                                    if (d > totalLen + 1e-9) break;
+                                    Vec3d p{}, t{};
+                                    evalAtDist(std::clamp(d, 0.0, totalLen), p, t);
+                                    pushSplineFrame(p, t);
+                                }
+                            }
+                        }
+                    }
+                } else if (!surfaceClonerMeshes_.empty()) {
                 struct TargetMeshRef { u32 meshIdx; Mat4d toGen; };
                 std::vector<TargetMeshRef> targetRefs;
-                const u32 tSlot = handles_.toDense(targetId);
                 if (meshIndices_[tSlot] < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[meshIndices_[tSlot]].indices.size() >= 3) {
                     targetRefs.push_back({meshIndices_[tSlot], Mat4d::mulAffine(invGenW, worldTransforms_[tSlot])});
                 } else {
@@ -6253,6 +6466,7 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                             }
                         }
                     }
+                }
                 }
             }
         } else { // Radial

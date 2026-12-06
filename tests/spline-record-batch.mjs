@@ -16,7 +16,7 @@ await check('Unchanged evaluation flushes replicas once; publication and failure
  for(const outcome of ['unchanged','changed','rejected']){
   let depth=0,finalSync=0,barriers=0,evaluations=0;
   const rows=[{id:'a',type:'spline_patch'},{id:'b',type:'spline_patch'}],env={
-   checkedAll:false,syncedAtEntry:true,dirty:false,publicationChanged:outcome==='changed',
+   checkedAll:false,syncedAtEntry:true,dirty:false,publicationChanged:outcome==='changed',booleanVisibilityChanged:false,
    engine:{beginSplineRecordBatch(){depth++;return()=>depth--;},flushReplicaPublication(){barriers++;}},
    nodes:rows,supported:new Set(['spline_patch']),node:()=>null,parallel:false,seen:new Set(),
    evaluate:async n=>{assert.equal(depth,1);evaluations++;if(outcome==='rejected')throw Error('rejected build');env.seen.add(n.id);},

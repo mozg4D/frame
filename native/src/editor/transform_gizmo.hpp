@@ -11,6 +11,8 @@
 
 #include <array>
 #include <span>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace frame::editor {
@@ -39,6 +41,19 @@ enum class GizmoPart : u8 {
     ScaleUniform,
 };
 
+enum class GizmoOp : u8 {
+    Move   = 0,
+    Rotate = 1,
+    Scale  = 2,
+};
+
+struct GizmoLabel {
+    Vec2f       posPx{};
+    std::string text;
+    u32         colorRgba8 = 0xFFDDDDDDu;
+    f32         fontSizePx = 11.0f;
+};
+
 struct GizmoLine {
     Vec2f p0{};
     Vec2f p1{};
@@ -64,16 +79,18 @@ struct GizmoTri {
 
 // Pure screen-space 2D vector draw list produced by TransformGizmo (consumed by UiRenderer or SVG!)
 struct GizmoDrawList {
-    std::vector<GizmoLine> lines;
-    std::vector<GizmoTri>  tris;
-    std::vector<GizmoQuad> quads;
+    std::vector<GizmoLine>  lines;
+    std::vector<GizmoTri>   tris;
+    std::vector<GizmoQuad>  quads;
+    std::vector<GizmoLabel> labels;
 
     void clear() {
         lines.clear();
         tris.clear();
         quads.clear();
+        labels.clear();
     }
-    bool empty() const { return lines.empty() && tris.empty() && quads.empty(); }
+    bool empty() const { return lines.empty() && tris.empty() && quads.empty() && labels.empty(); }
 };
 
 // Interactive combined Move/Rotate/Scale + Pivot Edit + Component Mode 3D Gizmo matching Frame contracts:
@@ -94,9 +111,25 @@ public:
     void setPivotEdit(bool enabled) { pivotEdit_ = enabled; }
     void togglePivotEdit() { pivotEdit_ = !pivotEdit_; }
 
-    // Hold-vs-toggle P key contract: quick tap toggles, holding >= 0.25s temporarily enters Pivot Edit & restores on release!
-    void onPivotKeyDown(f64 nowSec);
-    void onPivotKeyUp(f64 nowSec);
+    // Gesture-based P/L contract: forces Pivot Edit while held; restores previous state on release if a transform gesture ran, else toggles!
+    void onPivotKeyDown(f64 nowSec = 0.0);
+    void onPivotKeyUp(f64 nowSec = 0.0);
+
+    GizmoOp lastGizmoOp() const { return lastGizmoOp_; }
+    void    setLastGizmoOp(GizmoOp op) { lastGizmoOp_ = op; }
+
+    void setDisplayUnitScale(f64 s) { displayUnitScale_ = std::max(s, 1e-9); }
+    f64  displayUnitScale() const { return displayUnitScale_; }
+
+    void setTempComponentPivot(Vec3d posWorld, const Mat4d& basis) {
+        hasTempCompPivot_   = true;
+        tempCompPivotWorld_ = posWorld;
+        tempCompBasis_      = basis;
+    }
+    void clearTempComponentPivot() { hasTempCompPivot_ = false; }
+    bool hasTempCompPivot() const { return hasTempCompPivot_; }
+    Vec3d tempCompPivotWorld() const { return tempCompPivotWorld_; }
+    const Mat4d& tempCompBasis() const { return tempCompBasis_; }
 
     // Mutually exclusive Quantize (Q) & Snapping (S)
     bool quantizeEnabled() const { return quantizeEnabled_; }
@@ -111,6 +144,7 @@ public:
     }
     void toggleQuantize() { setQuantizeEnabled(!quantizeEnabled_); }
     void toggleSnap()     { setSnapEnabled(!snapEnabled_); }
+    f64  quantStepForView(const ViewportCamera& cam, u32 viewH) const { return computeQuantStep(cam, viewH); }
 
     bool      isDragging() const { return dragging_; }
     bool      isComponentDragging() const { return dragging_ && componentDrag_; }
@@ -298,6 +332,8 @@ public:
 
     // Adaptive grid step matching viewport scale (shared by Orthographic quantize & world-grid snapping)
     static f64 computeAdaptiveStep(const ViewportCamera& cam);
+    static f64 computeSnapGuideStep(Vec3d pivot, const ViewportCamera& cam, u32 viewH);
+    f64        computeQuantStep(const ViewportCamera& cam, u32 viewH) const;
 
 private:
     struct DragSnapshot {
@@ -329,19 +365,34 @@ private:
                                            f32 mouseX,
                                            f32 mouseY,
                                            Vec3d& outWorldPos,
-                                           f32 visibleSurfaceDepth = -1.0f) const;
+                                           f32 uiScale = 1.0f) const;
+    static Vec3d       orthographicGridCandidate(Vec3d pivotWorld,
+                                                 std::span<const Vec3d> axes,
+                                                 Vec3d target,
+                                                 f64 step,
+                                                 const ViewportCamera& cam,
+                                                 u32 viewW,
+                                                 u32 viewH);
     static bool intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit);
     static f64  closestParamOnAxis(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir);
+    void initRotateAndFeedbackState(const ViewportCamera& cam, u32 viewW, u32 viewH, f32 mouseX, f32 mouseY, GizmoPart part);
+    void finishPivotGestureIfPending();
+    bool isActiveViewMatch(const ViewportCamera& cam, u32 viewW, u32 viewH) const;
 
     CoordSpace coordSpace_      = CoordSpace::World;
     bool       pivotEdit_       = false;
     bool       quantizeEnabled_ = false;
     bool       snapEnabled_     = false;
 
-    // P-key hold-vs-toggle tracking
-    bool pivotKeyHeld_        = false;
-    bool pivotStateBeforeKey_ = false;
-    f64  pivotKeyDownSec_     = 0.0;
+    // Gesture-based P/L tracking
+    bool pivotKeyHeld_           = false;
+    bool pivotStateBeforeKey_    = false;
+    bool pivotKeyGesture_        = false;
+    bool pivotKeyPendingRelease_ = false;
+    f64  pivotKeyDownSec_        = 0.0;
+
+    GizmoOp lastGizmoOp_      = GizmoOp::Move;
+    f64     displayUnitScale_ = 1000.0;
 
     bool      dragging_      = false;
     bool      componentDrag_ = false;
@@ -363,13 +414,20 @@ private:
     Mat4d              startBasis_ = Mat4d::identity();
     std::array<f64, 3> frozenSigns_{1.0, 1.0, 1.0};
     Vec3d              startPlaneHit_{};
-    f64                startAxisParam_ = 0.0;
-    f64                startAngleRad_  = 0.0;
-    f32                startMouseX_    = 0.0f;
-    f32                startMouseY_    = 0.0f;
-    f64                startWorldSize_ = 1.0;
+    f64                startAxisParam_     = 0.0;
+    f64                startAngleRad_      = 0.0;
+    f32                startMouseX_        = 0.0f;
+    f32                startMouseY_        = 0.0f;
+    f64                startWorldSize_     = 1.0;
     std::array<f64, 3> startScaleSpan_{1.0, 1.0, 1.0}; // Farthest selected boundary distance from pivot along basis X/Y/Z
-    bool               moved_          = false;
+    bool               moved_              = false;
+    bool               rotHasLastAngle_    = false;
+    f64                rotLastRawAngle_    = 0.0;
+    int                rotTurns_           = 0;
+    f64                lastRotateAngleDeg_ = 0.0;
+    Vec2f              lastDragMousePx_{};
+    Vec3d              lastMoveDeltaWorld_{};
+    Mat4d              lastValidWorldDelta_ = Mat4d::identity();
 
     // Temporary component pivot (modified by component Pivot Edit without touching geometry)
     bool               hasTempCompPivot_   = false;
@@ -395,6 +453,7 @@ private:
     std::vector<Vec3f>              compStartPositions_;
     std::vector<u32>                compAffectedLogVerts_;
     std::vector<u32>                compDirectVertIndices_;
+    std::unordered_set<u32>         compExcludedVerts_;
     std::vector<f32>                compSoftWeights_;
     bool                            compUseSoftSel_      = false;
     bool                            compTopologyMutated_ = false;
@@ -420,6 +479,7 @@ private:
     spline_edit::SplineSelection         splineBeforeSel_{};
     std::vector<Vec3d>                   splineBeforePos_;
     std::vector<spline_edit::HandlePair> splineBeforeHandles_;
+    std::unordered_set<u32>              splineExcludedVerts_;
     bool                                 splineTopologyMutated_ = false;
     bool                                 splineSingleVertex_    = false;
     u32                                  splineSingleVertIdx_   = kInvalidU32;

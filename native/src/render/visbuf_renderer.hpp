@@ -103,6 +103,7 @@ struct ViewportTargets {
     gpu::GpuTexture visBuf;      // R32G32_UINT (InstanceID | Meshlet+TriID)
     gpu::GpuTexture depthBuf;    // D32_FLOAT (Reverse-Z)
     u32             depthRoDsv = kInvalidU32; // Read-only DSV for simultaneous depth-test + SRV read
+    gpu::GpuTexture wireDepthBuf; // Dedicated D32_FLOAT (Reverse-Z) for Pure Wire / Isoparms deterministic occlusion
     gpu::GpuTexture hizTex;      // R32_FLOAT mip chain (Min-depth pyramid)
     gpu::GpuTexture colorTex;    // R8G8B8A8_UNORM shaded viewport output
     gpu::GpuTexture motionTex;   // R16G16_FLOAT motion vectors (DLSS-RR ready)
@@ -123,6 +124,7 @@ struct ViewportTargets {
     void resize(gpu::Dx12Context& ctx, u32 w, u32 h);
     void ensureWboitTargets(gpu::Dx12Context& ctx);
     void ensureBgCacheTargets(gpu::Dx12Context& ctx);
+    void ensureWireDepthTarget(gpu::Dx12Context& ctx);
     void invalidateBgCache() { bgCacheValid = false; }
     void destroy(gpu::Dx12Context& ctx);
 };

@@ -1,6 +1,6 @@
 // Direct layered depth images and perimeter paths stay on the shared GPU.
 const KEYS=['Line width','Layer height','Initial layer height'];
-const BUILD_BOUNDS={min:[-500,0,-500],max:[500,1000,500]};
+const BUILD_BOUNDS={min:[0,0,0],max:[1000,1000,1000]};
 const LAYER_BATCH=64,MAX_LAYERS=4096,MAX_RAYS=4194304,MAX_EVENTS=16777216,MAX_HITS=1024;
 const MAX_PREVIEW_SEGMENTS=4194304;
 const sourceLanes=count=>Math.min(256,2**Math.ceil(Math.log2(Math.max(1,4096/Math.max(1,count)))));
@@ -152,7 +152,7 @@ fn invocation(id:vec3u,groups:vec3u)->u32{return id.x+id.y*groups.x*128u;}
 @compute @workgroup_size(128) fn bounds(@builtin(global_invocation_id) gid:vec3u,@builtin(num_workgroups) groups:vec3u){let t=invocation(gid,groups);if(t>=cfg.size.x){return;}
  var polygon:array<vec3f,8>;var clipped:array<vec3f,8>;polygon[0]=point(t*3u);polygon[1]=point(t*3u+1u);polygon[2]=point(t*3u+2u);var n=3u;
  // Clip X/Z before reducing height: vertices outside the bed must not raise Finish.
- for(var plane=0u;plane<4u;plane++){let axis=select(0u,2u,plane>=2u);let sign=select(1.,-1.,(plane&1u)!=0u);var count=0u;var previous=polygon[n-1u];var before=previous[axis]*sign<=500.;for(var i=0u;i<n;i++){let current=polygon[i];let inside=current[axis]*sign<=500.;if(inside!=before){var p=mix(previous,current,(500.*sign-previous[axis])/(current[axis]-previous[axis]));p[axis]=500.*sign;clipped[count]=p;count++;}if(inside){clipped[count]=current;count++;}previous=current;before=inside;}n=count;if(n==0u){return;}for(var i=0u;i<n;i++){polygon[i]=clipped[i];}}
+ for(var plane=0u;plane<4u;plane++){let axis=select(0u,2u,plane>=2u);let sign=select(1.,-1.,(plane&1u)!=0u);let bound=select(0.,1000.,(plane&1u)==0u);var count=0u;var previous=polygon[n-1u];var before=previous[axis]*sign<=bound;for(var i=0u;i<n;i++){let current=polygon[i];let inside=current[axis]*sign<=bound;if(inside!=before){var p=mix(previous,current,(bound*sign-previous[axis])/(current[axis]-previous[axis]));p[axis]=bound*sign;clipped[count]=p;count++;}if(inside){clipped[count]=current;count++;}previous=current;before=inside;}n=count;if(n==0u){return;}for(var i=0u;i<n;i++){polygon[i]=clipped[i];}}
  for(var k=0u;k<n;k++){let p=polygon[k];for(var a=0u;a<3u;a++){atomicMin(&metrics[a],ordered(p[a]));atomicMax(&metrics[3u+a],ordered(p[a]));}}
 }
 fn cross(a:vec2f,b:vec2f)->f32{let x=a.x*b.y;let y=a.y*b.x;let d=x-y;if(abs(d)>(abs(x)+abs(y))*2.3841858e-7){return d;}return d+(fma(a.x,b.y,-x)-fma(a.y,b.x,-y));}
@@ -268,7 +268,7 @@ fn duplicate(a:vec4u,b:vec4u)->bool{return all(a.xyz==b.xyz)&&all(slope(a)==slop
  if(lane!=0u){return;}var owners:array<u32,8>;var filled=0;var i=0u;var start=0.;var written=0u;let base=offset/2u;
  while(i<grouped){let depth=bitcast<f32>(hits[i].x);let before=filled;
   loop{let owner=hits[i].y;let word=owner/32u;let mask=1u<<(owner%32u);filled+=select(1,-1,(owners[word]&mask)!=0u);owners[word]^=mask;i++;if(i>=grouped||bitcast<f32>(hits[i].x)!=depth){break;}}
-  if(before==0&&filled>0){start=depth;}if(before>0&&filled==0){let a=max(start,-500.);let b=min(depth,500.);if(b>a){intervals[base+written]=vec2f(a,b);written++;}}
+  if(before==0&&filled>0){start=depth;}if(before>0&&filled==0){let a=max(start,0.);let b=min(depth,1000.);if(b>a){intervals[base+written]=vec2f(a,b);written++;}}
  }
  if(filled!=0||ambiguous!=0u){atomicAdd(&metrics[2],1u);}headers[ray]=vec2u(base,written|select(0u,0x80000000u,filled!=0||ambiguous!=0u));atomicAdd(&metrics[0],written);
 }
@@ -573,9 +573,9 @@ class LDISlicer{
    const sourcePass=entry=>{for(const mesh of snapshot.meshes){this.check(job);if(!mesh.triangleCount)continue;const tiled=entry==='count'||entry==='emit',lanes=tiled?sourceLanes(mesh.triangleCount):1;for(let layer=0;layer<(tiled?last:1);layer+=LAYER_BATCH){const data=new ArrayBuffer(128);new Float32Array(data).set(mesh.matrix);new Uint32Array(data).set([mesh.triangleCount,grid.width,grid.depth,last],16);new Float32Array(data).set([...grid.min,...grid.pitch,options.initial,options.height,mesh.solid,lanes],20);new Uint32Array(data).set([mesh.vertexCount,shellOffsets.get(mesh),shellWords,layer],28);d.queue.writeBuffer(uniform,0,data);const k=mesh.storage==='texture'?p.paged:p.native;this.dispatch(d,k[entry],group(k.layout,[mesh.storage==='texture'?mesh.positions.view:mesh.positions,mesh.storage==='texture'?mesh.indices.view:mesh.indices,uniform,counts,offsets,cursors,events,metrics,planes]),entry==='shellInit'||entry==='shellCompress'?mesh.vertexCount:mesh.triangleCount*lanes);}}};
    d.queue.writeBuffer(metrics,0,new Uint32Array([0xffffffff,0xffffffff,0xffffffff,0,0,0,0,0]));let started=performance.now();sourcePass('bounds');const rawBounds=new Uint32Array(await read(metrics,24));
    const unordered=v=>{const a=new Uint32Array([v&0x80000000?v^0x80000000:~v]);return new Float32Array(a.buffer)[0];},lo=Array.from(rawBounds.slice(0,3),unordered),hi=Array.from(rawBounds.slice(3),unordered);timings.boundsMs=performance.now()-started;
-   if(!snapshot.meshes.length||!lo.every(Number.isFinite)||!hi.every(Number.isFinite)||hi[0]<=-500||lo[0]>=500||hi[2]<=-500||lo[2]>=500||hi[1]<layerY(0,options)){this.empty(job);return;}
+   if(!snapshot.meshes.length||!lo.every(Number.isFinite)||!hi.every(Number.isFinite)||hi[0]<=0||lo[0]>=1000||hi[2]<=0||lo[2]>=1000||hi[1]<layerY(0,options)){this.empty(job);return;}
    last=0;while(last<MAX_LAYERS&&layerY(last,options)<Math.min(hi[1],1000))last++;if(last===MAX_LAYERS&&layerY(last,options)<Math.min(hi[1],1000))throw failure('LAYER_LIMIT','LDI exceeds 4096 layers.');if(!last){this.empty(job);return;}
-   this.progress(job,0,last);const min=[Math.max(-500,lo[0]),Math.max(-500,lo[2])],max=[Math.min(500,hi[0]),Math.min(500,hi[2])],span=max.map((v,i)=>v-min[i]);if(span.some(v=>!(v>0))){this.empty(job);return;}
+   this.progress(job,0,last);const min=[Math.max(0,lo[0]),Math.max(0,lo[2])],max=[Math.min(1000,hi[0]),Math.min(1000,hi[2])],span=max.map((v,i)=>v-min[i]);if(span.some(v=>!(v>0))){this.empty(job);return;}
    // Sampling is explicit and bounded; no full-resolution voxel volume exists.
    const target=options.width*.2;let nx=Math.min(2048,Math.max(1,Math.ceil(span[0]/target))),nz=Math.min(2048,Math.max(1,Math.ceil(span[1]/target)));const maxColumns=Math.floor(MAX_RAYS/last);if(nx+nz>maxColumns){const factor=maxColumns/(nx+nz);nx=Math.max(1,Math.floor(nx*factor));nz=Math.max(1,Math.floor(nz*factor));}
    grid={width:nx,depth:nz,min,pitch:[span[0]/nx,span[1]/nz],targetPitch:target,resolutionLimited:span[0]/nx>target*1.001||span[1]/nz>target*1.001};const rays=(nx+nz)*last;job.stage='ldi-count';
@@ -622,12 +622,12 @@ export async function activate(context){
  await slicer.preparePreview();
  context.operations.register(slicer.operations());context.attributes.register(hash=>slicer.attributes(hash));
  context.editor.register({navigation:(x,y)=>slicer.navigation(x,y),documentChanged:()=>slicer.sync(),frames:()=>slicer.sync()});
- const corners=[[-500,0,-500],[500,0,-500],[500,0,500],[-500,0,500],[-500,1000,-500],[500,1000,-500],[500,1000,500],[-500,1000,500]],edges=[];
+ const corners=[[0,0,0],[1000,0,0],[1000,0,1000],[0,0,1000],[0,1000,0],[1000,1000,0],[1000,1000,1000],[0,1000,1000]],edges=[];
  for(let i=0;i<4;i++)edges.push(...corners[i],...corners[(i+1)%4],...corners[i+4],...corners[(i+1)%4+4],...corners[i],...corners[i+4]);
  const boxColor=[.45,.62,.58,.65],selectedBoxColor=[.75,.65,.43,.65];
  context.requestDraw();
- await context.viewport.register({renderStage:'opaque',renderKind:'overlay',surfaceWarningBlend:true,pivot:[-500,0,-500],bounds:{min:[-500,0,-500],max:[500,1000,500]},surfaceSelection:'last-active',lines:new Float32Array(edges),axisLines:[0,2,9],color:boxColor,selectedColor:selectedBoxColor,settings:params=>[Math.sin(Math.max(0,Math.min(90,params['Overhang angle']))*Math.PI/180),params['Line width'],0,0],retire:hash=>slicer.retire(hash),render:state=>{if(preview?.device!==state.device){slicer.preparePreview().then(()=>context.requestDraw());return;}preview.draw(state);},shader:`fn pluginSurface(local:vec3f,normal:vec3f,build:vec3f,settings:vec4f)->vec4f{
-  if(local.y<=0.001||local.y>1000.||abs(local.x)>500.||abs(local.z)>500.){discard;}
+ await context.viewport.register({renderStage:'opaque',renderKind:'overlay',surfaceWarningBlend:true,pivot:[0,0,0],bounds:{min:[0,0,0],max:[1000,1000,1000]},surfaceSelection:'last-active',lines:new Float32Array(edges),axisLines:[0,2,9],color:boxColor,selectedColor:selectedBoxColor,settings:params=>[Math.sin(Math.max(0,Math.min(90,params['Overhang angle']))*Math.PI/180),params['Line width'],0,0],retire:hash=>slicer.retire(hash),render:state=>{if(preview?.device!==state.device){slicer.preparePreview().then(()=>context.requestDraw());return;}preview.draw(state);},shader:`fn pluginSurface(local:vec3f,normal:vec3f,build:vec3f,settings:vec4f)->vec4f{
+  if(local.y<=0.001||local.y>1000.||local.x<0.||local.x>1000.||local.z<0.||local.z>1000.){discard;}
   if(-dot(normal,build)<=settings.x+0.000001){discard;}return vec4f(1.,.12,.12,.3);
  }`});
 }

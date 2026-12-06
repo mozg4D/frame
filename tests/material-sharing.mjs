@@ -44,9 +44,10 @@ export async function materialSharingChecks(page){
     check('A name that fits has no tooltip',!(await tip.isVisible()));
     await label.dblclick();await label.fill('Discard');await label.press('Escape');
     check('Escape keeps the last committed name',await inspectName(paint.uid)===longName);
-    await page.locator('#tabMaterialMgr').click();const editorName=page.locator('#matName');
-    await editorName.dblclick();await editorName.fill('Night');await page.locator('#inpRough').click();
-    check('Leaving the editor name commits the rename',await inspectName(paint.uid)==='Night');
+    await page.locator('#tabMaterialMgr').click();
+    check('Material Editor exposes no material name field',await page.locator('#matName').count()===0);
+    await page.locator('#tabMaterials').click();await label.dblclick();await label.fill('Night');await page.locator('#tabMaterialMgr').click();
+    check('Leaving the shelf name commits the rename',await inspectName(paint.uid)==='Night');
     await call('edit.history',{action:'undo'});check('Rename Undo restores the shared label',await inspectName(paint.uid)===longName);
     await call('edit.history',{action:'redo'});check('Rename Redo restores the short label',await inspectName(paint.uid)==='Night');
     const renamed=await call('scene.export',{includeData:true});await call('scene.open',{name:'renamed.hash',base64:renamed.base64});

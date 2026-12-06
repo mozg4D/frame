@@ -27,6 +27,7 @@
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/streamline_bridge.hpp"
+#include "gpu/win32_window.hpp"
 #endif
 #include "io/extra_io.hpp"
 #include "io/file_instance.hpp"
@@ -60,6 +61,7 @@
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "ui/svg_icons.hpp"
+#include "ui/text_atlas.hpp"
 #endif
 
 #include "tests/core_coverage_combinations.hpp"
@@ -1751,16 +1753,15 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
         CHECK(gz.snapEnabled() && !gz.quantizeEnabled(), "S enabled disables Q");
         gz.setSnapEnabled(false);
 
-        // Quick tap P (<0.25s) toggles Pivot Edit
+        // Gesture-based P/L contract: tap without drag toggles; hold across active drag restores prior state!
         CHECK(!gz.pivotEdit(), "Pivot Edit initially off");
         gz.onPivotKeyDown(10.0);
+        CHECK(gz.pivotEdit(), "Holding P enables Pivot Edit immediately");
         gz.onPivotKeyUp(10.10);
-        CHECK(gz.pivotEdit(), "Short P tap toggled Pivot Edit ON");
-        // Hold P (>=0.25s) temporarily enters opposite state and restores on release!
-        gz.onPivotKeyDown(20.0);
-        gz.onPivotKeyUp(20.40);
-        CHECK(gz.pivotEdit(), "Hold P >=0.25s restored prior Pivot Edit state on release");
-        gz.setPivotEdit(false);
+        CHECK(gz.pivotEdit(), "Releasing P without drag toggles Pivot Edit ON");
+        gz.onPivotKeyDown(11.0);
+        gz.onPivotKeyUp(11.10);
+        CHECK(!gz.pivotEdit(), "Second tap without drag toggles Pivot Edit OFF");
 
         // Ctrl-Drag Duplicate -> Escape cancels cleanly (deletes temp copy!), Commit produces 1 Undo!
         SceneStore gScene;
@@ -1785,6 +1786,25 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
         const f64 armW = cam.worldPerPixelAt({0.0, 0.0, 0.0}, 720) * 78.0;
         cam.projectWorldToScreen({armW, 0.0, 0.0}, 1280, 720, xEndPx);
         const Vec2f midX = (originPx + xEndPx) * 0.5f;
+
+        // Holding P across an active MoveX drag restores prior Pivot Edit state on endDrag!
+        {
+            SceneStore pScene;
+            editor::CommandBus pBus;
+            editor::registerCoreSceneCommands(pBus, pScene);
+            const EntityId pid = pScene.createEntity(ed);
+            pScene.evaluateHierarchy(jobs);
+            pScene.selectSingle(pid);
+            CHECK(!gz.pivotEdit(), "Pivot Edit starts OFF before P-hold drag");
+            gz.onPivotKeyDown(20.0);
+            CHECK(gz.pivotEdit(), "Holding P enables Pivot Edit temporarily");
+            CHECK(gz.beginDrag(pScene, cam, 1280, 720, 1.0f, midX.x, midX.y, false), "Begin MoveX during P hold");
+            gz.updateDrag(pScene, cam, 1280, 720, midX.x + 60.0f, midX.y);
+            gz.onPivotKeyUp(20.40);
+            CHECK(gz.pivotEdit(), "Releasing P mid-drag keeps Pivot Edit active until drag finishes");
+            gz.endDrag(pScene, pBus);
+            CHECK(!gz.pivotEdit(), "Ending drag restores prior Pivot Edit OFF state");
+        }
 
         // Ctrl-drag + Cancel -> back to 1 entity, 0 Undo entries!
         CHECK(gz.beginDrag(gScene, cam, 1280, 720, 1.0f, midX.x, midX.y, true), "Ctrl-drag beginDrag duplicated entity");
@@ -3068,9 +3088,9 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
 
     // 3. Gizmo Radial 10/5/1° Quantization, 3D Scene Helpers, Soft Selection Drag & Ctrl+Drag Face Copy
     {
-        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(40.0f, 1.0f) == 10.0, "Radial quantize close = 10 deg");
-        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(130.0f, 1.0f) == 5.0, "Radial quantize mid = 5 deg");
-        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(240.0f, 1.0f) == 1.0, "Radial quantize far = 1 deg");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(100.0f, 1.0f) == 10.0, "Radial quantize close (<205 DIP) = 10 deg");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(250.0f, 1.0f) == 5.0, "Radial quantize mid (<410 DIP) = 5 deg");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(450.0f, 1.0f) == 1.0, "Radial quantize far (>=410 DIP) = 1 deg");
 
         SceneStore sc;
         editor::CommandBus bus;
@@ -3498,18 +3518,25 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         CHECK(cad::computeMeshUnite(ops, up, uOut) && uOut.indices.size() >= 300,
               "Hermite QEF Dual Contouring Unite produces solid smooth union");
 
-        // Procedural Plant winter bare branches vs summer + WASM-clean PNG bark/foliage
+        // Procedural Plant winter bare branches vs summer foliage atlas + WASM-clean PNG bark/normal/foliage
         plants::PlantParams ppW = plants::defaultPlantParams(plants::PlantPreset::Oak, 0.001);
         ppW.dayOfYear = 15.0; // Deep winter (deciduous bare!)
         plants::PlantParams ppS = ppW; ppS.dayOfYear = 190.0; // Mid summer
         CanonicalMesh oakW{}, oakS{};
         CHECK(plants::generateProceduralPlant(ppW, oakW, 1, 2) && plants::generateProceduralPlant(ppS, oakS, 1, 2),
               "Seasonal Oak generates in winter & summer");
-        CHECK(oakS.indices.size() > oakW.indices.size(), "Deciduous summer Oak has more foliage triangles than winter bare branches");
-        const auto barkPng = plants::generateProceduralBarkPng(plants::PlantPreset::Oak);
-        const auto leafPng = plants::generateProceduralFoliagePng(plants::PlantPreset::Oak, 190.0);
+        CHECK(!oakW.indices.empty() && oakS.indices.size() == oakW.indices.size(),
+              "HTML-parity FramePlants reuses season-independent Oak geometry while updating foliage PNG");
+        const auto barkPng     = plants::generateProceduralBarkPng(plants::PlantPreset::Oak);
+        const auto barkNormPng = plants::generateProceduralBarkNormalPng(plants::PlantPreset::Oak);
+        const auto leafPngW    = plants::generateProceduralFoliagePng(ppW);
+        const auto leafPngS    = plants::generateProceduralFoliagePng(ppS);
         CHECK(barkPng.size() > 64 && barkPng[0] == 0x89 && barkPng[1] == 'P', "Procedural bark PNG header valid");
-        CHECK(leafPng.size() > 64 && leafPng[0] == 0x89 && leafPng[1] == 'P', "Procedural foliage PNG header valid");
+        CHECK(barkNormPng.size() > 64 && barkNormPng[0] == 0x89 && barkNormPng[1] == 'P', "Procedural bark normal PNG header valid");
+        CHECK(leafPngW.size() > 64 && leafPngW[0] == 0x89 && leafPngW[1] == 'P', "Winter Oak foliage PNG header valid");
+        CHECK(leafPngS.size() > 64 && leafPngS[0] == 0x89 && leafPngS[1] == 'P', "Summer Oak foliage PNG header valid");
+        CHECK(leafPngW != leafPngS && plants::computePlantFoliageKey(ppW) != plants::computePlantFoliageKey(ppS),
+              "Oak winter bare twigs vs summer foliage PNG & keys differ");
     }
 
     // 4. Step 5: Modeling tools (meshLineCut visibleOnly, retopologizeSelectedFaces, duplicateSplineSelection,
@@ -4764,6 +4791,936 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
     std::printf("  QA Parity & Regressions completed (see suite verdict)\n");
 }
 
+static void testWave2CoreParity(JobSystem& jobs) {
+    std::printf("[Test] Wave 2 Core Parity: Default Material, ParamSpline Planes/Attr, ParamSolid Isoparms, FramePlants ...\n");
+
+    // 1. Default material isolation: Tree -> Sphere does not inherit Oak Bark!
+    {
+        SceneStore scene;
+        const u32 defMat = scene.ensureDefaultMaterial();
+        CHECK(defMat == 0u && scene.materials().size() == 1u && scene.materials()[0].name == "Default",
+              "ensureDefaultMaterial installs Default at material index 0");
+
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, scene);
+        std::vector<CanonicalMesh> meshes;
+        std::vector<u32> rebuilt;
+
+        const auto rPlant = bus.dispatch("plant.create", {{"preset", std::string("oak")}});
+        CHECK(rPlant.ok && rPlant.affectedEntity.isValid(), "plant.create(oak) succeeds");
+        scene.evaluateCadGenerators(meshes, rebuilt, {}, {}, &jobs);
+        scene.evaluateHierarchy(jobs);
+
+        CHECK(scene.materials().size() >= 3u && scene.materials()[0].name == "Default" &&
+              scene.materials()[1].name == "Oak Bark" && scene.materials()[2].name == "Oak Foliage",
+              "Oak creates dedicated bark & foliage materials without displacing Default[0]");
+        CHECK(scene.materials().size() >= 2u &&
+              scene.materials()[1].mapAssets[kMapNormal] != kInvalidU32,
+              "Oak bark material binds procedural bark normal map");
+
+        const auto rSph = bus.dispatch("param.createSolid", {{"type", std::string("sphere")}});
+        CHECK(rSph.ok && rSph.affectedEntity.isValid(), "param.createSolid(sphere) succeeds after plant");
+        const u32 sphSlot = scene.toDense(rSph.affectedEntity);
+        CHECK(sphSlot < scene.count() && scene.materialIds()[sphSlot] == kInvalidU32,
+              "Sphere created after Oak stays unassigned (Default), never receives Oak Bark");
+    }
+
+    // 2. ParamSpline creation planes & live Circle diameter editing
+    {
+        SceneStore scene;
+        scene.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, scene);
+        std::vector<CanonicalMesh> meshes;
+        std::vector<u32> rebuilt;
+
+        auto rPersp = bus.dispatch("param.createSpline", {{"type", std::string("circle")}, {"viewKind", 0u}});
+        auto rTop   = bus.dispatch("param.createSpline", {{"type", std::string("circle")}, {"viewKind", 1u}});
+        auto rFront = bus.dispatch("param.createSpline", {{"type", std::string("square")}, {"viewKind", 2u}});
+        auto rRight = bus.dispatch("param.createSpline", {{"type", std::string("helix")},  {"viewKind", 3u}});
+        CHECK(rPersp.ok && rTop.ok && rFront.ok && rRight.ok, "param.createSpline across all 4 ViewKinds succeeds");
+
+        const u32 pSlot = scene.toDense(rPersp.affectedEntity);
+        const u32 tSlot = scene.toDense(rTop.affectedEntity);
+        const u32 fSlot = scene.toDense(rFront.affectedEntity);
+        const u32 rSlot = scene.toDense(rRight.affectedEntity);
+        CHECK(scene.kinds()[pSlot] == EntityKind::ParamSpline, "Circle creates ParamSpline entity");
+
+        const Mat4d& lp = scene.localTransforms()[pSlot];
+        const Mat4d& pp = scene.localPivots()[pSlot];
+        const Mat4d prod = Mat4d::mul(lp, pp);
+        bool prodIsI = true;
+        for (int k = 0; k < 16; ++k) {
+            const f64 exp = (k % 5 == 0) ? 1.0 : 0.0;
+            if (std::abs(prod.m[k] - exp) > 1e-8) prodIsI = false;
+        }
+        CHECK(std::abs(lp.m[6] - 1.0) < 1e-9 && std::abs(lp.m[9] + 1.0) < 1e-9 && prodIsI,
+              "Perspective spline creates XZ frame with compensating local*pivot == I");
+
+        const Mat4d& lt = scene.localTransforms()[tSlot];
+        const Mat4d& pt = scene.localPivots()[tSlot];
+        CHECK(std::abs(lt.m[6] - 1.0) < 1e-9 && std::abs(pt.m[6]) < 1e-9,
+              "Top view spline creates XZ frame with Identity pivot");
+
+        const Mat4d& lf = scene.localTransforms()[fSlot];
+        CHECK(std::abs(lf.m[2] + 1.0) < 1e-9 && std::abs(lf.m[8] - 1.0) < 1e-9,
+              "Front view spline creates YZ frame");
+
+        const Mat4d& lr = scene.localTransforms()[rSlot];
+        CHECK(std::abs(lr.m[0] - 1.0) < 1e-9 && std::abs(lr.m[5] - 1.0) < 1e-9 && std::abs(lr.m[10] - 1.0) < 1e-9,
+              "Right view spline creates XY frame");
+
+        const auto* cDesc = scene.paramSplineDesc(rPersp.affectedEntity);
+        CHECK(cDesc && std::abs(cDesc->diameter - 0.1) < 1e-6, "Default Circle diameter is 100mm (0.1m)");
+        auto nextC = *cDesc;
+        nextC.diameter = 0.25;
+        scene.setParamSplineDesc(rPersp.affectedEntity, nextC, true);
+        scene.evaluateCadGenerators(meshes, rebuilt, {}, {}, &jobs);
+        scene.evaluateHierarchy(jobs);
+        const auto* cSd = scene.splineData(rPersp.affectedEntity);
+        CHECK(cSd != nullptr, "Circle splineData exists");
+        if (cSd) {
+            const auto cBox = spline_edit::computeCageAabb(cSd->cage);
+            CHECK(std::abs((cBox.max.x - cBox.min.x) - 0.25) < 1e-3 && std::abs((cBox.max.y - cBox.min.y) - 0.25) < 1e-3,
+                  "Editing Circle diameter dynamically rebuilds parametric cage bounds");
+        }
+    }
+
+    // 3. ParamSolid isoparms (triEdgeFlags non-zero on Sphere/Cylinder/Tube/Capsule)
+    {
+        for (SplineShapeType st : {SplineShapeType::Sphere, SplineShapeType::Cylinder, SplineShapeType::Tube, SplineShapeType::Capsule}) {
+            parametric::ParamSolidDesc d{};
+            d.shape         = st;
+            d.diameter      = 0.1;
+            d.outerDiameter = 0.1;
+            d.innerDiameter = 0.06;
+            d.height        = 0.1;
+            d.totalHeight   = 0.2;
+            d.unitScale     = 1.0;
+            CanonicalMesh cm{};
+            CHECK(parametric::generateParamSolid(d, cm), "ParamSolid builds cleanly");
+            u32 seamCount = 0u;
+            for (u8 f : cm.triEdgeFlags) {
+                if ((f & 7u) != 0u) ++seamCount;
+            }
+            CHECK(!cm.triEdgeFlags.empty() && seamCount > 0u,
+                  "ParamSolid populates non-zero isoparm triEdgeFlags");
+        }
+    }
+
+    // 4. HTML-parity FramePlants (ground Fern / Daisy staged PNG + empty at density=0)
+    {
+        auto fernOn = plants::defaultPlantParams(plants::PlantPreset::Fern, 0.001);
+        CanonicalMesh fernMesh{};
+        CHECK(plants::generateProceduralPlant(fernOn, fernMesh, 1u, 2u) && !fernMesh.indices.empty(),
+              "Fern generates non-empty ground foliage");
+        auto fernOff = fernOn; fernOff.density = 0.0;
+        CanonicalMesh fernEmpty{};
+        CHECK(plants::generateProceduralPlant(fernOff, fernEmpty, 1u, 2u) && fernEmpty.indices.empty(),
+              "Fern with density=0 produces empty geometry");
+
+        const auto fernPng = plants::generateProceduralFoliagePng(fernOn);
+        CHECK(fernPng.size() > 64 && fernPng[0] == 0x89 && fernPng[1] == 'P', "Fern foliage PNG valid");
+
+        auto daisy = plants::defaultPlantParams(plants::PlantPreset::Daisy, 0.001);
+        daisy.growth = 70.0;
+        CanonicalMesh daisyMesh{};
+        CHECK(plants::generateProceduralPlant(daisy, daisyMesh, 1u, 2u) && !daisyMesh.indices.empty(),
+              "Daisy staged flower mesh generates cleanly");
+        const auto daisyPng = plants::generateProceduralFoliagePng(daisy);
+        CHECK(daisyPng.size() > 64 && daisyPng[0] == 0x89 && daisyPng[1] == 'P', "Daisy staged foliage PNG valid");
+        // Verify IHDR width == 768 (0x00000300) for staged 2x2 flower atlas!
+        const u32 ihdrW = daisyPng.size() >= 24 ? ((u32(daisyPng[16]) << 24) | (u32(daisyPng[17]) << 16) | (u32(daisyPng[18]) << 8) | u32(daisyPng[19])) : 0u;
+        CHECK(ihdrW == 768u, "Staged flower foliage atlas is 768x768");
+    }
+}
+
+static void testWave3RenderAndNavParity(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Wave 3 Render & Nav Parity: Primitive edge masks, Pure Wire/Iso zero-flicker, MMB thresholds ...\n");
+
+    // 1. All 10 primitives::make* meshes must populate canonical triEdgeFlags matching triangle count
+    {
+        const std::pair<const char*, CanonicalMesh> prims[] = {
+            {"makeCube",          primitives::makeCube()},
+            {"makeBeveledBox",    primitives::makeBeveledBox()},
+            {"makePlane",         primitives::makePlane()},
+            {"makeSphere",        primitives::makeSphere()},
+            {"makeTorus",         primitives::makeTorus()},
+            {"makeCylinder",      primitives::makeCylinder()},
+            {"makeTube",          primitives::makeTube()},
+            {"makeCone",          primitives::makeCone()},
+            {"makeCapsule",       primitives::makeCapsule()},
+            {"makeHeroTorusKnot", primitives::makeHeroTorusKnot(1.0f, 32, 12)},
+        };
+        for (const auto& [name, mesh] : prims) {
+            CHECK(!mesh.indices.empty() && (mesh.indices.size() % 3u) == 0u, name);
+            CHECK(mesh.triEdgeFlags.size() == mesh.indices.size() / 3u, name);
+            bool anyFlag = false;
+            for (const u8 f : mesh.triEdgeFlags) {
+                if (f != 0u) { anyFlag = true; break; }
+            }
+            CHECK(anyFlag, name);
+        }
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // 2. Win32Window MMB quad-toggle click threshold contract (matches HTML 350ms / 72 DIP / 24 DIP)
+    CHECK(gpu::Win32Window::isQualifyingMiddleClick(100.0, 50.0f), "MMB 100ms @ 50 DIP qualifies");
+    CHECK(gpu::Win32Window::isQualifyingMiddleClick(180.0, 72.0f), "MMB 180ms @ 72 DIP qualifies");
+    CHECK(!gpu::Win32Window::isQualifyingMiddleClick(180.0, 73.0f), "MMB 180ms @ 73 DIP rejected");
+    CHECK(gpu::Win32Window::isQualifyingMiddleClick(250.0, 24.0f), "MMB 250ms @ 24 DIP qualifies");
+    CHECK(!gpu::Win32Window::isQualifyingMiddleClick(250.0, 25.0f), "MMB 250ms @ 25 DIP rejected");
+    CHECK(!gpu::Win32Window::isQualifyingMiddleClick(351.0, 0.0f), "MMB 351ms @ 0 DIP rejected");
+
+    // 3. Pure Wire, Pure Isoparms & SolidIsoparms zero-flicker across 8 frames in Persp & Ortho Top
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer = true;
+    CHECK(dx12.init(opts), "DX12 init for Wave3RenderAndNavParity");
+    if (!dx12.device()) return;
+
+    render::VisBufRenderer visBuf;
+    CHECK(visBuf.init(dx12, shaderDir), "VisBufRenderer init for Wave3RenderAndNavParity");
+    render::MaterialSystem matSys;
+    CHECK(matSys.init(dx12), "MaterialSystem init for Wave3RenderAndNavParity");
+
+    std::vector<MeshletizedMesh> mls;
+    const CanonicalMesh cube = primitives::makeCube(1.2f, 1.2f, 1.2f);
+    const CanonicalMesh sph  = primitives::makeSphere(0.75f, 24, 14);
+    const CanonicalMesh cyl  = primitives::makeCylinder(0.55f, 1.3f, 24);
+    mls.push_back(buildMeshlets(cube));
+    mls.push_back(buildMeshlets(sph));
+    mls.push_back(buildMeshlets(cyl));
+    visBuf.uploadMeshes(mls);
+
+    SceneStore sc;
+    auto addOverlap = [&](const char* name, u32 meshIdx, const BoundingSphere4f& bs, Vec3d pos, u32 rgba8) {
+        EntityCreateDesc d{};
+        d.name = name;
+        d.meshIndex = meshIdx;
+        d.localSphere = bs;
+        d.local = Mat4d::translation(pos);
+        d.colorRgba8 = rgba8;
+        d.roughness8 = 160;
+        sc.createEntity(d);
+    };
+    addOverlap("Wave3Cube", 0u, cube.sphere, {-0.25,  0.0,  0.0},  packRgba8(240, 110, 95, 255));
+    addOverlap("Wave3Sph",  1u, sph.sphere,  { 0.15,  0.25, 0.1},  packRgba8(95, 225, 125, 255));
+    addOverlap("Wave3Cyl",  2u, cyl.sphere,  { 0.0,  -0.3, -0.15}, packRgba8(105, 165, 245, 255));
+    sc.evaluateHierarchy(jobs);
+    matSys.syncFromScene(sc, {});
+
+    std::vector<GpuInstanceData> gpuInst;
+    std::vector<u32> dirty;
+    std::vector<GpuSceneLight> gLights;
+    sc.collectGpuLights(gLights);
+
+    constexpr u32 kW = 320u, kH = 240u;
+    render::ViewportTargets tPersp, tTop;
+    tPersp.resize(dx12, kW, kH);
+    tTop.resize(dx12, kW, kH);
+
+    ViewportCamera camPersp(ViewKind::Perspective);
+    camPersp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.55, 0.38, 3.6);
+    ViewportCamera camTop(ViewKind::Top);
+    camTop.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.8);
+
+    {
+        auto* cmdInit = dx12.beginFrameCommands(0);
+        visBuf.syncLights(cmdInit, 0, gLights);
+        dx12.submitFrameCommands(0);
+        dx12.waitIdle();
+    }
+
+    auto verifyMode = [&](render::ViewportTargets& targets, ViewportCamera& cam,
+                          render::ShadingMode mode, u32 frames, const char* label) {
+        std::vector<u8> refRgba;
+        for (u32 f = 0; f < frames; ++f) {
+            const bool fullUp = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+            cam.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), sc.gpuOrigin());
+            const u32 fi = f % gpu::kFramesInFlight;
+            auto* cmd = dx12.beginFrameCommands(fi);
+            visBuf.readCompletedReadbacks(fi);
+            visBuf.syncInstances(cmd, fi, gpuInst, fullUp, dirty);
+            visBuf.renderViewport(cmd, fi, targets, nullptr, cam, sc.gpuOrigin(),
+                                  static_cast<u32>(gpuInst.size()), mode, true,
+                                  kW / 2, kH / 2, 0.0f, false, &matSys);
+            dx12.submitFrameCommands(fi);
+            auto rgba = visBuf.readbackColorRgbaSync(targets);
+            CHECK(rgba.size() == static_cast<size_t>(kW) * kH * 4u, label);
+            if (f == 0) {
+                const int bgR = rgba[0], bgG = rgba[1], bgB = rgba[2];
+                u32 drawnPx = 0;
+                for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+                    const int d = std::abs(int(rgba[i]) - bgR) +
+                                  std::abs(int(rgba[i + 1]) - bgG) +
+                                  std::abs(int(rgba[i + 2]) - bgB);
+                    if (d > 12) ++drawnPx;
+                }
+                CHECK(drawnPx > 60u, label);
+                refRgba = std::move(rgba);
+            } else {
+                size_t diffBytes = 0;
+                for (size_t i = 0; i < rgba.size(); ++i) {
+                    if (rgba[i] != refRgba[i]) ++diffBytes;
+                }
+                if (diffBytes != 0u) {
+                    std::printf("[FAIL] %s frame %u differed by %zu bytes vs frame 0\n", label, f, diffBytes);
+                }
+                CHECK(diffBytes == 0u, label);
+            }
+        }
+    };
+
+    verifyMode(tPersp, camPersp, render::ShadingMode::Wireframe,     8u, "Persp Pure Wireframe 8-frame zero-flicker");
+    verifyMode(tPersp, camPersp, render::ShadingMode::IsoparmsOnly,  8u, "Persp Pure Isoparms 8-frame zero-flicker");
+    verifyMode(tPersp, camPersp, render::ShadingMode::SolidIsoparms, 4u, "Persp SolidIsoparms 4-frame zero-flicker");
+    verifyMode(tTop,   camTop,   render::ShadingMode::Wireframe,     8u, "Ortho Top Pure Wireframe 8-frame zero-flicker");
+    verifyMode(tTop,   camTop,   render::ShadingMode::IsoparmsOnly,  8u, "Ortho Top Pure Isoparms 8-frame zero-flicker");
+    verifyMode(tTop,   camTop,   render::ShadingMode::SolidIsoparms, 4u, "Ortho Top SolidIsoparms 4-frame zero-flicker");
+
+    tPersp.destroy(dx12);
+    tTop.destroy(dx12);
+    dx12.waitIdle();
+#endif
+}
+
+static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
+    std::printf("[Test] Wave 4 Gizmo Rotation/Snapping/AutoPivot/Formula/Menus Parity ...\n");
+
+    // A. Gizmo screen-plane rotation parity across Persp/Top/Right/Front, Ortho Object P/SR, multi-turn unwrap & radial rings
+    {
+        const ViewKind views[4] = {ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front};
+        for (ViewKind vk : views) {
+            SceneStore sc;
+            editor::CommandBus bus;
+            editor::registerCoreSceneCommands(bus, sc);
+            const CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+            EntityCreateDesc d{};
+            d.name = "RotCube";
+            d.meshIndex = 0;
+            d.localSphere = cube.sphere;
+            d.local = (vk == ViewKind::Perspective)
+                ? Mat4d::identity()
+                : Mat4d::mulAffine(Mat4d::rotationY(0.45), Mat4d::rotationX(0.35));
+            const EntityId id = sc.createEntity(d);
+            sc.evaluateHierarchy(jobs);
+            sc.selectSingle(id);
+
+            ViewportCamera cam(vk);
+            if (vk == ViewKind::Perspective) cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.55, 0.35, 8.0);
+            else cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 3.0);
+            cam.updateMatrices(1280.0f / 720.0f, sc.gpuOrigin());
+
+            editor::TransformGizmo gz;
+            gz.setCoordSpace(vk == ViewKind::Perspective ? editor::CoordSpace::World : editor::CoordSpace::Object);
+
+            Vec2f originPx{};
+            CHECK(cam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280, 720, originPx), "Project gizmo origin");
+            const Vec2f pHitPt{originPx.x, originPx.y - 90.0f};
+            const Vec2f srHitPt{originPx.x + 92.25f, originPx.y};
+            CHECK(gz.hitTest(sc, cam, 1280, 720, 1.0f, pHitPt.x, pHitPt.y) == editor::GizmoPart::MoveScreen,
+                  "MoveScreen (P) hits in Persp & Ortho Object");
+            CHECK(gz.hitTest(sc, cam, 1280, 720, 1.0f, srHitPt.x, srHitPt.y) == editor::GizmoPart::RotateScreen,
+                  "RotateScreen (SR) hits in Persp & Ortho Object");
+
+            if (vk == ViewKind::Top) {
+                SceneStore worldSc;
+                EntityCreateDesc wd = d;
+                wd.local = Mat4d::identity();
+                const EntityId wid = worldSc.createEntity(wd);
+                worldSc.evaluateHierarchy(jobs);
+                worldSc.selectSingle(wid);
+                editor::TransformGizmo wgz;
+                wgz.setCoordSpace(editor::CoordSpace::World);
+                CHECK(wgz.hitTest(worldSc, cam, 1280, 720, 1.0f, pHitPt.x, pHitPt.y) != editor::GizmoPart::MoveScreen,
+                      "Ortho World hides P when axes align");
+                CHECK(wgz.hitTest(worldSc, cam, 1280, 720, 1.0f, srHitPt.x, srHitPt.y) != editor::GizmoPart::RotateScreen,
+                      "Ortho World hides SR when axes align");
+            }
+
+            const Mat4d wBefore = sc.worldTransforms()[sc.toDense(id)];
+            const Vec3d pR{cam.right().x, cam.right().y, cam.right().z};
+            CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, srHitPt.x, srHitPt.y), "Begin RotateScreen drag");
+            const Vec2f pt6{originPx.x, originPx.y + 92.25f}; // 3 o'clock -> 6 o'clock clockwise on screen
+            gz.updateDrag(sc, cam, 1280, 720, pt6.x, pt6.y);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            const Mat4d wAfter = sc.worldTransforms()[sc.toDense(id)];
+            const Mat4d deltaW = Mat4d::mulAffine(wAfter, Mat4d::inverseAffine(wBefore));
+            Vec2f pAfterPx{};
+            CHECK(cam.projectWorldToScreen(deltaW.transformPoint(pR), 1280, 720, pAfterPx), "Project rotated point");
+            CHECK(pAfterPx.y > originPx.y + 10.0f && std::abs(pAfterPx.x - originPx.x) < 25.0f,
+                  "Clockwise screen drag rotates object clockwise on screen in every projection");
+        }
+
+        // Perspective multi-turn unwrap (450 deg) + radial rings + feedback label
+        SceneStore sc;
+        const CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        EntityCreateDesc d{}; d.name = "MultiTurn"; d.meshIndex = 0; d.localSphere = cube.sphere;
+        const EntityId id = sc.createEntity(d);
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(id);
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.55, 0.35, 8.0);
+        cam.updateMatrices(1280.0f / 720.0f, sc.gpuOrigin());
+        Vec2f originPx{};
+        cam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280, 720, originPx);
+        editor::TransformGizmo gz;
+        gz.setQuantizeEnabled(true);
+        const f32 r = 92.25f;
+        CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, originPx.x + r, originPx.y), "Begin multi-turn RotateScreen");
+        const Vec2f ringPts[5] = {
+            {originPx.x, originPx.y + r}, {originPx.x - r, originPx.y}, {originPx.x, originPx.y - r},
+            {originPx.x + r, originPx.y}, {originPx.x, originPx.y + r}
+        };
+        for (const Vec2f& p : ringPts) gz.updateDrag(sc, cam, 1280, 720, p.x, p.y);
+        editor::GizmoDrawList dl;
+        gz.buildDrawList(sc, cam, 1280, 720, 1.0f, dl);
+        CHECK(!dl.labels.empty(), "Active rotate emits angle feedback label");
+        const f64 degVal = dl.labels.empty() ? 0.0 : std::atof(dl.labels[0].text.c_str());
+        CHECK(std::abs(degVal) > 400.0, "RotateScreen unwraps multi-turn 450 deg without 180 flip");
+        CHECK(dl.lines.size() >= 96u, "Rotate + Q emits 205/410 DIP concentric ring segments");
+        gz.cancelDrag(sc);
+
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(204.9f, 1.0f) == 10.0, "Radial quantize <205 = 10");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(205.1f, 1.0f) == 5.0,  "Radial quantize >=205 = 5");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(409.9f, 1.0f) == 5.0,  "Radial quantize <410 = 5");
+        CHECK(editor::TransformGizmo::computeRadialRotateStepDeg(410.1f, 1.0f) == 1.0,  "Radial quantize >=410 = 1");
+    }
+
+    // B. Snapping (S/Q), zero cyan snap quad, Persp guide ticks, post-constraint gate, component self-snap & Scale Q/S
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f)); // 0: moving
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f)); // 1: stationary target
+        meshes.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f)); // 2: off-axis / ray-aligned test
+
+        EntityCreateDesc d0{}; d0.name = "Mover"; d0.meshIndex = 0; d0.localSphere = meshes[0].sphere;
+        const EntityId id0 = sc.createEntity(d0);
+        EntityCreateDesc d1{}; d1.name = "Target"; d1.meshIndex = 1; d1.localSphere = meshes[1].sphere;
+        d1.local = Mat4d::translation({2.5, 0.0, 0.0});
+        sc.createEntity(d1);
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(id0);
+
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.55, 0.35, 10.0);
+        cam.updateMatrices(1280.0f / 720.0f, sc.gpuOrigin());
+
+        const f64 unitW = cam.worldPerPixelAt({0.0, 0.0, 0.0}, 720) * 7.5;
+        Vec2f moveXHit{};
+        cam.projectWorldToScreen({unitW * 4.5, unitW * 0.5, unitW * 0.5}, 1280, 720, moveXHit);
+
+        editor::TransformGizmo gz;
+        gz.setSnapEnabled(true);
+        CHECK(gz.hitTest(sc, cam, 1280, 720, 1.0f, moveXHit.x, moveXHit.y) == editor::GizmoPart::MoveX, "MoveX hit");
+        CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, moveXHit.x, moveXHit.y, false, meshes), "Begin MoveX snap");
+
+        // Stationary vertex at {2.0, 0.0, 0.0} on frontmost corner (+0.1,+0.1,+0.1 offset back -> center at 1.9,-0.1,-0.1) facing +X/+Y/+Z camera
+        EntityCreateDesc dVert{}; dVert.name = "AxisTarget"; dVert.meshIndex = 2; dVert.localSphere = meshes[2].sphere;
+        dVert.local = Mat4d::translation({1.9, -0.1, -0.1});
+        sc.createEntity(dVert);
+        sc.evaluateHierarchy(jobs);
+
+        auto dragMoveXTo = [&](Vec3d desiredPivotWorld, f32 pxOffX = 0.0f, f32 pxOffY = 0.0f) {
+            Vec2f mp{};
+            cam.projectWorldToScreen(desiredPivotWorld + Vec3d{unitW * 4.5, unitW * 0.5, unitW * 0.5}, 1280, 720, mp);
+            gz.updateDrag(sc, cam, 1280, 720, mp.x + pxOffX, mp.y + pxOffY, false, meshes);
+        };
+
+        dragMoveXTo({2.0, 0.0, 0.0}, 2.0f, 1.0f);
+        CHECK(gz.hasActiveSnapTarget(), "Snap engages within 10 DIP of stationary vertex");
+        editor::GizmoDrawList dl;
+        gz.buildDrawList(sc, cam, 1280, 720, 1.0f, dl);
+        CHECK(dl.quads.empty(), "Snapping emits ZERO cyan/teal snap box quads");
+        CHECK(!dl.labels.empty() && dl.lines.size() >= 7u, "Active Move+Snap emits distance label + Persp guide lines");
+
+        // Drag far from vertices and grid intersections (>25 px) -> no cursor fallback snap
+        const f64 gStep = editor::TransformGizmo::computeSnapGuideStep({0.0, 0.0, 0.0}, cam, 720);
+        const f64 wpp = cam.worldPerPixelAt({0.0, 0.0, 0.0}, 720);
+        if ((gStep * 0.5) / wpp > 25.0) {
+            dragMoveXTo({0.5 * gStep, 0.0, 0.0});
+            CHECK(!gz.hasActiveSnapTarget(), "No snap when moved target is >25 DIP from vertices and grid lines");
+        }
+        gz.endDrag(sc, bus);
+
+        // Post-constraint 10 DIP gate on MoveX: stationary vertex along camera ray at same pixel as {0.5*gStep, 0, 0}
+        // projects to target pixel (<10 DIP) but orthogonal projection onto X shifts target >10 DIP -> rejected!
+        {
+            const Vec3d tPt{0.5 * gStep, 0.0, 0.0};
+            const Vec3d toCam = normalize(cam.positionWorld() - tPt);
+            const Vec3d rayAlignedVert = tPt - toCam * 2.5;
+            EntityCreateDesc dRay{}; dRay.name = "RayTarget"; dRay.meshIndex = 2; dRay.localSphere = meshes[2].sphere;
+            dRay.local = Mat4d::translation(rayAlignedVert - Vec3d{0.1, 0.1, 0.1});
+            sc.createEntity(dRay);
+            sc.evaluateHierarchy(jobs);
+
+            sc.setLocalTransform(id0, Mat4d::identity());
+            sc.evaluateHierarchy(jobs);
+            CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, moveXHit.x, moveXHit.y, false, meshes), "Begin MoveX gate test");
+            dragMoveXTo(tPt);
+            if ((gStep * 0.5) / wpp > 25.0) {
+                CHECK(!gz.hasActiveSnapTarget(), "Post-constraint 10 DIP gate rejects off-axis ray-aligned vertex");
+            }
+            gz.cancelDrag(sc);
+        }
+
+        // Component-mode vertex drag excludes moving vertex from self-snap
+        {
+            sc.setLocalTransform(id0, Mat4d::identity());
+            sc.evaluateHierarchy(jobs);
+            CanonicalMesh compMesh = meshes[0];
+            auto topo = mesh_edit::LogicalMeshTopology::build(compMesh);
+            mesh_edit::ComponentSelection csel{};
+            csel.meshIndex = 0;
+            csel.vertices = {0u};
+            const Vec3d v0{topo.logicalPositions[0].x, topo.logicalPositions[0].y, topo.logicalPositions[0].z};
+            const Vec3d eye = cam.positionWorld();
+            const f64 sx = (eye.x >= v0.x) ? 1.0 : -1.0;
+            const f64 sy = (eye.y >= v0.y) ? 1.0 : -1.0;
+            const f64 sz = (eye.z >= v0.z) ? 1.0 : -1.0;
+            const f64 uW = cam.worldPerPixelAt(v0, 720) * 7.5;
+            Vec2f vHit{};
+            cam.projectWorldToScreen(v0 + Vec3d{uW * 4.5 * sx, uW * 0.5 * sy, uW * 0.5 * sz}, 1280, 720, vHit);
+            gz.setSnapEnabled(true);
+            CHECK(gz.beginComponentDrag(sc, id0, compMesh, topo, csel, mesh_edit::EditMode::Vertex, cam, 1280, 720, 1.0f, vHit.x, vHit.y),
+                  "Begin Component vertex MoveX with snap");
+            gz.updateComponentDrag(sc, compMesh, topo, cam, 1280, 720, vHit.x + 8.0f, vHit.y, false, meshes);
+            const Vec3f movedV = compMesh.positions[topo.logicalToAliases[0][0]];
+            CHECK(!gz.hasActiveSnapTarget() && length(Vec3d{movedV.x, movedV.y, movedV.z} - v0) > 0.005,
+                  "Component drag within 8 DIP excludes moving vertex from snapping back onto itself");
+            gz.cancelComponentDrag(compMesh);
+        }
+
+        // Scale Q & S quantizes/snaps axis half-extent to quantStepForView multiples
+        {
+            sc.setLocalTransform(id0, Mat4d::identity());
+            sc.evaluateHierarchy(jobs);
+            Vec2f scaleXHit{};
+            cam.projectWorldToScreen({unitW * 8.5, unitW * 0.5, unitW * 0.5}, 1280, 720, scaleXHit);
+            gz.setQuantizeEnabled(true);
+            CHECK(gz.hitTest(sc, cam, 1280, 720, 1.0f, scaleXHit.x, scaleXHit.y) == editor::GizmoPart::ScaleX, "ScaleX hit");
+            CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, scaleXHit.x, scaleXHit.y, false, meshes), "Begin ScaleX Q");
+            gz.updateDrag(sc, cam, 1280, 720, scaleXHit.x + 55.0f, scaleXHit.y, false, meshes);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            const f64 qSt = gz.quantStepForView(cam, 720);
+            const f64 spanQ = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0})) * 0.5;
+            CHECK(std::abs(spanQ - std::round(spanQ / qSt) * qSt) < 1e-4, "Scale + Q quantizes extent to step");
+
+            sc.setLocalTransform(id0, Mat4d::identity());
+            sc.evaluateHierarchy(jobs);
+            gz.setSnapEnabled(true);
+            CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, scaleXHit.x, scaleXHit.y, false, meshes), "Begin ScaleX S");
+            gz.updateDrag(sc, cam, 1280, 720, scaleXHit.x + 42.0f, scaleXHit.y, false, meshes);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            const f64 spanS = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0})) * 0.5;
+            CHECK(std::abs(spanS - std::round(spanS / qSt) * qSt) < 1e-4, "Scale + S snaps extent to step");
+        }
+    }
+
+    // C. Auto Pivot: farthest of 8 world-AABB corners from camera eye, preserves pivot rotation & Symmetry inverse
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        EntityCreateDesc d{};
+        d.name = "AutoPivotCube";
+        d.meshIndex = 0;
+        d.localSphere = meshes[0].sphere;
+        d.pivot = Mat4d::rotationY(0.6);
+        const EntityId cid = sc.createEntity(d);
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(cid);
+
+        const Mat4d wBefore = sc.worldTransforms()[sc.toDense(cid)];
+        const Vec3d camEye{5.0, 6.0, 7.0};
+        CHECK(sc.autoPivotSelected(true, &camEye, meshes), "autoPivotSelected succeeds");
+        sc.evaluateHierarchy(jobs);
+        const u32 slot = sc.toDense(cid);
+        const Mat4d wAfter = sc.worldTransforms()[slot];
+        CHECK(length(wAfter.translationVec() - wBefore.translationVec()) < 1e-12,
+              "Auto Pivot does not move object world position");
+        const Mat4d pivW = Mat4d::mulAffine(wAfter, sc.localPivots()[slot]);
+        CHECK(length(pivW.translationVec() - Vec3d{-0.5, -0.5, -0.5}) < 1e-4,
+              "Auto Pivot chooses farthest of 8 world-AABB corners (-0.5,-0.5,-0.5) from (+5,+6,+7)");
+        const Mat4d rotOrig = Mat4d::rotationY(0.6);
+        CHECK(length(sc.localPivots()[slot].transformVector({1.0, 0.0, 0.0}) - rotOrig.transformVector({1.0, 0.0, 0.0})) < 1e-9,
+              "Auto Pivot preserves local pivot rotation");
+        CHECK(sc.undoDepth() == 1u, "Auto Pivot records 1 Undo entry");
+        CHECK(sc.autoPivotSelected(true, &camEye, meshes) && sc.undoDepth() == 1u,
+              "Repeated Auto Pivot at same corner skips duplicate Undo");
+
+        // Symmetry reflection parent via CommandBus "scene.autoPivot"
+        EntityCreateDesc symD{}; symD.name = "Sym"; symD.kind = EntityKind::Symmetry; symD.symmetryParams.axisX = true;
+        const EntityId symId = sc.createEntity(symD);
+        EntityCreateDesc childD{}; childD.name = "SymChild"; childD.meshIndex = 0; childD.localSphere = meshes[0].sphere;
+        childD.parent = symId; childD.local = Mat4d::translation({1.5, 0.0, 0.0});
+        const EntityId chId = sc.createEntity(childD);
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(chId);
+        const Vec3d wPosBefore = sc.worldTransforms()[sc.toDense(chId)].translationVec();
+        const auto res = bus.dispatch("scene.autoPivot", {{"eye", camEye}});
+        CHECK(res.ok, "CommandBus scene.autoPivot executes cleanly under Symmetry");
+        sc.evaluateHierarchy(jobs);
+        CHECK(length(sc.worldTransforms()[sc.toDense(chId)].translationVec() - wPosBefore) < 1e-12,
+              "scene.autoPivot leaves Symmetry child world origin intact");
+    }
+
+    // D. Formula Parser parity
+    {
+        auto chkExpr = [&](const char* expr, f64 expected) {
+            f64 out = 0.0;
+            const bool ok = editor::parseFiniteExpression(expr, out);
+            CHECK(ok && std::abs(out - expected) < 1e-9, expr);
+        };
+        chkExpr("=2+3*4", 14.0);
+        chkExpr("2^3^2", 512.0);
+        chkExpr("2**4", 16.0);
+        chkExpr("10%3", 1.0);
+        chkExpr("\xCF\x80", kPiD);
+        chkExpr("pi", kPiD);
+        chkExpr("e", std::exp(1.0));
+        chkExpr("tau", 2.0 * kPiD);
+        chkExpr("phi", (1.0 + std::sqrt(5.0)) * 0.5);
+        chkExpr("1,5 + 2,25", 3.75);
+        chkExpr("pow(2, 3)", 8.0);
+        chkExpr("clamp(15, 0, 10)", 10.0);
+        chkExpr("min(4, 2, 9)", 2.0);
+        chkExpr("max(-1, 5)", 5.0);
+        chkExpr("hypot(3, 4)", 5.0);
+        chkExpr("sqrt(9)", 3.0);
+        chkExpr("cbrt(27)", 3.0);
+        chkExpr("abs(-7)", 7.0);
+        chkExpr("sin(rad(90))", 1.0);
+        chkExpr("deg(pi)", 180.0);
+        chkExpr("ln(e)", 1.0);
+        chkExpr("log10(1000)", 3.0);
+        chkExpr("log2(8)", 3.0);
+        chkExpr("floor(2.9)", 2.0);
+        chkExpr("ceil(2.1)", 3.0);
+        chkExpr("round(2.5)", 3.0);
+        chkExpr("trunc(-2.9)", -2.0);
+        chkExpr("sign(-4)", -1.0);
+
+        f64 badOut = 0.0;
+        CHECK(!editor::parseFiniteExpression("1/0", badOut), "Rejects 1/0");
+        CHECK(!editor::parseFiniteExpression("sqrt(-1)", badOut), "Rejects sqrt(-1)");
+        CHECK(!editor::parseFiniteExpression("ln(0)", badOut), "Rejects ln(0)");
+        CHECK(!editor::parseFiniteExpression("", badOut), "Rejects empty expression");
+        CHECK(!editor::parseFiniteExpression("abc", badOut), "Rejects unknown identifier");
+        const std::string longExpr(4100, '1');
+        CHECK(!editor::parseFiniteExpression(longExpr, badOut), "Rejects >4096 char expression");
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // E. EditorUi numeric formatting/bounds + HTML-exact context menus (ZERO "Delete" items!)
+    {
+        CHECK(ui::EditorUi::formatCompactNumber(1e-5, 4) != "0", "Tiny non-zero float preserved cleanly");
+        CHECK(ui::EditorUi::formatCompactNumber(100.0, 2) == "100", "formatCompactNumber trims integer cleanly");
+        CHECK(ui::EditorUi::formatCompactNumber(-0.0, 4) == "0", "Negative zero formatted as 0");
+
+        SceneStore sc;
+        CHECK(ui::EditorUi::numericFieldSpec(ui::EditorUi::kCamResX, sc, 1000.0).minVal == 8.0, "CamResX minVal == 8");
+
+        EntityCreateDesc pd{}; pd.name = "Pulley"; pd.kind = EntityKind::ParamSpline;
+        pd.paramSplineDesc.shape = SplineShapeType::Pulley;
+        const EntityId pulId = sc.createEntity(pd);
+        sc.selectSingle(pulId);
+        CHECK(ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim1, sc, 1000.0).minVal == 8.0, "Pulley min teeth == 8");
+
+        EntityCreateDesc gd{}; gd.name = "Gear"; gd.kind = EntityKind::ParamSpline;
+        gd.paramSplineDesc.shape = SplineShapeType::Gear;
+        const EntityId gearId = sc.createEntity(gd);
+        sc.selectSingle(gearId);
+        CHECK(ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim1, sc, 1000.0).minVal == 4.0, "Gear min teeth == 4");
+        const f64 modMmMin = ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim2, sc, 1000.0).minVal;
+        const f64 modMMin  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim2, sc, 1.0).minVal;
+        CHECK(std::abs(modMmMin - modMMin * 1000.0) < 1e-9, "Gear moduleMm spec scales with display units");
+
+        // Context menus
+        ui::EditorUi ui;
+        auto hasLabel = [&](const char* lbl) -> bool {
+            for (const auto& it : ui.contextMenuItems()) {
+                if (it.label == lbl) return true;
+            }
+            return false;
+        };
+        auto hasDeleteLabel = [&]() -> bool {
+            for (const auto& it : ui.contextMenuItems()) {
+                std::string lo = it.label;
+                for (char& ch : lo) {
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                }
+                if (lo == "delete") return true;
+            }
+            return false;
+        };
+
+        const CanonicalMesh closedCube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        const CanonicalMesh openPlane  = primitives::makePlane(1.0f, 1.0f, 1, 1);
+        CHECK(!mesh_edit::hasBoundaryHole(closedCube), "Cube has no boundary hole");
+        CHECK(mesh_edit::hasBoundaryHole(openPlane), "Plane has boundary hole");
+
+        EntityCreateDesc mParent{}; mParent.name = "ParentMesh"; mParent.meshIndex = 0; mParent.localSphere = closedCube.sphere;
+        const EntityId mpId = sc.createEntity(mParent);
+        EntityCreateDesc mChild{}; mChild.name = "ChildMesh"; mChild.parent = mpId; mChild.meshIndex = 0;
+        const EntityId mcId = sc.createEntity(mChild);
+        (void)mcId;
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(mpId);
+
+        ui.openObjectBrowserContextMenu(10.0f, 10.0f, sc, mpId);
+        CHECK(ui.isContextMenuOpen() &&
+              hasLabel("Group") && hasLabel("Select children") &&
+              hasLabel("Connect / To Editable (C)") && hasLabel("Morph Tag") && !hasDeleteLabel(),
+              "Browser row context menu matches exact HTML items with ZERO Delete");
+
+        ui.closeContextMenu();
+        ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Object, nullptr, &closedCube, false);
+        CHECK(!ui.isContextMenuOpen(), "Viewport Object-mode Mesh opens NO context menu");
+
+        // Motion keyframe hit opens Soft / Hard + Equal Tangents, ZERO Delete
+        sc.animation().setKey(sc.guids()[sc.toDense(mpId)], AnimChannelKind::PosX, 0.0, 1.0, InterpMode::CubicBezier);
+        sc.animation().setKey(sc.guids()[sc.toDense(mpId)], AnimChannelKind::PosX, 30.0, 5.0, InterpMode::CubicBezier);
+        ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Object, nullptr, &closedCube, true);
+        CHECK(ui.isContextMenuOpen() && hasLabel("Hard") && hasLabel("Equal Tangents") && !hasDeleteLabel(),
+              "Motion Keyframe context menu matches HTML without Delete");
+
+        ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Polygon, nullptr, &closedCube, false);
+        CHECK(ui.isContextMenuOpen() && !hasLabel("Close Polygonal Hole") && !hasLabel("Extrude (E)") && !hasDeleteLabel(),
+              "Polygon context menu on closed cube omits Close Polygonal Hole, Extrude (E), and Delete");
+
+        ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Polygon, nullptr, &openPlane, false);
+        CHECK(ui.isContextMenuOpen() && hasLabel("Close Polygonal Hole") && !hasLabel("Extrude (E)") && !hasDeleteLabel(),
+              "Polygon context menu on open plane includes Close Polygonal Hole with zero Delete");
+
+        EntityCreateDesc spD{}; spD.name = "Curve"; spD.kind = EntityKind::Spline;
+        spD.splineData.cage.vertices = {{"v0", {0,0,0}}, {"v1", {1,0,0}}, {"v2", {2,1,0}}};
+        SplineSegment s0{}; s0.id = "s0"; s0.a = 0; s0.b = 1; s0.hb = {-0.25, 0.0, 0.0};
+        SplineSegment s1{}; s1.id = "s1"; s1.a = 1; s1.b = 2;
+        spD.splineData.cage.segments = {s0, s1};
+        const EntityId spId = sc.createEntity(spD);
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(spId);
+
+        spline_edit::SplineSelection ssel{};
+        ssel.vertices = {1u};
+        ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Vertex, &ssel, nullptr, false);
+        CHECK(ui.isContextMenuOpen() &&
+              hasLabel("Outline") && hasLabel("Bevel") && hasLabel("Soft") && hasLabel("Equal Tangents") &&
+              hasLabel("Line Cut") && hasLabel("Select Connected") && hasLabel("Invert Selection (I)") &&
+              hasLabel("Loop Selection") && !hasDeleteLabel(),
+              "Spline Vertex context menu matches HTML items with ZERO Delete");
+
+        // All non-zero tangents on vertex 0 show "Hard"
+        ssel.vertices = {0u};
+        spD.splineData.cage.segments[0].ha = {0.25, 0.0, 0.0};
+        sc.setSplineData(spId, spD.splineData, false);
+        ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Vertex, &ssel, nullptr, false);
+        CHECK(ui.isContextMenuOpen() && hasLabel("Hard") && !hasDeleteLabel(),
+              "Spline Vertex menu switches Soft -> Hard when handles are non-zero");
+
+        ssel.vertices.clear();
+        ssel.segments = {0u};
+        ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Edge, &ssel, nullptr, false);
+        CHECK(ui.isContextMenuOpen() && hasLabel("Toggle Border") && !hasDeleteLabel(),
+              "Spline Edge menu includes Toggle Border with ZERO Delete");
+    }
+#endif
+}
+
+static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
+    // 1. Light Kelvin <-> RGB, Cloner spline target, Sweep movement & Symmetry Morph symmetry HASH round-trip
+    {
+        LightParams lpDef{};
+        CHECK(std::abs(lpDef.temperatureK - 6500.0f) < 1e-3f, "LightParams defaults temperatureK to 6500K");
+        const Vec3f c32 = kelvinToLinearRgb(3200.0);
+        const f64 k32 = linearRgbToKelvin(c32);
+        CHECK(std::abs(k32 - 3200.0) <= 150.0, "kelvinToLinearRgb <-> linearRgbToKelvin 3200K round-trip");
+        const Vec3f c65 = kelvinToLinearRgb(6500.0);
+        const f64 k65 = linearRgbToKelvin(c65);
+        CHECK(std::abs(k65 - 6500.0) <= 150.0, "kelvinToLinearRgb <-> linearRgbToKelvin 6500K round-trip");
+
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+
+        EntityCreateDesc spD{}; spD.name = "CirclePath"; spD.kind = EntityKind::Spline;
+        spD.splineData.cage = spline_edit::makeCircleSpline(1.0, 2);
+        const EntityId spId = sc.createEntity(spD);
+
+        EntityCreateDesc clD{}; clD.name = "SplineCloner"; clD.kind = EntityKind::Cloner;
+        clD.clonerParams.mode = ClonerMode::Surface;
+        clD.clonerParams.targetGuid = sc.guids()[sc.toDense(spId)];
+        clD.clonerParams.splineStep = 0.5;
+        clD.clonerParams.splineOffset = 0.05;
+        clD.clonerParams.splineAlignTangent = false;
+        const EntityId clId = sc.createEntity(clD);
+
+        EntityCreateDesc cubeD{}; cubeD.name = "CloneCube"; cubeD.kind = EntityKind::Mesh;
+        cubeD.parent = clId;
+        meshes.push_back(primitives::makeCube(0.1f, 0.1f, 0.1f));
+        cubeD.meshIndex = static_cast<u32>(meshes.size() - 1u);
+        sc.createEntity(cubeD);
+
+        EntityCreateDesc ltD{}; ltD.name = "KeyLight"; ltD.kind = EntityKind::Light;
+        ltD.lightParams.intensity = 1.5f;
+        ltD.lightParams.temperatureK = 3800.0f;
+        ltD.lightParams.color = kelvinToLinearRgb(3800.0);
+        ltD.lightParams.radius = 12.0f;
+        const EntityId ltId = sc.createEntity(ltD);
+
+        EntityCreateDesc swD{}; swD.name = "ParaSweep"; swD.kind = EntityKind::Sweep;
+        swD.sweepParams.parallelMovement = true;
+        const EntityId swId = sc.createEntity(swD);
+
+        EntityCreateDesc symD{}; symD.name = "Sym"; symD.kind = EntityKind::Symmetry;
+        symD.symmetryParams.morphSymmetry = false;
+        const EntityId symId = sc.createEntity(symD);
+
+        std::vector<u32> reb;
+        sc.evaluateCadGenerators(meshes, reb);
+        sc.evaluateHierarchy(jobs);
+
+        sc.setSurfaceClonerMeshes(meshes);
+        std::vector<EvaluatedOccurrence> occPar;
+        sc.collectEvaluatedOccurrences(occPar);
+        CHECK(occPar.size() >= 10u, "Cloner object mode on Spline generates clones along arc length");
+
+        ClonerParams clTan = *sc.clonerParams(clId);
+        clTan.splineAlignTangent = true;
+        sc.setClonerParams(clId, clTan, false);
+        std::vector<EvaluatedOccurrence> occTan;
+        sc.collectEvaluatedOccurrences(occTan);
+        CHECK(occTan.size() == occPar.size(), "Tangent spline align produces matching clone count");
+        bool anyRotDiff = false;
+        for (size_t i = 0; i < std::min(occPar.size(), occTan.size()); ++i) {
+            if (std::abs(occPar[i].world.m[0] - occTan[i].world.m[0]) > 1e-3 ||
+                std::abs(occPar[i].world.m[2] - occTan[i].world.m[2]) > 1e-3) {
+                anyRotDiff = true;
+                break;
+            }
+        }
+        CHECK(anyRotDiff, "Spline Cloner parallel vs tangent changes clone orientation");
+
+        // Export & import HASH preserves all Wave 5 core parameters
+        std::vector<u8> bytes;
+        CHECK(hash::exportSceneToHash(sc, meshes, bytes, 1000.0), "Wave 5 HASH export succeeds");
+        hash::HashDocument doc{};
+        CHECK(hash::decodeHashBytes(bytes, doc), "Wave 5 HASH decode succeeds");
+        SceneStore sc2; std::vector<CanonicalMesh> meshes2; hash::HashImportResult imp{};
+        CHECK(hash::importHashToScene(doc, sc2, meshes2, jobs, imp, 0.001), "Wave 5 HASH import succeeds");
+
+        const EntityId lt2 = sc2.findByGuid(sc.guids()[sc.toDense(ltId)]);
+        CHECK(lt2.isValid() && sc2.lightParams(lt2) &&
+              std::abs(sc2.lightParams(lt2)->temperatureK - 3800.0f) < 50.0f &&
+              std::abs(sc2.lightParams(lt2)->intensity - 1.5f) < 0.05f &&
+              std::abs(sc2.lightParams(lt2)->radius - 12.0f) < 0.1f,
+              "HASH Light preserves temperatureK, intensity & angular size");
+
+        const EntityId sw2 = sc2.findByGuid(sc.guids()[sc.toDense(swId)]);
+        CHECK(sw2.isValid() && sc2.sweepParams(sw2) && sc2.sweepParams(sw2)->parallelMovement,
+              "HASH Sweep preserves movement='parallel'");
+
+        const EntityId sym2 = sc2.findByGuid(sc.guids()[sc.toDense(symId)]);
+        CHECK(sym2.isValid() && sc2.symmetryParams(sym2) && !sc2.symmetryParams(sym2)->morphSymmetry,
+              "HASH Symmetry preserves Morph symmetry flag");
+
+        const EntityId cl2 = sc2.findByGuid(sc.guids()[sc.toDense(clId)]);
+        CHECK(cl2.isValid() && sc2.clonerParams(cl2) &&
+              std::abs(sc2.clonerParams(cl2)->splineStep - 0.5) < 1e-3 &&
+              std::abs(sc2.clonerParams(cl2)->splineOffset - 0.05) < 1e-3 &&
+              sc2.clonerParams(cl2)->splineAlignTangent,
+              "HASH Cloner preserves spline step, offset & tangent align");
+    }
+
+    // 2. Sweep parallelMovement vs RMF tangent geometry verification
+    {
+        SplineCageData prof = spline_edit::makeCircleSpline(0.15, 2);
+        SplineCageData helix = spline_edit::makeHelixSpline(0.7, 1.8, 1.2, 4);
+        CanonicalMesh mPara{}, mTan{};
+        cad::SweepParams pPara{}; pPara.parallelMovement = true;
+        cad::SweepParams pTan{};  pTan.parallelMovement = false;
+        CHECK(cad::generateSweep(prof, helix, pPara, mPara) && !mPara.indices.empty(), "Sweep parallelMovement builds mesh");
+        CHECK(cad::generateSweep(prof, helix, pTan,  mTan)  && !mTan.indices.empty(),  "Sweep RMF tangent builds mesh");
+        CHECK(mPara.positions.size() == mTan.positions.size() && !mPara.positions.empty(), "Sweep modes match vertex layout");
+        bool diff = false;
+        for (size_t i = 0; i < mPara.positions.size(); ++i) {
+            if (length(mPara.positions[i] - mTan.positions[i]) > 1e-3f) { diff = true; break; }
+        }
+        CHECK(diff, "Sweep parallelMovement vs RMF tangent produces distinct cross-section orientation");
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // 3. DirectWrite 14px -> 16px lineHeight, radial gradients, all 11 plugin icons & preserved shader icons
+    {
+        CHECK(std::abs(ui::DirectWriteTextAtlas::lineHeightPx(14.0f) - 16.0f) < 0.01f &&
+              std::abs(ui::DirectWriteTextAtlas::lineHeightPx(28.0f) - 32.0f) < 0.01f,
+              "DirectWriteTextAtlas lineHeightPx matches HTML 16px at 14px monospace");
+
+        const ui::IconId wave5Icons[] = {
+            ui::IconId::TabMaterialMgr, ui::IconId::TabMaterials,
+            ui::IconId::ShadingSolid,   ui::IconId::ShadingRender,
+            ui::IconId::Plugin3dPrinter, ui::IconId::PluginAtomic, ui::IconId::PluginMill,
+            ui::IconId::PluginThermal,   ui::IconId::PluginStructural, ui::IconId::PluginCircuit,
+            ui::IconId::PluginCfd,       ui::IconId::PluginMagneto, ui::IconId::PluginCut,
+            ui::IconId::PluginRf,        ui::IconId::PluginOptics,
+            ui::IconId::TexClearLarge,   ui::IconId::TexClearSmall, ui::IconId::CurvesClose,
+            ui::IconId::TabShaders,      ui::IconId::CurvatureShader, ui::IconId::QuadPatchShader,
+        };
+        for (ui::IconId id : wave5Icons) {
+            u32 nz = 0;
+            CHECK(ui::SvgIconAtlas::testRasterizeIconCpu(id, 1.0f, nz) && nz > 8u,
+                  "Direct2D SVG rasterizes non-empty pixels for radial gradients, plugins & shader icons");
+        }
+    }
+
+    // 4. PanelTab 6-tab enum, numericFieldSpec, isMaterialField & EditorUiState defaults
+    {
+        ui::EditorUi ed;
+        const ui::PanelTab tabs[6] = {
+            ui::PanelTab::Attributes, ui::PanelTab::Objects, ui::PanelTab::MatEditor,
+            ui::PanelTab::Materials,  ui::PanelTab::Textures, ui::PanelTab::Plugins,
+        };
+        for (ui::PanelTab t : tabs) {
+            ed.setActiveTab(t);
+            CHECK(ed.activeTab() == t, "PanelTab switches cleanly across all 6 non-Shader tabs");
+        }
+
+        SceneStore sc;
+        const auto sTemp = ui::EditorUi::numericFieldSpec(ui::EditorUi::kLightTemp, sc, 1000.0);
+        const auto sRad  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kLightRad,  sc, 1000.0);
+        const auto sSub  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kSplineSubdiv, sc, 1000.0);
+        const auto sApp  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kSplineApproxDeg, sc, 1000.0);
+        CHECK(sTemp.minVal == 1000.0 && sTemp.maxVal == 40000.0 && sTemp.prec == 0, "kLightTemp bounds [1000,40000]");
+        CHECK(sRad.minVal == 0.0 && sRad.maxVal == 90.0, "kLightRad bounds [0,90]");
+        CHECK(sSub.isInt && sSub.minVal == 1.0 && sSub.maxVal == 256.0, "kSplineSubdiv bounds [1,256]");
+        CHECK(sApp.minVal == 1.0 && sApp.maxVal == 180.0 && sApp.prec == 0, "kSplineApproxDeg bounds [1,180]");
+        CHECK(ui::EditorUi::isMaterialField(ui::EditorUi::kMatHue) &&
+              ui::EditorUi::isMaterialField(ui::EditorUi::kMatSssRad) &&
+              !ui::EditorUi::isMaterialField(ui::EditorUi::kLightInt) &&
+              !ui::EditorUi::isMaterialField(ui::EditorUi::kPosX),
+              "isMaterialField covers kMatHue..kMatSssRad only");
+
+        ui::EditorUiState st{};
+        CHECK(!st.uvProjectionMode && st.meshLineCutVisibleOnly &&
+              ui::EditorHostEvent::ToggleUvProjectionMode != ui::EditorHostEvent::None &&
+              ui::EditorHostEvent::ToggleMeshLineCutVisibleOnly != ui::EditorHostEvent::None,
+              "EditorUiState & EditorHostEvent expose Wave 5 UV/LineCut modes");
+    }
+#else
+    reportUnavailable("Wave5UiIconsMaterialParity: Windows DirectWrite & Direct2D UI checks");
+#endif
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -4824,6 +5781,10 @@ int main(int argc, char** argv) {
         {"Stage311CoreFidelityAndPerf", "mixed", [&]{ testStage311CoreFidelityAndPerf(jobs, repoRoot); }},
         {"NavigationHoverAndDeterminism", "mixed", [&]{ testNavigationHoverAndDeterminism(jobs, shaderDir); }},
         {"QaParityAndRegressions", "cpu", [&]{ testQaParityAndRegressions(jobs, repoRoot); }},
+        {"Wave2CoreParity", "cpu", [&]{ testWave2CoreParity(jobs); }},
+        {"Wave3RenderAndNavParity", "mixed", [&]{ testWave3RenderAndNavParity(jobs, shaderDir); }},
+        {"Wave4GizmoInputMenusParity", "mixed", [&]{ testWave4GizmoInputMenusParity(jobs); }},
+        {"Wave5UiIconsMaterialParity", "mixed", [&]{ testWave5UiIconsMaterialParity(jobs); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

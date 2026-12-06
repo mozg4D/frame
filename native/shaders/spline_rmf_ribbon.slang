@@ -1154,62 +1154,153 @@ inline float3 evalEdgeCanonicalOrg(StructuredBuffer<float4> cageVerts, Structure
     return bezEval(p0, p1, p2, p3, tEdge);
 }
 
+struct OrgEdgeCD {
+    float3 d0;
+    float3 d1;
+};
+
+inline void orgShiftEdge(const float3 c[4], float3 refP, out float3 outPts[4]) {
+    outPts[0] = c[0] - refP;
+    outPts[1] = c[1] - refP;
+    outPts[2] = c[2] - refP;
+    outPts[3] = c[3] - refP;
+}
+
+inline float3 orgLoadB0(const float3 cPrev[4], const float3 cCur[4]) {
+    float3 p0 = cCur[0];
+    float3 raw = cPrev[2] - p0;
+    float3 ch = cPrev[0] - p0;
+    return length(raw) > 1e-6f * max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
+}
+
+inline float3 orgLoadB3(const float3 cCur[4], const float3 cNext[4]) {
+    float3 p3 = cCur[3];
+    float3 raw = cNext[1] - p3;
+    float3 ch = cNext[3] - p3;
+    return length(raw) > 1e-6f * max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
+}
+
+inline OrgEdgeCD orgEdgeCD(const float3 cPrev[4], const float3 cCur[4], const float3 cNext[4]) {
+    float3 p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
+    float ch = max(1e-12f, length(p3 - p0));
+    float3 a0 = p1 - p0, a1 = p2 - p1, a3 = p3 - p2;
+    float3 t0Fallback = length(p2 - p0) > 1e-6f * ch ? (p2 - p0) : (p3 - p0);
+    float3 t3Fallback = length(p3 - p1) > 1e-6f * ch ? (p3 - p1) : (p3 - p0);
+    float3 T0 = safeUnit(length(a0) > 1e-6f * ch ? a0 : t0Fallback);
+    float3 T3 = safeUnit(length(a3) > 1e-6f * ch ? a3 : t3Fallback);
+
+    float3 b0 = orgLoadB0(cPrev, cCur);
+    float3 b3 = orgLoadB3(cCur, cNext);
+
+    float3 g0Raw = b0 - T0 * dot(b0, T0);
+    float h0 = length(g0Raw);
+    float3 g0 = h0 > 1e-7f * max(1.0f, ch) ? (g0Raw / max(h0, 1e-20f)) : float3(0, 0, 0);
+    float3 g3Raw = b3 - T3 * dot(b3, T3);
+    float h3 = length(g3Raw);
+    float3 g3 = h3 > 1e-7f * max(1.0f, ch) ? (g3Raw / max(h3, 1e-20f)) : float3(0, 0, 0);
+
+    float a0Len = length(a0), a3Len = length(a3);
+    bool hasA0 = a0Len > 1e-6f * max(1.0f, ch);
+    bool hasA3 = a3Len > 1e-6f * max(1.0f, ch);
+    float k0 = hasA0 ? (dot(b0, T0) / max(a0Len, 1e-20f)) : 0.0f;
+    float k3 = hasA3 ? (dot(b3, T3) / max(a3Len, 1e-20f)) : 0.0f;
+    float3 res0 = hasA0 ? float3(0, 0, 0) : (T0 * dot(b0, T0));
+    float3 res3 = hasA3 ? float3(0, 0, 0) : (T3 * dot(b3, T3));
+
+    OrgEdgeCD cd;
+    cd.d0 = (a1 * (2.0f * k0) + a0 * k3 + g0 * h0 + g3 * h0 + g0 * h3 + res0 * 2.0f + res3) * (1.0f / 3.0f);
+    cd.d1 = (a3 * k0 + a1 * (2.0f * k3) + g3 * h0 + g0 * h3 + g3 * h3 + res0 + res3 * 2.0f) * (1.0f / 3.0f);
+    return cd;
+}
+
 inline OrgSample evalOrgQuadGpu(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
                                 StructuredBuffer<uint4> cellDefs, uint ci, float uIn, float vIn) {
+    float3 raw0[4], raw1[4], raw2[4], raw3[4];
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), raw0);
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), raw1);
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 2u), raw2);
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 3u), raw3);
+    float3 refP = raw0[0];
     float3 c0[4], c1[4], c2[4], c3[4];
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), c0);
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), c1);
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 2u), c2);
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 3u), c3);
-    float3 refP = c0[0];
-    float3 p00 = float3(0, 0, 0);
-    float3 p10 = c0[1] - refP, p20 = c0[2] - refP, p30 = c0[3] - refP;
-    float3 p31 = c1[1] - refP, p32 = c1[2] - refP, p33 = c1[3] - refP;
-    float3 p23 = c2[1] - refP, p13 = c2[2] - refP, p03 = c2[3] - refP;
-    float3 p02 = c3[1] - refP, p01 = c3[2] - refP;
-    float3 p11 = p10 + p01 - p00;
-    float3 p21 = p20 + p31 - p30;
-    float3 p12 = p13 + p02 - p03;
-    float3 p22 = p23 + p32 - p33;
+    orgShiftEdge(raw0, refP, c0);
+    orgShiftEdge(raw1, refP, c1);
+    orgShiftEdge(raw2, refP, c2);
+    orgShiftEdge(raw3, refP, c3);
+
+    OrgEdgeCD cd0 = orgEdgeCD(c3, c0, c1);
+    OrgEdgeCD cd1 = orgEdgeCD(c0, c1, c2);
+    OrgEdgeCD cd2 = orgEdgeCD(c1, c2, c3);
+    OrgEdgeCD cd3 = orgEdgeCD(c2, c3, c0);
+
+    float3 p00 = c0[0], p10 = c0[1], p20 = c0[2];
+    float3 p30 = c1[0], p31 = c1[1], p32 = c1[2];
+    float3 p33 = c2[0], p23 = c2[1], p13 = c2[2];
+    float3 p03 = c3[0], p02 = c3[1], p01 = c3[2];
+
+    float3 d10 = cd0.d0, d20 = cd0.d1;
+    float3 d11 = cd1.d0, d21 = cd1.d1;
+    float3 d12 = cd2.d0, d22 = cd2.d1;
+    float3 d13 = cd3.d0, d23 = cd3.d1;
+
+    float3 f11v = p10 + d10, f21v = p20 + d20;
+    float3 f21u = p31 + d11, f22u = p32 + d21;
+    float3 f22v = p23 + d12, f12v = p13 + d22;
+    float3 f12u = p02 + d13, f11u = p01 + d23;
 
     float u = clamp(uIn, 0.0f, 1.0f);
     float v = clamp(vIn, 0.0f, 1.0f);
-    float mu = 1.0f - u, mv = 1.0f - v;
-    float bu0 = mu * mu * mu, bu1 = 3.0f * mu * mu * u, bu2 = 3.0f * mu * u * u, bu3 = u * u * u;
-    float dbu0 = -3.0f * mu * mu, dbu1 = 3.0f * mu * (1.0f - 3.0f * u), dbu2 = 3.0f * u * (2.0f - 3.0f * u), dbu3 = 3.0f * u * u;
-    float bv0 = mv * mv * mv, bv1 = 3.0f * mv * mv * v, bv2 = 3.0f * mv * v * v, bv3 = v * v * v;
-    float dbv0 = -3.0f * mv * mv, dbv1 = 3.0f * mv * (1.0f - 3.0f * v), dbv2 = 3.0f * v * (2.0f - 3.0f * v), dbv3 = 3.0f * v * v;
+    float um = 1.0f - u, vm = 1.0f - v;
+    float bu0 = um * um * um, bu1 = 3.0f * um * um * u, bu2 = 3.0f * um * u * u, bu3 = u * u * u;
+    float bv0 = vm * vm * vm, bv1 = 3.0f * vm * vm * v, bv2 = 3.0f * vm * v * v, bv3 = v * v * v;
+    float dbu0 = -3.0f * um * um, dbu1 = 3.0f * um * (1.0f - 3.0f * u), dbu2 = 3.0f * u * (2.0f - 3.0f * u), dbu3 = 3.0f * u * u;
+    float dbv0 = -3.0f * vm * vm, dbv1 = 3.0f * vm * (1.0f - 3.0f * v), dbv2 = 3.0f * v * (2.0f - 3.0f * v), dbv3 = 3.0f * v * v;
 
-    float3 r0 = p00 * bu0 + p10 * bu1 + p20 * bu2 + p30 * bu3;
-    float3 r1 = p01 * bu0 + p11 * bu1 + p21 * bu2 + p31 * bu3;
-    float3 r2 = p02 * bu0 + p12 * bu1 + p22 * bu2 + p32 * bu3;
-    float3 r3 = p03 * bu0 + p13 * bu1 + p23 * bu2 + p33 * bu3;
-    float3 pos = refP + r0 * bv0 + r1 * bv1 + r2 * bv2 + r3 * bv3;
+    float s00 = max(u + v, 1e-12f);
+    float s10 = max(um + v, 1e-12f);
+    float s11 = max(um + vm, 1e-12f);
+    float s01 = max(u + vm, 1e-12f);
 
-    float3 dr0 = p00 * dbu0 + p10 * dbu1 + p20 * dbu2 + p30 * dbu3;
-    float3 dr1 = p01 * dbu0 + p11 * dbu1 + p21 * dbu2 + p31 * dbu3;
-    float3 dr2 = p02 * dbu0 + p12 * dbu1 + p22 * dbu2 + p32 * dbu3;
-    float3 dr3 = p03 * dbu0 + p13 * dbu1 + p23 * dbu2 + p33 * dbu3;
-    float3 du = dr0 * bv0 + dr1 * bv1 + dr2 * bv2 + dr3 * bv3;
-    float3 dv = r0 * dbv0 + r1 * dbv1 + r2 * dbv2 + r3 * dbv3;
-    float3 rawN = cross(du, dv);
-    if (dot(rawN, rawN) < 1e-18f) {
-        float uc = clamp(u, 1e-3f, 1.0f - 1e-3f), vc = clamp(v, 1e-3f, 1.0f - 1e-3f);
-        float mcu = 1.0f - uc, mcv = 1.0f - vc;
-        float cbu0 = mcu * mcu * mcu, cbu1 = 3.0f * mcu * mcu * uc, cbu2 = 3.0f * mcu * uc * uc, cbu3 = uc * uc * uc;
-        float cdbu0 = -3.0f * mcu * mcu, cdbu1 = 3.0f * mcu * (1.0f - 3.0f * uc), cdbu2 = 3.0f * uc * (2.0f - 3.0f * uc), cdbu3 = 3.0f * uc * uc;
-        float cbv0 = mcv * mcv * mcv, cbv1 = 3.0f * mcv * mcv * vc, cbv2 = 3.0f * mcv * vc * vc, cbv3 = vc * vc * vc;
-        float cdbv0 = -3.0f * mcv * mcv, cdbv1 = 3.0f * mcv * (1.0f - 3.0f * vc), cdbv2 = 3.0f * vc * (2.0f - 3.0f * vc), cdbv3 = 3.0f * vc * vc;
-        float3 cr0 = p00 * cbu0 + p10 * cbu1 + p20 * cbu2 + p30 * cbu3;
-        float3 cr1 = p01 * cbu0 + p11 * cbu1 + p21 * cbu2 + p31 * cbu3;
-        float3 cr2 = p02 * cbu0 + p12 * cbu1 + p22 * cbu2 + p32 * cbu3;
-        float3 cr3 = p03 * cbu0 + p13 * cbu1 + p23 * cbu2 + p33 * cbu3;
-        float3 cdr0 = p00 * cdbu0 + p10 * cdbu1 + p20 * cdbu2 + p30 * cdbu3;
-        float3 cdr1 = p01 * cdbu0 + p11 * cdbu1 + p21 * cdbu2 + p31 * cdbu3;
-        float3 cdr2 = p02 * cdbu0 + p12 * cdbu1 + p22 * cdbu2 + p32 * cdbu3;
-        float3 cdr3 = p03 * cdbu0 + p13 * cdbu1 + p23 * cdbu2 + p33 * cdbu3;
-        rawN = cross(cdr0 * cbv0 + cdr1 * cbv1 + cdr2 * cbv2 + cdr3 * cbv3,
-                     cr0 * cdbv0 + cr1 * cdbv1 + cr2 * cdbv2 + cr3 * cdbv3);
+    float3 q11 = (f11v * u + f11u * v) / s00;
+    float3 q21 = (f21v * um + f21u * v) / s10;
+    float3 q22 = (f22v * um + f22u * vm) / s11;
+    float3 q12 = (f12v * u + f12u * vm) / s01;
+
+    float3 row0 = p00 * bu0 + p10 * bu1 + p20 * bu2 + p30 * bu3;
+    float3 row1 = p01 * bu0 + q11 * bu1 + q21 * bu2 + p31 * bu3;
+    float3 row2 = p02 * bu0 + q12 * bu1 + q22 * bu2 + p32 * bu3;
+    float3 row3 = p03 * bu0 + p13 * bu1 + p23 * bu2 + p33 * bu3;
+    float3 pos = refP + row0 * bv0 + row1 * bv1 + row2 * bv2 + row3 * bv3;
+
+    float3 du = float3(0, 0, 0), dv = float3(0, 0, 0);
+    if (v <= 1e-6f) {
+        du = bezDeriv(p00, p10, p20, p30, u);
+        dv = bezEval(orgLoadB0(c3, c0), d10, d20, orgLoadB3(c0, c1), u) * 3.0f;
+    } else if (v >= 1.0f - 1e-6f) {
+        du = bezDeriv(p03, p13, p23, p33, u);
+        dv = bezEval(orgLoadB3(c2, c3), d22, d12, orgLoadB0(c1, c2), u) * -3.0f;
+    } else if (u <= 1e-6f) {
+        dv = bezDeriv(p00, p01, p02, p03, v);
+        du = bezEval(orgLoadB3(c3, c0), d23, d13, orgLoadB0(c2, c3), v) * 3.0f;
+    } else if (u >= 1.0f - 1e-6f) {
+        dv = bezDeriv(p30, p31, p32, p33, v);
+        du = bezEval(orgLoadB0(c0, c1), d11, d21, orgLoadB3(c1, c2), v) * -3.0f;
+    } else {
+        float3 dq11u = (f11v - f11u) * (v / (s00 * s00));
+        float3 dq11v = (f11u - f11v) * (u / (s00 * s00));
+        float3 dq21u = (f21u - f21v) * (v / (s10 * s10));
+        float3 dq21v = (f21u - f21v) * (um / (s10 * s10));
+        float3 dq22u = (f22u - f22v) * (vm / (s11 * s11));
+        float3 dq22v = (f22v - f22u) * (um / (s11 * s11));
+        float3 dq12u = (f12v - f12u) * (vm / (s01 * s01));
+        float3 dq12v = (f12v - f12u) * (u / (s01 * s01));
+
+        float3 drow0u = p00 * dbu0 + p10 * dbu1 + p20 * dbu2 + p30 * dbu3;
+        float3 drow1u = p01 * dbu0 + q11 * dbu1 + q21 * dbu2 + p31 * dbu3 + dq11u * bu1 + dq21u * bu2;
+        float3 drow2u = p02 * dbu0 + q12 * dbu1 + q22 * dbu2 + p32 * dbu3 + dq12u * bu1 + dq22u * bu2;
+        float3 drow3u = p03 * dbu0 + p13 * dbu1 + p23 * dbu2 + p33 * dbu3;
+        du = drow0u * bv0 + drow1u * bv1 + drow2u * bv2 + drow3u * bv3;
+        dv = row0 * dbv0 + row1 * dbv1 + row2 * dbv2 + row3 * dbv3
+           + (dq11v * bu1 + dq21v * bu2) * bv1 + (dq12v * bu1 + dq22v * bu2) * bv2;
     }
     if (v <= 1e-6f)            pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), u);
     else if (u >= 1.0f - 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), v);
@@ -1217,42 +1308,88 @@ inline OrgSample evalOrgQuadGpu(StructuredBuffer<float4> cageVerts, StructuredBu
     else if (u <= 1e-6f)       pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 3u), 1.0f - v);
     OrgSample res;
     res.pos  = pos;
-    res.norm = safeNorm(rawN);
+    res.norm = safeNorm(cross(du, dv));
     return res;
+}
+
+inline float3 evalOrgTriPosRawGpu(const float3 c0[4], const float3 c1[4], const float3 c2[4],
+                                  OrgEdgeCD cd0, OrgEdgeCD cd1, OrgEdgeCD cd2, float w1, float w2) {
+    float w0 = max(0.0f, 1.0f - w1 - w2);
+    float3 p300 = c0[0], p210 = c0[1], p120 = c0[2];
+    float3 p030 = c1[0], p021 = c1[1], p012 = c1[2];
+    float3 p003 = c2[0], p102 = c2[1], p201 = c2[2];
+
+    float3 c0a = ((p210 + cd0.d0) * 3.0f - p201) * 0.5f;
+    float3 c0b = ((p120 + cd0.d1) * 3.0f - p021) * 0.5f;
+    float3 c1a = ((p021 + cd1.d0) * 3.0f - p120) * 0.5f;
+    float3 c1b = ((p012 + cd1.d1) * 3.0f - p102) * 0.5f;
+    float3 c2a = ((p102 + cd2.d0) * 3.0f - p012) * 0.5f;
+    float3 c2b = ((p201 + cd2.d1) * 3.0f - p210) * 0.5f;
+
+    float3 C0 = (c0a * w0 + c0b * w1) / max(w0 + w1, 1e-12f);
+    float3 C1 = (c1a * w1 + c1b * w2) / max(w1 + w2, 1e-12f);
+    float3 C2 = (c2a * w2 + c2b * w0) / max(w2 + w0, 1e-12f);
+    float W0 = (w0 * w1) * (w0 * w1);
+    float W1 = (w1 * w2) * (w1 * w2);
+    float W2 = (w2 * w0) * (w2 * w0);
+    float Wsum = W0 + W1 + W2;
+    float3 C = (Wsum > 1e-24f)
+        ? ((C0 * W0 + C1 * W1 + C2 * W2) / max(Wsum, 1e-24f))
+        : ((c0a + c0b + c1a + c1b + c2a + c2b) * (1.0f / 6.0f));
+
+    float w02 = w0 * w0, w12 = w1 * w1, w22 = w2 * w2;
+    return p300 * (w02 * w0) + p030 * (w12 * w1) + p003 * (w22 * w2)
+         + (p210 * (w02 * w1) + p120 * (w0 * w12) + p021 * (w12 * w2)
+          + p012 * (w1 * w22) + p102 * (w22 * w0) + p201 * (w2 * w02)) * 3.0f
+         + C * (6.0f * w0 * w1 * w2);
 }
 
 inline OrgSample evalOrgTriGpu(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
                                StructuredBuffer<uint4> cellDefs, uint ci, float w1In, float w2In) {
+    float3 raw0[4], raw1[4], raw2[4];
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), raw0);
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), raw1);
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 2u), raw2);
+    float3 refP = raw0[0];
     float3 c0[4], c1[4], c2[4];
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), c0);
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), c1);
-    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 2u), c2);
-    float3 refP = c0[0];
-    float3 b300 = float3(0, 0, 0), b030 = c0[3] - refP, b003 = c2[0] - refP;
-    float3 b210 = c0[1] - refP, b120 = c0[2] - refP;
-    float3 b021 = c1[1] - refP, b012 = c1[2] - refP;
-    float3 b102 = c2[1] - refP, b201 = c2[2] - refP;
-    float3 b111 = 0.25f * (b210 + b120 + b021 + b012 + b102 + b201) - (1.0f / 6.0f) * (b300 + b030 + b003);
+    orgShiftEdge(raw0, refP, c0);
+    orgShiftEdge(raw1, refP, c1);
+    orgShiftEdge(raw2, refP, c2);
+    OrgEdgeCD cd0 = orgEdgeCD(c2, c0, c1);
+    OrgEdgeCD cd1 = orgEdgeCD(c0, c1, c2);
+    OrgEdgeCD cd2 = orgEdgeCD(c1, c2, c0);
 
     float w1 = max(0.0f, w1In), w2 = max(0.0f, w2In), w0 = max(0.0f, 1.0f - w1 - w2);
-    float3 pos = refP
-        + (w0 * w0 * w0) * b300 + (w1 * w1 * w1) * b030 + (w2 * w2 * w2) * b003
-        + 3.0f * (w0 * w0 * w1 * b210 + w0 * w1 * w1 * b120 + w1 * w1 * w2 * b021
-                + w1 * w2 * w2 * b012 + w2 * w2 * w0 * b102 + w2 * w0 * w0 * b201)
-        + (6.0f * w0 * w1 * w2) * b111;
+    float3 pos = refP + evalOrgTriPosRawGpu(c0, c1, c2, cd0, cd1, cd2, w1, w2);
 
-    float3 dp0 = 3.0f * (w0 * w0 * b300 + 2.0f * w0 * w1 * b210 + w1 * w1 * b120 + 2.0f * w0 * w2 * b201 + w2 * w2 * b102 + 2.0f * w1 * w2 * b111);
-    float3 dp1 = 3.0f * (w0 * w0 * b210 + 2.0f * w0 * w1 * b120 + w1 * w1 * b030 + 2.0f * w1 * w2 * b021 + w2 * w2 * b012 + 2.0f * w0 * w2 * b111);
-    float3 dp2 = 3.0f * (w0 * w0 * b201 + 2.0f * w0 * w2 * b102 + w2 * w2 * b003 + 2.0f * w1 * w2 * b012 + w1 * w1 * b021 + 2.0f * w0 * w1 * b111);
-    float3 rawN = cross(dp1 - dp0, dp2 - dp0);
-    if (dot(rawN, rawN) < 1e-18f) rawN = cross(b030 - b300, b003 - b300);
+    float3 n = float3(0, 0, 0);
+    if (w2 <= 1e-5f) {
+        float3 tU = bezDeriv(c0[0], c0[1], c0[2], c1[0], w1);
+        float3 tV = bezEval(orgLoadB0(c2, c0), cd0.d0, cd0.d1, orgLoadB3(c0, c1), w1) * 3.0f;
+        n = cross(tU, tV);
+    } else if (w0 <= 1e-5f) {
+        float3 tU = bezDeriv(c1[0], c1[1], c1[2], c2[0], w2);
+        float3 tV = bezEval(orgLoadB0(c0, c1), cd1.d0, cd1.d1, orgLoadB3(c1, c2), w2) * 3.0f;
+        n = cross(tU, tV);
+    } else if (w1 <= 1e-5f) {
+        float3 tU = bezDeriv(c2[0], c2[1], c2[2], c0[0], w0);
+        float3 tV = bezEval(orgLoadB0(c1, c2), cd2.d0, cd2.d1, orgLoadB3(c2, c0), w0) * 3.0f;
+        n = cross(tU, tV);
+    } else {
+        float h = min(1e-3f, 0.25f * min(w0, min(w1, w2)));
+        float3 du = evalOrgTriPosRawGpu(c0, c1, c2, cd0, cd1, cd2, w1 + h, w2)
+                  - evalOrgTriPosRawGpu(c0, c1, c2, cd0, cd1, cd2, w1 - h, w2);
+        float3 dv = evalOrgTriPosRawGpu(c0, c1, c2, cd0, cd1, cd2, w1, w2 + h)
+                  - evalOrgTriPosRawGpu(c0, c1, c2, cd0, cd1, cd2, w1, w2 - h);
+        n = cross(du, dv);
+    }
     if (w2 <= 1e-6f)      pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), w1 / max(w0 + w1, 1e-12f));
     else if (w0 <= 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 1u), w2 / max(w1 + w2, 1e-12f));
     else if (w1 <= 1e-6f) pos = evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 2u), w0 / max(w2 + w0, 1e-12f));
 
     OrgSample res;
     res.pos  = pos;
-    res.norm = safeNorm(rawN);
+    res.norm = safeNorm(n);
     return res;
 }
 
@@ -1288,10 +1425,11 @@ inline OrgSample evalOrgDigonGpu(StructuredBuffer<float4> cageVerts, StructuredB
 }
 
 inline float3 evalOrgPentPosGpu(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
-                                StructuredBuffer<uint4> cellDefs, uint ci, float x, float y) {
+                                StructuredBuffer<uint4> cellDefs, uint ci, float x, float y, float3 refP) {
     const float VX[5] = {0.0f, 0.951056516f, 0.587785252f, -0.587785252f, -0.951056516f};
     const float VY[5] = {-1.0f, -0.309016994f, 0.809016994f, 0.809016994f, -0.309016994f};
     const float scaleL = 1.051462224f;
+    const float alphaH = 2.472135955f;
     float d[5]; float minD = 1e9f; uint minK = 0u;
     for (uint i = 0u; i < 5u; ++i) {
         uint j = (i + 1u) % 5u;
@@ -1303,22 +1441,50 @@ inline float3 evalOrgPentPosGpu(StructuredBuffer<float4> cageVerts, StructuredBu
         float dp = d[(minK + 4u) % 5u], dn = d[(minK + 1u) % 5u];
         return evalEdgeCanonicalOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, minK), dp / max(dp + dn, 1e-12f));
     }
-    float3 refP = float3(0, 0, 0), acc = float3(0, 0, 0);
+    float3 acc = float3(0, 0, 0);
     float sumW = 0.0f;
     for (uint k = 0u; k < 5u; ++k) {
         uint prev = (k + 4u) % 5u, next = (k + 1u) % 5u;
-        uint opp1 = (k + 2u) % 5u, opp2 = (k + 3u) % 5u;
-        float w = (d[next] * d[next]) * (d[opp1] * d[opp1]) * (d[opp2] * d[opp2]);
+        uint opp0 = (k + 3u) % 5u, opp1 = (k + 2u) % 5u;
+        float w = (d[next] * d[next]) * (d[opp1] * d[opp1]) * (d[opp0] * d[opp0]);
         float s = d[prev] / max(d[prev] + d[next], 1e-12f);
-        float t = d[k] / max(d[k] + d[opp2], 1e-12f);
-        float3 eCur[4], ePrev[4];
-        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, k), eCur);
-        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, prev), ePrev);
-        float3 Pk = eCur[0];
-        float3 q = Pk + (bezEval(eCur[0], eCur[1], eCur[2], eCur[3], s) - Pk)
-                      + (bezEval(ePrev[0], ePrev[1], ePrev[2], ePrev[3], 1.0f - t) - Pk);
-        if (k == 0u) refP = q;
-        acc += (q - refP) * w;
+        float d2 = d[opp1], d3 = d[opp0];
+        float h = d[k] / max(d[k] + alphaH * (d2 * d3) / max(d2 + d3, 1e-12f), 1e-12f);
+
+        float3 rCur[4], rPrev[4], rNext[4], rOpp0[4], rOpp1[4];
+        float3 eCur[4], ePrev[4], eNext[4], eOpp0[4], eOpp1[4];
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, k), rCur);
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, prev), rPrev);
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, next), rNext);
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, opp0), rOpp0);
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, opp1), rOpp1);
+        orgShiftEdge(rCur, refP, eCur);
+        orgShiftEdge(rPrev, refP, ePrev);
+        orgShiftEdge(rNext, refP, eNext);
+        orgShiftEdge(rOpp0, refP, eOpp0);
+        orgShiftEdge(rOpp1, refP, eOpp1);
+        OrgEdgeCD cd = orgEdgeCD(ePrev, eCur, eNext);
+
+        float3 A = bezEval(eCur[0], eCur[1], eCur[2], eCur[3], s);
+        float3 opP0 = eOpp0[3];
+        float3 opP1 = bezEval(eOpp0[0], eOpp0[1], eOpp0[2], opP0, 0.5f);
+        float3 opP2 = eOpp0[0];
+        float3 opP3 = bezEval(eOpp1[0], eOpp1[1], eOpp1[2], opP2, 0.5f);
+        float3 opP4 = eOpp1[0];
+        float3 B = lagrange5(opP0, opP1, opP2, opP3, opP4, s);
+
+        float3 chord = B - A;
+        float3 rawDA = bezEval(orgLoadB0(ePrev, eCur), cd.d0, cd.d1, orgLoadB3(eCur, eNext), s) * 3.0f;
+        float3 dirA = safeNorm(rawDA);
+        float3 dA = dirA * idealSpeed(chord, dirA);
+
+        float3 dB0 = safeNorm(ePrev[0] - ePrev[1]);
+        float3 dB1 = safeNorm(eNext[3] - eNext[2]);
+        float3 dirB = safeNorm(lerp(dB0, dB1, s));
+        float3 dB = dirB * idealSpeed(-chord, -dirB);
+
+        float3 Rk = hermiteEval(A, B, dA, dB, h);
+        acc += Rk * w;
         sumW += w;
     }
     return refP + acc / max(sumW, 1e-24f);
@@ -1326,16 +1492,47 @@ inline float3 evalOrgPentPosGpu(StructuredBuffer<float4> cageVerts, StructuredBu
 
 inline OrgSample evalOrgPentGpu(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
                                 StructuredBuffer<uint4> cellDefs, uint ci, float x, float y) {
-    float3 pos = evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, x, y);
-    float h = 2e-3f;
-    float cx = x * 0.996f, cy = y * 0.996f;
-    float3 du = evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, cx + h, cy)
-              - evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, cx - h, cy);
-    float3 dv = evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, cx, cy + h)
-              - evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, cx, cy - h);
+    const float VX[5] = {0.0f, 0.951056516f, 0.587785252f, -0.587785252f, -0.951056516f};
+    const float VY[5] = {-1.0f, -0.309016994f, 0.809016994f, 0.809016994f, -0.309016994f};
+    const float scaleL = 1.051462224f;
+    float3 raw0[4];
+    loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, 0u), raw0);
+    float3 refP = raw0[0];
+    float d[5]; float minD = 1e9f; uint minK = 0u;
+    for (uint i = 0u; i < 5u; ++i) {
+        uint j = (i + 1u) % 5u;
+        float ax = VX[i], ay = VY[i], bx = VX[j], by = VY[j];
+        d[i] = abs(((ay - by) * x + (bx - ax) * y + (ax * by - bx * ay)) * scaleL);
+        if (d[i] < minD) { minD = d[i]; minK = i; }
+    }
+    float3 pos = evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, x, y, refP);
+    float3 n = float3(0, 0, 0);
+    if (minD <= 1e-4f) {
+        uint k = minK, prev = (k + 4u) % 5u, next = (k + 1u) % 5u;
+        float s = d[prev] / max(d[prev] + d[next], 1e-12f);
+        float3 rCur[4], rPrev[4], rNext[4];
+        float3 eCur[4], ePrev[4], eNext[4];
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, k), rCur);
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, prev), rPrev);
+        loadCageEdgePtsOrg(cageVerts, cageEdges, cellEdgeSrv(cellDefs, ci, next), rNext);
+        orgShiftEdge(rCur, refP, eCur);
+        orgShiftEdge(rPrev, refP, ePrev);
+        orgShiftEdge(rNext, refP, eNext);
+        OrgEdgeCD cd = orgEdgeCD(ePrev, eCur, eNext);
+        float3 tU = bezDeriv(eCur[0], eCur[1], eCur[2], eCur[3], s);
+        float3 tV = bezEval(orgLoadB0(ePrev, eCur), cd.d0, cd.d1, orgLoadB3(eCur, eNext), s) * 3.0f;
+        n = cross(tU, tV);
+    } else {
+        float h = min(2e-3f, 0.25f * minD);
+        float3 du = evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, x + h, y, refP)
+                  - evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, x - h, y, refP);
+        float3 dv = evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, x, y + h, refP)
+                  - evalOrgPentPosGpu(cageVerts, cageEdges, cellDefs, ci, x, y - h, refP);
+        n = cross(du, dv);
+    }
     OrgSample res;
     res.pos  = pos;
-    res.norm = safeNorm(cross(du, dv));
+    res.norm = safeNorm(n);
     return res;
 }
 

@@ -3129,82 +3129,218 @@ inline void loadOrientedEdgeCP(const SplineCageData& cage, SplineCellEdgeRef ref
     }
 }
 
-SurfSample evalOrgQuadCpu(const Vec3f c0[4], const Vec3f c1[4], const Vec3f c2[4], const Vec3f c3[4], f32 uIn, f32 vIn, f32 flipSign) {
-    const Vec3f refP = c0[0];
-    const Vec3f p00{0, 0, 0};
-    const Vec3f p10 = c0[1] - refP, p20 = c0[2] - refP, p30 = c0[3] - refP;
-    const Vec3f p31 = c1[1] - refP, p32 = c1[2] - refP, p33 = c1[3] - refP;
-    const Vec3f p23 = c2[1] - refP, p13 = c2[2] - refP, p03 = c2[3] - refP;
-    const Vec3f p02 = c3[1] - refP, p01 = c3[2] - refP;
-    const Vec3f p11 = p10 + p01 - p00;
-    const Vec3f p21 = p20 + p31 - p30;
-    const Vec3f p12 = p13 + p02 - p03;
-    const Vec3f p22 = p23 + p32 - p33;
+struct OrgEdgeCD {
+    Vec3f d0{};
+    Vec3f d1{};
+};
+
+inline void orgShiftEdge(const Vec3f c[4], Vec3f refP, Vec3f outPts[4]) {
+    outPts[0] = c[0] - refP;
+    outPts[1] = c[1] - refP;
+    outPts[2] = c[2] - refP;
+    outPts[3] = c[3] - refP;
+}
+
+inline Vec3f orgLoadB0(const Vec3f cPrev[4], const Vec3f cCur[4]) {
+    const Vec3f p0  = cCur[0];
+    const Vec3f raw = cPrev[2] - p0;
+    const Vec3f ch  = cPrev[0] - p0;
+    return length(raw) > 1e-6f * std::max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
+}
+
+inline Vec3f orgLoadB3(const Vec3f cCur[4], const Vec3f cNext[4]) {
+    const Vec3f p3  = cCur[3];
+    const Vec3f raw = cNext[1] - p3;
+    const Vec3f ch  = cNext[3] - p3;
+    return length(raw) > 1e-6f * std::max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
+}
+
+inline OrgEdgeCD orgEdgeCD(const Vec3f cPrev[4], const Vec3f cCur[4], const Vec3f cNext[4]) {
+    const Vec3f p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
+    const f32 ch   = std::max(1e-12f, length(p3 - p0));
+    const Vec3f a0 = p1 - p0, a1 = p2 - p1, a3 = p3 - p2;
+    const Vec3f t0Fallback = length(p2 - p0) > 1e-6f * ch ? (p2 - p0) : (p3 - p0);
+    const Vec3f t3Fallback = length(p3 - p1) > 1e-6f * ch ? (p3 - p1) : (p3 - p0);
+    const Vec3f T0 = safeUnit(length(a0) > 1e-6f * ch ? a0 : t0Fallback);
+    const Vec3f T3 = safeUnit(length(a3) > 1e-6f * ch ? a3 : t3Fallback);
+
+    const Vec3f b0 = orgLoadB0(cPrev, cCur);
+    const Vec3f b3 = orgLoadB3(cCur, cNext);
+
+    const Vec3f g0Raw = b0 - T0 * dot(b0, T0);
+    const f32   h0    = length(g0Raw);
+    const Vec3f g0    = h0 > 1e-7f * std::max(1.0f, ch) ? (g0Raw * (1.0f / std::max(h0, 1e-20f))) : Vec3f{0, 0, 0};
+    const Vec3f g3Raw = b3 - T3 * dot(b3, T3);
+    const f32   h3    = length(g3Raw);
+    const Vec3f g3    = h3 > 1e-7f * std::max(1.0f, ch) ? (g3Raw * (1.0f / std::max(h3, 1e-20f))) : Vec3f{0, 0, 0};
+
+    const f32  a0Len = length(a0), a3Len = length(a3);
+    const bool hasA0 = a0Len > 1e-6f * std::max(1.0f, ch);
+    const bool hasA3 = a3Len > 1e-6f * std::max(1.0f, ch);
+    const f32  k0    = hasA0 ? (dot(b0, T0) / std::max(a0Len, 1e-20f)) : 0.0f;
+    const f32  k3    = hasA3 ? (dot(b3, T3) / std::max(a3Len, 1e-20f)) : 0.0f;
+    const Vec3f res0 = hasA0 ? Vec3f{0, 0, 0} : (T0 * dot(b0, T0));
+    const Vec3f res3 = hasA3 ? Vec3f{0, 0, 0} : (T3 * dot(b3, T3));
+
+    OrgEdgeCD cd{};
+    cd.d0 = (a1 * (2.0f * k0) + a0 * k3 + g0 * h0 + g3 * h0 + g0 * h3 + res0 * 2.0f + res3) * (1.0f / 3.0f);
+    cd.d1 = (a3 * k0 + a1 * (2.0f * k3) + g3 * h0 + g0 * h3 + g3 * h3 + res0 + res3 * 2.0f) * (1.0f / 3.0f);
+    return cd;
+}
+
+SurfSample evalOrgQuadCpu(const Vec3f raw0[4], const Vec3f raw1[4], const Vec3f raw2[4], const Vec3f raw3[4], f32 uIn, f32 vIn, f32 flipSign) {
+    const Vec3f refP = raw0[0];
+    Vec3f c0[4], c1[4], c2[4], c3[4];
+    orgShiftEdge(raw0, refP, c0);
+    orgShiftEdge(raw1, refP, c1);
+    orgShiftEdge(raw2, refP, c2);
+    orgShiftEdge(raw3, refP, c3);
+
+    const OrgEdgeCD cd0 = orgEdgeCD(c3, c0, c1);
+    const OrgEdgeCD cd1 = orgEdgeCD(c0, c1, c2);
+    const OrgEdgeCD cd2 = orgEdgeCD(c1, c2, c3);
+    const OrgEdgeCD cd3 = orgEdgeCD(c2, c3, c0);
+
+    const Vec3f p00 = c0[0], p10 = c0[1], p20 = c0[2];
+    const Vec3f p30 = c1[0], p31 = c1[1], p32 = c1[2];
+    const Vec3f p33 = c2[0], p23 = c2[1], p13 = c2[2];
+    const Vec3f p03 = c3[0], p02 = c3[1], p01 = c3[2];
+
+    const Vec3f d10 = cd0.d0, d20 = cd0.d1;
+    const Vec3f d11 = cd1.d0, d21 = cd1.d1;
+    const Vec3f d12 = cd2.d0, d22 = cd2.d1;
+    const Vec3f d13 = cd3.d0, d23 = cd3.d1;
+
+    const Vec3f f11v = p10 + d10, f21v = p20 + d20;
+    const Vec3f f21u = p31 + d11, f22u = p32 + d21;
+    const Vec3f f22v = p23 + d12, f12v = p13 + d22;
+    const Vec3f f12u = p02 + d13, f11u = p01 + d23;
 
     const f32 u = std::clamp(uIn, 0.0f, 1.0f);
     const f32 v = std::clamp(vIn, 0.0f, 1.0f);
-    const f32 mu = 1.0f - u, mv = 1.0f - v;
-    const f32 bu0 = mu * mu * mu, bu1 = 3.0f * mu * mu * u, bu2 = 3.0f * mu * u * u, bu3 = u * u * u;
-    const f32 dbu0 = -3.0f * mu * mu, dbu1 = 3.0f * mu * (1.0f - 3.0f * u), dbu2 = 3.0f * u * (2.0f - 3.0f * u), dbu3 = 3.0f * u * u;
-    const f32 bv0 = mv * mv * mv, bv1 = 3.0f * mv * mv * v, bv2 = 3.0f * mv * v * v, bv3 = v * v * v;
-    const f32 dbv0 = -3.0f * mv * mv, dbv1 = 3.0f * mv * (1.0f - 3.0f * v), dbv2 = 3.0f * v * (2.0f - 3.0f * v), dbv3 = 3.0f * v * v;
+    const f32 um = 1.0f - u, vm = 1.0f - v;
+    const f32 bu0 = um * um * um, bu1 = 3.0f * um * um * u, bu2 = 3.0f * um * u * u, bu3 = u * u * u;
+    const f32 bv0 = vm * vm * vm, bv1 = 3.0f * vm * vm * v, bv2 = 3.0f * vm * v * v, bv3 = v * v * v;
+    const f32 dbu0 = -3.0f * um * um, dbu1 = 3.0f * um * (1.0f - 3.0f * u), dbu2 = 3.0f * u * (2.0f - 3.0f * u), dbu3 = 3.0f * u * u;
+    const f32 dbv0 = -3.0f * vm * vm, dbv1 = 3.0f * vm * (1.0f - 3.0f * v), dbv2 = 3.0f * v * (2.0f - 3.0f * v), dbv3 = 3.0f * v * v;
 
-    const Vec3f r0 = p00 * bu0 + p10 * bu1 + p20 * bu2 + p30 * bu3;
-    const Vec3f r1 = p01 * bu0 + p11 * bu1 + p21 * bu2 + p31 * bu3;
-    const Vec3f r2 = p02 * bu0 + p12 * bu1 + p22 * bu2 + p32 * bu3;
-    const Vec3f r3 = p03 * bu0 + p13 * bu1 + p23 * bu2 + p33 * bu3;
-    const Vec3f pos = refP + r0 * bv0 + r1 * bv1 + r2 * bv2 + r3 * bv3;
+    const f32 s00 = std::max(u + v, 1e-12f);
+    const f32 s10 = std::max(um + v, 1e-12f);
+    const f32 s11 = std::max(um + vm, 1e-12f);
+    const f32 s01 = std::max(u + vm, 1e-12f);
 
-    const Vec3f dr0 = p00 * dbu0 + p10 * dbu1 + p20 * dbu2 + p30 * dbu3;
-    const Vec3f dr1 = p01 * dbu0 + p11 * dbu1 + p21 * dbu2 + p31 * dbu3;
-    const Vec3f dr2 = p02 * dbu0 + p12 * dbu1 + p22 * dbu2 + p32 * dbu3;
-    const Vec3f dr3 = p03 * dbu0 + p13 * dbu1 + p23 * dbu2 + p33 * dbu3;
-    Vec3f du = dr0 * bv0 + dr1 * bv1 + dr2 * bv2 + dr3 * bv3;
-    Vec3f dv = r0 * dbv0 + r1 * dbv1 + r2 * dbv2 + r3 * dbv3;
-    Vec3f rawN = cross(du, dv);
-    if (dot(rawN, rawN) < 1e-18f) {
-        const f32 uc = std::clamp(u, 1e-3f, 1.0f - 1e-3f), vc = std::clamp(v, 1e-3f, 1.0f - 1e-3f);
-        const f32 mcu = 1.0f - uc, mcv = 1.0f - vc;
-        const f32 cbu0 = mcu * mcu * mcu, cbu1 = 3.0f * mcu * mcu * uc, cbu2 = 3.0f * mcu * uc * uc, cbu3 = uc * uc * uc;
-        const f32 cdbu0 = -3.0f * mcu * mcu, cdbu1 = 3.0f * mcu * (1.0f - 3.0f * uc), cdbu2 = 3.0f * uc * (2.0f - 3.0f * uc), cdbu3 = 3.0f * uc * uc;
-        const f32 cbv0 = mcv * mcv * mcv, cbv1 = 3.0f * mcv * mcv * vc, cbv2 = 3.0f * mcv * vc * vc, cbv3 = vc * vc * vc;
-        const f32 cdbv0 = -3.0f * mcv * mcv, cdbv1 = 3.0f * mcv * (1.0f - 3.0f * vc), cdbv2 = 3.0f * vc * (2.0f - 3.0f * vc), cdbv3 = 3.0f * vc * vc;
-        const Vec3f cr0 = p00 * cbu0 + p10 * cbu1 + p20 * cbu2 + p30 * cbu3;
-        const Vec3f cr1 = p01 * cbu0 + p11 * cbu1 + p21 * cbu2 + p31 * cbu3;
-        const Vec3f cr2 = p02 * cbu0 + p12 * cbu1 + p22 * cbu2 + p32 * cbu3;
-        const Vec3f cr3 = p03 * cbu0 + p13 * cbu1 + p23 * cbu2 + p33 * cbu3;
-        const Vec3f cdr0 = p00 * cdbu0 + p10 * cdbu1 + p20 * cdbu2 + p30 * cdbu3;
-        const Vec3f cdr1 = p01 * cdbu0 + p11 * cdbu1 + p21 * cdbu2 + p31 * cdbu3;
-        const Vec3f cdr2 = p02 * cdbu0 + p12 * cdbu1 + p22 * cdbu2 + p32 * cdbu3;
-        const Vec3f cdr3 = p03 * cdbu0 + p13 * cdbu1 + p23 * cdbu2 + p33 * cdbu3;
-        rawN = cross(cdr0 * cbv0 + cdr1 * cbv1 + cdr2 * cbv2 + cdr3 * cbv3,
-                     cr0 * cdbv0 + cr1 * cdbv1 + cr2 * cdbv2 + cr3 * cdbv3);
+    const Vec3f q11 = (f11v * u + f11u * v) * (1.0f / s00);
+    const Vec3f q21 = (f21v * um + f21u * v) * (1.0f / s10);
+    const Vec3f q22 = (f22v * um + f22u * vm) * (1.0f / s11);
+    const Vec3f q12 = (f12v * u + f12u * vm) * (1.0f / s01);
+
+    const Vec3f row0 = p00 * bu0 + p10 * bu1 + p20 * bu2 + p30 * bu3;
+    const Vec3f row1 = p01 * bu0 + q11 * bu1 + q21 * bu2 + p31 * bu3;
+    const Vec3f row2 = p02 * bu0 + q12 * bu1 + q22 * bu2 + p32 * bu3;
+    const Vec3f row3 = p03 * bu0 + p13 * bu1 + p23 * bu2 + p33 * bu3;
+    const Vec3f pos  = refP + row0 * bv0 + row1 * bv1 + row2 * bv2 + row3 * bv3;
+
+    Vec3f du{0, 0, 0}, dv{0, 0, 0};
+    if (v <= 1e-6f) {
+        du = bezDeriv(p00, p10, p20, p30, u);
+        dv = bezEval(orgLoadB0(c3, c0), d10, d20, orgLoadB3(c0, c1), u) * 3.0f;
+    } else if (v >= 1.0f - 1e-6f) {
+        du = bezDeriv(p03, p13, p23, p33, u);
+        dv = bezEval(orgLoadB3(c2, c3), d22, d12, orgLoadB0(c1, c2), u) * -3.0f;
+    } else if (u <= 1e-6f) {
+        dv = bezDeriv(p00, p01, p02, p03, v);
+        du = bezEval(orgLoadB3(c3, c0), d23, d13, orgLoadB0(c2, c3), v) * 3.0f;
+    } else if (u >= 1.0f - 1e-6f) {
+        dv = bezDeriv(p30, p31, p32, p33, v);
+        du = bezEval(orgLoadB0(c0, c1), d11, d21, orgLoadB3(c1, c2), v) * -3.0f;
+    } else {
+        const Vec3f dq11u = (f11v - f11u) * (v / (s00 * s00));
+        const Vec3f dq11v = (f11u - f11v) * (u / (s00 * s00));
+        const Vec3f dq21u = (f21u - f21v) * (v / (s10 * s10));
+        const Vec3f dq21v = (f21u - f21v) * (um / (s10 * s10));
+        const Vec3f dq22u = (f22u - f22v) * (vm / (s11 * s11));
+        const Vec3f dq22v = (f22v - f22u) * (um / (s11 * s11));
+        const Vec3f dq12u = (f12v - f12u) * (vm / (s01 * s01));
+        const Vec3f dq12v = (f12v - f12u) * (u / (s01 * s01));
+
+        const Vec3f drow0u = p00 * dbu0 + p10 * dbu1 + p20 * dbu2 + p30 * dbu3;
+        const Vec3f drow1u = p01 * dbu0 + q11 * dbu1 + q21 * dbu2 + p31 * dbu3 + dq11u * bu1 + dq21u * bu2;
+        const Vec3f drow2u = p02 * dbu0 + q12 * dbu1 + q22 * dbu2 + p32 * dbu3 + dq12u * bu1 + dq22u * bu2;
+        const Vec3f drow3u = p03 * dbu0 + p13 * dbu1 + p23 * dbu2 + p33 * dbu3;
+        du = drow0u * bv0 + drow1u * bv1 + drow2u * bv2 + drow3u * bv3;
+        dv = row0 * dbv0 + row1 * dbv1 + row2 * dbv2 + row3 * dbv3
+           + (dq11v * bu1 + dq21v * bu2) * bv1 + (dq12v * bu1 + dq22v * bu2) * bv2;
     }
-    return {pos, safeNorm(rawN) * flipSign};
+    return {pos, safeNorm(cross(du, dv)) * flipSign};
 }
 
-SurfSample evalOrgTriCpu(const Vec3f c0[4], const Vec3f c1[4], const Vec3f c2[4], f32 w1In, f32 w2In, f32 flipSign) {
-    const Vec3f refP = c0[0];
-    const Vec3f b300{0, 0, 0}, b030 = c0[3] - refP, b003 = c2[0] - refP;
-    const Vec3f b210 = c0[1] - refP, b120 = c0[2] - refP;
-    const Vec3f b021 = c1[1] - refP, b012 = c1[2] - refP;
-    const Vec3f b102 = c2[1] - refP, b201 = c2[2] - refP;
-    const Vec3f b111 = (b210 + b120 + b021 + b012 + b102 + b201) * 0.25f - (b300 + b030 + b003) * (1.0f / 6.0f);
+inline Vec3f evalOrgTriPosRawCpu(const Vec3f c0[4], const Vec3f c1[4], const Vec3f c2[4],
+                                 const OrgEdgeCD& cd0, const OrgEdgeCD& cd1, const OrgEdgeCD& cd2, f32 w1, f32 w2) {
+    const f32 w0 = std::max(0.0f, 1.0f - w1 - w2);
+    const Vec3f p300 = c0[0], p210 = c0[1], p120 = c0[2];
+    const Vec3f p030 = c1[0], p021 = c1[1], p012 = c1[2];
+    const Vec3f p003 = c2[0], p102 = c2[1], p201 = c2[2];
+
+    const Vec3f c0a = ((p210 + cd0.d0) * 3.0f - p201) * 0.5f;
+    const Vec3f c0b = ((p120 + cd0.d1) * 3.0f - p021) * 0.5f;
+    const Vec3f c1a = ((p021 + cd1.d0) * 3.0f - p120) * 0.5f;
+    const Vec3f c1b = ((p012 + cd1.d1) * 3.0f - p102) * 0.5f;
+    const Vec3f c2a = ((p102 + cd2.d0) * 3.0f - p012) * 0.5f;
+    const Vec3f c2b = ((p201 + cd2.d1) * 3.0f - p210) * 0.5f;
+
+    const Vec3f C0 = (c0a * w0 + c0b * w1) * (1.0f / std::max(w0 + w1, 1e-12f));
+    const Vec3f C1 = (c1a * w1 + c1b * w2) * (1.0f / std::max(w1 + w2, 1e-12f));
+    const Vec3f C2 = (c2a * w2 + c2b * w0) * (1.0f / std::max(w2 + w0, 1e-12f));
+    const f32 W0 = (w0 * w1) * (w0 * w1);
+    const f32 W1 = (w1 * w2) * (w1 * w2);
+    const f32 W2 = (w2 * w0) * (w2 * w0);
+    const f32 Wsum = W0 + W1 + W2;
+    const Vec3f C = (Wsum > 1e-24f)
+        ? ((C0 * W0 + C1 * W1 + C2 * W2) * (1.0f / std::max(Wsum, 1e-24f)))
+        : ((c0a + c0b + c1a + c1b + c2a + c2b) * (1.0f / 6.0f));
+
+    const f32 w02 = w0 * w0, w12 = w1 * w1, w22 = w2 * w2;
+    return p300 * (w02 * w0) + p030 * (w12 * w1) + p003 * (w22 * w2)
+         + (p210 * (w02 * w1) + p120 * (w0 * w12) + p021 * (w12 * w2)
+          + p012 * (w1 * w22) + p102 * (w22 * w0) + p201 * (w2 * w02)) * 3.0f
+         + C * (6.0f * w0 * w1 * w2);
+}
+
+SurfSample evalOrgTriCpu(const Vec3f raw0[4], const Vec3f raw1[4], const Vec3f raw2[4], f32 w1In, f32 w2In, f32 flipSign) {
+    const Vec3f refP = raw0[0];
+    Vec3f c0[4], c1[4], c2[4];
+    orgShiftEdge(raw0, refP, c0);
+    orgShiftEdge(raw1, refP, c1);
+    orgShiftEdge(raw2, refP, c2);
+    const OrgEdgeCD cd0 = orgEdgeCD(c2, c0, c1);
+    const OrgEdgeCD cd1 = orgEdgeCD(c0, c1, c2);
+    const OrgEdgeCD cd2 = orgEdgeCD(c1, c2, c0);
+
     const f32 w1 = std::max(0.0f, w1In), w2 = std::max(0.0f, w2In), w0 = std::max(0.0f, 1.0f - w1 - w2);
-    const Vec3f pos = refP
-        + b300 * (w0 * w0 * w0) + b030 * (w1 * w1 * w1) + b003 * (w2 * w2 * w2)
-        + (b210 * (w0 * w0 * w1) + b120 * (w0 * w1 * w1) + b021 * (w1 * w1 * w2)
-           + b012 * (w1 * w2 * w2) + b102 * (w2 * w2 * w0) + b201 * (w2 * w0 * w0)) * 3.0f
-        + b111 * (6.0f * w0 * w1 * w2);
-    const Vec3f dp0 = (b300 * (w0 * w0) + b210 * (2.0f * w0 * w1) + b120 * (w1 * w1)
-                       + b201 * (2.0f * w0 * w2) + b102 * (w2 * w2) + b111 * (2.0f * w1 * w2)) * 3.0f;
-    const Vec3f dp1 = (b210 * (w0 * w0) + b120 * (2.0f * w0 * w1) + b030 * (w1 * w1)
-                       + b021 * (2.0f * w1 * w2) + b012 * (w2 * w2) + b111 * (2.0f * w0 * w2)) * 3.0f;
-    const Vec3f dp2 = (b201 * (w0 * w0) + b102 * (2.0f * w0 * w2) + b003 * (w2 * w2)
-                       + b012 * (2.0f * w1 * w2) + b021 * (w1 * w1) + b111 * (2.0f * w0 * w1)) * 3.0f;
-    Vec3f rawN = cross(dp1 - dp0, dp2 - dp0);
-    if (dot(rawN, rawN) < 1e-18f) rawN = cross(b030 - b300, b003 - b300);
-    return {pos, safeNorm(rawN) * flipSign};
+    const Vec3f pos = refP + evalOrgTriPosRawCpu(c0, c1, c2, cd0, cd1, cd2, w1, w2);
+
+    Vec3f n{0, 0, 0};
+    if (w2 <= 1e-5f) {
+        const Vec3f tU = bezDeriv(c0[0], c0[1], c0[2], c1[0], w1);
+        const Vec3f tV = bezEval(orgLoadB0(c2, c0), cd0.d0, cd0.d1, orgLoadB3(c0, c1), w1) * 3.0f;
+        n = cross(tU, tV);
+    } else if (w0 <= 1e-5f) {
+        const Vec3f tU = bezDeriv(c1[0], c1[1], c1[2], c2[0], w2);
+        const Vec3f tV = bezEval(orgLoadB0(c0, c1), cd1.d0, cd1.d1, orgLoadB3(c1, c2), w2) * 3.0f;
+        n = cross(tU, tV);
+    } else if (w1 <= 1e-5f) {
+        const Vec3f tU = bezDeriv(c2[0], c2[1], c2[2], c0[0], w0);
+        const Vec3f tV = bezEval(orgLoadB0(c1, c2), cd2.d0, cd2.d1, orgLoadB3(c2, c0), w0) * 3.0f;
+        n = cross(tU, tV);
+    } else {
+        const f32 h = std::min(1e-3f, 0.25f * std::min({w0, w1, w2}));
+        const Vec3f du = evalOrgTriPosRawCpu(c0, c1, c2, cd0, cd1, cd2, w1 + h, w2)
+                       - evalOrgTriPosRawCpu(c0, c1, c2, cd0, cd1, cd2, w1 - h, w2);
+        const Vec3f dv = evalOrgTriPosRawCpu(c0, c1, c2, cd0, cd1, cd2, w1, w2 + h)
+                       - evalOrgTriPosRawCpu(c0, c1, c2, cd0, cd1, cd2, w1, w2 - h);
+        n = cross(du, dv);
+    }
+    return {pos, safeNorm(n) * flipSign};
 }
 
 SurfSample evalOrgDigonCpu(const Vec3f c0[4], const Vec3f c1[4], f32 uIn, f32 vIn, f32 flipSign) {
@@ -3223,48 +3359,98 @@ SurfSample evalOrgDigonCpu(const Vec3f c0[4], const Vec3f c1[4], f32 uIn, f32 vI
     return {pos, safeNorm(n)};
 }
 
+inline Vec3f evalOrgPentPosCpu(const Vec3f ec[5][4], f32 x, f32 y, Vec3f refP) {
+    constexpr f32 scaleL = 1.051462224f;
+    constexpr f32 alphaH = 2.472135955f;
+    f32 d[5]{};
+    f32 minD = 1e9f;
+    int minK = 0;
+    for (int i = 0; i < 5; ++i) {
+        const int j = (i + 1) % 5;
+        const f32 ax = kPentVX[i], ay = kPentVY[i], bx = kPentVX[j], by = kPentVY[j];
+        d[i] = std::abs(((ay - by) * x + (bx - ax) * y + (ax * by - bx * ay)) * scaleL);
+        if (d[i] < minD) { minD = d[i]; minK = i; }
+    }
+    if (minD < 1e-5f) {
+        const f32 dp = d[(minK + 4) % 5], dn = d[(minK + 1) % 5];
+        const f32 s = dp / std::max(dp + dn, 1e-12f);
+        return bezEval(ec[minK][0], ec[minK][1], ec[minK][2], ec[minK][3], s);
+    }
+    Vec3f acc{0, 0, 0};
+    f32 sumW = 0.0f;
+    for (int k = 0; k < 5; ++k) {
+        const int prev = (k + 4) % 5, next = (k + 1) % 5;
+        const int opp0 = (k + 3) % 5, opp1 = (k + 2) % 5;
+        const f32 w = (d[next] * d[next]) * (d[opp1] * d[opp1]) * (d[opp0] * d[opp0]);
+        const f32 s = d[prev] / std::max(d[prev] + d[next], 1e-12f);
+        const f32 d2 = d[opp1], d3 = d[opp0];
+        const f32 h = d[k] / std::max(d[k] + alphaH * (d2 * d3) / std::max(d2 + d3, 1e-12f), 1e-12f);
+
+        Vec3f eCur[4], ePrev[4], eNext[4], eOpp0[4], eOpp1[4];
+        orgShiftEdge(ec[k], refP, eCur);
+        orgShiftEdge(ec[prev], refP, ePrev);
+        orgShiftEdge(ec[next], refP, eNext);
+        orgShiftEdge(ec[opp0], refP, eOpp0);
+        orgShiftEdge(ec[opp1], refP, eOpp1);
+        const OrgEdgeCD cd = orgEdgeCD(ePrev, eCur, eNext);
+
+        const Vec3f A = bezEval(eCur[0], eCur[1], eCur[2], eCur[3], s);
+        const Vec3f opP0 = eOpp0[3];
+        const Vec3f opP1 = bezEval(eOpp0[0], eOpp0[1], eOpp0[2], opP0, 0.5f);
+        const Vec3f opP2 = eOpp0[0];
+        const Vec3f opP3 = bezEval(eOpp1[0], eOpp1[1], eOpp1[2], opP2, 0.5f);
+        const Vec3f opP4 = eOpp1[0];
+        const Vec3f B = lagrange5(opP0, opP1, opP2, opP3, opP4, s);
+
+        const Vec3f chord = B - A;
+        const Vec3f rawDA = bezEval(orgLoadB0(ePrev, eCur), cd.d0, cd.d1, orgLoadB3(eCur, eNext), s) * 3.0f;
+        const Vec3f dirA  = safeNorm(rawDA);
+        const Vec3f dA    = dirA * idealSpeed(chord, dirA);
+
+        const Vec3f dB0  = safeNorm(ePrev[0] - ePrev[1]);
+        const Vec3f dB1  = safeNorm(eNext[3] - eNext[2]);
+        const Vec3f dirB = safeNorm(mix3(dB0, dB1, s));
+        const Vec3f dB   = dirB * idealSpeed(-chord, -dirB);
+
+        const Vec3f Rk = hermiteEval(A, B, dA, dB, h);
+        acc = acc + Rk * w;
+        sumW += w;
+    }
+    return refP + acc * (1.0f / std::max(sumW, 1e-24f));
+}
+
 SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign) {
-    // Charrot-Gregory smooth 5-sided Organic patch matching csOrganicEval in spline_rmf_ribbon.slang
-    auto evalPos = [&](f32 px, f32 py) -> Vec3f {
-        f32 d[5]{};
-        for (int k = 0; k < 5; ++k) {
-            const int nk = (k + 1) % 5;
-            const f32 ex = kPentVX[nk] - kPentVX[k];
-            const f32 ey = kPentVY[nk] - kPentVY[k];
-            const f32 eLen = std::max(std::sqrt(ex * ex + ey * ey), 1e-6f);
-            // Inward perpendicular distance from edge k
-            d[k] = std::max(0.0f, (-(px - kPentVX[k]) * ey + (py - kPentVY[k]) * ex) / eLen);
-        }
-        Vec3f acc{0.0f, 0.0f, 0.0f};
-        f32 wSum = 0.0f;
-        for (int k = 0; k < 5; ++k) {
-            const int prev = (k + 4) % 5;
-            const int e1 = (k + 1) % 5;
-            const int e2 = (k + 2) % 5;
-            const int e3 = (k + 3) % 5;
-            const f32 num = d[e1] * d[e2] * d[e3];
-            const f32 w   = num * num;
-            const f32 u   = std::clamp(d[prev] / std::max(d[prev] + d[e1], 1e-6f), 0.0f, 1.0f);
-            const f32 v   = std::clamp(d[k] / std::max(d[k] + d[e2], 1e-6f), 0.0f, 1.0f);
-            const Vec3f cA = bezEval(ec[k][0], ec[k][1], ec[k][2], ec[k][3], u);
-            const Vec3f cB = bezEval(ec[prev][0], ec[prev][1], ec[prev][2], ec[prev][3], 1.0f - v);
-            const Vec3f corner = ec[k][0];
-            const Vec3f rK = cA + cB - corner;
-            acc = acc + rK * w;
-            wSum += w;
-        }
-        if (wSum > 1e-18f) return acc * (1.0f / wSum);
-        Vec3f avg{0.0f, 0.0f, 0.0f};
-        for (int k = 0; k < 5; ++k) avg = avg + ec[k][0];
-        return avg * 0.2f;
-    };
-    const Vec3f p = evalPos(x, y);
-    const f32 eps = 1e-3f;
-    const Vec3f dpX = evalPos(x + eps, y) - evalPos(x - eps, y);
-    const Vec3f dpY = evalPos(x, y + eps) - evalPos(x, y - eps);
-    Vec3f n = cross(dpX, dpY) * flipSign;
-    if (dot(n, n) < 1e-18f) n = Vec3f{0.0f, 1.0f, 0.0f};
-    return {p, safeNorm(n)};
+    constexpr f32 scaleL = 1.051462224f;
+    const Vec3f refP = ec[0][0];
+    f32 d[5]{};
+    f32 minD = 1e9f;
+    int minK = 0;
+    for (int i = 0; i < 5; ++i) {
+        const int j = (i + 1) % 5;
+        const f32 ax = kPentVX[i], ay = kPentVY[i], bx = kPentVX[j], by = kPentVY[j];
+        d[i] = std::abs(((ay - by) * x + (bx - ax) * y + (ax * by - bx * ay)) * scaleL);
+        if (d[i] < minD) { minD = d[i]; minK = i; }
+    }
+    const Vec3f pos = evalOrgPentPosCpu(ec, x, y, refP);
+    Vec3f n{0, 0, 0};
+    if (minD <= 1e-4f) {
+        const int k = minK, prev = (k + 4) % 5, next = (k + 1) % 5;
+        const f32 s = d[prev] / std::max(d[prev] + d[next], 1e-12f);
+        Vec3f eCur[4], ePrev[4], eNext[4];
+        orgShiftEdge(ec[k], refP, eCur);
+        orgShiftEdge(ec[prev], refP, ePrev);
+        orgShiftEdge(ec[next], refP, eNext);
+        const OrgEdgeCD cd = orgEdgeCD(ePrev, eCur, eNext);
+        const Vec3f tU = bezDeriv(eCur[0], eCur[1], eCur[2], eCur[3], s);
+        const Vec3f tV = bezEval(orgLoadB0(ePrev, eCur), cd.d0, cd.d1, orgLoadB3(eCur, eNext), s) * 3.0f;
+        n = cross(tU, tV);
+    } else {
+        const f32 h = std::min(2e-3f, 0.25f * minD);
+        const Vec3f du = evalOrgPentPosCpu(ec, x + h, y, refP) - evalOrgPentPosCpu(ec, x - h, y, refP);
+        const Vec3f dv = evalOrgPentPosCpu(ec, x, y + h, refP) - evalOrgPentPosCpu(ec, x, y - h, refP);
+        n = cross(du, dv);
+    }
+    return {pos, safeNorm(n) * flipSign};
 }
 
 } // namespace

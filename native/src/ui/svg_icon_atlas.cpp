@@ -62,6 +62,95 @@ void convertPbgraToStraightRgba(const u8* srcPbgra, u32 srcStride, u8* dstRgba, 
     }
 }
 
+D2D1_COLOR_F rgbHex(u32 hex) {
+    return D2D1::ColorF(
+        static_cast<f32>((hex >> 16) & 0xFFu) / 255.0f,
+        static_cast<f32>((hex >> 8) & 0xFFu) / 255.0f,
+        static_cast<f32>(hex & 0xFFu) / 255.0f,
+        1.0f);
+}
+
+struct GradStopSpec {
+    f32 pos;
+    u32 hex;
+};
+
+void fillRadialSphere(ID2D1DeviceContext5* dc5,
+                      f32 cx,
+                      f32 cy,
+                      f32 radius,
+                      f32 svgCxPct,
+                      f32 svgCyPct,
+                      f32 svgRPct,
+                      const GradStopSpec* stops,
+                      size_t stopCount) {
+    std::vector<D2D1_GRADIENT_STOP> d2dStops(stopCount);
+    for (size_t i = 0; i < stopCount; ++i) {
+        d2dStops[i] = D2D1::GradientStop(stops[i].pos, rgbHex(stops[i].hex));
+    }
+    gpu::ComPtr<ID2D1GradientStopCollection> coll;
+    if (FAILED(dc5->CreateGradientStopCollection(d2dStops.data(), static_cast<UINT32>(stopCount), &coll)) || !coll) {
+        return;
+    }
+    const f32 offX = (svgCxPct - 0.5f) * 2.0f * radius;
+    const f32 offY = (svgCyPct - 0.5f) * 2.0f * radius;
+    const f32 rPx  = svgRPct * 2.0f * radius;
+    gpu::ComPtr<ID2D1RadialGradientBrush> brush;
+    if (FAILED(dc5->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(cx, cy), D2D1::Point2F(offX, offY), rPx, rPx),
+            coll.Get(), &brush)) || !brush) {
+        return;
+    }
+    dc5->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush.Get());
+}
+
+void drawIconToDc(ID2D1DeviceContext5* dc5, IconId id, ID2D1SvgDocument* svgDoc) {
+    if (id == IconId::TabPlugins) {
+        dc5->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        if (svgDoc) dc5->DrawSvgDocument(svgDoc);
+        dc5->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        return;
+    }
+    if (id == IconId::TabMaterials) {
+        static constexpr GradStopSpec kM1[2] = {{0.0f, 0xABABABu}, {1.0f, 0x504735u}};
+        static constexpr GradStopSpec kM2[2] = {{0.0f, 0xABABABu}, {1.0f, 0x24335Cu}};
+        static constexpr GradStopSpec kM3[2] = {{0.0f, 0xABABABu}, {1.0f, 0x3D3455u}};
+        static constexpr GradStopSpec kM4[2] = {{0.0f, 0xABABABu}, {1.0f, 0x44273Bu}};
+        fillRadialSphere(dc5,  9.5f,  9.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM1, 2);
+        fillRadialSphere(dc5, 22.5f,  9.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM2, 2);
+        fillRadialSphere(dc5,  9.5f, 22.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM3, 2);
+        fillRadialSphere(dc5, 22.5f, 22.5f, 5.5f, 0.35f, 0.35f, 0.65f, kM4, 2);
+        return;
+    }
+    if (id == IconId::TabMaterialMgr) {
+        static constexpr GradStopSpec kMM[2] = {{0.0f, 0xB5B5B5u}, {1.0f, 0x575757u}};
+        fillRadialSphere(dc5, 13.0f, 13.0f, 9.0f, 0.35f, 0.35f, 0.65f, kMM, 2);
+        gpu::ComPtr<ID2D1SolidColorBrush> strokeBrush;
+        if (SUCCEEDED(dc5->CreateSolidColorBrush(rgbHex(0xABABABu), &strokeBrush)) && strokeBrush) {
+            dc5->DrawLine(D2D1::Point2F(14.5f, 25.5f), D2D1::Point2F(28.5f, 25.5f), strokeBrush.Get(), 1.0f);
+            dc5->FillEllipse(D2D1::Ellipse(D2D1::Point2F(22.0f, 25.5f), 2.0f, 2.0f), strokeBrush.Get());
+        }
+        return;
+    }
+    if (id == IconId::ShadingSolid) {
+        static constexpr GradStopSpec kSol[2] = {{0.0f, 0x808080u}, {1.0f, 0x2C2C2Cu}};
+        fillRadialSphere(dc5, 16.0f, 16.0f, 10.5f, 0.38f, 0.33f, 0.70f, kSol, 2);
+        return;
+    }
+    if (id == IconId::ShadingRender) {
+        static constexpr GradStopSpec kRen[5] = {
+            {0.00f, 0xFFFFFFu}, {0.22f, 0xD2DCE8u}, {0.58f, 0x5D728Au},
+            {0.86f, 0x222A36u}, {1.00f, 0x48586Bu}
+        };
+        fillRadialSphere(dc5, 16.0f, 16.0f, 10.5f, 0.35f, 0.30f, 0.72f, kRen, 5);
+        return;
+    }
+    if (svgDoc) {
+        dc5->DrawSvgDocument(svgDoc);
+    }
+}
+
 } // namespace
 
 bool SvgIconAtlas::init(gpu::Dx12Context& ctx) {
@@ -183,7 +272,7 @@ bool SvgIconAtlas::rebuildAtScale(f32 scale) {
         dc5->SetTransform(
             D2D1::Matrix3x2F::Scale(scale, scale) *
             D2D1::Matrix3x2F::Translation(static_cast<f32>(shelfX), static_cast<f32>(shelfY)));
-        dc5->DrawSvgDocument(svgDoc.Get());
+        drawIconToDc(dc5.Get(), static_cast<IconId>(i), svgDoc.Get());
         dc5->SetTransform(D2D1::Matrix3x2F::Identity());
         dc5->PopAxisAlignedClip();
 
@@ -283,8 +372,9 @@ void SvgIconAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
     atlasUploadedOnce_ = true;
 }
 
-bool SvgIconAtlas::testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPixels) {
+bool SvgIconAtlas::testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPixels, u32* outLitRgbPixels) {
     outNonZeroPixels = 0;
+    if (outLitRgbPixels) *outLitRgbPixels = 0;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     const SvgIconSpec& spec = getSvgIconSpec(id);
@@ -321,10 +411,12 @@ bool SvgIconAtlas::testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPix
         return false;
     }
 
+    dc5->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     dc5->BeginDraw();
     dc5->Clear(D2D1::ColorF(0, 0, 0, 0));
     dc5->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
-    dc5->DrawSvgDocument(svgDoc.Get());
+    drawIconToDc(dc5.Get(), id, svgDoc.Get());
+    dc5->SetTransform(D2D1::Matrix3x2F::Identity());
     if (FAILED(dc5->EndDraw())) return false;
 
     WICRect lockR{0, 0, static_cast<INT>(pw), static_cast<INT>(ph)};
@@ -336,7 +428,14 @@ bool SvgIconAtlas::testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPix
     for (u32 y = 0; y < ph; ++y) {
         const u8* row = ptr + static_cast<size_t>(y) * stride;
         for (u32 x = 0; x < pw; ++x) {
-            if (row[x * 4 + 3] > 8) ++outNonZeroPixels;
+            const u8 b = row[x * 4 + 0];
+            const u8 g = row[x * 4 + 1];
+            const u8 r = row[x * 4 + 2];
+            const u8 a = row[x * 4 + 3];
+            if (a > 8) {
+                ++outNonZeroPixels;
+                if (outLitRgbPixels && (r > 32 || g > 32 || b > 32)) ++(*outLitRgbPixels);
+            }
         }
     }
     return true;

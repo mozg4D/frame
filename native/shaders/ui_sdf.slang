@@ -91,16 +91,28 @@ inline float3 uiHslToSrgb(float hDeg, float sPct, float lPct) {
 }
 
 // Matches index.html renderBaseMatToCanvas studio sphere preview!
+inline float3 sampleHtmlStudioEnv(float2 uv, float blurNorm) {
+    float v = saturate(uv.y);
+    float3 envRamp;
+    if (v < 0.35f) {
+        envRamp = lerp(float3(0.667f, 0.667f, 0.667f), float3(0.400f, 0.400f, 0.400f), v / 0.35f);
+    } else if (v < 0.65f) {
+        envRamp = lerp(float3(0.400f, 0.400f, 0.400f), float3(0.165f, 0.165f, 0.165f), (v - 0.35f) / 0.30f);
+    } else {
+        envRamp = lerp(float3(0.165f, 0.165f, 0.165f), float3(0.039f, 0.039f, 0.039f), (v - 0.65f) / 0.35f);
+    }
+    float spotRad = 0.34375f + blurNorm;
+    float d = length(uv - float2(0.28125f, 0.1875f));
+    float spotA = saturate(1.0f - d / max(spotRad, 1e-4f)) * 0.85f * (0.34375f / max(spotRad, 1e-4f));
+    return envRamp + float3(1.0f, 1.0f, 0.961f) * spotA;
+}
+
 inline float4 shadeMaterialSphere(float2 uv, UiQuad q) {
     float2 p = uv * 2.0f - 1.0f;
     float r2 = dot(p, p);
     float distPx = (sqrt(max(r2, 0.0f)) - 1.0f) * 0.5f * min(q.rectPx.z - q.rectPx.x, q.rectPx.w - q.rectPx.y);
     float cov = saturate(0.5f - distPx);
     if (cov <= 0.001f) return float4(0, 0, 0, 0);
-
-    float z = sqrt(max(1.0f - r2, 0.0f));
-    float3 N = normalize(float3(p.x, -p.y, z));
-    float3 V = float3(0.0f, 0.0f, 1.0f);
 
     float hDeg = q.uvRect.x;
     float sPct = q.uvRect.y;
@@ -114,49 +126,60 @@ inline float4 shadeMaterialSphere(float2 uv, UiQuad q) {
     float ior   = max(1.0f, asfloat(q.pad1));
 
     float3 base = uiHslToSrgb(hDeg, sPct, lPct);
+    float reflection = pow((ior - 1.0f) / (ior + 1.0f), 2.0f);
+    float blurNorm = pow(rough, 1.5f) * (20.0f / 53.0f);
+    float bodyAlpha = saturate(1.0f - opac);
+
+    float3 envCol = sampleHtmlStudioEnv(uv, blurNorm);
+    float att = 1.0f - metal * (1.0f - rough * 0.3f);
+    float3 layerCol = sqrt(max(base * 0.5f, 0.0f)) * att;
+    layerCol += envCol * (2.5f * reflection + metal);
+    layerCol *= 1.0f + metal * (base - 1.0f);
     if (q.pad2 != kInvalidVisId) {
         Texture2D<float4> albedoTex = ResourceDescriptorHeap[q.pad2];
-        float2 sphereUv = float2(atan2(N.x, N.z) / (2.0f * 3.14159265f) + 0.5f, acos(clamp(N.y, -1.0f, 1.0f)) / 3.14159265f);
-        float4 ts = albedoTex.Sample(gSampLinearWrap, sphereUv);
-        base *= ts.rgb;
+        float4 ts = albedoTex.Sample(gSampLinearClamp, uv);
+        layerCol *= ts.rgb;
+    }
+    if (emm > 0.0f) {
+        layerCol += base * emm;
+    }
+    if (sss > 0.0f) {
+        float rimT = saturate(length(p));
+        layerCol += base * ((1.0f - metal) * 0.42f * sss * rimT);
     }
 
-    // Studio environment ramp + soft top-left studio light (matches index.html envImg & renderBaseMatToCanvas)
-    float3 R = reflect(-V, N);
-    float envY = saturate(R.y * 0.5f + 0.5f);
-    float envRamp = lerp(0.05f, 0.72f, smoothstep(0.0f, 1.0f, envY));
-    float3 keyL = normalize(float3(-0.36f, 0.44f, 0.82f));
-    float3 H = normalize(keyL + V);
-    float NdotL = saturate(dot(N, keyL));
-    float NdotH = saturate(dot(N, H));
-    float NdotV = saturate(dot(N, V));
+    bool darkBg = ((q.kindAndTex & 0x100u) != 0u);
+    float3 outCol = darkBg ? float3(0.149f, 0.149f, 0.149f) : float3(0.0f, 0.0f, 0.0f);
+    float  outA   = darkBg ? 1.0f : 0.0f;
+    outCol = outCol * (1.0f - bodyAlpha) + saturate(layerCol) * bodyAlpha;
+    outA   = outA + bodyAlpha * (1.0f - outA);
 
-    float f0 = pow((ior - 1.0f) / (ior + 1.0f), 2.0f);
-    float fresnel = f0 + (1.0f - f0) * pow(1.0f - NdotV, 5.0f);
+    if (opac > 0.0f && (reflection > 0.0f || metal > 0.0f)) {
+        float glassReflect = opac * (metal + (1.0f - metal) * min(1.5f, reflection / 0.04f));
+        float envA = min(1.0f, opac * 0.85f);
+        outCol += envCol * (1.8f * reflection + metal * 0.8f) * envA;
+        outA = saturate(outA + envA * 0.35f);
 
-    float specPow = lerp(160.0f, 4.0f, pow(rough, 0.75f));
-    float specNorm = lerp(1.35f, 0.14f, rough);
-    float spec = pow(NdotH, specPow) * specNorm;
-    float envRefl = lerp(envRamp, 0.34f, rough * 0.7f);
-
-    float bodyAlpha = saturate(1.0f - opac);
-    float3 diffuseCol = base * (1.0f - metal * (1.0f - rough * 0.25f)) * (0.28f + 0.72f * NdotL);
-    float3 specTint = lerp(float3(1.0f, 1.0f, 1.0f), base, metal);
-    float3 reflCol = specTint * (envRefl * lerp(fresnel * 2.2f, 1.0f, metal) + spec * (metal + (1.0f - metal) * (f0 / 0.04f)));
-
-    // Subtle rim SSS
-    float3 sssCol = base * pow(1.0f - NdotV, 2.0f) * (1.0f - metal) * sss * 0.45f;
-    // Emissive
-    float3 emmCol = base * emm * 1.1f;
-
-    float3 col = (diffuseCol + sssCol + emmCol) * bodyAlpha + reflCol * lerp(bodyAlpha, 1.0f, saturate(fresnel * 2.5f + metal + opac));
-    // Glass fresnel rim when transparent
-    float alpha = saturate(bodyAlpha + opac * saturate(fresnel * 1.4f + spec * 0.9f));
-    if (opac > 0.01f) {
-        col += lerp(float3(0.75f, 0.78f, 0.82f), base, 0.3f) * pow(1.0f - NdotV, 2.6f) * opac * 0.55f;
+        float radDist = length(p);
+        float rimA = min(0.85f, glassReflect * (0.55f - 0.30f * rough));
+        float fMid = smoothstep(0.4f, 1.0f, radDist);
+        float3 rimCol = lerp(0.7f + 0.3f * base, float3(1.0f, 1.0f, 1.0f), fMid);
+        float  rimW   = lerp(0.25f, 1.0f, fMid) * rimA * fMid;
+        outCol += rimCol * rimW;
+        outA = saturate(outA + rimW);
     }
 
-    return float4(saturate(col), alpha * cov);
+    float specAlpha = (reflection > 0.0f || metal > 0.0f) ? 1.0f : bodyAlpha;
+    if (specAlpha > 0.0f) {
+        float specRad = (2.0f + 1000.0f * pow(rough, 5.0f)) / 53.0f;
+        float hl = (1.0f - pow(rough, 0.2f)) * (metal + (1.0f - metal) * reflection / 0.04f);
+        float dSpec = length(uv - float2(0.396f, 0.377f));
+        float specW = saturate(1.0f - dSpec / max(specRad, 1e-4f));
+        outCol += float3(hl, hl, hl) * (specW * specAlpha);
+        outA = saturate(outA + hl * specW * specAlpha * (darkBg ? 0.0f : 0.5f));
+    }
+
+    return float4(saturate(outCol), saturate(outA) * cov);
 }
 
 [shader("pixel")]
@@ -199,10 +222,10 @@ float4 psUiQuad(UiVertOut pin) : SV_Target0 {
     }
 
     if (kind == 5u) {
-        // Crisp RGBA SVG Icon Atlas quad
+        // Crisp 1:1 native DPI RGBA SVG Icon Atlas quad
         uint texSrv = q.kindAndTex >> 8u;
         Texture2D<float4> tex = ResourceDescriptorHeap[texSrv];
-        float4 ts = tex.Sample(gSampLinearClamp, pin.uv);
+        float4 ts = tex.Sample(gSampPointClamp, pin.uv);
         float a = ts.a * fill.a;
         if (a <= 0.002f) discard;
         return float4(ts.rgb * fill.rgb, a);
@@ -219,7 +242,8 @@ float4 psUiQuad(UiVertOut pin) : SV_Target0 {
     float2 center   = (q.rectPx.xy + q.rectPx.zw) * 0.5f;
     float2 halfSize = (q.rectPx.zw - q.rectPx.xy) * 0.5f;
     float  r        = min(q.radiusPx, min(halfSize.x, halfSize.y));
-    float  dist     = sdRoundedBox(pin.pxPos - center, halfSize, r);
+    float  effR     = ((kind == 0u) && ((q.kindAndTex & 0x100u) != 0u) && (pin.pxPos.y >= center.y)) ? 0.0f : r;
+    float  dist     = sdRoundedBox(pin.pxPos - center, halfSize, effR);
 
     float outerCov = saturate(0.5f - dist);
     if (outerCov <= 0.001f) discard;
@@ -255,8 +279,15 @@ float4 psUiQuad(UiVertOut pin) : SV_Target0 {
         float borderMix = saturate(outerCov - innerCov);
         col.rgb = lerp(col.rgb, borderCol.rgb, borderMix * borderCol.a / max(outerCov, 1e-4f));
         col.a   = max(col.a * innerCov, borderCol.a * borderMix);
-        return float4(col.rgb, col.a);
+    } else {
+        col.a *= outerCov;
     }
-
-    return float4(col.rgb, col.a * outerCov);
+    if (kind == 0u && q.pad0 != 0u) {
+        float4 topCol = unpackRgba8(q.pad0);
+        float  topThick = max(1.0f, asfloat(q.pad1));
+        float  topCov = saturate(topThick - (pin.pxPos.y - q.rectPx.y) + 0.5f) * outerCov * topCol.a;
+        col.rgb = lerp(col.rgb, topCol.rgb, topCov);
+        col.a   = max(col.a, topCov);
+    }
+    return col;
 }

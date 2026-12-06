@@ -43,38 +43,202 @@ bool intersectRayTriangle(Vec3d ro, Vec3d rd, Vec3d v0, Vec3d v1, Vec3d v2, f64&
     return true;
 }
 
-// Recursive-descent arithmetic expression parser
+// Recursive-descent arithmetic expression parser matching HTML numericExpressionValue (pi/e/tau/phi, ^/**, %, trig/math fns)
 class ExprParser {
 public:
-    explicit ExprParser(std::string s) : s_(std::move(s)) {}
+    enum class TokKind : u8 { Number, Ident, Op, Eof };
+    struct Tok {
+        TokKind     kind = TokKind::Eof;
+        f64         num  = 0.0;
+        std::string text;
+    };
+
+    explicit ExprParser(std::string s) : raw_(std::move(s)) {}
 
     bool parse(f64& out) {
-        pos_ = 0;
+        if (!tokenize()) return false;
+        pos_   = 0;
         depth_ = 0;
         f64 val = 0.0;
         if (!parseAddSub(val)) return false;
-        skipWs();
-        if (pos_ != s_.size() || !std::isfinite(val)) return false;
+        if (tokens_[pos_].kind != TokKind::Eof || !std::isfinite(val)) return false;
         out = val;
         return true;
     }
 
 private:
-    void skipWs() {
-        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    bool tokenize() {
+        tokens_.clear();
+        std::vector<bool> parenIsFunc;
+        size_t i = 0;
+        while (i < raw_.size() && std::isspace(static_cast<unsigned char>(raw_[i]))) ++i;
+        if (i < raw_.size() && raw_[i] == '=') {
+            ++i;
+            while (i < raw_.size() && std::isspace(static_cast<unsigned char>(raw_[i]))) ++i;
+        }
+        if (i >= raw_.size()) return false;
+
+        while (i < raw_.size()) {
+            const char c = raw_[i];
+            if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+
+            const bool isDigitStart = std::isdigit(static_cast<unsigned char>(c)) ||
+                                      (c == '.' && i + 1 < raw_.size() && std::isdigit(static_cast<unsigned char>(raw_[i + 1])));
+            if (isDigitStart) {
+                const bool inFunc = !parenIsFunc.empty() && parenIsFunc.back();
+                std::string numStr;
+                bool sawDot = false;
+                while (i < raw_.size()) {
+                    const char ch = raw_[i];
+                    if (std::isdigit(static_cast<unsigned char>(ch))) {
+                        numStr.push_back(ch);
+                        ++i;
+                    } else if (ch == '.' && !sawDot) {
+                        sawDot = true;
+                        numStr.push_back('.');
+                        ++i;
+                    } else if (!inFunc && ch == ',' && !sawDot && i + 1 < raw_.size() &&
+                               std::isdigit(static_cast<unsigned char>(raw_[i + 1]))) {
+                        sawDot = true;
+                        numStr.push_back('.');
+                        ++i;
+                    } else {
+                        break;
+                    }
+                }
+                if (i < raw_.size() && (raw_[i] == 'e' || raw_[i] == 'E')) {
+                    size_t ei = i + 1;
+                    if (ei < raw_.size() && (raw_[ei] == '+' || raw_[ei] == '-')) ++ei;
+                    if (ei < raw_.size() && std::isdigit(static_cast<unsigned char>(raw_[ei]))) {
+                        numStr.append(raw_, i, ei - i);
+                        i = ei;
+                        while (i < raw_.size() && std::isdigit(static_cast<unsigned char>(raw_[i]))) {
+                            numStr.push_back(raw_[i++]);
+                        }
+                    }
+                }
+                char* end = nullptr;
+                const f64 v = std::strtod(numStr.c_str(), &end);
+                if (end != numStr.c_str() + numStr.size() || !std::isfinite(v)) return false;
+                tokens_.push_back({TokKind::Number, v, {}});
+                continue;
+            }
+
+            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+                std::string id;
+                while (i < raw_.size() && (std::isalnum(static_cast<unsigned char>(raw_[i])) || raw_[i] == '_')) {
+                    id.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw_[i]))));
+                    ++i;
+                }
+                size_t look = i;
+                while (look < raw_.size() && std::isspace(static_cast<unsigned char>(raw_[look]))) ++look;
+                const bool followedByParen = (look < raw_.size() && raw_[look] == '(');
+                tokens_.push_back({TokKind::Ident, 0.0, std::move(id)});
+                if (followedByParen) {
+                    parenIsFunc.push_back(true);
+                    tokens_.push_back({TokKind::Op, 0.0, "("});
+                    i = look + 1;
+                }
+                continue;
+            }
+
+            if (c == '*' && i + 1 < raw_.size() && raw_[i + 1] == '*') {
+                tokens_.push_back({TokKind::Op, 0.0, "**"});
+                i += 2;
+                continue;
+            }
+            if (c == '(') {
+                parenIsFunc.push_back(false);
+                tokens_.push_back({TokKind::Op, 0.0, "("});
+                ++i;
+                continue;
+            }
+            if (c == ')') {
+                if (!parenIsFunc.empty()) parenIsFunc.pop_back();
+                tokens_.push_back({TokKind::Op, 0.0, ")"});
+                ++i;
+                continue;
+            }
+            if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '^' || c == ',') {
+                tokens_.push_back({TokKind::Op, 0.0, std::string(1, c)});
+                ++i;
+                continue;
+            }
+            return false;
+        }
+        tokens_.push_back({TokKind::Eof, 0.0, {}});
+        return true;
+    }
+
+    bool peekOp(std::string_view op) const {
+        return tokens_[pos_].kind == TokKind::Op && tokens_[pos_].text == op;
+    }
+    bool takeOp(std::string_view op) {
+        if (!peekOp(op)) return false;
+        ++pos_;
+        return true;
+    }
+
+    static bool evalConstant(std::string_view name, f64& out) {
+        if (name == "pi")  { out = kPiD; return true; }
+        if (name == "e")   { out = 2.71828182845904523536; return true; }
+        if (name == "tau") { out = 2.0 * kPiD; return true; }
+        if (name == "phi") { out = 1.61803398874989484820; return true; }
+        return false;
+    }
+
+    static bool evalFunction(std::string_view name, const std::vector<f64>& args, f64& out) {
+        const size_t n = args.size();
+        auto check1 = [&]() -> bool { return n == 1u; };
+        auto check2 = [&]() -> bool { return n == 2u; };
+        f64 r = 0.0;
+        if (name == "abs"   && check1()) r = std::abs(args[0]);
+        else if (name == "sqrt"  && check1()) { if (args[0] < 0.0) return false; r = std::sqrt(args[0]); }
+        else if (name == "cbrt"  && check1()) r = std::cbrt(args[0]);
+        else if (name == "sin"   && check1()) r = std::sin(args[0]);
+        else if (name == "cos"   && check1()) r = std::cos(args[0]);
+        else if (name == "tan"   && check1()) r = std::tan(args[0]);
+        else if (name == "asin"  && check1()) r = std::asin(args[0]);
+        else if (name == "acos"  && check1()) r = std::acos(args[0]);
+        else if (name == "atan"  && check1()) r = std::atan(args[0]);
+        else if (name == "atan2" && check2()) r = std::atan2(args[0], args[1]);
+        else if (name == "sinh"  && check1()) r = std::sinh(args[0]);
+        else if (name == "cosh"  && check1()) r = std::cosh(args[0]);
+        else if (name == "tanh"  && check1()) r = std::tanh(args[0]);
+        else if (name == "exp"   && check1()) r = std::exp(args[0]);
+        else if ((name == "ln" || name == "log") && check1()) { if (args[0] <= 0.0) return false; r = std::log(args[0]); }
+        else if (name == "log10" && check1()) { if (args[0] <= 0.0) return false; r = std::log10(args[0]); }
+        else if (name == "log2"  && check1()) { if (args[0] <= 0.0) return false; r = std::log2(args[0]); }
+        else if (name == "floor" && check1()) r = std::floor(args[0]);
+        else if (name == "ceil"  && check1()) r = std::ceil(args[0]);
+        else if (name == "round" && check1()) r = std::round(args[0]);
+        else if (name == "trunc" && check1()) r = std::trunc(args[0]);
+        else if (name == "sign"  && check1()) r = (args[0] > 0.0) ? 1.0 : (args[0] < 0.0 ? -1.0 : 0.0);
+        else if (name == "pow"   && check2()) r = std::pow(args[0], args[1]);
+        else if (name == "rad"   && check1()) r = args[0] * (kPiD / 180.0);
+        else if (name == "deg"   && check1()) r = args[0] * (180.0 / kPiD);
+        else if (name == "clamp" && n == 3u)  r = std::max(args[1], std::min(args[2], args[0]));
+        else if (name == "min"   && n >= 1u) { r = args[0]; for (size_t k = 1; k < n; ++k) r = std::min(r, args[k]); }
+        else if (name == "max"   && n >= 1u) { r = args[0]; for (size_t k = 1; k < n; ++k) r = std::max(r, args[k]); }
+        else if (name == "hypot" && n >= 1u) { f64 s = 0.0; for (f64 v : args) s += v * v; r = std::sqrt(s); }
+        else return false;
+        if (!std::isfinite(r)) return false;
+        out = r;
+        return true;
     }
 
     bool parseAddSub(f64& out) {
         if (!parseMulDiv(out)) return false;
         while (true) {
-            skipWs();
-            if (pos_ >= s_.size()) break;
-            const char c = s_[pos_];
-            if (c != '+' && c != '-') break;
-            ++pos_;
-            f64 rhs = 0.0;
-            if (!parseMulDiv(rhs)) return false;
-            out = (c == '+') ? (out + rhs) : (out - rhs);
+            if (takeOp("+")) {
+                f64 rhs = 0.0;
+                if (!parseMulDiv(rhs)) return false;
+                out += rhs;
+            } else if (takeOp("-")) {
+                f64 rhs = 0.0;
+                if (!parseMulDiv(rhs)) return false;
+                out -= rhs;
+            } else break;
             if (!std::isfinite(out)) return false;
         }
         return true;
@@ -83,62 +247,87 @@ private:
     bool parseMulDiv(f64& out) {
         if (!parseUnary(out)) return false;
         while (true) {
-            skipWs();
-            if (pos_ >= s_.size()) break;
-            const char c = s_[pos_];
-            if (c != '*' && c != '/') break;
-            ++pos_;
-            f64 rhs = 0.0;
-            if (!parseUnary(rhs)) return false;
-            if (c == '*') out *= rhs;
-            else {
-                if (rhs == 0.0) return false;
+            if (takeOp("*")) {
+                f64 rhs = 0.0;
+                if (!parseUnary(rhs)) return false;
+                out *= rhs;
+            } else if (takeOp("/")) {
+                f64 rhs = 0.0;
+                if (!parseUnary(rhs) || rhs == 0.0) return false;
                 out /= rhs;
-            }
+            } else if (takeOp("%")) {
+                f64 rhs = 0.0;
+                if (!parseUnary(rhs) || rhs == 0.0) return false;
+                out = std::fmod(out, rhs);
+            } else break;
             if (!std::isfinite(out)) return false;
         }
         return true;
     }
 
     bool parseUnary(f64& out) {
-        skipWs();
-        if (++depth_ > 32) return false;
+        if (++depth_ > 128) return false;
         bool ok = false;
-        if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) {
-            const char op = s_[pos_++];
+        if (takeOp("+")) {
             ok = parseUnary(out);
-            if (ok && op == '-') out = -out;
+        } else if (takeOp("-")) {
+            ok = parseUnary(out);
+            if (ok) out = -out;
         } else {
-            ok = parsePrimary(out);
+            ok = parsePower(out);
         }
         --depth_;
         return ok;
     }
 
-    bool parsePrimary(f64& out) {
-        skipWs();
-        if (pos_ >= s_.size()) return false;
-        if (s_[pos_] == '(') {
-            ++pos_;
-            if (!parseAddSub(out)) return false;
-            skipWs();
-            if (pos_ >= s_.size() || s_[pos_] != ')') return false;
-            ++pos_;
-            return true;
+    bool parsePower(f64& out) {
+        if (!parsePrimary(out)) return false;
+        if (takeOp("^") || takeOp("**")) {
+            f64 expVal = 0.0;
+            if (!parseUnary(expVal)) return false;
+            out = std::pow(out, expVal);
+            if (!std::isfinite(out)) return false;
         }
-        // Parse finite floating-point literal
-        const char* start = s_.c_str() + pos_;
-        char* end = nullptr;
-        const f64 val = std::strtod(start, &end);
-        if (end == start || !std::isfinite(val)) return false;
-        pos_ = static_cast<size_t>(end - s_.c_str());
-        out = val;
         return true;
     }
 
-    std::string s_;
-    size_t      pos_   = 0;
-    int         depth_ = 0;
+    bool parsePrimary(f64& out) {
+        if (++depth_ > 128) return false;
+        bool ok = false;
+        const Tok& t = tokens_[pos_];
+        if (t.kind == TokKind::Number) {
+            out = t.num;
+            ++pos_;
+            ok = true;
+        } else if (t.kind == TokKind::Ident) {
+            const std::string name = t.text;
+            ++pos_;
+            if (takeOp("(")) {
+                std::vector<f64> args;
+                if (!takeOp(")")) {
+                    while (true) {
+                        f64 arg = 0.0;
+                        if (!parseAddSub(arg)) { --depth_; return false; }
+                        args.push_back(arg);
+                        if (!takeOp(",")) break;
+                    }
+                    if (!takeOp(")")) { --depth_; return false; }
+                }
+                ok = evalFunction(name, args, out);
+            } else {
+                ok = evalConstant(name, out);
+            }
+        } else if (takeOp("(")) {
+            ok = parseAddSub(out) && takeOp(")");
+        }
+        --depth_;
+        return ok && std::isfinite(out);
+    }
+
+    std::string      raw_;
+    std::vector<Tok> tokens_;
+    size_t           pos_   = 0;
+    int              depth_ = 0;
 };
 
 } // namespace
@@ -431,16 +620,16 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
 }
 
 bool parseFiniteExpression(std::string_view input, f64& outValue) {
-    if (input.empty() || input.size() > 256) return false;
+    if (input.empty() || input.size() > 4096) return false;
 
     // Normalize UTF-8 Unicode digits (Fullwidth 0-9, Arabic-Indic, Eastern Arabic/Persian),
-    // Unicode minus/en-dash/multiply/divide, fullwidth operators, and scalar decimal comma -> ASCII!
+    // Unicode minus/en-dash/multiply/divide/pi, fullwidth operators -> ASCII (comma preserved for functions vs scalar decimals).
     std::string norm;
-    norm.reserve(input.size());
+    norm.reserve(input.size() + 8);
     for (size_t i = 0; i < input.size(); ++i) {
         const u8 b0 = static_cast<u8>(input[i]);
         if (b0 < 128) {
-            norm.push_back(b0 == ',' ? '.' : static_cast<char>(b0));
+            norm.push_back(static_cast<char>(b0));
             continue;
         }
         // 2-byte UTF-8 sequences
@@ -456,6 +645,7 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
                 i += 1;
                 continue;
             }
+            if (b0 == 0xCF && b1 == 0x80) { norm.append("pi"); i += 1; continue; } // π U+03C0
             if (b0 == 0xC3 && b1 == 0x97) { norm.push_back('*'); i += 1; continue; } // × U+00D7
             if (b0 == 0xC3 && b1 == 0xB7) { norm.push_back('/'); i += 1; continue; } // ÷ U+00F7
             if (b0 == 0xC2 && b1 == 0xA0) { norm.push_back(' '); i += 1; continue; } // NBSP U+00A0
@@ -473,13 +663,17 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
                     i += 2;
                     continue;
                 }
-                if (b2 == 0x8C || b2 == 0x8E) { norm.push_back('.'); i += 2; continue; } // ， / ．
+                if (b2 == 0x8C) { norm.push_back(','); i += 2; continue; } // ，
+                if (b2 == 0x8E) { norm.push_back('.'); i += 2; continue; } // ．
                 if (b2 == 0x8B) { norm.push_back('+'); i += 2; continue; } // ＋
                 if (b2 == 0x8D) { norm.push_back('-'); i += 2; continue; } // －
                 if (b2 == 0x8A) { norm.push_back('*'); i += 2; continue; } // ＊
                 if (b2 == 0x8F) { norm.push_back('/'); i += 2; continue; } // ／
                 if (b2 == 0x88) { norm.push_back('('); i += 2; continue; } // （
                 if (b2 == 0x89) { norm.push_back(')'); i += 2; continue; } // ）
+                if (b2 == 0x9D) { norm.push_back('='); i += 2; continue; } // ＝
+                if (b2 == 0x85) { norm.push_back('%'); i += 2; continue; } // ％
+                if (b2 == 0xBE) { norm.push_back('^'); i += 2; continue; } // ＾
             }
             return false;
         }

@@ -6,6 +6,7 @@
 #include "editor/transform_gizmo.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/spline_edit.hpp"
 #include "geometry/uv_tools.hpp"
 #include "gpu/dx12_context.hpp"
 #include "gpu/streamline_bridge.hpp"
@@ -157,7 +158,9 @@ enum class EditorHostEvent : u32 {
     MeshInvertSelection,
     ToggleSoftSelection,
     ToggleMeshLineCut,
+    ToggleMeshLineCutVisibleOnly,
     MeshAssignFaceMaterial,
+    SelectMaterialMaskPolygons,
     ConnectOrMakeEditable,
     ToggleHiZ,
     ToggleAutoLod,
@@ -245,6 +248,7 @@ enum class EditorHostEvent : u32 {
     DetachSceneControl,
     DetachHelp,
     ToggleUvWindow,
+    ToggleUvProjectionMode,
 };
 
 enum class StandaloneToolKind : u8 {
@@ -278,9 +282,11 @@ struct EditorUiState {
     bool                       vsync           = true;
     bool                       hasDetached     = false;
     bool                       uvWindowOpen    = false;
+    bool                       uvProjectionMode = false;
     bool                       softSelection       = false;
     f32                        softSelRadius       = 0.5f;
-    bool                       meshLineCutActive   = false;
+    bool                       meshLineCutActive      = false;
+    bool                       meshLineCutVisibleOnly = true;
     bool                       splineDrawActive    = false;
     bool                       splineLineCutActive = false;
     bool                       isolated            = false;
@@ -307,7 +313,6 @@ enum class PanelTab : u8 {
     Materials  = 3,
     Textures   = 4,
     Plugins    = 5,
-    Shaders    = 6,
 };
 
 // Exact HTML-parity Frame Desktop Native Editor UI powered by Meta Yoga v3.2.1 + DirectWrite + Direct2D SVG Atlas:
@@ -397,19 +402,74 @@ public:
                                   const mesh_edit::ComponentSelection* compSel = nullptr);
 
     // Opens the HTML-matching viewport right-click context menu for Object / Component / Spline modes
-    void openViewportContextMenu(f32 mouseX, f32 mouseY, const SceneStore& scene, mesh_edit::EditMode editMode);
+    void openViewportContextMenu(f32 mouseX,
+                                 f32 mouseY,
+                                 const SceneStore& scene,
+                                 mesh_edit::EditMode editMode,
+                                 const spline_edit::SplineSelection* splineSel = nullptr,
+                                 const CanonicalMesh* activeMesh = nullptr,
+                                 bool hasMotionKeyHit = false);
 
-    void closeContextMenu() { menuOpen_ = false; menuItems_.clear(); menuOwner_.clear(); }
+    // Opens the HTML-matching Objects Browser row context menu
+    void openObjectBrowserContextMenu(f32 mouseX, f32 mouseY, const SceneStore& scene, EntityId rowEntity);
+
+    struct PopupMenuItem {
+        std::string     label;
+        EditorHostEvent hostEvent = EditorHostEvent::None;
+        u32             uiAction  = 0;
+        bool            enabled   = true;
+        bool            checked   = false;
+        bool            iconOnly  = false;
+        IconId          icon      = IconId::Target;
+        bool            current   = false;
+    };
+
+    void closeContextMenu() {
+        menuOpen_               = false;
+        menuItems_.clear();
+        menuOwner_.clear();
+        menuFocusIdx_           = -1;
+        hoverMenuLeaveStartSec_ = -1.0;
+        menuDragReleaseArmed_   = false;
+        menuPressOriginAct_     = 0u;
+    }
     bool isContextMenuOpen() const { return menuOpen_; }
+    const std::vector<PopupMenuItem>& contextMenuItems() const { return menuItems_; }
+    const std::string& contextMenuOwner() const { return menuOwner_; }
+    i32 contextMenuFocusIndex() const { return menuFocusIdx_; }
 
     void showToast(std::string msg, f64 durationSec = 1.6);
 
     bool isEditingText() const {
         return editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
     }
-    bool isScrubbing() const { return scrubFieldId_ != 0 || hslBarDragging_ >= 0; }
+    bool isScrubbing() const { return scrubFieldId_ != 0 || enumScrubAct_ != 0u || hslBarDragging_ >= 0; }
+    bool hasActiveInteraction() const {
+        return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 || enumScrubAct_ != 0u ||
+               hslBarDragging_ >= 0 || treeResizing_ || curvesResizing_ || curvesDragKind_ != 0u ||
+               treePainting_ || timelineDragging_ || browserDragging_ || browserMarqueeActive_ ||
+               assetDragging_ || uvDraggingIsland_ ||
+               editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
+    }
+    bool isHoveringBrowser(f32 mouseX, f32 mouseY) const {
+        return mouseX >= lastBrowserRect_.x && mouseX <= lastBrowserRect_.z &&
+               mouseY >= lastBrowserRect_.y && mouseY <= lastBrowserRect_.w;
+    }
+    bool isHoveringCurves(f32 mouseX, f32 mouseY) const {
+        return showCurves_ && mouseX >= lastCurvesCanvasRect_.x && mouseX <= lastCurvesCanvasRect_.z &&
+               mouseY >= lastCurvesCanvasRect_.y && mouseY <= lastCurvesCanvasRect_.w;
+    }
+    bool isHoveringBrowserOrCurves(f32 mouseX, f32 mouseY) const {
+        return isHoveringBrowser(mouseX, mouseY) || isHoveringCurves(mouseX, mouseY);
+    }
+    bool isHoveringMaterials(f32 mouseX, f32 mouseY) const {
+        return activeTab_ == PanelTab::Materials &&
+               mouseX >= lastPanelsRect_.x && mouseX <= lastPanelsRect_.z &&
+               mouseY >= lastPanelsRect_.y && mouseY <= lastPanelsRect_.w;
+    }
     bool wantsMouse(const YogaUiContext& yoga) const {
-        return yoga.wantsMouse() || scrubFieldId_ != 0 || hslBarDragging_ >= 0 ||
+        return yoga.wantsMouse() || scrubFieldId_ != 0 || pendingNumScrubField_ != 0 ||
+               enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
                timelineDragging_ ||
                browserDragging_ || browserMarqueeActive_ || assetDragging_ || menuOpen_ ||
@@ -457,24 +517,6 @@ public:
     void scrollToSelected(const SceneStore& scene);
     void setPluginHost(editor::PluginHost* host) { pluginHost_ = host; }
 
-private:
-    enum class TextEditMode : u8 {
-        None = 0,
-        RenameEntity,
-        RenameMaterial,
-        ParamSplineText,
-    };
-
-    enum class SelectedTagKind : u8 {
-        None = 0,
-        Material,
-        Uv,
-        Morph,
-        Curvature,
-        QuadPatch,
-        Physics,
-    };
-
     enum NumericFieldId : u32 {
         kNumNone       = 0,
         kPosX          = 1, kPosY = 2, kPosZ = 3,
@@ -484,7 +526,6 @@ private:
         kMatRough      = 13, kMatMetal = 14, kMatOpac = 15,
         kMatIor        = 16, kMatSss = 17,
         kMatEmm        = 18, kMatBump = 19, kMatSssRad = 20,
-        kMatAoStr      = 21, kMatAlphaCut = 22, kMatHtBump = 23,
         kLightInt      = 24, kLightRad = 25,
         kLightColR     = 26, kLightColG = 27, kLightColB = 28,
         kClnCountX     = 29, kClnCountY = 30, kClnCountZ = 31,
@@ -504,7 +545,9 @@ private:
         kPhysStiff     = 63, kPhysDamp  = 64,
         kCamFov        = 65, kCamResX = 66, kCamResY = 67, kCamSamples = 68,
         kParamDim1     = 69, kParamDim2 = 70, kParamDim3 = 71, kParamDim4 = 72,
+        kParamDim5     = 87,
         kSplineSubdiv  = 73,
+        kSplineApproxDeg = 88,
         kMeshCreaseDeg = 74,
         kSoftSelRadius = 75,
         kTlCurFrame    = 76,
@@ -524,25 +567,48 @@ private:
         kExtCustomDirZ = 124,
         kClnPoissonRad = 125,
         kQuadPatchCells = 126,
+        kLightTemp     = 127,
+        kClnSplineStep = 128,
+        kClnSplineOffset = 129,
     };
 
-    static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatHtBump; }
+    static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatSssRad; }
+
+    struct NumericFieldSpec {
+        bool isInt     = false;
+        f64  minVal    = -1e9;
+        f64  maxVal    = 1e9;
+        f64  stepFixed = 0.0;
+        f64  minStep   = 1e-6;
+        int  prec      = 4;
+        bool diagonal  = false;
+    };
+    static NumericFieldSpec numericFieldSpec(u32 fid, const SceneStore& scene, f64 unitScale);
+    static std::string      formatCompactNumber(f64 v, int maxDecimals = 4);
+
+private:
+    enum class TextEditMode : u8 {
+        None = 0,
+        RenameEntity,
+        RenameMaterial,
+        ParamSplineText,
+    };
+
+    enum class SelectedTagKind : u8 {
+        None = 0,
+        Material,
+        Uv,
+        Morph,
+        Curvature,
+        QuadPatch,
+        Physics,
+    };
 
     struct BrowserRow {
         u32  denseSlot   = 0;
         u16  indent      = 0;
         bool hasChildren = false;
         bool expanded    = true;
-    };
-
-    struct PopupMenuItem {
-        std::string     label;
-        EditorHostEvent hostEvent = EditorHostEvent::None;
-        u32             uiAction  = 0;
-        bool            enabled   = true;
-        bool            checked   = false;
-        bool            iconOnly  = false;
-        IconId          icon      = IconId::Target;
     };
 
     enum class DragAssetKind : u8 {
@@ -682,8 +748,17 @@ private:
 
     // Camera button press-drag-down to open Target popup (#btnRender)
     bool  camBtnPressed_    = false;
+    bool  camBtnDragged_    = false;
     f32   camBtnPressY_     = 0.0f;
     Vec4f lastCamBtnRect_{};
+
+    // #filebar Open/Save hover-menu state (180ms leave grace & single-gesture drag release)
+    Vec4f lastOpenBtnRect_{};
+    Vec4f lastSaveBtnRect_{};
+    f64   hoverMenuLeaveStartSec_  = -1.0;
+    bool  menuDragReleaseArmed_    = false;
+    u32   menuPressOriginAct_      = 0u;
+    u32   suppressHoverMenuBtnAct_ = 0u;
 
     // Modals / floating panels (UV Editor is always an ordinary OS window owned by the host)
     bool   showDoc_          = false;
@@ -702,6 +777,7 @@ private:
     std::vector<PopupMenuItem> menuItems_;
     EntityId                   menuContextEntity_ = EntityId::invalid();
     u32                        menuContextSlot_   = 0;
+    i32                        menuFocusIdx_      = -1;
 
     // Auto-fading Toast notice (#shareNotice / status)
     std::string toastText_;
@@ -715,10 +791,14 @@ private:
     // Display units (default Millimeters matching Frame HTML!)
     DisplayUnit displayUnit_ = DisplayUnit::Millimeters;
 
-    // Material Editor & Materials Shelf state
+    // Material Editor & Materials Shelf / Textures state
     u32 activeMaterial_ = 0;
     u32 activeMapSlot_  = 0;
-    int hslBarDragging_ = -1; // 0=H, 1=S, 2=L
+    std::unordered_set<u32> selectedMaterials_;
+    u32 materialAnchor_     = kInvalidU32;
+    u32 renameMatIdx_       = kInvalidU32;
+    u32 selectedTexCardIdx_ = kInvalidU32;
+    int hslBarDragging_     = -1; // 0=H, 1=S, 2=L
     f32 hslDragStartX_  = 0.0f;
     f32 hslDragStartY_  = 0.0f;
     f64 hslDragStartVal_ = 0.0;
@@ -751,6 +831,9 @@ private:
 
     // Timeline / Curve Editor dragging & interactive keyframe/tangent/marquee/2D/3D view state
     bool                        timelineDragging_ = false;
+    f64                         playbackSpeed_        = 1.0;
+    f64                         lastPlaybackClockSec_ = -1.0;
+    f64                         lastPlaybackFrame_    = 0.0;
     u8                          curvesViewMode_   = 0u; // 0=1D v(t), 1=2D Y(X), 2=3D Z(X,Y)
     i32                         curvesSelTrack_   = -1;
     i32                         curvesSelKey_     = -1;
@@ -767,6 +850,7 @@ private:
     std::vector<AnimationTrack> curvesBeforeTracks_;
     u32                         numCtxFieldId_    = 0u; // Right-clicked numeric field for Keyframe context menu
     Vec4f                       lastCurvesCanvasRect_{};
+    Vec4f                       lastHelpRect_{};
 
     // Pending mesh/soft-selection numeric edits communicated to host
     f32  pendingCreaseDeg_        = 44.0f;
@@ -779,20 +863,43 @@ private:
     std::string editBuffer_;
     size_t      editCaret_      = 0;
     bool        editDirty_      = false;
+    bool        editSelectAll_  = false;
     f64         editStartValue_ = 0.0;
 
     // Continuous label/field scrub state (1 Undo transaction on release, Escape reverts!)
-    u32            scrubFieldId_      = kNumNone;
-    f32            scrubStartMouseX_  = 0.0f;
-    f32            scrubStartMouseY_  = 0.0f;
-    f64            scrubStartValue_   = 0.0;
-    f64            scrubLastValue_    = 0.0;
-    EntityId       scrubEntity_       = EntityId::invalid();
-    Mat4d          scrubBeforeLocal_  = Mat4d::identity();
-    Mat4d          scrubBeforePivot_  = Mat4d::identity();
-    bool           scrubAffectsPivot_ = false;
-    bool           scrubMutated_      = false;
+    u32            scrubFieldId_            = kNumNone;
+    f32            scrubStartMouseX_        = 0.0f;
+    f32            scrubStartMouseY_        = 0.0f;
+    f32            scrubPrevMouseX_         = 0.0f;
+    f32            scrubPrevMouseY_         = 0.0f;
+    f64            scrubAccumDip_           = 0.0;
+    f64            scrubCrossingStep_       = 1.0;
+    f64            scrubStartValue_         = 0.0;
+    f64            scrubLastValue_          = 0.0;
+    EntityId       scrubEntity_             = EntityId::invalid();
+    Mat4d          scrubBeforeLocal_        = Mat4d::identity();
+    Mat4d          scrubBeforePivot_        = Mat4d::identity();
+    bool           scrubAffectsPivot_       = false;
+    bool           scrubMutated_            = false;
     MaterialRecord scrubBeforeMat_{};
+    u32            pendingNumScrubField_    = kNumNone;
+    f32            pendingNumScrubStartX_   = 0.0f;
+    f32            pendingNumScrubStartY_   = 0.0f;
+    bool           suppressNextNumEditClick_ = false;
+
+    // Enum/cycle button diagonal scrub state (1 Undo on release, Escape reverts!)
+    u32            enumScrubAct_            = 0u;
+    f32            enumScrubStartX_         = 0.0f;
+    f32            enumScrubStartY_         = 0.0f;
+    f32            enumScrubPrevX_          = 0.0f;
+    f32            enumScrubPrevY_          = 0.0f;
+    f64            enumScrubAccumDip_       = 0.0;
+    i32            enumScrubSlot_           = 0;
+    i32            enumScrubStartIdx_       = 0;
+    bool           enumScrubMutated_        = false;
+    EntityId       enumScrubEntity_         = EntityId::invalid();
+    MaterialRecord enumScrubBeforeMat_{};
+    bool           suppressNextEnumClick_   = false;
     editor::PluginHost* pluginHost_   = nullptr;
 };
 

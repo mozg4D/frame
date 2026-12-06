@@ -195,6 +195,24 @@ enum class IconId : u16 {
     PlantLavender,
     PlantIris,
 
+    // 11 Canonical HTML Plugins (32x32)
+    Plugin3dPrinter,
+    PluginAtomic,
+    PluginMill,
+    PluginThermal,
+    PluginStructural,
+    PluginCircuit,
+    PluginCfd,
+    PluginMagneto,
+    PluginCut,
+    PluginRf,
+    PluginOptics,
+
+    // UI Slot & Curves Utility SVGs
+    TexClearLarge, // 20x20
+    TexClearSmall, // 14x12
+    CurvesClose,   // 16x16
+
     Count
 };
 
@@ -220,7 +238,7 @@ inline const SvgIconSpec& getSvgIconSpec(IconId id) {
         {IconId::Share, 32, 32,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#d6d6d6" stroke-width="1.5"><circle cx="22" cy="9" r="2.5"/><circle cx="10" cy="16" r="2.5"/><circle cx="22" cy="23" r="2.5"/><path d="M12.2 14.7 19.8 10.3M12.2 17.3 19.8 21.7"/></svg>)SVG"},
         {IconId::Control, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="#aaa"><path d="M8.5 6.5v19M16.5 6.5v19M24.5 6.5v19" fill="none" stroke="#aaa" stroke-width="1"/><circle cx="8.5" cy="12.5" r="2.5"/><circle cx="16.5" cy="21.5" r="2.5"/><circle cx="24.5" cy="9.5" r="2.5"/></svg>)SVG"},
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="#aaa"><path d="M8.5 6.5v19M16.5 6.5v19M24.5 6.5v19" fill="none" stroke="#aaa" stroke-width="1" shape-rendering="crispEdges"/><circle cx="8.5" cy="12.5" r="2.5"/><circle cx="16.5" cy="21.5" r="2.5"/><circle cx="24.5" cy="9.5" r="2.5"/></svg>)SVG"},
         {IconId::BrowserFolded, 32, 32,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#9a9a9a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9,21 16,25 23,21"/><polyline points="9,11 16,7 23,11"/></svg>)SVG"},
         {IconId::BrowserUnfolded, 32, 32,
@@ -238,7 +256,7 @@ inline const SvgIconSpec& getSvgIconSpec(IconId id) {
         {IconId::TabTextures, 32, 32,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#5a544e" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M17 5.5C25 13.5 16 17.5 18 26.5"/><path d="M10 5.5C4 17 16 15 13 26.5"/><path d="M26.5 18C22.5 18 21.5 22 22.5 26.5"/><path d="M23.5 5.5C23.5 8.5 24.5 10.5 26.5 11.5"/><path d="M5.5 18C8.5 19.5 9.5 23.5 8.5 26.5"/><rect x="4.5" y="4.5" width="23" height="23"/><ellipse cx="14.5" cy="12" rx="1.5" ry="3"/></svg>)SVG"},
         {IconId::TabPlugins, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="#626872"><rect x="5" y="5" width="9" height="9"/><rect x="18" y="5" width="9" height="9"/><rect x="5" y="18" width="9" height="9"/><path fill="#a0a7b2" d="M22 18h1v4h4v1h-4v4h-1v-4h-4v-1h4z"/></svg>)SVG"},
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" shape-rendering="crispEdges" fill="#626872"><rect x="5" y="5" width="9" height="9"/><rect x="18" y="5" width="9" height="9"/><rect x="5" y="18" width="9" height="9"/><path fill="#a0a7b2" d="M22 18h1v4h4v1h-4v4h-1v-4h-4v-1h4z"/></svg>)SVG"},
         {IconId::TabShaders, 32, 32,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><path d="M9.5 11.5 4.5 16l5 4.5m2-1 4-7m2-2 5 4.5-5 4.5" fill="none" stroke="#a0aeb5" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><g fill="#b5d6d7"><rect x="24" y="7" width="2.5" height="2.5" rx=".4"/><rect x="26" y="11" width="2" height="2" rx=".4"/><rect x="23" y="19" width="2.5" height="2.5" rx=".4"/><rect x="26" y="23" width="2.5" height="2.5" rx=".4"/><rect x="20" y="23" width="1.8" height="1.8" rx=".4" opacity=".6"/></g></svg>)SVG"},
         {IconId::TabAddMaterial, 32, 32,
@@ -384,7 +402,7 @@ inline const SvgIconSpec& getSvgIconSpec(IconId id) {
         {IconId::QuadPatchShader, 32, 32,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><path fill="#204a59" d="M4.5 16.8C5.8 11.4 10.4 7 15.8 5.6C21.2 6.8 25.9 10.4 27.6 15.6C26.2 20.9 21.6 25.3 16.2 26.7C10.8 25.5 6.1 21.9 4.5 16.8Z"/><path fill="#2c677b" d="M6.4 16.6C7.6 12.1 11.4 8.5 15.9 7.3C20.4 8.3 24.3 11.3 25.8 15.6C24.6 20 20.8 23.6 16.3 24.8C11.8 23.8 7.9 20.8 6.4 16.6Z"/><path fill="#387f96" d="M9.2 16.3C10.1 13.1 12.8 10.6 16 9.8C19.2 10.5 21.9 12.6 23 15.7C22.1 18.9 19.4 21.4 16.2 22.2C13 21.5 10.3 19.4 9.2 16.3Z"/><g fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 11.2C13.8 12.2 18.2 15.2 22.4 20.8" stroke="#9be6f5" stroke-width="1.25"/><path d="M10.4 21.4C13.4 16.4 17.6 12.4 22.8 10.2" stroke="#9be6f5" stroke-width="1.25"/><path d="M4.5 16.8C5.8 11.4 10.4 7 15.8 5.6C21.2 6.8 25.9 10.4 27.6 15.6C26.2 20.9 21.6 25.3 16.2 26.7C10.8 25.5 6.1 21.9 4.5 16.8Z" stroke="#d8f6ff" stroke-width="1.3"/></g><g fill="#f4fcff" stroke="#183a47" stroke-width=".9"><circle cx="16.1" cy="15.7" r="1.45"/><circle cx="15.8" cy="5.6" r="1.2"/><circle cx="27.6" cy="15.6" r="1.2"/><circle cx="16.2" cy="26.7" r="1.2"/><circle cx="4.5" cy="16.8" r="1.2"/></g></svg>)SVG"},
         {IconId::ViewOpen, 16, 16,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M9.5 1.5h5v5m0-5-7 7M6.5 3.5h-5v11h11v-5" fill="none" stroke="#999999" stroke-width="1"/></svg>)SVG"},
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M9.5 1.5h5v5m0-5-7 7M6.5 3.5h-5v11h11v-5" fill="none" stroke="#ffffff" stroke-width="1"/></svg>)SVG"},
 
         // 16 FramePlants Presets (24x24, #a4b3a0 asset accent)
         {IconId::PlantSpruce, 24, 24,
@@ -419,6 +437,38 @@ inline const SvgIconSpec& getSvgIconSpec(IconId id) {
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M10 22 15 4m-4 14-5-5m6 2 6-3m-5-4-3-3m4 1 3-3m-4 8-3-3m4 2 4-3" fill="none" stroke="#a4b3a0" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg>)SVG"},
         {IconId::PlantIris, 24, 24,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 22v-9m0 6-6-4m6 2 6-4m-6-2Q7 7 3 10l2 4 7-2 7 2 2-4q-4-3-9 1zm0 0Q6 8 9 4q1-2 3 1 2-3 3-1 3 4-3 7z" fill="none" stroke="#a4b3a0" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg>)SVG"},
+
+        // 11 Canonical HTML Plugins (32x32)
+        {IconId::Plugin3dPrinter, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="#92aaa4"><path fill-rule="evenodd" d="M5.5 19.5q2-.1 4-.4V18H13v-6.9l-.5.1v-1l1.5-.2V7.8q0-.8 1-.8t1 .8v2l5-.6v1l-.5.1-.5 5.1q2.7-.9 6-.9.6 0 .5.7c-.3 3.8-2.7 7.1-6.5 8.8H7.2l-1.9-3.8q-.3-.7.2-.7zM15 18.4v-4.8c0-2.2 3.2-2.2 3.2-.1L18 17.6q-1.5.6-3 .8zM25.5 16.2a.5.8 0 1 0-1 0a.5.8 0 1 0 1 0z"/></svg>)SVG"},
+        {IconId::PluginAtomic, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g fill="none" stroke="#7bbcd2" stroke-width="1"><ellipse cx="16" cy="16" rx="12" ry="4"/><ellipse cx="16" cy="16" rx="6" ry="12" transform="rotate(35 16 16)"/><ellipse cx="16" cy="16" rx="6" ry="12" transform="rotate(-35 16 16)"/></g><g fill="#7bbcd2"><circle cx="16" cy="16" r="2.5"/><circle cx="5" cy="14" r="1.5"/><circle cx="21" cy="7" r="1.5"/><circle cx="21" cy="25" r="1.5"/></g></svg>)SVG"},
+        {IconId::PluginMill, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#92aaa4" stroke-width="1" stroke-linecap="square" stroke-linejoin="miter"><path d="M5.5 25.5h21M7.5 25.5v-19h17v19M9.5 10.5h13M14.5 10.5v7h4v-7M16.5 17.5v4M13.5 22.5h6M10.5 25.5v-3h12v3"/></svg>)SVG"},
+        {IconId::PluginThermal, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#dc9c76" stroke-width="1"><path stroke-linecap="square" stroke-linejoin="miter" d="M7.5 11.5 16.5 6.5 25.5 11.5v10l-9 5-9-5zM7.5 11.5l9 5 9-5M16.5 16.5v10"/><path stroke-width="1.5" stroke-linecap="round" d="M12.5 16.5c-2 2 2 3 0 5M16.5 16.5c-2 2 2 3 0 5M20.5 16.5c-2 2 2 3 0 5"/></svg>)SVG"},
+        {IconId::PluginStructural, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#dfaa68" stroke-width="1" stroke-linejoin="miter"><path d="M7.5 9.5h17v15h-17zM7.5 9.5l17 15M24.5 9.5l-17 15M7.5 17.5h17M16.5 9.5v15"/><path stroke-linecap="square" d="M5.5 26.5h6m9 0h6M8.5 24.5v2m15-2v2M16.5 4.5v4m-2-2 2 2 2-2"/></svg>)SVG"},
+        {IconId::PluginCircuit, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#b8d1bd" stroke-width="1" stroke-linecap="square" stroke-linejoin="miter"><path d="M4.5 16.5h5l2-4 3 8 3-8 3 8 2-4h5M5.5 15.5v-8h21v8M5.5 17.5v8h21v-8"/><circle cx="5.5" cy="16.5" r="1.5" fill="#1c1c1c"/><circle cx="26.5" cy="16.5" r="1.5" fill="#1c1c1c"/></svg>)SVG"},
+        {IconId::PluginCfd, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#73adc7" stroke-width="1" stroke-linejoin="miter"><path d="M10.5 10.5 19.5 5.5l8 5v11l-9 5-8-5zM10.5 10.5l8 5 9-5M18.5 15.5v11"/><path stroke-width="1.5" stroke-linecap="round" d="M5.5 13.5h6m-6 5h10m-10 5h6M14.5 16.5l2 2-2 2"/></svg>)SVG"},
+        {IconId::PluginMagneto, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><path d="M8 9h5v10a3 3 0 0 0 6 0V9h5v10a8 8 0 0 1-16 0Z" fill="#a57dbe"/><path d="M8 6h5v4H8zm11 0h5v4h-5z" fill="#cfc0d7"/></svg>)SVG"},
+        {IconId::PluginCut, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g fill="none" stroke="#c6a377" stroke-width="1.5" stroke-linejoin="round"><path d="M6 23.5h20v3H6zM13.5 5.5h5v6l-2.5 4-2.5-4z"/><path d="M16 16v6" stroke="#e1ba88"/><path d="m12 19-2-2m10 2 2-2M9 25h4m6 0h4"/></g></svg>)SVG"},
+        {IconId::PluginRf, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#7ab7cf" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 13.5h5v5h-5zM9.5 10.5a8 8 0 0 0 0 11M22.5 10.5a8 8 0 0 1 0 11M6.5 7.5a12 12 0 0 0 0 17M25.5 7.5a12 12 0 0 1 0 17"/></svg>)SVG"},
+        {IconId::PluginOptics, 32, 32,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g fill="none" stroke="#8fcbd6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5C10 10.5 10 21.5 14 27C18 21.5 18 10.5 14 5Z"/><path d="M3 8H9M3 16H9M3 24H9M19.5 8L29 16L19.5 24M19.5 16H29"/></g></svg>)SVG"},
+
+        // UI Slot & Curves Utility SVGs
+        {IconId::TexClearLarge, 20, 20,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M2 2L18 18M18 2L2 18" fill="none" stroke="#ffffff" stroke-width="1.2"/></svg>)SVG"},
+        {IconId::TexClearSmall, 14, 12,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="14" height="12" viewBox="0 0 14 12"><path d="M1 1L13 11M13 1L1 11" fill="none" stroke="#ffffff" stroke-width="1.2"/></svg>)SVG"},
+        {IconId::CurvesClose, 16, 16,
+         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M3 3l10 10M13 3L3 13" fill="none" stroke="#bdbdbd" stroke-width="1"/></svg>)SVG"},
     }};
     const size_t idx = static_cast<size_t>(id);
     return kSpecs[idx < kSpecs.size() ? idx : 0];

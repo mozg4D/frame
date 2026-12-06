@@ -1,5 +1,5 @@
 import {fileURLToPath} from 'node:url';
-import {box,runReport} from './slicer.mjs';
+import {box,shifted,runReport} from './slicer.mjs';
 
 export async function warningStyleChecks(page){
  const checks=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
@@ -8,7 +8,7 @@ export async function warningStyleChecks(page){
  try{
   for(const kind of ['buffer','texture','generated']){
    const old=await call('scene.inspect');if(old.objects.length)await call('scene.delete',{ids:old.objects.filter(n=>!n.parent).map(n=>n.hash)});
-   const printer=await call('plugins.create',{plugin:'3d-printer'}),source=kind==='generated'?await call('scene.create',{type:'cube',params:{'size x':40,'size y':30,'size z':40}}):await call('mesh.create',{...box(),storage:kind==='texture'?'texture':'auto',name:kind+' warning fixture'});
+   const printer=await call('plugins.create',{plugin:'3d-printer'}),source=kind==='generated'?await call('scene.create',{type:'cube',params:{'size x':40,'size y':30,'size z':40}}):await call('mesh.create',{...shifted(box(),20,0,20),storage:kind==='texture'?'texture':'auto',name:kind+' warning fixture'});
    await call('transform.set',{channel:'position',axis:1,value:100});await call('scene.select',{ids:[]});
    await page.evaluate(async()=>{await [...frameEngine.renderer.pluginViewports].find(([entry])=>entry.manifest.id==='3d-printer')[1].ready;});
    await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:source.hash});
