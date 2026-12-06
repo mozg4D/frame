@@ -900,16 +900,37 @@ void VisBufRenderer::renderWorldLinesOverlay(ID3D12GraphicsCommandList7* cmd,
     gpu::Dx12Context::emitBarriers(cmd, {}, {&depthToWrite, 1});
 }
 
+u8 VisBufRenderer::classifyInstanceActiveMask(const GpuInstanceData& inst,
+                                              const MaterialSystem* materials) const {
+    if ((inst.flagsAndMaterial & kEntityVisible) == 0u || inst.meshIndex == kInvalidU32) return 0u;
+    u8 mask = 0u; // bit0=trans, bit1=cutout, bit2=curv
+    if ((inst.flagsAndMaterial & (kEntityCurvatureBend | kEntityCurvatureGaussian)) != 0u) mask |= 4u;
+    if (inst.meshIndex < cachedMeshMatKind_.size()) mask |= cachedMeshMatKind_[inst.meshIndex];
+    if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
+        if (materials) {
+            const u32 mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
+            if (materials->isMaterialTransparent(mid)) mask |= 1u;
+            if (materials->isMaterialCutout(mid))      mask |= 2u;
+        }
+    } else {
+        const u32 inlineMatType = (inst.flagsAndMaterial >> 24u) & 0xFFu;
+        if (inlineMatType == 1u) mask |= 1u;
+    }
+    return mask;
+}
+
 void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
                                    u32 frameIdx,
                                    const std::vector<GpuInstanceData>& cpuInstances,
                                    bool fullUpload,
-                                   const std::vector<u32>& dirtySlots) {
+                                   const std::vector<u32>& dirtySlots,
+                                   const MaterialSystem* materials) {
     const u32 count = static_cast<u32>(cpuInstances.size());
     uploadedInstanceCount_ = count;
     if (count == 0) {
         if (!cachedCpuInstances_.empty()) {
             cachedCpuInstances_.clear();
+            activeTransCount_ = activeCutoutCount_ = activeCurvCount_ = 0u;
             sceneFlagsDirty_ = true;
         }
         return;
@@ -940,14 +961,46 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
     }
 
     if (!dirtySlots.empty()) {
+        const u64 matRev = materials ? materials->syncedRevision() : 0u;
+        const bool canIncremental = !sceneFlagsDirty_ &&
+                                    (cachedCpuInstances_.size() == cpuInstances.size()) &&
+                                    (materials == lastFlagsMaterials_) &&
+                                    (matRev == sceneFlagsMatRev_) &&
+                                    (cachedMeshMatKind_.size() == meshStaticFlags_.size());
         if (cachedCpuInstances_.size() != cpuInstances.size()) {
             cachedCpuInstances_ = cpuInstances;
+            sceneFlagsDirty_ = true;
+        } else if (canIncremental) {
+            // O(dirtySlots.size()) incremental active-flag update — ZERO 40 MB full-scene scan on 500k edits/selection!
+            for (u32 slot : dirtySlots) {
+                if (slot >= cpuInstances.size()) continue;
+                const u8 oldM = classifyInstanceActiveMask(cachedCpuInstances_[slot], materials);
+                cachedCpuInstances_[slot] = cpuInstances[slot];
+                const u8 newM = classifyInstanceActiveMask(cachedCpuInstances_[slot], materials);
+                if (oldM != newM) {
+                    if ((oldM & 1u) != (newM & 1u)) {
+                        if (newM & 1u) ++activeTransCount_;
+                        else if (activeTransCount_ > 0u) --activeTransCount_;
+                    }
+                    if ((oldM & 2u) != (newM & 2u)) {
+                        if (newM & 2u) ++activeCutoutCount_;
+                        else if (activeCutoutCount_ > 0u) --activeCutoutCount_;
+                    }
+                    if ((oldM & 4u) != (newM & 4u)) {
+                        if (newM & 4u) ++activeCurvCount_;
+                        else if (activeCurvCount_ > 0u) --activeCurvCount_;
+                    }
+                }
+            }
+            sceneHasActiveTransparent_ = (activeTransCount_ > 0u);
+            sceneHasActiveCutout_      = (activeCutoutCount_ > 0u);
+            sceneHasActiveCurvature_   = (activeCurvCount_ > 0u);
         } else {
             for (u32 slot : dirtySlots) {
                 if (slot < cpuInstances.size()) cachedCpuInstances_[slot] = cpuInstances[slot];
             }
+            sceneFlagsDirty_ = true;
         }
-        sceneFlagsDirty_ = true;
         // Upload ONLY dirty instances (usually 1..100 objects = a few KB!)
         const u64 bytes = static_cast<u64>(dirtySlots.size()) * sizeof(GpuInstanceData);
         auto alloc = ctx_->allocFrameUpload(frameIdx, bytes, 16);
@@ -976,10 +1029,14 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
 
 void VisBufRenderer::refreshSceneActiveFlags(const MaterialSystem* materials) {
     const u64 matRev = materials ? materials->syncedRevision() : 0u;
-    if (!sceneFlagsDirty_ && matRev == sceneFlagsMatRev_) return;
+    if (!sceneFlagsDirty_ && materials == lastFlagsMaterials_ && matRev == sceneFlagsMatRev_) return;
 
     sceneFlagsDirty_          = false;
+    lastFlagsMaterials_       = materials;
     sceneFlagsMatRev_         = matRev;
+    activeTransCount_         = 0u;
+    activeCutoutCount_        = 0u;
+    activeCurvCount_          = 0u;
     sceneHasActiveTransparent_ = false;
     sceneHasActiveCutout_      = false;
     sceneHasActiveCurvature_   = false;
@@ -987,14 +1044,14 @@ void VisBufRenderer::refreshSceneActiveFlags(const MaterialSystem* materials) {
     sceneHasClassifiedEdges_   = false;
 
     const size_t meshCount = meshStaticFlags_.size();
-    std::vector<u8> meshMatKind(meshCount, 0u); // bit0=trans, bit1=cutout
+    cachedMeshMatKind_.assign(meshCount, 0u); // bit0=trans, bit1=cutout
     if (materials) {
         for (size_t m = 0; m < meshCount; ++m) {
             if ((meshStaticFlags_[m] & 1u) != 0u) sceneHasSoftSelection_ = true;
             if ((meshStaticFlags_[m] & 2u) != 0u) sceneHasClassifiedEdges_ = true;
             for (u32 mid : meshMaterialPalettes_[m]) {
-                if (materials->isMaterialTransparent(mid)) meshMatKind[m] |= 1u;
-                if (materials->isMaterialCutout(mid))      meshMatKind[m] |= 2u;
+                if (materials->isMaterialTransparent(mid)) cachedMeshMatKind_[m] |= 1u;
+                if (materials->isMaterialCutout(mid))      cachedMeshMatKind_[m] |= 2u;
             }
         }
     } else {
@@ -1005,27 +1062,14 @@ void VisBufRenderer::refreshSceneActiveFlags(const MaterialSystem* materials) {
     }
 
     for (const auto& inst : cachedCpuInstances_) {
-        if ((inst.flagsAndMaterial & kEntityVisible) == 0u || inst.meshIndex == kInvalidU32) continue;
-        if ((inst.flagsAndMaterial & (kEntityCurvatureBend | kEntityCurvatureGaussian)) != 0u) {
-            sceneHasActiveCurvature_ = true;
-        }
-        if (inst.meshIndex < meshCount) {
-            const u8 mk = meshMatKind[inst.meshIndex];
-            if ((mk & 1u) != 0u) sceneHasActiveTransparent_ = true;
-            if ((mk & 2u) != 0u) sceneHasActiveCutout_ = true;
-        }
-        if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
-            if (materials) {
-                const u32 mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
-                if (materials->isMaterialTransparent(mid)) sceneHasActiveTransparent_ = true;
-                if (materials->isMaterialCutout(mid))      sceneHasActiveCutout_ = true;
-            }
-        } else {
-            const u32 inlineMatType = (inst.flagsAndMaterial >> 24u) & 0xFFu;
-            if (inlineMatType == 1u) sceneHasActiveTransparent_ = true;
-        }
-        if (sceneHasActiveTransparent_ && sceneHasActiveCutout_ && sceneHasActiveCurvature_) break;
+        const u8 mask = classifyInstanceActiveMask(inst, materials);
+        if (mask & 1u) ++activeTransCount_;
+        if (mask & 2u) ++activeCutoutCount_;
+        if (mask & 4u) ++activeCurvCount_;
     }
+    sceneHasActiveTransparent_ = (activeTransCount_ > 0u);
+    sceneHasActiveCutout_      = (activeCutoutCount_ > 0u);
+    sceneHasActiveCurvature_   = (activeCurvCount_ > 0u);
 }
 
 void VisBufRenderer::buildHiZ(ID3D12GraphicsCommandList7* cmd, ViewportTargets& targets) {
@@ -1291,12 +1335,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     fc->cameraOffsetGpuOrigin     = {camOff.x, camOff.y, camOff.z, camera.nearPlane()};
     fc->prevCameraOffsetGpuOrigin = {prevOff.x, prevOff.y, prevOff.z, camera.fovYRad()};
 
-    // Exact Double-precision modulo for infinite CAD grid phase (zero Float32 jitter!)
+    // Exact Double-precision modulo for infinite Perspective CAD grid phase; exact world coords for Ortho grid/axes
     const Vec3d cw = camera.positionWorld();
     fc->cameraWorldPosFrac = {
-        static_cast<f32>(std::fmod(cw.x, 1000.0)),
+        static_cast<f32>(camera.isOrtho() ? cw.x : std::fmod(cw.x, 1000.0)),
         static_cast<f32>(cw.y),
-        static_cast<f32>(std::fmod(cw.z, 1000.0)),
+        static_cast<f32>(camera.isOrtho() ? cw.z : std::fmod(cw.z, 1000.0)),
         timeSec
     };
 
@@ -1306,7 +1350,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         1.0f / static_cast<f32>(targets.width),
         1.0f / static_cast<f32>(targets.height)
     };
-    const bool useHiZPass1 = effectiveHiZ && targets.hizValid && !camera.isOrtho();
+    const bool useHiZPass1 = effectiveHiZ && targets.hizValid;
     fc->hizParams = {
         static_cast<f32>(targets.hizW),
         static_cast<f32>(targets.hizH),
@@ -1350,7 +1394,10 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     fc->bindless3[2] = materials ? materials->materialCount() : 0u;
     fc->bindless3[3] = baseFrameFlags;
 
-    const u32 viewFlags = (camera.isOrtho() ? 1u : 0u) | (static_cast<u32>(camera.viewKind()) << 1u);
+    const u32 dpiFixed = static_cast<u32>(std::clamp(std::lround(std::max(opts.dpiScale, 0.5f) * 256.0f), 128l, 2048l));
+    const u32 viewFlags = (camera.isOrtho() ? 1u : 0u) |
+                          (static_cast<u32>(camera.viewKind()) << 1u) |
+                          (dpiFixed << 16u);
     fc->bindless4[0] = lightsBuf_.valid() ? lightsBuf_.srvIndex : kInvalidU32;
     fc->bindless4[1] = activeLightCount_;
     fc->bindless4[2] = viewFlags;
@@ -1584,8 +1631,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         }
         finishCullAndDrawPass(0u, true, opaqueFilter, hasInstances);
 
-        // 4. Build Hi-Z Pyramid from Pass 1 Depth (Perspective views only)
-        if (effectiveHiZ && !camera.isOrtho()) {
+        // 4. Build Hi-Z Pyramid from Pass 1 Depth (Perspective & Orthographic views!)
+        if (effectiveHiZ) {
             buildHiZ(cmd, targets);
             prof.mark(cmd, frameIdx, "HiZBuild1");
         }

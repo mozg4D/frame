@@ -221,6 +221,229 @@ void offsetDrawList(editor::GizmoDrawList& dl, f32 ox, f32 oy) {
     for (auto& q : dl.quads) { q.centerPx.x += ox; q.centerPx.y += oy; }
 }
 
+// Exact index.html projectedBoundsFlash parity (lines 41030-41041):
+// Computes tight world AABB for a selected object root and emits 12 frustum-clipped #ffda00 wireframe edges.
+bool computeEntityTightWorldAabb(const SceneStore& scene,
+                                 const SceneAssets& assets,
+                                 EntityId rootId,
+                                 const ViewportCamera& cam,
+                                 u32 paneH,
+                                 Vec3d& outLo,
+                                 Vec3d& outHi) {
+    if (!rootId.isValid() || !scene.isAlive(rootId)) return false;
+    outLo = {1e30, 1e30, 1e30};
+    outHi = {-1e30, -1e30, -1e30};
+    bool any = false;
+
+    auto expandPt = [&](Vec3d p) {
+        outLo.x = std::min(outLo.x, p.x); outLo.y = std::min(outLo.y, p.y); outLo.z = std::min(outLo.z, p.z);
+        outHi.x = std::max(outHi.x, p.x); outHi.y = std::max(outHi.y, p.y); outHi.z = std::max(outHi.z, p.z);
+        any = true;
+    };
+    auto expandLocalBox = [&](const Aabb3f& b, const Mat4d& world) {
+        if (b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z) return;
+        for (u32 m = 0; m < 8u; ++m) {
+            const Vec3d lp{
+                (m & 1u) ? static_cast<f64>(b.max.x) : static_cast<f64>(b.min.x),
+                (m & 2u) ? static_cast<f64>(b.max.y) : static_cast<f64>(b.min.y),
+                (m & 4u) ? static_cast<f64>(b.max.z) : static_cast<f64>(b.min.z)
+            };
+            expandPt(world.transformPoint(lp));
+        }
+    };
+    auto expandEntitySlot = [&](u32 slot, const Mat4d& world) {
+        const u32 mi = scene.meshIndices()[slot];
+        if (mi < assets.canonical.size() && assets.canonical[mi].bounds.min.x <= assets.canonical[mi].bounds.max.x) {
+            expandLocalBox(assets.canonical[mi].bounds, world);
+            return;
+        }
+        if (const auto* sd = scene.splineData(scene.entityIds()[slot]); sd && !sd->cage.vertices.empty()) {
+            const Aabb3f sb = spline_edit::computeCageAabb(sd->cage);
+            expandLocalBox(sb, world);
+            return;
+        }
+        if (mi != kInvalidU32) {
+            const auto& ls = scene.localSpheres()[slot];
+            const Vec3d wc = world.transformPoint({ls.x, ls.y, ls.z});
+            const f64 r = std::max(static_cast<f64>(ls.r) * world.maxAxisScale(), 1e-4);
+            expandPt({wc.x - r, wc.y - r, wc.z - r});
+            expandPt({wc.x + r, wc.y + r, wc.z + r});
+        }
+    };
+
+    const u32 rootSlot = scene.toDense(rootId);
+    const auto& symOcc = scene.activeSymmetryOccurrence();
+    const bool useSymOcc = symOcc.active && symOcc.sourceId == rootId;
+
+    if (useSymOcc) {
+        expandEntitySlot(rootSlot, Mat4d::mulAffine(symOcc.sourceToOcc, scene.worldTransforms()[rootSlot]));
+    } else {
+        // Generator occurrences owned directly by rootId (Instance / Symmetry / Cloner)
+        if (scene.hasActiveGenerators()) {
+            const EntityKind rk = scene.kinds()[rootSlot];
+            if (rk == EntityKind::Instance || rk == EntityKind::Symmetry || rk == EntityKind::Cloner) {
+                for (const auto& occ : scene.lastEvaluatedOccurrences()) {
+                    if (occ.ownerId != rootId) continue;
+                    if (occ.meshIndex < assets.canonical.size() &&
+                        assets.canonical[occ.meshIndex].bounds.min.x <= assets.canonical[occ.meshIndex].bounds.max.x) {
+                        expandLocalBox(assets.canonical[occ.meshIndex].bounds, occ.world);
+                    }
+                }
+            }
+        }
+        if (!any) {
+            expandEntitySlot(rootSlot, scene.worldTransforms()[rootSlot]);
+            const auto kids = scene.childrenOf(rootId);
+            if (!kids.empty()) {
+                for (EntityId descId : scene.subtreeOf(rootId)) {
+                    if (descId == rootId || !scene.isAlive(descId)) continue;
+                    const u32 ds = scene.toDense(descId);
+                    expandEntitySlot(ds, scene.worldTransforms()[ds]);
+                }
+            }
+        }
+    }
+
+    if (!any) {
+        const Vec3d p = scene.worldTransforms()[rootSlot].translationVec();
+        const f64 r = std::max(1e-5, cam.worldPerPixelAt(p, std::max(paneH, 1u)) * 12.0);
+        expandPt({p.x - r, p.y - r, p.z - r});
+        expandPt({p.x + r, p.y + r, p.z + r});
+    }
+    return any;
+}
+
+void appendProjectedBoundsFlashBox(Vec3d lo,
+                                   Vec3d hi,
+                                   const ViewportCamera& cam,
+                                   Vec4f paneRectPx,
+                                   f32 uiScale,
+                                   u8 alphaByte,
+                                   editor::GizmoDrawList& out) {
+    if (alphaByte == 0u) return;
+    const f64 paneW  = std::max<f64>(paneRectPx.z - paneRectPx.x, 1.0);
+    const f64 paneH  = std::max<f64>(paneRectPx.w - paneRectPx.y, 1.0);
+    const f64 aspect = paneW / paneH;
+
+    const Vec3d camPos = cam.positionWorld();
+    const Vec3f rF = cam.right();
+    const Vec3f uF = cam.up();
+    const Vec3f fF = cam.forward();
+    const Vec3d r{rF.x, rF.y, rF.z};
+    const Vec3d u{uF.x, uF.y, uF.z};
+    const Vec3d f{fF.x, fF.y, fF.z};
+
+    const bool ortho    = cam.isOrtho();
+    const f64  nearP    = static_cast<f64>(cam.nearPlane());
+    const f64  farP     = static_cast<f64>(cam.farPlane());
+    const f64  halfH    = std::max(cam.orthoHalfHeight(), 1e-6);
+    const f64  halfW    = halfH * aspect;
+    const f64  tanHalfY = std::tan(static_cast<f64>(cam.fovYRad()) * 0.5);
+    const f64  invTanY  = 1.0 / std::max(tanHalfY, 1e-6);
+    const f64  invTanX  = invTanY / std::max(aspect, 1e-6);
+
+    struct ClipPt { f64 x, y, z, w; };
+    ClipPt corners[8]{};
+    for (u32 mask = 0u; mask < 8u; ++mask) {
+        const Vec3d wp{
+            (mask & 1u) ? hi.x : lo.x,
+            (mask & 2u) ? hi.y : lo.y,
+            (mask & 4u) ? hi.z : lo.z
+        };
+        const Vec3d rel = wp - camPos;
+        const f64 vx = dot(rel, r);
+        const f64 vy = dot(rel, u);
+        const f64 vz = dot(rel, f);
+        if (ortho) {
+            corners[mask] = {vx / halfW, vy / halfH, vz, 1.0};
+        } else {
+            corners[mask] = {vx * invTanX, vy * invTanY, vz, vz};
+        }
+    }
+
+    auto evalPlanes = [&](const ClipPt& p, f64 outP[6]) {
+        outP[0] = p.w + p.x;
+        outP[1] = p.w - p.x;
+        outP[2] = p.w + p.y;
+        outP[3] = p.w - p.y;
+        outP[4] = p.z - nearP;
+        outP[5] = farP - p.z;
+    };
+
+    constexpr u32 kEdges[12][2] = {
+        {0,1},{0,2},{0,4},{1,3},{1,5},{2,3},
+        {2,6},{3,7},{4,5},{4,6},{5,7},{6,7}
+    };
+    const u32 col   = packRgba8(0xFFu, 0xDAu, 0x00u, alphaByte); // Exact index.html #ffda00
+    const f32 thick = std::max(1.0f, 1.0f * uiScale);
+
+    for (const auto& e : kEdges) {
+        const ClipPt& p = corners[e[0]];
+        const ClipPt& q = corners[e[1]];
+        f64 A[6]{}, B[6]{};
+        evalPlanes(p, A);
+        evalPlanes(q, B);
+        f64 tLo = 0.0, tHi = 1.0;
+        for (int k = 0; k < 6; ++k) {
+            if (A[k] < 0.0 && B[k] < 0.0) { tHi = -1.0; break; }
+            if (A[k] < 0.0) tLo = std::max(tLo, A[k] / (A[k] - B[k]));
+            else if (B[k] < 0.0) tHi = std::min(tHi, A[k] / (A[k] - B[k]));
+        }
+        if (tLo > tHi) continue;
+        auto toPx = [&](f64 t) -> Vec2f {
+            const f64 x = p.x + (q.x - p.x) * t;
+            const f64 y = p.y + (q.y - p.y) * t;
+            const f64 w = p.w + (q.w - p.w) * t;
+            const f64 invW = (std::abs(w) > 1e-12) ? (1.0 / w) : 0.0;
+            return {
+                static_cast<f32>(paneRectPx.x + (x * invW * 0.5 + 0.5) * paneW),
+                static_cast<f32>(paneRectPx.y + (0.5 - y * invW * 0.5) * paneH)
+            };
+        };
+        const Vec2f p0 = toPx(tLo);
+        const Vec2f p1 = toPx(tHi);
+        if (std::isfinite(p0.x) && std::isfinite(p0.y) && std::isfinite(p1.x) && std::isfinite(p1.y)) {
+            out.lines.push_back({p0, p1, thick, col});
+        }
+    }
+}
+
+void appendSelectionBoundsFlashForPane(const SceneStore& scene,
+                                       const SceneAssets& assets,
+                                       const ViewportCamera& cam,
+                                       Vec4f paneRectPx,
+                                       f32 uiScale,
+                                       u8 alphaByte,
+                                       editor::GizmoDrawList& out) {
+    if (alphaByte == 0u || scene.selectedCount() == 0u) return;
+    const u32 paneH = static_cast<u32>(std::max(1.0f, paneRectPx.w - paneRectPx.y));
+    const auto roots = scene.selectedRoots();
+    if (roots.empty()) return;
+    constexpr size_t kMaxIndividualBoxes = 64u;
+    if (roots.size() <= kMaxIndividualBoxes) {
+        for (EntityId rid : roots) {
+            Vec3d lo{}, hi{};
+            if (computeEntityTightWorldAabb(scene, assets, rid, cam, paneH, lo, hi)) {
+                appendProjectedBoundsFlashBox(lo, hi, cam, paneRectPx, uiScale, alphaByte, out);
+            }
+        }
+    } else {
+        // Bounded union box when hundreds/thousands of objects are selected (e.g. Ctrl+A on 500k scene)
+        Vec3d uLo{1e30, 1e30, 1e30}, uHi{-1e30, -1e30, -1e30};
+        bool any = false;
+        const size_t lim = std::min<size_t>(roots.size(), 4096u);
+        for (size_t i = 0; i < lim; ++i) {
+            Vec3d lo{}, hi{};
+            if (computeEntityTightWorldAabb(scene, assets, roots[i], cam, paneH, lo, hi)) {
+                uLo.x = std::min(uLo.x, lo.x); uLo.y = std::min(uLo.y, lo.y); uLo.z = std::min(uLo.z, lo.z);
+                uHi.x = std::max(uHi.x, hi.x); uHi.y = std::max(uHi.y, hi.y); uHi.z = std::max(uHi.z, hi.z);
+                any = true;
+            }
+        }
+        if (any) appendProjectedBoundsFlashBox(uLo, uHi, cam, paneRectPx, uiScale, alphaByte, out);
+    }
+}
+
 bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox) {
     outBox = {};
     bool any = false;
@@ -2654,12 +2877,7 @@ int main(int argc, char** argv) {
                    scene.kinds()[scene.toDense(activeCameraEntity)] == EntityKind::Camera) {
             envCam = activeCameraEntity;
         } else {
-            for (u32 si = 0; si < scene.count(); ++si) {
-                if (scene.kinds()[si] == EntityKind::Camera && (scene.flags()[si] & kEntityEnabled) != 0u) {
-                    envCam = scene.entityIds()[si];
-                    break;
-                }
-            }
+            envCam = scene.firstEnabledCamera();
         }
         if (!envCam.isValid()) return;
         const auto* cp = scene.cameraParams(envCam);
@@ -2876,7 +3094,7 @@ int main(int argc, char** argv) {
                 ptCfg.dlssQuality  = dlssQualPref;
                 ptCfg.sppPerFrame  = curSpp;
                 ptCfg.maxBounces   = 6u;
-                ptCfg.enableGround = true;
+                ptCfg.enableGround = false;
                 ptCfg.showGrid     = false;
                 ptCfg.enableAtrous = (targetSamples <= 16u);
                 ptCfg.envRevision  = materials.envRevision();
@@ -3542,6 +3760,7 @@ int main(int argc, char** argv) {
         editor::ClickStackPicker          stackPicker{};
         editor::GizmoDrawList             gizmoDrawList{};
         editor::GizmoDrawList             componentOverlay{};
+        editor::GizmoDrawList             boundsFlashOverlay{};
     };
     std::vector<DetachedViewportWindow> detachedWindows;
     u32 nextDetachedWinId  = 1u;
@@ -3781,7 +4000,7 @@ int main(int argc, char** argv) {
                 ptCfg.dlssQuality  = gpu::DlssQuality::Off;
                 ptCfg.sppPerFrame  = curSpp;
                 ptCfg.maxBounces   = 4u;
-                ptCfg.enableGround = true;
+                ptCfg.enableGround = false;
                 ptCfg.showGrid     = false;
                 ptCfg.enableAtrous = true;
                 ptCfg.envRevision  = materials.envRevision();
@@ -4215,6 +4434,27 @@ int main(int argc, char** argv) {
 
     u64 frameCounter        = 0;
     u64 lastMeshPaletteRev  = scene.meshPaletteRevision();
+    u64 lastBoundsFlashSelRev = selectFirst ? 0ull : scene.selectionRevision();
+    f64 boundsFlashStartSec = -1.0;
+    auto triggerBoundsFlash = [&]() {
+        if (!benchmarkMode && editMode == mesh_edit::EditMode::Object && scene.selectedCount() > 0u) {
+            boundsFlashStartSec = Clock::nowSeconds();
+        } else {
+            boundsFlashStartSec = -1.0;
+        }
+    };
+    auto currentBoundsFlashAlpha = [&](f64 nowSec) -> u8 {
+        if (boundsFlashStartSec < 0.0 || editMode != mesh_edit::EditMode::Object || scene.selectedCount() == 0u) return 0u;
+        constexpr f64 kFlashDurSec = 0.35; // Exact index.html .35s ease-out frame-bounds-flash
+        const f64 t = (nowSec - boundsFlashStartSec) / kFlashDurSec;
+        if (t < 0.0 || t >= 1.0) {
+            boundsFlashStartSec = -1.0;
+            return 0u;
+        }
+        const f32 remain  = static_cast<f32>(1.0 - t);
+        const f32 opacity = remain * remain; // Smooth ease-out fade from 1 -> 0
+        return static_cast<u8>(std::clamp(std::lround(opacity * 255.0f), 0l, 255l));
+    };
     f64 lastTimeMs          = Clock::nowMs();
     f64 benchGpuSum         = 0.0;
     f64 benchCpuSum         = 0.0;
@@ -4743,11 +4983,31 @@ int main(int argc, char** argv) {
 
             componentOverlay.clear();
             gizmoDrawList.clear();
+            uiState.boundsFlashOverlay.clear();
+
+            // Trigger or expire browser-style yellow #ffda00 flashing bounding box (frame-bounds-flash, 350ms ease-out)
+            if (editMode != mesh_edit::EditMode::Object || scene.selectedCount() == 0u) {
+                boundsFlashStartSec   = -1.0;
+                lastBoundsFlashSelRev = scene.selectionRevision();
+            } else if (scene.selectionRevision() != lastBoundsFlashSelRev) {
+                lastBoundsFlashSelRev = scene.selectionRevision();
+                if (!benchmarkMode) boundsFlashStartSec = Clock::nowSeconds();
+            }
+            const u8 flashAlpha = currentBoundsFlashAlpha(Clock::nowSeconds());
 
             // Clean Camera preview hides 3D helpers & gizmo while looking through a Camera entity!
             // P1-09: When both Surface and Lines are Off, suppress geometry/component/spline overlays while keeping grid/axes/helpers!
             const bool paneGeomHidden = (panes[activePaneIdx].shadingMode == render::ShadingMode::Off);
             if (!lookThroughCamera) {
+                if (flashAlpha > 0u) {
+                    if (!quadView) {
+                        appendSelectionBoundsFlashForPane(scene, assets, apCam, apRect, uiState.effUiScale, flashAlpha, uiState.boundsFlashOverlay);
+                    } else {
+                        for (u32 pi = 0u; pi < 4u; ++pi) {
+                            appendSelectionBoundsFlashForPane(scene, assets, panes[pi].cam, panes[pi].rectPx, uiState.effUiScale, flashAlpha, uiState.boundsFlashOverlay);
+                        }
+                    }
+                }
                 // 3D Wireframe Helpers for visible Lights (Directional/Point), Cameras (FOV frustum), and Targets!
                 editor::TransformGizmo::buildSceneHelpersDrawList(
                     scene, apCam, apW, apH, uiState.effUiScale,
@@ -4936,26 +5196,28 @@ int main(int argc, char** argv) {
             uiIn.wheelDelta        = 0.0f;
         }
 
-        const ui::EditorHostEvent hostEv = editorUi.updateAndEmit(
-            uiRenderer,
-            yogaUi,
-            uiIn,
-            mainWin.width(),
-            mainWin.height(),
-            scene,
-            cmdBus,
-            gizmo,
-            materials,
-            renderer.lastCullStats(),
-            dx12.profiler(),
-            dx12.caps().adapterName,
-            uiState,
-            gizmoDrawList,
-            componentOverlay,
-            marqueeDragging,
-            marqueeRectPx,
-            assets.canonical,
-            &compSel);
+        const ui::EditorHostEvent hostEv = hideUi
+            ? ui::EditorHostEvent::None
+            : editorUi.updateAndEmit(
+                  uiRenderer,
+                  yogaUi,
+                  uiIn,
+                  mainWin.width(),
+                  mainWin.height(),
+                  scene,
+                  cmdBus,
+                  gizmo,
+                  materials,
+                  renderer.lastCullStats(),
+                  dx12.profiler(),
+                  dx12.caps().adapterName,
+                  uiState,
+                  gizmoDrawList,
+                  componentOverlay,
+                  marqueeDragging,
+                  marqueeRectPx,
+                  assets.canonical,
+                  &compSel);
 
         switch (hostEv) {
         case ui::EditorHostEvent::NewScene:  cmdBus.dispatch("file.new"); break;
@@ -6983,6 +7245,7 @@ int main(int argc, char** argv) {
                                 if (mode == "replace" && clickedSymOcc.active && resolved == clickedSymOcc.sourceId) {
                                     scene.setActiveSymmetryOccurrence(clickedSymOcc);
                                 }
+                                triggerBoundsFlash();
                                 editorUi.scrollToSelected(scene);
                             } else if (!in.shiftDown && !in.ctrlDown) {
                                 cmdBus.dispatch("scene.clearSelection");
@@ -7221,6 +7484,7 @@ int main(int argc, char** argv) {
                     if (resolved.isValid()) {
                         std::string mode = din.shiftDown ? "add" : (din.ctrlDown ? "toggle" : "replace");
                         cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{resolved}}, {"mode", mode}});
+                        triggerBoundsFlash();
                         editorUi.scrollToSelected(scene);
                     } else if (!din.shiftDown && !din.ctrlDown) {
                         cmdBus.dispatch("scene.clearSelection");
@@ -7295,6 +7559,25 @@ int main(int argc, char** argv) {
             const bool dGeomHidden = (dw.panes[dw.activePaneIdx].shadingMode == render::ShadingMode::Off);
             dw.componentOverlay.clear();
             dw.gizmoDrawList.clear();
+            dw.boundsFlashOverlay.clear();
+            if (const u8 dFlashAlpha = currentBoundsFlashAlpha(Clock::nowSeconds()); dFlashAlpha > 0u) {
+                if (!dw.quadView) {
+                    const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
+                    appendSelectionBoundsFlashForPane(scene, assets, dCam, fullR, dUiScale, dFlashAlpha, dw.boundsFlashOverlay);
+                } else {
+                    const u32 hw = std::max(dwW / 2u, 1u);
+                    const u32 hh = std::max(dwH / 2u, 1u);
+                    const Vec4f qRects[4] = {
+                        {0.0f, 0.0f, static_cast<f32>(hw), static_cast<f32>(hh)},
+                        {static_cast<f32>(hw), 0.0f, static_cast<f32>(dwW), static_cast<f32>(hh)},
+                        {0.0f, static_cast<f32>(hh), static_cast<f32>(hw), static_cast<f32>(dwH)},
+                        {static_cast<f32>(hw), static_cast<f32>(hh), static_cast<f32>(dwW), static_cast<f32>(dwH)},
+                    };
+                    for (u32 pi = 0u; pi < 4u; ++pi) {
+                        appendSelectionBoundsFlashForPane(scene, assets, dw.panes[pi].cam, qRects[pi], dUiScale, dFlashAlpha, dw.boundsFlashOverlay);
+                    }
+                }
+            }
             editor::TransformGizmo::buildSceneHelpersDrawList(scene, dCam, paneW, paneH, dUiScale, EntityId::invalid(), dw.componentOverlay);
             if (!dGeomHidden) {
                 appendSplineAndMotionOverlays(scene, syncSplineSelOwner(), splineSel, editMode, dCam, paneW, paneH, dUiScale, dw.componentOverlay);
@@ -7629,7 +7912,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        renderer.syncInstances(cmd, frameIdx, cpuInstances, fullUpload, dirtySlots);
+        renderer.syncInstances(cmd, frameIdx, cpuInstances, fullUpload, dirtySlots, &materials);
         renderer.syncLights(cmd, frameIdx, gpuLights);
 
         streamline.markSimulationEnd();
@@ -7695,7 +7978,7 @@ int main(int argc, char** argv) {
                 ptCfg.dlssQuality   = uiState.dlssQuality;
                 ptCfg.sppPerFrame   = initialSpp;
                 ptCfg.maxBounces    = 4u;
-                ptCfg.enableGround  = true;
+                ptCfg.enableGround  = false;
                 ptCfg.showGrid      = ptShowGrid;
                 ptCfg.showWireframe = (paneMode == render::ShadingMode::RenderWire);
                 ptCfg.showIsoparms  = (paneMode == render::ShadingMode::RenderIsoparms);
@@ -7727,6 +8010,7 @@ int main(int argc, char** argv) {
         render::RenderViewportOptions vpOpts{};
         vpOpts.hideGrid           = lookThroughCamera;
         vpOpts.transformCacheMode = bgCacheMode;
+        vpOpts.dpiScale           = uiState.osDpiScale;
 
         if (!quadView) {
             ViewportCamera& cam = panes[activePaneIdx].cam;
@@ -7843,6 +8127,7 @@ int main(int argc, char** argv) {
             const u32 dwW = dw.win->width();
             const u32 dwH = dw.win->height();
             const f32 dUiScale = dw.win->dpiScale() * userUiScale;
+            detVpOpts.dpiScale = dw.win->dpiScale();
 
             if (!dw.quadView) {
                 auto& dp = dw.panes[dw.activePaneIdx];
@@ -7865,7 +8150,7 @@ int main(int argc, char** argv) {
                 const Vec4f fullR{0.0f, 0.0f, static_cast<f32>(dwW), static_cast<f32>(dwH)};
                 uiRenderer.beginSubPass(dwW, dwH, dUiScale);
                 ui::EditorUi::emitViewportOverlays(uiRenderer, fullR, fullR, false, dw.gizmoDrawList, dw.componentOverlay,
-                                                   dw.marqueeDragging, dw.marqueeRectPx, badge, dUiScale);
+                                                   dw.marqueeDragging, dw.marqueeRectPx, badge, dUiScale, &dw.boundsFlashOverlay);
                 uiRenderer.render(cmd, frameIdx, dp.targets.colorTex.resource.Get(),
                                   dx12.rtvHeap().cpu(dp.targets.colorTex.rtvIndex), false);
 
@@ -7928,7 +8213,7 @@ int main(int argc, char** argv) {
                 const std::string badge = std::string("Quad · ") + render::shadingModeName(dw.panes[dw.activePaneIdx].shadingMode);
                 uiRenderer.beginSubPass(dwW, dwH, dUiScale);
                 ui::EditorUi::emitViewportOverlays(uiRenderer, fullR, activeClip, true, dw.gizmoDrawList, dw.componentOverlay,
-                                                   dw.marqueeDragging, dw.marqueeRectPx, badge, dUiScale);
+                                                   dw.marqueeDragging, dw.marqueeRectPx, badge, dUiScale, &dw.boundsFlashOverlay);
                 uiRenderer.render(cmd, frameIdx, dw.compositeTargets.colorTex.resource.Get(),
                                   dx12.rtvHeap().cpu(dw.compositeTargets.colorTex.rtvIndex), false);
 

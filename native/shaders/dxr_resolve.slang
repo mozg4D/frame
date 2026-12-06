@@ -74,24 +74,27 @@ inline float3 ptBlendWorldGrid(float3 baseColor, float2 pixelCenter, float scene
         float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
         float3 pPlane = camWorld + nearP;
         float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
-        float pxWorld = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-5f);
+        float pxWorld    = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-9f);
+        float pxWorldCss = pxWorld * cameraDpiScale();
 
-        float targetStep = max(pxWorld * 24.0f, 1e-4f);
-        float exp10 = floor(log2(targetStep) / log2(10.0f));
-        float minorStep = pow(10.0f, exp10);
-        float majorStep = minorStep * 10.0f;
+        // Exact index.html orthoGridData formula: major = 10^ceil(log10(120 * pw)), minor = major / 10
+        float majorExp  = ceil(log10(max(120.0f * pxWorldCss, 1e-9f)));
+        float majorStep = pow(10.0f, majorExp);
+        float minorStep = majorStep * 0.1f;
 
-        float2 gMin = abs(frac(coord2 / minorStep - 0.5f) - 0.5f) * (minorStep / pxWorld);
+        float2 gMin = abs(frac(coord2 / minorStep + 0.5f) - 0.5f) * (minorStep / pxWorld);
         float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
-        float2 gMaj = abs(frac(coord2 / majorStep - 0.5f) - 0.5f) * (majorStep / pxWorld);
+        float2 gMaj = abs(frac(coord2 / majorStep + 0.5f) - 0.5f) * (majorStep / pxWorld);
         float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
 
+        const float kMinorShade = 0.19f * (20.0f / 29.0f);
+        const float kMajorShade = 0.28f * (20.0f / 29.0f);
         float3 col = baseColor;
-        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMin * 0.12f);
-        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMaj * 0.24f);
+        col = lerp(col, float3(kMinorShade, kMinorShade, kMinorShade), lMin);
+        col = lerp(col, float3(kMajorShade, kMajorShade, kMajorShade), lMaj);
 
-        float axA = 1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f));
-        float axB = 1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f));
+        float axA = (coord2.x >= 0.0f && coord2.x <= 1.0f) ? (1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f))) : 0.0f;
+        float axB = (coord2.y >= 0.0f && coord2.y <= 1.0f) ? (1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f))) : 0.0f;
         float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
         float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
         col = lerp(col, colA, axA * 0.85f);
@@ -230,86 +233,65 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
         float depthRevZ = depthBuf.Load(int3(px, 0));
         uint rawVisX = vis.x & 0x7FFFFFFFu;
 
-        if (rawVisX != 0u) {
+        if (rawVisX != 0u && (showWire || showIso)) {
             uint instIdx      = rawVisX - 1u;
             uint localMeshlet = vis.y >> 8u;
             uint localTri     = vis.y & 0xFFu;
 
-            StructuredBuffer<GpuInstanceData> instances = ResourceDescriptorHeap[gFrame.bindless0.x];
+            StructuredBuffer<GpuInstanceData> instances    = ResourceDescriptorHeap[gFrame.bindless0.x];
+            StructuredBuffer<GpuMeshDesc>     meshes       = ResourceDescriptorHeap[gFrame.bindless0.y];
+            StructuredBuffer<GpuVertex>       vertices     = ResourceDescriptorHeap[gFrame.bindless0.z];
+            StructuredBuffer<GpuMeshlet>      meshlets     = ResourceDescriptorHeap[gFrame.bindless0.w];
+            StructuredBuffer<uint>            meshletVerts = ResourceDescriptorHeap[gFrame.bindless1.x];
+            StructuredBuffer<uint>            meshletTris  = ResourceDescriptorHeap[gFrame.bindless1.y];
+
             GpuInstanceData inst = instances[instIdx];
+            GpuMeshDesc     mesh = meshes[inst.meshIndex];
+            GpuMeshlet      ml   = meshlets[mesh.meshletBase + localMeshlet];
+            uint packedTri       = meshletTris[mesh.meshletTriangleBase + ml.triangleOffset + localTri];
+            uint i0 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & kTriIdxMask)];
+            uint i1 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & kTriIdxMask)];
+            uint i2 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & kTriIdxMask)];
 
-            bool isSelected = (inst.flagsAndMaterial & kEntitySelected) != 0u;
-            bool isHovered  = (inst.flagsAndMaterial & kEntityHovered)  != 0u;
+            GpuVertex v0 = vertices[mesh.vertexBase + i0];
+            GpuVertex v1 = vertices[mesh.vertexBase + i1];
+            GpuVertex v2 = vertices[mesh.vertexBase + i2];
 
-            if (showWire || showIso || isSelected || isHovered) {
-                StructuredBuffer<GpuMeshDesc> meshes       = ResourceDescriptorHeap[gFrame.bindless0.y];
-                StructuredBuffer<GpuVertex>   vertices     = ResourceDescriptorHeap[gFrame.bindless0.z];
-                StructuredBuffer<GpuMeshlet>  meshlets     = ResourceDescriptorHeap[gFrame.bindless0.w];
-                StructuredBuffer<uint>        meshletVerts = ResourceDescriptorHeap[gFrame.bindless1.x];
-                StructuredBuffer<uint>        meshletTris  = ResourceDescriptorHeap[gFrame.bindless1.y];
+            float3 p0Rel = transformPointGpuOrigin(inst, v0.pos) - gFrame.cameraOffsetGpuOrigin.xyz;
+            float3 p1Rel = transformPointGpuOrigin(inst, v1.pos) - gFrame.cameraOffsetGpuOrigin.xyz;
+            float3 p2Rel = transformPointGpuOrigin(inst, v2.pos) - gFrame.cameraOffsetGpuOrigin.xyz;
 
-                GpuMeshDesc mesh = meshes[inst.meshIndex];
-                GpuMeshlet  ml   = meshlets[mesh.meshletBase + localMeshlet];
-                uint packedTri   = meshletTris[mesh.meshletTriangleBase + ml.triangleOffset + localTri];
-                uint i0 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + (packedTri & kTriIdxMask)];
-                uint i1 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 8u) & kTriIdxMask)];
-                uint i2 = meshletVerts[mesh.meshletVertexBase + ml.vertexOffset + ((packedTri >> 16u) & kTriIdxMask)];
+            float4 c0 = mul(gFrame.viewProjCameraRel, float4(p0Rel, 1.0f));
+            float4 c1 = mul(gFrame.viewProjCameraRel, float4(p1Rel, 1.0f));
+            float4 c2 = mul(gFrame.viewProjCameraRel, float4(p2Rel, 1.0f));
 
-                GpuVertex v0 = vertices[mesh.vertexBase + i0];
-                GpuVertex v1 = vertices[mesh.vertexBase + i1];
-                GpuVertex v2 = vertices[mesh.vertexBase + i2];
+            float2 pixelNdc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+            PtBaryDeriv bd = ptComputeBarycentrics(c0, c1, c2, pixelNdc, gFrame.viewportSize.zw);
 
-                float3 p0Rel = transformPointGpuOrigin(inst, v0.pos) - gFrame.cameraOffsetGpuOrigin.xyz;
-                float3 p1Rel = transformPointGpuOrigin(inst, v1.pos) - gFrame.cameraOffsetGpuOrigin.xyz;
-                float3 p2Rel = transformPointGpuOrigin(inst, v2.pos) - gFrame.cameraOffsetGpuOrigin.xyz;
-
-                float4 c0 = mul(gFrame.viewProjCameraRel, float4(p0Rel, 1.0f));
-                float4 c1 = mul(gFrame.viewProjCameraRel, float4(p1Rel, 1.0f));
-                float4 c2 = mul(gFrame.viewProjCameraRel, float4(p2Rel, 1.0f));
-
-                float2 pixelNdc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-                PtBaryDeriv bd = ptComputeBarycentrics(c0, c1, c2, pixelNdc, gFrame.viewportSize.zw);
-
-                if (showWire || showIso) {
-                    float3 span   = max(abs(bd.ddx), abs(bd.ddy));
-                    float3 distPx = abs(bd.lambda) / max(span, float3(1e-20f, 1e-20f, 1e-20f));
-                    bool   isClassifiedCage = false;
-                    if (showIso && !showWire) {
-                        if ((packedTri & kTriHasEdgeMaskBit) != 0u) {
-                            isClassifiedCage = true;
-                            if ((packedTri & kTriEdgeBcBit) == 0u) distPx.x = 2.0f;
-                            if ((packedTri & kTriEdgeCaBit) == 0u) distPx.y = 2.0f;
-                            if ((packedTri & kTriEdgeAbBit) == 0u) distPx.z = 2.0f;
-                        } else if ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
-                            isClassifiedCage = true;
-                            if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 2.0f;
-                            if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 2.0f;
-                            if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 2.0f;
-                        }
-                    }
-                    float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
-                    if (coverage > 0.0f) {
-                        if (isClassifiedCage) {
-                            col = lerp(col, float3(0.18095f, 0.3542f, 0.4158f), coverage);
-                        } else {
-                            float frequency = max(span.x, max(span.y, span.z));
-                            float alpha     = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f)) * 0.46f;
-                            col = lerp(col, float3(0.05f, 0.06f, 0.08f), alpha);
-                        }
-                    }
+            float3 span   = max(abs(bd.ddx), abs(bd.ddy));
+            float3 distPx = abs(bd.lambda) / max(span, float3(1e-20f, 1e-20f, 1e-20f));
+            bool   isClassifiedCage = false;
+            if (showIso && !showWire) {
+                if ((packedTri & kTriHasEdgeMaskBit) != 0u) {
+                    isClassifiedCage = true;
+                    if ((packedTri & kTriEdgeBcBit) == 0u) distPx.x = 2.0f;
+                    if ((packedTri & kTriEdgeCaBit) == 0u) distPx.y = 2.0f;
+                    if ((packedTri & kTriEdgeAbBit) == 0u) distPx.z = 2.0f;
+                } else if ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
+                    isClassifiedCage = true;
+                    if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 2.0f;
+                    if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 2.0f;
+                    if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 2.0f;
                 }
-
-                if (isSelected || isHovered) {
-                    float3 posRel = p0Rel * bd.lambda.x + p1Rel * bd.lambda.y + p2Rel * bd.lambda.z;
-                    float3 n0 = unpackOctNormal(v0.octNormal);
-                    float3 n1 = unpackOctNormal(v1.octNormal);
-                    float3 n2 = unpackOctNormal(v2.octNormal);
-                    float3 worldN = transformNormalWorld(inst, normalize(n0 * bd.lambda.x + n1 * bd.lambda.y + n2 * bd.lambda.z));
-                    float3 V = normalize(-posRel);
-                    if (dot(worldN, V) < 0.0f) worldN = -worldN;
-                    float rim = pow(1.0f - saturate(dot(worldN, V)), 2.6f);
-                    if (isSelected) col = lerp(col, float3(0.26f, 0.78f, 1.0f), 0.035f + rim * 0.34f);
-                    else            col = lerp(col, float3(1.0f, 0.78f, 0.28f), 0.025f + rim * 0.22f);
+            }
+            float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
+            if (coverage > 0.0f) {
+                if (isClassifiedCage) {
+                    col = lerp(col, float3(0.18095f, 0.3542f, 0.4158f), coverage);
+                } else {
+                    float frequency = max(span.x, max(span.y, span.z));
+                    float alpha     = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f)) * 0.46f;
+                    col = lerp(col, float3(0.05f, 0.06f, 0.08f), alpha);
                 }
             }
         }

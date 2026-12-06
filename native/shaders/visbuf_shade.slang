@@ -96,24 +96,29 @@ inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDe
         float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
         float3 pPlane = camWorld + nearP;
         float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
-        float pxWorld = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-5f);
+        float pxWorld    = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-9f);
+        float pxWorldCss = pxWorld * cameraDpiScale();
 
-        float targetStep = max(pxWorld * 24.0f, 1e-4f);
-        float exp10 = floor(log2(targetStep) / log2(10.0f));
-        float minorStep = pow(10.0f, exp10);
-        float majorStep = minorStep * 10.0f;
+        // Exact index.html orthoGridData formula: major = 10^ceil(log10(120 * pw)), minor = major / 10
+        // (minor spacing stays in [12, 120) CSS px; major spacing stays in [120, 1200) CSS px).
+        float majorExp  = ceil(log10(max(120.0f * pxWorldCss, 1e-9f)));
+        float majorStep = pow(10.0f, majorExp);
+        float minorStep = majorStep * 0.1f;
 
-        float2 gMin = abs(frac(coord2 / minorStep - 0.5f) - 0.5f) * (minorStep / pxWorld);
+        float2 gMin = abs(frac(coord2 / minorStep + 0.5f) - 0.5f) * (minorStep / pxWorld);
         float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
-        float2 gMaj = abs(frac(coord2 / majorStep - 0.5f) - 0.5f) * (majorStep / pxWorld);
+        float2 gMaj = abs(frac(coord2 / majorStep + 0.5f) - 0.5f) * (majorStep / pxWorld);
         float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
 
+        const float kMinorShade = 0.19f * (20.0f / 29.0f); // Exact index.html .19 * frameViewportGridScale
+        const float kMajorShade = 0.28f * (20.0f / 29.0f); // Exact index.html frameOrthoMajorGrid
         float3 col = baseColor;
-        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMin * 0.12f);
-        col = lerp(col, float3(0.45f, 0.48f, 0.51f), lMaj * 0.24f);
+        col = lerp(col, float3(kMinorShade, kMinorShade, kMinorShade), lMin);
+        col = lerp(col, float3(kMajorShade, kMajorShade, kMajorShade), lMaj);
 
-        float axA = 1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f));
-        float axB = 1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f));
+        // Positive 1000mm (1.0m) orthographic axes matching index.html orthoGridData
+        float axA = (coord2.x >= 0.0f && coord2.x <= 1.0f) ? (1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f))) : 0.0f;
+        float axB = (coord2.y >= 0.0f && coord2.y <= 1.0f) ? (1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f))) : 0.0f;
         float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
         float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
         col = lerp(col, colA, axA * 0.85f);
@@ -430,14 +435,6 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         }
     } else if (mode == 3u) {
         col = float3(abs(motionUv) * 25.0f, 0.08f);
-    }
-
-    if ((inst.flagsAndMaterial & kEntitySelected) != 0u) {
-        float rim = pow(1.0f - saturate(dot(worldN, V)), 2.6f);
-        col = lerp(col, float3(0.26f, 0.78f, 1.0f), 0.04f + rim * 0.36f);
-    } else if ((inst.flagsAndMaterial & kEntityHovered) != 0u) {
-        float rim = pow(1.0f - saturate(dot(worldN, V)), 2.8f);
-        col = lerp(col, float3(1.0f, 0.78f, 0.28f), 0.03f + rim * 0.24f);
     }
 
     col = blendWorldGrid(col, pixelCenter, depthRevZ);

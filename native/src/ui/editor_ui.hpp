@@ -268,6 +268,7 @@ struct EditorUiState {
     u32                        activePaneIdx   = 0;
     std::array<ViewportPaneOverlay, 4> panes{};
     Vec4f                      activePaneClipPx{};
+    editor::GizmoDrawList      boundsFlashOverlay{};
     bool                       hasPassiveVertexPreview    = false;
     Vec2f                      passiveVertexPreviewPx{};
     Vec4f                      passiveVertexPreviewClipPx{};
@@ -367,7 +368,8 @@ public:
                                      bool showMarqueeRect,
                                      Vec4f marqueeRectPx,
                                      std::string_view topLeftBadge,
-                                     f32 uiScale);
+                                     f32 uiScale,
+                                     const editor::GizmoDrawList* boundsFlashOverlay = nullptr);
 
     // Renders a popped-out Doc / UV Editor / Scene Control / Help panel inside its own independent Win32 OS window!
     EditorHostEvent renderStandaloneToolWindow(StandaloneToolKind kind,

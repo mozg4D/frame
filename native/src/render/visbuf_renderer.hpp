@@ -89,6 +89,7 @@ struct RenderViewportOptions {
     TransformCacheMode               transformCacheMode = TransformCacheMode::None;
     std::span<const WorldLineVertex> worldLines         = {};
     u32                              pickPaneTag        = 0u;
+    f32                              dpiScale           = 1.0f;
 };
 
 // Per-viewport GPU render targets (owned per main/detached window so every window has its own VisBuf/Depth/HiZ)
@@ -153,7 +154,8 @@ public:
                        u32 frameIdx,
                        const std::vector<GpuInstanceData>& cpuInstances,
                        bool fullUpload,
-                       const std::vector<u32>& dirtySlots);
+                       const std::vector<u32>& dirtySlots,
+                       const MaterialSystem* materials = nullptr);
 
     // Uploads up to 16 dynamic scene lights into VRAM (empty = use built-in 3-point studio rig).
     void syncLights(ID3D12GraphicsCommandList7* cmd,
@@ -328,8 +330,13 @@ private:
     std::vector<u32>              meshVertexCounts_;
     std::vector<GpuMeshDesc>      uploadedMeshDescs_;
     std::vector<u8>               meshStaticFlags_; // bit0=hasSoftWeights, bit1=hasClassifiedEdges
+    std::vector<u8>               cachedMeshMatKind_; // bit0=trans, bit1=cutout per mesh
     std::vector<GpuInstanceData>  cachedCpuInstances_;
+    const MaterialSystem*         lastFlagsMaterials_       = nullptr;
     u64                           sceneFlagsMatRev_         = 0;
+    u32                           activeTransCount_         = 0;
+    u32                           activeCutoutCount_        = 0;
+    u32                           activeCurvCount_          = 0;
     bool                          sceneFlagsDirty_          = true;
     bool                          sceneHasActiveTransparent_ = false;
     bool                          sceneHasActiveCutout_      = false;
@@ -337,6 +344,7 @@ private:
     bool                          sceneHasSoftSelection_     = false;
     bool                          sceneHasClassifiedEdges_   = false;
 
+    u8   classifyInstanceActiveMask(const GpuInstanceData& inst, const MaterialSystem* materials) const;
     void refreshSceneActiveFlags(const MaterialSystem* materials);
 
     PickResultCpu lastPick_{};

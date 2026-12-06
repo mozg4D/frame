@@ -45,12 +45,19 @@ inline bool isMeshletVisible(GpuInstanceData inst,
 
     if (!frustumTestSphere(centerRel, worldRad)) return false;
 
-    // Exact normal-cone backface culling (conservative bounding-sphere bound; closed solids in perspective only)
-    if (!isOrthoCamera() && closedSolid && uniformPos && ml.coneCutoff < 0.99f) {
+    // Exact normal-cone backface culling (conservative sphere bound in perspective, exact parallel ray in ortho)
+    if (closedSolid && uniformPos && ml.coneCutoff < 0.99f) {
         float3 coneAxisWorld = normalize(transformVectorWorld(inst, ml.coneAxis));
-        float dist = length(centerRel);
-        if (dot(centerRel, coneAxisWorld) >= ml.coneCutoff * dist + worldRad * (1.0f + max(ml.coneCutoff, 0.0f))) {
-            return false;
+        if (isOrthoCamera()) {
+            float3 camFwd = normalize(-gFrame.viewCameraRel[2].xyz);
+            if (dot(camFwd, coneAxisWorld) >= ml.coneCutoff) {
+                return false;
+            }
+        } else {
+            float dist = length(centerRel);
+            if (dot(centerRel, coneAxisWorld) >= ml.coneCutoff * dist + worldRad * (1.0f + max(ml.coneCutoff, 0.0f))) {
+                return false;
+            }
         }
     }
 
@@ -58,11 +65,11 @@ inline bool isMeshletVisible(GpuInstanceData inst,
         if (passIndex == 0u) {
             float3 prevCenterRel = centerGpu - gFrame.prevCameraOffsetGpuOrigin.xyz;
             float  prevNear      = max(gFrame.prevViewProjCameraRel[2][3], 1e-5f);
-            if (isOccludedByHiZ(prevCenterRel, worldRad, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w, prevNear)) {
+            if (isOccludedByHiZ(prevCenterRel, worldRad, gFrame.prevViewCameraRel, gFrame.prevViewProjCameraRel, gFrame.projParams.z, gFrame.projParams.w, prevNear)) {
                 return false;
             }
         } else {
-            if (isOccludedByHiZ(centerRel, worldRad, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
+            if (isOccludedByHiZ(centerRel, worldRad, gFrame.viewCameraRel, gFrame.viewProjCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
                 return false;
             }
         }
@@ -126,7 +133,7 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
         if (gPush.passIndex == 0u) {
             float3 prevCenterCamRel = inst.sphereGpuOrigin.xyz - gFrame.prevCameraOffsetGpuOrigin.xyz;
             float  prevNear         = max(gFrame.prevViewProjCameraRel[2][3], 1e-5f);
-            if (isOccludedByHiZ(prevCenterCamRel, radius, gFrame.prevViewCameraRel, gFrame.projParams.z, gFrame.projParams.w, prevNear)) {
+            if (isOccludedByHiZ(prevCenterCamRel, radius, gFrame.prevViewCameraRel, gFrame.prevViewProjCameraRel, gFrame.projParams.z, gFrame.projParams.w, prevNear)) {
                 uint slot;
                 counters.InterlockedAdd(8, 1u, slot);
                 if (slot < gPush.maxOccluded) {
@@ -136,7 +143,7 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
                 return;
             }
         } else {
-            if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
+            if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.viewProjCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
                 return;
             }
         }
