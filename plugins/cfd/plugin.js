@@ -6026,7 +6026,7 @@ export async function rasterize(gpu,band,capture){
   if(!unite){
     unite=(async()=>{
       const source=document.getElementById('frame-unite-wgsl').textContent;
-      const types=['read-only-storage','storage','storage','storage','storage','uniform','storage','storage'];
+      const types=['read-only-storage','storage','storage','storage','storage','uniform','storage','storage','storage'];
       const layout=device.createBindGroupLayout({entries:types.map((type,binding)=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type}}))});
       const module=device.createShaderModule({label:'CFD native Unite volume',code:source}),pl=device.createPipelineLayout({bindGroupLayouts:[layout]});
       const [small,large,scan,pack]=await Promise.all(['small','large','scan','pack'].map(entryPoint=>device.createComputePipelineAsync({layout:pl,compute:{module,entryPoint}})));
@@ -6103,6 +6103,8 @@ export async function rasterize(gpu,band,capture){
   const state=gpu.buffer('CFD native volume votes',4*n),tasks=gpu.buffer('CFD large projected faces',20+4*triCapacity,U.STORAGE|U.INDIRECT|U.COPY_DST);
   const header=gpu.buffer('CFD empty raster task header',new Uint32Array([0,1,1,0,0]),U.COPY_DST|U.COPY_SRC);
   const hermite=gpu.buffer('CFD unused reconstruction vertices',12),counter=gpu.buffer('CFD disabled reconstruction',8);
+  const maxRays=Math.max(band.dims[0]*band.dims[1],band.dims[1]*band.dims[2],band.dims[2]*band.dims[0]);
+  const rayRanges=gpu.buffer('CFD ray winding ranges',12*maxRays);
   const cfgUsage=U.UNIFORM|U.COPY_DST;
   for(const [m,{mesh,clipped,scale}] of meshPlans.entries()){
     const e=device.createCommandEncoder();e.clearBuffer(state);
@@ -6116,26 +6118,28 @@ export async function rasterize(gpu,band,capture){
         chunks.push({count,binding:device.createBindGroup({layout:gather.getBindGroupLayout(0),entries:resources.map((resource,binding)=>({binding,resource}))})});
       }
       for(let axis=0;axis<3;axis++){
-        e.clearBuffer(events);let group;
+        const rays=band.dims[(axis+1)%3]*band.dims[(axis+2)%3];
+        e.clearBuffer(events);e.clearBuffer(rayRanges,0,12*rays);let group;
         for(const c of chunks){
           gpu.dispatch(e,gather,c.binding,workgroups(3*c.count));
           const settings=new ArrayBuffer(48);new Uint32Array(settings).set([...band.dims,c.count]);
           new Float32Array(settings,16,4).set([...band.origin,1/band.h]);new Uint32Array(settings,32,4).set([axis,scale,6,m===0?0:2]);
           const uniform=gpu.buffer('CFD native directional settings',new Uint8Array(settings),cfgUsage);
-          group=device.createBindGroup({layout,entries:[triangles,events,state,tasks,packed,uniform,hermite,counter].map((buffer,binding)=>({binding,resource:{buffer}}))});
+          group=device.createBindGroup({layout,entries:[triangles,events,state,tasks,packed,uniform,hermite,counter,rayRanges].map((buffer,binding)=>({binding,resource:{buffer}}))});
           e.copyBufferToBuffer(header,0,tasks,0,20);gpu.dispatch(e,small,group,workgroups(c.count));
           const pass=e.beginComputePass();pass.setPipeline(large);pass.setBindGroup(0,group);
           // The task queue is writable in this pass. Dispatching directly avoids
           // binding the same buffer simultaneously as writable storage and indirect.
           pass.dispatchWorkgroups(Math.min(256,Math.ceil(c.count/64)));pass.end();
         }
-        gpu.dispatch(e,scan,group,workgroups(band.dims[(axis+1)%3]*band.dims[(axis+2)%3]));
+        gpu.dispatch(e,scan,group,workgroups(rays));
         if(axis===2)gpu.dispatch(e,pack,group,workgroups(Math.ceil(n/2)));
       }
     }else{
       const gather=clipReaders.get(mesh.storage);
       for(let axis=0;axis<3;axis++){
-        e.clearBuffer(events);let group;
+        const rays=band.dims[(axis+1)%3]*band.dims[(axis+2)%3];
+        e.clearBuffer(events);e.clearBuffer(rayRanges,0,12*rays);let group;
         for(let first=0;first<mesh.triangleCount;first+=clipChunk){
           const count=Math.min(clipChunk,mesh.triangleCount-first),emitted=5*count,data=new ArrayBuffer(112);
           new Float32Array(data,0,16).set(mesh.matrix);new Float32Array(data,64,4).set([...band.origin,band.h]);
@@ -6147,12 +6151,12 @@ export async function rasterize(gpu,band,capture){
           const settings=new ArrayBuffer(48);new Uint32Array(settings).set([...band.dims,emitted]);
           new Float32Array(settings,16,4).set([...band.origin,1/band.h]);new Uint32Array(settings,32,4).set([axis,scale,6,m===0?0:2]);
           const u=gpu.buffer('CFD native directional settings',new Uint8Array(settings),cfgUsage);
-          group=device.createBindGroup({layout,entries:[triangles,events,state,tasks,packed,u,hermite,counter].map((buffer,b)=>({binding:b,resource:{buffer}}))});
+          group=device.createBindGroup({layout,entries:[triangles,events,state,tasks,packed,u,hermite,counter,rayRanges].map((buffer,b)=>({binding:b,resource:{buffer}}))});
           e.copyBufferToBuffer(header,0,tasks,0,20);gpu.dispatch(e,small,group,workgroups(emitted));
           const pass=e.beginComputePass();pass.setPipeline(large);pass.setBindGroup(0,group);
           pass.dispatchWorkgroups(Math.min(256,Math.ceil(emitted/64)));pass.end();
         }
-        gpu.dispatch(e,scan,group,workgroups(band.dims[(axis+1)%3]*band.dims[(axis+2)%3]));
+        gpu.dispatch(e,scan,group,workgroups(rays));
         if(axis===2)gpu.dispatch(e,pack,group,workgroups(Math.ceil(n/2)));
       }
     }

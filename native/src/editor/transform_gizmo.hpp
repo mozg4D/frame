@@ -215,7 +215,8 @@ public:
                     f32 mouseY,
                     bool tempQuantize = false,
                     std::span<const CanonicalMesh> meshes = {},
-                    f32 visibleSurfaceDepth = -1.0f);
+                    f32 visibleSurfaceDepth = -1.0f,
+                    bool checkSnapOcclusion = true);
 
     void endDrag(SceneStore& scene, CommandBus& bus);
     void cancelDrag(SceneStore& scene);
@@ -283,7 +284,8 @@ public:
                              f32 mouseY,
                              bool tempQuantize = false,
                              std::span<const CanonicalMesh> allMeshes = {},
-                             f32 visibleSurfaceDepth = -1.0f);
+                             f32 visibleSurfaceDepth = -1.0f,
+                             bool checkSnapOcclusion = true);
 
     // Returns true if geometry changed; fills `outBeforeMesh` & `outAutoWeldedVert` for Undo commit & GPU re-upload!
     bool endComponentDrag(CanonicalMesh& mesh,
@@ -328,7 +330,8 @@ public:
                           bool tempQuantize = false,
                           std::span<const CanonicalMesh> allMeshes = {},
                           bool breakHandle = false,
-                          f32 visibleSurfaceDepth = -1.0f);
+                          f32 visibleSurfaceDepth = -1.0f,
+                          bool checkSnapOcclusion = true);
 
     // Commits Undo entry directly into SceneStore (auto-welds lone moved vertex when close to neighbor)
     bool endSplineDrag(SceneStore& scene,
@@ -363,7 +366,8 @@ private:
                                          const SceneStore* sceneForSnap,
                                          std::span<const CanonicalMesh> meshesForSnap,
                                          Mat4d& outWorldDelta,
-                                         f32 visibleSurfaceDepth = -1.0f);
+                                         f32 visibleSurfaceDepth = -1.0f,
+                                         bool checkSnapOcclusion = true);
     bool               findSnapVertexWorld(const SceneStore& scene,
                                            std::span<const CanonicalMesh> meshes,
                                            const ViewportCamera& cam,
@@ -372,7 +376,8 @@ private:
                                            f32 mouseX,
                                            f32 mouseY,
                                            Vec3d& outWorldPos,
-                                           f32 uiScale = 1.0f) const;
+                                           f32 uiScale = 1.0f,
+                                           bool checkOcclusion = true) const;
     static Vec3d       orthographicGridCandidate(Vec3d pivotWorld,
                                                  std::span<const Vec3d> axes,
                                                  Vec3d target,

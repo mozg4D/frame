@@ -4788,6 +4788,186 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         }
     }
 
+    // 8. Regressions: per-view shading persistence, vertex snap occlusion/self-exclusion/ortho, and SplinePatch incident-cell drag bounds
+    {
+        // 8a. Per-view shading isolation across view.set & scene.inspect
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            editor::CommandBus bus;
+            editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+            CHECK(bus.dispatch("view.set", {{"index", i64(0)}, {"shading", std::string("solid")}}).ok,
+                  "view.set index=0 shading=solid");
+            CHECK(bus.dispatch("view.set", {{"index", i64(1)}, {"shading", std::string("wireframe")}}).ok,
+                  "view.set index=1 shading=wireframe");
+            const auto rBack = bus.dispatch("view.set", {{"index", i64(0)}});
+            CHECK(rBack.ok && rBack.message.find("\"shading\":\"solid\"") != std::string::npos,
+                  "view.set switching back to index=0 preserves index=0 shading (solid)");
+            const auto rInsp = bus.dispatch("scene.inspect");
+            CHECK(rInsp.ok && rInsp.message.find("\"shading\":\"solid\"") != std::string::npos,
+                  "scene.inspect reports active view shading (solid)");
+        }
+
+        // 8b. TransformGizmo vertex snap: Solid occlusion vs Wireframe pass-through, Ortho occlusion, moving descendant exclusion
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f)); // 0: 1x1x1 unit cube centered at 0
+            ms.push_back(primitives::makeCube(4.0f, 4.0f, 0.2f)); // 1: occluder wall
+
+            // Perspective camera looking toward origin from distance 8
+            ViewportCamera pCam(ViewKind::Perspective);
+            pCam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 8.0);
+            pCam.updateMatrices(800.0f / 600.0f, {});
+            const Vec3d eyeW = pCam.positionWorld();
+            const Vec3d tgtCorner{0.5, 0.0, 0.0}; // Corner of Target directly on MoveX axis through Mover (-2, 0, 0)
+
+            EntityCreateDesc targetDesc{};
+            targetDesc.name = "Target";
+            targetDesc.kind = EntityKind::Mesh;
+            targetDesc.meshIndex = 0u;
+            targetDesc.local = Mat4d::translation({1.0, 0.5, 0.5}); // has corner at (0.5, 0.0, 0.0)
+            targetDesc.localSphere = ms[0].sphere;
+            const EntityId targetId = sc.createEntity(targetDesc);
+
+            // Place Wall halfway between camera eye and tgtCorner so it genuinely occludes Target in Perspective!
+            const Vec3d wallPos = tgtCorner * 0.65 + eyeW * 0.35;
+            EntityCreateDesc wallDesc{};
+            wallDesc.name = "Wall";
+            wallDesc.kind = EntityKind::Mesh;
+            wallDesc.meshIndex = 1u;
+            wallDesc.local = Mat4d::translation(wallPos);
+            wallDesc.localSphere = ms[1].sphere;
+            const EntityId wallId = sc.createEntity(wallDesc);
+
+            EntityCreateDesc moverDesc{};
+            moverDesc.name = "Mover";
+            moverDesc.kind = EntityKind::Mesh;
+            moverDesc.meshIndex = 0u;
+            moverDesc.local = Mat4d::translation({-2.0, 0.0, 0.0});
+            moverDesc.localSphere = ms[0].sphere;
+            const EntityId moverId = sc.createEntity(moverDesc);
+            sc.selectSingle(moverId);
+            sc.evaluateHierarchy(jobs);
+
+            Vec2f pivPx{}, tipPx{}, tgtPx{};
+            CHECK(pCam.projectWorldToScreen({-2.0, 0.0, 0.0}, 800, 600, pivPx), "Project mover pivot");
+            CHECK(pCam.projectWorldToScreen({-1.3, 0.0, 0.0}, 800, 600, tipPx), "Project mover +X");
+            CHECK(pCam.projectWorldToScreen(tgtCorner, 800, 600, tgtPx), "Project occluded target corner");
+
+            // Find an actual MoveX hit pixel along the projected X axis
+            editor::TransformGizmo gz;
+            gz.setSnapEnabled(true);
+            Vec2f dragStartPx = pivPx;
+            bool hitX = false;
+            for (int step = 12; step <= 70; step += 3) {
+                const Vec2f dir = {tipPx.x - pivPx.x, tipPx.y - pivPx.y};
+                const f32 dl = std::max(std::hypot(dir.x, dir.y), 1e-4f);
+                const f32 px = pivPx.x + dir.x / dl * static_cast<f32>(step);
+                const f32 py = pivPx.y + dir.y / dl * static_cast<f32>(step);
+                if (gz.hitTest(sc, pCam, 800, 600, 1.0f, px, py) == editor::GizmoPart::MoveX) {
+                    dragStartPx = {px, py};
+                    hitX = true;
+                    break;
+                }
+            }
+            CHECK(hitX, "Hit MoveX strip on Mover gizmo");
+            if (hitX) {
+                // Drag 5 px off tgtCorner along +X so non-snap stays visibly off x=0.5 while vertex snap locks onto exact x=0.5
+                const f32 dragDx = (tgtPx.x - pivPx.x) + 5.0f;
+                const f32 dragDy = (tgtPx.y - pivPx.y);
+                // In Solid mode (checkSnapOcclusion=true), Wall occludes Target vertex at tgtCorner
+                CHECK(gz.beginDrag(sc, pCam, 800, 600, 1.0f, dragStartPx.x, dragStartPx.y, false, ms), "Begin Solid snap drag");
+                gz.updateDrag(sc, pCam, 800, 600, dragStartPx.x + dragDx, dragStartPx.y + dragDy, false, ms, -1.0f, true);
+                const bool blockedInSolid = !gz.hasActiveSnapTarget() || std::abs(gz.activeSnapWorld().x - 0.5) > 0.02;
+                CHECK(blockedInSolid, "Solid mode blocks snap to vertex occluded behind Wall");
+                gz.cancelDrag(sc);
+
+                // In Wireframe mode (checkSnapOcclusion=false), Target vertex behind Wall snaps cleanly!
+                CHECK(gz.beginDrag(sc, pCam, 800, 600, 1.0f, dragStartPx.x, dragStartPx.y, false, ms), "Begin Wireframe snap drag");
+                gz.updateDrag(sc, pCam, 800, 600, dragStartPx.x + dragDx, dragStartPx.y + dragDy, false, ms, -1.0f, false);
+                CHECK(gz.hasActiveSnapTarget() && std::abs(gz.activeSnapWorld().x - 0.5) < 0.01,
+                      "Wireframe mode snaps to vertex through occluding Wall");
+                gz.cancelDrag(sc);
+
+                // Remove Wall and verify Ortho Top view occlusion does not falsely reject visible front vertices!
+                sc.destroyEntity(wallId);
+                sc.evaluateHierarchy(jobs);
+                ViewportCamera oCam(ViewKind::Top);
+                oCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 4.0);
+                oCam.updateMatrices(800.0f / 600.0f, {});
+                Vec2f oPiv{}, oTip{}, oTgt{};
+                const Vec3d topCorner{0.5, 1.0, 0.0}; // Top-front corner of Target at (1.0, 0.5, 0.5), projects to exact (x=0.5, z=0.0) in Top view
+                CHECK(oCam.projectWorldToScreen({-2.0, 0.0, 0.0}, 800, 600, oPiv) &&
+                      oCam.projectWorldToScreen({-1.0, 0.0, 0.0}, 800, 600, oTip) &&
+                      oCam.projectWorldToScreen(topCorner, 800, 600, oTgt),
+                      "Project Top Ortho snap test points");
+                Vec2f oStart = oPiv;
+                bool oHitX = false;
+                for (int step = 12; step <= 70; step += 3) {
+                    const Vec2f d = {oTip.x - oPiv.x, oTip.y - oPiv.y};
+                    const f32 dl = std::max(std::hypot(d.x, d.y), 1e-4f);
+                    const f32 px = oPiv.x + d.x / dl * static_cast<f32>(step);
+                    const f32 py = oPiv.y + d.y / dl * static_cast<f32>(step);
+                    if (gz.hitTest(sc, oCam, 800, 600, 1.0f, px, py) == editor::GizmoPart::MoveX) {
+                        oStart = {px, py};
+                        oHitX = true;
+                        break;
+                    }
+                }
+                CHECK(oHitX, "Hit MoveX strip in Top Ortho");
+                if (oHitX) {
+                    CHECK(gz.beginDrag(sc, oCam, 800, 600, 1.0f, oStart.x, oStart.y, false, ms), "Begin Top Ortho Solid snap drag");
+                    gz.updateDrag(sc, oCam, 800, 600, oStart.x + (oTgt.x - oPiv.x) + 4.0f, oStart.y + (oTgt.y - oPiv.y), false, ms, -1.0f, true);
+                    CHECK(gz.hasActiveSnapTarget() && std::abs(gz.activeSnapWorld().x - 0.5) < 0.01,
+                          "Top Ortho Solid snap hits unoccluded front corner without nearT origin bug");
+                    gz.cancelDrag(sc);
+                }
+
+                // Moving descendant overlap exclusion: attach a child mesh directly in front of tgtCorner along camera ray!
+                const Vec3d childOffset = (tgtCorner - Vec3d{-2.0, 0.0, 0.0}) + normalize(eyeW - tgtCorner) * 0.8;
+                EntityCreateDesc childDesc{};
+                childDesc.name = "MoverChild";
+                childDesc.kind = EntityKind::Mesh;
+                childDesc.meshIndex = 0u;
+                childDesc.parent = moverId;
+                childDesc.local = Mat4d::translation(childOffset);
+                childDesc.localSphere = ms[0].sphere;
+                sc.createEntity(childDesc);
+                sc.selectSingle(moverId);
+                sc.evaluateHierarchy(jobs);
+                CHECK(gz.beginDrag(sc, pCam, 800, 600, 1.0f, dragStartPx.x, dragStartPx.y, false, ms), "Begin descendant-overlap snap drag");
+                gz.updateDrag(sc, pCam, 800, 600, dragStartPx.x + dragDx, dragStartPx.y + dragDy, false, ms, -1.0f, true);
+                CHECK(gz.hasActiveSnapTarget() && std::abs(gz.activeSnapWorld().x - 0.5) < 0.01,
+                      "Moving descendant mesh does not occlude or steal snap from stationary Target vertex");
+                gz.cancelDrag(sc);
+            }
+            (void)targetId;
+        }
+
+        // 8c. Multi-cell SplinePatch incident-cell update produces finite geometry and updated bounding sphere
+        {
+            SplineCageData cage = makeTestCurvedCubeCage(1.0f, 0.25f);
+            SplinePatchOptions opts{};
+            opts.mode = SplinePatchMode::Cad;
+            opts.subdiv = 4u;
+            CanonicalMesh patchMesh{};
+            CHECK(evaluateSplinePatch(cage, opts, patchMesh) && patchMesh.triCellIds.size() == patchMesh.indices.size() / 3u,
+                  "Evaluate curved cube SplinePatch with triCellIds");
+            const f32 origRadius = patchMesh.sphere.r;
+            cage.vertices[0].pos = cage.vertices[0].pos + Vec3d{-3.0, -3.0, -3.0};
+            const u32 movedVert = 0u;
+            CHECK(evaluateSplinePatchIncidentCells(cage, opts, {&movedVert, 1}, patchMesh),
+                  "evaluateSplinePatchIncidentCells updates incident cells cleanly");
+            bool allFinite = !patchMesh.positions.empty();
+            for (const Vec3f& p : patchMesh.positions) {
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) { allFinite = false; break; }
+            }
+            CHECK(allFinite && patchMesh.sphere.r > origRadius + 1.0f,
+                  "Incident-cell update stays finite and expands bounding sphere for moved corner");
+        }
+    }
+
     std::printf("  QA Parity & Regressions completed (see suite verdict)\n");
 }
 

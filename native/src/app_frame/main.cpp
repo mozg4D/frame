@@ -3959,6 +3959,94 @@ int main(int argc, char** argv) {
             }
             return {true, "{\"url\":\"" + shareUrl + "\",\"length\":" + std::to_string(shareUrl.size()) + "}"};
         });
+    struct DetachedViewportWindow {
+        u32                               windowId            = 0;
+        std::unique_ptr<gpu::Win32Window> win;
+        std::array<ViewportPane, 4>       panes;
+        render::ViewportTargets           compositeTargets;
+        render::ShadingMode               shadingMode         = render::ShadingMode::SolidIsoparms;
+        bool                              quadView            = false;
+        u32                               activePaneIdx       = 0;
+        CameraPoseSnapshot                prePanPose{};
+        bool                              prePanPoseValid     = false;
+        bool                              hasRightZoomAnchor  = false;
+        Vec3d                             rightZoomAnchor{};
+        Vec2f                             rightZoomAnchorPx{};
+        OrbitDragAnchor                   orbitAnchor{};
+        f64                               orbitAccumDx        = 0.0;
+        f64                               orbitAccumDy        = 0.0;
+        bool                              lookAroundActive    = false;
+        f64                               panSurfaceDepth     = -1.0;
+        bool                              marqueeDragging     = false;
+        Vec4f                             marqueeRectPx{};
+        editor::ClickStackPicker          stackPicker{};
+        editor::GizmoDrawList             gizmoDrawList{};
+        editor::GizmoDrawList             componentOverlay{};
+        editor::GizmoDrawList             boundsFlashOverlay{};
+    };
+    std::vector<DetachedViewportWindow> detachedWindows;
+    u32 nextDetachedWinId      = 1u;
+    u32 gizmoOwnerWindowId     = 0u; // 0 = main window, >0 = detached viewport windowId
+    u32 activeViewportWindowId = 0u; // 0 = main window, >0 = last active detached viewport windowId
+
+    auto findDetachedWindow = [&](u32 winId) -> DetachedViewportWindow* {
+        if (winId == 0u) return nullptr;
+        for (auto& dw : detachedWindows) {
+            if (dw.windowId == winId && dw.win && dw.win->isOpen()) return &dw;
+        }
+        return nullptr;
+    };
+    auto shadingModeToSavedCode = [](render::ShadingMode m) -> u8 {
+        switch (m) {
+        case render::ShadingMode::Solid:          return 0u;
+        case render::ShadingMode::SolidWire:      return 1u;
+        case render::ShadingMode::SolidIsoparms:  return 2u;
+        case render::ShadingMode::Wireframe:      return 3u;
+        case render::ShadingMode::IsoparmsOnly:   return 4u;
+        case render::ShadingMode::Off:            return 5u;
+        case render::ShadingMode::Render:         return 6u;
+        case render::ShadingMode::RenderWire:     return 7u;
+        case render::ShadingMode::RenderIsoparms: return 8u;
+        default:                                  return 2u;
+        }
+    };
+    auto savedCodeToShadingMode = [](u8 code) -> render::ShadingMode {
+        switch (code) {
+        case 0u: return render::ShadingMode::Solid;
+        case 1u: return render::ShadingMode::SolidWire;
+        case 2u: return render::ShadingMode::SolidIsoparms;
+        case 3u: return render::ShadingMode::Wireframe;
+        case 4u: return render::ShadingMode::IsoparmsOnly;
+        case 5u: return render::ShadingMode::Off;
+        case 6u: return render::ShadingMode::Render;
+        case 7u: return render::ShadingMode::RenderWire;
+        case 8u: return render::ShadingMode::RenderIsoparms;
+        default: return render::ShadingMode::SolidIsoparms;
+        }
+    };
+    auto isSurfaceSnapShadingMode = [](render::ShadingMode m) -> bool {
+        return m != render::ShadingMode::Wireframe &&
+               m != render::ShadingMode::IsoparmsOnly &&
+               m != render::ShadingMode::Off;
+    };
+    auto activeViewportShadingRef = [&]() -> render::ShadingMode& {
+        if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
+            return dw->panes[dw->activePaneIdx].shadingMode;
+        }
+        activeViewportWindowId = 0u;
+        return panes[activePaneIdx].shadingMode;
+    };
+    auto setActiveViewportShading = [&](render::ShadingMode m) {
+        if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
+            dw->panes[dw->activePaneIdx].shadingMode = m;
+            dw->shadingMode = m;
+        } else {
+            activeViewportWindowId = 0u;
+            panes[activePaneIdx].shadingMode = m;
+        }
+        scene.setSavedShadingMode(shadingModeToSavedCode(m));
+    };
+
     cmdBus.registerCommand({"view.set", "Configure active viewport, single/quad, camera, shading, selection mode, or framing",
         {{"index", editor::ArgType::Int, false}, {"single", editor::ArgType::Bool, false}, {"camera", editor::ArgType::Any, false},
          {"shading", editor::ArgType::String, false}, {"mode", editor::ArgType::String, false}, {"coordinates", editor::ArgType::String, false},
@@ -3967,7 +4055,9 @@ int main(int argc, char** argv) {
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             // Validate all inputs BEFORE mutating viewport state!
             if (const auto* idx = editor::CommandBus::getArg<i64>(args, "index")) {
-                if (*idx < 0 || *idx > 3) return {false, "Unknown view instance: " + std::to_string(*idx)};
+                if (*idx < 0 || (*idx > 3 && static_cast<size_t>(*idx - 4) >= detachedWindows.size())) {
+                    return {false, "Unknown view instance: " + std::to_string(*idx)};
+                }
             }
             if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode")) {
                 std::string lm = *m;
@@ -3976,17 +4066,43 @@ int main(int argc, char** argv) {
                     return {false, "Invalid selection mode: " + *m};
                 }
             }
+            std::optional<u8> parsedShadingCode;
             if (const auto* s = editor::CommandBus::getArg<std::string>(args, "shading")) {
-                auto r = cmdBus.dispatch("scene.setShading", {{"mode", *s}});
-                if (!r.ok) return r;
+                std::string ls = *s;
+                for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (ls == "solid" || ls == "0")                                             parsedShadingCode = u8(0);
+                else if (ls == "solid-wire" || ls == "solid_wire" || ls == "1")             parsedShadingCode = u8(1);
+                else if (ls == "solid-isoparms" || ls == "solid_isoparms" || ls == "2")     parsedShadingCode = u8(2);
+                else if (ls == "wire" || ls == "wireframe" || ls == "3")                    parsedShadingCode = u8(3);
+                else if (ls == "isoparms" || ls == "isoparms-only" || ls == "4")            parsedShadingCode = u8(4);
+                else if (ls == "off" || ls == "none" || ls == "5")                          parsedShadingCode = u8(5);
+                else if (ls == "render" || ls == "6")                                       parsedShadingCode = u8(6);
+                else if (ls == "render-wire" || ls == "render_wire" || ls == "7")           parsedShadingCode = u8(7);
+                else if (ls == "render-isoparms" || ls == "render_isoparms" || ls == "8")   parsedShadingCode = u8(8);
+                else return {false, "Unknown shading mode: " + *s};
             }
             if (const auto* idx = editor::CommandBus::getArg<i64>(args, "index")) {
-                activePaneIdx = static_cast<u32>(*idx);
-                scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+                if (*idx < 4) {
+                    activeViewportWindowId = 0u;
+                    activePaneIdx = static_cast<u32>(*idx);
+                    scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+                } else {
+                    activeViewportWindowId = detachedWindows[static_cast<size_t>(*idx - 4)].windowId;
+                }
             }
+            DetachedViewportWindow* activeDw = findDetachedWindow(activeViewportWindowId);
             if (const auto* sg = editor::CommandBus::getArg<bool>(args, "single")) {
-                quadView = !(*sg);
-                scene.setSavedSingleView(*sg);
+                if (activeDw) {
+                    activeDw->quadView = !(*sg);
+                } else {
+                    quadView = !(*sg);
+                    scene.setSavedSingleView(*sg);
+                }
+            }
+            if (parsedShadingCode) {
+                setActiveViewportShading(savedCodeToShadingMode(*parsedShadingCode));
+            } else {
+                scene.setSavedShadingMode(shadingModeToSavedCode(activeViewportShadingRef()));
             }
             if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode"); m && !m->empty()) {
                 std::string lm = *m;
@@ -3996,6 +4112,7 @@ int main(int argc, char** argv) {
                 else if (lm == "edge")    editMode = mesh_edit::EditMode::Edge;
                 else if (lm == "polygon") editMode = mesh_edit::EditMode::Polygon;
             }
+            ViewportCamera& targetCam = activeDw ? activeDw->panes[activeDw->activePaneIdx].cam : panes[activePaneIdx].cam;
             if (const auto* camStr = editor::CommandBus::getArg<std::string>(args, "camera"); camStr && !camStr->empty()) {
                 std::vector<f64> nums;
                 const char* p = camStr->c_str();
@@ -4009,7 +4126,7 @@ int main(int argc, char** argv) {
                     if (std::isfinite(v)) nums.push_back(v);
                     p = np;
                 }
-                if (!nums.empty()) panes[activePaneIdx].cam.fromHashCameraArray(nums, 0.001);
+                if (!nums.empty()) targetCam.fromHashCameraArray(nums, 0.001);
             }
             if (const auto* crd = editor::CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
                 std::string lc = *crd;
@@ -4054,23 +4171,26 @@ int main(int argc, char** argv) {
                     }
                     if (box.min.x <= box.max.x) {
                         const Vec3f c = box.center();
-                        panes[activePaneIdx].cam.frameBounds({c.x, c.y, c.z}, std::max<f64>(box.radius() * 1.45, 0.05));
+                        targetCam.frameBounds({c.x, c.y, c.z}, std::max<f64>(box.radius() * 1.45, 0.05));
                     }
                 }
             } else if (const auto* f = editor::CommandBus::getArg<bool>(args, "focusSelection"); f && *f) {
-                frameSelectionOrScene(scene, panes[activePaneIdx].cam);
+                frameSelectionOrScene(scene, targetCam);
             }
-            const u32 vpW = std::max(mainWin.width(), 1u);
-            const u32 vpH = std::max(mainWin.height(), 1u);
-            panes[activePaneIdx].cam.updateMatrices(static_cast<f32>(vpW) / static_cast<f32>(vpH), scene.gpuOrigin());
-            const auto camArr = panes[activePaneIdx].cam.toWebHashCameraArray(1000.0, scene.savedShadingMode(), static_cast<u8>(activePaneIdx), !quadView);
+            const u32 vpW = std::max(activeDw && activeDw->win ? activeDw->win->width() : mainWin.width(), 1u);
+            const u32 vpH = std::max(activeDw && activeDw->win ? activeDw->win->height() : mainWin.height(), 1u);
+            targetCam.updateMatrices(static_cast<f32>(vpW) / static_cast<f32>(vpH), scene.gpuOrigin());
+            const u8 activeShadeCode = shadingModeToSavedCode(activeViewportShadingRef());
+            const u32 reportedIdx = activeDw ? static_cast<u32>(4u + (activeDw - detachedWindows.data())) : activePaneIdx;
+            const bool reportedSingle = activeDw ? !activeDw->quadView : !quadView;
+            const auto camArr = targetCam.toWebHashCameraArray(1000.0, activeShadeCode, static_cast<u8>(activeDw ? activeDw->activePaneIdx : activePaneIdx), reportedSingle);
             static const char* kShadingNames[9] = {"solid", "solid-wire", "solid-isoparms", "wireframe", "isoparms", "off", "render", "render-wire", "render-isoparms"};
-            const char* shName = kShadingNames[scene.savedShadingMode() < 9u ? scene.savedShadingMode() : 2u];
+            const char* shName = kShadingNames[activeShadeCode < 9u ? activeShadeCode : 2u];
             const char* modeName = (editMode == mesh_edit::EditMode::Vertex) ? "vertex"
                                  : (editMode == mesh_edit::EditMode::Edge) ? "edge"
                                  : (editMode == mesh_edit::EditMode::Polygon) ? "polygon" : "object";
-            std::string camJson = "{\"index\":" + std::to_string(activePaneIdx) +
-                                  ",\"single\":" + (quadView ? "false" : "true") +
+            std::string camJson = "{\"index\":" + std::to_string(reportedIdx) +
+                                  ",\"single\":" + (reportedSingle ? "true" : "false") +
                                   ",\"shading\":\"" + shName + "\"" +
                                   ",\"mode\":\"" + modeName + "\"" +
                                   ",\"camera\":[";
@@ -4085,53 +4205,23 @@ int main(int argc, char** argv) {
         });
     cmdBus.registerCommand({"render.start", "Switch active viewport to DXR Path Tracer Render mode", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
-            scene.setSavedShadingMode(6u);
-            panes[activePaneIdx].shadingMode = render::ShadingMode::Render;
+            setActiveViewportShading(render::ShadingMode::Render);
             return {true, "{\"running\":true,\"mode\":\"render\"}"};
         });
     cmdBus.registerCommand({"render.stop", "Exit DXR Path Tracer Render mode back to Solid viewport", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
-            scene.setSavedShadingMode(2u);
-            panes[activePaneIdx].shadingMode = render::ShadingMode::SolidIsoparms;
+            setActiveViewportShading(render::ShadingMode::SolidIsoparms);
             return {true, "{\"running\":false,\"mode\":\"solid\"}"};
         });
     cmdBus.registerCommand({"render.inspect", "Inspect live DX12 VisBuf/DXR and Streamline DLSS-RR/SR/Reflex state", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
-            const bool isRender = (scene.savedShadingMode() >= 6u);
+            const bool isRender = render::isRenderShadingMode(activeViewportShadingRef());
             const auto& caps = streamline.caps();
             return {true, "{\"running\":" + std::string(isRender ? "true" : "false") +
                           ",\"dlssRR\":" + std::string(caps.dlssRRSupported ? "true" : "false") +
                           ",\"dlssSR\":" + std::string(caps.dlssSupported ? "true" : "false") +
                           ",\"reflex\":" + std::string(caps.reflexSupported ? "true" : "false") + "}"};
         });
-    struct DetachedViewportWindow {
-        u32                               windowId            = 0;
-        std::unique_ptr<gpu::Win32Window> win;
-        std::array<ViewportPane, 4>       panes;
-        render::ViewportTargets           compositeTargets;
-        render::ShadingMode               shadingMode         = render::ShadingMode::SolidIsoparms;
-        bool                              quadView            = false;
-        u32                               activePaneIdx       = 0;
-        CameraPoseSnapshot                prePanPose{};
-        bool                              prePanPoseValid     = false;
-        bool                              hasRightZoomAnchor  = false;
-        Vec3d                             rightZoomAnchor{};
-        Vec2f                             rightZoomAnchorPx{};
-        OrbitDragAnchor                   orbitAnchor{};
-        f64                               orbitAccumDx        = 0.0;
-        f64                               orbitAccumDy        = 0.0;
-        bool                              lookAroundActive    = false;
-        f64                               panSurfaceDepth     = -1.0;
-        bool                              marqueeDragging     = false;
-        Vec4f                             marqueeRectPx{};
-        editor::ClickStackPicker          stackPicker{};
-        editor::GizmoDrawList             gizmoDrawList{};
-        editor::GizmoDrawList             componentOverlay{};
-        editor::GizmoDrawList             boundsFlashOverlay{};
-    };
-    std::vector<DetachedViewportWindow> detachedWindows;
-    u32 nextDetachedWinId  = 1u;
-    u32 gizmoOwnerWindowId = 0u; // 0 = main window, >0 = detached viewport windowId
 
     struct DetachedToolWindow {
         ui::StandaloneToolKind             kind = ui::StandaloneToolKind::Doc;
@@ -5408,8 +5498,25 @@ int main(int argc, char** argv) {
                 // Drain GPU BEFORE releasing any in-flight detached viewport targets or path-tracer buffers (BUG-C031)
                 dx12.waitIdle();
                 if (gizmoOwnerWindowId == dw.windowId) {
-                    if (gizmo.isDragging()) gizmo.cancelDrag(scene);
+                    if (gizmo.isSplineDragging()) {
+                        gizmo.cancelSplineDrag(scene);
+                        if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
+                    } else if (gizmo.isComponentDragging()) {
+                        EntityId ow{}; u32 mi = kInvalidU32;
+                        if (ensureComponentTopology(ow, mi)) {
+                            gizmo.cancelComponentDrag(assets.canonical[mi]);
+                            assets.rebuildMesh(mi);
+                            gpuMeshesDirty = true;
+                            compTopoDirty  = true;
+                        }
+                    } else if (gizmo.isDragging()) {
+                        gizmo.cancelDrag(scene);
+                    }
                     gizmoOwnerWindowId = 0u;
+                }
+                if (activeViewportWindowId == dw.windowId) {
+                    activeViewportWindowId = 0u;
+                    scene.setSavedShadingMode(shadingModeToSavedCode(panes[activePaneIdx].shadingMode));
                 }
                 for (u32 pi = 0; pi < 4; ++pi) {
                     pathTracer.freeViewport(100u + dw.windowId * 4u + pi);
@@ -5584,7 +5691,7 @@ int main(int argc, char** argv) {
         uiState.quadView       = quadView;
         uiState.activePaneIdx  = activePaneIdx;
         uiState.activeViewKind = panes[activePaneIdx].cam.viewKind();
-        uiState.shadingMode    = panes[activePaneIdx].shadingMode;
+        uiState.shadingMode    = activeViewportShadingRef();
         uiState.selectedCompCnt = (editMode == mesh_edit::EditMode::Vertex)  ? static_cast<u32>(compSel.vertices.size())
                                 : (editMode == mesh_edit::EditMode::Edge)    ? static_cast<u32>(compSel.edges.size())
                                 : (editMode == mesh_edit::EditMode::Polygon) ? static_cast<u32>(compSel.faces.size())
@@ -6255,20 +6362,20 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::SetModeSolid:          panes[activePaneIdx].shadingMode = render::ShadingMode::Solid; break;
-        case ui::EditorHostEvent::SetModeWire:           panes[activePaneIdx].shadingMode = render::ShadingMode::SolidWire; break;
-        case ui::EditorHostEvent::SetModeSolidIsoparms:  panes[activePaneIdx].shadingMode = render::ShadingMode::SolidIsoparms; break;
-        case ui::EditorHostEvent::SetModeWireframeOnly:  panes[activePaneIdx].shadingMode = render::ShadingMode::Wireframe; break;
-        case ui::EditorHostEvent::SetModeIsoparmsOnly:   panes[activePaneIdx].shadingMode = render::ShadingMode::IsoparmsOnly; break;
-        case ui::EditorHostEvent::SetModeMeshlets:       panes[activePaneIdx].shadingMode = render::ShadingMode::Meshlets; break;
-        case ui::EditorHostEvent::SetModeMotion:         panes[activePaneIdx].shadingMode = render::ShadingMode::MotionVectors; break;
-        case ui::EditorHostEvent::SetModeCurvature:      panes[activePaneIdx].shadingMode = render::ShadingMode::Curvature; break;
-        case ui::EditorHostEvent::SetModeRender:         panes[activePaneIdx].shadingMode = render::ShadingMode::Render; break;
-        case ui::EditorHostEvent::SetModeRenderWire:     panes[activePaneIdx].shadingMode = render::ShadingMode::RenderWire; break;
-        case ui::EditorHostEvent::SetModeRenderIsoparms: panes[activePaneIdx].shadingMode = render::ShadingMode::RenderIsoparms; break;
-        case ui::EditorHostEvent::SetModeOff:            panes[activePaneIdx].shadingMode = render::ShadingMode::Off; break;
-        case ui::EditorHostEvent::CycleSurfaceMode:      panes[activePaneIdx].shadingMode = cycleSurfaceMode(panes[activePaneIdx].shadingMode); pathTracer.resetAccumulation(); break;
-        case ui::EditorHostEvent::CycleLinesMode:        panes[activePaneIdx].shadingMode = cycleLinesMode(panes[activePaneIdx].shadingMode); break;
+        case ui::EditorHostEvent::SetModeSolid:          setActiveViewportShading(render::ShadingMode::Solid); break;
+        case ui::EditorHostEvent::SetModeWire:           setActiveViewportShading(render::ShadingMode::SolidWire); break;
+        case ui::EditorHostEvent::SetModeSolidIsoparms:  setActiveViewportShading(render::ShadingMode::SolidIsoparms); break;
+        case ui::EditorHostEvent::SetModeWireframeOnly:  setActiveViewportShading(render::ShadingMode::Wireframe); break;
+        case ui::EditorHostEvent::SetModeIsoparmsOnly:   setActiveViewportShading(render::ShadingMode::IsoparmsOnly); break;
+        case ui::EditorHostEvent::SetModeMeshlets:       setActiveViewportShading(render::ShadingMode::Meshlets); break;
+        case ui::EditorHostEvent::SetModeMotion:         setActiveViewportShading(render::ShadingMode::MotionVectors); break;
+        case ui::EditorHostEvent::SetModeCurvature:      setActiveViewportShading(render::ShadingMode::Curvature); break;
+        case ui::EditorHostEvent::SetModeRender:         setActiveViewportShading(render::ShadingMode::Render); break;
+        case ui::EditorHostEvent::SetModeRenderWire:     setActiveViewportShading(render::ShadingMode::RenderWire); break;
+        case ui::EditorHostEvent::SetModeRenderIsoparms: setActiveViewportShading(render::ShadingMode::RenderIsoparms); break;
+        case ui::EditorHostEvent::SetModeOff:            setActiveViewportShading(render::ShadingMode::Off); break;
+        case ui::EditorHostEvent::CycleSurfaceMode:      setActiveViewportShading(cycleSurfaceMode(activeViewportShadingRef())); pathTracer.resetAccumulation(); break;
+        case ui::EditorHostEvent::CycleLinesMode:        setActiveViewportShading(cycleLinesMode(activeViewportShadingRef())); break;
         case ui::EditorHostEvent::CycleDlssMode:     cycleDlssMode(); break;
         case ui::EditorHostEvent::ToggleReflex:
             uiState.reflexMode = (uiState.reflexMode + 1u) % 3u;
@@ -6381,7 +6488,7 @@ int main(int argc, char** argv) {
                     if (!render::isRenderShadingMode(panes[0].shadingMode)) {
                         panes[0].shadingMode = render::ShadingMode::Render;
                     }
-                    uiState.shadingMode = panes[activePaneIdx].shadingMode;
+                    uiState.shadingMode = activeViewportShadingRef();
                     activeCameraEntity = newCam;
                 }
             }
@@ -6754,8 +6861,25 @@ int main(int argc, char** argv) {
                 dx12.waitIdle();
                 auto& dw = detachedWindows.back();
                 if (gizmoOwnerWindowId == dw.windowId) {
-                    if (gizmo.isDragging()) gizmo.cancelDrag(scene);
+                    if (gizmo.isSplineDragging()) {
+                        gizmo.cancelSplineDrag(scene);
+                        if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
+                    } else if (gizmo.isComponentDragging()) {
+                        EntityId ow{}; u32 mi = kInvalidU32;
+                        if (ensureComponentTopology(ow, mi)) {
+                            gizmo.cancelComponentDrag(assets.canonical[mi]);
+                            assets.rebuildMesh(mi);
+                            gpuMeshesDirty = true;
+                            compTopoDirty  = true;
+                        }
+                    } else if (gizmo.isDragging()) {
+                        gizmo.cancelDrag(scene);
+                    }
                     gizmoOwnerWindowId = 0u;
+                }
+                if (activeViewportWindowId == dw.windowId) {
+                    activeViewportWindowId = 0u;
+                    scene.setSavedShadingMode(shadingModeToSavedCode(panes[activePaneIdx].shadingMode));
                 }
                 for (u32 pi = 0; pi < 4; ++pi) {
                     pathTracer.freeViewport(100u + dw.windowId * 4u + pi);
@@ -6777,6 +6901,8 @@ int main(int argc, char** argv) {
                 if (dw.win->create(dx12, L"Frame Native — Viewport", 800, 600, true, false)) {
                     dw.compositeTargets.resize(dx12, dw.win->width(), dw.win->height());
                     dw.panes[dw.activePaneIdx].targets.resize(dx12, dw.win->width(), dw.win->height());
+                    activeViewportWindowId = dw.windowId;
+                    scene.setSavedShadingMode(shadingModeToSavedCode(dw.panes[dw.activePaneIdx].shadingMode));
                     detachedWindows.push_back(std::move(dw));
                 }
             }
@@ -6802,6 +6928,8 @@ int main(int argc, char** argv) {
             if (dw.win->create(dx12, title, 800, 600, true, false)) {
                 dw.compositeTargets.resize(dx12, dw.win->width(), dw.win->height());
                 dw.panes[pIdx].targets.resize(dx12, dw.win->width(), dw.win->height());
+                activeViewportWindowId = dw.windowId;
+                scene.setSavedShadingMode(shadingModeToSavedCode(dw.panes[pIdx].shadingMode));
                 detachedWindows.push_back(std::move(dw));
                 statusBanner = "Opened detached viewport (#" + std::to_string(detachedWindows.size()) + ")";
             }
@@ -6854,14 +6982,20 @@ int main(int argc, char** argv) {
         const bool vpGestureActive = mainViewportPressOwned || gizmo.isDragging() || marqueeDragging ||
                                      motionKeyDragging || splineDrawDraggingH;
         if (!uiBlocksNow && !benchmarkMode &&
-            (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed)) {
-            mainViewportPressOwned = true;
+            (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed || std::abs(in.wheelDelta) > 1e-4f)) {
+            activeViewportWindowId = 0u;
+            if (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed) mainViewportPressOwned = true;
         }
         if ((!uiBlocksNow || vpGestureActive) && !benchmarkMode) {
             // Activate inactive pane on pointer press or wheel (never on hover!)
             if (quadView && !vpGestureActive &&
                 (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed || std::abs(in.wheelDelta) > 1e-4f)) {
                 activePaneIdx = hoveredPaneIdx;
+            }
+            if (!uiBlocksNow &&
+                (in.leftJustPressed || in.middleJustPressed || in.rightJustPressed || std::abs(in.wheelDelta) > 1e-4f)) {
+                scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+                scene.setSavedShadingMode(shadingModeToSavedCode(panes[activePaneIdx].shadingMode));
             }
 
             ViewportCamera& activeCam = panes[activePaneIdx].cam;
@@ -7137,8 +7271,9 @@ int main(int argc, char** argv) {
                 }
             } else if (gizmo.isSplineDragging() && gizmoOwnerWindowId == 0u) {
                 if (in.leftDown) {
+                    const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
                     gizmo.updateSplineDrag(scene, splineSel, activeCam, pw, ph, lx, ly, false, assets.canonical,
-                                           in.ctrlDown || in.shiftDown, pickSurfDepth);
+                                           in.ctrlDown || in.shiftDown, pickSurfDepth, mainSnapOcc);
                     const EntityId spOwn = syncSplineSelOwner();
                     if (spOwn.isValid() && scene.isAlive(spOwn)) {
                         // Held-control partial cell update on multi-cell SplinePatch (evaluates ONLY incident cells during drag!)
@@ -7154,6 +7289,11 @@ int main(int argc, char** argv) {
                                 pOpts.lodScale = sdDrag->autoLod ? sdDrag->runtimeLodScale : 1.0f;
                                 if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
                                     assets.rebuildMesh(miD);
+                                    for (u32 s = 0; s < scene.count(); ++s) {
+                                        if (scene.meshIndices()[s] == miD) {
+                                            scene.setMeshIndex(scene.entityIds()[s], miD, assets.spheres[miD]);
+                                        }
+                                    }
                                     gpuMeshesDirty = true;
                                     splinePartialDragActive = true;
                                 }
@@ -7199,7 +7339,8 @@ int main(int argc, char** argv) {
                 EntityId ow{}; u32 mi = kInvalidU32;
                 if (ensureComponentTopology(ow, mi)) {
                     if (in.leftDown) {
-                        if (gizmo.updateComponentDrag(scene, assets.canonical[mi], compTopo, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth)) {
+                        const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
+                        if (gizmo.updateComponentDrag(scene, assets.canonical[mi], compTopo, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth, mainSnapOcc)) {
                             if (auto* mt = scene.morphTag(ow); mt && mt->enabled && !mt->isSplineDomain &&
                                 mt->mode == MorphMode::Solve && !mt->poses.empty()) {
                                 std::vector<std::pair<u32, Vec3f>> tgts;
@@ -7225,6 +7366,11 @@ int main(int argc, char** argv) {
                                 }
                             }
                             assets.rebuildMesh(mi);
+                            for (u32 s = 0; s < scene.count(); ++s) {
+                                if (scene.meshIndices()[s] == mi) {
+                                    scene.setMeshIndex(scene.entityIds()[s], mi, assets.spheres[mi]);
+                                }
+                            }
                             gpuMeshesDirty = true;
                             compTopoDirty  = true;
                         }
@@ -7242,7 +7388,8 @@ int main(int argc, char** argv) {
                 }
             } else if (gizmo.isDragging() && gizmoOwnerWindowId == 0u) {
                 if (in.leftDown) {
-                    gizmo.updateDrag(scene, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth);
+                    const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
+                    gizmo.updateDrag(scene, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth, mainSnapOcc);
                 } else {
                     gizmo.endDrag(scene, cmdBus);
                 }
@@ -8160,8 +8307,21 @@ int main(int argc, char** argv) {
             const f32 dUiScale = dw.win->dpiScale() * userUiScale;
 
             if (din.focusLost) {
-                if (gizmoOwnerWindowId == dw.windowId && gizmo.isDragging()) {
-                    gizmo.cancelDrag(scene);
+                if (gizmoOwnerWindowId == dw.windowId) {
+                    if (gizmo.isSplineDragging()) {
+                        gizmo.cancelSplineDrag(scene);
+                        if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
+                    } else if (gizmo.isComponentDragging()) {
+                        EntityId ow{}; u32 mi = kInvalidU32;
+                        if (ensureComponentTopology(ow, mi)) {
+                            gizmo.cancelComponentDrag(assets.canonical[mi]);
+                            assets.rebuildMesh(mi);
+                            gpuMeshesDirty = true;
+                            compTopoDirty  = true;
+                        }
+                    } else if (gizmo.isDragging()) {
+                        gizmo.cancelDrag(scene);
+                    }
                     gizmoOwnerWindowId = 0u;
                 }
                 dw.marqueeDragging    = false;
@@ -8178,7 +8338,16 @@ int main(int argc, char** argv) {
                     dw.activePaneIdx = hoveredDwPane;
                 }
             }
+            if (din.focusGained || din.leftJustPressed || din.middleJustPressed || din.rightJustPressed ||
+                std::abs(din.wheelDelta) > 1e-4f || din.keyPressed != 0u) {
+                activeViewportWindowId = dw.windowId;
+                scene.setSavedShadingMode(shadingModeToSavedCode(dw.panes[dw.activePaneIdx].shadingMode));
+            }
             ViewportCamera& dCam = dw.panes[dw.activePaneIdx].cam;
+            const bool dSnapOcc = isSurfaceSnapShadingMode(dw.panes[dw.activePaneIdx].shadingMode);
+            EntityId dCompOwner{}; u32 dCompMeshIdx = kInvalidU32;
+            const bool dHasCompTarget = ensureComponentTopology(dCompOwner, dCompMeshIdx);
+            const EntityId dActiveSplineId = syncSplineSelOwner();
             const u32 paneW = dw.quadView ? std::max(dwW / 2u, 1u) : dwW;
             const u32 paneH = dw.quadView ? std::max(dwH / 2u, 1u) : dwH;
             const f32 paneOx = dw.quadView ? ((dw.activePaneIdx & 1u) ? static_cast<f32>(paneW) : 0.0f) : 0.0f;
@@ -8241,9 +8410,101 @@ int main(int argc, char** argv) {
             }
 
             bool dCaptured = false;
-            if (gizmo.isDragging() && gizmoOwnerWindowId == dw.windowId) {
+            if (gizmo.isSplineDragging() && gizmoOwnerWindowId == dw.windowId) {
                 if (din.leftDown) {
-                    gizmo.updateDrag(scene, dCam, paneW, paneH, dlx, dly, false, assets.canonical);
+                    gizmo.updateSplineDrag(scene, splineSel, dCam, paneW, paneH, dlx, dly, false, assets.canonical,
+                                           din.ctrlDown || din.shiftDown, -1.0f, dSnapOcc);
+                    const EntityId spOwn = syncSplineSelOwner();
+                    if (spOwn.isValid() && scene.isAlive(spOwn)) {
+                        if (const auto* sdDrag = scene.splineData(spOwn);
+                            sdDrag && sdDrag->isSurfacePatch && sdDrag->cage.sourceCells.size() > 1 && !splineSel.vertices.empty()) {
+                            const u32 slotD = scene.toDense(spOwn);
+                            const u32 miD   = (slotD < scene.count()) ? scene.meshIndices()[slotD] : kInvalidU32;
+                            if (miD < assets.canonical.size()) {
+                                SplinePatchOptions pOpts{};
+                                pOpts.mode     = sdDrag->patchMode;
+                                pOpts.subdiv   = std::clamp(sdDrag->subdiv, 1u, kFastPatchMaxSubdiv);
+                                pOpts.autoLod  = sdDrag->autoLod;
+                                pOpts.lodScale = sdDrag->autoLod ? sdDrag->runtimeLodScale : 1.0f;
+                                if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
+                                    assets.rebuildMesh(miD);
+                                    for (u32 s = 0; s < scene.count(); ++s) {
+                                        if (scene.meshIndices()[s] == miD) {
+                                            scene.setMeshIndex(scene.entityIds()[s], miD, assets.spheres[miD]);
+                                        }
+                                    }
+                                    gpuMeshesDirty = true;
+                                    splinePartialDragActive = true;
+                                }
+                            }
+                        }
+                        if (auto* mt = scene.morphTag(spOwn); mt && mt->enabled && mt->isSplineDomain &&
+                            mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                            if (const auto* sd = scene.splineData(spOwn)) {
+                                std::vector<std::pair<u32, Vec3f>> tgts;
+                                for (u32 vi : splineSel.vertices) {
+                                    if (vi < sd->cage.vertices.size()) {
+                                        const Vec3d& p = sd->cage.vertices[vi].pos;
+                                        tgts.push_back({vi, {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z)}});
+                                    }
+                                }
+                                if (!tgts.empty() && mt->solveWeightsFromTargets(tgts)) {
+                                    SplineNodeData solved = *sd;
+                                    if (mt->evaluateSpline(solved.cage)) {
+                                        scene.setSplineData(spOwn, solved, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const EntityId spOwn = syncSplineSelOwner();
+                    u32 weldedV = kInvalidU32;
+                    if (gizmo.endSplineDrag(scene, splineSel, &weldedV) && weldedV != kInvalidU32) {
+                        statusBanner = "Auto-welded spline vertex #" + std::to_string(weldedV);
+                    }
+                    if (splinePartialDragActive) {
+                        splinePartialDragActive = false;
+                        if (spOwn.isValid() && scene.isAlive(spOwn)) {
+                            if (const auto* sdFin = scene.splineData(spOwn)) {
+                                scene.setSplineData(spOwn, *sdFin, false);
+                            }
+                        }
+                    }
+                    gizmoOwnerWindowId = 0u;
+                }
+                dCaptured = true;
+            } else if (gizmo.isComponentDragging() && gizmoOwnerWindowId == dw.windowId) {
+                if (dHasCompTarget) {
+                    if (din.leftDown) {
+                        if (gizmo.updateComponentDrag(scene, assets.canonical[dCompMeshIdx], compTopo, dCam, paneW, paneH, dlx, dly, false, assets.canonical, -1.0f, dSnapOcc)) {
+                            assets.rebuildMesh(dCompMeshIdx);
+                            for (u32 s = 0; s < scene.count(); ++s) {
+                                if (scene.meshIndices()[s] == dCompMeshIdx) {
+                                    scene.setMeshIndex(scene.entityIds()[s], dCompMeshIdx, assets.spheres[dCompMeshIdx]);
+                                }
+                            }
+                            gpuMeshesDirty = true;
+                            compTopoDirty  = true;
+                        }
+                    } else {
+                        CanonicalMesh beforeMesh{};
+                        u32 weldedVert = kInvalidU32;
+                        if (gizmo.endComponentDrag(assets.canonical[dCompMeshIdx], compSel, editMode, beforeMesh, &weldedVert)) {
+                            commitMeshMutationWithUndo(dCompMeshIdx, std::move(beforeMesh),
+                                                       weldedVert != kInvalidU32 ? "Move & Auto-Weld Vertex" : "Edit Components");
+                            if (weldedVert != kInvalidU32) statusBanner = "Auto-welded vertex #" + std::to_string(weldedVert);
+                        }
+                        gizmoOwnerWindowId = 0u;
+                    }
+                } else {
+                    gizmo.clearHover();
+                    gizmoOwnerWindowId = 0u;
+                }
+                dCaptured = true;
+            } else if (gizmo.isDragging() && gizmoOwnerWindowId == dw.windowId) {
+                if (din.leftDown) {
+                    gizmo.updateDrag(scene, dCam, paneW, paneH, dlx, dly, false, assets.canonical, -1.0f, dSnapOcc);
                 } else {
                     gizmo.endDrag(scene, cmdBus);
                     gizmoOwnerWindowId = 0u;
@@ -8285,7 +8546,21 @@ int main(int argc, char** argv) {
                     dw.marqueeDragging = true;
                     dw.marqueeRectPx   = {din.mouseX, din.mouseY, din.mouseX, din.mouseY};
                     dCaptured = true;
-                } else if (gizmo.beginDrag(scene, dCam, paneW, paneH, dUiScale, dlx, dly, din.ctrlDown, assets.canonical)) {
+                } else if (dActiveSplineId.isValid() && !splineSel.empty() &&
+                           gizmo.beginSplineDragEx(scene, dActiveSplineId, splineSel, dCam, paneW, paneH, dUiScale, dlx, dly,
+                                                   din.ctrlDown, din.shiftDown)) {
+                    gizmoOwnerWindowId = dw.windowId;
+                    dCaptured = true;
+                } else if (dHasCompTarget &&
+                           gizmo.beginComponentDragEx(scene, dCompOwner, assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
+                                                      dCam, paneW, paneH, dUiScale, dlx, dly,
+                                                      softSelectionEnabled, softSelectionRadius, din.ctrlDown, din.shiftDown)) {
+                    gizmoOwnerWindowId = dw.windowId;
+                    assets.rebuildMesh(dCompMeshIdx);
+                    gpuMeshesDirty = true;
+                    dCaptured = true;
+                } else if (!dHasCompTarget &&
+                           gizmo.beginDrag(scene, dCam, paneW, paneH, dUiScale, dlx, dly, din.ctrlDown, assets.canonical)) {
                     gizmoOwnerWindowId = dw.windowId;
                     dCaptured = true;
                 } else {
@@ -8300,8 +8575,53 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if (!din.leftDown && !din.middleDown && !din.rightDown && !gizmo.isDragging()) {
-                if (din.mouseInside) gizmo.hitTest(scene, dCam, paneW, paneH, dUiScale, dlx, dly);
-                else if (gizmoOwnerWindowId == dw.windowId) gizmo.clearHover();
+                if (din.mouseInside) {
+                    if (dActiveSplineId.isValid() && !splineSel.empty()) {
+                        const SplineNodeData* sd = scene.splineData(dActiveSplineId);
+                        Vec3d spPivot{};
+                        bool allowRS = false;
+                        if (sd && spline_edit::computeSplineSelectionFrame(sd->cage, splineSel,
+                                                                           scene.worldTransforms()[scene.toDense(dActiveSplineId)],
+                                                                           spPivot, allowRS)) {
+                            Mat4d basis = (gizmo.coordSpace() == editor::CoordSpace::Object)
+                                              ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(dActiveSplineId)])
+                                              : Mat4d::identity();
+                            if (gizmo.hasTempCompPivot()) {
+                                spPivot = gizmo.tempCompPivotWorld();
+                                if (gizmo.coordSpace() == editor::CoordSpace::Object || gizmo.pivotEdit()) {
+                                    basis = Mat4d::polarDecomposeBasis(gizmo.tempCompBasis());
+                                }
+                            }
+                            gizmo.hitTestFrame(spPivot, basis, allowRS && !gizmo.pivotEdit(), allowRS || gizmo.pivotEdit(),
+                                               dCam, paneW, paneH, dUiScale, dlx, dly);
+                        } else {
+                            gizmo.clearHover();
+                        }
+                    } else if (dHasCompTarget) {
+                        Vec3d compPivot{};
+                        if (mesh_edit::computeComponentFrame(assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
+                                                             scene.worldTransforms()[scene.toDense(dCompOwner)], compPivot)) {
+                            const bool loneVert = (editMode == mesh_edit::EditMode::Vertex && compSel.vertices.size() == 1);
+                            Mat4d basis = (gizmo.coordSpace() == editor::CoordSpace::Object)
+                                              ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(dCompOwner)])
+                                              : Mat4d::identity();
+                            if (gizmo.hasTempCompPivot()) {
+                                compPivot = gizmo.tempCompPivotWorld();
+                                if (gizmo.coordSpace() == editor::CoordSpace::Object || gizmo.pivotEdit()) {
+                                    basis = Mat4d::polarDecomposeBasis(gizmo.tempCompBasis());
+                                }
+                            }
+                            gizmo.hitTestFrame(compPivot, basis, !loneVert && !gizmo.pivotEdit(), !loneVert || gizmo.pivotEdit(),
+                                               dCam, paneW, paneH, dUiScale, dlx, dly);
+                        } else {
+                            gizmo.clearHover();
+                        }
+                    } else {
+                        gizmo.hitTest(scene, dCam, paneW, paneH, dUiScale, dlx, dly);
+                    }
+                } else if (gizmoOwnerWindowId == dw.windowId) {
+                    gizmo.clearHover();
+                }
             }
 
             if (!dCaptured) {
@@ -8361,45 +8681,92 @@ int main(int argc, char** argv) {
                     gizmo.recordOrthoQuantStep(dCam, paneH, dw.win->dpiScale());
                 }
                 if (din.leftClicked) {
-                    EntityId front = EntityId::invalid();
-                    render::PickResultCpu dPk{};
-                    bool wf = false;
-                    (void)resolveDetachedNavAnchor(true, wf, &dPk);
-                    f32 dMeshDepth = 1e30f;
-                    if (dPk.hitValid != 0u) {
-                        front = scene.resolvePickedOccurrence(dPk.instanceIdx, EntityId{dPk.entityRaw}, nullptr);
-                        const Vec3d dMeshW = dCam.positionWorld() + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
-                        Vec2f tmpPx{};
-                        f32 md = 0.0f;
-                        if (dCam.projectWorldToScreen(dMeshW, paneW, paneH, tmpPx, &md)) dMeshDepth = md;
-                    } else if (!dw.panes[dw.activePaneIdx].targets.visBufValid) {
-                        Vec3d ro{}, rd{};
-                        dCam.screenToWorldRay(dlx, dly, paneW, paneH, ro, rd);
-                        const auto hits = editor::rayPickAllEntities(scene, assets.canonical, ro, rd, 8);
-                        front = hits.empty() ? EntityId::invalid() : hits[0].id;
+                    bool handledDetachedComp = false;
+                    if (editMode != mesh_edit::EditMode::Object && dActiveSplineId.isValid()) {
+                        if (const SplineNodeData* sd = scene.splineData(dActiveSplineId)) {
+                            const Mat4d& sw = scene.worldTransforms()[scene.toDense(dActiveSplineId)];
+                            auto projFn = [&](Vec3d wp, Vec2f& outPx) {
+                                return dCam.projectWorldToScreen(wp, paneW, paneH, outPx);
+                            };
+                            const auto hit = spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, dlx, dly, 11.0f * dUiScale);
+                            if (hit.kind == spline_edit::SplinePickKind::Handle) {
+                                splineSel.selectHandle({hit.index, hit.handleIsStart});
+                                handledDetachedComp = true;
+                            } else if (hit.kind == spline_edit::SplinePickKind::Vertex) {
+                                splineSel.selectVertex(hit.index, din.shiftDown, din.ctrlDown);
+                                handledDetachedComp = true;
+                            } else if (hit.kind == spline_edit::SplinePickKind::Segment) {
+                                splineSel.selectSegment(hit.index, din.shiftDown, din.ctrlDown);
+                                handledDetachedComp = true;
+                            } else if (!din.shiftDown && !din.ctrlDown) {
+                                splineSel.clear();
+                                handledDetachedComp = true;
+                            }
+                        }
                     }
-                    Vec3d dSpW{};
-                    f32 dSpDepth = 1e30f;
-                    EntityId dSpEntity = EntityId::invalid();
-                    const bool hasDSpHit = pickVisibleSplineWorldPoint(
-                        scene, dCam, paneW, paneH, dlx, dly, dUiScale, dSpW, &dSpDepth, &dSpEntity);
-                    EntityId resolved = EntityId::invalid();
-                    const u32 dSpSlot = dSpEntity.isValid() ? scene.toDense(dSpEntity) : kInvalidU32;
-                    const bool dSpSelected = dSpSlot < scene.count() && (scene.flags()[dSpSlot] & kEntitySelected) != 0u;
-                    if (hasDSpHit && dSpEntity.isValid() &&
-                        (dPk.hitValid == 0u || dSpDepth < dMeshDepth + 1e-3f) &&
-                        !(dPk.hitValid != 0u && dSpSelected)) {
-                        resolved = dSpEntity;
-                    } else {
-                        resolved = dw.stackPicker.resolveClick(scene, assets.canonical, dCam, paneW, paneH, dlx, dly, front);
+                    if (!handledDetachedComp && dHasCompTarget) {
+                        render::PickResultCpu dPk{};
+                        bool wf = false;
+                        (void)resolveDetachedNavAnchor(true, wf, &dPk);
+                        if (dPk.hitValid != 0u && dPk.entityRaw == dCompOwner.raw) {
+                            const u32 localMl  = dPk.meshletAndTri >> 8u;
+                            const u32 localTri = dPk.meshletAndTri & 0xFFu;
+                            const u32 canonTri = assets.meshlets[dCompMeshIdx].resolveCanonicalTriangle(localMl, localTri);
+                            const Vec3d dHitW  = dCam.positionWorld() + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
+                            const Vec3d localHitD = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(dCompOwner)]).transformPoint(dHitW);
+                            const Vec3f localHit{static_cast<f32>(localHitD.x), static_cast<f32>(localHitD.y), static_cast<f32>(localHitD.z)};
+                            const auto hit = mesh_edit::pickComponentOnTriangle(assets.canonical[dCompMeshIdx], compTopo, canonTri, localHit);
+                            if (hit.valid) {
+                                if (editMode == mesh_edit::EditMode::Vertex)       compSel.selectVertex(hit.logicalVert, din.shiftDown, din.ctrlDown);
+                                else if (editMode == mesh_edit::EditMode::Edge)    compSel.selectEdge(hit.edge, din.shiftDown, din.ctrlDown);
+                                else if (editMode == mesh_edit::EditMode::Polygon) compSel.selectFace(hit.triIndex, din.shiftDown, din.ctrlDown);
+                            }
+                        } else if (!din.shiftDown && !din.ctrlDown) {
+                            compSel.clear();
+                        }
+                        handledDetachedComp = true;
                     }
-                    if (resolved.isValid()) {
-                        std::string mode = din.shiftDown ? "add" : (din.ctrlDown ? "toggle" : "replace");
-                        cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{resolved}}, {"mode", mode}});
-                        triggerBoundsFlash();
-                        editorUi.scrollToSelected(scene);
-                    } else if (!din.shiftDown && !din.ctrlDown) {
-                        cmdBus.dispatch("scene.clearSelection");
+                    if (!handledDetachedComp) {
+                        EntityId front = EntityId::invalid();
+                        render::PickResultCpu dPk{};
+                        bool wf = false;
+                        (void)resolveDetachedNavAnchor(true, wf, &dPk);
+                        f32 dMeshDepth = 1e30f;
+                        if (dPk.hitValid != 0u) {
+                            front = scene.resolvePickedOccurrence(dPk.instanceIdx, EntityId{dPk.entityRaw}, nullptr);
+                            const Vec3d dMeshW = dCam.positionWorld() + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
+                            Vec2f tmpPx{};
+                            f32 md = 0.0f;
+                            if (dCam.projectWorldToScreen(dMeshW, paneW, paneH, tmpPx, &md)) dMeshDepth = md;
+                        } else if (!dw.panes[dw.activePaneIdx].targets.visBufValid) {
+                            Vec3d ro{}, rd{};
+                            dCam.screenToWorldRay(dlx, dly, paneW, paneH, ro, rd);
+                            const auto hits = editor::rayPickAllEntities(scene, assets.canonical, ro, rd, 8);
+                            front = hits.empty() ? EntityId::invalid() : hits[0].id;
+                        }
+                        Vec3d dSpW{};
+                        f32 dSpDepth = 1e30f;
+                        EntityId dSpEntity = EntityId::invalid();
+                        const bool hasDSpHit = pickVisibleSplineWorldPoint(
+                            scene, dCam, paneW, paneH, dlx, dly, dUiScale, dSpW, &dSpDepth, &dSpEntity);
+                        EntityId resolved = EntityId::invalid();
+                        const u32 dSpSlot = dSpEntity.isValid() ? scene.toDense(dSpEntity) : kInvalidU32;
+                        const bool dSpSelected = dSpSlot < scene.count() && (scene.flags()[dSpSlot] & kEntitySelected) != 0u;
+                        if (hasDSpHit && dSpEntity.isValid() &&
+                            (dPk.hitValid == 0u || dSpDepth < dMeshDepth + 1e-3f) &&
+                            !(dPk.hitValid != 0u && dSpSelected)) {
+                            resolved = dSpEntity;
+                        } else {
+                            resolved = dw.stackPicker.resolveClick(scene, assets.canonical, dCam, paneW, paneH, dlx, dly, front);
+                        }
+                        if (resolved.isValid()) {
+                            std::string mode = din.shiftDown ? "add" : (din.ctrlDown ? "toggle" : "replace");
+                            cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{resolved}}, {"mode", mode}});
+                            triggerBoundsFlash();
+                            editorUi.scrollToSelected(scene);
+                        } else if (!din.shiftDown && !din.ctrlDown) {
+                            cmdBus.dispatch("scene.clearSelection");
+                        }
                     }
                 }
             }
@@ -8439,10 +8806,51 @@ int main(int argc, char** argv) {
             }
             editor::TransformGizmo::buildSceneHelpersDrawList(scene, dCam, paneW, paneH, dUiScale, EntityId::invalid(), dw.componentOverlay);
             if (!dGeomHidden) {
-                appendSplineAndMotionOverlays(scene, syncSplineSelOwner(), splineSel, editMode, dCam, paneW, paneH, dUiScale, dw.componentOverlay);
+                appendSplineAndMotionOverlays(scene, dActiveSplineId, splineSel, editMode, dCam, paneW, paneH, dUiScale, dw.componentOverlay);
             }
-            if (!gizmo.isComponentDragging() && !gizmo.isSplineDragging() &&
-                (!dGeomHidden || editMode == mesh_edit::EditMode::Object)) {
+            if (dGeomHidden) {
+                if (editMode == mesh_edit::EditMode::Object) {
+                    gizmo.buildDrawList(scene, dCam, paneW, paneH, dUiScale, dw.gizmoDrawList);
+                }
+            } else if (dActiveSplineId.isValid() && !splineSel.empty()) {
+                const SplineNodeData* sd = scene.splineData(dActiveSplineId);
+                Vec3d spPivot{};
+                bool allowRS = false;
+                if (sd && spline_edit::computeSplineSelectionFrame(sd->cage, splineSel,
+                                                                   scene.worldTransforms()[scene.toDense(dActiveSplineId)],
+                                                                   spPivot, allowRS)) {
+                    Mat4d basis = (gizmo.coordSpace() == editor::CoordSpace::Object)
+                                      ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(dActiveSplineId)])
+                                      : Mat4d::identity();
+                    if (gizmo.hasTempCompPivot()) {
+                        spPivot = gizmo.tempCompPivotWorld();
+                        if (gizmo.coordSpace() == editor::CoordSpace::Object || gizmo.pivotEdit()) {
+                            basis = Mat4d::polarDecomposeBasis(gizmo.tempCompBasis());
+                        }
+                    }
+                    gizmo.buildDrawListFrame(spPivot, basis, allowRS && !gizmo.pivotEdit(), allowRS || gizmo.pivotEdit(),
+                                             dCam, paneW, paneH, dUiScale, dw.gizmoDrawList);
+                }
+            } else if (dHasCompTarget) {
+                buildComponentOverlay(scene, assets, dCompOwner, compTopo, compSel, editMode, dCam, paneW, paneH,
+                                      dUiScale, softSelectionEnabled, softSelectionRadius, dw.componentOverlay);
+                Vec3d compPivot{};
+                if (mesh_edit::computeComponentFrame(assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
+                                                     scene.worldTransforms()[scene.toDense(dCompOwner)], compPivot)) {
+                    const bool loneVert = (editMode == mesh_edit::EditMode::Vertex && compSel.vertices.size() == 1);
+                    Mat4d basis = (gizmo.coordSpace() == editor::CoordSpace::Object)
+                                      ? Mat4d::polarDecomposeBasis(scene.worldTransforms()[scene.toDense(dCompOwner)])
+                                      : Mat4d::identity();
+                    if (gizmo.hasTempCompPivot()) {
+                        compPivot = gizmo.tempCompPivotWorld();
+                        if (gizmo.coordSpace() == editor::CoordSpace::Object || gizmo.pivotEdit()) {
+                            basis = Mat4d::polarDecomposeBasis(gizmo.tempCompBasis());
+                        }
+                    }
+                    gizmo.buildDrawListFrame(compPivot, basis, !loneVert && !gizmo.pivotEdit(), !loneVert || gizmo.pivotEdit(),
+                                             dCam, paneW, paneH, dUiScale, dw.gizmoDrawList);
+                }
+            } else {
                 gizmo.buildDrawList(scene, dCam, paneW, paneH, dUiScale, dw.gizmoDrawList);
             }
             if (dw.quadView && (paneOx != 0.0f || paneOy != 0.0f)) {
@@ -8554,7 +8962,7 @@ int main(int argc, char** argv) {
         for (const auto& dw : detachedWindows) {
             if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized()) continue;
             const auto& di = dw.win->input();
-            if ((di.leftDown && di.dragged) || di.middleDown || di.rightDown || di.touchPanning || std::abs(di.wheelDelta) > 1e-4f) {
+            if ((di.leftDown && di.dragged && !gizmo.isDragging()) || di.middleDown || di.rightDown || di.touchPanning || std::abs(di.wheelDelta) > 1e-4f) {
                 anyDetachedNavigating = true;
                 break;
             }
@@ -8565,7 +8973,8 @@ int main(int argc, char** argv) {
         const bool navSettledForLod = !anyCamNavigating && (nowNavCheckSec - lastViewportNavSec) >= 0.25;
 
         // P1-20: Dynamic SplinePatch Auto-LOD driven by the finest requirement across ALL visible main, quad & detached views!
-        if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive && navSettledForLod) {
+        if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive &&
+            !gizmo.isSplineDragging() && !gizmo.isComponentDragging() && navSettledForLod) {
             std::vector<SceneStore::AutoLodView> lodViews;
             lodViews.reserve(8u);
             auto pushPaneView = [&](const ViewportCamera& c, f64 vpH) {
