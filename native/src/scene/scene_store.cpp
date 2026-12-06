@@ -2,6 +2,7 @@
 
 #include "geometry/mesh_edit.hpp"
 #include "geometry/spline_edit.hpp"
+#include "geometry/uv_tools.hpp"
 #include "io/hash_codec.hpp"
 
 #include <algorithm>
@@ -296,6 +297,8 @@ u64 HistoryEntry::approxBytes() const {
                 total += snapshotHeapBytes(item.snap);
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
                 total += snapshotHeapBytes(item.snap) + vectorHeapBytes(item.detachedChildren) + vectorHeapBytes(item.detachedChildLocals);
+            } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
+                total += vectorHeapBytes(item.records);
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
                 total += stringHeapBytes(item.beforeStr) + stringHeapBytes(item.afterStr) +
                          stringHeapBytes(item.beforeInst.externalFile) + stringHeapBytes(item.afterInst.externalFile) +
@@ -682,6 +685,7 @@ void SceneStore::clear() {
     lastCadEvalGenRev_       = 0;
     lastCadEvalStructRev_    = 0;
     lastCadEvalTransformRev_ = 0;
+    pendingAutoLodEntities_.clear();
     depthOrder_.clear();
     levelOffsets_.clear();
     childOffsets_.clear();
@@ -3401,6 +3405,86 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     return restored;
 }
 
+void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord> records) {
+    if (records.empty()) return;
+    const size_t addCount = records.size();
+    const size_t newCap   = entityIds_.size() + addCount;
+    entityIds_.reserve(newCap);
+    guids_.reserve(newCap);
+    kinds_.reserve(newCap);
+    parentSlots_.reserve(newCap);
+    depths_.reserve(newCap);
+    localTransforms_.reserve(newCap);
+    localPivots_.reserve(newCap);
+    worldTransforms_.reserve(newCap);
+    localSpheres_.reserve(newCap);
+    meshIndices_.reserve(newCap);
+    materialIds_.reserve(newCap);
+    colorRgba8_.reserve(newCap);
+    roughness8_.reserve(newCap);
+    metallic8_.reserve(newCap);
+    matTypes_.reserve(newCap);
+    flags_.reserve(newCap);
+    dirtyTransform_.reserve(newCap);
+    dirtyGpu_.reserve(newCap);
+    names_.reserve(newCap);
+    siblingOrders_.reserve(newCap);
+    guidMap_.reserve(guidMap_.size() + addCount);
+
+    const Mat4d idMat = Mat4d::identity();
+    bool restoredAny = false;
+    for (const auto& rec : records) {
+        if (rec.guid.isValid() && guidMap_.contains(rec.guid)) continue;
+        const u32 slot = static_cast<u32>(entityIds_.size());
+        const EntityId id = handles_.allocate(slot);
+        const Guid128 guid = rec.guid.isValid() ? rec.guid : allocateFreshGuid();
+
+        Mat4d local = idMat;
+        local.m[0]  = rec.local12[0];  local.m[1]  = rec.local12[1];  local.m[2]  = rec.local12[2];  local.m[3]  = 0.0;
+        local.m[4]  = rec.local12[3];  local.m[5]  = rec.local12[4];  local.m[6]  = rec.local12[5];  local.m[7]  = 0.0;
+        local.m[8]  = rec.local12[6];  local.m[9]  = rec.local12[7];  local.m[10] = rec.local12[8];  local.m[11] = 0.0;
+        local.m[12] = rec.local12[9];  local.m[13] = rec.local12[10]; local.m[14] = rec.local12[11]; local.m[15] = 1.0;
+
+        entityIds_.push_back(id);
+        guids_.push_back(guid);
+        kinds_.push_back(EntityKind::Mesh);
+        parentSlots_.push_back(kInvalidU32);
+        depths_.push_back(0u);
+        localTransforms_.push_back(local);
+        localPivots_.push_back(idMat);
+        worldTransforms_.push_back(local);
+        localSpheres_.push_back(rec.localSphere);
+        meshIndices_.push_back(rec.meshIndex);
+        materialIds_.push_back(rec.materialId);
+        colorRgba8_.push_back(rec.colorRgba8);
+        roughness8_.push_back(rec.roughness8);
+        metallic8_.push_back(rec.metallic8);
+        matTypes_.push_back(rec.matType);
+        flags_.push_back(static_cast<u8>(rec.flags & ~(kEntitySelected | kEntityHovered)));
+        dirtyTransform_.push_back(1u);
+        dirtyGpu_.push_back(1u);
+        names_.emplace_back();
+        i32 assignedOrder = rec.siblingOrder;
+        if (assignedOrder == kInvalidSiblingOrder) {
+            assignedOrder = nextSiblingOrder_;
+            nextSiblingOrder_ += 16;
+        } else if (assignedOrder >= nextSiblingOrder_) {
+            nextSiblingOrder_ = assignedOrder + 16;
+        }
+        siblingOrders_.push_back(assignedOrder);
+        guidMap_.emplace(guid, id);
+        restoredAny = true;
+    }
+
+    if (restoredAny) {
+        depthOrderDirty_      = true;
+        allTransformsDirty_   = true;
+        fullGpuUploadPending_ = true;
+        ++structureRevision_;
+        ++transformRevision_;
+    }
+}
+
 bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return false;
@@ -3812,10 +3896,43 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 
     if (toDelete.empty()) return false;
 
-    // Fast path when history payload alone would inevitably exceed the 256 MiB history RAM cap
-    // (e.g. Ctrl+A -> Delete on 500k objects): execute the edit in O(N) and apply the exact
-    // history-barrier contract of commitHistory() without wasting hundreds of MB on doomed snapshots!
-    const u64 minEntryBytes = static_cast<u64>(toDelete.size()) * sizeof(HistoryOp);
+    // Build child CSR index ONCE before mutating structure so every entity's children are O(deg)
+    ensureChildIndex();
+
+    const bool auxMapsEmpty = morphTags_.empty() && physicsTags_.empty() && curvatureTags_.empty() &&
+                              quadPatchTags_.empty() && materialTags_.empty() && opaqueObjectParams_.empty() &&
+                              extrudeDefaultPivotSet_.empty();
+    static constexpr f64 kExactIdentity[16] = {
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0
+    };
+    auto isCompactPlainMesh = [&](u32 slot, EntityId id) -> bool {
+        if (kinds_[slot] != EntityKind::Mesh || parentSlots_[slot] < n || !names_[slot].empty()) return false;
+        if (!childSlotsOf(slot).empty()) return false;
+        if (std::memcmp(localPivots_[slot].m, kExactIdentity, sizeof(kExactIdentity)) != 0) return false;
+        if (auxMapsEmpty) return true;
+        return !morphTags_.contains(id.raw) && !physicsTags_.contains(id.raw) &&
+               !curvatureTags_.contains(id.raw) && !quadPatchTags_.contains(id.raw) &&
+               !materialTags_.contains(id.raw) && !opaqueObjectParams_.contains(id.raw) &&
+               !extrudeDefaultPivotSet_.contains(id.raw);
+    };
+
+    u64 compactCount = 0u;
+    u64 fullCount    = 0u;
+    for (EntityId id : toDelete) {
+        const u32 slot = handles_.toDense(id);
+        if (slot >= n) continue;
+        if (isCompactPlainMesh(slot, id)) ++compactCount;
+        else                              ++fullCount;
+    }
+
+    // Fast path ONLY when even compact history payload would exceed the 256 MiB history RAM cap:
+    // plain 500k meshes pack into ~72 MiB (well within 256 MiB) so Ctrl+Z restores them cleanly!
+    const u64 minEntryBytes = compactCount * sizeof(CompactMeshDeleteRecord) +
+                              fullCount * sizeof(HistoryOp) +
+                              (compactCount > 0u ? sizeof(HistoryOp) : 0ull);
     if (minEntryBytes > kMaxHistoryBytes) {
         if (!targetParams_.empty()) {
             std::vector<u8> frozenSlot(n, 0u);
@@ -3844,7 +3961,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 
     HistoryEntry hist{};
     hist.label = "Delete";
-    hist.ops.reserve(toDelete.size() + 1u);
+    hist.ops.reserve(static_cast<size_t>(fullCount) + 2u);
 
     // Freeze any surviving entity constrained by an enabled Target being deleted,
     // recording the transform delta BEFORE the delete op in the same history entry
@@ -3881,11 +3998,31 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         }
     }
 
-    // Build child CSR index ONCE before mutating structure so every entity's children are O(deg)
-    ensureChildIndex();
+    HistoryBatchDeleteOp compactBatch{};
+    if (compactCount > 0u) compactBatch.records.reserve(static_cast<size_t>(compactCount));
     for (EntityId id : toDelete) {
         const u32 slot = handles_.toDense(id);
         if (slot >= n) continue;
+        if (isCompactPlainMesh(slot, id)) {
+            CompactMeshDeleteRecord rec{};
+            rec.guid = guids_[slot];
+            const Mat4d& lm = localTransforms_[slot];
+            rec.local12[0]  = lm.m[0];  rec.local12[1]  = lm.m[1];  rec.local12[2]  = lm.m[2];
+            rec.local12[3]  = lm.m[4];  rec.local12[4]  = lm.m[5];  rec.local12[5]  = lm.m[6];
+            rec.local12[6]  = lm.m[8];  rec.local12[7]  = lm.m[9];  rec.local12[8]  = lm.m[10];
+            rec.local12[9]  = lm.m[12]; rec.local12[10] = lm.m[13]; rec.local12[11] = lm.m[14];
+            rec.localSphere  = localSpheres_[slot];
+            rec.meshIndex    = meshIndices_[slot];
+            rec.materialId   = materialIds_[slot];
+            rec.colorRgba8   = colorRgba8_[slot];
+            rec.siblingOrder = siblingOrders_[slot];
+            rec.roughness8   = roughness8_[slot];
+            rec.metallic8    = metallic8_[slot];
+            rec.matType      = matTypes_[slot];
+            rec.flags        = static_cast<u8>(flags_[slot] & ~(kEntitySelected | kEntityHovered));
+            compactBatch.records.push_back(rec);
+            continue;
+        }
         EntitySnapshot snap = snapshotEntity(id);
         snap.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
         std::vector<Guid128> detached;
@@ -3897,6 +4034,9 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             }
         }
         hist.ops.push_back(HistoryEntityDeleteOp{std::move(snap), std::move(detached), std::move(detachedLocals)});
+    }
+    if (!compactBatch.records.empty()) {
+        hist.ops.push_back(std::move(compactBatch));
     }
     destroyEntitiesBatch(toDelete);
     if (!hist.ops.empty()) commitHistory(std::move(hist));
@@ -4384,6 +4524,18 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             } else {
                 EntityId id = findByGuid(item.snap.guid);
                 if (id.isValid()) destroyEntity(id);
+            }
+        } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
+            if (isUndo) {
+                restoreCompactMeshBatch(item.records);
+            } else {
+                std::vector<EntityId> toKill;
+                toKill.reserve(item.records.size());
+                for (const auto& rec : item.records) {
+                    const EntityId id = findByGuid(rec.guid);
+                    if (id.isValid()) toKill.push_back(id);
+                }
+                if (!toKill.empty()) destroyEntitiesBatch(toKill);
             }
         } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
             EntityId id = findByGuid(item.entityGuid);
@@ -4916,7 +5068,33 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
     if ((splineData_.empty() && splinePatchParams_.empty()) || views.empty()) return false;
     bool changed = false;
 
-    auto computeScaleFor = [&](u32 slot, u32 fullSubdiv, f32& curScale) {
+    // Entities with face-masked materials (triangle indices depend on fixed tessellation!) or
+    // enabled Boolean/Unite ancestors must remain at full scale = 1.0 so Auto-LOD never
+    // invalidates face masks or triggers expensive CSG Boolean rebuilds during navigation.
+    auto isLodLocked = [&](u32 slot, EntityId id) -> bool {
+        if (auto it = materialTags_.find(id.raw); it != materialTags_.end()) {
+            for (const auto& mt : it->second) {
+                if (!mt.faceIndices.empty()) return true;
+            }
+        }
+        for (u32 p = parentSlots_[slot]; p != kInvalidU32; p = parentSlots_[p]) {
+            if ((flags_[p] & kEntityEnabled) != 0u &&
+                (kinds_[p] == EntityKind::Boolean || kinds_[p] == EntityKind::Unite)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto computeScaleFor = [&](u32 slot, EntityId id, u32 fullSubdiv, f32& curScale) {
+        if (isLodLocked(slot, id)) {
+            if (std::abs(curScale - 1.0f) > 0.05f) {
+                curScale = 1.0f;
+                pendingAutoLodEntities_.insert(id.raw);
+                changed = true;
+            }
+            return;
+        }
         const BoundingSphere4f ls = localSpheres_[slot];
         const Mat4d& w = worldTransforms_[slot];
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
@@ -4935,6 +5113,7 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
         const f32 nextScale = std::clamp(static_cast<f32>(lodN) / static_cast<f32>(fullN), 0.125f, 1.0f);
         if (std::abs(nextScale - curScale) > 0.05f) {
             curScale = nextScale;
+            pendingAutoLodEntities_.insert(id.raw);
             changed  = true;
         }
     };
@@ -4944,16 +5123,15 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
         const EntityId id{raw};
         if (!isAlive(id)) continue;
         const u32 slot = handles_.toDense(id);
-        if (slot < count()) computeScaleFor(slot, sd.subdiv, sd.runtimeLodScale);
+        if (slot < count()) computeScaleFor(slot, id, sd.subdiv, sd.runtimeLodScale);
     }
     for (auto& [raw, sp] : splinePatchParams_) {
         if (!sp.autoLod) continue;
         const EntityId id{raw};
         if (!isAlive(id)) continue;
         const u32 slot = handles_.toDense(id);
-        if (slot < count()) computeScaleFor(slot, sp.subdiv, sp.runtimeLodScale);
+        if (slot < count()) computeScaleFor(slot, id, sp.subdiv, sp.runtimeLodScale);
     }
-    if (changed) ++cadGeneratorRevision_;
     return changed;
 }
 
@@ -4965,15 +5143,21 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     outRebuiltMeshIndices.clear();
     if (!hasCadGenerators()) return false;
 
-    const bool needEval =
+    const bool fullCadDirty =
         (lastCadEvalGenRev_ != cadGeneratorRevision_) ||
         (lastCadEvalStructRev_ != structureRevision_) ||
         ((!booleanParams_.empty() || !uniteParams_.empty()) && lastCadEvalTransformRev_ != transformRevision_);
-    if (!needEval) return false;
+    const bool hasLodDirty = !pendingAutoLodEntities_.empty();
+    if (!fullCadDirty && !hasLodDirty) return false;
 
-    lastCadEvalGenRev_       = cadGeneratorRevision_;
-    lastCadEvalStructRev_    = structureRevision_;
-    lastCadEvalTransformRev_ = transformRevision_;
+    std::unordered_set<u32> lodOnlyIds = std::move(pendingAutoLodEntities_);
+    pendingAutoLodEntities_.clear();
+
+    if (fullCadDirty) {
+        lastCadEvalGenRev_       = cadGeneratorRevision_;
+        lastCadEvalStructRev_    = structureRevision_;
+        lastCadEvalTransformRev_ = transformRevision_;
+    }
 
     auto assignGeneratedMesh = [&](EntityId id, CanonicalMesh&& generated) {
         const u32 slot = handles_.toDense(id);
@@ -5061,6 +5245,90 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     };
 
     const u32 n = count();
+
+    auto evaluateSplinePatchEntity = [&](u32 i, EntityId id) {
+        const EntityKind k = kinds_[i];
+        if (k == EntityKind::Spline) {
+            const SplineNodeData* sd = splineData(id);
+            if (sd && sd->isSurfacePatch && !sd->cage.vertices.empty()) {
+                CanonicalMesh cm{};
+                SplinePatchOptions opts{};
+                opts.mode     = sd->patchMode;
+                opts.subdiv   = std::clamp(sd->subdiv, 1u, kFastPatchMaxSubdiv);
+                opts.autoLod  = sd->autoLod;
+                opts.lodScale = sd->autoLod ? sd->runtimeLodScale : 1.0f;
+                if (evalPatch(sd->cage, opts, cm)) {
+                    cm.name = names_[i];
+                    cm.hasAuthoredUv = false;
+                    assignGeneratedMesh(id, std::move(cm));
+                } else {
+                    clearGeneratedMesh(id);
+                }
+            } else if (sd && sd->isSurfacePatch) {
+                clearGeneratedMesh(id);
+            }
+        } else if (k == EntityKind::SplinePatch) {
+            const SplinePatchParams* sp = splinePatchParams(id);
+            SplinePatchOptions opts{};
+            if (sp) {
+                opts.mode     = sp->mode;
+                opts.subdiv   = std::clamp(sp->subdiv, 1u, kFastPatchMaxSubdiv);
+                opts.autoLod  = sp->autoLod;
+                opts.lodScale = sp->autoLod ? sp->runtimeLodScale : 1.0f;
+                if (sp->hasPatchUV) opts.patchUV = &sp->patchUV;
+            }
+            std::vector<SplineCageData> cages;
+            if (const SplineNodeData* ownSd = splineData(id); ownSd && !ownSd->cage.vertices.empty()) {
+                cages.push_back(ownSd->cage);
+            }
+            for (EntityId child : childrenOf(id)) {
+                collectSplineCagesInGenSpace(id, child, cages);
+            }
+            std::vector<CanonicalMesh> parts;
+            for (const auto& cg : cages) {
+                CanonicalMesh part{};
+                if (evalPatch(cg, opts, part) && !part.indices.empty()) parts.push_back(std::move(part));
+            }
+            if (parts.size() == 1) {
+                parts[0].name = names_[i];
+                parts[0].hasAuthoredUv = (opts.patchUV != nullptr);
+                if (sp && sp->hasCustomUvProjection && !sp->hasPatchUV) {
+                    uv_tools::applyCubicBoxProjection(parts[0], sp->uvProjectionMatrix);
+                }
+                assignGeneratedMesh(id, std::move(parts[0]));
+            } else if (parts.size() > 1) {
+                std::vector<mesh_edit::ConnectSource> srcs;
+                srcs.reserve(parts.size());
+                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
+                CanonicalMesh merged{};
+                if (mesh_edit::connectMeshes(srcs, merged)) {
+                    merged.name = names_[i];
+                    merged.hasAuthoredUv = (opts.patchUV != nullptr);
+                    if (sp && sp->hasCustomUvProjection && !sp->hasPatchUV) {
+                        uv_tools::applyCubicBoxProjection(merged, sp->uvProjectionMatrix);
+                    }
+                    assignGeneratedMesh(id, std::move(merged));
+                } else {
+                    clearGeneratedMesh(id);
+                }
+            } else {
+                clearGeneratedMesh(id);
+            }
+        }
+    };
+
+    // Fast path: Auto-LOD only changed a subset of independent SplinePatch entities (no CAD/Boolean/Plant rebuild!)
+    if (!fullCadDirty) {
+        for (u32 rawId : lodOnlyIds) {
+            const EntityId id{rawId};
+            if (!isAlive(id)) continue;
+            const u32 slot = handles_.toDense(id);
+            if (slot < n && (flags_[slot] & kEntityEnabled) != 0u) {
+                evaluateSplinePatchEntity(slot, id);
+            }
+        }
+        return !outRebuiltMeshIndices.empty();
+    }
 
     // Pass 0: Parametric Solids (Cube/Cylinder/Tube/Sphere/Capsule/Nut/Washer/Bolt), Parametric Splines, Plants & Morphs!
     for (u32 i = 0; i < n; ++i) {
@@ -5274,65 +5542,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if ((flags_[i] & kEntityEnabled) == 0) continue;
         const EntityKind k = kinds_[i];
 
-        if (k == EntityKind::Spline) {
-            const SplineNodeData* sd = splineData(id);
-            if (sd && sd->isSurfacePatch && !sd->cage.vertices.empty()) {
-                CanonicalMesh cm{};
-                SplinePatchOptions opts{};
-                opts.mode     = sd->patchMode;
-                opts.subdiv   = std::clamp(sd->subdiv, 1u, kFastPatchMaxSubdiv);
-                opts.autoLod  = sd->autoLod;
-                opts.lodScale = sd->autoLod ? sd->runtimeLodScale : 1.0f;
-                if (evalPatch(sd->cage, opts, cm)) {
-                    cm.name = names_[i];
-                    cm.hasAuthoredUv = !cm.uvs.empty();
-                    assignGeneratedMesh(id, std::move(cm));
-                } else {
-                    clearGeneratedMesh(id);
-                }
-            } else if (sd && sd->isSurfacePatch) {
-                clearGeneratedMesh(id);
-            }
-        } else if (k == EntityKind::SplinePatch) {
-            const SplinePatchParams* sp = splinePatchParams(id);
-            SplinePatchOptions opts{};
-            if (sp) {
-                opts.mode     = sp->mode;
-                opts.subdiv   = std::clamp(sp->subdiv, 1u, kFastPatchMaxSubdiv);
-                opts.autoLod  = sp->autoLod;
-                opts.lodScale = sp->autoLod ? sp->runtimeLodScale : 1.0f;
-                if (sp->hasPatchUV) opts.patchUV = &sp->patchUV;
-            }
-            std::vector<SplineCageData> cages;
-            if (const SplineNodeData* ownSd = splineData(id); ownSd && !ownSd->cage.vertices.empty()) {
-                cages.push_back(ownSd->cage);
-            }
-            for (EntityId child : childrenOf(id)) {
-                collectSplineCagesInGenSpace(id, child, cages);
-            }
-            std::vector<CanonicalMesh> parts;
-            for (const auto& cg : cages) {
-                CanonicalMesh part{};
-                if (evalPatch(cg, opts, part) && !part.indices.empty()) parts.push_back(std::move(part));
-            }
-            if (parts.size() == 1) {
-                parts[0].name = names_[i];
-                parts[0].hasAuthoredUv = !parts[0].uvs.empty();
-                assignGeneratedMesh(id, std::move(parts[0]));
-            } else if (parts.size() > 1) {
-                std::vector<mesh_edit::ConnectSource> srcs;
-                srcs.reserve(parts.size());
-                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
-                CanonicalMesh merged{};
-                if (mesh_edit::connectMeshes(srcs, merged)) {
-                    merged.name = names_[i];
-                    assignGeneratedMesh(id, std::move(merged));
-                } else {
-                    clearGeneratedMesh(id);
-                }
-            } else {
-                clearGeneratedMesh(id);
-            }
+        if (k == EntityKind::Spline || k == EntityKind::SplinePatch) {
+            evaluateSplinePatchEntity(i, id);
         } else if (k == EntityKind::Extrude) {
             const cad::ExtrudeParams* ep = extrudeParams(id);
             if (!ep) continue;

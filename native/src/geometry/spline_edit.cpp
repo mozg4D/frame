@@ -544,6 +544,7 @@ void extractOrderedPolylines(const SplineCageData& cage, u32 subdivPerCurve, std
             for (u32 k = startStep; k <= steps; ++k) {
                 const f64 t = static_cast<f64>(k) / static_cast<f64>(steps);
                 pl.points.push_back(evalCubic(p0, h0, h1, p1, t));
+                pl.isKnot.push_back((k == 0u || k == steps) ? 1u : 0u);
             }
             curV = rev ? seg.a : seg.b;
         }
@@ -551,7 +552,11 @@ void extractOrderedPolylines(const SplineCageData& cage, u32 subdivPerCurve, std
         pl.closed = closedHint || (curV == firstV && pl.points.size() >= 3);
         if (pl.closed && pl.points.size() >= 2) {
             const Vec3d d = pl.points.back() - pl.points.front();
-            if (dot(d, d) < 1e-12) pl.points.pop_back();
+            if (dot(d, d) < 1e-12) {
+                pl.points.pop_back();
+                if (!pl.isKnot.empty()) pl.isKnot.pop_back();
+                if (!pl.isKnot.empty()) pl.isKnot.front() = 1u;
+            }
         }
         if (pl.points.size() >= 2) outPolylines.push_back(std::move(pl));
     };

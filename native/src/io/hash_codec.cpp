@@ -1754,7 +1754,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 CanonicalMesh cm{};
                 if (evaluateSplinePatch(*obj.spline->data, opts, cm)) {
                     for (Vec3f& p : cm.positions) p = p * static_cast<f32>(mmToSceneScale);
-                    cm.hasAuthoredUv = !cm.uvs.empty();
+                    cm.hasAuthoredUv = hasPuv;
                     applyMaterialMasksToMesh(cm, effTags, baseMatId);
                     cm.recomputeBounds();
                     cm.name = obj.name;
@@ -2049,6 +2049,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
             if (auto lod = obj.spline->findBoolParam("auto lod")) desc.splinePatchParams.autoLod = *lod;
             desc.splinePatchParams.hasPatchUV = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, desc.splinePatchParams.patchUV);
+            if (obj.projection.size() == 12) {
+                Mat4d projM = unpackFrameMatrix12(obj.projection);
+                projM.m[12] *= mmToSceneScale;
+                projM.m[13] *= mmToSceneScale;
+                projM.m[14] *= mmToSceneScale;
+                desc.splinePatchParams.uvProjectionMatrix    = projM;
+                desc.splinePatchParams.hasCustomUvProjection = true;
+            }
             if (obj.spline->data.has_value()) {
                 SplineCageData scaled = *obj.spline->data;
                 for (auto& v : scaled.vertices) v.pos = v.pos * mmToSceneScale;

@@ -69,6 +69,7 @@ private:
     gpu::GpuBuffer uploadStaging_;  u64 uploadStagingCap_ = 0;
 
     u32 lastAliasCount_ = 0;
+    f32 lastPosScale_   = 1.0f;
 };
 
 } // namespace frame::render

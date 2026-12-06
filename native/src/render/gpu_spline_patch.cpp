@@ -300,6 +300,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
     waitComputeIdle();
 
     lastAliasCount_ = aliasCount;
+    lastPosScale_   = posScale;
 
     // Conservative local sphere from cage control points (zero GPU readback!)
     Aabb3f cageBox{};
@@ -353,7 +354,7 @@ bool Dx12SplinePatchGenerator::readbackToCanonicalMesh(const RmfRibbonPlan& plan
     outMesh.indices      = plan.indices;
     outMesh.triCellIds   = plan.triCellIds;
     outMesh.triEdgeFlags = plan.triEdgeFlags;
-    outMesh.hasAuthoredUv = true;
+    outMesh.hasAuthoredUv = plan.hasAuthoredUv;
 
     const auto* verts = static_cast<const GpuVertex*>(rb.mapped);
     for (u32 i = 0; i < lastAliasCount_; ++i) {
@@ -361,6 +362,9 @@ bool Dx12SplinePatchGenerator::readbackToCanonicalMesh(const RmfRibbonPlan& plan
         outMesh.normals[i]         = unpackOctNormal(verts[i].octNormal);
         outMesh.uvs[i]             = verts[i].uv;
         outMesh.vertexEdgeFlags[i] = verts[i].edgeFlags;
+    }
+    for (const auto& [aid, p] : plan.exactBoundaryPosOverrides) {
+        if (aid < outMesh.positions.size()) outMesh.positions[aid] = p * lastPosScale_;
     }
     outMesh.recomputeBounds();
     ctx_->destroyBuffer(rb);
