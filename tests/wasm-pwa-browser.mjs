@@ -52,14 +52,16 @@ try {
     assert.ok(carInspect.objects.length >= 1 && carInspect.materials.length >= 9, 'Car roundtrip lost scene structure');
     console.log('PASS HASH Open/Export/Reopen via WASM:', afterExport.stats);
 
-    // 4. Open 2,304-cell SplinePatch fixture (exercises parallel HASH workers + WASM module sharing!)
+    // 4. Open 2,304-cell SplinePatch fixture (exercises parallel HASH workers + WASM FastPatch wire pack!)
     const uniqueB64 = (await fs.readFile(path.join(ROOT, 'tests/scenes/unique-patches.hash'))).toString('base64');
     await page.evaluate(async (b64) => {
         await window.frameAI.call('scene.open', { name: 'unique-patches.hash', base64: b64 });
     }, uniqueB64);
     const uniqueInspect = await page.evaluate(() => window.frameAI.call('scene.inspect'));
     assert.ok(uniqueInspect.objects.length >= 1, 'unique-patches.hash failed to open');
-    console.log('PASS unique-patches.hash opened cleanly');
+    const afterUnique = await page.evaluate(() => window.frameWasm.diagnostics());
+    assert.ok(afterUnique.stats.fastPatchPacks > 0, 'Expected WASM FastPatch wire pack on unique-patches.hash: ' + JSON.stringify(afterUnique.stats));
+    console.log('PASS unique-patches.hash opened cleanly (fastPatchPacks=' + afterUnique.stats.fastPatchPacks + ')');
 
     // 5. Exercise in-browser C++23 WASM geometry & format conversion directly on window.frameWasm
     const wasmOps = await page.evaluate(() => {
@@ -109,8 +111,31 @@ try {
     }
     console.log('PASS SVG case-insensitive physical units (BUG-P032):', svgCases.join(', '));
 
+    // 7. Exercise live WASM worker mesh parsers (OBJ + PLY) and mesh UV unwrap/inspect in Chrome
+    const objB64 = (await fs.readFile(path.join(ROOT, 'tests/scenes/obj-import/box.obj'))).toString('base64');
+    const plyB64 = (await fs.readFile(path.join(ROOT, 'tests/scenes/ply/tet.ply'))).toString('base64');
+    const liveAccel = await page.evaluate(async ({ objData, plyData }) => {
+        await window.frameAI.call('scene.open', { name: 'box.obj', base64: objData });
+        const scObj = await window.frameAI.call('scene.inspect');
+        const meshId = scObj.objects.find((o) => o.type === 'mesh')?.id;
+        await window.frameAI.call('uv.unwrap', { id: meshId, method: 'atlas' });
+        const uvInfo = await window.frameAI.call('uv.inspect', { id: meshId });
+        await window.frameAI.call('scene.open', { name: 'tet.ply', base64: plyData });
+        const scPly = await window.frameAI.call('scene.inspect');
+        return { meshId, uvInfo, plyObjects: scPly.objects.length, stats: window.frameWasm.diagnostics().stats };
+    }, { objData: objB64, plyData: plyB64 });
+    assert.ok(liveAccel.uvInfo.uvArea > 0 && liveAccel.uvInfo.islandCount > 0, 'WASM UV unwrap/inspect failed');
+    assert.ok(liveAccel.plyObjects >= 1, 'WASM PLY worker import failed');
+    assert.ok(liveAccel.stats.meshParses >= 2, 'Expected meshParses >= 2: ' + JSON.stringify(liveAccel.stats));
+    assert.ok(liveAccel.stats.uvOps >= 2, 'Expected uvOps >= 2: ' + JSON.stringify(liveAccel.stats));
+    console.log('PASS Live browser WASM workers (OBJ/PLY parse + UV + FastPatch):', {
+        fastPatchPacks: liveAccel.stats.fastPatchPacks,
+        meshParses: liveAccel.stats.meshParses,
+        uvOps: liveAccel.stats.uvOps,
+    });
+
     assert.equal(errors.length, 0, 'Page errors: ' + errors.join('; '));
-    console.log('ALL PHASE 2 BROWSER WASM TESTS PASSED.');
+    console.log('ALL PHASE 2+3 BROWSER WASM TESTS PASSED.');
 } finally {
     await session.close();
 }

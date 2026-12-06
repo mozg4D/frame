@@ -578,6 +578,372 @@ export async function loadFrameWasm(wasmSource) {
                 ex.frame_wasm_free(outFlagsPtr);
             }
         },
+
+        // --- Web Engine Accelerators ---
+        buildChildPairBLAS(positions, packedNormalsList, renderIndicesList, partFaceStarts, partCounts) {
+            const pCount = partCounts.length;
+            let totalPack = 0, totalIdx = 0;
+            for (let i = 0; i < pCount; ++i) { totalPack += packedNormalsList[i].length; totalIdx += renderIndicesList[i].length; }
+            const posPtr = allocBytes(positions);
+            const packPtr = ex.frame_wasm_alloc(Math.max(4, totalPack * 4));
+            const idxPtr = ex.frame_wasm_alloc(Math.max(4, totalIdx * 4));
+            const meta = new Uint32Array(pCount * 4);
+            let po = 0, io = 0;
+            for (let i = 0; i < pCount; ++i) {
+                const pk = packedNormalsList[i], ri = renderIndicesList[i];
+                if (pk.length) new Uint32Array(mem.buffer, packPtr + po * 4, pk.length).set(pk);
+                if (ri.length) new Uint32Array(mem.buffer, idxPtr + io * 4, ri.length).set(ri);
+                meta[i * 4] = po; meta[i * 4 + 1] = io; meta[i * 4 + 2] = partFaceStarts[i] >>> 0; meta[i * 4 + 3] = partCounts[i] >>> 0;
+                po += pk.length; io += ri.length;
+            }
+            const metaPtr = allocBytes(meta);
+            let h = 0;
+            try {
+                h = ex.frame_wasm_bvh_build_blas(posPtr, positions.length, packPtr, totalPack, idxPtr, totalIdx, metaPtr, pCount);
+                if (!h) throw new Error(lastError());
+                const hp = ex.frame_wasm_bvh_blas_header(h);
+                const view = dv();
+                const nodeCount = view.getUint32(hp + 0, true);
+                const triCount = view.getUint32(hp + 4, true);
+                const isClosed = view.getUint32(hp + 8, true) !== 0;
+                const nodesPtr = view.getUint32(hp + 12, true);
+                const triGeomPtr = view.getUint32(hp + 16, true);
+                const triShadingPtr = view.getUint32(hp + 20, true);
+                return {
+                    nodes: new Float32Array(mem.buffer, nodesPtr, nodeCount * 16).slice(),
+                    triGeom: new Float32Array(mem.buffer, triGeomPtr, Math.max(1, triCount) * 12).slice(),
+                    triShading: new Uint32Array(mem.buffer, triShadingPtr, Math.max(1, triCount) * 4).slice(),
+                    boundsMin: [view.getFloat32(hp + 24, true), view.getFloat32(hp + 28, true), view.getFloat32(hp + 32, true)],
+                    boundsMax: [view.getFloat32(hp + 36, true), view.getFloat32(hp + 40, true), view.getFloat32(hp + 44, true)],
+                    nodeCount, triCount, isClosed,
+                };
+            } finally {
+                if (h) ex.frame_wasm_bvh_blas_free(h);
+                ex.frame_wasm_free(posPtr); ex.frame_wasm_free(packPtr); ex.frame_wasm_free(idxPtr); ex.frame_wasm_free(metaPtr);
+            }
+        },
+
+        buildTLAS(minX, minY, minZ, maxX, maxY, maxZ, count) {
+            const n = count >>> 0;
+            const p0 = n ? allocBytes(minX.subarray(0, n)) : 0;
+            const p1 = n ? allocBytes(minY.subarray(0, n)) : 0;
+            const p2 = n ? allocBytes(minZ.subarray(0, n)) : 0;
+            const p3 = n ? allocBytes(maxX.subarray(0, n)) : 0;
+            const p4 = n ? allocBytes(maxY.subarray(0, n)) : 0;
+            const p5 = n ? allocBytes(maxZ.subarray(0, n)) : 0;
+            let h = 0;
+            try {
+                h = ex.frame_wasm_bvh_build_tlas(p0, p1, p2, p3, p4, p5, n);
+                if (!h) throw new Error(lastError());
+                const hp = ex.frame_wasm_bvh_tlas_header(h);
+                const view = dv();
+                const nodeCount = view.getUint32(hp + 0, true);
+                const cnt = view.getUint32(hp + 4, true);
+                const nodesPtr = view.getUint32(hp + 8, true);
+                const orderPtr = view.getUint32(hp + 12, true);
+                const parentsPtr = view.getUint32(hp + 16, true);
+                const childSidePtr = view.getUint32(hp + 20, true);
+                const leafNodePtr = view.getUint32(hp + 24, true);
+                const leafSidePtr = view.getUint32(hp + 28, true);
+                return {
+                    nodes: new Float32Array(mem.buffer, nodesPtr, nodeCount * 16).slice(),
+                    order: orderPtr && cnt ? new Uint32Array(mem.buffer, orderPtr, cnt).slice() : new Uint32Array(0),
+                    nodeCount,
+                    parents: new Int32Array(mem.buffer, parentsPtr, nodeCount).slice(),
+                    childSide: new Uint8Array(mem.buffer, childSidePtr, nodeCount).slice(),
+                    leafNode: leafNodePtr && cnt ? new Int32Array(mem.buffer, leafNodePtr, cnt).slice() : new Int32Array(0),
+                    leafSide: leafSidePtr && cnt ? new Uint8Array(mem.buffer, leafSidePtr, cnt).slice() : new Uint8Array(0),
+                };
+            } finally {
+                if (h) ex.frame_wasm_bvh_tlas_free(h);
+                if (p0) ex.frame_wasm_free(p0); if (p1) ex.frame_wasm_free(p1); if (p2) ex.frame_wasm_free(p2);
+                if (p3) ex.frame_wasm_free(p3); if (p4) ex.frame_wasm_free(p4); if (p5) ex.frame_wasm_free(p5);
+            }
+        },
+
+        decodeRGBE(bytes) {
+            const p = allocBytes(bytes);
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_decode_rgbe(p, bytes.byteLength));
+                const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                const width = view.getUint32(0, true), height = view.getUint32(4, true);
+                return { width, height, data: new Float32Array(raw.buffer, raw.byteOffset + 8, width * height * 4).slice() };
+            } finally {
+                ex.frame_wasm_free(p);
+            }
+        },
+
+        packEnvF16Cdf(rgbaF32, width, height) {
+            const p = allocBytes(rgbaF32);
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_env_pack_f16_cdf(p, width >>> 0, height >>> 0));
+                const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                const totalWeight = view.getFloat64(0, true);
+                const halfBytes = width * height * 8;
+                const half = new Uint16Array(raw.buffer, raw.byteOffset + 8, width * height * 4).slice();
+                const cdfFloats = (raw.byteLength - 8 - halfBytes) / 4;
+                const cdf = new Float32Array(raw.buffer, raw.byteOffset + 8 + halfBytes, cdfFloats).slice();
+                return { totalWeight, half, cdf };
+            } finally {
+                ex.frame_wasm_free(p);
+            }
+        },
+
+        splinePhysicsStep(st, params) {
+            const vC = st.vCount, eC = st.eCount, bC = st.bendRestLen.length, aC = st.adjData.length;
+            const cols = params.colliders || [];
+            const colArr = new Float64Array(cols.length * 8);
+            for (let i = 0; i < cols.length; ++i) {
+                const c = cols[i], o = i * 8;
+                if (c.type === 'sphere') { colArr[o] = 0; colArr[o+1] = c.center[0]; colArr[o+2] = c.center[1]; colArr[o+3] = c.center[2]; colArr[o+7] = c.radius; }
+                else { colArr[o] = 1; colArr[o+1] = c.a[0]; colArr[o+2] = c.a[1]; colArr[o+3] = c.a[2]; colArr[o+4] = c.b[0]; colArr[o+5] = c.b[1]; colArr[o+6] = c.b[2]; colArr[o+7] = c.radius; }
+            }
+            const a8 = (n) => (n + 7) & ~7;
+            let off = 176;
+            const oPos = off; off += a8(vC * 24);
+            const oPrev = off; off += a8(vC * 24);
+            const oVel = off; off += a8(vC * 24);
+            const oRest = off; off += a8(vC * 24);
+            const oTarg = off; off += a8(vC * 24);
+            const oInvM = off; off += a8(vC * 8);
+            const oEdges = off; off += a8(eC * 8);
+            const oRestL = off; off += a8(eC * 8);
+            const oRestH = off; off += a8(eC * 48);
+            const oBends = off; off += a8(bC * 8);
+            const oBendL = off; off += a8(bC * 8);
+            const oAdjOff = off; off += a8((vC + 1) * 4);
+            const oAdjDat = off; off += a8(aC * 4);
+            const oStars = off; off += a8(vC * 8);
+            const oCols = off; off += a8(colArr.byteLength);
+            const oOutPos = off; off += a8(vC * 12);
+            const oOutH = off; off += a8(eC * 24);
+            const oStats = off; off += 16;
+
+            const base = ex.frame_wasm_alloc(off);
+            if (!base) throw new Error('WASM OOM');
+            try {
+                const buf = mem.buffer;
+                new Float64Array(buf, base + oPos, vC * 3).set(st.pos);
+                new Float64Array(buf, base + oPrev, vC * 3).set(st.prevPos);
+                new Float64Array(buf, base + oVel, vC * 3).set(st.vel);
+                new Float64Array(buf, base + oRest, vC * 3).set(st.restPos);
+                new Float64Array(buf, base + oTarg, vC * 3).set(st.targetPos);
+                new Float64Array(buf, base + oInvM, vC).set(st.invMass);
+                if (eC) {
+                    new Int32Array(buf, base + oEdges, eC * 2).set(st.edges);
+                    new Float64Array(buf, base + oRestL, eC).set(st.restEdgeLen);
+                    new Float64Array(buf, base + oRestH, eC * 6).set(st.restHandles);
+                }
+                if (bC) {
+                    new Int32Array(buf, base + oBends, bC * 2).set(st.bendPairs);
+                    new Float64Array(buf, base + oBendL, bC).set(st.bendRestLen);
+                }
+                new Uint32Array(buf, base + oAdjOff, vC + 1).set(st.adjOffsets);
+                if (aC) new Uint32Array(buf, base + oAdjDat, aC).set(st.adjData);
+                new Int32Array(buf, base + oStars, vC * 2).set(st.starPairsFlat);
+                if (colArr.length) new Float64Array(buf, base + oCols, colArr.length).set(colArr);
+
+                const view = new DataView(buf, base, 176);
+                view.setUint32(0, vC, true); view.setUint32(4, eC, true); view.setUint32(8, bC, true);
+                view.setUint32(12, aC, true); view.setUint32(16, cols.length, true);
+                view.setUint32(20, base + oPos, true); view.setUint32(24, base + oPrev, true);
+                view.setUint32(28, base + oVel, true); view.setUint32(32, base + oRest, true);
+                view.setUint32(36, base + oTarg, true); view.setUint32(40, base + oInvM, true);
+                view.setUint32(44, base + oEdges, true); view.setUint32(48, base + oRestL, true);
+                view.setUint32(52, base + oRestH, true); view.setUint32(56, base + oBends, true);
+                view.setUint32(60, base + oBendL, true); view.setUint32(64, base + oAdjOff, true);
+                view.setUint32(68, base + oAdjDat, true); view.setUint32(72, base + oStars, true);
+                view.setUint32(76, base + oCols, true); view.setUint32(80, base + oOutPos, true);
+                view.setUint32(84, base + oOutH, true); view.setUint32(88, base + oStats, true);
+                view.setUint32(92, params.substeps ?? 4, true);
+                view.setUint32(96, params.groundY != null ? 1 : 0, true);
+                view.setUint32(100, 0, true);
+                view.setFloat64(104, params.dt ?? (1 / 60), true);
+                const g = params.gravity || [0, -9810, 0];
+                view.setFloat64(112, g[0], true); view.setFloat64(120, g[1], true); view.setFloat64(128, g[2], true);
+                view.setFloat64(136, params.damping ?? 0.04, true);
+                view.setFloat64(144, params.stiffness ?? 0.9, true);
+                view.setFloat64(152, params.bendStiffness ?? 0.25, true);
+                view.setFloat64(160, params.followStiffness ?? 0, true);
+                view.setFloat64(168, params.groundY ?? 0, true);
+
+                if (!ex.frame_wasm_spline_physics_step(base)) throw new Error(lastError());
+                st.pos.set(new Float64Array(mem.buffer, base + oPos, vC * 3));
+                st.prevPos.set(new Float64Array(mem.buffer, base + oPrev, vC * 3));
+                st.vel.set(new Float64Array(mem.buffer, base + oVel, vC * 3));
+                st.outPos.set(new Float32Array(mem.buffer, base + oOutPos, vC * 3));
+                if (eC) st.outHandles.set(new Float32Array(mem.buffer, base + oOutH, eC * 6));
+                const stats = new Float64Array(mem.buffer, base + oStats, 2);
+                return { kineticEnergy: stats[0], maxDisplacement: stats[1] };
+            } finally {
+                ex.frame_wasm_free(base);
+            }
+        },
+
+        softSelectionWeights(positions, indices, seeds, radius, matrix = null) {
+            const p = allocBytes(positions);
+            const ix = allocBytes(indices);
+            const s = allocBytes(seeds instanceof Uint32Array ? seeds : Uint32Array.from(seeds));
+            const m = matrix ? allocBytes(Float64Array.from(matrix)) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_soft_selection_weights(p, positions.length / 3, ix, indices.length, s, seeds.length, radius, m));
+                return new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4).slice();
+            } finally {
+                ex.frame_wasm_free(p); ex.frame_wasm_free(ix); ex.frame_wasm_free(s); if (m) ex.frame_wasm_free(m);
+            }
+        },
+
+        meshDelete(positions, indices, uv, mode, removeIds) {
+            const p = allocBytes(positions);
+            const ix = allocBytes(indices);
+            const u = uv ? allocBytes(uv) : 0;
+            const idsArr = removeIds instanceof Uint32Array ? removeIds : Uint32Array.from(removeIds);
+            const r = idsArr.length ? allocBytes(idsArr) : 0;
+            const removeCount = mode === 1 ? (idsArr.length / 2) : idsArr.length;
+            let h = 0;
+            try {
+                h = ex.frame_wasm_mesh_delete(p, positions.length / 3, ix, indices.length, u, uv ? uv.length : 0, mode, r, removeCount);
+                if (!h) throw new Error(lastError());
+                const hp = ex.frame_wasm_mesh_delete_header(h);
+                const view = dv();
+                const vertexCount = view.getUint32(hp + 0, true);
+                const triCount = view.getUint32(hp + 4, true);
+                const unchanged = view.getUint32(hp + 8, true) !== 0;
+                const vp = view.getUint32(hp + 12, true);
+                const ip = view.getUint32(hp + 16, true);
+                const up = view.getUint32(hp + 20, true);
+                const sp = view.getUint32(hp + 24, true);
+                if (unchanged) {
+                    return { vertices: positions, indices, uv: uv || null, sourceFaces: new Int32Array(triCount), vertexCount, triangleCount: triCount, nativeExact: true };
+                }
+                return {
+                    vertices: vp ? new Float32Array(mem.buffer, vp, vertexCount * 3).slice() : new Float32Array(0),
+                    indices: ip ? new Uint32Array(mem.buffer, ip, triCount * 3).slice() : new Uint32Array(0),
+                    uv: up ? new Float32Array(mem.buffer, up, triCount * 6).slice() : null,
+                    sourceFaces: sp ? new Int32Array(mem.buffer, sp, triCount).slice() : new Int32Array(0),
+                    vertexCount, triangleCount: triCount, nativeExact: true,
+                };
+            } finally {
+                if (h) ex.frame_wasm_mesh_delete_free(h);
+                ex.frame_wasm_free(p); ex.frame_wasm_free(ix); if (u) ex.frame_wasm_free(u); if (r) ex.frame_wasm_free(r);
+            }
+        },
+
+        surfaceSampleAreas(positions, indices, cols9) {
+            const p = allocBytes(positions), ix = allocBytes(indices), m = allocBytes(Float64Array.from(cols9));
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_surface_sample_areas(p, positions.length / 3, ix, indices.length, m));
+                const f64 = new Float64Array(raw.buffer, raw.byteOffset, raw.byteLength / 8);
+                return { total: f64[0], cumulative: f64.slice(1) };
+            } finally {
+                ex.frame_wasm_free(p); ex.frame_wasm_free(ix); ex.frame_wasm_free(m);
+            }
+        },
+
+        surfaceSamplePoints(positions, indices, cumulative, totalArea, count, seed) {
+            const p = allocBytes(positions), ix = allocBytes(indices), c = allocBytes(cumulative);
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_surface_sample_points(p, positions.length / 3, ix, indices.length, c, cumulative.length, totalArea, count >>> 0, seed >>> 0));
+                return new Float64Array(raw.buffer, raw.byteOffset, raw.byteLength / 8).slice();
+            } finally {
+                ex.frame_wasm_free(p); ex.frame_wasm_free(ix); ex.frame_wasm_free(c);
+            }
+        },
+
+        fastPatchWirePack(indices, cageEdgePairs, cageEdgeRefs) {
+            const ix = indices.length ? allocBytes(indices) : 0;
+            const cp = cageEdgePairs.length ? allocBytes(cageEdgePairs) : 0;
+            const cr = cageEdgeRefs.length ? allocBytes(cageEdgeRefs) : 0;
+            let h = 0;
+            try {
+                h = ex.frame_wasm_fast_patch_wire_pack(ix, indices.length / 3, cp, cr, cageEdgePairs.length / 2);
+                if (!h) throw new Error(lastError());
+                const hp = ex.frame_wasm_fast_patch_wire_header(h);
+                const view = dv();
+                const uniqueEdges = view.getUint32(hp + 0, true);
+                const triCount = view.getUint32(hp + 4, true);
+                const wireMasksLen = view.getUint32(hp + 8, true);
+                const lineStreamLen = view.getUint32(hp + 12, true);
+                const cageSubEdgeCount = view.getUint32(hp + 16, true);
+                const lp = view.getUint32(hp + 20, true);
+                const tfp = view.getUint32(hp + 24, true);
+                const wmp = view.getUint32(hp + 28, true);
+                const lsp = view.getUint32(hp + 32, true);
+                const cep = view.getUint32(hp + 36, true);
+                return {
+                    uniqueEdges,
+                    lines: lp ? new Uint32Array(mem.buffer, lp, uniqueEdges * 2).slice() : new Uint32Array(0),
+                    triWireFlags: tfp ? new Uint32Array(mem.buffer, tfp, triCount).slice() : new Uint32Array(0),
+                    wireMasks: wmp ? new Uint32Array(mem.buffer, wmp, wireMasksLen).slice() : new Uint32Array(0),
+                    lineStream: lsp ? new Uint32Array(mem.buffer, lsp, lineStreamLen).slice() : new Uint32Array(0),
+                    cageSubEdges: cep ? new Uint32Array(mem.buffer, cep, cageSubEdgeCount * 3).slice() : new Uint32Array(0),
+                };
+            } finally {
+                if (h) ex.frame_wasm_fast_patch_wire_free(h);
+                if (ix) ex.frame_wasm_free(ix); if (cp) ex.frame_wasm_free(cp); if (cr) ex.frame_wasm_free(cr);
+            }
+        },
+
+        uvUnwrapMesh(positions, indices, method, axis = 1, padding = 0.01, scale = 1, subsetFaces = null) {
+            const p = allocBytes(positions), ix = allocBytes(indices);
+            const sf = subsetFaces ? allocBytes(subsetFaces instanceof Uint32Array ? subsetFaces : Uint32Array.from(subsetFaces)) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_uv_unwrap_mesh(p, positions.length / 3, ix, indices.length / 3, sf, subsetFaces ? subsetFaces.length : 0, method, axis, padding, scale));
+                return new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4).slice();
+            } finally {
+                ex.frame_wasm_free(p); ex.frame_wasm_free(ix); if (sf) ex.frame_wasm_free(sf);
+            }
+        },
+
+        uvStats(uvF32, triCount) {
+            const u = triCount ? allocBytes(uvF32) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_uv_stats(u, triCount >>> 0));
+                const d = new Float64Array(raw.buffer, raw.byteOffset, 9);
+                return {
+                    bounds: d[0] ? { min: [d[1], d[2]], max: [d[3], d[4]] } : { min: [0, 0], max: [1, 1] },
+                    uvArea: d[5], flippedCount: d[6], outOfUnitRangeCount: d[7], islandCount: d[8],
+                };
+            } finally {
+                if (u) ex.frame_wasm_free(u);
+            }
+        },
+
+        parseMeshFormat(kind, bytes) {
+            const p = allocBytes(bytes);
+            let h = 0;
+            try {
+                if (kind === 'ply') h = ex.frame_wasm_parse_ply(p, bytes.byteLength);
+                else if (kind === 'vtk') h = ex.frame_wasm_parse_vtk(p, bytes.byteLength);
+                else if (kind === 'obj') h = ex.frame_wasm_parse_obj(p, bytes.byteLength);
+                else throw new Error('Unsupported mesh parser kind: ' + kind);
+                if (!h) throw new Error(lastError());
+                const hp = ex.frame_wasm_parsed_mesh_header(h);
+                const view = dv();
+                const vertexCount = view.getUint32(hp + 0, true);
+                const triCount = view.getUint32(hp + 4, true);
+                const vp = view.getUint32(hp + 8, true);
+                const ip = view.getUint32(hp + 12, true);
+                const up = view.getUint32(hp + 16, true);
+                const mp = view.getUint32(hp + 20, true);
+                const ml = view.getUint32(hp + 24, true);
+                const out = {
+                    vertices: vp ? new Float32Array(mem.buffer, vp, vertexCount * 3).slice() : new Float32Array(0),
+                    indices: ip ? new Uint32Array(mem.buffer, ip, triCount * 3).slice() : new Uint32Array(0),
+                    vertexCount, triangleCount: triCount, nativeExact: true,
+                };
+                if (kind === 'obj') {
+                    out.uv = up ? new Float32Array(mem.buffer, up, triCount * 6).slice() : null;
+                    const meta = mp && ml ? JSON.parse(textDecoder.decode(new Uint8Array(mem.buffer, mp, ml))) : { mtllibs: [], ranges: [] };
+                    out.mtllibs = meta.mtllibs;
+                    out.ranges = meta.ranges;
+                }
+                return out;
+            } finally {
+                if (h) ex.frame_wasm_parsed_mesh_free(h);
+                ex.frame_wasm_free(p);
+            }
+        },
     };
 
     return api;

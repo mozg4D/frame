@@ -15,6 +15,7 @@
     "test:complete:hardware": "node tests/comprehensive.mjs --scope=hardware",
     "test:wasm": "node tests/wasm-core-phase1.mjs",
     "test:wasm:matrix": "node tests/wasm-contract-matrix.mjs",
+    "test:wasm:accel": "node tests/wasm-web-accel.mjs",
     "test:coverage:inventory": "node tests/coverage-inventory.mjs",
     "test:native:coverage": "python3 native/tests/collect_coverage.py",
     "test:recent-camera-lines": "node tests/recent-files.mjs && node tests/recent-camera-lines-browser.mjs",
