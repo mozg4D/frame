@@ -1,0 +1,874 @@
+// Comprehensive head-to-head parity, error-contract, memory-stability, and performance
+// benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in wasm/frame-core.wasm.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { loadFrameWasm } from '../native/wasm/frame_wasm_loader.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+const WASM_BYTES = fs.readFileSync(path.join(ROOT, 'wasm/frame-core.wasm'));
+
+function bench(fn, warmup = 1, runs = 3) {
+    let res;
+    for (let i = 0; i < warmup; i++) res = fn();
+    const times = [];
+    for (let i = 0; i < runs; i++) {
+        const t0 = performance.now();
+        res = fn();
+        times.push(performance.now() - t0);
+    }
+    times.sort((a, b) => a - b);
+    return { res, ms: times[times.length >> 1] };
+}
+
+function makeGridMesh(nx, ny, scale = 100) {
+    const vCount = (nx + 1) * (ny + 1);
+    const positions = new Float32Array(vCount * 3);
+    for (let y = 0; y <= ny; y++) {
+        for (let x = 0; x <= nx; x++) {
+            const i = (y * (nx + 1) + x) * 3;
+            const u = x / nx, v = y / ny;
+            positions[i] = (u - 0.5) * scale;
+            positions[i + 1] = Math.sin(u * Math.PI * 3) * Math.cos(v * Math.PI * 2) * scale * 0.15;
+            positions[i + 2] = (v - 0.5) * scale;
+        }
+    }
+    const indices = new Uint32Array(nx * ny * 6);
+    let p = 0;
+    for (let y = 0; y < ny; y++) {
+        for (let x = 0; x < nx; x++) {
+            const a = y * (nx + 1) + x;
+            const b = a + 1;
+            const c = a + (nx + 1);
+            const d = c + 1;
+            indices[p++] = a; indices[p++] = c; indices[p++] = b;
+            indices[p++] = b; indices[p++] = c; indices[p++] = d;
+        }
+    }
+    return { positions, indices };
+}
+
+function makeClosedSphereMesh(rings = 64, segs = 128, r = 50) {
+    const pos = [], idx = [];
+    for (let j = 0; j <= rings; j++) {
+        const theta = (j / rings) * Math.PI;
+        const y = Math.cos(theta) * r, sr = Math.sin(theta) * r;
+        for (let i = 0; i < segs; i++) {
+            const phi = (i / segs) * Math.PI * 2;
+            pos.push(Math.cos(phi) * sr, y, Math.sin(phi) * sr);
+        }
+    }
+    for (let j = 0; j < rings; j++) {
+        for (let i = 0; i < segs; i++) {
+            const ni = (i + 1) % segs;
+            const a = j * segs + i, b = j * segs + ni;
+            const c = (j + 1) * segs + i, d = (j + 1) * segs + ni;
+            if (j > 0) idx.push(a, b, d);
+            if (j < rings - 1) idx.push(a, d, c);
+        }
+    }
+    return { positions: Float32Array.from(pos), indices: Uint32Array.from(idx) };
+}
+
+function makeClosedBoxMesh(s = 10) {
+    return {
+        positions: Float32Array.from([
+            0,0,0, s,0,0, s,s,0, 0,s,0,
+            0,0,s, s,0,s, s,s,s, 0,s,s,
+        ]),
+        indices: Uint32Array.from([
+            0,2,1, 0,3,2, 4,5,6, 4,6,7,
+            0,1,5, 0,5,4, 3,6,2, 3,7,6,
+            0,4,7, 0,7,3, 1,2,6, 1,6,5,
+        ]),
+    };
+}
+
+// Extract exact JS reference functions directly from index.html
+function extractBetween(startMarker, endMarker) {
+    const a = HTML.indexOf(startMarker);
+    assert(a >= 0, `Start marker not found: ${startMarker}`);
+    const b = HTML.indexOf(endMarker, a + startMarker.length);
+    assert(b > a, `End marker not found: ${endMarker}`);
+    return HTML.slice(a, b);
+}
+
+function extractJsReferences() {
+    // 1. BVH BLAS from #frame-bvh-worker
+    const bvhScript = extractBetween('<script id="frame-bvh-worker" type="text/plain">', '</script>')
+        .replace('<script id="frame-bvh-worker" type="text/plain">', '');
+    const bvhFnSrc = bvhScript.replace(/self\.onmessage\s*=[\s\S]*$/, '');
+    const jsBuildBLAS = new Function(bvhFnSrc + '\nreturn buildChildPairBLAS;')();
+
+    // 2. TLAS, RGBE, f32ToF16 from #frame-pathtracer (with frameWasm disabled)
+    const ptScript = extractBetween('<script id="frame-pathtracer" type="text/plain">', '// --- WGSL Shaders ---');
+    const ptHelpers = new Function('globalThis', ptScript.replace(/^[\s\S]*?function createFramePathTracer\(host\)\s*\{/, '')
+        .replace(/const \{device, FM, trackAlloc, releaseGPU\} = host;/, '')
+        .replace(/const bvhWorkerSource[\s\S]*?function buildTLAS/, 'function buildTLAS') + '\nreturn {f32ToF16, decodeRGBE, buildTLAS};')({});
+
+    // 3. FrameSplinePhysics JS step (with frameWasm disabled)
+    const physSrc = extractBetween('window.FrameSplinePhysics=(()=>{', '})();') + '})();';
+    const physSandbox = {
+        window: {},
+        globalThis: {},
+        frameValueKey: (v) => JSON.stringify(v),
+        FrameSpline: { sourceNode: (n) => n, isActive: () => false, request: () => {} },
+        nodes: [],
+        structuredClone,
+        Math, Number, Object, Array, Map, Set, WeakMap, Float32Array, Float64Array, Int32Array, Uint32Array, Uint8Array,
+    };
+    physSandbox.window = physSandbox;
+    vm.runInNewContext(physSrc, physSandbox);
+    const jsPhysics = physSandbox.FrameSplinePhysics;
+
+    // 4. FramePolygonKernel
+    const polySrc = extractBetween('function FramePolygonKernel(d){', 'function polygonWorker(args){');
+    const jsPolygonKernel = new Function(polySrc + '\nreturn FramePolygonKernel;')();
+
+    // 5. UV functions
+    const uvSrc = extractBetween('function uvComputeStats(loops){', 'async function buildUVSnapshot(hash){');
+    const jsUv = new Function(uvSrc + '\nreturn {uvComputeStats, uvProjectPoints3D};')();
+
+    // 6. PLY / VTK / OBJ parsers + triangulatePolygon
+    const vtkSrc = extractBetween('function parseVTKSource(buffer){', 'function meshFileParser(name){');
+    const plySrc = extractBetween('function parsePLYSource(buffer){', 'async function saveIndexedMesh(');
+    const objSrc = extractBetween('function triangulatePolygon(vertices,polygon){', 'function parseMTLSource(text){');
+    const jsParsers = new Function(
+        vtkSrc + '\n' + plySrc + '\n' + objSrc +
+        '\nreturn {parseVTKSource, parsePLYSource, parseOBJSource};'
+    )();
+
+    return {
+        jsBuildBLAS,
+        jsBuildTLAS: ptHelpers.buildTLAS,
+        jsDecodeRGBE: ptHelpers.decodeRGBE,
+        jsF32ToF16: ptHelpers.f32ToF16,
+        jsPhysics,
+        jsPolygonKernel,
+        jsUvComputeStats: jsUv.uvComputeStats,
+        jsUvProjectPoints3D: jsUv.uvProjectPoints3D,
+        jsParsePLY: jsParsers.parsePLYSource,
+        jsParseVTK: jsParsers.parseVTKSource,
+        jsParseOBJ: jsParsers.parseOBJSource,
+    };
+}
+
+// Instantiate the actual FrameWasmCore IIFE from index.html inside node:vm
+async function loadActualBrowserFrameWasmCore() {
+    const src = extractBetween('const FrameWasmCore=(()=>{', '// A directional solid field');
+    const ctx = {
+        WebAssembly,
+        TextDecoder,
+        TextEncoder,
+        Uint8Array, Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView, ArrayBuffer,
+        BigInt, Date, Error, Math, Number, Object, Array, Map, Set, JSON, Promise,
+        performance,
+        FrameHash: { attachWasm() {} },
+        fetch: async () => ({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/wasm' },
+            arrayBuffer: async () => WASM_BYTES.buffer.slice(WASM_BYTES.byteOffset, WASM_BYTES.byteOffset + WASM_BYTES.byteLength),
+            clone() { return this; },
+        }),
+    };
+    ctx.globalThis = ctx;
+    vm.runInNewContext(src + '\nglobalThis.__core = FrameWasmCore;', ctx);
+    const ok = await ctx.__core.ready;
+    assert.equal(ok, true, 'Actual FrameWasmCore failed to initialize');
+    return ctx.__core;
+}
+
+function assertCloseArray(a, b, tol, label) {
+    assert.equal(a.length, b.length, `${label}: length mismatch ${a.length} vs ${b.length}`);
+    let maxErr = 0, worstIdx = -1;
+    for (let i = 0; i < a.length; i++) {
+        const d = Math.abs(a[i] - b[i]);
+        if (d > maxErr || !Number.isFinite(d)) { maxErr = d; worstIdx = i; }
+    }
+    assert(maxErr <= tol, `${label}: maxErr=${maxErr} > ${tol} at [${worstIdx}] (${a[worstIdx]} vs ${b[worstIdx]})`);
+}
+
+function assertBitExact(a, b, label) {
+    assert.equal(a.length, b.length, `${label}: length mismatch ${a.length} vs ${b.length}`);
+    const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < ua.length; i++) {
+        if (ua[i] !== ub[i]) {
+            throw new assert.AssertionError({ message: `${label}: byte diff at ${i} (${ua[i]} vs ${ub[i]})` });
+        }
+    }
+}
+
+function makeSyntheticRGBE(W, H, rle = true) {
+    const header = Buffer.from(`#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${H} +X ${W}\n`, 'ascii');
+    const chunks = [header];
+    for (let y = 0; y < H; y++) {
+        const row = new Uint8Array(W * 4);
+        for (let x = 0; x < W; x++) {
+            const o = x * 4;
+            row[o] = (x * 3 + y) & 255;
+            row[o + 1] = ((x + y * 5) >> 1) & 255;
+            row[o + 2] = (128 + ((x ^ y) & 63)) & 255;
+            row[o + 3] = (x === 0 && y === 0) ? 0 : (128 + ((y * 7) % 12));
+        }
+        if (rle) {
+            chunks.push(Uint8Array.from([2, 2, (W >> 8) & 255, W & 255]));
+            for (let ch = 0; ch < 4; ch++) {
+                let x = 0;
+                while (x < W) {
+                    const n = Math.min(127, W - x);
+                    const blk = new Uint8Array(1 + n);
+                    blk[0] = n;
+                    for (let k = 0; k < n; k++) blk[1 + k] = row[(x + k) * 4 + ch];
+                    chunks.push(blk);
+                    x += n;
+                }
+            }
+        } else {
+            chunks.push(row);
+        }
+    }
+    return Buffer.concat(chunks);
+}
+
+async function main() {
+    const loader = await loadFrameWasm(WASM_BYTES);
+    const core = await loadActualBrowserFrameWasmCore();
+    const refs = extractJsReferences();
+    const results = [];
+
+    // =========================================================================
+    // 1. Path Tracer BVH2 BLAS Builder
+    // =========================================================================
+    {
+        const box = makeClosedBoxMesh(20);
+        const boxPacked = new Uint32Array((box.positions.length / 3) * 2);
+        for (let i = 0; i < box.positions.length / 3; i++) { boxPacked[i * 2] = i; boxPacked[i * 2 + 1] = 0x12340000 | i; }
+        const wBox = core.buildChildPairBLAS(box.positions, [boxPacked], [box.indices], [0], [box.indices.length]);
+        const jBox = refs.jsBuildBLAS(box.positions, [boxPacked], [box.indices], [0], [box.indices.length]);
+        assert.equal(wBox.isClosed, true);
+        assert.equal(wBox.isClosed, jBox.isClosed);
+        assert.equal(wBox.triCount, jBox.triCount);
+        assert.equal(wBox.nodeCount, jBox.nodeCount);
+        assertBitExact(wBox.nodes, jBox.nodes, 'BLAS box nodes');
+        assertBitExact(wBox.triGeom, jBox.triGeom, 'BLAS box triGeom');
+        assertBitExact(wBox.triShading, jBox.triShading, 'BLAS box triShading');
+
+        // Multi-part dense sphere (~16k tris)
+        const sph = makeClosedSphereMesh(64, 128, 50);
+        const halfIdx = ((sph.indices.length / 6) | 0) * 3;
+        const p0Idx = sph.indices.slice(0, halfIdx), p1Idx = sph.indices.slice(halfIdx);
+        const packed = new Uint32Array((sph.positions.length / 3) * 2);
+        for (let i = 0; i < sph.positions.length / 3; i++) { packed[i * 2] = i; packed[i * 2 + 1] = (i * 2654435761) >>> 0; }
+        const bJs = bench(() => refs.jsBuildBLAS(sph.positions, [packed, packed], [p0Idx, p1Idx], [0, halfIdx / 3], [p0Idx.length, p1Idx.length]));
+        const bWasm = bench(() => core.buildChildPairBLAS(sph.positions, [packed, packed], [p0Idx, p1Idx], [0, halfIdx / 3], [p0Idx.length, p1Idx.length]));
+        assert.equal(bWasm.res.isClosed, bJs.res.isClosed);
+        assert.equal(bWasm.res.triCount, bJs.res.triCount);
+        assertCloseArray(bWasm.res.boundsMin, bJs.res.boundsMin, 1e-6, 'BLAS sphere boundsMin');
+        assertCloseArray(bWasm.res.boundsMax, bJs.res.boundsMax, 1e-6, 'BLAS sphere boundsMax');
+        assert(Math.abs(bWasm.res.nodeCount - bJs.res.nodeCount) <= 4, `BLAS sphere nodeCount ${bWasm.res.nodeCount} vs ${bJs.res.nodeCount}`);
+        // Also verify loader wrapper matches core bit-for-bit
+        const lBox = loader.buildChildPairBLAS(box.positions, [boxPacked], [box.indices], [0], [box.indices.length]);
+        assertBitExact(lBox.nodes, wBox.nodes, 'BLAS loader vs core');
+        results.push({ name: 'BVH BLAS (16k tris)', jsMs: bJs.ms, wasmMs: bWasm.ms });
+    }
+
+    // =========================================================================
+    // 2. Path Tracer BVH2 TLAS Builder
+    // =========================================================================
+    {
+        for (const count of [0, 1, 2, 37, 4000]) {
+            const minX = new Float32Array(count), minY = new Float32Array(count), minZ = new Float32Array(count);
+            const maxX = new Float32Array(count), maxY = new Float32Array(count), maxZ = new Float32Array(count);
+            let s = 1234567;
+            const rnd = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+            for (let i = 0; i < count; i++) {
+                const x = (rnd() - 0.5) * 1000, y = (rnd() - 0.5) * 1000, z = (rnd() - 0.5) * 1000;
+                const r = 1 + rnd() * 20;
+                minX[i] = x - r; minY[i] = y - r; minZ[i] = z - r;
+                maxX[i] = x + r; maxY[i] = y + r; maxZ[i] = z + r;
+            }
+            const bJs = bench(() => refs.jsBuildTLAS(minX, minY, minZ, maxX, maxY, maxZ, count), count === 4000 ? 1 : 0, count === 4000 ? 5 : 1);
+            const bWasm = bench(() => core.buildTLAS(minX, minY, minZ, maxX, maxY, maxZ, count), count === 4000 ? 1 : 0, count === 4000 ? 5 : 1);
+            if (count <= 2) {
+                assert.equal(bWasm.res.nodeCount, bJs.res.nodeCount, `TLAS(${count}) nodeCount`);
+                assertBitExact(bWasm.res.nodes, bJs.res.nodes, `TLAS(${count}) nodes`);
+                assertBitExact(bWasm.res.order, bJs.res.order, `TLAS(${count}) order`);
+                assertBitExact(bWasm.res.parents, bJs.res.parents, `TLAS(${count}) parents`);
+                assertBitExact(bWasm.res.childSide, bJs.res.childSide, `TLAS(${count}) childSide`);
+                assertBitExact(bWasm.res.leafNode, bJs.res.leafNode, `TLAS(${count}) leafNode`);
+                assertBitExact(bWasm.res.leafSide, bJs.res.leafSide, `TLAS(${count}) leafSide`);
+            } else {
+                // Verify complete TLAS structural, refit-link, and bounding-box invariants
+                const t = bWasm.res, wWords = new Uint32Array(t.nodes.buffer, t.nodes.byteOffset, t.nodes.length);
+                assert.equal(t.order.length, count);
+                const seen = new Uint8Array(count);
+                for (let k = 0; k < count; k++) {
+                    const id = t.order[k];
+                    assert(id < count && !seen[id], `TLAS(${count}) bad order[${k}]=${id}`);
+                    seen[id] = 1;
+                    const ln = t.leafNode[k], ls = t.leafSide[k];
+                    assert(ln >= 0 && ln < t.nodeCount && (ls === 0 || ls === 1));
+                    const off = ln * 16 + ls * 8;
+                    const first = wWords[off + 3], cnt = wWords[off + 7];
+                    assert(cnt > 0 && k >= first && k < first + cnt, `TLAS(${count}) leaf link mismatch`);
+                    assert(t.nodes[off] <= minX[id] + 1e-5 && t.nodes[off + 4] >= maxX[id] - 1e-5);
+                    assert(t.nodes[off + 1] <= minY[id] + 1e-5 && t.nodes[off + 5] >= maxY[id] - 1e-5);
+                    assert(t.nodes[off + 2] <= minZ[id] + 1e-5 && t.nodes[off + 6] >= maxZ[id] - 1e-5);
+                }
+                assert.equal(t.parents[0], -1);
+                for (let n = 1; n < t.nodeCount; n++) {
+                    const p = t.parents[n], side = t.childSide[n];
+                    assert(p >= 0 && p < t.nodeCount && (side === 0 || side === 1));
+                    assert.equal(wWords[p * 16 + side * 8 + 3], n);
+                    assert.equal(wWords[p * 16 + side * 8 + 7], 0);
+                }
+            }
+            if (count === 4000) results.push({ name: 'BVH TLAS (4k instances)', jsMs: bJs.ms, wasmMs: bWasm.ms });
+        }
+    }
+
+    // =========================================================================
+    // 3. Radiance HDR RGBE Decoder + Env Float16 & 2D CDF Packer
+    // =========================================================================
+    {
+        const W = 512, H = 256;
+        const rleBytes = makeSyntheticRGBE(W, H, true);
+        const rawBytes = makeSyntheticRGBE(64, 32, false);
+        assertBitExact(core.decodeRGBE(rawBytes).data, refs.jsDecodeRGBE(rawBytes).data, 'RGBE raw');
+        const bDecJs = bench(() => refs.jsDecodeRGBE(rleBytes));
+        const bDecWasm = bench(() => core.decodeRGBE(rleBytes));
+        assert.equal(bDecWasm.res.width, W);
+        assert.equal(bDecWasm.res.height, H);
+        assertBitExact(bDecWasm.res.data, bDecJs.res.data, 'RGBE RLE 512x256');
+        assert.throws(() => core.decodeRGBE(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])), /Invalid RGBE/);
+        results.push({ name: 'HDR RGBE Decode (512x256)', jsMs: bDecJs.ms, wasmMs: bDecWasm.ms });
+
+        const jsPackEnv = (floatData, w, h) => {
+            const half = new Uint16Array(w * h * 4);
+            const marginal = new Float32Array(h);
+            const conditional = new Float32Array(h * w);
+            let totalWeight = 0;
+            for (let y = 0; y < h; y++) {
+                const sinT = Math.max(1e-4, Math.sin((y + 0.5) * Math.PI / h));
+                let rowSum = 0;
+                for (let x = 0; x < w; x++) {
+                    const at = (y * w + x) * 4;
+                    const r = floatData[at], g = floatData[at + 1], b = floatData[at + 2];
+                    half[at] = refs.jsF32ToF16(r); half[at + 1] = refs.jsF32ToF16(g); half[at + 2] = refs.jsF32ToF16(b); half[at + 3] = 0x3c00;
+                    const wt = Math.max(1e-4, (0.2126 * r + 0.7152 * g + 0.0722 * b)) * sinT;
+                    rowSum += wt;
+                    conditional[y * w + x] = rowSum;
+                }
+                if (rowSum > 0) {
+                    const inv = 1 / rowSum;
+                    for (let x = 0; x < w; x++) conditional[y * w + x] *= inv;
+                    conditional[y * w + w - 1] = 1;
+                }
+                totalWeight += rowSum;
+                marginal[y] = totalWeight;
+            }
+            if (totalWeight > 0) {
+                const inv = 1 / totalWeight;
+                for (let y = 0; y < h; y++) marginal[y] *= inv;
+                marginal[h - 1] = 1;
+            }
+            const cdf = new Float32Array((h + h * w + 3) & ~3);
+            cdf.set(marginal, 0);
+            cdf.set(conditional, h);
+            return { half, cdf, totalWeight };
+        };
+        const bPackJs = bench(() => jsPackEnv(bDecWasm.res.data, W, H));
+        const bPackWasm = bench(() => core.packEnvF16Cdf(bDecWasm.res.data, W, H));
+        assertBitExact(bPackWasm.res.half, bPackJs.res.half, 'Env Float16 pack');
+        assertCloseArray(bPackWasm.res.cdf, bPackJs.res.cdf, 1e-6, 'Env 2D CDF');
+        assert(Math.abs(bPackWasm.res.totalWeight - bPackJs.res.totalWeight) / bPackJs.res.totalWeight < 1e-12);
+        results.push({ name: 'Env Float16+CDF (512x256)', jsMs: bPackJs.ms, wasmMs: bPackWasm.ms });
+    }
+
+    // =========================================================================
+    // 4. XPBD/Verlet Spline Cage Physics + Higham Polar Handle Rotation
+    // =========================================================================
+    {
+        const makeSplineNode = (nx, ny) => {
+            const vertices = {}, segments = {}, masses = {};
+            for (let y = 0; y <= ny; y++) {
+                for (let x = 0; x <= nx; x++) {
+                    const id = `v_${x}_${y}`;
+                    vertices[id] = [x * 10, 100 - y * 10, Math.sin(x * 0.5) * 4];
+                    masses[id] = y === 0 ? 0 : 1.0;
+                }
+            }
+            let eId = 0;
+            for (let y = 0; y <= ny; y++) {
+                for (let x = 0; x <= nx; x++) {
+                    if (x < nx) segments[`e${eId++}`] = { a: `v_${x}_${y}`, b: `v_${x + 1}_${y}`, ha: [3, 0.5, 0.2], hb: [-3, -0.5, 0.2] };
+                    if (y < ny) segments[`e${eId++}`] = { a: `v_${x}_${y}`, b: `v_${x}_${y + 1}`, ha: [0.1, -3, 0.3], hb: [-0.1, 3, -0.3] };
+                }
+            }
+            return {
+                type: 'spline_patch',
+                nativeHash: 'phys_test',
+                splineData: { vertices, segments },
+                tags: [],
+                physics: {
+                    enabled: true, masses, defaultMass: 1, gravity: [500, -9810, -200],
+                    damping: 0.04, stiffness: 0.88, bendStiffness: 0.3, followStiffness: 0.05, substeps: 6,
+                    groundY: 20,
+                    colliders: [
+                        { type: 'sphere', center: [nx * 5, 55, 0], radius: 18 },
+                        { type: 'capsule', a: [20, 40, -10], b: [nx * 10 - 20, 40, 10], radius: 10 },
+                    ],
+                },
+            };
+        };
+
+        const nodeJs = makeSplineNode(16, 16);
+        const nodeWasm = makeSplineNode(16, 16);
+        // Build an identical physics state for WASM direct stepping
+        const vIds = Object.keys(nodeWasm.splineData.vertices);
+        const eIds = Object.keys(nodeWasm.splineData.segments);
+        const vCount = vIds.length, eCount = eIds.length;
+        const vMap = new Map(vIds.map((id, i) => [id, i]));
+        const restPos = new Float64Array(vCount * 3), pos = new Float64Array(vCount * 3), prevPos = new Float64Array(vCount * 3), vel = new Float64Array(vCount * 3), targetPos = new Float64Array(vCount * 3), invMass = new Float64Array(vCount);
+        for (let i = 0; i < vCount; i++) {
+            const p = nodeWasm.splineData.vertices[vIds[i]];
+            restPos[i * 3] = pos[i * 3] = prevPos[i * 3] = targetPos[i * 3] = p[0];
+            restPos[i * 3 + 1] = pos[i * 3 + 1] = prevPos[i * 3 + 1] = targetPos[i * 3 + 1] = p[1];
+            restPos[i * 3 + 2] = pos[i * 3 + 2] = prevPos[i * 3 + 2] = targetPos[i * 3 + 2] = p[2];
+            const m = nodeWasm.physics.masses[vIds[i]];
+            invMass[i] = m > 1e-9 ? 1 / m : 0;
+        }
+        const edges = new Int32Array(eCount * 2), restEdgeLen = new Float64Array(eCount), restHandles = new Float64Array(eCount * 6);
+        const adj = Array.from({ length: vCount }, () => []);
+        for (let i = 0; i < eCount; i++) {
+            const e = nodeWasm.splineData.segments[eIds[i]], ai = vMap.get(e.a), bi = vMap.get(e.b);
+            edges[i * 2] = ai; edges[i * 2 + 1] = bi;
+            restEdgeLen[i] = Math.hypot(restPos[bi * 3] - restPos[ai * 3], restPos[bi * 3 + 1] - restPos[ai * 3 + 1], restPos[bi * 3 + 2] - restPos[ai * 3 + 2]);
+            restHandles.set([...e.ha, ...e.hb], i * 6);
+            adj[ai].push(bi); adj[bi].push(ai);
+        }
+        const bendList = [], bendSeen = new Set();
+        for (let i = 0; i < vCount; i++) {
+            const nb = adj[i]; if (nb.length < 2) continue;
+            for (let a = 0; a < nb.length; a++) for (let b = a + 1; b < nb.length; b++) {
+                const u = nb[a], v = nb[b], lo = Math.min(u, v), hi = Math.max(u, v), key = lo * vCount + hi;
+                if (bendSeen.has(key)) continue; bendSeen.add(key);
+                const ax = restPos[u * 3] - restPos[i * 3], ay = restPos[u * 3 + 1] - restPos[i * 3 + 1], az = restPos[u * 3 + 2] - restPos[i * 3 + 2];
+                const bx = restPos[v * 3] - restPos[i * 3], by = restPos[v * 3 + 1] - restPos[i * 3 + 1], bz = restPos[v * 3 + 2] - restPos[i * 3 + 2];
+                const al = Math.hypot(ax, ay, az), bl = Math.hypot(bx, by, bz);
+                if (al > 1e-8 && bl > 1e-8 && (ax * bx + ay * by + az * bz) / (al * bl) < -0.25) {
+                    bendList.push(lo, hi, Math.hypot(restPos[hi * 3] - restPos[lo * 3], restPos[hi * 3 + 1] - restPos[lo * 3 + 1], restPos[hi * 3 + 2] - restPos[lo * 3 + 2]));
+                }
+            }
+        }
+        const bendCount = bendList.length / 3, bendPairs = new Int32Array(bendCount * 2), bendRestLen = new Float64Array(bendCount);
+        for (let i = 0; i < bendCount; i++) { bendPairs[i * 2] = bendList[i * 3]; bendPairs[i * 2 + 1] = bendList[i * 3 + 1]; bendRestLen[i] = bendList[i * 3 + 2]; }
+        const adjOffsets = new Uint32Array(vCount + 1);
+        let totA = 0; for (let i = 0; i < vCount; i++) { adjOffsets[i] = totA; totA += adj[i].length; } adjOffsets[vCount] = totA;
+        const adjData = new Uint32Array(totA);
+        for (let i = 0, at = 0; i < vCount; i++) for (const nb of adj[i]) adjData[at++] = nb;
+        const starPairsFlat = new Int32Array(vCount * 2).fill(-1);
+        for (let i = 0; i < vCount; i++) {
+            const nb = adj[i]; if (nb.length < 2) continue;
+            let bestA = 0, bestB = 1, bestArea = 0;
+            for (let a = 0; a < nb.length; a++) for (let b = a + 1; b < nb.length; b++) {
+                const u = nb[a], v = nb[b];
+                const ax = restPos[u * 3] - restPos[i * 3], ay = restPos[u * 3 + 1] - restPos[i * 3 + 1], az = restPos[u * 3 + 2] - restPos[i * 3 + 2];
+                const bx = restPos[v * 3] - restPos[i * 3], by = restPos[v * 3 + 1] - restPos[i * 3 + 1], bz = restPos[v * 3 + 2] - restPos[i * 3 + 2];
+                const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx, area = cx * cx + cy * cy + cz * cz;
+                if (area > bestArea) { bestArea = area; bestA = u; bestB = v; }
+            }
+            if (bestArea > 1e-12) { starPairsFlat[i * 2] = bestA; starPairsFlat[i * 2 + 1] = bestB; }
+        }
+        const st = {
+            vCount, eCount, restPos, restHandles, restEdgeLen, pos, prevPos, vel, targetPos, invMass,
+            edges, bendPairs, bendRestLen, adjOffsets, adjData, starPairsFlat,
+            outPos: new Float32Array(vCount * 3), outHandles: new Float32Array(eCount * 6),
+        };
+
+        let lastJs, lastWasm;
+        const tJs0 = performance.now();
+        for (let s = 0; s < 30; s++) lastJs = refs.jsPhysics.stepNode(nodeJs, 1 / 60);
+        const jsMs = performance.now() - tJs0;
+
+        const tWasm0 = performance.now();
+        for (let s = 0; s < 30; s++) lastWasm = core.splinePhysicsStep(st, nodeWasm.physics, 1 / 60);
+        const wasmMs = performance.now() - tWasm0;
+
+        assert(Math.abs(lastWasm.kineticEnergy - lastJs.kineticEnergy) / Math.max(1, lastJs.kineticEnergy) < 1e-9,
+            `Physics KE diff: ${lastWasm.kineticEnergy} vs ${lastJs.kineticEnergy}`);
+        assert(Math.abs(lastWasm.maxDisplacement - lastJs.maxDisplacement) < 1e-6,
+            `Physics maxDisp diff: ${lastWasm.maxDisplacement} vs ${lastJs.maxDisplacement}`);
+        const jsOutPos = new Float32Array(vCount * 3), jsOutH = new Float32Array(eCount * 6);
+        for (let i = 0; i < vCount; i++) jsOutPos.set(nodeJs.splineData.vertices[vIds[i]], i * 3);
+        for (let i = 0; i < eCount; i++) { const e = nodeJs.splineData.segments[eIds[i]]; jsOutH.set([...e.ha, ...e.hb], i * 6); }
+        assertCloseArray(st.outPos, jsOutPos, 1e-4, 'Physics outPos (30 steps)');
+        assertCloseArray(st.outHandles, jsOutH, 1e-4, 'Physics outHandles (30 steps)');
+        results.push({ name: 'XPBD Physics (289v x 30 steps)', jsMs, wasmMs });
+    }
+
+    // =========================================================================
+    // 5. Polygon Soft Selection Geodesic Dijkstra & Mesh Delete Compaction
+    // =========================================================================
+    {
+        const grid = makeGridMesh(100, 100, 200); // 10,201 verts, 20,000 tris
+        const seeds = [5050, 2525];
+        const radius = 55.0;
+        const mat = [1.5, 0.2, 0, 0,  -0.1, 0.8, 0.3, 0,  0, -0.2, 1.2, 0,  10, 20, 30, 1];
+
+        const bSoftJs = bench(() => refs.jsPolygonKernel({ op: 'soft', vertices: grid.positions, indices: grid.indices, seeds, radius, matrix: mat }).weights);
+        const bSoftWasm = bench(() => core.softSelectionWeights(grid.positions, grid.indices, seeds, radius, mat));
+        assertCloseArray(bSoftWasm.res, bSoftJs.res, 1e-6, 'Soft Selection weights (matrix)');
+        const wNoMat = core.softSelectionWeights(grid.positions, grid.indices, seeds, radius, null);
+        const jNoMat = refs.jsPolygonKernel({ op: 'soft', vertices: grid.positions, indices: grid.indices, seeds, radius }).weights;
+        assertCloseArray(wNoMat, jNoMat, 1e-6, 'Soft Selection weights (identity)');
+        assert.throws(() => core.softSelectionWeights(grid.positions, grid.indices, seeds, -1, null), /positive radius/);
+        results.push({ name: 'Soft Selection Dijkstra (20k tris)', jsMs: bSoftJs.ms, wasmMs: bSoftWasm.ms });
+
+        // Mesh Delete (vertex / edge / polygon / unchanged) with UVs
+        const triCount = grid.indices.length / 3;
+        const uv = new Float32Array(triCount * 6);
+        for (let i = 0; i < uv.length; i++) uv[i] = (i % 97) / 97;
+
+        const remFaces = Array.from({ length: 3000 }, (_, i) => i * 5);
+        const bDelJs = bench(() => refs.jsPolygonKernel({ op: 'delete', mode: 'polygon', vertices: grid.positions, indices: grid.indices, uv, removeFaces: remFaces }));
+        const bDelWasm = bench(() => core.meshDelete(grid.positions, grid.indices, uv, 'polygon', remFaces));
+        assert.equal(bDelWasm.res.vertexCount, bDelJs.res.vertexCount);
+        assert.equal(bDelWasm.res.triangleCount, bDelJs.res.triangleCount);
+        assertBitExact(bDelWasm.res.vertices, bDelJs.res.vertices, 'MeshDelete polygon vertices');
+        assertBitExact(bDelWasm.res.indices, bDelJs.res.indices, 'MeshDelete polygon indices');
+        assertBitExact(bDelWasm.res.uv, bDelJs.res.uv, 'MeshDelete polygon uv');
+        assertBitExact(bDelWasm.res.sourceFaces, bDelJs.res.sourceFaces, 'MeshDelete polygon sourceFaces');
+        results.push({ name: 'Mesh Delete Compact (20k tris)', jsMs: bDelJs.ms, wasmMs: bDelWasm.ms });
+
+        // Vertex mode + Edge mode + Unchanged no-op
+        const remVerts = [0, 1, 5050, 5051, 9999];
+        const dvJs = refs.jsPolygonKernel({ op: 'delete', mode: 'vertex', vertices: grid.positions, indices: grid.indices, uv, removeVertices: remVerts });
+        const dvWasm = core.meshDelete(grid.positions, grid.indices, uv, 'vertex', remVerts);
+        assertBitExact(dvWasm.indices, dvJs.indices, 'MeshDelete vertex indices');
+        assertBitExact(dvWasm.sourceFaces, dvJs.sourceFaces, 'MeshDelete vertex sourceFaces');
+
+        const remEdgeStrs = ['0:1', '5050:5051', '5050:5151'];
+        const remEdgeFlat = Uint32Array.from([0, 1, 5050, 5051, 5050, 5151]);
+        const deJs = refs.jsPolygonKernel({ op: 'delete', mode: 'edge', vertices: grid.positions, indices: grid.indices, uv, removeEdges: remEdgeStrs });
+        const deWasm = core.meshDelete(grid.positions, grid.indices, uv, 'edge', remEdgeFlat);
+        assertBitExact(deWasm.indices, deJs.indices, 'MeshDelete edge indices');
+        assertBitExact(deWasm.sourceFaces, deJs.sourceFaces, 'MeshDelete edge sourceFaces');
+
+        const dNoop = core.meshDelete(grid.positions, grid.indices, uv, 'polygon', []);
+        assert.equal(dNoop.triangleCount, triCount);
+        assert.equal(dNoop.vertexCount, grid.positions.length / 3);
+    }
+
+    // =========================================================================
+    // 6. Surface Cloner CDF Area Weighting & LCG Sampling
+    // =========================================================================
+    {
+        const grid = makeGridMesh(100, 100, 100); // 20k tris
+        const cols9 = [1.0, 0.1, 0.0,  -0.05, 0.85, 0.2,  0.0, -0.1, 0.75];
+        const jsAreas = (pos, idx, m) => {
+            const cum = new Float64Array(idx.length / 3);
+            let total = 0;
+            for (let i = 0; i < idx.length; i += 3) {
+                const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+                const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+                const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+                const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+                total += Math.hypot(m[0] * x + m[3] * y + m[6] * z, m[1] * x + m[4] * y + m[7] * z, m[2] * x + m[5] * y + m[8] * z);
+                cum[i / 3] = total;
+            }
+            return { total, cumulative: cum };
+        };
+        const jsSample = (pos, idx, cum, total, count, seedIn) => {
+            let seed = seedIn >>> 0;
+            const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+            const out = new Float64Array(count * 6);
+            for (let i = 0; i < count; i++) {
+                const area = rand() * total;
+                let lo = 0, hi = cum.length - 1;
+                while (lo < hi) { const mid = (lo + hi) >>> 1; if (cum[mid] <= area) lo = mid + 1; else hi = mid; }
+                const a = idx[lo * 3] * 3, b = idx[lo * 3 + 1] * 3, c = idx[lo * 3 + 2] * 3, u = Math.sqrt(rand()), v = rand();
+                const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+                const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+                const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz);
+                for (let k = 0; k < 3; k++) {
+                    out[i * 6 + k] = pos[a + k] * (1 - u) + pos[b + k] * u * (1 - v) + pos[c + k] * u * v;
+                }
+                out[i * 6 + 3] = nx / l; out[i * 6 + 4] = ny / l; out[i * 6 + 5] = nz / l;
+            }
+            return out;
+        };
+        const aJs = jsAreas(grid.positions, grid.indices, cols9);
+        const aWasm = core.surfaceSampleAreas(grid.positions, grid.indices, cols9);
+        assert(Math.abs(aWasm.total - aJs.total) / aJs.total < 1e-13);
+        assertCloseArray(aWasm.cumulative, aJs.cumulative, 1e-9, 'Surface Cloner CDF');
+
+        const bSampJs = bench(() => jsSample(grid.positions, grid.indices, aJs.cumulative, aJs.total, 50000, 42));
+        const bSampWasm = bench(() => core.surfaceSamplePoints(grid.positions, grid.indices, aWasm.cumulative, aWasm.total, 50000, 42));
+        assertCloseArray(bSampWasm.res, bSampJs.res, 1e-11, 'Surface Cloner 50k samples');
+        // Prefix stability: first 100 samples of 50k == 100-sample run
+        const s100 = core.surfaceSamplePoints(grid.positions, grid.indices, aWasm.cumulative, aWasm.total, 100, 42);
+        assertBitExact(s100, bSampWasm.res.subarray(0, 600), 'Surface Cloner prefix stability');
+        results.push({ name: 'Surface Cloner (50k samples)', jsMs: bSampJs.ms, wasmMs: bSampWasm.ms });
+    }
+
+    // =========================================================================
+    // 7. FastPatch Unique-Edge & Wire-Mask Packer
+    // =========================================================================
+    {
+        const grid = makeGridMesh(160, 160, 100); // 51,200 tris
+        const nx = 160, ny = 160;
+        const cagePairs = [], cageRefs = [];
+        const cageMap = new Map();
+        const pairKey = (a, b) => a < b ? a * 67108864 + b : b * 67108864 + a;
+        let eid = 0;
+        for (let x = 0; x < nx; x++) {
+            const a = x, b = x + 1;
+            cagePairs.push(a, b); cageRefs.push(eid, x); cageMap.set(pairKey(a, b), [eid, x]);
+        }
+        eid++;
+        for (let y = 0; y < ny; y++) {
+            const a = y * (nx + 1), b = (y + 1) * (nx + 1);
+            cagePairs.push(a, b); cageRefs.push(eid, y); cageMap.set(pairKey(a, b), [eid, y]);
+        }
+        const pairsU32 = Uint32Array.from(cagePairs), refsU32 = Uint32Array.from(cageRefs);
+
+        const jsPack = (indices) => {
+            const triangleCount = indices.length / 3;
+            const edgeIndexMap = new Map(), linesList = [], triWireFlags = new Uint32Array(triangleCount);
+            for (let f = 0; f < triangleCount; f++) {
+                const a = indices[f * 3], b = indices[f * 3 + 1], c = indices[f * 3 + 2];
+                const k0 = pairKey(b, c), k1 = pairKey(c, a), k2 = pairKey(a, b);
+                let mask = 0;
+                if (cageMap.has(k0)) mask |= 1;
+                if (cageMap.has(k1)) mask |= 2;
+                if (cageMap.has(k2)) mask |= 4;
+                triWireFlags[f] = mask;
+                for (const [u, v, k] of [[b, c, k0], [c, a, k1], [a, b, k2]]) {
+                    if (!edgeIndexMap.has(k)) { edgeIndexMap.set(k, linesList.length / 2); linesList.push(u < v ? u : v, u < v ? v : u); }
+                }
+            }
+            const uniqueEdges = linesList.length / 2, blocks = Math.ceil(uniqueEdges / 32);
+            const wireMasks = new Uint32Array(1 + triangleCount + blocks * 2), cageLineIndices = [], cageSubEdges = [];
+            wireMasks[0] = 1; wireMasks.set(triWireFlags, 1);
+            for (let e = 0; e < uniqueEdges; e++) {
+                const a = linesList[e * 2], b = linesList[e * 2 + 1], ref = cageMap.get(pairKey(a, b));
+                if (ref) { wireMasks[1 + triangleCount + (e >> 5)] |= 1 << (e & 31); cageLineIndices.push(e * 2, e * 2 + 1); cageSubEdges.push(e, ref[0], ref[1]); }
+            }
+            const lineStream = new Uint32Array(5 + cageLineIndices.length);
+            lineStream[0] = cageLineIndices.length; lineStream[1] = 1; lineStream.set(cageLineIndices, 5);
+            return { uniqueEdges, lines: Uint32Array.from(linesList), triWireFlags, wireMasks, lineStream, cageSubEdges: Uint32Array.from(cageSubEdges) };
+        };
+
+        const bJs = bench(() => jsPack(grid.indices));
+        const bWasm = bench(() => core.fastPatchWirePack(grid.indices, pairsU32, refsU32));
+        assert.equal(bWasm.res.uniqueEdges, bJs.res.uniqueEdges);
+        assertBitExact(bWasm.res.lines, bJs.res.lines, 'FastPatch lines');
+        assertBitExact(bWasm.res.triWireFlags, bJs.res.triWireFlags, 'FastPatch triWireFlags');
+        assertBitExact(bWasm.res.wireMasks, bJs.res.wireMasks, 'FastPatch wireMasks');
+        assertBitExact(bWasm.res.lineStream, bJs.res.lineStream, 'FastPatch lineStream');
+        assertBitExact(bWasm.res.cageSubEdges, bJs.res.cageSubEdges, 'FastPatch cageSubEdges');
+        results.push({ name: 'FastPatch Wire Pack (51k tris)', jsMs: bJs.ms, wasmMs: bWasm.ms });
+    }
+
+    // =========================================================================
+    // 8. Mesh UV Unwrap (all 6 Web methods) & UV Stats
+    // =========================================================================
+    {
+        const grid = makeGridMesh(80, 80, 100); // 12,800 tris
+        const T = grid.indices.length / 3;
+        const makeLoops3D = (subset) => subset.map(f => {
+            const i0 = grid.indices[f * 3] * 3, i1 = grid.indices[f * 3 + 1] * 3, i2 = grid.indices[f * 3 + 2] * 3;
+            return [
+                [grid.positions[i0], grid.positions[i0 + 1], grid.positions[i0 + 2]],
+                [grid.positions[i1], grid.positions[i1 + 1], grid.positions[i1 + 2]],
+                [grid.positions[i2], grid.positions[i2 + 1], grid.positions[i2 + 2]],
+            ];
+        });
+        const allFaces = Array.from({ length: T }, (_, i) => i);
+        const subFaces = Array.from({ length: 500 }, (_, i) => i * 7);
+
+        for (const method of ['atlas', 'box', 'planar', 'cylindrical', 'spherical', 'grid']) {
+            const axis = method === 'planar' ? 'z' : method === 'cylindrical' ? 'x' : 'y';
+            const jRes = refs.jsUvProjectPoints3D(makeLoops3D(subFaces), method, axis, 0.015, 1.25);
+            const jFlat = new Float32Array(subFaces.length * 6);
+            for (let i = 0; i < subFaces.length; i++) {
+                jFlat[i * 6] = jRes[i][0][0]; jFlat[i * 6 + 1] = jRes[i][0][1];
+                jFlat[i * 6 + 2] = jRes[i][1][0]; jFlat[i * 6 + 3] = jRes[i][1][1];
+                jFlat[i * 6 + 4] = jRes[i][2][0]; jFlat[i * 6 + 5] = jRes[i][2][1];
+            }
+            const wFlat = core.uvUnwrapMesh(grid.positions, grid.indices, method, axis, 0.015, 1.25, subFaces);
+            if (method !== 'atlas') {
+                assertCloseArray(wFlat, jFlat, 1e-5, `UV unwrap (${method})`);
+            } else {
+                // On symmetric grids, equal-height rects can tie-break differently in shelf-pack;
+                // verify exact bounds, area, flipped, outOfRange, islandCount, and per-tri area preservation.
+                const jStatsA = refs.jsUvComputeStats(jRes);
+                const wStatsA = core.uvStats(wFlat, subFaces.length);
+                assert.equal(wStatsA.flippedCount, jStatsA.flippedCount, 'UV atlas flipped');
+                assert.equal(wStatsA.outOfUnitRangeCount, 0, 'UV atlas in [0,1]^2');
+                assert.equal(wStatsA.islandCount, jStatsA.islandCount, 'UV atlas islands');
+                assert(Math.abs(wStatsA.uvArea - jStatsA.uvArea) < 1e-5, `UV atlas area ${wStatsA.uvArea} vs ${jStatsA.uvArea}`);
+                // Also verify strict coordinate match on an asymmetric mesh with distinct triangle sizes
+                const asymPos = Float32Array.from([0,0,0, 10,0,0, 0,7,0,  0,0,0, 0,0,15, 4,11,0]);
+                const asymIdx = Uint32Array.from([0,1,2, 3,4,5]);
+                const aj = refs.jsUvProjectPoints3D([[[0,0,0],[10,0,0],[0,7,0]], [[0,0,0],[0,0,15],[4,11,0]]], 'atlas', 'y', 0.015, 1);
+                const ajFlat = Float32Array.from(aj.flat(2));
+                const awFlat = core.uvUnwrapMesh(asymPos, asymIdx, 'atlas', 'y', 0.015, 1, null);
+                assertCloseArray(awFlat, ajFlat, 1e-6, 'UV unwrap (atlas asymmetric)');
+            }
+
+            // Compare uvStats on unwrapped output
+            const jLoops = [];
+            for (let i = 0; i < subFaces.length; i++) {
+                const o = i * 6;
+                jLoops.push([[wFlat[o], wFlat[o + 1]], [wFlat[o + 2], wFlat[o + 3]], [wFlat[o + 4], wFlat[o + 5]]]);
+            }
+            const jsSt = refs.jsUvComputeStats(jLoops);
+            const wSt = core.uvStats(wFlat, subFaces.length);
+            assert.equal(wSt.flippedCount, jsSt.flippedCount, `UV stats flipped (${method})`);
+            assert.equal(wSt.outOfUnitRangeCount, jsSt.outOfUnitRangeCount, `UV stats outOfRange (${method})`);
+            assert.equal(wSt.islandCount, jsSt.islandCount, `UV stats islands (${method})`);
+            assert(Math.abs(wSt.uvArea - jsSt.uvArea) < 1e-5, `UV stats area (${method})`);
+            assertCloseArray(wSt.bounds.min, jsSt.bounds.min, 1e-6, `UV stats min (${method})`);
+            assertCloseArray(wSt.bounds.max, jsSt.bounds.max, 1e-6, `UV stats max (${method})`);
+        }
+
+        // Full 12.8k-tri atlas unwrap + stats benchmark
+        const bUvJs = bench(() => {
+            const proj = refs.jsUvProjectPoints3D(makeLoops3D(allFaces), 'atlas', 'y', 0.01, 1);
+            return refs.jsUvComputeStats(proj);
+        });
+        const bUvWasm = bench(() => {
+            const flat = core.uvUnwrapMesh(grid.positions, grid.indices, 'atlas', 'y', 0.01, 1, null);
+            return core.uvStats(flat, T);
+        });
+        assert.equal(bUvWasm.res.islandCount, bUvJs.res.islandCount);
+        results.push({ name: 'UV Atlas+Stats (12.8k tris)', jsMs: bUvJs.ms, wasmMs: bUvWasm.ms });
+    }
+
+    // =========================================================================
+    // 9. Zero-Copy Web-Contract PLY / VTK / OBJ Importers (ALL real fixtures!)
+    // =========================================================================
+    {
+        const plyDir = path.join(ROOT, 'tests/scenes/ply');
+        const plyFiles = fs.readdirSync(plyDir).filter(f => f.endsWith('.ply'));
+        let plyJsTotal = 0, plyWasmTotal = 0;
+        for (const f of plyFiles) {
+            const buf = fs.readFileSync(path.join(plyDir, f));
+            const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            const t0 = performance.now(); const j = refs.jsParsePLY(ab); plyJsTotal += performance.now() - t0;
+            const t1 = performance.now(); const w = core.parseMeshFormat('ply', buf); plyWasmTotal += performance.now() - t1;
+            assert.equal(w.vertexCount, j.vertexCount, `PLY ${f} vertexCount`);
+            assert.equal(w.triangleCount, j.triangleCount, `PLY ${f} triangleCount`);
+            assertBitExact(w.vertices, j.vertices, `PLY ${f} vertices`);
+            assertBitExact(w.indices, j.indices, `PLY ${f} indices`);
+        }
+        assert.throws(() => core.parseMeshFormat('ply', Buffer.from('bad\n')), /Missing PLY header|Invalid PLY/);
+        results.push({ name: `PLY Import (${plyFiles.length} fixtures)`, jsMs: plyJsTotal, wasmMs: plyWasmTotal });
+
+        const vtkDir = path.join(ROOT, 'tests/scenes/print-formats/vtk');
+        const vtkFiles = fs.readdirSync(vtkDir).filter(f => f.endsWith('.vtk'));
+        let vtkJsTotal = 0, vtkWasmTotal = 0;
+        for (const f of vtkFiles) {
+            const buf = fs.readFileSync(path.join(vtkDir, f));
+            const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            const t0 = performance.now(); const j = refs.jsParseVTK(ab); vtkJsTotal += performance.now() - t0;
+            const t1 = performance.now(); const w = core.parseMeshFormat('vtk', buf); vtkWasmTotal += performance.now() - t1;
+            assert.equal(w.vertexCount, j.vertexCount, `VTK ${f} vertexCount`);
+            assert.equal(w.triangleCount, j.triangleCount, `VTK ${f} triangleCount`);
+            assertBitExact(w.vertices, j.vertices, `VTK ${f} vertices`);
+            assertBitExact(w.indices, j.indices, `VTK ${f} indices`);
+        }
+        assert.throws(() => core.parseMeshFormat('vtk', Buffer.from('not vtk\n')), /Invalid VTK signature/);
+        results.push({ name: `VTK Import (${vtkFiles.length} fixtures)`, jsMs: vtkJsTotal, wasmMs: vtkWasmTotal });
+
+        const objDir = path.join(ROOT, 'tests/scenes/obj-import');
+        const objFiles = fs.readdirSync(objDir).filter(f => f.endsWith('.obj'));
+        let objJsTotal = 0, objWasmTotal = 0;
+        for (const f of objFiles) {
+            const buf = fs.readFileSync(path.join(objDir, f));
+            const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            const t0 = performance.now(); const j = refs.jsParseOBJ(ab); objJsTotal += performance.now() - t0;
+            const t1 = performance.now(); const w = core.parseMeshFormat('obj', buf); objWasmTotal += performance.now() - t1;
+            assert.equal(w.vertexCount, j.vertexCount, `OBJ ${f} vertexCount`);
+            assert.equal(w.triangleCount, j.triangleCount, `OBJ ${f} triangleCount`);
+            assertBitExact(w.vertices, j.vertices, `OBJ ${f} vertices`);
+            assertBitExact(w.indices, j.indices, `OBJ ${f} indices`);
+            if (j.uv) {
+                assert(w.uv, `OBJ ${f} missing uv`);
+                assertBitExact(w.uv, j.uv, `OBJ ${f} uv`);
+            } else {
+                assert.equal(w.uv, null, `OBJ ${f} unexpected uv`);
+            }
+            assert.deepEqual(w.mtllibs, j.mtllibs, `OBJ ${f} mtllibs`);
+            assert.deepEqual(w.ranges, j.ranges, `OBJ ${f} ranges`);
+        }
+        // Synthetic OBJ with backslash line continuation + mtllib + lazy UV backfill
+        const trickyObj = Buffer.from('mtllib test mat.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nusemtl wood\nf 1 2 3\nvt 0.25 0.75\nusemtl metal\nf 1 \\\n3/1 4\n', 'utf8');
+        const tj = refs.jsParseOBJ(trickyObj.buffer.slice(trickyObj.byteOffset, trickyObj.byteOffset + trickyObj.byteLength));
+        const tw = core.parseMeshFormat('obj', trickyObj);
+        assertBitExact(tw.vertices, tj.vertices, 'OBJ tricky vertices');
+        assertBitExact(tw.indices, tj.indices, 'OBJ tricky indices');
+        assertBitExact(tw.uv, tj.uv, 'OBJ tricky uv');
+        assert.deepEqual(tw.mtllibs, tj.mtllibs, 'OBJ tricky mtllibs');
+        assert.deepEqual(tw.ranges, tj.ranges, 'OBJ tricky ranges');
+        assert.throws(() => core.parseMeshFormat('obj', Buffer.from('# empty\n')), /OBJ has no polygon faces/);
+        results.push({ name: `OBJ Import (${objFiles.length} fixtures)`, jsMs: objJsTotal, wasmMs: objWasmTotal });
+    }
+
+    // =========================================================================
+    // 10. Memory Stability (50x repeated calls -> 0 bytes WASM memory growth)
+    // =========================================================================
+    {
+        const box = makeClosedBoxMesh(10);
+        const packed = new Uint32Array(16);
+        for (let i = 0; i < 8; i++) { packed[i * 2] = i; packed[i * 2 + 1] = i; }
+        const rgbe = makeSyntheticRGBE(64, 32, true);
+        const hdr = core.decodeRGBE(rgbe);
+        const plyBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/ply/tet.ply'));
+        const objBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/obj-import/box.obj'));
+        const vtkBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/print-formats/vtk/polyEx.vtk'));
+        const runAllOnce = () => {
+            core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
+            core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
+            core.decodeRGBE(rgbe);
+            core.packEnvF16Cdf(hdr.data, 64, 32);
+            core.softSelectionWeights(box.positions, box.indices, [0], 15, null);
+            core.meshDelete(box.positions, box.indices, null, 'polygon', [0]);
+            const a = core.surfaceSampleAreas(box.positions, box.indices, [1,0,0, 0,1,0, 0,0,1]);
+            core.surfaceSamplePoints(box.positions, box.indices, a.cumulative, a.total, 64, 7);
+            core.fastPatchWirePack(box.indices, Uint32Array.of(0, 1), Uint32Array.of(0, 0));
+            const u = core.uvUnwrapMesh(box.positions, box.indices, 'atlas', 'y', 0.01, 1, null);
+            core.uvStats(u, 12);
+            core.parseMeshFormat('ply', plyBuf);
+            core.parseMeshFormat('vtk', vtkBuf);
+            core.parseMeshFormat('obj', objBuf);
+        };
+        for (let i = 0; i < 5; i++) runAllOnce();
+        const memBefore = core.diagnostics().memoryBytes;
+        for (let i = 0; i < 50; i++) runAllOnce();
+        const memAfter = core.diagnostics().memoryBytes;
+        assert.equal(memAfter, memBefore, `WASM linear memory grew: ${memBefore} -> ${memAfter}`);
+        console.log(`Memory stability (50x all 9 kernels): ${(memAfter / (1024 * 1024)).toFixed(1)} MiB (0 bytes growth)`);
+    }
+
+    console.log('\n=== Web CPU-JS -> C++23 WASM Parity & Speedup Summary ===');
+    for (const r of results) {
+        const sp = r.jsMs / Math.max(0.001, r.wasmMs);
+        console.log(`${r.name.padEnd(36)} | JS: ${r.jsMs.toFixed(2).padStart(7)} ms | WASM: ${r.wasmMs.toFixed(2).padStart(7)} ms | ${sp.toFixed(2)}x`);
+    }
+    console.log('\nDiagnostics stats:', JSON.stringify(core.diagnostics().stats));
+    console.log(JSON.stringify({ pass: true, subsystems: results.length, results }, null, 2));
+}
+
+main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});

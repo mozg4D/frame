@@ -88,7 +88,112 @@ struct alignas(8) WasmFlatSceneHeader {
     float    boundsMax[3];
 };
 
-// Internal shared helpers between wasm_geometry_api.cpp and wasm_core_io_api.cpp
+// Path Tracer 2-level Child-Pair BVH2 BLAS result
+struct alignas(8) WasmBlasHeader {
+    uint32_t nodeCount;
+    uint32_t triCount;
+    uint32_t isClosed;      // 0 or 1
+    uint32_t nodesPtr;      // f32[nodeCount * 16]
+    uint32_t triGeomPtr;    // f32[triCount * 12]
+    uint32_t triShadingPtr; // u32[triCount * 4]
+    float    boundsMin[3];
+    float    boundsMax[3];
+};
+static_assert(sizeof(WasmBlasHeader) == 48);
+
+// Path Tracer 2-level Child-Pair BVH2 TLAS result (with refit links)
+struct alignas(8) WasmTlasHeader {
+    uint32_t nodeCount;
+    uint32_t count;
+    uint32_t nodesPtr;     // f32[nodeCount * 16]
+    uint32_t orderPtr;     // u32[count]
+    uint32_t parentsPtr;   // i32[nodeCount]
+    uint32_t childSidePtr; // u8[nodeCount]
+    uint32_t leafNodePtr;  // i32[count]
+    uint32_t leafSidePtr;  // u8[count]
+};
+static_assert(sizeof(WasmTlasHeader) == 32);
+
+// XPBD/Verlet Spline Cage Physics step descriptor
+struct alignas(8) WasmPhysicsStepDesc {
+    uint32_t vCount;
+    uint32_t eCount;
+    uint32_t bendCount;
+    uint32_t adjDataCount;
+    uint32_t colliderCount;
+    uint32_t posPtr;          // f64[3 * vCount] (in/out)
+    uint32_t prevPosPtr;      // f64[3 * vCount] (in/out)
+    uint32_t velPtr;          // f64[3 * vCount] (in/out)
+    uint32_t restPosPtr;      // f64[3 * vCount] (in)
+    uint32_t targetPosPtr;    // f64[3 * vCount] (in)
+    uint32_t invMassPtr;      // f64[vCount] (in)
+    uint32_t edgesPtr;        // i32[2 * eCount] (in)
+    uint32_t restEdgeLenPtr;  // f64[eCount] (in)
+    uint32_t restHandlesPtr;  // f64[6 * eCount] (in)
+    uint32_t bendPairsPtr;    // i32[2 * bendCount] (in)
+    uint32_t bendRestLenPtr;  // f64[bendCount] (in)
+    uint32_t adjOffsetsPtr;   // u32[vCount + 1] (in)
+    uint32_t adjDataPtr;      // u32[adjDataCount] (in)
+    uint32_t starPairsPtr;    // i32[2 * vCount] (in, -1 if none)
+    uint32_t collidersPtr;    // f64[8 * colliderCount] (in)
+    uint32_t outPosPtr;       // f32[3 * vCount] (out)
+    uint32_t outHandlesPtr;   // f32[6 * eCount] (out)
+    uint32_t outStatsPtr;     // f64[2] (out: [kineticEnergy, maxDisp])
+    uint32_t substeps;
+    uint32_t hasGroundY;
+    uint32_t pad;
+    double   dt;
+    double   gravity[3];
+    double   damping;
+    double   stiffness;
+    double   bendStiffness;
+    double   followStiffness;
+    double   groundY;
+};
+static_assert(sizeof(WasmPhysicsStepDesc) == 176);
+
+// Polygon mesh delete + compaction result
+struct alignas(8) WasmDeleteResultHeader {
+    uint32_t vertexCount;
+    uint32_t triCount;
+    uint32_t unchanged;      // 1 if no triangles were removed
+    uint32_t verticesPtr;    // f32[vertexCount * 3]
+    uint32_t indicesPtr;     // u32[triCount * 3]
+    uint32_t uvPtr;          // f32[triCount * 6] (0 if no input uv)
+    uint32_t sourceFacesPtr; // i32[triCount]
+    uint32_t pad;
+};
+static_assert(sizeof(WasmDeleteResultHeader) == 32);
+
+// FastPatch unique-edge / wire-mask / line-stream pack result
+struct alignas(8) WasmFastPatchWireHeader {
+    uint32_t uniqueEdges;
+    uint32_t triCount;
+    uint32_t wireMasksLen;
+    uint32_t lineStreamLen;
+    uint32_t cageSubEdgeCount;
+    uint32_t linesPtr;         // u32[uniqueEdges * 2]
+    uint32_t triWireFlagsPtr;  // u32[triCount]
+    uint32_t wireMasksPtr;     // u32[wireMasksLen]
+    uint32_t lineStreamPtr;    // u32[lineStreamLen]
+    uint32_t cageSubEdgesPtr;  // u32[cageSubEdgeCount * 3] = (edgeIdx, eid, k)
+};
+static_assert(sizeof(WasmFastPatchWireHeader) == 40);
+
+// Zero-copy Web-contract mesh importer result (PLY / VTK / OBJ)
+struct alignas(8) WasmParsedMeshHeader {
+    uint32_t vertexCount;
+    uint32_t triCount;
+    uint32_t verticesPtr;   // f32[vertexCount * 3]
+    uint32_t indicesPtr;    // u32[triCount * 3]
+    uint32_t uvPtr;         // f32[triCount * 6] (0 if no UV)
+    uint32_t metaJsonPtr;   // utf8 JSON string for OBJ {mtllibs, ranges} (0 if absent)
+    uint32_t metaJsonLen;
+    uint32_t pad;
+};
+static_assert(sizeof(WasmParsedMeshHeader) == 32);
+
+// Internal shared helpers between wasm_geometry_api.cpp, wasm_core_io_api.cpp and wasm_web_accel_api.cpp
 void setLastError(std::string msg);
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
 
