@@ -492,6 +492,7 @@ public:
     EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
     void     refreshLastCreateUndoSnapshot(EntityId id);
     void     destroyEntity(EntityId id);
+    void     destroyEntitiesBatch(std::span<const EntityId> ids);
     bool     isAlive(EntityId id) const { return handles_.isAlive(id); }
 
     u32 count() const { return static_cast<u32>(entityIds_.size()); }
@@ -775,12 +776,13 @@ public:
     const std::vector<u8>&               flags() const { return flags_; }
     const std::vector<std::string>&      names() const { return names_; }
 
-    EntityId              selectedEntity() const { return primarySelected_; }
-    EntityId              hoveredEntity() const { return hovered_; }
-    std::vector<EntityId> selectedEntities() const;
-    std::vector<EntityId> selectedRoots() const; // Excludes entities whose ancestor is also selected
-    u32                   selectedCount() const { return selectedCount_; }
-    u64                   selectionRevision() const { return selectionRevision_; }
+    EntityId                     selectedEntity() const { return primarySelected_; }
+    EntityId                     hoveredEntity() const { return hovered_; }
+    std::vector<EntityId>        selectedEntities() const;
+    std::vector<EntityId>        selectedRoots() const; // Excludes entities whose ancestor is also selected
+    const std::vector<EntityId>& selectedRootsCached() const;
+    u32                          selectedCount() const { return selectedCount_; }
+    u64                          selectionRevision() const { return selectionRevision_; }
 
     bool                  hasCameras() const { return !cameraParams_.empty(); }
     EntityId              firstEnabledCamera() const;
@@ -986,6 +988,9 @@ private:
     u32      selectedCount_   = 0;
     std::vector<EntityId> selectedList_;
     u64      selectionRevision_ = 1;
+    mutable std::vector<EntityId> selectedRootsCache_;
+    mutable u64                   selectedRootsCacheSelRev_    = 0;
+    mutable u64                   selectedRootsCacheStructRev_ = 0;
 
     ActiveSymmetryOccurrence         activeSymOcc_{};
     std::vector<EvaluatedOccurrence> lastEvaluatedOccurrences_;

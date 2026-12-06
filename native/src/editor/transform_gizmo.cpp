@@ -295,14 +295,38 @@ std::array<f64, 3> TransformGizmo::computeReflectionSigns(Vec3d pivotWorld, cons
 }
 
 bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld, Mat4d& outBasis) const {
-    if (scene.selectedCount() == 0) return false;
+    if (scene.selectedCount() == 0) {
+        cachedFrameValid_ = false;
+        return false;
+    }
 
     const EntityId primary = scene.selectedEntity();
-    if (!primary.isValid() || !scene.isAlive(primary)) return false;
+    if (!primary.isValid() || !scene.isAlive(primary)) {
+        cachedFrameValid_ = false;
+        return false;
+    }
+
+    const auto& symOcc = scene.activeSymmetryOccurrence();
+    const u64 selRev    = scene.selectionRevision();
+    const u64 structRev = scene.structureRevision();
+    const u64 transRev  = scene.transformRevision();
+    if (cachedFrameValid_ &&
+        cachedFrameSelRev_    == selRev &&
+        cachedFrameStructRev_ == structRev &&
+        cachedFrameTransRev_  == transRev &&
+        cachedFrameSpace_     == coordSpace_ &&
+        cachedFramePivotEdit_ == pivotEdit_ &&
+        cachedFrameSelCount_  == scene.selectedCount() &&
+        cachedFramePrimary_   == primary &&
+        cachedFrameSymActive_ == symOcc.active &&
+        cachedFrameSymSource_ == symOcc.sourceId) {
+        outPivotWorld = cachedFramePivot_;
+        outBasis      = cachedFrameBasis_;
+        return true;
+    }
 
     const u32 pSlot = scene.toDense(primary);
     Mat4d primaryWorld = scene.worldTransforms()[pSlot];
-    const auto& symOcc = scene.activeSymmetryOccurrence();
     if (scene.selectedCount() == 1 && symOcc.active && symOcc.sourceId == primary) {
         primaryWorld = Mat4d::mulAffine(symOcc.sourceToOcc, primaryWorld);
     }
@@ -312,11 +336,13 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
     if (scene.selectedCount() == 1) {
         outPivotWorld = primaryPivotWorld.translationVec();
     } else {
-        const auto roots = scene.selectedRoots();
+        const auto& roots = scene.selectedRootsCached();
+        const auto& worlds = scene.worldTransforms();
+        const auto& pivots = scene.localPivots();
         Vec3d sum{0.0, 0.0, 0.0};
         for (EntityId id : roots) {
             const u32 s = scene.toDense(id);
-            const Mat4d pw = Mat4d::mulAffine(scene.worldTransforms()[s], scene.localPivots()[s]);
+            const Mat4d pw = Mat4d::mulAffine(worlds[s], pivots[s]);
             sum = sum + pw.translationVec();
         }
         outPivotWorld = roots.empty() ? primaryPivotWorld.translationVec()
@@ -328,6 +354,19 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
     } else {
         outBasis = Mat4d::identity();
     }
+
+    cachedFrameSelRev_    = selRev;
+    cachedFrameStructRev_ = structRev;
+    cachedFrameTransRev_  = transRev;
+    cachedFrameSpace_     = coordSpace_;
+    cachedFramePivotEdit_ = pivotEdit_;
+    cachedFrameSelCount_  = scene.selectedCount();
+    cachedFramePrimary_   = primary;
+    cachedFrameSymActive_ = symOcc.active;
+    cachedFrameSymSource_ = symOcc.sourceId;
+    cachedFramePivot_     = outPivotWorld;
+    cachedFrameBasis_     = outBasis;
+    cachedFrameValid_     = true;
     return true;
 }
 

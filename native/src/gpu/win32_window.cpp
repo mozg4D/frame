@@ -12,6 +12,126 @@ namespace frame::gpu {
 namespace {
 constexpr wchar_t kWindowClassName[] = L"FrameNativeWindowClass";
 bool gClassRegistered = false;
+
+bool isModifierVirtualKey(u32 vk) {
+    switch (vk) {
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_CAPITAL:
+    case VK_NUMLOCK:
+    case VK_SCROLL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Map physical IBM/AT Set-1 hardware scan code to canonical US-QWERTY virtual key so
+// shortcuts (Ctrl+A/Z/Y/C/V/D/G/S/O/N/M/E, W/Q/S/P/L/I/H/R/T/U/K/Z/1..0/Del/etc.)
+// work identically regardless of active OS keyboard layout (Russian, German, French, IME, etc.).
+// Falls back to wParam when scan code is absent (e.g. synthetic PostMessage events).
+u32 canonicalVirtualKey(WPARAM wp, LPARAM lp) {
+    const UINT scan = (static_cast<UINT>(lp) >> 16) & 0xFFu;
+    const bool ext  = (lp & (1LL << 24)) != 0;
+    if (scan == 0u) return static_cast<u32>(wp);
+
+    if (ext) {
+        switch (scan) {
+        case 0x1C: return VK_RETURN; // Numpad Enter
+        case 0x35: return VK_DIVIDE; // Numpad /
+        case 0x47: return VK_HOME;
+        case 0x48: return VK_UP;
+        case 0x49: return VK_PRIOR;
+        case 0x4B: return VK_LEFT;
+        case 0x4D: return VK_RIGHT;
+        case 0x4F: return VK_END;
+        case 0x50: return VK_DOWN;
+        case 0x51: return VK_NEXT;
+        case 0x52: return VK_INSERT;
+        case 0x53: return VK_DELETE;
+        default:   return static_cast<u32>(wp);
+        }
+    }
+
+    switch (scan) {
+    case 0x01: return VK_ESCAPE;
+    case 0x02: return '1';
+    case 0x03: return '2';
+    case 0x04: return '3';
+    case 0x05: return '4';
+    case 0x06: return '5';
+    case 0x07: return '6';
+    case 0x08: return '7';
+    case 0x09: return '8';
+    case 0x0A: return '9';
+    case 0x0B: return '0';
+    case 0x0C: return VK_OEM_MINUS;
+    case 0x0D: return VK_OEM_PLUS;
+    case 0x0E: return VK_BACK;
+    case 0x0F: return VK_TAB;
+    case 0x10: return 'Q';
+    case 0x11: return 'W';
+    case 0x12: return 'E';
+    case 0x13: return 'R';
+    case 0x14: return 'T';
+    case 0x15: return 'Y';
+    case 0x16: return 'U';
+    case 0x17: return 'I';
+    case 0x18: return 'O';
+    case 0x19: return 'P';
+    case 0x1A: return VK_OEM_4;
+    case 0x1B: return VK_OEM_6;
+    case 0x1C: return VK_RETURN;
+    case 0x1E: return 'A';
+    case 0x1F: return 'S';
+    case 0x20: return 'D';
+    case 0x21: return 'F';
+    case 0x22: return 'G';
+    case 0x23: return 'H';
+    case 0x24: return 'J';
+    case 0x25: return 'K';
+    case 0x26: return 'L';
+    case 0x27: return VK_OEM_1;
+    case 0x28: return VK_OEM_7;
+    case 0x29: return VK_OEM_3;
+    case 0x2B: return VK_OEM_5;
+    case 0x2C: return 'Z';
+    case 0x2D: return 'X';
+    case 0x2E: return 'C';
+    case 0x2F: return 'V';
+    case 0x30: return 'B';
+    case 0x31: return 'N';
+    case 0x32: return 'M';
+    case 0x33: return VK_OEM_COMMA;
+    case 0x34: return VK_OEM_PERIOD;
+    case 0x35: return VK_OEM_2;
+    case 0x39: return VK_SPACE;
+    case 0x3B: return VK_F1;
+    case 0x3C: return VK_F2;
+    case 0x3D: return VK_F3;
+    case 0x3E: return VK_F4;
+    case 0x3F: return VK_F5;
+    case 0x40: return VK_F6;
+    case 0x41: return VK_F7;
+    case 0x42: return VK_F8;
+    case 0x43: return VK_F9;
+    case 0x44: return VK_F10;
+    case 0x4A: return VK_SUBTRACT;
+    case 0x4E: return VK_ADD;
+    case 0x57: return VK_F11;
+    case 0x58: return VK_F12;
+    default:   return static_cast<u32>(wp);
+    }
+}
 } // namespace
 
 void Win32Window::initProcessDpiAwareness() {
@@ -820,15 +940,18 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
+    case WM_SYSKEYDOWN: {
         input_.altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if ((lp & (1 << 30)) == 0 || wp == VK_BACK || wp == VK_DELETE || wp == VK_LEFT || wp == VK_RIGHT) {
-            input_.keyPressed = static_cast<u32>(wp);
+        const u32 vk = canonicalVirtualKey(wp, lp);
+        if (!isModifierVirtualKey(vk) &&
+            ((lp & (1LL << 30)) == 0 || vk == VK_BACK || vk == VK_DELETE || vk == VK_LEFT || vk == VK_RIGHT)) {
+            input_.keyPressed = vk;
         }
         if (msg == WM_SYSKEYDOWN && wp == VK_MENU) return 0; // Don't steal focus to system menu on Alt-orbit!
         break;
+    }
 
     case WM_CHAR: {
         const wchar_t wc = static_cast<wchar_t>(wp);
@@ -856,12 +979,16 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_KEYUP:
-    case WM_SYSKEYUP:
-        input_.altDown     = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        input_.ctrlDown    = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        input_.shiftDown   = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        input_.keyReleased = static_cast<u32>(wp);
+    case WM_SYSKEYUP: {
+        input_.altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const u32 vk = canonicalVirtualKey(wp, lp);
+        if (!isModifierVirtualKey(vk)) {
+            input_.keyReleased = vk;
+        }
         break;
+    }
 
     case WM_SETFOCUS:
         input_.focusGained = true;

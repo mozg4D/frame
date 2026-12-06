@@ -417,7 +417,7 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
                                        editor::GizmoDrawList& out) {
     if (alphaByte == 0u || scene.selectedCount() == 0u) return;
     const u32 paneH = static_cast<u32>(std::max(1.0f, paneRectPx.w - paneRectPx.y));
-    const auto roots = scene.selectedRoots();
+    const auto& roots = scene.selectedRootsCached();
     if (roots.empty()) return;
     constexpr size_t kMaxIndividualBoxes = 64u;
     if (roots.size() <= kMaxIndividualBoxes) {
@@ -428,19 +428,42 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
             }
         }
     } else {
-        // Bounded union box when hundreds/thousands of objects are selected (e.g. Ctrl+A on 500k scene)
-        Vec3d uLo{1e30, 1e30, 1e30}, uHi{-1e30, -1e30, -1e30};
-        bool any = false;
-        const size_t lim = std::min<size_t>(roots.size(), 4096u);
-        for (size_t i = 0; i < lim; ++i) {
-            Vec3d lo{}, hi{};
-            if (computeEntityTightWorldAabb(scene, assets, roots[i], cam, paneH, lo, hi)) {
-                uLo.x = std::min(uLo.x, lo.x); uLo.y = std::min(uLo.y, lo.y); uLo.z = std::min(uLo.z, lo.z);
-                uHi.x = std::max(uHi.x, hi.x); uHi.y = std::max(uHi.y, hi.y); uHi.z = std::max(uHi.z, hi.z);
+        // Cached union world AABB for large multi-selections (e.g. Ctrl+A on 500k scene):
+        // computed once per (selectionRevision, structureRevision, transformRevision) in O(N) using sphere bounds.
+        static u64   sUnionSelRev    = 0;
+        static u64   sUnionStructRev = 0;
+        static u64   sUnionTransRev  = 0;
+        static Vec3d sUnionLo{};
+        static Vec3d sUnionHi{};
+        static bool  sUnionValid     = false;
+
+        const u64 selRev    = scene.selectionRevision();
+        const u64 structRev = scene.structureRevision();
+        const u64 transRev  = scene.transformRevision();
+        if (!sUnionValid || sUnionSelRev != selRev || sUnionStructRev != structRev || sUnionTransRev != transRev) {
+            Vec3d uLo{1e30, 1e30, 1e30}, uHi{-1e30, -1e30, -1e30};
+            bool any = false;
+            const auto& worlds  = scene.worldTransforms();
+            const auto& spheres = scene.localSpheres();
+            for (EntityId rid : roots) {
+                const u32 slot = scene.toDense(rid);
+                if (slot >= worlds.size()) continue;
+                const Mat4d& w  = worlds[slot];
+                const auto&  ls = spheres[slot];
+                const Vec3d  wc = w.transformPoint({ls.x, ls.y, ls.z});
+                const f64    r  = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4);
+                uLo.x = std::min(uLo.x, wc.x - r); uLo.y = std::min(uLo.y, wc.y - r); uLo.z = std::min(uLo.z, wc.z - r);
+                uHi.x = std::max(uHi.x, wc.x + r); uHi.y = std::max(uHi.y, wc.y + r); uHi.z = std::max(uHi.z, wc.z + r);
                 any = true;
             }
+            sUnionSelRev    = selRev;
+            sUnionStructRev = structRev;
+            sUnionTransRev  = transRev;
+            sUnionLo        = uLo;
+            sUnionHi        = uHi;
+            sUnionValid     = any;
         }
-        if (any) appendProjectedBoundsFlashBox(uLo, uHi, cam, paneRectPx, uiScale, alphaByte, out);
+        if (sUnionValid) appendProjectedBoundsFlashBox(sUnionLo, sUnionHi, cam, paneRectPx, uiScale, alphaByte, out);
     }
 }
 
@@ -927,6 +950,7 @@ int main(int argc, char** argv) {
     u32  initialCount    = 500000;
     bool enableDebugGpu  = false;
     bool benchmarkMode   = false;
+    bool benchmarkOps    = false;
     bool staticCamera    = false;
     bool overviewCamera  = false;
     bool initialAutoLod  = false;
@@ -995,6 +1019,7 @@ int main(int argc, char** argv) {
         std::string_view arg(utf8Args[i]);
         if (arg == "--debug-gpu") enableDebugGpu = true;
         else if (arg == "--benchmark") benchmarkMode = true;
+        else if (arg == "--benchmark-ops") { benchmarkMode = true; benchmarkOps = true; }
         else if (arg == "--static-cam") staticCamera = true;
         else if (arg == "--overview") overviewCamera = true;
         else if (arg == "--lod") initialAutoLod = true;
@@ -4716,59 +4741,54 @@ int main(int argc, char** argv) {
                 gizmo.onPivotKeyUp(Clock::nowSeconds());
             }
 
-            if (in.ctrlDown && in.keyPressed == 'Z') {
+            const bool shortcutCtrl = in.ctrlDown && !in.altDown;
+            if (shortcutCtrl && in.keyPressed == 'Z') {
                 admitHistoryBarrier();
                 if (in.shiftDown) cmdBus.dispatch("history.redo");
                 else              cmdBus.dispatch("history.undo");
                 compTopoDirty = true;
-            } else if (in.ctrlDown && in.keyPressed == 'Y') {
+            } else if (shortcutCtrl && in.keyPressed == 'Y') {
                 admitHistoryBarrier();
                 cmdBus.dispatch("history.redo");
                 compTopoDirty = true;
-            } else if (in.ctrlDown && in.keyPressed == 'N') {
+            } else if (shortcutCtrl && in.keyPressed == 'N') {
                 cmdBus.dispatch("file.new");
-            } else if (in.ctrlDown && in.keyPressed == 'O') {
+            } else if (shortcutCtrl && in.keyPressed == 'O') {
                 std::filesystem::path chosen;
                 if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, false)) {
                     cmdBus.dispatch("file.open", {{"path", chosen.string()}});
                 }
-            } else if (in.ctrlDown && in.keyPressed == 'M') {
+            } else if (shortcutCtrl && in.keyPressed == 'M') {
                 std::filesystem::path chosen;
                 if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, true)) {
                     cmdBus.dispatch("file.merge", {{"path", chosen.string()}});
                 }
-            } else if (in.ctrlDown && in.keyPressed == 'S') {
+            } else if (shortcutCtrl && in.keyPressed == 'S') {
                 std::filesystem::path chosen;
                 const std::wstring defName = currentFilePath.empty() ? L"scene.hash" : currentFilePath.filename().wstring();
                 if (gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) {
                     cmdBus.dispatch("file.saveHash", {{"path", chosen.string()}});
                 }
-            } else if (in.ctrlDown && in.keyPressed == 'E') {
+            } else if (shortcutCtrl && in.keyPressed == 'E') {
                 std::filesystem::path chosen;
                 const std::wstring defName = currentFilePath.empty() ? L"scene.glb" : (currentFilePath.stem().wstring() + L".glb");
                 if (gpu::Win32Window::showExportSceneDialog(mainWin.hwnd(), chosen, defName)) {
                     cmdBus.dispatch("file.export", {{"path", chosen.string()}});
                 }
-            } else if (in.ctrlDown && in.keyPressed == 'G') {
+            } else if (shortcutCtrl && in.keyPressed == 'G') {
                 if (in.shiftDown) { auto r = cmdBus.dispatch("scene.ungroup"); statusBanner = r.message; }
                 else              { auto r = cmdBus.dispatch("scene.group", {{"ids", scene.selectedRoots()}}); statusBanner = r.message; }
-            } else if (in.ctrlDown && in.keyPressed == 'D') {
+            } else if (shortcutCtrl && in.keyPressed == 'D') {
                 auto r = cmdBus.dispatch("scene.duplicate", {{"ids", scene.selectedRoots()}});
                 statusBanner = r.message;
                 editorUi.scrollToSelected(scene);
-            } else if (in.ctrlDown && in.keyPressed == 'C') {
+            } else if (shortcutCtrl && in.keyPressed == 'C') {
                 auto r = cmdBus.dispatch("scene.copy");
                 statusBanner = r.message;
-            } else if (in.ctrlDown && in.keyPressed == 'A') {
-                std::vector<EntityId> allIds;
-                allIds.reserve(scene.count());
-                for (u32 si = 0; si < scene.count(); ++si) {
-                    const EntityId eid = scene.entityIds()[si];
-                    if (scene.isAlive(eid)) allIds.push_back(eid);
-                }
-                scene.setSelection(allIds);
-                statusBanner = "Selected " + std::to_string(allIds.size()) + " object(s)";
-            } else if (in.ctrlDown && in.keyPressed == 'V') {
+            } else if (shortcutCtrl && in.keyPressed == 'A') {
+                scene.setSelection(scene.entityIds());
+                statusBanner = "Selected " + std::to_string(scene.selectedCount()) + " object(s)";
+            } else if (shortcutCtrl && in.keyPressed == 'V') {
                 auto r = cmdBus.dispatch("scene.paste");
                 statusBanner = r.message;
                 editorUi.scrollToSelected(scene);
@@ -4866,8 +4886,10 @@ int main(int argc, char** argv) {
                         statusBanner = r.message;
                     }
                     break;
-                case VK_OEM_PLUS:  userUiScale = std::min(userUiScale + 0.125f, 2.0f); break;
-                case VK_OEM_MINUS: userUiScale = std::max(userUiScale - 0.125f, 0.75f); break;
+                case VK_OEM_PLUS:
+                case VK_ADD:       userUiScale = std::min(userUiScale + 0.125f, 2.0f); break;
+                case VK_OEM_MINUS:
+                case VK_SUBTRACT:  userUiScale = std::max(userUiScale - 0.125f, 0.75f); break;
                 case VK_ESCAPE:
                     if (editorUi.isContextMenuOpen()) {
                         editorUi.closeContextMenu();
@@ -7530,14 +7552,8 @@ int main(int argc, char** argv) {
             case 'L': gizmo.onPivotKeyDown(Clock::nowSeconds()); break;
             case VK_SPACE: dw.quadView = !dw.quadView; break;
             case 'A':
-                if (din.ctrlDown) {
-                    std::vector<EntityId> allIds;
-                    allIds.reserve(scene.count());
-                    for (u32 si = 0; si < scene.count(); ++si) {
-                        const EntityId eid = scene.entityIds()[si];
-                        if (scene.isAlive(eid)) allIds.push_back(eid);
-                    }
-                    scene.setSelection(allIds);
+                if (din.ctrlDown && !din.altDown) {
+                    scene.setSelection(scene.entityIds());
                 }
                 break;
             case VK_DELETE:
@@ -8369,6 +8385,46 @@ int main(int argc, char** argv) {
                             st.activeDenoiserLabel.c_str(), st.renderWidth, st.renderHeight,
                             st.outputWidth, st.outputHeight, st.accumulatedSpp,
                             streamline.caps().statusSummary.c_str());
+            }
+            if (benchmarkOps && scene.count() > 0u) {
+                const u32 origCount = scene.count();
+                const f64 tSel0 = Clock::nowMs();
+                scene.setSelection(scene.entityIds());
+                const f64 selectAllMs = Clock::nowMs() - tSel0;
+
+                std::vector<u32> opDirty;
+                const bool selFullUp = scene.syncGpuInstances(panes[activePaneIdx].cam.positionWorld(), jobs, cpuInstances, opDirty);
+
+                editor::GizmoDrawList tmpGizmo{}, tmpFlash{};
+                const Vec4f apR = panes[activePaneIdx].rectPx;
+                const u32   apW = static_cast<u32>(std::max(1.0f, apR.z - apR.x));
+                const u32   apH = static_cast<u32>(std::max(1.0f, apR.w - apR.y));
+                const f64 tGiz0 = Clock::nowMs();
+                gizmo.buildDrawList(scene, panes[activePaneIdx].cam, apW, apH, uiState.effUiScale, tmpGizmo);
+                const f64 gizmoFirstMs = Clock::nowMs() - tGiz0;
+
+                tmpGizmo.clear();
+                const f64 tGiz1 = Clock::nowMs();
+                gizmo.buildDrawList(scene, panes[activePaneIdx].cam, apW, apH, uiState.effUiScale, tmpGizmo);
+                const f64 gizmoCachedMs = Clock::nowMs() - tGiz1;
+
+                const f64 tFl0 = Clock::nowMs();
+                appendSelectionBoundsFlashForPane(scene, assets, panes[activePaneIdx].cam, apR, uiState.effUiScale, 255u, tmpFlash);
+                const f64 flashFirstMs = Clock::nowMs() - tFl0;
+
+                tmpFlash.clear();
+                const f64 tFl1 = Clock::nowMs();
+                appendSelectionBoundsFlashForPane(scene, assets, panes[activePaneIdx].cam, apR, uiState.effUiScale, 255u, tmpFlash);
+                const f64 flashCachedMs = Clock::nowMs() - tFl1;
+
+                const f64 tDel0 = Clock::nowMs();
+                auto delRes = cmdBus.dispatch("scene.deleteSelected");
+                const f64 deleteAllMs = Clock::nowMs() - tDel0;
+
+                std::printf("OpsBenchmark:    SelectAll(%u)=%.3f ms (gpuFull=%u, dirty=%zu) | GizmoFirst=%.3f ms | GizmoCached=%.3f ms | FlashFirst=%.3f ms | FlashCached=%.3f ms | DeleteAll=%.3f ms (ok=%u, rem=%u)\n",
+                            origCount, selectAllMs, selFullUp ? 1u : 0u, opDirty.size(),
+                            gizmoFirstMs, gizmoCachedMs, flashFirstMs, flashCachedMs,
+                            deleteAllMs, delRes.ok ? 1u : 0u, scene.count());
             }
             if (!screenshotPath.empty()) {
                 auto rgba = renderer.readbackColorRgbaSync(mainTargets);
