@@ -74,6 +74,19 @@ void computePerspBasisFloat64(f64 yaw, f64 pitch, f64 roll, Vec3d& outR, Vec3d& 
 }
 } // namespace
 
+void ViewportCamera::lookAround(f64 deltaYawRad, f64 deltaPitchRad) {
+    if (isOrtho()) return;
+    if (!std::isfinite(deltaYawRad) || !std::isfinite(deltaPitchRad)) return;
+    const Vec3d eye = positionWorld_;
+    yaw_   += deltaYawRad;
+    pitch_ += deltaPitchRad;
+    Vec3d r{}, u{}, f{};
+    computePerspBasisFloat64(yaw_, pitch_, roll_, r, u, f);
+    const f64 d = std::clamp(distance_, 1e-4, 1e6);
+    target_ = eye + f * d;
+    recomputePose();
+}
+
 OrbitDragAnchor ViewportCamera::beginOrbitDrag(Vec3d pivotWorld, bool rememberSurface) {
     OrbitDragAnchor anchor{};
     if (isOrtho()) return anchor;

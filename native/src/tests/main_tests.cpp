@@ -5296,7 +5296,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
             gz.cancelComponentDrag(compMesh);
         }
 
-        // Scale Q & S quantizes/snaps axis half-extent to quantStepForView multiples
+        // Scale Q & S quantizes/snaps total axis size to quantStepForView multiples (matching HTML)
         {
             sc.setLocalTransform(id0, Mat4d::identity());
             sc.evaluateHierarchy(jobs);
@@ -5309,8 +5309,8 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
             gz.endDrag(sc, bus);
             sc.evaluateHierarchy(jobs);
             const f64 qSt = gz.quantStepForView(cam, 720);
-            const f64 spanQ = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0})) * 0.5;
-            CHECK(std::abs(spanQ - std::round(spanQ / qSt) * qSt) < 1e-4, "Scale + Q quantizes extent to step");
+            const f64 sizeQ = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0}));
+            CHECK(std::abs(sizeQ - std::round(sizeQ / qSt) * qSt) < 1e-4, "Scale + Q quantizes total size to step");
 
             sc.setLocalTransform(id0, Mat4d::identity());
             sc.evaluateHierarchy(jobs);
@@ -5319,8 +5319,8 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
             gz.updateDrag(sc, cam, 1280, 720, scaleXHit.x + 42.0f, scaleXHit.y, false, meshes);
             gz.endDrag(sc, bus);
             sc.evaluateHierarchy(jobs);
-            const f64 spanS = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0})) * 0.5;
-            CHECK(std::abs(spanS - std::round(spanS / qSt) * qSt) < 1e-4, "Scale + S snaps extent to step");
+            const f64 sizeS = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0}));
+            CHECK(std::abs(sizeS - std::round(sizeS / qSt) * qSt) < 1e-4, "Scale + S snaps total size to step");
         }
     }
 
@@ -5721,6 +5721,357 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
 #endif
 }
 
+static void testGizmoAndCoordRegressions(JobSystem& jobs) {
+    std::printf("[Test] Gizmo, Coordinate Manager, Look-Around & Quantization Regressions ...\n");
+
+    // 1. Left+Right Look Around keeps eye strictly fixed and rotates view direction
+    {
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.5, 0.3, 5.0);
+        const Vec3d eyeBefore = cam.positionWorld();
+        const Vec3f fwdBefore = cam.forward();
+        const Vec3f rgtBefore = cam.right();
+        const Vec3f upBefore  = cam.up();
+        cam.lookAround(0.25, -0.15);
+        const Vec3d eyeAfter = cam.positionWorld();
+        const Vec3f fwdAfter = cam.forward();
+        CHECK(length(eyeAfter - eyeBefore) < 1e-12, "lookAround keeps camera eye strictly fixed");
+        CHECK(dot(Vec3d{fwdAfter.x, fwdAfter.y, fwdAfter.z}, Vec3d{rgtBefore.x, rgtBefore.y, rgtBefore.z}) > 0.1,
+              "lookAround +dx turns camera right");
+        CHECK(dot(Vec3d{fwdAfter.x, fwdAfter.y, fwdAfter.z}, Vec3d{upBefore.x, upBefore.y, upBefore.z}) > 0.05,
+              "lookAround -dy tilts camera up");
+        CHECK(length(Vec3d{fwdAfter.x - fwdBefore.x, fwdAfter.y - fwdBefore.y, fwdAfter.z - fwdBefore.z}) > 0.1,
+              "lookAround actually changes forward view direction");
+
+        ViewportCamera ortho(ViewKind::Top);
+        ortho.setOrthoCenterAndHalfHeight({1.0, 0.0, -2.0}, 2.5);
+        const Vec3d oPos0 = ortho.positionWorld();
+        ortho.lookAround(0.4, 0.4);
+        CHECK(length(ortho.positionWorld() - oPos0) < 1e-12, "lookAround is a no-op in Ortho");
+    }
+
+    // 2. Perspective Rotation Gizmo: crossing horizon / screen edge / negative 2nd monitor NEVER jumps 180 deg!
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        EntityCreateDesc d{};
+        d.name = "RotCube";
+        d.meshIndex = 0;
+        d.localSphere = meshes[0].sphere;
+        const EntityId cid = sc.createEntity(d);
+        sc.selectSingle(cid);
+        sc.evaluateHierarchy(jobs);
+
+        // Low pitch camera so XZ rotation plane crosses screen horizon well inside viewport!
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.6, 0.25, 3.0);
+        editor::TransformGizmo gz;
+        gz.setCoordSpace(editor::CoordSpace::Object);
+
+        Vec3d pivW{};
+        Mat4d basis{};
+        CHECK(gz.computeFrame(sc, pivW, basis), "computeFrame succeeds for RotCube");
+        const f64 unitW = cam.worldPerPixelAt(pivW, 720) * 7.5;
+        const Vec3d eye = cam.positionWorld();
+        const f64 sx = (eye.x >= pivW.x) ? 1.0 : -1.0;
+        const f64 sz = (eye.z >= pivW.z) ? 1.0 : -1.0;
+        // Hit RotateY ring (XZ quarter arc at r ~ 9.25 * unitW)
+        Vec2f hitPx{};
+        cam.projectWorldToScreen(pivW + Vec3d{unitW * 6.5 * sx, 0.0, unitW * 6.5 * sz}, 1280, 720, hitPx);
+        CHECK(gz.hitTest(sc, cam, 1280, 720, 1.0f, hitPx.x, hitPx.y) == editor::GizmoPart::RotateY, "Hit RotateY arc");
+        CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, hitPx.x, hitPx.y, false, meshes), "Begin RotateY drag");
+
+        // Sweep far up across the horizon, into negative 2nd-monitor coordinates (-2500, -1200), and around 360 deg!
+        Vec2f pivPx{};
+        cam.projectWorldToScreen(pivW, 1280, 720, pivPx);
+        f64 prevYaw = 0.0;
+        f64 maxStepDeg = 0.0;
+        const int steps = 72;
+        for (int i = 1; i <= steps; ++i) {
+            const f64 frac = static_cast<f64>(i) / static_cast<f64>(steps);
+            const f64 radius = 120.0 + 2400.0 * std::sin(frac * kPiD); // swings out to 2520px (other monitor!)
+            const f64 theta = std::atan2(hitPx.y - pivPx.y, hitPx.x - pivPx.x) + frac * 2.0 * kPiD;
+            const f32 mx = static_cast<f32>(pivPx.x + std::cos(theta) * radius);
+            const f32 my = static_cast<f32>(pivPx.y + std::sin(theta) * radius);
+            gz.updateDrag(sc, cam, 1280, 720, mx, my, false, meshes);
+            sc.evaluateHierarchy(jobs);
+            const Vec3d eul = Mat4d::extractEulerXYZ(sc.worldTransforms()[sc.toDense(cid)]) * (180.0 / kPiD);
+            f64 diff = eul.y - prevYaw;
+            while (diff > 180.0) diff -= 360.0;
+            while (diff < -180.0) diff += 360.0;
+            maxStepDeg = std::max(maxStepDeg, std::abs(diff));
+            prevYaw = eul.y;
+        }
+        gz.endDrag(sc, bus);
+        CHECK(maxStepDeg < 25.0, "RotateY sweep across horizon & second monitor has zero 180-deg jump");
+    }
+
+    // 3. Perspective quantization step tracks last Orthographic view quantization step
+    {
+        ViewportCamera persp(ViewKind::Perspective);
+        persp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.785, 0.523, 3.0);
+        ViewportCamera top(ViewKind::Top);
+        top.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
+
+        editor::TransformGizmo gz;
+        gz.recordOrthoQuantStep(top, 720, 1.0f);
+        const f64 step1 = gz.quantStepForView(top, 720);
+        CHECK(std::abs(gz.quantStepForView(persp, 720) - step1) < 1e-12,
+              "Perspective quantStep matches last Top ortho minor grid step");
+
+        // Zoom Top ortho 10x closer -> step drops 10x -> Perspective follows immediately!
+        top.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 0.1);
+        gz.recordOrthoQuantStep(top, 720, 1.0f);
+        const f64 step2 = gz.quantStepForView(top, 720);
+        CHECK(step2 < step1 * 0.2, "Zooming ortho 10x reduces minor step");
+        CHECK(std::abs(gz.quantStepForView(persp, 720) - step2) < 1e-12,
+              "Perspective quantStep updates to match zoomed ortho minor step");
+
+        // Zoom Front ortho 100x further out -> Perspective tracks Front ortho!
+        ViewportCamera front(ViewKind::Front);
+        front.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 10.0);
+        gz.recordOrthoQuantStep(front, 720, 1.0f);
+        const f64 step3 = gz.quantStepForView(front, 720);
+        CHECK(step3 > step1 * 5.0, "Zooming Front ortho out enlarges minor step");
+        CHECK(std::abs(gz.quantStepForView(persp, 720) - step3) < 1e-12,
+              "Perspective quantStep tracks latest Front ortho minor step");
+    }
+
+    // 4. Scale-to-0 on all 3 axes -> return -> single-axis Object scale + Object rotation Size invariance
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        // Cube rotated (30, 45, 20) deg with non-trivial compensating pivot!
+        EntityCreateDesc d{};
+        d.name = "SkewCheckCube";
+        d.meshIndex = 0;
+        d.localSphere = meshes[0].sphere;
+        d.local = Mat4d::trs({0.5, 0.25, -0.3}, {30.0 * kPiD / 180.0, 45.0 * kPiD / 180.0, 20.0 * kPiD / 180.0}, {1.0, 1.0, 1.0});
+        const EntityId cid = sc.createEntity(d);
+        sc.selectSingle(cid);
+        sc.evaluateHierarchy(jobs);
+
+        // Also test cancellation-free Mat4d::applyStretchAbout directly across 1e-6 round-trip
+        const Mat4d origW = sc.worldTransforms()[sc.toDense(cid)];
+        const Mat4d origBasis = Mat4d::polarDecomposeBasis(origW);
+        const Vec3d piv = origW.translationVec();
+        Mat4d m = origW;
+        for (int ax = 0; ax < 3; ++ax) {
+            const Vec3d u{origBasis.m[ax * 4], origBasis.m[ax * 4 + 1], origBasis.m[ax * 4 + 2]};
+            m = Mat4d::applyStretchAbout(m, u, 1e-6, piv);
+        }
+        const Mat4d tinyBasis = Mat4d::polarDecomposeBasis(m);
+        CHECK(std::abs(tinyBasis.m[0] - origBasis.m[0]) < 1e-12 &&
+              std::abs(tinyBasis.m[5] - origBasis.m[5]) < 1e-12 &&
+              std::abs(tinyBasis.m[10] - origBasis.m[10]) < 1e-12,
+              "polarDecomposeBasis preserves exact rotation even when scaled to 1e-6 on all 3 axes");
+        for (int ax = 0; ax < 3; ++ax) {
+            const Vec3d u{origBasis.m[ax * 4], origBasis.m[ax * 4 + 1], origBasis.m[ax * 4 + 2]};
+            m = Mat4d::applyStretchAbout(m, u, 1e6, piv);
+        }
+        f64 maxDiff = 0.0;
+        for (int i = 0; i < 16; ++i) maxDiff = std::max(maxDiff, std::abs(m.m[i] - origW.m[i]));
+        CHECK(maxDiff < 1e-12, "3-axis 1e-6 -> 1.0 round-trip with applyStretchAbout leaves zero shear");
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+        ui::EditorUi ed;
+        Vec3d p0{}, r0{}, s0{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, p0, r0, s0, meshes);
+        CHECK(std::abs(s0.x - 1000.0) < 1e-3 && std::abs(s0.y - 1000.0) < 1e-3 && std::abs(s0.z - 1000.0) < 1e-3,
+              "Initial rotated cube Object Size is 1000x1000x1000 mm");
+
+        // Scale to 0 on X, Y, Z in Object coords, then return to 1000 on X, Y, Z
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 0.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclY, 0.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclZ, 0.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 1000.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclY, 1000.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclZ, 1000.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+
+        // Now scale ONLY X to 1500 in Object coords -> ONLY X may change, Y & Z stay strictly 1000!
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 1500.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        Vec3d p1{}, r1{}, s1{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, p1, r1, s1, meshes);
+        CHECK(std::abs(s1.x - 1500.0) < 1e-3 && std::abs(s1.y - 1000.0) < 1e-3 && std::abs(s1.z - 1000.0) < 1e-3,
+              "After multi-axis scale-to-0 roundtrip, single-axis Object scale changes ONLY that axis");
+
+        // Rotating in Object coordinates MUST NOT change Size!
+        for (f64 deg : {15.0, 45.0, 90.0, 137.5, -63.0}) {
+            ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, deg, true, meshes);
+            sc.evaluateHierarchy(jobs);
+            Vec3d pr{}, rr{}, sr{};
+            ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, pr, rr, sr, meshes);
+            CHECK(std::abs(sr.x - 1500.0) < 1e-3 && std::abs(sr.y - 1000.0) < 1e-3 && std::abs(sr.z - 1000.0) < 1e-3,
+                  "Rotating in Object coordinates keeps Size strictly invariant");
+        }
+
+        // Perspective-created object with compensating pivot shows 0,0,0 rotation & seamless Pivot Edit toggle!
+        EntityCreateDesc pd{};
+        pd.name = "PerspPivotCube";
+        pd.meshIndex = 0;
+        pd.localSphere = meshes[0].sphere;
+        pd.local = Mat4d::rotationX(kPiD * 0.5);
+        pd.pivot = Mat4d::rotationX(-kPiD * 0.5);
+        const EntityId pid = sc.createEntity(pd);
+        sc.selectSingle(pid);
+        sc.evaluateHierarchy(jobs);
+        Vec3d pp0{}, pr0{}, ps0{}, pp1{}, pr1{}, ps1{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, pp0, pr0, ps0, meshes);
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, true,  pp1, pr1, ps1, meshes);
+        CHECK(std::abs(pr0.x) < 1e-6 && std::abs(pr0.y) < 1e-6 && std::abs(pr0.z) < 1e-6,
+              "Compensating pivot yields neutral 0,0,0 Object rotation");
+        CHECK(length(pp0 - pp1) < 1e-6 && length(pr0 - pr1) < 1e-6 && length(ps0 - ps1) < 1e-6,
+              "Toggling Pivot Edit keeps Coordinate Manager Position/Rotation/Size continuous");
+
+        // Flat Spline (Square in XZ) rotated 45 deg in Object coords keeps exact 1000x0x1000 Size!
+        EntityCreateDesc sq{};
+        sq.name = "FlatSquare";
+        sq.kind = EntityKind::Spline;
+        sq.splineData.cage.version = 4;
+        sq.splineData.cage.vertices = {{"v0", {-0.5, 0.0, -0.5}}, {"v1", {0.5, 0.0, -0.5}},
+                                       {"v2", {0.5, 0.0, 0.5}},  {"v3", {-0.5, 0.0, 0.5}}};
+        const EntityId sqId = sc.createEntity(sq);
+        sc.selectSingle(sqId);
+        sc.evaluateHierarchy(jobs);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, 45.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        Vec3d sp{}, sr{}, ss{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, sp, sr, ss, meshes);
+        CHECK(std::abs(ss.x - 1000.0) < 1e-3 && std::abs(ss.y) < 1e-6 && std::abs(ss.z - 1000.0) < 1e-3,
+              "Rotating flat Spline 45 deg in Object coords keeps exact 1000x0x1000 Size");
+
+        // Group containing rotated child keeps exact Object Size when Group rotates!
+        EntityCreateDesc grp{};
+        grp.name = "RotGroup";
+        grp.kind = EntityKind::Group;
+        const EntityId gid = sc.createEntity(grp);
+        EntityCreateDesc child{};
+        child.name = "GroupChild";
+        child.meshIndex = 0;
+        child.localSphere = meshes[0].sphere;
+        child.parent = gid;
+        child.local = Mat4d::trs({0.5, 0.0, 0.0}, {0.0, 0.4, 0.0}, {1.0, 1.0, 1.0});
+        (void)sc.createEntity(child);
+        sc.selectSingle(gid);
+        sc.evaluateHierarchy(jobs);
+        Vec3d gp0{}, gr0{}, gs0{}, gp1{}, gr1{}, gs1{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, gp0, gr0, gs0, meshes);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotZ, 53.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, gp1, gr1, gs1, meshes);
+        CHECK(gs0.x > 1000.0 && length(gs1 - gs0) < 1e-3,
+              "Group measures descendant bounds and keeps Object Size invariant under rotation");
+
+        // Pivot Edit: Position/Rotation move only localPivot without moving world mesh; Size edit is ignored!
+        sc.selectSingle(cid);
+        sc.evaluateHierarchy(jobs);
+        const Mat4d wBeforePiv = sc.worldTransforms()[sc.toDense(cid)];
+        Vec3d peP0{}, peR0{}, peS0{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::World, true, peP0, peR0, peS0, meshes);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::World, true, ui::EditorUi::kPosX, peP0.x + 250.0, true, meshes);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::World, true, ui::EditorUi::kRotY, peR0.y + 30.0, true, meshes);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::World, true, ui::EditorUi::kSclX, peS0.x * 3.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        const Mat4d wAfterPiv = sc.worldTransforms()[sc.toDense(cid)];
+        Vec3d peP1{}, peR1{}, peS1{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::World, true, peP1, peR1, peS1, meshes);
+        CHECK(length(wAfterPiv.translationVec() - wBeforePiv.translationVec()) < 1e-12 &&
+              length(wAfterPiv.columnLengths() - wBeforePiv.columnLengths()) < 1e-12,
+              "Pivot Edit never moves object world transform or scales geometry");
+        CHECK(std::abs(peP1.x - (peP0.x + 250.0)) < 1e-3 && std::abs(peS1.x - peS0.x) < 1e-3,
+              "Pivot Edit updates pivot position and ignores Size edits");
+
+        // Component Mode Coordinate Manager: single logical vertex, edge, and planar face on rotated Cube!
+        EntityCreateDesc compDesc{};
+        compDesc.name = "CompCube";
+        compDesc.meshIndex = 0;
+        compDesc.localSphere = meshes[0].sphere;
+        compDesc.local = Mat4d::rotationY(37.0 * kPiD / 180.0);
+        const EntityId compId = sc.createEntity(compDesc);
+        sc.selectSingle(compId);
+        sc.evaluateHierarchy(jobs);
+        const auto cTopo = mesh_edit::LogicalMeshTopology::build(meshes[0]);
+        CHECK(cTopo.logicalPositions.size() == 8u && meshes[0].positions.size() == 24u,
+              "Cube has 8 logical vertices vs 24 split shading aliases");
+
+        // Single logical vertex (index 7 -> logical vertex 7, NOT alias 7!)
+        mesh_edit::ComponentSelection vSel{};
+        vSel.meshIndex = 0;
+        vSel.vertices = {7u};
+        Vec3d vp{}, vr{}, vs{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, vp, vr, vs, meshes, &vSel);
+        const Vec3f lv7 = cTopo.logicalPositions[7];
+        const Vec3d lv7World = sc.worldTransforms()[sc.toDense(compId)].transformPoint({lv7.x, lv7.y, lv7.z});
+        CHECK(std::abs(vs.x) < 1e-6 && std::abs(vs.y) < 1e-6 && std::abs(vs.z) < 1e-6,
+              "Single logical vertex reports exact 0x0x0 Size");
+        CHECK(length(vp * 0.001 - lv7World) < 1e-4,
+              "Single logical vertex Coordinate Manager Position matches logical vertex world position");
+
+        // Single logical edge along X/Y/Z (length 1000mm, other two dims 0)
+        mesh_edit::ComponentSelection eSel{};
+        eSel.meshIndex = 0;
+        for (const auto& ek : cTopo.uniqueEdges) {
+            const Vec3f da = cTopo.logicalPositions[ek.b] - cTopo.logicalPositions[ek.a];
+            const f32 len = std::sqrt(da.x * da.x + da.y * da.y + da.z * da.z);
+            if (std::abs(len - 1.0f) < 1e-4f) { eSel.edges = {ek}; break; }
+        }
+        CHECK(!eSel.edges.empty(), "Found 1m Cube boundary edge");
+        Vec3d ep{}, er{}, es{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, ep, er, es, meshes, &eSel);
+        const f64 maxE = std::max({es.x, es.y, es.z});
+        const f64 minE = std::min({es.x, es.y, es.z});
+        CHECK(std::abs(maxE - 1000.0) < 1e-3 && minE < 1e-6,
+              "Rotated Cube edge reports exact 1000mm length and 0 perpendicular size in Object coords");
+
+        // Cloner evaluated occurrences: Object Size invariant under rotation & Auto Pivot hits evaluated corner!
+        EntityCreateDesc clnDesc{};
+        clnDesc.name = "TestCloner";
+        clnDesc.kind = EntityKind::Cloner;
+        clnDesc.clonerParams.countX = 3;
+        clnDesc.clonerParams.countY = 1;
+        clnDesc.clonerParams.countZ = 1;
+        clnDesc.clonerParams.spacing.x = 2.0;
+        const EntityId clnId = sc.createEntity(clnDesc);
+        EntityCreateDesc clnChild{};
+        clnChild.name = "ClonerSrc";
+        clnChild.meshIndex = 0;
+        clnChild.localSphere = meshes[0].sphere;
+        clnChild.parent = clnId;
+        (void)sc.createEntity(clnChild);
+        sc.evaluateHierarchy(jobs);
+        sc.selectSingle(clnId);
+        Vec3d clP0{}, clR0{}, clS0{}, clP1{}, clR1{}, clS1{};
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, clP0, clR0, clS0, meshes);
+        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, 41.0, true, meshes);
+        sc.evaluateHierarchy(jobs);
+        ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, clP1, clR1, clS1, meshes);
+        CHECK(clS0.x > 4999.0 && length(clS1 - clS0) < 1e-2,
+              "Cloner reports full evaluated occurrence extent (~5000mm) and keeps Object Size invariant on rotation");
+        const Vec3d apEye{20.0, 20.0, 20.0};
+        CHECK(sc.autoPivotSelected(true, &apEye, meshes), "Auto Pivot succeeds on Cloner");
+        sc.evaluateHierarchy(jobs);
+        const Mat4d clPivW = Mat4d::mulAffine(sc.worldTransforms()[sc.toDense(clnId)], sc.localPivots()[sc.toDense(clnId)]);
+        CHECK(length(clPivW.translationVec()) > 0.5, "Cloner Auto Pivot lands on evaluated occurrence bounds corner");
+#endif
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -5785,6 +6136,7 @@ int main(int argc, char** argv) {
         {"Wave3RenderAndNavParity", "mixed", [&]{ testWave3RenderAndNavParity(jobs, shaderDir); }},
         {"Wave4GizmoInputMenusParity", "mixed", [&]{ testWave4GizmoInputMenusParity(jobs); }},
         {"Wave5UiIconsMaterialParity", "mixed", [&]{ testWave5UiIconsMaterialParity(jobs); }},
+        {"GizmoAndCoordRegressions", "mixed", [&]{ testGizmoAndCoordRegressions(jobs); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

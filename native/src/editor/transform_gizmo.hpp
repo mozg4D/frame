@@ -120,6 +120,13 @@ public:
 
     void setDisplayUnitScale(f64 s) { displayUnitScale_ = std::max(s, 1e-9); }
     f64  displayUnitScale() const { return displayUnitScale_; }
+    void setDpiScale(f32 s) { dpiScale_ = std::max(s, 0.5f); }
+    f32  dpiScale() const { return dpiScale_; }
+    void recordOrthoQuantStep(const ViewportCamera& cam, u32 viewH, f32 dpiScale = 1.0f);
+    void resetOrthoQuantStep() { hasLastOrthoQuantStep_ = false; lastOrthoQuantStep_ = 0.0; }
+    bool hasLastOrthoQuantStep() const { return hasLastOrthoQuantStep_; }
+    f64  lastOrthoQuantStep() const { return lastOrthoQuantStep_; }
+    static f64 computeOrthoGridMinorStep(const ViewportCamera& cam, u32 viewH, f32 dpiScale = 1.0f);
 
     void setTempComponentPivot(Vec3d posWorld, const Mat4d& basis) {
         hasTempCompPivot_   = true;
@@ -373,8 +380,9 @@ private:
                                                  const ViewportCamera& cam,
                                                  u32 viewW,
                                                  u32 viewH);
-    static bool intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit);
+    static bool intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit, bool requireFront = false);
     static f64  closestParamOnAxis(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir);
+    static bool closestParamOnAxisSafe(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir, bool requireFront, f64& outParam);
     void initRotateAndFeedbackState(const ViewportCamera& cam, u32 viewW, u32 viewH, f32 mouseX, f32 mouseY, GizmoPart part);
     void finishPivotGestureIfPending();
     bool isActiveViewMatch(const ViewportCamera& cam, u32 viewW, u32 viewH) const;
@@ -391,8 +399,11 @@ private:
     bool pivotKeyPendingRelease_ = false;
     f64  pivotKeyDownSec_        = 0.0;
 
-    GizmoOp lastGizmoOp_      = GizmoOp::Move;
-    f64     displayUnitScale_ = 1000.0;
+    GizmoOp lastGizmoOp_           = GizmoOp::Move;
+    f64     displayUnitScale_      = 1000.0;
+    f32     dpiScale_              = 1.0f;
+    f64     lastOrthoQuantStep_    = 0.0;
+    bool    hasLastOrthoQuantStep_ = false;
 
     bool      dragging_      = false;
     bool      componentDrag_ = false;
@@ -420,8 +431,22 @@ private:
     f32                startMouseY_        = 0.0f;
     f64                startWorldSize_     = 1.0;
     std::array<f64, 3> startScaleSpan_{1.0, 1.0, 1.0}; // Farthest selected boundary distance from pivot along basis X/Y/Z
+    std::array<f64, 3> startScaleSize_{1.0, 1.0, 1.0}; // Total selected bounding size (max - min) along basis X/Y/Z
+    std::array<f64, 3> startMinScale_{1e-6, 1e-6, 1e-6};
+    std::array<bool, 3> startScaleFlat_{false, false, false};
+    bool               lastStretchActive_  = false;
+    bool               lastStretchUniform_ = false;
+    Vec3d              lastStretchAxis_{1.0, 0.0, 0.0};
+    f64                lastStretchFactor_  = 1.0;
     bool               moved_              = false;
     bool               rotHasLastAngle_    = false;
+    bool               rotUseEllipse_      = false;
+    Vec2f              rotAtPx_{};
+    Vec2d              rotDu_{1.0, 0.0};
+    Vec2d              rotDv_{0.0, 1.0};
+    f64                rotDet_             = 1.0;
+    f64                rotStartAngle_      = 0.0;
+    Vec2d              rotTangent_{1.0, 0.0};
     f64                rotLastRawAngle_    = 0.0;
     int                rotTurns_           = 0;
     f64                lastRotateAngleDeg_ = 0.0;

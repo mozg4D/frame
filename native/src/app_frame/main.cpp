@@ -1346,6 +1346,12 @@ int main(int argc, char** argv) {
         },
         [&](const ViewportCamera& cam) {
             panes[activePaneIdx].cam = cam;
+        },
+        [&]() -> bool {
+            return gizmo.pivotEdit();
+        },
+        [&]() -> bool {
+            return gizmo.coordSpace() == editor::CoordSpace::Object;
         }
     };
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
@@ -1577,6 +1583,7 @@ int main(int argc, char** argv) {
         panes[1].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
         panes[2].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
         panes[3].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
+        gizmo.resetOrthoQuantStep();
         statusBanner = "New empty scene";
     };
 
@@ -4004,6 +4011,12 @@ int main(int argc, char** argv) {
                 }
                 if (!nums.empty()) panes[activePaneIdx].cam.fromHashCameraArray(nums, 0.001);
             }
+            if (const auto* crd = editor::CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
+                std::string lc = *crd;
+                for (char& ch : lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lc == "world")       gizmo.setCoordSpace(editor::CoordSpace::World);
+                else if (lc == "object") gizmo.setCoordSpace(editor::CoordSpace::Object);
+            }
             if (const auto* sn = editor::CommandBus::getArg<bool>(args, "snap")) gizmo.setSnapEnabled(*sn);
             if (const auto* qn = editor::CommandBus::getArg<bool>(args, "quantize")) gizmo.setQuantizeEnabled(*qn);
             if (const auto* pv = editor::CommandBus::getArg<bool>(args, "pivot")) gizmo.setPivotEdit(*pv);
@@ -4107,6 +4120,7 @@ int main(int argc, char** argv) {
         OrbitDragAnchor                   orbitAnchor{};
         f64                               orbitAccumDx        = 0.0;
         f64                               orbitAccumDy        = 0.0;
+        bool                              lookAroundActive    = false;
         f64                               panSurfaceDepth     = -1.0;
         bool                              marqueeDragging     = false;
         Vec4f                             marqueeRectPx{};
@@ -4646,6 +4660,7 @@ int main(int argc, char** argv) {
     OrbitDragAnchor       mainOrbitAnchor{};
     f64                   mainOrbitAccumDx        = 0.0;
     f64                   mainOrbitAccumDy        = 0.0;
+    bool                  mainLookAroundActive    = false;
     bool                  mainViewportPressOwned  = false;
     render::PickResultCpu mainPressPick{};
     bool                  mainPressPickValid      = false;
@@ -7384,7 +7399,7 @@ int main(int argc, char** argv) {
                 }
 
                 bool captured = false;
-                if (in.leftJustPressed) {
+                if (in.leftJustPressed && !in.rightDown) {
                     if (splineDrawActive) {
                         // Press places point & dragging before release pulls out smooth Bezier handles!
                         // Ctrl+Click an existing spline's open endpoint continues drawing from it.
@@ -7645,9 +7660,8 @@ int main(int argc, char** argv) {
                 }
 
                 if (!captured) {
-                    // On fresh uncaptured left-press, lock exact cursor-anchored orbit pivot (surface -> spline -> remembered surface -> XZ guide)
-                    // and cache pixel-exact press pick for zero-latency click selection!
-                    if (in.leftJustPressed) {
+                    // On fresh uncaptured left-press (not chorded with right), lock cursor-anchored orbit pivot
+                    if (in.leftJustPressed && !in.rightDown) {
                         bool fromSurf = false;
                         render::PickResultCpu pressPk{};
                         Vec3d pressMeshW{};
@@ -7667,10 +7681,34 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    const bool navHeld = (mainViewportPressOwned && ((in.leftDown && in.dragged) || in.middleDown || in.rightDown)) || in.touchPanning;
-                    mainWin.updateEdgePointerLock(mainViewportPressOwned && ((in.leftDown && in.dragged) || in.middleDown || in.rightDown));
+                    const bool lookAroundHeld = mainViewportPressOwned && in.leftDown && in.rightDown;
+                    if (mainLookAroundActive && !lookAroundHeld) {
+                        mainLookAroundActive = false;
+                        if (mainViewportPressOwned && in.leftDown && !activeCam.isOrtho()) {
+                            bool fromSurf = false;
+                            const Vec3d anchorW = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, false, fromSurf);
+                            mainOrbitAnchor  = activeCam.beginOrbitDrag(anchorW, fromSurf);
+                            mainOrbitAccumDx = 0.0;
+                            mainOrbitAccumDy = 0.0;
+                        } else if (mainViewportPressOwned && in.rightDown) {
+                            bool fromSurf = false;
+                            mainRightZoomAnchorPx    = {lx, ly};
+                            mainRightZoomAnchor      = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, false, fromSurf);
+                            mainRightZoomAnchorValid = true;
+                        }
+                    }
+
+                    const bool navHeld = (mainViewportPressOwned && (lookAroundHeld || (in.leftDown && in.dragged) || in.middleDown || in.rightDown)) || in.touchPanning;
+                    mainWin.updateEdgePointerLock(mainViewportPressOwned && (lookAroundHeld || (in.leftDown && in.dragged) || in.middleDown || in.rightDown));
                     bool camMovedByDrag = false;
-                    if (in.touchPanning) {
+                    if (lookAroundHeld) {
+                        mainLookAroundActive = true;
+                        if (!activeCam.isOrtho() && (std::abs(in.mouseDeltaX) > 1e-4f || std::abs(in.mouseDeltaY) > 1e-4f)) {
+                            activeCam.lookAround(static_cast<f64>(in.mouseDeltaX) * 0.006,
+                                                 static_cast<f64>(in.mouseDeltaY) * 0.006);
+                            camMovedByDrag = true;
+                        }
+                    } else if (in.touchPanning) {
                         if (std::abs(in.touchPanDeltaX) > 1e-4f || std::abs(in.touchPanDeltaY) > 1e-4f) {
                             activeCam.pan(in.touchPanDeltaX, in.touchPanDeltaY, static_cast<f32>(ph), panSurfaceDepth);
                             camMovedByDrag = true;
@@ -7709,6 +7747,12 @@ int main(int argc, char** argv) {
                         const Vec3d wheelAnchor = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, false, wheelFromSurf);
                         activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
                         camMovedByWheel = true;
+                    }
+                    gizmo.setDpiScale(uiState.osDpiScale);
+                    if (activeCam.isOrtho()) {
+                        gizmo.recordOrthoQuantStep(activeCam, ph, uiState.osDpiScale);
+                    } else if (!gizmo.hasLastOrthoQuantStep()) {
+                        gizmo.recordOrthoQuantStep(panes[1].cam, ph, uiState.osDpiScale);
                     }
                     // Camera Look-Through writeback: navigating in Camera View moves the Camera entity smoothly with continuous pivot & 0 Undo!
                     if (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
@@ -8236,7 +8280,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 dCaptured = true;
-            } else if (din.leftJustPressed) {
+            } else if (din.leftJustPressed && !din.rightDown) {
                 if (din.altDown) {
                     dw.marqueeDragging = true;
                     dw.marqueeRectPx   = {din.mouseX, din.mouseY, din.mouseX, din.mouseY};
@@ -8261,9 +8305,31 @@ int main(int argc, char** argv) {
             }
 
             if (!dCaptured) {
+                const bool dLookAround = din.leftDown && din.rightDown;
+                if (dw.lookAroundActive && !dLookAround) {
+                    dw.lookAroundActive = false;
+                    if (din.leftDown && !dCam.isOrtho()) {
+                        bool fromSurf = false;
+                        const Vec3d anchorW = resolveDetachedNavAnchor(false, fromSurf);
+                        dw.orbitAnchor  = dCam.beginOrbitDrag(anchorW, fromSurf);
+                        dw.orbitAccumDx = 0.0;
+                        dw.orbitAccumDy = 0.0;
+                    } else if (din.rightDown) {
+                        bool fromSurf = false;
+                        dw.rightZoomAnchorPx  = {dlx, dly};
+                        dw.rightZoomAnchor    = resolveDetachedNavAnchor(false, fromSurf);
+                        dw.hasRightZoomAnchor = true;
+                    }
+                }
                 if (din.middleClicked) {
                     if (dw.prePanPoseValid) { dCam.restorePose(dw.prePanPose); dw.prePanPoseValid = false; }
                     dw.quadView = !dw.quadView;
+                } else if (dLookAround) {
+                    dw.lookAroundActive = true;
+                    if (!dCam.isOrtho() && (std::abs(din.mouseDeltaX) > 1e-4f || std::abs(din.mouseDeltaY) > 1e-4f)) {
+                        dCam.lookAround(static_cast<f64>(din.mouseDeltaX) * 0.006,
+                                        static_cast<f64>(din.mouseDeltaY) * 0.006);
+                    }
                 } else if (din.touchPanning) {
                     if (std::abs(din.touchPanDeltaX) > 1e-4f || std::abs(din.touchPanDeltaY) > 1e-4f) {
                         dCam.pan(din.touchPanDeltaX, din.touchPanDeltaY, static_cast<f32>(paneH), dw.panSurfaceDepth);
@@ -8290,6 +8356,9 @@ int main(int argc, char** argv) {
                     bool wf = false;
                     const Vec3d wa = resolveDetachedNavAnchor(false, wf);
                     dCam.zoomAtCursor(din.wheelDelta, dlx, dly, paneW, paneH, &wa, wf);
+                }
+                if (dCam.isOrtho() && (din.mouseInside || din.leftDown || din.middleDown || din.rightDown || std::abs(din.wheelDelta) > 1e-4f)) {
+                    gizmo.recordOrthoQuantStep(dCam, paneH, dw.win->dpiScale());
                 }
                 if (din.leftClicked) {
                     EntityId front = EntityId::invalid();

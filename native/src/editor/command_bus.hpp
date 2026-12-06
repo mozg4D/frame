@@ -117,6 +117,8 @@ class PluginHost;
 struct HostViewportAccessor {
     std::function<bool(ViewportCamera& outCam, u32& outW, u32& outH)> getActive;
     std::function<void(const ViewportCamera& cam)>                    setActive;
+    std::function<bool()>                                             isPivotEdit;
+    std::function<bool()>                                             isObjectCoords;
 };
 
 // Creation commands restore their before/after selection in the same history

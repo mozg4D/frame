@@ -166,6 +166,7 @@ private:
     f32  platformMouseGain_   = 1.0f;
     bool releasingCapture_    = false;
     bool trackingMouseLeave_  = false;
+    bool chorded_             = false;
     wchar_t highSurrogate_    = 0;
     bool    zHeldWithMod_     = false;
     f64     middlePressTimeMs_ = 0.0;

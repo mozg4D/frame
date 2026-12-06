@@ -1212,6 +1212,10 @@ struct FrameAiSessionState {
     std::array<std::string, 4>               viewShadings     = {"solid-isoparms", "isoparms", "isoparms", "isoparms"};
     u32                                      activeViewW      = 1440u;
     u32                                      activeViewH      = 860u;
+    bool                                     pivotEdit        = false;
+    std::string                              coordSpace       = "world";
+    bool                                     snapEnabled      = false;
+    bool                                     quantizeEnabled  = false;
     HostViewportAccessor                     viewport;
 
     // Canonical Frame Collaboration state (matches index.html:46718-46784, BUG-C001)
@@ -3414,7 +3418,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"transform.apply", "Set absolute Position/Rotation/Size in ONE native Undo (mm/deg, world or object coordinates)",
          {{"ids", ArgType::EntityList, false}, {"position", ArgType::Vec3d, false}, {"rotation", ArgType::Vec3d, false},
           {"size", ArgType::Vec3d, false}, {"coordinates", ArgType::String, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const Vec3d* reqPos = CommandBus::getArg<Vec3d>(args, "position");
             const Vec3d* reqRot = CommandBus::getArg<Vec3d>(args, "rotation");
             const Vec3d* reqSz  = CommandBus::getArg<Vec3d>(args, "size");
@@ -3422,10 +3426,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (reqSz && (reqSz->x < 0.0 || reqSz->y < 0.0 || reqSz->z < 0.0)) {
                 return {false, "Size components must be non-negative"};
             }
+            const auto* explicitIds = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            const bool livePivot = state->viewport.isPivotEdit ? state->viewport.isPivotEdit() : state->pivotEdit;
+            const bool liveObj   = state->viewport.isObjectCoords ? state->viewport.isObjectCoords() : (state->coordSpace == "object");
+            const bool editPivot = !explicitIds && livePivot;
+            if (editPivot && reqSz) return {false, "Cannot scale size while Pivot Edit is active"};
             std::vector<EntityId> roots;
-            if (const auto* list = CommandBus::getArg<std::vector<EntityId>>(args, "ids")) {
-                if (list->empty()) return {false, "Provide non-empty transform targets"};
-                for (EntityId id : *list) {
+            if (explicitIds) {
+                if (explicitIds->empty()) return {false, "Provide non-empty transform targets"};
+                for (EntityId id : *explicitIds) {
                     if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
                     roots.push_back(id);
                 }
@@ -3434,7 +3443,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             if (roots.empty()) return {false, "No entities selected"};
 
-            bool worldSpace = true;
+            bool worldSpace = explicitIds ? true : !liveObj;
             if (const auto* coords = CommandBus::getArg<std::string>(args, "coordinates"); coords && !coords->empty()) {
                 const std::string c = toLowerCopy(*coords);
                 if (c == "object") worldSpace = false;
@@ -3454,67 +3463,115 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const Mat4d leadWorld = scene.worldTransforms()[leadSl];
             const Mat4d leadFrame = Mat4d::mulAffine(leadWorld, scene.localPivots()[leadSl]);
             const u32 leadParentSl = scene.parentSlots()[leadSl];
-            const Mat4d ref = (!worldSpace && leadParentSl != kInvalidU32)
-                                  ? scene.worldTransforms()[leadParentSl]
-                                  : Mat4d::identity();
+            Mat4d ref = Mat4d::identity();
+            if (!worldSpace && leadParentSl != kInvalidU32 && scene.kinds()[leadParentSl] != EntityKind::Cloner) {
+                const Mat4d& pw = scene.worldTransforms()[leadParentSl];
+                ref = Mat4d::polarDecomposeBasis(pw);
+                ref.m[12] = pw.m[12]; ref.m[13] = pw.m[13]; ref.m[14] = pw.m[14];
+            }
             const Mat4d refInv = Mat4d::inverseAffine(ref);
             const Mat4d relFrame = Mat4d::mulAffine(refInv, leadFrame);
             const Vec3d pivotW = leadFrame.translationVec();
             const Vec3d curPosMm = relFrame.translationVec() * 1000.0;
             const Mat4d curRotR  = Mat4d::polarDecomposeBasis(relFrame);
 
-            Mat4d basis = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(leadFrame);
-            basis.m[12] = basis.m[13] = basis.m[14] = 0.0;
-            const Mat4d basisInv = Mat4d::inverseAffine(basis);
+            auto makeBasis = [&]() -> Mat4d {
+                const Mat4d curF = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
+                Mat4d b = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(curF);
+                b.m[12] = b.m[13] = b.m[14] = 0.0;
+                return b;
+            };
+            const Mat4d basis = makeBasis();
 
-            auto measureSizeMm = [&]() -> Vec3d {
+            auto measureSizeMm = [&](const Mat4d& measBasis) -> Vec3d {
+                const Mat4d bInv = Mat4d::inverseAffine(measBasis);
                 Vec3d bmin{ 1e30,  1e30,  1e30};
                 Vec3d bmax{-1e30, -1e30, -1e30};
                 bool any = false;
+                std::unordered_set<u32> subRaws, occOwners;
+                std::vector<EvaluatedOccurrence> freshOccs;
                 for (EntityId eid : roots) {
-                    const u32 sl = scene.toDense(eid);
-                    const Mat4d m = Mat4d::mulAffine(basisInv, scene.worldTransforms()[sl]);
-                    const u32 mi = scene.meshIndices()[sl];
-                    if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                        for (const Vec3f& p : (*meshes)[mi].positions) {
+                    for (EntityId desc : scene.subtreeOf(eid)) {
+                        if (!scene.isAlive(desc)) continue;
+                        subRaws.insert(desc.raw);
+                        const EntityKind dk = scene.kinds()[scene.toDense(desc)];
+                        if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
+                            scene.collectGeneratorOccurrencesFor(desc, freshOccs);
+                        }
+                    }
+                }
+                for (const auto& occ : freshOccs) {
+                    if (!subRaws.contains(occ.ownerId.raw)) continue;
+                    if (meshes && occ.meshIndex < meshes->size() && !(*meshes)[occ.meshIndex].positions.empty()) {
+                        occOwners.insert(occ.ownerId.raw);
+                        const Mat4d m = Mat4d::mulAffine(bInv, occ.world);
+                        for (const Vec3f& p : (*meshes)[occ.meshIndex].positions) {
                             const Vec3d q = m.transformPoint({p.x, p.y, p.z});
                             bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
                             bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
                             any = true;
                         }
-                    } else if (const auto* sd = scene.splineData(eid); sd && !sd->cage.vertices.empty()) {
-                        for (const auto& v : sd->cage.vertices) {
-                            const Vec3d q = m.transformPoint(v.pos);
-                            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                            any = true;
+                    }
+                }
+                auto consumedBySelectedGen = [&](EntityId desc) -> bool {
+                    EntityId cur = scene.parentOf(desc);
+                    while (cur.isValid() && scene.isAlive(cur)) {
+                        if (occOwners.contains(cur.raw)) {
+                            const EntityKind pk = scene.kinds()[scene.toDense(cur)];
+                            if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
+                                pk == EntityKind::Boolean || pk == EntityKind::Unite) {
+                                return true;
+                            }
+                        }
+                        cur = scene.parentOf(cur);
+                    }
+                    return false;
+                };
+                for (EntityId eid : roots) {
+                    for (EntityId desc : scene.subtreeOf(eid)) {
+                        if (!scene.isAlive(desc) || occOwners.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
+                        const u32 sl = scene.toDense(desc);
+                        const Mat4d m = Mat4d::mulAffine(bInv, scene.worldTransforms()[sl]);
+                        const u32 mi = scene.meshIndices()[sl];
+                        if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                            for (const Vec3f& p : (*meshes)[mi].positions) {
+                                const Vec3d q = m.transformPoint({p.x, p.y, p.z});
+                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
+                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
+                                any = true;
+                            }
+                        } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
+                            for (const auto& v : sd->cage.vertices) {
+                                const Vec3d q = m.transformPoint(v.pos);
+                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
+                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
+                                any = true;
+                            }
                         }
                     }
                 }
                 if (any) return (bmax - bmin) * 1000.0;
-                return leadFrame.columnLengths() * 1000.0;
+                return Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]).columnLengths() * 1000.0;
             };
 
-            const Vec3d curSizeMm = measureSizeMm();
-            Mat4d deltaW = Mat4d::identity();
+            const Vec3d curSizeMm = measureSizeMm(basis);
+            bool hasStretch = false;
+            f64 stretchFactors[3] = {1.0, 1.0, 1.0};
+            Mat4d postDeltaW = Mat4d::identity();
 
             if (reqSz) {
-                Vec3d sf{1.0, 1.0, 1.0};
                 const f64 reqArr[3] = {reqSz->x, reqSz->y, reqSz->z};
                 const f64 curArr[3] = {curSizeMm.x, curSizeMm.y, curSizeMm.z};
-                f64 sfArr[3] = {1.0, 1.0, 1.0};
                 for (int k = 0; k < 3; ++k) {
                     if (curArr[k] > 1e-9) {
                         if (reqArr[k] <= 1e-9) return {false, "Size is below minimum for non-flat dimension"};
-                        sfArr[k] = reqArr[k] / curArr[k];
+                        stretchFactors[k] = reqArr[k] / curArr[k];
+                        hasStretch = true;
                     } else {
                         if (std::abs(reqArr[k]) > 1e-9) return {false, "Cannot scale a zero-thickness dimension"};
-                        sfArr[k] = 1.0;
+                        stretchFactors[k] = 1.0;
                     }
                 }
-                sf = {sfArr[0], sfArr[1], sfArr[2]};
-                const Mat4d scLocal = Mat4d::mulAffine(basis, Mat4d::mulAffine(Mat4d::scale(sf), basisInv));
-                deltaW = Mat4d::mulAffine(aboutPivot(scLocal, pivotW), deltaW);
             }
             if (reqRot) {
                 const Vec3d reqRad = (*reqRot) * (kPiD / 180.0);
@@ -3523,25 +3580,45 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 Mat4d refR = Mat4d::polarDecomposeBasis(ref);
                 refR.m[12] = refR.m[13] = refR.m[14] = 0.0;
                 const Mat4d worldDeltaR = Mat4d::mulAffine(refR, Mat4d::mulAffine(relDeltaR, Mat4d::inverseAffine(refR)));
-                deltaW = Mat4d::mulAffine(aboutPivot(worldDeltaR, pivotW), deltaW);
+                postDeltaW = Mat4d::mulAffine(aboutPivot(worldDeltaR, pivotW), postDeltaW);
             }
             if (reqPos) {
                 const Vec3d dPosM = ref.transformVector((*reqPos - curPosMm) * 0.001);
-                deltaW = Mat4d::mulAffine(Mat4d::translation(dPosM), deltaW);
+                postDeltaW = Mat4d::mulAffine(Mat4d::translation(dPosM), postDeltaW);
             }
 
-            if (std::abs(deltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
+            if (std::abs(postDeltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
 
             TransformDeltaEntry entry{};
             for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
                 const Mat4d before = scene.localTransforms()[sl];
-                const u32 pSlot = scene.parentSlots()[sl];
-                const Mat4d parentW = (pSlot != kInvalidU32) ? scene.worldTransforms()[pSlot] : Mat4d::identity();
-                const Mat4d newW = Mat4d::mulAffine(deltaW, scene.worldTransforms()[sl]);
-                const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
-                scene.setLocalTransform(id, after);
-                entry.items.push_back({id, before, after, Mat4d::identity(), Mat4d::identity(), false, scene.guids()[sl]});
+                const Mat4d beforePiv = scene.localPivots()[sl];
+                const Mat4d beforeW = scene.worldTransforms()[sl];
+                if (editPivot) {
+                    const Mat4d pivWNew = Mat4d::mulAffine(postDeltaW, Mat4d::mulAffine(beforeW, beforePiv));
+                    const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
+                    scene.setLocalPivot(id, afterPiv);
+                    entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
+                } else {
+                    const u32 pSlot = scene.parentSlots()[sl];
+                    const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
+                                              ? scene.worldTransforms()[pSlot]
+                                              : Mat4d::identity();
+                    Mat4d newW = beforeW;
+                    if (hasStretch) {
+                        for (int k = 0; k < 3; ++k) {
+                            if (stretchFactors[k] != 1.0) {
+                                const Vec3d ax{basis.m[k * 4], basis.m[k * 4 + 1], basis.m[k * 4 + 2]};
+                                newW = Mat4d::applyStretchAbout(newW, ax, stretchFactors[k], pivotW);
+                            }
+                        }
+                    }
+                    newW = Mat4d::mulAffine(postDeltaW, newW);
+                    const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
+                    scene.setLocalTransform(id, after);
+                    entry.items.push_back({id, before, after, beforePiv, beforePiv, false, scene.guids()[sl]});
+                }
             }
             if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
             scene.evaluateHierarchy(jobs);
@@ -3550,7 +3627,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const Mat4d afterRel = Mat4d::mulAffine(refInv, afterFrame);
             const Vec3d outPos = afterRel.translationVec() * 1000.0;
             const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
-            const Vec3d outSz  = measureSizeMm();
+            const Vec3d outSz  = measureSizeMm(makeBasis());
             std::ostringstream oss;
             oss.precision(12);
             oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
@@ -3563,10 +3640,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"transform.set", "Set absolute channel (position|rotation|size) axis (0|1|2) value on entities (1 Undo)",
          {{"ids", ArgType::EntityList, false}, {"channel", ArgType::String, true}, {"axis", ArgType::Int, true},
           {"value", ArgType::Double, true}, {"coordinates", ArgType::String, false}}},
-        [&scene, meshes, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
+            const auto* explicitIds = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            const bool livePivot = state->viewport.isPivotEdit ? state->viewport.isPivotEdit() : state->pivotEdit;
+            const bool liveObj   = state->viewport.isObjectCoords ? state->viewport.isObjectCoords() : (state->coordSpace == "object");
+            const bool editPivot = !explicitIds && livePivot;
             std::vector<EntityId> roots;
-            if (const auto* list = CommandBus::getArg<std::vector<EntityId>>(args, "ids")) {
-                for (EntityId id : *list) {
+            if (explicitIds) {
+                for (EntityId id : *explicitIds) {
                     if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
                     roots.push_back(id);
                 }
@@ -3582,8 +3663,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (ch != "position" && ch != "rotation" && ch != "size" && ch != "scale") {
                 return {false, "channel must be position, rotation, or size"};
             }
-            const bool worldSpace = CommandBus::getArg<std::string>(args, "coordinates") &&
-                                    toLowerCopy(*CommandBus::getArg<std::string>(args, "coordinates")) == "world";
+            if (editPivot && (ch == "size" || ch == "scale")) {
+                return {false, "Cannot scale size while Pivot Edit is active"};
+            }
+            bool worldSpace = !liveObj;
+            if (const auto* coords = CommandBus::getArg<std::string>(args, "coordinates"); coords && !coords->empty()) {
+                const std::string c = toLowerCopy(*coords);
+                if (c == "object") worldSpace = false;
+                else if (c == "world") worldSpace = true;
+                else return {false, "coordinates must be 'world' or 'object'"};
+            }
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
@@ -3596,48 +3685,102 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const u32 leadSl = scene.toDense(lead);
             const Mat4d leadFrame = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
             const u32 leadParentSl = scene.parentSlots()[leadSl];
-            const Mat4d ref = (!worldSpace && leadParentSl != kInvalidU32)
-                                  ? scene.worldTransforms()[leadParentSl]
-                                  : Mat4d::identity();
+            Mat4d ref = Mat4d::identity();
+            if (!worldSpace && leadParentSl != kInvalidU32 && scene.kinds()[leadParentSl] != EntityKind::Cloner) {
+                const Mat4d& pw = scene.worldTransforms()[leadParentSl];
+                ref = Mat4d::polarDecomposeBasis(pw);
+                ref.m[12] = pw.m[12]; ref.m[13] = pw.m[13]; ref.m[14] = pw.m[14];
+            }
             const Mat4d refInv = Mat4d::inverseAffine(ref);
             const Mat4d relFrame = Mat4d::mulAffine(refInv, leadFrame);
             const Vec3d pivotW = leadFrame.translationVec();
             const Vec3d curPosMm = relFrame.translationVec() * 1000.0;
             const Mat4d curRotR  = Mat4d::polarDecomposeBasis(relFrame);
 
-            Mat4d basis = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(leadFrame);
-            basis.m[12] = basis.m[13] = basis.m[14] = 0.0;
-            const Mat4d basisInv = Mat4d::inverseAffine(basis);
+            auto makeBasis = [&]() -> Mat4d {
+                const Mat4d curF = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
+                Mat4d b = worldSpace ? Mat4d::identity() : Mat4d::polarDecomposeBasis(curF);
+                b.m[12] = b.m[13] = b.m[14] = 0.0;
+                return b;
+            };
+            const Mat4d basis = makeBasis();
 
-            auto measureSizeMm = [&]() -> Vec3d {
+            auto measureSizeMm = [&](const Mat4d& measBasis) -> Vec3d {
+                const Mat4d bInv = Mat4d::inverseAffine(measBasis);
                 Vec3d bmin{ 1e30,  1e30,  1e30};
                 Vec3d bmax{-1e30, -1e30, -1e30};
                 bool any = false;
+                std::unordered_set<u32> subRaws, occOwners;
+                std::vector<EvaluatedOccurrence> freshOccs;
                 for (EntityId eid : roots) {
-                    const u32 sl = scene.toDense(eid);
-                    const Mat4d m = Mat4d::mulAffine(basisInv, scene.worldTransforms()[sl]);
-                    const u32 mi = scene.meshIndices()[sl];
-                    if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                        for (const Vec3f& p : (*meshes)[mi].positions) {
-                            const Vec3d q = m.transformPoint({p.x, p.y, p.z});
-                            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                            any = true;
+                    for (EntityId desc : scene.subtreeOf(eid)) {
+                        if (!scene.isAlive(desc)) continue;
+                        subRaws.insert(desc.raw);
+                        const EntityKind dk = scene.kinds()[scene.toDense(desc)];
+                        if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
+                            scene.collectGeneratorOccurrencesFor(desc, freshOccs);
                         }
-                    } else if (const auto* sd = scene.splineData(eid); sd && !sd->cage.vertices.empty()) {
-                        for (const auto& v : sd->cage.vertices) {
-                            const Vec3d q = m.transformPoint(v.pos);
+                    }
+                }
+                for (const auto& occ : freshOccs) {
+                    if (!subRaws.contains(occ.ownerId.raw)) continue;
+                    if (meshes && occ.meshIndex < meshes->size() && !(*meshes)[occ.meshIndex].positions.empty()) {
+                        occOwners.insert(occ.ownerId.raw);
+                        const Mat4d m = Mat4d::mulAffine(bInv, occ.world);
+                        for (const Vec3f& p : (*meshes)[occ.meshIndex].positions) {
+                            const Vec3d q = m.transformPoint({p.x, p.y, p.z});
                             bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
                             bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
                             any = true;
                         }
                     }
                 }
+                auto consumedBySelectedGen = [&](EntityId desc) -> bool {
+                    EntityId cur = scene.parentOf(desc);
+                    while (cur.isValid() && scene.isAlive(cur)) {
+                        if (occOwners.contains(cur.raw)) {
+                            const EntityKind pk = scene.kinds()[scene.toDense(cur)];
+                            if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
+                                pk == EntityKind::Boolean || pk == EntityKind::Unite) {
+                                return true;
+                            }
+                        }
+                        cur = scene.parentOf(cur);
+                    }
+                    return false;
+                };
+                for (EntityId eid : roots) {
+                    for (EntityId desc : scene.subtreeOf(eid)) {
+                        if (!scene.isAlive(desc) || occOwners.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
+                        const u32 sl = scene.toDense(desc);
+                        const Mat4d m = Mat4d::mulAffine(bInv, scene.worldTransforms()[sl]);
+                        const u32 mi = scene.meshIndices()[sl];
+                        if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                            for (const Vec3f& p : (*meshes)[mi].positions) {
+                                const Vec3d q = m.transformPoint({p.x, p.y, p.z});
+                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
+                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
+                                any = true;
+                            }
+                        } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
+                            for (const auto& v : sd->cage.vertices) {
+                                const Vec3d q = m.transformPoint(v.pos);
+                                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
+                                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
+                                any = true;
+                            }
+                        }
+                    }
+                }
                 if (any) return (bmax - bmin) * 1000.0;
-                return leadFrame.columnLengths() * 1000.0;
+                return Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]).columnLengths() * 1000.0;
             };
 
             Mat4d deltaW = Mat4d::identity();
+            bool useStretch = false;
+            Vec3d stretchAxis{1.0, 0.0, 0.0};
+            f64 stretchRatio = 1.0;
+
             if (ch == "position") {
                 Vec3d reqPos = curPosMm;
                 if (axis == 0) reqPos.x = val; else if (axis == 1) reqPos.y = val; else reqPos.z = val;
@@ -3653,7 +3796,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const Mat4d worldDeltaR = Mat4d::mulAffine(refR, Mat4d::mulAffine(relDeltaR, Mat4d::inverseAffine(refR)));
                 deltaW = Mat4d::mulAffine(aboutPivot(worldDeltaR, pivotW), deltaW);
             } else {
-                const Vec3d curSizeMm = measureSizeMm();
+                const Vec3d curSizeMm = measureSizeMm(basis);
                 const f64 curExtent = (axis == 0) ? curSizeMm.x : ((axis == 1) ? curSizeMm.y : curSizeMm.z);
                 f64 sfAxis = 1.0;
                 if (curExtent > 1e-9) {
@@ -3663,10 +3806,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (std::abs(val) > 1e-9) return {false, "Cannot scale a zero-thickness dimension"};
                     sfAxis = 1.0;
                 }
-                Vec3d sf{1.0, 1.0, 1.0};
-                if (axis == 0) sf.x = sfAxis; else if (axis == 1) sf.y = sfAxis; else sf.z = sfAxis;
-                const Mat4d scLocal = Mat4d::mulAffine(basis, Mat4d::mulAffine(Mat4d::scale(sf), basisInv));
-                deltaW = Mat4d::mulAffine(aboutPivot(scLocal, pivotW), deltaW);
+                stretchAxis  = {basis.m[axis * 4], basis.m[axis * 4 + 1], basis.m[axis * 4 + 2]};
+                stretchRatio = sfAxis;
+                useStretch   = true;
             }
 
             if (std::abs(deltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
@@ -3675,12 +3817,25 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
                 const Mat4d before = scene.localTransforms()[sl];
-                const u32 pSlot = scene.parentSlots()[sl];
-                const Mat4d parentW = (pSlot != kInvalidU32) ? scene.worldTransforms()[pSlot] : Mat4d::identity();
-                const Mat4d newW = Mat4d::mulAffine(deltaW, scene.worldTransforms()[sl]);
-                const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
-                scene.setLocalTransform(id, after);
-                entry.items.push_back({id, before, after, Mat4d::identity(), Mat4d::identity(), false, scene.guids()[sl]});
+                const Mat4d beforePiv = scene.localPivots()[sl];
+                const Mat4d beforeW = scene.worldTransforms()[sl];
+                if (editPivot) {
+                    const Mat4d pivWNew = Mat4d::mulAffine(deltaW, Mat4d::mulAffine(beforeW, beforePiv));
+                    const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
+                    scene.setLocalPivot(id, afterPiv);
+                    entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
+                } else {
+                    const u32 pSlot = scene.parentSlots()[sl];
+                    const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
+                                              ? scene.worldTransforms()[pSlot]
+                                              : Mat4d::identity();
+                    const Mat4d newW = useStretch
+                                           ? Mat4d::applyStretchAbout(beforeW, stretchAxis, stretchRatio, pivotW)
+                                           : Mat4d::mulAffine(deltaW, beforeW);
+                    const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
+                    scene.setLocalTransform(id, after);
+                    entry.items.push_back({id, before, after, beforePiv, beforePiv, false, scene.guids()[sl]});
+                }
             }
             if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
             scene.evaluateHierarchy(jobs);
@@ -3689,7 +3844,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const Mat4d afterRel = Mat4d::mulAffine(refInv, afterFrame);
             const Vec3d outPos = afterRel.translationVec() * 1000.0;
             const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
-            const Vec3d outSz  = measureSizeMm();
+            const Vec3d outSz  = measureSizeMm(makeBasis());
             std::ostringstream oss;
             oss.precision(12);
             oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
@@ -6756,6 +6911,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             if (newMode) {
                 state->selectionMode = *newMode;
+            }
+            if (const auto* crd = CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
+                const std::string cl = toLowerCopy(*crd);
+                if (cl == "world" || cl == "object") state->coordSpace = cl;
+            }
+            if (const auto* pv = CommandBus::getArg<bool>(args, "pivot")) {
+                state->pivotEdit = *pv;
+            }
+            if (const auto* qn = CommandBus::getArg<bool>(args, "quantize")) {
+                state->quantizeEnabled = *qn;
+                if (*qn) state->snapEnabled = false;
+            }
+            if (const auto* sn = CommandBus::getArg<bool>(args, "snap")) {
+                state->snapEnabled = *sn;
+                if (*sn) state->quantizeEnabled = false;
             }
             if (const auto* camStr = CommandBus::getArg<std::string>(args, "camera"); camStr && !camStr->empty()) {
                 const auto nums = parseFlatNumbers(*camStr);
