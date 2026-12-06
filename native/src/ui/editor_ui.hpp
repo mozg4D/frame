@@ -621,6 +621,7 @@ private:
 
     void ensureTreeCache(const SceneStore& scene);
     void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
+public:
     void readSelectedCoords(const SceneStore& scene,
                             editor::CoordSpace space,
                             bool pivotEdit,
@@ -640,6 +641,7 @@ private:
                          std::span<const CanonicalMesh> meshes = {},
                          const mesh_edit::ComponentSelection* compSel = nullptr);
 
+private:
     void applyMaterialField(SceneStore& scene,
                             editor::CommandBus& bus,
                             u32 fieldId,
@@ -879,6 +881,12 @@ private:
     EntityId       scrubEntity_             = EntityId::invalid();
     Mat4d          scrubBeforeLocal_        = Mat4d::identity();
     Mat4d          scrubBeforePivot_        = Mat4d::identity();
+    struct ScrubRootSnap {
+        EntityId id = EntityId::invalid();
+        Mat4d    beforeLocal = Mat4d::identity();
+        Mat4d    beforePivot = Mat4d::identity();
+    };
+    std::vector<ScrubRootSnap> scrubBeforeRoots_;
     bool           scrubAffectsPivot_       = false;
     bool           scrubMutated_            = false;
     MaterialRecord scrubBeforeMat_{};

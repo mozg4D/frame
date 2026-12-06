@@ -240,17 +240,25 @@ struct Mat4d {
         return r;
     }
 
-    // Exact Float64 affine inverse (preserves non-uniform scale, reflection & shear!)
+    // Exact Float64 affine inverse (preserves non-uniform scale, reflection & shear, scale-normalized for extreme scales!)
     static Mat4d inverseAffine(const Mat4d& a) {
         const Vec3d c0{a.m[0], a.m[1], a.m[2]};
         const Vec3d c1{a.m[4], a.m[5], a.m[6]};
         const Vec3d c2{a.m[8], a.m[9], a.m[10]};
-        const Vec3d r0 = cross(c1, c2);
-        const Vec3d r1 = cross(c2, c0);
-        const Vec3d r2 = cross(c0, c1);
-        const f64 det = dot(c0, r0);
-        if (std::abs(det) < 1e-30) return identity();
-        const f64 invDet = 1.0 / det;
+        const f64 maxAbs = std::max({std::abs(c0.x), std::abs(c0.y), std::abs(c0.z),
+                                     std::abs(c1.x), std::abs(c1.y), std::abs(c1.z),
+                                     std::abs(c2.x), std::abs(c2.y), std::abs(c2.z)});
+        if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) return identity();
+        const f64 invS = 1.0 / maxAbs;
+        const Vec3d s0 = c0 * invS;
+        const Vec3d s1 = c1 * invS;
+        const Vec3d s2 = c2 * invS;
+        const Vec3d r0 = cross(s1, s2);
+        const Vec3d r1 = cross(s2, s0);
+        const Vec3d r2 = cross(s0, s1);
+        const f64 det = dot(s0, r0);
+        if (!std::isfinite(det) || std::abs(det) < 1e-30) return identity();
+        const f64 invDet = invS / det;
         Mat4d inv{};
         // Rows of adjugate divided by det = rows of A^{-1} -> write into columns
         inv.m[0] = r0.x * invDet; inv.m[4] = r0.y * invDet; inv.m[8]  = r0.z * invDet;
@@ -264,31 +272,70 @@ struct Mat4d {
         return inv;
     }
 
+    // Cancellation-free stretch of affine frame `m` by `factor` along unit `axisDir` about `pivot`.
+    // Avoids O(1) - O(1) precision loss when scaling rotated frames down near zero and back.
+    static Mat4d applyStretchAbout(const Mat4d& m, Vec3d axisDir, f64 factor, Vec3d pivot) {
+        const Vec3d u = normalize(axisDir);
+        if (length(u) < 1e-12 || !std::isfinite(factor)) return m;
+        Mat4d out = m;
+        for (int j = 0; j < 3; ++j) {
+            const Vec3d c{m.m[j * 4], m.m[j * 4 + 1], m.m[j * 4 + 2]};
+            const f64 len = length(c);
+            if (!(len > 0.0)) continue;
+            const f64 proj = dot(c, u);
+            const Vec3d perp = c - u * proj;
+            const f64 perpLen = length(perp);
+            Vec3d nc = c;
+            if (perpLen <= len * 1e-13) {
+                nc = c * factor;
+            } else if (std::abs(proj) <= len * 1e-13) {
+                nc = c;
+            } else {
+                nc = perp + u * (factor * proj);
+            }
+            out.m[j * 4]     = nc.x;
+            out.m[j * 4 + 1] = nc.y;
+            out.m[j * 4 + 2] = nc.z;
+        }
+        const Vec3d dp = m.translationVec() - pivot;
+        const Vec3d nt = pivot + dp + u * ((factor - 1.0) * dot(dp, u));
+        out.m[12] = nt.x;
+        out.m[13] = nt.y;
+        out.m[14] = nt.z;
+        return out;
+    }
+
+    static Mat4d applyUniformScaleAbout(const Mat4d& m, f64 factor, Vec3d pivot) {
+        if (!std::isfinite(factor)) return m;
+        Mat4d out = m;
+        for (int j = 0; j < 3; ++j) {
+            out.m[j * 4]     = m.m[j * 4] * factor;
+            out.m[j * 4 + 1] = m.m[j * 4 + 1] * factor;
+            out.m[j * 4 + 2] = m.m[j * 4 + 2] * factor;
+        }
+        const Vec3d nt = pivot + (m.translationVec() - pivot) * factor;
+        out.m[12] = nt.x;
+        out.m[13] = nt.y;
+        out.m[14] = nt.z;
+        return out;
+    }
+
     // Higham iterative Float64 polar decomposition of upper-left 3x3 -> pure right-handed orthonormal rotation Q
-    // (Frame contract: supplies orthonormal gizmo basis without accumulating shear!)
+    // (Frame contract: scale-normalized Frobenius-scaled iteration converging even at extreme aspect ratios!)
     static Mat4d polarDecomposeBasis(const Mat4d& a) {
         f64 q[9] = {
             a.m[0], a.m[1], a.m[2],
             a.m[4], a.m[5], a.m[6],
             a.m[8], a.m[9], a.m[10]
         };
-        const Vec3d c0{q[0], q[1], q[2]};
-        const Vec3d c1{q[3], q[4], q[5]};
-        const Vec3d c2{q[6], q[7], q[8]};
-        const f64 det0 = dot(c0, cross(c1, c2));
-        if (std::abs(det0) < 1e-24) return identity();
-        if (det0 < 0.0) {
-            // Flip reflection so polar basis stays right-handed (det = +1)
-            for (f64& v : q) v = -v;
-        }
-        // Normalize Frobenius norm for rapid quadratic convergence
-        f64 normF = 0.0;
-        for (f64 v : q) normF += v * v;
-        if (normF > 1e-30) {
-            const f64 invS = std::sqrt(3.0 / normF);
-            for (f64& v : q) v *= invS;
-        }
-        for (int iter = 0; iter < 12; ++iter) {
+        f64 err = 1e30;
+        for (int iter = 0; iter < 40; ++iter) {
+            f64 maxAbs = 0.0;
+            for (f64 v : q) maxAbs = std::max(maxAbs, std::abs(v));
+            if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) break;
+            const f64 invMax = 1.0 / maxAbs;
+            for (f64& v : q) v *= invMax;
+
             const Vec3d k0{q[0], q[1], q[2]};
             const Vec3d k1{q[3], q[4], q[5]};
             const Vec3d k2{q[6], q[7], q[8]};
@@ -296,26 +343,40 @@ struct Mat4d {
             const Vec3d adj1 = cross(k2, k0);
             const Vec3d adj2 = cross(k0, k1);
             const f64 det = dot(k0, adj0);
-            if (std::abs(det) < 1e-24) break;
+            if (!std::isfinite(det) || std::abs(det) < 1e-30) break;
             const f64 invDet = 1.0 / det;
-            // Q^{-T} has columns adj0/det, adj1/det, adj2/det!
             const f64 invT[9] = {
                 adj0.x * invDet, adj0.y * invDet, adj0.z * invDet,
                 adj1.x * invDet, adj1.y * invDet, adj1.z * invDet,
                 adj2.x * invDet, adj2.y * invDet, adj2.z * invDet
             };
-            f64 diff = 0.0;
+            f64 normQ2 = 0.0, normI2 = 0.0;
             for (int i = 0; i < 9; ++i) {
-                const f64 next = 0.5 * (q[i] + invT[i]);
-                diff += std::abs(next - q[i]);
-                q[i] = next;
+                normQ2 += q[i] * q[i];
+                normI2 += invT[i] * invT[i];
             }
-            if (diff < 1e-13) break;
+            const f64 gain = std::sqrt(std::sqrt(normI2)) / std::max(std::sqrt(std::sqrt(normQ2)), 1e-30);
+            if (!(gain > 0.0) || !std::isfinite(gain)) break;
+            const f64 invGain = 1.0 / gain;
+            for (int i = 0; i < 9; ++i) {
+                q[i] = 0.5 * (gain * q[i] + invT[i] * invGain);
+            }
+            err = 0.0;
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    const f64 d = q[i * 3] * q[j * 3] + q[i * 3 + 1] * q[j * 3 + 1] + q[i * 3 + 2] * q[j * 3 + 2];
+                    err = std::max(err, std::abs(d - (i == j ? 1.0 : 0.0)));
+                }
+            }
+            if (err < 1e-15) break;
         }
-        // Final Gram-Schmidt polish to guarantee exact orthogonality
+        if (!std::isfinite(err) || err > 1e-9) return identity();
         Vec3d x = normalize(Vec3d{q[0], q[1], q[2]});
         Vec3d y = normalize(Vec3d{q[3], q[4], q[5]} - x * dot(Vec3d{q[3], q[4], q[5]}, x));
-        Vec3d z = normalize(cross(x, y));
+        Vec3d z = normalize(Vec3d{q[6], q[7], q[8]} - x * dot(Vec3d{q[6], q[7], q[8]}, x) - y * dot(Vec3d{q[6], q[7], q[8]}, y));
+        if (dot(x, cross(y, z)) < 0.0) {
+            x = -x;
+        }
         Mat4d out{};
         out.m[0] = x.x; out.m[1] = x.y; out.m[2]  = x.z;
         out.m[4] = y.x; out.m[5] = y.y; out.m[6]  = y.z;

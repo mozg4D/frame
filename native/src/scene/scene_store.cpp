@@ -4164,9 +4164,52 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
         anyPt = true;
     };
 
+    std::unordered_set<u32> subtreeRaws;
+    std::unordered_set<u32> ownersWithOcc;
+    std::vector<EvaluatedOccurrence> freshOccs;
     for (EntityId root : roots) {
         for (EntityId nid : subtreeOf(root)) {
             if (!isAlive(nid)) continue;
+            subtreeRaws.insert(nid.raw);
+            const EntityKind nk = kinds_[handles_.toDense(nid)];
+            if (nk == EntityKind::Cloner || nk == EntityKind::Instance || nk == EntityKind::Symmetry) {
+                collectGeneratorOccurrencesFor(nid, freshOccs);
+            }
+        }
+    }
+    for (const auto& occ : freshOccs) {
+        if (!subtreeRaws.contains(occ.ownerId.raw)) continue;
+        if (occ.meshIndex < meshes.size() && !meshes[occ.meshIndex].positions.empty()) {
+            ownersWithOcc.insert(occ.ownerId.raw);
+            const Aabb3f& b = meshes[occ.meshIndex].bounds;
+            for (int c = 0; c < 8; ++c) {
+                pushPt(occ.world.transformPoint({
+                    (c & 1) ? b.max.x : b.min.x,
+                    (c & 2) ? b.max.y : b.min.y,
+                    (c & 4) ? b.max.z : b.min.z
+                }));
+            }
+        }
+    }
+
+    auto consumedBySelectedGen = [&](EntityId nid) -> bool {
+        EntityId cur = parentOf(nid);
+        while (cur.isValid() && isAlive(cur)) {
+            if (ownersWithOcc.contains(cur.raw)) {
+                const EntityKind pk = kinds_[handles_.toDense(cur)];
+                if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
+                    pk == EntityKind::Boolean || pk == EntityKind::Unite) {
+                    return true;
+                }
+            }
+            cur = parentOf(cur);
+        }
+        return false;
+    };
+
+    for (EntityId root : roots) {
+        for (EntityId nid : subtreeOf(root)) {
+            if (!isAlive(nid) || ownersWithOcc.contains(nid.raw) || consumedBySelectedGen(nid)) continue;
             const u32 ns = handles_.toDense(nid);
             const Mat4d dispW = applySym
                                     ? Mat4d::mulAffine(activeSymOcc_.sourceToOcc, worldTransforms_[ns])

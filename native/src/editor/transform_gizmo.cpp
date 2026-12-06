@@ -281,11 +281,29 @@ f64 TransformGizmo::computeSnapGuideStep(Vec3d pivot, const ViewportCamera& cam,
     return (minor / pixel >= 10.0) ? minor : major;
 }
 
+f64 TransformGizmo::computeOrthoGridMinorStep(const ViewportCamera& cam, u32 viewH, f32 dpiScale) {
+    const f64 pixel = std::max(cam.worldPerPixelAt(cam.targetWorld(), std::max(viewH, 1u)), 1e-12);
+    const f64 pixelCss = pixel * static_cast<f64>(std::max(dpiScale, 0.5f));
+    const f64 major = std::pow(10.0, std::ceil(std::log10(120.0 * pixelCss)));
+    return major * 0.1;
+}
+
+void TransformGizmo::recordOrthoQuantStep(const ViewportCamera& cam, u32 viewH, f32 dpiScale) {
+    if (!cam.isOrtho() || viewH == 0) return;
+    dpiScale_ = std::max(dpiScale, 0.5f);
+    const f64 step = computeOrthoGridMinorStep(cam, viewH, dpiScale_);
+    if (std::isfinite(step) && step > 0.0) {
+        lastOrthoQuantStep_    = step;
+        hasLastOrthoQuantStep_ = true;
+    }
+}
+
 f64 TransformGizmo::computeQuantStep(const ViewportCamera& cam, u32 viewH) const {
     if (cam.isOrtho()) {
-        const f64 pixel = std::max(cam.worldPerPixelAt(cam.targetWorld(), std::max(viewH, 1u)), 1e-12);
-        const f64 major = std::pow(10.0, std::ceil(std::log10(120.0 * pixel)));
-        return major * 0.1;
+        return computeOrthoGridMinorStep(cam, viewH, dpiScale_);
+    }
+    if (hasLastOrthoQuantStep_ && std::isfinite(lastOrthoQuantStep_) && lastOrthoQuantStep_ > 0.0) {
+        return lastOrthoQuantStep_;
     }
     return 1.0 / std::max(displayUnitScale_, 1e-9);
 }
@@ -346,23 +364,38 @@ Vec3d TransformGizmo::orthographicGridCandidate(Vec3d pivotWorld,
     return chosen;
 }
 
-bool TransformGizmo::intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit) {
+bool TransformGizmo::intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit, bool requireFront) {
     const f64 denom = dot(rayDir, planeNormal);
     if (std::abs(denom) < 1e-8) return false;
     const f64 t = dot(planePt - rayOrigin, planeNormal) / denom;
-    if (t < -1e6) return false;
+    if (requireFront) {
+        if (!(t > 1e-4) || !std::isfinite(t)) return false;
+    } else {
+        if (t < -1e6 || !std::isfinite(t)) return false;
+    }
     outHit = rayOrigin + rayDir * t;
     return true;
 }
 
 f64 TransformGizmo::closestParamOnAxis(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir) {
+    f64 param = 0.0;
+    if (!closestParamOnAxisSafe(rayOrigin, rayDir, axisOrigin, axisDir, false, param)) return 0.0;
+    return param;
+}
+
+bool TransformGizmo::closestParamOnAxisSafe(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir, bool requireFront, f64& outParam) {
     const Vec3d w0 = axisOrigin - rayOrigin;
     const f64 b = dot(axisDir, rayDir);
     const f64 d = dot(axisDir, w0);
     const f64 e = dot(rayDir, w0);
     const f64 denom = 1.0 - b * b;
-    if (std::abs(denom) < 1e-8) return 0.0;
-    return (b * e - d) / denom;
+    if (std::abs(denom) < 1e-8) return false;
+    const f64 tAxis = (b * e - d) / denom;
+    const f64 sRay  = (e - b * d) / denom;
+    if (!std::isfinite(tAxis) || !std::isfinite(sRay)) return false;
+    if (requireFront && !(sRay > 1e-4)) return false;
+    outParam = tAxis;
+    return true;
 }
 
 std::array<f64, 3> TransformGizmo::computeReflectionSigns(Vec3d pivotWorld, const Mat4d& basis, const ViewportCamera& cam) const {
@@ -787,32 +820,85 @@ void TransformGizmo::initRotateAndFeedbackState(const ViewportCamera& cam,
                                                 f32 mouseY,
                                                 GizmoPart part) {
     rotHasLastAngle_     = false;
+    rotUseEllipse_       = false;
     rotLastRawAngle_     = 0.0;
     rotTurns_            = 0;
     lastRotateAngleDeg_  = 0.0;
     lastDragMousePx_     = {mouseX, mouseY};
     lastMoveDeltaWorld_  = {};
     lastValidWorldDelta_ = Mat4d::identity();
+    lastStretchActive_   = false;
+    lastStretchUniform_  = false;
+    lastStretchFactor_   = 1.0;
     if (isRotatePart(part)) lastGizmoOp_ = GizmoOp::Rotate;
     else if (isScalePart(part)) lastGizmoOp_ = GizmoOp::Scale;
     else lastGizmoOp_ = GizmoOp::Move;
 
     if (!isRotatePart(part)) return;
 
-    Vec3d rayO{}, rayD{};
-    cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
     const Vec3d axisDir = (part == GizmoPart::RotateScreen)
                               ? normalize(Vec3d{cam.forward().x, cam.forward().y, cam.forward().z})
-                              : basisAxis(startBasis_, axisIndexForPart(part));
-    Vec3d hit{};
-    if (intersectRayPlane(rayO, rayD, startPivotWorld_, axisDir, hit) &&
-        length(hit - startPivotWorld_) >= 1e-10) {
-        startPlaneHit_ = hit;
-    } else {
-        // Fallback perpendicular vector in the rotation plane if center was clicked directly
-        const Vec3d refAxis = (std::abs(axisDir.x) < 0.9) ? Vec3d{1.0, 0.0, 0.0} : Vec3d{0.0, 1.0, 0.0};
-        startPlaneHit_ = startPivotWorld_ + normalize(cross(axisDir, refAxis));
+                              : normalize(basisAxis(startBasis_, axisIndexForPart(part)));
+    const Vec3d refAxis = (std::abs(axisDir.x) < 0.9) ? Vec3d{1.0, 0.0, 0.0} : Vec3d{0.0, 1.0, 0.0};
+    const Vec3d u = normalize(cross(refAxis, axisDir));
+    const Vec3d v = normalize(cross(axisDir, u));
+
+    Vec2f atPx{};
+    const bool pivVisible = cam.projectWorldToScreen(startPivotWorld_, viewW, viewH, atPx);
+    const f64 eps = std::max(cam.worldPerPixelAt(startPivotWorld_, std::max(viewH, 1u)), 1e-9);
+    Vec2f suPx{}, svPx{};
+    const bool suOk = pivVisible && cam.projectWorldToScreen(startPivotWorld_ + u * eps, viewW, viewH, suPx);
+    const bool svOk = pivVisible && cam.projectWorldToScreen(startPivotWorld_ + v * eps, viewW, viewH, svPx);
+
+    const Vec3d toCam = cam.isOrtho()
+                            ? normalize(Vec3d{-cam.forward().x, -cam.forward().y, -cam.forward().z})
+                            : normalize(cam.positionWorld() - startPivotWorld_);
+    const f64 facing = std::abs(dot(axisDir, toCam));
+    rotAtPx_ = atPx;
+
+    if (suOk && svOk) {
+        const Vec2d du{static_cast<f64>(suPx.x - atPx.x) / eps, static_cast<f64>(suPx.y - atPx.y) / eps};
+        const Vec2d dv{static_cast<f64>(svPx.x - atPx.x) / eps, static_cast<f64>(svPx.y - atPx.y) / eps};
+        const f64 det = du.x * dv.y - du.y * dv.x;
+        if (facing > 0.12 && std::abs(det) > 1e-6 && std::isfinite(det)) {
+            rotUseEllipse_ = true;
+            rotDu_         = du;
+            rotDv_         = dv;
+            rotDet_        = det;
+            const f64 mx = static_cast<f64>(mouseX - atPx.x);
+            const f64 my = static_cast<f64>(mouseY - atPx.y);
+            const f64 cu = (dv.y * mx - dv.x * my) / det;
+            const f64 cv = (-du.y * mx + du.x * my) / det;
+            rotStartAngle_   = (std::hypot(mx, my) >= 4.0) ? std::atan2(cv, cu) : 0.0;
+            rotHasLastAngle_ = true;
+            rotLastRawAngle_ = 0.0;
+            return;
+        }
     }
+
+    // Edge-on fallback: smooth linear screen-tangent drag perpendicular to projected axis
+    rotUseEllipse_ = false;
+    Vec2f saPx{};
+    f64 ax = 0.0, ay = 1.0;
+    if (pivVisible && cam.projectWorldToScreen(startPivotWorld_ + axisDir * eps, viewW, viewH, saPx)) {
+        ax = static_cast<f64>(saPx.x - atPx.x);
+        ay = static_cast<f64>(saPx.y - atPx.y);
+        const f64 al = std::hypot(ax, ay);
+        if (al > 1e-6) { ax /= al; ay /= al; }
+        else { ax = 0.0; ay = 1.0; }
+    }
+    f64 tx = -ay, ty = ax;
+    const Vec3d frontDir = cross(axisDir, toCam);
+    if (length(frontDir) > 1e-6 && pivVisible) {
+        Vec2f sfPx{};
+        if (cam.projectWorldToScreen(startPivotWorld_ + normalize(frontDir) * eps, viewW, viewH, sfPx)) {
+            if (static_cast<f64>(sfPx.x - atPx.x) * tx + static_cast<f64>(sfPx.y - atPx.y) * ty < 0.0) {
+                tx = -tx;
+                ty = -ty;
+            }
+        }
+    }
+    rotTangent_ = {tx, ty};
 }
 
 static bool isMoveGizmoPart(GizmoPart part) {
@@ -843,12 +929,16 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
                                        f32 /*visibleSurfaceDepth*/) {
     outWorldDelta       = Mat4d::identity();
     hasSnapTarget_      = false;
+    lastStretchActive_  = false;
+    lastStretchUniform_ = false;
+    lastStretchFactor_  = 1.0;
     lastDragMousePx_    = {mouseX, mouseY};
     bool deltaValid     = false;
 
     const ViewportCamera& effCam = hasStartCam_ ? startCam_ : cam;
     const u32 effViewW = hasStartCam_ ? startViewW_ : viewW;
     const u32 effViewH = hasStartCam_ ? startViewH_ : viewH;
+    const bool perspFront = !effCam.isOrtho();
 
     Vec3d rayO{}, rayD{};
     effCam.screenToWorldRay(mouseX, mouseY, effViewW, effViewH, rayO, rayD);
@@ -882,7 +972,12 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
     case GizmoPart::MoveZ: {
         const int ai = axisIndexForPart(activePart_);
         const Vec3d axisDir = basisAxis(startBasis_, ai) * frozenSigns_[ai];
-        const f64 curParam = closestParamOnAxis(rayO, rayD, startPivotWorld_, axisDir);
+        f64 curParam = startAxisParam_;
+        if (!closestParamOnAxisSafe(rayO, rayD, startPivotWorld_, axisDir, perspFront, curParam)) {
+            outWorldDelta = lastValidWorldDelta_;
+            deltaValid = moved_;
+            break;
+        }
         f64 dist = curParam - startAxisParam_;
         if (useQuantize) {
             dist = std::round(dist / qStep) * qStep;
@@ -912,8 +1007,9 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
                 snapTargetWorld_ = target;
             }
         }
-        lastMoveDeltaWorld_ = target - startPivotWorld_;
-        outWorldDelta = Mat4d::translation(lastMoveDeltaWorld_);
+        lastMoveDeltaWorld_  = target - startPivotWorld_;
+        outWorldDelta        = Mat4d::translation(lastMoveDeltaWorld_);
+        lastValidWorldDelta_ = outWorldDelta;
         deltaValid = dot(lastMoveDeltaWorld_, lastMoveDeltaWorld_) > 1e-20;
         break;
     }
@@ -927,7 +1023,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const Vec3d uAxis  = basisAxis(startBasis_, uIdx) * frozenSigns_[uIdx];
         const Vec3d vAxis  = basisAxis(startBasis_, vIdx) * frozenSigns_[vIdx];
         Vec3d hit{};
-        if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit)) {
+        if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit, perspFront)) {
             Vec3d delta = hit - startPlaneHit_;
             if (useQuantize) {
                 const f64 du = std::round(dot(delta, uAxis) / qStep) * qStep;
@@ -967,9 +1063,13 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
                 }
             }
             delta = target - startPivotWorld_;
-            lastMoveDeltaWorld_ = delta;
-            outWorldDelta = Mat4d::translation(delta);
+            lastMoveDeltaWorld_  = delta;
+            outWorldDelta        = Mat4d::translation(delta);
+            lastValidWorldDelta_ = outWorldDelta;
             deltaValid = dot(delta, delta) > 1e-16;
+        } else {
+            outWorldDelta = lastValidWorldDelta_;
+            deltaValid = moved_;
         }
         break;
     }
@@ -979,7 +1079,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const Vec3d scrR = normalize(Vec3d{effCam.right().x, effCam.right().y, effCam.right().z});
         const Vec3d scrU = normalize(Vec3d{effCam.up().x, effCam.up().y, effCam.up().z});
         Vec3d hit{};
-        if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit)) {
+        if (intersectRayPlane(rayO, rayD, startPivotWorld_, planeN, hit, perspFront)) {
             Vec3d delta = hit - startPlaneHit_;
             if (useQuantize) {
                 const f64 dr = std::round(dot(delta, scrR) / qStep) * qStep;
@@ -1015,9 +1115,13 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
                 }
             }
             delta = target - startPivotWorld_;
-            lastMoveDeltaWorld_ = delta;
-            outWorldDelta = Mat4d::translation(delta);
+            lastMoveDeltaWorld_  = delta;
+            outWorldDelta        = Mat4d::translation(delta);
+            lastValidWorldDelta_ = outWorldDelta;
             deltaValid = dot(delta, delta) > 1e-16;
+        } else {
+            outWorldDelta = lastValidWorldDelta_;
+            deltaValid = moved_;
         }
         break;
     }
@@ -1028,26 +1132,32 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const Vec3f cf = effCam.forward();
         const Vec3d axisDir = (activePart_ == GizmoPart::RotateScreen)
                                   ? normalize(Vec3d{cf.x, cf.y, cf.z})
-                                  : basisAxis(startBasis_, axisIndexForPart(activePart_));
-        const Vec3d ra = startPlaneHit_ - startPivotWorld_;
-        Vec3d hit{};
-        if (!intersectRayPlane(rayO, rayD, startPivotWorld_, axisDir, hit) ||
-            length(ra) < 1e-10 || length(hit - startPivotWorld_) < 1e-10) {
-            outWorldDelta = lastValidWorldDelta_;
-            deltaValid = moved_;
-            break;
+                                  : normalize(basisAxis(startBasis_, axisIndexForPart(activePart_)));
+        f64 angle = 0.0;
+        if (rotUseEllipse_) {
+            const f64 mx = static_cast<f64>(mouseX - rotAtPx_.x);
+            const f64 my = static_cast<f64>(mouseY - rotAtPx_.y);
+            f64 rawAngle = rotLastRawAngle_;
+            if (std::hypot(mx, my) >= 4.0) {
+                const f64 cu = (rotDv_.y * mx - rotDv_.x * my) / rotDet_;
+                const f64 cv = (-rotDu_.y * mx + rotDu_.x * my) / rotDet_;
+                rawAngle = std::atan2(cv, cu) - rotStartAngle_;
+                while (rawAngle > kPiD)  rawAngle -= 2.0 * kPiD;
+                while (rawAngle <= -kPiD) rawAngle += 2.0 * kPiD;
+                if (rotHasLastAngle_) {
+                    const f64 d = rawAngle - rotLastRawAngle_;
+                    if (d > kPiD)  --rotTurns_;
+                    if (d < -kPiD) ++rotTurns_;
+                }
+                rotLastRawAngle_ = rawAngle;
+                rotHasLastAngle_ = true;
+            }
+            angle = rawAngle + static_cast<f64>(rotTurns_) * (2.0 * kPiD);
+        } else {
+            const f64 pxStep = 75.0 * static_cast<f64>(std::max(startUiScale_, 0.5f));
+            angle = (static_cast<f64>(mouseX - startMouseX_) * rotTangent_.x +
+                     static_cast<f64>(mouseY - startMouseY_) * rotTangent_.y) / pxStep;
         }
-        const Vec3d a = normalize(ra);
-        const Vec3d b = normalize(hit - startPivotWorld_);
-        const f64 rawAngle = std::atan2(dot(axisDir, cross(a, b)), dot(a, b));
-        if (rotHasLastAngle_) {
-            const f64 d = rawAngle - rotLastRawAngle_;
-            if (d > kPiD)  --rotTurns_;
-            if (d < -kPiD) ++rotTurns_;
-        }
-        rotLastRawAngle_ = rawAngle;
-        rotHasLastAngle_ = true;
-        f64 angle = rawAngle + static_cast<f64>(rotTurns_) * (2.0 * kPiD);
         if (useQuantize) {
             f32 rPx = 120.0f * startUiScale_;
             Vec2f pivPx{};
@@ -1069,22 +1179,34 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
     case GizmoPart::ScaleY:
     case GizmoPart::ScaleZ: {
         const int ai = axisIndexForPart(activePart_);
+        if (startScaleFlat_[ai]) {
+            outWorldDelta = Mat4d::identity();
+            deltaValid = false;
+            break;
+        }
         const Vec3d axisDir = basisAxis(startBasis_, ai) * frozenSigns_[ai];
-        const f64 curParam = closestParamOnAxis(rayO, rayD, startPivotWorld_, axisDir);
-        const f64 span = std::max(startScaleSpan_[ai], 1e-4);
+        f64 curParam = startAxisParam_;
+        if (!closestParamOnAxisSafe(rayO, rayD, startPivotWorld_, axisDir, perspFront, curParam)) {
+            outWorldDelta = lastValidWorldDelta_;
+            deltaValid = moved_;
+            break;
+        }
+        const f64 span = std::max(startScaleSpan_[ai], 1e-30);
+        const f64 sizeExtent = std::max(startScaleSize_[ai], 1e-30);
+        const f64 minSize = std::min(sizeExtent, std::max(startMinScale_[ai], 1e-20));
+        const f64 minFactor = minSize / sizeExtent;
         f64 deltaP = curParam - startAxisParam_;
         f64 factor = 1.0 + deltaP / span;
-        constexpr f64 kMinScale = 1e-4;
         // Frame contract: excess drag below minimum scale must NOT accumulate dead-zone!
-        if (factor < kMinScale) {
-            factor = kMinScale;
-            startAxisParam_ = curParam - (kMinScale - 1.0) * span;
+        if (factor < minFactor) {
+            factor = minFactor;
+            startAxisParam_ = curParam - (minFactor - 1.0) * span;
         }
         if (useQuantize || useSnap) {
-            f64 size = factor * span;
-            if (useQuantize) size = span + std::round((size - span) / qStep) * qStep;
+            f64 size = factor * sizeExtent;
+            if (useQuantize) size = sizeExtent + std::round((size - sizeExtent) / qStep) * qStep;
             if (useSnap)     size = std::round(size / qStep) * qStep;
-            factor = std::max(size / span, kMinScale);
+            factor = std::max(size / sizeExtent, minFactor);
         }
         Vec3d sc{1.0, 1.0, 1.0};
         if (ai == 0) sc.x = factor;
@@ -1095,31 +1217,41 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const Mat4d sMat   = Mat4d::mulAffine(startBasis_, Mat4d::mulAffine(Mat4d::scale(sc), basisT));
         const Mat4d toP    = Mat4d::translation(startPivotWorld_);
         const Mat4d fromP  = Mat4d::translation(-startPivotWorld_);
-        outWorldDelta = Mat4d::mulAffine(toP, Mat4d::mulAffine(sMat, fromP));
+        outWorldDelta        = Mat4d::mulAffine(toP, Mat4d::mulAffine(sMat, fromP));
+        lastValidWorldDelta_ = outWorldDelta;
+        lastStretchActive_   = true;
+        lastStretchUniform_  = false;
+        lastStretchAxis_     = basisAxis(startBasis_, ai);
+        lastStretchFactor_   = factor;
         deltaValid = std::abs(factor - 1.0) > 1e-9;
         break;
     }
     case GizmoPart::ScaleUniform: {
-        constexpr f64 kMinScale = 1e-4;
+        const f64 extent = std::max({startScaleSize_[0], startScaleSize_[1], startScaleSize_[2], 1e-30});
+        const f64 minSize = std::min(extent, std::max({startMinScale_[0], startMinScale_[1], startMinScale_[2], 1e-20}));
+        const f64 minFactor = minSize / extent;
         const f64 diag = (static_cast<f64>(mouseX - startMouseX_) - static_cast<f64>(mouseY - startMouseY_)) * 0.005;
         f64 factor = 1.0 + diag;
         // Frame contract: excess drag below minimum scale must NOT accumulate dead-zone!
-        if (factor < kMinScale) {
-            const f64 excessPx = (kMinScale - factor) / 0.005;
+        if (factor < minFactor) {
+            const f64 excessPx = (minFactor - factor) / 0.005;
             startMouseX_ -= static_cast<f32>(excessPx * 0.5);
             startMouseY_ += static_cast<f32>(excessPx * 0.5);
-            factor = kMinScale;
+            factor = minFactor;
         }
         if (useQuantize || useSnap) {
-            const f64 extent = std::max({startScaleSpan_[0], startScaleSpan_[1], startScaleSpan_[2], 1e-4});
             f64 size = factor * extent;
             if (useQuantize) size = extent + std::round((size - extent) / qStep) * qStep;
             if (useSnap)     size = std::round(size / qStep) * qStep;
-            factor = std::max(size / extent, kMinScale);
+            factor = std::max(size / extent, minFactor);
         }
         const Mat4d toP   = Mat4d::translation(startPivotWorld_);
         const Mat4d fromP = Mat4d::translation(-startPivotWorld_);
-        outWorldDelta = Mat4d::mulAffine(toP, Mat4d::mulAffine(Mat4d::scale({factor, factor, factor}), fromP));
+        outWorldDelta        = Mat4d::mulAffine(toP, Mat4d::mulAffine(Mat4d::scale({factor, factor, factor}), fromP));
+        lastValidWorldDelta_ = outWorldDelta;
+        lastStretchActive_   = true;
+        lastStretchUniform_  = true;
+        lastStretchFactor_   = factor;
         deltaValid = std::abs(factor - 1.0) > 1e-9;
         break;
     }
@@ -1198,15 +1330,31 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     const auto roots = scene.selectedRoots();
     snapshots_.reserve(roots.size());
     startScaleSpan_ = {0.0, 0.0, 0.0};
+    startScaleSize_ = {0.0, 0.0, 0.0};
+    startScaleFlat_ = {false, false, false};
+    std::array<f64, 3> minDot{+1e30, +1e30, +1e30};
+    std::array<f64, 3> maxDot{-1e30, -1e30, -1e30};
+    f64 restMaxAbs = 0.0;
+    f64 worldMaxAbs = 0.0;
+    bool anyGeometry = false;
     const Vec3d ax0 = basisAxis(startBasis_, 0);
     const Vec3d ax1 = basisAxis(startBasis_, 1);
     const Vec3d ax2 = basisAxis(startBasis_, 2);
     auto accumBoundPt = [&](Vec3d wp) {
         const Vec3d d = wp - startPivotWorld_;
-        startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(dot(d, ax0)));
-        startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(dot(d, ax1)));
-        startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(dot(d, ax2)));
+        const f64 p0 = dot(d, ax0), p1 = dot(d, ax1), p2 = dot(d, ax2);
+        startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(p0));
+        startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(p1));
+        startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(p2));
+        minDot[0] = std::min(minDot[0], p0); maxDot[0] = std::max(maxDot[0], p0);
+        minDot[1] = std::min(minDot[1], p1); maxDot[1] = std::max(maxDot[1], p1);
+        minDot[2] = std::min(minDot[2], p2); maxDot[2] = std::max(maxDot[2], p2);
+        worldMaxAbs = std::max({worldMaxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
+        anyGeometry = true;
     };
+    std::unordered_set<u32> selectedSubtreeRaws;
+    std::unordered_set<u32> occOwners;
+    std::vector<EvaluatedOccurrence> freshOccs;
     for (EntityId id : roots) {
         const u32 s = scene.toDense(id);
         DragSnapshot snap{};
@@ -1221,32 +1369,92 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
                                   : Mat4d::identity();
         snapshots_.push_back(snap);
 
-        // Measure farthest selected boundary from pivot along basis axes for exact linear scaling!
-        const Mat4d dispW = symOccActive_ ? Mat4d::mulAffine(symSourceToOcc_, snap.beforeWorld) : snap.beforeWorld;
-        const u32 mi = scene.meshIndices()[s];
-        if (!meshes.empty() && mi < meshes.size() && !meshes[mi].positions.empty()) {
-            const Aabb3f& b = meshes[mi].bounds;
+        for (EntityId desc : scene.subtreeOf(id)) {
+            if (!scene.isAlive(desc)) continue;
+            selectedSubtreeRaws.insert(desc.raw);
+            const EntityKind dk = scene.kinds()[scene.toDense(desc)];
+            if (dk == EntityKind::Cloner || dk == EntityKind::Instance || dk == EntityKind::Symmetry) {
+                scene.collectGeneratorOccurrencesFor(desc, freshOccs);
+            }
+        }
+    }
+    // Include freshly evaluated generator occurrences (Cloner / Instance / Symmetry) owned by any selected subtree!
+    for (const auto& occ : freshOccs) {
+        if (!selectedSubtreeRaws.contains(occ.ownerId.raw)) continue;
+        if (!meshes.empty() && occ.meshIndex < meshes.size() && !meshes[occ.meshIndex].positions.empty()) {
+            occOwners.insert(occ.ownerId.raw);
+            const Aabb3f& b = meshes[occ.meshIndex].bounds;
+            restMaxAbs = std::max({restMaxAbs,
+                                   static_cast<f64>(std::abs(b.min.x)), static_cast<f64>(std::abs(b.max.x)),
+                                   static_cast<f64>(std::abs(b.min.y)), static_cast<f64>(std::abs(b.max.y)),
+                                   static_cast<f64>(std::abs(b.min.z)), static_cast<f64>(std::abs(b.max.z))});
             for (int c = 0; c < 8; ++c) {
                 const Vec3d lp{
                     (c & 1) ? b.max.x : b.min.x,
                     (c & 2) ? b.max.y : b.min.y,
                     (c & 4) ? b.max.z : b.min.z
                 };
-                accumBoundPt(dispW.transformPoint(lp));
+                accumBoundPt(occ.world.transformPoint(lp));
             }
-        } else if (const auto* sd = scene.splineData(id); sd && !sd->cage.vertices.empty()) {
-            for (const auto& v : sd->cage.vertices) accumBoundPt(dispW.transformPoint(v.pos));
-        } else {
-            const auto& ls = scene.localSpheres()[s];
-            const Vec3d wc = dispW.transformPoint({ls.x, ls.y, ls.z});
-            const f64 wr = static_cast<f64>(ls.r) * dispW.maxAxisScale();
-            accumBoundPt(wc + ax0 * wr); accumBoundPt(wc - ax0 * wr);
-            accumBoundPt(wc + ax1 * wr); accumBoundPt(wc - ax1 * wr);
-            accumBoundPt(wc + ax2 * wr); accumBoundPt(wc - ax2 * wr);
         }
     }
+    auto consumedBySelectedGen = [&](EntityId desc) -> bool {
+        EntityId cur = scene.parentOf(desc);
+        while (cur.isValid() && scene.isAlive(cur)) {
+            if (occOwners.contains(cur.raw)) {
+                const EntityKind pk = scene.kinds()[scene.toDense(cur)];
+                if (pk == EntityKind::Cloner || pk == EntityKind::Symmetry ||
+                    pk == EntityKind::Boolean || pk == EntityKind::Unite) {
+                    return true;
+                }
+            }
+            cur = scene.parentOf(cur);
+        }
+        return false;
+    };
+    for (EntityId id : roots) {
+        for (EntityId desc : scene.subtreeOf(id)) {
+            if (!scene.isAlive(desc) || occOwners.contains(desc.raw) || consumedBySelectedGen(desc)) continue;
+            const u32 ds = scene.toDense(desc);
+            const Mat4d dispW = symOccActive_ ? Mat4d::mulAffine(symSourceToOcc_, scene.worldTransforms()[ds]) : scene.worldTransforms()[ds];
+            const u32 mi = scene.meshIndices()[ds];
+            if (!meshes.empty() && mi < meshes.size() && !meshes[mi].positions.empty()) {
+                const Aabb3f& b = meshes[mi].bounds;
+                restMaxAbs = std::max({restMaxAbs,
+                                       static_cast<f64>(std::abs(b.min.x)), static_cast<f64>(std::abs(b.max.x)),
+                                       static_cast<f64>(std::abs(b.min.y)), static_cast<f64>(std::abs(b.max.y)),
+                                       static_cast<f64>(std::abs(b.min.z)), static_cast<f64>(std::abs(b.max.z))});
+                for (int c = 0; c < 8; ++c) {
+                    const Vec3d lp{
+                        (c & 1) ? b.max.x : b.min.x,
+                        (c & 2) ? b.max.y : b.min.y,
+                        (c & 4) ? b.max.z : b.min.z
+                    };
+                    accumBoundPt(dispW.transformPoint(lp));
+                }
+            } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
+                for (const auto& v : sd->cage.vertices) {
+                    restMaxAbs = std::max({restMaxAbs, std::abs(v.pos.x), std::abs(v.pos.y), std::abs(v.pos.z)});
+                    accumBoundPt(dispW.transformPoint(v.pos));
+                }
+            }
+        }
+    }
+    const f64 minSizeFloor = std::max({1e-20, restMaxAbs, worldMaxAbs}) * (1.0 / 1048576.0);
     for (int i = 0; i < 3; ++i) {
-        if (startScaleSpan_[i] < 1e-4) startScaleSpan_[i] = startWorldSize_;
+        const f64 ext = anyGeometry ? std::max(0.0, maxDot[i] - minDot[i]) : 0.0;
+        if (anyGeometry && ext < 1e-12) {
+            startScaleFlat_[i] = true;
+            startScaleSpan_[i] = startWorldSize_;
+            startScaleSize_[i] = startWorldSize_;
+        } else if (!anyGeometry && startScaleSpan_[i] < 1e-4) {
+            startScaleSpan_[i] = startWorldSize_;
+            startScaleSize_[i] = startWorldSize_ * 2.0;
+        } else {
+            if (startScaleSpan_[i] < 1e-12) startScaleSpan_[i] = std::max(ext * 0.5, startWorldSize_);
+            startScaleSize_[i] = (ext > 1e-12) ? ext : (startScaleSpan_[i] * 2.0);
+        }
+        startMinScale_[i] = std::max(1e-20, minSizeFloor);
     }
 
     Vec3d rayO{}, rayD{};
@@ -1317,7 +1525,18 @@ void TransformGizmo::updateDrag(SceneStore& scene,
             const Mat4d newLocalPivot  = Mat4d::mulAffine(invBeforeWorld, pivotWorldNew);
             scene.setLocalPivot(snap.id, newLocalPivot);
         } else {
-            const Mat4d newWorld = Mat4d::mulAffine(effectiveDelta, snap.beforeWorld);
+            Mat4d newWorld{};
+            if (lastStretchActive_) {
+                const Vec3d stretchPivot = symOccActive_ ? symOccToSource_.transformPoint(startPivotWorld_) : startPivotWorld_;
+                if (lastStretchUniform_) {
+                    newWorld = Mat4d::applyUniformScaleAbout(snap.beforeWorld, lastStretchFactor_, stretchPivot);
+                } else {
+                    const Vec3d stretchAxis = symOccActive_ ? normalize(symOccToSource_.transformVector(lastStretchAxis_)) : lastStretchAxis_;
+                    newWorld = Mat4d::applyStretchAbout(snap.beforeWorld, stretchAxis, lastStretchFactor_, stretchPivot);
+                }
+            } else {
+                newWorld = Mat4d::mulAffine(effectiveDelta, snap.beforeWorld);
+            }
             const Mat4d newLocal = Mat4d::mulAffine(snap.parentWorldInv, newWorld);
             scene.setLocalTransform(snap.id, newLocal);
         }
@@ -1473,23 +1692,45 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     startUiScale_         = uiScale;
     startWorldSize_       = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
 
-    // Measure farthest selected boundary from pivot along basis axes for exact linear axis scaling!
+    // Measure farthest selected boundary from pivot AND total size along basis axes!
     startScaleSpan_ = {0.0, 0.0, 0.0};
+    startScaleSize_ = {0.0, 0.0, 0.0};
+    startScaleFlat_ = {false, false, false};
     {
         const Vec3d ax0 = basisAxis(startBasis_, 0);
         const Vec3d ax1 = basisAxis(startBasis_, 1);
         const Vec3d ax2 = basisAxis(startBasis_, 2);
+        std::array<f64, 3> mn{+1e30, +1e30, +1e30}, mx{-1e30, -1e30, -1e30};
+        f64 maxAbs = 0.0;
+        bool anyPt = false;
         for (u32 lv : affected) {
             if (lv >= topo.logicalPositions.size()) continue;
             const Vec3f& lp = topo.logicalPositions[lv];
             const Vec3d wp = ownerWorld.transformPoint({lp.x, lp.y, lp.z});
             const Vec3d d = wp - startPivotWorld_;
-            startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(dot(d, ax0)));
-            startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(dot(d, ax1)));
-            startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(dot(d, ax2)));
+            const f64 p0 = dot(d, ax0), p1 = dot(d, ax1), p2 = dot(d, ax2);
+            startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(p0));
+            startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(p1));
+            startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(p2));
+            mn[0] = std::min(mn[0], p0); mx[0] = std::max(mx[0], p0);
+            mn[1] = std::min(mn[1], p1); mx[1] = std::max(mx[1], p1);
+            mn[2] = std::min(mn[2], p2); mx[2] = std::max(mx[2], p2);
+            maxAbs = std::max({maxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z),
+                               static_cast<f64>(std::abs(lp.x)), static_cast<f64>(std::abs(lp.y)), static_cast<f64>(std::abs(lp.z))});
+            anyPt = true;
         }
+        const f64 minFloor = std::max(1e-20, maxAbs) * (1.0 / 1048576.0);
         for (int i = 0; i < 3; ++i) {
-            if (startScaleSpan_[i] < 1e-4) startScaleSpan_[i] = startWorldSize_;
+            const f64 ext = anyPt ? std::max(0.0, mx[i] - mn[i]) : 0.0;
+            if (anyPt && ext < 1e-12) {
+                startScaleFlat_[i] = true;
+                startScaleSpan_[i] = startWorldSize_;
+                startScaleSize_[i] = startWorldSize_;
+            } else {
+                if (startScaleSpan_[i] < 1e-12) startScaleSpan_[i] = std::max(ext * 0.5, startWorldSize_);
+                startScaleSize_[i] = (ext > 1e-12) ? ext : (startScaleSpan_[i] * 2.0);
+            }
+            startMinScale_[i] = std::max(1e-20, minFloor);
         }
     }
 
@@ -1858,17 +2099,28 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     if (!sel.activeHandle.isValid()) {
         for (u32 vi : affVerts) splineExcludedVerts_.insert(vi);
     }
-    // Measure farthest selected control / tangent boundary from pivot along basis axes for linear axis scaling!
+    // Measure farthest selected control / tangent boundary from pivot AND total size along basis axes!
     startScaleSpan_ = {0.0, 0.0, 0.0};
+    startScaleSize_ = {0.0, 0.0, 0.0};
+    startScaleFlat_ = {false, false, false};
     {
         const Vec3d ax0 = basisAxis(startBasis_, 0);
         const Vec3d ax1 = basisAxis(startBasis_, 1);
         const Vec3d ax2 = basisAxis(startBasis_, 2);
+        std::array<f64, 3> mn{+1e30, +1e30, +1e30}, mx{-1e30, -1e30, -1e30};
+        f64 maxAbs = 0.0;
+        bool anyPt = false;
         auto accumSpanPt = [&](Vec3d wp) {
             const Vec3d d = wp - startPivotWorld_;
-            startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(dot(d, ax0)));
-            startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(dot(d, ax1)));
-            startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(dot(d, ax2)));
+            const f64 p0 = dot(d, ax0), p1 = dot(d, ax1), p2 = dot(d, ax2);
+            startScaleSpan_[0] = std::max(startScaleSpan_[0], std::abs(p0));
+            startScaleSpan_[1] = std::max(startScaleSpan_[1], std::abs(p1));
+            startScaleSpan_[2] = std::max(startScaleSpan_[2], std::abs(p2));
+            mn[0] = std::min(mn[0], p0); mx[0] = std::max(mx[0], p0);
+            mn[1] = std::min(mn[1], p1); mx[1] = std::max(mx[1], p1);
+            mn[2] = std::min(mn[2], p2); mx[2] = std::max(mx[2], p2);
+            maxAbs = std::max({maxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
+            anyPt = true;
         };
         if (sel.activeHandle.isValid() && sel.activeHandle.segIdx < sd->cage.segments.size()) {
             const auto& seg = sd->cage.segments[sel.activeHandle.segIdx];
@@ -1896,8 +2148,18 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
                 }
             }
         }
+        const f64 minFloor = std::max(1e-20, maxAbs) * (1.0 / 1048576.0);
         for (int i = 0; i < 3; ++i) {
-            if (startScaleSpan_[i] < 1e-4) startScaleSpan_[i] = startWorldSize_;
+            const f64 ext = anyPt ? std::max(0.0, mx[i] - mn[i]) : 0.0;
+            if (anyPt && ext < 1e-12) {
+                startScaleFlat_[i] = true;
+                startScaleSpan_[i] = startWorldSize_;
+                startScaleSize_[i] = startWorldSize_;
+            } else {
+                if (startScaleSpan_[i] < 1e-12) startScaleSpan_[i] = std::max(ext * 0.5, startWorldSize_);
+                startScaleSize_[i] = (ext > 1e-12) ? ext : (startScaleSpan_[i] * 2.0);
+            }
+            startMinScale_[i] = std::max(1e-20, minFloor);
         }
     }
 

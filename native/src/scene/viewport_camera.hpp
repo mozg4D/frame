@@ -65,6 +65,8 @@ public:
     void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
     void setFovDeg(f32 deg) { fovYRad_ = std::clamp(deg, 10.0f, 120.0f) * (kPiF / 180.0f); }
     void orbit(f64 deltaYawRad, f64 deltaPitchRad);
+    // First-person look-around: rotates view direction while keeping camera eye position fixed (Left+Right drag).
+    void lookAround(f64 deltaYawRad, f64 deltaPitchRad);
     // Cursor-anchored orbit around an arbitrary 3D world pivot without snapping or jumping the camera!
     OrbitDragAnchor beginOrbitDrag(Vec3d pivotWorld, bool rememberSurface = false);
     void            updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDeltaYawRad, f64 totalDeltaPitchRad);
