@@ -941,13 +941,30 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
-        input_.altDown   = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool altNow   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        const bool ctrlNow  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shiftNow = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool metaNow  = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
+        input_.altDown   = altNow;
+        input_.ctrlDown  = ctrlNow;
+        input_.shiftDown = shiftNow;
         const u32 vk = canonicalVirtualKey(wp, lp);
+        const bool isRepeat = (lp & (1LL << 30)) != 0;
+        if (vk == 'Z') {
+            if (!isRepeat) {
+                zHeldWithMod_ = ctrlNow || metaNow || altNow;
+            } else if (ctrlNow || metaNow || altNow) {
+                zHeldWithMod_ = true;
+            }
+        }
         if (!isModifierVirtualKey(vk) &&
-            ((lp & (1LL << 30)) == 0 || vk == VK_BACK || vk == VK_DELETE || vk == VK_LEFT || vk == VK_RIGHT)) {
-            input_.keyPressed = vk;
+            (!isRepeat || vk == VK_BACK || vk == VK_DELETE || vk == VK_LEFT || vk == VK_RIGHT)) {
+            input_.keyPressed      = vk;
+            input_.keyPressedCtrl  = ctrlNow;
+            input_.keyPressedShift = shiftNow;
+            input_.keyPressedAlt   = altNow;
+            input_.keyPressedMeta  = metaNow;
+            input_.keyPressedBareZ = (vk == 'Z' && !isRepeat && !zHeldWithMod_ && !ctrlNow && !metaNow && !altNow && !shiftNow);
         }
         if (msg == WM_SYSKEYDOWN && wp == VK_MENU) return 0; // Don't steal focus to system menu on Alt-orbit!
         break;
@@ -984,6 +1001,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.ctrlDown  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         input_.shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const u32 vk = canonicalVirtualKey(wp, lp);
+        if (vk == 'Z') zHeldWithMod_ = false;
         if (!isModifierVirtualKey(vk)) {
             input_.keyReleased = vk;
         }
@@ -997,6 +1015,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KILLFOCUS:
         releasePointerLock();
         trackingMouseLeave_ = false;
+        zHeldWithMod_       = false;
         input_.mouseInside  = false;
         input_.leftDown = input_.rightDown = input_.middleDown = false;
         input_.altDown = input_.ctrlDown = input_.shiftDown = false;

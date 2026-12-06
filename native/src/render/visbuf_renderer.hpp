@@ -149,6 +149,13 @@ public:
                                  ViewportTargets& targets,
                                  std::span<const WorldLineVertex> worldLines);
 
+    // Draws the exact HTML perspective XZ [-1,1]m guide grid + positive 1m RGB axes (depth-tested against targets.depthBuf).
+    void renderPerspectiveGuidesOverlay(ID3D12GraphicsCommandList7* cmd,
+                                        u32 frameIdx,
+                                        ViewportTargets& targets,
+                                        Vec3d gpuOrigin,
+                                        bool useDepth = true);
+
     // Syncs SceneStore GPU instances into VRAM (0 bytes copied on camera orbit!).
     void syncInstances(ID3D12GraphicsCommandList7* cmd,
                        u32 frameIdx,
@@ -258,6 +265,7 @@ private:
     gpu::ComPtr<ID3D12PipelineState> psoLineMeshSeeThrough_;
     gpu::ComPtr<ID3D12PipelineState> psoLineMeshSolidIso_;
     gpu::ComPtr<ID3D12PipelineState> psoWorldLinesDepth_;
+    gpu::ComPtr<ID3D12PipelineState> psoWorldLinesNoDepth_;
     gpu::ComPtr<ID3D12PipelineState> psoHizMip0_;
     gpu::ComPtr<ID3D12PipelineState> psoHizDownsample_;
     gpu::ComPtr<ID3D12PipelineState> psoVisBufShade_;
@@ -324,6 +332,8 @@ private:
     // Dynamic 3D world-space line buffer (for dangling SplinePatch spans & cages)
     gpu::GpuBuffer worldLinesBuf_;
     u32            worldLinesCap_ = 0;
+    // Dedicated 18-vertex GPU buffer for exact HTML perspective XZ grid + RGB axes
+    gpu::GpuBuffer perspGuidesBuf_;
 
     // Scene-active shader feature flags (cached on upload/sync/material rev -> ZERO cost on 500k opaque orbit!)
     std::vector<std::vector<u32>> meshMaterialPalettes_;

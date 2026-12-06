@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <unordered_set>
 
 namespace frame::cad {
 
@@ -147,6 +148,16 @@ void computeBestFitPlane(const std::vector<spline_edit::SampledPolyline>& polyli
         outNormal = normalize(n);
     }
 
+    // Match index.html profileNormal / ne(): canonicalize plane normal so its largest-magnitude component is positive!
+    {
+        int maxAxis = 0;
+        if (std::abs(outNormal.y) > std::abs(outNormal.x)) maxAxis = 1;
+        const f64 curMax = (maxAxis == 0) ? std::abs(outNormal.x) : std::abs(outNormal.y);
+        if (std::abs(outNormal.z) > curMax) maxAxis = 2;
+        const f64 domComp = (maxAxis == 0) ? outNormal.x : ((maxAxis == 1) ? outNormal.y : outNormal.z);
+        if (domComp < 0.0) outNormal = -outNormal;
+    }
+
     // Choose clean canonical U/V axes matching XY/XZ/YZ when axis-aligned
     if (std::abs(outNormal.z) > 0.999) {
         const f64 s = outNormal.z >= 0.0 ? 1.0 : -1.0;
@@ -203,27 +214,57 @@ std::vector<Vec2d> offsetLoop2D(const std::vector<Vec2d>& loop, f64 inset) {
     return out;
 }
 
-Vec2d cleanAndNormalizePoly(std::vector<Vec2d>& pts) {
+Vec2d cleanAndNormalizePoly(std::vector<Vec2d>& pts, std::vector<u8>* isKnot = nullptr, std::vector<u32>* origIdx = nullptr) {
     std::vector<Vec2d> dedup;
+    std::vector<u8>    dedupK;
+    std::vector<u32>   dedupO;
     dedup.reserve(pts.size());
-    for (const auto& p : pts) {
-        if (dedup.empty() || length(p - dedup.back()) > 1e-7) dedup.push_back(p);
+    const bool hasK = (isKnot && isKnot->size() == pts.size());
+    const bool hasO = (origIdx && origIdx->size() == pts.size());
+    if (hasK) dedupK.reserve(pts.size());
+    if (hasO) dedupO.reserve(pts.size());
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const auto& p = pts[i];
+        if (dedup.empty() || length(p - dedup.back()) > 1e-9) {
+            dedup.push_back(p);
+            if (hasK) dedupK.push_back((*isKnot)[i]);
+            if (hasO) dedupO.push_back((*origIdx)[i]);
+        } else if (hasK && (*isKnot)[i]) {
+            dedupK.back() = 1u;
+        }
     }
-    if (dedup.size() >= 2 && length(dedup.front() - dedup.back()) < 1e-7) dedup.pop_back();
+    if (dedup.size() >= 2 && length(dedup.front() - dedup.back()) < 1e-9) {
+        if (hasK && dedupK.back()) dedupK.front() = 1u;
+        dedup.pop_back();
+        if (hasK) dedupK.pop_back();
+        if (hasO) dedupO.pop_back();
+    }
     pts = std::move(dedup);
+    if (hasK) *isKnot = std::move(dedupK);
+    if (hasO) *origIdx = std::move(dedupO);
     return pts.empty() ? Vec2d{} : pts[0];
+}
+
+inline u8 flipTriEdgeMask(u8 ef) {
+    // Swapping (v1 <-> v2): bit0(bc) stays bit0, bit1(ca) <-> bit2(ab)
+    return static_cast<u8>((ef & 1u) | ((ef & 2u) << 1u) | ((ef & 4u) >> 1u));
 }
 
 } // namespace
 
 bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
                            std::vector<Vec2d>& outVerts,
-                           std::vector<u32>& outTriIndices) {
+                           std::vector<u32>& outTriIndices,
+                           std::vector<u8>* outTriEdgeFlags,
+                           std::vector<u32>* outVertOrigIdx) {
     outVerts.clear();
     outTriIndices.clear();
+    if (outTriEdgeFlags) outTriEdgeFlags->clear();
+    if (outVertOrigIdx)  outVertOrigIdx->clear();
 
     struct LoopInfo {
         std::vector<Vec2d> pts;
+        std::vector<u32>   origIdx;
         f64                absArea = 0.0;
         u32                depth   = 0;
         i32                parent  = -1;
@@ -231,13 +272,19 @@ bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
     };
 
     std::vector<LoopInfo> loops;
+    u32 flatBase = 0u;
     for (auto lp : rawLoops) {
-        cleanAndNormalizePoly(lp);
+        const u32 rawSize = static_cast<u32>(lp.size());
+        std::vector<u32> oi(rawSize);
+        for (u32 k = 0; k < rawSize; ++k) oi[k] = flatBase + k;
+        flatBase += rawSize;
+        cleanAndNormalizePoly(lp, nullptr, &oi);
         if (lp.size() < 3) continue;
         const f64 area = signedArea2D(lp);
-        if (std::abs(area) < 1e-10) continue;
+        if (std::abs(area) < 1e-14) continue;
         LoopInfo info{};
         info.pts     = std::move(lp);
+        info.origIdx = std::move(oi);
         info.absArea = std::abs(area);
         loops.push_back(std::move(info));
     }
@@ -260,9 +307,13 @@ bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
         const bool wantCCW = ((loops[i].depth & 1u) == 0u);
         if ((wantCCW && area < 0.0) || (!wantCCW && area > 0.0)) {
             std::reverse(loops[i].pts.begin(), loops[i].pts.end());
+            std::reverse(loops[i].origIdx.begin(), loops[i].origIdx.end());
         }
         loops[i].baseIdx = static_cast<u32>(outVerts.size());
-        for (const auto& p : loops[i].pts) outVerts.push_back(p);
+        for (size_t k = 0; k < loops[i].pts.size(); ++k) {
+            outVerts.push_back(loops[i].pts[k]);
+            if (outVertOrigIdx) outVertOrigIdx->push_back(loops[i].origIdx[k]);
+        }
     }
 
     // For each outer loop (even depth), bridge its direct odd-depth holes into one simple CCW ring
@@ -344,6 +395,34 @@ bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
         earClipSimpleCCW(outVerts, std::move(ring), outTriIndices);
     }
 
+    if (outTriEdgeFlags && !outTriIndices.empty()) {
+        std::unordered_set<u64> boundaryEdges;
+        boundaryEdges.reserve(outVerts.size() * 2u);
+        auto edgeKey = [](u32 a, u32 b) -> u64 {
+            const u32 lo = std::min(a, b);
+            const u32 hi = std::max(a, b);
+            return (static_cast<u64>(lo) << 32u) | static_cast<u64>(hi);
+        };
+        for (const auto& lp : loops) {
+            const u32 m = static_cast<u32>(lp.pts.size());
+            for (u32 k = 0; k < m; ++k) {
+                boundaryEdges.insert(edgeKey(lp.baseIdx + k, lp.baseIdx + ((k + 1u) % m)));
+            }
+        }
+        const size_t triCount = outTriIndices.size() / 3u;
+        outTriEdgeFlags->reserve(triCount);
+        for (size_t t = 0; t < triCount; ++t) {
+            const u32 i0 = outTriIndices[t * 3u + 0u];
+            const u32 i1 = outTriIndices[t * 3u + 1u];
+            const u32 i2 = outTriIndices[t * 3u + 2u];
+            u8 ef = 0u;
+            if (boundaryEdges.contains(edgeKey(i1, i2))) ef |= 1u; // bc opp v0
+            if (boundaryEdges.contains(edgeKey(i2, i0))) ef |= 2u; // ca opp v1
+            if (boundaryEdges.contains(edgeKey(i0, i1))) ef |= 4u; // ab opp v2
+            outTriEdgeFlags->push_back(ef);
+        }
+    }
+
     return !outTriIndices.empty();
 }
 
@@ -364,29 +443,29 @@ bool generateExtrude(const SplineCageData& profileCage,
     Vec3d origin{}, uAxis{}, vAxis{}, normal{};
     computeBestFitPlane(polylines, origin, uAxis, vAxis, normal);
 
-    std::vector<std::vector<Vec2d>> loops2D;
+    struct OrientedLoop { std::vector<Vec2d> pts; std::vector<u8> isKnot; f64 absArea; u32 depth; };
+    std::vector<OrientedLoop> oriented;
     for (const auto& pl : polylines) {
         if (pl.points.size() < 3) continue;
         std::vector<Vec2d> lp;
+        std::vector<u8>    lk;
         lp.reserve(pl.points.size());
-        for (const auto& p : pl.points) {
-            const Vec3d rel = p - origin;
+        lk.reserve(pl.points.size());
+        const bool hasK = (pl.isKnot.size() == pl.points.size());
+        for (size_t i = 0; i < pl.points.size(); ++i) {
+            const Vec3d rel = pl.points[i] - origin;
             lp.push_back({dot(rel, uAxis), dot(rel, vAxis)});
+            lk.push_back(hasK ? pl.isKnot[i] : 1u);
         }
-        cleanAndNormalizePoly(lp);
-        if (lp.size() >= 3 && std::abs(signedArea2D(lp)) > 1e-10) {
-            loops2D.push_back(std::move(lp));
+        cleanAndNormalizePoly(lp, &lk);
+        if (lp.size() >= 3) {
+            const f64 area = std::abs(signedArea2D(lp));
+            if (area > 1e-10) oriented.push_back({std::move(lp), std::move(lk), area, 0});
         }
     }
-    if (loops2D.empty()) return false;
+    if (oriented.empty()) return false;
 
     // Orient outer loops CCW and hole loops CW so bevel inset works uniformly
-    struct OrientedLoop { std::vector<Vec2d> pts; f64 absArea; u32 depth; };
-    std::vector<OrientedLoop> oriented;
-    for (auto& lp : loops2D) {
-        const f64 area = std::abs(signedArea2D(lp)); // Compute before moving lp (BUG-C020)
-        oriented.push_back({std::move(lp), area, 0});
-    }
     std::sort(oriented.begin(), oriented.end(), [](const OrientedLoop& a, const OrientedLoop& b) {
         return a.absArea > b.absArea;
     });
@@ -398,6 +477,7 @@ bool generateExtrude(const SplineCageData& profileCage,
         const bool wantCCW = ((oriented[i].depth & 1u) == 0u);
         if ((wantCCW && a < 0.0) || (!wantCCW && a > 0.0)) {
             std::reverse(oriented[i].pts.begin(), oriented[i].pts.end());
+            std::reverse(oriented[i].isKnot.begin(), oriented[i].isKnot.end());
         }
     }
 
@@ -476,10 +556,11 @@ bool generateExtrude(const SplineCageData& profileCage,
 
     const bool flipExtrudeWinding = dot(cross(uAxis, vAxis), extrudeDir * depthSign) < 0.0;
     std::vector<Vec2f> cornerUvs;
-    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
+    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u8 edgeMask) {
         if (flipExtrudeWinding) {
             std::swap(b, c);
             std::swap(uvb, uvc);
+            edgeMask = flipTriEdgeMask(edgeMask);
         }
         const u32 base = static_cast<u32>(outMesh.positions.size());
         outMesh.positions.push_back(a);
@@ -488,9 +569,17 @@ bool generateExtrude(const SplineCageData& profileCage,
         outMesh.indices.push_back(base + 0);
         outMesh.indices.push_back(base + 1);
         outMesh.indices.push_back(base + 2);
+        outMesh.triEdgeFlags.push_back(edgeMask);
         cornerUvs.push_back(uva);
         cornerUvs.push_back(uvb);
         cornerUvs.push_back(uvc);
+    };
+
+    auto isSeamRing = [&](size_t r) -> bool {
+        if (r == 0u || r + 1u == rings.size()) return true;
+        if (startSegs > 0u && r == startSegs) return true;
+        if (endSegs > 0u && r + endSegs + 1u == rings.size()) return true;
+        return false;
     };
 
     // 1. Side & bevel walls for every loop
@@ -510,6 +599,8 @@ bool generateExtrude(const SplineCageData& profileCage,
         for (size_t r = 0; r + 1 < rings.size(); ++r) {
             const f32 v0 = static_cast<f32>(rings[r].z);
             const f32 v1 = static_cast<f32>(rings[r + 1].z);
+            const bool botSeam = isSeamRing(r);
+            const bool topSeam = isSeamRing(r + 1);
             for (size_t i = 0; i < n; ++i) {
                 const size_t j = (i + 1) % n;
                 const Vec3f p00 = toWorld3D(ringLoops[r][i],     rings[r].z);
@@ -519,8 +610,14 @@ bool generateExtrude(const SplineCageData& profileCage,
 
                 const f32 u0 = static_cast<f32>(arcU[i]);
                 const f32 u1 = static_cast<f32>(arcU[i + 1]);
-                pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1});
-                pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1});
+                const bool knotI = (i < ol.isKnot.size() && ol.isKnot[i] != 0u);
+                const bool knotJ = (j < ol.isKnot.size() && ol.isKnot[j] != 0u);
+                // tri1=(p00,p10,p11): bc=(p10,p11) railJ -> bit0, ca=(p11,p00) diag -> 0, ab=(p00,p10) bot -> bit2
+                const u8 m1 = static_cast<u8>((knotJ ? 1u : 0u) | (botSeam ? 4u : 0u));
+                // tri2=(p00,p11,p01): bc=(p11,p01) top -> bit0, ca=(p01,p00) railI -> bit1, ab=(p00,p11) diag -> 0
+                const u8 m2 = static_cast<u8>((topSeam ? 1u : 0u) | (knotI ? 2u : 0u));
+                pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1}, m1);
+                pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1}, m2);
             }
         }
     }
@@ -533,14 +630,17 @@ bool generateExtrude(const SplineCageData& profileCage,
 
         std::vector<Vec2d> capVerts;
         std::vector<u32>   capTris;
-        if (!triangulatePolygons2D(capLoops, capVerts, capTris)) return;
+        std::vector<u8>    capEdges;
+        if (!triangulatePolygons2D(capLoops, capVerts, capTris, &capEdges)) return;
 
         for (size_t t = 0; t + 2 < capTris.size(); t += 3) {
             const Vec2d& a2 = capVerts[capTris[t + 0]];
             const Vec2d& b2 = capVerts[capTris[t + (flipWinding ? 2 : 1)]];
             const Vec2d& c2 = capVerts[capTris[t + (flipWinding ? 1 : 2)]];
+            u8 ef = (t / 3 < capEdges.size()) ? capEdges[t / 3] : 0u;
+            if (flipWinding) ef = flipTriEdgeMask(ef);
             pushTri(toWorld3D(a2, z), toWorld3D(b2, z), toWorld3D(c2, z),
-                    a2.toFloat(), b2.toFloat(), c2.toFloat());
+                    a2.toFloat(), b2.toFloat(), c2.toFloat(), ef);
         }
     };
 
@@ -604,7 +704,7 @@ bool generateLathe(const SplineCageData& profileCage,
     };
 
     std::vector<Vec2f> cornerUvs;
-    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
+    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u8 edgeMask) {
         const Vec3f n = cross(b - a, c - a);
         if (dot(n, n) < 1e-14f) return;
         const u32 base = static_cast<u32>(outMesh.positions.size());
@@ -614,9 +714,16 @@ bool generateLathe(const SplineCageData& profileCage,
         outMesh.indices.push_back(base + 0);
         outMesh.indices.push_back(base + 1);
         outMesh.indices.push_back(base + 2);
+        outMesh.triEdgeFlags.push_back(edgeMask);
         cornerUvs.push_back(uva);
         cornerUvs.push_back(uvb);
         cornerUvs.push_back(uvc);
+    };
+
+    const u32 meridianStep = std::max(1u, (segs + 2u) / 4u);
+    auto isMeridianSeam = [&](u32 s) -> bool {
+        if (s == 0u || (!full360 && s == segs)) return true;
+        return (s % meridianStep) == 0u;
     };
 
     for (const auto& pl : polylines) {
@@ -634,6 +741,8 @@ bool generateLathe(const SplineCageData& profileCage,
             const f64 u1   = static_cast<f64>(s + 1u) / static_cast<f64>(segs);
             const f64 ang0 = totalRad * u0;
             const f64 ang1 = full360 && (s + 1u == segs) ? 0.0 : (totalRad * u1);
+            const bool seam0 = isMeridianSeam(s);
+            const bool seam1 = isMeridianSeam(full360 && (s + 1u == segs) ? 0u : (s + 1u));
 
             for (size_t i = 0; i < segLimit; ++i) {
                 const size_t j = (i + 1) % np;
@@ -646,18 +755,29 @@ bool generateLathe(const SplineCageData& profileCage,
                 const bool poleB = (radiusFromAxis(pb) < 1e-5);
                 if (poleA && poleB) continue;
 
+                const bool knotA = (pl.isKnot.size() != np) || (pl.isKnot[i] != 0u);
+                const bool knotB = (pl.isKnot.size() != np) || (pl.isKnot[j] != 0u);
+
                 const Vec3f p00 = revolvePt(pa, ang0);
                 const Vec3f p10 = revolvePt(pa, ang1);
                 const Vec3f p11 = revolvePt(pb, ang1);
                 const Vec3f p01 = revolvePt(pb, ang0);
 
                 if (poleA) {
-                    pushTri(p00, p11, p01, {static_cast<f32>(0.5 * (u0 + u1)), v0}, {static_cast<f32>(u1), v1}, {static_cast<f32>(u0), v1});
+                    // (p00, p11, p01): bc=(p11,p01) latB->bit0, ca=(p01,p00) mer0->bit1, ab=(p00,p11) mer1->bit2
+                    const u8 m = static_cast<u8>((knotB ? 1u : 0u) | (seam0 ? 2u : 0u) | (seam1 ? 4u : 0u));
+                    pushTri(p00, p11, p01, {static_cast<f32>(0.5 * (u0 + u1)), v0}, {static_cast<f32>(u1), v1}, {static_cast<f32>(u0), v1}, m);
                 } else if (poleB) {
-                    pushTri(p00, p10, p01, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v0}, {static_cast<f32>(0.5 * (u0 + u1)), v1});
+                    // (p00, p10, p01): bc=(p10,p01) mer1->bit0, ca=(p01,p00) mer0->bit1, ab=(p00,p10) latA->bit2
+                    const u8 m = static_cast<u8>((seam1 ? 1u : 0u) | (seam0 ? 2u : 0u) | (knotA ? 4u : 0u));
+                    pushTri(p00, p10, p01, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v0}, {static_cast<f32>(0.5 * (u0 + u1)), v1}, m);
                 } else {
-                    pushTri(p00, p10, p11, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v0}, {static_cast<f32>(u1), v1});
-                    pushTri(p00, p11, p01, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v1}, {static_cast<f32>(u0), v1});
+                    // tri1=(p00,p10,p11): bc=mer1->bit0, ca=diag->0, ab=latA->bit2
+                    // tri2=(p00,p11,p01): bc=latB->bit0, ca=mer0->bit1, ab=diag->0
+                    const u8 m1 = static_cast<u8>((seam1 ? 1u : 0u) | (knotA ? 4u : 0u));
+                    const u8 m2 = static_cast<u8>((knotB ? 1u : 0u) | (seam0 ? 2u : 0u));
+                    pushTri(p00, p10, p11, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v0}, {static_cast<f32>(u1), v1}, m1);
+                    pushTri(p00, p11, p01, {static_cast<f32>(u0), v0}, {static_cast<f32>(u1), v1}, {static_cast<f32>(u0), v1}, m2);
                 }
             }
         }
@@ -683,7 +803,8 @@ bool generateLathe(const SplineCageData& profileCage,
             }
             std::vector<Vec2d> cVerts;
             std::vector<u32>   cTris;
-            if (triangulatePolygons2D({cap2D}, cVerts, cTris)) {
+            std::vector<u8>    cEdges;
+            if (triangulatePolygons2D({cap2D}, cVerts, cTris, &cEdges)) {
                 auto mapPt = [&](u32 idx) -> Vec3d {
                     if (idx < cap3D.size()) return cap3D[idx];
                     const Vec2d q = cVerts[idx];
@@ -695,16 +816,18 @@ bool generateLathe(const SplineCageData& profileCage,
                     const u32 ia = cTris[t + 0], ib = cTris[t + 1], ic = cTris[t + 2];
                     const Vec2d a = cVerts[ia], b = cVerts[ib], c = cVerts[ic];
                     const Vec3d pa = mapPt(ia), pb = mapPt(ib), pc = mapPt(ic);
+                    const u8 ef = (t / 3 < cEdges.size()) ? cEdges[t / 3] : 0u;
+                    const u8 efFlip = flipTriEdgeMask(ef);
                     if (reversedCap) {
                         pushTri(revolvePt(pa, 0.0), revolvePt(pc, 0.0), revolvePt(pb, 0.0),
-                                a.toFloat(), c.toFloat(), b.toFloat());
+                                a.toFloat(), c.toFloat(), b.toFloat(), efFlip);
                         pushTri(revolvePt(pa, totalRad), revolvePt(pb, totalRad), revolvePt(pc, totalRad),
-                                a.toFloat(), b.toFloat(), c.toFloat());
+                                a.toFloat(), b.toFloat(), c.toFloat(), ef);
                     } else {
                         pushTri(revolvePt(pa, 0.0), revolvePt(pb, 0.0), revolvePt(pc, 0.0),
-                                a.toFloat(), b.toFloat(), c.toFloat());
+                                a.toFloat(), b.toFloat(), c.toFloat(), ef);
                         pushTri(revolvePt(pa, totalRad), revolvePt(pc, totalRad), revolvePt(pb, totalRad),
-                                a.toFloat(), c.toFloat(), b.toFloat());
+                                a.toFloat(), c.toFloat(), b.toFloat(), efFlip);
                     }
                 }
             }
@@ -778,25 +901,32 @@ bool generateSweep(const SplineCageData& profileCage,
                                 : profOrig;
 
     std::vector<std::vector<Vec2d>> profiles2D;
+    std::vector<std::vector<u8>>    profileKnots;
     std::vector<bool> profileClosed;
     for (const auto& pl : profLines) {
         if (pl.points.size() < 2) continue;
         std::vector<Vec2d> p2;
+        std::vector<u8>    pk;
         p2.reserve(pl.points.size());
-        for (const auto& pt : pl.points) {
-            const Vec3d rel = pt - refOrigin;
+        pk.reserve(pl.points.size());
+        const bool hasK = (pl.isKnot.size() == pl.points.size());
+        for (size_t i = 0; i < pl.points.size(); ++i) {
+            const Vec3d rel = pl.points[i] - refOrigin;
             p2.push_back({dot(rel, profU), dot(rel, profV)});
+            pk.push_back(hasK ? pl.isKnot[i] : 1u);
         }
         if (pl.closed && p2.size() >= 3 && signedArea2D(p2) < 0.0) {
             std::reverse(p2.begin(), p2.end());
+            std::reverse(pk.begin(), pk.end());
         }
         profiles2D.push_back(std::move(p2));
+        profileKnots.push_back(std::move(pk));
         profileClosed.push_back(pl.closed);
     }
     if (profiles2D.empty()) return false;
 
     std::vector<Vec2f> cornerUvs;
-    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
+    auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u8 edgeMask) {
         const Vec3f n = cross(b - a, c - a);
         if (dot(n, n) < 1e-14f) return;
         const u32 base = static_cast<u32>(outMesh.positions.size());
@@ -806,6 +936,7 @@ bool generateSweep(const SplineCageData& profileCage,
         outMesh.indices.push_back(base + 0);
         outMesh.indices.push_back(base + 1);
         outMesh.indices.push_back(base + 2);
+        outMesh.triEdgeFlags.push_back(edgeMask);
         cornerUvs.push_back(uva);
         cornerUvs.push_back(uvb);
         cornerUvs.push_back(uvc);
@@ -912,6 +1043,8 @@ bool generateSweep(const SplineCageData& profileCage,
                 const size_t fj = (fi + 1) % m;
                 const f32 v0 = static_cast<f32>(frames[fi].arc);
                 const f32 v1 = static_cast<f32>(fj == 0 ? (frames.back().arc + closeSegLen) : frames[fj].arc);
+                const bool ring0 = (fi == 0u) || (path.isKnot.size() == m && path.isKnot[fi] != 0u);
+                const bool ring1 = (!path.closed && fj + 1u == m) || (path.isKnot.size() == m && path.isKnot[fj] != 0u);
 
                 for (size_t i = 0; i < profSegs; ++i) {
                     const size_t j = (i + 1) % np;
@@ -921,8 +1054,12 @@ bool generateSweep(const SplineCageData& profileCage,
                     const Vec3f p01 = evalRingPt(fj, prof[i]);
                     const f32 u0 = static_cast<f32>(profArc[i]);
                     const f32 u1 = static_cast<f32>(profArc[i + 1]);
-                    pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1});
-                    pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1});
+                    const bool kI = (i < profileKnots[pi].size() && profileKnots[pi][i] != 0u);
+                    const bool kJ = (j < profileKnots[pi].size() && profileKnots[pi][j] != 0u);
+                    const u8 m1 = static_cast<u8>((kJ ? 1u : 0u) | (ring0 ? 4u : 0u));
+                    const u8 m2 = static_cast<u8>((ring1 ? 1u : 0u) | (kI ? 2u : 0u));
+                    pushTri(p00, p10, p11, {u0, v0}, {u1, v0}, {u1, v1}, m1);
+                    pushTri(p00, p11, p01, {u0, v0}, {u1, v1}, {u0, v1}, m2);
                 }
             }
         }
@@ -935,13 +1072,15 @@ bool generateSweep(const SplineCageData& profileCage,
             }
             std::vector<Vec2d> cVerts;
             std::vector<u32>   cTris;
-            if (!closedLoops.empty() && triangulatePolygons2D(closedLoops, cVerts, cTris)) {
+            std::vector<u8>    cEdges;
+            if (!closedLoops.empty() && triangulatePolygons2D(closedLoops, cVerts, cTris, &cEdges)) {
                 for (size_t t = 0; t + 2 < cTris.size(); t += 3) {
                     const Vec2d a = cVerts[cTris[t + 0]];
                     const Vec2d b = cVerts[cTris[t + 1]];
                     const Vec2d c = cVerts[cTris[t + 2]];
-                    pushTri(evalRingPt(0, a), evalRingPt(0, c), evalRingPt(0, b), a.toFloat(), c.toFloat(), b.toFloat());
-                    pushTri(evalRingPt(m - 1, a), evalRingPt(m - 1, b), evalRingPt(m - 1, c), a.toFloat(), b.toFloat(), c.toFloat());
+                    const u8 ef = (t / 3 < cEdges.size()) ? cEdges[t / 3] : 0u;
+                    pushTri(evalRingPt(0, a), evalRingPt(0, c), evalRingPt(0, b), a.toFloat(), c.toFloat(), b.toFloat(), flipTriEdgeMask(ef));
+                    pushTri(evalRingPt(m - 1, a), evalRingPt(m - 1, b), evalRingPt(m - 1, c), a.toFloat(), b.toFloat(), c.toFloat(), ef);
                 }
             }
         }

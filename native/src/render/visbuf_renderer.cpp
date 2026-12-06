@@ -350,6 +350,7 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(marqueeOutBuf_);
     ctx_->destroyBuffer(marqueeReadbackBuf_);
     ctx_->destroyBuffer(worldLinesBuf_);
+    ctx_->destroyBuffer(perspGuidesBuf_);
     worldLinesCap_ = 0;
     for (auto& rb : readbackBufs_) ctx_->destroyBuffer(rb);
 
@@ -366,6 +367,7 @@ void VisBufRenderer::shutdown() {
     psoLineMeshSeeThrough_.Reset();
     psoLineMeshSolidIso_.Reset();
     psoWorldLinesDepth_.Reset();
+    psoWorldLinesNoDepth_.Reset();
     psoHizMip0_.Reset();
     psoHizDownsample_.Reset();
     psoVisBufShade_.Reset();
@@ -565,6 +567,12 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
         wlDesc.SampleDesc            = {1, 0};
         DX_CHECK(dev->CreateGraphicsPipelineState(&wlDesc, IID_PPV_ARGS(&psoWorldLinesDepth_)));
         psoWorldLinesDepth_->SetName(L"PsoWorldLinesDepth");
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC wlNoDepthDesc = wlDesc;
+        wlNoDepthDesc.DepthStencilState.DepthEnable = FALSE;
+        wlNoDepthDesc.DSVFormat                     = DXGI_FORMAT_UNKNOWN;
+        DX_CHECK(dev->CreateGraphicsPipelineState(&wlNoDepthDesc, IID_PPV_ARGS(&psoWorldLinesNoDepth_)));
+        psoWorldLinesNoDepth_->SetName(L"PsoWorldLinesNoDepth");
     }
 
     // Command signatures for ExecuteIndirect(DispatchMesh) and ExecuteIndirect(Dispatch)
@@ -648,6 +656,11 @@ void VisBufRenderer::createWorkingBuffers() {
         readbackBufs_[i] = ctx_->createBuffer(80, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
         readbackWritten_[i] = false;
     }
+
+    // Dedicated 18-vertex buffer for exact HTML perspective XZ [-1,1]m guide grid + positive 1m RGB axes
+    perspGuidesBuf_ = ctx_->createBuffer(
+        18ull * sizeof(WorldLineVertex), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"PerspGuidesBuf");
+    ctx_->createBufferSrv(perspGuidesBuf_, 18u, sizeof(WorldLineVertex), false);
 
     // Dynamic scene lights & instances buffers (pre-allocate tiny 64-slot instance buffer so empty/isolated scenes clear & shade the CAD grid!)
     ensureInstancesBuffer(1u);
@@ -898,6 +911,106 @@ void VisBufRenderer::renderWorldLinesOverlay(ID3D12GraphicsCommandList7* cmd,
         D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
         D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
     gpu::Dx12Context::emitBarriers(cmd, {}, {&depthToWrite, 1});
+}
+
+namespace {
+inline u32 packGuideRgba8(f32 r, f32 g, f32 b, f32 a = 1.0f) {
+    const u32 rb = static_cast<u32>(std::clamp(std::lround(r * 255.0f), 0l, 255l));
+    const u32 gb = static_cast<u32>(std::clamp(std::lround(g * 255.0f), 0l, 255l));
+    const u32 bb = static_cast<u32>(std::clamp(std::lround(b * 255.0f), 0l, 255l));
+    const u32 ab = static_cast<u32>(std::clamp(std::lround(a * 255.0f), 0l, 255l));
+    return rb | (gb << 8u) | (bb << 16u) | (ab << 24u);
+}
+
+inline std::array<WorldLineVertex, 18> buildHtmlPerspectiveGuides(Vec3d gpuOrigin) {
+    // Exact index.html frameViewportGuides() contract (world mm -> native meters: 1000 mm = 1.0 m):
+    // - 6 XZ grid lines on Y = 0 for offset in {-1, 0, +1}, color = [0.21, 0.22, 0.23] * (20 / 29), alpha = 1
+    // - 3 positive 1m axes from origin: +X=(0.75,0.25,0.25), +Y=(0.25,0.62,0.32), +Z=(0.30,0.50,0.85)
+    constexpr f32 kScale = 20.0f / 29.0f;
+    const u32 gridCol = packGuideRgba8(0.21f * kScale, 0.22f * kScale, 0.23f * kScale, 1.0f);
+    const u32 axisX   = packGuideRgba8(0.75f, 0.25f, 0.25f, 1.0f);
+    const u32 axisY   = packGuideRgba8(0.25f, 0.62f, 0.32f, 1.0f);
+    const u32 axisZ   = packGuideRgba8(0.30f, 0.50f, 0.85f, 1.0f);
+
+    std::array<WorldLineVertex, 18> out{};
+    size_t idx = 0;
+    auto pushLine = [&](Vec3d a, Vec3d b, u32 col) {
+        out[idx++] = {Vec3f{static_cast<f32>(a.x - gpuOrigin.x), static_cast<f32>(a.y - gpuOrigin.y), static_cast<f32>(a.z - gpuOrigin.z)}, col};
+        out[idx++] = {Vec3f{static_cast<f32>(b.x - gpuOrigin.x), static_cast<f32>(b.y - gpuOrigin.y), static_cast<f32>(b.z - gpuOrigin.z)}, col};
+    };
+    for (f64 offset : {-1.0, 0.0, 1.0}) {
+        pushLine({-1.0, 0.0, offset}, {1.0, 0.0, offset}, gridCol);
+        pushLine({offset, 0.0, -1.0}, {offset, 0.0, 1.0}, gridCol);
+    }
+    pushLine({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, axisX);
+    pushLine({0.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, axisY);
+    pushLine({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, axisZ);
+    return out;
+}
+} // namespace
+
+void VisBufRenderer::renderPerspectiveGuidesOverlay(ID3D12GraphicsCommandList7* cmd,
+                                                    u32 frameIdx,
+                                                    ViewportTargets& targets,
+                                                    Vec3d gpuOrigin,
+                                                    bool useDepth) {
+    if (!ctx_ || !cmd || !perspGuidesBuf_.valid() || targets.width == 0 || targets.height == 0) return;
+    if (!psoWorldLinesDepth_ || !psoWorldLinesNoDepth_ || lastFrameConstantsGpu_ == 0ull) return;
+
+    const auto guides = buildHtmlPerspectiveGuides(gpuOrigin);
+    const u64 bytes = sizeof(guides);
+    auto ul = ctx_->allocFrameUpload(frameIdx, bytes, 16);
+    std::memcpy(ul.cpu, guides.data(), static_cast<size_t>(bytes));
+
+    auto pgPre = gpu::Dx12Context::makeBufferBarrier(
+        perspGuidesBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST);
+    gpu::Dx12Context::emitBarriers(cmd, {&pgPre, 1}, {});
+    cmd->CopyBufferRegion(perspGuidesBuf_.resource.Get(), 0, ul.resource, ul.offset, bytes);
+
+    auto pgPost = gpu::Dx12Context::makeBufferBarrier(
+        perspGuidesBuf_.resource.Get(),
+        D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+    if (useDepth) {
+        auto depthToRo = gpu::Dx12Context::makeTextureBarrier(
+            targets.depthBuf.resource.Get(),
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ);
+        gpu::Dx12Context::emitBarriers(cmd, {&pgPost, 1}, {&depthToRo, 1});
+    } else {
+        gpu::Dx12Context::emitBarriers(cmd, {&pgPost, 1}, {});
+    }
+
+    ID3D12DescriptorHeap* heaps[] = {ctx_->bindlessHeap().heap()};
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootSignature(ctx_->globalRootSignature());
+    cmd->SetGraphicsRootConstantBufferView(1, lastFrameConstantsGpu_);
+
+    D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(targets.width), static_cast<f32>(targets.height), 0.0f, 1.0f};
+    D3D12_RECT scissor{0, 0, static_cast<LONG>(targets.width), static_cast<LONG>(targets.height)};
+    const D3D12_CPU_DESCRIPTOR_HANDLE colorRtv = ctx_->rtvHeap().cpu(targets.colorTex.rtvIndex);
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsvRo    = ctx_->dsvHeap().cpu(targets.depthRoDsv);
+
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &scissor);
+    cmd->OMSetRenderTargets(1, &colorRtv, FALSE, useDepth ? &dsvRo : nullptr);
+    cmd->SetPipelineState(useDepth ? psoWorldLinesDepth_.Get() : psoWorldLinesNoDepth_.Get());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+    WorldLinePushConstants wlPush{perspGuidesBuf_.srvIndex, 18u, 0u, 0u};
+    cmd->SetGraphicsRoot32BitConstants(0, sizeof(wlPush) / 4, &wlPush, 0);
+    cmd->DrawInstanced(18u, 1u, 0u, 0u);
+
+    if (useDepth) {
+        auto depthToWrite = gpu::Dx12Context::makeTextureBarrier(
+            targets.depthBuf.resource.Get(),
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
+        gpu::Dx12Context::emitBarriers(cmd, {}, {&depthToWrite, 1});
+    }
 }
 
 u8 VisBufRenderer::classifyInstanceActiveMask(const GpuInstanceData& inst,
@@ -1294,7 +1407,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     ViewportTargets& targets,
                                     ID3D12Resource* dstBackBuffer,
                                     const ViewportCamera& camera,
-                                    Vec3d /*gpuOrigin*/,
+                                    Vec3d gpuOrigin,
                                     u32 instanceCount,
                                     ShadingMode mode,
                                     bool enableHiZ,
@@ -1577,6 +1690,64 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     bool colorInRtv     = false;
     bool depthInReadOnly = false;
 
+    // Helper: Draws exact HTML perspective XZ [-1,1]m guide grid + positive 1m RGB axes (depth-tested when surface is visible).
+    // Expects colorTex in UAV/RTV (`colorInRtv`) and depthBuf in SHADER_RESOURCE; restores depthBuf to SHADER_RESOURCE.
+    auto emitPerspectiveGuides = [&]() {
+        if (skipShadingAndBlit || opts.hideGrid || camera.isOrtho() || !perspGuidesBuf_.valid()) return;
+        const auto guides = buildHtmlPerspectiveGuides(gpuOrigin);
+        const u64 bytes = sizeof(guides);
+        auto ul = ctx_->allocFrameUpload(frameIdx, bytes, 16);
+        std::memcpy(ul.cpu, guides.data(), static_cast<size_t>(bytes));
+
+        auto pgPre = gpu::Dx12Context::makeBufferBarrier(
+            perspGuidesBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST);
+        gpu::Dx12Context::emitBarriers(cmd, {&pgPre, 1}, {});
+        cmd->CopyBufferRegion(perspGuidesBuf_.resource.Get(), 0, ul.resource, ul.offset, bytes);
+
+        const bool useGuideDepth = !isPureWireOrIso && (mode != ShadingMode::Off);
+        std::vector<D3D12_TEXTURE_BARRIER> tBars;
+        if (!colorInRtv) {
+            tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
+                targets.colorTex.resource.Get(),
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET));
+            colorInRtv = true;
+        }
+        if (useGuideDepth) {
+            tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
+                targets.depthBuf.resource.Get(),
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ));
+        }
+        auto pgPost = gpu::Dx12Context::makeBufferBarrier(
+            perspGuidesBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+        gpu::Dx12Context::emitBarriers(cmd, {&pgPost, 1}, tBars);
+
+        cmd->RSSetViewports(1, &vp);
+        cmd->RSSetScissorRects(1, &scissor);
+        cmd->OMSetRenderTargets(1, &colorRtv, FALSE, useGuideDepth ? &dsvRo : nullptr);
+        cmd->SetPipelineState(useGuideDepth ? psoWorldLinesDepth_.Get() : psoWorldLinesNoDepth_.Get());
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+        WorldLinePushConstants wlPush{perspGuidesBuf_.srvIndex, 18u, 0u, 0u};
+        cmd->SetGraphicsRoot32BitConstants(0, sizeof(wlPush) / 4, &wlPush, 0);
+        cmd->DrawInstanced(18u, 1u, 0u, 0u);
+
+        if (useGuideDepth) {
+            auto dBack = gpu::Dx12Context::makeTextureBarrier(
+                targets.depthBuf.resource.Get(),
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+            gpu::Dx12Context::emitBarriers(cmd, {}, {&dBack, 1});
+        }
+    };
+
     if (useBgReuse) {
         // Stationary Transform Background Cache REUSE: restore stationary color+depth+vis in ~0.04 ms, then draw ONLY moving objects!
         D3D12_TEXTURE_BARRIER preCopy[6]{
@@ -1624,6 +1795,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         cmd->SetPipelineState(psoVisBufShade_.Get());
         cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
         cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
+        emitPerspectiveGuides();
         prof.mark(cmd, frameIdx, "VisBufShade");
     } else {
         // 3. Pass 1: Frustum + Prev-Hi-Z Instance & Inline Meshlet Culling -> Direct MS+PS
@@ -1733,17 +1905,22 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cmd->SetComputeRootConstantBufferView(1, cbAlloc.gpu);
             }
 
+            // 7.0 Exact HTML Perspective XZ [-1,1]m guide grid + positive 1m RGB axes (before surface lines, WBOIT & spline cages!)
+            emitPerspectiveGuides();
+
             // 7a. Native 1px Hardware Line-List Pass (Pure See-Through Wire/Isoparms OR Solid+Classified Cage Isoparms/Wire!)
             const bool doLineMeshPass = hasInstances && (isPureWireOrIso ||
                 ((mode == ShadingMode::SolidIsoparms || mode == ShadingMode::SolidWire) && sceneHasClassifiedEdges_));
             if (doLineMeshPass) {
-                auto cToRtv = gpu::Dx12Context::makeTextureBarrier(
-                    targets.colorTex.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
-                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
-                gpu::Dx12Context::emitBarriers(cmd, {}, {&cToRtv, 1});
-                colorInRtv = true;
+                if (!colorInRtv) {
+                    auto cToRtv = gpu::Dx12Context::makeTextureBarrier(
+                        targets.colorTex.resource.Get(),
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+                    gpu::Dx12Context::emitBarriers(cmd, {}, {&cToRtv, 1});
+                    colorInRtv = true;
+                }
 
                 cmd->RSSetViewports(1, &vp);
                 cmd->RSSetScissorRects(1, &scissor);

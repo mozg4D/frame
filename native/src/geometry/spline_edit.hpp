@@ -13,6 +13,7 @@ namespace frame::spline_edit {
 
 struct SampledPolyline {
     std::vector<Vec3d> points;
+    std::vector<u8>    isKnot; // 1 for authored spline cage vertices, 0 for interior curve samples
     bool               closed = false;
 };
 

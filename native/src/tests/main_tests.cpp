@@ -65,6 +65,7 @@
 #include "tests/core_coverage_combinations.hpp"
 #include "tests/surface_coverage.hpp"
 
+#include <bit>
 #include <functional>
 #include <exception>
 #include <cmath>
@@ -74,6 +75,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -263,6 +265,34 @@ static void testSoaScene500k(JobSystem& jobs) {
     CHECK(scene.count() == 0u && scene.selectedCount() == 0u, "Full delete left empty scene & empty selection");
     std::printf("  500k Ctrl+A: %.2f ms | 100k subset delete: %.2f ms | 400k full delete: %.2f ms\n",
                 selAllMs, subDelMs, fullDelMs);
+
+    // Compact HistoryBatchDeleteOp: deleting 500k plain root meshes stays under 256 MiB and Undo/Redo restores them verbatim!
+    {
+        SceneStore flat500k;
+        flat500k.reserve(kCount);
+        for (u32 i = 0; i < kCount; ++i) {
+            EntityCreateDesc d{};
+            d.local = Mat4d::translation({static_cast<f64>(i % 100), static_cast<f64>((i / 100) % 100), static_cast<f64>(i / 10000)});
+            d.meshIndex = i & 3u;
+            flat500k.createEntity(d);
+        }
+        const Guid128 sampleGuid0 = flat500k.guids()[0];
+        const Guid128 sampleGuidMid = flat500k.guids()[250000];
+        const Vec3d samplePosMid = flat500k.localTransforms()[250000].translationVec();
+        flat500k.setSelection(flat500k.entityIds());
+        const auto allIds = flat500k.selectedEntities();
+        CHECK(flat500k.deleteEntitiesWithUndo(allIds, true), "500k plain-root Delete with Undo recorded");
+        CHECK(flat500k.count() == 0u && flat500k.undoDepth() == 1u, "500k Delete left empty scene with active Undo entry");
+        CHECK(flat500k.historyBytes() < 256ull * 1024ull * 1024ull, "500k CompactBatchDelete stays well below 256 MiB history cap");
+        CHECK(flat500k.undo(), "500k Delete Undo restored all 500k entities");
+        CHECK(flat500k.count() == kCount, "500k Delete Undo count matches exact 500,000");
+        const EntityId r0 = flat500k.findByGuid(sampleGuid0);
+        const EntityId rMid = flat500k.findByGuid(sampleGuidMid);
+        CHECK(r0.isValid() && rMid.isValid(), "500k Delete Undo preserved exact entity GUIDs");
+        const Vec3d restoredPosMid = flat500k.localTransforms()[flat500k.toDense(rMid)].translationVec();
+        CHECK(length(restoredPosMid - samplePosMid) < 1e-9, "500k Delete Undo preserved exact transforms");
+        CHECK(flat500k.redo() && flat500k.count() == 0u, "500k Delete Redo removes all 500k entities cleanly");
+    }
 }
 
 static void testMeshletizer() {
@@ -4590,6 +4620,144 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
             SceneStore sw; std::vector<CanonicalMesh> mw; io::MeshImportResult rw{}; std::string ew;
             CHECK(io::importStepFile(washerStep, sw, mw, jobs, rw, false, &ew) && rw.importedMeshes >= 1u,
                   "BUG-P021: washer.step (SURFACE_CURVE) imports cleanly");
+        }
+    }
+
+    // 7. Regression coverage: extractCells hole nesting, canonical Extrude normal/isoparms, connectMeshes edge-flag preservation, and Coupling Boolean
+    {
+        // 7a. Planar square with inner square hole -> single cell with 2 loops (even-odd nesting) and triangulated flat cap
+        SplineCageData holeCage{};
+        const Vec3d pts[8] = {
+            {-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0},
+            {-0.5, 0.0, -0.5}, {0.5, 0.0, -0.5}, {0.5, 0.0, 0.5}, {-0.5, 0.0, 0.5}
+        };
+        for (int i = 0; i < 8; ++i) holeCage.vertices.push_back({"v" + std::to_string(i), pts[i]});
+        const u32 segs[8][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4}};
+        for (int i = 0; i < 8; ++i) {
+            SplineSegment s{}; s.id = "s" + std::to_string(i); s.a = segs[i][0]; s.b = segs[i][1];
+            holeCage.segments.push_back(s);
+        }
+        const auto hCells = resolveSplineCells(holeCage);
+        CHECK(hCells.size() == 1u && hCells[0].loops.size() == 2u, "extractCells resolves planar face with nested hole into 1 cell / 2 loops");
+        CanonicalMesh holeMesh{};
+        CHECK(evaluateSplinePatch(holeCage, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 4}, holeMesh) &&
+              holeMesh.indices.size() >= 24u && holeMesh.triEdgeFlags.size() == holeMesh.indices.size() / 3u,
+              "SplinePatch evaluates multi-loop planar hole cap with exact triEdgeFlags");
+
+        // 7b. Extrude canonical positive normal regardless of profile loop winding + non-empty contour triEdgeFlags
+        auto makeSquareCage = [](bool ccw) {
+            SplineCageData c{};
+            const std::array<Vec3d, 4> p = ccw ? std::array<Vec3d, 4>{{{0,0,0},{1,0,0},{1,1,0},{0,1,0}}}
+                                               : std::array<Vec3d, 4>{{{0,0,0},{0,1,0},{1,1,0},{1,0,0}}};
+            for (int i = 0; i < 4; ++i) c.vertices.push_back({"v" + std::to_string(i), p[i]});
+            for (u32 i = 0; i < 4; ++i) {
+                SplineSegment s{}; s.id = "s" + std::to_string(i); s.a = i; s.b = (i + 1u) % 4u;
+                c.segments.push_back(s);
+            }
+            return c;
+        };
+        cad::ExtrudeParams ep{}; ep.depth = 2.0; ep.capStart = true; ep.capEnd = true;
+        CanonicalMesh extCcw{}, extCw{};
+        CHECK(cad::generateExtrude(makeSquareCage(true), ep, extCcw) && cad::generateExtrude(makeSquareCage(false), ep, extCw),
+              "generateExtrude succeeds for both CCW and CW profile windings");
+        CHECK(extCcw.bounds.max.z > 1.9f && extCw.bounds.max.z > 1.9f &&
+              extCcw.bounds.min.z > -0.1f && extCw.bounds.min.z > -0.1f,
+              "generateExtrude uses canonical positive plane normal independent of loop winding");
+        bool anyExtEdgeFlag = false;
+        for (u8 f : extCcw.triEdgeFlags) if (f != 0u) { anyExtEdgeFlag = true; break; }
+        CHECK(extCcw.triEdgeFlags.size() == extCcw.indices.size() / 3u && anyExtEdgeFlag,
+              "generateExtrude emits exact contour triEdgeFlags for Solid+Isoparms");
+
+        // 7c. connectMeshes preserves triEdgeFlags (including bit1<->bit2 swap under reflection) and triCellIds
+        CanonicalMesh srcFlag{};
+        srcFlag.positions = {{0,0,0},{1,0,0},{0,1,0}};
+        srcFlag.normals   = {{0,0,1},{0,0,1},{0,0,1}};
+        srcFlag.indices   = {0, 1, 2};
+        srcFlag.triEdgeFlags = {2u}; // ca edge (bit1)
+        srcFlag.triCellIds   = {7u};
+        const Mat4d mirrorX = Mat4d::scale({-1.0, 1.0, 1.0});
+        CanonicalMesh connMirrored{};
+        const mesh_edit::ConnectSource cs[1] = {{&srcFlag, mirrorX, kInvalidU32}};
+        CHECK(mesh_edit::connectMeshes(cs, connMirrored) &&
+              connMirrored.triEdgeFlags.size() == 1u && connMirrored.triEdgeFlags[0] == 4u &&
+              connMirrored.triCellIds.size() == 1u && connMirrored.triCellIds[0] == 7u,
+              "connectMeshes preserves triCellIds and swaps triEdgeFlags bit1<->bit2 under mirrored reflection");
+
+        // 7d. Real fixture boolean-meltus8.hash Coupling Boolean evaluates to a closed positive-volume manifold
+        const std::filesystem::path bmPath = repoRoot / "tests/scenes/boolean-meltus8.hash";
+        if (requireFixture(bmPath)) {
+            hash::HashDocument doc{};
+            CHECK(hash::loadHashFile(bmPath, doc), "loadHashFile boolean-meltus8.hash");
+            SceneStore sc; std::vector<CanonicalMesh> ms; hash::HashImportResult ir{};
+            CHECK(hash::importHashToScene(doc, sc, ms, jobs, ir, 0.001), "importHashToScene boolean-meltus8.hash");
+            bool foundCoupling = false;
+            for (u32 s = 0; s < sc.count(); ++s) {
+                if (sc.kinds()[s] == EntityKind::Boolean && sc.names()[s] == "Coupling") {
+                    const u32 mi = sc.meshIndices()[s];
+                    if (mi < ms.size() && !ms[mi].indices.empty()) {
+                        foundCoupling = true;
+                        // Exact Float32 vertex/edge manifold & consistent orientation check
+                        // (matches mesh_boolean / mesh.inspect without coarse modeling weld tolerance)
+                        const auto& cm = ms[mi];
+                        struct ExactPosKey {
+                            u32 x, y, z;
+                            bool operator==(const ExactPosKey&) const = default;
+                        };
+                        struct ExactPosHash {
+                            size_t operator()(const ExactPosKey& k) const noexcept {
+                                return (static_cast<size_t>(k.x) * 73856093ull) ^
+                                       (static_cast<size_t>(k.y) * 19349663ull) ^
+                                       (static_cast<size_t>(k.z) * 83492791ull);
+                            }
+                        };
+                        std::unordered_map<ExactPosKey, u32, ExactPosHash> vMap;
+                        vMap.reserve(cm.positions.size());
+                        std::vector<u32> vRemap(cm.positions.size(), 0u);
+                        auto normBits = [](f32 v) noexcept -> u32 {
+                            return std::bit_cast<u32>(v == 0.0f ? 0.0f : v);
+                        };
+                        for (u32 vi = 0; vi < cm.positions.size(); ++vi) {
+                            const ExactPosKey key{normBits(cm.positions[vi].x),
+                                                  normBits(cm.positions[vi].y),
+                                                  normBits(cm.positions[vi].z)};
+                            auto [it, ins] = vMap.emplace(key, static_cast<u32>(vMap.size()));
+                            vRemap[vi] = it->second;
+                        }
+                        struct EdgeStat { u32 count = 0; i32 balance = 0; };
+                        std::unordered_map<u64, EdgeStat> edgeStats;
+                        edgeStats.reserve(cm.indices.size());
+                        f64 vol6 = 0.0;
+                        for (size_t t = 0; t + 2 < cm.indices.size(); t += 3) {
+                            const u32 ia = cm.indices[t], ib = cm.indices[t + 1], ic = cm.indices[t + 2];
+                            const Vec3f& a = cm.positions[ia];
+                            const Vec3f& b = cm.positions[ib];
+                            const Vec3f& c = cm.positions[ic];
+                            vol6 += static_cast<f64>(a.x) * (static_cast<f64>(b.y) * c.z - static_cast<f64>(b.z) * c.y) +
+                                    static_cast<f64>(a.y) * (static_cast<f64>(b.z) * c.x - static_cast<f64>(b.x) * c.z) +
+                                    static_cast<f64>(a.z) * (static_cast<f64>(b.x) * c.y - static_cast<f64>(b.y) * c.x);
+                            const u32 va = vRemap[ia], vb = vRemap[ib], vc = vRemap[ic];
+                            if (va == vb || vb == vc || vc == va) continue;
+                            const u32 ev[3][2] = {{va, vb}, {vb, vc}, {vc, va}};
+                            for (const auto& e : ev) {
+                                const u32 lo = e[0] < e[1] ? e[0] : e[1];
+                                const u32 hi = e[0] < e[1] ? e[1] : e[0];
+                                auto& st = edgeStats[(static_cast<u64>(lo) << 32u) | static_cast<u64>(hi)];
+                                ++st.count;
+                                st.balance += (e[0] < e[1]) ? 1 : -1;
+                            }
+                        }
+                        u32 openEdges = 0, nonManifold = 0, flippedEdges = 0;
+                        for (const auto& [ek, st] : edgeStats) {
+                            if (st.count == 1u) ++openEdges;
+                            else if (st.count > 2u) ++nonManifold;
+                            if (st.balance != 0) ++flippedEdges;
+                        }
+                        CHECK(openEdges == 0u && nonManifold == 0u && flippedEdges == 0u && vol6 > 0.0,
+                              "boolean-meltus8.hash Coupling Boolean produces closed outward-oriented manifold");
+                    }
+                }
+            }
+            CHECK(foundCoupling, "boolean-meltus8.hash Coupling Boolean produced non-empty geometry");
         }
     }
 

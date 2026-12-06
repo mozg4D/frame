@@ -1551,17 +1551,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         std::string txt = scene.documentation().text();
         docCaret_ = std::min(docCaret_, txt.size());
         bool changed = false;
+        const bool docCtrl = input.keyPressedCtrl || input.ctrlDown;
         if (input.keyPressed == VK_ESCAPE) {
             editingDoc_ = false;
-        } else if (input.ctrlDown && input.keyPressed == 'Z') {
+        } else if (docCtrl && input.keyPressed == 'Z') {
             scene.documentation().undo();
             docCaret_ = std::min(docCaret_, scene.documentation().text().size());
-        } else if (input.ctrlDown && input.keyPressed == 'Y') {
+        } else if (docCtrl && input.keyPressed == 'Y') {
             scene.documentation().redo();
             docCaret_ = std::min(docCaret_, scene.documentation().text().size());
-        } else if (input.ctrlDown && input.keyPressed == 'C') {
+        } else if (docCtrl && input.keyPressed == 'C') {
             gpu::Win32Window::copyTextToClipboard(nullptr, txt);
-        } else if (input.ctrlDown && input.keyPressed == 'V') {
+        } else if (docCtrl && input.keyPressed == 'V') {
             std::string clip;
             if (gpu::Win32Window::readTextFromClipboard(nullptr, clip) && !clip.empty()) {
                 std::string clean;
@@ -1653,7 +1654,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             textEditMode_   = TextEditMode::None;
             textEditEntity_ = EntityId::invalid();
             textEditBuffer_.clear();
-        } else if (input.ctrlDown && input.keyPressed == 'V') {
+        } else if ((input.keyPressedCtrl || input.ctrlDown) && input.keyPressed == 'V') {
             std::string clip;
             if (gpu::Win32Window::readTextFromClipboard(nullptr, clip)) {
                 for (u8 b : clip) {
@@ -1713,9 +1714,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             editBuffer_     = fmtCompact(nextVal, 4);
             editCaret_      = editBuffer_.size();
             editDirty_      = false;
-        } else if (input.ctrlDown && input.keyPressed == 'C') {
+        } else if ((input.keyPressedCtrl || input.ctrlDown) && input.keyPressed == 'C') {
             gpu::Win32Window::copyTextToClipboard(nullptr, editBuffer_);
-        } else if (input.ctrlDown && input.keyPressed == 'V') {
+        } else if ((input.keyPressedCtrl || input.ctrlDown) && input.keyPressed == 'V') {
             std::string clip;
             if (gpu::Win32Window::readTextFromClipboard(nullptr, clip) && !clip.empty()) {
                 std::string clean;

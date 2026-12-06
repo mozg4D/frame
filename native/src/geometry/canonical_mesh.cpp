@@ -372,7 +372,7 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     out.localSphere    = mesh.sphere;
     out.totalTriangles   = static_cast<u32>(triCount);
     out.isClosedSolid    = detectClosedSolid(mesh);
-    out.hasAuthoredUv    = mesh.hasAuthoredUv;
+    out.hasAuthoredUv    = mesh.hasAuthoredUv || mesh.hasCustomUvProjection;
     out.hasCurvatureMask = (mesh.triCurvatureMask.size() == triCount);
     out.hasSoftWeights   = (mesh.vertexSoftWeights.size() == vCount);
     out.materialTable    = mesh.materialPalette;

@@ -45,6 +45,11 @@ struct WindowInputState {
     f32  touchPanDeltaX     = 0.0f;
     f32  touchPanDeltaY     = 0.0f;
     u32  keyPressed         = 0;     // Virtual key pressed this frame (0 if none)
+    bool keyPressedCtrl     = false; // Modifier state snapshotted at exact WM_KEYDOWN moment
+    bool keyPressedShift    = false;
+    bool keyPressedAlt      = false;
+    bool keyPressedMeta     = false;
+    bool keyPressedBareZ    = false; // True ONLY for a fresh unmodified 'Z' press (never after releasing Ctrl/Meta while holding Z)
     u32  keyReleased        = 0;     // Virtual key released this frame (0 if none)
     std::string textInput;           // UTF-8 characters received via WM_CHAR this frame
     std::vector<std::filesystem::path> droppedFiles; // Drag-and-drop files via WM_DROPFILES
@@ -68,6 +73,11 @@ struct WindowInputState {
         touchPanDeltaX     = 0.0f;
         touchPanDeltaY     = 0.0f;
         keyPressed         = 0;
+        keyPressedCtrl     = false;
+        keyPressedShift    = false;
+        keyPressedAlt      = false;
+        keyPressedMeta     = false;
+        keyPressedBareZ    = false;
         keyReleased        = 0;
         textInput.clear();
         droppedFiles.clear();
@@ -156,6 +166,7 @@ private:
     bool releasingCapture_    = false;
     bool trackingMouseLeave_  = false;
     wchar_t highSurrogate_    = 0;
+    bool    zHeldWithMod_     = false;
 
     struct TouchContact {
         UINT32 id     = 0;

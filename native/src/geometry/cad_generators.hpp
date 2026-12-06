@@ -45,9 +45,13 @@ struct SweepParams {
 
 // 2D polygon triangulation with holes (automatic outer-vs-hole classification + bridge-cut + ear-clipping).
 // `loops[i]` are 2D closed polylines. Returns indices into concatenated `outVerts`.
+// Optional `outTriEdgeFlags` receives exact per-triangle boundary edge bitmasks (bit0=bc, bit1=ca, bit2=ab).
+// Optional `outVertOrigIdx` maps each vertex in `outVerts` back to its flat input index across `loops`.
 bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& loops,
                            std::vector<Vec2d>& outVerts,
-                           std::vector<u32>& outTriIndices);
+                           std::vector<u32>& outTriIndices,
+                           std::vector<u8>* outTriEdgeFlags = nullptr,
+                           std::vector<u32>* outVertOrigIdx = nullptr);
 
 // Parametric Spline -> Solid Extrude (supports multiple outer loops, holes, rounded bevels, authored UVs & 44° creases)
 bool generateExtrude(const SplineCageData& profileCage,

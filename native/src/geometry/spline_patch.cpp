@@ -1,4 +1,5 @@
 #include "geometry/spline_patch.hpp"
+#include "geometry/cad_generators.hpp"
 
 #include <algorithm>
 #include <array>
@@ -541,9 +542,10 @@ std::vector<bool> computeClosedCellFlips(const SplineCageData& cage, const std::
     };
     std::unordered_map<u32, std::vector<EdgeUse>> inc;
     for (u32 ci = 0; ci < static_cast<u32>(cells.size()); ++ci) {
-        if (cells[ci].loops.empty()) continue;
-        for (const auto& r : cells[ci].loops[0]) {
-            inc[r.edge].push_back(EdgeUse{ci, r.reversed});
+        for (const auto& loop : cells[ci].loops) {
+            for (const auto& r : loop) {
+                inc[r.edge].push_back(EdgeUse{ci, r.reversed});
+            }
         }
     }
     if (inc.empty()) return flips;
@@ -573,29 +575,27 @@ std::vector<bool> computeClosedCellFlips(const SplineCageData& cage, const std::
 
     const Vec3d origin = cage.vertices[0].pos;
     auto cellSignedVol = [&](u32 ci) -> f64 {
-        if (cells[ci].loops.empty()) return 0.0;
-        const auto& loop = cells[ci].loops[0];
-        std::vector<Vec3d> pts;
-        pts.reserve(loop.size() * 2u);
-        for (const auto& r : loop) {
-            const auto cp = loadNormalizedEdge(cage, r.edge, r.reversed);
-            const Vec3f mid = bezEval(cp[0], cp[1], cp[2], cp[3], 0.5f);
-            pts.push_back({cp[0].x, cp[0].y, cp[0].z});
-            pts.push_back({mid.x, mid.y, mid.z});
+        if (cells[ci].loops.empty() || cells[ci].loops[0].empty()) return 0.0;
+        // Common reference point on outer loop so oppositely-wound hole loops subtract exact signed area!
+        const auto firstCp = loadNormalizedEdge(cage, cells[ci].loops[0][0].edge, cells[ci].loops[0][0].reversed);
+        const Vec3d refPt = Vec3d{firstCp[0].x, firstCp[0].y, firstCp[0].z} - origin;
+        Vec3d areaVec2{0.0, 0.0, 0.0};
+        for (const auto& loop : cells[ci].loops) {
+            std::vector<Vec3d> pts;
+            pts.reserve(loop.size() * 2u);
+            for (const auto& r : loop) {
+                const auto cp = loadNormalizedEdge(cage, r.edge, r.reversed);
+                const Vec3f mid = bezEval(cp[0], cp[1], cp[2], cp[3], 0.5f);
+                pts.push_back(Vec3d{cp[0].x, cp[0].y, cp[0].z} - origin);
+                pts.push_back(Vec3d{mid.x, mid.y, mid.z} - origin);
+            }
+            const size_t m = pts.size();
+            if (m < 3u) continue;
+            for (size_t i = 0; i < m; ++i) {
+                areaVec2 = areaVec2 + cross(pts[i] - refPt, pts[(i + 1u) % m] - refPt);
+            }
         }
-        const size_t m = pts.size();
-        if (m < 3u) return 0.0;
-        Vec3d centroid{};
-        for (const auto& p : pts) centroid = centroid + p;
-        centroid = centroid * (1.0 / static_cast<f64>(m));
-        const Vec3d o = centroid - origin;
-        f64 vol = 0.0;
-        for (size_t i = 0; i < m; ++i) {
-            const Vec3d a = pts[i] - origin;
-            const Vec3d b = pts[(i + 1u) % m] - origin;
-            vol += dot(o, cross(a, b)) / 6.0;
-        }
-        return vol;
+        return dot(refPt, areaVec2) / 6.0;
     };
 
     // Per connected component: orient cells consistently across shared edges via BFS;
@@ -987,235 +987,1571 @@ CellLoop cellLoopPath(const CellLoop& loop, size_t from, size_t to) {
 bool insertSplineCellPath(const SplineCageData& cage, std::vector<SplineCell>& cells,
                           std::span<const SplineCellEdgeRef> path);
 
-// Fallback cell builder when a SplineCageData has no explicit sourceCells:
-// 1) Closed authored sequences (fixing edge reversal so loop vertices chain end-to-end).
-// 2) Minimal chordless cycles (2..5 sides) over the 3D segment graph for wireframe cages.
-std::vector<SplineCell> resolveFallbackCells(const SplineCageData& cage) {
-    std::vector<SplineCell> cells;
-    for (const auto& seq : cage.sequences) {
-        if (!seq.closed || seq.segments.size() < 2) continue;
-        SplineCell cell{};
-        std::vector<SplineCellEdgeRef> loop;
-        loop.reserve(seq.segments.size());
-        u32 curV = seq.first;
-        if (curV == kInvalidU32 && seq.segments[0] < cage.segments.size()) {
-            const auto& s0 = cage.segments[seq.segments[0]];
-            if (seq.segments.size() >= 2 && seq.segments[1] < cage.segments.size()) {
-                const auto& s1 = cage.segments[seq.segments[1]];
-                curV = (s0.b == s1.a || s0.b == s1.b) ? s0.a : s0.b;
-            } else {
-                curV = s0.a;
+// =============================================================================
+// Faithful C++23 port of index.html extractCells (L2070-2168):
+// 1) 2-core dangling tree pruning
+// 2) Planar clustering, half-edge CCW face extraction & even-odd hole nesting
+// 3) Chordless spatial 2..5-effective-side cycle DFS (with collinear straight continuation)
+// 4) Internal planar partition filtering
+// 5) Component-partitioned closed-manifold solver + open-manifold fallback + orientation + boundary filtering
+// =============================================================================
+
+namespace cell_extract {
+
+struct ExEdge {
+    u32  origSegIdx = 0;
+    u32  a = 0;
+    u32  b = 0;
+    bool boundary = false;
+    bool straight = false;
+    std::array<Vec3d, 4> cp{};
+    Vec3d chord{};
+    f64   chordLen = 0.0;
+};
+
+struct ExPlane {
+    Vec3d n{};
+    Vec3d origin{};
+    Vec3d uAxis{};
+    Vec3d vAxis{};
+    f64   d = 0.0;
+    u32   order = 0;
+    std::vector<u32> seeds;
+
+    Vec2d project(const Vec3d& p) const {
+        const Vec3d rel = p - origin;
+        return {dot(rel, uAxis), dot(rel, vAxis)};
+    }
+};
+
+struct ExGraph {
+    std::vector<Vec3d>              nodes;
+    std::vector<ExEdge>             edges;
+    std::vector<std::vector<u32>>   adj; // outgoing half-edges: 2*e (a->b), 2*e+1 (b->a)
+    f64                             eps = 1e-7;
+    f64                             scale = 1.0;
+    u32                             curveSamples = 16;
+
+    u32 from(u32 he) const { return (he & 1u) ? edges[he >> 1u].b : edges[he >> 1u].a; }
+    u32 to(u32 he)   const { return (he & 1u) ? edges[he >> 1u].a : edges[he >> 1u].b; }
+
+    bool continues(u32 he1, u32 he2) const {
+        const u32 e1 = he1 >> 1u;
+        const u32 e2 = he2 >> 1u;
+        if (!edges[e1].straight || !edges[e2].straight) return false;
+        const Vec3d& a = edges[e1].chord;
+        const Vec3d& b = edges[e2].chord;
+        const f64 sgn = ((he1 & 1u) == (he2 & 1u)) ? 1.0 : -1.0;
+        return (sgn * dot(a, b) > 0.0) &&
+               (length(cross(a, b)) < 1e-9 * edges[e1].chordLen * edges[e2].chordLen);
+    }
+
+    std::vector<Vec3d> sampleHalfEdge(u32 he) const {
+        const auto& e = edges[he >> 1u];
+        const auto& cp = e.cp;
+        const Vec3d& axis = e.chord;
+        const f64 l2 = dot(axis, axis);
+        const f64 a0 = dot(cp[1] - cp[0], axis);
+        const f64 a1 = dot(cp[2] - cp[0], axis);
+        bool straightMono = (a0 >= 0.0 && a1 <= l2 && a0 <= a1);
+        if (straightMono) {
+            for (int k = 0; k < 4; ++k) {
+                if (length(cross(cp[k] - cp[0], axis)) > l2 * 1e-13) { straightMono = false; break; }
             }
         }
-        const u32 firstV = curV;
-        bool ok = true;
-        for (u32 segIdx : seq.segments) {
-            if (segIdx >= cage.segments.size()) { ok = false; break; }
-            const auto& seg = cage.segments[segIdx];
-            if (seg.a == curV) {
-                loop.push_back({segIdx, false});
-                curV = seg.b;
-            } else if (seg.b == curV) {
-                loop.push_back({segIdx, true});
-                curV = seg.a;
-            } else {
-                ok = false;
-                break;
-            }
+        std::vector<Vec3d> out;
+        if (straightMono) {
+            if (he & 1u) out = {cp[3], cp[0]};
+            else         out = {cp[0], cp[3]};
+            return out;
         }
-        if (ok && curV == firstV && loop.size() >= 2) {
-            cell.loops.push_back(std::move(loop));
-            cells.push_back(std::move(cell));
+        out.reserve(curveSamples + 1u);
+        for (u32 i = 0; i <= curveSamples; ++i) {
+            const f64 t = static_cast<f64>(i) / static_cast<f64>(curveSamples);
+            const f64 s = 1.0 - t;
+            out.push_back(cp[0] * (s * s * s) + cp[1] * (3.0 * s * s * t) + cp[2] * (3.0 * s * t * t) + cp[3] * (t * t * t));
+        }
+        if (he & 1u) std::reverse(out.begin(), out.end());
+        return out;
+    }
+
+    bool fitPlane(std::span<const Vec3d> pts, ExPlane& out) const {
+        if (pts.size() < 3) return false;
+        const Vec3d p0 = pts[0];
+        Vec3d l{};
+        bool hasL = false;
+        for (const Vec3d& q : pts) {
+            const Vec3d d = q - p0;
+            if (length(d) > eps) { l = d; hasL = true; break; }
+        }
+        if (!hasL) return false;
+        const f64 lLen = length(l);
+        Vec3d n{};
+        bool hasN = false;
+        for (const Vec3d& q : pts) {
+            const Vec3d c = cross(l, q - p0);
+            const f64 cLen = length(c);
+            if (cLen > eps * lLen) { n = c * (1.0 / cLen); hasN = true; break; }
+        }
+        if (!hasN) return false;
+        for (const Vec3d& q : pts) {
+            if (std::abs(dot(n, q - p0)) > eps) return false;
+        }
+        // Canonical sign: first component with |n[k]| > 1e-10 must be positive
+        if (std::abs(n.x) > 1e-10)      { if (n.x < 0.0) n = -n; }
+        else if (std::abs(n.y) > 1e-10) { if (n.y < 0.0) n = -n; }
+        else if (std::abs(n.z) > 1e-10) { if (n.z < 0.0) n = -n; }
+
+        const Vec3d ref = (std::abs(n.x) < 0.8) ? Vec3d{1.0, 0.0, 0.0} : Vec3d{0.0, 1.0, 0.0};
+        const Vec3d u = normalize(cross(n, ref));
+        const Vec3d v = cross(n, u);
+        out.n      = n;
+        out.origin = p0;
+        out.uAxis  = u;
+        out.vAxis  = v;
+        out.d      = dot(n, p0);
+        return true;
+    }
+};
+
+std::vector<u32> reverseHalfLoop(const std::vector<u32>& loop) {
+    std::vector<u32> out(loop.size());
+    for (size_t i = 0; i < loop.size(); ++i) out[i] = loop[loop.size() - 1u - i] ^ 1u;
+    return out;
+}
+
+u32 effectiveLoopSides(const ExGraph& G, const std::vector<u32>& loop) {
+    const size_t n = loop.size();
+    u32 cnt = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        if (!G.continues(loop[(i + n - 1u) % n], loop[i])) ++cnt;
+    }
+    return cnt;
+}
+
+bool loopHasChord(const ExGraph& G, const std::vector<u32>& loop) {
+    std::unordered_set<u32> verts;
+    std::unordered_set<u32> edgeSet;
+    std::unordered_set<u64> pairSet;
+    verts.reserve(loop.size() * 2u);
+    edgeSet.reserve(loop.size() * 2u);
+    pairSet.reserve(loop.size() * 2u);
+    auto pairKey = [](u32 a, u32 b) -> u64 {
+        const u32 lo = std::min(a, b), hi = std::max(a, b);
+        return (static_cast<u64>(lo) << 32u) | static_cast<u64>(hi);
+    };
+    for (u32 he : loop) {
+        const u32 u = G.from(he), v = G.to(he);
+        verts.insert(u);
+        edgeSet.insert(he >> 1u);
+        pairSet.insert(pairKey(u, v));
+    }
+    for (u32 v : verts) {
+        for (u32 he : G.adj[v]) {
+            const u32 eid = he >> 1u;
+            if (edgeSet.contains(eid)) continue;
+            const auto& e = G.edges[eid];
+            if (verts.contains(e.a) && verts.contains(e.b) && !pairSet.contains(pairKey(e.a, e.b))) {
+                return true;
+            }
         }
     }
-    if (!cells.empty()) {
-        // Closed source sequences describe their perimeter, not the current
-        // filled partition. Resolve new graph chords without persisting a fill
-        // list into cages that did not have explicit cells.
-        std::vector<bool> boundary(cage.segments.size(), false);
-        std::vector<bool> boundaryVertex(cage.vertices.size(), false);
-        for (const auto& cell : cells) for (const auto& loop : cell.loops)
-            for (auto ref : loop) {
-                boundary[ref.edge] = true;
-                boundaryVertex[cellEdgeStart(cage, ref)] = true;
-            }
-        std::vector<std::vector<u32>> links(cage.vertices.size());
-        for (u32 si = 0; si < cage.segments.size(); ++si) {
-            if (boundary[si]) continue;
-            const auto& edge = cage.segments[si];
-            if (edge.a >= links.size() || edge.b >= links.size() || edge.a == edge.b) continue;
-            links[edge.a].push_back(si);
-            links[edge.b].push_back(si);
+    return false;
+}
+
+bool digonNeighborsValid(const ExGraph& G, const std::vector<u32>& loop) {
+    if (loop.size() != 2u) return true;
+    const u32 va = G.from(loop[0]);
+    const u32 vb = G.to(loop[0]);
+    std::vector<u32> parallel;
+    for (u32 he : G.adj[va]) {
+        if (G.to(he) == vb) parallel.push_back(he);
+    }
+    if (parallel.size() <= 2u) return true;
+    const Vec3d h = normalize(G.nodes[vb] - G.nodes[va]);
+    const Vec3d f = G.nodes[va];
+    const u32 d0 = loop[0] >> 1u;
+    const u32 d1 = loop[1] >> 1u;
+    constexpr f64 kTs[3] = {0.25, 0.5, 0.75};
+    for (f64 t : kTs) {
+        struct RadEntry { u32 edge; Vec3d r; };
+        std::vector<RadEntry> rads;
+        rads.reserve(parallel.size());
+        const f64 s = 1.0 - t;
+        for (u32 he : parallel) {
+            const auto& cp = G.edges[he >> 1u].cp;
+            const Vec3d p0 = (he & 1u) ? cp[3] : cp[0];
+            const Vec3d p1 = (he & 1u) ? cp[2] : cp[1];
+            const Vec3d p2 = (he & 1u) ? cp[1] : cp[2];
+            const Vec3d p3 = (he & 1u) ? cp[0] : cp[3];
+            const Vec3d pt = p0 * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + p3 * (t * t * t);
+            const Vec3d m = pt - f;
+            const Vec3d g = m - h * dot(m, h);
+            const f64 gl = length(g);
+            if (gl > G.eps) rads.push_back({he >> 1u, g * (1.0 / gl)});
         }
-        // A later cut can split an earlier chord at an interior vertex. Trace
-        // whole graph paths to the current boundary, so both that case and
-        // authored polyline bends partition the surface without lost cells.
-        bool progress = true;
-        std::vector<u32> parent(links.size()), incoming(links.size()), visited(links.size(), 0);
-        std::vector<u32> queue;
-        u32 visit = 0;
-        while (progress) {
-            progress = false;
-            for (u32 si = 0; si < cage.segments.size(); ++si) {
-                if (boundary[si]) continue;
-                const auto& edge = cage.segments[si];
-                if (edge.a >= links.size() || edge.b >= links.size()) continue;
-                if (!boundaryVertex[edge.a] && !boundaryVertex[edge.b]) continue;
-                const u32 first = boundaryVertex[edge.a] ? edge.a : edge.b;
-                const u32 next = edge.a == first ? edge.b : edge.a;
-                if (++visit == 0) { std::fill(visited.begin(), visited.end(), 0); ++visit; }
-                queue.clear();
-                queue.push_back(next);
-                parent[first] = first;
-                parent[next] = first;
-                visited[first] = visited[next] = visit;
-                incoming[next] = si;
-                bool inserted = false;
-                for (size_t qi = 0; qi < queue.size() && !inserted; ++qi) {
-                    const u32 vertex = queue[qi];
-                    if (boundaryVertex[vertex]) {
-                        CellLoop path;
-                        for (u32 v = vertex; v != first; v = parent[v]) {
-                            const u32 e = incoming[v];
-                            path.push_back({e, cage.segments[e].a != parent[v]});
-                        }
-                        std::reverse(path.begin(), path.end());
-                        inserted = insertSplineCellPath(cage, cells, path);
-                        if (inserted) for (auto ref : path) {
-                            boundary[ref.edge] = true;
-                            boundaryVertex[cage.segments[ref.edge].a] = true;
-                            boundaryVertex[cage.segments[ref.edge].b] = true;
-                        }
-                        continue;
+        const RadEntry* c0 = nullptr;
+        const RadEntry* c1 = nullptr;
+        for (const auto& re : rads) {
+            if (re.edge == d0) c0 = &re;
+            if (re.edge == d1) c1 = &re;
+        }
+        if (!c0 || !c1) continue;
+        auto angleOf = [&](const Vec3d& r) -> f64 {
+            f64 a = std::atan2(dot(h, cross(c0->r, r)), dot(c0->r, r));
+            if (a < 0.0) a += 2.0 * kPiD;
+            return a;
+        };
+        const f64 gAng = angleOf(c1->r);
+        constexpr f64 kB = 1e-7;
+        bool ok1 = (gAng <= kPiD + kB);
+        bool ok2 = (2.0 * kPiD - gAng <= kPiD + kB);
+        for (const auto& re : rads) {
+            if (re.edge == d0 || re.edge == d1) continue;
+            const f64 a = angleOf(re.r);
+            if (a > kB && a < gAng - kB) ok1 = false;
+            if (a > gAng + kB && a < 2.0 * kPiD - kB) ok2 = false;
+        }
+        if (!ok1 && !ok2) return false;
+    }
+    return true;
+}
+
+struct ExCandidate {
+    std::vector<std::vector<u32>> loops; // half-edges
+    std::vector<u32>              edgeIds; // distinct undirected edges across all loops
+    bool                          planar = false;
+    f64                           area   = 0.0;
+    u32                           sides  = 0;
+    f64                           cost   = 0.0;
+};
+
+struct ShellCheckResult {
+    bool              valid = false;
+    std::vector<i8>   flip;
+    u32               components = 0;
+    u32               pinchedCount = 0;
+};
+
+ShellCheckResult checkClosedShell(const ExGraph& G, const std::vector<ExCandidate>& cands, const std::vector<u32>& chosen) {
+    ShellCheckResult res{};
+    const size_t m = G.edges.size();
+    const size_t nv = G.nodes.size();
+    struct Inc { u32 si; u8 sign; };
+    std::vector<std::vector<Inc>> eInc(m);
+    std::vector<std::unordered_map<u32, std::vector<u32>>> vLink(nv);
+
+    for (u32 si = 0; si < static_cast<u32>(chosen.size()); ++si) {
+        const auto& cand = cands[chosen[si]];
+        for (const auto& lp : cand.loops) {
+            const size_t L = lp.size();
+            for (size_t k = 0; k < L; ++k) {
+                const u32 he = lp[k];
+                const u32 prev = lp[(k + L - 1u) % L];
+                const u32 eid = he >> 1u;
+                const u32 peid = prev >> 1u;
+                const u32 v = G.from(he);
+                eInc[eid].push_back({si, static_cast<u8>(he & 1u)});
+                vLink[v][peid].push_back(eid);
+                vLink[v][eid].push_back(peid);
+            }
+        }
+    }
+    for (const auto& list : eInc) {
+        if (list.size() != 2u) return res;
+    }
+    for (size_t v = 0; v < nv; ++v) {
+        const auto& mp = vLink[v];
+        if (mp.empty()) return res;
+        for (const auto& [ek, nbs] : mp) {
+            if (nbs.size() != 2u) return res;
+        }
+        std::unordered_set<u32> seen;
+        u32 fans = 0;
+        for (const auto& [ek, _] : mp) {
+            if (seen.contains(ek)) continue;
+            ++fans;
+            std::vector<u32> st{ek};
+            while (!st.empty()) {
+                const u32 cur = st.back(); st.pop_back();
+                if (!seen.insert(cur).second) continue;
+                for (u32 nb : mp.at(cur)) {
+                    if (!seen.contains(nb)) st.push_back(nb);
+                }
+            }
+        }
+        if (fans > 1u) ++res.pinchedCount;
+    }
+
+    std::vector<std::vector<std::pair<u32, i8>>> adj(chosen.size());
+    for (const auto& list : eInc) {
+        const i8 diff = (list[0].sign == list[1].sign) ? 1 : 0;
+        adj[list[0].si].push_back({list[1].si, diff});
+        adj[list[1].si].push_back({list[0].si, diff});
+    }
+    res.flip.assign(chosen.size(), -1);
+    for (size_t i = 0; i < chosen.size(); ++i) {
+        if (res.flip[i] >= 0) continue;
+        ++res.components;
+        res.flip[i] = 0;
+        std::vector<u32> st{static_cast<u32>(i)};
+        while (!st.empty()) {
+            const u32 u = st.back(); st.pop_back();
+            for (const auto& [v, diff] : adj[u]) {
+                const i8 want = res.flip[u] ^ diff;
+                if (res.flip[v] < 0) { res.flip[v] = want; st.push_back(v); }
+                else if (res.flip[v] != want) return ShellCheckResult{};
+            }
+        }
+    }
+    res.valid = true;
+    return res;
+}
+
+ShellCheckResult checkOpenShell(const ExGraph& G, const std::vector<ExCandidate>& cands, const std::vector<u32>& chosen) {
+    ShellCheckResult res{};
+    const size_t m = G.edges.size();
+    struct Inc { u32 si; u8 sign; };
+    std::vector<std::vector<Inc>> eInc(m);
+    for (u32 si = 0; si < static_cast<u32>(chosen.size()); ++si) {
+        for (const auto& lp : cands[chosen[si]].loops) {
+            for (u32 he : lp) {
+                auto& list = eInc[he >> 1u];
+                list.push_back({si, static_cast<u8>(he & 1u)});
+                if (list.size() > 2u) return res;
+            }
+        }
+    }
+    std::vector<std::vector<std::pair<u32, i8>>> adj(chosen.size());
+    for (const auto& list : eInc) {
+        if (list.size() == 2u) {
+            const i8 diff = (list[0].sign == list[1].sign) ? 1 : 0;
+            adj[list[0].si].push_back({list[1].si, diff});
+            adj[list[1].si].push_back({list[0].si, diff});
+        }
+    }
+    res.flip.assign(chosen.size(), -1);
+    for (size_t i = 0; i < chosen.size(); ++i) {
+        if (res.flip[i] >= 0) continue;
+        ++res.components;
+        res.flip[i] = 0;
+        std::vector<u32> st{static_cast<u32>(i)};
+        while (!st.empty()) {
+            const u32 u = st.back(); st.pop_back();
+            for (const auto& [v, diff] : adj[u]) {
+                const i8 want = res.flip[u] ^ diff;
+                if (res.flip[v] < 0) { res.flip[v] = want; st.push_back(v); }
+                else if (res.flip[v] != want) return ShellCheckResult{};
+            }
+        }
+    }
+    res.valid = true;
+    return res;
+}
+
+struct SubProblem {
+    ExGraph                  G;
+    std::vector<ExCandidate> S;
+    std::vector<u32>         candMap;
+};
+
+std::vector<SubProblem> partitionComponents(const ExGraph& G, const std::vector<ExCandidate>& S) {
+    const size_t m = G.edges.size();
+    std::vector<u32> parent(m);
+    std::iota(parent.begin(), parent.end(), 0u);
+    auto findRoot = [&](u32 x) {
+        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        return x;
+    };
+    for (const auto& c : S) {
+        if (c.edgeIds.empty()) continue;
+        const u32 r0 = findRoot(c.edgeIds[0]);
+        for (u32 eid : c.edgeIds) parent[findRoot(eid)] = r0;
+    }
+    std::unordered_map<u32, std::vector<u32>> groups;
+    for (u32 i = 0; i < static_cast<u32>(m); ++i) groups[findRoot(i)].push_back(i);
+    if (groups.size() < 2u) return {};
+
+    // Deterministic order by smallest edge index in each group
+    std::vector<std::vector<u32>> orderedGroups;
+    orderedGroups.reserve(groups.size());
+    for (auto& [_, elist] : groups) orderedGroups.push_back(std::move(elist));
+    std::sort(orderedGroups.begin(), orderedGroups.end(), [](const auto& a, const auto& b) { return a[0] < b[0]; });
+
+    std::vector<SubProblem> out;
+    out.reserve(orderedGroups.size());
+    for (const auto& elist : orderedGroups) {
+        SubProblem sub{};
+        sub.G.eps = G.eps;
+        sub.G.scale = G.scale;
+        sub.G.curveSamples = G.curveSamples;
+        std::unordered_map<u32, u32> emap;
+        std::unordered_map<u32, u32> vmap;
+        emap.reserve(elist.size() * 2u);
+        for (u32 idx = 0; idx < static_cast<u32>(elist.size()); ++idx) emap[elist[idx]] = idx;
+        for (u32 origE : elist) {
+            const auto& e = G.edges[origE];
+            if (!vmap.contains(e.a)) { vmap[e.a] = static_cast<u32>(sub.G.nodes.size()); sub.G.nodes.push_back(G.nodes[e.a]); }
+            if (!vmap.contains(e.b)) { vmap[e.b] = static_cast<u32>(sub.G.nodes.size()); sub.G.nodes.push_back(G.nodes[e.b]); }
+        }
+        sub.G.adj.resize(sub.G.nodes.size());
+        sub.G.edges.reserve(elist.size());
+        for (u32 idx = 0; idx < static_cast<u32>(elist.size()); ++idx) {
+            ExEdge ne = G.edges[elist[idx]];
+            ne.a = vmap[ne.a];
+            ne.b = vmap[ne.b];
+            sub.G.adj[ne.a].push_back(2u * idx);
+            sub.G.adj[ne.b].push_back(2u * idx + 1u);
+            sub.G.edges.push_back(ne);
+        }
+        for (u32 ci = 0; ci < static_cast<u32>(S.size()); ++ci) {
+            if (!S[ci].edgeIds.empty() && emap.contains(S[ci].edgeIds[0])) {
+                ExCandidate nc = S[ci];
+                for (u32& eid : nc.edgeIds) eid = emap[eid];
+                for (auto& lp : nc.loops) {
+                    for (u32& he : lp) he = 2u * emap[he >> 1u] + (he & 1u);
+                }
+                sub.S.push_back(std::move(nc));
+                sub.candMap.push_back(ci);
+            }
+        }
+        out.push_back(std::move(sub));
+    }
+    return out;
+}
+
+bool findOrientConflict(size_t nodeCount, const std::vector<std::vector<std::pair<u32, i8>>>& adj, u32 activeLimit, std::vector<u32>& outCycle) {
+    outCycle.clear();
+    std::vector<i8> flip(nodeCount, -1);
+    std::vector<i32> parent(nodeCount, -1);
+    std::vector<u32> depth(nodeCount, 0);
+    std::vector<u32> q;
+    for (u32 start = 0; start < static_cast<u32>(nodeCount); ++start) {
+        if (flip[start] >= 0 || adj[start].empty()) continue;
+        flip[start] = 0;
+        q.clear();
+        q.push_back(start);
+        for (size_t head = 0; head < q.size(); ++head) {
+            const u32 u = q[head];
+            for (const auto& [v, diff] : adj[u]) {
+                const i8 want = flip[u] ^ diff;
+                if (flip[v] < 0) {
+                    flip[v] = want;
+                    parent[v] = static_cast<i32>(u);
+                    depth[v] = depth[u] + 1u;
+                    q.push_back(v);
+                } else if (flip[v] != want) {
+                    std::unordered_set<u32> cyc;
+                    i32 a = static_cast<i32>(u), b = static_cast<i32>(v);
+                    while (a >= 0 && b >= 0 && depth[a] > depth[b]) {
+                        if (static_cast<u32>(a) < activeLimit) cyc.insert(static_cast<u32>(a));
+                        a = parent[a];
                     }
-                    for (u32 e : links[vertex]) {
-                        if (boundary[e]) continue;
-                        const auto& s = cage.segments[e];
-                        const u32 other = s.a == vertex ? s.b : s.a;
-                        if (visited[other] == visit) continue;
-                        visited[other] = visit;
-                        parent[other] = vertex;
-                        incoming[other] = e;
-                        queue.push_back(other);
+                    while (a >= 0 && b >= 0 && depth[b] > depth[a]) {
+                        if (static_cast<u32>(b) < activeLimit) cyc.insert(static_cast<u32>(b));
+                        b = parent[b];
+                    }
+                    while (a >= 0 && b >= 0 && a != b) {
+                        if (static_cast<u32>(a) < activeLimit) cyc.insert(static_cast<u32>(a));
+                        if (static_cast<u32>(b) < activeLimit) cyc.insert(static_cast<u32>(b));
+                        a = parent[a];
+                        b = parent[b];
+                    }
+                    if (a >= 0 && static_cast<u32>(a) < activeLimit) cyc.insert(static_cast<u32>(a));
+                    outCycle.assign(cyc.begin(), cyc.end());
+                    std::sort(outCycle.begin(), outCycle.end());
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<u32> solveOpenComponent(const ExGraph& G, const std::vector<ExCandidate>& S, u32 budget) {
+    if (S.empty()) return {};
+    const size_t m = G.edges.size();
+    const size_t k = S.size();
+    std::vector<std::vector<u32>> inc(m);
+    std::vector<std::unordered_map<u32, u8>> candEdgeSigns(k);
+    for (u32 i = 0; i < static_cast<u32>(k); ++i) {
+        for (const auto& lp : S[i].loops) {
+            for (u32 he : lp) {
+                const u32 eid = he >> 1u;
+                candEdgeSigns[i][eid] = static_cast<u8>(he & 1u);
+                inc[eid].push_back(i);
+            }
+        }
+    }
+
+    // Active candidates are those sharing any edge with >2 candidates
+    std::vector<u8> alive(k, 1u);
+    std::vector<u16> deg(m, 0u);
+    for (size_t eid = 0; eid < m; ++eid) deg[eid] = static_cast<u16>(inc[eid].size());
+
+    // Exact bounded drop search over small over-constrained set, falling back to greedy cost-guided drops
+    std::vector<u32> active;
+    for (u32 i = 0; i < static_cast<u32>(k); ++i) {
+        for (u32 eid : S[i].edgeIds) {
+            if (inc[eid].size() > 2u) { active.push_back(i); break; }
+        }
+    }
+    if (!active.empty()) {
+        auto overHits = [&](u32 ci) -> u32 {
+            u32 cnt = 0;
+            for (u32 eid : S[ci].edgeIds) if (deg[eid] > 2u) ++cnt;
+            return cnt;
+        };
+        auto newUnused = [&](u32 ci) -> u32 {
+            u32 cnt = 0;
+            for (u32 eid : S[ci].edgeIds) if (deg[eid] == 1u) ++cnt;
+            return cnt;
+        };
+        // Fast bounded search when active set is modest
+        if (active.size() <= 48u) {
+            u32 bestU = UINT32_MAX, bestDrop = UINT32_MAX;
+            f64 bestCost = std::numeric_limits<f64>::infinity();
+            std::vector<u8> bestAlive;
+            u32 curUnused = 0u, curDrop = 0u, nodes = 0u;
+            f64 curCost = 0.0;
+            for (u32 ci : active) curCost += S[ci].cost;
+            std::vector<u8> locked(k, 0u);
+            std::vector<u16> lockedDeg(m, 0u);
+            for (size_t eid = 0; eid < m; ++eid) {
+                for (u32 ci : inc[eid]) {
+                    if (std::find(active.begin(), active.end(), ci) == active.end()) ++lockedDeg[eid];
+                }
+            }
+            bool limited = false;
+            auto search = [&](auto& self) -> void {
+                if (++nodes > budget) { limited = true; return; }
+                if (curUnused > bestU) return;
+                i32 pickEdge = -1;
+                u32 pickSlack = UINT32_MAX, pickDeg = 0;
+                for (size_t eid = 0; eid < m; ++eid) {
+                    if (deg[eid] <= 2u) continue;
+                    const u32 need = deg[eid] - 2u;
+                    if (lockedDeg[eid] > 2u) return;
+                    const u32 avail = deg[eid] - lockedDeg[eid];
+                    if (avail < need) return;
+                    const u32 slack = avail - need;
+                    if (slack < pickSlack || (slack == pickSlack && deg[eid] > pickDeg)) {
+                        pickSlack = slack; pickDeg = deg[eid]; pickEdge = static_cast<i32>(eid);
                     }
                 }
-                progress |= inserted;
+                if (pickEdge < 0) {
+                    if (curUnused < bestU ||
+                        (curUnused == bestU && curDrop < bestDrop) ||
+                        (curUnused == bestU && curDrop == bestDrop && curCost < bestCost)) {
+                        bestU = curUnused; bestDrop = curDrop; bestCost = curCost;
+                        bestAlive = alive;
+                    }
+                    return;
+                }
+                const u32 needDrop = deg[pickEdge] - 2u;
+                std::vector<u32> opts;
+                for (u32 ci : inc[pickEdge]) if (alive[ci] && !locked[ci]) opts.push_back(ci);
+                if (opts.size() < needDrop) return;
+                std::sort(opts.begin(), opts.end(), [&](u32 a, u32 b) {
+                    const u32 na = newUnused(a), nb = newUnused(b);
+                    if (na != nb) return na < nb;
+                    const u32 oa = overHits(a), ob = overHits(b);
+                    if (oa != ob) return oa > ob;
+                    if (S[a].cost != S[b].cost) return S[a].cost > S[b].cost;
+                    return a < b;
+                });
+                std::vector<u32> lockedHere;
+                for (size_t idx = 0; idx + needDrop <= opts.size(); ++idx) {
+                    const u32 ci = opts[idx];
+                    alive[ci] = 0u; ++curDrop; curCost -= S[ci].cost;
+                    for (u32 eid : S[ci].edgeIds) if (--deg[eid] == 0u) ++curUnused;
+                    self(self);
+                    alive[ci] = 1u; --curDrop; curCost += S[ci].cost;
+                    for (u32 eid : S[ci].edgeIds) if (deg[eid]++ == 0u) --curUnused;
+                    if (limited) break;
+                    if (idx + needDrop < opts.size()) {
+                        bool okLock = true;
+                        for (u32 eid : S[ci].edgeIds) if (++lockedDeg[eid] > 2u) okLock = false;
+                        if (!okLock) {
+                            for (u32 eid : S[ci].edgeIds) --lockedDeg[eid];
+                            break;
+                        }
+                        locked[ci] = 1u;
+                        lockedHere.push_back(ci);
+                    }
+                }
+                for (u32 ci : lockedHere) {
+                    locked[ci] = 0u;
+                    for (u32 eid : S[ci].edgeIds) --lockedDeg[eid];
+                }
+            };
+            search(search);
+            if (!bestAlive.empty()) alive = std::move(bestAlive);
+        }
+        // Recompute deg and finish any remaining >2 edges greedily
+        std::fill(deg.begin(), deg.end(), u16{0});
+        for (u32 i = 0; i < static_cast<u32>(k); ++i) {
+            if (alive[i]) for (u32 eid : S[i].edgeIds) ++deg[eid];
+        }
+        for (;;) {
+            i32 bestCi = -1;
+            u32 bestNu = UINT32_MAX, bestOh = 0;
+            f64 bestC = -1.0;
+            for (u32 ci = 0; ci < static_cast<u32>(k); ++ci) {
+                if (!alive[ci]) continue;
+                const u32 oh = overHits(ci);
+                if (oh == 0u) continue;
+                const u32 nu = newUnused(ci);
+                const f64 c = S[ci].cost;
+                if (bestCi < 0 || nu < bestNu || (nu == bestNu && (oh > bestOh || (oh == bestOh && c > bestC)))) {
+                    bestCi = static_cast<i32>(ci); bestNu = nu; bestOh = oh; bestC = c;
+                }
+            }
+            if (bestCi < 0) break;
+            alive[bestCi] = 0u;
+            for (u32 eid : S[bestCi].edgeIds) --deg[eid];
+        }
+    }
+
+    std::vector<u32> kept;
+    for (u32 i = 0; i < static_cast<u32>(k); ++i) if (alive[i]) kept.push_back(i);
+
+    // Resolve any remaining orientation conflicts (odd cycles)
+    while (!checkOpenShell(G, S, kept).valid && !kept.empty()) {
+        std::vector<std::vector<std::pair<u32, u8>>> eInc(m);
+        for (u32 idx = 0; idx < static_cast<u32>(kept.size()); ++idx) {
+            for (const auto& [eid, sgn] : candEdgeSigns[kept[idx]]) eInc[eid].push_back({idx, sgn});
+        }
+        std::vector<std::vector<std::pair<u32, i8>>> gadj(kept.size());
+        for (const auto& list : eInc) {
+            if (list.size() == 2u) {
+                const i8 diff = (list[0].second == list[1].second) ? 1 : 0;
+                gadj[list[0].first].push_back({list[1].first, diff});
+                gadj[list[1].first].push_back({list[0].first, diff});
             }
         }
-        return cells;
+        std::vector<u32> odd;
+        if (!findOrientConflict(kept.size(), gadj, static_cast<u32>(kept.size()), odd) || odd.empty()) break;
+        std::sort(odd.begin(), odd.end(), [&](u32 a, u32 b) {
+            u32 da = 0, db = 0;
+            for (u32 eid : S[kept[a]].edgeIds) if (eInc[eid].size() == 1u) ++da;
+            for (u32 eid : S[kept[b]].edgeIds) if (eInc[eid].size() == 1u) ++db;
+            if (da != db) return da < db;
+            if (S[kept[a]].cost != S[kept[b]].cost) return S[kept[a]].cost > S[kept[b]].cost;
+            return kept[a] < kept[b];
+        });
+        kept.erase(kept.begin() + static_cast<ptrdiff_t>(odd[0]));
     }
-    if (cage.vertices.empty() || cage.segments.empty()) return cells;
+    return kept;
+}
 
-    // Build adjacency list: vertex -> [(neighborVertex, segIndex, reversed)]
-    struct Adj { u32 to; u32 seg; bool rev; };
-    const size_t vc = cage.vertices.size();
-    const size_t sc = cage.segments.size();
-    std::vector<std::vector<Adj>> adj(vc);
-    for (u32 i = 0; i < sc; ++i) {
-        const auto& s = cage.segments[i];
-        if (s.a < vc && s.b < vc && s.a != s.b) {
-            adj[s.a].push_back({s.b, i, false});
-            adj[s.b].push_back({s.a, i, true});
+bool solveClosedShell(const ExGraph& G,
+                      const std::vector<ExCandidate>& S,
+                      u32 maxSearchNodes,
+                      bool partitioned,
+                      std::vector<u32>& outChosen,
+                      bool& outLimited) {
+    outChosen.clear();
+    outLimited = false;
+    if (S.empty() || G.edges.empty()) return false;
+
+    if (!partitioned) {
+        auto parts = partitionComponents(G, S);
+        if (!parts.empty()) {
+            const u32 subBudget = std::max(100u, maxSearchNodes / static_cast<u32>(parts.size()));
+            bool allOk = true;
+            for (const auto& part : parts) {
+                std::vector<u32> subChosen;
+                bool subLim = false;
+                if (solveClosedShell(part.G, part.S, subBudget, true, subChosen, subLim)) {
+                    for (u32 idx : subChosen) outChosen.push_back(part.candMap[idx]);
+                } else {
+                    allOk = false;
+                }
+                outLimited |= subLim;
+            }
+            if (!allOk) { outChosen.clear(); return false; }
+            return true;
         }
     }
 
-    // Enumerate simple cycles of length 2..5 through each segment, deduplicated by sorted segment set
-    std::unordered_map<std::string, std::vector<SplineCellEdgeRef>> uniqueCycles;
-    std::vector<u32> pathVerts;
-    std::vector<SplineCellEdgeRef> pathEdges;
-    auto dfsCycle = [&](auto& self, u32 startSeg, u32 startV, u32 targetV, u32 curV, u32 maxDepth) -> void {
-        if (curV == targetV && pathEdges.size() >= 2) {
-            // Canonical sorted segment key
-            std::vector<u32> segIds;
-            segIds.reserve(pathEdges.size());
-            for (const auto& e : pathEdges) segIds.push_back(e.edge);
-            std::sort(segIds.begin(), segIds.end());
-            std::string key;
-            for (u32 id : segIds) { key += std::to_string(id); key.push_back(','); }
-            if (uniqueCycles.find(key) == uniqueCycles.end()) {
-                uniqueCycles.emplace(std::move(key), pathEdges);
+    const size_t m = G.edges.size();
+    const size_t k = S.size();
+    std::vector<std::vector<u32>> eCands(m);
+    for (u32 ci = 0; ci < static_cast<u32>(k); ++ci) {
+        for (u32 eid : S[ci].edgeIds) eCands[eid].push_back(ci);
+    }
+
+    // Forced fast path: every edge has exact candidate degree 2
+    bool allDeg2 = true;
+    for (const auto& list : eCands) { if (list.size() != 2u) { allDeg2 = false; break; } }
+    if (allDeg2) {
+        std::vector<u32> all(k);
+        std::iota(all.begin(), all.end(), 0u);
+        if (checkClosedShell(G, S, all).valid) {
+            outChosen = std::move(all);
+            return true;
+        }
+    }
+    for (const auto& list : eCands) { if (list.size() < 2u) return false; }
+
+    std::vector<u8> edgeUse(m, 0u);
+    std::vector<u8> active(k, 0u);
+    std::vector<u8> banned(k, 0u);
+    std::vector<u32> cur;
+    std::vector<u32> best;
+    f64 bestCost = std::numeric_limits<f64>::infinity();
+    u32 nodes = 0u;
+
+    auto canAdd = [&](u32 ci) -> bool {
+        if (active[ci] || banned[ci]) return false;
+        for (u32 eid : S[ci].edgeIds) if (edgeUse[eid] >= 2u) return false;
+        return true;
+    };
+
+    auto dfs = [&](auto& self, f64 curCost) -> void {
+        if (++nodes > maxSearchNodes) { outLimited = true; return; }
+        if (curCost >= bestCost) return;
+
+        i32 pickEdge = -1;
+        u32 pickNeed = 0u;
+        std::vector<u32> bestOpts;
+        for (size_t eid = 0; eid < m; ++eid) {
+            if (edgeUse[eid] >= 2u) continue;
+            const u32 need = 2u - edgeUse[eid];
+            std::vector<u32> opts;
+            for (u32 ci : eCands[eid]) if (canAdd(ci)) opts.push_back(ci);
+            if (opts.size() < need) return;
+            if (pickEdge < 0 || opts.size() < bestOpts.size()) {
+                pickEdge = static_cast<i32>(eid);
+                pickNeed = need;
+                bestOpts = std::move(opts);
+                if (bestOpts.size() == need) break;
+            }
+        }
+        if (pickEdge < 0) {
+            if (checkClosedShell(G, S, cur).valid) {
+                best = cur;
+                bestCost = curCost;
             }
             return;
         }
-        if (pathEdges.size() >= maxDepth) return;
-        for (const Adj& a : adj[curV]) {
-            if (a.seg < startSeg) continue; // Only find cycles whose minimum edge index is startSeg
-            if (a.seg == startSeg) continue;
-            if (a.to != targetV && std::find(pathVerts.begin(), pathVerts.end(), a.to) != pathVerts.end()) continue;
-            pathVerts.push_back(a.to);
-            pathEdges.push_back({a.seg, a.rev});
-            self(self, startSeg, startV, targetV, a.to, maxDepth);
-            pathEdges.pop_back();
-            pathVerts.pop_back();
+
+        std::sort(bestOpts.begin(), bestOpts.end(), [&](u32 a, u32 b) {
+            if (S[a].cost != S[b].cost) return S[a].cost < S[b].cost;
+            return a < b;
+        });
+
+        std::vector<u32> bannedHere;
+        for (size_t idx = 0; idx + pickNeed <= bestOpts.size(); ++idx) {
+            const u32 ci = bestOpts[idx];
+            active[ci] = 1u;
+            cur.push_back(ci);
+            for (u32 eid : S[ci].edgeIds) ++edgeUse[eid];
+            self(self, curCost + S[ci].cost);
+            for (u32 eid : S[ci].edgeIds) --edgeUse[eid];
+            cur.pop_back();
+            active[ci] = 0u;
+            banned[ci] = 1u;
+            bannedHere.push_back(ci);
+            if (outLimited) break;
         }
+        for (u32 ci : bannedHere) banned[ci] = 0u;
     };
 
-    for (u32 maxLen : {3u, 4u, 5u}) {
-        for (u32 si = 0; si < sc; ++si) {
-            const auto& s = cage.segments[si];
-            if (s.a >= vc || s.b >= vc || s.a == s.b) continue;
-            pathVerts = {s.a, s.b};
-            pathEdges = {{si, false}};
-            dfsCycle(dfsCycle, si, s.a, s.a, s.b, maxLen);
-        }
-    }
+    dfs(dfs, 0.0);
+    if (outLimited || best.empty()) return false;
+    outChosen = std::move(best);
+    return true;
+}
 
-    // Sort candidate cycles by length (shortest first) then planarity, greedily accepting manifold cycles (each edge <= 2 uses)
-    struct Cand {
-        std::vector<SplineCellEdgeRef> loop;
-        f64 planarity = 0.0;
-    };
-    std::vector<Cand> cands;
-    cands.reserve(uniqueCycles.size());
-    for (auto& [k, loop] : uniqueCycles) {
-        // Compute planarity residual (smaller is flatter)
-        Vec3d centroid{};
-        for (const auto& e : loop) {
-            const auto& s = cage.segments[e.edge];
-            const u32 v = e.reversed ? s.b : s.a;
-            centroid = centroid + cage.vertices[v].pos;
-        }
-        centroid = centroid * (1.0 / static_cast<f64>(loop.size()));
-        Vec3d n{};
-        for (size_t i = 0; i < loop.size(); ++i) {
-            const auto& sa = cage.segments[loop[i].edge];
-            const auto& sb = cage.segments[loop[(i + 1) % loop.size()].edge];
-            const Vec3d pa = cage.vertices[loop[i].reversed ? sa.b : sa.a].pos - centroid;
-            const Vec3d pb = cage.vertices[loop[(i + 1) % loop.size()].reversed ? sb.b : sb.a].pos - centroid;
-            n = n + cross(pa, pb);
-        }
-        const f64 nLen = length(n);
-        f64 maxDev = 0.0;
-        if (nLen > 1e-12) {
-            const Vec3d nn = n * (1.0 / nLen);
-            for (const auto& e : loop) {
-                const auto& s = cage.segments[e.edge];
-                const Vec3d p = cage.vertices[e.reversed ? s.b : s.a].pos - centroid;
-                maxDev = std::max(maxDev, std::abs(dot(p, nn)));
-            }
+std::vector<u32> solveOpenFallback(const ExGraph& G, const std::vector<ExCandidate>& S, u32 budget) {
+    auto parts = partitionComponents(G, S);
+    if (parts.empty()) return solveOpenComponent(G, S, budget);
+    const u32 subBudget = std::max(1000u, budget / static_cast<u32>(parts.size()));
+    std::vector<u32> out;
+    for (const auto& part : parts) {
+        if (part.S.empty()) continue;
+        std::vector<u32> sub;
+        bool lim = false;
+        if (solveClosedShell(part.G, part.S, subBudget, true, sub, lim) && !lim) {
+            for (u32 idx : sub) out.push_back(part.candMap[idx]);
         } else {
-            maxDev = 1e9;
+            auto openSub = solveOpenComponent(part.G, part.S, subBudget);
+            for (u32 idx : openSub) out.push_back(part.candMap[idx]);
         }
-        cands.push_back({std::move(loop), maxDev});
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        if (a.loop.size() != b.loop.size()) return a.loop.size() < b.loop.size();
-        return a.planarity < b.planarity;
-    });
+    return out;
+}
 
-    std::vector<u32> edgeUse(sc, 0);
-    for (auto& c : cands) {
-        bool canUse = true;
-        for (const auto& e : c.loop) {
-            if (edgeUse[e.edge] >= 2u) { canUse = false; break; }
+bool pointInPoly2DLocal(const Vec2d& pt, const std::vector<Vec2d>& poly) {
+    bool inside = false;
+    const size_t n = poly.size();
+    for (size_t i = 0, j = n - 1u; i < n; j = i++) {
+        const Vec2d& a = poly[i];
+        const Vec2d& b = poly[j];
+        if (((a.y > pt.y) != (b.y > pt.y)) &&
+            (pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x)) {
+            inside = !inside;
         }
-        if (!canUse) continue;
-        for (const auto& e : c.loop) edgeUse[e.edge]++;
-        SplineCell cell{};
-        cell.loops.push_back(std::move(c.loop));
-        cells.push_back(std::move(cell));
     }
-    return cells;
+    return inside;
+}
+
+bool polyStrictlyContains(const std::vector<Vec2d>& outer, const std::vector<Vec2d>& inner, f64 eps) {
+    const size_t no = outer.size();
+    for (const Vec2d& pt : inner) {
+        if (!pointInPoly2DLocal(pt, outer)) return false;
+        for (size_t i = 0; i < no; ++i) {
+            const Vec2d& r = outer[i];
+            const Vec2d& s = outer[(i + 1u) % no];
+            const f64 ox = s.x - r.x, oy = s.y - r.y;
+            const f64 l2 = ox * ox + oy * oy;
+            const f64 t = (l2 > 0.0) ? std::clamp(((pt.x - r.x) * ox + (pt.y - r.y) * oy) / l2, 0.0, 1.0) : 0.0;
+            const f64 dx = pt.x - r.x - t * ox;
+            const f64 dy = pt.y - r.y - t * oy;
+            if (std::hypot(dx, dy) <= eps) return false;
+        }
+    }
+    return true;
+}
+
+f64 polySignedArea2D(const std::vector<Vec2d>& poly) {
+    f64 a = 0.0;
+    const size_t n = poly.size();
+    for (size_t i = 0; i < n; ++i) {
+        const Vec2d& p = poly[i];
+        const Vec2d& q = poly[(i + 1u) % n];
+        a += p.x * q.y - p.y * q.x;
+    }
+    return 0.5 * a;
+}
+
+std::vector<SplineCell> extractCellsFromCage(const SplineCageData& cage) {
+    std::vector<SplineCell> result;
+    if (cage.vertices.empty() || cage.segments.empty()) return result;
+
+    // 1. Build initial graph & compute scale-relative tolerance matching index.html (1e-7 * bboxMaxExtent)
+    Vec3d bmin{1e30, 1e30, 1e30}, bmax{-1e30, -1e30, -1e30};
+    for (const auto& v : cage.vertices) {
+        bmin.x = std::min(bmin.x, v.pos.x); bmin.y = std::min(bmin.y, v.pos.y); bmin.z = std::min(bmin.z, v.pos.z);
+        bmax.x = std::max(bmax.x, v.pos.x); bmax.y = std::max(bmax.y, v.pos.y); bmax.z = std::max(bmax.z, v.pos.z);
+    }
+    const f64 extent = std::max({bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z});
+    const f64 scale  = (extent > 1e-9) ? extent : 1.0;
+    const f64 eps    = 1e-7 * scale;
+
+    auto buildSubgraph = [&](const std::vector<u32>& activeSegs) -> ExGraph {
+        ExGraph G{};
+        G.scale = scale;
+        G.eps   = eps;
+        G.curveSamples = 16u;
+        std::vector<i32> vRemap(cage.vertices.size(), -1);
+        for (u32 si : activeSegs) {
+            const auto& seg = cage.segments[si];
+            if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size() || seg.a == seg.b) continue;
+            const Vec3d pa = cage.vertices[seg.a].pos;
+            const Vec3d pb = cage.vertices[seg.b].pos;
+            const Vec3d chord = pb - pa;
+            const f64 chLen = length(chord);
+            if (chLen < eps) continue;
+            if (vRemap[seg.a] < 0) { vRemap[seg.a] = static_cast<i32>(G.nodes.size()); G.nodes.push_back(pa); }
+            if (vRemap[seg.b] < 0) { vRemap[seg.b] = static_cast<i32>(G.nodes.size()); G.nodes.push_back(pb); }
+            const bool zeroH = (length(seg.ha) <= 1e-12 && length(seg.hb) <= 1e-12);
+            ExEdge e{};
+            e.origSegIdx = si;
+            e.a          = static_cast<u32>(vRemap[seg.a]);
+            e.b          = static_cast<u32>(vRemap[seg.b]);
+            e.boundary   = seg.boundary;
+            e.chord      = chord;
+            e.chordLen   = chLen;
+            e.cp[0]      = pa;
+            e.cp[1]      = zeroH ? (pa + chord * (1.0 / 3.0)) : (pa + seg.ha);
+            e.cp[2]      = zeroH ? (pa + chord * (2.0 / 3.0)) : (pb + seg.hb);
+            e.cp[3]      = pb;
+            e.straight   = true;
+            for (int k = 0; k < 4; ++k) {
+                if (length(cross(e.cp[k] - e.cp[0], chord)) > eps * chLen) { e.straight = false; break; }
+            }
+            G.edges.push_back(e);
+        }
+        G.adj.resize(G.nodes.size());
+        for (u32 ei = 0; ei < static_cast<u32>(G.edges.size()); ++ei) {
+            G.adj[G.edges[ei].a].push_back(2u * ei);
+            G.adj[G.edges[ei].b].push_back(2u * ei + 1u);
+        }
+        return G;
+    };
+
+    std::vector<u32> allSegs(cage.segments.size());
+    std::iota(allSegs.begin(), allSegs.end(), 0u);
+    ExGraph G = buildSubgraph(allSegs);
+    if (G.edges.empty()) return result;
+
+    // 2-core pruning: iteratively peel degree < 2 vertices & dangling edges
+    {
+        std::vector<u32> deg(G.nodes.size());
+        std::vector<u32> stack;
+        for (u32 v = 0; v < static_cast<u32>(G.nodes.size()); ++v) {
+            deg[v] = static_cast<u32>(G.adj[v].size());
+            if (deg[v] < 2u) stack.push_back(v);
+        }
+        std::vector<u8> peeledEdge(G.edges.size(), 0u);
+        bool anyPeeled = false;
+        while (!stack.empty()) {
+            const u32 v = stack.back(); stack.pop_back();
+            for (u32 he : G.adj[v]) {
+                const u32 eid = he >> 1u;
+                if (peeledEdge[eid]) continue;
+                peeledEdge[eid] = 1u;
+                anyPeeled = true;
+                const u32 w = G.to(he);
+                if (deg[v] > 0) --deg[v];
+                if (deg[w] > 0 && --deg[w] == 1u) stack.push_back(w);
+            }
+        }
+        if (anyPeeled) {
+            std::vector<u32> keptSegs;
+            for (size_t ei = 0; ei < G.edges.size(); ++ei) {
+                if (!peeledEdge[ei]) keptSegs.push_back(G.edges[ei].origSegIdx);
+            }
+            if (keptSegs.empty()) return result;
+            G = buildSubgraph(keptSegs);
+        }
+    }
+
+    const u32 maxCandidates  = std::max<u32>(30000u, 128u * static_cast<u32>(G.edges.size()));
+    const u32 maxCycleVisits = std::max<u32>(1000000u, 4096u * static_cast<u32>(G.nodes.size()));
+    const u32 maxSearchNodes = std::max<u32>(30000u, 64u * static_cast<u32>(G.edges.size()));
+
+    std::vector<ExCandidate> S;
+    std::unordered_set<std::string> seenKeys;
+
+    auto addCandidate = [&](std::vector<std::vector<u32>> loops, bool planar, f64 area) {
+        if (loops.empty()) return;
+        for (const auto& lp : loops) if (lp.size() < 2u) return;
+        if (!planar) {
+            if (loops.size() != 1u) return;
+            const u32 eff = effectiveLoopSides(G, loops[0]);
+            if (eff < 2u || eff > 5u) return;
+        }
+        for (const auto& lp : loops) {
+            if (!digonNeighborsValid(G, lp)) return;
+        }
+        std::vector<u32> eids;
+        for (const auto& lp : loops) for (u32 he : lp) eids.push_back(he >> 1u);
+        std::vector<u32> sorted = eids;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return;
+        std::string key;
+        key.reserve(sorted.size() * 5u);
+        for (u32 id : sorted) { key += std::to_string(id); key.push_back(','); }
+        if (!seenKeys.insert(key).second) return;
+        if (S.size() >= maxCandidates) return;
+        const u32 sides = static_cast<u32>(eids.size());
+        S.push_back({std::move(loops), std::move(eids), planar, area, sides, static_cast<f64>(sides) * static_cast<f64>(sides)});
+    };
+
+    // Stage 1: Planar clustering + half-edge CCW face extraction + even-odd hole nesting (index.html L2116-2146)
+    {
+        std::vector<ExPlane> planes;
+        struct PlaneGridKey {
+            i64 x, y, z;
+            bool operator==(const PlaneGridKey&) const = default;
+        };
+        struct PlaneGridHash {
+            size_t operator()(const PlaneGridKey& k) const noexcept {
+                u64 h = static_cast<u64>(k.x) * 73856093ull ^ static_cast<u64>(k.y) * 19349663ull ^ static_cast<u64>(k.z) * 83492791ull;
+                return static_cast<size_t>(h);
+            }
+        };
+        std::unordered_map<PlaneGridKey, std::vector<u32>, PlaneGridHash> planeGrid;
+        std::unordered_map<u32, std::vector<Vec3d>> sampleCache;
+        auto getSamples = [&](u32 he) -> std::vector<Vec3d> {
+            const u32 eid = he >> 1u;
+            auto it = sampleCache.find(eid);
+            if (it == sampleCache.end()) {
+                it = sampleCache.emplace(eid, G.sampleHalfEdge(2u * eid)).first;
+            }
+            std::vector<Vec3d> out = it->second;
+            if (he & 1u) std::reverse(out.begin(), out.end());
+            return out;
+        };
+
+        // Check if entire cage lies on a single coordinate axis plane
+        const Vec3d p0 = G.edges[0].cp[0];
+        bool axisPlane = false;
+        for (int axis = 0; axis < 3; ++axis) {
+            bool allSame = true;
+            const f64 refVal = (axis == 0) ? p0.x : ((axis == 1) ? p0.y : p0.z);
+            for (const auto& e : G.edges) {
+                for (int k = 0; k < 4; ++k) {
+                    const f64 val = (axis == 0) ? e.cp[k].x : ((axis == 1) ? e.cp[k].y : e.cp[k].z);
+                    if (val != refVal) { allSame = false; break; }
+                }
+                if (!allSame) break;
+            }
+            if (allSame) { axisPlane = true; break; }
+        }
+
+        std::array<Vec3d, 8> pairPts{};
+        for (u32 v = 0; v < static_cast<u32>(G.adj.size()); ++v) {
+            const auto& outHes = G.adj[v];
+            bool doneVert = false;
+            for (size_t i = 0; i < outHes.size() && !doneVert; ++i) {
+                for (size_t j = i + 1u; j < outHes.size(); ++j) {
+                    const auto& cpa = G.edges[outHes[i] >> 1u].cp;
+                    const auto& cpb = G.edges[outHes[j] >> 1u].cp;
+                    for (int k = 0; k < 4; ++k) { pairPts[k] = cpa[k]; pairPts[4 + k] = cpb[k]; }
+                    ExPlane pl{};
+                    if (!G.fitPlane(pairPts, pl)) continue;
+                    if (!planes.empty() &&
+                        std::abs(pl.d - planes[0].d) < G.eps &&
+                        length(pl.n - planes[0].n) < 1e-8) {
+                        planes[0].seeds.push_back(v);
+                        if (axisPlane) { doneVert = true; break; }
+                        continue;
+                    }
+                    const PlaneGridKey gk{
+                        static_cast<i64>(std::floor(pl.n.x / 1e-6)),
+                        static_cast<i64>(std::floor(pl.n.y / 1e-6)),
+                        static_cast<i64>(std::floor(pl.n.z / 1e-6))
+                    };
+                    i32 foundIdx = -1;
+                    for (i64 dx = -1; dx <= 1; ++dx) {
+                        for (i64 dy = -1; dy <= 1; ++dy) {
+                            for (i64 dz = -1; dz <= 1; ++dz) {
+                                auto it = planeGrid.find({gk.x + dx, gk.y + dy, gk.z + dz});
+                                if (it == planeGrid.end()) continue;
+                                for (u32 pi : it->second) {
+                                    if ((foundIdx < 0 || static_cast<i32>(pi) < foundIdx) &&
+                                        length(pl.n - planes[pi].n) < 1e-8 &&
+                                        std::abs(pl.d - planes[pi].d) < G.eps) {
+                                        foundIdx = static_cast<i32>(pi);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (foundIdx < 0) {
+                        pl.order = static_cast<u32>(planes.size());
+                        foundIdx = static_cast<i32>(pl.order);
+                        planes.push_back(std::move(pl));
+                        planeGrid[gk].push_back(static_cast<u32>(foundIdx));
+                    }
+                    planes[foundIdx].seeds.push_back(v);
+                    if (axisPlane) { doneVert = true; break; }
+                }
+            }
+        }
+
+        for (auto& pl : planes) {
+            std::sort(pl.seeds.begin(), pl.seeds.end());
+            pl.seeds.erase(std::unique(pl.seeds.begin(), pl.seeds.end()), pl.seeds.end());
+
+            std::vector<u32> planeEdges;
+            std::unordered_set<u32> visitedEdges;
+            std::unordered_map<u32, std::vector<u32>> padj;
+            std::vector<u32> stack = pl.seeds;
+            std::unordered_set<u32> visitedVerts(pl.seeds.begin(), pl.seeds.end());
+            while (!stack.empty()) {
+                const u32 v = stack.back(); stack.pop_back();
+                for (u32 he : G.adj[v]) {
+                    const u32 eid = he >> 1u;
+                    if (!visitedEdges.insert(eid).second) continue;
+                    const auto& e = G.edges[eid];
+                    bool onPlane = true;
+                    for (int k = 0; k < 4; ++k) {
+                        if (std::abs(dot(pl.n, e.cp[k]) - pl.d) > G.eps) { onPlane = false; break; }
+                    }
+                    if (!onPlane) continue;
+                    planeEdges.push_back(eid);
+                    padj[e.a].push_back(2u * eid);
+                    padj[e.b].push_back(2u * eid + 1u);
+                    if (visitedVerts.insert(e.a).second) stack.push_back(e.a);
+                    if (visitedVerts.insert(e.b).second) stack.push_back(e.b);
+                }
+            }
+            if (planeEdges.size() < 2u) continue;
+
+            // Sort outgoing half-edges CCW around each vertex by exact cubic derivative (angle, bend)
+            struct DirKey { f64 angle; f64 bend; };
+            std::unordered_map<u32, DirKey> dirKeys;
+            auto calcDirKey = [&](u32 he) -> DirKey {
+                const auto& cp = G.edges[he >> 1u].cp;
+                Vec2d l[4];
+                for (int k = 0; k < 4; ++k) l[k] = pl.project((he & 1u) ? cp[3 - k] : cp[k]);
+                const Vec2d u0 = l[1] - l[0];
+                const Vec2d u1 = l[2] - l[0];
+                const Vec2d u2 = l[3] - l[0];
+                const Vec2d h[3] = {
+                    u0 * 3.0,
+                    (u1 - u0 * 2.0) * 3.0,
+                    (u2 - u1 * 3.0) + u0 * 3.0
+                };
+                int d = -1;
+                for (int k = 0; k < 3; ++k) if (length(h[k]) > G.eps) { d = k; break; }
+                if (d < 0) return {0.0, 0.0};
+                const Vec2d p = h[d];
+                Vec2d m = p;
+                f64 sc = 1.0;
+                for (int k = d + 1; k < 3; ++k) { sc *= 1e-4; m = m + h[k] * sc; }
+                f64 ang = std::atan2(p.y, p.x);
+                if (std::abs(ang) < 1e-10) ang = 0.0;
+                else if (ang < 0.0) ang += 2.0 * kPiD;
+                const f64 bend = std::atan2(p.x * m.y - p.y * m.x, dot(p, m));
+                return {ang, bend};
+            };
+            for (auto& [v, hes] : padj) {
+                for (u32 he : hes) dirKeys[he] = calcDirKey(he);
+                std::sort(hes.begin(), hes.end(), [&](u32 a, u32 b) {
+                    const DirKey& ka = dirKeys[a];
+                    const DirKey& kb = dirKeys[b];
+                    const f64 da = ka.angle - kb.angle;
+                    if (std::abs(da) > 1e-9) return da < 0.0;
+                    if (ka.bend != kb.bend) return ka.bend < kb.bend;
+                    return a < b;
+                });
+            }
+
+            // Peel planar degree-1 bridge/dangling edges
+            std::unordered_map<u32, u32> pdeg;
+            std::vector<u32> pstack;
+            for (const auto& [v, hes] : padj) {
+                pdeg[v] = static_cast<u32>(hes.size());
+                if (hes.size() == 1u) pstack.push_back(v);
+            }
+            std::unordered_set<u32> prunedE;
+            while (!pstack.empty()) {
+                const u32 v = pstack.back(); pstack.pop_back();
+                for (u32 he : padj[v]) {
+                    const u32 eid = he >> 1u;
+                    if (!prunedE.insert(eid).second) continue;
+                    --pdeg[v];
+                    const u32 w = G.to(he);
+                    if (--pdeg[w] == 1u) pstack.push_back(w);
+                }
+            }
+            for (auto it = padj.begin(); it != padj.end(); ) {
+                auto& hes = it->second;
+                hes.erase(std::remove_if(hes.begin(), hes.end(), [&](u32 he) { return prunedE.contains(he >> 1u); }), hes.end());
+                if (hes.empty()) it = padj.erase(it);
+                else ++it;
+            }
+            if (padj.empty()) continue;
+
+            // Connected components in plane & simple-cycle flags
+            std::vector<u32> vertsSorted;
+            vertsSorted.reserve(padj.size());
+            for (const auto& [v, _] : padj) vertsSorted.push_back(v);
+            std::sort(vertsSorted.begin(), vertsSorted.end());
+            std::unordered_map<u32, u32> vComp;
+            u32 compCount = 0;
+            for (u32 v : vertsSorted) {
+                if (vComp.contains(v)) continue;
+                std::vector<u32> st{v};
+                vComp[v] = compCount;
+                while (!st.empty()) {
+                    const u32 cur = st.back(); st.pop_back();
+                    for (u32 he : padj[cur]) {
+                        const u32 w = G.to(he);
+                        if (!vComp.contains(w)) { vComp[w] = compCount; st.push_back(w); }
+                    }
+                }
+                ++compCount;
+            }
+            std::vector<u8> compIsSimple(compCount, 1u);
+            for (const auto& [v, hes] : padj) {
+                if (hes.size() != 2u) compIsSimple[vComp[v]] = 0u;
+            }
+
+            // Trace minimal planar faces via CCW half-edge walking
+            std::sort(planeEdges.begin(), planeEdges.end());
+            std::unordered_set<u32> usedHe;
+            struct PlanarRegion {
+                std::vector<u32>   loop;
+                std::vector<Vec2d> poly;
+                f64                area = 0.0;
+                u32                comp = 0;
+                i32                parentRegion = -1;
+            };
+            std::vector<PlanarRegion> regions;
+            for (u32 eid : planeEdges) {
+                if (prunedE.contains(eid)) continue;
+                for (u32 startHe : {2u * eid, 2u * eid + 1u}) {
+                    if (usedHe.contains(startHe)) continue;
+                    std::vector<u32> loop;
+                    u32 cur = startHe;
+                    while (!usedHe.contains(cur)) {
+                        usedHe.insert(cur);
+                        loop.push_back(cur);
+                        const auto& hes = padj[G.to(cur)];
+                        const u32 opp = cur ^ 1u;
+                        auto it = std::find(hes.begin(), hes.end(), opp);
+                        if (it == hes.end()) { cur = kInvalidU32; break; }
+                        const size_t idx = static_cast<size_t>(it - hes.begin());
+                        cur = hes[(idx + hes.size() - 1u) % hes.size()];
+                    }
+                    if (cur != startHe || loop.size() < 2u) continue;
+                    std::unordered_set<u32> eSet;
+                    bool simpleEdges = true;
+                    for (u32 he : loop) if (!eSet.insert(he >> 1u).second) { simpleEdges = false; break; }
+                    if (!simpleEdges) continue;
+
+                    std::vector<Vec2d> poly;
+                    for (u32 he : loop) {
+                        const auto pts3 = getSamples(he);
+                        for (size_t k = 0; k + 1u < pts3.size(); ++k) poly.push_back(pl.project(pts3[k]));
+                    }
+                    const f64 area = polySignedArea2D(poly);
+                    if (area > G.eps * G.eps) {
+                        regions.push_back({std::move(loop), std::move(poly), area, vComp[G.from(startHe)], -1});
+                    }
+                }
+            }
+
+            // Even-odd hole nesting across simple-cycle components
+            std::vector<u32> simpleIndices;
+            for (u32 ri = 0; ri < static_cast<u32>(regions.size()); ++ri) {
+                if (compIsSimple[regions[ri].comp]) simpleIndices.push_back(ri);
+            }
+            std::vector<std::vector<u32>> children(regions.size());
+            for (u32 ri : simpleIndices) {
+                f64 bestArea = std::numeric_limits<f64>::infinity();
+                i32 bestParent = -1;
+                for (u32 ci : simpleIndices) {
+                    if (regions[ci].comp == regions[ri].comp) continue;
+                    if (regions[ci].area <= regions[ri].area || regions[ci].area >= bestArea) continue;
+                    if (polyStrictlyContains(regions[ci].poly, regions[ri].poly, G.eps)) {
+                        bestArea = regions[ci].area;
+                        bestParent = static_cast<i32>(ci);
+                    }
+                }
+                regions[ri].parentRegion = bestParent;
+                if (bestParent >= 0) children[bestParent].push_back(ri);
+            }
+            for (u32 ri = 0; ri < static_cast<u32>(regions.size()); ++ri) {
+                u32 depth = 0;
+                for (i32 p = regions[ri].parentRegion; p >= 0; p = regions[p].parentRegion) ++depth;
+                if (depth & 1u) continue;
+                std::vector<std::vector<u32>> cellLoops;
+                cellLoops.push_back(regions[ri].loop);
+                f64 netArea = regions[ri].area;
+                for (u32 hi : children[ri]) {
+                    cellLoops.push_back(reverseHalfLoop(regions[hi].loop));
+                    netArea -= regions[hi].area;
+                }
+                addCandidate(std::move(cellLoops), true, netArea);
+            }
+        }
+    }
+
+    // Check planar-shell shortcut before running Stage 2 spatial DFS (index.html L2146)
+    bool allGraphPlanar = false;
+    {
+        std::vector<Vec3d> allCp;
+        allCp.reserve(G.edges.size() * 4u);
+        for (const auto& e : G.edges) for (int k = 0; k < 4; ++k) allCp.push_back(e.cp[k]);
+        ExPlane dummy{};
+        allGraphPlanar = G.fitPlane(allCp, dummy);
+    }
+    std::vector<u32> shortcutChosen;
+    bool shortcutValid = false;
+    if (!allGraphPlanar && !S.empty()) {
+        bool lim = false;
+        shortcutValid = solveClosedShell(G, S, maxSearchNodes, false, shortcutChosen, lim) && !lim;
+    }
+
+    // Stage 2: Spatial chordless cycle search (index.html L2146-2151)
+    if (!allGraphPlanar && !shortcutValid) {
+        std::vector<std::unordered_set<u32>> neighbors(G.nodes.size());
+        for (size_t v = 0; v < G.adj.size(); ++v) {
+            for (u32 he : G.adj[v]) neighbors[v].insert(G.to(he));
+        }
+        u32 visits = 0u;
+        bool aborted = false;
+        std::vector<u8> inPathVert(G.nodes.size(), 0u);
+        std::vector<u8> inPathEdge(G.edges.size(), 0u);
+        std::vector<u32> pathVerts;
+        std::vector<u32> pathHes;
+
+        for (u32 m = 0; m < static_cast<u32>(G.adj.size()) && !aborted; ++m) {
+            inPathVert[m] = 1u;
+            pathVerts = {m};
+            pathHes.clear();
+
+            auto dfs = [&](auto& self, u32 curV) -> void {
+                if (++visits > maxCycleVisits) { aborted = true; return; }
+                for (u32 he : G.adj[curV]) {
+                    if (aborted) return;
+                    const u32 nxt = G.to(he);
+                    const u32 eid = he >> 1u;
+                    if (inPathEdge[eid] || nxt < m) continue;
+                    if (pathHes.size() >= 2u && neighbors[curV].contains(m) && nxt != m) continue;
+
+                    if (nxt == m) {
+                        if (pathHes.empty() || pathHes[0] >= (he ^ 1u)) continue;
+                        std::vector<u32> cyc = pathHes;
+                        cyc.push_back(he);
+                        if (effectiveLoopSides(G, cyc) > 5u) continue;
+                        if (loopHasChord(G, cyc)) continue;
+
+                        std::vector<Vec3d> cycPts;
+                        cycPts.reserve(cyc.size() * 4u);
+                        for (u32 che : cyc) for (int k = 0; k < 4; ++k) cycPts.push_back(G.edges[che >> 1u].cp[k]);
+                        ExPlane pl{};
+                        if (G.fitPlane(cycPts, pl)) {
+                            if (cyc.size() <= 5u) {
+                                bool hasBranchOnPlane = false;
+                                for (u32 che : cyc) {
+                                    u32 coplanarCnt = 0;
+                                    for (u32 nhe : G.adj[G.from(che)]) {
+                                        const auto& e = G.edges[nhe >> 1u];
+                                        bool onP = true;
+                                        for (int k = 0; k < 4; ++k) if (std::abs(dot(pl.n, e.cp[k]) - pl.d) > G.eps) { onP = false; break; }
+                                        if (onP) ++coplanarCnt;
+                                    }
+                                    if (coplanarCnt > 2u) { hasBranchOnPlane = true; break; }
+                                }
+                                if (hasBranchOnPlane) {
+                                    std::vector<Vec2d> poly;
+                                    for (u32 che : cyc) {
+                                        const auto pts3 = G.sampleHalfEdge(che);
+                                        for (size_t k = 0; k + 1u < pts3.size(); ++k) poly.push_back(pl.project(pts3[k]));
+                                    }
+                                    const f64 area = std::abs(polySignedArea2D(poly));
+                                    if (area > G.eps * G.eps) addCandidate({std::move(cyc)}, true, area);
+                                }
+                            }
+                        } else {
+                            addCandidate({std::move(cyc)}, false, 0.0);
+                        }
+                        continue;
+                    }
+
+                    if (pathHes.size() >= 31u || inPathVert[nxt]) continue;
+                    // Count effective sides along path + he
+                    u32 eff = 1u;
+                    for (size_t k = 1; k < pathHes.size(); ++k) {
+                        if (!G.continues(pathHes[k - 1u], pathHes[k])) ++eff;
+                    }
+                    if (!pathHes.empty() && !G.continues(pathHes.back(), he)) ++eff;
+                    if (eff > 6u) continue;
+
+                    bool hasBackChord = false;
+                    for (u32 pv : pathVerts) {
+                        if (pv != curV && pv != m && neighbors[nxt].contains(pv)) { hasBackChord = true; break; }
+                    }
+                    if (hasBackChord) continue;
+
+                    inPathVert[nxt] = 1u;
+                    inPathEdge[eid] = 1u;
+                    pathVerts.push_back(nxt);
+                    pathHes.push_back(he);
+                    self(self, nxt);
+                    pathHes.pop_back();
+                    pathVerts.pop_back();
+                    inPathEdge[eid] = 0u;
+                    inPathVert[nxt] = 0u;
+                }
+            };
+            dfs(dfs, m);
+            inPathVert[m] = 0u;
+        }
+    }
+
+    // Stage 3: Internal planar partition filter (index.html L2151-2156)
+    u32 skippedPartitions = 0u;
+    {
+        std::vector<std::vector<u32>> eToCands(G.edges.size());
+        for (u32 ci = 0; ci < static_cast<u32>(S.size()); ++ci) {
+            for (u32 eid : S[ci].edgeIds) eToCands[eid].push_back(ci);
+        }
+        std::vector<i8> smoothLoopCache(S.size(), -1);
+        auto isSmoothLoopCand = [&](u32 ci) -> bool {
+            if (smoothLoopCache[ci] >= 0) return smoothLoopCache[ci] != 0;
+            bool ok = true;
+            for (const auto& lp : S[ci].loops) {
+                const size_t L = lp.size();
+                for (size_t k = 0; k < L && ok; ++k) {
+                    const u32 prev = lp[(k + L - 1u) % L];
+                    const u32 cur  = lp[k];
+                    const auto& cpa = G.edges[prev >> 1u].cp;
+                    const auto& cpb = G.edges[cur >> 1u].cp;
+                    const Vec3d hIn  = (prev & 1u) ? (cpa[0] - cpa[1]) : (cpa[3] - cpa[2]);
+                    const Vec3d hOut = (cur  & 1u) ? (cpb[2] - cpb[3]) : (cpb[1] - cpb[0]);
+                    const f64 la = length(hIn), lb = length(hOut);
+                    if (!(la > G.eps && lb > G.eps && dot(hIn, hOut) >= (1.0 - 1e-7) * la * lb)) ok = false;
+                }
+            }
+            smoothLoopCache[ci] = ok ? 1 : 0;
+            return ok;
+        };
+
+        std::vector<ExCandidate> filtered;
+        filtered.reserve(S.size());
+        for (u32 ci = 0; ci < static_cast<u32>(S.size()); ++ci) {
+            bool isInternalWall = false;
+            const auto& cand = S[ci];
+            if (cand.planar && !cand.edgeIds.empty()) {
+                bool allGe3 = true;
+                for (u32 eid : cand.edgeIds) if (eToCands[eid].size() < 3u) { allGe3 = false; break; }
+                if (allGe3) {
+                    std::vector<Vec3d> pts;
+                    pts.reserve(cand.edgeIds.size() * 4u);
+                    for (u32 eid : cand.edgeIds) for (int k = 0; k < 4; ++k) pts.push_back(G.edges[eid].cp[k]);
+                    ExPlane pl{};
+                    if (G.fitPlane(pts, pl)) {
+                        std::unordered_map<u32, i8> sideCache;
+                        auto sideOf = [&](u32 otherCi) -> i8 {
+                            if (auto it = sideCache.find(otherCi); it != sideCache.end()) return it->second;
+                            if (isSmoothLoopCand(otherCi)) { sideCache[otherCi] = 0; return 0; }
+                            bool pos = false, neg = false;
+                            for (u32 eid : S[otherCi].edgeIds) {
+                                for (int k = 0; k < 4; ++k) {
+                                    const f64 dist = dot(pl.n, G.edges[eid].cp[k]) - pl.d;
+                                    if (dist > G.eps) pos = true;
+                                    if (dist < -G.eps) neg = true;
+                                }
+                            }
+                            const i8 sgn = (pos && !neg) ? 1 : ((neg && !pos) ? -1 : 0);
+                            sideCache[otherCi] = sgn;
+                            return sgn;
+                        };
+                        isInternalWall = true;
+                        for (u32 eid : cand.edgeIds) {
+                            bool hasPos = false, hasNeg = false;
+                            for (u32 otherCi : eToCands[eid]) {
+                                if (otherCi == ci) continue;
+                                const i8 sgn = sideOf(otherCi);
+                                if (sgn == 1) hasPos = true;
+                                if (sgn == -1) hasNeg = true;
+                            }
+                            if (!hasPos || !hasNeg) { isInternalWall = false; break; }
+                        }
+                    }
+                }
+            }
+            if (isInternalWall) ++skippedPartitions;
+            else filtered.push_back(std::move(S[ci]));
+        }
+        S = std::move(filtered);
+    }
+
+    if (S.empty()) return result;
+
+    // Stage 4: Manifold selection & orientation (index.html L2158-2168)
+    std::vector<u32> chosen;
+    ShellCheckResult orient{};
+    if (shortcutValid && skippedPartitions == 0u) {
+        chosen = std::move(shortcutChosen);
+        orient = checkClosedShell(G, S, chosen);
+        if (!orient.valid) orient = checkOpenShell(G, S, chosen);
+    } else {
+        bool lim = false;
+        if (solveClosedShell(G, S, maxSearchNodes, false, chosen, lim) && !lim) {
+            orient = checkClosedShell(G, S, chosen);
+            if (!orient.valid) orient = checkOpenShell(G, S, chosen);
+        } else {
+            chosen = solveOpenFallback(G, S, maxSearchNodes);
+            orient = checkOpenShell(G, S, chosen);
+        }
+    }
+
+    // Build oriented cells + apply boundary-edge region filtering (index.html L2159-2164)
+    struct OrientedCell {
+        SplineCell       cell;
+        std::vector<u32> edgeIds;
+    };
+    std::vector<OrientedCell> cellsOut;
+    cellsOut.reserve(chosen.size());
+    for (size_t idx = 0; idx < chosen.size(); ++idx) {
+        const auto& cand = S[chosen[idx]];
+        const bool fl = (orient.valid && idx < orient.flip.size() && orient.flip[idx] == 1);
+        OrientedCell oc{};
+        oc.edgeIds = cand.edgeIds;
+        oc.cell.loops.reserve(cand.loops.size());
+        for (const auto& lp : cand.loops) {
+            const auto orientedHe = fl ? reverseHalfLoop(lp) : lp;
+            std::vector<SplineCellEdgeRef> refLp;
+            refLp.reserve(orientedHe.size());
+            for (u32 he : orientedHe) {
+                refLp.push_back({G.edges[he >> 1u].origSegIdx, (he & 1u) != 0u});
+            }
+            oc.cell.loops.push_back(std::move(refLp));
+        }
+        cellsOut.push_back(std::move(oc));
+    }
+
+    // Boundary-edge region filtering: keep largest non-boundary region per full component when boundary edges split it
+    bool anyBoundary = false;
+    for (const auto& e : G.edges) if (e.boundary) { anyBoundary = true; break; }
+    std::vector<u8> keepCell(cellsOut.size(), 1u);
+    if (anyBoundary && cellsOut.size() > 1u) {
+        std::unordered_map<u32, std::vector<u32>> eToCell;
+        for (u32 ci = 0; ci < static_cast<u32>(cellsOut.size()); ++ci) {
+            for (u32 eid : cellsOut[ci].edgeIds) eToCell[eid].push_back(ci);
+        }
+        std::vector<std::vector<u32>> adjNoB(cellsOut.size()), adjAll(cellsOut.size());
+        for (const auto& [eid, clist] : eToCell) {
+            for (u32 a : clist) {
+                for (u32 b : clist) {
+                    if (a == b) continue;
+                    adjAll[a].push_back(b);
+                    if (!G.edges[eid].boundary) adjNoB[a].push_back(b);
+                }
+            }
+        }
+        std::vector<u8> visR(cellsOut.size(), 0u);
+        std::vector<std::vector<u32>> regions;
+        for (u32 i = 0; i < static_cast<u32>(cellsOut.size()); ++i) {
+            if (visR[i]) continue;
+            std::vector<u32> reg, st{i};
+            visR[i] = 1u;
+            while (!st.empty()) {
+                const u32 u = st.back(); st.pop_back();
+                reg.push_back(u);
+                for (u32 v : adjNoB[u]) if (!visR[v]) { visR[v] = 1u; st.push_back(v); }
+            }
+            regions.push_back(std::move(reg));
+        }
+        std::vector<i32> fullComp(cellsOut.size(), -1);
+        i32 fullCnt = 0;
+        for (u32 i = 0; i < static_cast<u32>(cellsOut.size()); ++i) {
+            if (fullComp[i] >= 0) continue;
+            std::vector<u32> st{i};
+            fullComp[i] = fullCnt;
+            while (!st.empty()) {
+                const u32 u = st.back(); st.pop_back();
+                for (u32 v : adjAll[u]) if (fullComp[v] < 0) { fullComp[v] = fullCnt; st.push_back(v); }
+            }
+            ++fullCnt;
+        }
+        for (i32 fc = 0; fc < fullCnt; ++fc) {
+            std::vector<size_t> compRegs;
+            for (size_t ri = 0; ri < regions.size(); ++ri) {
+                if (fullComp[regions[ri][0]] == fc) compRegs.push_back(ri);
+            }
+            if (compRegs.size() < 2u) continue;
+            std::sort(compRegs.begin(), compRegs.end(), [&](size_t a, size_t b) { return regions[a].size() > regions[b].size(); });
+            const bool uniqueLargest = regions[compRegs[0]].size() > regions[compRegs[1]].size();
+            for (size_t idx = (uniqueLargest ? 1u : 0u); idx < compRegs.size(); ++idx) {
+                for (u32 ci : regions[compRegs[idx]]) keepCell[ci] = 0u;
+            }
+        }
+    }
+
+    result.reserve(cellsOut.size());
+    for (size_t i = 0; i < cellsOut.size(); ++i) {
+        if (keepCell[i]) result.push_back(std::move(cellsOut[i].cell));
+    }
+    return result;
+}
+
+} // namespace cell_extract
+
+std::vector<SplineCell> resolveFallbackCells(const SplineCageData& cage) {
+    return cell_extract::extractCellsFromCage(cage);
 }
 
 std::string buildCellEdgeKey(const SplineCageData& cage, const SplineCell& cell) {
@@ -1933,18 +3269,148 @@ SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign) {
 
 } // namespace
 
-static bool evaluateSplinePatchInternal(const SplineCageData& cage,
+static bool evaluateSplinePatchInternal(const SplineCageData& inCage,
                                         const SplinePatchOptions& options,
-                                        const std::vector<SplineCell>& cells,
+                                        const std::vector<SplineCell>& inCells,
                                         std::span<const u32> subsetCellIds,
                                         CanonicalMesh& outMesh,
                                         std::string* outError) {
     outMesh = CanonicalMesh{};
     outMesh.name = "SplinePatch";
-    if (cells.empty()) {
+    if (inCells.empty()) {
         if (outError) *outError = "SplinePatch cage contains no resolved cells";
         return false;
     }
+
+    // Normalize non-planar >5-sided cells (e.g. spatial cells whose sides were split by collinear straight vertices)
+    // by merging consecutive collinear straight segments so they evaluate cleanly as smooth 2..5-sided patches,
+    // matching index.html and rmf_ribbon_plan.cpp.
+    SplineCageData workCageStorage;
+    std::vector<SplineCell> workCellsStorage;
+    const SplineCageData* activeCagePtr = &inCage;
+    const std::vector<SplineCell>* activeCellsPtr = &inCells;
+    std::vector<std::vector<std::vector<SplineCellEdgeRef>>> cellSideOrigRefs(inCells.size());
+    {
+        auto isStraightEdgeCpu = [](const SplineCageData& cg, const SplineSegment& seg) -> bool {
+            if (seg.a >= cg.vertices.size() || seg.b >= cg.vertices.size()) return false;
+            const Vec3d d = cg.vertices[seg.b].pos - cg.vertices[seg.a].pos;
+            const f64 ch = length(d);
+            if (ch <= 1e-12) return true;
+            const f64 tol = 1e-6 * ch;
+            if (length(seg.ha) <= tol && length(seg.hb) <= tol) return true;
+            const Vec3d dir = d * (1.0 / ch);
+            const f64 pa = dot(seg.ha, dir);
+            const f64 pb = dot(seg.hb, -dir);
+            return length(seg.ha - dir * pa) <= 1e-4 * ch && length(seg.hb + dir * pb) <= 1e-4 * ch && pa >= 0.0 && pb >= 0.0;
+        };
+        auto cellIsPlanarCpu = [](const SplineCageData& cg, const SplineCell& cell) -> bool {
+            std::vector<Vec3d> pts;
+            for (const auto& lp : cell.loops) {
+                for (const auto& r : lp) {
+                    if (r.edge >= cg.segments.size()) continue;
+                    const auto& s = cg.segments[r.edge];
+                    if (s.a >= cg.vertices.size() || s.b >= cg.vertices.size()) continue;
+                    const Vec3d pa = cg.vertices[s.a].pos;
+                    const Vec3d pb = cg.vertices[s.b].pos;
+                    pts.push_back(pa);
+                    pts.push_back(pa + s.ha);
+                    pts.push_back(pb + s.hb);
+                    pts.push_back(pb);
+                }
+            }
+            if (pts.size() < 4u) return true;
+            const Vec3d o = pts[0];
+            f64 bestD2 = 0.0;
+            Vec3d farP = pts[1];
+            for (size_t i = 1; i < pts.size(); ++i) {
+                const f64 d2 = dot(pts[i] - o, pts[i] - o);
+                if (d2 > bestD2) { bestD2 = d2; farP = pts[i]; }
+            }
+            const f64 scale = std::sqrt(bestD2);
+            if (scale <= 1e-12) return true;
+            const Vec3d u = farP - o;
+            Vec3d bestN{0.0, 0.0, 0.0};
+            f64 bestN2 = 0.0;
+            for (size_t i = 1; i < pts.size(); ++i) {
+                const Vec3d c = cross(u, pts[i] - o);
+                const f64 n2 = dot(c, c);
+                if (n2 > bestN2) { bestN2 = n2; bestN = c; }
+            }
+            if (bestN2 <= 1e-24) return true;
+            const Vec3d n = bestN * (1.0 / std::sqrt(bestN2));
+            const f64 tol = std::max(1e-5, scale * 1e-4);
+            for (size_t i = 1; i < pts.size(); ++i) {
+                if (std::abs(dot(pts[i] - o, n)) > tol) return false;
+            }
+            return true;
+        };
+        auto ensureWork = [&]() {
+            if (activeCagePtr == &inCage) {
+                workCageStorage = inCage;
+                workCellsStorage = inCells;
+                activeCagePtr = &workCageStorage;
+                activeCellsPtr = &workCellsStorage;
+            }
+        };
+        for (size_t ci = 0; ci < activeCellsPtr->size(); ++ci) {
+            const auto& cellCheck = (*activeCellsPtr)[ci];
+            if (cellCheck.loops.size() != 1u || cellCheck.loops[0].size() <= 5u) continue;
+            if (cellIsPlanarCpu(*activeCagePtr, cellCheck)) continue;
+            ensureWork();
+            auto& lp = workCellsStorage[ci].loops[0];
+            auto& sideRefs = cellSideOrigRefs[ci];
+            sideRefs.resize(lp.size());
+            for (size_t k = 0; k < lp.size(); ++k) sideRefs[k] = {lp[k]};
+            bool merged = true;
+            while (merged && lp.size() > 2u) {
+                merged = false;
+                for (size_t i = 0; i < lp.size(); ++i) {
+                    const size_t j = (i + 1u) % lp.size();
+                    const auto& r0 = lp[i];
+                    const auto& r1 = lp[j];
+                    if (r0.edge >= workCageStorage.segments.size() || r1.edge >= workCageStorage.segments.size()) continue;
+                    const auto& s0 = workCageStorage.segments[r0.edge];
+                    const auto& s1 = workCageStorage.segments[r1.edge];
+                    if (!isStraightEdgeCpu(workCageStorage, s0) || !isStraightEdgeCpu(workCageStorage, s1)) continue;
+                    const u32 va  = r0.reversed ? s0.b : s0.a;
+                    const u32 vm  = r0.reversed ? s0.a : s0.b;
+                    const u32 vm2 = r1.reversed ? s1.b : s1.a;
+                    const u32 vb  = r1.reversed ? s1.a : s1.b;
+                    if (vm != vm2 || va == vb) continue;
+                    const Vec3d pa = workCageStorage.vertices[va].pos;
+                    const Vec3d pm = workCageStorage.vertices[vm].pos;
+                    const Vec3d pb = workCageStorage.vertices[vb].pos;
+                    const Vec3d span = pb - pa;
+                    const f64 spanLen = length(span);
+                    if (spanLen <= 1e-12 || dot(pm - pa, pb - pm) <= 0.0) continue;
+                    if (length(cross(pm - pa, span)) > 1e-6 * spanLen * spanLen) continue;
+                    SplineSegment syn{};
+                    syn.a = va;
+                    syn.b = vb;
+                    const u32 synIdx = static_cast<u32>(workCageStorage.segments.size());
+                    workCageStorage.segments.push_back(syn);
+                    const SplineCellEdgeRef mergedRef{synIdx, false};
+                    if (j == 0u) {
+                        auto chain = std::move(sideRefs[i]);
+                        chain.insert(chain.end(), sideRefs[0].begin(), sideRefs[0].end());
+                        sideRefs.pop_back();
+                        sideRefs[0] = std::move(chain);
+                        lp.pop_back();
+                        lp[0] = mergedRef;
+                    } else {
+                        sideRefs[i].insert(sideRefs[i].end(), sideRefs[j].begin(), sideRefs[j].end());
+                        sideRefs.erase(sideRefs.begin() + static_cast<ptrdiff_t>(j));
+                        lp[i] = mergedRef;
+                        lp.erase(lp.begin() + static_cast<ptrdiff_t>(j));
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+        }
+    }
+    const SplineCageData& cage = *activeCagePtr;
+    const std::vector<SplineCell>& cells = *activeCellsPtr;
 
     const u32 scaledReq = static_cast<u32>(std::max<long>(1l, std::lround(static_cast<f64>(options.subdiv) * std::clamp(options.lodScale, 0.125f, 1.0f))));
     const u32 subdiv = clampSplinePatchSubdiv(scaledReq, cells.size());
@@ -2110,9 +3576,12 @@ static bool evaluateSplinePatchInternal(const SplineCageData& cage,
         }
         // BUG-C011: Propagate CAD edge subdivisions across coupled cell edges so adjacent cells
         // always sample any shared cage edge with identical step counts (zero T-junctions).
+        // Skip cells with collinearly merged straight sides (they stitch exact per-subsegment chains below).
         for (int iter = 0; iter < 16; ++iter) {
             bool changed = false;
-            for (const auto& cell : cells) {
+            for (size_t cellIdx = 0; cellIdx < cells.size(); ++cellIdx) {
+                if (cellIdx < cellSideOrigRefs.size() && !cellSideOrigRefs[cellIdx].empty()) continue;
+                const auto& cell = cells[cellIdx];
                 if (cell.loops.size() != 1) continue;
                 const auto& lp = cell.loops[0];
                 const size_t s = lp.size();
@@ -2169,7 +3638,7 @@ static bool evaluateSplinePatchInternal(const SplineCageData& cage,
         return p.toFloat();
     };
 
-    const std::vector<bool> flips = computeClosedCellFlips(cage, cells);
+    const std::vector<bool> flips = computeClosedCellFlips(inCage, inCells);
 
     auto getCellUV = [&](size_t ci, const SplineCell& cell, u32 sides) -> std::vector<Vec2f> {
         if (options.patchUV) {
@@ -2250,6 +3719,136 @@ static bool evaluateSplinePatchInternal(const SplineCageData& cage,
                     loadOrientedEdgeCP(cage, loop[1], oc1);
                     loadOrientedEdgeCP(cage, loop[2], oc2);
                     loadOrientedEdgeCP(cage, loop[3], oc3);
+                }
+                const bool hasMergedSide = (ci < cellSideOrigRefs.size() && cellSideOrigRefs[ci].size() == 4u);
+                if (hasMergedSide) {
+                    const auto& origRefs4 = cellSideOrigRefs[ci];
+                    auto evalQuadSurf = [&](f32 u, f32 v) -> SurfSample {
+                        return isOrganic ? evalOrgQuadCpu(oc0, oc1, oc2, oc3, u, v, flip ? -1.0f : 1.0f)
+                                         : evalQuadGregory(pkt, u, v);
+                    };
+                    auto evalQuadUv = [&](f32 u, f32 v) -> Vec2f {
+                        return {
+                            (1.0f - u) * (1.0f - v) * cUV[0].x + u * (1.0f - v) * cUV[1].x + u * v * cUV[2].x + (1.0f - u) * v * cUV[3].x,
+                            (1.0f - u) * (1.0f - v) * cUV[0].y + u * (1.0f - v) * cUV[1].y + u * v * cUV[2].y + (1.0f - u) * v * cUV[3].y
+                        };
+                    };
+                    std::vector<u8> localSideMask;
+                    std::vector<u32> localVerts;
+                    auto addLocalVert = [&](const SurfSample& s, Vec2f uv, u8 sm) -> u32 {
+                        const u32 li = static_cast<u32>(localVerts.size());
+                        localVerts.push_back(pushVertex(s, uv, sm != 0u));
+                        localSideMask.push_back(sm);
+                        return li;
+                    };
+                    auto emitLocalTri = [&](u32 la, u32 lb, u32 lc) {
+                        const u8 ma = localSideMask[la], mb = localSideMask[lb], mc = localSideMask[lc];
+                        u8 ef = 0u;
+                        if ((mb & mc) != 0u) ef |= 1u; // bc
+                        if ((mc & ma) != 0u) ef |= 2u; // ca
+                        if ((ma & mb) != 0u) ef |= 4u; // ab
+                        emitTri(localVerts[la], localVerts[lb], localVerts[lc], flip, ef);
+                    };
+                    auto stitchLocal = [&](const std::vector<u32>& oA, const std::vector<f32>& oT,
+                                           const std::vector<u32>& iA, const std::vector<f32>& iT) {
+                        size_t i = 0, j = 0;
+                        const size_t oMax = oA.size() - 1, iMax = iA.size() - 1;
+                        while (i < oMax || j < iMax) {
+                            bool advO = false;
+                            if (j == iMax) advO = true;
+                            else if (i < oMax) {
+                                const f32 midO = 0.5f * (oT[i] + oT[i + 1]);
+                                const f32 midI = 0.5f * (iT[j] + iT[j + 1]);
+                                advO = (midO <= midI + 1e-6f);
+                            }
+                            if (advO) { emitLocalTri(oA[i], oA[i + 1], iA[j]); ++i; }
+                            else      { emitLocalTri(oA[i], iA[j + 1], iA[j]); ++j; }
+                        }
+                    };
+                    const u32 ca[4] = {
+                        addLocalVert({evalCanonicalEdgePos(origRefs4[0].front(), 0u, 1u), evalQuadSurf(0.0f, 0.0f).norm}, cUV[0], (1u << 0) | (1u << 3)),
+                        addLocalVert({evalCanonicalEdgePos(origRefs4[1].front(), 0u, 1u), evalQuadSurf(1.0f, 0.0f).norm}, cUV[1], (1u << 0) | (1u << 1)),
+                        addLocalVert({evalCanonicalEdgePos(origRefs4[2].front(), 0u, 1u), evalQuadSurf(1.0f, 1.0f).norm}, cUV[2], (1u << 1) | (1u << 2)),
+                        addLocalVert({evalCanonicalEdgePos(origRefs4[3].front(), 0u, 1u), evalQuadSurf(0.0f, 1.0f).norm}, cUV[3], (1u << 2) | (1u << 3)),
+                    };
+                    auto buildChain = [&](u32 sideIdx, u32 c0, u32 c1, u8 sideBit, auto uvFn) {
+                        std::vector<u32> a{ca[c0]};
+                        std::vector<f32> t{0.0f};
+                        const auto& refs = origRefs4[sideIdx];
+                        if (refs.size() > 1u) {
+                            const Vec3f pfA = evalCanonicalEdgePos(refs.front(), 0u, 1u);
+                            const Vec3f pfB = evalCanonicalEdgePos(refs.back(), 1u, 1u);
+                            const Vec3d pa{pfA.x, pfA.y, pfA.z}, pb{pfB.x, pfB.y, pfB.z};
+                            const Vec3d chord = pb - pa;
+                            const f64 len2 = std::max(dot(chord, chord), 1e-24);
+                            for (size_t ri = 0; ri < refs.size(); ++ri) {
+                                const auto& origR = refs[ri];
+                                const u32 sub = edgeSub(origR.edge);
+                                const u32 kStart = (ri == 0u) ? 1u : 0u;
+                                for (u32 k = kStart; k < sub; ++k) {
+                                    const Vec3f pExact = evalCanonicalEdgePos(origR, k, sub);
+                                    const Vec3d pD{pExact.x, pExact.y, pExact.z};
+                                    const f32 s = static_cast<f32>(std::clamp(dot(pD - pa, chord) / len2, 0.0, 1.0));
+                                    const Vec2f uvP = uvFn(s);
+                                    SurfSample samp = evalQuadSurf(uvP.x, uvP.y);
+                                    samp.pos = pExact;
+                                    a.push_back(addLocalVert(samp, evalQuadUv(uvP.x, uvP.y), sideBit));
+                                    t.push_back(s);
+                                }
+                            }
+                        } else {
+                            const auto& origR = refs[0];
+                            const u32 sub = edgeSub(origR.edge);
+                            for (u32 k = 1u; k < sub; ++k) {
+                                const f32 s = static_cast<f32>(k) / static_cast<f32>(sub);
+                                const Vec2f uvP = uvFn(s);
+                                SurfSample samp = evalQuadSurf(uvP.x, uvP.y);
+                                samp.pos = evalCanonicalEdgePos(origR, k, sub);
+                                a.push_back(addLocalVert(samp, evalQuadUv(uvP.x, uvP.y), sideBit));
+                                t.push_back(s);
+                            }
+                        }
+                        a.push_back(ca[c1]);
+                        t.push_back(1.0f);
+                        return std::pair{std::move(a), std::move(t)};
+                    };
+                    auto [s0A, s0T] = buildChain(0, 0, 1, 1u << 0, [](f32 s) { return Vec2f{s, 0.0f}; });
+                    auto [s1A, s1T] = buildChain(1, 1, 2, 1u << 1, [](f32 s) { return Vec2f{1.0f, s}; });
+                    auto [s2A, s2T] = buildChain(2, 2, 3, 1u << 2, [](f32 s) { return Vec2f{1.0f - s, 1.0f}; });
+                    auto [s3A, s3T] = buildChain(3, 3, 0, 1u << 3, [](f32 s) { return Vec2f{0.0f, 1.0f - s}; });
+
+                    const u32 effNu = std::clamp<u32>(static_cast<u32>(std::max(s0A.size() - 1, s2A.size() - 1)), 2u, kFastPatchMaxSubdiv);
+                    const u32 effNv = std::clamp<u32>(static_cast<u32>(std::max(s1A.size() - 1, s3A.size() - 1)), 2u, kFastPatchMaxSubdiv);
+                    const u32 iw = effNu - 1u, ih = effNv - 1u;
+                    std::vector<u32> inA(static_cast<size_t>(iw) * ih);
+                    for (u32 j = 0; j < ih; ++j) {
+                        const f32 v = static_cast<f32>(j + 1u) / static_cast<f32>(effNv);
+                        for (u32 i = 0; i < iw; ++i) {
+                            const f32 u = static_cast<f32>(i + 1u) / static_cast<f32>(effNu);
+                            inA[static_cast<size_t>(j) * iw + i] = addLocalVert(evalQuadSurf(u, v), evalQuadUv(u, v), 0u);
+                        }
+                    }
+                    for (u32 j = 0; j + 1 < ih; ++j) {
+                        for (u32 i = 0; i + 1 < iw; ++i) {
+                            const u32 a = inA[static_cast<size_t>(j) * iw + i];
+                            const u32 b = inA[static_cast<size_t>(j) * iw + i + 1];
+                            const u32 c = inA[static_cast<size_t>(j + 1) * iw + i + 1];
+                            const u32 d = inA[static_cast<size_t>(j + 1) * iw + i];
+                            emitLocalTri(a, b, c);
+                            emitLocalTri(a, c, d);
+                        }
+                    }
+                    std::vector<u32> i0A, i1A, i2A, i3A;
+                    std::vector<f32> i0T, i1T, i2T, i3T;
+                    for (u32 i = 0; i < iw; ++i) { i0A.push_back(inA[i]); i0T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(effNu)); }
+                    for (u32 j = 0; j < ih; ++j) { i1A.push_back(inA[j * iw + (iw - 1)]); i1T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(effNv)); }
+                    for (u32 i = 0; i < iw; ++i) { i2A.push_back(inA[(ih - 1) * iw + (iw - 1 - i)]); i2T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(effNu)); }
+                    for (u32 j = 0; j < ih; ++j) { i3A.push_back(inA[(ih - 1 - j) * iw]); i3T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(effNv)); }
+                    stitchLocal(s0A, s0T, i0A, i0T);
+                    stitchLocal(s1A, s1T, i1A, i1T);
+                    stitchLocal(s2A, s2T, i2A, i2T);
+                    stitchLocal(s3A, s3T, i3A, i3T);
+                    continue;
                 }
                 const u32 nu = isOrganic ? subdiv : std::max(edgeSub(loop[0].edge), edgeSub(loop[2].edge));
                 const u32 nv = isOrganic ? subdiv : std::max(edgeSub(loop[1].edge), edgeSub(loop[3].edge));
@@ -2519,53 +4118,77 @@ static bool evaluateSplinePatchInternal(const SplineCageData& cage,
                 }
             }
         } else {
-            // Flat cap (>5 sides): sample boundary cubics at per-edge subdiv, project to Newell plane, ear-clip
-            std::vector<Vec3f> ringPos;
-            ringPos.reserve(loop.size() * subdiv);
-            for (const auto& r : loop) {
-                const u32 es = edgeSub(r.edge);
-                for (u32 k = 0; k < es; ++k) {
-                    ringPos.push_back(evalCanonicalEdgePos(r, k, es));
+            // Flat cap (>5 sides OR planar cell with holes): triangulate all loops via cad::triangulatePolygons2D
+            // and emit exact boundary edge flags (zero ear-clipping diagonals!)
+            std::vector<std::vector<Vec3d>> loopPos3D;
+            loopPos3D.reserve(cell.loops.size());
+            for (const auto& lp : cell.loops) {
+                std::vector<Vec3d> rp;
+                for (const auto& r : lp) {
+                    const u32 es = edgeSub(r.edge);
+                    for (u32 k = 0; k < es; ++k) {
+                        const Vec3f p = evalCanonicalEdgePos(r, k, es);
+                        rp.push_back({p.x, p.y, p.z});
+                    }
                 }
+                if (rp.size() >= 3) loopPos3D.push_back(std::move(rp));
             }
-            if (ringPos.size() < 3) continue;
+            if (loopPos3D.empty()) continue;
 
-            // Newell normal
-            Vec3f newell{};
-            for (size_t i = 0; i < ringPos.size(); ++i) {
-                const Vec3f& a = ringPos[i];
-                const Vec3f& b = ringPos[(i + 1) % ringPos.size()];
+            const auto& outer = loopPos3D[0];
+            Vec3d newell{0.0, 0.0, 0.0};
+            for (size_t i = 0; i < outer.size(); ++i) {
+                const Vec3d& a = outer[i];
+                const Vec3d& b = outer[(i + 1) % outer.size()];
                 newell.x += (a.y - b.y) * (a.z + b.z);
                 newell.y += (a.z - b.z) * (a.x + b.x);
                 newell.z += (a.x - b.x) * (a.y + b.y);
             }
-            const Vec3f n = safeNorm(newell);
-            const Vec3f upHint = std::abs(n.y) < 0.9f ? Vec3f{0.0f, 1.0f, 0.0f} : Vec3f{1.0f, 0.0f, 0.0f};
-            const Vec3f axU = safeNorm(cross(upHint, n));
-            const Vec3f axV = cross(n, axU);
+            const f64 nLen = length(newell);
+            if (nLen <= 1e-18) continue;
+            const Vec3d nD = newell * (1.0 / nLen);
+            const Vec3d axU = normalize(std::abs(nD.x) < 0.8 ? cross(nD, {1.0, 0.0, 0.0}) : cross(nD, {0.0, 1.0, 0.0}));
+            const Vec3d axV = cross(nD, axU);
+            const Vec3d orig = outer[0];
 
-            std::vector<Vec2f> poly2D(ringPos.size());
-            f32 minU = 1e30f, maxU = -1e30f, minV = 1e30f, maxV = -1e30f;
-            for (size_t i = 0; i < ringPos.size(); ++i) {
-                const f32 u = dot(ringPos[i], axU);
-                const f32 v = dot(ringPos[i], axV);
-                poly2D[i] = {u, v};
-                minU = std::min(minU, u); maxU = std::max(maxU, u);
-                minV = std::min(minV, v); maxV = std::max(maxV, v);
+            std::vector<std::vector<Vec2d>> loops2D;
+            std::vector<Vec3f> flatPos3F;
+            f64 minU = 1e30, maxU = -1e30, minV = 1e30, maxV = -1e30;
+            for (const auto& rp : loopPos3D) {
+                std::vector<Vec2d> l2;
+                l2.reserve(rp.size());
+                for (const Vec3d& p : rp) {
+                    const Vec3d d = p - orig;
+                    const f64 u = dot(d, axU);
+                    const f64 v = dot(d, axV);
+                    minU = std::min(minU, u); maxU = std::max(maxU, u);
+                    minV = std::min(minV, v); maxV = std::max(maxV, v);
+                    l2.push_back({u, v});
+                    flatPos3F.push_back(p.toFloat());
+                }
+                loops2D.push_back(std::move(l2));
             }
 
-            std::vector<u32> capTris;
-            triangulatePlanarPolygon2D(poly2D, capTris);
-            const Vec3f outN = flip ? -n : n;
-            const u32 baseVert = static_cast<u32>(outMesh.positions.size());
-            const f32 invDu = 1.0f / std::max(1e-6f, maxU - minU);
-            const f32 invDv = 1.0f / std::max(1e-6f, maxV - minV);
-            for (size_t i = 0; i < ringPos.size(); ++i) {
-                const Vec2f uv{(poly2D[i].x - minU) * invDu, (poly2D[i].y - minV) * invDv};
-                pushVertex({ringPos[i], outN}, uv, true);
+            std::vector<Vec2d> triVerts2D;
+            std::vector<u32>   capTris;
+            std::vector<u8>    capEdges;
+            std::vector<u32>   vertOrigIdx;
+            if (!cad::triangulatePolygons2D(loops2D, triVerts2D, capTris, &capEdges, &vertOrigIdx)) continue;
+
+            const Vec3f outN = flip ? (-nD).toFloat() : nD.toFloat();
+            const f64 span = std::max({maxU - minU, maxV - minV, 1e-6});
+            std::vector<u32> capVerts(triVerts2D.size());
+            for (size_t i = 0; i < triVerts2D.size(); ++i) {
+                const u32 srcI = (i < vertOrigIdx.size() && vertOrigIdx[i] < flatPos3F.size()) ? vertOrigIdx[i] : 0u;
+                const Vec2f uv{
+                    static_cast<f32>((triVerts2D[i].x - minU) / span),
+                    static_cast<f32>((triVerts2D[i].y - minV) / span)
+                };
+                capVerts[i] = pushVertex({flatPos3F[srcI], outN}, uv, true);
             }
             for (size_t t = 0; t + 2 < capTris.size(); t += 3) {
-                emitTri(baseVert + capTris[t], baseVert + capTris[t + 1], baseVert + capTris[t + 2], flip, 0u);
+                const u8 ef = (t / 3 < capEdges.size()) ? capEdges[t / 3] : 0u;
+                emitTri(capVerts[capTris[t]], capVerts[capTris[t + 1]], capVerts[capTris[t + 2]], flip, ef);
             }
         }
     }
@@ -2574,6 +4197,7 @@ static bool evaluateSplinePatchInternal(const SplineCageData& cage,
         if (outError) *outError = "SplinePatch produced zero triangles";
         return false;
     }
+    outMesh.hasAuthoredUv = (options.patchUV != nullptr);
     outMesh.recomputeBounds();
     return true;
 }

@@ -80,84 +80,47 @@ inline float3 evalCurvatureColor(float3 p0, float3 p1, float3 p2,
 
 inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDepthRevZ) {
     if ((gFrame.bindless3.w & kFrameFlagHideGrid) != 0u) return baseColor;
+    // Perspective grid & axes are drawn as exact 1px hardware depth-tested lines matching index.html frameViewportGuides().
+    if (!isOrthoCamera()) return baseColor;
+    if (sceneDepthRevZ > 0.0f) return baseColor;
 
     float2 uv  = pixelCenter * gFrame.viewportSize.zw;
     float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
 
     float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
-    float4 pFar  = mul(gFrame.invViewProjCameraRel, float4(ndc, 0.01f, 1.0f));
     float3 nearP = pNear.xyz / pNear.w;
-    float3 farP  = pFar.xyz / pFar.w;
-    float3 rayDir = normalize(farP - nearP);
 
-    if (isOrthoCamera()) {
-        if (sceneDepthRevZ > 0.0f) return baseColor;
-        uint vk = cameraViewKind();
-        float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
-        float3 pPlane = camWorld + nearP;
-        float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
-        float pxWorld    = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-9f);
-        float pxWorldCss = pxWorld * cameraDpiScale();
+    uint vk = cameraViewKind();
+    float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
+    float3 pPlane = camWorld + nearP;
+    float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
+    float pxWorld    = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-9f);
+    float pxWorldCss = pxWorld * cameraDpiScale();
 
-        // Exact index.html orthoGridData formula: major = 10^ceil(log10(120 * pw)), minor = major / 10
-        // (minor spacing stays in [12, 120) CSS px; major spacing stays in [120, 1200) CSS px).
-        float majorExp  = ceil(log10(max(120.0f * pxWorldCss, 1e-9f)));
-        float majorStep = pow(10.0f, majorExp);
-        float minorStep = majorStep * 0.1f;
+    // Exact index.html orthoGridData formula: major = 10^ceil(log10(120 * pw)), minor = major / 10
+    // (minor spacing stays in [12, 120) CSS px; major spacing stays in [120, 1200) CSS px).
+    float majorExp  = ceil(log10(max(120.0f * pxWorldCss, 1e-9f)));
+    float majorStep = pow(10.0f, majorExp);
+    float minorStep = majorStep * 0.1f;
 
-        float2 gMin = abs(frac(coord2 / minorStep + 0.5f) - 0.5f) * (minorStep / pxWorld);
-        float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
-        float2 gMaj = abs(frac(coord2 / majorStep + 0.5f) - 0.5f) * (majorStep / pxWorld);
-        float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
+    float2 gMin = abs(frac(coord2 / minorStep + 0.5f) - 0.5f) * (minorStep / pxWorld);
+    float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
+    float2 gMaj = abs(frac(coord2 / majorStep + 0.5f) - 0.5f) * (majorStep / pxWorld);
+    float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
 
-        const float kMinorShade = 0.19f * (20.0f / 29.0f); // Exact index.html .19 * frameViewportGridScale
-        const float kMajorShade = 0.28f * (20.0f / 29.0f); // Exact index.html frameOrthoMajorGrid
-        float3 col = baseColor;
-        col = lerp(col, float3(kMinorShade, kMinorShade, kMinorShade), lMin);
-        col = lerp(col, float3(kMajorShade, kMajorShade, kMajorShade), lMaj);
-
-        // Positive 1000mm (1.0m) orthographic axes matching index.html orthoGridData
-        float axA = (coord2.x >= 0.0f && coord2.x <= 1.0f) ? (1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f))) : 0.0f;
-        float axB = (coord2.y >= 0.0f && coord2.y <= 1.0f) ? (1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f))) : 0.0f;
-        float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
-        float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
-        col = lerp(col, colA, axA * 0.85f);
-        col = lerp(col, colB, axB * 0.85f);
-        return col;
-    }
-
-    float camY = gFrame.cameraWorldPosFrac.y;
-    if (abs(rayDir.y) < 1e-5f) return baseColor;
-    float t = -camY / rayDir.y;
-    if (t <= 0.0f) return baseColor;
-
-    float3 hitRel = rayDir * t;
-    float4 hitClip = mul(gFrame.viewProjCameraRel, float4(hitRel, 1.0f));
-    float  gridRevZ = hitClip.z / hitClip.w;
-
-    if (gridRevZ < sceneDepthRevZ) return baseColor;
-
-    float2 worldXZ = gFrame.cameraWorldPosFrac.xz + hitRel.xz;
-    float dist = length(hitRel);
-    float fade = saturate(1.0f - dist / 450.0f);
-    fade *= fade;
-    if (fade <= 0.001f) return baseColor;
-
-    float pxWorld = max(dist * gFrame.viewportSize.w * 2.0f * tan(gFrame.prevCameraOffsetGpuOrigin.w * 0.5f), 1e-7f);
-
-    float2 g1  = abs(frac(worldXZ - 0.5f) - 0.5f) / pxWorld;
-    float  l1  = 1.0f - saturate(min(g1.x, g1.y));
-    float2 g10 = abs(frac(worldXZ * 0.1f - 0.5f) - 0.5f) / (pxWorld * 0.1f);
-    float  l10 = 1.0f - saturate(min(g10.x, g10.y));
-
+    const float kMinorShade = 0.19f * (20.0f / 29.0f); // Exact index.html .19 * frameViewportGridScale
+    const float kMajorShade = 0.28f * (20.0f / 29.0f); // Exact index.html frameOrthoMajorGrid
     float3 col = baseColor;
-    col = lerp(col, float3(0.145f, 0.152f, 0.159f), l1 * 0.45f * fade * saturate(1.0f - pxWorld * 2.0f));
-    col = lerp(col, float3(0.185f, 0.193f, 0.202f), l10 * 0.72f * fade);
+    col = lerp(col, float3(kMinorShade, kMinorShade, kMinorShade), lMin);
+    col = lerp(col, float3(kMajorShade, kMajorShade, kMajorShade), lMaj);
 
-    float axX = 1.0f - saturate(abs(worldXZ.y) / (pxWorld * 1.25f));
-    float axZ = 1.0f - saturate(abs(worldXZ.x) / (pxWorld * 1.25f));
-    col = lerp(col, float3(0.75f, 0.25f, 0.25f), axX * 0.88f * fade);
-    col = lerp(col, float3(0.30f, 0.50f, 0.85f), axZ * 0.88f * fade);
+    // Positive 1000mm (1.0m) orthographic axes matching index.html orthoGridData
+    float axA = (coord2.x >= 0.0f && coord2.x <= 1.0f) ? (1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f))) : 0.0f;
+    float axB = (coord2.y >= 0.0f && coord2.y <= 1.0f) ? (1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f))) : 0.0f;
+    float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
+    float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
+    col = lerp(col, colA, axA * 0.85f);
+    col = lerp(col, colB, axB * 0.85f);
     return col;
 }
 

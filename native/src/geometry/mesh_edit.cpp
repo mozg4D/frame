@@ -714,10 +714,15 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
         return slot;
     };
 
+    bool anyEdgeFlags = false;
+    bool anyCellIds   = false;
     for (const auto& src : sources) {
         if (!src.mesh || src.mesh->positions.empty() || src.mesh->indices.size() < 3) continue;
         anyValid = true;
         if (!src.mesh->hasAuthoredUv || src.mesh->uvs.size() != src.mesh->positions.size()) allHaveUv = false;
+        const size_t tc = src.mesh->indices.size() / 3;
+        if (src.mesh->triEdgeFlags.size() == tc) anyEdgeFlags = true;
+        if (src.mesh->triCellIds.size() == tc)   anyCellIds   = true;
     }
     if (!anyValid) return false;
 
@@ -728,6 +733,7 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
         if (!src.mesh->materialPalette.empty() || src.baseMaterialId != kInvalidU32) useMultiMat = true;
     }
 
+    u32 cellOffset = 0u;
     for (const auto& src : sources) {
         if (!src.mesh || src.mesh->positions.empty() || src.mesh->indices.size() < 3) continue;
         const CanonicalMesh& m = *src.mesh;
@@ -741,7 +747,10 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
 
         const size_t triCount = m.indices.size() / 3;
         const bool srcHasTriMats = (m.triMaterialIds.size() == triCount) && !m.materialPalette.empty();
+        const bool srcHasEdges   = (m.triEdgeFlags.size() == triCount);
+        const bool srcHasCells   = (m.triCellIds.size() == triCount);
         const u16 baseSlot = useMultiMat ? registerMatSlot(src.baseMaterialId) : 0u;
+        u32 maxLocalCell = 0u;
 
         for (size_t t = 0; t < triCount; ++t) {
             u32 i0 = vBase + m.indices[t * 3 + 0];
@@ -751,6 +760,23 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
             outMesh.indices.push_back(i0);
             outMesh.indices.push_back(i1);
             outMesh.indices.push_back(i2);
+
+            if (anyEdgeFlags) {
+                u8 ef = srcHasEdges ? m.triEdgeFlags[t] : 7u;
+                if (flipWinding) {
+                    // Swapping (v1 <-> v2): bit0(bc) stays bit0, bit1(ca) <-> bit2(ab)
+                    ef = static_cast<u8>((ef & 1u) | ((ef & 2u) << 1u) | ((ef & 4u) >> 1u));
+                }
+                outMesh.triEdgeFlags.push_back(ef);
+            }
+            if (anyCellIds) {
+                if (srcHasCells && m.triCellIds[t] != kInvalidU32) {
+                    outMesh.triCellIds.push_back(cellOffset + m.triCellIds[t]);
+                    if (m.triCellIds[t] + 1u > maxLocalCell) maxLocalCell = m.triCellIds[t] + 1u;
+                } else {
+                    outMesh.triCellIds.push_back(kInvalidU32);
+                }
+            }
 
             if (allHaveUv) {
                 const u32 c0 = m.indices[t * 3 + 0];
@@ -772,6 +798,7 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
                 outMesh.triMaterialIds.push_back(slot);
             }
         }
+        cellOffset += maxLocalCell;
     }
 
     outMesh.hasAuthoredUv = allHaveUv && !cornerUvs.empty();

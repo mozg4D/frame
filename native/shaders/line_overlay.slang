@@ -45,8 +45,8 @@ inline uint packRgba8Unorm(float4 c) {
 
 inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     if (solidOverlay) {
-        // Classified CAD cage seam overlay over Solid surface
-        return packRgba8Unorm(float4(0.10f, 0.12f, 0.16f, 0.78f));
+        // Exact index.html surfaceCageColor steel-cyan over Solid surface
+        return packRgba8Unorm(float4(0.18095f, 0.3542f, 0.4158f, 1.0f));
     }
     // Pure Wire / Pure Isoparms part tint (slightly brighter than major grid, material hue or stable occurrence hue)
     float3 baseLin = float3(0.45f, 0.48f, 0.52f);

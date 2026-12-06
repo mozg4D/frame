@@ -94,12 +94,14 @@ struct SplineNodeData {
 };
 
 struct SplinePatchParams {
-    SplinePatchMode mode            = SplinePatchMode::Cad;
-    u32             subdiv          = 6;     // 1..256
-    bool            autoLod         = true;
-    f32             runtimeLodScale = 1.0f;  // Driven by computeAutoLodSubdiv from camera distance
+    SplinePatchMode mode                  = SplinePatchMode::Cad;
+    u32             subdiv                = 6;     // 1..256
+    bool            autoLod               = true;
+    f32             runtimeLodScale       = 1.0f;  // Driven by computeAutoLodSubdiv from camera distance
     PatchUvTable    patchUV{};
-    bool            hasPatchUV = false;
+    bool            hasPatchUV            = false;
+    bool            hasCustomUvProjection = false;
+    Mat4d           uvProjectionMatrix    = Mat4d::identity();
 };
 
 struct TargetParams {
@@ -443,10 +445,29 @@ struct HistoryCustomOp {
     std::vector<Guid128>   textureLeases;
 };
 
+struct CompactMeshDeleteRecord {
+    Guid128          guid{};
+    f64              local12[12]{}; // Column-major 3x4 affine columns (col0..col3 x/y/z)
+    BoundingSphere4f localSphere{};
+    u32              meshIndex    = kInvalidU32;
+    u32              materialId   = kInvalidU32;
+    u32              colorRgba8   = 0xFFD0D4DCu;
+    i32              siblingOrder = kInvalidSiblingOrder;
+    u8               roughness8   = 115;
+    u8               metallic8    = 13;
+    u8               matType      = 0;
+    u8               flags        = kEntityVisible | kEntityEnabled;
+};
+
+struct HistoryBatchDeleteOp {
+    std::vector<CompactMeshDeleteRecord> records;
+};
+
 using HistoryOp = std::variant<
     TransformDeltaEntry,
     HistoryEntityCreateOp,
     HistoryEntityDeleteOp,
+    HistoryBatchDeleteOp,
     HistoryReparentOp,
     HistoryEntityMetaOp,
     HistoryMaterialOp,
@@ -693,6 +714,7 @@ public:
 
     EntitySnapshot snapshotEntity(EntityId id) const;
     EntityId       restoreEntitySnapshot(const EntitySnapshot& snap);
+    void           restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord> records);
 
     // Isolate Mode (Solo view: temporarily hides non-isolated entities without mutating kEntityVisible or Undo!)
     bool isIsolated() const { return isolated_; }
@@ -952,6 +974,7 @@ private:
     u64             lastCadEvalGenRev_      = 0;
     u64             lastCadEvalStructRev_   = 0;
     u64             lastCadEvalTransformRev_= 0;
+    std::unordered_set<u32> pendingAutoLodEntities_;
 
     // Scene material & texture asset library
     std::vector<MaterialRecord>                   materials_;
