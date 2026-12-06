@@ -770,51 +770,6 @@ async function auditShaders({ sources, check, assert }) {
     assert.ok(/(?:randomWalk|random.walk|volumeWalk|volumetric)/i.test(n),'Native DXR only evaluates slab backscatter and then an ordinary surface BSDF; no bounded local volume walk');
   },[[W,'// 3. Non-transmitted dielectric body'],[D,'SmartSssResult sssRes']]);
 
-  await run('shader.curvature-affine','P1','Analytic affine principal-curvature transform and heatmap anchors match',()=>{
-    const norm=t=>strip(t).replace(/\b(?:float2|vec2f)\b/g,'V2').replace(/\b(?:float3|vec3f)\b/g,'V3').replace(/\b(?:float|let|var|V2|V3)\s+(\w+)\s*=/g,'$1=').replace(/(\d(?:\.\d*)?(?:[eE][-+]?\d+)?)f\b/g,'$1').replace(/\b(\d+)\.(?!\d)/g,'$1.0').replace(/\s+/g,'').replace(/\{(returnV2\([^;]+;?)\}/g,'$1');
-    assert.equal(norm(body(W,'curvTransformMetrics')),norm(body(C,'curvTransformMetrics')),'affine curvature body changed');
-    for(const name of ['cold','mid','hot']) {
-      const get=f=>numbers(match(body(f,'curvHeatmap'),new RegExp(name+'\\s*=\\s*(?:vec3f|float3)\\(([^)]+)\\)'),'curvature '+name)[1]);arrNear(get(W),get(C),name);
-    }
-  },[[W,'fn curvTransformMetrics('],[C,'inline float2 curvTransformMetrics(']]);
-
-  await run('shader.curvature-triangle-kernel','P1','Triangle curvature thresholds, conditioning, and second-form solve agree',()=>{
-    const canonical=t=>t.replace(/\blerp\b/g,'mix').replace(/\s+/g,'').replace(/(?<![A-Za-z0-9_])(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?f?/g,x=>String(Number(x.replace(/f$/,''))));
-    const w=body(W,'curvTriII'),n=body(C,'curvTriII');
-    const rhs=(text,name)=>match(text,new RegExp('(?<![\\w.])'+name+'\\s*=\\s*([^;]+);'),'curvTriII '+name)[1];
-    const names=['e0','e1','e2','nRaw','a2','l0','l1','l2','maxL2','minL2','nT','ratio','qShape','dn0','dn1','dn2','longLen','uT','vT','dnMax','invL','a','b','c','d','D','m11','qCond','x1','x0','x2'];
-    for(const name of names)assert.equal(canonical(rhs(w,name)),canonical(rhs(n,name)),`curvTriII ${name} expression`);
-    function conditions(text) {
-      const out=[];for(const m of text.matchAll(/\bif\s*\(/g)) {
-        let depth=1,i=m.index+m[0].length,start=i;
-        for(;i<text.length&&depth;i++){if(text[i]==='(')depth++;else if(text[i]===')')depth--;}
-        assert.equal(depth,0,'curvature guard balance');out.push(canonical(text.slice(start,i-1)));
-      }return out;
-    }
-    assert.deepEqual(conditions(n),conditions(w),'triangle degeneracy, normal-flatness, and matrix-condition guards');
-    for(const name of ['m00','m01','m22','r0','r1','r2']) {
-      const re=new RegExp('\\b'+name+'\\s*\\+=\\s*([^;]+);');
-      assert.equal(canonical(match(w,re,'Web curvature accumulation '+name)[1]),canonical(match(n,re,'native curvature accumulation '+name)[1]),name+' accumulation');
-    }
-    for(const name of ['cLo','cHi']) {
-      const wp=match(rhs(w,name),/select\(mix\(([^,]+),([^,]+),qShape\),mix\(([^,]+),([^,]+),qShape\),smoothFlag>0\.\)/,'Web normal smoothing '+name).slice(1).map(v=>number(v.trim()));
-      const np=match(rhs(n,name),/smoothFlag\s*>\s*0\.0f\s*\?\s*lerp\(([^,]+),([^,]+),\s*qShape\)\s*:\s*lerp\(([^,]+),([^,]+),\s*qShape\)/,'native normal smoothing '+name).slice(1).map(v=>number(v.trim()));
-      arrNear(wp,[np[2],np[3],np[0],np[1]],name+' smooth/ordinary thresholds');
-    }
-    const compile=text=>new Function('m00','m01','m22','r0','r1','r2',['D','m11','x1','x0','x2'].map(k=>`const ${k}=${rhs(text,k).replace(/(\d(?:\.\d*)?)f\b/g,'$1')};`).join('')+'return [x0,x1,x2];');
-    const wf=compile(w),nf=compile(n);
-    for(const [a,b,c]of [[2,.2,3],[1,0,1],[4,-.3,1]])for(const [e,f,g]of [[0,0,0],[.4,-.2,1.3],[-.1,.3,.2]]){
-      const args=[a,b,c,a*e+b*f,b*e+(a+c)*f+b*g,b*f+c*g];
-      arrNear(wf(...args),nf(...args),'conditioned curvature solve');arrNear(wf(...args),[e,f,g],'known second fundamental form');
-    }
-  },[[W,'fn curvTriII('],[C,'inline CurvTriII curvTriII(']]);
-
-  await run('shader.curvature-display','P1','Bend/Gaussian display normalization and color semantics match',()=>{
-    const w=body(W,'curvFragEval'),n=body(S,'evalCurvatureColor');
-    assert.match(w,/curvHeatmap\(v\*invMax\)/);assert.match(src(W),/Math\.ceil\(nonZero\*0\.95\)/);
-    assert.ok(/invMax/.test(n)&&!/1\.0f\s*-\s*exp\(-(?:bendWorld|gaussWorld)/.test(n),'Native uses fixed exponential scale .45 and signed Gaussian colors; Web uses per-tag 95%-histogram ceiling and unsigned common heatmap');
-  },[[W,'fn curvFragEval('],[S,'inline float3 evalCurvatureColor(']]);
-
   function lightPack(count,mode) {
     const fn=new Function('FM',`return function(matArray, lights, envMode, bumpPoseRev=true) ${body(W,'updateMaterialsAndLights')}`)({unit:v=>{const l=Math.hypot(...v);return v.map(x=>x/l);}});
     const state={emissiveCount:0,envCdfFloats:null,scenePoseRev:0,replaceBuf(name,label,data){this.packed=data;}};

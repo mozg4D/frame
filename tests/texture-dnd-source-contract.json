@@ -183,8 +183,8 @@
     {
       "prefix": "    function syncMaterials(){",
       "nextPrefix": "    function refreshMaterialOwners(",
-      "bytes": 3657,
-      "sha256": "b93a8a5ca76d537173f2d7ca277306bcad181a4ebbb0c70ed99a61c55a5b751c",
+      "bytes": 3423,
+      "sha256": "138e5159ca80eb5c5936ca2278f03c3da2576111d2eeb797adfc7736dff1640a",
       "change": {
         "reason": "Current native material synchronization retains explicit library and owner identities.",
         "reviewedAgainstCommit": "d620a07a1f17a8de1f18f8ee680a54e1dc3a3d09"
@@ -240,8 +240,8 @@
     {
       "prefix": "    async function decodeAppearancePlan(",
       "nextPrefix": "    function validatePolygonSets(plan,o,input){",
-      "bytes": 5060,
-      "sha256": "bcf2d882e6232bceae1c12576af0c3152f469f032efb19ed26f85f0ac610fafa",
+      "bytes": 4783,
+      "sha256": "7fdd34a35c5553f3ff98b678e5fbcd3bb89937e74ee53f615c77ee7e46100473",
       "sourceBindingUpdate": {
         "reason": "Removes foliage translucency parameter validation and aligns material parameter indices for Smart SSS and Transparency.",
         "previousBytes": 3865,

@@ -395,6 +395,122 @@ try{
   check('2,025 curved Organic patches (145k+ tris) animate ALL vertices simultaneously in 1 GPU compute pass',
     bench.mode==='organic'&&bench.patches===2025&&bench.triangles>=145800&&bench.avgFrameMs<250,bench);
 
+  // 6. Sphere -> To Spline Patch: CAD live-drag stability (no polygon jumping) & Organic true G1 Gregory seams (< 0.1 deg)
+  const sphChecks=await (async()=>{
+    await page.evaluate(()=>frameAI.call('scene.new'));
+    const sph=await page.evaluate(()=>frameAI.call('scene.create',{type:'sphere',params:{diameter:100}}));
+    const patch=await page.evaluate(id=>frameAI.call('scene.convert',{id}),sph.hash);
+    const childHash=await page.evaluate(ph=>frameAI.call('scene.inspect').then(s=>s.objects.find(o=>o.hash===ph)?.sources?.[0]||null),patch.hash);
+    await page.evaluate(pHash=>frameAI.call('scene.update',{id:pHash,params:{mode:'cad','auto lod':false}}),patch.hash);
+    await page.evaluate(pHash=>frameAI.call('view.set',{index:0,single:true,mode:'vertex',focus:pHash}),patch.hash);
+
+    const eqVertex=await page.evaluate(async cHash=>{
+      const sp=await frameAI.call('spline.inspect',{id:cHash});
+      const entry=Object.entries(sp.data.vertices).find(([,p])=>p[0]>40&&Math.abs(p[1])<1&&Math.abs(p[2])<1)||Object.entries(sp.data.vertices)[0];
+      await frameAI.call('scene.select',{ids:[cHash],mode:'vertex',components:[entry[0]]});
+      const scr=(await frameAI.call('view.project',{point:entry[1]})).screen;
+      return {vid:entry[0],pos:entry[1],screen:scr};
+    },childHash);
+    await page.waitForFunction(()=>frameEngine.gizmoState?.handles?.some(h=>h.part==='move0'),{timeout:5000});
+    const box=await page.locator('#frame-engine-canvas').boundingBox();
+    const handle=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move0').suggested);
+    const initialStats=await page.evaluate(pHash=>{
+      const m=frameEngine.scene.meshes.find(x=>x.hashId===pHash&&!x.replicaMatrix);
+      return {verts:m?.vertexCount||0,tris:m?.triangleCount||0};
+    },patch.hash);
+
+    await page.mouse.move(box.x+handle[0],box.y+handle[1]);
+    await page.mouse.down();
+    const liveSteps=[];
+    for(let step=1;step<=5;step++){
+      await page.mouse.move(box.x+handle[0]+step*10,box.y+handle[1]-step*6,{steps:2});
+      await page.waitForTimeout(25);
+      liveSteps.push(await page.evaluate(pHash=>{
+        const c=document.getElementById('frame-engine-canvas');
+        const build=c.dataset.splineBuild?JSON.parse(c.dataset.splineBuild):null;
+        const m=frameEngine.scene.meshes.find(x=>x.hashId===pHash&&!x.replicaMatrix);
+        return {inPlace:build?.inPlace??null,verts:m?.vertexCount||0,tris:m?.triangleCount||0,subdiv:build?.subdiv??null};
+      },patch.hash));
+    }
+    await page.mouse.up();
+    await page.waitForFunction(()=>!FrameSpline.busy,{timeout:5000});
+    const postRelease=await page.evaluate(pHash=>{
+      const m=frameEngine.scene.meshes.find(x=>x.hashId===pHash&&!x.replicaMatrix);
+      return {verts:m?.vertexCount||0,tris:m?.triangleCount||0,finite:!!m};
+    },patch.hash);
+
+    // Check B: Organic G1 Gregory octant-seam continuity (< 0.1 deg) before and after moving a collinear-tangent vertex
+    const measureOrganicSeamDeg=async()=>{
+      const seamPairs=await page.evaluate(async pHash=>{
+        const mi=await frameAI.call('mesh.inspect',{id:pHash});
+        const posByVert=new Map(mi.vertices.map(v=>[v.id,v.position]));
+        const cornersByVert=new Map();
+        for(const f of mi.faces)for(let k=0;k<3;k++){
+          const c=f.id*3+k,vi=f.vertices[k];
+          let arr=cornersByVert.get(vi);if(!arr){arr=[];cornersByVert.set(vi,arr);}
+          arr.push(c);
+        }
+        // Octant boundary seams + poles + displaced +X apex lie on |x|, |y|, or |z| < 0.05 (plus poles arr.length === 4/8)
+        const seamEntries=[];
+        for(const [vi,arr] of cornersByVert){
+          if(arr.length<2)continue;
+          const p=posByVert.get(vi);
+          const onSeam=Math.abs(p[0])<0.05||Math.abs(p[1])<0.05||Math.abs(p[2])<0.05;
+          if(onSeam)seamEntries.push({vi,arr,p});
+        }
+        // Prioritize +X moved apex & its neighbors, poles (arr.length === 4/8), and spread across all seams (~180 corners max -> 3 batches)
+        seamEntries.sort((a,b)=>(b.p[0]-a.p[0])||(a.arr.length-b.arr.length));
+        const groups=[],checkCorners=[];
+        const picked=[];
+        for(let i=0;i<seamEntries.length&&checkCorners.length+seamEntries[i].arr.length<=192;i++){
+          if(i>8&&i%3!==0)continue;
+          picked.push(seamEntries[i]);
+          groups.push(seamEntries[i].arr);
+          for(const c of seamEntries[i].arr)checkCorners.push(c);
+        }
+        const normByCorner=new Map();
+        for(let i=0;i<checkCorners.length;i+=64){
+          const batch=checkCorners.slice(i,i+64);
+          const r=await frameAI.call('diagnostics.normals',{id:pHash,corners:batch});
+          for(const s of r.samples)normByCorner.set(s.corner,s.normal);
+        }
+        let maxDeg=0,pairCount=0;
+        for(const g of groups){
+          for(let i=0;i<g.length;i++)for(let j=i+1;j<g.length;j++){
+            const n0=normByCorner.get(g[i]),n1=normByCorner.get(g[j]);
+            if(!n0||!n1)continue;
+            const d=Math.max(-1,Math.min(1,n0[0]*n1[0]+n0[1]*n1[1]+n0[2]*n1[2]));
+            const deg=Math.acos(d)*180/Math.PI;
+            if(deg>maxDeg)maxDeg=deg;
+            pairCount++;
+          }
+        }
+        return {maxDeg,pairCount,seamVerts:groups.length};
+      },patch.hash);
+      return seamPairs;
+    };
+
+    await page.evaluate(pHash=>frameAI.call('scene.update',{id:pHash,params:{mode:'organic',subdivision:8,'auto lod':false}}),patch.hash);
+    const organicInit=await measureOrganicSeamDeg();
+
+    // Displace the selected collinear-tangent vertex outward by +18 mm (retaining collinear handles)
+    await page.evaluate(async([cHash,vid])=>{
+      const sp=await frameAI.call('spline.inspect',{id:cHash});
+      const d=sp.data;
+      d.vertices[vid][0]+=18;
+      await frameAI.call('spline.replace',{id:cHash,data:d});
+    },[childHash,eqVertex.vid]);
+    const organicMoved=await measureOrganicSeamDeg();
+
+    return {initialStats,liveSteps,postRelease,organicInit,organicMoved};
+  })();
+  check('Sphere To Spline Patch CAD live drag keeps constant topology and uses inPlace update',
+    sphChecks.initialStats.tris>0&&sphChecks.liveSteps.length===5&&sphChecks.liveSteps.every(s=>s.inPlace===true&&s.verts===sphChecks.initialStats.verts&&s.tris===sphChecks.initialStats.tris)&&sphChecks.postRelease.finite,
+    sphChecks);
+  check('Sphere Organic G1 Gregory octant seams stay < 0.1 deg initially and after collinear-tangent move',
+    sphChecks.organicInit.pairCount>0&&sphChecks.organicInit.maxDeg<0.1&&sphChecks.organicMoved.pairCount>0&&sphChecks.organicMoved.maxDeg<0.1,
+    {organicInit:sphChecks.organicInit,organicMoved:sphChecks.organicMoved});
+
   const gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__gpuErrors}));
   check('Zero JS or WebGPU validation errors',!errors.length&&!gpu.validation&&!gpu.uncaptured.length,{errors,gpu});
 

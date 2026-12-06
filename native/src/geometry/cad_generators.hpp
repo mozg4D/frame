@@ -41,6 +41,7 @@ struct SweepParams {
     bool preserveProfilePivot = true;  // Keep authored profile pivot (0,0,0) instead of centroid re-centering
     u32  profileSubdiv        = 10;
     u32  pathSubdiv           = 14;
+    bool parallelMovement     = false; // true = constant cross-section frame (HTML 'parallel'), false = RMF ('tangent')
 };
 
 // 2D polygon triangulation with holes (automatic outer-vs-hole classification + bridge-cut + ear-clipping).

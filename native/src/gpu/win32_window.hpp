@@ -124,6 +124,7 @@ public:
     void updateEdgePointerLock(bool gestureHeld);
     void releasePointerLock();
     bool isPointerLocked() const { return pointerLocked_; }
+    static bool isQualifyingMiddleClick(f64 elapsedMs, f32 maxDistDip);
 
     // Native Win32 Open/Merge/Save/Export/Texture/HDRI file dialogs
     static bool showOpenHashDialog(HWND owner, std::filesystem::path& outPath);
@@ -167,6 +168,10 @@ private:
     bool trackingMouseLeave_  = false;
     wchar_t highSurrogate_    = 0;
     bool    zHeldWithMod_     = false;
+    f64     middlePressTimeMs_ = 0.0;
+    f32     middleMaxDistPx_   = 0.0f;
+    f32     middleLockAccumX_  = 0.0f;
+    f32     middleLockAccumY_  = 0.0f;
 
     struct TouchContact {
         UINT32 id     = 0;

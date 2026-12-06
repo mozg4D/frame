@@ -14,6 +14,8 @@ void pushQuad(CanonicalMesh& m, Vec3f a, Vec3f b, Vec3f c, Vec3f d, Vec3f n) {
     m.positions.push_back(d); m.normals.push_back(n); m.uvs.push_back({0.0f, 1.0f});
     m.indices.push_back(base + 0); m.indices.push_back(base + 1); m.indices.push_back(base + 2);
     m.indices.push_back(base + 0); m.indices.push_back(base + 2); m.indices.push_back(base + 3);
+    m.triEdgeFlags.push_back(5u); // ab|bc (perimeter, omit c-a diagonal)
+    m.triEdgeFlags.push_back(3u); // bc|ca (perimeter, omit a-c diagonal)
 }
 
 void pushTri(CanonicalMesh& m, Vec3f a, Vec3f b, Vec3f c) {
@@ -23,6 +25,7 @@ void pushTri(CanonicalMesh& m, Vec3f a, Vec3f b, Vec3f c) {
     m.positions.push_back(b); m.normals.push_back(n); m.uvs.push_back({1.0f, 0.0f});
     m.positions.push_back(c); m.normals.push_back(n); m.uvs.push_back({0.5f, 1.0f});
     m.indices.push_back(base + 0); m.indices.push_back(base + 1); m.indices.push_back(base + 2);
+    m.triEdgeFlags.push_back(7u);
 }
 
 } // namespace
@@ -67,6 +70,8 @@ CanonicalMesh makePlane(f32 sx, f32 sz, u32 segX, u32 segZ) {
             const u32 d = c + 1u;
             m.indices.push_back(a); m.indices.push_back(c); m.indices.push_back(b);
             m.indices.push_back(b); m.indices.push_back(c); m.indices.push_back(d);
+            m.triEdgeFlags.push_back(6u); // a-c (ab) and b-a (ca)
+            m.triEdgeFlags.push_back(3u); // c-d (bc) and d-b (ca)
         }
     }
     m.recomputeBounds();
@@ -92,10 +97,15 @@ CanonicalMesh makeTube(f32 outerR, f32 innerR, f32 height, u32 segs) {
         m.positions.push_back({rOut * ca, -hy, rOut * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
         m.positions.push_back({rOut * ca,  hy, rOut * sa}); m.normals.push_back(n); m.uvs.push_back({t, 1.0f});
     }
+    const u32 qStride = std::max(1u, segs / 4u);
     for (u32 i = 0; i < segs; ++i) {
         const u32 b0 = outBase + i * 2, t0 = b0 + 1, b1 = b0 + 2, t1 = b0 + 3;
+        const bool s0 = (i % qStride) == 0u;
+        const bool s1 = ((i + 1u) % qStride) == 0u;
         m.indices.push_back(b0); m.indices.push_back(t0); m.indices.push_back(b1);
         m.indices.push_back(b1); m.indices.push_back(t0); m.indices.push_back(t1);
+        m.triEdgeFlags.push_back(static_cast<u8>(2u | (s0 ? 4u : 0u)));
+        m.triEdgeFlags.push_back(static_cast<u8>(1u | (s1 ? 2u : 0u)));
     }
 
     // Inner wall (inward normals)
@@ -110,8 +120,12 @@ CanonicalMesh makeTube(f32 outerR, f32 innerR, f32 height, u32 segs) {
     }
     for (u32 i = 0; i < segs; ++i) {
         const u32 b0 = inBase + i * 2, t0 = b0 + 1, b1 = b0 + 2, t1 = b0 + 3;
+        const bool s0 = (i % qStride) == 0u;
+        const bool s1 = ((i + 1u) % qStride) == 0u;
         m.indices.push_back(b0); m.indices.push_back(b1); m.indices.push_back(t0);
         m.indices.push_back(b1); m.indices.push_back(t1); m.indices.push_back(t0);
+        m.triEdgeFlags.push_back(static_cast<u8>(4u | (s0 ? 2u : 0u)));
+        m.triEdgeFlags.push_back(static_cast<u8>(1u | (s1 ? 4u : 0u)));
     }
 
     // Top and bottom annular rings
@@ -126,12 +140,18 @@ CanonicalMesh makeTube(f32 outerR, f32 innerR, f32 height, u32 segs) {
         }
         for (u32 i = 0; i < segs; ++i) {
             const u32 i0 = base + i * 2, o0 = i0 + 1, i1 = i0 + 2, o1 = i0 + 3;
+            const bool s0 = (i % qStride) == 0u;
+            const bool s1 = ((i + 1u) % qStride) == 0u;
             if (flip) {
                 m.indices.push_back(i0); m.indices.push_back(o0); m.indices.push_back(i1);
                 m.indices.push_back(i1); m.indices.push_back(o0); m.indices.push_back(o1);
+                m.triEdgeFlags.push_back(static_cast<u8>(2u | (s0 ? 4u : 0u)));
+                m.triEdgeFlags.push_back(static_cast<u8>(1u | (s1 ? 2u : 0u)));
             } else {
                 m.indices.push_back(i0); m.indices.push_back(i1); m.indices.push_back(o0);
                 m.indices.push_back(i1); m.indices.push_back(o1); m.indices.push_back(o0);
+                m.triEdgeFlags.push_back(static_cast<u8>(4u | (s0 ? 2u : 0u)));
+                m.triEdgeFlags.push_back(static_cast<u8>(1u | (s1 ? 4u : 0u)));
             }
         }
     };
@@ -159,9 +179,13 @@ CanonicalMesh makeCone(f32 radius, f32 height, u32 segs) {
         m.positions.push_back({radius * ca, -hy, radius * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
         m.positions.push_back({0.0f,         hy, 0.0f});        m.normals.push_back(n); m.uvs.push_back({t, 1.0f});
     }
+    const u32 cStride = std::max(1u, segs / 4u);
     for (u32 i = 0; i < segs; ++i) {
         const u32 b0 = sideBase + i * 2, tip = b0 + 1, b1 = b0 + 2;
+        const bool s0 = (i % cStride) == 0u;
+        const bool s1 = ((i + 1u) % cStride) == 0u;
         m.indices.push_back(b0); m.indices.push_back(tip); m.indices.push_back(b1);
+        m.triEdgeFlags.push_back(static_cast<u8>(2u | (s0 ? 4u : 0u) | (s1 ? 1u : 0u)));
     }
 
     // Bottom cap
@@ -179,6 +203,7 @@ CanonicalMesh makeCone(f32 radius, f32 height, u32 segs) {
         m.indices.push_back(center);
         m.indices.push_back(center + 1 + i);
         m.indices.push_back(center + 2 + i);
+        m.triEdgeFlags.push_back(1u); // bc = rim edge
     }
     m.recomputeBounds();
     return m;
@@ -215,17 +240,30 @@ CanonicalMesh makeCapsule(f32 radius, f32 bodyHeight, u32 segU, u32 segHemi) {
         }
     }
     const u32 ringStride = segU + 1u;
+    const u32 strideU = std::max(1u, segU / 4u);
     for (u32 r = 0; r < totalRings; ++r) {
+        const bool topRingSeam = (r == segHemi || r == segHemi + 1u);
+        const bool botRingSeam = (r + 1u == segHemi || r + 1u == segHemi + 1u);
         for (u32 u = 0; u < segU; ++u) {
             const u32 a = r * ringStride + u;
             const u32 b = a + 1u;
             const u32 c = (r + 1u) * ringStride + u;
             const u32 d = c + 1u;
+            const bool mU0 = (u % strideU) == 0u;
+            const bool mU1 = ((u + 1u) % strideU) == 0u;
             if (r > 0) {
                 m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(c);
+                m.triEdgeFlags.push_back(static_cast<u8>(
+                    (topRingSeam ? 4u : 0u) |
+                    (mU0 ? 2u : 0u) |
+                    ((r == totalRings - 1u && mU1) ? 1u : 0u)));
             }
             if (r < totalRings - 1u) {
                 m.indices.push_back(b); m.indices.push_back(d); m.indices.push_back(c);
+                m.triEdgeFlags.push_back(static_cast<u8>(
+                    (mU1 ? 4u : 0u) |
+                    (botRingSeam ? 1u : 0u) |
+                    ((r == 0u && mU0) ? 2u : 0u)));
             }
         }
     }
@@ -301,17 +339,29 @@ CanonicalMesh makeSphere(f32 radius, u32 segU, u32 segV) {
         }
     }
     const u32 ring = segU + 1;
+    const u32 strideU = std::max(1u, segU / 4u);
+    const u32 eqV = segV / 2u;
     for (u32 v = 0; v < segV; ++v) {
         for (u32 u = 0; u < segU; ++u) {
             const u32 a = v * ring + u;
             const u32 b = a + 1;
             const u32 c = (v + 1) * ring + u;
             const u32 d = c + 1;
+            const bool mU0 = (u % strideU) == 0u;
+            const bool mU1 = ((u + 1u) % strideU) == 0u;
             if (v > 0) {
                 m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(c);
+                m.triEdgeFlags.push_back(static_cast<u8>(
+                    ((v == eqV) ? 4u : 0u) |
+                    (mU0 ? 2u : 0u) |
+                    ((v == segV - 1u && mU1) ? 1u : 0u)));
             }
             if (v < segV - 1) {
                 m.indices.push_back(b); m.indices.push_back(d); m.indices.push_back(c);
+                m.triEdgeFlags.push_back(static_cast<u8>(
+                    (mU1 ? 4u : 0u) |
+                    (((v + 1u) == eqV) ? 1u : 0u) |
+                    ((v == 0u && mU0) ? 2u : 0u)));
             }
         }
     }
@@ -337,14 +387,22 @@ CanonicalMesh makeTorus(f32 majorR, f32 minorR, u32 segU, u32 segV) {
         }
     }
     const u32 stride = segV + 1;
+    const u32 strideU = std::max(1u, segU / 4u);
+    const u32 strideV = std::max(1u, segV / 4u);
     for (u32 u = 0; u < segU; ++u) {
+        const bool u0 = (u % strideU) == 0u;
+        const bool u1 = ((u + 1u) % strideU) == 0u;
         for (u32 v = 0; v < segV; ++v) {
+            const bool v0 = (v % strideV) == 0u;
+            const bool v1 = ((v + 1u) % strideV) == 0u;
             const u32 a = u * stride + v;
             const u32 b = (u + 1) * stride + v;
             const u32 c = b + 1;
             const u32 d = a + 1;
             m.indices.push_back(a); m.indices.push_back(d); m.indices.push_back(b);
             m.indices.push_back(b); m.indices.push_back(d); m.indices.push_back(c);
+            m.triEdgeFlags.push_back(static_cast<u8>((u0 ? 4u : 0u) | (v0 ? 2u : 0u)));
+            m.triEdgeFlags.push_back(static_cast<u8>((v1 ? 1u : 0u) | (u1 ? 2u : 0u)));
         }
     }
     m.recomputeBounds();
@@ -365,13 +423,18 @@ CanonicalMesh makeCylinder(f32 radius, f32 height, u32 segs) {
         m.positions.push_back({radius * ca, -hy, radius * sa}); m.normals.push_back(n); m.uvs.push_back({t, 0.0f});
         m.positions.push_back({radius * ca,  hy, radius * sa}); m.normals.push_back(n); m.uvs.push_back({t, 1.0f});
     }
+    const u32 cStride = std::max(1u, segs / 4u);
     for (u32 i = 0; i < segs; ++i) {
         const u32 b0 = sideBase + i * 2;
         const u32 t0 = b0 + 1;
         const u32 b1 = b0 + 2;
         const u32 t1 = b0 + 3;
+        const bool s0 = (i % cStride) == 0u;
+        const bool s1 = ((i + 1u) % cStride) == 0u;
         m.indices.push_back(b0); m.indices.push_back(t0); m.indices.push_back(b1);
         m.indices.push_back(b1); m.indices.push_back(t0); m.indices.push_back(t1);
+        m.triEdgeFlags.push_back(static_cast<u8>(2u | (s0 ? 4u : 0u)));
+        m.triEdgeFlags.push_back(static_cast<u8>(1u | (s1 ? 2u : 0u)));
     }
     // Top & bottom caps
     auto addCap = [&](f32 y, Vec3f n, bool flip) {
@@ -392,6 +455,7 @@ CanonicalMesh makeCylinder(f32 radius, f32 height, u32 segs) {
             } else {
                 m.indices.push_back(center); m.indices.push_back(p1); m.indices.push_back(p0);
             }
+            m.triEdgeFlags.push_back(1u); // bc = rim edge
         }
     };
     addCap( hy, {0,  1, 0}, false);
@@ -434,14 +498,22 @@ CanonicalMesh makeHeroTorusKnot(f32 radius, u32 tubularSegs, u32 radialSegs) {
     }
 
     const u32 stride = radialSegs + 1;
+    const u32 strideU = std::max(1u, tubularSegs / 8u);
+    const u32 strideV = std::max(1u, radialSegs / 4u);
     for (u32 i = 0; i < tubularSegs; ++i) {
+        const bool u0 = (i % strideU) == 0u;
+        const bool u1 = ((i + 1u) % strideU) == 0u;
         for (u32 j = 0; j < radialSegs; ++j) {
+            const bool v0 = (j % strideV) == 0u;
+            const bool v1 = ((j + 1u) % strideV) == 0u;
             const u32 a = i * stride + j;
             const u32 b = (i + 1) * stride + j;
             const u32 c = b + 1;
             const u32 d = a + 1;
             m.indices.push_back(a); m.indices.push_back(d); m.indices.push_back(b);
             m.indices.push_back(b); m.indices.push_back(d); m.indices.push_back(c);
+            m.triEdgeFlags.push_back(static_cast<u8>((u0 ? 4u : 0u) | (v0 ? 2u : 0u)));
+            m.triEdgeFlags.push_back(static_cast<u8>((v1 ? 1u : 0u) | (u1 ? 2u : 0u)));
         }
     }
 

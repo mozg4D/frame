@@ -10,6 +10,7 @@ export async function wallStabilityChecks(page){
   try{
     await call('scene.new');
     const printer=await call('plugins.create',{plugin:'3d-printer'});
+    await call('transform.apply',{ids:[printer.hash],position:[-500,0,-500]});
     const block=await call('mesh.create',shifted(box(100,24,100),-170,0,50));
     const sphere=await call('scene.create',{type:'sphere',params:{diameter:34,'angle approximation':10}});
     await call('transform.apply',{ids:[sphere.hash],position:[-114,12,55]});

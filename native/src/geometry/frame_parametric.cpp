@@ -214,7 +214,7 @@ struct MeshBuilder {
     }
 
     void addRevolvedWall(u32 segs, f32 r0, f32 y0, f32 r1, f32 y1, bool inward = false,
-                         bool sharpVertical = false, f32 phaseRad = 0.0f) {
+                         bool sharpVertical = false, f32 phaseRad = 0.0f, u32 verticalSeamStride = 0u) {
         std::vector<u32> bRing(segs), tRing(segs);
         for (u32 i = 0; i < segs; ++i) {
             const f32 ang = phaseRad + (2.0f * kPiF * static_cast<f32>(i)) / static_cast<f32>(segs);
@@ -226,19 +226,22 @@ struct MeshBuilder {
             const u32 ni = (i + 1u) % segs;
             const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs);
             const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs);
+            const bool vI  = sharpVertical || (verticalSeamStride > 0u && (i % verticalSeamStride) == 0u);
+            const bool vNi = sharpVertical || (verticalSeamStride > 0u && (ni % verticalSeamStride) == 0u);
             if (!inward) {
                 addQuad(bRing[ni], bRing[i], tRing[i], tRing[ni],
                         {u1, 0.0f}, {u0, 0.0f}, {u0, 1.0f}, {u1, 1.0f},
-                        true, sharpVertical, true, sharpVertical);
+                        true, vI, true, vNi);
             } else {
                 addQuad(bRing[i], bRing[ni], tRing[ni], tRing[i],
                         {u0, 0.0f}, {u1, 0.0f}, {u1, 1.0f}, {u0, 1.0f},
-                        true, sharpVertical, true, sharpVertical);
+                        true, vNi, true, vI);
             }
         }
     }
 
-    void addAnnulus(u32 segs, f32 rInner, f32 rOuter, f32 y, bool top, f32 phaseRad = 0.0f) {
+    void addAnnulus(u32 segs, f32 rInner, f32 rOuter, f32 y, bool top, f32 phaseRad = 0.0f,
+                    u32 radialSeamStride = 0u) {
         std::vector<u32> inR(segs), outR(segs);
         for (u32 i = 0; i < segs; ++i) {
             const f32 ang = phaseRad + (2.0f * kPiF * static_cast<f32>(i)) / static_cast<f32>(segs);
@@ -250,14 +253,16 @@ struct MeshBuilder {
             const u32 ni = (i + 1u) % segs;
             const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs);
             const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs);
+            const bool rI  = (radialSeamStride > 0u && (i % radialSeamStride) == 0u);
+            const bool rNi = (radialSeamStride > 0u && (ni % radialSeamStride) == 0u);
             if (top) {
                 addQuad(outR[ni], outR[i], inR[i], inR[ni],
                         {u1, 1.0f}, {u0, 1.0f}, {u0, 0.0f}, {u1, 0.0f},
-                        true, false, true, false);
+                        true, rI, true, rNi);
             } else {
                 addQuad(outR[i], outR[ni], inR[ni], inR[i],
                         {u0, 1.0f}, {u1, 1.0f}, {u1, 0.0f}, {u0, 0.0f},
-                        true, false, true, false);
+                        true, rNi, true, rI);
             }
         }
     }
@@ -790,63 +795,74 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
 
     case SplineShapeType::Cylinder: {
         // Frame authored origin: Cylinder bottom centre at (0, 0, 0) -> Y in [0..h]!
+        const u32 segs4 = std::max<u32>(16u, ((segs + 3u) / 4u) * 4u);
+        const u32 qStride = segs4 / 4u;
         const f32 r = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
         const f32 h = static_cast<f32>(std::max(desc.height, 1e-9));
-        mb.addRevolvedWall(segs, r, 0.0f, r, h, false, false);
-        mb.addDisk(segs, r, h, true);
-        mb.addDisk(segs, r, 0.0f, false);
+        mb.addRevolvedWall(segs4, r, 0.0f, r, h, false, false, 0.0f, qStride);
+        mb.addDisk(segs4, r, h, true);
+        mb.addDisk(segs4, r, 0.0f, false);
         mb.finalize(outMesh, "Cylinder");
         return true;
     }
 
     case SplineShapeType::Tube: {
         // Frame authored origin: Tube bottom centre at (0, 0, 0) -> Y in [0..h]!
+        const u32 segs4 = std::max<u32>(16u, ((segs + 3u) / 4u) * 4u);
+        const u32 qStride = segs4 / 4u;
         const f64 rOutD = std::max(desc.outerDiameter * 0.5, 2e-9);
         const f64 rInD  = std::clamp(desc.innerDiameter * 0.5, 1e-9, rOutD * 0.99);
         const f32 rOut  = static_cast<f32>(rOutD);
         const f32 rIn   = static_cast<f32>(rInD);
         const f32 h     = static_cast<f32>(std::max(desc.height, 1e-9));
-        mb.addRevolvedWall(segs, rOut, 0.0f, rOut, h, false, false);
-        mb.addRevolvedWall(segs, rIn,  0.0f, rIn,  h, true,  false);
-        mb.addAnnulus(segs, rIn, rOut, h, true);
-        mb.addAnnulus(segs, rIn, rOut, 0.0f, false);
+        mb.addRevolvedWall(segs4, rOut, 0.0f, rOut, h, false, false, 0.0f, qStride);
+        mb.addRevolvedWall(segs4, rIn,  0.0f, rIn,  h, true,  false, 0.0f, qStride);
+        mb.addAnnulus(segs4, rIn, rOut, h,    true,  0.0f, qStride);
+        mb.addAnnulus(segs4, rIn, rOut, 0.0f, false, 0.0f, qStride);
         mb.finalize(outMesh, "Tube");
         return true;
     }
 
     case SplineShapeType::Sphere: {
-        const f32 r = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
-        const u32 rings = std::max<u32>(8u, segs / 2u);
-        const u32 topV = mb.addV({0.0f, +r, 0.0f});
-        const u32 botV = mb.addV({0.0f, -r, 0.0f});
+        const u32 segs4   = std::max<u32>(16u, ((segs + 3u) / 4u) * 4u);
+        const u32 qStride = segs4 / 4u;
+        const f32 r       = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
+        u32 rings         = std::max<u32>(8u, segs4 / 2u);
+        if ((rings & 1u) != 0u) ++rings;
+        const u32 eqIdx   = rings / 2u - 1u;
+        const u32 topV    = mb.addV({0.0f, +r, 0.0f});
+        const u32 botV    = mb.addV({0.0f, -r, 0.0f});
         std::vector<std::vector<u32>> grid(rings - 1u);
         for (u32 j = 1; j < rings; ++j) {
             const f32 phi = kPiF * static_cast<f32>(j) / static_cast<f32>(rings);
             const f32 y   = r * std::cos(phi);
             const f32 rr  = r * std::sin(phi);
-            grid[j - 1].resize(segs);
-            for (u32 i = 0; i < segs; ++i) {
-                const f32 th = 2.0f * kPiF * static_cast<f32>(i) / static_cast<f32>(segs);
+            grid[j - 1].resize(segs4);
+            for (u32 i = 0; i < segs4; ++i) {
+                const f32 th = 2.0f * kPiF * static_cast<f32>(i) / static_cast<f32>(segs4);
                 grid[j - 1][i] = mb.addV({rr * std::cos(th), y, rr * std::sin(th)});
             }
         }
-        for (u32 i = 0; i < segs; ++i) {
-            const u32 ni = (i + 1u) % segs;
-            const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs);
-            const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs);
-            mb.addTri(topV, grid[0][ni], grid[0][i], {0.5f * (u0 + u1), 0.0f}, {u1, 1.0f / rings}, {u0, 1.0f / rings}, 0u);
+        for (u32 i = 0; i < segs4; ++i) {
+            const u32 ni = (i + 1u) % segs4;
+            const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs4);
+            const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs4);
+            const u8 topFlags = static_cast<u8>(((ni % qStride) == 0u ? 4u : 0u) | ((i % qStride) == 0u ? 2u : 0u));
+            mb.addTri(topV, grid[0][ni], grid[0][i], {0.5f * (u0 + u1), 0.0f}, {u1, 1.0f / rings}, {u0, 1.0f / rings}, topFlags);
             const auto& last = grid.back();
-            mb.addTri(botV, last[i], last[ni], {0.5f * (u0 + u1), 1.0f}, {u0, 1.0f - 1.0f / rings}, {u1, 1.0f - 1.0f / rings}, 0u);
+            const u8 botFlags = static_cast<u8>(((i % qStride) == 0u ? 4u : 0u) | ((ni % qStride) == 0u ? 2u : 0u));
+            mb.addTri(botV, last[i], last[ni], {0.5f * (u0 + u1), 1.0f}, {u0, 1.0f - 1.0f / rings}, {u1, 1.0f - 1.0f / rings}, botFlags);
         }
         for (u32 j = 0; j + 1 < grid.size(); ++j) {
             const f32 v0 = static_cast<f32>(j + 1) / static_cast<f32>(rings);
             const f32 v1 = static_cast<f32>(j + 2) / static_cast<f32>(rings);
-            for (u32 i = 0; i < segs; ++i) {
-                const u32 ni = (i + 1u) % segs;
-                const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs);
-                const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs);
+            for (u32 i = 0; i < segs4; ++i) {
+                const u32 ni = (i + 1u) % segs4;
+                const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs4);
+                const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs4);
                 mb.addQuad(grid[j][i], grid[j][ni], grid[j + 1][ni], grid[j + 1][i],
-                           {u0, v0}, {u1, v0}, {u1, v1}, {u0, v1});
+                           {u0, v0}, {u1, v0}, {u1, v1}, {u0, v1},
+                           (j == eqIdx), ((ni % qStride) == 0u), (j + 1u == eqIdx), ((i % qStride) == 0u));
             }
         }
         mb.finalize(outMesh, "Sphere");
@@ -854,10 +870,12 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
     }
 
     case SplineShapeType::Capsule: {
-        const f32 r     = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
-        const f32 cylH  = static_cast<f32>(std::max(desc.height, 0.0));
-        const f32 halfC = 0.5f * cylH;
-        const u32 hemi  = std::max<u32>(5u, segs / 4u);
+        const u32 segs4   = std::max<u32>(16u, ((segs + 3u) / 4u) * 4u);
+        const u32 qStride = segs4 / 4u;
+        const f32 r       = static_cast<f32>(std::max(desc.diameter * 0.5, 1e-9));
+        const f32 cylH    = static_cast<f32>(std::max(desc.height, 0.0));
+        const f32 halfC   = 0.5f * cylH;
+        const u32 hemi    = std::max<u32>(5u, segs4 / 4u);
 
         struct RingSpec { f32 y; f32 rad; f32 v; bool seam; };
         std::vector<RingSpec> rings;
@@ -874,25 +892,27 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
         const u32 botV = mb.addV({0.0f, -halfC - r, 0.0f});
         std::vector<std::vector<u32>> grid(rings.size());
         for (size_t j = 0; j < rings.size(); ++j) {
-            grid[j].resize(segs);
-            for (u32 i = 0; i < segs; ++i) {
-                const f32 th = 2.0f * kPiF * static_cast<f32>(i) / static_cast<f32>(segs);
+            grid[j].resize(segs4);
+            for (u32 i = 0; i < segs4; ++i) {
+                const f32 th = 2.0f * kPiF * static_cast<f32>(i) / static_cast<f32>(segs4);
                 grid[j][i] = mb.addV({rings[j].rad * std::cos(th), rings[j].y, rings[j].rad * std::sin(th)});
             }
         }
-        for (u32 i = 0; i < segs; ++i) {
-            const u32 ni = (i + 1u) % segs;
-            mb.addTri(topV, grid[0][ni], grid[0][i], {0.5f, 0.0f}, {1.0f, 0.1f}, {0.0f, 0.1f});
-            mb.addTri(botV, grid.back()[i], grid.back()[ni], {0.5f, 1.0f}, {0.0f, 0.9f}, {1.0f, 0.9f});
+        for (u32 i = 0; i < segs4; ++i) {
+            const u32 ni = (i + 1u) % segs4;
+            const u8 topFlags = static_cast<u8>(((ni % qStride) == 0u ? 4u : 0u) | ((i % qStride) == 0u ? 2u : 0u));
+            mb.addTri(topV, grid[0][ni], grid[0][i], {0.5f, 0.0f}, {1.0f, 0.1f}, {0.0f, 0.1f}, topFlags);
+            const u8 botFlags = static_cast<u8>(((i % qStride) == 0u ? 4u : 0u) | ((ni % qStride) == 0u ? 2u : 0u));
+            mb.addTri(botV, grid.back()[i], grid.back()[ni], {0.5f, 1.0f}, {0.0f, 0.9f}, {1.0f, 0.9f}, botFlags);
         }
         for (size_t j = 0; j + 1 < grid.size(); ++j) {
-            for (u32 i = 0; i < segs; ++i) {
-                const u32 ni = (i + 1u) % segs;
-                const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs);
-                const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs);
+            for (u32 i = 0; i < segs4; ++i) {
+                const u32 ni = (i + 1u) % segs4;
+                const f32 u0 = static_cast<f32>(i) / static_cast<f32>(segs4);
+                const f32 u1 = static_cast<f32>(i + 1u) / static_cast<f32>(segs4);
                 mb.addQuad(grid[j][i], grid[j][ni], grid[j + 1][ni], grid[j + 1][i],
                            {u0, rings[j].v}, {u1, rings[j].v}, {u1, rings[j + 1].v}, {u0, rings[j + 1].v},
-                           rings[j].seam, false, rings[j + 1].seam, false);
+                           rings[j].seam, ((ni % qStride) == 0u), rings[j + 1].seam, ((i % qStride) == 0u));
             }
         }
         mb.finalize(outMesh, "Capsule");
@@ -1349,16 +1369,16 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
         return true;
 
     case SplineShapeType::Helix: {
-        // Frame authored origin: Helix first point at (0, 0, 0)!
-        // Exact cubic Bezier quarter-turn arc handles (matching index.html helix formula).
+        // Frame authored origin: Helix first point at (0, 0, 0), built in local XY advancing along +Z
+        // (so Persp/Top splineCreationFrame rotates +Z vertical and Front/Right keep authored axes).
         const f64 r0 = std::max(desc.startDiameter * 0.5, 1e-9);
         const f64 r1 = std::max(desc.endDiameter * 0.5, 1e-9);
-        const f64 turns = std::clamp(desc.turns, 0.01, 64.0);
+        const f64 turns = std::clamp(desc.turns, 0.001, 256.0);
         const f64 pitch = std::max(desc.pitch, 0.0);
         const f64 totalAng = 2.0 * kPiD * turns;
         const u32 segCount = std::clamp<u32>(static_cast<u32>(std::ceil(4.0 * turns)), 1u, 512u);
         const f64 drDa = (r1 - r0) / std::max(totalAng, 1e-9);
-        const f64 dyDa = pitch / (2.0 * kPiD);
+        const f64 dzDa = pitch / (2.0 * kPiD);
 
         SplineSequence seq{};
         seq.id = "q0"; seq.closed = false; seq.first = 0;
@@ -1367,7 +1387,7 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
             const f64 u = static_cast<f64>(i) / static_cast<f64>(segCount);
             const f64 ang = totalAng * u;
             const f64 r = r0 + (r1 - r0) * u;
-            const Vec3d raw{r * std::cos(ang), u * pitch * turns, r * std::sin(ang)};
+            const Vec3d raw{r * std::cos(ang), r * std::sin(ang), u * pitch * turns};
             outCage.vertices.push_back({"v" + std::to_string(i), raw - firstPt});
         }
         for (u32 i = 0; i < segCount; ++i) {
@@ -1383,8 +1403,8 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
             SplineSegment s{};
             s.id = "e" + std::to_string(i);
             s.a = i; s.b = i + 1u;
-            s.ha = {(drDa * c0 - ra * s0) * m,  dyDa * da / 3.0, (drDa * s0 + ra * c0) * m};
-            s.hb = {-(drDa * c1 - rb * s1) * m, -dyDa * da / 3.0, -(drDa * s1 + rb * c1) * m};
+            s.ha = {(drDa * c0 - ra * s0) * m,  (drDa * s0 + ra * c0) * m,  dzDa * da / 3.0};
+            s.hb = {-(drDa * c1 - rb * s1) * m, -(drDa * s1 + rb * c1) * m, -dzDa * da / 3.0};
             s.sequence = seq.id;
             s.hasSoft = true; s.soft = true;
             seq.segments.push_back(i);

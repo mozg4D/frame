@@ -7,6 +7,7 @@
 #include <dwrite_3.h>
 #include <wrl/client.h>
 
+#include <cmath>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -35,6 +36,10 @@ public:
 
     bool init(gpu::Dx12Context& ctx);
     void shutdown();
+
+    // Exact HTML line-height (`16px` at `14px` font -> round(sizePx * 16/14))
+    static f32 lineHeightPx(f32 sizePx) { return std::round(sizePx * (16.0f / 14.0f)); }
+    f32 baselineOffsetPx(FontKind font, f32 sizePx) const;
 
     // Exact width & line height in physical pixels
     Vec2f measureUtf8(std::string_view utf8, FontKind font, f32 sizePx);

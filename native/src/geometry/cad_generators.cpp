@@ -990,15 +990,20 @@ bool generateSweep(const SplineCageData& profileCage,
             frames[i + 1].pos = path.points[i + 1];
             frames[i + 1].t   = calcTangent(i + 1);
             frames[i + 1].arc = frames[i].arc + length(frames[i + 1].pos - frames[i].pos);
-            frames[i + 1].r   = transportRmf(frames[i], frames[i + 1].pos, frames[i + 1].t);
-            frames[i + 1].s   = normalize(cross(frames[i + 1].t, frames[i + 1].r));
+            if (params.parallelMovement) {
+                frames[i + 1].r = frames[0].r;
+                frames[i + 1].s = frames[0].s;
+            } else {
+                frames[i + 1].r = transportRmf(frames[i], frames[i + 1].pos, frames[i + 1].t);
+                frames[i + 1].s = normalize(cross(frames[i + 1].t, frames[i + 1].r));
+            }
         }
 
         const f64 closeSegLen = path.closed ? length(frames[0].pos - frames.back().pos) : 0.0;
         const f64 totalArc    = std::max(frames.back().arc + closeSegLen, 1e-6);
 
         // Closed-path RMF holonomy twist distribution: eliminates any frame-rotation discontinuity across seam (m-1 -> 0)!
-        if (path.closed && m >= 3) {
+        if (!params.parallelMovement && path.closed && m >= 3) {
             const Vec3d rClose = transportRmf(frames.back(), frames[0].pos, frames[0].t);
             const f64 cosH = std::clamp(dot(rClose, frames[0].r), -1.0, 1.0);
             const f64 sinH = dot(cross(rClose, frames[0].r), frames[0].t);

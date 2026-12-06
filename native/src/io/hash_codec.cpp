@@ -1127,39 +1127,6 @@ u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct) {
 
 namespace {
 
-// Exact index.html:35453 Kelvin <-> Linear RGB helpers for canonical K::light ([intensityPct, kelvin, angularSizeDeg])
-Vec3f kelvinToLinearRgb(f64 kelvin) {
-    const f64 k = std::clamp(kelvin, 1000.0, 40000.0);
-    const f64 t = k / 100.0;
-    const f64 r = (t <= 66.0) ? 255.0 : 329.6987 * std::pow(t - 60.0, -0.1332048);
-    const f64 g = (t <= 66.0) ? (99.4708 * std::log(t) - 161.1196) : (288.1222 * std::pow(t - 60.0, -0.0755148));
-    const f64 b = (t >= 66.0) ? 255.0 : (t <= 19.0 ? 0.0 : (138.5177 * std::log(t - 10.0) - 305.0448));
-    const f64 norm[3] = {1.0, 0.9923379987829931, 0.9577215677125558};
-    const f64 raw[3]  = {r, g, b};
-    f64 lin[3]{};
-    f64 peak = 1e-6;
-    for (int i = 0; i < 3; ++i) {
-        lin[i] = std::pow(std::clamp(raw[i], 0.0, 255.0) / 255.0, 2.2) / norm[i];
-        peak = std::max(peak, lin[i]);
-    }
-    return {static_cast<f32>(lin[0] / peak), static_cast<f32>(lin[1] / peak), static_cast<f32>(lin[2] / peak)};
-}
-
-f64 linearRgbToKelvin(Vec3f rgb) {
-    // Best-fit search over [1800K..15000K] matching kelvinToLinearRgb
-    const f32 mx = std::max({rgb.x, rgb.y, rgb.z, 1e-5f});
-    const Vec3f norm{rgb.x / mx, rgb.y / mx, rgb.z / mx};
-    f64 bestK = 6500.0;
-    f64 bestErr = 1e30;
-    for (f64 k = 1800.0; k <= 15000.0; k += 100.0) {
-        const Vec3f c = kelvinToLinearRgb(k);
-        const f64 dr = c.x - norm.x, dg = c.y - norm.y, db = c.z - norm.z;
-        const f64 err = dr * dr + dg * dg + db * db;
-        if (err < bestErr) { bestErr = err; bestK = k; }
-    }
-    return bestK;
-}
-
 // Map between native savedShadingMode (0=solid,1=solid-wire,2=solid-isoparms,3=wire,4=isoparms,5=off,6=render,7=render-wire,8=render-isoparms)
 // and canonical web viewShadingNames (0=solid,1=wireframe,2=solid-wire,3=isoparms,4=solid-isoparms,5=off,6=render,7=render-wire,8=render-isoparms)
 u8 nativeShadingToWebIndex(u8 nativeIdx) {
@@ -1998,16 +1965,18 @@ bool importHashToSceneImpl(const HashDocument& doc,
             LightParams lp{};
             if (obj.light.size() >= 6) {
                 // Legacy native 6-Float64 layout: [kind, r, g, b, intensity, radius]
-                lp.kind      = (obj.light[0] > 0.5) ? LightKind::Point : LightKind::Directional;
-                lp.color     = {static_cast<f32>(obj.light[1]), static_cast<f32>(obj.light[2]), static_cast<f32>(obj.light[3])};
-                lp.intensity = static_cast<f32>(std::max(obj.light[4], 0.0));
-                lp.radius    = static_cast<f32>(std::max(obj.light[5], 0.01));
+                lp.kind         = (obj.light[0] > 0.5) ? LightKind::Point : LightKind::Directional;
+                lp.color        = {static_cast<f32>(obj.light[1]), static_cast<f32>(obj.light[2]), static_cast<f32>(obj.light[3])};
+                lp.intensity    = static_cast<f32>(std::max(obj.light[4], 0.0));
+                lp.radius       = static_cast<f32>(std::max(obj.light[5], 0.01));
+                lp.temperatureK = static_cast<f32>(linearRgbToKelvin(lp.color));
             } else if (obj.light.size() >= 3) {
                 // Canonical web index.html layout: [intensityPct(100=1.0), kelvin(6500), angularSizeDeg(30)]
-                lp.kind      = LightKind::Directional;
-                lp.intensity = static_cast<f32>(std::max(obj.light[0] * 0.01, 0.0));
-                lp.color     = kelvinToLinearRgb(obj.light[1]);
-                lp.radius    = static_cast<f32>(std::max(obj.light[2], 0.01));
+                lp.kind         = LightKind::Directional;
+                lp.intensity    = static_cast<f32>(std::max(obj.light[0] * 0.01, 0.0));
+                lp.temperatureK = static_cast<f32>(std::clamp(obj.light[1], 1000.0, 40000.0));
+                lp.color        = kelvinToLinearRgb(lp.temperatureK);
+                lp.radius       = static_cast<f32>(std::max(obj.light[2], 0.01));
                 if (obj.parameters) {
                     if (const FrameValue* lk = obj.parameters->findKey("lightKind"); lk && lk->kind == FrameValue::Kind::String && lk->strVal == "point") {
                         lp.kind = LightKind::Point;
@@ -2124,6 +2093,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (auto v = obj.spline->findNumberParam("scaleEnd"))   desc.sweepParams.scaleEnd = *v;
             if (auto v = obj.spline->findNumberParam("twistDeg"))   desc.sweepParams.twistDeg = *v;
             if (auto v = obj.spline->findBoolParam("capEnds"))      desc.sweepParams.capEnds = *v;
+            if (auto s = obj.spline->findStringParam("movement"))   desc.sweepParams.parallelMovement = (*s == "parallel");
+            else desc.sweepParams.parallelMovement = false;
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Boolean) {
             desc.kind = EntityKind::Boolean;
             if (auto s = obj.spline->findStringParam("op")) {
@@ -2150,6 +2121,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.symmetryParams.axisX = obj.spline->findBoolParam("X").value_or(true);
             desc.symmetryParams.axisY = obj.spline->findBoolParam("Y").value_or(false);
             desc.symmetryParams.axisZ = obj.spline->findBoolParam("Z").value_or(false);
+            if (auto v = obj.spline->findBoolParam("Morph symmetry")) desc.symmetryParams.morphSymmetry = *v;
             if (auto v = obj.spline->findBoolParam("keepOriginal"))   desc.symmetryParams.keepOriginal = *v;
             if (auto v = obj.spline->findNumberParam("offset"))       desc.symmetryParams.offset = (*v) * mmToSceneScale;
             if (auto v = obj.spline->findBoolParam("weld"))           desc.symmetryParams.weld = *v;
@@ -2176,6 +2148,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (auto s = obj.spline->findStringParam("object")) {
                 if (auto g = Guid128::fromHex(*s)) desc.clonerParams.targetGuid = *g;
             }
+            if (auto v = obj.spline->findNumberParam("step"))       desc.clonerParams.splineStep = std::max((*v) * mmToSceneScale, 1e-6);
+            if (auto v = obj.spline->findNumberParam("offset"))     desc.clonerParams.splineOffset = (*v) * mmToSceneScale;
+            if (auto s = obj.spline->findStringParam("align"))      desc.clonerParams.splineAlignTangent = (*s == "tangent");
             if (auto v = obj.spline->findNumberParam("surfaceDistribution")) {
                 desc.clonerParams.surfaceDistribution = static_cast<u8>(std::clamp(std::lround(*v), 0l, 3l));
             }
@@ -3734,9 +3709,14 @@ bool exportSceneToHash(const SceneStore& scene,
         if (isLight) {
             if (const LightParams* lp = scene.lightParams(eids[i])) {
                 // Canonical web index.html K::light layout: [intensityPct(100=1.0), kelvin(6500), angularSizeDeg]
+                const f32 pk = std::max({lp->color.x, lp->color.y, lp->color.z, 1e-5f});
+                const Vec3f normCol{lp->color.x / pk, lp->color.y / pk, lp->color.z / pk};
+                const f64 expK = (length(kelvinToLinearRgb(lp->temperatureK) - normCol) < 0.02f)
+                                     ? static_cast<f64>(lp->temperatureK)
+                                     : linearRgbToKelvin(lp->color);
                 const std::array<f64, 3> lArr{
                     static_cast<f64>(lp->intensity) * 100.0,
-                    linearRgbToKelvin(lp->color),
+                    expK,
                     static_cast<f64>(lp->radius)
                 };
                 addF64(address(oid, K::light), lArr);
@@ -3829,6 +3809,7 @@ bool exportSceneToHash(const SceneStore& scene,
             if (const cad::SweepParams* sp = scene.sweepParams(eids[i])) {
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Sweep;
+                sb.params.push_back({"movement", std::string(sp->parallelMovement ? "parallel" : "tangent")});
                 sb.params.push_back({"scaleStart", sp->scaleStart});
                 sb.params.push_back({"scaleEnd", sp->scaleEnd});
                 sb.params.push_back({"twistDeg", sp->twistDeg});
@@ -3866,6 +3847,7 @@ bool exportSceneToHash(const SceneStore& scene,
             if (const SymmetryParams* sp = scene.symmetryParams(eids[i])) {
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Symmetry;
+                sb.params.push_back({"Morph symmetry", sp->morphSymmetry});
                 sb.params.push_back({"X", sp->axisX});
                 sb.params.push_back({"Y", sp->axisY});
                 sb.params.push_back({"Z", sp->axisZ});
@@ -3895,6 +3877,9 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"radius", cp->radius * sceneToMmScale});
                 sb.params.push_back({"angle", cp->endAngleDeg});
                 if (cp->targetGuid.isValid()) sb.params.push_back({"object", cp->targetGuid.toHex()});
+                sb.params.push_back({"step", cp->splineStep * sceneToMmScale});
+                sb.params.push_back({"offset", cp->splineOffset * sceneToMmScale});
+                sb.params.push_back({"align", std::string(cp->splineAlignTangent ? "tangent" : "parallel")});
                 if (cp->surfaceDistribution != 0u) sb.params.push_back({"surfaceDistribution", static_cast<f64>(cp->surfaceDistribution)});
                 if (cp->poissonRadius > 0.0) sb.params.push_back({"poissonRadius", cp->poissonRadius * sceneToMmScale});
                 sb.params.push_back({"random position x", cp->randomPos.x * sceneToMmScale});

@@ -42,7 +42,8 @@ public:
     void beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale = 1.0f);
 
     void pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusPx = 0.0f,
-                  u32 borderRgba8 = 0, f32 borderWidthPx = 0.0f);
+                  u32 borderRgba8 = 0, f32 borderWidthPx = 0.0f,
+                  bool topOnlyRadius = false, u32 borderTopRgba8 = 0, f32 borderTopWidthPx = 1.0f);
 
     void pushCheckerRect(Vec4f rectPx, Vec4f clipPx, u32 colorARgba8, u32 colorBRgba8,
                          f32 cellPx, f32 radiusPx = 0.0f);
@@ -60,7 +61,7 @@ public:
 
     // Draws an analytic 3D PBR Material Sphere Preview (matches index.html renderBaseMatToCanvas!)
     void pushMaterialSphere(Vec4f rectPx, Vec4f clipPx, const MaterialRecord& mat,
-                            u32 albedoSrv = kInvalidU32);
+                            u32 albedoSrv = kInvalidU32, bool darkPreviewBg = false);
 
     void pushLine(Vec2f p0Px, Vec2f p1Px, Vec4f clipPx, f32 thicknessPx, u32 colorRgba8);
 

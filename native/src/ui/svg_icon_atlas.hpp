@@ -42,8 +42,8 @@ public:
     f32 currentScale() const { return currentScale_; }
     u32 rasterizedCount() const { return rasterizedCount_; }
 
-    // Standalone CPU test helper (verifies Direct2D SVG rasterization without needing DX12 upload)
-    static bool testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPixels);
+    // Standalone CPU test helper (verifies Direct2D SVG/gradient rasterization without needing DX12 upload)
+    static bool testRasterizeIconCpu(IconId id, f32 scale, u32& outNonZeroPixels, u32* outLitRgbPixels = nullptr);
 
 private:
     bool rebuildAtScale(f32 scale);

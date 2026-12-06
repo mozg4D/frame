@@ -98,6 +98,10 @@ u32 YogaUiContext::beginBox(const BoxStyle& style, u32 actionId) {
     if (style.padTop >= 0.0f)    YGNodeStyleSetPadding(n.yg, YGEdgeTop, std::round(style.padTop * scale_));
     if (style.padBottom >= 0.0f) YGNodeStyleSetPadding(n.yg, YGEdgeBottom, std::round(style.padBottom * scale_));
     if (style.gap > 0.0f)  YGNodeStyleSetGap(n.yg, YGGutterAll, std::round(style.gap * scale_));
+    if (style.marginLeft != 0.0f)   YGNodeStyleSetMargin(n.yg, YGEdgeLeft,   std::round(style.marginLeft * scale_));
+    if (style.marginRight != 0.0f)  YGNodeStyleSetMargin(n.yg, YGEdgeRight,  std::round(style.marginRight * scale_));
+    if (style.marginTop != 0.0f)    YGNodeStyleSetMargin(n.yg, YGEdgeTop,    std::round(style.marginTop * scale_));
+    if (style.marginBottom != 0.0f) YGNodeStyleSetMargin(n.yg, YGEdgeBottom, std::round(style.marginBottom * scale_));
 
     const bool absPos = style.posLeftDip >= 0.0f || style.posTopDip >= 0.0f ||
                         style.posRightDip >= 0.0f || style.posBottomDip >= 0.0f;
@@ -254,30 +258,36 @@ void YogaUiContext::emitRecursive(u32 idx, f32 parentX, f32 parentY, Vec4f clipP
         }
     }
 
-    const f32 borderPx = n.style.borderWidth > 0.0f ? std::max(1.0f, std::round(n.style.borderWidth * scale_)) : 0.0f;
+    u32 effBorderCol = n.style.borderColor;
+    f32 effBorderDip = n.style.borderWidth;
+    if (inside && n.style.interactive && n.style.hoverBorderWidth > 0.0f) {
+        effBorderCol = n.style.hoverBorderColor;
+        effBorderDip = n.style.hoverBorderWidth;
+    }
+    const f32 borderPx = effBorderDip > 0.0f ? std::max(1.0f, std::round(effBorderDip * scale_)) : 0.0f;
+    const f32 topBorderPx = std::max(1.0f, std::round(1.0f * scale_));
     if (n.style.hasChecker) {
         renderer_->pushCheckerRect(rect, clipPx, bg != 0 ? bg : palette::kBgDark,
                                    n.style.checkerBColor != 0 ? n.style.checkerBColor : palette::kBgCheckerB,
                                    n.style.checkerCellDip * scale_, n.style.radiusDip * scale_);
     } else if (n.style.textureSrv != kInvalidU32) {
-        renderer_->pushTextureRect(rect, clipPx, n.style.textureSrv, n.style.radiusDip * scale_, n.style.borderColor, borderPx);
-    } else if ((bg & 0xFF000000u) != 0 || borderPx > 0.0f) {
-        renderer_->pushRect(rect, clipPx, bg, n.style.radiusDip * scale_, n.style.borderColor, borderPx);
-    }
-
-    if ((n.style.borderTopColor & 0xFF000000u) != 0) {
-        const f32 tPx = std::max(1.0f, std::round(1.0f * scale_));
-        renderer_->pushRect({rect.x, rect.y, rect.z, rect.y + tPx}, clipPx, n.style.borderTopColor);
+        renderer_->pushTextureRect(rect, clipPx, n.style.textureSrv, n.style.radiusDip * scale_, effBorderCol, borderPx);
+    } else if ((bg & 0xFF000000u) != 0 || borderPx > 0.0f || (n.style.borderTopColor & 0xFF000000u) != 0) {
+        renderer_->pushRect(rect, clipPx, bg, n.style.radiusDip * scale_, effBorderCol, borderPx,
+                            n.style.topOnlyRadius, n.style.borderTopColor, topBorderPx);
     }
 
     if (n.style.hasIcon) {
-        renderer_->pushIcon(n.style.icon, rect, clipPx, n.style.iconOpacity, n.style.iconTint);
+        const u32 iconTint = (inside && n.style.interactive && n.style.hoverIconTint != 0u)
+                                 ? n.style.hoverIconTint
+                                 : n.style.iconTint;
+        renderer_->pushIcon(n.style.icon, rect, clipPx, n.style.iconOpacity, iconTint);
     }
 
     if (n.style.cornerTriangle) {
         // Matches index.html #btnRender::after bottom-right 9x9 triangle (#c5c5c5)
         const f32 pad = std::round(2.0f * scale_);
-        const f32 sz  = std::round(8.0f * scale_);
+        const f32 sz  = std::round(9.0f * scale_);
         const Vec2f p0{rect.z - pad, rect.w - pad};
         const Vec2f p1{rect.z - pad - sz, rect.w - pad};
         const Vec2f p2{rect.z - pad, rect.w - pad - sz};

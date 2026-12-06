@@ -62,9 +62,9 @@ inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     float3 baseSrgb = pow(saturate(baseLin), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
     float chroma = max(baseSrgb.r, max(baseSrgb.g, baseSrgb.b)) - min(baseSrgb.r, min(baseSrgb.g, baseSrgb.b));
     float3 tint = (chroma > 0.08f)
-        ? lerp(float3(0.52f, 0.56f, 0.62f), baseSrgb, 0.68f)
-        : lerp(float3(0.52f, 0.56f, 0.62f), hashColor(inst.entityRaw + 19u), 0.45f);
-    return packRgba8Unorm(float4(tint, 0.72f));
+        ? lerp(float3(0.42f, 0.45f, 0.50f), baseSrgb, 0.68f)
+        : lerp(float3(0.42f, 0.45f, 0.50f), hashColor(inst.entityRaw + 19u), 0.45f);
+    return packRgba8Unorm(float4(tint, 1.0f));
 }
 
 groupshared float4 sLineClip[64];
@@ -79,7 +79,9 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
                      OutputPrimitives<LinePrimOut, 192> outPrims) {
     ByteAddressBuffer counters = ResourceDescriptorHeap[gLinePush.p1];
     uint drawCntOff = (gLinePush.p2 == 0u) ? 0u : 16u;
-    uint totalDraw  = min(counters.Load(drawCntOff), gFrame.counts.y);
+    uint passBase   = (gLinePush.p2 == 0u) ? 0u : min(counters.Load(0), gFrame.counts.y);
+    uint maxAvail   = (passBase < gFrame.counts.y) ? (gFrame.counts.y - passBase) : 0u;
+    uint totalDraw  = min(counters.Load(drawCntOff), maxAvail);
     uint itemIdx    = gid.y * kMeshDispatchDimX + gid.x;
     bool validItem  = (itemIdx < totalDraw);
 
@@ -91,7 +93,7 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
     StructuredBuffer<uint>            meshletVerts = ResourceDescriptorHeap[gFrame.bindless1.x];
     StructuredBuffer<uint>            meshletTris  = ResourceDescriptorHeap[gFrame.bindless1.y];
 
-    DrawMeshlet     dm   = validItem ? drawList[itemIdx] : drawList[0];
+    DrawMeshlet     dm   = validItem ? drawList[passBase + itemIdx] : drawList[0];
     GpuInstanceData inst = instances[dm.instanceIdx];
     GpuMeshDesc     mesh = meshes[inst.meshIndex];
     GpuMeshlet      ml   = meshlets[mesh.meshletBase + dm.localMeshlet];

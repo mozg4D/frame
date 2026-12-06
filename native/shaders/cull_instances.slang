@@ -46,7 +46,7 @@ inline bool isMeshletVisible(GpuInstanceData inst,
     if (!frustumTestSphere(centerRel, worldRad)) return false;
 
     // Exact normal-cone backface culling (conservative sphere bound in perspective, exact parallel ray in ortho)
-    if (closedSolid && uniformPos && ml.coneCutoff < 0.99f) {
+    if ((gPush.lodFlags & 32u) == 0u && closedSolid && uniformPos && ml.coneCutoff < 0.99f) {
         float3 coneAxisWorld = normalize(transformVectorWorld(inst, ml.coneAxis));
         if (isOrthoCamera()) {
             float3 camFwd = normalize(-gFrame.viewCameraRel[2].xyz);
@@ -204,13 +204,14 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
         }
 
         uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
+        uint passBase   = (gPush.passIndex == 0u) ? 0u : min(counters.Load(0), gFrame.counts.y);
         uint waveOff    = WavePrefixSum(survCount);
         uint waveTot    = WaveActiveSum(survCount);
         uint waveBase   = 0u;
         if (WaveIsFirstLane() && waveTot > 0u) {
             counters.InterlockedAdd(drawCntOff, waveTot, waveBase);
         }
-        uint dstBase = WaveReadLaneFirst(waveBase) + waveOff;
+        uint dstBase = passBase + WaveReadLaneFirst(waveBase) + waveOff;
         uint maxDraw = gFrame.counts.y;
 
         RWStructuredBuffer<DrawMeshlet> drawOut = ResourceDescriptorHeap[gPush.drawMeshletsUav];
@@ -285,6 +286,7 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
 
     uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
+    uint passBase   = (gPush.passIndex == 0u) ? 0u : min(counters.Load(0), gFrame.counts.y);
     uint waveOff    = WavePrefixCountBits(visible);
     uint waveTot    = WaveActiveCountBits(visible);
     uint waveBase   = 0u;
@@ -293,7 +295,7 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
     // CRITICAL: WaveReadLaneFirst MUST execute with the exact same active lane mask as WaveIsFirstLane!
     // Executing it inside `if (visible)` reads a non-zero lane (=0) whenever lane 0 is culled, overwriting drawOut[0..k]!
-    uint dstBase = WaveReadLaneFirst(waveBase);
+    uint dstBase = passBase + WaveReadLaneFirst(waveBase);
     if (visible) {
         uint dst = dstBase + waveOff;
         if (dst < gFrame.counts.y) {
@@ -327,7 +329,9 @@ void csFinalizeIndirect() {
     } else {
         // Stage 1: prepare Direct DispatchMesh args (dimX <= 1024, dimY <= 65535 -> up to 67M meshlets!)
         uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
-        uint total      = min(counters.Load(drawCntOff), gFrame.counts.y);
+        uint passBase   = (gPush.passIndex == 0u) ? 0u : min(counters.Load(0), gFrame.counts.y);
+        uint maxAvail   = (passBase < gFrame.counts.y) ? (gFrame.counts.y - passBase) : 0u;
+        uint total      = min(counters.Load(drawCntOff), maxAvail);
         uint dimX = 0u, dimY = 0u, dimZ = 0u;
         if (total > 0u) {
             if (total <= kMeshDispatchDimX) {

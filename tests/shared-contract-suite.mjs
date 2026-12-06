@@ -36,7 +36,7 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     try{const value=await api.call(name,args);evidence.successCalls++;return value;}
     catch(error){evidence.rejectedCalls++;throw error;}
     finally{
-      const ms=performance.now()-at,budgetMs=/^(scene\.(create|open|export|convert|share)|spline\.(replace|rebuild)|mesh\.(retopologize|toSplinePatch))$/.test(name)?60000:5000;
+      const ms=performance.now()-at,budgetMs=/^(scene\.(create|open|export|convert|share)|spline\.(replace|rebuild)|mesh\.toSplinePatch)$/.test(name)?60000:5000;
       evidence.maxMs=Math.max(evidence.maxMs,ms);
       current?.timings.push({name,intent,ms,budgetMs});
       if(ms>budgetMs){evidence.latencyFailures++;current?.latencyFailures.push({name,ms,budgetMs});}

@@ -73,3 +73,22 @@ A single coherent surface/topology pipeline that turns messy, real-world inputs 
   - Zero rendering glitches (depth-occluded splines, crisp overlays at all scales from sub-mm STL to large scenes).
   - Reliable startup/hardware diagnostics across different user GPUs and drivers.
   - Rock-solid selection, deletion, hotkeys, gizmo interaction, Undo/Redo, and `.hash` round-trip reliability.
+
+---
+
+## 5. Deferred Shaders Tab (`Curvature` / `Retopology` & `Quad Patch` / Quad Remesh)
+
+Temporarily removed from the active UI (`#tabShaders` / `#shadersPanel`), WebGPU runtime (`native-surface-curvature`, `native-quad-patch-gpu`, `frame-retopo-kernel`, `frame-surface-wgsl`), and Native UI while core stability and Web/Native parity are hardened. Keep `icons.ICO_SHADERS` / `IconId::TabShaders` and `#frame-shader-progress` (`Compiling shaders...`) intact for re-activation.
+
+### Known Broken Issues Recorded Before Removal
+- **Curvature shader & Retopology (`Extrude` of `Square` with round end fillet):**
+  - Repro scene: `#scene=v1.H4sIAAAAAAAACmNhSL-Ycvsi49dTvBvXXrR-9e67AgMExEa89r3m45K-bc6Jt7fii6rFlt8sNbSa7__hhn1V3IyzzewMf5yLoxWl3qSnJ5S0t4rydrFDdbqkpiWW5pSwMe5tOmtgcm_7mdVPDRd9_vB1jhlUgXw3B4TxP_kAl41sA4uQw_PFzIxMnwwYjNWFvA4fYK9WYGSxX2DCU7OBneHrLGeJBQwMDOwM2_c4Jh_LMfdXVGkWYLy0qYgFal5uYokhG-O32v8cl1fkPHm78JhpublXih2mbQ1NV1c3OJw-yHiChclfg5f5RU2JgoODHFvCMxenTIkfCfwqDQ_Yp7Q18n9juPaaexXIVhaGU7IFd08uzr58e-1x-7ub1TMFoOb-3WD3ul_Hd0_L38DE2nk7mVgYXNO_M_O9eL7kYrhT84rVE61hKtGDjpkhmTX48ro6dZv1mRtEtHY_nQbzCSPYxh1LSmODOa9OXGosWvj8TVE-LEp8asxjVzHJyGR7cM1bsKqUT8pz-q91u9rbzrw-JM7fwyLFwbhmmaCCx4T328sMP1_sZP30kpMRPQweJyWm63vrap07cz45MSXd-_SZk566D5PS00_7e2v76SY-THquo-epoxXo4aeTkJbuf9a7cUOFwiKBrzo8b5pO1LROOtUUUjZty5wjQmV6E8Q6DG7fNFY48PDAuX6BlhWpuqf0z3onpmt6-ug_S3mSlJZ-8hzLJ8vJ3t2nhLy9uoNuzvQ2Dr4hKiTM63PZR-dyUJAvLy-vztkzwry9Pg0nLp05dOLCJZuJc9cqbNQw3D6je-pcVXN71alzD9tu3LLDwtiwf-5aC3P7_SrML8LWLboy6U_Tnzl_vnillV07sufLnBAxu7JzU65sOnNk0pk_NmbJBjtyzp-bOWP6TG6xxykMDFtsP3_XAgeGTnOi0o6bwYtOl_z8rHirSRuWKIN9Agw5mRi4GFLzUhTSMnNyUksYzp4BAQ4HfiRBhZLKglRGVoai_NK8FAZ2hrfp671jQ7bI7Nqy7cv_B1z_YbnAtaKkqDQllYGxatvB1j2JJyxyrhtW9f35bM-HESfc3zgNUhJSBNI8znif9wz10NHQOLX-xBlfnZNnzic3MKiyu6mx6SkwM02RiWhQEXaeebGRPVQ45f1L2YaLDokGDKckvY98yLeqsT7G2D3H8-2SlcVn1dwsD1xhaD3IoJHOFdyvx75x8w0eD8a5pw8UmKf2lt7mtWbX4DWfr_5l661pf7ex8025__z2lztyeueOBGRo8CxpdDjJmDHB8oSAmkLYr_D10rUnry08ZuqZ-9m_ekergV2I3HJHMQXnGY0WC2ybaz9n3WbeuX13bHJ45GFeo7WWpXtS9_Yy97BxNTLucpym4OzA8ExVgleEiVlC3ivZnOPRWidnAV4-EwGGwoRzLIwM5tr_Wb8yMjCwMdx7dz1lZe2VMPbc6RM-Xwn7ncCADD7YMxAF0NV92E9IBxvDHdGXk_6wFsofimDusIvcHI_D5gYCNu9HVYfh4gZMOlV6doq0-sETDkFbg7YdY5nBCFPLzrA7iP9N5Bv9NlnxutqAY9Wv2aAywYWliUWpLAzXODs3CFhMZTxfUh-k1nljOaywQS8k2BgfGS1WEphiyvNo_ocbB5c_ypsEVYlIgK_L51759uZg6m_nWeu63345d5ubazaneMonyz9bRfSsIrJKH7x9be1pw35Ytsvv9hvuiqfvFVRzq6Y0Oh49uDjtE1OrZhr7sq8vslYUS1rP6TGcvsPg4lnHH88P6d6WfMx3ZfopnZgflrcaGUVNND7OnTR_jyZb7JxGk4_83xyYWBY8kpEwYWgsmux3A-gSAKV_fwWOBgAA`
+  - Curvature visualization exhibits erratic angle/band artifacts across rounded extruded caps/fillets, and `Retopology` produces broken/nonsensical quad patch topology on this extruded solid.
+- **Quad Remesh (`Quad Patch`):**
+  - Stage 1 quad-layout extraction frequently fails or produces poor seam/pole placement on general meshes (including clean shapes like rounded extrusions) before Stage 2/3 Bezier fitting.
+
+### UX Requirements When Re-Introducing the Shaders Tab
+1. **Tab icon:** Re-use preserved `icons.ICO_SHADERS` / `IconId::TabShaders`.
+2. **Drag-and-drop preview:** Dragging a shader chip from `#shadersPanel` must center the drag ghost directly under the pointer (`left`/`top` centered on `clientX`/`clientY`, zero offset drift away from the cursor).
+3. **Click-to-apply:** Clicking a shader item while an object is selected in the scene must immediately attach that shader tag to the selected object (in addition to supporting drag-and-drop onto an Objects Browser row).
+4. **Legacy `.hash` tolerance:** While the Shaders tab is removed, `.hash` import/restore must silently ignore any legacy `curvature` or `quad_patch` tags so existing shared scenes load cleanly without errors.

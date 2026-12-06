@@ -71,9 +71,13 @@ PlantPreset parsePlantPreset(std::string_view id);
 PlantParams defaultPlantParams(PlantPreset preset, f64 unitScale = 0.001);
 PlantSeasonColors computePlantSeason(PlantPreset preset, f64 dayOfYear);
 
-// Generates self-contained procedural RGBA PNG bytes (256x256, 100% WASM-clean)
-// for bark wood grain (opaque) and alpha-cutout foliage cluster cards (binary alpha).
+std::string     computePlantFoliageKey(const PlantParams& params);
+
+// Generates self-contained procedural RGBA PNG bytes (100% WASM-clean) matching index.html FramePlants:
+// 192x192 tileable bark albedo + tangent-space normal map, and 384x384 (or 768x768 staged) cutout foliage atlas.
 std::vector<u8> generateProceduralBarkPng(PlantPreset preset);
+std::vector<u8> generateProceduralBarkNormalPng(PlantPreset preset);
+std::vector<u8> generateProceduralFoliagePng(const PlantParams& params);
 std::vector<u8> generateProceduralFoliagePng(PlantPreset preset, f64 dayOfYear);
 
 // Generates procedural woody sleeve trunk/branches (material slot 0 = bark) + curved foliage cards

@@ -41,19 +41,27 @@ struct BoxStyle {
     f32     posTopDip    = -1.0f;
     f32     posRightDip  = -1.0f;
     f32     posBottomDip = -1.0f;
+    f32     marginLeft   = 0.0f;
+    f32     marginRight  = 0.0f;
+    f32     marginTop    = 0.0f;
+    f32     marginBottom = 0.0f;
 
-    u32     bgColor        = 0;
-    u32     hoverBgColor   = 0;
-    u32     borderColor    = 0;
-    u32     borderTopColor = 0; // Optional 1px top inset accent (Frame active tab)
-    f32     borderWidth    = 0.0f;
-    f32     radiusDip      = 0.0f;
-    u32     textureSrv     = kInvalidU32; // Optional bindless texture swatch
+    u32     bgColor          = 0;
+    u32     hoverBgColor     = 0;
+    u32     borderColor      = 0;
+    u32     hoverBorderColor = 0;
+    f32     hoverBorderWidth = 0.0f;
+    u32     borderTopColor   = 0; // Optional 1px top inset accent (Frame active tab)
+    f32     borderWidth      = 0.0f;
+    f32     radiusDip        = 0.0f;
+    bool    topOnlyRadius    = false;
+    u32     textureSrv       = kInvalidU32; // Optional bindless texture swatch
 
     bool    hasIcon        = false;
     IconId  icon           = IconId::NewFile;
     f32     iconOpacity    = 1.0f;
     u32     iconTint       = 0xFFFFFFFFu;
+    u32     hoverIconTint  = 0;
     bool    cornerTriangle = false; // #btnRender::after bottom-right triangle
 
     bool    hasChecker     = false;
@@ -94,7 +102,7 @@ public:
     void addText(std::string text, FontKind font, f32 fontSizeDip, u32 colorRgba8);
 
     // Compact HTML Frame attribute/text button helper
-    u32 addButton(std::string label, u32 actionId, bool active = false, f32 fontSizeDip = 13.0f, f32 padXDip = 5.0f, f32 padYDip = 2.0f);
+    u32 addButton(std::string label, u32 actionId, bool active = false, f32 fontSizeDip = 14.0f, f32 padXDip = 5.0f, f32 padYDip = 2.0f);
 
     // Exact HTML .tbtn / .tabbtn / .obj-lib-item crisp SVG icon button
     u32 addIconButton(IconId icon, u32 actionId, bool active = false,

@@ -769,7 +769,7 @@ async function registerCamTests({test,assert,ROOT}) {
     const ys=Array.from({length:8},(_,i)=>P.layerY(i,o));finite(ys);near(ys[0],.3);near(ys[1],.75);near(ys[7],2.55);
     for(let i=2;i<ys.length;i++)near(ys[i]-ys[i-1],.3);
     assert.deepEqual(ys,Array.from({length:8},(_,i)=>P.layerY(i,o)));assert.deepEqual(params,before);
-    assert.deepEqual(P.BUILD_BOUNDS,{min:[-500,0,-500],max:[500,1000,500]});
+    assert.deepEqual(P.BUILD_BOUNDS,{min:[0,0,0],max:[1000,1000,1000]});
   });
   test('3d-printer / invalid slice settings reject before replacing a completed job',()=>{
     let snapshot;const context={scene:{capture:()=>snapshot}},slicer=new P.LDISlicer(context),old={state:'complete',result:{resources:[{destroy(){throw Error('Prior output was disposed before validation');}}]}};

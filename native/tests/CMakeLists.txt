@@ -108,7 +108,8 @@ set(FRAME_CPU_SUITES
     FullCoreGeneratorsTagsDocAndFrameAi FullCoreModelingToolsAndExtraIo
     RealWebCoreHashFixtures Stage38CoreCompleteness Stage39HtmlUiParity
     Stage310FullCoreParity Stage311CoreFidelityAndPerf
-    NavigationHoverAndDeterminism QaParityAndRegressions CoreCoverageCombinations SurfaceCoverage)
+    NavigationHoverAndDeterminism QaParityAndRegressions Wave2CoreParity Wave3RenderAndNavParity
+    Wave4GizmoInputMenusParity Wave5UiIconsMaterialParity CoreCoverageCombinations SurfaceCoverage)
 foreach(suite IN LISTS FRAME_CPU_SUITES)
     add_test(NAME "native.cpu.${suite}" COMMAND frame_core_tests
         "--suite=${suite}" "--repo-root=${FRAME_TEST_REPO_ROOT}")

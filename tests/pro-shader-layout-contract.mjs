@@ -602,7 +602,7 @@ function verify(db) {
     for (const file of db.files('native/src/').filter(f => /^native\/src\/(render|ui)\/.*\.cpp$/.test(f))) {
       for (const call of [...calls(db, file, 'SetComputeRootConstantBufferView'), ...calls(db, file, 'SetGraphicsRootConstantBufferView')]) {
         assert.equal(+call.args[0], root.parameter, `${call.ref}: FrameConstants bound to wrong root index`);
-        insist(/^(?:cbAlloc\.gpu|cbMoving\.gpu|visBuf\.lastFrameConstantsGpu\(\))$/.test(call.args[1]), `${call.ref}: unmodeled frame CBV source`);
+        insist(/^(?:cbAlloc\.gpu|cbMoving\.gpu|visBuf\.lastFrameConstantsGpu\(\)|lastFrameConstantsGpu_)$/.test(call.args[1]), `${call.ref}: unmodeled frame CBV source`);
         ++cbvs;
       }
     }

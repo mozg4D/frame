@@ -811,6 +811,30 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
 // Advanced Frame Core Polygon Tools
 // =============================================================================
 
+bool hasBoundaryHole(const CanonicalMesh& mesh) {
+    if (mesh.indices.size() < 3) return false;
+    const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
+    const size_t triCount = mesh.indices.size() / 3;
+    std::unordered_map<EdgeKey, u32, EdgeKeyHash> edgeTriCount;
+    edgeTriCount.reserve(triCount * 2);
+    for (size_t t = 0; t < triCount; ++t) {
+        const u32 lv[3] = {
+            topo.vertToLogical[mesh.indices[t * 3 + 0]],
+            topo.vertToLogical[mesh.indices[t * 3 + 1]],
+            topo.vertToLogical[mesh.indices[t * 3 + 2]]
+        };
+        for (int e = 0; e < 3; ++e) {
+            const u32 u = lv[e], v = lv[(e + 1) % 3];
+            if (u != v) ++edgeTriCount[EdgeKey::make(u, v)];
+        }
+    }
+    for (const auto& [ek, cnt] : edgeTriCount) {
+        (void)ek;
+        if (cnt == 1u) return true;
+    }
+    return false;
+}
+
 u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge) {
     if (mesh.indices.size() < 3) return 0;
     const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);

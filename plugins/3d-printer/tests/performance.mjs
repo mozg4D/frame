@@ -4,7 +4,7 @@ for(let i=0;i<sides;i++){const a=i*Math.PI*2/sides;vertices.push(40*Math.cos(a),
 for(let i=0;i<sides;i++){const a=2+i*2,b=2+(i+1)%sides*2;indices.push(0,b,a,1,a+1,b+1,a,b,b+1,a,b+1,a+1);}
 await runReport('printer-performance',async page=>{
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},report={checks,timings};
- try{const printer=await call('plugins.create',{plugin:'3d-printer'}),mesh=await call('mesh.create',{vertices,indices,name:'4000-layer persistent GPU LDI benchmark'});await call('scene.update',{id:printer.hash,params:{'Line width':2,'Layer height':.25,'Initial layer height':.25}});const command=(operation,args={})=>call('plugins.command',{id:printer.hash,operation,args});
+ try{const printer=await call('plugins.create',{plugin:'3d-printer'}),mesh=await call('mesh.create',{vertices,indices,name:'4000-layer persistent GPU LDI benchmark'});await call('transform.apply',{ids:[printer.hash],position:[-500,0,-500]});await call('scene.update',{id:printer.hash,params:{'Line width':2,'Layer height':.25,'Initial layer height':.25}});const command=(operation,args={})=>call('plugins.command',{id:printer.hash,operation,args});
   const slice=async()=>{const start=performance.now();await command('slice');const s=await waitForSlice(call,printer.hash);if(s.state!=='complete')throw Error(JSON.stringify(s));return {...s,wallMs:performance.now()-start};};
   report.cold=await slice();check('4000 layers build both complete LDIs within 2 seconds',report.cold.result.lastLayer===4000&&report.cold.result.axes.length===2&&report.cold.wallMs<2000,report.cold);report.warm=[];for(let i=0;i<3;i++){const s=await slice();report.warm.push({ms:s.ms,wallMs:s.wallMs});}check('warm all-layer builds complete within one second',report.warm.every(s=>s.wallMs<1000),report.warm);
   const r=report.cold.result;check('bounded GPU storage and metadata-only runtime readback',r.peakGPUBytes<128*1024*1024&&r.metadataReadBytes===56,{peakGPUBytes:r.peakGPUBytes,retainedGPUBytes:r.retainedGPUBytes,metadataReadBytes:r.metadataReadBytes});check('cooperative source visits stay bounded below emitted sample events',r.triangleVisits>0&&r.triangleVisits<r.rawEvents,sides);
@@ -25,7 +25,7 @@ await runReport('printer-performance',async page=>{
   const points=clipped.segments.flatMap(segment=>[segment.a,segment.b]);
   check('The zero-offset perimeter reaches all four sides of the build footprint',points.length>0&&[0,2].every(axis=>{
    const values=points.map(point=>point[axis]);
-   return Math.abs(Math.min(...values)+500)<.01&&Math.abs(Math.max(...values)-500)<.01;
+   return Math.abs(Math.min(...values))<.01&&Math.abs(Math.max(...values)-1000)<.01;
   }),clipped);
   // Sixteen disjoint columns give each of the 4,000 layers sixteen real loops.
   await call('scene.delete',{ids:[bedBox.hash]});

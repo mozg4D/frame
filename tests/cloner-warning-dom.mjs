@@ -72,11 +72,6 @@ for(const blocked of [{reject:true},{capacity:true},{stale:true},{otherError:tru
  type(input,7);key(input,'Escape');await turn();assert.equal(f.stat.attempts.length,1);
 }
 assert.equal((html.match(/frameClonerApplyDraft\(/g)||[]).length,2,'Only numeric Attributes call the UI gate');
-const notices=new Function(part('function frameCurvatureLimitText(','let frameCurvatureAttributeNotice=')+
- '\nreturn frameCurvatureNoticeText;')();
-for(const reason of ['triangle-limit','vertex-limit','occurrence-limit','fit-limit','color-budget','occurrence-unsupported','compact-material','compact-pipeline','mesh-unavailable'])assert.equal(notices(reason),'');
-assert.equal(notices('fit-failed'),'Curvature could not fit this surface');
-assert.equal(notices('patch-seams-unavailable'),'Spline Patch seam data is unavailable');
 const renderer=new Function('notice',`
  const section={dataset:{},querySelector:()=>notice},frameViewElement=()=>section,canvas={dataset:{}},viewIndex=0;
  ${part('function frameReplicaViewportStale','function prepareOrderedReplicaFrame')}
@@ -91,15 +86,4 @@ const blank={hidden:true,textContent:'',dataset:{}},q=renderer(blank);
 q.error(Object.assign(new RangeError('GPU replica frame capacity'),{frameReplicaCapacity:true}));assert.equal(blank.hidden,true);
 q.error(new RangeError('unexpected range'));assert.equal(blank.hidden,false);assert.match(blank.textContent,/unexpected range/);
 q.error(null);assert.equal(blank.hidden,true);
-const engineCase=new Function('p','budget','retained',`
- const frameCurvatureQuietReasons=new Set(['triangle-limit','vertex-limit','occurrence-limit','fit-limit','color-budget']),
-  bendAdmission=(hash,mode)=>{if(hash!=='o'||mode!=='Surface Prediction')throw Error('Unexpected target');return p;},
-  bendColorBytes=budget,bendColorBudget=100,bendStates=new Map([['o',retained]]);
- ${part('function bendModeFits(','function bendGroupSummary(')}
- return bendModeFits('o','Surface Prediction');
-`);
-assert.equal(engineCase({reason:'vertex-limit'},0,{}),false);
-assert.equal(engineCase({reason:'patch-seams-unavailable'},0,{}),true);
-assert.equal(engineCase({group:true,bytes:40},90,{groupPlan:{bytes:29}}),false);
-assert.equal(engineCase({group:true,bytes:40},90,{groupPlan:{bytes:30}}),true);
-console.log('Quiet capacity: staged numeric DOM model, no warning below/at/above 10M, no attempt/history on real refusal; quiet renderer leaves stale guard, and Curvature preserves noncapacity errors.');
+console.log('Quiet capacity: staged numeric DOM model, no warning below/at/above 10M, no attempt/history on real refusal; quiet renderer leaves stale guard.');

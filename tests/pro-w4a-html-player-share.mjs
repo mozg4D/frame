@@ -825,8 +825,7 @@ async function installPreflight() {
   const FramePlugins = {owner: () => null, referenceField: () => false, prepareAuthoring: async () => {}};
   const {FrameAuthorData, FrameParameters} = authorRuntime({definitions: model.definitions, FramePlugins});
   const source = [
-    section('const curvatureModes='),
-    section('function frameNormalizeCurvatureParams(', 'const materials ='),
+    section('const tagDefinitions =', 'const materials ='),
     section('const FrameDocumentation=', 'const FrameUVWindow='),
     section('function frameValidatePatchUV(', 'function frameAuthoring('),
     section('function frameValidateMorphKeys(', 'function frameUIMaterialSlots('),

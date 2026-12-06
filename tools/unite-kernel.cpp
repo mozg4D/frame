@@ -169,12 +169,11 @@ struct Tree {
         return false;
     }
 };
-#include "unite-planes.h"
 // stats: retained, duplicates, degenerate, open edges, multi edges, orientation
 // conflicts, patches, closed patches, cavity patches, changed winding, nested
 // comparisons, discarded sub-cell solid clusters and discarded input triangles.
 API int prepare(V* soup,U n,U* levels,U* stats,U resolution,double* cellSize) {
-        unite_planes::supports.clear();*cellSize=0;
+        *cellSize=0;
         Vertices vt(n/2+8);std::vector<F> faces,keys;faces.reserve(n);keys.reserve(n);
         std::vector<U> seen(capacity(size_t(n)*2+1),none);
         for(U i=0;i<n;++i){
@@ -287,7 +286,6 @@ API int prepare(V* soup,U n,U* levels,U* stats,U resolution,double* cellSize) {
             }
             stats[0]=kept;
         }
-        unite_planes::propose(soup,stats[0],inputBounds.lo,*cellSize);
         return 0;
 }
 
@@ -429,10 +427,6 @@ API void surface_counts(Surface* s,U* stats){
 API void perimeter_counts(const Surface* s,U* p){
     p[0]=s->perimeterPatches;p[1]=s->perimeterHoles;p[2]=s->perimeterCells;p[3]=s->perimeterInterior;p[4]=s->perimeterRimSkipped;
 }
-#include "unite-perimeter.h"
-#include "unite-box-outlines.h"
-#include "unite-facets.h"
-#include "unite-field-outlines.h"
 #include "unite-contour.h"
 static int regular_grid(Surface* s,const int16_t* field,int nx,int ny,int nz,int firstX,int firstY,int firstZ,const Axes& axes){
     const int plane=nx*ny;
@@ -469,4 +463,3 @@ API int contour_slab(Surface* s,const int16_t* field,int nx,int ny,int nz,int fi
 
 #include "unite-field.h"
 #include "unite-quality.h"
-#include "unite-rims.h"

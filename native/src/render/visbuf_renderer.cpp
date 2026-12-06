@@ -143,6 +143,7 @@ void ViewportTargets::destroy(gpu::Dx12Context& ctx) {
         ctx.dsvHeap().free(depthRoDsv);
         depthRoDsv = kInvalidU32;
     }
+    ctx.destroyTexture(wireDepthBuf);
     ctx.destroyTexture(hizTex);
     ctx.destroyTexture(colorTex);
     ctx.destroyTexture(motionTex);
@@ -202,6 +203,23 @@ void ViewportTargets::ensureBgCacheTargets(gpu::Dx12Context& ctx) {
     bgCacheVis = ctx.createTexture2D(
         width, height, DXGI_FORMAT_R32G32_UINT, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"BgCacheVis");
     bgCacheValid = false;
+}
+
+void ViewportTargets::ensureWireDepthTarget(gpu::Dx12Context& ctx) {
+    if (width == 0 || height == 0) return;
+    if (wireDepthBuf.valid()) return;
+    auto* dev = ctx.device();
+    D3D12_CLEAR_VALUE depthClear{};
+    depthClear.Format               = DXGI_FORMAT_D32_FLOAT;
+    depthClear.DepthStencil.Depth   = 0.0f;
+    depthClear.DepthStencil.Stencil = 0;
+    wireDepthBuf = ctx.createTexture2D(
+        width, height, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1, &depthClear, L"WireDepthBuf");
+    wireDepthBuf.dsvIndex = ctx.dsvHeap().allocate();
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
+    dsv.Format        = DXGI_FORMAT_D32_FLOAT;
+    dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    dev->CreateDepthStencilView(wireDepthBuf.resource.Get(), &dsv, ctx.dsvHeap().cpu(wireDepthBuf.dsvIndex));
 }
 
 void ViewportTargets::resize(gpu::Dx12Context& ctx, u32 w, u32 h) {
@@ -525,14 +543,23 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
         lineDesc.DSVFormat               = DXGI_FORMAT_UNKNOWN;
         lineDesc.SampleDesc              = {1, 0};
 
+        // Solid+Isoparms classified cage overlay (uses SRV VisBuf+Depth certification inside PS -> zero Z-bias!)
+        auto isoStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC isoStreamDesc{sizeof(isoStream), &isoStream};
+        DX_CHECK(dev->CreatePipelineState(&isoStreamDesc, IID_PPV_ARGS(&psoLineMeshSolidIso_)));
+        psoLineMeshSolidIso_->SetName(L"PsoLineMeshSolidIso");
+
+        // Pure Wireframe / Pure Isoparms: opaque Reverse-Z depth-tested edges for deterministic closer-edge-wins (ZERO wave-order flicker!)
+        lineDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+        lineDesc.DepthStencilState.DepthEnable          = TRUE;
+        lineDesc.DepthStencilState.DepthWriteMask       = D3D12_DEPTH_WRITE_MASK_ALL;
+        lineDesc.DepthStencilState.DepthFunc            = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        lineDesc.DSVFormat                              = DXGI_FORMAT_D32_FLOAT;
+
         auto lineStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
         D3D12_PIPELINE_STATE_STREAM_DESC lineStreamDesc{sizeof(lineStream), &lineStream};
         DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoLineMeshSeeThrough_)));
         psoLineMeshSeeThrough_->SetName(L"PsoLineMeshSeeThrough");
-
-        // Solid+Isoparms classified cage overlay (uses SRV VisBuf+Depth certification inside PS -> zero Z-bias!)
-        DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoLineMeshSolidIso_)));
-        psoLineMeshSolidIso_->SetName(L"PsoLineMeshSolidIso");
     }
 
     // 6. 3D Depth-Tested World Line-List PSO (for dangling SplinePatch spans & 3D editable cages)
@@ -1430,10 +1457,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     const bool doTransLayer    = hasInstances && !skipShadingAndBlit && sceneHasActiveTransparent_ &&
                                  (mode == ShadingMode::Solid || mode == ShadingMode::SolidWire || mode == ShadingMode::SolidIsoparms);
     const u32  opaqueFilter    = doTransLayer ? 1u : 0u;
+    const bool disableBgForClassified = sceneHasClassifiedEdges_ &&
+                                          (mode == ShadingMode::SolidIsoparms || mode == ShadingMode::SolidWire);
     const bool useBgCapture    = hasInstances && (opts.transformCacheMode == TransformCacheMode::CaptureStationary) &&
-                                 !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso;
+                                 !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso && !disableBgForClassified;
     const bool useBgReuse      = hasInstances && (opts.transformCacheMode == TransformCacheMode::ReuseStationary) &&
-                                 targets.bgCacheValid && !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso;
+                                 targets.bgCacheValid && !doTransLayer && !skipShadingAndBlit && !isPureWireOrIso && !disableBgForClassified;
 
     // Disable Hi-Z occlusion culling in Pure Wire/Isoparms (so back edges draw see-through!) & stationary reuse pass
     const bool effectiveHiZ = hasInstances && enableHiZ && !isPureWireOrIso && !useBgReuse;
@@ -1571,7 +1600,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     cullPush.stageIndex      = 0u;
     cullPush.maxOccluded     = kMaxOccludedList;
     cullPush.maxLargeItems   = kMaxLargeItems;
-    cullPush.lodFlags        = enableAutoLod ? 1u : 0u;
+    cullPush.lodFlags        = isPureWireOrIso ? (2u | 32u) : (enableAutoLod ? 1u : 0u);
 
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(targets.width), static_cast<f32>(targets.height), 0.0f, 1.0f};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(targets.width), static_cast<LONG>(targets.height)};
@@ -1689,6 +1718,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     bool countersCopied = false;
     bool colorInRtv     = false;
     bool depthInReadOnly = false;
+    D3D12_CPU_DESCRIPTOR_HANDLE wireDepthDsv{};
 
     // Helper: Draws exact HTML perspective XZ [-1,1]m guide grid + positive 1m RGB axes (depth-tested when surface is visible).
     // Expects colorTex in UAV/RTV (`colorInRtv`) and depthBuf in SHADER_RESOURCE; restores depthBuf to SHADER_RESOURCE.
@@ -1706,7 +1736,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         gpu::Dx12Context::emitBarriers(cmd, {&pgPre, 1}, {});
         cmd->CopyBufferRegion(perspGuidesBuf_.resource.Get(), 0, ul.resource, ul.offset, bytes);
 
-        const bool useGuideDepth = !isPureWireOrIso && (mode != ShadingMode::Off);
+        const bool useSolidDepth = !isPureWireOrIso && (mode != ShadingMode::Off);
+        const bool useGuideDepth = useSolidDepth || isPureWireOrIso;
         std::vector<D3D12_TEXTURE_BARRIER> tBars;
         if (!colorInRtv) {
             tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
@@ -1716,7 +1747,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET));
             colorInRtv = true;
         }
-        if (useGuideDepth) {
+        if (useSolidDepth) {
             tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
                 targets.depthBuf.resource.Get(),
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
@@ -1729,19 +1760,20 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(cmd, {&pgPost, 1}, tBars);
 
+        const D3D12_CPU_DESCRIPTOR_HANDLE* guideDsv = isPureWireOrIso ? &wireDepthDsv : (useSolidDepth ? &dsvRo : nullptr);
         cmd->RSSetViewports(1, &vp);
         cmd->RSSetScissorRects(1, &scissor);
-        cmd->OMSetRenderTargets(1, &colorRtv, FALSE, useGuideDepth ? &dsvRo : nullptr);
+        cmd->OMSetRenderTargets(1, &colorRtv, FALSE, guideDsv);
         cmd->SetPipelineState(useGuideDepth ? psoWorldLinesDepth_.Get() : psoWorldLinesNoDepth_.Get());
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
         WorldLinePushConstants wlPush{perspGuidesBuf_.srvIndex, 18u, 0u, 0u};
         cmd->SetGraphicsRoot32BitConstants(0, sizeof(wlPush) / 4, &wlPush, 0);
         cmd->DrawInstanced(18u, 1u, 0u, 0u);
 
-        if (useGuideDepth) {
+        if (useSolidDepth) {
             auto dBack = gpu::Dx12Context::makeTextureBarrier(
                 targets.depthBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING,
                 D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                 D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
             gpu::Dx12Context::emitBarriers(cmd, {}, {&dBack, 1});
@@ -1754,9 +1786,9 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             gpu::Dx12Context::makeTextureBarrier(targets.bgCacheColor.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
             gpu::Dx12Context::makeTextureBarrier(targets.bgCacheDepth.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
             gpu::Dx12Context::makeTextureBarrier(targets.bgCacheVis.resource.Get(),   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
-            gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,   D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_DEST),
-            gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,   D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_COPY_DEST),
-            gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),       D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,   D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_DEST),
+            gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RENDER_TARGET,       D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_RENDER_TARGET,       D3D12_BARRIER_LAYOUT_COPY_DEST),
+            gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),     D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_COPY_DEST),
+            gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),       D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RENDER_TARGET,       D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_LAYOUT_RENDER_TARGET,       D3D12_BARRIER_LAYOUT_COPY_DEST),
         };
         gpu::Dx12Context::emitBarriers(cmd, {}, preCopy);
         cmd->CopyResource(targets.colorTex.resource.Get(), targets.bgCacheColor.resource.Get());
@@ -1840,9 +1872,9 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         // 7. Single-Pass Visibility Buffer Shading + Motion Vectors + World Grid
         if (!skipShadingAndBlit) {
             D3D12_TEXTURE_BARRIER preShade[4]{
-                gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-                gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-                gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(), D3D12_BARRIER_SYNC_ALL,           D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+                gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                gpu::Dx12Context::makeTextureBarrier(targets.colorTex.resource.Get(), D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
                 gpu::Dx12Context::makeTextureBarrier(targets.motionTex.resource.Get(),D3D12_BARRIER_SYNC_ALL,           D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
             };
             gpu::Dx12Context::emitBarriers(cmd, {}, preShade);
@@ -1896,8 +1928,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cmd->SetComputeRootConstantBufferView(1, cbMoving.gpu);
 
                 D3D12_TEXTURE_BARRIER preM2[2]{
-                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
                 };
                 gpu::Dx12Context::emitBarriers(cmd, {}, preM2);
                 cmd->SetPipelineState(psoVisBufShade_.Get());
@@ -1906,6 +1938,11 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             }
 
             // 7.0 Exact HTML Perspective XZ [-1,1]m guide grid + positive 1m RGB axes (before surface lines, WBOIT & spline cages!)
+            if (isPureWireOrIso) {
+                targets.ensureWireDepthTarget(*ctx_);
+                wireDepthDsv = ctx_->dsvHeap().cpu(targets.wireDepthBuf.dsvIndex);
+                cmd->ClearDepthStencilView(wireDepthDsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+            }
             emitPerspectiveGuides();
 
             // 7a. Native 1px Hardware Line-List Pass (Pure See-Through Wire/Isoparms OR Solid+Classified Cage Isoparms/Wire!)
@@ -1924,7 +1961,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
 
                 cmd->RSSetViewports(1, &vp);
                 cmd->RSSetScissorRects(1, &scissor);
-                cmd->OMSetRenderTargets(1, &colorRtv, FALSE, nullptr);
+                cmd->OMSetRenderTargets(1, &colorRtv, FALSE, isPureWireOrIso ? &wireDepthDsv : nullptr);
                 cmd->SetPipelineState(isPureWireOrIso ? psoLineMeshSeeThrough_.Get() : psoLineMeshSolidIso_.Get());
 
                 const u32 lineFlags =
@@ -1974,7 +2011,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_TEXTURE_BARRIER preWboit[3]{
                     gpu::Dx12Context::makeTextureBarrier(targets.wboitAccum.resource.Get(),  D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
                     gpu::Dx12Context::makeTextureBarrier(targets.wboitReveal.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
-                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(),    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ),
                 };
                 gpu::Dx12Context::emitBarriers(cmd, {}, preWboit);
 
@@ -2032,8 +2069,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 16u, nullptr, 0);
 
                 D3D12_TEXTURE_BARRIER postGlassPick[2]{
-                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
-                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+                    gpu::Dx12Context::makeTextureBarrier(targets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
                 };
                 gpu::Dx12Context::emitBarriers(cmd, {}, postGlassPick);
             }
@@ -2079,12 +2116,15 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                     D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_RENDER_TARGET));
                 colorInRtv = true;
             }
-            tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
-                targets.depthBuf.resource.Get(),
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
-                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ));
-            depthInReadOnly = true;
+            const bool useSolidWorldDepth = !isPureWireOrIso && (mode != ShadingMode::Off);
+            if (useSolidWorldDepth) {
+                tBars.push_back(gpu::Dx12Context::makeTextureBarrier(
+                    targets.depthBuf.resource.Get(),
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ));
+                depthInReadOnly = true;
+            }
 
             auto wlPost = gpu::Dx12Context::makeBufferBarrier(
                 worldLinesBuf_.resource.Get(),
@@ -2092,10 +2132,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
             gpu::Dx12Context::emitBarriers(cmd, {&wlPost, 1}, tBars);
 
+            const D3D12_CPU_DESCRIPTOR_HANDLE* wlDsv =
+                isPureWireOrIso ? &wireDepthDsv : (useSolidWorldDepth ? &dsvRo : nullptr);
             cmd->RSSetViewports(1, &vp);
             cmd->RSSetScissorRects(1, &scissor);
-            cmd->OMSetRenderTargets(1, &colorRtv, FALSE, &dsvRo);
-            cmd->SetPipelineState(psoWorldLinesDepth_.Get());
+            cmd->OMSetRenderTargets(1, &colorRtv, FALSE, wlDsv);
+            cmd->SetPipelineState((mode == ShadingMode::Off) ? psoWorldLinesNoDepth_.Get() : psoWorldLinesDepth_.Get());
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
             WorldLinePushConstants wlPush{worldLinesBuf_.srvIndex, lvCount, 0u, 0u};
             cmd->SetGraphicsRoot32BitConstants(0, sizeof(wlPush) / 4, &wlPush, 0);
@@ -2146,12 +2188,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                     colorInRtv ? D3D12_BARRIER_LAYOUT_RENDER_TARGET : D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE),
                 gpu::Dx12Context::makeTextureBarrier(
                     targets.visBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
                     D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
                     D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
                 gpu::Dx12Context::makeTextureBarrier(
                     targets.depthBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
                     D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
                     D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
                 gpu::Dx12Context::makeTextureBarrier(
@@ -2165,12 +2207,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             D3D12_TEXTURE_BARRIER postPick[2]{
                 gpu::Dx12Context::makeTextureBarrier(
                     targets.visBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
                     D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET,
                     D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET),
                 gpu::Dx12Context::makeTextureBarrier(
                     targets.depthBuf.resource.Get(),
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
                     D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
                     D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE),
             };

@@ -16,6 +16,9 @@
 #include "scene/morph_physics.hpp"
 #include "scene/scene_data.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <functional>
 #include <span>
 #include <string>
@@ -156,6 +159,7 @@ struct SymmetryParams {
     f64  offset        = 0.0;   // Plane offset along primary axis in local space
     bool weld          = false; // Snap/weld centerline seam vertices on symmetry plane
     f64  weldTolerance = 1e-3;
+    bool morphSymmetry = true;
 };
 
 enum class ClonerMode : u8 {
@@ -183,6 +187,9 @@ struct ClonerParams {
     Vec3d      randomScale{};            // Random scale % amplitude (0..100)
     bool       uniformScale        = true;
     u32        seed                = 1;
+    f64        splineStep          = 0.1;  // Spline target step spacing (scene units; 100mm default)
+    f64        splineOffset        = 0.0;  // Spline target start offset (scene units)
+    bool       splineAlignTangent  = false;// Spline target align: false=parallel, true=tangent
 };
 
 enum class LightKind : u8 {
@@ -191,12 +198,45 @@ enum class LightKind : u8 {
 };
 
 struct LightParams {
-    LightKind kind       = LightKind::Directional;
+    LightKind kind         = LightKind::Directional;
     Vec3f     color{1.0f, 0.97f, 0.93f};
-    f32       intensity  = 2.5f;
-    f32       radius     = 0.45f; // Soft shadow angular/sphere radius
-    bool      showHelper = true;  // Dual Light visibility: independent 3D helper vs kEntityEnabled illumination
+    f32       intensity    = 2.5f;
+    f32       radius       = 0.45f; // Soft shadow angular/sphere radius
+    bool      showHelper   = true;  // Dual Light visibility: independent 3D helper vs kEntityEnabled illumination
+    f32       temperatureK = 6500.0f;
 };
+
+// Canonical index.html:35453 Kelvin <-> Linear RGB helpers shared by Light UI and HASH I/O
+inline Vec3f kelvinToLinearRgb(f64 kelvin) {
+    const f64 k = std::clamp(kelvin, 1000.0, 40000.0);
+    const f64 t = k / 100.0;
+    const f64 r = (t <= 66.0) ? 255.0 : 329.6987 * std::pow(t - 60.0, -0.1332048);
+    const f64 g = (t <= 66.0) ? (99.4708 * std::log(t) - 161.1196) : (288.1222 * std::pow(t - 60.0, -0.0755148));
+    const f64 b = (t >= 66.0) ? 255.0 : (t <= 19.0 ? 0.0 : (138.5177 * std::log(t - 10.0) - 305.0448));
+    const f64 norm[3] = {1.0, 0.9923379987829931, 0.9577215677125558};
+    const f64 raw[3]  = {r, g, b};
+    f64 lin[3]{};
+    f64 peak = 1e-6;
+    for (int i = 0; i < 3; ++i) {
+        lin[i] = std::pow(std::clamp(raw[i], 0.0, 255.0) / 255.0, 2.2) / norm[i];
+        peak = std::max(peak, lin[i]);
+    }
+    return {static_cast<f32>(lin[0] / peak), static_cast<f32>(lin[1] / peak), static_cast<f32>(lin[2] / peak)};
+}
+
+inline f64 linearRgbToKelvin(Vec3f rgb) {
+    const f32 mx = std::max({rgb.x, rgb.y, rgb.z, 1e-5f});
+    const Vec3f norm{rgb.x / mx, rgb.y / mx, rgb.z / mx};
+    f64 bestK = 6500.0;
+    f64 bestErr = 1e30;
+    for (f64 k = 1800.0; k <= 15000.0; k += 100.0) {
+        const Vec3f c = kelvinToLinearRgb(k);
+        const f64 dr = c.x - norm.x, dg = c.y - norm.y, db = c.z - norm.z;
+        const f64 err = dr * dr + dg * dg + db * db;
+        if (err < bestErr) { bestErr = err; bestK = k; }
+    }
+    return bestK;
+}
 
 // 48-byte GPU Scene Light record matching shaders/common.slang GpuSceneLight
 struct alignas(16) GpuSceneLight {
@@ -709,7 +749,9 @@ public:
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true);
     bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false);
     bool                  rescaleSelectedOrScene(f64 factor, bool recordUndo = true);
-    bool                  autoPivotSelected(bool recordUndo = true);
+    bool                  autoPivotSelected(bool recordUndo = true,
+                                            const Vec3d* cameraEyeWorld = nullptr,
+                                            std::span<const CanonicalMesh> meshes = {});
     std::vector<EntityId> bakeGeneratorToEntities(EntityId genId, bool recordUndo = true);
 
     EntitySnapshot snapshotEntity(EntityId id) const;
@@ -728,6 +770,7 @@ public:
     bool isDefaultMaterial(u32 materialId) const {
         return materialId == 0u && !materials_.empty() && materials_[0].name == "Default";
     }
+    u32  ensureDefaultMaterial();
     u32  addTextureAsset(TextureAssetRecord asset);
     u32  findTextureAssetByGuid(Guid128 guid) const;
     u32  addMaterial(MaterialRecord mat);
@@ -941,6 +984,7 @@ private:
         u32                 foliageMatId     = kInvalidU32;
         plants::PlantPreset lastPreset       = plants::PlantPreset::Oak;
         i32                 lastSeasonBucket = -999;
+        std::string         lastFoliageKey;
     };
     std::unordered_map<u32, PlantMaterialBinding> plantMatBindings_;
     std::unordered_set<u32>                       extrudeDefaultPivotSet_;
