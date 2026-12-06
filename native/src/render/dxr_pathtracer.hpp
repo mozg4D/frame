@@ -26,7 +26,7 @@ struct PathTracerSettings {
     gpu::DlssQuality   dlssQuality      = gpu::DlssQuality::Quality;
     u32                sppPerFrame      = 1;
     u32                maxBounces       = 4;
-    bool               enableGround     = true;
+    bool               enableGround     = false;
     bool               showGrid         = true;
     bool               showWireframe    = false;
     bool               showIsoparms     = false;
@@ -129,7 +129,7 @@ private:
         u32                lastOutputH       = 0;
         PathTracerDenoiser lastDenoiser      = PathTracerDenoiser::AutoDlssRR;
         gpu::DlssQuality   lastDlssQuality   = gpu::DlssQuality::Quality;
-        bool               lastGround        = true;
+        bool               lastGround        = false;
         bool               forceReset        = true;
         u32                sampleIndex       = 0;
         u32                accumulatedSpp    = 0;

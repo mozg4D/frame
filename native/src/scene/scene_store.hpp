@@ -780,6 +780,14 @@ public:
     std::vector<EntityId> selectedEntities() const;
     std::vector<EntityId> selectedRoots() const; // Excludes entities whose ancestor is also selected
     u32                   selectedCount() const { return selectedCount_; }
+    u64                   selectionRevision() const { return selectionRevision_; }
+
+    bool                  hasCameras() const { return !cameraParams_.empty(); }
+    EntityId              firstEnabledCamera() const;
+    bool                  hasSceneHelpers() const {
+        return !lightParams_.empty() || !cameraParams_.empty() || !targetParams_.empty();
+    }
+    void                  collectHelperSlots(std::vector<u32>& outSlots) const;
 
     // Transient clicked Symmetry occurrence tracking & live generator occurrence lookup
     const ActiveSymmetryOccurrence&         activeSymmetryOccurrence() const { return activeSymOcc_; }
@@ -976,6 +984,8 @@ private:
     EntityId primarySelected_ = EntityId::invalid();
     EntityId hovered_         = EntityId::invalid();
     u32      selectedCount_   = 0;
+    std::vector<EntityId> selectedList_;
+    u64      selectionRevision_ = 1;
 
     ActiveSymmetryOccurrence         activeSymOcc_{};
     std::vector<EvaluatedOccurrence> lastEvaluatedOccurrences_;

@@ -462,14 +462,6 @@ WboitPsOut psVisBufWboit(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 ba
     float fresnel = f0 + (1.0f - f0) * pow(1.0f - NoV, 5.0f);
     float alpha = clamp((1.0f - mat.transmission) + fresnel * 0.72f, 0.04f, 0.96f);
 
-    if ((inst.flagsAndMaterial & kEntitySelected) != 0u) {
-        float rim = pow(1.0f - NoV, 2.4f);
-        col = lerp(col, float3(0.26f, 0.78f, 1.0f), 0.06f + rim * 0.40f);
-    } else if ((inst.flagsAndMaterial & kEntityHovered) != 0u) {
-        float rim = pow(1.0f - NoV, 2.6f);
-        col = lerp(col, float3(1.0f, 0.78f, 0.28f), 0.04f + rim * 0.26f);
-    }
-
     // McGuire-Bavoil Reverse-Z depth weight (larger depthRevZ = closer to camera -> stronger weight)
     float zRev = saturate(pin.pos.z);
     float w = clamp(alpha * max(1e-2f, 3000.0f * (zRev * zRev * zRev)), 1e-2f, 3000.0f);

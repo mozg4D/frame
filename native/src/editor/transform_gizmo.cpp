@@ -1980,7 +1980,11 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
                                                EntityId excludeCameraId,
                                                GizmoDrawList& outList) {
     const u32 n = scene.count();
-    if (n == 0 || viewW == 0 || viewH == 0) return;
+    if (n == 0 || viewW == 0 || viewH == 0 || !scene.hasSceneHelpers()) return;
+
+    std::vector<u32> helperSlots;
+    scene.collectHelperSlots(helperSlots);
+    if (helperSlots.empty()) return;
 
     const auto& ids    = scene.entityIds();
     const auto& kinds  = scene.kinds();
@@ -2005,7 +2009,8 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
         }
     };
 
-    for (u32 i = 0; i < n; ++i) {
+    for (u32 i : helperSlots) {
+        if (i >= n) continue;
         const EntityKind k = kinds[i];
         if (k != EntityKind::Light && k != EntityKind::Camera && k != EntityKind::Target) continue;
         if (!scene.isSlotVisibleEffective(i)) continue;

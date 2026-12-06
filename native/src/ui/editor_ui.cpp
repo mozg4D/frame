@@ -1980,8 +1980,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     const Vec4f activeClip = (state.activePaneClipPx.z > state.activePaneClipPx.x) ? state.activePaneClipPx : vpRect;
-    if (!componentOverlay.empty()) emitDrawList(uiRenderer, componentOverlay, activeClip);
-    if (!gizmoDrawList.empty())    emitDrawList(uiRenderer, gizmoDrawList, activeClip);
+    if (!componentOverlay.empty())         emitDrawList(uiRenderer, componentOverlay, activeClip);
+    if (!state.boundsFlashOverlay.empty()) emitDrawList(uiRenderer, state.boundsFlashOverlay, vpRect);
+    if (!gizmoDrawList.empty())            emitDrawList(uiRenderer, gizmoDrawList, activeClip);
 
     // Passive-view Ctrl+Vertex-insert preview dot/crosshair (clipped to hovered pane, works in any passive Quad pane!)
     if (state.hasPassiveVertexPreview) {
@@ -6446,7 +6447,8 @@ void EditorUi::emitViewportOverlays(UiRenderer& uiRenderer,
                                     bool showMarqueeRect,
                                     Vec4f marqueeRectPx,
                                     std::string_view topLeftBadge,
-                                    f32 uiScale) {
+                                    f32 uiScale,
+                                    const editor::GizmoDrawList* boundsFlashOverlay) {
     const f32 sc = std::max(uiScale, 0.5f);
     if (quadView) {
         const f32 midX = std::round((vpRect.x + vpRect.z) * 0.5f);
@@ -6456,6 +6458,7 @@ void EditorUi::emitViewportOverlays(UiRenderer& uiRenderer,
     }
     const Vec4f clip = (activeClip.z > activeClip.x) ? activeClip : vpRect;
     if (!componentOverlay.empty()) emitDrawList(uiRenderer, componentOverlay, clip);
+    if (boundsFlashOverlay && !boundsFlashOverlay->empty()) emitDrawList(uiRenderer, *boundsFlashOverlay, vpRect);
     if (!gizmoDrawList.empty())    emitDrawList(uiRenderer, gizmoDrawList, clip);
     if (showMarqueeRect) {
         const Vec4f mr{

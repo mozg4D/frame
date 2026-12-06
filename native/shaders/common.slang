@@ -263,13 +263,35 @@ inline uint cameraViewKind() {
     return (gFrame.bindless4.z >> 1u) & 3u;
 }
 
-inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat, float P00, float P11, float nearPlane) {
-    if (isOrthoCamera() || gFrame.hizParams.w < 0.5f || gFrame.bindless1.z == kInvalidVisId) return false;
+inline float cameraDpiScale() {
+    uint fixed = gFrame.bindless4.z >> 16u;
+    return (fixed > 0u) ? max(float(fixed) * (1.0f / 256.0f), 0.5f) : 1.0f;
+}
+
+inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat, float4x4 viewProjMat, float P00, float P11, float nearPlane) {
+    if (gFrame.hizParams.w < 0.5f || gFrame.bindless1.z == kInvalidVisId) return false;
     float3 viewPos = mul((float3x3)viewMat, centerCamRel);
     float4 uvRect;
     float nearestRevZ;
-    if (!projectSphereToUv(viewPos, radius, P00, P11, nearPlane, uvRect, nearestRevZ)) {
-        return false;
+    if (isOrthoCamera()) {
+        float3 camFwd = normalize(-viewMat[2].xyz);
+        float3 pNear  = centerCamRel - camFwd * radius;
+        float  zRev   = dot(viewProjMat[2].xyz, pNear) + viewProjMat[2].w;
+        if (zRev >= 1.0f || zRev <= 0.0f) return false;
+        float ndcX = viewPos.x * P00;
+        float ndcY = viewPos.y * P11;
+        float rx   = radius * abs(P00);
+        float ry   = radius * abs(P11);
+        uvRect = float4(
+            saturate((ndcX - rx) * 0.5f + 0.5f),
+            saturate(0.5f - (ndcY + ry) * 0.5f),
+            saturate((ndcX + rx) * 0.5f + 0.5f),
+            saturate(0.5f - (ndcY - ry) * 0.5f));
+        nearestRevZ = saturate(zRev);
+    } else {
+        if (!projectSphereToUv(viewPos, radius, P00, P11, nearPlane, uvRect, nearestRevZ)) {
+            return false;
+        }
     }
 
     uint mipCount = max(uint(gFrame.hizParams.z), 1u);
@@ -302,7 +324,8 @@ inline bool isOccludedByHiZ(float3 centerCamRel, float radius, float4x4 viewMat,
     float minDepth = min(min(d0, d1), min(d2, d3));
 
     // In Reverse-Z, smaller depth means farther. Keep a tiny conservative margin against FP32 projection jitter.
-    return (nearestRevZ * 1.0005f) < minDepth;
+    float testZ = isOrthoCamera() ? (nearestRevZ + 1e-4f) : (nearestRevZ * 1.0005f);
+    return testZ < minDepth;
 }
 
 inline float3 hashColor(uint seed) {

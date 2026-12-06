@@ -44,12 +44,6 @@ inline uint packRgba8Unorm(float4 c) {
 }
 
 inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
-    if ((inst.flagsAndMaterial & kEntitySelected) != 0u) {
-        return packRgba8Unorm(float4(0.30f, 0.80f, 0.96f, solidOverlay ? 0.78f : 0.95f));
-    }
-    if ((inst.flagsAndMaterial & kEntityHovered) != 0u) {
-        return packRgba8Unorm(float4(1.0f, 0.80f, 0.34f, solidOverlay ? 0.88f : 0.95f));
-    }
     if (solidOverlay) {
         // Classified CAD cage seam overlay over Solid surface
         return packRgba8Unorm(float4(0.10f, 0.12f, 0.16f, 0.78f));

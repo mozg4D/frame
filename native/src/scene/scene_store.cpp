@@ -696,6 +696,8 @@ void SceneStore::clear() {
     primarySelected_ = EntityId::invalid();
     hovered_ = EntityId::invalid();
     selectedCount_ = 0;
+    selectedList_.clear();
+    ++selectionRevision_;
     isolated_ = false;
     isolatedEntityRaw_.clear();
     depthOrderDirty_ = true;
@@ -1606,7 +1608,9 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
 
     if (desc.flags & kEntitySelected) {
         ++selectedCount_;
+        selectedList_.push_back(id);
         primarySelected_ = id;
+        ++selectionRevision_;
     }
 
     guidMap_.emplace(guid, id);
@@ -1710,6 +1714,8 @@ void SceneStore::destroyEntity(EntityId id) {
 
     if (flags_[slot] & kEntitySelected) {
         if (selectedCount_ > 0) --selectedCount_;
+        std::erase(selectedList_, id);
+        ++selectionRevision_;
     }
     if (primarySelected_ == id) primarySelected_ = EntityId::invalid();
     if (hovered_ == id) hovered_ = EntityId::invalid();
@@ -1778,8 +1784,12 @@ void SceneStore::destroyEntity(EntityId id) {
 
     handles_.free(id);
     if (!primarySelected_.isValid() && selectedCount_ > 0) {
-        for (u32 i = 0; i < count(); ++i) {
-            if (flags_[i] & kEntitySelected) { primarySelected_ = entityIds_[i]; break; }
+        if (!selectedList_.empty()) {
+            primarySelected_ = selectedList_.front();
+        } else {
+            for (u32 i = 0; i < count(); ++i) {
+                if (flags_[i] & kEntitySelected) { primarySelected_ = entityIds_[i]; break; }
+            }
         }
     }
     depthOrderDirty_      = true;
@@ -1951,19 +1961,22 @@ void SceneStore::setSelected(EntityId id, bool selected) {
     if (slot == kInvalidU32) return;
     const bool was = (flags_[slot] & kEntitySelected) != 0;
     if (selected) {
-        if (!was) ++selectedCount_;
+        if (!was) {
+            ++selectedCount_;
+            selectedList_.push_back(id);
+            ++selectionRevision_;
+        }
         flags_[slot] |= kEntitySelected;
         primarySelected_ = id;
     } else {
-        if (was && selectedCount_ > 0) --selectedCount_;
+        if (was) {
+            if (selectedCount_ > 0) --selectedCount_;
+            std::erase(selectedList_, id);
+            ++selectionRevision_;
+        }
         flags_[slot] &= static_cast<u8>(~kEntitySelected);
         if (primarySelected_ == id) {
-            primarySelected_ = EntityId::invalid();
-            if (selectedCount_ > 0) {
-                for (u32 i = 0; i < count(); ++i) {
-                    if (flags_[i] & kEntitySelected) { primarySelected_ = entityIds_[i]; break; }
-                }
-            }
+            primarySelected_ = selectedList_.empty() ? EntityId::invalid() : selectedList_.front();
         }
     }
     markDirtySlot(slot);
@@ -1989,7 +2002,6 @@ void SceneStore::setHovered(EntityId id) {
         const u32 prev = handles_.toDense(hovered_);
         if (prev != kInvalidU32) {
             flags_[prev] &= static_cast<u8>(~kEntityHovered);
-            markDirtySlot(prev);
         }
     }
     hovered_ = id;
@@ -1997,24 +2009,34 @@ void SceneStore::setHovered(EntityId id) {
         const u32 cur = handles_.toDense(hovered_);
         if (cur != kInvalidU32) {
             flags_[cur] |= kEntityHovered;
-            markDirtySlot(cur);
         }
     }
-    if (hasActiveGenerators()) fullGpuUploadPending_ = true;
 }
 
 void SceneStore::clearSelection() {
     activeSymOcc_ = {};
-    if (selectedCount_ == 0 && !primarySelected_.isValid()) return;
+    if (selectedCount_ == 0 && !primarySelected_.isValid() && selectedList_.empty()) return;
     const u32 n = count();
-    for (u32 i = 0; i < n; ++i) {
-        if (flags_[i] & kEntitySelected) {
-            flags_[i] &= static_cast<u8>(~kEntitySelected);
-            markDirtySlot(i);
+    if (!selectedList_.empty() && selectedList_.size() <= (n / 8u) + 16u) {
+        for (EntityId sid : selectedList_) {
+            const u32 s = handles_.toDense(sid);
+            if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) {
+                flags_[s] &= static_cast<u8>(~kEntitySelected);
+                markDirtySlot(s);
+            }
+        }
+    } else {
+        for (u32 i = 0; i < n; ++i) {
+            if (flags_[i] & kEntitySelected) {
+                flags_[i] &= static_cast<u8>(~kEntitySelected);
+                markDirtySlot(i);
+            }
         }
     }
+    selectedList_.clear();
     primarySelected_ = EntityId::invalid();
     selectedCount_ = 0;
+    ++selectionRevision_;
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
 }
 
@@ -2022,7 +2044,10 @@ void SceneStore::selectSingle(EntityId id) {
     activeSymOcc_ = {};
     if (selectedCount_ == 1 && primarySelected_ == id && id.isValid()) {
         const u32 s = handles_.toDense(id);
-        if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) return;
+        if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) {
+            ++selectionRevision_;
+            return;
+        }
     }
     clearSelection();
     if (id.isValid()) setSelected(id, true);
@@ -4092,8 +4117,21 @@ bool SceneStore::redo() {
 std::vector<EntityId> SceneStore::selectedEntities() const {
     std::vector<EntityId> out;
     if (selectedCount_ == 0) return out;
-    out.reserve(selectedCount_);
     const u32 n = count();
+    if (!selectedList_.empty() && selectedList_.size() <= (n / 16u) + 16u) {
+        out.reserve(selectedList_.size());
+        for (EntityId sid : selectedList_) {
+            const u32 s = handles_.toDense(sid);
+            if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) out.push_back(sid);
+        }
+        if (out.size() > 1u) {
+            std::sort(out.begin(), out.end(), [&](EntityId a, EntityId b) {
+                return handles_.toDense(a) < handles_.toDense(b);
+            });
+        }
+        return out;
+    }
+    out.reserve(selectedCount_);
     for (u32 i = 0; i < n; ++i) {
         if (flags_[i] & kEntitySelected) out.push_back(entityIds_[i]);
     }
@@ -4103,8 +4141,39 @@ std::vector<EntityId> SceneStore::selectedEntities() const {
 std::vector<EntityId> SceneStore::selectedRoots() const {
     std::vector<EntityId> out;
     if (selectedCount_ == 0) return out;
-    out.reserve(selectedCount_);
     const u32 n = count();
+    if (selectedList_.size() == 1u) {
+        const u32 s = handles_.toDense(selectedList_[0]);
+        if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) {
+            out.push_back(selectedList_[0]);
+            return out;
+        }
+    }
+    if (!selectedList_.empty() && selectedList_.size() <= (n / 16u) + 16u) {
+        std::vector<u32> slots;
+        slots.reserve(selectedList_.size());
+        for (EntityId sid : selectedList_) {
+            const u32 s = handles_.toDense(sid);
+            if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) slots.push_back(s);
+        }
+        if (slots.size() > 1u) std::sort(slots.begin(), slots.end());
+        out.reserve(slots.size());
+        for (u32 i : slots) {
+            bool ancestorSelected = false;
+            u32 p = parentSlots_[i];
+            u32 guard = 0;
+            while (p != kInvalidU32 && p < n && guard++ < n) {
+                if (flags_[p] & kEntitySelected) {
+                    ancestorSelected = true;
+                    break;
+                }
+                p = parentSlots_[p];
+            }
+            if (!ancestorSelected) out.push_back(entityIds_[i]);
+        }
+        return out;
+    }
+    out.reserve(selectedCount_);
     for (u32 i = 0; i < n; ++i) {
         if (!(flags_[i] & kEntitySelected)) continue;
         bool ancestorSelected = false;
@@ -4120,6 +4189,44 @@ std::vector<EntityId> SceneStore::selectedRoots() const {
         if (!ancestorSelected) out.push_back(entityIds_[i]);
     }
     return out;
+}
+
+EntityId SceneStore::firstEnabledCamera() const {
+    if (cameraParams_.empty()) return EntityId::invalid();
+    u32 bestSlot = kInvalidU32;
+    EntityId bestId = EntityId::invalid();
+    for (const auto& [rawId, _] : cameraParams_) {
+        const EntityId cid{rawId};
+        const u32 slot = handles_.toDense(cid);
+        if (slot != kInvalidU32 && kinds_[slot] == EntityKind::Camera &&
+            (flags_[slot] & kEntityEnabled) != 0u && slot < bestSlot) {
+            bestSlot = slot;
+            bestId   = cid;
+        }
+    }
+    return bestId;
+}
+
+void SceneStore::collectHelperSlots(std::vector<u32>& outSlots) const {
+    outSlots.clear();
+    const size_t approx = lightParams_.size() + cameraParams_.size() + targetParams_.size();
+    if (approx == 0u) return;
+    outSlots.reserve(approx);
+    auto pushFrom = [&](const auto& map, EntityKind expectedKind) {
+        for (const auto& [rawId, _] : map) {
+            const u32 slot = handles_.toDense(EntityId{rawId});
+            if (slot != kInvalidU32 && kinds_[slot] == expectedKind) {
+                outSlots.push_back(slot);
+            }
+        }
+    };
+    pushFrom(lightParams_,  EntityKind::Light);
+    pushFrom(cameraParams_, EntityKind::Camera);
+    pushFrom(targetParams_, EntityKind::Target);
+    if (outSlots.size() > 1u) {
+        std::sort(outSlots.begin(), outSlots.end());
+        outSlots.erase(std::unique(outSlots.begin(), outSlots.end()), outSlots.end());
+    }
 }
 
 EntityId SceneStore::findByGuid(Guid128 guid) const {
