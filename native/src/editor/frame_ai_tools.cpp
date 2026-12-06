@@ -2848,6 +2848,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         return {false, err.empty() ? "Invalid HASH payload" : err};
                     }
                     ok = hash::importHashToScene(doc, scene, mv, jobs, ir);
+                    if (ok) {
+                        state->activeViewIndex = std::min<u32>(scene.savedActiveViewIndex(), 3u);
+                        state->activeViewSingle = scene.savedSingleView();
+                        state->viewShadings[state->activeViewIndex] = canonicalShadingName(scene.savedShadingMode());
+                    }
                 } else {
                     const auto tmpDir = std::filesystem::temp_directory_path();
                     const auto tmpPath = tmpDir / ("frame_open_" + scene.allocateFreshGuid().toHex() + ext);
@@ -2882,6 +2887,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (p.find("#hash=") != std::string::npos || p.find("#scene=") != std::string::npos || p.starts_with("hash=")) {
                 hash::HashImportResult ir{};
                 if (!hash::importShareUrlToScene(p, scene, mv, jobs, ir)) return {false, "Invalid #hash share URL"};
+                state->activeViewIndex = std::min<u32>(scene.savedActiveViewIndex(), 3u);
+                state->activeViewSingle = scene.savedSingleView();
+                state->viewShadings[state->activeViewIndex] = canonicalShadingName(scene.savedShadingMode());
                 return {true, "Loaded share URL (" + std::to_string(ir.importedEntities) + " entities)"};
             }
             const std::filesystem::path fp = pathFromUtf8(p);
@@ -2892,6 +2900,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 hash::HashDocument doc{};
                 hash::HashImportResult ir{};
                 ok = hash::loadHashFile(fp, doc, &err) && hash::importHashToScene(doc, scene, mv, jobs, ir);
+                if (ok) {
+                    state->activeViewIndex = std::min<u32>(scene.savedActiveViewIndex(), 3u);
+                    state->activeViewSingle = scene.savedSingleView();
+                    state->viewShadings[state->activeViewIndex] = canonicalShadingName(scene.savedShadingMode());
+                }
             } else if (ext == ".stl") {
                 io::MeshImportResult ir{};
                 ok = io::loadStlFile(fp, scene, mv, jobs, ir, false, 0.001, &err);
@@ -6908,6 +6921,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (newShadingCode) {
                 scene.setSavedShadingMode(*newShadingCode);
                 state->viewShadings[state->activeViewIndex] = newShadingName;
+            } else if (newIndex) {
+                u8 viewCode = scene.savedShadingMode();
+                std::string viewName;
+                if (parseCanonicalShadingMode(state->viewShadings[state->activeViewIndex], viewCode, viewName)) {
+                    scene.setSavedShadingMode(viewCode);
+                }
             }
             if (newMode) {
                 state->selectionMode = *newMode;

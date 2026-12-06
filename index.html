@@ -3638,6 +3638,30 @@ function prepareFresh(data,resolved=null,displaySamples=null,fixedSubdiv=0){
 }
 function buildBatch(state,indices){return indices.map(i=>{const quad=state.quads[i];if(quad)return {i,quad:true,crossTangents:quadCrossTangents(state,i)};const cell=K.buildSplineSurface.cell(state.data,state.cells.fills[i],state.data.approximation?.angle||10,id=>state.samples.get(id),false,state.patchSeams);const order=[...new Set(cell.boundary.map(b=>b[1]))],boundary=order.length,seen=new Set(order);for(let v=0;v<cell.positions.length/3;v++)if(!seen.has(v))order.push(v);const remap=new Uint32Array(order.length),positions=new Float32Array(cell.positions.length);order.forEach((v,j)=>{remap[v]=j;positions.set(cell.positions.subarray(v*3,v*3+3),j*3);});return {i,crossTangents:cell.crossTangents,cell:{positions,indices:cell.indices.map(v=>remap[v]),boundary:[...new Map(cell.boundary.map(([key,v])=>[v,key]))].map(([v,key])=>[key,remap[v]]),planar:cell.report.builder==='frame-planar',enclosure:cell.enclosure,nativeEnclosure:(()=>{const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];for(let i=0;i<positions.length;i++){const k=i%3;min[k]=Math.min(min[k],positions[i]);max[k]=Math.max(max[k],positions[i]);}return {min,max};})()}};});}
 
+function cellSignedVolume(positions,indices,first,count,origin){
+  let volume=0,correction=0;for(let i=first;i<first+count;i+=3){const a=indices[i]*3,b=indices[i+1]*3,c=indices[i+2]*3,ax=positions[a]-origin[0],ay=positions[a+1]-origin[1],az=positions[a+2]-origin[2],bx=positions[b]-origin[0],by=positions[b+1]-origin[1],bz=positions[b+2]-origin[2],cx=positions[c]-origin[0],cy=positions[c+1]-origin[1],cz=positions[c+2]-origin[2],term=(ax*(by*cz-bz*cy)+ay*(bz*cx-bx*cz)+az*(bx*cy-by*cx))/6-correction,next=volume+term;correction=(next-volume)-term;volume=next;}return volume;
+}
+function orientFresh(state,parts,positions,indices,tasks,faceRanges,interiorQuads){
+  const incidence=new Map();for(const fill of state.cells.fills)for(const ref of fill.loops.flat())incidence.set(ref.edge,(incidence.get(ref.edge)||0)+1);
+  const closed=incidence.size>0&&[...incidence.values()].every(n=>n===2);
+  state.orientation={closed,components:1,reverse:false};if(!closed)return;
+  // Only this temporary validation view evaluates GPU interiors on the worker.
+  // The uploaded positions and the native GPU evaluation remain unchanged.
+  const p=Float32Array.from(positions);
+  for(let i=0;i<tasks.length;i+=4)p.set(quadPoint(interiorQuads[tasks[i+1]],tasks[i+2],tasks[i+3]),tasks[i]*3);
+  const origin=Array.from(p.subarray(0,3));for(const part of parts){const [start,count]=faceRanges[part.i];part.signedVolume=cellSignedVolume(p,indices,start*3,count*3,origin);}
+  const faceGroups=state.cells.diagnostics.independentSources>1?new Int32Array(indices.length/3):null;
+  if(faceGroups)for(const part of parts){const source=/^source:(\d+):/.exec(state.cells.fills[part.i].id);if(!source)throw Error('Independent surface source is missing');const [start,count]=faceRanges[part.i];faceGroups.fill(+source[1],start,start+count);}
+  const flips=new Uint8Array(indices.length/3),report=K.buildSplineSurface.orient(p,indices,true,flips,faceGroups);
+  state.orientation={closed,components:report.components,reverse:!!flips[0],origin,report};
+}
+function orientDelta(state){
+  const orientation=state.orientation;if(!orientation.closed)return orientation;
+  for(const i of state.dirty){const part=state.parts[i],cell=part.cell;part.signedVolume=cellSignedVolume(cell.positions,cell.indices,0,cell.indices.length,orientation.origin);}
+  let volume=0,correction=0;for(const part of state.parts){const term=part.signedVolume-correction,next=volume+term;correction=(next-volume)-term;volume=next;}
+  orientation.reverse=volume<0;orientation.report={...orientation.report,volume:Math.abs(volume)};return orientation;
+}
+
 // Bounds refer to the authored cubic complex, not a sampling-angle promise.
 function sourceAccuracy(state){
  const unknown=reason=>({version:1,reference:'cubic-surface-complex',surfaceCertified:false,surfaceError:null,tessellationError:null,numericError:null,solidEnvelopeCertified:false,reason}),fills=state.cells.fills;
@@ -3748,30 +3772,6 @@ function sourceAccuracy(state){
   const componentBand=components>1&&closed&&!domainBand;if(componentBand)coarseReasons.add('SOURCE_COMPONENT_RELATION');if(domainBand){shape=Math.hypot(...enclosure.max.map((v,k)=>v-enclosure.min[k]));numeric=Math.max(numeric,256*2**-24*Math.max(1,...enclosure.min.map(Math.abs),...enclosure.max.map(Math.abs)));}
   const envelope=closed&&matched;return {version:1,reference:'cubic-surface-complex',surfaceCertified:true,surfaceError:(shape+numeric)*(1+1024*Number.EPSILON),tessellationError:shape,numericError:numeric,solidEnvelopeCertified:envelope,closedParameterization:closed,parameterComponents:components,boundaryMatched:matched,solidBand:domainBand?'enclosing-reference-domain':componentBand?'component-clearance':'matched-parameterization',enclosingDomain:domainBand||componentBand?enclosure:null,enclosingError:componentBand?Math.hypot(...enclosure.max.map((v,k)=>v-enclosure.min[k]))+numeric:null,coarseReasons:[...coarseReasons],reason:envelope?null:!matched?'SOURCE_BOUNDARY_MISMATCH':!closed?'SOURCE_OPEN_PARAMETERIZATION':'SOURCE_COMPONENT_RELATION'};
  }catch(error){return unknown(error.message==='SOURCE_ACCURACY_WORK_LIMIT'?error.message:'SOURCE_ACCURACY_NUMERIC');}
-}
-
-function cellSignedVolume(positions,indices,first,count,origin){
-  let volume=0,correction=0;for(let i=first;i<first+count;i+=3){const a=indices[i]*3,b=indices[i+1]*3,c=indices[i+2]*3,ax=positions[a]-origin[0],ay=positions[a+1]-origin[1],az=positions[a+2]-origin[2],bx=positions[b]-origin[0],by=positions[b+1]-origin[1],bz=positions[b+2]-origin[2],cx=positions[c]-origin[0],cy=positions[c+1]-origin[1],cz=positions[c+2]-origin[2],term=(ax*(by*cz-bz*cy)+ay*(bz*cx-bx*cz)+az*(bx*cy-by*cx))/6-correction,next=volume+term;correction=(next-volume)-term;volume=next;}return volume;
-}
-function orientFresh(state,parts,positions,indices,tasks,faceRanges,interiorQuads){
-  const incidence=new Map();for(const fill of state.cells.fills)for(const ref of fill.loops.flat())incidence.set(ref.edge,(incidence.get(ref.edge)||0)+1);
-  const closed=incidence.size>0&&[...incidence.values()].every(n=>n===2);
-  state.orientation={closed,components:1,reverse:false};if(!closed)return;
-  // Only this temporary validation view evaluates GPU interiors on the worker.
-  // The uploaded positions and the native GPU evaluation remain unchanged.
-  const p=Float32Array.from(positions);
-  for(let i=0;i<tasks.length;i+=4)p.set(quadPoint(interiorQuads[tasks[i+1]],tasks[i+2],tasks[i+3]),tasks[i]*3);
-  const origin=Array.from(p.subarray(0,3));for(const part of parts){const [start,count]=faceRanges[part.i];part.signedVolume=cellSignedVolume(p,indices,start*3,count*3,origin);}
-  const faceGroups=state.cells.diagnostics.independentSources>1?new Int32Array(indices.length/3):null;
-  if(faceGroups)for(const part of parts){const source=/^source:(\d+):/.exec(state.cells.fills[part.i].id);if(!source)throw Error('Independent surface source is missing');const [start,count]=faceRanges[part.i];faceGroups.fill(+source[1],start,start+count);}
-  const flips=new Uint8Array(indices.length/3),report=K.buildSplineSurface.orient(p,indices,true,flips,faceGroups);
-  state.orientation={closed,components:report.components,reverse:!!flips[0],origin,report};
-}
-function orientDelta(state){
-  const orientation=state.orientation;if(!orientation.closed)return orientation;
-  for(const i of state.dirty){const part=state.parts[i],cell=part.cell;part.signedVolume=cellSignedVolume(cell.positions,cell.indices,0,cell.indices.length,orientation.origin);}
-  let volume=0,correction=0;for(const part of state.parts){const term=part.signedVolume-correction,next=volume+term;correction=(next-volume)-term;volume=next;}
-  orientation.reverse=volume<0;orientation.report={...orientation.report,volume:Math.abs(volume)};return orientation;
 }
 function assembleFresh(state,parts){
   const layouts=[],faceRanges=[],interiorQuads=[];const started=performance.now(),positions=[],indices=[],keys=new Map(),tasks=[],packets=[],boundsMin=[Infinity,Infinity,Infinity],boundsMax=[-Infinity,-Infinity,-Infinity];let gpuCells=0;
@@ -16207,7 +16207,7 @@ const FrameViewWindows=(()=>{
   function addView(r,i,source,inheritRender=false){const section=document.createElement('section');section.className='view';section.dataset.view=i;section.ariaLabel=frameViewNames[source];const c=document.createElement('canvas');c.className='frame-viewport-canvas';c.dataset.passiveView=i;c.getContext('webgpu');section.append(c);r.views.set(i,source);viewOwners.set(i,r);frameViewSections.set(i,section);frameViewCanvases.set(i,c);r.root.append(section);window.frameEngine.createView(i,source,inheritRender);}
   function layout(i,single){const r=record(i);if(!r||r.returning)return false;if(!single&&r.views.size===1){for(let kind=0;kind<4;kind++)if(kind!==r.source)addView(r,nextIndex(),kind,false);for(const [id]of [...r.views].sort((a,b)=>a[1]-b[1]))r.root.append(frameViewElement(id));}r.single=single;r.root.classList.toggle('quad',!single);refresh();return true;}
   const inputTypes=['pointerdown','pointermove','pointerup','pointercancel','wheel','keydown','keyup','contextmenu','focusin'];
-  const capture=e=>{inputDocument=e.currentTarget;if(Number.isFinite(e.clientX)&&Number.isFinite(e.clientY))pointerPositions.set(inputDocument,[e.clientX,e.clientY]);};const blockIO=e=>{if(ioBlocked){e.preventDefault();e.stopImmediatePropagation();return true;}return false;};for(const type of ['keydown','keyup'])if(!globalThis.frameHTMLPlayer)window.addEventListener(type,e=>{inputDocument=document;if(blockIO(e))return;if(window.frameEngine&&!e.target.closest?.('input,textarea,select,[contenteditable],dialog,#menu')&&!activateFrameView(mainActiveView)){e.preventDefault();e.stopImmediatePropagation();}},true);window.addEventListener('focus',()=>{inputDocument=document;if(window.frameEngine)activateFrameView(mainActiveView);});
+  const capture=e=>{inputDocument=e.currentTarget;if(Number.isFinite(e.clientX)&&Number.isFinite(e.clientY))pointerPositions.set(inputDocument,[e.clientX,e.clientY]);};const blockIO=e=>{if(ioBlocked){e.preventDefault();e.stopImmediatePropagation();return true;}return false;};for(const type of ['keydown','keyup'])if(!globalThis.frameHTMLPlayer)window.addEventListener(type,e=>{inputDocument=document;if(blockIO(e))return;if(window.frameEngine&&!e.target.closest?.('input,textarea,select,[contenteditable],dialog,#menu,#btnSolid,#btnShading')&&!activateFrameView(mainActiveView)){e.preventDefault();e.stopImmediatePropagation();}},true);window.addEventListener('focus',()=>{inputDocument=document;});
   for(const type of inputTypes)document.addEventListener(type,capture,true);
   function targets(kind){return [kind==='document'?document:window,...[...owned.values()].filter(r=>r.ready&&!r.returning).map(r=>kind==='document'?r.document:r.window)];}
   function on(kind,type,listener,options){if(globalThis.frameHTMLPlayer&&/^(?:pointer|mouse|key|touch|drag|drop|wheel|click|dblclick|contextmenu|auxclick)/.test(type))return;const row={kind,type,listener,options};subscriptions.push(row);for(const target of targets(kind))target.addEventListener(type,listener,options);}
@@ -17736,7 +17736,7 @@ const FrameParameters=(()=>{
  const own=(o,k)=>{const d=o&&typeof o==='object'?Object.getOwnPropertyDescriptor(o,k):null;return d&&Object.hasOwn(d,'value')&&d.enumerable?d.value:undefined;};
  function options(type,key){const source=FramePlugins.owner({type})?.manifest.objects.find(o=>o.type===type)?.fieldOptions||own(definitions[type],'3');return own(source,key)||null;}
  function validateOptions(fields,options){if(options===undefined)return;if(!options||typeof options!=='object'||Array.isArray(options))throw Error('Invalid field options');for(const [key,o]of Object.entries(options)){if(!Object.hasOwn(fields,key)||!o||typeof o!=='object'||Array.isArray(o)||Object.keys(o).some(k=>!['unit','minimum','maximum','integer','access'].includes(k))||o.access!==undefined&&o.access!=='read-write'||o.unit!==undefined&&(typeof o.unit!=='string'||o.unit.length>64||!o.unit.isWellFormed())||o.integer!==undefined&&typeof o.integer!=='boolean'||['minimum','maximum'].some(k=>o[k]!==undefined&&(typeof fields[key]!=='number'||!Number.isFinite(o[k])))||o.integer&&typeof fields[key]!=='number'||o.minimum!==undefined&&o.maximum!==undefined&&o.minimum>o.maximum)throw Error('Invalid field option '+key);}}
- function validate(type,changes){const fields=definitions[type]?.[2];for(const [key,value]of Object.entries(changes)){const spec=own(fields,key),o=options(type,key);if(typeof value==='number'&&!Number.isFinite(value)||spec!==undefined&&(Array.isArray(spec)?!spec.includes(value):typeof value!==typeof spec)||typeof value==='string'&&(value.length>16384||!value.isWellFormed()))FrameAuthorData.error('Invalid parameter '+key);if(o&&typeof value==='number'&&(o.minimum!==undefined&&value<o.minimum||o.maximum!==undefined&&value>o.maximum||o.integer&&!Number.isSafeInteger(value)))FrameAuthorData.error('Parameter outside declared range: '+key);}return changes;}
+ function validate(type,changes){const fields=definitions[type]?.[2],hardware=['nut','washer','bolt'].includes(type);for(const [key,value]of Object.entries(changes)){const spec=own(fields,key),o=options(type,key),dynamicHardwareSize=hardware&&key==='size';if(typeof value==='number'&&!Number.isFinite(value)||spec!==undefined&&(Array.isArray(spec)?(dynamicHardwareSize?typeof value!=='string':!spec.includes(value)):typeof value!==typeof spec)||typeof value==='string'&&(value.length>16384||!value.isWellFormed()))FrameAuthorData.error('Invalid parameter '+key);if(o&&typeof value==='number'&&(o.minimum!==undefined&&value<o.minimum||o.maximum!==undefined&&value>o.maximum||o.integer&&!Number.isSafeInteger(value)))FrameAuthorData.error('Parameter outside declared range: '+key);}return changes;}
  function schema(type){return Object.fromEntries(Object.entries(definitions[type]?.[2]||{}).filter(([key])=>options(type,key)).map(([key,v])=>{const o=options(type,key);return [key,{type:Array.isArray(v)?([...new Set(v.map(x=>typeof x))].length===1?typeof v[0]:[...new Set(v.map(x=>typeof x))]):o.integer?'integer':typeof v,...Array.isArray(v)?{enum:[...v]}:{},...o.minimum!==undefined?{minimum:o.minimum}:{},...o.maximum!==undefined?{maximum:o.maximum}:{}}];}));}
  function attributes(type){const units={},ranges={};for(const key of Object.keys(definitions[type]?.[2]||{})){const o=options(type,key);if(!o)continue;if(o.unit!==undefined&&FramePlugins.owner({type}))units[key]=o.unit;const range={...o.minimum!==undefined?{min:o.minimum}:{},...o.maximum!==undefined?{max:o.maximum}:{},...o.integer?{int:true}:{}};if(Object.keys(range).length)ranges[key]=range;}return {units,ranges};}
  return Object.freeze({options,validateOptions,validate,schema,attributes});
@@ -18706,12 +18706,12 @@ function rename(id){
 
 // The same logarithmic step and six-pixel notches as Frame's makeScrubInput.
 let framePointerLock=null,framePointerLockBlocked=false,framePointerMenuBlocked=false;
-function frameUnlockPointer(){const lock=framePointerLock;framePointerLock=null;if(lock){lock.ended=true;if(lock.element.id==='frame-engine-canvas'&&(lock.buttons&2))framePointerMenuBlocked=true;try{if(lock.element.hasPointerCapture(lock.id))lock.element.releasePointerCapture(lock.id);}catch{}}const doc=lock?.element.ownerDocument||FrameViewWindows.inputDocument;if(doc.pointerLockElement)doc.exitPointerLock();}
+function frameUnlockPointer(){const lock=framePointerLock;framePointerLock=null;if(lock){lock.ended=true;if(lock.element.id==='frame-engine-canvas'&&((lock.buttons&2)||lock.hadRight))framePointerMenuBlocked=true;try{if(lock.element.hasPointerCapture(lock.id))lock.element.releasePointerCapture(lock.id);}catch{}}const doc=lock?.element.ownerDocument||FrameViewWindows.inputDocument;if(doc.pointerLockElement)doc.exitPointerLock();}
 function framePointerInsideScreen(x,y,screen){const left=screen.availLeft||0,top=screen.availTop||0;return x>left+2&&x<left+screen.availWidth-3&&y>top+2&&y<top+screen.availHeight-3;}
 function frameEdgePointer(e,element){
   const document=element.ownerDocument,screen=document.defaultView.screen;
   if(!e.isTrusted||!e.buttons||framePointerLock||framePointerLockBlocked||document.pointerLockElement||!element.requestPointerLock||framePointerInsideScreen(e.screenX,e.screenY,screen))return;
-  const lock={element,id:e.pointerId,x:e.clientX,y:e.clientY,buttons:e.buttons,nativeX:e.clientX,nativeY:e.clientY,pending:true};framePointerLock=lock;framePointerLockBlocked=true;
+  const lock={element,id:e.pointerId,x:e.clientX,y:e.clientY,buttons:e.buttons,hadRight:!!(e.buttons&2),nativeX:e.clientX,nativeY:e.clientY,pending:true};framePointerLock=lock;framePointerLockBlocked=true;
   const failed=lock.failed=()=>{if(framePointerLock===lock)framePointerLock=null;};try{const request=element.requestPointerLock();request?.catch(failed);}catch{failed();}
 }
 function frameLockedEvent(type,lock,e){lock.element.dispatchEvent(new PointerEvent(type,{bubbles:true,cancelable:true,pointerId:lock.id,pointerType:'mouse',isPrimary:true,clientX:lock.x,clientY:lock.y,button:e?.button??0,buttons:type==='pointermove'?(e?.buttons??lock.buttons):0,ctrlKey:e?.ctrlKey,shiftKey:e?.shiftKey,altKey:e?.altKey,metaKey:e?.metaKey}));}
@@ -23068,7 +23068,7 @@ window.FrameSpline=(()=>{
         if(polygonGenerator(n.type)){
           if(n.type==='unite'){for(const q of dependenciesFor(n))await evaluate(q);}
           else for(const child of children(n.id)){if(supported.has(child.type))await evaluate(child);else if(child.type==='group')for(const id of descendants(child.id)){const c=node(id);if(supported.has(c.type))await evaluate(c);}}
-          if(!n.enabled){if(n.type==='unite'&&states.has(n.id)){engine.removeSpline(n.nativeHash);delete n.engineIndex;states.delete(n.id);publicationChanged=true;}if(n.type==='boolean'){const hadState=booleanStates.delete(n.id)||states.has(n.id);if(states.has(n.id)){engine.removeSpline(n.nativeHash);delete n.engineIndex;states.delete(n.id);}if(hadState||n.splineError){delete n.splineError;booleanVisibilityChanged=true;publicationChanged=true;}}return null;}
+          if(!n.enabled){if(n.type==='unite'&&states.has(n.id)){engine.removeSpline(n.nativeHash);delete n.engineIndex;states.delete(n.id);publicationChanged=true;}if(n.type==='boolean'&&(booleanStates.delete(n.id)||n.splineError)){delete n.splineError;booleanVisibilityChanged=true;publicationChanged=true;}return null;}
           const preview=n.type==='unite'&&isEditing();if(preview)uniteAfterGesture=true;
           try{
             const occurrences=[n.id,...descendants(n.id)].map(node).filter(q=>['instance','cloner','symmetry'].includes(q.type)),prepared=new Set();
@@ -23130,31 +23130,34 @@ window.FrameSpline=(()=>{
             const sameTopo=sameFamily&&existing?.fastPatch?.topoKey===tKey&&(existing.fastPatch.uvRev||0)===uvRev&&(mode==='organic'||isTopologicalCellPlan(existing.fastPatch.resolvedCells));
             const liveLock=editingNow;
             const sKey=sameTopo&&mode==='cad'&&!liveLock?engine.fastPatchSubdivKey(data,existing.fastPatch.resolvedCells.fills,'cad',0,existing.fastPatch.patchUV):null;
-            if(sameTopo&&(mode==='organic'||liveLock||existing.fastPatch.subdivKey===sKey)){
-              await finishConstruction?.();
-              state.cellBindings=old?.cellBindings;state.cellSources=old?.cellSources;
-              engine.updateFastPatchInPlace(n,existing,data,{autoLod,live:editingNow});
-              if(!editingNow&&existing.fastPatch?.normalTask)await existing.fastPatch.normalTask;
-              if(editingNow)state.signature=null;
-              const {gpuCells,knownSurfaceKinds}=editingNow&&old?.report?.diagnostics?.knownSurfaceKinds?{gpuCells:old.report.gpuCells??0,knownSurfaceKinds:old.report.diagnostics.knownSurfaceKinds}:reportSurfaceMeta(existing.fastPatch.resolvedCells.fills);
-              state.report={backend:mode==='organic'?'gpu-organic-patch':'gpu-rmf-patch',mode,subdiv:existing.fastPatch.fullLod,cells:existing.fastPatch.resolvedCells.fills.length,gpuCells,resolverReused:true,inPlace:true,diagnostics:{...existing.fastPatch.resolvedCells.diagnostics,knownSurfaceKinds}};
-            }else{
-              const cTopo=cellTopoKey(data),priorFP=existing?.fastPatch;
-              const reusePlan=sameFamily&&priorFP?.cellTopoKey===cTopo&&isTopologicalCellPlan(priorFP.resolvedCells)?priorFP.resolvedCells:null;
-              const resolverReused=!!(preResolved?.fills||reusePlan);
-              const resolved=preResolved?.fills?preResolved:(reusePlan||await call(construction?'cold:'+construction.group.id+':0':0,'resolve',{data}));
-              await finishConstruction?.();
-              const editing=isEditing();if(node(n.id)!==n||n.type!==type||engine.scene!==space||!editing&&!editingNow&&!current()){dirty=true;return null;}
-              if(editing||editingNow){current=()=>node(n.id)===n&&n.type===type&&engine.scene===space;state.signature=null;if(!editing)dirty=true;}
-              if(!resolved?.fills?.length)throw Error('Cage has no fillable cells');
-              if(resolved.diagnostics?.candidateCapReached||resolved.diagnostics?.cycleSearchComplete===false)throw Error('Spline cage exceeds the resolver search budget');
-              state.cellBindings=resolved.fills.map(fill=>({id:fill.id,edges:[...new Set(fill.loops.flatMap(loop=>loop.map(ref=>ref.edge)))]}));
-              if(!await engine.installFastPatch(n,data,resolved,{mode,subdiv,autoLod,topoKey:tKey,subdivKey:sKey},current)){state.signature=null;dirty=true;return null;}
-              const installed=engine.scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
-              if(installed?.fastPatch){installed.fastPatch.uvRev=uvRev;installed.fastPatch.cellTopoKey=cTopo;installed.fastPatch.ownerType=type;}
-              const {gpuCells,knownSurfaceKinds}=reportSurfaceMeta(resolved.fills);
-              state.report={backend:mode==='organic'?'gpu-organic-patch':'gpu-rmf-patch',mode,subdiv:installed?.fastPatch?.fullLod||subdiv,cells:resolved.fills.length,gpuCells,resolverReused,inPlace:false,diagnostics:{...resolved.diagnostics,knownSurfaceKinds}};
-            }}}}
+              if(sameTopo&&(mode==='organic'||liveLock||existing.fastPatch.subdivKey===sKey)){
+                await finishConstruction?.();
+                state.cellBindings=old?.cellBindings;state.cellSources=old?.cellSources;
+                const priorSigs=existing.fastPatch.cellSigs;
+                engine.updateFastPatchInPlace(n,existing,data,{autoLod,live:editingNow});
+                if(!editingNow&&existing.fastPatch?.normalTask)await existing.fastPatch.normalTask;
+                if(editingNow)state.signature=null;
+                const {gpuCells,knownSurfaceKinds}=editingNow&&old?.report?.diagnostics?.knownSurfaceKinds?{gpuCells:old.report.gpuCells??0,knownSurfaceKinds:old.report.diagnostics.knownSurfaceKinds}:reportSurfaceMeta(existing.fastPatch.resolvedCells.fills);
+                const cachedCells=existing.fastPatch.lastCachedCells??(priorSigs?existing.fastPatch.resolvedCells.fills.length:0);
+                state.report={backend:mode==='organic'?'gpu-organic-patch':'gpu-rmf-patch',mode,subdiv:existing.fastPatch.fullLod,cells:existing.fastPatch.resolvedCells.fills.length,cachedCells,cpuTriangleCacheBytes:0,gpuCells,resolverReused:true,inPlace:true,diagnostics:{...existing.fastPatch.resolvedCells.diagnostics,knownSurfaceKinds}};
+              }else{
+                const cTopo=cellTopoKey(data),priorFP=existing?.fastPatch;
+                const reusePlan=sameFamily&&priorFP?.cellTopoKey===cTopo&&isTopologicalCellPlan(priorFP.resolvedCells)?priorFP.resolvedCells:null;
+                const resolverReused=!!(preResolved?.fills||reusePlan);
+                const resolved=preResolved?.fills?preResolved:(reusePlan||await call(construction?'cold:'+construction.group.id+':0':0,'resolve',{data}));
+                await finishConstruction?.();
+                const editing=isEditing();if(node(n.id)!==n||n.type!==type||engine.scene!==space||!editing&&!editingNow&&!current()){dirty=true;return null;}
+                if(editing||editingNow){current=()=>node(n.id)===n&&n.type===type&&engine.scene===space;state.signature=null;if(!editing)dirty=true;}
+                if(!resolved?.fills?.length)throw Error('Cage has no fillable cells');
+                if(resolved.diagnostics?.candidateCapReached||resolved.diagnostics?.cycleSearchComplete===false)throw Error('Spline cage exceeds the resolver search budget');
+                state.cellBindings=resolved.fills.map(fill=>({id:fill.id,edges:[...new Set(fill.loops.flatMap(loop=>loop.map(ref=>ref.edge)))]}));
+                if(!await engine.installFastPatch(n,data,resolved,{mode,subdiv,autoLod,topoKey:tKey,subdivKey:sKey,priorCellSigs:priorFP?.cellSigs||null,priorPlanarProofs:priorFP?.planarProofs||null},current)){state.signature=null;dirty=true;return null;}
+                const installed=engine.scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
+                if(installed?.fastPatch){installed.fastPatch.uvRev=uvRev;installed.fastPatch.cellTopoKey=cTopo;installed.fastPatch.ownerType=type;}
+                const {gpuCells,knownSurfaceKinds}=reportSurfaceMeta(resolved.fills);
+                const cachedCells=installed?.fastPatch?.lastCachedCells||0;
+                state.report={backend:mode==='organic'?'gpu-organic-patch':'gpu-rmf-patch',mode,subdiv:installed?.fastPatch?.fullLod||subdiv,cells:resolved.fills.length,cachedCells,cpuTriangleCacheBytes:0,gpuCells,resolverReused,inPlace:false,diagnostics:{...resolved.diagnostics,knownSurfaceKinds}};
+              }}}}
           await finishConstruction?.();directSurfaces.delete(data);const displayData=displayCages.get(data)||data,offsetBase=offsetDisplayBases.get(displayData);offsetDisplayBases.delete(displayData);
           if(!(editingNow&&isEditable(n)&&engine.splineDisplays.has(n.nativeHash))&&await engine.setSplineDisplay(n.nativeHash,displayData,generators.has(n.type)||solids.has(n.type),current,editingNow&&['spline','spline_patch'].includes(n.type)?changes:null,offsetBase)===false){state.signature=null;dirty=true;return null;}
           if(n.type==='spline_patch'&&!editingNow){
@@ -28231,7 +28234,7 @@ window.frameEngine=(()=>{
       if(nativeIOBusy||selectionBusy||editDrag||gizmoSession||coreNumeric||editFinishing)return;
       const edgeVertices=kind==='element'&&elementMode==='edge'&&value==='vertex',meshVertices=edgeVertices&&selectionScope==='components'&&!!renderer?.boxSelection;const splineRows=edgeVertices?[...FrameSpline.edits.values()].map(row=>({hash:row.hash,selection:FrameSpline.componentVertices(frameNodeByHash(row.hash).splineData,row.selection)})):[];const indices=kind==='element'&&scene?currentSelectionMeshes().map(m=>scene.meshes.indexOf(m)):[],knownHashes=new Set(poseObjects().map(o=>o.hash)),hashes=nodes.filter(n=>selected.has(n.id)&&knownHashes.has(n.nativeHash)).map(n=>n.nativeHash);if(!hashes.length)hashes.push(...objectSelection);
       if(kind==='element'&&value!==elementMode&&renderer?.boxSelection)clearBoxSelection(renderer);if(kind==='element'&&value!==elementMode){endPolygonTool();}
-      if(kind==='element'){elementMode=value;if(value!=='object')warmComponentEditing(renderer);boundsFlashUntil=0;for(const svg of gizmoViews.values())svg.querySelector('.frame-bounds-flash')?.remove();gizmoViewStates.clear();}else{viewShadings[viewIndex]=shadingMode=value;if(!isRenderShading(value))previewCamera=null;}
+      if(kind==='element'){elementMode=value;if(value!=='object')warmComponentEditing(renderer);boundsFlashUntil=0;for(const svg of gizmoViews.values())svg.querySelector('.frame-bounds-flash')?.remove();gizmoViewStates.clear();}else{viewShadings[viewIndex]=shadingMode=value;if(viewIndex===0&&!isRenderShading(value))previewCamera=null;}
       for(const b of document.querySelectorAll('[data-mode-kind]'))b.setAttribute('aria-pressed',String(b.dataset.modeKind==='element'?b.dataset.modeValue===elementMode:b.dataset.modeValue===shadingMode));
       canvas.dataset.elementMode=elementMode;canvas.dataset.shadingMode=shadingMode;
       if(renderer){renderer.frameSamples=[];renderer.frameSampleKey='';}
@@ -28867,14 +28870,16 @@ window.frameEngine=(()=>{
       const types={bounds:['read-only-storage','storage','storage','uniform','read-only-storage','uniform'],faces:['read-only-storage','read-only-storage','read-only-storage','storage','uniform'],topology:['read-only-storage','storage','storage','storage','storage','storage','storage','uniform'],links:['read-only-storage','read-only-storage','read-only-storage','read-only-storage','storage','uniform'],smooth:['read-only-storage','read-only-storage','read-only-storage','read-only-storage','storage','storage','storage','uniform'],edgeKinds:['read-only-storage','read-only-storage','storage','uniform'],creases:['read-only-storage','read-only-storage','read-only-storage','storage','uniform','uniform','read-only-storage','read-only-storage'],stats:['read-only-storage','read-only-storage','storage','read-only-storage','storage','storage','uniform']};
       await Promise.all(Object.entries(sources).map(async ([name, code]) => {
         const module = device.createShaderModule({label:name,code});
-        const compilation=await module.getCompilationInfo();
-        const errors=compilation.messages.filter(m=>m.type==='error');
-        if(errors.length)throw Error(name+': '+errors.map(m=>m.lineNum+': '+m.message).join('; '));
         const group=device.createBindGroupLayout({entries:types[name].map((type,binding)=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type}}))});
         const layout=device.createPipelineLayout({bindGroupLayouts:[group]});
-        return Promise.all((name === 'bounds' ? ['boundsPart','boundsFinal'] : name === 'smooth' ? ['reset','main'] : ['main']).map(async entryPoint => {
-          pipelines[entryPoint === 'main' ? name : entryPoint === 'reset' ? 'smoothReset' : entryPoint] = await device.createComputePipelineAsync({label:name+':'+entryPoint,layout,compute:{module,entryPoint}});
-        }));
+        const [compilation]=await Promise.all([
+          module.getCompilationInfo(),
+          ...(name === 'bounds' ? ['boundsPart','boundsFinal'] : name === 'smooth' ? ['reset','main'] : ['main']).map(async entryPoint => {
+            pipelines[entryPoint === 'main' ? name : entryPoint === 'reset' ? 'smoothReset' : entryPoint] = await device.createComputePipelineAsync({label:name+':'+entryPoint,layout,compute:{module,entryPoint}});
+          })
+        ]);
+        const errors=compilation.messages.filter(m=>m.type==='error');
+        if(errors.length)throw Error(name+': '+errors.map(m=>m.lineNum+': '+m.message).join('; '));
       }));
       return pipelines;
     }
@@ -29004,7 +29009,8 @@ window.frameEngine=(()=>{
         }
       `});
       const layout=device.createPipelineLayout({bindGroupLayouts:[device.createBindGroupLayout({entries:['read-only-storage','storage','read-only-storage','storage','storage','storage','uniform'].map((type,binding)=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type}}))})]});
-      return {pack:await device.createComputePipelineAsync({layout,compute:{module,entryPoint:'pack'}}),remap:await device.createComputePipelineAsync({layout,compute:{module,entryPoint:'remap'}})};
+      const [pack,remap]=await Promise.all([device.createComputePipelineAsync({layout,compute:{module,entryPoint:'pack'}}),device.createComputePipelineAsync({layout,compute:{module,entryPoint:'remap'}})]);
+      return {pack,remap};
     }
     function packDenseNormals(gpu,mesh,normalCount,aliases=mesh.renderIndices){
       const d=gpu.device,w=normalWorkspace(gpu,mesh.triangleCount,mesh.count);
@@ -29769,7 +29775,7 @@ window.frameEngine=(()=>{
         }
         if(needReplicas)syncReplicas();
       }
-      if(geometryChanged)geometryPoseEpoch++;
+      if(geometryChanged){geometryPoseEpoch++;measurementCache=null;}
       poseEpoch++;return geometryChanged;
     }
     function objectDescendants(h,objects=poseObjects()){let children=objects===poseRecordCache?.objects?poseRecordCache.children:null;if(!children){children=new Map();for(const o of objects){if(!children.has(o.parent))children.set(o.parent,[]);children.get(o.parent).push(o.hash);}if(objects===poseRecordCache?.objects)poseRecordCache.children=children;}const out=[h],seen=new Set(out);for(let i=0;i<out.length;i++)for(const hash of children.get(out[i])||[])if(!seen.has(hash)){seen.add(hash);out.push(hash);}return out;}
@@ -32634,16 +32640,16 @@ ${NATIVE_LINE_VISIBILITY}
 fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(input.color,1);}
 @fragment fn fs(input:Line)->@location(0) vec4f{return lineColor(input);}
 `;const module=device.createShaderModule({label:'native visible surface lines',code:source});
-      const info=await module.getCompilationInfo();if(info.messages.some(m=>m.type==='error'))throw Error(info.messages.filter(m=>m.type==='error').map(m=>m.lineNum+': '+m.message).join('; '));
       const globalLayout=device.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,buffer:{type:'uniform'}},{binding:1,visibility:GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'uint'}},{binding:2,visibility:GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'depth'}},{binding:3,visibility:GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'unfilterable-float'}}]}),meshLayout=device.createBindGroupLayout({entries:[...[0,1,5,6,7].map(binding=>({binding,visibility:binding===1||binding===5?GPUShaderStage.VERTEX:binding===6||binding===7?GPUShaderStage.FRAGMENT:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}})),...[2,3].map(binding=>({binding,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,buffer:{type:'uniform'}})),{binding:4,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'uint',viewDimension:'2d-array'}}]}),instanceLayout=device.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}}]}),layout=device.createPipelineLayout({bindGroupLayouts:[globalLayout,meshLayout,instanceLayout]});
       const makePipeline=(label,nativeInstances)=>device.createRenderPipelineAsync({
         label,layout,vertex:{module,entryPoint:'vs',constants:{nativeInstances}},
         fragment:{module,entryPoint:'fs',constants:{nativeInstances},targets:lineTargets},
         primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'always'},
       });
-      const [pipeline,instancePipeline]=await Promise.all([
-        makePipeline('native visible surface lines',false),makePipeline('native instanced surface lines',true),
+      const [info,pipeline,instancePipeline]=await Promise.all([
+        module.getCompilationInfo(),makePipeline('native visible surface lines',false),makePipeline('native instanced surface lines',true),
       ]);
+      if(info.messages.some(m=>m.type==='error'))throw Error(info.messages.filter(m=>m.type==='error').map(m=>m.lineNum+': '+m.message).join('; '));
       const emptyFrames=makeGPUBuffer(device,{label:'unused native line instances',size:128,usage:GPUBufferUsage.STORAGE}),emptyInstances=device.createBindGroup({layout:instanceLayout,entries:[{binding:0,resource:{buffer:emptyFrames}}]});return {pipeline,instancePipeline,instanceLayout,emptyFrames,emptyInstances,source,globalLayout,meshLayout,globals:new WeakMap(),filters:new WeakMap()};
     }
     function nativeFilteredLinePipeline(r,state,filter){
@@ -33735,7 +33741,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           @vertex fn vs(@builtin(vertex_index) v:u32)->@builtin(position) vec4f{return vec4f(f32((v<<1u)&2u)*2.-1.,f32(v&2u)*2.-1.,0,1);}
           @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f{return textureLoad(overlay,vec2i(p.xy),0);}
         `});
-        const composite=await d.createRenderPipelineAsync({
+        const compositeJob=d.createRenderPipelineAsync({
           label:'render overlay composite',layout:'auto',
           vertex:{module:compMod,entryPoint:'vs'},
           fragment:{module:compMod,entryPoint:'fs',targets:[{format:r.format,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},
@@ -33748,10 +33754,10 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
             d.createRenderPipelineAsync({label:'render overlay wire '+key,layout:r.surfaceLayout,vertex:{module,entryPoint:'wireSurfaceVS',constants},fragment:{module,entryPoint:'renderOverlayFS',constants,targets:r.wireTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}}).then(p=>wirePipelines.set(key,p))
           );
         }
-        await Promise.all(jobs);
+        const [composite]=await Promise.all([compositeJob,...jobs]);
         if(renderer!==r||r.dead)return null;
         r.renderOverlayState={composite,wirePipelines,groups:new WeakMap()};
-        draw(true,true);
+        if(viewShadings.some(isRenderShading))draw(true,true);
         return r.renderOverlayState;
       })().catch(error=>{r.renderOverlayInit=null;editError(error);});
       return null;
@@ -33872,13 +33878,14 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         d.queue.submit([encoder.finish()]);
       }finally{
         canvas=activeCanvas;viewIndex=activeIndex;shadingMode=activeShading;restoreCamera(savedCam);
-        d.queue.writeBuffer(r.uniform,0,cameraUniform(r.width||1,r.height||1));
+        const restored=cameraUniform(r.width||1,r.height||1);restored[35]=r.surfaceUniformFlag||0;
+        d.queue.writeBuffer(r.uniform,0,restored);
       }
     }
 
     function renderPassiveViews(){
       if(!renderer?.ortho||!scene)return;
-      const activeCanvas=canvas,activeIndex=viewIndex,camera=captureCamera(),activeShading=shadingMode,r=renderer,d=r.device;
+      const activeCanvas=canvas,activeIndex=viewIndex,camera=captureCamera(),activeShading=shadingMode,r=renderer,d=r.device;let wroteUniform=false;
       try{for(const i of frameViewSections.keys()){
         if(i===activeIndex||!frameViewVisible(i))continue;canvas=frameViewCanvases.get(i);if(!canvas?.getClientRects().length)continue;
         let v=passiveViews.get(i);if(!v){const context=canvas.getContext('webgpu');context.configure({device:d,format:navigator.gpu.getPreferredCanvasFormat(),alphaMode:'opaque'});v={context};passiveViews.set(i,v);}
@@ -33904,12 +33911,12 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         }
         if(!v.depth||v.width!==width||v.height!==height){releaseGPU(v.depth);releaseGPU(v.wireIds);releaseGPU(v.wirePlanes);releaseGPU(v.pluginDepth);releaseGPU(v.renderOverlay);v.wireIds=null;v.wirePlanes=null;v.pluginDepth=null;v.renderOverlay=null;canvas.width=v.width=width;canvas.height=v.height=height;v.depth=d.createTexture({label:'inactive view depth',size:[width,height],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});gpuAllocations.set(v.depth,width*height*4);allocatedBytes+=width*height*4;gpuAllocationPeak=Math.max(gpuAllocationPeak,allocatedBytes);}
         if(polygonWire()&&!v.wireIds){v.wireIds=makeWireIDTarget(r,width,height,'inactive view visible triangle owners');v.wirePlanes=makeWirePlaneTarget(r,width,height);}
-        const uniforms=cameraUniform(width,height);uniforms[35]=polygonWire()?1:0;d.queue.writeBuffer(r.uniform,0,uniforms);
+        const uniforms=cameraUniform(width,height);uniforms[35]=polygonWire()?1:0;d.queue.writeBuffer(r.uniform,0,uniforms);wroteUniform=true;
         const encoder=d.createCommandEncoder(),color=v.context.getCurrentTexture(),background=transformBackground(r,encoder,width,height),mask=encodeWireRaster(r,encoder,width,height,background?m=>background.moving.has(m):undefined),pass=encoder.beginRenderPass({colorAttachments:[{view:color.createView(),clearValue:frameViewportClear,loadOp:'clear',storeOp:'store'},...polygonWire()?[{view:v.wireIds.createView(),clearValue:[0,0,0,0],loadOp:'clear',storeOp:'store'},{view:v.wirePlanes.createView(),clearValue:[0,0,0,0],loadOp:'clear',storeOp:'store'}]:[]],depthStencilAttachment:{view:v.depth.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
         if(background)restoreTransformBackground(r,pass,background);
         renderGeometry(r,pass,width,height,background?m=>background.moving.has(m):undefined,!background||!['wireframe','isoparms'].includes(shadingMode),mask,true,orderedDraw);
         pass.end();renderMaterialPluginPass(r,()=>renderPluginViewports(r,encoder,color,v.depth,'opaque'));renderDeferredSceneLines(r,encoder,color,v.depth,width,height,!background||!['wireframe','isoparms'].includes(shadingMode),v.wireIds,background);renderMaterialTransparency(r,encoder,color,v.depth,width,height,orderedDraw);renderPluginSurfaceStyles(r,encoder,color,v.depth);renderMaterialPluginPass(r,()=>renderPluginViewports(r,encoder,color,v.depth));renderPluginSurfaceStyles(r,encoder,color,v.depth,true);renderPolygonVertices(r,encoder,color,v.depth,v.wireIds||r.triangleIds);renderBoxSelection(r,encoder,color,v.depth,v.wireIds||r.triangleIds);d.queue.submit([encoder.finish()]);v.scene=scene;v.key=key;canvas.dataset.frames=String((+canvas.dataset.frames||0)+1);
-      }}finally{canvas=activeCanvas;viewIndex=activeIndex;shadingMode=activeShading;restoreCamera(camera);r.device.queue.writeBuffer(r.uniform,0,cameraUniform(r.width||1,r.height||1));}
+      }}finally{canvas=activeCanvas;viewIndex=activeIndex;shadingMode=activeShading;restoreCamera(camera);if(wroteUniform){const restored=cameraUniform(r.width||1,r.height||1);restored[35]=r.surfaceUniformFlag||0;r.device.queue.writeBuffer(r.uniform,0,restored);}}
     }
     function warmAssemblyViews(r){
       if(!r.assemblyViewsReady)r.assemblyViewsReady=Promise.all([ensureOrthoPipelines(r),posedPipelines(r,false),posedPipelines(r,true)]).catch(editError);
@@ -33946,7 +33953,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         const context = canvas.getContext('webgpu');
         const format = navigator.gpu.getPreferredCanvasFormat();
         context.configure({ device, format, alphaMode: 'opaque' });
-        const environment=await createViewportEnvironment(device);
+        const environmentPromise=createViewportEnvironment(device);
         const shaderSource = `
           ${CAMERA_RELATIVE_WGSL}
           ${ENVIRONMENT_WGSL}
@@ -34116,53 +34123,56 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           }
 
         `;const shader=device.createShaderModule({code:shaderSource});
-        const shaderInfo=await shader.getCompilationInfo();
-        if(shaderInfo.messages.some(m=>m.type==='error'))throw Error(shaderInfo.messages.filter(m=>m.type==='error').map(m=>m.lineNum+': '+m.message).join('; '));
         const surfaceLayout=device.createPipelineLayout({bindGroupLayouts:[
           device.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'uniform'}},...[1,2].map(binding=>({binding,visibility:GPUShaderStage.FRAGMENT,texture:{sampleType:'float',viewDimension:'cube'}})),{binding:3,visibility:GPUShaderStage.FRAGMENT,sampler:{type:'filtering'}}]}),
           device.createBindGroupLayout({entries:[...[0,2,3,4,5].map(binding=>({binding,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'read-only-storage'}})),{binding:13,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'read-only-storage'}},{binding:6,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,texture:{sampleType:'uint',viewDimension:'2d-array'}},{binding:7,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'uniform'}},{binding:8,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'uniform'}},{binding:9,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'uniform'}}]})
         ]});
         const surfaceTargets=[{format}],lineTargets=[{format}],edgeTargets=[{format,blend:{color:{srcFactor:'constant',dstFactor:'zero'},alpha:{srcFactor:'one',dstFactor:'zero'}}}],wireTargets=[{format},{format:'r32uint'},{format:'rgba32float'}];
-        const pipeline = await device.createRenderPipelineAsync({
-          layout: surfaceLayout,
-          vertex: { module: shader, entryPoint: 'vs' },
-          fragment: { module: shader, entryPoint: 'fs', targets: surfaceTargets },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-        });
-        const uniform = makeGPUBuffer(device,{ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uniform } },...environmentEntries(environment)] });
-        const gridPipeline = await device.createRenderPipelineAsync({
-          layout: 'auto',
-          vertex: { module: shader, entryPoint: 'gridVS', buffers: [{ arrayStride: 24, attributes: [
-            { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' },
-          ] }] },
-          fragment: { module: shader, entryPoint: 'gridFS', targets: lineTargets },
-          primitive: { topology: 'line-list' },
-          depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
-        });
-        const gridBindGroup = device.createBindGroup({ layout: gridPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uniform } }] });
-
-        const wireSurfacePipeline=await device.createRenderPipelineAsync({layout:surfaceLayout,vertex:{module:shader,entryPoint:'wireSurfaceVS'},fragment:{module:shader,entryPoint:'wireSurfaceFS',targets:wireTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});
         const edgeLayout=device.createPipelineLayout({bindGroupLayouts:[device.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX,buffer:{type:'uniform'}}]}),device.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage'}},{binding:6,visibility:GPUShaderStage.VERTEX,texture:{sampleType:'uint',viewDimension:'2d-array'}},{binding:7,visibility:GPUShaderStage.VERTEX,buffer:{type:'uniform'}},{binding:9,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{type:'uniform'}}]})]});
-        const edgePipeline=await device.createRenderPipelineAsync({layout:edgeLayout,vertex:{module:shader,entryPoint:'meshEdgeVS'},fragment:{module:shader,entryPoint:'gridFS',targets:edgeTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}});
-        const edgeUniforms=device.createBindGroup({layout:edgePipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:uniform}}]});
-        const idPipeline=await device.createRenderPipelineAsync({label:'visible triangle IDs',layout:surfaceLayout,vertex:{module:shader,entryPoint:'idVS'},fragment:{module:shader,entryPoint:'idFS',targets:[{format:'r32uint'}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});
-        const [hoverPresentation,featureHover,compute,connected,normalPacking,nativeSurfaceLines]=await Promise.all([
+        const pickShader=device.createShaderModule({label:'world cursor ray',code:pickWGSL(false)});
+        const pickLayout=device.createPipelineLayout({bindGroupLayouts:[device.createBindGroupLayout({entries:['read-only-storage','read-only-storage','uniform','storage'].map((type,binding)=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type}}))})]});
+        const [
+          environment,shaderInfo,
+          pipeline,gridPipeline,wireSurfacePipeline,edgePipeline,idPipeline,
+          hoverPresentation,featureHover,compute,connected,normalPacking,nativeSurfaceLines,
+          pickInfo,pickPipeline,pickResolvePipeline
+        ]=await Promise.all([
+          environmentPromise,shader.getCompilationInfo(),
+          device.createRenderPipelineAsync({
+            layout: surfaceLayout,
+            vertex: { module: shader, entryPoint: 'vs' },
+            fragment: { module: shader, entryPoint: 'fs', targets: surfaceTargets },
+            primitive: { topology: 'triangle-list', cullMode: 'none' },
+            depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+          }),
+          device.createRenderPipelineAsync({
+            layout: 'auto',
+            vertex: { module: shader, entryPoint: 'gridVS', buffers: [{ arrayStride: 24, attributes: [
+              { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' },
+            ] }] },
+            fragment: { module: shader, entryPoint: 'gridFS', targets: lineTargets },
+            primitive: { topology: 'line-list' },
+            depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less-equal' },
+          }),
+          device.createRenderPipelineAsync({layout:surfaceLayout,vertex:{module:shader,entryPoint:'wireSurfaceVS'},fragment:{module:shader,entryPoint:'wireSurfaceFS',targets:wireTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}}),
+          device.createRenderPipelineAsync({layout:edgeLayout,vertex:{module:shader,entryPoint:'meshEdgeVS'},fragment:{module:shader,entryPoint:'gridFS',targets:edgeTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}),
+          device.createRenderPipelineAsync({label:'visible triangle IDs',layout:surfaceLayout,vertex:{module:shader,entryPoint:'idVS'},fragment:{module:shader,entryPoint:'idFS',targets:[{format:'r32uint'}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}}),
           createHoverPresentation(device,format),createFeatureHover(device,primitiveIndex),
           createComputePipelines(device),createConnectedPipelines(device),createNormalPacking(device),createNativeSurfaceLines(device,lineTargets),
+          pickShader.getCompilationInfo(),
+          device.createComputePipelineAsync({layout:pickLayout,compute:{module:pickShader,entryPoint:'main'}}),
+          device.createComputePipelineAsync({layout:pickLayout,compute:{module:pickShader,entryPoint:'resolve'}}),
         ]);
+        if(shaderInfo.messages.some(m=>m.type==='error'))throw Error(shaderInfo.messages.filter(m=>m.type==='error').map(m=>m.lineNum+': '+m.message).join('; '));
+        if(pickInfo.messages.some(m=>m.type==='error'))throw Error(pickInfo.messages.filter(m=>m.type==='error').map(m=>m.message).join('; '));
+        const uniform = makeGPUBuffer(device,{ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uniform } },...environmentEntries(environment)] });
+        const gridBindGroup = device.createBindGroup({ layout: gridPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uniform } }] });
+        const edgeUniforms=device.createBindGroup({layout:edgePipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:uniform}}]});
         const frameMeter=createFrameMeter(device,timed);
         const normalPackCounter=makeGPUBuffer(device,{size:16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
         const boundsAll=makeGPUBuffer(device,{size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
         const boundsSelected=makeGPUBuffer(device,{size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});device.queue.writeBuffer(boundsSelected,0,new Uint32Array([1,0,0,0]));
-
-        const pickShader=device.createShaderModule({label:'world cursor ray',code:pickWGSL(false)});
-        const pickInfo=await pickShader.getCompilationInfo();
-        if(pickInfo.messages.some(m=>m.type==='error'))throw Error(pickInfo.messages.filter(m=>m.type==='error').map(m=>m.message).join('; '));
-        const pickLayout=device.createPipelineLayout({bindGroupLayouts:[device.createBindGroupLayout({entries:['read-only-storage','read-only-storage','uniform','storage'].map((type,binding)=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type}}))})]});
-        const pickPipeline=await device.createComputePipelineAsync({layout:pickLayout,compute:{module:pickShader,entryPoint:'main'}});
-        const pickResolvePipeline=await device.createComputePipelineAsync({layout:pickLayout,compute:{module:pickShader,entryPoint:'resolve'}});
 
         renderer = { environment,nativeSurfaceLines,shader, shaderSource, surfaceLayout, edgeLayout, surfaceTargets, wireTargets, lineTargets, edgeTargets, format, epoch:++gpuEpoch,dead:false,device, context, pipeline, wireSurfacePipeline, primitiveIndex, idPipeline, hoverPresentation, featureHover, featureDraws:[], frameMeter, frameSamples:[], uniform, bindGroup, gridPipeline, gridBindGroup, edgePipeline, edgeUniforms, compute, connected, normalPacking, normalPackCounter, boundsAll, boundsSelected, pickPool:[], boundsPool:[], pickPipeline, pickResolvePipeline, depth: null, width: 0, height: 0 };
         renderer.dummyBuffer=makeGPUBuffer(device,{size:16,usage:GPUBufferUsage.STORAGE});
@@ -34177,7 +34187,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           if(renderer!==session)return;
           canvas.dataset.operationError=event.error.message;
         });
-        setTimeout(()=>{if(renderer===session&&!session.dead)withBackgroundShaderWarmup(()=>{ensureRenderOverlay(session);warmPlantSurfaces(session);ensureFastPatchPipelines(session).catch(()=>{});});},0);
+        setTimeout(()=>{if(renderer===session&&!session.dead)withBackgroundShaderWarmup(()=>{ensureFastPatchPipelines(session).catch(()=>{}).finally(()=>{if(renderer===session&&!session.dead)withBackgroundShaderWarmup(()=>{ensureRenderOverlay(session);warmPlantSurfaces(session);});});});},0);
         return renderer;
       })();
       try { return await rendererPromise; }
@@ -34252,15 +34262,12 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           }return id;
         }
       `});
-      const info=await module.getCompilationInfo(),errors=info.messages.filter(m=>m.type==='error');if(errors.length)throw Error(errors.map(m=>m.message).join('; '));
       const visibility=GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE;
       const globalLayout=device.createBindGroupLayout({entries:[{binding:0,visibility,buffer:{type:'uniform'}},{binding:1,visibility:GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'depth'}},{binding:2,visibility:GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'uint'}}]});
       const meshLayout=device.createBindGroupLayout({entries:[...[0,1,2].map(binding=>({binding,visibility,buffer:{type:'read-only-storage'}})),...[3,4].map(binding=>({binding,visibility,texture:{sampleType:'uint',viewDimension:'2d-array'}})),{binding:5,visibility,buffer:{type:'uniform'}},{binding:6,visibility,buffer:{type:'uniform'}}]});
       const layout=device.createPipelineLayout({bindGroupLayouts:[globalLayout,meshLayout]}),make=(entryPoint,topology)=>device.createRenderPipelineAsync({label:entryPoint,layout,vertex:{module,entryPoint},fragment:{module,entryPoint:'fs',targets:[{format:'r32uint'}]},primitive:{topology},depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'less'}});
-      const vertex=await make('vertexVS','point-list'),edge=await make('edgeVS','line-list');
-      const markers=await device.createRenderPipelineAsync({label:'visible polygon vertices',layout,vertex:{module,entryPoint:'markerVS'},fragment:{module,entryPoint:'markerFS',targets:[{format:navigator.gpu.getPreferredCanvasFormat()}]},primitive:{topology:'triangle-list'}});
-      const softLayout=device.createBindGroupLayout({entries:[{binding:3,visibility:GPUShaderStage.FRAGMENT,buffer:{type:'read-only-storage'}},{binding:4,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage'}}]}),softMarkers=await device.createRenderPipelineAsync({label:'Soft Selection influence colors',layout:device.createPipelineLayout({bindGroupLayouts:[globalLayout,meshLayout,softLayout]}),vertex:{module,entryPoint:'softMarkerVS'},fragment:{module,entryPoint:'softMarkerFS',targets:[{format:navigator.gpu.getPreferredCanvasFormat()}]},primitive:{topology:'triangle-list'}});
-      const pointLayout=device.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},{binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},{binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform'}}]}),pointRaster=await device.createComputePipelineAsync({label:'screen bounded polygon vertices',layout:device.createPipelineLayout({bindGroupLayouts:[globalLayout,meshLayout,pointLayout]}),compute:{module,entryPoint:'rasterPoints'}});
+      const softLayout=device.createBindGroupLayout({entries:[{binding:3,visibility:GPUShaderStage.FRAGMENT,buffer:{type:'read-only-storage'}},{binding:4,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage'}}]});
+      const pointLayout=device.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},{binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},{binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform'}}]});
       const pointPaint=device.createShaderModule({label:'pixel union of polygon markers',code:`struct Config{size:vec2u,dpr:f32,selected:u32};
 @group(0) @binding(0) var<storage,read> pixels:array<u32>;
 @group(0) @binding(1) var<uniform> cfg:Config;
@@ -34274,7 +34281,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
  }}return false;
 }
 @fragment fn fs(@builtin(position) pixel:vec4f)->@location(0) vec4f{let p=vec2i(pixel.xy);if(cfg.selected!=0u&&occupied(p,1u)){return vec4f(1.,.48,.08,1); }if(occupied(p,0u)){return vec4f(.6,.64,.7,1);}discard;return vec4f(0);}
-`});const pointInfo=await pointPaint.getCompilationInfo();if(pointInfo.messages.some(m=>m.type==="error"))throw Error(pointInfo.messages.filter(m=>m.type==="error").map(m=>m.message).join("; "));const pointPresent=await device.createRenderPipelineAsync({layout:'auto',vertex:{module:pointPaint,entryPoint:'vs'},fragment:{module:pointPaint,entryPoint:'fs',targets:[{format:navigator.gpu.getPreferredCanvasFormat()}]},primitive:{topology:'triangle-list'}});
+`});
       const searchModule=device.createShaderModule({label:'nearest feature within 10 CSS px',code:`
         struct Cursor{pixel:vec2i,enabled:i32,mode:i32,scale:vec2f,pointer:vec2f}
         @group(0) @binding(0) var ids:texture_2d<u32>;
@@ -34290,8 +34297,21 @@ fn occupied(p:vec2i,channel:u32)->bool{
           if(lane==0u){let v=best[0];winner[0]=select(v.z,0u,v.x==0xffffffffu);winner[1]=v.w%u32(dims.x);winner[2]=v.w/u32(dims.x);winner[3]=v.y;winner[4]=v.x;}
         }
       `});
-      const searchInfo=await searchModule.getCompilationInfo(),searchErrors=searchInfo.messages.filter(m=>m.type==='error');if(searchErrors.length)throw Error(searchErrors.map(m=>m.message).join('; '));
-      const search=await device.createComputePipelineAsync({label:'10 px hover search',layout:'auto',compute:{module:searchModule,entryPoint:'main'}});
+      const [info,pointInfo,searchInfo,vertex,edge,markers,softMarkers,pointRaster,pointPresent,search]=await Promise.all([
+        module.getCompilationInfo(),
+        pointPaint.getCompilationInfo(),
+        searchModule.getCompilationInfo(),
+        make('vertexVS','point-list'),
+        make('edgeVS','line-list'),
+        device.createRenderPipelineAsync({label:'visible polygon vertices',layout,vertex:{module,entryPoint:'markerVS'},fragment:{module,entryPoint:'markerFS',targets:[{format:navigator.gpu.getPreferredCanvasFormat()}]},primitive:{topology:'triangle-list'}}),
+        device.createRenderPipelineAsync({label:'Soft Selection influence colors',layout:device.createPipelineLayout({bindGroupLayouts:[globalLayout,meshLayout,softLayout]}),vertex:{module,entryPoint:'softMarkerVS'},fragment:{module,entryPoint:'softMarkerFS',targets:[{format:navigator.gpu.getPreferredCanvasFormat()}]},primitive:{topology:'triangle-list'}}),
+        device.createComputePipelineAsync({label:'screen bounded polygon vertices',layout:device.createPipelineLayout({bindGroupLayouts:[globalLayout,meshLayout,pointLayout]}),compute:{module,entryPoint:'rasterPoints'}}),
+        device.createRenderPipelineAsync({layout:'auto',vertex:{module:pointPaint,entryPoint:'vs'},fragment:{module:pointPaint,entryPoint:'fs',targets:[{format:navigator.gpu.getPreferredCanvasFormat()}]},primitive:{topology:'triangle-list'}}),
+        device.createComputePipelineAsync({label:'10 px hover search',layout:'auto',compute:{module:searchModule,entryPoint:'main'}})
+      ]);
+      const errors=info.messages.filter(m=>m.type==='error');if(errors.length)throw Error(errors.map(m=>m.message).join('; '));
+      if(pointInfo.messages.some(m=>m.type==="error"))throw Error(pointInfo.messages.filter(m=>m.type==="error").map(m=>m.message).join("; "));
+      const searchErrors=searchInfo.messages.filter(m=>m.type==='error');if(searchErrors.length)throw Error(searchErrors.map(m=>m.message).join('; '));
       return {vertex,edge,markers,softLayout,softMarkers,pointLayout,pointRaster,pointPresent,search,globalLayout,meshLayout,globalGroup:null,searchGroup:null};
     }
     function ensureFeatureTargets(gpu){
@@ -34380,8 +34400,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
           }return base;
         }
       `});
-      const info=await module.getCompilationInfo(),errors=info.messages.filter(m=>m.type==='error');if(errors.length)throw Error(errors.map(m=>m.message).join('; '));
-      const pipeline=await device.createRenderPipelineAsync({label:'cached hover presentation',layout:'auto',vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:[{format}]},primitive:{topology:'triangle-list'}});
+      const [info,pipeline]=await Promise.all([module.getCompilationInfo(),device.createRenderPipelineAsync({label:'cached hover presentation',layout:'auto',vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:[{format}]},primitive:{topology:'triangle-list'}})]);
+      const errors=info.messages.filter(m=>m.type==='error');if(errors.length)throw Error(errors.map(m=>m.message).join('; '));
       return {pipeline,uniform:makeGPUBuffer(device,{label:'hover cursor',size:32,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}),winner:makeGPUBuffer(device,{label:'GPU hover winner',size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC}),group:null};
     }
     function hoverPresentationGroup(gpu){
@@ -34507,7 +34527,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             if(!r.renderOverlay)r.renderOverlay=makeRenderOverlayTarget(r,width,height);
             if(polygonWire()&&!r.wirePlanes)r.wirePlanes=makeWirePlaneTarget(r,width,height);
             if(overlayDirty){
-              const uniforms=cameraUniform(width,height);uniforms[35]=1;device.queue.writeBuffer(r.uniform,0,uniforms);
+              const uniforms=cameraUniform(width,height);uniforms[35]=1;r.surfaceUniformFlag=1;device.queue.writeBuffer(r.uniform,0,uniforms);
               overlayFresh=encodeRenderOverlay(r,encoder,r.renderOverlay,r.depth,r.triangleIds,r.wirePlanes,width,height);
               if(overlayFresh){
                 if(elementMode!=='object'&&scene.meshes.some(m=>replicaEditingSource(m))||scene.meshes.some(m=>meshVisible(m)&&materialTransparent(m))){r.surfaceScene=null;r.surfaceKey=null;}
@@ -34517,7 +34537,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             }
             const surfaceNeeded=r.surfaceRequested||componentMode&&(r.surfaceScene!==scene||r.surfaceKey!==surfaceKey);
             if(surfaceNeeded&&(r.surfaceScene!==scene||r.surfaceKey!==surfaceKey)){
-              const uniforms=cameraUniform(width,height);uniforms[35]=1;device.queue.writeBuffer(r.uniform,0,uniforms);
+              const uniforms=cameraUniform(width,height);uniforms[35]=1;r.surfaceUniformFlag=1;device.queue.writeBuffer(r.uniform,0,uniforms);
               const ids=encoder.beginRenderPass({colorAttachments:[{view:r.triangleIds.createView(),clearValue:[0,0,0,0],loadOp:'clear',storeOp:'store'}],depthStencilAttachment:{view:r.depth.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
               ids.setPipeline(frameViewKind(viewIndex)?r.ortho.idPipeline:r.idPipeline);ids.setBindGroup(0,r.bindGroup);
               for(const mesh of scene.meshes){if(!meshVisible(mesh)||replicaEditingSource(mesh))continue;for(const part of mesh.parts||[mesh]){if(mesh.paged&&!meshVisible(part))continue;ids.setPipeline(meshPipelines(r,mesh).idPipeline);ids.setBindGroup(1,part.shadingBindGroup);ids.draw(part.count);}}ids.end();
@@ -34534,7 +34554,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             }
             if(ptWroteColor&&r.renderOverlayState)compositeRenderOverlay(r,encoder,r.cachedColor.createView(),r.renderOverlay);
             if((!splineSelection||r.featureRequested)&&(elementMode==='vertex'||elementMode==='edge')&&(hoverIdle||r.featureRequested)&&(r.featureMode!==elementMode||r.featureScene!==scene)){
-              const uniforms=cameraUniform(width,height);uniforms[35]=1;device.queue.writeBuffer(r.uniform,0,uniforms);
+              const uniforms=cameraUniform(width,height);uniforms[35]=1;r.surfaceUniformFlag=1;device.queue.writeBuffer(r.uniform,0,uniforms);
               renderFeatureMap(r,encoder);r.featureKey=featureKey;featurePass=true;
             }
             r.featureRequested=false;
@@ -34617,6 +34637,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }r.surfaceRequested=false;
       // Solid + Lines already wrote visible face IDs with this frame's depth, including during orbit.
       const surfaceCurrent=(r.surfaceScene===scene&&r.surfaceKey===surfaceKey)||(full&&polygonWire());
+      r.surfaceUniformFlag=surfaceCurrent?1:0;
       device.queue.writeBuffer(r.uniform,140,new Float32Array([surfaceCurrent?1:0]));
       if(full||(surfacePass&&r.boxSelection?.mode!=='polygon')){renderPolygonVertices(r,encoder);renderBoxSelection(r,encoder);}
       if(shadingMode!=='off'&&(!splineSelection||r.featureRequested)&&(elementMode==='vertex'||elementMode==='edge')&&(hoverIdle||r.featureRequested)&&(r.featureMode!==elementMode||r.featureScene!==scene)){renderFeatureMap(r,encoder);r.featureKey=featureKey;featurePass=true;}r.featureRequested=false;
@@ -34752,7 +34773,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const lo=mesh.boundsMin,hi=mesh.boundsMax,scale=scene.scale,c=scene.center;
       for(const [n,d]of visibilityFrustum.planes){let value=d;for(let k=0;k<3;k++)value+=n[k]*(((n[k]>0?lo[k]:hi[k])-c[k])*scale);if(value>0)return false;}return true;
     }
-    function clearPickGroups(gpu){if(gpu.vertexSnap){for(const p of gpu.vertexSnap.params.values())releaseGPU(p);gpu.vertexSnap.params.clear();}for(const slot of gpu.pickPool||[]){for(const value of slot.groups.values())releaseGPU(value.params);slot.groups.clear();}}
+    function releaseSnapTargets(gpu){const s=gpu?.vertexSnap;if(!s)return;releaseGPU(s.snapDepth);releaseGPU(s.snapIds);s.snapDepth=null;s.snapIds=null;s.snapWidth=0;s.snapHeight=0;}
+    function clearPickGroups(gpu){if(gpu.vertexSnap){releaseSnapTargets(gpu);for(const p of gpu.vertexSnap.params.values())releaseGPU(p);gpu.vertexSnap.params.clear();}for(const slot of gpu.pickPool||[]){for(const value of slot.groups.values())releaseGPU(value.params);slot.groups.clear();}}
     function rayPickMeshes(target,ray){
       const ordered=renderer?.orderedReplicas;
       if(elementMode==='object'&&ordered?.buffer&&ordered.scene===target&&ordered.meshes===target.meshes&&
@@ -34880,13 +34902,14 @@ fn occupied(p:vec2i,channel:u32)->bool{
     async function createConnectedPipelines(device) {
       const make=async(label,code)=>{
         const module=device.createShaderModule({label,code});
-        const info=await module.getCompilationInfo();
+        const [info,pipeline]=await Promise.all([module.getCompilationInfo(),device.createComputePipelineAsync({label,layout:'auto',compute:{module,entryPoint:'main'}})]);
         const errors=info.messages.filter(m=>m.type==='error');
         if(errors.length)throw Error(label+': '+errors.map(m=>m.message).join('; '));
-        return device.createComputePipelineAsync({label,layout:'auto',compute:{module,entryPoint:'main'}});
+        return pipeline;
       };
-      const init=await make('connected seed',connectedSeedWGSL(false));
-      const prepare=await make('connected indirect arguments',`
+      const [init,prepare,wave]=await Promise.all([
+        make('connected seed',connectedSeedWGSL(false)),
+        make('connected indirect arguments',`
         @group(0) @binding(0) var<storage,read_write> control:array<u32>;
         @group(0) @binding(1) var<storage,read_write> args:array<u32>;
         @group(0) @binding(2) var<uniform> settings:vec4u;
@@ -34896,8 +34919,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
           args[0]=x;args[1]=max(1u,(groups+max(1u,x)-1u)/max(1u,x));args[2]=1u;
           if(processed>0u){control[2]+=processed;control[4]+=1u;}
         }
-      `);
-      const wave=await make('connected frontier',connectedWaveWGSL(false));
+      `),
+        make('connected frontier',connectedWaveWGSL(false))
+      ]);
       return {init,prepare,wave};
     }
 
@@ -35058,7 +35082,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       clearWirePixels(gpu);releaseGPU(gpu.nativeSurfaceLines?.emptyFrames);gpu.nativeSurfaceLines=null;
       clearTransformBackgrounds(gpu);
       clearVertexRaster(gpu);for(const v of passiveViews.values()){releaseGPU(v.depth);releaseGPU(v.wireIds);releaseGPU(v.wirePlanes);releaseGPU(v.pluginDepth);releaseGPU(v.renderOverlay);v.context.unconfigure();}passiveViews.clear();
-      measurementSerial++;if(gpu.frameMeasure)for(const value of Object.values(gpu.frameMeasure))if(value?.destroy)releaseGPU(value);if(gpu.vertexSnap){releaseGPU(gpu.vertexSnap.winner);releaseGPU(gpu.vertexSnap.read);for(const p of gpu.vertexSnap.params.values())releaseGPU(p);}
+      measurementSerial++;if(gpu.frameMeasure)for(const value of Object.values(gpu.frameMeasure))if(value?.destroy)releaseGPU(value);if(gpu.vertexSnap){releaseSnapTargets(gpu);releaseGPU(gpu.vertexSnap.camera);releaseGPU(gpu.vertexSnap.winner);releaseGPU(gpu.vertexSnap.read);for(const p of gpu.vertexSnap.params.values())releaseGPU(p);}
       clearTimeout(gpu.hoverTimer);clearBoxSelection(gpu);clearFeatureDraws(gpu);clearPickGroups(gpu);for(const slot of gpu.pickPool){releaseGPU(slot.closest);releaseGPU(slot.read);}gpu.pickPool=[];
       for(const slot of gpu.boundsPool){releaseGPU(slot.partial);releaseGPU(slot.info);releaseGPU(slot.read);}gpu.boundsPool=[];
       if(gpu.normalWorkspace)for(const value of Object.values(gpu.normalWorkspace))if(value&&typeof value.destroy==='function')releaseGPU(value);
@@ -35694,7 +35718,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     let snapQueue=Promise.resolve(),snapTicket=0;
     async function gpuVertexSnap(x,y,g){
-      const gpu=renderer,space=scene,d=gpu.device;if(!space)return null;const source=splineSnapPoint(x,y,null,null,null,g);if(source&&g.scope!=='components'||shadingMode==='off')return source;const ticket=++snapTicket;
+      const gpu=renderer,space=scene,d=gpu.device;if(!space)return null;const source=splineSnapPoint(x,y,null,null,null,g);if(shadingMode==='off')return source;const ticket=++snapTicket;
       if(!gpu.vertexSnapInit)gpu.vertexSnapInit=(async()=>{
         const code=`${CAMERA_RELATIVE_WGSL}struct Params{rotation:mat4x4f,centerScale:vec4f,viewport:vec4f,clip:vec4f,frame:vec4f,modes:vec4f};${POSE_WGSL} struct Search{cursor:vec4f,range:vec4u,faces:vec4u};
           @group(0) @binding(0) var<uniform> camera:Params;@group(0) @binding(1) var depth:texture_depth_2d;
@@ -35706,6 +35730,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
           fn coordinate(i:u32)->f32{if(search.range.z==0u){return positions[i];}return bitcast<f32>(scalar(pages,i));}
           fn vertex(i:u32)->u32{if(search.range.z==0u){return indices[i];}return scalar(indexPages,i);}
           fn world(v:u32)->vec3f{return objectCenterOffset(vec3f(coordinate(v*3u),coordinate(v*3u+1u),coordinate(v*3u+2u)),pose,camera.centerScale.xyz);}
+          fn clipVertex(v:u32)->vec4f{
+            let p=frameCameraRelative(camera.rotation)*vec4f(world(v)*camera.centerScale.w,1);
+            let xy=p.xy+camera.viewport.zw;let z=-p.z;
+            if(camera.clip.z!=0.){return vec4f(xy.x*camera.viewport.y/camera.viewport.x,xy.y*camera.viewport.y,(z-camera.clip.x)/(camera.clip.y-camera.clip.x),1.);}
+            return vec4f(xy.x*camera.clip.w/camera.viewport.x,xy.y*camera.clip.w,(camera.clip.y*z-camera.clip.x*camera.clip.y)/(camera.clip.y-camera.clip.x),z);
+          }
           fn visible(v:u32,pixel:vec2f,z:f32)->bool{
             if(camera.modes.y==0.){return true;}
             let origin=vec2i(floor(pixel-.5));let size=vec2i(textureDimensions(depth));
@@ -35721,12 +35751,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
           fn score(v:u32)->vec2u{
             let miss=vec2u(0xffffffffu);
             if(v>=search.range.x||(search.range.w!=0u&&((selected[v>>5u]>>(v&31u))&1u)!=0u)){return miss;}
-            let p=frameCameraRelative(camera.rotation)*vec4f(world(v)*camera.centerScale.w,1);
-            let xy=p.xy+camera.viewport.zw;let z=-p.z;
-            var ndc=xy*vec2f(camera.clip.w/camera.viewport.x,camera.clip.w)/z;
-            var projectedDepth=(camera.clip.y*z-camera.clip.x*camera.clip.y)/(camera.clip.y-camera.clip.x)/z;
-            if(camera.clip.z!=0.){ndc=xy*vec2f(camera.viewport.y/camera.viewport.x,camera.viewport.y);projectedDepth=(z-camera.clip.x)/(camera.clip.y-camera.clip.x);}
-            if((camera.clip.z==0.&&z<=0.)||projectedDepth<0.||projectedDepth>1.){return miss;}
+            let clip=clipVertex(v);
+            if(camera.clip.z==0.&&clip.w<=0.){return miss;}
+            let ndc=clip.xy/clip.w;let projectedDepth=clip.z/clip.w;
+            if(projectedDepth<0.||projectedDepth>1.){return miss;}
             let pixel=(ndc*vec2f(.5,-.5)+.5)*camera.frame.xy;let delta=(pixel-search.cursor.xy)/search.cursor.zw;let distance=dot(delta,delta);
             if(distance>100.||!visible(v,pixel,projectedDepth)){return miss;}
             return vec2u(u32(round(distance*4096.)),bitcast<u32>(max(0.,projectedDepth)));
@@ -35740,18 +35768,94 @@ fn occupied(p:vec2i,channel:u32)->bool{
             if(s.x!=0xffffffffu&&all(s==vec2u(atomicLoad(&winner[0]),atomicLoad(&winner[1])))){atomicMin(&winner[2],search.range.y+v);}}
           @compute @workgroup_size(1) fn resolve(){
             let v=atomicLoad(&winner[2])-search.range.y;if(v>=search.range.x){return;}let p=world(v);
-            atomicStore(&winner[3],bitcast<u32>(p.x));atomicStore(&winner[4],bitcast<u32>(p.y));atomicStore(&winner[5],bitcast<u32>(p.z));}`;
-        const module=d.createShaderModule({label:'GPU nearest vertex snapping',code}),stages=GPUShaderStage.COMPUTE,global=d.createBindGroupLayout({entries:[{binding:0,visibility:stages,buffer:{type:'uniform'}},{binding:1,visibility:stages,texture:{sampleType:'depth'}},{binding:2,visibility:stages,buffer:{type:'storage'}},{binding:3,visibility:stages,texture:{sampleType:'uint'}}]}),meshLayout=d.createBindGroupLayout({entries:[{binding:0,visibility:stages,buffer:{type:'read-only-storage'}},{binding:1,visibility:stages,texture:{sampleType:'uint',viewDimension:'2d-array'}},{binding:2,visibility:stages,buffer:{type:'read-only-storage'}},{binding:3,visibility:stages,buffer:{type:'uniform'}},{binding:4,visibility:stages,buffer:{type:'uniform'}},{binding:5,visibility:stages,buffer:{type:'read-only-storage'}},{binding:6,visibility:stages,texture:{sampleType:'uint',viewDimension:'2d-array'}}]}),layout=d.createPipelineLayout({bindGroupLayouts:[global,meshLayout]}),pipelines=[];
-        for(const entryPoint of ['nearest','nearestDepth','choose','resolve'])pipelines.push(await d.createComputePipelineAsync({layout,compute:{module,entryPoint}}));return gpu.vertexSnap={pipelines,global,meshLayout,winner:makeGPUBuffer(d,{size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST}),read:makeGPUBuffer(d,{size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ}),params:new Map()};})();
+            atomicStore(&winner[3],bitcast<u32>(p.x));atomicStore(&winner[4],bitcast<u32>(p.y));atomicStore(&winner[5],bitcast<u32>(p.z));}
+          struct SnapIDOut{@builtin(position) position:vec4f,@location(0) @interpolate(flat) id:u32};
+          @vertex fn idVS(@builtin(vertex_index) corner:u32)->SnapIDOut{
+            let tri=corner/3u;
+            if(search.range.w!=0u){
+              let a=vertex(tri*3u);let b=vertex(tri*3u+1u);let c=vertex(tri*3u+2u);
+              if((((selected[a>>5u]>>(a&31u))|(selected[b>>5u]>>(b&31u))|(selected[c>>5u]>>(c&31u)))&1u)!=0u){
+                return SnapIDOut(vec4f(2.,2.,2.,1.),0u);
+              }
+            }
+            return SnapIDOut(clipVertex(vertex(corner)),search.faces.x+1u+tri);
+          }
+          @fragment fn idFS(input:SnapIDOut)->@location(0) u32{return input.id;}`;
+        const module=d.createShaderModule({label:'GPU nearest vertex snapping',code}),stages=GPUShaderStage.COMPUTE,meshStages=GPUShaderStage.COMPUTE|GPUShaderStage.VERTEX;
+        const global=d.createBindGroupLayout({entries:[{binding:0,visibility:stages,buffer:{type:'uniform'}},{binding:1,visibility:stages,texture:{sampleType:'depth'}},{binding:2,visibility:stages,buffer:{type:'storage'}},{binding:3,visibility:stages,texture:{sampleType:'uint'}}]});
+        const idGlobal=d.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX,buffer:{type:'uniform'}}]});
+        const meshLayout=d.createBindGroupLayout({entries:[{binding:0,visibility:meshStages,buffer:{type:'read-only-storage'}},{binding:1,visibility:meshStages,texture:{sampleType:'uint',viewDimension:'2d-array'}},{binding:2,visibility:meshStages,buffer:{type:'read-only-storage'}},{binding:3,visibility:meshStages,buffer:{type:'uniform'}},{binding:4,visibility:meshStages,buffer:{type:'uniform'}},{binding:5,visibility:meshStages,buffer:{type:'read-only-storage'}},{binding:6,visibility:meshStages,texture:{sampleType:'uint',viewDimension:'2d-array'}}]});
+        const layout=d.createPipelineLayout({bindGroupLayouts:[global,meshLayout]}),idLayout=d.createPipelineLayout({bindGroupLayouts:[idGlobal,meshLayout]}),pipelines=[];
+        for(const entryPoint of ['nearest','nearestDepth','choose','resolve'])pipelines.push(await d.createComputePipelineAsync({layout,compute:{module,entryPoint}}));
+        const idPipeline=await d.createRenderPipelineAsync({label:'GPU snap stationary IDs',layout:idLayout,vertex:{module,entryPoint:'idVS'},fragment:{module,entryPoint:'idFS',targets:[{format:'r32uint'}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});
+        const camera=makeGPUBuffer(d,{label:'GPU snap camera uniform',size:144,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+        const idGlobalGroup=d.createBindGroup({layout:idGlobal,entries:[{binding:0,resource:{buffer:camera}}]});
+        return gpu.vertexSnap={pipelines,idPipeline,global,idGlobalGroup,meshLayout,camera,winner:makeGPUBuffer(d,{size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST}),read:makeGPUBuffer(d,{size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ}),params:new Map(),snapDepth:null,snapIds:null,snapWidth:0,snapHeight:0};})();
       const s=await gpu.vertexSnapInit;if(scene!==space||gizmoSession!==g)return null;
-      const rect=canvas.getBoundingClientRect(),px=(x-rect.left)*gpu.width/rect.width,py=(y-rect.top)*gpu.height/rect.height,excluded=g.scope==='objects'?new Set(currentSelectionMeshes()):g.scope==='spline'?new Set(space.meshes.filter(m=>m.splineGenerated&&(m.hashId===g.spline.n.nativeHash||FrameSpline.sourceNode(frameNodeByHash(m.hashId))===g.spline.n))):new Set(),entries=[];let base=1;
-      for(const mesh of space.meshes){const first=base;base+=mesh.vertexCount;if(mesh.frameVisible===false||excluded.has(mesh)||!boxIntersectsMesh(mesh,[px-10*gpu.width/rect.width,py-10*gpu.height/rect.height,px+10*gpu.width/rect.width,py+10*gpu.height/rect.height]))continue;
-        let p=s.params.get(mesh);if(!p){p=makeGPUBuffer(d,{size:48,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});s.params.set(mesh,p);}const a=new ArrayBuffer(48);new Float32Array(a).set([px,py,gpu.width/rect.width,gpu.height/rect.height]);new Uint32Array(a).set([mesh.vertexCount,first,mesh.paged?1:0,g.scope==='components'&&selectedMeshes.includes(mesh)?1:0,mesh.faceBase||0,mesh.triangleCount],4);d.queue.writeBuffer(p,0,a);
+      const rect=canvas.getBoundingClientRect(),sx=gpu.width/Math.max(1,rect.width),sy=gpu.height/Math.max(1,rect.height),px=(x-rect.left)*sx,py=(y-rect.top)*sy;
+      let excluded;
+      if(g.scope==='objects'){
+        const roots=new Set((g.roots||[]).flatMap(h=>objectDescendants(h)));
+        excluded=new Set(currentSelectionMeshes());
+        for(const m of space.meshes){
+          if(roots.has(m.hashId)){excluded.add(m);continue;}
+          for(let src=m.replicaSource;src;src=src.replicaSource)if(excluded.has(src)||roots.has(src.hashId)){excluded.add(m);break;}
+        }
+      }else if(g.scope==='spline'){
+        const items=g.spline.items||[g.spline],editedNodes=new Set(items.map(it=>it.n)),editedHashes=new Set(items.map(it=>it.n.nativeHash));
+        for(const it of items)for(let p=node(it.n.parent);p;p=node(p.parent))if(FrameSpline.generators.has(p.type)||['cloner','symmetry'].includes(p.type))editedHashes.add(p.nativeHash);
+        excluded=new Set(space.meshes.filter(m=>{
+          if(editedHashes.has(m.hashId))return true;
+          if(m.splineGenerated){const owner=frameNodeByHash(m.hashId);if(owner&&(editedNodes.has(FrameSpline.sourceNode(owner))||FrameSpline.states.get(owner.id)?.sources?.some(r=>editedNodes.has(r.node))))return true;}
+          for(let src=m.replicaSource;src;src=src.replicaSource)if(editedHashes.has(src.hashId))return true;
+          return false;
+        }));
+      }else excluded=new Set();
+      const padX=14*sx,padY=14*sy,searchBox=[px-padX,py-padY,px+padX,py+padY],entries=[];let base=1;
+      for(const mesh of space.meshes){const first=base;base+=mesh.vertexCount;if(!mesh.vertexCount||!meshVisible(mesh)||excluded.has(mesh)||!boxIntersectsMesh(mesh,searchBox))continue;
+        let p=s.params.get(mesh);if(!p){p=makeGPUBuffer(d,{size:48,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});s.params.set(mesh,p);}const a=new ArrayBuffer(48);new Float32Array(a).set([px,py,sx,sy]);new Uint32Array(a).set([mesh.vertexCount,first,mesh.paged?1:0,g.scope==='components'&&selectedMeshes.includes(mesh)?1:0,mesh.faceBase||0,mesh.triangleCount],4);d.queue.writeBuffer(p,0,a);
         const group=d.createBindGroup({layout:s.meshLayout,entries:[{binding:0,resource:{buffer:mesh.paged?gpu.dummyBuffer:mesh.positions}},{binding:1,resource:(mesh.paged?mesh.positions:gpu.dummyTexture).view},{binding:2,resource:{buffer:mesh.connected.flags}},{binding:3,resource:{buffer:poseUniform(gpu,mesh)}},{binding:4,resource:{buffer:p}},{binding:5,resource:{buffer:mesh.paged?gpu.dummyBuffer:mesh.indices}},{binding:6,resource:(mesh.paged?mesh.indices:gpu.dummyTexture).view}]});entries.push({mesh,group});
       }
-      d.queue.writeBuffer(s.winner,0,new Uint32Array([0xffffffff,0xffffffff,0xffffffff,0,0,0,0,0]));const global=d.createBindGroup({layout:s.global,entries:[{binding:0,resource:{buffer:gpu.uniform}},{binding:1,resource:gpu.depth.createView()},{binding:2,resource:{buffer:s.winner}},{binding:3,resource:gpu.triangleIds.createView()}]}),encoder=d.createCommandEncoder();for(const pipeline of s.pipelines){const pass=encoder.beginComputePass();pass.setPipeline(pipeline);pass.setBindGroup(0,global);for(const {mesh,group}of entries){pass.setBindGroup(1,group);const n=pipeline===s.pipelines.at(-1)?1:Math.ceil(mesh.vertexCount/128),nx=Math.min(n,d.limits.maxComputeWorkgroupsPerDimension);pass.dispatchWorkgroups(nx,Math.ceil(n/nx));}pass.end();}encoder.copyBufferToBuffer(s.winner,0,s.read,0,32);d.queue.submit([encoder.finish()]);await s.read.mapAsync(GPUMapMode.READ);const range=s.read.getMappedRange(),u=new Uint32Array(range),p=u[2]===0xffffffff?null:Array.from(new Float32Array(range).slice(3,6),(v,i)=>v+space.center[i]);s.read.unmap();canvas.dataset.snap=JSON.stringify({point:p,candidates:entries.length,gpu:true,ticket});if(scene!==space)return null;if(!source)return p;if(!p)return source;const a=worldScreen(p),b=worldScreen(source);return Math.hypot(b[0]-x,b[1]-y)<Math.hypot(a[0]-x,a[1]-y)?source:p;
+      if(!entries.length){canvas.dataset.snap=JSON.stringify({point:source||null,candidates:0,gpu:true,ticket});return source||null;}
+      const solidSnap=isSurfaceShading(shadingMode),camBuf=cameraUniform(gpu.width,gpu.height);camBuf[35]=solidSnap?1:0;d.queue.writeBuffer(s.camera,0,camBuf);
+      let depthTex=gpu.depth,idsTex=gpu.triangleIds;
+      const encoder=d.createCommandEncoder();
+      if(solidSnap){
+        if(!s.snapDepth||s.snapWidth!==gpu.width||s.snapHeight!==gpu.height){
+          releaseSnapTargets(gpu);s.snapWidth=gpu.width;s.snapHeight=gpu.height;
+          s.snapDepth=d.createTexture({label:'GPU snap stationary depth',size:[gpu.width,gpu.height],format:'depth24plus',usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING});
+          gpuAllocations.set(s.snapDepth,gpu.width*gpu.height*4);allocatedBytes+=gpu.width*gpu.height*4;gpuAllocationPeak=Math.max(gpuAllocationPeak,allocatedBytes);
+          s.snapIds=makeWireIDTarget(gpu,gpu.width,gpu.height,'GPU snap stationary triangle IDs');
+        }
+        depthTex=s.snapDepth;idsTex=s.snapIds;
+        const rx0=Math.max(0,Math.floor(px-padX)),ry0=Math.max(0,Math.floor(py-padY)),rx1=Math.min(gpu.width,Math.ceil(px+padX)),ry1=Math.min(gpu.height,Math.ceil(py+padY));
+        const idPass=encoder.beginRenderPass({colorAttachments:[{view:idsTex.createView(),clearValue:[0,0,0,0],loadOp:'clear',storeOp:'store'}],depthStencilAttachment:{view:depthTex.createView(),depthClearValue:1,depthLoadOp:'clear',depthStoreOp:'store'}});
+        if(rx1>rx0&&ry1>ry0){
+          idPass.setScissorRect(rx0,ry0,rx1-rx0,ry1-ry0);idPass.setPipeline(s.idPipeline);idPass.setBindGroup(0,s.idGlobalGroup);
+          for(const {mesh,group}of entries){if(!mesh.triangleCount||materialTransparent(mesh))continue;idPass.setBindGroup(1,group);idPass.draw(mesh.triangleCount*3);}
+        }
+        idPass.end();
+      }
+      d.queue.writeBuffer(s.winner,0,new Uint32Array([0xffffffff,0xffffffff,0xffffffff,0,0,0,0,0]));const global=d.createBindGroup({layout:s.global,entries:[{binding:0,resource:{buffer:s.camera}},{binding:1,resource:depthTex.createView()},{binding:2,resource:{buffer:s.winner}},{binding:3,resource:idsTex.createView()}]});for(const pipeline of s.pipelines){const pass=encoder.beginComputePass();pass.setPipeline(pipeline);pass.setBindGroup(0,global);for(const {mesh,group}of entries){pass.setBindGroup(1,group);const n=pipeline===s.pipelines.at(-1)?1:Math.ceil(mesh.vertexCount/128),nx=Math.min(n,d.limits.maxComputeWorkgroupsPerDimension);pass.dispatchWorkgroups(nx,Math.ceil(n/nx));}pass.end();}encoder.copyBufferToBuffer(s.winner,0,s.read,0,32);d.queue.submit([encoder.finish()]);await s.read.mapAsync(GPUMapMode.READ);const range=s.read.getMappedRange(),u=new Uint32Array(range),p=u[2]===0xffffffff?null:Array.from(new Float32Array(range).slice(3,6),(v,i)=>v+space.center[i]);s.read.unmap();canvas.dataset.snap=JSON.stringify({point:p,candidates:entries.length,gpu:true,ticket});if(scene!==space)return null;if(!source)return p;if(!p)return source;const a=worldScreen(p),b=worldScreen(source);return Math.hypot(b[0]-x,b[1]-y)<=Math.hypot(a[0]-x,a[1]-y)?source:p;
     }
-    function queueVertexSnap(x,y,g){const sequence=g.snapSequence;return snapQueue=snapQueue.catch(()=>{}).then(async()=>{if(gizmoSession!==g||sequence!==g.snapSequence)return null;const native=await gpuVertexSnap(x,y,g),plugin=await FramePlugins.dispatch('snap',x,y,g);if(gizmoSession!==g||sequence!==g.snapSequence)return null;if(!plugin)return native;if(!native)return plugin;const a=worldScreen(native),b=worldScreen(plugin);return Math.hypot(a[0]-x,a[1]-y)<=Math.hypot(b[0]-x,b[1]-y)?native:plugin;});}
+    function queueVertexSnap(x,y,g,sequence=g.snapSequence){return snapQueue=snapQueue.catch(()=>{}).then(async()=>{if(gizmoSession!==g||sequence!==g.snapSequence)return null;const native=await gpuVertexSnap(x,y,g),plugin=await FramePlugins.dispatch('snap',x,y,g);if(gizmoSession!==g||sequence!==g.snapSequence)return null;if(!plugin)return native;if(!native)return plugin;const a=worldScreen(native),b=worldScreen(plugin);return Math.hypot(a[0]-x,a[1]-y)<=Math.hypot(b[0]-x,b[1]-y)?native:plugin;});}
+    function scheduleVertexSnap(g){
+      if(gizmoSession!==g||!snapping||g.kind!=='move'||!g.snapSearch)return;
+      g.snapDirty=true;if(g.snapRunning)return;g.snapRunning=true;
+      g.snapPromise=(async()=>{
+        try{
+          while(gizmoSession===g&&g.snapDirty&&!g.cancelRequested&&snapping&&g.kind==='move'&&g.snapSearch){
+            g.snapDirty=false;const targetEvent=g.event,search=g.snapSearch.slice(),seq=++g.snapSequence;
+            const hit=await queueVertexSnap(search[0],search[1],g,seq);
+            if(gizmoSession!==g||g.cancelRequested)break;
+            g.snap=hit;
+            if(g.event===targetEvent||!g.snapDirty||hit){
+              g.snapApplying=true;try{applyGizmoEvent(g,g.event);}finally{g.snapApplying=false;}
+            }
+          }
+        }finally{g.snapRunning=false;}
+      })().catch(editError);
+    }
 
     let lastGizmoOperation='move',gizmoSession=null,gizmoSignature='',lastGizmoState=null,pivotKey=null,boundsFlash=0,boundsFlashUntil=0;
     function flashObjectBounds(){boundsFlash++;boundsFlashUntil=performance.now()+350;}
@@ -35926,9 +36030,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(g.scope==='spline'&&!g.editPivot){g.spline.independent=g.ctrl||g.shift;if((g.ctrl||g.shift)&&FrameMorph.tagOf(g.spline.n)?.params.mode!=='Solve')FrameSpline.prepareTransformTopology(g.spline,g.ctrl&&elementMode!=='edge'?'copy':'extrude');}if(g.scope==='plugin'){if(g.editPivot){g.plugin.pivot?.(g.delta);componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}else{g.plugin.apply(g.delta,g.ctrl);componentPivot=FM.mul(g.delta,g.frame);}}else if(g.scope==='motion'){applyMotionDelta(g.delta,g.motion);}else if(g.editPivot&&g.scope==='spline'){componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}else if(g.scope==='spline'){FrameSpline.applyTransform(g.spline,FM.mul(FM.inv(objectWorld(g.spline.n.nativeHash)),FM.mul(g.delta,objectWorld(g.spline.n.nativeHash))));componentPivot=FM.mul(g.delta,g.frame);draw(false);}else if(g.scope==='mapping')applyProjectionDelta(g.delta,g);else if(g.scope==='objects')applyObjectDelta(g.delta,g.before,g.roots,g.editPivot,g.occurrence);
       else if(g.editPivot){componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}
       else{
-        let s=g.drag;if(!s){const mesh=selectedMesh;s=g.drag={gpu:renderer,kind:'gizmo',mesh,meshes:currentSelectionMeshes(),box:selectionBox,pivot:g.pivot,originalBounds:{min:[...mesh.boundsMin],max:[...mesh.boundsMax]},topologyKind:g.ctrl?(elementMode==='edge'?'edge-extrude':elementMode==='vertex'?'vertex-copy':'copy'):g.shift?(elementMode==='polygon'?'face-extrude':elementMode==='edge'?'edge-extrude':elementMode==='vertex'?'vertex-extrude':null):null,ready:false,preparing:false,dirty:true,changed:true,released:false,cancel:false,frameBefore:g.before,customMatrix:g.delta};editDrag=s;prepareTransform(s);}s.customMatrix=g.delta;s.dirty=true;componentPivot=FM.rigid(FM.mul(g.delta,g.frame));draw();
+        let s=g.drag;if(!s){const mesh=selectedMesh;s=g.drag={gpu:renderer,kind:'gizmo',gizmoKind:g.kind,mesh,meshes:currentSelectionMeshes(),box:selectionBox,pivot:g.pivot,originalBounds:{min:[...mesh.boundsMin],max:[...mesh.boundsMax]},topologyKind:g.ctrl?(elementMode==='edge'?'edge-extrude':elementMode==='vertex'?'vertex-copy':'copy'):g.shift?(elementMode==='polygon'?'face-extrude':elementMode==='edge'?'edge-extrude':elementMode==='vertex'?'vertex-extrude':null):null,ready:false,preparing:false,dirty:true,changed:true,released:false,cancel:false,frameBefore:g.before,customMatrix:g.delta};editDrag=s;prepareTransform(s);}s.customMatrix=g.delta;s.dirty=true;componentPivot=FM.rigid(FM.mul(g.delta,g.frame));draw();
       }
-      if(snapping&&g.kind==='move'&&g.snapSearch&&!g.snapApplying){const sequence=++g.snapSequence;g.snapPromise=queueVertexSnap(...g.snapSearch,g).then(hit=>{if(gizmoSession!==g||sequence!==g.snapSequence||g.event!==event)return;g.snap=hit;g.snapApplying=true;applyGizmoEvent(g,event);g.snapApplying=false;}).catch(editError);}
+      if(snapping&&g.kind==='move'&&g.snapSearch&&!g.snapApplying)scheduleVertexSnap(g);
     }
     function gizmoPointerDown(event){
       const part=event.target.closest('[data-part]')?.dataset.part;if(event.button!==0||(event.buttons&3)===3||!part||!selectionBox||gizmoSession||coreNumeric||editDrag||editFinishing||selectionBusy||nativeIOBusy)return;event.preventDefault();event.stopImmediatePropagation();if(!activateFrameView(+event.currentTarget.dataset.view))return;selectionArea='viewport';drawGizmo();
@@ -35951,7 +36055,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return g.completion=completeGizmo(g,event,cancel);
     }
     async function completeGizmo(g,event,cancel){
-      if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF);gizmoRAF=0;}if(!cancel&&Number.isFinite(event.clientX))applyGizmoEvent(g,event);const finalPoseScope=!cancel&&!g.copyPromise&&g.scope==='objects'?g.before?.poseScope?.work:null;g.ending=true;if(g.copyPromise)await g.copyPromise;if(g.copyError)cancel=true;if(!cancel&&g.snapPromise)await g.snapPromise;if(gizmoSession!==g)return;cancel ||= g.cancelRequested;gizmoSession=null;
+      if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF);gizmoRAF=0;}if(cancel)g.cancelRequested=true;if(!cancel&&Number.isFinite(event.clientX))applyGizmoEvent(g,event);const finalPoseScope=!cancel&&!g.copyPromise&&g.scope==='objects'?g.before?.poseScope?.work:null;g.ending=true;if(g.copyPromise)await g.copyPromise;if(g.copyError)cancel=true;if(!cancel&&g.snapPromise)await g.snapPromise;releaseSnapTargets(renderer);if(gizmoSession!==g)return;cancel ||= g.cancelRequested;gizmoSession=null;
       if(g.scope==='plugin'){await g.plugin.finish(!cancel);if(g.editPivot&&!cancel)commitFrames(g.before);}else if(g.scope==='motion'){finishMotion(g.motion,cancel);}else if(g.scope==='spline'){const pivot=componentPivot;FrameSpline.finishTransform(g.spline,!cancel,g.editPivot?null:g.kind);if(!cancel){componentPivot=!g.editPivot&&(g.spline.items||[g.spline]).some(t=>FrameMorph.tagOf(t.n)?.params.mode==='Solve')?null:pivot;if(g.editPivot)commitFrames(g.before);}else componentPivot=g.before.componentPivot;}else if(g.drag){const s=g.drag;s.released=true;s.cancel=cancel;if(s.ready)editSerial=editSerial.then(()=>endTransform(s)).catch(editError);else if(!s.preparing){editDrag=null;restoreFrames(g.before);}}
       else if(g.copyCreated){if(cancel)await cancelObjectCopy(g);else commitObjectCopy(g);}else if(cancel)restoreFrames(g.before);else if(g.moved)commitFrames(g.before);if(pivotKey?.gesture){setTransformOptions({pivot:pivotKey.before});pivotKey=null;}notifyTransformUI(finalPoseScope);deferHoverMaps();
       if(!cancel&&!g.viewDrag&&!g.moved&&g.ctrl&&!g.editPivot&&elementMode==='vertex'&&current()?.type==='mesh')selectElement(event.clientX,event.clientY,'toggle');
@@ -36025,7 +36129,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return {faces:removedFaces.sort((a,b)=>a-b),vertices:removedVertices.sort((a,b)=>a-b)};
     }
     async function weldMovedVertex(s){
-      if(s.kind!=='move'||elementMode!=='vertex'||s.topologyKind||s.meshes.length!==1||!hasTransform(s))return false;
+      if((s.kind!=='move'&&s.gizmoKind!=='move')||elementMode!=='vertex'||s.topologyKind||s.meshes.length!==1||!hasTransform(s))return false;
       const gpu=s.gpu,d=gpu.device,mesh=s.mesh;const morph=FrameMorph.tagOf(frameNodeByHash(mesh.hashId));if(mesh.splineGenerated||mesh.vertexCount<2||morph&&morph.params.mode!=='Modelling')return false;const counts=gpu.boxSelection?.mode==='vertex'?gpu.boxSelection.counts:null;if(counts&&counts.reduce((a,b)=>a+b,0)!==1)return false;
       if(!gpu.vertexWeld){const code=`${PAGED_SCALAR_WGSL}
         @group(0) @binding(0) var<storage,read> flags:array<u32>;
@@ -38937,7 +39041,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       FramePlants.warmFoliage(r.device).then(()=>{
         if(renderer!==r||r.dead)return;
         const p=FramePlants.settings(FramePlants.fields);
-        return Promise.all([FramePlants.bark(),FramePlants.bakeFoliage(r.device,p)]);
+        return withBackgroundShaderWarmup(()=>Promise.all([FramePlants.bark(),FramePlants.bakeFoliage(r.device,p)]));
       }).catch(editError);
       // Queue the default tree first. Each compiled pipeline is shared by later edits.
       for(const grouped of [true,false])for(const wire of [false,true])for(const orthographic of [false,true]){
@@ -40694,7 +40798,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         faceRanges[fi]=[firstTri,indicesList.length/3-firstTri];
         cellRanges[fi]=[firstVert,nextVert-firstVert];
       };
-      const deferredFlatCaps=[];
+      const deferredFlatCaps=[],planarCells=new Map();
       for(let fi=0;fi<fills.length;fi++){
         const fill=fills[fi],loop=fill.loops[0],sides=loop.length,flip=flips[fi];
         fill.edgeKey??=[...new Set(fill.loops.flatMap(l=>l.map(r=>r.edge)))].sort().join('|');
@@ -40717,6 +40821,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         if(built.report?.builder!=='frame-planar'&&fill.loops.length===1&&fill.loops[0].length>=2&&fill.loops[0].length<=5){
           emitCurvedCell(fi,fill,flip);continue;
         }
+        if(built.report?.builder==='frame-planar')planarCells.set(fi,{planar:true,positions:built.positions,indices:built.indices,boundary:built.boundary});
         const firstTri=indicesList.length/3,firstVert=nextVert,capCi=cellDefsList.length/8;
         const bKeyToVert=new Map(),bVertToEdge=new Map();
         for(const loop of fill.loops)for(const r of loop){
@@ -40826,7 +40931,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         cageVertIds,cageEdgeIds:allEdgeIds,edgeMap,edgeEndpoints:allEdgeEndpoints,edgeSubdivs,edgeVertOffset,patchHardEdges,
         cellDefs:Uint32Array.from(cellDefsList),aliasTasks:Uint32Array.from(aliasTasksList),
         indices,renderIndices,lines,wireMasks,triWireFlags,cageSubEdgeRefs,lineStream,
-        faceRanges,cellRanges,uv:uvList?Float32Array.from(uvList):null
+        faceRanges,cellRanges,uv:uvList?Float32Array.from(uvList):null,planarCells
       };
     }
     function fastPatchLodChain(fullN){
@@ -40938,7 +41043,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       }
       if(scene?.meshes?.includes(mesh))updateSceneBounds();
     }
-    async function computeFastPatchNormals(gpu,mesh,lod,current=()=>true){
+    async function computeFastPatchNormals(gpu,mesh,lod,current=()=>true,applyBounds=current){
       if(lod.useAnalyticNormals)return true;
       return withNormalWorkspace(gpu,async()=>{
         if(gpu.dead||!current())return false;
@@ -40946,11 +41051,13 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         const hardBuf=lod.patchHardEdgeBuffer||mesh.patchHardEdgeBuffer||gpu.dummyReadBuffer;
         const hardArr=lod.patchHardEdges||mesh.patchHardEdges||new Uint32Array(0);
         const creaseBuf=makeGPUBuffer(d,{label:'lod crease settings',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+        const aliases=makeGPUBuffer(d,{label:'pending fast patch aliases',size:lod.renderIndices.size,usage:lod.renderIndices.usage});
+        let packed=null;
         const policy=mesh.creasePolicy??2,angle=mesh.creaseAngle??frameDefaultCreaseAngle;
         const cosine=policy===0?0.7193398:angle===90?0:Math.cos(Math.max(0,Math.min(180,angle))*Math.PI/180);
         const cs=new Float32Array([cosine,policy,0,0]);new Uint32Array(cs.buffer)[2]=hardArr.length>>>1;
         d.queue.writeBuffer(creaseBuf,0,cs);
-        const proxy={...mesh,positions:lod.positions,indices:lod.indices,renderIndices:lod.renderIndices,rep:lod.rep,other:lod.other,heads:lod.heads,next:lod.next,flags:lod.flags,stats:lod.stats,counts:lod.counts,info:lod.info,triangleCount:lod.triangleCount,count:lod.count,vertexCount:lod.vertexCount,patchHardEdges:hardArr,patchHardEdgeBuffer:hardBuf,creaseSettings:creaseBuf};
+        const proxy={...mesh,positions:lod.positions,indices:lod.indices,renderIndices:aliases,rep:lod.rep,other:lod.other,heads:lod.heads,next:lod.next,flags:lod.flags,stats:lod.stats,counts:lod.counts,info:lod.info,triangleCount:lod.triangleCount,count:lod.count,vertexCount:lod.vertexCount,patchHardEdges:hardArr,patchHardEdgeBuffer:hardBuf,creaseSettings:creaseBuf};
         proxy.computeGroups=meshComputeGroups(gpu,proxy);
         const enc=d.createCommandEncoder();
         const bSlot=acquireBounds(gpu,lod.vertexCount);
@@ -40970,19 +41077,28 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           const count=new Uint32Array(mapped)[17];
           meta.unmap();
           if(gpu.dead||!current())return false;
-          const packed=packDenseNormals(gpu,proxy,count,lod.renderIndices);
-          const oldN=lod.normals;
+          packed=packDenseNormals(gpu,proxy,count,aliases);
+          const oldRI=lod.renderIndices,oldN=lod.normals;
+          const riL=lod.buffers.indexOf(oldRI);if(riL>=0)lod.buffers[riL]=aliases;else lod.buffers.push(aliases);
+          const riM=mesh.buffers.indexOf(oldRI);if(riM>=0)mesh.buffers[riM]=aliases;else if(!mesh.fastPatch||mesh.fastPatch.lods.has(lod.subdiv))mesh.buffers.push(aliases);
           const li=lod.buffers.indexOf(oldN);if(li>=0)lod.buffers[li]=packed;else lod.buffers.push(packed);
           const mi=mesh.buffers.indexOf(oldN);if(mi>=0)mesh.buffers[mi]=packed;else if(!mesh.fastPatch||mesh.fastPatch.lods.has(lod.subdiv))mesh.buffers.push(packed);
-          if(oldN)releaseGPU(oldN);
-          lod.normals=packed;lod.normalCount=count;lod.edgeCounts[5]=count;
+          lod.renderIndices=aliases;lod.normals=packed;lod.normalCount=count;lod.edgeCounts[5]=count;
           if(!mesh.fastPatch||mesh.fastPatch.activeLod===lod.subdiv){
-            mesh.normals=packed;mesh.normalCount=count;mesh.edgeCounts[5]=count;
-            applyFastPatchExactBounds(mesh,mn,mx);
+            mesh.renderIndices=aliases;mesh.normals=packed;mesh.normalCount=count;mesh.edgeCounts[5]=count;
+            if(applyBounds())applyFastPatchExactBounds(mesh,mn,mx);
             meshRenderGroups(gpu,mesh);
+            for(const rep of scene?.meshes||[])if(rep.replicaSource===mesh){
+              rep.renderIndices=aliases;rep.normals=packed;rep.normalCount=count;rep.edgeCounts[5]=count;
+              meshRenderGroups(gpu,rep);
+            }
+            if(gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
+            retireOrderedReplicas(gpu);
           }
+          if(oldRI)releaseGPU(oldRI);
+          if(oldN)releaseGPU(oldN);
           return true;
-        }finally{bSlot.busy=false;releaseGPU(meta);releaseGPU(creaseBuf);}
+        }finally{bSlot.busy=false;releaseGPU(meta);releaseGPU(creaseBuf);if(lod.renderIndices!==aliases)releaseGPU(aliases);if(packed&&lod.normals!==packed)releaseGPU(packed);}
       });
     }
     function dispatchFastPatchLod(gpu,fp,lod){
@@ -41109,7 +41225,214 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         gpu.device.queue.writeBuffer(mesh.info,0,info);
       }
     }
-    async function installFastPatch(n,data,resolvedCells,{mode='cad',subdiv=0,autoLod=false,topoKey=null,subdivKey=null}={},current=()=>true){
+    function computeFastPatchCellSigs(data,fills,edgeMap,edgeSubdivs){
+      if(!fills?.length)return [];
+      return fills.map(fill=>frameValueKey(fill.loops.map(loop=>loop.map(ref=>{
+        const e=data.segments[ref.edge],eid=edgeMap?.get(ref.edge);
+        return [ref.edge,ref.reversed?1:0,eid!==undefined&&edgeSubdivs?edgeSubdivs[eid]:1,data.vertices[e.a],data.vertices[e.b],e.ha,e.hb];
+      }))));
+    }
+    function computeFastPatchSourceAccuracy(data,resolvedCells,edgeMap,edgeSubdivs,mode='cad',localBounds=null,planarCells=null,planarProofCache=null,cellSigs=null){
+      const unknown=reason=>({version:1,reference:'cubic-surface-complex',surfaceCertified:false,surfaceError:null,tessellationError:null,numericError:null,solidEnvelopeCertified:false,reason});
+      const fills=resolvedCells?.fills||[];
+      if(!fills.length||fills.length>4096||Object.keys(data.segments).length*12>65536)return unknown(fills.length?'SOURCE_ACCURACY_WORK_LIMIT':'SOURCE_EMPTY');
+      const K=FrameSpline.K();
+      const storage=new ArrayBuffer(8),float=new Float64Array(storage),bits=new BigUint64Array(storage),unit=1n<<1074n,memo=new Map();
+      const integer=x=>{if(memo.has(x))return memo.get(x);float[0]=x;const b=bits[0],e=Number((b>>52n)&2047n);if(e===2047)throw Error('Nonfinite source coordinate');const m=(b&((1n<<52n)-1n))|(e?1n<<52n:0n),v=(b>>63n?-m:m)<<BigInt(e?e-1:0);memo.set(x,v);return v;};
+      const vector=p=>p.map(integer),sub=(a,b)=>a.map((x,i)=>x-b[i]),cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],zero=v=>v.every(x=>x===0n);
+      const edge=id=>K.segmentPoints(data,id);
+      const exactPlanar=edges=>{
+        const points=edges.flat(),origin=vector(points[0]);let normal=null;
+        for(let i=1;i+1<points.length;i++){const n=cross(sub(vector(points[i]),origin),sub(vector(points[i+1]),origin));if(!zero(n)){normal=n;break;}}
+        return !!normal&&points.every(p=>sub(vector(p),origin).reduce((sum,x,i)=>sum+x*normal[i],0n)===0n);
+      };
+      const straightPlanar=edges=>{
+        let normal=null,origin=null;
+        for(const cp of edges){
+          const a=vector(cp[0]),d=sub(vector(cp[3]),a);if(zero(d))return false;
+          const axis=d.findIndex(x=>x!==0n);
+          for(const p of cp){
+            if(!zero(cross(sub(vector(p),a),d)))return false;
+            if(p[axis]<Math.min(cp[0][axis],cp[3][axis])||p[axis]>Math.max(cp[0][axis],cp[3][axis]))return false;
+          }
+          if(!origin)origin=a;else if(!normal){const n=cross(sub(a,origin),d);if(!zero(n))normal=n;}
+        }
+        if(!normal){
+          const points=edges.flat().map(vector);
+          for(let i=1;i+1<points.length;i++){const n=cross(sub(points[i],points[0]),sub(points[i+1],points[0]));if(!zero(n)){normal=n;origin=points[0];break;}}
+        }
+        return !!normal&&edges.flat().every(p=>sub(vector(p),origin).reduce((s,x,i)=>s+x*normal[i],0n)===0n);
+      };
+      const straightMonotone=cp=>{
+        const points=cp.map(vector),d=sub(points[3],points[0]);
+        return !zero(d)&&points.every(p=>zero(cross(sub(p,points[0]),d)))&&[0,1,2].every(i=>sub(points[i+1],points[i]).reduce((sum,x,k)=>sum+x*d[k],0n)>=0n);
+      };
+      const sampleCache=new Map(),paramCache=new Map();
+      const sampleEdgeForProof=id=>{
+        let s=sampleCache.get(id);if(s)return s;
+        const eid=edgeMap?.get(id),n=Math.max(1,eid!==undefined&&edgeSubdivs?edgeSubdivs[eid]:1),e=data.segments[id];
+        s=mode==='organic'
+          ?fastPatchEdgeUniformSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n)
+          :fastPatchEdgeArcSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
+        sampleCache.set(id,s);return s;
+      };
+      const edgeParams=ref=>{
+        let ts=paramCache.get(ref.edge);
+        if(!ts){
+          const eid=edgeMap?.get(ref.edge),n=Math.max(1,eid!==undefined&&edgeSubdivs?edgeSubdivs[eid]:1);
+          ts=n<=1?[0,1]:sampleEdgeForProof(ref.edge).map(s=>s.bezierT);
+          paramCache.set(ref.edge,ts);
+        }
+        return ref.reversed?ts.map(t=>1-t).reverse():ts;
+      };
+      let planarWork=0;const spend=()=>{if(++planarWork>262144)throw Error('SOURCE_ACCURACY_WORK_LIMIT');};
+      const planarBound=(fill,edges,cell)=>{
+        const fail=reason=>({unknown:reason});
+        if(!cell||!cell.planar||!cell.positions||!cell.indices)return fail('SOURCE_PLANAR_TRIANGULATION');
+        if(edges.length>64||cell.positions.length>1536)return fail('SOURCE_ACCURACY_WORK_LIMIT');
+        const controls=edges.flat(),origin=vector(controls[0]);let normal=null;
+        for(let i=1;i+1<controls.length;i++){const n=cross(sub(vector(controls[i]),origin),sub(vector(controls[i+1]),origin));if(!zero(n)){normal=n;break;}}
+        if(!normal||controls.some(p=>sub(vector(p),origin).reduce((sum,x,i)=>sum+x*normal[i],0n)!==0n))return fail('SOURCE_NONPLANAR_CONTROLS');
+        const abs=x=>x<0n?-x:x;let drop=0;for(let i=1;i<3;i++)if(abs(normal[i])>abs(normal[drop]))drop=i;const axes=[0,1,2].filter(i=>i!==drop);
+        let shift=1074;for(const p of [...controls,...Array.from({length:cell.positions.length/3},(_,i)=>Array.from(cell.positions.subarray(3*i,3*i+3)))])for(const axis of axes){float[0]=p[axis];const b=bits[0],e=Number((b>>52n)&2047n);let m=(b&((1n<<52n)-1n))|(e?1n<<52n:0n),tail=0;if(!m)continue;while(!(m&1n)){m>>=1n;tail++;}shift=Math.min(shift,(e?e-1:0)+tail);}
+        const point=p=>axes.map(k=>(integer(p[k])>>BigInt(shift))<<36n),subtract=(a,b)=>a.map((x,i)=>x-b[i]),dot=(a,b)=>a[0]*b[0]+a[1]*b[1],turn=(a,b,c)=>{spend();const u=subtract(b,a),v=subtract(c,a);return u[0]*v[1]-u[1]*v[0];},equal=(a,b)=>a.every((x,i)=>x===b[i]);
+        const boxes=cp=>[0,1].map(k=>[cp.reduce((v,p)=>p[k]<v?p[k]:v,cp[0][k]),cp.reduce((v,p)=>p[k]>v?p[k]:v,cp[0][k])]),separate=(A,B)=>{
+          spend();const a=boxes(A),b=boxes(B);if(a.some((range,k)=>range[1]<b[k][0]||b[k][1]<range[0]))return true;
+          for(const points of [A,B])for(let i=0;i<points.length;i++)for(let j=i+1;j<points.length;j++){if(equal(points[i],points[j]))continue;const X=A.map(p=>turn(points[i],points[j],p)),Y=B.map(p=>turn(points[i],points[j],p));if(X.every(x=>x<=0n)&&Y.every(x=>x>0n)||X.every(x=>x<0n)&&Y.every(x=>x>=0n)||Y.every(x=>x<=0n)&&X.every(x=>x>0n)||Y.every(x=>x<0n)&&X.every(x=>x>=0n))return true;}
+          return false;
+        },split=cp=>{const middle=(a,b)=>a.map((x,i)=>(x+b[i])/2n),a=middle(cp[0],cp[1]),b=middle(cp[1],cp[2]),c=middle(cp[2],cp[3]),d=middle(a,b),e=middle(b,c),f=middle(d,e);return [[cp[0],a,d,f],[f,e,c,cp[3]]];},disjoint=(A,B,depth=0)=>{
+          if(separate(A,B))return true;if(depth===12)return false;const extent=cp=>boxes(cp).reduce((m,r)=>r[1]-r[0]>m?r[1]-r[0]:m,0n);return extent(A)>=extent(B)?split(A).every(a=>disjoint(a,B,depth+1)):split(B).every(b=>disjoint(A,b,depth+1));
+        };
+        const curves=edges.map(cp=>cp.map(point)),loops=[];let cursor=0;
+        for(const refs of fill.loops){const loop=curves.slice(cursor,cursor+refs.length);cursor+=refs.length;if(loop.length<2)return fail('SOURCE_PLANAR_TOPOLOGY');
+          if(loop.some((cp,i)=>loop.slice(0,i).some(other=>equal(cp[0],other[0]))))return fail('SOURCE_PLANAR_TOPOLOGY');
+          for(let i=0;i<loop.length;i++){const A=loop[i],B=loop[(i+1)%loop.length],chord=subtract(A[3],A[0]);if(!equal(A[3],B[0])||equal(A[3],A[0])||[0,1,2].some(j=>dot(subtract(A[j+1],A[j]),chord)<0n))return fail('SOURCE_PLANAR_TOPOLOGY');
+            if(loop.length>2){let direction=subtract(A[3],A[2]).map((x,k)=>x+B[1][k]-B[0][k]);if(direction.every(x=>x===0n))direction=subtract(B[3],A[0]);if(direction.every(x=>x===0n)||A.some(p=>dot(subtract(p,A[3]),direction)>0n)||B.some(p=>dot(subtract(p,A[3]),direction)<0n)||!A.slice(0,3).some(p=>dot(subtract(p,A[3]),direction)<0n)||!B.slice(1).some(p=>dot(subtract(p,A[3]),direction)>0n))return fail('SOURCE_PLANAR_TOPOLOGY');}
+          }
+          if(loop.length===2){const side=loop.map(cp=>cp.slice(1,3).map(p=>turn(cp[0],cp[3],p))),orientation=side.map(values=>values.every(x=>x>=0n)&&values.some(x=>x>0n)?1:values.every(x=>x<=0n)&&values.some(x=>x<0n)?-1:values.every(x=>x===0n)?0:2);if(orientation.includes(2)||orientation[0]===0&&orientation[1]===0||orientation[0]&&orientation[1]&&orientation[0]!==orientation[1])return fail('SOURCE_PLANAR_TOPOLOGY');}
+          for(let i=0;i<loop.length;i++)for(let j=i+2;j<loop.length;j++)if(!(i===0&&j===loop.length-1)&&!disjoint(loop[i],loop[j]))return fail('SOURCE_PLANAR_TOPOLOGY');loops.push(loop);
+        }
+        for(let i=0;i<loops.length;i++)for(let j=i+1;j<loops.length;j++)for(const A of loops[i])for(const B of loops[j])if(!disjoint(A,B))return fail('SOURCE_PLANAR_TOPOLOGY');
+        const positions=Array.from({length:cell.positions.length/3},(_,i)=>point(Array.from(cell.positions.subarray(3*i,3*i+3)))),keys=new Map(cell.boundary),boundary=[];let outerSign=0;
+        for(const [loopIndex,refs] of fill.loops.entries()){const ids=[];for(const ref of refs){const e=data.segments[ref.edge],n=edgeParams(ref).length,list=Array.from({length:n},(_,i)=>keys.get(i===0?'v:'+e.a:i===n-1?'v:'+e.b:'s:'+ref.edge+':'+i));if(list.some(id=>id===undefined))return fail('SOURCE_PLANAR_TRIANGULATION');if(ref.reversed)list.reverse();ids.push(...list.slice(0,-1));}if(ids.length<3||new Set(ids).size!==ids.length)return fail('SOURCE_PLANAR_TRIANGULATION');const area=ids.reduce((sum,id,i)=>{const a=positions[id],b=positions[ids[(i+1)%ids.length]];return sum+a[0]*b[1]-a[1]*b[0];},0n),sign=area>0n?1:area<0n?-1:0;if(!sign||loopIndex&&sign===outerSign)return fail('SOURCE_PLANAR_TRIANGULATION');if(!loopIndex)outerSign=sign;for(let i=0;i<ids.length;i++){const a=positions[ids[(i+ids.length-1)%ids.length]],b=positions[ids[i]],c=positions[ids[(i+1)%ids.length]];if(equal(b,c)||turn(a,b,c)===0n&&dot(subtract(a,b),subtract(c,b))>0n)return fail('SOURCE_PLANAR_TRIANGULATION');boundary.push([ids[i],ids[(i+1)%ids.length]]);}}
+        const intersects=(A,B,C,D)=>{spend();const a=boxes([A,B]),b=boxes([C,D]);if(a.some((r,k)=>r[1]<b[k][0]||b[k][1]<r[0]))return false;const x=turn(A,B,C),y=turn(A,B,D),u=turn(C,D,A),v=turn(C,D,B);return (x===0n||y===0n||x<0n!==y<0n)&&(u===0n||v===0n||u<0n!==v<0n);};
+        for(let i=0;i<boundary.length;i++)for(let j=i+1;j<boundary.length;j++){const [a,b]=boundary[i],[c,d]=boundary[j];if(a===c||a===d||b===c||b===d)continue;if(intersects(positions[a],positions[b],positions[c],positions[d]))return fail('SOURCE_PLANAR_TRIANGULATION');}
+        const edgeKey=(a,b)=>Math.min(a,b)+':'+Math.max(a,b),expected=new Set(boundary.map(([a,b])=>edgeKey(a,b))),incidence=new Map();let sign=0;
+        if(expected.size!==boundary.length||cell.indices.length%3)return fail('SOURCE_PLANAR_TRIANGULATION');
+        for(let i=0;i<cell.indices.length;i+=3){const ids=Array.from(cell.indices.subarray(i,i+3));if(ids.some(id=>id>=positions.length))return fail('SOURCE_PLANAR_TRIANGULATION');const area=turn(...ids.map(id=>positions[id])),s=area>0n?1:area<0n?-1:0;if(!s||sign&&s!==sign)return fail('SOURCE_PLANAR_TRIANGULATION');sign=s;for(let j=0;j<3;j++){const a=ids[j],b=ids[(j+1)%3],key=edgeKey(a,b),record=incidence.get(key)||[0,0];record[0]++;record[1]+=a<b?1:-1;incidence.set(key,record);}}
+        const [firstA,firstB]=boundary[0],orientation=(incidence.get(edgeKey(firstA,firstB))?.[1]||0)*(firstA<firstB?1:-1);
+        if(!sign||!orientation||boundary.some(([a,b])=>incidence.get(edgeKey(a,b))?.[1]!==orientation*(a<b?1:-1))||[...expected].some(key=>incidence.get(key)?.[0]!==1)||[...incidence].some(([key,[count,direction]])=>expected.has(key)?count!==1:count!==2||direction!==0))return fail('SOURCE_PLANAR_TRIANGULATION');
+        let chordError=0;for(let e=0;e<edges.length;e++){const cp=edges[e],ref=fill.loops.flat()[e],params=edgeParams(ref),step=Math.max(...params.slice(1).map((t,i)=>t-params[i])),derivative=Math.max(...[0,1].map(i=>Math.hypot(...cp[i].map((x,k)=>6*(cp[i+2][k]-2*cp[i+1][k]+x)))));chordError=Math.max(chordError,step*step*derivative/8);}
+        const scale=Math.max(1,...controls.flat().map(Math.abs)),numeric=128*2**-24*Math.sqrt(3)*scale+4096*Number.EPSILON*scale+2**-110;
+        return {shape:2*Math.sqrt(3)*chordError,numeric:3*Math.sqrt(3)*numeric,matched:true};
+      };
+      const quadBound=(q,fill,planar)=>{
+        const E=q.edges,w=q.w||[0,0,1,1],net=Array.from({length:4},()=>Array(4));
+        const same=(a,b)=>a[0]===b[0]&&a[1]===b[1]&&a[2]===b[2];
+        const loop=fill.loops[0];
+        if(planar&&q.flat&&E.every(e=>same(e[0],e[1])&&same(e[2],e[3]))&&[0,1,2].some(k=>E.every(e=>e[0][k]===E[0][0][k]))&&loop.every(ref=>edgeParams(ref).length===2)){
+          let seam=0,scale=1;
+          for(let i=0;i<4;i++){
+            const a=E[0][i],b=E[2][3-i];seam=Math.max(seam,Math.hypot(...a.map((x,k)=>x+(b[k]-x)-b[k])));
+            for(let k=0;k<3;k++)scale=Math.max(scale,Math.abs(a[k]),Math.abs(b[k]));
+          }
+          return {shape:seam,numeric:128*2**-24*Math.sqrt(3)*scale+2**-110+1024*Number.EPSILON*scale,matched:true};
+        }
+        let matched=true,seam=0;
+        for(let i=0;i<4;i++)for(let j=0;j<4;j++){
+          const x=q.base?j:i,y=q.base?3-i:j,A=q.mode===0?E[0][i]:E[q.base][x],B=q.mode===0?E[1][j]:E[q.base+2][3-x],origin=E[0][3],weight=w[y];
+          const point=net[i][j]=A.map((a,k)=>q.mode===0?a+B[k]-origin[k]:a+weight*(B[k]-a));
+          const boundary=j===0?E[0][i]:i===3?E[1][j]:j===3?E[2][3-i]:i===0?E[3][3-j]:null;
+          if(!boundary)continue;
+          seam=Math.max(seam,Math.hypot(...point.map((v,k)=>v-boundary[k])));
+          for(let k=0;k<3&&matched;k++){
+            const a=A[k],b=B[k],target=boundary[k];
+            if(q.mode===0)matched=a===origin[k]?b===target:b===origin[k]?a===target:integer(a)+integer(b)-integer(origin[k])===integer(target);
+            else if(weight===0||a===b)matched=a===target;
+            else if(weight===1)matched=b===target;
+            else matched=(integer(target)-integer(a))*unit===integer(weight)*(integer(b)-integer(a));
+          }
+        }
+        let uu=0,vv=0,uv=0;
+        for(let i=0;i<4;i++)for(let j=0;j<4;j++){
+          if(i<2)uu=Math.max(uu,Math.hypot(...net[i][j].map((x,k)=>6*(net[i+2][j][k]-2*net[i+1][j][k]+x))));
+          if(j<2)vv=Math.max(vv,Math.hypot(...net[i][j].map((x,k)=>6*(net[i][j+2][k]-2*net[i][j+1][k]+x))));
+          if(i<3&&j<3)uv=Math.max(uv,Math.hypot(...net[i][j].map((x,k)=>9*(net[i+1][j+1][k]-net[i+1][j][k]-net[i][j+1][k]+x))));
+        }
+        if(q.mode===0){if(straightMonotone(E[0]))uu=0;if(straightMonotone(E[1]))vv=0;uv=0;}
+        const p0=edgeParams(loop[0]),p1=edgeParams(loop[1]),p2=edgeParams(loop[2]),p3=edgeParams(loop[3]);
+        const step=a=>Math.max(0,...a.slice(1).map((x,i)=>x-a[i]));
+        const du=Math.max(step(p0),step(p2)),dv=Math.max(step(p1),step(p3));
+        const scale=Math.max(1,...E.flat().flat().map(Math.abs)),weights=q.mode===0?1:1+w.reduce((s,x)=>s+Math.abs(x),0);
+        const numeric=(128+(p0.length>2&&p1.length>2?(q.mode===0?128:512)*weights**2:0))*2**-24*Math.sqrt(3)*scale+2**-110;
+        const shape=planar&&straightPlanar(E)?0:du*du*uu/8+dv*dv*vv/8+du*dv*uv/4;
+        return {shape:shape+seam,numeric:numeric+1024*Number.EPSILON*scale,matched};
+      };
+      try{
+        let shape=0,numeric=0,matched=true,failure=null,domainBand=false;
+        const coarseReasons=new Set(),enclosure={min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]};
+        const include=p=>{for(let k=0;k<3;k++){enclosure.min[k]=Math.min(enclosure.min[k],p[k]);enclosure.max[k]=Math.max(enclosure.max[k],p[k]);}};
+        const fallback=(fill,edges,reason)=>{
+          if(['SOURCE_PLANAR_TRIANGULATION','SOURCE_NONPLANAR_CONTROLS'].includes(reason))return {unknown:reason};
+          if(fill.planar){
+            if(!exactPlanar(edges))return {unknown:'SOURCE_NONPLANAR_CONTROLS'};
+            const pts=edges.flat();
+            include([0,1,2].map(k=>Math.min(...pts.map(p=>p[k]))));
+            include([0,1,2].map(k=>Math.max(...pts.map(p=>p[k]))));
+          }else{
+            for(const cp of edges)for(const p of cp)include(p);
+            if(localBounds?.min&&localBounds?.max){include(localBounds.min);include(localBounds.max);}
+          }
+          domainBand=true;coarseReasons.add(reason);return {shape:0,numeric:0,matched:true};
+        };
+        const incidence=new Map(),parents=fills.map((_,i)=>i),root=i=>{while(parents[i]!==i)i=parents[i];return i;};
+        for(let i=0;i<fills.length;i++){
+          const fill=fills[i],edges=fill.loops.flatMap(loop=>loop.map(ref=>{const cp=edge(ref.edge);return ref.reversed?cp.slice().reverse():cp;}));
+          const isExactPlanar=exactPlanar(edges),planarHint=!!fill.planar||isExactPlanar;
+          const q=K.classifySurfaceCell(data,{...fill,planar:isExactPlanar});
+          let bound;
+          if(q)bound=quadBound(q,fill,isExactPlanar);
+          else if(isExactPlanar&&straightPlanar(edges)){
+            const scale=Math.max(1,...edges.flat().flat().map(Math.abs));
+            bound={shape:0,numeric:128*2**-24*Math.sqrt(3)*scale+2**-110,matched:true};
+          }else if(planarHint){
+            const sig=cellSigs?.[i];
+            if(sig&&planarProofCache?.has(sig)){bound=planarProofCache.get(sig);}
+            else{
+              let cell=planarCells?.get(i)||null;
+              if(!cell&&isExactPlanar){
+                try{const built=K.buildSplineSurface.cell(data,{...fill,planar:true},10,sampleEdgeForProof);if(built?.report?.builder==='frame-planar')cell={planar:true,positions:built.positions,indices:built.indices,boundary:built.boundary};}catch{}
+              }
+              bound=cell?planarBound(fill,edges,cell):{unknown:isExactPlanar?'SOURCE_CELL_FAMILY':'SOURCE_NONPLANAR_CONTROLS'};
+              if(sig&&planarProofCache)planarProofCache.set(sig,bound);
+            }
+          }else bound={unknown:'SOURCE_CELL_FAMILY'};
+          if(bound.unknown)bound=fallback({...fill,planar:planarHint},edges,bound.unknown);
+          if(bound.unknown){failure||=bound.unknown;continue;}
+          for(const cp of edges)for(const p of cp)include(p);
+          if(q){
+            const radius=Math.max(...q.edges.flat().map(p=>Math.hypot(...p.map((x,k)=>x-q.edges[0][0][k]))))*4;
+            include(q.edges[0][0].map(x=>x-radius));include(q.edges[0][0].map(x=>x+radius));
+          }
+          if(!Number.isFinite(bound.shape+bound.numeric)){failure||='SOURCE_ACCURACY_NUMERIC';continue;}
+          shape=Math.max(shape,bound.shape);numeric=Math.max(numeric,bound.numeric);matched&&=bound.matched;
+          for(const ref of fill.loops.flat()){const list=incidence.get(ref.edge)||[];list.push(i);incidence.set(ref.edge,list);}
+        }
+        if(failure)return unknown(failure);
+        const closed=incidence.size>0&&[...incidence.values()].every(list=>list.length===2);
+        for(const list of incidence.values())for(let j=1;j<list.length;j++){const a=root(list[0]),b=root(list[j]);if(a!==b)parents[Math.max(a,b)]=Math.min(a,b);}
+        const components=new Set(fills.map((_,i)=>root(i))).size;
+        const componentBand=components>1&&closed&&!domainBand;
+        if(componentBand)coarseReasons.add('SOURCE_COMPONENT_RELATION');
+        if(domainBand){
+          shape=Math.hypot(...enclosure.max.map((v,k)=>v-enclosure.min[k]));
+          numeric=Math.max(numeric,256*2**-24*Math.max(1,...enclosure.min.map(Math.abs),...enclosure.max.map(Math.abs)));
+        }
+        const envelope=closed&&matched;
+        return {version:1,reference:'cubic-surface-complex',surfaceCertified:true,surfaceError:(shape+numeric)*(1+1024*Number.EPSILON),tessellationError:shape,numericError:numeric,solidEnvelopeCertified:envelope,closedParameterization:closed,parameterComponents:components,boundaryMatched:matched,solidBand:domainBand?'enclosing-reference-domain':componentBand?'component-clearance':'matched-parameterization',enclosingDomain:domainBand||componentBand?enclosure:null,enclosingError:componentBand?Math.hypot(...enclosure.max.map((v,k)=>v-enclosure.min[k]))+numeric:null,coarseReasons:[...coarseReasons],reason:envelope?null:!matched?'SOURCE_BOUNDARY_MISMATCH':!closed?'SOURCE_OPEN_PARAMETERIZATION':'SOURCE_COMPONENT_RELATION'};
+      }catch(error){return unknown(error.message==='SOURCE_ACCURACY_WORK_LIMIT'?error.message:'SOURCE_ACCURACY_NUMERIC');}
+    }
+    async function installFastPatch(n,data,resolvedCells,{mode='cad',subdiv=0,autoLod=false,topoKey=null,subdivKey=null,priorCellSigs=null,priorPlanarProofs=null}={},current=()=>true){
       const t0=performance.now(),space=scene;if(!space)return false;
       if(current())freezeAncestorPivots([n.nativeHash]);
       await selectionQueue;await editSerial;if(scene!==space||space.gpu?.dead||!nodes.includes(n)||!current())return false;
@@ -41165,6 +41488,18 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         if(b)applyFastPatchExactBounds(next,b.min,b.max);
       }
       if(!nodes.includes(n)||scene!==space||!current()){disposeMesh(next);return false;}
+      const nextSigs=computeFastPatchCellSigs(data,resolvedCells.fills,compiled.edgeMap,lodFull.edgeSubdivs);
+      const nextProofs=new Map();
+      let cachedCount=0;
+      if(priorCellSigs?.length){
+        const priorSet=new Set(priorCellSigs);
+        for(let i=0;i<nextSigs.length;i++)if(priorSet.has(nextSigs[i])){
+          cachedCount++;
+          if(priorPlanarProofs?.has(nextSigs[i]))nextProofs.set(nextSigs[i],priorPlanarProofs.get(nextSigs[i]));
+        }
+      }
+      next.fastPatch.cellSigs=nextSigs;next.fastPatch.planarProofs=nextProofs;next.fastPatch.lastCachedCells=cachedCount;
+      next.sourceAccuracy=computeFastPatchSourceAccuracy(data,resolvedCells,compiled.edgeMap,lodFull.edgeSubdivs,patchMode,{min:next.localBoundsMin,max:next.localBoundsMax},compiled.planarCells,nextProofs,nextSigs);
       const oldPre=scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
       const publishMaterials=await prepareSplineMaterials(n,oldPre,next);
       const display=splineDisplays.get(n.nativeHash);
@@ -41201,17 +41536,17 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       if(lod){dispatchFastPatchLod(gpu,fp,lod);lod.controlStamp=fp.controlStamp;}
       writeFastPatchBounds(gpu,mesh,bounds);
       if(lod&&!lod.useAnalyticNormals&&mesh.creasePolicy===2&&fp.edgeMap&&lod.edgeSubdivs){
-        if(!live||fp.resolvedCells.fills.length<=256){
-          const edgeVert=(eid,rev,k)=>{const nn=lod.edgeSubdivs[eid];if(k===0)return rev?fp.edgeEndpoints[eid*2+1]:fp.edgeEndpoints[eid*2];if(k===nn)return rev?fp.edgeEndpoints[eid*2]:fp.edgeEndpoints[eid*2+1];return lod.edgeVertOffset[eid]+((rev?(nn-k):k)-1);};
-          setFastPatchHardEdges(gpu,mesh,fastPatchComputeHardEdges(fp.data,fp.resolvedCells.fills,fp.edgeMap,lod.edgeSubdivs,edgeVert),lod);
-        }
         const launchNormals=()=>{
           const space=scene,stamp=fp.controlStamp,targetLod=fp.lods.get(fp.activeLod);
           if(!targetLod||targetLod.useAnalyticNormals)return;
-          const task=computeFastPatchNormals(gpu,mesh,targetLod,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.controlStamp===stamp).then(ok=>{
+          if(!live||fp.resolvedCells.fills.length<=256){
+            const edgeVert=(eid,rev,k)=>{const nn=targetLod.edgeSubdivs[eid];if(k===0)return rev?fp.edgeEndpoints[eid*2+1]:fp.edgeEndpoints[eid*2];if(k===nn)return rev?fp.edgeEndpoints[eid*2]:fp.edgeEndpoints[eid*2+1];return targetLod.edgeVertOffset[eid]+((rev?(nn-k):k)-1);};
+            setFastPatchHardEdges(gpu,mesh,fastPatchComputeHardEdges(fp.data,fp.resolvedCells.fills,fp.edgeMap,targetLod.edgeSubdivs,edgeVert),targetLod);
+          }
+          const task=computeFastPatchNormals(gpu,mesh,targetLod,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.activeLod===targetLod.subdiv,()=>fp.controlStamp===stamp).then(ok=>{
             if(fp.normalTask===task)fp.normalTask=null;
-            if(fp.normalPending&&scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp){fp.normalPending=false;launchNormals();return;}
             if(ok&&scene===space){if(scene.meshes.some(r=>r.replicaSource===mesh))syncReplicas();sceneFrameDirty=true;if(redraw)draw(true);}
+            if(fp.normalPending&&scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp){fp.normalPending=false;launchNormals();}
           }).catch(e=>{if(fp.normalTask===task)fp.normalTask=null;fp.normalPending=false;editError(e);});
           fp.normalTask=task;
         };
@@ -41221,6 +41556,19 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         fp.boundsDirty=true;
       }
       mesh.version=(mesh.version||0)+1;mesh.fastPatchDeformVersion=(mesh.fastPatchDeformVersion||0)+1;
+      if(!live&&lod){
+        const prevSigs=fp.cellSigs,nextSigs=computeFastPatchCellSigs(fp.data,fp.resolvedCells.fills,fp.edgeMap,lod.edgeSubdivs);
+        let cachedCount=0;
+        const nextProofs=new Map();
+        if(prevSigs&&prevSigs.length===nextSigs.length){
+          for(let i=0;i<nextSigs.length;i++)if(prevSigs[i]===nextSigs[i]){
+            cachedCount++;
+            if(fp.planarProofs?.has(nextSigs[i]))nextProofs.set(nextSigs[i],fp.planarProofs.get(nextSigs[i]));
+          }
+        }
+        fp.cellSigs=nextSigs;fp.planarProofs=nextProofs;fp.lastCachedCells=cachedCount;
+        mesh.sourceAccuracy=computeFastPatchSourceAccuracy(fp.data,fp.resolvedCells,fp.edgeMap,lod.edgeSubdivs,fp.mode,bounds,null,nextProofs,nextSigs);
+      }
       if(scene)scene.deformRevision=(scene.deformRevision||0)+1;
       for(const rep of scene?.meshes||[])if(rep.replicaSource===mesh){
         const box=transformedBox(localMeshBox(mesh),rep.frameWorld||objectWorld(rep.hashId));
@@ -41337,7 +41685,8 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           fp.pinnedFullCamKey=null;
         }
         let chosen=fp.fullLod,patchPx=Infinity;
-        const lockFull=compEdit&&(mesh.wireHighlightDisplay||FrameSpline.editingHash===mesh.hashId||frameNodeByHash(mesh.hashId)&&FrameSpline.isActive(frameNodeByHash(mesh.hashId)))||!!mesh.materialTags?.some(t=>t.mask);
+        const ownerNode=frameNodeByHash(mesh.hashId),editingOwner=FrameSpline.editingHash?FrameSpline.patchOwner(frameNodeByHash(FrameSpline.editingHash)):null;
+        const lockFull=compEdit&&(mesh.wireHighlightDisplay||FrameSpline.editingHash===mesh.hashId||editingOwner?.nativeHash===mesh.hashId||ownerNode&&FrameSpline.isActive(ownerNode)||gizmoSession?.scope==='spline')||!!mesh.materialTags?.some(t=>t.mask);
         if(!lockFull){
           const mn=mesh.boundsMin,mx=mesh.boundsMax;
           const cx=0.5*(mn[0]+mx[0]),cy=0.5*(mn[1]+mx[1]),cz=0.5*(mn[2]+mx[2]);
@@ -42278,7 +42627,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         const cache=splineProjection(d,projectionKey);if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;for(const [segment,samples]of navigationSegmentRows(d,cache,x,y)){const p=projectedSplineSegment(cache,segment,samples);for(let i=3;i<p.length;i+=3){const ax=p[i-3],ay=p[i-2],dx=p[i]-ax,dy=p[i+1]-ay,t=Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/(dx*dx+dy*dy||1))),distance=Math.hypot(x-ax-t*dx,y-ay-t*dy);if(distance>8)continue;let u=t;if(!frameViewKind(viewIndex)){const za=p[i-1],zb=p[i+2];if(za<=0||zb<=0)continue;u=t*za/((1-t)*zb+t*za);}const a=FM.point(m,samples[i/3-1].position),b=FM.point(m,samples[i/3].position),point=a.map((v,k)=>v+(b[k]-v)*u),normalized=point.map((v,k)=>(v-scene.center[k])*scene.scale),depth=FM.dot(FM.sub(normalized,ray.origin),ray.direction)/FM.dot(ray.direction,ray.direction);if(depth>0&&(!best||depth<best.depth))best={point,depth,distance,hash:d.hash,segment};}}
       }return best;
     }
-    function splineSnapPoint(x,y,hash,point,excluded,gizmo=null){if(!scene)return point;if(!gizmo&&!snapping){if(!quantize||!point)return point;const world=FM.point(objectWorld(hash),point),step=quantStepForView();return FM.point(FM.inv(objectWorld(hash)),world.map(v=>Math.round(v/step)*step));}let best=null,dist=10;const projectionKey=splineProjectionKey(),omitted=new Set(excluded||[]);for(const d of splineDisplays.values()){const owner=frameNodeByHash(d.hash);if(!splineShown(d)||d.generated&&!FrameSpline.isEditable(owner))continue;if(gizmo?.scope==='objects'&&gizmo.roots.some(h=>objectDescendants(h).includes(d.hash)))continue;for(const [id,p]of Object.entries(d.data.vertices)){if(d.hash===hash&&omitted.has(id)||gizmo?.scope==='spline'&&d.hash===gizmo.spline.n.nativeHash&&gizmo.spline.plan.vertices.has(id))continue;const cache=splineProjection(d,projectionKey),q=projectedSplineControl(cache,id,p),distance=Math.hypot(q[0]-x,q[1]-y);if(distance<dist){dist=distance;best=FM.point(cache.matrix,p);}}}if(gizmo)return best;if(snapping&&best){if(frameViewKind(viewIndex)&&point){const origin=FM.point(objectWorld(hash),point),normal=FM.unit(inverseView([0,0,1]));best=FM.sub(best,FM.scale(normal,FM.dot(FM.sub(best,origin),normal)));}return FM.point(FM.inv(objectWorld(hash)),best);}if(!point)return null;if(quantize||snapping&&frameViewKind(viewIndex)){let world=FM.point(objectWorld(hash),point);const step=quantStepForView();if(frameViewKind(viewIndex)&&snapping){for(const axis of [inverseView([1,0,0]),inverseView([0,1,0])])world=FM.add(world,FM.scale(axis,Math.round(FM.dot(world,axis)/step)*step-FM.dot(world,axis)));}else world=world.map(v=>Math.round(v/step)*step);return FM.point(FM.inv(objectWorld(hash)),world);}return point;}
+    function splineSnapPoint(x,y,hash,point,excluded,gizmo=null){if(!scene)return point;if(!gizmo&&!snapping){if(!quantize||!point)return point;const world=FM.point(objectWorld(hash),point),step=quantStepForView();return FM.point(FM.inv(objectWorld(hash)),world.map(v=>Math.round(v/step)*step));}let best=null,dist=10;const projectionKey=splineProjectionKey(),omitted=new Set(excluded||[]),splineItems=gizmo?.scope==='spline'?(gizmo.spline.items||[gizmo.spline]):null,ortho=!!frameViewKind(viewIndex);for(const d of splineDisplays.values()){const owner=frameNodeByHash(d.hash);if(!splineShown(d)||d.generated&&!FrameSpline.isEditable(owner))continue;if(gizmo?.scope==='objects'&&gizmo.roots.some(h=>objectDescendants(h).includes(d.hash)))continue;const editedItem=splineItems?.find(it=>it.n.nativeHash===d.hash);for(const [id,p]of Object.entries(d.data.vertices)){if(d.hash===hash&&omitted.has(id)||editedItem?.plan.vertices.has(id))continue;const cache=splineProjection(d,projectionKey),q=projectedSplineControl(cache,id,p);if(!ortho&&q[2]<=0)continue;const distance=Math.hypot(q[0]-x,q[1]-y);if(distance<dist){dist=distance;best=FM.point(cache.matrix,p);}}}if(gizmo)return best;if(snapping&&best){if(frameViewKind(viewIndex)&&point){const origin=FM.point(objectWorld(hash),point),normal=FM.unit(inverseView([0,0,1]));best=FM.sub(best,FM.scale(normal,FM.dot(FM.sub(best,origin),normal)));}return FM.point(FM.inv(objectWorld(hash)),best);}if(!point)return null;if(quantize||snapping&&frameViewKind(viewIndex)){let world=FM.point(objectWorld(hash),point);const step=quantStepForView();if(frameViewKind(viewIndex)&&snapping){for(const axis of [inverseView([1,0,0]),inverseView([0,1,0])])world=FM.add(world,FM.scale(axis,Math.round(FM.dot(world,axis)/step)*step-FM.dot(world,axis)));}else world=world.map(v=>Math.round(v/step)*step);return FM.point(FM.inv(objectWorld(hash)),world);}return point;}
     function splineControlFrame(){const hash=splineComponentHash(),d=splineDisplays.get(hash);if(!d||!d.selection.size||!selectionBox)return null;const vertices=FrameSpline.componentVertices(d.data,d.selection),matrix=objectWorld(hash);if(vertices.size===1&&FrameSpline.selectedControls(d.data,d.selection).length===1&&[...d.selection].some(k=>d.data.vertices[k])){const frame=FM.rigid(matrix);frame.set(selectionBox.center,12);return frame;}const keys=[...d.selection].filter(key=>!vertices.has(splineHandleVertex(d,key))),K=FrameSpline.K();let direction=null,normal=FM.point(matrix,[0,0,1],0);for(const key of keys){if(key.startsWith('free:')){const [,v,side]=key.match(/^free:(.+):(in|out)$/);direction=FM.point(matrix,d.data.freeHandles[v][side],0);break;}if(key.startsWith('h:')){const [,id,side]=key.match(/^h:(.+):(h[ab])$/),e=d.data.segments[id];if(e){direction=FM.point(matrix,e[side],0);break;}}}if(!direction){const vertices=keys.filter(k=>d.data.vertices[k]);if(vertices.length>1)direction=FM.point(matrix,FM.sub(d.data.vertices[vertices[1]],d.data.vertices[vertices[0]]),0);else{const v=vertices[0];for(const e of Object.values(d.data.segments))if(e.a===v||e.b===v||keys.includes(e.id)){const cp=K.segmentPoints(d.data,e.id);direction=FM.point(matrix,e.a===v?FM.sub(cp[1],cp[0]):FM.sub(cp[2],cp[3]),0);if(Math.hypot(...direction)<1e-12)direction=FM.point(matrix,FM.sub(d.data.vertices[e.b],d.data.vertices[e.a]),0);break;}}}if(!direction||Math.hypot(...direction)<1e-12)return null;const x=FM.unit(direction);if(Math.abs(FM.dot(x,FM.unit(normal)))>.98)normal=FM.point(matrix,[0,1,0],0);const y=FM.unit(FM.cross(normal,x)),z=FM.unit(FM.cross(x,y)),frame=FM.I();frame.set(x,0);frame.set(y,4);frame.set(z,8);frame.set(selectionBox.center,12);return frame;}
     function splineComponentHash(){const hash=FrameSpline.editingHash,n=hash&&frameNodeByHash(hash);return n&&FrameSpline.isActive(n)&&FrameSpline.isEditable(n)?hash:null;}
     function splineSelectionSize(basis){const d=splineDisplays.get(FrameSpline.editingHash);if(!d||!d.selection.size||splineComponentHash()!==d.hash)return null;const vertices=FrameSpline.componentVertices(d.data,d.selection),m=FM.mul(FM.inv(basis),objectWorld(d.hash)),points=FrameSpline.selectedControls(d.data,d.selection);const bounds={min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]},include=p=>{p=FM.point(m,p);for(let k=0;k<3;k++){bounds.min[k]=Math.min(bounds.min[k],p[k]);bounds.max[k]=Math.max(bounds.max[k],p[k]);}};for(const p of points)include(p);let size=bounds.max.map((x,k)=>x-bounds.min[k]);if(points.length===1&&vertices.size===1){for(const id of new Set([...vertices].flatMap(v=>d.incident.get(v)||[]))){const e=d.data.segments[id];if(!e)continue;for(const [side,v]of [['ha',e.a],['hb',e.b]])if(vertices.has(v))include(d.data.vertices[v].map((x,k)=>x+e[side][k]*FrameSpline.handleScale));}size=bounds.max.map((x,k)=>Math.max(0,x-bounds.min[k]));}return size;}

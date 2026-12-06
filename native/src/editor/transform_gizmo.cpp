@@ -555,7 +555,8 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
                                          f32 mouseX,
                                          f32 mouseY,
                                          Vec3d& outWorldPos,
-                                         f32 uiScale) const {
+                                         f32 uiScale,
+                                         bool checkOcclusion) const {
     const f32 snapRadPx = 10.0f * std::max(uiScale, 0.5f);
     const f32 snapRadSq = snapRadPx * snapRadPx;
 
@@ -632,15 +633,64 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
         }
     };
 
+    std::unordered_set<u32> movingEntityRaws;
+    if (!componentDrag_ && !splineDrag_) {
+        for (const auto& sn : snapshots_) movingEntityRaws.insert(sn.id.raw);
+    } else if (splineDrag_ && compOwnerId_.isValid()) {
+        for (EntityId p = scene.parentOf(compOwnerId_); p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
+            const EntityKind pk = scene.kinds()[scene.toDense(p)];
+            if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
+                pk == EntityKind::Lathe || pk == EntityKind::Sweep ||
+                pk == EntityKind::Cloner || pk == EntityKind::Symmetry) {
+                movingEntityRaws.insert(p.raw);
+            }
+        }
+    }
+    auto isEntityMovingOrOwned = [&](EntityId eid, u32 slot) -> bool {
+        if (!componentDrag_ && !splineDrag_) {
+            if ((flags[slot] & kEntitySelected) != 0u) return true;
+            for (EntityId p = eid; p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
+                if (movingEntityRaws.contains(p.raw)) return true;
+                const u32 ps = scene.toDense(p);
+                if (ps < n && (flags[ps] & kEntitySelected) != 0u) return true;
+            }
+        } else if (splineDrag_) {
+            if (movingEntityRaws.contains(eid.raw)) return true;
+            if (kinds[slot] == EntityKind::SplinePatch) {
+                for (EntityId p = compOwnerId_; p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
+                    if (p == eid) return true;
+                }
+            }
+        }
+        return false;
+    };
+    auto isSplineConsumedHidden = [&](EntityId eid, u32 slot) -> bool {
+        if (splineDrag_ && eid == compOwnerId_) return false;
+        if ((flags[slot] & kEntitySelected) != 0u) return false;
+        if (kinds[slot] != EntityKind::Spline && kinds[slot] != EntityKind::ParamSpline) return false;
+        for (EntityId p = scene.parentOf(eid); p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
+            const u32 ps = scene.toDense(p);
+            if (ps >= n) break;
+            const EntityKind pk = kinds[ps];
+            if ((pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
+                 pk == EntityKind::Lathe || pk == EntityKind::Sweep) &&
+                (flags[ps] & kEntityEnabled) != 0u) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     for (u32 i = 0; i < n; ++i) {
         if (!scene.isSlotVisibleEffective(i)) continue;
-        // Skip selected objects in Object mode (snap to non-selected visible geometry!)
-        if (!componentDrag_ && !splineDrag_ && (flags[i] & kEntitySelected) != 0) continue;
+        // Skip selected/moving objects and their descendants (and active SplinePatch surface during spline drag!)
+        if (isEntityMovingOrOwned(ids[i], i)) continue;
 
         const Mat4d& w = worlds[i];
 
         // 1. Snap to visible spline cage vertices (Spline / ParamSpline / SplinePatch)
-        if (kinds[i] == EntityKind::Spline || kinds[i] == EntityKind::ParamSpline || kinds[i] == EntityKind::SplinePatch) {
+        if ((kinds[i] == EntityKind::Spline || kinds[i] == EntityKind::ParamSpline || kinds[i] == EntityKind::SplinePatch) &&
+            !isSplineConsumedHidden(ids[i], i)) {
             if (const auto* sd = scene.splineData(ids[i])) {
                 const bool sameSpline = splineDrag_ && (ids[i] == compOwnerId_);
                 for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
@@ -650,15 +700,8 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
             }
         }
 
-        // 2. Broad-phase visible mesh spheres against cursor snap cone (exclude active SplinePatch surface during spline drag!)
+        // 2. Broad-phase visible mesh spheres against cursor snap cone
         if (meshes.empty()) continue;
-        if (splineDrag_ && kinds[i] == EntityKind::SplinePatch) {
-            bool ownsEditedSpline = false;
-            for (EntityId p = compOwnerId_; p.isValid(); p = scene.parentOf(p)) {
-                if (p == ids[i]) { ownsEditedSpline = true; break; }
-            }
-            if (ownsEditedSpline) continue;
-        }
         const u32 mi = mIdxs[i];
         if (mi == kInvalidU32 || mi >= meshes.size() || meshes[mi].positions.empty()) continue;
         const Vec3d sc = w.transformPoint({sphs[i].x, sphs[i].y, sphs[i].z});
@@ -675,6 +718,10 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
             const auto& occ = occs[oi];
             if ((occ.flags & kEntityVisible) == 0 || occ.meshIndex >= meshes.size()) continue;
             if (!componentDrag_ && !splineDrag_ && (occ.flags & kEntitySelected) != 0) continue;
+            if (occ.ownerId.isValid() && scene.isAlive(occ.ownerId)) {
+                const u32 os = scene.toDense(occ.ownerId);
+                if (os < n && isEntityMovingOrOwned(occ.ownerId, os)) continue;
+            }
             if (meshes[occ.meshIndex].positions.empty()) continue;
             const Vec3d sc = occ.world.transformPoint({occ.localSphere.x, occ.localSphere.y, occ.localSphere.z});
             const f64   wr = std::max<f64>(static_cast<f64>(occ.localSphere.r) * occ.world.maxAxisScale(), 1e-4);
@@ -753,6 +800,7 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
     };
 
     auto isVertexOccluded = [&](const SnapCandidateVert& cand) -> bool {
+        if (!checkOcclusion) return false;
         Vec3d ro{}, rd{};
         f64 distToVert = 0.0;
         if (isOrtho) {
@@ -772,7 +820,7 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
         for (size_t ci = 0; ci < maxCandMeshes; ++ci) {
             const auto& oc = meshCands[ci];
             if (!oc.opaque) continue;
-            if (oc.nearT > distToVert) continue;
+            if (!isOrtho && oc.nearT > distToVert) continue;
             const CanonicalMesh& m = meshes[oc.meshIdx];
             if (m.indices.size() < 3) continue;
             const Vec3d roL = oc.invWorld.transformPoint(ro);
@@ -782,11 +830,18 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
             const Vec3d rdUnit = rdL * (1.0 / rdLen);
             const f64 maxLocalT = maxT * rdLen;
             if (!rayAabbLocal(roL, rdUnit, m.bounds, maxLocalT)) continue;
+            const bool sameCandMesh = (oc.stableId == cand.entityId);
+            const bool sameCompMesh = componentDrag_ && (oc.entityRaw == compOwnerId_.raw);
             const size_t triCount = m.indices.size() / 3;
             for (size_t t = 0; t < triCount; ++t) {
-                const Vec3f& p0 = m.positions[m.indices[t * 3 + 0]];
-                const Vec3f& p1 = m.positions[m.indices[t * 3 + 1]];
-                const Vec3f& p2 = m.positions[m.indices[t * 3 + 2]];
+                const u32 i0 = m.indices[t * 3 + 0];
+                const u32 i1 = m.indices[t * 3 + 1];
+                const u32 i2 = m.indices[t * 3 + 2];
+                if (sameCandMesh && (i0 == cand.vertIdx || i1 == cand.vertIdx || i2 == cand.vertIdx)) continue;
+                if (sameCompMesh && (compExcludedVerts_.contains(i0) || compExcludedVerts_.contains(i1) || compExcludedVerts_.contains(i2))) continue;
+                const Vec3f& p0 = m.positions[i0];
+                const Vec3f& p1 = m.positions[i1];
+                const Vec3f& p2 = m.positions[i2];
                 if (rayTriangleHit(roL, rdUnit, {p0.x, p0.y, p0.z}, {p1.x, p1.y, p1.z}, {p2.x, p2.y, p2.z}, maxLocalT)) {
                     return true;
                 }
@@ -796,7 +851,7 @@ bool TransformGizmo::findSnapVertexWorld(const SceneStore& scene,
     };
 
     // Return the first visible (non-occluded) highest-priority candidate!
-    const size_t maxCheck = std::min<size_t>(hitVerts.size(), 64u);
+    const size_t maxCheck = std::min<size_t>(hitVerts.size(), 512u);
     for (size_t i = 0; i < maxCheck; ++i) {
         if (!isVertexOccluded(hitVerts[i])) {
             outWorldPos = hitVerts[i].wp;
@@ -926,7 +981,8 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
                                        const SceneStore* sceneForSnap,
                                        std::span<const CanonicalMesh> meshesForSnap,
                                        Mat4d& outWorldDelta,
-                                       f32 /*visibleSurfaceDepth*/) {
+                                       f32 /*visibleSurfaceDepth*/,
+                                       bool checkSnapOcclusion) {
     outWorldDelta       = Mat4d::identity();
     hasSnapTarget_      = false;
     lastStretchActive_  = false;
@@ -963,7 +1019,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         Vec2f projPx{};
         if (!effCam.projectWorldToScreen(projTargetWorld, effViewW, effViewH, projPx)) return false;
         return findSnapVertexWorld(*sceneForSnap, meshesForSnap, effCam, effViewW, effViewH,
-                                   projPx.x, projPx.y, outSnapPt, startUiScale_);
+                                   projPx.x, projPx.y, outSnapPt, startUiScale_, checkSnapOcclusion);
     };
 
     switch (activePart_) {
@@ -1500,14 +1556,15 @@ void TransformGizmo::updateDrag(SceneStore& scene,
                                 f32 mouseY,
                                 bool tempQuantize,
                                 std::span<const CanonicalMesh> meshes,
-                                f32 visibleSurfaceDepth) {
+                                f32 visibleSurfaceDepth,
+                                bool checkSnapOcclusion) {
     if (!dragging_ || componentDrag_ || snapshots_.empty()) return;
 
     const bool useQ = quantizeEnabled_ || (tempQuantize && !snapEnabled_);
     const bool useS = snapEnabled_ && !useQ;
 
     Mat4d worldDelta = Mat4d::identity();
-    if (computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, meshes, worldDelta, visibleSurfaceDepth)) {
+    if (computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, meshes, worldDelta, visibleSurfaceDepth, checkSnapOcclusion)) {
         moved_ = true;
         if (pivotKeyHeld_) pivotKeyGesture_ = true;
     }
@@ -1898,13 +1955,14 @@ bool TransformGizmo::updateComponentDrag(const SceneStore& scene,
                                          f32 mouseY,
                                          bool tempQuantize,
                                          std::span<const CanonicalMesh> allMeshes,
-                                         f32 visibleSurfaceDepth) {
+                                         f32 visibleSurfaceDepth,
+                                         bool checkSnapOcclusion) {
     if (!dragging_ || !componentDrag_) return false;
     const bool useQ = quantizeEnabled_ || (tempQuantize && !snapEnabled_);
     const bool useS = snapEnabled_ && !useQ;
 
     Mat4d worldDelta = Mat4d::identity();
-    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth);
+    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth, checkSnapOcclusion);
     if (valid) {
         moved_ = true;
         if (pivotKeyHeld_) pivotKeyGesture_ = true;
@@ -2254,7 +2312,8 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
                                       bool tempQuantize,
                                       std::span<const CanonicalMesh> allMeshes,
                                       bool breakHandle,
-                                      f32 visibleSurfaceDepth) {
+                                      f32 visibleSurfaceDepth,
+                                      bool checkSnapOcclusion) {
     if (!dragging_ || !splineDrag_ || !scene.isAlive(compOwnerId_)) return false;
     SplineNodeData* sd = scene.splineDataMut(compOwnerId_);
     if (!sd) return false;
@@ -2263,7 +2322,7 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
     const bool useS = snapEnabled_ && !useQ;
 
     Mat4d worldDelta = Mat4d::identity();
-    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth);
+    const bool valid = computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, useS, &scene, allMeshes, worldDelta, visibleSurfaceDepth, checkSnapOcclusion);
     if (valid) {
         moved_ = true;
         if (pivotKeyHeld_) pivotKeyGesture_ = true;

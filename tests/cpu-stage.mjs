@@ -8,7 +8,7 @@ const module = await import(stage.module);
 let result = await module[stage.exportName]();
 if (stage.id === 'syntax') {
   // syntax() throws on any parser failure and returns parsed script counts.
-  if (result?.scripts !== 2 || !Number.isInteger(result.lazyScripts)) throw Error('Invalid syntax-check receipt');
+  if (result?.scripts !== 3 || !Number.isInteger(result.lazyScripts)) throw Error('Invalid syntax-check receipt');
   result = {pass: true, scope: 'JavaScript parsing only', ...result};
 }
 if (!result || typeof result.pass !== 'boolean') throw Error('CPU stage must return an explicit pass result: ' + id);
