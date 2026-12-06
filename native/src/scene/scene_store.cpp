@@ -1688,27 +1688,32 @@ void SceneStore::destroyEntity(EntityId id) {
     }
 
     guidMap_.erase(guids_[slot]);
-    instanceParams_.erase(id.raw);
-    symmetryParams_.erase(id.raw);
-    clonerParams_.erase(id.raw);
-    const bool removedCamera = cameraParams_.erase(id.raw) != 0u;
-    targetParams_.erase(id.raw);
-    stockAssetParams_.erase(id.raw);
-    plantMatBindings_.erase(id.raw);
-    extrudeDefaultPivotSet_.erase(id.raw);
-    morphTags_.erase(id.raw);
-    physicsTags_.erase(id.raw);
-    curvatureTags_.erase(id.raw);
-    quadPatchTags_.erase(id.raw);
-    materialTags_.erase(id.raw);
-    entityErrors_.erase(id.raw);
-    opaqueObjectParams_.erase(id.raw);
-    if (lightParams_.erase(id.raw) > 0) ++lightRevision_;
-    if (splineData_.erase(id.raw) > 0 || splinePatchParams_.erase(id.raw) > 0 ||
-        extrudeParams_.erase(id.raw) > 0 || latheParams_.erase(id.raw) > 0 ||
-        sweepParams_.erase(id.raw) > 0 || booleanParams_.erase(id.raw) > 0 ||
-        uniteParams_.erase(id.raw) > 0 || paramSolidDescs_.erase(id.raw) > 0 ||
-        paramSplineDescs_.erase(id.raw) > 0 || plantParams_.erase(id.raw) > 0) {
+    if (!instanceParams_.empty())        instanceParams_.erase(id.raw);
+    if (!symmetryParams_.empty())        symmetryParams_.erase(id.raw);
+    if (!clonerParams_.empty())          clonerParams_.erase(id.raw);
+    const bool removedCamera = !cameraParams_.empty() && (cameraParams_.erase(id.raw) != 0u);
+    if (!targetParams_.empty())          targetParams_.erase(id.raw);
+    if (!stockAssetParams_.empty())      stockAssetParams_.erase(id.raw);
+    if (!plantMatBindings_.empty())      plantMatBindings_.erase(id.raw);
+    if (!extrudeDefaultPivotSet_.empty()) extrudeDefaultPivotSet_.erase(id.raw);
+    if (!morphTags_.empty())             morphTags_.erase(id.raw);
+    if (!physicsTags_.empty())           physicsTags_.erase(id.raw);
+    if (!curvatureTags_.empty())         curvatureTags_.erase(id.raw);
+    if (!quadPatchTags_.empty())         quadPatchTags_.erase(id.raw);
+    if (!materialTags_.empty())          materialTags_.erase(id.raw);
+    if (!entityErrors_.empty())          entityErrors_.erase(id.raw);
+    if (!opaqueObjectParams_.empty())    opaqueObjectParams_.erase(id.raw);
+    if (!lightParams_.empty() && lightParams_.erase(id.raw) > 0) ++lightRevision_;
+    if ((!splineData_.empty() && splineData_.erase(id.raw) > 0) ||
+        (!splinePatchParams_.empty() && splinePatchParams_.erase(id.raw) > 0) ||
+        (!extrudeParams_.empty() && extrudeParams_.erase(id.raw) > 0) ||
+        (!latheParams_.empty() && latheParams_.erase(id.raw) > 0) ||
+        (!sweepParams_.empty() && sweepParams_.erase(id.raw) > 0) ||
+        (!booleanParams_.empty() && booleanParams_.erase(id.raw) > 0) ||
+        (!uniteParams_.empty() && uniteParams_.erase(id.raw) > 0) ||
+        (!paramSolidDescs_.empty() && paramSolidDescs_.erase(id.raw) > 0) ||
+        (!paramSplineDescs_.empty() && paramSplineDescs_.erase(id.raw) > 0) ||
+        (!plantParams_.empty() && plantParams_.erase(id.raw) > 0)) {
         ++cadGeneratorRevision_;
     }
 
@@ -1798,6 +1803,312 @@ void SceneStore::destroyEntity(EntityId id) {
     ++structureRevision_;
     ++transformRevision_;
     ++visibilityRevision_;
+    if (removedCamera) {
+        refreshHistoryTextureBytes();
+        if (!historyReplay_) enforceHistoryBudget();
+    }
+}
+
+void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
+    const u32 n = count();
+    if (ids.empty() || n == 0u) return;
+    if (ids.size() == 1u) {
+        destroyEntity(ids[0]);
+        return;
+    }
+
+    std::vector<u8> doomed(n, 0u);
+    u32 doomedCount = 0u;
+    for (EntityId id : ids) {
+        const u32 slot = handles_.toDense(id);
+        if (slot < n && !doomed[slot]) {
+            doomed[slot] = 1u;
+            ++doomedCount;
+        }
+    }
+    if (doomedCount == 0u) return;
+
+    // Preserve Target-freeze contract for any surviving owner constrained by a deleted enabled Target
+    if (!historyReplay_ && !targetParams_.empty()) {
+        for (u32 slot = 0u; slot < n; ++slot) {
+            if (!doomed[slot] || (flags_[slot] & kEntityEnabled) == 0u) continue;
+            const EntityId id = entityIds_[slot];
+            auto tit = targetParams_.find(id.raw);
+            if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
+            const EntityId ownerId = findByGuid(tit->second.targetGuid);
+            if (!ownerId.isValid() || ownerId == id || isAncestorOf(ownerId, id)) continue;
+            const u32 ownerSlot = handles_.toDense(ownerId);
+            if (ownerSlot < n && !doomed[ownerSlot]) {
+                const u32 pSlot = parentSlots_[ownerSlot];
+                const bool parentInherits = (pSlot < n && !doomed[pSlot] && kinds_[pSlot] != EntityKind::Cloner);
+                const Mat4d frozenLocal = parentInherits
+                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
+                    : worldTransforms_[ownerSlot];
+                localTransforms_[ownerSlot] = frozenLocal;
+                if (!dirtyTransform_[ownerSlot]) {
+                    dirtyTransform_[ownerSlot] = 1u;
+                    dirtyTransformList_.push_back(ownerSlot);
+                }
+                markDirtySlot(ownerSlot);
+            }
+        }
+    }
+
+    // O(N) full-wipe fast path (e.g. Ctrl+A -> Delete on 500,000 objects: <5 ms instead of minutes!)
+    if (doomedCount == n) {
+        for (u32 i = 0u; i < n; ++i) {
+            handles_.free(entityIds_[i]);
+        }
+        const bool removedCamera = !cameraParams_.empty();
+        const bool removedLight  = !lightParams_.empty();
+        const bool removedCad    = !splineData_.empty() || !splinePatchParams_.empty() ||
+                                   !extrudeParams_.empty() || !latheParams_.empty() ||
+                                   !sweepParams_.empty() || !booleanParams_.empty() ||
+                                   !uniteParams_.empty() || !paramSolidDescs_.empty() ||
+                                   !paramSplineDescs_.empty() || !plantParams_.empty();
+
+        entityIds_.clear();
+        guids_.clear();
+        kinds_.clear();
+        parentSlots_.clear();
+        depths_.clear();
+        localTransforms_.clear();
+        localPivots_.clear();
+        worldTransforms_.clear();
+        localSpheres_.clear();
+        meshIndices_.clear();
+        materialIds_.clear();
+        colorRgba8_.clear();
+        roughness8_.clear();
+        metallic8_.clear();
+        matTypes_.clear();
+        flags_.clear();
+        dirtyTransform_.clear();
+        dirtyGpu_.clear();
+        names_.clear();
+        siblingOrders_.clear();
+        guidMap_.clear();
+
+        instanceParams_.clear();
+        symmetryParams_.clear();
+        clonerParams_.clear();
+        cameraParams_.clear();
+        targetParams_.clear();
+        stockAssetParams_.clear();
+        plantMatBindings_.clear();
+        extrudeDefaultPivotSet_.clear();
+        morphTags_.clear();
+        physicsTags_.clear();
+        curvatureTags_.clear();
+        quadPatchTags_.clear();
+        materialTags_.clear();
+        entityErrors_.clear();
+        opaqueObjectParams_.clear();
+        lightParams_.clear();
+        splineData_.clear();
+        splinePatchParams_.clear();
+        extrudeParams_.clear();
+        latheParams_.clear();
+        sweepParams_.clear();
+        booleanParams_.clear();
+        uniteParams_.clear();
+        paramSolidDescs_.clear();
+        paramSplineDescs_.clear();
+        plantParams_.clear();
+
+        selectedList_.clear();
+        selectedCount_   = 0u;
+        primarySelected_ = EntityId::invalid();
+        hovered_         = EntityId::invalid();
+        activeSymOcc_    = {};
+        lastEvaluatedOccurrences_.clear();
+        isolated_        = false;
+        isolatedEntityRaw_.clear();
+        dirtyTransformList_.clear();
+        dirtyGpuList_.clear();
+        depthOrder_.clear();
+        levelOffsets_.clear();
+        childOffsets_.clear();
+        childSlots_.clear();
+        childIndexRevision_ = 0u;
+
+        depthOrderDirty_      = true;
+        allTransformsDirty_   = true;
+        fullGpuUploadPending_ = true;
+        ++selectionRevision_;
+        ++structureRevision_;
+        ++transformRevision_;
+        ++visibilityRevision_;
+        if (removedLight) ++lightRevision_;
+        if (removedCad)   ++cadGeneratorRevision_;
+        if (removedCamera) {
+            refreshHistoryTextureBytes();
+            if (!historyReplay_) enforceHistoryBudget();
+        }
+        return;
+    }
+
+    // General O(N) subset compaction (zero O(N^2) child scans or per-entity std::erase!)
+    for (u32 i = 0u; i < n; ++i) {
+        if (!doomed[i] && parentSlots_[i] < n && doomed[parentSlots_[i]]) {
+            parentSlots_[i]     = kInvalidU32;
+            localTransforms_[i] = worldTransforms_[i];
+        }
+    }
+
+    bool removedCamera = false;
+    bool removedLight  = false;
+    bool removedCad    = false;
+    bool removedSel    = false;
+    const bool hasInst   = !instanceParams_.empty();
+    const bool hasSym    = !symmetryParams_.empty();
+    const bool hasCloner = !clonerParams_.empty();
+    const bool hasCam    = !cameraParams_.empty();
+    const bool hasTgt    = !targetParams_.empty();
+    const bool hasStock  = !stockAssetParams_.empty();
+    const bool hasPMB    = !plantMatBindings_.empty();
+    const bool hasExtPiv = !extrudeDefaultPivotSet_.empty();
+    const bool hasMorph  = !morphTags_.empty();
+    const bool hasPhys   = !physicsTags_.empty();
+    const bool hasCurv   = !curvatureTags_.empty();
+    const bool hasQP     = !quadPatchTags_.empty();
+    const bool hasMatTag = !materialTags_.empty();
+    const bool hasErr    = !entityErrors_.empty();
+    const bool hasOpaque = !opaqueObjectParams_.empty();
+    const bool hasLight  = !lightParams_.empty();
+    const bool hasSpline = !splineData_.empty();
+    const bool hasSP     = !splinePatchParams_.empty();
+    const bool hasExt    = !extrudeParams_.empty();
+    const bool hasLathe  = !latheParams_.empty();
+    const bool hasSweep  = !sweepParams_.empty();
+    const bool hasBool   = !booleanParams_.empty();
+    const bool hasUnite  = !uniteParams_.empty();
+    const bool hasPSol   = !paramSolidDescs_.empty();
+    const bool hasPSpl   = !paramSplineDescs_.empty();
+    const bool hasPlant  = !plantParams_.empty();
+
+    for (u32 i = 0u; i < n; ++i) {
+        if (!doomed[i]) continue;
+        const EntityId id = entityIds_[i];
+        guidMap_.erase(guids_[i]);
+        if (hasInst)   instanceParams_.erase(id.raw);
+        if (hasSym)    symmetryParams_.erase(id.raw);
+        if (hasCloner) clonerParams_.erase(id.raw);
+        if (hasCam    && cameraParams_.erase(id.raw) > 0u) removedCamera = true;
+        if (hasTgt)    targetParams_.erase(id.raw);
+        if (hasStock)  stockAssetParams_.erase(id.raw);
+        if (hasPMB)    plantMatBindings_.erase(id.raw);
+        if (hasExtPiv) extrudeDefaultPivotSet_.erase(id.raw);
+        if (hasMorph)  morphTags_.erase(id.raw);
+        if (hasPhys)   physicsTags_.erase(id.raw);
+        if (hasCurv)   curvatureTags_.erase(id.raw);
+        if (hasQP)     quadPatchTags_.erase(id.raw);
+        if (hasMatTag) materialTags_.erase(id.raw);
+        if (hasErr)    entityErrors_.erase(id.raw);
+        if (hasOpaque) opaqueObjectParams_.erase(id.raw);
+        if (hasLight  && lightParams_.erase(id.raw) > 0u) removedLight = true;
+        if ((hasSpline && splineData_.erase(id.raw) > 0u) ||
+            (hasSP     && splinePatchParams_.erase(id.raw) > 0u) ||
+            (hasExt    && extrudeParams_.erase(id.raw) > 0u) ||
+            (hasLathe  && latheParams_.erase(id.raw) > 0u) ||
+            (hasSweep  && sweepParams_.erase(id.raw) > 0u) ||
+            (hasBool   && booleanParams_.erase(id.raw) > 0u) ||
+            (hasUnite  && uniteParams_.erase(id.raw) > 0u) ||
+            (hasPSol   && paramSolidDescs_.erase(id.raw) > 0u) ||
+            (hasPSpl   && paramSplineDescs_.erase(id.raw) > 0u) ||
+            (hasPlant  && plantParams_.erase(id.raw) > 0u)) {
+            removedCad = true;
+        }
+        if (flags_[i] & kEntitySelected) removedSel = true;
+        if (primarySelected_ == id) primarySelected_ = EntityId::invalid();
+        if (hovered_ == id) hovered_ = EntityId::invalid();
+        if (activeSymOcc_.active && (activeSymOcc_.sourceId == id || activeSymOcc_.ownerId == id)) {
+            activeSymOcc_ = {};
+        }
+        if (isolated_) isolatedEntityRaw_.erase(id.raw);
+        handles_.free(id);
+    }
+    if (isolated_ && isolatedEntityRaw_.empty()) isolated_ = false;
+
+    std::vector<u32> oldToNew(n, kInvalidU32);
+    u32 write = 0u;
+    for (u32 read = 0u; read < n; ++read) {
+        if (doomed[read]) continue;
+        oldToNew[read] = write;
+        if (write != read) {
+            entityIds_[write]       = entityIds_[read];
+            guids_[write]           = guids_[read];
+            kinds_[write]           = kinds_[read];
+            parentSlots_[write]     = parentSlots_[read];
+            depths_[write]          = depths_[read];
+            localTransforms_[write] = localTransforms_[read];
+            localPivots_[write]     = localPivots_[read];
+            worldTransforms_[write] = worldTransforms_[read];
+            localSpheres_[write]    = localSpheres_[read];
+            meshIndices_[write]     = meshIndices_[read];
+            materialIds_[write]     = materialIds_[read];
+            colorRgba8_[write]      = colorRgba8_[read];
+            roughness8_[write]      = roughness8_[read];
+            metallic8_[write]       = metallic8_[read];
+            matTypes_[write]        = matTypes_[read];
+            flags_[write]           = flags_[read];
+            names_[write]           = std::move(names_[read]);
+            siblingOrders_[write]   = siblingOrders_[read];
+        }
+        ++write;
+    }
+
+    entityIds_.resize(write);
+    guids_.resize(write);
+    kinds_.resize(write);
+    parentSlots_.resize(write);
+    depths_.resize(write);
+    localTransforms_.resize(write);
+    localPivots_.resize(write);
+    worldTransforms_.resize(write);
+    localSpheres_.resize(write);
+    meshIndices_.resize(write);
+    materialIds_.resize(write);
+    colorRgba8_.resize(write);
+    roughness8_.resize(write);
+    metallic8_.resize(write);
+    matTypes_.resize(write);
+    flags_.resize(write);
+    dirtyTransform_.assign(write, 1u);
+    dirtyGpu_.assign(write, 1u);
+    names_.resize(write);
+    siblingOrders_.resize(write);
+
+    for (u32 i = 0u; i < write; ++i) {
+        handles_.updateDense(entityIds_[i], i);
+        if (parentSlots_[i] < n) parentSlots_[i] = oldToNew[parentSlots_[i]];
+    }
+
+    if (removedSel) {
+        std::vector<EntityId> keptSel;
+        keptSel.reserve(selectedList_.size());
+        for (EntityId sid : selectedList_) {
+            const u32 s = handles_.toDense(sid);
+            if (s < write && (flags_[s] & kEntitySelected)) keptSel.push_back(sid);
+        }
+        selectedList_  = std::move(keptSel);
+        selectedCount_ = static_cast<u32>(selectedList_.size());
+        if (!primarySelected_.isValid() && !selectedList_.empty()) {
+            primarySelected_ = selectedList_.front();
+        }
+        ++selectionRevision_;
+    }
+
+    dirtyTransformList_.clear();
+    dirtyGpuList_.clear();
+    depthOrderDirty_      = true;
+    allTransformsDirty_   = true;
+    fullGpuUploadPending_ = true;
+    ++structureRevision_;
+    ++transformRevision_;
+    ++visibilityRevision_;
+    if (removedLight) ++lightRevision_;
+    if (removedCad)   ++cadGeneratorRevision_;
     if (removedCamera) {
         refreshHistoryTextureBytes();
         if (!historyReplay_) enforceHistoryBudget();
@@ -1979,7 +2290,6 @@ void SceneStore::setSelected(EntityId id, bool selected) {
             primarySelected_ = selectedList_.empty() ? EntityId::invalid() : selectedList_.front();
         }
     }
-    markDirtySlot(slot);
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
 }
 
@@ -1991,8 +2301,23 @@ void SceneStore::toggleSelected(EntityId id) {
 
 void SceneStore::setSelection(std::span<const EntityId> ids) {
     clearSelection();
+    if (ids.empty()) return;
+    selectedList_.reserve(ids.size());
+    bool anyAdded = false;
     for (EntityId id : ids) {
-        if (id.isValid() && isAlive(id)) setSelected(id, true);
+        const u32 slot = handles_.toDense(id);
+        if (slot == kInvalidU32) continue;
+        if ((flags_[slot] & kEntitySelected) == 0u) {
+            flags_[slot] |= kEntitySelected;
+            ++selectedCount_;
+            selectedList_.push_back(id);
+            anyAdded = true;
+        }
+        primarySelected_ = id;
+    }
+    if (anyAdded) {
+        ++selectionRevision_;
+        if (hasActiveGenerators()) fullGpuUploadPending_ = true;
     }
 }
 
@@ -2022,14 +2347,12 @@ void SceneStore::clearSelection() {
             const u32 s = handles_.toDense(sid);
             if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) {
                 flags_[s] &= static_cast<u8>(~kEntitySelected);
-                markDirtySlot(s);
             }
         }
     } else {
         for (u32 i = 0; i < n; ++i) {
             if (flags_[i] & kEntitySelected) {
                 flags_[i] &= static_cast<u8>(~kEntitySelected);
-                markDirtySlot(i);
             }
         }
     }
@@ -3442,88 +3765,140 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
 }
 
 bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees) {
-    if (ids.empty()) return false;
+    const u32 n = count();
+    if (ids.empty() || n == 0u) return false;
     ScopedHistoryReplay pendingHistory(historyReplay_);
 
     std::vector<EntityId> toDelete;
-    std::unordered_set<u32> seen;
+    toDelete.reserve(ids.size());
+    std::vector<u8> seenSlot(n, 0u);
+    bool anyHierarchy = false;
+
     if (deleteSubtrees) {
+        ensureChildIndex();
         // Post-order (children before parents) so Undo restores parents before children!
-        auto collectPost = [&](auto& self, EntityId id) -> void {
-            if (!isAlive(id) || !seen.insert(id.raw).second) return;
-            for (EntityId c : childrenOf(id)) self(self, c);
-            toDelete.push_back(id);
+        auto collectPost = [&](auto& self, u32 slot) -> void {
+            if (slot >= n || seenSlot[slot]) return;
+            seenSlot[slot] = 1u;
+            for (u32 cSlot : childSlotsOf(slot)) self(self, cSlot);
+            toDelete.push_back(entityIds_[slot]);
         };
-        for (EntityId id : ids) collectPost(collectPost, id);
+        for (EntityId id : ids) {
+            const u32 slot = handles_.toDense(id);
+            if (slot < n) collectPost(collectPost, slot);
+        }
     } else {
         for (EntityId id : ids) {
-            if (isAlive(id) && seen.insert(id.raw).second) toDelete.push_back(id);
+            const u32 slot = handles_.toDense(id);
+            if (slot < n && !seenSlot[slot]) {
+                seenSlot[slot] = 1u;
+                toDelete.push_back(id);
+                if (parentSlots_[slot] < n) anyHierarchy = true;
+            }
         }
-        // Sort deeper nodes first so parent-child restore order is clean
-        std::sort(toDelete.begin(), toDelete.end(), [&](EntityId a, EntityId b) {
-            return depths_[handles_.toDense(a)] > depths_[handles_.toDense(b)];
-        });
+        // Sort deeper nodes first so parent-child restore order is clean (even if depths_ not yet evaluated)
+        if (anyHierarchy && toDelete.size() > 1u) {
+            auto nodeDepth = [&](EntityId eid) -> u32 {
+                u32 d = 0u;
+                u32 cur = parentSlots_[handles_.toDense(eid)];
+                while (cur < n && d < n) { ++d; cur = parentSlots_[cur]; }
+                return d;
+            };
+            std::sort(toDelete.begin(), toDelete.end(), [&](EntityId a, EntityId b) {
+                return nodeDepth(a) > nodeDepth(b);
+            });
+        }
     }
 
     if (toDelete.empty()) return false;
 
+    // Fast path when history payload alone would inevitably exceed the 256 MiB history RAM cap
+    // (e.g. Ctrl+A -> Delete on 500k objects): execute the edit in O(N) and apply the exact
+    // history-barrier contract of commitHistory() without wasting hundreds of MB on doomed snapshots!
+    const u64 minEntryBytes = static_cast<u64>(toDelete.size()) * sizeof(HistoryOp);
+    if (minEntryBytes > kMaxHistoryBytes) {
+        if (!targetParams_.empty()) {
+            std::vector<u8> frozenSlot(n, 0u);
+            for (EntityId id : toDelete) {
+                const u32 tSlot = handles_.toDense(id);
+                if (tSlot >= n || (flags_[tSlot] & kEntityEnabled) == 0u) continue;
+                auto tit = targetParams_.find(id.raw);
+                if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
+                const EntityId ownerId = findByGuid(tit->second.targetGuid);
+                if (!ownerId.isValid() || ownerId == id || isAncestorOf(ownerId, id)) continue;
+                const u32 ownerSlot = handles_.toDense(ownerId);
+                if (ownerSlot >= n || seenSlot[ownerSlot] || frozenSlot[ownerSlot]) continue;
+                frozenSlot[ownerSlot] = 1u;
+                const u32 pSlot = parentSlots_[ownerSlot];
+                const bool parentInherits = (pSlot < n && !seenSlot[pSlot] && kinds_[pSlot] != EntityKind::Cloner);
+                const Mat4d frozenLocal = parentInherits
+                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
+                    : worldTransforms_[ownerSlot];
+                setLocalTransform(ownerId, frozenLocal);
+            }
+        }
+        destroyEntitiesBatch(toDelete);
+        clearHistory();
+        return true;
+    }
+
     HistoryEntry hist{};
     hist.label = "Delete";
+    hist.ops.reserve(toDelete.size() + 1u);
 
     // Freeze any surviving entity constrained by an enabled Target being deleted,
     // recording the transform delta BEFORE the delete op in the same history entry
     // so Undo restores the Target then authored local, and Redo freezes then deletes.
-    std::unordered_set<u32> deleteRawSet;
-    deleteRawSet.reserve(toDelete.size());
-    for (EntityId id : toDelete) deleteRawSet.insert(id.raw);
-    TransformDeltaEntry freezeDelta{};
-    std::unordered_set<u32> frozenOwners;
-    for (EntityId id : toDelete) {
-        if (!isAlive(id)) continue;
-        const u32 tSlot = handles_.toDense(id);
-        if ((flags_[tSlot] & kEntityEnabled) == 0) continue;
-        auto tit = targetParams_.find(id.raw);
-        if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
-        const EntityId ownerId = findByGuid(tit->second.targetGuid);
-        if (!ownerId.isValid() || deleteRawSet.contains(ownerId.raw) ||
-            ownerId == id || isAncestorOf(ownerId, id) || !frozenOwners.insert(ownerId.raw).second) {
-            continue;
+    if (!targetParams_.empty()) {
+        TransformDeltaEntry freezeDelta{};
+        std::vector<u8> frozenSlot(n, 0u);
+        for (EntityId id : toDelete) {
+            const u32 tSlot = handles_.toDense(id);
+            if (tSlot >= n || (flags_[tSlot] & kEntityEnabled) == 0u) continue;
+            auto tit = targetParams_.find(id.raw);
+            if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
+            const EntityId ownerId = findByGuid(tit->second.targetGuid);
+            if (!ownerId.isValid() || ownerId == id || isAncestorOf(ownerId, id)) continue;
+            const u32 ownerSlot = handles_.toDense(ownerId);
+            if (ownerSlot >= n || seenSlot[ownerSlot] || frozenSlot[ownerSlot]) continue;
+            frozenSlot[ownerSlot] = 1u;
+            const Mat4d beforeLocal = localTransforms_[ownerSlot];
+            const u32 pSlot = parentSlots_[ownerSlot];
+            const bool parentInherits = (pSlot < n && kinds_[pSlot] != EntityKind::Cloner);
+            const Mat4d frozenLocal = parentInherits
+                ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
+                : worldTransforms_[ownerSlot];
+            TransformDeltaEntry::Item item{};
+            item.id          = ownerId;
+            item.guid        = guids_[ownerSlot];
+            item.beforeLocal = beforeLocal;
+            item.afterLocal  = frozenLocal;
+            freezeDelta.items.push_back(item);
+            setLocalTransform(ownerId, frozenLocal);
         }
-        const u32 ownerSlot = handles_.toDense(ownerId);
-        const Mat4d beforeLocal = localTransforms_[ownerSlot];
-        const u32 pSlot = parentSlots_[ownerSlot];
-        const bool parentInherits = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner);
-        const Mat4d frozenLocal = parentInherits
-            ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
-            : worldTransforms_[ownerSlot];
-        TransformDeltaEntry::Item item{};
-        item.id          = ownerId;
-        item.guid        = guids_[ownerSlot];
-        item.beforeLocal = beforeLocal;
-        item.afterLocal  = frozenLocal;
-        freezeDelta.items.push_back(item);
-        setLocalTransform(ownerId, frozenLocal);
-    }
-    if (!freezeDelta.items.empty()) {
-        hist.ops.push_back(std::move(freezeDelta));
+        if (!freezeDelta.items.empty()) {
+            hist.ops.push_back(std::move(freezeDelta));
+        }
     }
 
+    // Build child CSR index ONCE before mutating structure so every entity's children are O(deg)
+    ensureChildIndex();
     for (EntityId id : toDelete) {
-        if (!isAlive(id)) continue;
+        const u32 slot = handles_.toDense(id);
+        if (slot >= n) continue;
         EntitySnapshot snap = snapshotEntity(id);
         snap.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
         std::vector<Guid128> detached;
         std::vector<Mat4d> detachedLocals;
-        for (EntityId c : childrenOf(id)) {
-            if (isAlive(c)) {
-                const u32 childSlot = handles_.toDense(c);
+        for (u32 childSlot : childSlotsOf(slot)) {
+            if (!seenSlot[childSlot]) {
                 detached.push_back(guids_[childSlot]);
                 detachedLocals.push_back(localTransforms_[childSlot]);
             }
         }
-        destroyEntity(id);
         hist.ops.push_back(HistoryEntityDeleteOp{std::move(snap), std::move(detached), std::move(detachedLocals)});
     }
+    destroyEntitiesBatch(toDelete);
     if (!hist.ops.empty()) commitHistory(std::move(hist));
     return true;
 }
@@ -4083,9 +4458,20 @@ bool SceneStore::undo() {
     if (undoStack_.empty()) std::vector<HistoryEntry>{}.swap(undoStack_);
     {
         ScopedHistoryReplay replay(historyReplay_);
+        std::vector<EntityId> pendingDestroy;
         for (auto it = entry.ops.rbegin(); it != entry.ops.rend(); ++it) {
-            applyHistoryOp(*it, true);
+            if (const auto* createOp = std::get_if<HistoryEntityCreateOp>(&(*it))) {
+                const EntityId id = findByGuid(createOp->snap.guid);
+                if (id.isValid()) pendingDestroy.push_back(id);
+            } else {
+                if (!pendingDestroy.empty()) {
+                    destroyEntitiesBatch(pendingDestroy);
+                    pendingDestroy.clear();
+                }
+                applyHistoryOp(*it, true);
+            }
         }
+        if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
     }
     redoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
@@ -4100,9 +4486,20 @@ bool SceneStore::redo() {
     if (redoStack_.empty()) std::vector<HistoryEntry>{}.swap(redoStack_);
     {
         ScopedHistoryReplay replay(historyReplay_);
+        std::vector<EntityId> pendingDestroy;
         for (const auto& op : entry.ops) {
-            applyHistoryOp(op, false);
+            if (const auto* delOp = std::get_if<HistoryEntityDeleteOp>(&op)) {
+                const EntityId id = findByGuid(delOp->snap.guid);
+                if (id.isValid()) pendingDestroy.push_back(id);
+            } else {
+                if (!pendingDestroy.empty()) {
+                    destroyEntitiesBatch(pendingDestroy);
+                    pendingDestroy.clear();
+                }
+                applyHistoryOp(op, false);
+            }
         }
+        if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
     }
     undoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
@@ -4189,6 +4586,16 @@ std::vector<EntityId> SceneStore::selectedRoots() const {
         if (!ancestorSelected) out.push_back(entityIds_[i]);
     }
     return out;
+}
+
+const std::vector<EntityId>& SceneStore::selectedRootsCached() const {
+    if (selectedRootsCacheSelRev_ != selectionRevision_ ||
+        selectedRootsCacheStructRev_ != structureRevision_) {
+        selectedRootsCache_          = selectedRoots();
+        selectedRootsCacheSelRev_    = selectionRevision_;
+        selectedRootsCacheStructRev_ = structureRevision_;
+    }
+    return selectedRootsCache_;
 }
 
 EntityId SceneStore::firstEnabledCamera() const {

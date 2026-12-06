@@ -942,6 +942,13 @@ void VisBufRenderer::syncInstances(ID3D12GraphicsCommandList7* cmd,
         fullUpload = true;
     }
 
+    // Never emit tens/hundreds of thousands of individual CopyBufferRegion commands in one list
+    // (can stall the GPU command processor / trigger TDR on bulk edits like Ctrl+A transforms!)
+    if (!fullUpload && !dirtySlots.empty() &&
+        (dirtySlots.size() > 4096u || dirtySlots.size() * 4u >= count)) {
+        fullUpload = true;
+    }
+
     if (fullUpload) {
         cachedCpuInstances_ = cpuInstances;
         sceneFlagsDirty_ = true;

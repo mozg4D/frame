@@ -401,6 +401,20 @@ private:
     bool                            compSingleVertex_    = false;
     f32                             startUiScale_        = 1.0f;
 
+    // Cached multi-selection gizmo frame (O(1) per frame even when 500k objects are selected via Ctrl+A!)
+    mutable u64         cachedFrameSelRev_    = 0;
+    mutable u64         cachedFrameStructRev_ = 0;
+    mutable u64         cachedFrameTransRev_  = 0;
+    mutable CoordSpace  cachedFrameSpace_     = CoordSpace::World;
+    mutable bool        cachedFramePivotEdit_ = false;
+    mutable u32         cachedFrameSelCount_  = 0;
+    mutable EntityId    cachedFramePrimary_   = EntityId::invalid();
+    mutable bool        cachedFrameSymActive_ = false;
+    mutable EntityId    cachedFrameSymSource_ = EntityId::invalid();
+    mutable Vec3d       cachedFramePivot_{};
+    mutable Mat4d       cachedFrameBasis_     = Mat4d::identity();
+    mutable bool        cachedFrameValid_     = false;
+
     // Spline-mode snapshots
     SplineNodeData                       splineBeforeData_{};
     spline_edit::SplineSelection         splineBeforeSel_{};

@@ -231,6 +231,38 @@ static void testSoaScene500k(JobSystem& jobs) {
     CHECK(scene.redo(), "Delta Redo succeeded");
     scene.evaluateHierarchy(jobs);
     CHECK(std::abs(scene.worldTransforms()[1000].translationVec().y - 8.0) < 1e-9, "Delta Redo restored exact Float64 transform");
+
+    // Flush the single dirty slot from Delta Redo before measuring Ctrl+A GPU dirtiness
+    scene.syncGpuInstances({15.0, 12.0, 25.0}, jobs, gpuInst, dirty);
+
+    // Verify 500k Ctrl+A selection (zero GPU upload) + O(N) subset & full batch delete (no O(N^2) hang)
+    const f64 tSelAll = Clock::nowMs();
+    scene.setSelection(scene.entityIds());
+    const f64 selAllMs = Clock::nowMs() - tSelAll;
+    CHECK(scene.selectedCount() == kCount, "Ctrl+A selected all 500k entities");
+    const bool selFull = scene.syncGpuInstances({15.0, 12.0, 25.0}, jobs, gpuInst, dirty);
+    CHECK(!selFull && dirty.empty(), "500k selection uploads 0 GPU dirty slots");
+    const auto& rootsRef = scene.selectedRootsCached();
+    CHECK(rootsRef.size() == 1000u, "500k selectedRootsCached resolves 1000 hierarchy roots");
+
+    // Subset batch delete (100k entities) preserving child detachment and generational safety
+    const EntityId deletedSample = scene.entityIds()[500];
+    std::vector<EntityId> subset(scene.entityIds().begin(), scene.entityIds().begin() + 100000);
+    const f64 tSubDel = Clock::nowMs();
+    CHECK(scene.deleteEntitiesWithUndo(subset, false), "100k subset delete succeeded");
+    const f64 subDelMs = Clock::nowMs() - tSubDel;
+    CHECK(scene.count() == kCount - 100000u, "100k subset delete left exact 400k surviving entities");
+    CHECK(!scene.isAlive(deletedSample), "Deleted handle is invalidated");
+
+    // Full remaining delete (Ctrl+A -> Delete remaining 400k)
+    scene.setSelection(scene.entityIds());
+    const auto remSel = scene.selectedEntities();
+    const f64 tFullDel = Clock::nowMs();
+    CHECK(scene.deleteEntitiesWithUndo(remSel, false), "400k remaining full delete succeeded");
+    const f64 fullDelMs = Clock::nowMs() - tFullDel;
+    CHECK(scene.count() == 0u && scene.selectedCount() == 0u, "Full delete left empty scene & empty selection");
+    std::printf("  500k Ctrl+A: %.2f ms | 100k subset delete: %.2f ms | 400k full delete: %.2f ms\n",
+                selAllMs, subDelMs, fullDelMs);
 }
 
 static void testMeshletizer() {
