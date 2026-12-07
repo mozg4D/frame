@@ -38,20 +38,26 @@
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 #include "ui/editor_ui.hpp"
+#include "ui/scene_control_host.hpp"
 #include "ui/ui_renderer.hpp"
 #include "ui/yoga_ui.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
@@ -1775,14 +1781,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool deferSecondaryPsos = !benchmarkMode && !isHeadlessAiBoot && screenshotPath.empty() && !initialRender;
+
     render::VisBufRenderer renderer;
-    renderer.init(dx12, shaderDir);
+    renderer.init(dx12, shaderDir, deferSecondaryPsos);
 
     render::DxrPathTracer pathTracer;
-    pathTracer.init(dx12, shaderDir);
+    pathTracer.init(dx12, shaderDir, deferSecondaryPsos);
 
     render::Dx12SplinePatchGenerator gpuSplineGen;
-    const bool gpuSplineReady = gpuSplineGen.init(dx12, shaderDir);
+    const bool gpuSplineReady = gpuSplineGen.init(dx12, shaderDir, deferSecondaryPsos);
     SceneStore::GpuSplinePatchFn gpuPatchFn;
     if (gpuSplineReady) {
         gpuPatchFn = [&gpuSplineGen](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outMesh) -> bool {
@@ -1791,7 +1799,113 @@ int main(int argc, char** argv) {
     }
 
     render::Dx12QuadPatchSolver quadPatchSolver;
-    const bool quadPatchGpuReady = quadPatchSolver.init(dx12, shaderDir);
+    const bool quadPatchGpuReady = quadPatchSolver.init(dx12, shaderDir, deferSecondaryPsos);
+
+    // Idle background DX12 PSO precompiler (runs only while user is idle, pauses on interaction, reports 0..100%)
+    struct IdleShaderPrecompiler {
+        std::vector<std::function<void()>> tasks;
+        std::mutex                         mtx;
+        std::condition_variable            cv;
+        std::thread                        worker;
+        std::atomic<u32>                   completed{0u};
+        std::atomic<u32>                   total{0u};
+        std::atomic<bool>                  running{false};
+        std::atomic<bool>                  done{true};
+        bool                               idleAllowed = false;
+        bool                               stopFlag    = false;
+        f64                                doneAtSec   = -1.0;
+
+        void start(std::vector<std::function<void()>> list) {
+            tasks = std::move(list);
+            total.store(static_cast<u32>(tasks.size()), std::memory_order_release);
+            completed.store(0u, std::memory_order_release);
+            if (tasks.empty()) {
+                done.store(true, std::memory_order_release);
+                return;
+            }
+            done.store(false, std::memory_order_release);
+            stopFlag    = false;
+            idleAllowed = false;
+            worker = std::thread([this]() {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                for (size_t i = 0; i < tasks.size(); ++i) {
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        running.store(false, std::memory_order_release);
+                        cv.wait(lk, [&]() { return stopFlag || idleAllowed; });
+                        if (stopFlag) return;
+                        running.store(true, std::memory_order_release);
+                    }
+                    try {
+                        tasks[i]();
+                    } catch (...) {}
+                    completed.store(static_cast<u32>(i + 1u), std::memory_order_release);
+                }
+                running.store(false, std::memory_order_release);
+                done.store(true, std::memory_order_release);
+            });
+        }
+
+        void setIdle(bool isIdleNow) {
+            if (done.load(std::memory_order_acquire)) return;
+            std::lock_guard<std::mutex> lk(mtx);
+            if (idleAllowed != isIdleNow) {
+                idleAllowed = isIdleNow;
+                if (idleAllowed) cv.notify_one();
+            }
+        }
+
+        void stop() {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                stopFlag = true;
+            }
+            cv.notify_all();
+            if (worker.joinable()) worker.join();
+            running.store(false, std::memory_order_release);
+        }
+
+        void fillUiState(ui::EditorUiState& st, f64 nowSec) {
+            const u32 tot = total.load(std::memory_order_acquire);
+            if (tot == 0u) {
+                st.shaderPrecompileActive = false;
+                st.shaderPrecompilePct    = 100u;
+                return;
+            }
+            const u32 comp = completed.load(std::memory_order_acquire);
+            const u32 pct  = std::min(100u, (comp * 100u) / tot);
+            st.shaderPrecompilePct = pct;
+            if (done.load(std::memory_order_acquire)) {
+                if (doneAtSec < 0.0) doneAtSec = nowSec;
+                st.shaderPrecompileActive = (nowSec - doneAtSec) < 0.65;
+            } else {
+                st.shaderPrecompileActive = running.load(std::memory_order_acquire) || (comp > 0u && idleAllowed);
+            }
+        }
+    } shaderPrecompiler;
+    f64 lastUserActivitySec = Clock::nowSeconds();
+    if (deferSecondaryPsos) {
+        std::vector<std::function<void()>> psoTasks;
+        for (u32 i = 0u; i < render::VisBufRenderer::kDeferredPsoCount; ++i) {
+            psoTasks.push_back([&renderer, i]() { renderer.compileDeferredPso(i); });
+        }
+        if (pathTracer.isSupported()) {
+            for (u32 i = 0u; i < render::DxrPathTracer::kDeferredPsoCount; ++i) {
+                psoTasks.push_back([&pathTracer, i]() { pathTracer.compileDeferredPso(i); });
+            }
+        }
+        if (gpuSplineReady) {
+            for (u32 i = 0u; i < render::Dx12SplinePatchGenerator::kDeferredPsoCount; ++i) {
+                psoTasks.push_back([&gpuSplineGen, i]() { gpuSplineGen.compileDeferredPso(i); });
+            }
+        }
+        if (quadPatchGpuReady) {
+            for (u32 i = 0u; i < render::Dx12QuadPatchSolver::kDeferredPsoCount; ++i) {
+                psoTasks.push_back([&quadPatchSolver, i]() { quadPatchSolver.compileDeferredPso(i); });
+            }
+        }
+        shaderPrecompiler.start(std::move(psoTasks));
+    }
     cad::QuadPatchGpuSolveFn quadPatchGpuFn;
     if (quadPatchGpuReady) {
         quadPatchGpuFn = [&quadPatchSolver](const cad::QuadPatchGpuBvh& bvh,
@@ -1944,6 +2058,17 @@ int main(int argc, char** argv) {
         }
     };
     std::string statusBanner;
+    auto notifyFileInstanceUpdate = [&](const std::vector<io::FileInstanceManager::SyncedPartInfo>& parts) {
+        if (parts.empty()) return;
+        if (parts.size() == 1u) {
+            std::string fname = pathToUtf8(pathFromUtf8(parts[0].file).filename());
+            if (fname.empty()) fname = parts[0].name;
+            if (fname.empty()) fname = "file";
+            editorUi.showToast("Updated " + fname, 2.5);
+        } else {
+            editorUi.showToast("Updated " + std::to_string(parts.size()) + " files", 2.5);
+        }
+    };
 
     // Independent geometry cloning callback so Duplicate (Ctrl+D / Ctrl+Drag) & Paste never share canonical mesh storage!
     scene.setCloneMeshCallback([&](u32 srcMeshIdx) -> u32 {
@@ -4558,8 +4683,9 @@ int main(int argc, char** argv) {
             // Also refresh any changed FileInstances into live scene geometry so callers see updated bounds immediately!
             if (fileInstanceMgr.latestWatchCursor() > static_cast<u64>(afterI)) {
                 std::vector<u32> extChanged;
+                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
                 const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner)) {
+                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
                     while (assets.meshlets.size() < assets.canonical.size()) {
                         const u32 idx = static_cast<u32>(assets.meshlets.size());
                         assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -4567,6 +4693,7 @@ int main(int argc, char** argv) {
                     }
                     for (u32 mi : extChanged) assets.rebuildMesh(mi);
                     gpuMeshesDirty = true;
+                    notifyFileInstanceUpdate(changedParts);
                 }
             }
             return {true, res};
@@ -4594,6 +4721,7 @@ int main(int argc, char** argv) {
                 }
                 for (u32 mi : extChanged) assets.rebuildMesh(mi);
                 gpuMeshesDirty = true;
+                notifyFileInstanceUpdate(changedParts);
             }
             if (!currentFilePath.empty() && rootFileExternalDirty) {
                 const bool ok = loadSceneFile(currentFilePath, false);
@@ -4917,8 +5045,81 @@ int main(int argc, char** argv) {
     std::vector<DetachedToolWindow> detachedToolWindows;
     const bool isHeadlessAiMode = aiPipeMode || (!aiScriptPath.empty() && aiExitAfterRun);
     bool headlessUvWindowOpen   = false;
+    ui::SceneControlHost sceneControlHost;
+    u64 sceneDocToken    = 1ull;
+    u64 lastScAuthorRev  = 0ull;
+    u64 lastScStructRev  = 0ull;
+    u64 lastScProgRev    = 0ull;
+    u64 lastScDocToken   = 0ull;
+
+    auto onScToolExecuted = [&](const std::string& toolName) {
+        if (toolName == "transform.setLiveBatch") {
+            scene.evaluateHierarchy(jobs);
+            return;
+        }
+        if (toolName == "scene.new" || toolName == "scene.open") {
+            ++sceneDocToken;
+        }
+        scene.setSurfaceClonerMeshes(assets.canonical);
+        scene.evaluateHierarchy(jobs);
+        if (scene.hasCadGenerators()) {
+            std::vector<u32> reb;
+            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : reb) {
+                    if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                }
+                gpuMeshesDirty = true;
+                scene.evaluateHierarchy(jobs);
+            }
+        }
+        while (assets.meshlets.size() < assets.canonical.size()) {
+            const u32 idx = static_cast<u32>(assets.meshlets.size());
+            assets.spheres.push_back(assets.canonical[idx].sphere);
+            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+            gpuMeshesDirty = true;
+        }
+    };
+
+    auto syncSceneControlIfNeeded = [&](bool forceDocChange = false) {
+        if (forceDocChange) ++sceneDocToken;
+        const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
+        const u64 aRev = scene.authorData().globalCasGeneration();
+        const u64 sRev = scene.structureRevision();
+        const u64 pRev = scene.programs().revision();
+        const bool docReset = (lastScDocToken != 0u) && (effectiveDocToken != lastScDocToken);
+
+        const bool anyChange = forceDocChange || docReset ||
+                               effectiveDocToken != lastScDocToken ||
+                               aRev != lastScAuthorRev ||
+                               sRev != lastScStructRev ||
+                               pRev != lastScProgRev;
+        if (!anyChange) return;
+
+        // Zero startup overhead: lazily boot hidden WebView2 ONLY if a .hash has start:"ready"
+        if (!benchmarkMode && !isHeadlessAiMode && sceneControlHost.isCompiledWithWebView2() &&
+            !sceneControlHost.isStarted() && ui::SceneControlHost::hasReadySceneControlProgram(scene)) {
+            sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd());
+        }
+
+        if (sceneControlHost.isStarted()) {
+            const bool docChanged = forceDocChange || docReset;
+            sceneControlHost.syncDocument(cmdBus, scene, effectiveDocToken, docChanged);
+        }
+        lastScAuthorRev = aRev;
+        lastScStructRev = sRev;
+        lastScProgRev   = pRev;
+        lastScDocToken  = effectiveDocToken;
+    };
 
     auto isToolWindowOpen = [&](ui::StandaloneToolKind kind) -> bool {
+        if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
+            return sceneControlHost.isWindowVisible();
+        }
         if (isHeadlessAiMode && kind == ui::StandaloneToolKind::UvEditor) return headlessUvWindowOpen;
         for (const auto& tw : detachedToolWindows) {
             if (tw.kind == kind && tw.win && tw.win->isOpen()) return true;
@@ -4926,6 +5127,20 @@ int main(int argc, char** argv) {
         return false;
     };
     auto openOrFocusToolWindow = [&](ui::StandaloneToolKind kind) -> bool {
+        if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
+            const bool ok = sceneControlHost.open(mainWin.hwnd());
+            if (ok) {
+                const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
+                const bool docChanged = (lastScDocToken != 0u) && (effectiveDocToken != lastScDocToken);
+                sceneControlHost.syncDocument(cmdBus, scene, effectiveDocToken, docChanged);
+                lastScAuthorRev = scene.authorData().globalCasGeneration();
+                lastScStructRev = scene.structureRevision();
+                lastScProgRev   = scene.programs().revision();
+                lastScDocToken  = effectiveDocToken;
+                statusBanner = "Opened Scene Control window";
+            }
+            return ok;
+        }
         if (isHeadlessAiMode && kind == ui::StandaloneToolKind::UvEditor) {
             headlessUvWindowOpen = true;
             return true;
@@ -4959,6 +5174,10 @@ int main(int argc, char** argv) {
         return false;
     };
     auto closeToolWindow = [&](ui::StandaloneToolKind kind) {
+        if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
+            sceneControlHost.closeWindow();
+            return;
+        }
         if (isHeadlessAiMode && kind == ui::StandaloneToolKind::UvEditor) {
             headlessUvWindowOpen = false;
             return;
@@ -4980,6 +5199,143 @@ int main(int argc, char** argv) {
         }
         return openOrFocusToolWindow(kind);
     };
+
+    // Host override for canonical Scene Control managed runtime commands (On-Demand WebView2 Option B)
+    if (sceneControlHost.isCompiledWithWebView2()) {
+        auto jsonStrEsc = [](std::string_view s) {
+            std::string out = "\"";
+            for (char c : s) {
+                if (c == '"') out += "\\\"";
+                else if (c == '\\') out += "\\\\";
+                else if (c == '\n') out += "\\n";
+                else if (c == '\r') out += "\\r";
+                else out.push_back(c);
+            }
+            out.push_back('"');
+            return out;
+        };
+
+        cmdBus.registerCommand({"programs.describe", "Describe Scene Control execution and native WebView2 host capabilities", {}},
+            [&](const editor::CommandArgs&) -> editor::CommandResult {
+                return {true, "{\"format\":\"frame.scene-control\",\"version\":1,"
+                              "\"declarative\":{\"available\":true,\"widgets\":[\"slider\",\"toggle\",\"button\"]},"
+                              "\"managed\":{\"available\":true,\"runtime\":\"webview2\",\"lazy\":true,"
+                              "\"contexts\":[\"main\",\"named-worker\"],\"portableApi\":\"ctx.api.call / transform.setLiveBatch\"},"
+                              "\"panel\":{\"available\":true,\"open\":" +
+                              std::string(sceneControlHost.isWindowVisible() ? "true" : "false") +
+                              ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) + "},"
+                              "\"sourceExecution\":true}"};
+            });
+
+        cmdBus.registerCommand({"programs.panel", "Open, focus, close, or inspect the standalone WebView2 Scene Control window",
+            {{"action", editor::ArgType::String, false}}},
+            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+                const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
+                const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
+                if (act == "open" || act == "focus") {
+                    if (!openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl)) {
+                        return {false, "Failed to open WebView2 Scene Control window"};
+                    }
+                } else if (act == "close") {
+                    closeToolWindow(ui::StandaloneToolKind::SceneControl);
+                } else if (act != "inspect") {
+                    return {false, "Invalid Scene Control panel action: " + act};
+                }
+                return {true, "{\"available\":true,\"open\":" +
+                              std::string(sceneControlHost.isWindowVisible() ? "true" : "false") +
+                              ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) +
+                              ",\"runtimeReady\":" + std::string(sceneControlHost.isRuntimeReady() ? "true" : "false") + "}"};
+            });
+
+        auto ensureLiveWebView2 = [&]() -> bool {
+            if (!sceneControlHost.isStarted()) {
+                if (!sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd())) return false;
+            }
+            const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
+            const bool docChanged = (lastScDocToken != 0u) && (effectiveDocToken != lastScDocToken);
+            sceneControlHost.syncDocument(cmdBus, scene, effectiveDocToken, docChanged);
+            lastScAuthorRev = scene.authorData().globalCasGeneration();
+            lastScStructRev = scene.structureRevision();
+            lastScProgRev   = scene.programs().revision();
+            lastScDocToken  = effectiveDocToken;
+            return true;
+        };
+
+        cmdBus.registerCommand({"programs.status", "Inspect managed Scene Control runtime status",
+            {{"owner", editor::ArgType::String, false}, {"id", editor::ArgType::String, false}}},
+            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+                const auto* ow = editor::CommandBus::getArg<std::string>(args, "owner");
+                const auto* id = editor::CommandBus::getArg<std::string>(args, "id");
+                if (!sceneControlHost.isStarted() && !ui::SceneControlHost::hasAnySceneControlProgram(scene)) {
+                    return {true, sceneControlHost.cachedStatusJson()};
+                }
+                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
+                std::string argJson = "{}";
+                if (ow && id) argJson = "{\"owner\":" + jsonStrEsc(*ow) + ",\"id\":" + jsonStrEsc(*id) + "}";
+                std::string out;
+                const bool ok = sceneControlHost.callRuntimeCommand("status", argJson, cmdBus, scene, out, 6000u, onScToolExecuted);
+                return {ok, out};
+            });
+
+        auto registerProgramTargetOp = [&](const char* toolName, const char* opName, const char* desc) {
+            cmdBus.registerCommand({toolName, desc,
+                {{"owner", editor::ArgType::String, true}, {"id", editor::ArgType::String, true}}},
+                [&, opName](const editor::CommandArgs& args) -> editor::CommandResult {
+                    if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
+                    const std::string& ow = *editor::CommandBus::getArg<std::string>(args, "owner");
+                    const std::string& id = *editor::CommandBus::getArg<std::string>(args, "id");
+                    std::string out;
+                    const bool ok = sceneControlHost.callRuntimeCommand(
+                        opName, "{\"owner\":" + jsonStrEsc(ow) + ",\"id\":" + jsonStrEsc(id) + "}",
+                        cmdBus, scene, out, 8000u, onScToolExecuted);
+                    return {ok, out};
+                });
+        };
+        registerProgramTargetOp("programs.start",   "start",   "Start a Scene Control program in the WebView2 runtime");
+        registerProgramTargetOp("programs.stop",    "stop",    "Stop a running Scene Control program");
+        registerProgramTargetOp("programs.restart", "restart", "Restart a Scene Control program");
+
+        cmdBus.registerCommand({"programs.invoke", "Invoke an exported method on a running Scene Control program",
+            {{"owner", editor::ArgType::String, true}, {"id", editor::ArgType::String, true},
+             {"method", editor::ArgType::String, true}, {"args", editor::ArgType::Any, false}}},
+            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
+                const std::string& ow = *editor::CommandBus::getArg<std::string>(args, "owner");
+                const std::string& id = *editor::CommandBus::getArg<std::string>(args, "id");
+                const std::string& mt = *editor::CommandBus::getArg<std::string>(args, "method");
+                const auto* aRaw = editor::CommandBus::getArg<std::string>(args, "args");
+                const std::string argsArr = (aRaw && !aRaw->empty()) ? *aRaw : "[]";
+                std::string out;
+                const bool ok = sceneControlHost.callRuntimeCommand(
+                    "invoke",
+                    "{\"owner\":" + jsonStrEsc(ow) + ",\"id\":" + jsonStrEsc(id) +
+                    ",\"method\":" + jsonStrEsc(mt) + ",\"args\":" + argsArr + "}",
+                    cmdBus, scene, out, 8000u, onScToolExecuted);
+                return {ok, out};
+            });
+
+        cmdBus.registerCommand({"programs.job", "Poll a Scene Control program job receipt",
+            {{"jobId", editor::ArgType::String, true}}},
+            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+                if (!sceneControlHost.isStarted()) return {false, "Scene Control runtime is not started"};
+                const std::string& jid = *editor::CommandBus::getArg<std::string>(args, "jobId");
+                std::string out;
+                const bool ok = sceneControlHost.callRuntimeCommand(
+                    "job", "{\"jobId\":" + jsonStrEsc(jid) + "}", cmdBus, scene, out, 5000u, onScToolExecuted);
+                return {ok, out};
+            });
+
+        cmdBus.registerCommand({"programs.terminateContext", "Terminate a named Worker context in Scene Control",
+            {{"context", editor::ArgType::String, true}}},
+            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+                if (!sceneControlHost.isStarted()) return {false, "Scene Control runtime is not started"};
+                const std::string& ctxName = *editor::CommandBus::getArg<std::string>(args, "context");
+                std::string out;
+                const bool ok = sceneControlHost.callRuntimeCommand(
+                    "terminateContext", "{\"context\":" + jsonStrEsc(ctxName) + "}", cmdBus, scene, out, 5000u, onScToolExecuted);
+                return {ok, out};
+            });
+    }
 
     cmdBus.registerCommand({"uv.window", "Open, focus, close, or inspect the detached uvedit UV inspection window.",
         {{"action", editor::ArgType::String, true}, {"id", editor::ArgType::EntityId, false}}},
@@ -5363,6 +5719,7 @@ int main(int argc, char** argv) {
             std::printf("%s\n", resp.c_str());
             std::fflush(stdout);
         }
+        sceneControlHost.shutdown();
         dx12.waitIdle();
         quadPatchSolver.shutdown();
         gpuSplineGen.shutdown();
@@ -5496,7 +5853,8 @@ int main(int argc, char** argv) {
     editorUi.setActiveTab(initialTab);
     if (initialCurves)  editorUi.toggleTimeline();
     if (initialUv)      openOrFocusToolWindow(ui::StandaloneToolKind::UvEditor);
-    if (initialControl) editorUi.toggleSceneControl();
+    if (initialControl) openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl);
+    syncSceneControlIfNeeded(false);
     if (initialDoc)     editorUi.toggleDoc();
     if (initialHelp)    editorUi.toggleHelp();
     f32 userUiScale       = 1.0f;
@@ -6293,7 +6651,23 @@ int main(int argc, char** argv) {
         const f32 dtSec = static_cast<f32>(std::clamp((frameStartMs - lastTimeMs) * 0.001, 0.0001, 0.1));
         lastTimeMs = frameStartMs;
 
+        if (sceneControlHost.isStarted()) {
+            sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
+        }
+        syncSceneControlIfNeeded(false);
+
         const auto& in = mainWin.input();
+        const f64 nowActivitySec = Clock::nowSeconds();
+        const bool userInteracting =
+            in.leftDown || in.middleDown || in.rightDown ||
+            in.leftJustPressed || in.middleJustPressed || in.rightJustPressed ||
+            std::abs(in.wheelDelta) > 1e-4f || in.keyPressed != 0u ||
+            !in.textInput.empty() || !in.droppedFiles.empty() ||
+            gizmo.isDragging() || gizmo.isComponentDragging() || gizmo.isSplineDragging() ||
+            marqueeDragging || splineDrawActive || motionKeyDragging ||
+            scene.animation().timeline().playing;
+        if (userInteracting) lastUserActivitySec = nowActivitySec;
+        shaderPrecompiler.setIdle(!userInteracting && (nowActivitySec - lastUserActivitySec) >= 0.6);
 
         // Focus-loss / capture-loss cleanup (Frame contract: immediately restore authored state & release lock!)
         if (in.focusLost) {
@@ -6421,6 +6795,7 @@ int main(int argc, char** argv) {
         uiState.ptStatus          = pathTracer.status();
         uiState.slCaps         = streamline.caps();
         uiState.statusText     = statusBanner;
+        shaderPrecompiler.fillUiState(uiState, Clock::nowSeconds());
         uiState.editMode       = editMode;
         uiState.quadView       = quadView;
         uiState.activePaneIdx  = activePaneIdx;
@@ -6930,8 +7305,9 @@ int main(int argc, char** argv) {
                 auto r = cmdBus.dispatch("scene.createFileInstance", {{"path", chosen.string()}, {"name", chosen.stem().string() + "_Ref"}});
                 statusBanner = r.message;
                 std::vector<u32> changed;
+                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
                 const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner)) {
+                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner, &changedParts)) {
                     while (assets.meshlets.size() < assets.canonical.size()) {
                         const u32 idx = static_cast<u32>(assets.meshlets.size());
                         assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -6939,6 +7315,7 @@ int main(int argc, char** argv) {
                     }
                     for (u32 mi : changed) assets.rebuildMesh(mi);
                     gpuMeshesDirty = true;
+                    notifyFileInstanceUpdate(changedParts);
                 }
                 editorUi.scrollToSelected(scene);
             }
@@ -7078,8 +7455,9 @@ int main(int argc, char** argv) {
                     np.externalFile = chosen.string();
                     scene.setInstanceParams(sel, np, true);
                     std::vector<u32> changed;
+                    std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
                     const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                    if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner)) {
+                    if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner, &changedParts)) {
                         while (assets.meshlets.size() < assets.canonical.size()) {
                             const u32 idx = static_cast<u32>(assets.meshlets.size());
                             assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -7087,6 +7465,7 @@ int main(int argc, char** argv) {
                         }
                         for (u32 mi : changed) assets.rebuildMesh(mi);
                         gpuMeshesDirty = true;
+                        notifyFileInstanceUpdate(changedParts);
                     }
                 }
             }
@@ -7094,8 +7473,9 @@ int main(int argc, char** argv) {
         }
         case ui::EditorHostEvent::ReloadExternalInstances: {
             std::vector<u32> changed;
+            std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
             const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner)) {
+            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner, &changedParts)) {
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
                     assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -7103,8 +7483,11 @@ int main(int argc, char** argv) {
                 }
                 for (u32 mi : changed) assets.rebuildMesh(mi);
                 gpuMeshesDirty = true;
+                if (!changedParts.empty()) notifyFileInstanceUpdate(changedParts);
+                else editorUi.showToast("Updated files", 2.0);
             } else {
                 statusBanner = "External File Instances up to date";
+                editorUi.showToast("Up to date", 1.8);
             }
             break;
         }
@@ -10254,8 +10637,9 @@ int main(int argc, char** argv) {
             if (scene.hasActiveGenerators()) {
                 fileInstanceMgr.setRootScenePath(currentFilePath);
                 std::vector<u32> extChanged;
+                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
                 const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner)) {
+                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
                     while (assets.meshlets.size() < assets.canonical.size()) {
                         const u32 idx = static_cast<u32>(assets.meshlets.size());
                         assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -10263,6 +10647,7 @@ int main(int argc, char** argv) {
                     }
                     for (u32 mi : extChanged) assets.rebuildMesh(mi);
                     gpuMeshesDirty = true;
+                    notifyFileInstanceUpdate(changedParts);
                 }
             }
         }
@@ -11132,6 +11517,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    sceneControlHost.shutdown();
+    shaderPrecompiler.stop();
     dx12.waitIdle();
     for (auto& p : panes) p.targets.destroy(dx12);
     for (auto& dw : detachedWindows) {

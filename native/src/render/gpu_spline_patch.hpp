@@ -5,7 +5,10 @@
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "gpu/dx12_context.hpp"
 
+#include <array>
+#include <atomic>
 #include <filesystem>
+#include <mutex>
 
 namespace frame::render {
 
@@ -14,8 +17,13 @@ namespace frame::render {
 // directly into a VRAM GpuVertex[] buffer with ZERO CPU readback required for rendering.
 class Dx12SplinePatchGenerator final : public IGpuGeometryGenerator {
 public:
-    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
+    static constexpr u32 kDeferredPsoCount = 4u;
+
+    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos = false);
     void shutdown();
+
+    void compileDeferredPso(u32 index);
+    void ensurePipelines();
 
     const char* name() const override { return "Dx12RmfRibbonSplinePatch"; }
 
@@ -44,7 +52,10 @@ private:
                       D3D12_RESOURCE_FLAGS flags, bool needSrv, bool needUav, const wchar_t* name);
     void waitComputeIdle();
 
-    gpu::Dx12Context* ctx_ = nullptr;
+    gpu::Dx12Context*     ctx_ = nullptr;
+    std::filesystem::path shaderDir_;
+    std::mutex            psoMutex_;
+    std::array<std::atomic<bool>, kDeferredPsoCount> psoReady_{};
 
     gpu::ComPtr<ID3D12CommandAllocator>     computeAlloc_;
     gpu::ComPtr<ID3D12GraphicsCommandList7> computeCmd_;

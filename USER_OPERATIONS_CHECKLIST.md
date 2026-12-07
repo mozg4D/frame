@@ -237,8 +237,8 @@
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
 | `OP-17.01` | Click `Doc` -> type, undo/redo locally, close, save `.hash`, reopen | Documentation persists in `.hash`; local undo groups typing; clean flush on Save/Open | `[ ]` | `[ ]` | |
-| `OP-17.02` | Click `Scene Control` toolbar button | Opens standalone Scene Control window directly (NO `"Pop"` button!); empty state shows universal AI text (NO `"Codex"`) | `[x]` | `[~]` | W1.6 HTML verified (`scene-control-panel-browser.mjs`); EXE opens standalone directly |
-| `OP-17.03` | Open `scenes/crystals.hash` & interact with Scene Control widgets | Scene Control panel mounts and drives live scene parameters cleanly | `[x]` | `[ ]` | HTML verified (`scene-control-panel-browser.mjs`); EXE Wave 5 Option B (WebView2) |
+| `OP-17.02` | Click `Scene Control` toolbar button | Opens standalone Scene Control window directly (NO `"Pop"` button!); empty state shows universal AI text (NO `"Codex"`) | `[x]` | `[x]` | W1.6/W5.1 HTML (`scene-control-panel-browser.mjs`); EXE on-demand WebView2 (`Wave5SceneControlAndFirstClicks` + standalone `Frame.exe`) |
+| `OP-17.03` | Open `scenes/crystals.hash` & interact with Scene Control widgets | Scene Control panel mounts and drives live scene parameters cleanly | `[x]` | `[x]` | W5.1 HTML (`scene-control-panel-browser.mjs` + `wave5-first-30-clicks-browser.mjs`); EXE on-demand WebView2 (`Wave5SceneControlAndFirstClicks` Crystal studio + live kinematic `transform.setLiveBatch` + standalone `Frame.exe`) |
 
 ---
 

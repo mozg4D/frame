@@ -4,7 +4,9 @@
 #include "geometry/canonical_mesh.hpp"
 #include "gpu/dx12_context.hpp"
 
+#include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -38,8 +40,9 @@ struct DxrAccelStats {
 // - Builds/updates two-level Floating Origin TLAS (Float3x4 relative to gpuOrigin) via GPU compute shader.
 class DxrAccelManager {
 public:
-    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
+    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos = false);
     void shutdown();
+    void ensurePipelines();
 
     bool isSupported() const { return supported_; }
     bool hasTlas() const { return tlasValid_ && tlasSrvIndex_ != kInvalidU32; }
@@ -82,8 +85,11 @@ private:
         u64            updateScratchBytes = 0;
     };
 
-    gpu::Dx12Context* ctx_       = nullptr;
-    bool              supported_ = false;
+    gpu::Dx12Context*     ctx_       = nullptr;
+    bool                  supported_ = false;
+    std::filesystem::path shaderDir_;
+    std::mutex            psoMutex_;
+    std::atomic<bool>     psoReady_{false};
 
     gpu::ComPtr<ID3D12PipelineState> psoBuildTlasInstances_;
 

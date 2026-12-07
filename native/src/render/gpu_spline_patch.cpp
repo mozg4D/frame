@@ -28,10 +28,11 @@ static_assert(sizeof(RmfPushConstants) == 48);
 
 } // namespace
 
-bool Dx12SplinePatchGenerator::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
-    ctx_ = &ctx;
-    auto* dev     = ctx_->device();
-    auto* rootSig = ctx_->globalRootSignature();
+bool Dx12SplinePatchGenerator::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos) {
+    ctx_       = &ctx;
+    shaderDir_ = shaderDir;
+    for (auto& f : psoReady_) f.store(false, std::memory_order_relaxed);
+    auto* dev = ctx_->device();
 
     DX_CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc_)));
     DX_CHECK(dev->CreateCommandList(
@@ -42,8 +43,19 @@ bool Dx12SplinePatchGenerator::init(gpu::Dx12Context& ctx, const std::filesystem
     computeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     FRAME_ASSERT(computeEvent_ != nullptr);
 
+    if (!deferPsos) ensurePipelines();
+    return true;
+}
+
+void Dx12SplinePatchGenerator::compileDeferredPso(u32 index) {
+    if (index >= kDeferredPsoCount || !ctx_) return;
+    if (psoReady_[index].load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(psoMutex_);
+    if (psoReady_[index].load(std::memory_order_relaxed) || !ctx_) return;
+    auto* dev     = ctx_->device();
+    auto* rootSig = ctx_->globalRootSignature();
     auto makeComputePso = [&](const char* dxilName, const wchar_t* debugName) {
-        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir / dxilName);
+        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / dxilName);
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = rootSig;
         desc.CS             = {bytes.data(), bytes.size()};
@@ -52,12 +64,15 @@ bool Dx12SplinePatchGenerator::init(gpu::Dx12Context& ctx, const std::filesystem
         pso->SetName(debugName);
         return pso;
     };
+    if (index == 0u)      psoPrepEdges_   = makeComputePso("rmf_prep_edges.dxil",   L"PsoRmfPrepEdges");
+    else if (index == 1u) psoPrepCells_   = makeComputePso("rmf_prep_cells.dxil",   L"PsoRmfPrepCells");
+    else if (index == 2u) psoEvalAliases_ = makeComputePso("rmf_eval_aliases.dxil", L"PsoRmfEvalAliases");
+    else                  psoOrganicEval_ = makeComputePso("rmf_organic_eval.dxil", L"PsoRmfOrganicEval");
+    psoReady_[index].store(true, std::memory_order_release);
+}
 
-    psoPrepEdges_   = makeComputePso("rmf_prep_edges.dxil",   L"PsoRmfPrepEdges");
-    psoPrepCells_   = makeComputePso("rmf_prep_cells.dxil",   L"PsoRmfPrepCells");
-    psoEvalAliases_ = makeComputePso("rmf_eval_aliases.dxil", L"PsoRmfEvalAliases");
-    psoOrganicEval_ = makeComputePso("rmf_organic_eval.dxil", L"PsoRmfOrganicEval");
-    return true;
+void Dx12SplinePatchGenerator::ensurePipelines() {
+    for (u32 i = 0u; i < kDeferredPsoCount; ++i) compileDeferredPso(i);
 }
 
 void Dx12SplinePatchGenerator::waitComputeIdle() {
@@ -92,6 +107,8 @@ void Dx12SplinePatchGenerator::shutdown() {
     psoPrepCells_.Reset();
     psoEvalAliases_.Reset();
     psoOrganicEval_.Reset();
+    for (auto& f : psoReady_) f.store(false, std::memory_order_relaxed);
+    shaderDir_.clear();
     computeCmd_.Reset();
     computeAlloc_.Reset();
     computeFence_.Reset();
@@ -247,6 +264,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
     push.posScale       = posScale;
 
     if (plan.mode == SplinePatchMode::Organic) {
+        compileDeferredPso(3u);
         // SYNC-009 Single-Pass Organic SplinePatch dispatch (Ferguson/Farin/Charrot-Gregory, zero edgeTables/cellPackets!)
         auto preOut = gpu::Dx12Context::makeBufferBarrier(
             outVerticesBuf_.resource.Get(),
@@ -259,6 +277,9 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
         computeCmd_->Dispatch((aliasCount + 127u) / 128u, 1u, 1u);
     } else {
         // Pass 1: csPrepEdges (16-step Bishop/RMF frames + arc lengths)
+        compileDeferredPso(0u);
+        compileDeferredPso(1u);
+        compileDeferredPso(2u);
         computeCmd_->SetPipelineState(psoPrepEdges_.Get());
         computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
         computeCmd_->Dispatch((plan.edgeCount + 63u) / 64u, 1u, 1u);

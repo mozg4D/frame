@@ -30,6 +30,7 @@ set(FRAME_YOGA_DIR       "${FRAME_THIRD_PARTY}/yoga")
 set(FRAME_MESHOPT_DIR    "${FRAME_THIRD_PARTY}/meshoptimizer")
 set(FRAME_STREAMLINE_DIR "${FRAME_THIRD_PARTY}/streamline")
 set(FRAME_LIBWEBP_DIR    "${FRAME_THIRD_PARTY}/libwebp")
+set(FRAME_WEBVIEW2_DIR   "${FRAME_THIRD_PARTY}/webview2")
 
 find_program(FRAME_SLANGC slangc
     HINTS "${CMAKE_CURRENT_SOURCE_DIR}/.toolchain/slang/bin"
@@ -226,6 +227,7 @@ endif()
 
 add_library(frame_ui STATIC
     src/ui/editor_ui.cpp
+    src/ui/scene_control_host.cpp
     src/ui/svg_icon_atlas.cpp
     src/ui/text_atlas.cpp
     src/ui/ui_renderer.cpp
@@ -240,6 +242,16 @@ target_link_libraries(frame_ui PUBLIC
     dwrite.lib
     d2d1.lib
 )
+if(EXISTS "${FRAME_WEBVIEW2_DIR}/build/native/include/WebView2.h" AND EXISTS "${FRAME_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib")
+    target_include_directories(frame_ui PRIVATE "${FRAME_WEBVIEW2_DIR}/build/native/include")
+    target_link_libraries(frame_ui PUBLIC
+        "${FRAME_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib"
+        version.lib
+        shlwapi.lib
+        advapi32.lib
+    )
+    target_compile_definitions(frame_ui PUBLIC FRAME_HAS_WEBVIEW2=1)
+endif()
 
 # =============================================================================
 # Slang -> DXIL & WGSL Shader Compilation Target (SYNC-003)

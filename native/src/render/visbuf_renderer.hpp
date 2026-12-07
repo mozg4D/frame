@@ -9,7 +9,9 @@
 #include "scene/viewport_camera.hpp"
 
 #include <array>
+#include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <vector>
 
 namespace frame::render {
@@ -131,8 +133,14 @@ struct ViewportTargets {
 
 class VisBufRenderer {
 public:
-    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
+    static constexpr u32 kDeferredPsoCount = 7u;
+
+    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferSecondaryPsos = false);
     void shutdown();
+
+    // Thread-safe deferred PSO compilation (0..kDeferredPsoCount-1) for idle precompiling.
+    void compileDeferredPso(u32 index);
+    void ensureDeferredPsos();
 
     // Uploads all meshletized assets into the unified bindless mega-heap.
     void uploadMeshes(std::span<const MeshletizedMesh> meshes);
@@ -247,13 +255,17 @@ public:
                                             u32 instanceCount);
 
 private:
-    void createPipelines(const std::filesystem::path& shaderDir);
+    void createPipelines(const std::filesystem::path& shaderDir, bool deferSecondaryPsos);
+    void ensureDeferredPso(u32 index);
     void createWorkingBuffers();
     void ensureInstancesBuffer(u32 minCapacity);
     void ensureLightsBuffer(u32 minCapacity);
     void buildHiZ(ID3D12GraphicsCommandList7* cmd, ViewportTargets& targets);
 
-    gpu::Dx12Context* ctx_ = nullptr;
+    gpu::Dx12Context*     ctx_ = nullptr;
+    std::filesystem::path shaderDir_;
+    std::mutex            psoMutex_;
+    std::array<std::atomic<bool>, kDeferredPsoCount> deferredReady_{};
 
     // Pipelines (Direct DX12 PSOs — Zero Amplification Shader!)
     gpu::ComPtr<ID3D12PipelineState> psoCullInstances_;

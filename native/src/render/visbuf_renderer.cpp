@@ -337,9 +337,11 @@ void ViewportTargets::resize(gpu::Dx12Context& ctx, u32 w, u32 h) {
 // VisBufRenderer
 // =============================================================================
 
-bool VisBufRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
-    ctx_ = &ctx;
-    createPipelines(shaderDir);
+bool VisBufRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferSecondaryPsos) {
+    ctx_       = &ctx;
+    shaderDir_ = shaderDir;
+    for (auto& f : deferredReady_) f.store(false, std::memory_order_relaxed);
+    createPipelines(shaderDir, deferSecondaryPsos);
     createWorkingBuffers();
     return true;
 }
@@ -392,10 +394,164 @@ void VisBufRenderer::shutdown() {
     psoPick_.Reset();
     psoMarqueeClear_.Reset();
     psoMarqueeSelect_.Reset();
+    for (auto& f : deferredReady_) f.store(false, std::memory_order_relaxed);
+    shaderDir_.clear();
     ctx_ = nullptr;
 }
 
-void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
+void VisBufRenderer::compileDeferredPso(u32 index) {
+    ensureDeferredPso(index);
+}
+
+void VisBufRenderer::ensureDeferredPsos() {
+    for (u32 i = 0u; i < kDeferredPsoCount; ++i) ensureDeferredPso(i);
+}
+
+void VisBufRenderer::ensureDeferredPso(u32 index) {
+    if (index >= kDeferredPsoCount || !ctx_) return;
+    if (deferredReady_[index].load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(psoMutex_);
+    if (deferredReady_[index].load(std::memory_order_relaxed) || !ctx_) return;
+
+    auto* dev     = ctx_->device();
+    auto* rootSig = ctx_->globalRootSignature();
+
+    auto makeComputePso = [&](const char* dxilName, const wchar_t* debugName) {
+        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / dxilName);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = rootSig;
+        desc.CS             = {bytes.data(), bytes.size()};
+        gpu::ComPtr<ID3D12PipelineState> pso;
+        DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
+        pso->SetName(debugName);
+        return pso;
+    };
+
+    auto makeBaseMeshDesc = [&]() {
+        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature                        = rootSig;
+        psoDesc.AS                                    = {nullptr, 0};
+        psoDesc.BlendState                            = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        psoDesc.SampleMask                            = UINT_MAX;
+        psoDesc.RasterizerState                       = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        psoDesc.RasterizerState.CullMode              = D3D12_CULL_MODE_NONE;
+        psoDesc.RasterizerState.FrontCounterClockwise = TRUE;
+        psoDesc.DepthStencilState                     = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        psoDesc.DepthStencilState.DepthEnable         = TRUE;
+        psoDesc.DepthStencilState.DepthWriteMask      = D3D12_DEPTH_WRITE_MASK_ALL;
+        psoDesc.DepthStencilState.DepthFunc           = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        psoDesc.PrimitiveTopologyType                 = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        psoDesc.NumRenderTargets                      = 1;
+        psoDesc.RTVFormats[0]                         = DXGI_FORMAT_R32G32_UINT;
+        psoDesc.DSVFormat                             = DXGI_FORMAT_D32_FLOAT;
+        psoDesc.SampleDesc                            = {1, 0};
+        return psoDesc;
+    };
+
+    switch (index) {
+    case 0u: {
+        auto msFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ms_filtered.dxil");
+        auto psFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ps_filtered.dxil");
+        auto psoDesc = makeBaseMeshDesc();
+        psoDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
+        psoDesc.PS = {psFiltBytes.data(), psFiltBytes.size()};
+        auto psoFiltStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC filtStreamDesc{sizeof(psoFiltStream), &psoFiltStream};
+        DX_CHECK(dev->CreatePipelineState(&filtStreamDesc, IID_PPV_ARGS(&psoVisBufMeshFiltered_)));
+        psoVisBufMeshFiltered_->SetName(L"PsoVisBufDirectMeshShaderFiltered");
+        break;
+    }
+    case 1u: {
+        auto msFiltBytes   = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ms_filtered.dxil");
+        auto psCutoutBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ps_cutout.dxil");
+        auto psoDesc = makeBaseMeshDesc();
+        psoDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
+        psoDesc.PS = {psCutoutBytes.data(), psCutoutBytes.size()};
+        auto psoCutoutStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC cutoutStreamDesc{sizeof(psoCutoutStream), &psoCutoutStream};
+        DX_CHECK(dev->CreatePipelineState(&cutoutStreamDesc, IID_PPV_ARGS(&psoVisBufMeshCutout_)));
+        psoVisBufMeshCutout_->SetName(L"PsoVisBufDirectMeshShaderCutout");
+        break;
+    }
+    case 2u: {
+        auto msFiltBytes  = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ms_filtered.dxil");
+        auto psWboitBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "visbuf_ps_wboit.dxil");
+        auto wboitDesc = makeBaseMeshDesc();
+        wboitDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
+        wboitDesc.PS = {psWboitBytes.data(), psWboitBytes.size()};
+        wboitDesc.BlendState.IndependentBlendEnable = TRUE;
+        auto& rt0 = wboitDesc.BlendState.RenderTarget[0];
+        rt0.BlendEnable           = TRUE;
+        rt0.SrcBlend              = D3D12_BLEND_ONE;
+        rt0.DestBlend             = D3D12_BLEND_ONE;
+        rt0.BlendOp               = D3D12_BLEND_OP_ADD;
+        rt0.SrcBlendAlpha         = D3D12_BLEND_ONE;
+        rt0.DestBlendAlpha        = D3D12_BLEND_ONE;
+        rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        auto& rt1 = wboitDesc.BlendState.RenderTarget[1];
+        rt1.BlendEnable           = TRUE;
+        rt1.SrcBlend              = D3D12_BLEND_ZERO;
+        rt1.DestBlend             = D3D12_BLEND_INV_SRC_COLOR;
+        rt1.BlendOp               = D3D12_BLEND_OP_ADD;
+        rt1.SrcBlendAlpha         = D3D12_BLEND_ZERO;
+        rt1.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+        rt1.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+        rt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        wboitDesc.DepthStencilState.DepthEnable    = TRUE;
+        wboitDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        wboitDesc.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        wboitDesc.NumRenderTargets = 2;
+        wboitDesc.RTVFormats[0]    = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        wboitDesc.RTVFormats[1]    = DXGI_FORMAT_R16_FLOAT;
+        auto wboitStream = CD3DX12_PIPELINE_STATE_STREAM2(wboitDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC wboitStreamDesc{sizeof(wboitStream), &wboitStream};
+        DX_CHECK(dev->CreatePipelineState(&wboitStreamDesc, IID_PPV_ARGS(&psoVisBufWboit_)));
+        psoVisBufWboit_->SetName(L"PsoVisBufWboit");
+        break;
+    }
+    case 3u:
+        psoWboitComposite_ = makeComputePso("visbuf_wboit_composite.dxil", L"PsoWboitComposite");
+        break;
+    case 4u: {
+        auto lineMsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "line_mesh_ms.dxil");
+        auto linePsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "line_mesh_ps.dxil");
+        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC lineDesc{};
+        lineDesc.pRootSignature                     = rootSig;
+        lineDesc.AS                                 = {nullptr, 0};
+        lineDesc.MS                                 = {lineMsBytes.data(), lineMsBytes.size()};
+        lineDesc.PS                                 = {linePsBytes.data(), linePsBytes.size()};
+        lineDesc.BlendState                         = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        lineDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+        lineDesc.SampleMask                         = UINT_MAX;
+        lineDesc.RasterizerState                    = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        lineDesc.RasterizerState.CullMode           = D3D12_CULL_MODE_NONE;
+        lineDesc.DepthStencilState                  = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        lineDesc.DepthStencilState.DepthEnable      = TRUE;
+        lineDesc.DepthStencilState.DepthWriteMask   = D3D12_DEPTH_WRITE_MASK_ALL;
+        lineDesc.DepthStencilState.DepthFunc        = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        lineDesc.PrimitiveTopologyType              = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        lineDesc.NumRenderTargets                   = 1;
+        lineDesc.RTVFormats[0]                      = DXGI_FORMAT_R8G8B8A8_UNORM;
+        lineDesc.DSVFormat                          = DXGI_FORMAT_D32_FLOAT;
+        lineDesc.SampleDesc                         = {1, 0};
+        auto lineStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
+        D3D12_PIPELINE_STATE_STREAM_DESC lineStreamDesc{sizeof(lineStream), &lineStream};
+        DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoLineMeshSeeThrough_)));
+        psoLineMeshSeeThrough_->SetName(L"PsoLineMeshSeeThrough");
+        break;
+    }
+    case 5u:
+        psoMarqueeClear_ = makeComputePso("marquee_clear.dxil", L"PsoMarqueeClear");
+        break;
+    case 6u:
+        psoMarqueeSelect_ = makeComputePso("marquee_select.dxil", L"PsoMarqueeSelect");
+        break;
+    }
+    deferredReady_[index].store(true, std::memory_order_release);
+}
+
+void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir, bool deferSecondaryPsos) {
     auto* dev     = ctx_->device();
     auto* rootSig = ctx_->globalRootSignature();
 
@@ -415,11 +571,8 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
     psoFinalizeIndirect_  = makeComputePso("finalize_indirect.dxil",   L"PsoFinalizeIndirect");
     psoHizMip0_           = makeComputePso("hiz_mip0.dxil",            L"PsoHizMip0");
     psoHizDownsample_     = makeComputePso("hiz_downsample.dxil",      L"PsoHizDownsample");
-    psoVisBufShade_       = makeComputePso("visbuf_shade.dxil",           L"PsoVisBufShade");
-    psoWboitComposite_    = makeComputePso("visbuf_wboit_composite.dxil", L"PsoWboitComposite");
-    psoPick_              = makeComputePso("pick.dxil",                   L"PsoPick");
-    psoMarqueeClear_      = makeComputePso("marquee_clear.dxil",          L"PsoMarqueeClear");
-    psoMarqueeSelect_     = makeComputePso("marquee_select.dxil",         L"PsoMarqueeSelect");
+    psoVisBufShade_       = makeComputePso("visbuf_shade.dxil",        L"PsoVisBufShade");
+    psoPick_              = makeComputePso("pick.dxil",                L"PsoPick");
 
     // 1. Pure Fast-Path Direct Mesh Shader + Visibility Buffer PSO (ZERO material reads, 12B VisPrimOut!)
     auto msBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms.dxil");
@@ -453,66 +606,7 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
     DX_CHECK(dev->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&psoVisBufMesh_)));
     psoVisBufMesh_->SetName(L"PsoVisBufDirectMeshShader");
 
-    // 2. Filtered Mesh Shader PSO (opaque/transparent split without cutout discard)
-    auto msFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ms_filtered.dxil");
-    auto psFiltBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps_filtered.dxil");
-    psoDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
-    psoDesc.PS = {psFiltBytes.data(), psFiltBytes.size()};
-    auto psoFiltStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
-    D3D12_PIPELINE_STATE_STREAM_DESC filtStreamDesc{sizeof(psoFiltStream), &psoFiltStream};
-    DX_CHECK(dev->CreatePipelineState(&filtStreamDesc, IID_PPV_ARGS(&psoVisBufMeshFiltered_)));
-    psoVisBufMeshFiltered_->SetName(L"PsoVisBufDirectMeshShaderFiltered");
-
-    // 3. Alpha-Cutout Mesh Shader PSO (bound ONLY when active scene has alphaMode==2 Cutout materials!)
-    auto psCutoutBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps_cutout.dxil");
-    psoDesc.PS = {psCutoutBytes.data(), psCutoutBytes.size()};
-    auto psoCutoutStream = CD3DX12_PIPELINE_STATE_STREAM2(psoDesc);
-    D3D12_PIPELINE_STATE_STREAM_DESC cutoutStreamDesc{sizeof(psoCutoutStream), &psoCutoutStream};
-    DX_CHECK(dev->CreatePipelineState(&cutoutStreamDesc, IID_PPV_ARGS(&psoVisBufMeshCutout_)));
-    psoVisBufMeshCutout_->SetName(L"PsoVisBufDirectMeshShaderCutout");
-
-    // 4. Multi-Layer WBOIT Transparency Mesh Shader PSO (DepthWrite OFF, RT0=accum ADD, RT1=reveal MUL)
-    {
-        auto psWboitBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "visbuf_ps_wboit.dxil");
-        D3DX12_MESH_SHADER_PIPELINE_STATE_DESC wboitDesc = psoDesc;
-        wboitDesc.MS = {msFiltBytes.data(), msFiltBytes.size()};
-        wboitDesc.PS = {psWboitBytes.data(), psWboitBytes.size()};
-        wboitDesc.BlendState.IndependentBlendEnable = TRUE;
-        // RT0: Accum (ONE, ONE, ADD)
-        auto& rt0 = wboitDesc.BlendState.RenderTarget[0];
-        rt0.BlendEnable           = TRUE;
-        rt0.SrcBlend              = D3D12_BLEND_ONE;
-        rt0.DestBlend             = D3D12_BLEND_ONE;
-        rt0.BlendOp               = D3D12_BLEND_OP_ADD;
-        rt0.SrcBlendAlpha         = D3D12_BLEND_ONE;
-        rt0.DestBlendAlpha        = D3D12_BLEND_ONE;
-        rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
-        rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        // RT1: Reveal (ZERO, INV_SRC_COLOR, ADD) -> dst = dst * (1 - src)
-        auto& rt1 = wboitDesc.BlendState.RenderTarget[1];
-        rt1.BlendEnable           = TRUE;
-        rt1.SrcBlend              = D3D12_BLEND_ZERO;
-        rt1.DestBlend             = D3D12_BLEND_INV_SRC_COLOR;
-        rt1.BlendOp               = D3D12_BLEND_OP_ADD;
-        rt1.SrcBlendAlpha         = D3D12_BLEND_ZERO;
-        rt1.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
-        rt1.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
-        rt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-
-        wboitDesc.DepthStencilState.DepthEnable    = TRUE;
-        wboitDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        wboitDesc.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-        wboitDesc.NumRenderTargets = 2;
-        wboitDesc.RTVFormats[0]    = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        wboitDesc.RTVFormats[1]    = DXGI_FORMAT_R16_FLOAT;
-
-        auto wboitStream = CD3DX12_PIPELINE_STATE_STREAM2(wboitDesc);
-        D3D12_PIPELINE_STATE_STREAM_DESC wboitStreamDesc{sizeof(wboitStream), &wboitStream};
-        DX_CHECK(dev->CreatePipelineState(&wboitStreamDesc, IID_PPV_ARGS(&psoVisBufWboit_)));
-        psoVisBufWboit_->SetName(L"PsoVisBufWboit");
-    }
-
-    // 5. Native 1px Hardware Line-List Mesh Shader PSOs (Pure See-Through Wire/Isoparms + Solid Classified Cage Isoparms)
+    // 5. Native 1px Hardware Line-List Mesh Shader PSO (Solid Classified Cage Isoparms; See-Through deferred)
     {
         auto lineMsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ms.dxil");
         auto linePsBytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "line_mesh_ps.dxil");
@@ -548,18 +642,10 @@ void VisBufRenderer::createPipelines(const std::filesystem::path& shaderDir) {
         D3D12_PIPELINE_STATE_STREAM_DESC isoStreamDesc{sizeof(isoStream), &isoStream};
         DX_CHECK(dev->CreatePipelineState(&isoStreamDesc, IID_PPV_ARGS(&psoLineMeshSolidIso_)));
         psoLineMeshSolidIso_->SetName(L"PsoLineMeshSolidIso");
+    }
 
-        // Pure Wireframe / Pure Isoparms: opaque Reverse-Z depth-tested edges for deterministic closer-edge-wins (ZERO wave-order flicker!)
-        lineDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
-        lineDesc.DepthStencilState.DepthEnable          = TRUE;
-        lineDesc.DepthStencilState.DepthWriteMask       = D3D12_DEPTH_WRITE_MASK_ALL;
-        lineDesc.DepthStencilState.DepthFunc            = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-        lineDesc.DSVFormat                              = DXGI_FORMAT_D32_FLOAT;
-
-        auto lineStream = CD3DX12_PIPELINE_STATE_STREAM2(lineDesc);
-        D3D12_PIPELINE_STATE_STREAM_DESC lineStreamDesc{sizeof(lineStream), &lineStream};
-        DX_CHECK(dev->CreatePipelineState(&lineStreamDesc, IID_PPV_ARGS(&psoLineMeshSeeThrough_)));
-        psoLineMeshSeeThrough_->SetName(L"PsoLineMeshSeeThrough");
+    if (!deferSecondaryPsos) {
+        ensureDeferredPsos();
     }
 
     // 6. 3D Depth-Tested World Line-List PSO (for dangling SplinePatch spans & 3D editable cages)
@@ -1701,8 +1787,10 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
 
         const bool bindCutout = hasCutout && (passFilter != 2u);
         if (bindCutout) {
+            ensureDeferredPso(1u);
             cmd->SetPipelineState(psoVisBufMeshCutout_.Get());
         } else if (passFilter != 0u) {
+            ensureDeferredPso(0u);
             cmd->SetPipelineState(psoVisBufMeshFiltered_.Get());
         } else {
             // Pure Stage 3.9 Ultra-Fast Path (12B VisPrimOut, ZERO material buffer reads!)
@@ -1962,6 +2050,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cmd->RSSetViewports(1, &vp);
                 cmd->RSSetScissorRects(1, &scissor);
                 cmd->OMSetRenderTargets(1, &colorRtv, FALSE, isPureWireOrIso ? &wireDepthDsv : nullptr);
+                if (isPureWireOrIso) ensureDeferredPso(4u);
                 cmd->SetPipelineState(isPureWireOrIso ? psoLineMeshSeeThrough_.Get() : psoLineMeshSolidIso_.Get());
 
                 const u32 lineFlags =
@@ -2026,6 +2115,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cmd->RSSetViewports(1, &vp);
                 cmd->RSSetScissorRects(1, &scissor);
                 cmd->OMSetRenderTargets(2, wboitRtvs, FALSE, &dsvRo);
+                ensureDeferredPso(2u);
                 cmd->SetPipelineState(psoVisBufWboit_.Get());
                 VisMeshPushConstants wboitMeshPush{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, 0u, 2u};
                 cmd->SetGraphicsRoot32BitConstants(0, sizeof(wboitMeshPush) / 4, &wboitMeshPush, 0);
@@ -2048,6 +2138,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 gpu::Dx12Context::emitBarriers(cmd, {}, preComp);
 
                 WboitCompositePushConstants compPush{targets.wboitAccum.srvIndex, targets.wboitReveal.srvIndex, targets.colorTex.uavIndex, 0u};
+                ensureDeferredPso(3u);
                 cmd->SetPipelineState(psoWboitComposite_.Get());
                 cmd->SetComputeRoot32BitConstants(0, sizeof(compPush) / 4, &compPush, 0);
                 cmd->Dispatch((targets.width + 7u) / 8u, (targets.height + 7u) / 8u, 1u);
@@ -2064,6 +2155,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cmd->RSSetViewports(1, &vp);
                 cmd->RSSetScissorRects(1, &scissor);
                 cmd->OMSetRenderTargets(1, &visRtv, FALSE, &dsv);
+                ensureDeferredPso(0u);
                 cmd->SetPipelineState(psoVisBufMeshFiltered_.Get());
                 cmd->SetGraphicsRoot32BitConstants(0, sizeof(wboitMeshPush) / 4, &wboitMeshPush, 0);
                 cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), 16u, nullptr, 0);
@@ -2475,6 +2567,8 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
     push.wordCount      = wordCount;
 
     // 1. Clear bitset & output counter
+    ensureDeferredPso(5u);
+    ensureDeferredPso(6u);
     cmd->SetPipelineState(psoMarqueeClear_.Get());
     cmd->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
     cmd->Dispatch((wordCount + 63u) / 64u, 1u, 1u);
