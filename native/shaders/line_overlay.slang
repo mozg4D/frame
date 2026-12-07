@@ -49,17 +49,16 @@ inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
         return packRgba8Unorm(float4(0.18095f, 0.3542f, 0.4158f, 1.0f));
     }
     // Pure Wire / Pure Isoparms part tint (slightly brighter than major grid, material hue or stable occurrence hue)
-    float3 baseLin = float3(0.45f, 0.48f, 0.52f);
+    float3 baseSrgb = float3(0.45f, 0.48f, 0.52f);
     if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u && gFrame.bindless3.x != kInvalidVisId) {
         uint mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
         if (mid < gFrame.bindless3.z) {
             StructuredBuffer<GpuMaterial> mats = ResourceDescriptorHeap[gFrame.bindless3.x];
-            baseLin = mats[mid].baseColorAndEmissive.rgb;
+            baseSrgb = pow(saturate(mats[mid].baseColorAndEmissive.rgb), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
         }
     } else {
-        baseLin = unpackRgba8(inst.colorRgba8).rgb;
+        baseSrgb = unpackRgba8(inst.colorRgba8).rgb;
     }
-    float3 baseSrgb = pow(saturate(baseLin), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
     float chroma = max(baseSrgb.r, max(baseSrgb.g, baseSrgb.b)) - min(baseSrgb.r, min(baseSrgb.g, baseSrgb.b));
     float3 tint = (chroma > 0.08f)
         ? lerp(float3(0.42f, 0.45f, 0.50f), baseSrgb, 0.68f)

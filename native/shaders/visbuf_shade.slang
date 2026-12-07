@@ -23,7 +23,8 @@ inline BaryDeriv computeBarycentrics(float4 c0, float4 c1, float4 c2, float2 pix
     float2 ndc1 = c1.xy * invW.y;
     float2 ndc2 = c2.xy * invW.z;
 
-    float invDet = rcp(determinant(float2x2(ndc2 - ndc1, ndc0 - ndc1)));
+    float det = determinant(float2x2(ndc2 - ndc1, ndc0 - ndc1));
+    float invDet = abs(det) > 1e-12f ? rcp(det) : 0.0f;
     float3 ddx_ = float3(ndc1.y - ndc2.y, ndc2.y - ndc0.y, ndc0.y - ndc1.y) * invDet * invW;
     float3 ddy_ = float3(ndc2.x - ndc1.x, ndc0.x - ndc2.x, ndc1.x - ndc0.x) * invDet * invW;
 
@@ -263,13 +264,11 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
             if (gm.mapSrv0.x != kInvalidVisId) {
                 float4 cSample = sampleBindlessColor(gm.mapSrv0.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
                 mat.base *= cSample.rgb;
-                if (gm.alphaNormalParams.x == 2.0f && cSample.a < gm.alphaNormalParams.y) {
-                    mat.transmission = max(mat.transmission, 1.0f - cSample.a);
-                } else if (gm.alphaNormalParams.x == 3.0f) {
+                if (gm.alphaNormalParams.x == 3.0f) {
                     mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cSample.a);
                 }
             }
-            if (gm.mapSrv0.y != kInvalidVisId) {
+            if (gm.mapSrv0.y != kInvalidVisId && gm.alphaNormalParams.x != 2.0f) {
                 float4 oSample = sampleBindlessRaw(gm.mapSrv0.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
                 float cov = mapChannel(oSample, gm.channels.x);
                 mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cov);
@@ -310,7 +309,7 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         float  metallic  = float((inst.flagsAndMaterial >> 16u) & 0xFFu) / 255.0f;
         uint   matType   = (inst.flagsAndMaterial >> 24u) & 0xFFu;
 
-        mat.base         = baseCol.rgb;
+        mat.base         = srgbToLinear(baseCol.rgb);
         mat.rough        = clamp(roughness, 0.02f, 1.0f);
         mat.metal        = saturate(metallic);
         mat.ior          = 1.5f;

@@ -2210,7 +2210,7 @@ bool generateProceduralPlant(const PlantParams& params,
         }
     }
 
-    outMesh.creaseAngleDeg = 44.0f;
+    outMesh.creaseAngleDeg = std::clamp(params.creaseAngleDeg, 0.0f, 180.0f);
     outMesh.hasAuthoredUv = true;
 
     if (barkMaterialId != kInvalidU32 || foliageMaterialId != kInvalidU32) {

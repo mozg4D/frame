@@ -130,6 +130,7 @@ struct StockAssetParams {
     std::string kind   = "car";   // "car" | "human"
     std::string preset = "blue";  // car paint preset OR human gender ("man"/"woman")
     std::string pose   = "stand"; // human pose ("stand"/"sit"/"walk")
+    f32         creaseAngleDeg = 44.0f; // Live Crease Angle preserved across StockAsset reloads
     std::vector<plants::PlantLibrarySlot> librarySlots; // Preserved Web library.slots
 };
 

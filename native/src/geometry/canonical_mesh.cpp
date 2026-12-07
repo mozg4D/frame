@@ -252,51 +252,139 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
         return;
     }
 
-    const bool useCornerUvs = (cornerUvs.size() == triCount * 3);
-    const bool keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
-    const bool keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
-    const f64  creaseDegD   = static_cast<f64>(std::clamp(creaseAngleDeg, 0.0f, 180.0f));
-    const f64  cosThreshD   = std::cos((creaseDegD + 1e-5) * (kPiD / 180.0));
+    const size_t cornerCount  = triCount * 3;
+    const bool   useCornerUvs = (cornerUvs.size() == cornerCount);
+    const bool   keepOrigUvs  = !useCornerUvs && (uvs.size() == origVCount);
+    const bool   keepEdgeFlg  = (vertexEdgeFlags.size() == origVCount);
+    const f64    creaseDegD   = static_cast<f64>(std::clamp(creaseAngleDeg, 0.0f, 180.0f));
+    const f64    cosThreshD   = (creaseDegD >= 179.999)
+                                    ? -2.0
+                                    : (creaseDegD <= 1e-6
+                                           ? (1.0 - 1e-9)
+                                           : std::cos((creaseDegD + 1e-5) * (kPiD / 180.0)));
 
-    // 1. Face normals (area-weighted + exact f64 unit) and vertex -> incident triangle CSR
-    std::vector<Vec3f> faceAreaN(triCount);
-    std::vector<Vec3d> faceUnitND(triCount);
-    std::vector<u32>   incCount(origVCount, 0u);
+    // 1. Weld coincident 3D positions into logical vertex coordinates (exact index.html polygonCreaseData parity)
+    //    so UV-seam vertices share smooth groups across manifold edges while aliases keep distinct UVs.
+    struct QuantPosKey {
+        i64 x, y, z;
+        bool operator==(const QuantPosKey&) const = default;
+    };
+    struct QuantPosHash {
+        size_t operator()(const QuantPosKey& k) const noexcept {
+            u64 h = 14695981039346656037ull;
+            auto mix = [&](u64 v) { h ^= v; h *= 1099511628211ull; };
+            mix(static_cast<u64>(k.x));
+            mix(static_cast<u64>(k.y));
+            mix(static_cast<u64>(k.z));
+            return static_cast<size_t>(h);
+        }
+    };
+    std::vector<u32> coords(origVCount, 0u);
+    {
+        std::unordered_map<QuantPosKey, u32, QuantPosHash> coordMap;
+        coordMap.reserve(origVCount * 2u);
+        for (size_t v = 0; v < origVCount; ++v) {
+            const Vec3f& p = positions[v];
+            auto qCoord = [](f32 c) -> i64 {
+                const f64 d = std::isfinite(c) ? std::clamp(static_cast<f64>(c), -1e9, 1e9) : 0.0;
+                return static_cast<i64>(std::llround(d * 1e6));
+            };
+            const QuantPosKey key{qCoord(p.x), qCoord(p.y), qCoord(p.z)};
+            auto [it, inserted] = coordMap.emplace(key, static_cast<u32>(coordMap.size()));
+            coords[v] = it->second;
+        }
+    }
 
-    for (size_t t = 0; t < triCount; ++t) {
-        const u32 i0 = indices[t * 3 + 0];
-        const u32 i1 = indices[t * 3 + 1];
-        const u32 i2 = indices[t * 3 + 2];
+    // 2. Shared-edge Union-Find over triangle corners (exact index.html polygonCreaseData algorithm).
+    //    Adjacent faces across a shared edge with dihedral angle <= creaseAngleDeg join their endpoint
+    //    corners, keeping curved multi-triangle fans smooth even when total fan span > creaseAngleDeg,
+    //    while any edge strictly above creaseAngleDeg remains a crisp hard crease.
+    std::vector<Vec3d> faceAreaD(triCount, Vec3d{0.0, 0.0, 0.0});
+    std::vector<Vec3d> faceUnitND(triCount, Vec3d{0.0, 1.0, 0.0});
+    std::vector<u8>    faceValid(triCount, 0u);
+
+    std::vector<u32> parent(cornerCount);
+    for (size_t i = 0; i < cornerCount; ++i) parent[i] = static_cast<u32>(i);
+    auto ufRoot = [&](u32 x) -> u32 {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    auto ufJoin = [&](u32 a, u32 b) {
+        a = ufRoot(a);
+        b = ufRoot(b);
+        if (a != b) parent[b] = a;
+    };
+
+    std::vector<u32> nextEdge(cornerCount, kInvalidU32);
+    std::unordered_map<u64, u32> edgeHeads;
+    edgeHeads.reserve(cornerCount);
+
+    for (size_t f = 0; f < triCount; ++f) {
+        const size_t at = f * 3u;
+        const u32 i0 = indices[at + 0u];
+        const u32 i1 = indices[at + 1u];
+        const u32 i2 = indices[at + 2u];
         if (i0 >= origVCount || i1 >= origVCount || i2 >= origVCount) continue;
         const Vec3d p0{positions[i0].x, positions[i0].y, positions[i0].z};
         const Vec3d p1{positions[i1].x, positions[i1].y, positions[i1].z};
         const Vec3d p2{positions[i2].x, positions[i2].y, positions[i2].z};
-        const Vec3d fnD = cross(p1 - p0, p2 - p0);
-        faceAreaN[t] = fnD.toFloat();
-        const f64 lenD = length(fnD);
-        faceUnitND[t] = lenD > 1e-24 ? (fnD * (1.0 / lenD)) : Vec3d{0.0, 1.0, 0.0};
-        ++incCount[i0];
-        ++incCount[i1];
-        ++incCount[i2];
-    }
+        const Vec3d fnD  = cross(p1 - p0, p2 - p0);
+        const f64   lenD = length(fnD);
+        if (!(lenD > 1e-24)) continue;
+        faceAreaD[f]  = fnD;
+        faceUnitND[f] = fnD * (1.0 / lenD);
+        faceValid[f]  = 1u;
 
-    std::vector<u32> incOff(origVCount + 1, 0u);
-    for (size_t v = 0; v < origVCount; ++v) incOff[v + 1] = incOff[v] + incCount[v];
-    std::vector<u32> incTris(incOff.back(), 0u);
-    std::vector<u32> cursor = incOff;
-    for (size_t t = 0; t < triCount; ++t) {
-        for (u32 c = 0; c < 3; ++c) {
-            const u32 v = indices[t * 3 + c];
-            if (v < origVCount) incTris[cursor[v]++] = static_cast<u32>(t);
+        for (u32 k = 0; k < 3u; ++k) {
+            const u32 ci = static_cast<u32>(at + k);
+            const u32 cj = static_cast<u32>(at + ((k + 1u) % 3u));
+            const u32 ca = coords[indices[ci]];
+            const u32 cb = coords[indices[cj]];
+            if (ca == cb) continue;
+            const u32 lo = std::min(ca, cb);
+            const u32 hi = std::max(ca, cb);
+            const u64 eKey = (static_cast<u64>(lo) << 32u) | static_cast<u64>(hi);
+            auto it = edgeHeads.find(eKey);
+            const u32 head = (it != edgeHeads.end()) ? it->second : kInvalidU32;
+            for (u32 e = head; e != kInvalidU32; e = nextEdge[e]) {
+                const size_t other = e / 3u;
+                if (dot(faceUnitND[f], faceUnitND[other]) < cosThreshD) continue;
+                const u32 end = static_cast<u32>(other * 3u + ((e % 3u + 1u) % 3u));
+                if (coords[indices[e]] == ca) {
+                    ufJoin(ci, e);
+                    ufJoin(cj, end);
+                } else {
+                    ufJoin(ci, end);
+                    ufJoin(cj, e);
+                }
+            }
+            nextEdge[ci] = head;
+            edgeHeads[eKey] = ci;
+        }
+    }
+    edgeHeads.clear();
+
+    // 3. Accumulate area-weighted face normals per connected smooth component
+    std::vector<Vec3d> compSum(cornerCount, Vec3d{0.0, 0.0, 0.0});
+    for (size_t f = 0; f < triCount; ++f) {
+        if (!faceValid[f]) continue;
+        const size_t at = f * 3u;
+        for (u32 k = 0; k < 3u; ++k) {
+            const u32 r = ufRoot(static_cast<u32>(at + k));
+            parent[at + k] = r;
+            compSum[r] = compSum[r] + faceAreaD[f];
         }
     }
 
-    // 2. Compute smooth-group normal per triangle corner and deduplicate shading aliases per logical vertex
+    // 4. Emit deduplicated shading aliases keyed by (smoothComponent, UV, edgeFlag)
     std::vector<Vec3f> newPos;
     std::vector<Vec3f> newNorm;
     std::vector<Vec2f> newUv;
     std::vector<u32>   newEdgeFlags;
-    std::vector<u32>   newIdx(triCount * 3, 0u);
+    std::vector<u32>   newIdx(cornerCount, 0u);
 
     newPos.reserve(origVCount + origVCount / 2);
     newNorm.reserve(origVCount + origVCount / 2);
@@ -305,50 +393,48 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
 
     struct AliasEntry {
         u32   newVertIdx;
-        Vec3f norm;
         Vec2f uv;
+        u32   edgeFlag;
     };
-    std::vector<std::vector<AliasEntry>> aliases(origVCount);
+    std::unordered_map<u32, std::vector<AliasEntry>> compAliases;
+    compAliases.reserve(origVCount);
 
-    for (size_t t = 0; t < triCount; ++t) {
-        const Vec3d fnT = faceUnitND[t];
-        for (u32 c = 0; c < 3; ++c) {
-            const u32 v = indices[t * 3 + c];
+    for (size_t f = 0; f < triCount; ++f) {
+        const size_t at = f * 3u;
+        for (u32 k = 0; k < 3u; ++k) {
+            const size_t ci = at + k;
+            const u32 v = indices[ci];
             if (v >= origVCount) continue;
+            const u32 comp = parent[ci];
+            const Vec2f cornerUv = useCornerUvs ? cornerUvs[ci] : (keepOrigUvs ? uvs[v] : Vec2f{0.0f, 0.0f});
+            const u32 cornerEdgeFlg = keepEdgeFlg ? vertexEdgeFlags[v] : 0u;
 
-            Vec3f acc{0.0f, 0.0f, 0.0f};
-            const u32 beg = incOff[v];
-            const u32 end = incOff[v + 1];
-            for (u32 k = beg; k < end; ++k) {
-                const u32 t2 = incTris[k];
-                if (t2 == t || dot(fnT, faceUnitND[t2]) >= cosThreshD) {
-                    acc = acc + faceAreaN[t2];
-                }
-            }
-            const f32 accLen = length(acc);
-            const Vec3f cornerN = accLen > 1e-18f ? (acc / accLen) : fnT.toFloat();
-            const Vec2f cornerUv = useCornerUvs ? cornerUvs[t * 3 + c] : (keepOrigUvs ? uvs[v] : Vec2f{0.0f, 0.0f});
-
-            // Reuse existing shading alias at logical vertex `v` if normal & UV match within epsilon
             u32 matchedIdx = kInvalidU32;
-            auto& list = aliases[v];
+            auto& list = compAliases[comp];
             for (const AliasEntry& a : list) {
-                if (dot(a.norm, cornerN) > 0.99999f &&
-                    (!useCornerUvs || (std::abs(a.uv.x - cornerUv.x) < 1e-5f && std::abs(a.uv.y - cornerUv.y) < 1e-5f))) {
+                const bool uvMatch = (!useCornerUvs && !keepOrigUvs) ||
+                                     (std::abs(a.uv.x - cornerUv.x) < 1e-5f && std::abs(a.uv.y - cornerUv.y) < 1e-5f);
+                const bool flgMatch = !keepEdgeFlg || (a.edgeFlag == cornerEdgeFlg);
+                if (uvMatch && flgMatch) {
                     matchedIdx = a.newVertIdx;
                     break;
                 }
             }
 
             if (matchedIdx == kInvalidU32) {
+                const Vec3d& sumN = compSum[comp];
+                const f64 sumLen = length(sumN);
+                const Vec3f cornerN = (sumLen > 1e-24)
+                                          ? (sumN * (1.0 / sumLen)).toFloat()
+                                          : (faceValid[f] ? faceUnitND[f].toFloat() : Vec3f{0.0f, 1.0f, 0.0f});
                 matchedIdx = static_cast<u32>(newPos.size());
                 newPos.push_back(positions[v]);
                 newNorm.push_back(cornerN);
                 if (useCornerUvs || keepOrigUvs) newUv.push_back(cornerUv);
-                if (keepEdgeFlg) newEdgeFlags.push_back(vertexEdgeFlags[v]);
-                list.push_back({matchedIdx, cornerN, cornerUv});
+                if (keepEdgeFlg) newEdgeFlags.push_back(cornerEdgeFlg);
+                list.push_back({matchedIdx, cornerUv, cornerEdgeFlg});
             }
-            newIdx[t * 3 + c] = matchedIdx;
+            newIdx[ci] = matchedIdx;
         }
     }
 

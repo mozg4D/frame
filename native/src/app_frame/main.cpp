@@ -954,7 +954,6 @@ void buildComponentOverlay(const SceneStore& scene,
     if (mode == mesh_edit::EditMode::Polygon) {
         // Exact HTML selected polygon color: vec4f(1.0, 0.48, 0.08, 0.45) (#ff7a14 @ 45%)
         const u32 fillCol = packRgba8(255, 122, 20, 115);
-        const u32 edgeCol = packRgba8(255, 146, 52, 240);
         for (u32 ti : sel.faces) {
             if (static_cast<size_t>(ti) * 3u + 2u >= cm.indices.size()) continue;
             Vec2f p0{}, p1{}, p2{};
@@ -962,9 +961,6 @@ void buildComponentOverlay(const SceneStore& scene,
                 projLocal(cm.positions[cm.indices[ti * 3 + 1]], p1) &&
                 projLocal(cm.positions[cm.indices[ti * 3 + 2]], p2)) {
                 out.tris.push_back({p0, p1, p2, fillCol});
-                out.lines.push_back({p0, p1, 1.5f * uiScale, edgeCol});
-                out.lines.push_back({p1, p2, 1.5f * uiScale, edgeCol});
-                out.lines.push_back({p2, p0, 1.5f * uiScale, edgeCol});
             }
         }
         // Exact HTML hover polygon tint: vec3f(0.22, 0.85, 1.0) (#38d9ff @ 38%)
@@ -975,9 +971,6 @@ void buildComponentOverlay(const SceneStore& scene,
                 projLocal(cm.positions[cm.indices[ti * 3 + 1]], p1) &&
                 projLocal(cm.positions[cm.indices[ti * 3 + 2]], p2)) {
                 out.tris.push_back({p0, p1, p2, packRgba8(56, 217, 255, 97)});
-                out.lines.push_back({p0, p1, 1.8f * uiScale, packRgba8(56, 217, 255, 245)});
-                out.lines.push_back({p1, p2, 1.8f * uiScale, packRgba8(56, 217, 255, 245)});
-                out.lines.push_back({p2, p0, 1.8f * uiScale, packRgba8(56, 217, 255, 245)});
             }
         }
     } else if (mode == mesh_edit::EditMode::Edge) {
@@ -1000,7 +993,7 @@ void buildComponentOverlay(const SceneStore& scene,
         }
     } else if (mode == mesh_edit::EditMode::Vertex) {
         // Exact HTML vertex marker colors: unselected #99a3b3, selected #ff7a14, hovered #38d9ff
-        const u32 baseDotFill = packRgba8(153, 163, 179, 225);
+        const u32 baseDotFill = packRgba8(153, 163, 179, 255);
         const u32 baseDotEdge = packRgba8(18, 22, 30, 210);
         const u32 selDotFill  = packRgba8(255, 122, 20, 255);
         const u32 selDotEdge  = packRgba8(28, 16, 6, 255);
@@ -1275,10 +1268,11 @@ void collectWorldSplineLines(const SceneStore& scene,
         }
 
         const Mat4d& world    = scene.worldTransforms()[slot];
-        const u32 curveCol    = isSelected ? packRgba8(74, 214, 255, 240) : packRgba8(64, 158, 212, 185);
+        // Exact index.html splineCageColor = [0.18095, 0.3542, 0.4158, 1] (#2e5a6a) and selected #65ed86
+        const u32 curveCol    = packRgba8(46, 90, 106, 255);
         const u32 selSegCol   = packRgba8(101, 237, 134, 255); // Exact HTML #65ed86
-        const u32 danglingCol = isSelected ? packRgba8(84, 224, 255, 245) : packRgba8(92, 184, 232, 225);
-        const u32 cageCol     = packRgba8(72, 160, 210, 170);
+        const u32 danglingCol = packRgba8(46, 90, 106, 255);
+        const u32 cageCol     = packRgba8(46, 90, 106, 255);
         const u32 segCount    = static_cast<u32>(sd->cage.segments.size());
         const u32 sampleSteps = (segCount > 1000u) ? 6u : (segCount > 250u ? 10u : 14u);
 
@@ -1382,8 +1376,8 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
                 return cam.projectWorldToScreen(world.transformPoint(lp), paneW, paneH, outPx);
             };
 
-            // Exact HTML spline handle & control colors (index.html:23267, 41934-41935)
-            const u32 handleLine = packRgba8(90, 177, 207, 235);  // #5ab1cf
+            // Exact HTML spline handle & control colors (index.html:42470, 41934-41935)
+            const u32 handleLine = packRgba8(111, 130, 144, 255); // Exact HTML splineTangentColor #6f8290
             const u32 handleKnob = packRgba8(89, 216, 255, 255);  // #59d8ff
             const u32 selKnob    = packRgba8(255, 196, 0, 255);   // #ffc400
             const u32 hovHandle  = packRgba8(114, 255, 133, 255); // #72ff85
@@ -1496,7 +1490,7 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
                     const bool vDrawActive = isDrawOwner && vi == drawLastVert;
                     const u32 vCol = vHov ? hovVert
                                           : (vDrawActive ? packRgba8(101, 237, 134, 255)
-                                                         : (vSel ? selKnob : packRgba8(168, 199, 220, 240)));
+                                                         : (vSel ? selKnob : packRgba8(168, 199, 220, 255)));
                     out.quads.push_back({
                         vp, (vHov ? 4.2f : (vSel || vDrawActive ? 3.5f : 2.8f)) * uiScale, 0.0f, 1.0f,
                         vCol, packRgba8(14, 22, 32, 240)
@@ -1998,6 +1992,9 @@ int main(int argc, char** argv) {
 
     auto syncGpuMeshes = [&]() {
         if (assets.meshlets.empty()) buildDefaultPrimitiveAssets(assets);
+        for (size_t i = 0; i < assets.canonical.size() && i < assets.meshlets.size(); ++i) {
+            assets.meshlets[i].materialTable = assets.canonical[i].materialPalette;
+        }
         renderer.uploadMeshes(assets.meshlets);
         gpuMeshesDirty = false;
         if (pathTracer.isSupported()) dxrBlasDirty = true;
@@ -2730,6 +2727,29 @@ int main(int argc, char** argv) {
         if (mi >= assets.canonical.size()) return false;
         outMeshIdx = mi;
         return true;
+    };
+
+    auto resolveSelectedCreaseMeshes = [&](std::vector<u32>& outMeshIndices) -> bool {
+        outMeshIndices.clear();
+        auto addMesh = [&](u32 mi) {
+            if (mi < assets.canonical.size() &&
+                std::find(outMeshIndices.begin(), outMeshIndices.end(), mi) == outMeshIndices.end()) {
+                outMeshIndices.push_back(mi);
+            }
+        };
+        auto collectEntity = [&](EntityId eid) {
+            if (!eid.isValid() || !scene.isAlive(eid)) return;
+            const u32 slot = scene.toDense(eid);
+            addMesh(scene.meshIndices()[slot]);
+            if (scene.kinds()[slot] == EntityKind::StockAsset) {
+                for (EntityId subId : scene.subtreeOf(eid)) {
+                    if (scene.isAlive(subId)) addMesh(scene.meshIndices()[scene.toDense(subId)]);
+                }
+            }
+        };
+        collectEntity(scene.selectedEntity());
+        for (EntityId r : scene.selectedRoots()) collectEntity(r);
+        return !outMeshIndices.empty();
     };
 
     auto performMeshRetopo = [&](bool isotropic) {
@@ -3711,6 +3731,18 @@ int main(int argc, char** argv) {
             const EntityId eid = scene.entityIds()[i];
             if (!beforeIds.contains(eid.raw) && !scene.parentOf(eid).isValid()) {
                 scene.reparentEntity(eid, stockId, false, false);
+            }
+        }
+        if (std::abs(paramsCopy.creaseAngleDeg - 44.0f) > 1e-4f) {
+            for (EntityId subId : scene.subtreeOf(stockId)) {
+                if (!scene.isAlive(subId)) continue;
+                const u32 smi = scene.meshIndices()[scene.toDense(subId)];
+                if (smi < assets.canonical.size()) {
+                    assets.canonical[smi].creaseAngleDeg = paramsCopy.creaseAngleDeg;
+                    mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[smi]);
+                    assets.rebuildMesh(smi);
+                    gpuMeshesDirty = true;
+                }
             }
         }
         scene.evaluateHierarchy(jobs);
@@ -5361,15 +5393,27 @@ int main(int argc, char** argv) {
             if (scene.hasCadGenerators()) {
                 std::vector<u32> reb;
                 if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                    for (u32 mi : reb) {
+                        if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
                     }
-                    for (u32 mi : reb) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
                     scene.evaluateHierarchy(jobs);
                 }
+            }
+            if (assets.meshlets.size() > assets.canonical.size()) {
+                assets.meshlets.resize(assets.canonical.size());
+                assets.spheres.resize(assets.canonical.size());
+            }
+            while (assets.meshlets.size() < assets.canonical.size()) {
+                const u32 idx = static_cast<u32>(assets.meshlets.size());
+                assets.spheres.push_back(assets.canonical[idx].sphere);
+                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+            }
+            for (u32 mi = 0; mi < static_cast<u32>(assets.canonical.size()); ++mi) {
+                assets.rebuildMesh(mi);
+            }
+            gpuMeshesDirty = true;
+            if (openFilePath.empty() && !aiExitAfterRun && scene.count() > 0u) {
+                frameAllPanes(scene, panes);
             }
             std::printf("[frameAI] %s\n", resp.c_str());
         } else {
@@ -6363,9 +6407,16 @@ int main(int argc, char** argv) {
         uiState.envMode             = materials.environmentMode();
         uiState.lookThroughCamera   = lookThroughCamera;
         {
-            u32 selMeshIdx = kInvalidU32;
-            if (resolveSelectedMeshIndex(selMeshIdx)) uiState.selectedCreaseDeg = assets.canonical[selMeshIdx].creaseAngleDeg;
-            else uiState.selectedCreaseDeg = 44.0f;
+            std::vector<u32> selCreaseMeshes;
+            if (resolveSelectedCreaseMeshes(selCreaseMeshes)) {
+                uiState.selectedCreaseDeg = assets.canonical[selCreaseMeshes[0]].creaseAngleDeg;
+            } else if (const EntityId sel = scene.selectedEntity(); sel.isValid() && scene.isAlive(sel)) {
+                if (const auto* sap = scene.stockAssetParams(sel)) uiState.selectedCreaseDeg = sap->creaseAngleDeg;
+                else if (const auto* pp = scene.plantParams(sel))  uiState.selectedCreaseDeg = pp->creaseAngleDeg;
+                else uiState.selectedCreaseDeg = 44.0f;
+            } else {
+                uiState.selectedCreaseDeg = 44.0f;
+            }
         }
         uiState.ptStatus          = pathTracer.status();
         uiState.slCaps         = streamline.caps();
@@ -7058,27 +7109,142 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::ApplyMeshCreaseAngle: {
-            u32 mIdx = kInvalidU32;
-            if (resolveSelectedMeshIndex(mIdx)) {
-                const f32 targetDeg = editorUi.pendingCreaseDeg();
+            std::vector<u32> creaseMeshes;
+            resolveSelectedCreaseMeshes(creaseMeshes);
+            const f32 targetDeg = std::clamp(editorUi.pendingCreaseDeg(), 0.0f, 180.0f);
+
+            std::vector<EntityId> selEntities;
+            auto addSelEnt = [&](EntityId eid) {
+                if (eid.isValid() && scene.isAlive(eid) &&
+                    std::find(selEntities.begin(), selEntities.end(), eid) == selEntities.end()) {
+                    selEntities.push_back(eid);
+                }
+            };
+            addSelEnt(scene.selectedEntity());
+            for (EntityId r : scene.selectedRoots()) addSelEnt(r);
+
+            if (!creaseMeshes.empty() || !selEntities.empty()) {
+                auto syncOwnerCreaseMeta = [&](f32 deg) {
+                    for (EntityId eid : selEntities) {
+                        if (!scene.isAlive(eid)) continue;
+                        if (const auto* pp = scene.plantParams(eid)) {
+                            plants::PlantParams next = *pp;
+                            next.creaseAngleDeg = deg;
+                            scene.setPlantParams(eid, next, false);
+                        }
+                        if (const auto* sap = scene.stockAssetParams(eid)) {
+                            StockAssetParams next = *sap;
+                            next.creaseAngleDeg = deg;
+                            scene.setStockAssetParams(eid, next, false);
+                        }
+                    }
+                };
+
                 if (!editorUi.pendingCreaseRecordUndo()) {
-                    assets.canonical[mIdx].creaseAngleDeg = targetDeg;
-                    mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
-                    assets.rebuildMesh(mIdx);
+                    syncOwnerCreaseMeta(targetDeg);
+                    for (u32 mIdx : creaseMeshes) {
+                        assets.canonical[mIdx].creaseAngleDeg = targetDeg;
+                        mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
+                        assets.rebuildMesh(mIdx);
+                    }
                     compTopoDirty  = true;
                     gpuMeshesDirty = true;
                 } else {
-                    CanonicalMesh before = assets.canonical[mIdx];
-                    const f32 beforeDeg = editorUi.pendingCreaseBeforeDeg();
-                    if (beforeDeg >= 0.0f && std::abs(before.creaseAngleDeg - beforeDeg) > 1e-4f) {
-                        before.creaseAngleDeg = beforeDeg;
-                        mesh_edit::recomputeCreaseNormalsPreservingUvs(before);
+                    const f32 beforeDegHint = editorUi.pendingCreaseBeforeDeg();
+                    struct CreaseSnap {
+                        u32           meshIdx;
+                        CanonicalMesh before;
+                        CanonicalMesh after;
+                    };
+                    std::vector<CreaseSnap> meshSnaps;
+                    meshSnaps.reserve(creaseMeshes.size());
+                    for (u32 mIdx : creaseMeshes) {
+                        CanonicalMesh before = assets.canonical[mIdx];
+                        if (beforeDegHint >= 0.0f && std::abs(before.creaseAngleDeg - beforeDegHint) > 1e-4f) {
+                            before.creaseAngleDeg = beforeDegHint;
+                            mesh_edit::recomputeCreaseNormalsPreservingUvs(before);
+                        }
+                        assets.canonical[mIdx].creaseAngleDeg = targetDeg;
+                        mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
+                        assets.rebuildMesh(mIdx);
+                        for (u32 s = 0; s < scene.count(); ++s) {
+                            if (scene.meshIndices()[s] == mIdx) {
+                                scene.setMeshIndex(scene.entityIds()[s], mIdx, assets.spheres[mIdx]);
+                            }
+                        }
+                        meshSnaps.push_back({mIdx, std::move(before), assets.canonical[mIdx]});
                     }
-                    assets.canonical[mIdx].creaseAngleDeg = targetDeg;
-                    mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[mIdx]);
-                    commitMeshMutationWithUndo(mIdx, std::move(before), "Crease Angle");
+
+                    struct MetaSnap {
+                        Guid128                           guid;
+                        std::optional<plants::PlantParams> beforePlant;
+                        std::optional<plants::PlantParams> afterPlant;
+                        std::optional<StockAssetParams>    beforeStock;
+                        std::optional<StockAssetParams>    afterStock;
+                    };
+                    std::vector<MetaSnap> metaSnaps;
+                    for (EntityId eid : selEntities) {
+                        if (!scene.isAlive(eid)) continue;
+                        MetaSnap ms{};
+                        ms.guid = scene.guids()[scene.toDense(eid)];
+                        bool anyMeta = false;
+                        if (const auto* pp = scene.plantParams(eid)) {
+                            plants::PlantParams bp = *pp;
+                            if (beforeDegHint >= 0.0f) bp.creaseAngleDeg = beforeDegHint;
+                            plants::PlantParams ap = *pp;
+                            ap.creaseAngleDeg = targetDeg;
+                            scene.setPlantParams(eid, ap, false);
+                            ms.beforePlant = std::move(bp);
+                            ms.afterPlant  = std::move(ap);
+                            anyMeta = true;
+                        }
+                        if (const auto* sap = scene.stockAssetParams(eid)) {
+                            StockAssetParams bs = *sap;
+                            if (beforeDegHint >= 0.0f) bs.creaseAngleDeg = beforeDegHint;
+                            StockAssetParams as = *sap;
+                            as.creaseAngleDeg = targetDeg;
+                            scene.setStockAssetParams(eid, as, false);
+                            ms.beforeStock = std::move(bs);
+                            ms.afterStock  = std::move(as);
+                            anyMeta = true;
+                        }
+                        if (anyMeta) metaSnaps.push_back(std::move(ms));
+                    }
+
+                    compTopoDirty  = true;
+                    gpuMeshesDirty = true;
+
+                    u64 estBytes = 512u;
+                    for (const auto& sn : meshSnaps) {
+                        estBytes += (sn.before.positions.size() + sn.after.positions.size()) * sizeof(Vec3f) +
+                                    (sn.before.indices.size() + sn.after.indices.size()) * sizeof(u32);
+                    }
+                    HistoryEntry he{};
+                    he.label = "Crease Angle";
+                    HistoryCustomOp op{};
+                    op.approxBytes = estBytes;
+                    op.undoFn = [&scene, &applyMeshMutation, meshSnaps, metaSnaps]() mutable {
+                        for (const auto& ms : metaSnaps) {
+                            const EntityId eid = scene.findByGuid(ms.guid);
+                            if (!eid.isValid() || !scene.isAlive(eid)) continue;
+                            if (ms.beforePlant) scene.setPlantParams(eid, *ms.beforePlant, false);
+                            if (ms.beforeStock) scene.setStockAssetParams(eid, *ms.beforeStock, false);
+                        }
+                        for (const auto& sn : meshSnaps) applyMeshMutation(sn.meshIdx, sn.before);
+                    };
+                    op.redoFn = [&scene, &applyMeshMutation, meshSnaps, metaSnaps]() mutable {
+                        for (const auto& ms : metaSnaps) {
+                            const EntityId eid = scene.findByGuid(ms.guid);
+                            if (!eid.isValid() || !scene.isAlive(eid)) continue;
+                            if (ms.afterPlant) scene.setPlantParams(eid, *ms.afterPlant, false);
+                            if (ms.afterStock) scene.setStockAssetParams(eid, *ms.afterStock, false);
+                        }
+                        for (const auto& sn : meshSnaps) applyMeshMutation(sn.meshIdx, sn.after);
+                    };
+                    he.ops.push_back(std::move(op));
+                    scene.commitHistory(std::move(he));
                 }
-                statusBanner = "Crease Angle: " + std::to_string(static_cast<int>(assets.canonical[mIdx].creaseAngleDeg)) + " deg";
+                statusBanner = "Crease Angle: " + std::to_string(static_cast<int>(std::lround(targetDeg))) + " deg";
             }
             break;
         }

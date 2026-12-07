@@ -8638,10 +8638,32 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
                 // P1-01: Focus-loss rollback for generic numeric fields & Crease Angle
                 applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
                 if (scrubFieldId_ == kMeshCreaseDeg && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
-                    const u32 mi = scene.meshIndices()[scene.toDense(scrubEntity_)];
+                    const f32 restoreDeg = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
+                    if (const auto* ppCur = scene.plantParams(scrubEntity_)) {
+                        plants::PlantParams ppNext = *ppCur;
+                        ppNext.creaseAngleDeg = restoreDeg;
+                        scene.setPlantParams(scrubEntity_, ppNext, false);
+                    }
+                    if (const auto* sapCur = scene.stockAssetParams(scrubEntity_)) {
+                        StockAssetParams sapNext = *sapCur;
+                        sapNext.creaseAngleDeg = restoreDeg;
+                        scene.setStockAssetParams(scrubEntity_, sapNext, false);
+                    }
+                    const u32 slot = scene.toDense(scrubEntity_);
+                    const u32 mi = scene.meshIndices()[slot];
                     if (mi < meshes.size()) {
-                        meshes[mi].creaseAngleDeg = static_cast<f32>(std::clamp(scrubStartValue_, 0.0, 180.0));
+                        meshes[mi].creaseAngleDeg = restoreDeg;
                         mesh_edit::recomputeCreaseNormalsPreservingUvs(meshes[mi]);
+                    }
+                    if (scene.kinds()[slot] == EntityKind::StockAsset) {
+                        for (EntityId subId : scene.subtreeOf(scrubEntity_)) {
+                            if (!scene.isAlive(subId)) continue;
+                            const u32 smi = scene.meshIndices()[scene.toDense(subId)];
+                            if (smi < meshes.size()) {
+                                meshes[smi].creaseAngleDeg = restoreDeg;
+                                mesh_edit::recomputeCreaseNormalsPreservingUvs(meshes[smi]);
+                            }
+                        }
                     }
                 }
             }

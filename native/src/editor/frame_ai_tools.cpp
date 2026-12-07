@@ -905,7 +905,10 @@ bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj,
     static const std::unordered_set<std::string> kAllowedPlant    = {
         "type", "preset", "height", "trunks", "spread", "conifer shape", "branching", "crookedness",
         "trunk thickness", "growth", "day of year", "twig thickness", "leaf density", "density",
-        "leaf slenderness", "seed", "detail"
+        "leaf slenderness", "seed", "detail", "crease angle", "creaseAngle"
+    };
+    static const std::unordered_set<std::string> kAllowedStock    = {
+        "color preset", "preset", "type", "pose", "crease angle", "creaseAngle"
     };
     const std::unordered_set<std::string>* allowed = &kAllowedCommon;
     if (t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" || t == "capsule" ||
@@ -929,6 +932,7 @@ bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj,
     else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" ||
              t == "point light" || t == "directional light") allowed = &kAllowedLight;
     else if (t == "plant" || t == "tree") allowed = &kAllowedPlant;
+    else if (t == "car" || t == "human" || t == "stock" || t == "stockasset") allowed = &kAllowedStock;
 
     for (const std::string& k : keys) {
         if (!allowed->count(k)) {
@@ -1832,14 +1836,45 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
         }
 
-        const u32 mi = scene.meshIndices()[scene.toDense(id)];
-        if ((extractJsonNumberField(pj, "crease angle", nv) || extractJsonNumberField(pj, "creaseAngle", nv)) &&
-            meshes && mi < meshes->size()) {
+        if (extractJsonNumberField(pj, "crease angle", nv) || extractJsonNumberField(pj, "creaseAngle", nv)) {
             const f32 angle = static_cast<f32>(std::clamp(nv, 0.0, 180.0));
-            if ((*meshes)[mi].creaseAngleDeg != angle) {
-                (*meshes)[mi].creaseAngleDeg = angle;
-                mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mi]);
-                changed = true;
+            if (const auto* ppCur = scene.plantParams(id)) {
+                if (std::abs(ppCur->creaseAngleDeg - angle) > 1e-4f) {
+                    plants::PlantParams ppNext = *ppCur;
+                    ppNext.creaseAngleDeg = angle;
+                    scene.setPlantParams(id, ppNext, false);
+                    changed = true;
+                }
+            }
+            if (const auto* sapCur = scene.stockAssetParams(id)) {
+                if (std::abs(sapCur->creaseAngleDeg - angle) > 1e-4f) {
+                    StockAssetParams sapNext = *sapCur;
+                    sapNext.creaseAngleDeg = angle;
+                    scene.setStockAssetParams(id, sapNext, false);
+                    changed = true;
+                }
+            }
+            if (meshes) {
+                std::vector<u32> creaseTargets;
+                const u32 directMi = scene.meshIndices()[scene.toDense(id)];
+                if (directMi < meshes->size()) creaseTargets.push_back(directMi);
+                if (scene.kinds()[scene.toDense(id)] == EntityKind::StockAsset) {
+                    for (EntityId subId : scene.subtreeOf(id)) {
+                        if (!scene.isAlive(subId)) continue;
+                        const u32 subMi = scene.meshIndices()[scene.toDense(subId)];
+                        if (subMi < meshes->size() &&
+                            std::find(creaseTargets.begin(), creaseTargets.end(), subMi) == creaseTargets.end()) {
+                            creaseTargets.push_back(subMi);
+                        }
+                    }
+                }
+                for (u32 tMi : creaseTargets) {
+                    if (std::abs((*meshes)[tMi].creaseAngleDeg - angle) > 1e-4f) {
+                        (*meshes)[tMi].creaseAngleDeg = angle;
+                        mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[tMi]);
+                        changed = true;
+                    }
+                }
             }
         }
         return changed;
@@ -2121,8 +2156,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::optional<CameraParams>                camera;
                 std::optional<LightParams>                 light;
                 std::optional<plants::PlantParams>         plant;
-                f32                                        creaseAngle = 44.0f;
-                bool                                       hasCrease   = false;
+                std::optional<StockAssetParams>            stockAsset;
+                std::vector<std::pair<u32, f32>>           meshCreases;
             };
             auto captureParams = [&](EntityId eid) -> ParamStateBag {
                 ParamStateBag b{};
@@ -2140,10 +2175,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* p = scene.cameraParams(eid))      b.camera      = *p;
                 if (const auto* p = scene.lightParams(eid))       b.light       = *p;
                 if (const auto* p = scene.plantParams(eid))       b.plant       = *p;
-                const u32 mIdx = scene.meshIndices()[scene.toDense(eid)];
-                if (meshes && mIdx < meshes->size()) {
-                    b.creaseAngle = (*meshes)[mIdx].creaseAngleDeg;
-                    b.hasCrease   = true;
+                if (const auto* p = scene.stockAssetParams(eid))  b.stockAsset  = *p;
+                if (meshes) {
+                    const u32 slot = scene.toDense(eid);
+                    const u32 mIdx = scene.meshIndices()[slot];
+                    if (mIdx < meshes->size()) b.meshCreases.push_back({mIdx, (*meshes)[mIdx].creaseAngleDeg});
+                    if (scene.kinds()[slot] == EntityKind::StockAsset) {
+                        for (EntityId subId : scene.subtreeOf(eid)) {
+                            if (!scene.isAlive(subId)) continue;
+                            const u32 sm = scene.meshIndices()[scene.toDense(subId)];
+                            if (sm < meshes->size()) b.meshCreases.push_back({sm, (*meshes)[sm].creaseAngleDeg});
+                        }
+                    }
                 }
                 return b;
             };
@@ -2163,6 +2206,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (b.camera)      { scene.setCameraParams(eid, *b.camera, false); }
                 if (b.light)       { scene.setLightParams(eid, *b.light, false); }
                 if (b.plant)       { scene.setPlantParams(eid, *b.plant, false); needCad = true; }
+                if (b.stockAsset)  { scene.setStockAssetParams(eid, *b.stockAsset, false); }
                 if (needCad) {
                     scene.markCadDirty();
                     if (meshes && scene.hasCadGenerators()) {
@@ -2170,11 +2214,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         scene.evaluateCadGenerators(*meshes, reb);
                     }
                 }
-                const u32 mIdx = scene.meshIndices()[scene.toDense(eid)];
-                if (b.hasCrease && meshes && mIdx < meshes->size() &&
-                    std::abs((*meshes)[mIdx].creaseAngleDeg - b.creaseAngle) > 1e-4f) {
-                    (*meshes)[mIdx].creaseAngleDeg = b.creaseAngle;
-                    mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mIdx]);
+                if (meshes) {
+                    for (const auto& [mIdx, ang] : b.meshCreases) {
+                        if (mIdx < meshes->size() && std::abs((*meshes)[mIdx].creaseAngleDeg - ang) > 1e-4f) {
+                            (*meshes)[mIdx].creaseAngleDeg = ang;
+                            mesh_edit::recomputeCreaseNormalsPreservingUvs((*meshes)[mIdx]);
+                        }
+                    }
                 }
             };
 

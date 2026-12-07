@@ -346,7 +346,7 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
                 float cov = ptMapChannel(os, gm.channels.x);
                 if (gm.alphaNormalParams.x == 2.0f && cov < gm.alphaNormalParams.y) {
                     s.alphaCutout = true;
-                } else {
+                } else if (gm.alphaNormalParams.x != 2.0f) {
                     s.mat.transmission = saturate(1.0f - (1.0f - s.mat.transmission) * cov);
                 }
             }
@@ -492,14 +492,14 @@ inline InstanceSurfaceHit traceInstanceSurface(RaytracingAccelerationStructure t
     return result;
 }
 
-// --- Shadow visibility ray with Smart Glass translucent transmission attenuation ---
+// --- Shadow visibility ray with multi-layer cutout pass-through & Smart Glass transmission ---
 inline float3 traceShadowVisibility(RaytracingAccelerationStructure tlas, float3 originGpu, float3 dir, float maxDist) {
     float3 vis = float3(1.0f, 1.0f, 1.0f);
     float3 ro  = originGpu;
     float  rem = maxDist;
+    uint   glassSteps = 0u;
 
-    [unroll]
-    for (int step = 0; step < 2; ++step) {
+    for (int step = 0; step < 28; ++step) {
         RayDesc r;
         r.Origin    = ro;
         r.Direction = dir;
@@ -517,18 +517,19 @@ inline float3 traceShadowVisibility(RaytracingAccelerationStructure tlas, float3
         HitSurface hs = resolveHitSurface(q.CommittedInstanceID(), q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), dir, 1u);
         if (hs.alphaCutout) {
             float hitT = q.CommittedRayT();
-            ro = ro + dir * (hitT + 2e-4f);
-            rem -= (hitT + 2e-4f);
+            ro = ptOffsetRay(hs.posGpu, -hs.geoN);
+            rem -= hitT;
             if (rem <= 1e-4f) return vis;
             continue;
         }
-        if (hs.mat.transmission > 0.08f) {
+        if (hs.mat.transmission > 0.08f && glassSteps < 4u) {
+            ++glassSteps;
             // Smart Glass transmits soft tinted light into car interiors & through lenses!
             float3 glassPass = lerp(float3(1.0f, 1.0f, 1.0f), hs.mat.base, 0.35f) * (hs.mat.transmission * 0.75f);
             vis *= glassPass;
             float hitT = q.CommittedRayT();
-            ro = ro + dir * (hitT + 3e-4f);
-            rem -= (hitT + 3e-4f);
+            ro = ptOffsetRay(hs.posGpu, -hs.geoN);
+            rem -= hitT;
             if (rem <= 1e-4f) return vis;
             continue;
         }
@@ -727,11 +728,12 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
         bool   trackSpecHit = false;
         uint   cutoutSkips  = 0u;
 
+        float3 primaryRayOrig = rayOrig;
         for (int bounce = 0; bounce <= int(maxBounces); ++bounce) {
             RayDesc ray;
             ray.Origin    = rayOrig;
             ray.Direction = rayDir;
-            ray.TMin      = (bounce == 0) ? gFrame.cameraOffsetGpuOrigin.w * 0.5f : 0.0f;
+            ray.TMin      = (bounce == 0 && cutoutSkips == 0u) ? gFrame.cameraOffsetGpuOrigin.w * 0.5f : 0.0f;
             ray.TMax      = 1e5f;
 
             RayQuery<RAY_FLAG_NONE> q;
@@ -746,7 +748,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                     gFrame.cameraWorldPosFrac.y > 0.01f && rayDir.y < -1e-4f) {
                     float tFloor = -gFrame.cameraWorldPosFrac.y / rayDir.y;
                     if (tFloor > 0.01f && tFloor < 250.0f) {
-                        float3 hitGpu = rayOrig + rayDir * tFloor;
+                        float3 hitGpu = primaryRayOrig + rayDir * tFloor;
                         float3 hitRel = hitGpu - gFrame.cameraOffsetGpuOrigin.xyz;
                         float radialFade = saturate(1.0f - length(hitRel.xz) / 140.0f);
                         radialFade *= radialFade;
@@ -836,11 +838,18 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                 uint(bounce));
 
             // Transparent alpha cutout skip (foliage/decals) without burning bounce depth
-            if (surf.alphaCutout && cutoutSkips < 4u) {
-                rayOrig = ptOffsetRay(surf.posGpu, rayDir);
-                ++cutoutSkips;
-                --bounce;
-                continue;
+            if (surf.alphaCutout) {
+                if (cutoutSkips < 32u) {
+                    // Step strictly past the hit triangle plane along -geoN (geoN faces -rayDir)
+                    // so grazing rays through stacked foliage cards never re-hit the same card.
+                    rayOrig = ptOffsetRay(surf.posGpu, -surf.geoN);
+                    ++cutoutSkips;
+                    --bounce;
+                    continue;
+                }
+                // Never shade a transparent cutout texel as an opaque black polygon when skip cap is reached.
+                radiance += throughput * evalStudioEnv(rayDir, bounce == 0);
+                break;
             }
 
             float3 V = -rayDir;

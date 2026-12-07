@@ -58,7 +58,7 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-04.01` | Click object in Perspective and Orthographic views | Selects nearest surface/curve; selection flash & color match HTML; gizmo appears in ALL views | `[ ]` | `[ ]` | W3.6, W4.4 |
+| `OP-04.01` | Click object in Perspective and Orthographic views | Selects nearest surface/curve; selection flash & color match HTML; gizmo appears in ALL views | `[~]` | `[~]` | W3.6 + W4.4 color audit verified; full interactive Persp/Ortho click sweep pending W5.2/W6 |
 | `OP-04.02` | Repeated click at same pixel over overlapping/transparent objects | Cycles through occluded/transparent stack and wraps | `[x]` | `[ ]` | HTML verified (`object-click-selection.mjs`, 182/182 PASS) |
 | `OP-04.03` | `Shift+click` add / `Ctrl+click` toggle selection | Multi-selects cleanly; gizmo moves to combined pivot | `[ ]` | `[ ]` | |
 | `OP-04.04` | Click empty viewport background | Clears selection & removes gizmo + hit caches in all views | `[ ]` | `[ ]` | |
@@ -106,9 +106,9 @@
 |---|---|---|---|---|---|
 | `OP-07.01` | Create every Solid Primitive: Cube, Sphere, Cylinder, Tube, Capsule, Cone, Plane/Disk, Torus, Hardware (Bolt/Nut/Washer) | Authored origin/pivot correct; **NO default UV tag created**; crisp Isoparms & smooth shading | `[ ]` | `[ ]` | W1.4 |
 | `OP-07.02` | Create every Curve Primitive: Square, Circle, Arc, Line, Helix, Text, Gear, Pulley | Follows active view projection plane (Persp compensating pivot); crisp curve rendering | `[ ]` | `[ ]` | |
-| `OP-07.03` | Insert Stock **Car** -> view in Solid & Render -> edit **Crease Angle** | Blue paint + trim; smooth body panels at 44° with ZERO spurious hard creases in Render; Crease Angle editable live | `[ ]` | `[ ]` | W4.3 |
+| `OP-07.03` | Insert Stock **Car** -> view in Solid & Render -> edit **Crease Angle** | Blue paint + trim; smooth body panels at 44° with ZERO spurious hard creases in Render; Crease Angle editable live | `[x]` | `[x]` | W4.3 HTML (`polygon-crease-angle-browser.mjs` + WebGPU Car shots); EXE (`Wave4QaParity` + DX12/DXR Car Solid/Render 44°/0°/180° shots) |
 | `OP-07.04` | Insert Stock **Human** -> switch poses | Faces local +X, clean materials & geometry | `[ ]` | `[ ]` | |
-| `OP-07.05` | Create **Plant** (Oak) -> duplicate -> change copy to **Palm** | First tree keeps Oak bark & foliage (NEVER overwritten!); second tree becomes Palm; ZERO black polygons in Solid & Render | `[ ]` | `[ ]` | W4.2 |
+| `OP-07.05` | Create **Plant** (Oak) -> duplicate -> change copy to **Palm** | First tree keeps Oak bark & foliage (NEVER overwritten!); second tree becomes Palm; ZERO black polygons in Solid & Render | `[x]` | `[x]` | W4.2 HTML (`procedural-trees.mjs` + WebGPU shots); EXE (`Wave4QaParity` + DX12/DXR Oak+Palm & Oak close-up shots) |
 | `OP-07.06` | Test Plant attributes (all 16 presets, Seed, Day of Year, Growth, Density) | Seasonal foliage updates cleanly; Growth=0 -> empty geometry; smooth performance | `[ ]` | `[ ]` | |
 
 ---
@@ -119,7 +119,7 @@
 |---|---|---|---|---|---|
 | `OP-08.01` | Create Cube -> press `C` (`Make Editable`) -> press `C` again | 1st `C`: **replaces** Cube in-place with `SplinePatch` + editable spline cage child. 2nd `C`: **replaces** `SplinePatch` in-place with editable polygon Mesh. Undo reverses cleanly step-by-step | `[x]` | `[x]` | W3.2 HTML (`spline-modeling-workflows.mjs`); EXE verified (`Wave3QaParityAndPerf` + `--quad` screenshot) |
 | `OP-08.02` | `Make Editable` (`C`) on Sphere, Cylinder, Tube, Capsule, Cone, Torus | All convert in-place to `SplinePatch` -> `Mesh`; Tube top cap stays open & deforms cleanly | `[x]` | `[x]` | W3.2 HTML (`spline-modeling-workflows.mjs`); EXE verified (`Wave3QaParityAndPerf`, Tube hollow bore PASS) |
-| `OP-08.03` | Create Circle -> add `SplinePatch` parent -> switch CAD/Organic/Subdiv/Auto LOD | Clean surface in Solid & Render (NEVER cyan/blue!); live drag smooth without polygon jumping | `[ ]` | `[ ]` | W4.1 |
+| `OP-08.03` | Create Circle -> add `SplinePatch` parent -> switch CAD/Organic/Subdiv/Auto LOD | Clean surface in Solid & Render (NEVER cyan/blue!); live drag smooth without polygon jumping | `[x]` | `[x]` | W4.1 HTML WebGPU shots; EXE (`Wave4QaParity` + DX12/DXR CAD/Organic Render/Render+Iso/Solid shots) |
 | `OP-08.04` | Create `Extrude`, `Lathe`, `Sweep` over spline children | Live surface updates, caps/fillets work, `Make Editable` bakes to `SplinePatch`/Mesh cleanly | `[ ]` | `[ ]` | |
 | `OP-08.05` | Create `Boolean` (Union / Subtract / Intersect) over two primitives & drag operand live | Clean live CSG without failure or ghost isoparms; disabled reveals operands; Undo works | `[ ]` | `[ ]` | |
 | `OP-08.06` | Create `Unite` over overlapping solids (Fast & Quality, Resolution, Smoothing) | Watertight dual-contoured mesh; live fast preview during drag; `Make Editable` bakes cleanly | `[ ]` | `[ ]` | |
@@ -181,7 +181,7 @@
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
 | `OP-12.01` | Inspect Attributes for all object types (Mesh, Spline, SplinePatch, Primitives, Generators, Light, Camera, Target, Plant, Car, Human) | Exact fields, labels, defaults, units, and ranges match HTML; no clipping or overflow | `[ ]` | `[ ]` | |
-| `OP-12.02` | Edit Mesh / Car `Crease Angle` | Immediately updates shading normals in Solid & Render; Undo restores | `[ ]` | `[ ]` | W4.3 |
+| `OP-12.02` | Edit Mesh / Car `Crease Angle` | Immediately updates shading normals in Solid & Render; Undo restores | `[x]` | `[x]` | W4.3 HTML (`polygon-crease-angle-browser.mjs` auto+texture PASS); EXE (`Wave4QaParity` + Car 0°/44°/180° Render shots) |
 | `OP-12.03` | Multi-select same-type vs mixed-type objects | Same-type edits all selected; mismatched fields show clean blank/indeterminate without overwriting | `[ ]` | `[ ]` | |
 
 ---
@@ -205,7 +205,7 @@
 |---|---|---|---|---|---|
 | `OP-14.01` | Add **Sunlight** (`#btnInfinite`) | Spawns at `(0, 0, 0)`; helper visible in ALL views; selectable in viewport; emits along local +X; Kelvin/intensity/angular size work in Solid & Render | `[x]` | `[x]` | W3.7 HTML (`wave3-parity-browser.mjs`, 12/12 PASS); EXE (`Wave3QaParityAndPerf` + `--quad` screenshot) |
 | `OP-14.02` | Add **Camera** (click) & **Target** (press-and-drag down on Camera button) | Camera activates Render mode cleanly; Target aligns camera/object +X | `[ ]` | `[ ]` | |
-| `OP-14.03` | Switch to **Render** (Path Tracer) on Circle+SplinePatch, Car, Plants, Glass, SSS, Metal | Accurate PBR/Glass/SSS/shadows/normals; ZERO cyan tint on SplinePatch; ZERO hard creases on Car at 44°; ZERO black foliage tris | `[ ]` | `[ ]` | W4.1–W4.3 |
+| `OP-14.03` | Switch to **Render** (Path Tracer) on Circle+SplinePatch, Car, Plants, Glass, SSS, Metal | Accurate PBR/Glass/SSS/shadows/normals; ZERO cyan tint on SplinePatch; ZERO hard creases on Car at 44°; ZERO black foliage tris | `[x]` | `[x]` | W4.1–W4.3 HTML WebGPU shots; EXE DXR 1.1 Path Tracer shots + `Stage3DxrPathTracerAndStreamline` PASS |
 | `OP-14.04` | `Render+Wire` / `Render+Isoparms` modeling overlay & camera navigation | Hover/selection never resets path tracer unnecessarily; overlays align pixel-exact | `[ ]` | `[ ]` | |
 | `OP-14.05` | Export PNG (`View` / `Image`) & Video (`Camera` output) | Waits for pending geometry/samples; outputs crisp full-res image/video | `[ ]` | `[ ]` | |
 

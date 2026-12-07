@@ -36,7 +36,8 @@ inline PtBaryDeriv ptComputeBarycentrics(float4 c0, float4 c1, float4 c2, float2
     float2 ndc1 = c1.xy * invW.y;
     float2 ndc2 = c2.xy * invW.z;
 
-    float invDet = rcp(determinant(float2x2(ndc2 - ndc1, ndc0 - ndc1)));
+    float det = determinant(float2x2(ndc2 - ndc1, ndc0 - ndc1));
+    float invDet = abs(det) > 1e-12f ? rcp(det) : 0.0f;
     float3 ddx_ = float3(ndc1.y - ndc2.y, ndc2.y - ndc0.y, ndc0.y - ndc1.y) * invDet * invW;
     float3 ddy_ = float3(ndc2.x - ndc1.x, ndc0.x - ndc2.x, ndc1.x - ndc0.x) * invDet * invW;
 

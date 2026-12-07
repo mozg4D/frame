@@ -5831,10 +5831,10 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
         cad::SweepParams pTan{};  pTan.parallelMovement = false;
         CHECK(cad::generateSweep(prof, helix, pPara, mPara) && !mPara.indices.empty(), "Sweep parallelMovement builds mesh");
         CHECK(cad::generateSweep(prof, helix, pTan,  mTan)  && !mTan.indices.empty(),  "Sweep RMF tangent builds mesh");
-        CHECK(mPara.positions.size() == mTan.positions.size() && !mPara.positions.empty(), "Sweep modes match vertex layout");
+        CHECK(mPara.indices.size() == mTan.indices.size() && !mPara.indices.empty(), "Sweep modes match triangle layout");
         bool diff = false;
-        for (size_t i = 0; i < mPara.positions.size(); ++i) {
-            if (length(mPara.positions[i] - mTan.positions[i]) > 1e-3f) { diff = true; break; }
+        for (size_t i = 0; i < mPara.indices.size(); ++i) {
+            if (length(mPara.positions[mPara.indices[i]] - mTan.positions[mTan.indices[i]]) > 1e-3f) { diff = true; break; }
         }
         CHECK(diff, "Sweep parallelMovement vs RMF tangent produces distinct cross-section orientation");
     }
@@ -6446,6 +6446,249 @@ static void testWave3QaParityAndPerf(JobSystem& jobs) {
     }
 }
 
+void testWave4QaParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
+    std::printf("=== Wave 4 QA Parity (Render Circle+SplinePatch, Plants Materials, Car Creases/Masks, Crease Angle) ===\n");
+
+    // 1. W4.1: Circle + SplinePatch & CAD generators default to neutral gray (128,128,128,255), never cyan/blue
+    {
+        SceneStore sc;
+        sc.ensureDefaultMaterial();
+        std::vector<CanonicalMesh> ms;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+
+        const u32 kNeutralGray = packRgba8(128, 128, 128, 255);
+        auto rCircle = bus.dispatch("param.createSpline", {{"type", std::string("circle")}});
+        CHECK(rCircle.ok && rCircle.affectedEntity.isValid(), "W4.1 create Circle spline");
+        CHECK(sc.colors()[sc.toDense(rCircle.affectedEntity)] == kNeutralGray,
+              "W4.1 Circle spline uses neutral gray fallback color (no cyan)");
+
+        auto rPatch = bus.dispatch("cad.createSplinePatch", {{"mode", std::string("cad")}, {"subdiv", u32(8)}});
+        CHECK(rPatch.ok && rPatch.affectedEntity.isValid(), "W4.1 create SplinePatch wrapping Circle");
+        CHECK(sc.colors()[sc.toDense(rPatch.affectedEntity)] == kNeutralGray,
+              "W4.1 SplinePatch uses neutral gray fallback color (no cyan/blue in Render)");
+
+        sc.evaluateHierarchy(jobs);
+        std::vector<u32> reb;
+        CHECK(sc.evaluateCadGenerators(ms, reb, nullptr, nullptr, &jobs), "W4.1 SplinePatch evaluates cleanly");
+        const u32 pMesh = sc.meshIndices()[sc.toDense(rPatch.affectedEntity)];
+        CHECK(pMesh < ms.size() && !ms[pMesh].indices.empty(), "W4.1 Circle + SplinePatch produces valid triangles");
+
+        // Verify Extrude / Lathe / Sweep / Unite also default to neutral gray
+        for (const char* cmd : {"cad.createExtrude", "cad.createLathe", "cad.createSweep", "cad.createUnite"}) {
+            sc.clearSelection();
+            auto r = bus.dispatch(cmd);
+            CHECK(r.ok && r.affectedEntity.isValid(), "W4.1 CAD generator creation succeeds");
+            CHECK(sc.colors()[sc.toDense(r.affectedEntity)] == kNeutralGray,
+                  "W4.1 CAD generator defaults to neutral gray fallback (no cyan tint)");
+        }
+    }
+
+    // 2. W4.2: Procedural Plants — Duplicate Oak -> change copy to Palm must NEVER overwrite Oak materials
+    {
+        SceneStore sc;
+        sc.ensureDefaultMaterial();
+        std::vector<CanonicalMesh> ms;
+        sc.setSurfaceClonerMeshes(ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+
+        auto rOak = bus.dispatch("plant.create", {{"preset", std::string("oak")}});
+        CHECK(rOak.ok && rOak.affectedEntity.isValid(), "W4.2 create Oak plant");
+        const EntityId oakId = rOak.affectedEntity;
+        sc.evaluateHierarchy(jobs);
+        std::vector<u32> reb;
+        CHECK(sc.evaluateCadGenerators(ms, reb, nullptr, nullptr, &jobs), "W4.2 evaluate Oak plant");
+
+        const u32 oakMesh0 = sc.meshIndices()[sc.toDense(oakId)];
+        CHECK(oakMesh0 < ms.size() && ms[oakMesh0].materialPalette.size() == 2u, "W4.2 Oak has 2 material slots (Bark + Foliage)");
+        const u32 oakBarkId = ms[oakMesh0].materialPalette[0];
+        const u32 oakFolId  = ms[oakMesh0].materialPalette[1];
+        CHECK(oakBarkId < sc.materials().size() && sc.materials()[oakBarkId].name == "Oak Bark", "W4.2 Oak Bark material name");
+        CHECK(oakFolId < sc.materials().size() && sc.materials()[oakFolId].name == "Oak Foliage", "W4.2 Oak Foliage material name");
+        CHECK(std::abs(sc.materials()[oakBarkId].rough - 91.0) < 1e-6 &&
+              std::abs(sc.materials()[oakBarkId].bump - 38.0) < 1e-6 &&
+              sc.materials()[oakBarkId].alphaMode == 1u,
+              "W4.2 Bark material matches HTML rough=91 bump=38 alphaMode=1");
+        CHECK(std::abs(sc.materials()[oakFolId].rough - 77.0) < 1e-6 &&
+              std::abs(sc.materials()[oakFolId].bump - 0.0) < 1e-6 &&
+              std::abs(sc.materials()[oakFolId].sss - 100.0) < 1e-6 &&
+              sc.materials()[oakFolId].alphaMode == 2u &&
+              std::abs(sc.materials()[oakFolId].alphaCutoff - 24.0) < 1e-6,
+              "W4.2 Foliage material matches HTML rough=77 bump=0 sss=100 alphaMode=2 cutoff=24");
+
+        const u32 oakBarkTexBefore = sc.materials()[oakBarkId].mapAssets[kMapColor];
+        const u32 oakFolTexBefore  = sc.materials()[oakFolId].mapAssets[kMapColor];
+
+        // Duplicate Oak -> Oak2, evaluate, then change Oak2 preset to Palm!
+        const auto dupRoots = sc.duplicateEntities(std::span<const EntityId>(&oakId, 1), true);
+        CHECK(dupRoots.size() == 1u && dupRoots[0].isValid(), "W4.2 duplicate Oak");
+        const EntityId palmId = dupRoots[0];
+        sc.evaluateHierarchy(jobs);
+        reb.clear();
+        sc.evaluateCadGenerators(ms, reb, nullptr, nullptr, &jobs);
+
+        // Switch copy to Palm
+        plants::PlantParams palmParams = plants::defaultPlantParams(plants::PlantPreset::Palm, 0.001);
+        sc.setPlantParams(palmId, palmParams, true);
+        sc.evaluateHierarchy(jobs);
+        reb.clear();
+        CHECK(sc.evaluateCadGenerators(ms, reb, nullptr, nullptr, &jobs), "W4.2 evaluate duplicated copy switched to Palm");
+
+        const u32 oakMeshAfter  = sc.meshIndices()[sc.toDense(oakId)];
+        const u32 palmMeshAfter = sc.meshIndices()[sc.toDense(palmId)];
+        CHECK(oakMeshAfter < ms.size() && palmMeshAfter < ms.size() && oakMeshAfter != palmMeshAfter,
+              "W4.2 Oak and Palm own distinct meshes");
+        CHECK(ms[oakMeshAfter].materialPalette.size() == 2u && ms[palmMeshAfter].materialPalette.size() == 2u,
+              "W4.2 both Oak and Palm retain 2-slot palettes");
+
+        const u32 palmBarkId = ms[palmMeshAfter].materialPalette[0];
+        const u32 palmFolId  = ms[palmMeshAfter].materialPalette[1];
+        CHECK(ms[oakMeshAfter].materialPalette[0] == oakBarkId && ms[oakMeshAfter].materialPalette[1] == oakFolId,
+              "W4.2 Oak keeps its original Bark & Foliage material IDs");
+        CHECK(sc.materials()[oakBarkId].name == "Oak Bark" && sc.materials()[oakBarkId].mapAssets[kMapColor] == oakBarkTexBefore,
+              "W4.2 Oak Bark material name and texture untouched after copy switched to Palm");
+        CHECK(sc.materials()[oakFolId].name == "Oak Foliage" && sc.materials()[oakFolId].mapAssets[kMapColor] == oakFolTexBefore,
+              "W4.2 Oak Foliage material name and texture untouched after copy switched to Palm");
+        CHECK(palmBarkId != oakBarkId && palmFolId != oakFolId,
+              "W4.2 Palm allocates isolated Bark & Foliage material IDs distinct from Oak");
+        CHECK(sc.materials()[palmBarkId].name == "Palm Bark" && sc.materials()[palmFolId].name == "Palm Foliage",
+              "W4.2 Palm materials named Palm Bark & Palm Foliage");
+        CHECK(sc.materials()[palmFolId].mapAssets[kMapColor] != oakFolTexBefore,
+              "W4.2 Palm Foliage uses Palm texture asset distinct from Oak Foliage");
+    }
+
+    // 3. W4.3a: Shared-edge Union-Find 44 deg Crease Normals (smooth across curved multi-tri fan, crisp > 44 deg)
+    {
+        // Build a 4-triangle fan around origin where each consecutive dihedral edge bends by 25 deg
+        // (total fan angle = 75 deg > 44 deg, yet EVERY shared edge is 25 deg < 44 deg!).
+        // Pairwise check split this fan; exact shared-edge union-find must keep center vertex 100% smooth!
+        CanonicalMesh fan{};
+        fan.creaseAngleDeg = 44.0f;
+        fan.positions.push_back({0.0f, 0.0f, 0.0f}); // 0: center
+        // 5 rim points rotated around +Z axis? Better: a curved strip of 4 triangles sharing a spine vertex 0:
+        // Place 5 points in XY plane with rising Z curvature: normals tilt 25 deg per triangle along X!
+        // Specifically: hinge triangles around edges radiating from (0,0,0) in X-Z cylindrical arch:
+        // Build a 4-quad (8-tri) open cylindrical strip of 4 segments, 25 deg per segment (100 deg total arc, every edge = 25 deg!)
+        fan.positions.clear();
+        const int segs = 4;
+        const f64 stepRad = 25.0 * (kPiD / 180.0);
+        for (int i = 0; i <= segs; ++i) {
+            const f64 a = static_cast<f64>(i) * stepRad;
+            const f32 x = static_cast<f32>(std::sin(a));
+            const f32 y = static_cast<f32>(std::cos(a));
+            fan.positions.push_back({x, y, 0.0f});
+            fan.positions.push_back({x, y, 1.0f});
+        }
+        for (int i = 0; i < segs; ++i) {
+            const u32 a = static_cast<u32>(i * 2);
+            const u32 b = a + 1u;
+            const u32 c = a + 2u;
+            const u32 d = a + 3u;
+            fan.indices.insert(fan.indices.end(), {a, b, c, c, b, d});
+        }
+        // Now collapse top row (z=1) to a single apex at (0, 1.2, 1.0) so ALL 4 faces meet at ONE shared vertex
+        // where adjacent edges are 25 deg apart while first-to-last faces differ by ~75 deg!
+        CanonicalMesh coneFan{};
+        coneFan.creaseAngleDeg = 44.0f;
+        coneFan.positions.push_back({0.0f, 0.0f, 0.8f}); // 0: apex
+        for (int i = 0; i <= 4; ++i) {
+            const f64 a = static_cast<f64>(i) * (35.0 * kPiD / 180.0); // ~24 deg dihedral per shared spoke
+            coneFan.positions.push_back({static_cast<f32>(std::cos(a)), static_cast<f32>(std::sin(a)), 0.0f});
+        }
+        for (int i = 0; i < 4; ++i) {
+            coneFan.indices.insert(coneFan.indices.end(), {0u, static_cast<u32>(i + 1), static_cast<u32>(i + 2)});
+        }
+        coneFan.computeCreaseNormals();
+        // Verify all 4 triangles at apex (corner 0, 3, 6, 9) share ONE unified smooth normal!
+        const u32 apexA = coneFan.indices[0];
+        const u32 apexB = coneFan.indices[3];
+        const u32 apexC = coneFan.indices[6];
+        const u32 apexD = coneFan.indices[9];
+        CHECK(apexA == apexB && apexB == apexC && apexC == apexD,
+              "W4.3 Union-Find crease normals keep curved multi-tri fan (<44 deg per edge, >44 deg total) smoothly unified");
+
+        // Now drop creaseAngleDeg to 0 deg: every non-coplanar shared edge must split into distinct normals!
+        coneFan.creaseAngleDeg = 0.0f;
+        mesh_edit::recomputeCreaseNormalsPreservingUvs(coneFan);
+        CHECK(coneFan.indices[0] != coneFan.indices[3] && coneFan.indices[3] != coneFan.indices[6],
+              "W4.3 Crease Angle = 0 deg splits every bent edge into crisp hard shading aliases");
+
+        // Restore to 180 deg: must smooth back into 1 unified alias!
+        coneFan.creaseAngleDeg = 180.0f;
+        mesh_edit::recomputeCreaseNormalsPreservingUvs(coneFan);
+        CHECK(coneFan.indices[0] == coneFan.indices[3] && coneFan.indices[3] == coneFan.indices[9],
+              "W4.3 Crease Angle = 180 deg re-welds smooth shading across all shared edges");
+    }
+
+    // 4. W4.3b: models/car.hash material table shift & StockAsset live Crease Angle edit + Undo/Redo
+    {
+        const std::filesystem::path carPath = repoRoot / "models" / "car.hash";
+        if (std::filesystem::exists(carPath)) {
+            hash::HashDocument doc{};
+            std::string err;
+            CHECK(hash::loadHashFile(carPath, doc, &err), "W4.3 read models/car.hash");
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            hash::HashImportResult imp{};
+            CHECK(hash::importHashToScene(doc, sc, ms, jobs, imp, 0.001, nullptr), "W4.3 import models/car.hash");
+            sc.setSurfaceClonerMeshes(ms);
+
+            const u64 palRevBefore = sc.meshPaletteRevision();
+            sc.ensureDefaultMaterial();
+            CHECK(sc.meshPaletteRevision() > palRevBefore,
+                  "W4.3 ensureDefaultMaterial increments meshPaletteRevision on index-0 insert");
+            CHECK(sc.materials()[0].name == "Default", "W4.3 Default material at index 0");
+            CHECK(!ms.empty() && !ms[0].materialPalette.empty(), "W4.3 car mesh has multi-material palette");
+
+            // Verify no palette slot maps to index 0 (Default) after shift — every Car face mask must point to >= 1!
+            bool allShiftedValid = true;
+            for (u32 mid : ms[0].materialPalette) {
+                if (mid == 0u || mid >= sc.materials().size()) { allShiftedValid = false; break; }
+            }
+            CHECK(allShiftedValid, "W4.3 car.hash materialPalette shifted cleanly past Default index 0");
+
+            // Verify StockAsset wrapper + frameAI scene.update("creaseAngle") updates descendant Car mesh & Undoes cleanly!
+            std::vector<EntityId> carRoots;
+            for (u32 i = 0; i < sc.count(); ++i) {
+                if (!sc.parentOf(sc.entityIds()[i]).isValid()) carRoots.push_back(sc.entityIds()[i]);
+            }
+            EntityCreateDesc sd{};
+            sd.name = "Car";
+            sd.kind = EntityKind::StockAsset;
+            sd.stockAssetParams.kind = "car";
+            sd.stockAssetParams.preset = "blue";
+            const EntityId stockId = sc.createEntity(sd);
+            for (EntityId r : carRoots) sc.reparentEntity(r, stockId, true, false);
+            sc.evaluateHierarchy(jobs);
+
+            editor::CommandBus bus;
+            editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+
+            const u32 carMeshIdx = 0u;
+            const size_t vertsAt44 = ms[carMeshIdx].positions.size();
+            auto rUpd = bus.dispatch("scene.update", {
+                {"id", stockId},
+                {"params", std::string("{\"creaseAngle\": 15}")}
+            });
+            CHECK(rUpd.ok, "W4.3 scene.update creaseAngle on StockAsset Car succeeds");
+            CHECK(std::abs(ms[carMeshIdx].creaseAngleDeg - 15.0f) < 1e-4f,
+                  "W4.3 StockAsset Car descendant mesh creaseAngleDeg updated to 15");
+            CHECK(sc.stockAssetParams(stockId) && std::abs(sc.stockAssetParams(stockId)->creaseAngleDeg - 15.0f) < 1e-4f,
+                  "W4.3 StockAssetParams persists creaseAngleDeg=15");
+            CHECK(ms[carMeshIdx].positions.size() > vertsAt44,
+                  "W4.3 lowering Car Crease Angle 44->15 splits more hard shading aliases");
+
+            CHECK(sc.undo(), "W4.3 Undo restores StockAsset Car Crease Angle");
+            CHECK(std::abs(ms[carMeshIdx].creaseAngleDeg - 44.0f) < 1e-4f,
+                  "W4.3 Car descendant mesh restored to 44 deg after Undo");
+            CHECK(sc.redo(), "W4.3 Redo reapplies StockAsset Car Crease Angle");
+            CHECK(std::abs(ms[carMeshIdx].creaseAngleDeg - 15.0f) < 1e-4f,
+                  "W4.3 Car descendant mesh reapplied to 15 deg after Redo");
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -6512,6 +6755,7 @@ int main(int argc, char** argv) {
         {"Wave5UiIconsMaterialParity", "mixed", [&]{ testWave5UiIconsMaterialParity(jobs); }},
         {"GizmoAndCoordRegressions", "mixed", [&]{ testGizmoAndCoordRegressions(jobs); }},
         {"Wave3QaParityAndPerf", "mixed", [&]{ testWave3QaParityAndPerf(jobs); }},
+        {"Wave4QaParity", "cpu", [&]{ testWave4QaParity(jobs, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();
