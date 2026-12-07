@@ -46,7 +46,7 @@
 | `OP-03.03` | Perspective & Ortho RMB drag & Mouse Wheel (Zoom) | Cursor-anchored zoom; completed right-drag suppresses context menu | `[ ]` | `[ ]` | |
 | `OP-03.04` | Perspective LMB+RMB chord (Look Around) | Rotates view in place with fixed eye; smooth rebase when either button releases | `[ ]` | `[ ]` | |
 | `OP-03.05` | Short Middle-Click -> toggle Single / Quad View | Restores pre-pan camera; toggles 4 panes (Persp, Top, Right, Front); active pane switches cleanly | `[ ]` | `[ ]` | |
-| `OP-03.06` | Ortho LMB drag (no gizmo/control hit) | Draws marquee selection box (NOT pan!) in Top, Right, and Front views | `[ ]` | `[ ]` | W3.5 |
+| `OP-03.06` | Ortho LMB drag (no gizmo/control hit) | Draws marquee selection box (NOT pan!) in Top, Right, and Front views | `[x]` | `[~]` | HTML verified (`selection-gizmo-browser.mjs`); W3.5 EXE implemented (live GUI check W5.2/W6) |
 | `OP-03.07` | Press `Z` (Frame Selection / Scene) | Frames selected objects (or whole scene if empty) without creating Undo; `Ctrl+Z` release doesn't fire `Z` | `[ ]` | `[ ]` | |
 | `OP-03.08` | Cycle all 9 shading modes: Surface (`Solid`/`Render`/`Off`) × Lines (`Isoparms`/`Wire`/`Off`) | Independent per view; zero flicker in Pure Wire / Pure Isoparms; accurate line occlusion in Solid+Wire/Iso | `[ ]` | `[ ]` | |
 | `OP-03.09` | Click open-view button -> Detached Viewport window | Copies camera; independent shading/quad toggle; gizmo & edits sync; closing cancels only child input | `[ ]` | `[ ]` | |
@@ -59,13 +59,13 @@
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
 | `OP-04.01` | Click object in Perspective and Orthographic views | Selects nearest surface/curve; selection flash & color match HTML; gizmo appears in ALL views | `[ ]` | `[ ]` | W3.6, W4.4 |
-| `OP-04.02` | Repeated click at same pixel over overlapping/transparent objects | Cycles through occluded/transparent stack and wraps | `[ ]` | `[ ]` | |
+| `OP-04.02` | Repeated click at same pixel over overlapping/transparent objects | Cycles through occluded/transparent stack and wraps | `[x]` | `[ ]` | HTML verified (`object-click-selection.mjs`, 182/182 PASS) |
 | `OP-04.03` | `Shift+click` add / `Ctrl+click` toggle selection | Multi-selects cleanly; gizmo moves to combined pivot | `[ ]` | `[ ]` | |
 | `OP-04.04` | Click empty viewport background | Clears selection & removes gizmo + hit caches in all views | `[ ]` | `[ ]` | |
-| `OP-04.05` | `Alt+LMB` drag marquee in Perspective; `LMB` drag marquee in Ortho | Draws `1px #6394ff` transparent box; selects hit geometry only; `Shift` adds, `Ctrl` toggles | `[ ]` | `[ ]` | W3.5 |
-| `OP-04.06` | `Ctrl+A` Select All (normal scene & 500k stress scene) | Instant (`< 50 ms`) without UI hang; selects all objects (or all components in component mode) | `[ ]` | `[ ]` | W3.1 |
-| `OP-04.07` | Click edge-on Disk in Right / Front orthographic view | Reliably selects the edge-on planar Disk | `[ ]` | `[ ]` | W3.8 |
-| `OP-04.08` | Click Sunlight helper in Perspective & Ortho views | Reliably selects the Sunlight object | `[ ]` | `[ ]` | W3.7 |
+| `OP-04.05` | `Alt+LMB` drag marquee in Perspective; `LMB` drag marquee in Ortho | Draws `1px #6394ff` transparent box; selects hit geometry only; `Shift` adds, `Ctrl` toggles | `[x]` | `[~]` | HTML verified (`selection-gizmo-browser.mjs`); W3.5 EXE implemented |
+| `OP-04.06` | `Ctrl+A` Select All (normal scene & 500k stress scene) | Instant (`< 50 ms`) without UI hang; selects all objects (or all components in component mode) | `[ ]` | `[x]` | W3.1 EXE verified (`Wave3QaParityAndPerf`: 500k sel `2.39 ms`, coords cold `32.6 ms`/warm `0.0006 ms`) |
+| `OP-04.07` | Click edge-on Disk in Right / Front orthographic view | Reliably selects the edge-on planar Disk | `[x]` | `[~]` | W3.8 HTML verified (`wave3-parity-browser.mjs`); EXE `pickEdgeOnOrWireMeshEntity` implemented |
+| `OP-04.08` | Click Sunlight helper in Perspective & Ortho views | Reliably selects the Sunlight object | `[x]` | `[x]` | W3.7 HTML verified (`wave3-parity-browser.mjs`); EXE verified (`Wave3QaParityAndPerf` Persp+Ortho pick) |
 | `OP-04.09` | Click Symmetry reflected occurrence | Selects authored source while anchoring gizmo at clicked reflection with conjugated delta | `[ ]` | `[ ]` | |
 
 ---
@@ -74,7 +74,7 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-05.01` | Gizmo visible across ALL panes in Quad View & Detached Views | Gizmo draws simultaneously in Persp, Top, Right, Front with per-view camera-facing reflection | `[ ]` | `[ ]` | W3.6 |
+| `OP-05.01` | Gizmo visible across ALL panes in Quad View & Detached Views | Gizmo draws simultaneously in Persp, Top, Right, Front with per-view camera-facing reflection | `[x]` | `[x]` | W3.6 HTML verified (`selection-gizmo-browser.mjs`); EXE verified (`Wave3QaParityAndPerf` + `--quad` screenshots) |
 | `OP-05.02` | Axis Move (X/Y/Z strips) & Plane Move (XY/XZ/YZ inner squares) | Smooth constrained translation; `Escape` cancels and restores exact pre-drag pose (0 Undo) | `[ ]` | `[ ]` | |
 | `OP-05.03` | Axis Rotate (outer quarter arcs) in Persp & all Ortho views | Clockwise/CCW rotation matches mouse angle; radial 10°/5°/1° rings when Quantize active | `[ ]` | `[ ]` | |
 | `OP-05.04` | Axis Scale (extensions) & Uniform Scale (white center) | Linear scale relative to farthest bound; positive invertible clamp; immediate reversal without deadzone | `[ ]` | `[ ]` | |
@@ -117,8 +117,8 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-08.01` | Create Cube -> press `C` (`Make Editable`) -> press `C` again | 1st `C`: **replaces** Cube in-place with `SplinePatch` + editable spline cage child. 2nd `C`: **replaces** `SplinePatch` in-place with editable polygon Mesh. Undo reverses cleanly step-by-step | `[ ]` | `[ ]` | W3.2 |
-| `OP-08.02` | `Make Editable` (`C`) on Sphere, Cylinder, Tube, Capsule, Cone, Torus | All convert in-place to `SplinePatch` -> `Mesh`; Tube top cap stays open & deforms cleanly | `[ ]` | `[ ]` | W3.2 |
+| `OP-08.01` | Create Cube -> press `C` (`Make Editable`) -> press `C` again | 1st `C`: **replaces** Cube in-place with `SplinePatch` + editable spline cage child. 2nd `C`: **replaces** `SplinePatch` in-place with editable polygon Mesh. Undo reverses cleanly step-by-step | `[x]` | `[x]` | W3.2 HTML (`spline-modeling-workflows.mjs`); EXE verified (`Wave3QaParityAndPerf` + `--quad` screenshot) |
+| `OP-08.02` | `Make Editable` (`C`) on Sphere, Cylinder, Tube, Capsule, Cone, Torus | All convert in-place to `SplinePatch` -> `Mesh`; Tube top cap stays open & deforms cleanly | `[x]` | `[x]` | W3.2 HTML (`spline-modeling-workflows.mjs`); EXE verified (`Wave3QaParityAndPerf`, Tube hollow bore PASS) |
 | `OP-08.03` | Create Circle -> add `SplinePatch` parent -> switch CAD/Organic/Subdiv/Auto LOD | Clean surface in Solid & Render (NEVER cyan/blue!); live drag smooth without polygon jumping | `[ ]` | `[ ]` | W4.1 |
 | `OP-08.04` | Create `Extrude`, `Lathe`, `Sweep` over spline children | Live surface updates, caps/fillets work, `Make Editable` bakes to `SplinePatch`/Mesh cleanly | `[ ]` | `[ ]` | |
 | `OP-08.05` | Create `Boolean` (Union / Subtract / Intersect) over two primitives & drag operand live | Clean live CSG without failure or ghost isoparms; disabled reveals operands; Undo works | `[ ]` | `[ ]` | |
@@ -132,10 +132,10 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-09.01` | Start Spline Draw -> click & drag to place points with Bezier tangents | Live tangent handles draw identically to HTML (symmetric handles, exact colors/knobs); right-click/Enter/Escape finishes; first segment creates spline in 1 Undo | `[ ]` | `[ ]` | W3.4 |
+| `OP-09.01` | Start Spline Draw -> click & drag to place points with Bezier tangents | Live tangent handles draw identically to HTML (symmetric handles, exact colors/knobs); right-click/Enter/Escape finishes; first segment creates spline in 1 Undo | `[ ]` | `[~]` | W3.4 EXE symmetric preview + pending handle implemented (live drag check W5.2/W6) |
 | `OP-09.02` | `Ctrl+click` on existing spline curve | Exact de Casteljau split without changing curve shape; new vertex selected | `[ ]` | `[ ]` | |
-| `OP-09.03` | Switch to Vertex (`1`) / Edge (`2`) / Polygon (`3`) mode on editable spline / `SplinePatch` | Hover highlights vertices/segments/cells; clicks reliably select components | `[ ]` | `[ ]` | W3.3 |
-| `OP-09.04` | Drag spline vertex & drag Bezier tangent handles (Plain / `Ctrl` break / `Shift` scale) | Tangent lines/dots match HTML; sibling tangents mirror smoothly unless broken by `Ctrl`/`Shift`; Soft/Hard/Equal context actions work | `[ ]` | `[ ]` | W3.4 |
+| `OP-09.03` | Switch to Vertex (`1`) / Edge (`2`) / Polygon (`3`) mode on editable spline / `SplinePatch` | Hover highlights vertices/segments/cells; clicks reliably select components | `[ ]` | `[~]` | W3.3 EXE hover + SplinePatch cell highlight/pick implemented |
+| `OP-09.04` | Drag spline vertex & drag Bezier tangent handles (Plain / `Ctrl` break / `Shift` scale) | Tangent lines/dots match HTML; sibling tangents mirror smoothly unless broken by `Ctrl`/`Shift`; Soft/Hard/Equal context actions work | `[ ]` | `[~]` | W3.4 EXE direct handle/ortho-vertex drag + exact HTML colors implemented |
 | `OP-09.05` | Spline segment `Ctrl+drag` vs `Shift+drag` | **`Ctrl+drag` = copies selected segment(s)**; **`Shift+drag` = extrudes selected segment(s)** | `[x]` | `[~]` | W2.6 HTML verified (`wave2-modeling-browser.mjs`); EXE unit-tested (`frame_tests.exe`) |
 | `OP-09.06` | Single spline vertex move onto another vertex (Auto-Weld) | Welds cleanly to stationary vertex position; 1 Undo restores | `[ ]` | `[ ]` | |
 | `OP-09.07` | Spline `Outline`, `Bevel`, `Toggle Border`, `Delete` vertex/segment | Exact topology updates; degree-2 vertex delete dissolves preserving cubic shape; Undo restores | `[ ]` | `[ ]` | |
@@ -148,8 +148,8 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-10.01` | Switch Vertex (`1`), Edge (`2`), Polygon (`3`) on editable mesh & hover elements | Crisp hover highlight on vertices, edges, and faces matching HTML colors | `[ ]` | `[ ]` | W3.3 |
-| `OP-10.02` | Click to select single/multi vertices, edges, polygons; click empty to clear | Reliable 100% hit rate on first click (never "every other click"); empty click clears component sel | `[ ]` | `[ ]` | W3.3 |
+| `OP-10.01` | Switch Vertex (`1`), Edge (`2`), Polygon (`3`) on editable mesh & hover elements | Crisp hover highlight on vertices, edges, and faces matching HTML colors | `[ ]` | `[~]` | W3.3 EXE live hover highlight implemented (exact HTML colors `#38d9ff`) |
+| `OP-10.02` | Click to select single/multi vertices, edges, polygons; click empty to clear | Reliable 100% hit rate on first click (never "every other click"); empty click clears component sel | `[ ]` | `[~]` | W3.3 EXE screen-space `pickMeshComponentScreen` implemented (live GUI check W5.2/W6) |
 | `OP-10.03` | Transform selected vertices/edges/faces + Auto-Weld lone vertex | Lone vertex Move-only; Auto-Weld cleans degenerate tris & preserves UVs/masks | `[ ]` | `[ ]` | |
 | `OP-10.04` | `Ctrl+drag` / `Shift+drag` on polygon edges & faces | Edge Ctrl/Shift extrudes; Face Shift extrudes perimeter walls only (no interior walls); Face Ctrl copies complete tris | `[ ]` | `[ ]` | |
 | `OP-10.05` | `Ctrl+click` on mesh edge/face in Vertex mode | Previews & inserts vertex at exact edge parameter or face position; new vertex owns Move gizmo | `[ ]` | `[ ]` | |
@@ -203,7 +203,7 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-14.01` | Add **Sunlight** (`#btnInfinite`) | Spawns at `(0, 0, 0)`; helper visible in ALL views; selectable in viewport; emits along local +X; Kelvin/intensity/angular size work in Solid & Render | `[ ]` | `[ ]` | W3.7 |
+| `OP-14.01` | Add **Sunlight** (`#btnInfinite`) | Spawns at `(0, 0, 0)`; helper visible in ALL views; selectable in viewport; emits along local +X; Kelvin/intensity/angular size work in Solid & Render | `[x]` | `[x]` | W3.7 HTML (`wave3-parity-browser.mjs`, 12/12 PASS); EXE (`Wave3QaParityAndPerf` + `--quad` screenshot) |
 | `OP-14.02` | Add **Camera** (click) & **Target** (press-and-drag down on Camera button) | Camera activates Render mode cleanly; Target aligns camera/object +X | `[ ]` | `[ ]` | |
 | `OP-14.03` | Switch to **Render** (Path Tracer) on Circle+SplinePatch, Car, Plants, Glass, SSS, Metal | Accurate PBR/Glass/SSS/shadows/normals; ZERO cyan tint on SplinePatch; ZERO hard creases on Car at 44°; ZERO black foliage tris | `[ ]` | `[ ]` | W4.1–W4.3 |
 | `OP-14.04` | `Render+Wire` / `Render+Isoparms` modeling overlay & camera navigation | Hover/selection never resets path tracer unnecessarily; overlays align pixel-exact | `[ ]` | `[ ]` | |

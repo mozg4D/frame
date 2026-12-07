@@ -6252,6 +6252,200 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
     }
 }
 
+static void testWave3QaParityAndPerf(JobSystem& jobs) {
+    std::printf("[Test] Wave 3 QA Parity & Performance (W3.1 Ctrl+A 500k, W3.2 Two-Stage Make Editable, W3.6 Multi-View Gizmo, W3.7 Sunlight) ...\n");
+
+    // W3.1: Ctrl+A on 500,000 objects + EditorUi::readSelectedCoords cold & cached latency
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        constexpr u32 kCount = 500000u;
+        sc.reserve(kCount);
+        for (u32 i = 0; i < kCount; ++i) {
+            EntityCreateDesc d{};
+            d.name        = "C";
+            d.kind        = EntityKind::Mesh;
+            d.meshIndex   = 0u;
+            d.localSphere = meshes[0].sphere;
+            const u32 gx  = i % 1000u;
+            const u32 gz  = i / 1000u;
+            d.local       = Mat4d::translation({static_cast<f64>(gx) * 2.0, 0.0, static_cast<f64>(gz) * 2.0});
+            sc.createEntity(d);
+        }
+        sc.evaluateHierarchy(jobs);
+
+        const f64 tSel0 = Clock::nowMs();
+        sc.setSelection(sc.entityIds());
+        const auto& roots = sc.selectedRootsCached();
+        const f64 selMs = Clock::nowMs() - tSel0;
+        CHECK(sc.selectedCount() == kCount && roots.size() == kCount,
+              "W3.1 Ctrl+A selects all 500k objects and selectedRootsCached matches");
+        CHECK(selMs < 150.0, "W3.1 setSelection + selectedRootsCached on 500k completes quickly");
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+        ui::EditorUi uiInst;
+        Vec3d pos{}, rot{}, sz{};
+        const f64 tCold0 = Clock::nowMs();
+        uiInst.readSelectedCoords(sc, editor::CoordSpace::World, false, pos, rot, sz, meshes, nullptr);
+        const f64 coldMs = Clock::nowMs() - tCold0;
+        const f64 tWarm0 = Clock::nowMs();
+        uiInst.readSelectedCoords(sc, editor::CoordSpace::World, false, pos, rot, sz, meshes, nullptr);
+        const f64 warmMs = Clock::nowMs() - tWarm0;
+        std::printf("  [W3.1 500k] setSelection+roots=%.2f ms, readSelectedCoords cold=%.2f ms, warm=%.4f ms, size=(%.1f,%.1f,%.1f)\n",
+                    selMs, coldMs, warmMs, sz.x, sz.y, sz.z);
+        CHECK(coldMs < 100.0 && warmMs < 1.0, "W3.1 EditorUi::readSelectedCoords O(N) fast path + cache eliminates 500k Ctrl+A stall");
+        // EditorUi default display unit is mm (1000x meters), so [0..1999] x [0..1] x [0..999] m = (1999000, 1000, 999000) mm!
+        CHECK(std::abs(sz.x - 1999000.0) < 2000.0 && std::abs(sz.y - 1000.0) < 100.0 && std::abs(sz.z - 999000.0) < 2000.0,
+              "W3.1 O(N) fast-path bounds match exact 500k grid dimensions (in mm display units)");
+#else
+        reportUnavailable("Wave3QaParityAndPerf: EditorUi::readSelectedCoords on 500k");
+#endif
+    }
+
+    // W3.2: Two-stage in-place Make Editable (ParamSolid -> SplinePatch+Spline -> Mesh, ParamSpline -> Spline, Undo/Redo)
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        // A. ParamSolid Cube -> Stage 1 SplinePatch + child Spline (in-place same GUID!) -> Stage 2 Mesh (in-place same GUID!)
+        const auto crCube = bus.dispatch("param.createSolid", {{"type", std::string("cube")}});
+        CHECK(crCube.ok && sc.count() == 1u, "W3.2 created parametric Cube");
+        const EntityId cubeId = sc.selectedEntity();
+        const Guid128 origGuid = sc.guids()[sc.toDense(cubeId)];
+        std::vector<u32> reb;
+        sc.evaluateCadGenerators(meshes, reb);
+        sc.evaluateHierarchy(jobs);
+
+        const auto stage1 = sc.bakeGeneratorToEntities(cubeId, true);
+        sc.evaluateCadGenerators(meshes, reb);
+        sc.evaluateHierarchy(jobs);
+        CHECK(stage1.size() == 1u && stage1[0] == cubeId, "W3.2 Stage 1 converts Cube in-place (same EntityId, no duplicate)");
+        CHECK(sc.count() == 2u && sc.guids()[sc.toDense(cubeId)] == origGuid &&
+              sc.kinds()[sc.toDense(cubeId)] == EntityKind::SplinePatch,
+              "W3.2 Stage 1 Cube becomes SplinePatch + 1 editable Spline child with preserved GUID");
+        const auto kids = sc.childrenOf(cubeId);
+        CHECK(kids.size() == 1u && sc.kinds()[sc.toDense(kids[0])] == EntityKind::Spline &&
+              sc.splineData(kids[0]) && sc.splineData(kids[0])->cage.vertices.size() == 8u &&
+              sc.splineData(kids[0])->cage.sourceCells.size() == 6u,
+              "W3.2 Stage 1 Cube child Spline has exact 8 vertices and 6 quad cells");
+        const u32 patchMi = sc.meshIndices()[sc.toDense(cubeId)];
+        CHECK(patchMi < meshes.size() && !meshes[patchMi].indices.empty(),
+              "W3.2 Stage 1 SplinePatch evaluates non-empty mesh");
+
+        // Stage 2: SplinePatch -> Mesh in-place, removing consumed Spline child
+        const auto stage2 = sc.bakeGeneratorToEntities(cubeId, true);
+        sc.evaluateHierarchy(jobs);
+        CHECK(stage2.size() == 1u && stage2[0] == cubeId && sc.count() == 1u &&
+              sc.guids()[sc.toDense(cubeId)] == origGuid &&
+              sc.kinds()[sc.toDense(cubeId)] == EntityKind::Mesh &&
+              sc.meshIndices()[sc.toDense(cubeId)] == patchMi,
+              "W3.2 Stage 2 converts SplinePatch in-place to Mesh and removes consumed Spline child");
+
+        // Undo Stage 2 -> SplinePatch + Spline child restored; Undo Stage 1 -> ParamSolid restored
+        CHECK(sc.undo() && sc.count() == 2u && sc.kinds()[sc.toDense(cubeId)] == EntityKind::SplinePatch,
+              "W3.2 Undo Stage 2 restores SplinePatch + Spline child");
+        CHECK(sc.undo() && sc.count() == 1u && sc.kinds()[sc.toDense(cubeId)] == EntityKind::ParamSolid &&
+              sc.guids()[sc.toDense(cubeId)] == origGuid,
+              "W3.2 Undo Stage 1 restores original ParamSolid in-place");
+        CHECK(sc.redo() && sc.count() == 2u && sc.kinds()[sc.toDense(cubeId)] == EntityKind::SplinePatch,
+              "W3.2 Redo Stage 1 restores SplinePatch + child");
+        CHECK(sc.redo() && sc.count() == 1u && sc.kinds()[sc.toDense(cubeId)] == EntityKind::Mesh,
+              "W3.2 Redo Stage 2 restores Mesh");
+
+        // B. Tube Stage 1 cage keeps center bore strictly OPEN (16 annular cells, zero center-plug triangles!)
+        const auto crTube = bus.dispatch("param.createSolid", {{"type", std::string("tube")}});
+        CHECK(crTube.ok, "W3.2 created parametric Tube");
+        const EntityId tubeId = sc.selectedEntity();
+        sc.evaluateCadGenerators(meshes, reb);
+        sc.bakeGeneratorToEntities(tubeId, true);
+        sc.evaluateCadGenerators(meshes, reb);
+        const u32 tubeMi = sc.meshIndices()[sc.toDense(tubeId)];
+        CHECK(tubeMi < meshes.size() && !meshes[tubeMi].indices.empty(), "W3.2 Tube Stage 1 SplinePatch evaluates mesh");
+        bool borePlugged = false;
+        const auto& tm = meshes[tubeMi];
+        // Default Tube has outerDiameter=0.1m (rOut=0.05m), innerDiameter=0.05m (rIn=0.025m): bore radius < 0.020m must stay strictly empty!
+        for (size_t ti = 0; ti + 2 < tm.indices.size(); ti += 3) {
+            const Vec3f c = (tm.positions[tm.indices[ti]] + tm.positions[tm.indices[ti + 1]] + tm.positions[tm.indices[ti + 2]]) * (1.0f / 3.0f);
+            if (std::hypot(c.x, c.z) < 0.020f) { borePlugged = true; break; }
+        }
+        CHECK(!borePlugged, "W3.2 Tube Stage 1 SplinePatch preserves open hollow bore (no center plug)");
+
+        // C. ParamSpline (Circle) -> in-place editable Spline (same GUID, no duplicate)
+        const auto crCirc = bus.dispatch("param.createSpline", {{"type", std::string("circle")}});
+        CHECK(crCirc.ok, "W3.2 created parametric Circle");
+        const EntityId circId = sc.selectedEntity();
+        const Guid128 circGuid = sc.guids()[sc.toDense(circId)];
+        const u32 cntBefore = sc.count();
+        sc.bakeGeneratorToEntities(circId, true);
+        CHECK(sc.count() == cntBefore && sc.guids()[sc.toDense(circId)] == circGuid &&
+              sc.kinds()[sc.toDense(circId)] == EntityKind::Spline &&
+              sc.splineData(circId) && sc.splineData(circId)->cage.vertices.size() == 4u,
+              "W3.2 ParamSpline Circle converts in-place to editable Spline");
+        CHECK(sc.undo() && sc.kinds()[sc.toDense(circId)] == EntityKind::ParamSpline,
+              "W3.2 Undo restores ParamSpline Circle in-place");
+    }
+
+    // W3.6 & W3.7: Sunlight at (0,0,0), local +X emission direction, multi-view gizmo & helper picking in Persp + Ortho!
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+        const auto crL = bus.dispatch("scene.createLight");
+        CHECK(crL.ok && sc.count() == 1u, "W3.7 scene.createLight creates Sunlight");
+        const EntityId lightId = sc.selectedEntity();
+        sc.evaluateHierarchy(jobs);
+        const Mat4d lw = sc.worldTransforms()[sc.toDense(lightId)];
+        const Vec3d pos = lw.translationVec();
+        CHECK(std::abs(pos.x) < 1e-9 && std::abs(pos.y) < 1e-9 && std::abs(pos.z) < 1e-9,
+              "W3.7 Sunlight spawns at exact world origin (0, 0, 0)");
+
+        // Verify GPU light direction matches HTML: local +X emits -> L (toward light) = normalize(world * [-1,0,0])
+        std::vector<GpuSceneLight> gLights;
+        sc.collectGpuLights(gLights);
+        const Vec3d expectedL = normalize(lw.transformVector({-1.0, 0.0, 0.0}));
+        CHECK(gLights.size() == 1u &&
+              std::abs(gLights[0].posOrDirGpuOrigin.x - static_cast<f32>(expectedL.x)) < 1e-4f &&
+              std::abs(gLights[0].posOrDirGpuOrigin.y - static_cast<f32>(expectedL.y)) < 1e-4f &&
+              std::abs(gLights[0].posOrDirGpuOrigin.z - static_cast<f32>(expectedL.z)) < 1e-4f,
+              "W3.7 Sunlight GPU direction emits along local +X (HTML parity)");
+
+        // Verify helper draw list, helper picking, and multi-view gizmo in ALL 4 views (Perspective, Top, Right, Front)
+        editor::TransformGizmo giz;
+        const ViewKind kinds[4] = {ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front};
+        for (int vi = 0; vi < 4; ++vi) {
+            ViewportCamera cam;
+            cam.setViewKind(kinds[vi]);
+            if (vi == 0) cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.65, 0.4, 8.0);
+            else         cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 5.0);
+            cam.updateMatrices(1.5f, {0.0, 0.0, 0.0});
+
+            editor::GizmoDrawList helperList{};
+            editor::TransformGizmo::buildSceneHelpersDrawList(sc, cam, 900u, 600u, 1.0f, EntityId::invalid(), helperList);
+            CHECK(helperList.lines.size() >= 3u, "W3.7 Sunlight helper renders in every view");
+
+            // Project midpoint of Sunlight arrow (origin -> +X*s*2.2) and verify pickSceneHelper hits lightId!
+            Vec2f p0{}, p1{};
+            const Vec3d axX = normalize(lw.transformVector({1.0, 0.0, 0.0}));
+            const f64 s = cam.worldPerPixelAt(pos, 600u) * 28.0;
+            const bool ok0 = cam.projectWorldToScreen(pos, 900u, 600u, p0);
+            const bool ok1 = cam.projectWorldToScreen(pos + axX * (s * 2.2), 900u, 600u, p1);
+            const Vec2f mid{(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f};
+            const EntityId picked = editor::TransformGizmo::pickSceneHelper(
+                sc, cam, 900u, 600u, 1.0f, mid.x, mid.y, EntityId::invalid());
+            CHECK(ok0 && ok1 && picked == lightId,
+                  "W3.7 TransformGizmo::pickSceneHelper picks Sunlight reliably in Persp & Ortho views");
+
+            // W3.6: Gizmo draw list succeeds in every view both hovered and passive (showHoverHighlight=false)
+            editor::GizmoDrawList gizList{};
+            giz.buildDrawList(sc, cam, 900u, 600u, 1.0f, gizList, vi == 0);
+            CHECK(!gizList.tris.empty(), "W3.6 TransformGizmo renders simultaneously across all 4 Quad views");
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -6317,6 +6511,7 @@ int main(int argc, char** argv) {
         {"Wave4GizmoInputMenusParity", "mixed", [&]{ testWave4GizmoInputMenusParity(jobs); }},
         {"Wave5UiIconsMaterialParity", "mixed", [&]{ testWave5UiIconsMaterialParity(jobs); }},
         {"GizmoAndCoordRegressions", "mixed", [&]{ testGizmoAndCoordRegressions(jobs); }},
+        {"Wave3QaParityAndPerf", "mixed", [&]{ testWave3QaParityAndPerf(jobs); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

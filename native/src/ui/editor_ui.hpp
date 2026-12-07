@@ -336,6 +336,20 @@ enum class PanelTab : u8 {
 // - Modals & Context Menus:
 //   - #menu popup context menus (Save formats, Open/Merge, Camera/Target, Browser, Viewport, Texture channel, Animation)
 //   - UV Viewer, Scene Documentation, Scene Control (DLSS/Profiler/Stress), Help (F1)
+struct MultiPaneOverlays {
+    u32                                      paneCount = 0u;
+    std::array<Vec4f, 4>                     paneClips{};
+    std::array<editor::GizmoDrawList, 4>     paneOverlays{};
+    std::array<editor::GizmoDrawList, 4>     paneGizmos{};
+    void clear() {
+        paneCount = 0u;
+        for (u32 i = 0; i < 4u; ++i) {
+            paneOverlays[i].clear();
+            paneGizmos[i].clear();
+        }
+    }
+};
+
 class EditorUi {
 public:
     static constexpr f32 kSidebarWidthDip = 256.0f;
@@ -363,7 +377,8 @@ public:
                                   bool showMarqueeRect,
                                   Vec4f marqueeRectPx,
                                   std::span<CanonicalMesh> meshes = {},
-                                  const mesh_edit::ComponentSelection* compSel = nullptr);
+                                  const mesh_edit::ComponentSelection* compSel = nullptr,
+                                  const MultiPaneOverlays* multiPane = nullptr);
 
     // Renders 3D viewport overlays (quad dividers, scene helpers, spline/component overlays, 3D gizmo, marquee)
     // Used by both main viewport AND detached OS viewports!
@@ -377,7 +392,8 @@ public:
                                      Vec4f marqueeRectPx,
                                      std::string_view topLeftBadge,
                                      f32 uiScale,
-                                     const editor::GizmoDrawList* boundsFlashOverlay = nullptr);
+                                     const editor::GizmoDrawList* boundsFlashOverlay = nullptr,
+                                     const MultiPaneOverlays* multiPane = nullptr);
 
     // Renders a popped-out Doc / UV Editor / Scene Control / Help panel inside its own independent Win32 OS window!
     EditorHostEvent renderStandaloneToolWindow(StandaloneToolKind kind,
@@ -918,6 +934,24 @@ private:
     bool           browserDropValid_        = false;
     gpu::CursorKind desiredCursor_           = gpu::CursorKind::Arrow;
     gpu::CursorKind desiredStandaloneCursor_ = gpu::CursorKind::Arrow;
+
+    // Cached Coordinate Manager & Attributes multi-selection queries (avoids O(N) / O(N*V) work per frame on 500k Ctrl+A!)
+    mutable bool        coordCacheValid_     = false;
+    mutable u64         coordCacheSelRev_    = 0;
+    mutable u64         coordCacheStructRev_ = 0;
+    mutable u64         coordCacheTransRev_  = 0;
+    mutable u8          coordCacheSpace_     = 0;
+    mutable bool        coordCachePivot_     = false;
+    mutable u8          coordCacheUnit_      = 0;
+    mutable u64         coordCacheCompHash_  = 0;
+    mutable Vec3d       coordCachePos_{};
+    mutable Vec3d       coordCacheRot_{};
+    mutable Vec3d       coordCacheSize_{};
+
+    mutable bool        multiMismatchValid_     = false;
+    mutable u64         multiMismatchSelRev_    = 0;
+    mutable u64         multiMismatchStructRev_ = 0;
+    mutable bool        multiMismatchCached_    = false;
 };
 
 } // namespace frame::ui

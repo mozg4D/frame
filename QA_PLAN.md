@@ -95,30 +95,27 @@
 ---
 
 ### Wave 3 — Native `Frame.exe` Core Interaction, Picking, Gizmo & Multi-View Parity
-- [ ] **W3.1 — `Ctrl+A` Performance in Large/Test Scene (`Frame.exe`)**
-  - Profile and eliminate the stall on `Ctrl+A` in the 500k test scene (and regular scenes): check `setSelection`, Objects Browser rebuild/scroll, `readSelectedCoords`, `boundsFlashOverlay`, `gizmo.buildDrawList`, and GPU selection flag upload. Target `< 50 ms` interactive response on 500k objects!
-- [ ] **W3.2 — `Make Editable` (`C`) Two-Stage In-Place Conversion (`Frame.exe`)**
-  - Match HTML `me()` contract exactly:
-    - Pressing `C` on parametric solid (Cube, Sphere, Cylinder, Tube, Capsule, Cone, etc.) converts **in-place** (replacing the entity at the same hierarchy position/GUID/transform/material/selection, NOT spawning an extra duplicate!) into a `SplinePatch` with editable spline cage child.
-    - Pressing `C` again on `SplinePatch` converts **in-place** into an editable polygon `Mesh`.
-    - Single Undo cleanly restores the previous stage!
-- [ ] **W3.3 — Component Hover Highlight & Reliable Vertex Picking (`Frame.exe`)**
-  - Implement/fix live hover highlight in Vertex, Edge, and Polygon modes (matching exact HTML hover colors and visibility depth rules).
-  - Fix intermittent vertex picking ("выбор вертексов происходит через раз"): audit hit radius, depth occlusion check, VisBuf/component ID sync, click vs drag threshold, and screen coordinate offset in single/quad/detached views.
-- [ ] **W3.4 — Spline Tangent Drawing & Dragging Parity (`Frame.exe`)**
-  - Match HTML `FrameSpline` tangent visualization and interaction 1:1:
-    - Live tangent preview while clicking and dragging points in Spline Draw mode (symmetric/mirrored handles, exact handle line/dot colors, active point feedback).
-    - Existing spline handle display (show handles for selected vertices/segments just like HTML, proper colors/sizes, mirrored/broken `Ctrl`/`Shift` drag behavior).
-- [ ] **W3.5 — Orthographic Views LMB = Marquee Box Selection (`Frame.exe`)**
-  - In Top, Right, and Front orthographic views (both main and detached windows), when LMB drag does NOT hit an active gizmo or draggable spline control, start marquee box selection (NOT `activeCam.pan`!). Middle-drag remains pan, matching HTML 1:1.
-- [ ] **W3.6 — Gizmo Visible in ALL Views Simultaneously (`Frame.exe`)**
-  - In Quad view (and across detached views), render the active transform gizmo AND active component/helper overlays in **every visible pane** (not only `activePaneIdx`), with per-pane camera-facing reflection signs and proper pane clipping, matching HTML!
-- [ ] **W3.7 — Sunlight Origin `(0,0,0)`, Picking & Multi-View Visibility (HTML + EXE)**
-  - Ensure adding Sunlight / Infinite Light places it at world `(0, 0, 0)` (check both HTML `infinitePlacement()` and EXE `scene.createLight`).
-  - Render the Sunlight helper in ALL views (never hide when switching active view or in Quad view!).
-  - Make Sunlight reliably pickable/selectable by clicking its helper in Perspective and Orthographic views!
-- [ ] **W3.8 — Edge-On Disk Selection in Side Orthographic Views (HTML + EXE)**
-  - Fix selecting a flat Disk (or planar mesh) when viewed edge-on in side/front/right ortho views: supplement triangle VisBuf picking with thin-edge / silhouette / segment proximity picking so edge-on planar geometry is always selectable.
+- [x] **W3.1 — `Ctrl+A` Performance in Large/Test Scene (`Frame.exe`)**
+  - Replaced per-frame `selectedRoots()`/`selectedEntities()` copies and O(N*V) bounds loops in `native/src/ui/editor_ui.cpp` with zero-copy `selectedRootsCached()`, an O(N) oriented mesh AABB fast path for `roots.size() > 64`, and revision-keyed caches for `readSelectedCoords` and Attributes `multiMismatch`.
+  - Verified in `frame_tests.exe --suite=Wave3QaParityAndPerf` (`500k` objects: `setSelection+roots = 2.39 ms`, `readSelectedCoords cold = 32.61 ms`, `warm = 0.0006 ms`) and `Frame.exe --benchmark --ops --count=500000 --frames=20` (`Avg GPU 1.719 ms`, `Avg CPU submit 1.771 ms`, `NativeUI 0.056 ms`).
+- [x] **W3.2 — `Make Editable` (`C`) Two-Stage In-Place Conversion (`Frame.exe`)**
+  - Added `generateParamSolidCage` (`native/src/geometry/frame_parametric.cpp`) and updated `SceneStore::bakeGeneratorToEntities` (`native/src/scene/scene_store.cpp`) so Stage 1 converts parametric solids in-place (preserving GUID/slot/parent/transform/material, no duplicate) into `SplinePatch` + editable child `Spline` (preserving Tube's open hollow bore), Stage 2 converts `SplinePatch` in-place into polygon `Mesh` removing consumed spline children, and `ParamSpline` converts in-place into editable `Spline` with single-step Undo/Redo.
+  - Verified in `frame_tests.exe --suite=Wave3QaParityAndPerf` + live `Frame.exe --quad` visual screenshot (`Cube` SplinePatch + `Spline` child).
+- [x] **W3.3 — Component Hover Highlight & Reliable Vertex Picking (`Frame.exe`)**
+  - Implemented `pickMeshComponentScreen` (`native/src/app_frame/main.cpp`, 10.5 px vertex / 9.5 px edge / VisBuf+raycast polygon picking with geometric occlusion, capturing silhouette/corner vertices even over background pixels), live component & spline hover tracking across active/hovered panes, SplinePatch Polygon cell hover/picking via `resolveSplinePatchSurfaceOwner`, and exact HTML selection/hover colors (`#ff7a14`, `#65ed86`, `#38d9ff`).
+- [x] **W3.4 — Spline Tangent Drawing & Dragging Parity (`Frame.exe`)**
+  - Updated `native/src/app_frame/main.cpp` for live symmetric Bezier handle preview & pending outgoing handle storage during Spline Draw (including the 1st draft point), selective handle visibility (selected/active/hovered controls only), exact HTML spline colors (`#5ab1cf`, `#59d8ff`, `#ffc400`, `#ff4cff`, `#72ff85`, `#65ed86`, `#8affab`), direct handle drag in any view (mirrored by default, `Ctrl`/`Shift` break, 1 Undo, `Escape` revert), and first-press ortho spline vertex drag.
+- [x] **W3.5 — Orthographic Views LMB = Marquee Box Selection (`Frame.exe`)**
+  - Updated `native/src/app_frame/main.cpp` (both main and detached viewport windows) so uncaptured LMB drag in Top/Right/Front ortho views initiates marquee box selection from press origin (with `Shift`/`Ctrl` latching and helper/edge-on coverage), keeping MMB pan and matching HTML 1:1.
+- [x] **W3.6 — Gizmo Visible in ALL Views Simultaneously (`Frame.exe`)**
+  - Added `ui::MultiPaneOverlays` (`native/src/ui/editor_ui.hpp/.cpp`), `showHoverHighlight` (`native/src/editor/transform_gizmo.hpp/.cpp`), and multi-pane overlay/gizmo generation in `native/src/app_frame/main.cpp` for both main and detached Quad views with per-pane camera-facing reflection signs and pane clipping.
+  - Verified in `frame_tests.exe --suite=Wave3QaParityAndPerf` + visually confirmed across all 4 Quad panes in `Frame.exe --quad` screenshots (`models/car.hash` and `Sunlight + Cube`).
+- [x] **W3.7 — Sunlight Origin `(0,0,0)`, Picking & Multi-View Visibility (HTML + EXE)**
+  - **EXE:** Fixed `scene.createLight` origin to `(0, 0, 0)` with HTML `infinitePlacement()` direction (`command_bus.cpp`), aligned `collectGpuLights` `-localX` emission (`scene_store.cpp`), aligned directional helper arrow `+axX`, rendered helpers across all 4 panes, and added `TransformGizmo::pickSceneHelper` in main & detached viewports. Verified in `frame_tests.exe --suite=Wave3QaParityAndPerf` + `Frame.exe --quad` screenshot.
+  - **HTML:** Initialized `infinite` placement inside `add('infinite')`, added `scene.scale`/`scene.center` to `drawLightHelpers` cache key, forwarded wheel/nav/contextmenu through helper SVG, activated clicked pane & modifiers on helper click, and added `pickSceneHelper` in `selectElementNow`. Verified in `tests/wave3-parity-browser.mjs` (12/12 Sunlight checks PASS).
+- [x] **W3.8 — Edge-On Disk Selection in Side Orthographic Views (HTML + EXE)**
+  - **HTML:** Added oriented 8-corner `meshIsEdgeOn` screen-thickness test and `pickObjectLines(..., edgeOnOnly=true)` GPU fallback in `selectObjectAt` (`index.html`). Verified in `tests/wave3-parity-browser.mjs` (9/9 edge-on Disk/FlatSheet + 3D Cube background deselect checks PASS) and `tests/object-click-selection.mjs` (182/182 PASS).
+  - **EXE:** Added `pickEdgeOnOrWireMeshEntity` (with oriented 8-corner thin/edge-on test in surface modes and full wire edge picking in wire/isoparms modes) in main & detached Object click fallback + planar marquee coverage.
 - [x] **W3.9 — Objects Browser Empty-Space Click Deselect (`Frame.exe`)**
   - Implemented in `native/src/ui/editor_ui.cpp` (non-drag release `<= 3px` on empty Objects Browser area without Shift/Ctrl clears selection).
 

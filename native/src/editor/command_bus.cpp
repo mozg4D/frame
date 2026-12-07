@@ -803,8 +803,26 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = isPoint ? "PointLight" : "SunLight";
             d.kind = EntityKind::Light;
-            d.local = isPoint ? Mat4d::translation({3.0, 5.0, 3.0})
-                              : Mat4d::trs({0.0, 6.0, 0.0}, {0.0, -0.65, 0.85}, {1.0, 1.0, 1.0});
+            if (isPoint) {
+                d.local = Mat4d::translation({3.0, 5.0, 3.0});
+            } else {
+                // Canonical Frame HTML infinitePlacement(): origin strictly (0, 0, 0), emits along local +X!
+                u32 dirCount = 0u;
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    if (scene.kinds()[i] == EntityKind::Light) {
+                        const auto* lp = scene.lightParams(scene.entityIds()[i]);
+                        if (!lp || lp->kind == LightKind::Directional) ++dirCount;
+                    }
+                }
+                const Vec3d emitDir = normalize((dirCount & 1u) ? Vec3d{-0.7, -0.5, 0.4} : Vec3d{0.4, -0.65, -1.0});
+                const Vec3d axZ     = normalize(cross(emitDir, Vec3d{0.0, 1.0, 0.0}));
+                const Vec3d axY     = cross(axZ, emitDir);
+                Mat4d sunMat        = Mat4d::identity();
+                sunMat.m[0] = emitDir.x; sunMat.m[1] = emitDir.y; sunMat.m[2]  = emitDir.z;
+                sunMat.m[4] = axY.x;     sunMat.m[5] = axY.y;     sunMat.m[6]  = axY.z;
+                sunMat.m[8] = axZ.x;     sunMat.m[9] = axZ.y;     sunMat.m[10] = axZ.z;
+                d.local = sunMat;
+            }
             d.lightParams.kind      = isPoint ? LightKind::Point : LightKind::Directional;
             d.lightParams.intensity = static_cast<f32>(std::clamp(readDouble(args, "intensity", isPoint ? 28.0 : 2.8), 0.0, 1000.0));
             const EntityId lid = createSelectedEntityWithUndo(scene, d, "Create Light");

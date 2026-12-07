@@ -875,13 +875,21 @@ f64 numericWheelArrowStep(u32 fieldId, const SceneStore& scene, f64 curVal, f64 
 // Computes canonical selection frame (world * localPivot, supporting Symmetry occurrence & multi-selection),
 // reference frame (World I or Object parent rigid frame), and measurement basis (World I or Object polar basis).
 struct SelectionCoordContext {
-    std::vector<EntityId> roots;
+    const std::vector<EntityId>* rootsPtr = nullptr;
+    std::vector<EntityId>        fallbackRoots;
     Mat4d                 selFrame = Mat4d::identity();
     Mat4d                 refFrame = Mat4d::identity();
     Mat4d                 basis    = Mat4d::identity();
     bool                  symActive = false;
     Mat4d                 symSourceToOcc = Mat4d::identity();
     Mat4d                 symOccToSource = Mat4d::identity();
+    bool                  hasWorldBounds = false;
+    Vec3d                 worldMin{};
+    Vec3d                 worldMax{};
+
+    std::span<const EntityId> rootsSpan() const {
+        return rootsPtr ? std::span<const EntityId>(*rootsPtr) : std::span<const EntityId>(fallbackRoots);
+    }
 };
 
 bool measureRootsBoundsInBasis(const SceneStore& scene,
@@ -911,6 +919,83 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
         worldMax = std::max({worldMax, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
         anyPt = true;
     };
+    auto pushMeshAabb = [&](const Mat4d& dispW, const Aabb3f& b) {
+        if (b.min.x > b.max.x) return;
+        const Vec3d c{0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y), 0.5 * (b.min.z + b.max.z)};
+        const Vec3d e{0.5 * (b.max.x - b.min.x), 0.5 * (b.max.y - b.min.y), 0.5 * (b.max.z - b.min.z)};
+        restMax = std::max({restMax,
+                            static_cast<f64>(std::max(std::abs(b.min.x), std::abs(b.max.x))),
+                            static_cast<f64>(std::max(std::abs(b.min.y), std::abs(b.max.y))),
+                            static_cast<f64>(std::max(std::abs(b.min.z), std::abs(b.max.z)))});
+        const Vec3d wc = dispW.transformPoint(c);
+        const Vec3d wx{dispW.m[0], dispW.m[1], dispW.m[2]};
+        const Vec3d wy{dispW.m[4], dispW.m[5], dispW.m[6]};
+        const Vec3d wz{dispW.m[8], dispW.m[9], dispW.m[10]};
+        const f64 pcx = dot(wc, axX), pcy = dot(wc, axY), pcz = dot(wc, axZ);
+        const f64 rx = std::abs(dot(wx, axX)) * e.x + std::abs(dot(wy, axX)) * e.y + std::abs(dot(wz, axX)) * e.z;
+        const f64 ry = std::abs(dot(wx, axY)) * e.x + std::abs(dot(wy, axY)) * e.y + std::abs(dot(wz, axY)) * e.z;
+        const f64 rz = std::abs(dot(wx, axZ)) * e.x + std::abs(dot(wy, axZ)) * e.y + std::abs(dot(wz, axZ)) * e.z;
+        mn.x = std::min(mn.x, pcx - rx); mx.x = std::max(mx.x, pcx + rx);
+        mn.y = std::min(mn.y, pcy - ry); mx.y = std::max(mx.y, pcy + ry);
+        mn.z = std::min(mn.z, pcz - rz); mx.z = std::max(mx.z, pcz + rz);
+        const f64 wex = std::abs(wx.x) * e.x + std::abs(wy.x) * e.y + std::abs(wz.x) * e.z;
+        const f64 wey = std::abs(wx.y) * e.x + std::abs(wy.y) * e.y + std::abs(wz.y) * e.z;
+        const f64 wez = std::abs(wx.z) * e.x + std::abs(wy.z) * e.y + std::abs(wz.z) * e.z;
+        worldMax = std::max({worldMax, std::abs(wc.x) + wex, std::abs(wc.y) + wey, std::abs(wc.z) + wez});
+        anyPt = true;
+    };
+
+    // Fast O(N) path for large multi-selections (e.g. Ctrl+A on 500k objects):
+    // zero unordered_sets, zero subtreeOf() allocations, zero per-vertex mesh loops!
+    if (roots.size() > 64u && !scene.hasActiveGenerators()) {
+        const u32 n = scene.count();
+        const auto& worlds  = scene.worldTransforms();
+        const auto& mIdxs   = scene.meshIndices();
+        const auto& spheres = scene.localSpheres();
+        const auto& flags   = scene.flags();
+        const auto& parents = scene.parentSlots();
+        const bool allSel   = (scene.selectedCount() == n);
+
+        auto measureSlot = [&](u32 slot) {
+            const Mat4d& w = worlds[slot];
+            const u32 mIdx = mIdxs[slot];
+            if (mIdx < meshes.size() && meshes[mIdx].bounds.min.x <= meshes[mIdx].bounds.max.x) {
+                pushMeshAabb(w, meshes[mIdx].bounds);
+            } else if (spheres[slot].r > 0.0f) {
+                const auto& ls = spheres[slot];
+                const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
+                const f64 r = static_cast<f64>(ls.r) * w.maxAxisScale();
+                const f64 pcx = dot(wc, axX), pcy = dot(wc, axY), pcz = dot(wc, axZ);
+                mn.x = std::min(mn.x, pcx - r); mx.x = std::max(mx.x, pcx + r);
+                mn.y = std::min(mn.y, pcy - r); mx.y = std::max(mx.y, pcy + r);
+                mn.z = std::min(mn.z, pcz - r); mx.z = std::max(mx.z, pcz + r);
+                worldMax = std::max({worldMax, std::abs(wc.x) + r, std::abs(wc.y) + r, std::abs(wc.z) + r});
+                anyPt = true;
+            }
+        };
+
+        if (allSel) {
+            for (u32 slot = 0; slot < n; ++slot) measureSlot(slot);
+        } else {
+            for (u32 slot = 0; slot < n; ++slot) {
+                bool included = (flags[slot] & kEntitySelected) != 0u;
+                if (!included) {
+                    u32 p = parents[slot];
+                    u32 guard = 0u;
+                    while (p != kInvalidU32 && p < n && guard++ < 64u) {
+                        if (flags[p] & kEntitySelected) { included = true; break; }
+                        p = parents[p];
+                    }
+                }
+                if (included) measureSlot(slot);
+            }
+        }
+        if (!anyPt) return false;
+        outMin = mn; outMax = mx;
+        if (outRestMaxAbs)  *outRestMaxAbs  = restMax;
+        if (outWorldMaxAbs) *outWorldMaxAbs = worldMax;
+        return true;
+    }
 
     if (roots.size() == 1 && compSel &&
         (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty())) {
@@ -1030,13 +1115,18 @@ bool buildSelectionCoordContext(const SceneStore& scene,
                                 std::span<const CanonicalMesh> meshes,
                                 const mesh_edit::ComponentSelection* compSel,
                                 SelectionCoordContext& out) {
-    out.roots = scene.selectedRoots();
-    if (out.roots.empty()) {
+    const auto& cachedRoots = scene.selectedRootsCached();
+    if (!cachedRoots.empty()) {
+        out.rootsPtr = &cachedRoots;
+    } else {
+        out.rootsPtr = nullptr;
+        out.fallbackRoots.clear();
         const EntityId sel = scene.selectedEntity();
         if (!sel.isValid() || !scene.isAlive(sel)) return false;
-        out.roots.push_back(sel);
+        out.fallbackRoots.push_back(sel);
     }
-    const EntityId lead = out.roots[0];
+    const auto roots = out.rootsSpan();
+    const EntityId lead = roots[0];
     if (!lead.isValid() || !scene.isAlive(lead)) return false;
     const u32 leadSlot = scene.toDense(lead);
 
@@ -1057,21 +1147,25 @@ bool buildSelectionCoordContext(const SceneStore& scene,
         leadFrame = Mat4d::mulAffine(out.symSourceToOcc, leadFrame);
     }
 
-    const bool hasComp = (out.roots.size() == 1 && compSel &&
+    const bool hasComp = (roots.size() == 1 && compSel &&
                           (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()));
-    if (out.roots.size() == 1 && !hasComp) {
+    out.hasWorldBounds = false;
+    if (roots.size() == 1 && !hasComp) {
         out.selFrame = leadFrame;
     } else {
         Vec3d wMn{}, wMx{};
         Vec3d center{};
-        if (measureRootsBoundsInBasis(scene, out.roots, Mat4d::identity(), false, Mat4d::identity(), meshes, compSel, wMn, wMx)) {
+        if (measureRootsBoundsInBasis(scene, roots, Mat4d::identity(), false, Mat4d::identity(), meshes, compSel, wMn, wMx)) {
             center = (wMn + wMx) * 0.5;
+            out.hasWorldBounds = true;
+            out.worldMin = wMn;
+            out.worldMax = wMx;
         } else {
-            for (EntityId rid : out.roots) {
+            for (EntityId rid : roots) {
                 const u32 rs = scene.toDense(rid);
                 center = center + Mat4d::mulAffine(scene.worldTransforms()[rs], scene.localPivots()[rs]).translationVec();
             }
-            center = center * (1.0 / static_cast<f64>(out.roots.size()));
+            center = center * (1.0 / static_cast<f64>(roots.size()));
         }
         out.selFrame = (space == editor::CoordSpace::World) ? Mat4d::identity() : Mat4d::polarDecomposeBasis(leadFrame);
         out.selFrame.m[12] = center.x;
@@ -1108,7 +1202,7 @@ bool measureSelectedTrueSizeMeters(const SceneStore& scene,
     SelectionCoordContext ctx{};
     if (!buildSelectionCoordContext(scene, space, meshes, compSel, ctx)) return false;
     Vec3d mn{}, mx{};
-    if (!measureRootsBoundsInBasis(scene, ctx.roots, ctx.basis, ctx.symActive, ctx.symSourceToOcc,
+    if (!measureRootsBoundsInBasis(scene, ctx.rootsSpan(), ctx.basis, ctx.symActive, ctx.symSourceToOcc,
                                    meshes, compSel, mn, mx, outRestMaxAbs, outWorldMaxAbs)) {
         return false;
     }
@@ -1161,7 +1255,7 @@ void EditorUi::ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus
 
 void EditorUi::readSelectedCoords(const SceneStore& scene,
                                   editor::CoordSpace space,
-                                  bool /*pivotEdit*/,
+                                  bool pivotEdit,
                                   Vec3d& outPos,
                                   Vec3d& outRotDeg,
                                   Vec3d& outSize,
@@ -1170,6 +1264,33 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
     outPos    = {0.0, 0.0, 0.0};
     outRotDeg = {0.0, 0.0, 0.0};
     outSize   = {0.0, 0.0, 0.0};
+
+    // Fast revision-keyed cache: avoids recomputing 500k selection bounds every frame!
+    const bool hasCompSel = compSel && (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty());
+    u64 compHash = 0ull;
+    if (hasCompSel) {
+        compHash = (static_cast<u64>(compSel->meshIndex) << 40) ^
+                   (static_cast<u64>(compSel->vertices.size()) << 24) ^
+                   (static_cast<u64>(compSel->edges.size()) << 12) ^
+                   static_cast<u64>(compSel->faces.size());
+        if (!compSel->vertices.empty()) compHash ^= static_cast<u64>(compSel->vertices.front()) * 2654435761ull;
+        if (!compSel->faces.empty())    compHash ^= static_cast<u64>(compSel->faces.front()) * 40503ull;
+    }
+    const u64 selRev    = scene.selectionRevision();
+    const u64 structRev = scene.structureRevision();
+    const u64 transRev  = scene.transformRevision();
+    const u8  spU8      = static_cast<u8>(space);
+    const u8  unU8      = static_cast<u8>(displayUnit_);
+    if (!hasCompSel && coordCacheValid_ &&
+        coordCacheSelRev_ == selRev && coordCacheStructRev_ == structRev &&
+        coordCacheTransRev_ == transRev && coordCacheSpace_ == spU8 &&
+        coordCachePivot_ == pivotEdit && coordCacheUnit_ == unU8 &&
+        coordCacheCompHash_ == compHash) {
+        outPos    = coordCachePos_;
+        outRotDeg = coordCacheRot_;
+        outSize   = coordCacheSize_;
+        return;
+    }
 
     SelectionCoordContext ctx{};
     if (!buildSelectionCoordContext(scene, space, meshes, compSel, ctx)) return;
@@ -1181,7 +1302,11 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
 
     Vec3d sizeM{};
     Vec3d mn{}, mx{};
-    if (measureRootsBoundsInBasis(scene, ctx.roots, ctx.basis, ctx.symActive, ctx.symSourceToOcc, meshes, compSel, mn, mx)) {
+    if (space == editor::CoordSpace::World && ctx.hasWorldBounds) {
+        sizeM = {std::max(0.0, ctx.worldMax.x - ctx.worldMin.x),
+                 std::max(0.0, ctx.worldMax.y - ctx.worldMin.y),
+                 std::max(0.0, ctx.worldMax.z - ctx.worldMin.z)};
+    } else if (measureRootsBoundsInBasis(scene, ctx.rootsSpan(), ctx.basis, ctx.symActive, ctx.symSourceToOcc, meshes, compSel, mn, mx)) {
         sizeM = {std::max(0.0, mx.x - mn.x), std::max(0.0, mx.y - mn.y), std::max(0.0, mx.z - mn.z)};
     } else {
         sizeM = ctx.selFrame.columnLengths();
@@ -1204,6 +1329,20 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
         clampDisplayZero(sizeM.y, szScaleRef) * uScale,
         clampDisplayZero(sizeM.z, szScaleRef) * uScale
     };
+
+    if (!hasCompSel) {
+        coordCacheValid_     = true;
+        coordCacheSelRev_    = selRev;
+        coordCacheStructRev_ = structRev;
+        coordCacheTransRev_  = transRev;
+        coordCacheSpace_     = spU8;
+        coordCachePivot_     = pivotEdit;
+        coordCacheUnit_      = unU8;
+        coordCacheCompHash_  = compHash;
+        coordCachePos_       = outPos;
+        coordCacheRot_       = outRotDeg;
+        coordCacheSize_      = outSize;
+    }
 }
 
 void EditorUi::applyCoordField(SceneStore& scene,
@@ -1260,7 +1399,7 @@ void EditorUi::applyCoordField(SceneStore& scene,
         Vec3d curSizeM{};
         f64 restMax = 0.0, worldMax = 0.0;
         Vec3d mn{}, mx{};
-        if (measureRootsBoundsInBasis(scene, ctx.roots, ctx.basis, ctx.symActive, ctx.symSourceToOcc,
+        if (measureRootsBoundsInBasis(scene, ctx.rootsSpan(), ctx.basis, ctx.symActive, ctx.symSourceToOcc,
                                       meshes, compSel, mn, mx, &restMax, &worldMax)) {
             curSizeM = {std::max(0.0, mx.x - mn.x), std::max(0.0, mx.y - mn.y), std::max(0.0, mx.z - mn.z)};
         } else {
@@ -1287,9 +1426,10 @@ void EditorUi::applyCoordField(SceneStore& scene,
     const Vec3d effectiveStretchPivot = ctx.symActive ? ctx.symOccToSource.transformPoint(pivotW) : pivotW;
     const Vec3d effectiveStretchAxis  = ctx.symActive ? normalize(ctx.symOccToSource.transformVector(stretchAxis)) : stretchAxis;
 
+    const auto applyRoots = ctx.rootsSpan();
     TransformDeltaEntry entry{};
-    entry.items.reserve(ctx.roots.size());
-    for (EntityId rid : ctx.roots) {
+    entry.items.reserve(applyRoots.size());
+    for (EntityId rid : applyRoots) {
         if (!scene.isAlive(rid)) continue;
         const u32 sl = scene.toDense(rid);
         const Mat4d beforeLocal = scene.localTransforms()[sl];
@@ -2169,7 +2309,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                         bool showMarqueeRect,
                                         Vec4f marqueeRectPx,
                                         std::span<CanonicalMesh> meshes,
-                                        const mesh_edit::ComponentSelection* compSel) {
+                                        const mesh_edit::ComponentSelection* compSel,
+                                        const MultiPaneOverlays* multiPane) {
     EditorHostEvent hostEvent = EditorHostEvent::None;
     (void)cullStats; (void)profiler; (void)adapterName;
     const f32 sc = std::clamp(state.effUiScale, 0.5f, 3.0f);
@@ -2240,7 +2381,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         scrubEntity_       = scene.selectedEntity();
         scrubAffectsPivot_ = gizmo.pivotEdit();
         scrubBeforeRoots_.clear();
-        for (EntityId rid : scene.selectedRoots()) {
+        for (EntityId rid : scene.selectedRootsCached()) {
             if (!scene.isAlive(rid)) continue;
             const u32 sl = scene.toDense(rid);
             scrubBeforeRoots_.push_back({rid, scene.localTransforms()[sl], scene.localPivots()[sl]});
@@ -3121,10 +3262,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         uiRenderer.pushRect({vpRect.x, midY, vpRect.z, midY + 1.0f}, vpRect, palette::kBgBlack);
     }
 
-    const Vec4f activeClip = (state.activePaneClipPx.z > state.activePaneClipPx.x) ? state.activePaneClipPx : vpRect;
-    if (!componentOverlay.empty())         emitDrawList(uiRenderer, componentOverlay, activeClip);
-    if (!state.boundsFlashOverlay.empty()) emitDrawList(uiRenderer, state.boundsFlashOverlay, vpRect);
-    if (!gizmoDrawList.empty())            emitDrawList(uiRenderer, gizmoDrawList, activeClip);
+    if (multiPane && multiPane->paneCount > 0u) {
+        const u32 pc = std::min<u32>(multiPane->paneCount, 4u);
+        for (u32 pi = 0u; pi < pc; ++pi) {
+            const Vec4f pClip = (multiPane->paneClips[pi].z > multiPane->paneClips[pi].x) ? multiPane->paneClips[pi] : vpRect;
+            if (!multiPane->paneOverlays[pi].empty()) emitDrawList(uiRenderer, multiPane->paneOverlays[pi], pClip);
+        }
+        if (!state.boundsFlashOverlay.empty()) emitDrawList(uiRenderer, state.boundsFlashOverlay, vpRect);
+        for (u32 pi = 0u; pi < pc; ++pi) {
+            const Vec4f pClip = (multiPane->paneClips[pi].z > multiPane->paneClips[pi].x) ? multiPane->paneClips[pi] : vpRect;
+            if (!multiPane->paneGizmos[pi].empty()) emitDrawList(uiRenderer, multiPane->paneGizmos[pi], pClip);
+        }
+    } else {
+        const Vec4f activeClip = (state.activePaneClipPx.z > state.activePaneClipPx.x) ? state.activePaneClipPx : vpRect;
+        if (!componentOverlay.empty())         emitDrawList(uiRenderer, componentOverlay, activeClip);
+        if (!state.boundsFlashOverlay.empty()) emitDrawList(uiRenderer, state.boundsFlashOverlay, vpRect);
+        if (!gizmoDrawList.empty())            emitDrawList(uiRenderer, gizmoDrawList, activeClip);
+    }
 
     // Passive-view Ctrl+Vertex-insert preview dot/crosshair (clipped to hovered pane, works in any passive Quad pane!)
     if (state.hasPassiveVertexPreview) {
@@ -3839,28 +3993,40 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
                 const EntityId sel = scene.selectedEntity();
                 bool multiMismatch = false;
-                if (sel.isValid() && scene.isAlive(sel) && selectedTagKind_ == SelectedTagKind::None) {
-                    const auto& allSel = scene.selectedEntities();
-                    if (allSel.size() > 1u) {
-                        const EntityKind k0 = scene.kinds()[scene.toDense(sel)];
-                        for (EntityId eid : allSel) {
-                            if (!eid.isValid() || !scene.isAlive(eid)) continue;
-                            if (scene.kinds()[scene.toDense(eid)] != k0) { multiMismatch = true; break; }
+                if (sel.isValid() && scene.isAlive(sel) && selectedTagKind_ == SelectedTagKind::None && scene.selectedCount() > 1u) {
+                    const u64 selRev    = scene.selectionRevision();
+                    const u64 structRev = scene.structureRevision();
+                    if (!multiMismatchValid_ || multiMismatchSelRev_ != selRev || multiMismatchStructRev_ != structRev) {
+                        bool mismatch = false;
+                        const u32 selSlot = scene.toDense(sel);
+                        const EntityKind k0 = scene.kinds()[selSlot];
+                        const auto& flags = scene.flags();
+                        const auto& kinds = scene.kinds();
+                        const auto& eids  = scene.entityIds();
+                        const u32 n = scene.count();
+                        for (u32 si = 0; si < n; ++si) {
+                            if ((flags[si] & kEntitySelected) == 0u || si == selSlot) continue;
+                            if (kinds[si] != k0) { mismatch = true; break; }
                             if (k0 == EntityKind::ParamSolid) {
                                 const auto* a = scene.paramSolidDesc(sel);
-                                const auto* b = scene.paramSolidDesc(eid);
-                                if (!a || !b || a->shape != b->shape) { multiMismatch = true; break; }
+                                const auto* b = scene.paramSolidDesc(eids[si]);
+                                if (!a || !b || a->shape != b->shape) { mismatch = true; break; }
                             } else if (k0 == EntityKind::ParamSpline) {
                                 const auto* a = scene.paramSplineDesc(sel);
-                                const auto* b = scene.paramSplineDesc(eid);
-                                if (!a || !b || a->shape != b->shape) { multiMismatch = true; break; }
+                                const auto* b = scene.paramSplineDesc(eids[si]);
+                                if (!a || !b || a->shape != b->shape) { mismatch = true; break; }
                             } else if (k0 == EntityKind::StockAsset) {
                                 const auto* a = scene.stockAssetParams(sel);
-                                const auto* b = scene.stockAssetParams(eid);
-                                if (!a || !b || a->kind != b->kind) { multiMismatch = true; break; }
+                                const auto* b = scene.stockAssetParams(eids[si]);
+                                if (!a || !b || a->kind != b->kind) { mismatch = true; break; }
                             }
                         }
+                        multiMismatchValid_     = true;
+                        multiMismatchSelRev_    = selRev;
+                        multiMismatchStructRev_ = structRev;
+                        multiMismatchCached_    = mismatch;
                     }
+                    multiMismatch = multiMismatchCached_;
                 }
                 if (sel.isValid() && scene.isAlive(sel) && !multiMismatch) {
                     const u32 slot = scene.toDense(sel);
@@ -8408,7 +8574,8 @@ void EditorUi::emitViewportOverlays(UiRenderer& uiRenderer,
                                     Vec4f marqueeRectPx,
                                     std::string_view topLeftBadge,
                                     f32 uiScale,
-                                    const editor::GizmoDrawList* boundsFlashOverlay) {
+                                    const editor::GizmoDrawList* boundsFlashOverlay,
+                                    const MultiPaneOverlays* multiPane) {
     const f32 sc = std::max(uiScale, 0.5f);
     if (quadView) {
         const f32 midX = std::round((vpRect.x + vpRect.z) * 0.5f);
@@ -8416,10 +8583,23 @@ void EditorUi::emitViewportOverlays(UiRenderer& uiRenderer,
         uiRenderer.pushRect({midX, vpRect.y, midX + 1.0f, vpRect.w}, vpRect, palette::kBgBlack);
         uiRenderer.pushRect({vpRect.x, midY, vpRect.z, midY + 1.0f}, vpRect, palette::kBgBlack);
     }
-    const Vec4f clip = (activeClip.z > activeClip.x) ? activeClip : vpRect;
-    if (!componentOverlay.empty()) emitDrawList(uiRenderer, componentOverlay, clip);
-    if (boundsFlashOverlay && !boundsFlashOverlay->empty()) emitDrawList(uiRenderer, *boundsFlashOverlay, vpRect);
-    if (!gizmoDrawList.empty())    emitDrawList(uiRenderer, gizmoDrawList, clip);
+    if (multiPane && multiPane->paneCount > 0u) {
+        const u32 pc = std::min<u32>(multiPane->paneCount, 4u);
+        for (u32 pi = 0u; pi < pc; ++pi) {
+            const Vec4f pClip = (multiPane->paneClips[pi].z > multiPane->paneClips[pi].x) ? multiPane->paneClips[pi] : vpRect;
+            if (!multiPane->paneOverlays[pi].empty()) emitDrawList(uiRenderer, multiPane->paneOverlays[pi], pClip);
+        }
+        if (boundsFlashOverlay && !boundsFlashOverlay->empty()) emitDrawList(uiRenderer, *boundsFlashOverlay, vpRect);
+        for (u32 pi = 0u; pi < pc; ++pi) {
+            const Vec4f pClip = (multiPane->paneClips[pi].z > multiPane->paneClips[pi].x) ? multiPane->paneClips[pi] : vpRect;
+            if (!multiPane->paneGizmos[pi].empty()) emitDrawList(uiRenderer, multiPane->paneGizmos[pi], pClip);
+        }
+    } else {
+        const Vec4f clip = (activeClip.z > activeClip.x) ? activeClip : vpRect;
+        if (!componentOverlay.empty()) emitDrawList(uiRenderer, componentOverlay, clip);
+        if (boundsFlashOverlay && !boundsFlashOverlay->empty()) emitDrawList(uiRenderer, *boundsFlashOverlay, vpRect);
+        if (!gizmoDrawList.empty())    emitDrawList(uiRenderer, gizmoDrawList, clip);
+    }
     if (showMarqueeRect) {
         const Vec4f mr{
             std::min(marqueeRectPx.x, marqueeRectPx.z),
