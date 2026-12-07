@@ -265,8 +265,9 @@ bool computeComponentFrame(const CanonicalMesh& mesh,
 
 void recomputeCreaseNormalsPreservingUvs(CanonicalMesh& mesh) {
     const size_t triCount = mesh.indices.size() / 3;
+    const bool hadAuthoredUv = mesh.hasAuthoredUv;
     std::vector<Vec2f> cornerUvs;
-    if (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size() && triCount > 0) {
+    if (mesh.uvs.size() == mesh.positions.size() && triCount > 0) {
         cornerUvs.resize(triCount * 3);
         for (size_t c = 0; c < triCount * 3; ++c) {
             cornerUvs[c] = mesh.uvs[mesh.indices[c]];
@@ -284,6 +285,7 @@ void recomputeCreaseNormalsPreservingUvs(CanonicalMesh& mesh) {
     mesh.uvs.clear();
     mesh.vertexEdgeFlags.clear();
     mesh.computeCreaseNormals(cornerUvs);
+    mesh.hasAuthoredUv = hadAuthoredUv;
     mesh.recomputeBounds();
 }
 
@@ -842,7 +844,8 @@ u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge) {
 
     // Collect directed half-edges on open boundary (edges with exactly 1 incident triangle!)
     std::unordered_map<EdgeKey, u32, EdgeKeyHash> edgeTriCount;
-    struct DirEdge { u32 from, to; };
+    std::unordered_map<EdgeKey, u32, EdgeKeyHash> edgeIncidentTri;
+    struct DirEdge { u32 from, to; u32 tri; };
     std::vector<DirEdge> allHalfEdges;
     allHalfEdges.reserve(triCount * 3);
     for (size_t t = 0; t < triCount; ++t) {
@@ -853,8 +856,10 @@ u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge) {
         };
         for (int e = 0; e < 3; ++e) {
             const u32 u = lv[e], v = lv[(e + 1) % 3];
-            ++edgeTriCount[EdgeKey::make(u, v)];
-            allHalfEdges.push_back({u, v});
+            const EdgeKey ek = EdgeKey::make(u, v);
+            ++edgeTriCount[ek];
+            edgeIncidentTri[ek] = static_cast<u32>(t);
+            allHalfEdges.push_back({u, v, static_cast<u32>(t)});
         }
     }
 
@@ -925,6 +930,26 @@ u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge) {
     const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
     const bool hasUv = (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size());
 
+    // Inherit dominant material slot from boundary faces surrounding the hole (prefer seed edge on ties).
+    u16 defaultCapMat = 0u;
+    std::unordered_map<EdgeKey, u16, EdgeKeyHash> boundaryEdgeMat;
+    if (hasTriMats) {
+        std::unordered_map<u16, u32> matCounts;
+        u32 bestCount = 0u;
+        if (auto sit = edgeIncidentTri.find(boundaryEdge); sit != edgeIncidentTri.end() && sit->second < mesh.triMaterialIds.size()) {
+            defaultCapMat = mesh.triMaterialIds[sit->second];
+        }
+        for (size_t i = 0; i < loop.size(); ++i) {
+            const EdgeKey ek = EdgeKey::make(loop[i], loop[(i + 1) % loop.size()]);
+            if (auto it = edgeIncidentTri.find(ek); it != edgeIncidentTri.end() && it->second < mesh.triMaterialIds.size()) {
+                const u16 m = mesh.triMaterialIds[it->second];
+                boundaryEdgeMat[ek] = m;
+                const u32 c = ++matCounts[m];
+                if (c > bestCount) { bestCount = c; defaultCapMat = m; }
+            }
+        }
+    }
+
     std::vector<u32> aliasForLoop(loop.size());
     for (size_t i = 0; i < loop.size(); ++i) {
         const u32 lv = loop[i];
@@ -939,13 +964,23 @@ u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge) {
     const bool flipCap = (triN.x * capN.x + triN.y * capN.y + triN.z * capN.z) < 0.0;
 
     for (size_t t = 0; t + 2 < outT.size(); t += 3) {
+        const u32 l0 = loop[outT[t + 0]];
+        const u32 l1 = loop[outT[t + (flipCap ? 2 : 1)]];
+        const u32 l2 = loop[outT[t + (flipCap ? 1 : 2)]];
         const u32 i0 = aliasForLoop[outT[t + 0]];
         const u32 i1 = aliasForLoop[outT[t + (flipCap ? 2 : 1)]];
         const u32 i2 = aliasForLoop[outT[t + (flipCap ? 1 : 2)]];
         mesh.indices.push_back(i0);
         mesh.indices.push_back(i1);
         mesh.indices.push_back(i2);
-        if (hasTriMats) mesh.triMaterialIds.push_back(0u);
+        if (hasTriMats) {
+            u16 capMat = defaultCapMat;
+            const EdgeKey triEdges[3] = {EdgeKey::make(l0, l1), EdgeKey::make(l1, l2), EdgeKey::make(l2, l0)};
+            for (const EdgeKey& ek : triEdges) {
+                if (auto it = boundaryEdgeMat.find(ek); it != boundaryEdgeMat.end()) { capMat = it->second; break; }
+            }
+            mesh.triMaterialIds.push_back(capMat);
+        }
     }
     (void)hasUv;
     recomputeCreaseNormalsPreservingUvs(mesh);
@@ -959,9 +994,6 @@ u32 bridgeEdges(CanonicalMesh& mesh, EdgeKey edgeA, EdgeKey edgeB) {
         edgeB.a >= topo.logicalVertexCount() || edgeB.b >= topo.logicalVertexCount()) {
         return 0;
     }
-
-    // Reject shared vertex overlap
-    if (edgeA.a == edgeB.a || edgeA.a == edgeB.b || edgeA.b == edgeB.a || edgeA.b == edgeB.b) return 0;
 
     // Require BOTH edges to be true boundary edges (exactly 1 incident face each!)
     const auto itA = std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), edgeA);
@@ -991,6 +1023,24 @@ u32 bridgeEdges(CanonicalMesh& mesh, EdgeKey edgeA, EdgeKey edgeB) {
     u32 bU = edgeB.a, bV = edgeB.b;
     if (!findHalfEdge(incA[0], edgeA, aU, aV) || !findHalfEdge(incB[0], edgeB, bU, bV)) return 0;
 
+    const size_t triCount = mesh.indices.size() / 3;
+    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
+    const u16 bridgeMat = (hasTriMats && incA[0] < mesh.triMaterialIds.size()) ? mesh.triMaterialIds[incA[0]] : 0u;
+
+    // Adjoining boundary edges sharing 1 vertex -> emit 1 coherent triangle!
+    const bool shareVert = (edgeA.a == edgeB.a || edgeA.a == edgeB.b || edgeA.b == edgeB.a || edgeA.b == edgeB.b);
+    if (shareVert) {
+        const u32 third = (bU == aU || bU == aV) ? bV : bU;
+        if (third == aU || third == aV) return 0;
+        const u32 va0 = topo.logicalToAliases[aV][0];
+        const u32 va1 = topo.logicalToAliases[aU][0];
+        const u32 vt  = topo.logicalToAliases[third][0];
+        mesh.indices.push_back(va0); mesh.indices.push_back(va1); mesh.indices.push_back(vt);
+        if (hasTriMats) mesh.triMaterialIds.push_back(bridgeMat);
+        recomputeCreaseNormalsPreservingUvs(mesh);
+        return 1u;
+    }
+
     // Incident face A runs aU -> aV; bridge must run opposite: aV -> aU.
     // Incident face B runs bU -> bV; bridge must run opposite: bV -> bU.
     // So the coherent quad loop is (aV -> aU -> bV -> bU), connecting aU-bV and aV-bU!
@@ -1008,13 +1058,11 @@ u32 bridgeEdges(CanonicalMesh& mesh, EdgeKey edgeA, EdgeKey edgeB) {
         std::swap(vb0, vb1);
     }
 
-    const size_t triCount = mesh.indices.size() / 3;
-    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
     mesh.indices.push_back(va0); mesh.indices.push_back(va1); mesh.indices.push_back(vb0);
     mesh.indices.push_back(va0); mesh.indices.push_back(vb0); mesh.indices.push_back(vb1);
     if (hasTriMats) {
-        mesh.triMaterialIds.push_back(0u);
-        mesh.triMaterialIds.push_back(0u);
+        mesh.triMaterialIds.push_back(bridgeMat);
+        mesh.triMaterialIds.push_back(bridgeMat);
     }
     recomputeCreaseNormalsPreservingUvs(mesh);
     return 2u;

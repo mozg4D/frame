@@ -2270,8 +2270,13 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
 
     // Only apply Ctrl copy / Shift extrude on non-handle, non-pivot-edit drags!
     if (!pivotEdit_ && !sel.activeHandle.isValid()) {
-        if (!sel.segments.empty() && (ctrlAction || shiftAction)) {
-            // Frame contract: edge Ctrl or Shift extrudes selected segments into quad cells!
+        if (!sel.segments.empty() && ctrlAction) {
+            // Frame contract: spline segment Ctrl+drag copies selected segments!
+            if (spline_edit::duplicateSplineSelection(sd->cage, sel) > 0) {
+                topoMutated = true;
+            }
+        } else if (!sel.segments.empty() && shiftAction) {
+            // Frame contract: spline segment Shift+drag extrudes selected segments into quad cells!
             auto frontier = spline_edit::extrudeSplineSegments(sd->cage, sel.segments, {0.0, 0.0, 0.0});
             if (!frontier.empty()) {
                 sel.clear();

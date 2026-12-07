@@ -28,6 +28,7 @@ struct BoxStyle {
     f32     minHeightDip = -1.0f;
     f32     widthPct     = -1.0f;
     f32     heightPct    = -1.0f;
+    f32     flexBasisDip = -1.0f; // >=0 sets explicit YGNodeStyleSetFlexBasis (use 0 for equal 1fr columns!)
     f32     flexGrow     = 0.0f;
     f32     flexShrink   = 1.0f;
     f32     padX         = 0.0f;

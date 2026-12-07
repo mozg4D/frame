@@ -249,6 +249,8 @@ enum class EditorHostEvent : u32 {
     DetachHelp,
     ToggleUvWindow,
     ToggleUvProjectionMode,
+    DropOpenFiles,
+    DropMergeFiles,
 };
 
 enum class StandaloneToolKind : u8 {
@@ -282,6 +284,7 @@ struct EditorUiState {
     bool                       vsync           = true;
     bool                       hasDetached     = false;
     bool                       uvWindowOpen    = false;
+    bool                       sceneControlWindowOpen = false;
     bool                       uvProjectionMode = false;
     bool                       softSelection       = false;
     f32                        softSelRadius       = 0.5f;
@@ -488,6 +491,9 @@ public:
     bool isDocVisible() const      { return showDoc_; }
     bool isHelpVisible() const     { return showHelp_; }
     bool isSceneControlVisible() const { return showSceneControl_; }
+    void openDropFilesMenu(f32 xPx, f32 yPx);
+    gpu::CursorKind desiredCursor() const { return desiredCursor_; }
+    gpu::CursorKind desiredStandaloneCursor() const { return desiredStandaloneCursor_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
@@ -909,6 +915,9 @@ private:
     MaterialRecord enumScrubBeforeMat_{};
     bool           suppressNextEnumClick_   = false;
     editor::PluginHost* pluginHost_   = nullptr;
+    bool           browserDropValid_        = false;
+    gpu::CursorKind desiredCursor_           = gpu::CursorKind::Arrow;
+    gpu::CursorKind desiredStandaloneCursor_ = gpu::CursorKind::Arrow;
 };
 
 } // namespace frame::ui

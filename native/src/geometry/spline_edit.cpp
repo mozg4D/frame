@@ -1848,7 +1848,8 @@ u32 splineLineCut(SplineCageData& cage,
                   Vec3d cutA,
                   Vec3d cutB,
                   Vec3d viewDir,
-                  std::span<const u32> allowedSegments) {
+                  std::span<const u32> allowedSegments,
+                  bool allowCellBridges) {
     const Vec3d cutDir = cutB - cutA;
     const f64 cutLen = length(cutDir);
     if (cutLen < 1e-6 || length(viewDir) < 1e-6) return 0;
@@ -1925,10 +1926,9 @@ u32 splineLineCut(SplineCageData& cage,
             }
         }
     }
-    // Edge-restricted cuts refine only those edges. A surface cut may connect
-    // two hits only through the same filled cell, never across holes or between
-    // unrelated contours.
-    if (!allowedSegments.empty()) return static_cast<u32>(newVerts.size());
+    // Edge-restricted cuts and standalone splines refine only intersected segments.
+    // A SplinePatch surface cut may connect two hits only through the same filled cell.
+    if (!allowCellBridges || !allowedSegments.empty()) return static_cast<u32>(newVerts.size());
     for (size_t i = 0; i + 1 < newVerts.size(); ++i) {
         SplineSegment bridge{};
         bridge.a  = newVerts[i];

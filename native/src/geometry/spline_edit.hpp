@@ -200,12 +200,13 @@ u32 bevelSplineVertices(SplineCageData& cage,
                         std::span<const u32> vertIndices,
                         f64 radius);
 
-// Projected Spline Line Cut: splits intersected cubic segments via exact de Casteljau & joins cut points inside cells.
+// Projected Spline Line Cut: splits intersected cubic segments via exact de Casteljau & optionally joins cut points inside patch cells.
 u32 splineLineCut(SplineCageData& cage,
                   Vec3d cutA,
                   Vec3d cutB,
                   Vec3d viewDir,
-                  std::span<const u32> allowedSegments = {});
+                  std::span<const u32> allowedSegments = {},
+                  bool allowCellBridges = true);
 
 // Frame Toggle Border contract: sets `boundary = true` on all `segIndices` if any is unmarked, otherwise clears all.
 bool toggleBorderOnSegments(SplineCageData& cage, std::span<const u32> segIndices);

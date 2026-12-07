@@ -308,7 +308,7 @@ html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-en
   <div class="help-card">
     <div class="help-body">
       <strong>For people</strong>
-      <p id="frame-help-people">Unsure how to use a tool? Ask AI. Try asking Codex, “Help me model a phone stand in the Frame window I have open.” If you’ve already started a model, save it and tell Codex where to find it.</p>
+      <p id="frame-help-people">Unsure how to use a tool? Ask AI. Try asking your AI assistant, “Help me model a phone stand in the Frame window I have open.” If you’ve already started a model, save it and tell your AI assistant where to find it.</p>
       <strong>For AI assistants</strong>
       <p id="frame-help-ai">Start with <code>app.describe</code> and <code>scene.inspect</code>. Give each parallel task its own project file (<code>.hash</code>) and link parts with <strong>Instance → File</strong>. Save to share progress. Use <code>scene.file.wait</code> for updates. On conflict, keep the draft and review <code>scene.file.changes</code>.</p>
     </div>
@@ -351,13 +351,7 @@ function screenToUV(clientX,clientY){
   return [view.cx+(x-w*0.5)/s,view.cy+(y-h*0.5)/s];
 }
 function updateHUD(){
-  if(!state){hud.textContent='Waiting for UV data…';return;}
-  const parts=[state.name||'UV'];
-  if(state.kind==='spline_patch')parts.push((state.cells?.length||0)+' patches');
-  else parts.push(Math.floor((state.triangles?.length||0)/6)+' tris');
-  if(state.textureWidth&&state.textureHeight)parts.push(state.textureWidth+'×'+state.textureHeight);
-  if(pointerUV)parts.push('U '+pointerUV[0].toFixed(4)+'  V '+pointerUV[1].toFixed(4));
-  hud.textContent=parts.join('  ·  ');
+  if(hud)hud.textContent='';
 }
 function draw(){
   const w=canvas.width,h=canvas.height,dpr=Math.max(1,window.devicePixelRatio||1);
@@ -17881,7 +17875,7 @@ let creating=Promise.resolve();
     cataloguePending=(async()=>{const response=await fetch(frameResourceURL(new URL('plugins/index.json',location.href)));if(!response.ok)throw Error('Plugin catalogue HTTP '+response.status);const paths=await response.json();if(!Array.isArray(paths)||paths.length>256||new Set(paths).size!==paths.length||paths.some(path=>typeof path!=='string'||!/^([a-z0-9][a-z0-9-]*)\/plugin\.json$/.test(path)))throw Error('Invalid plugin catalogue');return installed=(await Promise.all(paths.map(async path=>{try{return await discover(path.split('/')[0]);}catch(error){errors.set(path,error.message);return null;}}))).filter(Boolean);})();
     cataloguePending.catch(()=>cataloguePending=null);return cataloguePending;
   }
-  const pluginIconBytes=new Map(),pluginButtons=new Map();
+  const pluginIconBytes=new Map(),pluginButtons=new Map(),visiblePluginIds=new Set(['atomic']);
   let iconCataloguePending=null;
   function readPluginIcon(url,background=false){
     if(pluginIconBytes.has(url))return pluginIconBytes.get(url);
@@ -17910,6 +17904,7 @@ let creating=Promise.resolve();
     if(panelPending)return background?panelPending:panelPending.catch(()=>show(false));
     const task=(async()=>{
       let rows;try{rows=await iconCatalogue(background);}catch(error){if(background)throw error;rows=(await catalogue()).map(e=>({id:e.manifest.id,name:e.manifest.name,icon:e.icon}));}
+      rows=rows.filter(row=>visiblePluginIds.has(row.id));
       const tiles=await Promise.all(rows.map(async row=>{
         if(pluginButtons.has(row.id))return pluginButtons.get(row.id);
         try{
@@ -18065,7 +18060,7 @@ let creating=Promise.resolve();
 const FrameSceneControl=(()=>{
  const panels=new Set(),mounted=new Map(),geometry=createFrameDocumentationGeometry('frame-control-window-v1'),inline=!!globalThis.frameHTMLPlayer;
  let child=inline?window:null,activeDocument=null,navigationOwners=0;
- const instruction='Scene Control runs AI-written code that can extend any part of Frame: add interfaces, tools, custom objects and behavior. Tell Codex what you want and ask it to use Scene Control.';
+ const instruction='Scene Control runs AI-written code that can extend any part of Frame: add interfaces, tools, custom objects and behavior. Tell your AI assistant what you want and ask it to use Scene Control.';
  const report=error=>console.error('Scene Control panel failed',error);
  function release(slot){slot.live=false;if(slot.ownsNavigation)navigationOwners--;try{slot.dispose?.();}catch(error){report(error);}slot.root.remove();}
  function clear(){for(const slot of mounted.values())release(slot);mounted.clear();activeDocument=null;}
@@ -23321,7 +23316,7 @@ window.FrameSpline=(()=>{
     const welded=structuredClone(n.splineData);K().weldSplineVertices(welded,target,id);cellCache.delete(n.splineData);n.splineData=welded;
     if(edit?.hash===n.nativeHash)edit.selection=new Set([target]);return true;
   }
-  function connected(x,y,operation='replace',hit=undefined){const h=hit===undefined?window.frameEngine.hitSpline(x,y,false,false,true):hit,owner=h&&frameNodeByHash(h.hash);if(!owner)return false;if(!isEditable(owner)||!['vertex','edge','polygon'].includes(canvas.dataset.elementMode)){selectRow(owner.id);return true;}const d=owner.splineData,vertices=new Set(),segments=new Set(),adj=new Map();for(const e of Object.values(d.segments)){for(const v of [e.a,e.b]){if(!adj.has(v))adj.set(v,[]);adj.get(v).push(e);}}let seed=h.vertex;if(h.cell){const edge=componentEdges(d,[h.cell]).values().next().value;seed=d.segments[edge]?.a;}if(h.handle?.startsWith('free:'))seed=h.handle.match(/^free:(.+):(in|out)$/)[1];else if(h.handle){const [,id,side]=h.handle.match(/^h:(.+):(h[ab])$/);seed=d.segments[id][side==='ha'?'a':'b'];}if(!seed&&h.segment)seed=d.segments[h.segment].a;if(!seed)return false;if(!isActive(owner))selectRow(node(owner.parent)?.type==='spline_patch'?owner.parent:owner.id);const queue=[seed];vertices.add(seed);for(let i=0;i<queue.length;i++)for(const e of adj.get(queue[i])||[]){segments.add(e.id);for(const v of [e.a,e.b])if(!vertices.has(v)){vertices.add(v);queue.push(v);}}const hits=canvas.dataset.elementMode==='edge'?segments:canvas.dataset.elementMode==='polygon'?new Set(cells(d).flatMap((c,i)=>c.loops.some(l=>l.some(r=>segments.has(r.edge)))?['cell:'+i]:[])):vertices;edit={hash:owner.nativeHash,selection:frameMergeSelection(edit?.hash===owner.nativeHash?edit.selection:[],hits,operation)};selectionArea='viewport';refresh();canvas.dataset.connected=JSON.stringify({hit:true,count:edit.selection.size,spline:true});return true;}
+  function connected(x,y,operation='replace',hit=undefined,fallbackToSelection=false){const h=hit===undefined?window.frameEngine.hitSpline(x,y,false,false,true):hit;let owner=h&&frameNodeByHash(h.hash);const mode=canvas.dataset.elementMode;const seeds=[];if(owner){if(!isEditable(owner)||!['vertex','edge','polygon'].includes(mode)){selectRow(owner.id);return true;}const d=owner.splineData;let seed=h.vertex;if(h.cell){const edge=componentEdges(d,[h.cell]).values().next().value;seed=d.segments[edge]?.a;}if(h.handle?.startsWith('free:'))seed=h.handle.match(/^free:(.+):(in|out)$/)[1];else if(h.handle){const [,id,side]=h.handle.match(/^h:(.+):(h[ab])$/);seed=d.segments[id][side==='ha'?'a':'b'];}if(!seed&&h.segment)seed=d.segments[h.segment].a;if(seed)seeds.push(seed);}else if(fallbackToSelection&&['vertex','edge','polygon'].includes(mode)){const active=editable();if(active?.splineData){const keys=selection(active.nativeHash);if(keys.size){owner=active;const d=owner.splineData;for(const k of keys){if(d.vertices[k])seeds.push(k);else if(d.segments[k])seeds.push(d.segments[k].a);else if(k.startsWith('cell:')){const edge=componentEdges(d,[k]).values().next().value;if(d.segments[edge])seeds.push(d.segments[edge].a);}else if(k.startsWith('free:'))seeds.push(k.match(/^free:(.+):(in|out)$/)[1]);else if(k.startsWith('h:')){const [,id,side]=k.match(/^h:(.+):(h[ab])$/);if(d.segments[id])seeds.push(d.segments[id][side==='ha'?'a':'b']);}}}}}if(!owner||!seeds.length)return false;const d=owner.splineData,vertices=new Set(),segments=new Set(),adj=new Map();for(const e of Object.values(d.segments)){for(const v of [e.a,e.b]){if(!adj.has(v))adj.set(v,[]);adj.get(v).push(e);}}if(!isActive(owner))selectRow(node(owner.parent)?.type==='spline_patch'?owner.parent:owner.id);const queue=[];for(const s of seeds)if(d.vertices[s]&&!vertices.has(s)){vertices.add(s);queue.push(s);}if(!queue.length)return false;for(let i=0;i<queue.length;i++)for(const e of adj.get(queue[i])||[]){segments.add(e.id);for(const v of [e.a,e.b])if(!vertices.has(v)){vertices.add(v);queue.push(v);}}const hits=mode==='edge'?segments:mode==='polygon'?new Set(cells(d).flatMap((c,i)=>c.loops.some(l=>l.some(r=>segments.has(r.edge)))?['cell:'+i]:[])):vertices;edit={hash:owner.nativeHash,selection:frameMergeSelection(edit?.hash===owner.nativeHash?edit.selection:[],hits,operation)};selectionArea='viewport';refresh();canvas.dataset.connected=JSON.stringify({hit:true,count:edit.selection.size,spline:true});return true;}
   function finishTopology(t){if(!t.capEdges||canvas.dataset.elementMode!=='polygon')return;cellCache.delete(t.n.splineData);const keys=new Set(cells(t.n.splineData).flatMap((c,i)=>c.loops.every(l=>l.every(r=>t.capEdges.has(r.edge)))?['cell:'+i]:[])),row=edits.get(t.n.nativeHash);if(row)row.selection=keys;if(edit?.hash===t.n.nativeHash)edit.selection=keys;}
   function finishTransform(t,accept,operation=null){if(!accept&&t.localSurface)window.frameEngine?.clearPatchPreview(t.localSurface.base);if(t.items){transformEdit=null;for(const row of t.items){if(accept){finishTopology(row);FrameMorph.afterEdit(row.n);} else row.n.splineData=row.originalData;}if(accept)checkpoint(t.before);request();refresh();return;}transformEdit=null;if(accept){finishTopology(t);if(operation==='move')weldSingle(t.n,t.plan,t.data);FrameMorph.afterEdit(t.n);checkpoint(t.before);}else{edit.selection=new Set(t.originalSelection);t.n.splineData=t.originalData||t.data;if(t.topology)window.frameEngine.setSplineDisplay(t.n.nativeHash,t.n.splineData,false).then(refresh);else preview(t.n,t.plan.segments);}request();refresh();}
   function refresh(){return frameReadHierarchy(()=>{if(edit)edits.set(edit.hash,edit);for(const [hash]of edits){const owner=frameNodeByHash(hash);if(!isEditable(owner)||!isActive(owner))edits.delete(hash);}window.frameEngine?.refreshSplineSelection?.(edit?.hash,selection(),edits);FrameMorph.selectionChanged();});}
@@ -23357,7 +23352,7 @@ if(drawing){let target=node(drawing.id);const draft=drawing.draft,before=snapsho
   function prepareDragTopology(g,kind){
     if(g.topology||g.plan.handles.length||g.plan.free.length)return;const d=g.n.splineData,base=g.data,K0=K(),keys=selection(),edges=componentEdges(base,keys),vertices=new Set(g.plan.vertices);if(!edges.size){for(const [id,e]of Object.entries(base.segments))if(vertices.has(e.a)&&vertices.has(e.b))edges.add(id);}const inferredCells=kind==='extrude'?cells(base).flatMap((c,i)=>c.loops.every(l=>l.every(r=>edges.has(r.edge)))?['cell:'+i]:[]):[],map=new Map(),created=[],edgeCopies=new Map();
     if(vertices.size===1&&!edges.size)return;
-    if(canvas.dataset.elementMode==='vertex'&&vertices.size===2&&edges.size===1)kind='extrude';
+    if(canvas.dataset.elementMode==='vertex'&&vertices.size===2&&edges.size===1&&kind!=='copy')kind='extrude';
     if(edges.size){for(const id of edges){const e=base.segments[id];vertices.add(e.a);vertices.add(e.b);}for(const v of vertices){map.set(v,K0.addSplineVertex(d,base.vertices[v].slice()));if(base.freeHandles[v])d.freeHandles[map.get(v)]=structuredClone(base.freeHandles[v]);}
       for(const id of edges){const q=K0.addSplineSequence(d);const e=base.segments[id],copy=K0.addSplineSegment(d,q,map.get(e.a),map.get(e.b),e.ha.slice(),e.hb.slice());Object.assign(d.segments[copy],{soft:e.soft,boundary:e.boundary,approximation:structuredClone(e.approximation)});created.push(copy);edgeCopies.set(id,copy);}
       const remaining=new Set(created);while(remaining.size){const seed=remaining.values().next().value,group=[seed],vs=new Set([d.segments[seed].a,d.segments[seed].b]);remaining.delete(seed);for(let changed=true;changed;){changed=false;for(const id of remaining){const e=d.segments[id];if(vs.has(e.a)||vs.has(e.b)){group.push(id);vs.add(e.a);vs.add(e.b);remaining.delete(id);changed=true;}}}K0.setSegmentsAsSequence(d,group);}if(kind==='extrude'){const cells=FrameSpline.cells(base),chosen=new Set([...keys,...inferredCells].filter(k=>k.startsWith('cell:')).map(k=>+k.slice(5))),perimeter=new Map();if(chosen.size)for(const i of chosen)for(const loop of cells[i].loops)for(const r of loop){const old=perimeter.get(r.edge);perimeter.set(r.edge,{ref:r,count:(old?.count||0)+1});}else for(const id of edges)perimeter.set(id,{ref:{edge:id,reversed:false},count:1});const borderVertices=new Set();for(const {ref,count}of perimeter.values()){const e=d.segments[ref.edge];if(count===1){if(chosen.size){e.boundary=false;d.segments[edgeCopies.get(ref.edge)].boundary=false;}borderVertices.add(e.a);borderVertices.add(e.b);}else delete d.segments[ref.edge];}for(const v of borderVertices)K0.addSplineSegment(d,K0.addSplineSequence(d),v,map.get(v));const usedVertices=new Set(Object.values(d.segments).flatMap(e=>[e.a,e.b]));for(const v of vertices)if(!usedVertices.has(v)){delete d.vertices[v];delete d.freeHandles[v];}K0.deleteSplineElements(d,{});g.capEdges=chosen.size?new Set(created):null;}
@@ -23366,7 +23361,7 @@ if(drawing){let target=node(drawing.id);const draft=drawing.draft,before=snapsho
     }else return;window.frameEngine.noteSplineTopology(g.n.nativeHash,edgeCopies);cellCache.delete(d);g.topology=true;g.data=structuredClone(d);g.plan=editPlan(d,edit.selection);window.frameEngine.setSplineDisplay(g.n.nativeHash,d,false).then(refresh);
   }
   function prepareTransformTopology(t,kind){if(t.topology||t.plan.handles.length||t.plan.free.length)return;prepareDragTopology(t,kind);}
-  function move(e){if(drawDrag?.draft&&e.pointerId===drawDrag.id){const g=drawDrag,p=window.frameEngine.splinePlanePoint(e.clientX,e.clientY,null,false,g.point,g.draft.frame,true);if(p&&Math.hypot(e.clientX-g.x,e.clientY-g.y)>6){g.draft.out=p.map((x,k)=>(x-g.point[k])/handleScale);drawDraft();}return true;}if(drawDrag&&e.pointerId===drawDrag.id){const g=drawDrag;if(Math.hypot(e.clientX-g.x,e.clientY-g.y)>6){const p=window.frameEngine.splinePlanePoint(e.clientX,e.clientY,g.n.nativeHash,false,g.point,null,true);if(p){const out=p.map((x,k)=>(x-g.point[k])/handleScale),incoming=out.map(x=>-x),d=g.n.splineData;d.freeHandles[g.vertex]={in:incoming,out};if(g.segment){d.segments[g.segment].hb=incoming;d.segments[g.segment].soft=true;}window.frameEngine.setSplineDisplay(g.n.nativeHash,d,false);request();}}return true;}const g=edit?.drag;if(!g||e.pointerId!==g.id)return false;const distance=Math.hypot(e.clientX-g.x,e.clientY-g.y);if(distance<4&&!g.moved)return true;g.moved=true;if((g.ctrl||g.shift)&&FrameMorph.tagOf(g.n)?.params.mode!=='Solve'&&!g.plan.handles.length&&!g.plan.free.length)prepareDragTopology(g,g.ctrl&&canvas.dataset.elementMode!=='edge'?'copy':'extrude');const p=window.frameEngine.splinePlanePoint(e.clientX,e.clientY,edit.hash,false,g.start,null,!!(g.plan.handles.length||g.plan.free.length));if(!p)return true;const tangents=g.plan.handles.length||g.plan.free.length?tangentBase(g,!!(e.ctrlKey||e.metaKey||e.shiftKey)):g.data;const single=g.plan.vertices.size===1&&!g.plan.handles.length&&!g.plan.free.length,v=single?[...g.plan.vertices][0]:null,target=single?window.frameEngine.splineSnapPoint(e.clientX,e.clientY,g.n.nativeHash,g.data.vertices[v].map((x,k)=>x+p[k]-g.start[k]),g.plan.vertices):null,delta=target?target.map((x,k)=>x-g.data.vertices[v][k]):p.map((x,k)=>x-g.start[k]),d=g.n.splineData,{vertices,handles,segments}=g.plan;for(const v of vertices)d.vertices[v]=g.data.vertices[v].map((v,k)=>v+delta[k]);for(const [sid,side]of handles){const edge=d.segments[sid];edge[side]=g.data.segments[sid][side].map((v,k)=>v+delta[k]/handleScale);}for(const v of vertices)if(d.freeHandles[v])d.freeHandles[v]=structuredClone(g.data.freeHandles[v]);if(handles.length){for(const [id,side]of handles){const e=d.segments[id],v=side==='ha'?e.a:e.b;if(tangents.freeHandles[v])d.freeHandles[v]=structuredClone(tangents.freeHandles[v]);}const chosen=new Set(handles.map(([id,side])=>id+':'+side));for(const id of segments)for(const side of ['ha','hb'])if(!chosen.has(id+':'+side))d.segments[id][side]=tangents.segments[id][side].slice();if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey)coupleTangents(d,tangents,handles,segments);}for(const [v,side]of g.plan.free)d.freeHandles[v][side]=g.data.freeHandles[v][side].map((x,k)=>x+delta[k]/handleScale);coupleFreeTangents(d,tangents,g.plan.free,e.ctrlKey||e.metaKey||e.shiftKey,segments);preview(g.n,segments,new Set([...vertices,...g.plan.free.map(([v])=>v)]));return true;}
+  function move(e){if(drawDrag?.draft&&e.pointerId===drawDrag.id){const g=drawDrag,p=window.frameEngine.splinePlanePoint(e.clientX,e.clientY,null,false,g.point,g.draft.frame,true);if(p&&Math.hypot(e.clientX-g.x,e.clientY-g.y)>6){g.draft.out=p.map((x,k)=>(x-g.point[k])/handleScale);drawDraft();}return true;}if(drawDrag&&e.pointerId===drawDrag.id){const g=drawDrag;if(Math.hypot(e.clientX-g.x,e.clientY-g.y)>6){const p=window.frameEngine.splinePlanePoint(e.clientX,e.clientY,g.n.nativeHash,false,g.point,null,true);if(p){const out=p.map((x,k)=>(x-g.point[k])/handleScale),incoming=out.map(x=>-x),d=g.n.splineData;d.freeHandles[g.vertex]={in:incoming,out};if(g.segment){d.segments[g.segment].hb=incoming;d.segments[g.segment].soft=true;}window.frameEngine.setSplineDisplay(g.n.nativeHash,d,false);request();}}return true;}const g=edit?.drag;if(!g||e.pointerId!==g.id)return false;const distance=Math.hypot(e.clientX-g.x,e.clientY-g.y);if(distance<4&&!g.moved)return true;g.moved=true;if((g.ctrl||g.shift)&&FrameMorph.tagOf(g.n)?.params.mode!=='Solve'&&!g.plan.handles.length&&!g.plan.free.length)prepareDragTopology(g,g.ctrl?'copy':'extrude');const p=window.frameEngine.splinePlanePoint(e.clientX,e.clientY,edit.hash,false,g.start,null,!!(g.plan.handles.length||g.plan.free.length));if(!p)return true;const tangents=g.plan.handles.length||g.plan.free.length?tangentBase(g,!!(e.ctrlKey||e.metaKey||e.shiftKey)):g.data;const single=g.plan.vertices.size===1&&!g.plan.handles.length&&!g.plan.free.length,v=single?[...g.plan.vertices][0]:null,target=single?window.frameEngine.splineSnapPoint(e.clientX,e.clientY,g.n.nativeHash,g.data.vertices[v].map((x,k)=>x+p[k]-g.start[k]),g.plan.vertices):null,delta=target?target.map((x,k)=>x-g.data.vertices[v][k]):p.map((x,k)=>x-g.start[k]),d=g.n.splineData,{vertices,handles,segments}=g.plan;for(const v of vertices)d.vertices[v]=g.data.vertices[v].map((v,k)=>v+delta[k]);for(const [sid,side]of handles){const edge=d.segments[sid];edge[side]=g.data.segments[sid][side].map((v,k)=>v+delta[k]/handleScale);}for(const v of vertices)if(d.freeHandles[v])d.freeHandles[v]=structuredClone(g.data.freeHandles[v]);if(handles.length){for(const [id,side]of handles){const e=d.segments[id],v=side==='ha'?e.a:e.b;if(tangents.freeHandles[v])d.freeHandles[v]=structuredClone(tangents.freeHandles[v]);}const chosen=new Set(handles.map(([id,side])=>id+':'+side));for(const id of segments)for(const side of ['ha','hb'])if(!chosen.has(id+':'+side))d.segments[id][side]=tangents.segments[id][side].slice();if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey)coupleTangents(d,tangents,handles,segments);}for(const [v,side]of g.plan.free)d.freeHandles[v][side]=g.data.freeHandles[v][side].map((x,k)=>x+delta[k]/handleScale);coupleFreeTangents(d,tangents,g.plan.free,e.ctrlKey||e.metaKey||e.shiftKey,segments);preview(g.n,segments,new Set([...vertices,...g.plan.free.map(([v])=>v)]));return true;}
   function up(e,cancel=false){if(box&&e.pointerId===box.id){boxTask=boxEnd(cancel).catch(fileOperationError).finally(()=>boxTask=null);return true;}if(pendingMove){FrameViewWindows.cancelFrame(moveFrame);const p=pendingMove;pendingMove=null;moveFrame=0;if(!cancel)move(p);}if(drawDrag?.draft&&e.pointerId===drawDrag.id){if(cancel){drawDrag.draft.point=null;drawDraft();}drawDrag=null;return true;}if(drawDrag&&e.pointerId===drawDrag.id){const g=drawDrag;drawDrag=null;if(drawing?.releasePending)stopDraw();if(cancel){const prior=FrameHash.openSnapshot(g.before).nodes.find(n=>n.id===g.n.id);if(prior)g.n.splineData=prior.splineData||K().createSplineData();else{stopDraw();restore(g.before);return true;}}else{FrameMorph.afterEdit(g.n);checkpoint(g.before);}request();return true;}const g=edit?.drag;if(!g||e.pointerId!==g.id)return false;edit.drag=null;if(cancel){edit.selection=new Set(g.original);g.n.splineData=g.originalData||g.data;if(g.topology)window.frameEngine.setSplineDisplay(g.n.nativeHash,g.n.splineData,false).then(refresh);else preview(g.n,g.plan.segments);}else{if(g.capEdges){finishTopology(g);refresh();}if(!g.moved){edit.selection=frameMergeSelection(g.original,[g.key],g.operation);refresh();}if(!g.topology)weldSingle(g.n,g.plan,g.data);FrameMorph.afterEdit(g.n);checkpoint(g.before);}request();return true;}
   function loopAt(x,y,apply=false){const h=window.frameEngine.hitSpline(x,y,false,false,true),n=h&&frameNodeByHash(h.hash),d=n?.splineData;if(!d||!isEditable(n)||!isActive(n)||!h.segment)return null;const star=new Map();for(const [id,e]of Object.entries(d.segments))for(const v of [e.a,e.b]){if(!star.has(v))star.set(v,[]);star.get(v).push(id);}const chosen=new Set([h.segment]),seed=d.segments[h.segment],outgoing=(id,v)=>{const e=d.segments[id],a=e.a===v?e.ha:e.hb;return Math.hypot(...a)>1e-12?a:d.vertices[e.a===v?e.b:e.a].map((x,k)=>x-d.vertices[v][k]);};for(const first of [seed.a,seed.b]){let vertex=first,edge=h.segment;while(true){const a=outgoing(edge,vertex),len=Math.hypot(...a),candidates=(star.get(vertex)||[]).filter(id=>id!==edge).map(id=>{const b=outgoing(id,vertex);return {id,score:a.reduce((sum,x,k)=>sum+x*b[k],0)/(len*Math.hypot(...b)||1)};}).sort((a,b)=>a.score-b.score),next=candidates[0];if(!next||candidates.length>1&&next.score>-.7071||chosen.has(next.id))break;chosen.add(next.id);const e=d.segments[next.id];vertex=e.a===vertex?e.b:e.a;edge=next.id;}}const vertices=new Set([...chosen].flatMap(id=>[d.segments[id].a,d.segments[id].b])),paths=[...chosen].map(id=>K().sampleSplineSegment(d,id).map(q=>window.frameEngine.projectSplinePoint(n.nativeHash,q.position,frameViewportAt(x,y)??+canvas.dataset.viewIndex)));if(apply){edit={hash:n.nativeHash,selection:canvas.dataset.elementMode==='vertex'?vertices:chosen};selectionArea='viewport';refresh();}return {hash:n.nativeHash,paths,edges:[...chosen],vertices:[...vertices]};}
   function borderTargets(){if(edit)edits.set(edit.hash,edit);return [...edits].flatMap(([hash,row])=>{const n=frameNodeByHash(hash),segments=n?.splineData?[...componentEdges(n.splineData,row.selection)]:[];return isActive(n)&&segments.length?[{n,segments}]:[];});}
@@ -23401,7 +23396,7 @@ if(drawing){let target=node(drawing.id);const draft=drawing.draft,before=snapsho
 
   function menuItems(vertices=tangentVertices()){const d=editable()?.splineData;if(!d||!vertices.length)return [];const stars=vertices.map(v=>tangentStar(d,v)),soft=stars.every(star=>star.length&&star.every(([e,k])=>Math.hypot(...e[k])>1e-12)),items=[[soft?'Hard':'Soft',()=>command(soft?'hard':'soft',vertices)]];const chosen=tangentVertices();if(chosen.some(v=>tangentStar(d,v).some(([e,k])=>Math.hypot(...e[k])>1e-12)))items.push(['Equal Tangents',()=>command('equal',chosen)]);return items;}
   const canvas=$('frame-engine-canvas');if(!globalThis.frameHTMLPlayer)canvas.addEventListener('pointerdown',e=>{window.frameEngine?.hoverSplineAt(-1,-1);if(down(e)){selectionArea='viewport';canvas.focus({preventScroll:true});e.preventDefault();e.stopImmediatePropagation();canvas.setPointerCapture(e.pointerId);}},true);if(!globalThis.frameHTMLPlayer)canvas.addEventListener('pointermove',e=>{if(box){boxMove(e);e.preventDefault();e.stopImmediatePropagation();return;}if(drawDrag||edit?.drag){pendingMove={pointerId:e.pointerId,clientX:e.clientX,clientY:e.clientY,ctrlKey:e.ctrlKey,metaKey:e.metaKey,shiftKey:e.shiftKey};if(!moveFrame)moveFrame=FrameViewWindows.frame(()=>{moveFrame=0;const p=pendingMove;pendingMove=null;if(p)move(p);});e.preventDefault();e.stopImmediatePropagation();}},true);for(const type of ['pointerup','pointercancel'])if(!globalThis.frameHTMLPlayer)canvas.addEventListener(type,e=>{if(up(e,type==='pointercancel')){e.preventDefault();e.stopImmediatePropagation();}},true);
-  if(!globalThis.frameHTMLPlayer)canvas.addEventListener('contextmenu',e=>{if(window.frameEngine?.navigationMenuSuppressed){e.preventDefault();e.stopImmediatePropagation();return;}if(drawing){stopDraw();e.preventDefault();e.stopImmediatePropagation();return;}selectionArea='viewport';const n=editable(),mode=canvas.dataset.elementMode,h=window.frameEngine.hitSpline(e.clientX,e.clientY,false,false,true),items=[];if(!n)return;if(isActive(n)){const key=h?.vertex||h?.handle;if(mode==='vertex'&&key&&h.hash===n.nativeHash&&!selection().has(key)){edit={hash:h.hash,selection:new Set([key])};refresh();}if(mode==='object')edit=null;let vertices=tangentVertices();if(mode==='object'||!vertices.length&&mode==='vertex')vertices=Object.keys(n.splineData.vertices);items.push(...menuItems(vertices));}if(mode==='edge'||mode==='polygon')items.push(['Toggle Border',()=>command('border'),borderTargets().length>0]);if(mode!=='object')items.push(['Line Cut',()=>window.frameEngine.polygonTool('lineCut')],['Select Connected',()=>window.frameEngine.selectConnected(e.clientX,e.clientY)],['Invert Selection (I)',()=>window.frameEngine.invertSelection().catch(fileOperationError)]);if(['vertex','edge'].includes(mode)&&Object.keys(n.splineData.segments).length)items.push(['Loop Selection',()=>window.frameEngine.polygonTool('loop')]);if(n){const vertices=[...selection()].filter(v=>n.splineData.vertices[v]),eligible=mode==='vertex'&&vertices.length>0&&vertices.length===selection().size&&vertices.every(v=>Object.values(n.splineData.segments).filter(s=>s.a===v||s.b===v).length===2);if(mode!=='vertex'||eligible)items.unshift(['Bevel',()=>FrameGeometry.bevelDialog(n),!!selection().size]);items.unshift(['Outline',()=>FrameGeometry.outlineDialog(),FrameGeometry.outlineSegments(n).length>0]);}if(items.length){e.preventDefault();e.stopImmediatePropagation();showMenu(e.clientX,e.clientY,items);}},true);
+  if(!globalThis.frameHTMLPlayer)canvas.addEventListener('contextmenu',e=>{if(window.frameEngine?.navigationMenuSuppressed){e.preventDefault();e.stopImmediatePropagation();return;}if(drawing){stopDraw();e.preventDefault();e.stopImmediatePropagation();return;}selectionArea='viewport';const n=editable(),mode=canvas.dataset.elementMode,h=window.frameEngine.hitSpline(e.clientX,e.clientY,false,false,true),items=[];if(!n)return;if(isActive(n)){const key=h?.vertex||h?.handle;if(mode==='vertex'&&key&&h.hash===n.nativeHash&&!selection().has(key)){edit={hash:h.hash,selection:new Set([key])};refresh();}if(mode==='object')edit=null;let vertices=tangentVertices();if(mode==='object'||!vertices.length&&mode==='vertex')vertices=Object.keys(n.splineData.vertices);items.push(...menuItems(vertices));}if(mode==='edge'||mode==='polygon')items.push(['Toggle Border',()=>command('border'),borderTargets().length>0]);if(mode!=='object')items.push(['Line Cut',()=>window.frameEngine.polygonTool('lineCut')],['Select Connected',()=>window.frameEngine.selectConnected(e.clientX,e.clientY,'replace',true)],['Invert Selection (I)',()=>window.frameEngine.invertSelection().catch(fileOperationError)]);if(['vertex','edge'].includes(mode)&&Object.keys(n.splineData.segments).length)items.push(['Loop Selection',()=>window.frameEngine.polygonTool('loop')]);if(n){const vertices=[...selection()].filter(v=>n.splineData.vertices[v]),eligible=mode==='vertex'&&vertices.length>0&&vertices.length===selection().size&&vertices.every(v=>Object.values(n.splineData.segments).filter(s=>s.a===v||s.b===v).length===2);if(mode!=='vertex'||eligible)items.unshift(['Bevel',()=>FrameGeometry.bevelDialog(n),!!selection().size]);items.unshift(['Outline',()=>FrameGeometry.outlineDialog(),FrameGeometry.outlineSegments(n).length>0]);}if(items.length){e.preventDefault();e.stopImmediatePropagation();showMenu(e.clientX,e.clientY,items);}},true);
   function clearHover(){if(hoverFrame)FrameViewWindows.cancelFrame(hoverFrame);hoverFrame=0;hoverPoint=null;pointerInside=false;window.frameEngine?.hoverSplineAt(-1,-1);}
   function currentHover(){return hoverPoint&&hoverPoint.doc===FrameViewWindows.inputDocument&&frameViewportAt(hoverPoint.x,hoverPoint.y,hoverPoint.doc)===hoverPoint.view;}
   FrameViewWindows.onDocument('pointermove',e=>{
@@ -35045,15 +35040,40 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     async function componentSeed(gpu,x,y){
       if(shadingMode==='off')return null;
-      gpu.featureRequested=true;gpu.surfaceRequested=isSurfaceShading(shadingMode);const started=performance.now();do{await draw(false);if(performance.now()-started>5000)throw Error('Component pick did not become ready');}while(gpu.featureRequested||gpu.surfaceRequested);if(!gpu.featureHover?.searchGroup)return null;const rect=canvas.getBoundingClientRect(),data=new ArrayBuffer(32);new Int32Array(data).set([Math.floor((x-rect.left)*gpu.width/rect.width),Math.floor((y-rect.top)*gpu.height/rect.height),1,elementIds[elementMode]]);new Float32Array(data).set([gpu.width/rect.width,gpu.height/rect.height,(x-rect.left)*gpu.width/rect.width,(y-rect.top)*gpu.height/rect.height],4);gpu.device.queue.writeBuffer(gpu.hoverPresentation.uniform,0,data);
-      const pooled=!gpu.seedReadBusy;if(pooled){gpu.seedReadBusy=true;gpu.seedRead??=makeGPUBuffer(gpu.device,{label:'component seed readback',size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});}const read=pooled?gpu.seedRead:makeGPUBuffer(gpu.device,{size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-      try{const e=gpu.device.createCommandEncoder(),p=e.beginComputePass();p.setPipeline(gpu.featureHover.search);p.setBindGroup(0,gpu.featureHover.searchGroup);p.dispatchWorkgroups(1);p.end();e.copyBufferToBuffer(gpu.hoverPresentation.winner,0,read,0,32);gpu.device.queue.submit([e.finish()]);await read.mapAsync(GPUMapMode.READ);const id=new Uint32Array(read.getMappedRange())[0];read.unmap();const draw=featureDrawGroups(gpu).find(d=>elementMode==='edge'?id>=d.edgeBase&&id<d.edgeBase+d.edgeCount:d.first&&id>=d.vertexBase&&id<d.vertexBase+d.mesh.vertexCount);return draw?{draw,id}:null;}finally{if(pooled)gpu.seedReadBusy=false;else releaseGPU(read);}
+      const run=async()=>{
+        if(shadingMode==='off'||renderer!==gpu||gpu.dead)return null;
+        gpu.featureRequested=true;gpu.surfaceRequested=isSurfaceShading(shadingMode);const started=performance.now();do{await draw(false);if(performance.now()-started>5000)throw Error('Component pick did not become ready');}while(gpu.featureRequested||gpu.surfaceRequested);if(!gpu.featureHover?.searchGroup)return null;const rect=canvas.getBoundingClientRect(),data=new ArrayBuffer(32);new Int32Array(data).set([Math.floor((x-rect.left)*gpu.width/rect.width),Math.floor((y-rect.top)*gpu.height/rect.height),1,elementIds[elementMode]]);new Float32Array(data).set([gpu.width/rect.width,gpu.height/rect.height,(x-rect.left)*gpu.width/rect.width,(y-rect.top)*gpu.height/rect.height],4);gpu.device.queue.writeBuffer(gpu.hoverPresentation.uniform,0,data);
+        const pooled=!gpu.seedReadBusy;if(pooled){gpu.seedReadBusy=true;gpu.seedRead??=makeGPUBuffer(gpu.device,{label:'component seed readback',size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});}const read=pooled?gpu.seedRead:makeGPUBuffer(gpu.device,{size:32,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        try{const e=gpu.device.createCommandEncoder(),p=e.beginComputePass();p.setPipeline(gpu.featureHover.search);p.setBindGroup(0,gpu.featureHover.searchGroup);p.dispatchWorkgroups(1);p.end();e.copyBufferToBuffer(gpu.hoverPresentation.winner,0,read,0,32);gpu.device.queue.submit([e.finish()]);await read.mapAsync(GPUMapMode.READ);const id=new Uint32Array(read.getMappedRange())[0];read.unmap();const draw=featureDrawGroups(gpu).find(d=>elementMode==='edge'?id>=d.edgeBase&&id<d.edgeBase+d.edgeCount:d.first&&id>=d.vertexBase&&id<d.vertexBase+d.mesh.vertexCount);return draw?{draw,id}:null;}finally{if(pooled)gpu.seedReadBusy=false;else releaseGPU(read);}
+      };
+      const task=(gpu.seedSerial||Promise.resolve()).catch(()=>{}).then(run);
+      gpu.seedSerial=task.catch(()=>{});
+      return task;
     }
 
-    function selectConnected(clientX,clientY,operation='replace'){const task=selectionPending.catch(()=>{}).then(()=>selectConnectedNow(clientX,clientY,operation));selectionPending=task.catch(editError);return task;}
-    async function selectConnectedNow(clientX,clientY,operation='replace'){await selectionQueue;await editSerial;if(frameReplicaViewportStale())return;const splineHit=elementMode==='polygon'?await pickSplineCell(clientX,clientY):hitSpline(clientX,clientY,false,false,true)||await pickSplineCell(clientX,clientY);if(FrameSpline.connected(clientX,clientY,operation,splineHit))return;if(scene?.meshes.some(m=>m.splineGenerated)&&await selectGeneratedAt(clientX,clientY,operation))return;if(!scene?.meshes.length)return;
-      let initialSeed=null,switchedOwner=false;
-      if(elementMode!=='object'){initialSeed=elementMode==='polygon'?null:await componentSeed(renderer,clientX,clientY);if(!initialSeed&&!await polygonHit(clientX,clientY)){if(!await selectObjectAt(clientX,clientY,'replace','switch')||!componentMeshes().length)return;switchedOwner=true;}}
+    function selectConnected(clientX,clientY,operation='replace',fallbackToSelection=false){const task=selectionPending.catch(()=>{}).then(()=>selectConnectedNow(clientX,clientY,operation,fallbackToSelection));selectionPending=task.catch(editError);return task;}
+    async function selectConnectedNow(clientX,clientY,operation='replace',fallbackToSelection=false){await selectionQueue;await editSerial;if(frameReplicaViewportStale())return;const splineHit=elementMode==='polygon'?await pickSplineCell(clientX,clientY):hitSpline(clientX,clientY,false,false,true)||await pickSplineCell(clientX,clientY);if(FrameSpline.connected(clientX,clientY,operation,splineHit,fallbackToSelection))return;if(scene?.meshes.some(m=>m.splineGenerated)&&await selectGeneratedAt(clientX,clientY,operation))return;if(!scene?.meshes.length)return;
+      let initialSeed=null,switchedOwner=false,selectedSeed=null;
+      if(elementMode!=='object'){
+        initialSeed=elementMode==='polygon'?null:await componentSeed(renderer,clientX,clientY);
+        if(!initialSeed&&!await polygonHit(clientX,clientY)){
+          if(fallbackToSelection&&componentMeshes().length){
+            for(const m of componentMeshes()){
+              if(elementMode==='polygon'){
+                const token=await capturePolygonSelection(m.hashId),set=token&&polygonSet(token);
+                if(set){try{const bits=new Uint32Array((await nativeReadGPU(renderer,set.resource,set.count)).buffer);for(let f=0;f<m.triangleCount;f++)if(bits[f>>5]>>(f&31)&1){selectedSeed={mesh:m,face:m.faceBase+f,vertex:0,byVertex:0};break;}}finally{polygonResources.delete(token);releaseGPU(set.resource);}}
+              }else{
+                const sel=await polygonSelection(m);
+                const v=elementMode==='edge'?(sel.edges.length?+sel.edges[0].split(':')[0]:sel.vertices[0]):sel.vertices[0];
+                if(v!==undefined)selectedSeed={mesh:m,face:m.faceBase,vertex:v,byVertex:1};
+              }
+              if(selectedSeed)break;
+            }
+          }
+          if(!selectedSeed&&(!await selectObjectAt(clientX,clientY,'replace','switch')||!componentMeshes().length))return;
+          if(!selectedSeed)switchedOwner=true;
+        }
+      }
       if(elementMode==='object')return selectObjectAt(clientX,clientY,operation);
       selectionScope='components';objectSelection=[];componentPivot=null;measurementCache=null;
       if(!scene||editDrag||editFinishing||undoBusy)return;
@@ -35063,10 +35083,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
         const valid=()=>generation===selectionGeneration&&scene===space;if(!valid())return;
         const gpu=renderer,device=gpu.device,previous=await captureSelectionBits(gpu,elementMode,operation);clearBoxSelection(gpu);selectedMeshes=[];const pick=createRayPick(gpu,space,ray),read=pick.read;
         try{
-          const seed=elementMode==='polygon'?null:(switchedOwner?await componentSeed(gpu,clientX,clientY):initialSeed),encoder=device.createCommandEncoder();for(const mesh of space.meshes)encoder.clearBuffer(mesh.connected.flags);
-          if(elementMode==='polygon'||!seed)pick.encode(encoder,true);else{device.queue.writeBuffer(pick.closest,0,new Uint32Array([0,seed?seed.draw.mesh.faceBase:0xffffffff,seed&&elementMode==='vertex'?seed.id-seed.draw.vertexBase:0,1]));if(seed&&elementMode==='edge')encoder.copyBufferToBuffer(seed.draw.part.lines,(seed.id-seed.draw.edgeBase)*8,pick.closest,8,4);}encoder.copyBufferToBuffer(pick.closest,0,read,0,16);device.queue.submit([encoder.finish()]);await read.mapAsync(GPUMapMode.READ);
+          const seed=selectedSeed?null:(elementMode==='polygon'?null:(switchedOwner?await componentSeed(gpu,clientX,clientY):initialSeed)),encoder=device.createCommandEncoder();for(const mesh of space.meshes)encoder.clearBuffer(mesh.connected.flags);
+          if(selectedSeed){device.queue.writeBuffer(pick.closest,0,new Uint32Array([0,selectedSeed.face,selectedSeed.vertex,selectedSeed.byVertex]));}
+          else if(elementMode==='polygon'||!seed)pick.encode(encoder,true);else{device.queue.writeBuffer(pick.closest,0,new Uint32Array([0,seed?seed.draw.mesh.faceBase:0xffffffff,seed&&elementMode==='vertex'?seed.id-seed.draw.vertexBase:0,1]));if(seed&&elementMode==='edge')encoder.copyBufferToBuffer(seed.draw.part.lines,(seed.id-seed.draw.edgeBase)*8,pick.closest,8,4);}encoder.copyBufferToBuffer(pick.closest,0,read,0,16);device.queue.submit([encoder.finish()]);await read.mapAsync(GPUMapMode.READ);
           const face=new Uint32Array(read.getMappedRange())[1];read.unmap();if(!valid())return;
-          const mesh=space.meshes.find(m=>face>=m.faceBase&&face<m.faceBase+m.triangleCount);
+          const mesh=selectedSeed?selectedSeed.mesh:space.meshes.find(m=>face>=m.faceBase&&face<m.faceBase+m.triangleCount);
           const result=mesh?await traverseConnected(gpu,mesh,pick,valid):{count:0,waves:0,hit:false};
           if(!valid())return;selectedMesh=result.hit?mesh:null;selectedMeshes=selectedMesh?[selectedMesh]:[];selectionBox=selectedMesh?await readBounds(selectedMesh,true):null;await selectionFromFlags(gpu,elementMode);await mergeSelectionBits(gpu,previous,operation);gpu.boxSelection.connected=true;await draw();await device.queue.onSubmittedWorkDone();
           canvas.dataset.connected=JSON.stringify({...result,vertices:result.count,count:gpu.boxSelection?.counts.reduce((a,b)=>a+b,0)||0,mode:elementMode,object:mesh?space.meshes.indexOf(mesh):-1,totalMs:performance.now()-requested});
@@ -36033,7 +36054,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     function applyGizmoEvent(g,event){
       if(gizmoSession!==g)return;g.event=event;if(g.copyPromise&&!g.copyReady)return;if(!g.moved&&Math.hypot(event.clientX-g.startX,event.clientY-g.startY)<6)return;if(!g.moved){g.moved=true;pathTracerPreemptForInput();}if(g.ctrl&&g.scope==='objects'&&!g.editPivot&&!g.copyPromise){g.copyPromise=duplicateGizmoObjects(g).then(()=>{g.copyReady=true;applyGizmoEvent(g,g.event);}).catch(error=>{g.copyError=error;editError(error);});return;}if(pivotKey)pivotKey.gesture=true;g.delta=gizmoMatrix(g,event);
-      if(g.scope==='spline'&&!g.editPivot){g.spline.independent=g.ctrl||g.shift;if((g.ctrl||g.shift)&&FrameMorph.tagOf(g.spline.n)?.params.mode!=='Solve')FrameSpline.prepareTransformTopology(g.spline,g.ctrl&&elementMode!=='edge'?'copy':'extrude');}if(g.scope==='plugin'){if(g.editPivot){g.plugin.pivot?.(g.delta);componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}else{g.plugin.apply(g.delta,g.ctrl);componentPivot=FM.mul(g.delta,g.frame);}}else if(g.scope==='motion'){applyMotionDelta(g.delta,g.motion);}else if(g.editPivot&&g.scope==='spline'){componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}else if(g.scope==='spline'){FrameSpline.applyTransform(g.spline,FM.mul(FM.inv(objectWorld(g.spline.n.nativeHash)),FM.mul(g.delta,objectWorld(g.spline.n.nativeHash))));componentPivot=FM.mul(g.delta,g.frame);draw(false);}else if(g.scope==='mapping')applyProjectionDelta(g.delta,g);else if(g.scope==='objects')applyObjectDelta(g.delta,g.before,g.roots,g.editPivot,g.occurrence);
+      if(g.scope==='spline'&&!g.editPivot){g.spline.independent=g.ctrl||g.shift;if((g.ctrl||g.shift)&&FrameMorph.tagOf(g.spline.n)?.params.mode!=='Solve')FrameSpline.prepareTransformTopology(g.spline,g.ctrl?'copy':'extrude');}if(g.scope==='plugin'){if(g.editPivot){g.plugin.pivot?.(g.delta);componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}else{g.plugin.apply(g.delta,g.ctrl);componentPivot=FM.mul(g.delta,g.frame);}}else if(g.scope==='motion'){applyMotionDelta(g.delta,g.motion);}else if(g.editPivot&&g.scope==='spline'){componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}else if(g.scope==='spline'){FrameSpline.applyTransform(g.spline,FM.mul(FM.inv(objectWorld(g.spline.n.nativeHash)),FM.mul(g.delta,objectWorld(g.spline.n.nativeHash))));componentPivot=FM.mul(g.delta,g.frame);draw(false);}else if(g.scope==='mapping')applyProjectionDelta(g.delta,g);else if(g.scope==='objects')applyObjectDelta(g.delta,g.before,g.roots,g.editPivot,g.occurrence);
       else if(g.editPivot){componentPivot=FM.mul(g.delta,g.frame);notifyTransformUI();draw(false);}
       else{
         let s=g.drag;if(!s){const mesh=selectedMesh;s=g.drag={gpu:renderer,kind:'gizmo',gizmoKind:g.kind,mesh,meshes:currentSelectionMeshes(),box:selectionBox,pivot:g.pivot,originalBounds:{min:[...mesh.boundsMin],max:[...mesh.boundsMax]},topologyKind:g.ctrl?(elementMode==='edge'?'edge-extrude':elementMode==='vertex'?'vertex-copy':'copy'):g.shift?(elementMode==='polygon'?'face-extrude':elementMode==='edge'?'edge-extrude':elementMode==='vertex'?'vertex-extrude':null):null,ready:false,preparing:false,dirty:true,changed:true,released:false,cancel:false,frameBefore:g.before,customMatrix:g.delta};editDrag=s;prepareTransform(s);}s.customMatrix=g.delta;s.dirty=true;componentPivot=FM.rigid(FM.mul(g.delta,g.frame));draw();
@@ -36212,7 +36233,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(!event.ctrlKey&&!event.metaKey&&!event.altKey&&['Digit1','Digit2','Digit3'].includes(event.code)){event.preventDefault();event.stopImmediatePropagation();document.getElementById(['btnVertexMode','btnEdgeMode','btnPolygonMode'][Number(event.code.slice(-1))-1]).click();}
       if((event.ctrlKey||event.metaKey)&&['z','y','я'].includes(frameShortcutKey(event))){event.preventDefault();event.stopImmediatePropagation();requestHistory(!event.shiftKey&&frameShortcutKey(event)!=='y').catch(editError);return;}
       if(event.code==='KeyI'&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&elementMode!=='object'){event.preventDefault();event.stopImmediatePropagation();invertSelection().catch(editError);return;}
-      if(event.code==='KeyU'&&!event.ctrlKey&&!event.metaKey){event.preventDefault();event.stopImmediatePropagation();selectConnected(hoverCursor.x,hoverCursor.y);}
+      if(event.code==='KeyU'&&!event.ctrlKey&&!event.metaKey){event.preventDefault();event.stopImmediatePropagation();selectConnected(hoverCursor.x,hoverCursor.y,event.shiftKey?'add':'replace',true);}
       if(event.key==='Escape'&&editDrag){event.preventDefault();event.stopImmediatePropagation();const s=editDrag;if(s.released)return;s.released=true;s.cancel=true;if(s.ready)editSerial=editSerial.then(()=>endTransform(s)).catch(editError);else if(!s.preparing){editDrag=null;touchActivity();}}
     },true);
 
@@ -36670,6 +36691,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(!event.buttons&&scene)draw(false);
     }
     if(!globalThis.frameHTMLPlayer)canvas.addEventListener('pointermove',hoverPointer);
+    if(!globalThis.frameHTMLPlayer)FrameViewWindows.onDocument('pointermove',e=>{if(frameViewportAt(e.clientX,e.clientY,e.currentTarget)===viewIndex){hoverCursor.x=e.clientX;hoverCursor.y=e.clientY;hoverCursor.inside=true;}},{capture:true,passive:true});
     if(!globalThis.frameHTMLPlayer)canvas.addEventListener('pointerup',hoverPointer);
     if(!globalThis.frameHTMLPlayer)canvas.addEventListener('pointerleave',()=>{if(hoverCursor.inside){hoverCursor.inside=false;if(scene)draw(false);}});
     if(!globalThis.frameHTMLPlayer)canvas.addEventListener('pointerdown',()=>{canvas.focus({preventScroll:true});if(scene)draw(false);});
@@ -36796,7 +36818,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       onNavigation('contextmenu',event=>event.preventDefault());
     }
     if(!globalThis.frameHTMLPlayer)canvas.addEventListener('auxclick',event=>{if(event.button===1)event.preventDefault();});
-    if(!globalThis.frameHTMLPlayer)canvas.addEventListener('contextmenu',async event=>{event.preventDefault();if(navigationMenuSuppressed)return;if(elementMode==='object')return;const owner=current();if(owner&&owner.type!=='mesh'){objectMenu(event.clientX,event.clientY);return;}const editable=owner?.type==='mesh',build=available=>{const items=[['Line Cut',()=>polygonTool('lineCut'),editable]];if(elementMode==='vertex')items.push(['Loop Selection',()=>polygonTool('loop'),editable],['Soft Selection',()=>polygonTool('soft'),editable]);if(elementMode==='edge')items.push(['Bridge',()=>polygonTool('bridge'),editable],['Loop Selection',()=>polygonTool('loop'),editable]);if(['vertex','edge','polygon'].includes(elementMode))items.push(['Close Polygonal Hole',()=>polygonTool('closeHole'),editable&&!!available.closeHole]);items.push(['Select Connected',()=>selectConnected(event.clientX,event.clientY)],['Invert Selection (I)',()=>invertSelection().catch(editError)]);return items;};showMenu(event.clientX,event.clientY,build({}));const first=$('menu').firstChild,available=await polygonAvailability(owner);if(current()===owner&&!$('menu').hidden&&$('menu').firstChild===first)showMenu(event.clientX,event.clientY,build(available));});
+    if(!globalThis.frameHTMLPlayer)canvas.addEventListener('contextmenu',async event=>{event.preventDefault();if(navigationMenuSuppressed)return;if(elementMode==='object')return;const owner=current();if(owner&&owner.type!=='mesh'){objectMenu(event.clientX,event.clientY);return;}const editable=owner?.type==='mesh',build=available=>{const items=[['Line Cut',()=>polygonTool('lineCut'),editable]];if(elementMode==='vertex')items.push(['Loop Selection',()=>polygonTool('loop'),editable],['Soft Selection',()=>polygonTool('soft'),editable]);if(elementMode==='edge')items.push(['Bridge',()=>polygonTool('bridge'),editable],['Loop Selection',()=>polygonTool('loop'),editable]);if(['vertex','edge','polygon'].includes(elementMode))items.push(['Close Polygonal Hole',()=>polygonTool('closeHole'),editable&&!!available.closeHole]);items.push(['Select Connected',()=>selectConnected(event.clientX,event.clientY,'replace',true)],['Invert Selection (I)',()=>invertSelection().catch(editError)]);return items;};showMenu(event.clientX,event.clientY,build({}));const first=$('menu').firstChild,available=await polygonAvailability(owner);if(current()===owner&&!$('menu').hidden&&$('menu').firstChild===first)showMenu(event.clientX,event.clientY,build(available));});
     onNavigation('wheel',event=>{
       event.preventDefault();if(cameraNavigationOwned()){cancelCameraNavigation();return;}if(drag||boxDrag||selectionBusy||gizmoSession||coreNumeric||editDrag||editFinishing||!scene)return;
       const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?canvas.clientHeight:1);
@@ -37621,7 +37643,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       }
       viewIndex=activeView=mainActiveView=globalThis.frameHTMLPlayer?0:v.length>=23?v[21]:0;if(globalThis.frameHTMLPlayer)single=true;else if(v.length>=23)single=!!v[22];viewShadings.splice(0,4,...(v.length===27?Array.from(v.slice(23),i=>viewShadingNames[i]):defaultViewShadings));shadingMode=viewShadings[viewIndex];restoreCamera(viewStates[viewIndex]||defaultCamera(viewIndex));orbitGeneration++;renderViews();window.dispatchEvent(new CustomEvent('frame-engine-mode',{detail:{elementMode,shadingMode}}));
     }
-    function nativeSceneEvent(name,preparedImages,validatedGroups=null){FrameAuthorData.reset();cameraNavigationRevisions.clear();splineMaterialOrigins.clear();endPolygonTool();polygonTools.soft=false;frameSoloIds=null;$('btnSolo').classList.remove('on');$('btnSolo').ariaPressed='false';clearSplineDisplays();
+    function nativeSceneEvent(name,preparedImages,validatedGroups=null){FrameAuthorData.reset();cameraNavigationRevisions.clear();splineMaterialOrigins.clear();endPolygonTool();polygonTools.soft=false;frameSoloIds=null;$('btnSolo').classList.remove('on');$('btnSolo').ariaPressed='false';window.FrameSpline?.setSelection?.(null);clearSplineDisplays();
       appearanceSignature='';
       const specs=validatedGroups||nativeObjects(),indices=validatedGroups?null:canonicalMeshIndices();
       window.dispatchEvent(new CustomEvent('frame-engine-scene',{detail:{name,timeline:scene.records.get(FrameHash.K.parameters)?.value,appearance:appearanceLibrary(),preparedImages,objects:specs.map(o=>({...o,index:indices?.get(o.hash)})),meshes:scene.meshes.map((m,index)=>({index,triangles:m.triangleCount,vertices:m.vertexCount}))}}));if(!FrameAuthorData.ready)throw Error('Native authoring document installation failed');
@@ -42871,14 +42893,37 @@ function FramePolygonKernel(d){
   function chains(chosen){const inc=new Map();for(const [i,e]of chosen.entries())for(const v of [e.a,e.b]){if(!inc.has(v))inc.set(v,[]);inc.get(v).push(i);}if([...inc.values()].some(a=>a.length>2))throw Error('Choose unbranched boundary chains');const unused=new Set(chosen.map((_,i)=>i)),out=[];while(unused.size){const first=[...unused].find(i=>[chosen[i].a,chosen[i].b].some(v=>inc.get(v).length===1))??unused.values().next().value,e=chosen[first],start=inc.get(e.a).length===1?e.a:inc.get(e.b).length===1?e.b:e.a,ids=[start];let cur=start;while(true){const id=inc.get(cur).find(i=>unused.has(i));if(id===undefined)break;unused.delete(id);const q=chosen[id];cur=q.a===cur?q.b:q.a;if(cur===start)break;ids.push(cur);}out.push({ids,closed:cur===start});}return out;}
   function bridgePair(chosen){
     if(chosen.length!==2||chosen[0]===chosen[1]||chosen.some(e=>!e||e.faces.length!==1))throw Error('Choose two different boundary edges');
-    const [a,b]=chosen,ring=[a.b,a.a,b.b,b.a],layouts=[[[0,1,2],[0,2,3]],[[0,1,3],[1,2,3]]];
-    for(const layout of layouts){
-      const triangles=layout.map(t=>t.map(i=>ring[i])).filter(t=>new Set(t).size===3),directed=new Set();
-      for(const tri of triangles)for(let k=0;k<3;k++)directed.add(tri[k]+':'+tri[(k+1)%3]);
-      if(chosen.some(e=>!directed.has(e.b+':'+e.a)))continue;
-      if(triangles.some(t=>t.some((v,i)=>{const w=t[(i+1)%3],edge=edges.get(key(v,w));return edge&&(edge.faces.length>1||edge.a===v);})))continue;
-      const faces=triangles.map(t=>t.map(point));
-      if(faces.every((face,i)=>fits(face,faces[i+1])))return triangles;
+    const [a,b]=chosen,layouts=[[[0,1,2],[0,2,3]],[[0,1,3],[1,2,3]]];
+    const tryRing=(ring,strictWinding)=>{
+      for(const layout of layouts){
+        const triangles=layout.map(t=>t.map(i=>ring[i])).filter(t=>new Set(t).size===3),directed=new Set();
+        if(!triangles.length)continue;
+        for(const tri of triangles)for(let k=0;k<3;k++)directed.add(tri[k]+':'+tri[(k+1)%3]);
+        if(strictWinding){
+          if(chosen.some(e=>!directed.has(e.b+':'+e.a)))continue;
+          if(triangles.some(t=>t.some((v,i)=>{const w=t[(i+1)%3],edge=edges.get(key(v,w));return edge&&(edge.faces.length>1||edge.a===v);})))continue;
+        }else{
+          if(!directed.has(a.b+':'+a.a)||(!directed.has(b.b+':'+b.a)&&!directed.has(b.a+':'+b.b)))continue;
+          if(triangles.some(t=>t.some((v,i)=>{const w=t[(i+1)%3],edge=edges.get(key(v,w));return edge&&edge.faces.length>1;})))continue;
+        }
+        const faces=triangles.map(t=>t.map(point));
+        if(faces.every((face,i)=>fits(face,faces[i+1])))return triangles;
+      }
+      return null;
+    };
+    const distinct=new Set([a.a,a.b,b.a,b.b]).size;
+    const coherent=tryRing([a.b,a.a,b.b,b.a],true);
+    if(distinct===4){
+      const pa=point(a.a),pb=point(a.b),qa=point(b.a),qb=point(b.b);
+      const dCoh=length(sub(pa,qb))+length(sub(pb,qa)),dAlt=length(sub(pa,qa))+length(sub(pb,qb));
+      if(coherent&&dCoh<=dAlt*1.05)return coherent;
+      const alt=tryRing([a.b,a.a,b.a,b.b],false);
+      if(alt&&(!coherent||dAlt<dCoh))return alt;
+      if(coherent)return coherent;
+    }else{
+      if(coherent)return coherent;
+      const alt=tryRing([a.b,a.a,b.a,b.b],false);
+      if(alt)return alt;
     }
     throw Error('Bridge needs two boundary edges with room for a new face');
   }
@@ -42954,15 +42999,41 @@ function FramePolygonKernel(d){
     if(!(d.radius>0)||!d.seeds?.length||d.seeds.some(i=>!Number.isInteger(i)||i<0||i>=p.length/3))throw Error('Soft Selection needs a positive radius and selected vertices');const distance=new Float64Array(p.length/3).fill(Infinity),heap=[],push=(v,n)=>{let i=heap.length;heap.push([v,n]);while(i){const j=(i-1)>>1;if(heap[j][0]<=v)break;heap[i]=heap[j];i=j;}heap[i]=[v,n];},pop=()=>{const first=heap[0],last=heap.pop();if(heap.length){let i=0;heap[0]=last;while(i*2+1<heap.length){let j=i*2+1;if(j+1<heap.length&&heap[j+1][0]<heap[j][0])j++;if(heap[i][0]<=heap[j][0])break;[heap[i],heap[j]]=[heap[j],heap[i]];i=j;}}return first;};for(const n of d.seeds)if(distance[n]!==0){distance[n]=0;push(0,n);}while(heap.length){const [v,n]=pop();if(v!==distance[n]||v>d.radius)continue;for(const q of adj[n]){let delta=sub(point(n),point(q));if(d.matrix)delta=[0,1,2].map(k=>d.matrix[k]*delta[0]+d.matrix[k+4]*delta[1]+d.matrix[k+8]*delta[2]);const next=v+length(delta);if(next<distance[q]&&next<=d.radius){distance[q]=next;push(next,q);}}}return {weights:Float32Array.from(distance,x=>x>d.radius?0:.5+.5*Math.cos(Math.PI*x/d.radius))};
   }
   if(d.op==='bridge'||d.op==='closeHole'){
-    const chosen=d.edges?.length?d.edges.map(id=>{const e=edges.get(id);if(!e||e.faces.length!==1)throw Error('Choose boundary edges');return e;}):[...edges.values()].filter(e=>e.faces.length===1);
-    if(d.op==='bridge'&&chosen.length===2){for(const tri of bridgePair(chosen))append(tri);}
+    const allBoundary=[...edges.values()].filter(e=>e.faces.length===1);
+    const chosen=d.op==='closeHole'?allBoundary:(d.edges?.length?d.edges.map(id=>{const e=edges.get(id);if(!e||e.faces.length!==1)throw Error('Choose boundary edges');return e;}):allBoundary);
+    if(d.op==='bridge'&&chosen.length===2){const src=chosen[0].faces[0]??-1;for(const tri of bridgePair(chosen))append(tri,src);}
     else if(d.op==='closeHole'){
-      const loop=boundaryAt(boundaryLoops(chosen));let cap;
-      try{if(!loop)throw Error('Choose one closed boundary');cap=holeCap(loop);}
-      catch(error){if(d.interactive)return {vertexCount:p.length/3,triangleCount:ix.length/3};throw error;}
-      for(const tri of cap)append(tri);
+      const loops=boundaryLoops(chosen);let targets=[];
+      if(d.edge!==undefined||d.vertex!==undefined){const one=boundaryAt(loops);if(one)targets=[one];}
+      else if(d.selectedEdges?.length){const set=new Set(d.selectedEdges);targets=loops.filter(ids=>ids.some((v,i)=>set.has(key(v,ids[(i+1)%ids.length]))));}
+      else if(d.selectedVertices?.length){const set=new Set(d.selectedVertices);targets=loops.filter(ids=>ids.some(v=>set.has(v)));}
+      else if(d.selectedFaces?.length){const set=new Set(d.selectedFaces);targets=loops.filter(ids=>ids.some((v,i)=>{const e=edges.get(key(v,ids[(i+1)%ids.length]));return e&&set.has(e.faces[0]);}));}
+      else if(loops.length===1)targets=[loops[0]];
+      const preferredFaces=d.selectedFaces?.length?new Set(d.selectedFaces):null;
+      let closedAny=false;
+      for(const loop of targets){
+        let cap;
+        try{cap=holeCap(loop);}
+        catch(error){if(d.interactive)continue;throw error;}
+        const edgeFace=new Map(),vertUV=uv?new Map():null;
+        let defaultSource=-1;
+        if(d.edge!==undefined&&edges.has(d.edge))defaultSource=edges.get(d.edge).faces[0]??-1;
+        for(let i=0;i<loop.length;i++){
+          const u=loop[i],v=loop[(i+1)%loop.length],id=key(u,v),e=edges.get(id),f=e?.faces[0]??-1;
+          if(f>=0){edgeFace.set(id,f);if(defaultSource<0||(preferredFaces?.has(f)&&!preferredFaces.has(defaultSource)))defaultSource=f;}
+          if(vertUV&&f>=0){for(let k=0;k<3;k++){const vv=ix[f*3+k];if(!vertUV.has(vv))vertUV.set(vv,[uv[f*6+k*2],uv[f*6+k*2+1]]);}}
+        }
+        for(const tri of cap){
+          let src=defaultSource;
+          for(let k=0;k<3;k++){const f=edgeFace.get(key(tri[k],tri[(k+1)%3]));if(f!==undefined){if(!preferredFaces||preferredFaces.has(f)||src<0)src=f;if(preferredFaces?.has(f))break;}}
+          const cornerUV=vertUV?tri.flatMap(v=>vertUV.get(v)||[0,0]):null;
+          append(tri,src,cornerUV);
+        }
+        closedAny=true;
+      }
+      if(!closedAny){if(d.interactive)return {vertexCount:p.length/3,triangleCount:ix.length/3};throw Error('Choose one closed boundary');}
     }
-    else{const parts=chains(chosen);if(parts.length!==2||parts[0].closed!==parts[1].closed||parts[0].ids.length!==parts[1].ids.length||parts[0].ids.some(v=>parts[1].ids.includes(v)))throw Error('Bridge needs two separate boundary chains with equal vertex counts');let A=parts[0].ids,B=parts[1].ids,n=A.length;const ea=edges.get(key(A[0],A[1]));if(ea.a===A[0])A=A.slice().reverse();let best=null,score=Infinity;for(const q of [B,B.slice().reverse()])for(let shift=0;shift<(parts[0].closed?n:1);shift++){const candidate=q.map((_,i)=>q[(i+shift)%n]),edge=edges.get(key(candidate[0],candidate[1]));if(edge.a!==candidate[0])continue;const cost=A.reduce((sum,a,i)=>sum+dot(sub(point(a),point(candidate[i])),sub(point(a),point(candidate[i]))),0);if(cost<score){score=cost;best=candidate;}}if(!best)throw Error('Boundary directions do not form an oriented bridge');B=best;for(let i=0;i<(parts[0].closed?n:n-1);i++){const j=(i+1)%n;append([A[i],A[j],B[j]]);append([A[i],B[j],B[i]]);}}
+    else{const parts=chains(chosen);if(parts.length!==2||parts[0].closed!==parts[1].closed||parts[0].ids.length!==parts[1].ids.length||parts[0].ids.some(v=>parts[1].ids.includes(v)))throw Error('Bridge needs two separate boundary chains with equal vertex counts');let A=parts[0].ids,B=parts[1].ids,n=A.length;const ea=edges.get(key(A[0],A[1]));if(ea.a===A[0])A=A.slice().reverse();let best=null,score=Infinity;for(const strict of [true,false]){for(const q of [B,B.slice().reverse()])for(let shift=0;shift<(parts[0].closed?n:1);shift++){const candidate=q.map((_,i)=>q[(i+shift)%n]),edge=edges.get(key(candidate[0],candidate[1]));if(strict&&edge.a!==candidate[0])continue;const cost=A.reduce((sum,a,i)=>sum+dot(sub(point(a),point(candidate[i])),sub(point(a),point(candidate[i]))),0);if(cost<score){score=cost;best=candidate;}}if(best)break;}if(!best)throw Error('Boundary directions do not form an oriented bridge');B=best;const src=chosen[0].faces[0]??-1;for(let i=0;i<(parts[0].closed?n:n-1);i++){const j=(i+1)%n;append([A[i],A[j],B[j]],src);append([A[i],B[j],B[i]],src);}}
   }else if(d.op==='addPoint'){
     const edge=d.edge&&edges.get(d.edge);let v;if(d.edge&&!edge)throw Error('Unknown mesh edge');if(edge){const t=d.t??.5;if(!(t>0&&t<1))throw Error('Edge point must lie strictly inside the edge');const a=point(Math.min(edge.a,edge.b)),b=point(Math.max(edge.a,edge.b));v=add(a.map((x,k)=>x+(b[k]-x)*t));}else{if(!Number.isInteger(d.face)||d.face<0||d.face>=ix.length/3)throw Error('Choose a triangle');const w=d.barycentric||[1/3,1/3,1/3];if(w.length!==3||w.some(x=>!Number.isFinite(x)||x<=0)||Math.abs(w.reduce((a,b)=>a+b)-1)>1e-8)throw Error('Point must lie inside the triangle');v=add([0,1,2].map(k=>w.reduce((sum,x,i)=>sum+x*p[ix[d.face*3+i]*3+k],0)));}
     const before=ix;ix=[];const oldSources=sources;sources=[];const oldUV=uv;if(uv)uv=[];for(let f=0;f<before.length/3;f++){const tri=before.slice(f*3,f*3+3),source=oldSources[f],U=oldUV?.slice(f*6,f*6+6);let k=edge?tri.findIndex((a,k)=>key(a,tri[(k+1)%3])===d.edge):-1;if(edge&&k>=0){const a=tri[k],b=tri[(k+1)%3],c=tri[(k+2)%3],t=a<b?(d.t??.5):1-(d.t??.5),u=U&&[0,1].map(j=>U[k*2+j]*(1-t)+U[((k+1)%3)*2+j]*t);for(const ids of [[k,3,(k+2)%3],[3,(k+1)%3,(k+2)%3]])append(ids.map(i=>i===3?v:tri[i]),source,U&&ids.flatMap(i=>i===3?u:U.slice(i*2,i*2+2)));}else if(!edge&&f===d.face){const w=d.barycentric||[1/3,1/3,1/3],u=U&&[0,1].map(k=>w.reduce((sum,x,i)=>sum+x*U[i*2+k],0));for(let i=0;i<3;i++)append([tri[i],tri[(i+1)%3],v],source,U&&[...U.slice(i*2,i*2+2),...U.slice(((i+1)%3)*2,((i+1)%3)*2+2),...u]);}else append(tri,source,U);}d.createdVertex=v;
@@ -43032,7 +43103,14 @@ function FramePolygonKernel(d){
           const a=poly.indexOf(marks[0]),b=poly.indexOf(marks[1]),lo=Math.min(a,b),hi=Math.max(a,b);
           polys=[poly.slice(lo,hi+1),poly.slice(hi).concat(poly.slice(0,lo+1))].filter(loop=>loop.length>=3);
         }
-        for(const loop of polys)for(const face of loop.length===3?[loop]:triangulate(loop))append(face,source,U&&face.flatMap(v=>corner.get(v)));
+        for(const rawLoop of polys){
+          const loop=[];for(const v of rawLoop)if(!loop.length||loop.at(-1)!==v)loop.push(v);
+          while(loop.length>1&&loop.at(-1)===loop[0])loop.pop();
+          if(loop.length<3)continue;
+          let faces;if(loop.length===3)faces=[loop];
+          else{try{faces=triangulate(loop);}catch{faces=[];for(let k=1;k+1<loop.length;k++)faces.push([loop[0],loop[k],loop[k+1]]);}}
+          for(const face of faces)append(face,source,U&&face.flatMap(v=>corner.get(v)));
+        }
       }
     }
   }else throw Error('Unknown polygon operation');
@@ -43091,7 +43169,7 @@ function FramePolygonKernel(d){
     let bridgeGesture=null;let polygonToolGeneration=0;let loopPreview=null,loopSerial=Promise.resolve(),loopCursor=null,loopRevision=0;
     function endPolygonTool(){const hadToolGizmo=['loop','lineCut','bridge','closeHole'].includes(polygonTools.mode);if(bridgeGesture){try{polygonHost.releasePointerCapture(bridgeGesture.id);}catch{}bridgeGesture=null;}if(polygonTools.cutPress){try{polygonHost.releasePointerCapture(polygonTools.cutPress.id);}catch{}}polygonToolGeneration++;polygonTools.bridgeAnchor=null;polygonTools.bridgeHover=null;polygonTools.cutPress=null;polygonTools.cutOwner=null;polygonTools.cutUndo=0;polygonTools.pendingPoints=0;polygonClickGesture=null;polygonTools.mode=null;polygonTools.line=[];loopPreview=null;loopRevision++;loopCursor=null;drawPolygonGuide();if(hadToolGizmo)drawGizmo();}
     let polygonGuide=null;function drawPolygonGuide(cursor){if(!polygonTools.line.length||polygonTools.mode!=='lineCut'){polygonGuide?.remove();polygonGuide=null;return;}if(!polygonGuide){polygonGuide=document.createElementNS('http://www.w3.org/2000/svg','svg');polygonGuide.id='frame-polygon-guide';polygonGuide.style.cssText='position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:8';const line=document.createElementNS(polygonGuide.namespaceURI,'polyline');line.setAttribute('stroke','#00d4df');line.setAttribute('stroke-width','1.5');line.setAttribute('fill','none');polygonGuide.append(line);$('frame-engine-canvas').ownerDocument.body.append(polygonGuide);}polygonGuide.firstChild.setAttribute('points',[...polygonTools.line,...cursor?[cursor]:[]].map(p=>p.join(',')).join(' '));}
-    if(!globalThis.frameHTMLPlayer)$('frame-engine-host').addEventListener('pointermove',e=>{if(polygonTools.mode==='lineCut')drawPolygonGuide([e.clientX,e.clientY]);});
+    if(!globalThis.frameHTMLPlayer)FrameViewWindows.onDocument('pointermove',e=>{if(polygonTools.mode==='lineCut')drawPolygonGuide([e.clientX,e.clientY]);},{capture:true,passive:true});
     async function polygonLoop(n,edge,active=()=>true){const mesh=scene.meshes.find(m=>m.hashId===n.nativeHash);if(!mesh||n.type!=='mesh')throw Error('Convert to an editable polygon object');const version=mesh.version,raw=await readGeometry(mesh),result=await polygonWorker({...raw,op:'loop',edge});if(!active())return;if(!nodes.includes(n)||mesh.version!==version||mesh.hashId!==n.nativeHash)throw Error('Geometry changed during Loop Selection');selected=new Set([n.id]);focusId=anchorId=n.id;selectedTag=null;selectedTags.clear();selectionArea='viewport';renderTree();await polygonSelect(mesh,elementMode==='vertex'?'vertex':'edge',elementMode==='vertex'?result.vertices:result.edges);return result;}
     async function visiblePolygonLines(mesh,line){
       const gpu=renderer,d=gpu.device;if(frameViewKind(viewIndex))await ensureOrthoPipelines(gpu);if(scene.meshes.some(m=>m.posed))await posedPipelines(gpu,!!frameViewKind(viewIndex));gpu.surfaceRequested=true;await draw(true);const rect=canvas.getBoundingClientRect(),requests=[],ranges=[];
@@ -43220,7 +43298,7 @@ function FramePolygonKernel(d){
       if(!rows.length)return;const before=FrameHash.snapshot({...FrameHash.openSnapshot(snapshot()),nativeComponents:{mode:elementMode,area:selectionArea,pivot:componentPivot&&Array.from(componentPivot),rows:rows.map(({n,options})=>({hash:n.nativeHash,ids:options[elementMode==='vertex'?'vertices':elementMode==='edge'?'edges':'faces']}))}});frameHistoryPins.add(before);frameUITransaction++;try{for(const row of rows)await polygonEdit(row.n,row.options);checkpoint(before);}catch(error){restore(before);throw error;}finally{frameUITransaction--;frameHistoryPins.delete(before);}
     }
     FrameViewWindows.onWindow('keydown',e=>{if(!['Delete','Backspace'].includes(e.key)||!FrameViewWindows.hovered()||elementMode==='object'||e.target.closest?.('input,textarea,select,[contenteditable],[data-field]')||!componentMeshes().some(m=>nodes.some(n=>n.nativeHash===m.hashId&&n.type==='mesh')))return;e.preventDefault();e.stopImmediatePropagation();objectActionQueue=objectActionQueue.catch(()=>{}).then(async()=>{await selectionPending;await selectionQueue;await deletePolygonComponents();}).catch(fileOperationError);},true);
-    function polygonTool(mode){endPolygonTool();FrameGeometry.endBevel();FrameGeometry.endOutline();polygonTools.mode=mode;polygonTools.view=viewIndex;if(['loop','lineCut','bridge','closeHole'].includes(mode))hideGizmo();if(mode==='bridge')startBridge();if(mode==='soft'){polygonTools.soft=!polygonTools.soft;polygonTools.mode=null;if(!polygonTools.soft)for(const mesh of scene.meshes)releaseSoftOverlay(mesh);}activateTab('tabAttributes');renderAttributes();notifyTransformUI();draw(true);return {...polygonTools};}
+    function polygonTool(mode){endPolygonTool();FrameGeometry.endBevel();FrameGeometry.endOutline();polygonTools.mode=mode;polygonTools.view=viewIndex;if(['loop','lineCut','bridge','closeHole'].includes(mode))hideGizmo();if(mode==='bridge')startBridge();if(mode==='closeHole')startCloseHole();if(mode==='soft'){polygonTools.soft=!polygonTools.soft;polygonTools.mode=null;if(!polygonTools.soft)for(const mesh of scene.meshes)releaseSoftOverlay(mesh);}activateTab('tabAttributes');renderAttributes();notifyTransformUI();draw(true);return {...polygonTools};}
     function polygonAttributes(content,n){if(n?.type!=='mesh'&&!(polygonTools.mode==='lineCut'&&n&&FrameSpline.isEditable(FrameSpline.sourceNode(n)||n))||!polygonTools.mode&&(!polygonTools.soft||elementMode!=='vertex'))return false;const t=polygonTools;content.replaceChildren();if(t.mode==='lineCut'){content.innerHTML='<div class="attr-row"><span class="attr-lab">visible only</span><div class="attr-ctrl"><button class="attr-btn" aria-label="Line cut visible only" aria-pressed="'+t.visibleOnly+'">'+(t.visibleOnly?'on':'off')+'</button></div></div>';content.querySelector('button').onclick=()=>{t.visibleOnly=!t.visibleOnly;renderAttributes();};}else if(!t.mode&&t.soft){content.innerHTML='<div class="attr-row"><span class="attr-lab">radius</span><div class="attr-ctrl"><input class="attr-inp" aria-label="Soft selection radius"></div></div>';bindNumber(content.querySelector('input'),{length:true,min:1e-9,get:()=>t.radius,set:v=>{t.radius=v;draw(true);},stepFixed:1});}return true;}
 
     async function polygonBatchFaceIndices(mesh,faces){
@@ -43459,14 +43537,22 @@ function FramePolygonKernel(d){
     function previewPolygonLoop(x,y){loopCursor=[x,y];const revision=++loopRevision;loopSerial=loopSerial.catch(()=>{}).then(async()=>{if(revision!==loopRevision||!['loop','closeHole'].includes(polygonTools.mode))return;const mode=polygonTools.mode;if(mode==='loop'){const spline=FrameSpline.loopAt(x,y);if(spline){loopPreview={spline,x,y};showGuidePaths(spline.paths);return;}}const hit=await polygonLoopHit(x,y);if(revision!==loopRevision||polygonTools.mode!==mode)return;if(!hit?.edge){loopPreview=null;drawPolygonGuide();return;}if(loopPreview?.hash===hit.n.nativeHash&&loopPreview.edge===hit.edge.id&&loopPreview.version===scene.meshes.find(m=>m.hashId===hit.n.nativeHash)?.version){loopPreview.x=x;loopPreview.y=y;return;}const mesh=scene.meshes.find(m=>m.hashId===hit.n.nativeHash),version=mesh.version,raw=await readGeometry(mesh),result=await polygonWorker({vertices:raw.vertices.slice(),indices:raw.indices.slice(),op:mode==='closeHole'?'boundary':'loop',edge:hit.edge.id});if(revision!==loopRevision||polygonTools.mode!==mode||mesh.version!==version)return;loopPreview=result.edges.length?{hash:hit.n.nativeHash,edge:hit.edge.id,result,x,y,version}:null;showLoopPreview(hit,result,raw);}).catch(fileOperationError);}
     async function bridgeHit(x,y){
       if(elementMode!=='edge')return null;
-      const hit=await componentSeed(renderer,x,y);if(!hit)return null;
-      const {draw}=hit,mesh=draw.mesh,n=frameNodeByHash(mesh.hashId);
-      if(n?.type!=='mesh'||!selected.has(n.id))return null;
-      const cached=polygonTools.bridgeHover;
-      if(cached?.draw===draw&&cached.feature===hit.id&&cached.version===mesh.version)return cached.edge;
-      const edge=await boundaryEdge(draw,hit.id,n);
-      if(polygonTools.mode==='bridge')polygonTools.bridgeHover={draw,feature:hit.id,version:mesh.version,edge};
-      return edge;
+      const hit=await componentSeed(renderer,x,y);
+      if(hit){
+        const {draw}=hit,mesh=draw.mesh,n=frameNodeByHash(mesh.hashId);
+        if(n?.type==='mesh'&&selected.has(n.id)){
+          const cached=polygonTools.bridgeHover;
+          if(cached?.draw===draw&&cached.feature===hit.id&&cached.version===mesh.version)return cached.edge;
+          const edge=await boundaryEdge(draw,hit.id,n);
+          if(polygonTools.mode==='bridge')polygonTools.bridgeHover={draw,feature:hit.id,version:mesh.version,edge};
+          if(edge)return edge;
+        }
+      }
+      const loop=await polygonLoopHit(x,y);
+      if(!loop?.edge||loop.n?.type!=='mesh'||!selected.has(loop.n.id))return null;
+      const mesh=scene.meshes.find(m=>m.hashId===loop.n.nativeHash),draw=mesh&&featureDrawGroups(renderer).find(d=>d.mesh===mesh);
+      if(!draw)return null;
+      return boundaryEdge(draw,draw.edgeBase,loop.n,loop.edge.id.split(':').map(Number));
     }
     async function boundaryEdge(draw,feature,n,ids=null){
       const mesh=draw.mesh;
@@ -43513,11 +43599,32 @@ function FramePolygonKernel(d){
       const generation=polygonToolGeneration;
       polygonClick=polygonClick.then(async()=>{
         await selectionPending;await selectionQueue;
-        if(generation!==polygonToolGeneration||selectionScope!=='components'||renderer.boxSelection?.mode!=='edge'||!renderer.boxSelection.counts.some(Boolean))return;
-        const n=current(),mesh=scene.meshes.find(m=>m.hashId===n?.nativeHash);if(!mesh)return;
-        const {edges}=await polygonSelection(mesh);if(generation!==polygonToolGeneration)return;
+        if(generation!==polygonToolGeneration||elementMode!=='edge'||selectionScope!=='components')return;
+        const n=current(),mesh=scene.meshes.find(m=>m.hashId===n?.nativeHash);if(!mesh||n?.type!=='mesh')return;
+        const {edges}=await polygonSelection(mesh);if(generation!==polygonToolGeneration||!edges.length)return;
         if(edges.length>=2)return joinBridge(n,edges,generation);
-        if(edges.length===1){const draw=featureDrawGroups(renderer).find(d=>d.mesh===mesh),anchor=await boundaryEdge(draw,draw.edgeBase,n,edges[0].split(':').map(Number));if(anchor&&generation===polygonToolGeneration){polygonTools.bridgeAnchor=anchor;drawBridgeEdges([anchor]);}}
+        if(edges.length===1){const draw=featureDrawGroups(renderer).find(d=>d.mesh===mesh);if(!draw)return;const anchor=await boundaryEdge(draw,draw.edgeBase,n,edges[0].split(':').map(Number));if(anchor&&generation===polygonToolGeneration){polygonTools.bridgeAnchor=anchor;drawBridgeEdges([anchor]);}}
+      }).catch(fileOperationError);
+    }
+    function startCloseHole(){
+      const generation=polygonToolGeneration;
+      polygonClick=polygonClick.then(async()=>{
+        await selectionPending;await selectionQueue;
+        if(generation!==polygonToolGeneration||selectionScope!=='components'||elementMode==='object')return;
+        const n=current(),mesh=scene.meshes.find(m=>m.hashId===n?.nativeHash);if(!mesh||n?.type!=='mesh')return;
+        const opts={op:'closeHole',interactive:true};
+        if(elementMode==='polygon'){
+          const token=await capturePolygonSelection(n.nativeHash),set=token&&polygonSet(token);
+          if(set){try{const bits=new Uint32Array((await nativeReadGPU(renderer,set.resource,set.count)).buffer);opts.selectedFaces=[];for(let f=0;f<mesh.triangleCount;f++)if(bits[f>>5]>>(f&31)&1)opts.selectedFaces.push(f);}finally{polygonResources.delete(token);releaseGPU(set.resource);}}
+          if(!opts.selectedFaces?.length)return;
+        }else{
+          const sel=await polygonSelection(mesh);
+          if(elementMode==='edge'){if(!sel.edges.length)return;opts.selectedEdges=sel.edges;}
+          else{if(!sel.vertices.length)return;opts.selectedVertices=sel.vertices;}
+        }
+        if(generation!==polygonToolGeneration)return;
+        const result=await polygonEdit(n,opts,()=>generation===polygonToolGeneration);
+        if(result.changed&&generation===polygonToolGeneration){endPolygonTool();renderAttributes();}
       }).catch(fileOperationError);
     }
     function previewBridge(x,y){const revision=++loopRevision,g=bridgeGesture;loopSerial=loopSerial.catch(()=>{}).then(async()=>{
@@ -43574,8 +43681,8 @@ function FramePolygonKernel(d){
     }
     async function cutSpline(owner,line,visibleOnly=true,segments,useSelection=true,active=()=>true){
       const n=FrameSpline.sourceNode(owner)||owner;if(!FrameSpline.isEditable(n))throw Error('Choose an editable spline or one Spline Patch source');const morph=FrameMorph.tagOf(owner)||FrameMorph.tagOf(n)||FrameMorph.tagOf(node(n.parent));if(morph&&morph.params.mode!=='Modelling')throw Error('Spline topology changes require Morph Modelling mode');
-      const data=n.splineData,space=scene,stamp=frameValueKey(data),display=splineDisplays.get(n.nativeHash);if(!display)throw Error('Spline display is not ready');const projectionKey=splineProjectionKey(),cache=splineProjection(display,projectionKey),clip=clippingPlanes(),projection={frame:Array.from(cache.frame),cx:cache.cx,cy:cache.cy,pixels:canvas.clientHeight*.5*(cache.ortho?zoom:cameraFocal()),ortho:cache.ortho,near:clip[0],far:clip[1]},chosen=useSelection?FrameSpline.selection(n.nativeHash):new Set(),cells=elementMode==='polygon'?[...chosen].filter(k=>k.startsWith('cell:')).map(k=>+k.slice(5)):null;
-      const restricted=segments||(elementMode==='edge'&&chosen.size||cells?.length?[...FrameSpline.componentEdges(data,chosen)]:undefined),options={line,projection,...restricted?{segments:restricted,cells:[]}:{},...cells?.length?{cells}:{}},plan=await FrameSpline.cutPlan(data,{...options,planOnly:true}),visible=visibleOnly?await visibleSplinePoints(n.nativeHash,plan.points):null;
+      const data=n.splineData,space=scene,stamp=frameValueKey(data),display=splineDisplays.get(n.nativeHash);if(!display)throw Error('Spline display is not ready');const projectionKey=splineProjectionKey(),cache=splineProjection(display,projectionKey),clip=clippingPlanes(),projection={frame:Array.from(cache.frame),cx:cache.cx,cy:cache.cy,pixels:canvas.clientHeight*.5*(cache.ortho?zoom:cameraFocal()),ortho:cache.ortho,near:clip[0],far:clip[1]},chosen=useSelection?FrameSpline.selection(n.nativeHash):new Set(),isPatchSurface=owner.type==='spline_patch'||!!FrameSpline.patchOwner(n),cells=isPatchSurface&&elementMode==='polygon'?[...chosen].filter(k=>k.startsWith('cell:')).map(k=>+k.slice(5)):null;
+      const restricted=segments||(elementMode==='edge'&&chosen.size||cells?.length?[...FrameSpline.componentEdges(data,chosen)]:undefined),options={line,projection,...!isPatchSurface?{cells:[]}:{},...restricted?{segments:restricted,cells:[]}:{},...cells?.length?{cells}:{}},plan=await FrameSpline.cutPlan(data,{...options,planOnly:true}),visible=visibleOnly?await visibleSplinePoints(n.nativeHash,plan.points):null;
       const result=await FrameSpline.cutPlan(data,{plan,visible});if(!active())return {id:n.nativeHash,changed:false};if(scene!==space||!nodes.includes(n)||splineProjectionKey()!==projectionKey||frameValueKey(n.splineData)!==stamp)throw Error('Spline changed during Line Cut');FrameSpline.lineCut(n,result);await FrameSpline.flush();return {id:n.nativeHash,changed:result.changed,vertices:result.vertices,segments:result.segments};
     }
     async function cutPoint(x,y,n){
@@ -43629,7 +43736,14 @@ function FramePolygonKernel(d){
     FrameViewWindows.onWindow('blur',cancelToolPress);
     if(!globalThis.frameHTMLPlayer)polygonHost.addEventListener('contextmenu',event=>{if(performance.now()<lineCutMenuUntil){lineCutMenuUntil=0;event.preventDefault();event.stopImmediatePropagation();}},true);
     FrameViewWindows.onWindow('keydown',event=>{if(event.key!=='Escape'&&event.target.closest?.('input,textarea,select,[contenteditable]'))return;if(event.key==='Escape'&&(polygonTools.mode||polygonTools.soft)){if(polygonTools.mode==='lineCut'&&!polygonTools.cutPress&&polygonTools.line.length>=2&&polygonTools.pendingPoints)finishCutInput();else cancelPolygonTools();event.preventDefault();event.stopImmediatePropagation();}else if(event.key==='Enter'&&polygonTools.mode==='lineCut'){finishCutInput();event.preventDefault();event.stopImmediatePropagation();}},true);
-    FrameViewWindows.onDocument('pointerdown',e=>{if(polygonTools.mode&&!e.target.closest('#frame-engine-host')&&!(polygonTools.mode==='lineCut'&&e.target.closest('[aria-label="Line cut visible only"]'))){endPolygonTool();renderAttributes();}},true);
+    FrameViewWindows.onDocument('pointerdown',e=>{
+      if(!polygonTools.mode||e.target.closest('#frame-engine-host'))return;
+      if(polygonTools.mode==='lineCut'&&e.target.closest('[aria-label="Line cut visible only"]'))return;
+      if(polygonTools.mode==='lineCut'&&e.button===0&&!e.altKey&&(polygonTools.line.length>0||polygonTools.pendingPoints>0)&&!e.target.closest('button,input,textarea,select,a,[role="menuitem"],[role="tab"],.ob-row,.mat-card,.panel-tab')){
+        e.preventDefault();e.stopImmediatePropagation();addCutPoint(e.clientX,e.clientY);return;
+      }
+      endPolygonTool();renderAttributes();
+    },true);
 
     async function softWeightData(mesh){const selection=await polygonSelection(mesh);if(!selection.vertices.length)return null;const raw={vertices:new Float32Array((await nativeReadGPU(renderer,mesh.positions,mesh.vertexCount*3)).buffer),indices:new Uint32Array((await nativeReadGPU(renderer,mesh.indices,mesh.count)).buffer)},r=await polygonWorker({...raw,op:'soft',seeds:selection.vertices,radius:polygonTools.radius,matrix:Array.from(objectWorld(mesh.hashId))});return r.weights;}
     async function softTransformWeights(mesh){

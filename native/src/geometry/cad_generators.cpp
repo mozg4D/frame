@@ -648,9 +648,9 @@ bool generateExtrude(const SplineCageData& profileCage,
     if (params.capEnd)   emitCap(rings.back().z,  rings.back().inset,  false);
 
     if (outMesh.indices.empty()) return false;
-    outMesh.hasAuthoredUv  = true;
     outMesh.creaseAngleDeg = 44.0f;
     outMesh.computeCreaseNormals(cornerUvs);
+    outMesh.hasAuthoredUv  = false;
     outMesh.recomputeBounds();
     return true;
 }
@@ -835,9 +835,9 @@ bool generateLathe(const SplineCageData& profileCage,
     }
 
     if (outMesh.indices.empty()) return false;
-    outMesh.hasAuthoredUv  = true;
     outMesh.creaseAngleDeg = 44.0f;
     outMesh.computeCreaseNormals(cornerUvs);
+    outMesh.hasAuthoredUv  = false;
     outMesh.recomputeBounds();
     return true;
 }
@@ -1092,9 +1092,9 @@ bool generateSweep(const SplineCageData& profileCage,
     }
 
     if (outMesh.indices.empty()) return false;
-    outMesh.hasAuthoredUv  = true;
     outMesh.creaseAngleDeg = 44.0f;
     outMesh.computeCreaseNormals(cornerUvs);
+    outMesh.hasAuthoredUv  = false;
     outMesh.recomputeBounds();
     return true;
 }

@@ -733,6 +733,7 @@ bool applyCubicBoxProjection(CanonicalMesh& mesh, const Mat4d& localBoxMatrix) {
             }
         }
     }
+    mesh.hasAuthoredUv = true;
     return true;
 }
 

@@ -1855,7 +1855,7 @@ int main(int argc, char** argv) {
             SplinePatchOptions opt{};
             opt.subdiv = 6;
             evaluateSplinePatch(makeTestCurvedCubeCage(0.8f, 0.35f), opt, cm);
-            cm.hasAuthoredUv = true;
+            cm.hasAuthoredUv = false;
             cm.name = "SplinePatch";
         } else {
             return;
@@ -2394,14 +2394,50 @@ int main(int argc, char** argv) {
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
         if (isMorphTopologyLocked(owner)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
-        if (compSel.edges.empty()) { statusBanner = "Select a boundary edge first to Close Hole"; return; }
+        std::vector<mesh_edit::EdgeKey> seedEdges = compSel.edges;
+        if (seedEdges.empty()) {
+            const auto& cm = assets.canonical[mIdx];
+            const size_t tc = cm.indices.size() / 3;
+            std::unordered_map<mesh_edit::EdgeKey, u32, mesh_edit::EdgeKeyHash> eCount;
+            for (size_t t = 0; t < tc; ++t) {
+                const u32 lv[3] = {
+                    compTopo.vertToLogical[cm.indices[t * 3 + 0]],
+                    compTopo.vertToLogical[cm.indices[t * 3 + 1]],
+                    compTopo.vertToLogical[cm.indices[t * 3 + 2]]
+                };
+                for (int e = 0; e < 3; ++e) ++eCount[mesh_edit::EdgeKey::make(lv[e], lv[(e + 1) % 3])];
+            }
+            if (!compSel.faces.empty()) {
+                for (u32 f : compSel.faces) {
+                    if (f >= tc) continue;
+                    const u32 lv[3] = {
+                        compTopo.vertToLogical[cm.indices[f * 3 + 0]],
+                        compTopo.vertToLogical[cm.indices[f * 3 + 1]],
+                        compTopo.vertToLogical[cm.indices[f * 3 + 2]]
+                    };
+                    for (int e = 0; e < 3; ++e) {
+                        const auto ek = mesh_edit::EdgeKey::make(lv[e], lv[(e + 1) % 3]);
+                        if (eCount[ek] == 1u) seedEdges.push_back(ek);
+                    }
+                }
+            } else if (!compSel.vertices.empty()) {
+                std::unordered_set<u32> vs(compSel.vertices.begin(), compSel.vertices.end());
+                for (const auto& [ek, cnt] : eCount) {
+                    if (cnt == 1u && (vs.contains(ek.a) || vs.contains(ek.b))) seedEdges.push_back(ek);
+                }
+            }
+        }
+        if (seedEdges.empty()) { statusBanner = "Select a boundary edge/vertex/face first to Close Hole"; return; }
         CanonicalMesh before = assets.canonical[mIdx];
-        const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[mIdx], compSel.edges[0]);
-        if (added > 0) {
+        u32 totalAdded = 0u;
+        for (const auto& ek : seedEdges) {
+            totalAdded += mesh_edit::closeBoundaryHole(assets.canonical[mIdx], ek);
+        }
+        if (totalAdded > 0) {
             commitMeshMutationWithUndo(mIdx, std::move(before), "Close Hole");
-            statusBanner = "Closed hole (+" + std::to_string(added) + " tris)";
+            statusBanner = "Closed hole (+" + std::to_string(totalAdded) + " tris)";
         } else {
-            statusBanner = "Selected edge is not an open boundary loop";
+            statusBanner = "Selected component is not on an open boundary loop";
         }
     };
 
@@ -2523,15 +2559,41 @@ int main(int argc, char** argv) {
     };
 
     auto performMeshSelectIsland = [&]() {
+        const auto& pane = panes[activePaneIdx];
+        const f32 mx = mainWin.input().mouseX;
+        const f32 my = mainWin.input().mouseY;
+        const bool mouseInPane = (mx >= pane.rectPx.x && mx < pane.rectPx.z && my >= pane.rectPx.y && my < pane.rectPx.w);
+        const f32 lx = mx - pane.rectPx.x;
+        const f32 ly = my - pane.rectPx.y;
+        const u32 pw = static_cast<u32>(std::max(1.0f, pane.rectPx.z - pane.rectPx.x));
+        const u32 ph = static_cast<u32>(std::max(1.0f, pane.rectPx.w - pane.rectPx.y));
         if (editMode != mesh_edit::EditMode::Object) {
             if (const EntityId sid = syncSplineSelOwner(); sid.isValid()) {
                 if (const auto* sd = scene.splineData(sid); sd && !sd->cage.vertices.empty()) {
                     const auto& cage = sd->cage;
-                    std::vector<u32> q = splineSel.vertices;
-                    for (u32 si : splineSel.segments) {
-                        if (si < cage.segments.size()) {
-                            q.push_back(cage.segments[si].a);
-                            q.push_back(cage.segments[si].b);
+                    std::vector<u32> q;
+                    if (mouseInPane) {
+                        const Mat4d& sw = scene.worldTransforms()[scene.toDense(sid)];
+                        auto projFn = [&](Vec3d wp, Vec2f& outPx) -> bool {
+                            return pane.cam.projectWorldToScreen(wp, pw, ph, outPx);
+                        };
+                        const auto hit = spline_edit::pickSplineControl(cage, splineSel, sw, projFn, lx, ly, 12.0f * mainWin.dpiScale());
+                        if (hit.kind == spline_edit::SplinePickKind::Vertex && hit.index < cage.vertices.size()) {
+                            q.push_back(hit.index);
+                        } else if (hit.kind == spline_edit::SplinePickKind::Segment && hit.index < cage.segments.size()) {
+                            q.push_back(cage.segments[hit.index].a);
+                            q.push_back(cage.segments[hit.index].b);
+                        } else if (hit.kind == spline_edit::SplinePickKind::Handle && hit.index < cage.segments.size()) {
+                            q.push_back(hit.handleIsStart ? cage.segments[hit.index].a : cage.segments[hit.index].b);
+                        }
+                    }
+                    if (q.empty()) {
+                        q = splineSel.vertices;
+                        for (u32 si : splineSel.segments) {
+                            if (si < cage.segments.size()) {
+                                q.push_back(cage.segments[si].a);
+                                q.push_back(cage.segments[si].b);
+                            }
                         }
                     }
                     if (q.empty()) q.push_back(0u);
@@ -2560,9 +2622,38 @@ int main(int argc, char** argv) {
         if (!ensureComponentTopology(owner, mIdx)) return;
         const auto& cm = assets.canonical[mIdx];
         u32 seedTri = kInvalidU32;
-        if (!compSel.faces.empty()) {
+        // First try picking hovered triangle under cursor (matching HTML hover-first U behavior!)
+        if (mouseInPane) {
+            Vec3d rayO{}, rayD{};
+            pane.cam.screenToWorldRay(lx, ly, pw, ph, rayO, rayD);
+            const Mat4d invW = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(owner)]);
+            const Vec3d rOL = invW.transformPoint(rayO);
+            const Vec3d rDL = normalize(invW.transformVector(rayD));
+            f64 bestT = 1e30;
+            const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
+            for (u32 t = 0; t < tc; ++t) {
+                const Vec3f& pa = cm.positions[cm.indices[t * 3 + 0]];
+                const Vec3f& pb = cm.positions[cm.indices[t * 3 + 1]];
+                const Vec3f& pc = cm.positions[cm.indices[t * 3 + 2]];
+                const Vec3d a{pa.x, pa.y, pa.z}, b{pb.x, pb.y, pb.z}, c{pc.x, pc.y, pc.z};
+                const Vec3d e1 = b - a, e2 = c - a;
+                const Vec3d h = cross(rDL, e2);
+                const f64 det = dot(e1, h);
+                if (std::abs(det) < 1e-12) continue;
+                const f64 invDet = 1.0 / det;
+                const Vec3d s = rOL - a;
+                const f64 u = dot(s, h) * invDet;
+                if (u < -1e-5 || u > 1.0 + 1e-5) continue;
+                const Vec3d qv = cross(s, e1);
+                const f64 v = dot(rDL, qv) * invDet;
+                if (v < -1e-5 || u + v > 1.0 + 1e-5) continue;
+                const f64 th = dot(e2, qv) * invDet;
+                if (th > 1e-6 && th < bestT) { bestT = th; seedTri = t; }
+            }
+        }
+        if (seedTri == kInvalidU32 && !compSel.faces.empty()) {
             seedTri = compSel.faces.back();
-        } else if (!compSel.edges.empty()) {
+        } else if (seedTri == kInvalidU32 && !compSel.edges.empty()) {
             const auto ek = compSel.edges.back();
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
             for (u32 t = 0; t < tc; ++t) {
@@ -2576,7 +2667,7 @@ int main(int argc, char** argv) {
                 }
                 if (seedTri != kInvalidU32) break;
             }
-        } else if (!compSel.vertices.empty()) {
+        } else if (seedTri == kInvalidU32 && !compSel.vertices.empty()) {
             const u32 lvTarget = compSel.vertices.back();
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
             for (u32 t = 0; t < tc; ++t) {
@@ -2587,14 +2678,16 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (seedTri == kInvalidU32) { statusBanner = "Select a face/edge/vertex first for Island Select"; return; }
+        if (seedTri == kInvalidU32) { statusBanner = "Hover or select a face/edge/vertex first for Select Connected"; return; }
         auto isl = mesh_edit::selectConnectedIsland(cm, compTopo, seedTri);
         if (!isl.empty()) {
             if (editMode == mesh_edit::EditMode::Vertex) {
+                compSel.vertices.clear();
                 for (u32 t : isl) {
                     for (int k = 0; k < 3; ++k) compSel.selectVertex(compTopo.vertToLogical[cm.indices[t * 3 + k]], true, false);
                 }
             } else if (editMode == mesh_edit::EditMode::Edge) {
+                compSel.edges.clear();
                 for (u32 t : isl) {
                     const u32 lv[3] = {
                         compTopo.vertToLogical[cm.indices[t * 3 + 0]],
@@ -2605,7 +2698,7 @@ int main(int argc, char** argv) {
                 }
             }
             compSel.faces = std::move(isl);
-            statusBanner = "Selected island (" + std::to_string(compSel.faces.size()) + " faces)";
+            statusBanner = "Selected connected (" + std::to_string(compSel.faces.size()) + " faces)";
         }
     };
 
@@ -4251,10 +4344,10 @@ int main(int argc, char** argv) {
             }
         }
         const std::wstring title =
-            (kind == ui::StandaloneToolKind::Doc)          ? L"Frame Native — Scene Documentation"
-          : (kind == ui::StandaloneToolKind::UvEditor)     ? L"Frame Native — UV Editor"
-          : (kind == ui::StandaloneToolKind::SceneControl) ? L"Frame Native — Scene Control"
-                                                           : L"Frame Native — Help";
+            (kind == ui::StandaloneToolKind::Doc)          ? L"Scene Documentation \u00B7 Frame"
+          : (kind == ui::StandaloneToolKind::UvEditor)     ? L"UV \u00B7 Frame"
+          : (kind == ui::StandaloneToolKind::SceneControl) ? L"Scene Control | Frame"
+                                                           : L"Help | Frame";
         const u32 twW = (kind == ui::StandaloneToolKind::SceneControl) ? 400u
                       : (kind == ui::StandaloneToolKind::UvEditor)     ? 640u
                                                                        : 580u;
@@ -5468,6 +5561,8 @@ int main(int argc, char** argv) {
         }
     };
 
+    std::vector<std::filesystem::path> pendingDroppedFiles;
+
     while (mainWin.isOpen()) {
         mainWin.input().beginFrame();
         for (auto& dw : detachedWindows) {
@@ -5623,12 +5718,12 @@ int main(int argc, char** argv) {
         }
 
         if (!mainMin) {
-        // Handle Drag-and-Drop files onto the Win32 window (Shift held -> Merge, otherwise Open first & Merge rest!)
+        // Handle Drag-and-Drop files onto the Win32 window: show Open / Merge choice menu at drop point!
         if (!in.droppedFiles.empty() && !benchmarkMode) {
-            for (size_t di = 0; di < in.droppedFiles.size(); ++di) {
-                const bool doMerge = in.shiftDown || (di > 0);
-                loadSceneFile(in.droppedFiles[di], doMerge);
-            }
+            pendingDroppedFiles = in.droppedFiles;
+            const f32 dropX = (in.dropPosX > 0.0f || in.dropPosY > 0.0f) ? in.dropPosX : (static_cast<f32>(mainWin.width()) * 0.5f);
+            const f32 dropY = (in.dropPosX > 0.0f || in.dropPosY > 0.0f) ? in.dropPosY : (static_cast<f32>(mainWin.height()) * 0.5f);
+            editorUi.openDropFilesMenu(dropX, dropY);
         }
 
         if (benchmarkMode && !staticCamera) {
@@ -5655,7 +5750,8 @@ int main(int argc, char** argv) {
         uiState.osDpiScale          = mainWin.dpiScale();
         uiState.effUiScale          = mainWin.dpiScale() * userUiScale;
         uiState.hasDetached         = !detachedWindows.empty();
-        uiState.uvWindowOpen        = isToolWindowOpen(ui::StandaloneToolKind::UvEditor);
+        uiState.uvWindowOpen           = isToolWindowOpen(ui::StandaloneToolKind::UvEditor);
+        uiState.sceneControlWindowOpen = isToolWindowOpen(ui::StandaloneToolKind::SceneControl);
         if (uvProjectionMode) {
             if (!uvProjectionTarget.isValid() || !scene.isAlive(uvProjectionTarget) ||
                 (scene.flags()[scene.toDense(uvProjectionTarget)] & kEntitySelected) == 0u) {
@@ -5968,6 +6064,7 @@ int main(int argc, char** argv) {
                   marqueeRectPx,
                   assets.canonical,
                   &compSel);
+        mainWin.setCursor(editorUi.desiredCursor());
 
         switch (hostEv) {
         case ui::EditorHostEvent::NewScene:  cmdBus.dispatch("file.new"); break;
@@ -6971,6 +7068,22 @@ int main(int argc, char** argv) {
             if (kind == ui::StandaloneToolKind::SceneControl && editorUi.isSceneControlVisible()) editorUi.toggleSceneControl();
             if (kind == ui::StandaloneToolKind::Help && editorUi.isHelpVisible()) editorUi.toggleHelp();
             openOrFocusToolWindow(kind);
+            break;
+        }
+        case ui::EditorHostEvent::DropOpenFiles: {
+            const auto files = std::move(pendingDroppedFiles);
+            pendingDroppedFiles.clear();
+            for (size_t di = 0; di < files.size(); ++di) {
+                loadSceneFile(files[di], di > 0);
+            }
+            break;
+        }
+        case ui::EditorHostEvent::DropMergeFiles: {
+            const auto files = std::move(pendingDroppedFiles);
+            pendingDroppedFiles.clear();
+            for (const auto& f : files) {
+                loadSceneFile(f, true);
+            }
             break;
         }
         default: break;
@@ -8066,7 +8179,11 @@ int main(int argc, char** argv) {
                                 } else if (unprojOnPlane(splineLineCutStartPx, cutA) && unprojOnPlane({lx, ly}, cutB)) {
                                     SplineNodeData next = *sd;
                                     const Vec3d viewDirL = normalize(invW.transformVector(planeN));
-                                    const u32 cuts = spline_edit::splineLineCut(next.cage, cutA, cutB, viewDirL);
+                                    bool isPatchSurface = (scene.kinds()[scene.toDense(activeSplineId)] == EntityKind::SplinePatch);
+                                    for (EntityId p = scene.parentOf(activeSplineId); !isPatchSurface && p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
+                                        if (scene.kinds()[scene.toDense(p)] == EntityKind::SplinePatch) isPatchSurface = true;
+                                    }
+                                    const u32 cuts = spline_edit::splineLineCut(next.cage, cutA, cutB, viewDirL, {}, isPatchSurface);
                                     if (cuts > 0) {
                                         scene.setSplineData(activeSplineId, next, true);
                                         statusBanner = "Spline Line Cut: split " + std::to_string(cuts) + " segment(s)";
@@ -9611,6 +9728,7 @@ int main(int argc, char** argv) {
                 tw.kind, uiRenderer, *tw.yoga, tw.win->input(), twW, twH, twScale,
                 scene, cmdBus, materials, renderer.lastCullStats(), dx12.profiler(),
                 dx12.caps().adapterName, uiState, assets.canonical, &compSel);
+            tw.win->setCursor(editorUi.desiredStandaloneCursor());
             uiRenderer.render(cmd, frameIdx, tw.win->currentBackBuffer(), tw.win->currentRtv(), true);
             if (twEv != ui::EditorHostEvent::None) pendingToolEvents.push_back(twEv);
         }
