@@ -238,7 +238,7 @@
 |---|---|---|---|---|---|
 | `OP-17.01` | Click `Doc` -> type, undo/redo locally, close, save `.hash`, reopen | Documentation persists in `.hash`; local undo groups typing; clean flush on Save/Open | `[ ]` | `[ ]` | |
 | `OP-17.02` | Click `Scene Control` toolbar button | Opens standalone Scene Control window directly (NO `"Pop"` button!); empty state shows universal AI text (NO `"Codex"`) | `[x]` | `[~]` | W1.6 HTML verified (`scene-control-panel-browser.mjs`); EXE opens standalone directly |
-| `OP-17.03` | Open `scenes/crystals.hash` & interact with Scene Control widgets | Scene Control panel mounts and drives live scene parameters cleanly | `[x]` | `[N/A or W5]` | HTML verified (`scene-control-panel-browser.mjs`); EXE pending W5 choice |
+| `OP-17.03` | Open `scenes/crystals.hash` & interact with Scene Control widgets | Scene Control panel mounts and drives live scene parameters cleanly | `[x]` | `[ ]` | HTML verified (`scene-control-panel-browser.mjs`); EXE Wave 5 Option B (WebView2) |
 
 ---
 
