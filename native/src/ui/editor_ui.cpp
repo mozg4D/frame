@@ -325,6 +325,11 @@ void EditorUi::resetForNewScene() {
     panelScrollDip_      = 0.0f;
     matListScrollDip_    = 0.0f;
     texGridScrollDip_    = 0.0f;
+    panelPanning_        = false;
+    editingDoc_          = false;
+    docScrollLine_       = 0;
+    showCurves_          = false;
+    curvesChannelMask_   = 0x7u;
     activeMaterial_      = 0;
     activeMapSlot_       = 0;
     selectedMaterials_.clear();
@@ -2322,15 +2327,24 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     // Initialize default #obWrap height to 38vh (exact index.html CSS!)
     if (!treeHeightInited_) {
-        treeHeightDip_    = std::max(68.0f, (H / sc) * 0.38f);
-        treeHeightInited_ = true;
+        preferredTreeHeightDip_ = std::max(68.0f, (H / sc) * 0.38f);
+        treeHeightDip_          = preferredTreeHeightDip_;
+        treeHeightInited_       = true;
     }
 
-    // Clamp treeHeightDip_ so fixed bars + #panels (>=100dip) always fit cleanly
-    const f32 fixedBarsDip = 32.0f + 36.0f + 32.0f + 32.0f + 32.0f + 30.0f + 20.0f + 78.0f;
-    const f32 maxTreeDip   = std::max(40.0f, (H / sc) - fixedBarsDip - 100.0f);
-    treeHeightDip_         = std::clamp(treeHeightDip_, 40.0f, maxTreeDip);
-    curvesHeightDip_       = std::clamp(curvesHeightDip_, 17.0f, std::max(17.0f, (H / sc) - 90.0f));
+    // Clamp effective treeHeightDip_ non-destructively (preserving preferredTreeHeightDip_ across resizes)
+    // and adapt #panels min-height on very short / high-DPI windows so #hud never overflows off-screen.
+    const f32 fixedBarsDip   = 32.0f + 36.0f + 32.0f + 32.0f + 32.0f + 30.0f + 20.0f + 78.0f;
+    const f32 availFlexDip   = std::max(48.0f, (H / sc) - fixedBarsDip);
+    const f32 panelsMinDip   = std::clamp(availFlexDip - 40.0f, 24.0f, 100.0f);
+    const f32 minTreeDip     = std::min(40.0f, std::max(24.0f, availFlexDip - panelsMinDip));
+    const f32 maxTreeDip     = std::max(minTreeDip, availFlexDip - panelsMinDip);
+    if (!treeResizing_) {
+        treeHeightDip_ = std::clamp(preferredTreeHeightDip_, minTreeDip, maxTreeDip);
+    } else {
+        treeHeightDip_ = std::clamp(treeHeightDip_, minTreeDip, maxTreeDip);
+    }
+    curvesHeightDip_ = std::clamp(curvesHeightDip_, 17.0f, std::max(17.0f, (H / sc) - 90.0f));
 
     if (!scene.materials().empty() && activeMaterial_ >= scene.materials().size()) {
         activeMaterial_ = 0;
@@ -2938,12 +2952,32 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // -------------------------------------------------------------------------
     if (treeResizing_) {
         if (input.keyPressed == VK_ESCAPE) {
-            treeHeightDip_ = treeResizeStartH_;
-            treeResizing_  = false;
+            preferredTreeHeightDip_ = treeResizeStartPref_;
+            treeHeightDip_          = std::clamp(treeResizeStartH_, minTreeDip, maxTreeDip);
+            treeResizing_           = false;
+            treeResizeMoved_        = false;
         } else if (input.leftDown) {
-            treeHeightDip_ = std::clamp(treeResizeStartH_ + (input.mouseY - treeResizeStartY_) / sc, 40.0f, maxTreeDip);
+            const f32 deltaDip = (input.mouseY - treeResizeStartY_) / sc;
+            if (std::abs(deltaDip) > 0.5f) treeResizeMoved_ = true;
+            if (treeResizeMoved_) {
+                treeHeightDip_          = std::clamp(treeResizeStartH_ + deltaDip, minTreeDip, maxTreeDip);
+                preferredTreeHeightDip_ = treeHeightDip_;
+            }
         } else {
-            treeResizing_ = false;
+            if (treeResizeMoved_) treeHeightPrefsDirty_ = true;
+            treeResizing_    = false;
+            treeResizeMoved_ = false;
+        }
+    }
+    if (panelPanning_) {
+        if (input.middleDown && input.keyPressed != VK_ESCAPE) {
+            const f32 speed = (activeTab_ == PanelTab::Materials) ? 2.0f : 1.0f;
+            const f32 nextScroll = std::max(0.0f, panelPanStartScroll_ - ((input.mouseY - panelPanStartY_) / sc) * speed);
+            if (activeTab_ == PanelTab::Materials)      matListScrollDip_ = nextScroll;
+            else if (activeTab_ == PanelTab::Textures)  texGridScrollDip_ = nextScroll;
+            else                                        panelScrollDip_   = nextScroll;
+        } else {
+            panelPanning_ = false;
         }
     }
     if (curvesResizing_) {
@@ -3360,6 +3394,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 browserWrapNode     = 0;
     u32 tabstripNode        = 0;
     u32 panelsNode          = 0;
+    u32 hudNode             = 0;
     u32 openBtnNode         = 0;
     u32 saveBtnNode         = 0;
     u32 camBtnNode          = 0;
@@ -3370,6 +3405,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 matPreviewNode      = 0;
     u32 refDropNode         = 0;
     u32 activeNumEditNode   = 0;
+    u32 activeTextEditNode  = 0;
     f32 activeNumEditPadDip = 3.0f;
     EntityId refDropOwner   = EntityId::invalid();
     std::array<u32, 3> hslBarNodes{0, 0, 0};
@@ -3678,7 +3714,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     nb.padX         = 2.0f;
                     nb.clipChildren = true;
                     nb.bgColor      = renaming ? packRgba8(0x11, 0x11, 0x11, 255) : 0;
-                    yoga.beginBox(nb);
+                    const u32 nbNode = yoga.beginBox(nb);
+                    if (renaming) activeTextEditNode = nbNode;
                     const u32 nameCol = renaming ? packRgba8(255, 255, 255, 255) : entityPaletteColor(scene, slot);
                     yoga.addText(std::move(dispName), FontKind::Mono, 14.0f, nameCol);
                     yoga.endBox();
@@ -3970,7 +4007,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             pn.dir                 = FlexDir::Column;
             pn.flexGrow            = 1.0f;
             pn.flexShrink          = 1.0f;
-            pn.minHeightDip        = 100.0f;
+            pn.minHeightDip        = panelsMinDip;
             pn.clipChildren        = true;
             pn.bgColor             = palette::kBgDark;
             pn.blocksViewportInput = true;
@@ -4166,7 +4203,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 ta.borderColor = edT ? palette::kMatCardSel : 0;
                                 ta.borderWidth = edT ? 1.0f : 0.0f;
                                 ta.interactive = true; ta.blocksViewportInput = true;
-                                yoga.beginBox(ta, kActParamTextEdit);
+                                const u32 taNode = yoga.beginBox(ta, kActParamTextEdit);
+                                if (edT) activeTextEditNode = taNode;
                                 yoga.addText(edT ? (textEditBuffer_ + "_") : ps->text, FontKind::Mono, 14.0f, palette::kTextEdit);
                                 yoga.endBox();
                                 emitAttrNumRow("angle approximation", kParamDim2, ps->approxAngleDeg, 0);
@@ -4999,7 +5037,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     nm.borderWidth  = renM ? 1.0f : 0.0f;
                     nm.interactive  = true;
                     nm.blocksViewportInput = true;
-                    yoga.beginBox(nm, kActMatCardRenameBase + mi);
+                    const u32 nmNode = yoga.beginBox(nm, kActMatCardRenameBase + mi);
+                    if (renM) activeTextEditNode = nmNode;
                     yoga.addText(renM ? (textEditBuffer_ + "_") : truncStr(mats[mi].name, 6),
                                  FontKind::Mono, 14.0f, renM ? packRgba8(255, 255, 255, 255) : palette::kTextDim);
                     yoga.endBox();
@@ -5317,7 +5356,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             hud.padBottom  = 1.0f;
             hud.gap        = 2.0f;
             hud.flexShrink = 0.0f;
-            yoga.beginBox(hud);
+            hudNode = yoga.beginBox(hud);
 
             const EntityId sel = scene.selectedEntity();
             const bool hasSel  = sel.isValid() && scene.isAlive(sel);
@@ -5658,6 +5697,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     showSceneControl_ = false;
 
     if (showHelp_) {
+        // Modal backdrop matching HTML #helpDialog::backdrop (rgba(0,0,0,0.38)) so clicks outside close Help without passing through to viewport
+        BoxStyle bd{};
+        bd.posLeftDip          = 0.0f;
+        bd.posTopDip           = 0.0f;
+        bd.widthDip            = W / sc;
+        bd.heightDip           = H / sc;
+        bd.bgColor             = packRgba8(0, 0, 0, 97);
+        bd.blocksViewportInput = true;
+        yoga.beginBox(bd);
+        yoga.endBox();
+
         const f32 helpW = std::min(520.0f, std::max(300.0f, vpRect.z / sc - 24.0f));
         BoxStyle hb{};
         hb.dir                 = FlexDir::Column;
@@ -5782,6 +5832,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     lastBrowserRect_   = yoga.nodeRectPx(browserWrapNode);
     lastTabstripRect_  = yoga.nodeRectPx(tabstripNode);
     lastPanelsRect_    = yoga.nodeRectPx(panelsNode);
+    lastHudRect_       = hudNode ? yoga.nodeRectPx(hudNode) : Vec4f{};
+    lastTextEditRect_  = activeTextEditNode ? yoga.nodeRectPx(activeTextEditNode) : Vec4f{};
     lastOpenBtnRect_   = openBtnNode ? yoga.nodeRectPx(openBtnNode) : Vec4f{};
     lastSaveBtnRect_   = saveBtnNode ? yoga.nodeRectPx(saveBtnNode) : Vec4f{};
     lastCamBtnRect_    = yoga.nodeRectPx(camBtnNode);
@@ -6553,12 +6605,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             return input.mouseX >= dvr.x && input.mouseX <= dvr.z &&
                    input.mouseY >= dvr.y - 3.0f * sc && input.mouseY <= dvr.w + 3.0f * sc;
         }();
+    if (input.middleJustPressed && !menuOpen_ && !showHelp_ && !showDoc_ &&
+        insideRect(input.mouseX, input.mouseY, lastPanelsRect_)) {
+        panelPanning_       = true;
+        panelPanStartY_     = input.mouseY;
+        panelPanStartScroll_ = (activeTab_ == PanelTab::Materials) ? matListScrollDip_
+                             : (activeTab_ == PanelTab::Textures)  ? texGridScrollDip_
+                                                                   : panelScrollDip_;
+    }
+
     if (input.leftJustPressed && !menuOpen_) {
         const bool onTreeResize = (hoverTreeSeam && !isTabStripBtn(actPressed)) || hoverTabstripBg;
         if (onTreeResize) {
-            treeResizing_     = true;
-            treeResizeStartY_ = input.mouseY;
-            treeResizeStartH_ = treeHeightDip_;
+            treeResizing_        = true;
+            treeResizeMoved_     = false;
+            treeResizeStartY_    = input.mouseY;
+            treeResizeStartH_    = treeHeightDip_;
+            treeResizeStartPref_ = preferredTreeHeightDip_;
         } else if (hoverCurvesDivider) {
             curvesResizing_     = true;
             curvesResizeStartY_ = input.mouseY;
@@ -8542,13 +8605,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             } else {
                 desiredCursor_ = gpu::CursorKind::TreeLine;
             }
-        } else if (assetDragging_ || uvPanning_ || curvesDragKind_ != 0u) {
+        } else if (assetDragging_ || uvPanning_ || panelPanning_ || curvesDragKind_ != 0u) {
             desiredCursor_ = gpu::CursorKind::SizeAll;
         } else if (!menuOpen_ && (hoverTreeSeam || hoverTabstripBg || hoverCurvesDivider)) {
             desiredCursor_ = gpu::CursorKind::SizeNS;
         } else if (editFieldId_ != kNumNone && hovAct == kActNumEditBase + editFieldId_) {
             desiredCursor_ = gpu::CursorKind::IBeam;
-        } else if (textEditMode_ != TextEditMode::None && hovAct != 0u) {
+        } else if (textEditMode_ != TextEditMode::None && lastTextEditRect_.z > lastTextEditRect_.x &&
+                   insideRect(input.mouseX, input.mouseY, lastTextEditRect_)) {
+            desiredCursor_ = gpu::CursorKind::IBeam;
+        } else if (hovAct == kActParamTextEdit) {
             desiredCursor_ = gpu::CursorKind::IBeam;
         } else if (isNumFieldAct(hovAct)) {
             desiredCursor_ = gpu::CursorKind::SizeNESW;
@@ -8737,7 +8803,9 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         uvDraggingIsland_ = false;
     }
     treeResizing_         = false;
+    treeResizeMoved_      = false;
     curvesResizing_       = false;
+    panelPanning_         = false;
     treePainting_         = false;
     timelineDragging_     = false;
     uvPanning_            = false;
@@ -9155,8 +9223,6 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         const u32 hovAct = yoga.hoveredAction();
         if (uvPanning_) {
             desiredStandaloneCursor_ = gpu::CursorKind::SizeAll;
-        } else if (textEditMode_ != TextEditMode::None && hovAct != 0u) {
-            desiredStandaloneCursor_ = gpu::CursorKind::IBeam;
         } else if (hovAct != 0u) {
             desiredStandaloneCursor_ = gpu::CursorKind::Hand;
         } else {

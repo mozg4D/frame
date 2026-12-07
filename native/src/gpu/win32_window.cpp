@@ -1024,6 +1024,9 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.ctrlDown  = ctrlNow;
         input_.shiftDown = shiftNow;
         const u32 vk = canonicalVirtualKey(wp, lp);
+        if (vk == VK_ESCAPE && pointerLocked_) {
+            releasePointerLock();
+        }
         const bool isRepeat = (lp & (1LL << 30)) != 0;
         if (vk == 'Z') {
             if (!isRepeat) {

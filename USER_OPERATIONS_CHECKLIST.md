@@ -12,13 +12,13 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-01.01` | Launch app & check window titlebar color | Titlebar matches PWA `#000000` dark chrome; window title shows `Frame` or `Frame - <filename>` | `[ ]` | `[~]` | W1.1 implemented (`DWMWA_CAPTION_COLOR=#000000`); GUI check pending W6 |
-| `OP-01.02` | Resize main window (narrow, tall, maximized, HiDPI) | Sidebar, viewports, timeline, and `#hud` stay crisp without overlapping or clipped controls | `[ ]` | `[ ]` | |
-| `OP-01.03` | Drag `#tabstrip` / `#treeResize` up and down | Cursor shows `ns-resize`; dragging anywhere on seam or empty `#tabstrip` smoothly resizes Objects Browser vs lower panel; preference persists | `[ ]` | `[~]` | W1.3 implemented; GUI check pending W6 |
-| `OP-01.04` | Switch all sidebar tabs (Attributes, Objects, MatEditor, Materials, Textures, [Plugins in HTML only]) | Active tab shows `#8fb8ff` top line & `#1d1d1d` bg; EXE hides Plugins tab; HTML shows only `atomic` | `[x]` | `[~]` | W1.5 HTML verified (`wave2-modeling-browser.mjs`); EXE 5-tab strip built |
-| `OP-01.05` | Hover & scrub numeric inputs/labels everywhere | Hover shows `nesw-resize` diagonal cursor; active scrub keeps `nesw-resize`; click-to-type shows `text` (`I-beam`) cursor | `[ ]` | `[~]` | W1.8 implemented; GUI check pending W6 |
-| `OP-01.06` | Hover buttons, menus, splitters, Objects Browser drag targets, panning areas | Exact matching cursor everywhere (`pointer`, `ns-resize`, `grab`/`grabbing`, valid/invalid drop cursors) | `[ ]` | `[~]` | W1.8 implemented; GUI check pending W6 |
-| `OP-01.07` | Press `F1` anywhere outside text input | Opens clean Help dialog (`#1d1d1d`, no "Codex" branding, Escape/click outside closes) | `[x]` | `[~]` | W1.6 HTML verified (`help-f1.mjs`); EXE wording updated |
+| `OP-01.01` | Launch app & check window titlebar color | Titlebar matches PWA `#000000` dark chrome; window title shows `Frame` or `Frame - <filename>` | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`: `#000000` + title); EXE (`Wave6Cat1To3Parity`: real Win32 `DWMWA_CAPTION_COLOR=#000000` + `Frame` / `Frame - <filename>`) |
+| `OP-01.02` | Resize main window (narrow, tall, maximized, HiDPI) | Sidebar, viewports, timeline, and `#hud` stay crisp without overlapping or clipped controls | `[x]` | `[x]` | W6.1 fixed HTML `#frameDesktopLink` height in `treeHeight()` (`wave6-cat1-3-browser.mjs` 4 sizes); EXE adaptive short/HiDPI `#panels` min-height (`Wave6Cat1To3Parity` 6 sizes incl. 1.5x/2.0x) |
+| `OP-01.03` | Drag `#tabstrip` / `#treeResize` up and down | Cursor shows `ns-resize`; dragging anywhere on seam or empty `#tabstrip` smoothly resizes Objects Browser vs lower panel; preference persists | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`: `ns-resize` + reload persistence); EXE (`Wave6Cat1To3Parity`: `SizeNS` + non-destructive clamp + `%LOCALAPPDATA%/Frame/ui_prefs.txt`) |
+| `OP-01.04` | Switch all sidebar tabs (Attributes, Objects, MatEditor, Materials, Textures, [Plugins in HTML only]) | Active tab shows `#8fb8ff` top line & `#1d1d1d` bg; EXE hides Plugins tab; HTML shows only `atomic` | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`, 6 tabs, `atomic` only); EXE (`Wave6Cat1To3Parity` + `Frame.exe` screenshots, 5 tabs) |
+| `OP-01.05` | Hover & scrub numeric inputs/labels everywhere | Hover shows `nesw-resize` diagonal cursor; active scrub keeps `nesw-resize`; click-to-type shows `text` (`I-beam`) cursor | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`); EXE (`Wave6Cat1To3Parity` `SizeNESW` / `IBeam`) |
+| `OP-01.06` | Hover buttons, menus, splitters, Objects Browser drag targets, panning areas | Exact matching cursor everywhere (`pointer`, `ns-resize`, `grab`/`grabbing`, valid/invalid drop cursors) | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`); EXE fixed stray `IBeam` on toolbar during rename + added `#panels` MMB pan (`Wave6Cat1To3Parity`) |
+| `OP-01.07` | Press `F1` anywhere outside text input | Opens clean Help dialog (`#1d1d1d`, no "Codex" branding, Escape/click outside closes) | `[x]` | `[x]` | W6.1 HTML (`help-f1.mjs` + `wave6-cat1-3-browser.mjs`); EXE modal backdrop blocks click-through & `F1` doesn't cancel tools (`Wave6Cat1To3Parity`) |
 
 ---
 
@@ -26,14 +26,14 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-02.01` | Click `New` | Resets scene, materials, selection, timeline, history, filename binding; clears viewport | `[ ]` | `[ ]` | |
-| `OP-02.02` | Click `Open` and load `.hash` | Loads scene, restores camera, hierarchy, materials, UVs, tags, animations, docs; title updates | `[ ]` | `[ ]` | |
-| `OP-02.03` | Hover `Open` -> Recent files menu -> click entry | Hover menu opens cleanly; clicking entry opens recent scene | `[ ]` | `[ ]` | |
-| `OP-02.04` | Drag-and-drop `.hash` / `.stl` / `.obj` / `.glb` onto window | Shows **Open / Merge** choice overlay (does NOT silently replace); `Open` replaces, `Merge` appends in 1 Undo, `Escape` cancels | `[ ]` | `[~]` | W1.7 EXE Open/Merge menu implemented; GUI check pending W6 |
-| `OP-02.05` | Click `Save` (plain) & hover `Save` -> format menu (8 formats) | Plain Save writes `.hash`; hover dropdown exports `.hash`, `.stl`, `.obj`, `.glb`, `.ply`, `.vtk`, `.3mf`, `.html` Player | `[ ]` | `[ ]` | |
-| `OP-02.06` | Import every supported format: `STL`, `OBJ`, `GLB/glTF`, `PLY`, `VTK`, `3MF`, `STEP`, `SVG`, `DXF` | Geometry, units, axis orientation, materials/colors, and UVs import cleanly | `[ ]` | `[ ]` | |
-| `OP-02.07` | Round-trip save `.hash` in HTML -> open in EXE -> save -> open in HTML | Identical hierarchy, transforms, pivots, splines, SplinePatches, materials, UVs, lights, cameras, animation | `[ ]` | `[ ]` | |
-| `OP-02.08` | Click `Share` (`#scene=v1.`) | Copies/opens valid compressed Share URL (HTML) / Share link round-trips cleanly | `[ ]` | `[ ]` | |
+| `OP-02.01` | Click `New` | Resets scene, materials, selection, timeline, history, filename binding; clears viewport | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs` `#btnNew`); EXE (`clearToNewScene` transient tools reset + `Wave6Cat1To3Parity`) |
+| `OP-02.02` | Click `Open` and load `.hash` | Loads scene, restores camera, hierarchy, materials, UVs, tags, animations, docs; title updates | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs` + `recent-files.mjs`); EXE (`Wave6Cat1To3Parity` + `HashCodecAndRealFiles` + `Frame.exe` `car.hash`) |
+| `OP-02.03` | Hover `Open` -> Recent files menu -> click entry | Hover menu opens cleanly; clicking entry opens recent scene | `[x]` | `[x]` | W6.1 HTML (`recent-files.mjs`); EXE (`Wave6Cat1To3Parity` `"recents"` hover menu + non-hash MRU recording) |
+| `OP-02.04` | Drag-and-drop `.hash` / `.stl` / `.obj` / `.glb` onto window | Shows **Open / Merge** choice overlay (does NOT silently replace); `Open` replaces, `Merge` appends in 1 Undo, `Escape` cancels | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`); EXE fixed multi-part 3MF/SVG/STEP merge Undo+Redo + coalesced multi-file drop merge (`Wave6Cat1To3Parity`) |
+| `OP-02.05` | Click `Save` (plain) & hover `Save` -> format menu (8 formats) | Plain Save writes `.hash`; hover dropdown exports `.hash`, `.stl`, `.obj`, `.glb`, `.ply`, `.vtk`, `.3mf`, `.html` Player | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs` + `pro-w4a-html-player-share.mjs`); EXE 8-format Save menu + HTML Player camera/exeDir fix (`Wave6Cat1To3Parity`) |
+| `OP-02.06` | Import every supported format: `STL`, `OBJ`, `GLB/glTF`, `PLY`, `VTK`, `3MF`, `STEP`, `SVG`, `DXF` | Geometry, units, axis orientation, materials/colors, and UVs import cleanly | `[x]` | `[x]` | W6.1 HTML (`obj/svg/dxf/step-import.mjs`, `glb-orientation-browser.mjs`, `wave6-cat1-3-browser.mjs` STL/PLY/VTK/3MF); EXE (`test_io_roundtrip_matrix.exe` 432/432 PASS) |
+| `OP-02.07` | Round-trip save `.hash` in HTML -> open in EXE -> save -> open in HTML | Identical hierarchy, transforms, pivots, splines, SplinePatches, materials, UVs, lights, cameras, animation | `[x]` | `[x]` | W6.1 cross-runtime HTML→`frame_core_bridge.exe`→HTML (`wave6-cat1-3-browser.mjs` + `web-sync-contract.mjs` + `Wave6Cat1To3Parity`) |
+| `OP-02.08` | Click `Share` (`#scene=v1.`) | Copies/opens valid compressed Share URL (HTML) / Share link round-trips cleanly | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs` + `pro-w4a-html-player-share.mjs` 567/567); EXE (`Wave6Cat1To3Parity` + `pro-w4a-html-player-share.mjs`) |
 
 ---
 
@@ -41,16 +41,16 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-03.01` | Perspective LMB drag (Orbit) | Orbits smoothly around cursor-anchored surface hit (or remembered plane / XZ guide) | `[ ]` | `[ ]` | |
-| `OP-03.02` | Perspective & Ortho MMB drag (Pan) | Pans immediately at press depth; keeps cursor anchored | `[ ]` | `[ ]` | |
-| `OP-03.03` | Perspective & Ortho RMB drag & Mouse Wheel (Zoom) | Cursor-anchored zoom; completed right-drag suppresses context menu | `[ ]` | `[ ]` | |
-| `OP-03.04` | Perspective LMB+RMB chord (Look Around) | Rotates view in place with fixed eye; smooth rebase when either button releases | `[ ]` | `[ ]` | |
-| `OP-03.05` | Short Middle-Click -> toggle Single / Quad View | Restores pre-pan camera; toggles 4 panes (Persp, Top, Right, Front); active pane switches cleanly | `[ ]` | `[ ]` | |
-| `OP-03.06` | Ortho LMB drag (no gizmo/control hit) | Draws marquee selection box (NOT pan!) in Top, Right, and Front views | `[x]` | `[~]` | HTML verified (`selection-gizmo-browser.mjs`); W3.5 EXE implemented (live GUI check W5.2/W6) |
-| `OP-03.07` | Press `Z` (Frame Selection / Scene) | Frames selected objects (or whole scene if empty) without creating Undo; `Ctrl+Z` release doesn't fire `Z` | `[ ]` | `[ ]` | |
-| `OP-03.08` | Cycle all 9 shading modes: Surface (`Solid`/`Render`/`Off`) × Lines (`Isoparms`/`Wire`/`Off`) | Independent per view; zero flicker in Pure Wire / Pure Isoparms; accurate line occlusion in Solid+Wire/Iso | `[ ]` | `[ ]` | |
-| `OP-03.09` | Click open-view button -> Detached Viewport window | Copies camera; independent shading/quad toggle; gizmo & edits sync; closing cancels only child input | `[ ]` | `[ ]` | |
-| `OP-03.10` | Screen-edge pointer lock during navigation/scrub | Wraps smoothly at screen edge; releases cleanly on pointer up / Escape | `[ ]` | `[ ]` | |
+| `OP-03.01` | Perspective LMB drag (Orbit) | Orbits smoothly around cursor-anchored surface hit (or remembered plane / XZ guide) | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`); EXE (`Wave6Cat1To3Parity` + `NavigationAndHoverDeterminism`) |
+| `OP-03.02` | Perspective & Ortho MMB drag (Pan) | Pans immediately at press depth; keeps cursor anchored | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`); EXE (`Wave6Cat1To3Parity`) |
+| `OP-03.03` | Perspective & Ortho RMB drag & Mouse Wheel (Zoom) | Cursor-anchored zoom; completed right-drag suppresses context menu | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`); EXE (`Wave6Cat1To3Parity` + `win32_window.cpp` `!dragged && !chorded_`) |
+| `OP-03.04` | Perspective LMB+RMB chord (Look Around) | Rotates view in place with fixed eye; smooth rebase when either button releases | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`, fixed eye verified); EXE (`Wave6Cat1To3Parity`, `lookAround` fixed eye invariant) |
+| `OP-03.05` | Short Middle-Click -> toggle Single / Quad View | Restores pre-pan camera; toggles 4 panes (Persp, Top, Right, Front); active pane switches cleanly | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`); EXE (`Wave6Cat1To3Parity` pre-pan restore + `Frame.exe --quad` screenshot) |
+| `OP-03.06` | Ortho LMB drag (no gizmo/control hit) | Draws marquee selection box (NOT pan!) in Top, Right, and Front views | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs` + `selection-gizmo-browser.mjs`); EXE W3.5 ortho LMB marquee (`Wave3QaParityAndPerf` + `main.cpp`) |
+| `OP-03.07` | Press `Z` (Frame Selection / Scene) | Frames selected objects (or whole scene if empty) without creating Undo; `Ctrl+Z` release doesn't fire `Z` | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs` bare Z + Ctrl+Z release guard); EXE (`Wave6Cat1To3Parity` + `keyPressedBareZ`) |
+| `OP-03.08` | Cycle all 9 shading modes: Surface (`Solid`/`Render`/`Off`) × Lines (`Isoparms`/`Wire`/`Off`) | Independent per view; zero flicker in Pure Wire / Pure Isoparms; accurate line occlusion in Solid+Wire/Iso | `[x]` | `[x]` | W6.1 HTML (`wave6-cat1-3-browser.mjs`, `solid-wire`, `surface-wire-pan`, `surface-wire-stability`, `plain-polygon-lines`); EXE (`Wave6Cat1To3Parity`, `CoreDx12OrthoWireLightsAndPng`, `Frame.exe` Solid/Quad/Wire/Render) |
+| `OP-03.09` | Click open-view button -> Detached Viewport window | Copies camera; independent shading/quad toggle; gizmo & edits sync; closing cancels only child input | `[x]` | `[x]` | W6.1 HTML (`detachable-views.mjs` 87/87 PASS); EXE (`<View> | Frame` titles, 4 open-view buttons, independent panes & clean close in `main.cpp`) |
+| `OP-03.10` | Screen-edge pointer lock during navigation/scrub | Wraps smoothly at screen edge; releases cleanly on pointer up / Escape | `[x]` | `[x]` | W6.1 HTML (`pointer-lock.mjs` PASS); EXE (`win32_window.cpp` edge pointer lock + `VK_ESCAPE` immediate unlock + `main.cpp` nav/scrub) |
 
 ---
 

@@ -20949,8 +20949,8 @@ $('helpDialog').onclick=e=>{const r=$('helpDialog').getBoundingClientRect();if(e
 let preferredTreeHeight=framePlayer?NaN:parseFloat(localStorage.getItem('frame-ui.obwrap.h'));
 if(!Number.isFinite(preferredTreeHeight)||preferredTreeHeight<40)preferredTreeHeight=$('obWrap').getBoundingClientRect().height;
 function treeHeight(value){
-  const height=id=>{const el=$(id),c=getComputedStyle(el);return el.getBoundingClientRect().height+(parseFloat(c.marginTop)||0)+(parseFloat(c.marginBottom)||0);};
-  const fixed=['filebar','tabstrip','modelbar','modelbar2','toolbar','timeline','units','hud'].reduce((sum,id)=>sum+height(id),0);
+  const height=id=>{const el=$(id);if(!el)return 0;const c=getComputedStyle(el);return el.getBoundingClientRect().height+(parseFloat(c.marginTop)||0)+(parseFloat(c.marginBottom)||0);};
+  const fixed=['frameDesktopLink','filebar','tabstrip','modelbar','modelbar2','toolbar','timeline','units','hud'].reduce((sum,id)=>sum+height(id),0);
   const managerMinHeight=parseFloat(getComputedStyle($('panels')).minHeight)||0;
   const max=Math.max(40,$('panel').getBoundingClientRect().height-fixed-managerMinHeight);
   if(Number.isFinite(value))preferredTreeHeight=Math.max(40,Math.min(max,value));
