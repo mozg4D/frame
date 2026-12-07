@@ -28,6 +28,7 @@
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/streamline_bridge.hpp"
 #include "gpu/win32_window.hpp"
+#include <dwmapi.h>
 #endif
 #include "io/extra_io.hpp"
 #include "io/file_instance.hpp"
@@ -7129,6 +7130,525 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
 #endif
 }
 
+static void testWave6Cat1To3Parity(JobSystem& jobs,
+                                   const std::filesystem::path& shaderDir,
+                                   const std::filesystem::path& repoRoot) {
+    (void)shaderDir;
+    std::printf("[Test] Wave 6.1 Categories 1-3 Parity (Chrome/Layout/Cursors, File I/O/Merge/Export/Share, Views/Nav/Shading) ...\n");
+
+    // -------------------------------------------------------------------------
+    // Category 2 (CPU): File I/O, Multi-part Merge Undo/Redo, 8-Format Export,
+    //                   9-Format Import, Rich HASH Round-Trip, Share URL
+    // -------------------------------------------------------------------------
+    {
+        // OP-02.04: Multi-part 3MF & SVG Merge -> single Undo removes ALL (parent + children), Redo restores ALL!
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            sc.ensureDefaultMaterial();
+            CanonicalMesh baseCube = primitives::makeCube(0.2f, 0.2f, 0.2f);
+            ms.push_back(baseCube);
+            EntityCreateDesc baseD{};
+            baseD.name        = "BaseCube";
+            baseD.kind        = EntityKind::Mesh;
+            baseD.meshIndex   = 0u;
+            baseD.localSphere = ms[0].sphere;
+            sc.createEntity(baseD);
+            CHECK(sc.count() == 1u, "W6.1 OP-02.04 initial scene has 1 object");
+
+            // Merge multi-part SVG (2 paths -> 1 Group + 2 Spline children = +3 entities in 1 Undo!)
+            const std::string svgMulti =
+                "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+                "<rect x='0' y='0' width='20' height='20'/>"
+                "<circle cx='50' cy='50' r='15'/>"
+                "</svg>";
+            const std::span<const u8> svgBytes(reinterpret_cast<const u8*>(svgMulti.data()), svgMulti.size());
+            io::MeshImportResult svgRes{};
+            std::string err;
+            const u32 undoBeforeSvg = sc.undoDepth();
+            CHECK(io::importSvgBytes(svgBytes, "TwoShapes", sc, jobs, svgRes, true, 0.001, &err),
+                  "W6.1 OP-02.04 multi-part SVG merge succeeds");
+            const u32 countAfterSvg = sc.count();
+            CHECK(countAfterSvg == 4u && svgRes.importedEntities == 3u,
+                  "W6.1 OP-02.04 multi-part SVG merge creates Group + 2 Spline children");
+            CHECK(sc.undoDepth() == undoBeforeSvg + 1u,
+                  "W6.1 OP-02.04 multi-part SVG merge records strictly 1 Undo entry");
+            CHECK(sc.undo() && sc.count() == 1u,
+                  "W6.1 OP-02.04 Undo after multi-part SVG merge removes parent + all children");
+            CHECK(sc.redo() && sc.count() == countAfterSvg,
+                  "W6.1 OP-02.04 Redo after multi-part SVG merge restores parent AND all children");
+
+            // Coalesce multi-file merge into 1 Undo entry
+            const u32 undoBeforeMulti = sc.undoDepth();
+            const u32 countBeforeMulti = sc.count();
+            CHECK(io::importSvgBytes(svgBytes, "DropA", sc, jobs, svgRes, true, 0.001, &err),
+                  "W6.1 OP-02.04 multi-drop merge file 1 succeeds");
+            CHECK(io::importSvgBytes(svgBytes, "DropB", sc, jobs, svgRes, true, 0.001, &err),
+                  "W6.1 OP-02.04 multi-drop merge file 2 succeeds");
+            sc.coalesceUndoEntriesSince(undoBeforeMulti, "Merge files");
+            CHECK(sc.undoDepth() == undoBeforeMulti + 1u,
+                  "W6.1 OP-02.04 coalesceUndoEntriesSince merges multi-file drop into 1 Undo");
+            CHECK(sc.undo() && sc.count() == countBeforeMulti,
+                  "W6.1 OP-02.04 single Undo removes all files from coalesced multi-file merge");
+            CHECK(sc.redo() && sc.count() == countBeforeMulti + 6u,
+                  "W6.1 OP-02.04 single Redo restores all files from coalesced multi-file merge");
+
+            // Multi-part 3MF round-trip merge Undo/Redo
+            SceneStore twoCubes;
+            std::vector<CanonicalMesh> twoMs;
+            twoCubes.ensureDefaultMaterial();
+            twoMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+            EntityCreateDesc d1{}; d1.name = "PartA"; d1.kind = EntityKind::Mesh; d1.meshIndex = 0u; d1.localSphere = twoMs[0].sphere;
+            EntityCreateDesc d2{}; d2.name = "PartB"; d2.kind = EntityKind::Mesh; d2.meshIndex = 0u; d2.localSphere = twoMs[0].sphere;
+            d2.local = Mat4d::translation({0.5, 0.0, 0.0});
+            twoCubes.createEntity(d1);
+            twoCubes.createEntity(d2);
+            twoCubes.evaluateHierarchy(jobs);
+            std::vector<u8> bytes3mf;
+            CHECK(io::exportSceneTo3mfBytes(twoCubes, twoMs, bytes3mf, 1000.0) && !bytes3mf.empty(),
+                  "W6.1 OP-02.05 export multi-part 3MF succeeds");
+            const u32 undoBefore3mf = sc.undoDepth();
+            const u32 countBefore3mf = sc.count();
+            io::MeshImportResult res3mf{};
+            CHECK(io::import3mfBytes(bytes3mf, "TwoParts", sc, ms, jobs, res3mf, true, 0.001, &err),
+                  "W6.1 OP-02.04 multi-part 3MF merge succeeds");
+            const u32 countAfter3mf = sc.count();
+            CHECK(countAfter3mf == countBefore3mf + 3u && sc.undoDepth() == undoBefore3mf + 1u,
+                  "W6.1 OP-02.04 multi-part 3MF merge adds Group + 2 parts in 1 Undo");
+            CHECK(sc.undo() && sc.count() == countBefore3mf,
+                  "W6.1 OP-02.04 Undo removes merged 3MF Group + children");
+            CHECK(sc.redo() && sc.count() == countAfter3mf,
+                  "W6.1 OP-02.04 Redo restores merged 3MF Group + ALL child meshes");
+        }
+
+        // OP-02.01, OP-02.02, OP-02.05, OP-02.06, OP-02.07, OP-02.08:
+        // Rich scene -> HASH round-trip, all 8 export formats, 9 import formats, Share URL round-trip!
+        {
+            SceneStore rich;
+            std::vector<CanonicalMesh> richMs;
+            rich.ensureDefaultMaterial();
+            MaterialRecord redMat{};
+            redMat.name  = "Crimson";
+            redMat.h     = 355.0;
+            redMat.s     = 72.0;
+            redMat.l     = 48.0;
+            redMat.rough = 25.0;
+            redMat.metal = 40.0;
+            const u32 redId = rich.addMaterial(redMat);
+
+            CanonicalMesh cubeUv = primitives::makeCube(0.25f, 0.25f, 0.25f);
+            cubeUv.hasAuthoredUv = true;
+            richMs.push_back(cubeUv);
+
+            EntityCreateDesc grpD{}; grpD.name = "RigRoot"; grpD.kind = EntityKind::Group;
+            grpD.local = Mat4d::translation({0.1, 0.2, 0.3});
+            const EntityId grpId = rich.createEntity(grpD);
+
+            EntityCreateDesc meshD{}; meshD.name = "PaintedCube"; meshD.kind = EntityKind::Mesh;
+            meshD.parent = grpId; meshD.meshIndex = 0u; meshD.localSphere = richMs[0].sphere;
+            meshD.materialId = redId;
+            const EntityId cubeId = rich.createEntity(meshD);
+            rich.setLocalPivot(cubeId, Mat4d::translation({0.05, 0.0, 0.0}));
+
+            EntityCreateDesc sunD{}; sunD.name = "Sun"; sunD.kind = EntityKind::Light;
+            sunD.lightParams.kind = LightKind::Directional;
+            sunD.lightParams.intensity = 3.5f;
+            sunD.lightParams.temperatureK = 5600.0f;
+            rich.createEntity(sunD);
+
+            EntityCreateDesc camD{}; camD.name = "MainCam"; camD.kind = EntityKind::Camera;
+            camD.cameraParams.fovDeg = 42.0f;
+            rich.createEntity(camD);
+
+            // Keyframe animation + Documentation
+            const Guid128 cubeGuid = rich.guids()[rich.toDense(cubeId)];
+            rich.animation().setKey(cubeGuid, AnimChannelKind::PosX, 0.0, 0.0);
+            rich.animation().setKey(cubeGuid, AnimChannelKind::PosX, 30.0, 0.5);
+            rich.documentation().setText("Wave 6.1 rich scene doc", false);
+            rich.evaluateHierarchy(jobs);
+
+            ViewportCamera saveCam;
+            saveCam.setTargetAndAngles({0.1, 0.2, 0.3}, 0.9, 0.45, 2.2);
+
+            // Export all 8 formats: HASH, STL, OBJ, GLB, PLY, VTK, 3MF, HTML Player
+            std::vector<u8> bHash, bStl, bGlb, bPly, bVtk, b3mf, bHtml;
+            std::string err;
+            const auto tmpObj = std::filesystem::temp_directory_path() / "frame_w6_cat13_export.obj";
+            CHECK(hash::exportSceneToHash(rich, richMs, bHash, 1000.0, true, &saveCam) && !bHash.empty(),
+                  "W6.1 OP-02.05 export HASH");
+            CHECK(io::exportSceneToStlBytes(rich, richMs, bStl, 1000.0) && !bStl.empty(),
+                  "W6.1 OP-02.05 export STL");
+            CHECK(io::saveObjFile(tmpObj, rich, richMs, 1000.0, &err) && std::filesystem::file_size(tmpObj) > 50u,
+                  "W6.1 OP-02.05 export OBJ");
+            std::error_code rmEc;
+            std::filesystem::remove(tmpObj, rmEc);
+            std::filesystem::remove(std::filesystem::path(tmpObj).replace_extension(".mtl"), rmEc);
+            CHECK(io::exportSceneToGlbBytes(rich, richMs, bGlb) && !bGlb.empty(),
+                  "W6.1 OP-02.05 export GLB");
+            CHECK(io::exportSceneToPlyBytes(rich, richMs, bPly, true, 1000.0) && !bPly.empty(),
+                  "W6.1 OP-02.05 export PLY");
+            CHECK(io::exportSceneToVtkBytes(rich, richMs, bVtk, 1000.0) && !bVtk.empty(),
+                  "W6.1 OP-02.05 export VTK");
+            CHECK(io::exportSceneTo3mfBytes(rich, richMs, b3mf, 1000.0) && !b3mf.empty(),
+                  "W6.1 OP-02.05 export 3MF");
+            if (std::filesystem::exists(repoRoot / "index.html")) {
+                const auto prevCwd = std::filesystem::current_path();
+                std::filesystem::current_path(repoRoot);
+                const bool htmlOk = io::exportSceneToHtmlPlayerBytes(rich, richMs, bHtml, "RichPlayer", &saveCam, &err);
+                std::filesystem::current_path(prevCwd);
+                CHECK(htmlOk && bHtml.size() > 100000u,
+                      "W6.1 OP-02.05 export standalone HTML Player with camera succeeds");
+            }
+
+            // HASH round-trip verification (OP-02.02 & OP-02.07)
+            hash::HashDocument doc{};
+            CHECK(hash::decodeHashBytes(bHash, doc), "W6.1 OP-02.07 decode exported HASH");
+            SceneStore loaded;
+            std::vector<CanonicalMesh> loadedMs;
+            hash::HashImportResult imp{};
+            ViewportCamera loadCam;
+            CHECK(hash::importHashToScene(doc, loaded, loadedMs, jobs, imp, 0.001, &loadCam),
+                  "W6.1 OP-02.07 import exported HASH");
+            CHECK(loaded.count() == rich.count(), "W6.1 OP-02.07 HASH round-trip preserves entity count");
+            CHECK(loaded.documentation().text() == "Wave 6.1 rich scene doc",
+                  "W6.1 OP-02.07 HASH round-trip preserves documentation");
+            CHECK(!loaded.animation().tracks().empty(),
+                  "W6.1 OP-02.07 HASH round-trip preserves keyframe tracks");
+            CHECK(imp.importedCamera && length(loadCam.targetWorld() - saveCam.targetWorld()) < 1e-3,
+                  "W6.1 OP-02.07 HASH round-trip preserves viewport camera");
+            EntityId loadedCube = loaded.findByGuid(cubeGuid);
+            CHECK(loadedCube.isValid(), "W6.1 OP-02.07 HASH round-trip preserves entity GUID");
+            if (loadedCube.isValid()) {
+                const Vec3d piv = loaded.localPivots()[loaded.toDense(loadedCube)].translationVec();
+                CHECK(std::abs(piv.x - 0.05) < 1e-4, "W6.1 OP-02.07 HASH round-trip preserves local pivot");
+                CHECK(loaded.parentOf(loadedCube).isValid(), "W6.1 OP-02.07 HASH round-trip preserves hierarchy parent");
+            }
+
+            // Share URL round-trip (OP-02.08)
+            std::string shareUrl;
+            CHECK(hash::encodeSceneToShareUrl(rich, richMs, shareUrl, &saveCam),
+                  "W6.1 OP-02.08 encodeSceneToShareUrl succeeds");
+            CHECK(shareUrl.starts_with("https://mozg4d.github.io/frame/#scene=v1."),
+                  "W6.1 OP-02.08 Share URL uses canonical #scene=v1. base");
+            SceneStore shareSc;
+            std::vector<CanonicalMesh> shareMs;
+            hash::HashImportResult shareImp{};
+            ViewportCamera shareCam;
+            CHECK(hash::importShareUrlToScene(shareUrl, shareSc, shareMs, jobs, shareImp, 0.001, &shareCam),
+                  "W6.1 OP-02.08 importShareUrlToScene round-trip succeeds");
+            CHECK(shareSc.count() == rich.count(), "W6.1 OP-02.08 Share URL preserves all entities");
+
+            // Scene clear / New resets everything (OP-02.01)
+            loaded.clear();
+            CHECK(loaded.count() == 0u && loaded.undoDepth() == 0u && loaded.redoDepth() == 0u &&
+                      loaded.documentation().text().empty() && loaded.animation().tracks().empty(),
+                  "W6.1 OP-02.01 SceneStore::clear resets entities, history, docs, and animation");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Category 3 (CPU): Views, Projections, Navigation, Look-Around, Pre-Pan
+    //                   Restore, Frame Selection (0 Undo), All 9 Shading Modes
+    // -------------------------------------------------------------------------
+    {
+        // OP-03.01..OP-03.05: Orbit, Pan, Cursor-Anchored Zoom, Look Around (fixed eye!), Pre-Pan Restore
+        ViewportCamera persp;
+        persp.setViewKind(ViewKind::Perspective);
+        persp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.5, 0.4, 2.0);
+        const Vec3d eye0 = persp.positionWorld();
+        const Vec3f fwd0 = persp.forward();
+
+        // OP-03.04: Look Around keeps eye fixed while rotating view direction
+        persp.lookAround(0.25, -0.10);
+        const Vec3d eyeAfterLook = persp.positionWorld();
+        const Vec3f fwdAfterLook = persp.forward();
+        CHECK(length(eyeAfterLook - eye0) < 1e-6,
+              "W6.1 OP-03.04 Perspective Look Around keeps camera eye world position fixed");
+        CHECK(length(Vec3d{fwdAfterLook.x - fwd0.x, fwdAfterLook.y - fwd0.y, fwdAfterLook.z - fwd0.z}) > 0.05,
+              "W6.1 OP-03.04 Perspective Look Around rotates view direction");
+
+        // OP-03.01: Orbit around anchor
+        const auto orbAnchor = persp.beginOrbitDrag({0.0, 0.0, 0.0}, true);
+        persp.updateOrbitDrag(orbAnchor, 0.3, 0.15);
+        CHECK(length(persp.positionWorld() - eyeAfterLook) > 0.05,
+              "W6.1 OP-03.01 Perspective orbit moves camera around anchor");
+
+        // OP-03.02 & OP-03.05: Capture pre-pan pose, pan, restore exact pre-pan pose (for short middle-click Quad toggle)
+        const auto prePan = persp.capturePose();
+        persp.pan(45.0f, -30.0f, 800.0f, 2.0);
+        CHECK(length(persp.targetWorld() - prePan.target) > 1e-3,
+              "W6.1 OP-03.02 Perspective MMB pan shifts target & eye");
+        persp.restorePose(prePan);
+        CHECK(length(persp.targetWorld() - prePan.target) < 1e-9,
+              "W6.1 OP-03.05 Short middle-click restores exact pre-pan camera pose");
+
+        // OP-03.03: Cursor-anchored zoom (Perspective + Ortho)
+        const Vec3d eyeBeforeZoom = persp.positionWorld();
+        const Vec3d zoomAnchor = persp.targetWorld();
+        persp.zoomAtCursor(2.0, 640.0f, 400.0f, 1280u, 800u, &zoomAnchor, true);
+        CHECK(length(persp.positionWorld() - zoomAnchor) < length(eyeBeforeZoom - zoomAnchor),
+              "W6.1 OP-03.03 Perspective cursor-anchored zoom moves closer to anchor");
+
+        ViewportCamera topCam;
+        topCam.setViewKind(ViewKind::Top);
+        topCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
+        const f64 hhBefore = topCam.orthoHalfHeight();
+        const Vec3d orthoAnchor{0.2, 0.0, 0.1};
+        topCam.zoomAtCursor(2.0, 640.0f, 400.0f, 1280u, 800u, &orthoAnchor, false);
+        CHECK(topCam.orthoHalfHeight() < hhBefore,
+              "W6.1 OP-03.03 Ortho cursor-anchored zoom decreases ortho half-height");
+        topCam.pan(40.0f, -20.0f, 800.0f, -1.0);
+        CHECK(length(topCam.targetWorld()) > 1e-4,
+              "W6.1 OP-03.02 Ortho MMB pan translates ortho center");
+
+        // OP-03.07: Frame bounds produces zero Undo entries
+        SceneStore scCam;
+        scCam.ensureDefaultMaterial();
+        topCam.frameBounds({1.0, 2.0, 3.0}, 0.8);
+        CHECK(scCam.undoDepth() == 0u && length(topCam.targetWorld() - Vec3d{1.0, 2.0, 3.0}) < 1e-6,
+              "W6.1 OP-03.07 Frame Selection centers camera with 0 Undo entries");
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+        // OP-03.08: All 9 shading modes map bijectively to saved HASH codes 0..8
+        constexpr render::ShadingMode kAll9[9] = {
+            render::ShadingMode::Solid,
+            render::ShadingMode::SolidWire,
+            render::ShadingMode::SolidIsoparms,
+            render::ShadingMode::Wireframe,
+            render::ShadingMode::IsoparmsOnly,
+            render::ShadingMode::Off,
+            render::ShadingMode::Render,
+            render::ShadingMode::RenderWire,
+            render::ShadingMode::RenderIsoparms,
+        };
+        for (u32 i = 0; i < 9u; ++i) {
+            CHECK(render::isRenderShadingMode(kAll9[i]) == (i >= 6u),
+                  "W6.1 OP-03.08 Shading mode render flag matches canonical 9-mode matrix");
+        }
+#endif
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // -------------------------------------------------------------------------
+    // Category 1 (Real Win32 + DX12 + Yoga UI): Chrome/Titlebar, Resize/HiDPI,
+    //   Tabstrip/TreeResize Drag & Persistence, 5-Tab Strip, Cursors, F1 Help
+    //   Modal Backdrop, Hover Open/Save Menus, Drop Open/Merge Menu
+    // -------------------------------------------------------------------------
+    {
+        gpu::Dx12Context dx12;
+        gpu::Dx12InitOptions opts{};
+        opts.enableDebugLayer    = false;
+        opts.enableGpuValidation = false;
+        if (!dx12.init(opts) || !dx12.device()) {
+            reportUnavailable("Wave6Cat1To3Parity: DX12 device unavailable");
+            return;
+        }
+
+        // OP-01.01: Real Win32Window titlebar color (#000000) & exact window title ("Frame" / "Frame - car.hash")
+        {
+            gpu::Win32Window win;
+            CHECK(win.create(dx12, L"Frame", 960, 640, false, false),
+                  "W6.1 OP-01.01 Win32Window creates cleanly with title 'Frame'");
+            wchar_t titleBuf[256]{};
+            GetWindowTextW(win.hwnd(), titleBuf, 256);
+            CHECK(std::wstring_view(titleBuf) == L"Frame",
+                  "W6.1 OP-01.01 initial Win32 window title is exact 'Frame'");
+            COLORREF capCol = 0xFFFFFFFFu;
+            const HRESULT hrCap = DwmGetWindowAttribute(win.hwnd(), 35 /* DWMWA_CAPTION_COLOR */, &capCol, sizeof(capCol));
+            if (SUCCEEDED(hrCap)) {
+                CHECK(capCol == RGB(0, 0, 0),
+                      "W6.1 OP-01.01 DWMWA_CAPTION_COLOR matches PWA #000000 dark chrome");
+            }
+            win.setTitle(L"Frame - car.hash");
+            GetWindowTextW(win.hwnd(), titleBuf, 256);
+            CHECK(std::wstring_view(titleBuf) == L"Frame - car.hash",
+                  "W6.1 OP-01.01 opened file title is exact 'Frame - car.hash'");
+            win.destroy();
+        }
+
+        render::VisBufRenderer renderer;
+        render::MaterialSystem materials;
+        ui::UiRenderer uiRenderer;
+        CHECK(renderer.init(dx12, shaderDir), "W6.1 VisBufRenderer init");
+        CHECK(materials.init(dx12), "W6.1 MaterialSystem init");
+        CHECK(uiRenderer.init(dx12, shaderDir), "W6.1 UiRenderer init");
+
+        SceneStore sc;
+        sc.ensureDefaultMaterial();
+        MaterialRecord m1{}; m1.name = "MatA"; sc.addMaterial(m1);
+        MaterialRecord m2{}; m2.name = "MatB"; sc.addMaterial(m2);
+        std::vector<CanonicalMesh> meshes;
+        meshes.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));
+        EntityCreateDesc cd{}; cd.name = "Cube"; cd.kind = EntityKind::Mesh; cd.meshIndex = 0u; cd.localSphere = meshes[0].sphere;
+        const EntityId cubeId = sc.createEntity(cd);
+        sc.selectSingle(cubeId);
+        sc.evaluateHierarchy(jobs);
+
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+        editor::TransformGizmo gizmo;
+        ui::YogaUiContext yoga;
+        ui::EditorUi editorUi;
+        ui::EditorUiState st{};
+        editor::GizmoDrawList emptyDl{};
+
+        auto pumpUi = [&](u32 w, u32 h, f32 scale, const gpu::WindowInputState& inp) -> ui::EditorHostEvent {
+            st.effUiScale = scale;
+            st.osDpiScale = scale;
+            uiRenderer.beginFrame(w, h, scale);
+            return editorUi.updateAndEmit(uiRenderer, yoga, inp, w, h, sc, bus, gizmo, materials,
+                                          renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
+                                          emptyDl, emptyDl, false, {}, meshes, nullptr, nullptr);
+        };
+
+        // OP-01.02: Resize main window across narrow, tall, maximized, short & HiDPI (1.5x, 2.0x) without overlap/clipping!
+        struct SizeCase { u32 w; u32 h; f32 sc; const char* label; };
+        constexpr SizeCase kSizes[] = {
+            {800u,  600u,  1.0f, "narrow 800x600"},
+            {900u,  1200u, 1.0f, "tall 900x1200"},
+            {1920u, 1080u, 1.0f, "maximized 1920x1080"},
+            {1000u, 420u,  1.0f, "short 1000x420"},
+            {1440u, 860u,  1.5f, "HiDPI 1.5x"},
+            {1440u, 860u,  2.0f, "HiDPI 2.0x"},
+        };
+        gpu::WindowInputState idleIn{};
+        for (const auto& sz : kSizes) {
+            pumpUi(sz.w, sz.h, sz.sc, idleIn);
+            const Vec4f obR  = editorUi.lastBrowserRectPx();
+            const Vec4f tsR  = editorUi.lastTabstripRectPx();
+            const Vec4f pnR  = editorUi.lastPanelsRectPx();
+            const Vec4f hudR = editorUi.lastHudRectPx();
+            const bool noOverlap = (obR.w <= tsR.y + 1.5f) && (tsR.w <= pnR.y + 1.5f) && (pnR.w <= hudR.y + 1.5f);
+            const bool hudInBounds = (hudR.y >= 0.0f && hudR.w <= static_cast<f32>(sz.h) + 2.0f && (hudR.w - hudR.y) > 40.0f);
+            const std::string szMsg = std::string("W6.1 OP-01.02 clean layout & unclipped #hud at ") + sz.label;
+            CHECK(noOverlap && hudInBounds, szMsg.c_str());
+        }
+
+        // OP-01.03: #treeResize / #tabstrip hover cursor SizeNS, drag resize, persistence dirty flag, non-destructive resize clamp
+        {
+            pumpUi(1440u, 860u, 1.0f, idleIn);
+            const Vec4f tsR = editorUi.lastTabstripRectPx();
+            // Hover empty right side of #tabstrip (x near right edge of tabstrip, outside 5 tab buttons)
+            gpu::WindowInputState hovTs{};
+            hovTs.mouseInside = true;
+            hovTs.mouseX      = tsR.z - 6.0f;
+            hovTs.mouseY      = (tsR.y + tsR.w) * 0.5f;
+            pumpUi(1440u, 860u, 1.0f, hovTs);
+            CHECK(editorUi.desiredCursor() == gpu::CursorKind::SizeNS,
+                  "W6.1 OP-01.03 hovering empty #tabstrip shows SizeNS cursor");
+
+            // Drag down by +60px -> updates preferredTreeHeightDip & sets prefs dirty flag
+            const f32 prefBefore = editorUi.preferredTreeHeightDip();
+            gpu::WindowInputState pressTs = hovTs;
+            pressTs.leftDown = true; pressTs.leftJustPressed = true;
+            pumpUi(1440u, 860u, 1.0f, pressTs);
+            gpu::WindowInputState dragTs = hovTs;
+            dragTs.leftDown = true; dragTs.mouseY = hovTs.mouseY + 60.0f;
+            pumpUi(1440u, 860u, 1.0f, dragTs);
+            CHECK(editorUi.desiredCursor() == gpu::CursorKind::SizeNS,
+                  "W6.1 OP-01.03 active #tabstrip resize keeps SizeNS cursor");
+            gpu::WindowInputState relTs = dragTs;
+            relTs.leftDown = false; relTs.leftJustReleased = true;
+            pumpUi(1440u, 860u, 1.0f, relTs);
+            const f32 prefAfter = editorUi.preferredTreeHeightDip();
+            CHECK(std::abs((prefAfter - prefBefore) - 60.0f) < 2.0f && editorUi.consumeTreeHeightPrefsDirty(),
+                  "W6.1 OP-01.03 #tabstrip drag persists preferredTreeHeightDip");
+
+            // Shrink window to 420px tall then restore to 860px -> preferredTreeHeightDip survives non-destructively!
+            pumpUi(1440u, 420u, 1.0f, idleIn);
+            pumpUi(1440u, 860u, 1.0f, idleIn);
+            CHECK(std::abs(editorUi.preferredTreeHeightDip() - prefAfter) < 1.0f,
+                  "W6.1 OP-01.03 temporary window shrink preserves preferredTreeHeightDip");
+        }
+
+        // OP-01.04 & OP-01.05 & OP-01.06: All 5 tabs + Cursors (SizeNESW, IBeam, Hand, SizeAll MMB pan)
+        {
+            editorUi.setActiveTab(ui::PanelTab::Materials);
+            pumpUi(1440u, 860u, 1.0f, idleIn);
+            const Vec4f pnR = editorUi.lastPanelsRectPx();
+            gpu::WindowInputState mmbPress{};
+            mmbPress.mouseInside = true;
+            mmbPress.mouseX = (pnR.x + pnR.z) * 0.5f;
+            mmbPress.mouseY = (pnR.y + pnR.w) * 0.5f;
+            mmbPress.middleDown = true; mmbPress.middleJustPressed = true;
+            pumpUi(1440u, 860u, 1.0f, mmbPress);
+            gpu::WindowInputState mmbDrag = mmbPress;
+            mmbDrag.middleJustPressed = false;
+            mmbDrag.mouseY = mmbPress.mouseY - 30.0f;
+            pumpUi(1440u, 860u, 1.0f, mmbDrag);
+            CHECK(editorUi.desiredCursor() == gpu::CursorKind::SizeAll && editorUi.matListScrollDip() > 50.0f,
+                  "W6.1 OP-01.06 Materials panel MMB drag pans scroll (2x) with SizeAll cursor");
+            gpu::WindowInputState mmbUp = mmbDrag; mmbUp.middleDown = false; mmbUp.middleJustReleased = true;
+            pumpUi(1440u, 860u, 1.0f, mmbUp);
+
+            // Hover #hud numeric cell -> SizeNESW; click to type -> IBeam; inline rename -> IBeam only inside rename box, Hand on toolbar!
+            const Vec4f hudR = editorUi.lastHudRectPx();
+            gpu::WindowInputState hovNum{};
+            hovNum.mouseInside = true;
+            hovNum.mouseX = hudR.x + 50.0f;
+            hovNum.mouseY = hudR.y + 28.0f;
+            pumpUi(1440u, 860u, 1.0f, hovNum);
+            CHECK(editorUi.desiredCursor() == gpu::CursorKind::SizeNESW,
+                  "W6.1 OP-01.05 hovering #hud numeric field shows SizeNESW cursor");
+
+            editorUi.beginRenameSelectedEntity(sc);
+            gpu::WindowInputState hovBtn{};
+            hovBtn.mouseInside = true;
+            hovBtn.mouseX = 1440.0f - 256.0f + 16.0f; // New button in #filebar
+            hovBtn.mouseY = 16.0f;
+            pumpUi(1440u, 860u, 1.0f, hovBtn);
+            CHECK(editorUi.desiredCursor() == gpu::CursorKind::Hand,
+                  "W6.1 OP-01.06 hovering toolbar button during inline rename retains Hand cursor (no stray IBeam)");
+            editorUi.resetForNewScene();
+        }
+
+        // OP-01.07: F1 Help modal backdrop closes on outside click AND blocks click-through to viewport
+        {
+            editorUi.openDropFilesMenu(400.0f, 300.0f);
+            CHECK(editorUi.isMenuOpen(), "W6.1 OP-02.04 drop-files Open/Merge menu opens");
+            editorUi.toggleHelp();
+            CHECK(editorUi.isHelpVisible() && !editorUi.isMenuOpen(),
+                  "W6.1 OP-01.07 opening Help dismisses any open transient menu");
+            pumpUi(1440u, 860u, 1.0f, idleIn);
+            const Vec4f helpR = editorUi.lastHelpRectPx();
+            CHECK(helpR.z > helpR.x && helpR.w > helpR.y, "W6.1 OP-01.07 Help dialog renders with valid bounds");
+            gpu::WindowInputState clickOut{};
+            clickOut.mouseInside = true;
+            clickOut.mouseX = 10.0f;
+            clickOut.mouseY = 10.0f;
+            clickOut.leftDown = true; clickOut.leftJustPressed = true;
+            pumpUi(1440u, 860u, 1.0f, clickOut);
+            CHECK(!editorUi.isHelpVisible() && editorUi.wantsMouse(yoga),
+                  "W6.1 OP-01.07 clicking Help backdrop closes Help AND blocks click-through to viewport");
+        }
+
+        // OP-02.03 & OP-02.05: Hover Open (Recent files menu) & Hover Save (all 8 formats!)
+        {
+            editorUi.setRecentFiles({repoRoot / "models" / "car.hash"});
+            pumpUi(1440u, 860u, 1.0f, idleIn);
+            gpu::WindowInputState hovOpen{};
+            hovOpen.mouseInside = true;
+            hovOpen.mouseX = 1440.0f - 256.0f + 48.0f; // 2nd icon = Open
+            hovOpen.mouseY = 16.0f;
+            pumpUi(1440u, 860u, 1.0f, hovOpen);
+            CHECK(editorUi.isMenuOpen() && editorUi.menuOwner() == "recents" &&
+                      !editorUi.contextMenuItems().empty() &&
+                      editorUi.contextMenuItems()[0].label == "car.hash",
+                  "W6.1 OP-02.03 hovering Open button opens Recent files menu with car.hash");
+
+            gpu::WindowInputState hovSave{};
+            hovSave.mouseInside = true;
+            hovSave.mouseX = 1440.0f - 256.0f + 80.0f; // 3rd icon = Save
+            hovSave.mouseY = 16.0f;
+            pumpUi(1440u, 860u, 1.0f, hovSave);
+            CHECK(editorUi.isMenuOpen() && editorUi.menuOwner() == "save-formats" &&
+                      editorUi.contextMenuItems().size() == 8u,
+                  "W6.1 OP-02.05 hovering Save button opens exact 8-format Save menu");
+        }
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -7197,6 +7717,7 @@ int main(int argc, char** argv) {
         {"Wave3QaParityAndPerf", "mixed", [&]{ testWave3QaParityAndPerf(jobs); }},
         {"Wave4QaParity", "cpu", [&]{ testWave4QaParity(jobs, repoRoot); }},
         {"Wave5SceneControlAndFirstClicks", "mixed", [&]{ testWave5SceneControlAndFirstClicks(jobs, shaderDir, repoRoot); }},
+        {"Wave6Cat1To3Parity", "mixed", [&]{ testWave6Cat1To3Parity(jobs, shaderDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

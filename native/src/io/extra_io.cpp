@@ -24,6 +24,16 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace frame::io {
 
 namespace {
@@ -1249,13 +1259,16 @@ static bool import3mfBytesImpl(std::span<const u8> bytes, const std::string& nam
         createdMats.push_back(scene.addMaterial(std::move(mr)));
     }
 
+    HistoryEntry mergeHist{};
+    mergeHist.label = "Import 3MF";
     EntityId parentGroup = EntityId::invalid();
     if (validParts.size() > 1) {
         EntityCreateDesc gd{};
         gd.guid = nextImportGuid();
         gd.name = name.empty() ? "3MF_Assembly" : name;
         gd.kind = EntityKind::Group;
-        parentGroup = merge ? scene.createEntityWithUndo(gd, "Import 3MF") : scene.createEntity(gd);
+        parentGroup = scene.createEntity(gd);
+        if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(parentGroup)});
         outResult.rootEntities.push_back(parentGroup);
         ++outResult.importedEntities;
     }
@@ -1291,11 +1304,13 @@ static bool import3mfBytesImpl(std::span<const u8> bytes, const std::string& nam
             desc.materialId = createdMats[static_cast<size_t>(pt.matIdx)];
             desc.colorRgba8 = baseColors[static_cast<size_t>(pt.matIdx)];
         }
-        const EntityId eid = (merge && !parentGroup.isValid()) ? scene.createEntityWithUndo(desc, "Import 3MF") : scene.createEntity(desc);
+        const EntityId eid = scene.createEntity(desc);
+        if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         if (!parentGroup.isValid()) outResult.rootEntities.push_back(eid);
         ++outResult.importedEntities;
         ++outResult.importedMeshes;
     }
+    if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
     scene.evaluateHierarchy(jobs);
     outResult.worldBounds = totalBounds;
     return true;
@@ -2005,11 +2020,14 @@ static bool importSvgBytesImpl(std::span<const u8> bytes, const std::string& nam
         outResult.importedEntities = 1;
         outResult.rootEntities     = {eid};
     } else {
+        HistoryEntry mergeHist{};
+        mergeHist.label = "Import SVG";
         EntityCreateDesc gd{};
         gd.guid = nextImportGuid();
         gd.name = name.empty() ? "SVG" : name;
         gd.kind = EntityKind::Group;
-        const EntityId parentGroup = merge ? scene.createEntityWithUndo(gd, "Import SVG") : scene.createEntity(gd);
+        const EntityId parentGroup = scene.createEntity(gd);
+        if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(parentGroup)});
         outResult.rootEntities     = {parentGroup};
         outResult.importedEntities = 1;
         for (auto& pt : parts) {
@@ -2021,11 +2039,13 @@ static bool importSvgBytesImpl(std::span<const u8> bytes, const std::string& nam
             desc.splineData.cage = std::move(pt.cage);
             desc.localSphere     = spline_edit::computeCageSphere(desc.splineData.cage);
             const EntityId eid   = scene.createEntity(desc);
+            if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
             const Aabb3f b       = spline_edit::computeCageAabb(scene.splineData(eid)->cage);
             totalBounds.expand(b.min);
             totalBounds.expand(b.max);
             ++outResult.importedEntities;
         }
+        if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
     }
     scene.evaluateHierarchy(jobs);
     outResult.worldBounds = totalBounds;
@@ -3240,9 +3260,24 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     // fallback cannot retain the saved camera, authoring, programs or materials.
     std::filesystem::path templatePath;
     std::vector<u8> templateBytes;
-    for (const auto& candidate : {std::filesystem::path("index.html"),
-                                 std::filesystem::path("../index.html"),
-                                 std::filesystem::path("../../index.html")}) {
+    std::vector<std::filesystem::path> templateCandidates = {
+        std::filesystem::path("index.html"),
+        std::filesystem::path("../index.html"),
+        std::filesystem::path("../../index.html"),
+    };
+#if defined(_WIN32)
+    {
+        wchar_t exeBuf[MAX_PATH * 4]{};
+        const DWORD n = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
+        if (n > 0 && n < std::size(exeBuf)) {
+            const std::filesystem::path exeDir = std::filesystem::path(exeBuf).parent_path();
+            templateCandidates.push_back(exeDir / "index.html");
+            templateCandidates.push_back(exeDir / ".." / "index.html");
+            templateCandidates.push_back(exeDir / ".." / ".." / "index.html");
+        }
+    }
+#endif
+    for (const auto& candidate : templateCandidates) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(candidate, ec) || ec) continue;
         if (!readFileBytes(candidate, templateBytes, nullptr)) continue;

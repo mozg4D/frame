@@ -1190,13 +1190,16 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         meshes.clear();
     }
 
+    HistoryEntry mergeHist{};
+    mergeHist.label = "Import STEP";
     EntityId parentGroup = EntityId::invalid();
     if (parts.size() > 1) {
         EntityCreateDesc gd{};
         gd.guid = nextImportGuid();
         gd.name = name.empty() ? "STEP_Assembly" : name;
         gd.kind = EntityKind::Group;
-        parentGroup = merge ? scene.createEntityWithUndo(gd, "Import STEP") : scene.createEntity(gd);
+        parentGroup = scene.createEntity(gd);
+        if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(parentGroup)});
         outResult.rootEntities.push_back(parentGroup);
         ++outResult.importedEntities;
     }
@@ -1218,14 +1221,14 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         md.parent      = parentGroup;
         md.meshIndex   = mIdx;
         md.localSphere = sp;
-        const EntityId eid = (merge && !parentGroup.isValid())
-                                 ? scene.createEntityWithUndo(md, "Import STEP")
-                                 : scene.createEntity(md);
+        const EntityId eid = scene.createEntity(md);
+        if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         if (!parentGroup.isValid()) outResult.rootEntities.push_back(eid);
         ++outResult.importedEntities;
         ++outResult.importedMeshes;
     }
 
+    if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
     scene.evaluateHierarchy(jobs);
     outResult.worldBounds = totalBounds;
     return true;

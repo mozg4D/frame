@@ -4789,6 +4789,22 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
     enforceHistoryBudget();
 }
 
+void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
+    if (undoStack_.size() <= static_cast<size_t>(startDepth) + 1u) return;
+    HistoryEntry combined{};
+    combined.label = std::move(label);
+    for (size_t i = startDepth; i < undoStack_.size(); ++i) {
+        auto& e = undoStack_[i];
+        historyBytes_ -= std::min(historyBytes_, e.approxBytes());
+        historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
+        adjustHistoryTextureLeases(e, false);
+        for (auto& op : e.ops) combined.ops.push_back(std::move(op));
+    }
+    undoStack_.resize(startDepth);
+    refreshHistoryTextureBytes();
+    if (!combined.ops.empty()) commitHistory(std::move(combined));
+}
+
 void SceneStore::enforceHistoryBudget() {
     // Include unused stack capacity and both branches. Prefer releasing empty
     // slots before discarding another chronological action.

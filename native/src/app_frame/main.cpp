@@ -1775,7 +1775,7 @@ int main(int argc, char** argv) {
     }
 
     gpu::Win32Window mainWin;
-    if (!mainWin.create(dx12, L"Frame Native — DX12 Core Editor & DXR Path Tracer", 1440, 860, !isHeadlessAiBoot, !skipStreamline)) {
+    if (!mainWin.create(dx12, L"Frame", 1440, 860, !isHeadlessAiBoot, !skipStreamline)) {
         std::fprintf(stderr, "Failed to create main Win32 window\n");
         showStartupErrorDialog("Failed to create DirectX 12 application window / swapchain.");
         return 1;
@@ -2127,9 +2127,9 @@ int main(int argc, char** argv) {
 
     auto updateWindowTitle = [&]() {
         if (currentFilePath.empty()) {
-            mainWin.setTitle(L"Frame Native — Untitled");
+            mainWin.setTitle(L"Frame");
         } else {
-            mainWin.setTitle(L"Frame Native — " + currentFilePath.filename().wstring());
+            mainWin.setTitle(L"Frame - " + currentFilePath.filename().wstring());
         }
     };
 
@@ -2218,8 +2218,10 @@ int main(int argc, char** argv) {
     EntityId    lastSyncedEnvCam     = EntityId::invalid();
     std::string lastSyncedEnvModeStr{};
     std::string lastSyncedEnvPath{};
+    std::function<void()> resetTransientTools;
 
     auto clearToNewScene = [&]() {
+        if (resetTransientTools) resetTransientTools();
         scene.clear();
         scene.ensureDefaultMaterial();
         materials.clearTextures();
@@ -2246,6 +2248,37 @@ int main(int argc, char** argv) {
         gizmo.resetOrthoQuantStep();
         statusBanner = "New empty scene";
     };
+
+    // UI Preferences persistence (%LOCALAPPDATA%/Frame/ui_prefs.txt — e.g. Objects Browser split height)
+    auto uiPrefsFilePath = []() -> std::filesystem::path {
+        if (const char* appData = std::getenv("LOCALAPPDATA"); appData && *appData) {
+            return std::filesystem::path(appData) / "Frame" / "ui_prefs.txt";
+        }
+        return std::filesystem::temp_directory_path() / "frame_ui_prefs.txt";
+    };
+    auto loadUiPrefs = [&]() {
+        std::ifstream pf(uiPrefsFilePath());
+        std::string line;
+        while (std::getline(pf, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            constexpr std::string_view kPrefix = "treeHeightDip=";
+            if (line.starts_with(kPrefix)) {
+                char* endP = nullptr;
+                const f32 val = std::strtof(line.c_str() + kPrefix.size(), &endP);
+                if (endP != line.c_str() + kPrefix.size() && std::isfinite(val) && val >= 40.0f && val <= 4096.0f) {
+                    editorUi.setPreferredTreeHeightDip(val);
+                }
+            }
+        }
+    };
+    auto saveUiPrefs = [&]() {
+        std::error_code ec;
+        const auto p = uiPrefsFilePath();
+        std::filesystem::create_directories(p.parent_path(), ec);
+        std::ofstream wf(p, std::ios::trunc);
+        wf << "treeHeightDip=" << editorUi.preferredTreeHeightDip() << "\n";
+    };
+    loadUiPrefs();
 
     // Recent Files MRU persistence (%LOCALAPPDATA%/Frame/recent.txt, max 10 entries)
     std::vector<std::filesystem::path> recentFiles;
@@ -2330,6 +2363,7 @@ int main(int argc, char** argv) {
                 fileInstanceMgr.noteRootDocumentEvent(path, "opened", scene);
                 recordRecentFile(path);
                 updateWindowTitle();
+                if (resetTransientTools) resetTransientTools();
                 editorUi.resetForNewScene();
                 stackPicker.reset();
                 for (auto& p : panes) p.cam.resetSurfaceMemory();
@@ -2422,7 +2456,9 @@ int main(int argc, char** argv) {
             syncGpuMeshes();
             currentFilePath = path;
             fileInstanceMgr.noteRootDocumentEvent(path, "opened", scene);
+            recordRecentFile(path);
             updateWindowTitle();
+            if (resetTransientTools) resetTransientTools();
             editorUi.resetForNewScene();
             stackPicker.reset();
             for (auto& p : panes) p.cam.resetSurfaceMemory();
@@ -2480,8 +2516,20 @@ int main(int argc, char** argv) {
             statusBanner = "Exported " + fileUtf8;
             return true;
         }
+        if (ext == ".html" || ext == ".htm") {
+            std::vector<u8> htmlBytes;
+            if (!io::exportSceneToHtmlPlayerBytes(scene, assets.canonical, htmlBytes, pathToUtf8(path.stem()), &panes[0].cam, &err)) {
+                statusBanner = "Export failed: " + err;
+                return false;
+            }
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(htmlBytes.data()), static_cast<std::streamsize>(htmlBytes.size()));
+            if (!out.good()) { statusBanner = "Export failed: IO error"; return false; }
+            statusBanner = "Exported " + fileUtf8;
+            return true;
+        }
         if (ext == ".ply" || ext == ".vtk" || ext == ".3mf" || ext == ".svg" || ext == ".dxf" ||
-            ext == ".step" || ext == ".stp" || ext == ".gltf" || ext == ".html" || ext == ".htm") {
+            ext == ".step" || ext == ".stp" || ext == ".gltf") {
             if (!io::saveExtraFormatFile(path, scene, assets.canonical, 1000.0, &err)) { statusBanner = "Export failed: " + err; return false; }
             statusBanner = "Exported " + fileUtf8;
             return true;
@@ -3030,6 +3078,35 @@ int main(int argc, char** argv) {
     Mat4d              lookThroughNavBeforeLocal = Mat4d::identity();
     std::unordered_map<u32, f64> cameraPivotDistMap;
     f64                lastFilePollSec      = 0.0;
+    std::vector<std::filesystem::path> pendingDroppedFiles;
+
+    resetTransientTools = [&]() {
+        meshLineCutActive        = false;
+        meshLineCutPtsLocal.clear();
+        meshBridgeActive         = false;
+        meshBridgeHasEdgeA       = false;
+        splineDrawActive         = false;
+        splineDrawDraggingH      = false;
+        splineDrawIsDraft        = false;
+        splineDrawEntity         = EntityId::invalid();
+        splineDrawLastVert       = kInvalidU32;
+        splineDrawHasPendingOut  = false;
+        splineDirectDragActive   = false;
+        splineLineCutActive      = false;
+        splineLineCutHasStart    = false;
+        splineDragToolMode       = 0u;
+        splineDragToolEntity     = EntityId::invalid();
+        splineSel.clear();
+        selectedPatchCells.clear();
+        uvProjectionMode         = false;
+        uvProjectionTarget       = EntityId::invalid();
+        lookThroughCamera        = false;
+        activeCameraEntity       = EntityId::invalid();
+        lookThroughSyncedValid   = false;
+        lookThroughNavActive     = false;
+        motionKeyDragging        = false;
+        pendingDroppedFiles.clear();
+    };
 
     auto performConvertToSplinePatch = [&]() {
         const EntityId sel = scene.selectedEntity();
@@ -6117,7 +6194,7 @@ int main(int argc, char** argv) {
                                 kin.keyPressed == VK_LSHIFT || kin.keyPressed == VK_RSHIFT ||
                                 kin.keyPressed == VK_LMENU || kin.keyPressed == VK_RMENU);
         const bool isHistoryKey = kin.keyPressedCtrl && (kin.keyPressed == 'Z' || kin.keyPressed == 'Y');
-        if (!isModOnly && kin.keyPressed != VK_RETURN && kin.keyPressed != VK_ESCAPE && !isHistoryKey &&
+        if (!isModOnly && kin.keyPressed != VK_RETURN && kin.keyPressed != VK_ESCAPE && kin.keyPressed != VK_F1 && !isHistoryKey &&
             !(meshLineCutActive && kin.keyPressed == 'V')) {
             meshBridgeActive      = false;
             meshBridgeHasEdgeA    = false;
@@ -6539,8 +6616,6 @@ int main(int argc, char** argv) {
             }
         }
     };
-
-    std::vector<std::filesystem::path> pendingDroppedFiles;
 
     while (mainWin.isOpen()) {
         mainWin.input().beginFrame();
@@ -7124,6 +7199,11 @@ int main(int argc, char** argv) {
                   &compSel,
                   &mainMultiPaneOverlays);
         mainWin.setCursor(editorUi.desiredCursor());
+        if (editorUi.consumeTreeHeightPrefsDirty()) saveUiPrefs();
+        if (!pendingDroppedFiles.empty() && (!editorUi.isMenuOpen() || editorUi.menuOwner() != "drop-files") &&
+            hostEv != ui::EditorHostEvent::DropOpenFiles && hostEv != ui::EditorHostEvent::DropMergeFiles) {
+            pendingDroppedFiles.clear();
+        }
 
         switch (hostEv) {
         case ui::EditorHostEvent::NewScene:  cmdBus.dispatch("file.new"); break;
@@ -8184,7 +8264,13 @@ int main(int argc, char** argv) {
                 }
                 dw.activePaneIdx = activePaneIdx;
                 dw.win = std::make_unique<gpu::Win32Window>();
-                if (dw.win->create(dx12, L"Frame Native — Viewport", 800, 600, true, false)) {
+                const ViewKind dvk = dw.panes[dw.activePaneIdx].cam.viewKind();
+                const std::wstring dtitle = std::wstring(
+                    dvk == ViewKind::Top   ? L"Top"
+                  : dvk == ViewKind::Right ? L"Right"
+                  : dvk == ViewKind::Front ? L"Front"
+                                           : L"Perspective") + L" | Frame";
+                if (dw.win->create(dx12, dtitle, 800, 600, true, false)) {
                     dw.compositeTargets.resize(dx12, dw.win->width(), dw.win->height());
                     dw.panes[dw.activePaneIdx].targets.resize(dx12, dw.win->width(), dw.win->height());
                     activeViewportWindowId = dw.windowId;
@@ -8205,11 +8291,11 @@ int main(int argc, char** argv) {
             }
             dw.activePaneIdx = pIdx;
             const ViewKind vk = dw.panes[pIdx].cam.viewKind();
-            const std::wstring title = std::wstring(L"Frame Native — ") +
-                                       (vk == ViewKind::Top   ? L"Top (XZ)"
-                                      : vk == ViewKind::Right ? L"Right (XY)"
-                                      : vk == ViewKind::Front ? L"Front (YZ)"
-                                                              : L"Perspective");
+            const std::wstring title = std::wstring(
+                                       vk == ViewKind::Top   ? L"Top"
+                                     : vk == ViewKind::Right ? L"Right"
+                                     : vk == ViewKind::Front ? L"Front"
+                                                             : L"Perspective") + L" | Frame";
             dw.win = std::make_unique<gpu::Win32Window>();
             if (dw.win->create(dx12, title, 800, 600, true, false)) {
                 dw.compositeTargets.resize(dx12, dw.win->width(), dw.win->height());
@@ -8270,8 +8356,12 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::DropMergeFiles: {
             const auto files = std::move(pendingDroppedFiles);
             pendingDroppedFiles.clear();
+            const u32 undoBefore = scene.undoDepth();
             for (const auto& f : files) {
                 loadSceneFile(f, true);
+            }
+            if (files.size() > 1u) {
+                scene.coalesceUndoEntriesSince(undoBefore, "Merge files");
             }
             break;
         }

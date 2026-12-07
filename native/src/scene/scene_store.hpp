@@ -810,6 +810,7 @@ public:
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
     void commitTransformDelta(TransformDeltaEntry&& entry);
     void commitHistory(HistoryEntry&& entry);
+    void coalesceUndoEntriesSince(u32 startDepth, std::string label);
     bool undo();
     bool redo();
     void clearHistory();

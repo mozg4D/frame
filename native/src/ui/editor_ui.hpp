@@ -469,7 +469,7 @@ public:
         return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 || enumScrubAct_ != 0u ||
                hslBarDragging_ >= 0 || treeResizing_ || curvesResizing_ || curvesDragKind_ != 0u ||
                treePainting_ || timelineDragging_ || browserDragging_ || browserMarqueeActive_ ||
-               assetDragging_ || uvDraggingIsland_ ||
+               assetDragging_ || uvDraggingIsland_ || panelPanning_ ||
                editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
     }
     bool isHoveringBrowser(f32 mouseX, f32 mouseY) const {
@@ -492,7 +492,7 @@ public:
         return yoga.wantsMouse() || scrubFieldId_ != 0 || pendingNumScrubField_ != 0 ||
                enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
-               timelineDragging_ ||
+               timelineDragging_ || panelPanning_ ||
                browserDragging_ || browserMarqueeActive_ || assetDragging_ || menuOpen_ ||
                showSceneControl_ || showHelp_ || showDoc_;
     }
@@ -500,7 +500,7 @@ public:
     void toggleTimeline()     { showCurves_ = !showCurves_; }
     void toggleDoc()          { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
     void toggleSceneControl() { showSceneControl_ = !showSceneControl_; }
-    void toggleHelp()         { showHelp_ = !showHelp_; }
+    void toggleHelp()         { showHelp_ = !showHelp_; if (showHelp_) closeContextMenu(); }
     void setActiveTab(PanelTab t) { activeTab_ = t; }
     PanelTab activeTab() const { return activeTab_; }
     void beginRenameSelectedEntity(const SceneStore& scene);
@@ -509,9 +509,31 @@ public:
     bool isDocVisible() const      { return showDoc_; }
     bool isHelpVisible() const     { return showHelp_; }
     bool isSceneControlVisible() const { return showSceneControl_; }
+    bool isMenuOpen() const        { return menuOpen_; }
+    const std::string& menuOwner() const { return menuOwner_; }
     void openDropFilesMenu(f32 xPx, f32 yPx);
     gpu::CursorKind desiredCursor() const { return desiredCursor_; }
     gpu::CursorKind desiredStandaloneCursor() const { return desiredStandaloneCursor_; }
+
+    f32  preferredTreeHeightDip() const { return preferredTreeHeightDip_; }
+    void setPreferredTreeHeightDip(f32 dip) {
+        if (dip == dip && dip >= 40.0f && dip <= 8192.0f) {
+            preferredTreeHeightDip_ = dip;
+            treeHeightDip_          = dip;
+            treeHeightInited_       = true;
+        }
+    }
+    bool consumeTreeHeightPrefsDirty() {
+        const bool d = treeHeightPrefsDirty_;
+        treeHeightPrefsDirty_ = false;
+        return d;
+    }
+    f32   matListScrollDip() const { return matListScrollDip_; }
+    Vec4f lastBrowserRectPx() const { return lastBrowserRect_; }
+    Vec4f lastTabstripRectPx() const { return lastTabstripRect_; }
+    Vec4f lastPanelsRectPx() const { return lastPanelsRect_; }
+    Vec4f lastHudRectPx() const { return lastHudRect_; }
+    Vec4f lastHelpRectPx() const { return lastHelpRect_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
     void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
@@ -691,11 +713,15 @@ private:
     PanelTab activeTab_ = PanelTab::Objects;
 
     // Resizable #obWrap and #frame-curves dimensions
-    f32  treeHeightDip_     = 280.0f;
-    bool treeHeightInited_  = false;
-    bool treeResizing_      = false;
-    f32  treeResizeStartY_  = 0.0f;
-    f32  treeResizeStartH_  = 280.0f;
+    f32  preferredTreeHeightDip_ = 280.0f;
+    f32  treeHeightDip_          = 280.0f;
+    bool treeHeightInited_       = false;
+    bool treeHeightPrefsDirty_   = false;
+    bool treeResizing_           = false;
+    f32  treeResizeStartY_       = 0.0f;
+    f32  treeResizeStartH_       = 280.0f;
+    f32  treeResizeStartPref_    = 280.0f;
+    bool treeResizeMoved_        = false;
 
     bool showCurves_         = false;
     f32  curvesHeightDip_    = 180.0f;
@@ -704,12 +730,15 @@ private:
     f32  curvesResizeStartH_ = 180.0f;
     u32  curvesChannelMask_  = 0x7u; // bit0=Pos, bit1=Rot, bit2=Scl
 
-    // Scroll offsets for #obScroll and #panels
-    f64  browserScrollRows_  = 0.0;
-    u32  browserVisibleRows_ = 20;
-    f32  panelScrollDip_     = 0.0f;
-    f32  matListScrollDip_   = 0.0f;
-    f32  texGridScrollDip_   = 0.0f;
+    // Scroll offsets & MMB drag-panning for #obScroll and #panels
+    f64  browserScrollRows_    = 0.0;
+    u32  browserVisibleRows_   = 20;
+    f32  panelScrollDip_       = 0.0f;
+    f32  matListScrollDip_     = 0.0f;
+    f32  texGridScrollDip_     = 0.0f;
+    bool panelPanning_         = false;
+    f32  panelPanStartY_       = 0.0f;
+    f32  panelPanStartScroll_  = 0.0f;
 
     // Tree cache & Fold-All state
     bool                    treeAllFolded_    = false;
@@ -738,6 +767,8 @@ private:
     Vec4f    lastBrowserRect_{};
     Vec4f    lastPanelsRect_{};
     Vec4f    lastTabstripRect_{};
+    Vec4f    lastHudRect_{};
+    Vec4f    lastTextEditRect_{};
     Vec4f    lastRefDropRect_{};
     EntityId lastRefDropOwner_ = EntityId::invalid();
     std::vector<std::pair<u32, Vec4f>> lastVisibleRowRects_;
