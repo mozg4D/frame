@@ -793,6 +793,7 @@ u32 SceneStore::ensureDefaultMaterial() {
     }
     fullGpuUploadPending_ = true;
     ++materialRevision_;
+    ++meshPaletteRevision_;
     return 0u;
 }
 
@@ -3037,7 +3038,21 @@ void SceneStore::setPlantParams(EntityId id, const plants::PlantParams& p, bool 
     if (slot == kInvalidU32) return;
     const plants::PlantParams before = plantParams_.contains(id.raw) ? plantParams_[id.raw] : plants::PlantParams{};
     kinds_[slot] = EntityKind::Plant;
-    plantParams_[id.raw] = p;
+    plants::PlantParams next = p;
+    if (before.preset != next.preset) {
+        // Switching plant species drops stale species-bound library slots & face tags so
+        // duplicated trees never overwrite or inherit the original tree's materials.
+        next.librarySlots.clear();
+        if (auto bIt = plantMatBindings_.find(id.raw); bIt != plantMatBindings_.end()) {
+            if (auto tIt = materialTags_.find(id.raw); tIt != materialTags_.end()) {
+                std::erase_if(tIt->second, [&](const MaterialFaceTag& tg) {
+                    return tg.materialId == bIt->second.barkMatId || tg.materialId == bIt->second.foliageMatId;
+                });
+                if (tIt->second.empty()) materialTags_.erase(tIt);
+            }
+        }
+    }
+    plantParams_[id.raw] = next;
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
     ++structureRevision_;
@@ -3046,7 +3061,7 @@ void SceneStore::setPlantParams(EntityId id, const plants::PlantParams& p, bool 
         op.entityGuid  = guids_[slot];
         op.field       = EntityMetaField::PlantParams;
         op.beforePlant = before;
-        op.afterPlant  = p;
+        op.afterPlant  = next;
         commitHistory(HistoryEntry{"Edit Plant", {std::move(op)}});
     }
 }
@@ -5710,6 +5725,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         for (const auto& sl : pp->librarySlots) {
                             const bool isFol = !sl.foliage.empty() || sl.index == 1u;
                             if (isFol != foliageSlot) continue;
+                            if (foliageSlot && !sl.foliage.empty() && sl.foliage != foliageKey) continue;
                             if (auto mg = Guid128::fromHex(sl.materialUid)) {
                                 const u32 mid = findMaterialByGuid(*mg);
                                 if (mid < materials_.size() && !materials_[mid].isRuntimeExternal) return mid;
@@ -5729,27 +5745,72 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         return kInvalidU32;
                     };
 
-                    const bool freshBinding = (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size() ||
-                                               bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size());
+                    // A plant material that is shared with ANY other alive entity (e.g. original Oak after Duplicate)
+                    // must NEVER be mutated in place when this copy changes preset or season!
+                    auto isMaterialUsedByOther = [&](u32 mid) -> bool {
+                        if (mid == kInvalidU32 || mid >= materials_.size() || isDefaultMaterial(mid)) return true;
+                        for (u32 oi = 0; oi < count(); ++oi) {
+                            if (oi == i) continue;
+                            if (materialIds_[oi] == mid) return true;
+                            const u32 oMesh = meshIndices_[oi];
+                            if (oMesh < meshes.size()) {
+                                const auto& pal = meshes[oMesh].materialPalette;
+                                if (std::find(pal.begin(), pal.end(), mid) != pal.end()) return true;
+                            }
+                        }
+                        for (const auto& [rawId, tags] : materialTags_) {
+                            if (rawId == id.raw) continue;
+                            if (!isAlive(EntityId{rawId})) continue;
+                            for (const auto& tg : tags) {
+                                if (tg.materialId == mid) return true;
+                            }
+                        }
+                        for (const auto& [rawId, otherBind] : plantMatBindings_) {
+                            if (rawId == id.raw) continue;
+                            if (!isAlive(EntityId{rawId})) continue;
+                            if (otherBind.barkMatId == mid || otherBind.foliageMatId == mid) return true;
+                        }
+                        return false;
+                    };
 
-                    // Procedural Bark PNG + Material (deduplicated against existing scene assets/materials across HASH reload)
+                    const bool presetChanged = (bind.barkMatId != kInvalidU32 && bind.lastPreset != pp->preset);
+                    const bool foliageChanged = (bind.foliageMatId != kInvalidU32 &&
+                                                 (bind.lastPreset != pp->preset || bind.lastSeasonBucket != seasonBucket || bind.lastFoliageKey != foliageKey));
+
+                    // Procedural Bark PNG + Material (deduplicated & strictly isolated across duplicated plants)
                     if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
                         bind.barkMatId = resolveLibrarySlotMat(false);
                     }
-                    if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
+                    if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size() || presetChanged) {
                         const u32 barkTexIdx = findOrAddProceduralTex(barkPath, plants::generateProceduralBarkPng(pp->preset));
                         const Guid128 barkTexGuid = textureAssets_[barkTexIdx].uid;
                         const u32 barkNormIdx = findOrAddProceduralTex(barkNPath, plants::generateProceduralBarkNormalPng(pp->preset));
                         const Guid128 barkNormGuid = textureAssets_[barkNormIdx].uid;
-                        bind.barkMatId = findExistingPlantMat(barkName, barkTexIdx, barkTexGuid);
-                        if (bind.barkMatId == kInvalidU32 || bind.barkMatId >= materials_.size()) {
+                        const u32 existingBark = findExistingPlantMat(barkName, barkTexIdx, barkTexGuid);
+                        if (existingBark != kInvalidU32) {
+                            bind.barkMatId = existingBark;
+                        } else if (bind.barkMatId != kInvalidU32 && bind.barkMatId < materials_.size() && !isMaterialUsedByOther(bind.barkMatId)) {
+                            MaterialRecord bm = materials_[bind.barkMatId];
+                            bm.name      = barkName;
+                            bm.h = 0.0; bm.s = 0.0; bm.l = 100.0;
+                            bm.rough     = 91.0;
+                            bm.metal     = 0.0;
+                            bm.bump      = 38.0;
+                            bm.normalY   = 1.0;
+                            bm.alphaMode = 1u;
+                            bm.mapAssets[kMapColor]  = barkTexIdx;
+                            bm.mapGuids[kMapColor]   = barkTexGuid;
+                            bm.mapAssets[kMapNormal] = barkNormIdx;
+                            bm.mapGuids[kMapNormal]  = barkNormGuid;
+                            updateMaterial(bind.barkMatId, bm);
+                        } else {
                             MaterialRecord bm{};
                             bm.uid       = Guid128{};
                             bm.name      = barkName;
                             bm.h = 0.0; bm.s = 0.0; bm.l = 100.0; // White tint so color texture drives exact bark tone
-                            bm.rough     = 88.0;
+                            bm.rough     = 91.0; // Exact index.html plantMaterial() bark rough=91, bump=38
                             bm.metal     = 0.0;
-                            bm.bump      = 100.0;
+                            bm.bump      = 38.0;
                             bm.normalY   = 1.0;
                             bm.alphaMode = 1u; // Opaque
                             bm.mapAssets[kMapColor]  = barkTexIdx;
@@ -5758,57 +5819,46 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                             bm.mapGuids[kMapNormal]  = barkNormGuid;
                             bind.barkMatId = addMaterial(std::move(bm));
                         }
-                    } else if (!freshBinding) {
-                        const u32 barkTexIdx = findOrAddProceduralTex(barkPath, plants::generateProceduralBarkPng(pp->preset));
-                        const Guid128 barkTexGuid = textureAssets_[barkTexIdx].uid;
-                        const u32 barkNormIdx = findOrAddProceduralTex(barkNPath, plants::generateProceduralBarkNormalPng(pp->preset));
-                        const Guid128 barkNormGuid = textureAssets_[barkNormIdx].uid;
-                        MaterialRecord bm = materials_[bind.barkMatId];
-                        bm.name      = barkName;
-                        bm.h = 0.0; bm.s = 0.0; bm.l = 100.0;
-                        bm.bump      = 100.0;
-                        bm.normalY   = 1.0;
-                        bm.mapAssets[kMapColor]  = barkTexIdx;
-                        bm.mapGuids[kMapColor]   = barkTexGuid;
-                        bm.mapAssets[kMapNormal] = barkNormIdx;
-                        bm.mapGuids[kMapNormal]  = barkNormGuid;
-                        updateMaterial(bind.barkMatId, bm);
                     }
 
-                    // Procedural Alpha-Cutout Foliage PNG + SSS=100% Material (deduplicated across HASH reload)
+                    // Procedural Alpha-Cutout Foliage PNG + SSS=100% Material (deduplicated & strictly isolated)
                     if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
                         bind.foliageMatId = resolveLibrarySlotMat(true);
                     }
-                    if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
+                    if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size() || foliageChanged) {
                         const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(*pp));
                         const Guid128 folTexGuid = textureAssets_[folTexIdx].uid;
-                        bind.foliageMatId = findExistingPlantMat(folName, folTexIdx, folTexGuid);
-                        if (bind.foliageMatId == kInvalidU32 || bind.foliageMatId >= materials_.size()) {
+                        const u32 existingFol = findExistingPlantMat(folName, folTexIdx, folTexGuid);
+                        if (existingFol != kInvalidU32) {
+                            bind.foliageMatId = existingFol;
+                        } else if (bind.foliageMatId != kInvalidU32 && bind.foliageMatId < materials_.size() && !isMaterialUsedByOther(bind.foliageMatId)) {
+                            MaterialRecord fm = materials_[bind.foliageMatId];
+                            fm.name        = folName;
+                            fm.h = 0.0; fm.s = 0.0; fm.l = 100.0;
+                            fm.rough       = 77.0;
+                            fm.metal       = 0.0;
+                            fm.bump        = 0.0;
+                            fm.sss         = 100.0;
+                            fm.alphaMode   = 2u;
+                            fm.alphaCutoff = 24.0; // Exact index.html plantMaterial() foliage alphaCutoff=24
+                            fm.mapAssets[kMapColor] = folTexIdx;
+                            fm.mapGuids[kMapColor]  = folTexGuid;
+                            updateMaterial(bind.foliageMatId, fm);
+                        } else {
                             MaterialRecord fm{};
                             fm.uid         = Guid128{};
                             fm.name        = folName;
                             fm.h = 0.0; fm.s = 0.0; fm.l = 100.0; // White tint so seasonal foliage PNG drives exact RGB+A
-                            fm.rough       = 62.0;
+                            fm.rough       = 77.0; // Exact index.html plantMaterial() foliage rough=77, bump=0, sss=100, cutoff=24
                             fm.metal       = 0.0;
+                            fm.bump        = 0.0;
                             fm.sss         = 100.0; // Frame Plants contract: SSS = 100%!
                             fm.alphaMode   = 2u;    // Binary alpha cutout (Early-Z cutout PSO + DXR cutout!)
-                            fm.alphaCutoff = 45.0;
+                            fm.alphaCutoff = 24.0;
                             fm.mapAssets[kMapColor] = folTexIdx;
                             fm.mapGuids[kMapColor]  = folTexGuid;
                             bind.foliageMatId = addMaterial(std::move(fm));
                         }
-                    } else if (!freshBinding) {
-                        const u32 folTexIdx = findOrAddProceduralTex(folPath, plants::generateProceduralFoliagePng(*pp));
-                        const Guid128 folTexGuid = textureAssets_[folTexIdx].uid;
-                        MaterialRecord fm = materials_[bind.foliageMatId];
-                        fm.name        = folName;
-                        fm.h = 0.0; fm.s = 0.0; fm.l = 100.0;
-                        fm.sss         = 100.0;
-                        fm.alphaMode   = 2u;
-                        fm.alphaCutoff = 45.0;
-                        fm.mapAssets[kMapColor] = folTexIdx;
-                        fm.mapGuids[kMapColor]  = folTexGuid;
-                        updateMaterial(bind.foliageMatId, fm);
                     }
                     bind.lastPreset       = pp->preset;
                     bind.lastSeasonBucket = seasonBucket;

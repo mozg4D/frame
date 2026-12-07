@@ -103,7 +103,64 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
     }
     const u32 numMips = calcMipLevels(base.width, base.height);
     mips.reserve(numMips);
-    mips.push_back(base.pixels);
+
+    // Dilate RGB into fully transparent (a == 0) neighbor pixels on mip 0 (leaving alpha strictly 0)
+    // so linear texture filtering at cutout foliage/decal borders never bleeds black (0,0,0) fringes.
+    std::vector<u8> mip0 = base.pixels;
+    bool hasZeroAlpha = false;
+    bool hasOpaqueAlpha = false;
+    const size_t pxCount = static_cast<size_t>(base.width) * base.height;
+    for (size_t i = 0; i < pxCount; ++i) {
+        const u8 a = mip0[i * 4u + 3u];
+        if (a == 0u) hasZeroAlpha = true;
+        else hasOpaqueAlpha = true;
+        if (hasZeroAlpha && hasOpaqueAlpha) break;
+    }
+    if (hasZeroAlpha && hasOpaqueAlpha) {
+        std::vector<u8> validMask(pxCount, 0u);
+        for (size_t i = 0; i < pxCount; ++i) {
+            if (mip0[i * 4u + 3u] > 0u) validMask[i] = 1u;
+        }
+        std::vector<u8> nextPixels = mip0;
+        std::vector<u8> nextMask   = validMask;
+        for (int pass = 0; pass < 3; ++pass) {
+            bool anyFilled = false;
+            for (u32 y = 0; y < base.height; ++y) {
+                const u32 y0 = (y > 0u) ? (y - 1u) : 0u;
+                const u32 y1 = std::min(y + 1u, base.height - 1u);
+                for (u32 x = 0; x < base.width; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * base.width + x;
+                    if (validMask[idx]) continue;
+                    const u32 x0 = (x > 0u) ? (x - 1u) : 0u;
+                    const u32 x1 = std::min(x + 1u, base.width - 1u);
+                    u32 rSum = 0u, gSum = 0u, bSum = 0u, cnt = 0u;
+                    for (u32 ny = y0; ny <= y1; ++ny) {
+                        for (u32 nx = x0; nx <= x1; ++nx) {
+                            const size_t nIdx = static_cast<size_t>(ny) * base.width + nx;
+                            if (!validMask[nIdx]) continue;
+                            rSum += mip0[nIdx * 4u + 0u];
+                            gSum += mip0[nIdx * 4u + 1u];
+                            bSum += mip0[nIdx * 4u + 2u];
+                            ++cnt;
+                        }
+                    }
+                    if (cnt > 0u) {
+                        nextPixels[idx * 4u + 0u] = static_cast<u8>((rSum + (cnt >> 1)) / cnt);
+                        nextPixels[idx * 4u + 1u] = static_cast<u8>((gSum + (cnt >> 1)) / cnt);
+                        nextPixels[idx * 4u + 2u] = static_cast<u8>((bSum + (cnt >> 1)) / cnt);
+                        nextMask[idx] = 1u;
+                        anyFilled = true;
+                    }
+                }
+            }
+            mip0.swap(nextPixels);
+            validMask.swap(nextMask);
+            if (!anyFilled) break;
+            nextPixels = mip0;
+            nextMask   = validMask;
+        }
+    }
+    mips.push_back(std::move(mip0));
 
     u32 prevW = base.width;
     u32 prevH = base.height;
@@ -126,12 +183,31 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
                 const size_t i11 = (static_cast<size_t>(sy1) * prevW + sx1) * 4u;
                 const size_t di  = (static_cast<size_t>(y) * curW + x) * 4u;
 
-                for (u32 c = 0; c < 4u; ++c) {
-                    const u32 sum = static_cast<u32>(src[i00 + c]) +
-                                    static_cast<u32>(src[i10 + c]) +
-                                    static_cast<u32>(src[i01 + c]) +
-                                    static_cast<u32>(src[i11 + c]) + 2u;
-                    dst[di + c] = static_cast<u8>(sum >> 2);
+                const u32 a00 = src[i00 + 3u];
+                const u32 a10 = src[i10 + 3u];
+                const u32 a01 = src[i01 + 3u];
+                const u32 a11 = src[i11 + 3u];
+                const u32 aSum = a00 + a10 + a01 + a11;
+                dst[di + 3u] = static_cast<u8>((aSum + 2u) >> 2);
+
+                if (aSum > 0u) {
+                    // Alpha-weighted RGB downsampling prevents transparent (0,0,0,0) pixels
+                    // from darkening cutout foliage across mip levels!
+                    for (u32 c = 0; c < 3u; ++c) {
+                        const u32 wSum = static_cast<u32>(src[i00 + c]) * a00 +
+                                         static_cast<u32>(src[i10 + c]) * a10 +
+                                         static_cast<u32>(src[i01 + c]) * a01 +
+                                         static_cast<u32>(src[i11 + c]) * a11;
+                        dst[di + c] = static_cast<u8>((wSum + (aSum >> 1)) / aSum);
+                    }
+                } else {
+                    for (u32 c = 0; c < 3u; ++c) {
+                        const u32 sum = static_cast<u32>(src[i00 + c]) +
+                                        static_cast<u32>(src[i10 + c]) +
+                                        static_cast<u32>(src[i01 + c]) +
+                                        static_cast<u32>(src[i11 + c]) + 2u;
+                        dst[di + c] = static_cast<u8>(sum >> 2);
+                    }
                 }
             }
         }

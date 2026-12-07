@@ -54,6 +54,7 @@ struct PlantParams {
     f64         leafSlenderness = 40.0;  // 0..100 ("leaf slenderness")
     u32         seed            = 29;
     f64         unitScale       = 0.001; // mm -> scene units
+    f32         creaseAngleDeg  = 44.0f; // Live Crease Angle preserved across procedural rebuilds
     std::vector<PlantLibrarySlot> librarySlots; // Preserved Web library.slots (uid, materialUID, index, foliage)
 };
 

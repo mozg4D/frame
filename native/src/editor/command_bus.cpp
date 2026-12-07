@@ -1092,7 +1092,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 splineCreationFrameAndPivot(viewKindRaw, d.local, d.pivot);
             }
             d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
-            d.colorRgba8  = packRgba8(102, 208, 248, 255);
+            d.colorRgba8  = packRgba8(128, 128, 128, 255);
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             return {true, "Created " + d.name, id};
         });
@@ -1114,7 +1114,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.kind = EntityKind::Extrude;
             d.extrudeParams.depth     = readDouble(args, "depth", 0.85);
             d.extrudeParams.bevelSize = readDouble(args, "bevelSize", 0.06);
-            d.colorRgba8 = packRgba8(118, 198, 246, 255);
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId exId = scene.createEntity(d);
 
@@ -1164,7 +1164,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.kind = EntityKind::Lathe;
             if (const auto* s = CommandBus::getArg<u32>(args, "segments")) d.latheParams.segments = std::clamp(*s, 3u, 128u);
             d.latheParams.angleDeg = std::clamp(readDouble(args, "angleDeg", 360.0), 1.0, 360.0);
-            d.colorRgba8 = packRgba8(140, 212, 198, 255);
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId latId = scene.createEntity(d);
 
@@ -1213,7 +1213,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.sweepParams.twistDeg = readDouble(args, "twistDeg", 0.0);
             d.sweepParams.scaleEnd = std::clamp(readDouble(args, "scaleEnd", 1.0), 0.05, 10.0);
             d.sweepParams.parallelMovement = true;
-            d.colorRgba8 = packRgba8(122, 186, 246, 255);
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId swId = scene.createEntity(d);
 
@@ -1486,7 +1486,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             }
             splineCreationFrameAndPivot(viewKindRaw, d.local, d.pivot);
             d.materialId = kInvalidU32;
-            d.colorRgba8 = packRgba8(96, 224, 248, 255);
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             scene.markCadDirty();
             return {true, "Created " + d.name, id};
@@ -1508,7 +1508,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (args.contains("density")) d.plantParams.density = std::clamp(readDouble(args, "density", 100.0), 0.0, 100.0);
             if (const auto* s = CommandBus::getArg<u32>(args, "seed")) d.plantParams.seed = std::max(*s, 1u);
             d.name = plants::plantPresetDisplayName(preset);
-            d.colorRgba8 = packRgba8(92, 186, 114, 255);
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
             scene.markCadDirty();
             return {true, "Created Plant (" + d.name + ")", id};
@@ -1544,7 +1544,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 d.splineData.subdiv = d.splinePatchParams.subdiv;
                 d.splineData.autoLod = d.splinePatchParams.autoLod;
             }
-            d.colorRgba8 = packRgba8(96, 204, 248, 255);
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId pid = scene.createEntity(d);
             HistoryEntry hist{};
@@ -1603,7 +1603,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.uniteParams.smoothing = std::max(readDouble(args, "smoothing", 0.06), 0.0);
             if (const auto* o = CommandBus::getArg<u32>(args, "optimize")) d.uniteParams.optimize = std::min(*o, 100u);
             if (const auto* f = CommandBus::getArg<bool>(args, "fast")) d.uniteParams.fast = *f;
-            d.colorRgba8 = packRgba8(138, 198, 252, 255);
+            d.colorRgba8 = packRgba8(128, 128, 128, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId uid = scene.createEntity(d);
             HistoryEntry hist{};
