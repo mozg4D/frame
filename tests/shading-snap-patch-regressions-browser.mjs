@@ -226,12 +226,13 @@ try{
 
   // Monitor SplinePatch LOD + buffer invariants on every rAF tick during drag
   await page.evaluate((patchHash)=>{
-    window.__patchMonitor={ticks:0,lods:new Set(),nullNormals:0,pendingAliasLeaks:0,stop:false};
+    window.__patchMonitor={ticks:0,lods:new Set(),lodDownSwitches:0,nullNormals:0,pendingAliasLeaks:0,stop:false};
     const tick=()=>{
       const pm=frameEngine.scene.meshes.find(m=>m.hashId===patchHash);
       if(pm&&pm.fastPatch){
         window.__patchMonitor.ticks++;
         window.__patchMonitor.lods.add(pm.fastPatch.activeLod);
+        if(pm.fastPatch.activeLod!==pm.fastPatch.fullLod)window.__patchMonitor.lodDownSwitches++;
         if(!pm.renderIndices||!pm.normals||pm.normalCount<=0)window.__patchMonitor.nullNormals++;
         if(pm.renderIndices.label==='pending fast patch aliases'&&pm.fastPatch.normalInFlight)window.__patchMonitor.pendingAliasLeaks++;
       }
@@ -244,8 +245,12 @@ try{
   await page.mouse.move(...hPatch);
   await page.mouse.down();
   await page.mouse.move(hPatch[0]+75,hPatch[1]-25,{steps:24});
-  // Freeze drag-phase LOD/alias monitor BEFORE release (post-release CAD adaptive subdiv may legitimately refine)
-  await page.evaluate(()=>{window.__patchMonitor.stop=true;});
+  await page.waitForTimeout(80);
+  const preUpPatch=await page.evaluate((patchHash)=>{
+    window.__patchMonitor.stop=true;
+    const m=frameEngine.scene.meshes.find(x=>x.hashId===patchHash&&!x.replicaMatrix);
+    return m?{verts:m.vertexCount,tris:m.triangleCount,subdivKey:m.fastPatch?.subdivKey||''}:null;
+  },patchSetup.patchHash);
   await page.mouse.up();
   await page.waitForFunction(()=>!frameEngine.transforming);
   await call('scene.inspect');
@@ -256,7 +261,7 @@ try{
     await frameEngine.renderer.device.queue.onSubmittedWorkDone();
     const sp=(await frameAI.call('spline.inspect',{id:spHash})).data;
     const diag=await frameAI.call('diagnostics.normals',{id:patchHash});
-    const m=frameEngine.scene.meshes.find(x=>x.hashId===patchHash);
+    const m=frameEngine.scene.meshes.find(x=>x.hashId===patchHash&&!x.replicaMatrix);
     let maxAlias=-1,outOfRange=0,aliasLen=0;
     if(m&&m.renderIndices&&m.renderIndices.size>0){
       const dev=frameEngine.renderer.device;
@@ -278,8 +283,12 @@ try{
       v6After:sp?.vertices?.v6||null,
       ticks:window.__patchMonitor.ticks,
       lods:[...window.__patchMonitor.lods],
+      lodDownSwitches:window.__patchMonitor.lodDownSwitches,
       nullNormals:window.__patchMonitor.nullNormals,
       pendingAliasLeaks:window.__patchMonitor.pendingAliasLeaks,
+      afterVerts:m?.vertexCount||0,
+      afterTris:m?.triangleCount||0,
+      afterSubdivKey:m?.fastPatch?.subdivKey||'',
       aliasLen,
       outOfRange,
       maxAlias,
@@ -288,10 +297,11 @@ try{
     };
   },patchSetup);
 
-  check('SplinePatch vertex drag with detached window moves vertex smoothly without LOD thrash or pending alias leaks',
+  check('SplinePatch vertex drag with detached window moves vertex smoothly without Auto-LOD down-switch, post-release jump, or alias leaks',
     Array.isArray(patchReport.v6After)&&Math.hypot(patchReport.v6After[0]-120,patchReport.v6After[1]-120,patchReport.v6After[2]-120)>10&&
-    patchReport.ticks>=5&&patchReport.lods.length===1&&patchReport.nullNormals===0&&patchReport.pendingAliasLeaks===0,
-    patchReport);
+    patchReport.ticks>=5&&patchReport.lodDownSwitches===0&&patchReport.nullNormals===0&&patchReport.pendingAliasLeaks===0&&
+    preUpPatch&&preUpPatch.verts===patchReport.afterVerts&&preUpPatch.tris===patchReport.afterTris&&preUpPatch.subdivKey===patchReport.afterSubdivKey,
+    {preUpPatch,patchReport});
   check('SplinePatch renderIndices stay strictly in-range and diagnostics.normals stays clean after drag',
     patchReport.aliasLen>0&&patchReport.outOfRange===0&&patchReport.maxAlias>=0&&patchReport.maxAlias<patchReport.normalCount&&
     patchReport.diag?.invalidAliases===0&&patchReport.diag?.logicalVertexMismatches===0,
@@ -299,6 +309,87 @@ try{
 
   await patchDetPage.close({runBeforeUnload:true});
   await page.waitForFunction(()=>FrameViewWindows.size===0);
+
+  // =========================================================================
+  // 4. CAD SplinePatch flat-cap & planar-face live refinement during drag:
+  //    dragging a corner out of plane refines live (no frozen 2-tri diagonal fold
+  //    and zero post-release polygon/volume jump) and Escape restores cleanly
+  // =========================================================================
+  await call('scene.new');
+  const flatCube=await call('scene.create',{type:'cube',name:'CadDragCube',params:{'size x':100,'size y':100,'size z':100}});
+  const flatPatch=await call('scene.convert',{id:flatCube.hash});
+  const flatSpHash=(await call('scene.inspect')).objects.find(o=>o.hash===flatPatch.hash)?.sources?.[0];
+  await call('view.set',{index:0,single:true,shading:'solid-isoparms',snap:false,mode:'vertex',coordinates:'object',focus:flatPatch.hash});
+  await call('scene.select',{ids:[flatSpHash],mode:'vertex',components:['v7']});
+  await call('diagnostics.frame',{frames:2});
+
+  const readPatchVol=async(ph)=>page.evaluate(async(patchHash)=>{
+    await frameEngine.draw(true);
+    await frameEngine.renderer.device.queue.onSubmittedWorkDone();
+    const m=frameEngine.scene.meshes.find(x=>x.hashId===patchHash&&!x.replicaMatrix);
+    const dev=frameEngine.renderer.device;
+    const readBuf=async(buf,Type)=>{
+      const rb=dev.createBuffer({size:buf.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const enc=dev.createCommandEncoder();enc.copyBufferToBuffer(buf,0,rb,0,buf.size);dev.queue.submit([enc.finish()]);
+      await rb.mapAsync(GPUMapMode.READ);const out=Array.from(new Type(rb.getMappedRange()));rb.unmap();rb.destroy();return out;
+    };
+    const pos=await readBuf(m.positions,Float32Array),idx=await readBuf(m.indices,Uint32Array);
+    let vol=0;
+    for(let i=0;i<idx.length;i+=3){
+      const a=idx[i]*3,b=idx[i+1]*3,c=idx[i+2]*3;
+      vol+=(pos[a]*(pos[b+1]*pos[c+2]-pos[b+2]*pos[c+1])+pos[a+1]*(pos[b+2]*pos[c]-pos[b]*pos[c+2])+pos[a+2]*(pos[b]*pos[c+1]-pos[b+1]*pos[c]))/6;
+    }
+    const diag=await frameAI.call('diagnostics.normals',{id:patchHash});
+    return {verts:m.vertexCount,tris:m.triangleCount,subdivKey:m.fastPatch?.subdivKey||'',vol,invalidAliases:diag.invalidAliases,mismatches:diag.logicalVertexMismatches};
+  },flatPatch.hash);
+
+  const initFlat=await readPatchVol(flatPatch.hash);
+  const hFlat=await handle('move');
+  await page.mouse.move(...hFlat);
+  await page.mouse.down();
+  await page.mouse.move(hFlat[0]+140,hFlat[1]-110,{steps:20});
+  await page.waitForTimeout(100);
+  const preUpFlat=await readPatchVol(flatPatch.hash);
+  await page.mouse.up();
+  await page.waitForFunction(()=>!frameEngine.transforming);
+  await call('scene.inspect');
+  await page.waitForTimeout(150);
+  const afterUpFlat=await readPatchVol(flatPatch.hash);
+
+  // Now drag a corner belonging to a flat-cap/planar face (v2) on the half-twisted cube
+  await call('scene.select',{ids:[flatSpHash],mode:'vertex',components:['v2']});
+  await call('diagnostics.frame',{frames:2});
+  const hFlat2=await handle('move0');
+  await page.mouse.move(...hFlat2);
+  await page.mouse.down();
+  await page.mouse.move(hFlat2[0]+130,hFlat2[1]+75,{steps:20});
+  await page.waitForTimeout(100);
+  const preUpCap=await readPatchVol(flatPatch.hash);
+  await page.mouse.up();
+  await page.waitForFunction(()=>!frameEngine.transforming);
+  await call('scene.inspect');
+  await page.waitForTimeout(150);
+  const afterUpCap=await readPatchVol(flatPatch.hash);
+
+  // Verify Escape cancel during live CAD topology refinement restores exact pre-drag state
+  const hEsc=await handle('move');
+  await page.mouse.move(...hEsc);
+  await page.mouse.down();
+  await page.mouse.move(hEsc[0]-150,hEsc[1]+90,{steps:12});
+  await page.waitForTimeout(80);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await page.waitForFunction(()=>!frameEngine.transforming);
+  await call('scene.inspect');
+  await page.waitForTimeout(150);
+  const afterEscCap=await readPatchVol(flatPatch.hash);
+
+  check('CAD SplinePatch Cube refines planar/flat-cap faces live during drag with zero post-release polygon or volume jump',
+    initFlat.verts===8&&preUpFlat.verts>initFlat.verts&&preUpFlat.verts===afterUpFlat.verts&&preUpFlat.tris===afterUpFlat.tris&&Math.abs(preUpFlat.vol-afterUpFlat.vol)<1&&
+    preUpCap.verts>afterUpFlat.verts&&preUpCap.verts===afterUpCap.verts&&preUpCap.tris===afterUpCap.tris&&Math.abs(preUpCap.vol-afterUpCap.vol)<1&&
+    afterEscCap.verts===afterUpCap.verts&&afterEscCap.tris===afterUpCap.tris&&Math.abs(afterEscCap.vol-afterUpCap.vol)<1&&
+    afterUpFlat.invalidAliases===0&&afterUpFlat.mismatches===0&&afterUpCap.invalidAliases===0&&afterUpCap.mismatches===0&&afterEscCap.invalidAliases===0&&afterEscCap.mismatches===0,
+    {initFlat,preUpFlat,afterUpFlat,preUpCap,afterUpCap,afterEscCap});
 
   const gpuValidation=await page.evaluate(async()=>{
     const scope=await frameEngine.renderer.device.popErrorScope();
