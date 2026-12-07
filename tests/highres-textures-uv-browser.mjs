@@ -138,8 +138,8 @@ try{
   const winStatus=await call('uv.window',{action:'status'});
   await call('uv.window',{action:'close'});
   const winAfterClose=await call('uv.window',{action:'status'});
-  check('Double-clicking UV tag opens detached uvedit viewer with canvas, live HUD and ZERO editing buttons',
-    popupInspect.hasCanvas&&popupInspect.buttons===0&&popupInspect.hud.includes('6 patches')&&winStatus.open&&winStatus.connected&&!winAfterClose.open,
+  check('Double-clicking UV tag opens detached uvedit viewer with canvas, zero HUD text and ZERO editing buttons',
+    popupInspect.hasCanvas&&popupInspect.buttons===0&&popupInspect.hud===''&&winStatus.open&&winStatus.connected&&!winAfterClose.open,
     {popupInspect,winStatus,winAfterClose});
 
   // 4. Make Editable preserves baked polygon UVs AND To Spline Patch transfers UVs back!

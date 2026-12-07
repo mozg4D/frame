@@ -88,6 +88,7 @@ u32 YogaUiContext::beginBox(const BoxStyle& style, u32 actionId) {
     if (style.minHeightDip >= 0.0f) YGNodeStyleSetMinHeight(n.yg, std::round(style.minHeightDip * scale_));
     if (style.widthPct >= 0.0f)     YGNodeStyleSetWidthPercent(n.yg, style.widthPct);
     if (style.heightPct >= 0.0f)    YGNodeStyleSetHeightPercent(n.yg, style.heightPct);
+    if (style.flexBasisDip >= 0.0f) YGNodeStyleSetFlexBasis(n.yg, std::round(style.flexBasisDip * scale_));
     if (style.flexGrow > 0.0f)      YGNodeStyleSetFlexGrow(n.yg, style.flexGrow);
     YGNodeStyleSetFlexShrink(n.yg, style.flexShrink);
 

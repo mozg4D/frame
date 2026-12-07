@@ -2108,7 +2108,7 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     CHECK(cad::generateExtrude(spline_edit::makeSplineWithHole(1.0, 0.4, 2), ep, extMesh), "Extrude hollow beveled profile succeeds");
     const f64 extVol = cad::computeSignedMeshVolume(extMesh);
     CHECK(extVol > 2.5 && extVol < 4.2, "Extruded hollow rounded square has positive watertight volume");
-    CHECK(extMesh.hasAuthoredUv && extMesh.uvs.size() == extMesh.positions.size(), "Extrude generates authored UVs");
+    CHECK(!extMesh.hasAuthoredUv && extMesh.uvs.size() == extMesh.positions.size(), "Default Extrude omits authored UV tag until explicit UV unwrap");
 
     CanonicalMesh latheMesh{};
     cad::LatheParams lp{};

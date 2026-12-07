@@ -198,9 +198,13 @@ bool Win32Window::create(Dx12Context& ctx, const std::wstring& title, u32 widthD
 
     if (!hwnd_) return false;
 
-    // Dark Windows 11 title bar matching Frame aesthetic & OS Drag-and-Drop support
+    // Dark Windows 11 title bar matching Frame PWA theme_color (#000000) & OS Drag-and-Drop support
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
+    COLORREF captionColor = RGB(0, 0, 0);
+    DwmSetWindowAttribute(hwnd_, 35 /* DWMWA_CAPTION_COLOR */, &captionColor, sizeof(captionColor));
+    COLORREF captionTextColor = RGB(207, 207, 207);
+    DwmSetWindowAttribute(hwnd_, 36 /* DWMWA_TEXT_COLOR */, &captionTextColor, sizeof(captionTextColor));
     DragAcceptFiles(hwnd_, TRUE);
 
     const UINT actualDpi = GetDpiForWindow(hwnd_);
@@ -986,6 +990,13 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DROPFILES: {
         HDROP hDrop = reinterpret_cast<HDROP>(wp);
+        POINT dropPt{};
+        if (DragQueryPoint(hDrop, &dropPt)) {
+            input_.dropPosX = static_cast<f32>(dropPt.x);
+            input_.dropPosY = static_cast<f32>(dropPt.y);
+            input_.mouseX   = input_.dropPosX;
+            input_.mouseY   = input_.dropPosY;
+        }
         const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
         for (UINT i = 0; i < count; ++i) {
             const UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
@@ -1100,11 +1111,114 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
 
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(resolveCursorHandle(cursorKind_));
+            return TRUE;
+        }
+        break;
+
     default:
         break;
     }
 
     return DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+namespace {
+
+HCURSOR createStrokeArrowCursor(bool verticalDown) {
+    constexpr int kSz = 24;
+    struct Seg { f32 x0, y0, x1, y1; };
+    const auto segs = verticalDown
+        ? std::array<Seg, 3>{{{6.0f, 3.0f, 6.0f, 16.0f}, {3.0f, 12.0f, 6.0f, 20.0f}, {6.0f, 20.0f, 9.0f, 12.0f}}}
+        : std::array<Seg, 3>{{{3.0f, 6.0f, 16.0f, 6.0f}, {12.0f, 3.0f, 20.0f, 6.0f}, {20.0f, 6.0f, 12.0f, 9.0f}}};
+
+    auto distSeg = [](f32 px, f32 py, const Seg& s) -> f32 {
+        const f32 dx = s.x1 - s.x0, dy = s.y1 - s.y0;
+        const f32 l2 = dx * dx + dy * dy;
+        const f32 t = (l2 > 1e-6f) ? std::clamp(((px - s.x0) * dx + (py - s.y0) * dy) / l2, 0.0f, 1.0f) : 0.0f;
+        return std::hypot(px - (s.x0 + t * dx), py - (s.y0 + t * dy));
+    };
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size        = sizeof(bi);
+    bi.bV5Width       = kSz;
+    bi.bV5Height      = -kSz;
+    bi.bV5Planes      = 1;
+    bi.bV5BitCount    = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask     = 0x00FF0000u;
+    bi.bV5GreenMask   = 0x0000FF00u;
+    bi.bV5BlueMask    = 0x000000FFu;
+    bi.bV5AlphaMask   = 0xFF000000u;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP hColor = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (hdc) ReleaseDC(nullptr, hdc);
+    if (!hColor || !bits) {
+        if (hColor) DeleteObject(hColor);
+        return LoadCursorW(nullptr, IDC_ARROW);
+    }
+    auto* px = static_cast<u32*>(bits);
+    for (int y = 0; y < kSz; ++y) {
+        for (int x = 0; x < kSz; ++x) {
+            const f32 fx = static_cast<f32>(x) + 0.5f;
+            const f32 fy = static_cast<f32>(y) + 0.5f;
+            f32 d = 1e9f;
+            for (const auto& s : segs) d = std::min(d, distSeg(fx, fy, s));
+            // Outer black stroke radius 2.5px, inner white stroke radius 1.2px
+            const f32 outerA = std::clamp(2.5f + 0.5f - d, 0.0f, 1.0f);
+            const f32 innerA = std::clamp(1.2f + 0.5f - d, 0.0f, 1.0f);
+            const u32 a = static_cast<u32>(std::lround(outerA * 255.0f));
+            const u32 v = static_cast<u32>(std::lround(innerA * 255.0f));
+            px[y * kSz + x] = (a << 24) | (v << 16) | (v << 8) | v;
+        }
+    }
+    HBITMAP hMask = CreateBitmap(kSz, kSz, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon    = FALSE;
+    ii.xHotspot = verticalDown ? 6u : 3u;
+    ii.yHotspot = verticalDown ? 3u : 6u;
+    ii.hbmMask  = hMask;
+    ii.hbmColor = hColor;
+    HCURSOR cur = CreateIconIndirect(&ii);
+    DeleteObject(hColor);
+    if (hMask) DeleteObject(hMask);
+    return cur ? cur : LoadCursorW(nullptr, IDC_ARROW);
+}
+
+} // namespace
+
+HCURSOR Win32Window::resolveCursorHandle(CursorKind kind) {
+    static HCURSOR sTreeChild = nullptr;
+    static HCURSOR sTreeLine  = nullptr;
+    switch (kind) {
+    case CursorKind::Hand:     return LoadCursorW(nullptr, IDC_HAND);
+    case CursorKind::IBeam:    return LoadCursorW(nullptr, IDC_IBEAM);
+    case CursorKind::SizeNS:   return LoadCursorW(nullptr, IDC_SIZENS);
+    case CursorKind::SizeNESW: return LoadCursorW(nullptr, IDC_SIZENESW);
+    case CursorKind::SizeAll:  return LoadCursorW(nullptr, IDC_SIZEALL);
+    case CursorKind::No:       return LoadCursorW(nullptr, IDC_NO);
+    case CursorKind::TreeChild:
+        if (!sTreeChild) sTreeChild = createStrokeArrowCursor(true);
+        return sTreeChild;
+    case CursorKind::TreeLine:
+        if (!sTreeLine) sTreeLine = createStrokeArrowCursor(false);
+        return sTreeLine;
+    case CursorKind::Arrow:
+    default:
+        return LoadCursorW(nullptr, IDC_ARROW);
+    }
+}
+
+void Win32Window::setCursor(CursorKind kind) {
+    if (cursorKind_ == kind) return;
+    cursorKind_ = kind;
+    if (hwnd_ && (input_.mouseInside || GetCapture() == hwnd_)) {
+        SetCursor(resolveCursorHandle(kind));
+    }
 }
 
 } // namespace frame::gpu

@@ -53,6 +53,8 @@ struct WindowInputState {
     u32  keyReleased        = 0;     // Virtual key released this frame (0 if none)
     std::string textInput;           // UTF-8 characters received via WM_CHAR this frame
     std::vector<std::filesystem::path> droppedFiles; // Drag-and-drop files via WM_DROPFILES
+    f32  dropPosX           = 0.0f;  // Drop client X in physical pixels
+    f32  dropPosY           = 0.0f;  // Drop client Y in physical pixels
 
     void beginFrame() {
         mouseDeltaX        = 0.0f;
@@ -82,6 +84,18 @@ struct WindowInputState {
         textInput.clear();
         droppedFiles.clear();
     }
+};
+
+enum class CursorKind : u8 {
+    Arrow = 0,
+    Hand,
+    IBeam,
+    SizeNS,
+    SizeNESW,
+    SizeAll,
+    No,
+    TreeChild,
+    TreeLine,
 };
 
 // Native Win32 Per-Monitor DPI v2 Window with its own DXGI Flip-Model SwapChain.
@@ -139,7 +153,11 @@ public:
     static bool showOpenTextureDialog(HWND owner, std::filesystem::path& outPath);
     static bool showOpenHdriDialog(HWND owner, std::filesystem::path& outPath);
 
+    void setCursor(CursorKind kind);
+    CursorKind cursorKind() const { return cursorKind_; }
+
 private:
+    static HCURSOR resolveCursorHandle(CursorKind kind);
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT onMessage(UINT msg, WPARAM wp, LPARAM lp);
 
@@ -186,6 +204,7 @@ private:
     f32  prevPinchMidY_       = 0.0f;
 
     WindowInputState input_{};
+    CursorKind       cursorKind_ = CursorKind::Arrow;
 };
 
 } // namespace frame::gpu

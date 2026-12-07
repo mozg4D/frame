@@ -33,7 +33,7 @@ void pushTri(CanonicalMesh& m, Vec3f a, Vec3f b, Vec3f c) {
 CanonicalMesh makeCube(f32 sx, f32 sy, f32 sz) {
     CanonicalMesh m;
     m.name = "Cube";
-    m.hasAuthoredUv = true;
+    m.hasAuthoredUv = false;
     const f32 hx = sx * 0.5f, hy = sy * 0.5f, hz = sz * 0.5f;
     pushQuad(m, {-hx, -hy,  hz}, { hx, -hy,  hz}, { hx,  hy,  hz}, {-hx,  hy,  hz}, { 0,  0,  1}); // +Z
     pushQuad(m, { hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx,  hy, -hz}, { hx,  hy, -hz}, { 0,  0, -1}); // -Z
@@ -48,7 +48,7 @@ CanonicalMesh makeCube(f32 sx, f32 sy, f32 sz) {
 CanonicalMesh makePlane(f32 sx, f32 sz, u32 segX, u32 segZ) {
     CanonicalMesh m;
     m.name = "Plane";
-    m.hasAuthoredUv = true;
+    m.hasAuthoredUv = false;
     segX = std::max(segX, 1u);
     segZ = std::max(segZ, 1u);
     const f32 hx = sx * 0.5f, hz = sz * 0.5f;
@@ -81,7 +81,7 @@ CanonicalMesh makePlane(f32 sx, f32 sz, u32 segX, u32 segZ) {
 CanonicalMesh makeTube(f32 outerR, f32 innerR, f32 height, u32 segs) {
     CanonicalMesh m;
     m.name = "Tube";
-    m.hasAuthoredUv = true;
+    m.hasAuthoredUv = false;
     segs = std::max(segs, 6u);
     const f32 rOut = std::max(outerR, 1e-9f);
     const f32 rIn  = std::clamp(innerR, 0.5e-9f, rOut * 0.99f);
@@ -164,7 +164,7 @@ CanonicalMesh makeTube(f32 outerR, f32 innerR, f32 height, u32 segs) {
 CanonicalMesh makeCone(f32 radius, f32 height, u32 segs) {
     CanonicalMesh m;
     m.name = "Cone";
-    m.hasAuthoredUv = true;
+    m.hasAuthoredUv = false;
     segs = std::max(segs, 6u);
     const f32 hy = height * 0.5f;
     const f32 slopeY = radius / std::max(std::sqrt(radius * radius + height * height), 1e-5f);
@@ -212,7 +212,7 @@ CanonicalMesh makeCone(f32 radius, f32 height, u32 segs) {
 CanonicalMesh makeCapsule(f32 radius, f32 bodyHeight, u32 segU, u32 segHemi) {
     CanonicalMesh m;
     m.name = "Capsule";
-    m.hasAuthoredUv = true;
+    m.hasAuthoredUv = false;
     segU    = std::max(segU, 8u);
     segHemi = std::max(segHemi, 3u);
     const f32 halfBody = std::max(bodyHeight * 0.5f, 0.0f);

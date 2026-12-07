@@ -15,7 +15,7 @@ try{
  });
  await page.waitForFunction(()=>window.__controlBackground);check('Arbitrary source can directly access DOM and application internals',await page.evaluate(()=>Object.values(__controlBackground).every(Boolean)));
  const popupPromise=page.waitForEvent('popup');await page.locator('#btnControl').click();let popup=await popupPromise;await popup.waitForLoadState();
- check('Blank Control explains Scene Control and Codex',await popup.locator('#frame-control-empty').isVisible()&&(await popup.locator('#frame-control-empty').textContent()).includes('Tell Codex'));
+ check('Blank Control explains Scene Control and AI assistant',await popup.locator('#frame-control-empty').isVisible()&&(await popup.locator('#frame-control-empty').textContent()).includes('Tell your AI assistant'));
  check('Programs without panel content retain the instruction',await page.evaluate(()=>framePrograms.status().instances.some(i=>i.state==='running')&&frameControl.inspect().panels===0));
  await page.evaluate(()=>{window.__unregisterControl=frameControl.register(({root,document})=>{const p=document.createElement('p');p.id='custom-panel';p.textContent='Arbitrary DOM';root.append(p);return ()=>window.__panelCleaned=(window.__panelCleaned||0)+1;});});
  check('Ordinary main JS can register arbitrary DOM',await popup.locator('#custom-panel').textContent()==='Arbitrary DOM');
