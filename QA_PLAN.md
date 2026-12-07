@@ -26,32 +26,23 @@
 | **Wave 2** | Polygon & Spline Modeling Tools (HTML + EXE): `line-cut-repro.hash`, `Bridge`, `Select Connected` (`U`, Edge & Spline), `Close Polygonal Hole` masks/materials, `Spline Line Cut`, Spline `Ctrl+drag` Copy vs `Shift+drag` Extrude, `Line Cut` outside window | `[x]` Done (2026-12-07) |
 | **Wave 3** | Native EXE Core Interaction & Gizmo Parity: `Ctrl+A` performance, `Make Editable` (`C`) Solid→SplinePatch→Mesh in-place, Component hover highlight & reliable vertex picking, Spline tangent drawing/dragging, Ortho LMB marquee, Multi-view Gizmo & Sunlight visibility/picking/origin, Edge-on Disk picking, Objects Browser empty-click deselect (`W3.9` done) | `[~]` Next (W3.1–W3.8) |
 | **Wave 4** | Rendering, Materials, Plants & Car Parity: Render mode Circle+SplinePatch cyan/blue fix, Plants copy-to-Palm shared foliage overwrite + black polygons, Car 44° Render creases + editable Car Crease Angle, Selection/hover color audit vs HTML | `[ ]` Pending |
-| **Wave 5** | Native `Frame.exe` Scene Control Runtime (per chosen architecture below) + Deep Click-by-Click HTML↔EXE Parity Polish | `[ ]` Pending |
+| **Wave 5** | Native `Frame.exe` Scene Control Runtime (**Approved: Option B — On-Demand System WebView2 + Portable `ctx.api` Live Batch Bridge**) + Deep Click-by-Click HTML↔EXE Parity Polish | `[ ]` Pending |
 | **Wave 6** | Full End-to-End Execution of [`USER_OPERATIONS_CHECKLIST.md`](./USER_OPERATIONS_CHECKLIST.md) (Categories 1–18, HTML + EXE) across chats until 100% `[x]` | `[ ]` Pending |
 
 ---
 
-## Architectural Proposal: Scene Control in `Frame.exe`
+## Approved Architecture: Scene Control in `Frame.exe` (Option B — Locked In)
 
-The user noted that Scene Control should also work natively in `Frame.exe`, likely independently from HTML if needed, and invited concrete architectural proposals.
+**Decision (Approved by user 2026-12-07):** **Option B — On-Demand System WebView2 for the Standalone Scene Control Window Only + Unified Portable `ctx.api` (`frameAI`) Live Simulation Bridge**. No legacy pre-WebView2 Windows fallback bloat needed.
 
-### Current State
-- **HTML (`index.html`):** Scene Control stores JS ESM modules in `.hash` `authorData` (`frame.scene-control`) and runs them in a same-origin popup window (`FrameSceneControl`), mounting arbitrary DOM via `ctx.control.register(mount)` and driving `window.frameCore` / `window.frameAI`.
-- **Native (`Frame.exe`):** Already has `SceneControlProgramStore` + `ProgramFormulaPreflight` (declarative widgets + formula expressions over entity/material/field bindings stored in `.hash`) rendered inside Yoga UI, plus 141 `window.frameAI` JSON-RPC commands via `CommandBus` (`--ai-pipe` / `FrameAiBridge`). Currently has a floating modal with a `"Pop"` button.
-
-### Immediate Step (Wave 1 — Done Regardless of Option)
-- Remove the `"Pop"` button completely: clicking the Scene Control toolbar icon in `Frame.exe` immediately opens the standalone Scene Control OS window (matching HTML).
-- Replace `"Codex"` with universal AI wording in both HTML and EXE (`index.html` Scene Control empty state + Help dialog, and `native/src/ui/editor_ui.cpp`).
-
-### Three Options for Native Scene Control Runtime (Pick One for Wave 5)
-
-| Option | How It Works | Pros | Trade-offs |
-|---|---|---|---|
-| **Option A1 — Native Declarative Widgets + Command Actions (Recommended for Zero-Bloat Pure Native)** | Extend existing `SceneControlProgramStore` so AI agents (via `--ai-pipe` / `.hash`) declare rich native Yoga panels: sections, sliders, numeric inputs (with diagonal scrub), checkboxes, dropdowns, color pickers, buttons, and live readouts bound to expressions + any `CommandBus`/`frameAI` command sequence. | 0 KB extra binary bloat; instant 0.05 ms native UI; 100% single-file `.exe`; already partially built and HASH-serialized. | Cannot execute arbitrary HTML/DOM JS panels from web `.hash` scenes (such as `scenes/crystals.hash`) without a separate native descriptor. |
-| **Option A2 — Embedded QuickJS-NG + Native Yoga UI Builder (`ctx.ui` + `ctx.api`)** | Statically link QuickJS-NG (~400 KB C library) into `Frame.exe`. AI writes real JavaScript stored in `.hash` that runs in-process with direct access to `frameAI`/`CommandBus` + a native UI kit (`ui.slider`, `ui.button`, `ui.row`, `ui.plot`, `ui.text`) rendered by Yoga/Direct2D. | Real Turing-complete JS scripting & procedural generators inside `Frame.exe`; zero Chromium/WebView2; single-file `.exe`; fast startup. | Uses a native `ctx.ui` API instead of browser DOM, so HTML DOM panels still differ unless a thin DOM-subset adapter is added. |
-| **Option B — On-Demand System WebView2 for Scene Control Window Only** | Keep the main editor 100% pure DX12/Yoga (zero WebView2 overhead at startup). Only when the user opens Scene Control (or loads a `.hash` with `start: ready`), host Windows' preinstalled Edge WebView2 inside the Scene Control OS window and bridge `window.frameAI` + core helpers over `postMessage` to `CommandBus`. | **100% `.hash` compatibility** with `index.html` Scene Control scenes (`scenes/crystals.hash` works identically in HTML and EXE); AI writes ONE Scene Control code for both! | Requires WebView2 runtime on Windows (preinstalled on Win11 / modern Win10); needs thin JS shim for `ctx.core` methods backed by `CommandBus`. |
-
-> **Recommendation:** Implement **Option A1** upgrades cleanly (instant standalone native window + working declarative widgets/actions) AND ask the user whether they prefer **Option A2 (Embedded QuickJS-NG)** or **Option B (On-Demand WebView2 for 100% HTML `.hash` compatibility)** for full AI-written code execution in `Frame.exe`.
+### Design Contract (Target Use Case: Virtual Controllers / Klipper-like 3D Printer Panels + 100% Browser `.hash` Compatibility + Plugin Reuse)
+1. **Zero Startup Overhead on Main Editor:** Main `Frame.exe` remains 100% native C++23 / DX12 / Yoga. WebView2 (`WebView2LoaderStatic.lib` using preinstalled Edge WebView2 on Windows 10/11) is instantiated **strictly on demand** when the user opens the Scene Control OS window OR loads a `.hash` scene whose `frame.scene-control` program has `start: "ready"`.
+2. **100% `.hash` Portability (`index.html` ↔ `Frame.exe`):** Both HTML and EXE store and load the exact same `frame.scene-control` ESM/DOM program in `.hash` `authorData`, run the same `mount(ctx)` lifecycle (with full HTML/CSS/Canvas/SVG/WebWorker/WASM support for dashboards, charts, G-code terminals, kinematic planners), and clean up cleanly on `New` / `Open` / `Reload`.
+3. **Portable `ctx.api` (`window.frameAI`) + High-Rate Live Simulation Primitives:**
+   - Bridge `window.frameAI.call(op, args)` and `ctx.api` over WebView2 `postMessage` directly to native `CommandBus` (matching `index.html` schemas).
+   - Add fast non-Undo real-time simulation commands in **both** `index.html` and `Frame.exe` (e.g., `transform.setLiveBatch` for 60–120 FPS multi-axis kinematics like 3D printer gantry/carriage/extruder motion without Undo spam, plus live material/parameter updates and frame/selection event notifications).
+   - Keep the built-in Scene Control AI instruction guiding AI assistants to target the portable `ctx.api` + `ctx.control` surface so generated panels work identically in Browser and `Frame.exe`.
+4. **Shared Role with Plugins:** Engine/plugins own heavy GPU geometry/physics/rendering; Scene Control owns virtual controller logic & custom UI windows; plugins can reuse the same `mount(ctx)` panel contract without duplicating UI across C++ and HTML.
 
 ---
 
@@ -147,8 +138,11 @@ The user noted that Scene Control should also work natively in `Frame.exe`, like
 
 ---
 
-### Wave 5 — Native `Frame.exe` Scene Control Runtime & Deep Click-Through Polish
-- [ ] **W5.1 — Implement Chosen Native Scene Control Runtime** (Option A1 / A2 / B per user preference; keep standalone window & HASH persistence rock solid).
+### Wave 5 — Native `Frame.exe` Scene Control Runtime (Option B) & Deep Click-Through Polish
+- [ ] **W5.1 — Implement On-Demand WebView2 Scene Control Runtime & Portable Live Simulation Bridge (HTML + EXE)**
+  - Host system WebView2 lazily inside `Frame.exe`'s standalone `Scene Control | Frame` OS window (0 overhead until opened or loaded by a `.hash` with `frame.scene-control`).
+  - Bridge `window.frameAI.call` / `ctx.api` / `ctx.control.register(mount)` over WebView2 `postMessage` to native `CommandBus`, loading/saving the exact same `.hash` `frame.scene-control` module as `index.html` (verify `scenes/crystals.hash` and a portable live kinematic controller work in both HTML and EXE).
+  - Add fast non-Undo batched live simulation command(s) (e.g., `transform.setLiveBatch`) in both `index.html` and `Frame.exe` for 60+ FPS virtual controllers (such as a Klipper-like 3D printer panel) + update Scene Control AI prompt to guide portable `ctx.api` usage.
 - [ ] **W5.2 — First-10-Clicks Smoke Test & Regression Harness**
   - Automated end-to-end "First 30 Clicks" smoke test in both Playwright (`index.html`) and native `Frame.exe` covering create primitive -> select -> move/rotate/scale -> quad view -> make editable -> vertex/edge/poly hover & pick -> spline draw & tangent drag -> render mode -> undo/redo.
 
