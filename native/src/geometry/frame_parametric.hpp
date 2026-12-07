@@ -100,6 +100,10 @@ f64 parseMetricDiameterMm(std::string_view sizeStr, f64 fallbackMm = 6.0);
 // - Nut / Washer / Bolt: hardware mounting plane at Y=0!
 bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh);
 
+// Generates an exact editable cubic Bezier SplineCageData v4 for any parametric solid
+// (Stage 1 of Make Editable: ParamSolid -> SplinePatch + editable Spline child).
+bool generateParamSolidCage(const ParamSolidDesc& desc, SplineCageData& outCage);
+
 // Generates an exact cubic Bezier SplineCageData v4 for any parametric spline
 // (Square, Circle, Polyhedron, Text, Helix, Gear, Pulley)
 bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage);

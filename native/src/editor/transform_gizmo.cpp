@@ -2428,13 +2428,15 @@ void TransformGizmo::buildDrawListFrame(Vec3d pivotWorld,
                                         u32 viewW,
                                         u32 viewH,
                                         f32 uiScale,
-                                        GizmoDrawList& outList) const {
+                                        GizmoDrawList& outList,
+                                        bool showHoverHighlight) const {
     outList.clear();
 
     Vec2f originPx{};
     if (!cam.projectWorldToScreen(pivotWorld, viewW, viewH, originPx)) return;
 
-    const auto signs = dragging_ ? frozenSigns_ : computeReflectionSigns(pivotWorld, basis, cam);
+    const bool activeDragView = dragging_ && isActiveViewMatch(cam, viewW, viewH);
+    const auto signs = activeDragView ? frozenSigns_ : computeReflectionSigns(pivotWorld, basis, cam);
     std::vector<ProjectedGizmoShape> shapes;
     buildProjectedFrameGizmoShapes(pivotWorld, basis, signs, allowScale, allowRotate,
                                    coordSpace_ == CoordSpace::Object, cam, viewW, viewH, uiScale, shapes);
@@ -2442,7 +2444,7 @@ void TransformGizmo::buildDrawListFrame(Vec3d pivotWorld,
     // Emit exact Frame HTML combined gizmo triangles (translucent idle, fully opaque on hover/active!)
     for (const auto& shape : shapes) {
         const bool active  = dragging_ && (activePart_ == shape.part);
-        const bool hovered = !dragging_ && (hoveredPart_ == shape.part);
+        const bool hovered = showHoverHighlight && !dragging_ && (hoveredPart_ == shape.part);
         const f32  alpha   = (active || hovered) ? 1.0f : shape.idleAlpha;
         const u32  col     = packHexRgb(shape.hexRgb, alpha);
         for (const auto& t : shape.tris) {
@@ -2573,12 +2575,13 @@ void TransformGizmo::buildDrawList(const SceneStore& scene,
                                    u32 viewW,
                                    u32 viewH,
                                    f32 uiScale,
-                                   GizmoDrawList& outList) const {
+                                   GizmoDrawList& outList,
+                                   bool showHoverHighlight) const {
     outList.clear();
     Vec3d pivotWorld{};
     Mat4d basis = Mat4d::identity();
     if (!computeFrame(scene, pivotWorld, basis)) return;
-    buildDrawListFrame(pivotWorld, basis, !pivotEdit_, true, cam, viewW, viewH, uiScale, outList);
+    buildDrawListFrame(pivotWorld, basis, !pivotEdit_, true, cam, viewW, viewH, uiScale, outList, showHoverHighlight);
 }
 
 void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
@@ -2645,17 +2648,17 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
             const f32 th = isSel ? 1.8f : 1.25f;
 
             if (!lp || lp->kind == LightKind::Directional) {
-                // Sun core + 8 radial rays + directional light beam arrow along -axX (emits from +X toward origin)
+                // Sun core + 8 radial rays + directional light emission beam along +axX (matches HTML nativeHelperShape!)
                 emitCircle(orig, axY, axZ, s * 0.42, 16, th, baseCol);
                 for (int r = 0; r < 8; ++r) {
                     const f64 a = static_cast<f64>(r) * (kPiD * 0.25);
                     const Vec3d d = axY * std::cos(a) + axZ * std::sin(a);
                     emitSeg(orig + d * (s * 0.52), orig + d * (s * 0.82), th * 0.85f, baseCol);
                 }
-                const Vec3d tip = orig - axX * (s * 2.1);
+                const Vec3d tip = orig + axX * (s * 2.2);
                 emitSeg(orig, tip, th, baseCol);
-                emitSeg(tip, tip + axX * (s * 0.45) + axY * (s * 0.22), th, baseCol);
-                emitSeg(tip, tip + axX * (s * 0.45) - axY * (s * 0.22), th, baseCol);
+                emitSeg(tip, tip - axX * (s * 0.45) + axZ * (s * 0.22), th, baseCol);
+                emitSeg(tip, tip - axX * (s * 0.45) - axZ * (s * 0.22), th, baseCol);
             } else {
                 // Point light: 3 orthogonal bulb rings + soft shadow radius ring when selected
                 emitCircle(orig, axX, axY, s * 0.45, 16, th, baseCol);
@@ -2736,6 +2739,139 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
             }
         }
     }
+}
+
+EntityId TransformGizmo::pickSceneHelper(const SceneStore& scene,
+                                         const ViewportCamera& cam,
+                                         u32 viewW,
+                                         u32 viewH,
+                                         f32 uiScale,
+                                         f32 mouseX,
+                                         f32 mouseY,
+                                         EntityId excludeCameraId,
+                                         f32* outViewDepth) {
+    const u32 n = scene.count();
+    if (n == 0 || viewW == 0 || viewH == 0 || !scene.hasSceneHelpers()) return EntityId::invalid();
+
+    std::vector<u32> helperSlots;
+    scene.collectHelperSlots(helperSlots);
+    if (helperSlots.empty()) return EntityId::invalid();
+
+    const auto& ids    = scene.entityIds();
+    const auto& kinds  = scene.kinds();
+    const auto& worlds = scene.worldTransforms();
+
+    const f32 hitRad = 11.0f * std::max(uiScale, 1.0f);
+    f32 bestDist = hitRad;
+    f32 bestDepth = 1e30f;
+    EntityId winner = EntityId::invalid();
+
+    auto testPt = [&](EntityId eid, Vec3d wPt) {
+        Vec2f p{};
+        f32 depth = 0.0f;
+        if (!cam.projectWorldToScreen(wPt, viewW, viewH, p, &depth)) return;
+        const f32 d = std::hypot(p.x - mouseX, p.y - mouseY);
+        if (d <= bestDist && (!winner.isValid() || d < bestDist - 0.5f || depth < bestDepth)) {
+            bestDist = d;
+            bestDepth = depth;
+            winner = eid;
+        }
+    };
+
+    auto testSeg = [&](EntityId eid, Vec3d a, Vec3d b) {
+        Vec2f sa{}, sb{};
+        f32 da = 0.0f, db = 0.0f;
+        if (!cam.projectWorldToScreen(a, viewW, viewH, sa, &da) ||
+            !cam.projectWorldToScreen(b, viewW, viewH, sb, &db)) return;
+        const f32 abx = sb.x - sa.x;
+        const f32 aby = sb.y - sa.y;
+        const f32 l2 = abx * abx + aby * aby;
+        const f32 t = (l2 > 1e-6f) ? std::clamp(((mouseX - sa.x) * abx + (mouseY - sa.y) * aby) / l2, 0.0f, 1.0f) : 0.0f;
+        const f32 qx = sa.x + abx * t;
+        const f32 qy = sa.y + aby * t;
+        const f32 d = std::hypot(mouseX - qx, mouseY - qy);
+        const f32 qd = da + (db - da) * t;
+        if (d <= bestDist && (!winner.isValid() || d < bestDist - 0.5f || qd < bestDepth)) {
+            bestDist = d;
+            bestDepth = qd;
+            winner = eid;
+        }
+    };
+
+    auto testCircle = [&](EntityId eid, Vec3d center, Vec3d uAxis, Vec3d vAxis, f64 radius, u32 segs) {
+        Vec3d prev = center + uAxis * radius;
+        for (u32 s = 1; s <= segs; ++s) {
+            const f64 ang = (2.0 * kPiD * static_cast<f64>(s)) / static_cast<f64>(segs);
+            const Vec3d cur = center + uAxis * (radius * std::cos(ang)) + vAxis * (radius * std::sin(ang));
+            testSeg(eid, prev, cur);
+            prev = cur;
+        }
+    };
+
+    for (u32 i : helperSlots) {
+        if (i >= n) continue;
+        const EntityKind k = kinds[i];
+        if (k != EntityKind::Light && k != EntityKind::Camera && k != EntityKind::Target) continue;
+        if (!scene.isSlotVisibleEffective(i)) continue;
+        const EntityId eid = ids[i];
+        if (eid == excludeCameraId) continue;
+
+        const Mat4d& w   = worlds[i];
+        const Vec3d orig = w.translationVec();
+        const Vec3d axX  = normalize(w.transformVector({1.0, 0.0, 0.0}));
+        const Vec3d axY  = normalize(w.transformVector({0.0, 1.0, 0.0}));
+        const Vec3d axZ  = normalize(w.transformVector({0.0, 0.0, 1.0}));
+        const f64 s = std::clamp(cam.worldPerPixelAt(orig, viewH) * 28.0 * static_cast<f64>(uiScale), 0.12, 25.0);
+
+        if (k == EntityKind::Light) {
+            const auto* lp = scene.lightParams(eid);
+            if (lp && !lp->showHelper) continue;
+            testPt(eid, orig);
+            if (!lp || lp->kind == LightKind::Directional) {
+                testCircle(eid, orig, axY, axZ, s * 0.42, 12);
+                for (int r = 0; r < 8; ++r) {
+                    const f64 a = static_cast<f64>(r) * (kPiD * 0.25);
+                    const Vec3d d = axY * std::cos(a) + axZ * std::sin(a);
+                    testSeg(eid, orig + d * (s * 0.52), orig + d * (s * 0.82));
+                }
+                const Vec3d tip = orig + axX * (s * 2.2);
+                testSeg(eid, orig, tip);
+                testSeg(eid, tip, tip - axX * (s * 0.45) + axZ * (s * 0.22));
+                testSeg(eid, tip, tip - axX * (s * 0.45) - axZ * (s * 0.22));
+            } else {
+                testCircle(eid, orig, axX, axY, s * 0.45, 12);
+                testCircle(eid, orig, axY, axZ, s * 0.45, 12);
+                testCircle(eid, orig, axZ, axX, s * 0.45, 12);
+            }
+        } else if (k == EntityKind::Camera) {
+            const auto* cp = scene.cameraParams(eid);
+            const f64 fovRad = (cp ? std::clamp(cp->fovDeg, 10.0, 140.0) : 45.0) * (kPiD / 180.0);
+            const f64 aspect = (cp && cp->resY > 0) ? (static_cast<f64>(cp->resX) / static_cast<f64>(cp->resY)) : (16.0 / 9.0);
+            const Vec3d fwd = -axZ;
+            const f64 dFar = s * 2.10;
+            const f64 hFar = dFar * std::tan(fovRad * 0.5);
+            const f64 wFar = hFar * aspect;
+            const Vec3d farC = orig + fwd * dFar;
+            const Vec3d f00 = farC - axX * wFar - axY * hFar;
+            const Vec3d f10 = farC + axX * wFar - axY * hFar;
+            const Vec3d f11 = farC + axX * wFar + axY * hFar;
+            const Vec3d f01 = farC - axX * wFar + axY * hFar;
+            testPt(eid, orig);
+            testSeg(eid, orig, f00); testSeg(eid, orig, f10);
+            testSeg(eid, orig, f11); testSeg(eid, orig, f01);
+            testSeg(eid, f00, f10);  testSeg(eid, f10, f11);
+            testSeg(eid, f11, f01);  testSeg(eid, f01, f00);
+        } else if (k == EntityKind::Target) {
+            const f64 r = s * 0.45;
+            testPt(eid, orig);
+            testSeg(eid, orig - axX * r, orig + axX * r);
+            testSeg(eid, orig - axY * r, orig + axY * r);
+            testSeg(eid, orig - axZ * r, orig + axZ * r);
+        }
+    }
+
+    if (winner.isValid() && outViewDepth) *outViewDepth = bestDepth;
+    return winner;
 }
 
 } // namespace frame::editor

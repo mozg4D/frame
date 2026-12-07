@@ -186,7 +186,8 @@ public:
                             u32 viewW,
                             u32 viewH,
                             f32 uiScale,
-                            GizmoDrawList& outList) const;
+                            GizmoDrawList& outList,
+                            bool showHoverHighlight = true) const;
 
     // Object-mode convenience wrappers
     GizmoPart hitTest(const SceneStore& scene,
@@ -226,7 +227,8 @@ public:
                        u32 viewW,
                        u32 viewH,
                        f32 uiScale,
-                       GizmoDrawList& outList) const;
+                       GizmoDrawList& outList,
+                       bool showHoverHighlight = true) const;
 
     // Component-mode drag lifecycle (Vertex / Edge / Polygon editing on a CanonicalMesh)
     bool beginComponentDrag(const SceneStore& scene,
@@ -273,6 +275,17 @@ public:
                                           f32 uiScale,
                                           EntityId excludeCameraId,
                                           GizmoDrawList& outList);
+
+    // Picks visible Light (Sunlight/Point), Camera, or Target helper under screen pixel (mouseX, mouseY).
+    static EntityId pickSceneHelper(const SceneStore& scene,
+                                    const ViewportCamera& cam,
+                                    u32 viewW,
+                                    u32 viewH,
+                                    f32 uiScale,
+                                    f32 mouseX,
+                                    f32 mouseY,
+                                    EntityId excludeCameraId,
+                                    f32* outViewDepth = nullptr);
 
     bool updateComponentDrag(const SceneStore& scene,
                              CanonicalMesh& mesh,

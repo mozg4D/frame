@@ -1344,6 +1344,262 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
     }
 }
 
+bool generateParamSolidCage(const ParamSolidDesc& desc, SplineCageData& outCage) {
+    outCage = SplineCageData{};
+    outCage.version = 4;
+    outCage.approxAngle = std::clamp(desc.approxAngleDeg, 2.0, 60.0);
+
+    constexpr f64 kKappa = 0.5522847498307936;
+    auto addV = [&](Vec3d p) -> u32 {
+        const u32 idx = static_cast<u32>(outCage.vertices.size());
+        outCage.vertices.push_back({"v" + std::to_string(idx), p});
+        return idx;
+    };
+    auto addSeg = [&](u32 a, u32 b, Vec3d ha, Vec3d hb, bool soft) -> u32 {
+        const u32 idx = static_cast<u32>(outCage.segments.size());
+        SplineSegment s{};
+        s.id      = "s" + std::to_string(idx);
+        s.a       = a;
+        s.b       = b;
+        s.ha      = ha;
+        s.hb      = hb;
+        s.soft    = soft;
+        s.hasSoft = soft;
+        outCage.segments.push_back(std::move(s));
+        return idx;
+    };
+    auto addCell = [&](std::initializer_list<SplineCellEdgeRef> refs, bool /*planar*/) {
+        SplineCell cell{};
+        cell.loops.emplace_back(refs.begin(), refs.end());
+        outCage.sourceCells.push_back(std::move(cell));
+    };
+
+    auto buildSphereCage = [&](f64 r) {
+        const f64 k = kKappa * r;
+        const u32 px = addV({+r, 0.0, 0.0});
+        const u32 nx = addV({-r, 0.0, 0.0});
+        const u32 py = addV({0.0, +r, 0.0});
+        const u32 ny = addV({0.0, -r, 0.0});
+        const u32 pz = addV({0.0, 0.0, +r});
+        const u32 nz = addV({0.0, 0.0, -r});
+
+        auto arc = [&](u32 a, u32 b) -> u32 {
+            const Vec3d ua = normalize(outCage.vertices[a].pos);
+            const Vec3d ub = normalize(outCage.vertices[b].pos);
+            return addSeg(a, b, ub * k, ua * k, true);
+        };
+        // Equator XZ (CCW from -Y: px -> pz -> nx -> nz -> px)
+        const u32 e_px_pz = arc(px, pz);
+        const u32 e_pz_nx = arc(pz, nx);
+        const u32 e_nx_nz = arc(nx, nz);
+        const u32 e_nz_px = arc(nz, px);
+        // Upper meridians (py -> equator)
+        const u32 e_py_px = arc(py, px);
+        const u32 e_py_pz = arc(py, pz);
+        const u32 e_py_nx = arc(py, nx);
+        const u32 e_py_nz = arc(py, nz);
+        // Lower meridians (ny -> equator)
+        const u32 e_ny_px = arc(ny, px);
+        const u32 e_ny_pz = arc(ny, pz);
+        const u32 e_ny_nx = arc(ny, nx);
+        const u32 e_ny_nz = arc(ny, nz);
+
+        // 4 upper octants (outward CCW)
+        addCell({{e_py_pz, false}, {e_px_pz, true},  {e_py_px, true}},  false);
+        addCell({{e_py_nx, false}, {e_pz_nx, true},  {e_py_pz, true}},  false);
+        addCell({{e_py_nz, false}, {e_nx_nz, true},  {e_py_nx, true}},  false);
+        addCell({{e_py_px, false}, {e_nz_px, true},  {e_py_nz, true}},  false);
+        // 4 lower octants (outward CCW)
+        addCell({{e_ny_px, false}, {e_px_pz, false}, {e_ny_pz, true}},  false);
+        addCell({{e_ny_pz, false}, {e_pz_nx, false}, {e_ny_nx, true}},  false);
+        addCell({{e_ny_nx, false}, {e_nx_nz, false}, {e_ny_nz, true}},  false);
+        addCell({{e_ny_nz, false}, {e_nz_px, false}, {e_ny_px, true}},  false);
+    };
+
+    switch (desc.shape) {
+    case SplineShapeType::Cube: {
+        // Exact authored origin: minimum corner at (0, 0, 0) -> [0..sx] x [0..sy] x [0..sz]
+        const f64 sx = std::max(desc.sizeX, 1e-9);
+        const f64 sy = std::max(desc.sizeY, 1e-9);
+        const f64 sz = std::max(desc.sizeZ, 1e-9);
+        const u32 v000 = addV({0.0, 0.0, 0.0});
+        const u32 v100 = addV({sx,  0.0, 0.0});
+        const u32 v110 = addV({sx,  sy,  0.0});
+        const u32 v010 = addV({0.0, sy,  0.0});
+        const u32 v001 = addV({0.0, 0.0, sz});
+        const u32 v101 = addV({sx,  0.0, sz});
+        const u32 v111 = addV({sx,  sy,  sz});
+        const u32 v011 = addV({0.0, sy,  sz});
+
+        const Vec3d z0{0.0, 0.0, 0.0};
+        const u32 e000_100 = addSeg(v000, v100, z0, z0, false);
+        const u32 e100_110 = addSeg(v100, v110, z0, z0, false);
+        const u32 e110_010 = addSeg(v110, v010, z0, z0, false);
+        const u32 e010_000 = addSeg(v010, v000, z0, z0, false);
+
+        const u32 e001_101 = addSeg(v001, v101, z0, z0, false);
+        const u32 e101_111 = addSeg(v101, v111, z0, z0, false);
+        const u32 e111_011 = addSeg(v111, v011, z0, z0, false);
+        const u32 e011_001 = addSeg(v011, v001, z0, z0, false);
+
+        const u32 e000_001 = addSeg(v000, v001, z0, z0, false);
+        const u32 e100_101 = addSeg(v100, v101, z0, z0, false);
+        const u32 e110_111 = addSeg(v110, v111, z0, z0, false);
+        const u32 e010_011 = addSeg(v010, v011, z0, z0, false);
+
+        // 6 planar outward-facing quad cells
+        addCell({{e001_101, false}, {e101_111, false}, {e111_011, false}, {e011_001, false}}, true); // +Z
+        addCell({{e000_100, true},  {e010_000, true},  {e110_010, true},  {e100_110, true}},  true); // -Z
+        addCell({{e100_101, true},  {e100_110, false}, {e110_111, false}, {e101_111, true}},  true); // +X
+        addCell({{e000_001, false}, {e011_001, true},  {e010_011, true},  {e010_000, false}}, true); // -X
+        addCell({{e111_011, true},  {e110_111, true},  {e110_010, false}, {e010_011, false}}, true); // +Y
+        addCell({{e000_100, false}, {e100_101, false}, {e001_101, true},  {e000_001, true}},  true); // -Y
+        return true;
+    }
+
+    case SplineShapeType::Cylinder: {
+        // Exact authored origin: bottom centre at (0, 0, 0), Y in [0..h]
+        const f64 r = std::max(desc.diameter * 0.5, 1e-9);
+        const f64 h = std::max(desc.height, 1e-9);
+        const f64 k = kKappa * r;
+        const Vec3d z0{0.0, 0.0, 0.0};
+        u32 bot[4]{}, top[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const f64 a = static_cast<f64>(i) * (kPiD * 0.5);
+            bot[i] = addV({r * std::cos(a), 0.0, r * std::sin(a)});
+            top[i] = addV({r * std::cos(a), h,   r * std::sin(a)});
+        }
+        u32 botArc[4]{}, topArc[4]{}, rail[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) & 3;
+            const f64 a0 = static_cast<f64>(i) * (kPiD * 0.5);
+            const f64 a1 = static_cast<f64>(j) * (kPiD * 0.5);
+            const Vec3d ha{-std::sin(a0) * k, 0.0,  std::cos(a0) * k};
+            const Vec3d hb{ std::sin(a1) * k, 0.0, -std::cos(a1) * k};
+            botArc[i] = addSeg(bot[i], bot[j], ha, hb, true);
+            topArc[i] = addSeg(top[i], top[j], ha, hb, true);
+            rail[i]   = addSeg(bot[i], top[i], z0, z0, false);
+        }
+        // Bottom cap (-Y), Top cap (+Y), and 4 side walls (outward)
+        addCell({{botArc[0], false}, {botArc[1], false}, {botArc[2], false}, {botArc[3], false}}, true);
+        addCell({{topArc[3], true},  {topArc[2], true},  {topArc[1], true},  {topArc[0], true}},  true);
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) & 3;
+            addCell({{topArc[i], false}, {rail[j], true}, {botArc[i], true}, {rail[i], false}}, false);
+        }
+        return true;
+    }
+
+    case SplineShapeType::Tube: {
+        // Exact authored origin: bottom centre at (0, 0, 0), Y in [0..h]; center bore strictly OPEN!
+        const f64 rOut = std::max(desc.outerDiameter * 0.5, 2e-9);
+        const f64 rIn  = std::clamp(desc.innerDiameter * 0.5, 1e-9, rOut * 0.99);
+        const f64 h    = std::max(desc.height, 1e-9);
+        const f64 kOut = kKappa * rOut;
+        const f64 kIn  = kKappa * rIn;
+        const Vec3d z0{0.0, 0.0, 0.0};
+
+        u32 oBot[4]{}, oTop[4]{}, iBot[4]{}, iTop[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const f64 a = static_cast<f64>(i) * (kPiD * 0.5);
+            const f64 ca = std::cos(a), sa = std::sin(a);
+            oBot[i] = addV({rOut * ca, 0.0, rOut * sa});
+            oTop[i] = addV({rOut * ca, h,   rOut * sa});
+            iBot[i] = addV({rIn  * ca, 0.0, rIn  * sa});
+            iTop[i] = addV({rIn  * ca, h,   rIn  * sa});
+        }
+        u32 oBotA[4]{}, oTopA[4]{}, iBotA[4]{}, iTopA[4]{};
+        u32 oRail[4]{}, iRail[4]{}, bRad[4]{}, tRad[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) & 3;
+            const f64 a0 = static_cast<f64>(i) * (kPiD * 0.5);
+            const f64 a1 = static_cast<f64>(j) * (kPiD * 0.5);
+            const Vec3d haO{-std::sin(a0) * kOut, 0.0,  std::cos(a0) * kOut};
+            const Vec3d hbO{ std::sin(a1) * kOut, 0.0, -std::cos(a1) * kOut};
+            const Vec3d haI{-std::sin(a0) * kIn,  0.0,  std::cos(a0) * kIn};
+            const Vec3d hbI{ std::sin(a1) * kIn,  0.0, -std::cos(a1) * kIn};
+            oBotA[i] = addSeg(oBot[i], oBot[j], haO, hbO, true);
+            oTopA[i] = addSeg(oTop[i], oTop[j], haO, hbO, true);
+            iBotA[i] = addSeg(iBot[i], iBot[j], haI, hbI, true);
+            iTopA[i] = addSeg(iTop[i], iTop[j], haI, hbI, true);
+            oRail[i] = addSeg(oBot[i], oTop[i], z0, z0, false);
+            iRail[i] = addSeg(iBot[i], iTop[i], z0, z0, false);
+            bRad[i]  = addSeg(oBot[i], iBot[i], z0, z0, false);
+            tRad[i]  = addSeg(oTop[i], iTop[i], z0, z0, false);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) & 3;
+            // Outer wall (outward)
+            addCell({{oTopA[i], false}, {oRail[j], true},  {oBotA[i], true},  {oRail[i], false}}, false);
+            // Inner wall (inward toward bore axis)
+            addCell({{iBotA[i], false}, {iRail[j], false}, {iTopA[i], true},  {iRail[i], true}},  false);
+            // Top annular ring sector (+Y)
+            addCell({{oTopA[i], true},  {tRad[i],  false}, {iTopA[i], false}, {tRad[j],  true}},  true);
+            // Bottom annular ring sector (-Y)
+            addCell({{oBotA[i], false}, {bRad[j],  false}, {iBotA[i], true},  {bRad[i],  true}},  true);
+        }
+        return true;
+    }
+
+    case SplineShapeType::Sphere: {
+        const f64 r = std::max(desc.diameter * 0.5, 1e-9);
+        buildSphereCage(r);
+        return true;
+    }
+
+    case SplineShapeType::Capsule: {
+        const f64 r    = std::max(desc.diameter * 0.5, 1e-9);
+        const f64 cylH = std::max(desc.height, 0.0);
+        if (cylH <= 1e-6 * std::max(1.0, r)) {
+            buildSphereCage(r);
+            return true;
+        }
+        const f64 halfC = 0.5 * cylH;
+        const f64 k     = kKappa * r;
+        const u32 botV  = addV({0.0, -halfC - r, 0.0});
+        const u32 topV  = addV({0.0, +halfC + r, 0.0});
+        u32 low[4]{}, high[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const f64 a = static_cast<f64>(i) * (kPiD * 0.5);
+            low[i]  = addV({r * std::cos(a), -halfC, r * std::sin(a)});
+            high[i] = addV({r * std::cos(a), +halfC, r * std::sin(a)});
+        }
+        u32 botM[4]{}, midR[4]{}, topM[4]{}, lowA[4]{}, highA[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) & 3;
+            const f64 a0 = static_cast<f64>(i) * (kPiD * 0.5);
+            const f64 a1 = static_cast<f64>(j) * (kPiD * 0.5);
+            const Vec3d rad0{std::cos(a0), 0.0, std::sin(a0)};
+            botM[i]  = addSeg(botV,    low[i],  rad0 * k, Vec3d{0.0, -k, 0.0}, true);
+            midR[i]  = addSeg(low[i],  high[i], Vec3d{0.0, cylH / 3.0, 0.0}, Vec3d{0.0, -cylH / 3.0, 0.0}, true);
+            topM[i]  = addSeg(high[i], topV,    Vec3d{0.0, +k, 0.0}, rad0 * k, true);
+            const Vec3d ha{-std::sin(a0) * k, 0.0,  std::cos(a0) * k};
+            const Vec3d hb{ std::sin(a1) * k, 0.0, -std::cos(a1) * k};
+            lowA[i]  = addSeg(low[i],  low[j],  ha, hb, true);
+            highA[i] = addSeg(high[i], high[j], ha, hb, true);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) & 3;
+            addCell({{topM[j],  true},  {highA[i], true},  {topM[i], false}}, false);
+            addCell({{highA[i], false}, {midR[j],  true},  {lowA[i], true}, {midR[i], false}}, false);
+            addCell({{botM[i],  false}, {lowA[i],  false}, {botM[j], true}},  false);
+        }
+        return true;
+    }
+
+    case SplineShapeType::Nut:
+    case SplineShapeType::Washer:
+    case SplineShapeType::Bolt: {
+        CanonicalMesh tmp{};
+        if (!generateParamSolid(desc, tmp)) return false;
+        return spline_edit::convertMeshToSplinePatch(tmp, outCage, 44.0f);
+    }
+
+    default:
+        return false;
+    }
+}
+
 bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     outCage = SplineCageData{};
     outCage.version = 4;
