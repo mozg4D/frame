@@ -29,10 +29,11 @@ static_assert(sizeof(QuadPatchPushConstants) == 64);
 
 } // namespace
 
-bool Dx12QuadPatchSolver::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
-    ctx_ = &ctx;
-    auto* dev     = ctx_->device();
-    auto* rootSig = ctx_->globalRootSignature();
+bool Dx12QuadPatchSolver::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos) {
+    ctx_       = &ctx;
+    shaderDir_ = shaderDir;
+    for (auto& f : psoReady_) f.store(false, std::memory_order_relaxed);
+    auto* dev = ctx_->device();
 
     DX_CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc_)));
     DX_CHECK(dev->CreateCommandList(
@@ -43,8 +44,22 @@ bool Dx12QuadPatchSolver::init(gpu::Dx12Context& ctx, const std::filesystem::pat
     computeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     FRAME_ASSERT(computeEvent_ != nullptr);
 
+    if (!deferPsos) {
+        ensurePipelines();
+        return psoRelax_ && psoBezierFit_ && psoG1Align_;
+    }
+    return true;
+}
+
+void Dx12QuadPatchSolver::compileDeferredPso(u32 index) {
+    if (index >= kDeferredPsoCount || !ctx_) return;
+    if (psoReady_[index].load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(psoMutex_);
+    if (psoReady_[index].load(std::memory_order_relaxed) || !ctx_) return;
+    auto* dev     = ctx_->device();
+    auto* rootSig = ctx_->globalRootSignature();
     auto makePso = [&](const char* dxilName, const wchar_t* debugName) {
-        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir / dxilName);
+        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / dxilName);
         if (bytes.empty()) return gpu::ComPtr<ID3D12PipelineState>{};
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = rootSig;
@@ -54,11 +69,14 @@ bool Dx12QuadPatchSolver::init(gpu::Dx12Context& ctx, const std::filesystem::pat
         pso->SetName(debugName);
         return pso;
     };
+    if (index == 0u)      psoRelax_     = makePso("quad_patch_relax.dxil",  L"PsoQuadPatchRelax");
+    else if (index == 1u) psoBezierFit_ = makePso("quad_patch_bezier.dxil", L"PsoQuadPatchBezier");
+    else                  psoG1Align_   = makePso("quad_patch_g1.dxil",     L"PsoQuadPatchG1");
+    psoReady_[index].store(true, std::memory_order_release);
+}
 
-    psoRelax_     = makePso("quad_patch_relax.dxil",  L"PsoQuadPatchRelax");
-    psoBezierFit_ = makePso("quad_patch_bezier.dxil", L"PsoQuadPatchBezier");
-    psoG1Align_   = makePso("quad_patch_g1.dxil",     L"PsoQuadPatchG1");
-    return psoRelax_ && psoBezierFit_ && psoG1Align_;
+void Dx12QuadPatchSolver::ensurePipelines() {
+    for (u32 i = 0u; i < kDeferredPsoCount; ++i) compileDeferredPso(i);
 }
 
 void Dx12QuadPatchSolver::waitComputeIdle() {
@@ -103,6 +121,8 @@ void Dx12QuadPatchSolver::shutdown() {
     psoRelax_.Reset();
     psoBezierFit_.Reset();
     psoG1Align_.Reset();
+    for (auto& f : psoReady_) f.store(false, std::memory_order_relaxed);
+    shaderDir_.clear();
     computeCmd_.Reset();
     computeAlloc_.Reset();
     computeFence_.Reset();
@@ -291,6 +311,8 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     gpu::Dx12Context::emitBarriers(computeCmd_.Get(), preBarriers, {});
 
     // Pass 1: Ping-pong tangential quad relaxation + full-res BVH projection
+    ensurePipelines();
+    if (!psoRelax_ || !psoBezierFit_ || !psoG1Align_) return false;
     u32 curIdx = 0u;
     const u32 relaxGroups = (qv + 63u) / 64u;
     computeCmd_->SetPipelineState(psoRelax_.Get());

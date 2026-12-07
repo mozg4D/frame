@@ -4,7 +4,10 @@
 #include "geometry/quad_spline_patch.hpp"
 #include "gpu/dx12_context.hpp"
 
+#include <array>
+#include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <vector>
 
 namespace frame::render {
@@ -16,10 +19,17 @@ namespace frame::render {
 // ============================================================================
 class Dx12QuadPatchSolver {
 public:
-    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
+    static constexpr u32 kDeferredPsoCount = 3u;
+
+    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos = false);
     void shutdown();
 
-    [[nodiscard]] bool isReady() const { return ctx_ != nullptr && psoRelax_ != nullptr; }
+    void compileDeferredPso(u32 index);
+    void ensurePipelines();
+
+    [[nodiscard]] bool isReady() const {
+        return ctx_ != nullptr && (psoReady_[0].load(std::memory_order_acquire) || !shaderDir_.empty());
+    }
 
     // Upload or reuse cached GPU BVH for `bvhKey` and execute all 3 compute stages on Compute Queue.
     bool solve(u64 bvhCacheKey,
@@ -37,7 +47,10 @@ private:
     void ensureUploadBuf(u64 neededBytes);
     void ensureReadbackBuf(u64 neededBytes);
 
-    gpu::Dx12Context* ctx_ = nullptr;
+    gpu::Dx12Context*     ctx_ = nullptr;
+    std::filesystem::path shaderDir_;
+    std::mutex            psoMutex_;
+    std::array<std::atomic<bool>, kDeferredPsoCount> psoReady_{};
 
     gpu::ComPtr<ID3D12CommandAllocator>    computeAlloc_;
     gpu::ComPtr<ID3D12GraphicsCommandList7> computeCmd_;

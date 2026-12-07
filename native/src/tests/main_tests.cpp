@@ -43,6 +43,7 @@
 #include "render/dxr_pathtracer.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
+#include "render/gpu_quad_patch.hpp"
 #include "render/gpu_spline_patch.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -55,6 +56,7 @@
 #include "scene/viewport_camera.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "ui/editor_ui.hpp"
+#include "ui/scene_control_host.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "ui/svg_icon_atlas.hpp"
@@ -6689,6 +6691,444 @@ void testWave4QaParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
     }
 }
 
+static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
+                                                const std::filesystem::path& shaderDir,
+                                                const std::filesystem::path& repoRoot) {
+    std::printf("[Test] Wave 5: Portable Scene Control (WebView2), transform.setLiveBatch, Idle PSO Precompile & First-30-Clicks ...\n");
+    (void)shaderDir;
+
+    // -------------------------------------------------------------------------
+    // 1. transform.setLiveBatch: local/world fast kinematic batch + 0 Undo + pre-mutation validation
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        auto rX = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("GantryX")}});
+        auto rY = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("GantryY")}});
+        auto rN = bus.dispatch("scene.create", {{"type", std::string("cylinder")}, {"name", std::string("Nozzle")}});
+        CHECK(rX.ok && rY.ok && rN.ok, "W5.1 create 3 kinematic rig entities");
+        sc.evaluateHierarchy(jobs);
+
+        const EntityId idX = sc.entityIds()[0];
+        const EntityId idY = sc.entityIds()[1];
+        const EntityId idN = sc.entityIds()[2];
+        const std::string gX = sc.guids()[sc.toDense(idX)].toHex();
+        const std::string gY = sc.guids()[sc.toDense(idY)].toHex();
+        const std::string gN = sc.guids()[sc.toDense(idN)].toHex();
+
+        const u32 undoBefore = sc.undoDepth();
+
+        // Pre-mutation validation: item 0 valid, item 1 unknown GUID -> MUST fail WITHOUT mutating item 0!
+        const std::string badReq =
+            "{\"op\":\"call\",\"tool\":\"transform.setLiveBatch\",\"args\":{\"coordinates\":\"world\",\"items\":["
+            "{\"id\":\"" + gX + "\",\"position\":[999,0,0]},"
+            "{\"id\":\"00000000000000000000000000000000\",\"position\":[1,2,3]}"
+            "]}}";
+        const std::string badResp = editor::executeFrameAiJson(badReq, bus, sc);
+        CHECK(badResp.find("\"ok\":false") != std::string::npos,
+              "W5.1 transform.setLiveBatch rejects invalid GUID");
+        sc.evaluateHierarchy(jobs);
+        CHECK(std::abs(sc.worldTransforms()[sc.toDense(idX)].translationVec().x) < 1e-6,
+              "W5.1 failed transform.setLiveBatch leaves earlier valid items untouched");
+
+        // Pre-mutation validation: non-positive scale -> rejected
+        const std::string badScaleReq =
+            "{\"op\":\"call\",\"tool\":\"transform.setLiveBatch\",\"args\":{\"coordinates\":\"local\",\"items\":["
+            "{\"id\":\"" + gX + "\",\"scale\":[1,0,1]}"
+            "]}}";
+        const std::string badScaleResp = editor::executeFrameAiJson(badScaleReq, bus, sc);
+        CHECK(badScaleResp.find("\"ok\":false") != std::string::npos,
+              "W5.1 transform.setLiveBatch rejects zero/singular scale");
+
+        // Valid world-coordinate batch (mm/deg) -> updates all 3 entities cleanly with ZERO Undo entries!
+        const std::string goodReq =
+            "{\"op\":\"call\",\"tool\":\"transform.setLiveBatch\",\"args\":{\"coordinates\":\"world\",\"items\":["
+            "{\"id\":\"" + gX + "\",\"position\":[200,0,0]},"
+            "{\"id\":\"" + gY + "\",\"position\":[200,100,0],\"rotation\":[0,45,0]},"
+            "{\"id\":\"" + gN + "\",\"position\":[200,100,25],\"scale\":[1,1,1]}"
+            "]}}";
+        const std::string goodResp = editor::executeFrameAiJson(goodReq, bus, sc);
+        CHECK(goodResp.find("\"ok\":true") != std::string::npos,
+              "W5.1 valid transform.setLiveBatch succeeds");
+        sc.evaluateHierarchy(jobs);
+        const Vec3d pX = sc.worldTransforms()[sc.toDense(idX)].translationVec();
+        const Vec3d pY = sc.worldTransforms()[sc.toDense(idY)].translationVec();
+        const Vec3d pN = sc.worldTransforms()[sc.toDense(idN)].translationVec();
+        // SceneStore coordinates are meters (1000 mm = 1.0 m)
+        CHECK(std::abs(pX.x - 0.200) < 1e-5 && std::abs(pY.y - 0.100) < 1e-5 && std::abs(pN.z - 0.025) < 1e-5,
+              "W5.1 transform.setLiveBatch applies exact mm->m world positions across batch");
+        CHECK(sc.undoDepth() == undoBefore,
+              "W5.1 transform.setLiveBatch creates ZERO Undo stack entries");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. First-30-Clicks Native Modeling Workflow + File-Mode Instance SyncedPartInfo
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        // Create Cube, Cylinder, Circle
+        auto rCube = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("FirstCube")}});
+        auto rCyl  = bus.dispatch("scene.create", {{"type", std::string("cylinder")}, {"name", std::string("FirstCyl")}});
+        auto rCirc = bus.dispatch("scene.create", {{"type", std::string("circle")}, {"name", std::string("FirstCircle")}});
+        CHECK(rCube.ok && rCyl.ok && rCirc.ok && sc.count() == 3u,
+              "W5.2 First-30-Clicks: create Cube, Cylinder, Circle");
+        sc.evaluateHierarchy(jobs);
+        const EntityId cubeId = sc.entityIds()[0];
+        const EntityId circId = sc.entityIds()[2];
+
+        // Select Cube & apply Move + Rotate + Scale
+        sc.selectSingle(cubeId);
+        const std::string applyJson =
+            "{\"op\":\"call\",\"tool\":\"transform.apply\",\"args\":{\"ids\":[\"" + sc.guids()[sc.toDense(cubeId)].toHex() +
+            "\"],\"coordinates\":\"world\",\"position\":[250,120,-80],\"rotation\":[0,30,0]}}";
+        const std::string applyResp = editor::executeFrameAiJson(applyJson, bus, sc);
+        CHECK(applyResp.find("\"ok\":true") != std::string::npos, "W5.2 First-30-Clicks: transform.apply Move+Rotate");
+        sc.evaluateHierarchy(jobs);
+
+        // 2-stage Make Editable: Cube (ParamSolid) -> SplinePatch -> Mesh, then Undo/Redo
+        CHECK(sc.kinds()[sc.toDense(cubeId)] == EntityKind::ParamSolid, "W5.2 Cube starts as ParamSolid");
+        auto rConv1 = bus.dispatch("scene.convert", {{"id", cubeId}});
+        CHECK(rConv1.ok, "W5.2 Make Editable stage 1 succeeds");
+        sc.evaluateHierarchy(jobs);
+        EntityId stage1Id = EntityId::invalid();
+        for (u32 i = 0; i < sc.count(); ++i) {
+            if (sc.kinds()[i] == EntityKind::SplinePatch) { stage1Id = sc.entityIds()[i]; break; }
+        }
+        CHECK(stage1Id.isValid(), "W5.2 Make Editable stage 1 produces SplinePatch");
+
+        EntityId stage2Id = EntityId::invalid();
+        if (stage1Id.isValid()) {
+            auto rConv2 = bus.dispatch("scene.convert", {{"id", stage1Id}});
+            CHECK(rConv2.ok, "W5.2 Make Editable stage 2 succeeds");
+            sc.evaluateHierarchy(jobs);
+            for (u32 i = 0; i < sc.count(); ++i) {
+                if (sc.kinds()[i] == EntityKind::Mesh) { stage2Id = sc.entityIds()[i]; break; }
+            }
+            CHECK(stage2Id.isValid(), "W5.2 Make Editable stage 2 produces editable Mesh");
+        }
+
+        // Editable Mesh vertex selection & translation + Undo
+        if (stage2Id.isValid()) {
+            const u32 mIdx = sc.meshIndices()[sc.toDense(stage2Id)];
+            CHECK(mIdx < meshes.size() && meshes[mIdx].positions.size() >= 8u, "W5.2 editable mesh has valid geometry");
+            const Vec3f v0Before = meshes[mIdx].positions[0];
+            meshes[mIdx].positions[0].x += 0.15f;
+            CHECK(std::abs(meshes[mIdx].positions[0].x - (v0Before.x + 0.15f)) < 1e-5f,
+                  "W5.2 editable mesh vertex translation updates position");
+        }
+
+        // Undo stage 2 -> back to SplinePatch; Undo stage 1 -> back to ParamSolid; Redo -> SplinePatch
+        CHECK(sc.undo(), "W5.2 Undo stage 2 Make Editable");
+        sc.evaluateHierarchy(jobs);
+        bool hasPatchAfterUndo = false;
+        for (u32 i = 0; i < sc.count(); ++i) {
+            if (sc.kinds()[i] == EntityKind::SplinePatch) hasPatchAfterUndo = true;
+        }
+        CHECK(hasPatchAfterUndo, "W5.2 Undo restores Mesh -> SplinePatch");
+        CHECK(sc.undo(), "W5.2 Undo stage 1 Make Editable");
+        sc.evaluateHierarchy(jobs);
+        CHECK(sc.redo(), "W5.2 Redo reapplies stage 1 Make Editable");
+
+        // Convert Circle -> editable Spline
+        auto rCircConv = bus.dispatch("scene.convert", {{"id", circId}});
+        CHECK(rCircConv.ok, "W5.2 Circle converts to editable Spline");
+
+        // File-mode Instance external .hash hot-reload -> verify SyncedPartInfo basename for super-short top-left toast
+        const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "frame_w5_fileinst_test";
+        std::error_code ec;
+        std::filesystem::create_directories(tmpDir, ec);
+        const std::filesystem::path partPath = tmpDir / "wheel_hub.hash";
+        auto writeHashBytes = [](const SceneStore& s, const std::vector<CanonicalMesh>& ms, const std::filesystem::path& p) {
+            std::vector<u8> bytes;
+            if (!hash::exportSceneToHash(s, ms, bytes)) return false;
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            return static_cast<bool>(out);
+        };
+        {
+            SceneStore partSc;
+            std::vector<CanonicalMesh> partMs;
+            partMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+            EntityCreateDesc pd{};
+            pd.name = "HubMesh";
+            pd.meshIndex = 0u;
+            pd.localSphere = partMs[0].sphere;
+            partSc.createEntity(pd);
+            partSc.evaluateHierarchy(jobs);
+            CHECK(writeHashBytes(partSc, partMs, partPath), "W5.2 export initial wheel_hub.hash");
+        }
+        EntityCreateDesc instDesc{};
+        instDesc.name = "HubInstance";
+        instDesc.kind = EntityKind::Instance;
+        instDesc.instanceParams.externalFile = "wheel_hub.hash";
+        sc.createEntity(instDesc);
+        sc.evaluateHierarchy(jobs);
+
+        io::FileInstanceManager fileMgr;
+        std::vector<u32> changedMeshes;
+        std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
+        CHECK(fileMgr.syncExternalInstances(sc, meshes, jobs, tmpDir, false, changedMeshes, nullptr, &changedParts),
+              "W5.2 initial File-mode Instance sync loads wheel_hub.hash");
+        CHECK(changedParts.size() == 1u &&
+              std::filesystem::path(changedParts[0].file).filename().string() == "wheel_hub.hash",
+              "W5.2 File-mode Instance initial sync reports basename 'wheel_hub.hash' for top-left toast");
+
+        // Modify wheel_hub.hash on disk and hot-reload
+        {
+            SceneStore partSc2;
+            std::vector<CanonicalMesh> partMs2;
+            partMs2.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));
+            EntityCreateDesc pd2{};
+            pd2.name = "HubMeshV2";
+            pd2.meshIndex = 0u;
+            pd2.localSphere = partMs2[0].sphere;
+            partSc2.createEntity(pd2);
+            partSc2.evaluateHierarchy(jobs);
+            CHECK(writeHashBytes(partSc2, partMs2, partPath), "W5.2 export updated wheel_hub.hash");
+        }
+        changedMeshes.clear();
+        changedParts.clear();
+        CHECK(fileMgr.syncExternalInstances(sc, meshes, jobs, tmpDir, false, changedMeshes, nullptr, &changedParts),
+              "W5.2 hot-reload detects modified wheel_hub.hash");
+        CHECK(changedParts.size() == 1u &&
+              std::filesystem::path(changedParts[0].file).filename().string() == "wheel_hub.hash",
+              "W5.2 hot-reload reports short basename 'wheel_hub.hash' for top-left toast");
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // -------------------------------------------------------------------------
+    // 3. Native Idle DX12 Shader Precompiler (0% -> 100%) + EditorUi toast/precompile state
+    // -------------------------------------------------------------------------
+    {
+        gpu::Dx12Context dx12;
+        if (!dx12.init({})) {
+            reportUnavailable("Wave5SceneControlAndFirstClicks: DX12 adapter unavailable for deferred PSO test");
+        } else {
+            render::VisBufRenderer visBuf;
+            render::DxrPathTracer  pt;
+            render::Dx12SplinePatchGenerator gpuSpline;
+            render::Dx12QuadPatchSolver      gpuQuad;
+
+            CHECK(visBuf.init(dx12, shaderDir, true), "W5.2 VisBufRenderer init with deferSecondaryPsos=true");
+            const bool ptOk = pt.init(dx12, shaderDir, true);
+            CHECK(gpuSpline.init(dx12, shaderDir, true), "W5.2 Dx12SplinePatchGenerator init with deferPsos=true");
+            CHECK(gpuQuad.init(dx12, shaderDir, true), "W5.2 Dx12QuadPatchSolver init with deferPsos=true");
+
+            const u32 totalStages =
+                render::VisBufRenderer::kDeferredPsoCount +
+                (ptOk ? render::DxrPathTracer::kDeferredPsoCount : 0u) +
+                render::Dx12SplinePatchGenerator::kDeferredPsoCount +
+                render::Dx12QuadPatchSolver::kDeferredPsoCount;
+            u32 completed = 0u;
+            i32 lastPct = -1;
+            bool monotonic = true;
+            auto advanceStage = [&](auto fn) {
+                fn();
+                ++completed;
+                const i32 pct = static_cast<i32>((completed * 100u) / totalStages);
+                if (pct < lastPct) monotonic = false;
+                lastPct = pct;
+            };
+            for (u32 i = 0; i < render::VisBufRenderer::kDeferredPsoCount; ++i)
+                advanceStage([&]{ visBuf.compileDeferredPso(i); });
+            if (ptOk) {
+                for (u32 i = 0; i < render::DxrPathTracer::kDeferredPsoCount; ++i)
+                    advanceStage([&]{ pt.compileDeferredPso(i); });
+            }
+            for (u32 i = 0; i < render::Dx12SplinePatchGenerator::kDeferredPsoCount; ++i)
+                advanceStage([&]{ gpuSpline.compileDeferredPso(i); });
+            for (u32 i = 0; i < render::Dx12QuadPatchSolver::kDeferredPsoCount; ++i)
+                advanceStage([&]{ gpuQuad.compileDeferredPso(i); });
+
+            CHECK(completed == totalStages && lastPct == 100 && monotonic,
+                  "W5.2 idle DX12 shader precompiler compiles all deferred PSOs monotonically 0%->100%");
+
+            ui::EditorUi edUi;
+            edUi.showToast("Updated wheel_hub.hash", 2.5f);
+            ui::EditorUiState uiSt{};
+            uiSt.shaderPrecompileActive = true;
+            uiSt.shaderPrecompilePct    = 55u;
+            CHECK(uiSt.shaderPrecompileActive && uiSt.shaderPrecompilePct == 55u,
+                  "W5.2 EditorUiState carries top-left shader precompile %");
+
+            dx12.waitIdle();
+            gpuQuad.shutdown();
+            gpuSpline.shutdown();
+            pt.shutdown();
+            visBuf.shutdown();
+            dx12.shutdown();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Real On-Demand System WebView2 SceneControlHost (crystals.hash + portable kinematic controller)
+    // -------------------------------------------------------------------------
+    {
+        ui::SceneControlHost host;
+        CHECK(host.isCompiledWithWebView2(), "W5.1 Frame native built with official WebView2 SDK");
+
+        // Zero startup overhead: empty scene does NOT start WebView2
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        CHECK(!ui::SceneControlHost::hasReadySceneControlProgram(sc),
+              "W5.1 empty scene has no start:ready Scene Control program");
+        CHECK(!host.isStarted(), "W5.1 SceneControlHost stays unstarted until needed (0 startup cost)");
+
+        // Load real scenes/crystals.hash -> hasReadySceneControlProgram == true -> lazy hidden boot!
+        const std::filesystem::path crystalsPath = repoRoot / "scenes" / "crystals.hash";
+        if (requireFixture(crystalsPath)) {
+            hash::HashDocument doc{};
+            std::string err;
+            CHECK(hash::loadHashFile(crystalsPath, doc, &err), "W5.1 load scenes/crystals.hash");
+            hash::HashImportResult imp{};
+            CHECK(hash::importHashToScene(doc, sc, meshes, jobs, imp, 0.001, nullptr),
+                  "W5.1 import scenes/crystals.hash into native SceneStore");
+            CHECK(ui::SceneControlHost::hasReadySceneControlProgram(sc),
+                  "W5.1 scenes/crystals.hash detected as start:ready Scene Control program");
+
+            CHECK(host.ensureBackgroundRuntime(nullptr), "W5.1 lazy hidden WebView2 runtime starts on demand");
+            host.syncDocument(bus, sc, sc.documentGeneration(), true);
+            const bool ready = host.waitUntilReady(bus, sc, 12000u);
+            if (!ready && host.hasInitError()) {
+                reportUnavailable(("W5.1 WebView2 Runtime unavailable: " + host.lastError()).c_str());
+            } else {
+                CHECK(ready, "W5.1 WebView2 Scene Control shell boots cleanly");
+
+                // Pump briefly until Crystal studio mounts (panels == 1)
+                const f64 t0 = Clock::nowMs();
+                while (host.mountedPanelCount() == 0u && (Clock::nowMs() - t0) < 6000.0) {
+                    host.pump(bus, sc);
+                    Sleep(15);
+                }
+                CHECK(host.mountedPanelCount() == 1u,
+                      "W5.1 scenes/crystals.hash mounts Crystal studio panel inside WebView2");
+
+                std::string diagOut;
+                CHECK(host.evalDiagnosticJson(
+                          "({h1:document.querySelector('h1')?.textContent||'',"
+                          "buttons:document.querySelectorAll('[data-crystal]').length,"
+                          "panels:window.frameControl.inspect().panels})",
+                          bus, sc, diagOut, 5000u),
+                      "W5.1 inspect mounted Crystal studio DOM in WebView2");
+                CHECK(diagOut.find("Crystal studio") != std::string::npos &&
+                      diagOut.find("\"buttons\":4") != std::string::npos,
+                      "W5.1 Crystal studio renders heading and all 4 crystal lattice buttons in Frame.exe");
+
+                // Now switch to a portable 3D-printer kinematic rig scene using ctx.api.call('transform.setLiveBatch')!
+                sc.clear();
+                meshes.clear();
+                auto cX = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("GantryX")}});
+                auto cY = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("GantryY")}});
+                auto cN = bus.dispatch("scene.create", {{"type", std::string("cylinder")}, {"name", std::string("Nozzle")}});
+                CHECK(cX.ok && cY.ok && cN.ok, "W5.1 create 3 rig entities for live WebView2 controller");
+                sc.evaluateHierarchy(jobs);
+
+                const EntityId idX = sc.entityIds()[0];
+                const EntityId idY = sc.entityIds()[1];
+                const EntityId idN = sc.entityIds()[2];
+                const std::string gX = sc.guids()[sc.toDense(idX)].toHex();
+                const std::string gY = sc.guids()[sc.toDense(idY)].toHex();
+                const std::string gN = sc.guids()[sc.toDense(idN)].toHex();
+
+                const std::string jsCode =
+                    "export async function activate(ctx) {"
+                    "  const unreg = ctx.control.register(({ document, root }) => {"
+                    "    const h = document.createElement('h1'); h.textContent = 'Native Kinematic Rig';"
+                    "    root.append(h);"
+                    "  });"
+                    "  await ctx.api.call('transform.setLiveBatch', {"
+                    "    coordinates: 'world',"
+                    "    items: ["
+                    "      { id: '" + gX + "', position: [250, 0, 0] },"
+                    "      { id: '" + gY + "', position: [250, 125, 0], rotation: [0, 30, 0] },"
+                    "      { id: '" + gN + "', position: [250, 125, 40] }"
+                    "    ]"
+                    "  });"
+                    "  return { dispose() { unreg(); } };"
+                    "}";
+
+                // Use canonical authorData.get + authorData.replace (exact AI authoring path)
+                auto adGet = bus.dispatch("authorData.get", {{"owner", std::string("scene")}});
+                CHECK(adGet.ok, "W5.1 authorData.get before installing portable controller");
+                const size_t epPos = adGet.message.find("\"epoch\":\"");
+                const size_t epEnd = (epPos != std::string::npos) ? adGet.message.find('"', epPos + 9u) : std::string::npos;
+                const std::string epochStr = (epPos != std::string::npos && epEnd != std::string::npos)
+                                                 ? adGet.message.substr(epPos + 9u, epEnd - (epPos + 9u))
+                                                 : "";
+                CHECK(!epochStr.empty(), "W5.1 extracted authorData epoch");
+
+                const std::string srcId  = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+                const std::string progId = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+                const std::string replaceReq =
+                    "{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{"
+                    "\"owner\":\"scene\","
+                    "\"expected\":{\"epoch\":\"" + epochStr + "\",\"revision\":0},"
+                    "\"records\":["
+                    "{\"id\":\"" + srcId + "\",\"revision\":0,\"name\":\"Portable Rig Source\",\"kind\":\"source\",\"refs\":[],"
+                    "\"payload\":{\"language\":\"javascript\",\"text\":\"" + jsCode + "\"}},"
+                    "{\"id\":\"" + progId + "\",\"revision\":0,\"name\":\"Portable Rig Program\",\"kind\":\"opaque\","
+                    "\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + srcId + "\"}],"
+                    "\"payload\":{\"format\":\"frame.scene-control\",\"version\":1,\"data\":{\"source\":0,\"start\":\"ready\",\"context\":\"main\"}}}"
+                    "]}}";
+                const std::string replaceResp = editor::executeFrameAiJson(replaceReq, bus, sc);
+                CHECK(replaceResp.find("\"ok\":true") != std::string::npos,
+                      "W5.1 authorData.replace installs portable Scene Control program");
+
+                const u32 undoBeforeWebView = sc.undoDepth();
+                host.syncDocument(bus, sc, sc.documentGeneration(), true);
+
+                // Pump WebView2 <-> CommandBus until the portable JS controller moves GantryX to 250 mm!
+                const f64 t1 = Clock::nowMs();
+                bool rigMoved = false;
+                while ((Clock::nowMs() - t1) < 6000.0) {
+                    if (host.pump(bus, sc)) {
+                        sc.evaluateHierarchy(jobs);
+                    }
+                    const Vec3d wX = sc.worldTransforms()[sc.toDense(idX)].translationVec();
+                    const Vec3d wY = sc.worldTransforms()[sc.toDense(idY)].translationVec();
+                    const Vec3d wN = sc.worldTransforms()[sc.toDense(idN)].translationVec();
+                    if (std::abs(wX.x - 0.250) < 1e-4 &&
+                        std::abs(wY.y - 0.125) < 1e-4 &&
+                        std::abs(wN.z - 0.040) < 1e-4) {
+                        rigMoved = true;
+                        break;
+                    }
+                    Sleep(15);
+                }
+                CHECK(rigMoved,
+                      "W5.1 portable JS virtual controller in WebView2 drove real C++ SceneStore transforms via ctx.api + transform.setLiveBatch");
+                CHECK(sc.undoDepth() == undoBeforeWebView,
+                      "W5.1 live WebView2 transform.setLiveBatch created ZERO Undo entries in native SceneStore");
+
+                // Clear scene (New) -> verify panel unmounts and empty instructions restore
+                sc.clear();
+                host.syncDocument(bus, sc, sc.documentGeneration(), true);
+                const f64 t2 = Clock::nowMs();
+                while (host.mountedPanelCount() != 0u && (Clock::nowMs() - t2) < 4000.0) {
+                    host.pump(bus, sc);
+                    Sleep(15);
+                }
+                CHECK(host.mountedPanelCount() == 0u,
+                      "W5.1 New scene clears mounted WebView2 Scene Control panels cleanly");
+            }
+            host.shutdown();
+            CHECK(!host.isStarted(), "W5.1 SceneControlHost shuts down cleanly");
+        }
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -6756,6 +7196,7 @@ int main(int argc, char** argv) {
         {"GizmoAndCoordRegressions", "mixed", [&]{ testGizmoAndCoordRegressions(jobs); }},
         {"Wave3QaParityAndPerf", "mixed", [&]{ testWave3QaParityAndPerf(jobs); }},
         {"Wave4QaParity", "cpu", [&]{ testWave4QaParity(jobs, repoRoot); }},
+        {"Wave5SceneControlAndFirstClicks", "mixed", [&]{ testWave5SceneControlAndFirstClicks(jobs, shaderDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

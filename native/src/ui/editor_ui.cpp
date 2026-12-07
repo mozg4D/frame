@@ -3350,6 +3350,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     if (!activeNotice.empty()) {
         uiRenderer.pushText(activeNotice, 8.0f * sc, 8.0f * sc, vpRect, FontKind::Mono, 14.0f * sc, palette::kTextEdit);
     }
+    if (state.shaderPrecompileActive) {
+        const f32 sy = activeNotice.empty() ? (8.0f * sc) : (28.0f * sc);
+        uiRenderer.pushText("Shaders " + std::to_string(std::min(state.shaderPrecompilePct, 100u)) + "%",
+                            8.0f * sc, sy, vpRect, FontKind::Mono, 14.0f * sc, palette::kTextDim);
+    }
 
     // Track nodes whose post-layout rects we need for custom drawing/hit-testing
     u32 browserWrapNode     = 0;

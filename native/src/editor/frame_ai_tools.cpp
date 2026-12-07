@@ -3912,6 +3912,155 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return {true, oss.str(), roots[0]};
         });
 
+    bus.registerCommand(
+        {"transform.setLiveBatch",
+         "High-rate non-Undo batch transform update for virtual controllers and live kinematics (mm/degrees).",
+         {{"items", ArgType::Any, true}, {"coordinates", ArgType::String, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto* itemsStr = CommandBus::getArg<std::string>(args, "items");
+            if (!itemsStr || itemsStr->empty()) return {false, "items must be a non-empty JSON array"};
+            std::string coords = "local";
+            if (const auto* cArg = CommandBus::getArg<std::string>(args, "coordinates"); cArg && !cArg->empty()) {
+                coords = toLowerCopy(*cArg);
+                if (coords != "local" && coords != "world") return {false, "coordinates must be 'local' or 'world'"};
+            }
+            const bool worldSpace = (coords == "world");
+
+            MiniJson itemsJ{};
+            if (!parseMiniJsonValue(*itemsStr, itemsJ) || itemsJ.kind != MiniJson::Kind::Array ||
+                itemsJ.arr.empty() || itemsJ.arr.size() > 4096u) {
+                return {false, "items must be an array of 1..4096 transform items"};
+            }
+
+            auto readVec3 = [](const MiniJson* j, Vec3d& out) -> bool {
+                if (!j || j->kind != MiniJson::Kind::Array || j->arr.size() != 3u) return false;
+                for (size_t k = 0; k < 3u; ++k) {
+                    if (j->arr[k].kind != MiniJson::Kind::Number || !std::isfinite(j->arr[k].nVal)) return false;
+                }
+                out = {j->arr[0].nVal, j->arr[1].nVal, j->arr[2].nVal};
+                return true;
+            };
+
+            auto resolveIdToken = [&](const std::string& tok) -> EntityId {
+                if (auto g = Guid128::fromHex(tok)) {
+                    const EntityId eid = scene.findByGuid(*g);
+                    if (eid.isValid() && scene.isAlive(eid)) return eid;
+                }
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    if (scene.names()[i] == tok) return scene.entityIds()[i];
+                }
+                return EntityId::invalid();
+            };
+
+            JobSystem jobs(1);
+            if (worldSpace) scene.evaluateHierarchy(jobs);
+
+            struct PlannedLiveItem {
+                EntityId id;
+                Mat4d    target;
+            };
+            std::vector<PlannedLiveItem> planned;
+            planned.reserve(itemsJ.arr.size());
+
+            for (const MiniJson& item : itemsJ.arr) {
+                if (item.kind != MiniJson::Kind::Object) return {false, "Each item must be an object"};
+                const MiniJson* idJ = item.get("id");
+                if (!idJ || idJ->kind != MiniJson::Kind::String || idJ->sVal.empty()) {
+                    return {false, "Each item requires a valid string id"};
+                }
+                const EntityId eid = resolveIdToken(idJ->sVal);
+                if (!eid.isValid() || !scene.isAlive(eid)) {
+                    return {false, "Unknown entity id: " + idJ->sVal};
+                }
+                const MiniJson* matJ = item.get("matrix");
+                const MiniJson* posJ = item.get("position");
+                const MiniJson* rotJ = item.get("rotation");
+                const MiniJson* sclJ = item.get("scale");
+                if (!matJ && !posJ && !rotJ && !sclJ) {
+                    return {false, "Each item requires matrix, position, rotation, or scale"};
+                }
+
+                Mat4d target = Mat4d::identity();
+                if (matJ) {
+                    if (matJ->kind != MiniJson::Kind::Array || matJ->arr.size() != 16u) {
+                        return {false, "matrix must be a 16-element numeric array"};
+                    }
+                    for (size_t k = 0; k < 16u; ++k) {
+                        if (matJ->arr[k].kind != MiniJson::Kind::Number || !std::isfinite(matJ->arr[k].nVal)) {
+                            return {false, "matrix elements must be finite numbers"};
+                        }
+                        target.m[k] = matJ->arr[k].nVal;
+                    }
+                    if (std::abs(target.m[3]) > 1e-9 || std::abs(target.m[7]) > 1e-9 ||
+                        std::abs(target.m[11]) > 1e-9 || std::abs(target.m[15] - 1.0) > 1e-9) {
+                        return {false, "matrix must be a valid column-major 4x4 affine matrix"};
+                    }
+                    // Canonical API translation is in mm; native SceneStore stores metres.
+                    target.m[12] *= 0.001;
+                    target.m[13] *= 0.001;
+                    target.m[14] *= 0.001;
+                    target.m[15] = 1.0;
+                    if (std::abs(target.determinant3x3()) < 1e-24) {
+                        return {false, "matrix must be invertible"};
+                    }
+                } else {
+                    const u32 sl = scene.toDense(eid);
+                    const Mat4d cur = worldSpace ? scene.worldTransforms()[sl] : scene.localTransforms()[sl];
+                    f64 sx = std::sqrt(cur.m[0]*cur.m[0] + cur.m[1]*cur.m[1] + cur.m[2]*cur.m[2]);
+                    f64 sy = std::sqrt(cur.m[4]*cur.m[4] + cur.m[5]*cur.m[5] + cur.m[6]*cur.m[6]);
+                    f64 sz = std::sqrt(cur.m[8]*cur.m[8] + cur.m[9]*cur.m[9] + cur.m[10]*cur.m[10]);
+                    if (sx < 1e-12) sx = 1.0;
+                    if (sy < 1e-12) sy = 1.0;
+                    if (sz < 1e-12) sz = 1.0;
+                    Vec3d sc{sx, sy, sz};
+                    if (sclJ) {
+                        if (!readVec3(sclJ, sc) || sc.x <= 0.0 || sc.y <= 0.0 || sc.z <= 0.0) {
+                            return {false, "scale must be a 3-vector of positive finite numbers"};
+                        }
+                    }
+                    Mat4d basis = Mat4d::polarDecomposeBasis(cur);
+                    if (rotJ) {
+                        Vec3d rotDeg{};
+                        if (!readVec3(rotJ, rotDeg)) return {false, "rotation must be a finite 3-vector in degrees"};
+                        basis = Mat4d::trs({0.0, 0.0, 0.0}, rotDeg * (kPiD / 180.0), {1.0, 1.0, 1.0});
+                    }
+                    Vec3d posM = cur.translationVec();
+                    if (posJ) {
+                        Vec3d posMm{};
+                        if (!readVec3(posJ, posMm)) return {false, "position must be a finite 3-vector in mm"};
+                        posM = posMm * 0.001;
+                    }
+                    target = Mat4d::identity();
+                    target.m[0]  = basis.m[0]  * sc.x; target.m[1]  = basis.m[1]  * sc.x; target.m[2]  = basis.m[2]  * sc.x;
+                    target.m[4]  = basis.m[4]  * sc.y; target.m[5]  = basis.m[5]  * sc.y; target.m[6]  = basis.m[6]  * sc.y;
+                    target.m[8]  = basis.m[8]  * sc.z; target.m[9]  = basis.m[9]  * sc.z; target.m[10] = basis.m[10] * sc.z;
+                    target.m[12] = posM.x;             target.m[13] = posM.y;             target.m[14] = posM.z;
+                    target.m[15] = 1.0;
+                    if (std::abs(target.determinant3x3()) < 1e-24) {
+                        return {false, "Transform is not invertible"};
+                    }
+                }
+                planned.push_back({eid, target});
+            }
+
+            // Apply all validated transforms in one pass with ZERO Undo entries!
+            for (const auto& p : planned) {
+                Mat4d local = p.target;
+                if (worldSpace) {
+                    const u32 sl = scene.toDense(p.id);
+                    const u32 pSlot = scene.parentSlots()[sl];
+                    if (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner) {
+                        local = Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[pSlot]), p.target);
+                    }
+                }
+                scene.setLocalTransform(p.id, local);
+            }
+            scene.evaluateHierarchy(jobs);
+
+            return {true, "{\"updated\":" + std::to_string(planned.size()) + ",\"coordinates\":\"" + coords + "\"}",
+                    planned.front().id};
+        });
+
     // =========================================================================
     // 4. Geometry, Mesh, Spline & Instances (16 canonical tools — exact Web schemas)
     // =========================================================================

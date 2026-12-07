@@ -306,6 +306,8 @@ struct EditorUiState {
     render::PathTracerStatus   ptStatus{};
     gpu::StreamlineCaps        slCaps{};
     std::string                statusText;
+    bool                       shaderPrecompileActive = false;
+    u32                        shaderPrecompilePct    = 0u;
     std::filesystem::path      texturesRootDir; // Path to repo textures/ folder for built-in 32 textures
 };
 

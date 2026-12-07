@@ -9,7 +9,10 @@
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
+#include <array>
+#include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -72,8 +75,13 @@ struct PathTracerTargets {
 // Direct DX12 DXR 1.1 Inline RayQuery Path Tracer + NVIDIA Streamline DLSS-RR / DLSS-SR + Progressive Fallback.
 class DxrPathTracer {
 public:
-    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
+    static constexpr u32 kDeferredPsoCount = 4u;
+
+    bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos = false);
     void shutdown();
+
+    void compileDeferredPso(u32 index);
+    void ensurePipelines();
 
     bool isSupported() const { return accel_.isSupported(); }
 
@@ -135,8 +143,11 @@ private:
         u32                accumulatedSpp    = 0;
     };
 
-    gpu::Dx12Context* ctx_ = nullptr;
-    DxrAccelManager   accel_;
+    gpu::Dx12Context*     ctx_ = nullptr;
+    std::filesystem::path shaderDir_;
+    std::mutex            psoMutex_;
+    std::array<std::atomic<bool>, 3> psoReady_{};
+    DxrAccelManager       accel_;
     std::unordered_map<u32, PerViewportPtState> viewStates_;
 
     gpu::ComPtr<ID3D12PipelineState> psoPathTrace_;

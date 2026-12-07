@@ -143,17 +143,32 @@ Vec2f DxrPathTracer::computeHaltonJitterPx(u32 sampleIndex) {
     return {haltonSeqCpu(phase, 2u) - 0.5f, haltonSeqCpu(phase, 3u) - 0.5f};
 }
 
-bool DxrPathTracer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
-    ctx_ = &ctx;
-    if (!accel_.init(ctx, shaderDir)) {
+bool DxrPathTracer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos) {
+    ctx_       = &ctx;
+    shaderDir_ = shaderDir;
+    for (auto& f : psoReady_) f.store(false, std::memory_order_relaxed);
+    if (!accel_.init(ctx, shaderDir, deferPsos)) {
         return false;
     }
+    if (!deferPsos) ensurePipelines();
+    return true;
+}
 
+void DxrPathTracer::compileDeferredPso(u32 index) {
+    if (!ctx_ || !accel_.isSupported()) return;
+    if (index == 0u) {
+        accel_.ensurePipelines();
+        return;
+    }
+    const u32 slot = index - 1u;
+    if (slot >= 3u) return;
+    if (psoReady_[slot].load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(psoMutex_);
+    if (psoReady_[slot].load(std::memory_order_relaxed) || !ctx_) return;
     auto* dev     = ctx_->device();
     auto* rootSig = ctx_->globalRootSignature();
-
     auto makeComputePso = [&](const char* dxilName, const wchar_t* debugName) {
-        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir / dxilName);
+        auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / dxilName);
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = rootSig;
         desc.CS             = {bytes.data(), bytes.size()};
@@ -162,11 +177,14 @@ bool DxrPathTracer::init(gpu::Dx12Context& ctx, const std::filesystem::path& sha
         pso->SetName(debugName);
         return pso;
     };
+    if (slot == 0u)      psoPathTrace_ = makeComputePso("dxr_pathtrace.dxil", L"PsoDxrPathTrace");
+    else if (slot == 1u) psoAtrous_    = makeComputePso("dxr_atrous.dxil",    L"PsoPtAtrousDenoise");
+    else                 psoResolve_   = makeComputePso("dxr_resolve.dxil",   L"PsoPtResolveOverlay");
+    psoReady_[slot].store(true, std::memory_order_release);
+}
 
-    psoPathTrace_ = makeComputePso("dxr_pathtrace.dxil",  L"PsoDxrPathTrace");
-    psoAtrous_    = makeComputePso("dxr_atrous.dxil",     L"PsoPtAtrousDenoise");
-    psoResolve_   = makeComputePso("dxr_resolve.dxil",    L"PsoPtResolveOverlay");
-    return true;
+void DxrPathTracer::ensurePipelines() {
+    for (u32 i = 0u; i < kDeferredPsoCount; ++i) compileDeferredPso(i);
 }
 
 void DxrPathTracer::shutdown() {
@@ -182,6 +200,8 @@ void DxrPathTracer::shutdown() {
     psoPathTrace_.Reset();
     psoAtrous_.Reset();
     psoResolve_.Reset();
+    for (auto& f : psoReady_) f.store(false, std::memory_order_relaxed);
+    shaderDir_.clear();
     ctx_ = nullptr;
 }
 
@@ -284,6 +304,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         st.forceReset = true;
     }
 
+    ensurePipelines();
     // 2. Shared TLAS rebuild/refit check (executes at most ONCE per frame across all Quad/Detached views!)
     const bool tlasStructChanged = (scene.structureRevision() != lastTlasStructRev_) ||
                                    (scene.visibilityRevision() != lastTlasVisRev_) ||

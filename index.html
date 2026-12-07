@@ -140,8 +140,8 @@ button.tabbtn.on{background:#101010!important;box-shadow:inset 0 1px #8fb8ff}.ob
 #frame-engine-canvas{touch-action:none;outline:none;cursor:default}
 #frameMaterialSelection[hidden]{display:none!important}#frame-engine-stats{position:absolute;top:8px;left:8px;pointer-events:none;line-height:20px;text-shadow:0 1px 3px #000}
 #frame-engine-stats output{display:none}
-#frame-engine-status,#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-shader-progress{position:absolute;top:8px;left:8px;right:8px;margin:0;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:20px;text-shadow:0 1px 3px #000}
-#frame-shader-progress{z-index:6}#frame-import-notice{z-index:7}
+#frame-engine-status,#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice,#frame-shader-progress,#frame-shader-precompile{position:absolute;top:8px;left:8px;right:8px;margin:0;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:20px;text-shadow:0 1px 3px #000}
+#frame-shader-precompile{z-index:5}#frame-shader-progress{z-index:6}#frame-import-notice,#frame-instance-notice{z-index:7}
 #frame-engine-handles{position:fixed;width:0;height:0;display:block;z-index:35;pointer-events:none}.frame-gizmo{position:fixed;z-index:35;overflow:hidden;touch-action:none;pointer-events:none}.frame-gizmo [data-part]{pointer-events:visiblePainted;cursor:pointer}.frame-gizmo [data-part]:hover{opacity:1}#frame-engine-handles>button{position:absolute;opacity:0;pointer-events:none;width:18px;height:18px}
 @keyframes frame-bounds-flash{from{opacity:1}to{opacity:0}}.frame-bounds-flash{animation:frame-bounds-flash .35s ease-out forwards;pointer-events:none}
 #frame-engine-handles button{width:22px;height:22px;padding:0;border-radius:2px;border:1px solid #aaa;touch-action:none;color:#111!important;cursor:default}
@@ -12462,9 +12462,10 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       if (typedArray.byteLength > 0) device.queue.writeBuffer(this[prop], 0, typedArray);
     }
 
-    async ensurePipelines() {
+    async ensurePipelines(background = false) {
       if (this.pipelines) return this.pipelines;
       if (this.pipelinesReady) return this.pipelinesReady;
+      const bg = fn => background && globalThis.frameWithBackgroundShaderWarmup ? globalThis.frameWithBackgroundShaderWarmup(fn) : fn();
       this.pipelinesReady = (async () => {
         const compile = async (label, code) => {
           const mod = device.createShaderModule({label, code});
@@ -12481,16 +12482,16 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
           compile('PT refit tris', REFIT_WGSL),
           compile('PT refit level', REFIT_LEVEL_WGSL)
         ]);
-        const [trace, temporal, atrous, refitTris, refitLevel] = await Promise.all([
+        const [trace, temporal, atrous, refitTris, refitLevel] = await bg(() => Promise.all([
           device.createComputePipelineAsync({label: 'PT trace', layout: 'auto', compute: {module: mTrace, entryPoint: 'main'}}),
           device.createComputePipelineAsync({label: 'PT temporal', layout: 'auto', compute: {module: mTemp, entryPoint: 'main'}}),
           device.createComputePipelineAsync({label: 'PT atrous', layout: 'auto', compute: {module: mAtrous, entryPoint: 'main'}}),
           device.createComputePipelineAsync({label: 'PT refit tris', layout: 'auto', compute: {module: mRefitTris, entryPoint: 'refitTris'}}),
           device.createComputePipelineAsync({label: 'PT refit level', layout: 'auto', compute: {module: mRefitLevel, entryPoint: 'refitLevel'}})
-        ]);
+        ]));
         this.pipelines = {trace, temporal, atrous, refitTris, refitLevel, presentModule: mPresent};
-        await this.ensurePresentPipeline(this.presentFormat);
-        await this.ensurePresentPipeline('rgba8unorm');
+        await this.ensurePresentPipeline(this.presentFormat, background);
+        await this.ensurePresentPipeline('rgba8unorm', background);
         return this.pipelines;
       })().catch(err => {
         this.pipelinesReady = null;
@@ -12500,15 +12501,16 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       return this.pipelinesReady;
     }
 
-    async ensurePresentPipeline(format) {
+    async ensurePresentPipeline(format, background = false) {
       if (this.presentPipelines.has(format)) return this.presentPipelines.get(format);
-      const p = await device.createRenderPipelineAsync({
+      const bg = fn => background && globalThis.frameWithBackgroundShaderWarmup ? globalThis.frameWithBackgroundShaderWarmup(fn) : fn();
+      const p = await bg(() => device.createRenderPipelineAsync({
         label: 'PT present ' + format,
         layout: 'auto',
         vertex: {module: this.pipelines.presentModule, entryPoint: 'vs'},
         fragment: {module: this.pipelines.presentModule, entryPoint: 'fs', targets: [{format}]},
         primitive: {topology: 'triangle-list'}
-      });
+      }));
       this.presentPipelines.set(format, p);
       return p;
     }
@@ -18206,6 +18208,7 @@ function createSceneProgramRuntime(services) {
         transfer:(value,transfer=[])=>{assert(i);const envelope={};transfers.set(envelope,{value,transfer});return envelope;}
       };
       ctx.frame=Object.freeze({call:ctx.call,listTools:ctx.listTools});
+      ctx.api=ctx.frame;
       if(host.getControl)ctx.control=Object.freeze({register:(mount,options)=>{assert(i);const unregister=host.getControl().register(mount,options);cleanup(i,unregister);return unregister;}});
       if(host.getCore)Object.defineProperty(ctx,'core',{enumerable:true,get(){assert(i);return host.getCore(i.key);}});
       return Object.freeze(ctx);
@@ -18443,7 +18446,7 @@ const FrameScenePrograms=(()=>{
  function address(a,optional=false){if(optional&&a.owner===undefined&&a.id===undefined)return a;if(!(a.owner==='scene'||typeof a.owner==='string'&&/^[a-f0-9]{32}$/.test(a.owner))||typeof a.id!=='string'||!/^[a-f0-9]{32}$/.test(a.id))FrameAuthorData.error('Canonical owner and program descriptor ID required');return a;}
  function current(){if(!runtime)FrameAuthorData.error('Scene program runtime is not initialized','NOT_READY');return runtime;}
  return Object.freeze({capabilities,changed,exportPlans:()=>createSceneProgramPlans({getDocument:()=>({ready:FrameAuthorData.ready}),owners:()=>FrameAuthorData.owners(),root:()=>FrameAuthorData.root()}).read(),install({call,listTools,state,ready}){if(runtime)return;nativeState=state;runtime=createSceneProgramRuntime({getDocument:documentState,readPlans:()=>plans.read(),getPlan:a=>plans.get(a),call:(name,args,guard)=>{guard?.();return call(name,args,guard);},listTools,getCore:()=>core,getControl:()=>FrameSceneControl,onStatus:detail=>{notifyVersion++;window.dispatchEvent(new CustomEvent('frame-program-state',{detail:{version:notifyVersion,...detail}}));}});window.frameCore=core;window.frameControl=FrameSceneControl;window.framePrograms=runtime;window.frameProgramRefresh=changed;Promise.resolve(ready).then(()=>{installed=true;changed('api-ready');}).catch(error=>console.error('Scene program API readiness failed',error));window.addEventListener('pagehide',()=>{hostActive=false;hostToken=crypto.randomUUID();plans.invalidate({document:true});runtime.reconcile({reason:'host-retired'});});window.addEventListener('pageshow',e=>{if(e.persisted){hostActive=true;changed('host-restored');}});},
- describe(){return {capabilities,document:documentState(),player:{active:!!globalThis.frameHTMLPlayer,export:'scene.export with format html; keeps the HASH file binding',assets:{format:'frame.player-assets',version:1,data:{resources:'application-relative paths',plugins:'plugin IDs',stock:'car or human'}},resourceURL:'ctx.core.resourceURL(path) in main; pass the returned Blob URL to Workers',network:'External loads are blocked. Declare dynamic resources; source and static imports are not rewritten.'},descriptor:{format:'frame.scene-control',version:1,data:{source:'typed source-record reference index',context:'main or worker:<name>',start:'manual or ready',imports:'alias to typed source-record reference index',bindings:'alias to typed object, field or binding-record reference index',params:'JSON object'}},sourceInspection:'authorData.get/inspect; source records remain inert without a recognized descriptor',panel:{register:'ctx.control.register(mount, {defaultNavigation: true})',native:'window.frameControl',window:globalThis.frameHTMLPlayer?'In-page Player interface':'Same-origin popup; position and size are browser preferences'},scope:'Arbitrary JavaScript with native main-tab DOM/core access and optional named Workers. No sandbox or tool allowlist; lifecycle helpers are optional. Native browser rules apply.'};},
+ describe(){return {capabilities,document:documentState(),player:{active:!!globalThis.frameHTMLPlayer,export:'scene.export with format html; keeps the HASH file binding',assets:{format:'frame.player-assets',version:1,data:{resources:'application-relative paths',plugins:'plugin IDs',stock:'car or human'}},resourceURL:'ctx.core.resourceURL(path) in main; pass the returned Blob URL to Workers',network:'External loads are blocked. Declare dynamic resources; source and static imports are not rewritten.'},descriptor:{format:'frame.scene-control',version:1,data:{source:'typed source-record reference index',context:'main or worker:<name>',start:'manual or ready',imports:'alias to typed source-record reference index',bindings:'alias to typed object, field or binding-record reference index',params:'JSON object'}},sourceInspection:'authorData.get/inspect; source records remain inert without a recognized descriptor',panel:{register:'ctx.control.register(mount, {defaultNavigation: true})',native:'window.frameControl',portableApi:'Use ctx.api.call / ctx.call + ctx.control.register + transform.setLiveBatch for 60+ FPS portable panels that run identically in Browser and Frame.exe.',window:globalThis.frameHTMLPlayer?'In-page Player interface':'Same-origin popup; position and size are browser preferences'},scope:'Arbitrary JavaScript with native main-tab DOM/core access and optional named Workers. No sandbox or tool allowlist; lifecycle helpers are optional. Native browser rules apply.'};},
  status:a=>current().status(address(a||{},true)),start:a=>current().start(address(a)),stop:a=>current().stop(address(a)),restart:a=>current().restart(address(a)),invoke:a=>current().invoke(address(a)),poll:a=>current().poll(a),terminateContext:a=>{if(!/^worker:[A-Za-z0-9_.-]{1,64}$/.test(a.context))FrameAuthorData.error('Named Worker context required');return current().terminateContext(a);}
  });
 })();
@@ -20071,7 +20074,7 @@ const FrameProjectFile = (() => {
     if (!panel) return;
     const folder = !!binding && !!window.frameFiles?.needsProjectFolder;
     $('frame-project-folder').hidden=!folder;
-    const visible = folder || !!pending || !!lastError || !!lastChange && ['updated','linked'].includes(lastChange.kind);
+    const visible = folder || !!pending || !!lastError || !!lastChange && lastChange.kind==='updated';
     panel.hidden = !visible;
     if (!visible) return;
     const sample = ((pending?.event||lastChange)?.rows || []).filter(r=>r.action!=='record').slice(0,3).map(r=>r.name||r.id);
@@ -20095,7 +20098,7 @@ const FrameProjectFile = (() => {
     if (refreshing) return;
     binding=null; pending=null; lastError=''; lastChange=null; history.length=0;
     if (timer) clearInterval(timer);
-    timer=null; ++serial; paint();
+    timer=null; ++serial; frameClearInstanceNotice?.(); paint();
     for (const done of [...waiters]) done();
   }
   async function load(handle,snapshot) {
@@ -20269,7 +20272,7 @@ const FrameProjectFile = (() => {
   return {open,save,sync,status,changes,reset,wait,refreshFolder(){
     if(binding&&$('frame-project-folder').hidden===!!window.frameFiles?.needsProjectFolder)paint();
   },get opening(){return opening;},get waiting(){return waiters.size>0;},
-    linked:(path,from,to,rows)=>publish('linked',path,from,to,rows)};
+    linked:(path,from,to,rows)=>{publish('linked',path,from,to,rows);frameInstanceNotice(path);}};
 })();
 
 
@@ -20778,6 +20781,16 @@ function frameImportNotice(message='Failed to import',durationMs=3000){
   if(typeof setTimeout==='function')frameImportNoticeTimer=setTimeout(()=>{notice.remove?.();frameImportNoticeTimer=0;},durationMs);
 }
 function frameClearImportNotice(){if(typeof clearTimeout==='function')clearTimeout(frameImportNoticeTimer);frameImportNoticeTimer=0;$('frame-import-notice')?.remove?.();}
+let frameInstanceNoticeTimer=0;
+function frameInstanceNotice(file,durationMs=2500){
+  const host=$('frame-engine-host');if(!host||framePlayer)return;
+  const shortName=String(file||'').split(/[\\/]/).pop()||'file';
+  let notice=$('frame-instance-notice');
+  if(!notice){notice=document.createElement('div');notice.id='frame-instance-notice';notice.setAttribute('role','status');host.append(notice);}
+  if(typeof clearTimeout==='function')clearTimeout(frameInstanceNoticeTimer);notice.textContent='Updated '+shortName;
+  if(typeof setTimeout==='function')frameInstanceNoticeTimer=setTimeout(()=>{notice.remove?.();frameInstanceNoticeTimer=0;},durationMs);
+}
+function frameClearInstanceNotice(){if(typeof clearTimeout==='function')clearTimeout(frameInstanceNoticeTimer);frameInstanceNoticeTimer=0;$('frame-instance-notice')?.remove?.();}
 function fileOperationError(error){if(error.name==='AbortError')return;$('frame-engine-canvas').dataset.operationError=error.message;$('frame-engine-canvas').dataset.operationStack=error.stack||error.message;}
 async function openSceneFile(file,files=[],merge=false,source=file){frameClearImportNotice();try{await frameNativeFileTask(async()=>{if(!merge&&source.getFile&&/\.hash$/i.test(source.name))await FrameProjectFile.open(source,file);
 else{await window.frameEngine.loadFile(file,{files,merge});if(!$('frame-engine-status').hidden)throw Error($('frame-engine-status').textContent||'Import failed');}await rememberSceneFile(source,source.name,files);},{replace:!merge});return true;}catch(error){fileOperationError(error);if(error.name==='AbortError')return null;frameImportNotice('Failed to import');return false;}}
@@ -28163,13 +28176,14 @@ window.frameEngine=(()=>{
     function positionShaderProgress(){
       if(!shaderProgressEl)return;
       const host=$('frame-engine-host');
-      const occupied=!!host?.querySelector('#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice')||(!status.hidden&&!!status.textContent);
+      const occupied=!!host?.querySelector('#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice')||(!status.hidden&&!!status.textContent);
       const top=occupied?'28px':'';
       if(shaderProgressEl.style.top!==top)shaderProgressEl.style.top=top;
     }
     function showShaderProgress(){
       shaderProgressTimer=0;
       if(!foregroundShaderActive)return;
+      hideShaderPrecompileUI();
       const host=$('frame-engine-host');if(!host)return;
       if(!shaderProgressEl){
         shaderProgressEl=Object.assign(document.createElement('div'),{id:'frame-shader-progress',textContent:'Compiling shaders...'});
@@ -28206,6 +28220,93 @@ window.frameEngine=(()=>{
       try{return fn();}finally{shaderBackgroundDepth--;}
     }
     window.frameWithBackgroundShaderWarmup=withBackgroundShaderWarmup;
+    const IDLE_PRECOMPILE_DELAY_MS=1200;
+    let shaderPrecompileEl=null,shaderPrecompileTimer=0,shaderPrecompileHideTimer=0;
+    function hideShaderPrecompileUI(){
+      clearTimeout(shaderPrecompileHideTimer);shaderPrecompileHideTimer=0;
+      shaderPrecompileEl?.remove();shaderPrecompileEl=null;
+    }
+    function updateShaderPrecompileUI(st){
+      if(!st||framePlayer||foregroundShaderActive>0){hideShaderPrecompileUI();return;}
+      const host=$('frame-engine-host');if(!host)return;
+      if(!st.running&&!st.showingDone){hideShaderPrecompileUI();return;}
+      if(!shaderPrecompileEl){
+        shaderPrecompileEl=Object.assign(document.createElement('div'),{id:'frame-shader-precompile'});
+        shaderPrecompileEl.setAttribute('role','status');
+      }
+      const pct=st.total?Math.min(100,Math.round(st.completed*100/st.total)):100;
+      shaderPrecompileEl.textContent='Shaders '+pct+'%';
+      if(!shaderPrecompileEl.isConnected)host.append(shaderPrecompileEl);
+      const occupied=!!host.querySelector('#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice,#frame-shader-progress')||(!status.hidden&&!!status.textContent);
+      shaderPrecompileEl.style.top=occupied?'28px':'';
+    }
+    function initShaderPrecompiler(gpu){
+      if(!gpu||gpu.dead)return null;
+      if(gpu.shaderPrecompile)return gpu.shaderPrecompile;
+      const tasks=[
+        ['fast-patch',()=>ensureFastPatchPipelines(gpu,true)],
+        ['ortho',()=>ensureOrthoPipelines(gpu,true)],
+        ['posed-persp',()=>posedPipelines(gpu,false,true)],
+        ['posed-ortho',()=>posedPipelines(gpu,true,true)],
+        ['plain-wire',()=>warmPlainWirePipelines(gpu)],
+        ['render-overlay',()=>ensureRenderOverlay(gpu,true)],
+        ['splines',()=>ensureSplinePipelines(true)],
+        ['marquee',()=>createBoxPipelines(gpu,true)],
+        ['edit-transform',()=>getEditPipelines(true)],
+        ['edit-topology',()=>Promise.all([topologyEditPipelines(gpu,true),topologyAdjacencyPipeline(gpu,false,true),topologyAdjacencyPipeline(gpu,true,true),scalarPagesPipeline(gpu,true),scalarBufferPipeline(gpu,true)])],
+        ['plants',()=>warmPlantSurfacesAsync(gpu)],
+        ['pathtracer',()=>ensurePathTracer(gpu).ensurePipelines(true)]
+      ];
+      return gpu.shaderPrecompile={tasks,index:0,completed:0,total:tasks.length,running:false,done:false,showingDone:false,current:null,promise:null};
+    }
+    function scheduleShaderPrecompile(gpu=renderer,delay=IDLE_PRECOMPILE_DELAY_MS){
+      clearTimeout(shaderPrecompileTimer);shaderPrecompileTimer=0;
+      if(framePlayer||!gpu||gpu.dead||renderer!==gpu)return;
+      const st=initShaderPrecompiler(gpu);
+      if(!st||st.done||st.running)return;
+      shaderPrecompileTimer=setTimeout(()=>{shaderPrecompileTimer=0;void runShaderPrecompile(gpu,false);},delay);
+    }
+    async function runShaderPrecompile(gpu=renderer,force=false){
+      if(framePlayer||!gpu||gpu.dead||renderer!==gpu)return null;
+      const st=initShaderPrecompiler(gpu);
+      if(!st||st.done)return st;
+      if(st.running)return st.promise;
+      if(!force&&(!isIdle()||foregroundShaderActive>0||document.hidden||nativeIOBusy)){
+        scheduleShaderPrecompile(gpu,IDLE_PRECOMPILE_DELAY_MS);
+        return st;
+      }
+      st.running=true;st.showingDone=false;
+      const run=(async()=>{
+        try{
+          while(st.index<st.tasks.length){
+            if(renderer!==gpu||gpu.dead)return st;
+            if(!force&&(!isIdle()||foregroundShaderActive>0||document.hidden||nativeIOBusy)){
+              st.current=null;st.running=false;hideShaderPrecompileUI();
+              scheduleShaderPrecompile(gpu,IDLE_PRECOMPILE_DELAY_MS);
+              return st;
+            }
+            const [name,fn]=st.tasks[st.index];
+            st.current=name;
+            updateShaderPrecompileUI(st);
+            try{await fn();}catch(_){}
+            if(renderer!==gpu||gpu.dead)return st;
+            st.index++;st.completed=st.index;
+            updateShaderPrecompileUI(st);
+            if(!force)await new Promise(r=>setTimeout(r,16));
+          }
+          st.done=true;st.current=null;st.running=false;st.showingDone=true;
+          updateShaderPrecompileUI(st);
+          clearTimeout(shaderPrecompileHideTimer);
+          shaderPrecompileHideTimer=setTimeout(()=>{st.showingDone=false;hideShaderPrecompileUI();},600);
+          return st;
+        }finally{
+          st.running=false;st.promise=null;
+          if(!st.done&&!st.showingDone)hideShaderPrecompileUI();
+        }
+      })();
+      st.promise=run;
+      return run;
+    }
     // Model buffers and textures are counted from their declared allocations. Render targets are estimates;
     // browser swap chains, driver bookkeeping and pipeline memory are not exposed.
     const gpuAllocations=new Map();let allocatedBytes=0,memoryPending=false;
@@ -29939,14 +30040,15 @@ window.frameEngine=(()=>{
       const scope=transformPoseScope(before,roots);let changed=scope?syncPoseWorld(scope.meshes,scope.owners,scope.retain):syncPoseWorld();if(editPivot)changed=syncReplicas()||changed;selectionBox=(selectionScope==='objects'?objectBoundsUnion(objectSelection,scope?.bounds&&objectSelection.every(h=>scope.owners.has(h))?scope.bounds:null):unionSelectionBounds(currentSelectionMeshes().map(m=>({min:m.boundsMin,max:m.boundsMax}))));notifyTransformUI(scope);const retained=!editPivot&&retainObjectPose(scope);draw(changed||objectSelection.some(h=>splineDisplays.has(h)),false,retained);
     }
     function poseRay(mesh,ray){if(!mesh.posed)return ray;const s=scene.scale,origin=FM.point(mesh.frameInverse,ray.origin.map((v,i)=>v/s+scene.center[i])).map((v,i)=>(v-scene.center[i])*s),direction=FM.point(mesh.frameInverse,ray.direction,0);return {...ray,origin,direction};}
-    function posedPipelines(r,orthographic=false){
+    function posedPipelines(r,orthographic=false,background=false){
       const key=orthographic?'posedOrtho':'posed';if(r[key])return Promise.resolve(r[key]);if(r[key+'Init'])return r[key+'Init'];
+      const bg=fn=>background?withBackgroundShaderWarmup(fn):fn();
       r[key+'Init']=(async()=>{const d=r.device,module=r.shader,constants={orthographic,posed:true},vertex=entryPoint=>({module,entryPoint,constants}),surface=(vs,fs)=>d.createRenderPipelineAsync({layout:r.surfaceLayout,vertex:vertex(vs),fragment:{module,entryPoint:fs,constants,targets:fs==='wireSurfaceFS'?r.wireTargets:r.surfaceTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});
-        const [pipeline,wireSurfacePipeline,edgePipeline,idPipeline]=await Promise.all([
+        const [pipeline,wireSurfacePipeline,edgePipeline,idPipeline]=await bg(()=>Promise.all([
           surface('vs','fs'),surface('wireSurfaceVS','wireSurfaceFS'),
           d.createRenderPipelineAsync({layout:r.edgeLayout,vertex:vertex('meshEdgeVS'),fragment:{module,entryPoint:'gridFS',targets:r.edgeTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}),
           d.createRenderPipelineAsync({layout:r.surfaceLayout,vertex:vertex('idVS'),fragment:{module,entryPoint:'idFS',targets:[{format:'r32uint'}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}})
-        ]);
+        ]));
         if(renderer===r&&!r.dead){r[key]={pipeline,wireSurfacePipeline,edgePipeline,idPipeline};draw(true,false,true);}return r[key];})();return r[key+'Init'];
     }
     function meshPipelines(r,mesh){if(mesh.replicaMatrix&&!mesh.parts&&!mesh.shadingBindGroup)meshRenderGroups(r,mesh);return mesh.posed?(frameViewKind(viewIndex)?r.posedOrtho:r.posed):(frameViewKind(viewIndex)?r.ortho:r);}
@@ -29958,6 +30060,15 @@ window.frameEngine=(()=>{
       r.plainWireSurfaces??=new Map();let row=r.plainWireSurfaces.get(key);if(row)return row.pipeline;
       row={pipeline:null};r.plainWireSurfaces.set(key,row);const constants={orthographic,posed,plainSurfaceWire:true};
       r.device.createRenderPipelineAsync({label:'plain polygon solid lines '+key,layout:r.surfaceLayout,vertex:{module:r.shader,entryPoint:'wireSurfaceVS',constants},fragment:{module:r.shader,entryPoint:'wireSurfaceFS',constants,targets:r.wireTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}}).then(p=>{if(renderer===r&&!r.dead){row.pipeline=p;draw(true);}}).catch(editError);return null;
+    }
+    function warmPlainWirePipelines(r){
+      r.plainWireSurfaces??=new Map();const jobs=[];
+      for(const orthographic of [false,true])for(const posed of [false,true]){
+        const key=orthographic+':'+posed;if(r.plainWireSurfaces.has(key))continue;
+        const row={pipeline:null};r.plainWireSurfaces.set(key,row);const constants={orthographic,posed,plainSurfaceWire:true};
+        jobs.push(withBackgroundShaderWarmup(()=>r.device.createRenderPipelineAsync({label:'plain polygon solid lines '+key,layout:r.surfaceLayout,vertex:{module:r.shader,entryPoint:'wireSurfaceVS',constants},fragment:{module:r.shader,entryPoint:'wireSurfaceFS',constants,targets:r.wireTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}})).then(p=>{if(renderer===r&&!r.dead)row.pipeline=p;}));
+      }
+      return Promise.all(jobs);
     }
 
     let measureQueue=Promise.resolve(),frameMeasureQueue=Promise.resolve(),pendingMeasurementKey=null;
@@ -33752,8 +33863,9 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       gpuAllocations.set(t,width*height*4);allocatedBytes+=width*height*4;gpuAllocationPeak=Math.max(gpuAllocationPeak,allocatedBytes);
       return t;
     }
-    function ensureRenderOverlay(r){
+    function ensureRenderOverlay(r,background=false){
       if(r.renderOverlayState)return r.renderOverlayState;
+      const bg=fn=>background?withBackgroundShaderWarmup(fn):fn();
       if(!r.renderOverlayInit)r.renderOverlayInit=(async()=>{
         const d=r.device,module=r.shader;
         const compMod=d.createShaderModule({label:'render overlay composite',code:`
@@ -33761,17 +33873,17 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           @vertex fn vs(@builtin(vertex_index) v:u32)->@builtin(position) vec4f{return vec4f(f32((v<<1u)&2u)*2.-1.,f32(v&2u)*2.-1.,0,1);}
           @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f{return textureLoad(overlay,vec2i(p.xy),0);}
         `});
-        const compositeJob=d.createRenderPipelineAsync({
+        const compositeJob=bg(()=>d.createRenderPipelineAsync({
           label:'render overlay composite',layout:'auto',
           vertex:{module:compMod,entryPoint:'vs'},
           fragment:{module:compMod,entryPoint:'fs',targets:[{format:r.format,blend:{color:{srcFactor:'one',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},
           primitive:{topology:'triangle-list'}
-        });
+        }));
         const wirePipelines=new Map(),jobs=[];
         for(const ortho of [false,true])for(const posed of [false,true])for(const plain of [false,true]){
           const key=+ortho+':'+(+posed)+':'+(+plain),constants={orthographic:ortho,posed,plainSurfaceWire:plain};
           jobs.push(
-            d.createRenderPipelineAsync({label:'render overlay wire '+key,layout:r.surfaceLayout,vertex:{module,entryPoint:'wireSurfaceVS',constants},fragment:{module,entryPoint:'renderOverlayFS',constants,targets:r.wireTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}}).then(p=>wirePipelines.set(key,p))
+            bg(()=>d.createRenderPipelineAsync({label:'render overlay wire '+key,layout:r.surfaceLayout,vertex:{module,entryPoint:'wireSurfaceVS',constants},fragment:{module,entryPoint:'renderOverlayFS',constants,targets:r.wireTargets},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}})).then(p=>wirePipelines.set(key,p))
           );
         }
         const [composite]=await Promise.all([compositeJob,...jobs]);
@@ -33780,7 +33892,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
         if(viewShadings.some(isRenderShading))draw(true,true);
         return r.renderOverlayState;
       })().catch(error=>{r.renderOverlayInit=null;editError(error);});
-      return null;
+      return background?r.renderOverlayInit:null;
     }
     function compositeRenderOverlay(r,encoder,targetView,overlayTex){
       const st=r.renderOverlayState;if(!st||!overlayTex)return;
@@ -33941,16 +34053,17 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
     function warmAssemblyViews(r){
       if(!r.assemblyViewsReady)r.assemblyViewsReady=Promise.all([ensureOrthoPipelines(r),posedPipelines(r,false),posedPipelines(r,true)]).catch(editError);
     }
-    function ensureOrthoPipelines(r){
+    function ensureOrthoPipelines(r,background=false){
       if(r.orthoInit)return r.orthoInit;
+      const bg=fn=>background?withBackgroundShaderWarmup(fn):fn();
       r.orthoInit=(async()=>{
         const d=r.device,module=r.shader,vertex=entryPoint=>({module,entryPoint,constants:{orthographic:true}}),fragment=entryPoint=>({module,entryPoint,targets:entryPoint==='wireSurfaceFS'?r.wireTargets:r.surfaceTargets});
-        const surface=(vs,fs)=>d.createRenderPipelineAsync({layout:r.surfaceLayout,vertex:vertex(vs),fragment:fragment(fs),primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});
+        const surface=(vs,fs)=>bg(()=>d.createRenderPipelineAsync({layout:r.surfaceLayout,vertex:vertex(vs),fragment:fragment(fs),primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}}));
         const pipeline=await surface('vs','fs'),wireSurfacePipeline=await surface('wireSurfaceVS','wireSurfaceFS');
-        const edgePipeline=await d.createRenderPipelineAsync({layout:r.edgeLayout,vertex:vertex('meshEdgeVS'),fragment:{...fragment('gridFS'),targets:r.edgeTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}});
-        const idPipeline=await d.createRenderPipelineAsync({layout:r.surfaceLayout,vertex:vertex('idVS'),fragment:{module,entryPoint:'idFS',targets:[{format:'r32uint'}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}});
+        const edgePipeline=await bg(()=>d.createRenderPipelineAsync({layout:r.edgeLayout,vertex:vertex('meshEdgeVS'),fragment:{...fragment('gridFS'),targets:r.edgeTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}));
+        const idPipeline=await bg(()=>d.createRenderPipelineAsync({layout:r.surfaceLayout,vertex:vertex('idVS'),fragment:{module,entryPoint:'idFS',targets:[{format:'r32uint'}]},primitive:{topology:'triangle-list',cullMode:'none'},depthStencil:{format:'depth24plus',depthWriteEnabled:true,depthCompare:'less'}}));
         const grid=d.createShaderModule({label:'viewport-local adaptive grid',code:`struct Line{@builtin(position) p:vec4f,@location(0) color:vec3f};@vertex fn vs(@location(0) p:vec3f,@location(1) color:vec3f)->Line{return Line(vec4f(p,1),color);}@fragment fn fs(l:Line)->@location(0) vec4f{return vec4f(l.color,1);}`});
-        const orthoGridPipeline=await d.createRenderPipelineAsync({layout:'auto',vertex:{module:grid,entryPoint:'vs',buffers:[{arrayStride:24,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},{shaderLocation:1,offset:12,format:'float32x3'}]}]},fragment:{module:grid,entryPoint:'fs',targets:r.lineTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}});
+        const orthoGridPipeline=await bg(()=>d.createRenderPipelineAsync({layout:'auto',vertex:{module:grid,entryPoint:'vs',buffers:[{arrayStride:24,attributes:[{shaderLocation:0,offset:0,format:'float32x3'},{shaderLocation:1,offset:12,format:'float32x3'}]}]},fragment:{module:grid,entryPoint:'fs',targets:r.lineTargets},primitive:{topology:'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:'less-equal'}}));
         if(renderer!==r||r.dead)return;r.ortho={pipeline,wireSurfacePipeline,edgePipeline,idPipeline};r.orthoGridPipeline=orthoGridPipeline;draw(true,true,true);
       })().catch(error=>{if(renderer===r){fileOperationError(error);}throw error;});return r.orthoInit;
     }
@@ -34207,7 +34320,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           if(renderer!==session)return;
           canvas.dataset.operationError=event.error.message;
         });
-        setTimeout(()=>{if(renderer===session&&!session.dead)withBackgroundShaderWarmup(()=>{ensureFastPatchPipelines(session).catch(()=>{}).finally(()=>{if(renderer===session&&!session.dead)withBackgroundShaderWarmup(()=>{ensureRenderOverlay(session);warmPlantSurfaces(session);});});});},0);
+        scheduleShaderPrecompile(session,IDLE_PRECOMPILE_DELAY_MS);
         return renderer;
       })();
       try { return await rendererPromise; }
@@ -35150,7 +35263,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       gpu.normalWorkspace=null;gpu.connectedWorkspace=null;gpu.importCleanup=null;gpu.compute=null;gpu.normalPacking=null;
     }
     function resetGPUSession(gpu){
-      shaderTrackEpoch++;foregroundShaderActive=0;hideShaderProgress();
+      shaderTrackEpoch++;foregroundShaderActive=0;hideShaderProgress();clearTimeout(shaderPrecompileTimer);shaderPrecompileTimer=0;hideShaderPrecompileUI();
       releaseRedo();for(const action of metaUndo)releaseMetadataAction(action);metaUndo=[];discardRecord(undoGPU);for(const record of undoRAM)discardRecord(record);
       gpu.dead=true;selectionBusy=false;selectedMeshes=[];hideMarquee();hoverCursor.inside=false;sceneFrameDirty=true;selectionGeneration++;orbitGeneration++;activity++;clearTimeout(idleTimer);heldPointers.clear();
       if(scene?.gpu===gpu)disposeScene(scene);disposeSessionResources(gpu);
@@ -35159,7 +35272,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       editSerial=Promise.resolve();selectionQueue=Promise.resolve();pendingWheel=null;wheelBusy=false;wheelNavigation=null;
       scene=null;renderer=null;rendererPromise=null;gpuAllocations.clear();allocatedBytes=0;gpuAllocationPeak=0;handles.hidden=true;updateMemoryStats();
     }
-    function touchActivity(){activity++;lastActivity=performance.now();clearTimeout(idleTimer);idleTimer=setTimeout(idleMaintenance,IDLE_DELAY);}
+    function touchActivity(){activity++;lastActivity=performance.now();clearTimeout(idleTimer);idleTimer=setTimeout(idleMaintenance,IDLE_DELAY);if(renderer&&!renderer.dead&&!renderer.shaderPrecompile?.done&&!renderer.shaderPrecompile?.running)scheduleShaderPrecompile(renderer,IDLE_PRECOMPILE_DELAY_MS);}
     function isIdle(){return !heldPointers.size&&!editDrag&&!gizmoSession&&!coreNumeric&&!editFinishing&&!drag&&!boxDrag&&!selectionBusy&&!button.disabled&&!undoBusy&&!wheelBusy&&!pendingWheel&&performance.now()>=(renderer?.hoverReadyAt||0)&&performance.now()-lastActivity>=IDLE_DELAY-2;}
     for(const type of ['pointerdown','pointermove','pointerup','pointercancel','wheel','keydown'])FrameViewWindows.onWindow(type,e=>{
       if(type==='pointerdown')heldPointers.add(e.pointerId);
@@ -36272,8 +36385,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
       for(const entry of s.entries)releaseGPU(entry.settings);
       for(const key of ['bits','counters','read','timingResolve','timingRead','hit'])releaseGPU(s[key]);s.timingQueries?.destroy();gpu.boxSelection=null;
     }
-    async function createBoxPipelines(gpu){
-      if(gpu.boxPipelines)return gpu.boxPipelines;const d=gpu.device;
+    async function createBoxPipelines(gpu,background=false){
+      if(gpu.boxPipelines)return gpu.boxPipelines;if(gpu.boxPipelinesInit)return gpu.boxPipelinesInit;const d=gpu.device;
+      const bg=fn=>background?withBackgroundShaderWarmup(fn):fn();
+      gpu.boxPipelinesInit=(async()=>{
       const common=`${CAMERA_RELATIVE_WGSL}
         struct Camera{rotation:mat4x4f,centerScale:vec4f,viewport:vec4f,clip:vec4f,frame:vec4f,modes:vec4f}
         struct Box{rect:vec4f,counts:vec4u,mesh:vec4u,options:vec4u}
@@ -36391,11 +36506,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const global=d.createBindGroupLayout({entries:[{binding:0,visibility:stages,buffer:{type:'uniform'}},{binding:1,visibility:GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'depth'}},{binding:2,visibility:GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE,texture:{sampleType:'uint'}}]});
       const makeLayout=write=>d.createBindGroupLayout({entries:[...[0,1,2].map(binding=>({binding,visibility:stages,buffer:{type:'read-only-storage'}})),...[3,4].map(binding=>({binding,visibility:stages,texture:{sampleType:'uint',viewDimension:'2d-array'}})),{binding:5,visibility:stages,buffer:{type:'uniform'}},{binding:6,visibility:write?GPUShaderStage.FRAGMENT|GPUShaderStage.COMPUTE:stages,buffer:{type:write?'storage':'read-only-storage'}},...(write?[7,8,9].map(binding=>({binding,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}})):[]),...(write?[{binding:10,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}}]:[]),{binding:11,visibility:stages,buffer:{type:'uniform'}}]});
       const writeLayout=makeLayout(true),readLayout=makeLayout(false),writePipelineLayout=d.createPipelineLayout({bindGroupLayouts:[global,writeLayout]}),readPipelineLayout=d.createPipelineLayout({bindGroupLayouts:[global,readLayout]});
-      const checkVertices=await d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'checkVertices'}}),buildElements=await d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'buildElements'}}),overlays=[];
+      const checkVertices=await bg(()=>d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'checkVertices'}})),buildElements=await bg(()=>d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'buildElements'}})),overlays=[];
       for(const [entryPoint,topology]of [['markerVS','triangle-list'],['edgeVS','line-list'],['faceVS','triangle-list']]){
-        overlays.push(await d.createRenderPipelineAsync({layout:readPipelineLayout,vertex:{module:overlay,entryPoint},fragment:{module:overlay,entryPoint:'overlayFS',targets:[{format:navigator.gpu.getPreferredCanvasFormat(),blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology,cullMode:'none'}}));
+        overlays.push(await bg(()=>d.createRenderPipelineAsync({layout:readPipelineLayout,vertex:{module:overlay,entryPoint},fragment:{module:overlay,entryPoint:'overlayFS',targets:[{format:navigator.gpu.getPreferredCanvasFormat(),blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology,cullMode:'none'}})));
       }
-      const clickSelect=await d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'clickSelect'}}),restoreElements=await d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'restoreElements'}});const objectRectangle=await d.createComputePipelineAsync({layout:'auto',compute:{module:objectPick,entryPoint:'objectRectangle'}});checkSession(gpu);return gpu.boxPipelines={global,writeLayout,readLayout,checkVertices,buildElements,clickSelect,restoreElements,overlays,objectRectangle};
+      const clickSelect=await bg(()=>d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'clickSelect'}})),restoreElements=await bg(()=>d.createComputePipelineAsync({layout:writePipelineLayout,compute:{module:pick,entryPoint:'restoreElements'}}));const objectRectangle=await bg(()=>d.createComputePipelineAsync({layout:'auto',compute:{module:objectPick,entryPoint:'objectRectangle'}}));checkSession(gpu);return gpu.boxPipelines={global,writeLayout,readLayout,checkVertices,buildElements,clickSelect,restoreElements,overlays,objectRectangle};
+      })().catch(e=>{gpu.boxPipelinesInit=null;throw e;});return gpu.boxPipelinesInit;
     }
     function boxGlobalGroup(gpu,depth=gpu.depth,ids=gpu.triangleIds){
       gpu.boxGlobals??=new WeakMap();let row=gpu.boxGlobals.get(depth);
@@ -38302,7 +38418,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       for(const resource of release)if(!baseline.has(resource)&&gpuAllocations.has(resource))releaseGPU(resource);
     }
     async function mergeFile(file,options={}){await selectionQueue;await editSerial;await appearanceQueue;syncMaterials();
-      const progress=nativeIOStart('Reading scene…'),space=scene,gpu=renderer,created=[],newTracks=new Map(),guard=()=>{if(scene!==space||renderer!==gpu)throw Error('Scene or GPU changed during Merge');};let before,specs=[],plan,catalog,data,preparedImages,published=false,importedDocumentation='',documentationMapping=new Map(),importedAuthorData=null,rootMapping=new Map(),authorMapping=new Map(),authorPublished=false;
+      const shortFile=String(file?.name||'').split(/[\\/]/).pop()||'file',progress=nativeIOStart(options.fileSource?'Updating '+shortFile:'Reading scene…'),space=scene,gpu=renderer,created=[],newTracks=new Map(),guard=()=>{if(scene!==space||renderer!==gpu)throw Error('Scene or GPU changed during Merge');};let before,specs=[],plan,catalog,data,preparedImages,published=false,importedDocumentation='',documentationMapping=new Map(),importedAuthorData=null,rootMapping=new Map(),authorMapping=new Map(),authorPublished=false;
       try{
         before={objects:poseObjects().map(o=>({...o,matrix:o.matrix?.slice(),pivot:o.pivot?.slice()})),selection:[...objectSelection],frames:snapshotFrames(),appearance:captureMergeAppearance(space),meshes:new Set(space.meshes),authorData:FrameAuthorData.root()};
         if(/\.hash$/i.test(file.name)){
@@ -38313,7 +38429,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           specs=plan.objects.map(o=>({...o,hash:mapping.get(o.hash),parent:mapping.get(o.parent)||null,spline:remap(o.spline),authoring:FramePlugins.remapAuthoring(o.authoring,mapping,remap,rootMapping,authorMapping),tags:(get(o.hash,'tags')||[]).map(uid=>{const refs=get(uid,'material');return refs?{uid:mapping.get(uid),kind:'material',materialUID:mapping.get(refs[0]),mask:get(uid,'faces')?mapping.get(uid):null,params:{}}:{uid:mapping.get(uid),kind:'uv',params:{}};})}));
           if(plan.importReport)plan.importReport={...plan.importReport,unavailablePlugins:plan.importReport.unavailablePlugins.map(p=>({...p,hash:mapping.get(p.hash),reason:'unresolved-references'})),unavailableTags:plan.importReport.unavailableTags.map(t=>({...t,hash:mapping.get(t.hash),uid:mapping.get(t.uid)||t.uid,reason:'unresolved-references'}))};
           FrameAuthorData.reserveObjects(specs,options.fileSource?FrameAuthorData.root():FrameAuthorData.merge(FrameAuthorData.root(),importedAuthorData,authorMapping,rootMapping));
-          for(let i=0;i<plan.objects.length;i++){const o=plan.objects[i];if(o.p){const input=await nativeDecodeMesh(file,o);guard();validatePolygonSets(plan,o,input);const mesh=await uploadAndCompute(gpu,input);created.push(mesh);guard();mesh.hashId=specs[i].hash;if(input.uv)uploadImportedUV(gpu,mesh,input.uv);specs[i].index=space.meshes.length+created.length-1;progress('Merging HASH · '+created.length+' / '+plan.meshes);}}
+          for(let i=0;i<plan.objects.length;i++){const o=plan.objects[i];if(o.p){const input=await nativeDecodeMesh(file,o);guard();validatePolygonSets(plan,o,input);const mesh=await uploadAndCompute(gpu,input);created.push(mesh);guard();mesh.hashId=specs[i].hash;if(input.uv)uploadImportedUV(gpu,mesh,input.uv);specs[i].index=space.meshes.length+created.length-1;progress(options.fileSource?'Updating '+shortFile:'Merging HASH · '+created.length+' / '+plan.meshes);}}
           // Appearance keys are re-addressed once; canonical geometry never crosses the CPU.
           for(const uid of new Set(ids))if(!reused.has(uid))for(const field of ['name','parameters','maps','path','image','material','tags']){const record=plan.records.get(FrameHash.address(uid,field));if(!record||planHashes.has(uid)&&field!=='tags')continue;const value=record.type===T.ids?record.value.map(remap):record.value;putAppearance(mapping.get(uid),field,record.type,value);}
           for(const field of ['materials','assets']){const current=scene.records.get(K[field])?.value||[],extra=(plan.records.get(K[field])?.value||[]).map(remap);if(extra.length)rememberAppearance(K[field],T.ids,[...new Set([...current,...extra])]);}
@@ -39094,19 +39210,28 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       }
     }
     function warmPlantSurfaces(r){
-      FramePlants.warmFoliage(r.device).then(()=>{
+      return warmPlantSurfacesAsync(r);
+    }
+    async function warmPlantSurfacesAsync(r){
+      try{
+        await withBackgroundShaderWarmup(()=>FramePlants.warmFoliage(r.device));
         if(renderer!==r||r.dead)return;
         const p=FramePlants.settings(FramePlants.fields);
-        return withBackgroundShaderWarmup(()=>Promise.all([FramePlants.bark(),FramePlants.bakeFoliage(r.device,p)]));
-      }).catch(editError);
+        await withBackgroundShaderWarmup(()=>Promise.all([FramePlants.bark(),FramePlants.bakeFoliage(r.device,p)]));
+      }catch(error){editError(error);}
+      if(renderer!==r||r.dead)return;
       // Queue the default tree first. Each compiled pipeline is shared by later edits.
-      for(const grouped of [true,false])for(const wire of [false,true])for(const orthographic of [false,true]){
-        const options={orthographic,wire,grouped,uv:true};
-        requestMaterialPipeline(r,materialProgram(r),{...options,mapped:true});
-        requestMaterialOverlayPipeline(r,materialProgram(r),{orthographic,grouped,uv:true,mode:wire?'wire':'id',mapped:true});
-        requestMaterialReplicaPipeline(r,{...options,plain:true});
-        if(!wire)requestMaterialReplicaPipeline(r,{...options,plain:true,preview:true});
-      }
+      const jobs=[];
+      withBackgroundShaderWarmup(()=>{
+        for(const grouped of [true,false])for(const wire of [false,true])for(const orthographic of [false,true]){
+          const options={orthographic,wire,grouped,uv:true};
+          jobs.push(requestMaterialPipeline(r,materialProgram(r),{...options,mapped:true},true));
+          jobs.push(requestMaterialOverlayPipeline(r,materialProgram(r),{orthographic,grouped,uv:true,mode:wire?'wire':'id',mapped:true},true));
+          jobs.push(requestMaterialReplicaPipeline(r,{...options,plain:true},true));
+          if(!wire)jobs.push(requestMaterialReplicaPipeline(r,{...options,plain:true,preview:true},true));
+        }
+      });
+      await Promise.allSettled(jobs);
     }
     function warmImportedSurface(r,raw,catalog,world){
       const ranges=raw.ranges.filter(range=>range.count&&range.material!==undefined);
@@ -40077,8 +40202,9 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       }
       return 'A:'+Array.from(parts).join(',')+'|'+cellParts.join(',');
     }
-    async function ensureFastPatchPipelines(gpu){
+    async function ensureFastPatchPipelines(gpu,background=false){
       if(gpu.fastPatchPipelines)return gpu.fastPatchPipelines;
+      const bg=fn=>background?withBackgroundShaderWarmup(fn):fn();
       return gpu.fastPatchPipelinesInit??=(async()=>{
         const d=gpu.device,raw=$('frame-fast-patch-wgsl').textContent;
         const iEdges=raw.indexOf('// === EDGES ==='),iPrep=raw.indexOf('// === PREP ==='),iEval=raw.indexOf('// === EVAL ==='),iOrg=raw.indexOf('// === ORGANIC ===');
@@ -40087,12 +40213,12 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         const prepMod=d.createShaderModule({label:'fast spline patch prep',code:common+raw.slice(iPrep,iEval)});
         const evalMod=d.createShaderModule({label:'fast spline patch eval',code:common+raw.slice(iEval,iOrg)});
         const orgMod=d.createShaderModule({label:'fast spline patch organic',code:common+raw.slice(iOrg)});
-        const [edges,prep,evalP,organic]=await Promise.all([
+        const [edges,prep,evalP,organic]=await bg(()=>Promise.all([
           d.createComputePipelineAsync({label:'fast patch prepEdges',layout:'auto',compute:{module:edgesMod,entryPoint:'prepEdges'}}),
           d.createComputePipelineAsync({label:'fast patch prepCells',layout:'auto',compute:{module:prepMod,entryPoint:'prepCells'}}),
           d.createComputePipelineAsync({label:'fast patch evalAliases',layout:'auto',compute:{module:evalMod,entryPoint:'evalAliases'}}),
           d.createComputePipelineAsync({label:'fast patch organicEval',layout:'auto',compute:{module:orgMod,entryPoint:'organicEval'}})
-        ]);
+        ]));
         return gpu.fastPatchPipelines={edges,prep,eval:evalP,organic};
       })().catch(e=>{gpu.fastPatchPipelinesInit=null;throw e;});
     }
@@ -41948,8 +42074,9 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       return {byIndex:tag.patchUV.byIndex||null,byKey};
     }
     // END native-fast-patch
-    async function ensureSplinePipelines(){
+    async function ensureSplinePipelines(background=false){
       if(splinePipelines)return splinePipelines;if(splinePipelinePromise)return splinePipelinePromise;const r=renderer,d=r.device;
+      const bg=fn=>background?withBackgroundShaderWarmup(fn):fn();
       splinePipelinePromise=(async()=>{const module=d.createShaderModule({label:'spline cage display',code:`${CAMERA_RELATIVE_WGSL}
         override orthographic:bool=false;
         struct Params{rotation:mat4x4f,centerScale:vec4f,viewport:vec4f,clip:vec4f,frame:vec4f,modes:vec4f};
@@ -41963,7 +42090,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         @vertex fn point(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Out{let corners=array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1));let uv=corners[v];let state=states[i];var p=project(vec3f(points[i*3u],points[i*3u+1u],points[i*3u+2u]));if((state&8u)!=0u){p=vec4f(2,2,2,1);}else{p.z-=2e-6*p.w;}p.x+=uv.x*5.*c.frame.w/c.frame.x*p.w;p.y+=uv.y*5.*c.frame.w/c.frame.y*p.w;return Out(p,uv,select(select(select(vec4f(.659,.78,.863,1),vec4f(.349,.847,1,1),(state&4u)!=0u),vec4f(1,.769,0,1),(state&1u)!=0u),select(vec4f(1,.298,1,1),vec4f(.447,1,.522,1),(state&4u)!=0u),(state&2u)!=0u));}
         @fragment fn color(o:Out)->@location(0) vec4f{return o.color;}
         @fragment fn dots(o:Out)->@location(0) vec4f{return o.color;}
-      `}),pipelines=[];for(const orthographic of [false,true]){const list=[];for(const point of [0,1,2])list.push(await d.createRenderPipelineAsync({label:'spline '+(point?'controls':'cage'),layout:'auto',vertex:{module,entryPoint:point?'point':'line',constants:{orthographic}},fragment:{module,entryPoint:point?'dots':'color',targets:r.lineTargets},primitive:{topology:point?'triangle-list':'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:point===1?'always':'less-equal'}}));pipelines.push(list);}splinePipelines=pipelines;return pipelines;})();return splinePipelinePromise;
+      `}),pipelines=[];for(const orthographic of [false,true]){const list=[];for(const point of [0,1,2])list.push(await bg(()=>d.createRenderPipelineAsync({label:'spline '+(point?'controls':'cage'),layout:'auto',vertex:{module,entryPoint:point?'point':'line',constants:{orthographic}},fragment:{module,entryPoint:point?'dots':'color',targets:r.lineTargets},primitive:{topology:point?'triangle-list':'line-list'},depthStencil:{format:'depth24plus',depthWriteEnabled:false,depthCompare:point===1?'always':'less-equal'}})));pipelines.push(list);}splinePipelines=pipelines;return pipelines;})();return splinePipelinePromise;
     }
     function displayPatchInfo(hash,generated=false,liveData=null,liveSegments=null){
       const owner=frameNodeByHash(hash);
@@ -44944,6 +45071,48 @@ function FramePolygonKernel(d){
       register('transform.apply','Set Position/Rotation/Size in ONE native Undo. Optional ids address whole objects (default World, Object mode, Pivot Edit off) and leave targets selected; otherwise uses current selection. Millimetres/degrees. Size uses initial axes, then rotation, then position. Flat dimensions stay zero.',obj({ids:{...array(str,10000),minItems:1},position:vector,rotation:vector,size:vector,coordinates:choice('world','object')}),false,async a=>{
         if(!['position','rotation','size'].some(k=>a[k]))fail('INVALID_ARGUMENT','Provide position, rotation or size');if(a.size?.some(v=>v<0))fail('INVALID_ARGUMENT','Invalid size');await targetTransform(a.ids,a.coordinates);if(!selectionBox)fail('NO_SELECTION','Select objects or components first');if(a.size?.some(v=>v<0)||pivotEditing&&a.size)fail('INVALID_ARGUMENT','Invalid size or Pivot Edit is active');if(a.coordinates)setTransformOptions({coordinates:a.coordinates});coordinateState();await measureQueue;const state=coordinateState();if(a.size?.some((v,k)=>state.size[k]>0?v<Math.min(state.size[k],minimumScaleSize()):v!==0))fail('INVALID_ARGUMENT','Size is below the native minimum or changes a flat dimension');const t=beginNumeric();if(!t)fail('BUSY','Numeric transform is unavailable');try{const pivot=Array.from(t.frame.slice(12,15)),ref=referenceFrame(),rotationRef=FM.rigid(ref);rotationRef.set([0,0,0],12);let delta=FM.I(),stretchMeta=null,postDelta=FM.I();if(a.size){const scale=FM.I(),basis=coordinateMode==='world'?FM.I():FM.rigid(t.frame);basis.set([0,0,0],12);const factors=[0,1,2].map(k=>t.state.size[k]>0?a.size[k]/t.state.size[k]:1);for(let k=0;k<3;k++)scale[k*5]=factors[k];delta=FM.about(FM.mul(basis,FM.mul(scale,FM.inv(basis))),pivot);stretchMeta={axes:[0,4,8].map(i=>Array.from(basis.slice(i,i+3))),factors,pivot};}if(a.rotation){const rotation=FM.mul(FM.fromEuler(a.rotation.map(v=>v*Math.PI/180)),FM.inv(FM.fromEuler(t.state.rotation.map(v=>v*Math.PI/180)))),rotD=FM.about(FM.mul(rotationRef,FM.mul(rotation,FM.inv(rotationRef))),pivot);delta=FM.mul(rotD,delta);postDelta=FM.mul(rotD,postDelta);}if(a.position){const transD=FM.translation(FM.point(ref,FM.sub(a.position,t.state.position),0));delta=FM.mul(transD,delta);postDelta=FM.mul(transD,postDelta);}if(stretchMeta){delta._stretch=stretchMeta;if(!FM.equal(postDelta,FM.I()))delta._post=postDelta;}if(!Array.from(delta).every(Number.isFinite)||FM.determinant(delta)===0)fail('INVALID_ARGUMENT','Transform is not finite and invertible');t.kind=a.position&&!a.rotation&&!a.size?'move':'numeric';if(!FM.equal(delta,FM.I()))applyNumericDelta(t,delta);finishNumeric(t,true);await editSerial;await settle();return copy(coordinateState());}catch(error){if(coreNumeric===t)finishNumeric(t,false);throw error;}
       });
+      register('transform.setLiveBatch','High-rate non-Undo batch transform update for virtual controllers and live kinematics (mm/degrees). Updates local or world transforms without recording Undo or changing selection.',required(obj({items:{...array(obj({id:str,position:vector,rotation:vector,scale:vector,matrix:{type:'array',items:num,minItems:16,maxItems:16}}),4096),minItems:1},coordinates:choice('local','world')}),'items'),false,a=>{
+        const coords=a.coordinates||'local';
+        if(!scene)fail('NOT_READY','Scene is not ready');
+        const planned=[];
+        for(const item of a.items){
+          const n=resolve(item.id);
+          if(!item.matrix&&!item.position&&!item.rotation&&!item.scale)fail('INVALID_ARGUMENT','Each item requires matrix, position, rotation, or scale');
+          if(item.scale?.some(v=>!(v>0&&Number.isFinite(v))))fail('INVALID_ARGUMENT','Scale components must be positive finite numbers');
+          let target;
+          if(item.matrix){
+            if(Math.abs(item.matrix[3])>1e-9||Math.abs(item.matrix[7])>1e-9||Math.abs(item.matrix[11])>1e-9||Math.abs(item.matrix[15]-1)>1e-9)fail('INVALID_ARGUMENT','Matrix must be a valid column-major 4x4 affine matrix');
+            target=Float64Array.from(item.matrix);
+            if(!Array.from(target).every(Number.isFinite)||Math.abs(FM.determinant(target))<1e-24)fail('INVALID_ARGUMENT','Matrix must be finite and invertible');
+          }else{
+            const cur=coords==='world'?objectWorld(n.nativeHash):objectLocal(n.nativeHash);
+            const sx0=Math.hypot(cur[0],cur[1],cur[2])||1,sy0=Math.hypot(cur[4],cur[5],cur[6])||1,sz0=Math.hypot(cur[8],cur[9],cur[10])||1;
+            const sc=item.scale||[sx0,sy0,sz0];
+            const basis=item.rotation?FM.fromEuler(item.rotation.map(v=>v*Math.PI/180)):FM.rigid(cur);
+            target=FM.I();
+            for(let col=0;col<3;col++){
+              const s=sc[col];
+              target[col*4+0]=basis[col*4+0]*s;
+              target[col*4+1]=basis[col*4+1]*s;
+              target[col*4+2]=basis[col*4+2]*s;
+            }
+            const pos=item.position||[cur[12],cur[13],cur[14]];
+            target[12]=pos[0];target[13]=pos[1];target[14]=pos[2];target[15]=1;
+            if(!Array.from(target).every(Number.isFinite)||Math.abs(FM.determinant(target))<1e-24)fail('INVALID_ARGUMENT','Transform is not finite and invertible');
+          }
+          planned.push({hash:n.nativeHash,target});
+        }
+        for(const p of planned){
+          let local=p.target;
+          if(coords==='world'){
+            const parent=transformParent(p.hash);
+            if(parent)local=FM.mul(FM.inv(objectWorld(parent)),p.target);
+          }
+          putFrame(p.hash,'matrix',local);
+        }
+        syncPoseWorld();notifyTransformUI();draw(false);
+        return {updated:planned.length,coordinates:coords};
+      });
       register('measure.gap','Measure signed separation of two parts projected along a world direction. Positive gap separates their projection intervals; negative gap is projection overlap, NOT a collision/distance certificate. Mesh extrema use bounded GPU reductions; curves/plugin helpers use conservative bounds. Does not change selection.',required(obj({from:str,to:str,direction:vector}),'from','to','direction'),true,async a=>{
         const from=resolve(a.from),to=resolve(a.to),length=Math.hypot(...a.direction);if(!(length>0&&Number.isFinite(length)))fail('INVALID_ARGUMENT','Direction must be nonzero and finite');if(from===to)fail('INVALID_ARGUMENT','Choose two different parts');const x=a.direction.map(v=>v/length),y=FM.unit(FM.cross(Math.abs(x[1])<.9?[0,1,0]:[1,0,0],x)),z=FM.cross(x,y),basis=FM.I();basis.set(x,0);basis.set(y,4);basis.set(z,8);const inverse=FM.inv(basis);
         async function interval(n){const ids=new Set(objectDescendants(n.nativeHash)),meshes=scene.meshes.filter(m=>ids.has(m.hashId)&&m.frameVisible!==false),boxes=[],measured=await measureFrameBounds(meshes,inverse,false);if(measured)boxes.push(measured);let conservative=false;for(const hash of ids){const d=splineDisplays.get(hash);if(d&&!meshes.some(m=>m.hashId===hash)){boxes.push(transformedBox({min:d.min,max:d.max},FM.mul(inverse,objectWorld(hash))));conservative=true;}const b=pluginBounds(hash)||cloudBounds(hash);if(b){boxes.push(transformedBox(b,inverse));conservative=true;}}const b=unionSelectionBounds(boxes);if(!b)fail('NO_GEOMETRY','Part has no measurable geometry: '+n.nativeHash);return {id:n.nativeHash,min:b.min[0],max:b.max[0],conservative};}
@@ -45226,6 +45395,8 @@ function FramePolygonKernel(d){
       get idle(){return !historyRequests&&!nativeIOBusy&&!selectionBusy&&!editDrag&&!editFinishing&&!undoBusy&&!button.disabled;},
       get measurementsReady(){return measureQueue;},get selectionQueue(){return selectionQueue;},get editSerial(){return editSerial;},
       shaderCompileState:()=>({active:foregroundShaderActive,visible:!!(shaderProgressEl&&shaderProgressEl.isConnected)}),
+      shaderPrecompileState:()=>{const st=renderer?.shaderPrecompile;const total=st?.total||0,completed=st?.completed||0;return {running:!!st?.running,done:!!st?.done,completed,total,percent:total?Math.min(100,Math.round(completed*100/total)):0,current:st?.current||null,visible:!!(shaderPrecompileEl&&shaderPrecompileEl.isConnected)};},
+      precompileShadersNow:async()=>{await runShaderPrecompile(renderer,true);if(renderer?.shaderPrecompile&&!renderer.shaderPrecompile.done)await runShaderPrecompile(renderer,true);return api.shaderPrecompileState();},
       unite:{solveQefGPU:(d,m,c)=>renderer?.device?FrameUnite.solveQefGPU(renderer.device,d,m,c):Promise.reject(Error('GPU unavailable')),relaxMeshGPU:(m,f,o)=>renderer?.device?FrameUnite.relaxMeshGPU(renderer.device,m,f,o):Promise.reject(Error('GPU unavailable'))}
     };
     window.frameEngine=api;

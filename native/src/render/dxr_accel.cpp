@@ -24,23 +24,18 @@ static_assert(sizeof(TlasBuildPush) == 32);
 
 } // namespace
 
-bool DxrAccelManager::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir) {
+bool DxrAccelManager::init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir, bool deferPsos) {
     ctx_       = &ctx;
+    shaderDir_ = shaderDir;
+    psoReady_.store(false, std::memory_order_relaxed);
     supported_ = ctx.caps().raytracing11;
     if (!supported_) {
         std::printf("[DXR] Hardware Raytracing Tier 1.1 not supported on this adapter.\n");
         return false;
     }
 
-    auto* dev     = ctx_->device();
-    auto* rootSig = ctx_->globalRootSignature();
-
-    auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir / "dxr_tlas_build.dxil");
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-    desc.pRootSignature = rootSig;
-    desc.CS             = {bytes.data(), bytes.size()};
-    DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&psoBuildTlasInstances_)));
-    psoBuildTlasInstances_->SetName(L"PsoBuildTlasInstances");
+    auto* dev = ctx_->device();
+    if (!deferPsos) ensurePipelines();
 
     DX_CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&computeAlloc_)));
     DX_CHECK(dev->CreateCommandList(
@@ -51,6 +46,22 @@ bool DxrAccelManager::init(gpu::Dx12Context& ctx, const std::filesystem::path& s
     computeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     FRAME_ASSERT(computeEvent_ != nullptr);
     return true;
+}
+
+void DxrAccelManager::ensurePipelines() {
+    if (!supported_ || !ctx_) return;
+    if (psoReady_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(psoMutex_);
+    if (psoReady_.load(std::memory_order_relaxed) || !ctx_) return;
+    auto* dev     = ctx_->device();
+    auto* rootSig = ctx_->globalRootSignature();
+    auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir_ / "dxr_tlas_build.dxil");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = rootSig;
+    desc.CS             = {bytes.data(), bytes.size()};
+    DX_CHECK(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&psoBuildTlasInstances_)));
+    psoBuildTlasInstances_->SetName(L"PsoBuildTlasInstances");
+    psoReady_.store(true, std::memory_order_release);
 }
 
 void DxrAccelManager::waitComputeIdle() {
@@ -97,6 +108,8 @@ void DxrAccelManager::shutdown() {
     destroyBlasResources();
 
     psoBuildTlasInstances_.Reset();
+    psoReady_.store(false, std::memory_order_relaxed);
+    shaderDir_.clear();
     computeCmd_.Reset();
     computeAlloc_.Reset();
     computeFence_.Reset();
@@ -527,6 +540,7 @@ void DxrAccelManager::updateTlas(ID3D12GraphicsCommandList7* cmd,
     push.instanceCount = instanceCount;
     push.blasCount     = blasCount;
 
+    ensurePipelines();
     cmd->SetPipelineState(psoBuildTlasInstances_.Get());
     cmd->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
     cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
