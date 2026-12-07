@@ -23128,16 +23128,21 @@ window.FrameSpline=(()=>{
             const sameFamily=existing?.fastPatch?.ownerType===type&&(existing.fastPatch.resolvedCells?.diagnostics?.generatedFamily||null)===wantFamily;
             const reportSurfaceMeta=fills=>{const kinds={flat:0,translation:0,ruled:0};let gpuCells=0;for(const fill of fills||[]){const cls=K().classifySurfaceCell(data,fill);if(!cls)continue;gpuCells++;if(cls.flat)kinds.flat++;else if(cls.mode===0)kinds.translation++;else kinds.ruled++;}return {gpuCells,knownSurfaceKinds:kinds};};
             const sameTopo=sameFamily&&existing?.fastPatch?.topoKey===tKey&&(existing.fastPatch.uvRev||0)===uvRev&&(mode==='organic'||isTopologicalCellPlan(existing.fastPatch.resolvedCells));
-            const liveLock=editingNow;
+            if(sameTopo&&!editingNow&&existing.fastPatch?.liveTopoTask){
+              while(existing.fastPatch.liveTopoTask)await existing.fastPatch.liveTopoTask;
+              if(node(n.id)!==n||n.type!==type||engine.scene!==space||(!isEditing()&&!current())){dirty=true;return null;}
+            }
+            const editingLive=editingNow||isEditing();
+            const liveLock=editingLive;
             const sKey=sameTopo&&mode==='cad'&&!liveLock?engine.fastPatchSubdivKey(data,existing.fastPatch.resolvedCells.fills,'cad',0,existing.fastPatch.patchUV):null;
               if(sameTopo&&(mode==='organic'||liveLock||existing.fastPatch.subdivKey===sKey)){
                 await finishConstruction?.();
                 state.cellBindings=old?.cellBindings;state.cellSources=old?.cellSources;
                 const priorSigs=existing.fastPatch.cellSigs;
-                engine.updateFastPatchInPlace(n,existing,data,{autoLod,live:editingNow});
-                if(!editingNow&&existing.fastPatch?.normalTask)await existing.fastPatch.normalTask;
-                if(editingNow)state.signature=null;
-                const {gpuCells,knownSurfaceKinds}=editingNow&&old?.report?.diagnostics?.knownSurfaceKinds?{gpuCells:old.report.gpuCells??0,knownSurfaceKinds:old.report.diagnostics.knownSurfaceKinds}:reportSurfaceMeta(existing.fastPatch.resolvedCells.fills);
+                engine.updateFastPatchInPlace(n,existing,data,{autoLod,live:editingLive,liveTopo:editingLive&&mode==='cad'});
+                if(!editingLive&&existing.fastPatch?.normalTask)await existing.fastPatch.normalTask;
+                if(editingLive)state.signature=null;
+                const {gpuCells,knownSurfaceKinds}=editingLive&&old?.report?.diagnostics?.knownSurfaceKinds?{gpuCells:old.report.gpuCells??0,knownSurfaceKinds:old.report.diagnostics.knownSurfaceKinds}:reportSurfaceMeta(existing.fastPatch.resolvedCells.fills);
                 const cachedCells=existing.fastPatch.lastCachedCells??(priorSigs?existing.fastPatch.resolvedCells.fills.length:0);
                 state.report={backend:mode==='organic'?'gpu-organic-patch':'gpu-rmf-patch',mode,subdiv:existing.fastPatch.fullLod,cells:existing.fastPatch.resolvedCells.fills.length,cachedCells,cpuTriangleCacheBytes:0,gpuCells,resolverReused:true,inPlace:true,diagnostics:{...existing.fastPatch.resolvedCells.diagnostics,knownSurfaceKinds}};
               }else{
@@ -23146,8 +23151,9 @@ window.FrameSpline=(()=>{
                 const resolverReused=!!(preResolved?.fills||reusePlan);
                 const resolved=preResolved?.fills?preResolved:(reusePlan||await call(construction?'cold:'+construction.group.id+':0':0,'resolve',{data}));
                 await finishConstruction?.();
-                const editing=isEditing();if(node(n.id)!==n||n.type!==type||engine.scene!==space||!editing&&!editingNow&&!current()){dirty=true;return null;}
-                if(editing||editingNow){current=()=>node(n.id)===n&&n.type===type&&engine.scene===space;state.signature=null;if(!editing)dirty=true;}
+                const editing=isEditing();if(node(n.id)!==n||n.type!==type||engine.scene!==space||(!editingNow&&editing)||(!editing&&!editingNow&&!current())){dirty=true;return null;}
+                if(editingNow){current=()=>node(n.id)===n&&n.type===type&&engine.scene===space;state.signature=null;if(!editing)dirty=true;}
+                else{const baseCurrent=current;current=()=>!isEditing()&&baseCurrent();}
                 if(!resolved?.fills?.length)throw Error('Cage has no fillable cells');
                 if(resolved.diagnostics?.candidateCapReached||resolved.diagnostics?.cycleSearchComplete===false)throw Error('Spline cage exceeds the resolver search budget');
                 state.cellBindings=resolved.fills.map(fill=>({id:fill.id,edges:[...new Set(fill.loops.flatMap(loop=>loop.map(ref=>ref.edge)))]}));
@@ -23304,7 +23310,7 @@ window.FrameSpline=(()=>{
     })();
     return true;
   }
-  function preview(n,segments,vertices=[]){if(FrameMorph.previewEdit(n,()=>({keys:[...FrameSpline.componentVertices(n.splineData,selection(n.nativeHash)),...[...selection(n.nativeHash)].filter(k=>k.startsWith('h:')||k.startsWith('free:')).map(k=>k.replace(/^free:/,'f:'))],observed:FrameMorphMath.points(n.splineData)})))return;for(let p=n;p;p=node(p.parent)){liveVersions.set(p,(liveVersions.get(p)||0)+1);let changes=liveChanges.get(p);if(!changes)liveChanges.set(p,changes=new Set());for(const id of segments)changes.add(id);const state=states.get(p.id);if(state)state.signature=null;}window.frameEngine.previewSplineData(n.nativeHash,n.splineData,segments,vertices);refresh();const fastOwner=patchOwner(n),fastMesh=fastOwner&&window.frameEngine?.scene?.meshes?.find(m=>m.hashId===fastOwner.nativeHash&&!m.replicaMatrix),fastFP=fastMesh?.fastPatch;if(fastFP&&states.get(fastOwner.id)?.sources?.length===1&&states.get(fastOwner.id).sources[0].node===n&&!states.get(fastOwner.id).sources[0].instances.length&&(fastFP.mode==='organic'||isTopologicalCellPlan(fastFP.resolvedCells))&&window.frameEngine.updateFastPatchInPlace(fastOwner,fastMesh,n.splineData,{autoLod:fastOwner.params?.['auto lod']!==false,live:true})){dirty=true;return;}if(previewIncidentCells(n,segments))dirty=true;else request();}
+  function preview(n,segments,vertices=[]){if(FrameMorph.previewEdit(n,()=>({keys:[...FrameSpline.componentVertices(n.splineData,selection(n.nativeHash)),...[...selection(n.nativeHash)].filter(k=>k.startsWith('h:')||k.startsWith('free:')).map(k=>k.replace(/^free:/,'f:'))],observed:FrameMorphMath.points(n.splineData)})))return;for(let p=n;p;p=node(p.parent)){liveVersions.set(p,(liveVersions.get(p)||0)+1);let changes=liveChanges.get(p);if(!changes)liveChanges.set(p,changes=new Set());for(const id of segments)changes.add(id);const state=states.get(p.id);if(state)state.signature=null;}window.frameEngine.previewSplineData(n.nativeHash,n.splineData,segments,vertices);refresh();const fastOwner=patchOwner(n),fastMesh=fastOwner&&window.frameEngine?.scene?.meshes?.find(m=>m.hashId===fastOwner.nativeHash&&!m.replicaMatrix),fastFP=fastMesh?.fastPatch;if(fastFP&&states.get(fastOwner.id)?.sources?.length===1&&states.get(fastOwner.id).sources[0].node===n&&!states.get(fastOwner.id).sources[0].instances.length&&(fastFP.mode==='organic'||isTopologicalCellPlan(fastFP.resolvedCells))&&window.frameEngine.updateFastPatchInPlace(fastOwner,fastMesh,n.splineData,{autoLod:fastOwner.params?.['auto lod']!==false,live:true,liveTopo:fastFP.mode==='cad'})){dirty=true;return;}if(previewIncidentCells(n,segments))dirty=true;else request();}
   function tangentBase(t,independent){if(t.tangentIndependent!==undefined&&t.tangentIndependent!==independent)t.tangentData=structuredClone(t.n.splineData);t.tangentIndependent=independent;return t.tangentData||t.data;}
   function applyTransform(t,m){if(t.items){for(const row of t.items)applyTransform(row,window.frameEngine.splineDelta(m,t.n.nativeHash,row.n.nativeHash));return;}const tangents=tangentBase(t,!!t.independent),d=t.n.splineData,point=(p,w=1)=>[0,1,2].map(k=>m[k]*p[0]+m[k+4]*p[1]+m[k+8]*p[2]+w*m[k+12]),{vertices,handles,segments}=t.plan;for(const v of vertices){d.vertices[v]=point(t.data.vertices[v]);if(t.data.freeHandles[v])d.freeHandles[v]=Object.fromEntries(Object.entries(t.data.freeHandles[v]).map(([k,h])=>[k,point(h,0)]));}for(const id of segments){const e=d.segments[id],base=t.data.segments[id];for(const [side,v]of [['ha',e.a],['hb',e.b]])if(vertices.has(v))e[side]=point(base[side],0);}for(const [id,side]of handles){const e=d.segments[id],v=side==='ha'?e.a:e.b,p=t.data.vertices[v],h=t.data.segments[id][side];e[side]=point(p.map((x,k)=>x+h[k]*handleScale)).map((x,k)=>(x-d.vertices[v][k])/handleScale);}if(!t.independent)coupleTangents(d,tangents,handles,segments);for(const [v,side]of t.plan.free){const p=t.data.vertices[v],h=t.data.freeHandles[v][side];d.freeHandles[v][side]=point(p.map((x,k)=>x+h[k]*handleScale)).map((x,k)=>(x-d.vertices[v][k])/handleScale);}coupleFreeTangents(d,tangents,t.plan.free,t.independent,segments);preview(t.n,segments,new Set([...vertices,...t.plan.free.map(([v])=>v)]));}
   function coupleFreeTangents(d,base,free,independent,segments){for(const [v,side]of free){const a=base.freeHandles[v][side],b=d.freeHandles[v][side],other=side==='in'?'out':'in',carry=h=>independent?h.slice():carryTangent(a,b,h);if(!free.some(([w,k])=>w===v&&k===other))d.freeHandles[v][other]=carry(base.freeHandles[v][other]);for(const [id,e]of Object.entries(d.segments))for(const [key,vertex]of [['ha',e.a],['hb',e.b]])if(vertex===v){e[key]=carry(base.segments[id][key]);segments.add(id);}}}
@@ -40535,6 +40541,20 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
             if(!schedule.length){
               const cu=Math.max(1,nu>2?nu-2:nu),cv=Math.max(1,nv>2?nv-2:nv);
               schedule.push([cu,cv,cu,cv]);
+            }else if(twistMin>1){
+              const prev=schedule.length>1?schedule[schedule.length-2]:[n0,n1,n2,n3];
+              const maxU=Math.min(prev[0],prev[2])*2,maxV=Math.min(prev[1],prev[3])*2;
+              const want=Math.max(1,twistMin-2*schedule.length);
+              if(cur[0]<want||cur[1]<want){
+                const ru=Math.max(cur[0],Math.min(want,maxU)),rv=Math.max(cur[1],Math.min(want,maxV));
+                cur=[ru,rv,ru,rv];schedule[schedule.length-1]=cur;
+              }
+              while((2*schedule.length+cur[0]<twistMin||2*schedule.length+cur[1]<twistMin)&&schedule.length<12){
+                const target=Math.max(1,twistMin-2*(schedule.length+1));
+                const nextU=Math.max(cur[0],Math.min(target,cur[0]*2)),nextV=Math.max(cur[1],Math.min(target,cur[1]*2));
+                if(nextU===cur[0]&&nextV===cur[1])break;
+                cur=[nextU,nextV,nextU,nextV];schedule.push(cur);
+              }
             }
             const Krings=schedule.length,coreU=schedule[Krings-1][0],coreV=schedule[Krings-1][1];
             const du=1/(2*Krings+Math.max(1,coreU)),dv=1/(2*Krings+Math.max(1,coreV));
@@ -41018,7 +41038,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         if(targetLod)targetLod.buffers.push(nextBuf);
       }
       if(targetLod){targetLod.patchHardEdges=valid;targetLod.patchHardEdgeBuffer=nextBuf;}
-      if(!targetLod||!mesh.fastPatch||mesh.fastPatch.activeLod===targetLod.subdiv){
+      if(!targetLod||!mesh.fastPatch||mesh.fastPatch.lods.get(mesh.fastPatch.activeLod)===targetLod){
         mesh.patchHardEdges=valid;mesh.patchHardEdgeBuffer=nextBuf;
         mesh.computeGroups=null;writeCreaseSettings(gpu,mesh);
       }
@@ -41079,12 +41099,13 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
           if(gpu.dead||!current())return false;
           packed=packDenseNormals(gpu,proxy,count,aliases);
           const oldRI=lod.renderIndices,oldN=lod.normals;
+          const isOwnedLod=!mesh.fastPatch||mesh.fastPatch.lods.get(lod.subdiv)===lod;
           const riL=lod.buffers.indexOf(oldRI);if(riL>=0)lod.buffers[riL]=aliases;else lod.buffers.push(aliases);
-          const riM=mesh.buffers.indexOf(oldRI);if(riM>=0)mesh.buffers[riM]=aliases;else if(!mesh.fastPatch||mesh.fastPatch.lods.has(lod.subdiv))mesh.buffers.push(aliases);
+          const riM=mesh.buffers.indexOf(oldRI);if(riM>=0)mesh.buffers[riM]=aliases;else if(isOwnedLod)mesh.buffers.push(aliases);
           const li=lod.buffers.indexOf(oldN);if(li>=0)lod.buffers[li]=packed;else lod.buffers.push(packed);
-          const mi=mesh.buffers.indexOf(oldN);if(mi>=0)mesh.buffers[mi]=packed;else if(!mesh.fastPatch||mesh.fastPatch.lods.has(lod.subdiv))mesh.buffers.push(packed);
+          const mi=mesh.buffers.indexOf(oldN);if(mi>=0)mesh.buffers[mi]=packed;else if(isOwnedLod)mesh.buffers.push(packed);
           lod.renderIndices=aliases;lod.normals=packed;lod.normalCount=count;lod.edgeCounts[5]=count;
-          if(!mesh.fastPatch||mesh.fastPatch.activeLod===lod.subdiv){
+          if(!mesh.fastPatch||mesh.fastPatch.lods.get(mesh.fastPatch.activeLod)===lod){
             mesh.renderIndices=aliases;mesh.normals=packed;mesh.normalCount=count;mesh.edgeCounts[5]=count;
             if(applyBounds())applyFastPatchExactBounds(mesh,mn,mx);
             meshRenderGroups(gpu,mesh);
@@ -41180,18 +41201,19 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         const mi=mesh.buffers.indexOf(old);if(mi>=0)mesh.buffers[mi]=nextBuf;else mesh.buffers.push(nextBuf);
         if(old){if(splineLineStreams.get(old)===lod.splineLineStream)splineLineStreams.delete(old);releaseGPU(old);}
         lod.splineWireEdges=nextBuf;splineLineStreams.set(nextBuf,lod.splineLineStream);
-        if(mesh.fastPatch?.activeLod===lod.subdiv)mesh.splineWireEdges=nextBuf;
+        if(mesh.fastPatch?.lods?.get(mesh.fastPatch.activeLod)===lod)mesh.splineWireEdges=nextBuf;
         rebound=true;
       }
       writeBufferChunked(d,lod.splineWireEdges,0,words);
       lod.splineHighlightOffset=tableOffset;
-      if(mesh.fastPatch?.activeLod===lod.subdiv)mesh.splineHighlightOffset=tableOffset;
+      if(mesh.fastPatch?.lods?.get(mesh.fastPatch.activeLod)===lod)mesh.splineHighlightOffset=tableOffset;
       if(rebound){mesh.splineWireRevision=(mesh.splineWireRevision||0)+1;retireOrderedReplicas(gpu);meshRenderGroups(gpu,mesh);}
     }
     function disposeFastPatch(mesh){
       if(mesh?.replicaMatrix||mesh?.replicaSource||mesh?.cowShared){if(mesh)mesh.fastPatch=null;return;}
       const fp=mesh?.fastPatch;if(!fp)return;
       fastPatchLodPending.delete(fp);
+      fp.liveTopoPending=false;fp.liveTopoTask=null;
       mesh.fastPatch=null;
       const released=new Set(mesh.buffers);
       const free=b=>{if(b&&!released.has(b)){released.add(b);releaseGPU(b);}};
@@ -41473,7 +41495,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
         lodLevels:fastPatchLodChain(fullN),lods,resolvedCells,data,patchUV,
         avgPatchSize:compiled.avgPatchSize,cageVertIds:compiled.cageVertIds,cageEdgeIds:compiled.cageEdgeIds,edgeMap:compiled.edgeMap,
         edgeEndpoints:compiled.edgeEndpoints,cageVerts,cageEdges,cageVertsBuf,cageEdgesBuf,edgeTablesBuf,edgeParamsBuf,edgesGroup,
-        controlStamp:1,edgeStamp:-1,lastLodSwitch:0,normalTask:null,pinnedFullCamKey:null
+        controlStamp:1,edgeStamp:-1,lastLodSwitch:0,normalTask:null,liveTopoTask:null,liveTopoPending:false,pinnedFullCamKey:null
       };
       bindFastPatchLodToMesh(gpu,next,lodFull);
       initializeCreaseSettings(gpu,next,{patchHardEdges:compiled.patchHardEdges});
@@ -41520,7 +41542,156 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       deferHoverMaps();if(splineRecordBatch?.space===space)draw(true);else await draw(true);return true;
     }
     let fastPatchTokenCounter=900000;
-    function updateFastPatchInPlace(n,mesh,data,{autoLod=undefined,flatPositions=null,flatHandles=null,redraw=true,live=false}={}){
+    function triggerFastPatchNormals(gpu,mesh,fp,live,redraw){
+      const launchNormals=()=>{
+        const space=scene,stamp=fp.controlStamp,targetLod=fp.lods.get(fp.activeLod);
+        if(!targetLod||targetLod.useAnalyticNormals||!fp.edgeMap||!targetLod.edgeSubdivs)return;
+        if(!live||fp.resolvedCells.fills.length<=256){
+          const edgeVert=(eid,rev,k)=>{const nn=targetLod.edgeSubdivs[eid];if(k===0)return rev?fp.edgeEndpoints[eid*2+1]:fp.edgeEndpoints[eid*2];if(k===nn)return rev?fp.edgeEndpoints[eid*2]:fp.edgeEndpoints[eid*2+1];return targetLod.edgeVertOffset[eid]+((rev?(nn-k):k)-1);};
+          setFastPatchHardEdges(gpu,mesh,fastPatchComputeHardEdges(fp.data,fp.resolvedCells.fills,fp.edgeMap,targetLod.edgeSubdivs,edgeVert),targetLod);
+        }
+        const task=computeFastPatchNormals(gpu,mesh,targetLod,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.lods.get(fp.activeLod)===targetLod,()=>fp.controlStamp===stamp).then(ok=>{
+          if(fp.normalTask===task)fp.normalTask=null;
+          if(ok&&scene===space){if(scene.meshes.some(r=>r.replicaSource===mesh))syncReplicas();sceneFrameDirty=true;if(redraw)draw(true);}
+          if(fp.normalPending&&scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp){fp.normalPending=false;launchNormals();}
+        }).catch(e=>{if(fp.normalTask===task)fp.normalTask=null;fp.normalPending=false;editError(e);});
+        fp.normalTask=task;
+      };
+      if(live&&fp.normalTask)fp.normalPending=true;
+      else{fp.normalPending=false;launchNormals();}
+    }
+    function launchFastPatchLiveTopo(n,mesh,redraw=true){
+      const fp=mesh?.fastPatch,gpu=renderer,space=scene;
+      if(!fp||!gpu||gpu.dead||!gpu.fastPatchPipelines||fp.liveTopoTask||!fp.liveTopoPending)return;
+      const valid=()=>!gpu.dead&&scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp;
+      if(!valid()){fp.liveTopoPending=false;return;}
+      const wantKey=fastPatchSubdivKey(fp.data,fp.resolvedCells.fills,'cad',0,fp.patchUV);
+      if(wantKey===fp.subdivKey){fp.liveTopoPending=false;return;}
+      fp.liveTopoPending=false;
+      const ownerNode=n||frameNodeByHash(mesh.hashId);
+      const task=(async()=>{
+        let nextLod=null,newBaseBufs=null;
+        try{
+          const compiled=compileFastPatchTopology(fp.data,fp.resolvedCells,{mode:'cad',subdiv:0,lodScale:1,patchUV:fp.patchUV});
+          if(!valid())return;
+          const edgesChanged=compiled.cageEdgeIds.length!==fp.cageEdgeIds.length||compiled.cageEdgeIds.some((id,i)=>{
+            const prev=fp.cageEdgeIds[i];
+            return Array.isArray(id)?(!Array.isArray(prev)||id[0]!==prev[0]||id[1]!==prev[1]):id!==prev;
+          });
+          let sharedCageEdgesBuf=fp.cageEdgesBuf,sharedEdgeTablesBuf=fp.edgeTablesBuf;
+          let newCageEdgesArr=null,newEdgeParamsBuf=null,newEdgesGroup=null;
+          if(edgesChanged){
+            const d=gpu.device,pipes=await ensureFastPatchPipelines(gpu);
+            if(!valid())return;
+            newCageEdgesArr=new Float32Array(compiled.cageEdgeIds.length*8);
+            packFastPatchControls(fp.data,compiled.cageVertIds,compiled.cageEdgeIds,fp.cageVerts,newCageEdgesArr,fp.vertIndexMap);
+            sharedCageEdgesBuf=makeGPUBuffer(d,{label:'fast patch cage edges',size:Math.max(16,newCageEdgesArr.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+            writeBufferChunked(d,sharedCageEdgesBuf,0,newCageEdgesArr);
+            sharedEdgeTablesBuf=makeGPUBuffer(d,{label:'fast patch edge RMF tables',size:Math.max(16,compiled.cageEdgeIds.length*FAST_EDGE_STRIDE*16),usage:GPUBufferUsage.STORAGE});
+            newEdgeParamsBuf=makeGPUBuffer(d,{label:'fast patch edge params',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+            d.queue.writeBuffer(newEdgeParamsBuf,0,new Uint32Array([compiled.cageEdgeIds.length,compiled.cageVertIds.length,0,0]));
+            newEdgesGroup=d.createBindGroup({layout:pipes.edges.getBindGroupLayout(0),entries:[fp.cageVertsBuf,sharedCageEdgesBuf,sharedEdgeTablesBuf,newEdgeParamsBuf].map((buffer,binding)=>({binding,resource:{buffer}}))});
+            newBaseBufs=[sharedCageEdgesBuf,sharedEdgeTablesBuf,newEdgeParamsBuf];
+          }
+          nextLod=await buildFastPatchLodGPU(gpu,compiled,{edgeTablesBuf:sharedEdgeTablesBuf,cageVertsBuf:fp.cageVertsBuf,cageEdgesBuf:sharedCageEdgesBuf},true,false);
+          if(!valid())return;
+          writeFastPatchInfo(gpu,nextLod.info,fp.bounds||{min:mesh.localBoundsMin||mesh.boundsMin,max:mesh.localBoundsMax||mesh.boundsMax});
+          const evalStamp=fp.controlStamp;
+          if(edgesChanged){
+            packFastPatchControls(fp.data,compiled.cageVertIds,compiled.cageEdgeIds,fp.cageVerts,newCageEdgesArr,fp.vertIndexMap);
+            writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
+            writeBufferChunked(gpu.device,sharedCageEdgesBuf,0,newCageEdgesArr);
+            const enc0=gpu.device.createCommandEncoder(),maxX=gpu.device.limits.maxComputeWorkgroupsPerDimension;
+            const p0=enc0.beginComputePass();p0.setPipeline(gpu.fastPatchPipelines.edges);p0.setBindGroup(0,newEdgesGroup);
+            const g0=Math.ceil(compiled.cageEdgeIds.length/64),x0=Math.min(g0,maxX);p0.dispatchWorkgroups(x0,Math.ceil(g0/x0));p0.end();
+            gpu.device.queue.submit([enc0.finish()]);
+            dispatchFastPatchLod(gpu,{...fp,edgeStamp:evalStamp,edgesGroup:newEdgesGroup,cageEdgeIds:compiled.cageEdgeIds},nextLod);
+          }else{
+            dispatchFastPatchLod(gpu,fp,nextLod);
+          }
+          nextLod.controlStamp=evalStamp;
+          const ok=await computeFastPatchNormals(gpu,mesh,nextLod,valid,()=>false);
+          if(!ok||!valid())return;
+          let publishMaterials=null;
+          if(ownerNode?.tags?.some(t=>t.kind==='material'&&t.mask)){
+            const proxyNext={...mesh,triangleCount:nextLod.triangleCount,splineFaceRanges:nextLod.faceRanges,splineCells:nextLod.cellRanges,splineMaterialLayout:null};
+            publishMaterials=await prepareSplineMaterials(ownerNode,mesh,proxyNext);
+            if(!valid())return;
+          }
+          // Atomic in-place LOD swap (keeps current live mouse positions with zero backward jump)
+          fastPatchLodPending.delete(fp);
+          const oldLods=[...fp.lods.values()];
+          const oldBaseBufs=edgesChanged?[fp.cageEdgesBuf,fp.edgeTablesBuf,fp.edgeParamsBuf]:[];
+          if(edgesChanged){
+            fp.cageEdgeIds=compiled.cageEdgeIds;fp.edgeEndpoints=compiled.edgeEndpoints;
+            fp.cageEdges=newCageEdgesArr;fp.cageEdgesBuf=sharedCageEdgesBuf;
+            fp.edgeTablesBuf=sharedEdgeTablesBuf;fp.edgeParamsBuf=newEdgeParamsBuf;
+            fp.edgesGroup=newEdgesGroup;fp.edgeStamp=evalStamp;
+            mesh.buffers.push(...newBaseBufs);newBaseBufs=null;
+          }
+          let needFreshNormals=false;
+          if(fp.controlStamp!==evalStamp){
+            if(edgesChanged){
+              packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap);
+              writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
+              writeBufferChunked(gpu.device,fp.cageEdgesBuf,0,fp.cageEdges);
+              fp.edgeStamp=-1;
+            }
+            dispatchFastPatchLod(gpu,fp,nextLod);
+            nextLod.controlStamp=fp.controlStamp;
+            needFreshNormals=true;
+          }
+          fp.subdivKey=wantKey;fp.fullLod=nextLod.subdiv;
+          fp.lodLevels=fastPatchLodChain(nextLod.subdiv);
+          fp.avgPatchSize=compiled.avgPatchSize;fp.edgeMap=compiled.edgeMap;
+          fp.lods=new Map([[nextLod.subdiv,nextLod]]);
+          const swappedLod=nextLod;nextLod=null;
+          mesh.buffers.push(...swappedLod.buffers);
+          if(publishMaterials){publishMaterials();mesh.splineMaterialLayout=null;mesh.materialBindings=null;}
+          bindFastPatchLodToMesh(gpu,mesh,swappedLod);
+          if(mesh.wireHighlightDisplay)applyFastPatchWireTable(gpu,mesh,swappedLod,mesh.wireHighlightDisplay);
+          if(ownerNode?.type==='spline_patch')mesh.patchCage=patchCageCoverage(ownerNode,mesh);
+          mesh.computeGroups=null;
+          if(gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
+          retireOrderedReplicas(gpu);
+          retireNavigationAtlas(gpu);
+          if(gpu.surfaceScene===scene){gpu.surfaceScene=null;gpu.surfaceKey=null;}
+          for(const slot of gpu.pickPool||[]){const v=slot.groups.get(mesh);if(v){releaseGPU(v.params);slot.groups.delete(mesh);}}
+          if(gpu.vertexSnap?.params?.has(mesh)){releaseGPU(gpu.vertexSnap.params.get(mesh));gpu.vertexSnap.params.delete(mesh);}
+          mesh.version=(mesh.version||0)+1;mesh.fastPatchDeformVersion=(mesh.fastPatchDeformVersion||0)+1;
+          scene.deformRevision=(scene.deformRevision||0)+1;scene.topologyRevision=(scene.topologyRevision||0)+1;
+          if(scene.meshes.some(r=>r.replicaSource===mesh))syncReplicas();
+          const keepSet=new Set(swappedLod.buffers);
+          if(fp.cageVertsBuf)keepSet.add(fp.cageVertsBuf);
+          if(fp.cageEdgesBuf)keepSet.add(fp.cageEdgesBuf);
+          if(fp.edgeTablesBuf)keepSet.add(fp.edgeTablesBuf);
+          if(fp.edgeParamsBuf)keepSet.add(fp.edgeParamsBuf);
+          const retireBuf=b=>{
+            if(!b||keepSet.has(b)||b===gpu.dummyReadBuffer)return;
+            const idx=mesh.buffers.indexOf(b);if(idx>=0)mesh.buffers.splice(idx,1);
+            releaseGPU(b);
+          };
+          for(const oldLod of oldLods){
+            if(splineLineStreams.get(oldLod.splineWireEdges)===oldLod.splineLineStream)splineLineStreams.delete(oldLod.splineWireEdges);
+            for(const b of oldLod.buffers)retireBuf(b);
+          }
+          for(const b of oldBaseBufs)retireBuf(b);
+          canvas.dataset.splineBuild=JSON.stringify({backend:'gpu-rmf-patch',mode:'cad',formula:'rmf-ribbon',subdiv:fp.fullLod,requestedSubdiv:fp.subdiv,activeLod:fp.activeLod,autoLod:fp.autoLod,cells:fp.resolvedCells.fills.length,vertices:mesh.vertexCount,triangles:mesh.triangleCount,inPlace:true});
+          if(needFreshNormals)triggerFastPatchNormals(gpu,mesh,fp,true,redraw);
+          sceneFrameDirty=true;if(redraw)draw(true);
+        }finally{
+          if(nextLod){
+            if(splineLineStreams.get(nextLod.splineWireEdges)===nextLod.splineLineStream)splineLineStreams.delete(nextLod.splineWireEdges);
+            for(const b of nextLod.buffers)releaseGPU(b);
+          }
+          if(newBaseBufs)for(const b of newBaseBufs)releaseGPU(b);
+          if(fp.liveTopoTask===task)fp.liveTopoTask=null;
+          if(fp.liveTopoPending&&valid())launchFastPatchLiveTopo(ownerNode,mesh,redraw);
+        }
+      })().catch(e=>{if(fp.liveTopoTask===task)fp.liveTopoTask=null;fp.liveTopoPending=false;editError(e);});
+      fp.liveTopoTask=task;
+    }
+    function updateFastPatchInPlace(n,mesh,data,{autoLod=undefined,flatPositions=null,flatHandles=null,redraw=true,live=false,liveTopo=false}={}){
       const fp=mesh?.fastPatch,gpu=renderer;if(!fp||!gpu||gpu.dead||!gpu.fastPatchPipelines)return false;
       const t0=performance.now();
       if(autoLod!==undefined){fp.autoLod=!!autoLod;if(!fp.autoLod&&fp.activeLod!==fp.fullLod){const full=fp.lods.get(fp.fullLod);if(full){bindFastPatchLodToMesh(gpu,mesh,full);const owner=frameNodeByHash(mesh.hashId),uvTag=owner?.tags?.find(t=>t.kind==='uv');if(uvTag&&full.uvResource)putAppearance(uvTag.uid,'uv',FrameHash.T.float32,mesh.uvSource);}}}
@@ -41536,24 +41707,16 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       if(lod){dispatchFastPatchLod(gpu,fp,lod);lod.controlStamp=fp.controlStamp;}
       writeFastPatchBounds(gpu,mesh,bounds);
       if(lod&&!lod.useAnalyticNormals&&mesh.creasePolicy===2&&fp.edgeMap&&lod.edgeSubdivs){
-        const launchNormals=()=>{
-          const space=scene,stamp=fp.controlStamp,targetLod=fp.lods.get(fp.activeLod);
-          if(!targetLod||targetLod.useAnalyticNormals)return;
-          if(!live||fp.resolvedCells.fills.length<=256){
-            const edgeVert=(eid,rev,k)=>{const nn=targetLod.edgeSubdivs[eid];if(k===0)return rev?fp.edgeEndpoints[eid*2+1]:fp.edgeEndpoints[eid*2];if(k===nn)return rev?fp.edgeEndpoints[eid*2]:fp.edgeEndpoints[eid*2+1];return targetLod.edgeVertOffset[eid]+((rev?(nn-k):k)-1);};
-            setFastPatchHardEdges(gpu,mesh,fastPatchComputeHardEdges(fp.data,fp.resolvedCells.fills,fp.edgeMap,targetLod.edgeSubdivs,edgeVert),targetLod);
-          }
-          const task=computeFastPatchNormals(gpu,mesh,targetLod,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.activeLod===targetLod.subdiv,()=>fp.controlStamp===stamp).then(ok=>{
-            if(fp.normalTask===task)fp.normalTask=null;
-            if(ok&&scene===space){if(scene.meshes.some(r=>r.replicaSource===mesh))syncReplicas();sceneFrameDirty=true;if(redraw)draw(true);}
-            if(fp.normalPending&&scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp){fp.normalPending=false;launchNormals();}
-          }).catch(e=>{if(fp.normalTask===task)fp.normalTask=null;fp.normalPending=false;editError(e);});
-          fp.normalTask=task;
-        };
-        if(live&&fp.normalTask)fp.normalPending=true;
-        else{fp.normalPending=false;launchNormals();}
+        triggerFastPatchNormals(gpu,mesh,fp,live,redraw);
       }else if(lod){
         fp.boundsDirty=true;
+      }
+      if(live&&liveTopo&&fp.mode==='cad'&&fp.resolvedCells?.fills?.length>0&&fp.resolvedCells.fills.length<=256){
+        const wantKey=fastPatchSubdivKey(fp.data,fp.resolvedCells.fills,'cad',0,fp.patchUV);
+        if(wantKey!==fp.subdivKey){
+          fp.liveTopoPending=true;
+          if(!fp.liveTopoTask)launchFastPatchLiveTopo(n,mesh,redraw);
+        }
       }
       mesh.version=(mesh.version||0)+1;mesh.fastPatchDeformVersion=(mesh.fastPatchDeformVersion||0)+1;
       if(!live&&lod){
@@ -41599,6 +41762,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
       fp.pinnedFullCamKey=fastPatchCameraLodKey();
       fastPatchFullLodLocks++;
       try{
+        while(fp.liveTopoTask)await fp.liveTopoTask;
         if(fp.normalTask)await fp.normalTask;
         const lod=fp.lods.get(fp.fullLod);if(!lod)return;
         if(fp.activeLod!==fp.fullLod){
@@ -41716,7 +41880,7 @@ const positions=duplicateResource(renderer,state.base,'Morph evaluated positions
             dispatchFastPatchLod(gpu,fp,cached);cached.controlStamp=fp.controlStamp;
             if(!cached.useAnalyticNormals){
               const space=scene,stamp=fp.controlStamp;
-              computeFastPatchNormals(gpu,mesh,cached,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.controlStamp===stamp).then(ok=>{if(ok&&scene===space&&mesh.fastPatch===fp&&fp.activeLod===cached.subdiv){sceneFrameDirty=true;draw(true,single&&!FrameViewWindows.size,true);}}).catch(editError);
+              computeFastPatchNormals(gpu,mesh,cached,()=>scene===space&&scene.meshes.includes(mesh)&&mesh.fastPatch===fp&&fp.lods.get(fp.activeLod)===cached&&fp.controlStamp===stamp).then(ok=>{if(ok&&scene===space&&mesh.fastPatch===fp&&fp.lods.get(fp.activeLod)===cached){sceneFrameDirty=true;draw(true,single&&!FrameViewWindows.size,true);}}).catch(editError);
             }
           }
         }else if(!fastPatchLodBuilding.has(fp)){
