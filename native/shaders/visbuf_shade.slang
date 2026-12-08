@@ -11,41 +11,6 @@
 // - Stationary Transform Background Cache (shades only moving pixels during drag!)
 // - Exact per-pixel Motion Vectors (DLSS-RR ready!) & Analytic Reverse-Z CAD World Grid
 
-struct BaryDeriv {
-    float3 lambda;
-    float3 ddx;
-    float3 ddy;
-};
-
-inline BaryDeriv computeBarycentrics(float4 c0, float4 c1, float4 c2, float2 pixelNdc, float2 invScreenHalf) {
-    float3 invW = 1.0f / float3(c0.w, c1.w, c2.w);
-    float2 ndc0 = c0.xy * invW.x;
-    float2 ndc1 = c1.xy * invW.y;
-    float2 ndc2 = c2.xy * invW.z;
-
-    float det = determinant(float2x2(ndc2 - ndc1, ndc0 - ndc1));
-    float invDet = abs(det) > 1e-12f ? rcp(det) : 0.0f;
-    float3 ddx_ = float3(ndc1.y - ndc2.y, ndc2.y - ndc0.y, ndc0.y - ndc1.y) * invDet * invW;
-    float3 ddy_ = float3(ndc2.x - ndc1.x, ndc0.x - ndc2.x, ndc1.x - ndc0.x) * invDet * invW;
-
-    float ddxSum = dot(ddx_, float3(1, 1, 1));
-    float ddySum = dot(ddy_, float3(1, 1, 1));
-
-    float2 deltaV = pixelNdc - ndc0;
-    float interpInvW = invW.x + deltaV.x * ddxSum + deltaV.y * ddySum;
-    float interpW = rcp(max(abs(interpInvW), 1e-12f)) * (interpInvW < 0.0f ? -1.0f : 1.0f);
-
-    BaryDeriv res;
-    res.lambda.x = interpW * (invW.x + deltaV.x * ddx_.x + deltaV.y * ddy_.x);
-    res.lambda.y = interpW * (0.0f   + deltaV.x * ddx_.y + deltaV.y * ddy_.y);
-    res.lambda.z = interpW * (0.0f   + deltaV.x * ddx_.z + deltaV.y * ddy_.z);
-
-    float2 scale = invScreenHalf * 2.0f;
-    res.ddx = (ddx_ * interpW - res.lambda * (ddxSum * interpW)) * scale.x;
-    res.ddy = (ddy_ * interpW - res.lambda * (ddySum * interpW)) * (-scale.y);
-    return res;
-}
-
 inline float3 evalCurvatureColor(float3 p0, float3 p1, float3 p2,
                                  float3 n0, float3 n1, float3 n2,
                                  GpuInstanceData inst,
@@ -79,81 +44,43 @@ inline float3 evalCurvatureColor(float3 p0, float3 p1, float3 p2,
     return curvHeatmap(saturate(v * invMax)) * shadeMod;
 }
 
-inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDepthRevZ) {
-    if ((gFrame.bindless3.w & kFrameFlagHideGrid) != 0u) return baseColor;
-    // Perspective grid & axes are drawn as exact 1px hardware depth-tested lines matching index.html frameViewportGuides().
-    if (!isOrthoCamera()) return baseColor;
-    if (sceneDepthRevZ > 0.0f) return baseColor;
-
-    float2 uv  = pixelCenter * gFrame.viewportSize.zw;
-    float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-
-    float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
-    float3 nearP = pNear.xyz / pNear.w;
-
-    uint vk = cameraViewKind();
-    float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
-    float3 pPlane = camWorld + nearP;
-    float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
-    float pxWorld    = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-9f);
-    float pxWorldCss = pxWorld * cameraDpiScale();
-
-    // Exact index.html orthoGridData formula: major = 10^ceil(log10(120 * pw)), minor = major / 10
-    // (minor spacing stays in [12, 120) CSS px; major spacing stays in [120, 1200) CSS px).
-    float majorExp  = ceil(log10(max(120.0f * pxWorldCss, 1e-9f)));
-    float majorStep = pow(10.0f, majorExp);
-    float minorStep = majorStep * 0.1f;
-
-    float2 gMin = abs(frac(coord2 / minorStep + 0.5f) - 0.5f) * (minorStep / pxWorld);
-    float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
-    float2 gMaj = abs(frac(coord2 / majorStep + 0.5f) - 0.5f) * (majorStep / pxWorld);
-    float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
-
-    const float kMinorShade = 0.19f * (20.0f / 29.0f); // Exact index.html .19 * frameViewportGridScale
-    const float kMajorShade = 0.28f * (20.0f / 29.0f); // Exact index.html frameOrthoMajorGrid
-    float3 col = baseColor;
-    col = lerp(col, float3(kMinorShade, kMinorShade, kMinorShade), lMin);
-    col = lerp(col, float3(kMajorShade, kMajorShade, kMajorShade), lMaj);
-
-    // Positive 1000mm (1.0m) orthographic axes matching index.html orthoGridData
-    float axA = (coord2.x >= 0.0f && coord2.x <= 1.0f) ? (1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f))) : 0.0f;
-    float axB = (coord2.y >= 0.0f && coord2.y <= 1.0f) ? (1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f))) : 0.0f;
-    float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
-    float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
-    col = lerp(col, colA, axA * 0.85f);
-    col = lerp(col, colB, axB * 0.85f);
-    return col;
-}
-
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     uint2 px = dtid.xy;
     if (px.x >= uint(gFrame.viewportSize.x) || px.y >= uint(gFrame.viewportSize.y)) return;
 
-    Texture2D<uint2>    visBuf    = ResourceDescriptorHeap[gFrame.bindless1.w];
-    Texture2D<float>    depthBuf  = ResourceDescriptorHeap[gFrame.bindless2.x];
     RWTexture2D<float4> colorOut  = ResourceDescriptorHeap[gFrame.bindless2.y];
     RWTexture2D<float2> motionOut = ResourceDescriptorHeap[gFrame.bindless2.z];
 
-    uint2 vis = visBuf.Load(int3(px, 0));
-    float depthRevZ = depthBuf.Load(int3(px, 0));
     float2 pixelCenter = float2(px) + 0.5f;
     float2 uv = pixelCenter * gFrame.viewportSize.zw;
-
     float3 bg = float3(16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f);
 
+    uint mode               = gFrame.counts.z;
     bool transCompositePass = (gFrame.bindless3.w & kFrameFlagTransComposite) != 0u;
     bool bgCacheReusePass   = (gFrame.bindless3.w & kFrameFlagTransformBgCache) != 0u;
-    bool isTransPixel       = (vis.x & kVisTransparentBit) != 0u;
-    uint rawVisX            = vis.x & 0x7FFFFFFFu;
+
+    // Fast early-out for Pure Wireframe (7), Pure Isoparms (9) and Off (11):
+    // true see-through edges render in the dedicated 1px Line-List pass, so skip 100% of VisBuf/mesh/texture/BRDF loads!
+    if (!transCompositePass && !bgCacheReusePass && (mode == 7u || mode == 9u || mode == 11u)) {
+        colorOut[px]  = float4(blendWorldGrid(bg, pixelCenter, 0.0f), 1.0f);
+        motionOut[px] = float2(0.0f, 0.0f);
+        return;
+    }
+
+    Texture2D<uint2> visBuf   = ResourceDescriptorHeap[gFrame.bindless1.w];
+    Texture2D<float> depthBuf = ResourceDescriptorHeap[gFrame.bindless2.x];
+    uint2 vis       = visBuf.Load(int3(px, 0));
+    float depthRevZ = depthBuf.Load(int3(px, 0));
+    bool isTransPixel = (vis.x & kVisTransparentBit) != 0u;
+    uint rawVisX      = vis.x & 0x7FFFFFFFu;
 
     if (transCompositePass) {
         if (rawVisX == 0u || !isTransPixel) return;
     } else if (rawVisX == 0u) {
         if (bgCacheReusePass) return; // Stationary background cache already holds shaded background & grid!
-        float3 col = blendWorldGrid(bg, pixelCenter, 0.0f);
-        colorOut[px]  = float4(col, 1.0f);
+        colorOut[px]  = float4(blendWorldGrid(bg, pixelCenter, 0.0f), 1.0f);
         motionOut[px] = float2(0.0f, 0.0f);
         return;
     }
@@ -322,7 +249,12 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         mat.sss          = (matType == 2u) ? 0.85f : 0.0f;
     }
 
-    uint mode = gFrame.counts.z;
+    if (mode == 7u || mode == 9u || mode == 11u) {
+        colorOut[px]  = float4(blendWorldGrid(bg, pixelCenter, 0.0f), 1.0f);
+        motionOut[px] = motionUv;
+        return;
+    }
+
     if (mode == 2u) {
         mat.base         = hashColor(instIdx * 131u + localMeshlet + 17u);
         mat.rough        = 0.45f;
@@ -335,12 +267,6 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
 
     float3 lit = evalStudioLighting(mat, posGpu, worldN, V, ao, emissive);
     float3 col = agxToneMap(lit);
-
-    if (mode == 11u) {
-        colorOut[px]  = float4(blendWorldGrid(bg, pixelCenter, 0.0f), 1.0f);
-        motionOut[px] = motionUv;
-        return;
-    }
 
     // Uniform-gated curvature branch: skipped across the entire wave on ordinary 500k Solid/Wire frames!
     if (mode == 4u || (gFrame.bindless3.w & kFrameFlagHasActiveCurv) != 0u) {
@@ -368,43 +294,21 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    // Pure Wireframe / Pure Isoparms: background + grid (true see-through edges rendered in dedicated 1px Line-List pass!)
-    if (mode == 7u || mode == 9u) {
-        colorOut[px]  = float4(blendWorldGrid(bg, pixelCenter, 0.0f), 1.0f);
-        motionOut[px] = motionUv;
-        return;
-    }
-
-    // Solid + Wire / Solid + Isoparms analytic edges (matches index.html polygonWireLayer contract:
-    // chooses dark/light ink from unlit albedo, smoothly modulates displayed surface colour and
-    // attenuates closely spaced triangles using physical-pixel barycentric derivatives!)
+    // Solid + Wire / Solid + Isoparms analytic edges (shared plainSurfaceWire contract)
     if (mode == 1u || (mode == 8u && (packedTri & kTriHasEdgeMaskBit) == 0u)) {
-        bool isIsoMode = (mode == 8u);
         float3 span   = max(abs(bd.ddx), abs(bd.ddy));
         float3 distPx = abs(bd.lambda) / max(span, float3(1e-20f, 1e-20f, 1e-20f));
-        if (isIsoMode && (v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
+        if (mode == 8u && (v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
             if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 2.0f;
             if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 2.0f;
             if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 2.0f;
         }
-        float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
-        if (coverage > 0.0f) {
-            float frequency = max(span.x, max(span.y, span.z));
-            float strength  = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
-            const float3 kWireLuma = float3(0.2126f, 0.7152f, 0.0722f);
-            bool   lightWire = dot(mat.base, kWireLuma) < 0.09f;
-            float3 display   = saturate(col);
-            float  luma      = dot(display, kWireLuma);
-            float  ink       = lightWire ? 1.0f : 0.0f;
-            float  amount    = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
-            float3 stroke    = lerp(display, float3(ink, ink, ink), amount);
-            col = lerp(col, stroke, strength);
-        }
+        col = applyPlainWireStroke(col, mat.base, distPx, span);
     } else if (mode == 3u) {
         col = float3(abs(motionUv) * 25.0f, 0.08f);
     }
 
-    col = blendWorldGrid(col, pixelCenter, depthRevZ);
+    col = applyDisplayDither8(blendWorldGrid(col, pixelCenter, depthRevZ), px);
 
     colorOut[px]  = float4(col, 1.0f);
     motionOut[px] = motionUv;

@@ -363,8 +363,8 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     bool dlssSROk   = false;
 
     if (alreadyConverged) {
-        if (settings.enableAtrous && st.accumulatedSpp <= 20u) {
-            finalHdrSrv = ptTargets.noisyHdr.srvIndex;
+        if (settings.enableAtrous && st.accumulatedSpp <= 24u) {
+            finalHdrSrv = ptTargets.atrousTmp.srvIndex;
         }
         cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
     } else {
@@ -410,10 +410,12 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     ptPush.renderW           = renderW;
     ptPush.renderH           = renderH;
     ptPush.sampleIndex       = st.sampleIndex;
+    const bool hasAlphaOrGlass = visBuf.hasActiveCutout() || visBuf.hasActiveTransparent();
     ptPush.flagsAndSpp       = (spp & 0xFFu) |
                                (resetNow ? (1u << 8u) : 0u) |
                                (useAccum ? (1u << 9u) : 0u) |
                                (settings.enableGround ? (1u << 10u) : 0u) |
+                               (hasAlphaOrGlass ? (1u << 11u) : 0u) |
                                ((std::clamp(settings.maxBounces, 2u, 12u) & 0xFFu) << 16u);
 
     cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
@@ -535,7 +537,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         }
     }
 
-    if (!dlssRROk && !dlssSROk && settings.enableAtrous && st.accumulatedSpp <= 20u) {
+    if (!dlssRROk && !dlssSROk && settings.enableAtrous && st.accumulatedSpp <= 24u) {
         auto tmpToUav = gpu::Dx12Context::makeTextureBarrier(
             ptTargets.atrousTmp.resource.Get(),
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -555,31 +557,46 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         ap.outH           = renderH;
         ap.stepSize       = 1u;
         ap.accumSamples   = std::max(st.accumulatedSpp, 1u);
+        ap.flags          = 1u; // Pass 0: demodulate albedo
 
         cmd->SetPipelineState(psoAtrous_.Get());
         cmd->SetComputeRoot32BitConstants(0, sizeof(ap) / 4, &ap, 0);
         cmd->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
 
-        D3D12_TEXTURE_BARRIER midAt[2]{
+        D3D12_TEXTURE_BARRIER midAt0[2]{
             gpu::Dx12Context::makeTextureBarrier(ptTargets.atrousTmp.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
             gpu::Dx12Context::makeTextureBarrier(ptTargets.noisyHdr.resource.Get(),  D3D12_BARRIER_SYNC_ALL_SHADING,     D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,  D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,  D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
         };
-        gpu::Dx12Context::emitBarriers(cmd, {}, midAt);
+        gpu::Dx12Context::emitBarriers(cmd, {}, midAt0);
 
         ap.hdrInputSrv = ptTargets.atrousTmp.srvIndex;
         ap.dstUav      = ptTargets.noisyHdr.uavIndex;
         ap.stepSize    = 2u;
+        ap.flags       = 0u;
+        cmd->SetComputeRoot32BitConstants(0, sizeof(ap) / 4, &ap, 0);
+        cmd->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
+
+        D3D12_TEXTURE_BARRIER midAt1[2]{
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.noisyHdr.resource.Get(),  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+            gpu::Dx12Context::makeTextureBarrier(ptTargets.atrousTmp.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,  D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,  D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+        };
+        gpu::Dx12Context::emitBarriers(cmd, {}, midAt1);
+
+        ap.hdrInputSrv = ptTargets.noisyHdr.srvIndex;
+        ap.dstUav      = ptTargets.atrousTmp.uavIndex;
+        ap.stepSize    = 4u;
+        ap.flags       = 2u; // Pass 2: remodulate albedo
         cmd->SetComputeRoot32BitConstants(0, sizeof(ap) / 4, &ap, 0);
         cmd->Dispatch((renderW + 7u) / 8u, (renderH + 7u) / 8u, 1u);
 
         auto pongToSrv = gpu::Dx12Context::makeTextureBarrier(
-            ptTargets.noisyHdr.resource.Get(),
+            ptTargets.atrousTmp.resource.Get(),
             D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
         gpu::Dx12Context::emitBarriers(cmd, {}, {&pongToSrv, 1});
 
-        finalHdrSrv = ptTargets.noisyHdr.srvIndex;
+        finalHdrSrv = ptTargets.atrousTmp.srvIndex;
         prof.mark(cmd, frameIdx, "PtAtrous");
     } else if (!ptTargets.layoutsInitialized) {
         std::vector<D3D12_TEXTURE_BARRIER> initBars;
@@ -595,7 +612,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
             D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE));
         gpu::Dx12Context::emitBarriers(cmd, {}, initBars);
     }
-    if (!ptTargets.layoutsInitialized && !wantDlssRR && !wantDlssSR && settings.enableAtrous && st.accumulatedSpp <= 20u) {
+    if (!ptTargets.layoutsInitialized && !wantDlssRR && !wantDlssSR && settings.enableAtrous && st.accumulatedSpp <= 24u) {
         auto initDlss = gpu::Dx12Context::makeTextureBarrier(
             ptTargets.dlssOut.resource.Get(), D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
@@ -680,7 +697,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     } else if (dlssSROk) {
         status_.activeDenoiserLabel = std::string("DLSS-SR ") + gpu::dlssQualityLabel(settings.dlssQuality);
     } else {
-        status_.activeDenoiserLabel = (st.accumulatedSpp <= 20u && settings.enableAtrous) ? "Prog+A-Trous" : "Progressive";
+        status_.activeDenoiserLabel = (st.accumulatedSpp <= 24u && settings.enableAtrous) ? "Prog+A-Trous" : "Progressive";
     }
     return true;
 }

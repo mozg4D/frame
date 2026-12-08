@@ -244,6 +244,8 @@ public:
     const gpu::GpuBuffer&    instancesBuf() const { return instancesBuf_; }
     const std::vector<u32>&  meshVertexBases() const { return meshVertexBases_; }
     u64                      meshUploadRevision() const { return meshUploadRevision_; }
+    bool                     hasActiveTransparent() const { return sceneHasActiveTransparent_; }
+    bool                     hasActiveCutout() const { return sceneHasActiveCutout_; }
     D3D12_GPU_VIRTUAL_ADDRESS lastFrameConstantsGpu() const { return lastFrameConstantsGpu_; }
 
     // Synchronously reads back `targets.colorTex` into RGBA8 CPU memory (for automated tests/screenshots).
