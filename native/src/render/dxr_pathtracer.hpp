@@ -34,6 +34,7 @@ struct PathTracerSettings {
     bool               showWireframe    = false;
     bool               showIsoparms     = false;
     bool               enableAtrous     = true;
+    u32                maxAccumSamples  = 0u; // 0 = unlimited; >0 stops raytracing once converged while keeping live overlays!
     u64                envRevision      = 0;
 };
 

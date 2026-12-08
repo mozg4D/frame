@@ -719,14 +719,26 @@ void SceneStore::clearMaterials() {
     textureAssets_.clear();
     materialGuidMap_.clear();
     assetGuidMap_.clear();
+    hiddenTextureCards_.clear();
     historyTextureBytes_ = 0;
     ++materialRevision_;
+}
+
+Mat4d SceneStore::initialCubicProjectionForWorld(const Mat4d& world) {
+    Mat4d linear = world;
+    linear.m[12] = 0.0;
+    linear.m[13] = 0.0;
+    linear.m[14] = 0.0;
+    const Mat4d axes = Mat4d::polarDecomposeBasis(linear);
+    const Mat4d invLin = Mat4d::inverseAffine(linear);
+    return Mat4d::mulAffine(invLin, axes);
 }
 
 u32 SceneStore::addTextureAsset(TextureAssetRecord asset) {
     if (!asset.uid.isValid()) {
         asset.uid = allocateFreshGuid();
     }
+    hiddenTextureCards_.erase(asset.uid);
     if (auto it = assetGuidMap_.find(asset.uid); it != assetGuidMap_.end()) {
         textureAssets_[it->second] = std::move(asset);
         refreshHistoryTextureBytes();
@@ -741,6 +753,48 @@ u32 SceneStore::addTextureAsset(TextureAssetRecord asset) {
     if (!historyReplay_) enforceHistoryBudget();
     ++materialRevision_;
     return idx;
+}
+
+u32 SceneStore::deduplicateOrAddTextureAsset(TextureAssetRecord asset) {
+    for (u32 i = 0; i < static_cast<u32>(textureAssets_.size()); ++i) {
+        const auto& existing = textureAssets_[i];
+        if (!asset.path.empty() && !existing.path.empty() && existing.path == asset.path &&
+            (asset.encodedBytes.empty() || existing.encodedBytes.empty() || existing.encodedBytes == asset.encodedBytes)) {
+            hiddenTextureCards_.erase(existing.uid);
+            return i;
+        }
+        if (!asset.encodedBytes.empty() && existing.encodedBytes == asset.encodedBytes &&
+            (asset.path.empty() || existing.path == asset.path)) {
+            hiddenTextureCards_.erase(existing.uid);
+            return i;
+        }
+    }
+    return addTextureAsset(std::move(asset));
+}
+
+bool SceneStore::isTextureReferencedLive(u32 assetIdx) const {
+    if (assetIdx >= textureAssets_.size()) return false;
+    const Guid128 guid = textureAssets_[assetIdx].uid;
+    for (const auto& mat : materials_) {
+        for (u32 s = 0; s < kMapSlotCount; ++s) {
+            if (mat.mapAssets[s] == assetIdx || (guid.isValid() && mat.mapGuids[s] == guid)) return true;
+        }
+    }
+    const std::string& path = textureAssets_[assetIdx].path;
+    if (!path.empty()) {
+        for (const auto& [rawId, cam] : cameraParams_) {
+            (void)rawId;
+            if (cam.environment == "image" && cam.envImagePath == path) return true;
+        }
+    }
+    return false;
+}
+
+void SceneStore::setTextureCardHidden(Guid128 guid, bool hidden) {
+    if (!guid.isValid()) return;
+    if (hidden) hiddenTextureCards_.insert(guid);
+    else hiddenTextureCards_.erase(guid);
+    ++materialRevision_;
 }
 
 u32 SceneStore::findTextureAssetByGuid(Guid128 guid) const {
@@ -874,25 +928,153 @@ bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
 
 bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx) {
     if (materialId >= materials_.size() || isDefaultMaterial(materialId) || mapSlot >= kMapSlotCount || assetIdx >= textureAssets_.size()) return false;
-    if (materials_[materialId].mapAssets[mapSlot] == assetIdx &&
-        materials_[materialId].mapGuids[mapSlot] == textureAssets_[assetIdx].uid) {
-        return true;
-    }
     const MaterialRecord before = materials_[materialId];
     MaterialRecord after = before;
+    const bool unpackingMr = (mapSlot == kMapRough || mapSlot == kMapMetal) && before.mapAssets[kMapMetalRough] != kInvalidU32;
+    if (!unpackingMr &&
+        before.mapAssets[mapSlot] == assetIdx &&
+        before.mapGuids[mapSlot] == textureAssets_[assetIdx].uid) {
+        return true;
+    }
+    if (unpackingMr) {
+        const u32 mrIdx = before.mapAssets[kMapMetalRough];
+        const Guid128 mrGuid = (mrIdx < textureAssets_.size()) ? textureAssets_[mrIdx].uid : before.mapGuids[kMapMetalRough];
+        if (after.mapAssets[kMapRough] == kInvalidU32) {
+            after.mapAssets[kMapRough] = mrIdx;
+            after.mapGuids[kMapRough]  = mrGuid;
+            after.roughChannel         = 1u;
+        }
+        if (after.mapAssets[kMapMetal] == kInvalidU32) {
+            after.mapAssets[kMapMetal] = mrIdx;
+            after.mapGuids[kMapMetal]  = mrGuid;
+            after.metalChannel         = 2u;
+        }
+        after.mapAssets[kMapMetalRough] = kInvalidU32;
+        after.mapGuids[kMapMetalRough]  = Guid128{};
+    }
+    if (mapSlot == kMapNormal && before.mapAssets[kMapNormal] == kInvalidU32 && before.bump <= 0.0) {
+        after.bump = 100.0;
+    }
     after.mapAssets[mapSlot] = assetIdx;
     after.mapGuids[mapSlot]  = textureAssets_[assetIdx].uid;
-    updateMaterialWithUndo(materialId, before, after);
+    const Guid128 assignedGuid = textureAssets_[assetIdx].uid;
+    const bool wasHidden = assignedGuid.isValid() && hiddenTextureCards_.contains(assignedGuid);
+    if (wasHidden) hiddenTextureCards_.erase(assignedGuid);
+
+    ScopedHistoryReplay pendingHistory(historyReplay_);
+    updateMaterial(materialId, after);
+    HistoryEntry h{};
+    h.label = "Assign Texture Map";
+    h.ops.push_back(HistoryMaterialOp{materialId, false, before, materials_[materialId]});
+    if (wasHidden) {
+        HistoryCustomOp visOp{};
+        visOp.approxBytes = 64u;
+        visOp.undoFn = [this, assignedGuid]() { hiddenTextureCards_.insert(assignedGuid); ++materialRevision_; };
+        visOp.redoFn = [this, assignedGuid]() { hiddenTextureCards_.erase(assignedGuid); ++materialRevision_; };
+        h.ops.push_back(std::move(visOp));
+    }
+    commitHistory(std::move(h));
     return true;
 }
 
 bool SceneStore::clearMaterialMapWithUndo(u32 materialId, u32 mapSlot) {
     if (materialId >= materials_.size() || isDefaultMaterial(materialId) || mapSlot >= kMapSlotCount) return false;
-    if (materials_[materialId].mapAssets[mapSlot] == kInvalidU32) return false;
     const MaterialRecord before = materials_[materialId];
+    const bool backedByMr = (mapSlot == kMapRough || mapSlot == kMapMetal) &&
+                            before.mapAssets[mapSlot] == kInvalidU32 &&
+                            before.mapAssets[kMapMetalRough] != kInvalidU32;
+    if (before.mapAssets[mapSlot] == kInvalidU32 && !backedByMr) return false;
+
     MaterialRecord after = before;
+    std::vector<u32> clearedAssets;
+    auto noteCleared = [&](u32 ai) {
+        if (ai < textureAssets_.size() &&
+            std::find(clearedAssets.begin(), clearedAssets.end(), ai) == clearedAssets.end()) {
+            clearedAssets.push_back(ai);
+        }
+    };
+
+    if ((mapSlot == kMapRough || mapSlot == kMapMetal) && before.mapAssets[kMapMetalRough] != kInvalidU32) {
+        const u32 mrIdx = before.mapAssets[kMapMetalRough];
+        const Guid128 mrGuid = (mrIdx < textureAssets_.size()) ? textureAssets_[mrIdx].uid : before.mapGuids[kMapMetalRough];
+        noteCleared(mrIdx);
+        if (after.mapAssets[kMapRough] == kInvalidU32) {
+            after.mapAssets[kMapRough] = mrIdx;
+            after.mapGuids[kMapRough]  = mrGuid;
+            after.roughChannel         = 1u;
+        }
+        if (after.mapAssets[kMapMetal] == kInvalidU32) {
+            after.mapAssets[kMapMetal] = mrIdx;
+            after.mapGuids[kMapMetal]  = mrGuid;
+            after.metalChannel         = 2u;
+        }
+        after.mapAssets[kMapMetalRough] = kInvalidU32;
+        after.mapGuids[kMapMetalRough]  = Guid128{};
+    }
+
+    const bool sharedColorAlpha =
+        before.mapAssets[kMapColor] != kInvalidU32 &&
+        before.mapAssets[kMapOpacity] == before.mapAssets[kMapColor] &&
+        before.opacityChannel == 3u;
+    noteCleared(after.mapAssets[mapSlot]);
     after.mapAssets[mapSlot] = kInvalidU32;
     after.mapGuids[mapSlot]  = Guid128{};
+
+    if (mapSlot == kMapOpacity && sharedColorAlpha) {
+        after.alphaMode = 1u; // Explicit clear of shared color alpha keeps color RGB opaque.
+    } else if (mapSlot == kMapColor && sharedColorAlpha) {
+        noteCleared(after.mapAssets[kMapOpacity]);
+        after.mapAssets[kMapOpacity] = kInvalidU32;
+        after.mapGuids[kMapOpacity]  = Guid128{};
+    }
+
+    ScopedHistoryReplay pendingHistory(historyReplay_);
+    updateMaterial(materialId, after);
+
+    // Hide any texture card whose LAST live reference was explicitly cleared (restorable via Undo!).
+    std::vector<Guid128> newlyHidden;
+    for (u32 ai : clearedAssets) {
+        if (ai < textureAssets_.size() && !isTextureReferencedLive(ai)) {
+            const Guid128 g = textureAssets_[ai].uid;
+            if (g.isValid() && !hiddenTextureCards_.contains(g)) {
+                hiddenTextureCards_.insert(g);
+                newlyHidden.push_back(g);
+            }
+        }
+    }
+
+    HistoryEntry h{};
+    h.label = "Clear Texture Map";
+    h.ops.push_back(HistoryMaterialOp{materialId, false, before, materials_[materialId]});
+    if (!newlyHidden.empty()) {
+        HistoryCustomOp visOp{};
+        visOp.approxBytes = 64u + vectorHeapBytes(newlyHidden);
+        visOp.textureLeases = newlyHidden;
+        visOp.undoFn = [this, newlyHidden]() {
+            for (const Guid128& g : newlyHidden) hiddenTextureCards_.erase(g);
+            ++materialRevision_;
+        };
+        visOp.redoFn = [this, newlyHidden]() {
+            for (const Guid128& g : newlyHidden) hiddenTextureCards_.insert(g);
+            ++materialRevision_;
+        };
+        h.ops.push_back(std::move(visOp));
+    }
+    commitHistory(std::move(h));
+    return true;
+}
+
+bool SceneStore::setMaterialMapChannelWithUndo(u32 materialId, u32 mapSlot, u8 channel) {
+    if (materialId >= materials_.size() || isDefaultMaterial(materialId)) return false;
+    if (channel > 4u) return false;
+    const MaterialRecord before = materials_[materialId];
+    MaterialRecord after = before;
+    bool changed = false;
+    if (mapSlot == kMapOpacity && after.opacityChannel != channel) { after.opacityChannel = channel; changed = true; }
+    else if (mapSlot == kMapRough && after.roughChannel != channel) { after.roughChannel = channel; changed = true; }
+    else if (mapSlot == kMapMetal && after.metalChannel != channel) { after.metalChannel = channel; changed = true; }
+    else if (mapSlot == kMapAo && after.aoChannel != channel) { after.aoChannel = channel; changed = true; }
+    if (!changed) return false;
     updateMaterialWithUndo(materialId, before, after);
     return true;
 }
@@ -991,6 +1173,35 @@ void SceneStore::rollbackAutoSplitMaterialEdit(u32 tempMatId,
                 markDirtySlot(i);
             }
         }
+        for (auto it = materialTags_.begin(); it != materialTags_.end();) {
+            auto& tags = it->second;
+            for (auto tit = tags.begin(); tit != tags.end();) {
+                if (tit->materialId == tempMatId) tit = tags.erase(tit);
+                else {
+                    if (tit->materialId != kInvalidU32 && tit->materialId > tempMatId) --tit->materialId;
+                    ++tit;
+                }
+            }
+            if (tags.empty()) it = materialTags_.erase(it);
+            else ++it;
+        }
+        for (auto& [rawId, bind] : plantMatBindings_) {
+            (void)rawId;
+            if (bind.barkMatId == tempMatId) bind.barkMatId = kInvalidU32;
+            else if (bind.barkMatId != kInvalidU32 && bind.barkMatId > tempMatId) --bind.barkMatId;
+            if (bind.foliageMatId == tempMatId) bind.foliageMatId = kInvalidU32;
+            else if (bind.foliageMatId != kInvalidU32 && bind.foliageMatId > tempMatId) --bind.foliageMatId;
+        }
+        if (canonicalMeshesMut_) {
+            bool palMod = false;
+            for (auto& m : *canonicalMeshesMut_) {
+                for (u32& gMid : m.materialPalette) {
+                    if (gMid == tempMatId) { gMid = 0u; palMod = true; }
+                    else if (gMid != kInvalidU32 && gMid > tempMatId) { --gMid; palMod = true; }
+                }
+            }
+            if (palMod) ++meshPaletteRevision_;
+        }
     }
     fullGpuUploadPending_ = true;
     ++materialRevision_;
@@ -1039,7 +1250,9 @@ u32 SceneStore::commitAutoSplitMaterialEdit(u32 tempMatId,
     };
     cop.redoFn = [this, tempMatId, finalMat, beforeGuidAssigns]() {
         const u32 insertIdx = std::min<u32>(tempMatId, static_cast<u32>(materials_.size()));
-        materials_.insert(materials_.begin() + insertIdx, finalMat);
+        MaterialRecord restored = finalMat;
+        resolveMaterialTextureGuids(restored);
+        materials_.insert(materials_.begin() + insertIdx, std::move(restored));
         materialGuidMap_.clear();
         for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
         for (u32 i = 0; i < count(); ++i) {
@@ -1048,7 +1261,28 @@ u32 SceneStore::commitAutoSplitMaterialEdit(u32 tempMatId,
                 markDirtySlot(i);
             }
         }
+        for (auto& [rawId, tags] : materialTags_) {
+            (void)rawId;
+            for (auto& tg : tags) {
+                if (tg.materialId != kInvalidU32 && tg.materialId >= insertIdx) ++tg.materialId;
+            }
+        }
+        for (auto& [rawId, bind] : plantMatBindings_) {
+            (void)rawId;
+            if (bind.barkMatId != kInvalidU32 && bind.barkMatId >= insertIdx) ++bind.barkMatId;
+            if (bind.foliageMatId != kInvalidU32 && bind.foliageMatId >= insertIdx) ++bind.foliageMatId;
+        }
+        if (canonicalMeshesMut_) {
+            bool palMod = false;
+            for (auto& m : *canonicalMeshesMut_) {
+                for (u32& gMid : m.materialPalette) {
+                    if (gMid != kInvalidU32 && gMid >= insertIdx) { ++gMid; palMod = true; }
+                }
+            }
+            if (palMod) ++meshPaletteRevision_;
+        }
         for (const auto& [g, pm] : beforeGuidAssigns) {
+            (void)pm;
             EntityId eid = findByGuid(g);
             if (eid.isValid()) {
                 const u32 sl = handles_.toDense(eid);
@@ -1069,19 +1303,6 @@ u32 SceneStore::deduplicateMaterialIfIdenticalWithUndo(u32 matId) {
     if (matchId == kInvalidU32) return matId;
 
     const u32 finalId = (matchId > matId) ? (matchId - 1u) : matchId;
-    std::vector<EntityId> users;
-    for (u32 i = 0; i < count(); ++i) {
-        if (materialIds_[i] == matId) users.push_back(entityIds_[i]);
-    }
-    if (!users.empty()) setEntityMaterialWithUndo(users, matchId);
-    deleteMaterialWithUndo(matId);
-    return finalId;
-}
-
-bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
-    if (materialId >= materials_.size() || materials_.size() <= 1u) return false;
-    if (materialId == 0 && materials_[0].name == "Default") return false;
-
     auto beforeMats = materials_;
     for (auto& material : beforeMats) captureMaterialTextureGuids(material);
     std::vector<std::pair<Guid128, u32>> beforeAssigns;
@@ -1089,32 +1310,67 @@ bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
     for (u32 i = 0; i < count(); ++i) {
         if (materialIds_[i] != kInvalidU32) beforeAssigns.emplace_back(guids_[i], materialIds_[i]);
     }
+    auto beforeFaceTags = materialTags_;
+    auto beforePlantBinds = plantMatBindings_;
+    std::vector<std::pair<u32, std::vector<u32>>> beforeMeshPalettes;
+    if (canonicalMeshesMut_) {
+        for (u32 mi = 0; mi < static_cast<u32>(canonicalMeshesMut_->size()); ++mi) {
+            if (!(*canonicalMeshesMut_)[mi].materialPalette.empty()) {
+                beforeMeshPalettes.emplace_back(mi, (*canonicalMeshesMut_)[mi].materialPalette);
+            }
+        }
+    }
 
-    auto applyDelete = [this](u32 idx) {
-        if (idx >= materials_.size()) return;
-        materials_.erase(materials_.begin() + idx);
+    auto applyMerge = [this](u32 removeIdx, u32 targetAfterRemove) {
+        if (removeIdx >= materials_.size()) return;
+        materials_.erase(materials_.begin() + removeIdx);
         materialGuidMap_.clear();
         for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+        auto remapIdx = [&](u32 mid) -> u32 {
+            if (mid == kInvalidU32) return kInvalidU32;
+            if (mid == removeIdx) return targetAfterRemove;
+            return (mid > removeIdx) ? (mid - 1u) : mid;
+        };
         for (u32 i = 0; i < count(); ++i) {
-            if (materialIds_[i] == idx) {
-                materialIds_[i] = kInvalidU32;
-                markDirtySlot(i);
-            } else if (materialIds_[i] != kInvalidU32 && materialIds_[i] > idx) {
-                --materialIds_[i];
+            const u32 nm = remapIdx(materialIds_[i]);
+            if (nm != materialIds_[i]) {
+                materialIds_[i] = nm;
                 markDirtySlot(i);
             }
+        }
+        for (auto& [rawId, tags] : materialTags_) {
+            (void)rawId;
+            for (auto& tg : tags) tg.materialId = remapIdx(tg.materialId);
+        }
+        for (auto& [rawId, bind] : plantMatBindings_) {
+            (void)rawId;
+            bind.barkMatId    = remapIdx(bind.barkMatId);
+            bind.foliageMatId = remapIdx(bind.foliageMatId);
+        }
+        if (canonicalMeshesMut_) {
+            bool palMod = false;
+            for (auto& m : *canonicalMeshesMut_) {
+                for (u32& gMid : m.materialPalette) {
+                    const u32 nm = remapIdx(gMid);
+                    if (nm != gMid) { gMid = nm; palMod = true; }
+                }
+            }
+            if (palMod) ++meshPaletteRevision_;
         }
         fullGpuUploadPending_ = true;
         ++materialRevision_;
     };
 
-    applyDelete(materialId);
+    applyMerge(matId, finalId);
     HistoryCustomOp cop{};
-    cop.approxBytes = vectorHeapBytes(beforeMats) + vectorHeapBytes(beforeAssigns) + 128u;
-    for (const auto& material : beforeMats) cop.approxBytes += stringHeapBytes(material.name);
+    cop.approxBytes = vectorHeapBytes(beforeMats) + vectorHeapBytes(beforeAssigns) + 256u;
+    for (const auto& m : beforeMats) cop.approxBytes += stringHeapBytes(m.name);
     cop.textureLeases = materialTextureLeases(beforeMats);
-    cop.undoFn = [this, beforeMats = std::move(beforeMats), beforeAssigns = std::move(beforeAssigns)]() {
+    cop.undoFn = [this, beforeMats = std::move(beforeMats), beforeAssigns = std::move(beforeAssigns),
+                  beforeFaceTags = std::move(beforeFaceTags), beforePlantBinds = std::move(beforePlantBinds),
+                  beforeMeshPalettes = std::move(beforeMeshPalettes)]() {
         materials_ = beforeMats;
+        for (auto& m : materials_) resolveMaterialTextureGuids(m);
         materialGuidMap_.clear();
         for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
         for (u32 i = 0; i < count(); ++i) { materialIds_[i] = kInvalidU32; markDirtySlot(i); }
@@ -1126,28 +1382,257 @@ bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
                 markDirtySlot(s);
             }
         }
-        fullGpuUploadPending_ = true;
-        ++materialRevision_;
-    };
-    cop.redoFn = [this, materialId]() {
-        if (materialId >= materials_.size()) return;
-        materials_.erase(materials_.begin() + materialId);
-        materialGuidMap_.clear();
-        for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
-        for (u32 i = 0; i < count(); ++i) {
-            if (materialIds_[i] == materialId) {
-                materialIds_[i] = kInvalidU32;
-                markDirtySlot(i);
-            } else if (materialIds_[i] != kInvalidU32 && materialIds_[i] > materialId) {
-                --materialIds_[i];
-                markDirtySlot(i);
+        materialTags_     = beforeFaceTags;
+        plantMatBindings_ = beforePlantBinds;
+        if (canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
+            for (const auto& [mi, pal] : beforeMeshPalettes) {
+                if (mi < canonicalMeshesMut_->size()) (*canonicalMeshesMut_)[mi].materialPalette = pal;
             }
+            ++meshPaletteRevision_;
         }
         fullGpuUploadPending_ = true;
         ++materialRevision_;
     };
-    commitHistory(HistoryEntry{"Delete Material", {std::move(cop)}});
+    cop.redoFn = [this, matId, finalId]() {
+        if (matId >= materials_.size()) return;
+        materials_.erase(materials_.begin() + matId);
+        materialGuidMap_.clear();
+        for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+        auto remapIdx = [&](u32 mid) -> u32 {
+            if (mid == kInvalidU32) return kInvalidU32;
+            if (mid == matId) return finalId;
+            return (mid > matId) ? (mid - 1u) : mid;
+        };
+        for (u32 i = 0; i < count(); ++i) {
+            const u32 nm = remapIdx(materialIds_[i]);
+            if (nm != materialIds_[i]) { materialIds_[i] = nm; markDirtySlot(i); }
+        }
+        for (auto& [rawId, tags] : materialTags_) {
+            (void)rawId;
+            for (auto& tg : tags) tg.materialId = remapIdx(tg.materialId);
+        }
+        for (auto& [rawId, bind] : plantMatBindings_) {
+            (void)rawId;
+            bind.barkMatId    = remapIdx(bind.barkMatId);
+            bind.foliageMatId = remapIdx(bind.foliageMatId);
+        }
+        if (canonicalMeshesMut_) {
+            bool palMod = false;
+            for (auto& m : *canonicalMeshesMut_) {
+                for (u32& gMid : m.materialPalette) {
+                    const u32 nm = remapIdx(gMid);
+                    if (nm != gMid) { gMid = nm; palMod = true; }
+                }
+            }
+            if (palMod) ++meshPaletteRevision_;
+        }
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    };
+    commitHistory(HistoryEntry{"Auto-Rejoin Material", {std::move(cop)}});
+    return finalId;
+}
+
+bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) {
+    std::vector<u32> sorted;
+    sorted.reserve(materialIds.size());
+    for (u32 mid : materialIds) {
+        if (mid < materials_.size() && !isDefaultMaterial(mid)) sorted.push_back(mid);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    if (sorted.empty() || sorted.size() >= materials_.size()) return false;
+
+    const u32 origCount = static_cast<u32>(materials_.size());
+    std::vector<bool> removing(origCount, false);
+    for (u32 mid : sorted) removing[mid] = true;
+
+    std::vector<u32> remap(origCount, kInvalidU32);
+    std::vector<MaterialRecord> afterMats;
+    afterMats.reserve(origCount - sorted.size());
+    for (u32 i = 0; i < origCount; ++i) {
+        if (!removing[i]) {
+            remap[i] = static_cast<u32>(afterMats.size());
+            afterMats.push_back(materials_[i]);
+        }
+    }
+    for (auto& m : afterMats) captureMaterialTextureGuids(m);
+
+    auto beforeMats = materials_;
+    for (auto& m : beforeMats) captureMaterialTextureGuids(m);
+    std::vector<std::pair<Guid128, u32>> beforeAssigns;
+    beforeAssigns.reserve(count());
+    for (u32 i = 0; i < count(); ++i) {
+        if (materialIds_[i] != kInvalidU32) beforeAssigns.emplace_back(guids_[i], materialIds_[i]);
+    }
+    auto beforeFaceTags   = materialTags_;
+    auto beforePlantBinds = plantMatBindings_;
+    std::vector<std::pair<u32, std::vector<u32>>> beforeMeshPalettes;
+    std::vector<std::pair<u32, std::vector<u16>>> beforeMeshTris;
+    if (canonicalMeshesMut_) {
+        for (u32 mi = 0; mi < static_cast<u32>(canonicalMeshesMut_->size()); ++mi) {
+            if (!(*canonicalMeshesMut_)[mi].materialPalette.empty()) {
+                beforeMeshPalettes.emplace_back(mi, (*canonicalMeshesMut_)[mi].materialPalette);
+                beforeMeshTris.emplace_back(mi, (*canonicalMeshesMut_)[mi].triMaterialIds);
+            }
+        }
+    }
+
+    auto applyBatch = [this](const std::vector<MaterialRecord>& nextMats, const std::vector<u32>& idxRemap) {
+        materials_ = nextMats;
+        for (auto& m : materials_) resolveMaterialTextureGuids(m);
+        materialGuidMap_.clear();
+        for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+        for (u32 i = 0; i < count(); ++i) {
+            if (materialIds_[i] < idxRemap.size()) {
+                materialIds_[i] = idxRemap[materialIds_[i]];
+                markDirtySlot(i);
+            }
+        }
+        for (auto it = materialTags_.begin(); it != materialTags_.end();) {
+            auto& tags = it->second;
+            for (auto tit = tags.begin(); tit != tags.end();) {
+                if (tit->materialId < idxRemap.size() && idxRemap[tit->materialId] == kInvalidU32) {
+                    tit = tags.erase(tit);
+                } else {
+                    if (tit->materialId < idxRemap.size()) tit->materialId = idxRemap[tit->materialId];
+                    ++tit;
+                }
+            }
+            if (tags.empty()) it = materialTags_.erase(it);
+            else ++it;
+        }
+        for (auto& [rawId, bind] : plantMatBindings_) {
+            (void)rawId;
+            if (bind.barkMatId < idxRemap.size()) bind.barkMatId = idxRemap[bind.barkMatId];
+            if (bind.foliageMatId < idxRemap.size()) bind.foliageMatId = idxRemap[bind.foliageMatId];
+        }
+        if (canonicalMeshesMut_) {
+            bool palMod = false;
+            for (auto& m : *canonicalMeshesMut_) {
+                for (size_t pi = 0; pi < m.materialPalette.size(); ++pi) {
+                    const u32 oldM = m.materialPalette[pi];
+                    if (oldM < idxRemap.size()) {
+                        const u32 nm = idxRemap[oldM];
+                        if (nm == kInvalidU32) {
+                            const u16 slotNum = static_cast<u16>(pi + 1u);
+                            for (u16& tm : m.triMaterialIds) {
+                                if (tm == slotNum) tm = 0u;
+                            }
+                            m.materialPalette[pi] = 0u;
+                            palMod = true;
+                        } else if (nm != oldM) {
+                            m.materialPalette[pi] = nm;
+                            palMod = true;
+                        }
+                    }
+                }
+            }
+            if (palMod) ++meshPaletteRevision_;
+        }
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    };
+
+    applyBatch(afterMats, remap);
+
+    HistoryCustomOp cop{};
+    cop.approxBytes = vectorHeapBytes(beforeMats) + vectorHeapBytes(afterMats) + vectorHeapBytes(beforeAssigns) + 256u;
+    for (const auto& m : beforeMats) cop.approxBytes += stringHeapBytes(m.name);
+    cop.textureLeases = materialTextureLeases(beforeMats);
+    cop.undoFn = [this, beforeMats = std::move(beforeMats), beforeAssigns = std::move(beforeAssigns),
+                  beforeFaceTags = std::move(beforeFaceTags), beforePlantBinds = std::move(beforePlantBinds),
+                  beforeMeshPalettes = std::move(beforeMeshPalettes), beforeMeshTris = std::move(beforeMeshTris)]() {
+        materials_ = beforeMats;
+        for (auto& m : materials_) resolveMaterialTextureGuids(m);
+        materialGuidMap_.clear();
+        for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+        for (u32 i = 0; i < count(); ++i) { materialIds_[i] = kInvalidU32; markDirtySlot(i); }
+        for (const auto& [g, mid] : beforeAssigns) {
+            EntityId eid = findByGuid(g);
+            if (eid.isValid()) {
+                const u32 s = handles_.toDense(eid);
+                materialIds_[s] = mid;
+                markDirtySlot(s);
+            }
+        }
+        materialTags_     = beforeFaceTags;
+        plantMatBindings_ = beforePlantBinds;
+        if (canonicalMeshesMut_ && !beforeMeshPalettes.empty()) {
+            for (size_t k = 0; k < beforeMeshPalettes.size(); ++k) {
+                const u32 mi = beforeMeshPalettes[k].first;
+                if (mi < canonicalMeshesMut_->size()) {
+                    (*canonicalMeshesMut_)[mi].materialPalette = beforeMeshPalettes[k].second;
+                    (*canonicalMeshesMut_)[mi].triMaterialIds  = beforeMeshTris[k].second;
+                }
+            }
+            ++meshPaletteRevision_;
+        }
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    };
+    cop.redoFn = [this, afterMats = std::move(afterMats), remap = std::move(remap)]() {
+        materials_ = afterMats;
+        for (auto& m : materials_) resolveMaterialTextureGuids(m);
+        materialGuidMap_.clear();
+        for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+        for (u32 i = 0; i < count(); ++i) {
+            if (materialIds_[i] < remap.size()) {
+                materialIds_[i] = remap[materialIds_[i]];
+                markDirtySlot(i);
+            }
+        }
+        for (auto it = materialTags_.begin(); it != materialTags_.end();) {
+            auto& tags = it->second;
+            for (auto tit = tags.begin(); tit != tags.end();) {
+                if (tit->materialId < remap.size() && remap[tit->materialId] == kInvalidU32) tit = tags.erase(tit);
+                else {
+                    if (tit->materialId < remap.size()) tit->materialId = remap[tit->materialId];
+                    ++tit;
+                }
+            }
+            if (tags.empty()) it = materialTags_.erase(it);
+            else ++it;
+        }
+        for (auto& [rawId, bind] : plantMatBindings_) {
+            (void)rawId;
+            if (bind.barkMatId < remap.size()) bind.barkMatId = remap[bind.barkMatId];
+            if (bind.foliageMatId < remap.size()) bind.foliageMatId = remap[bind.foliageMatId];
+        }
+        if (canonicalMeshesMut_) {
+            bool palMod = false;
+            for (auto& m : *canonicalMeshesMut_) {
+                for (size_t pi = 0; pi < m.materialPalette.size(); ++pi) {
+                    const u32 oldM = m.materialPalette[pi];
+                    if (oldM < remap.size()) {
+                        const u32 nm = remap[oldM];
+                        if (nm == kInvalidU32) {
+                            const u16 slotNum = static_cast<u16>(pi + 1u);
+                            for (u16& tm : m.triMaterialIds) {
+                                if (tm == slotNum) tm = 0u;
+                            }
+                            m.materialPalette[pi] = 0u;
+                            palMod = true;
+                        } else if (nm != oldM) {
+                            m.materialPalette[pi] = nm;
+                            palMod = true;
+                        }
+                    }
+                }
+            }
+            if (palMod) ++meshPaletteRevision_;
+        }
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    };
+    commitHistory(HistoryEntry{sorted.size() > 1 ? "Delete Materials" : "Delete Material", {std::move(cop)}});
     return true;
+}
+
+bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
+    if (materialId >= materials_.size() || materials_.size() <= 1u) return false;
+    if (materialId == 0 && materials_[0].name == "Default") return false;
+    return deleteMaterialsBatchWithUndo(std::span<const u32>(&materialId, 1u));
 }
 
 u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> meshes) {
@@ -1518,6 +2003,57 @@ bool SceneStore::isSlotVisibleEffective(u32 denseSlot) const {
         cur = parentSlots_[cur];
     }
     return inIsolated;
+}
+
+bool SceneStore::isSlotEnabledEffective(u32 denseSlot) const {
+    if (denseSlot >= flags_.size()) return false;
+    u32 cur = denseSlot;
+    u32 guard = 0;
+    while (cur != kInvalidU32 && cur < entityIds_.size() && guard++ < count()) {
+        if ((flags_[cur] & kEntityEnabled) == 0u) return false;
+        cur = parentSlots_[cur];
+    }
+    return true;
+}
+
+bool SceneStore::isCameraNavigationOwnedByAnimation(EntityId camId) const {
+    if (!camId.isValid() || !isAlive(camId) || !animation_.hasTracks()) return false;
+    const u32 camSlot = handles_.toDense(camId);
+    if (camSlot >= kinds_.size() || kinds_[camSlot] != EntityKind::Camera) return false;
+
+    auto entityHasPsrTrack = [&](Guid128 g) -> bool {
+        if (!g.isValid()) return false;
+        for (const auto& tr : animation_.tracks()) {
+            if (tr.targetGuid != g || tr.keys.empty()) continue;
+            const u8 ch = static_cast<u8>(tr.channel);
+            if (ch <= static_cast<u8>(AnimChannelKind::SclZ)) return true;
+        }
+        return false;
+    };
+    auto chainHasPsrTrack = [&](u32 startSlot) -> bool {
+        u32 cur = startSlot;
+        u32 guard = 0;
+        while (cur != kInvalidU32 && cur < entityIds_.size() && guard++ < count()) {
+            if (entityHasPsrTrack(guids_[cur])) return true;
+            const u32 p = parentSlots_[cur];
+            if (p != kInvalidU32 && p < kinds_.size() && kinds_[p] == EntityKind::Cloner) break;
+            cur = p;
+        }
+        return false;
+    };
+
+    if (chainHasPsrTrack(camSlot)) return true;
+
+    const Guid128 camGuid = guids_[camSlot];
+    for (const auto& [rawTid, tp] : targetParams_) {
+        const EntityId tid{rawTid};
+        if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
+        if (tp.targetGuid != camGuid) continue;
+        const u32 tSlot = handles_.toDense(tid);
+        if (tSlot >= flags_.size() || (flags_[tSlot] & kEntityEnabled) == 0u) continue;
+        if (chainHasPsrTrack(tSlot)) return true;
+    }
+    return false;
 }
 
 bool SceneStore::setIsolated(std::span<const EntityId> ids) {
@@ -2234,6 +2770,11 @@ void SceneStore::setLocalPivot(EntityId id, const Mat4d& pivot) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     localPivots_[slot] = pivot;
+    if (!dirtyTransform_[slot]) {
+        dirtyTransform_[slot] = 1;
+        dirtyTransformList_.push_back(slot);
+    }
+    if (!targetParams_.empty()) allTransformsDirty_ = true;
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
     ++transformRevision_;
@@ -2692,6 +3233,144 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
         }
     }
     return false;
+}
+
+bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u32 newMaterialId) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32 || newMaterialId >= materials_.size()) return false;
+    const u32 baseMat = materialIds_[slot];
+    const bool hasBase = (baseMat != kInvalidU32 && baseMat < materials_.size());
+    if (hasBase && chipIndex == 0u) {
+        if (baseMat == newMaterialId) return true;
+        return setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1u), newMaterialId);
+    }
+    const u32 subIdx = hasBase ? (chipIndex - 1u) : chipIndex;
+    auto it = materialTags_.find(id.raw);
+    if (it != materialTags_.end() && subIdx < it->second.size()) {
+        if (it->second[subIdx].materialId == newMaterialId) return true;
+        const Guid128 g = guids_[slot];
+        auto beforeTags = it->second;
+        auto afterTags  = beforeTags;
+        afterTags[subIdx].materialId = newMaterialId;
+        const u32 mIdx = meshIndices_[slot];
+        std::vector<u32> beforePal, afterPal;
+        std::vector<u16> beforeTriMats, afterTriMats;
+        const bool hasMesh = (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size());
+        if (hasMesh) {
+            beforePal     = (*canonicalMeshesMut_)[mIdx].materialPalette;
+            beforeTriMats = (*canonicalMeshesMut_)[mIdx].triMaterialIds;
+        }
+        setMaterialTags(id, afterTags);
+        if (hasMesh) {
+            auto& cm = (*canonicalMeshesMut_)[mIdx];
+            cm.materialPalette.clear();
+            cm.triMaterialIds.assign(cm.indices.size() / 3, 0u);
+            applyMaterialTagsToMesh(id, cm);
+            afterPal     = cm.materialPalette;
+            afterTriMats = cm.triMaterialIds;
+            ++meshPaletteRevision_;
+        }
+        HistoryCustomOp cop{};
+        cop.undoFn = [this, g, beforeTags, hasMesh, mIdx, beforePal, beforeTriMats]() {
+            if (EntityId eid = findByGuid(g); eid.isValid()) setMaterialTags(eid, beforeTags);
+            if (hasMesh && canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
+                (*canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
+                (*canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
+                ++meshPaletteRevision_;
+            }
+            fullGpuUploadPending_ = true;
+            ++materialRevision_;
+        };
+        cop.redoFn = [this, g, afterTags, hasMesh, mIdx, afterPal, afterTriMats]() {
+            if (EntityId eid = findByGuid(g); eid.isValid()) setMaterialTags(eid, afterTags);
+            if (hasMesh && canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
+                (*canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
+                (*canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
+                ++meshPaletteRevision_;
+            }
+            fullGpuUploadPending_ = true;
+            ++materialRevision_;
+        };
+        cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
+        commitHistory(HistoryEntry{"Replace Material Tag", {std::move(cop)}});
+        return true;
+    }
+    return false;
+}
+
+bool SceneStore::assignMaskedMaterialWithUndo(EntityId id,
+                                              u32 materialId,
+                                              std::span<const u32> faceIndices,
+                                              std::span<const u32> cellIndices) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32 || materialId >= materials_.size()) return false;
+    if (faceIndices.empty() && cellIndices.empty()) {
+        return setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1u), materialId);
+    }
+
+    const Guid128 g = guids_[slot];
+    std::vector<MaterialFaceTag> beforeTags;
+    if (auto it = materialTags_.find(id.raw); it != materialTags_.end()) beforeTags = it->second;
+    std::vector<MaterialFaceTag> afterTags = beforeTags;
+
+    MaterialFaceTag newTag{};
+    newTag.tagUid     = allocateFreshGuid();
+    newTag.materialId = materialId;
+    if (!faceIndices.empty()) {
+        newTag.faceIndices.assign(faceIndices.begin(), faceIndices.end());
+        std::sort(newTag.faceIndices.begin(), newTag.faceIndices.end());
+        newTag.faceIndices.erase(std::unique(newTag.faceIndices.begin(), newTag.faceIndices.end()), newTag.faceIndices.end());
+    }
+    if (!cellIndices.empty()) {
+        newTag.cellIndices.assign(cellIndices.begin(), cellIndices.end());
+        std::sort(newTag.cellIndices.begin(), newTag.cellIndices.end());
+        newTag.cellIndices.erase(std::unique(newTag.cellIndices.begin(), newTag.cellIndices.end()), newTag.cellIndices.end());
+    }
+    afterTags.push_back(std::move(newTag));
+
+    const u32 mIdx = meshIndices_[slot];
+    const bool hasMesh = (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size());
+    std::vector<u32> beforePal, afterPal;
+    std::vector<u16> beforeTriMats, afterTriMats;
+    if (hasMesh) {
+        beforePal     = (*canonicalMeshesMut_)[mIdx].materialPalette;
+        beforeTriMats = (*canonicalMeshesMut_)[mIdx].triMaterialIds;
+    }
+    setMaterialTags(id, afterTags);
+    if (hasMesh) {
+        auto& cm = (*canonicalMeshesMut_)[mIdx];
+        cm.materialPalette.clear();
+        cm.triMaterialIds.assign(cm.indices.size() / 3, 0u);
+        applyMaterialTagsToMesh(id, cm);
+        afterPal     = cm.materialPalette;
+        afterTriMats = cm.triMaterialIds;
+        ++meshPaletteRevision_;
+    }
+
+    HistoryCustomOp cop{};
+    cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
+    cop.undoFn = [this, g, beforeTags, hasMesh, mIdx, beforePal, beforeTriMats]() {
+        if (EntityId eid = findByGuid(g); eid.isValid()) setMaterialTags(eid, beforeTags);
+        if (hasMesh && canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
+            (*canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
+            (*canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
+            ++meshPaletteRevision_;
+        }
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    };
+    cop.redoFn = [this, g, afterTags, hasMesh, mIdx, afterPal, afterTriMats]() {
+        if (EntityId eid = findByGuid(g); eid.isValid()) setMaterialTags(eid, afterTags);
+        if (hasMesh && canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
+            (*canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
+            (*canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
+            ++meshPaletteRevision_;
+        }
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    };
+    commitHistory(HistoryEntry{"Assign Material Mask", {std::move(cop)}});
+    return true;
 }
 
 bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, EntityId dstId, bool copyMode) {
@@ -3305,9 +3984,14 @@ void SceneStore::setSplinePatchParams(EntityId id, const SplinePatchParams& p, b
 void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool recordUndo) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
+    TargetParams sanitized = p;
+    if (sanitized.targetGuid.isValid()) {
+        const EntityId refId = findByGuid(sanitized.targetGuid);
+        if (!refId.isValid() || !isTargetLinkValid(id, refId)) return;
+    }
     const TargetParams before = targetParams_.contains(id.raw) ? targetParams_[id.raw] : TargetParams{};
     kinds_[slot] = EntityKind::Target;
-    targetParams_[id.raw] = p;
+    targetParams_[id.raw] = sanitized;
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
     ++transformRevision_;
@@ -3317,7 +4001,7 @@ void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool record
         op.entityGuid   = guids_[slot];
         op.field        = EntityMetaField::TargetParams;
         op.beforeTarget = before;
-        op.afterTarget  = p;
+        op.afterTarget  = sanitized;
         commitHistory(HistoryEntry{"Edit Target", {std::move(op)}});
     }
 }
@@ -3743,6 +4427,41 @@ bool SceneStore::isTargetLinkValid(EntityId targetEntity, EntityId refEntity) co
     return true;
 }
 
+bool SceneStore::wouldReparentCreateTargetCycle(EntityId id, EntityId newParent) const {
+    if (targetParams_.empty() || !id.isValid() || !isAlive(id)) return false;
+    std::unordered_map<u32, std::vector<u32>> links;
+    for (const auto& [rawId, tp] : targetParams_) {
+        const EntityId tid{rawId};
+        if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
+        const EntityId src = findByGuid(tp.targetGuid);
+        if (src.isValid()) links[src.raw].push_back(tid.raw);
+    }
+    if (links.empty()) return false;
+    std::unordered_set<u32> visiting, done;
+    auto check = [&](auto& self, u32 curRaw) -> bool {
+        if (visiting.contains(curRaw)) return false;
+        if (done.contains(curRaw)) return true;
+        visiting.insert(curRaw);
+        const EntityId curId{curRaw};
+        if (isAlive(curId)) {
+            const EntityId p = (curId == id) ? newParent : parentOf(curId);
+            if (p.isValid() && !self(self, p.raw)) return false;
+        }
+        if (auto it = links.find(curRaw); it != links.end()) {
+            for (u32 nxt : it->second) {
+                if (!self(self, nxt)) return false;
+            }
+        }
+        visiting.erase(curRaw);
+        done.insert(curRaw);
+        return true;
+    };
+    for (const auto& [k, _] : links) {
+        if (!check(check, k)) return true;
+    }
+    return false;
+}
+
 bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootIds,
                                                 EntityId target,
                                                 int dropZone,
@@ -3775,6 +4494,7 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
         for (EntityId r : topRoots) {
             if (dropZone != 2 && (r == target || isAncestorOf(r, target))) return false;
             if (newParent.isValid() && (r == newParent || isAncestorOf(r, newParent))) return false;
+            if (wouldReparentCreateTargetCycle(r, newParent)) return false;
         }
     }
 
@@ -4142,6 +4862,7 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
         if (!isAlive(newParent)) return false;
         if (id == newParent || isAncestorOf(id, newParent)) return false; // Strict cycle rejection!
     }
+    if (wouldReparentCreateTargetCycle(id, newParent)) return false; // Reject parent+Target cycles!
 
     const u32 oldParentSlot = parentSlots_[slot];
     const u32 newParentSlot = newParent.isValid() ? handles_.toDense(newParent) : kInvalidU32;
@@ -5954,7 +6675,7 @@ EntityId SceneStore::firstEnabledCamera() const {
         const EntityId cid{rawId};
         const u32 slot = handles_.toDense(cid);
         if (slot != kInvalidU32 && kinds_[slot] == EntityKind::Camera &&
-            (flags_[slot] & kEntityEnabled) != 0u && slot < bestSlot) {
+            isSlotEnabledEffective(slot) && slot < bestSlot) {
             bestSlot = slot;
             bestId   = cid;
         }
@@ -6155,11 +6876,21 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
     // is the CONSTRAINED entity whose pivot +X axis aims toward the Target locator's world position,
     // leaving the Target's parent and unrelated siblings completely untouched!
     if (!targetParams_.empty()) {
+        std::vector<std::pair<u32, u32>> orderedTargets;
+        orderedTargets.reserve(targetParams_.size());
         for (const auto& [rawId, tp] : targetParams_) {
             const EntityId tid{rawId};
             if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
             const u32 tSlot = handles_.toDense(tid);
-            if ((flags_[tSlot] & kEntityEnabled) == 0) continue;
+            if (tSlot < n && (flags_[tSlot] & kEntityEnabled) != 0) {
+                orderedTargets.emplace_back(tSlot, rawId);
+            }
+        }
+        std::sort(orderedTargets.begin(), orderedTargets.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [tSlot, rawId] : orderedTargets) {
+            const EntityId tid{rawId};
+            const TargetParams& tp = targetParams_.at(rawId);
 
             const EntityId ownerId = findByGuid(tp.targetGuid);
             if (!ownerId.isValid() || ownerId == tid || isAncestorOf(ownerId, tid)) continue; // cycle-safe!
@@ -6360,6 +7091,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (slot == kInvalidU32) return;
         applyMaterialTagsToMesh(id, generated);
         u32 mIdx = meshIndices_[slot];
+        if (mIdx != kInvalidU32 && mIdx < meshes.size() &&
+            meshes[mIdx].hasCustomUvProjection && !generated.hasCustomUvProjection) {
+            generated.uvProjectionMatrix    = meshes[mIdx].uvProjectionMatrix;
+            generated.hasCustomUvProjection = true;
+        }
         bool sharedWithOther = false;
         if (mIdx != kInvalidU32 && mIdx < meshes.size()) {
             const u32 nEnt = count();
@@ -6488,8 +7224,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             if (parts.size() == 1) {
                 parts[0].name = names_[i];
                 parts[0].hasAuthoredUv = (opts.patchUV != nullptr);
-                if (sp && sp->hasCustomUvProjection && !sp->hasPatchUV) {
-                    uv_tools::applyCubicBoxProjection(parts[0], sp->uvProjectionMatrix);
+                if (sp && sp->hasCustomUvProjection) {
+                    parts[0].uvProjectionMatrix    = sp->uvProjectionMatrix;
+                    parts[0].hasCustomUvProjection = true;
                 }
                 assignGeneratedMesh(id, std::move(parts[0]));
             } else if (parts.size() > 1) {
@@ -6500,8 +7237,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 if (mesh_edit::connectMeshes(srcs, merged)) {
                     merged.name = names_[i];
                     merged.hasAuthoredUv = (opts.patchUV != nullptr);
-                    if (sp && sp->hasCustomUvProjection && !sp->hasPatchUV) {
-                        uv_tools::applyCubicBoxProjection(merged, sp->uvProjectionMatrix);
+                    if (sp && sp->hasCustomUvProjection) {
+                        merged.uvProjectionMatrix    = sp->uvProjectionMatrix;
+                        merged.hasCustomUvProjection = true;
                     }
                     assignGeneratedMesh(id, std::move(merged));
                 } else {
@@ -7753,7 +8491,9 @@ void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
         const EntityId id{rawId};
         if (!isAlive(id)) continue;
         const u32 slot = handles_.toDense(id);
-        if (!isSlotVisibleEffective(slot) || (flags_[slot] & kEntityEnabled) == 0) continue;
+        // Frame contract (OP-14.01): Sunlight illumination is gated ONLY on Green Enable
+        // (and ancestor enable), NEVER on viewport visibility (hiding the 3D sun helper keeps light ON!).
+        if (!isSlotEnabledEffective(slot)) continue;
 
         const Mat4d& w = worldTransforms_[slot];
         GpuSceneLight gl{};

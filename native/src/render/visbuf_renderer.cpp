@@ -857,6 +857,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
         d.matTableCount       = static_cast<u32>(m.materialTable.size());
         d.curvBendInvMax      = m.curvBendInvMax;
         d.curvGaussInvMax     = m.curvGaussInvMax;
+        packMeshUvProjection(m.hasCustomUvProjection, m.uvProjectionMatrix, d);
         allDescs.push_back(d);
 
         meshMaterialPalettes_.push_back(m.materialTable);
@@ -955,6 +956,14 @@ bool VisBufRenderer::updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const
                                    matTable.data(), matTable.size() * sizeof(u32));
     }
     sceneFlagsDirty_ = true;
+    return true;
+}
+
+bool VisBufRenderer::updateMeshUvProjectionInPlace(u32 meshIdx, bool hasCustom, const Mat4d& localProj) {
+    if (!ctx_ || !meshesBuf_.valid() || meshIdx >= uploadedMeshDescs_.size()) return false;
+    packMeshUvProjection(hasCustom, localProj, uploadedMeshDescs_[meshIdx]);
+    ctx_->uploadBufferDataSync(meshesBuf_, static_cast<u64>(meshIdx) * sizeof(GpuMeshDesc),
+                               &uploadedMeshDescs_[meshIdx], sizeof(GpuMeshDesc));
     return true;
 }
 

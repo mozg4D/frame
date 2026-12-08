@@ -1655,33 +1655,111 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             wNorm[v] = normalize(wn).toFloat();
         }
 
-        const u32 posBv = appendBin(wPos.data(),  wPos.size() * 12, 34962u);
-        const u32 nrmBv = appendBin(wNorm.data(), wNorm.size() * 12, 34962u);
-
-        const u32 posAcc = static_cast<u32>(accs.size());
-        accs.push_back({posBv, static_cast<u32>(vc), 5126u, "VEC3", true, box.min, box.max});
-        const u32 nrmAcc = static_cast<u32>(accs.size());
-        accs.push_back({nrmBv, static_cast<u32>(vc), 5126u, "VEC3", false, {}, {}});
-
-        u32 uvAcc = 0;
-        const bool hasUv = (m.uvs.size() == vc);
-        if (hasUv) {
-            const u32 uvBv = appendBin(m.uvs.data(), m.uvs.size() * 8, 34962u);
-            uvAcc = static_cast<u32>(accs.size());
-            accs.push_back({uvBv, static_cast<u32>(vc), 5126u, "VEC2", false, {}, {}});
-        }
-
         const i32 baseMatIdx = (occ.materialId != kInvalidU32 && occ.materialId < scene.materials().size())
                                    ? static_cast<i32>(occ.materialId)
                                    : -1;
+        auto matHasTextures = [&](i32 mid) -> bool {
+            if (mid < 0 || static_cast<size_t>(mid) >= scene.materials().size()) return false;
+            const auto& mat = scene.materials()[static_cast<size_t>(mid)];
+            for (u32 s = 0; s < kMapSlotCount; ++s) {
+                if (mat.mapAssets[s] != kInvalidU32 || mat.mapGuids[s].isValid()) return true;
+            }
+            return false;
+        };
+        bool needsCubicUv = (!m.hasAuthoredUv || m.uvs.size() != vc) &&
+                            (m.hasCustomUvProjection || matHasTextures(baseMatIdx));
+        if (!needsCubicUv && (!m.hasAuthoredUv || m.uvs.size() != vc)) {
+            for (u32 gMid : m.materialPalette) {
+                if (matHasTextures(static_cast<i32>(gMid))) { needsCubicUv = true; break; }
+            }
+        }
+
+        u32 posAcc = 0, nrmAcc = 0, uvAcc = 0;
+        bool hasUv = (m.hasAuthoredUv && m.uvs.size() == vc);
+        bool flatCorners = false;
+        if (needsCubicUv && tc * 3 < kInvalidU32) {
+            // Bake exact GPU cubic projection UVs into split corners so box seams stay crisp!
+            const Mat4d proj = m.hasCustomUvProjection
+                                   ? m.uvProjectionMatrix
+                                   : SceneStore::initialCubicProjectionForWorld(occ.world);
+            const Mat4d invProj = Mat4d::inverseAffine(proj);
+            const Vec3d colLen = proj.columnLengths();
+            const f64 maxCol = std::max({colLen.x, colLen.y, colLen.z, 1e-12});
+            const f64 invMaxCol = 1.0 / maxCol;
+            auto xformProjNorm = [&](Vec3d n) -> Vec3d {
+                return {
+                    (proj.m[0] * n.x + proj.m[1] * n.y + proj.m[2]  * n.z) * invMaxCol,
+                    (proj.m[4] * n.x + proj.m[5] * n.y + proj.m[6]  * n.z) * invMaxCol,
+                    (proj.m[8] * n.x + proj.m[9] * n.y + proj.m[10] * n.z) * invMaxCol
+                };
+            };
+            const size_t cc = tc * 3;
+            std::vector<Vec3f> cPos(cc);
+            std::vector<Vec3f> cNorm(cc);
+            std::vector<Vec2f> cUv(cc);
+            for (size_t t = 0; t < tc; ++t) {
+                const u32 i0 = m.indices[t * 3 + 0];
+                const u32 i1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
+                const u32 i2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
+                const Vec3d lp0{m.positions[i0].x, m.positions[i0].y, m.positions[i0].z};
+                const Vec3d lp1{m.positions[i1].x, m.positions[i1].y, m.positions[i1].z};
+                const Vec3d lp2{m.positions[i2].x, m.positions[i2].y, m.positions[i2].z};
+                Vec3d fn = cross(lp1 - lp0, lp2 - lp0);
+                if (flipWinding) fn = -fn;
+                const Vec3d pn = xformProjNorm(fn);
+                const f64 ax = std::abs(pn.x), ay = std::abs(pn.y), az = std::abs(pn.z);
+                const u32 axis = (ax >= ay && ax >= az) ? 0u : ((ay >= ax && ay >= az) ? 1u : 2u);
+                const u32 idx3[3] = {i0, i1, i2};
+                const Vec3d lp3[3] = {lp0, lp1, lp2};
+                for (int c = 0; c < 3; ++c) {
+                    const size_t outV = t * 3 + static_cast<size_t>(c);
+                    cPos[outV]  = wPos[idx3[c]];
+                    cNorm[outV] = wNorm[idx3[c]];
+                    const Vec3d pp = invProj.transformPoint(lp3[c]);
+                    if (axis == 0u)      cUv[outV] = {static_cast<f32>((pn.x < 0.0 ? pp.z : -pp.z) + 0.5), static_cast<f32>(-pp.y + 0.5)};
+                    else if (axis == 1u) cUv[outV] = {static_cast<f32>(pp.x + 0.5), static_cast<f32>((pn.y < 0.0 ? -pp.z : pp.z) + 0.5)};
+                    else                 cUv[outV] = {static_cast<f32>((pn.z < 0.0 ? -pp.x : pp.x) + 0.5), static_cast<f32>(-pp.y + 0.5)};
+                }
+            }
+            const u32 posBv = appendBin(cPos.data(),  cPos.size() * 12, 34962u);
+            const u32 nrmBv = appendBin(cNorm.data(), cNorm.size() * 12, 34962u);
+            const u32 uvBv  = appendBin(cUv.data(),   cUv.size() * 8, 34962u);
+            posAcc = static_cast<u32>(accs.size());
+            accs.push_back({posBv, static_cast<u32>(cc), 5126u, "VEC3", true, box.min, box.max});
+            nrmAcc = static_cast<u32>(accs.size());
+            accs.push_back({nrmBv, static_cast<u32>(cc), 5126u, "VEC3", false, {}, {}});
+            uvAcc  = static_cast<u32>(accs.size());
+            accs.push_back({uvBv,  static_cast<u32>(cc), 5126u, "VEC2", false, {}, {}});
+            hasUv = true;
+            flatCorners = true;
+        } else {
+            const u32 posBv = appendBin(wPos.data(),  wPos.size() * 12, 34962u);
+            const u32 nrmBv = appendBin(wNorm.data(), wNorm.size() * 12, 34962u);
+            posAcc = static_cast<u32>(accs.size());
+            accs.push_back({posBv, static_cast<u32>(vc), 5126u, "VEC3", true, box.min, box.max});
+            nrmAcc = static_cast<u32>(accs.size());
+            accs.push_back({nrmBv, static_cast<u32>(vc), 5126u, "VEC3", false, {}, {}});
+            if (hasUv) {
+                const u32 uvBv = appendBin(m.uvs.data(), m.uvs.size() * 8, 34962u);
+                uvAcc = static_cast<u32>(accs.size());
+                accs.push_back({uvBv, static_cast<u32>(vc), 5126u, "VEC2", false, {}, {}});
+            }
+        }
+
         MeshOutDesc meshOut{};
         const bool hasFaceMasks = (m.triMaterialIds.size() == tc && !m.materialPalette.empty());
         if (!hasFaceMasks) {
             std::vector<u32> idx(tc * 3);
             for (size_t t = 0; t < tc; ++t) {
-                idx[t * 3 + 0] = m.indices[t * 3 + 0];
-                idx[t * 3 + 1] = m.indices[t * 3 + (flipWinding ? 2 : 1)];
-                idx[t * 3 + 2] = m.indices[t * 3 + (flipWinding ? 1 : 2)];
+                if (flatCorners) {
+                    idx[t * 3 + 0] = static_cast<u32>(t * 3 + 0);
+                    idx[t * 3 + 1] = static_cast<u32>(t * 3 + 1);
+                    idx[t * 3 + 2] = static_cast<u32>(t * 3 + 2);
+                } else {
+                    idx[t * 3 + 0] = m.indices[t * 3 + 0];
+                    idx[t * 3 + 1] = m.indices[t * 3 + (flipWinding ? 2 : 1)];
+                    idx[t * 3 + 2] = m.indices[t * 3 + (flipWinding ? 1 : 2)];
+                }
             }
             const u32 idxBv  = appendBin(idx.data(), idx.size() * 4, 34963u);
             const u32 idxAcc = static_cast<u32>(accs.size());
@@ -1700,9 +1778,15 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                 }
                 auto [it, inserted] = buckets.emplace(triMat, std::vector<u32>{});
                 if (inserted) matOrder.push_back(triMat);
-                it->second.push_back(m.indices[t * 3 + 0]);
-                it->second.push_back(m.indices[t * 3 + (flipWinding ? 2 : 1)]);
-                it->second.push_back(m.indices[t * 3 + (flipWinding ? 1 : 2)]);
+                if (flatCorners) {
+                    it->second.push_back(static_cast<u32>(t * 3 + 0));
+                    it->second.push_back(static_cast<u32>(t * 3 + 1));
+                    it->second.push_back(static_cast<u32>(t * 3 + 2));
+                } else {
+                    it->second.push_back(m.indices[t * 3 + 0]);
+                    it->second.push_back(m.indices[t * 3 + (flipWinding ? 2 : 1)]);
+                    it->second.push_back(m.indices[t * 3 + (flipWinding ? 1 : 2)]);
+                }
             }
             for (i32 matIdx : matOrder) {
                 const auto& bucket = buckets[matIdx];
@@ -1808,7 +1892,10 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             if (normal != kInvalidU32) js << ",\"normalTexture\":{\"index\":" << normal << ",\"scale\":" << m.bump * .01 << "}";
             if (ao != kInvalidU32) js << ",\"occlusionTexture\":{\"index\":" << ao << ",\"strength\":" << std::clamp(m.aoStrength * .01, 0.0, 1.0) << "}";
             if (emission != kInvalidU32) js << ",\"emissiveTexture\":{\"index\":" << emission << "}";
-            if (m.emm > 0) js << ",\"emissiveFactor\":[" << m.emm * .01 << "," << m.emm * .01 << "," << m.emm * .01 << "]";
+            if (m.emm > 0 || emission != kInvalidU32) {
+                const f64 ef = (m.emm > 0) ? (m.emm * 0.01) : 1.0;
+                js << ",\"emissiveFactor\":[" << ef << "," << ef << "," << ef << "]";
+            }
             const u32 alphaMode = m.alphaMode ? m.alphaMode : (m.opac > 0.5 ? 3 : 1);
             js << ",\"alphaMode\":\"" << (alphaMode == 2 ? "MASK" : (alphaMode == 3 ? "BLEND" : "OPAQUE")) << "\"";
             if (alphaMode == 2) js << ",\"alphaCutoff\":" << std::clamp(m.alphaCutoff * .01, 0.0, 1.0);

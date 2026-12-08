@@ -2953,8 +2953,10 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
             const u32 camCol = isSel ? packRgba8(102, 228, 255, 255) : packRgba8(92, 168, 232, 200);
             const f32 th = isSel ? 1.8f : 1.25f;
 
-            // Camera looks along -axZ (native right-handed camera frame)
-            const Vec3d fwd = -axZ;
+            // Canonical Frame Camera axes: +X = forward, +Y = up, +Z = -screenRight (det = +1).
+            const Vec3d fwd   = axX;
+            const Vec3d right = -axZ;
+            const Vec3d up    = axY;
             const f64 dNear = s * 0.35;
             const f64 dFar  = s * 2.10;
             const f64 hFar  = dFar * std::tan(fovRad * 0.5);
@@ -2964,19 +2966,19 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
 
             // Small camera body back rectangle
             const Vec3d backC = orig - fwd * dNear;
-            const Vec3d b00 = backC - axX * bw - axY * bh;
-            const Vec3d b10 = backC + axX * bw - axY * bh;
-            const Vec3d b11 = backC + axX * bw + axY * bh;
-            const Vec3d b01 = backC - axX * bw + axY * bh;
+            const Vec3d b00 = backC - right * bw - up * bh;
+            const Vec3d b10 = backC + right * bw - up * bh;
+            const Vec3d b11 = backC + right * bw + up * bh;
+            const Vec3d b01 = backC - right * bw + up * bh;
             emitSeg(b00, b10, th, camCol); emitSeg(b10, b11, th, camCol);
             emitSeg(b11, b01, th, camCol); emitSeg(b01, b00, th, camCol);
 
             // Frustum far corners
             const Vec3d farC = orig + fwd * dFar;
-            const Vec3d f00 = farC - axX * wFar - axY * hFar;
-            const Vec3d f10 = farC + axX * wFar - axY * hFar;
-            const Vec3d f11 = farC + axX * wFar + axY * hFar;
-            const Vec3d f01 = farC - axX * wFar + axY * hFar;
+            const Vec3d f00 = farC - right * wFar - up * hFar;
+            const Vec3d f10 = farC + right * wFar - up * hFar;
+            const Vec3d f11 = farC + right * wFar + up * hFar;
+            const Vec3d f01 = farC - right * wFar + up * hFar;
 
             emitSeg(orig, f00, th, camCol); emitSeg(orig, f10, th, camCol);
             emitSeg(orig, f11, th, camCol); emitSeg(orig, f01, th, camCol);
@@ -2984,9 +2986,9 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
             emitSeg(f11, f01, th, camCol);  emitSeg(f01, f00, th, camCol);
 
             // Up-direction indicator triangle above lens
-            const Vec3d upBaseL = farC - axX * (wFar * 0.35) + axY * (hFar * 1.08);
-            const Vec3d upBaseR = farC + axX * (wFar * 0.35) + axY * (hFar * 1.08);
-            const Vec3d upTip   = farC + axY * (hFar * 1.48);
+            const Vec3d upBaseL = farC - right * (wFar * 0.35) + up * (hFar * 1.08);
+            const Vec3d upBaseR = farC + right * (wFar * 0.35) + up * (hFar * 1.08);
+            const Vec3d upTip   = farC + up * (hFar * 1.48);
             emitSeg(upBaseL, upBaseR, th, camCol);
             emitSeg(upBaseR, upTip, th, camCol);
             emitSeg(upTip, upBaseL, th, camCol);
@@ -2999,15 +3001,13 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
             emitSeg(orig - axX * r, orig + axX * r, th, tgtCol);
             emitSeg(orig - axY * r, orig + axY * r, th, tgtCol);
             emitSeg(orig - axZ * r, orig + axZ * r, th, tgtCol);
+            // Frame contract: Target's `object` (`tp->targetGuid`) is the constrained owner whose pivot aims at Target `orig`!
             if (tp && tp->targetGuid.isValid()) {
-                const EntityId aimId = scene.findByGuid(tp->targetGuid);
-                if (aimId.isValid() && scene.isAlive(aimId)) {
-                    const EntityId parentId = scene.parentOf(ids[i]);
-                    const Vec3d fromPt = (parentId.isValid() && scene.isAlive(parentId))
-                                             ? scene.worldTransforms()[scene.toDense(parentId)].translationVec()
-                                             : orig;
-                    const Vec3d toPt = scene.worldTransforms()[scene.toDense(aimId)].translationVec();
-                    emitSeg(fromPt, toPt, 1.15f, packRgba8(255, 168, 76, 170));
+                const EntityId ownerId = scene.findByGuid(tp->targetGuid);
+                if (ownerId.isValid() && scene.isAlive(ownerId)) {
+                    const u32 oSlot = scene.toDense(ownerId);
+                    const Mat4d ownerPivotW = Mat4d::mulAffine(scene.worldTransforms()[oSlot], scene.localPivots()[oSlot]);
+                    emitSeg(ownerPivotW.translationVec(), orig, 1.15f, packRgba8(255, 168, 76, 170));
                 }
             }
         }
@@ -3120,15 +3120,17 @@ EntityId TransformGizmo::pickSceneHelper(const SceneStore& scene,
             const auto* cp = scene.cameraParams(eid);
             const f64 fovRad = (cp ? std::clamp(cp->fovDeg, 10.0, 140.0) : 45.0) * (kPiD / 180.0);
             const f64 aspect = (cp && cp->resY > 0) ? (static_cast<f64>(cp->resX) / static_cast<f64>(cp->resY)) : (16.0 / 9.0);
-            const Vec3d fwd = -axZ;
+            const Vec3d fwd   = axX;
+            const Vec3d right = -axZ;
+            const Vec3d up    = axY;
             const f64 dFar = s * 2.10;
             const f64 hFar = dFar * std::tan(fovRad * 0.5);
             const f64 wFar = hFar * aspect;
             const Vec3d farC = orig + fwd * dFar;
-            const Vec3d f00 = farC - axX * wFar - axY * hFar;
-            const Vec3d f10 = farC + axX * wFar - axY * hFar;
-            const Vec3d f11 = farC + axX * wFar + axY * hFar;
-            const Vec3d f01 = farC - axX * wFar + axY * hFar;
+            const Vec3d f00 = farC - right * wFar - up * hFar;
+            const Vec3d f10 = farC + right * wFar - up * hFar;
+            const Vec3d f11 = farC + right * wFar + up * hFar;
+            const Vec3d f01 = farC - right * wFar + up * hFar;
             testPt(eid, orig);
             testSeg(eid, orig, f00); testSeg(eid, orig, f10);
             testSeg(eid, orig, f11); testSeg(eid, orig, f01);
@@ -3145,6 +3147,196 @@ EntityId TransformGizmo::pickSceneHelper(const SceneStore& scene,
 
     if (winner.isValid() && outViewDepth) *outViewDepth = bestDepth;
     return winner;
+}
+
+void TransformGizmo::appendCubicProjectionBox(const Mat4d& worldProjFrame,
+                                              const ViewportCamera& cam,
+                                              u32 viewW,
+                                              u32 viewH,
+                                              f32 uiScale,
+                                              GizmoDrawList& outList) {
+    if (viewW == 0 || viewH == 0) return;
+    static constexpr Vec3d kCorners[8] = {
+        {-0.5, -0.5, -0.5}, {+0.5, -0.5, -0.5}, {+0.5, +0.5, -0.5}, {-0.5, +0.5, -0.5},
+        {-0.5, -0.5, +0.5}, {+0.5, -0.5, +0.5}, {+0.5, +0.5, +0.5}, {-0.5, +0.5, +0.5},
+    };
+    static constexpr int kEdges[12][2] = {
+        {0,1}, {1,2}, {2,3}, {3,0},
+        {4,5}, {5,6}, {6,7}, {7,4},
+        {0,4}, {1,5}, {2,6}, {3,7},
+    };
+    Vec3d wc[8];
+    for (int i = 0; i < 8; ++i) wc[i] = worldProjFrame.transformPoint(kCorners[i]);
+
+    const u32 col = packRgba8(0x83, 0xD9, 0xE9, 235); // Exact HTML #83d9e9 dashed projection box
+    const f32 th  = std::max(1.0f, 1.0f * uiScale);
+    const f32 dashPx = 4.0f * std::max(uiScale, 1.0f);
+    const f32 gapPx  = 3.0f * std::max(uiScale, 1.0f);
+    const f32 period = dashPx + gapPx;
+
+    for (const auto& e : kEdges) {
+        Vec2f sa{}, sb{};
+        if (!cam.projectWorldToScreen(wc[e[0]], viewW, viewH, sa) ||
+            !cam.projectWorldToScreen(wc[e[1]], viewW, viewH, sb)) {
+            continue;
+        }
+        const f32 dx = sb.x - sa.x, dy = sb.y - sa.y;
+        const f32 len = std::hypot(dx, dy);
+        if (len < 1.0f) continue;
+        const f32 ux = dx / len, uy = dy / len;
+        for (f32 t = 0.0f; t < len; t += period) {
+            const f32 t1 = std::min(t + dashPx, len);
+            outList.lines.push_back({
+                {sa.x + ux * t,  sa.y + uy * t},
+                {sa.x + ux * t1, sa.y + uy * t1},
+                th, col
+            });
+        }
+    }
+}
+
+bool TransformGizmo::beginUvProjectionDrag(const Mat4d& ownerWorld,
+                                           const Mat4d& localProj,
+                                           const ViewportCamera& cam,
+                                           u32 viewW,
+                                           u32 viewH,
+                                           f32 uiScale,
+                                           f32 mouseX,
+                                           f32 mouseY,
+                                           GizmoPart forcedPart) {
+    const Mat4d worldProj = Mat4d::mulAffine(ownerWorld, localProj);
+    const Vec3d pivot     = worldProj.translationVec();
+    const Mat4d basis     = (coordSpace_ == CoordSpace::Object) ? Mat4d::polarDecomposeBasis(worldProj) : Mat4d::identity();
+    const GizmoPart part  = (forcedPart != GizmoPart::None)
+                                ? forcedPart
+                                : hitTestFrame(pivot, basis, true, true, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    if (part == GizmoPart::None) return false;
+
+    dragging_           = true;
+    componentDrag_      = false;
+    splineDrag_         = false;
+    uvProjDrag_         = true;
+    uvProjMutated_      = false;
+    ctrlDuplicated_     = false;
+    moved_              = false;
+    dragPivotEdit_      = false;
+    startCam_           = cam;
+    startViewW_         = viewW;
+    startViewH_         = viewH;
+    hasStartCam_        = true;
+    activePart_         = part;
+    hoveredPart_        = part;
+    startPivotWorld_    = pivot;
+    startBasis_         = basis;
+    startUiScale_       = std::max(uiScale, 1.0f);
+    startMouseX_        = mouseX;
+    startMouseY_        = mouseY;
+    lastDragMousePx_    = {mouseX, mouseY};
+    lastMoveDeltaWorld_ = {0.0, 0.0, 0.0};
+    lastValidWorldDelta_ = Mat4d::identity();
+    hasSnapTarget_      = false;
+    uvProjOwnerWorld_    = ownerWorld;
+    uvProjOwnerWorldInv_ = Mat4d::inverseAffine(ownerWorld);
+    uvProjStartLocal_    = localProj;
+    uvProjStartWorld_    = worldProj;
+    uvProjCurrentLocal_  = localProj;
+
+    const f64 wpp = cam.worldPerPixelAt(pivot, viewH);
+    startWorldSize_ = std::max(wpp * static_cast<f64>(kGizmoArmDip * std::max(uiScale, 1.0f)), 1e-4);
+    frozenSigns_    = computeReflectionSigns(pivot, basis, cam);
+
+    // Measure projection cube [-0.5, 0.5]^3 extents along gizmo basis for linear boundary scaling!
+    f64 minDot[3] = {1e30, 1e30, 1e30}, maxDot[3] = {-1e30, -1e30, -1e30};
+    for (int i = 0; i < 3; ++i) { startScaleSpan_[i] = 0.0; startScaleFlat_[i] = false; }
+    f64 worldMaxAbs = 1.0;
+    for (int c = 0; c < 8; ++c) {
+        const Vec3d lp{(c & 1) ? 0.5 : -0.5, (c & 2) ? 0.5 : -0.5, (c & 4) ? 0.5 : -0.5};
+        const Vec3d wp = worldProj.transformPoint(lp);
+        worldMaxAbs = std::max({worldMaxAbs, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
+        const Vec3d rel = wp - pivot;
+        for (int i = 0; i < 3; ++i) {
+            const f64 d = dot(rel, basisAxis(basis, i));
+            minDot[i] = std::min(minDot[i], d);
+            maxDot[i] = std::max(maxDot[i], d);
+            startScaleSpan_[i] = std::max(startScaleSpan_[i], std::abs(d));
+        }
+    }
+    const f64 minSizeFloor = std::max(1e-20, worldMaxAbs) * (1.0 / 1048576.0);
+    for (int i = 0; i < 3; ++i) {
+        const f64 ext = std::max(0.0, maxDot[i] - minDot[i]);
+        startScaleSpan_[i] = std::max(startScaleSpan_[i], 1e-4);
+        startScaleSize_[i] = std::max(ext, startScaleSpan_[i] * 2.0);
+        startMinScale_[i]  = std::max(1e-20, minSizeFloor);
+    }
+
+    Vec3d rayO{}, rayD{};
+    cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
+    initRotateAndFeedbackState(cam, viewW, viewH, mouseX, mouseY, part, forcedPart != GizmoPart::None);
+
+    switch (part) {
+    case GizmoPart::MoveX: case GizmoPart::MoveY: case GizmoPart::MoveZ:
+    case GizmoPart::ScaleX: case GizmoPart::ScaleY: case GizmoPart::ScaleZ: {
+        const int ai = axisIndexForPart(part);
+        startAxisParam_ = closestParamOnAxis(rayO, rayD, startPivotWorld_, basisAxis(startBasis_, ai) * frozenSigns_[ai]);
+        break;
+    }
+    case GizmoPart::PlaneXY: case GizmoPart::PlaneXZ: case GizmoPart::PlaneYZ: {
+        const int nAx = (part == GizmoPart::PlaneXY) ? 2 : ((part == GizmoPart::PlaneXZ) ? 1 : 0);
+        if (!intersectRayPlane(rayO, rayD, startPivotWorld_, basisAxis(startBasis_, nAx), startPlaneHit_)) startPlaneHit_ = startPivotWorld_;
+        break;
+    }
+    case GizmoPart::MoveScreen: {
+        const Vec3f cf = cam.forward();
+        if (!intersectRayPlane(rayO, rayD, startPivotWorld_, normalize(Vec3d{cf.x, cf.y, cf.z}), startPlaneHit_)) startPlaneHit_ = startPivotWorld_;
+        break;
+    }
+    default: break;
+    }
+    return true;
+}
+
+bool TransformGizmo::updateUvProjectionDrag(const ViewportCamera& cam,
+                                            u32 viewW,
+                                            u32 viewH,
+                                            f32 mouseX,
+                                            f32 mouseY,
+                                            bool tempQuantize,
+                                            Mat4d& outLocalProj) {
+    if (!dragging_ || !uvProjDrag_) return false;
+    lastDragMousePx_ = {mouseX, mouseY};
+    const bool useQ = quantizeEnabled_ || tempQuantize;
+    Mat4d worldDelta = Mat4d::identity();
+    if (!computeWorldDelta(cam, viewW, viewH, mouseX, mouseY, useQ, false, nullptr, {}, worldDelta, -1.0f, false)) {
+        outLocalProj = uvProjCurrentLocal_;
+        return false;
+    }
+    lastValidWorldDelta_ = worldDelta;
+    const Mat4d newWorldProj = Mat4d::mulAffine(worldDelta, uvProjStartWorld_);
+    uvProjCurrentLocal_ = Mat4d::mulAffine(uvProjOwnerWorldInv_, newWorldProj);
+    uvProjMutated_ = true;
+    outLocalProj = uvProjCurrentLocal_;
+    return true;
+}
+
+bool TransformGizmo::endUvProjectionDrag(Mat4d& outBeforeLocalProj, Mat4d& outAfterLocalProj) {
+    if (!dragging_ || !uvProjDrag_) return false;
+    const bool mutated = uvProjMutated_;
+    outBeforeLocalProj = uvProjStartLocal_;
+    outAfterLocalProj  = uvProjCurrentLocal_;
+    dragging_          = false;
+    uvProjDrag_        = false;
+    uvProjMutated_     = false;
+    activePart_        = GizmoPart::None;
+    return mutated;
+}
+
+Mat4d TransformGizmo::cancelUvProjectionDrag() {
+    const Mat4d orig = uvProjStartLocal_;
+    dragging_      = false;
+    uvProjDrag_    = false;
+    uvProjMutated_ = false;
+    activePart_    = GizmoPart::None;
+    return orig;
 }
 
 } // namespace frame::editor

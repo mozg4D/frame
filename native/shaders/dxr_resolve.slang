@@ -236,29 +236,43 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
 
             float3 span   = max(abs(bd.ddx), abs(bd.ddy));
             float3 distPx = abs(bd.lambda) / max(span, float3(1e-20f, 1e-20f, 1e-20f));
-            bool   isClassifiedCage = false;
-            if (showIso && !showWire) {
+            bool   hasCageMask = ((packedTri & kTriHasEdgeMaskBit) != 0u) || ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u);
+            float  cageCov = 0.0f;
+            if (hasCageMask && (showIso || showWire)) {
+                float3 cDist = distPx;
                 if ((packedTri & kTriHasEdgeMaskBit) != 0u) {
-                    isClassifiedCage = true;
-                    if ((packedTri & kTriEdgeBcBit) == 0u) distPx.x = 2.0f;
-                    if ((packedTri & kTriEdgeCaBit) == 0u) distPx.y = 2.0f;
-                    if ((packedTri & kTriEdgeAbBit) == 0u) distPx.z = 2.0f;
-                } else if ((v0.edgeFlags | v1.edgeFlags | v2.edgeFlags) != 0u) {
-                    isClassifiedCage = true;
-                    if ((v1.edgeFlags & v2.edgeFlags) == 0u) distPx.x = 2.0f;
-                    if ((v2.edgeFlags & v0.edgeFlags) == 0u) distPx.y = 2.0f;
-                    if ((v0.edgeFlags & v1.edgeFlags) == 0u) distPx.z = 2.0f;
+                    if ((packedTri & kTriEdgeBcBit) == 0u) cDist.x = 2.0f;
+                    if ((packedTri & kTriEdgeCaBit) == 0u) cDist.y = 2.0f;
+                    if ((packedTri & kTriEdgeAbBit) == 0u) cDist.z = 2.0f;
+                } else {
+                    if ((v1.edgeFlags & v2.edgeFlags) == 0u) cDist.x = 2.0f;
+                    if ((v2.edgeFlags & v0.edgeFlags) == 0u) cDist.y = 2.0f;
+                    if ((v0.edgeFlags & v1.edgeFlags) == 0u) cDist.z = 2.0f;
+                }
+                cageCov = saturate(2.5f - 2.0f * min(cDist.x, min(cDist.y, cDist.z)));
+            }
+            if (showWire || !hasCageMask) {
+                float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
+                if (coverage > 0.0f) {
+                    float frequency = max(span.x, max(span.y, span.z));
+                    float strength  = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
+                    const float3 kWireLuma = float3(0.2126f, 0.7152f, 0.0722f);
+                    // Albedo-adaptive stroke (matches visbuf_shade.slang plainSurfaceWire contract!)
+                    Texture2D<float4> diffAlbTex = ResourceDescriptorHeap[gRes.diffAlbedoSrv];
+                    float3 albSample = (gRes.inW == gRes.outW && gRes.inH == gRes.outH)
+                        ? diffAlbTex.Load(int3(px, 0)).rgb
+                        : diffAlbTex.SampleLevel(gSampLinearClamp, uv, 0.0f).rgb;
+                    bool   lightWire = dot(albSample, kWireLuma) < 0.09f;
+                    float3 display   = saturate(col);
+                    float  luma      = dot(display, kWireLuma);
+                    float  ink       = lightWire ? 1.0f : 0.0f;
+                    float  amount    = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
+                    float3 stroke    = lerp(display, float3(ink, ink, ink), amount);
+                    col = lerp(col, stroke, strength);
                 }
             }
-            float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
-            if (coverage > 0.0f) {
-                if (isClassifiedCage) {
-                    col = lerp(col, float3(0.18095f, 0.3542f, 0.4158f), coverage);
-                } else {
-                    float frequency = max(span.x, max(span.y, span.z));
-                    float alpha     = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f)) * 0.46f;
-                    col = lerp(col, float3(0.05f, 0.06f, 0.08f), alpha);
-                }
+            if (cageCov > 0.0f) {
+                col = lerp(col, float3(0.18095f, 0.3542f, 0.4158f), cageCov);
             }
         }
 

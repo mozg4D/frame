@@ -228,6 +228,8 @@ enum class EditorHostEvent : u32 {
     PhysicsBindCollider,
     CurvatureAttachToggle,
     CameraToggleLookThrough,
+    CameraExportViewPng,
+    CameraCancelExport,
     CameraRenderPng,
     CameraRenderVideo,
     LoadMaterialTexture,
@@ -238,6 +240,7 @@ enum class EditorHostEvent : u32 {
     UvProjectCylindrical,
     UvProjectSpherical,
     UvExportTemplatePng,
+    UvProjectionEdited,
     AnimSetKey,
     AnimDeleteKey,
     AnimRemoveTracks,
@@ -288,6 +291,13 @@ struct EditorUiState {
     bool                       uvWindowOpen    = false;
     bool                       sceneControlWindowOpen = false;
     bool                       uvProjectionMode = false;
+    EntityId                   uvProjectionTarget = EntityId::invalid();
+    const spline_edit::SplineSelection* splineSel = nullptr;
+    const std::vector<u32>*             selectedPatchCells = nullptr;
+    EntityId                   activeCameraEntity = EntityId::invalid();
+    bool                       exportActive       = false;
+    u8                         exportKind         = 0u; // 0=none, 1=view, 2=image, 3=video
+    u32                        exportPct          = 0u;
     bool                       softSelection       = false;
     f32                        softSelRadius       = 0.1f;
     bool                       meshLineCutActive      = false;
@@ -500,9 +510,27 @@ public:
                enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
                timelineDragging_ || panelPanning_ || browserPanning_ ||
-               browserDragging_ || browserMatTagDragging_ || browserMarqueeActive_ || assetDragging_ || menuOpen_ ||
+               browserDragging_ || browserMatTagDragging_ || browserMarqueeActive_ || matMarqueeActive_ || assetDragging_ || menuOpen_ ||
                showSceneControl_ || showHelp_ || showDoc_;
     }
+
+    enum class SelectionArea : u8 {
+        Objects = 0,
+        Viewport,
+        Materials,
+        Textures,
+    };
+    SelectionArea selectionArea() const { return selectionArea_; }
+    void          setSelectionArea(SelectionArea a) { selectionArea_ = a; }
+    const std::unordered_set<u32>& selectedMaterials() const { return selectedMaterials_; }
+    void          setSelectedMaterials(std::unordered_set<u32> s) { selectedMaterials_ = std::move(s); }
+    void          syncActiveMaterialToSelection(const SceneStore& scene);
+    EntityId      uvViewerTarget() const { return uvViewerTarget_; }
+    void          setUvViewerTarget(EntityId id) { uvViewerTarget_ = id; uvNeedsInitialFit_ = true; }
+    const std::array<Vec4f, 8>& lastMatTexSlotRectsPx() const { return lastMatTexSlotRects_; }
+    EntityId      browserRowEntityAtPx(const SceneStore& scene, f32 xPx, f32 yPx) const;
+    u32           pendingTextureAssetIdx() const { return pendingTextureAssetIdx_; }
+    bool          consumeUvProjectionChanged(EntityId& outEnt, Mat4d& outBefore, Mat4d& outAfter, bool& outBeforeHad, bool& outRecordUndo);
 
     void toggleTimeline()     { showCurves_ = !showCurves_; }
     void toggleDoc()          { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
@@ -716,6 +744,10 @@ private:
 
     void ensureTreeCache(const SceneStore& scene);
     void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
+    void commitOneShotMaterialEdit(SceneStore& scene,
+                                   const std::function<bool(MaterialRecord&)>& mutator,
+                                   const char* undoLabel);
+    void openCameraTargetMenu(f32 xPx, f32 yPx, bool dragArmed);
 public:
     void readSelectedCoords(const SceneStore& scene,
                             editor::CoordSpace space,
@@ -862,11 +894,47 @@ private:
     f32                   assetDragStartX_      = 0.0f;
     f32                   assetDragStartY_      = 0.0f;
     u32                   assetDragMatIdx_      = 0;
+    u32                   assetDragSrcSlot_     = kInvalidU32;
+    bool                  suppressNextAssetClick_ = false;
     std::filesystem::path assetDragTexPath_;
     u32                   assetDragTexAssetIdx_ = kInvalidU32;
     u32                   assetDragTexSrv_      = kInvalidU32;
+    u32                   pendingTextureAssetIdx_ = kInvalidU32;
     Vec2f                 pendingDropPx_{};
     std::array<Vec4f, 8>  lastMatTexSlotRects_{};
+    Vec4f                 lastTabMatEditorRect_{};
+    struct RowMatTagHitRect {
+        EntityId entity  = EntityId::invalid();
+        u32      chipIdx = 0u;
+        Vec4f    rectPx{};
+    };
+    std::vector<RowMatTagHitRect> lastRowMatTagRects_;
+    std::vector<std::pair<u32, Vec4f>> lastMatCardRects_;
+    std::vector<std::pair<u32, Vec4f>> lastMatCardNameRects_;
+    bool                  matMarqueeActive_     = false;
+    f32                   matMarqueeStartX_     = 0.0f;
+    f32                   matMarqueeStartY_     = 0.0f;
+    bool                  matMarqueeAdd_        = false;
+    bool                  matMarqueeToggle_     = false;
+    std::unordered_set<u32> matMarqueePrevSel_;
+    u32                   matMarqueePrevActive_ = 0u;
+    SelectionArea         selectionArea_        = SelectionArea::Objects;
+    u64                   lastSyncedSelRev_     = 0u;
+    EntityId              uvViewerTarget_       = EntityId::invalid();
+    bool                  uvNeedsInitialFit_    = true;
+    bool                  uvProjActive_         = false;
+    EntityId              uvProjTarget_         = EntityId::invalid();
+    bool                  uvProjDirty_          = false;
+    bool                  uvProjRecordUndo_     = false;
+    bool                  uvProjBeforeHad_      = false;
+    Mat4d                 uvProjBeforeMat_      = Mat4d::identity();
+    Mat4d                 uvProjAfterMat_       = Mat4d::identity();
+    bool                  scrubIsUvProj_        = false;
+    bool                  editSessionIsUvProj_  = false;
+    Mat4d                 scrubBeforeUvProj_    = Mat4d::identity();
+    bool                  scrubBeforeUvProjHad_ = false;
+    Mat4d                 editBeforeUvProj_     = Mat4d::identity();
+    bool                  editBeforeUvProjHad_  = false;
 
     // Objects Browser rectangle marquee selection (live preview + Escape cancel restores prior selection!)
     bool                  browserMarqueeActive_  = false;

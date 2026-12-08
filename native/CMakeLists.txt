@@ -209,6 +209,7 @@ add_library(frame_render STATIC
     src/render/gpu_quad_patch.cpp
     src/render/gpu_spline_patch.cpp
     src/render/material_system.cpp
+    src/render/mp4_video_writer.cpp
     src/render/visbuf_renderer.cpp
 )
 target_include_directories(frame_render PUBLIC src)
@@ -218,6 +219,9 @@ target_link_libraries(frame_render PUBLIC
     frame_geometry
     windowscodecs.lib
     ole32.lib
+    mfplat.lib
+    mfreadwrite.lib
+    mfuuid.lib
 )
 if(FRAME_HAS_LIBWEBP)
     target_link_libraries(frame_render PRIVATE webpdecoder)

@@ -353,6 +353,21 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
 
     const u32 spp = std::clamp(settings.sppPerFrame, 1u, 16u);
     const bool useAccum = (!wantDlssRR && !wantDlssSR);
+    const bool alreadyConverged = ptTargets.layoutsInitialized && !resetNow && useAccum &&
+                                  settings.maxAccumSamples > 0u && st.accumulatedSpp >= settings.maxAccumSamples;
+
+    u32 finalHdrSrv = useAccum ? ptTargets.accumHdr.srvIndex : ptTargets.noisyHdr.srvIndex;
+    u32 finalHdrW   = renderW;
+    u32 finalHdrH   = renderH;
+    bool dlssRROk   = false;
+    bool dlssSROk   = false;
+
+    if (alreadyConverged) {
+        if (settings.enableAtrous && st.accumulatedSpp <= 20u) {
+            finalHdrSrv = ptTargets.noisyHdr.srvIndex;
+        }
+        cmd->SetComputeRootConstantBufferView(1, visBuf.lastFrameConstantsGpu());
+    } else {
     if (useAccum) {
         st.accumulatedSpp += spp;
     } else {
@@ -422,12 +437,6 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     }
 
     // 5. Denoise / Upscale via NVIDIA Streamline (DLSS-RR or DLSS-SR) OR Progressive + Edge-Stopping A-Trous
-    u32 finalHdrSrv = useAccum ? ptTargets.accumHdr.srvIndex : ptTargets.noisyHdr.srvIndex;
-    u32 finalHdrW   = renderW;
-    u32 finalHdrH   = renderH;
-    bool dlssRROk   = false;
-    bool dlssSROk   = false;
-
     const Vec2f jitterPx = computeHaltonJitterPx(st.sampleIndex);
     gpu::DlssCameraParams slCam{};
     slCam.viewCameraRel             = camera.viewCameraRel();
@@ -594,6 +603,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
         gpu::Dx12Context::emitBarriers(cmd, {}, {&initDlss, 1});
     }
     ptTargets.layoutsInitialized = true;
+    } // end !alreadyConverged
 
     // 6. Final AgX Tonemap + Modeling Overlays (Render+Wire, Selection/Hover Rim, World Grid) -> vpTargets.colorTex
     {
@@ -654,7 +664,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
     st.lastDlssQuality   = settings.dlssQuality;
     st.lastGround        = settings.enableGround;
     st.forceReset        = false;
-    ++st.sampleIndex;
+    if (!alreadyConverged) ++st.sampleIndex;
 
     status_.dxrActive      = true;
     status_.dlssRRActive   = dlssRROk;

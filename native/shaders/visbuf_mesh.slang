@@ -303,10 +303,10 @@ uint2 psVisBufCutout(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 bary :
 
         bool   hasUv = (mesh.lod1CountAndFlags & kMeshHasAuthoredUvFlag) != 0u;
         float2 aUv   = v0.uv * bary.x + v1.uv * bary.y + v2.uv * bary.z;
-        float3 lP    = v0.pos * bary.x + v1.pos * bary.y + v2.pos * bary.z;
-        float3 lN    = normalize(unpackOctNormal(v0.octNormal) * bary.x +
-                                 unpackOctNormal(v1.octNormal) * bary.y +
-                                 unpackOctNormal(v2.octNormal) * bary.z);
+        float3 lP    = transformPointUvProj(mesh, v0.pos * bary.x + v1.pos * bary.y + v2.pos * bary.z);
+        float3 lN    = transformNormalUvProj(mesh, normalize(unpackOctNormal(v0.octNormal) * bary.x +
+                                                             unpackOctNormal(v1.octNormal) * bary.y +
+                                                             unpackOctNormal(v2.octNormal) * bary.z));
 
         float cov = 1.0f;
         if (gm.mapSrv0.y != kInvalidVisId) {
@@ -389,6 +389,7 @@ WboitPsOut psVisBufWboit(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 ba
         resolvedMatId = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
     }
 
+    float  coverage = 1.0f;
     if (resolvedMatId != kInvalidVisId && gFrame.bindless3.x != kInvalidVisId && resolvedMatId < gFrame.bindless3.z) {
         StructuredBuffer<GpuMaterial> materials = ResourceDescriptorHeap[gFrame.bindless3.x];
         GpuMaterial gm = materials[resolvedMatId];
@@ -401,38 +402,58 @@ WboitPsOut psVisBufWboit(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 ba
         if (gm.baseColorAndEmissive.a > 0.0f) emissive = mat.base * gm.baseColorAndEmissive.a;
 
         if ((gm.flags.x & 1u) != 0u) {
-            bool   hasUv = (mesh.lod1CountAndFlags & kMeshHasAuthoredUvFlag) != 0u;
-            float2 aUv   = v0.uv * bary.x + v1.uv * bary.y + v2.uv * bary.z;
-            float2 uvDx  = ddx(aUv);
-            float2 uvDy  = ddy(aUv);
-            float3 lPDx  = ddx(localP);
-            float3 lPDy  = ddy(localP);
+            bool   hasUv  = (mesh.lod1CountAndFlags & kMeshHasAuthoredUvFlag) != 0u;
+            float2 aUv    = v0.uv * bary.x + v1.uv * bary.y + v2.uv * bary.z;
+            float2 uvDx   = ddx(aUv);
+            float2 uvDy   = ddy(aUv);
+            float3 projP  = transformPointUvProj(mesh, localP);
+            float3 lPDx   = transformVecUvProj(mesh, ddx(localP));
+            float3 lPDy   = transformVecUvProj(mesh, ddy(localP));
+            float3 projN  = transformNormalUvProj(mesh, localN);
+            bool sharedAlpha = (gm.mapSrv0.y != kInvalidVisId && gm.mapSrv0.y == gm.mapSrv0.x && gm.channels.x == 3u);
             if (gm.mapSrv0.x != kInvalidVisId) {
-                float4 cs = sampleBindlessColor(gm.mapSrv0.x, hasUv, aUv, uvDx, uvDy, localP, lPDx, lPDy, localN);
+                float4 cs = sampleBindlessColor(gm.mapSrv0.x, hasUv, aUv, uvDx, uvDy, projP, lPDx, lPDy, projN);
                 mat.base *= cs.rgb;
-                if (gm.alphaNormalParams.x == 3.0f) {
-                    mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cs.a);
+                if (gm.alphaNormalParams.x == 3.0f && !sharedAlpha) {
+                    coverage *= cs.a;
                 }
             }
-            if (gm.mapSrv0.y != kInvalidVisId) {
-                float4 os = sampleBindlessRaw(gm.mapSrv0.y, hasUv, aUv, uvDx, uvDy, localP, lPDx, lPDy, localN);
-                float cov = mapChannel(os, gm.channels.x);
-                mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cov);
+            if (gm.mapSrv0.y != kInvalidVisId && gm.alphaNormalParams.x != 1.0f) {
+                float4 os = sampleBindlessRaw(gm.mapSrv0.y, hasUv, aUv, uvDx, uvDy, projP, lPDx, lPDy, projN);
+                coverage *= mapChannel(os, gm.channels.x);
             }
+            if (coverage <= 1e-4f) discard;
             if (gm.mapSrv0.z != kInvalidVisId) {
-                float4 es = sampleBindlessColor(gm.mapSrv0.z, hasUv, aUv, uvDx, uvDy, localP, lPDx, lPDy, localN);
+                float4 es = sampleBindlessColor(gm.mapSrv0.z, hasUv, aUv, uvDx, uvDy, projP, lPDx, lPDy, projN);
                 emissive = es.rgb * max(gm.baseColorAndEmissive.a, 1.0f);
+            }
+            if (gm.mapSrv0.w != kInvalidVisId && (gm.mapSrv1.x == kInvalidVisId || gm.mapSrv1.y == kInvalidVisId)) {
+                float4 mr = sampleBindlessRaw(gm.mapSrv0.w, hasUv, aUv, uvDx, uvDy, projP, lPDx, lPDy, projN);
+                if (gm.mapSrv1.x == kInvalidVisId) mat.rough = clamp(mat.rough * mr.g, 0.02f, 1.0f);
+                if (gm.mapSrv1.y == kInvalidVisId) mat.metal = saturate(mat.metal * mr.b);
+            }
+            if (gm.mapSrv1.x != kInvalidVisId) {
+                float4 rs = sampleBindlessRaw(gm.mapSrv1.x, hasUv, aUv, uvDx, uvDy, projP, lPDx, lPDy, projN);
+                mat.rough = clamp(mat.rough * mapChannel(rs, gm.channels.y), 0.02f, 1.0f);
+            }
+            if (gm.mapSrv1.y != kInvalidVisId) {
+                float4 ms = sampleBindlessRaw(gm.mapSrv1.y, hasUv, aUv, uvDx, uvDy, projP, lPDx, lPDy, projN);
+                mat.metal = saturate(mat.metal * mapChannel(ms, gm.channels.z));
             }
             float bumpStrength = max(gm.surfaceParams.w, gm.alphaNormalParams.z);
             if (gm.mapSrv1.z != kInvalidVisId && bumpStrength > 0.001f) {
                 worldN = sampleBindlessNormal(gm.mapSrv1.z, worldN, hasUv, aUv, uvDx, uvDy,
-                                              localP, lPDx, lPDy, localN, ddx(posRel), ddy(posRel),
+                                              projP, lPDx, lPDy, projN, ddx(posRel), ddy(posRel),
                                               bumpStrength, gm.alphaNormalParams.w);
+            }
+            if (hasUv && gm.mapSrv1.w != kInvalidVisId) {
+                float4 aos = sampleBindlessRaw(gm.mapSrv1.w, true, aUv, uvDx, uvDy, projP, lPDx, lPDy, projN);
+                ao = lerp(1.0f, mapChannel(aos, gm.channels.w), gm.opticalParams.w);
             }
         }
     } else {
         float4 baseCol = unpackRgba8(inst.colorRgba8);
-        mat.base         = baseCol.rgb;
+        mat.base         = srgbToLinear(baseCol.rgb);
         mat.rough        = clamp(float((inst.flagsAndMaterial >> 8u) & 0xFFu) / 255.0f, 0.02f, 1.0f);
         mat.metal        = saturate(float((inst.flagsAndMaterial >> 16u) & 0xFFu) / 255.0f);
         mat.ior          = 1.5f;
@@ -464,7 +485,9 @@ WboitPsOut psVisBufWboit(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 ba
     float NoV = saturate(dot(worldN, V));
     float f0 = pow((mat.ior - 1.0f) / (mat.ior + 1.0f), 2.0f);
     float fresnel = f0 + (1.0f - f0) * pow(1.0f - NoV, 5.0f);
-    float alpha = clamp((1.0f - mat.transmission) + fresnel * 0.72f, 0.04f, 0.96f);
+    // Preserve unattenuated Fresnel specular on covered glass while texture alpha coverage cleanly modulates alpha.
+    float glassAlpha = (mat.transmission > 0.01f) ? clamp((1.0f - mat.transmission) + fresnel * 0.72f, 0.04f, 0.96f) : 1.0f;
+    float alpha = saturate(glassAlpha * coverage);
 
     // McGuire-Bavoil Reverse-Z depth weight (larger depthRevZ = closer to camera -> stronger weight)
     float zRev = saturate(pin.pos.z);

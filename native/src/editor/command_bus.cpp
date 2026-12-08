@@ -1638,24 +1638,17 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.createTarget", "Create a Target shortest-rotation aim constraint (parent +X aims toward target entity)",
+        {"scene.createTarget", "Create a root-level Target shortest-rotation aim locator at world origin",
          {{"target", ArgType::EntityId, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             EntityId tgt = EntityId::invalid();
             if (const auto* t = CommandBus::getArg<EntityId>(args, "target")) tgt = *t;
-            const auto sels = scene.selectedEntities();
-            EntityId parent = EntityId::invalid();
-            if (sels.size() >= 2 && !tgt.isValid()) {
-                parent = sels[0];
-                tgt    = sels[1];
-            } else if (sels.size() == 1) {
-                parent = sels[0];
-            }
             EntityCreateDesc d{};
             d.name   = "Target";
             d.kind   = EntityKind::Target;
-            d.parent = parent;
-            if (tgt.isValid() && scene.isAlive(tgt)) {
+            d.parent = EntityId::invalid();
+            d.local  = Mat4d::identity();
+            if (tgt.isValid() && scene.isAlive(tgt) && scene.kinds()[scene.toDense(tgt)] != EntityKind::Target) {
                 d.targetParams.targetGuid = scene.guids()[scene.toDense(tgt)];
             }
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Target");
@@ -1663,18 +1656,36 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.createCamera", "Create an authored Render Camera node (resX, resY, samples, fov)",
-         {{"resX", ArgType::UInt32, false}, {"resY", ArgType::UInt32, false}, {"samples", ArgType::UInt32, false}, {"fov", ArgType::Double, false}}},
+        {"scene.createCamera", "Create an authored Render Camera node (resX, resY, samples, fov, local)",
+         {{"resX", ArgType::UInt32, false}, {"resY", ArgType::UInt32, false}, {"samples", ArgType::UInt32, false},
+          {"fov", ArgType::Double, false}, {"local", ArgType::Mat4d, false}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             EntityCreateDesc d{};
             d.name = "Camera";
             d.kind = EntityKind::Camera;
-            d.local = Mat4d::translation({0.0, 2.5, 6.0});
-            if (const auto* w = CommandBus::getArg<u32>(args, "resX")) d.cameraParams.resX = std::clamp(*w, 64u, 8192u);
-            if (const auto* h = CommandBus::getArg<u32>(args, "resY")) d.cameraParams.resY = std::clamp(*h, 64u, 8192u);
-            if (const auto* s = CommandBus::getArg<u32>(args, "samples")) d.cameraParams.samples = std::clamp(*s, 1u, 4096u);
-            d.cameraParams.fovDeg = std::clamp(readDouble(args, "fov", 45.0), 10.0, 120.0);
+            if (const auto* loc = CommandBus::getArg<Mat4d>(args, "local")) {
+                d.local = *loc;
+            } else {
+                d.local = Mat4d::translation({0.0, 2.5, 6.0});
+            }
+            if (const auto* w = CommandBus::getArg<u32>(args, "resX")) d.cameraParams.resX = std::clamp(*w, 8u, 8192u);
+            if (const auto* h = CommandBus::getArg<u32>(args, "resY")) d.cameraParams.resY = std::clamp(*h, 8u, 8192u);
+            if (const auto* s = CommandBus::getArg<u32>(args, "samples")) d.cameraParams.samples = std::max(*s, 1u);
+            d.cameraParams.fovDeg = std::clamp(readDouble(args, "fov", 45.0), 10.0, 140.0);
+
+            // Disable all previously enabled Cameras atomically in the SAME Undo entry (OP-14.02 contract)!
+            std::vector<std::pair<EntityId, bool>> disablePrevCams;
+            for (u32 i = 0; i < scene.count(); ++i) {
+                if (scene.kinds()[i] == EntityKind::Camera && (scene.flags()[i] & kEntityEnabled) != 0u) {
+                    disablePrevCams.emplace_back(scene.entityIds()[i], false);
+                }
+            }
+            const u32 startDepth = scene.undoDepth();
+            if (!disablePrevCams.empty()) {
+                scene.setEnabledBatchWithUndo(disablePrevCams);
+            }
             const EntityId cid = createSelectedEntityWithUndo(scene, d, "Create Camera");
+            scene.coalesceUndoEntriesSince(startDepth, "Create Camera");
             return {true, "Created Camera", cid};
         });
 

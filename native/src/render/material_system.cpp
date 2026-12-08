@@ -1302,8 +1302,8 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
         }
         gm.alphaNormalParams.x = static_cast<f32>(effAlphaMode);
         const bool isCutout = (effAlphaMode == 2u) && (gm.mapSrv0[0] != kInvalidU32 || gm.mapSrv0[1] != kInvalidU32);
-        const bool isTrans  = !isCutout && (effAlphaMode != 1u) &&
-                              (m.opac > 0.5 || effAlphaMode == 3u || gm.mapSrv0[1] != kInvalidU32);
+        const bool hasTexBlend = (effAlphaMode != 1u) && (effAlphaMode == 3u || gm.mapSrv0[1] != kInvalidU32);
+        const bool isTrans  = !isCutout && (m.opac > 0.1 || hasTexBlend);
         if (isTrans)  { hasTransparentMaterials_ = true; matKindFlags_[i] |= 1u; }
         if (isCutout) { hasAlphaCutoutMaterials_ = true; matKindFlags_[i] |= 2u; }
         gm.channels[0] = m.opacityChannel;

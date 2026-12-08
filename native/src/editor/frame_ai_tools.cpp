@@ -898,10 +898,12 @@ bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj,
     static const std::unordered_set<std::string> kAllowedInstance = {"object", "file", "path"};
     static const std::unordered_set<std::string> kAllowedTarget   = {"object"};
     static const std::unordered_set<std::string> kAllowedCamera   = {
-        "resolution x", "resolution y", "samples", "renderer", "realtime", "environment", "fov", "navigation realtime"
+        "resolution x", "resolution y", "samples", "renderer", "realtime", "realtime during navigation",
+        "navigation realtime", "environment", "environment image", "fov"
     };
     static const std::unordered_set<std::string> kAllowedLight    = {
-        "intensity", "angular size", "point", "temperature", "radius", "helper", "show helper", "color"
+        "intensity", "angular size", "point", "temperature", "temperature K", "temperature k",
+        "radius", "helper", "show helper", "color"
     };
     static const std::unordered_set<std::string> kAllowedPlant    = {
         "type", "preset", "height", "trunks", "spread", "conifer shape", "branching", "crookedness",
@@ -1873,27 +1875,53 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::Target) {
             if (const auto* cur = scene.targetParams(id)) {
                 auto tp = *cur;
-                if (extractJsonStringField(pj, "object", sv)) { tp.targetGuid = resolveGuidRef(sv); changed = true; }
+                if (extractJsonStringField(pj, "object", sv)) {
+                    const Guid128 refG = resolveGuidRef(sv);
+                    if (refG.isValid()) {
+                        const EntityId refE = scene.findByGuid(refG);
+                        if (!refE.isValid() || !scene.isTargetLinkValid(id, refE)) return false;
+                    }
+                    tp.targetGuid = refG;
+                    changed = true;
+                }
                 if (changed) scene.setTargetParams(id, tp, false);
             }
         } else if (kind == EntityKind::Camera) {
             if (const auto* cur = scene.cameraParams(id)) {
                 auto cp = *cur;
-                if (extractJsonNumberField(pj, "resolution x", nv)) { cp.resX = static_cast<u32>(std::clamp(std::lround(nv), 16l, 16384l)); changed = true; }
-                if (extractJsonNumberField(pj, "resolution y", nv)) { cp.resY = static_cast<u32>(std::clamp(std::lround(nv), 16l, 16384l)); changed = true; }
-                if (extractJsonNumberField(pj, "samples", nv))      { cp.samples = static_cast<u32>(std::clamp(std::lround(nv), 1l, 65536l)); changed = true; }
+                if (extractJsonNumberField(pj, "resolution x", nv)) { cp.resX = static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)); changed = true; }
+                if (extractJsonNumberField(pj, "resolution y", nv)) { cp.resY = static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)); changed = true; }
+                if (extractJsonNumberField(pj, "samples", nv))      { cp.samples = static_cast<u32>(std::clamp<i64>(std::llround(nv), 1ll, static_cast<i64>(INT32_MAX))); changed = true; }
                 if (extractJsonStringField(pj, "renderer", sv))     { cp.usePathTracer = (toLowerCopy(sv).find("viewport") == std::string::npos); changed = true; }
                 if (extractJsonStringField(pj, "realtime", sv))     { cp.realtime = (toLowerCopy(sv) == "on"); changed = true; }
-                if (extractJsonStringField(pj, "environment", sv))  { cp.environment = sv; changed = true; }
-                if (extractJsonNumberField(pj, "fov", nv))          { cp.fovDeg = std::clamp(nv, 5.0, 160.0); changed = true; }
+                else if (extractJsonBoolField(pj, "realtime", bv))  { cp.realtime = bv; changed = true; }
+                if (extractJsonStringField(pj, "realtime during navigation", sv) || extractJsonStringField(pj, "navigation realtime", sv)) {
+                    cp.realtimeDuringNav = (toLowerCopy(sv) == "on"); changed = true;
+                } else if (extractJsonBoolField(pj, "realtime during navigation", bv) || extractJsonBoolField(pj, "navigation realtime", bv)) {
+                    cp.realtimeDuringNav = bv; changed = true;
+                }
+                if (extractJsonStringField(pj, "environment", sv))       { cp.environment = sv; changed = true; }
+                if (extractJsonStringField(pj, "environment image", sv)) { cp.envImagePath = sv; changed = true; }
+                if (extractJsonNumberField(pj, "fov", nv))               { cp.fovDeg = std::clamp(nv, 5.0, 160.0); changed = true; }
                 if (changed) scene.setCameraParams(id, cp, false);
             }
         } else if (kind == EntityKind::Light) {
             if (const auto* cur = scene.lightParams(id)) {
                 auto lp = *cur;
                 if (extractJsonNumberField(pj, "intensity", nv))    { lp.intensity = static_cast<f32>(std::max(0.0, nv / 100.0)); changed = true; }
-                if (extractJsonNumberField(pj, "angular size", nv)) { lp.radius = static_cast<f32>(std::max(0.0, nv)); changed = true; }
+                if (extractJsonNumberField(pj, "angular size", nv) || extractJsonNumberField(pj, "radius", nv)) {
+                    lp.radius = static_cast<f32>(std::max(0.0, nv)); changed = true;
+                }
+                if (extractJsonNumberField(pj, "temperature K", nv) || extractJsonNumberField(pj, "temperature k", nv) ||
+                    extractJsonNumberField(pj, "temperature", nv)) {
+                    lp.temperatureK = static_cast<f32>(std::clamp(nv, 1000.0, 40000.0));
+                    lp.color        = kelvinToLinearRgb(lp.temperatureK);
+                    changed = true;
+                }
                 if (extractJsonBoolField(pj, "point", bv))          { lp.kind = bv ? LightKind::Point : LightKind::Directional; changed = true; }
+                if (extractJsonBoolField(pj, "show helper", bv) || extractJsonBoolField(pj, "helper", bv)) {
+                    lp.showHelper = bv; changed = true;
+                }
                 if (changed) scene.setLightParams(id, lp, false);
             }
         } else if (kind == EntityKind::Plant) {
@@ -2681,7 +2709,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 << jsonEscapeStr(state->viewShadings[1]) << ","
                 << jsonEscapeStr(state->viewShadings[2]) << ","
                 << jsonEscapeStr(state->viewShadings[3]) << "]"
-                << ",\"mode\":" << jsonEscapeStr(state->selectionMode) << "}"
+                << ",\"mode\":" << jsonEscapeStr(state->selectionMode)
+                << ",\"navigationOwnedByAnimation\":" << (scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera()) ? "true" : "false") << "}"
                 << ",\"materials\":[";
             for (size_t i = 0; i < mats.size(); ++i) {
                 if (i > 0) oss << ",";
@@ -2703,7 +2732,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (!firstLight) oss << ",";
                     firstLight = false;
                     const Mat4d& wm = scene.worldTransforms()[i];
-                    const Vec3d dir = normalize(wm.transformVector({0.0, -1.0, 0.0}));
+                    const Vec3d dir = normalize(wm.transformVector({1.0, 0.0, 0.0}));
                     oss << "{\"hash\":" << jsonEscapeStr(scene.guids()[i].toHex())
                         << ",\"name\":" << jsonEscapeStr(scene.names()[i])
                         << ",\"color\":[" << lp->color.x << "," << lp->color.y << "," << lp->color.z << "]"
@@ -7566,6 +7595,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (const auto* c = CommandBus::getArg<std::string>(args, "coordinates")) {
                 const std::string lc = toLowerCopy(*c);
                 if (lc != "world" && lc != "object") return {false, "Invalid coordinates: " + *c};
+            }
+            const u32 targetViewIdx = newIndex ? *newIndex : state->activeViewIndex;
+            if (targetViewIdx == 0u && args.contains("camera") &&
+                scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera())) {
+                return {false, "Camera navigation is owned by animation"};
             }
 
             if (newIndex) {

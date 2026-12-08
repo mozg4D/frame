@@ -597,6 +597,11 @@ public:
     bool setVisibleBatchWithUndo(std::span<const std::pair<EntityId, bool>> changes);
     bool setEnabledBatchWithUndo(std::span<const std::pair<EntityId, bool>> changes);
     bool setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId);
+    bool replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u32 newMaterialId);
+    bool assignMaskedMaterialWithUndo(EntityId id,
+                                      u32 materialId,
+                                      std::span<const u32> faceIndices,
+                                      std::span<const u32> cellIndices);
     bool removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex);
     bool transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, EntityId dstId, bool copyMode);
     bool setPlantParamsAndNameWithUndo(EntityId id, const plants::PlantParams& p, std::string newName);
@@ -777,6 +782,7 @@ public:
     std::vector<EntityId> subtreeOf(EntityId root) const;
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
     bool                  isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const;
+    bool                  wouldReparentCreateTargetCycle(EntityId id, EntityId newParent) const;
     bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true, bool recordUndo = true);
     bool                  reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bool placeAfter, bool recordUndo = true);
     // Multi-root Objects Browser DnD (dropZone: -1=before target, 0=first child of target, +1=after target, 2=last root)
@@ -805,6 +811,9 @@ public:
     bool isIsolated() const { return isolated_; }
     bool isEntityIsolated(EntityId id) const { return isolated_ && isolatedEntityRaw_.contains(id.raw); }
     bool isSlotVisibleEffective(u32 denseSlot) const;
+    bool isSlotEnabledEffective(u32 denseSlot) const;
+    bool isCameraNavigationOwnedByAnimation(EntityId camId) const;
+    static Mat4d initialCubicProjectionForWorld(const Mat4d& world);
     bool toggleIsolateSelected();
     bool setIsolated(std::span<const EntityId> ids);
     void clearIsolate();
@@ -815,11 +824,16 @@ public:
     }
     u32  ensureDefaultMaterial();
     u32  addTextureAsset(TextureAssetRecord asset);
+    u32  deduplicateOrAddTextureAsset(TextureAssetRecord asset);
     u32  findTextureAssetByGuid(Guid128 guid) const;
+    bool isTextureReferencedLive(u32 assetIdx) const;
+    bool isTextureCardHidden(Guid128 guid) const { return hiddenTextureCards_.contains(guid); }
+    void setTextureCardHidden(Guid128 guid, bool hidden);
     u32  addMaterial(MaterialRecord mat);
     u32  addMaterialWithUndo(MaterialRecord mat);
     u32  duplicateMaterialWithUndo(u32 materialId);
     bool deleteMaterialWithUndo(u32 materialId);
+    bool deleteMaterialsBatchWithUndo(std::span<const u32> materialIds);
     u32  cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> meshes);
     u32  findIdenticalMaterial(u32 matId, bool includeDefault = true) const;
     u32  countMaterialUsers(u32 matId) const;
@@ -836,6 +850,7 @@ public:
     bool renameMaterialWithUndo(u32 materialId, std::string newName);
     bool setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx);
     bool clearMaterialMapWithUndo(u32 materialId, u32 mapSlot);
+    bool setMaterialMapChannelWithUndo(u32 materialId, u32 mapSlot, u8 channel);
     void updateMaterial(u32 materialId, const MaterialRecord& mat);
     void updateMaterialWithUndo(u32 materialId, const MaterialRecord& beforeMat, const MaterialRecord& afterMat);
     u32  findMaterialByGuid(Guid128 guid) const;
@@ -1087,6 +1102,7 @@ private:
     std::vector<TextureAssetRecord>               textureAssets_;
     std::unordered_map<Guid128, u32, Guid128Hash> materialGuidMap_;
     std::unordered_map<Guid128, u32, Guid128Hash> assetGuidMap_;
+    std::unordered_set<Guid128, Guid128Hash>      hiddenTextureCards_;
     u64                                           materialRevision_ = 1;
 
     // Ordered child adjacency is shared by hierarchy updates and occurrence collection.

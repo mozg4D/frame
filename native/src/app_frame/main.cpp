@@ -34,6 +34,7 @@
 #include "render/gpu_quad_patch.hpp"
 #include "render/gpu_spline_patch.hpp"
 #include "render/material_system.hpp"
+#include "render/mp4_video_writer.hpp"
 #include "render/visbuf_renderer.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
@@ -4115,10 +4116,7 @@ int main(int argc, char** argv) {
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (!ensureComponentTopology(owner, mIdx)) return;
         if (compSel.faces.empty()) { statusBanner = "Select polygon faces to paint"; return; }
-        const mesh_edit::ComponentSelection beforeSel = compSel;
-        CanonicalMesh before = assets.canonical[mIdx];
-        if (mesh_edit::assignMaterialToFaces(assets.canonical[mIdx], compSel.faces, matId)) {
-            commitMeshMutationWithUndo(mIdx, std::move(before), "Paint Face Material", beforeSel);
+        if (scene.assignMaskedMaterialWithUndo(owner, matId, compSel.faces, {})) {
             statusBanner = "Painted " + std::to_string(compSel.faces.size()) + " face(s) with " + scene.materials()[matId].name;
         }
     };
@@ -4547,7 +4545,7 @@ int main(int argc, char** argv) {
         statusBanner = "Updated " + paramsCopy.kind + " (" + paramsCopy.preset + " / " + paramsCopy.pose + ")";
     };
 
-    auto applyTextureFileToMaterial = [&](const std::filesystem::path& imgPath, u32 mapSlot, u32 requestedMatId, bool createIfDefault = true) -> u32 {
+    auto applyTextureFileToMaterial = [&](const std::filesystem::path& imgPath, u32 mapSlot, u32 requestedMatId, bool createIfDefault = true, bool assignSelectedOnSplit = true) -> u32 {
         if (mapSlot >= kMapSlotCount) mapSlot = kMapColor;
         std::ifstream f(imgPath, std::ios::binary | std::ios::ate);
         if (!f.is_open()) { statusBanner = "Failed to open texture image"; return kInvalidU32; }
@@ -4555,27 +4553,163 @@ int main(int argc, char** argv) {
         if (sz <= 0 || sz > 64 * 1024 * 1024) { statusBanner = "Invalid texture file size"; return kInvalidU32; }
         f.seekg(0, std::ios::beg);
         TextureAssetRecord rec{};
-        rec.uid  = Guid128{static_cast<u64>(Clock::nowMs() * 1e6), static_cast<u64>(scene.textureAssets().size() + 1u)};
+        rec.uid  = Guid128{};
         rec.path = imgPath.string();
         rec.encodedBytes.resize(static_cast<size_t>(sz));
         f.read(reinterpret_cast<char*>(rec.encodedBytes.data()), sz);
-        const u32 assetIdx = scene.addTextureAsset(std::move(rec));
 
+        // Detect RGBA alpha transparency on color maps & _orm/_arm packed textures!
+        bool colorHasAlpha = false;
+        if (mapSlot == kMapColor) {
+            render::DecodedImageRgba8 img{};
+            if (render::MaterialSystem::decodeImageBytes(rec.encodedBytes, img) && img.pixels.size() >= 4u) {
+                const size_t pxCount = img.pixels.size() / 4u;
+                const size_t step = std::max<size_t>(1u, pxCount / 16384u);
+                for (size_t i = 0; i < pxCount; i += step) {
+                    if (img.pixels[i * 4u + 3u] < 250u) { colorHasAlpha = true; break; }
+                }
+            }
+        }
+        std::string lowerStem = imgPath.stem().string();
+        for (char& ch : lowerStem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const bool isOrmFile = (lowerStem.ends_with("_orm") || lowerStem.ends_with("-orm") ||
+                                lowerStem.ends_with("_arm") || lowerStem.ends_with("-arm") ||
+                                lowerStem.find("_orm_") != std::string::npos || lowerStem.find("_arm_") != std::string::npos);
+
+        const u32 assetIdx = scene.deduplicateOrAddTextureAsset(std::move(rec));
         if (scene.materials().empty()) cmdBus.dispatch("material.create");
+
+        const u32 startDepth = scene.undoDepth();
         u32 matId = std::min(requestedMatId, static_cast<u32>(scene.materials().size()) - 1u);
-        if (createIfDefault && matId == 0 && scene.materials()[0].name == "Default") {
+        const bool wasDefault = scene.isDefaultMaterial(matId);
+        if (createIfDefault && wasDefault) {
             MaterialRecord cloned = scene.materials()[0];
             cloned.uid  = Guid128{};
             cloned.name = imgPath.stem().string();
+            if (mapSlot == kMapColor) { cloned.h = 0.0; cloned.s = 0.0; cloned.l = 100.0; }
             matId = scene.addMaterialWithUndo(std::move(cloned));
             editorUi.setActiveMaterialIndex(matId);
+            if (assignSelectedOnSplit) {
+                const auto selEnts = scene.selectedEntities();
+                if (!selEnts.empty()) scene.setEntityMaterialWithUndo(selEnts, matId);
+            }
         }
-        scene.setMaterialMapAssetWithUndo(matId, mapSlot, assetIdx);
+
+        if (isOrmFile && (mapSlot == kMapRough || mapSlot == kMapMetal || mapSlot == kMapAo || mapSlot == kMapMetalRough)) {
+            const MaterialRecord before = scene.materials()[matId];
+            MaterialRecord after = before;
+            const Guid128 aGuid = scene.textureAssets()[assetIdx].uid;
+            bool hasUvForMat = false;
+            for (u32 si = 0; si < scene.count() && !hasUvForMat; ++si) {
+                const u32 mi = scene.meshIndices()[si];
+                if (mi < assets.canonical.size() && assets.canonical[mi].hasAuthoredUv && !assets.canonical[mi].uvs.empty()) {
+                    if (scene.effectiveMaterialId(scene.entityIds()[si]) == matId) hasUvForMat = true;
+                }
+            }
+            if (hasUvForMat) { after.mapAssets[kMapAo] = assetIdx; after.mapGuids[kMapAo] = aGuid; after.aoChannel = 0u; }
+            after.mapAssets[kMapRough]      = assetIdx; after.mapGuids[kMapRough] = aGuid; after.roughChannel = 1u;
+            after.mapAssets[kMapMetal]      = assetIdx; after.mapGuids[kMapMetal] = aGuid; after.metalChannel = 2u;
+            after.mapAssets[kMapMetalRough] = kInvalidU32; after.mapGuids[kMapMetalRough] = Guid128{};
+            scene.updateMaterialWithUndo(matId, before, after);
+        } else {
+            scene.setMaterialMapAssetWithUndo(matId, mapSlot, assetIdx);
+            if (mapSlot == kMapColor && colorHasAlpha && matId < scene.materials().size()) {
+                const MaterialRecord before = scene.materials()[matId];
+                MaterialRecord after = before;
+                after.mapAssets[kMapOpacity] = assetIdx;
+                after.mapGuids[kMapOpacity]  = scene.textureAssets()[assetIdx].uid;
+                after.opacityChannel         = 3u;
+                after.alphaMode              = 0u;
+                scene.updateMaterialWithUndo(matId, before, after);
+            }
+        }
+        scene.coalesceUndoEntriesSince(startDepth, "Assign Texture");
         materials.syncFromScene(scene, imgPath.parent_path());
         static const char* kSlotNames[8] = {"Color", "Opacity", "Emission", "MetalRough", "Rough", "Metal", "Normal", "AO"};
         statusBanner = std::string("Loaded ") + kSlotNames[mapSlot] + " map: " + imgPath.filename().string();
         return matId;
     };
+
+    // Live non-destructive 3D Cubic UV Projection updater (GPU in-place, never moves 3D object, 1 atomic Undo!)
+    auto applyUvProjectionLiveOrUndo = [&](EntityId ent, bool beforeHad, const Mat4d& beforeMat, bool afterHad, const Mat4d& afterMat, bool recordUndo) {
+        if (!ent.isValid() || !scene.isAlive(ent)) return;
+        const u32 sl = scene.toDense(ent);
+        const u32 mi = scene.meshIndices()[sl];
+        auto setProjNow = [&](EntityId targetE, bool had, const Mat4d& mat) {
+            if (!targetE.isValid() || !scene.isAlive(targetE)) return;
+            const u32 tsl = scene.toDense(targetE);
+            const u32 tmi = scene.meshIndices()[tsl];
+            if (tmi < assets.canonical.size()) {
+                assets.canonical[tmi].hasCustomUvProjection = had;
+                assets.canonical[tmi].uvProjectionMatrix    = mat;
+                if (tmi < assets.meshlets.size()) {
+                    assets.meshlets[tmi].hasCustomUvProjection = had;
+                    assets.meshlets[tmi].uvProjectionMatrix    = mat;
+                }
+                renderer.updateMeshUvProjectionInPlace(tmi, had, mat);
+            }
+            if (const auto* sp = scene.splinePatchParams(targetE)) {
+                SplinePatchParams next = *sp;
+                next.hasCustomUvProjection = had;
+                next.uvProjectionMatrix    = mat;
+                scene.setSplinePatchParams(targetE, next, false);
+            }
+            pathTracer.resetAccumulation();
+        };
+        setProjNow(ent, afterHad, afterMat);
+        if (recordUndo) {
+            const Guid128 g = scene.guids()[sl];
+            HistoryCustomOp cop{};
+            cop.approxBytes = sizeof(Mat4d) * 2u + 64u;
+            cop.undoFn = [&scene, &assets, &renderer, &pathTracer, g, beforeHad, beforeMat]() {
+                if (EntityId e = scene.findByGuid(g); e.isValid() && scene.isAlive(e)) {
+                    const u32 esl = scene.toDense(e);
+                    const u32 emi = scene.meshIndices()[esl];
+                    if (emi < assets.canonical.size()) {
+                        assets.canonical[emi].hasCustomUvProjection = beforeHad;
+                        assets.canonical[emi].uvProjectionMatrix    = beforeMat;
+                        if (emi < assets.meshlets.size()) {
+                            assets.meshlets[emi].hasCustomUvProjection = beforeHad;
+                            assets.meshlets[emi].uvProjectionMatrix    = beforeMat;
+                        }
+                        renderer.updateMeshUvProjectionInPlace(emi, beforeHad, beforeMat);
+                    }
+                    if (const auto* sp = scene.splinePatchParams(e)) {
+                        SplinePatchParams next = *sp;
+                        next.hasCustomUvProjection = beforeHad;
+                        next.uvProjectionMatrix    = beforeMat;
+                        scene.setSplinePatchParams(e, next, false);
+                    }
+                    pathTracer.resetAccumulation();
+                }
+            };
+            cop.redoFn = [&scene, &assets, &renderer, &pathTracer, g, afterHad, afterMat]() {
+                if (EntityId e = scene.findByGuid(g); e.isValid() && scene.isAlive(e)) {
+                    const u32 esl = scene.toDense(e);
+                    const u32 emi = scene.meshIndices()[esl];
+                    if (emi < assets.canonical.size()) {
+                        assets.canonical[emi].hasCustomUvProjection = afterHad;
+                        assets.canonical[emi].uvProjectionMatrix    = afterMat;
+                        if (emi < assets.meshlets.size()) {
+                            assets.meshlets[emi].hasCustomUvProjection = afterHad;
+                            assets.meshlets[emi].uvProjectionMatrix    = afterMat;
+                        }
+                        renderer.updateMeshUvProjectionInPlace(emi, afterHad, afterMat);
+                    }
+                    if (const auto* sp = scene.splinePatchParams(e)) {
+                        SplinePatchParams next = *sp;
+                        next.hasCustomUvProjection = afterHad;
+                        next.uvProjectionMatrix    = afterMat;
+                        scene.setSplinePatchParams(e, next, false);
+                    }
+                    pathTracer.resetAccumulation();
+                }
+            };
+            scene.commitHistory(HistoryEntry{"Edit UV Projection", {std::move(cop)}});
+        }
+        (void)mi;
+    };
+    bool uvProjDragBeforeHad = false;
 
     auto loadMaterialTexture = [&](u32 mapSlot) {
         std::filesystem::path imgPath;
@@ -4661,13 +4795,7 @@ int main(int argc, char** argv) {
     };
 
     auto syncEnabledCameraOnDocumentLoad = [&]() {
-        EntityId enabledCam = EntityId::invalid();
-        for (u32 si = 0; si < scene.count(); ++si) {
-            if (scene.kinds()[si] == EntityKind::Camera && (scene.flags()[si] & kEntityEnabled) != 0u) {
-                enabledCam = scene.entityIds()[si];
-                break;
-            }
-        }
+        const EntityId enabledCam = scene.firstEnabledCamera();
         if (enabledCam.isValid()) {
             activeCameraEntity = enabledCam;
             lookThroughCamera  = true;
@@ -4678,6 +4806,41 @@ int main(int argc, char** argv) {
         }
     };
     u64 lastCameraSyncDocGen = scene.documentGeneration();
+    bool lastActiveCamLiveRt = false;
+    EntityId lastActiveCamRtEnt = EntityId::invalid();
+
+    auto promoteSolidToRender = [](render::ShadingMode m) -> render::ShadingMode {
+        if (m == render::ShadingMode::Solid)         return render::ShadingMode::Render;
+        if (m == render::ShadingMode::SolidWire)     return render::ShadingMode::RenderWire;
+        if (m == render::ShadingMode::SolidIsoparms) return render::ShadingMode::RenderIsoparms;
+        return m;
+    };
+    auto demoteRenderToSolid = [](render::ShadingMode m) -> render::ShadingMode {
+        if (m == render::ShadingMode::Render)         return render::ShadingMode::Solid;
+        if (m == render::ShadingMode::RenderWire)     return render::ShadingMode::SolidWire;
+        if (m == render::ShadingMode::RenderIsoparms) return render::ShadingMode::SolidIsoparms;
+        return m;
+    };
+    auto syncActiveCameraContinuously = [&]() {
+        const EntityId enabledCam = scene.firstEnabledCamera();
+        if (enabledCam != activeCameraEntity) {
+            activeCameraEntity = enabledCam;
+            lookThroughCamera  = enabledCam.isValid();
+            if (enabledCam.isValid()) {
+                syncViewportFromCameraEntity(enabledCam, panes[0].cam);
+            } else {
+                panes[0].cam.setRollRad(0.0);
+            }
+        }
+        const CameraParams* cp = (enabledCam.isValid() && scene.isAlive(enabledCam)) ? scene.cameraParams(enabledCam) : nullptr;
+        const bool wantLiveRt = (cp != nullptr && cp->usePathTracer && cp->realtime && pathTracer.isSupported());
+        if (enabledCam == lastActiveCamRtEnt && wantLiveRt != lastActiveCamLiveRt) {
+            panes[0].shadingMode = wantLiveRt ? promoteSolidToRender(panes[0].shadingMode)
+                                              : demoteRenderToSolid(panes[0].shadingMode);
+        }
+        lastActiveCamRtEnt  = enabledCam;
+        lastActiveCamLiveRt = wantLiveRt;
+    };
 
     // P1-19: Sync renderer environment dome from authoritative CameraParams (honoring Undo/Redo, Load & New!)
     auto syncEnvironmentFromActiveCamera = [&]() {
@@ -4873,7 +5036,22 @@ int main(int argc, char** argv) {
         return f.good();
     };
 
-    // Multi-frame full-sample Camera offline renderer (accumulates full cp.samples across frames!)
+    // Multi-frame full-sample Camera offline renderer (isolated viewport ID, unbounded samples, live cancel + 2x SSAA Viewport mode!)
+    bool exportCancelRequested = false;
+    u8   activeExportKind      = 0u;
+    u32  activeExportPct       = 0u;
+
+    auto pumpExportCancelEvents = [&]() -> bool {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { exportCancelRequested = true; PostQuitMessage(static_cast<int>(msg.wParam)); break; }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) exportCancelRequested = true;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return !exportCancelRequested;
+    };
+
     auto renderCameraFrameSync = [&](EntityId camEnt,
                                      u32 rw,
                                      u32 rh,
@@ -4881,53 +5059,95 @@ int main(int argc, char** argv) {
                                      u32 instCount,
                                      render::PathTracerDenoiser denoiserPref,
                                      gpu::DlssQuality dlssQualPref,
-                                     std::vector<u8>& outRgba) -> bool {
-        if (!camEnt.isValid() || !scene.isAlive(camEnt)) return false;
+                                     std::vector<u8>& outRgba,
+                                     const std::function<void(u32, u32)>& progressFn = {}) -> bool {
+        if (!camEnt.isValid() || !scene.isAlive(camEnt) || rw < 8u || rh < 8u) return false;
         ViewportCamera renderCam{};
         if (!syncViewportFromCameraEntity(camEnt, renderCam)) return false;
         renderCam.updateMatrices(static_cast<f32>(rw) / static_cast<f32>(rh), scene.gpuOrigin());
         dx12.waitIdle();
-        render::ViewportTargets offTargets;
-        offTargets.resize(dx12, rw, rh);
 
+        constexpr u32 kOfflinePtViewportId = 0x70000000u;
         const bool doDxr = cp.usePathTracer && pathTracer.isSupported() && instCount > 0u;
-        const u32 targetSamples = std::clamp(cp.samples, 1u, 4096u);
-        const u32 batchSpp = doDxr ? std::min(targetSamples, 8u) : 1u;
+        // Viewport renderer uses 2x SSAA downsample when within 4K scratch budget (matching HTML OP-14.05!).
+        const u32 ssaaScale = (!doDxr && rw <= 4096u && rh <= 4096u) ? 2u : 1u;
+        const u32 targetW   = rw * ssaaScale;
+        const u32 targetH   = rh * ssaaScale;
+
+        render::ViewportTargets offTargets;
+        offTargets.resize(dx12, targetW, targetH);
+
+        const u32 targetSamples = std::max<u32>(cp.samples, 1u);
+        const u32 batchSpp = doDxr ? std::min<u32>(targetSamples, 8u) : 1u;
         const u32 batches  = doDxr ? ((targetSamples + batchSpp - 1u) / batchSpp) : 1u;
         if (doDxr) {
             if (dxrBlasDirty) syncDxrBlas();
-            pathTracer.resetAccumulation();
+            pathTracer.freeViewport(kOfflinePtViewportId);
         }
 
+        bool cancelled = false;
+        u32 doneSpp = 0u;
         for (u32 b = 0; b < batches; ++b) {
-            const u32 remaining = targetSamples - b * batchSpp;
+            if (!pumpExportCancelEvents()) { cancelled = true; break; }
+            const u32 remaining = targetSamples - doneSpp;
             const u32 curSpp = std::min(batchSpp, remaining);
             auto* rcmd = dx12.beginFrameCommands(0u);
             renderer.renderViewport(rcmd, 0u, offTargets, nullptr, renderCam, scene.gpuOrigin(),
                                     instCount,
                                     doDxr ? render::ShadingMode::Render : render::ShadingMode::Solid,
-                                    true, rw / 2, rh / 2, static_cast<f32>(Clock::nowSeconds()),
+                                    true, targetW / 2, targetH / 2, static_cast<f32>(Clock::nowSeconds()),
                                     false, &materials, doDxr, false);
             if (doDxr) {
                 render::PathTracerSettings ptCfg{};
-                ptCfg.denoiser     = (targetSamples > 16u) ? render::PathTracerDenoiser::Progressive : denoiserPref;
-                ptCfg.dlssQuality  = dlssQualPref;
-                ptCfg.sppPerFrame  = curSpp;
-                ptCfg.maxBounces   = 6u;
-                ptCfg.enableGround = false;
-                ptCfg.showGrid     = false;
-                ptCfg.enableAtrous = (targetSamples <= 16u);
-                ptCfg.envRevision  = materials.envRevision();
-                if (!pathTracer.render(rcmd, 0u, offTargets, renderer, scene, renderCam, ptCfg, 1u)) {
+                ptCfg.denoiser        = (targetSamples > 16u) ? render::PathTracerDenoiser::Progressive : denoiserPref;
+                ptCfg.dlssQuality     = dlssQualPref;
+                ptCfg.sppPerFrame     = curSpp;
+                ptCfg.maxAccumSamples = targetSamples;
+                ptCfg.maxBounces      = 6u;
+                ptCfg.enableGround    = false;
+                ptCfg.showGrid        = false;
+                ptCfg.enableAtrous    = (targetSamples <= 16u);
+                ptCfg.envRevision     = materials.envRevision();
+                if (!pathTracer.render(rcmd, 0u, offTargets, renderer, scene, renderCam, ptCfg, kOfflinePtViewportId)) {
                     const float clearBg[4] = {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 1.0f};
                     rcmd->ClearRenderTargetView(dx12.rtvHeap().cpu(offTargets.colorTex.rtvIndex), clearBg, 0, nullptr);
                 }
             }
             dx12.submitFrameCommands(0u);
             dx12.waitIdle();
+            doneSpp += curSpp;
+            if (progressFn) progressFn(doneSpp, targetSamples);
         }
-        outRgba = renderer.readbackColorRgbaSync(offTargets);
+        if (doDxr) pathTracer.freeViewport(kOfflinePtViewportId);
+        if (cancelled) {
+            offTargets.destroy(dx12);
+            return false;
+        }
+        std::vector<u8> rawRgba = renderer.readbackColorRgbaSync(offTargets);
         offTargets.destroy(dx12);
+        if (rawRgba.size() < static_cast<size_t>(targetW) * targetH * 4u) return false;
+        if (ssaaScale == 2u) {
+            outRgba.resize(static_cast<size_t>(rw) * rh * 4u);
+            for (u32 y = 0; y < rh; ++y) {
+                for (u32 x = 0; x < rw; ++x) {
+                    u32 acc[4] = {0, 0, 0, 0};
+                    for (u32 dy = 0; dy < 2u; ++dy) {
+                        for (u32 dx = 0; dx < 2u; ++dx) {
+                            const size_t si = (static_cast<size_t>(y * 2u + dy) * targetW + (x * 2u + dx)) * 4u;
+                            acc[0] += rawRgba[si + 0]; acc[1] += rawRgba[si + 1];
+                            acc[2] += rawRgba[si + 2]; acc[3] += rawRgba[si + 3];
+                        }
+                    }
+                    const size_t di = (static_cast<size_t>(y) * rw + x) * 4u;
+                    outRgba[di + 0] = static_cast<u8>((acc[0] + 2u) >> 2u);
+                    outRgba[di + 1] = static_cast<u8>((acc[1] + 2u) >> 2u);
+                    outRgba[di + 2] = static_cast<u8>((acc[2] + 2u) >> 2u);
+                    outRgba[di + 3] = static_cast<u8>((acc[3] + 2u) >> 2u);
+                }
+            }
+        } else {
+            outRgba = std::move(rawRgba);
+        }
         return outRgba.size() >= static_cast<size_t>(rw) * rh * 4u;
     };
 
@@ -5593,6 +5813,10 @@ int main(int argc, char** argv) {
             }
             ViewportCamera& targetCam = activeDw ? activeDw->panes[activeDw->activePaneIdx].cam : panes[activePaneIdx].cam;
             if (const auto* camStr = editor::CommandBus::getArg<std::string>(args, "camera"); camStr && !camStr->empty()) {
+                if (!activeDw && activePaneIdx == 0u &&
+                    scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera())) {
+                    return {false, "Camera navigation is owned by animation"};
+                }
                 std::vector<f64> nums;
                 const char* p = camStr->c_str();
                 const char* end = p + camStr->size();
@@ -5616,6 +5840,25 @@ int main(int argc, char** argv) {
             if (const auto* sn = editor::CommandBus::getArg<bool>(args, "snap")) gizmo.setSnapEnabled(*sn);
             if (const auto* qn = editor::CommandBus::getArg<bool>(args, "quantize")) gizmo.setQuantizeEnabled(*qn);
             if (const auto* pv = editor::CommandBus::getArg<bool>(args, "pivot")) gizmo.setPivotEdit(*pv);
+            if (const auto* uv = editor::CommandBus::getArg<bool>(args, "uv")) {
+                if (!(*uv)) {
+                    uvProjectionMode   = false;
+                    uvProjectionTarget = EntityId::invalid();
+                } else {
+                    const EntityId sel = scene.selectedEntity();
+                    if (sel.isValid() && scene.isAlive(sel)) {
+                        const u32 sl = scene.toDense(sel);
+                        const u32 mi = scene.meshIndices()[sl];
+                        const bool isSp = (scene.kinds()[sl] == EntityKind::SplinePatch);
+                        const bool hasAuth = (mi < assets.canonical.size() && assets.canonical[mi].hasAuthoredUv);
+                        if ((mi < assets.canonical.size() && !hasAuth) || isSp) {
+                            uvProjectionMode   = true;
+                            uvProjectionTarget = sel;
+                            editMode           = mesh_edit::EditMode::Object;
+                        }
+                    }
+                }
+            }
             if (const auto* foc = editor::CommandBus::getArg<std::string>(args, "focus"); foc && !foc->empty()) {
                 EntityId target = EntityId::invalid();
                 if (auto g = Guid128::fromHex(*foc)) target = scene.findByGuid(*g);
@@ -5681,25 +5924,6 @@ int main(int argc, char** argv) {
             }
             camJson += "]}";
             return {true, camJson};
-        });
-    cmdBus.registerCommand({"render.start", "Switch active viewport to DXR Path Tracer Render mode", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            setActiveViewportShading(render::ShadingMode::Render);
-            return {true, "{\"running\":true,\"mode\":\"render\"}"};
-        });
-    cmdBus.registerCommand({"render.stop", "Exit DXR Path Tracer Render mode back to Solid viewport", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            setActiveViewportShading(render::ShadingMode::SolidIsoparms);
-            return {true, "{\"running\":false,\"mode\":\"solid\"}"};
-        });
-    cmdBus.registerCommand({"render.inspect", "Inspect live DX12 VisBuf/DXR and Streamline DLSS-RR/SR/Reflex state", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            const bool isRender = render::isRenderShadingMode(activeViewportShadingRef());
-            const auto& caps = streamline.caps();
-            return {true, "{\"running\":" + std::string(isRender ? "true" : "false") +
-                          ",\"dlssRR\":" + std::string(caps.dlssRRSupported ? "true" : "false") +
-                          ",\"dlssSR\":" + std::string(caps.dlssSupported ? "true" : "false") +
-                          ",\"reflex\":" + std::string(caps.reflexSupported ? "true" : "false") + "}"};
         });
 
     struct DetachedToolWindow {
@@ -5810,15 +6034,35 @@ int main(int argc, char** argv) {
             headlessUvWindowOpen = true;
             return true;
         }
+        auto computeUvWindowTitle = [&]() -> std::wstring {
+            EntityId tgt = editorUi.uvViewerTarget();
+            if (!tgt.isValid() || !scene.isAlive(tgt)) tgt = scene.selectedEntity();
+            if (tgt.isValid() && scene.isAlive(tgt)) {
+                const std::string& nm = scene.names()[scene.toDense(tgt)];
+                if (!nm.empty()) {
+                    const int wlen = MultiByteToWideChar(CP_UTF8, 0, nm.c_str(), static_cast<int>(nm.size()), nullptr, 0);
+                    if (wlen > 0) {
+                        std::wstring wnm(static_cast<size_t>(wlen), L'\0');
+                        MultiByteToWideChar(CP_UTF8, 0, nm.c_str(), static_cast<int>(nm.size()), wnm.data(), wlen);
+                        return wnm + L" \u00B7 UV \u00B7 Frame";
+                    }
+                }
+            }
+            return L"UV \u00B7 Frame";
+        };
         for (auto& tw : detachedToolWindows) {
             if (tw.kind == kind && tw.win && tw.win->isOpen()) {
+                if (kind == ui::StandaloneToolKind::UvEditor) {
+                    const std::wstring ut = computeUvWindowTitle();
+                    SetWindowTextW(tw.win->hwnd(), ut.c_str());
+                }
                 SetForegroundWindow(tw.win->hwnd());
                 return true;
             }
         }
         const std::wstring title =
             (kind == ui::StandaloneToolKind::Doc)          ? L"Scene Documentation \u00B7 Frame"
-          : (kind == ui::StandaloneToolKind::UvEditor)     ? L"UV \u00B7 Frame"
+          : (kind == ui::StandaloneToolKind::UvEditor)     ? computeUvWindowTitle()
           : (kind == ui::StandaloneToolKind::SceneControl) ? L"Scene Control | Frame"
                                                            : L"Help | Frame";
         const u32 twW = (kind == ui::StandaloneToolKind::SceneControl) ? 400u
@@ -6210,15 +6454,21 @@ int main(int argc, char** argv) {
                 aiLastRenderDxr ? "Path tracer" : "Viewport", static_cast<u32>(scene.savedShadingMode()));
             return {true, buf};
         });
-    cmdBus.registerCommand({"render.export", "Render current frame or sequence synchronously and return PNG bytes/metadata",
+    cmdBus.registerCommand({"render.export", "Render current frame or sequence synchronously and return PNG/MP4 bytes/metadata",
         {{"kind", editor::ArgType::String, true}, {"start", editor::ArgType::Int, false},
          {"end", editor::ArgType::Int, false}, {"download", editor::ArgType::Bool, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             const std::string& k = *editor::CommandBus::getArg<std::string>(args, "kind");
-            if (k != "image" && k != "png" && k != "video" && k != "sequence") {
+            if (k != "view" && k != "image" && k != "png" && k != "video" && k != "sequence") {
                 return {false, "Invalid render.export kind: " + k};
             }
-            if (!renderAiOffscreenSync(0u, 0u, 0u, true)) {
+            u32 reqW = 0u, reqH = 0u;
+            if (k == "view") {
+                const Vec4f r0 = panes[0].rectPx;
+                reqW = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.z - r0.x)), 8u, 8192u);
+                reqH = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.w - r0.y)), 8u, 8192u);
+            }
+            if (!renderAiOffscreenSync(reqW, reqH, 0u, true)) {
                 return {false, "Render readback failed"};
             }
             std::error_code ec;
@@ -7014,7 +7264,15 @@ int main(int argc, char** argv) {
             case 'L': gizmo.onPivotKeyDown(Clock::nowSeconds()); break;
             case 'Q': gizmo.toggleQuantize(); statusBanner = gizmo.quantizeEnabled() ? "Quantize (Q) ON" : "Quantize OFF"; break;
             case 'S': gizmo.toggleSnap();     statusBanner = gizmo.snapEnabled() ? "Vertex/Grid Snap (S) ON" : "Snap OFF"; break;
-            case 'Z': if (kin.keyPressedBareZ) frameSelectionOrScene(scene, targetCam); break;
+            case 'Z':
+                if (kin.keyPressedBareZ &&
+                    !(isMainWindow && activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
+                    frameSelectionOrScene(scene, targetCam);
+                    if (isMainWindow && activePaneIdx == 0u && lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
+                        syncCameraEntityFromViewport(activeCameraEntity, targetCam, false);
+                    }
+                }
+                break;
             case 'V':
                 if (meshLineCutActive || splineLineCutActive) {
                     meshLineCutVisibleOnly = !meshLineCutVisibleOnly;
@@ -7060,11 +7318,18 @@ int main(int argc, char** argv) {
             case VK_DELETE:
                 if (isMainWindow && editorUi.isHoveringCurves(kin.mouseX, kin.mouseY)) break;
                 if (isMainWindow && editorUi.isHoveringMaterials(kin.mouseX, kin.mouseY)) {
-                    const u32 mi = editorUi.activeMaterialIndex();
-                    if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) {
-                        scene.deleteMaterialWithUndo(mi);
+                    std::vector<u32> delIds;
+                    for (u32 sm : editorUi.selectedMaterials()) {
+                        if (sm < scene.materials().size() && !scene.isDefaultMaterial(sm)) delIds.push_back(sm);
+                    }
+                    if (delIds.empty()) {
+                        const u32 mi = editorUi.activeMaterialIndex();
+                        if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) delIds.push_back(mi);
+                    }
+                    if (scene.deleteMaterialsBatchWithUndo(delIds)) {
+                        editorUi.setSelectedMaterials({});
                         if (editorUi.activeMaterialIndex() >= scene.materials().size()) editorUi.setActiveMaterialIndex(0u);
-                        statusBanner = "Deleted material";
+                        statusBanner = delIds.size() > 1u ? ("Deleted " + std::to_string(delIds.size()) + " materials") : "Deleted material";
                     }
                     break;
                 }
@@ -7248,6 +7513,10 @@ int main(int argc, char** argv) {
                         compTopoDirty  = true;
                     }
                     gizmoOwnerWindowId = 0u;
+                } else if (gizmo.isUvProjectionDragging()) {
+                    const Mat4d origP = gizmo.cancelUvProjectionDrag();
+                    applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
+                    gizmoOwnerWindowId = 0u;
                 } else if (gizmo.isDragging()) {
                     gizmo.cancelDrag(scene);
                     gizmoOwnerWindowId = 0u;
@@ -7319,7 +7588,11 @@ int main(int argc, char** argv) {
                             gpuMeshesDirty = true;
                             compTopoDirty  = true;
                         }
-                    } else if (gizmo.isDragging()) {
+                    } else if (gizmo.isUvProjectionDragging()) {
+                    const Mat4d origP = gizmo.cancelUvProjectionDrag();
+                    applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
+                    gizmoOwnerWindowId = 0u;
+                } else if (gizmo.isDragging()) {
                         gizmo.cancelDrag(scene);
                     }
                     gizmoOwnerWindowId = 0u;
@@ -7423,6 +7696,10 @@ int main(int argc, char** argv) {
                         gpuMeshesDirty = true;
                         compTopoDirty  = true;
                     }
+                } else if (gizmo.isUvProjectionDragging()) {
+                    const Mat4d origP = gizmo.cancelUvProjectionDrag();
+                    applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
+                    gizmoOwnerWindowId = 0u;
                 } else if (gizmo.isDragging()) {
                     gizmo.cancelDrag(scene);
                 }
@@ -7461,12 +7738,114 @@ int main(int argc, char** argv) {
         }
 
         if (!mainMin) {
-        // Handle Drag-and-Drop files onto the Win32 window: show Open / Merge choice menu at drop point!
+        // Handle Drag-and-Drop files onto the Win32 window:
+        // Route image files directly to map slots / Textures tab / Browser row / Viewport / Camera HDRI!
         if (!in.droppedFiles.empty() && !benchmarkMode) {
-            pendingDroppedFiles = in.droppedFiles;
+            auto isImageExt = [](const std::string& ext) {
+                return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
+                       ext == ".bmp" || ext == ".tga" || ext == ".tif" || ext == ".tiff" || ext == ".hdr";
+            };
+            bool allImages = true;
+            for (const auto& fp : in.droppedFiles) {
+                if (!isImageExt(lowerExtension(fp))) { allImages = false; break; }
+            }
             const f32 dropX = (in.dropPosX > 0.0f || in.dropPosY > 0.0f) ? in.dropPosX : (static_cast<f32>(mainWin.width()) * 0.5f);
             const f32 dropY = (in.dropPosX > 0.0f || in.dropPosY > 0.0f) ? in.dropPosY : (static_cast<f32>(mainWin.height()) * 0.5f);
-            editorUi.openDropFilesMenu(dropX, dropY);
+            if (allImages) {
+                const auto& imgPath = in.droppedFiles[0];
+                const std::string ext = lowerExtension(imgPath);
+                bool handled = false;
+                if (editorUi.activeTab() == ui::PanelTab::MatEditor) {
+                    const auto& slotRects = editorUi.lastMatTexSlotRectsPx();
+                    for (u32 s = 0; s < 8u; ++s) {
+                        const Vec4f& r = slotRects[s];
+                        if (dropX >= r.x && dropX <= r.z && dropY >= r.y && dropY <= r.w) {
+                            applyTextureFileToMaterial(imgPath, s, editorUi.activeMaterialIndex(), true, true);
+                            editorUi.showToast(statusBanner);
+                            handled = true;
+                            break;
+                        }
+                    }
+                }
+                if (!handled && editorUi.activeTab() == ui::PanelTab::Textures) {
+                    const Vec4f pr = editorUi.lastPanelsRectPx();
+                    if (dropX >= pr.x && dropX <= pr.z && dropY >= pr.y && dropY <= pr.w) {
+                        for (const auto& ip : in.droppedFiles) {
+                            std::ifstream tf(ip, std::ios::binary | std::ios::ate);
+                            if (!tf) continue;
+                            const std::streamsize sz = tf.tellg();
+                            if (sz <= 0 || sz > 64 * 1024 * 1024) continue;
+                            tf.seekg(0, std::ios::beg);
+                            TextureAssetRecord rec{};
+                            rec.path = ip.string();
+                            rec.encodedBytes.resize(static_cast<size_t>(sz));
+                            tf.read(reinterpret_cast<char*>(rec.encodedBytes.data()), sz);
+                            scene.deduplicateOrAddTextureAsset(std::move(rec));
+                        }
+                        materials.syncFromScene(scene, imgPath.parent_path());
+                        statusBanner = "Imported texture(s) into Textures library";
+                        editorUi.showToast(statusBanner);
+                        handled = true;
+                    }
+                }
+                if (!handled) {
+                    const EntityId rowEnt = editorUi.browserRowEntityAtPx(scene, dropX, dropY);
+                    if (rowEnt.isValid() && scene.isAlive(rowEnt)) {
+                        if (scene.kinds()[scene.toDense(rowEnt)] == EntityKind::Camera && materials.loadEnvironmentImage(imgPath)) {
+                            if (const auto* cp = scene.cameraParams(rowEnt)) {
+                                CameraParams next = *cp; next.environment = "image"; next.envImagePath = imgPath.string();
+                                scene.setCameraParams(rowEnt, next, true);
+                            }
+                            pathTracer.resetAccumulation();
+                            statusBanner = "Loaded Camera environment: " + imgPath.filename().string();
+                        } else {
+                            const u32 curMat = scene.effectiveMaterialId(rowEnt);
+                            const u32 matId = applyTextureFileToMaterial(imgPath, kMapColor, (curMat != kInvalidU32) ? curMat : 0u, true, false);
+                            if (matId != kInvalidU32) {
+                                scene.setEntityMaterialWithUndo({&rowEnt, 1}, matId);
+                                statusBanner = "Applied texture to " + scene.names()[scene.toDense(rowEnt)];
+                            }
+                        }
+                        editorUi.showToast(statusBanner);
+                        handled = true;
+                    }
+                }
+                if (!handled) {
+                    const Vec4f vpR = editorUi.viewportRectPx(mainWin.width(), mainWin.height(), uiState.effUiScale, hideUi);
+                    if (dropX >= vpR.x && dropX <= vpR.z && dropY >= vpR.y && dropY <= vpR.w) {
+                        const auto& pk = renderer.lastPick();
+                        if (ext == ".hdr" && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
+                            if (materials.loadEnvironmentImage(imgPath)) {
+                                if (const auto* cp = scene.cameraParams(activeCameraEntity)) {
+                                    CameraParams next = *cp; next.environment = "image"; next.envImagePath = imgPath.string();
+                                    scene.setCameraParams(activeCameraEntity, next, true);
+                                }
+                                pathTracer.resetAccumulation();
+                                statusBanner = "Loaded HDRI environment: " + imgPath.filename().string();
+                                editorUi.showToast(statusBanner);
+                                handled = true;
+                            }
+                        } else if (pk.hitValid != 0u && scene.isAlive(EntityId{pk.entityRaw})) {
+                            const EntityId hitId{pk.entityRaw};
+                            const u32 curMat = scene.effectiveMaterialId(hitId);
+                            const u32 matId = applyTextureFileToMaterial(imgPath, kMapColor, (curMat != kInvalidU32) ? curMat : 0u, true, false);
+                            if (matId != kInvalidU32) {
+                                scene.setEntityMaterialWithUndo({&hitId, 1}, matId);
+                                statusBanner = "Applied texture to " + scene.names()[scene.toDense(hitId)];
+                                editorUi.showToast(statusBanner);
+                                handled = true;
+                            }
+                        }
+                    }
+                }
+                if (!handled) {
+                    applyTextureFileToMaterial(imgPath, kMapColor, editorUi.activeMaterialIndex(), true, true);
+                    editorUi.showToast(statusBanner);
+                }
+            } else {
+                pendingDroppedFiles = in.droppedFiles;
+                editorUi.openDropFilesMenu(dropX, dropY);
+            }
         }
 
         if (benchmarkMode && !staticCamera) {
@@ -7509,6 +7888,13 @@ int main(int argc, char** argv) {
             }
         }
         uiState.uvProjectionMode    = uvProjectionMode;
+        uiState.uvProjectionTarget  = uvProjectionTarget;
+        uiState.splineSel           = &splineSel;
+        uiState.selectedPatchCells  = &selectedPatchCells;
+        uiState.activeCameraEntity  = activeCameraEntity;
+        uiState.exportActive        = (activeExportKind != 0u);
+        uiState.exportKind          = activeExportKind;
+        uiState.exportPct           = activeExportPct;
         uiState.softSelection       = softSelectionEnabled;
         uiState.softSelRadius       = softSelectionRadius;
         uiState.meshLineCutActive      = meshLineCutActive;
@@ -7640,7 +8026,9 @@ int main(int argc, char** argv) {
             const u32 visiblePaneCount = quadView ? 4u : 1u;
             mainMultiPaneOverlays.paneCount = visiblePaneCount;
 
-            // Clean Camera preview hides 3D helpers & gizmo on the look-through pane ONLY; other quad panes keep them!
+            // Frame contract (OP-14.02): Enabled Camera drives main Perspective (pane 0).
+            // Hide ONLY the active Camera's own frustum helper and its own gizmo in pane 0;
+            // keep grid, splines, component overlays, and OTHER objects' gizmos visible in pane 0!
             for (u32 slotIdx = 0u; slotIdx < visiblePaneCount; ++slotIdx) {
                 const u32 pIdx = quadView ? slotIdx : activePaneIdx;
                 const Vec4f pRect = panes[pIdx].rectPx;
@@ -7649,22 +8037,22 @@ int main(int argc, char** argv) {
                 const ViewportCamera& pCam = panes[pIdx].cam;
                 const bool isActiveP  = (pIdx == activePaneIdx);
                 const bool isHoveredP = in.mouseInside && (!quadView || pIdx == hoveredPaneIdx);
-                const bool hideLookPane = lookThroughCamera && isActiveP;
+                const bool isActiveCamLookPane = (pIdx == 0u && lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity));
+                const bool suppressSelfCamGizmo = isActiveCamLookPane && scene.selectedCount() == 1u && scene.selectedEntity() == activeCameraEntity;
 
                 mainMultiPaneOverlays.paneClips[slotIdx] = pRect;
                 auto& pOv = mainMultiPaneOverlays.paneOverlays[slotIdx];
                 auto& pGz = mainMultiPaneOverlays.paneGizmos[slotIdx];
-
-                if (hideLookPane) continue;
 
                 if (flashAlpha > 0u) {
                     appendSelectionBoundsFlashForPane(scene, assets, pCam, pRect, uiState.effUiScale, flashAlpha, uiState.boundsFlashOverlay);
                 }
 
                 // 3D Wireframe Helpers for visible Lights (Sunlight/Point), Cameras (FOV frustum), and Targets in EVERY pane!
+                // Exclude active Camera's own frustum helper ONLY in pane 0 (the Camera's own perspective view).
                 editor::TransformGizmo::buildSceneHelpersDrawList(
                     scene, pCam, pW, pH, uiState.effUiScale,
-                    EntityId::invalid(),
+                    isActiveCamLookPane ? activeCameraEntity : EntityId::invalid(),
                     pOv);
 
                 const bool paneGeomHidden = (panes[pIdx].shadingMode == render::ShadingMode::Off);
@@ -7677,36 +8065,22 @@ int main(int argc, char** argv) {
                                                   uiState.effUiScale, pOv, spHovPtr, drawEnt, drawLv, drawOutH);
                 }
 
-                // Frame 1000mm (1.0m) Cubic UV Projection Box Helper transformed by mw * cm.uvProjectionMatrix!
-                if (uiState.uvProjectionMode) {
-                    const EntityId selUv = scene.selectedEntity();
-                    if (selUv.isValid() && scene.isAlive(selUv)) {
-                        const u32 sl = scene.toDense(selUv);
-                        const u32 mi = scene.meshIndices()[sl];
-                        if (mi < assets.canonical.size() &&
-                            (!assets.canonical[mi].hasAuthoredUv || assets.canonical[mi].hasCustomUvProjection)) {
-                            const Mat4d boxWorld = assets.canonical[mi].hasCustomUvProjection
-                                ? Mat4d::mulAffine(scene.worldTransforms()[sl], assets.canonical[mi].uvProjectionMatrix)
-                                : scene.worldTransforms()[sl];
-                            constexpr Vec3d kBoxCorners[8] = {
-                                {-0.5, -0.5, -0.5}, {+0.5, -0.5, -0.5}, {+0.5, +0.5, -0.5}, {-0.5, +0.5, -0.5},
-                                {-0.5, -0.5, +0.5}, {+0.5, -0.5, +0.5}, {+0.5, +0.5, +0.5}, {-0.5, +0.5, +0.5},
-                            };
-                            constexpr u32 kBoxEdges[12][2] = {
-                                {0,1},{1,2},{2,3},{3,0}, {4,5},{5,6},{6,7},{7,4}, {0,4},{1,5},{2,6},{3,7}
-                            };
-                            Vec2f projPts[8]{};
-                            bool okPts[8]{};
-                            for (int ci = 0; ci < 8; ++ci) {
-                                okPts[ci] = pCam.projectWorldToScreen(boxWorld.transformPoint(kBoxCorners[ci]), pW, pH, projPts[ci]);
-                            }
-                            const u32 uvBoxCol = packRgba8(92, 226, 214, 195);
-                            for (const auto& e : kBoxEdges) {
-                                if (okPts[e[0]] && okPts[e[1]]) {
-                                    pOv.lines.push_back({projPts[e[0]], projPts[e[1]], 1.4f * uiState.effUiScale, uvBoxCol});
-                                }
-                            }
-                        }
+                // Frame 1000mm (1.0m) dashed #83d9e9 Cubic UV Projection Box Helper in ALL views!
+                bool hasUvProjFrame = false;
+                Mat4d uvProjBoxWorld = Mat4d::identity();
+                if (uiState.uvProjectionMode && uvProjectionTarget.isValid() && scene.isAlive(uvProjectionTarget)) {
+                    const u32 sl = scene.toDense(uvProjectionTarget);
+                    const u32 mi = scene.meshIndices()[sl];
+                    const auto* sp = scene.splinePatchParams(uvProjectionTarget);
+                    if (mi < assets.canonical.size() && !assets.canonical[mi].hasAuthoredUv) {
+                        const Mat4d& ow = scene.worldTransforms()[sl];
+                        const Mat4d localP = assets.canonical[mi].hasCustomUvProjection
+                                                 ? assets.canonical[mi].uvProjectionMatrix
+                                                 : ((sp && sp->hasCustomUvProjection) ? sp->uvProjectionMatrix
+                                                                                      : SceneStore::initialCubicProjectionForWorld(ow));
+                        uvProjBoxWorld = Mat4d::mulAffine(ow, localP);
+                        hasUvProjFrame = true;
+                        editor::TransformGizmo::appendCubicProjectionBox(uvProjBoxWorld, pCam, pW, pH, uiState.effUiScale, pOv);
                     }
                 }
 
@@ -7788,7 +8162,13 @@ int main(int argc, char** argv) {
                         gizmo.buildDrawListFrame(mcGizPivot, mcGizBasis, mcGizAllowScale, mcGizAllowRot,
                                                  pCam, pW, pH, uiState.effUiScale, pGz, showGizmoHover);
                     }
-                } else {
+                } else if (hasUvProjFrame) {
+                    const Mat4d uvBasis = (gizmo.coordSpace() == editor::CoordSpace::Object)
+                                              ? Mat4d::polarDecomposeBasis(uvProjBoxWorld)
+                                              : Mat4d::identity();
+                    gizmo.buildDrawListFrame(uvProjBoxWorld.translationVec(), uvBasis, true, true,
+                                             pCam, pW, pH, uiState.effUiScale, pGz, showGizmoHover);
+                } else if (!suppressSelfCamGizmo) {
                     gizmo.buildDrawList(scene, pCam, pW, pH, uiState.effUiScale, pGz, showGizmoHover);
                 }
 
@@ -8202,7 +8582,8 @@ int main(int argc, char** argv) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) {
                     const u32 matId = std::min(editorUi.activeMaterialIndex(), static_cast<u32>(scene.materials().size()) - 1u);
-                    if (editMode == mesh_edit::EditMode::Polygon && hitId == scene.selectedEntity() && !compSel.faces.empty()) {
+                    if (editMode == mesh_edit::EditMode::Polygon && hitId == scene.selectedEntity() &&
+                        (!compSel.faces.empty() || !selectedPatchCells.empty())) {
                         performMeshAssignFaceMaterial();
                     } else {
                         scene.setEntityMaterialWithUndo({&hitId, 1}, matId);
@@ -8215,15 +8596,34 @@ int main(int argc, char** argv) {
         }
         case ui::EditorHostEvent::AssignTextureAtViewport: {
             const auto& pk = renderer.lastPick();
-            if (pk.hitValid != 0u && !editorUi.pendingTexturePath().empty()) {
+            const u32 embAssetIdx = editorUi.pendingTextureAssetIdx();
+            if (pk.hitValid != 0u && (embAssetIdx < scene.textureAssets().size() || !editorUi.pendingTexturePath().empty())) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) {
-                    const u32 curMat = scene.effectiveMaterialId(hitId);
-                    const u32 matId = applyTextureFileToMaterial(
-                        editorUi.pendingTexturePath(), kMapColor,
-                        (curMat != kInvalidU32) ? curMat : editorUi.activeMaterialIndex(), true);
+                    const u32 startDepth = scene.undoDepth();
+                    u32 matId = kInvalidU32;
+                    if (embAssetIdx < scene.textureAssets().size()) {
+                        MaterialRecord m{};
+                        m.name = "mat" + std::to_string(scene.materials().size());
+                        m.h = 0.0; m.s = 0.0; m.l = 100.0;
+                        m.mapAssets[kMapColor] = embAssetIdx;
+                        m.mapGuids[kMapColor]  = scene.textureAssets()[embAssetIdx].uid;
+                        for (u32 mi = 1u; mi < static_cast<u32>(scene.materials().size()); ++mi) {
+                            if (scene.materials()[mi].mapAssets[kMapColor] == embAssetIdx &&
+                                std::abs(scene.materials()[mi].l - 100.0) < 1e-4 &&
+                                scene.materials()[mi].mapAssets == m.mapAssets) {
+                                matId = mi;
+                                break;
+                            }
+                        }
+                        if (matId == kInvalidU32) matId = scene.addMaterialWithUndo(std::move(m));
+                        editorUi.setActiveMaterialIndex(matId);
+                    } else {
+                        matId = applyTextureFileToMaterial(editorUi.pendingTexturePath(), kMapColor, 0u, true, false);
+                    }
                     if (matId != kInvalidU32) {
                         scene.setEntityMaterialWithUndo({&hitId, 1}, matId);
+                        scene.coalesceUndoEntriesSince(startDepth, "Assign Texture");
                         statusBanner = "Applied texture to " + scene.names()[scene.toDense(hitId)];
                         editorUi.showToast(statusBanner);
                     }
@@ -8716,17 +9116,28 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::CreateLight:       statusBanner = cmdBus.dispatch("scene.createLight").message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateTarget:      statusBanner = cmdBus.dispatch("scene.createTarget").message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateCamera: {
-            statusBanner = cmdBus.dispatch("scene.createCamera").message;
+            // Place new Camera at current main Perspective pose (+X forward, +Y up, +Z = -right)!
+            const ViewportCamera& p0 = panes[0].cam;
+            const Vec3f rF = p0.right(), uF = p0.up(), fF = p0.forward();
+            const Vec3d pos = p0.positionWorld();
+            Mat4d camPose = Mat4d::identity();
+            camPose.m[0] = fF.x;  camPose.m[1] = fF.y;  camPose.m[2] = fF.z;
+            camPose.m[4] = uF.x;  camPose.m[5] = uF.y;  camPose.m[6] = uF.z;
+            camPose.m[8] = -rF.x; camPose.m[9] = -rF.y; camPose.m[10] = -rF.z;
+            camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
+            statusBanner = cmdBus.dispatch("scene.createCamera", {{"local", camPose}}).message;
             editorUi.scrollToSelected(scene);
-            // Frame contract: creating a Path Tracer Camera promotes Perspective shading to Render!
+            // Frame contract (OP-14.02): Creating a Camera activates it and promotes Perspective ONLY from Solid* -> Render*!
             const EntityId newCam = scene.selectedEntity();
-            if (newCam.isValid() && scene.isAlive(newCam)) {
-                if (const auto* cp = scene.cameraParams(newCam); cp && cp->usePathTracer && pathTracer.isSupported()) {
-                    if (!render::isRenderShadingMode(panes[0].shadingMode)) {
-                        panes[0].shadingMode = render::ShadingMode::Render;
-                    }
-                    uiState.shadingMode = activeViewportShadingRef();
-                    activeCameraEntity = newCam;
+            if (newCam.isValid() && scene.isAlive(newCam) && scene.kinds()[scene.toDense(newCam)] == EntityKind::Camera) {
+                activeCameraEntity = newCam;
+                lookThroughCamera  = true;
+                syncViewportFromCameraEntity(newCam, panes[0].cam);
+                if (const auto* cp = scene.cameraParams(newCam); cp && cp->usePathTracer && cp->realtime && pathTracer.isSupported()) {
+                    panes[0].shadingMode = promoteSolidToRender(panes[0].shadingMode);
+                    uiState.shadingMode  = activeViewportShadingRef();
+                    lastActiveCamRtEnt   = newCam;
+                    lastActiveCamLiveRt  = true;
                 }
             }
             break;
@@ -8931,6 +9342,38 @@ int main(int argc, char** argv) {
             }
             break;
         }
+        case ui::EditorHostEvent::CameraCancelExport: {
+            exportCancelRequested = true;
+            break;
+        }
+        case ui::EditorHostEvent::CameraExportViewPng: {
+            const EntityId sel = scene.selectedEntity();
+            EntityId camEnt = (sel.isValid() && scene.isAlive(sel) && scene.kinds()[scene.toDense(sel)] == EntityKind::Camera)
+                                  ? sel : activeCameraEntity;
+            if (!camEnt.isValid() || !scene.isAlive(camEnt)) { statusBanner = "Select a Camera to Export View PNG"; break; }
+            std::filesystem::path chosen;
+            if (!gpu::Win32Window::showExportSceneDialog(mainWin.hwnd(), chosen, L"view.png")) break;
+            if (lowerExtension(chosen) != ".png") chosen.replace_extension(".png");
+            const CameraParams cp = scene.cameraParams(camEnt) ? *scene.cameraParams(camEnt) : CameraParams{};
+            const Vec4f r0 = panes[0].rectPx;
+            const u32 vw = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.z - r0.x)), 8u, 8192u);
+            const u32 vh = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.w - r0.y)), 8u, 8192u);
+            exportCancelRequested = false;
+            activeExportKind = 1u;
+            activeExportPct  = 0u;
+            std::vector<u8> rgba;
+            const bool rendered = renderCameraFrameSync(
+                camEnt, vw, vh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, rgba,
+                [&](u32 done, u32 total) { activeExportPct = total > 0u ? std::min<u32>(99u, (done * 100u) / total) : 0u; });
+            activeExportKind = 0u;
+            activeExportPct  = 0u;
+            const bool saved = rendered && render::VisBufRenderer::saveRgbaToPngFile(chosen, vw, vh, rgba);
+            statusBanner = exportCancelRequested ? "View PNG export cancelled"
+                         : saved ? ("Exported " + std::to_string(vw) + "x" + std::to_string(vh) + " View PNG")
+                                 : "View PNG export failed";
+            editorUi.showToast(statusBanner);
+            break;
+        }
         case ui::EditorHostEvent::CameraRenderPng: {
             const EntityId sel = scene.selectedEntity();
             EntityId camEnt = (sel.isValid() && scene.isAlive(sel) && scene.kinds()[scene.toDense(sel)] == EntityKind::Camera)
@@ -8939,16 +9382,28 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             if (!gpu::Win32Window::showExportSceneDialog(mainWin.hwnd(), chosen, L"render.png")) break;
             if (lowerExtension(chosen) != ".png") chosen.replace_extension(".png");
+            // Ensure Camera is enabled and pending CAD/materials are flushed before capture!
+            if ((scene.flags()[scene.toDense(camEnt)] & kEntityEnabled) == 0u) {
+                scene.setEnabled(camEnt, true);
+                scene.evaluateHierarchy(jobs);
+            }
+            materials.syncFromScene(scene, currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
             const CameraParams cp = scene.cameraParams(camEnt) ? *scene.cameraParams(camEnt) : CameraParams{};
-            const u32 rw = std::clamp(cp.resX, 64u, 4096u);
-            const u32 rh = std::clamp(cp.resY, 64u, 4096u);
+            const u32 rw = std::clamp(cp.resX, 8u, 8192u);
+            const u32 rh = std::clamp(cp.resY, 8u, 8192u);
+            exportCancelRequested = false;
+            activeExportKind = 2u;
+            activeExportPct  = 0u;
             std::vector<u8> rgba;
             const bool rendered = renderCameraFrameSync(
-                camEnt, rw, rh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, rgba);
+                camEnt, rw, rh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, rgba,
+                [&](u32 done, u32 total) { activeExportPct = total > 0u ? std::min<u32>(99u, (done * 100u) / total) : 0u; });
+            activeExportKind = 0u;
+            activeExportPct  = 0u;
             const bool saved = rendered && render::VisBufRenderer::saveRgbaToPngFile(chosen, rw, rh, rgba);
-            statusBanner = saved
-                ? ("Rendered " + std::to_string(rw) + "x" + std::to_string(rh) + " (" + std::to_string(cp.samples) + " spp) PNG")
-                : "Camera PNG render failed";
+            statusBanner = exportCancelRequested ? "Image PNG export cancelled"
+                         : saved ? ("Rendered " + std::to_string(rw) + "x" + std::to_string(rh) + " (" + std::to_string(cp.samples) + " spp) PNG")
+                                 : "Camera PNG render failed";
             editorUi.showToast(statusBanner);
             break;
         }
@@ -8958,20 +9413,36 @@ int main(int argc, char** argv) {
                                   ? sel : activeCameraEntity;
             if (!camEnt.isValid() || !scene.isAlive(camEnt)) { statusBanner = "Select a Camera to Render Video"; break; }
             std::filesystem::path chosen;
-            if (!gpu::Win32Window::showExportSceneDialog(mainWin.hwnd(), chosen, L"render.avi")) break;
-            if (lowerExtension(chosen) != ".avi") chosen.replace_extension(".avi");
+            if (!gpu::Win32Window::showExportSceneDialog(mainWin.hwnd(), chosen, L"render.mp4")) break;
+            if (lowerExtension(chosen) != ".mp4" && lowerExtension(chosen) != ".avi") chosen.replace_extension(".mp4");
             const CameraParams cp = scene.cameraParams(camEnt) ? *scene.cameraParams(camEnt) : CameraParams{};
-            const u32 rw = std::clamp(cp.resX, 64u, 1920u);
-            const u32 rh = std::clamp(cp.resY, 64u, 1080u);
+            const u32 rw = std::clamp(cp.resX, 16u, 4096u);
+            const u32 rh = std::clamp(cp.resY, 16u, 4096u);
             const auto& tl = scene.animation().timeline();
             const i32 fStart = static_cast<i32>(std::floor(tl.startFrame));
             const i32 fEnd   = std::max(fStart, static_cast<i32>(std::ceil(tl.endFrame)));
-            const u32 fps    = static_cast<u32>(std::clamp(std::lround(tl.fps > 1.0 ? tl.fps : 60.0), 1l, 120l));
-            const f64 savedFrame = tl.currentFrame;
+            const u32 totalFrames = static_cast<u32>(fEnd - fStart + 1);
+            constexpr u32 kFixedVideoFps = 60u;
+            const f64 savedFrame   = tl.currentFrame;
+            const bool wasPlaying  = tl.playing;
+            scene.animation().timeline().playing = false;
 
-            std::vector<std::vector<u8>> framesRgba;
-            framesRgba.reserve(static_cast<size_t>(fEnd - fStart + 1));
-            for (i32 fi = fStart; fi <= fEnd; ++fi) {
+            render::Mp4VideoWriter videoWriter;
+            std::filesystem::path actualOutPath;
+            std::string writerErr;
+            if (!videoWriter.open(chosen, rw, rh, kFixedVideoFps, &actualOutPath, &writerErr)) {
+                scene.animation().timeline().playing = wasPlaying;
+                statusBanner = "Video encoder init failed: " + writerErr;
+                editorUi.showToast(statusBanner);
+                break;
+            }
+
+            exportCancelRequested = false;
+            activeExportKind = 3u;
+            activeExportPct  = 0u;
+            bool okStream = true;
+
+            auto evalFrameAndSync = [&](i32 fi) {
                 scene.animation().timeline().currentFrame = static_cast<f64>(fi);
                 scene.animation().evaluateIntoScene(scene, static_cast<f64>(fi));
                 if (!scene.animation().pointTracks().empty()) {
@@ -8982,6 +9453,13 @@ int main(int argc, char** argv) {
                     }
                 }
                 scene.evaluateHierarchy(jobs);
+                if (scene.hasActivePhysics()) {
+                    std::vector<u32> physReb;
+                    if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physReb, gpuPatchFn)) {
+                        for (u32 mi : physReb) assets.rebuildMesh(mi);
+                        gpuMeshesDirty = true;
+                    }
+                }
                 if (scene.hasCadGenerators()) {
                     std::vector<u32> rebuilt;
                     if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
@@ -8991,9 +9469,10 @@ int main(int argc, char** argv) {
                             assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
                         }
                         for (u32 mi : rebuilt) assets.rebuildMesh(mi);
-                        syncGpuMeshes();
+                        gpuMeshesDirty = true;
                     }
                 }
+                if (gpuMeshesDirty) syncGpuMeshes();
                 materials.syncFromScene(scene, currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
                 const bool fu = scene.syncGpuInstances(scene.gpuOrigin(), jobs, cpuInstances, dirtySlots);
                 scene.collectGpuLights(gpuLights);
@@ -9003,20 +9482,85 @@ int main(int argc, char** argv) {
                 renderer.syncLights(scmd, 0u, gpuLights);
                 dx12.submitFrameCommands(0u);
                 dx12.waitIdle();
+            };
 
-                std::vector<u8> fr;
-                if (renderCameraFrameSync(camEnt, rw, rh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, fr)) {
-                    framesRgba.push_back(std::move(fr));
+            // Preroll frame 0 when starting past frame 0 so physics/simulation settle deterministically!
+            if (scene.hasActivePhysics() && fStart > 0) {
+                for (i32 pre = 0; pre < fStart && !exportCancelRequested; ++pre) {
+                    evalFrameAndSync(pre);
+                    pumpExportCancelEvents();
                 }
             }
+
+            std::vector<u8> fr;
+            for (i32 fi = fStart; fi <= fEnd; ++fi) {
+                if (!pumpExportCancelEvents()) break;
+                evalFrameAndSync(fi);
+                const u32 fIdx = static_cast<u32>(fi - fStart);
+                const bool okFrame = renderCameraFrameSync(
+                    camEnt, rw, rh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, fr,
+                    [&](u32 done, u32 total) {
+                        const f64 frac = (static_cast<f64>(fIdx) + (total > 0u ? static_cast<f64>(done) / static_cast<f64>(total) : 1.0)) /
+                                         static_cast<f64>(std::max<u32>(totalFrames, 1u));
+                        activeExportPct = static_cast<u32>(std::clamp(std::floor(frac * 100.0), 0.0, 99.0));
+                    });
+                if (!okFrame || !videoWriter.writeFrameRgba(fr.data(), rw, rh)) {
+                    okStream = false;
+                    break;
+                }
+            }
+
+            bool saved = false;
+            const u32 writtenFrames = videoWriter.framesWritten();
+            const bool wasMp4 = videoWriter.isMp4();
+            if (exportCancelRequested || !okStream) {
+                videoWriter.cancel();
+            } else {
+                saved = videoWriter.finalize();
+            }
+            activeExportKind = 0u;
+            activeExportPct  = 0u;
+
+            // Unconditionally restore timeline frame, playback state, point deforms & CAD generators!
             scene.animation().timeline().currentFrame = savedFrame;
+            scene.animation().timeline().playing      = wasPlaying;
             scene.animation().evaluateIntoScene(scene, savedFrame);
+            if (!scene.animation().pointTracks().empty()) {
+                std::vector<u32> pdReb;
+                if (scene.animation().evaluatePointDeforms(scene, assets.canonical, savedFrame, &pdReb)) {
+                    for (u32 mi : pdReb) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
+                }
+            }
             scene.evaluateHierarchy(jobs);
-            const bool saved = writeUncompressedAvi24(chosen, rw, rh, fps, framesRgba);
-            statusBanner = saved
-                ? ("Rendered " + std::to_string(framesRgba.size()) + " frames (" + std::to_string(rw) + "x" + std::to_string(rh) + " @ " + std::to_string(fps) + " fps) AVI")
-                : "Camera Video render failed";
+            if (scene.hasCadGenerators()) {
+                std::vector<u32> rebuilt;
+                if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                    for (u32 mi : rebuilt) assets.rebuildMesh(mi);
+                    gpuMeshesDirty = true;
+                }
+            }
+            if (gpuMeshesDirty) syncGpuMeshes();
+
+            statusBanner = exportCancelRequested ? "Video export cancelled"
+                         : saved ? ("Rendered " + std::to_string(writtenFrames) + " frames (" + std::to_string(rw) + "x" +
+                                    std::to_string(rh) + " @ 60 fps) " + (wasMp4 ? "MP4 (H.264)" : "AVI"))
+                                 : "Camera Video render failed";
             editorUi.showToast(statusBanner);
+            break;
+        }
+        case ui::EditorHostEvent::UvProjectionEdited: {
+            EntityId uvEnt = EntityId::invalid();
+            Mat4d beforeP{}, afterP{};
+            bool beforeHad = false, recUndo = false;
+            if (editorUi.consumeUvProjectionChanged(uvEnt, beforeP, afterP, beforeHad, recUndo)) {
+                bool matsEqual = true;
+                for (int mi = 0; mi < 16; ++mi) {
+                    if (std::abs(beforeP.m[mi] - afterP.m[mi]) > 1e-12) { matsEqual = false; break; }
+                }
+                const bool isRevert = (!recUndo && matsEqual);
+                applyUvProjectionLiveOrUndo(uvEnt, beforeHad, beforeP, isRevert ? beforeHad : true, afterP, recUndo);
+            }
             break;
         }
         case ui::EditorHostEvent::MeshRetopoQem:     performMeshRetopo(false); break;
@@ -9109,7 +9653,11 @@ int main(int argc, char** argv) {
                             gpuMeshesDirty = true;
                             compTopoDirty  = true;
                         }
-                    } else if (gizmo.isDragging()) {
+                    } else if (gizmo.isUvProjectionDragging()) {
+                    const Mat4d origP = gizmo.cancelUvProjectionDrag();
+                    applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
+                    gizmoOwnerWindowId = 0u;
+                } else if (gizmo.isDragging()) {
                         gizmo.cancelDrag(scene);
                     }
                     gizmoOwnerWindowId = 0u;
@@ -9875,6 +10423,18 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+            } else if (gizmo.isUvProjectionDragging() && gizmoOwnerWindowId == 0u) {
+                if (in.leftDown) {
+                    Mat4d nextLocal{};
+                    if (gizmo.updateUvProjectionDrag(activeCam, pw, ph, lx, ly, false, nextLocal)) {
+                        applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, nextLocal, true, nextLocal, false);
+                    }
+                } else {
+                    Mat4d beforeL{}, afterL{};
+                    if (gizmo.endUvProjectionDrag(beforeL, afterL)) {
+                        applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, beforeL, true, afterL, true);
+                    }
+                }
             } else if (gizmo.isDragging() && gizmoOwnerWindowId == 0u) {
                 if (in.leftDown) {
                     const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
@@ -10079,6 +10639,23 @@ int main(int argc, char** argv) {
                     } else {
                         gizmo.clearHover();
                     }
+                } else if (uvProjectionMode && uvProjectionTarget.isValid() && scene.isAlive(uvProjectionTarget)) {
+                    const u32 sl = scene.toDense(uvProjectionTarget);
+                    const u32 mi = scene.meshIndices()[sl];
+                    const auto* sp = scene.splinePatchParams(uvProjectionTarget);
+                    if (mi < assets.canonical.size() && !assets.canonical[mi].hasAuthoredUv) {
+                        const Mat4d& ow = scene.worldTransforms()[sl];
+                        const Mat4d lp  = assets.canonical[mi].hasCustomUvProjection ? assets.canonical[mi].uvProjectionMatrix
+                                        : ((sp && sp->hasCustomUvProjection) ? sp->uvProjectionMatrix : SceneStore::initialCubicProjectionForWorld(ow));
+                        const Mat4d bw  = Mat4d::mulAffine(ow, lp);
+                        const Mat4d bb  = (gizmo.coordSpace() == editor::CoordSpace::Object) ? Mat4d::polarDecomposeBasis(bw) : Mat4d::identity();
+                        gizmo.hitTestFrame(bw.translationVec(), bb, true, true, gCam, gpw, gph, uiState.effUiScale, glx, gly);
+                    } else {
+                        gizmo.clearHover();
+                    }
+                } else if (gPane == 0u && lookThroughCamera && activeCameraEntity.isValid() &&
+                           scene.selectedCount() == 1u && scene.selectedEntity() == activeCameraEntity) {
+                    gizmo.clearHover();
                 } else {
                     gizmo.hitTest(scene, gCam, gpw, gph, uiState.effUiScale, glx, gly);
                 }
@@ -10479,7 +11056,23 @@ int main(int argc, char** argv) {
                             assets.rebuildMesh(compMeshIdx);
                             gpuMeshesDirty = true;
                             captured = true;
+                        } else if (!captured && uvProjectionMode && uvProjectionTarget.isValid() && scene.isAlive(uvProjectionTarget)) {
+                            const u32 sl = scene.toDense(uvProjectionTarget);
+                            const u32 mi = scene.meshIndices()[sl];
+                            const auto* sp = scene.splinePatchParams(uvProjectionTarget);
+                            if (mi < assets.canonical.size() && !assets.canonical[mi].hasAuthoredUv) {
+                                const Mat4d& ow = scene.worldTransforms()[sl];
+                                uvProjDragBeforeHad = assets.canonical[mi].hasCustomUvProjection || (sp && sp->hasCustomUvProjection);
+                                const Mat4d lp = assets.canonical[mi].hasCustomUvProjection ? assets.canonical[mi].uvProjectionMatrix
+                                               : ((sp && sp->hasCustomUvProjection) ? sp->uvProjectionMatrix : SceneStore::initialCubicProjectionForWorld(ow));
+                                if (gizmo.beginUvProjectionDrag(ow, lp, activeCam, pw, ph, uiState.effUiScale, lx, ly)) {
+                                    gizmoOwnerWindowId = 0u;
+                                    captured = true;
+                                }
+                            }
                         } else if (!captured && !hasCompTarget &&
+                                   !(activePaneIdx == 0u && lookThroughCamera && activeCameraEntity.isValid() &&
+                                     scene.selectedCount() == 1u && scene.selectedEntity() == activeCameraEntity) &&
                                    gizmo.beginDrag(scene, activeCam, pw, ph, uiState.effUiScale, lx, ly, in.ctrlDown, assets.canonical)) {
                             gizmoOwnerWindowId = 0u;
                             captured = true;
@@ -10656,7 +11249,7 @@ int main(int argc, char** argv) {
                                 marqueeToggleLatched = in.ctrlDown;
                                 marqueeRectPx        = {mainLeftPressPx.x, mainLeftPressPx.y, in.mouseX, in.mouseY};
                             }
-                        } else {
+                        } else if (!(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                             mainOrbitAccumDx += static_cast<f64>(in.mouseDeltaX);
                             mainOrbitAccumDy += static_cast<f64>(in.mouseDeltaY);
                             if (mainOrbitAnchor.valid) {
@@ -10666,10 +11259,12 @@ int main(int argc, char** argv) {
                             }
                             camMovedByDrag = true;
                         }
-                    } else if (mainViewportPressOwned && in.middleDown) {
+                    } else if (mainViewportPressOwned && in.middleDown &&
+                               !(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                         activeCam.pan(in.mouseDeltaX, in.mouseDeltaY, static_cast<f32>(ph), panSurfaceDepth);
                         camMovedByDrag = true;
-                    } else if (mainViewportPressOwned && in.rightDown && in.dragged) {
+                    } else if (mainViewportPressOwned && in.rightDown && in.dragged &&
+                               !(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                         // Frame contract: Right-drag = cursor-anchored Zoom!
                         const f64 zoomDelta = static_cast<f64>(in.mouseDeltaX - in.mouseDeltaY) * 0.025;
                         if (std::abs(zoomDelta) > 1e-6) {
@@ -10682,7 +11277,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     bool camMovedByWheel = false;
-                    if (std::abs(in.wheelDelta) > 1e-4f && !uiBlocksNow) {
+                    if (std::abs(in.wheelDelta) > 1e-4f && !uiBlocksNow &&
+                        !(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                         bool wheelFromSurf = false;
                         const Vec3d wheelAnchor = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, false, wheelFromSurf);
                         activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
@@ -11226,7 +11822,11 @@ int main(int argc, char** argv) {
                             gpuMeshesDirty = true;
                             compTopoDirty  = true;
                         }
-                    } else if (gizmo.isDragging()) {
+                    } else if (gizmo.isUvProjectionDragging()) {
+                    const Mat4d origP = gizmo.cancelUvProjectionDrag();
+                    applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
+                    gizmoOwnerWindowId = 0u;
+                } else if (gizmo.isDragging()) {
                         gizmo.cancelDrag(scene);
                     }
                     gizmoOwnerWindowId = 0u;
@@ -12407,6 +13007,7 @@ int main(int argc, char** argv) {
             }
         }
         scene.evaluateHierarchy(jobs);
+        syncActiveCameraContinuously();
         syncEnvironmentFromActiveCamera();
         if (scene.documentGeneration() != lastCameraSyncDocGen) {
             lastCameraSyncDocGen = scene.documentGeneration();
@@ -12430,9 +13031,10 @@ int main(int argc, char** argv) {
                 lookThroughSyncedTransRev = scene.transformRevision();
             }
         }
-        // Debounce Auto-LOD during active camera navigation so orbiting/zooming stays 100% hitch-free!
-        const bool mainCamNavigating = !mainMin && ((mainViewportPressOwned && ((in.leftDown && in.dragged && !gizmo.isDragging()) || in.middleDown || in.rightDown)) ||
-                                                    in.touchPanning || std::abs(in.wheelDelta) > 1e-4f);
+        // Debounce Auto-LOD and non-realtime-during-navigation DXR only on ACTUAL motion/scrub (never plain press!).
+        const bool mainCamNavigating = !mainMin && ((mainViewportPressOwned && in.dragged && ((in.leftDown && !gizmo.isDragging()) || in.middleDown || in.rightDown)) ||
+                                                    in.touchPanning || std::abs(in.wheelDelta) > 1e-4f ||
+                                                    editorUi.isScrubbing());
         bool anyDetachedNavigating = false;
         for (const auto& dw : detachedWindows) {
             if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized()) continue;
@@ -12568,12 +13170,16 @@ int main(int argc, char** argv) {
         auto resolvePaneUseDxr = [&](render::ShadingMode paneMode, bool isLookThroughPane) -> bool {
             bool want = render::isRenderShadingMode(paneMode) && pathTracer.isSupported();
             if (rtCamParams && pathTracer.isSupported()) {
-                if (!want && isLookThroughPane && lookThroughCamera && rtCamParams->usePathTracer && rtCamParams->realtime) {
-                    want = true;
-                }
-                if (want && rtCamParams->usePathTracer && !rtCamParams->realtimeDuringNav &&
-                    (mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing)) {
+                if (!rtCamParams->usePathTracer || !rtCamParams->realtime) {
                     want = false;
+                } else {
+                    if (!want && isLookThroughPane && lookThroughCamera && paneMode == render::ShadingMode::Solid) {
+                        want = true;
+                    }
+                    if (want && !rtCamParams->realtimeDuringNav &&
+                        (mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing)) {
+                        want = false;
+                    }
                 }
             }
             return want;
@@ -12793,10 +13399,11 @@ int main(int argc, char** argv) {
                                     rOpts);
             if (doDxr) {
                 render::PathTracerSettings ptCfg{};
-                ptCfg.denoiser      = uiState.ptDenoiser;
-                ptCfg.dlssQuality   = uiState.dlssQuality;
-                ptCfg.sppPerFrame   = initialSpp;
-                ptCfg.maxBounces    = 4u;
+                ptCfg.denoiser        = uiState.ptDenoiser;
+                ptCfg.dlssQuality     = uiState.dlssQuality;
+                ptCfg.sppPerFrame     = initialSpp;
+                ptCfg.maxAccumSamples = (rtCamParams && rtCamParams->samples > 0u) ? rtCamParams->samples : 64u;
+                ptCfg.maxBounces      = 4u;
                 ptCfg.enableGround  = false;
                 ptCfg.showGrid      = ptShowGrid;
                 ptCfg.showWireframe = (paneMode == render::ShadingMode::RenderWire);
@@ -12830,7 +13437,7 @@ int main(int argc, char** argv) {
         }
 
         render::RenderViewportOptions vpOpts{};
-        vpOpts.hideGrid           = lookThroughCamera;
+        vpOpts.hideGrid           = false;
         vpOpts.transformCacheMode = bgCacheMode;
         vpOpts.dpiScale           = uiState.osDpiScale;
 
@@ -12856,7 +13463,7 @@ int main(int argc, char** argv) {
                                       benchmarkMode ? (dstTargets.height / 2) : cursorY,
                                       true,
                                       vpOpts,
-                                      !hideUi && !lookThroughCamera,
+                                      !hideUi,
                                       0u);
 
             if (!useDirectMainTarget) {
@@ -12882,7 +13489,7 @@ int main(int argc, char** argv) {
                 const u32 cy = static_cast<u32>(std::clamp(ly, 0.0f, static_cast<f32>(p.targets.height - 1)));
 
                 const bool isLookPane = (pi == activePaneIdx);
-                vpOpts.hideGrid    = isLookPane && lookThroughCamera;
+                vpOpts.hideGrid    = false;
                 vpOpts.pickPaneTag = pi;
                 const bool paneUseDxr = resolvePaneUseDxr(p.shadingMode, isLookPane);
                 renderPaneWithOptionalDxr(p.targets,
@@ -12893,7 +13500,7 @@ int main(int argc, char** argv) {
                                           cy,
                                           pi == hoveredPaneIdx,
                                           vpOpts,
-                                          !hideUi && !(isLookPane && lookThroughCamera),
+                                          !hideUi,
                                           pi + 1u);
 
                 render::VisBufRenderer::copyColorRegion(
@@ -12954,7 +13561,7 @@ int main(int argc, char** argv) {
             if (!dw.quadView) {
                 auto& dp = dw.panes[dw.activePaneIdx];
                 const render::ShadingMode dMode = dp.shadingMode;
-                const bool dwUseDxr = render::isRenderShadingMode(dMode) && pathTracer.isSupported();
+                const bool dwUseDxr = resolvePaneUseDxr(dMode, false);
                 const f32 detAspect = static_cast<f32>(dwW) / static_cast<f32>(dwH);
                 dp.cam.updateMatrices(detAspect, scene.gpuOrigin());
                 renderPaneWithOptionalDxr(dp.targets,
@@ -13012,7 +13619,7 @@ int main(int argc, char** argv) {
                 for (u32 pi = 0; pi < 4; ++pi) {
                     auto& dp = dw.panes[pi];
                     const render::ShadingMode dMode = dp.shadingMode;
-                    const bool dwUseDxr = render::isRenderShadingMode(dMode) && pathTracer.isSupported();
+                    const bool dwUseDxr = resolvePaneUseDxr(dMode, false);
                     dp.cam.updateMatrices(static_cast<f32>(qw[pi]) / static_cast<f32>(std::max(qh[pi], 1u)), scene.gpuOrigin());
                     renderPaneWithOptionalDxr(dp.targets,
                                               dp.cam,

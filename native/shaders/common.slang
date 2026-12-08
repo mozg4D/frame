@@ -62,11 +62,17 @@ struct GpuMeshDesc {
     uint meshletTriangleBase;
     uint totalTriangles;
     uint lod1MeshletOffset;  // Mesh-local offset for compact silhouette LOD1
-    uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 30 = kMeshHasAuthoredUvFlag; bit 31 = kMeshClosedSolidFlag
+    uint lod1CountAndFlags;  // Low 16 bits = lod1MeshletCount; bit 27 = kMeshHasCustomUvProjFlag; bit 30 = kMeshHasAuthoredUvFlag; bit 31 = kMeshClosedSolidFlag
     uint matTableBase;       // Offset into meshMatTable[]
     uint matTableCount;
     float curvBendInvMax;    // 1 / 95th-percentile local Bend curvature (Web parity)
     float curvGaussInvMax;   // 1 / 95th-percentile local Gaussian sqrt(|K|) curvature
+    float4 uvProjInvR0;      // 3x4 affine inverse of local uvProjectionMatrix
+    float4 uvProjInvR1;
+    float4 uvProjInvR2;
+    float4 uvProjNormR0;     // 3x3 covector normal pullback matrix
+    float4 uvProjNormR1;
+    float4 uvProjNormR2;
 };
 
 struct GpuMaterial {
@@ -148,6 +154,7 @@ static const uint kFrameFlagHasActiveCurv     = 1u << 1;
 static const uint kFrameFlagHasSoftSelection  = 1u << 2;
 static const uint kFrameFlagHideGrid          = 1u << 3;
 static const uint kFrameFlagTransformBgCache  = 1u << 4;
+static const uint kMeshHasCustomUvProjFlag    = 1u << 27;
 static const uint kMeshHasSoftWeightsFlag     = 1u << 28;
 static const uint kMeshHasCurvatureMaskFlag   = 1u << 29;
 static const uint kMeshHasAuthoredUvFlag      = 1u << 30;
@@ -168,6 +175,35 @@ inline float3 transformPointGpuOrigin(GpuInstanceData inst, float3 p) {
         dot(inst.r1.xyz, p) + inst.r1.w,
         dot(inst.r2.xyz, p) + inst.r2.w
     );
+}
+
+inline float3 transformPointUvProj(GpuMeshDesc mesh, float3 p) {
+    if ((mesh.lod1CountAndFlags & kMeshHasCustomUvProjFlag) == 0u) return p;
+    return float3(
+        dot(mesh.uvProjInvR0.xyz, p) + mesh.uvProjInvR0.w,
+        dot(mesh.uvProjInvR1.xyz, p) + mesh.uvProjInvR1.w,
+        dot(mesh.uvProjInvR2.xyz, p) + mesh.uvProjInvR2.w
+    );
+}
+
+inline float3 transformVecUvProj(GpuMeshDesc mesh, float3 v) {
+    if ((mesh.lod1CountAndFlags & kMeshHasCustomUvProjFlag) == 0u) return v;
+    return float3(
+        dot(mesh.uvProjInvR0.xyz, v),
+        dot(mesh.uvProjInvR1.xyz, v),
+        dot(mesh.uvProjInvR2.xyz, v)
+    );
+}
+
+inline float3 transformNormalUvProj(GpuMeshDesc mesh, float3 n) {
+    if ((mesh.lod1CountAndFlags & kMeshHasCustomUvProjFlag) == 0u) return n;
+    float3 r = float3(
+        dot(mesh.uvProjNormR0.xyz, n),
+        dot(mesh.uvProjNormR1.xyz, n),
+        dot(mesh.uvProjNormR2.xyz, n)
+    );
+    float l2 = dot(r, r);
+    return l2 > 1e-20f ? (r * rsqrt(l2)) : n;
 }
 
 inline float3 transformVectorWorld(GpuInstanceData inst, float3 v) {
