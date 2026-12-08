@@ -2088,4 +2088,174 @@ SplineAuthoringBlob paramSplineToSplineBlob(const ParamSplineDesc& desc, f64 sce
     return b;
 }
 
+std::vector<std::string> hardwareTypesForShape(SplineShapeType shape) {
+    if (shape == SplineShapeType::Nut) {
+        return {"regular", "flange", "self-locking", "high", "T-slot slide", "rivet nut", "rivet nut CSK"};
+    }
+    if (shape == SplineShapeType::Washer) {
+        return {"DIN 125", "DIN 9021", "DIN 6797J", "DIN 127A"};
+    }
+    if (shape == SplineShapeType::Bolt) {
+        return {"ISO 7380-1", "DIN 7985 H", "DIN 6921", "DIN 933", "DIN 965 H", "DIN 7991", "DIN 912", "DIN 7982 C-H"};
+    }
+    return {};
+}
+
+std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string_view type) {
+    if (shape == SplineShapeType::Nut) {
+        if (type == "flange")        return {"M5", "M6", "M8", "M10", "M12", "M16", "M20"};
+        if (type == "high")          return {"M6", "M8", "M10", "M12", "M16", "M20"};
+        if (type == "T-slot slide")  return {"6/M3", "6/M4", "6/M5", "8/M3", "8/M4", "8/M5", "8/M6"};
+        if (type == "rivet nut")     return {"M3", "M4", "M5", "M6", "M8", "M10", "M12"};
+        if (type == "rivet nut CSK") return {"M4", "M5", "M6", "M8", "M10"};
+        return {"M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
+    }
+    if (shape == SplineShapeType::Washer) {
+        return {"M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"};
+    }
+    if (shape == SplineShapeType::Bolt) {
+        if (type == "ISO 7380-1")   return {"M3", "M4", "M5", "M6", "M8", "M10", "M12"};
+        if (type == "DIN 7985 H")   return {"M3", "M4", "M5", "M6", "M8", "M10"};
+        if (type == "DIN 6921")     return {"M5", "M6", "M8", "M10", "M12", "M16"};
+        if (type == "DIN 933")      return {"M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"};
+        if (type == "DIN 965 H")    return {"M3", "M4", "M5", "M6", "M8", "M10"};
+        if (type == "DIN 7991")     return {"M3", "M4", "M5", "M6", "M8", "M10", "M12"};
+        if (type == "DIN 7982 C-H") return {"ST2.9", "ST3.5", "ST4.2", "ST4.8", "ST5.5", "ST6.3"};
+        return {"M2", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"}; // DIN 912
+    }
+    return {};
+}
+
+std::vector<f64> boltLengthsMmForTypeSize(std::string_view type, std::string_view size) {
+    if (type == "ISO 7380-1") {
+        if (size == "M3")  return {4,5,6,8,10,12,16,20,25,30,35,40};
+        if (size == "M4")  return {5,6,8,10,12,14,16,20,22,25,30,35,40,45,50};
+        if (size == "M5")  return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,70,75};
+        if (size == "M6")  return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,70,80,90};
+        if (size == "M8")  return {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
+        if (size == "M10") return {12,14,16,18,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90};
+        if (size == "M12") return {16,20,25,30,35,40,45,50,55,60,70,90};
+        return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,70,80,90};
+    }
+    if (type == "DIN 7985 H") {
+        if (size == "M3")  return {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60};
+        if (size == "M4")  return {4,5,6,8,10,12,14,16,18,20,22,25,28,30,32,35,38,40,45,50,55,60,65,70,75,80,90,100};
+        if (size == "M5")  return {6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
+        if (size == "M6")  return {6,8,10,12,14,16,18,20,22,25,28,30,32,35,40,45,50,55,60,65,70,75,80,85,90,95,100};
+        if (size == "M8")  return {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80};
+        if (size == "M10") return {16,20,25,30,35,40,45,50,60,70,80};
+        return {6,8,10,12,14,16,18,20,22,25,28,30,32,35,40,45,50,55,60,65,70,75,80,85,90,95,100};
+    }
+    if (type == "DIN 6921") {
+        if (size == "M5")  return {10,12,16,20,25,30};
+        if (size == "M6")  return {12,16,20,25,30,35,40,45,50,55,60};
+        if (size == "M8")  return {10,12,16,20,25,30,35,40,45,50,55,60,65,70,75};
+        if (size == "M10") return {16,20,25,30,35,40,45,50,55,60,65,70,110};
+        if (size == "M12") return {20,25,30,35,40,45,50,55,60,70,80,90,100,120,200};
+        if (size == "M16") return {30,35,40,50,55,60,70,80,90,100,110,130,200};
+        return {12,16,20,25,30,35,40,45,50,55,60};
+    }
+    if (type == "DIN 933") {
+        if (size == "M3")  return {4,5,6,8,10,12,16,18,20,22,25,30,35,40,45,50};
+        if (size == "M4")  return {6,8,10,12,16,18,20,22,25,30,35,40,45,50,55,60,65,70};
+        if (size == "M5")  return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,80,90,100};
+        if (size == "M6")  return {8,10,12,14,16,18,20,22,25,27,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150};
+        if (size == "M8")  return {10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150,160,180,200};
+        if (size == "M10") return {12,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,170,180,200};
+        if (size == "M12") return {16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,180,200,220,240,260,280,300};
+        if (size == "M16") return {20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,120,130,140,150,160,180,190,200,220,240,260,280,300};
+        return {8,10,12,14,16,18,20,22,25,27,30,35,40,45,50,55,60,65,70,75,80,90,100,110,120,130,140,150};
+    }
+    if (type == "DIN 965 H") {
+        if (size == "M3")  return {4,5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,60};
+        if (size == "M4")  return {5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70,80,90,100,105};
+        if (size == "M5")  return {6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,75,80,90,100};
+        if (size == "M6")  return {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
+        if (size == "M8")  return {10,12,14,16,18,20,25,30,35,40,45,50,55,60,65,70,80,90,100};
+        if (size == "M10") return {16,20,25,30,35,40,45,50,60,70,80};
+        return {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,100};
+    }
+    if (type == "DIN 7991") {
+        if (size == "M3")  return {4,5,6,8,10,12,14,16,18,20,25,30,35,40,45,50,60,80};
+        if (size == "M4")  return {5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,70};
+        if (size == "M5")  return {6,7,8,10,11,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,70,75,80,90,100,105};
+        if (size == "M6")  return {6,8,10,11,12,13,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,95,100,110,120,125};
+        if (size == "M8")  return {8,10,11,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,140,150};
+        if (size == "M10") return {12,16,18,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,135,140,150,160,180,190,200,250};
+        if (size == "M12") return {13,16,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,100,110,115,120,130,135,140,150,160,170,180,190,200,210};
+        return {6,8,10,11,12,13,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,90,95,100,110,120,125};
+    }
+    if (type == "DIN 7982 C-H") {
+        if (size == "ST2.9") return {6.5,9.5,13,16,19,22,25,32,38};
+        if (size == "ST3.5") return {6.5,9.5,13,16,19,22,25,32,38,45,50,60,70};
+        if (size == "ST4.2") return {9.5,13,16,19,22,25,32,38,45,50,55,60,70,90};
+        if (size == "ST4.8") return {9.5,13,16,19,22,25,32,38,45,50,55,60,70,80,90,100,110,120};
+        if (size == "ST5.5") return {13,16,19,22,25,32,38,45,50,55,60,70,80,90,100,110,120};
+        if (size == "ST6.3") return {13,16,19,22,25,32,38,45,50,60,70,80,90,100,110,120};
+        return {9.5,13,16,19,22,25,32,38,45,50,55,60,70,90};
+    }
+    // DIN 912 (default)
+    if (size == "M2")  return {3,4,5,6,8,10,12,14,16,20};
+    if (size == "M3")  return {4,5,6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,60,70};
+    if (size == "M4")  return {5,6,8,10,12,14,16,18,20,22,25,28,30,35,40,45,50,55,60,65,70,80,90,100};
+    if (size == "M5")  return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,130,140,150,160,170,180,200};
+    if (size == "M6")  return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,145,150,160,165,170,175,180,200};
+    if (size == "M8")  return {8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,140,145,150,155,160,165,170,180,185,190,200,220};
+    if (size == "M10") return {10,12,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,120,125,130,140,150,160,170,180,190,195,200,210,220,230,240,260,265,280,300};
+    if (size == "M12") return {16,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,130,135,140,150,160,170,180,190,200,210,220,230,240,260,280,300};
+    if (size == "M16") return {20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,120,130,140,150,160,170,180,190,195,200,210,220,230,240,250,260,280,300,340};
+    return {6,8,10,12,14,16,18,20,22,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,110,120,125,130,140,145,150,160,165,170,175,180,200};
+}
+
+void clampHardwareToCatalogue(ParamSolidDesc& desc) {
+    if (desc.shape != SplineShapeType::Nut &&
+        desc.shape != SplineShapeType::Washer &&
+        desc.shape != SplineShapeType::Bolt) {
+        return;
+    }
+    const auto types = hardwareTypesForShape(desc.shape);
+    if (!types.empty() && std::find(types.begin(), types.end(), desc.hardwareType) == types.end()) {
+        desc.hardwareType = (desc.shape == SplineShapeType::Bolt) ? "DIN 912" : types.front();
+    }
+    const auto sizes = hardwareSizesForType(desc.shape, desc.hardwareType);
+    if (!sizes.empty() && std::find(sizes.begin(), sizes.end(), desc.hardwareSize) == sizes.end()) {
+        if (std::find(sizes.begin(), sizes.end(), "M6") != sizes.end()) desc.hardwareSize = "M6";
+        else if (std::find(sizes.begin(), sizes.end(), "8/M6") != sizes.end()) desc.hardwareSize = "8/M6";
+        else desc.hardwareSize = sizes.front();
+    }
+    if (desc.shape == SplineShapeType::Bolt) {
+        const auto lens = boltLengthsMmForTypeSize(desc.hardwareType, desc.hardwareSize);
+        if (!lens.empty()) {
+            const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
+            const f64 curMm = desc.exactBoltLength.resolve(desc.boltLength, scToMm);
+            f64 best = lens.front();
+            f64 bestDiff = std::abs(best - (curMm > 0.0 ? curMm : 20.0));
+            for (f64 l : lens) {
+                const f64 diff = std::abs(l - (curMm > 0.0 ? curMm : 20.0));
+                if (diff < bestDiff) { bestDiff = diff; best = l; }
+            }
+            desc.boltLength = best * desc.unitScale;
+            desc.exactBoltLength.record(best, desc.boltLength);
+        }
+    }
+}
+
+std::string hardwareAutoName(const ParamSolidDesc& desc) {
+    if (desc.shape == SplineShapeType::Nut || desc.shape == SplineShapeType::Washer) {
+        return desc.hardwareType + " " + desc.hardwareSize;
+    }
+    if (desc.shape == SplineShapeType::Bolt) {
+        const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
+        const f64 lenMm = desc.exactBoltLength.resolve(desc.boltLength, scToMm);
+        char buf[32];
+        if (std::abs(lenMm - std::round(lenMm)) < 1e-6) {
+            std::snprintf(buf, sizeof(buf), "%.0f", std::round(lenMm));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1f", lenMm);
+        }
+        return desc.hardwareType + " " + desc.hardwareSize + "*" + buf;
+    }
+    return {};
+}
+
 } // namespace frame::parametric

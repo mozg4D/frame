@@ -598,7 +598,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             auto sel = scene.selectedEntities();
             if (sel.empty()) return {false, "No entities selected"};
             const size_t n = sel.size();
-            scene.deleteEntitiesWithUndo(sel, false);
+            scene.deleteEntitiesWithUndo(sel, true);
             return {true, "Deleted " + std::to_string(n) + " entities"};
         });
 
@@ -781,8 +781,14 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = "Cloner";
             d.kind = EntityKind::Cloner;
+            d.clonerParams.radialOrObjectCount = 5u;
             if (const auto* m = CommandBus::getArg<u32>(args, "mode")) d.clonerParams.mode = static_cast<ClonerMode>(std::min(*m, 3u));
-            if (const auto* cx = CommandBus::getArg<u32>(args, "countX")) d.clonerParams.countX = std::clamp(*cx, 1u, 64u);
+            if (const auto* cx = CommandBus::getArg<u32>(args, "countX")) {
+                d.clonerParams.countX = std::clamp(*cx, 1u, 64u);
+                if (d.clonerParams.mode == ClonerMode::Radial || d.clonerParams.mode == ClonerMode::Surface) {
+                    d.clonerParams.radialOrObjectCount = d.clonerParams.countX;
+                }
+            }
             if (const auto* cz = CommandBus::getArg<u32>(args, "countZ")) d.clonerParams.countZ = std::clamp(*cz, 1u, 64u);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId clId = scene.createEntity(d);
@@ -831,7 +837,8 @@ void registerCoreSceneCommands(CommandBus& bus,
                 d.local = sunMat;
             }
             d.lightParams.kind      = isPoint ? LightKind::Point : LightKind::Directional;
-            d.lightParams.intensity = static_cast<f32>(std::clamp(readDouble(args, "intensity", isPoint ? 28.0 : 2.8), 0.0, 1000.0));
+            d.lightParams.intensity = static_cast<f32>(std::clamp(readDouble(args, "intensity", isPoint ? 28.0 : 1.0), 0.0, 1000.0));
+            d.lightParams.radius    = isPoint ? 0.45f : 30.0f;
             const EntityId lid = createSelectedEntityWithUndo(scene, d, "Create Light");
             return {true, "Created " + d.name, lid};
         });
@@ -1119,8 +1126,8 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = "Extrude";
             d.kind = EntityKind::Extrude;
-            d.extrudeParams.depth     = readDouble(args, "depth", 0.85);
-            d.extrudeParams.bevelSize = readDouble(args, "bevelSize", 0.06);
+            d.extrudeParams.depth     = readDouble(args, "depth", 0.01);
+            d.extrudeParams.bevelSize = readDouble(args, "bevelSize", 0.0);
             d.colorRgba8 = packRgba8(128, 128, 128, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId exId = scene.createEntity(d);
@@ -1606,8 +1613,8 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = "Unite";
             d.kind = EntityKind::Unite;
-            if (const auto* r = CommandBus::getArg<u32>(args, "resolution")) d.uniteParams.resolution = std::clamp(*r, 8u, 512u);
-            d.uniteParams.smoothing = std::max(readDouble(args, "smoothing", 0.06), 0.0);
+            if (const auto* r = CommandBus::getArg<u32>(args, "resolution")) d.uniteParams.resolution = std::clamp(*r, 8u, 2048u);
+            d.uniteParams.smoothing = std::max(readDouble(args, "smoothing", 0.0), 0.0);
             if (const auto* o = CommandBus::getArg<u32>(args, "optimize")) d.uniteParams.optimize = std::min(*o, 100u);
             if (const auto* f = CommandBus::getArg<bool>(args, "fast")) d.uniteParams.fast = *f;
             d.colorRgba8 = packRgba8(128, 128, 128, 255);

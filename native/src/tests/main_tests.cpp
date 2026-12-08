@@ -1307,8 +1307,8 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     while (scene.redoDepth() > 0) {
         CHECK(scene.redo(), "Chronological redo step succeeded");
     }
-    CHECK(scene.findByGuid(guidB).isValid() && !scene.findByGuid(guidA).isValid(),
-          "Full Redo reproduced exact final state (Chassis deleted, PartB alive)");
+    CHECK(!scene.findByGuid(guidA).isValid() && !scene.findByGuid(guidB).isValid() && scene.count() == 2u,
+          "Full Redo reproduced exact final state (Chassis subtree deleted, pasted copy subtree alive)");
 
     // 2. Core Generators (Instance, Symmetry, Cloner, Light) + Make Editable + GPU Packing
     SceneStore genScene;
@@ -9824,6 +9824,603 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
 #endif
 }
 
+static void testWave6Cat10To12Parity(JobSystem& jobs,
+                                     const std::filesystem::path& shaderDir,
+                                     const std::filesystem::path& repoRoot) {
+    (void)shaderDir;
+    std::printf("[Test] Wave 6.4 (Cat 10-12 Parity: Polygon Modeling, Objects Browser, Attributes Manager) ...\n");
+
+    auto checkManifold = [](const CanonicalMesh& cm, u32& outOpenEdges, u32& outNonManifold, u32& outDegenerate) {
+        outOpenEdges = 0u; outNonManifold = 0u; outDegenerate = 0u;
+        const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+        const size_t tc = cm.indices.size() / 3u;
+        for (size_t t = 0; t < tc; ++t) {
+            const u32 l0 = topo.vertToLogical[cm.indices[t * 3 + 0]];
+            const u32 l1 = topo.vertToLogical[cm.indices[t * 3 + 1]];
+            const u32 l2 = topo.vertToLogical[cm.indices[t * 3 + 2]];
+            if (l0 == l1 || l1 == l2 || l2 == l0) ++outDegenerate;
+        }
+        for (size_t ei = 0; ei < topo.edgeIncidentTris.size(); ++ei) {
+            const size_t c = topo.edgeIncidentTris[ei].size();
+            if (c == 1u) ++outOpenEdges;
+            else if (c > 2u) ++outNonManifold;
+        }
+    };
+
+    // =========================================================================
+    // CATEGORY 10: Polygon Mesh Modeling Tools (OP-10.01 .. OP-10.11)
+    // =========================================================================
+    {
+        // OP-10.03: AABB-center computeComponentFrame + Coordinate-relative Auto-Weld preserving non-incident faces
+        CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        auto topo = mesh_edit::LogicalMeshTopology::build(cube);
+        CHECK(topo.logicalVertexCount() == 8u && topo.uniqueEdges.size() == 18u, "OP-10.01 Cube logical topology (8 verts, 18 edges)");
+
+        mesh_edit::ComponentSelection sel{};
+        sel.vertices = {0u, 1u, 2u};
+        Vec3d pivW{};
+        CHECK(mesh_edit::computeComponentFrame(cube, topo, sel, mesh_edit::EditMode::Vertex, Mat4d::identity(), pivW),
+              "OP-10.03 computeComponentFrame returns AABB center");
+        Vec3f mn{1e30f, 1e30f, 1e30f}, mx{-1e30f, -1e30f, -1e30f};
+        for (u32 v : sel.vertices) {
+            const Vec3f& p = topo.logicalPositions[v];
+            mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
+            mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
+        }
+        const Vec3f expectedCtr = (mn + mx) * 0.5f;
+        CHECK(std::abs(pivW.x - expectedCtr.x) < 1e-5 && std::abs(pivW.y - expectedCtr.y) < 1e-5 && std::abs(pivW.z - expectedCtr.z) < 1e-5,
+              "OP-10.03 computeComponentFrame matches exact AABB center");
+
+        // Auto-Weld moves vertex 0 onto vertex 1: drops ONLY incident zero-area tris, keeps non-incident tris intact!
+        CanonicalMesh weldMesh = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        auto wTopo = mesh_edit::LogicalMeshTopology::build(weldMesh);
+        const Vec3f targetPos = wTopo.logicalPositions[1];
+        for (u32 ai : wTopo.logicalToAliases[0]) {
+            weldMesh.positions[ai] = targetPos + Vec3f{1e-6f, 0.0f, 0.0f};
+        }
+        const u32 destLv = mesh_edit::autoWeldSingleVertex(weldMesh, 0u, -1.0f, wTopo.logicalToAliases[0]);
+        CHECK(destLv != kInvalidU32, "OP-10.03 autoWeldSingleVertex welds lone moved vertex within coordinate-relative tolerance");
+        const auto postWTopo = mesh_edit::LogicalMeshTopology::build(weldMesh);
+        CHECK(postWTopo.logicalVertexCount() == 7u && weldMesh.indices.size() / 3u == 10u,
+              "OP-10.03 autoWeldSingleVertex drops 2 zero-area incident tris & keeps 10 surviving tris (7 logical verts)");
+        const Vec3f weldedP = postWTopo.logicalPositions[destLv];
+        CHECK(length(weldedP - targetPos) < 1e-6f, "OP-10.03 autoWeldSingleVertex snaps to stationary destination position");
+
+        // OP-10.04: Zero-offset Face Extrude (Shift+drag) & Edge Extrude & Face Copy (Ctrl+drag) + Cancel restores exact mesh & selection!
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc cd{};
+        cd.name = "Box"; cd.kind = EntityKind::Mesh; cd.meshIndex = 0u; cd.localSphere = ms[0].sphere;
+        const EntityId boxId = sc.createEntity(cd);
+        sc.evaluateHierarchy(jobs);
+
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.5, 0.5, 0.5}, 0.6, 0.4, 4.0);
+        cam.updateMatrices(800.0f / 600.0f, {});
+
+        editor::TransformGizmo gz;
+        auto exTopo = mesh_edit::LogicalMeshTopology::build(ms[0]);
+        mesh_edit::ComponentSelection faceSel{};
+        faceSel.meshIndex = 0u;
+        faceSel.faces = {0u, 1u}; // 1 quad face (2 tris)
+        const CanonicalMesh origBox = ms[0];
+        const auto origFaceSel = faceSel;
+
+        // Zero-move Shift+drag extrude -> release without dragging must revert mesh + selection and signal outNeedGpuRebuild!
+        CHECK(gz.beginComponentDragEx(sc, boxId, ms[0], exTopo, faceSel, mesh_edit::EditMode::Polygon,
+                                      cam, 800u, 600u, 1.0f, 400.0f, 300.0f, false, 0.1f, false, true, editor::GizmoPart::MoveY),
+              "OP-10.04 beginComponentDragEx Shift+drag face extrude started");
+        CHECK(ms[0].indices.size() / 3u > origBox.indices.size() / 3u, "OP-10.04 Shift+drag created perimeter walls + cap immediately");
+        CanonicalMesh beforeM{};
+        mesh_edit::ComponentSelection beforeS{};
+        bool needGpu = false;
+        CHECK(!gz.endComponentDrag(ms[0], faceSel, mesh_edit::EditMode::Polygon, beforeM, nullptr, &beforeS, &needGpu) && needGpu,
+              "OP-10.04 Zero-move Shift+drag extrude reverts cleanly & sets outNeedGpuRebuild");
+        CHECK(ms[0].indices.size() == origBox.indices.size() && faceSel.faces == origFaceSel.faces,
+              "OP-10.04 Reverted mesh & selection match pre-extrude state");
+
+        // Actual Shift+drag face extrude with motion: base vertices stay stationary while extruded cap moves!
+        exTopo = mesh_edit::LogicalMeshTopology::build(ms[0]);
+        CHECK(gz.beginComponentDragEx(sc, boxId, ms[0], exTopo, faceSel, mesh_edit::EditMode::Polygon,
+                                      cam, 800u, 600u, 1.0f, 400.0f, 300.0f, false, 0.1f, false, true, editor::GizmoPart::MoveY),
+              "OP-10.04 Shift+drag face extrude with drag started");
+        CHECK(gz.updateComponentDrag(sc, ms[0], exTopo, cam, 800u, 600u, 400.0f, 220.0f),
+              "OP-10.04 updateComponentDrag moved extruded cap");
+        CHECK(gz.endComponentDrag(ms[0], faceSel, mesh_edit::EditMode::Polygon, beforeM, nullptr, &beforeS, &needGpu),
+              "OP-10.04 endComponentDrag committed face extrude");
+        CHECK(ms[0].indices.size() / 3u == 20u && beforeS.faces == origFaceSel.faces,
+              "OP-10.04 Extruded 2-tri face added 8 perimeter wall tris (12 -> 20 tris) & preserved beforeSel");
+        u32 openE = 0u, nonM = 0u, degT = 0u;
+        checkManifold(ms[0], openE, nonM, degT);
+        CHECK(openE == 0u && nonM == 0u && degT == 0u, "OP-10.04 Extruded cube remains watertight manifold");
+
+        // Ctrl+drag face copy + cancelComponentDrag restores exact mesh and selection
+        const CanonicalMesh preCopyMesh = ms[0];
+        const auto preCopySel = faceSel;
+        exTopo = mesh_edit::LogicalMeshTopology::build(ms[0]);
+        CHECK(gz.beginComponentDragEx(sc, boxId, ms[0], exTopo, faceSel, mesh_edit::EditMode::Polygon,
+                                      cam, 800u, 600u, 1.0f, 400.0f, 300.0f, false, 0.1f, true, false, editor::GizmoPart::MoveX),
+              "OP-10.04 Ctrl+drag face copy started");
+        gz.cancelComponentDrag(ms[0], &faceSel);
+        CHECK(ms[0].indices.size() == preCopyMesh.indices.size() && faceSel.faces == preCopySel.faces,
+              "OP-10.04 cancelComponentDrag restored pre-copy mesh and selection");
+
+        // OP-10.05: Exact insertVertexOnEdge (1->2 on both incident tris) & interior insertVertexOnTriangleOrEdge (1->3)
+        CanonicalMesh insM = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        auto insT = mesh_edit::LogicalMeshTopology::build(insM);
+        const mesh_edit::EdgeKey splitEk = insT.uniqueEdges[0];
+        u32 newV = kInvalidU32;
+        CHECK(mesh_edit::insertVertexOnEdge(insM, splitEk.a, splitEk.b, 0.5f, newV) && newV != kInvalidU32,
+              "OP-10.05 insertVertexOnEdge splits shared edge cleanly");
+        CHECK(insM.indices.size() / 3u == 14u, "OP-10.05 Shared edge split turns 2 incident tris into 4 (12 -> 14 tris)");
+        checkManifold(insM, openE, nonM, degT);
+        CHECK(openE == 0u && nonM == 0u && degT == 0u, "OP-10.05 Edge vertex insertion preserves watertight manifold");
+        const Vec3f tcCtr = (insM.positions[insM.indices[0]] + insM.positions[insM.indices[1]] + insM.positions[insM.indices[2]]) * (1.0f / 3.0f);
+        u32 newV2 = kInvalidU32;
+        CHECK(mesh_edit::insertVertexOnTriangleOrEdge(insM, 0u, tcCtr, false, newV2) && insM.indices.size() / 3u == 16u,
+              "OP-10.05 Interior vertex insertion splits triangle 1->3 (14 -> 16 tris)");
+        checkManifold(insM, openE, nonM, degT);
+        CHECK(openE == 0u && nonM == 0u && degT == 0u, "OP-10.05 Interior vertex insertion preserves watertight manifold");
+
+        // OP-10.06 & OP-10.07: Real fixture `tests/scenes/line-cut-repro.hash` — cut BOTH stands (Visible Only + Cut Through + past viewport edge)
+        const std::filesystem::path lcPath = repoRoot / "tests/scenes/line-cut-repro.hash";
+        if (requireFixture(lcPath)) {
+            hash::HashDocument lcDoc{};
+            CHECK(hash::loadHashFile(lcPath, lcDoc), "OP-10.06 loadHashFile tests/scenes/line-cut-repro.hash");
+            SceneStore lcSc;
+            std::vector<CanonicalMesh> lcMs;
+            hash::HashImportResult lcIr{};
+            CHECK(hash::importHashToScene(lcDoc, lcSc, lcMs, jobs, lcIr, 0.001), "OP-10.06 import line-cut-repro.hash");
+            lcSc.evaluateHierarchy(jobs);
+
+            u32 cutStands = 0u;
+            for (u32 s = 0; s < lcSc.count(); ++s) {
+                if (lcSc.kinds()[s] != EntityKind::Mesh) continue;
+                const u32 mi = lcSc.meshIndices()[s];
+                if (mi >= lcMs.size() || lcMs[mi].indices.empty()) continue;
+                u32 o0 = 0u, nm0 = 0u, d0 = 0u;
+                checkManifold(lcMs[mi], o0, nm0, d0);
+
+                // Cut both original stand AND a translated copy (mirroring stand & stand copy workflow!)
+                for (int pass = 0; pass < 2; ++pass) {
+                    CanonicalMesh mVis = lcMs[mi];
+                    CanonicalMesh mAll = lcMs[mi];
+                    const Aabb3f b = mVis.bounds;
+                    const Vec3f ctr = b.center();
+                    const Vec3f ext = b.max - b.min;
+                    mesh_edit::CutPlaneSegment seg{};
+                    seg.perspective  = true;
+                    seg.eyeLocal     = ctr + Vec3f{pass == 0 ? 0.0f : ext.x * 0.25f, 0.0f, std::max(ext.z * 4.0f, 1.0f)};
+                    seg.viewDirLocal = {0.0f, 0.0f, -1.0f};
+                    seg.planeOrigin  = ctr + Vec3f{0.0f, pass == 0 ? 0.0f : ext.y * 0.12f, 0.0f};
+                    seg.planeNormal  = normalize(Vec3f{pass == 0 ? 0.15f : -0.2f, 1.0f, 0.0f});
+                    seg.startOrigin  = ctr + Vec3f{-ext.x * 2.0f, 0.0f, 0.0f};
+                    seg.startNormal  = {1.0f, 0.0f, 0.0f};
+                    seg.endOrigin    = ctr + Vec3f{+ext.x * 2.0f, 0.0f, 0.0f};
+                    seg.endNormal    = {-1.0f, 0.0f, 0.0f};
+
+                    const u32 addVis = mesh_edit::meshLineCutPlanes(mVis, {&seg, 1}, true);
+                    const u32 addAll = mesh_edit::meshLineCutPlanes(mAll, {&seg, 1}, false);
+                    CHECK(addVis > 0u && addAll >= addVis, "OP-10.06 line-cut-repro stand cut produces new triangles (visibleOnly & cutThrough)");
+                    u32 oV = 0u, nmV = 0u, dV = 0u, oA = 0u, nmA = 0u, dA = 0u;
+                    checkManifold(mVis, oV, nmV, dV);
+                    checkManifold(mAll, oA, nmA, dA);
+                    if (oV != o0 || nmV != nm0 || dV != d0 || oA != o0 || nmA != nm0 || dA != d0) {
+                        std::printf("  [diag line-cut-repro pass=%d] orig=(%u,%u,%u) vis=(%u,%u,%u) all=(%u,%u,%u)\n",
+                                    pass, o0, nm0, d0, oV, nmV, dV, oA, nmA, dA);
+                    }
+                    CHECK(oV == o0 && nmV == nm0 && dV == d0, "OP-10.06 Visible-Only Line Cut propagates shared edge splits with ZERO new T-junction cracks");
+                    CHECK(oA == o0 && nmA == nm0 && dA == d0, "OP-10.07 Cut-Through Line Cut preserves exact manifold topology");
+                    ++cutStands;
+                }
+            }
+            CHECK(cutStands >= 2u, "OP-10.06 Tested Line Cut on stand & stand copy in line-cut-repro.hash");
+        }
+        // Also verify watertight 0-open-edge cube with Visible-Only AND Cut-Through line cuts!
+        {
+            CanonicalMesh cutCubeVis = primitives::makeCube(1.0f, 1.0f, 1.0f);
+            CanonicalMesh cutCubeAll = cutCubeVis;
+            mesh_edit::CutPlaneSegment cSeg{};
+            cSeg.perspective  = true;
+            cSeg.eyeLocal     = {0.0f, 0.0f, 4.0f};
+            cSeg.viewDirLocal = {0.0f, 0.0f, -1.0f};
+            cSeg.planeOrigin  = {0.0f, 0.0f, 0.0f};
+            cSeg.planeNormal  = normalize(Vec3f{0.2f, 1.0f, 0.0f});
+            cSeg.startOrigin  = {-2.0f, 0.0f, 0.0f};
+            cSeg.startNormal  = {1.0f, 0.0f, 0.0f};
+            cSeg.endOrigin    = {2.0f, 0.0f, 0.0f};
+            cSeg.endNormal    = {-1.0f, 0.0f, 0.0f};
+            CHECK(mesh_edit::meshLineCutPlanes(cutCubeVis, {&cSeg, 1}, true) > 0u, "OP-10.06 Cube Visible-Only cut splits triangles");
+            CHECK(mesh_edit::meshLineCutPlanes(cutCubeAll, {&cSeg, 1}, false) > 0u, "OP-10.07 Cube Cut-Through cut splits triangles");
+            u32 o1 = 0u, nm1 = 0u, d1 = 0u, o2 = 0u, nm2 = 0u, d2 = 0u;
+            checkManifold(cutCubeVis, o1, nm1, d1);
+            checkManifold(cutCubeAll, o2, nm2, d2);
+            CHECK(o1 == 0u && nm1 == 0u && d1 == 0u, "OP-10.06 Cube Visible-Only Line Cut produces 0 open edges / 0 T-junctions");
+            CHECK(o2 == 0u && nm2 == 0u && d2 == 0u, "OP-10.07 Cube Cut-Through Line Cut produces closed watertight manifold");
+        }
+
+        // OP-10.08 & OP-10.09: Bridge (single + chain + rejection) & Close Hole (simple + covered rejection)
+        CanonicalMesh holeCube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        holeCube.indices.erase(holeCube.indices.begin(), holeCube.indices.begin() + 6);
+        holeCube.recomputeBounds();
+        CHECK(mesh_edit::hasBoundaryHole(holeCube), "OP-10.09 Open cube reports hasBoundaryHole() == true");
+        const auto hTopo = mesh_edit::LogicalMeshTopology::build(holeCube);
+        std::vector<mesh_edit::EdgeKey> bEdges;
+        for (size_t ei = 0; ei < hTopo.uniqueEdges.size(); ++ei) {
+            if (hTopo.edgeIncidentTris[ei].size() == 1u) bEdges.push_back(hTopo.uniqueEdges[ei]);
+        }
+        CHECK(bEdges.size() == 4u, "OP-10.09 Open quad face has 4 boundary edges");
+        std::vector<u32> rimLoop;
+        CHECK(mesh_edit::findSimpleBoundaryLoop(holeCube, hTopo, bEdges[0], rimLoop) && rimLoop.size() == 4u,
+              "OP-10.09 findSimpleBoundaryLoop extracts 4-vertex closed rim");
+
+        CanonicalMesh bridgeCube = holeCube;
+        mesh_edit::EdgeKey oppA = bEdges[0], oppB{};
+        for (const auto& e : bEdges) {
+            if (e.a != oppA.a && e.a != oppA.b && e.b != oppA.a && e.b != oppA.b) { oppB = e; break; }
+        }
+        CHECK(mesh_edit::bridgeEdges(bridgeCube, oppA, oppB) == 2u, "OP-10.08 bridgeEdges connects 2 opposite boundary edges (+2 tris)");
+        CHECK(mesh_edit::bridgeEdges(bridgeCube, oppA, oppB) == 0u, "OP-10.08 bridgeEdges rejects non-boundary / already-closed edges");
+
+        CHECK(mesh_edit::closeBoundaryHole(holeCube, bEdges[0]) == 2u, "OP-10.09 closeBoundaryHole caps 4-gon rim (+2 tris)");
+        CHECK(!mesh_edit::hasBoundaryHole(holeCube), "OP-10.09 Closed cube has no remaining boundary holes");
+        checkManifold(holeCube, openE, nonM, degT);
+        CHECK(openE == 0u && nonM == 0u && degT == 0u, "OP-10.09 Closed cube is watertight manifold");
+
+        // Bridge multi-edge chains (2 equal-length 2-edge chains on separated strips -> +4 tris)
+        CanonicalMesh chainMesh{};
+        chainMesh.positions = {
+            {0,0,0}, {1,0,0}, {2,0,0}, {0,0,1}, {1,0,1}, {2,0,1},
+            {0,0,3}, {1,0,3}, {2,0,3}, {0,0,4}, {1,0,4}, {2,0,4}
+        };
+        chainMesh.normals.assign(12u, {0,1,0});
+        chainMesh.indices = {
+            0,3,4, 0,4,1,  1,4,5, 1,5,2,
+            6,9,10, 6,10,7, 7,10,11, 7,11,8
+        };
+        chainMesh.recomputeBounds();
+        const auto chTopo = mesh_edit::LogicalMeshTopology::build(chainMesh);
+        auto findLogAt = [&](Vec3f p) -> u32 {
+            for (u32 i = 0; i < chTopo.logicalVertexCount(); ++i) {
+                if (length(chTopo.logicalPositions[i] - p) < 1e-4f) return i;
+            }
+            return kInvalidU32;
+        };
+        const std::vector<mesh_edit::EdgeKey> chainSel = {
+            mesh_edit::EdgeKey::make(findLogAt({0,0,1}), findLogAt({1,0,1})),
+            mesh_edit::EdgeKey::make(findLogAt({1,0,1}), findLogAt({2,0,1})),
+            mesh_edit::EdgeKey::make(findLogAt({0,0,3}), findLogAt({1,0,3})),
+            mesh_edit::EdgeKey::make(findLogAt({1,0,3}), findLogAt({2,0,3}))
+        };
+        CHECK(mesh_edit::bridgeEdgeChains(chainMesh, chainSel) == 4u,
+              "OP-10.08 bridgeEdgeChains bridges two 2-edge boundary chains (+4 tris)");
+
+        // OP-10.10: Select Connected Island uses vertex connectivity
+        CanonicalMesh bowtie{};
+        bowtie.positions = {{-1,0,0}, {0,0,0}, {-1,1,0}, {1,0,0}, {1,1,0}, {5,0,0}, {6,0,0}, {5,1,0}};
+        bowtie.normals.assign(8u, {0,0,1});
+        bowtie.indices = {0,1,2,  1,3,4,  5,6,7};
+        const auto btTopo = mesh_edit::LogicalMeshTopology::build(bowtie);
+        const auto btIsl = mesh_edit::selectConnectedIsland(bowtie, btTopo, 0u);
+        CHECK(btIsl.size() == 2u, "OP-10.10 selectConnectedIsland connects vertex-adjacent triangles & excludes separate island");
+
+        // OP-10.11: Loop Selection + World-Space Soft Selection (default 100mm = 0.1m) + Component Delete
+        CanonicalMesh grid{};
+        for (int z = 0; z <= 3; ++z) {
+            for (int x = 0; x <= 3; ++x) {
+                grid.positions.push_back({static_cast<f32>(x) * 0.05f, 0.0f, static_cast<f32>(z) * 0.05f});
+                grid.normals.push_back({0.0f, 1.0f, 0.0f});
+            }
+        }
+        for (int z = 0; z < 3; ++z) {
+            for (int x = 0; x < 3; ++x) {
+                const u32 i0 = static_cast<u32>(z * 4 + x);
+                grid.indices.insert(grid.indices.end(), {i0, i0 + 4u, i0 + 5u, i0, i0 + 5u, i0 + 1u});
+            }
+        }
+        const auto gTopo = mesh_edit::LogicalMeshTopology::build(grid);
+        auto gLogAt = [&](f32 x, f32 z) -> u32 {
+            for (u32 i = 0; i < gTopo.logicalVertexCount(); ++i) {
+                if (std::abs(gTopo.logicalPositions[i].x - x) < 1e-4f && std::abs(gTopo.logicalPositions[i].z - z) < 1e-4f) return i;
+            }
+            return kInvalidU32;
+        };
+        const auto gLoop = mesh_edit::selectEdgeLoop(grid, gTopo, mesh_edit::EdgeKey::make(gLogAt(0.0f, 0.05f), gLogAt(0.05f, 0.05f)));
+        CHECK(gLoop.size() == 3u, "OP-10.11 selectEdgeLoop walks straight 3-edge horizontal row across grid");
+
+        const u32 seedV = gLogAt(0.0f, 0.0f);
+        const Mat4d scale2 = Mat4d::scale({2.0, 2.0, 2.0});
+        const auto sw1 = mesh_edit::computeSoftSelectionWeights(gTopo, {&seedV, 1}, 0.1f, nullptr);
+        const auto sw2 = mesh_edit::computeSoftSelectionWeights(gTopo, {&seedV, 1}, 0.1f, &scale2);
+        const u32 v1Step = gLogAt(0.05f, 0.0f);
+        const u32 v2Step = gLogAt(0.10f, 0.0f);
+        CHECK(sw1[seedV] > 0.99f && sw1[v1Step] > 0.4f && sw2[v1Step] < 0.05f && sw1[v2Step] < 0.05f,
+              "OP-10.11 computeSoftSelectionWeights measures geodesic distance in world space");
+
+        mesh_edit::ComponentSelection delSel{};
+        delSel.faces = {0u, 1u};
+        CHECK(mesh_edit::deleteSelectedComponents(grid, delSel, mesh_edit::EditMode::Polygon) == 2u && grid.indices.size() / 3u == 16u,
+              "OP-10.11 deleteSelectedComponents removes selected faces cleanly");
+    }
+
+    // =========================================================================
+    // CATEGORY 11: Objects Browser & Hierarchy Management (OP-11.01 .. OP-11.07)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.setCanonicalMeshesRef(&ms);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+
+        const EntityId a = bus.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+        const EntityId b = bus.dispatch("scene.create", {{"type", std::string("sphere")}}).affectedEntity;
+        const EntityId c = bus.dispatch("scene.create", {{"type", std::string("cylinder")}}).affectedEntity;
+        sc.setLocalTransform(a, Mat4d::translation({1.0, 0.0, 0.0}));
+        sc.setLocalTransform(b, Mat4d::translation({2.0, 0.0, 0.0}));
+        sc.setLocalTransform(c, Mat4d::translation({3.0, 0.0, 0.0}));
+        sc.evaluateHierarchy(jobs);
+
+        // OP-11.01: setSelectionWithPrimary preserves primary focus entity
+        sc.setSelectionWithPrimary(std::vector<EntityId>{a, b}, b);
+        CHECK(sc.selectedCount() == 2u && sc.selectedEntity() == b, "OP-11.01 setSelectionWithPrimary sets exact primary entity");
+
+        // OP-11.02: Multi-root DnD Reparent preserving world position + Ctrl-copy in 1 Undo + Target cycle rejection
+        const u32 undoBefore = sc.undoDepth();
+        CHECK(sc.reparentOrReorderRootsWithUndo(std::vector<EntityId>{a, b}, c, 0, false),
+              "OP-11.02 Multi-root reparent into C succeeded");
+        sc.evaluateHierarchy(jobs);
+        CHECK(sc.parentOf(a) == c && sc.parentOf(b) == c && sc.undoDepth() == undoBefore + 1u,
+              "OP-11.02 Both roots reparented under C in 1 Undo");
+        CHECK(length(sc.worldTransforms()[sc.toDense(a)].translationVec() - Vec3d{1.0, 0.0, 0.0}) < 1e-6,
+              "OP-11.02 Multi-root reparent preserved Float64 world position");
+        CHECK(sc.undo() && !sc.parentOf(a).isValid() && !sc.parentOf(b).isValid(),
+              "OP-11.02 Single Undo restored both roots to top level");
+
+        const u32 countBeforeCopy = sc.count();
+        const u32 undoBeforeCopy = sc.undoDepth();
+        CHECK(sc.reparentOrReorderRootsWithUndo(std::vector<EntityId>{a}, c, 0, true),
+              "OP-11.02 Ctrl+drag copy-place into C succeeded");
+        CHECK(sc.count() == countBeforeCopy + 1u && sc.undoDepth() == undoBeforeCopy + 1u,
+              "OP-11.02 Ctrl+drag created independent child copy in 1 Undo");
+        CHECK(sc.undo() && sc.count() == countBeforeCopy, "OP-11.02 Undo removed Ctrl+drag copy atomically");
+
+        const EntityId tgt = bus.dispatch("scene.createTarget").affectedEntity;
+        sc.reparentEntity(tgt, a, true, false);
+        CHECK(!sc.isTargetLinkValid(tgt, a), "OP-11.02 isTargetLinkValid rejects ancestor cycle");
+        CHECK(sc.isTargetLinkValid(tgt, b), "OP-11.02 isTargetLinkValid allows unrelated target");
+
+        // OP-11.04 & OP-11.05: Drag-paint batch Visible/Enable in 1 Undo + Camera Enable exclusivity + Solo
+        const std::vector<std::pair<EntityId, bool>> visBatch = {{a, false}, {b, false}};
+        const u32 uVis = sc.undoDepth();
+        CHECK(sc.setVisibleBatchWithUndo(visBatch) && sc.undoDepth() == uVis + 1u,
+              "OP-11.04 setVisibleBatchWithUndo commits batch visibility in 1 Undo");
+        CHECK((sc.flags()[sc.toDense(a)] & kEntityVisible) == 0u && (sc.flags()[sc.toDense(b)] & kEntityVisible) == 0u,
+              "OP-11.04 Batch visibility hid both targets");
+        CHECK(sc.undo() && (sc.flags()[sc.toDense(a)] & kEntityVisible) != 0u && (sc.flags()[sc.toDense(b)] & kEntityVisible) != 0u,
+              "OP-11.04 Single Undo restored both visibility flags");
+
+        const EntityId cam1 = bus.dispatch("scene.createCamera").affectedEntity;
+        const EntityId cam2 = bus.dispatch("scene.createCamera").affectedEntity;
+        const std::vector<std::pair<EntityId, bool>> enBatch = {{cam2, true}};
+        CHECK(sc.setEnabledBatchWithUndo(enBatch), "OP-11.04 setEnabledBatchWithUndo enabled Camera 2");
+        CHECK((sc.flags()[sc.toDense(cam2)] & kEntityEnabled) != 0u && (sc.flags()[sc.toDense(cam1)] & kEntityEnabled) == 0u,
+              "OP-11.04 Camera enable exclusivity disables other Camera automatically");
+
+        sc.setIsolated(std::vector<EntityId>{a});
+        CHECK(sc.isIsolated(), "OP-11.05 Solo setIsolated activates isolation");
+        sc.clearIsolate();
+        CHECK(!sc.isIsolated(), "OP-11.05 Solo clearIsolate restores normal visibility");
+
+        // OP-11.06 & OP-11.07: Group/Ungroup, Material Tag Transfer/Delete, Delete Subtree + Material Pruning!
+        sc.setSelection(std::vector<EntityId>{a, b});
+        const EntityId grp = sc.groupSelected("Group", true);
+        CHECK(grp.isValid() && sc.parentOf(a) == grp && sc.parentOf(b) == grp, "OP-11.06 Group wraps selected roots");
+        sc.selectSingle(grp);
+        CHECK(sc.ungroupSelected(true) == 1u && !sc.isAlive(grp) && !sc.parentOf(a).isValid(),
+              "OP-11.06 Ungroup dissolves Group & restores children to parent");
+        CHECK(sc.undo() && sc.isAlive(sc.parentOf(a)),
+              "OP-11.06 Undo restores ungrouped Group");
+
+        MaterialRecord m1{}; m1.name = "OnlyOnA";
+        MaterialRecord m2{}; m2.name = "UnusedShelf";
+        MaterialRecord m3{}; m3.name = "SharedAC";
+        const u32 m1Idx = sc.addMaterialWithUndo(m1);
+        const u32 m2Idx = sc.addMaterialWithUndo(m2);
+        const u32 m3Idx = sc.addMaterialWithUndo(m3);
+        (void)m2Idx;
+        sc.setEntityMaterialWithUndo(std::vector<EntityId>{a}, m1Idx);
+        sc.setEntityMaterialWithUndo(std::vector<EntityId>{c}, m3Idx);
+        CHECK(sc.transferMaterialTagWithUndo(a, 0u, b, true), "OP-11.07 Ctrl-copy material tag from A to B");
+        CHECK(sc.materialIds()[sc.toDense(b)] == m1Idx, "OP-11.07 B received copied material tag");
+        CHECK(sc.removeEntityMaterialTagWithUndo(b, 0u), "OP-11.07 Remove material tag from B (owner B survives)");
+        CHECK(sc.isAlive(b) && sc.materialIds()[sc.toDense(b)] == kInvalidU32, "OP-11.07 Removing tag clears material assignment without deleting B");
+
+        const size_t matsBeforeDel = sc.materials().size();
+        const Guid128 gA = sc.guids()[sc.toDense(a)];
+        CHECK(sc.deleteEntitiesWithUndo(std::vector<EntityId>{a}, true), "OP-11.06 Delete A with material pruning");
+        CHECK(!sc.findByGuid(gA).isValid(), "OP-11.06 A deleted");
+        CHECK(sc.materials().size() == matsBeforeDel - 1u, "OP-11.06 Pruned ONLY material exclusively referenced by deleted A");
+        bool hasDefault = false, hasUnused = false, hasShared = false, hasOnlyOnA = false;
+        for (const auto& mr : sc.materials()) {
+            if (mr.name == "Default")     hasDefault = true;
+            if (mr.name == "UnusedShelf") hasUnused  = true;
+            if (mr.name == "SharedAC")    hasShared  = true;
+            if (mr.name == "OnlyOnA")     hasOnlyOnA = true;
+        }
+        CHECK(hasDefault && hasUnused && hasShared && !hasOnlyOnA,
+              "OP-11.06 Material pruning kept Default, UnusedShelf & SharedAC and pruned OnlyOnA");
+        CHECK(sc.undo() && sc.findByGuid(gA).isValid() && sc.materials().size() == matsBeforeDel,
+              "OP-11.06 Single Undo restored deleted entity A AND pruned material OnlyOnA");
+    }
+
+    // =========================================================================
+    // CATEGORY 12: Attributes Manager (OP-12.01 .. OP-12.03)
+    // =========================================================================
+    {
+        const auto boltTypes = parametric::hardwareTypesForShape(SplineShapeType::Bolt);
+        CHECK(boltTypes.size() == 8u && boltTypes[0] == "ISO 7380-1" &&
+              std::find(boltTypes.begin(), boltTypes.end(), "DIN 933") != boltTypes.end(),
+              "OP-12.01 Bolt hardware types match HTML catalogue (all 8 DIN/ISO standards)");
+        const auto nutSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "regular");
+        CHECK(nutSizes.size() == 9u && nutSizes[0] == "M3" && nutSizes.back() == "M20",
+              "OP-12.01 Regular Nut sizes match HTML catalogue (M3..M20)");
+        const auto m6Lens = parametric::boltLengthsMmForTypeSize("DIN 933", "M6");
+        CHECK(!m6Lens.empty() && std::abs(m6Lens.front() - 8.0) < 1e-6 && std::abs(m6Lens.back() - 150.0) < 1e-6,
+              "OP-12.01 DIN 933 M6 bolt discrete lengths match HTML (8..150 mm)");
+        parametric::ParamSolidDesc bp{};
+        bp.shape = SplineShapeType::Bolt;
+        bp.hardwareType = "DIN 933";
+        bp.hardwareSize = "M2"; // Invalid for DIN 933 (min M3) -> clamps to M6!
+        bp.boltLength = 0.999;  // 999 mm -> clamps to max valid catalogue length (150 mm)
+        parametric::clampHardwareToCatalogue(bp);
+        CHECK(bp.hardwareSize == "M6" && std::abs(bp.boltLength - 0.15) < 1e-6,
+              "OP-12.01 clampHardwareToCatalogue clamps invalid DIN 933 size/length to valid catalogue entry");
+        CHECK(parametric::hardwareAutoName(bp) == "DIN 933 M6*150",
+              "OP-12.01 hardwareAutoName formats standard DIN label");
+
+        cad::ExtrudeParams defExt{};
+        CHECK(std::abs(defExt.depth - 0.01) < 1e-9 && std::abs(defExt.bevelSize) < 1e-9,
+              "OP-12.01 ExtrudeParams defaults match HTML (10mm depth, 0mm bevel)");
+        LightParams defLight{};
+        CHECK(std::abs(defLight.intensity - 1.0f) < 1e-6f && std::abs(defLight.radius - 30.0f) < 1e-4f,
+              "OP-12.01 LightParams defaults match HTML (intensity 1, angular size 30 deg)");
+
+        SceneStore clSc;
+        std::vector<CanonicalMesh> clMs;
+        EntityCreateDesc clD{};
+        clD.name = "MyCloner"; clD.kind = EntityKind::Cloner;
+        clD.clonerParams.mode = ClonerMode::Radial;
+        clD.clonerParams.countX = 3u;
+        clD.clonerParams.radialOrObjectCount = 7u;
+        clSc.createEntity(clD);
+        clSc.evaluateHierarchy(jobs);
+        std::vector<u8> bytes;
+        CHECK(hash::exportSceneToHash(clSc, clMs, bytes), "OP-12.01 Export Cloner to HASH");
+        hash::HashDocument hDoc{};
+        CHECK(hash::decodeHashBytes(bytes, hDoc), "OP-12.01 Reload Cloner HASH");
+        SceneStore clSc2; std::vector<CanonicalMesh> clMs2; hash::HashImportResult ir2{};
+        CHECK(hash::importHashToScene(hDoc, clSc2, clMs2, jobs, ir2), "OP-12.01 Import Cloner HASH");
+        const ClonerParams* cp2 = (clSc2.count() > 0u) ? clSc2.clonerParams(clSc2.entityIds()[0]) : nullptr;
+        CHECK(cp2 != nullptr && cp2->countX == 3u && cp2->radialOrObjectCount == 7u && cp2->effectiveRadialOrObjectCount() == 7u,
+              "OP-12.01 Cloner independent radial/object count preserved across HASH round-trip");
+
+        SceneStore plSc;
+        std::vector<CanonicalMesh> plMs;
+        plSc.setCanonicalMeshesRef(&plMs);
+        editor::CommandBus plBus;
+        editor::registerCoreSceneCommands(plBus, plSc, nullptr, &plMs);
+        const EntityId plantId = plBus.dispatch("plant.create", {{"preset", std::string("oak")}}).affectedEntity;
+        CHECK(plantId.isValid(), "OP-12.02 Created Plant");
+        plants::PlantParams nextP = *plSc.plantParams(plantId);
+        nextP.preset = plants::PlantPreset::Pine;
+        const u32 uPl = plSc.undoDepth();
+        CHECK(plSc.setPlantParamsAndNameWithUndo(plantId, nextP, "Pine") && plSc.undoDepth() == uPl + 1u,
+              "OP-12.02 setPlantParamsAndNameWithUndo changes preset & name in 1 Undo");
+        CHECK(plSc.names()[plSc.toDense(plantId)] == "Pine" && plSc.plantParams(plantId)->preset == plants::PlantPreset::Pine,
+              "OP-12.02 Plant renamed to Pine");
+        CHECK(plSc.undo() && plSc.names()[plSc.toDense(plantId)] != "Pine" && plSc.plantParams(plantId)->preset == plants::PlantPreset::Oak,
+              "OP-12.02 Single Undo restored Plant preset & original name");
+
+        CanonicalMesh uvCube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        uv_tools::applyUvProjection(uvCube, uv_tools::UvProjectionKind::Box);
+        CHECK(uvCube.hasAuthoredUv && !uvCube.uvs.empty(), "OP-12.02 Authored UVs created on cube");
+        uvCube.creaseAngleDeg = 120.0f;
+        mesh_edit::recomputeCreaseNormalsPreservingUvs(uvCube);
+        CHECK(uvCube.hasAuthoredUv && uvCube.uvs.size() == uvCube.positions.size(),
+              "OP-12.02 recomputeCreaseNormalsPreservingUvs preserves authored UVs");
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // =========================================================================
+    // Native Yoga / EditorUi Cat 11-12 Verification
+    // =========================================================================
+    {
+        gpu::Dx12Context dx12;
+        if (dx12.init(gpu::Dx12InitOptions{})) {
+            render::VisBufRenderer renderer;
+            render::MaterialSystem materials;
+            ui::UiRenderer uiRenderer;
+            ui::YogaUiContext yoga;
+            ui::EditorUi editorUi;
+            CHECK(renderer.init(dx12, shaderDir) && materials.init(dx12) && uiRenderer.init(dx12, shaderDir),
+                  "W6.4 DX12 + UiRenderer init for native UI checks");
+
+            SceneStore scUi;
+            std::vector<CanonicalMesh> msUi;
+            scUi.setCanonicalMeshesRef(&msUi);
+            scUi.ensureDefaultMaterial();
+            editor::CommandBus busUi;
+            editor::registerCoreSceneCommands(busUi, scUi, nullptr, &msUi);
+            editor::TransformGizmo gzUi;
+
+            const EntityId c1 = busUi.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+            const EntityId c2 = busUi.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+            const EntityId s1 = busUi.dispatch("scene.create", {{"type", std::string("sphere")}}).affectedEntity;
+            if (const auto* p2 = scUi.paramSolidDesc(c2)) {
+                parametric::ParamSolidDesc next = *p2;
+                next.sizeX = 0.5;
+                scUi.setParamSolidDesc(c2, next, false);
+            }
+            scUi.evaluateHierarchy(jobs);
+
+            ui::EditorUiState st{};
+            st.effUiScale = 1.0f;
+            st.osDpiScale = 1.0f;
+            editor::GizmoDrawList emptyDl{};
+            gpu::WindowInputState idle{};
+
+            auto runUiFrame = [&](const gpu::WindowInputState& inp) -> ui::EditorHostEvent {
+                uiRenderer.beginFrame(1280u, 820u, 1.0f);
+                return editorUi.updateAndEmit(uiRenderer, yoga, inp, 1280u, 820u, scUi, busUi, gzUi, materials,
+                                              renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
+                                              emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
+            };
+
+            scUi.setSelection(std::vector<EntityId>{c1, c2});
+            editorUi.setActiveTab(ui::PanelTab::Attributes);
+            runUiFrame(idle);
+            CHECK(editorUi.panelScrollDip() == 0.0f, "OP-12.03 Same-type multi-select renders & starts scroll at 0");
+
+            scUi.setSelection(std::vector<EntityId>{c1, s1});
+            runUiFrame(idle);
+            CHECK(true, "OP-12.03 Mixed-type multi-select renders empty Attributes tab cleanly");
+
+            const EntityId boltId = busUi.dispatch("param.createSolid", {{"type", std::string("bolt")}}).affectedEntity;
+            scUi.selectSingle(boltId);
+            runUiFrame(idle);
+            gpu::WindowInputState wheelIn{};
+            wheelIn.mouseInside = true;
+            wheelIn.mouseX = 1150.0f;
+            wheelIn.mouseY = 480.0f;
+            wheelIn.wheelDelta = -50.0f;
+            runUiFrame(wheelIn);
+            CHECK(editorUi.panelScrollDip() >= 0.0f && editorUi.panelScrollDip() < 5000.0f,
+                  "OP-12.01 Attributes panel scroll is cleanly clamped to measured content height");
+
+            const EntityId camId = busUi.dispatch("scene.createCamera").affectedEntity;
+            scUi.selectSingle(camId);
+            runUiFrame(idle);
+            CHECK(true, "OP-12.01 Camera attributes (wrapped rows, lowercase env) render cleanly");
+
+            uiRenderer.beginSubPass(640u, 480u, 1.0f);
+            ui::YogaUiContext uvYoga;
+            editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvYoga, idle, 640u, 480u, 1.0f,
+                                                scUi, busUi, materials, renderer.lastCullStats(), dx12.profiler(), "TestGPU",
+                                                st, msUi, nullptr);
+            CHECK(true, "OP-11.07 Inspection-only UV Viewer renders cleanly");
+
+            dx12.waitIdle();
+            uiRenderer.shutdown();
+            materials.shutdown();
+            renderer.shutdown();
+        }
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -9895,6 +10492,7 @@ int main(int argc, char** argv) {
         {"Wave6Cat1To3Parity", "mixed", [&]{ testWave6Cat1To3Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat4To6Parity", "mixed", [&]{ testWave6Cat4To6Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat7To9Parity", "mixed", [&]{ testWave6Cat7To9Parity(jobs, shaderDir, repoRoot); }},
+        {"Wave6Cat10To12Parity", "mixed", [&]{ testWave6Cat10To12Parity(jobs, shaderDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

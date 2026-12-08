@@ -2136,7 +2136,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             else if (ctype == "object") desc.clonerParams.mode = ClonerMode::Surface;
             else if (ctype == "linear") desc.clonerParams.mode = ClonerMode::Linear;
             else                        desc.clonerParams.mode = ClonerMode::Grid;
-            if (auto v = obj.spline->findNumberParam("count"))      desc.clonerParams.countX = static_cast<u32>(std::clamp(std::lround(*v), 1l, 10000l));
+            if (auto v = obj.spline->findNumberParam("count"))      desc.clonerParams.radialOrObjectCount = static_cast<u32>(std::clamp(std::lround(*v), 1l, 10000l));
             if (auto v = obj.spline->findNumberParam("count x"))    desc.clonerParams.countX = static_cast<u32>(std::clamp(std::lround(*v), 1l, 256l));
             if (auto v = obj.spline->findNumberParam("count y"))    desc.clonerParams.countY = static_cast<u32>(std::clamp(std::lround(*v), 1l, 64l));
             if (auto v = obj.spline->findNumberParam("count z"))    desc.clonerParams.countZ = static_cast<u32>(std::clamp(std::lround(*v), 1l, 256l));
@@ -3867,7 +3867,7 @@ bool exportSceneToHash(const SceneStore& scene,
                                  : (cp->mode == ClonerMode::Surface ? "object"
                                  : (cp->mode == ClonerMode::Linear  ? "linear" : "matrix"));
                 sb.params.push_back({"type", std::string(tStr)});
-                sb.params.push_back({"count", static_cast<f64>(cp->countX)});
+                sb.params.push_back({"count", static_cast<f64>(cp->effectiveRadialOrObjectCount())});
                 sb.params.push_back({"count x", static_cast<f64>(cp->countX)});
                 sb.params.push_back({"count y", static_cast<f64>(cp->countY)});
                 sb.params.push_back({"count z", static_cast<f64>(cp->countZ)});

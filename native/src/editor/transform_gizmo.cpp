@@ -1878,19 +1878,27 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     compStartPositions_   = mesh.positions;
     compAffectedLogVerts_ = affected;
     compDirectVertIndices_.clear();
+    compExtrudeEdgeAliasPairs_.clear();
+    compVertexGroupMutated_ = false;
     compExcludedVerts_.clear();
     for (u32 lv : affected) {
         if (lv < topo.logicalToAliases.size()) {
             for (u32 mv : topo.logicalToAliases[lv]) compExcludedVerts_.insert(mv);
         }
     }
-    compUseSoftSel_       = softSelection && (softRadius > 1e-5f);
+    // Canonical HTML: Soft Selection applies in Vertex mode only, with world-space geodesic distances
+    compUseSoftSel_       = (mode == mesh_edit::EditMode::Vertex) && softSelection && (softRadius > 1e-9f);
     compSoftWeights_.clear();
+    u32 softWeightedCount = 0u;
     if (compUseSoftSel_) {
-        compSoftWeights_ = mesh_edit::computeSoftSelectionWeights(topo, affected, softRadius);
+        compSoftWeights_ = mesh_edit::computeSoftSelectionWeights(topo, affected, softRadius, &ownerWorld);
+        for (f32 w : compSoftWeights_) {
+            if (w > 1e-5f) ++softWeightedCount;
+        }
     }
     compTopologyMutated_  = false;
-    compSingleVertex_     = loneVert && !compUseSoftSel_;
+    // Allow single-vertex Auto-Weld even with Soft Selection enabled if fewer than 2 vertices are weighted!
+    compSingleVertex_     = loneVert && (!compUseSoftSel_ || softWeightedCount < 2u);
 
     Vec3d rayO{}, rayD{};
     cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
@@ -1960,36 +1968,98 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
                                    : hitTestFrame(pivotWorld, basis, preAllowScale, preAllowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (testPart == GizmoPart::None) return false;
 
-    // Frame contract: Ctrl wins over Shift!
+    // Frame contract (AGENTS.md:50): Ctrl wins over Shift!
     // - Polygon + Ctrl: copy complete selected triangles only
     // - Edge + Ctrl/Shift: extrude selected edges
     // - Polygon + Shift: extrude perimeter walls (no interior walls)
+    // - Vertex group (2+ verts) + Ctrl/Shift: copy/extrude complete selected triangles, or extrude vertex-pair edges
     CanonicalMesh savedPreOp;
     const mesh_edit::ComponentSelection savedPreSel = sel;
     bool mutated = false;
-    bool isFaceCopy = false;
+    bool vertexGroupMutated = false;
+    std::vector<u32> directVerts;
+    std::vector<std::pair<u32, u32>> edgeAliasPairs;
     if (!pivotEdit_) {
         if (ctrlCopy && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
             savedPreOp = mesh;
             if (mesh_edit::duplicateSelectedFaces(mesh, sel) > 0) {
-                topo = mesh_edit::LogicalMeshTopology::build(mesh);
+                const u32 triCount = static_cast<u32>(mesh.indices.size() / 3);
+                for (u32 f : sel.faces) {
+                    if (f >= triCount) continue;
+                    directVerts.push_back(mesh.indices[f * 3 + 0]);
+                    directVerts.push_back(mesh.indices[f * 3 + 1]);
+                    directVerts.push_back(mesh.indices[f * 3 + 2]);
+                }
                 mutated = true;
-                isFaceCopy = true;
             }
         } else if ((ctrlCopy || shiftExtrude) && mode == mesh_edit::EditMode::Edge && !sel.edges.empty()) {
             savedPreOp = mesh;
-            if (mesh_edit::extrudeSelectedEdges(mesh, sel, Vec3f{0.0f, 0.0f, 0.0f}) > 0) {
-                topo = mesh_edit::LogicalMeshTopology::build(mesh);
+            if (mesh_edit::extrudeSelectedEdges(mesh, sel, Vec3f{0.0f, 0.0f, 0.0f}, true, &directVerts, &edgeAliasPairs) > 0) {
                 mutated = true;
             }
         } else if (shiftExtrude && mode == mesh_edit::EditMode::Polygon && !sel.faces.empty()) {
             savedPreOp = mesh;
             const Vec3f zeroOff{0.0f, 0.0f, 0.0f};
-            if (mesh_edit::extrudeSelectedFaces(mesh, sel, 0.0f, &zeroOff) > 0) {
-                topo = mesh_edit::LogicalMeshTopology::build(mesh);
+            if (mesh_edit::extrudeSelectedFaces(mesh, sel, 0.0f, &zeroOff, true, &directVerts) > 0) {
                 mutated = true;
             }
+        } else if ((ctrlCopy || shiftExtrude) && mode == mesh_edit::EditMode::Vertex && sel.vertices.size() >= 2) {
+            std::unordered_set<u32> vSet(sel.vertices.begin(), sel.vertices.end());
+            const u32 triCount = static_cast<u32>(mesh.indices.size() / 3);
+            std::vector<u32> completeFaces;
+            for (u32 t = 0; t < triCount; ++t) {
+                const u32 l0 = topo.vertToLogical[mesh.indices[t * 3 + 0]];
+                const u32 l1 = topo.vertToLogical[mesh.indices[t * 3 + 1]];
+                const u32 l2 = topo.vertToLogical[mesh.indices[t * 3 + 2]];
+                if (vSet.contains(l0) && vSet.contains(l1) && vSet.contains(l2)) {
+                    completeFaces.push_back(t);
+                }
+            }
+            if (!completeFaces.empty()) {
+                savedPreOp = mesh;
+                mesh_edit::ComponentSelection tmpSel;
+                tmpSel.meshIndex = sel.meshIndex;
+                tmpSel.faces = std::move(completeFaces);
+                if (ctrlCopy) {
+                    if (mesh_edit::duplicateSelectedFaces(mesh, tmpSel) > 0) {
+                        const u32 newTriCount = static_cast<u32>(mesh.indices.size() / 3);
+                        for (u32 f : tmpSel.faces) {
+                            if (f >= newTriCount) continue;
+                            directVerts.push_back(mesh.indices[f * 3 + 0]);
+                            directVerts.push_back(mesh.indices[f * 3 + 1]);
+                            directVerts.push_back(mesh.indices[f * 3 + 2]);
+                        }
+                        mutated = true;
+                        vertexGroupMutated = true;
+                    }
+                } else {
+                    const Vec3f zeroOff{0.0f, 0.0f, 0.0f};
+                    if (mesh_edit::extrudeSelectedFaces(mesh, tmpSel, 0.0f, &zeroOff, true, &directVerts) > 0) {
+                        mutated = true;
+                        vertexGroupMutated = true;
+                    }
+                }
+            } else {
+                std::vector<mesh_edit::EdgeKey> completeEdges;
+                for (const auto& ek : topo.uniqueEdges) {
+                    if (vSet.contains(ek.a) && vSet.contains(ek.b)) completeEdges.push_back(ek);
+                }
+                if (!completeEdges.empty()) {
+                    savedPreOp = mesh;
+                    mesh_edit::ComponentSelection tmpSel;
+                    tmpSel.meshIndex = sel.meshIndex;
+                    tmpSel.edges = std::move(completeEdges);
+                    if (mesh_edit::extrudeSelectedEdges(mesh, tmpSel, Vec3f{0.0f, 0.0f, 0.0f}, true, &directVerts, &edgeAliasPairs) > 0) {
+                        mutated = true;
+                        vertexGroupMutated = true;
+                    }
+                }
+            }
         }
+    }
+
+    if (mutated) {
+        topo = mesh_edit::LogicalMeshTopology::build(mesh);
     }
 
     if (!beginComponentDrag(scene, ownerId, mesh, topo, sel, mode, cam, viewW, viewH, uiScale, mouseX, mouseY,
@@ -2003,26 +2073,17 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
     }
 
     if (mutated) {
-        compBeforeMesh_      = std::move(savedPreOp);
-        compBeforeSel_       = savedPreSel;
-        compTopologyMutated_ = true;
-        if (isFaceCopy) {
-            // Move ONLY the copied faces' alias vertices, never the coincident original faces!
-            std::vector<u32> copiedVerts;
-            copiedVerts.reserve(sel.faces.size() * 3);
-            const u32 triCount = static_cast<u32>(mesh.indices.size() / 3);
-            for (u32 f : sel.faces) {
-                if (f >= triCount) continue;
-                copiedVerts.push_back(mesh.indices[f * 3 + 0]);
-                copiedVerts.push_back(mesh.indices[f * 3 + 1]);
-                copiedVerts.push_back(mesh.indices[f * 3 + 2]);
-            }
-            std::sort(copiedVerts.begin(), copiedVerts.end());
-            copiedVerts.erase(std::unique(copiedVerts.begin(), copiedVerts.end()), copiedVerts.end());
-            compDirectVertIndices_ = std::move(copiedVerts);
-            compExcludedVerts_.clear();
-            for (u32 vi : compDirectVertIndices_) compExcludedVerts_.insert(vi);
-        }
+        compBeforeMesh_            = std::move(savedPreOp);
+        compBeforeSel_             = savedPreSel;
+        compTopologyMutated_       = true;
+        compVertexGroupMutated_    = vertexGroupMutated;
+        compExtrudeEdgeAliasPairs_ = std::move(edgeAliasPairs);
+        // Move ONLY the newly copied/extruded alias vertices so zero-offset extrusions NEVER drag base vertices!
+        std::sort(directVerts.begin(), directVerts.end());
+        directVerts.erase(std::unique(directVerts.begin(), directVerts.end()), directVerts.end());
+        compDirectVertIndices_ = std::move(directVerts);
+        compExcludedVerts_.clear();
+        for (u32 vi : compDirectVertIndices_) compExcludedVerts_.insert(vi);
     }
     return true;
 }
@@ -2080,7 +2141,10 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
                                       mesh_edit::ComponentSelection& sel,
                                       mesh_edit::EditMode mode,
                                       CanonicalMesh& outBeforeMesh,
-                                      u32* outAutoWeldedVert) {
+                                      u32* outAutoWeldedVert,
+                                      mesh_edit::ComponentSelection* outBeforeSel,
+                                      bool* outNeedGpuRebuild) {
+    if (outNeedGpuRebuild) *outNeedGpuRebuild = false;
     if (!dragging_ || !componentDrag_) return false;
     const GizmoPart finishedPart = activePart_;
     const bool wasPivotEdit = dragPivotEdit_;
@@ -2095,12 +2159,15 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
         if (!wasPivotEdit && compTopologyMutated_) {
             mesh = std::move(compBeforeMesh_);
             sel  = compBeforeSel_;
+            if (outNeedGpuRebuild) *outNeedGpuRebuild = true;
         }
         compBeforeMesh_ = CanonicalMesh{};
         compBeforeSel_.clear();
         compStartPositions_.clear();
         compAffectedLogVerts_.clear();
         compDirectVertIndices_.clear();
+        compExtrudeEdgeAliasPairs_.clear();
+        compVertexGroupMutated_ = false;
         compSoftWeights_.clear();
         compUseSoftSel_      = false;
         compTopologyMutated_ = false;
@@ -2114,27 +2181,84 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
         tempCompBasis_      = Mat4d::polarDecomposeBasis(Mat4d::mulAffine(lastValidWorldDelta_, tempCompBasis_));
     }
 
+    // Snapshot moved positions of extruded/copied frontier vertices before recomputeCreaseNormalsPreservingUvs reindexes them!
+    std::vector<std::pair<Vec3f, Vec3f>> movedEdgePairPos;
+    if (compTopologyMutated_ && mode == mesh_edit::EditMode::Edge && !compExtrudeEdgeAliasPairs_.empty()) {
+        movedEdgePairPos.reserve(compExtrudeEdgeAliasPairs_.size());
+        for (const auto& [a, b] : compExtrudeEdgeAliasPairs_) {
+            if (a < mesh.positions.size() && b < mesh.positions.size()) {
+                movedEdgePairPos.push_back({mesh.positions[a], mesh.positions[b]});
+            }
+        }
+    }
+    std::vector<Vec3f> movedDirectPos;
+    if (compTopologyMutated_ && compVertexGroupMutated_ && !compDirectVertIndices_.empty()) {
+        movedDirectPos.reserve(compDirectVertIndices_.size());
+        for (u32 vi : compDirectVertIndices_) {
+            if (vi < mesh.positions.size()) movedDirectPos.push_back(mesh.positions[vi]);
+        }
+    }
+
     // Frame contract: Only completed single-vertex Move may auto-weld within its editable owner!
     u32 weldedDest = kInvalidU32;
     if (isMoveGizmoPart(finishedPart) && compSingleVertex_ && !compTopologyMutated_ &&
         mode == mesh_edit::EditMode::Vertex && compAffectedLogVerts_.size() == 1) {
-        weldedDest = mesh_edit::autoWeldSingleVertex(mesh, compAffectedLogVerts_[0]);
-        if (weldedDest != kInvalidU32) {
+        std::vector<u32> movedAliases(compExcludedVerts_.begin(), compExcludedVerts_.end());
+        weldedDest = mesh_edit::autoWeldSingleVertex(mesh, compAffectedLogVerts_[0], -1.0f, movedAliases);
+        if (mesh.indices.empty()) {
+            sel.clear();
+        } else if (weldedDest != kInvalidU32) {
             sel.vertices = {weldedDest};
         } else {
             mesh_edit::recomputeCreaseNormalsPreservingUvs(mesh);
         }
     } else {
         mesh_edit::recomputeCreaseNormalsPreservingUvs(mesh);
+        if (!movedEdgePairPos.empty()) {
+            const mesh_edit::LogicalMeshTopology postTopo = mesh_edit::LogicalMeshTopology::build(mesh);
+            sel.edges.clear();
+            auto findLog = [&](const Vec3f& p) -> u32 {
+                u32 best = 0; f32 bd = std::numeric_limits<f32>::max();
+                for (u32 i = 0; i < postTopo.logicalVertexCount(); ++i) {
+                    const Vec3f d = postTopo.logicalPositions[i] - p;
+                    const f32 dd = dot(d, d);
+                    if (dd < bd) { bd = dd; best = i; }
+                }
+                return best;
+            };
+            for (const auto& [pa, pb] : movedEdgePairPos) {
+                const mesh_edit::EdgeKey nek = mesh_edit::EdgeKey::make(findLog(pa), findLog(pb));
+                if (nek.a != nek.b) sel.selectEdge(nek, true, false);
+            }
+        } else if (!movedDirectPos.empty()) {
+            const mesh_edit::LogicalMeshTopology postTopo = mesh_edit::LogicalMeshTopology::build(mesh);
+            sel.vertices.clear();
+            auto findLog = [&](const Vec3f& p) -> u32 {
+                u32 best = 0; f32 bd = std::numeric_limits<f32>::max();
+                for (u32 i = 0; i < postTopo.logicalVertexCount(); ++i) {
+                    const Vec3f d = postTopo.logicalPositions[i] - p;
+                    const f32 dd = dot(d, d);
+                    if (dd < bd) { bd = dd; best = i; }
+                }
+                return best;
+            };
+            for (const Vec3f& p : movedDirectPos) {
+                sel.selectVertex(findLog(p), true, false);
+            }
+        }
     }
 
     if (outAutoWeldedVert) *outAutoWeldedVert = weldedDest;
+    if (outBeforeSel) *outBeforeSel = compBeforeSel_;
+    if (outNeedGpuRebuild) *outNeedGpuRebuild = true;
     outBeforeMesh = std::move(compBeforeMesh_);
     compBeforeMesh_ = CanonicalMesh{};
     compBeforeSel_.clear();
     compStartPositions_.clear();
     compAffectedLogVerts_.clear();
     compDirectVertIndices_.clear();
+    compExtrudeEdgeAliasPairs_.clear();
+    compVertexGroupMutated_ = false;
     compSoftWeights_.clear();
     compUseSoftSel_      = false;
     compTopologyMutated_ = false;
@@ -2143,14 +2267,18 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
     return true;
 }
 
-void TransformGizmo::cancelComponentDrag(CanonicalMesh& mesh) {
+void TransformGizmo::cancelComponentDrag(CanonicalMesh& mesh,
+                                         mesh_edit::ComponentSelection* sel) {
     if (!dragging_ || !componentDrag_) return;
     mesh           = std::move(compBeforeMesh_);
+    if (sel) *sel  = compBeforeSel_;
     compBeforeMesh_ = CanonicalMesh{};
     compBeforeSel_.clear();
     compStartPositions_.clear();
     compAffectedLogVerts_.clear();
     compDirectVertIndices_.clear();
+    compExtrudeEdgeAliasPairs_.clear();
+    compVertexGroupMutated_ = false;
     compSoftWeights_.clear();
     compUseSoftSel_      = false;
     compTopologyMutated_ = false;

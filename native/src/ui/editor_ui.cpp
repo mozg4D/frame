@@ -103,8 +103,8 @@ constexpr u32 kActUvBoxRot45      = 534u;
 constexpr u32 kActPulleyProfBase  = 540u;   // 540..544 -> GT2/GT3/GT5/H3M/H5M
 constexpr u32 kActPlantPresetBase = 550u;   // 550..565 -> 16 presets
 constexpr u32 kActPaneOpenBase      = 570u;   // 570..573 -> viewport pane 0..3 open detached window
-constexpr u32 kActExtStartTypeTog   = 574u;
-constexpr u32 kActExtEndTypeTog     = 575u;
+constexpr u32 kActExtStartFlat      = 574u;
+constexpr u32 kActExtEndFlat        = 575u;
 constexpr u32 kActStockCarPresetBase = 576u;  // 576..585 -> 10 carPaintPresets
 constexpr u32 kActStockHumanMan     = 586u;
 constexpr u32 kActStockHumanWoman   = 587u;
@@ -162,6 +162,9 @@ constexpr u32 kActMenuMorphRowShowCurves = 966u;
 constexpr u32 kActClnAlignParallel     = 967u;
 constexpr u32 kActClnAlignTangent      = 968u;
 constexpr u32 kActStockCarPresetCyc    = 969u;
+constexpr u32 kActExtStartRound        = 970u;
+constexpr u32 kActExtEndRound          = 971u;
+constexpr u32 kActParamBoltLenCyc      = 972u;
 
 constexpr u32 kActNumEditBase     = 1000u;  // 1000 + NumericFieldId
 constexpr u32 kActNumScrubBase    = 1200u;  // 1200 + NumericFieldId
@@ -326,6 +329,11 @@ void EditorUi::resetForNewScene() {
     matListScrollDip_    = 0.0f;
     texGridScrollDip_    = 0.0f;
     panelPanning_        = false;
+    browserPanning_      = false;
+    lastPanelMaxScrollDip_ = 0.0f;
+    lastMatListMaxScrollDip_ = 0.0f;
+    lastTexGridMaxScrollDip_ = 0.0f;
+    lastAttrPanelEntity_ = EntityId::invalid();
     editingDoc_          = false;
     docScrollLine_       = 0;
     showCurves_          = false;
@@ -338,18 +346,33 @@ void EditorUi::resetForNewScene() {
     selectedTexCardIdx_  = kInvalidU32;
     editFieldId_         = kNumNone;
     editDirty_           = false;
+    editFieldMixedBlank_ = false;
     editSessionMutated_  = false;
     editSessionBeforeRoots_.clear();
+    editSessionBeforeAttr_.clear();
     scrubFieldId_        = kNumNone;
+    scrubBeforeAttr_.clear();
+    enumScrubBeforeAttr_.clear();
     hslBarDragging_      = -1;
     textEditMode_        = TextEditMode::None;
     textEditEntity_      = EntityId::invalid();
     textEditBuffer_.clear();
+    textEditCaret_       = 0;
+    textEditSelectAll_   = false;
     browserDragging_     = false;
     browserDragEntity_   = EntityId::invalid();
+    browserDragRoots_.clear();
+    browserMatTagDragging_ = false;
+    browserMatTagDragSrc_  = EntityId::invalid();
+    browserMatTagDragChipIdx_ = 0u;
+    browserMatTagDragMatId_   = kInvalidU32;
+    refDropFocused_      = false;
+    browserClearedComponents_ = false;
+    hasPendingCompCoordDelta_ = false;
     assetDragging_       = false;
     assetDragKind_       = DragAssetKind::None;
     treePainting_        = false;
+    treePaintOriginals_.clear();
     timelineDragging_       = false;
     playbackSpeed_          = 1.0;
     lastPlaybackClockSec_   = -1.0;
@@ -364,6 +387,8 @@ void EditorUi::resetForNewScene() {
     numCtxFieldId_       = 0u;
     selectedTagKind_     = SelectedTagKind::None;
     selectedTagOwner_    = EntityId::invalid();
+    selectedTagChipIdx_  = 0u;
+    selectedTagMatId_    = kInvalidU32;
     closeContextMenu();
     uvPan_               = {0.0f, 0.0f};
     uvZoom_              = 1.0f;
@@ -401,11 +426,13 @@ void EditorUi::showToast(std::string msg, f64 durationSec) {
 void EditorUi::beginRenameSelectedEntity(const SceneStore& scene) {
     const EntityId sel = scene.selectedEntity();
     if (!sel.isValid() || !scene.isAlive(sel)) return;
-    editFieldId_    = kNumNone;
-    editingDoc_     = false;
-    textEditMode_   = TextEditMode::RenameEntity;
-    textEditEntity_ = sel;
-    textEditBuffer_ = scene.names()[scene.toDense(sel)];
+    editFieldId_       = kNumNone;
+    editingDoc_        = false;
+    textEditMode_      = TextEditMode::RenameEntity;
+    textEditEntity_    = sel;
+    textEditBuffer_    = scene.names()[scene.toDense(sel)];
+    textEditCaret_     = textEditBuffer_.size();
+    textEditSelectAll_ = true;
 }
 
 bool EditorUi::takeUvBeforeSnapshot(CanonicalMesh& outBefore) {
@@ -503,15 +530,20 @@ void EditorUi::openObjectBrowserContextMenu(f32 mouseX, f32 mouseY, const SceneS
     };
     bool convertible = !targets.empty();
     bool morphable   = !targets.empty();
+    bool allGroups   = !targets.empty();
     for (EntityId id : targets) {
-        if (!scene.isAlive(id)) { convertible = false; morphable = false; break; }
+        if (!scene.isAlive(id)) { convertible = false; morphable = false; allGroups = false; break; }
         const EntityKind k = scene.kinds()[scene.toDense(id)];
         if (!isConvertibleKind(k)) convertible = false;
         if (k != EntityKind::Mesh && k != EntityKind::Spline && k != EntityKind::SplinePatch) morphable = false;
+        if (k != EntityKind::Group || scene.opaqueObjectParams(id) != nullptr) allGroups = false;
     }
 
     std::vector<PopupMenuItem> items;
     items.push_back({"Group", EditorHostEvent::GroupSelected});
+    if (allGroups) {
+        items.push_back({"Ungroup", EditorHostEvent::UngroupSelected});
+    }
     if (!scene.childrenOf(rowEntity).empty()) {
         items.push_back({"Select children", EditorHostEvent::SelectChildren});
     }
@@ -1445,6 +1477,21 @@ void EditorUi::applyCoordField(SceneStore& scene,
     const Vec3d effectiveStretchPivot = ctx.symActive ? ctx.symOccToSource.transformPoint(pivotW) : pivotW;
     const Vec3d effectiveStretchAxis  = ctx.symActive ? normalize(ctx.symOccToSource.transformVector(stretchAxis)) : stretchAxis;
 
+    const bool hasCompEdit = (!pivotEdit && ctx.rootsSpan().size() == 1 && compSel &&
+                              (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()));
+    if (hasCompEdit) {
+        hasPendingCompCoordDelta_ = true;
+        pendingCompDelta_         = effectiveDelta;
+        pendingCompUseStretch_    = useStretch;
+        pendingCompStretchAxis_   = effectiveStretchAxis;
+        pendingCompStretchRatio_  = stretchRatio;
+        pendingCompStretchPivot_  = effectiveStretchPivot;
+        pendingCompRecordUndo_    = recordUndo;
+        pendingCompIsRevert_      = false;
+        pendingCompIsLive_        = !recordUndo;
+        return;
+    }
+
     const auto applyRoots = ctx.rootsSpan();
     TransformDeltaEntry entry{};
     entry.items.reserve(applyRoots.size());
@@ -1585,6 +1632,132 @@ void EditorUi::applyMaterialField(SceneStore& scene,
     bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", m}, {"recordUndo", recordUndo}});
 }
 
+std::vector<EntityId> EditorUi::selectedSameTypeEntities(const SceneStore& scene) {
+    const EntityId sel = scene.selectedEntity();
+    if (!sel.isValid() || !scene.isAlive(sel)) return {};
+    const u32 selSlot = scene.toDense(sel);
+    const EntityKind k0 = scene.kinds()[selSlot];
+    const auto* ps0 = (k0 == EntityKind::ParamSolid)  ? scene.paramSolidDesc(sel)  : nullptr;
+    const auto* sp0 = (k0 == EntityKind::ParamSpline) ? scene.paramSplineDesc(sel) : nullptr;
+    const auto* sa0 = (k0 == EntityKind::StockAsset)  ? scene.stockAssetParams(sel): nullptr;
+    const auto* sd0 = (k0 == EntityKind::Spline)      ? scene.splineData(sel)      : nullptr;
+    std::vector<EntityId> out;
+    out.push_back(sel);
+    const auto& flags = scene.flags();
+    const auto& kinds = scene.kinds();
+    const auto& eids  = scene.entityIds();
+    const u32 n = scene.count();
+    for (u32 si = 0; si < n; ++si) {
+        if ((flags[si] & kEntitySelected) == 0u || si == selSlot) continue;
+        if (kinds[si] != k0) return {};
+        const EntityId eid = eids[si];
+        if (k0 == EntityKind::ParamSolid) {
+            const auto* b = scene.paramSolidDesc(eid);
+            if (!ps0 || !b || ps0->shape != b->shape) return {};
+        } else if (k0 == EntityKind::ParamSpline) {
+            const auto* b = scene.paramSplineDesc(eid);
+            if (!sp0 || !b || sp0->shape != b->shape) return {};
+        } else if (k0 == EntityKind::StockAsset) {
+            const auto* b = scene.stockAssetParams(eid);
+            if (!sa0 || !b || sa0->kind != b->kind) return {};
+        } else if (k0 == EntityKind::Spline) {
+            const auto* b = scene.splineData(eid);
+            if (!sd0 || !b || sd0->isSurfacePatch != b->isSurfacePatch) return {};
+        }
+        out.push_back(eid);
+    }
+    return out;
+}
+
+std::vector<EditorUi::AttrEntitySnap> EditorUi::captureAttrSnaps(const SceneStore& scene, const std::vector<EntityId>& ids) {
+    std::vector<AttrEntitySnap> snaps;
+    snaps.reserve(ids.size());
+    for (EntityId eid : ids) {
+        if (!eid.isValid() || !scene.isAlive(eid)) continue;
+        const u32 sl = scene.toDense(eid);
+        AttrEntitySnap sn{};
+        sn.id   = eid;
+        sn.guid = scene.guids()[sl];
+        sn.kind = scene.kinds()[sl];
+        sn.name = scene.names()[sl];
+        switch (sn.kind) {
+        case EntityKind::Light:       if (const auto* p = scene.lightParams(eid))       sn.light = *p; break;
+        case EntityKind::Cloner:      if (const auto* p = scene.clonerParams(eid))      sn.cloner = *p; break;
+        case EntityKind::Extrude:     if (const auto* p = scene.extrudeParams(eid))     sn.extrude = *p; break;
+        case EntityKind::Lathe:       if (const auto* p = scene.latheParams(eid))       sn.lathe = *p; break;
+        case EntityKind::Sweep:       if (const auto* p = scene.sweepParams(eid))       sn.sweep = *p; break;
+        case EntityKind::Unite:       if (const auto* p = scene.uniteParams(eid))       sn.unite = *p; break;
+        case EntityKind::Boolean:     if (const auto* p = scene.booleanParams(eid))     sn.booleanP = *p; break;
+        case EntityKind::Symmetry:    if (const auto* p = scene.symmetryParams(eid))    sn.sym = *p; break;
+        case EntityKind::Camera:      if (const auto* p = scene.cameraParams(eid))      sn.cam = *p; break;
+        case EntityKind::SplinePatch:
+        case EntityKind::Spline:
+            if (const auto* p = scene.splinePatchParams(eid)) { sn.spPatch = *p; sn.hasSpPatch = true; }
+            if (const auto* p = scene.splineData(eid))        { sn.spData = *p; }
+            break;
+        case EntityKind::ParamSolid:  if (const auto* p = scene.paramSolidDesc(eid))    sn.paramSolid = *p; break;
+        case EntityKind::ParamSpline: if (const auto* p = scene.paramSplineDesc(eid))   sn.paramSpline = *p; break;
+        case EntityKind::Plant:       if (const auto* p = scene.plantParams(eid))       sn.plant = *p; break;
+        case EntityKind::StockAsset:  if (const auto* p = scene.stockAssetParams(eid))  sn.stock = *p; break;
+        case EntityKind::Instance:    if (const auto* p = scene.instanceParams(eid))    sn.inst = *p; break;
+        case EntityKind::Target:      if (const auto* p = scene.targetParams(eid))      sn.tgt = *p; break;
+        default: break;
+        }
+        snaps.push_back(std::move(sn));
+    }
+    return snaps;
+}
+
+void EditorUi::restoreAttrSnaps(SceneStore& scene, const std::vector<AttrEntitySnap>& snaps) {
+    for (const auto& sn : snaps) {
+        const EntityId eid = scene.findByGuid(sn.guid);
+        if (!eid.isValid() || !scene.isAlive(eid)) continue;
+        const u32 sl = scene.toDense(eid);
+        if (scene.names()[sl] != sn.name) scene.setName(eid, sn.name);
+        switch (sn.kind) {
+        case EntityKind::Light:       scene.setLightParams(eid, sn.light, false); break;
+        case EntityKind::Cloner:      scene.setClonerParams(eid, sn.cloner, false); break;
+        case EntityKind::Extrude:     scene.setExtrudeParams(eid, sn.extrude, false); break;
+        case EntityKind::Lathe:       scene.setLatheParams(eid, sn.lathe, false); break;
+        case EntityKind::Sweep:       scene.setSweepParams(eid, sn.sweep, false); break;
+        case EntityKind::Unite:       scene.setUniteParams(eid, sn.unite, false); break;
+        case EntityKind::Boolean:     scene.setBooleanParams(eid, sn.booleanP, false); break;
+        case EntityKind::Symmetry:    scene.setSymmetryParams(eid, sn.sym, false); break;
+        case EntityKind::Camera:      scene.setCameraParams(eid, sn.cam, false); break;
+        case EntityKind::SplinePatch:
+        case EntityKind::Spline:
+            if (sn.hasSpPatch) scene.setSplinePatchParams(eid, sn.spPatch, false);
+            else if (scene.splineData(eid)) scene.setSplineData(eid, sn.spData, false);
+            break;
+        case EntityKind::ParamSolid:  scene.setParamSolidDesc(eid, sn.paramSolid, false); break;
+        case EntityKind::ParamSpline: scene.setParamSplineDesc(eid, sn.paramSpline, false); break;
+        case EntityKind::Plant:       scene.setPlantParams(eid, sn.plant, false); break;
+        case EntityKind::StockAsset:
+            if (sn.stock.kind == "car") scene.applyStockCarColorPreset(eid, sn.stock.preset, false);
+            else scene.setStockAssetParams(eid, sn.stock, false);
+            break;
+        case EntityKind::Instance:    scene.setInstanceParams(eid, sn.inst, false); break;
+        case EntityKind::Target:      scene.setTargetParams(eid, sn.tgt, false); break;
+        default: break;
+        }
+    }
+}
+
+void EditorUi::commitAttrSnapsUndo(SceneStore& scene,
+                                   const char* label,
+                                   const std::vector<AttrEntitySnap>& before,
+                                   const std::vector<AttrEntitySnap>& after) {
+    if (before.empty() || after.empty()) return;
+    HistoryEntry he{};
+    he.label = label ? label : "Edit Attributes";
+    HistoryCustomOp op{};
+    op.approxBytes = (before.size() + after.size()) * 512u;
+    op.undoFn = [s = &scene, before]() { restoreAttrSnaps(*s, before); };
+    op.redoFn = [s = &scene, after]()  { restoreAttrSnaps(*s, after); };
+    he.ops.push_back(std::move(op));
+    scene.commitHistory(std::move(he));
+}
+
 EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f64 newValue, bool recordUndo) {
     if (!std::isfinite(newValue)) return EditorHostEvent::None;
     if (fieldId == kTlCurFrame) {
@@ -1606,7 +1779,7 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
         return EditorHostEvent::ApplyMeshCreaseAngle;
     }
     if (fieldId == kSoftSelRadius) {
-        pendingSoftSelRadius_ = static_cast<f32>(std::clamp(newValue / displayUnitScale(displayUnit_), 0.001, 500.0));
+        pendingSoftSelRadius_ = static_cast<f32>(std::clamp(newValue / displayUnitScale(displayUnit_), 1e-12, 500.0));
         return EditorHostEvent::ApplySoftSelRadius;
     }
 
@@ -1614,117 +1787,12 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
     if (!sel.isValid() || !scene.isAlive(sel)) return EditorHostEvent::None;
     const f64 invSc = 1.0 / displayUnitScale(displayUnit_);
 
-    if (fieldId == kLightInt || fieldId == kLightTemp || fieldId == kLightRad ||
-        fieldId == kLightColR || fieldId == kLightColG || fieldId == kLightColB) {
-        if (const LightParams* lp = scene.lightParams(sel)) {
-            LightParams next = *lp;
-            if (fieldId == kLightInt) {
-                next.intensity = static_cast<f32>(std::clamp(newValue * 0.01, 0.0, 10000.0));
-            } else if (fieldId == kLightTemp) {
-                next.temperatureK = static_cast<f32>(std::clamp(newValue, 1000.0, 40000.0));
-                next.color = kelvinToLinearRgb(next.temperatureK);
-            } else if (fieldId == kLightRad) {
-                next.radius = static_cast<f32>(std::clamp(newValue, 0.0, 90.0));
-            } else if (fieldId == kLightColR) {
-                next.color.x = static_cast<f32>(std::clamp(newValue, 0.0, 4.0));
-            } else if (fieldId == kLightColG) {
-                next.color.y = static_cast<f32>(std::clamp(newValue, 0.0, 4.0));
-            } else if (fieldId == kLightColB) {
-                next.color.z = static_cast<f32>(std::clamp(newValue, 0.0, 4.0));
-            }
-            scene.setLightParams(sel, next, recordUndo);
-        }
-    } else if ((fieldId >= kClnCountX && fieldId <= kClnSeed) || fieldId == kClnPoissonRad ||
-               fieldId == kClnSplineStep || fieldId == kClnSplineOffset) {
-        if (const ClonerParams* cp = scene.clonerParams(sel)) {
-            ClonerParams next = *cp;
-            switch (fieldId) {
-            case kClnCountX:     next.countX = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
-            case kClnCountY:     next.countY = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
-            case kClnCountZ:     next.countZ = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
-            case kClnSpaceX:     next.spacing.x = std::clamp(newValue * invSc, 0.0, 1e4); break;
-            case kClnSpaceY:     next.spacing.y = std::clamp(newValue * invSc, 0.0, 1e4); break;
-            case kClnSpaceZ:     next.spacing.z = std::clamp(newValue * invSc, 0.0, 1e4); break;
-            case kClnRadius:     next.radius = std::clamp(newValue * invSc, 0.0, 1e4); break;
-            case kClnAngle:      next.endAngleDeg = std::clamp(newValue, -3600.0, 3600.0); break;
-            case kClnRandPosX:   next.randomPos.x = std::clamp(newValue * invSc, 0.0, 1e5); break;
-            case kClnRandPosY:   next.randomPos.y = std::clamp(newValue * invSc, 0.0, 1e5); break;
-            case kClnRandPosZ:   next.randomPos.z = std::clamp(newValue * invSc, 0.0, 1e5); break;
-            case kClnRandAngX:   next.randomAngleDeg.x = std::clamp(newValue, 0.0, 360.0); break;
-            case kClnRandAngY:   next.randomAngleDeg.y = std::clamp(newValue, 0.0, 360.0); break;
-            case kClnRandAngZ:   next.randomAngleDeg.z = std::clamp(newValue, 0.0, 360.0); break;
-            case kClnRandSclX:
-                next.randomScale.x = std::clamp(newValue, 0.0, 99.9);
-                if (next.uniformScale) next.randomScale.y = next.randomScale.z = next.randomScale.x;
-                break;
-            case kClnRandSclY:   next.randomScale.y = std::clamp(newValue, 0.0, 99.9); break;
-            case kClnRandSclZ:   next.randomScale.z = std::clamp(newValue, 0.0, 99.9); break;
-            case kClnSeed:         next.seed = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 999999l)); break;
-            case kClnPoissonRad:   next.poissonRadius = std::clamp(newValue * invSc, 1e-4, 1e4); break;
-            case kClnSplineStep:   next.splineStep = std::clamp(newValue * invSc, 1e-6, 1e5); break;
-            case kClnSplineOffset: next.splineOffset = std::clamp(newValue * invSc, -1e5, 1e5); break;
-            default: break;
-            }
-            scene.setClonerParams(sel, next, recordUndo);
-        }
-    } else if (fieldId == kExtDepth || fieldId == kExtBevel || fieldId == kExtEndBevel ||
-               (fieldId >= kExtCustomDirX && fieldId <= kExtCustomDirZ)) {
-        if (const cad::ExtrudeParams* ep = scene.extrudeParams(sel)) {
-            cad::ExtrudeParams next = *ep;
-            const f64 v = newValue * invSc;
-            if (fieldId == kExtDepth) {
-                next.depth = std::clamp(v, -1e4, 1e4);
-            } else if (fieldId == kExtBevel) {
-                next.startBevelSize = std::clamp(v, 0.0, 1e3);
-                if (next.endBevelSize < 0.0) next.endBevelSize = next.bevelSize;
-                next.bevelSize = next.startBevelSize;
-            } else if (fieldId == kExtEndBevel) {
-                next.endBevelSize = std::clamp(v, 0.0, 1e3);
-                if (next.startBevelSize < 0.0) next.startBevelSize = next.bevelSize;
-            } else if (fieldId == kExtCustomDirX) {
-                next.customDir.x = std::clamp(newValue, -100.0, 100.0);
-            } else if (fieldId == kExtCustomDirY) {
-                next.customDir.y = std::clamp(newValue, -100.0, 100.0);
-            } else if (fieldId == kExtCustomDirZ) {
-                next.customDir.z = std::clamp(newValue, -100.0, 100.0);
-            }
-            scene.setExtrudeParams(sel, next, recordUndo);
-        }
-    } else if (fieldId == kLatAngle) {
-        if (const cad::LatheParams* lp = scene.latheParams(sel)) {
-            cad::LatheParams next = *lp;
-            next.angleDeg = std::clamp(newValue, 1.0, 360.0);
-            scene.setLatheParams(sel, next, recordUndo);
-        }
-    } else if (fieldId == kSwpTwist || fieldId == kSwpScale) {
-        if (const cad::SweepParams* sp = scene.sweepParams(sel)) {
-            cad::SweepParams next = *sp;
-            if (fieldId == kSwpTwist) next.twistDeg = std::clamp(newValue, -3600.0, 3600.0);
-            else                      next.scaleEnd = std::clamp(newValue, 0.05, 10.0);
-            scene.setSweepParams(sel, next, recordUndo);
-        }
-    } else if (fieldId == kUniteRes || fieldId == kUniteSmooth || fieldId == kUniteOpt) {
-        if (const cad::UniteParams* up = scene.uniteParams(sel)) {
-            cad::UniteParams next = *up;
-            if (fieldId == kUniteRes)         next.resolution = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 2048l));
-            else if (fieldId == kUniteSmooth) next.smoothing  = std::clamp(newValue * invSc, 0.0, 100.0);
-            else                              next.optimize   = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 100l));
-            scene.setUniteParams(sel, next, recordUndo);
-        }
-    } else if (fieldId >= kPlantSeed && fieldId <= kPlantDensity) {
-        if (const plants::PlantParams* pp = scene.plantParams(sel)) {
-            plants::PlantParams next = *pp;
-            if (fieldId == kPlantSeed)         next.seed      = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 99999l));
-            else if (fieldId == kPlantDay)     next.dayOfYear = std::round(std::clamp(newValue, 1.0, 365.0));
-            else if (fieldId == kPlantGrowth)  next.growth    = std::clamp(newValue, 0.0, 100.0);
-            else                               next.density   = std::clamp(newValue, 0.0, 100.0);
-            scene.setPlantParams(sel, next, recordUndo);
-        }
-    } else if (fieldId == kMorphWeight || (fieldId >= kMorphWeightBase && fieldId < kMorphWeightBase + 32u)) {
+    // Tag-level fields remain scoped to selected entity
+    if (fieldId == kMorphWeight || (fieldId >= kMorphWeightBase && fieldId < kMorphWeightBase + 32u)) {
         const u32 pIdx = (fieldId == kMorphWeight) ? 0u : (fieldId - kMorphWeightBase);
         if (auto* mt = scene.morphTag(sel); mt && pIdx < mt->poses.size()) {
             const f64 beforeW = mt->poses[pIdx].weight;
-            const f64 afterW  = std::clamp(newValue, -100.0, 200.0);
+            const f64 afterW  = std::clamp(newValue, 0.0, 100.0);
             mt->setPoseWeight(pIdx, afterW);
             scene.markCadDirty();
             if (recordUndo && std::abs(afterW - beforeW) > 1e-9) {
@@ -1745,7 +1813,9 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 scene.commitHistory(std::move(he));
             }
         }
-    } else if (fieldId == kQuadPatchCells) {
+        return EditorHostEvent::None;
+    }
+    if (fieldId == kQuadPatchCells) {
         if (auto* qt = scene.quadPatchTag(sel)) {
             const u32 beforeCells = qt->cells;
             const u32 afterCells  = static_cast<u32>(std::clamp(std::lround(newValue), 6l, 6000l));
@@ -1765,7 +1835,9 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 scene.commitHistory(std::move(he));
             }
         }
-    } else if (fieldId == kCurvSmooth || fieldId == kCurvAngle || fieldId == kCurvDev) {
+        return EditorHostEvent::None;
+    }
+    if (fieldId == kCurvSmooth || fieldId == kCurvAngle || fieldId == kCurvDev) {
         if (auto* ct = scene.curvatureTag(sel)) {
             const CurvatureTag before = *ct;
             if (fieldId == kCurvSmooth)     ct->smooth    = std::clamp(newValue * invSc, 0.0, 1e4);
@@ -1787,8 +1859,10 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 scene.commitHistory(std::move(he));
             }
         }
-    } else if (fieldId == kPhysStiff || fieldId == kPhysDamp ||
-               (fieldId >= kPhysBend && fieldId <= kPhysVertMass)) {
+        return EditorHostEvent::None;
+    }
+    if (fieldId == kPhysStiff || fieldId == kPhysDamp ||
+        (fieldId >= kPhysBend && fieldId <= kPhysVertMass)) {
         if (auto* pt = scene.physicsTag(sel)) {
             const SplinePhysicsTag before = *pt;
             if (fieldId == kPhysStiff)         pt->stretchStiff = std::clamp(newValue, 0.0, 1.0);
@@ -1816,105 +1890,229 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 scene.commitHistory(std::move(he));
             }
         }
-    } else if (fieldId == kCamFov || fieldId == kCamResX || fieldId == kCamResY || fieldId == kCamSamples) {
-        if (const CameraParams* cp = scene.cameraParams(sel)) {
-            CameraParams next = *cp;
-            if (fieldId == kCamFov)          next.fovDeg  = std::clamp(newValue, 10.0, 140.0);
-            else if (fieldId == kCamResX)    next.resX    = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 8192l));
-            else if (fieldId == kCamResY)    next.resY    = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 8192l));
-            else if (fieldId == kCamSamples) next.samples = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 4096l));
-            scene.setCameraParams(sel, next, recordUndo);
-        }
-    } else if (fieldId == kSplineSubdiv) {
-        const u32 sub = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 256l));
-        if (const auto* sp = scene.splinePatchParams(sel)) {
-            SplinePatchParams next = *sp;
-            next.subdiv = sub;
-            scene.setSplinePatchParams(sel, next, recordUndo);
-        } else if (const auto* sd = scene.splineData(sel)) {
-            SplineNodeData next = *sd;
-            next.subdiv = sub;
-            scene.setSplineData(sel, next, recordUndo);
-        }
-    } else if (fieldId == kSplineApproxDeg) {
-        if (const auto* sd = scene.splineData(sel)) {
-            SplineNodeData next = *sd;
-            next.cage.approxAngle = std::clamp(newValue, 1.0, 180.0);
-            scene.setSplineData(sel, next, recordUndo);
-        }
-    } else if (fieldId >= kParamDim1 && fieldId <= kParamDim5) {
-        const f64 v = std::clamp(newValue * invSc, 1e-4, 1e5);
-        if (const auto* pd = scene.paramSolidDesc(sel)) {
-            parametric::ParamSolidDesc next = *pd;
-            if (next.shape == SplineShapeType::Cube) {
-                if (fieldId == kParamDim1)      next.sizeX = v;
-                else if (fieldId == kParamDim2) next.sizeY = v;
-                else if (fieldId == kParamDim3) next.sizeZ = v;
-            } else if (next.shape == SplineShapeType::Tube) {
-                if (fieldId == kParamDim1) {
-                    next.outerDiameter = v;
-                    next.innerDiameter = std::min(next.innerDiameter, next.outerDiameter * 0.98);
-                } else if (fieldId == kParamDim2) {
-                    next.innerDiameter = std::min(v, next.outerDiameter * 0.98);
-                } else if (fieldId == kParamDim3) {
-                    next.height = v;
-                } else {
-                    next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+        return EditorHostEvent::None;
+    }
+
+    std::vector<EntityId> targets = selectedSameTypeEntities(scene);
+    if (targets.empty()) targets.push_back(sel);
+    const bool batchUndo = recordUndo && targets.size() > 1u;
+    const std::vector<AttrEntitySnap> beforeSnaps = batchUndo ? captureAttrSnaps(scene, targets) : std::vector<AttrEntitySnap>{};
+    const bool perItemUndo = recordUndo && !batchUndo;
+
+    for (EntityId tgt : targets) {
+        if (!scene.isAlive(tgt)) continue;
+        if (fieldId == kLightInt || fieldId == kLightTemp || fieldId == kLightRad ||
+            fieldId == kLightColR || fieldId == kLightColG || fieldId == kLightColB) {
+            if (const LightParams* lp = scene.lightParams(tgt)) {
+                LightParams next = *lp;
+                if (fieldId == kLightInt) {
+                    next.intensity = static_cast<f32>(std::clamp(newValue * 0.01, 0.0, 10000.0));
+                } else if (fieldId == kLightTemp) {
+                    next.temperatureK = static_cast<f32>(std::clamp(newValue, 1000.0, 40000.0));
+                    next.color = kelvinToLinearRgb(next.temperatureK);
+                } else if (fieldId == kLightRad) {
+                    next.radius = static_cast<f32>(std::clamp(newValue, 0.0, 90.0));
+                } else if (fieldId == kLightColR) {
+                    next.color.x = static_cast<f32>(std::clamp(newValue, 0.0, 4.0));
+                } else if (fieldId == kLightColG) {
+                    next.color.y = static_cast<f32>(std::clamp(newValue, 0.0, 4.0));
+                } else if (fieldId == kLightColB) {
+                    next.color.z = static_cast<f32>(std::clamp(newValue, 0.0, 4.0));
                 }
-            } else if (next.shape == SplineShapeType::Capsule) {
-                if (fieldId == kParamDim1) {
-                    next.diameter    = v;
-                    next.totalHeight = std::max(next.totalHeight, next.diameter + 1e-4);
-                } else if (fieldId == kParamDim2) {
-                    next.height = v;
-                } else if (fieldId == kParamDim3) {
-                    next.totalHeight = std::max(v, next.diameter + 1e-4);
-                } else {
-                    next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                scene.setLightParams(tgt, next, perItemUndo);
+            }
+        } else if ((fieldId >= kClnCountX && fieldId <= kClnSeed) || fieldId == kClnPoissonRad ||
+                   fieldId == kClnSplineStep || fieldId == kClnSplineOffset || fieldId == kClnCount) {
+            if (const ClonerParams* cp = scene.clonerParams(tgt)) {
+                ClonerParams next = *cp;
+                switch (fieldId) {
+                case kClnCount:      next.radialOrObjectCount = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
+                case kClnCountX:     next.countX = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
+                case kClnCountY:     next.countY = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
+                case kClnCountZ:     next.countZ = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
+                case kClnSpaceX:     next.spacing.x = std::clamp(newValue * invSc, -1e4, 1e4); break;
+                case kClnSpaceY:     next.spacing.y = std::clamp(newValue * invSc, -1e4, 1e4); break;
+                case kClnSpaceZ:     next.spacing.z = std::clamp(newValue * invSc, -1e4, 1e4); break;
+                case kClnRadius:     next.radius = std::clamp(newValue * invSc, 0.0, 1e4); break;
+                case kClnAngle:      next.endAngleDeg = std::clamp(newValue, -3600.0, 3600.0); break;
+                case kClnRandPosX:   next.randomPos.x = std::clamp(newValue * invSc, 0.0, 1e5); break;
+                case kClnRandPosY:   next.randomPos.y = std::clamp(newValue * invSc, 0.0, 1e5); break;
+                case kClnRandPosZ:   next.randomPos.z = std::clamp(newValue * invSc, 0.0, 1e5); break;
+                case kClnRandAngX:   next.randomAngleDeg.x = std::clamp(newValue, 0.0, 360.0); break;
+                case kClnRandAngY:   next.randomAngleDeg.y = std::clamp(newValue, 0.0, 360.0); break;
+                case kClnRandAngZ:   next.randomAngleDeg.z = std::clamp(newValue, 0.0, 360.0); break;
+                case kClnRandSclX:
+                    next.randomScale.x = std::clamp(newValue, 0.0, 99.9);
+                    if (next.uniformScale) next.randomScale.y = next.randomScale.z = next.randomScale.x;
+                    break;
+                case kClnRandSclY:   next.randomScale.y = std::clamp(newValue, 0.0, 99.9); break;
+                case kClnRandSclZ:   next.randomScale.z = std::clamp(newValue, 0.0, 99.9); break;
+                case kClnSeed:         next.seed = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 999999l)); break;
+                case kClnPoissonRad:   next.poissonRadius = std::clamp(newValue * invSc, 1e-4, 1e4); break;
+                case kClnSplineStep:   next.splineStep = std::clamp(newValue * invSc, 1e-6, 1e5); break;
+                case kClnSplineOffset: next.splineOffset = std::clamp(newValue * invSc, -1e5, 1e5); break;
+                default: break;
                 }
-            } else if (next.shape == SplineShapeType::Bolt) {
-                if (fieldId == kParamDim1)      next.boltLength = v;
-                else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
-            } else if (next.shape == SplineShapeType::Nut || next.shape == SplineShapeType::Washer) {
-                next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
-            } else if (next.shape == SplineShapeType::Sphere) {
-                if (fieldId == kParamDim1)      next.diameter = v;
-                else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
-            } else {
-                if (fieldId == kParamDim1)      next.diameter = v;
-                else if (fieldId == kParamDim2) next.height = v;
-                else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                scene.setClonerParams(tgt, next, perItemUndo);
             }
-            scene.setParamSolidDesc(sel, next, recordUndo);
-        } else if (const auto* ps = scene.paramSplineDesc(sel)) {
-            parametric::ParamSplineDesc next = *ps;
-            if (next.shape == SplineShapeType::Gear || next.shape == SplineShapeType::Pulley) {
-                const long minTeeth = (next.shape == SplineShapeType::Pulley) ? 8l : 4l;
-                if (fieldId == kParamDim1)      next.teeth = static_cast<u32>(std::clamp(std::lround(newValue), minTeeth, 128l));
-                else if (fieldId == kParamDim2) next.moduleMm = std::clamp(newValue * invSc * 1000.0, 0.01, 1000.0);
-                else if (fieldId == kParamDim3) next.boreDiameter = std::clamp(newValue * invSc, 0.0, 1e5);
-                else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
-            } else if (next.shape == SplineShapeType::Helix) {
-                if (fieldId == kParamDim1)      next.startDiameter = v;
-                else if (fieldId == kParamDim2) next.endDiameter = v;
-                else if (fieldId == kParamDim3) next.pitch = v;
-                else if (fieldId == kParamDim4) next.turns = std::clamp(newValue, 0.001, 256.0);
-                else if (fieldId == kParamDim5) next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
-            } else if (next.shape == SplineShapeType::Polyhedron) {
-                if (fieldId == kParamDim1)      next.faces = static_cast<u32>(std::clamp(std::lround(newValue), 3l, 128l));
-                else                            next.diameter = v;
-            } else if (next.shape == SplineShapeType::Text) {
-                if (fieldId == kParamDim1)      next.textHeight = v;
-                else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
-            } else if (next.shape == SplineShapeType::Square) {
-                if (fieldId == kParamDim1)      next.side1 = v;
-                else                            next.side2 = v;
-            } else {
-                if (fieldId == kParamDim1)      next.diameter = v;
-                else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+        } else if (fieldId == kExtDepth || fieldId == kExtBevel || fieldId == kExtEndBevel ||
+                   (fieldId >= kExtCustomDirX && fieldId <= kExtCustomDirZ)) {
+            if (const cad::ExtrudeParams* ep = scene.extrudeParams(tgt)) {
+                cad::ExtrudeParams next = *ep;
+                const f64 v = newValue * invSc;
+                if (fieldId == kExtDepth) {
+                    next.depth = std::clamp(v, -1e4, 1e4);
+                } else if (fieldId == kExtBevel) {
+                    next.startBevelSize = std::clamp(v, 0.0, 1e3);
+                    if (next.endBevelSize < 0.0) next.endBevelSize = next.bevelSize;
+                    next.bevelSize = next.startBevelSize;
+                } else if (fieldId == kExtEndBevel) {
+                    next.endBevelSize = std::clamp(v, 0.0, 1e3);
+                    if (next.startBevelSize < 0.0) next.startBevelSize = next.bevelSize;
+                } else if (fieldId == kExtCustomDirX) {
+                    next.customDir.x = std::clamp(newValue, -100.0, 100.0);
+                } else if (fieldId == kExtCustomDirY) {
+                    next.customDir.y = std::clamp(newValue, -100.0, 100.0);
+                } else if (fieldId == kExtCustomDirZ) {
+                    next.customDir.z = std::clamp(newValue, -100.0, 100.0);
+                }
+                scene.setExtrudeParams(tgt, next, perItemUndo);
             }
-            scene.setParamSplineDesc(sel, next, recordUndo);
+        } else if (fieldId == kLatAngle) {
+            if (const cad::LatheParams* lp = scene.latheParams(tgt)) {
+                cad::LatheParams next = *lp;
+                next.angleDeg = std::clamp(newValue, 0.0, 360.0);
+                scene.setLatheParams(tgt, next, perItemUndo);
+            }
+        } else if (fieldId == kSwpTwist || fieldId == kSwpScale) {
+            if (const cad::SweepParams* sp = scene.sweepParams(tgt)) {
+                cad::SweepParams next = *sp;
+                if (fieldId == kSwpTwist) next.twistDeg = std::clamp(newValue, -3600.0, 3600.0);
+                else                      next.scaleEnd = std::clamp(newValue, 0.05, 10.0);
+                scene.setSweepParams(tgt, next, perItemUndo);
+            }
+        } else if (fieldId == kUniteRes || fieldId == kUniteSmooth || fieldId == kUniteOpt) {
+            if (const cad::UniteParams* up = scene.uniteParams(tgt)) {
+                cad::UniteParams next = *up;
+                if (fieldId == kUniteRes)         next.resolution = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 2048l));
+                else if (fieldId == kUniteSmooth) next.smoothing  = std::clamp(newValue * 0.001, 0.0, 100.0);
+                else                              next.optimize   = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 100l));
+                scene.setUniteParams(tgt, next, perItemUndo);
+            }
+        } else if (fieldId >= kPlantSeed && fieldId <= kPlantDensity) {
+            if (const plants::PlantParams* pp = scene.plantParams(tgt)) {
+                plants::PlantParams next = *pp;
+                if (fieldId == kPlantSeed)         next.seed      = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 99999l));
+                else if (fieldId == kPlantDay)     next.dayOfYear = std::round(std::clamp(newValue, 1.0, 365.0));
+                else if (fieldId == kPlantGrowth)  next.growth    = std::clamp(newValue, 0.0, 100.0);
+                else                               next.density   = std::clamp(newValue, 0.0, 100.0);
+                scene.setPlantParams(tgt, next, perItemUndo);
+            }
+        } else if (fieldId == kCamFov || fieldId == kCamResX || fieldId == kCamResY || fieldId == kCamSamples) {
+            if (const CameraParams* cp = scene.cameraParams(tgt)) {
+                CameraParams next = *cp;
+                if (fieldId == kCamFov)          next.fovDeg  = std::clamp(newValue, 10.0, 140.0);
+                else if (fieldId == kCamResX)    next.resX    = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 8192l));
+                else if (fieldId == kCamResY)    next.resY    = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 8192l));
+                else if (fieldId == kCamSamples) next.samples = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 4096l));
+                scene.setCameraParams(tgt, next, perItemUndo);
+            }
+        } else if (fieldId == kSplineSubdiv) {
+            const u32 sub = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 256l));
+            if (const auto* sp = scene.splinePatchParams(tgt)) {
+                SplinePatchParams next = *sp;
+                next.subdiv = sub;
+                scene.setSplinePatchParams(tgt, next, perItemUndo);
+            } else if (const auto* sd = scene.splineData(tgt)) {
+                SplineNodeData next = *sd;
+                next.subdiv = sub;
+                scene.setSplineData(tgt, next, perItemUndo);
+            }
+        } else if (fieldId == kSplineApproxDeg) {
+            if (const auto* sd = scene.splineData(tgt)) {
+                SplineNodeData next = *sd;
+                next.cage.approxAngle = std::clamp(newValue, 1.0, 180.0);
+                scene.setSplineData(tgt, next, perItemUndo);
+            }
+        } else if (fieldId >= kParamDim1 && fieldId <= kParamDim5) {
+            const f64 v = std::clamp(newValue * invSc, 0.0, 1e5);
+            if (const auto* pd = scene.paramSolidDesc(tgt)) {
+                parametric::ParamSolidDesc next = *pd;
+                if (next.shape == SplineShapeType::Cube) {
+                    if (fieldId == kParamDim1)      next.sizeX = v;
+                    else if (fieldId == kParamDim2) next.sizeY = v;
+                    else if (fieldId == kParamDim3) next.sizeZ = v;
+                } else if (next.shape == SplineShapeType::Tube) {
+                    if (fieldId == kParamDim1) {
+                        next.outerDiameter = v;
+                        next.innerDiameter = std::min(next.innerDiameter, next.outerDiameter);
+                    } else if (fieldId == kParamDim2) {
+                        next.innerDiameter = std::min(v, next.outerDiameter);
+                    } else if (fieldId == kParamDim3) {
+                        next.height = v;
+                    } else {
+                        next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                    }
+                } else if (next.shape == SplineShapeType::Capsule) {
+                    if (fieldId == kParamDim1) {
+                        next.diameter = v;
+                    } else if (fieldId == kParamDim2) {
+                        next.height      = v;
+                        next.totalHeight = std::max(next.totalHeight, next.height);
+                    } else if (fieldId == kParamDim3) {
+                        next.totalHeight = std::max(v, next.height);
+                    } else {
+                        next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                    }
+                } else if (next.shape == SplineShapeType::Bolt) {
+                    if (fieldId == kParamDim1)      next.boltLength = v;
+                    else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                } else if (next.shape == SplineShapeType::Nut || next.shape == SplineShapeType::Washer) {
+                    next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                } else if (next.shape == SplineShapeType::Sphere) {
+                    if (fieldId == kParamDim1)      next.diameter = v;
+                    else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                } else {
+                    if (fieldId == kParamDim1)      next.diameter = v;
+                    else if (fieldId == kParamDim2) next.height = v;
+                    else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                }
+                scene.setParamSolidDesc(tgt, next, perItemUndo);
+            } else if (const auto* ps = scene.paramSplineDesc(tgt)) {
+                parametric::ParamSplineDesc next = *ps;
+                if (next.shape == SplineShapeType::Gear || next.shape == SplineShapeType::Pulley) {
+                    const long minTeeth = (next.shape == SplineShapeType::Pulley) ? 8l : 4l;
+                    if (fieldId == kParamDim1)      next.teeth = static_cast<u32>(std::clamp(std::lround(newValue), minTeeth, 128l));
+                    else if (fieldId == kParamDim2) next.moduleMm = std::clamp(newValue * invSc * 1000.0, 0.01, 1000.0);
+                    else if (fieldId == kParamDim3) next.boreDiameter = std::clamp(newValue * invSc, 0.0, 1e5);
+                    else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                } else if (next.shape == SplineShapeType::Helix) {
+                    if (fieldId == kParamDim1)      next.startDiameter = v;
+                    else if (fieldId == kParamDim2) next.endDiameter = v;
+                    else if (fieldId == kParamDim3) next.pitch = v;
+                    else if (fieldId == kParamDim4) next.turns = std::clamp(newValue, 0.001, 256.0);
+                    else if (fieldId == kParamDim5) next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                } else if (next.shape == SplineShapeType::Polyhedron) {
+                    if (fieldId == kParamDim1)      next.faces = static_cast<u32>(std::clamp(std::lround(newValue), 3l, 128l));
+                    else                            next.diameter = v;
+                } else if (next.shape == SplineShapeType::Text) {
+                    if (fieldId == kParamDim1)      next.textHeight = v;
+                    else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                } else if (next.shape == SplineShapeType::Square) {
+                    if (fieldId == kParamDim1)      next.side1 = v;
+                    else                            next.side2 = v;
+                } else {
+                    if (fieldId == kParamDim1)      next.diameter = v;
+                    else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                }
+                scene.setParamSplineDesc(tgt, next, perItemUndo);
+            }
         }
+    }
+
+    if (batchUndo) {
+        const auto afterSnaps = captureAttrSnaps(scene, targets);
+        commitAttrSnapsUndo(scene, "Edit Attributes", beforeSnaps, afterSnaps);
     }
     return EditorHostEvent::None;
 }
@@ -1949,20 +2147,21 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kTlCurFrame:    spec.isInt = true; spec.minVal = -1e6; spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kTlTotalFrames: spec.isInt = true; spec.minVal = 1.0;  spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kMeshCreaseDeg: spec.minVal = 0.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 2; return spec;
-    case kSoftSelRadius: spec.minVal = 0.001 * us; spec.maxVal = 500.0 * us; spec.minStep = 1e-4; spec.prec = 2; return spec;
+    case kSoftSelRadius: spec.minVal = 1e-12 * us; spec.maxVal = 500.0 * us; spec.stepFixed = 0.001 * us; spec.minStep = 1e-6; spec.prec = 2; return spec;
     case kLightInt:        spec.minVal = 0.0; spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kLightTemp:       spec.minVal = 1000.0; spec.maxVal = 40000.0; spec.stepFixed = 50.0; spec.prec = 0; return spec;
     case kLightRad:        spec.minVal = 0.0; spec.maxVal = 90.0;  spec.stepFixed = 0.5; spec.prec = 1; return spec;
     case kLightColR:
     case kLightColG:
     case kLightColB:       spec.minVal = 0.0; spec.maxVal = 4.0;   spec.stepFixed = 0.02; spec.prec = 2; return spec;
+    case kClnCount:
     case kClnCountX:
     case kClnCountY:
     case kClnCountZ:       spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 1000.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kClnSeed:         spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 999999.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kClnSpaceX:
     case kClnSpaceY:
-    case kClnSpaceZ:
+    case kClnSpaceZ:       spec.minVal = -1e4 * us; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
     case kClnRadius:       spec.minVal = 0.0; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
     case kClnPoissonRad:   spec.minVal = 1e-6 * us; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
     case kClnSplineStep:   spec.minVal = 1e-6 * us; spec.maxVal = 1e5 * us; spec.prec = 2; return spec;
@@ -1983,11 +2182,11 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kExtCustomDirX:
     case kExtCustomDirY:
     case kExtCustomDirZ: spec.minVal = -100.0; spec.maxVal = 100.0; spec.stepFixed = 0.05; spec.prec = 2; return spec;
-    case kLatAngle:      spec.minVal = 1.0; spec.maxVal = 360.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kLatAngle:      spec.minVal = 0.0; spec.maxVal = 360.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kSwpTwist:      spec.minVal = -3600.0; spec.maxVal = 3600.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kSwpScale:      spec.minVal = 0.05; spec.maxVal = 10.0; spec.stepFixed = 0.05; spec.prec = 2; return spec;
     case kUniteRes:      spec.isInt = true; spec.minVal = 8.0; spec.maxVal = 2048.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kUniteSmooth:   spec.minVal = 0.0; spec.maxVal = 100.0 * us; spec.prec = 6; return spec;
+    case kUniteSmooth:   spec.minVal = 0.0; spec.maxVal = 100000.0; spec.prec = 6; return spec;
     case kUniteOpt:      spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kPlantSeed:     spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 99999.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kPlantDay:      spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 365.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
@@ -2017,7 +2216,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     }
 
     if (fid == kMorphWeight || (fid >= kMorphWeightBase && fid < kMorphWeightBase + 32u)) {
-        spec.minVal = -100.0; spec.maxVal = 200.0; spec.stepFixed = 1.0; spec.prec = 1;
+        spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 1;
         return spec;
     }
 
@@ -2037,7 +2236,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
                     spec.minVal = 1.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 0;
                     return spec;
                 }
-                spec.minVal = 1e-4 * us; spec.maxVal = 1e5 * us; spec.prec = 2;
+                spec.minVal = 0.0; spec.maxVal = 1e5 * us; spec.prec = 2;
                 return spec;
             }
             if (const auto* ps = scene.paramSplineDesc(sel)) {
@@ -2075,7 +2274,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
                     spec.minVal = 1.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 0;
                     return spec;
                 }
-                spec.minVal = 1e-4 * us; spec.maxVal = 1e5 * us; spec.prec = 2;
+                spec.minVal = 0.0; spec.maxVal = 1e5 * us; spec.prec = 2;
                 return spec;
             }
         }
@@ -2083,47 +2282,14 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     return spec;
 }
 
-f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
-                                     editor::CoordSpace space,
-                                     bool pivotEdit,
-                                     u32 fieldId,
-                                     const EditorUiState& state,
-                                     std::span<const CanonicalMesh> meshes,
-                                     const mesh_edit::ComponentSelection* compSel) const {
-    if (fieldId == kTlCurFrame)    return scene.animation().timeline().currentFrame;
-    if (fieldId == kTlTotalFrames) return scene.animation().timeline().endFrame;
-    if (fieldId == kMeshCreaseDeg) return static_cast<f64>(state.selectedCreaseDeg);
-    if (fieldId == kSoftSelRadius) return static_cast<f64>(state.softSelRadius) * displayUnitScale(displayUnit_);
-    if (fieldId >= kPosX && fieldId <= kSclZ) {
-        Vec3d p{}, r{}, s{};
-        readSelectedCoords(scene, space, pivotEdit, p, r, s, meshes, compSel);
-        switch (fieldId) {
-        case kPosX: return p.x; case kPosY: return p.y; case kPosZ: return p.z;
-        case kRotX: return r.x; case kRotY: return r.y; case kRotZ: return r.z;
-        case kSclX: return s.x; case kSclY: return s.y; case kSclZ: return s.z;
-        default: return 0.0;
-        }
-    }
-    if (isMaterialField(fieldId) && activeMaterial_ < scene.materials().size()) {
-        const MaterialRecord& m = scene.materials()[activeMaterial_];
-        switch (fieldId) {
-        case kMatHue:      return m.h;
-        case kMatSat:      return m.s;
-        case kMatLit:      return m.l;
-        case kMatEmm:      return m.emm;
-        case kMatRough:    return m.rough;
-        case kMatMetal:    return m.metal;
-        case kMatOpac:     return m.opac;
-        case kMatBump:     return m.bump;
-        case kMatIor:      return m.ior;
-        case kMatSss:      return m.sss;
-        case kMatSssRad:   return m.sssRadius;
-        default: return 0.0;
-        }
-    }
-    const EntityId sel = scene.selectedEntity();
+f64 EditorUi::readAttrNumericForEntity(const SceneStore& scene, EntityId sel, u32 fieldId, const EditorUiState& state) const {
     if (!sel.isValid() || !scene.isAlive(sel)) return 0.0;
     const f64 sc = displayUnitScale(displayUnit_);
+    if (fieldId == kMeshCreaseDeg) {
+        if (const auto* pp = scene.plantParams(sel))      return static_cast<f64>(pp->creaseAngleDeg);
+        if (const auto* sap = scene.stockAssetParams(sel)) return static_cast<f64>(sap->creaseAngleDeg);
+        return static_cast<f64>(state.selectedCreaseDeg);
+    }
     if (const LightParams* lp = scene.lightParams(sel)) {
         if (fieldId == kLightInt)  return static_cast<f64>(lp->intensity) * 100.0;
         if (fieldId == kLightTemp) return static_cast<f64>(lp->temperatureK);
@@ -2134,8 +2300,9 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
     }
     if (const ClonerParams* cp = scene.clonerParams(sel);
         cp && ((fieldId >= kClnCountX && fieldId <= kClnSeed) || fieldId == kClnPoissonRad ||
-               fieldId == kClnSplineStep || fieldId == kClnSplineOffset)) {
+               fieldId == kClnSplineStep || fieldId == kClnSplineOffset || fieldId == kClnCount)) {
         switch (fieldId) {
+        case kClnCount:      return static_cast<f64>(cp->effectiveRadialOrObjectCount());
         case kClnCountX:     return static_cast<f64>(cp->countX);
         case kClnCountY:     return static_cast<f64>(cp->countY);
         case kClnCountZ:     return static_cast<f64>(cp->countZ);
@@ -2175,7 +2342,7 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
     }
     if (const cad::UniteParams* up = scene.uniteParams(sel)) {
         if (fieldId == kUniteRes)    return static_cast<f64>(up->resolution);
-        if (fieldId == kUniteSmooth) return up->smoothing * sc;
+        if (fieldId == kUniteSmooth) return up->smoothing * 1000.0;
         if (fieldId == kUniteOpt)    return static_cast<f64>(up->optimize);
     }
     if (const plants::PlantParams* pp = scene.plantParams(sel)) {
@@ -2280,6 +2447,66 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
     return 0.0;
 }
 
+bool EditorUi::isAttrFieldMixed(const SceneStore& scene, u32 fieldId, const EditorUiState& state) const {
+    if (fieldId == kMeshCreaseDeg) return state.selectedCreaseMixed;
+    if (fieldId == kTlCurFrame || fieldId == kTlTotalFrames || fieldId == kSoftSelRadius ||
+        (fieldId >= kPosX && fieldId <= kSclZ) || isMaterialField(fieldId)) {
+        return false;
+    }
+    if (scene.selectedCount() <= 1u) return false;
+    const auto targets = selectedSameTypeEntities(scene);
+    if (targets.size() <= 1u) return false;
+    const f64 v0 = readAttrNumericForEntity(scene, targets[0], fieldId, state);
+    for (size_t i = 1; i < targets.size(); ++i) {
+        const f64 vi = readAttrNumericForEntity(scene, targets[i], fieldId, state);
+        if (std::abs(vi - v0) > 1e-7 * std::max({1.0, std::abs(v0), std::abs(vi)})) return true;
+    }
+    return false;
+}
+
+f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
+                                     editor::CoordSpace space,
+                                     bool pivotEdit,
+                                     u32 fieldId,
+                                     const EditorUiState& state,
+                                     std::span<const CanonicalMesh> meshes,
+                                     const mesh_edit::ComponentSelection* compSel) const {
+    if (fieldId == kTlCurFrame)    return scene.animation().timeline().currentFrame;
+    if (fieldId == kTlTotalFrames) return scene.animation().timeline().endFrame;
+    if (fieldId == kMeshCreaseDeg) return static_cast<f64>(state.selectedCreaseDeg);
+    if (fieldId == kSoftSelRadius) return static_cast<f64>(state.softSelRadius) * displayUnitScale(displayUnit_);
+    if (fieldId >= kPosX && fieldId <= kSclZ) {
+        Vec3d p{}, r{}, s{};
+        readSelectedCoords(scene, space, pivotEdit, p, r, s, meshes, compSel);
+        switch (fieldId) {
+        case kPosX: return p.x; case kPosY: return p.y; case kPosZ: return p.z;
+        case kRotX: return r.x; case kRotY: return r.y; case kRotZ: return r.z;
+        case kSclX: return s.x; case kSclY: return s.y; case kSclZ: return s.z;
+        default: return 0.0;
+        }
+    }
+    if (isMaterialField(fieldId) && activeMaterial_ < scene.materials().size()) {
+        const MaterialRecord& m = scene.materials()[activeMaterial_];
+        switch (fieldId) {
+        case kMatHue:      return m.h;
+        case kMatSat:      return m.s;
+        case kMatLit:      return m.l;
+        case kMatEmm:      return m.emm;
+        case kMatRough:    return m.rough;
+        case kMatMetal:    return m.metal;
+        case kMatOpac:     return m.opac;
+        case kMatBump:     return m.bump;
+        case kMatIor:      return m.ior;
+        case kMatSss:      return m.sss;
+        case kMatSssRad:   return m.sssRadius;
+        default: return 0.0;
+        }
+    }
+    const EntityId sel = scene.selectedEntity();
+    if (!sel.isValid() || !scene.isAlive(sel)) return 0.0;
+    return readAttrNumericForEntity(scene, sel, fieldId, state);
+}
+
 void EditorUi::emitDrawList(UiRenderer& uiRenderer, const editor::GizmoDrawList& dl, Vec4f clipPx) {
     for (const auto& t : dl.tris) {
         uiRenderer.pushTriangle(t.a, t.b, t.c, clipPx, t.colorRgba8);
@@ -2366,6 +2593,29 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         activeMaterial_ = 0;
     }
 
+    // Reset Attributes panel scroll & cancel stale attribute numeric/ref edit when selection changes
+    {
+        const EntityId curPrimary = scene.selectedEntity();
+        if (curPrimary != lastAttrPanelEntity_) {
+            lastAttrPanelEntity_ = curPrimary;
+            panelScrollDip_      = 0.0f;
+            refDropFocused_      = false;
+            if (editFieldId_ != kNumNone && editFieldId_ != kTlCurFrame && editFieldId_ != kTlTotalFrames &&
+                !isMaterialField(editFieldId_)) {
+                editFieldId_             = kNumNone;
+                editBuffer_.clear();
+                editCaret_               = 0;
+                editDirty_               = false;
+                editSelectAll_           = false;
+                editFieldMixedBlank_     = false;
+                editSessionMutated_      = false;
+                editSessionEntity_       = EntityId::invalid();
+                editSessionBeforeRoots_.clear();
+                editSessionBeforeAttr_.clear();
+            }
+        }
+    }
+
     const Vec4f vpRect = viewportRectPx(viewW, viewH, sc, false);
     const f32 unusedMarginCheck_ = 0.0f; (void)unusedMarginCheck_;
 
@@ -2375,10 +2625,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         editCaret_               = 0;
         editDirty_               = false;
         editSelectAll_           = false;
+        editFieldMixedBlank_     = false;
         editSessionMutated_      = false;
         editSessionEntity_       = EntityId::invalid();
         editSessionAffectsPivot_ = false;
+        editSessionIsCompCoord_  = false;
         editSessionBeforeRoots_.clear();
+        editSessionBeforeAttr_.clear();
     };
 
     auto snapshotNumericEditSession = [&](u32 fid, f64 curVal) {
@@ -2386,11 +2639,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         editSessionMutated_      = false;
         editSessionEntity_       = scene.selectedEntity();
         editSessionAffectsPivot_ = gizmo.pivotEdit();
+        editSessionIsCompCoord_  = (!gizmo.pivotEdit() && fid >= kPosX && fid <= kSclZ && compSel &&
+                                    (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()) &&
+                                    scene.selectedRootsCached().size() == 1u);
         editSessionBeforeRoots_.clear();
         for (EntityId rid : scene.selectedRootsCached()) {
             if (!scene.isAlive(rid)) continue;
             const u32 sl = scene.toDense(rid);
             editSessionBeforeRoots_.push_back({rid, scene.localTransforms()[sl], scene.localPivots()[sl]});
+        }
+        editSessionBeforeAttr_.clear();
+        if (fid != kTlCurFrame && fid != kTlTotalFrames && fid != kSoftSelRadius &&
+            fid != kMeshCreaseDeg && !(fid >= kPosX && fid <= kSclZ) && !isMaterialField(fid)) {
+            editSessionBeforeAttr_ = captureAttrSnaps(scene, selectedSameTypeEntities(scene));
         }
         if (isMaterialField(fid) && activeMaterial_ < scene.materials().size()) {
             editSessionBeforeMat_ = scene.materials()[activeMaterial_];
@@ -2399,15 +2660,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     auto beginNumericEdit = [&](u32 fid, bool selectAll) {
         const auto spec = numericFieldSpec(fid, scene, displayUnitScale(displayUnit_));
+        const bool isMixed = isAttrFieldMixed(scene, fid, state);
         const f64 curVal = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
-        editFieldId_    = fid;
-        editStartValue_ = curVal;
-        editBuffer_     = fmtCompact(curVal, spec.prec);
-        editCaret_      = editBuffer_.size();
-        editDirty_      = false;
-        editSelectAll_  = selectAll;
-        textEditMode_   = TextEditMode::None;
-        editingDoc_     = false;
+        editFieldId_         = fid;
+        editStartValue_      = curVal;
+        editFieldMixedBlank_ = isMixed;
+        editBuffer_          = isMixed ? std::string{} : fmtCompact(curVal, spec.prec);
+        editCaret_           = editBuffer_.size();
+        editDirty_           = false;
+        editSelectAll_       = isMixed ? false : selectAll;
+        textEditMode_        = TextEditMode::None;
+        editingDoc_          = false;
+        refDropFocused_      = false;
         snapshotNumericEditSession(fid, curVal);
     };
 
@@ -2416,7 +2680,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         if (editSessionMutated_) {
             const bool isCoordEd = (editFieldId_ >= kPosX && editFieldId_ <= kSclZ);
             const bool isMatEd   = isMaterialField(editFieldId_);
-            if (isCoordEd && !editSessionBeforeRoots_.empty()) {
+            if (isCoordEd && editSessionIsCompCoord_) {
+                hasPendingCompCoordDelta_ = true;
+                pendingCompDelta_         = Mat4d::identity();
+                pendingCompUseStretch_    = false;
+                pendingCompRecordUndo_    = false;
+                pendingCompIsRevert_      = true;
+                pendingCompIsLive_        = false;
+                hostEvent                 = EditorHostEvent::ApplyComponentCoordDelta;
+            } else if (isCoordEd && !editSessionBeforeRoots_.empty()) {
                 for (const auto& rs : editSessionBeforeRoots_) {
                     if (!scene.isAlive(rs.id)) continue;
                     if (editSessionAffectsPivot_) scene.setLocalPivot(rs.id, rs.beforePivot);
@@ -2424,6 +2696,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
                 bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", editSessionBeforeMat_}, {"recordUndo", false}});
+            } else if (!editSessionBeforeAttr_.empty()) {
+                restoreAttrSnaps(scene, editSessionBeforeAttr_);
             } else {
                 const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
                 if (ev != EditorHostEvent::None) hostEvent = ev;
@@ -2439,7 +2713,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         const bool isMatEd   = isMaterialField(editFieldId_);
 
         auto commitFromSessionBaseline = [&]() {
-            if (isCoordEd && !editSessionBeforeRoots_.empty()) {
+            if (isCoordEd && editSessionIsCompCoord_) {
+                hasPendingCompCoordDelta_ = true;
+                pendingCompDelta_         = Mat4d::identity();
+                pendingCompUseStretch_    = false;
+                pendingCompRecordUndo_    = true;
+                pendingCompIsRevert_      = false;
+                pendingCompIsLive_        = false;
+                hostEvent                 = EditorHostEvent::ApplyComponentCoordDelta;
+            } else if (isCoordEd && !editSessionBeforeRoots_.empty()) {
                 TransformDeltaEntry entry{};
                 for (const auto& rs : editSessionBeforeRoots_) {
                     if (!scene.isAlive(rs.id)) continue;
@@ -2458,6 +2740,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
                 scene.updateMaterialWithUndo(activeMaterial_, editSessionBeforeMat_, scene.materials()[activeMaterial_]);
                 activeMaterial_ = scene.deduplicateMaterialIfIdenticalWithUndo(activeMaterial_);
+            } else if (!editSessionBeforeAttr_.empty()) {
+                std::vector<EntityId> ids;
+                ids.reserve(editSessionBeforeAttr_.size());
+                for (const auto& s : editSessionBeforeAttr_) ids.push_back(s.id);
+                const auto afterSnaps = captureAttrSnaps(scene, ids);
+                commitAttrSnapsUndo(scene, "Edit Attributes", editSessionBeforeAttr_, afterSnaps);
             } else if (std::abs(editStartValue_ - editSessionOrigValue_) > 1e-15) {
                 if (editFieldId_ == kMeshCreaseDeg) {
                     const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editStartValue_, true);
@@ -2480,6 +2768,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (editSessionMutated_) {
                     if (isCoordEd) {
                         applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, false, meshes, compSel);
+                        if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
                     } else if (isMatEd) {
                         applyMaterialField(scene, bus, editFieldId_, parsed, false);
                     } else {
@@ -2491,6 +2780,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 } else {
                     if (isCoordEd) {
                         applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, true, meshes, compSel);
+                        if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
                     } else if (isMatEd) {
                         applyMaterialField(scene, bus, editFieldId_, parsed, true);
                     } else {
@@ -2523,11 +2813,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         scrubMutated_      = false;
         scrubEntity_       = scene.selectedEntity();
         scrubAffectsPivot_ = gizmo.pivotEdit();
+        scrubIsCompCoord_  = (!gizmo.pivotEdit() && fid >= kPosX && fid <= kSclZ && compSel &&
+                              (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()) &&
+                              scene.selectedRootsCached().size() == 1u);
         scrubBeforeRoots_.clear();
         for (EntityId rid : scene.selectedRootsCached()) {
             if (!scene.isAlive(rid)) continue;
             const u32 sl = scene.toDense(rid);
             scrubBeforeRoots_.push_back({rid, scene.localTransforms()[sl], scene.localPivots()[sl]});
+        }
+        scrubBeforeAttr_.clear();
+        if (fid != kTlCurFrame && fid != kTlTotalFrames && fid != kSoftSelRadius &&
+            fid != kMeshCreaseDeg && !(fid >= kPosX && fid <= kSclZ) && !isMaterialField(fid)) {
+            scrubBeforeAttr_ = captureAttrSnaps(scene, selectedSameTypeEntities(scene));
         }
         if (scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
             const u32 sl = scene.toDense(scrubEntity_);
@@ -2559,34 +2857,37 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         if (act == kActParamHwSizeCyc) {
             const auto* pd = scene.paramSolidDesc(ent);
             if (!pd) return false;
-            static constexpr const char* kSizes[] = {
-                "M1.6","M2","M2.5","M3","M4","M5","M6","M8","M10","M12","M16","M20","M24","M30"
-            };
-            outCount = static_cast<i32>(std::size(kSizes));
+            const auto sizes = parametric::hardwareSizesForType(pd->shape, pd->hardwareType);
+            if (sizes.empty()) return false;
+            outCount = static_cast<i32>(sizes.size());
             for (i32 i = 0; i < outCount; ++i) {
-                if (pd->hardwareSize == kSizes[i]) { outIdx = i; break; }
+                if (pd->hardwareSize == sizes[static_cast<size_t>(i)]) { outIdx = i; break; }
             }
             return true;
         }
         if (act == kActParamHwTypeCyc) {
             const auto* pd = scene.paramSolidDesc(ent);
             if (!pd) return false;
-            if (pd->shape == SplineShapeType::Nut) {
-                static constexpr const char* kT[] = {
-                    "regular","flange","self-locking","high","rivet nut","rivet nut CSK","T-slot slide"
-                };
-                outCount = static_cast<i32>(std::size(kT));
-                for (i32 i = 0; i < outCount; ++i) if (pd->hardwareType == kT[i]) { outIdx = i; break; }
-            } else if (pd->shape == SplineShapeType::Washer) {
-                static constexpr const char* kT[] = {"DIN 125","DIN 9021","DIN 6797J","DIN 127A"};
-                outCount = static_cast<i32>(std::size(kT));
-                for (i32 i = 0; i < outCount; ++i) if (pd->hardwareType == kT[i]) { outIdx = i; break; }
-            } else {
-                static constexpr const char* kT[] = {
-                    "DIN 912","DIN 933","DIN 6921","ISO 7380-1","DIN 7991","DIN 7985 H","DIN 965 H","DIN 7982 C-H"
-                };
-                outCount = static_cast<i32>(std::size(kT));
-                for (i32 i = 0; i < outCount; ++i) if (pd->hardwareType == kT[i]) { outIdx = i; break; }
+            const auto types = parametric::hardwareTypesForShape(pd->shape);
+            if (types.empty()) return false;
+            outCount = static_cast<i32>(types.size());
+            for (i32 i = 0; i < outCount; ++i) {
+                if (pd->hardwareType == types[static_cast<size_t>(i)]) { outIdx = i; break; }
+            }
+            return true;
+        }
+        if (act == kActParamBoltLenCyc) {
+            const auto* pd = scene.paramSolidDesc(ent);
+            if (!pd || pd->shape != SplineShapeType::Bolt) return false;
+            const auto lens = parametric::boltLengthsMmForTypeSize(pd->hardwareType, pd->hardwareSize);
+            if (lens.empty()) return false;
+            const f64 scToMm = (pd->unitScale > 1e-12) ? (1.0 / pd->unitScale) : 1000.0;
+            const f64 curMm  = pd->exactBoltLength.resolve(pd->boltLength, scToMm);
+            outCount = static_cast<i32>(lens.size());
+            f64 bestDiff = 1e30;
+            for (i32 i = 0; i < outCount; ++i) {
+                const f64 d = std::abs(lens[static_cast<size_t>(i)] - curMm);
+                if (d < bestDiff) { bestDiff = d; outIdx = i; }
             }
             return true;
         }
@@ -2616,50 +2917,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     auto applyEnumIndex = [&](u32 act, EntityId ent, i32 idx, bool recordUndo) {
         if (!ent.isValid() || !scene.isAlive(ent)) return;
-        if (!ent.isValid() || !scene.isAlive(ent)) return;
-        if (act == kActLightKindCycle) {
-            if (const auto* lp = scene.lightParams(ent)) {
-                LightParams next = *lp;
-                next.kind = (idx != 0) ? LightKind::Point : LightKind::Directional;
-                scene.setLightParams(ent, next, recordUndo);
-            }
-        } else if (act == kActClnSurfDistCyc) {
-            if (const auto* cp = scene.clonerParams(ent)) {
-                ClonerParams next = *cp;
-                next.surfaceDistribution = static_cast<u8>(std::clamp(idx, 0, 3));
-                scene.setClonerParams(ent, next, recordUndo);
-            }
-        } else if (act == kActParamHwSizeCyc || act == kActParamHwTypeCyc) {
-            if (const auto* pd = scene.paramSolidDesc(ent)) {
-                parametric::ParamSolidDesc next = *pd;
-                if (act == kActParamHwSizeCyc) {
-                    static constexpr const char* kSizes[] = {
-                        "M1.6","M2","M2.5","M3","M4","M5","M6","M8","M10","M12","M16","M20","M24","M30"
-                    };
-                    next.hardwareSize = kSizes[std::clamp(idx, 0, static_cast<i32>(std::size(kSizes)) - 1)];
-                } else if (next.shape == SplineShapeType::Nut) {
-                    static constexpr const char* kT[] = {
-                        "regular","flange","self-locking","high","rivet nut","rivet nut CSK","T-slot slide"
-                    };
-                    next.hardwareType = kT[std::clamp(idx, 0, static_cast<i32>(std::size(kT)) - 1)];
-                } else if (next.shape == SplineShapeType::Washer) {
-                    static constexpr const char* kT[] = {"DIN 125","DIN 9021","DIN 6797J","DIN 127A"};
-                    next.hardwareType = kT[std::clamp(idx, 0, 3)];
-                } else {
-                    static constexpr const char* kT[] = {
-                        "DIN 912","DIN 933","DIN 6921","ISO 7380-1","DIN 7991","DIN 7985 H","DIN 965 H","DIN 7982 C-H"
-                    };
-                    next.hardwareType = kT[std::clamp(idx, 0, static_cast<i32>(std::size(kT)) - 1)];
-                }
-                scene.setParamSolidDesc(ent, next, recordUndo);
-            }
-        } else if (act == kActStockCarPresetCyc) {
-            static constexpr const char* kCarPresets[10] = {
-                "red", "gold", "blue", "silver", "graphite",
-                "green", "white", "violet", "beige", "black"
-            };
-            scene.applyStockCarColorPreset(ent, kCarPresets[std::clamp(idx, 0, 9)], recordUndo);
-        } else if (act >= kActMorphInterpBase && act < kActMorphInterpBase + 32u) {
+        if (act >= kActMorphInterpBase && act < kActMorphInterpBase + 32u) {
             if (auto* mt = scene.morphTag(ent)) {
                 const u32 pi = act - kActMorphInterpBase;
                 if (pi < mt->poses.size()) {
@@ -2680,7 +2938,124 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                 }
             }
+            return;
         }
+
+        std::vector<EntityId> targets = selectedSameTypeEntities(scene);
+        if (targets.empty()) targets.push_back(ent);
+        const bool isHardware = (act == kActParamHwSizeCyc || act == kActParamHwTypeCyc || act == kActParamBoltLenCyc);
+        const bool useSnapUndo = recordUndo && (targets.size() > 1u || isHardware);
+        const auto beforeSnaps = useSnapUndo ? captureAttrSnaps(scene, targets) : std::vector<AttrEntitySnap>{};
+        const bool perItemUndo = recordUndo && !useSnapUndo;
+
+        for (EntityId tgt : targets) {
+            if (!scene.isAlive(tgt)) continue;
+            if (act == kActLightKindCycle) {
+                if (const auto* lp = scene.lightParams(tgt)) {
+                    LightParams next = *lp;
+                    next.kind = (idx != 0) ? LightKind::Point : LightKind::Directional;
+                    scene.setLightParams(tgt, next, perItemUndo);
+                }
+            } else if (act == kActClnSurfDistCyc) {
+                if (const auto* cp = scene.clonerParams(tgt)) {
+                    ClonerParams next = *cp;
+                    next.surfaceDistribution = static_cast<u8>(std::clamp(idx, 0, 3));
+                    scene.setClonerParams(tgt, next, perItemUndo);
+                }
+            } else if (isHardware) {
+                if (const auto* pd = scene.paramSolidDesc(tgt)) {
+                    const u32 sl = scene.toDense(tgt);
+                    const std::string oldAuto = parametric::hardwareAutoName(*pd);
+                    const bool wasAuto = (!oldAuto.empty() && scene.names()[sl] == oldAuto);
+                    parametric::ParamSolidDesc next = *pd;
+                    if (act == kActParamHwTypeCyc) {
+                        const auto types = parametric::hardwareTypesForShape(next.shape);
+                        if (!types.empty()) {
+                            next.hardwareType = types[static_cast<size_t>(std::clamp(idx, 0, static_cast<i32>(types.size()) - 1))];
+                        }
+                    } else if (act == kActParamHwSizeCyc) {
+                        const auto sizes = parametric::hardwareSizesForType(next.shape, next.hardwareType);
+                        if (!sizes.empty()) {
+                            next.hardwareSize = sizes[static_cast<size_t>(std::clamp(idx, 0, static_cast<i32>(sizes.size()) - 1))];
+                        }
+                    } else if (act == kActParamBoltLenCyc && next.shape == SplineShapeType::Bolt) {
+                        const auto lens = parametric::boltLengthsMmForTypeSize(next.hardwareType, next.hardwareSize);
+                        if (!lens.empty()) {
+                            const f64 lenMm = lens[static_cast<size_t>(std::clamp(idx, 0, static_cast<i32>(lens.size()) - 1))];
+                            next.boltLength = lenMm * next.unitScale;
+                            next.exactBoltLength.record(lenMm, next.boltLength);
+                        }
+                    }
+                    parametric::clampHardwareToCatalogue(next);
+                    if (wasAuto) {
+                        const std::string newAuto = parametric::hardwareAutoName(next);
+                        if (!newAuto.empty()) scene.setName(tgt, newAuto);
+                    }
+                    scene.setParamSolidDesc(tgt, next, perItemUndo);
+                }
+            } else if (act == kActStockCarPresetCyc) {
+                static constexpr const char* kCarPresets[10] = {
+                    "red", "gold", "blue", "silver", "graphite",
+                    "green", "white", "violet", "beige", "black"
+                };
+                scene.applyStockCarColorPreset(tgt, kCarPresets[std::clamp(idx, 0, 9)], perItemUndo);
+            }
+        }
+        if (useSnapUndo) {
+            const auto afterSnaps = captureAttrSnaps(scene, targets);
+            commitAttrSnapsUndo(scene, "Edit Attributes", beforeSnaps, afterSnaps);
+        }
+    };
+
+    auto commitActiveTextEdit = [&]() {
+        if (textEditMode_ == TextEditMode::None) return;
+        auto trimWs = [](std::string s) -> std::string {
+            size_t b = 0;
+            while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+            size_t e = s.size();
+            while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+            return s.substr(b, e - b);
+        };
+        if (textEditMode_ == TextEditMode::RenameEntity && textEditEntity_.isValid() && scene.isAlive(textEditEntity_)) {
+            const std::string trimmed = trimWs(textEditBuffer_);
+            if (!trimmed.empty() && trimmed != scene.names()[scene.toDense(textEditEntity_)]) {
+                scene.setNameWithUndo(textEditEntity_, trimmed);
+            }
+        } else if (textEditMode_ == TextEditMode::RenameMaterial) {
+            const u32 targetMat = (renameMatIdx_ < scene.materials().size()) ? renameMatIdx_ : activeMaterial_;
+            const std::string trimmed = trimWs(textEditBuffer_);
+            if (targetMat < scene.materials().size() && !scene.isDefaultMaterial(targetMat) &&
+                !trimmed.empty() && trimmed != scene.materials()[targetMat].name) {
+                scene.renameMaterialWithUndo(targetMat, trimmed);
+            }
+        } else if (textEditMode_ == TextEditMode::ParamSplineText && textEditEntity_.isValid() && scene.isAlive(textEditEntity_)) {
+            std::vector<EntityId> targets = selectedSameTypeEntities(scene);
+            if (targets.empty()) targets.push_back(textEditEntity_);
+            if (targets.size() > 1u) {
+                const auto beforeSnaps = captureAttrSnaps(scene, targets);
+                for (EntityId tgt : targets) {
+                    if (const auto* ps = scene.paramSplineDesc(tgt)) {
+                        parametric::ParamSplineDesc next = *ps;
+                        next.text = textEditBuffer_;
+                        scene.setParamSplineDesc(tgt, next, false);
+                    }
+                }
+                const auto afterSnaps = captureAttrSnaps(scene, targets);
+                commitAttrSnapsUndo(scene, "Edit Text", beforeSnaps, afterSnaps);
+            } else if (const auto* ps = scene.paramSplineDesc(textEditEntity_)) {
+                if (ps->text != textEditBuffer_) {
+                    parametric::ParamSplineDesc next = *ps;
+                    next.text = textEditBuffer_;
+                    scene.setParamSplineDesc(textEditEntity_, next, true);
+                }
+            }
+        }
+        textEditMode_      = TextEditMode::None;
+        textEditEntity_    = EntityId::invalid();
+        renameMatIdx_      = kInvalidU32;
+        textEditBuffer_.clear();
+        textEditCaret_     = 0;
+        textEditSelectAll_ = false;
     };
 
     // -------------------------------------------------------------------------
@@ -2774,56 +3149,140 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     if (textEditMode_ != TextEditMode::None) {
+        textEditCaret_ = std::min(textEditCaret_, textEditBuffer_.size());
+        const bool teCtrl = input.keyPressedCtrl || input.ctrlDown;
+        const bool isMultiline = (textEditMode_ == TextEditMode::ParamSplineText);
+        const size_t maxBytes  = isMultiline ? 16384u : 4096u;
         if (input.keyPressed == VK_ESCAPE) {
-            textEditMode_   = TextEditMode::None;
-            textEditEntity_ = EntityId::invalid();
-            renameMatIdx_   = kInvalidU32;
+            textEditMode_      = TextEditMode::None;
+            textEditEntity_    = EntityId::invalid();
+            renameMatIdx_      = kInvalidU32;
             textEditBuffer_.clear();
+            textEditCaret_     = 0;
+            textEditSelectAll_ = false;
         } else if (input.keyPressed == VK_RETURN) {
-            if (textEditMode_ == TextEditMode::RenameEntity && textEditEntity_.isValid() && scene.isAlive(textEditEntity_)) {
-                if (!textEditBuffer_.empty()) scene.setNameWithUndo(textEditEntity_, textEditBuffer_);
-            } else if (textEditMode_ == TextEditMode::RenameMaterial) {
-                const u32 targetMat = (renameMatIdx_ < scene.materials().size()) ? renameMatIdx_ : activeMaterial_;
-                if (targetMat < scene.materials().size() && !scene.isDefaultMaterial(targetMat) && !textEditBuffer_.empty()) {
-                    scene.renameMaterialWithUndo(targetMat, textEditBuffer_);
+            if (isMultiline && !teCtrl) {
+                if (textEditSelectAll_) { textEditBuffer_.clear(); textEditCaret_ = 0; textEditSelectAll_ = false; }
+                if (textEditBuffer_.size() + 1u <= maxBytes) {
+                    textEditBuffer_.insert(textEditCaret_, 1, '\n');
+                    ++textEditCaret_;
                 }
-            } else if (textEditMode_ == TextEditMode::ParamSplineText && textEditEntity_.isValid() && scene.isAlive(textEditEntity_)) {
-                if (const auto* ps = scene.paramSplineDesc(textEditEntity_)) {
-                    parametric::ParamSplineDesc next = *ps;
-                    next.text = textEditBuffer_.empty() ? "Text" : textEditBuffer_;
-                    scene.setParamSplineDesc(textEditEntity_, next, true);
-                }
+            } else {
+                commitActiveTextEdit();
             }
-            textEditMode_   = TextEditMode::None;
-            textEditEntity_ = EntityId::invalid();
-            renameMatIdx_   = kInvalidU32;
-            textEditBuffer_.clear();
-        } else if ((input.keyPressedCtrl || input.ctrlDown) && input.keyPressed == 'V') {
+        } else if (teCtrl && input.keyPressed == 'A') {
+            textEditSelectAll_ = true;
+            textEditCaret_     = textEditBuffer_.size();
+        } else if (teCtrl && input.keyPressed == 'C') {
+            gpu::Win32Window::copyTextToClipboard(nullptr, textEditBuffer_);
+        } else if (teCtrl && input.keyPressed == 'V') {
             std::string clip;
-            if (gpu::Win32Window::readTextFromClipboard(nullptr, clip)) {
+            if (gpu::Win32Window::readTextFromClipboard(nullptr, clip) && !clip.empty()) {
+                std::string clean;
                 for (u8 b : clip) {
-                    if ((b >= 32u || b >= 0x80u) && b != '\r' && b != '\n' && textEditBuffer_.size() < 96) {
-                        textEditBuffer_.push_back(static_cast<char>(b));
+                    if (b == '\r') continue;
+                    if (b == '\n' && !isMultiline) continue;
+                    if (b >= 32u || b >= 0x80u || (b == '\n' && isMultiline)) clean.push_back(static_cast<char>(b));
+                }
+                if (!clean.empty()) {
+                    if (textEditSelectAll_) { textEditBuffer_.clear(); textEditCaret_ = 0; textEditSelectAll_ = false; }
+                    if (textEditBuffer_.size() + clean.size() > maxBytes) {
+                        clean.resize(maxBytes - std::min(maxBytes, textEditBuffer_.size()));
                     }
+                    textEditBuffer_.insert(textEditCaret_, clean);
+                    textEditCaret_ += clean.size();
                 }
             }
+        } else if (input.keyPressed == VK_LEFT) {
+            textEditSelectAll_ = false;
+            textEditCaret_ = utf8PrevChar(textEditBuffer_, textEditCaret_);
+        } else if (input.keyPressed == VK_RIGHT) {
+            textEditSelectAll_ = false;
+            textEditCaret_ = utf8NextChar(textEditBuffer_, textEditCaret_);
+        } else if (input.keyPressed == VK_HOME) {
+            textEditSelectAll_ = false;
+            textEditCaret_ = 0;
+        } else if (input.keyPressed == VK_END) {
+            textEditSelectAll_ = false;
+            textEditCaret_ = textEditBuffer_.size();
         } else if (input.keyPressed == VK_BACK) {
-            if (!textEditBuffer_.empty()) {
-                const size_t prev = utf8PrevChar(textEditBuffer_, textEditBuffer_.size());
-                textEditBuffer_.erase(prev);
+            if (textEditSelectAll_) {
+                textEditBuffer_.clear();
+                textEditCaret_     = 0;
+                textEditSelectAll_ = false;
+            } else if (textEditCaret_ > 0) {
+                const size_t prev = utf8PrevChar(textEditBuffer_, textEditCaret_);
+                textEditBuffer_.erase(prev, textEditCaret_ - prev);
+                textEditCaret_ = prev;
+            }
+        } else if (input.keyPressed == VK_DELETE) {
+            if (textEditSelectAll_) {
+                textEditBuffer_.clear();
+                textEditCaret_     = 0;
+                textEditSelectAll_ = false;
+            } else if (textEditCaret_ < textEditBuffer_.size()) {
+                const size_t nxt = utf8NextChar(textEditBuffer_, textEditCaret_);
+                textEditBuffer_.erase(textEditCaret_, nxt - textEditCaret_);
             }
         } else if (!input.textInput.empty() && !input.ctrlDown) {
+            std::string add;
             for (u8 b : input.textInput) {
-                if ((b >= 32u || b >= 0x80u) && textEditBuffer_.size() < 96) textEditBuffer_.push_back(static_cast<char>(b));
+                if (b >= 32u || b >= 0x80u) add.push_back(static_cast<char>(b));
+            }
+            if (!add.empty()) {
+                if (textEditSelectAll_) { textEditBuffer_.clear(); textEditCaret_ = 0; textEditSelectAll_ = false; }
+                if (textEditBuffer_.size() + add.size() <= maxBytes) {
+                    textEditBuffer_.insert(textEditCaret_, add);
+                    textEditCaret_ += add.size();
+                }
             }
         }
     }
 
     if (input.focusLost) {
+        commitActiveTextEdit();
         cancelActiveInteractions(scene, bus, gizmo, meshes, compSel);
     }
     if (input.leftJustPressed) {
         suppressNextNumEditClick_ = false;
+    }
+
+    // Clear focused Cloner/Instance/Target reference slot on Delete / Backspace (applies to all selected same-type in 1 Undo!)
+    if (refDropFocused_ && !isEditingText() && !menuOpen_ &&
+        (input.keyPressed == VK_DELETE || input.keyPressed == VK_BACK) &&
+        lastRefDropOwner_.isValid() && scene.isAlive(lastRefDropOwner_)) {
+        std::vector<EntityId> targets = selectedSameTypeEntities(scene);
+        if (targets.empty()) targets.push_back(lastRefDropOwner_);
+        const auto beforeSnaps = captureAttrSnaps(scene, targets);
+        bool anyCleared = false;
+        for (EntityId tgt : targets) {
+            if (!scene.isAlive(tgt)) continue;
+            const EntityKind ok = scene.kinds()[scene.toDense(tgt)];
+            if (ok == EntityKind::Cloner) {
+                if (const auto* cp = scene.clonerParams(tgt); cp && cp->targetGuid.isValid()) {
+                    ClonerParams next = *cp; next.targetGuid = Guid128{};
+                    scene.setClonerParams(tgt, next, false);
+                    anyCleared = true;
+                }
+            } else if (ok == EntityKind::Instance) {
+                if (const auto* ip = scene.instanceParams(tgt); ip && (ip->sourceGuid.isValid() || !ip->externalFile.empty())) {
+                    InstanceParams next = *ip; next.sourceGuid = Guid128{}; next.externalFile.clear();
+                    scene.setInstanceParams(tgt, next, false);
+                    anyCleared = true;
+                }
+            } else if (ok == EntityKind::Target) {
+                if (const auto* tp = scene.targetParams(tgt); tp && tp->targetGuid.isValid()) {
+                    TargetParams next = *tp; next.targetGuid = Guid128{};
+                    scene.setTargetParams(tgt, next, false);
+                    anyCleared = true;
+                }
+            }
+        }
+        if (anyCleared) {
+            const auto afterSnaps = captureAttrSnaps(scene, targets);
+            commitAttrSnapsUndo(scene, "Clear Object Reference", beforeSnaps, afterSnaps);
+        }
+        refDropFocused_ = false;
     }
 
     if (editFieldId_ != kNumNone) {
@@ -2864,17 +3323,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (editFieldId_ >= kPosX && editFieldId_ <= kSclZ) {
                 applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, nextVal, false, meshes, compSel);
+                if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
             } else if (isMaterialField(editFieldId_)) {
                 applyMaterialField(scene, bus, editFieldId_, nextVal, false);
             } else {
                 const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, nextVal, false);
                 if (ev != EditorHostEvent::None) hostEvent = ev;
             }
-            editStartValue_     = nextVal;
-            editBuffer_         = fmtCompact(nextVal, spec.prec);
-            editCaret_          = editBuffer_.size();
-            editDirty_          = false;
-            editSessionMutated_ = true;
+            editStartValue_      = nextVal;
+            editBuffer_          = fmtCompact(nextVal, spec.prec);
+            editCaret_           = editBuffer_.size();
+            editDirty_           = false;
+            editFieldMixedBlank_ = false;
+            editSessionMutated_  = true;
         } else if (numCtrl && input.keyPressed == 'C') {
             gpu::Win32Window::copyTextToClipboard(nullptr, editBuffer_);
         } else if (numCtrl && input.keyPressed == 'V') {
@@ -3106,12 +3567,26 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     if (panelPanning_) {
         if (input.middleDown && input.keyPressed != VK_ESCAPE) {
             const f32 speed = (activeTab_ == PanelTab::Materials) ? 2.0f : 1.0f;
-            const f32 nextScroll = std::max(0.0f, panelPanStartScroll_ - ((input.mouseY - panelPanStartY_) / sc) * speed);
+            const f32 maxSc = (activeTab_ == PanelTab::Materials) ? lastMatListMaxScrollDip_
+                            : (activeTab_ == PanelTab::Textures)  ? lastTexGridMaxScrollDip_
+                                                                  : lastPanelMaxScrollDip_;
+            const f32 nextScroll = std::clamp(panelPanStartScroll_ - ((input.mouseY - panelPanStartY_) / sc) * speed, 0.0f, maxSc);
             if (activeTab_ == PanelTab::Materials)      matListScrollDip_ = nextScroll;
             else if (activeTab_ == PanelTab::Textures)  texGridScrollDip_ = nextScroll;
             else                                        panelScrollDip_   = nextScroll;
         } else {
             panelPanning_ = false;
+        }
+    }
+    if (browserPanning_) {
+        if (input.middleDown && input.keyPressed != VK_ESCAPE) {
+            ensureTreeCache(scene);
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
+            const f64 deltaRows = -static_cast<f64>((input.mouseY - browserPanStartY_) / (17.0f * sc));
+            browserScrollRows_ = std::clamp(browserPanStartScroll_ + deltaRows, 0.0, maxScroll);
+        } else {
+            browserPanning_ = false;
         }
     }
     if (curvesResizing_) {
@@ -3159,6 +3634,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             } else if (scrubMutated_) {
                 if (isMatScrub && activeMaterial_ < scene.materials().size()) {
                     bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", scrubBeforeMat_}, {"recordUndo", false}});
+                } else if (isCoordScrub && scrubIsCompCoord_) {
+                    hasPendingCompCoordDelta_ = true;
+                    pendingCompDelta_         = Mat4d::identity();
+                    pendingCompUseStretch_    = false;
+                    pendingCompRecordUndo_    = false;
+                    pendingCompIsRevert_      = true;
+                    pendingCompIsLive_        = false;
+                    hostEvent                 = EditorHostEvent::ApplyComponentCoordDelta;
                 } else if (isCoordScrub && !scrubBeforeRoots_.empty()) {
                     for (const auto& rs : scrubBeforeRoots_) {
                         if (!scene.isAlive(rs.id)) continue;
@@ -3168,6 +3651,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 } else if (isCoordScrub && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
                     if (scrubAffectsPivot_) bus.dispatch("transform.setPivot", {{"entity", scrubEntity_}, {"pivot", scrubBeforePivot_}, {"recordUndo", false}});
                     else                    bus.dispatch("transform.setLocal", {{"entity", scrubEntity_}, {"matrix", scrubBeforeLocal_}, {"recordUndo", false}});
+                } else if (!scrubBeforeAttr_.empty()) {
+                    restoreAttrSnaps(scene, scrubBeforeAttr_);
                 } else {
                     const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
                     if (ev != EditorHostEvent::None) hostEvent = ev;
@@ -3175,7 +3660,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
             scrubFieldId_             = kNumNone;
             scrubMutated_             = false;
+            scrubIsCompCoord_         = false;
             scrubAccumDip_            = 0.0;
+            scrubBeforeAttr_.clear();
             suppressNextNumEditClick_ = false;
         } else if (input.leftDown) {
             f32 rawDx = input.mouseDeltaX;
@@ -3207,6 +3694,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 scrubLastValue_ = curVal;
                 if (isCoordScrub) {
                     applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), scrubFieldId_, curVal, false, meshes, compSel);
+                    if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
                 } else if (isMatScrub) {
                     applyMaterialField(scene, bus, scrubFieldId_, curVal, false);
                 } else {
@@ -3215,11 +3703,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
                 scrubMutated_ = true;
                 if (editFieldId_ == scrubFieldId_) {
-                    editStartValue_ = curVal;
-                    editBuffer_     = fmtCompact(curVal, spec.prec);
-                    editCaret_      = editBuffer_.size();
-                    editDirty_      = false;
-                    editSelectAll_  = false;
+                    editStartValue_      = curVal;
+                    editBuffer_          = fmtCompact(curVal, spec.prec);
+                    editCaret_           = editBuffer_.size();
+                    editDirty_           = false;
+                    editSelectAll_       = false;
+                    editFieldMixedBlank_ = false;
                 }
             }
         } else {
@@ -3237,6 +3726,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (isMatScrub && activeMaterial_ < scene.materials().size()) {
                     scene.updateMaterialWithUndo(activeMaterial_, scrubBeforeMat_, scene.materials()[activeMaterial_]);
                     activeMaterial_ = scene.deduplicateMaterialIfIdenticalWithUndo(activeMaterial_);
+                } else if (isCoordScrub && scrubIsCompCoord_) {
+                    hasPendingCompCoordDelta_ = true;
+                    pendingCompDelta_         = Mat4d::identity();
+                    pendingCompUseStretch_    = false;
+                    pendingCompRecordUndo_    = true;
+                    pendingCompIsRevert_      = false;
+                    pendingCompIsLive_        = false;
+                    hostEvent                 = EditorHostEvent::ApplyComponentCoordDelta;
                 } else if (isCoordScrub && !scrubBeforeRoots_.empty()) {
                     TransformDeltaEntry entry{};
                     for (const auto& rs : scrubBeforeRoots_) {
@@ -3266,6 +3763,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     item.afterPivot   = scene.localPivots()[slot];
                     entry.items.push_back(item);
                     scene.commitTransformDelta(std::move(entry));
+                } else if (!scrubBeforeAttr_.empty()) {
+                    std::vector<EntityId> ids;
+                    ids.reserve(scrubBeforeAttr_.size());
+                    for (const auto& s : scrubBeforeAttr_) ids.push_back(s.id);
+                    const auto afterSnaps = captureAttrSnaps(scene, ids);
+                    commitAttrSnapsUndo(scene, "Edit Attributes", scrubBeforeAttr_, afterSnaps);
                 } else if (std::abs(scrubLastValue_ - scrubStartValue_) > 1e-9) {
                     if (scrubFieldId_ == kMeshCreaseDeg) {
                         const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
@@ -3278,9 +3781,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                 }
             }
-            scrubFieldId_  = kNumNone;
-            scrubMutated_  = false;
-            scrubAccumDip_ = 0.0;
+            scrubFieldId_     = kNumNone;
+            scrubMutated_     = false;
+            scrubIsCompCoord_ = false;
+            scrubAccumDip_    = 0.0;
+            scrubBeforeAttr_.clear();
         }
     }
 
@@ -3290,11 +3795,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         enumCountAndCurrent(enumScrubAct_, enumScrubEntity_, cnt, curI);
         if (input.keyPressed == VK_ESCAPE) {
             if (enumScrubMutated_) {
-                applyEnumIndex(enumScrubAct_, enumScrubEntity_, enumScrubStartIdx_, false);
+                if (!enumScrubBeforeAttr_.empty()) restoreAttrSnaps(scene, enumScrubBeforeAttr_);
+                else applyEnumIndex(enumScrubAct_, enumScrubEntity_, enumScrubStartIdx_, false);
             }
             enumScrubAct_          = 0u;
             enumScrubMutated_      = false;
             enumScrubAccumDip_     = 0.0;
+            enumScrubBeforeAttr_.clear();
             suppressNextEnumClick_ = false;
         } else if (input.leftDown && cnt > 0) {
             f32 rawDx = input.mouseDeltaX;
@@ -3319,7 +3826,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         } else {
             if (enumScrubMutated_ && cnt > 0) {
                 const i32 finalIdx = std::clamp(enumScrubStartIdx_ + enumScrubSlot_, 0, cnt - 1);
-                if (finalIdx != enumScrubStartIdx_) {
+                if (!enumScrubBeforeAttr_.empty()) {
+                    std::vector<EntityId> ids;
+                    ids.reserve(enumScrubBeforeAttr_.size());
+                    for (const auto& s : enumScrubBeforeAttr_) ids.push_back(s.id);
+                    const auto afterSnaps = captureAttrSnaps(scene, ids);
+                    commitAttrSnapsUndo(scene, "Edit Attributes", enumScrubBeforeAttr_, afterSnaps);
+                } else if (finalIdx != enumScrubStartIdx_) {
                     applyEnumIndex(enumScrubAct_, enumScrubEntity_, enumScrubStartIdx_, false);
                     applyEnumIndex(enumScrubAct_, enumScrubEntity_, finalIdx, true);
                 }
@@ -3327,6 +3840,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             enumScrubAct_      = 0u;
             enumScrubMutated_  = false;
             enumScrubAccumDip_ = 0.0;
+            enumScrubBeforeAttr_.clear();
         }
     }
 
@@ -3391,31 +3905,64 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
-    // Tree Show/Enable drag painting
+    // Tree Show/Enable drag painting (live preview during drag, Escape reverts all with 0 Undo, release commits 1 batch Undo!)
     if (treePainting_) {
-        if (!input.leftDown) {
+        if (input.keyPressed == VK_ESCAPE) {
+            for (const auto& [eid, origVal] : treePaintOriginals_) {
+                if (!scene.isAlive(eid)) continue;
+                if (treePaintIsEnable_) scene.setEnabled(eid, origVal);
+                else                    scene.setVisible(eid, origVal);
+            }
             treePainting_ = false;
             treePaintSeen_.clear();
+            treePaintOriginals_.clear();
+        } else if (!input.leftDown) {
+            std::vector<std::pair<EntityId, bool>> paintedChanges;
+            paintedChanges.reserve(treePaintOriginals_.size());
+            for (const auto& [eid, origVal] : treePaintOriginals_) {
+                if (!scene.isAlive(eid)) continue;
+                if (treePaintIsEnable_) scene.setEnabled(eid, origVal);
+                else                    scene.setVisible(eid, origVal);
+                paintedChanges.emplace_back(eid, treePaintVal_);
+            }
+            if (!paintedChanges.empty()) {
+                if (treePaintIsEnable_) scene.setEnabledBatchWithUndo(paintedChanges);
+                else                    scene.setVisibleBatchWithUndo(paintedChanges);
+            }
+            treePainting_ = false;
+            treePaintSeen_.clear();
+            treePaintOriginals_.clear();
         } else {
-            ensureTreeCache(scene);
-            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
-            for (const auto& [off, r] : lastVisibleRowRects_) {
-                if (input.mouseY >= r.y && input.mouseY <= r.w) {
-                    const u32 rowIdx = firstRow + off;
-                    if (rowIdx < totalRows) {
-                        const u32 slot = flatFastPath_ ? rowIdx : treeRows_[rowIdx].denseSlot;
-                        const EntityId eid = scene.entityIds()[slot];
-                        if (!treePaintSeen_.contains(eid.raw)) {
-                            treePaintSeen_.insert(eid.raw);
-                            if (treePaintIsEnable_) {
-                                if (canEntityDisable(scene.kinds()[slot])) scene.setEnabledWithUndo(eid, treePaintVal_);
-                            } else {
-                                scene.setVisibleWithUndo(eid, treePaintVal_);
+            const f32 colX0 = treePaintIsEnable_ ? lastEnColX0_ : lastVisColX0_;
+            const f32 colX1 = treePaintIsEnable_ ? lastEnColX1_ : lastVisColX1_;
+            const bool inCol = (colX1 <= colX0) || (input.mouseX >= colX0 && input.mouseX <= colX1);
+            if (inCol) {
+                ensureTreeCache(scene);
+                const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+                const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+                for (const auto& [off, r] : lastVisibleRowRects_) {
+                    if (input.mouseY >= r.y && input.mouseY <= r.w) {
+                        const u32 rowIdx = firstRow + off;
+                        if (rowIdx < totalRows) {
+                            const u32 slot = flatFastPath_ ? rowIdx : treeRows_[rowIdx].denseSlot;
+                            const EntityId eid = scene.entityIds()[slot];
+                            if (!treePaintSeen_.contains(eid.raw)) {
+                                treePaintSeen_.insert(eid.raw);
+                                if (treePaintIsEnable_) {
+                                    if (canEntityDisable(scene.kinds()[slot])) {
+                                        const bool orig = (scene.flags()[slot] & kEntityEnabled) != 0;
+                                        treePaintOriginals_.emplace_back(eid, orig);
+                                        scene.setEnabled(eid, treePaintVal_);
+                                    }
+                                } else {
+                                    const bool orig = (scene.flags()[slot] & kEntityVisible) != 0;
+                                    treePaintOriginals_.emplace_back(eid, orig);
+                                    scene.setVisible(eid, treePaintVal_);
+                                }
                             }
                         }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -3529,6 +4076,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 browserWrapNode     = 0;
     u32 tabstripNode        = 0;
     u32 panelsNode          = 0;
+    u32 panelContentNode    = 0;
+    u32 firstVisColNode     = 0;
+    u32 firstEnColNode      = 0;
     u32 hudNode             = 0;
     std::array<u32, 3> hudHeaderNodes{};
     std::array<u32, 9> hudCellNodes{};
@@ -3557,7 +4107,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         u32 rowOff = 0;
         u32 nid    = 0;
     };
-    std::vector<std::pair<u32, u32>> visibleRowNodes;    // (rowOffset, yogaNodeIdx)
+    std::vector<std::pair<u32, u32>> visibleRowNodes;     // (rowOffset, yogaNodeIdx)
+    std::vector<std::pair<u32, u32>> visibleRowNameNodes; // (rowOffset, nameBoxNodeIdx)
     std::vector<VisibleMatTag> rowMatTagNodes;
     std::vector<VisibleTagBox> rowTagBoxNodes;
     std::vector<std::pair<u32, u32>> matCardSphereNodes; // (matIdx, yogaNodeIdx)
@@ -3587,6 +4138,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             yoga.endBox();
 
             const bool editing = (editFieldId_ == fieldId);
+            const bool mixed   = !editing && isAttrFieldMixed(scene, fieldId, state);
+            const bool showMultPlaceholder = (editing && editFieldMixedBlank_ && editBuffer_.empty()) || mixed;
             BoxStyle inp{};
             inp.dir         = FlexDir::Row;
             inp.align       = Align::Center;
@@ -3603,9 +4156,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             inp.blocksViewportInput = true;
             const u32 nId = yoga.beginBox(inp, kActNumEditBase + fieldId);
             if (editing) activeNumEditNode = nId;
-            yoga.addText(editing ? editBuffer_ : fmtCompact(val, decimals),
-                         FontKind::Mono, 14.0f,
-                         editing ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
+            if (showMultPlaceholder) {
+                yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
+            } else {
+                yoga.addText(editing ? editBuffer_ : fmtCompact(val, decimals),
+                             FontKind::Mono, 14.0f,
+                             editing ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
+            }
             yoga.endBox();
         }
         yoga.endBox();
@@ -3638,7 +4195,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         const u32 fids[3] = {f0, f1, f2};
         const f64 vals[3] = {v0, v1, v2};
         for (int i = 0; i < 3; ++i) {
-            const bool ed = (editFieldId_ == fids[i]);
+            const bool ed    = (editFieldId_ == fids[i]);
+            const bool mixed = !ed && isAttrFieldMixed(scene, fids[i], state);
+            const bool showMult = (ed && editFieldMixedBlank_ && editBuffer_.empty()) || mixed;
             BoxStyle inp{};
             inp.dir         = FlexDir::Row;
             inp.align       = Align::Center;
@@ -3655,8 +4214,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             inp.blocksViewportInput = true;
             const u32 nId = yoga.beginBox(inp, kActNumEditBase + fids[i]);
             if (ed) activeNumEditNode = nId;
-            yoga.addText(ed ? editBuffer_ : fmtCompact(vals[i], dec), FontKind::Mono, 14.0f,
-                         ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
+            if (showMult) {
+                yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
+            } else {
+                yoga.addText(ed ? editBuffer_ : fmtCompact(vals[i], dec), FontKind::Mono, 14.0f,
+                             ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
+            }
             yoga.endBox();
         }
         yoga.endBox();
@@ -3807,8 +4370,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
                 // Gather tags for layout width calculation (HTML frameBrowserRowLayout parity!)
                 const bool renaming = (textEditMode_ == TextEditMode::RenameEntity && textEditEntity_ == eid);
-                std::string dispName = renaming ? (textEditBuffer_ + "_") : names[slot];
-                if (dispName.empty()) dispName = "Object_" + std::to_string(slot);
+                std::string dispName = renaming ? withCaretMarker(textEditBuffer_, textEditCaret_) : names[slot];
+                if (!renaming && dispName.empty()) dispName = "Object_" + std::to_string(slot);
 
                 std::vector<u32> matChipIds;
                 const u32 matSz = static_cast<u32>(scene.materials().size());
@@ -3852,6 +4415,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     nb.clipChildren = true;
                     nb.bgColor      = renaming ? packRgba8(0x11, 0x11, 0x11, 255) : 0;
                     const u32 nbNode = yoga.beginBox(nb);
+                    visibleRowNameNodes.emplace_back(r, nbNode);
                     if (renaming) activeTextEditNode = nbNode;
                     const u32 nameCol = renaming ? packRgba8(255, 255, 255, 255) : entityPaletteColor(scene, slot);
                     yoga.addText(std::move(dispName), FontKind::Mono, 14.0f, nameCol);
@@ -3878,7 +4442,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (!matChipIds.empty()) rowTagBoxNodes.push_back({r, tbNode});
 
                     for (u32 ci = 0; ci < static_cast<u32>(matChipIds.size()); ++ci) {
-                        const bool tSel = (selectedTagKind_ == SelectedTagKind::Material && selectedTagOwner_ == eid);
+                        const bool tSel = (selectedTagKind_ == SelectedTagKind::Material &&
+                                           selectedTagOwner_ == eid &&
+                                           selectedTagChipIdx_ == ci);
                         BoxStyle tg{};
                         tg.widthDip         = 16.0f;
                         tg.heightDip        = 16.0f;
@@ -3991,7 +4557,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     sh.interactive  = true;
                     sh.hasIcon      = true;
                     sh.icon         = isVis ? IconId::TreeShow : IconId::TreeHide;
-                    yoga.beginBox(sh, kActRowShowBase + r);
+                    const u32 shNode = yoga.beginBox(sh, kActRowShowBase + r);
+                    if (firstVisColNode == 0u) firstVisColNode = shNode;
                     yoga.endBox();
 
                     const bool hasEn = canEntityDisable(kinds[slot]);
@@ -4005,7 +4572,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         en.hasIcon      = true;
                         en.icon         = isEn ? IconId::TreeEnable : IconId::TreeDisable;
                     }
-                    yoga.beginBox(en, hasEn ? (kActRowEnableBase + r) : 0u);
+                    const u32 enNode = yoga.beginBox(en, hasEn ? (kActRowEnableBase + r) : 0u);
+                    if (firstEnColNode == 0u) firstEnColNode = enNode;
                     yoga.endBox();
                 }
 
@@ -4165,10 +4733,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             // -----------------------------------------------------------------
             if (activeTab_ == PanelTab::Attributes) {
                 BoxStyle ac{};
-                ac.dir  = FlexDir::Column;
-                ac.padX = 4.0f;
-                ac.padY = 4.0f;
-                yoga.beginBox(ac);
+                ac.dir        = FlexDir::Column;
+                ac.padX       = 4.0f;
+                ac.padY       = 4.0f;
+                ac.flexShrink = 0.0f;
+                panelContentNode = yoga.beginBox(ac);
 
                 const EntityId sel = scene.selectedEntity();
                 bool multiMismatch = false;
@@ -4198,6 +4767,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 const auto* a = scene.stockAssetParams(sel);
                                 const auto* b = scene.stockAssetParams(eids[si]);
                                 if (!a || !b || a->kind != b->kind) { mismatch = true; break; }
+                            } else if (k0 == EntityKind::Spline) {
+                                const auto* a = scene.splineData(sel);
+                                const auto* b = scene.splineData(eids[si]);
+                                if (!a || !b || a->isSurfacePatch != b->isSurfacePatch) { mismatch = true; break; }
                             }
                         }
                         multiMismatchValid_     = true;
@@ -4207,13 +4780,50 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                     multiMismatch = multiMismatchCached_;
                 }
+                const std::vector<EntityId> sameTargets =
+                    (sel.isValid() && scene.isAlive(sel) && !multiMismatch && selectedTagKind_ == SelectedTagKind::None)
+                        ? selectedSameTypeEntities(scene)
+                        : std::vector<EntityId>{};
+                auto isChoiceMixed = [&](auto&& getter) -> bool {
+                    if (sameTargets.size() <= 1u) return false;
+                    const auto v0 = getter(sameTargets[0]);
+                    for (size_t i = 1; i < sameTargets.size(); ++i) {
+                        if (getter(sameTargets[i]) != v0) return true;
+                    }
+                    return false;
+                };
+                auto makeWrapRow = [](f32 minH = 22.0f) {
+                    BoxStyle r{};
+                    r.dir          = FlexDir::Row;
+                    r.wrap         = true;
+                    r.align        = Align::Center;
+                    r.justify      = Justify::SpaceBetween;
+                    r.minHeightDip = minH;
+                    r.gap          = 2.0f;
+                    r.flexShrink   = 0.0f;
+                    return r;
+                };
+                auto makeBtnGrp = []() {
+                    BoxStyle g{};
+                    g.dir        = FlexDir::Row;
+                    g.wrap       = true;
+                    g.gap        = 2.0f;
+                    g.flexShrink = 0.0f;
+                    return g;
+                };
+
                 if (sel.isValid() && scene.isAlive(sel) && !multiMismatch) {
                     const u32 slot = scene.toDense(sel);
                     const EntityKind k = scene.kinds()[slot];
                     const f64 uSc = displayUnitScale(displayUnit_);
 
+                    // Selected Material / UV tags have no Attributes panel fields (do not fall through to owner!)
+                    if ((selectedTagKind_ == SelectedTagKind::Material || selectedTagKind_ == SelectedTagKind::Uv) &&
+                        selectedTagOwner_ == sel) {
+                        // Intentionally empty (exact index.html parity!)
+                    }
                     // Selected Tag Attributes (Morph / fallback Curvature & QuadPatch)
-                    if (selectedTagKind_ == SelectedTagKind::Morph && selectedTagOwner_ == sel && scene.morphTag(sel)) {
+                    else if (selectedTagKind_ == SelectedTagKind::Morph && selectedTagOwner_ == sel && scene.morphTag(sel)) {
                         const MorphTag* mt = scene.morphTag(sel);
                         BoxStyle r{}; r.dir = FlexDir::Row; r.align = Align::Center; r.justify = Justify::End; r.heightDip = 22.0f;
                         yoga.beginBox(r);
@@ -4241,10 +4851,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     } else if (selectedTagKind_ == SelectedTagKind::Curvature && selectedTagOwner_ == sel && scene.curvatureTag(sel)) {
                         const CurvatureTag* ct = scene.curvatureTag(sel);
-                        BoxStyle r{}; r.dir = FlexDir::Row; r.align = Align::Center; r.justify = Justify::SpaceBetween; r.heightDip = 22.0f;
+                        BoxStyle r = makeWrapRow();
                         yoga.beginBox(r);
                         yoga.addText("mode", FontKind::Mono, 14.0f, palette::kTextDim);
-                        BoxStyle bg{}; bg.dir = FlexDir::Row; bg.gap = 2.0f; yoga.beginBox(bg);
+                        BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
                         yoga.addButton("Bend",     kActCurvModeBend,  ct->mode == CurvatureMode::Bend,     14.0f, 5, 1.5f);
                         yoga.addButton("Gaussian", kActCurvModeGauss, ct->mode == CurvatureMode::Gaussian, 14.0f, 5, 1.5f);
                         yoga.endBox(); yoga.endBox();
@@ -4263,7 +4873,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         emitAttrNumRow("cells", kQuadPatchCells, static_cast<f64>(qt->cells), 0);
                     }
                     // Line Cut tool attributes take priority over Mesh/Editable Spline attributes (index.html:42001)
-                    else if (state.meshLineCutActive && (k == EntityKind::Mesh || k == EntityKind::Spline || k == EntityKind::SplinePatch)) {
+                    else if ((state.meshLineCutActive || state.splineLineCutActive) &&
+                             (k == EntityKind::Mesh || k == EntityKind::Spline || k == EntityKind::SplinePatch)) {
                         BoxStyle r{}; r.dir = FlexDir::Row; r.align = Align::Center; r.justify = Justify::SpaceBetween; r.heightDip = 20.0f;
                         yoga.beginBox(r);
                         yoga.addText("visible only", FontKind::Mono, 14.0f, palette::kTextDim);
@@ -4276,7 +4887,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     else if (k == EntityKind::Mesh) {
                         if (state.softSelection && state.editMode == mesh_edit::EditMode::Vertex) {
                             emitAttrNumRow("radius", kSoftSelRadius, state.softSelRadius * uSc, 2);
-                        } else {
+                        } else if (!state.meshBridgeActive && !state.meshCloseHoleActive && !state.meshLoopSelectActive) {
                             emitAttrNumRow("Crease Angle", kMeshCreaseDeg, state.selectedCreaseDeg, 2);
                         }
                     } else if (k == EntityKind::ParamSolid) {
@@ -4304,18 +4915,37 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 emitAttrNumRow("angle approximation", kParamDim4, pd->approxAngleDeg, 0);
                             } else {
                                 // Nut / Washer / Bolt (exact HTML .attr-cycle without ↕)
+                                const bool typeMix = isChoiceMixed([&](EntityId e) {
+                                    const auto* d = scene.paramSolidDesc(e); return d ? d->hardwareType : std::string{};
+                                });
+                                const bool sizeMix = isChoiceMixed([&](EntityId e) {
+                                    const auto* d = scene.paramSolidDesc(e); return d ? d->hardwareSize : std::string{};
+                                });
                                 BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 20.0f;
                                 yoga.beginBox(r1);
                                 yoga.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
-                                yoga.addButton(pd->hardwareType, kActParamHwTypeCyc, false, 14.0f, 5, 1.5f);
+                                yoga.addButton(typeMix ? "multiple" : pd->hardwareType, kActParamHwTypeCyc, false, 14.0f, 5, 1.5f);
                                 yoga.endBox();
                                 BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
                                 yoga.beginBox(r2);
                                 yoga.addText("size", FontKind::Mono, 14.0f, palette::kTextDim);
-                                yoga.addButton(pd->hardwareSize, kActParamHwSizeCyc, false, 14.0f, 5, 1.5f);
+                                yoga.addButton(sizeMix ? "multiple" : pd->hardwareSize, kActParamHwSizeCyc, false, 14.0f, 5, 1.5f);
                                 yoga.endBox();
                                 if (pd->shape == SplineShapeType::Bolt) {
-                                    emitAttrNumRow("length",              kParamDim1, pd->boltLength * uSc, 1);
+                                    const bool lenMix = isChoiceMixed([&](EntityId e) {
+                                        const auto* d = scene.paramSolidDesc(e);
+                                        if (!d) return 0ll;
+                                        const f64 scToMm = (d->unitScale > 1e-12) ? (1.0 / d->unitScale) : 1000.0;
+                                        return static_cast<long long>(std::llround(d->exactBoltLength.resolve(d->boltLength, scToMm) * 10.0));
+                                    });
+                                    const f64 scToMm = (pd->unitScale > 1e-12) ? (1.0 / pd->unitScale) : 1000.0;
+                                    const f64 lenMm  = pd->exactBoltLength.resolve(pd->boltLength, scToMm);
+                                    const std::string lenLbl = lenMix ? "multiple" : (fmtCompact(lenMm, 1) + " mm");
+                                    BoxStyle r3{}; r3.dir = FlexDir::Row; r3.align = Align::Center; r3.justify = Justify::SpaceBetween; r3.heightDip = 20.0f;
+                                    yoga.beginBox(r3);
+                                    yoga.addText("length", FontKind::Mono, 14.0f, palette::kTextDim);
+                                    yoga.addButton(lenLbl, kActParamBoltLenCyc, false, 14.0f, 5, 1.5f);
+                                    yoga.endBox();
                                 }
                                 emitAttrNumRow("angle approximation", kParamDim2, pd->approxAngleDeg, 0);
                             }
@@ -4333,16 +4963,24 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 emitAttrNumRow("diameter", kParamDim2, ps->diameter * uSc, 2);
                             } else if (ps->shape == SplineShapeType::Text) {
                                 const bool edT = (textEditMode_ == TextEditMode::ParamSplineText && textEditEntity_ == sel);
+                                const bool txtMix = !edT && isChoiceMixed([&](EntityId e) {
+                                    const auto* d = scene.paramSplineDesc(e); return d ? d->text : std::string{};
+                                });
                                 BoxStyle ta{};
-                                ta.dir = FlexDir::Row; ta.align = Align::Start; ta.heightDip = 48.0f;
-                                ta.padX = 4.0f; ta.padY = 4.0f; ta.radiusDip = 4.0f;
+                                ta.dir = FlexDir::Row; ta.align = Align::Start; ta.minHeightDip = 48.0f;
+                                ta.padX = 4.0f; ta.padY = 4.0f; ta.radiusDip = 4.0f; ta.flexShrink = 0.0f;
                                 ta.bgColor = packRgba8(0x11, 0x11, 0x11, 255);
                                 ta.borderColor = edT ? palette::kMatCardSel : 0;
                                 ta.borderWidth = edT ? 1.0f : 0.0f;
                                 ta.interactive = true; ta.blocksViewportInput = true;
                                 const u32 taNode = yoga.beginBox(ta, kActParamTextEdit);
                                 if (edT) activeTextEditNode = taNode;
-                                yoga.addText(edT ? (textEditBuffer_ + "_") : ps->text, FontKind::Mono, 14.0f, palette::kTextEdit);
+                                if (txtMix) {
+                                    yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
+                                } else {
+                                    yoga.addText(edT ? withCaretMarker(textEditBuffer_, textEditCaret_) : ps->text,
+                                                 FontKind::Mono, 14.0f, palette::kTextEdit);
+                                }
                                 yoga.endBox();
                                 emitAttrNumRow("angle approximation", kParamDim2, ps->approxAngleDeg, 0);
                             } else if (ps->shape == SplineShapeType::Helix) {
@@ -4357,13 +4995,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 emitAttrNumRow("bore diameter",       kParamDim3, ps->boreDiameter * uSc, 2);
                                 emitAttrNumRow("angle approximation", kParamDim4, ps->approxAngleDeg, 0);
                             } else if (ps->shape == SplineShapeType::Pulley) {
-                                BoxStyle pr{}; pr.dir = FlexDir::Row; pr.align = Align::Center; pr.justify = Justify::SpaceBetween; pr.heightDip = 22.0f;
+                                const bool profMix = isChoiceMixed([&](EntityId e) {
+                                    const auto* d = scene.paramSplineDesc(e); return d ? d->pulleyProfile : std::string{};
+                                });
+                                BoxStyle pr = makeWrapRow();
                                 yoga.beginBox(pr);
                                 yoga.addText("profile", FontKind::Mono, 14.0f, palette::kTextDim);
-                                BoxStyle pg{}; pg.dir = FlexDir::Row; pg.gap = 2.0f; yoga.beginBox(pg);
+                                BoxStyle pg = makeBtnGrp(); yoga.beginBox(pg);
                                 static constexpr const char* kProfs[5] = {"GT2", "GT3", "GT5", "H3M", "H5M"};
                                 for (u32 pi = 0; pi < 5; ++pi) {
-                                    yoga.addButton(kProfs[pi], kActPulleyProfBase + pi, ps->pulleyProfile == kProfs[pi], 14.0f, 3.5f, 1.5f);
+                                    yoga.addButton(kProfs[pi], kActPulleyProfBase + pi, !profMix && ps->pulleyProfile == kProfs[pi], 14.0f, 3.5f, 1.5f);
                                 }
                                 yoga.endBox(); yoga.endBox();
                                 emitAttrNumRow("teeth",               kParamDim1, static_cast<f64>(ps->teeth), 0);
@@ -4379,12 +5020,22 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         else if (const auto* sd = scene.splineData(sel))   { pm = sd->patchMode; sub = sd->subdiv; autoL = sd->autoLod; isPatch = sd->isSurfacePatch; }
 
                         if (isPatch) {
-                            BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 22.0f;
+                            const bool modeMix = isChoiceMixed([&](EntityId e) -> int {
+                                if (const auto* sp = scene.splinePatchParams(e)) return static_cast<int>(sp->mode);
+                                if (const auto* sd = scene.splineData(e))        return static_cast<int>(sd->patchMode);
+                                return 0;
+                            });
+                            const bool lodMix = isChoiceMixed([&](EntityId e) -> bool {
+                                if (const auto* sp = scene.splinePatchParams(e)) return sp->autoLod;
+                                if (const auto* sd = scene.splineData(e))        return sd->autoLod;
+                                return true;
+                            });
+                            BoxStyle r1 = makeWrapRow();
                             yoga.beginBox(r1);
                             yoga.addText("mode", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle bg{}; bg.dir = FlexDir::Row; bg.gap = 2.0f; yoga.beginBox(bg);
-                            yoga.addButton("cad",     kActSplineModeCad, pm == SplinePatchMode::Cad,     14.0f, 5, 1.5f);
-                            yoga.addButton("organic", kActSplineModeOrg, pm == SplinePatchMode::Organic, 14.0f, 5, 1.5f);
+                            BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
+                            yoga.addButton("cad",     kActSplineModeCad, !modeMix && pm == SplinePatchMode::Cad,     14.0f, 5, 1.5f);
+                            yoga.addButton("organic", kActSplineModeOrg, !modeMix && pm == SplinePatchMode::Organic, 14.0f, 5, 1.5f);
                             yoga.endBox(); yoga.endBox();
                             if (pm == SplinePatchMode::Organic) {
                                 emitAttrNumRow("subdivision", kSplineSubdiv, static_cast<f64>(sub), 0);
@@ -4392,31 +5043,35 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
                             yoga.beginBox(r2);
                             yoga.addText("auto lod", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(autoL ? "on" : "off", kActSplineLodTog, autoL, 14.0f, 5, 1.5f);
+                            yoga.addButton(lodMix ? "multiple" : (autoL ? "on" : "off"), kActSplineLodTog, !lodMix && autoL, 14.0f, 5, 1.5f);
                             yoga.endBox();
                         } else if (const auto* sd = scene.splineData(sel)) {
                             emitAttrNumRow("angle approximation", kSplineApproxDeg, sd->cage.approxAngle, 0);
                         }
                     } else if (k == EntityKind::Extrude) {
                         if (const auto* ep = scene.extrudeParams(sel)) {
+                            const bool csMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.extrudeParams(e); return p ? p->capStart : false; });
+                            const bool ceMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.extrudeParams(e); return p ? p->capEnd : false; });
+                            const bool srMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.extrudeParams(e); return p ? p->startBevelRound : false; });
+                            const bool erMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.extrudeParams(e); return p ? p->endBevelRound : false; });
                             emitAttrNumRow("offset", kExtDepth, ep->depth * uSc, 2);
-                            BoxStyle cr{}; cr.dir = FlexDir::Row; cr.align = Align::Center; cr.justify = Justify::SpaceBetween; cr.heightDip = 22.0f;
+                            BoxStyle cr = makeWrapRow();
                             yoga.beginBox(cr);
                             yoga.addText("Caps", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle cg{}; cg.dir = FlexDir::Row; cg.gap = 2.0f; yoga.beginBox(cg);
-                            yoga.addButton("Start", kActExtCapStart, ep->capStart, 14.0f, 5, 1.5f);
-                            yoga.addButton("End",   kActExtCapEnd,   ep->capEnd,   14.0f, 5, 1.5f);
+                            BoxStyle cg = makeBtnGrp(); yoga.beginBox(cg);
+                            yoga.addButton("Start", kActExtCapStart, !csMix && ep->capStart, 14.0f, 5, 1.5f);
+                            yoga.addButton("End",   kActExtCapEnd,   !ceMix && ep->capEnd,   14.0f, 5, 1.5f);
                             yoga.endBox(); yoga.endBox();
                             if (ep->capStart) {
                                 const f64 sb = ep->startBevelSize >= 0.0 ? ep->startBevelSize : ep->bevelSize;
                                 emitAttrNumRow("start fillet", kExtBevel, sb * uSc, 2);
                                 if (sb > 1e-9) {
-                                    BoxStyle sr{}; sr.dir = FlexDir::Row; sr.align = Align::Center; sr.justify = Justify::SpaceBetween; sr.heightDip = 22.0f;
+                                    BoxStyle sr = makeWrapRow();
                                     yoga.beginBox(sr);
                                     yoga.addText("start fillet type", FontKind::Mono, 14.0f, palette::kTextDim);
-                                    BoxStyle sg{}; sg.dir = FlexDir::Row; sg.gap = 2.0f; yoga.beginBox(sg);
-                                    yoga.addButton("flat",  kActExtStartTypeTog, !ep->startBevelRound, 14.0f, 4, 1.5f);
-                                    yoga.addButton("round", kActExtStartTypeTog,  ep->startBevelRound, 14.0f, 4, 1.5f);
+                                    BoxStyle sg = makeBtnGrp(); yoga.beginBox(sg);
+                                    yoga.addButton("flat",  kActExtStartFlat,  !srMix && !ep->startBevelRound, 14.0f, 4, 1.5f);
+                                    yoga.addButton("round", kActExtStartRound, !srMix &&  ep->startBevelRound, 14.0f, 4, 1.5f);
                                     yoga.endBox(); yoga.endBox();
                                 }
                             }
@@ -4424,12 +5079,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 const f64 eb = ep->endBevelSize >= 0.0 ? ep->endBevelSize : ep->bevelSize;
                                 emitAttrNumRow("end fillet", kExtEndBevel, eb * uSc, 2);
                                 if (eb > 1e-9) {
-                                    BoxStyle er{}; er.dir = FlexDir::Row; er.align = Align::Center; er.justify = Justify::SpaceBetween; er.heightDip = 22.0f;
+                                    BoxStyle er = makeWrapRow();
                                     yoga.beginBox(er);
                                     yoga.addText("end fillet type", FontKind::Mono, 14.0f, palette::kTextDim);
-                                    BoxStyle eg{}; eg.dir = FlexDir::Row; eg.gap = 2.0f; yoga.beginBox(eg);
-                                    yoga.addButton("flat",  kActExtEndTypeTog, !ep->endBevelRound, 14.0f, 4, 1.5f);
-                                    yoga.addButton("round", kActExtEndTypeTog,  ep->endBevelRound, 14.0f, 4, 1.5f);
+                                    BoxStyle eg = makeBtnGrp(); yoga.beginBox(eg);
+                                    yoga.addButton("flat",  kActExtEndFlat,  !erMix && !ep->endBevelRound, 14.0f, 4, 1.5f);
+                                    yoga.addButton("round", kActExtEndRound, !erMix &&  ep->endBevelRound, 14.0f, 4, 1.5f);
                                     yoga.endBox(); yoga.endBox();
                                 }
                             }
@@ -4440,34 +5095,37 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     } else if (k == EntityKind::Sweep) {
                         if (const auto* sp = scene.sweepParams(sel)) {
-                            BoxStyle mr{}; mr.dir = FlexDir::Row; mr.align = Align::Center; mr.justify = Justify::SpaceBetween; mr.heightDip = 22.0f;
+                            const bool mvMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.sweepParams(e); return p ? p->parallelMovement : false; });
+                            BoxStyle mr = makeWrapRow();
                             yoga.beginBox(mr);
                             yoga.addText("movement", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle mg{}; mg.dir = FlexDir::Row; mg.gap = 2.0f; yoga.beginBox(mg);
-                            yoga.addButton("parallel", kActSwpMoveParallel,  sp->parallelMovement, 14.0f, 4, 1.5f);
-                            yoga.addButton("tangent",  kActSwpMoveTangent,  !sp->parallelMovement, 14.0f, 4, 1.5f);
+                            BoxStyle mg = makeBtnGrp(); yoga.beginBox(mg);
+                            yoga.addButton("parallel", kActSwpMoveParallel, !mvMix &&  sp->parallelMovement, 14.0f, 4, 1.5f);
+                            yoga.addButton("tangent",  kActSwpMoveTangent,  !mvMix && !sp->parallelMovement, 14.0f, 4, 1.5f);
                             yoga.endBox(); yoga.endBox();
                         }
                     } else if (k == EntityKind::Unite) {
                         if (const auto* up = scene.uniteParams(sel)) {
+                            const bool fMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.uniteParams(e); return p ? p->fast : false; });
                             emitAttrNumRow("resolution",   kUniteRes,    static_cast<f64>(up->resolution), 0);
-                            emitAttrNumRow("smoothing mm", kUniteSmooth, up->smoothing * uSc, 6);
+                            emitAttrNumRow("smoothing mm", kUniteSmooth, up->smoothing * 1000.0, 6);
                             emitAttrNumRow("optimize %",   kUniteOpt,    static_cast<f64>(up->optimize), 0);
                             BoxStyle fr{}; fr.dir = FlexDir::Row; fr.align = Align::Center; fr.justify = Justify::SpaceBetween; fr.heightDip = 20.0f;
                             yoga.beginBox(fr);
                             yoga.addText("fast", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(up->fast ? "on" : "off", kActUniteFastTog, up->fast, 14.0f, 5, 1.5f);
+                            yoga.addButton(fMix ? "multiple" : (up->fast ? "on" : "off"), kActUniteFastTog, !fMix && up->fast, 14.0f, 5, 1.5f);
                             yoga.endBox();
                         }
                     } else if (k == EntityKind::Boolean) {
                         if (const auto* bp = scene.booleanParams(sel)) {
-                            BoxStyle br{}; br.dir = FlexDir::Row; br.align = Align::Center; br.justify = Justify::SpaceBetween; br.heightDip = 22.0f;
+                            const bool opMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.booleanParams(e); return p ? static_cast<int>(p->op) : 0; });
+                            BoxStyle br = makeWrapRow();
                             yoga.beginBox(br);
                             yoga.addText("op", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle bg{}; bg.dir = FlexDir::Row; bg.gap = 2.0f; yoga.beginBox(bg);
-                            yoga.addButton("subtract",  kActBoolSub, bp->op == cad::BooleanOp::Subtract,  14.0f, 4, 1.5f);
-                            yoga.addButton("intersect", kActBoolInt, bp->op == cad::BooleanOp::Intersect, 14.0f, 4, 1.5f);
-                            yoga.addButton("union",     kActBoolUni, bp->op == cad::BooleanOp::Union,     14.0f, 4, 1.5f);
+                            BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
+                            yoga.addButton("subtract",  kActBoolSub, !opMix && bp->op == cad::BooleanOp::Subtract,  14.0f, 4, 1.5f);
+                            yoga.addButton("intersect", kActBoolInt, !opMix && bp->op == cad::BooleanOp::Intersect, 14.0f, 4, 1.5f);
+                            yoga.addButton("union",     kActBoolUni, !opMix && bp->op == cad::BooleanOp::Union,     14.0f, 4, 1.5f);
                             yoga.endBox(); yoga.endBox();
                         }
                     } else if (k == EntityKind::Symmetry) {
@@ -4478,54 +5136,72 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 if (!cid.isValid() || cid == sel || !scene.morphTag(cid)) continue;
                                 if (scene.isAncestorOf(sel, cid)) { symHasMorph = true; break; }
                             }
+                            const bool axMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.symmetryParams(e); return p ? p->axisX : false; });
+                            const bool ayMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.symmetryParams(e); return p ? p->axisY : false; });
+                            const bool azMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.symmetryParams(e); return p ? p->axisZ : false; });
+                            const bool msMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.symmetryParams(e); return p ? p->morphSymmetry : false; });
                             if (symHasMorph) {
                                 BoxStyle mr{}; mr.dir = FlexDir::Row; mr.align = Align::Center; mr.justify = Justify::SpaceBetween; mr.heightDip = 20.0f;
                                 yoga.beginBox(mr);
                                 yoga.addText("Morph", FontKind::Mono, 14.0f, palette::kTextDim);
-                                yoga.addButton("symmetry", kActSymMorphTog, sp->morphSymmetry, 14.0f, 5, 1.5f);
+                                yoga.addButton("symmetry", kActSymMorphTog, !msMix && sp->morphSymmetry, 14.0f, 5, 1.5f);
                                 yoga.endBox();
                             }
-                            BoxStyle sr{}; sr.dir = FlexDir::Row; sr.align = Align::Center; sr.justify = Justify::SpaceBetween; sr.heightDip = 22.0f;
+                            BoxStyle sr = makeWrapRow();
                             yoga.beginBox(sr);
                             yoga.addText("axis", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle sg{}; sg.dir = FlexDir::Row; sg.gap = 2.0f; yoga.beginBox(sg);
-                            yoga.addButton("X", kActSymToggleX, sp->axisX, 14.0f, 6, 1.5f);
-                            yoga.addButton("Y", kActSymToggleY, sp->axisY, 14.0f, 6, 1.5f);
-                            yoga.addButton("Z", kActSymToggleZ, sp->axisZ, 14.0f, 6, 1.5f);
+                            BoxStyle sg = makeBtnGrp(); yoga.beginBox(sg);
+                            yoga.addButton("X", kActSymToggleX, !axMix && sp->axisX, 14.0f, 6, 1.5f);
+                            yoga.addButton("Y", kActSymToggleY, !ayMix && sp->axisY, 14.0f, 6, 1.5f);
+                            yoga.addButton("Z", kActSymToggleZ, !azMix && sp->axisZ, 14.0f, 6, 1.5f);
                             yoga.endBox(); yoga.endBox();
                         }
                     } else if (k == EntityKind::Cloner) {
                         if (const auto* cp = scene.clonerParams(sel)) {
-                            BoxStyle tr{}; tr.dir = FlexDir::Row; tr.align = Align::Center; tr.justify = Justify::SpaceBetween; tr.heightDip = 22.0f;
+                            const bool modeMix = isChoiceMixed([&](EntityId e) -> int {
+                                const auto* p = scene.clonerParams(e);
+                                if (!p) return 0;
+                                return (p->mode == ClonerMode::Radial) ? 0 : (p->mode == ClonerMode::Surface ? 2 : 1);
+                            });
+                            const bool uniMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.clonerParams(e); return p ? p->uniformScale : true; });
+                            const bool alMix  = isChoiceMixed([&](EntityId e) { const auto* p = scene.clonerParams(e); return p ? p->splineAlignTangent : true; });
+                            const bool tgtMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.clonerParams(e); return p ? p->targetGuid : Guid128{}; });
+                            BoxStyle tr = makeWrapRow();
                             yoga.beginBox(tr);
                             yoga.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle tg{}; tg.dir = FlexDir::Row; tg.gap = 2.0f; yoga.beginBox(tg);
-                            yoga.addButton("radial", kActClnModeRadial, cp->mode == ClonerMode::Radial, 14.0f, 4.5f, 1.5f);
-                            yoga.addButton("matrix", kActClnModeMatrix, cp->mode == ClonerMode::Grid || cp->mode == ClonerMode::Linear, 14.0f, 4.5f, 1.5f);
-                            yoga.addButton("object", kActClnModeObject, cp->mode == ClonerMode::Surface, 14.0f, 4.5f, 1.5f);
+                            BoxStyle tg = makeBtnGrp(); yoga.beginBox(tg);
+                            yoga.addButton("radial", kActClnModeRadial, !modeMix && cp->mode == ClonerMode::Radial, 14.0f, 4.5f, 1.5f);
+                            yoga.addButton("matrix", kActClnModeMatrix, !modeMix && (cp->mode == ClonerMode::Grid || cp->mode == ClonerMode::Linear), 14.0f, 4.5f, 1.5f);
+                            yoga.addButton("object", kActClnModeObject, !modeMix && cp->mode == ClonerMode::Surface, 14.0f, 4.5f, 1.5f);
                             yoga.endBox(); yoga.endBox();
 
                             if (cp->mode == ClonerMode::Radial) {
-                                emitAttrNumRow("count",  kClnCountX, static_cast<f64>(cp->countX), 0);
+                                emitAttrNumRow("count",  kClnCount,  static_cast<f64>(cp->effectiveRadialOrObjectCount()), 0);
                                 emitAttrNumRow("radius", kClnRadius, cp->radius * uSc, 1);
                                 emitAttrNumRow("angle",  kClnAngle,  cp->endAngleDeg, 1);
                             } else if (cp->mode == ClonerMode::Surface) {
                                 BoxStyle dr{}; dr.dir = FlexDir::Row; dr.align = Align::Center; dr.justify = Justify::SpaceBetween; dr.heightDip = 20.0f;
                                 yoga.beginBox(dr);
                                 yoga.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
-                                std::string tName = "Drop object";
+                                std::string tName = tgtMix ? "multiple" : "Drop object";
                                 EntityId tgtId = EntityId::invalid();
-                                for (u32 i = 0; i < scene.count(); ++i) {
-                                    if (scene.guids()[i] == cp->targetGuid) {
-                                        tName = scene.names()[i];
-                                        tgtId = scene.entityIds()[i];
-                                        break;
+                                if (!tgtMix) {
+                                    for (u32 i = 0; i < scene.count(); ++i) {
+                                        if (scene.guids()[i] == cp->targetGuid) {
+                                            tName = scene.names()[i];
+                                            tgtId = scene.entityIds()[i];
+                                            break;
+                                        }
                                     }
                                 }
-                                BoxStyle db{}; db.dir = FlexDir::Row; db.justify = Justify::End; db.widthDip = 130.0f; db.heightDip = 18.0f; db.interactive = true;
+                                BoxStyle db{}; db.dir = FlexDir::Row; db.justify = Justify::End; db.align = Align::Center;
+                                db.widthDip = 130.0f; db.heightDip = 18.0f; db.padX = 3.0f; db.radiusDip = 4.0f;
+                                db.borderColor = refDropFocused_ ? palette::kMatCardSel : 0;
+                                db.borderWidth = refDropFocused_ ? 1.0f : 0.0f;
+                                db.interactive = true;
                                 refDropNode = yoga.beginBox(db, kActClnPickTarget);
                                 refDropOwner = sel;
-                                yoga.addText(truncStr(tName, 16), FontKind::Mono, 14.0f, palette::kTextEdit);
+                                yoga.addText(truncStr(tName, 16), FontKind::Mono, 14.0f, tgtMix ? palette::kTextDim : palette::kTextEdit);
                                 yoga.endBox(); yoga.endBox();
 
                                 const bool tgtIsSpline = tgtId.isValid() && scene.isAlive(tgtId) &&
@@ -4534,15 +5210,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 if (tgtIsSpline) {
                                     emitAttrNumRow("step",   kClnSplineStep,   cp->splineStep * uSc, 2);
                                     emitAttrNumRow("offset", kClnSplineOffset, cp->splineOffset * uSc, 2);
-                                    BoxStyle ar{}; ar.dir = FlexDir::Row; ar.align = Align::Center; ar.justify = Justify::SpaceBetween; ar.heightDip = 22.0f;
+                                    BoxStyle ar = makeWrapRow();
                                     yoga.beginBox(ar);
                                     yoga.addText("align", FontKind::Mono, 14.0f, palette::kTextDim);
-                                    BoxStyle ag{}; ag.dir = FlexDir::Row; ag.gap = 2.0f; yoga.beginBox(ag);
-                                    yoga.addButton("parallel", kActClnAlignParallel, !cp->splineAlignTangent, 14.0f, 4, 1.5f);
-                                    yoga.addButton("tangent",  kActClnAlignTangent,   cp->splineAlignTangent, 14.0f, 4, 1.5f);
+                                    BoxStyle ag = makeBtnGrp(); yoga.beginBox(ag);
+                                    yoga.addButton("parallel", kActClnAlignParallel, !alMix && !cp->splineAlignTangent, 14.0f, 4, 1.5f);
+                                    yoga.addButton("tangent",  kActClnAlignTangent,  !alMix &&  cp->splineAlignTangent, 14.0f, 4, 1.5f);
                                     yoga.endBox(); yoga.endBox();
                                 } else {
-                                    emitAttrNumRow("count", kClnCountX, static_cast<f64>(cp->countX), 0);
+                                    emitAttrNumRow("count", kClnCount, static_cast<f64>(cp->effectiveRadialOrObjectCount()), 0);
                                 }
                             } else {
                                 emitTripleNumRow("count",   kClnCountX, cp->countX, kClnCountY, cp->countY, kClnCountZ, cp->countZ, 0);
@@ -4566,7 +5242,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             BoxStyle ur{}; ur.dir = FlexDir::Row; ur.align = Align::Center; ur.justify = Justify::SpaceBetween; ur.heightDip = 20.0f;
                             yoga.beginBox(ur);
                             yoga.addText("uniform scale", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(cp->uniformScale ? "on" : "off", kActClnUniformTog, cp->uniformScale, 14.0f, 5, 1.5f);
+                            yoga.addButton(uniMix ? "multiple" : (cp->uniformScale ? "on" : "off"), kActClnUniformTog, !uniMix && cp->uniformScale, 14.0f, 5, 1.5f);
                             yoga.endBox();
                             if (cp->uniformScale) emitAttrNumRow("scale %", kClnRandSclX, cp->randomScale.x, 1);
                             else emitTripleNumRow("scale %", kClnRandSclX, cp->randomScale.x, kClnRandSclY, cp->randomScale.y, kClnRandSclZ, cp->randomScale.z, 1);
@@ -4574,17 +5250,24 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     } else if (k == EntityKind::Instance) {
                         if (const auto* ip = scene.instanceParams(sel)) {
+                            const bool srcMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.instanceParams(e); return p ? p->sourceGuid : Guid128{}; });
                             BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 20.0f;
                             yoga.beginBox(r1);
                             yoga.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
-                            std::string sName = "Drop object";
-                            for (u32 i = 0; i < scene.count(); ++i) {
-                                if (scene.guids()[i] == ip->sourceGuid) { sName = scene.names()[i]; break; }
+                            std::string sName = srcMix ? "multiple" : "Drop object";
+                            if (!srcMix) {
+                                for (u32 i = 0; i < scene.count(); ++i) {
+                                    if (scene.guids()[i] == ip->sourceGuid) { sName = scene.names()[i]; break; }
+                                }
                             }
-                            BoxStyle db{}; db.dir = FlexDir::Row; db.justify = Justify::End; db.widthDip = 140.0f; db.heightDip = 18.0f; db.interactive = true;
+                            BoxStyle db{}; db.dir = FlexDir::Row; db.justify = Justify::End; db.align = Align::Center;
+                            db.widthDip = 140.0f; db.heightDip = 18.0f; db.padX = 3.0f; db.radiusDip = 4.0f;
+                            db.borderColor = refDropFocused_ ? palette::kMatCardSel : 0;
+                            db.borderWidth = refDropFocused_ ? 1.0f : 0.0f;
+                            db.interactive = true;
                             refDropNode = yoga.beginBox(db, kActInstancePick);
                             refDropOwner = sel;
-                            yoga.addText(truncStr(sName, 17), FontKind::Mono, 14.0f, palette::kTextEdit);
+                            yoga.addText(truncStr(sName, 17), FontKind::Mono, 14.0f, srcMix ? palette::kTextDim : palette::kTextEdit);
                             yoga.endBox(); yoga.endBox();
 
                             BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
@@ -4594,26 +5277,37 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             yoga.addButton(truncStr(fname, 16), kActBaseHost + static_cast<u32>(EditorHostEvent::LinkExternalInstanceFile), false, 14.0f, 4, 1.5f);
                             yoga.endBox();
                             if (!ip->externalFile.empty()) {
+                                BoxStyle r3{}; r3.dir = FlexDir::Row; r3.align = Align::Center; r3.justify = Justify::End; r3.heightDip = 22.0f;
+                                yoga.beginBox(r3);
                                 yoga.addButton("Reload file", kActBaseHost + static_cast<u32>(EditorHostEvent::ReloadExternalInstances), false, 14.0f, 5, 2);
+                                yoga.endBox();
                             }
                         }
                     } else if (k == EntityKind::Target) {
                         if (const auto* tp = scene.targetParams(sel)) {
+                            const bool tgtMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.targetParams(e); return p ? p->targetGuid : Guid128{}; });
                             BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 20.0f;
                             yoga.beginBox(r1);
                             yoga.addText("object", FontKind::Mono, 14.0f, palette::kTextDim);
-                            std::string tName = "Drop object";
-                            for (u32 i = 0; i < scene.count(); ++i) {
-                                if (scene.guids()[i] == tp->targetGuid) { tName = scene.names()[i]; break; }
+                            std::string tName = tgtMix ? "multiple" : "Drop object";
+                            if (!tgtMix) {
+                                for (u32 i = 0; i < scene.count(); ++i) {
+                                    if (scene.guids()[i] == tp->targetGuid) { tName = scene.names()[i]; break; }
+                                }
                             }
-                            BoxStyle db{}; db.dir = FlexDir::Row; db.justify = Justify::End; db.widthDip = 140.0f; db.heightDip = 18.0f; db.interactive = true;
+                            BoxStyle db{}; db.dir = FlexDir::Row; db.justify = Justify::End; db.align = Align::Center;
+                            db.widthDip = 140.0f; db.heightDip = 18.0f; db.padX = 3.0f; db.radiusDip = 4.0f;
+                            db.borderColor = refDropFocused_ ? palette::kMatCardSel : 0;
+                            db.borderWidth = refDropFocused_ ? 1.0f : 0.0f;
+                            db.interactive = true;
                             refDropNode = yoga.beginBox(db, kActTargetPick);
                             refDropOwner = sel;
-                            yoga.addText(truncStr(tName, 17), FontKind::Mono, 14.0f, palette::kTextEdit);
+                            yoga.addText(truncStr(tName, 17), FontKind::Mono, 14.0f, tgtMix ? palette::kTextDim : palette::kTextEdit);
                             yoga.endBox(); yoga.endBox();
                         }
                     } else if (k == EntityKind::Plant) {
                         if (const auto* pp = scene.plantParams(sel)) {
+                            const bool pMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.plantParams(e); return p ? static_cast<int>(p->preset) : 0; });
                             // 2 rows x 8 SVG 32x32 preset icons full-bleed across panel (exact index.html .plant-presets!)
                             BoxStyle pg{}; pg.dir = FlexDir::Column; pg.marginLeft = -4.0f; pg.marginRight = -4.0f;
                             pg.marginTop = 3.0f; pg.marginBottom = 3.0f; pg.flexShrink = 0.0f;
@@ -4625,7 +5319,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     const u32 idx = rowI * 8u + colI;
                                     const auto& btn = kPlantPresetButtons[idx];
                                     yoga.addIconButton(btn.icon, kActPlantPresetBase + static_cast<u32>(btn.preset),
-                                                       pp->preset == btn.preset, 32.0f, 32.0f, 4.0f);
+                                                       !pMix && pp->preset == btn.preset, 32.0f, 32.0f, 4.0f);
                                 }
                                 yoga.endBox();
                             }
@@ -4638,6 +5332,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     } else if (k == EntityKind::Camera) {
                         if (const auto* cp = scene.cameraParams(sel)) {
+                            auto normEnv = [](const std::string& s) -> int {
+                                std::string lo; lo.reserve(s.size());
+                                for (char c : s) lo.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                                if (lo == "off") return 1;
+                                if (lo == "image") return 2;
+                                return 0;
+                            };
+                            const bool ptMix  = isChoiceMixed([&](EntityId e) { const auto* p = scene.cameraParams(e); return p ? p->usePathTracer : true; });
+                            const bool rtMix  = isChoiceMixed([&](EntityId e) { const auto* p = scene.cameraParams(e); return p ? p->realtime : false; });
+                            const bool navMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.cameraParams(e); return p ? p->realtimeDuringNav : false; });
+                            const bool envMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.cameraParams(e); return p ? normEnv(p->environment) : 0; });
+                            const int  envVal = normEnv(cp->environment);
+
                             // Resolution x / y
                             BoxStyle rr{}; rr.dir = FlexDir::Row; rr.align = Align::Center; rr.justify = Justify::SpaceBetween; rr.heightDip = 20.0f;
                             yoga.beginBox(rr);
@@ -4652,7 +5359,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             const u32 rf[2] = {kCamResX, kCamResY};
                             const f64 rv[2] = {static_cast<f64>(cp->resX), static_cast<f64>(cp->resY)};
                             for (int i = 0; i < 2; ++i) {
-                                const bool ed = (editFieldId_ == rf[i]);
+                                const bool ed    = (editFieldId_ == rf[i]);
+                                const bool mixed = !ed && isAttrFieldMixed(scene, rf[i], state);
+                                const bool showM = (ed && editFieldMixedBlank_ && editBuffer_.empty()) || mixed;
                                 BoxStyle inp{}; inp.dir = FlexDir::Row; inp.align = Align::Center; inp.justify = Justify::End;
                                 inp.widthDip = 58.0f; inp.heightDip = 18.0f; inp.padX = 3.0f; inp.radiusDip = 4.0f;
                                 inp.bgColor = ed ? packRgba8(0x11, 0x11, 0x11, 255) : 0; inp.hoverBgColor = 0;
@@ -4660,46 +5369,53 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 inp.interactive = true; inp.blocksViewportInput = true;
                                 const u32 nId = yoga.beginBox(inp, kActNumEditBase + rf[i]);
                                 if (ed) activeNumEditNode = nId;
-                                yoga.addText(ed ? editBuffer_ : fmtCompact(rv[i], 0), FontKind::Mono, 14.0f, palette::kTextEdit);
+                                if (showM) yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
+                                else yoga.addText(ed ? editBuffer_ : fmtCompact(rv[i], 0), FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
                                 yoga.endBox();
                             }
                             yoga.endBox(); yoga.endBox();
 
                             emitAttrNumRow("samples", kCamSamples, static_cast<f64>(cp->samples), 0);
 
-                            BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 22.0f;
+                            BoxStyle r2 = makeWrapRow();
                             yoga.beginBox(r2);
                             yoga.addText("renderer", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle bg{}; bg.dir = FlexDir::Row; bg.gap = 2.0f; yoga.beginBox(bg);
-                            yoga.addButton("Path tracer", kActCamRendererPT, cp->usePathTracer,  14.0f, 4, 1.5f);
-                            yoga.addButton("Viewport",    kActCamRendererVP, !cp->usePathTracer, 14.0f, 4, 1.5f);
+                            BoxStyle bg = makeBtnGrp(); yoga.beginBox(bg);
+                            yoga.addButton("Path tracer", kActCamRendererPT, !ptMix &&  cp->usePathTracer, 14.0f, 4, 1.5f);
+                            yoga.addButton("Viewport",    kActCamRendererVP, !ptMix && !cp->usePathTracer, 14.0f, 4, 1.5f);
                             yoga.endBox(); yoga.endBox();
 
                             BoxStyle r3{}; r3.dir = FlexDir::Row; r3.align = Align::Center; r3.justify = Justify::SpaceBetween; r3.heightDip = 20.0f;
                             yoga.beginBox(r3);
                             yoga.addText("realtime", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(cp->realtime ? "on" : "off", kActCamRealtimeTog, cp->realtime, 14.0f, 5, 1.5f);
+                            yoga.addButton(rtMix ? "multiple" : (cp->realtime ? "on" : "off"), kActCamRealtimeTog, !rtMix && cp->realtime, 14.0f, 5, 1.5f);
                             yoga.endBox();
 
-                            BoxStyle r3n{}; r3n.dir = FlexDir::Row; r3n.align = Align::Center; r3n.justify = Justify::SpaceBetween; r3n.heightDip = 20.0f;
+                            BoxStyle r3n = makeWrapRow(20.0f);
                             yoga.beginBox(r3n);
                             yoga.addText("realtime during navigation", FontKind::Mono, 14.0f, palette::kTextDim);
-                            yoga.addButton(cp->realtimeDuringNav ? "on" : "off", kActCamNavRtTog, cp->realtimeDuringNav, 14.0f, 5, 1.5f);
+                            yoga.addButton(navMix ? "multiple" : (cp->realtimeDuringNav ? "on" : "off"), kActCamNavRtTog, !navMix && cp->realtimeDuringNav, 14.0f, 5, 1.5f);
                             yoga.endBox();
 
-                            BoxStyle r4{}; r4.dir = FlexDir::Row; r4.align = Align::Center; r4.justify = Justify::SpaceBetween; r4.heightDip = 22.0f;
+                            BoxStyle r4 = makeWrapRow();
                             yoga.beginBox(r4);
                             yoga.addText("environment", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle eg{}; eg.dir = FlexDir::Row; eg.gap = 2.0f; yoga.beginBox(eg);
-                            yoga.addButton("off",     kActCamEnvOff,     state.envMode == 1, 14.0f, 4, 1.5f);
-                            yoga.addButton("default", kActCamEnvDefault, state.envMode == 0, 14.0f, 4, 1.5f);
-                            yoga.addButton("image",   kActCamEnvImage,   state.envMode == 2, 14.0f, 4, 1.5f);
+                            BoxStyle eg = makeBtnGrp(); yoga.beginBox(eg);
+                            yoga.addButton("off",     kActCamEnvOff,     !envMix && envVal == 1, 14.0f, 4, 1.5f);
+                            yoga.addButton("default", kActCamEnvDefault, !envMix && envVal == 0, 14.0f, 4, 1.5f);
+                            yoga.addButton("image",   kActCamEnvImage,   !envMix && envVal == 2, 14.0f, 4, 1.5f);
                             yoga.endBox(); yoga.endBox();
 
-                            BoxStyle r5{}; r5.dir = FlexDir::Row; r5.align = Align::Center; r5.justify = Justify::SpaceBetween; r5.heightDip = 22.0f;
+                            BoxStyle r5 = makeWrapRow();
                             yoga.beginBox(r5);
-                            yoga.addText("render", FontKind::Mono, 14.0f, palette::kTextDim);
-                            BoxStyle rg2{}; rg2.dir = FlexDir::Row; rg2.gap = 2.0f; yoga.beginBox(rg2);
+                            std::string renderLbl = "render";
+                            if (state.ptStatus.accumulatedSpp > 0u && cp->samples > 0u &&
+                                state.ptStatus.accumulatedSpp < cp->samples) {
+                                const u32 pct = std::min<u32>(99u, (state.ptStatus.accumulatedSpp * 100u) / cp->samples);
+                                renderLbl = "render " + std::to_string(pct) + "%";
+                            }
+                            yoga.addText(renderLbl, FontKind::Mono, 14.0f, palette::kTextDim);
+                            BoxStyle rg2 = makeBtnGrp(); yoga.beginBox(rg2);
                             yoga.addButton("view",  kActBaseHost + static_cast<u32>(EditorHostEvent::CameraToggleLookThrough), state.lookThroughCamera, 14.0f, 4, 1.5f);
                             yoga.addButton("image", kActBaseHost + static_cast<u32>(EditorHostEvent::CameraRenderPng), false, 14.0f, 4, 1.5f);
                             yoga.addButton("video", kActBaseHost + static_cast<u32>(EditorHostEvent::CameraRenderVideo), false, 14.0f, 4, 1.5f);
@@ -4714,27 +5430,30 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     } else if (k == EntityKind::StockAsset) {
                         if (const auto* sap = scene.stockAssetParams(sel)) {
                             if (sap->kind == "car") {
+                                const bool cpMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.stockAssetParams(e); return p ? p->preset : std::string{}; });
                                 BoxStyle cr{}; cr.dir = FlexDir::Row; cr.align = Align::Center; cr.justify = Justify::SpaceBetween; cr.heightDip = 20.0f;
                                 yoga.beginBox(cr);
                                 yoga.addText("color preset", FontKind::Mono, 14.0f, palette::kTextDim);
-                                yoga.addButton(sap->preset, kActStockCarPresetCyc, false, 14.0f, 5, 1.5f);
+                                yoga.addButton(cpMix ? "multiple" : sap->preset, kActStockCarPresetCyc, false, 14.0f, 5, 1.5f);
                                 yoga.endBox();
                             } else if (sap->kind == "human") {
-                                BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 22.0f;
+                                const bool tMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.stockAssetParams(e); return p ? p->preset : std::string{}; });
+                                const bool pMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.stockAssetParams(e); return p ? p->pose : std::string{}; });
+                                BoxStyle r1 = makeWrapRow();
                                 yoga.beginBox(r1);
                                 yoga.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
-                                BoxStyle g1{}; g1.dir = FlexDir::Row; g1.gap = 2.0f; yoga.beginBox(g1);
-                                yoga.addButton("man",   kActStockHumanMan,   sap->preset == "man",   14.0f, 5, 1.5f);
-                                yoga.addButton("woman", kActStockHumanWoman, sap->preset != "man",   14.0f, 5, 1.5f);
+                                BoxStyle g1 = makeBtnGrp(); yoga.beginBox(g1);
+                                yoga.addButton("man",   kActStockHumanMan,   !tMix && sap->preset == "man", 14.0f, 5, 1.5f);
+                                yoga.addButton("woman", kActStockHumanWoman, !tMix && sap->preset != "man", 14.0f, 5, 1.5f);
                                 yoga.endBox(); yoga.endBox();
 
-                                BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 22.0f;
+                                BoxStyle r2 = makeWrapRow();
                                 yoga.beginBox(r2);
                                 yoga.addText("pose", FontKind::Mono, 14.0f, palette::kTextDim);
-                                BoxStyle g2{}; g2.dir = FlexDir::Row; g2.gap = 2.0f; yoga.beginBox(g2);
-                                yoga.addButton("stand", kActStockHumanStand, sap->pose == "stand", 14.0f, 4.5f, 1.5f);
-                                yoga.addButton("sit",   kActStockHumanSit,   sap->pose == "sit",   14.0f, 4.5f, 1.5f);
-                                yoga.addButton("walk",  kActStockHumanWalk,  sap->pose == "walk",  14.0f, 4.5f, 1.5f);
+                                BoxStyle g2 = makeBtnGrp(); yoga.beginBox(g2);
+                                yoga.addButton("stand", kActStockHumanStand, !pMix && sap->pose == "stand", 14.0f, 4.5f, 1.5f);
+                                yoga.addButton("sit",   kActStockHumanSit,   !pMix && sap->pose == "sit",   14.0f, 4.5f, 1.5f);
+                                yoga.addButton("walk",  kActStockHumanWalk,  !pMix && sap->pose == "walk",  14.0f, 4.5f, 1.5f);
                                 yoga.endBox(); yoga.endBox();
                             }
                         }
@@ -4801,10 +5520,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             else if (activeTab_ == PanelTab::MatEditor && !scene.materials().empty()) {
                 const MaterialRecord& mat = scene.materials()[activeMaterial_];
                 BoxStyle me{};
-                me.dir  = FlexDir::Column;
-                me.padX = 4.0f;
-                me.padY = 3.0f;
-                yoga.beginBox(me);
+                me.dir        = FlexDir::Column;
+                me.padX       = 4.0f;
+                me.padY       = 3.0f;
+                me.flexShrink = 0.0f;
+                panelContentNode = yoga.beginBox(me);
 
                 // Top section: 53x53 sphere preview + 27x22 color tex btn | H/S/L bars + numeric inputs
                 {
@@ -5125,13 +5845,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             // -----------------------------------------------------------------
             else if (activeTab_ == PanelTab::Materials) {
                 BoxStyle ml{};
-                ml.dir      = FlexDir::Row;
-                ml.wrap     = true;
-                ml.align    = Align::Start;
-                ml.padX     = 2.0f;
-                ml.padY     = 2.0f;
-                ml.flexGrow = 1.0f;
-                yoga.beginBox(ml);
+                ml.dir        = FlexDir::Row;
+                ml.wrap       = true;
+                ml.align      = Align::Start;
+                ml.padX       = 2.0f;
+                ml.padY       = 2.0f;
+                ml.flexShrink = 0.0f;
+                panelContentNode = yoga.beginBox(ml);
 
                 const auto& mats = scene.materials();
                 for (u32 mi = 0; mi < static_cast<u32>(mats.size()); ++mi) {
@@ -5190,9 +5910,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             // -----------------------------------------------------------------
             else if (activeTab_ == PanelTab::Textures) {
                 BoxStyle tg{};
-                tg.dir  = FlexDir::Row;
-                tg.wrap = true;
-                yoga.beginBox(tg);
+                tg.dir        = FlexDir::Row;
+                tg.wrap       = true;
+                tg.flexShrink = 0.0f;
+                panelContentNode = yoga.beginBox(tg);
 
                 u32 cardIdx = 0;
                 // 1. Scene texture assets
@@ -5993,6 +6714,32 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     for (const auto& [off, nid] : visibleRowNodes) {
         lastVisibleRowRects_.emplace_back(off, yoga.nodeRectPx(nid));
     }
+    lastVisibleRowNameRects_.clear();
+    lastVisibleRowNameRects_.reserve(visibleRowNameNodes.size());
+    for (const auto& [off, nid] : visibleRowNameNodes) {
+        lastVisibleRowNameRects_.emplace_back(off, yoga.nodeRectPx(nid));
+    }
+    if (firstVisColNode != 0u) {
+        const Vec4f vr = yoga.nodeRectPx(firstVisColNode);
+        lastVisColX0_ = vr.x;
+        lastVisColX1_ = vr.z;
+    }
+    if (firstEnColNode != 0u) {
+        const Vec4f er = yoga.nodeRectPx(firstEnColNode);
+        lastEnColX0_ = er.x;
+        lastEnColX1_ = er.z;
+    }
+    if (panelContentNode != 0u) {
+        const Vec4f pr = lastPanelsRect_;
+        const Vec4f cr = yoga.nodeRectPx(panelContentNode);
+        const f32 viewHDip    = std::max(0.0f, (pr.w - pr.y) / sc);
+        const f32 contentHDip = std::max(0.0f, (cr.w - cr.y) / sc);
+        const f32 maxScDip    = std::max(0.0f, contentHDip - viewHDip);
+        if (activeTab_ == PanelTab::Attributes || activeTab_ == PanelTab::MatEditor) {
+            lastPanelMaxScrollDip_ = maxScDip;
+            panelScrollDip_        = std::clamp(panelScrollDip_, 0.0f, maxScDip);
+        }
+    }
     for (u32 s = 0; s < 8; ++s) {
         lastMatTexSlotRects_[s] = matTexSlotNodes[s] ? yoga.nodeRectPx(matTexSlotNodes[s]) : Vec4f{};
     }
@@ -6002,7 +6749,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     //    Curves Graph, UV Viewer, Drag Ghosts!)
     // -------------------------------------------------------------------------
 
-    // 8.1 Objects Browser material tag spheres + .ob-dropline (2px #5a8aff)
+    // 8.1 Objects Browser material tag spheres + .ob-dropline (2px #5a8aff, indented or root-bottom!)
     for (const auto& mt : rowMatTagNodes) {
         if (mt.matId < scene.materials().size()) {
             const Vec4f r = yoga.nodeRectPx(mt.nid);
@@ -6022,17 +6769,39 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
         }
     }
-    if (browserDragging_ && browserDropRowOff_ != kInvalidU32 && browserDropZone_ != 0) {
-        for (const auto& [off, rr] : lastVisibleRowRects_) {
-            if (off == browserDropRowOff_) {
-                const f32 lh = 2.0f * sc;
-                const Vec4f dlRect = (browserDropZone_ < 0)
-                    ? Vec4f{rr.x, rr.y, rr.z, rr.y + lh}
-                    : Vec4f{rr.x, rr.w - lh, rr.z, rr.w};
-                uiRenderer.pushRect(dlRect, lastBrowserRect_, palette::kMatCardSel);
-                break;
+    if (browserDragging_ && browserDropValid_) {
+        const f32 lh = 2.0f * sc;
+        if (browserDropRowOff_ != kInvalidU32 && browserDropZone_ != 0) {
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            u16 dropIndent = 0u;
+            if (!flatFastPath_ && firstRow + browserDropRowOff_ < totalRows) {
+                dropIndent = std::min<u16>(treeRows_[firstRow + browserDropRowOff_].indent, 8u);
             }
+            const f32 indPx = static_cast<f32>(dropIndent) * 14.0f * sc;
+            for (const auto& [off, rr] : lastVisibleRowRects_) {
+                if (off == browserDropRowOff_) {
+                    const Vec4f dlRect = (browserDropZone_ < 0)
+                        ? Vec4f{rr.x + indPx, rr.y, rr.z, rr.y + lh}
+                        : Vec4f{rr.x + indPx, rr.w - lh, rr.z, rr.w};
+                    uiRenderer.pushRect(dlRect, lastBrowserRect_, palette::kMatCardSel);
+                    break;
+                }
+            }
+        } else if (browserDropToRoot_) {
+            const f32 yLine = lastVisibleRowRects_.empty()
+                                  ? lastBrowserRect_.y
+                                  : std::min(lastBrowserRect_.w - lh, lastVisibleRowRects_.back().second.w - lh);
+            uiRenderer.pushRect({lastBrowserRect_.x, yLine, lastBrowserRect_.z, yLine + lh},
+                                lastBrowserRect_, palette::kMatCardSel);
         }
+    }
+    if (browserMatTagDragging_ && browserMatTagDragMatId_ < scene.materials().size()) {
+        const f32 rad = 8.0f * sc;
+        const Vec4f gr{input.mouseX - rad, input.mouseY - rad, input.mouseX + rad, input.mouseY + rad};
+        const u32 colAsset = scene.materials()[browserMatTagDragMatId_].mapAssets[kMapColor];
+        const u32 colSrv   = (colAsset != kInvalidU32) ? matSys.textureSrvForAsset(scene, colAsset) : kInvalidU32;
+        uiRenderer.pushMaterialSphere(gr, fullClip, scene.materials()[browserMatTagDragMatId_], colSrv);
     }
 
     // 8.2 Material Editor 53x53 sphere + texture clear/channel badges + HSL gradient bars + center swatch
@@ -6688,6 +7457,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (fid >= kPosX && fid <= kSclZ) {
                 applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), fid, nextVal, true, meshes, compSel);
+                if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
             } else if (isMaterialField(fid)) {
                 applyMaterialField(scene, bus, fid, nextVal, true);
             } else {
@@ -6695,12 +7465,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (ev != EditorHostEvent::None) hostEvent = ev;
             }
             if (editFieldId_ == fid) {
-                editStartValue_ = nextVal;
-                editBuffer_     = fmtCompact(nextVal, spec.prec);
-                editCaret_      = editBuffer_.size();
-                editDirty_      = false;
-                editSelectAll_  = false;
+                editStartValue_      = nextVal;
+                editBuffer_          = fmtCompact(nextVal, spec.prec);
+                editCaret_           = editBuffer_.size();
+                editDirty_           = false;
+                editSelectAll_       = false;
+                editFieldMixedBlank_ = false;
                 snapshotNumericEditSession(fid, nextVal);
+            }
+        } else if (!input.ctrlDown &&
+                   (hovAct == kActParamHwTypeCyc || hovAct == kActParamHwSizeCyc || hovAct == kActParamBoltLenCyc ||
+                    hovAct == kActLightKindCycle || hovAct == kActClnSurfDistCyc || hovAct == kActStockCarPresetCyc)) {
+            const EntityId selE = scene.selectedEntity();
+            i32 cnt = 0, curI = 0;
+            if (enumCountAndCurrent(hovAct, selE, cnt, curI) && cnt > 1) {
+                const i32 dir = (input.wheelDelta > 0.0f) ? 1 : -1;
+                const i32 nxt = std::clamp(curI + dir, 0, cnt - 1);
+                if (nxt != curI) applyEnumIndex(hovAct, selE, nxt, true);
             }
         } else if (input.mouseInside && showDoc_ && insideRect(input.mouseX, input.mouseY, lastDocBodyRect_)) {
             docScrollLine_ = std::max(0, docScrollLine_ - static_cast<i32>(std::round(input.wheelDelta * 3.0f)));
@@ -6711,11 +7492,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         } else if (input.mouseInside && insideRect(input.mouseX, input.mouseY, lastPanelsRect_)) {
             const f32 step = input.wheelDelta * 36.0f;
             if (activeTab_ == PanelTab::Materials) {
-                matListScrollDip_ = std::max(0.0f, matListScrollDip_ - step);
+                matListScrollDip_ = std::clamp(matListScrollDip_ - step, 0.0f, lastMatListMaxScrollDip_);
             } else if (activeTab_ == PanelTab::Textures) {
-                texGridScrollDip_ = std::max(0.0f, texGridScrollDip_ - step);
+                texGridScrollDip_ = std::clamp(texGridScrollDip_ - step, 0.0f, lastTexGridMaxScrollDip_);
             } else {
-                panelScrollDip_ = std::max(0.0f, panelScrollDip_ - step);
+                panelScrollDip_ = std::clamp(panelScrollDip_ - step, 0.0f, lastPanelMaxScrollDip_);
             }
         }
     }
@@ -6728,9 +7509,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     const u32 actDbl     = yoga.doubleClickedAction();
     const u32 actRight   = yoga.rightClickedAction();
 
-    // Blur-commit active numeric field if user presses anywhere outside that field (no writeback when untouched!)
+    // Blur-commit active numeric field or inline text edit if user presses anywhere outside!
     if (input.leftJustPressed && editFieldId_ != kNumNone && actPressed != kActNumEditBase + editFieldId_) {
         commitActiveNumericField(false);
+    }
+    if (input.leftJustPressed && textEditMode_ != TextEditMode::None) {
+        const bool insideEdit = (lastTextEditRect_.z > lastTextEditRect_.x) &&
+                                insideRect(input.mouseX, input.mouseY, lastTextEditRect_);
+        if (!insideEdit) commitActiveTextEdit();
+    }
+    if (input.leftJustPressed && refDropFocused_ &&
+        actPressed != kActClnPickTarget && actPressed != kActInstancePick && actPressed != kActTargetPick) {
+        refDropFocused_ = false;
     }
 
     // Start resizing #obWrap on #treeResize (6px seam straddling top of #tabstrip) OR anywhere on non-button #tabstrip background (matching HTML #tabstrip.onpointerdown!), or #frame-curves-divider
@@ -6751,13 +7541,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             return input.mouseX >= dvr.x && input.mouseX <= dvr.z &&
                    input.mouseY >= dvr.y - 3.0f * sc && input.mouseY <= dvr.w + 3.0f * sc;
         }();
-    if (input.middleJustPressed && !menuOpen_ && !showHelp_ && !showDoc_ &&
-        insideRect(input.mouseX, input.mouseY, lastPanelsRect_)) {
-        panelPanning_       = true;
-        panelPanStartY_     = input.mouseY;
-        panelPanStartScroll_ = (activeTab_ == PanelTab::Materials) ? matListScrollDip_
-                             : (activeTab_ == PanelTab::Textures)  ? texGridScrollDip_
-                                                                   : panelScrollDip_;
+    if (input.middleJustPressed && !menuOpen_ && !showHelp_ && !showDoc_) {
+        if (insideRect(input.mouseX, input.mouseY, lastPanelsRect_)) {
+            panelPanning_       = true;
+            panelPanStartY_     = input.mouseY;
+            panelPanStartScroll_ = (activeTab_ == PanelTab::Materials) ? matListScrollDip_
+                                 : (activeTab_ == PanelTab::Textures)  ? texGridScrollDip_
+                                                                       : panelScrollDip_;
+        } else if (insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
+            browserPanning_        = true;
+            browserPanStartY_      = input.mouseY;
+            browserPanStartScroll_ = browserScrollRows_;
+        }
     }
 
     if (input.leftJustPressed && !menuOpen_) {
@@ -6780,6 +7575,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // Dismiss popup menu if clicking outside it (preserve hover-menu origin press for drag-release!)
+    const bool menuWasOpen = menuOpen_;
     const bool pressOnHoverFileOwner =
         input.leftJustPressed && menuOpen_ &&
         ((menuOwner_ == "recents" && insideRect(input.mouseX, input.mouseY, lastOpenBtnRect_)) ||
@@ -6794,7 +7590,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // Start Press Gestures (Scrubbing, HSL bars, Camera drag-down, Tree paint, Browser DnD, Asset DnD)
-    if (actPressed != 0 && !menuOpen_ && !treeResizing_ && !curvesResizing_) {
+    if (actPressed != 0 && !menuOpen_ && !menuWasOpen && !treeResizing_ && !curvesResizing_) {
         if (actPressed == kActCamBtn) {
             camBtnPressed_ = true;
             camBtnDragged_ = false;
@@ -6826,7 +7622,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             pendingNumScrubStartX_ = input.mouseX;
             pendingNumScrubStartY_ = input.mouseY;
         } else if (actPressed == kActLightKindCycle ||
-                   actPressed == kActParamHwSizeCyc || actPressed == kActParamHwTypeCyc ||
+                   actPressed == kActParamHwSizeCyc || actPressed == kActParamHwTypeCyc || actPressed == kActParamBoltLenCyc ||
                    actPressed == kActClnSurfDistCyc || actPressed == kActStockCarPresetCyc ||
                    (actPressed >= kActMorphInterpBase && actPressed < kActMorphInterpBase + 32u)) {
             const EntityId selE = scene.selectedEntity();
@@ -6842,6 +7638,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 enumScrubStartIdx_     = startI;
                 enumScrubMutated_      = false;
                 enumScrubEntity_       = selE;
+                enumScrubBeforeAttr_.clear();
+                if (!(actPressed >= kActMorphInterpBase && actPressed < kActMorphInterpBase + 32u)) {
+                    enumScrubBeforeAttr_ = captureAttrSnaps(scene, selectedSameTypeEntities(scene));
+                }
                 suppressNextEnumClick_ = false;
             }
         } else if (actPressed == kActMatPreviewDrag && activeMaterial_ < scene.materials().size()) {
@@ -6912,12 +7712,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (firstRow + off < totalRows) {
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 const EntityId eid = scene.entityIds()[sl];
+                const bool origVis = (scene.flags()[sl] & kEntityVisible) != 0;
                 treePainting_      = true;
                 treePaintIsEnable_ = false;
-                treePaintVal_      = (scene.flags()[sl] & kEntityVisible) == 0;
+                treePaintVal_      = !origVis;
                 treePaintSeen_.clear();
+                treePaintOriginals_.clear();
                 treePaintSeen_.insert(eid.raw);
-                scene.setVisibleWithUndo(eid, treePaintVal_);
+                treePaintOriginals_.emplace_back(eid, origVis);
+                scene.setVisible(eid, treePaintVal_);
             }
         } else if (actPressed >= kActRowEnableBase && actPressed < kActRowEnableBase + 100000u) {
             const u32 off = actPressed - kActRowEnableBase;
@@ -6926,56 +7729,119 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (firstRow + off < totalRows) {
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 const EntityId eid = scene.entityIds()[sl];
+                const bool origEn = (scene.flags()[sl] & kEntityEnabled) != 0;
                 treePainting_      = true;
                 treePaintIsEnable_ = true;
-                treePaintVal_      = (scene.flags()[sl] & kEntityEnabled) == 0;
+                treePaintVal_      = !origEn;
                 treePaintSeen_.clear();
+                treePaintOriginals_.clear();
                 treePaintSeen_.insert(eid.raw);
-                scene.setEnabledWithUndo(eid, treePaintVal_);
+                treePaintOriginals_.emplace_back(eid, origEn);
+                scene.setEnabled(eid, treePaintVal_);
+            }
+        } else if (actPressed >= kActRowTagMatBase && actPressed < kActRowTagMatBase + 100000u) {
+            const u32 rel = actPressed - kActRowTagMatBase;
+            const u32 off = rel / 32u;
+            const u32 chipIdx = rel % 32u;
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            if (firstRow + off < totalRows) {
+                const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
+                u32 mid = scene.materialIds()[sl];
+                for (const auto& mt : rowMatTagNodes) {
+                    if (mt.rowOff == off && mt.chipIdx == chipIdx) { mid = mt.matId; break; }
+                }
+                browserMatTagDragSrc_     = scene.entityIds()[sl];
+                browserMatTagDragChipIdx_ = chipIdx;
+                browserMatTagDragMatId_   = mid;
+                browserMatTagDragStartX_  = input.mouseX;
+                browserMatTagDragStartY_  = input.mouseY;
+                browserMatTagDragging_    = false;
             }
         } else if (actPressed >= kActRowSelectBase && actPressed < kActRowSelectBase + 100000u) {
-            if (input.altDown) {
-                browserMarqueeActive_  = true;
-                browserMarqueeStartX_  = input.mouseX;
-                browserMarqueeStartY_  = input.mouseY;
-                browserMarqueeAdd_     = input.shiftDown;
-                browserMarqueeToggle_  = input.ctrlDown;
-                browserMarqueePrevSel_ = scene.selectedEntities();
+            const u32 off = actPressed - kActRowSelectBase;
+            bool onNameBox = false;
+            for (const auto& [nOff, nr] : lastVisibleRowNameRects_) {
+                if (nOff == off) { onNameBox = insideRect(input.mouseX, input.mouseY, nr); break; }
+            }
+            if (input.altDown || !onNameBox) {
+                browserMarqueeActive_              = true;
+                browserMarqueeStartX_              = input.mouseX;
+                browserMarqueeStartY_              = input.mouseY;
+                browserMarqueeAdd_                 = input.shiftDown;
+                browserMarqueeToggle_              = input.ctrlDown;
+                browserMarqueeAutoScrollSuppressed_ = false;
+                browserMarqueePrevSel_             = scene.selectedEntities();
+                browserMarqueePrevPrimary_         = scene.selectedEntity();
+                browserMarqueePrevTagKind_         = selectedTagKind_;
+                browserMarqueePrevTagOwner_        = selectedTagOwner_;
+                browserMarqueePrevTagChip_         = selectedTagChipIdx_;
             } else {
-                const u32 off = actPressed - kActRowSelectBase;
                 const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
                 const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
                 if (firstRow + off < totalRows) {
                     const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
-                    browserDragEntity_ = scene.entityIds()[sl];
+                    const EntityId dragE = scene.entityIds()[sl];
+                    browserDragEntity_ = dragE;
+                    browserDragRoots_.clear();
+                    if ((scene.flags()[sl] & kEntitySelected) != 0u) {
+                        const auto selRoots = scene.selectedRootsCached();
+                        browserDragRoots_.assign(selRoots.begin(), selRoots.end());
+                    }
+                    if (browserDragRoots_.empty()) browserDragRoots_.push_back(dragE);
                     browserDragStartX_ = input.mouseX;
                     browserDragStartY_ = input.mouseY;
                     browserDragging_   = false;
                     browserDropRowOff_ = kInvalidU32;
                     browserDropToRoot_ = false;
+                    browserDragAutoScrollSuppressed_ = false;
                 }
             }
         }
     }
 
     // Start Objects Browser rectangle marquee when dragging inside empty space of #obWrap!
-    if (input.leftJustPressed && !treeResizing_ && !browserMarqueeActive_ && !browserDragEntity_.isValid() && !treePainting_ &&
+    if (input.leftJustPressed && !menuWasOpen && !menuOpen_ && !treeResizing_ && !browserMarqueeActive_ &&
+        !browserDragEntity_.isValid() && !treePainting_ && !browserMatTagDragSrc_.isValid() &&
         actPressed == 0 && insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
-        browserMarqueeActive_  = true;
-        browserMarqueeStartX_  = input.mouseX;
-        browserMarqueeStartY_  = input.mouseY;
-        browserMarqueeAdd_     = input.shiftDown;
-        browserMarqueeToggle_  = input.ctrlDown;
-        browserMarqueePrevSel_ = scene.selectedEntities();
+        browserMarqueeActive_              = true;
+        browserMarqueeStartX_              = input.mouseX;
+        browserMarqueeStartY_              = input.mouseY;
+        browserMarqueeAdd_                 = input.shiftDown;
+        browserMarqueeToggle_              = input.ctrlDown;
+        browserMarqueeAutoScrollSuppressed_ = false;
+        browserMarqueePrevSel_             = scene.selectedEntities();
+        browserMarqueePrevPrimary_         = scene.selectedEntity();
+        browserMarqueePrevTagKind_         = selectedTagKind_;
+        browserMarqueePrevTagOwner_        = selectedTagOwner_;
+        browserMarqueePrevTagChip_         = selectedTagChipIdx_;
     }
 
-    // Update Objects Browser rectangle marquee selection (live engine owner selection + Escape restores prior selection!)
+    // Update Objects Browser rectangle marquee selection (X+Y overlap, vertical autoscroll, Escape restores prior selection & tags!)
     if (browserMarqueeActive_) {
         if (input.keyPressed == VK_ESCAPE) {
-            scene.setSelection(browserMarqueePrevSel_);
+            scene.setSelectionWithPrimary(browserMarqueePrevSel_, browserMarqueePrevPrimary_);
+            selectedTagKind_      = browserMarqueePrevTagKind_;
+            selectedTagOwner_     = browserMarqueePrevTagOwner_;
+            selectedTagChipIdx_   = browserMarqueePrevTagChip_;
             browserMarqueeActive_ = false;
             browserMarqueePrevSel_.clear();
         } else {
+            // Vertical autoscroll when dragging above/below #obWrap (suppressed once pointer exits sideways!)
+            if (input.leftDown) {
+                if (input.mouseX < lastBrowserRect_.x || input.mouseX > lastBrowserRect_.z) {
+                    browserMarqueeAutoScrollSuppressed_ = true;
+                } else if (!browserMarqueeAutoScrollSuppressed_) {
+                    const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+                    const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
+                    const f32 edgePx = 18.0f * sc;
+                    if (input.mouseY < lastBrowserRect_.y + edgePx) {
+                        browserScrollRows_ = std::clamp(browserScrollRows_ - 0.35, 0.0, maxScroll);
+                    } else if (input.mouseY > lastBrowserRect_.w - edgePx) {
+                        browserScrollRows_ = std::clamp(browserScrollRows_ + 0.35, 0.0, maxScroll);
+                    }
+                }
+            }
             const f32 y0 = std::min(browserMarqueeStartY_, input.mouseY);
             const f32 y1 = std::max(browserMarqueeStartY_, input.mouseY);
             const f32 x0 = std::min(browserMarqueeStartX_, input.mouseX);
@@ -6987,6 +7853,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (browserMarqueeAdd_ || browserMarqueeToggle_) nextSel = browserMarqueePrevSel_;
                 for (const auto& [off, r] : lastVisibleRowRects_) {
                     if (r.w < y0 || r.y > y1) continue;
+                    if (r.z < x0 || r.x > x1) continue;
                     if (firstRow + off >= totalRows) continue;
                     const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                     const EntityId eid = scene.entityIds()[sl];
@@ -6999,16 +7866,56 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                 }
                 scene.setSelection(nextSel);
+                selectedTagKind_          = SelectedTagKind::None;
+                selectedTagOwner_         = EntityId::invalid();
+                browserClearedComponents_ = true;
             }
             if (!input.leftDown) {
-                if ((y1 - y0) <= 3.0f && (x1 - x0) <= 3.0f && !browserMarqueeAdd_ && !browserMarqueeToggle_) {
+                if ((y1 - y0) <= 3.0f && (x1 - x0) <= 3.0f && !browserMarqueeAdd_ && !browserMarqueeToggle_ &&
+                    actPressed == 0 && actClicked == 0) {
                     scene.clearSelection();
-                    selectedTagKind_  = SelectedTagKind::None;
-                    selectedTagOwner_ = EntityId::invalid();
+                    selectedTagKind_          = SelectedTagKind::None;
+                    selectedTagOwner_         = EntityId::invalid();
+                    browserAnchorRow_         = kInvalidU32;
+                    browserClearedComponents_ = true;
                 }
                 browserMarqueeActive_ = false;
                 browserMarqueePrevSel_.clear();
             }
+        }
+    }
+
+    // Update Material Tag Chip Drag-and-Drop between Browser Rows (Move, or Ctrl+Drag to Copy!)
+    if (browserMatTagDragSrc_.isValid()) {
+        if (input.keyPressed == VK_ESCAPE) {
+            browserMatTagDragSrc_  = EntityId::invalid();
+            browserMatTagDragging_ = false;
+        } else if (input.leftDown) {
+            if (!browserMatTagDragging_ &&
+                std::hypot(input.mouseX - browserMatTagDragStartX_, input.mouseY - browserMatTagDragStartY_) > 4.0f) {
+                browserMatTagDragging_ = true;
+            }
+        } else {
+            if (browserMatTagDragging_ && scene.isAlive(browserMatTagDragSrc_)) {
+                EntityId dropRowEnt = EntityId::invalid();
+                const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+                const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+                if (insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
+                    for (const auto& [off, r] : lastVisibleRowRects_) {
+                        if (insideRect(input.mouseX, input.mouseY, r) && firstRow + off < totalRows) {
+                            const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
+                            dropRowEnt = scene.entityIds()[sl];
+                            break;
+                        }
+                    }
+                }
+                if (dropRowEnt.isValid() && dropRowEnt != browserMatTagDragSrc_) {
+                    scene.transferMaterialTagWithUndo(browserMatTagDragSrc_, browserMatTagDragChipIdx_,
+                                                      dropRowEnt, input.ctrlDown);
+                }
+            }
+            browserMatTagDragSrc_  = EntityId::invalid();
+            browserMatTagDragging_ = false;
         }
     }
 
@@ -7109,10 +8016,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
-    // Update Objects Browser Drag-and-Drop (Reparent OR drop onto Object Reference slot! Escape cancels!)
+    // Update Objects Browser Drag-and-Drop (Multi-root Reorder/Reparent/Ctrl-Copy OR drop onto Object Reference slot! Escape cancels!)
     if (browserDragEntity_.isValid()) {
         if (input.keyPressed == VK_ESCAPE) {
             browserDragEntity_ = EntityId::invalid();
+            browserDragRoots_.clear();
             browserDragging_   = false;
             browserDropRowOff_ = kInvalidU32;
             browserDropZone_   = 0;
@@ -7126,18 +8034,42 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 browserDropZone_   = 0;
                 browserDropToRoot_ = false;
                 browserDropValid_  = false;
-                auto isSameOrDesc = [&](EntityId cand, EntityId ancestor) -> bool {
-                    EntityId cur = cand;
-                    for (int guard = 0; guard < 1024 && cur.isValid() && scene.isAlive(cur); ++guard) {
-                        if (cur == ancestor) return true;
-                        cur = scene.parentOf(cur);
+                // Vertical autoscroll when dragging near top/bottom of #obWrap (suppressed once pointer exits sideways!)
+                if (input.mouseX < lastBrowserRect_.x || input.mouseX > lastBrowserRect_.z) {
+                    browserDragAutoScrollSuppressed_ = true;
+                } else if (!browserDragAutoScrollSuppressed_) {
+                    const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+                    const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
+                    const f32 edgePx = 18.0f * sc;
+                    if (input.mouseY < lastBrowserRect_.y + edgePx) {
+                        browserScrollRows_ = std::clamp(browserScrollRows_ - 0.35, 0.0, maxScroll);
+                    } else if (input.mouseY > lastBrowserRect_.w - edgePx) {
+                        browserScrollRows_ = std::clamp(browserScrollRows_ + 0.35, 0.0, maxScroll);
+                    }
+                }
+                auto isSameOrDescOfAny = [&](EntityId cand) -> bool {
+                    const auto& roots = browserDragRoots_.empty()
+                                            ? std::vector<EntityId>{browserDragEntity_}
+                                            : browserDragRoots_;
+                    for (EntityId root : roots) {
+                        EntityId cur = cand;
+                        for (int guard = 0; guard < 1024 && cur.isValid() && scene.isAlive(cur); ++guard) {
+                            if (cur == root) return true;
+                            cur = scene.parentOf(cur);
+                        }
                     }
                     return false;
                 };
                 if (lastRefDropOwner_.isValid() && scene.isAlive(lastRefDropOwner_) &&
                     insideRect(input.mouseX, input.mouseY, lastRefDropRect_) &&
                     browserDragEntity_ != lastRefDropOwner_) {
-                    browserDropValid_ = true;
+                    const EntityKind ok = scene.kinds()[scene.toDense(lastRefDropOwner_)];
+                    if (ok == EntityKind::Target) {
+                        browserDropValid_ = scene.isTargetLinkValid(lastRefDropOwner_, browserDragEntity_);
+                    } else {
+                        browserDropValid_ = !scene.isAncestorOf(lastRefDropOwner_, browserDragEntity_) &&
+                                            !scene.isAncestorOf(browserDragEntity_, lastRefDropOwner_);
+                    }
                 } else if (insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
                     const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
                     const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
@@ -7146,10 +8078,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             if (firstRow + off < totalRows) {
                                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                                 const EntityId tgt = scene.entityIds()[sl];
-                                if (!isSameOrDesc(tgt, browserDragEntity_)) {
+                                const bool tgtHasKids = !flatFastPath_ && treeRows_[firstRow + off].hasChildren;
+                                if (input.ctrlDown || !isSameOrDescOfAny(tgt)) {
                                     browserDropRowOff_ = off;
                                     const f32 relY = (input.mouseY - r.y) / std::max(r.w - r.y, 1.0f);
-                                    browserDropZone_  = (relY < 0.25f) ? -1 : ((relY > 0.75f) ? 1 : 0);
+                                    if (relY < (4.0f / 17.0f)) browserDropZone_ = -1;
+                                    else if (relY > (12.0f / 17.0f) && !tgtHasKids) browserDropZone_ = 1;
+                                    else browserDropZone_ = 0;
                                     browserDropValid_ = true;
                                 }
                             }
@@ -7157,7 +8092,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     }
                     if (browserDropRowOff_ == kInvalidU32 && !browserDropValid_) {
-                        // Empty area inside browser -> drop to root (unless cursor was on self/descendant row)
                         bool onInvalidRow = false;
                         for (const auto& [off, r] : lastVisibleRowRects_) {
                             if (insideRect(input.mouseX, input.mouseY, r)) { onInvalidRow = true; break; }
@@ -7171,66 +8105,85 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
         } else {
             if (browserDragging_ && scene.isAlive(browserDragEntity_)) {
-                // Check drop onto Cloner/Instance/Target object-reference field in Attributes!
+                // Check drop onto Cloner/Instance/Target object-reference field in Attributes (applies to all selected same-type in 1 Undo!)
                 if (lastRefDropOwner_.isValid() && scene.isAlive(lastRefDropOwner_) &&
                     insideRect(input.mouseX, input.mouseY, lastRefDropRect_) &&
                     browserDragEntity_ != lastRefDropOwner_) {
                     const Guid128 srcGuid = scene.guids()[scene.toDense(browserDragEntity_)];
-                    const EntityKind ok = scene.kinds()[scene.toDense(lastRefDropOwner_)];
-                    if (ok == EntityKind::Cloner) {
-                        if (!scene.isAncestorOf(lastRefDropOwner_, browserDragEntity_) &&
-                            !scene.isAncestorOf(browserDragEntity_, lastRefDropOwner_)) {
-                            if (const auto* cp = scene.clonerParams(lastRefDropOwner_)) {
-                                ClonerParams next = *cp; next.targetGuid = srcGuid;
-                                scene.setClonerParams(lastRefDropOwner_, next, true);
+                    std::vector<EntityId> refTargets = selectedSameTypeEntities(scene);
+                    if (refTargets.empty()) refTargets.push_back(lastRefDropOwner_);
+                    const auto beforeSnaps = captureAttrSnaps(scene, refTargets);
+                    bool anyChanged = false;
+                    for (EntityId owner : refTargets) {
+                        if (!scene.isAlive(owner) || owner == browserDragEntity_) continue;
+                        const EntityKind ok = scene.kinds()[scene.toDense(owner)];
+                        if (ok == EntityKind::Cloner) {
+                            if (!scene.isAncestorOf(owner, browserDragEntity_) &&
+                                !scene.isAncestorOf(browserDragEntity_, owner)) {
+                                if (const auto* cp = scene.clonerParams(owner)) {
+                                    ClonerParams next = *cp; next.targetGuid = srcGuid;
+                                    scene.setClonerParams(owner, next, false);
+                                    anyChanged = true;
+                                }
                             }
-                        }
-                    } else if (ok == EntityKind::Instance) {
-                        bool hasCycle = scene.isAncestorOf(lastRefDropOwner_, browserDragEntity_) ||
-                                        scene.isAncestorOf(browserDragEntity_, lastRefDropOwner_);
-                        if (!hasCycle) {
-                            std::unordered_set<u32> seen{lastRefDropOwner_.raw};
-                            EntityId curE = browserDragEntity_;
-                            for (int hop = 0; hop < 32 && curE.isValid() && scene.isAlive(curE); ++hop) {
-                                if (!seen.insert(curE.raw).second) { hasCycle = true; break; }
-                                if (const auto* cip = scene.instanceParams(curE); cip && cip->sourceGuid.isValid()) {
-                                    curE = scene.findByGuid(cip->sourceGuid);
-                                } else break;
+                        } else if (ok == EntityKind::Instance) {
+                            bool hasCycle = scene.isAncestorOf(owner, browserDragEntity_) ||
+                                            scene.isAncestorOf(browserDragEntity_, owner);
+                            if (!hasCycle) {
+                                std::unordered_set<u32> seen{owner.raw};
+                                EntityId curE = browserDragEntity_;
+                                for (int hop = 0; hop < 32 && curE.isValid() && scene.isAlive(curE); ++hop) {
+                                    if (!seen.insert(curE.raw).second) { hasCycle = true; break; }
+                                    if (const auto* cip = scene.instanceParams(curE); cip && cip->sourceGuid.isValid()) {
+                                        curE = scene.findByGuid(cip->sourceGuid);
+                                    } else break;
+                                }
                             }
-                        }
-                        if (!hasCycle) {
-                            if (const auto* ip = scene.instanceParams(lastRefDropOwner_)) {
-                                InstanceParams next = *ip; next.sourceGuid = srcGuid; next.externalFile.clear();
-                                scene.setInstanceParams(lastRefDropOwner_, next, true);
+                            if (!hasCycle) {
+                                if (const auto* ip = scene.instanceParams(owner)) {
+                                    InstanceParams next = *ip; next.sourceGuid = srcGuid; next.externalFile.clear();
+                                    scene.setInstanceParams(owner, next, false);
+                                    anyChanged = true;
+                                }
                             }
-                        }
-                    } else if (ok == EntityKind::Target) {
-                        if (const auto* tp = scene.targetParams(lastRefDropOwner_)) {
-                            TargetParams next = *tp; next.targetGuid = srcGuid;
-                            scene.setTargetParams(lastRefDropOwner_, next, true);
+                        } else if (ok == EntityKind::Target) {
+                            if (scene.isTargetLinkValid(owner, browserDragEntity_)) {
+                                if (const auto* tp = scene.targetParams(owner)) {
+                                    TargetParams next = *tp; next.targetGuid = srcGuid;
+                                    scene.setTargetParams(owner, next, false);
+                                    anyChanged = true;
+                                }
+                            }
                         }
                     }
-                } else if (browserDropRowOff_ != kInvalidU32) {
-                    const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-                    const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
-                    if (firstRow + browserDropRowOff_ < totalRows) {
-                        const u32 sl = flatFastPath_ ? (firstRow + browserDropRowOff_) : treeRows_[firstRow + browserDropRowOff_].denseSlot;
-                        const EntityId tgt = scene.entityIds()[sl];
-                        if (tgt != browserDragEntity_) {
-                            if (browserDropZone_ == 0) {
-                                scene.reparentEntity(browserDragEntity_, tgt, true, true);
-                            } else {
-                                scene.reorderEntityRelativeTo(browserDragEntity_, tgt, browserDropZone_ > 0, true);
-                            }
-                            treeDirty_ = true;
+                    if (anyChanged) {
+                        const auto afterSnaps = captureAttrSnaps(scene, refTargets);
+                        commitAttrSnapsUndo(scene, "Set Object Reference", beforeSnaps, afterSnaps);
+                    }
+                } else if (browserDropRowOff_ != kInvalidU32 || browserDropToRoot_) {
+                    std::vector<EntityId> moveRoots = browserDragRoots_;
+                    if (moveRoots.empty()) moveRoots.push_back(browserDragEntity_);
+                    EntityId tgt = EntityId::invalid();
+                    int zone = 2; // root bottom
+                    if (browserDropRowOff_ != kInvalidU32) {
+                        const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+                        const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+                        if (firstRow + browserDropRowOff_ < totalRows) {
+                            const u32 sl = flatFastPath_ ? (firstRow + browserDropRowOff_) : treeRows_[firstRow + browserDropRowOff_].denseSlot;
+                            tgt  = scene.entityIds()[sl];
+                            zone = browserDropZone_;
                         }
                     }
-                } else if (browserDropToRoot_) {
-                    scene.reparentEntity(browserDragEntity_, EntityId::invalid(), true, true);
-                    treeDirty_ = true;
+                    if (scene.reparentOrReorderRootsWithUndo(moveRoots, tgt, zone, input.ctrlDown)) {
+                        if (zone == 0 && tgt.isValid()) {
+                            collapsedEntityRaw_.erase(tgt.raw);
+                        }
+                        treeDirty_ = true;
+                    }
                 }
             }
             browserDragEntity_ = EntityId::invalid();
+            browserDragRoots_.clear();
             browserDragging_   = false;
             browserDropRowOff_ = kInvalidU32;
             browserDropZone_   = 0;
@@ -7486,13 +8439,45 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     if (actDbl != 0 && !menuOpen_) {
         if (actDbl >= kActRowSelectBase && actDbl < kActRowSelectBase + 100000u) {
             const u32 off = actDbl - kActRowSelectBase;
+            bool onNameBox = false;
+            for (const auto& [nOff, nr] : lastVisibleRowNameRects_) {
+                if (nOff == off) { onNameBox = insideRect(input.mouseX, input.mouseY, nr); break; }
+            }
+            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            if (onNameBox && firstRow + off < totalRows) {
+                const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
+                textEditMode_      = TextEditMode::RenameEntity;
+                textEditEntity_    = scene.entityIds()[sl];
+                textEditBuffer_    = scene.names()[sl];
+                textEditCaret_     = textEditBuffer_.size();
+                textEditSelectAll_ = true;
+            }
+        } else if (actDbl >= kActRowTagMatBase && actDbl < kActRowTagMatBase + 100000u) {
+            const u32 rel = actDbl - kActRowTagMatBase;
+            const u32 off = rel / 32u;
+            const u32 chipIdx = rel % 32u;
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
             const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
             if (firstRow + off < totalRows) {
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
-                textEditMode_   = TextEditMode::RenameEntity;
-                textEditEntity_ = scene.entityIds()[sl];
-                textEditBuffer_ = scene.names()[sl];
+                const EntityId eid = scene.entityIds()[sl];
+                u32 mid = scene.materialIds()[sl];
+                for (const auto& mt : rowMatTagNodes) {
+                    if (mt.rowOff == off && mt.chipIdx == chipIdx) { mid = mt.matId; break; }
+                }
+                if (mid < scene.materials().size()) activeMaterial_ = mid;
+                selectedTagKind_    = SelectedTagKind::Material;
+                selectedTagOwner_   = eid;
+                selectedTagChipIdx_ = chipIdx;
+                selectedTagMatId_   = mid;
+                const u32 mi = scene.meshIndices()[sl];
+                const bool hasMaskedFaces = (mi < meshes.size() && !meshes[mi].triMaterialIds.empty() && !meshes[mi].materialPalette.empty()) ||
+                                            (scene.materialTags(eid) && !scene.materialTags(eid)->empty());
+                if (hasMaskedFaces) {
+                    scene.selectSingle(eid);
+                    hostEvent = EditorHostEvent::SelectMaterialMaskPolygons;
+                }
             }
         } else if (actDbl >= kActRowTagUvBase && actDbl < kActRowTagUvBase + 100000u) {
             const u32 off = actDbl - kActRowTagUvBase;
@@ -7502,8 +8487,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 const EntityId eid = scene.entityIds()[sl];
                 scene.selectSingle(eid);
-                selectedTagKind_  = SelectedTagKind::Uv;
-                selectedTagOwner_ = eid;
+                selectedTagKind_    = SelectedTagKind::Uv;
+                selectedTagOwner_   = eid;
+                selectedTagChipIdx_ = 0u;
             }
             hostEvent = EditorHostEvent::DetachUvViewer;
         } else if (actDbl >= kActMatCardRenameBase && actDbl < kActMatCardRenameBase + 2000u) {
@@ -7514,8 +8500,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 selectedMaterials_.clear();
                 selectedMaterials_.insert(mi);
                 materialAnchor_ = mi;
-                textEditMode_   = TextEditMode::RenameMaterial;
-                textEditBuffer_ = scene.materials()[mi].name;
+                textEditMode_      = TextEditMode::RenameMaterial;
+                textEditBuffer_    = scene.materials()[mi].name;
+                textEditCaret_     = textEditBuffer_.size();
+                textEditSelectAll_ = true;
             }
         } else if (actDbl >= kActMatCardBase && actDbl < kActMatCardBase + 2000u) {
             const u32 mi = actDbl - kActMatCardBase;
@@ -7575,9 +8563,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     hostEvent = item.hostEvent;
                 } else if (item.uiAction != 0) {
                     if (item.uiAction == kActMenuRenameEnt && menuContextEntity_.isValid() && scene.isAlive(menuContextEntity_)) {
-                        textEditMode_   = TextEditMode::RenameEntity;
-                        textEditEntity_ = menuContextEntity_;
-                        textEditBuffer_ = scene.names()[scene.toDense(menuContextEntity_)];
+                        textEditMode_      = TextEditMode::RenameEntity;
+                        textEditEntity_    = menuContextEntity_;
+                        textEditBuffer_    = scene.names()[scene.toDense(menuContextEntity_)];
+                        textEditCaret_     = textEditBuffer_.size();
+                        textEditSelectAll_ = true;
                     } else if (item.uiAction == kActMenuAddPhys && menuContextEntity_.isValid() && scene.isAlive(menuContextEntity_)) {
                         scene.ensurePhysicsTag(menuContextEntity_);
                         selectedTagKind_  = SelectedTagKind::Physics;
@@ -8216,11 +9206,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (mt.rowOff == off && mt.chipIdx == chipIdx) { mid = mt.matId; break; }
                 }
                 if (mid < scene.materials().size()) activeMaterial_ = mid;
-                selectedTagKind_  = SelectedTagKind::Material;
-                selectedTagOwner_ = scene.entityIds()[sl];
-                activeTab_        = PanelTab::MatEditor;
+                selectedTagKind_    = SelectedTagKind::Material;
+                selectedTagOwner_   = scene.entityIds()[sl];
+                selectedTagChipIdx_ = chipIdx;
+                selectedTagMatId_   = mid;
+                activeTab_          = PanelTab::MatEditor;
             }
         } else if (actClicked >= kActRowTagUvBase && actClicked < kActRowTagUvBase + 100000u) {
+            // Single-click UV tag selects it without opening UV Viewer (double-click opens DetachUvViewer!)
             const u32 off = actClicked - kActRowTagUvBase;
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
             const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
@@ -8228,10 +9221,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 const EntityId eid = scene.entityIds()[sl];
                 scene.selectSingle(eid);
-                selectedTagKind_  = SelectedTagKind::Uv;
-                selectedTagOwner_ = eid;
+                selectedTagKind_    = SelectedTagKind::Uv;
+                selectedTagOwner_   = eid;
+                selectedTagChipIdx_ = 0u;
+                activeTab_          = PanelTab::Attributes;
+                browserClearedComponents_ = true;
             }
-            hostEvent = EditorHostEvent::DetachUvViewer;
         } else if (actClicked >= kActRowTagMorphBase && actClicked < kActRowTagMorphBase + 100000u) {
             const u32 off = actClicked - kActRowTagMorphBase;
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
@@ -8239,9 +9234,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (firstRow + off < totalRows) {
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 scene.selectSingle(scene.entityIds()[sl]);
-                selectedTagKind_  = SelectedTagKind::Morph;
-                selectedTagOwner_ = scene.entityIds()[sl];
-                activeTab_        = PanelTab::Attributes;
+                selectedTagKind_    = SelectedTagKind::Morph;
+                selectedTagOwner_   = scene.entityIds()[sl];
+                selectedTagChipIdx_ = 0u;
+                activeTab_          = PanelTab::Attributes;
+                browserClearedComponents_ = true;
             }
         } else if (actClicked >= kActRowTagCurvBase && actClicked < kActRowTagCurvBase + 100000u) {
             const u32 off = actClicked - kActRowTagCurvBase;
@@ -8250,9 +9247,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (firstRow + off < totalRows) {
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 scene.selectSingle(scene.entityIds()[sl]);
-                selectedTagKind_  = SelectedTagKind::Curvature;
-                selectedTagOwner_ = scene.entityIds()[sl];
-                activeTab_        = PanelTab::Attributes;
+                selectedTagKind_    = SelectedTagKind::Curvature;
+                selectedTagOwner_   = scene.entityIds()[sl];
+                selectedTagChipIdx_ = 0u;
+                activeTab_          = PanelTab::Attributes;
+                browserClearedComponents_ = true;
             }
         } else if (actClicked >= kActRowTagQuadPatchBase && actClicked < kActRowTagQuadPatchBase + 100000u) {
             const u32 off = actClicked - kActRowTagQuadPatchBase;
@@ -8261,9 +9260,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (firstRow + off < totalRows) {
                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                 scene.selectSingle(scene.entityIds()[sl]);
-                selectedTagKind_  = SelectedTagKind::QuadPatch;
-                selectedTagOwner_ = scene.entityIds()[sl];
-                activeTab_        = PanelTab::Attributes;
+                selectedTagKind_    = SelectedTagKind::QuadPatch;
+                selectedTagOwner_   = scene.entityIds()[sl];
+                selectedTagChipIdx_ = 0u;
+                activeTab_          = PanelTab::Attributes;
+                browserClearedComponents_ = true;
             }
         } else if (actClicked >= kActRowSelectBase && actClicked < kActRowSelectBase + 100000u) {
             const u32 off = actClicked - kActRowSelectBase;
@@ -8273,21 +9274,19 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const u32 clickedRow = firstRow + off;
                 const u32 sl = flatFastPath_ ? clickedRow : treeRows_[clickedRow].denseSlot;
                 const EntityId eid = scene.entityIds()[sl];
-                selectedTagKind_ = SelectedTagKind::None;
-                if (input.shiftDown && browserAnchorRow_ != kInvalidU32 && browserAnchorRow_ < totalRows) {
+                selectedTagKind_          = SelectedTagKind::None;
+                browserClearedComponents_ = true;
+                if (input.shiftDown && !input.ctrlDown && browserAnchorRow_ != kInvalidU32 && browserAnchorRow_ < totalRows) {
                     const u32 r0 = std::min(browserAnchorRow_, clickedRow);
                     const u32 r1 = std::max(browserAnchorRow_, clickedRow);
-                    std::vector<EntityId> rangeIds;
-                    rangeIds.reserve(r1 - r0 + 1u);
                     for (u32 ri = r0; ri <= r1; ++ri) {
                         const u32 rsl = flatFastPath_ ? ri : treeRows_[ri].denseSlot;
-                        if (rsl < scene.count()) rangeIds.push_back(scene.entityIds()[rsl]);
+                        if (rsl < scene.count()) scene.setSelected(scene.entityIds()[rsl], true);
                     }
-                    if (!input.ctrlDown) scene.setSelection(rangeIds);
-                    else for (EntityId rid : rangeIds) scene.setSelected(rid, true);
                 } else if (input.ctrlDown) {
+                    const bool wasSel = (scene.flags()[sl] & kEntitySelected) != 0u;
                     scene.toggleSelected(eid);
-                    browserAnchorRow_ = clickedRow;
+                    if (!wasSel) browserAnchorRow_ = clickedRow;
                 } else {
                     scene.selectSingle(eid);
                     browserAnchorRow_ = clickedRow;
@@ -8296,100 +9295,189 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (mid < scene.materials().size()) activeMaterial_ = mid;
                 activeTab_ = PanelTab::Attributes;
             }
+        } else if (actClicked == kActClnPickTarget || actClicked == kActInstancePick || actClicked == kActTargetPick) {
+            refDropFocused_ = true;
         }
-        // Attribute toggle & cycle handlers
+        // Attribute toggle & cycle handlers (same-type multi-select aware, 1 Undo!)
         else {
             const EntityId sel = scene.selectedEntity();
             if (sel.isValid() && scene.isAlive(sel)) {
+                auto applySameTypeAttr = [&](const char* undoLabel, auto&& mutator) {
+                    std::vector<EntityId> targets = selectedSameTypeEntities(scene);
+                    if (targets.empty()) targets.push_back(sel);
+                    const auto beforeSnaps = captureAttrSnaps(scene, targets);
+                    bool anyChanged = false;
+                    for (EntityId tgt : targets) {
+                        if (scene.isAlive(tgt) && mutator(tgt)) anyChanged = true;
+                    }
+                    if (anyChanged) {
+                        const auto afterSnaps = captureAttrSnaps(scene, targets);
+                        commitAttrSnapsUndo(scene, undoLabel, beforeSnaps, afterSnaps);
+                    }
+                };
                 if (actClicked == kActSymToggleX || actClicked == kActSymToggleY || actClicked == kActSymToggleZ ||
                     actClicked == kActSymKeepToggle || actClicked == kActSymMorphTog) {
-                    if (const auto* sp = scene.symmetryParams(sel)) {
-                        SymmetryParams next = *sp;
-                        if (actClicked == kActSymToggleX)      next.axisX = !next.axisX;
-                        else if (actClicked == kActSymToggleY) next.axisY = !next.axisY;
-                        else if (actClicked == kActSymToggleZ) next.axisZ = !next.axisZ;
-                        else if (actClicked == kActSymMorphTog) next.morphSymmetry = !next.morphSymmetry;
-                        else                                   next.keepOriginal = !next.keepOriginal;
-                        scene.setSymmetryParams(sel, next, true);
+                    if (const auto* lead = scene.symmetryParams(sel)) {
+                        const bool nextVal = (actClicked == kActSymToggleX)   ? !lead->axisX
+                                           : (actClicked == kActSymToggleY)   ? !lead->axisY
+                                           : (actClicked == kActSymToggleZ)   ? !lead->axisZ
+                                           : (actClicked == kActSymMorphTog)  ? !lead->morphSymmetry
+                                                                              : !lead->keepOriginal;
+                        applySameTypeAttr("Edit Symmetry", [&](EntityId tgt) {
+                            if (const auto* sp = scene.symmetryParams(tgt)) {
+                                SymmetryParams next = *sp;
+                                if (actClicked == kActSymToggleX)      next.axisX = nextVal;
+                                else if (actClicked == kActSymToggleY) next.axisY = nextVal;
+                                else if (actClicked == kActSymToggleZ) next.axisZ = nextVal;
+                                else if (actClicked == kActSymMorphTog) next.morphSymmetry = nextVal;
+                                else                                   next.keepOriginal = nextVal;
+                                scene.setSymmetryParams(tgt, next, false);
+                                return true;
+                            }
+                            return false;
+                        });
                     }
                 } else if (actClicked == kActClnModeRadial || actClicked == kActClnModeMatrix || actClicked == kActClnModeObject ||
                            actClicked == kActClnUniformTog || actClicked == kActClnSurfDistCyc ||
                            actClicked == kActClnAlignParallel || actClicked == kActClnAlignTangent) {
-                    if (const auto* cp = scene.clonerParams(sel)) {
-                        ClonerParams next = *cp;
-                        if (actClicked == kActClnModeRadial)        { next.mode = ClonerMode::Radial;  scene.setClonerParams(sel, next, true); }
-                        else if (actClicked == kActClnModeMatrix)   { next.mode = ClonerMode::Grid;    scene.setClonerParams(sel, next, true); }
-                        else if (actClicked == kActClnModeObject)   { next.mode = ClonerMode::Surface; scene.setClonerParams(sel, next, true); }
-                        else if (actClicked == kActClnAlignParallel){ next.splineAlignTangent = false; scene.setClonerParams(sel, next, true); }
-                        else if (actClicked == kActClnAlignTangent) { next.splineAlignTangent = true;  scene.setClonerParams(sel, next, true); }
-                        else if (actClicked == kActClnSurfDistCyc)  {
-                            if (suppressNextEnumClick_) suppressNextEnumClick_ = false;
-                            else { next.surfaceDistribution = (next.surfaceDistribution + 1u) % 4u; scene.setClonerParams(sel, next, true); }
-                        } else { next.uniformScale = !next.uniformScale; scene.setClonerParams(sel, next, true); }
+                    if (actClicked == kActClnSurfDistCyc && suppressNextEnumClick_) {
+                        suppressNextEnumClick_ = false;
+                    } else if (const auto* lead = scene.clonerParams(sel)) {
+                        const bool nextUni = !lead->uniformScale;
+                        const u8 nextDist  = static_cast<u8>((lead->surfaceDistribution + 1u) % 4u);
+                        applySameTypeAttr("Edit Cloner", [&](EntityId tgt) {
+                            if (const auto* cp = scene.clonerParams(tgt)) {
+                                ClonerParams next = *cp;
+                                if (actClicked == kActClnModeRadial)         next.mode = ClonerMode::Radial;
+                                else if (actClicked == kActClnModeMatrix)    next.mode = ClonerMode::Grid;
+                                else if (actClicked == kActClnModeObject)    next.mode = ClonerMode::Surface;
+                                else if (actClicked == kActClnAlignParallel) next.splineAlignTangent = false;
+                                else if (actClicked == kActClnAlignTangent)  next.splineAlignTangent = true;
+                                else if (actClicked == kActClnSurfDistCyc)   next.surfaceDistribution = nextDist;
+                                else                                         next.uniformScale = nextUni;
+                                scene.setClonerParams(tgt, next, false);
+                                return true;
+                            }
+                            return false;
+                        });
                     }
                 } else if (actClicked == kActSwpMoveParallel || actClicked == kActSwpMoveTangent) {
-                    if (const auto* sp = scene.sweepParams(sel)) {
-                        cad::SweepParams next = *sp;
-                        next.parallelMovement = (actClicked == kActSwpMoveParallel);
-                        scene.setSweepParams(sel, next, true);
-                    }
+                    applySameTypeAttr("Edit Sweep", [&](EntityId tgt) {
+                        if (const auto* sp = scene.sweepParams(tgt)) {
+                            cad::SweepParams next = *sp;
+                            next.parallelMovement = (actClicked == kActSwpMoveParallel);
+                            scene.setSweepParams(tgt, next, false);
+                            return true;
+                        }
+                        return false;
+                    });
                 } else if (actClicked == kActLightKindCycle || actClicked == kActLightHelperTog) {
-                    if (const auto* lp = scene.lightParams(sel)) {
-                        LightParams next = *lp;
-                        if (actClicked == kActLightKindCycle) {
-                            if (suppressNextEnumClick_) suppressNextEnumClick_ = false;
-                            else { next.kind = (next.kind == LightKind::Directional) ? LightKind::Point : LightKind::Directional; scene.setLightParams(sel, next, true); }
-                        } else { next.showHelper = !next.showHelper; scene.setLightParams(sel, next, true); }
+                    if (actClicked == kActLightKindCycle && suppressNextEnumClick_) {
+                        suppressNextEnumClick_ = false;
+                    } else if (const auto* lead = scene.lightParams(sel)) {
+                        const LightKind nextKind = (lead->kind == LightKind::Directional) ? LightKind::Point : LightKind::Directional;
+                        const bool nextHelper = !lead->showHelper;
+                        applySameTypeAttr("Edit Light", [&](EntityId tgt) {
+                            if (const auto* lp = scene.lightParams(tgt)) {
+                                LightParams next = *lp;
+                                if (actClicked == kActLightKindCycle) next.kind = nextKind;
+                                else next.showHelper = nextHelper;
+                                scene.setLightParams(tgt, next, false);
+                                return true;
+                            }
+                            return false;
+                        });
                     }
                 } else if (actClicked == kActCamRendererPT || actClicked == kActCamRendererVP || actClicked == kActCamRealtimeTog || actClicked == kActCamNavRtTog) {
-                    if (const auto* cp = scene.cameraParams(sel)) {
-                        CameraParams next = *cp;
-                        if (actClicked == kActCamRendererPT)       next.usePathTracer = true;
-                        else if (actClicked == kActCamRendererVP)  next.usePathTracer = false;
-                        else if (actClicked == kActCamRealtimeTog) next.realtime = !next.realtime;
-                        else                                       next.realtimeDuringNav = !next.realtimeDuringNav;
-                        scene.setCameraParams(sel, next, true);
+                    if (const auto* lead = scene.cameraParams(sel)) {
+                        const bool nextRt  = !lead->realtime;
+                        const bool nextNav = !lead->realtimeDuringNav;
+                        applySameTypeAttr("Edit Camera", [&](EntityId tgt) {
+                            if (const auto* cp = scene.cameraParams(tgt)) {
+                                CameraParams next = *cp;
+                                if (actClicked == kActCamRendererPT)       next.usePathTracer = true;
+                                else if (actClicked == kActCamRendererVP)  next.usePathTracer = false;
+                                else if (actClicked == kActCamRealtimeTog) next.realtime = nextRt;
+                                else                                       next.realtimeDuringNav = nextNav;
+                                scene.setCameraParams(tgt, next, false);
+                                return true;
+                            }
+                            return false;
+                        });
                     }
                 } else if (actClicked == kActCamEnvOff || actClicked == kActCamEnvDefault) {
-                    // P1-19: Route environment buttons through authored camera parameters + unified Undo!
-                    const std::string targetEnv = (actClicked == kActCamEnvOff) ? "Off" : "Default";
-                    if (const auto* cp = scene.cameraParams(sel)) {
-                        CameraParams next = *cp;
-                        next.environment = targetEnv;
-                        scene.setCameraParams(sel, next, true);
-                    }
+                    const std::string targetEnv = (actClicked == kActCamEnvOff) ? "off" : "default";
+                    applySameTypeAttr("Edit Camera Environment", [&](EntityId tgt) {
+                        if (const auto* cp = scene.cameraParams(tgt)) {
+                            CameraParams next = *cp;
+                            next.environment = targetEnv;
+                            scene.setCameraParams(tgt, next, false);
+                            return true;
+                        }
+                        return false;
+                    });
                     matSys.setEnvironmentMode(actClicked == kActCamEnvOff ? 1u : 0u);
-                  } else if (actClicked == kActCamEnvImage) { hostEvent = EditorHostEvent::LoadEnvironmentHdri; }
-                  else if (actClicked == kActSplinePatchTog) {
-                    if (const auto* sd = scene.splineData(sel)) {
-                        SplineNodeData next = *sd; next.isSurfacePatch = !next.isSurfacePatch;
-                        scene.setSplineData(sel, next, true);
+                } else if (actClicked == kActCamEnvImage) {
+                    hostEvent = EditorHostEvent::LoadEnvironmentHdri;
+                } else if (actClicked == kActSplinePatchTog) {
+                    if (const auto* lead = scene.splineData(sel)) {
+                        const bool nextPatch = !lead->isSurfacePatch;
+                        applySameTypeAttr("Toggle Spline Patch", [&](EntityId tgt) {
+                            if (const auto* sd = scene.splineData(tgt)) {
+                                SplineNodeData next = *sd; next.isSurfacePatch = nextPatch;
+                                scene.setSplineData(tgt, next, false);
+                                return true;
+                            }
+                            return false;
+                        });
                     }
                 } else if (actClicked == kActSplineModeCad || actClicked == kActSplineModeOrg || actClicked == kActSplineLodTog) {
-                    if (const auto* sp = scene.splinePatchParams(sel)) {
-                        SplinePatchParams next = *sp;
-                        if (actClicked == kActSplineModeCad)      next.mode = SplinePatchMode::Cad;
-                        else if (actClicked == kActSplineModeOrg) next.mode = SplinePatchMode::Organic;
-                        else                                      next.autoLod = !next.autoLod;
-                        scene.setSplinePatchParams(sel, next, true);
-                    } else if (const auto* sd = scene.splineData(sel)) {
-                        SplineNodeData next = *sd;
-                        if (actClicked == kActSplineModeCad)      next.patchMode = SplinePatchMode::Cad;
-                        else if (actClicked == kActSplineModeOrg) next.patchMode = SplinePatchMode::Organic;
-                        else                                      next.autoLod = !next.autoLod;
-                        scene.setSplineData(sel, next, true);
-                    }
+                    bool leadLod = true;
+                    if (const auto* sp = scene.splinePatchParams(sel)) leadLod = sp->autoLod;
+                    else if (const auto* sd = scene.splineData(sel))   leadLod = sd->autoLod;
+                    const bool nextLod = !leadLod;
+                    applySameTypeAttr("Edit Spline Patch", [&](EntityId tgt) {
+                        if (const auto* sp = scene.splinePatchParams(tgt)) {
+                            SplinePatchParams next = *sp;
+                            if (actClicked == kActSplineModeCad)      next.mode = SplinePatchMode::Cad;
+                            else if (actClicked == kActSplineModeOrg) next.mode = SplinePatchMode::Organic;
+                            else                                      next.autoLod = nextLod;
+                            scene.setSplinePatchParams(tgt, next, false);
+                            return true;
+                        }
+                        if (const auto* sd = scene.splineData(tgt)) {
+                            SplineNodeData next = *sd;
+                            if (actClicked == kActSplineModeCad)      next.patchMode = SplinePatchMode::Cad;
+                            else if (actClicked == kActSplineModeOrg) next.patchMode = SplinePatchMode::Organic;
+                            else                                      next.autoLod = nextLod;
+                            scene.setSplineData(tgt, next, false);
+                            return true;
+                        }
+                        return false;
+                    });
                 } else if (actClicked == kActExtCapStart || actClicked == kActExtCapEnd ||
-                           actClicked == kActExtStartTypeTog || actClicked == kActExtEndTypeTog ||
+                           actClicked == kActExtStartFlat || actClicked == kActExtStartRound ||
+                           actClicked == kActExtEndFlat || actClicked == kActExtEndRound ||
                            actClicked == kActExtCustomDirTog) {
-                    if (const auto* ep = scene.extrudeParams(sel)) {
-                        cad::ExtrudeParams next = *ep;
-                        if (actClicked == kActExtCapStart)          next.capStart        = !next.capStart;
-                        else if (actClicked == kActExtCapEnd)       next.capEnd          = !next.capEnd;
-                        else if (actClicked == kActExtStartTypeTog) next.startBevelRound = !next.startBevelRound;
-                        else if (actClicked == kActExtEndTypeTog)   next.endBevelRound   = !next.endBevelRound;
-                        else                                        next.hasCustomDir    = !next.hasCustomDir;
-                        scene.setExtrudeParams(sel, next, true);
+                    if (const auto* lead = scene.extrudeParams(sel)) {
+                        const bool nextCS = !lead->capStart;
+                        const bool nextCE = !lead->capEnd;
+                        const bool nextCD = !lead->hasCustomDir;
+                        applySameTypeAttr("Edit Extrude", [&](EntityId tgt) {
+                            if (const auto* ep = scene.extrudeParams(tgt)) {
+                                cad::ExtrudeParams next = *ep;
+                                if (actClicked == kActExtCapStart)        next.capStart        = nextCS;
+                                else if (actClicked == kActExtCapEnd)     next.capEnd          = nextCE;
+                                else if (actClicked == kActExtStartFlat)  next.startBevelRound = false;
+                                else if (actClicked == kActExtStartRound) next.startBevelRound = true;
+                                else if (actClicked == kActExtEndFlat)    next.endBevelRound   = false;
+                                else if (actClicked == kActExtEndRound)   next.endBevelRound   = true;
+                                else                                      next.hasCustomDir    = nextCD;
+                                scene.setExtrudeParams(tgt, next, false);
+                                return true;
+                            }
+                            return false;
+                        });
                     }
                 } else if (actClicked == kActStockCarPresetCyc) {
                     if (suppressNextEnumClick_) {
@@ -8399,18 +9487,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             "red", "gold", "blue", "silver", "graphite",
                             "green", "white", "violet", "beige", "black"
                         };
-                        size_t idx = 0;
-                        for (size_t i = 0; i < 10u; ++i) {
-                            if (sap->preset == kCarPresets[i]) { idx = (i + 1u) % 10u; break; }
+                        i32 idx = 0;
+                        for (i32 i = 0; i < 10; ++i) {
+                            if (sap->preset == kCarPresets[i]) { idx = (i + 1) % 10; break; }
                         }
-                        scene.applyStockCarColorPreset(sel, kCarPresets[idx], true);
+                        applyEnumIndex(kActStockCarPresetCyc, sel, idx, true);
                     }
                 } else if (actClicked >= kActStockCarPresetBase && actClicked < kActStockCarPresetBase + 10u) {
-                    static constexpr const char* kCarPresets[10] = {
-                        "red", "gold", "blue", "silver", "graphite",
-                        "green", "white", "violet", "beige", "black"
-                    };
-                    scene.applyStockCarColorPreset(sel, kCarPresets[actClicked - kActStockCarPresetBase], true);
+                    applyEnumIndex(kActStockCarPresetCyc, sel, static_cast<i32>(actClicked - kActStockCarPresetBase), true);
                 } else if (actClicked >= kActStockHumanMan && actClicked <= kActStockHumanWalk) {
                     if (const auto* sap = scene.stockAssetParams(sel)) {
                         StockAssetParams next = *sap;
@@ -8427,94 +9511,110 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     }
                 } else if (actClicked == kActLatAxisX || actClicked == kActLatAxisY || actClicked == kActLatAxisZ) {
-                    if (const auto* lp = scene.latheParams(sel)) {
-                        cad::LatheParams next = *lp;
-                        next.axis = (actClicked == kActLatAxisX) ? 0u : (actClicked == kActLatAxisY ? 1u : 2u);
-                        scene.setLatheParams(sel, next, true);
-                    }
+                    applySameTypeAttr("Edit Lathe", [&](EntityId tgt) {
+                        if (const auto* lp = scene.latheParams(tgt)) {
+                            cad::LatheParams next = *lp;
+                            next.axis = (actClicked == kActLatAxisX) ? 0u : (actClicked == kActLatAxisY ? 1u : 2u);
+                            scene.setLatheParams(tgt, next, false);
+                            return true;
+                        }
+                        return false;
+                    });
                 } else if (actClicked == kActBoolSub || actClicked == kActBoolInt || actClicked == kActBoolUni) {
-                    if (const auto* bp = scene.booleanParams(sel)) {
-                        BooleanParams next = *bp;
-                        next.op = (actClicked == kActBoolSub) ? cad::BooleanOp::Subtract
-                                : (actClicked == kActBoolInt ? cad::BooleanOp::Intersect : cad::BooleanOp::Union);
-                        scene.setBooleanParams(sel, next, true);
-                    }
+                    applySameTypeAttr("Edit Boolean", [&](EntityId tgt) {
+                        if (const auto* bp = scene.booleanParams(tgt)) {
+                            BooleanParams next = *bp;
+                            next.op = (actClicked == kActBoolSub) ? cad::BooleanOp::Subtract
+                                    : (actClicked == kActBoolInt ? cad::BooleanOp::Intersect : cad::BooleanOp::Union);
+                            scene.setBooleanParams(tgt, next, false);
+                            return true;
+                        }
+                        return false;
+                    });
                 } else if (actClicked == kActUniteFastTog) {
-                    if (const auto* up = scene.uniteParams(sel)) {
-                        cad::UniteParams next = *up; next.fast = !next.fast;
-                        scene.setUniteParams(sel, next, true);
+                    if (const auto* lead = scene.uniteParams(sel)) {
+                        const bool nextFast = !lead->fast;
+                        applySameTypeAttr("Edit Unite", [&](EntityId tgt) {
+                            if (const auto* up = scene.uniteParams(tgt)) {
+                                cad::UniteParams next = *up; next.fast = nextFast;
+                                scene.setUniteParams(tgt, next, false);
+                                return true;
+                            }
+                            return false;
+                        });
                     }
-                } else if (actClicked == kActParamHwSizeCyc || actClicked == kActParamHwTypeCyc) {
+                } else if (actClicked == kActParamHwSizeCyc || actClicked == kActParamHwTypeCyc || actClicked == kActParamBoltLenCyc) {
                     if (suppressNextEnumClick_) {
                         suppressNextEnumClick_ = false;
-                    } else if (const auto* pd = scene.paramSolidDesc(sel)) {
-                        parametric::ParamSolidDesc next = *pd;
-                        if (actClicked == kActParamHwSizeCyc) {
-                            static constexpr const char* kSizes[] = {
-                                "M1.6","M2","M2.5","M3","M4","M5","M6","M8","M10","M12","M16","M20","M24","M30"
-                            };
-                            constexpr size_t kN = std::size(kSizes);
-                            size_t idx = 0;
-                            for (size_t i = 0; i < kN; ++i) if (next.hardwareSize == kSizes[i]) idx = (i + 1) % kN;
-                            next.hardwareSize = kSizes[idx];
-                        } else {
-                            if (next.shape == SplineShapeType::Nut) {
-                                static constexpr const char* kT[] = {
-                                    "regular","flange","self-locking","high","rivet nut","rivet nut CSK","T-slot slide"
-                                };
-                                constexpr size_t kN = std::size(kT);
-                                size_t idx = 0;
-                                for (size_t i = 0; i < kN; ++i) if (next.hardwareType == kT[i]) idx = (i + 1) % kN;
-                                next.hardwareType = kT[idx];
-                            } else if (next.shape == SplineShapeType::Washer) {
-                                static constexpr const char* kT[] = {"DIN 125","DIN 9021","DIN 6797J","DIN 127A"};
-                                size_t idx = 0;
-                                for (size_t i = 0; i < 4; ++i) if (next.hardwareType == kT[i]) idx = (i + 1) % 4;
-                                next.hardwareType = kT[idx];
-                            } else {
-                                static constexpr const char* kT[] = {
-                                    "DIN 912","DIN 933","DIN 6921","ISO 7380-1","DIN 7991","DIN 7985 H","DIN 965 H","DIN 7982 C-H"
-                                };
-                                constexpr size_t kN = std::size(kT);
-                                size_t idx = 0;
-                                for (size_t i = 0; i < kN; ++i) if (next.hardwareType == kT[i]) idx = (i + 1) % kN;
-                                next.hardwareType = kT[idx];
-                            }
+                    } else {
+                        i32 cnt = 0, curI = 0;
+                        if (enumCountAndCurrent(actClicked, sel, cnt, curI) && cnt > 0) {
+                            applyEnumIndex(actClicked, sel, (curI + 1) % cnt, true);
                         }
-                        scene.setParamSolidDesc(sel, next, true);
                     }
                 } else if (actClicked == kActParamTextEdit) {
                     if (const auto* ps = scene.paramSplineDesc(sel)) {
-                        textEditMode_   = TextEditMode::ParamSplineText;
-                        textEditEntity_ = sel;
-                        textEditBuffer_ = ps->text;
+                        textEditMode_      = TextEditMode::ParamSplineText;
+                        textEditEntity_    = sel;
+                        textEditBuffer_    = ps->text;
+                        textEditCaret_     = textEditBuffer_.size();
+                        textEditSelectAll_ = true;
                     }
                 } else if (actClicked >= kActPulleyProfBase && actClicked < kActPulleyProfBase + 5u) {
                     static constexpr const char* kProfs[5] = {"GT2","GT3","GT5","H3M","H5M"};
-                    if (const auto* ps = scene.paramSplineDesc(sel)) {
-                        parametric::ParamSplineDesc next = *ps;
-                        next.pulleyProfile = kProfs[actClicked - kActPulleyProfBase];
-                        scene.setParamSplineDesc(sel, next, true);
-                    }
+                    const char* targetProf = kProfs[actClicked - kActPulleyProfBase];
+                    applySameTypeAttr("Edit Pulley", [&](EntityId tgt) {
+                        if (const auto* ps = scene.paramSplineDesc(tgt)) {
+                            parametric::ParamSplineDesc next = *ps;
+                            next.pulleyProfile = targetProf;
+                            scene.setParamSplineDesc(tgt, next, false);
+                            return true;
+                        }
+                        return false;
+                    });
                 } else if (actClicked >= kActPlantPresetBase && actClicked < kActPlantPresetBase + 16u) {
                     const auto preset = static_cast<plants::PlantPreset>(actClicked - kActPlantPresetBase);
-                    plants::PlantParams next = plants::defaultPlantParams(preset, 0.001);
-                    std::string oldDefName;
-                    if (const auto* old = scene.plantParams(sel)) {
-                        oldDefName          = plants::plantPresetDisplayName(old->preset);
-                        next.seed           = old->seed;
-                        next.growth         = old->growth;
-                        next.dayOfYear      = old->dayOfYear;
-                        next.density        = old->density;
-                        next.twigThickness  = old->twigThickness;
-                        next.creaseAngleDeg = old->creaseAngleDeg;
+                    std::vector<EntityId> targets = selectedSameTypeEntities(scene);
+                    if (targets.empty()) targets.push_back(sel);
+                    if (targets.size() == 1u) {
+                        plants::PlantParams next = plants::defaultPlantParams(preset, 0.001);
+                        std::string oldDefName;
+                        if (const auto* old = scene.plantParams(sel)) {
+                            oldDefName          = plants::plantPresetDisplayName(old->preset);
+                            next.seed           = old->seed;
+                            next.growth         = old->growth;
+                            next.dayOfYear      = old->dayOfYear;
+                            next.density        = old->density;
+                            next.twigThickness  = old->twigThickness;
+                            next.creaseAngleDeg = old->creaseAngleDeg;
+                        }
+                        const std::string curName = scene.names()[scene.toDense(sel)];
+                        const std::string newDefName = plants::plantPresetDisplayName(preset);
+                        const std::string finalName = (!oldDefName.empty() && curName == oldDefName && newDefName != oldDefName)
+                                                          ? newDefName
+                                                          : curName;
+                        scene.setPlantParamsAndNameWithUndo(sel, next, finalName);
+                    } else {
+                        applySameTypeAttr("Edit Plant Preset", [&](EntityId tgt) {
+                            const auto* old = scene.plantParams(tgt);
+                            if (!old) return false;
+                            plants::PlantParams next = plants::defaultPlantParams(preset, 0.001);
+                            const std::string oldDefName = plants::plantPresetDisplayName(old->preset);
+                            next.seed           = old->seed;
+                            next.growth         = old->growth;
+                            next.dayOfYear      = old->dayOfYear;
+                            next.density        = old->density;
+                            next.twigThickness  = old->twigThickness;
+                            next.creaseAngleDeg = old->creaseAngleDeg;
+                            const std::string curName = scene.names()[scene.toDense(tgt)];
+                            const std::string newDefName = plants::plantPresetDisplayName(preset);
+                            if (!oldDefName.empty() && curName == oldDefName && newDefName != oldDefName) {
+                                scene.setName(tgt, newDefName);
+                            }
+                            scene.setPlantParams(tgt, next, false);
+                            return true;
+                        });
                     }
-                    const std::string curName = scene.names()[scene.toDense(sel)];
-                    const std::string newDefName = plants::plantPresetDisplayName(preset);
-                    if (!oldDefName.empty() && curName == oldDefName && newDefName != oldDefName) {
-                        scene.setName(sel, newDefName);
-                    }
-                    scene.setPlantParams(sel, next, true);
                 } else if (actClicked == kActCurvModeBend || actClicked == kActCurvModeGauss || actClicked == kActCurvRetopoTog) {
                     if (auto* ct = scene.curvatureTag(sel)) {
                         const CurvatureTag before = *ct;
@@ -8752,7 +9852,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             return (a >= kActNumEditBase && a < kActNumEditBase + 160u) ||
                    (a >= kActNumScrubBase && a < kActNumScrubBase + 160u) ||
                    (a >= kActHslBarBase && a < kActHslBarBase + 3u) ||
-                   a == kActLightKindCycle || a == kActStockCarPresetCyc || a == kActClnSurfDistCyc;
+                   a == kActLightKindCycle || a == kActStockCarPresetCyc || a == kActClnSurfDistCyc ||
+                   a == kActParamHwTypeCyc || a == kActParamHwSizeCyc || a == kActParamBoltLenCyc;
         };
         if (treeResizing_ || curvesResizing_) {
             desiredCursor_ = gpu::CursorKind::SizeNS;
@@ -8767,7 +9868,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             } else {
                 desiredCursor_ = gpu::CursorKind::TreeLine;
             }
-        } else if (assetDragging_ || uvPanning_ || panelPanning_ || curvesDragKind_ != 0u) {
+        } else if (assetDragging_ || browserMatTagDragging_ || uvPanning_ || panelPanning_ || browserPanning_ || curvesDragKind_ != 0u) {
             desiredCursor_ = gpu::CursorKind::SizeAll;
         } else if (!menuOpen_ && (hoverTreeSeam || hoverTabstripBg || hoverCurvesDivider)) {
             desiredCursor_ = gpu::CursorKind::SizeNS;
@@ -8873,6 +9974,8 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
             } else if (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
                 if (scrubAffectsPivot_) bus.dispatch("transform.setPivot", {{"entity", scrubEntity_}, {"pivot", scrubBeforePivot_}, {"recordUndo", false}});
                 else                    bus.dispatch("transform.setLocal", {{"entity", scrubEntity_}, {"matrix", scrubBeforeLocal_}, {"recordUndo", false}});
+            } else if (!scrubBeforeAttr_.empty()) {
+                restoreAttrSnaps(scene, scrubBeforeAttr_);
             } else {
                 // P1-01: Focus-loss rollback for generic numeric fields & Crease Angle
                 applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
@@ -8919,40 +10022,51 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
             }
         } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
             bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", editSessionBeforeMat_}, {"recordUndo", false}});
+        } else if (!editSessionBeforeAttr_.empty()) {
+            restoreAttrSnaps(scene, editSessionBeforeAttr_);
         } else {
             applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
         }
     }
     editFieldId_              = kNumNone;
     editDirty_                = false;
+    editFieldMixedBlank_      = false;
     editSessionMutated_       = false;
+    editSessionIsCompCoord_   = false;
     editSessionBeforeRoots_.clear();
+    editSessionBeforeAttr_.clear();
     scrubFieldId_             = kNumNone;
     scrubMutated_             = false;
+    scrubIsCompCoord_         = false;
     scrubAccumDip_            = 0.0;
     scrubBeforeRoots_.clear();
+    scrubBeforeAttr_.clear();
     pendingNumScrubField_     = kNumNone;
     suppressNextNumEditClick_ = false;
     editSelectAll_            = false;
     if (enumScrubAct_ != 0u) {
-        if (enumScrubMutated_ && enumScrubEntity_.isValid() && scene.isAlive(enumScrubEntity_)) {
-            if (enumScrubAct_ == kActLightKindCycle) {
-                if (const auto* lp = scene.lightParams(enumScrubEntity_)) {
-                    LightParams next = *lp;
-                    next.kind = (enumScrubStartIdx_ != 0) ? LightKind::Point : LightKind::Directional;
-                    scene.setLightParams(enumScrubEntity_, next, false);
-                }
-            } else if (enumScrubAct_ == kActStockCarPresetCyc) {
-                static constexpr const char* kCarPresets[10] = {
-                    "red", "gold", "blue", "silver", "graphite",
-                    "green", "white", "violet", "beige", "black"
-                };
-                scene.applyStockCarColorPreset(enumScrubEntity_, kCarPresets[std::clamp(enumScrubStartIdx_, 0, 9)], false);
-            } else if (enumScrubAct_ == kActClnSurfDistCyc) {
-                if (const auto* cp = scene.clonerParams(enumScrubEntity_)) {
-                    ClonerParams next = *cp;
-                    next.surfaceDistribution = static_cast<u8>(std::clamp(enumScrubStartIdx_, 0, 3));
-                    scene.setClonerParams(enumScrubEntity_, next, false);
+        if (enumScrubMutated_) {
+            if (!enumScrubBeforeAttr_.empty()) {
+                restoreAttrSnaps(scene, enumScrubBeforeAttr_);
+            } else if (enumScrubEntity_.isValid() && scene.isAlive(enumScrubEntity_)) {
+                if (enumScrubAct_ == kActLightKindCycle) {
+                    if (const auto* lp = scene.lightParams(enumScrubEntity_)) {
+                        LightParams next = *lp;
+                        next.kind = (enumScrubStartIdx_ != 0) ? LightKind::Point : LightKind::Directional;
+                        scene.setLightParams(enumScrubEntity_, next, false);
+                    }
+                } else if (enumScrubAct_ == kActStockCarPresetCyc) {
+                    static constexpr const char* kCarPresets[10] = {
+                        "red", "gold", "blue", "silver", "graphite",
+                        "green", "white", "violet", "beige", "black"
+                    };
+                    scene.applyStockCarColorPreset(enumScrubEntity_, kCarPresets[std::clamp(enumScrubStartIdx_, 0, 9)], false);
+                } else if (enumScrubAct_ == kActClnSurfDistCyc) {
+                    if (const auto* cp = scene.clonerParams(enumScrubEntity_)) {
+                        ClonerParams next = *cp;
+                        next.surfaceDistribution = static_cast<u8>(std::clamp(enumScrubStartIdx_, 0, 3));
+                        scene.setClonerParams(enumScrubEntity_, next, false);
+                    }
                 }
             }
         }
@@ -8960,6 +10074,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     }
     enumScrubMutated_      = false;
     enumScrubAccumDip_     = 0.0;
+    enumScrubBeforeAttr_.clear();
     suppressNextEnumClick_ = false;
     if (hslBarDragging_ >= 0) {
         if (!matAutoSplitActive_ && activeMaterial_ < scene.materials().size()) {
@@ -8968,9 +10083,22 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         hslBarDragging_ = -1;
     }
     if (browserMarqueeActive_) {
-        scene.setSelection(browserMarqueePrevSel_);
+        scene.setSelectionWithPrimary(browserMarqueePrevSel_, browserMarqueePrevPrimary_);
+        selectedTagKind_      = browserMarqueePrevTagKind_;
+        selectedTagOwner_     = browserMarqueePrevTagOwner_;
+        selectedTagChipIdx_   = browserMarqueePrevTagChip_;
         browserMarqueeActive_ = false;
         browserMarqueePrevSel_.clear();
+    }
+    if (treePainting_) {
+        for (const auto& [eid, origVal] : treePaintOriginals_) {
+            if (!scene.isAlive(eid)) continue;
+            if (treePaintIsEnable_) scene.setEnabled(eid, origVal);
+            else                    scene.setVisible(eid, origVal);
+        }
+        treePainting_ = false;
+        treePaintSeen_.clear();
+        treePaintOriginals_.clear();
     }
     // P1-11: Focus-loss shares exact Escape rollback for Curves drag and UV drag!
     if (curvesDragKind_ != 0u) {
@@ -8990,20 +10118,24 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         }
         uvDraggingIsland_ = false;
     }
-    treeResizing_         = false;
-    treeResizeMoved_      = false;
-    curvesResizing_       = false;
-    panelPanning_         = false;
-    treePainting_         = false;
-    timelineDragging_     = false;
-    uvPanning_            = false;
-    browserDragging_      = false;
-    browserDragEntity_    = EntityId::invalid();
-    assetDragging_        = false;
-    assetDragKind_        = DragAssetKind::None;
-    assetDragTexAssetIdx_ = kInvalidU32;
-    camBtnPressed_        = false;
-    camBtnDragged_        = false;
+    treeResizing_          = false;
+    treeResizeMoved_       = false;
+    curvesResizing_        = false;
+    panelPanning_          = false;
+    browserPanning_        = false;
+    treePainting_          = false;
+    timelineDragging_      = false;
+    uvPanning_             = false;
+    browserDragging_       = false;
+    browserDragEntity_     = EntityId::invalid();
+    browserDragRoots_.clear();
+    browserMatTagDragging_ = false;
+    browserMatTagDragSrc_  = EntityId::invalid();
+    assetDragging_         = false;
+    assetDragKind_         = DragAssetKind::None;
+    assetDragTexAssetIdx_  = kInvalidU32;
+    camBtnPressed_         = false;
+    camBtnDragged_         = false;
     closeContextMenu();
 }
 
@@ -9257,71 +10389,40 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                     uiRenderer.pushLine(b, c, ur, 1.0f, col);
                     uiRenderer.pushLine(c, a, ur, 1.0f, col);
                 }
+                // Inspection-only UV Viewer (cursor-anchored wheel zoom, LMB/MMB/RMB pan, F/Z/0/double-click fit!)
                 if (insideRect(input.mouseX, input.mouseY, ur)) {
-                    if (std::abs(input.wheelDelta) > 1e-4f) uvZoom_ = std::clamp(uvZoom_ * (input.wheelDelta > 0 ? 1.15f : 0.87f), 0.25f, 16.0f);
-                    if (input.middleJustPressed || input.rightDown) uvPanning_ = true;
-                    if (input.leftJustPressed && !uvDraggingIsland_) {
-                        const Vec2f mUv = pxToUv(input.mouseX, input.mouseY);
-                        const auto islands = uv_tools::computeUvIslands(cm);
-                        const u32 hitIsl = uv_tools::pickUvIsland(cm, islands, mUv);
-                        if (hitIsl < islands.size() && !islands[hitIsl].vertices.empty()) {
-                            uvSelectedIsland_ = hitIsl; uvSelectedMeshIdx_ = meshIdx;
-                            uvDraggingIsland_ = true;
-                            uvDragOp_         = input.shiftDown ? 1u : (input.ctrlDown ? 2u : 0u);
-                            uvDragStartUv_    = mUv;
-                            uvDragCentroidUv_ = islands[hitIsl].centroid;
-                            uvDragVerts_      = islands[hitIsl].vertices;
-                            uvDragBeforeUvs_.resize(uvDragVerts_.size());
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) uvDragBeforeUvs_[k] = cm.uvs[uvDragVerts_[k]];
-                            uvBeforeMeshSnapshot_ = cm; hasUvBeforeSnapshot_ = true;
-                        }
+                    if (std::abs(input.wheelDelta) > 1e-4f) {
+                        const f32 oldZoom = uvZoom_;
+                        const f32 newZoom = std::clamp(uvZoom_ * (input.wheelDelta > 0 ? 1.15f : 0.87f), 0.25f, 32.0f);
+                        const f32 ratio   = newZoom / std::max(oldZoom, 1e-4f);
+                        const f32 mxRel   = input.mouseX - ((ur.x + ur.z) * 0.5f + uvPan_.x);
+                        const f32 myRel   = input.mouseY - ((ur.y + ur.w) * 0.5f + uvPan_.y);
+                        uvPan_.x -= mxRel * (ratio - 1.0f);
+                        uvPan_.y -= myRel * (ratio - 1.0f);
+                        uvZoom_ = newZoom;
+                    }
+                    if (input.leftDoubleClicked) {
+                        uvPan_  = {0.0f, 0.0f};
+                        uvZoom_ = 1.0f;
+                    } else if (input.leftJustPressed || input.middleJustPressed || input.rightDown) {
+                        uvPanning_ = true;
                     }
                 }
-                if (uvPanning_) {
-                    if (input.middleDown || input.rightDown) { uvPan_.x += input.mouseDeltaX; uvPan_.y += input.mouseDeltaY; }
-                    else uvPanning_ = false;
+                if (input.keyPressed == 'F' || input.keyPressed == 'Z' || input.keyPressed == '0') {
+                    uvPan_  = {0.0f, 0.0f};
+                    uvZoom_ = 1.0f;
                 }
-                if (uvDraggingIsland_ && uvSelectedMeshIdx_ == meshIdx) {
-                    if (input.keyPressed == VK_ESCAPE || input.focusLost) {
-                        for (size_t k = 0; k < uvDragVerts_.size() && k < uvDragBeforeUvs_.size(); ++k) {
-                            if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k];
-                        }
-                        uvDraggingIsland_ = false;
-                    } else if (input.leftDown) {
-                        const Vec2f curUv = pxToUv(input.mouseX, input.mouseY);
-                        if (uvDragOp_ == 1u) {
-                            const Vec2f a0 = uvDragStartUv_ - uvDragCentroidUv_;
-                            const Vec2f a1 = curUv - uvDragCentroidUv_;
-                            const f32 ang = std::atan2(a1.y, a1.x) - std::atan2(a0.y, a0.x);
-                            const f32 cs = std::cos(ang), sn = std::sin(ang);
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                                if (uvDragVerts_[k] >= cm.uvs.size()) continue;
-                                const Vec2f r = uvDragBeforeUvs_[k] - uvDragCentroidUv_;
-                                cm.uvs[uvDragVerts_[k]] = {uvDragCentroidUv_.x + r.x * cs - r.y * sn,
-                                                           uvDragCentroidUv_.y + r.x * sn + r.y * cs};
-                            }
-                        } else if (uvDragOp_ == 2u) {
-                            const f32 d0 = std::max(std::hypot(uvDragStartUv_.x - uvDragCentroidUv_.x, uvDragStartUv_.y - uvDragCentroidUv_.y), 0.02f);
-                            const f32 d1 = std::max(std::hypot(curUv.x - uvDragCentroidUv_.x, curUv.y - uvDragCentroidUv_.y), 0.005f);
-                            const f32 sf = std::clamp(d1 / d0, 0.05f, 20.0f);
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                                if (uvDragVerts_[k] >= cm.uvs.size()) continue;
-                                cm.uvs[uvDragVerts_[k]] = uvDragCentroidUv_ + (uvDragBeforeUvs_[k] - uvDragCentroidUv_) * sf;
-                            }
-                        } else {
-                            const Vec2f dUv = curUv - uvDragStartUv_;
-                            for (size_t k = 0; k < uvDragVerts_.size(); ++k) {
-                                if (uvDragVerts_[k] < cm.uvs.size()) cm.uvs[uvDragVerts_[k]] = uvDragBeforeUvs_[k] + dUv;
-                            }
-                        }
+                if (uvPanning_) {
+                    if (input.leftDown || input.middleDown || input.rightDown) {
+                        uvPan_.x += input.mouseDeltaX;
+                        uvPan_.y += input.mouseDeltaY;
                     } else {
-                        uvDraggingIsland_ = false; lastUvEditedMeshIdx_ = meshIdx;
-                        hostEvent = EditorHostEvent::UvMeshEdited;
+                        uvPanning_ = false;
                     }
                 }
             }
         }
-        desiredStandaloneCursor_ = (uvPanning_ || uvDraggingIsland_) ? gpu::CursorKind::SizeAll : gpu::CursorKind::Hand;
+        desiredStandaloneCursor_ = uvPanning_ ? gpu::CursorKind::SizeAll : gpu::CursorKind::Hand;
     } else {
         const u32 stHov = yoga.hoveredAction();
         desiredStandaloneCursor_ = (kind == StandaloneToolKind::Doc && editingDoc_) ? gpu::CursorKind::IBeam
@@ -9421,7 +10522,7 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
     return hostEvent;
 }
 
-bool EditorUi::deleteSelectedTag(SceneStore& scene) {
+bool EditorUi::deleteSelectedTag(SceneStore& scene, EditorHostEvent* outHostEvent) {
     if (selectedTagKind_ == SelectedTagKind::None || !selectedTagOwner_.isValid() || !scene.isAlive(selectedTagOwner_)) {
         return false;
     }
@@ -9429,6 +10530,22 @@ bool EditorUi::deleteSelectedTag(SceneStore& scene) {
     const Guid128 ownerGuid = scene.guids()[scene.toDense(owner)];
     // P1-02: Route UI tag deletion through unified chronological Undo/Redo!
     switch (selectedTagKind_) {
+    case SelectedTagKind::Material: {
+        const u32 chipIdx = selectedTagChipIdx_;
+        const bool ok = scene.removeEntityMaterialTagWithUndo(owner, chipIdx);
+        selectedTagKind_    = SelectedTagKind::None;
+        selectedTagOwner_   = EntityId::invalid();
+        selectedTagChipIdx_ = 0u;
+        return ok;
+    }
+    case SelectedTagKind::Uv: {
+        pendingUvClearEntity_ = owner;
+        selectedTagKind_      = SelectedTagKind::None;
+        selectedTagOwner_     = EntityId::invalid();
+        selectedTagChipIdx_   = 0u;
+        if (outHostEvent) *outHostEvent = EditorHostEvent::ClearEntityUvTag;
+        return true;
+    }
     case SelectedTagKind::QuadPatch: {
         const auto* qt = scene.quadPatchTag(owner);
         if (!qt) return false;
