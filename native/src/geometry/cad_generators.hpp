@@ -11,13 +11,13 @@
 namespace frame::cad {
 
 struct ExtrudeParams {
-    f64   depth              = 0.8;   // Extrusion height along profile normal (or explicit axis)
-    f64   bevelSize          = 0.06;  // Legacy symmetric cap bevel size (used when start/end bevel < 0)
+    f64   depth              = 0.01;  // Extrusion height (10 mm default matching canonical HTML)
+    f64   bevelSize          = 0.0;   // Legacy symmetric cap bevel size (used when start/end bevel < 0)
     u32   bevelSegments      = 2;     // 1 = flat chamfer, >=2 = rounded quarter-arc fillet
     f64   startBevelSize     = -1.0;  // Independent start fillet (< 0 falls back to bevelSize)
     f64   endBevelSize       = -1.0;  // Independent end fillet (< 0 falls back to bevelSize)
-    bool  startBevelRound    = true;  // false = flat chamfer (1 seg), true = rounded quarter-arc
-    bool  endBevelRound      = true;
+    bool  startBevelRound    = false; // false = flat chamfer (1 seg), true = rounded quarter-arc
+    bool  endBevelRound      = false;
     bool  hasCustomDir       = false; // Override best-fit profile normal with explicit direction
     Vec3d customDir{0.0, 0.0, 1.0};
     bool  capStart           = true;

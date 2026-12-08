@@ -7,6 +7,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace frame::parametric {
 
@@ -118,5 +119,12 @@ SplineAuthoringBlob paramSplineToSplineBlob(const ParamSplineDesc& desc, f64 sce
 
 bool isParamSolidType(SplineShapeType t);
 bool isParamSplineType(SplineShapeType t);
+
+// Authoritative DIN/ISO hardware catalogue (matches index.html FrameSpline.K().catalogue())
+std::vector<std::string> hardwareTypesForShape(SplineShapeType shape);
+std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string_view type);
+std::vector<f64>         boltLengthsMmForTypeSize(std::string_view type, std::string_view size);
+void                     clampHardwareToCatalogue(ParamSolidDesc& desc);
+std::string              hardwareAutoName(const ParamSolidDesc& desc);
 
 } // namespace frame::parametric

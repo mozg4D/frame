@@ -304,14 +304,17 @@ public:
                              f32 visibleSurfaceDepth = -1.0f,
                              bool checkSnapOcclusion = true);
 
-    // Returns true if geometry changed; fills `outBeforeMesh` & `outAutoWeldedVert` for Undo commit & GPU re-upload!
+    // Returns true if geometry changed; fills `outBeforeMesh`, `outAutoWeldedVert`, `outBeforeSel`, and `outNeedGpuRebuild`!
     bool endComponentDrag(CanonicalMesh& mesh,
                           mesh_edit::ComponentSelection& sel,
                           mesh_edit::EditMode mode,
                           CanonicalMesh& outBeforeMesh,
-                          u32* outAutoWeldedVert = nullptr);
+                          u32* outAutoWeldedVert = nullptr,
+                          mesh_edit::ComponentSelection* outBeforeSel = nullptr,
+                          bool* outNeedGpuRebuild = nullptr);
 
-    void cancelComponentDrag(CanonicalMesh& mesh);
+    void cancelComponentDrag(CanonicalMesh& mesh,
+                             mesh_edit::ComponentSelection* sel = nullptr);
 
     // Interactive Spline-cage drag lifecycle (vertices, segments & Bezier handles + single-vertex Auto-Weld!)
     bool beginSplineDrag(const SceneStore& scene,
@@ -502,6 +505,8 @@ private:
     std::vector<Vec3f>              compStartPositions_;
     std::vector<u32>                compAffectedLogVerts_;
     std::vector<u32>                compDirectVertIndices_;
+    std::vector<std::pair<u32, u32>> compExtrudeEdgeAliasPairs_;
+    bool                            compVertexGroupMutated_ = false;
     std::unordered_set<u32>         compExcludedVerts_;
     std::vector<f32>                compSoftWeights_;
     bool                            compUseSoftSel_      = false;

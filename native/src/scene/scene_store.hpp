@@ -173,10 +173,10 @@ enum class ClonerMode : u8 {
 struct ClonerParams {
     ClonerMode mode                = ClonerMode::Grid;
     u32        countX              = 3;
-    u32        countY              = 1;
+    u32        countY              = 3;
     u32        countZ              = 3;
-    Vec3d      spacing{2.0, 2.0, 2.0};
-    f64        radius              = 3.0;
+    Vec3d      spacing{0.1, 0.1, 0.1};   // 100 mm default matching canonical HTML
+    f64        radius              = 0.1;// 100 mm default matching canonical HTML
     f64        startAngleDeg       = 0.0;
     f64        endAngleDeg         = 360.0;
     bool       alignToCircle       = true;
@@ -191,6 +191,9 @@ struct ClonerParams {
     f64        splineStep          = 0.1;  // Spline target step spacing (scene units; 100mm default)
     f64        splineOffset        = 0.0;  // Spline target start offset (scene units)
     bool       splineAlignTangent  = false;// Spline target align: false=parallel, true=tangent
+    u32        radialOrObjectCount = 0;    // When >0, Radial/Object count independent of Grid countX (UI/HTML default 5)
+
+    u32 effectiveRadialOrObjectCount() const { return radialOrObjectCount > 0u ? radialOrObjectCount : countX; }
 };
 
 enum class LightKind : u8 {
@@ -201,8 +204,8 @@ enum class LightKind : u8 {
 struct LightParams {
     LightKind kind         = LightKind::Directional;
     Vec3f     color{1.0f, 0.97f, 0.93f};
-    f32       intensity    = 2.5f;
-    f32       radius       = 0.45f; // Soft shadow angular/sphere radius
+    f32       intensity    = 1.0f;  // 100% matching canonical HTML
+    f32       radius       = 30.0f; // 30° angular size matching canonical HTML
     bool      showHelper   = true;  // Dual Light visibility: independent 3D helper vs kEntityEnabled illumination
     f32       temperatureK = 6500.0f;
 };
@@ -582,6 +585,7 @@ public:
     void setSelected(EntityId id, bool selected);
     void toggleSelected(EntityId id);
     void setSelection(std::span<const EntityId> ids);
+    void setSelectionWithPrimary(std::span<const EntityId> ids, EntityId primary);
     void setHovered(EntityId id);
     void clearSelection();
     void selectSingle(EntityId id);
@@ -590,7 +594,12 @@ public:
     bool setNameWithUndo(EntityId id, std::string name);
     bool setVisibleWithUndo(EntityId id, bool visible);
     bool setEnabledWithUndo(EntityId id, bool enabled);
+    bool setVisibleBatchWithUndo(std::span<const std::pair<EntityId, bool>> changes);
+    bool setEnabledBatchWithUndo(std::span<const std::pair<EntityId, bool>> changes);
     bool setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId);
+    bool removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex);
+    bool transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, EntityId dstId, bool copyMode);
+    bool setPlantParamsAndNameWithUndo(EntityId id, const plants::PlantParams& p, std::string newName);
 
     // Generator, Spline, CAD, Hardware, Plant, Camera, Target & Tag accessors/mutators
     const InstanceParams*              instanceParams(EntityId id) const;
@@ -767,8 +776,14 @@ public:
     std::vector<EntityId> childrenOf(EntityId id) const;
     std::vector<EntityId> subtreeOf(EntityId root) const;
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
+    bool                  isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const;
     bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true, bool recordUndo = true);
     bool                  reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bool placeAfter, bool recordUndo = true);
+    // Multi-root Objects Browser DnD (dropZone: -1=before target, 0=first child of target, +1=after target, 2=last root)
+    bool                  reparentOrReorderRootsWithUndo(std::span<const EntityId> rootIds,
+                                                         EntityId target,
+                                                         int dropZone,
+                                                         bool copyMode = false);
     i32                   siblingOrderOf(EntityId id) const;
     bool                  hasCustomSiblingOrder() const { return hasCustomSiblingOrder_; }
     std::vector<Guid128>  orderedGuids() const;

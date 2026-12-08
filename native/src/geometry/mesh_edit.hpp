@@ -128,7 +128,8 @@ void recomputeCreaseNormalsPreservingUvs(CanonicalMesh& mesh);
 // remaps surviving UV corners & K.faces masks, returns destination logical vertex ID (or kInvalidU32 if no weld).
 u32 autoWeldSingleVertex(CanonicalMesh& mesh,
                          u32 movedLogicalVert,
-                         f32 weldToleranceLocal = -1.0f);
+                         f32 weldToleranceLocal = -1.0f,
+                         std::span<const u32> movedAliasIndices = {});
 
 // Deletes selected faces (or faces incident to selected edges/vertices), compacts orphaned vertices,
 // preserves UVs & per-triangle material masks. Returns number of deleted triangles.
@@ -142,13 +143,18 @@ u32 deleteSelectedComponents(CanonicalMesh& mesh,
 u32 extrudeSelectedFaces(CanonicalMesh& mesh,
                          ComponentSelection& sel,
                          f32 distance = 0.25f,
-                         const Vec3f* customOffsetLocal = nullptr);
+                         const Vec3f* customOffsetLocal = nullptr,
+                         bool deferWeldNormals = false,
+                         std::vector<u32>* outDirectVerts = nullptr);
 
 // Extrudes selected logical edges by `offsetLocal`, creating 1 quad (2 tris) per edge
 // and updating `sel.edges` to the new frontier edges. Returns number of newly created triangles.
 u32 extrudeSelectedEdges(CanonicalMesh& mesh,
                          ComponentSelection& sel,
-                         Vec3f offsetLocal);
+                         Vec3f offsetLocal,
+                         bool deferWeldNormals = false,
+                         std::vector<u32>* outDirectVerts = nullptr,
+                         std::vector<std::pair<u32, u32>>* outFrontierAliasPairs = nullptr);
 
 struct ConnectSource {
     const CanonicalMesh* mesh = nullptr;
@@ -160,29 +166,41 @@ struct ConnectSource {
 // authored UVs, and remapped per-triangle K.faces material palettes.
 bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMesh);
 
-// Returns true if the canonical mesh has at least one open boundary edge (exactly 1 incident triangle).
+// Returns true if the canonical mesh has at least one simple closed boundary loop (matching HTML availability).
 bool hasBoundaryHole(const CanonicalMesh& mesh);
+
+// Finds the simple closed boundary loop containing `boundaryEdge` (rejects branched components; when `validateCap` is true also rejects already-covered caps).
+bool findSimpleBoundaryLoop(const CanonicalMesh& mesh,
+                            const LogicalMeshTopology& topo,
+                            EdgeKey boundaryEdge,
+                            std::vector<u32>& outLoop,
+                            bool validateCap = true);
 
 // =============================================================================
 // Advanced Frame Core Polygon Tools (Close Hole, Bridge, Loop, Island, Soft Selection, Line Cut, Insert, K.faces Paint)
 // =============================================================================
 
-// Walks closed boundary loop containing `boundaryEdge`, caps with best-fit 2D ear-clipping. Returns added triangles.
+// Walks closed boundary loop containing `boundaryEdge`, caps with exact 2D ear-clipping. Returns added triangles.
 u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge);
 
-// Connects two boundary edges with a clean non-twisted quad (2 tris), preserving UVs & K.faces. Returns added triangles.
+// Connects two boundary edges with a clean non-overlapping quad (2 tris) or adjoining tri, preserving UVs & K.faces. Returns added triangles.
 u32 bridgeEdges(CanonicalMesh& mesh, EdgeKey edgeA, EdgeKey edgeB);
 
-// Walks continuous edge loop starting from `seedEdge` across valence-4/smooth-angle vertices.
+// Bridges two equal-length boundary edge chains (2 or more selected boundary edges). Returns added triangles.
+u32 bridgeEdgeChains(CanonicalMesh& mesh, std::span<const EdgeKey> selectedEdges);
+
+// Walks continuous edge loop starting from `seedEdge` matching canonical HTML angle/length rules (sorted).
 std::vector<EdgeKey> selectEdgeLoop(const CanonicalMesh& mesh, const LogicalMeshTopology& topo, EdgeKey seedEdge);
 
-// Returns all triangle indices in the edge-connected component containing `seedTri`.
+// Returns all triangle indices in the vertex-connected component containing `seedTri`.
 std::vector<u32> selectConnectedIsland(const CanonicalMesh& mesh, const LogicalMeshTopology& topo, u32 seedTri);
 
 // Geodesic Dijkstra soft selection weights [0..1] per logical vertex within `radius` of `seedLogicalVerts`.
+// When `ownerWorld` is provided, geodesic distances are measured in world units (matching canonical HTML).
 std::vector<f32> computeSoftSelectionWeights(const LogicalMeshTopology& topo,
                                              std::span<const u32> seedLogicalVerts,
-                                             f32 radius);
+                                             f32 radius,
+                                             const Mat4d* ownerWorld = nullptr);
 
 // Applies weighted affine delta per logical vertex (Soft Selection sculpting!).
 void applySoftLogicalVertexDelta(CanonicalMesh& mesh,
@@ -215,13 +233,19 @@ struct CutPlaneSegment {
     Vec3f viewDirLocal{0.0f, 0.0f, -1.0f};
     bool  perspective = true;
     Vec3f eyeLocal{};
+    bool  hasStartPt = false;
+    Vec3f startPtLocal{};
+    bool  hasEndPt   = false;
+    Vec3f endPtLocal{};
 };
 
-// Cuts mesh with one or more view-projected cutting plane segments (BUG-P040), preserving shared edges & UVs/K.faces.
+// Cuts mesh with one or more view-projected cutting plane segments, propagating shared edge splits into
+// hidden/unselected neighbors to preserve watertight topology & UVs/K.faces.
 u32 meshLineCutPlanes(CanonicalMesh& mesh,
                       std::span<const CutPlaneSegment> segments,
                       bool visibleOnly = false,
-                      std::span<const u32> allowedFaces = {});
+                      std::span<const u32> allowedFaces = {},
+                      std::span<const EdgeKey> allowedEdges = {});
 
 // Multi-segment polyline Mesh Line Cut: splits intersected triangles & propagates shared edge splits cleanly.
 // When `visibleOnly` is true, only camera-facing triangles (`dot(normal, viewDirLocal) < 0`) are cut.

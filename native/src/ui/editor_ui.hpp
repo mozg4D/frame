@@ -122,6 +122,8 @@ enum class EditorHostEvent : u32 {
     ApplyMeshCreaseAngle,
     ApplySoftSelRadius,
     UvMeshEdited,
+    ClearEntityUvTag,
+    ApplyComponentCoordDelta,
     SetModeSolid,
     SetModeWire,
     SetModeSolidIsoparms,
@@ -287,15 +289,19 @@ struct EditorUiState {
     bool                       sceneControlWindowOpen = false;
     bool                       uvProjectionMode = false;
     bool                       softSelection       = false;
-    f32                        softSelRadius       = 0.5f;
+    f32                        softSelRadius       = 0.1f;
     bool                       meshLineCutActive      = false;
     bool                       meshLineCutVisibleOnly = true;
+    bool                       meshBridgeActive       = false;
+    bool                       meshCloseHoleActive    = false;
+    bool                       meshLoopSelectActive   = false;
     bool                       splineDrawActive    = false;
     bool                       splineLineCutActive = false;
     bool                       isolated            = false;
     u32                        envMode             = 0;
     bool                       lookThroughCamera   = false;
     f32                        selectedCreaseDeg   = 44.0f;
+    bool                       selectedCreaseMixed = false;
     u32                        selectedCompCnt   = 0;
     f32                        smoothedFps     = 60.0f;
     f32                        osDpiScale      = 1.0f;
@@ -469,6 +475,7 @@ public:
         return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 || enumScrubAct_ != 0u ||
                hslBarDragging_ >= 0 || treeResizing_ || curvesResizing_ || curvesDragKind_ != 0u ||
                treePainting_ || timelineDragging_ || browserDragging_ || browserMarqueeActive_ ||
+               browserMatTagDragging_ || browserPanning_ ||
                assetDragging_ || uvDraggingIsland_ || panelPanning_ ||
                editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
     }
@@ -492,8 +499,8 @@ public:
         return yoga.wantsMouse() || scrubFieldId_ != 0 || pendingNumScrubField_ != 0 ||
                enumScrubAct_ != 0u || hslBarDragging_ >= 0 ||
                treeResizing_ || curvesResizing_ || curvesDragKind_ != 0 || treePainting_ ||
-               timelineDragging_ || panelPanning_ ||
-               browserDragging_ || browserMarqueeActive_ || assetDragging_ || menuOpen_ ||
+               timelineDragging_ || panelPanning_ || browserPanning_ ||
+               browserDragging_ || browserMatTagDragging_ || browserMarqueeActive_ || assetDragging_ || menuOpen_ ||
                showSceneControl_ || showHelp_ || showDoc_;
     }
 
@@ -551,7 +558,37 @@ public:
         selectedTagOwner_ = owner;
         activeTab_        = PanelTab::Attributes;
     }
-    bool        deleteSelectedTag(SceneStore& scene);
+    bool        deleteSelectedTag(SceneStore& scene, EditorHostEvent* outHostEvent = nullptr);
+    bool        consumeBrowserClearedComponents() {
+        const bool v = browserClearedComponents_;
+        browserClearedComponents_ = false;
+        return v;
+    }
+    EntityId    pendingUvClearEntity() const { return pendingUvClearEntity_; }
+    bool        consumePendingCompCoordDelta(Mat4d& outWorldDelta,
+                                             bool& outUseStretch,
+                                             Vec3d& outStretchAxis,
+                                             f64& outStretchRatio,
+                                             Vec3d& outStretchPivot,
+                                             bool& outRecordUndo,
+                                             bool& outIsRevert,
+                                             bool& outIsLive) {
+        if (!hasPendingCompCoordDelta_) return false;
+        hasPendingCompCoordDelta_ = false;
+        outWorldDelta   = pendingCompDelta_;
+        outUseStretch   = pendingCompUseStretch_;
+        outStretchAxis  = pendingCompStretchAxis_;
+        outStretchRatio = pendingCompStretchRatio_;
+        outStretchPivot = pendingCompStretchPivot_;
+        outRecordUndo   = pendingCompRecordUndo_;
+        outIsRevert     = pendingCompIsRevert_;
+        outIsLive       = pendingCompIsLive_;
+        return true;
+    }
+    f32         panelScrollDip() const { return panelScrollDip_; }
+    bool        isEditFieldBlankMultiple() const { return editFieldMixedBlank_; }
+    u32         selectedTagChipIndex() const { return selectedTagChipIdx_; }
+    bool        hasSelectedTag() const { return selectedTagKind_ != SelectedTagKind::None; }
     u32         lastUvEditedMeshIndex() const { return lastUvEditedMeshIdx_; }
     bool        takeUvBeforeSnapshot(CanonicalMesh& outBefore);
     DisplayUnit displayUnit() const { return displayUnit_; }
@@ -620,6 +657,7 @@ public:
         kLightTemp     = 127,
         kClnSplineStep = 128,
         kClnSplineOffset = 129,
+        kClnCount      = 130,
     };
 
     static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatSssRad; }
@@ -750,6 +788,13 @@ private:
     bool panelPanning_         = false;
     f32  panelPanStartY_       = 0.0f;
     f32  panelPanStartScroll_  = 0.0f;
+    bool browserPanning_       = false;
+    f32  browserPanStartY_     = 0.0f;
+    f64  browserPanStartScroll_ = 0.0;
+    f32  lastPanelMaxScrollDip_   = 0.0f;
+    f32  lastMatListMaxScrollDip_ = 4000.0f;
+    f32  lastTexGridMaxScrollDip_ = 4000.0f;
+    EntityId lastAttrPanelEntity_ = EntityId::invalid();
 
     // Tree cache & Fold-All state
     bool                    treeAllFolded_    = false;
@@ -760,20 +805,27 @@ private:
     std::vector<BrowserRow> treeRows_;
     std::unordered_set<u32> collapsedEntityRaw_;
 
-    // Tree Show/Enable drag-painting state
+    // Tree Show/Enable drag-painting state (live preview during drag, 1 Undo on release, Escape reverts!)
     bool treePainting_       = false;
     bool treePaintIsEnable_  = false;
     bool treePaintVal_       = true;
     std::unordered_set<u32> treePaintSeen_;
+    std::vector<std::pair<EntityId, bool>> treePaintOriginals_;
+    f32  lastVisColX0_       = 0.0f;
+    f32  lastVisColX1_       = 0.0f;
+    f32  lastEnColX0_        = 0.0f;
+    f32  lastEnColX1_        = 0.0f;
 
-    // Objects Browser drag-and-drop reparenting / reference-drop state
+    // Objects Browser drag-and-drop reparenting / reference-drop / material-tag-drag state
     bool     browserDragging_    = false;
     EntityId browserDragEntity_  = EntityId::invalid();
+    std::vector<EntityId> browserDragRoots_;
     f32      browserDragStartX_  = 0.0f;
     f32      browserDragStartY_  = 0.0f;
     u32      browserDropRowOff_  = kInvalidU32;
     int      browserDropZone_    = 0; // -1=before sibling, 0=reparent into child, +1=after sibling
     bool     browserDropToRoot_  = false;
+    bool     browserDragAutoScrollSuppressed_ = false;
     u32      browserAnchorRow_   = kInvalidU32; // For Shift-range selection in Objects Browser!
     Vec4f    lastBrowserRect_{};
     Vec4f    lastPanelsRect_{};
@@ -784,11 +836,25 @@ private:
     Vec4f    lastTextEditRect_{};
     Vec4f    lastRefDropRect_{};
     EntityId lastRefDropOwner_ = EntityId::invalid();
+    bool     refDropFocused_   = false;
     std::vector<std::pair<u32, Vec4f>> lastVisibleRowRects_;
+    std::vector<std::pair<u32, Vec4f>> lastVisibleRowNameRects_;
+    bool     browserClearedComponents_ = false;
+    EntityId pendingUvClearEntity_     = EntityId::invalid();
 
     // Selected tag in Objects Browser (shows tag attributes or opens Material Editor)
-    SelectedTagKind selectedTagKind_  = SelectedTagKind::None;
-    EntityId        selectedTagOwner_ = EntityId::invalid();
+    SelectedTagKind selectedTagKind_    = SelectedTagKind::None;
+    EntityId        selectedTagOwner_   = EntityId::invalid();
+    u32             selectedTagChipIdx_ = 0u;
+    u32             selectedTagMatId_   = kInvalidU32;
+
+    // Material tag chip drag-and-drop between Objects Browser rows (move or Ctrl+copy!)
+    bool     browserMatTagDragging_    = false;
+    EntityId browserMatTagDragSrc_     = EntityId::invalid();
+    u32      browserMatTagDragChipIdx_ = 0u;
+    u32      browserMatTagDragMatId_   = kInvalidU32;
+    f32      browserMatTagDragStartX_  = 0.0f;
+    f32      browserMatTagDragStartY_  = 0.0f;
 
     // Dragging a Material / Texture / Curvature shader onto Browser, Material Slot, or Viewport!
     DragAssetKind         assetDragKind_    = DragAssetKind::None;
@@ -808,7 +874,12 @@ private:
     f32                   browserMarqueeStartY_  = 0.0f;
     bool                  browserMarqueeAdd_     = false;
     bool                  browserMarqueeToggle_  = false;
+    bool                  browserMarqueeAutoScrollSuppressed_ = false;
     std::vector<EntityId> browserMarqueePrevSel_;
+    EntityId              browserMarqueePrevPrimary_ = EntityId::invalid();
+    SelectedTagKind       browserMarqueePrevTagKind_ = SelectedTagKind::None;
+    EntityId              browserMarqueePrevTagOwner_ = EntityId::invalid();
+    u32                   browserMarqueePrevTagChip_ = 0u;
 
     // Material Auto-Split live transaction state (clean Escape rollback + deduplicating rejoin on commit!)
     bool                                  matAutoSplitActive_ = false;
@@ -854,9 +925,11 @@ private:
     f64         toastExpireSec_ = 0.0;
 
     // Inline text editing state (Entity Rename, Material Rename, Param Text)
-    TextEditMode textEditMode_   = TextEditMode::None;
-    EntityId     textEditEntity_ = EntityId::invalid();
+    TextEditMode textEditMode_      = TextEditMode::None;
+    EntityId     textEditEntity_    = EntityId::invalid();
     std::string  textEditBuffer_;
+    size_t       textEditCaret_     = 0;
+    bool         textEditSelectAll_ = false;
 
     // Display units (default Millimeters matching Frame HTML!)
     DisplayUnit displayUnit_ = DisplayUnit::Millimeters;
@@ -926,7 +999,54 @@ private:
     f32  pendingCreaseDeg_        = 44.0f;
     f32  pendingCreaseBeforeDeg_  = 44.0f;
     bool pendingCreaseRecordUndo_ = true;
-    f32  pendingSoftSelRadius_    = 0.5f;
+    f32  pendingSoftSelRadius_    = 0.1f;
+
+    // Component-mode #hud coordinate edit delta communicated to host
+    bool  hasPendingCompCoordDelta_ = false;
+    Mat4d pendingCompDelta_         = Mat4d::identity();
+    bool  pendingCompUseStretch_    = false;
+    Vec3d pendingCompStretchAxis_{};
+    f64   pendingCompStretchRatio_  = 1.0;
+    Vec3d pendingCompStretchPivot_{};
+    bool  pendingCompRecordUndo_    = true;
+    bool  pendingCompIsRevert_      = false;
+    bool  pendingCompIsLive_        = false;
+    bool  editSessionIsCompCoord_   = false;
+    bool  scrubIsCompCoord_         = false;
+
+    // Multi-select same-type per-entity parameter snapshot (atomic 1-Undo & exact Escape/focus-loss rollback!)
+    struct AttrEntitySnap {
+        EntityId                   id = EntityId::invalid();
+        Guid128                    guid{};
+        EntityKind                 kind = EntityKind::Mesh;
+        std::string                name;
+        LightParams                light{};
+        ClonerParams               cloner{};
+        cad::ExtrudeParams         extrude{};
+        cad::LatheParams           lathe{};
+        cad::SweepParams           sweep{};
+        cad::UniteParams           unite{};
+        BooleanParams              booleanP{};
+        SymmetryParams             sym{};
+        CameraParams               cam{};
+        SplinePatchParams          spPatch{};
+        SplineNodeData             spData{};
+        parametric::ParamSolidDesc paramSolid{};
+        parametric::ParamSplineDesc paramSpline{};
+        plants::PlantParams        plant{};
+        StockAssetParams           stock{};
+        InstanceParams             inst{};
+        TargetParams               tgt{};
+        bool                       hasSpPatch = false;
+    };
+    static std::vector<EntityId>      selectedSameTypeEntities(const SceneStore& scene);
+    static std::vector<AttrEntitySnap> captureAttrSnaps(const SceneStore& scene, const std::vector<EntityId>& ids);
+    static void                       restoreAttrSnaps(SceneStore& scene, const std::vector<AttrEntitySnap>& snaps);
+    static void                       commitAttrSnapsUndo(SceneStore& scene, const char* label,
+                                                          const std::vector<AttrEntitySnap>& before,
+                                                          const std::vector<AttrEntitySnap>& after);
+    bool isAttrFieldMixed(const SceneStore& scene, u32 fieldId, const EditorUiState& state) const;
+    f64  readAttrNumericForEntity(const SceneStore& scene, EntityId ent, u32 fieldId, const EditorUiState& state) const;
 
     // Numeric text editing state (separates displayed rounding from authored value; dirty flag prevents writeback on bare focus!)
     struct ScrubRootSnap {
@@ -934,54 +1054,58 @@ private:
         Mat4d    beforeLocal = Mat4d::identity();
         Mat4d    beforePivot = Mat4d::identity();
     };
-    u32                        editFieldId_             = kNumNone;
-    std::string                editBuffer_;
-    size_t                     editCaret_               = 0;
-    bool                       editDirty_               = false;
-    bool                       editSelectAll_           = false;
-    f64                        editStartValue_          = 0.0;
-    f64                        editSessionOrigValue_    = 0.0;
-    bool                       editSessionMutated_      = false;
-    EntityId                   editSessionEntity_       = EntityId::invalid();
-    bool                       editSessionAffectsPivot_ = false;
-    std::vector<ScrubRootSnap> editSessionBeforeRoots_;
-    MaterialRecord             editSessionBeforeMat_{};
+    u32                         editFieldId_             = kNumNone;
+    std::string                 editBuffer_;
+    size_t                      editCaret_               = 0;
+    bool                        editDirty_               = false;
+    bool                        editSelectAll_           = false;
+    bool                        editFieldMixedBlank_     = false;
+    f64                         editStartValue_          = 0.0;
+    f64                         editSessionOrigValue_    = 0.0;
+    bool                        editSessionMutated_      = false;
+    EntityId                    editSessionEntity_       = EntityId::invalid();
+    bool                        editSessionAffectsPivot_ = false;
+    std::vector<ScrubRootSnap>  editSessionBeforeRoots_;
+    std::vector<AttrEntitySnap> editSessionBeforeAttr_;
+    MaterialRecord              editSessionBeforeMat_{};
 
     // Continuous label/field scrub state (1 Undo transaction on release, Escape reverts!)
-    u32            scrubFieldId_            = kNumNone;
-    f32            scrubStartMouseX_        = 0.0f;
-    f32            scrubStartMouseY_        = 0.0f;
-    f32            scrubPrevMouseX_         = 0.0f;
-    f32            scrubPrevMouseY_         = 0.0f;
-    f64            scrubAccumDip_           = 0.0;
-    f64            scrubCrossingStep_       = 1.0;
-    f64            scrubStartValue_         = 0.0;
-    f64            scrubLastValue_          = 0.0;
-    EntityId       scrubEntity_             = EntityId::invalid();
-    Mat4d          scrubBeforeLocal_        = Mat4d::identity();
-    Mat4d          scrubBeforePivot_        = Mat4d::identity();
-    std::vector<ScrubRootSnap> scrubBeforeRoots_;
-    bool           scrubAffectsPivot_       = false;
-    bool           scrubMutated_            = false;
-    MaterialRecord scrubBeforeMat_{};
-    u32            pendingNumScrubField_    = kNumNone;
-    f32            pendingNumScrubStartX_   = 0.0f;
-    f32            pendingNumScrubStartY_   = 0.0f;
-    bool           suppressNextNumEditClick_ = false;
+    u32                         scrubFieldId_            = kNumNone;
+    f32                         scrubStartMouseX_        = 0.0f;
+    f32                         scrubStartMouseY_        = 0.0f;
+    f32                         scrubPrevMouseX_         = 0.0f;
+    f32                         scrubPrevMouseY_         = 0.0f;
+    f64                         scrubAccumDip_           = 0.0;
+    f64                         scrubCrossingStep_       = 1.0;
+    f64                         scrubStartValue_         = 0.0;
+    f64                         scrubLastValue_          = 0.0;
+    EntityId                    scrubEntity_             = EntityId::invalid();
+    Mat4d                       scrubBeforeLocal_        = Mat4d::identity();
+    Mat4d                       scrubBeforePivot_        = Mat4d::identity();
+    std::vector<ScrubRootSnap>  scrubBeforeRoots_;
+    std::vector<AttrEntitySnap> scrubBeforeAttr_;
+    bool                        scrubAffectsPivot_       = false;
+    bool                        scrubMutated_            = false;
+    MaterialRecord              scrubBeforeMat_{};
+    u32                         pendingNumScrubField_    = kNumNone;
+    f32                         pendingNumScrubStartX_   = 0.0f;
+    f32                         pendingNumScrubStartY_   = 0.0f;
+    bool                        suppressNextNumEditClick_ = false;
 
     // Enum/cycle button diagonal scrub state (1 Undo on release, Escape reverts!)
-    u32            enumScrubAct_            = 0u;
-    f32            enumScrubStartX_         = 0.0f;
-    f32            enumScrubStartY_         = 0.0f;
-    f32            enumScrubPrevX_          = 0.0f;
-    f32            enumScrubPrevY_          = 0.0f;
-    f64            enumScrubAccumDip_       = 0.0;
-    i32            enumScrubSlot_           = 0;
-    i32            enumScrubStartIdx_       = 0;
-    bool           enumScrubMutated_        = false;
-    EntityId       enumScrubEntity_         = EntityId::invalid();
-    MaterialRecord enumScrubBeforeMat_{};
-    bool           suppressNextEnumClick_   = false;
+    u32                         enumScrubAct_            = 0u;
+    f32                         enumScrubStartX_         = 0.0f;
+    f32                         enumScrubStartY_         = 0.0f;
+    f32                         enumScrubPrevX_          = 0.0f;
+    f32                         enumScrubPrevY_          = 0.0f;
+    f64                         enumScrubAccumDip_       = 0.0;
+    i32                         enumScrubSlot_           = 0;
+    i32                         enumScrubStartIdx_       = 0;
+    bool                        enumScrubMutated_        = false;
+    EntityId                    enumScrubEntity_         = EntityId::invalid();
+    std::vector<AttrEntitySnap> enumScrubBeforeAttr_;
+    MaterialRecord              enumScrubBeforeMat_{};
+    bool                        suppressNextEnumClick_   = false;
     editor::PluginHost* pluginHost_   = nullptr;
     bool           browserDropValid_        = false;
     gpu::CursorKind desiredCursor_           = gpu::CursorKind::Arrow;

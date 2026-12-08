@@ -1200,7 +1200,7 @@ struct FrameAiSessionState {
     std::string                              collabSessionId;
     u64                                      collabRevision   = 0;
     bool                                     softSelEnabled   = false;
-    f64                                      softSelRadius    = 0.65;
+    f64                                      softSelRadius    = 100.0;
     std::string                              softSelFalloff   = "smooth";
     std::string                              selectionMode    = "object";
     std::vector<std::string>                 selectedComponents;
@@ -1818,7 +1818,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     cp.mode = (lo == "radial") ? ClonerMode::Radial : (lo == "object" || lo == "surface" ? ClonerMode::Surface : (lo == "linear" ? ClonerMode::Linear : ClonerMode::Grid));
                     changed = true;
                 }
-                if (extractJsonNumberField(pj, "count", nv))     { cp.countX = static_cast<u32>(std::clamp(std::lround(nv), 1l, 10000l)); changed = true; }
+                if (extractJsonNumberField(pj, "count", nv)) {
+                    const u32 c = static_cast<u32>(std::clamp(std::lround(nv), 1l, 10000l));
+                    if (cp.mode == ClonerMode::Linear) cp.countX = c;
+                    else cp.radialOrObjectCount = c;
+                    changed = true;
+                }
                 if (extractJsonNumberField(pj, "count x", nv))   { cp.countX = static_cast<u32>(std::clamp(std::lround(nv), 1l, 1000l)); changed = true; }
                 if (extractJsonNumberField(pj, "count y", nv))   { cp.countY = static_cast<u32>(std::clamp(std::lround(nv), 1l, 1000l)); changed = true; }
                 if (extractJsonNumberField(pj, "count z", nv))   { cp.countZ = static_cast<u32>(std::clamp(std::lround(nv), 1l, 1000l)); changed = true; }
@@ -3721,8 +3726,39 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"selection.invert", "Invert entity selection across visible scene entities", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
+        {"selection.invert", "Invert component selection in Vertex/Edge/Polygon mode, or visible entity selection in Object mode", {}},
+        [&scene, meshes, state](const CommandArgs&) -> CommandResult {
+            if (state->selectionMode != "object" && meshes) {
+                const EntityId selId = scene.selectedEntity();
+                if (selId.isValid() && scene.isAlive(selId)) {
+                    const u32 mi = scene.meshIndices()[scene.toDense(selId)];
+                    if (mi < meshes->size()) {
+                        const auto& cm = (*meshes)[mi];
+                        const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                        std::unordered_set<std::string> cur(state->selectedComponents.begin(), state->selectedComponents.end());
+                        std::vector<std::string> inv;
+                        if (state->selectionMode == "vertex") {
+                            for (u32 v = 0; v < topo.logicalVertexCount(); ++v) {
+                                std::string tok = std::to_string(v);
+                                if (!cur.contains(tok)) inv.push_back(std::move(tok));
+                            }
+                        } else if (state->selectionMode == "edge") {
+                            for (const auto& ek : topo.uniqueEdges) {
+                                std::string tok = std::to_string(ek.a) + ":" + std::to_string(ek.b);
+                                if (!cur.contains(tok)) inv.push_back(std::move(tok));
+                            }
+                        } else if (state->selectionMode == "polygon") {
+                            const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
+                            for (u32 f = 0; f < tc; ++f) {
+                                std::string tok = std::to_string(f);
+                                if (!cur.contains(tok)) inv.push_back(std::move(tok));
+                            }
+                        }
+                        state->selectedComponents = std::move(inv);
+                        return {true, "Inverted " + state->selectionMode + " selection (" + std::to_string(state->selectedComponents.size()) + " selected)"};
+                    }
+                }
+            }
             std::vector<EntityId> inv;
             for (u32 i = 0; i < scene.count(); ++i) {
                 if ((scene.flags()[i] & kEntitySelected) == 0 && scene.isSlotVisibleEffective(i)) {
@@ -4759,8 +4795,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (!e1 || *e1 != '\0' || !e2 || *e2 != '\0' || a < 0 || b < 0 || a == b) {
                         return {false, "Invalid edge vertex indices"};
                     }
+                    const u32 lowV  = static_cast<u32>(std::min(a, b));
+                    const u32 highV = static_cast<u32>(std::max(a, b));
                     const f64 t = readDouble(args, "t", 0.5);
-                    if (!mesh_edit::insertVertexOnEdge(cm, static_cast<u32>(a), static_cast<u32>(b), static_cast<f32>(t), newLv)) {
+                    if (!mesh_edit::insertVertexOnEdge(cm, lowV, highV, static_cast<f32>(t), newLv)) {
                         return {false, "Failed to insert vertex on edge"};
                     }
                 } else if (args.contains("face")) {
@@ -4784,6 +4822,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 } else {
                     return {false, "addPoint requires edge or face"};
+                }
+                if (newLv != kInvalidU32) {
+                    scene.selectSingle(id);
+                    state->selectionMode = "vertex";
+                    state->selectedComponents = {std::to_string(newLv)};
+                    captureSelHistory = true;
                 }
             } else if (op == "slice" || op == "linecut" || op == "line_cut") {
                 const auto* lineStr = CommandBus::getArg<std::string>(args, "line");
@@ -4850,19 +4894,29 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         cutSegs.push_back(seg);
                     }
                     const bool visOnly = CommandBus::getArg<bool>(args, "visibleOnly") ? *CommandBus::getArg<bool>(args, "visibleOnly") : false;
-                    const bool useSel  = CommandBus::getArg<bool>(args, "useSelection") ? *CommandBus::getArg<bool>(args, "useSelection") : false;
+                    const bool useSel  = CommandBus::getArg<bool>(args, "useSelection") ? *CommandBus::getArg<bool>(args, "useSelection") : true;
                     std::vector<u32> allowedFaces;
-                    if (useSel && state->selectionMode == "polygon" && scene.selectedEntity() == id) {
-                        for (const auto& ck : state->selectedComponents) {
-                            char* ep = nullptr;
-                            const long fi = std::strtol(ck.c_str(), &ep, 10);
-                            if (ep && *ep == '\0' && fi >= 0 && static_cast<size_t>(fi) * 3u < cm.indices.size()) {
-                                allowedFaces.push_back(static_cast<u32>(fi));
+                    std::vector<mesh_edit::EdgeKey> allowedEdges;
+                    if (useSel && scene.selectedEntity() == id) {
+                        if (state->selectionMode == "polygon") {
+                            for (const auto& ck : state->selectedComponents) {
+                                char* ep = nullptr;
+                                const long fi = std::strtol(ck.c_str(), &ep, 10);
+                                if (ep && *ep == '\0' && fi >= 0 && static_cast<size_t>(fi) * 3u < cm.indices.size()) {
+                                    allowedFaces.push_back(static_cast<u32>(fi));
+                                }
+                            }
+                        } else if (state->selectionMode == "edge") {
+                            const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                            const u32 nVerts = topo.logicalVertexCount();
+                            for (const auto& ck : state->selectedComponents) {
+                                mesh_edit::EdgeKey ek{};
+                                if (parseEdgeToken(ck, nVerts, ek)) allowedEdges.push_back(ek);
                             }
                         }
                     }
                     if (cutSegs.empty()) return {false, "Degenerate lineCut screen segment"};
-                    mesh_edit::meshLineCutPlanes(cm, cutSegs, visOnly, allowedFaces);
+                    mesh_edit::meshLineCutPlanes(cm, cutSegs, visOnly, allowedFaces, allowedEdges);
                 } else {
                     CanonicalMesh out{};
                     if (!cad::sliceMeshWithPlane(cm, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, out)) return {false, "Slice failed"};
@@ -4901,9 +4955,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         if (parseEdgeToken(tok, nVerts, ek)) edgePair.push_back(ek);
                     }
                 }
-                if (edgePair.size() != 2u) return {false, "bridge requires exactly 2 boundary edges"};
-                const u32 added = mesh_edit::bridgeEdges(cm, edgePair[0], edgePair[1]);
-                if (added == 0u) return {false, "Bridge failed: edges must be disjoint open boundary edges"};
+                if (edgePair.size() < 2u) return {false, "bridge requires at least 2 boundary edges"};
+                const u32 added = (edgePair.size() == 2u)
+                                      ? mesh_edit::bridgeEdges(cm, edgePair[0], edgePair[1])
+                                      : mesh_edit::bridgeEdgeChains(cm, edgePair);
+                if (added == 0u) return {false, "Bridge failed: edges must be valid open boundary edges with room for a new face"};
             } else if (op == "flipnormals" || op == "flip" || op == "reverse") {
                 for (size_t i = 0; i + 2 < cm.indices.size(); i += 3) std::swap(cm.indices[i + 1], cm.indices[i + 2]);
                 mesh_edit::recomputeCreaseNormalsPreservingUvs(cm);
@@ -4918,12 +4974,34 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 mesh_edit::extrudeSelectedFaces(cm, sel, 0.25f);
             } else if (op == "closehole" || op == "close_hole" || op == "fillhole") {
                 const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
-                for (size_t ei = 0; ei < topo.uniqueEdges.size(); ++ei) {
-                    if (topo.edgeIncidentTris[ei].size() == 1u) {
-                        mesh_edit::closeBoundaryHole(cm, topo.uniqueEdges[ei]);
-                        break;
+                const u32 nVerts = topo.logicalVertexCount();
+                std::vector<mesh_edit::EdgeKey> seedEdges;
+                if (const auto* edgeStr = CommandBus::getArg<std::string>(args, "edge"); edgeStr && !edgeStr->empty()) {
+                    mesh_edit::EdgeKey ek{};
+                    if (parseEdgeToken(*edgeStr, nVerts, ek)) seedEdges.push_back(ek);
+                } else if (const auto* vi = CommandBus::getArg<i64>(args, "vertex"); vi && *vi >= 0 && static_cast<u32>(*vi) < nVerts) {
+                    const u32 lv = static_cast<u32>(*vi);
+                    for (size_t ei = 0; ei < topo.uniqueEdges.size(); ++ei) {
+                        if (topo.edgeIncidentTris[ei].size() == 1u &&
+                            (topo.uniqueEdges[ei].a == lv || topo.uniqueEdges[ei].b == lv)) {
+                            seedEdges.push_back(topo.uniqueEdges[ei]);
+                            break;
+                        }
+                    }
+                } else {
+                    for (size_t ei = 0; ei < topo.uniqueEdges.size(); ++ei) {
+                        if (topo.edgeIncidentTris[ei].size() == 1u) {
+                            std::vector<u32> loop;
+                            if (mesh_edit::findSimpleBoundaryLoop(cm, topo, topo.uniqueEdges[ei], loop)) {
+                                seedEdges.push_back(topo.uniqueEdges[ei]);
+                                break;
+                            }
+                        }
                     }
                 }
+                u32 closed = 0u;
+                for (const auto& ek : seedEdges) closed += mesh_edit::closeBoundaryHole(cm, ek);
+                if (closed == 0u) return {false, "No valid uncovered simple boundary hole found"};
             } else if (op == "delete") {
                 const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
                 const u32 nVerts = topo.logicalVertexCount();
@@ -7603,12 +7681,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"view.solo", "Enable or disable Isolate/Solo mode (non-destructive)",
+        {"view.solo", "Enable or disable Isolate/Solo mode (non-destructive, idempotent)",
          {{"enabled", ArgType::Bool, true}}},
-        [&bus](const CommandArgs& args) -> CommandResult {
+        [&scene](const CommandArgs& args) -> CommandResult {
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
-            if (!en) return bus.dispatch("scene.clearIsolate");
-            return bus.dispatch("scene.isolate", {});
+            if (!en) {
+                scene.clearIsolate();
+                return {true, "Solo OFF"};
+            }
+            const auto sel = scene.selectedEntities();
+            if (sel.empty()) return {false, "Select object(s) to solo"};
+            scene.setIsolated(sel);
+            return {true, "Solo ON (" + std::to_string(sel.size()) + " selected)"};
         });
 
     bus.registerCommand(
@@ -8074,7 +8158,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 }
                 const f32 radMeters = state->softSelEnabled ? static_cast<f32>(state->softSelRadius * 0.001) : 0.0f;
-                const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters);
+                const Mat4d worldM = scene.worldTransforms()[scene.toDense(id)];
+                const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters, &worldM);
                 outWeights.reserve(reqVerts.size());
                 for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
             }
