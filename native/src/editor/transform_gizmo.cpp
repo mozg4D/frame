@@ -237,6 +237,12 @@ void buildProjectedFrameGizmoShapes(Vec3d pivotWorld,
 
 } // namespace
 
+GizmoPart TransformGizmo::resolveViewDragPart(bool allowScale, bool allowRotate) const {
+    if (lastGizmoOp_ == GizmoOp::Rotate && allowRotate) return GizmoPart::RotateScreen;
+    if (lastGizmoOp_ == GizmoOp::Scale && allowScale && !pivotEdit_) return GizmoPart::ScaleUniform;
+    return GizmoPart::MoveScreen;
+}
+
 void TransformGizmo::onPivotKeyDown(f64 nowSec) {
     if (pivotKeyHeld_) return;
     pivotKeyHeld_           = true;
@@ -463,17 +469,78 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
     if (scene.selectedCount() == 1) {
         outPivotWorld = primaryPivotWorld.translationVec();
     } else {
-        const auto& roots = scene.selectedRootsCached();
-        const auto& worlds = scene.worldTransforms();
-        const auto& pivots = scene.localPivots();
-        Vec3d sum{0.0, 0.0, 0.0};
-        for (EntityId id : roots) {
-            const u32 s = scene.toDense(id);
-            const Mat4d pw = Mat4d::mulAffine(worlds[s], pivots[s]);
-            sum = sum + pw.translationVec();
+        // Frame contract (index.html selectionFrame): multi-selection gizmo anchors at union world AABB center!
+        const auto& roots   = scene.selectedRootsCached();
+        const auto& worlds  = scene.worldTransforms();
+        const auto& pivots  = scene.localPivots();
+        const auto& spheres = scene.localSpheres();
+        const auto& mIdxs   = scene.meshIndices();
+        const auto* cMeshes = scene.canonicalMeshesPtr();
+        Vec3d bMin{1e30, 1e30, 1e30};
+        Vec3d bMax{-1e30, -1e30, -1e30};
+        bool anyBound = false;
+        auto pushPt = [&](Vec3d p) {
+            bMin.x = std::min(bMin.x, p.x); bMin.y = std::min(bMin.y, p.y); bMin.z = std::min(bMin.z, p.z);
+            bMax.x = std::max(bMax.x, p.x); bMax.y = std::max(bMax.y, p.y); bMax.z = std::max(bMax.z, p.z);
+            anyBound = true;
+        };
+        if (roots.size() <= 64u) {
+            for (EntityId id : roots) {
+                for (EntityId desc : scene.subtreeOf(id)) {
+                    if (!scene.isAlive(desc)) continue;
+                    const u32 ds = scene.toDense(desc);
+                    const Mat4d& w = worlds[ds];
+                    const u32 mi = mIdxs[ds];
+                    if (cMeshes && mi < cMeshes->size() && !(*cMeshes)[mi].positions.empty()) {
+                        const Aabb3f& b = (*cMeshes)[mi].bounds;
+                        for (int c = 0; c < 8; ++c) {
+                            pushPt(w.transformPoint({
+                                (c & 1) ? b.max.x : b.min.x,
+                                (c & 2) ? b.max.y : b.min.y,
+                                (c & 4) ? b.max.z : b.min.z
+                            }));
+                        }
+                    } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
+                        for (const auto& v : sd->cage.vertices) pushPt(w.transformPoint(v.pos));
+                    } else {
+                        const BoundingSphere4f& ls = spheres[ds];
+                        if (ls.r > 1e-6f) {
+                            const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
+                            const f64 wr = static_cast<f64>(ls.r) * w.maxAxisScale();
+                            pushPt({wc.x - wr, wc.y - wr, wc.z - wr});
+                            pushPt({wc.x + wr, wc.y + wr, wc.z + wr});
+                        }
+                    }
+                }
+            }
+        } else {
+            // O(N) fast union over world spheres for huge selections (e.g. 500k Ctrl+A!)
+            for (EntityId id : roots) {
+                const u32 s = scene.toDense(id);
+                const Mat4d& w = worlds[s];
+                const BoundingSphere4f& ls = spheres[s];
+                if (ls.r > 1e-6f) {
+                    const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
+                    const f64 wr = static_cast<f64>(ls.r) * w.maxAxisScale();
+                    pushPt({wc.x - wr, wc.y - wr, wc.z - wr});
+                    pushPt({wc.x + wr, wc.y + wr, wc.z + wr});
+                } else {
+                    pushPt(Mat4d::mulAffine(w, pivots[s]).translationVec());
+                }
+            }
         }
-        outPivotWorld = roots.empty() ? primaryPivotWorld.translationVec()
-                                      : (sum * (1.0 / static_cast<f64>(roots.size())));
+        if (anyBound) {
+            outPivotWorld = (bMin + bMax) * 0.5;
+        } else if (!roots.empty()) {
+            Vec3d sum{0.0, 0.0, 0.0};
+            for (EntityId id : roots) {
+                const u32 s = scene.toDense(id);
+                sum = sum + Mat4d::mulAffine(worlds[s], pivots[s]).translationVec();
+            }
+            outPivotWorld = sum * (1.0 / static_cast<f64>(roots.size()));
+        } else {
+            outPivotWorld = primaryPivotWorld.translationVec();
+        }
     }
 
     if (coordSpace_ == CoordSpace::Object || pivotEdit_) {
@@ -873,7 +940,8 @@ void TransformGizmo::initRotateAndFeedbackState(const ViewportCamera& cam,
                                                 u32 viewH,
                                                 f32 mouseX,
                                                 f32 mouseY,
-                                                GizmoPart part) {
+                                                GizmoPart part,
+                                                bool preserveLastOp) {
     rotHasLastAngle_     = false;
     rotUseEllipse_       = false;
     rotLastRawAngle_     = 0.0;
@@ -885,9 +953,11 @@ void TransformGizmo::initRotateAndFeedbackState(const ViewportCamera& cam,
     lastStretchActive_   = false;
     lastStretchUniform_  = false;
     lastStretchFactor_   = 1.0;
-    if (isRotatePart(part)) lastGizmoOp_ = GizmoOp::Rotate;
-    else if (isScalePart(part)) lastGizmoOp_ = GizmoOp::Scale;
-    else lastGizmoOp_ = GizmoOp::Move;
+    if (!preserveLastOp) {
+        if (isRotatePart(part)) lastGizmoOp_ = GizmoOp::Rotate;
+        else if (isScalePart(part)) lastGizmoOp_ = GizmoOp::Scale;
+        else lastGizmoOp_ = GizmoOp::Move;
+    }
 
     if (!isRotatePart(part)) return;
 
@@ -1286,11 +1356,12 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const f64 extent = std::max({startScaleSize_[0], startScaleSize_[1], startScaleSize_[2], 1e-30});
         const f64 minSize = std::min(extent, std::max({startMinScale_[0], startMinScale_[1], startMinScale_[2], 1e-20}));
         const f64 minFactor = minSize / extent;
-        const f64 diag = (static_cast<f64>(mouseX - startMouseX_) - static_cast<f64>(mouseY - startMouseY_)) * 0.005;
+        const f64 gain = 0.005 / static_cast<f64>(std::max(startUiScale_, 0.5f));
+        const f64 diag = (static_cast<f64>(mouseX - startMouseX_) - static_cast<f64>(mouseY - startMouseY_)) * gain;
         f64 factor = 1.0 + diag;
         // Frame contract: excess drag below minimum scale must NOT accumulate dead-zone!
         if (factor < minFactor) {
-            const f64 excessPx = (minFactor - factor) / 0.005;
+            const f64 excessPx = (minFactor - factor) / gain;
             startMouseX_ -= static_cast<f32>(excessPx * 0.5);
             startMouseY_ += static_cast<f32>(excessPx * 0.5);
             factor = minFactor;
@@ -1326,9 +1397,13 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
                                f32 mouseX,
                                f32 mouseY,
                                bool ctrlDuplicate,
-                               std::span<const CanonicalMesh> meshes) {
-    const GizmoPart part = hitTest(scene, cam, viewW, viewH, uiScale, mouseX, mouseY);
+                               std::span<const CanonicalMesh> meshes,
+                               GizmoPart forcedPart) {
+    GizmoPart part = (forcedPart != GizmoPart::None)
+                         ? forcedPart
+                         : hitTest(scene, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (part == GizmoPart::None) return false;
+    if (pivotEdit_ && isScalePart(part)) part = GizmoPart::MoveScreen;
 
     if (!computeFrame(scene, startPivotWorld_, startBasis_)) return false;
     startCam_       = cam;
@@ -1515,7 +1590,7 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
 
     Vec3d rayO{}, rayD{};
     cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
-    initRotateAndFeedbackState(cam, viewW, viewH, mouseX, mouseY, part);
+    initRotateAndFeedbackState(cam, viewW, viewH, mouseX, mouseY, part, forcedPart != GizmoPart::None);
 
     switch (part) {
     case GizmoPart::MoveX:
@@ -1708,7 +1783,8 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
                                         f32 mouseX,
                                         f32 mouseY,
                                         bool softSelection,
-                                        f32 softRadius) {
+                                        f32 softRadius,
+                                        GizmoPart forcedPart) {
     if (!scene.isAlive(ownerId) || sel.empty(mode)) return false;
     const u32 slot = scene.toDense(ownerId);
     const Mat4d& ownerWorld = scene.worldTransforms()[slot];
@@ -1728,8 +1804,11 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     const bool loneVert = (mode == mesh_edit::EditMode::Vertex && affected.size() == 1);
     const bool allowScale  = !loneVert && !pivotEdit_;
     const bool allowRotate = !loneVert || pivotEdit_;
-    const GizmoPart part = hitTestFrame(pivotWorld, basis, allowScale, allowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    GizmoPart part = (forcedPart != GizmoPart::None)
+                         ? forcedPart
+                         : hitTestFrame(pivotWorld, basis, allowScale, allowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (part == GizmoPart::None) return false;
+    if ((!allowScale && isScalePart(part)) || (!allowRotate && isRotatePart(part))) part = GizmoPart::MoveScreen;
 
     startCam_             = cam;
     startViewW_           = viewW;
@@ -1815,7 +1894,7 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
 
     Vec3d rayO{}, rayD{};
     cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
-    initRotateAndFeedbackState(cam, viewW, viewH, mouseX, mouseY, part);
+    initRotateAndFeedbackState(cam, viewW, viewH, mouseX, mouseY, part, forcedPart != GizmoPart::None);
     switch (part) {
     case GizmoPart::MoveX: case GizmoPart::MoveY: case GizmoPart::MoveZ:
     case GizmoPart::ScaleX: case GizmoPart::ScaleY: case GizmoPart::ScaleZ: {
@@ -1856,7 +1935,8 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
                                           bool softSelection,
                                           f32 softRadius,
                                           bool ctrlCopy,
-                                          bool shiftExtrude) {
+                                          bool shiftExtrude,
+                                          GizmoPart forcedPart) {
     if (!scene.isAlive(ownerId) || sel.empty(mode)) return false;
 
     // Pre-flight hit test before mutating topology for Ctrl+Drag copy / Shift+Drag extrude!
@@ -1875,7 +1955,9 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
     const bool preLoneVert = (mode == mesh_edit::EditMode::Vertex && preAffected.size() == 1);
     const bool preAllowScale  = !preLoneVert && !pivotEdit_;
     const bool preAllowRotate = !preLoneVert || pivotEdit_;
-    const GizmoPart testPart = hitTestFrame(pivotWorld, basis, preAllowScale, preAllowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    const GizmoPart testPart = (forcedPart != GizmoPart::None)
+                                   ? forcedPart
+                                   : hitTestFrame(pivotWorld, basis, preAllowScale, preAllowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (testPart == GizmoPart::None) return false;
 
     // Frame contract: Ctrl wins over Shift!
@@ -1911,7 +1993,7 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
     }
 
     if (!beginComponentDrag(scene, ownerId, mesh, topo, sel, mode, cam, viewW, viewH, uiScale, mouseX, mouseY,
-                            mutated ? false : softSelection, softRadius)) {
+                            mutated ? false : softSelection, softRadius, forcedPart)) {
         if (mutated) {
             mesh = std::move(savedPreOp);
             sel  = savedPreSel;
@@ -2094,7 +2176,8 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
                                      u32 viewH,
                                      f32 uiScale,
                                      f32 mouseX,
-                                     f32 mouseY) {
+                                     f32 mouseY,
+                                     GizmoPart forcedPart) {
     if (!scene.isAlive(ownerId) || sel.empty()) return false;
     const SplineNodeData* sd = scene.splineData(ownerId);
     if (!sd || sd->cage.vertices.empty()) return false;
@@ -2115,8 +2198,11 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     }
     const bool allowScale  = allowRotScale && !pivotEdit_;
     const bool allowRotate = allowRotScale || pivotEdit_;
-    const GizmoPart part = hitTestFrame(pivotWorld, basis, allowScale, allowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
+    GizmoPart part = (forcedPart != GizmoPart::None)
+                         ? forcedPart
+                         : hitTestFrame(pivotWorld, basis, allowScale, allowRotate, cam, viewW, viewH, uiScale, mouseX, mouseY);
     if (part == GizmoPart::None) return false;
+    if ((!allowScale && isScalePart(part)) || (!allowRotate && isRotatePart(part))) part = GizmoPart::MoveScreen;
 
     startCam_          = cam;
     startViewW_        = viewW;
@@ -2223,7 +2309,7 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
 
     Vec3d rayO{}, rayD{};
     cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, rayO, rayD);
-    initRotateAndFeedbackState(cam, viewW, viewH, mouseX, mouseY, part);
+    initRotateAndFeedbackState(cam, viewW, viewH, mouseX, mouseY, part, forcedPart != GizmoPart::None);
     switch (part) {
     case GizmoPart::MoveX: case GizmoPart::MoveY: case GizmoPart::MoveZ:
     case GizmoPart::ScaleX: case GizmoPart::ScaleY: case GizmoPart::ScaleZ: {
@@ -2259,7 +2345,8 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
                                        f32 mouseX,
                                        f32 mouseY,
                                        bool ctrlAction,
-                                       bool shiftAction) {
+                                       bool shiftAction,
+                                       GizmoPart forcedPart) {
     if (!scene.isAlive(ownerId) || sel.empty()) return false;
     SplineNodeData* sd = scene.splineDataMut(ownerId);
     if (!sd || sd->cage.vertices.empty()) return false;
@@ -2291,7 +2378,7 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
         }
     }
 
-    if (!beginSplineDrag(scene, ownerId, sel, cam, viewW, viewH, uiScale, mouseX, mouseY)) {
+    if (!beginSplineDrag(scene, ownerId, sel, cam, viewW, viewH, uiScale, mouseX, mouseY, forcedPart)) {
         if (topoMutated) {
             *sd = origBefore;
             sel = origSel;
@@ -2368,11 +2455,15 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
         splineBeforeSel_.clear();
         splineTopologyMutated_ = false;
         moved_ = false;
+        finishPivotGestureIfPending();
         return false;
     }
 
     SplineNodeData* sd = scene.splineDataMut(compOwnerId_);
-    if (!sd) return false;
+    if (!sd) {
+        finishPivotGestureIfPending();
+        return false;
+    }
 
     u32 weldedDest = kInvalidU32;
     if (isMoveGizmoPart(finishedPart) && splineSingleVertex_ && splineSingleVertIdx_ != kInvalidU32) {
@@ -2395,6 +2486,7 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
     splineBeforeSel_.clear();
     splineTopologyMutated_ = false;
     moved_ = false;
+    finishPivotGestureIfPending();
     return true;
 }
 
@@ -2414,6 +2506,7 @@ void TransformGizmo::cancelSplineDrag(SceneStore& scene) {
     hasSnapTarget_ = false;
     activePart_    = GizmoPart::None;
     moved_         = false;
+    finishPivotGestureIfPending();
 }
 
 // =============================================================================

@@ -58,15 +58,15 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-04.01` | Click object in Perspective and Orthographic views | Selects nearest surface/curve; selection flash & color match HTML; gizmo appears in ALL views | `[~]` | `[~]` | W3.6 + W4.4 color audit verified; full interactive Persp/Ortho click sweep pending W5.2/W6 |
-| `OP-04.02` | Repeated click at same pixel over overlapping/transparent objects | Cycles through occluded/transparent stack and wraps | `[x]` | `[ ]` | HTML verified (`object-click-selection.mjs`, 182/182 PASS) |
-| `OP-04.03` | `Shift+click` add / `Ctrl+click` toggle selection | Multi-selects cleanly; gizmo moves to combined pivot | `[ ]` | `[ ]` | |
-| `OP-04.04` | Click empty viewport background | Clears selection & removes gizmo + hit caches in all views | `[ ]` | `[ ]` | |
-| `OP-04.05` | `Alt+LMB` drag marquee in Perspective; `LMB` drag marquee in Ortho | Draws `1px #6394ff` transparent box; selects hit geometry only; `Shift` adds, `Ctrl` toggles | `[x]` | `[~]` | HTML verified (`selection-gizmo-browser.mjs`); W3.5 EXE implemented |
-| `OP-04.06` | `Ctrl+A` Select All (normal scene & 500k stress scene) | Instant (`< 50 ms`) without UI hang; selects all objects (or all components in component mode) | `[ ]` | `[x]` | W3.1 EXE verified (`Wave3QaParityAndPerf`: 500k sel `2.39 ms`, coords cold `32.6 ms`/warm `0.0006 ms`) |
-| `OP-04.07` | Click edge-on Disk in Right / Front orthographic view | Reliably selects the edge-on planar Disk | `[x]` | `[~]` | W3.8 HTML verified (`wave3-parity-browser.mjs`); EXE `pickEdgeOnOrWireMeshEntity` implemented |
-| `OP-04.08` | Click Sunlight helper in Perspective & Ortho views | Reliably selects the Sunlight object | `[x]` | `[x]` | W3.7 HTML verified (`wave3-parity-browser.mjs`); EXE verified (`Wave3QaParityAndPerf` Persp+Ortho pick) |
-| `OP-04.09` | Click Symmetry reflected occurrence | Selects authored source while anchoring gizmo at clicked reflection with conjugated delta | `[ ]` | `[ ]` | |
+| `OP-04.01` | Click object in Perspective and Orthographic views | Selects nearest surface/curve; selection flash & color match HTML; gizmo appears in ALL views | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `object-click-selection.mjs`); EXE (`Wave6Cat4To6Parity` DX12 Persp+Ortho VisBuf pick + `Frame.exe --quad` shot) |
+| `OP-04.02` | Repeated click at same pixel over overlapping/transparent objects | Cycles through occluded/transparent stack and wraps | `[x]` | `[x]` | W6.2 HTML (`object-click-selection.mjs` 182/182 PASS); EXE (`Wave6Cat4To6Parity` DX12 WBOIT transparent front pick + `ClickStackPicker` cycling & wrap) |
+| `OP-04.03` | `Shift+click` add / `Ctrl+click` toggle selection | Multi-selects cleanly; gizmo moves to combined pivot | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `selected-roots.mjs`); EXE (`TransformGizmo::computeFrame` fixed to union world AABB center; `Wave6Cat4To6Parity`) |
+| `OP-04.04` | Click empty viewport background | Clears selection & removes gizmo + hit caches in all views | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `selection-gizmo-browser.mjs`); EXE (cleared hover/temp pivot/all `stackPicker`s in `main.cpp`; `Wave6Cat4To6Parity`) |
+| `OP-04.05` | `Alt+LMB` drag marquee in Perspective; `LMB` drag marquee in Ortho | Draws `1px #6394ff` transparent box; selects hit geometry only; `Shift` adds, `Ctrl` toggles | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `object-marquee-browser.mjs`, `selection-gizmo-browser.mjs`); EXE (`Wave6Cat4To6Parity` DX12 `marqueeSelectSync` + W3.5 Ortho LMB) |
+| `OP-04.06` | `Ctrl+A` Select All (normal scene & 500k stress scene) | Instant (`< 50 ms`) without UI hang; selects all objects (or all components in component mode) | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs` Object + Vertex mode); EXE (`Wave3QaParityAndPerf` 500k `2.39 ms` + `Wave6Cat4To6Parity` Object + Component) |
+| `OP-04.07` | Click edge-on Disk in Right / Front orthographic view | Reliably selects the edge-on planar Disk | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs` + `wave3-parity-browser.mjs`); EXE (`pickEdgeOnOrWireMeshEntity` visibility/Symmetry fix + `Wave6Cat4To6Parity`) |
+| `OP-04.08` | Click Sunlight helper in Perspective & Ortho views | Reliably selects the Sunlight object | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs` + `wave3-parity-browser.mjs`); EXE (`Wave3QaParityAndPerf` + `Wave6Cat4To6Parity` Persp/Top/Front/Right) |
+| `OP-04.09` | Click Symmetry reflected occurrence | Selects authored source while anchoring gizmo at clicked reflection with conjugated delta | `[x]` | `[x]` | W6.2 HTML (`symmetry-selection.mjs`); EXE (Symmetry `ClickStackPicker` + detached viewport wiring + generator fallback in `selection_tools.cpp`/`main.cpp`; `Wave6Cat4To6Parity` DX12+CPU) |
 
 ---
 
@@ -74,15 +74,15 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-05.01` | Gizmo visible across ALL panes in Quad View & Detached Views | Gizmo draws simultaneously in Persp, Top, Right, Front with per-view camera-facing reflection | `[x]` | `[x]` | W3.6 HTML verified (`selection-gizmo-browser.mjs`); EXE verified (`Wave3QaParityAndPerf` + `--quad` screenshots) |
-| `OP-05.02` | Axis Move (X/Y/Z strips) & Plane Move (XY/XZ/YZ inner squares) | Smooth constrained translation; `Escape` cancels and restores exact pre-drag pose (0 Undo) | `[ ]` | `[ ]` | |
-| `OP-05.03` | Axis Rotate (outer quarter arcs) in Persp & all Ortho views | Clockwise/CCW rotation matches mouse angle; radial 10°/5°/1° rings when Quantize active | `[ ]` | `[ ]` | |
-| `OP-05.04` | Axis Scale (extensions) & Uniform Scale (white center) | Linear scale relative to farthest bound; positive invertible clamp; immediate reversal without deadzone | `[ ]` | `[ ]` | |
-| `OP-05.05` | `Ctrl+drag` object on gizmo | Duplicates object + descendants & moves copy in 1 Undo; `Escape` cancels and removes copy | `[ ]` | `[ ]` | |
-| `OP-05.06` | Toggle `World` vs `Object` coordinate space (`W` / toolbar button) | Gizmo basis & Coordinate Manager switch accurately without shear accumulation | `[ ]` | `[ ]` | |
-| `OP-05.07` | Toggle & Hold `Pivot Edit` (`P` / `L`) + `Auto Pivot` | Moves/rotates pivot only without moving geometry; scale disabled; Auto Pivot picks farthest AABB corner | `[ ]` | `[ ]` | |
-| `OP-05.08` | `Q` Quantize & `S` Vertex/Grid Snap (mutually exclusive) | Enabling `Q` disables `S` and vice versa; Move/Scale/Rotate snap cleanly without self-snap | `[ ]` | `[ ]` | |
-| `OP-05.09` | Hotkeys `E` (Move), `R` (Rotate), `T` (Scale) in Ortho direct drag | Last gizmo operation persists for direct ortho component drag | `[ ]` | `[ ]` | |
+| `OP-05.01` | Gizmo visible across ALL panes in Quad View & Detached Views | Gizmo draws simultaneously in Persp, Top, Right, Front with per-view camera-facing reflection | `[x]` | `[x]` | W3.6/W6.2 HTML (`selection-gizmo-browser.mjs`, `wave6-cat4-6-browser.mjs`); EXE (`Wave3QaParityAndPerf`, `Wave6Cat4To6Parity`, standalone `Frame.exe --quad` shot) |
+| `OP-05.02` | Axis Move (X/Y/Z strips) & Plane Move (XY/XZ/YZ inner squares) | Smooth constrained translation; `Escape` cancels and restores exact pre-drag pose (0 Undo) | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `gizmo-coord-regressions-browser.mjs`); EXE (`Wave6Cat4To6Parity` Axis X + Plane XZ + Escape 0 Undo) |
+| `OP-05.03` | Axis Rotate (outer quarter arcs) in Persp & all Ortho views | Clockwise/CCW rotation matches mouse angle; radial 10°/5°/1° rings when Quantize active | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `gizmo-coord-regressions-browser.mjs`); EXE (`Wave6Cat4To6Parity` Ortho RotateY + 10°/5°/1° radial bands) |
+| `OP-05.04` | Axis Scale (extensions) & Uniform Scale (white center) | Linear scale relative to farthest bound; positive invertible clamp; immediate reversal without deadzone | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `gizmo-coord-regressions-browser.mjs`); EXE (HiDPI `ScaleUniform` gain fix + `Wave6Cat4To6Parity` zero-deadzone min reversal) |
+| `OP-05.05` | `Ctrl+drag` object on gizmo | Duplicates object + descendants & moves copy in 1 Undo; `Escape` cancels and removes copy | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`); EXE (`Wave6Cat4To6Parity` Escape removes copy 0 Undo + release 1 Undo) |
+| `OP-05.06` | Toggle `World` vs `Object` coordinate space (`W` / toolbar button) | Gizmo basis & Coordinate Manager switch accurately without shear accumulation | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `gizmo-coord-regressions-browser.mjs`); EXE (`Wave6Cat4To6Parity` sheared matrix polar-orthonormal basis) |
+| `OP-05.07` | Toggle & Hold `Pivot Edit` (`P` / `L`) + `Auto Pivot` | Moves/rotates pivot only without moving geometry; scale disabled; Auto Pivot picks farthest AABB corner | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `pivot-feedback.mjs`); EXE (`endSplineDrag`/`cancelSplineDrag` pivot release fix + `Wave6Cat4To6Parity` tap/hold/AutoPivot) |
+| `OP-05.08` | `Q` Quantize & `S` Vertex/Grid Snap (mutually exclusive) | Enabling `Q` disables `S` and vice versa; Move/Scale/Rotate snap cleanly without self-snap | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `shading-snap-patch-regressions-browser.mjs` snap checks); EXE (`Wave6Cat4To6Parity` Q/S mutual exclusion, Persp ortho-step inherit, vertex snap) |
+| `OP-05.09` | Hotkeys `E` (Move), `R` (Rotate), `T` (Scale) in Ortho direct drag | Last gizmo operation persists for direct ortho component drag | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`); EXE (`resolveViewDragPart` + `forcedPart` direct ortho spline/component drag in `transform_gizmo.*`/`main.cpp`; `Wave6Cat4To6Parity`) |
 
 ---
 
@@ -90,13 +90,13 @@
 
 | ID | User Operation | Expected Behavior | HTML | EXE | Notes |
 |---|---|---|---|---|---|
-| `OP-06.01` | Inspect `#hud` Coordinate Manager layout | Headers (`position`/`rotation`/`size`) and all 9 X/Y/Z cells strictly aligned in 3 equal columns | `[ ]` | `[~]` | W1.2 `flexBasisDip=0` equal columns built; GUI check pending W6 |
-| `OP-06.02` | Click numeric field -> type formula (`10+5*2`, `pi*10`, `sqrt(25)`) -> Enter | Evaluates expression accurately; commits 1 Undo; invalid input restores last value | `[ ]` | `[ ]` | |
-| `OP-06.03` | Focus & blur numeric field WITHOUT typing | Never writes back rounded display string (preserves exact Float64 value, 0 Undo) | `[ ]` | `[ ]` | |
-| `OP-06.04` | Diagonal drag scrub on any numeric field / label | Shows `nesw-resize` cursor; smooth live update; `Escape` reverts; release commits 1 Undo | `[ ]` | `[ ]` | W1.8 |
-| `OP-06.05` | Arrow keys / Mouse wheel on numeric field | Steps accurately with modifiers; each wheel tick commits cleanly | `[ ]` | `[ ]` | |
-| `OP-06.06` | Switch Display Units (`mm` / `cm` / `m`) | Changes displayed labels only, never mutates underlying scene coordinates | `[ ]` | `[ ]` | |
-| `OP-06.07` | Click Rescale `×10` (`+`) / `÷10` (`−`) | Scales selected roots about pivots (or all roots about world 0 when empty) in 1 Undo | `[ ]` | `[ ]` | |
+| `OP-06.01` | Inspect `#hud` Coordinate Manager layout | Headers (`position`/`rotation`/`size`) and all 9 X/Y/Z cells strictly aligned in 3 equal columns | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs` DOM rects); EXE (`Wave6Cat4To6Parity` Yoga 1.0x & 1.5x HiDPI rects + standalone `Frame.exe --quad` visual shot) |
+| `OP-06.02` | Click numeric field -> type formula (`10+5*2`, `pi*10`, `sqrt(25)`) -> Enter | Evaluates expression accurately; commits 1 Undo; invalid input restores last value | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `numeric-display-browser.mjs`); EXE (`Wave6Cat4To6Parity` `parseFiniteExpression` + live Yoga `#px` input + invalid restore) |
+| `OP-06.03` | Focus & blur numeric field WITHOUT typing | Never writes back rounded display string (preserves exact Float64 value, 0 Undo) | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `numeric-display-browser.mjs`); EXE (`Wave6Cat4To6Parity` bitwise Float64 preservation on Enter & blur, 0 Undo) |
+| `OP-06.04` | Diagonal drag scrub on any numeric field / label | Shows `nesw-resize` cursor; smooth live update; `Escape` reverts; release commits 1 Undo | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`); EXE (multi-select `focusLost` rollback + `suppressNextNumEditClick_` fix in `editor_ui.cpp`; `Wave6Cat4To6Parity` `SizeNESW`/Escape/release) |
+| `OP-06.05` | Arrow keys / Mouse wheel on numeric field | Steps accurately with modifiers; each wheel tick commits cleanly | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`); EXE (session-grouped live arrows + Escape revert + `hasDirtyTransforms()`/`computeLiveWorldTransform()` cache fix; `Wave6Cat4To6Parity`) |
+| `OP-06.06` | Switch Display Units (`mm` / `cm` / `m`) | Changes displayed labels only, never mutates underlying scene coordinates | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`, `numeric-display.mjs`); EXE (`Wave6Cat4To6Parity` bitwise world-transform invariance across `mm`/`cm`/`m`) |
+| `OP-06.07` | Click Rescale `×10` (`+`) / `÷10` (`−`) | Scales selected roots about pivots (or all roots about world 0 when empty) in 1 Undo | `[x]` | `[x]` | W6.2 HTML (`wave6-cat4-6-browser.mjs`); EXE (`Wave6Cat4To6Parity` selected roots about pivot & empty selection about world 0 retaining empty selection in 1 Undo) |
 
 ---
 

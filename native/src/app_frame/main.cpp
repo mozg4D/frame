@@ -820,13 +820,16 @@ EntityId pickEdgeOnOrWireMeshEntity(const SceneStore& scene,
                                     f32 uiScale,
                                     f32 lx,
                                     f32 ly,
-                                    bool edgeOnOnly = false) {
+                                    bool edgeOnOnly = false,
+                                    ActiveSymmetryOccurrence* outSymOcc = nullptr) {
+    if (outSymOcc) *outSymOcc = {};
     const f32 hitRad = 8.0f * std::max(uiScale, 1.0f);
     f32 bestDist  = hitRad;
     f32 bestDepth = 1e30f;
     EntityId winner = EntityId::invalid();
+    ActiveSymmetryOccurrence winnerSym{};
 
-    auto testMeshInstance = [&](EntityId eid, u32 mIdx, const Mat4d& world) {
+    auto testMeshInstance = [&](EntityId eid, u32 mIdx, const Mat4d& world, const ActiveSymmetryOccurrence& symOcc) {
         if (mIdx >= assets.canonical.size()) return;
         const CanonicalMesh& cm = assets.canonical[mIdx];
         if (cm.positions.empty() || cm.indices.empty() || cm.bounds.min.x > cm.bounds.max.x) return;
@@ -896,6 +899,7 @@ EntityId pickEdgeOnOrWireMeshEntity(const SceneStore& scene,
                     bestDist  = d;
                     bestDepth = qd;
                     winner    = eid;
+                    winnerSym = symOcc;
                 }
             }
         }
@@ -903,28 +907,37 @@ EntityId pickEdgeOnOrWireMeshEntity(const SceneStore& scene,
 
     const u32 n = scene.count();
     if (n <= 4096u) {
-        const auto& ids = scene.entityIds();
-        const auto& mIdxs = scene.meshIndices();
-        const auto& worlds = scene.worldTransforms();
-        for (u32 i = 0; i < n; ++i) {
-            if (!scene.isSlotVisibleEffective(i)) continue;
-            if (mIdxs[i] == kInvalidU32) continue;
-            testMeshInstance(ids[i], mIdxs[i], worlds[i]);
-        }
-        if (scene.hasActiveGenerators()) {
+        if (scene.hasActiveGenerators() && !scene.lastEvaluatedOccurrences().empty()) {
             const auto& occs = scene.lastEvaluatedOccurrences();
             const size_t lim = std::min<size_t>(occs.size(), 4096u);
             for (size_t oi = 0; oi < lim; ++oi) {
                 const auto& occ = occs[oi];
-                const EntityId owner = occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid()
-                                           ? occ.symmetrySourceId
-                                           : occ.ownerId;
-                if (owner.isValid() && scene.isAlive(owner)) {
-                    testMeshInstance(owner, occ.meshIndex, occ.world);
+                if ((occ.flags & kEntityVisible) == 0u || occ.meshIndex == kInvalidU32) continue;
+                ActiveSymmetryOccurrence symOcc{};
+                EntityId owner = occ.ownerId;
+                if (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid()) {
+                    owner              = occ.symmetrySourceId;
+                    symOcc.sourceId    = occ.symmetrySourceId;
+                    symOcc.ownerId     = occ.ownerId;
+                    symOcc.sourceToOcc = occ.sourceToOccurrence;
+                    symOcc.active      = true;
                 }
+                if (owner.isValid() && scene.isAlive(owner)) {
+                    testMeshInstance(owner, occ.meshIndex, occ.world, symOcc);
+                }
+            }
+        } else {
+            const auto& ids = scene.entityIds();
+            const auto& mIdxs = scene.meshIndices();
+            const auto& worlds = scene.worldTransforms();
+            for (u32 i = 0; i < n; ++i) {
+                if (!scene.isSlotVisibleEffective(i)) continue;
+                if (mIdxs[i] == kInvalidU32) continue;
+                testMeshInstance(ids[i], mIdxs[i], worlds[i], {});
             }
         }
     }
+    if (winner.isValid() && outSymOcc) *outSymOcc = winnerSym;
     return winner;
 }
 
@@ -6105,7 +6118,14 @@ int main(int argc, char** argv) {
             gizmoOwnerWindowId = 0u;
         }
         marqueeDragging = false;
-        for (auto& dw : detachedWindows) dw.marqueeDragging = false;
+        for (auto& dw : detachedWindows) {
+            dw.marqueeDragging = false;
+            dw.stackPicker.reset();
+        }
+        stackPicker.reset();
+        gizmo.clearHover();
+        gizmo.clearTempComponentPivot();
+        gizmo.resetOrthoQuantStep();
         editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
     };
 
@@ -6610,6 +6630,10 @@ int main(int argc, char** argv) {
                     statusBanner = "Isolate Mode OFF";
                 } else {
                     cmdBus.dispatch("scene.clearSelection");
+                    gizmo.clearHover();
+                    gizmo.clearTempComponentPivot();
+                    stackPicker.reset();
+                    for (auto& dwin : detachedWindows) dwin.stackPicker.reset();
                 }
                 break;
             default: break;
@@ -9320,7 +9344,22 @@ int main(int argc, char** argv) {
                                     (spHit.kind == spline_edit::SplinePickKind::Vertex &&
                                      gPartNow == editor::GizmoPart::None &&
                                      (activeCam.isOrtho() || hasSpVert(spHit.index)));
-                                if (hitHandle || hitOrthoVert) {
+                                if (hitOrthoVert && activeCam.isOrtho() && !in.shiftDown && !in.ctrlDown) {
+                                    // OP-05.09: Ordinary orthographic spline direct drag uses lastGizmoOp (E/R/T)!
+                                    if (!hasSpVert(spHit.index)) {
+                                        splineSel.selectVertex(spHit.index, false, false);
+                                    }
+                                    Vec3d tmpP{};
+                                    bool allowRS = false;
+                                    spline_edit::computeSplineSelectionFrame(sd->cage, splineSel, sw, tmpP, allowRS);
+                                    const editor::GizmoPart viewPart = gizmo.resolveViewDragPart(
+                                        allowRS && !gizmo.pivotEdit(), allowRS || gizmo.pivotEdit());
+                                    if (gizmo.beginSplineDragEx(scene, activeSplineId, splineSel, activeCam, pw, ph,
+                                                                uiState.effUiScale, lx, ly, false, false, viewPart)) {
+                                        gizmoOwnerWindowId = 0u;
+                                        captured = true;
+                                    }
+                                } else if (hitHandle || hitOrthoVert) {
                                     const Vec3f cf = activeCam.forward();
                                     Vec3d pN{cf.x, cf.y, cf.z};
                                     if (activeCam.isOrtho()) {
@@ -9507,11 +9546,46 @@ int main(int argc, char** argv) {
                         }
                     } else if (mainViewportPressOwned && in.leftDown && in.dragged) {
                         if (activeCam.isOrtho()) {
-                            // W3.5: Orthographic LMB drag starts Marquee box selection (MMB remains pan, matching HTML 1:1!)
-                            marqueeDragging      = true;
-                            marqueeAddLatched    = in.shiftDown;
-                            marqueeToggleLatched = in.ctrlDown;
-                            marqueeRectPx        = {mainLeftPressPx.x, mainLeftPressPx.y, in.mouseX, in.mouseY};
+                            // OP-05.09: In Ortho component mode with active selection (no Shift/Ctrl), direct drag uses lastGizmoOp (E/R/T)!
+                            bool startedCompViewDrag = false;
+                            if (editMode != mesh_edit::EditMode::Object && !in.shiftDown && !in.ctrlDown) {
+                                f32 plx = lx, ply = ly;
+                                u32 ppw = pw, pph = ph;
+                                localMouseInPane(activePaneIdx, mainLeftPressPx.x, mainLeftPressPx.y, plx, ply, ppw, pph);
+                                if (activeSplineId.isValid() && !splineSel.empty()) {
+                                    if (const auto* sd = scene.splineData(activeSplineId)) {
+                                        const Mat4d& sw = scene.worldTransforms()[scene.toDense(activeSplineId)];
+                                        Vec3d tmpP{};
+                                        bool allowRS = false;
+                                        spline_edit::computeSplineSelectionFrame(sd->cage, splineSel, sw, tmpP, allowRS);
+                                        const editor::GizmoPart vp = gizmo.resolveViewDragPart(
+                                            allowRS && !gizmo.pivotEdit(), allowRS || gizmo.pivotEdit());
+                                        if (gizmo.beginSplineDragEx(scene, activeSplineId, splineSel, activeCam, ppw, pph,
+                                                                    uiState.effUiScale, plx, ply, false, false, vp)) {
+                                            gizmoOwnerWindowId = 0u;
+                                            startedCompViewDrag = true;
+                                        }
+                                    }
+                                } else if (hasCompTarget && !compSel.empty(editMode)) {
+                                    const auto aff = compSel.affectedLogicalVertices(assets.canonical[compMeshIdx], compTopo, editMode);
+                                    const bool loneV = (editMode == mesh_edit::EditMode::Vertex && aff.size() == 1);
+                                    const editor::GizmoPart vp = gizmo.resolveViewDragPart(
+                                        !loneV && !gizmo.pivotEdit(), !loneV || gizmo.pivotEdit());
+                                    if (gizmo.beginComponentDragEx(scene, compOwner, assets.canonical[compMeshIdx], compTopo, compSel, editMode,
+                                                                   activeCam, ppw, pph, uiState.effUiScale, plx, ply,
+                                                                   softSelectionEnabled, softSelectionRadius, false, false, vp)) {
+                                        gizmoOwnerWindowId = 0u;
+                                        startedCompViewDrag = true;
+                                    }
+                                }
+                            }
+                            if (!startedCompViewDrag) {
+                                // W3.5: Orthographic LMB drag starts Marquee box selection (MMB remains pan, matching HTML 1:1!)
+                                marqueeDragging      = true;
+                                marqueeAddLatched    = in.shiftDown;
+                                marqueeToggleLatched = in.ctrlDown;
+                                marqueeRectPx        = {mainLeftPressPx.x, mainLeftPressPx.y, in.mouseX, in.mouseY};
+                            }
                         } else {
                             mainOrbitAccumDx += static_cast<f64>(in.mouseDeltaX);
                             mainOrbitAccumDy += static_cast<f64>(in.mouseDeltaY);
@@ -9911,36 +9985,40 @@ int main(int argc, char** argv) {
                             const bool hasSpHit = pickVisibleSplineWorldPoint(
                                 scene, activeCam, pw, ph, lx, ly, uiState.effUiScale, spW, &spDepth, &spEntity);
                             EntityId resolved = EntityId::invalid();
+                            ActiveSymmetryOccurrence resolvedSymOcc{};
                             const u32 spSlot = spEntity.isValid() ? scene.toDense(spEntity) : kInvalidU32;
                             const bool spSelected = spSlot < scene.count() && (scene.flags()[spSlot] & kEntitySelected) != 0u;
                             if (helperHit.isValid()) {
-                                resolved      = helperHit;
-                                clickedSymOcc = {};
+                                resolved       = helperHit;
+                                resolvedSymOcc = {};
                             } else if (hasSpHit && spEntity.isValid() &&
                                 (!pk.hitValid || spDepth < meshDepth + 1e-3f) &&
                                 !(pk.hitValid && spSelected)) {
-                                resolved = spEntity;
-                                clickedSymOcc = {};
+                                resolved       = spEntity;
+                                resolvedSymOcc = {};
                             } else {
                                 resolved = stackPicker.resolveClick(
-                                    scene, assets.canonical, activeCam, pw, ph, lx, ly, frontHit);
+                                    scene, assets.canonical, activeCam, pw, ph, lx, ly, frontHit, clickedSymOcc, &resolvedSymOcc);
                                 // W3.8: Edge-on planar mesh (e.g. Disk/Plane in Front/Right ortho) & wireframe fallback!
                                 if (!resolved.isValid() && panes[activePaneIdx].shadingMode != render::ShadingMode::Off) {
                                     const bool edgeOnly = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
-                                    resolved = pickEdgeOnOrWireMeshEntity(scene, assets, activeCam, pw, ph, uiState.effUiScale, lx, ly, edgeOnly);
-                                    clickedSymOcc = {};
+                                    resolved = pickEdgeOnOrWireMeshEntity(scene, assets, activeCam, pw, ph, uiState.effUiScale, lx, ly, edgeOnly, &resolvedSymOcc);
                                 }
                             }
                             if (resolved.isValid()) {
                                 std::string mode = in.shiftDown ? "add" : (in.ctrlDown ? "toggle" : "replace");
                                 cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{resolved}}, {"mode", mode}});
-                                if (mode == "replace" && clickedSymOcc.active && resolved == clickedSymOcc.sourceId) {
-                                    scene.setActiveSymmetryOccurrence(clickedSymOcc);
+                                if (mode == "replace" && resolvedSymOcc.active && resolved == resolvedSymOcc.sourceId) {
+                                    scene.setActiveSymmetryOccurrence(resolvedSymOcc);
                                 }
                                 triggerBoundsFlash();
                                 editorUi.scrollToSelected(scene);
                             } else if (!in.shiftDown && !in.ctrlDown) {
                                 cmdBus.dispatch("scene.clearSelection");
+                                gizmo.clearHover();
+                                gizmo.clearTempComponentPivot();
+                                stackPicker.reset();
+                                for (auto& dwin : detachedWindows) dwin.stackPicker.reset();
                             }
                         }
                     }
@@ -10442,11 +10520,44 @@ int main(int argc, char** argv) {
                     }
                 } else if (din.leftDown && din.dragged) {
                     if (dCam.isOrtho()) {
-                        // W3.5: Orthographic LMB drag starts Marquee box selection (MMB remains pan!)
-                        dw.marqueeDragging      = true;
-                        dw.marqueeAddLatched    = din.shiftDown;
-                        dw.marqueeToggleLatched = din.ctrlDown;
-                        dw.marqueeRectPx        = {dw.leftPressPx.x, dw.leftPressPx.y, din.mouseX, din.mouseY};
+                        bool startedDetCompViewDrag = false;
+                        if (editMode != mesh_edit::EditMode::Object && !din.shiftDown && !din.ctrlDown) {
+                            const f32 dplx = dw.leftPressPx.x - paneOx;
+                            const f32 dply = dw.leftPressPx.y - paneOy;
+                            if (dActiveSplineId.isValid() && !splineSel.empty()) {
+                                if (const auto* sd = scene.splineData(dActiveSplineId)) {
+                                    const Mat4d& sw = scene.worldTransforms()[scene.toDense(dActiveSplineId)];
+                                    Vec3d tmpP{};
+                                    bool allowRS = false;
+                                    spline_edit::computeSplineSelectionFrame(sd->cage, splineSel, sw, tmpP, allowRS);
+                                    const editor::GizmoPart vp = gizmo.resolveViewDragPart(
+                                        allowRS && !gizmo.pivotEdit(), allowRS || gizmo.pivotEdit());
+                                    if (gizmo.beginSplineDragEx(scene, dActiveSplineId, splineSel, dCam, paneW, paneH,
+                                                                dUiScale, dplx, dply, false, false, vp)) {
+                                        gizmoOwnerWindowId = dw.windowId;
+                                        startedDetCompViewDrag = true;
+                                    }
+                                }
+                            } else if (dHasCompTarget && !compSel.empty(editMode)) {
+                                const auto aff = compSel.affectedLogicalVertices(assets.canonical[dCompMeshIdx], compTopo, editMode);
+                                const bool loneV = (editMode == mesh_edit::EditMode::Vertex && aff.size() == 1);
+                                const editor::GizmoPart vp = gizmo.resolveViewDragPart(
+                                    !loneV && !gizmo.pivotEdit(), !loneV || gizmo.pivotEdit());
+                                if (gizmo.beginComponentDragEx(scene, dCompOwner, assets.canonical[dCompMeshIdx], compTopo, compSel, editMode,
+                                                               dCam, paneW, paneH, dUiScale, dplx, dply,
+                                                               softSelectionEnabled, softSelectionRadius, false, false, vp)) {
+                                    gizmoOwnerWindowId = dw.windowId;
+                                    startedDetCompViewDrag = true;
+                                }
+                            }
+                        }
+                        if (!startedDetCompViewDrag) {
+                            // W3.5: Orthographic LMB drag starts Marquee box selection (MMB remains pan!)
+                            dw.marqueeDragging      = true;
+                            dw.marqueeAddLatched    = din.shiftDown;
+                            dw.marqueeToggleLatched = din.ctrlDown;
+                            dw.marqueeRectPx        = {dw.leftPressPx.x, dw.leftPressPx.y, din.mouseX, din.mouseY};
+                        }
                     } else {
                         dw.orbitAccumDx += static_cast<f64>(din.mouseDeltaX);
                         dw.orbitAccumDy += static_cast<f64>(din.mouseDeltaY);
@@ -10513,12 +10624,13 @@ int main(int argc, char** argv) {
                     }
                     if (!handledDetachedComp) {
                         EntityId front = EntityId::invalid();
+                        ActiveSymmetryOccurrence dClickedSymOcc{};
                         render::PickResultCpu dPk{};
                         bool wf = false;
                         (void)resolveDetachedNavAnchor(true, wf, &dPk);
                         f32 dMeshDepth = 1e30f;
                         if (dPk.hitValid != 0u) {
-                            front = scene.resolvePickedOccurrence(dPk.instanceIdx, EntityId{dPk.entityRaw}, nullptr);
+                            front = scene.resolvePickedOccurrence(dPk.instanceIdx, EntityId{dPk.entityRaw}, &dClickedSymOcc);
                             const Vec3d dMeshW = dCam.positionWorld() + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
                             Vec2f tmpPx{};
                             f32 md = 0.0f;
@@ -10527,7 +10639,10 @@ int main(int argc, char** argv) {
                             Vec3d ro{}, rd{};
                             dCam.screenToWorldRay(dlx, dly, paneW, paneH, ro, rd);
                             const auto hits = editor::rayPickAllEntities(scene, assets.canonical, ro, rd, 8);
-                            front = hits.empty() ? EntityId::invalid() : hits[0].id;
+                            if (!hits.empty()) {
+                                front = hits[0].id;
+                                dClickedSymOcc = hits[0].symOcc;
+                            }
                         }
                         f32 dHelperDepth = 1e30f;
                         const EntityId dHelperHit = editor::TransformGizmo::pickSceneHelper(
@@ -10538,28 +10653,39 @@ int main(int argc, char** argv) {
                         const bool hasDSpHit = pickVisibleSplineWorldPoint(
                             scene, dCam, paneW, paneH, dlx, dly, dUiScale, dSpW, &dSpDepth, &dSpEntity);
                         EntityId resolved = EntityId::invalid();
+                        ActiveSymmetryOccurrence dResolvedSymOcc{};
                         const u32 dSpSlot = dSpEntity.isValid() ? scene.toDense(dSpEntity) : kInvalidU32;
                         const bool dSpSelected = dSpSlot < scene.count() && (scene.flags()[dSpSlot] & kEntitySelected) != 0u;
                         if (dHelperHit.isValid()) {
                             resolved = dHelperHit;
+                            dResolvedSymOcc = {};
                         } else if (hasDSpHit && dSpEntity.isValid() &&
                             (dPk.hitValid == 0u || dSpDepth < dMeshDepth + 1e-3f) &&
                             !(dPk.hitValid != 0u && dSpSelected)) {
                             resolved = dSpEntity;
+                            dResolvedSymOcc = {};
                         } else {
-                            resolved = dw.stackPicker.resolveClick(scene, assets.canonical, dCam, paneW, paneH, dlx, dly, front);
+                            resolved = dw.stackPicker.resolveClick(
+                                scene, assets.canonical, dCam, paneW, paneH, dlx, dly, front, dClickedSymOcc, &dResolvedSymOcc);
                             if (!resolved.isValid() && dw.panes[dw.activePaneIdx].shadingMode != render::ShadingMode::Off) {
                                 const bool dEdgeOnly = isSurfaceSnapShadingMode(dw.panes[dw.activePaneIdx].shadingMode);
-                                resolved = pickEdgeOnOrWireMeshEntity(scene, assets, dCam, paneW, paneH, dUiScale, dlx, dly, dEdgeOnly);
+                                resolved = pickEdgeOnOrWireMeshEntity(scene, assets, dCam, paneW, paneH, dUiScale, dlx, dly, dEdgeOnly, &dResolvedSymOcc);
                             }
                         }
                         if (resolved.isValid()) {
                             std::string mode = din.shiftDown ? "add" : (din.ctrlDown ? "toggle" : "replace");
                             cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{resolved}}, {"mode", mode}});
+                            if (mode == "replace" && dResolvedSymOcc.active && resolved == dResolvedSymOcc.sourceId) {
+                                scene.setActiveSymmetryOccurrence(dResolvedSymOcc);
+                            }
                             triggerBoundsFlash();
                             editorUi.scrollToSelected(scene);
                         } else if (!din.shiftDown && !din.ctrlDown) {
                             cmdBus.dispatch("scene.clearSelection");
+                            gizmo.clearHover();
+                            gizmo.clearTempComponentPivot();
+                            stackPicker.reset();
+                            for (auto& dwin : detachedWindows) dwin.stackPicker.reset();
                         }
                     }
                 }

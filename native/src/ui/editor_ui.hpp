@@ -533,6 +533,10 @@ public:
     Vec4f lastTabstripRectPx() const { return lastTabstripRect_; }
     Vec4f lastPanelsRectPx() const { return lastPanelsRect_; }
     Vec4f lastHudRectPx() const { return lastHudRect_; }
+    const std::array<Vec4f, 3>& lastHudHeaderRectsPx() const { return lastHudHeaderRects_; }
+    const std::array<Vec4f, 9>& lastHudCellRectsPx()   const { return lastHudCellRects_; }
+    bool  isNumericEditing() const { return editFieldId_ != kNumNone; }
+    const std::string& numericEditBuffer() const { return editBuffer_; }
     Vec4f lastHelpRectPx() const { return lastHelpRect_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
@@ -768,6 +772,8 @@ private:
     Vec4f    lastPanelsRect_{};
     Vec4f    lastTabstripRect_{};
     Vec4f    lastHudRect_{};
+    std::array<Vec4f, 3> lastHudHeaderRects_{};
+    std::array<Vec4f, 9> lastHudCellRects_{};
     Vec4f    lastTextEditRect_{};
     Vec4f    lastRefDropRect_{};
     EntityId lastRefDropOwner_ = EntityId::invalid();
@@ -916,12 +922,23 @@ private:
     f32  pendingSoftSelRadius_    = 0.5f;
 
     // Numeric text editing state (separates displayed rounding from authored value; dirty flag prevents writeback on bare focus!)
-    u32         editFieldId_    = kNumNone;
-    std::string editBuffer_;
-    size_t      editCaret_      = 0;
-    bool        editDirty_      = false;
-    bool        editSelectAll_  = false;
-    f64         editStartValue_ = 0.0;
+    struct ScrubRootSnap {
+        EntityId id = EntityId::invalid();
+        Mat4d    beforeLocal = Mat4d::identity();
+        Mat4d    beforePivot = Mat4d::identity();
+    };
+    u32                        editFieldId_             = kNumNone;
+    std::string                editBuffer_;
+    size_t                     editCaret_               = 0;
+    bool                       editDirty_               = false;
+    bool                       editSelectAll_           = false;
+    f64                        editStartValue_          = 0.0;
+    f64                        editSessionOrigValue_    = 0.0;
+    bool                       editSessionMutated_      = false;
+    EntityId                   editSessionEntity_       = EntityId::invalid();
+    bool                       editSessionAffectsPivot_ = false;
+    std::vector<ScrubRootSnap> editSessionBeforeRoots_;
+    MaterialRecord             editSessionBeforeMat_{};
 
     // Continuous label/field scrub state (1 Undo transaction on release, Escape reverts!)
     u32            scrubFieldId_            = kNumNone;
@@ -936,11 +953,6 @@ private:
     EntityId       scrubEntity_             = EntityId::invalid();
     Mat4d          scrubBeforeLocal_        = Mat4d::identity();
     Mat4d          scrubBeforePivot_        = Mat4d::identity();
-    struct ScrubRootSnap {
-        EntityId id = EntityId::invalid();
-        Mat4d    beforeLocal = Mat4d::identity();
-        Mat4d    beforePivot = Mat4d::identity();
-    };
     std::vector<ScrubRootSnap> scrubBeforeRoots_;
     bool           scrubAffectsPivot_       = false;
     bool           scrubMutated_            = false;

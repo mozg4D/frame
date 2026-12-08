@@ -337,6 +337,9 @@ void EditorUi::resetForNewScene() {
     renameMatIdx_        = kInvalidU32;
     selectedTexCardIdx_  = kInvalidU32;
     editFieldId_         = kNumNone;
+    editDirty_           = false;
+    editSessionMutated_  = false;
+    editSessionBeforeRoots_.clear();
     scrubFieldId_        = kNumNone;
     hslBarDragging_      = -1;
     textEditMode_        = TextEditMode::None;
@@ -1147,7 +1150,7 @@ bool buildSelectionCoordContext(const SceneStore& scene,
         }
     }
 
-    Mat4d leadFrame = Mat4d::mulAffine(scene.worldTransforms()[leadSlot], scene.localPivots()[leadSlot]);
+    Mat4d leadFrame = Mat4d::mulAffine(scene.computeLiveWorldTransform(leadSlot), scene.localPivots()[leadSlot]);
     if (out.symActive) {
         leadFrame = Mat4d::mulAffine(out.symSourceToOcc, leadFrame);
     }
@@ -1168,7 +1171,7 @@ bool buildSelectionCoordContext(const SceneStore& scene,
         } else {
             for (EntityId rid : roots) {
                 const u32 rs = scene.toDense(rid);
-                center = center + Mat4d::mulAffine(scene.worldTransforms()[rs], scene.localPivots()[rs]).translationVec();
+                center = center + Mat4d::mulAffine(scene.computeLiveWorldTransform(rs), scene.localPivots()[rs]).translationVec();
             }
             center = center * (1.0 / static_cast<f64>(roots.size()));
         }
@@ -1182,7 +1185,7 @@ bool buildSelectionCoordContext(const SceneStore& scene,
     if (space == editor::CoordSpace::Object) {
         const u32 pSlot = scene.parentSlots()[leadSlot];
         if (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner) {
-            const Mat4d& pw = scene.worldTransforms()[pSlot];
+            const Mat4d pw = scene.computeLiveWorldTransform(pSlot);
             out.refFrame = Mat4d::polarDecomposeBasis(pw);
             out.refFrame.m[12] = pw.m[12];
             out.refFrame.m[13] = pw.m[13];
@@ -1286,7 +1289,8 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
     const u64 transRev  = scene.transformRevision();
     const u8  spU8      = static_cast<u8>(space);
     const u8  unU8      = static_cast<u8>(displayUnit_);
-    if (!hasCompSel && coordCacheValid_ &&
+    const bool cleanTransforms = !scene.hasDirtyTransforms();
+    if (!hasCompSel && cleanTransforms && coordCacheValid_ &&
         coordCacheSelRev_ == selRev && coordCacheStructRev_ == structRev &&
         coordCacheTransRev_ == transRev && coordCacheSpace_ == spU8 &&
         coordCachePivot_ == pivotEdit && coordCacheUnit_ == unU8 &&
@@ -1335,7 +1339,7 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
         clampDisplayZero(sizeM.z, szScaleRef) * uScale
     };
 
-    if (!hasCompSel) {
+    if (!hasCompSel && cleanTransforms) {
         coordCacheValid_     = true;
         coordCacheSelRev_    = selRev;
         coordCacheStructRev_ = structRev;
@@ -1439,7 +1443,7 @@ void EditorUi::applyCoordField(SceneStore& scene,
         const u32 sl = scene.toDense(rid);
         const Mat4d beforeLocal = scene.localTransforms()[sl];
         const Mat4d beforePivot = scene.localPivots()[sl];
-        const Mat4d beforeWorld = scene.worldTransforms()[sl];
+        const Mat4d beforeWorld = scene.computeLiveWorldTransform(sl);
 
         if (pivotEdit) {
             const Mat4d pivWorldNew = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(beforeWorld, beforePivot));
@@ -1449,7 +1453,7 @@ void EditorUi::applyCoordField(SceneStore& scene,
         } else {
             const u32 pSlot = scene.parentSlots()[sl];
             const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
-                                      ? scene.worldTransforms()[pSlot]
+                                      ? scene.computeLiveWorldTransform(pSlot)
                                       : Mat4d::identity();
             const Mat4d newWorld = useStretch
                                        ? Mat4d::applyStretchAbout(beforeWorld, effectiveStretchAxis, stretchRatio, effectiveStretchPivot)
@@ -2353,30 +2357,143 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     const Vec4f vpRect = viewportRectPx(viewW, viewH, sc, false);
     const f32 unusedMarginCheck_ = 0.0f; (void)unusedMarginCheck_;
 
-    // Helper to commit an active numeric field edit ONLY when user actually modified text (editDirty_ == true!)
+    auto clearNumericEditState = [&]() {
+        editFieldId_             = kNumNone;
+        editBuffer_.clear();
+        editCaret_               = 0;
+        editDirty_               = false;
+        editSelectAll_           = false;
+        editSessionMutated_      = false;
+        editSessionEntity_       = EntityId::invalid();
+        editSessionAffectsPivot_ = false;
+        editSessionBeforeRoots_.clear();
+    };
+
+    auto snapshotNumericEditSession = [&](u32 fid, f64 curVal) {
+        editSessionOrigValue_    = curVal;
+        editSessionMutated_      = false;
+        editSessionEntity_       = scene.selectedEntity();
+        editSessionAffectsPivot_ = gizmo.pivotEdit();
+        editSessionBeforeRoots_.clear();
+        for (EntityId rid : scene.selectedRootsCached()) {
+            if (!scene.isAlive(rid)) continue;
+            const u32 sl = scene.toDense(rid);
+            editSessionBeforeRoots_.push_back({rid, scene.localTransforms()[sl], scene.localPivots()[sl]});
+        }
+        if (isMaterialField(fid) && activeMaterial_ < scene.materials().size()) {
+            editSessionBeforeMat_ = scene.materials()[activeMaterial_];
+        }
+    };
+
+    auto beginNumericEdit = [&](u32 fid, bool selectAll) {
+        const auto spec = numericFieldSpec(fid, scene, displayUnitScale(displayUnit_));
+        const f64 curVal = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
+        editFieldId_    = fid;
+        editStartValue_ = curVal;
+        editBuffer_     = fmtCompact(curVal, spec.prec);
+        editCaret_      = editBuffer_.size();
+        editDirty_      = false;
+        editSelectAll_  = selectAll;
+        textEditMode_   = TextEditMode::None;
+        editingDoc_     = false;
+        snapshotNumericEditSession(fid, curVal);
+    };
+
+    auto revertActiveNumericField = [&]() {
+        if (editFieldId_ == kNumNone) return;
+        if (editSessionMutated_) {
+            const bool isCoordEd = (editFieldId_ >= kPosX && editFieldId_ <= kSclZ);
+            const bool isMatEd   = isMaterialField(editFieldId_);
+            if (isCoordEd && !editSessionBeforeRoots_.empty()) {
+                for (const auto& rs : editSessionBeforeRoots_) {
+                    if (!scene.isAlive(rs.id)) continue;
+                    if (editSessionAffectsPivot_) scene.setLocalPivot(rs.id, rs.beforePivot);
+                    else                          scene.setLocalTransform(rs.id, rs.beforeLocal);
+                }
+            } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
+                bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", editSessionBeforeMat_}, {"recordUndo", false}});
+            } else {
+                const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
+                if (ev != EditorHostEvent::None) hostEvent = ev;
+            }
+        }
+        clearNumericEditState();
+    };
+
+    // Helper to commit an active numeric field edit ONLY when user actually modified text or arrow-stepped!
     auto commitActiveNumericField = [&](bool forceCommit) {
         if (editFieldId_ == kNumNone) return;
+        const bool isCoordEd = (editFieldId_ >= kPosX && editFieldId_ <= kSclZ);
+        const bool isMatEd   = isMaterialField(editFieldId_);
+
+        auto commitFromSessionBaseline = [&]() {
+            if (isCoordEd && !editSessionBeforeRoots_.empty()) {
+                TransformDeltaEntry entry{};
+                for (const auto& rs : editSessionBeforeRoots_) {
+                    if (!scene.isAlive(rs.id)) continue;
+                    const u32 slot = scene.toDense(rs.id);
+                    TransformDeltaEntry::Item item{};
+                    item.id           = rs.id;
+                    item.guid         = scene.guids()[slot];
+                    item.affectsPivot = editSessionAffectsPivot_;
+                    item.beforeLocal  = rs.beforeLocal;
+                    item.afterLocal   = scene.localTransforms()[slot];
+                    item.beforePivot  = rs.beforePivot;
+                    item.afterPivot   = scene.localPivots()[slot];
+                    entry.items.push_back(item);
+                }
+                if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
+            } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
+                scene.updateMaterialWithUndo(activeMaterial_, editSessionBeforeMat_, scene.materials()[activeMaterial_]);
+                activeMaterial_ = scene.deduplicateMaterialIfIdenticalWithUndo(activeMaterial_);
+            } else if (std::abs(editStartValue_ - editSessionOrigValue_) > 1e-15) {
+                if (editFieldId_ == kMeshCreaseDeg) {
+                    const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editStartValue_, true);
+                    pendingCreaseBeforeDeg_ = static_cast<f32>(std::clamp(editSessionOrigValue_, 0.0, 180.0));
+                    if (ev != EditorHostEvent::None) hostEvent = ev;
+                } else {
+                    applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
+                    const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, editStartValue_, true);
+                    if (ev != EditorHostEvent::None) hostEvent = ev;
+                }
+            }
+        };
+
         if (editDirty_ || forceCommit) {
             f64 parsed = 0.0;
             if (editor::parseFiniteExpression(editBuffer_, parsed)) {
                 const auto spec = numericFieldSpec(editFieldId_, scene, displayUnitScale(displayUnit_));
                 parsed = clampToNumericSpec(spec, parsed);
                 if (spec.isInt) parsed = clampToNumericSpec(spec, std::round(parsed));
-                if (editFieldId_ >= kPosX && editFieldId_ <= kSclZ) {
-                    applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, true, meshes, compSel);
-                } else if (isMaterialField(editFieldId_)) {
-                    applyMaterialField(scene, bus, editFieldId_, parsed, true);
+                if (editSessionMutated_) {
+                    if (isCoordEd) {
+                        applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, false, meshes, compSel);
+                    } else if (isMatEd) {
+                        applyMaterialField(scene, bus, editFieldId_, parsed, false);
+                    } else {
+                        const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, parsed, false);
+                        if (ev != EditorHostEvent::None) hostEvent = ev;
+                    }
+                    editStartValue_ = parsed;
+                    commitFromSessionBaseline();
                 } else {
-                    const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, parsed, true);
-                    if (ev != EditorHostEvent::None) hostEvent = ev;
+                    if (isCoordEd) {
+                        applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, true, meshes, compSel);
+                    } else if (isMatEd) {
+                        applyMaterialField(scene, bus, editFieldId_, parsed, true);
+                    } else {
+                        const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, parsed, true);
+                        if (ev != EditorHostEvent::None) hostEvent = ev;
+                    }
                 }
+            } else if (editSessionMutated_) {
+                revertActiveNumericField();
+                return;
             }
+        } else if (editSessionMutated_) {
+            commitFromSessionBaseline();
         }
-        editFieldId_   = kNumNone;
-        editBuffer_.clear();
-        editCaret_     = 0;
-        editDirty_     = false;
-        editSelectAll_ = false;
+        clearNumericEditState();
     };
 
     auto startNumericScrub = [&](u32 fid) {
@@ -2690,15 +2807,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
+    if (input.focusLost) {
+        cancelActiveInteractions(scene, bus, gizmo, meshes, compSel);
+    }
+    if (input.leftJustPressed) {
+        suppressNextNumEditClick_ = false;
+    }
+
     if (editFieldId_ != kNumNone) {
         editCaret_ = std::min(editCaret_, editBuffer_.size());
         const bool numCtrl = input.keyPressedCtrl || input.ctrlDown;
         if (input.keyPressed == VK_ESCAPE) {
-            editFieldId_   = kNumNone;
-            editBuffer_.clear();
-            editCaret_     = 0;
-            editDirty_     = false;
-            editSelectAll_ = false;
+            revertActiveNumericField();
         } else if (input.keyPressed == VK_RETURN) {
             commitActiveNumericField(false);
         } else if (numCtrl && input.keyPressed == 'A') {
@@ -2718,6 +2838,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             editCaret_ = editBuffer_.size();
         } else if (input.keyPressed == VK_UP || input.keyPressed == VK_DOWN) {
             // Arrow key nudge starts from exact underlying value when untouched (never quantized text!)
+            // Applies live within the numeric session so Escape reverts cleanly & Enter/blur commits 1 Undo!
             editSelectAll_ = false;
             f64 baseVal = editStartValue_;
             if (editDirty_) {
@@ -2730,17 +2851,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             f64 nextVal = clampToNumericSpec(spec, baseVal + (input.keyPressed == VK_UP ? step : -step));
             if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (editFieldId_ >= kPosX && editFieldId_ <= kSclZ) {
-                applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, nextVal, true, meshes, compSel);
+                applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, nextVal, false, meshes, compSel);
             } else if (isMaterialField(editFieldId_)) {
-                applyMaterialField(scene, bus, editFieldId_, nextVal, true);
+                applyMaterialField(scene, bus, editFieldId_, nextVal, false);
             } else {
-                const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, nextVal, true);
+                const EditorHostEvent ev = applyLightOrGenField(scene, editFieldId_, nextVal, false);
                 if (ev != EditorHostEvent::None) hostEvent = ev;
             }
-            editStartValue_ = nextVal;
-            editBuffer_     = fmtCompact(nextVal, spec.prec);
-            editCaret_      = editBuffer_.size();
-            editDirty_      = false;
+            editStartValue_     = nextVal;
+            editBuffer_         = fmtCompact(nextVal, spec.prec);
+            editCaret_          = editBuffer_.size();
+            editDirty_          = false;
+            editSessionMutated_ = true;
         } else if (numCtrl && input.keyPressed == 'C') {
             gpu::Win32Window::copyTextToClipboard(nullptr, editBuffer_);
         } else if (numCtrl && input.keyPressed == 'V') {
@@ -3039,9 +3161,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (ev != EditorHostEvent::None) hostEvent = ev;
                 }
             }
-            scrubFieldId_  = kNumNone;
-            scrubMutated_  = false;
-            scrubAccumDip_ = 0.0;
+            scrubFieldId_             = kNumNone;
+            scrubMutated_             = false;
+            scrubAccumDip_            = 0.0;
+            suppressNextNumEditClick_ = false;
         } else if (input.leftDown) {
             f32 rawDx = input.mouseDeltaX;
             f32 rawDy = input.mouseDeltaY;
@@ -3395,6 +3518,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     u32 tabstripNode        = 0;
     u32 panelsNode          = 0;
     u32 hudNode             = 0;
+    std::array<u32, 3> hudHeaderNodes{};
+    std::array<u32, 9> hudCellNodes{};
     u32 openBtnNode         = 0;
     u32 saveBtnNode         = 0;
     u32 camBtnNode          = 0;
@@ -5423,7 +5548,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     hb.interactive         = !sclDisabled;
                     hb.blocksViewportInput = !sclDisabled;
                 }
-                yoga.beginBox(hb, (grpTracked && !sclDisabled) ? ph.act : 0u);
+                const u32 hNode = yoga.beginBox(hb, (grpTracked && !sclDisabled) ? ph.act : 0u);
+                hudHeaderNodes[static_cast<size_t>(ph.grpIdx)] = hNode;
                 const u32 txtCol = grpTracked ? (grpKeyed ? palette::kAnimKeyed : palette::kAnimTrack) : palette::kTextDim;
                 yoga.addText(ph.name, FontKind::Mono, 14.0f, txtCol);
                 yoga.endBox();
@@ -5460,7 +5586,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 yoga.addText(kAxNames[a], FontKind::Mono, 14.0f, kAxCols[a]);
                 yoga.endBox();
 
-                auto hudCell = [&](u32 fid, f64 val, AnimChannelKind ch, bool disabled) {
+                auto hudCell = [&](int colIdx, u32 fid, f64 val, AnimChannelKind ch, bool disabled) {
                     const bool ed = (editFieldId_ == fid);
                     BoxStyle cell{};
                     cell.dir          = FlexDir::Row;
@@ -5480,6 +5606,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     cell.interactive = !disabled;
                     cell.blocksViewportInput = true;
                     const u32 nId = yoga.beginBox(cell, disabled ? 0u : (kActNumEditBase + fid));
+                    hudCellNodes[static_cast<size_t>(a * 3 + colIdx)] = nId;
                     if (ed) activeNumEditNode = nId;
                     if (hasSel && !disabled) {
                         const u32 tc = ed ? packRgba8(255, 255, 255, 255) : channelColor(ch, palette::kTextEdit);
@@ -5488,9 +5615,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     yoga.endBox();
                 };
 
-                hudCell(kPosF[a], pArr[a], kChPos[a], !hasSel);
-                hudCell(kRotF[a], rArr[a], kChRot[a], !hasSel);
-                hudCell(kSclF[a], sArr[a], kChScl[a], !hasSel || gizmo.pivotEdit());
+                hudCell(0, kPosF[a], pArr[a], kChPos[a], !hasSel);
+                hudCell(1, kRotF[a], rArr[a], kChRot[a], !hasSel);
+                hudCell(2, kSclF[a], sArr[a], kChScl[a], !hasSel || gizmo.pivotEdit());
 
                 yoga.endBox();
             }
@@ -5833,6 +5960,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     lastTabstripRect_  = yoga.nodeRectPx(tabstripNode);
     lastPanelsRect_    = yoga.nodeRectPx(panelsNode);
     lastHudRect_       = hudNode ? yoga.nodeRectPx(hudNode) : Vec4f{};
+    for (size_t hi = 0; hi < 3u; ++hi) {
+        lastHudHeaderRects_[hi] = hudHeaderNodes[hi] ? yoga.nodeRectPx(hudHeaderNodes[hi]) : Vec4f{};
+    }
+    for (size_t ci = 0; ci < 9u; ++ci) {
+        lastHudCellRects_[ci] = hudCellNodes[ci] ? yoga.nodeRectPx(hudCellNodes[ci]) : Vec4f{};
+    }
     lastTextEditRect_  = activeTextEditNode ? yoga.nodeRectPx(activeTextEditNode) : Vec4f{};
     lastOpenBtnRect_   = openBtnNode ? yoga.nodeRectPx(openBtnNode) : Vec4f{};
     lastSaveBtnRect_   = saveBtnNode ? yoga.nodeRectPx(saveBtnNode) : Vec4f{};
@@ -6555,6 +6688,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 editCaret_      = editBuffer_.size();
                 editDirty_      = false;
                 editSelectAll_  = false;
+                snapshotNumericEditSession(fid, nextVal);
             }
         } else if (input.mouseInside && showDoc_ && insideRect(input.mouseX, input.mouseY, lastDocBodyRect_)) {
             docScrollLine_ = std::max(0, docScrollLine_ - static_cast<i32>(std::round(input.wheelDelta * 3.0f)));
@@ -7365,15 +7499,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
         } else if (actDbl >= kActNumEditBase && actDbl < kActNumEditBase + 160u) {
             const u32 fid = actDbl - kActNumEditBase;
-            const auto spec = numericFieldSpec(fid, scene, displayUnitScale(displayUnit_));
-            editFieldId_    = fid;
-            editStartValue_ = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
-            editBuffer_     = fmtCompact(editStartValue_, spec.prec);
-            editCaret_      = editBuffer_.size();
-            editDirty_      = false;
-            editSelectAll_  = true;
-            textEditMode_   = TextEditMode::None;
-            editingDoc_     = false;
+            if (editFieldId_ != kNumNone && editFieldId_ != fid) commitActiveNumericField(false);
+            beginNumericEdit(fid, true);
         }
     } else if (input.leftDoubleClicked && activeTab_ == PanelTab::Materials &&
                insideRect(input.mouseX, input.mouseY, lastPanelsRect_) && actDbl == 0 && !menuOpen_) {
@@ -8029,15 +8156,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     showCurves_ = true;
                     showToast("Appended channel to Curves");
                 } else {
-                    const auto spec = numericFieldSpec(fid, scene, displayUnitScale(displayUnit_));
-                    editFieldId_    = fid;
-                    editStartValue_ = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, state, meshes, compSel);
-                    editBuffer_     = fmtCompact(editStartValue_, spec.prec);
-                    editCaret_      = editBuffer_.size();
-                    editDirty_      = false;
-                    editSelectAll_  = false;
-                    textEditMode_   = TextEditMode::None;
-                    editingDoc_     = false;
+                    if (editFieldId_ != kNumNone && editFieldId_ != fid) commitActiveNumericField(false);
+                    beginNumericEdit(fid, false);
                 }
             }
         } else if (actClicked >= kActRowFoldBase && actClicked < kActRowFoldBase + 100000u) {
@@ -8702,6 +8822,12 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         if (scrubMutated_) {
             if (isMaterialField(scrubFieldId_) && activeMaterial_ < scene.materials().size()) {
                 bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", scrubBeforeMat_}, {"recordUndo", false}});
+            } else if (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ && !scrubBeforeRoots_.empty()) {
+                for (const auto& rs : scrubBeforeRoots_) {
+                    if (!scene.isAlive(rs.id)) continue;
+                    if (scrubAffectsPivot_) scene.setLocalPivot(rs.id, rs.beforePivot);
+                    else                    scene.setLocalTransform(rs.id, rs.beforeLocal);
+                }
             } else if (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
                 if (scrubAffectsPivot_) bus.dispatch("transform.setPivot", {{"entity", scrubEntity_}, {"pivot", scrubBeforePivot_}, {"recordUndo", false}});
                 else                    bus.dispatch("transform.setLocal", {{"entity", scrubEntity_}, {"matrix", scrubBeforeLocal_}, {"recordUndo", false}});
@@ -8740,9 +8866,29 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
             }
         }
     }
+    if (editFieldId_ != kNumNone && editSessionMutated_) {
+        const bool isCoordEd = (editFieldId_ >= kPosX && editFieldId_ <= kSclZ);
+        const bool isMatEd   = isMaterialField(editFieldId_);
+        if (isCoordEd && !editSessionBeforeRoots_.empty()) {
+            for (const auto& rs : editSessionBeforeRoots_) {
+                if (!scene.isAlive(rs.id)) continue;
+                if (editSessionAffectsPivot_) scene.setLocalPivot(rs.id, rs.beforePivot);
+                else                          scene.setLocalTransform(rs.id, rs.beforeLocal);
+            }
+        } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
+            bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", editSessionBeforeMat_}, {"recordUndo", false}});
+        } else {
+            applyLightOrGenField(scene, editFieldId_, editSessionOrigValue_, false);
+        }
+    }
+    editFieldId_              = kNumNone;
+    editDirty_                = false;
+    editSessionMutated_       = false;
+    editSessionBeforeRoots_.clear();
     scrubFieldId_             = kNumNone;
     scrubMutated_             = false;
     scrubAccumDip_            = 0.0;
+    scrubBeforeRoots_.clear();
     pendingNumScrubField_     = kNumNone;
     suppressNextNumEditClick_ = false;
     editSelectAll_            = false;
