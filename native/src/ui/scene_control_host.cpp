@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -25,9 +27,10 @@ namespace frame::ui {
 
 namespace {
 
-constexpr UINT kWmDrainToWeb = WM_APP + 1;
-constexpr UINT kWmShowState  = WM_APP + 2;
-constexpr UINT kWmShutdown   = WM_APP + 3;
+constexpr UINT kWmDrainToWeb   = WM_APP + 1;
+constexpr UINT kWmShowState    = WM_APP + 2;
+constexpr UINT kWmShutdown     = WM_APP + 3;
+constexpr UINT kWmSyncOverlays = WM_APP + 4;
 
 std::wstring utf8ToWide(std::string_view s) {
     if (s.empty()) return {};
@@ -367,6 +370,62 @@ private:
     Fn fn_;
 };
 
+template <typename Fn>
+class NewWindowRequestedHandler final : public ICoreWebView2NewWindowRequestedEventHandler {
+public:
+    explicit NewWindowRequestedHandler(Fn fn) : fn_(std::move(fn)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NewWindowRequestedEventHandler) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1u) + 1u); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const u32 n = ref_.fetch_sub(1u) - 1u; if (n == 0u) delete this; return n;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2NewWindowRequestedEventArgs* args) override {
+        return fn_(sender, args);
+    }
+private:
+    std::atomic<u32> ref_{1u};
+    Fn fn_;
+};
+
+// Chromeless surface document served at https://frame-control.local/surface.html.
+// Shares the same JS browsing context with index.html via NewWindowRequested.
+static constexpr std::string_view kSceneControlSurfaceHtml =
+R"FRAME_SC_SURF(<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scene Control | Frame</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;width:100%;height:100%;background:#202020;color:#d6d6d6;font:14px/20px ui-monospace,Menlo,Consolas,monospace;overflow:auto}
+button,input,select,textarea{font:inherit;color:inherit;background:#303030;border:1px solid #555;border-radius:4px;padding:5px 9px}
+button{cursor:pointer}
+button:hover:not(:disabled){background:#414141}
+button:disabled{opacity:.5;cursor:default}
+input[type="range"]{padding:0;background:transparent;border:0;accent-color:#8fb8ff;cursor:pointer}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="frame-surface-root" style="width:100%;min-height:100%"></div>
+<script>
+(() => {
+  const id = new URLSearchParams(location.search).get('id');
+  if (id && window.opener && typeof window.opener.__frameSurfaceReady === 'function') {
+    window.opener.__frameSurfaceReady(id, window);
+  }
+})();
+</script>
+</body>
+</html>
+)FRAME_SC_SURF";
+
 // Canonical Frame Scene Control HTML/JS Shell served at https://frame-control.local/index.html.
 // Mirrors index.html FrameSceneControl + createSceneProgramPlans + createSceneProgramRuntime
 // with bidirectional postMessage bridge to native CommandBus (window.frameAI / ctx.api / ctx.call).
@@ -501,23 +560,199 @@ function frameValueKey(input) {
   return parts.join('');
 }
 
-// Panel host (100% parity with index.html FrameSceneControl)
+// Panel & Multi-Surface host (100% parity with index.html FrameSceneControl)
 const emptyEl = document.getElementById('frame-control-empty');
 const contentEl = document.getElementById('frame-control-content');
 const declEl = document.getElementById('frame-control-decl');
 let declarativePrograms = [];
+let hostMetrics = { width: 1280, height: 720, fullscreen: false, defaultWindowVisible: false, playerInline: false };
+const pendingFullscreenReqs = new Map();
 
 const FrameSceneControl = (() => {
-  const panels = new Set(), mounted = new Map();
+  const MODES = ['auto', 'overlay', 'window'];
+  const ANCHORS = ['top-left', 'top-center', 'top-right', 'center-left', 'center', 'center-right', 'bottom-left', 'bottom-center', 'bottom-right', 'stretch'];
+  const ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/, BG_BAD = /[;{}<>]/;
+  const entries = new Map(), defaultMounted = new Map();
+  let seq = 0, navigationOwners = 0, defaultMode = 'auto', defaultOverlayOpen = false, defaultOverlayWin = null, defaultOverlaySlotReady = false;
+  let defaultConfig = { anchor: 'top-left', x: 16, y: 16, right: null, bottom: null, width: 360, height: 480, minWidth: null, minHeight: null, maxWidth: null, maxHeight: null, zIndex: 50, visible: true, title: 'Scene Control | Frame', resizable: true, background: '#202020' };
   const report = err => console.error('Scene Control panel failed', err);
-  function release(slot) {
-    slot.live = false;
-    try { slot.dispose?.(); } catch (err) { report(err); }
-    slot.root.remove();
+
+  function validateOpts(raw, isPatch = false) {
+    if (raw === undefined || raw === null) return {};
+    if (typeof raw !== 'object' || Array.isArray(raw)) throw TypeError('Scene Control surface options must be an object');
+    const out = {};
+    if ('id' in raw && raw.id !== undefined) {
+      if (isPatch) throw TypeError('Surface id cannot be changed');
+      if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) throw TypeError('Invalid Scene Control surface id');
+      out.id = raw.id;
+    }
+    if ('defaultNavigation' in raw && raw.defaultNavigation !== undefined) {
+      if (typeof raw.defaultNavigation !== 'boolean') throw TypeError('defaultNavigation must be a boolean');
+      out.defaultNavigation = raw.defaultNavigation;
+    }
+    if ('mode' in raw && raw.mode !== undefined) {
+      if (!MODES.includes(raw.mode)) throw TypeError('mode must be auto, overlay or window');
+      out.mode = raw.mode;
+    }
+    if ('anchor' in raw && raw.anchor !== undefined) {
+      if (!ANCHORS.includes(raw.anchor)) throw TypeError('Invalid surface anchor: ' + raw.anchor);
+      out.anchor = raw.anchor;
+    }
+    for (const k of ['x', 'y', 'right', 'bottom']) {
+      if (k in raw && raw[k] !== undefined) {
+        if (raw[k] === null) out[k] = null;
+        else if (typeof raw[k] === 'number' && Number.isFinite(raw[k])) out[k] = raw[k];
+        else throw TypeError(k + ' must be a finite number');
+      }
+    }
+    for (const k of ['width', 'height']) {
+      if (k in raw && raw[k] !== undefined) {
+        if (raw[k] === null || raw[k] === 'auto') out[k] = 'auto';
+        else if (typeof raw[k] === 'number' && Number.isFinite(raw[k]) && raw[k] >= 1) out[k] = raw[k];
+        else throw TypeError(k + ' must be "auto" or a positive finite number');
+      }
+    }
+    for (const k of ['minWidth', 'minHeight', 'maxWidth', 'maxHeight']) {
+      if (k in raw && raw[k] !== undefined) {
+        if (raw[k] === null) out[k] = null;
+        else if (typeof raw[k] === 'number' && Number.isFinite(raw[k]) && raw[k] >= 1) out[k] = raw[k];
+        else throw TypeError(k + ' must be a positive finite number');
+      }
+    }
+    if ('zIndex' in raw && raw.zIndex !== undefined) {
+      if (raw.zIndex === null) out.zIndex = null;
+      else if (typeof raw.zIndex === 'number' && Number.isInteger(raw.zIndex) && raw.zIndex >= -1000 && raw.zIndex <= 10000) out.zIndex = raw.zIndex;
+      else throw TypeError('zIndex must be an integer between -1000 and 10000');
+    }
+    if ('visible' in raw && raw.visible !== undefined) {
+      if (typeof raw.visible !== 'boolean') throw TypeError('visible must be a boolean');
+      out.visible = raw.visible;
+    }
+    if ('resizable' in raw && raw.resizable !== undefined) {
+      if (typeof raw.resizable !== 'boolean') throw TypeError('resizable must be a boolean');
+      out.resizable = raw.resizable;
+    }
+    if ('title' in raw && raw.title !== undefined) {
+      if (typeof raw.title !== 'string' || raw.title.length > 128) throw TypeError('title must be a string up to 128 characters');
+      out.title = raw.title;
+    }
+    if ('background' in raw && raw.background !== undefined) {
+      if (typeof raw.background !== 'string' || raw.background.length > 64 || BG_BAD.test(raw.background)) throw TypeError('Invalid background color');
+      out.background = raw.background;
+    }
+    return out;
   }
+
+  function computeOverlayRect(cfg, vpW, vpH, autoW, autoH) {
+    const anchor = cfg.anchor || 'top-left';
+    const hasX = typeof cfg.x === 'number', hasY = typeof cfg.y === 'number', hasR = typeof cfg.right === 'number', hasB = typeof cfg.bottom === 'number';
+    const xOff = hasX ? cfg.x : 0, yOff = hasY ? cfg.y : 0;
+    let w;
+    if (anchor === 'stretch' || (cfg.width === 'auto' && hasX && hasR)) w = Math.max(1, vpW - xOff - (hasR ? cfg.right : 0));
+    else w = cfg.width === 'auto' ? Math.max(1, autoW || 240) : cfg.width;
+    if (typeof cfg.minWidth === 'number') w = Math.max(w, cfg.minWidth);
+    if (typeof cfg.maxWidth === 'number') w = Math.min(w, cfg.maxWidth);
+    w = Math.max(1, Math.min(w, Math.max(1, vpW)));
+    let h;
+    if (anchor === 'stretch' || (cfg.height === 'auto' && hasY && hasB)) h = Math.max(1, vpH - yOff - (hasB ? cfg.bottom : 0));
+    else h = cfg.height === 'auto' ? Math.max(1, autoH || 120) : cfg.height;
+    if (typeof cfg.minHeight === 'number') h = Math.max(h, cfg.minHeight);
+    if (typeof cfg.maxHeight === 'number') h = Math.min(h, cfg.maxHeight);
+    h = Math.max(1, Math.min(h, Math.max(1, vpH)));
+    let left;
+    if (anchor.endsWith('-right')) left = vpW - w - (hasR ? cfg.right : xOff);
+    else if (anchor === 'center' || anchor.endsWith('-center')) left = Math.round((vpW - w) / 2) + xOff;
+    else left = xOff;
+    let top;
+    if (anchor.startsWith('bottom-')) top = vpH - h - (hasB ? cfg.bottom : yOff);
+    else if (anchor === 'center' || anchor.startsWith('center-')) top = Math.round((vpH - h) / 2) + yOff;
+    else top = yOff;
+    left = Math.max(0, Math.min(left, Math.max(0, vpW - w)));
+    top = Math.max(0, Math.min(top, Math.max(0, vpH - h)));
+    return { x: Math.round(left), y: Math.round(top), width: Math.round(w), height: Math.round(h) };
+  }
+)FRAME_SC_1",
+R"FRAME_SC_1B(
+  function serializeSurfaceCfg(id, cfg, order, modeOverride) {
+    return {
+      id, mode: modeOverride || cfg.mode, order: order || 0,
+      anchor: cfg.anchor || 'top-left',
+      x: cfg.x, y: cfg.y, right: cfg.right, bottom: cfg.bottom,
+      width: cfg.width, height: cfg.height,
+      minWidth: cfg.minWidth, minHeight: cfg.minHeight, maxWidth: cfg.maxWidth, maxHeight: cfg.maxHeight,
+      zIndex: cfg.zIndex ?? (50 + (order || 0)),
+      visible: cfg.visible !== false,
+      title: cfg.title || 'Scene Control | Frame',
+      resizable: cfg.resizable !== false,
+      background: cfg.background || '#202020'
+    };
+  }
+
+  function releaseSlot(slot) {
+    if (!slot) return;
+    slot.live = false;
+    if (slot.ownsNavigation) { slot.ownsNavigation = false; navigationOwners = Math.max(0, navigationOwners - 1); }
+    try { slot.dispose?.(); } catch (err) { report(err); }
+    try { slot.root?.remove?.(); } catch {}
+  }
+
+  function invokeMount(entry, win, doc, root, ownsNav) {
+    const slot = { root, live: true, dispose: null, ownsNavigation: !!ownsNav };
+    if (slot.ownsNavigation) navigationOwners++;
+    try {
+      const res = entry.mount({ window: win, document: doc, root, host: window, surface: entry.handle });
+      Promise.resolve(res).then(dispose => {
+        if (typeof dispose !== 'function') return;
+        if (slot.live) slot.dispose = dispose;
+        else try { dispose(); } catch (err) { report(err); }
+      }, err => {
+        if (slot.live) { root.textContent = err.message; root.setAttribute('role', 'alert'); }
+        report(err);
+      });
+    } catch (err) {
+      root.textContent = err.message;
+      root.setAttribute('role', 'alert');
+      report(err);
+    }
+    return slot;
+  }
+
+  function autoEntries() {
+    const list = [];
+    for (const e of entries.values()) if (e.mode === 'auto') list.push(e);
+    return list;
+  }
+
+  function effectiveDefaultOverlay() {
+    return defaultMode === 'overlay' || (defaultMode === 'auto' && !!hostMetrics.playerInline);
+  }
+
+  function resolvedModeOf(entry) {
+    if (entry.mode === 'overlay' || entry.mode === 'window') return entry.mode;
+    return effectiveDefaultOverlay() ? 'overlay' : 'window';
+  }
+
+  function snapshotOf(entry) {
+    const rMode = resolvedModeOf(entry);
+    const rect = rMode === 'overlay' ? computeOverlayRect(entry, hostMetrics.width, hostMetrics.height, entry.autoW || 240, entry.autoH || 120) : null;
+    const isOpen = entry.mode === 'auto'
+      ? (effectiveDefaultOverlay() ? (defaultOverlayOpen && defaultConfig.visible !== false) : !!hostMetrics.defaultWindowVisible)
+      : (entry.mode === 'overlay' ? (!!entry.opened && entry.visible) : (!!entry.opened && !entry.closedByUser && entry.visible));
+    return {
+      id: entry.id, mode: entry.mode, resolvedMode: rMode, open: isOpen, visible: entry.visible,
+      anchor: entry.anchor, x: entry.x, y: entry.y, right: entry.right, bottom: entry.bottom,
+      width: entry.width, height: entry.height,
+      minWidth: entry.minWidth, minHeight: entry.minHeight, maxWidth: entry.maxWidth, maxHeight: entry.maxHeight,
+      zIndex: entry.zIndex ?? (50 + entry.order), title: entry.title, resizable: entry.resizable,
+      background: entry.background, defaultNavigation: entry.defaultNavigation,
+      computedRect: rect
+    };
+  }
+
   function renderDeclarative() {
     declEl.innerHTML = '';
-    if (panels.size > 0 || !declarativePrograms.length) {
+    const autos = autoEntries();
+    if (autos.length > 0 || !declarativePrograms.length) {
       declEl.hidden = true;
       return;
     }
@@ -574,55 +809,405 @@ const FrameSceneControl = (() => {
     }
     declEl.hidden = !any;
   }
-  function sync() {
-    for (const [panel, slot] of mounted) {
-      if (!panels.has(panel)) { mounted.delete(panel); release(slot); }
+
+  function clearDefault() {
+    for (const slot of defaultMounted.values()) releaseSlot(slot);
+    defaultMounted.clear();
+  }
+)FRAME_SC_1B",
+R"FRAME_SC_1C(
+  function mountDefaultInto(win, doc, container, ownsNav) {
+    const autos = autoEntries();
+    for (const [entry, slot] of defaultMounted) {
+      if (!entries.has(entry.id) || entry.mode !== 'auto') { defaultMounted.delete(entry); releaseSlot(slot); }
     }
-    for (const panel of panels) {
-      if (mounted.has(panel)) continue;
-      const section = document.createElement('section');
-      const slot = { root: section, live: true, dispose: null };
-      contentEl.append(section);
-      mounted.set(panel, slot);
-      try {
-        const res = panel({ window, document, root: section, host: window });
-        Promise.resolve(res).then(dispose => {
-          if (typeof dispose !== 'function') return;
-          if (slot.live) slot.dispose = dispose;
-          else try { dispose(); } catch (err) { report(err); }
-        }, err => {
-          if (slot.live) { section.textContent = err.message; section.setAttribute('role', 'alert'); }
-          report(err);
-        });
-      } catch (err) {
-        section.textContent = err.message;
-        section.setAttribute('role', 'alert');
-        report(err);
+    for (const entry of autos) {
+      if (defaultMounted.has(entry)) continue;
+      const section = doc.createElement('section');
+      container.append(section);
+      defaultMounted.set(entry, invokeMount(entry, win, doc, section, ownsNav && !entry.defaultNavigation));
+    }
+  }
+
+  function syncDefault() {
+    const autos = autoEntries();
+    if (effectiveDefaultOverlay()) {
+      if (!defaultOverlayOpen) {
+        clearDefault();
+        if (defaultOverlayWin) { post({ type: 'surfaceDestroy', id: '__default__' }); defaultOverlayWin = null; defaultOverlaySlotReady = false; }
+        publishStatus();
+        return;
       }
+      post({ type: 'surfaceSync', surface: serializeSurfaceCfg('__default__', defaultConfig, 0, 'overlay') });
+      if (!defaultOverlayWin) {
+        defaultOverlaySlotReady = false;
+        defaultOverlayWin = window.open('https://frame-control.local/surface.html?id=__default__&mode=overlay', 'frame-sc-__default__');
+      } else if (defaultOverlaySlotReady) {
+        try {
+          const doc = defaultOverlayWin.document;
+          const root = doc.getElementById('frame-surface-root') || doc.body;
+          mountDefaultInto(defaultOverlayWin, doc, root, true);
+        } catch {}
+      }
+      publishStatus();
+      return;
     }
+    if (defaultOverlayWin) {
+      clearDefault();
+      post({ type: 'surfaceDestroy', id: '__default__' });
+      defaultOverlayWin = null;
+      defaultOverlaySlotReady = false;
+    }
+    mountDefaultInto(window, document, contentEl, false);
     renderDeclarative();
     const hasDecl = !declEl.hidden;
-    emptyEl.hidden = panels.size > 0 || hasDecl;
+    emptyEl.hidden = autos.length > 0 || hasDecl;
     publishStatus();
   }
-  function register(mount, { defaultNavigation = true } = {}) {
-    if (typeof defaultNavigation !== 'boolean') throw TypeError('defaultNavigation must be a boolean');
+
+  function applySurfaceRootStyling(entry, doc, root) {
+    doc.title = entry.title || 'Scene Control | Frame';
+    const bg = entry.background || '#202020';
+    doc.documentElement.style.background = bg;
+    doc.body.style.background = bg;
+    if (entry.mode === 'overlay') {
+      const stretchW = entry.anchor === 'stretch' || (entry.width === 'auto' && typeof entry.x === 'number' && typeof entry.right === 'number');
+      const stretchH = entry.anchor === 'stretch' || (entry.height === 'auto' && typeof entry.y === 'number' && typeof entry.bottom === 'number');
+      root.style.width = (entry.width === 'auto' && !stretchW) ? 'max-content' : '100%';
+      root.style.height = (entry.height === 'auto' && !stretchH) ? 'max-content' : '100%';
+      root.style.minHeight = (entry.height === 'auto' && !stretchH) ? '0' : '100%';
+      root.style.maxWidth = Math.max(1, Math.min(typeof entry.maxWidth === 'number' ? entry.maxWidth : hostMetrics.width, hostMetrics.width)) + 'px';
+      root.style.maxHeight = Math.max(1, Math.min(typeof entry.maxHeight === 'number' ? entry.maxHeight : hostMetrics.height, hostMetrics.height)) + 'px';
+    } else {
+      root.style.width = '100%';
+      root.style.minHeight = '100%';
+      root.style.height = '';
+      root.style.maxWidth = '';
+      root.style.maxHeight = '';
+    }
+  }
+
+  function teardownSurface(entry, destroyNative = true) {
+    if (entry.observer) { try { entry.observer.disconnect(); } catch {} entry.observer = null; }
+    if (entry.slot) { releaseSlot(entry.slot); entry.slot = null; }
+    entry.win = null;
+    entry.opened = false;
+    if (destroyNative) post({ type: 'surfaceDestroy', id: entry.id });
+  }
+
+  function openNativeSurface(entry) {
+    entry.closedByUser = false;
+    post({ type: 'surfaceSync', surface: serializeSurfaceCfg(entry.id, entry, entry.order) });
+    if (!entry.opened) {
+      entry.opened = true;
+      const target = 'frame-sc-' + entry.id.replace(/[^A-Za-z0-9_-]/g, '_');
+      entry.win = window.open('https://frame-control.local/surface.html?id=' + encodeURIComponent(entry.id) + '&mode=' + entry.mode, target);
+    } else if (entry.win) {
+      try {
+        const doc = entry.win.document;
+        const root = doc.getElementById('frame-surface-root') || doc.body;
+        applySurfaceRootStyling(entry, doc, root);
+      } catch {}
+    }
+  }
+
+  function syncEntry(entry) {
+    if (!entries.has(entry.id)) return;
+    if (entry.mode === 'auto') { teardownSurface(entry, true); syncDefault(); return; }
+    if (defaultMounted.has(entry)) { releaseSlot(defaultMounted.get(entry)); defaultMounted.delete(entry); syncDefault(); }
+    if (entry.mode === 'overlay') {
+      openNativeSurface(entry);
+    } else if (entry.mode === 'window') {
+      if (entry.visible) openNativeSurface(entry);
+      else teardownSurface(entry, true);
+    }
+    publishStatus();
+  }
+
+  window.__frameSurfaceReady = (id, childWin) => {
+    if (id === '__default__') {
+      defaultOverlayWin = childWin;
+      defaultOverlaySlotReady = true;
+      try {
+        const doc = childWin.document;
+        const root = doc.getElementById('frame-surface-root') || doc.body;
+        doc.documentElement.style.background = defaultConfig.background || '#202020';
+        doc.body.style.background = defaultConfig.background || '#202020';
+        clearDefault();
+        mountDefaultInto(childWin, doc, root, true);
+      } catch (err) { report(err); }
+      publishStatus();
+      return;
+    }
+    const entry = entries.get(id);
+    if (!entry || entry.mode === 'auto') {
+      post({ type: 'surfaceDestroy', id });
+      return;
+    }
+    entry.win = childWin;
+    entry.opened = true;
+    try {
+      const doc = childWin.document;
+      const root = doc.getElementById('frame-surface-root') || doc.body;
+      applySurfaceRootStyling(entry, doc, root);
+      if (entry.slot) { releaseSlot(entry.slot); entry.slot = null; }
+      const mountHost = doc.createElement('div');
+      mountHost.setAttribute('data-surface-id', entry.id);
+      root.replaceChildren(mountHost);
+      entry.slot = invokeMount(entry, childWin, doc, mountHost, entry.mode === 'overlay' && !entry.defaultNavigation);
+      if (entry.observer) { try { entry.observer.disconnect(); } catch {} entry.observer = null; }
+      if (entry.mode === 'overlay' && typeof childWin.ResizeObserver === 'function') {
+        const measure = () => {
+          const r = root.getBoundingClientRect();
+          const w = Math.max(1, Math.ceil(Math.max(r.width, root.scrollWidth || 0)));
+          const h = Math.max(1, Math.ceil(Math.max(r.height, root.scrollHeight || 0)));
+          if (w !== entry.autoW || h !== entry.autoH) {
+            entry.autoW = w; entry.autoH = h;
+            post({ type: 'surfaceMeasured', id: entry.id, width: w, height: h });
+          }
+        };
+        entry.observer = new childWin.ResizeObserver(measure);
+        entry.observer.observe(root);
+        measure();
+      }
+    } catch (err) { report(err); }
+    publishStatus();
+  };
+
+  function handleSurfaceClosedFromNative(id) {
+    if (id === '__default__') {
+      clearDefault();
+      defaultOverlayWin = null;
+      defaultOverlaySlotReady = false;
+      defaultOverlayOpen = false;
+      publishStatus();
+      return;
+    }
+    const entry = entries.get(id);
+    if (!entry) return;
+    if (entry.observer) { try { entry.observer.disconnect(); } catch {} entry.observer = null; }
+    if (entry.slot) { releaseSlot(entry.slot); entry.slot = null; }
+    entry.win = null;
+    entry.opened = false;
+    entry.closedByUser = true;
+    publishStatus();
+  }
+
+  function open(id) {
+    if (id === undefined || id === null) {
+      if (effectiveDefaultOverlay()) {
+        defaultOverlayOpen = true;
+        defaultConfig.visible = true;
+        syncDefault();
+        post({ type: 'defaultWindowCmd', action: 'close' });
+      } else {
+        post({ type: 'defaultWindowCmd', action: 'open' });
+        syncDefault();
+      }
+      return inspect();
+    }
+    const entry = entries.get(id);
+    if (!entry) throw Error('Unknown Scene Control surface: ' + id);
+    entry.visible = true;
+    if (entry.mode === 'auto') return open();
+    openNativeSurface(entry);
+    post({ type: 'surfaceFocus', id: entry.id });
+    publishStatus();
+    return snapshotOf(entry);
+  }
+
+  function focus(id) { return open(id); }
+
+  function close(id) {
+    if (id === undefined || id === null) {
+      if (effectiveDefaultOverlay()) {
+        defaultOverlayOpen = false;
+        syncDefault();
+      } else {
+        post({ type: 'defaultWindowCmd', action: 'close' });
+      }
+      return inspect();
+    }
+    const entry = entries.get(id);
+    if (!entry) throw Error('Unknown Scene Control surface: ' + id);
+    entry.visible = false;
+    if (entry.mode === 'auto') return close();
+    if (entry.mode === 'overlay') {
+      post({ type: 'surfaceSync', surface: serializeSurfaceCfg(entry.id, entry, entry.order) });
+    } else if (entry.mode === 'window') {
+      teardownSurface(entry, true);
+    }
+    publishStatus();
+    return snapshotOf(entry);
+  }
+
+  function updateDefault(patch) {
+    const p = validateOpts(patch, true);
+    const prevEffectiveOverlay = effectiveDefaultOverlay();
+    if (p.mode !== undefined) defaultMode = p.mode;
+    for (const k of ['anchor', 'x', 'y', 'right', 'bottom', 'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight', 'zIndex', 'visible', 'title', 'resizable', 'background']) {
+      if (k in p) defaultConfig[k] = p[k];
+    }
+    const nowOverlay = effectiveDefaultOverlay();
+    if (nowOverlay !== prevEffectiveOverlay) {
+      clearDefault();
+      if (nowOverlay) {
+        post({ type: 'defaultWindowCmd', action: 'close' });
+        defaultOverlayOpen = defaultConfig.visible !== false;
+      } else {
+        defaultOverlayOpen = false;
+        if (defaultOverlayWin) { post({ type: 'surfaceDestroy', id: '__default__' }); defaultOverlayWin = null; defaultOverlaySlotReady = false; }
+      }
+      syncDefault();
+    } else if (nowOverlay) {
+      if (defaultConfig.visible === false) defaultOverlayOpen = false;
+      syncDefault();
+    }
+    return inspect();
+  }
+
+  function update(id, patch) {
+    if (id === undefined || id === null || id === '__default__') return updateDefault(patch);
+    const entry = entries.get(id);
+    if (!entry) throw Error('Unknown Scene Control surface: ' + id);
+    const p = validateOpts(patch, true);
+    const prevMode = entry.mode;
+    for (const k of ['mode', 'anchor', 'x', 'y', 'right', 'bottom', 'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight', 'zIndex', 'visible', 'title', 'resizable', 'background', 'defaultNavigation']) {
+      if (k in p) entry[k] = p[k];
+    }
+    if (entry.mode !== prevMode) {
+      teardownSurface(entry, true);
+      syncEntry(entry);
+    } else if (entry.mode === 'overlay') {
+      openNativeSurface(entry);
+    } else if (entry.mode === 'window') {
+      if (!entry.visible) teardownSurface(entry, true);
+      else openNativeSurface(entry);
+    }
+    publishStatus();
+    return snapshotOf(entry);
+  }
+
+  function remove(id) {
+    const entry = entries.get(id);
+    if (!entry) return false;
+    entries.delete(id);
+    if (defaultMounted.has(entry)) { releaseSlot(defaultMounted.get(entry)); defaultMounted.delete(entry); syncDefault(); }
+    else teardownSurface(entry, true);
+    publishStatus();
+    return true;
+  }
+
+  function register(mount, options = {}) {
     if (typeof mount !== 'function') throw TypeError('Scene Control register expects a function receiving {window,document,root,host}.');
-    const panel = context => mount(context);
-    panels.add(panel);
-    sync();
+    const opts = validateOpts(options, false);
+    const id = opts.id || ('surface-' + (++seq));
+    if (entries.has(id)) throw Error('Scene Control surface id already exists: ' + id);
+    const order = ++seq;
+    const entry = {
+      id, order, mount,
+      mode: opts.mode || 'auto',
+      anchor: opts.anchor || 'top-left',
+      x: opts.x ?? null, y: opts.y ?? null, right: opts.right ?? null, bottom: opts.bottom ?? null,
+      width: opts.width ?? 'auto', height: opts.height ?? 'auto',
+      minWidth: opts.minWidth ?? null, minHeight: opts.minHeight ?? null, maxWidth: opts.maxWidth ?? null, maxHeight: opts.maxHeight ?? null,
+      zIndex: opts.zIndex ?? null,
+      visible: opts.visible !== undefined ? opts.visible : true,
+      title: opts.title || 'Scene Control | Frame',
+      resizable: opts.resizable !== undefined ? opts.resizable : true,
+      background: opts.background || '#202020',
+      defaultNavigation: opts.defaultNavigation !== undefined ? opts.defaultNavigation : true,
+      win: null, slot: null, observer: null, opened: false, closedByUser: false, autoW: 0, autoH: 0, handle: null
+    };
     let live = true;
-    return () => { if (!live) return; live = false; panels.delete(panel); sync(); };
+    const unregister = () => { if (!live) return; live = false; remove(id); };
+    const handle = Object.assign(unregister, {
+      id,
+      update: patch => update(id, patch),
+      open: () => open(id),
+      focus: () => focus(id),
+      close: () => close(id),
+      show: () => update(id, { visible: true }),
+      hide: () => update(id, { visible: false }),
+      inspect: () => entries.has(id) ? snapshotOf(entry) : null,
+      dispose: unregister
+    });
+    entry.handle = handle;
+    entries.set(id, entry);
+    if (entry.mode === 'auto') {
+      if (effectiveDefaultOverlay()) defaultOverlayOpen = true;
+      syncDefault();
+    } else {
+      syncEntry(entry);
+    }
+    return handle;
   }
+
+  function list() {
+    const out = [];
+    for (const e of entries.values()) out.push(snapshotOf(e));
+    return out;
+  }
+
+  function inspect(id) {
+    if (id !== undefined && id !== null) {
+      const e = entries.get(id);
+      return e ? snapshotOf(e) : null;
+    }
+    const openState = effectiveDefaultOverlay()
+      ? (defaultOverlayOpen && defaultConfig.visible !== false)
+      : !!hostMetrics.defaultWindowVisible;
+    return { open: openState, panels: entries.size, mode: defaultMode, fullscreen: !!hostMetrics.fullscreen, surfaces: list() };
+  }
+
+  function fullscreen(enabled) {
+    if (enabled !== undefined && typeof enabled !== 'boolean') throw TypeError('fullscreen enabled must be a boolean');
+    const reqId = 'fs_' + (++reqSerial);
+    return new Promise((resolve, reject) => {
+      pendingFullscreenReqs.set(reqId, { resolve, reject });
+      post({ type: 'fullscreenReq', id: reqId, hasValue: enabled !== undefined, enabled: !!enabled });
+    });
+  }
+
   function reset() {
-    panels.clear();
-    sync();
+    for (const entry of [...entries.values()]) teardownSurface(entry, true);
+    entries.clear();
+    clearDefault();
+    if (defaultOverlayWin) { post({ type: 'surfaceDestroy', id: '__default__' }); defaultOverlayWin = null; defaultOverlaySlotReady = false; }
+    defaultOverlayOpen = false;
+    defaultMode = 'auto';
+    syncDefault();
   }
-  function inspect() { return { open: true, panels: panels.size }; }
-  return Object.freeze({ register, inspect, reset, sync, setDeclarative(list) { declarativePrograms = Array.isArray(list) ? list : []; sync(); } });
+
+  function setHostMetrics(m) {
+    if (!m || typeof m !== 'object') return;
+    if (typeof m.width === 'number' && m.width >= 1) hostMetrics.width = m.width;
+    if (typeof m.height === 'number' && m.height >= 1) hostMetrics.height = m.height;
+    if (typeof m.fullscreen === 'boolean') hostMetrics.fullscreen = m.fullscreen;
+    if (typeof m.defaultWindowVisible === 'boolean') hostMetrics.defaultWindowVisible = m.defaultWindowVisible;
+    if (typeof m.playerInline === 'boolean') hostMetrics.playerInline = m.playerInline;
+    for (const entry of entries.values()) {
+      if (entry.mode === 'overlay' && entry.win) {
+        try {
+          const doc = entry.win.document;
+          const root = doc.getElementById('frame-surface-root') || doc.body;
+          applySurfaceRootStyling(entry, doc, root);
+        } catch {}
+      }
+    }
+  }
+
+  return Object.freeze({
+    register, open, focus, close, update, remove, list, inspect, fullscreen, reset,
+    sync: syncDefault,
+    get defaultNavigation() { return navigationOwners === 0; },
+    setDeclarative(list) { declarativePrograms = Array.isArray(list) ? list : []; syncDefault(); },
+    setHostMetrics,
+    handleSurfaceClosedFromNative
+  });
 })();
 window.frameControl = FrameSceneControl;
-)FRAME_SC_1",
+)FRAME_SC_1C",
 R"FRAME_SC_2(
 // Synced scene document snapshot from C++
 let docState = {
@@ -825,7 +1410,15 @@ const runtime = (() => {
       };
       if (host.getControl) {
         ctx.control = Object.freeze({
-          register: (mount, options) => { assertLive(i); const unreg = host.getControl().register(mount, options); cleanup(i, unreg); return unreg; }
+          register: (mount, options) => { assertLive(i); const unreg = host.getControl().register(mount, options); cleanup(i, unreg); return unreg; },
+          open: id => { assertLive(i); return host.getControl().open(id); },
+          close: id => { assertLive(i); return host.getControl().close(id); },
+          focus: id => { assertLive(i); return host.getControl().focus(id); },
+          update: (id, patch) => { assertLive(i); return host.getControl().update(id, patch); },
+          remove: id => { assertLive(i); return host.getControl().remove(id); },
+          list: () => { assertLive(i); return host.getControl().list(); },
+          inspect: id => { assertLive(i); return host.getControl().inspect(id); },
+          fullscreen: enabled => { assertLive(i); return host.getControl().fullscreen(enabled); }
         });
       }
       if (host.getCore) Object.defineProperty(ctx, 'core', { enumerable: true, get() { assertLive(i); return host.getCore(i.key); } });
@@ -1108,9 +1701,29 @@ window.chrome?.webview?.addEventListener('message', ev => {
     return;
   }
 
+  if (msg.type === 'hostMetrics') {
+    FrameSceneControl.setHostMetrics(msg);
+    return;
+  }
+
+  if (msg.type === 'surfaceClosed') {
+    if (typeof msg.id === 'string') FrameSceneControl.handleSurfaceClosedFromNative(msg.id);
+    return;
+  }
+
+  if (msg.type === 'fullscreenResult') {
+    const p = pendingFullscreenReqs.get(msg.id);
+    if (p) {
+      pendingFullscreenReqs.delete(msg.id);
+      if (typeof msg.fullscreen === 'boolean') hostMetrics.fullscreen = msg.fullscreen;
+      p.resolve({ fullscreen: !!msg.fullscreen });
+    }
+    return;
+  }
+
   if (msg.type === 'programCommand') {
     const { id, op, args = {} } = msg;
-    Promise.resolve().then(() => {
+    Promise.resolve().then(async () => {
       if (op === 'status') return runtime.status(args);
       if (op === 'start') return runtime.start(args);
       if (op === 'stop') return runtime.stop(args);
@@ -1118,6 +1731,44 @@ window.chrome?.webview?.addEventListener('message', ev => {
       if (op === 'invoke') return runtime.invoke(args);
       if (op === 'job') return runtime.poll(args);
       if (op === 'terminateContext') return runtime.terminateContext(args);
+      if (op === 'panel') {
+        const patch = {};
+        for (const k of ['mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','title','resizable','background']) {
+          if (args[k] !== undefined) patch[k] = args[k];
+        }
+        const act = args.action || 'inspect';
+        if (args.id !== undefined) {
+          if (Object.keys(patch).length) FrameSceneControl.update(args.id, patch);
+          if (act === 'inspect') return FrameSceneControl.inspect(args.id);
+          if (act === 'close') return FrameSceneControl.close(args.id);
+          if (act === 'open' || act === 'focus') return FrameSceneControl.open(args.id);
+          throw new Error('Invalid Scene Control panel action: ' + act);
+        }
+        if (Object.keys(patch).length) FrameSceneControl.update(null, patch);
+        if (act === 'inspect') return FrameSceneControl.inspect();
+        if (act === 'close') return FrameSceneControl.close();
+        if (act === 'open' || act === 'focus') return FrameSceneControl.open();
+        throw new Error('Invalid Scene Control panel action: ' + act);
+      }
+      if (op === 'surfaces') {
+        const act = args.action || 'list';
+        if (act === 'list') return { fullscreen: !!hostMetrics.fullscreen, surfaces: FrameSceneControl.list() };
+        if (act === 'fullscreen') return await FrameSceneControl.fullscreen(args.enabled);
+        if (act === 'inspect') return args.id !== undefined ? FrameSceneControl.inspect(args.id) : FrameSceneControl.inspect();
+        if (!args.id) throw new Error('Surface id is required for action: ' + act);
+        if (act === 'open') return FrameSceneControl.open(args.id);
+        if (act === 'focus') return FrameSceneControl.focus(args.id);
+        if (act === 'close') return FrameSceneControl.close(args.id);
+        if (act === 'remove') return { id: args.id, removed: FrameSceneControl.remove(args.id) };
+        if (act === 'update') {
+          const patch = {};
+          for (const k of ['mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','title','resizable','background']) {
+            if (args[k] !== undefined) patch[k] = args[k];
+          }
+          return FrameSceneControl.update(args.id, patch);
+        }
+        throw new Error('Unsupported surface action: ' + act);
+      }
       throw new Error('Unknown program operation: ' + op);
     }).then(result => {
       post({ type: 'cmdReply', id, ok: true, result });
@@ -1155,15 +1806,272 @@ static std::string buildSceneControlShellHtml() {
     return out;
 }
 
+struct StaWindowState;
+struct NativeSurface;
+
+struct SurfaceWndCtx {
+    StaWindowState* st   = nullptr;
+    NativeSurface*  surf = nullptr;
+};
+
+struct NativeSurface {
+    std::string id;
+    std::string mode       = "overlay"; // "overlay" | "window"
+    std::string anchor     = "top-left";
+    std::string title      = "Scene Control | Frame";
+    std::string background = "#202020";
+    bool        hasX       = false;
+    bool        hasY       = false;
+    bool        hasR       = false;
+    bool        hasB       = false;
+    f64         x          = 0.0;
+    f64         y          = 0.0;
+    f64         right      = 0.0;
+    f64         bottom     = 0.0;
+    bool        autoWidth  = true;
+    bool        autoHeight = true;
+    f64         width      = 240.0;
+    f64         height     = 120.0;
+    bool        hasMinW    = false;
+    bool        hasMinH    = false;
+    bool        hasMaxW    = false;
+    bool        hasMaxH    = false;
+    f64         minW       = 1.0;
+    f64         minH       = 1.0;
+    f64         maxW       = 100000.0;
+    f64         maxH       = 100000.0;
+    f64         autoW      = 240.0;
+    f64         autoH      = 120.0;
+    i32         zIndex     = 50;
+    u64         order      = 0;
+    bool        visible    = true;
+    bool        resizable  = true;
+    bool        destroying = false;
+    HWND        hwnd       = nullptr;
+    SurfaceWndCtx wndCtx{};
+    Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller;
+    Microsoft::WRL::ComPtr<ICoreWebView2>           webview;
+};
+
 struct StaWindowState {
-    SceneControlHost* host = nullptr;
+    SceneControlHost* host      = nullptr;
+    HWND              ownerHwnd = nullptr;
+    HWND              mainHwnd  = nullptr;
+    std::filesystem::path shellDir;
     Microsoft::WRL::ComPtr<ICoreWebView2Environment> env;
     Microsoft::WRL::ComPtr<ICoreWebView2Controller>  controller;
     Microsoft::WRL::ComPtr<ICoreWebView2>            webview;
+    std::unordered_map<std::string, std::unique_ptr<NativeSurface>> surfaces;
     std::function<void()>                            drainToWeb;
     std::function<void()>                            applyShowState;
     std::function<void()>                            onHide;
+    std::function<void()>                            repositionOverlays;
+    std::function<void(const std::string&)>          notifySurfaceClosed;
 };
+
+void parseHexRgb(std::string_view bg, u8& outR, u8& outG, u8& outB) {
+    outR = 0x20u; outG = 0x20u; outB = 0x20u;
+    if (bg.empty() || bg[0] != '#') return;
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    if (bg.size() == 4u) {
+        const int r = hex(bg[1]), g = hex(bg[2]), b = hex(bg[3]);
+        if (r >= 0 && g >= 0 && b >= 0) {
+            outR = static_cast<u8>(r * 17);
+            outG = static_cast<u8>(g * 17);
+            outB = static_cast<u8>(b * 17);
+        }
+    } else if (bg.size() >= 7u) {
+        const int r1 = hex(bg[1]), r2 = hex(bg[2]), g1 = hex(bg[3]), g2 = hex(bg[4]), b1 = hex(bg[5]), b2 = hex(bg[6]);
+        if (r1 >= 0 && r2 >= 0 && g1 >= 0 && g2 >= 0 && b1 >= 0 && b2 >= 0) {
+            outR = static_cast<u8>((r1 << 4) | r2);
+            outG = static_cast<u8>((g1 << 4) | g2);
+            outB = static_cast<u8>((b1 << 4) | b2);
+        }
+    }
+}
+
+std::string urlDecodeUtf8(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (src[i] == '%' && i + 2u < src.size()) {
+            const int hi = hex(src[i + 1u]), lo = hex(src[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2u;
+                continue;
+            }
+        } else if (src[i] == '+') {
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(src[i]);
+    }
+    return out;
+}
+
+std::string extractQueryParamUtf8(std::string_view uri, std::string_view key) {
+    const size_t q = uri.find('?');
+    if (q == std::string_view::npos) return {};
+    size_t pos = q + 1u;
+    while (pos < uri.size()) {
+        size_t amp = uri.find('&', pos);
+        if (amp == std::string_view::npos) amp = uri.size();
+        const std::string_view pair = uri.substr(pos, amp - pos);
+        const size_t eq = pair.find('=');
+        if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+            return urlDecodeUtf8(pair.substr(eq + 1u));
+        }
+        pos = amp + 1u;
+    }
+    return {};
+}
+
+struct DipRect {
+    f64 x = 0.0;
+    f64 y = 0.0;
+    f64 w = 240.0;
+    f64 h = 120.0;
+};
+
+DipRect computeOverlayRectDip(const NativeSurface& s, f64 vpW, f64 vpH) {
+    const f64 xOff = s.hasX ? s.x : 0.0;
+    const f64 yOff = s.hasY ? s.y : 0.0;
+    f64 w = 240.0;
+    if (s.anchor == "stretch" || (s.autoWidth && s.hasX && s.hasR)) {
+        w = std::max(1.0, vpW - xOff - (s.hasR ? s.right : 0.0));
+    } else {
+        w = s.autoWidth ? std::max(1.0, s.autoW > 0.0 ? s.autoW : 240.0) : s.width;
+    }
+    if (s.hasMinW) w = std::max(w, s.minW);
+    if (s.hasMaxW) w = std::min(w, s.maxW);
+    w = std::max(1.0, std::min(w, std::max(1.0, vpW)));
+
+    f64 h = 120.0;
+    if (s.anchor == "stretch" || (s.autoHeight && s.hasY && s.hasB)) {
+        h = std::max(1.0, vpH - yOff - (s.hasB ? s.bottom : 0.0));
+    } else {
+        h = s.autoHeight ? std::max(1.0, s.autoH > 0.0 ? s.autoH : 120.0) : s.height;
+    }
+    if (s.hasMinH) h = std::max(h, s.minH);
+    if (s.hasMaxH) h = std::min(h, s.maxH);
+    h = std::max(1.0, std::min(h, std::max(1.0, vpH)));
+
+    f64 left = xOff;
+    if (s.anchor.ends_with("-right")) {
+        left = vpW - w - (s.hasR ? s.right : xOff);
+    } else if (s.anchor == "center" || s.anchor.ends_with("-center")) {
+        left = std::round((vpW - w) * 0.5) + xOff;
+    }
+
+    f64 top = yOff;
+    if (s.anchor.starts_with("bottom-")) {
+        top = vpH - h - (s.hasB ? s.bottom : yOff);
+    } else if (s.anchor == "center" || s.anchor.starts_with("center-")) {
+        top = std::round((vpH - h) * 0.5) + yOff;
+    }
+
+    left = std::max(0.0, std::min(left, std::max(0.0, vpW - w)));
+    top  = std::max(0.0, std::min(top,  std::max(0.0, vpH - h)));
+    return {std::round(left), std::round(top), std::round(w), std::round(h)};
+}
+
+void applySurfaceConfigFromJson(const SimpleJson& sj, NativeSurface& s) {
+    if (const auto* v = sj.get("mode"); v && v->kind == SimpleJson::Kind::String) s.mode = v->sVal;
+    if (const auto* v = sj.get("anchor"); v && v->kind == SimpleJson::Kind::String) s.anchor = v->sVal;
+    if (const auto* v = sj.get("title"); v && v->kind == SimpleJson::Kind::String) s.title = v->sVal;
+    if (const auto* v = sj.get("background"); v && v->kind == SimpleJson::Kind::String) s.background = v->sVal;
+    if (const auto* v = sj.get("order"); v && v->kind == SimpleJson::Kind::Number) s.order = static_cast<u64>(std::max(0.0, v->nVal));
+    if (const auto* v = sj.get("zIndex"); v && v->kind == SimpleJson::Kind::Number) s.zIndex = static_cast<i32>(std::llround(v->nVal));
+    if (const auto* v = sj.get("visible"); v && v->kind == SimpleJson::Kind::Bool) s.visible = v->bVal;
+    if (const auto* v = sj.get("resizable"); v && v->kind == SimpleJson::Kind::Bool) s.resizable = v->bVal;
+
+    auto readOptNum = [&](const char* key, bool& has, f64& dst) {
+        if (const auto* v = sj.get(key)) {
+            if (v->kind == SimpleJson::Kind::Number) { has = true; dst = v->nVal; }
+            else if (v->kind == SimpleJson::Kind::Null) { has = false; dst = 0.0; }
+        }
+    };
+    readOptNum("x", s.hasX, s.x);
+    readOptNum("y", s.hasY, s.y);
+    readOptNum("right", s.hasR, s.right);
+    readOptNum("bottom", s.hasB, s.bottom);
+    readOptNum("minWidth", s.hasMinW, s.minW);
+    readOptNum("minHeight", s.hasMinH, s.minH);
+    readOptNum("maxWidth", s.hasMaxW, s.maxW);
+    readOptNum("maxHeight", s.hasMaxH, s.maxH);
+
+    if (const auto* v = sj.get("width")) {
+        if (v->kind == SimpleJson::Kind::Number && v->nVal >= 1.0) { s.autoWidth = false; s.width = v->nVal; }
+        else { s.autoWidth = true; }
+    }
+    if (const auto* v = sj.get("height")) {
+        if (v->kind == SimpleJson::Kind::Number && v->nVal >= 1.0) { s.autoHeight = false; s.height = v->nVal; }
+        else { s.autoHeight = true; }
+    }
+}
+
+void destroyNativeSurfaceHandles(NativeSurface& surf) {
+    surf.destroying = true;
+    if (surf.controller) {
+        surf.controller->Close();
+        surf.controller.Reset();
+    }
+    surf.webview.Reset();
+    if (surf.hwnd) {
+        SetWindowLongPtrW(surf.hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(surf.hwnd);
+        surf.hwnd = nullptr;
+    }
+}
+
+LRESULT CALLBACK surfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<SurfaceWndCtx*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_SIZE:
+        if (ctx && ctx->surf && ctx->surf->controller) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            ctx->surf->controller->put_Bounds(rc);
+        }
+        return 0;
+    case WM_CLOSE:
+        if (ctx && ctx->surf && ctx->st) {
+            if (ctx->surf->mode == "overlay" && !ctx->surf->destroying) {
+                return 0; // Chromeless overlays do not close via Alt+F4
+            }
+            const std::string closedId = ctx->surf->id;
+            StaWindowState* st = ctx->st;
+            destroyNativeSurfaceHandles(*ctx->surf);
+            st->surfaces.erase(closedId);
+            if (st->notifySurfaceClosed) st->notifySurfaceClosed(closedId);
+        }
+        return 0;
+    case WM_ERASEBKGND: {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        u8 r = 0x20u, g = 0x20u, b = 0x20u;
+        if (ctx && ctx->surf) parseHexRgb(ctx->surf->background, r, g, b);
+        HBRUSH br = CreateSolidBrush(RGB(r, g, b));
+        FillRect(reinterpret_cast<HDC>(wParam), &rc, br);
+        DeleteObject(br);
+        return 1;
+    }
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
 
 LRESULT CALLBACK sceneControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* st = reinterpret_cast<StaWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1185,12 +2093,22 @@ LRESULT CALLBACK sceneControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     case kWmShowState:
         if (st && st->applyShowState) st->applyShowState();
         return 0;
+    case kWmSyncOverlays:
+        if (st && st->repositionOverlays) st->repositionOverlays();
+        return 0;
     case kWmShutdown:
-        if (st && st->controller) {
-            st->controller->Close();
-            st->controller.Reset();
-            st->webview.Reset();
-            st->env.Reset();
+        if (st) {
+            for (auto& [sid, sp] : st->surfaces) {
+                (void)sid;
+                if (sp) destroyNativeSurfaceHandles(*sp);
+            }
+            st->surfaces.clear();
+            if (st->controller) {
+                st->controller->Close();
+                st->controller.Reset();
+                st->webview.Reset();
+                st->env.Reset();
+            }
         }
         DestroyWindow(hwnd);
         PostQuitMessage(0);
@@ -1283,6 +2201,45 @@ void SceneControlHost::closeWindow() {
     enqueueShowCommand(false, false);
 }
 
+void SceneControlHost::updateViewportMetrics(const HostViewportMetrics& metrics) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(metricsMutex_);
+        if (!hasViewportMetrics_ ||
+            viewportMetrics_.clientScreenX != metrics.clientScreenX ||
+            viewportMetrics_.clientScreenY != metrics.clientScreenY ||
+            std::abs(viewportMetrics_.vpX - metrics.vpX) > 0.5f ||
+            std::abs(viewportMetrics_.vpY - metrics.vpY) > 0.5f ||
+            std::abs(viewportMetrics_.vpW - metrics.vpW) > 0.5f ||
+            std::abs(viewportMetrics_.vpH - metrics.vpH) > 0.5f ||
+            std::abs(viewportMetrics_.dpiScale - metrics.dpiScale) > 0.001f ||
+            viewportMetrics_.visible != metrics.visible ||
+            viewportMetrics_.minimized != metrics.minimized ||
+            viewportMetrics_.fullscreen != metrics.fullscreen) {
+            viewportMetrics_ = metrics;
+            hasViewportMetrics_ = true;
+            changed = true;
+        }
+    }
+    if (changed) {
+        if (HWND h = hwnd_.load(std::memory_order_acquire)) {
+            PostMessageW(h, kWmSyncOverlays, 0, 0);
+        }
+    }
+}
+
+void SceneControlHost::setPlayerInlineMode(bool inlineMode) {
+    playerInlineMode_.store(inlineMode, std::memory_order_release);
+    if (HWND h = hwnd_.load(std::memory_order_acquire)) {
+        PostMessageW(h, kWmSyncOverlays, 0, 0);
+    }
+}
+
+void SceneControlHost::setFullscreenHandler(std::function<bool(std::optional<bool>)> handler) {
+    std::lock_guard<std::mutex> lk(metricsMutex_);
+    fullscreenHandler_ = std::move(handler);
+}
+
 void SceneControlHost::shutdown() {
     if (!threadStarted_.exchange(false, std::memory_order_acq_rel)) return;
     stopRequested_.store(true, std::memory_order_release);
@@ -1337,7 +2294,8 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool didCoInit = SUCCEEDED(coHr);
 
-    static constexpr wchar_t kClassName[] = L"FrameSceneControlWebView2Wnd";
+    static constexpr wchar_t kClassName[]        = L"FrameSceneControlWebView2Wnd";
+    static constexpr wchar_t kSurfaceClassName[] = L"FrameSceneControlSurfaceWnd";
     static std::atomic<bool> classRegistered{false};
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     if (!classRegistered.exchange(true)) {
@@ -1350,8 +2308,19 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         wc.hbrBackground = nullptr;
         wc.lpszClassName = kClassName;
         RegisterClassExW(&wc);
+
+        WNDCLASSEXW swc{};
+        swc.cbSize        = sizeof(swc);
+        swc.style         = CS_HREDRAW | CS_VREDRAW;
+        swc.lpfnWndProc   = surfaceWndProc;
+        swc.hInstance     = hInst;
+        swc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+        swc.hbrBackground = nullptr;
+        swc.lpszClassName = kSurfaceClassName;
+        RegisterClassExW(&swc);
     }
 
+    ownerHwnd_.store(ownerHwnd, std::memory_order_release);
     const UINT dpi = ownerHwnd ? GetDpiForWindow(ownerHwnd) : 96u;
     const int winW = MulDiv(420, static_cast<int>(dpi), 96);
     const int winH = MulDiv(520, static_cast<int>(dpi), 96);
@@ -1360,7 +2329,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         0, kClassName, L"Scene Control | Frame",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, winW, winH,
-        nullptr, nullptr, hInst, nullptr);
+        ownerHwnd, nullptr, hInst, nullptr);
     if (!hwnd) {
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
@@ -1372,27 +2341,102 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     }
 
     // Match Frame dark titlebar chrome (#000000 caption, #cfcfcf title text)
-    const BOOL darkMode = TRUE;
-    DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode));
-    const COLORREF capColor = RGB(0, 0, 0);
-    const COLORREF txtColor = RGB(0xCF, 0xCF, 0xCF);
-    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &capColor, sizeof(capColor));
-    DwmSetWindowAttribute(hwnd, 36 /*DWMWA_TEXT_COLOR*/,    &txtColor, sizeof(txtColor));
+    auto applyDarkChrome = [](HWND h) {
+        const BOOL darkMode = TRUE;
+        DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode));
+        const COLORREF capColor = RGB(0, 0, 0);
+        const COLORREF txtColor = RGB(0xCF, 0xCF, 0xCF);
+        DwmSetWindowAttribute(h, 35 /*DWMWA_CAPTION_COLOR*/, &capColor, sizeof(capColor));
+        DwmSetWindowAttribute(h, 36 /*DWMWA_TEXT_COLOR*/,    &txtColor, sizeof(txtColor));
+    };
+    applyDarkChrome(hwnd);
 
     StaWindowState st{};
-    st.host = this;
-    st.onHide = [this]() {
-        windowVisible_.store(false, std::memory_order_release);
+    st.host      = this;
+    st.ownerHwnd = ownerHwnd;
+    st.mainHwnd  = hwnd;
+
+    auto readMetricsSnapshot = [this]() -> HostViewportMetrics {
+        std::lock_guard<std::mutex> lk(metricsMutex_);
+        if (hasViewportMetrics_) return viewportMetrics_;
+        HostViewportMetrics fallback{};
+        fallback.visible = (ownerHwnd_.load(std::memory_order_acquire) != nullptr);
+        return fallback;
     };
-    st.applyShowState = [this, hwnd]() {
+
+    auto pushHostMetricsToWeb = [this, &readMetricsSnapshot]() {
+        if (!shellReady_.load(std::memory_order_acquire)) return;
+        const HostViewportMetrics m = readMetricsSnapshot();
+        const f64 d = std::max<f64>(m.dpiScale, 0.5);
+        const f64 wDip = std::max(1.0, static_cast<f64>(m.vpW) / d);
+        const f64 hDip = std::max(1.0, static_cast<f64>(m.vpH) / d);
+        std::ostringstream oss;
+        oss << "{\"type\":\"hostMetrics\",\"width\":" << std::round(wDip)
+            << ",\"height\":" << std::round(hDip)
+            << ",\"fullscreen\":" << (m.fullscreen ? "true" : "false")
+            << ",\"defaultWindowVisible\":" << (windowVisible_.load(std::memory_order_acquire) ? "true" : "false")
+            << ",\"playerInline\":" << (playerInlineMode_.load(std::memory_order_acquire) ? "true" : "false") << "}";
+        enqueueToWeb(oss.str());
+    };
+
+    st.repositionOverlays = [&st, &readMetricsSnapshot, &pushHostMetricsToWeb]() {
+        const HostViewportMetrics m = readMetricsSnapshot();
+        const f64 d = std::max<f64>(m.dpiScale, 0.5);
+        const f64 vpWDip = std::max(1.0, static_cast<f64>(m.vpW) / d);
+        const f64 vpHDip = std::max(1.0, static_cast<f64>(m.vpH) / d);
+
+        std::vector<NativeSurface*> overlays;
+        overlays.reserve(st.surfaces.size());
+        for (auto& [sid, sp] : st.surfaces) {
+            (void)sid;
+            if (!sp || !sp->hwnd) continue;
+            if (sp->mode == "overlay") overlays.push_back(sp.get());
+        }
+        std::sort(overlays.begin(), overlays.end(), [](const NativeSurface* a, const NativeSurface* b) {
+            if (a->zIndex != b->zIndex) return a->zIndex < b->zIndex;
+            return a->order < b->order;
+        });
+
+        const bool hostCanShow = (st.ownerHwnd != nullptr) && m.visible && !m.minimized && m.vpW >= 2.0f && m.vpH >= 2.0f;
+        for (NativeSurface* surf : overlays) {
+            const DipRect dr = computeOverlayRectDip(*surf, vpWDip, vpHDip);
+            const int sx = m.clientScreenX + static_cast<int>(std::lround(static_cast<f64>(m.vpX) + dr.x * d));
+            const int sy = m.clientScreenY + static_cast<int>(std::lround(static_cast<f64>(m.vpY) + dr.y * d));
+            const int sw = std::max(1, static_cast<int>(std::lround(dr.w * d)));
+            const int sh = std::max(1, static_cast<int>(std::lround(dr.h * d)));
+            const bool show = hostCanShow && surf->visible;
+            SetWindowPos(surf->hwnd, HWND_TOP, sx, sy, sw, sh,
+                         SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+            if (surf->controller) {
+                RECT cr{0, 0, sw, sh};
+                surf->controller->put_Bounds(cr);
+                surf->controller->put_IsVisible(show ? TRUE : FALSE);
+            }
+        }
+        pushHostMetricsToWeb();
+    };
+
+    st.notifySurfaceClosed = [this](const std::string& closedId) {
+        if (shellReady_.load(std::memory_order_acquire)) {
+            enqueueToWeb("{\"type\":\"surfaceClosed\",\"id\":" + jsonEsc(closedId) + "}");
+        }
+    };
+
+    st.onHide = [this, &pushHostMetricsToWeb]() {
+        windowVisible_.store(false, std::memory_order_release);
+        pushHostMetricsToWeb();
+    };
+    st.applyShowState = [this, hwnd, &pushHostMetricsToWeb]() {
         const int cmd = pendingShowState_.exchange(0, std::memory_order_acq_rel);
         if (cmd == 1 || cmd == 3) {
             ShowWindow(hwnd, SW_SHOW);
             if (cmd == 1) SetForegroundWindow(hwnd);
             windowVisible_.store(true, std::memory_order_release);
+            pushHostMetricsToWeb();
         } else if (cmd == 2) {
             ShowWindow(hwnd, SW_HIDE);
             windowVisible_.store(false, std::memory_order_release);
+            pushHostMetricsToWeb();
         }
     };
     st.drainToWeb = [this, &st]() {
@@ -1431,6 +2475,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     std::filesystem::create_directories(userDataDir, ec);
     const std::filesystem::path shellDir = std::filesystem::path(userDataDir) / L"shell";
     std::filesystem::create_directories(shellDir, ec);
+    st.shellDir = shellDir;
     const std::string shellHtml = buildSceneControlShellHtml();
     {
         std::ofstream shellOut(shellDir / L"index.html", std::ios::binary | std::ios::trunc);
@@ -1438,8 +2483,155 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
             shellOut.write(shellHtml.data(), static_cast<std::streamsize>(shellHtml.size()));
         }
     }
+    {
+        std::ofstream surfOut(shellDir / L"surface.html", std::ios::binary | std::ios::trunc);
+        if (surfOut) {
+            surfOut.write(kSceneControlSurfaceHtml.data(), static_cast<std::streamsize>(kSceneControlSurfaceHtml.size()));
+        }
+    }
 
-    auto* envHandler = new EnvCompletedHandler([this, hwnd, shellDir, &st](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+    auto attachNewWindowHandler = std::make_shared<std::function<void(ICoreWebView2*)>>();
+    *attachNewWindowHandler = [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler](ICoreWebView2* wv) {
+        if (!wv) return;
+        EventRegistrationToken nwTok{};
+        auto* nwHandler = new NewWindowRequestedHandler(
+            [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler](
+                ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                if (!args || !st.env) return S_OK;
+                LPWSTR uriW = nullptr;
+                args->get_Uri(&uriW);
+                const std::string uri = uriW ? wideToUtf8(uriW) : "";
+                if (uriW) CoTaskMemFree(uriW);
+                if (!uri.starts_with("https://frame-control.local/surface.html")) return S_OK;
+
+                const std::string sid  = extractQueryParamUtf8(uri, "id");
+                const std::string mode = extractQueryParamUtf8(uri, "mode");
+                if (sid.empty()) return S_OK;
+
+                auto& up = st.surfaces[sid];
+                if (!up) {
+                    up = std::make_unique<NativeSurface>();
+                    up->id = sid;
+                }
+                NativeSurface* surf = up.get();
+                if (!mode.empty()) surf->mode = mode;
+                if (surf->hwnd || surf->controller) {
+                    destroyNativeSurfaceHandles(*surf);
+                }
+                surf->destroying = false;
+                surf->wndCtx = {&st, surf};
+
+                const HostViewportMetrics m = readMetricsSnapshot();
+                const f64 d = std::max<f64>(m.dpiScale, 0.5);
+                HWND childHwnd = nullptr;
+                if (surf->mode == "overlay") {
+                    const DipRect dr = computeOverlayRectDip(*surf, std::max(1.0, m.vpW / d), std::max(1.0, m.vpH / d));
+                    const int sx = m.clientScreenX + static_cast<int>(std::lround(static_cast<f64>(m.vpX) + dr.x * d));
+                    const int sy = m.clientScreenY + static_cast<int>(std::lround(static_cast<f64>(m.vpY) + dr.y * d));
+                    const int sw = std::max(1, static_cast<int>(std::lround(dr.w * d)));
+                    const int sh = std::max(1, static_cast<int>(std::lround(dr.h * d)));
+                    childHwnd = CreateWindowExW(
+                        WS_EX_TOOLWINDOW,
+                        kSurfaceClassName,
+                        L"",
+                        WS_POPUP | WS_CLIPSIBLINGS,
+                        sx, sy, sw, sh,
+                        st.ownerHwnd, nullptr, hInst, nullptr);
+                } else {
+                    const DWORD style = surf->resizable
+                        ? WS_OVERLAPPEDWINDOW
+                        : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
+                    const int wDip = surf->autoWidth ? 420 : static_cast<int>(std::lround(surf->width));
+                    const int hDip = surf->autoHeight ? 520 : static_cast<int>(std::lround(surf->height));
+                    const int pw = std::max(120, static_cast<int>(std::lround(wDip * d)));
+                    const int ph = std::max(100, static_cast<int>(std::lround(hDip * d)));
+                    const int px = surf->hasX ? static_cast<int>(std::lround(surf->x * d)) : CW_USEDEFAULT;
+                    const int py = surf->hasY ? static_cast<int>(std::lround(surf->y * d)) : CW_USEDEFAULT;
+                    const std::wstring wtitle = utf8ToWide(surf->title.empty() ? "Scene Control | Frame" : surf->title);
+                    childHwnd = CreateWindowExW(
+                        0,
+                        kSurfaceClassName,
+                        wtitle.c_str(),
+                        style,
+                        px, py, pw, ph,
+                        st.ownerHwnd, nullptr, hInst, nullptr);
+                    if (childHwnd) applyDarkChrome(childHwnd);
+                }
+                if (!childHwnd) return S_OK;
+                surf->hwnd = childHwnd;
+                SetWindowLongPtrW(childHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&surf->wndCtx));
+
+                if (st.ownerHwnd != nullptr && surf->visible) {
+                    if (surf->mode == "overlay") {
+                        if (m.visible && !m.minimized && m.vpW >= 2.0f && m.vpH >= 2.0f) {
+                            ShowWindow(childHwnd, SW_SHOWNOACTIVATE);
+                        }
+                    } else {
+                        ShowWindow(childHwnd, SW_SHOW);
+                    }
+                }
+
+                Microsoft::WRL::ComPtr<ICoreWebView2Deferral> deferral;
+                args->GetDeferral(&deferral);
+                args->put_Handled(TRUE);
+
+                Microsoft::WRL::ComPtr<ICoreWebView2NewWindowRequestedEventArgs> argsRef(args);
+                auto* childCtrlHandler = new ControllerCompletedHandler(
+                    [this, &st, sid, childHwnd, argsRef, deferral, attachNewWindowHandler](
+                        HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
+                        auto it = st.surfaces.find(sid);
+                        if (FAILED(chr) || !ctrl || it == st.surfaces.end() || !it->second || it->second->hwnd != childHwnd) {
+                            if (ctrl) ctrl->Close();
+                            if (deferral) deferral->Complete();
+                            return S_OK;
+                        }
+                        NativeSurface* surf = it->second.get();
+                        surf->controller = ctrl;
+                        ctrl->get_CoreWebView2(&surf->webview);
+
+                        Microsoft::WRL::ComPtr<ICoreWebView2Controller2> ctrl2;
+                        if (SUCCEEDED(ctrl->QueryInterface(IID_PPV_ARGS(&ctrl2))) && ctrl2) {
+                            u8 r = 0x20u, g = 0x20u, b = 0x20u;
+                            parseHexRgb(surf->background, r, g, b);
+                            COREWEBVIEW2_COLOR bg{255, r, g, b};
+                            ctrl2->put_DefaultBackgroundColor(bg);
+                        }
+
+                        RECT rc{};
+                        GetClientRect(childHwnd, &rc);
+                        ctrl->put_Bounds(rc);
+                        ctrl->put_IsVisible(TRUE);
+
+                        if (surf->webview) {
+                            Microsoft::WRL::ComPtr<ICoreWebView2Settings> settings;
+                            if (SUCCEEDED(surf->webview->get_Settings(&settings)) && settings) {
+                                settings->put_IsScriptEnabled(TRUE);
+                                settings->put_IsWebMessageEnabled(TRUE);
+                                settings->put_AreDefaultScriptDialogsEnabled(TRUE);
+                                settings->put_IsStatusBarEnabled(FALSE);
+                            }
+                            Microsoft::WRL::ComPtr<ICoreWebView2_3> wv3;
+                            if (SUCCEEDED(surf->webview->QueryInterface(IID_PPV_ARGS(&wv3))) && wv3) {
+                                wv3->SetVirtualHostNameToFolderMapping(
+                                    L"frame-control.local", st.shellDir.c_str(),
+                                    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                            }
+                            if (*attachNewWindowHandler) (*attachNewWindowHandler)(surf->webview.Get());
+                            argsRef->put_NewWindow(surf->webview.Get());
+                        }
+                        if (deferral) deferral->Complete();
+                        if (surf->mode == "overlay" && st.repositionOverlays) st.repositionOverlays();
+                        return S_OK;
+                    });
+                st.env->CreateCoreWebView2Controller(childHwnd, childCtrlHandler);
+                childCtrlHandler->Release();
+                return S_OK;
+            });
+        wv->add_NewWindowRequested(nwHandler, &nwTok);
+        nwHandler->Release();
+    };
+
+    auto* envHandler = new EnvCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
         if (FAILED(hr) || !env) {
             std::lock_guard<std::mutex> lk(stateMutex_);
             char buf[96];
@@ -1449,7 +2641,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
             return S_OK;
         }
         st.env = env;
-        auto* ctrlHandler = new ControllerCompletedHandler([this, hwnd, shellDir, &st](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
+        auto* ctrlHandler = new ControllerCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
             if (FAILED(chr) || !ctrl) {
                 std::lock_guard<std::mutex> lk(stateMutex_);
                 char buf[96];
@@ -1502,7 +2694,9 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         const std::wstring uri = uriW ? uriW : L"";
                         if (uriW) CoTaskMemFree(uriW);
                         if (uri.starts_with(L"https://frame-control.local/")) {
-                            const std::string fallbackHtml = buildSceneControlShellHtml();
+                            const std::string fallbackHtml = uri.find(L"surface.html") != std::wstring::npos
+                                ? std::string(kSceneControlSurfaceHtml)
+                                : buildSceneControlShellHtml();
                             const size_t len = fallbackHtml.size();
                             HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len);
                             if (hMem) {
@@ -1531,8 +2725,10 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                     resHandler->Release();
                 }
 
+                if (*attachNewWindowHandler) (*attachNewWindowHandler)(st.webview.Get());
+
                 EventRegistrationToken msgTok{};
-                auto* msgHandler = new WebMessageHandler([this, hwnd](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                auto* msgHandler = new WebMessageHandler([this, hwnd, &st, &readMetricsSnapshot, &pushHostMetricsToWeb](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                     LPWSTR rawW = nullptr;
                     if (FAILED(args->TryGetWebMessageAsString(&rawW)) || !rawW) {
                         if (FAILED(args->get_WebMessageAsJson(&rawW)) || !rawW) return S_OK;
@@ -1548,6 +2744,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
 
                     if (type == "shellReady") {
                         shellReady_.store(true, std::memory_order_release);
+                        pushHostMetricsToWeb();
                         std::string syncMsg;
                         {
                             std::lock_guard<std::mutex> lk(stateMutex_);
@@ -1564,6 +2761,107 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         if (const auto* sj = j.get("status")) {
                             std::lock_guard<std::mutex> lk(stateMutex_);
                             cachedStatusJson_ = sj->rawSlice;
+                        }
+                        return S_OK;
+                    }
+                    if (type == "surfaceSync") {
+                        const auto* sj = j.get("surface");
+                        if (!sj || sj->kind != SimpleJson::Kind::Object) return S_OK;
+                        const auto* idJ = sj->get("id");
+                        if (!idJ || idJ->kind != SimpleJson::Kind::String || idJ->sVal.empty()) return S_OK;
+                        auto& up = st.surfaces[idJ->sVal];
+                        if (!up) {
+                            up = std::make_unique<NativeSurface>();
+                            up->id = idJ->sVal;
+                        }
+                        applySurfaceConfigFromJson(*sj, *up);
+                        if (up->hwnd) {
+                            if (up->controller) {
+                                Microsoft::WRL::ComPtr<ICoreWebView2Controller2> c2;
+                                if (SUCCEEDED(up->controller->QueryInterface(IID_PPV_ARGS(&c2))) && c2) {
+                                    u8 r = 0x20u, g = 0x20u, b = 0x20u;
+                                    parseHexRgb(up->background, r, g, b);
+                                    c2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{255, r, g, b});
+                                }
+                            }
+                            if (up->mode == "window") {
+                                SetWindowTextW(up->hwnd, utf8ToWide(up->title.empty() ? "Scene Control | Frame" : up->title).c_str());
+                                const HostViewportMetrics m = readMetricsSnapshot();
+                                const f64 d = std::max<f64>(m.dpiScale, 0.5);
+                                UINT flags = SWP_NOZORDER;
+                                if (!up->hasX || !up->hasY) flags |= SWP_NOMOVE;
+                                if (up->autoWidth || up->autoHeight) flags |= SWP_NOSIZE;
+                                const int px = static_cast<int>(std::lround(up->x * d));
+                                const int py = static_cast<int>(std::lround(up->y * d));
+                                const int pw = std::max(120, static_cast<int>(std::lround(up->width * d)));
+                                const int ph = std::max(100, static_cast<int>(std::lround(up->height * d)));
+                                if ((flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
+                                    SetWindowPos(up->hwnd, nullptr, px, py, pw, ph, flags);
+                                }
+                                if (st.ownerHwnd != nullptr) {
+                                    ShowWindow(up->hwnd, up->visible ? SW_SHOW : SW_HIDE);
+                                }
+                            } else if (st.repositionOverlays) {
+                                st.repositionOverlays();
+                            }
+                        }
+                        return S_OK;
+                    }
+                    if (type == "surfaceMeasured") {
+                        const auto* idJ = j.get("id");
+                        const auto* wJ  = j.get("width");
+                        const auto* hJ  = j.get("height");
+                        if (idJ && idJ->kind == SimpleJson::Kind::String &&
+                            wJ && wJ->kind == SimpleJson::Kind::Number &&
+                            hJ && hJ->kind == SimpleJson::Kind::Number) {
+                            auto it = st.surfaces.find(idJ->sVal);
+                            if (it != st.surfaces.end() && it->second) {
+                                it->second->autoW = std::max(1.0, wJ->nVal);
+                                it->second->autoH = std::max(1.0, hJ->nVal);
+                                if (it->second->mode == "overlay" && st.repositionOverlays) {
+                                    st.repositionOverlays();
+                                }
+                            }
+                        }
+                        return S_OK;
+                    }
+                    if (type == "surfaceDestroy") {
+                        const auto* idJ = j.get("id");
+                        if (idJ && idJ->kind == SimpleJson::Kind::String) {
+                            auto it = st.surfaces.find(idJ->sVal);
+                            if (it != st.surfaces.end()) {
+                                if (it->second) destroyNativeSurfaceHandles(*it->second);
+                                st.surfaces.erase(it);
+                            }
+                        }
+                        return S_OK;
+                    }
+                    if (type == "surfaceFocus") {
+                        const auto* idJ = j.get("id");
+                        if (idJ && idJ->kind == SimpleJson::Kind::String && st.ownerHwnd != nullptr) {
+                            auto it = st.surfaces.find(idJ->sVal);
+                            if (it != st.surfaces.end() && it->second && it->second->hwnd) {
+                                ShowWindow(it->second->hwnd, SW_SHOW);
+                                SetForegroundWindow(it->second->hwnd);
+                            }
+                        }
+                        return S_OK;
+                    }
+                    if (type == "defaultWindowCmd") {
+                        const auto* aJ = j.get("action");
+                        if (aJ && aJ->kind == SimpleJson::Kind::String) {
+                            if (aJ->sVal == "open" || aJ->sVal == "focus") {
+                                if (st.ownerHwnd != nullptr) {
+                                    ShowWindow(hwnd, SW_SHOW);
+                                    SetForegroundWindow(hwnd);
+                                }
+                                windowVisible_.store(true, std::memory_order_release);
+                                pushHostMetricsToWeb();
+                            } else if (aJ->sVal == "close") {
+                                ShowWindow(hwnd, SW_HIDE);
+                                windowVisible_.store(false, std::memory_order_release);
+                                pushHostMetricsToWeb();
+                            }
                         }
                         return S_OK;
                     }
@@ -1591,7 +2889,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         replyCv_.notify_all();
                         return S_OK;
                     }
-                    if (type == "aiCall" || type == "aiBatch" || type == "listTools" || type == "declWidget") {
+                    if (type == "aiCall" || type == "aiBatch" || type == "listTools" || type == "declWidget" || type == "fullscreenReq") {
                         PendingAiRequest req{};
                         req.kind = type;
                         if (const auto* idJ = j.get("id"); idJ && idJ->kind == SimpleJson::Kind::String) req.id = idJ->sVal;
@@ -1635,6 +2933,11 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         DispatchMessageW(&msg);
     }
 
+    for (auto& [sid, sp] : st.surfaces) {
+        (void)sid;
+        if (sp) destroyNativeSurfaceHandles(*sp);
+    }
+    st.surfaces.clear();
     if (st.controller) {
         st.controller->Close();
         st.controller.Reset();
@@ -1642,6 +2945,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     st.webview.Reset();
     st.env.Reset();
     hwnd_.store(nullptr, std::memory_order_release);
+    ownerHwnd_.store(nullptr, std::memory_order_release);
     windowVisible_.store(false, std::memory_order_release);
     if (didCoInit) CoUninitialize();
 #else
@@ -1747,6 +3051,28 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
 
     bool mutated = false;
     for (const auto& req : work) {
+        if (req.kind == "fullscreenReq") {
+            bool fsState = false;
+            std::optional<bool> desired;
+            SimpleJson j{};
+            if (parseSimpleJson(req.payloadJson, j)) {
+                const auto* hv = j.get("hasValue");
+                const auto* en = j.get("enabled");
+                if (hv && hv->kind == SimpleJson::Kind::Bool && hv->bVal && en && en->kind == SimpleJson::Kind::Bool) {
+                    desired = en->bVal;
+                }
+            }
+            std::function<bool(std::optional<bool>)> fn;
+            {
+                std::lock_guard<std::mutex> lk(metricsMutex_);
+                fn = fullscreenHandler_;
+                fsState = viewportMetrics_.fullscreen;
+            }
+            if (fn) fsState = fn(desired);
+            enqueueToWeb("{\"type\":\"fullscreenResult\",\"id\":" + jsonEsc(req.id) +
+                         ",\"fullscreen\":" + (fsState ? "true" : "false") + "}");
+            continue;
+        }
         if (req.kind == "declWidget") {
             SimpleJson j{};
             if (parseSimpleJson(req.payloadJson, j)) {

@@ -206,7 +206,38 @@
 
 ---
 
-## 🎯 СЛЕДУЮЩИЙ ЭТАП: Этап 4 — Движок Neira
+## 🎯 СЛЕДУЮЩИЙ ЧАТ (`продолжай`): Этап 6.2 — Модульный автономный `Frame.exe` + `Save as EXE` (EXE Player) + Автономный `Save as HTML`
+
+### ✅ Этап 6.1 (ЗАВЕРШЁН) — Унифицированный Multi-Overlay & Multi-Window Scene Control (`index.html` ↔ `Frame.exe` + AI API)
+- **Единая модель поверхностей (`FrameSceneControl` в `index.html`, `SceneControlHost` в `native/src/ui/scene_control_host.{hpp,cpp}`):**
+  - `ctx.control.register(mount, options)` / `window.frameControl.register(mount, options)` поддерживает `mode: "auto" | "overlay" | "window"`, `id`, `anchor` (`top-left`..`bottom-right`/`stretch`), `x`/`y`/`right`/`bottom`, `width`/`height` (число или `"auto"` по `ResizeObserver`), `min*/max*`, `zIndex`, `visible`, `title`, `resizable`, `background`, `defaultNavigation`.
+  - Нулевой дефолтный хром у `overlay` и `window` (без встроенных кнопок сворачивания/рамок — весь UI целиком задаётся внутри Scene Control).
+  - Возвращает вызываемую функцию `unregister` с живыми методами (`id`, `update`, `open`, `focus`, `close`, `show`, `hide`, `inspect`, `dispose`); тот же `surface` передаётся в `mount({ window, document, root, host, surface })`.
+  - В `Frame.exe`: неограниченное число непрозрачных безрамочных оверлеев (owned `WS_POPUP | WS_EX_TOOLWINDOW`, двигаются синхронно с окном через `Win32Window::setGeometryCallback`, пересчитываются в оконном и borderless fullscreen `F11`/`Alt+Enter`) + неограниченное число внешних окон (`WS_OVERLAPPEDWINDOW`) в **общем JS-реалме** через WebView2 `NewWindowRequested` + `surface.html`.
+  - AI API в обоих движках (`index.html`, `command_bus.cpp`, `main.cpp`): расширенный `programs.panel` (с опциональными `id`, `mode`, параметрами размещения) + новый `programs.surfaces` (`list`/`inspect`/`open`/`focus`/`close`/`update`/`remove`/`fullscreen`) + обновлённый `programs.describe`.
+- **Верификация Этапа 6.1:**
+  - `tests/scene-control-surfaces-browser.mjs` (17/17 PASS), `tests/scene-control-panel-browser.mjs`, `tests/popup-packaging.mjs`, `tests/scene-program-runtime.mjs`, `tests/scene-program-plans.mjs`, `tests/scene-program-browser.mjs` (220 checks), `tests/html-player-runtime-cpu.mjs`, `tests/html-player-dom.mjs`, `tests/html-player-package-cpu.mjs`, `tests/html-player-package.mjs`, `tests/html-player-navigation-browser.mjs`, `tests/web-sync-contract.mjs` — **100% PASS**.
+  - `frame_tests.exe --suite=Wave5SceneControlAndFirstClicks`: **65 assertions, 0 failures** (4 реальные WebView2-поверхности в одном JS-реалме, оконный 1280×720 → fullscreen 1920×1080 пересчёт якорей, живое переключение `overlay ↔ window`, чистый reset/shutdown); живой `--ai-pipe` smoke-тест на `frame_native.exe` — **PASS**; пересобран автономный `Frame.exe` (`ReleaseStandalone`).
+
+### 🎯 Этап 6.2 (АКТИВНЫЙ СЛЕДУЮЩИЙ ЧАТ) — Модульный автономный `Frame.exe` + `Save as EXE` (EXE Player) + Автономный `Save as HTML`
+**Согласованные требования пользователя:**
+1. **Чистый EXE Player (без полного редактора):** экспортированный `.exe` запускается сразу в режиме плеера — 100% DX12 вьюпорт с сохранённой Perspective-камерой, навигацией, шейдингом и анимацией, без редакторских панелей/гизмо/хелперов + `sceneControlHost.setPlayerInlineMode(true)` и Stage 6.1 multi-overlay / multi-window Scene Control поверх окна (включая `F11` / `Alt+Enter` / `ctx.control.fullscreen()`).
+2. **Упаковка всех внешних зависимостей внутрь оверлея `FRMP`:** бинарный `.hash` + внешние текстуры, HDRI-окружения, связанные `File Instance` (рекурсивно с компаньонами) и `frame.player-assets`.
+3. **Модульные отрезаемые блоки в редакторе `Frame.exe` (неиспользуемое НЕ попадает в экспорт):**
+   - База `Frame.exe` (~12.5 МиБ): движок + `FRMB` (DXIL ядра, Agility SDK 621, stock-модели, встроенные текстуры, `frame.ico`).
+   - Отрезаемый редакторский блок `web-exporter` (`index.html` + `wasm/frame-core.wasm`, ~2.1 МБ gz): встроен в `Frame.exe`, чтобы `Save as HTML` работал на любой машине без репозитория; **не копируется** в экспортируемый EXE Player.
+   - Отрезаемый блок `plugin:atomic` (`plugins/index.json`, `plugins/icons.json`, `plugins/atomic/{plugin.json,icon.svg,plugin.js}`, ~2.8 МБ gz): встроен в `Frame.exe` для автономного каталога и `Save as HTML` с Atomic; встраивается в HTML/EXE экспорт **только если сцена реально использует `atomic`**.
+4. **Чистый PE Overlay `FRMP` + фикс Agility-кэша на Win10:**
+   - При `Save as EXE` (`EXE player (.exe)` в меню Save `editor_ui.cpp` + `io.export` / `main.cpp` + `extra_io.{hpp,cpp}`) `Frame.exe` клонирует только чистую базу PE (до отрезаемых редакторских блоков/оверлеев) и дописывает `FRMP` payload + фиксированный footer (magic, offsets, sizes, checksum).
+   - Обновить `relaunchFromAgilityCacheIfNeeded` (`embedded_bundle.cpp`): на Win10 кэшировать в `%LOCALAPPDATA%\Frame\runtime_621_<hash>\Frame.exe` **только чистую базу PE (без сцены)** и передавать `--player-payload="<orig.exe>"`, чтобы разные плееры не конфликтовали и не копировали тяжёлые сцены.
+5. **Верификация Этапа 6.2:** end-to-end тест экспорта реального `.exe` (включая сцену с внешними ресурсами и multi-overlay Scene Control → запуск экспортированного `.exe`, проверка Player Mode без редактора, скриншот/проверка оверлеев и отсутствия лишних блоков по размеру) + тест автономного экспорта `.html` из отдельно скопированного `Frame.exe` (с Atomic и без Atomic) + пересборка `Frame.exe` + коммит и пуш.
+
+### Этап 6.3 (далее после 6.2, если нужно) — Нативный DX12 Atomic в `Frame.exe` / `EXE Player`
+- Порт ~1 387 строк `plugins/atomic/plugin.js` (NEP4 + ZBL compute, списки соседей, интегратор, импосторы атомов/связей, GPU-редукция габаритов) на DX12/Slang с переиспользованием единых бинарных весов **NEP89-1** (~2.7 МБ, без дублирования) и условным включением блока `plugin:atomic:native` в EXE Player только когда сцена использует Atomic.
+
+---
+
+## Следующий крупный этап (после Этапа 6): Этап 4 — Движок Neira
 
 ### ⚠️ Отложенная задача окружения
 - **Проверить DX12 Debug Layer после установки Windows Graphics Tools:** на текущем хосте `C:\Windows\System32\d3d12SDKLayers.dll` отсутствует (`HRESULT=0x887A002D`). После установки optional feature запустить `frame_tests.exe` и подтвердить 0 ошибок `ID3D12Debug6`.

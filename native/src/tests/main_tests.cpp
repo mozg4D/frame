@@ -7123,6 +7123,156 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                 }
                 CHECK(host.mountedPanelCount() == 0u,
                       "W5.1 New scene clears mounted WebView2 Scene Control panels cleanly");
+
+                // -------------------------------------------------------------
+                // 5. Unified Multi-Overlay & Multi-Window Scene Control Surfaces
+                //    (2 chromeless overlays + 2 external windows, shared JS realm,
+                //     windowed/fullscreen anchor math, live mode switch, AI API)
+                // -------------------------------------------------------------
+                {
+                    bool simFullscreen = false;
+                    ui::HostViewportMetrics vm{};
+                    vm.vpW = 1280.0f;
+                    vm.vpH = 720.0f;
+                    vm.dpiScale = 1.0f;
+                    vm.visible = false; // keep automated test headless/invisible
+                    vm.fullscreen = false;
+                    host.updateViewportMetrics(vm);
+                    host.setFullscreenHandler([&](std::optional<bool> desired) -> bool {
+                        if (desired.has_value()) simFullscreen = *desired;
+                        vm.fullscreen = simFullscreen;
+                        vm.vpW = simFullscreen ? 1920.0f : 1280.0f;
+                        vm.vpH = simFullscreen ? 1080.0f : 720.0f;
+                        host.updateViewportMetrics(vm);
+                        return simFullscreen;
+                    });
+
+                    const std::string multiJs =
+                        "export function activate(ctx) {"
+                        "  const state = { clicks: 0, mounted: {} };"
+                        "  globalThis.__multiSurfState = state;"
+                        "  ctx.control.register(({ document, root, surface }) => {"
+                        "    state.mounted[surface.id] = { docOk: document !== window.document, tag: root.getAttribute('data-surface-id') };"
+                        "    const b = document.createElement('button'); b.id = 'btn-spawn'; b.textContent = 'Spawn';"
+                        "    b.onclick = () => { state.clicks++; };"
+                        "    root.append(b);"
+                        "  }, { id: 'ov-tl', mode: 'overlay', anchor: 'top-left', x: 16, y: 16, width: 240, height: 110, background: '#181a1f' });"
+                        "  ctx.control.register(({ document, root, surface }) => {"
+                        "    state.mounted[surface.id] = { docOk: document !== window.document, tag: root.getAttribute('data-surface-id') };"
+                        "    const d = document.createElement('div'); d.textContent = 'HUD BR'; root.append(d);"
+                        "  }, { id: 'ov-br', mode: 'overlay', anchor: 'bottom-right', right: 20, bottom: 20, width: 220, height: 90, zIndex: 80 });"
+                        "  ctx.control.register(({ document, root, surface }) => {"
+                        "    state.mounted[surface.id] = { docOk: document !== window.document, title: document.title };"
+                        "    const d = document.createElement('div'); d.textContent = 'Win A'; root.append(d);"
+                        "  }, { id: 'win-a', mode: 'window', title: 'Inspector A', width: 360, height: 420 });"
+                        "  ctx.control.register(({ document, root, surface }) => {"
+                        "    state.mounted[surface.id] = { docOk: document !== window.document, title: document.title };"
+                        "    const d = document.createElement('div'); d.textContent = 'Win B'; root.append(d);"
+                        "  }, { id: 'win-b', mode: 'window', title: 'Inspector B', width: 300, height: 300 });"
+                        "}";
+
+                    auto ad2 = bus.dispatch("authorData.get", {{"owner", std::string("scene")}});
+                    CHECK(ad2.ok, "W5.2 authorData.get before multi-surface program");
+                    const size_t ep2 = ad2.message.find("\"epoch\":\"");
+                    const size_t ep2End = (ep2 != std::string::npos) ? ad2.message.find('"', ep2 + 9u) : std::string::npos;
+                    const std::string ep2Str = (ep2 != std::string::npos && ep2End != std::string::npos)
+                                                   ? ad2.message.substr(ep2 + 9u, ep2End - (ep2 + 9u))
+                                                   : "";
+                    const std::string s2Id = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+                    const std::string p2Id = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+                    const std::string req2 =
+                        "{\"op\":\"call\",\"tool\":\"authorData.replace\",\"args\":{"
+                        "\"owner\":\"scene\","
+                        "\"expected\":{\"epoch\":\"" + ep2Str + "\",\"revision\":0},"
+                        "\"records\":["
+                        "{\"id\":\"" + s2Id + "\",\"revision\":0,\"name\":\"Multi Surface Source\",\"kind\":\"source\",\"refs\":[],"
+                        "\"payload\":{\"language\":\"javascript\",\"text\":\"" + multiJs + "\"}},"
+                        "{\"id\":\"" + p2Id + "\",\"revision\":0,\"name\":\"Multi Surface Program\",\"kind\":\"opaque\","
+                        "\"refs\":[{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + s2Id + "\"}],"
+                        "\"payload\":{\"format\":\"frame.scene-control\",\"version\":1,\"data\":{\"source\":0,\"start\":\"ready\",\"context\":\"main\"}}}"
+                        "]}}";
+                    CHECK(editor::executeFrameAiJson(req2, bus, sc).find("\"ok\":true") != std::string::npos,
+                          "W5.2 install multi-surface Scene Control program");
+                    host.syncDocument(bus, sc, sc.documentGeneration(), true);
+
+                    // Wait until all 4 child WebView2 surfaces (2 overlays + 2 windows) finish NewWindowRequested + mount!
+                    const f64 t3 = Clock::nowMs();
+                    std::string mountStateJson;
+                    bool all4Mounted = false;
+                    while ((Clock::nowMs() - t3) < 10000.0) {
+                        host.pump(bus, sc);
+                        if (host.mountedPanelCount() == 4u &&
+                            host.evalDiagnosticJson("globalThis.__multiSurfState?.mounted || {}", bus, sc, mountStateJson, 2000u)) {
+                            if (mountStateJson.find("\"ov-tl\"") != std::string::npos &&
+                                mountStateJson.find("\"ov-br\"") != std::string::npos &&
+                                mountStateJson.find("\"win-a\"") != std::string::npos &&
+                                mountStateJson.find("\"win-b\"") != std::string::npos) {
+                                all4Mounted = true;
+                                break;
+                            }
+                        }
+                        Sleep(25);
+                    }
+                    CHECK(all4Mounted, "W5.2 all 4 WebView2 surfaces (2 overlays + 2 external windows) mounted in shared JS realm");
+                    CHECK(mountStateJson.find("\"Inspector A\"") != std::string::npos &&
+                          mountStateJson.find("\"Inspector B\"") != std::string::npos,
+                          "W5.2 dedicated external windows receive their exact titles in real WebView2");
+
+                    // Verify windowed 1280x720 bottom-right anchor math via programs.surfaces list
+                    std::string listOut;
+                    CHECK(host.callRuntimeCommand("surfaces", "{\"action\":\"list\"}", bus, sc, listOut, 4000u),
+                          "W5.2 programs.surfaces list succeeds");
+                    CHECK(listOut.find("\"id\":\"ov-br\"") != std::string::npos &&
+                          listOut.find("\"x\":1040") != std::string::npos &&
+                          listOut.find("\"y\":610") != std::string::npos,
+                          "W5.2 ov-br anchored at (1040, 610) in 1280x720 windowed mode");
+
+                    // Toggle fullscreen via ctx.control.fullscreen / programs.surfaces -> 1920x1080!
+                    std::string fsOut;
+                    CHECK(host.callRuntimeCommand("surfaces", "{\"action\":\"fullscreen\",\"enabled\":true}", bus, sc, fsOut, 4000u),
+                          "W5.2 programs.surfaces fullscreen(true) succeeds");
+                    CHECK(simFullscreen && fsOut.find("\"fullscreen\":true") != std::string::npos,
+                          "W5.2 fullscreen handler toggled host fullscreen state");
+
+                    // Wait briefly for hostMetrics to sync 1920x1080 and recheck ov-br anchor!
+                    const f64 t4 = Clock::nowMs();
+                    bool fsRectOk = false;
+                    while ((Clock::nowMs() - t4) < 3000.0) {
+                        host.pump(bus, sc);
+                        if (host.callRuntimeCommand("surfaces", "{\"action\":\"inspect\",\"id\":\"ov-br\"}", bus, sc, listOut, 2000u) &&
+                            listOut.find("\"x\":1680") != std::string::npos &&
+                            listOut.find("\"y\":970") != std::string::npos) {
+                            fsRectOk = true;
+                            break;
+                        }
+                        Sleep(15);
+                    }
+                    CHECK(fsRectOk, "W5.2 ov-br re-anchored to (1680, 970) in 1920x1080 fullscreen mode");
+
+                    // Switch ov-br live from overlay -> window and back to overlay via AI API!
+                    std::string updOut;
+                    CHECK(host.callRuntimeCommand("surfaces", "{\"action\":\"update\",\"id\":\"ov-br\",\"mode\":\"window\",\"title\":\"Detached HUD\"}", bus, sc, updOut, 4000u),
+                          "W5.2 live switch ov-br overlay -> window via programs.surfaces");
+                    CHECK(updOut.find("\"mode\":\"window\"") != std::string::npos,
+                          "W5.2 ov-br reports window mode");
+                    CHECK(host.callRuntimeCommand("surfaces", "{\"action\":\"update\",\"id\":\"ov-br\",\"mode\":\"overlay\",\"anchor\":\"top-right\",\"right\":12,\"y\":12}", bus, sc, updOut, 4000u),
+                          "W5.2 live switch ov-br window -> overlay at top-right");
+                    CHECK(updOut.find("\"mode\":\"overlay\"") != std::string::npos &&
+                          updOut.find("\"anchor\":\"top-right\"") != std::string::npos,
+                          "W5.2 ov-br restored as top-right overlay");
+
+                    // Clean up scene -> all 4 surfaces tear down
+                    sc.clear();
+                    host.syncDocument(bus, sc, sc.documentGeneration(), true);
+                    const f64 t5 = Clock::nowMs();
+                    while (host.mountedPanelCount() != 0u && (Clock::nowMs() - t5) < 4000.0) {
+                        host.pump(bus, sc);
+                        Sleep(15);
+                    }
+                    CHECK(host.mountedPanelCount() == 0u,
+                          "W5.2 New scene disposes all overlays and external WebView2 windows cleanly");
+                    host.setFullscreenHandler(nullptr);
+                }
             }
             host.shutdown();
             CHECK(!host.isStarted(), "W5.1 SceneControlHost shuts down cleanly");
