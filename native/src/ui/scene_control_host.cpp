@@ -1040,7 +1040,8 @@ R"FRAME_SC_1C(
     publishStatus();
     return snapshotOf(entry);
   }
-
+)FRAME_SC_1C",
+R"FRAME_SC_1D(
   function updateDefault(patch) {
     const p = validateOpts(patch, true);
     const prevEffectiveOverlay = effectiveDefaultOverlay();
@@ -1074,6 +1075,17 @@ R"FRAME_SC_1C(
     const prevMode = entry.mode;
     for (const k of ['mode', 'anchor', 'x', 'y', 'right', 'bottom', 'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight', 'zIndex', 'visible', 'title', 'resizable', 'background', 'defaultNavigation']) {
       if (k in p) entry[k] = p[k];
+    }
+    if ('defaultNavigation' in p) {
+      const slot = entry.slot || defaultMounted.get(entry) || null;
+      const canOwnNav = entry.mode === 'overlay' || (entry.mode === 'auto' && effectiveDefaultOverlay());
+      if (slot && canOwnNav) {
+        const wantNav = !entry.defaultNavigation;
+        if (wantNav !== slot.ownsNavigation) {
+          slot.ownsNavigation = wantNav;
+          navigationOwners = Math.max(0, navigationOwners + (wantNav ? 1 : -1));
+        }
+      }
     }
     if (entry.mode !== prevMode) {
       teardownSurface(entry, true);
@@ -1207,7 +1219,7 @@ R"FRAME_SC_1C(
   });
 })();
 window.frameControl = FrameSceneControl;
-)FRAME_SC_1C",
+)FRAME_SC_1D",
 R"FRAME_SC_2(
 // Synced scene document snapshot from C++
 let docState = {
@@ -1227,6 +1239,15 @@ const portableCore = {
   window,
   document,
   control: FrameSceneControl,
+  resourceURL(value) {
+    const raw = String(value ?? '');
+    if (/^(data:|blob:)/i.test(raw)) return raw;
+    if (!raw || /[\\:#]/.test(raw) || raw.startsWith('/')) throw new Error('Invalid resource path: ' + raw);
+    const cleaned = raw.replace(/^(?:\.\/)+/, '');
+    const parts = cleaned.split('/').filter(Boolean);
+    if (!parts.length || parts.some(p => p === '.' || p === '..')) throw new Error('Resource path escapes root: ' + raw);
+    return 'https://frame-assets.local/' + parts.map(p => encodeURIComponent(p)).join('/');
+  },
   transaction(fn) { return typeof fn === 'function' ? fn() : undefined; },
   refresh() {},
   engine: {
@@ -1663,7 +1684,7 @@ window.framePrograms = runtime;
 function publishStatus() {
   try {
     const st = runtime.status();
-    post({ type: 'statusSnapshot', panels: st.panels || 0, status: st });
+    post({ type: 'statusSnapshot', panels: st.panels || 0, defaultNavigation: FrameSceneControl.defaultNavigation, status: st });
   } catch {}
 }
 
@@ -2235,9 +2256,25 @@ void SceneControlHost::setPlayerInlineMode(bool inlineMode) {
     }
 }
 
+void SceneControlHost::setPlayerAssetsRoot(const std::filesystem::path& assetsDir,
+                                           const std::filesystem::path& fallbackDir) {
+    std::lock_guard<std::mutex> lk(metricsMutex_);
+    playerAssetsDir_         = assetsDir;
+    playerFallbackAssetsDir_ = fallbackDir;
+}
+
 void SceneControlHost::setFullscreenHandler(std::function<bool(std::optional<bool>)> handler) {
     std::lock_guard<std::mutex> lk(metricsMutex_);
     fullscreenHandler_ = std::move(handler);
+}
+
+void pumpOwnerSendMessagesIfSameThread(HWND owner) {
+    if (!owner) return;
+    if (GetWindowThreadProcessId(owner, nullptr) != GetCurrentThreadId()) return;
+    MSG msg{};
+    // Dispatches queued cross-thread SendMessages (e.g. CreateWindowExW / ShowWindow / DestroyWindow
+    // on owned WebView2 overlay windows) without removing or reordering posted input messages.
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
 }
 
 void SceneControlHost::shutdown() {
@@ -2246,7 +2283,19 @@ void SceneControlHost::shutdown() {
     if (HWND h = hwnd_.load(std::memory_order_acquire)) {
         PostMessageW(h, kWmShutdown, 0, 0);
     }
-    if (staThread_.joinable()) staThread_.join();
+    if (staThread_.joinable()) {
+        const HWND owner = ownerHwnd_.load(std::memory_order_acquire);
+        if (owner && GetWindowThreadProcessId(owner, nullptr) == GetCurrentThreadId()) {
+            HANDLE hThread = static_cast<HANDLE>(staThread_.native_handle());
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline) {
+                const DWORD w = MsgWaitForMultipleObjects(1u, &hThread, FALSE, 25u, QS_SENDMESSAGE);
+                if (w == WAIT_OBJECT_0) break;
+                pumpOwnerSendMessagesIfSameThread(owner);
+            }
+        }
+        staThread_.join();
+    }
     hwnd_.store(nullptr, std::memory_order_release);
     shellReady_.store(false, std::memory_order_release);
     windowVisible_.store(false, std::memory_order_release);
@@ -2490,12 +2539,142 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         }
     }
 
+    auto attachAssetsHandler = [this, &st](ICoreWebView2* wv) {
+        if (!wv) return;
+        wv->AddWebResourceRequestedFilter(L"https://frame-assets.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        EventRegistrationToken tok{};
+        auto* handler = new WebResourceHandler([this, &st](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+            Microsoft::WRL::ComPtr<ICoreWebView2WebResourceRequest> req;
+            if (FAILED(args->get_Request(&req)) || !req || !st.env) return S_OK;
+            LPWSTR uriW = nullptr;
+            req->get_Uri(&uriW);
+            const std::string uri = uriW ? wideToUtf8(uriW) : std::string{};
+            if (uriW) CoTaskMemFree(uriW);
+
+            constexpr std::string_view kPrefix = "https://frame-assets.local/";
+            if (!uri.starts_with(kPrefix)) return S_OK;
+            std::string relEnc = uri.substr(kPrefix.size());
+            if (const size_t q = relEnc.find('?'); q != std::string::npos) relEnc.resize(q);
+            if (const size_t h = relEnc.find('#'); h != std::string::npos) relEnc.resize(h);
+
+            std::string relUtf8;
+            relUtf8.reserve(relEnc.size());
+            auto hexVal = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            bool valid = !relEnc.empty();
+            for (size_t i = 0; i < relEnc.size() && valid; ++i) {
+                unsigned char ch = static_cast<unsigned char>(relEnc[i]);
+                if (ch == '%') {
+                    if (i + 2u >= relEnc.size() || hexVal(relEnc[i + 1u]) < 0 || hexVal(relEnc[i + 2u]) < 0) { valid = false; break; }
+                    ch = static_cast<unsigned char>(hexVal(relEnc[i + 1u]) * 16 + hexVal(relEnc[i + 2u]));
+                    i += 2u;
+                }
+                if (ch < 32u || ch == '\\' || ch == ':') { valid = false; break; }
+                relUtf8.push_back(static_cast<char>(ch));
+            }
+            const std::filesystem::path relPath = valid ? pathFromUtf8(relUtf8).lexically_normal() : std::filesystem::path{};
+            if (relPath.empty() || relPath.is_absolute()) valid = false;
+            if (valid) {
+                for (const auto& seg : relPath) {
+                    const std::string s = pathToUtf8(seg);
+                    if (s == "." || s == "..") { valid = false; break; }
+                }
+            }
+
+            std::filesystem::path primaryDir, fallbackDir;
+            {
+                std::lock_guard<std::mutex> lk(metricsMutex_);
+                primaryDir  = playerAssetsDir_;
+                fallbackDir = playerFallbackAssetsDir_;
+            }
+
+            std::vector<u8> bytes;
+            bool found = false;
+            auto tryLoadUnder = [&](const std::filesystem::path& root) -> bool {
+                if (root.empty()) return false;
+                std::error_code ec;
+                const auto canRoot = std::filesystem::weakly_canonical(root, ec);
+                if (ec) return false;
+                const auto cand = std::filesystem::weakly_canonical(canRoot / relPath, ec);
+                if (ec || !std::filesystem::is_regular_file(cand, ec) || ec) return false;
+                const auto within = cand.lexically_relative(canRoot);
+                if (within.empty() || within.is_absolute() || *within.begin() == "..") return false;
+                std::ifstream f(cand, std::ios::binary | std::ios::ate);
+                if (!f.is_open()) return false;
+                const auto sz = f.tellg();
+                if (sz < 0) return false;
+                bytes.resize(static_cast<size_t>(sz));
+                f.seekg(0, std::ios::beg);
+                if (sz > 0) f.read(reinterpret_cast<char*>(bytes.data()), sz);
+                return f.good();
+            };
+            if (valid) {
+                found = tryLoadUnder(primaryDir) || tryLoadUnder(fallbackDir);
+            }
+
+            auto mimeForW = [](std::string low) -> std::wstring {
+                for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (low.ends_with(".json")) return L"application/json";
+                if (low.ends_with(".js") || low.ends_with(".mjs")) return L"text/javascript";
+                if (low.ends_with(".wasm")) return L"application/wasm";
+                if (low.ends_with(".svg"))  return L"image/svg+xml";
+                if (low.ends_with(".png"))  return L"image/png";
+                if (low.ends_with(".jpg") || low.ends_with(".jpeg")) return L"image/jpeg";
+                if (low.ends_with(".webp")) return L"image/webp";
+                if (low.ends_with(".txt") || low.ends_with(".csv")) return L"text/plain; charset=utf-8";
+                if (low.ends_with(".html")) return L"text/html; charset=utf-8";
+                if (low.ends_with(".css"))  return L"text/css; charset=utf-8";
+                if (low.ends_with(".hash")) return L"application/x-frame-hash";
+                return L"application/octet-stream";
+            };
+
+            if (!found) {
+                Microsoft::WRL::ComPtr<ICoreWebView2WebResourceResponse> resp;
+                if (SUCCEEDED(st.env->CreateWebResourceResponse(nullptr, 404, L"Not Found",
+                                                                L"Access-Control-Allow-Origin: *\r\n", &resp)) && resp) {
+                    args->put_Response(resp.Get());
+                }
+                return S_OK;
+            }
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, std::max<size_t>(bytes.size(), 1u));
+            if (hMem) {
+                if (!bytes.empty()) {
+                    if (void* dst = GlobalLock(hMem)) {
+                        std::memcpy(dst, bytes.data(), bytes.size());
+                        GlobalUnlock(hMem);
+                    }
+                }
+                Microsoft::WRL::ComPtr<IStream> stream;
+                if (SUCCEEDED(CreateStreamOnHGlobal(hMem, TRUE, &stream)) && stream) {
+                    ULARGE_INTEGER uli{};
+                    uli.QuadPart = bytes.size();
+                    stream->SetSize(uli);
+                    const std::wstring headers = L"Content-Type: " + mimeForW(relUtf8) +
+                                                 L"\r\nAccess-Control-Allow-Origin: *\r\n";
+                    Microsoft::WRL::ComPtr<ICoreWebView2WebResourceResponse> resp;
+                    if (SUCCEEDED(st.env->CreateWebResourceResponse(stream.Get(), 200, L"OK", headers.c_str(), &resp)) && resp) {
+                        args->put_Response(resp.Get());
+                    }
+                } else {
+                    GlobalFree(hMem);
+                }
+            }
+            return S_OK;
+        });
+        wv->add_WebResourceRequested(handler, &tok);
+        handler->Release();
+    };
+
     auto attachNewWindowHandler = std::make_shared<std::function<void(ICoreWebView2*)>>();
-    *attachNewWindowHandler = [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler](ICoreWebView2* wv) {
+    *attachNewWindowHandler = [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler, attachAssetsHandler](ICoreWebView2* wv) {
         if (!wv) return;
         EventRegistrationToken nwTok{};
         auto* nwHandler = new NewWindowRequestedHandler(
-            [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler](
+            [this, hInst, &st, &readMetricsSnapshot, &applyDarkChrome, attachNewWindowHandler, attachAssetsHandler](
                 ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
                 if (!args || !st.env) return S_OK;
                 LPWSTR uriW = nullptr;
@@ -2577,7 +2756,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
 
                 Microsoft::WRL::ComPtr<ICoreWebView2NewWindowRequestedEventArgs> argsRef(args);
                 auto* childCtrlHandler = new ControllerCompletedHandler(
-                    [this, &st, sid, childHwnd, argsRef, deferral, attachNewWindowHandler](
+                    [this, &st, sid, childHwnd, argsRef, deferral, attachNewWindowHandler, attachAssetsHandler](
                         HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
                         auto it = st.surfaces.find(sid);
                         if (FAILED(chr) || !ctrl || it == st.surfaces.end() || !it->second || it->second->hwnd != childHwnd) {
@@ -2617,6 +2796,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                                     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
                             }
                             if (*attachNewWindowHandler) (*attachNewWindowHandler)(surf->webview.Get());
+                            attachAssetsHandler(surf->webview.Get());
                             argsRef->put_NewWindow(surf->webview.Get());
                         }
                         if (deferral) deferral->Complete();
@@ -2631,7 +2811,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         nwHandler->Release();
     };
 
-    auto* envHandler = new EnvCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+    auto* envHandler = new EnvCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler, attachAssetsHandler](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
         if (FAILED(hr) || !env) {
             std::lock_guard<std::mutex> lk(stateMutex_);
             char buf[96];
@@ -2641,7 +2821,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
             return S_OK;
         }
         st.env = env;
-        auto* ctrlHandler = new ControllerCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
+        auto* ctrlHandler = new ControllerCompletedHandler([this, hwnd, shellDir, &st, &readMetricsSnapshot, &pushHostMetricsToWeb, attachNewWindowHandler, attachAssetsHandler](HRESULT chr, ICoreWebView2Controller* ctrl) -> HRESULT {
             if (FAILED(chr) || !ctrl) {
                 std::lock_guard<std::mutex> lk(stateMutex_);
                 char buf[96];
@@ -2726,6 +2906,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                 }
 
                 if (*attachNewWindowHandler) (*attachNewWindowHandler)(st.webview.Get());
+                attachAssetsHandler(st.webview.Get());
 
                 EventRegistrationToken msgTok{};
                 auto* msgHandler = new WebMessageHandler([this, hwnd, &st, &readMetricsSnapshot, &pushHostMetricsToWeb](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
@@ -2757,6 +2938,9 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                     if (type == "statusSnapshot") {
                         if (const auto* pn = j.get("panels"); pn && pn->kind == SimpleJson::Kind::Number) {
                             panelCount_.store(static_cast<u32>(std::max(0.0, pn->nVal)), std::memory_order_release);
+                        }
+                        if (const auto* dn = j.get("defaultNavigation"); dn && dn->kind == SimpleJson::Kind::Bool) {
+                            defaultNavigation_.store(dn->bVal, std::memory_order_release);
                         }
                         if (const auto* sj = j.get("status")) {
                             std::lock_guard<std::mutex> lk(stateMutex_);
@@ -3042,6 +3226,7 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
 bool SceneControlHost::pump(editor::CommandBus& bus,
                             SceneStore& scene,
                             const std::function<void(const std::string& toolName)>& onToolExecuted) {
+    pumpOwnerSendMessagesIfSameThread(ownerHwnd_.load(std::memory_order_acquire));
     std::deque<PendingAiRequest> work;
     {
         std::lock_guard<std::mutex> lk(fromWebMutex_);

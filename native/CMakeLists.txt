@@ -156,6 +156,7 @@ add_library(frame_io STATIC
     src/io/gltf_io.cpp
     src/io/hash_codec.cpp
     src/io/mesh_io.cpp
+    src/io/player_overlay.cpp
     src/io/step_io.cpp
 )
 target_include_directories(frame_io PUBLIC src)
@@ -386,11 +387,13 @@ set(FRAME_BUNDLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/embedded_bundle")
 set(FRAME_BUNDLE_BIN "${FRAME_BUNDLE_DIR}/frame_bundle.bin")
 set(FRAME_BUNDLE_ICO "${FRAME_BUNDLE_DIR}/frame.ico")
 set(FRAME_BUNDLE_RC  "${FRAME_BUNDLE_DIR}/frame_bundle.rc")
+set(FRAME_MODULES_BIN "${FRAME_BUNDLE_DIR}/frame_modules.bin")
 set(FRAME_NATIVE_RC_SRC "")
 if(Python3_Interpreter_FOUND)
     add_custom_command(
         OUTPUT "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+            --mode=base
             --shaders "${CMAKE_CURRENT_BINARY_DIR}/shaders"
             --agility "${FRAME_AGILITY_DIR}/bin/x64"
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
@@ -405,6 +408,24 @@ if(Python3_Interpreter_FOUND)
     add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
     set_source_files_properties("${FRAME_BUNDLE_RC}" PROPERTIES OBJECT_DEPENDS "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO}")
     set(FRAME_NATIVE_RC_SRC "${FRAME_BUNDLE_RC}")
+
+    add_custom_command(
+        OUTPUT "${FRAME_MODULES_BIN}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+            --mode=build-modules
+            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            --out-dir "${FRAME_BUNDLE_DIR}"
+        DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../wasm/frame-core.wasm"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/icon.svg"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.js"
+        COMMENT "Packing detachable editor PE overlay blocks (web-exporter + plugin:atomic)"
+        VERBATIM
+    )
+    add_custom_target(frame_modules_gen DEPENDS "${FRAME_MODULES_BIN}")
 endif()
 
 # =============================================================================
@@ -417,6 +438,30 @@ add_executable(frame_native
 )
 if(TARGET frame_bundle_gen)
     add_dependencies(frame_native frame_bundle_gen)
+endif()
+if(TARGET frame_modules_gen)
+    add_dependencies(frame_native frame_modules_gen)
+    # Non-incremental link keeps POST_BUILD PE overlay attachment cleanly idempotent without LNK incremental warnings.
+    target_link_options(frame_native PRIVATE /INCREMENTAL:NO)
+    add_custom_command(TARGET frame_native POST_BUILD
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+            --mode=attach-modules
+            --exe "$<TARGET_FILE:frame_native>"
+            --modules-bin "${FRAME_MODULES_BIN}"
+            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        COMMENT "Attaching detachable editor FRMP overlay (web-exporter + plugin:atomic) to frame_native"
+        VERBATIM
+    )
+    add_custom_target(frame_native_modules_sync ALL
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
+            --mode=attach-modules
+            --exe "$<TARGET_FILE:frame_native>"
+            --modules-bin "${FRAME_MODULES_BIN}"
+            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        DEPENDS frame_native "${FRAME_MODULES_BIN}"
+        COMMENT "Synchronizing detachable FRMP overlay on frame_native"
+        VERBATIM
+    )
 endif()
 target_link_libraries(frame_native PRIVATE
     frame_render

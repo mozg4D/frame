@@ -41,6 +41,7 @@ add_library(frame_test_core STATIC
     "${FRAME_TEST_SRC}/io/gzip_codec.cpp"
     "${FRAME_TEST_SRC}/io/hash_codec.cpp"
     "${FRAME_TEST_SRC}/io/mesh_io.cpp"
+    "${FRAME_TEST_SRC}/io/player_overlay.cpp"
     "${FRAME_TEST_SRC}/io/step_io.cpp"
     "${FRAME_TEST_SRC}/editor/command_bus.cpp"
     "${FRAME_TEST_SRC}/editor/frame_ai_bridge.cpp"
@@ -109,7 +110,7 @@ set(FRAME_CPU_SUITES
     RealWebCoreHashFixtures Stage38CoreCompleteness Stage39HtmlUiParity
     Stage310FullCoreParity Stage311CoreFidelityAndPerf
     NavigationHoverAndDeterminism QaParityAndRegressions Wave2CoreParity Wave3RenderAndNavParity
-    Wave4GizmoInputMenusParity Wave5UiIconsMaterialParity CoreCoverageCombinations SurfaceCoverage)
+    Wave4GizmoInputMenusParity Wave5UiIconsMaterialParity Stage62ModularExeAndHtmlPlayer CoreCoverageCombinations SurfaceCoverage)
 foreach(suite IN LISTS FRAME_CPU_SUITES)
     add_test(NAME "native.cpu.${suite}" COMMAND frame_core_tests
         "--suite=${suite}" "--repo-root=${FRAME_TEST_REPO_ROOT}")

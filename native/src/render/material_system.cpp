@@ -1,4 +1,5 @@
 #include "render/material_system.hpp"
+#include "core/utf8_path.hpp"
 
 #include <objbase.h>
 #include <wincodec.h>
@@ -59,7 +60,26 @@ f32 srgbTextureToLinear(f32 value) {
     return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
 }
 
-u64 computeAssetContentHash(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
+std::filesystem::path resolveTextureAssetPath(const std::string& assetPath,
+                                              const std::filesystem::path& assetBaseDir,
+                                              const std::filesystem::path& fallbackAssetDir) {
+    std::filesystem::path p = pathFromUtf8(assetPath);
+    if (p.is_absolute()) return p;
+    std::error_code ec;
+    if (!assetBaseDir.empty()) {
+        const auto cand = assetBaseDir / p;
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+    }
+    if (!fallbackAssetDir.empty()) {
+        const auto cand = fallbackAssetDir / p;
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
+    }
+    return assetBaseDir.empty() ? p : (assetBaseDir / p);
+}
+
+u64 computeAssetContentHash(const TextureAssetRecord& asset,
+                            const std::filesystem::path& assetBaseDir,
+                            const std::filesystem::path& fallbackAssetDir) {
     u64 h = 14695981039346656037ull;
     auto mix = [&](const u8* p, size_t n) {
         for (size_t i = 0; i < n; ++i) { h ^= static_cast<u64>(p[i]); h *= 1099511628211ull; }
@@ -72,8 +92,7 @@ u64 computeAssetContentHash(const TextureAssetRecord& asset, const std::filesyst
         const u8 tag = 2u;
         mix(&tag, 1u);
         mix(reinterpret_cast<const u8*>(asset.path.data()), asset.path.size());
-        std::filesystem::path p(asset.path);
-        if (p.is_relative() && !assetBaseDir.empty()) p = assetBaseDir / p;
+        const std::filesystem::path p = resolveTextureAssetPath(asset.path, assetBaseDir, fallbackAssetDir);
         std::error_code ec;
         const auto sz = std::filesystem::file_size(p, ec);
         if (!ec) mix(reinterpret_cast<const u8*>(&sz), sizeof(sz));
@@ -973,7 +992,7 @@ bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
 u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
     if (!ctx_) return kInvalidU32;
     // Embedded assets can retain identical bytes while their path selects another recipe.
-    const u64 contentHash = (computeAssetContentHash(asset, assetBaseDir) ^ normalMapPresetIndex(asset.path)) * 1099511628211ull;
+    const u64 contentHash = (computeAssetContentHash(asset, assetBaseDir, fallbackAssetDir_) ^ normalMapPresetIndex(asset.path)) * 1099511628211ull;
     if (auto it = derivedNormalsByGuid_.find(asset.uid); it != derivedNormalsByGuid_.end()) {
         auto hit = derivedNormalHashByGuid_.find(asset.uid);
         if (hit != derivedNormalHashByGuid_.end() && hit->second == contentHash) {
@@ -990,8 +1009,7 @@ u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset,
     if (!asset.encodedBytes.empty()) {
         ok = decodeImageBytes(asset.encodedBytes, colorImg);
     } else if (!asset.path.empty()) {
-        std::filesystem::path p(asset.path);
-        if (p.is_relative() && !assetBaseDir.empty()) p = assetBaseDir / p;
+        const std::filesystem::path p = resolveTextureAssetPath(asset.path, assetBaseDir, fallbackAssetDir_);
         std::vector<u8> diskBytes;
         if (readFileBytes(p, diskBytes)) ok = decodeImageBytes(diskBytes, colorImg);
     }
@@ -1027,7 +1045,7 @@ u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset,
 
 u32 MaterialSystem::ensureTextureUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
     if (!ctx_) return kInvalidU32;
-    const u64 contentHash = computeAssetContentHash(asset, assetBaseDir);
+    const u64 contentHash = computeAssetContentHash(asset, assetBaseDir, fallbackAssetDir_);
     if (auto it = texturesByGuid_.find(asset.uid); it != texturesByGuid_.end()) {
         auto hit = textureHashByGuid_.find(asset.uid);
         if (hit != textureHashByGuid_.end() && hit->second == contentHash) {
@@ -1051,8 +1069,7 @@ u32 MaterialSystem::ensureTextureUploaded(const TextureAssetRecord& asset, const
     if (!asset.encodedBytes.empty()) {
         ok = decodeImageBytes(asset.encodedBytes, decoded);
     } else if (!asset.path.empty()) {
-        std::filesystem::path p(asset.path);
-        if (p.is_relative() && !assetBaseDir.empty()) p = assetBaseDir / p;
+        const std::filesystem::path p = resolveTextureAssetPath(asset.path, assetBaseDir, fallbackAssetDir_);
         std::vector<u8> diskBytes;
         if (readFileBytes(p, diskBytes)) {
             ok = decodeImageBytes(diskBytes, decoded);

@@ -5,6 +5,9 @@
 #include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
+#ifndef __EMSCRIPTEN__
+#include "io/player_overlay.hpp"
+#endif
 #include "io/step_io.hpp"
 
 #include <algorithm>
@@ -3238,12 +3241,20 @@ bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const Canonic
 
 bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                                   std::vector<u8>& outBytes, const std::string& title) {
-    return exportSceneToHtmlPlayerBytes(scene, meshes, outBytes, title, nullptr, nullptr);
+    return exportSceneToHtmlPlayerBytes(scene, meshes, outBytes, title, nullptr, {}, nullptr);
 }
 
 bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                                   std::vector<u8>& outBytes, const std::string& title,
                                   const ViewportCamera* perspectiveCamera, std::string* outError) {
+    return exportSceneToHtmlPlayerBytes(scene, meshes, outBytes, title, perspectiveCamera, {}, outError);
+}
+
+bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                  std::vector<u8>& outBytes, const std::string& title,
+                                  const ViewportCamera* perspectiveCamera,
+                                  const std::filesystem::path& sceneBaseDir,
+                                  std::string* outError) {
     outBytes.clear();
     if (outError) outError->clear();
     auto fail = [&](const std::string& message) {
@@ -3251,6 +3262,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         return false;
     };
 #ifdef __EMSCRIPTEN__
+    (void)scene; (void)meshes; (void)title; (void)perspectiveCamera; (void)sceneBaseDir;
     return fail("HTML Player export requires the matching application source and local resources");
 #else
 #if defined(__cpp_exceptions)
@@ -3259,6 +3271,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     // The exported document must run the same application. A geometry-only
     // fallback cannot retain the saved camera, authoring, programs or materials.
     std::filesystem::path templatePath;
+    std::filesystem::path selfExePath;
     std::vector<u8> templateBytes;
     std::vector<std::filesystem::path> templateCandidates = {
         std::filesystem::path("index.html"),
@@ -3270,7 +3283,8 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         wchar_t exeBuf[MAX_PATH * 4]{};
         const DWORD n = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
         if (n > 0 && n < std::size(exeBuf)) {
-            const std::filesystem::path exeDir = std::filesystem::path(exeBuf).parent_path();
+            selfExePath = std::filesystem::path(exeBuf);
+            const std::filesystem::path exeDir = selfExePath.parent_path();
             templateCandidates.push_back(exeDir / "index.html");
             templateCandidates.push_back(exeDir / ".." / "index.html");
             templateCandidates.push_back(exeDir / ".." / ".." / "index.html");
@@ -3285,8 +3299,24 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         if (!ec) break;
         templatePath.clear();
     }
-    if (templatePath.empty()) return fail("Matching Frame index.html is unavailable for HTML Player export");
-    const std::filesystem::path rootDir = templatePath.parent_path();
+    auto readEmbeddedFallback = [&](std::string_view relPath, std::vector<u8>& dst) -> bool {
+        if (lookupEmbeddedAsset(relPath, dst)) return true;
+        if (!selfExePath.empty() && readOverlayEntry(selfExePath, relPath, dst)) return true;
+        return false;
+    };
+    const bool hasDiskRoot = !templatePath.empty();
+    if (!hasDiskRoot) {
+        if (!readEmbeddedFallback("index.html", templateBytes) || templateBytes.empty()) {
+            return fail("Matching Frame index.html is unavailable for HTML Player export");
+        }
+    }
+    const std::filesystem::path rootDir = hasDiskRoot ? templatePath.parent_path() : std::filesystem::path{};
+    std::filesystem::path canonicalSceneBase;
+    if (!sceneBaseDir.empty()) {
+        std::error_code sec;
+        canonicalSceneBase = std::filesystem::canonical(sceneBaseDir, sec);
+        if (sec) canonicalSceneBase.clear();
+    }
     const std::string source(reinterpret_cast<const char*>(templateBytes.data()), templateBytes.size());
     const size_t head = source.find("<head");
     const size_t startAt = head == std::string::npos ? std::string::npos : source.find('>', head);
@@ -3368,6 +3398,33 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         if (path.ends_with(".webp")) return "image/webp";
         return "application/octet-stream";
     };
+    auto readResourceBytes = [&](const std::filesystem::path& relative, std::vector<u8>& outData) -> bool {
+        outData.clear();
+        std::error_code ec;
+        if (hasDiskRoot) {
+            const auto resolved = std::filesystem::canonical(rootDir / relative, ec);
+            if (!ec) {
+                const auto within = resolved.lexically_relative(rootDir);
+                if (!within.empty() && !within.is_absolute() && *within.begin() != "..") {
+                    if (readFileBytes(resolved, outData, nullptr)) return true;
+                }
+            }
+        }
+        if (!canonicalSceneBase.empty()) {
+            ec.clear();
+            const auto resolved = std::filesystem::canonical(canonicalSceneBase / relative, ec);
+            if (!ec) {
+                const auto within = resolved.lexically_relative(canonicalSceneBase);
+                if (!within.empty() && !within.is_absolute() && *within.begin() != "..") {
+                    if (readFileBytes(resolved, outData, nullptr)) return true;
+                }
+            }
+        }
+        std::string normKey = pathToUtf8(relative);
+        for (char& ch : normKey) if (ch == '\\') ch = '/';
+        if (readEmbeddedFallback(normKey, outData)) return true;
+        return false;
+    };
     auto embed = [&](const std::string& resource) -> bool {
         if (resource.empty() || resource.find_first_of("\\:#") != std::string::npos || resource[0] == '/' ||
             std::any_of(resource.begin(), resource.end(), [](unsigned char ch) { return ch < 32; }))
@@ -3393,22 +3450,19 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         }
         const auto relative = pathFromUtf8(decoded).lexically_normal();
         if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") return fail("Player resource escapes application root");
+        std::string genericRel = pathToUtf8(relative);
+        for (char& ch : genericRel) if (ch == '\\') ch = '/';
         std::string key;
         constexpr char hexDigits[] = "0123456789ABCDEF";
-        for (unsigned char ch : pathToUtf8(relative)) {
+        for (unsigned char ch : genericRel) {
             if (std::isalnum(ch) || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '~') key.push_back(static_cast<char>(ch));
             else { key.push_back('%'); key.push_back(hexDigits[ch >> 4]); key.push_back(hexDigits[ch & 15]); }
         }
         if (query != std::string::npos) key += resource.substr(query);
         if (!embedded.insert(key).second) return true;
-        std::error_code ec;
-        const auto resolved = std::filesystem::canonical(rootDir / relative, ec);
-        if (ec) return fail("Cannot embed Player resource: " + resource);
-        const auto within = resolved.lexically_relative(rootDir);
-        if (within.empty() || within.is_absolute() || *within.begin() == "..") return fail("Player resource escapes application root");
         std::vector<u8> bytes;
-        if (!readFileBytes(resolved, bytes, outError)) return false;
-        blobs.push_back({key, mimeFor(pathToUtf8(relative)), std::move(bytes)});
+        if (!readResourceBytes(relative, bytes)) return fail("Cannot embed Player resource: " + resource);
+        blobs.push_back({key, mimeFor(genericRel), std::move(bytes)});
         return true;
     };
     auto addText = [&](const std::string& path, const std::string& text) {
@@ -3417,50 +3471,14 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     };
     // The core module is a runtime dependency even for scenes without plugins.
     if (!embed("wasm/frame-core.wasm")) return false;
-    bool needCar = false, needHuman = false;
-    std::vector<std::string> declaredResources, declaredPlugins;
-    auto declarations = [&](Guid128 owner) -> bool {
-        const auto* envelope = scene.authorData().find(owner);
-        if (!envelope) return true;
-        for (const auto& [id, record] : envelope->records) {
-            if (record.kind != "opaque" || record.format != "frame.player-assets") continue;
-            hash::FrameValue value;
-            if (record.payloadVersion != 1.0 || record.rawDataValue.empty() ||
-                !hash::decodeFrameValue(record.rawDataValue, value) || value.kind != hash::FrameValue::Kind::Object)
-                return fail("Invalid Player assets declaration: " + id);
-            for (const auto& [key, list] : value.objectVal) {
-                if ((key != "resources" && key != "plugins" && key != "stock") || list.kind != hash::FrameValue::Kind::Array)
-                    return fail("Invalid Player assets declaration: " + id);
-                for (const auto& item : list.arrayVal) {
-                    if (item.kind != hash::FrameValue::Kind::String || item.strVal.empty()) return fail("Invalid Player asset name");
-                    if (key == "resources") {
-                        if (item.strVal.starts_with("__frame_files__/")) return fail("Reserved Player resource path");
-                        declaredResources.push_back(item.strVal);
-                    } else if (key == "plugins") declaredPlugins.push_back(item.strVal);
-                    else if (item.strVal == "car") needCar = true;
-                    else if (item.strVal == "human") needHuman = true;
-                    else return fail("Unknown Player stock asset: " + item.strVal);
-                }
-            }
-        }
-        return true;
-    };
-    if (!declarations({})) return false;
+
+    SceneAssetUsage usage{};
+    if (!analyzeSceneAssetUsage(scene, usage, outError)) return false;
+
     for (u32 i = 0; i < scene.count(); ++i) {
         const EntityId id = scene.entityIds()[i];
-        if (!declarations(scene.guids()[i])) return false;
-        if (const auto* stock = scene.stockAssetParams(id)) {
-            needCar |= stock->kind == "car"; needHuman |= stock->kind == "human";
-        }
         if (const auto* instance = scene.instanceParams(id); instance && !instance->externalFile.empty())
             return fail("Make linked file instances editable before native HTML Player export");
-        // Unsupported plugin authoring must not turn into a plausible package
-        // with empty catalogues. Preserve it in HASH and report the missing host.
-        if (const auto* opaque = scene.opaqueObjectParams(id); opaque && !opaque->empty()) {
-            hash::FrameValue value;
-            if (!hash::decodeFrameValue(*opaque, value)) return fail("Invalid retained object authoring");
-            if (value.findKey("plugin")) return fail("Used Player plugin resources are unavailable to the native exporter");
-        }
         if (const auto* camera = scene.cameraParams(id); camera && !camera->envImagePath.empty()) {
             const auto& path = camera->envImagePath;
             const auto guid = Guid128::fromHex(path);
@@ -3476,15 +3494,12 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         if (asset.path.starts_with("blob:")) return fail("Temporary image is missing its embedded bytes");
         if (!embed(asset.path)) return false;
     }
-    if (needCar && !embed("models/car.hash")) return false;
-    if (needHuman) for (const char* sex : {"male", "female"}) for (const char* pose : {"standing", "sitting", "walking"})
+    if (usage.needCar && !embed("models/car.hash")) return false;
+    if (usage.needHuman) for (const char* sex : {"male", "female"}) for (const char* pose : {"standing", "sitting", "walking"})
         if (!embed(std::string("models/human-") + sex + "-1-" + pose + ".hash")) return false;
-    std::sort(declaredResources.begin(), declaredResources.end());
-    for (const auto& path : declaredResources) if (!embed(path)) return false;
-    if (!declaredPlugins.empty()) return fail("Declared Player plugins require a packaged plugin manifest and resources");
-    addText("plugins/index.json", "[]");
-    addText("plugins/icons.json", "[]");
+    for (const auto& path : usage.declaredResources) if (!embed(path)) return false;
 
+    // Embed ONLY plugins actually used or declared by the scene (e.g. atomic from disk or detachable FRMP plugin:atomic block).
     auto jsonString = [](std::string_view text) {
         std::string escaped;
         constexpr char hex[] = "0123456789abcdef";
@@ -3496,6 +3511,104 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         }
         return escaped;
     };
+    auto extractTopJsonString = [](std::string_view json, std::string_view key, std::string& outVal) -> bool {
+        outVal.clear();
+        const std::string needle = "\"" + std::string(key) + "\"";
+        size_t p = json.find(needle);
+        if (p == std::string_view::npos) return false;
+        p += needle.size();
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p >= json.size() || json[p] != ':') return false;
+        ++p;
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p >= json.size() || json[p] != '"') return false;
+        ++p;
+        while (p < json.size()) {
+            const char ch = json[p++];
+            if (ch == '"') return true;
+            if (ch == '\\' && p < json.size()) { outVal.push_back(json[p++]); continue; }
+            outVal.push_back(ch);
+        }
+        return false;
+    };
+    auto extractJsonStringArray = [](std::string_view json, std::string_view key, std::vector<std::string>& outArr) {
+        outArr.clear();
+        const std::string needle = "\"" + std::string(key) + "\"";
+        size_t p = json.find(needle);
+        if (p == std::string_view::npos) return;
+        p += needle.size();
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p >= json.size() || json[p] != ':') return;
+        ++p;
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p >= json.size() || json[p] != '[') return;
+        ++p;
+        while (p < json.size()) {
+            while (p < json.size() && (std::isspace(static_cast<unsigned char>(json[p])) || json[p] == ',')) ++p;
+            if (p >= json.size() || json[p] == ']') break;
+            if (json[p] != '"') break;
+            ++p;
+            std::string item;
+            while (p < json.size() && json[p] != '"') {
+                if (json[p] == '\\' && p + 1u < json.size()) ++p;
+                item.push_back(json[p++]);
+            }
+            if (p < json.size() && json[p] == '"') { ++p; outArr.push_back(std::move(item)); }
+        }
+    };
+
+    std::vector<std::string> neededPlugins = usage.usedPlugins;
+    for (const auto& dp : usage.declaredPlugins) {
+        if (std::find(neededPlugins.begin(), neededPlugins.end(), dp) == neededPlugins.end()) {
+            neededPlugins.push_back(dp);
+        }
+    }
+    std::sort(neededPlugins.begin(), neededPlugins.end());
+
+    std::ostringstream pluginIndexOss, pluginIconsOss;
+    pluginIndexOss << '[';
+    pluginIconsOss << '[';
+    bool firstPlug = true;
+    for (const std::string& pid : neededPlugins) {
+        const bool validPid = !pid.empty() && pid.size() <= 128u &&
+                              ((pid[0] >= 'a' && pid[0] <= 'z') || (pid[0] >= '0' && pid[0] <= '9')) &&
+                              std::all_of(pid.begin(), pid.end(), [](char c) {
+                                  return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                              });
+        if (!validPid) return fail("Used Player plugin resources are unavailable: " + pid);
+        const std::string manifestRel = "plugins/" + pid + "/plugin.json";
+        std::vector<u8> manifestBytes;
+        if (!readResourceBytes(pathFromUtf8(manifestRel), manifestBytes) || manifestBytes.empty()) {
+            return fail("Used Player plugin resources are unavailable to the native exporter: " + pid);
+        }
+        const std::string_view mJson(reinterpret_cast<const char*>(manifestBytes.data()), manifestBytes.size());
+        std::string pName, pModule, pIcon;
+        if (!extractTopJsonString(mJson, "name", pName) || pName.empty()) pName = pid;
+        if (!extractTopJsonString(mJson, "module", pModule) || pModule.empty()) {
+            return fail("Invalid Player plugin manifest (missing module): " + pid);
+        }
+        if (!extractTopJsonString(mJson, "icon", pIcon) || pIcon.empty()) {
+            return fail("Invalid Player plugin manifest (missing icon): " + pid);
+        }
+        if (!embed(manifestRel)) return false;
+        if (!embed("plugins/" + pid + "/" + pModule)) return false;
+        if (!embed("plugins/" + pid + "/" + pIcon)) return false;
+        std::vector<std::string> extraAssets;
+        extractJsonStringArray(mJson, "assets", extraAssets);
+        for (const std::string& assetRel : extraAssets) {
+            if (!embed("plugins/" + pid + "/" + assetRel)) return false;
+        }
+        if (!firstPlug) { pluginIndexOss << ','; pluginIconsOss << ','; }
+        firstPlug = false;
+        pluginIndexOss << '"' << jsonString(pid + "/plugin.json") << '"';
+        pluginIconsOss << "{\"id\":\"" << jsonString(pid)
+                       << "\",\"name\":\"" << jsonString(pName)
+                       << "\",\"icon\":\"" << jsonString(pid + "/" + pIcon) << "\"}";
+    }
+    pluginIndexOss << ']';
+    pluginIconsOss << ']';
+    addText("plugins/index.json", pluginIndexOss.str());
+    addText("plugins/icons.json", pluginIconsOss.str());
     std::string sceneName = title.empty() ? "scene" : title;
     for (const char* extension : {".html", ".htm", ".hash"}) if (sceneName.ends_with(extension)) {
         sceneName.resize(sceneName.size() - std::strlen(extension)); break;

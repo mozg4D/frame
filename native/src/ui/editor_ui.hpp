@@ -88,6 +88,7 @@ enum class EditorHostEvent : u32 {
     ExportStep,
     ExportGltf,
     ExportHtml,
+    ExportExe,
     OpenRecentFile,
     ShareScene,
     Undo,

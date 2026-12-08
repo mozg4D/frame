@@ -72,6 +72,11 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
                                   std::vector<u8>& outBytes, const std::string& title,
                                   const ViewportCamera* perspectiveCamera,
                                   std::string* outError = nullptr);
+bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                  std::vector<u8>& outBytes, const std::string& title,
+                                  const ViewportCamera* perspectiveCamera,
+                                  const std::filesystem::path& sceneBaseDir,
+                                  std::string* outError = nullptr);
 
 // File path convenience wrappers (auto-dispatching by extension for .ply/.vtk/.3mf/.svg/.dxf/.step/.gltf/.html)
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
