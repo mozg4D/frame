@@ -3,6 +3,7 @@
 // Native 1px Hardware Line-List Pipelines:
 // 1) msMeshEdgeLines + psMeshEdgeLines:
 //    - Direct Mesh Shader ([outputtopology("line")], 64 verts, 192 line prims) consuming DrawMeshlets[]!
+//    - Lossless analytical meshlet-sphere & per-edge D3D12 16.8 zero-diamond-exit + homogeneous frustum culling!
 //    - Pure Wireframe (mode 7) & Pure Isoparms (mode 9): DepthTest OFF -> true see-through front+back edges
 //      with AGENTS.md part tint (material hue or stable object/occurrence hue, cyan selected, amber hovered).
 //    - Solid + Classified Cage Isoparms (mode 8): Read-only Reverse-Z depth + incident-triangle visBuf certification
@@ -23,10 +24,10 @@ struct LineVertOut {
 };
 
 struct LinePrimOut {
-    nointerpolation uint  colorRgba8 : LINECOL;
-    nointerpolation uint  instAndBit : INSTBIT; // low 31 bits = instIdx + 1, bit 31 = isClassified
-    nointerpolation uint  triId      : TRIID;   // (localMeshlet << 8) | localTri for exact self-occlusion
-    bool                  cull       : SV_CullPrimitive;
+    nointerpolation uint colorRgba8 : LINECOL;
+    nointerpolation uint instAndBit : INSTBIT; // low 31 bits = instIdx + 1, bit 31 = isClassified
+    nointerpolation uint triId      : TRIID;   // (localMeshlet << 8) | localTri for exact self-occlusion
+    bool                 cull       : SV_CullPrimitive;
 };
 
 struct LinePrimPsIn {
@@ -66,7 +67,67 @@ inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     return packRgba8Unorm(float4(tint, 1.0f));
 }
 
+// Keep groupshared footprint strictly 1024 B (sLineClip[64]) for maximum Mesh Shader CTA occupancy!
 groupshared float4 sLineClip[64];
+
+// Exact homogeneous clip-frustum & D3D12 16.8 zero-diamond-exit culling:
+// Rejects off-screen edges and sub-pixel edges guaranteed to cross 0 pixel-diamond boundaries (x +- y = k + 0.5).
+inline bool cullLineSegment(float4 c0, float4 c1) {
+    if ((c0.w <= 0.0f && c1.w <= 0.0f) ||
+        (c0.x < -c0.w && c1.x < -c1.w) || (c0.x > c0.w && c1.x > c1.w) ||
+        (c0.y < -c0.w && c1.y < -c1.w) || (c0.y > c0.w && c1.y > c1.w) ||
+        (c0.z <  0.0f && c1.z <  0.0f) || (c0.z > c0.w && c1.z > c1.w)) {
+        return true;
+    }
+    if (c0.w > 0.0f && c1.w > 0.0f) {
+        float invW0 = rcp(c0.w);
+        float invW1 = rcp(c1.w);
+        float2 p0 = float2(c0.x * invW0 * 0.5f + 0.5f, 0.5f - c0.y * invW0 * 0.5f) * gFrame.viewportSize.xy;
+        float2 p1 = float2(c1.x * invW1 * 0.5f + 0.5f, 0.5f - c1.y * invW1 * 0.5f) * gFrame.viewportSize.xy;
+        float u0 = p0.x + p0.y + 0.5f, u1 = p1.x + p1.y + 0.5f;
+        float v0 = p0.x - p0.y + 0.5f, v1 = p1.x - p1.y + 0.5f;
+        if (floor(min(u0, u1) - 0.01f) == floor(max(u0, u1) + 0.01f) &&
+            floor(min(v0, v1) - 0.01f) == floor(max(v0, v1) + 0.01f)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Lossless whole-meshlet empty-diamond check: returns true ONLY when the entire projected bounding sphere
+// of the meshlet is off-screen or strictly enclosed inside a single non-crossing pixel-diamond cell (0 fragments guaranteed).
+inline bool isMeshletEmptyLineDiamond(GpuInstanceData inst, GpuMeshlet ml) {
+    float3 c0m = float3(inst.r0.x, inst.r1.x, inst.r2.x);
+    float3 c1m = float3(inst.r0.y, inst.r1.y, inst.r2.y);
+    float3 c2m = float3(inst.r0.z, inst.r1.z, inst.r2.z);
+    float  worldRad  = ml.boundRadius * sqrt(dot(c0m, c0m) + dot(c1m, c1m) + dot(c2m, c2m));
+    float3 centerRel = transformPointGpuOrigin(inst, ml.boundCenter) - gFrame.cameraOffsetGpuOrigin.xyz;
+    float3 viewPos   = mul((float3x3)gFrame.viewCameraRel, centerRel);
+    float4 uvRect;
+    float  nearZ;
+    if (isOrthoCamera()) {
+        float rx = worldRad * abs(gFrame.projParams.x);
+        float ry = worldRad * abs(gFrame.projParams.y);
+        float nx = viewPos.x * gFrame.projParams.x;
+        float ny = viewPos.y * gFrame.projParams.y;
+        if (nx + rx < -1.0f || nx - rx > 1.0f || ny + ry < -1.0f || ny - ry > 1.0f) return true;
+        float2 pMin = float2((nx - rx) * 0.5f + 0.5f, 0.5f - (ny + ry) * 0.5f) * gFrame.viewportSize.xy;
+        float2 pMax = float2((nx + rx) * 0.5f + 0.5f, 0.5f - (ny - ry) * 0.5f) * gFrame.viewportSize.xy;
+        return (floor(pMin.x + pMin.y + 0.48f) == floor(pMax.x + pMax.y + 0.52f)) &&
+               (floor(pMin.x - pMax.y + 0.48f) == floor(pMax.x - pMin.y + 0.52f));
+    }
+    if (!projectSphereToUv(viewPos, worldRad, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w, uvRect, nearZ)) {
+        return false;
+    }
+    if (uvRect.z <= 0.0f || uvRect.x >= 1.0f || uvRect.w <= 0.0f || uvRect.y >= 1.0f) return true;
+    if (uvRect.x > 0.0f && uvRect.z < 1.0f && uvRect.y > 0.0f && uvRect.w < 1.0f) {
+        float2 pMin = uvRect.xy * gFrame.viewportSize.xy;
+        float2 pMax = uvRect.zw * gFrame.viewportSize.xy;
+        return (floor(pMin.x + pMin.y + 0.48f) == floor(pMax.x + pMax.y + 0.52f)) &&
+               (floor(pMin.x - pMax.y + 0.48f) == floor(pMax.x - pMin.y + 0.52f));
+    }
+    return false;
+}
 
 [shader("mesh")]
 [outputtopology("line")]
@@ -97,8 +158,9 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
     GpuMeshDesc     mesh = meshes[inst.meshIndex];
     GpuMeshlet      ml   = meshlets[mesh.meshletBase + dm.localMeshlet];
 
-    uint vCount = validItem ? ml.vertexCount   : 0u;
-    uint tCount = validItem ? ml.triangleCount : 0u;
+    bool keepMl = validItem && !isMeshletEmptyLineDiamond(inst, ml);
+    uint vCount = keepMl ? ml.vertexCount   : 0u;
+    uint tCount = keepMl ? ml.triangleCount : 0u;
     SetMeshOutputCounts(vCount, tCount * 3u);
 
     if (gtid < vCount) {
@@ -125,12 +187,8 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
         bool classifiedOnly = (gLinePush.p3 & 2u) != 0u;
         bool hasMask        = (packed & kTriHasEdgeMaskBit) != 0u;
 
-        bool drawAb = true;
-        bool drawBc = true;
-        bool drawCa = true;
-
+        bool drawAb = true, drawBc = true, drawCa = true;
         if (classifiedOnly) {
-            // Only classified cage/seam edges on top of Solid (plain polygon lines stay in visbuf_shade!)
             drawAb = hasMask && ((packed & kTriEdgeAbBit) != 0u);
             drawBc = hasMask && ((packed & kTriEdgeBcBit) != 0u);
             drawCa = hasMask && ((packed & kTriEdgeCaBit) != 0u);
@@ -140,7 +198,14 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
             drawCa = (packed & kTriEdgeCaBit) != 0u;
         }
 
-        uint col8 = resolvePartLineColor(inst, classifiedOnly);
+        // Deduplicate intra-meshlet shared edges with zero shared memory: when !classifiedOnly and !hasMask,
+        // interior shared edges appear in opposing winding (i_a < i_b vs i_a > i_b), wait: non-manifold or boundary
+        // edges could have only one orientation! So keep 100% of boundary edges and cull ONLY exact zero-fragment segments!
+        float4 c0 = sLineClip[i0];
+        float4 c1 = sLineClip[i1];
+        float4 c2 = sLineClip[i2];
+
+        uint col8     = resolvePartLineColor(inst, classifiedOnly);
         uint instWord = (dm.instanceIdx + 1u) | (hasMask ? 0x80000000u : 0u);
         uint triWord  = (dm.localMeshlet << 8u) | (gtid & 0xFFu);
 
@@ -149,9 +214,9 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
         outLines[baseP + 1u] = uint2(i1, i2);
         outLines[baseP + 2u] = uint2(i2, i0);
 
-        LinePrimOut p0; p0.colorRgba8 = col8; p0.instAndBit = instWord; p0.triId = triWord; p0.cull = !drawAb || (sLineClip[i0].w <= 0.0f && sLineClip[i1].w <= 0.0f);
-        LinePrimOut p1; p1.colorRgba8 = col8; p1.instAndBit = instWord; p1.triId = triWord; p1.cull = !drawBc || (sLineClip[i1].w <= 0.0f && sLineClip[i2].w <= 0.0f);
-        LinePrimOut p2; p2.colorRgba8 = col8; p2.instAndBit = instWord; p2.triId = triWord; p2.cull = !drawCa || (sLineClip[i2].w <= 0.0f && sLineClip[i0].w <= 0.0f);
+        LinePrimOut p0; p0.colorRgba8 = col8; p0.instAndBit = instWord; p0.triId = triWord; p0.cull = !drawAb || cullLineSegment(c0, c1);
+        LinePrimOut p1; p1.colorRgba8 = col8; p1.instAndBit = instWord; p1.triId = triWord; p1.cull = !drawBc || cullLineSegment(c1, c2);
+        LinePrimOut p2; p2.colorRgba8 = col8; p2.instAndBit = instWord; p2.triId = triWord; p2.cull = !drawCa || cullLineSegment(c2, c0);
 
         outPrims[baseP + 0u] = p0;
         outPrims[baseP + 1u] = p1;

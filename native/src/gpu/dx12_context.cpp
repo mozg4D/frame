@@ -481,14 +481,14 @@ void Dx12Context::createGlobalRootSignature() {
     params[1].Descriptor.Flags          = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
     params[1].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
 
-    // 4 Static Samplers: s0 LinearClamp, s1 PointClamp, s2 LinearWrap, s3 MinFilterClamp (Hi-Z)
+    // 4 Static Samplers: s0 LinearClamp, s1 PointClamp, s2 Anisotropic16Wrap, s3 MinFilterClamp (Hi-Z)
     D3D12_STATIC_SAMPLER_DESC samplers[4]{};
-    auto fillSampler = [](D3D12_STATIC_SAMPLER_DESC& s, UINT reg, D3D12_FILTER f, D3D12_TEXTURE_ADDRESS_MODE addr) {
+    auto fillSampler = [](D3D12_STATIC_SAMPLER_DESC& s, UINT reg, D3D12_FILTER f, D3D12_TEXTURE_ADDRESS_MODE addr, UINT maxAniso = 1) {
         s.Filter           = f;
         s.AddressU         = addr;
         s.AddressV         = addr;
         s.AddressW         = addr;
-        s.MaxAnisotropy    = 1;
+        s.MaxAnisotropy    = maxAniso;
         s.ComparisonFunc   = D3D12_COMPARISON_FUNC_NEVER;
         s.BorderColor      = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
         s.MinLOD           = 0.0f;
@@ -497,9 +497,9 @@ void Dx12Context::createGlobalRootSignature() {
         s.RegisterSpace    = 0;
         s.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     };
-    fillSampler(samplers[0], 0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-    fillSampler(samplers[1], 1, D3D12_FILTER_MIN_MAG_MIP_POINT,  D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-    fillSampler(samplers[2], 2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+    fillSampler(samplers[0], 0, D3D12_FILTER_MIN_MAG_MIP_LINEAR,        D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+    fillSampler(samplers[1], 1, D3D12_FILTER_MIN_MAG_MIP_POINT,         D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+    fillSampler(samplers[2], 2, D3D12_FILTER_ANISOTROPIC,               D3D12_TEXTURE_ADDRESS_MODE_WRAP, 16);
     fillSampler(samplers[3], 3, D3D12_FILTER_MINIMUM_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
 
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};

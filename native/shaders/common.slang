@@ -373,4 +373,106 @@ inline float3 hashColor(uint seed) {
     float b = float((h >> 16u) & 0xFFu) / 255.0f;
     return lerp(float3(0.25f, 0.25f, 0.25f), float3(0.95f, 0.95f, 0.95f), float3(r, g, b));
 }
+
+// Interleaved Gradient Noise (Jimenez 2014) for spatiotemporal blue-noise & subtle 8-bit anti-banding dither.
+inline float frameIgn(uint2 px, uint frameIdx) {
+    float2 p = float2(px) + 0.5f + float(frameIdx & 63u) * float2(5.588238f, 3.141592f);
+    return frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+}
+
+inline float3 applyDisplayDither8(float3 col, uint2 px) {
+    float d = (frameIgn(px, 0u) - 0.5f) * (0.75f / 255.0f);
+    return saturate(col + float3(d, d, d));
+}
+
+// Exact perspective-correct barycentrics & physical-pixel screen derivatives (shared by VisBufShade & PtResolve).
+struct BaryDeriv {
+    float3 lambda;
+    float3 ddx;
+    float3 ddy;
+};
+
+inline BaryDeriv computeBarycentrics(float4 c0, float4 c1, float4 c2, float2 pixelNdc, float2 invScreenHalf) {
+    float3 invW = 1.0f / float3(c0.w, c1.w, c2.w);
+    float2 ndc0 = c0.xy * invW.x;
+    float2 ndc1 = c1.xy * invW.y;
+    float2 ndc2 = c2.xy * invW.z;
+
+    float det = determinant(float2x2(ndc2 - ndc1, ndc0 - ndc1));
+    float invDet = abs(det) > 1e-12f ? rcp(det) : 0.0f;
+    float3 ddx_ = float3(ndc1.y - ndc2.y, ndc2.y - ndc0.y, ndc0.y - ndc1.y) * invDet * invW;
+    float3 ddy_ = float3(ndc2.x - ndc1.x, ndc0.x - ndc2.x, ndc1.x - ndc0.x) * invDet * invW;
+
+    float ddxSum = dot(ddx_, float3(1, 1, 1));
+    float ddySum = dot(ddy_, float3(1, 1, 1));
+
+    float2 deltaV = pixelNdc - ndc0;
+    float interpInvW = invW.x + deltaV.x * ddxSum + deltaV.y * ddySum;
+    float interpW = rcp(max(abs(interpInvW), 1e-12f)) * (interpInvW < 0.0f ? -1.0f : 1.0f);
+
+    BaryDeriv res;
+    res.lambda.x = interpW * (invW.x + deltaV.x * ddx_.x + deltaV.y * ddy_.x);
+    res.lambda.y = interpW * (0.0f   + deltaV.x * ddx_.y + deltaV.y * ddy_.y);
+    res.lambda.z = interpW * (0.0f   + deltaV.x * ddx_.z + deltaV.y * ddy_.z);
+
+    float2 scale = invScreenHalf * 2.0f;
+    res.ddx = (ddx_ * interpW - res.lambda * (ddxSum * interpW)) * scale.x;
+    res.ddy = (ddy_ * interpW - res.lambda * (ddySum * interpW)) * (-scale.y);
+    return res;
+}
+
+// Analytic orthographic CAD World Grid + positive 1m RGB axes (shared by VisBufShade & PtResolve, matches index.html orthoGridData).
+inline float3 blendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDepthRevZ, bool checkHideFlag = true) {
+    if (checkHideFlag && (gFrame.bindless3.w & kFrameFlagHideGrid) != 0u) return baseColor;
+    if (!isOrthoCamera() || sceneDepthRevZ > 0.0f) return baseColor;
+
+    float2 uv  = pixelCenter * gFrame.viewportSize.zw;
+    float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+
+    float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
+    float3 nearP = pNear.xyz / pNear.w;
+
+    uint vk = cameraViewKind();
+    float3 pPlane = gFrame.cameraWorldPosFrac.xyz + nearP;
+    float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
+    float pxWorld    = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-9f);
+    float pxWorldCss = pxWorld * cameraDpiScale();
+
+    float majorExp  = ceil(log10(max(120.0f * pxWorldCss, 1e-9f)));
+    float majorStep = pow(10.0f, majorExp);
+    float minorStep = majorStep * 0.1f;
+
+    float2 gMin = abs(frac(coord2 / minorStep + 0.5f) - 0.5f) * (minorStep / pxWorld);
+    float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
+    float2 gMaj = abs(frac(coord2 / majorStep + 0.5f) - 0.5f) * (majorStep / pxWorld);
+    float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
+
+    const float kMinorShade = 0.19f * (20.0f / 29.0f);
+    const float kMajorShade = 0.28f * (20.0f / 29.0f);
+    float3 col = lerp(baseColor, float3(kMinorShade, kMinorShade, kMinorShade), lMin);
+    col = lerp(col, float3(kMajorShade, kMajorShade, kMajorShade), lMaj);
+
+    float axA = (coord2.x >= 0.0f && coord2.x <= 1.0f) ? (1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f))) : 0.0f;
+    float axB = (coord2.y >= 0.0f && coord2.y <= 1.0f) ? (1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f))) : 0.0f;
+    float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
+    float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
+    col = lerp(col, colA, axA * 0.85f);
+    return lerp(col, colB, axB * 0.85f);
+}
+
+// Albedo-adaptive plain polygon wireframe modulation (shared by VisBufShade & PtResolve, matches index.html polygonWireLayer).
+inline float3 applyPlainWireStroke(float3 col, float3 unlitAlbedo, float3 distPx, float3 span) {
+    float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
+    if (coverage <= 0.0f) return col;
+    float frequency = max(span.x, max(span.y, span.z));
+    float strength  = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
+    const float3 kWireLuma = float3(0.2126f, 0.7152f, 0.0722f);
+    bool   lightWire = dot(unlitAlbedo, kWireLuma) < 0.09f;
+    float3 display   = saturate(col);
+    float  luma      = dot(display, kWireLuma);
+    float  ink       = lightWire ? 1.0f : 0.0f;
+    float  amount    = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
+    float3 stroke    = lerp(display, float3(ink, ink, ink), amount);
+    return lerp(col, stroke, strength);
+}
 // agxToneMap() is provided by shared/frame_pbr.slang (exact match to index.html AgX + punchy look).

@@ -1,10 +1,10 @@
 #include "common.slang"
 
 // DXR Path Tracer Post-Processing:
-// 1. csPtAtrousDenoise: Edge-stopping 5x5 A-Trous spatial denoiser for Progressive Fallback at low SPP (1..16 spp)
+// 1. csPtAtrousDenoise: Albedo-demodulated 3-pass (step=1,2,4) B-spline 5x5 A-Trous spatial denoiser
+//    with exact 3D plane-distance, normal, roughness & luminance edge-stopping (1..24 spp progressive fallback)
 // 2. csPtResolveOverlay: AgX tonemapping (shared/frame_pbr.slang) + Modeling Overlays
-//    (Render+Wire analytic wireframe, Selection/Hover rim, CAD World Grid) directly over Path Traced / DLSS-RR output
-//    without ever restarting accumulation on cursor movement!
+//    (Render+Wire / Render+Iso analytic wireframe, CAD World Grid) + 8-bit anti-banding IGN dither
 
 struct ResolvePush {
     uint  hdrInputSrv;       // DLSS-RR denoised HDR OR Progressive/A-Trous HDR
@@ -16,93 +16,21 @@ struct ResolvePush {
     uint  inH;
     uint  outW;
     uint  outH;
-    uint  stepSize;          // A-Trous step (1, 2, 4) or overlay flags in Resolve: bit0=wire, bit1=grid
+    uint  stepSize;          // A-Trous step (1, 2, 4)
     uint  accumSamples;      // Current progressive sample count (0 if DLSS-RR active)
-    uint  flags;             // bit0 = applyExposure/AgX, bit1 = showWire, bit2 = showGrid
+    uint  flags;             // A-Trous: bit0=demodulate, bit1=remodulate | Resolve: bit0=AgX, bit1=wire, bit2=grid, bit3=iso
 };
 
 [[vk::push_constant]] ConstantBuffer<ResolvePush> gRes : register(b0);
 
-// --- Exact perspective-correct barycentrics for Render+Wire overlay (matches visbuf_shade.slang) ---
-struct PtBaryDeriv {
-    float3 lambda;
-    float3 ddx;
-    float3 ddy;
-};
-
-inline PtBaryDeriv ptComputeBarycentrics(float4 c0, float4 c1, float4 c2, float2 pixelNdc, float2 invScreenHalf) {
-    float3 invW = 1.0f / float3(c0.w, c1.w, c2.w);
-    float2 ndc0 = c0.xy * invW.x;
-    float2 ndc1 = c1.xy * invW.y;
-    float2 ndc2 = c2.xy * invW.z;
-
-    float det = determinant(float2x2(ndc2 - ndc1, ndc0 - ndc1));
-    float invDet = abs(det) > 1e-12f ? rcp(det) : 0.0f;
-    float3 ddx_ = float3(ndc1.y - ndc2.y, ndc2.y - ndc0.y, ndc0.y - ndc1.y) * invDet * invW;
-    float3 ddy_ = float3(ndc2.x - ndc1.x, ndc0.x - ndc2.x, ndc1.x - ndc0.x) * invDet * invW;
-
-    float ddxSum = dot(ddx_, float3(1, 1, 1));
-    float ddySum = dot(ddy_, float3(1, 1, 1));
-
-    float2 deltaV = pixelNdc - ndc0;
-    float interpInvW = invW.x + deltaV.x * ddxSum + deltaV.y * ddySum;
-    float interpW = rcp(max(abs(interpInvW), 1e-12f)) * (interpInvW < 0.0f ? -1.0f : 1.0f);
-
-    PtBaryDeriv res;
-    res.lambda.x = interpW * (invW.x + deltaV.x * ddx_.x + deltaV.y * ddy_.x);
-    res.lambda.y = interpW * (0.0f   + deltaV.x * ddx_.y + deltaV.y * ddy_.y);
-    res.lambda.z = interpW * (0.0f   + deltaV.x * ddx_.z + deltaV.y * ddy_.z);
-
-    float2 scale = invScreenHalf * 2.0f;
-    res.ddx = (ddx_ * interpW - res.lambda * (ddxSum * interpW)) * scale.x;
-    res.ddy = (ddy_ * interpW - res.lambda * (ddySum * interpW)) * (-scale.y);
-    return res;
-}
-
-inline float3 ptBlendWorldGrid(float3 baseColor, float2 pixelCenter, float sceneDepthRevZ) {
-    // Perspective grid & axes are drawn via hardware depth-tested line-list matching index.html frameViewportGuides().
-    if (!isOrthoCamera()) return baseColor;
-    if (sceneDepthRevZ > 0.0f) return baseColor;
-
-    float2 uv  = pixelCenter * gFrame.viewportSize.zw;
+inline float3 ptReconstructPosRel(int2 p, float revZ, float2 invSize) {
+    float2 uv  = (float2(p) + 0.5f) * invSize;
     float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-
-    float4 pNear = mul(gFrame.invViewProjCameraRel, float4(ndc, 1.0f, 1.0f));
-    float3 nearP = pNear.xyz / pNear.w;
-
-    uint vk = cameraViewKind();
-    float3 camWorld = gFrame.cameraWorldPosFrac.xyz;
-    float3 pPlane = camWorld + nearP;
-    float2 coord2 = (vk == 1u) ? pPlane.xz : ((vk == 2u) ? pPlane.zy : pPlane.xy);
-    float pxWorld    = max((2.0f / max(gFrame.projParams.y, 1e-6f)) * gFrame.viewportSize.w, 1e-9f);
-    float pxWorldCss = pxWorld * cameraDpiScale();
-
-    // Exact index.html orthoGridData formula: major = 10^ceil(log10(120 * pw)), minor = major / 10
-    float majorExp  = ceil(log10(max(120.0f * pxWorldCss, 1e-9f)));
-    float majorStep = pow(10.0f, majorExp);
-    float minorStep = majorStep * 0.1f;
-
-    float2 gMin = abs(frac(coord2 / minorStep + 0.5f) - 0.5f) * (minorStep / pxWorld);
-    float  lMin = 1.0f - saturate(min(gMin.x, gMin.y));
-    float2 gMaj = abs(frac(coord2 / majorStep + 0.5f) - 0.5f) * (majorStep / pxWorld);
-    float  lMaj = 1.0f - saturate(min(gMaj.x, gMaj.y));
-
-    const float kMinorShade = 0.19f * (20.0f / 29.0f);
-    const float kMajorShade = 0.28f * (20.0f / 29.0f);
-    float3 col = baseColor;
-    col = lerp(col, float3(kMinorShade, kMinorShade, kMinorShade), lMin);
-    col = lerp(col, float3(kMajorShade, kMajorShade, kMajorShade), lMaj);
-
-    float axA = (coord2.x >= 0.0f && coord2.x <= 1.0f) ? (1.0f - saturate(abs(coord2.y) / (pxWorld * 1.15f))) : 0.0f;
-    float axB = (coord2.y >= 0.0f && coord2.y <= 1.0f) ? (1.0f - saturate(abs(coord2.x) / (pxWorld * 1.15f))) : 0.0f;
-    float3 colA = (vk == 2u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.60f, 0.23f, 0.23f);
-    float3 colB = (vk == 1u) ? float3(0.24f, 0.38f, 0.60f) : float3(0.23f, 0.48f, 0.28f);
-    col = lerp(col, colA, axA * 0.85f);
-    col = lerp(col, colB, axB * 0.85f);
-    return col;
+    float4 w   = mul(gFrame.invViewProjCameraRel, float4(ndc, revZ, 1.0f));
+    return w.xyz / max(abs(w.w), 1e-7f);
 }
 
-// --- Edge-Stopping 5x5 A-Trous Spatial Denoiser (Progressive Fallback for 1..16 spp) ---
+// --- Albedo-Demodulated 3D Plane-Distance 5x5 B-Spline A-Trous Spatial Denoiser ---
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csPtAtrousDenoise(uint3 dtid : SV_DispatchThreadID) {
@@ -117,23 +45,35 @@ void csPtAtrousDenoise(uint3 dtid : SV_DispatchThreadID) {
 
     float4 center = srcTex.Load(int3(px, 0));
     float  cDepth = depthTex.Load(int3(px, 0));
-    if (cDepth <= 1e-6f || gRes.accumSamples >= 24u) {
+    if (cDepth <= 1e-6f || gRes.accumSamples > 24u) {
         dstTex[px] = center;
         return;
     }
 
-    float4 cNR   = normTex.Load(int3(px, 0));
-    float3 cNorm = cNR.xyz;
-    float3 cAlb  = albedoTex.Load(int3(px, 0)).rgb;
-    float  cLum  = frameLuminance(center.rgb);
+    bool demodIn  = (gRes.flags & 1u) != 0u;
+    bool remodOut = (gRes.flags & 2u) != 0u;
 
-    // Filter strength tapers off smoothly as progressive samples accumulate toward ground truth
-    float sigmaColor = lerp(0.55f, 0.08f, saturate(float(gRes.accumSamples - 1u) / 20.0f));
-    const float kernel[3] = {1.0f, 2.0f / 3.0f, 1.0f / 6.0f};
+    float2 invRes = float2(1.0f / float(max(gRes.inW, 1u)), 1.0f / float(max(gRes.inH, 1u)));
+    float4 cNR    = normTex.Load(int3(px, 0));
+    float3 cNorm  = cNR.xyz;
+    float  cRough = cNR.w;
+    float3 cAlb   = albedoTex.Load(int3(px, 0)).rgb;
+    float3 cMod   = cAlb + float3(0.06f, 0.06f, 0.06f);
+    float3 cVal   = demodIn ? (center.rgb / cMod) : center.rgb;
+    float  cLum   = frameLuminance(cVal);
+    float3 cPos   = ptReconstructPosRel(int2(px), cDepth, invRes);
+    float  cScale = max(isOrthoCamera() ? (2.0f / max(gFrame.projParams.y, 1e-4f)) : length(cPos), 1e-3f);
+
+    // Filter strength tapers smoothly toward unbiased ground truth as progressive SPP rises
+    float tSpp       = saturate(float(gRes.accumSamples - 1u) / 22.0f);
+    float sigmaColor = lerp(0.85f, 0.12f, tSpp);
+    float invPlane   = 1.0f / max(cScale * lerp(0.016f, 0.006f, tSpp), 1e-5f);
+    const float kernel[3] = {3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
     int step = int(max(gRes.stepSize, 1u));
 
-    float3 sumCol = center.rgb;
-    float  sumW   = 1.0f;
+    float  centerK = kernel[0] * kernel[0];
+    float3 sumCol  = cVal * centerK;
+    float  sumW    = centerK;
 
     [unroll]
     for (int dy = -2; dy <= 2; ++dy) {
@@ -144,25 +84,31 @@ void csPtAtrousDenoise(uint3 dtid : SV_DispatchThreadID) {
             float sDepth = depthTex.Load(int3(sp, 0));
             if (sDepth <= 1e-6f) continue;
 
-            float4 sNR   = normTex.Load(int3(sp, 0));
-            float3 sCol  = srcTex.Load(int3(sp, 0)).rgb;
-            float3 sAlb  = albedoTex.Load(int3(sp, 0)).rgb;
+            float4 sNR  = normTex.Load(int3(sp, 0));
+            float3 sAlb = albedoTex.Load(int3(sp, 0)).rgb;
+            float3 sRaw = srcTex.Load(int3(sp, 0)).rgb;
+            float3 sVal = demodIn ? (sRaw / (sAlb + float3(0.06f, 0.06f, 0.06f))) : sRaw;
+            float3 sPos = ptReconstructPosRel(sp, sDepth, invRes);
 
-            float wDepth = exp(-abs(cDepth - sDepth) / max(cDepth * 0.04f, 1e-5f));
-            float wNorm  = pow(max(0.0f, dot(cNorm, sNR.xyz)), 48.0f);
-            float wAlb   = exp(-dot(cAlb - sAlb, cAlb - sAlb) * 18.0f);
-            float wLum   = exp(-abs(cLum - frameLuminance(sCol)) / max(sigmaColor * (1.0f + cLum), 1e-4f));
-            float w      = kernel[abs(dx)] * kernel[abs(dy)] * wDepth * wNorm * wAlb * wLum;
+            float planeDist = abs(dot(cNorm, sPos - cPos)) * invPlane;
+            float wPlane    = exp(-planeDist);
+            float wNorm     = pow(max(0.0f, dot(cNorm, sNR.xyz)), 48.0f);
+            float wRough    = exp(-abs(cRough - sNR.w) * 6.0f);
+            float wAlb      = exp(-dot(cAlb - sAlb, cAlb - sAlb) * 16.0f);
+            float wLum      = exp(-abs(cLum - frameLuminance(sVal)) / max(sigmaColor * (0.35f + cLum), 1e-4f));
+            float w         = kernel[abs(dx)] * kernel[abs(dy)] * wPlane * wNorm * wRough * wAlb * wLum;
 
-            sumCol += sCol * w;
+            sumCol += sVal * w;
             sumW   += w;
         }
     }
 
-    dstTex[px] = float4(sumCol / max(sumW, 1e-5f), center.a);
+    float3 outVal = sumCol / max(sumW, 1e-5f);
+    if (remodOut) outVal *= cMod;
+    dstTex[px] = float4(outVal, center.a);
 }
 
-// --- Final AgX Tonemap + Modeling Overlay Compositor (Wireframe / Selection Rim / World Grid) ---
+// --- Final AgX Tonemap + Modeling Overlay Compositor (Wireframe / Isoparms / World Grid) ---
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
@@ -176,12 +122,9 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
     float2 uv          = pixelCenter / float2(float(gRes.outW), float(gRes.outH));
 
     // Exact 1:1 Load when output matches HDR buffer, bilinear when upscaling fallback
-    float3 hdr;
-    if (gRes.inW == gRes.outW && gRes.inH == gRes.outH) {
-        hdr = hdrTex.Load(int3(px, 0)).rgb;
-    } else {
-        hdr = hdrTex.SampleLevel(gSampLinearClamp, uv, 0.0f).rgb;
-    }
+    float3 hdr = (gRes.inW == gRes.outW && gRes.inH == gRes.outH)
+        ? hdrTex.Load(int3(px, 0)).rgb
+        : hdrTex.SampleLevel(gSampLinearClamp, uv, 0.0f).rgb;
 
     if (any(isnan(hdr)) || any(isinf(hdr))) hdr = float3(0.0f, 0.0f, 0.0f);
     float3 col = agxToneMap(max(hdr, float3(0.0f, 0.0f, 0.0f)));
@@ -232,7 +175,7 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
             float4 c2 = mul(gFrame.viewProjCameraRel, float4(p2Rel, 1.0f));
 
             float2 pixelNdc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-            PtBaryDeriv bd = ptComputeBarycentrics(c0, c1, c2, pixelNdc, gFrame.viewportSize.zw);
+            BaryDeriv bd = computeBarycentrics(c0, c1, c2, pixelNdc, gFrame.viewportSize.zw);
 
             float3 span   = max(abs(bd.ddx), abs(bd.ddy));
             float3 distPx = abs(bd.lambda) / max(span, float3(1e-20f, 1e-20f, 1e-20f));
@@ -252,24 +195,11 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                 cageCov = saturate(2.5f - 2.0f * min(cDist.x, min(cDist.y, cDist.z)));
             }
             if (showWire || !hasCageMask) {
-                float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
-                if (coverage > 0.0f) {
-                    float frequency = max(span.x, max(span.y, span.z));
-                    float strength  = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
-                    const float3 kWireLuma = float3(0.2126f, 0.7152f, 0.0722f);
-                    // Albedo-adaptive stroke (matches visbuf_shade.slang plainSurfaceWire contract!)
-                    Texture2D<float4> diffAlbTex = ResourceDescriptorHeap[gRes.diffAlbedoSrv];
-                    float3 albSample = (gRes.inW == gRes.outW && gRes.inH == gRes.outH)
-                        ? diffAlbTex.Load(int3(px, 0)).rgb
-                        : diffAlbTex.SampleLevel(gSampLinearClamp, uv, 0.0f).rgb;
-                    bool   lightWire = dot(albSample, kWireLuma) < 0.09f;
-                    float3 display   = saturate(col);
-                    float  luma      = dot(display, kWireLuma);
-                    float  ink       = lightWire ? 1.0f : 0.0f;
-                    float  amount    = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
-                    float3 stroke    = lerp(display, float3(ink, ink, ink), amount);
-                    col = lerp(col, stroke, strength);
-                }
+                Texture2D<float4> diffAlbTex = ResourceDescriptorHeap[gRes.diffAlbedoSrv];
+                float3 albSample = (gRes.inW == gRes.outW && gRes.inH == gRes.outH)
+                    ? diffAlbTex.Load(int3(px, 0)).rgb
+                    : diffAlbTex.SampleLevel(gSampLinearClamp, uv, 0.0f).rgb;
+                col = applyPlainWireStroke(col, albSample, distPx, span);
             }
             if (cageCov > 0.0f) {
                 col = lerp(col, float3(0.18095f, 0.3542f, 0.4158f), cageCov);
@@ -277,9 +207,9 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
         }
 
         if (showGrid) {
-            col = ptBlendWorldGrid(col, pixelCenter, depthRevZ);
+            col = blendWorldGrid(col, pixelCenter, depthRevZ, false);
         }
     }
 
-    colorOut[px] = float4(col, 1.0f);
+    colorOut[px] = float4(applyDisplayDither8(col, px), 1.0f);
 }

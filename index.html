@@ -10185,6 +10185,95 @@ fn luminance(c: vec3f) -> f32 {
 }
 `;
 
+  const BLAS_CLOSEST_BODY_WGSL = `
+          let ib = instIdx * 11u;
+          let m0 = instMeta0(ib);
+          let m1 = instMeta1(ib);
+          let alphaCheck = (m1.y & INST_ALPHA_TEST) != 0u;
+          let lO = instInvPoint(ib, rayO);
+          let lD = instInvDir(ib, rayD);
+          let lInvD = safeInvDir(lD);
+          let lNegO = -lO * lInvD;
+          let blasBase = m0.x;
+          let triBase = m0.y;
+          var bSp: u32 = 0u;
+          var bNode: u32 = blasBase;
+          loop {
+            let bo = bNode << 2u;
+            let bl0 = blasNodes[bo];
+            let bl1 = blasNodes[bo + 1u];
+            let br0 = blasNodes[bo + 2u];
+            let br1 = blasNodes[bo + 3u];
+            let blChild = bitcast<u32>(bl0.w);
+            let blCnt = bitcast<u32>(bl1.w);
+            let brChild = bitcast<u32>(br0.w);
+            let brCnt = bitcast<u32>(br1.w);
+
+            let btL = select(1e30, hitAABB(bl0.xyz, bl1.xyz, lInvD, lNegO, hit.t), blCnt != 0xffffffffu);
+            let btR = select(1e30, hitAABB(br0.xyz, br1.xyz, lInvD, lNegO, hit.t), brCnt != 0xffffffffu);
+            let firstB = select(0u, 1u, btR < btL);
+
+            for (var passB = 0u; passB < 2u; passB++) {
+              let bs = (firstB + passB) & 1u;
+              let bCnt = select(blCnt, brCnt, bs == 1u);
+              let bt = select(btL, btR, bs == 1u);
+              if (bCnt == 0u || bCnt == 0xffffffffu || bt >= hit.t) { continue; }
+              let bChild = select(blChild, brChild, bs == 1u);
+              for (var ti = 0u; ti < bCnt; ti++) {
+                let triIdx = triBase + bChild + ti;
+                let tg = triIdx * 3u;
+                let v0f = triGeom[tg];
+                let e1 = triGeom[tg + 1u].xyz;
+                let e2 = triGeom[tg + 2u].xyz;
+                let pvec = cross(lD, e2);
+                let det = dot(e1, pvec);
+                let absDet = abs(det);
+                if (absDet > 1e-20) {
+                  let s = select(-1.0, 1.0, det >= 0.0);
+                  let tvec = lO - v0f.xyz;
+                  let uDet = dot(tvec, pvec) * s;
+                  let eps = 1e-6 * absDet;
+                  let lim = absDet + eps;
+                  if (uDet >= -eps && uDet <= lim) {
+                    let qvec = cross(tvec, e1);
+                    let vDet = dot(lD, qvec) * s;
+                    if (vDet >= -eps && uDet + vDet <= lim) {
+                      let tDet = dot(e2, qvec) * s;
+                      if (tDet > 0.0 && tDet < hit.t * absDet) {
+                        let invDet = 1.0 / absDet;
+                        let cu = clamp(uDet * invDet, 0.0, 1.0);
+                        let cv = clamp(vDet * invDet, 0.0, 1.0 - cu);
+                        if (!alphaCheck || alphaTestHit(ib, m0, m1, bitcast<u32>(v0f.w), v0f.xyz + e1 * cu + e2 * cv, cu, cv, rng, false)) {
+                          hit.t = tDet * invDet; hit.u = cu; hit.v = cv; hit.instIdx = instIdx; hit.triIdx = triIdx;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            let goL = blCnt == 0u && btL < hit.t;
+            let goR = brCnt == 0u && btR < hit.t;
+            if (goL && goR) {
+              if (btL <= btR) {
+                if (bSp < 27u) { bStack[bSp] = blasBase + brChild; bSp++; }
+                bNode = blasBase + blChild;
+              } else {
+                if (bSp < 27u) { bStack[bSp] = blasBase + blChild; bSp++; }
+                bNode = blasBase + brChild;
+              }
+            } else if (goL) {
+              bNode = blasBase + blChild;
+            } else if (goR) {
+              bNode = blasBase + brChild;
+            } else {
+              if (bSp == 0u) { break; }
+              bSp--;
+              bNode = bStack[bSp];
+            }
+          }`;
+
   const TRACE_WGSL = SHARED_STRUCTS_WGSL + `
 @group(0) @binding(0) var<uniform> params: FrameParams;
 @group(0) @binding(1) var<storage, read> tlasNodes: array<vec4f>;
@@ -10438,6 +10527,22 @@ struct HitInfo {
   triIdx: u32,
 };
 
+// Deterministic Spatiotemporal Blue-Noise (IGN) + R2 QMC 2D sequence
+fn ign2(p: vec2u, salt: u32) -> vec2f {
+  let fp = vec2f(p) + 0.5;
+  let s0 = fp + f32(salt & 63u) * vec2f(5.588238, 3.141592);
+  let s1 = fp + f32((salt + 19u) & 63u) * vec2f(3.141592, 5.588238);
+  return vec2f(
+    fract(52.9829189 * fract(dot(s0, vec2f(0.06711056, 0.00583715)))),
+    fract(52.9829189 * fract(dot(s1, vec2f(0.00583715, 0.06711056))))
+  );
+}
+fn blueR2(p: vec2u, sampleIdx: u32, salt: u32) -> vec2f {
+  let lo = f32((sampleIdx & 0xffffu) + 1u);
+  let hi = f32(sampleIdx >> 16u);
+  return fract(ign2(p, salt) + fract(vec2f(lo * 0.754877666, lo * 0.569840291) + vec2f(hi * 0.662735143, hi * 0.053310848)));
+}
+
 fn safeInvDir(d: vec3f) -> vec3f {
   let eps = 1e-20;
   return vec3f(
@@ -10484,94 +10589,7 @@ fn traceClosest(rayO: vec3f, rayD: vec3f, tLimit: f32, rng: ptr<function, u32>) 
         let instStart = select(lChild, rChild, side == 1u);
         let instCnt = select(lCnt, rCnt, side == 1u);
         for (var ii = 0u; ii < instCnt; ii++) {
-          let instIdx = instStart + ii;
-          let ib = instIdx * 11u;
-          let m0 = instMeta0(ib);
-          let m1 = instMeta1(ib);
-          let alphaCheck = (m1.y & INST_ALPHA_TEST) != 0u;
-          let lO = instInvPoint(ib, rayO);
-          let lD = instInvDir(ib, rayD);
-          let lInvD = safeInvDir(lD);
-          let lNegO = -lO * lInvD;
-          let blasBase = m0.x;
-          let triBase = m0.y;
-          var bSp: u32 = 0u;
-          var bNode: u32 = blasBase;
-          loop {
-            let bo = bNode << 2u;
-            let bl0 = blasNodes[bo];
-            let bl1 = blasNodes[bo + 1u];
-            let br0 = blasNodes[bo + 2u];
-            let br1 = blasNodes[bo + 3u];
-            let blChild = bitcast<u32>(bl0.w);
-            let blCnt = bitcast<u32>(bl1.w);
-            let brChild = bitcast<u32>(br0.w);
-            let brCnt = bitcast<u32>(br1.w);
-
-            let btL = select(1e30, hitAABB(bl0.xyz, bl1.xyz, lInvD, lNegO, hit.t), blCnt != 0xffffffffu);
-            let btR = select(1e30, hitAABB(br0.xyz, br1.xyz, lInvD, lNegO, hit.t), brCnt != 0xffffffffu);
-            let firstB = select(0u, 1u, btR < btL);
-
-            for (var passB = 0u; passB < 2u; passB++) {
-              let bs = (firstB + passB) & 1u;
-              let bCnt = select(blCnt, brCnt, bs == 1u);
-              let bt = select(btL, btR, bs == 1u);
-              if (bCnt == 0u || bCnt == 0xffffffffu || bt >= hit.t) { continue; }
-              let bChild = select(blChild, brChild, bs == 1u);
-              for (var ti = 0u; ti < bCnt; ti++) {
-                let triIdx = triBase + bChild + ti;
-                let tg = triIdx * 3u;
-                let v0f = triGeom[tg];
-                let e1 = triGeom[tg + 1u].xyz;
-                let e2 = triGeom[tg + 2u].xyz;
-                let pvec = cross(lD, e2);
-                let det = dot(e1, pvec);
-                if (abs(det) > 1e-20) {
-                  let invDet = 1.0 / det;
-                  let tvec = lO - v0f.xyz;
-                  let u = dot(tvec, pvec) * invDet;
-                  if (u >= -1e-6 && u <= 1.000001) {
-                    let qvec = cross(tvec, e1);
-                    let v = dot(lD, qvec) * invDet;
-                    if (v >= -1e-6 && u + v <= 1.000001) {
-                      let t = dot(e2, qvec) * invDet;
-                      if (t > 0.0 && t < hit.t) {
-                        let cu = clamp(u, 0.0, 1.0);
-                        let cv = clamp(v, 0.0, 1.0 - cu);
-                        var accept = true;
-                        if (alphaCheck) {
-                          accept = alphaTestHit(ib, m0, m1, bitcast<u32>(v0f.w), v0f.xyz + e1 * cu + e2 * cv, cu, cv, rng, false);
-                        }
-                        if (accept) {
-                          hit.t = t; hit.u = cu; hit.v = cv; hit.instIdx = instIdx; hit.triIdx = triIdx;
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-
-            let goL = blCnt == 0u && btL < hit.t;
-            let goR = brCnt == 0u && btR < hit.t;
-            if (goL && goR) {
-              if (btL <= btR) {
-                if (bSp < 27u) { bStack[bSp] = blasBase + brChild; bSp++; }
-                bNode = blasBase + blChild;
-              } else {
-                if (bSp < 27u) { bStack[bSp] = blasBase + blChild; bSp++; }
-                bNode = blasBase + brChild;
-              }
-            } else if (goL) {
-              bNode = blasBase + blChild;
-            } else if (goR) {
-              bNode = blasBase + brChild;
-            } else {
-              if (bSp == 0u) { break; }
-              bSp--;
-              bNode = bStack[bSp];
-            }
-          }
+          let instIdx = instStart + ii;` + BLAS_CLOSEST_BODY_WGSL + `
         }
       }
     }
@@ -10602,91 +10620,7 @@ fn traceClosest(rayO: vec3f, rayD: vec3f, tLimit: f32, rng: ptr<function, u32>) 
 // --- Fast single-instance BLAS closest-hit ray (for smart SSS thickness probe & bounded random walk, skips TLAS!) ---
 fn traceInstance(instIdx: u32, rayO: vec3f, rayD: vec3f, tLimit: f32, rng: ptr<function, u32>) -> HitInfo {
   var hit = HitInfo(tLimit, 0.0, 0.0, 0xffffffffu, 0xffffffffu);
-  let ib = instIdx * 11u;
-  let m0 = instMeta0(ib);
-  let m1 = instMeta1(ib);
-  let alphaCheck = (m1.y & INST_ALPHA_TEST) != 0u;
-  let lO = instInvPoint(ib, rayO);
-  let lD = instInvDir(ib, rayD);
-  let lInvD = safeInvDir(lD);
-  let lNegO = -lO * lInvD;
-  let blasBase = m0.x;
-  let triBase = m0.y;
-  var bStack: array<u32, 28>;
-  var bSp: u32 = 0u;
-  var bNode: u32 = blasBase;
-  loop {
-    let bo = bNode << 2u;
-    let bl0 = blasNodes[bo];
-    let bl1 = blasNodes[bo + 1u];
-    let br0 = blasNodes[bo + 2u];
-    let br1 = blasNodes[bo + 3u];
-    let blChild = bitcast<u32>(bl0.w);
-    let blCnt = bitcast<u32>(bl1.w);
-    let brChild = bitcast<u32>(br0.w);
-    let brCnt = bitcast<u32>(br1.w);
-    let btL = select(1e30, hitAABB(bl0.xyz, bl1.xyz, lInvD, lNegO, hit.t), blCnt != 0xffffffffu);
-    let btR = select(1e30, hitAABB(br0.xyz, br1.xyz, lInvD, lNegO, hit.t), brCnt != 0xffffffffu);
-    let firstB = select(0u, 1u, btR < btL);
-    for (var passB = 0u; passB < 2u; passB++) {
-      let bs = (firstB + passB) & 1u;
-      let bCnt = select(blCnt, brCnt, bs == 1u);
-      let bt = select(btL, btR, bs == 1u);
-      if (bCnt == 0u || bCnt == 0xffffffffu || bt >= hit.t) { continue; }
-      let bChild = select(blChild, brChild, bs == 1u);
-      for (var ti = 0u; ti < bCnt; ti++) {
-        let triIdx = triBase + bChild + ti;
-        let tg = triIdx * 3u;
-        let v0f = triGeom[tg];
-        let e1 = triGeom[tg + 1u].xyz;
-        let e2 = triGeom[tg + 2u].xyz;
-        let pvec = cross(lD, e2);
-        let det = dot(e1, pvec);
-        if (abs(det) > 1e-20) {
-          let invDet = 1.0 / det;
-          let tvec = lO - v0f.xyz;
-          let u = dot(tvec, pvec) * invDet;
-          if (u >= -1e-6 && u <= 1.000001) {
-            let qvec = cross(tvec, e1);
-            let v = dot(lD, qvec) * invDet;
-            if (v >= -1e-6 && u + v <= 1.000001) {
-              let t = dot(e2, qvec) * invDet;
-              if (t > 0.0 && t < hit.t) {
-                let cu = clamp(u, 0.0, 1.0);
-                let cv = clamp(v, 0.0, 1.0 - cu);
-                var accept = true;
-                if (alphaCheck) {
-                  accept = alphaTestHit(ib, m0, m1, bitcast<u32>(v0f.w), v0f.xyz + e1 * cu + e2 * cv, cu, cv, rng, false);
-                }
-                if (accept) {
-                  hit.t = t; hit.u = cu; hit.v = cv; hit.instIdx = instIdx; hit.triIdx = triIdx;
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    let goL = blCnt == 0u && btL < hit.t;
-    let goR = brCnt == 0u && btR < hit.t;
-    if (goL && goR) {
-      if (btL <= btR) {
-        if (bSp < 27u) { bStack[bSp] = blasBase + brChild; bSp++; }
-        bNode = blasBase + blChild;
-      } else {
-        if (bSp < 27u) { bStack[bSp] = blasBase + blChild; bSp++; }
-        bNode = blasBase + brChild;
-      }
-    } else if (goL) {
-      bNode = blasBase + blChild;
-    } else if (goR) {
-      bNode = blasBase + brChild;
-    } else {
-      if (bSp == 0u) { break; }
-      bSp--;
-      bNode = bStack[bSp];
-    }
-  }
+  var bStack: array<u32, 28>;` + BLAS_CLOSEST_BODY_WGSL + `
   return hit;
 }
 
@@ -10766,21 +10700,27 @@ fn traceShadowTransmittance(rayO: vec3f, rayD: vec3f, tMax: f32, rng: ptr<functi
               let e2 = triGeom[tg + 2u].xyz;
               let pvec = cross(lD, e2);
               let det = dot(e1, pvec);
-              if (abs(det) > 1e-20) {
-                let invDet = 1.0 / det;
+              let absDet = abs(det);
+              if (absDet > 1e-20) {
+                let s = select(-1.0, 1.0, det >= 0.0);
                 let tvec = lO - v0f.xyz;
-                let u = dot(tvec, pvec) * invDet;
-                if (u >= -1e-6 && u <= 1.000001) {
+                let uDet = dot(tvec, pvec) * s;
+                let eps = 1e-6 * absDet;
+                let lim = absDet + eps;
+                if (uDet >= -eps && uDet <= lim) {
                   let qvec = cross(tvec, e1);
-                  let v = dot(lD, qvec) * invDet;
-                  if (v >= -1e-6 && u + v <= 1.000001) {
-                    let t = dot(e2, qvec) * invDet;
-                    if (t > 0.0 && t < tMax) {
+                  let vDet = dot(lD, qvec) * s;
+                  if (vDet >= -eps && uDet + vDet <= lim) {
+                    let tDet = dot(e2, qvec) * s;
+                    if (tDet > 0.0 && tDet < tMax * absDet) {
                       let origFace = bitcast<u32>(v0f.w);
-                      let cu = clamp(u, 0.0, 1.0);
-                      let cv = clamp(v, 0.0, 1.0 - cu);
-                      if (alphaCheck && !alphaTestHit(ib, m0, m1, origFace, v0f.xyz + e1 * cu + e2 * cv, cu, cv, rng, true)) {
-                        continue;
+                      if (alphaCheck) {
+                        let invDet = 1.0 / absDet;
+                        let cu = clamp(uDet * invDet, 0.0, 1.0);
+                        let cv = clamp(vDet * invDet, 0.0, 1.0 - cu);
+                        if (!alphaTestHit(ib, m0, m1, origFace, v0f.xyz + e1 * cu + e2 * cv, cu, cv, rng, true)) {
+                          continue;
+                        }
                       }
                       if (glassCheck) {
                         let matId = getFaceMaterial(m0, m1, origFace);
@@ -11178,14 +11118,22 @@ fn resolveSmartSSS(m: ptr<function, SurfaceMat>, instIdx: u32, worldPos: vec3f, 
   }
 }
 
+fn glassDielectricF(m: SurfaceMat, cosT: f32) -> f32 {
+  let thin = !m.isClosed;
+  let fd = fresnelDielectric(cosT, select(m.ior, 1.0, m.frontFace || thin), select(1.0, m.ior, m.frontFace || thin));
+  return select(fd, (2.0 * fd) / max(1e-4, 1.0 + fd), thin);
+}
+fn surfaceFresnel(m: SurfaceMat, cosT: f32, f0: vec3f) -> vec3f {
+  if (m.transmission <= 0.0) { return fresnelSchlick(cosT, f0); }
+  return mix(vec3f(glassDielectricF(m, cosT)), fresnelSchlick(cosT, m.base), m.metal);
+}
+fn makeLambertExitMat(pos: vec3f, n: vec3f, ng: vec3f) -> SurfaceMat {
+  return SurfaceMat(vec3f(1.0), vec3f(0.0), 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, n, ng, true, true, 0u, 0.0, vec3f(0.0), pos, -ng);
+}
+
 fn bsdfSpecProb(m: SurfaceMat, nv: f32, f0: vec3f) -> f32 {
   if (m.transmission > 0.0) {
-    let isThinGlass = !m.isClosed;
-    let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
-    let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
-    let fDiel = fresnelDielectric(nv, etaI, etaT);
-    let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
-    let fLum = mix(fGlass, luminance(fresnelSchlick(nv, m.base)), m.metal);
+    let fLum = mix(glassDielectricF(m, nv), luminance(fresnelSchlick(nv, m.base)), m.metal);
     return select(0.0, clamp(fLum, 0.04, 0.98), fLum > 1e-5);
   }
   return select(0.0, clamp(mix(max(0.15, luminance(f0)), 0.96, m.metal), 0.1, 0.98), m.ior > 1.001 || m.metal > 0.0);
@@ -11227,15 +11175,7 @@ fn evalBSDF(m: SurfaceMat, V: vec3f, L: vec3f, outPdf: ptr<function, f32>) -> ve
   let H = normalize(V + L);
   let nh = max(0.0, dot(m.ns, H));
   let vh = max(0.0, dot(V, H));
-  var F = fresnelSchlick(vh, f0);
-  if (m.transmission > 0.0) {
-    let isThinGlass = !m.isClosed;
-    let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
-    let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
-    let fDiel = fresnelDielectric(vh, etaI, etaT);
-    let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
-    F = mix(vec3f(fGlass), fresnelSchlick(vh, m.base), m.metal);
-  }
+  let F = surfaceFresnel(m, vh, f0);
   let D = ggxD(nh, a2);
   let G2 = ggxG2(nv, nl, a2);
   let G1v = ggxG1(nv, a2);
@@ -11264,7 +11204,7 @@ fn misPower(pdfA: f32, pdfB: f32) -> f32 {
 }
 
 // --- Direct Light Sampling: 1 Shadow Ray per Bounce (Power-Weighted Stochastic NEE + MIS!) ---
-fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u32>) -> vec3f {
+fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, uSel: vec2f, uDir: vec2f, rng: ptr<function, u32>) -> vec3f {
   if (!m.frontFace && m.isClosed && m.transmission > 0.0) { return vec3f(0.0); }
   if (m.transmission > 0.999 && m.ior <= 1.001 && m.metal <= 0.0) { return vec3f(0.0); }
   let hasAnalytic = params.offsets.y > 0u;
@@ -11278,7 +11218,7 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
   let wSum = wA + wE + wM;
   if (wSum <= 0.0) { return vec3f(0.0); }
 
-  let sel = randF(rng) * wSum;
+  let sel = uSel.x * wSum;
   var L: vec3f;
   var radiance: vec3f;
   var pdf: f32;
@@ -11287,7 +11227,7 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
     // Analytic disk lights.
     let lCnt = params.offsets.y;
     let base = params.offsets.x;
-    let pickU = randF(rng);
+    let pickU = uSel.y;
     var li = lCnt - 1u;
     for (var i = 0u; i < lCnt; i++) {
       if (pickU <= matLights[base + i * 3u + 2u].x) { li = i; break; }
@@ -11295,10 +11235,9 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
     let l0 = matLights[base + li * 3u];
     let l1 = matLights[base + li * 3u + 1u];
     let l2 = matLights[base + li * 3u + 2u];
-    let u2 = rand2(rng);
-    let cosTheta = mix(l0.w, 1.0, u2.x);
+    let cosTheta = mix(l0.w, 1.0, uDir.x);
     let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-    let phi = TWO_PI * u2.y;
+    let phi = TWO_PI * uDir.y;
     let onb = makeONB(l0.xyz);
     L = normalize(onb * vec3f(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta));
     radiance = l1.rgb;
@@ -11306,14 +11245,14 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
   } else if (sel < wA + wE) {
     // Environment map, sampled from its 2D CDF.
     var envPdf = 0.0;
-    radiance = sampleEnvironment(rand2(rng), &L, &envPdf);
+    radiance = sampleEnvironment(uDir, &L, &envPdf);
     if (!(envPdf > 1e-7 && max(radiance.r, max(radiance.g, radiance.b)) > 1e-5)) { return vec3f(0.0); }
     pdf = envPdf * (wE / wSum);
   } else {
     // Emissive triangle, with the area density converted to solid angle.
     let eCnt = params.offsets.w;
     let eBase = params.offsets.z;
-    let pick = randF(rng);
+    let pick = uSel.y;
     var lo = 0u; var hi = eCnt - 1u;
     while (lo < hi) {
       let mid = (lo + hi) >> 1u;
@@ -11323,9 +11262,8 @@ fn sampleDirectLights(m: SurfaceMat, pos: vec3f, V: vec3f, rng: ptr<function, u3
     let e1 = matLights[eBase + lo * 4u + 1u];
     let e2 = matLights[eBase + lo * 4u + 2u];
     let e3 = matLights[eBase + lo * 4u + 3u];
-    let u2 = rand2(rng);
-    let su = sqrt(u2.x);
-    let targetP = e0.xyz + e1.xyz * (1.0 - su) + e2.xyz * (su * u2.y);
+    let su = sqrt(uDir.x);
+    let targetP = e0.xyz + e1.xyz * (1.0 - su) + e2.xyz * (su * uDir.y);
     let useBack = m.sssThin > 0.0 && dot(m.ng, targetP - pos) < 0.0;
     let lightPos = select(pos, m.sssExitPos, useBack);
     let toL = targetP - lightPos;
@@ -11359,10 +11297,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let h = params.dims.y;
   let yStart = u32(params.extra0.x);
   let yEnd = select(h, u32(params.extra0.y), params.extra0.y > 0.5);
+  let pxX = gid.x;
   let py = gid.y + yStart;
-  if (gid.x >= w || py >= yEnd || py >= h) { return; }
+  if (pxX >= w || py >= yEnd || py >= h) { return; }
 
-  let px = vec2i(i32(gid.x), i32(py));
+  let pxU = vec2u(pxX, py);
+  let px = vec2i(i32(pxX), i32(py));
   let frameIdx = params.counts.x;
   let spp = max(1u, u32(params.bgSpp.w));
   let interactive = (params.counts.w & FLAG_INTERACTIVE) != 0u;
@@ -11379,17 +11319,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var primaryId = 0u;
   var primaryPixFlags = PIX_FLAG_SKY;
 
-  // R2 low-discrepancy subpixel jitter with per-pixel blue-noise-like hash offset
-  let pixHash = pcg(gid.x * 1973u + py * 9277u + 26699u);
-  let baseJit = vec2f(f32(pixHash & 0xffffu) / 65536.0, f32((pixHash >> 16u) & 0xffffu) / 65536.0);
+  let pixHash = pcg(pxX * 1973u + py * 9277u + 26699u);
 
   for (var s = 0u; s < spp; s++) {
     let sampleIdx = frameIdx + s;
     var rng = pcg(pixHash ^ pcg(sampleIdx * 374761393u + 668265263u));
-    let lo = f32(sampleIdx & 0xffffu);
-    let hi = f32(sampleIdx >> 16u);
-    let jitter = fract(baseJit + fract(vec2f(lo * 0.754877666, lo * 0.569840291) + vec2f(hi * 0.662735143, hi * 0.053310848)));
-    let uv = (vec2f(f32(gid.x), f32(py)) + jitter) / vec2f(f32(w), f32(h));
+    let jitter = blueR2(pxU, sampleIdx, 0u);
+    let uv = (vec2f(f32(pxX), f32(py)) + jitter) / vec2f(f32(w), f32(h));
     let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
     let isOrtho = (params.counts.w & FLAG_ORTHO) != 0u;
@@ -11539,8 +11475,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         throughput *= exp(-absorb);
       }
 
-      // Direct illumination (NEE + MIS)
-      var direct = sampleDirectLights(m, worldPos, V, &rng);
+      // Direct illumination (NEE + MIS, blue-noise R2 stratified on primary hit)
+      let uLSel = select(rand2(&rng), blueR2(pxU, sampleIdx, 3u), bounce == 0u);
+      let uLDir = select(rand2(&rng), blueR2(pxU, sampleIdx, 7u), bounce == 0u);
+      var direct = sampleDirectLights(m, worldPos, V, uLSel, uLDir, &rng);
       var dContrib = throughput * direct;
       if (bounce > 0u && (params.counts.w & FLAG_CLAMP_INDIRECT) != 0u) {
         let lum = luminance(dContrib);
@@ -11560,23 +11498,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let f0 = mix(vec3f(r0 * r0), m.base, m.metal);
       let isThinGlass = m.transmission > 0.0 && !m.isClosed;
       let specProb = bsdfSpecProb(m, nv, f0);
+      let uBsdfSel = select(rand2(&rng), blueR2(pxU, sampleIdx, 11u), bounce == 0u);
+      let uBsdfDir = select(rand2(&rng), blueR2(pxU, sampleIdx, 15u), bounce == 0u);
 
       // 1. Fresnel Specular GGX Reflection (active on opaque, metallic, transparent glass, and SSS!)
-      if (specProb > 0.0 && randF(&rng) < specProb) {
-        let hLocal = sampleGGXVNDF(vLocal, alpha, rand2(&rng));
+      if (specProb > 0.0 && uBsdfSel.x < specProb) {
+        let hLocal = sampleGGXVNDF(vLocal, alpha, uBsdfDir);
         let H = normalize(onb * hLocal);
         let L = reflect(-V, H);
         let nl = dot(m.ns, L);
         if (nl <= 1e-4 || dot(m.ng, L) <= 0.0) { break; }
         let vh = max(0.0, dot(V, H));
-        var F = fresnelSchlick(vh, f0);
-        if (m.transmission > 0.0) {
-          let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
-          let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
-          let fDiel = fresnelDielectric(vh, etaI, etaT);
-          let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
-          F = mix(vec3f(fGlass), fresnelSchlick(vh, m.base), m.metal);
-        }
+        let F = surfaceFresnel(m, vh, f0);
         let G2 = ggxG2(nv, nl, a2);
         let G1v = ggxG1(nv, a2);
         let ess = 1.0 - 0.35 * m.rough * (1.0 - 0.5 * nv);
@@ -11593,17 +11526,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       } else {
         // 2. Transmitted past Fresnel boundary: Smart Glass Transmission vs Smart SSS vs Diffuse
         let transChance = m.transmission * (1.0 - m.metal);
-        if (transChance > 0.0 && randF(&rng) < transChance) {
-          let hLocal = select(sampleGGXVNDF(vLocal, alpha, rand2(&rng)), vec3f(0.0, 0.0, 1.0), m.rough < 0.03);
+        if (transChance > 0.0 && uBsdfSel.y < transChance) {
+          let hLocal = select(sampleGGXVNDF(vLocal, alpha, uBsdfDir), vec3f(0.0, 0.0, 1.0), m.rough < 0.03);
           let H = normalize(onb * hLocal);
           let vh = max(0.0, dot(V, H));
           let etaI = select(m.ior, 1.0, m.frontFace || isThinGlass);
           let etaT = select(1.0, m.ior, m.frontFace || isThinGlass);
-          let fDiel = fresnelDielectric(vh, etaI, etaT);
-          let fGlass = select(fDiel, (2.0 * fDiel) / max(1e-4, 1.0 + fDiel), isThinGlass);
-          let fH = mix(vec3f(fGlass), fresnelSchlick(vh, m.base), m.metal);
+          let fH = surfaceFresnel(m, vh, f0);
           if (isThinGlass || m.ior <= 1.001) {
-            // Thin / single-sided glass pane (or IOR=1 fade): undistorted transmission + optional frosted blur
             var L = -V;
             if (m.rough >= 0.03 && m.ior > 1.001) {
               let cand = normalize(-V - (H - m.ns) * min(1.5, m.ior - 1.0));
@@ -11613,7 +11543,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             rayO = offsetRay(worldPos, -m.ng);
             rayD = L;
           } else {
-            // Closed solid dielectric glass: Snell refraction + Total Internal Reflection
             let eta = etaI / etaT;
             let k = 1.0 - eta * eta * max(0.0, 1.0 - vh * vh);
             if (k < 0.0) {
@@ -11637,44 +11566,35 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
         // 3. Non-transmitted dielectric body: Smart Thin SSS, Local-BLAS Volumetric SSS, or Lambertian Diffuse
         let bodyProb = max(1e-4, 1.0 - transChance);
-        var Fv = fresnelSchlick(nv, f0);
-        if (m.transmission > 0.0) {
-          let etaIv = select(m.ior, 1.0, m.frontFace || isThinGlass);
-          let etaTv = select(1.0, m.ior, m.frontFace || isThinGlass);
-          let fd = fresnelDielectric(nv, etaIv, etaTv);
-          let fg = select(fd, (2.0 * fd) / max(1e-4, 1.0 + fd), isThinGlass);
-          Fv = mix(vec3f(fg), fresnelSchlick(nv, m.base), m.metal);
-        }
+        let Fv = surfaceFresnel(m, nv, f0);
         let bodyWeight = (vec3f(1.0) - Fv) * ((1.0 - m.metal) * (1.0 - m.transmission) * m.ao / max(1e-4, (1.0 - specProb) * bodyProb));
 
         if (m.sssThin > 0.0) {
-          let u2 = rand2(&rng);
-          let lLocal = sampleCosHemisphere(u2);
+          let lLocal = sampleCosHemisphere(uBsdfDir);
           if (randF(&rng) < m.sssThin) {
-            let outOnb = makeONB(m.sssExitNg);
-            let L = normalize(outOnb * lLocal);
             throughput *= bodyWeight * m.sssThinTint;
             rayO = offsetRay(m.sssExitPos, m.sssExitNg);
-            rayD = L;
+            rayD = normalize(makeONB(m.sssExitNg) * lLocal);
             specularBounce = false;
             lastBsdfPdf = (1.0 - specProb) * bodyProb * m.sssThin * max(1e-4, lLocal.z) * INV_PI;
           } else {
-            let L = normalize(onb * lLocal);
             throughput *= bodyWeight * m.base;
             rayO = offsetRay(worldPos, m.ng);
-            rayD = L;
+            rayD = normalize(onb * lLocal);
             specularBounce = false;
             lastBsdfPdf = (1.0 - specProb) * bodyProb * (1.0 - m.sssThin) * max(1e-4, lLocal.z) * INV_PI;
           }
         } else if (m.sss > 0.0 && randF(&rng) < m.sss * (1.0 - m.metal)) {
           // Bounded local-BLAS random walk strictly inside hit.instIdx (no TLAS, no cross-object leaking!)
-          let lIn = sampleCosHemisphere(rand2(&rng));
+          let lIn = sampleCosHemisphere(uBsdfDir);
           let mfp = max(0.05, m.sssRadius);
           var sPos = offsetRay(worldPos, -m.ng);
           var sDir = normalize(onb * vec3f(lIn.x, lIn.y, -lIn.z));
           var walkTint = m.base;
           let stepAlbedo = mix(vec3f(0.92), sqrt(max(m.base, vec3f(0.02))), 0.35);
-          var exited = false;
+          var outPos = worldPos;
+          var outN = m.ns;
+          var outNg = m.ng;
           for (var step = 0u; step < 6u; step++) {
             let dist = -log(max(1e-4, 1.0 - randF(&rng))) * mfp;
             let sHit = traceInstance(hit.instIdx, sPos, sDir, dist, &rng);
@@ -11686,41 +11606,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
               let v0f = triGeom[tg];
               let e1 = triGeom[tg + 1u].xyz;
               let e2 = triGeom[tg + 2u].xyz;
-              let spW = instWorldPoint(ib, v0f.xyz + e1 * sHit.u + e2 * sHit.v);
+              outPos = instWorldPoint(ib, v0f.xyz + e1 * sHit.u + e2 * sHit.v);
               let ngRaw = instWorldNormal(ib, cross(e1, e2), reflected);
-              let exitN = select(-ngRaw, ngRaw, dot(ngRaw, sDir) >= 0.0);
-              throughput *= bodyWeight * walkTint;
-              var exitMat: SurfaceMat;
-              exitMat.base = vec3f(1.0);
-              exitMat.emission = vec3f(0.0);
-              exitMat.rough = 1.0;
-              exitMat.metal = 0.0;
-              exitMat.transmission = 0.0;
-              exitMat.ior = 1.0;
-              exitMat.sss = 0.0;
-              exitMat.sssRadius = 1.0;
-              exitMat.ao = 1.0;
-              exitMat.ns = exitN;
-              exitMat.ng = exitN;
-              exitMat.frontFace = true;
-              exitMat.isClosed = true;
-              exitMat.flags = 0u;
-              exitMat.sssThin = 0.0;
-              exitMat.sssThinTint = vec3f(0.0);
-              exitMat.sssExitPos = spW;
-              exitMat.sssExitNg = -exitN;
-              var exitDirect = throughput * sampleDirectLights(exitMat, spW, exitN, &rng);
-              if (bounce > 0u && (params.counts.w & FLAG_CLAMP_INDIRECT) != 0u) {
-                let lum = luminance(exitDirect);
-                if (lum > params.tuning.y) { exitDirect *= params.tuning.y / lum; }
-              }
-              radiance += exitDirect;
-              let outLocal = sampleCosHemisphere(rand2(&rng));
-              rayO = offsetRay(spW, exitN);
-              rayD = normalize(makeONB(exitN) * outLocal);
-              specularBounce = false;
-              lastBsdfPdf = max(1e-4, outLocal.z) * INV_PI;
-              exited = true;
+              outN = select(-ngRaw, ngRaw, dot(ngRaw, sDir) >= 0.0);
+              outNg = outN;
               break;
             }
             sPos = sPos + sDir * dist;
@@ -11731,42 +11620,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             sDir = vec3f(sz * cos(phi), sz * sin(phi), cz);
             walkTint *= stepAlbedo;
           }
-          if (!exited) {
-            // Preserve energy for bright deep scatterers by emerging softly at the front surface with direct NEE
-            throughput *= bodyWeight * walkTint;
-            var fbMat: SurfaceMat;
-            fbMat.base = vec3f(1.0);
-            fbMat.emission = vec3f(0.0);
-            fbMat.rough = 1.0;
-            fbMat.metal = 0.0;
-            fbMat.transmission = 0.0;
-            fbMat.ior = 1.0;
-            fbMat.sss = 0.0;
-            fbMat.sssRadius = 1.0;
-            fbMat.ao = 1.0;
-            fbMat.ns = m.ns;
-            fbMat.ng = m.ng;
-            fbMat.frontFace = true;
-            fbMat.isClosed = true;
-            fbMat.flags = 0u;
-            fbMat.sssThin = 0.0;
-            fbMat.sssThinTint = vec3f(0.0);
-            fbMat.sssExitPos = worldPos;
-            fbMat.sssExitNg = -m.ng;
-            var fbDirect = throughput * sampleDirectLights(fbMat, worldPos, m.ns, &rng);
-            if (bounce > 0u && (params.counts.w & FLAG_CLAMP_INDIRECT) != 0u) {
-              let lum = luminance(fbDirect);
-              if (lum > params.tuning.y) { fbDirect *= params.tuning.y / lum; }
-            }
-            radiance += fbDirect;
-            let outLocal = sampleCosHemisphere(rand2(&rng));
-            rayO = offsetRay(worldPos, m.ng);
-            rayD = normalize(onb * outLocal);
-            specularBounce = false;
-            lastBsdfPdf = max(1e-4, outLocal.z) * INV_PI;
+          throughput *= bodyWeight * walkTint;
+          let exitMat = makeLambertExitMat(outPos, outN, outNg);
+          var exitDirect = throughput * sampleDirectLights(exitMat, outPos, outN, rand2(&rng), rand2(&rng), &rng);
+          if (bounce > 0u && (params.counts.w & FLAG_CLAMP_INDIRECT) != 0u) {
+            let lum = luminance(exitDirect);
+            if (lum > params.tuning.y) { exitDirect *= params.tuning.y / lum; }
           }
+          radiance += exitDirect;
+          let outLocal = sampleCosHemisphere(rand2(&rng));
+          rayO = offsetRay(outPos, outNg);
+          rayD = normalize(makeONB(outN) * outLocal);
+          specularBounce = false;
+          lastBsdfPdf = max(1e-4, outLocal.z) * INV_PI;
         } else {
-          let lLocal = sampleCosHemisphere(rand2(&rng));
+          let lLocal = sampleCosHemisphere(uBsdfDir);
           let L = normalize(onb * lLocal);
           let frontDiffScale = 1.0 - m.sss * (1.0 - m.metal);
           throughput *= bodyWeight * m.base;
@@ -11911,7 +11779,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let prevM = sumM / sumW;
         let prevL = sumLen / sumW;
 
-        // 3x3 neighborhood variance clamping prevents ghosting on moving objects/shadows!
+        // Karis perceptual tone-weighted 3x3 variance clamping eliminates HDR firefly smearing & ghosting!
         var m1n = vec3f(0.0);
         var m2n = vec3f(0.0);
         var nCnt = 0.0;
@@ -11921,7 +11789,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             let nND = textureLoad(curNormDepth, np, 0);
             if (nND.w > 0.0 && dot(nd.xyz, nND.xyz) > 0.85) {
               let c = textureLoad(curIrrad, np, 0).rgb;
-              m1n += c; m2n += c * c; nCnt += 1.0;
+              let cw = c / (1.0 + max(0.0, luminance(c)));
+              m1n += cw; m2n += cw * cw; nCnt += 1.0;
             }
           }
         }
@@ -11930,7 +11799,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
           let mean = m1n / nCnt;
           let sigma = sqrt(max(vec3f(0.0), m2n / nCnt - mean * mean));
           let kSigma = select(2.2, 1.65, interactive);
-          clampedPrev = clamp(prevH, max(vec3f(0.0), mean - sigma * kSigma), mean + sigma * kSigma);
+          let prevToned = prevH / (1.0 + max(0.0, luminance(prevH)));
+          let clampedToned = clamp(prevToned, max(vec3f(0.0), mean - sigma * kSigma), mean + sigma * kSigma);
+          clampedPrev = clampedToned / max(1e-4, 1.0 - min(0.9999, luminance(clampedToned)));
         }
 
         let maxHist = select(12.0, 8.0, interactive);
@@ -11982,21 +11853,6 @@ struct AtrousUniform { stepSize: u32, phiLuma: f32, phiNormal: f32, phiPlane: f3
 @group(0) @binding(5) var curMotion: texture_2d<f32>;
 @group(0) @binding(6) var outIrrad: texture_storage_2d<rgba16float, write>;
 
-fn reconstructPos(px: vec2i, depth: f32, dims: vec2f) -> vec3f {
-  let uv = (vec2f(px) + 0.5) / dims;
-  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-  if ((params.counts.w & FLAG_ORTHO) != 0u) {
-    return params.camPosFocal.xyz +
-           params.camRightAspect.xyz * (ndc.x * params.camRightAspect.w * params.camPosFocal.w) +
-           params.camUpFov.xyz * (ndc.y * params.camPosFocal.w) +
-           params.camForwardScale.xyz * depth;
-  }
-  let dir = params.camForwardScale.xyz +
-            params.camRightAspect.xyz * (ndc.x * params.camRightAspect.w / params.camPosFocal.w) +
-            params.camUpFov.xyz * (ndc.y / params.camPosFocal.w);
-  return params.camPosFocal.xyz + dir * depth;
-}
-
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let dimsI = vec2i(i32(params.dims.x), i32(params.dims.y));
@@ -12014,7 +11870,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   let dimsF = vec2f(f32(dimsI.x), f32(dimsI.y));
-  let cPos = reconstructPos(px, cND.w, dimsF);
+  let isOrtho = (params.counts.w & FLAG_ORTHO) != 0u;
+  let cUv = (vec2f(px) + 0.5) / dimsF;
+  let cNdc = vec2f(cUv.x * 2.0 - 1.0, 1.0 - cUv.y * 2.0);
+  let dNdcX = 2.0 / dimsF.x;
+  let dNdcY = -2.0 / dimsF.y;
+  let nDotR = dot(params.camRightAspect.xyz, cND.xyz);
+  let nDotU = dot(params.camUpFov.xyz, cND.xyz);
+  let nDotF = dot(params.camForwardScale.xyz, cND.xyz);
+  let gradX = select(nDotR * (params.camRightAspect.w / params.camPosFocal.w * dNdcX),
+                     nDotR * (params.camRightAspect.w * params.camPosFocal.w * dNdcX), isOrtho);
+  let gradY = select(nDotU * (dNdcY / params.camPosFocal.w),
+                     nDotU * (params.camPosFocal.w * dNdcY), isOrtho);
+  let nDotDir0 = nDotF + nDotR * (cNdc.x * params.camRightAspect.w / params.camPosFocal.w) + nDotU * (cNdc.y / params.camPosFocal.w);
+  let cRayDotN = select(cND.w * nDotDir0, cND.w * nDotF, isOrtho);
+
   let cAlb = textureLoad(curAlbedo, px, 0);
   let cLuma = luminance(center.rgb);
   let step = i32(cfg.stepSize);
@@ -12043,7 +11913,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let phiL = max(0.025, cfg.phiLuma * sampleTighten * roughScale * (sqrt(cVar) + 0.08 * cLuma + 0.025));
 
   // World-space pixel footprint at this depth -> true plane-distance threshold!
-  let pixelWorld = select((2.0 * cND.w) / (params.camPosFocal.w * dimsF.y), (2.0 * params.camPosFocal.w) / dimsF.y, (params.counts.w & FLAG_ORTHO) != 0u);
+  let pixelWorld = select((2.0 * cND.w) / (params.camPosFocal.w * dimsF.y), (2.0 * params.camPosFocal.w) / dimsF.y, isOrtho);
   let planeTol = max(1e-4, pixelWorld * cfg.phiPlane * f32(step));
 
   // Proper 5x5 B-spline A-Trous weights [1/16, 1/4, 3/8, 1/4, 1/16] (center = 9/64 = 0.140625!)
@@ -12056,15 +11926,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   for (var dy = -2; dy <= 2; dy++) {
     for (var dx = -2; dx <= 2; dx++) {
       if (dx == 0 && dy == 0) { continue; }
-      let q = px + vec2i(dx * step, dy * step);
+      let offX = dx * step;
+      let offY = dy * step;
+      let q = px + vec2i(offX, offY);
       if (q.x < 0 || q.y < 0 || q.x >= dimsI.x || q.y >= dimsI.y) { continue; }
       let qND = textureLoad(curNormDepth, q, 0);
       if (qND.w <= 0.0) { continue; }
       let qFlags = bitcast<u32>(textureLoad(curMotion, q, 0).w) >> 28u;
       if ((qFlags & (PIX_FLAG_SKY | PIX_FLAG_EMISSIVE | PIX_FLAG_MIRROR)) != 0u) { continue; }
 
-      let qPos = reconstructPos(q, qND.w, dimsF);
-      let planeDist = abs(dot(qPos - cPos, cND.xyz));
+      let dPlane = f32(offX) * gradX + f32(offY) * gradY;
+      let planeDist = abs(select(qND.w * (nDotDir0 + dPlane) - cRayDotN, dPlane + qND.w * nDotF - cRayDotN, isOrtho));
       let wPlane = exp(-planeDist / planeTol);
       let wNorm = pow(max(0.0, dot(cND.xyz, qND.xyz)), cfg.phiNormal);
       let qAlb = textureLoad(curAlbedo, q, 0);
@@ -13795,29 +13667,34 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       const gySlice = Math.max(1, Math.ceil((yEnd - yStart) / 8));
       const timer = this.gpuQuery && !this.gpuQuery.busy ? this.gpuQuery : null;
       if (timer) timer.busy = true;
-      let timerStarted = false;
-      const beginTiming = () => {
-        if (!timer || timerStarted) return undefined;
-        timerStarted = true;
-        return {timestampWrites: {querySet: timer.queries, beginningOfPassWriteIndex: 0}};
-      };
-
+      let timerStarted = false, timerEnded = false, cPass = null;
       const enc = device.createCommandEncoder({label: 'FramePathTracer'});
+      const getComputePass = () => {
+        if (!cPass) {
+          const endOnCompute = !targetView || !isFinalPacket;
+          const ts = timer && !timerStarted ? {timestampWrites: {querySet: timer.queries, beginningOfPassWriteIndex: 0, ...(endOnCompute ? {endOfPassWriteIndex: 1} : {})}} : undefined;
+          if (ts) { timerStarted = true; if (endOnCompute) timerEnded = true; }
+          cPass = enc.beginComputePass(ts);
+        }
+        return cPass;
+      };
+      const endComputePass = () => { if (cPass) { cPass.end(); cPass = null; } };
       const presentPrev = () => {
+        endComputePass();
         if (targetView) {
           const format = targetFormat || this.presentFormat;
           const pipe = this.presentPipelines.get(format);
           const prevPing = vs.lastPresentedPing ?? (1 - cur);
           const pass = enc.beginRenderPass({
-            ...(timer ? {timestampWrites: {querySet: timer.queries, endOfPassWriteIndex: 1}} : {}),
+            ...(timer && !timerEnded ? {timestampWrites: {querySet: timer.queries, ...(timerStarted ? {} : {beginningOfPassWriteIndex: 0}), endOfPassWriteIndex: 1}} : {}),
             colorAttachments: [{view: targetView, loadOp: 'clear', storeOp: 'store', clearValue: [0.06, 0.06, 0.06, 1]}]
           });
           pass.setPipeline(pipe);
           pass.setBindGroup(0, g.getPresentGroup(format, prevPing));
           pass.draw(3);
           pass.end();
-        } else if (timer) {
-          const pass = enc.beginComputePass({timestampWrites: {querySet: timer.queries, endOfPassWriteIndex: 1}});
+        } else if (timer && !timerEnded) {
+          const pass = enc.beginComputePass({timestampWrites: {querySet: timer.queries, ...(timerStarted ? {} : {beginningOfPassWriteIndex: 0}), endOfPassWriteIndex: 1}});
           pass.end();
         }
       };
@@ -13829,36 +13706,33 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
 
       if (!ps || ps.phase === 'trace') {
         // Pass 1: Path Trace (full frame or horizontal band slice)
-        const pass = enc.beginComputePass(beginTiming());
+        const pass = getComputePass();
         pass.setPipeline(p.trace);
         pass.setBindGroup(0, g.traceG0);
         pass.setBindGroup(1, g.traceG1);
         pass.setBindGroup(2, g.traceG2[cur]);
         pass.dispatchWorkgroups(gx, gySlice);
-        pass.end();
       }
 
       const lastTraceStrip = !ps || (ps.phase === 'trace' && ps.sliceIdx >= sliceCount - 1);
       if (lastTraceStrip) {
-        // Pass 2: Temporal Reprojection / Progressive Accumulation
-        const pass = enc.beginComputePass(beginTiming());
+        // Pass 2: Temporal Reprojection / Progressive Accumulation (fused in same ComputePassEncoder)
+        const pass = getComputePass();
         pass.setPipeline(p.temporal);
         pass.setBindGroup(0, g.tempG0[cur]);
         pass.setBindGroup(1, g.tempG1[cur]);
         pass.dispatchWorkgroups(gx, gy);
-        pass.end();
       }
 
       if (!isFinalPacket) {
         if (ps.phase === 'denoise') {
           const ag = (denoisePasses & 1) ? g.atrousOdd[cur] : g.atrousEven[cur];
           const endIter = Math.min(denoisePasses, ps.denoiseIter + denoiseChunk);
+          const pass = getComputePass();
+          pass.setPipeline(p.atrous);
           for (let iter = ps.denoiseIter; iter < endIter; iter++) {
-            const pass = enc.beginComputePass(beginTiming());
-            pass.setPipeline(p.atrous);
             pass.setBindGroup(0, ag[iter]);
             pass.dispatchWorkgroups(gx, gy);
-            pass.end();
           }
           ps.denoiseIter = endIter;
         } else if (lastTraceStrip && splitDenoise) {
@@ -13898,18 +13772,20 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         return false;
       }
 
-      // Pass 3: Variance-Guided Plane-Distance 5x5 A-Trous Denoiser (all remaining passes)
+      // Pass 3: Variance-Guided Plane-Distance 5x5 A-Trous Denoiser (fused in same ComputePassEncoder)
       if (denoisePasses > 0) {
         const ag = (denoisePasses & 1) ? g.atrousOdd[cur] : g.atrousEven[cur];
         const startIter = ps && ps.phase === 'denoise' ? ps.denoiseIter : 0;
-        for (let iter = startIter; iter < denoisePasses; iter++) {
-          const pass = enc.beginComputePass(beginTiming());
+        if (startIter < denoisePasses) {
+          const pass = getComputePass();
           pass.setPipeline(p.atrous);
-          pass.setBindGroup(0, ag[iter]);
-          pass.dispatchWorkgroups(gx, gy);
-          pass.end();
+          for (let iter = startIter; iter < denoisePasses; iter++) {
+            pass.setBindGroup(0, ag[iter]);
+            pass.dispatchWorkgroups(gx, gy);
+          }
         }
       }
+      endComputePass();
       // Pass 4: Present (Remodulate + AgX Tone Map + sRGB)
       if (targetView) {
         const format = targetFormat || this.presentFormat;
@@ -13922,7 +13798,7 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
         pass.setBindGroup(0, g.getPresentGroup(format, cur));
         pass.draw(3);
         pass.end();
-      } else if (timer) {
+      } else if (timer && !timerEnded) {
         const pass = enc.beginComputePass({timestampWrites: {querySet: timer.queries, ...(timerStarted ? {} : {beginningOfPassWriteIndex: 0}), endOfPassWriteIndex: 1}});
         pass.end();
       }
@@ -31484,6 +31360,37 @@ window.frameEngine=(()=>{
         pt._topologyRev===scene.topologyRevision&&pt._deformRev===(scene.deformRevision||0)&&pt._meshCount===scene.meshes.length&&pt._visEpoch===visibilityEpoch&&
         !cloudRows().length&&(pt.tlasKey===fastPoseKey||pt.emissiveCount===0);
 
+      const submitPtView=(atlas,curEnvMode,hasUserLights,allowPassiveCache)=>{
+        const camera=viewCameraFrame(i);
+        const camSig=pathTracerCamSig(camera,width,height,curEnvMode);
+        const vi=pt.viewInfo(i);
+        const freshPresented=vi.hasImage&&vi.lastPresentedCamSig===camSig&&vi.lastPresentedSceneRev===pt.scenePoseRev&&vi.outW===width&&vi.outH===height;
+        if(allowPassiveCache&&passiveOnly&&!interactive&&freshPresented&&pt.tlasKey===fastPoseKey){
+          pt.presentCached(targetView,targetFormat,atlas,width,height,i);
+          if(vi.pendingSlice||vi.wasBootstrap||vi.staticSamples<targetSamples)schedulePathTracerSettle(60);
+          return true;
+        }
+        if(!interactive&&!vi.pendingSlice&&!vi.wasBootstrap&&freshPresented&&vi.staticSamples>=targetSamples){
+          pt.presentCached(targetView,targetFormat,atlas,width,height,i);
+          updateRenderProgressUI();
+          return true;
+        }
+        const canAutoSpp=!interactive&&!vi.pendingSlice&&!vi.wasBootstrap&&freshPresented&&vi.staticSamples>=4&&pt.lastFullFrameGpuMs>0&&pt.lastFullFrameGpuMs<7;
+        const autoSpp=canAutoSpp?Math.min(4,Math.max(2,Math.floor(10/Math.max(1,pt.lastFullFrameGpuMs)))):1;
+        pt.renderFrame({
+          viewKey:i,camera,outWidth:width,outHeight:height,targetView,targetFormat,
+          materialAtlas:atlas,envMode:curEnvMode,hasUserLights,
+          interactive,sppPerDispatch:Math.min(autoSpp,Math.max(1,targetSamples-vi.staticSamples)),allowSlice
+        });
+        updateRenderProgressUI();
+        const after=pt.viewInfo(i);
+        if(!interactive&&(after.pendingSlice||after.wasBootstrap||after.staticSamples<targetSamples||pendingPathTracerViews(cam).length)){
+          pathTracerBusy=true;
+          r.device.queue.onSubmittedWorkDone().then(()=>{pathTracerBusy=false;updateRenderProgressUI();schedulePathTracerRefine();},()=>{pathTracerBusy=false;updateRenderProgressUI();});
+        }
+        return true;
+      };
+
       if(fastReady){
         if(pt.tlasKey!==fastPoseKey&&pt.emissiveCount===0&&pt.instanceMeshes.length>0){
           // Update ONLY the moving meshes in place (0.1 ms even for 5,000 trees!)
@@ -31510,36 +31417,7 @@ window.frameEngine=(()=>{
             pt.resetAccumulation(false);
           }
         }
-        const camera=viewCameraFrame(i);
-        const camSig=pathTracerCamSig(camera,width,height,envMode);
-        const vi=pt.viewInfo(i);
-        const freshPresented=vi.hasImage&&vi.lastPresentedCamSig===camSig&&vi.lastPresentedSceneRev===pt.scenePoseRev&&vi.outW===width&&vi.outH===height;
-        // During navigation in another view, keep this view completely untouched (no restart, no stall)!
-        if(passiveOnly&&!interactive&&freshPresented&&pt.tlasKey===fastPoseKey){
-          pt.presentCached(targetView,targetFormat,state.atlas,width,height,i);
-          if(vi.pendingSlice||vi.wasBootstrap||vi.staticSamples<targetSamples)schedulePathTracerSettle(60);
-          return true;
-        }
-        if(!interactive&&!vi.pendingSlice&&!vi.wasBootstrap&&freshPresented&&vi.staticSamples>=targetSamples){
-          pt.presentCached(targetView,targetFormat,state.atlas,width,height,i);
-          updateRenderProgressUI();
-          return true;
-        }
-        const canAutoSpp=!interactive&&!vi.pendingSlice&&!vi.wasBootstrap&&freshPresented&&vi.staticSamples>=4&&pt.lastFullFrameGpuMs>0&&pt.lastFullFrameGpuMs<7;
-        const autoSpp=canAutoSpp?Math.min(4,Math.max(2,Math.floor(10/Math.max(1,pt.lastFullFrameGpuMs)))):1;
-        pt.renderFrame({
-          viewKey:i,camera,outWidth:width,outHeight:height,targetView,targetFormat,
-          materialAtlas:state.atlas,envMode,
-          hasUserLights:(scene.lightObjects||[]).some(h=>lightShown(h)),
-          interactive,sppPerDispatch:Math.min(autoSpp,Math.max(1,targetSamples-vi.staticSamples)),allowSlice
-        });
-        updateRenderProgressUI();
-        const after=pt.viewInfo(i);
-        if(!interactive&&(after.pendingSlice||after.wasBootstrap||after.staticSamples<targetSamples||pendingPathTracerViews(cam).length)){
-          pathTracerBusy=true;
-          r.device.queue.onSubmittedWorkDone().then(()=>{pathTracerBusy=false;updateRenderProgressUI();schedulePathTracerRefine();},()=>{pathTracerBusy=false;updateRenderProgressUI();});
-        }
-        return true;
+        return submitPtView(state.atlas,envMode,(scene.lightObjects||[]).some(h=>lightShown(h)),true);
       }
 
       if(pathTracerSyncPromise){
@@ -31569,30 +31447,7 @@ window.frameEngine=(()=>{
         return vi.hasImage&&pt.pipelines&&pt.envTex?pt.presentCached(targetView,targetFormat,snapshot.materialAtlas,width,height,i):false;
       }
 
-      const camera=viewCameraFrame(i);
-      const camSig=pathTracerCamSig(camera,width,height,snapshot.envMode);
-      const vi=pt.viewInfo(i);
-      const freshPresented=vi.hasImage&&vi.lastPresentedCamSig===camSig&&vi.lastPresentedSceneRev===pt.scenePoseRev&&vi.outW===width&&vi.outH===height;
-      if(!interactive&&!vi.pendingSlice&&!vi.wasBootstrap&&freshPresented&&vi.staticSamples>=targetSamples){
-        pt.presentCached(targetView,targetFormat,snapshot.materialAtlas,width,height,i);
-        updateRenderProgressUI();
-        return true;
-      }
-      const canAutoSpp=!interactive&&!vi.pendingSlice&&!vi.wasBootstrap&&freshPresented&&vi.staticSamples>=4&&pt.lastFullFrameGpuMs>0&&pt.lastFullFrameGpuMs<7;
-      const autoSpp=canAutoSpp?Math.min(4,Math.max(2,Math.floor(10/Math.max(1,pt.lastFullFrameGpuMs)))):1;
-      pt.renderFrame({
-        viewKey:i,camera,outWidth:width,outHeight:height,targetView,targetFormat,
-        materialAtlas:snapshot.materialAtlas,envMode:snapshot.envMode,
-        hasUserLights:snapshot.lights.length>0,
-        interactive,sppPerDispatch:Math.min(autoSpp,Math.max(1,targetSamples-vi.staticSamples)),allowSlice
-      });
-      updateRenderProgressUI();
-      const after=pt.viewInfo(i);
-      if(!interactive&&(after.pendingSlice||after.wasBootstrap||after.staticSamples<targetSamples||pendingPathTracerViews(cam).length)){
-        pathTracerBusy=true;
-        r.device.queue.onSubmittedWorkDone().then(()=>{pathTracerBusy=false;updateRenderProgressUI();schedulePathTracerRefine();},()=>{pathTracerBusy=false;updateRenderProgressUI();});
-      }
-      return true;
+      return submitPtView(snapshot.materialAtlas,snapshot.envMode,snapshot.lights.length>0,false);
     }
 
     function renderState(){
@@ -32072,38 +31927,32 @@ window.frameEngine=(()=>{
       @group(0) @binding(1) var diffuseEnvironment:texture_cube<f32>;
       @group(0) @binding(2) var specularEnvironment:texture_cube<f32>;
       @group(0) @binding(3) var environmentSampler:sampler;
+      struct EnvTerms{bodyLin:vec3f,specLin:vec3f,fMax:f32,dither:f32};
+      fn evalViewportEnvTerms(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,sss:f32,ior:f32,pixel:vec2f)->EnvTerms{
+        let camera=transpose(mat3x3f(params.rotation[0].xyz,params.rotation[1].xyz,params.rotation[2].xyz));let n=camera*normal;let v=camera*view;
+        var diffuse=textureSampleLevel(diffuseEnvironment,environmentSampler,n,0).rgb;
+        if(sss>0.){diffuse=mix(diffuse,textureSampleLevel(diffuseEnvironment,environmentSampler,-n,0).rgb,.5*sss);}
+        let specular=textureSampleLevel(specularEnvironment,environmentSampler,reflect(-v,n),rough*8.).rgb;
+        let nv=clamp(dot(normal,view),0.,1.);let r0=(ior-1.)/(ior+1.);let f0=mix(vec3f(r0*r0),base,metal);
+        let r=rough*vec4f(-1.,-.0275,-.572,.022)+vec4f(1.,.0425,1.04,-.04);let a=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;let ab=vec2f(-1.04,1.04)*a+r.zw;let fresnel=max(vec3f(0),f0*ab.x+ab.y);
+        var hash=u32(pixel.x)*1664525u+u32(pixel.y)*1013904223u;hash=(hash^(hash>>16u))*2246822519u;let dither=(f32(hash&65535u)/65535.-.5)/255.;
+        return EnvTerms(base*diffuse*(1.-metal),specular*fresnel,clamp(max(fresnel.r,max(fresnel.g,fresnel.b)),0.,1.),dither);
+      }
       fn environmentShade(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,sss:f32,pixel:vec2f)->vec3f{
         return opticalEnvironmentShade(base,normal,view,rough,metal,emission,sss,1.5,pixel);
       }
       fn opticalEnvironmentShade(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,sss:f32,ior:f32,pixel:vec2f)->vec3f{
-        let camera=transpose(mat3x3f(params.rotation[0].xyz,params.rotation[1].xyz,params.rotation[2].xyz));let n=camera*normal;let v=camera*view;
-        var diffuse=textureSampleLevel(diffuseEnvironment,environmentSampler,n,0).rgb;
-        if(sss>0.){diffuse=mix(diffuse,textureSampleLevel(diffuseEnvironment,environmentSampler,-n,0).rgb,.5*sss);}
-        let specular=textureSampleLevel(specularEnvironment,environmentSampler,reflect(-v,n),rough*8.).rgb;
-        let nv=clamp(dot(normal,view),0.,1.);let r0=(ior-1.)/(ior+1.);let f0=mix(vec3f(r0*r0),base,metal);
-        // Integrated microfacet BRDF: grazing Fresnel is filtered over the rough lobe.
-        let r=rough*vec4f(-1.,-.0275,-.572,.022)+vec4f(1.,.0425,1.04,-.04);let a=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;let ab=vec2f(-1.04,1.04)*a+r.zw;let fresnel=max(vec3f(0),f0*ab.x+ab.y);
-        var hash=u32(pixel.x)*1664525u+u32(pixel.y)*1013904223u;hash=(hash^(hash>>16u))*2246822519u;let dither=(f32(hash&65535u)/65535.-.5)/255.;
-        return max(vec3f(0),sqrt(max(base*diffuse*(1.-metal)+specular*fresnel+base*emission,vec3f(0)))+dither);
+        let t=evalViewportEnvTerms(base,normal,view,rough,metal,sss,ior,pixel);
+        return max(vec3f(0),sqrt(max(t.bodyLin+t.specLin+base*emission,vec3f(0)))+t.dither);
       }
       fn opticalEnvironmentGlass(base:vec3f,normal:vec3f,view:vec3f,rough:f32,metal:f32,emission:f32,sss:f32,ior:f32,trans:f32,cov:f32,ao:f32,emTex:vec3f,pixel:vec2f)->vec4f{
         if(cov<=0.){return vec4f(0.);}
-        let camera=transpose(mat3x3f(params.rotation[0].xyz,params.rotation[1].xyz,params.rotation[2].xyz));let n=camera*normal;let v=camera*view;
-        var diffuse=textureSampleLevel(diffuseEnvironment,environmentSampler,n,0).rgb;
-        if(sss>0.){diffuse=mix(diffuse,textureSampleLevel(diffuseEnvironment,environmentSampler,-n,0).rgb,.5*sss);}
-        let specular=textureSampleLevel(specularEnvironment,environmentSampler,reflect(-v,n),rough*8.).rgb;
-        let nv=clamp(dot(normal,view),0.,1.);let r0=(ior-1.)/(ior+1.);let f0=mix(vec3f(r0*r0),base,metal);
-        let r=rough*vec4f(-1.,-.0275,-.572,.022)+vec4f(1.,.0425,1.04,-.04);let a=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;let ab=vec2f(-1.04,1.04)*a+r.zw;let fresnel=max(vec3f(0),f0*ab.x+ab.y);
-        var hash=u32(pixel.x)*1664525u+u32(pixel.y)*1013904223u;hash=(hash^(hash>>16u))*2246822519u;let dither=(f32(hash&65535u)/65535.-.5)/255.;
-        let bodyLin=base*diffuse*(1.-metal);let specLin=specular*fresnel;
-        let opaqueColor=max(vec3f(0),sqrt(max(bodyLin+specLin,vec3f(0)))+dither)*ao+base*emission+emTex;
+        let t=evalViewportEnvTerms(base,normal,view,rough,metal,sss,ior,pixel);
+        let opaqueColor=max(vec3f(0),sqrt(max(t.bodyLin+t.specLin,vec3f(0)))+t.dither)*ao+base*emission+emTex;
         if(trans<=0.&&cov>=.999){return vec4f(opaqueColor,1.);}
-        let bodyOpac=1.-trans;let fMax=clamp(max(fresnel.r,max(fresnel.g,fresnel.b)),0.,1.);
         // Clear glass keeps unattenuated Fresnel specular highlights and environment reflections.
-        let specSrgb=max(vec3f(0),sqrt(max(specLin*ao+vec3f(.04),vec3f(0)))-vec3f(.2));
-        let premul=cov*mix(specSrgb,opaqueColor,bodyOpac);
-        let surfaceAlpha=clamp(cov*(1.-trans*(1.-fMax)),0.,1.);
-        return vec4f(premul,surfaceAlpha);
+        let specSrgb=max(vec3f(0),sqrt(max(t.specLin*ao+vec3f(.04),vec3f(0)))-vec3f(.2));
+        return vec4f(cov*mix(specSrgb,opaqueColor,1.-trans),clamp(cov*(1.-trans*(1.-t.fMax)),0.,1.));
       }`;
     async function createViewportEnvironment(device){
       const make=(size,mips,label)=>{const t=device.createTexture({label,size:[size,size,6],mipLevelCount:mips,format:'rgba16float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING});let bytes=0;for(let i=0;i<mips;i++)bytes+=Math.max(1,size>>i)**2*6*8;gpuAllocations.set(t,bytes);allocatedBytes+=bytes;return t;};
@@ -32547,7 +32396,7 @@ fn materialOverlayColor(input:MaterialOutput)->vec4f{
  return out;
 }
 `;const module=d.createShaderModule({label:'native material editor shader',code:source}),layout=d.createPipelineLayout({bindGroupLayouts:[r.pipeline.getBindGroupLayout(0),meshLayout,libraryLayout]});
-      return r.materialProgram={source,module,layout,meshLayout,libraryLayout,pipelines:new Map(),pending:new Map(),overlayPipelines:new Map(),overlayPending:new Map(),sampler:d.createSampler({addressModeU:'repeat',addressModeV:'repeat',magFilter:'linear',minFilter:'linear',mipmapFilter:'linear',maxAnisotropy:8})};
+      return r.materialProgram={source,module,layout,meshLayout,libraryLayout,pipelines:new Map(),pending:new Map(),overlayPipelines:new Map(),overlayPending:new Map(),sampler:d.createSampler({addressModeU:'repeat',addressModeV:'repeat',magFilter:'linear',minFilter:'linear',mipmapFilter:'linear',maxAnisotropy:16})};
     }
     function polygonWire(mesh){return shadingMode==='solid-wire'||shadingMode==='solid-isoparms'||shadingMode==='render-wire'||shadingMode==='render-isoparms';}
     function classifiedSurfaceWire(mesh){return mesh.parts?mesh.parts.some(part=>!!part.splineWireEdges):!!mesh.splineWireEdges;}

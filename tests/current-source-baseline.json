@@ -549,8 +549,8 @@
       "sha256": "6f6e55385118cc2939299d06dfd1358a0d7dc24ce188585187e54ccf4d8f9941"
     },
     "index.html": {
-      "bytes": 4487817,
-      "sha256": "4f52b37ebc7d7ed4896ff76f858f6191bfff0cbdf8bcac03af44c7126a8a4d34"
+      "bytes": 4558720,
+      "sha256": "b30caa5076a39fc4bf6b5aff010fc9ff034878697b4b3f9d155aec37066f0083"
     },
     "plugins/index.json": {
       "bytes": 266,
@@ -741,8 +741,8 @@
       "sha256": "bbb74bf7e6cc52974603a9e97f405b22b287fa6e5d3c5d1d82b46f3f6620118f"
     },
     "package.json": {
-      "bytes": 10867,
-      "sha256": "bca7f4c8a0ac576762d2593786b06096d862c0489cdf92a973278cad2af763fd"
+      "bytes": 10916,
+      "sha256": "49e47266c014caf24ed8d631e4a6e5da7e26632b92fb74777047a4822e910574"
     },
     "tests/run.mjs": {
       "bytes": 39712,
@@ -1117,8 +1117,8 @@
       "sha256": "bd0e9b47be390a6850210841bc95bf2e26874a7103a714781a4f2e9dab289be4"
     },
     "AGENTS.md": {
-      "bytes": 108567,
-      "sha256": "080cb1cc999c7ac3b8fa473bb91a0f58c4036a0a5ad029b66c218f4a9c266b80"
+      "bytes": 109164,
+      "sha256": "ce02aabbb48fafb82443a62ab29b883347a6232ce88abe89fd94e2e63327be4e"
     },
     "plugins/3d-printer/AGENTS.md": {
       "bytes": 13095,
@@ -1485,20 +1485,20 @@
       "sha256": "eca2517a6ea7f8eee4ecf8f7533f96a3a6b4b30cd5b48e8671aa243d7a8620e4"
     },
     "native/shaders/dxr_pathtrace.slang": {
-      "bytes": 54898,
-      "sha256": "efc99c36a9d1ec74e538b6fef08cb8478ef02157ce98fdebeae2562c04a5cf86"
+      "bytes": 58217,
+      "sha256": "626aeb616f943c986b2d357c1686ad4f25b346cc02877e649f62ac0c456e8260"
     },
     "native/shaders/visbuf_lighting.slang": {
-      "bytes": 9529,
-      "sha256": "6d3c68bd46e497f7bee5e3e8ca2268ab751af7b048dd109a9de77b14ec18a30d"
+      "bytes": 10010,
+      "sha256": "1d07f9e140904dde66868ec824908f12bec9a4ef3e3cb15ee8c746140bd66d36"
     },
     "native/src/render/material_system.cpp": {
-      "bytes": 61111,
-      "sha256": "19995e5ec17fafab64fe21fb87e27ea395b46b5a0030ba67f58c59a918cffd18"
+      "bytes": 65900,
+      "sha256": "58775569186a5f780ebc4c8fbcb88bdb57cde11c65376c6d52636572483b2160"
     },
     "native/src/render/material_system.hpp": {
-      "bytes": 6308,
-      "sha256": "6edfd9e6fb45078ce12b6454be0be6e4c6503c2cea1bb9c306a3be22e9c39734"
+      "bytes": 6542,
+      "sha256": "cd8b4ea0bd364aa7bb6945eb6ad464fc226ff3e38797764afd67d90e56ba926d"
     }
   },
   "sourceBindingRefreshes": [
