@@ -337,19 +337,91 @@ Guid128 SceneStore::allocateFreshGuid() {
     return Guid128::fromSeed(splitMix64(nextGuidSeed_++));
 }
 
+namespace {
+bool materialsEqualExact(const MaterialRecord& a, const MaterialRecord& b) {
+    if (a.name != b.name || a.h != b.h || a.s != b.s || a.l != b.l ||
+        a.emm != b.emm || a.rough != b.rough || a.metal != b.metal ||
+        a.opac != b.opac || a.bump != b.bump || a.ior != b.ior ||
+        a.sss != b.sss || a.sssRadius != b.sssRadius ||
+        a.heightBump != b.heightBump || a.normalY != b.normalY ||
+        a.opacityChannel != b.opacityChannel || a.roughChannel != b.roughChannel ||
+        a.metalChannel != b.metalChannel || a.aoChannel != b.aoChannel ||
+        a.alphaMode != b.alphaMode || a.alphaCutoff != b.alphaCutoff ||
+        a.mapAssets != b.mapAssets || a.mapGuids != b.mapGuids) return false;
+    return true;
+}
+
+bool materialsMatchAppearance(const MaterialRecord& a, const MaterialRecord& b) {
+    if (std::abs(a.h - b.h) > 1e-6 || std::abs(a.s - b.s) > 1e-6 || std::abs(a.l - b.l) > 1e-6 ||
+        std::abs(a.emm - b.emm) > 1e-6 || std::abs(a.rough - b.rough) > 1e-6 ||
+        std::abs(a.metal - b.metal) > 1e-6 || std::abs(a.opac - b.opac) > 1e-6 ||
+        std::abs(a.bump - b.bump) > 1e-6 || std::abs(a.ior - b.ior) > 1e-6 ||
+        std::abs(a.sss - b.sss) > 1e-6 || std::abs(a.sssRadius - b.sssRadius) > 1e-6 ||
+        std::abs(a.heightBump - b.heightBump) > 1e-6 || a.normalY != b.normalY ||
+        a.opacityChannel != b.opacityChannel || a.roughChannel != b.roughChannel ||
+        a.metalChannel != b.metalChannel || a.aoChannel != b.aoChannel ||
+        a.alphaMode != b.alphaMode || std::abs(a.alphaCutoff - b.alphaCutoff) > 1e-6) return false;
+    for (u32 s = 0; s < kMapSlotCount; ++s) {
+        if (a.mapAssets[s] != b.mapAssets[s]) return false;
+    }
+    return true;
+}
+
+bool mat4EqualBitwise(const Mat4d& a, const Mat4d& b) {
+    for (int i = 0; i < 16; ++i) {
+        if (a.m[i] != b.m[i]) return false;
+    }
+    return true;
+}
+
+std::string remapGuidHexInText(std::string text,
+                               const std::unordered_map<std::string, std::string>& hexMap) {
+    if (hexMap.empty() || text.size() < 32u) return text;
+    for (const auto& [oldHex, newHex] : hexMap) {
+        if (oldHex.size() != 32u || newHex.size() != 32u) continue;
+        size_t pos = 0;
+        while ((pos = text.find(oldHex, pos)) != std::string::npos) {
+            text.replace(pos, 32u, newHex);
+            pos += 32u;
+        }
+    }
+    return text;
+}
+} // namespace
+
 // =============================================================================
 // SceneClipboard
 // =============================================================================
 
 bool SceneClipboard::copySelected(const SceneStore& scene) {
     entries_.clear();
+    frozenMeshes_.clear();
     frozenMaterials_.clear();
     frozenTextures_.clear();
+    frozenRootAuthorRecords_.clear();
     const auto roots = scene.selectedRoots();
     if (roots.empty()) return false;
 
     std::unordered_set<u32> captured;
     std::unordered_set<Guid128, Guid128Hash> capturedTextures;
+    auto freezeMaterialById = [&](u32 matId) {
+        if (matId == kInvalidU32 || matId >= scene.materials().size()) return;
+        if (frozenMaterials_.contains(matId)) return;
+        MaterialRecord material = scene.materials()[matId];
+        for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+            u32 assetIndex = material.mapAssets[slot];
+            if (assetIndex >= scene.textureAssets().size() && material.mapGuids[slot].isValid()) {
+                assetIndex = scene.findTextureAssetByGuid(material.mapGuids[slot]);
+            }
+            if (assetIndex >= scene.textureAssets().size()) continue;
+            const auto& asset = scene.textureAssets()[assetIndex];
+            material.mapGuids[slot] = asset.uid;
+            if (capturedTextures.insert(asset.uid).second) frozenTextures_.push_back(asset);
+        }
+        frozenMaterials_.emplace(matId, std::move(material));
+    };
+
+    const std::vector<CanonicalMesh>* srcMeshes = scene.canonicalMeshes();
     auto captureTree = [&](auto& self, EntityId id, bool isRoot) -> void {
         if (!scene.isAlive(id) || !captured.insert(id.raw).second) return;
         EntitySnapshot snap = scene.snapshotEntity(id);
@@ -359,10 +431,18 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             snap.local      = scene.worldTransforms()[s];
             snap.parentGuid = Guid128{};
         }
-        // Freeze canonical mesh geometry at Copy time so later source edits never affect Paste!
+        // Freeze canonical mesh geometry directly inside SceneClipboard (independent of scene & survives New/Open!)
         if (snap.meshIndex != kInvalidU32) {
-            const u32 frozenIdx = scene.cloneMeshIndex(snap.meshIndex);
-            if (frozenIdx != kInvalidU32) snap.meshIndex = frozenIdx;
+            if (srcMeshes && snap.meshIndex < srcMeshes->size()) {
+                const u32 frozenKey = static_cast<u32>(frozenMeshes_.size());
+                CanonicalMesh frozenCopy = (*srcMeshes)[snap.meshIndex];
+                for (u32 pm : frozenCopy.materialPalette) freezeMaterialById(pm);
+                frozenMeshes_.emplace(frozenKey, std::move(frozenCopy));
+                snap.meshIndex = frozenKey;
+            } else {
+                const u32 frozenIdx = scene.cloneMeshIndex(snap.meshIndex);
+                if (frozenIdx != kInvalidU32) snap.meshIndex = frozenIdx;
+            }
         }
         // Camera environments may reference an embedded asset by path without
         // a material map. Preserve that payload across source prune/New/Open.
@@ -373,26 +453,16 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
                 break;
             }
         }
-        // Freeze assigned (or root-inherited) material appearance at Copy time!
+        // Freeze assigned (or root-inherited) material appearance AND masked material tags at Copy time!
         const u32 matToFreeze = (snap.materialId != kInvalidU32)
                                     ? snap.materialId
                                     : (isRoot ? scene.effectiveMaterialId(id) : kInvalidU32);
         if (matToFreeze != kInvalidU32 && matToFreeze < scene.materials().size()) {
             snap.materialId = matToFreeze;
-            if (!frozenMaterials_.contains(matToFreeze)) {
-                MaterialRecord material = scene.materials()[matToFreeze];
-                for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
-                    u32 assetIndex = material.mapAssets[slot];
-                    if (assetIndex >= scene.textureAssets().size() && material.mapGuids[slot].isValid()) {
-                        assetIndex = scene.findTextureAssetByGuid(material.mapGuids[slot]);
-                    }
-                    if (assetIndex >= scene.textureAssets().size()) continue;
-                    const auto& asset = scene.textureAssets()[assetIndex];
-                    material.mapGuids[slot] = asset.uid;
-                    if (capturedTextures.insert(asset.uid).second) frozenTextures_.push_back(asset);
-                }
-                frozenMaterials_.emplace(matToFreeze, std::move(material));
-            }
+            freezeMaterialById(matToFreeze);
+        }
+        for (const auto& tg : snap.materialTags) {
+            freezeMaterialById(tg.materialId);
         }
         entries_.push_back(std::move(snap));
         for (EntityId child : scene.childrenOf(id)) {
@@ -402,6 +472,22 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
 
     for (EntityId root : roots) {
         captureTree(captureTree, root, true);
+    }
+    // Capture transitive root authorData records referencing any copied entity GUID
+    if (const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{})) {
+        std::unordered_set<std::string> copiedHex;
+        for (const auto& e : entries_) copiedHex.insert(e.guid.toHex());
+        for (const auto& [recId, rec] : rootEnv->records) {
+            (void)recId;
+            bool referenced = false;
+            for (const auto& rj : rec.refsJson) {
+                for (const auto& h : copiedHex) {
+                    if (rj.find(h) != std::string::npos) { referenced = true; break; }
+                }
+                if (referenced) break;
+            }
+            if (referenced) frozenRootAuthorRecords_.push_back(rec);
+        }
     }
     std::sort(frozenTextures_.begin(), frozenTextures_.end(), [&](const auto& a, const auto& b) {
         return scene.findTextureAssetByGuid(a.uid) < scene.findTextureAssetByGuid(b.uid);
@@ -415,10 +501,57 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
 
     // Remap every captured GUID to a fresh GUID so multiple pastes produce independent hierarchies
     std::unordered_map<Guid128, Guid128, Guid128Hash> guidRemap;
+    std::unordered_map<std::string, std::string> hexGuidRemap;
     guidRemap.reserve(entries_.size());
     for (const auto& e : entries_) {
-        guidRemap.emplace(e.guid, scene.allocateFreshGuid());
+        const Guid128 fresh = scene.allocateFreshGuid();
+        guidRemap.emplace(e.guid, fresh);
+        hexGuidRemap.emplace(e.guid.toHex(), fresh.toHex());
     }
+
+    // Reject pasting an Instance whose external source object is absent from the destination scene (AGENTS.md:227)
+    for (const auto& e : entries_) {
+        if (e.hasInstance && e.instanceParams.sourceGuid.isValid()) {
+            if (!guidRemap.contains(e.instanceParams.sourceGuid) &&
+                !scene.findByGuid(e.instanceParams.sourceGuid).isValid()) {
+                return newRoots;
+            }
+        }
+    }
+
+    // Unite paste parenting rule (index.html:35446-35461):
+    // If a single Unite is selected, or all selected roots share a parent inside a Unite ancestor,
+    // parent pasted roots under that target while preserving clipboard world poses!
+    EntityId unitePasteTarget = EntityId::invalid();
+    {
+        const auto curSelRoots = scene.selectedRoots();
+        if (curSelRoots.size() == 1u && scene.isAlive(curSelRoots[0]) &&
+            scene.kinds()[scene.toDense(curSelRoots[0])] == EntityKind::Unite) {
+            unitePasteTarget = curSelRoots[0];
+        } else if (!curSelRoots.empty()) {
+            EntityId commonParent = scene.parentOf(curSelRoots[0]);
+            bool sameParent = commonParent.isValid();
+            for (size_t i = 1; i < curSelRoots.size() && sameParent; ++i) {
+                if (scene.parentOf(curSelRoots[i]) != commonParent) sameParent = false;
+            }
+            if (sameParent) {
+                for (EntityId anc = commonParent; anc.isValid() && scene.isAlive(anc); anc = scene.parentOf(anc)) {
+                    if (scene.kinds()[scene.toDense(anc)] == EntityKind::Unite) {
+                        unitePasteTarget = commonParent;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const Guid128 unitePasteParentGuid = unitePasteTarget.isValid()
+                                             ? scene.guids()[scene.toDense(unitePasteTarget)]
+                                             : Guid128{};
+    const bool uniteParentIsCloner = unitePasteTarget.isValid() &&
+                                     scene.kinds()[scene.toDense(unitePasteTarget)] == EntityKind::Cloner;
+    const Mat4d invUniteParentWorld = (unitePasteTarget.isValid() && !uniteParentIsCloner)
+                                          ? Mat4d::inverseAffine(scene.computeLiveWorldTransform(scene.toDense(unitePasteTarget)))
+                                          : Mat4d::identity();
 
     std::vector<Guid128> beforeSelGuids;
     for (EntityId sid : scene.selectedEntities()) {
@@ -464,8 +597,6 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         TextureAssetRecord restored = asset;
         if (index < scene.textureAssets().size()) restored.uid = {};
         if (pathConflict) {
-            // Embedded environments use path identity. Two different images
-            // must not share it after Paste, even when their GUIDs differ.
             do {
                 restored.uid = scene.allocateFreshGuid();
                 const size_t dot = asset.path.find_last_of('.');
@@ -482,7 +613,8 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         if (cameraImage) environmentPathRemap.emplace(asset.path, scene.textureAssets()[index].path);
     }
 
-    // Create independent material copies from Copy-time snapshots so editing original materials never alters pasted appearance!
+    // Share existing live materials (AGENTS.md:155: Copies share material assets, NEVER duplicate immutable Default!);
+    // recreate from frozen snapshot ONLY when the material is absent from the destination scene (deleted / New / Open).
     std::unordered_map<u32, u32> matIdRemap;
     if (!frozenMaterials_.empty()) {
         std::vector<u32> matKeys;
@@ -495,6 +627,31 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
                 const auto it = textureRemap.find(mCopy.mapGuids[slot]);
                 mCopy.mapAssets[slot] = it != textureRemap.end() ? it->second : kInvalidU32;
                 if (it != textureRemap.end()) mCopy.mapGuids[slot] = scene.textureAssets()[it->second].uid;
+            }
+            if (origMatId == 0u && mCopy.name == "Default") {
+                const u32 defId = scene.ensureDefaultMaterial();
+                matIdRemap.emplace(origMatId, defId);
+                continue;
+            }
+            u32 matchedId = kInvalidU32;
+            if (mCopy.uid.isValid()) {
+                const u32 byUid = scene.findMaterialByGuid(mCopy.uid);
+                if (byUid < scene.materials().size() && !scene.isDefaultMaterial(byUid)) {
+                    matchedId = byUid;
+                }
+            }
+            if (matchedId == kInvalidU32) {
+                for (u32 mi = 0; mi < scene.materials().size(); ++mi) {
+                    if (scene.isDefaultMaterial(mi)) continue;
+                    if (materialsMatchAppearance(scene.materials()[mi], mCopy)) {
+                        matchedId = mi;
+                        break;
+                    }
+                }
+            }
+            if (matchedId != kInvalidU32) {
+                matIdRemap.emplace(origMatId, matchedId);
+                continue;
             }
             mCopy.uid = scene.allocateFreshGuid();
             const u32 newMatId = scene.addMaterial(mCopy);
@@ -518,14 +675,35 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             } else {
                 copy.parentGuid = Guid128{};
             }
+        } else if (unitePasteParentGuid.isValid()) {
+            copy.parentGuid = unitePasteParentGuid;
+            if (!uniteParentIsCloner) {
+                copy.local = Mat4d::mulAffine(invUniteParentWorld, orig.local);
+            }
         }
-        // Remap internal Instance references if source was also copied
+        // Remap internal object references (Instance, Target, Surface Cloner, AuthorData) via object-only guidRemap
         if (copy.hasInstance && copy.instanceParams.sourceGuid.isValid()) {
             if (auto it = guidRemap.find(copy.instanceParams.sourceGuid); it != guidRemap.end()) {
                 copy.instanceParams.sourceGuid = it->second;
             }
         }
-        // Remap frozen material IDs to this paste's independent material copies
+        if (copy.hasTarget && copy.targetParams.targetGuid.isValid()) {
+            if (auto it = guidRemap.find(copy.targetParams.targetGuid); it != guidRemap.end()) {
+                copy.targetParams.targetGuid = it->second;
+            }
+        }
+        if (copy.hasCloner && copy.clonerParams.targetGuid.isValid()) {
+            if (auto it = guidRemap.find(copy.clonerParams.targetGuid); it != guidRemap.end()) {
+                copy.clonerParams.targetGuid = it->second;
+            }
+        }
+        if (copy.hasAuthorData) {
+            for (auto& [rid, rec] : copy.authorEnvelope.records) {
+                (void)rid;
+                for (auto& rj : rec.refsJson) rj = remapGuidHexInText(std::move(rj), hexGuidRemap);
+            }
+        }
+        // Remap frozen material IDs and regenerate fresh unique MaterialFaceTag::tagUid values!
         if (copy.materialId != kInvalidU32) {
             if (auto mit = matIdRemap.find(copy.materialId); mit != matIdRemap.end()) {
                 copy.materialId = mit->second;
@@ -534,15 +712,34 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
                 }
             }
         }
+        for (auto& tg : copy.materialTags) {
+            tg.tagUid = scene.allocateFreshGuid();
+            if (auto mit = matIdRemap.find(tg.materialId); mit != matIdRemap.end()) {
+                tg.materialId = mit->second;
+            }
+        }
         if (copy.hasCamera) {
             if (const auto it = environmentPathRemap.find(copy.cameraParams.envImagePath); it != environmentPathRemap.end()) {
                 copy.cameraParams.envImagePath = it->second;
             }
         }
-        // Clone frozen mesh geometry on Paste so repeated pastes also own independent mesh slots!
+        // Materialize an independent copy of the frozen mesh into destination scene (survives New/Open!)
         if (copy.meshIndex != kInvalidU32) {
-            const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
-            if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
+            if (auto fit = frozenMeshes_.find(copy.meshIndex); fit != frozenMeshes_.end()) {
+                CanonicalMesh meshCopy = fit->second;
+                for (u32& pm : meshCopy.materialPalette) {
+                    if (auto mit = matIdRemap.find(pm); mit != matIdRemap.end()) pm = mit->second;
+                }
+                const u32 appended = scene.appendCanonicalMesh(std::move(meshCopy));
+                if (appended != kInvalidU32) copy.meshIndex = appended;
+                else {
+                    const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
+                    if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
+                }
+            } else {
+                const u32 clonedIdx = scene.cloneMeshIndex(copy.meshIndex);
+                if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
+            }
         }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
         const EntityId nid = scene.restoreEntitySnapshot(copy);
@@ -551,6 +748,20 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             if (!orig.parentGuid.isValid()) newRoots.push_back(nid);
             if (recordUndo) {
                 hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+            }
+        }
+    }
+
+    // Clone transitive root authorData closure with fresh root IDs and remapped object references
+    if (!frozenRootAuthorRecords_.empty()) {
+        std::vector<std::string> addedRootIds;
+        for (const auto& rec : frozenRootAuthorRecords_) {
+            AuthorRecord cloned = rec;
+            cloned.id = rec.id + "_" + scene.allocateFreshGuid().toHex().substr(0, 8);
+            for (auto& rj : cloned.refsJson) rj = remapGuidHexInText(std::move(rj), hexGuidRemap);
+            std::string err;
+            if (scene.authorData().replace(Guid128{}, std::move(cloned), 0, &err)) {
+                addedRootIds.push_back(rec.id);
             }
         }
     }
@@ -647,6 +858,7 @@ void SceneStore::clear() {
     nextSiblingOrder_      = 16;
     hasCustomSiblingOrder_ = false;
     cameraParams_.clear();
+    cameraNavRevisions_.clear();
     splineData_.clear();
     splinePatchParams_.clear();
     targetParams_.clear();
@@ -897,6 +1109,7 @@ void SceneStore::updateMaterial(u32 materialId, const MaterialRecord& mat) {
 
 void SceneStore::updateMaterialWithUndo(u32 materialId, const MaterialRecord& beforeMat, const MaterialRecord& afterMat) {
     if (materialId >= materials_.size() || isDefaultMaterial(materialId)) return;
+    if (materialsEqualExact(beforeMat, afterMat)) return;
     // Keep the before-image's resources until the new history entry owns its
     // leases; a budget check in updateMaterial must not retire them midway.
     ScopedHistoryReplay pendingHistory(historyReplay_);
@@ -2216,10 +2429,35 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
 }
 
 EntityId SceneStore::createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label) {
+    std::vector<Guid128> beforeSelGuids;
+    for (EntityId sid : selectedEntities()) {
+        if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
+    }
     const EntityId id = createEntity(desc);
+    const Guid128 createdGuid = isAlive(id) ? guids_[handles_.toDense(id)] : Guid128{};
+    const bool createdSelected = (desc.flags & kEntitySelected) != 0u;
     HistoryEntry h{};
     h.label = label;
     h.ops.push_back(HistoryEntityCreateOp{snapshotEntity(id)});
+    if (createdGuid.isValid()) {
+        HistoryCustomOp selOp{};
+        selOp.approxBytes = (beforeSelGuids.size() + 1u) * sizeof(Guid128) + 64u;
+        selOp.undoFn = [this, beforeSelGuids]() {
+            std::vector<EntityId> ids;
+            for (const Guid128& g : beforeSelGuids) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+            }
+            setSelection(ids);
+        };
+        if (createdSelected) {
+            selOp.redoFn = [this, createdGuid]() {
+                const EntityId eid = findByGuid(createdGuid);
+                if (eid.isValid() && isAlive(eid)) selectSingle(eid);
+            };
+        }
+        h.ops.push_back(std::move(selOp));
+    }
     commitHistory(std::move(h));
     return id;
 }
@@ -2482,6 +2720,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         symmetryParams_.clear();
         clonerParams_.clear();
         cameraParams_.clear();
+        cameraNavRevisions_.clear();
         targetParams_.clear();
         stockAssetParams_.clear();
         plantMatBindings_.clear();
@@ -3848,6 +4087,26 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
     if (kinds_[slot] != EntityKind::SplinePatch) kinds_[slot] = EntityKind::Spline;
     splineData_[id.raw] = d;
     localSpheres_[slot] = spline_edit::computeCageSphere(d.cage);
+    // Keep MorphTag synchronized with spline edits: adapt reference in Modelling mode, suspend auto-eval in Edit mode!
+    bool adaptedMorph = false;
+    Guid128 morphOwnerGuid{};
+    MorphTag beforeMorph{}, afterMorph{};
+    if (!historyReplay_) {
+        const EntityId mOwner = resolveMorphOwner(id);
+        if (mOwner.isValid()) {
+            if (MorphTag* mt = morphTag(mOwner); mt && mt->isSplineDomain) {
+                if (mt->mode == MorphMode::Modelling) {
+                    beforeMorph = *mt;
+                    mt->adaptSplineReference(d.cage);
+                    afterMorph = *mt;
+                    morphOwnerGuid = guids_[handles_.toDense(mOwner)];
+                    adaptedMorph = true;
+                } else if (mt->mode == MorphMode::Edit) {
+                    mt->editSession.suspendAutoEval = true;
+                }
+            }
+        }
+    }
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
     ++structureRevision_;
@@ -3858,6 +4117,25 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
         op.beforeSpline = before;
         op.afterSpline  = d;
         HistoryEntry h{"Edit Spline", {std::move(op)}};
+        if (adaptedMorph && morphOwnerGuid.isValid()) {
+            HistoryCustomOp mop{};
+            mop.approxBytes = 512u;
+            mop.undoFn = [this, morphOwnerGuid, beforeMorph]() {
+                const EntityId eid = findByGuid(morphOwnerGuid);
+                if (eid.isValid() && isAlive(eid)) {
+                    ensureMorphTag(eid) = beforeMorph;
+                    markCadDirty();
+                }
+            };
+            mop.redoFn = [this, morphOwnerGuid, afterMorph]() {
+                const EntityId eid = findByGuid(morphOwnerGuid);
+                if (eid.isValid() && isAlive(eid)) {
+                    ensureMorphTag(eid) = afterMorph;
+                    markCadDirty();
+                }
+            };
+            h.ops.push_back(std::move(mop));
+        }
         commitHistory(std::move(h));
     }
 }
@@ -5055,8 +5333,26 @@ u32 SceneStore::ungroupSelected(bool recordUndo) {
     const auto roots = selectedRoots();
     if (roots.empty()) return 0;
 
+    std::vector<Guid128> beforeSelGuids;
+    for (EntityId sid : selectedEntities()) {
+        if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
+    }
+
     HistoryEntry hist{};
     hist.label = "Ungroup";
+    if (recordUndo && !beforeSelGuids.empty()) {
+        HistoryCustomOp selBefore{};
+        selBefore.approxBytes = beforeSelGuids.size() * sizeof(Guid128) + 64u;
+        selBefore.undoFn = [this, beforeSelGuids]() {
+            std::vector<EntityId> ids;
+            for (const Guid128& g : beforeSelGuids) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+            }
+            setSelection(ids);
+        };
+        hist.ops.push_back(std::move(selBefore));
+    }
     std::vector<EntityId> lifted;
     u32 ungroupedCount = 0;
 
@@ -5174,8 +5470,25 @@ u32 SceneStore::ungroupSelected(bool recordUndo) {
         depthOrderDirty_      = true;
         allTransformsDirty_   = true;
         fullGpuUploadPending_ = true;
-        if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
         if (!lifted.empty()) setSelection(lifted);
+        if (recordUndo && !hist.ops.empty()) {
+            std::vector<Guid128> afterSelGuids;
+            for (EntityId sid : lifted) {
+                if (isAlive(sid)) afterSelGuids.push_back(guids_[handles_.toDense(sid)]);
+            }
+            HistoryCustomOp selAfter{};
+            selAfter.approxBytes = afterSelGuids.size() * sizeof(Guid128) + 64u;
+            selAfter.redoFn = [this, afterSelGuids]() {
+                std::vector<EntityId> ids;
+                for (const Guid128& g : afterSelGuids) {
+                    const EntityId eid = findByGuid(g);
+                    if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+                }
+                setSelection(ids);
+            };
+            hist.ops.push_back(std::move(selAfter));
+            commitHistory(std::move(hist));
+        }
     }
     return ungroupedCount;
 }
@@ -5183,6 +5496,29 @@ u32 SceneStore::ungroupSelected(bool recordUndo) {
 std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo) {
     std::vector<EntityId> newRoots;
     if (rootIds.empty()) return newRoots;
+
+    // Normalize rootIds to true subtree roots so a child never precedes its parent
+    std::unordered_set<u32> requestedSet;
+    for (EntityId id : rootIds) {
+        if (isAlive(id)) requestedSet.insert(id.raw);
+    }
+    std::vector<EntityId> normalizedRoots;
+    normalizedRoots.reserve(rootIds.size());
+    std::unordered_set<u32> seenNorm;
+    for (EntityId id : rootIds) {
+        if (!isAlive(id) || !seenNorm.insert(id.raw).second) continue;
+        bool hasSelectedAnc = false;
+        for (EntityId p = parentOf(id); p.isValid() && isAlive(p); p = parentOf(p)) {
+            if (requestedSet.contains(p.raw)) { hasSelectedAnc = true; break; }
+        }
+        if (!hasSelectedAnc) normalizedRoots.push_back(id);
+    }
+    if (normalizedRoots.empty()) return newRoots;
+
+    std::vector<Guid128> beforeSelGuids;
+    for (EntityId sid : selectedEntities()) {
+        if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
+    }
 
     // Collect full subtrees in parent-before-child order
     std::vector<EntitySnapshot> snaps;
@@ -5192,15 +5528,20 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         snaps.push_back(snapshotEntity(id));
         for (EntityId c : childrenOf(id)) self(self, c);
     };
-    for (EntityId id : rootIds) collect(collect, id);
+    for (EntityId id : normalizedRoots) collect(collect, id);
     if (snaps.empty()) return newRoots;
 
     std::unordered_map<Guid128, Guid128, Guid128Hash> remap;
+    std::unordered_map<std::string, std::string> hexRemap;
     remap.reserve(snaps.size());
-    for (const auto& s : snaps) remap.emplace(s.guid, allocateFreshGuid());
+    for (const auto& s : snaps) {
+        const Guid128 fresh = allocateFreshGuid();
+        remap.emplace(s.guid, fresh);
+        hexRemap.emplace(s.guid.toHex(), fresh.toHex());
+    }
 
     std::unordered_set<Guid128, Guid128Hash> rootGuidSet;
-    for (EntityId id : rootIds) {
+    for (EntityId id : normalizedRoots) {
         if (isAlive(id)) rootGuidSet.insert(guids_[handles_.toDense(id)]);
     }
 
@@ -5219,9 +5560,28 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
                 copy.instanceParams.sourceGuid = it->second;
             }
         }
+        if (copy.hasTarget && copy.targetParams.targetGuid.isValid()) {
+            if (auto it = remap.find(copy.targetParams.targetGuid); it != remap.end()) {
+                copy.targetParams.targetGuid = it->second;
+            }
+        }
+        if (copy.hasCloner && copy.clonerParams.targetGuid.isValid()) {
+            if (auto it = remap.find(copy.clonerParams.targetGuid); it != remap.end()) {
+                copy.clonerParams.targetGuid = it->second;
+            }
+        }
+        if (copy.hasAuthorData) {
+            for (auto& [rid, rec] : copy.authorEnvelope.records) {
+                (void)rid;
+                for (auto& rj : rec.refsJson) rj = remapGuidHexInText(std::move(rj), hexRemap);
+            }
+        }
+        for (auto& tg : copy.materialTags) {
+            tg.tagUid = allocateFreshGuid();
+        }
         // Clone canonical mesh geometry on Duplicate (Ctrl+D / Ctrl+Drag / scene.duplicate) so copies are independent!
-        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32 && cloneMeshFn_) {
-            const u32 clonedIdx = cloneMeshFn_(copy.meshIndex);
+        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32) {
+            const u32 clonedIdx = cloneMeshIndex(copy.meshIndex);
             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
         }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
@@ -5232,8 +5592,33 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         }
     }
 
-    if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
     if (!newRoots.empty()) setSelection(newRoots);
+    if (recordUndo && !hist.ops.empty()) {
+        std::vector<Guid128> afterSelGuids;
+        for (EntityId sid : newRoots) {
+            if (isAlive(sid)) afterSelGuids.push_back(guids_[handles_.toDense(sid)]);
+        }
+        HistoryCustomOp selOp{};
+        selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
+        selOp.undoFn = [this, beforeSelGuids]() {
+            std::vector<EntityId> ids;
+            for (const Guid128& g : beforeSelGuids) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+            }
+            setSelection(ids);
+        };
+        selOp.redoFn = [this, afterSelGuids]() {
+            std::vector<EntityId> ids;
+            for (const Guid128& g : afterSelGuids) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+            }
+            setSelection(ids);
+        };
+        hist.ops.push_back(std::move(selOp));
+        commitHistory(std::move(hist));
+    }
     return newRoots;
 }
 
@@ -5350,7 +5735,42 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 
     HistoryEntry hist{};
     hist.label = "Delete";
-    hist.ops.reserve(static_cast<size_t>(fullCount) + 2u);
+    hist.ops.reserve(static_cast<size_t>(fullCount) + 4u);
+
+    // Record pre-delete selection BEFORE delete ops so Undo restores deleted objects SELECTED
+    // (guaranteeing an immediate repeated Delete works per AGENTS.md:24!).
+    std::vector<Guid128> beforeSelGuids;
+    if (selectedCount_ > 0 && selectedCount_ <= 4096u) {
+        for (EntityId sid : selectedEntities()) {
+            if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
+        }
+        if (!beforeSelGuids.empty()) {
+            std::vector<Guid128> afterSelGuids;
+            for (const Guid128& g : beforeSelGuids) {
+                const EntityId eid = findByGuid(g);
+                if (eid.isValid() && !seenSlot[handles_.toDense(eid)]) afterSelGuids.push_back(g);
+            }
+            HistoryCustomOp selOp{};
+            selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
+            selOp.undoFn = [this, beforeSelGuids]() {
+                std::vector<EntityId> ids;
+                for (const Guid128& g : beforeSelGuids) {
+                    const EntityId eid = findByGuid(g);
+                    if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+                }
+                setSelection(ids);
+            };
+            selOp.redoFn = [this, afterSelGuids]() {
+                std::vector<EntityId> ids;
+                for (const Guid128& g : afterSelGuids) {
+                    const EntityId eid = findByGuid(g);
+                    if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+                }
+                setSelection(ids);
+            };
+            hist.ops.push_back(std::move(selOp));
+        }
+    }
 
     // Freeze any surviving entity constrained by an enabled Target being deleted,
     // recording the transform delta BEFORE the delete op in the same history entry
@@ -5545,16 +5965,44 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             ++materialRevision_;
             fullGpuUploadPending_ = true;
 
+            // Hide any texture shelf card whose last live reference belonged to the pruned materials (AGENTS.md:158)
+            std::vector<Guid128> newlyHiddenTex;
+            {
+                std::unordered_set<u32> prunedTexIdx;
+                for (u32 mi = 0; mi < origMatCount; ++mi) {
+                    if (!candidatePruneMats[mi] || stillUsed[mi]) continue;
+                    for (u32 s = 0; s < kMapSlotCount; ++s) {
+                        u32 ai = beforeMats[mi].mapAssets[s];
+                        if (ai >= textureAssets_.size() && beforeMats[mi].mapGuids[s].isValid())
+                            ai = findTextureAssetByGuid(beforeMats[mi].mapGuids[s]);
+                        if (ai < textureAssets_.size()) prunedTexIdx.insert(ai);
+                    }
+                }
+                for (u32 ai : prunedTexIdx) {
+                    if (ai < textureAssets_.size() && !isTextureReferencedLive(ai)) {
+                        const Guid128 tg = textureAssets_[ai].uid;
+                        if (tg.isValid() && !hiddenTextureCards_.contains(tg)) {
+                            hiddenTextureCards_.insert(tg);
+                            newlyHiddenTex.push_back(tg);
+                        }
+                    }
+                }
+            }
+
             // Append AFTER HistoryEntityDeleteOp so Undo restores materials FIRST, then restores deleted entities!
             HistoryCustomOp pruneOp{};
             pruneOp.textureLeases = materialTextureLeases(beforeMats);
+            for (const Guid128& tg : newlyHiddenTex) pruneOp.textureLeases.push_back(tg);
             pruneOp.approxBytes = vectorHeapBytes(beforeMats) + vectorHeapBytes(newMats) +
-                                  vectorHeapBytes(beforeEntMats) + vectorHeapBytes(afterEntMats) + 256u;
+                                  vectorHeapBytes(beforeEntMats) + vectorHeapBytes(afterEntMats) +
+                                  vectorHeapBytes(newlyHiddenTex) + 256u;
             pruneOp.undoFn = [this, beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
-                              beforeTags = std::move(beforeTags), beforePals = std::move(beforePals)]() {
+                              beforeTags = std::move(beforeTags), beforePals = std::move(beforePals),
+                              newlyHiddenTex]() {
                 materials_ = beforeMats;
                 materialGuidMap_.clear();
                 for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+                for (const Guid128& tg : newlyHiddenTex) hiddenTextureCards_.erase(tg);
                 for (const auto& [g, mid] : beforeEntMats) {
                     if (EntityId eid = findByGuid(g); eid.isValid()) materialIds_[handles_.toDense(eid)] = mid;
                 }
@@ -5571,10 +6019,12 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                 fullGpuUploadPending_ = true;
             };
             pruneOp.redoFn = [this, newMats = std::move(newMats), afterEntMats = std::move(afterEntMats),
-                              afterTags = std::move(afterTags), afterPals = std::move(afterPals)]() {
+                              afterTags = std::move(afterTags), afterPals = std::move(afterPals),
+                              newlyHiddenTex]() {
                 materials_ = newMats;
                 materialGuidMap_.clear();
                 for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+                for (const Guid128& tg : newlyHiddenTex) hiddenTextureCards_.insert(tg);
                 for (const auto& [g, mid] : afterEntMats) {
                     if (EntityId eid = findByGuid(g); eid.isValid()) materialIds_[handles_.toDense(eid)] = mid;
                 }
@@ -6311,6 +6761,12 @@ void SceneStore::clearHistory() {
 
 void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
     if (entry.items.empty()) return;
+    // No-op guard (AGENTS.md:23): unchanged gestures must never create Undo or clear Redo!
+    entry.items.erase(std::remove_if(entry.items.begin(), entry.items.end(), [](const TransformDeltaEntry::Item& it) {
+        return it.affectsPivot ? mat4EqualBitwise(it.beforePivot, it.afterPivot)
+                               : mat4EqualBitwise(it.beforeLocal, it.afterLocal);
+    }), entry.items.end());
+    if (entry.items.empty()) return;
     // Stamp stable GUIDs so Undo/Redo stays valid even across create/delete cycles!
     for (auto& item : entry.items) {
         if (!item.guid.isValid() && isAlive(item.id)) {
@@ -6375,18 +6831,32 @@ void SceneStore::enforceHistoryBudget() {
         historyTextureRefs_.shrink_to_fit();
     }
     while (historyBytes() > kMaxHistoryBytes || historyTransformActions_ > kMaxHistoryTransformActions) {
-        // In the Redo vector the oldest future action is at the back; its front
-        // is the farthest future action and can be discarded without a gap.
+        const bool bytesExceeded = historyBytes() > kMaxHistoryBytes;
         auto* stack = !undoStack_.empty() ? &undoStack_ : &redoStack_;
         if (stack->empty()) {
             clearHistory();
             break;
         }
-        const auto& oldest = stack->front();
-        historyBytes_ -= std::min(historyBytes_, oldest.approxBytes());
-        historyTransformActions_ -= oldest.isTransformOnly() ? 1u : 0u;
-        adjustHistoryTextureLeases(oldest, false);
-        stack->erase(stack->begin());
+        size_t evictIdx = 0;
+        if (!bytesExceeded && historyTransformActions_ > kMaxHistoryTransformActions) {
+            // Only transform-action cap exceeded: evict the oldest transform-only entry,
+            // preserving earlier non-transform (create/delete/topology) history!
+            bool found = false;
+            for (size_t i = 0; i < undoStack_.size(); ++i) {
+                if (undoStack_[i].isTransformOnly()) { stack = &undoStack_; evictIdx = i; found = true; break; }
+            }
+            if (!found) {
+                for (size_t i = 0; i < redoStack_.size(); ++i) {
+                    if (redoStack_[i].isTransformOnly()) { stack = &redoStack_; evictIdx = i; found = true; break; }
+                }
+            }
+            if (!found) { historyTransformActions_ = 0u; break; }
+        }
+        const auto& victim = (*stack)[evictIdx];
+        historyBytes_ -= std::min(historyBytes_, victim.approxBytes());
+        historyTransformActions_ -= victim.isTransformOnly() ? 1u : 0u;
+        adjustHistoryTextureLeases(victim, false);
+        stack->erase(stack->begin() + static_cast<ptrdiff_t>(evictIdx));
         if (stack->empty()) std::vector<HistoryEntry>{}.swap(*stack);
         refreshHistoryTextureBytes();
     }
@@ -6525,6 +6995,29 @@ bool SceneStore::undo() {
     HistoryEntry entry = std::move(undoStack_.back());
     undoStack_.pop_back();
     if (undoStack_.empty()) std::vector<HistoryEntry>{}.swap(undoStack_);
+    // Preserve navigated Camera world frames across non-authored-camera hierarchy/reparent/object-copy Undo
+    // (AGENTS.md:57,58: navigated cameras keep their frames; newly restored copied cameras keep authored placement)
+    std::vector<std::pair<Guid128, Mat4d>> preservedNavCamWorlds;
+    if (!cameraNavRevisions_.empty()) {
+        for (const auto& [cg, rev] : cameraNavRevisions_) {
+            if (rev == 0u) continue;
+            const EntityId cid = findByGuid(cg);
+            if (!cid.isValid() || !isAlive(cid)) continue;
+            // Only preserve if this history entry is NOT an explicit authored transform on this camera
+            bool explicitCameraTransform = false;
+            for (const auto& op : entry.ops) {
+                if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
+                    for (const auto& it : td->items) {
+                        if (it.guid == cg || it.id == cid) { explicitCameraTransform = true; break; }
+                    }
+                }
+                if (explicitCameraTransform) break;
+            }
+            if (!explicitCameraTransform) {
+                preservedNavCamWorlds.emplace_back(cg, computeLiveWorldTransform(handles_.toDense(cid)));
+            }
+        }
+    }
     {
         ScopedHistoryReplay replay(historyReplay_);
         std::vector<EntityId> pendingDestroy;
@@ -6542,6 +7035,19 @@ bool SceneStore::undo() {
         }
         if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
     }
+    for (const auto& [cg, worldM] : preservedNavCamWorlds) {
+        const EntityId cid = findByGuid(cg);
+        if (!cid.isValid() || !isAlive(cid)) continue;
+        const EntityId pId = parentOf(cid);
+        Mat4d desiredLocal = worldM;
+        if (pId.isValid() && isAlive(pId) && kinds_[handles_.toDense(pId)] != EntityKind::Cloner) {
+            desiredLocal = Mat4d::mulAffine(Mat4d::inverseAffine(computeLiveWorldTransform(handles_.toDense(pId))), worldM);
+        }
+        setLocalTransform(cid, desiredLocal);
+    }
+    if (animation_.hasTracks()) {
+        animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame);
+    }
     redoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
@@ -6553,6 +7059,26 @@ bool SceneStore::redo() {
     HistoryEntry entry = std::move(redoStack_.back());
     redoStack_.pop_back();
     if (redoStack_.empty()) std::vector<HistoryEntry>{}.swap(redoStack_);
+    std::vector<std::pair<Guid128, Mat4d>> preservedNavCamWorlds;
+    if (!cameraNavRevisions_.empty()) {
+        for (const auto& [cg, rev] : cameraNavRevisions_) {
+            if (rev == 0u) continue;
+            const EntityId cid = findByGuid(cg);
+            if (!cid.isValid() || !isAlive(cid)) continue;
+            bool explicitCameraTransform = false;
+            for (const auto& op : entry.ops) {
+                if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
+                    for (const auto& it : td->items) {
+                        if (it.guid == cg || it.id == cid) { explicitCameraTransform = true; break; }
+                    }
+                }
+                if (explicitCameraTransform) break;
+            }
+            if (!explicitCameraTransform) {
+                preservedNavCamWorlds.emplace_back(cg, computeLiveWorldTransform(handles_.toDense(cid)));
+            }
+        }
+    }
     {
         ScopedHistoryReplay replay(historyReplay_);
         std::vector<EntityId> pendingDestroy;
@@ -6569,6 +7095,19 @@ bool SceneStore::redo() {
             }
         }
         if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
+    }
+    for (const auto& [cg, worldM] : preservedNavCamWorlds) {
+        const EntityId cid = findByGuid(cg);
+        if (!cid.isValid() || !isAlive(cid)) continue;
+        const EntityId pId = parentOf(cid);
+        Mat4d desiredLocal = worldM;
+        if (pId.isValid() && isAlive(pId) && kinds_[handles_.toDense(pId)] != EntityKind::Cloner) {
+            desiredLocal = Mat4d::mulAffine(Mat4d::inverseAffine(computeLiveWorldTransform(handles_.toDense(pId))), worldM);
+        }
+        setLocalTransform(cid, desiredLocal);
+    }
+    if (animation_.hasTracks()) {
+        animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame);
     }
     undoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
@@ -7862,26 +8401,131 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     return !outRebuiltMeshIndices.empty();
 }
 
+EntityId SceneStore::resolveSplineSource(EntityId id) const {
+    if (!id.isValid() || !isAlive(id)) return EntityId::invalid();
+    if (splineData(id) != nullptr) return id;
+    const u32 slot = handles_.toDense(id);
+    if (kinds_[slot] == EntityKind::SplinePatch) {
+        for (EntityId child : childrenOf(id)) {
+            if (splineData(child) != nullptr) return child;
+        }
+    }
+    return EntityId::invalid();
+}
+
+EntityId SceneStore::resolveMorphOwner(EntityId id) const {
+    if (!id.isValid() || !isAlive(id)) return EntityId::invalid();
+    if (morphTag(id) != nullptr) return id;
+    const EntityId p = parentOf(id);
+    if (p.isValid() && isAlive(p) && kinds_[handles_.toDense(p)] == EntityKind::SplinePatch && morphTag(p) != nullptr) {
+        return p;
+    }
+    return EntityId::invalid();
+}
+
+bool SceneStore::enterMorphEditSession(EntityId id) {
+    MorphTag* mt = morphTag(id);
+    if (!mt) return false;
+    if (!mt->editSession.active) {
+        mt->editSession.active = true;
+        mt->editSession.suspendAutoEval = false;
+        mt->editSession.origMode = mt->mode;
+        mt->editSession.origActivePoseIndex = mt->activePoseIndex;
+        mt->editSession.origWeights.clear();
+        mt->editSession.origWeights.reserve(mt->poses.size());
+        for (const auto& p : mt->poses) mt->editSession.origWeights.push_back(p.weight);
+        const auto& tl = animation_.timeline();
+        mt->editSession.origCurrentFrame = tl.currentFrame;
+        mt->editSession.origStartFrame   = tl.startFrame;
+        mt->editSession.origEndFrame     = tl.endFrame;
+        mt->editSession.origLoop         = tl.loop;
+        animation_.stopPlayback();
+        animation_.timeline().startFrame   = 0.0;
+        animation_.timeline().endFrame     = 100.0;
+        animation_.timeline().currentFrame = 50.0;
+        animation_.timeline().loop         = false;
+    }
+    if (!mt->poses.empty() && mt->activePoseIndex >= mt->poses.size()) mt->activePoseIndex = 0u;
+    for (size_t i = 0; i < mt->poses.size(); ++i) {
+        mt->poses[i].weight = (i == mt->activePoseIndex) ? 100.0 : 0.0;
+    }
+    mt->mode = MorphMode::Edit;
+    mt->editSession.suspendAutoEval = false;
+    if (mt->isSplineDomain) {
+        const EntityId spSrc = resolveSplineSource(id);
+        if (spSrc.isValid()) {
+            if (auto* sd = splineDataMut(spSrc)) mt->evaluateSpline(sd->cage);
+        }
+    } else if (canonicalMeshesMut_) {
+        const u32 sl = handles_.toDense(id);
+        if (sl != kInvalidU32 && meshIndices_[sl] < canonicalMeshesMut_->size()) {
+            mt->evaluatePolygon((*canonicalMeshesMut_)[meshIndices_[sl]]);
+        }
+    }
+    mt->editSession.suspendAutoEval = true;
+    markCadDirty();
+    return true;
+}
+
+bool SceneStore::exitMorphEditSession(EntityId id) {
+    MorphTag* mt = morphTag(id);
+    if (!mt || !mt->editSession.active) return false;
+    mt->editSession.active = false;
+    mt->editSession.suspendAutoEval = false;
+    mt->mode = (mt->editSession.origMode == MorphMode::Edit) ? MorphMode::Solve : mt->editSession.origMode;
+    for (size_t i = 0; i < mt->poses.size() && i < mt->editSession.origWeights.size(); ++i) {
+        mt->poses[i].weight = mt->editSession.origWeights[i];
+    }
+    auto& tl = animation_.timeline();
+    tl.startFrame   = mt->editSession.origStartFrame;
+    tl.endFrame     = mt->editSession.origEndFrame;
+    tl.currentFrame = mt->editSession.origCurrentFrame;
+    tl.loop         = mt->editSession.origLoop;
+    if (animation_.hasTracks()) animation_.evaluateIntoScene(*this, tl.currentFrame);
+    markCadDirty();
+    return true;
+}
+
+bool SceneStore::restoreAllSplinePhysicsToRest() {
+    if (physicsTags_.empty()) return false;
+    bool any = false;
+    for (auto& [rawId, pt] : physicsTags_) {
+        const EntityId id{rawId};
+        if (!isAlive(id)) continue;
+        const EntityId src = resolveSplineSource(id);
+        if (!src.isValid()) continue;
+        if (auto* sd = splineDataMut(src)) {
+            if (pt.restoreToRest(sd->cage)) any = true;
+        }
+    }
+    if (any) ++cadGeneratorRevision_;
+    return any;
+}
+
 bool SceneStore::stepSplinePhysics(f64 dtSec,
                                    std::vector<CanonicalMesh>& meshes,
                                    std::vector<u32>& outRebuiltMeshIndices,
-                                   const GpuSplinePatchFn& gpuPatchFn) {
+                                   const GpuSplinePatchFn& gpuPatchFn,
+                                   EntityId onlyEntity) {
     outRebuiltMeshIndices.clear();
     if (physicsTags_.empty()) return false;
     bool anyMoved = false;
     for (auto& [rawId, pt] : physicsTags_) {
         if (!pt.enabled) continue;
         const EntityId id{rawId};
+        if (onlyEntity.isValid() && id != onlyEntity) continue;
         if (!isAlive(id)) continue;
-        if (auto* sd = splineDataMut(id)) {
+        const EntityId splineOwner = resolveSplineSource(id);
+        if (!splineOwner.isValid()) continue;
+        if (auto* sd = splineDataMut(splineOwner)) {
             // Project bound scene-object colliders into spline-local exact Triangle-Mesh colliders (or Sphere fallback)!
-            const u32 slot = handles_.toDense(id);
+            const u32 slot = handles_.toDense(splineOwner);
             const Mat4d invOwnerW = Mat4d::inverseAffine(worldTransforms_[slot]);
             const size_t staticCount = pt.colliders.size();
             pt.meshColliders.clear();
             for (const Guid128& cg : pt.colliderEntityGuids) {
                 const EntityId cid = findByGuid(cg);
-                if (!cid.isValid() || !isAlive(cid) || cid == id) continue;
+                if (!cid.isValid() || !isAlive(cid) || cid == id || cid == splineOwner) continue;
                 const u32 cSlot = handles_.toDense(cid);
                 const u32 cMeshIdx = meshIndices_[cSlot];
                 if (cMeshIdx < meshes.size() && meshes[cMeshIdx].indices.size() >= 3 && meshes[cMeshIdx].indices.size() <= 48000u) {
@@ -7910,7 +8554,6 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                         continue;
                     }
                 }
-                // Fallback sphere collider for non-mesh or very dense colliders
                 const auto& ls = localSpheres_[cSlot];
                 const Vec3d cw = worldTransforms_[cSlot].transformPoint({ls.x, ls.y, ls.z});
                 const Vec3d scl = worldTransforms_[cSlot].columnLengths();
@@ -7923,7 +8566,21 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                 col.radius = std::max(static_cast<f64>(ls.r) * maxS / minOwnS, 0.05);
                 pt.colliders.push_back(col);
             }
-            if (pt.step(sd->cage, dtSec)) anyMoved = true;
+            // Morph+Physics coupling (index.html:22731-22739): Solve-mode Morph provides kinematic/follow target positions
+            std::vector<Vec3d> morphTargets;
+            const std::vector<Vec3d>* targetsPtr = nullptr;
+            const EntityId mOwner = resolveMorphOwner(id).isValid() ? resolveMorphOwner(id) : resolveMorphOwner(splineOwner);
+            if (mOwner.isValid()) {
+                if (const MorphTag* mt = morphTag(mOwner); mt && mt->enabled && mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                    SplineCageData morphedCage = sd->cage;
+                    if (mt->evaluateSpline(morphedCage) && morphedCage.vertices.size() == sd->cage.vertices.size()) {
+                        morphTargets.resize(morphedCage.vertices.size());
+                        for (size_t vi = 0; vi < morphedCage.vertices.size(); ++vi) morphTargets[vi] = morphedCage.vertices[vi].pos;
+                        targetsPtr = &morphTargets;
+                    }
+                }
+            }
+            if (pt.step(sd->cage, dtSec, targetsPtr)) anyMoved = true;
             pt.colliders.resize(staticCount);
             pt.meshColliders.clear();
         }

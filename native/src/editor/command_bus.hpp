@@ -119,6 +119,8 @@ struct HostViewportAccessor {
     std::function<void(const ViewportCamera& cam)>                    setActive;
     std::function<bool()>                                             isPivotEdit;
     std::function<bool()>                                             isObjectCoords;
+    std::function<void(bool open, const std::string& mode, const std::vector<u32>& axes, bool fit)> setCurvesView;
+    std::function<bool(bool& outOpen, std::string& outMode, std::vector<u32>& outAxes, u32& outChannels, u32& outSamples, u32& outTriangles)> getCurvesState;
 };
 
 // Creation commands restore their before/after selection in the same history

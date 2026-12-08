@@ -150,7 +150,7 @@ public:
     // Exact Float64 screen-pixel -> world ray & world point -> physical pixel projection
     // (works identically for Perspective & Orthographic in Gizmo, Click-Stacking, Component Pick & DXR!)
     void screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3d& outOriginWorld, Vec3d& outDirWorld) const;
-    bool projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth = nullptr) const;
+    bool projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth = nullptr, bool clipOrthoDepth = true) const;
     f64  worldPerPixelAt(Vec3d worldPos, u32 viewH) const;
 
 private:

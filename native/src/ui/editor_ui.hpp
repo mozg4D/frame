@@ -290,6 +290,7 @@ struct EditorUiState {
     bool                       hasDetached     = false;
     bool                       uvWindowOpen    = false;
     bool                       sceneControlWindowOpen = false;
+    bool                       docWindowOpen   = false;
     bool                       uvProjectionMode = false;
     EntityId                   uvProjectionTarget = EntityId::invalid();
     const spline_edit::SplineSelection* splineSel = nullptr;
@@ -445,7 +446,9 @@ public:
                                  mesh_edit::EditMode editMode,
                                  const spline_edit::SplineSelection* splineSel = nullptr,
                                  const CanonicalMesh* activeMesh = nullptr,
-                                 bool hasMotionKeyHit = false);
+                                 bool hasMotionKeyHit = false,
+                                 f64 motionHitFrame = -1e9,
+                                 EntityId motionHitEntity = EntityId::invalid());
 
     // Opens the HTML-matching Objects Browser row context menu
     void openObjectBrowserContextMenu(f32 mouseX, f32 mouseY, const SceneStore& scene, EntityId rowEntity);
@@ -478,16 +481,19 @@ public:
     void showToast(std::string msg, f64 durationSec = 1.6);
 
     bool isEditingText() const {
-        return editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
+        return editFieldId_ != 0 || (editingDoc_ && (showDoc_ || standaloneDocOpen_)) || textEditMode_ != TextEditMode::None;
     }
     bool isScrubbing() const { return scrubFieldId_ != 0 || enumScrubAct_ != 0u || hslBarDragging_ >= 0; }
     bool hasActiveInteraction() const {
         return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 || enumScrubAct_ != 0u ||
                hslBarDragging_ >= 0 || treeResizing_ || curvesResizing_ || curvesDragKind_ != 0u ||
-               treePainting_ || timelineDragging_ || browserDragging_ || browserMarqueeActive_ ||
-               browserMatTagDragging_ || browserPanning_ ||
-               assetDragging_ || uvDraggingIsland_ || panelPanning_ ||
-               editFieldId_ != 0 || editingDoc_ || textEditMode_ != TextEditMode::None;
+               curvesMarqueeActive_ ||
+               treePainting_ || timelineDragging_ || browserDragging_ || browserDragEntity_.isValid() ||
+               browserMarqueeActive_ || matMarqueeActive_ ||
+               browserMatTagDragging_ || browserMatTagDragSrc_.isValid() || browserPanning_ ||
+               assetDragging_ || assetDragKind_ != DragAssetKind::None ||
+               uvDraggingIsland_ || panelPanning_ ||
+               editFieldId_ != 0 || (editingDoc_ && (showDoc_ || standaloneDocOpen_)) || textEditMode_ != TextEditMode::None;
     }
     bool isHoveringBrowser(f32 mouseX, f32 mouseY) const {
         return mouseX >= lastBrowserRect_.x && mouseX <= lastBrowserRect_.z &&
@@ -532,13 +538,33 @@ public:
     u32           pendingTextureAssetIdx() const { return pendingTextureAssetIdx_; }
     bool          consumeUvProjectionChanged(EntityId& outEnt, Mat4d& outBefore, Mat4d& outAfter, bool& outBeforeHad, bool& outRecordUndo);
 
-    void toggleTimeline()     { showCurves_ = !showCurves_; }
+    void toggleTimeline()     { showCurves_ = !showCurves_; if (showCurves_) curvesFitRequested_ = true; }
     void toggleDoc()          { showDoc_ = !showDoc_; if (!showDoc_) editingDoc_ = false; }
+    void setStandaloneDocOpen(bool open) {
+        standaloneDocOpen_ = open;
+        if (!open) editingDoc_ = false;
+        else       editingDoc_ = true;
+    }
+    bool isStandaloneDocOpen() const { return standaloneDocOpen_; }
     void toggleSceneControl() { showSceneControl_ = !showSceneControl_; }
     void toggleHelp()         { showHelp_ = !showHelp_; if (showHelp_) closeContextMenu(); }
     void setActiveTab(PanelTab t) { activeTab_ = t; }
     PanelTab activeTab() const { return activeTab_; }
     void beginRenameSelectedEntity(const SceneStore& scene);
+
+    // Programmatic Curves Editor API bridge (window.frameAI curves.view / curves.inspect)
+    void setCurvesViewFromApi(const SceneStore& scene,
+                              bool open,
+                              const std::string& mode,
+                              const std::vector<u32>& axes,
+                              bool fit);
+    bool getCurvesStateForApi(const SceneStore& scene,
+                              bool& outOpen,
+                              std::string& outMode,
+                              std::vector<u32>& outAxes,
+                              u32& outChannels,
+                              u32& outSamples,
+                              u32& outTriangles) const;
 
     bool isTimelineVisible() const { return showCurves_; }
     bool isDocVisible() const      { return showDoc_; }
@@ -561,6 +587,19 @@ public:
     bool consumeTreeHeightPrefsDirty() {
         const bool d = treeHeightPrefsDirty_;
         treeHeightPrefsDirty_ = false;
+        return d;
+    }
+    f32  preferredCurvesHeightDip() const { return preferredCurvesHeightDip_; }
+    void setPreferredCurvesHeightDip(f32 dip) {
+        if (dip == dip && dip >= 17.0f && dip <= 8192.0f) {
+            preferredCurvesHeightDip_ = dip;
+            curvesHeightDip_          = dip;
+            curvesHeightInited_       = true;
+        }
+    }
+    bool consumeCurvesHeightPrefsDirty() {
+        const bool d = curvesHeightPrefsDirty_;
+        curvesHeightPrefsDirty_ = false;
         return d;
     }
     f32   matListScrollDip() const { return matListScrollDip_; }
@@ -676,7 +715,6 @@ public:
         kPhysGravityX  = 84,
         kPhysGravityZ  = 85,
         kPhysVertMass  = 86,
-        kMorphWeightBase = 90, // 90..121 -> Morph pose weights 0..31
         kExtCustomDirX = 122,
         kExtCustomDirY = 123,
         kExtCustomDirZ = 124,
@@ -686,7 +724,13 @@ public:
         kClnSplineStep = 128,
         kClnSplineOffset = 129,
         kClnCount      = 130,
+        kMorphWeightBase = 200, // 200..711 -> Morph pose weights 0..511
     };
+    static constexpr u32 kMaxMorphPoseFields = 512u;
+    static constexpr u32 kMaxNumericFieldId  = kMorphWeightBase + kMaxMorphPoseFields;
+    static bool isMorphWeightField(u32 fid) {
+        return fid == kMorphWeight || (fid >= kMorphWeightBase && fid < kMorphWeightBase + kMaxMorphPoseFields);
+    }
 
     static bool isMaterialField(u32 fid) { return fid >= kMatHue && fid <= kMatSssRad; }
 
@@ -715,6 +759,7 @@ private:
         RenameEntity,
         RenameMaterial,
         ParamSplineText,
+        RenameMorphPose,
     };
 
     enum class SelectedTagKind : u8 {
@@ -790,6 +835,33 @@ private:
 
     void openMenu(f32 xPx, f32 yPx, std::string owner, std::vector<PopupMenuItem> items);
 
+    struct CurveChannelDesc {
+        Guid128         targetGuid{};
+        AnimChannelKind channel = AnimChannelKind::PosX;
+        std::string     propertyPath;
+        std::string     label;
+        bool operator==(const CurveChannelDesc& o) const {
+            return targetGuid == o.targetGuid && channel == o.channel && propertyPath == o.propertyPath;
+        }
+    };
+
+    bool resolveFieldAnimChannel(const SceneStore& scene,
+                                 u32 fid,
+                                 Guid128& outGuid,
+                                 AnimChannelKind& outCh,
+                                 std::string& outPropPath,
+                                 f64* outRawVal = nullptr,
+                                 std::string* outLabel = nullptr) const;
+    void resolveFieldAnimState(const SceneStore& scene, u32 fid, bool& outTracked, bool& outKeyed) const;
+    std::vector<const AnimationTrack*> resolveVisibleCurveTracks(const SceneStore& scene,
+                                                                 std::vector<std::string>* outLabels = nullptr) const;
+    void openCurveChannels(const std::vector<CurveChannelDesc>& descs, bool append);
+    void handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState& input);
+    void switchMorphModeWithUndo(SceneStore& scene,
+                                 EntityId entity,
+                                 MorphMode afterMode,
+                                 std::span<CanonicalMesh> meshes);
+
     // Active tab in #panels (starts on Objects Library just like index.html line 25644!)
     PanelTab activeTab_ = PanelTab::Objects;
 
@@ -804,12 +876,18 @@ private:
     f32  treeResizeStartPref_    = 280.0f;
     bool treeResizeMoved_        = false;
 
-    bool showCurves_         = false;
-    f32  curvesHeightDip_    = 180.0f;
-    bool curvesResizing_     = false;
-    f32  curvesResizeStartY_ = 0.0f;
-    f32  curvesResizeStartH_ = 180.0f;
-    u32  curvesChannelMask_  = 0x7u; // bit0=Pos, bit1=Rot, bit2=Scl
+    bool showCurves_              = false;
+    f32  preferredCurvesHeightDip_ = -1.0f; // <0 => 50% viewport stack on first open
+    f32  curvesHeightDip_         = 180.0f;
+    bool curvesHeightInited_      = false;
+    bool curvesHeightPrefsDirty_  = false;
+    bool curvesResizing_          = false;
+    bool curvesResizeMoved_       = false;
+    f32  curvesResizeStartY_      = 0.0f;
+    f32  curvesResizeStartH_      = 180.0f;
+    f32  curvesResizeStartPref_   = -1.0f;
+    u32  curvesChannelMask_       = 0x7u; // legacy fallback mirror
+    std::vector<CurveChannelDesc> curvesChannels_;
 
     // Scroll offsets & MMB drag-panning for #obScroll and #panels
     f64  browserScrollRows_    = 0.0;
@@ -969,14 +1047,15 @@ private:
     u32   menuPressOriginAct_      = 0u;
     u32   suppressHoverMenuBtnAct_ = 0u;
 
-    // Modals / floating panels (UV Editor is always an ordinary OS window owned by the host)
-    bool   showDoc_          = false;
-    bool   editingDoc_       = false;
-    size_t docCaret_         = 0;
-    i32    docScrollLine_    = 0;
+    // Modals / floating panels (UV Editor & Doc are ordinary OS windows owned by the host)
+    bool   showDoc_           = false;
+    bool   standaloneDocOpen_ = false;
+    bool   editingDoc_        = false;
+    size_t docCaret_          = 0;
+    i32    docScrollLine_     = 0;
     Vec4f  lastDocBodyRect_{};
-    bool   showSceneControl_ = false;
-    bool   showHelp_         = false;
+    bool   showSceneControl_  = false;
+    bool   showHelp_          = false;
 
     // Popup Context Menu (#menu)
     bool                       menuOpen_ = false;
@@ -986,6 +1065,7 @@ private:
     std::vector<PopupMenuItem> menuItems_;
     EntityId                   menuContextEntity_ = EntityId::invalid();
     u32                        menuContextSlot_   = 0;
+    f64                        motionContextFrame_ = -1e9;
     i32                        menuFocusIdx_      = -1;
 
     // Auto-fading Toast notice (#shareNotice / status)
@@ -1008,6 +1088,7 @@ private:
     std::unordered_set<u32> selectedMaterials_;
     u32 materialAnchor_     = kInvalidU32;
     u32 renameMatIdx_       = kInvalidU32;
+    u32 renameMorphPoseIdx_ = kInvalidU32;
     u32 selectedTexCardIdx_ = kInvalidU32;
     int hslBarDragging_     = -1; // 0=H, 1=S, 2=L
     f32 hslDragStartX_  = 0.0f;
@@ -1041,26 +1122,53 @@ private:
     Vec4f            lastUvCanvasRect_{};
 
     // Timeline / Curve Editor dragging & interactive keyframe/tangent/marquee/2D/3D view state
-    bool                        timelineDragging_ = false;
+    bool                        timelineDragging_     = false;
     f64                         playbackSpeed_        = 1.0;
     f64                         lastPlaybackClockSec_ = -1.0;
     f64                         lastPlaybackFrame_    = 0.0;
-    u8                          curvesViewMode_   = 0u; // 0=1D v(t), 1=2D Y(X), 2=3D Z(X,Y)
-    i32                         curvesSelTrack_   = -1;
-    i32                         curvesSelKey_     = -1;
-    u8                          curvesDragKind_   = 0u; // 0=none, 1=key, 2=inTangent, 3=outTangent, 4=2D point, 5=3D orbit
-    bool                        curvesMarqueeActive_ = false;
-    f32                         curvesMarqueeStartX_ = 0.0f;
-    f32                         curvesMarqueeStartY_ = 0.0f;
+    u8                          curvesViewMode_       = 0u; // 0=Time v(t), 1=2D Y(X), 2=3D Z(X,Y)
+    std::array<u32, 3>          curvesAxisIdx_{0u, 1u, 2u};
+    bool                        curvesFitRequested_   = true;
+    f64                         curvesViewF0_         = 0.0;
+    f64                         curvesViewF1_         = 120.0;
+    f64                         curvesValCenter_      = 0.0;
+    f64                         curvesValHalfSpan_    = 1.0;
+    bool                        curvesValBoundsInit_  = false;
+    Vec2f                       curves2dPan_{0.0f, 0.0f};
+    f32                         curves2dZoom_         = 1.0f;
+    f32                         curves3dYaw_          = 0.65f;
+    f32                         curves3dPitch_        = 0.55f;
+    f32                         curves3dDist_         = 3.1f;
+    Vec2f                       curves3dPan_{0.0f, 0.0f};
+    i32                         curvesSelTrack_       = -1;
+    i32                         curvesSelKey_         = -1;
+    u8                          curvesDragKind_       = 0u; // 0=none, 1=key, 2=inTangent, 3=outTangent, 4=2D point, 5=3D orbit, 6=pan, 7=zoom, 8=trackKeyDrag
+    bool                        curvesDragMoved_      = false;
+    bool                        curvesDragCopied_     = false;
+    bool                        curvesMarqueeActive_  = false;
+    bool                        curvesTrackMarquee_   = false;
+    f32                         curvesMarqueeStartX_  = 0.0f;
+    f32                         curvesMarqueeStartY_  = 0.0f;
+    f32                         curvesDragStartPxX_   = 0.0f;
+    f32                         curvesDragStartPxY_   = 0.0f;
+    f64                         curvesPanStartF0_     = 0.0;
+    f64                         curvesPanStartF1_     = 120.0;
+    f64                         curvesPanStartVC_     = 0.0;
+    f64                         curvesPanStartVH_     = 1.0;
+    Vec2f                       curvesPanStart2d_{0.0f, 0.0f};
+    f32                         curvesZoomStart2d_    = 1.0f;
+    Vec2f                       curvesPanStart3d_{0.0f, 0.0f};
+    f32                         curvesZoomStart3d_    = 3.1f;
+    f64                         curvesDragOppLen_     = 0.0;
     std::vector<std::pair<i32, i32>> curvesMultiSel_; // (trackIdx, keyIdx)
     f64                         curvesDragStartFrame_ = 0.0;
     f64                         curvesDragStartVal_   = 0.0;
     f64                         curves2dDragFrame_    = 0.0;
-    f32                         curves3dYaw_          = 0.65f;
-    f32                         curves3dPitch_        = 0.55f;
     std::vector<AnimationTrack> curvesBeforeTracks_;
-    u32                         numCtxFieldId_    = 0u; // Right-clicked numeric field for Keyframe context menu
+    u32                         numCtxFieldId_        = 0u; // Right-clicked numeric field for Keyframe context menu
+    u32                         numCtxHudGroup_       = kInvalidU32; // 0=pos, 1=rot, 2=scl for HUD header RMB
     Vec4f                       lastCurvesCanvasRect_{};
+    Vec4f                       lastTimelineRowRect_{};
     Vec4f                       lastHelpRect_{};
 
     // Pending mesh/soft-selection numeric edits communicated to host

@@ -1348,8 +1348,10 @@ void registerCoreSceneCommands(CommandBus& bus,
          {{"frame", ArgType::Double, true}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             auto& tl = scene.animation().timeline();
+            scene.animation().stopPlayback();
             const f64 f = std::clamp(readDouble(args, "frame", tl.currentFrame), tl.startFrame, tl.endFrame);
             tl.currentFrame = f;
+            if (f <= 0.0) scene.restoreAllSplinePhysicsToRest();
             scene.animation().evaluateIntoScene(scene, f);
             return {true, "Frame " + std::to_string(static_cast<int>(std::lround(f)))};
         });
@@ -1358,7 +1360,12 @@ void registerCoreSceneCommands(CommandBus& bus,
         {"anim.togglePlay", "Toggle 60fps timeline playback", {}},
         [&scene](const CommandArgs&) -> CommandResult {
             auto& tl = scene.animation().timeline();
-            tl.playing = !tl.playing;
+            if (tl.playing) {
+                scene.animation().stopPlayback();
+            } else {
+                scene.animation().resetPlaybackClock();
+                tl.playing = true;
+            }
             return {true, tl.playing ? "Playing" : "Paused"};
         });
 
@@ -1699,13 +1706,26 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityId target = scene.selectedEntity();
             if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
-            auto* mt = scene.morphTag(target);
+            const EntityId mOwner = scene.resolveMorphOwner(target);
+            auto* mt = mOwner.isValid() ? scene.morphTag(mOwner) : nullptr;
             if (!mt) return {false, "Entity has no MorphTag"};
             const u32 idx = *CommandBus::getArg<u32>(args, "poseIndex");
             const f64 w   = readDouble(args, "weight", 0.0);
+            const MorphTag before = *mt;
             if (!mt->setPoseWeight(idx, w)) return {false, "Pose index out of range"};
+            const MorphTag after = *mt;
+            const Guid128 ownerGuid = scene.guids()[scene.toDense(mOwner)];
+            HistoryCustomOp op{};
+            op.approxBytes = 512u;
+            op.undoFn = [&scene, ownerGuid, before]() {
+                if (EntityId eid = scene.findByGuid(ownerGuid); eid.isValid()) { scene.ensureMorphTag(eid) = before; scene.markCadDirty(); }
+            };
+            op.redoFn = [&scene, ownerGuid, after]() {
+                if (EntityId eid = scene.findByGuid(ownerGuid); eid.isValid()) { scene.ensureMorphTag(eid) = after; scene.markCadDirty(); }
+            };
+            scene.commitHistory(HistoryEntry{"Set Morph Weight", {std::move(op)}});
             scene.markCadDirty();
-            return {true, "Updated Morph weight", target};
+            return {true, "Updated Morph weight", mOwner};
         });
 
     bus.registerCommand(
@@ -1722,7 +1742,10 @@ void registerCoreSceneCommands(CommandBus& bus,
                 pt.groundY    = readDouble(args, "groundY", 0.0);
             }
             if (pt.enabled && !pt.initialized) {
-                if (const auto* sd = scene.splineData(target)) pt.resetFromCage(sd->cage);
+                const EntityId src = scene.resolveSplineSource(target);
+                if (src.isValid()) {
+                    if (const auto* sd = scene.splineData(src)) pt.resetFromCage(sd->cage);
+                }
             }
             return {true, pt.enabled ? "Spline Physics ON" : "Spline Physics OFF", target};
         });
@@ -2345,17 +2368,34 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityId target = scene.selectedEntity();
             if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
-            auto* mt = scene.morphTag(target);
+            const EntityId mOwner = scene.resolveMorphOwner(target);
+            auto* mt = mOwner.isValid() ? scene.morphTag(mOwner) : nullptr;
             if (!mt) return {false, "Entity has no MorphTag"};
+            const MorphTag before = *mt;
             const std::string& m = *CommandBus::getArg<std::string>(args, "mode");
-            if (m == "solve") mt->mode = MorphMode::Solve;
-            else if (m == "edit") mt->mode = MorphMode::Edit;
-            else mt->mode = MorphMode::Modelling;
+            if (m == "edit") {
+                scene.enterMorphEditSession(mOwner);
+            } else {
+                if (mt->editSession.active) scene.exitMorphEditSession(mOwner);
+                if (m == "solve") mt->mode = MorphMode::Solve;
+                else mt->mode = MorphMode::Modelling;
+            }
             if (const auto* ap = CommandBus::getArg<u32>(args, "activePose"); ap && *ap < mt->poses.size()) {
                 mt->activePoseIndex = *ap;
             }
+            const MorphTag after = *mt;
+            const Guid128 ownerGuid = scene.guids()[scene.toDense(mOwner)];
+            HistoryCustomOp op{};
+            op.approxBytes = 512u;
+            op.undoFn = [&scene, ownerGuid, before]() {
+                if (EntityId eid = scene.findByGuid(ownerGuid); eid.isValid()) { scene.ensureMorphTag(eid) = before; scene.markCadDirty(); }
+            };
+            op.redoFn = [&scene, ownerGuid, after]() {
+                if (EntityId eid = scene.findByGuid(ownerGuid); eid.isValid()) { scene.ensureMorphTag(eid) = after; scene.markCadDirty(); }
+            };
+            scene.commitHistory(HistoryEntry{"Set Morph Mode", {std::move(op)}});
             scene.markCadDirty();
-            return {true, "Updated Morph mode", target};
+            return {true, "Updated Morph mode", mOwner};
         });
 
     bus.registerCommand(
@@ -2365,13 +2405,26 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityId target = scene.selectedEntity();
             if (const auto* e = CommandBus::getArg<EntityId>(args, "entity")) target = *e;
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
-            auto* mt = scene.morphTag(target);
+            const EntityId mOwner = scene.resolveMorphOwner(target);
+            auto* mt = mOwner.isValid() ? scene.morphTag(mOwner) : nullptr;
             if (!mt) return {false, "Entity has no MorphTag"};
+            const MorphTag before = *mt;
             const std::string& s = *CommandBus::getArg<std::string>(args, "interp");
             const MorphInterp mi = (s == "arc") ? MorphInterp::Arc : (s == "spline" ? MorphInterp::Spline : MorphInterp::Linear);
             if (!mt->setPoseInterp(*CommandBus::getArg<u32>(args, "poseIndex"), mi)) return {false, "Pose index out of range"};
+            const MorphTag after = *mt;
+            const Guid128 ownerGuid = scene.guids()[scene.toDense(mOwner)];
+            HistoryCustomOp op{};
+            op.approxBytes = 512u;
+            op.undoFn = [&scene, ownerGuid, before]() {
+                if (EntityId eid = scene.findByGuid(ownerGuid); eid.isValid()) { scene.ensureMorphTag(eid) = before; scene.markCadDirty(); }
+            };
+            op.redoFn = [&scene, ownerGuid, after]() {
+                if (EntityId eid = scene.findByGuid(ownerGuid); eid.isValid()) { scene.ensureMorphTag(eid) = after; scene.markCadDirty(); }
+            };
+            scene.commitHistory(HistoryEntry{"Set Morph Interp", {std::move(op)}});
             scene.markCadDirty();
-            return {true, "Updated Morph interpolation", target};
+            return {true, "Updated Morph interpolation", mOwner};
         });
 
     bus.registerCommand(
@@ -2384,13 +2437,116 @@ void registerCoreSceneCommands(CommandBus& bus,
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId target = *CommandBus::getArg<EntityId>(args, "id");
             if (!target.isValid() || !scene.isAlive(target)) return {false, "Entity not alive"};
+            const EntityId splineSrc = scene.resolveSplineSource(target);
+            const Guid128 targetGuid = scene.guids()[scene.toDense(target)];
+            const Guid128 srcGuid    = splineSrc.isValid() ? scene.guids()[scene.toDense(splineSrc)] : Guid128{};
+            const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
+            const std::optional<SplineNodeData> beforeSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
+
+            auto commitPhysUndo = [&](const std::string& label) {
+                const std::optional<SplinePhysicsTag> afterTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
+                const std::optional<SplineNodeData> afterSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
+                HistoryCustomOp op{};
+                op.approxBytes = 1024u;
+                op.undoFn = [&scene, targetGuid, srcGuid, beforeTag, beforeSpline]() {
+                    if (EntityId eid = scene.findByGuid(targetGuid); eid.isValid()) {
+                        if (beforeTag) scene.ensurePhysicsTag(eid) = *beforeTag;
+                        else scene.removePhysicsTag(eid);
+                    }
+                    if (beforeSpline && srcGuid.isValid()) {
+                        if (EntityId sid = scene.findByGuid(srcGuid); sid.isValid()) scene.setSplineData(sid, *beforeSpline, false);
+                    }
+                    scene.markCadDirty();
+                };
+                op.redoFn = [&scene, targetGuid, srcGuid, afterTag, afterSpline]() {
+                    if (EntityId eid = scene.findByGuid(targetGuid); eid.isValid()) {
+                        if (afterTag) scene.ensurePhysicsTag(eid) = *afterTag;
+                        else scene.removePhysicsTag(eid);
+                    }
+                    if (afterSpline && srcGuid.isValid()) {
+                        if (EntityId sid = scene.findByGuid(srcGuid); sid.isValid()) scene.setSplineData(sid, *afterSpline, false);
+                    }
+                    scene.markCadDirty();
+                };
+                scene.commitHistory(HistoryEntry{label, {std::move(op)}});
+            };
+
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
+                if (auto* pt = scene.physicsTag(target)) {
+                    if (splineSrc.isValid()) {
+                        if (auto* sd = scene.splineDataMut(splineSrc)) pt->restoreToRest(sd->cage);
+                    }
+                }
                 scene.removePhysicsTag(target);
+                scene.markCadDirty();
+                commitPhysUndo("Remove Spline Physics");
                 return {true, "Removed SplinePhysicsTag", target};
             }
+            if (args.contains("defaultMass")) {
+                const f64 dm = readDouble(args, "defaultMass", -1.0);
+                if (!std::isfinite(dm) || dm < 0.0) return {false, "defaultMass must be finite and >= 0"};
+            }
+            // Parse optional analytic colliders JSON array before mutating
+            std::optional<std::vector<PhysicsCollider>> parsedColliders;
+            if (const auto* colStr = CommandBus::getArg<std::string>(args, "colliders"); colStr && !colStr->empty()) {
+                std::vector<PhysicsCollider> cols;
+                auto extractVec3 = [](const std::string& objStr, const char* key, Vec3d& out) -> bool {
+                    const size_t k = objStr.find(std::string("\"") + key + "\"");
+                    if (k == std::string::npos) return false;
+                    const size_t lb = objStr.find('[', k);
+                    const size_t rb = (lb != std::string::npos) ? objStr.find(']', lb) : std::string::npos;
+                    if (lb == std::string::npos || rb == std::string::npos) return false;
+                    f64 vals[3] = {0, 0, 0};
+                    int cnt = 0;
+                    const char* cur = objStr.c_str() + lb + 1;
+                    const char* end = objStr.c_str() + rb;
+                    while (cur < end && cnt < 3) {
+                        while (cur < end && (*cur == ' ' || *cur == ',' || *cur == '\t')) ++cur;
+                        char* next = nullptr;
+                        const f64 v = std::strtod(cur, &next);
+                        if (next == cur) break;
+                        vals[cnt++] = v;
+                        cur = next;
+                    }
+                    if (cnt < 3) return false;
+                    out = {vals[0] * 0.001, vals[1] * 0.001, vals[2] * 0.001};
+                    return true;
+                };
+                auto extractNum = [](const std::string& objStr, const char* key, f64& out) -> bool {
+                    const size_t k = objStr.find(std::string("\"") + key + "\"");
+                    if (k == std::string::npos) return false;
+                    const size_t colon = objStr.find(':', k);
+                    if (colon == std::string::npos) return false;
+                    char* next = nullptr;
+                    const f64 v = std::strtod(objStr.c_str() + colon + 1, &next);
+                    if (next == objStr.c_str() + colon + 1 || !std::isfinite(v)) return false;
+                    out = v;
+                    return true;
+                };
+                size_t p = 0;
+                while ((p = colStr->find('{', p)) != std::string::npos) {
+                    const size_t q = colStr->find('}', p);
+                    if (q == std::string::npos) break;
+                    const std::string item = colStr->substr(p, q - p + 1);
+                    p = q + 1;
+                    f64 radMm = 0.0;
+                    if (!extractNum(item, "radius", radMm) || radMm <= 0.0) continue;
+                    PhysicsCollider col{};
+                    col.radius = radMm * 0.001;
+                    if (item.find("\"capsule\"") != std::string::npos) {
+                        col.kind = PhysicsCollider::Kind::Capsule;
+                        if (extractVec3(item, "a", col.a) && extractVec3(item, "b", col.b)) cols.push_back(col);
+                    } else if (item.find("\"sphere\"") != std::string::npos) {
+                        col.kind = PhysicsCollider::Kind::Sphere;
+                        if (extractVec3(item, "center", col.a)) cols.push_back(col);
+                    }
+                }
+                parsedColliders = std::move(cols);
+            }
+
             auto& pt = scene.ensurePhysicsTag(target);
             if (const auto* en = CommandBus::getArg<bool>(args, "enabled")) pt.enabled = *en;
-            if (args.contains("defaultMass"))     pt.vertexMass   = std::clamp(readDouble(args, "defaultMass", pt.vertexMass), 0.001, 1000.0);
+            if (args.contains("defaultMass"))     pt.vertexMass   = std::clamp(readDouble(args, "defaultMass", pt.vertexMass), 0.0, 1000.0);
             if (const auto* g = CommandBus::getArg<Vec3d>(args, "gravity")) pt.gravity = *g;
             if (args.contains("damping"))         pt.damping      = std::clamp(readDouble(args, "damping", pt.damping), 0.0, 1.0);
             if (args.contains("stiffness"))       pt.stretchStiff = std::clamp(readDouble(args, "stiffness", pt.stretchStiff), 0.0, 1.0);
@@ -2409,9 +2565,13 @@ void registerCoreSceneCommands(CommandBus& bus,
                     pt.groundY = readDouble(args, "groundY", pt.groundY * 1000.0) * 0.001;
                 }
             }
-            if (pt.enabled && !pt.initialized) {
-                if (const auto* sd = scene.splineData(target)) pt.resetFromCage(sd->cage);
+            if (parsedColliders.has_value()) {
+                pt.colliders = std::move(*parsedColliders);
             }
+            if (pt.enabled && !pt.initialized && splineSrc.isValid()) {
+                if (const auto* sd = scene.splineData(splineSrc)) pt.resetFromCage(sd->cage);
+            }
+            commitPhysUndo("Configure Spline Physics");
             return {true, "Updated SplinePhysicsTag", target};
         });
 
