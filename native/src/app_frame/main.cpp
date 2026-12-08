@@ -29,6 +29,7 @@
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
 #include "render/dxr_pathtracer.hpp"
 #include "render/gpu_quad_patch.hpp"
@@ -1651,6 +1652,7 @@ int main(int argc, char** argv) {
     std::filesystem::path openFilePath;
     std::filesystem::path mergeFilePath;
     std::filesystem::path aiScriptPath;
+    std::filesystem::path playerPayloadPath;
 
     // Parse UTF-16 Windows command line into UTF-8 arguments so Unicode/Cyrillic paths work on any locale (BUG-P016).
     std::vector<std::string> utf8Args;
@@ -1742,11 +1744,13 @@ int main(int argc, char** argv) {
             mergeFilePath = pathFromUtf8(arg.substr(8));
         } else if (arg.starts_with("--ai-script=")) {
             aiScriptPath = pathFromUtf8(arg.substr(12));
+        } else if (arg.starts_with("--player-payload=")) {
+            playerPayloadPath = pathFromUtf8(arg.substr(17));
         }
     }
 
-    wchar_t exePathBuf[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePathBuf, MAX_PATH);
+    wchar_t exePathBuf[MAX_PATH * 4]{};
+    GetModuleFileNameW(nullptr, exePathBuf, static_cast<DWORD>(std::size(exePathBuf)));
     const std::filesystem::path exePath   = std::filesystem::path(exePathBuf);
     const std::filesystem::path exeDir    = exePath.parent_path();
     const std::filesystem::path agilitySdkDir = gpu::ensureEmbeddedAgilitySdk(exeDir);
@@ -1767,7 +1771,8 @@ int main(int argc, char** argv) {
 
     // Hide the empty auto-created console window when double-clicked directly from Windows Explorer
     // (preserves stdout/stderr when launched from cmd/PowerShell or with CLI flags like --ai-pipe / --screenshot!)
-    if (argc <= 1) {
+    const bool onlyForwardedPayloadArg = (utf8Args.size() == 2u && !playerPayloadPath.empty());
+    if (argc <= 1 || onlyForwardedPayloadArg) {
         DWORD procIds[4]{};
         if (GetConsoleProcessList(procIds, 4u) == 1u) {
             FreeConsole();
@@ -1778,6 +1783,43 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path shaderDir = exeDir / "shaders";
     const std::filesystem::path embeddedAssetsDir = gpu::ensureEmbeddedAssets(exeDir);
+    const std::filesystem::path overlaySourceExePath = playerPayloadPath.empty() ? exePath : playerPayloadPath;
+
+    io::setHostOverlayExecutablePath(overlaySourceExePath);
+    io::setEmbeddedAssetLookup([overlaySourceExePath](std::string_view relPath, std::vector<u8>& outBytes) -> bool {
+        if (gpu::readEmbeddedFile(relPath, outBytes)) return true;
+        if (!overlaySourceExePath.empty() && io::readOverlayEntry(overlaySourceExePath, relPath, outBytes)) return true;
+        return false;
+    });
+
+    io::OverlayInfo hostOverlayInfo{};
+    io::inspectPlayerOverlay(overlaySourceExePath, hostOverlayInfo);
+    const bool exePlayerMode = hostOverlayInfo.isPlayerMode();
+    io::PlayerManifest exePlayerManifest{};
+    std::filesystem::path exePlayerFilesRoot;
+    std::filesystem::path exePlayerAssetsRoot;
+    if (exePlayerMode) {
+        hideUi          = true;
+        initialQuad     = false;
+        initialViewKind = ViewKind::Perspective;
+        std::vector<u8> manBytes;
+        if (io::readOverlayEntry(overlaySourceExePath, "manifest.json", manBytes, "player")) {
+            io::parsePlayerManifestJson(
+                std::string_view(reinterpret_cast<const char*>(manBytes.data()), manBytes.size()),
+                exePlayerManifest);
+        }
+        if (exePlayerManifest.title.empty()) {
+            exePlayerManifest.title = pathToUtf8(overlaySourceExePath.stem());
+        }
+        wchar_t hexBuf[32]{};
+        std::swprintf(hexBuf, 32, L"%016llx", static_cast<unsigned long long>(hostOverlayInfo.payloadChecksum));
+        exePlayerFilesRoot  = gpu::getFrameAppCacheRoot() / L"player_cache" / hexBuf / L"files";
+        exePlayerAssetsRoot = exePlayerFilesRoot / L"assets";
+        std::string exErr;
+        if (!io::extractOverlayEntries(overlaySourceExePath, "player", "files/", exePlayerFilesRoot, &exErr)) {
+            std::fprintf(stderr, "[FramePlayer] Failed extracting packed player files: %s\n", exErr.c_str());
+        }
+    }
 
     JobSystem jobs;
     std::printf("[FrameNative] JobSystem ready with %u threads | Shaders: %s\n",
@@ -1818,8 +1860,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::wstring initialWinTitle = L"Frame";
+    if (exePlayerMode && !exePlayerManifest.title.empty()) {
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, exePlayerManifest.title.c_str(), -1, nullptr, 0);
+        if (wlen > 1) {
+            initialWinTitle.assign(static_cast<size_t>(wlen - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, exePlayerManifest.title.c_str(), -1, initialWinTitle.data(), wlen);
+        }
+    }
     gpu::Win32Window mainWin;
-    if (!mainWin.create(dx12, L"Frame", 1440, 860, !isHeadlessAiBoot, !skipStreamline)) {
+    if (!mainWin.create(dx12, initialWinTitle.c_str(), 1440, 860, !isHeadlessAiBoot, !skipStreamline)) {
         std::fprintf(stderr, "Failed to create main Win32 window\n");
         showStartupErrorDialog("Failed to create DirectX 12 application window / swapchain.");
         return 1;
@@ -1965,6 +2015,7 @@ int main(int argc, char** argv) {
 
     render::MaterialSystem materials;
     materials.init(dx12);
+    materials.setFallbackAssetDir(embeddedAssetsDir);
 
     ui::UiRenderer uiRenderer;
     uiRenderer.init(dx12, shaderDir);
@@ -1982,10 +2033,18 @@ int main(int argc, char** argv) {
     editor::GizmoDrawList  gizmoDrawList;
     editor::GizmoDrawList  componentOverlay;
 
-    // Discover any local Frame plugins under plugins/*/manifest.json
+    // Discover any local Frame plugins under plugins/*/manifest.json (and autonomous FRMP plugin:atomic fallback!)
     pluginHost.discover(exeDir / "plugins");
     pluginHost.discover(exeDir.parent_path().parent_path().parent_path() / "plugins");
     pluginHost.discover(std::filesystem::current_path() / "plugins");
+    if (!pluginHost.find("atomic")) {
+        std::vector<u8> atomicJsonBytes;
+        if (io::readOverlayEntry(overlaySourceExePath, "plugins/atomic/plugin.json", atomicJsonBytes, "plugin:atomic") &&
+            !atomicJsonBytes.empty()) {
+            pluginHost.registerFromJson(
+                std::string_view(reinterpret_cast<const char*>(atomicJsonBytes.data()), atomicJsonBytes.size()));
+        }
+    }
     editorUi.setPluginHost(&pluginHost);
 
     // 4-Pane Quad-View + Single-View state matching Frame HTML (TL=Persp, TR=Top, BL=Right, BR=Front)
@@ -2650,7 +2709,8 @@ int main(int argc, char** argv) {
         }
         if (ext == ".html" || ext == ".htm") {
             std::vector<u8> htmlBytes;
-            if (!io::exportSceneToHtmlPlayerBytes(scene, assets.canonical, htmlBytes, pathToUtf8(path.stem()), &panes[0].cam, &err)) {
+            const std::filesystem::path htmlBaseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+            if (!io::exportSceneToHtmlPlayerBytes(scene, assets.canonical, htmlBytes, pathToUtf8(path.stem()), &panes[0].cam, htmlBaseDir, &err)) {
                 statusBanner = "Export failed: " + err;
                 return false;
             }
@@ -2658,6 +2718,38 @@ int main(int argc, char** argv) {
             out.write(reinterpret_cast<const char*>(htmlBytes.data()), static_cast<std::streamsize>(htmlBytes.size()));
             if (!out.good()) { statusBanner = "Export failed: IO error"; return false; }
             statusBanner = "Exported " + fileUtf8;
+            return true;
+        }
+        if (ext == ".exe") {
+            auto mapShadeToCode = [](render::ShadingMode m) -> u8 {
+                switch (m) {
+                case render::ShadingMode::Solid:          return 0u;
+                case render::ShadingMode::SolidWire:      return 1u;
+                case render::ShadingMode::SolidIsoparms:  return 2u;
+                case render::ShadingMode::Wireframe:      return 3u;
+                case render::ShadingMode::IsoparmsOnly:   return 4u;
+                case render::ShadingMode::Off:            return 5u;
+                case render::ShadingMode::Render:         return 6u;
+                case render::ShadingMode::RenderWire:     return 7u;
+                case render::ShadingMode::RenderIsoparms: return 8u;
+                default:                                  return 2u;
+                }
+            };
+            scene.setSavedDisplayUnit(static_cast<u8>(editorUi.displayUnit()));
+            scene.setSavedShadingMode(mapShadeToCode(panes[0].shadingMode));
+            scene.setSavedActiveViewIndex(0u);
+            io::ExePlayerExportOptions exeOpts{};
+            exeOpts.hostExePath       = overlaySourceExePath;
+            exeOpts.sceneBaseDir      = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
+            exeOpts.title             = pathToUtf8(path.stem());
+            exeOpts.perspectiveCamera = &panes[0].cam;
+            if (!io::exportSceneToExePlayerFile(scene, assets.canonical, path, exeOpts, &err)) {
+                statusBanner = "EXE export failed: " + err;
+                return false;
+            }
+            std::error_code szEc;
+            const auto outSz = std::filesystem::file_size(path, szEc);
+            statusBanner = "Exported " + fileUtf8 + (szEc ? "" : (" (" + std::to_string(outSz / (1024u * 1024u)) + " MB)"));
             return true;
         }
         if (ext == ".ply" || ext == ".vtk" || ext == ".3mf" || ext == ".svg" || ext == ".dxf" ||
@@ -5041,7 +5133,20 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!loadedEmbedded) {
-                    materials.loadEnvironmentImage(key);
+                    std::filesystem::path envDiskPath = key;
+                    std::error_code eec;
+                    if (envDiskPath.is_relative()) {
+                        const std::filesystem::path envBase = exePlayerMode
+                            ? exePlayerFilesRoot
+                            : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
+                        if (!envBase.empty() && std::filesystem::is_regular_file(envBase / envDiskPath, eec) && !eec) {
+                            envDiskPath = envBase / envDiskPath;
+                        } else if (!embeddedAssetsDir.empty() &&
+                                   std::filesystem::is_regular_file(embeddedAssetsDir / envDiskPath, eec) && !eec) {
+                            envDiskPath = embeddedAssetsDir / envDiskPath;
+                        }
+                    }
+                    materials.loadEnvironmentImage(envDiskPath);
                 }
             }
             materials.setEnvironmentMode(2u);
@@ -5441,7 +5546,7 @@ int main(int argc, char** argv) {
             spawnStockAsset(k, pr, po, nm);
             return {scene.selectedEntity().isValid(), statusBanner, scene.selectedEntity()};
         });
-    cmdBus.registerCommand({"io.export", "Export scene to any supported format (.hash/.stl/.obj/.glb/.gltf/.ply/.vtk/.3mf/.step/.svg/.dxf/.html)",
+    cmdBus.registerCommand({"io.export", "Export scene to any supported format (.hash/.stl/.obj/.glb/.gltf/.ply/.vtk/.3mf/.step/.svg/.dxf/.html/.exe)",
         {{"path", editor::ArgType::String, true}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             const std::filesystem::path p = pathFromUtf8(*editor::CommandBus::getArg<std::string>(args, "path"));
@@ -6121,6 +6226,14 @@ int main(int argc, char** argv) {
         syncSceneControlViewportMetrics();
         return mainWin.isFullscreen();
     });
+    if (exePlayerMode) {
+        sceneControlHost.setPlayerInlineMode(true);
+        sceneControlHost.setPlayerAssetsRoot(exePlayerAssetsRoot, embeddedAssetsDir);
+    } else {
+        sceneControlHost.setPlayerAssetsRoot(
+            currentFilePath.empty() ? std::filesystem::current_path() : currentFilePath.parent_path(),
+            embeddedAssetsDir);
+    }
     syncSceneControlViewportMetrics();
     u64 sceneDocToken    = 1ull;
     u64 lastScAuthorRev  = 0ull;
@@ -6175,6 +6288,12 @@ int main(int argc, char** argv) {
                                sRev != lastScStructRev ||
                                pRev != lastScProgRev;
         if (!anyChange) return;
+
+        if (!exePlayerMode) {
+            sceneControlHost.setPlayerAssetsRoot(
+                currentFilePath.empty() ? std::filesystem::current_path() : currentFilePath.parent_path(),
+                embeddedAssetsDir);
+        }
 
         // Zero startup overhead: lazily boot hidden WebView2 ONLY if a .hash has start:"ready"
         if (!benchmarkMode && !isHeadlessAiMode && sceneControlHost.isCompiledWithWebView2() &&
@@ -6322,6 +6441,9 @@ int main(int argc, char** argv) {
         cmdBus.registerCommand({"programs.describe", "Describe Scene Control execution and native WebView2 host capabilities", {}},
             [&](const editor::CommandArgs&) -> editor::CommandResult {
                 return {true, "{\"format\":\"frame.scene-control\",\"version\":1,"
+                              "\"player\":{\"active\":" + std::string(exePlayerMode ? "true" : "false") +
+                              ",\"inlineMode\":" + std::string(exePlayerMode ? "true" : "false") +
+                              ",\"export\":\"io.export / scene.export (.exe, .html)\"},"
                               "\"declarative\":{\"available\":true,\"widgets\":[\"slider\",\"toggle\",\"button\"]},"
                               "\"managed\":{\"available\":true,\"runtime\":\"webview2\",\"lazy\":true,"
                               "\"contexts\":[\"main\",\"named-worker\"],\"portableApi\":\"ctx.api.call / transform.setLiveBatch\"},"
@@ -6336,7 +6458,7 @@ int main(int argc, char** argv) {
         auto ensureLiveWebView2 = [&]() -> bool {
             syncSceneControlViewportMetrics();
             if (!sceneControlHost.isStarted()) {
-                if (!sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd())) return false;
+                if (!sceneControlHost.ensureBackgroundRuntime(isHeadlessAiMode ? nullptr : mainWin.hwnd())) return false;
             }
             const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
             const bool docChanged = (lastScDocToken != 0u) && (effectiveDocToken != lastScDocToken);
@@ -6736,7 +6858,8 @@ int main(int argc, char** argv) {
         }
         scene.evaluateHierarchy(jobs);
         syncGpuMeshes();
-        materials.syncFromScene(scene, currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
+        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
+                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
         scene.setSurfaceClonerMeshes(assets.canonical);
 
         // Choose active Camera entity if present, otherwise active Perspective viewport camera
@@ -6954,8 +7077,88 @@ int main(int argc, char** argv) {
             return {true, oss.str()};
         });
 
-    // Initial scene boot BEFORE --ai-pipe / --ai-script so CLI automation sees --open / --merge documents!
-    if (!openFilePath.empty()) {
+    // Initial scene boot BEFORE --ai-pipe / --ai-script so CLI automation sees --open / --merge / EXE Player documents!
+    if (exePlayerMode && openFilePath.empty()) {
+        std::vector<u8> playerHashBytes;
+        std::string pErr;
+        if (!io::readOverlayEntry(overlaySourceExePath, exePlayerManifest.sceneFile, playerHashBytes, "player", &pErr) ||
+            playerHashBytes.empty()) {
+            std::fprintf(stderr, "[FramePlayer] Failed reading packed scene HASH: %s\n", pErr.c_str());
+            showStartupErrorDialog("Failed reading packed scene payload: " + pErr);
+            return 1;
+        }
+        hash::HashDocument doc{};
+        if (!hash::decodeHashBytes(playerHashBytes, doc, &pErr)) {
+            std::fprintf(stderr, "[FramePlayer] Failed decoding packed scene HASH: %s\n", pErr.c_str());
+            showStartupErrorDialog("Failed decoding packed scene payload: " + pErr);
+            return 1;
+        }
+        hash::HashImportResult imp{};
+        std::vector<CanonicalMesh> hashMeshes;
+        hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam);
+        materials.clearTextures();
+        materials.setEnvironmentMode(0u);
+        lastSyncedEnvCam = EntityId::invalid();
+        lastSyncedEnvModeStr.clear();
+        lastSyncedEnvPath.clear();
+        assets.clear();
+        for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
+        scene.setSurfaceClonerMeshes(assets.canonical);
+        scene.ensureDefaultMaterial();
+        scene.evaluateHierarchy(jobs);
+        if (scene.hasActiveGenerators()) {
+            std::vector<u32> extChanged;
+            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, exePlayerFilesRoot, true, extChanged)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : extChanged) assets.rebuildMesh(mi);
+            }
+        }
+        if (scene.hasCadGenerators()) {
+            std::vector<u32> reb;
+            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : reb) assets.rebuildMesh(mi);
+            }
+        }
+        syncGpuMeshes();
+        if (pathTracer.isSupported()) dxrBlasDirty = true;
+        scene.clearSelection();
+        quadView      = false;
+        activePaneIdx = 0u;
+        if (!imp.importedCamera) {
+            frameAllPanes(scene, panes);
+        }
+        const bool hasCliShade = initialRenderI || initialRenderW || initialRender || initialIso ||
+                                 initialWireSolid || initialWireOnly || initialSolid;
+        if (!hasCliShade) {
+            auto mapSavedShade = [](u8 s) -> render::ShadingMode {
+                switch (s) {
+                case 0u: return render::ShadingMode::Solid;
+                case 1u: return render::ShadingMode::SolidWire;
+                case 2u: return render::ShadingMode::SolidIsoparms;
+                case 3u: return render::ShadingMode::Wireframe;
+                case 4u: return render::ShadingMode::IsoparmsOnly;
+                case 5u: return render::ShadingMode::Off;
+                case 6u: return render::ShadingMode::Render;
+                case 7u: return render::ShadingMode::RenderWire;
+                case 8u: return render::ShadingMode::RenderIsoparms;
+                default: return render::ShadingMode::SolidIsoparms;
+                }
+            };
+            const render::ShadingMode loadedMode = mapSavedShade(scene.savedShadingMode());
+            for (auto& p : panes) p.shadingMode = loadedMode;
+        }
+        std::printf("[FramePlayer] Loaded packed scene '%s': %u entities, %u meshes, %u mats\n",
+                    exePlayerManifest.title.c_str(), imp.importedEntities, imp.importedMeshes, imp.importedMaterials);
+    } else if (!openFilePath.empty()) {
         if (!loadSceneFile(openFilePath, false)) {
             if (!isHeadlessAiMode) return 1;
         }
@@ -7120,7 +7323,7 @@ int main(int argc, char** argv) {
     else if (initialWireOnly) uiState.shadingMode = render::ShadingMode::Wireframe;
     else if (initialSolid)    uiState.shadingMode = render::ShadingMode::Solid;
     else                      uiState.shadingMode = panes[0].shadingMode;
-    if (hasCliShadeBoot || openFilePath.empty()) {
+    if (hasCliShadeBoot || (openFilePath.empty() && !exePlayerMode)) {
         for (auto& p : panes) p.shadingMode = uiState.shadingMode;
     }
     uiState.enableHiZ     = true;
@@ -7475,6 +7678,20 @@ int main(int argc, char** argv) {
             gizmo.onPivotKeyUp(Clock::nowSeconds());
         }
         if (kin.keyPressed == 0u) return;
+
+        if (exePlayerMode) {
+            if ((kin.keyPressedAlt && !kin.keyPressedCtrl && !kin.keyPressedMeta && kin.keyPressed == VK_RETURN) ||
+                (!kin.keyPressedCtrl && !kin.keyPressedMeta && !kin.keyPressedAlt && kin.keyPressed == VK_F11)) {
+                if (isMainWindow) {
+                    mainWin.toggleFullscreen();
+                    syncSceneControlViewportMetrics();
+                }
+            } else if (!kin.keyPressedCtrl && !kin.keyPressedMeta && !kin.keyPressedAlt && kin.keyPressed == VK_SPACE &&
+                       scene.animation().hasTracks()) {
+                statusBanner = cmdBus.dispatch("anim.togglePlay").message;
+            }
+            return;
+        }
 
         const bool isModOnly = (kin.keyPressed == VK_CONTROL || kin.keyPressed == VK_SHIFT ||
                                 kin.keyPressed == VK_MENU || kin.keyPressed == VK_LWIN || kin.keyPressed == VK_RWIN ||
@@ -8244,7 +8461,7 @@ int main(int argc, char** argv) {
         if (!mainMin) {
         // Handle Drag-and-Drop files onto the Win32 window:
         // Route image files directly to map slots / Textures tab / Browser row / Viewport / Camera HDRI!
-        if (!in.droppedFiles.empty() && !benchmarkMode) {
+        if (!in.droppedFiles.empty() && !benchmarkMode && !exePlayerMode) {
             auto isImageExt = [](const std::string& ext) {
                 return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
                        ext == ".bmp" || ext == ".tga" || ext == ".tif" || ext == ".tiff" || ext == ".hdr";
@@ -8968,6 +9185,14 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.html" : (currentFilePath.stem().wstring() + L".html");
             if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"Standalone HTML Player (*.html)\0*.html\0", L"html", defName, L"Export HTML Player")) {
+                if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
+            }
+            break;
+        }
+        case ui::EditorHostEvent::ExportExe: {
+            std::filesystem::path chosen;
+            const std::wstring defName = currentFilePath.empty() ? L"scene.exe" : (currentFilePath.stem().wstring() + L".exe");
+            if (gpu::Win32Window::showSaveWithExtDialog(mainWin.hwnd(), chosen, L"Standalone EXE Player (*.exe)\0*.exe\0", L"exe", defName, L"Export EXE Player")) {
                 if (exportSceneFile(chosen)) editorUi.showToast("Exported " + chosen.filename().string());
             }
             break;
@@ -9902,7 +10127,8 @@ int main(int argc, char** argv) {
                 scene.setEnabled(camEnt, true);
                 scene.evaluateHierarchy(jobs);
             }
-            materials.syncFromScene(scene, currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
+            materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
+                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
             const CameraParams cp = scene.cameraParams(camEnt) ? *scene.cameraParams(camEnt) : CameraParams{};
             const u32 rw = std::clamp(cp.resX, 8u, 8192u);
             const u32 rh = std::clamp(cp.resY, 8u, 8192u);
@@ -9988,7 +10214,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (gpuMeshesDirty) syncGpuMeshes();
-                materials.syncFromScene(scene, currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
+                materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
+                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
                 const bool fu = scene.syncGpuInstances(scene.gpuOrigin(), jobs, cpuInstances, dirtySlots);
                 scene.collectGpuLights(gpuLights);
                 dx12.waitIdle();
@@ -10430,8 +10657,10 @@ int main(int argc, char** argv) {
             f32   pickSurfDepth = -1.0f;
             bool  hasPickWorld  = resolvePanePick(activePaneIdx, lx, ly, pw, ph, false, pk, pickWorld, pickSurfDepth);
 
+            const bool playerNavAllowed = !exePlayerMode || sceneControlHost.defaultNavigationEnabled();
+
             // Capture exact press anchor for right-drag cursor-anchored zoom!
-            if (in.rightJustPressed) {
+            if (playerNavAllowed && in.rightJustPressed) {
                 bool fromSurf = false;
                 const Vec3d anchorW = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, true, fromSurf);
                 if (fromSurf) activeCam.rememberSurfacePoint(anchorW);
@@ -10441,7 +10670,7 @@ int main(int argc, char** argv) {
             }
 
             // Middle-press captures pre-pan pose & exact pan depth; qualifying short middle-click restores it & toggles Quad-View!
-            if (in.middleJustPressed) {
+            if (playerNavAllowed && in.middleJustPressed) {
                 prePanPose      = activeCam.capturePose();
                 prePanPoseValid = true;
                 bool fromSurf = false;
@@ -10451,7 +10680,7 @@ int main(int argc, char** argv) {
                 const f64 projD = dot(anchorW - activeCam.positionWorld(), Vec3d{fwd.x, fwd.y, fwd.z});
                 panSurfaceDepth = (std::isfinite(projD) && projD > 0.05) ? projD : -1.0;
             }
-            if (in.middleClicked) {
+            if (in.middleClicked && !exePlayerMode) {
                 if (prePanPoseValid) {
                     activeCam.restorePose(prePanPose);
                     prePanPoseValid = false;
@@ -10459,7 +10688,7 @@ int main(int argc, char** argv) {
                 quadView = !quadView;
                 updatePaneRects();
                 statusBanner = quadView ? "Quad-View" : (std::string("Single-View (") + viewKindLabel(panes[activePaneIdx].cam.viewKind()) + ")");
-            } else if (splineDragToolMode != 0 && splineDragToolEntity.isValid() && scene.isAlive(splineDragToolEntity)) {
+            } else if (!exePlayerMode && splineDragToolMode != 0 && splineDragToolEntity.isValid() && scene.isAlive(splineDragToolEntity)) {
                 // Live interactive diagonal viewport drag (dx - dy)/sqrt(2) for Spline Outline (1) and Spline Bevel (2)!
                 const f64 diagPx = (static_cast<f64>(in.mouseX - splineDragToolStartX) -
                                     static_cast<f64>(in.mouseY - splineDragToolStartY)) * 0.7071067811865475;
@@ -11344,7 +11573,7 @@ int main(int argc, char** argv) {
                 }
 
                 bool captured = false;
-                if (in.leftJustPressed && !in.rightDown) {
+                if (!exePlayerMode && in.leftJustPressed && !in.rightDown) {
                     if (splineDrawActive) {
                         // Press places point & dragging before release pulls out smooth Bezier handles!
                         // Ctrl+Click an existing spline's open endpoint continues drawing from it.
@@ -11775,7 +12004,7 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                if (!captured) {
+                if (!captured && playerNavAllowed) {
                     // On fresh uncaptured left-press (not chorded with right), lock cursor-anchored orbit pivot & record press origin for Ortho marquee!
                     if (in.leftJustPressed && !in.rightDown) {
                         mainLeftPressPx = {in.mouseX, in.mouseY};
@@ -11936,7 +12165,7 @@ int main(int argc, char** argv) {
                             scene.markCameraNavigated(activeCameraEntity);
                         }
                     }
-                    if (in.rightClicked && !in.dragged && mainViewportPressOwned) {
+                    if (!exePlayerMode && in.rightClicked && !in.dragged && mainViewportPressOwned) {
                         if (splineDrawActive) {
                             if (splineDrawIsDraft && splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
                                 scene.destroyEntity(splineDrawEntity);
@@ -11998,7 +12227,7 @@ int main(int argc, char** argv) {
                     // Viewport double-click: Connected island / loop / spline chain selection!
                     // Note: On splines, click #1 places the gizmo directly on top of the clicked vertex, so check spline double-click
                     // regardless of gizmo.hoveredPart() (OP-09.09)!
-                    if (in.leftDoubleClicked && !splineDrawActive) {
+                    if (!exePlayerMode && in.leftDoubleClicked && !splineDrawActive) {
                         bool handledSplineDbl = false;
                         if (editMode != mesh_edit::EditMode::Object && activeSplineId.isValid()) {
                             if (const auto* sd = scene.splineData(activeSplineId)) {
@@ -12045,7 +12274,7 @@ int main(int argc, char** argv) {
                             performMeshSelectIsland(&activeCam, lx, ly, pw, ph, uiState.effUiScale, in.shiftDown);
                         }
                     }
-                    if (in.leftClicked && mainViewportPressOwned && gizmo.hoveredPart() == editor::GizmoPart::None) {
+                    if (!exePlayerMode && in.leftClicked && mainViewportPressOwned && gizmo.hoveredPart() == editor::GizmoPart::None) {
                         if (mainPressPickValid) {
                             pk           = mainPressPick;
                             hasPickWorld = mainPressPickHasWorld;
@@ -13665,7 +13894,7 @@ int main(int argc, char** argv) {
 
         // 4. Advance Timeline playback, step XPBD Spline Physics, poll Root .hash & External File Instances (1500ms + focus gain!), evaluate dirty hierarchy, GPU SplinePatch & CAD generators!
         const f64 nowSecForPoll = Clock::nowSeconds();
-        if (!benchmarkMode && (in.focusGained || (nowSecForPoll - lastFilePollSec) >= 1.5)) {
+        if (!benchmarkMode && !exePlayerMode && (in.focusGained || (nowSecForPoll - lastFilePollSec) >= 1.5)) {
             lastFilePollSec = nowSecForPoll;
             if (rootFileWatchValid && !currentFilePath.empty() && !in.leftDown && !in.middleDown && !in.rightDown) {
                 std::error_code wec;
@@ -13931,7 +14160,8 @@ int main(int argc, char** argv) {
             }
             if (anyPaneWantsDxr) syncDxrBlas();
         }
-        materials.syncFromScene(scene, currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path());
+        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
+                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
         scene.setSurfaceClonerMeshes(assets.canonical);
         const Vec3d rebaseFocus = panes[activePaneIdx].cam.isOrtho()
                                       ? panes[activePaneIdx].cam.targetWorld()
@@ -14071,7 +14301,7 @@ int main(int argc, char** argv) {
         auto* cmd = dx12.beginFrameCommands(frameIdx);
         renderer.readCompletedReadbacks(frameIdx);
 
-        if (!mainMin && !benchmarkMode) {
+        if (!mainMin && !benchmarkMode && !exePlayerMode) {
             if (in.mouseInside && !editorUi.wantsMouse(yogaUi) && !mainViewportPressOwned && !gizmo.isDragging()) {
                 const auto& pk = renderer.lastPick();
                 scene.setHovered(pk.hitValid ? EntityId{pk.entityRaw} : EntityId::invalid());

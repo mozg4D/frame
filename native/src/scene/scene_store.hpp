@@ -894,6 +894,7 @@ public:
     const std::vector<MaterialRecord>&     materials() const { return materials_; }
     std::vector<MaterialRecord>&           materialsMut() { ++materialRevision_; return materials_; }
     const std::vector<TextureAssetRecord>& textureAssets() const { return textureAssets_; }
+    std::vector<TextureAssetRecord>&       textureAssetsMut() { ++materialRevision_; return textureAssets_; }
     u64                                    materialRevision() const { return materialRevision_; }
     void                                   bumpMaterialRevision() { ++materialRevision_; }
     u64                                    meshPaletteRevision() const { return meshPaletteRevision_; }

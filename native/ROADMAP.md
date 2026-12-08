@@ -206,7 +206,7 @@
 
 ---
 
-## 🎯 СЛЕДУЮЩИЙ ЧАТ (`продолжай`): Этап 6.2 — Модульный автономный `Frame.exe` + `Save as EXE` (EXE Player) + Автономный `Save as HTML`
+## 🎯 СЛЕДУЮЩИЙ ЧАТ (`продолжай`): Этап 6.3 (Нативный DX12 Atomic) или Этап 4 (Движок Neira)
 
 ### ✅ Этап 6.1 (ЗАВЕРШЁН) — Унифицированный Multi-Overlay & Multi-Window Scene Control (`index.html` ↔ `Frame.exe` + AI API)
 - **Единая модель поверхностей (`FrameSceneControl` в `index.html`, `SceneControlHost` в `native/src/ui/scene_control_host.{hpp,cpp}`):**
@@ -219,20 +219,29 @@
   - `tests/scene-control-surfaces-browser.mjs` (17/17 PASS), `tests/scene-control-panel-browser.mjs`, `tests/popup-packaging.mjs`, `tests/scene-program-runtime.mjs`, `tests/scene-program-plans.mjs`, `tests/scene-program-browser.mjs` (220 checks), `tests/html-player-runtime-cpu.mjs`, `tests/html-player-dom.mjs`, `tests/html-player-package-cpu.mjs`, `tests/html-player-package.mjs`, `tests/html-player-navigation-browser.mjs`, `tests/web-sync-contract.mjs` — **100% PASS**.
   - `frame_tests.exe --suite=Wave5SceneControlAndFirstClicks`: **65 assertions, 0 failures** (4 реальные WebView2-поверхности в одном JS-реалме, оконный 1280×720 → fullscreen 1920×1080 пересчёт якорей, живое переключение `overlay ↔ window`, чистый reset/shutdown); живой `--ai-pipe` smoke-тест на `frame_native.exe` — **PASS**; пересобран автономный `Frame.exe` (`ReleaseStandalone`).
 
-### 🎯 Этап 6.2 (АКТИВНЫЙ СЛЕДУЮЩИЙ ЧАТ) — Модульный автономный `Frame.exe` + `Save as EXE` (EXE Player) + Автономный `Save as HTML`
-**Согласованные требования пользователя:**
-1. **Чистый EXE Player (без полного редактора):** экспортированный `.exe` запускается сразу в режиме плеера — 100% DX12 вьюпорт с сохранённой Perspective-камерой, навигацией, шейдингом и анимацией, без редакторских панелей/гизмо/хелперов + `sceneControlHost.setPlayerInlineMode(true)` и Stage 6.1 multi-overlay / multi-window Scene Control поверх окна (включая `F11` / `Alt+Enter` / `ctx.control.fullscreen()`).
-2. **Упаковка всех внешних зависимостей внутрь оверлея `FRMP`:** бинарный `.hash` + внешние текстуры, HDRI-окружения, связанные `File Instance` (рекурсивно с компаньонами) и `frame.player-assets`.
-3. **Модульные отрезаемые блоки в редакторе `Frame.exe` (неиспользуемое НЕ попадает в экспорт):**
-   - База `Frame.exe` (~12.5 МиБ): движок + `FRMB` (DXIL ядра, Agility SDK 621, stock-модели, встроенные текстуры, `frame.ico`).
-   - Отрезаемый редакторский блок `web-exporter` (`index.html` + `wasm/frame-core.wasm`, ~2.1 МБ gz): встроен в `Frame.exe`, чтобы `Save as HTML` работал на любой машине без репозитория; **не копируется** в экспортируемый EXE Player.
-   - Отрезаемый блок `plugin:atomic` (`plugins/index.json`, `plugins/icons.json`, `plugins/atomic/{plugin.json,icon.svg,plugin.js}`, ~2.8 МБ gz): встроен в `Frame.exe` для автономного каталога и `Save as HTML` с Atomic; встраивается в HTML/EXE экспорт **только если сцена реально использует `atomic`**.
-4. **Чистый PE Overlay `FRMP` + фикс Agility-кэша на Win10:**
-   - При `Save as EXE` (`EXE player (.exe)` в меню Save `editor_ui.cpp` + `io.export` / `main.cpp` + `extra_io.{hpp,cpp}`) `Frame.exe` клонирует только чистую базу PE (до отрезаемых редакторских блоков/оверлеев) и дописывает `FRMP` payload + фиксированный footer (magic, offsets, sizes, checksum).
-   - Обновить `relaunchFromAgilityCacheIfNeeded` (`embedded_bundle.cpp`): на Win10 кэшировать в `%LOCALAPPDATA%\Frame\runtime_621_<hash>\Frame.exe` **только чистую базу PE (без сцены)** и передавать `--player-payload="<orig.exe>"`, чтобы разные плееры не конфликтовали и не копировали тяжёлые сцены.
-5. **Верификация Этапа 6.2:** end-to-end тест экспорта реального `.exe` (включая сцену с внешними ресурсами и multi-overlay Scene Control → запуск экспортированного `.exe`, проверка Player Mode без редактора, скриншот/проверка оверлеев и отсутствия лишних блоков по размеру) + тест автономного экспорта `.html` из отдельно скопированного `Frame.exe` (с Atomic и без Atomic) + пересборка `Frame.exe` + коммит и пуш.
+### ✅ Этап 6.2 (ЗАВЕРШЁН) — Модульный автономный `Frame.exe` + `Save as EXE` (EXE Player) + Автономный `Save as HTML`
+- **Модульный PE-контейнер `FRMP0001` (100% WASM-чистый C++23, `native/src/io/player_overlay.{hpp,cpp}`, `native/cmake/pack_bundle.py`, `native/CMakeLists.txt`):**
+  - Единый автономный `Frame.exe` (`ReleaseStandalone`, **19.18 МБ**) состоит из чистой базы PE (**14.11 МБ**: движок + `FRMB` RCDATA с DXIL-шейдерами, Agility SDK 621, stock-моделями `models/*.hash`, встроенными текстурами `textures/*` и `frame.ico`) + отрезаемого редакторского PE-оверлея `FRMP0001` (**5.07 МБ**, флаги `0x6`):
+    - блок `web-exporter` (**2.19 МБ** gz: `index.html` + `wasm/frame-core.wasm`) — обеспечивает полностью автономный `Save as HTML` без репозитория, **никогда не копируется** в EXE Player;
+    - блок `plugin:atomic` (**2.88 МБ** gz: `plugins/index.json`, `plugins/icons.json`, `plugins/atomic/{plugin.json,icon.svg,plugin.js}`) — обеспечивает автономный каталог плагинов и условное встраивание в HTML/EXE Player **только когда сцена реально использует `atomic`** (с verbatim-копированием без пережатия в EXE Player).
+- **Чистый EXE Player (`Save as EXE`, `EXE player (.exe)` в меню Save, `io.export` / `scene.export`, `main.cpp`, `scene_control_host.{hpp,cpp}`, `material_system.{hpp,cpp}`):**
+  - При экспорте `.exe` клонируется только чистая база PE `[0 .. basePeSize)` и дописывается блок `player` (`manifest.json`, бинарный `scene.hash` с сохранённой Perspective-камерой/шейдингом/анимацией/Scene Control, рекурсивно упакованные внешние текстуры, HDRI-окружения, связанные `File Instance` вместе с `.mtl`/`.bin`/текстурами/вложенными `.hash` и ресурсы `frame.player-assets`) + опциональный `plugin:atomic` (только если используется).
+  - Экспортированный `.exe` запускается напрямую в **Player Mode**: 100% полноэкранный DX12-вьюпорт без панелей редактора, гизмо, хелперов, выделения/ховера и редакторских шорткатов; Perspective-навигация (с поддержкой `defaultNavigation`), воспроизведение анимации (`Space`), `F11` / `Alt+Enter` / `ctx.control.fullscreen()`, `sceneControlHost.setPlayerInlineMode(true)`, Stage 6.1 multi-overlay/multi-window Scene Control и виртуальный хост `https://frame-assets.local/*` (`ctx.core.resourceURL(...)`).
+  - Исправлен кросс-поточный Win32 deadlock при создании/закрытии owned WebView2-оверлеев (`PM_NOREMOVE | PM_QS_SENDMESSAGE` в `SceneControlHost::{pump, shutdown}` + `ownerHwnd = nullptr` в headless `--ai-pipe`).
+- **Автономный `Save as HTML` (`extra_io.{hpp,cpp}`):**
+  - Фолбэк на встроенные ассеты `FRMB`/`FRMP` (`index.html`, `wasm/frame-core.wasm`, `models/*`, `textures/*`, `plugins/atomic/*`) при отсутствии репозитория на диске; условная упаковка Atomic только при реальном использовании (с распаковкой `__frameHashOpaqueAuthoring`); исправлена нормализация Windows-разделителей `\` → `/` в ключах HTML-манифеста.
+- **Win10 Agility Cache (`embedded_bundle.{hpp,cpp}`):**
+  - `prepareCleanAgilityCachedExe` / `relaunchFromAgilityCacheIfNeeded` кэширует в `%LOCALAPPDATA%\Frame\runtime_621_<hash>\Frame.exe` **только чистую базу PE (без FRMP-оверлея)** и пробрасывает `--player-payload="<orig.exe>"`, исключая дублирование сцен и конфликты между разными плеерами.
+- **Верификация Этапа 6.2:**
+  - Полный прогон `frame_tests.exe`: **46 suites, 744 559 assertions, 0 failures** (включая `Stage62ModularExeAndHtmlPlayer` **34/34**, `Wave6Cat1To3Parity` **81/81**, `Wave5SceneControlAndFirstClicks` **65/65**); CPU-only `frame_core_tests.exe --suite=Stage62ModularExeAndHtmlPlayer` (**31/31**); `node tests/web-sync-contract.mjs` (`pass: true`); WASM-clean аудит (**0** новых Win32/DX12 инклюдов).
+  - Живой E2E на **изолированной копии `Frame.exe` вне репозитория** (`ReleaseStandalone`, **19.18 МБ**):
+    - автономное обнаружение `atomic` из `plugin:atomic` (`plugins.list`);
+    - автономный экспорт `plain.html` (**7.26 МБ**, без Atomic) и `atomic.html` (**12.49 МБ**, с Atomic);
+    - экспорт `regular_player.exe` (**14.11 МБ**, `-5.07 МБ` к редактору, `flags=0x1`, только блок `player`: внешняя текстура `checker.png`, связанный `File Instance` `pillar.obj`+`pillar.mtl`+`wood.png`, `frame.player-assets` `hud_config.json`, multi-overlay Scene Control) и `atomic_player.exe` (**16.99 МБ**, `-2.18 МБ` к редактору, `flags=0x5`, без `web-exporter`, verbatim `plugin:atomic`);
+    - после полного удаления исходной папки проекта: прямой запуск `regular_player.exe` подтвердил `player.active=true`, загрузку всех 3 объектов + текстур/OBJ, монтирование обоих Stage 6.1 оверлеев (`hud-top`, `hud-bottom`), загрузку упакованного ресурса через `https://frame-assets.local/assets/hud_config.json` (`ASSET-FETCH-OK`), переключение `fullscreen`, чистый DX12 скриншот без редакторского UI;
+    - проверен путь Win10 Agility-кэша: запуск очищенной базы PE (`clean_base_pe.exe`, без оверлея) с `--player-payload=regular_player.exe` воспроизвёл идентичный Player Mode, сцену, оверлеи и ресурсы.
 
-### Этап 6.3 (далее после 6.2, если нужно) — Нативный DX12 Atomic в `Frame.exe` / `EXE Player`
+### 🎯 Этап 6.3 (далее, если нужно) — Нативный DX12 Atomic в `Frame.exe` / `EXE Player`
 - Порт ~1 387 строк `plugins/atomic/plugin.js` (NEP4 + ZBL compute, списки соседей, интегратор, импосторы атомов/связей, GPU-редукция габаритов) на DX12/Slang с переиспользованием единых бинарных весов **NEP89-1** (~2.7 МБ, без дублирования) и условным включением блока `plugin:atomic:native` в EXE Player только когда сцена использует Atomic.
 
 ---

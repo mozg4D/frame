@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -78,6 +79,14 @@ public:
 
     // Sets whether mode:"auto" defaults to inline overlays (EXE Player) or popup window (Editor).
     void setPlayerInlineMode(bool inlineMode);
+
+    // Sets directories served via https://frame-assets.local/<path> for ctx.core.resourceURL(path)
+    // (primary = extracted FRMP files/assets/ or scene dir, fallback = embedded FRMB assets dir).
+    void setPlayerAssetsRoot(const std::filesystem::path& assetsDir,
+                             const std::filesystem::path& fallbackDir = {});
+
+    // Returns false when a mounted inline overlay has claimed defaultNavigation: false.
+    bool defaultNavigationEnabled() const { return defaultNavigation_.load(std::memory_order_acquire); }
 
     // Registers main-thread fullscreen query/toggle callback used when JS calls ctx.control.fullscreen().
     void setFullscreenHandler(std::function<bool(std::optional<bool>)> handler);
@@ -156,6 +165,7 @@ private:
     std::atomic<u32>  panelCount_{0u};
     std::atomic<u64>  nextCmdId_{1ull};
     std::atomic<bool> playerInlineMode_{false};
+    std::atomic<bool> defaultNavigation_{true};
 
     std::thread       staThread_;
     std::atomic<HWND> hwnd_{nullptr};
@@ -165,6 +175,8 @@ private:
     HostViewportMetrics                      viewportMetrics_{};
     bool                                     hasViewportMetrics_ = false;
     std::function<bool(std::optional<bool>)> fullscreenHandler_;
+    std::filesystem::path                    playerAssetsDir_;
+    std::filesystem::path                    playerFallbackAssetsDir_;
 
     mutable std::mutex          stateMutex_;
     std::string                 lastError_;

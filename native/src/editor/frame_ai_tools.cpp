@@ -18,6 +18,7 @@
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -3436,7 +3437,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.export", "Export scene to format (hash/stl/obj/glb/gltf/ply/vtk/3mf/step/svg/dxf/html), returning transfer handle/data",
+        {"scene.export", "Export scene to format (hash/stl/obj/glb/gltf/ply/vtk/3mf/step/svg/dxf/html/exe), returning transfer handle/data",
          {{"includeData", ArgType::Bool, false}, {"format", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false}}},
         [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
@@ -3494,9 +3495,33 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     state->viewport.getActive(cam, vw, vh);
                     camPtr = &cam;
                 }
+                const std::filesystem::path baseDir = state->currentFilePath.empty()
+                                                          ? std::filesystem::path{}
+                                                          : pathFromUtf8(state->currentFilePath).parent_path();
                 std::string htmlErr;
-                ok = io::exportSceneToHtmlPlayerBytes(scene, ms, bytes, exportTitle, camPtr, &htmlErr);
+                ok = io::exportSceneToHtmlPlayerBytes(scene, ms, bytes, exportTitle, camPtr, baseDir, &htmlErr);
                 if (!ok && !htmlErr.empty()) return {false, htmlErr};
+            } else if (fmt == "exe") {
+                std::string exportTitle = "Frame Scene";
+                if (const auto* reqName = CommandBus::getArg<std::string>(args, "name"); reqName && !reqName->empty()) {
+                    exportTitle = *reqName;
+                }
+                ViewportCamera cam = state->activeViewCam;
+                const ViewportCamera* camPtr = nullptr;
+                if (scene.savedHashCamera().empty() && state->viewport.getActive) {
+                    u32 vw = state->activeViewW, vh = state->activeViewH;
+                    state->viewport.getActive(cam, vw, vh);
+                    camPtr = &cam;
+                }
+                io::ExePlayerExportOptions exeOpts{};
+                exeOpts.title             = exportTitle;
+                exeOpts.perspectiveCamera = camPtr;
+                if (!state->currentFilePath.empty()) {
+                    exeOpts.sceneBaseDir = pathFromUtf8(state->currentFilePath).parent_path();
+                }
+                std::string exeErr;
+                ok = io::exportSceneToExePlayerBytes(scene, ms, bytes, exeOpts, &exeErr);
+                if (!ok && !exeErr.empty()) return {false, exeErr};
             }
             else return {false, "Unsupported export format: " + fmt};
 

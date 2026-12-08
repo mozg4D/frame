@@ -12042,6 +12042,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 openMenu(lastSaveBtnRect_.x, lastSaveBtnRect_.w, "save-formats", {
                     std::move(saveAsItem),
                     {"HTML player (.html)",    EditorHostEvent::ExportHtml},
+                    {"EXE player (.exe)",      EditorHostEvent::ExportExe},
                     {"Save incremental (+1)",  EditorHostEvent::SaveIncremental},
                     {"STL mesh (.stl)",        EditorHostEvent::ExportStl},
                     {"glTF binary (.glb)",     EditorHostEvent::ExportGlb},

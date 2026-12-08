@@ -96,18 +96,108 @@ void ensureIndexLocked() {
     gBundle.bundleTag = hexBuf;
 }
 
-std::filesystem::path getFrameRuntimeCacheDir() {
-    std::wstring tag = gBundle.bundleTag.empty() ? L"runtime_621" : gBundle.bundleTag;
+std::filesystem::path getFrameAppCacheRootImpl() {
     wchar_t buf[MAX_PATH]{};
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     if (n > 0u && n < MAX_PATH) {
-        return std::filesystem::path(buf) / L"Frame" / tag;
+        return std::filesystem::path(buf) / L"Frame";
     }
     const DWORD tn = GetTempPathW(MAX_PATH, buf);
     if (tn > 0u && tn < MAX_PATH) {
-        return std::filesystem::path(buf) / L"Frame" / tag;
+        return std::filesystem::path(buf) / L"Frame";
     }
-    return std::filesystem::temp_directory_path() / L"Frame" / tag;
+    return std::filesystem::temp_directory_path() / L"Frame";
+}
+
+std::filesystem::path getFrameRuntimeCacheDir() {
+    std::wstring tag = gBundle.bundleTag.empty() ? L"runtime_621" : gBundle.bundleTag;
+    return getFrameAppCacheRootImpl() / tag;
+}
+
+bool detectCleanBasePeWithoutFrmp(const std::filesystem::path& exePath, u64& outBaseSize, bool& outHasOverlay) {
+    outBaseSize   = 0u;
+    outHasOverlay = false;
+    std::ifstream f(exePath, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    const auto szPos = f.tellg();
+    if (szPos <= 0) return false;
+    const u64 fileSize = static_cast<u64>(szPos);
+    outBaseSize = fileSize;
+    if (fileSize < 64u) return true;
+
+    u8 footer[64]{};
+    f.seekg(static_cast<std::streamoff>(fileSize - 64u), std::ios::beg);
+    f.read(reinterpret_cast<char*>(footer), 64);
+    if (!f.good() || std::memcmp(footer, "FRMP0001", 8u) != 0) {
+        return true;
+    }
+    u64 basePeSize = 0u, overlaySize = 0u, dirOffset = 0u, dirSize = 0u, dirChecksum = 0u;
+    u32 footerVer = 0u;
+    std::memcpy(&basePeSize,  footer + 8u,  8u);
+    std::memcpy(&overlaySize, footer + 16u, 8u);
+    std::memcpy(&dirOffset,   footer + 24u, 8u);
+    std::memcpy(&dirSize,     footer + 32u, 8u);
+    std::memcpy(&footerVer,   footer + 44u, 4u);
+    std::memcpy(&dirChecksum, footer + 56u, 8u);
+
+    if (footerVer != 1u || basePeSize == 0u || basePeSize > fileSize ||
+        overlaySize > fileSize || basePeSize + overlaySize != fileSize ||
+        overlaySize < 64u || dirSize < 24u || dirSize > 16ull * 1024ull * 1024ull ||
+        dirOffset > overlaySize - 64u || dirOffset + dirSize + 64u != overlaySize) {
+        return true;
+    }
+    std::vector<u8> dirBuf(static_cast<size_t>(dirSize));
+    f.seekg(static_cast<std::streamoff>(basePeSize + dirOffset), std::ios::beg);
+    f.read(reinterpret_cast<char*>(dirBuf.data()), static_cast<std::streamsize>(dirSize));
+    if (!f.good() || fnv1a64(dirBuf.data(), dirBuf.size()) != dirChecksum) {
+        return true;
+    }
+    outBaseSize   = basePeSize;
+    outHasOverlay = true;
+    return true;
+}
+
+bool copyPrefixBytesAtomically(const std::filesystem::path& srcPath, u64 byteCount, const std::filesystem::path& dstPath) {
+    std::ifstream in(srcPath, std::ios::binary);
+    if (!in.is_open()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(dstPath.parent_path(), ec);
+    std::filesystem::path tmpPath = dstPath;
+    tmpPath += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        std::vector<u8> buf(64u * 1024u);
+        u64 rem = byteCount;
+        while (rem > 0u) {
+            const size_t chunk = static_cast<size_t>(std::min<u64>(rem, buf.size()));
+            in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk));
+            if (!in.good()) {
+                out.close();
+                std::filesystem::remove(tmpPath, ec);
+                return false;
+            }
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(chunk));
+            if (!out.good()) {
+                out.close();
+                std::filesystem::remove(tmpPath, ec);
+                return false;
+            }
+            rem -= chunk;
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(tmpPath, ec);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::filesystem::remove(tmpPath, ec);
+        const auto existSz = std::filesystem::file_size(dstPath, ec);
+        return (!ec && existSz == static_cast<uintmax_t>(byteCount));
+    }
+    return true;
 }
 
 bool extractEntryIfNeeded(const std::string& key, const BundleEntry& ent, const u8* base, const std::filesystem::path& dstPath) {
@@ -209,6 +299,59 @@ std::filesystem::path ensureEmbeddedAgilitySdk(const std::filesystem::path& exeD
     return coreOk ? d3dDir : std::filesystem::path{};
 }
 
+bool prepareCleanAgilityCachedExe(const std::filesystem::path& exePath,
+                                  const std::filesystem::path& runtimeRoot,
+                                  std::filesystem::path& outCachedExe,
+                                  bool& outHasOverlay) {
+    outCachedExe.clear();
+    outHasOverlay = false;
+    u64 cleanPeBytes = 0u;
+    if (!detectCleanBasePeWithoutFrmp(exePath, cleanPeBytes, outHasOverlay) || cleanPeBytes == 0u) {
+        return false;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path cachedExe = runtimeRoot / L"Frame.exe";
+    if (std::filesystem::exists(cachedExe, ec) && !ec) {
+        const auto dstSz = std::filesystem::file_size(cachedExe, ec);
+        if (!ec && dstSz == static_cast<uintmax_t>(cleanPeBytes)) {
+            // If exePath has no overlay and mtime differs (e.g. local rebuild with identical size), refresh it.
+            if (outHasOverlay) {
+                outCachedExe = cachedExe;
+                return true;
+            }
+            const auto srcTm = std::filesystem::last_write_time(exePath, ec);
+            const auto dstTm = std::filesystem::last_write_time(cachedExe, ec);
+            if (!ec && srcTm == dstTm) {
+                outCachedExe = cachedExe;
+                return true;
+            }
+        }
+    }
+
+    if (copyPrefixBytesAtomically(exePath, cleanPeBytes, cachedExe)) {
+        if (!outHasOverlay) {
+            const auto srcTm = std::filesystem::last_write_time(exePath, ec);
+            if (!ec) std::filesystem::last_write_time(cachedExe, srcTm, ec);
+        }
+        outCachedExe = cachedExe;
+        return true;
+    }
+
+    // Fallback if Frame.exe is locked by another running instance of a different base size
+    const std::filesystem::path altExe = runtimeRoot / (L"Frame_" + std::to_wstring(cleanPeBytes) + L".exe");
+    if (std::filesystem::exists(altExe, ec) && !ec &&
+        std::filesystem::file_size(altExe, ec) == static_cast<uintmax_t>(cleanPeBytes) && !ec) {
+        outCachedExe = altExe;
+        return true;
+    }
+    if (copyPrefixBytesAtomically(exePath, cleanPeBytes, altExe)) {
+        outCachedExe = altExe;
+        return true;
+    }
+    return false;
+}
+
 bool relaunchFromAgilityCacheIfNeeded(const std::filesystem::path& exePath,
                                       const std::filesystem::path& agilitySdkDir,
                                       int& outExitCode) {
@@ -227,56 +370,10 @@ bool relaunchFromAgilityCacheIfNeeded(const std::filesystem::path& exePath,
         return false; // Already running from the Agility cache directory (avoid recursion)
     }
 
-    const std::filesystem::path cachedExe = runtimeRoot / L"Frame.exe";
-    bool needCopy = true;
-    if (std::filesystem::exists(cachedExe, ec) && !ec) {
-        const auto srcSz = std::filesystem::file_size(exePath, ec);
-        const auto dstSz = std::filesystem::file_size(cachedExe, ec);
-        const auto srcTm = std::filesystem::last_write_time(exePath, ec);
-        const auto dstTm = std::filesystem::last_write_time(cachedExe, ec);
-        if (!ec && srcSz == dstSz && srcTm == dstTm) {
-            needCopy = false;
-        }
-    }
-    if (needCopy) {
-        if (!CopyFileW(exePath.c_str(), cachedExe.c_str(), FALSE)) {
-            // If cachedExe is locked by another running Frame instance, use a size-stamped copy
-            const auto srcSz = std::filesystem::file_size(exePath, ec);
-            const std::filesystem::path altExe = runtimeRoot / (L"Frame_" + std::to_wstring(srcSz) + L".exe");
-            if (!std::filesystem::exists(altExe, ec) && !CopyFileW(exePath.c_str(), altExe.c_str(), FALSE)) {
-                return false;
-            }
-            // Launch altExe below
-            std::wstring rawCmd = GetCommandLineW();
-            std::wstring tail;
-            if (!rawCmd.empty()) {
-                size_t p = 0;
-                if (rawCmd[0] == L'"') {
-                    const size_t q = rawCmd.find(L'"', 1);
-                    p = (q == std::wstring::npos) ? rawCmd.size() : q + 1;
-                } else {
-                    while (p < rawCmd.size() && rawCmd[p] != L' ' && rawCmd[p] != L'\t') ++p;
-                }
-                tail = rawCmd.substr(p);
-            }
-            std::wstring cmdLine = L"\"" + altExe.wstring() + L"\"" + tail;
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            PROCESS_INFORMATION pi{};
-            if (!CreateProcessW(altExe.c_str(), cmdLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-                return false;
-            }
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            DWORD code = 0;
-            GetExitCodeProcess(pi.hProcess, &code);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            outExitCode = static_cast<int>(code);
-            return true;
-        }
-        // Preserve timestamp so subsequent runs skip CopyFileW cleanly
-        const auto srcTm = std::filesystem::last_write_time(exePath, ec);
-        if (!ec) std::filesystem::last_write_time(cachedExe, srcTm, ec);
+    std::filesystem::path cachedExe;
+    bool hasOverlay = false;
+    if (!prepareCleanAgilityCachedExe(exePath, runtimeRoot, cachedExe, hasOverlay)) {
+        return false;
     }
 
     // Extract original command-line arguments after argv[0]
@@ -292,7 +389,15 @@ bool relaunchFromAgilityCacheIfNeeded(const std::filesystem::path& exePath,
         }
         tail = rawCmd.substr(p);
     }
-    std::wstring cmdLine = L"\"" + cachedExe.wstring() + L"\"" + tail;
+    const bool origHasArgs = tail.find_first_not_of(L" \t") != std::wstring::npos;
+
+    // Forward original executable path as --player-payload so the cached base PE reads FRMP
+    // (either EXE Player scene/assets or editor detachable blocks) without duplicating heavy payloads!
+    std::wstring payloadArg;
+    if (hasOverlay && tail.find(L"--player-payload=") == std::wstring::npos) {
+        payloadArg = L" --player-payload=\"" + exePath.wstring() + L"\"";
+    }
+    std::wstring cmdLine = L"\"" + cachedExe.wstring() + L"\"" + payloadArg + tail;
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -301,8 +406,7 @@ bool relaunchFromAgilityCacheIfNeeded(const std::filesystem::path& exePath,
         return false;
     }
     // Wait for child process when invoked with CLI flags (headless/pipe/screenshot), or return immediately on GUI double-click!
-    const bool hasArgs = tail.find_first_not_of(L" \t") != std::wstring::npos;
-    if (hasArgs) {
+    if (origHasArgs) {
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 0;
         GetExitCodeProcess(pi.hProcess, &code);
@@ -313,6 +417,10 @@ bool relaunchFromAgilityCacheIfNeeded(const std::filesystem::path& exePath,
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
+}
+
+std::filesystem::path getFrameAppCacheRoot() {
+    return getFrameAppCacheRootImpl();
 }
 
 std::filesystem::path ensureEmbeddedAssets(const std::filesystem::path& exeDir) {

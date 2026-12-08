@@ -24,6 +24,7 @@
 #include "geometry/uv_tools.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/dx12_context.hpp"
+#include "gpu/embedded_bundle.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/streamline_bridge.hpp"
@@ -36,6 +37,7 @@
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/dxr_accel.hpp"
@@ -7793,8 +7795,10 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
             hovSave.mouseY = 16.0f;
             pumpUi(1440u, 860u, 1.0f, hovSave);
             CHECK(editorUi.isMenuOpen() && editorUi.menuOwner() == "save-formats" &&
-                      editorUi.contextMenuItems().size() == 8u,
-                  "W6.1 OP-02.05 hovering Save button opens exact 8-format Save menu");
+                      editorUi.contextMenuItems().size() == 9u &&
+                      editorUi.contextMenuItems()[1].label == "HTML player (.html)" &&
+                      editorUi.contextMenuItems()[2].label == "EXE player (.exe)",
+                  "W6.1 OP-02.05 hovering Save button opens exact 9-format Save menu (incl. EXE player)");
         }
     }
 #endif
@@ -11958,6 +11962,454 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
     std::printf("  Wave 6.6 (Cat 15-17) parity verified\n");
 }
 
+static void testStage62ModularExeAndHtmlPlayer(JobSystem& jobs,
+                                               const std::filesystem::path& exeDir,
+                                               const std::filesystem::path& repoRoot) {
+    (void)exeDir;
+    std::printf("[Test] Stage 6.2: Modular FRMP PE Overlay, EXE Player Export, Win10 Agility Cache & Autonomous HTML Player ...\n");
+    std::error_code ec;
+    const auto tmpRoot = std::filesystem::temp_directory_path(ec) / "frame_stage62_test";
+    std::filesystem::remove_all(tmpRoot, ec);
+    std::filesystem::create_directories(tmpRoot, ec);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() { std::error_code e; std::filesystem::remove_all(dir, e); }
+    } cleanup{tmpRoot};
+
+    auto writeTextFile = [](const std::filesystem::path& p, std::string_view txt) {
+        std::error_code e;
+        std::filesystem::create_directories(p.parent_path(), e);
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+    };
+    auto readFileVec = [](const std::filesystem::path& p, std::vector<u8>& out) -> bool {
+        out.clear();
+        std::ifstream f(p, std::ios::binary | std::ios::ate);
+        if (!f.is_open()) return false;
+        const auto sz = f.tellg();
+        if (sz < 0) return false;
+        out.resize(static_cast<size_t>(sz));
+        f.seekg(0, std::ios::beg);
+        if (sz > 0) f.read(reinterpret_cast<char*>(out.data()), sz);
+        return f.good();
+    };
+
+    // 1. Build a synthetic host executable carrying detachable `web-exporter` + `plugin:atomic` FRMP overlay blocks
+    const auto synthBase = tmpRoot / "synth_base.exe";
+    const auto synthHost = tmpRoot / "synth_host.exe";
+    std::vector<u8> baseBytes(4096u, 0x5Au);
+    for (size_t i = 0; i < baseBytes.size(); ++i) baseBytes[i] = static_cast<u8>((i * 131u + 17u) & 0xFFu);
+    {
+        std::ofstream bf(synthBase, std::ios::binary | std::ios::trunc);
+        bf.write(reinterpret_cast<const char*>(baseBytes.data()), static_cast<std::streamsize>(baseBytes.size()));
+    }
+
+    const std::string fakeHtml =
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"frame-version\" content=\"6.2\">"
+        "<link rel=\"icon\" href=\"frame-icon.svg\"></head><body><script>window.__frame=1;</script></body></html>";
+    const std::string fakeWasm = "\0asm\x01\0\0\0FRAME_TEST_WASM_PAYLOAD";
+    const std::string fakeAtomicJson = R"({"id":"atomic","name":"Atomic","module":"plugin.js","icon":"icon.svg","objects":[{"type":"atomic","name":"Atomic","fields":{}}]})";
+    const std::string fakeAtomicIcon = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"></svg>";
+    const std::string fakeAtomicJs(24000u, 'A');
+
+    io::OverlayWriteBlock webBlk{};
+    webBlk.name       = "web-exporter";
+    webBlk.blockFlags = io::kBlockFlagDetachableEditor;
+    webBlk.entries.push_back({"index.html", std::vector<u8>(fakeHtml.begin(), fakeHtml.end()), true});
+    webBlk.entries.push_back({"wasm/frame-core.wasm", std::vector<u8>(fakeWasm.begin(), fakeWasm.end()), true});
+
+    io::OverlayWriteBlock atomicBlk{};
+    atomicBlk.name       = "plugin:atomic";
+    atomicBlk.blockFlags = io::kBlockFlagPlugin;
+    const std::string idxJson = "[\"atomic/plugin.json\"]\n";
+    const std::string icoJson = "[{\"id\":\"atomic\",\"name\":\"Atomic\",\"icon\":\"atomic/icon.svg\"}]\n";
+    atomicBlk.entries.push_back({"plugins/index.json", std::vector<u8>(idxJson.begin(), idxJson.end()), true});
+    atomicBlk.entries.push_back({"plugins/icons.json", std::vector<u8>(icoJson.begin(), icoJson.end()), true});
+    atomicBlk.entries.push_back({"plugins/atomic/plugin.json", std::vector<u8>(fakeAtomicJson.begin(), fakeAtomicJson.end()), true});
+    atomicBlk.entries.push_back({"plugins/atomic/icon.svg", std::vector<u8>(fakeAtomicIcon.begin(), fakeAtomicIcon.end()), true});
+    atomicBlk.entries.push_back({"plugins/atomic/plugin.js", std::vector<u8>(fakeAtomicJs.begin(), fakeAtomicJs.end()), true});
+
+    std::vector<io::OverlayWriteBlock> hostBlocks = {webBlk, atomicBlk};
+    std::string ovErr;
+    CHECK(io::writeExecutableWithOverlay(synthBase, synthHost,
+                                         io::kOverlayFlagHasWebExporter | io::kOverlayFlagHasPluginAtomic,
+                                         hostBlocks, {}, &ovErr),
+          "S6.2 writeExecutableWithOverlay attaches detachable web-exporter + plugin:atomic");
+
+    io::OverlayInfo hostInfo{};
+    CHECK(io::inspectPlayerOverlay(synthHost, hostInfo, true, &ovErr) &&
+          hostInfo.valid && !hostInfo.isPlayerMode() &&
+          hostInfo.basePeSize == baseBytes.size() &&
+          hostInfo.hasBlock("web-exporter") && hostInfo.hasBlock("plugin:atomic"),
+          "S6.2 inspectPlayerOverlay verifies full checksum, basePeSize, and modular editor blocks");
+
+    // Corrupting 1 byte inside the overlay must fail full checksum verification
+    {
+        const auto corruptExe = tmpRoot / "corrupt.exe";
+        std::filesystem::copy_file(synthHost, corruptExe, std::filesystem::copy_options::overwrite_existing, ec);
+        {
+            std::fstream cf(corruptExe, std::ios::binary | std::ios::in | std::ios::out);
+            cf.seekp(static_cast<std::streamoff>(baseBytes.size() + 4u));
+            char b = 0;
+            cf.read(&b, 1);
+            cf.seekp(static_cast<std::streamoff>(baseBytes.size() + 4u));
+            b ^= 0x01;
+            cf.write(&b, 1);
+        }
+        io::OverlayInfo badInfo{};
+        std::string badErr;
+        CHECK(!io::inspectPlayerOverlay(corruptExe, badInfo, true, &badErr) && !badErr.empty(),
+              "S6.2 tampered FRMP payload fails full checksum check");
+    }
+
+    // copyCleanBasePeFile must strip all detachable blocks back to exact baseBytes
+    {
+        const auto stripped = tmpRoot / "stripped.exe";
+        u64 copied = 0u;
+        CHECK(io::copyCleanBasePeFile(synthHost, stripped, &copied, &ovErr) && copied == baseBytes.size(),
+              "S6.2 copyCleanBasePeFile strips overlay to exact basePeSize");
+        std::vector<u8> gotBase;
+        CHECK(readFileVec(stripped, gotBase) && gotBase == baseBytes,
+              "S6.2 stripped base PE bytes are bit-exact");
+    }
+
+    // 2. Build a rich test scene with external texture, HDRI/env image, linked File Instances (.obj+.mtl + nested .hash->.stl), and frame.player-assets
+    const auto sceneDir = tmpRoot / "project_src";
+    std::filesystem::create_directories(sceneDir / "textures", ec);
+    std::filesystem::create_directories(sceneDir / "env", ec);
+    std::filesystem::create_directories(sceneDir / "parts", ec);
+    std::filesystem::create_directories(sceneDir / "data", ec);
+
+    std::vector<u8> tinyPng;
+    CHECK(hash::decodeBase64Url("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII=", tinyPng),
+          "S6.2 decode 1x1 PNG fixture");
+    {
+        std::ofstream tf(sceneDir / "textures" / "ext_albedo.png", std::ios::binary);
+        tf.write(reinterpret_cast<const char*>(tinyPng.data()), static_cast<std::streamsize>(tinyPng.size()));
+        std::ofstream ef(sceneDir / "env" / "studio_bg.png", std::ios::binary);
+        ef.write(reinterpret_cast<const char*>(tinyPng.data()), static_cast<std::streamsize>(tinyPng.size()));
+        std::ofstream wf(sceneDir / "parts" / "widget_tex.png", std::ios::binary);
+        wf.write(reinterpret_cast<const char*>(tinyPng.data()), static_cast<std::streamsize>(tinyPng.size()));
+    }
+    writeTextFile(sceneDir / "data" / "lookup.json", "{\"gain\":42,\"tag\":\"stage62\"}");
+    writeTextFile(sceneDir / "parts" / "widget.mtl",
+                  "newmtl WidgetMat\nKd 0.8 0.2 0.2\nmap_Kd widget_tex.png\n");
+    writeTextFile(sceneDir / "parts" / "widget.obj",
+                  "mtllib widget.mtl\nusemtl WidgetMat\nv 0 0 0\nv 1000 0 0\nv 0 1000 0\nf 1 2 3\n");
+    // Child STL + nested .hash referencing child STL
+    {
+        SceneStore stlSc;
+        std::vector<CanonicalMesh> stlMs;
+        CanonicalMesh cm = primitives::makeCube(0.5f, 0.5f, 0.5f);
+        stlMs.push_back(cm);
+        EntityCreateDesc d{};
+        d.name = "ChildCube";
+        d.kind = EntityKind::Mesh;
+        d.meshIndex = 0u;
+        d.localSphere = cm.sphere;
+        stlSc.createEntity(d);
+        stlSc.evaluateHierarchy(jobs);
+        CHECK(io::saveStlFile(sceneDir / "parts" / "child_part.stl", stlSc, stlMs, 1000.0), "S6.2 write child STL");
+
+        SceneStore nestedSc;
+        std::vector<CanonicalMesh> nestedMs;
+        EntityCreateDesc nd{};
+        nd.name = "NestedStlLink";
+        nd.kind = EntityKind::Instance;
+        nd.instanceParams.externalFile = "child_part.stl";
+        nestedSc.createEntity(nd);
+        nestedSc.evaluateHierarchy(jobs);
+        std::vector<u8> nestedHash;
+        CHECK(hash::exportSceneToHash(nestedSc, nestedMs, nestedHash, 1000.0, true, nullptr), "S6.2 encode nested .hash");
+        std::ofstream nf(sceneDir / "parts" / "nested_sub.hash", std::ios::binary);
+        nf.write(reinterpret_cast<const char*>(nestedHash.data()), static_cast<std::streamsize>(nestedHash.size()));
+    }
+
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes;
+    CanonicalMesh box = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    meshes.push_back(box);
+
+    TextureAssetRecord extTex{};
+    extTex.uid  = sc.allocateFreshGuid();
+    extTex.path = "textures/ext_albedo.png";
+    const u32 texIdx = sc.addTextureAsset(std::move(extTex));
+    MaterialRecord mat{};
+    mat.uid = sc.allocateFreshGuid();
+    mat.name = "ExtMat";
+    mat.mapAssets[kMapColor] = texIdx;
+    mat.mapGuids[kMapColor]  = sc.textureAssets()[texIdx].uid;
+    const u32 matIdx = sc.addMaterial(std::move(mat));
+
+    EntityCreateDesc boxDesc{};
+    boxDesc.name        = "HeroBox";
+    boxDesc.kind        = EntityKind::Mesh;
+    boxDesc.meshIndex   = 0u;
+    boxDesc.localSphere = box.sphere;
+    boxDesc.materialId  = matIdx;
+    sc.createEntity(boxDesc);
+
+    EntityCreateDesc camDesc{};
+    camDesc.name = "MainCam";
+    camDesc.kind = EntityKind::Camera;
+    camDesc.cameraParams.environment  = "image";
+    camDesc.cameraParams.envImagePath = "env/studio_bg.png";
+    sc.createEntity(camDesc);
+
+    EntityCreateDesc objLinkDesc{};
+    objLinkDesc.name = "LinkedObj";
+    objLinkDesc.kind = EntityKind::Instance;
+    objLinkDesc.instanceParams.externalFile = "parts/widget.obj";
+    sc.createEntity(objLinkDesc);
+
+    EntityCreateDesc hashLinkDesc{};
+    hashLinkDesc.name = "LinkedNestedHash";
+    hashLinkDesc.kind = EntityKind::Instance;
+    hashLinkDesc.instanceParams.externalFile = "parts/nested_sub.hash";
+    sc.createEntity(hashLinkDesc);
+
+    // Declare frame.player-assets resource on root authorData
+    {
+        hash::FrameValue paObj{};
+        paObj.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue resArr{};
+        resArr.kind = hash::FrameValue::Kind::Array;
+        hash::FrameValue resItem{};
+        resItem.kind = hash::FrameValue::Kind::String;
+        resItem.strVal = "data/lookup.json";
+        resArr.arrayVal.push_back(std::move(resItem));
+        paObj.objectVal.emplace_back("resources", std::move(resArr));
+        std::vector<u8> paBytes;
+        CHECK(hash::encodeFrameValue(paObj, paBytes), "S6.2 encode frame.player-assets");
+        AuthorRecord rec{};
+        rec.id = "11111111111111111111111111111111";
+        rec.name = "Assets";
+        rec.kind = "opaque";
+        rec.format = "frame.player-assets";
+        rec.payloadVersion = 1.0;
+        rec.rawDataValue = std::move(paBytes);
+        std::string aErr;
+        CHECK(sc.authorData().replace({}, std::move(rec), 0u, &aErr), "S6.2 attach frame.player-assets");
+    }
+    sc.evaluateHierarchy(jobs);
+
+    ViewportCamera saveCam;
+    saveCam.setTargetAndAngles({0.5, 0.25, -0.5}, 1.1, 0.35, 6.5);
+
+    // 3. Export EXE Player WITHOUT Atomic -> verify NO web-exporter, NO plugin:atomic, and complete isolated extraction!
+    const auto outRegularExe = tmpRoot / "regular_player.exe";
+    io::ExePlayerExportOptions exeOpts{};
+    exeOpts.hostExePath       = synthHost;
+    exeOpts.sceneBaseDir      = sceneDir;
+    exeOpts.title             = "Stage62Regular";
+    exeOpts.perspectiveCamera = &saveCam;
+    CHECK(io::exportSceneToExePlayerFile(sc, meshes, outRegularExe, exeOpts, &ovErr),
+          "S6.2 exportSceneToExePlayerFile (regular scene) succeeds");
+
+    io::OverlayInfo regInfo{};
+    CHECK(io::inspectPlayerOverlay(outRegularExe, regInfo, true, &ovErr) &&
+          regInfo.isPlayerMode() &&
+          regInfo.basePeSize == baseBytes.size() &&
+          regInfo.hasBlock("player") &&
+          !regInfo.hasBlock("web-exporter") &&
+          !regInfo.hasBlock("plugin:atomic"),
+          "S6.2 regular EXE Player strips web-exporter and omits unused plugin:atomic");
+
+    std::vector<u8> manBytes;
+    io::PlayerManifest parsedMan{};
+    CHECK(io::readOverlayEntry(outRegularExe, "manifest.json", manBytes, "player") &&
+          io::parsePlayerManifestJson(std::string_view(reinterpret_cast<const char*>(manBytes.data()), manBytes.size()), parsedMan) &&
+          parsedMan.title == "Stage62Regular" && !parsedMan.hasAtomic &&
+          parsedMan.playerAssets.size() == 1u && parsedMan.playerAssets[0] == "data/lookup.json",
+          "S6.2 regular EXE Player manifest preserves title, hasAtomic=false, and playerAssets");
+
+    // Extract files/ to a completely isolated directory and remove original project_src to prove zero external deps!
+    const auto isoExtractDir = tmpRoot / "isolated_player_files";
+    CHECK(io::extractOverlayEntries(outRegularExe, "player", "files/", isoExtractDir, &ovErr),
+          "S6.2 extractOverlayEntries extracts packed player files");
+    std::vector<u8> packedHash;
+    CHECK(io::readOverlayEntry(outRegularExe, "scene.hash", packedHash, "player") && !packedHash.empty(),
+          "S6.2 readOverlayEntry reads packed scene.hash");
+
+    // Verify Win10 Agility cache stages ONLY clean base PE (4096 bytes) for both regular & atomic players!
+#if !defined(FRAME_TEST_CPU_ONLY)
+    {
+        const auto fakeAgilityRoot = tmpRoot / "agility_cache";
+        std::filesystem::path cachedExe;
+        bool hasOv = false;
+        CHECK(gpu::prepareCleanAgilityCachedExe(outRegularExe, fakeAgilityRoot, cachedExe, hasOv) &&
+              hasOv &&
+              std::filesystem::file_size(cachedExe, ec) == baseBytes.size(),
+              "S6.2 Win10 Agility cache mirrors ONLY clean base PE (no scene payload)");
+    }
+#endif
+
+    // 4. Export EXE Player WITH Atomic -> verify plugin:atomic IS copied verbatim while web-exporter is STILL omitted!
+    {
+        SceneStore atomicSc = sc;
+        EntityCreateDesc atDesc{};
+        atDesc.name = "AtomicSim";
+        atDesc.kind = EntityKind::Group;
+        const EntityId atId = atomicSc.createEntity(atDesc);
+        // Simulate real HASH-imported wrapped __frameHashOpaqueAuthoring containing plugin.id = "atomic"
+        hash::FrameValue wrapper{};
+        wrapper.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue layout{};
+        layout.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue opaque{};
+        opaque.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue plug{};
+        plug.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue pid{}; pid.kind = hash::FrameValue::Kind::String; pid.strVal = "atomic";
+        hash::FrameValue pty{}; pty.kind = hash::FrameValue::Kind::String; pty.strVal = "atomic";
+        plug.objectVal.emplace_back("id", std::move(pid));
+        plug.objectVal.emplace_back("type", std::move(pty));
+        opaque.objectVal.emplace_back("plugin", std::move(plug));
+        wrapper.objectVal.emplace_back("__frameHashImportLayout", std::move(layout));
+        wrapper.objectVal.emplace_back("__frameHashOpaqueAuthoring", std::move(opaque));
+        std::vector<u8> opBytes;
+        CHECK(hash::encodeFrameValue(wrapper, opBytes), "S6.2 encode wrapped atomic authoring");
+        atomicSc.setOpaqueObjectParams(atId, std::move(opBytes));
+        atomicSc.evaluateHierarchy(jobs);
+
+        const auto outAtomicExe = tmpRoot / "atomic_player.exe";
+        CHECK(io::exportSceneToExePlayerFile(atomicSc, meshes, outAtomicExe, exeOpts, &ovErr),
+              "S6.2 exportSceneToExePlayerFile (with Atomic) succeeds");
+        io::OverlayInfo atInfo{};
+        CHECK(io::inspectPlayerOverlay(outAtomicExe, atInfo, true, &ovErr) &&
+              atInfo.isPlayerMode() &&
+              atInfo.hasBlock("player") &&
+              !atInfo.hasBlock("web-exporter") &&
+              atInfo.hasBlock("plugin:atomic"),
+              "S6.2 Atomic EXE Player includes plugin:atomic verbatim and still strips web-exporter");
+        std::vector<u8> atJsGot;
+        CHECK(io::readOverlayEntry(outAtomicExe, "plugins/atomic/plugin.js", atJsGot, "plugin:atomic") &&
+              atJsGot.size() == fakeAtomicJs.size(),
+              "S6.2 Atomic EXE Player plugin.js matches verbatim");
+
+        // 5. Autonomous Save as HTML from isolated CWD (ZERO index.html / wasm / plugins on disk!)
+        const auto emptyCwd = tmpRoot / "empty_cwd_no_repo";
+        std::filesystem::create_directories(emptyCwd, ec);
+        const auto prevCwd = std::filesystem::current_path(ec);
+        const auto prevHostExe = io::hostOverlayExecutablePath();
+        std::filesystem::current_path(emptyCwd, ec);
+        io::setHostOverlayExecutablePath(synthHost);
+
+        // Simple non-Atomic scene (no FileInstances)
+        SceneStore htmlPlain;
+        std::vector<CanonicalMesh> htmlPlainMs = {box};
+        EntityCreateDesc hd{}; hd.name = "HtmlBox"; hd.kind = EntityKind::Mesh; hd.meshIndex = 0u; hd.localSphere = box.sphere;
+        htmlPlain.createEntity(hd);
+        htmlPlain.evaluateHierarchy(jobs);
+
+        std::vector<u8> htmlNoAtomic;
+        std::string htmlErr;
+        CHECK(io::exportSceneToHtmlPlayerBytes(htmlPlain, htmlPlainMs, htmlNoAtomic, "AutoPlain", &saveCam, {}, &htmlErr) &&
+              !htmlNoAtomic.empty(),
+              "S6.2 autonomous HTML Player export (no Atomic, zero repo on disk) succeeds");
+        const std::string_view htmlNoAtView(reinterpret_cast<const char*>(htmlNoAtomic.data()), htmlNoAtomic.size());
+        CHECK(htmlNoAtView.find("wasm/frame-core.wasm") != std::string_view::npos &&
+              htmlNoAtView.find("plugins/atomic/plugin.js") == std::string_view::npos,
+              "S6.2 autonomous HTML (no Atomic) embeds wasm/frame-core.wasm and omits plugins/atomic");
+
+        // Atomic scene exported to HTML from empty CWD!
+        SceneStore htmlAtomic = htmlPlain;
+        const EntityId haId = htmlAtomic.createEntity(atDesc);
+        htmlAtomic.setOpaqueObjectParams(haId, *atomicSc.opaqueObjectParams(atId));
+        htmlAtomic.evaluateHierarchy(jobs);
+        std::vector<u8> htmlWithAtomic;
+        CHECK(io::exportSceneToHtmlPlayerBytes(htmlAtomic, htmlPlainMs, htmlWithAtomic, "AutoAtomic", &saveCam, {}, &htmlErr) &&
+              !htmlWithAtomic.empty(),
+              "S6.2 autonomous HTML Player export (with Atomic, zero repo on disk) succeeds");
+        const std::string_view htmlAtView(reinterpret_cast<const char*>(htmlWithAtomic.data()), htmlWithAtomic.size());
+        CHECK(htmlAtView.find("plugins/atomic/plugin.json") != std::string_view::npos &&
+              htmlAtView.find("plugins/atomic/plugin.js") != std::string_view::npos &&
+              htmlAtView.find("plugins/atomic/icon.svg") != std::string_view::npos,
+              "S6.2 autonomous HTML (with Atomic) embeds plugins/atomic/* from FRMP block");
+
+        // Unavailable plugin must still fail cleanly!
+        SceneStore htmlBadPlug = htmlPlain;
+        const EntityId hbId = htmlBadPlug.createEntity(atDesc);
+        {
+            hash::FrameValue badOp{}; badOp.kind = hash::FrameValue::Kind::Object;
+            hash::FrameValue bp{}; bp.kind = hash::FrameValue::Kind::Object;
+            hash::FrameValue bpid{}; bpid.kind = hash::FrameValue::Kind::String; bpid.strVal = "missing-plugin";
+            bp.objectVal.emplace_back("id", std::move(bpid));
+            badOp.objectVal.emplace_back("plugin", std::move(bp));
+            std::vector<u8> bBytes;
+            hash::encodeFrameValue(badOp, bBytes);
+            htmlBadPlug.setOpaqueObjectParams(hbId, std::move(bBytes));
+        }
+        std::vector<u8> badHtmlOut;
+        CHECK(!io::exportSceneToHtmlPlayerBytes(htmlBadPlug, htmlPlainMs, badHtmlOut, "BadPlug", &saveCam, {}, &htmlErr),
+              "S6.2 autonomous HTML export rejects unavailable plugin cleanly");
+
+        io::setHostOverlayExecutablePath(prevHostExe);
+        std::filesystem::current_path(prevCwd, ec);
+    }
+
+    // Delete original project_src, then decode packed scene.hash and verify ALL linked FileInstances & assets resolve strictly from isoExtractDir!
+    std::filesystem::remove_all(sceneDir, ec);
+    {
+        hash::HashDocument doc{};
+        CHECK(hash::decodeHashBytes(packedHash, doc, &ovErr), "S6.2 decode packed EXE Player scene.hash");
+        SceneStore loadedSc;
+        std::vector<CanonicalMesh> loadedMs;
+        hash::HashImportResult imp{};
+        ViewportCamera loadedCam;
+        CHECK(hash::importHashToScene(doc, loadedSc, loadedMs, jobs, imp, 0.001, &loadedCam) && imp.importedCamera,
+              "S6.2 import packed EXE Player scene.hash restores camera");
+        CHECK(length(loadedCam.targetWorld() - saveCam.targetWorld()) < 1e-4,
+              "S6.2 packed EXE Player preserves Perspective camera target");
+
+        // Verify zero absolute host paths remain and all packed files exist under isoExtractDir
+        for (const auto& ta : loadedSc.textureAssets()) {
+            if (ta.encodedBytes.empty() && !ta.path.empty()) {
+                CHECK(!pathFromUtf8(ta.path).is_absolute() &&
+                      std::filesystem::is_regular_file(isoExtractDir / pathFromUtf8(ta.path), ec),
+                      "S6.2 packed external texture resolves cleanly inside isolated player files");
+            }
+        }
+        for (u32 i = 0; i < loadedSc.count(); ++i) {
+            if (const auto* cp = loadedSc.cameraParams(loadedSc.entityIds()[i]); cp && !cp->envImagePath.empty()) {
+                CHECK(!pathFromUtf8(cp->envImagePath).is_absolute() &&
+                      std::filesystem::is_regular_file(isoExtractDir / pathFromUtf8(cp->envImagePath), ec),
+                      "S6.2 packed camera environment resolves cleanly inside isolated player files");
+            }
+        }
+        CHECK(std::filesystem::is_regular_file(isoExtractDir / "assets" / "data" / "lookup.json", ec),
+              "S6.2 packed frame.player-assets resource extracted to files/assets/");
+
+        io::FileInstanceManager fim;
+        std::vector<u32> changedMeshes;
+        std::string syncSt;
+        CHECK(fim.syncExternalInstances(loadedSc, loadedMs, jobs, isoExtractDir, true, changedMeshes, &syncSt) &&
+              changedMeshes.size() >= 2u,
+              "S6.2 FileInstanceManager resolves packed .obj+.mtl AND nested .hash->.stl after source dir deletion");
+    }
+
+    // 6. Verify real built frame_native.exe (if present beside frame_tests.exe) carries clean PE + detachable FRMP blocks
+#if !defined(FRAME_TEST_CPU_ONLY)
+    {
+        const auto realNativeExe = exeDir / "frame_native.exe";
+        if (std::filesystem::is_regular_file(realNativeExe, ec) && !ec) {
+            u64 peEnd = 0u;
+            io::OverlayInfo nativeInfo{};
+            CHECK(io::detectPeSectionsEnd(realNativeExe, peEnd) && peEnd > 1000000u,
+                  "S6.2 real frame_native.exe PE section headers detected");
+            CHECK(io::inspectPlayerOverlay(realNativeExe, nativeInfo, true, &ovErr) &&
+                  nativeInfo.valid && !nativeInfo.isPlayerMode() &&
+                  nativeInfo.basePeSize >= peEnd &&
+                  nativeInfo.hasBlock("web-exporter") &&
+                  nativeInfo.hasBlock("plugin:atomic"),
+                  "S6.2 real frame_native.exe carries verified detachable web-exporter + plugin:atomic FRMP overlay");
+        }
+    }
+#endif
+    (void)repoRoot;
+    std::printf("  Stage 6.2 modular FRMP overlay, EXE Player & autonomous HTML Player verified\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -12032,6 +12484,7 @@ int main(int argc, char** argv) {
         {"Wave6Cat10To12Parity", "mixed", [&]{ testWave6Cat10To12Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat13To14Parity", "mixed", [&]{ testWave6Cat13To14Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat15To17Parity", "mixed", [&]{ testWave6Cat15To17Parity(jobs, shaderDir, repoRoot); }},
+        {"Stage62ModularExeAndHtmlPlayer", "mixed", [&]{ testStage62ModularExeAndHtmlPlayer(jobs, exeDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

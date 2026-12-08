@@ -85,6 +85,9 @@ public:
     u32 ensureStandaloneTextureSrv(const std::filesystem::path& path);
     u32 standaloneTextureSrv(const std::string& pathKey) const;
 
+    void setFallbackAssetDir(std::filesystem::path dir) { fallbackAssetDir_ = std::move(dir); }
+    const std::filesystem::path& fallbackAssetDir() const { return fallbackAssetDir_; }
+
 private:
     u32 ensureTextureUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir);
     u32 ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir);
@@ -115,6 +118,7 @@ private:
     u64                   studioLightRevision_ = 0;
     u64                   studioVisibilityRevision_ = 0;
     u64                   studioStructureRevision_ = 0;
+    std::filesystem::path fallbackAssetDir_;
 };
 
 } // namespace frame::render
