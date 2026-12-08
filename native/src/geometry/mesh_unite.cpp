@@ -581,7 +581,7 @@ static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
 
     // Grid sizing: ALWAYS cover complete operand bounds + full smoothing support at BOTH ends.
     // Refine individual thin axes so sub-cell plates/walls stay resolved without blowing up memory!
-    u32 targetMaxCells = std::clamp<u32>(params.resolution, 12u, 256u);
+    u32 targetMaxCells = std::clamp<u32>(params.resolution, 8u, 512u);
     const Vec3f rawExt = totalBox.max - totalBox.min;
     const f32 longest = std::max({rawExt.x, rawExt.y, rawExt.z, 1e-4f});
 

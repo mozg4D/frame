@@ -444,8 +444,20 @@ bool generateExtrude(const SplineCageData& profileCage,
     computeBestFitPlane(polylines, origin, uAxis, vAxis, normal);
 
     struct OrientedLoop { std::vector<Vec2d> pts; std::vector<u8> isKnot; f64 absArea; u32 depth; };
+    struct OpenChain    { std::vector<Vec3d> pts; std::vector<u8> isKnot; };
     std::vector<OrientedLoop> oriented;
+    std::vector<OpenChain>    openChains;
     for (const auto& pl : polylines) {
+        if (pl.points.size() < 2) continue;
+        if (!pl.closed) {
+            OpenChain oc{};
+            oc.pts = pl.points;
+            oc.isKnot = (pl.isKnot.size() == pl.points.size())
+                            ? pl.isKnot
+                            : std::vector<u8>(pl.points.size(), 1u);
+            openChains.push_back(std::move(oc));
+            continue;
+        }
         if (pl.points.size() < 3) continue;
         std::vector<Vec2d> lp;
         std::vector<u8>    lk;
@@ -463,7 +475,57 @@ bool generateExtrude(const SplineCageData& profileCage,
             if (area > 1e-10) oriented.push_back({std::move(lp), std::move(lk), area, 0});
         }
     }
-    if (oriented.empty()) return false;
+    if (oriented.empty() && openChains.empty()) return false;
+
+    const Vec3d extrudeDir = (params.hasCustomDir && length(params.customDir) > 1e-8)
+                                 ? normalize(params.customDir)
+                                 : normal;
+    const f64 depthAbs  = std::max(std::abs(params.depth), 1e-4);
+    const f64 depthSign = params.depth >= 0.0 ? 1.0 : -1.0;
+
+    if (oriented.empty()) {
+        // Open spline extrusion -> ribbon walls along extrudeDir (matches canonical HTML openProfile!)
+        outMesh = CanonicalMesh{};
+        outMesh.name = "Extrude";
+        std::vector<Vec2f> cornerUvs;
+        const Vec3d delta = extrudeDir * (depthAbs * depthSign);
+        for (const auto& ch : openChains) {
+            if (ch.pts.size() < 2) continue;
+            f64 arc = 0.0;
+            for (size_t i = 0; i + 1 < ch.pts.size(); ++i) {
+                const Vec3d a0 = ch.pts[i];
+                const Vec3d a1 = ch.pts[i + 1];
+                const f64 segL = length(a1 - a0);
+                if (segL <= 1e-9) continue;
+                const Vec3f p00 = a0.toFloat();
+                const Vec3f p10 = a1.toFloat();
+                const Vec3f p11 = (a1 + delta).toFloat();
+                const Vec3f p01 = (a0 + delta).toFloat();
+                const f32 u0 = static_cast<f32>(arc);
+                const f32 u1 = static_cast<f32>(arc + segL);
+                arc += segL;
+                const f32 v1 = static_cast<f32>(depthAbs);
+                const bool k0 = (i < ch.isKnot.size() && ch.isKnot[i] != 0u) || i == 0;
+                const bool k1 = (i + 1 < ch.isKnot.size() && ch.isKnot[i + 1] != 0u) || (i + 2 == ch.pts.size());
+                const u32 b0 = static_cast<u32>(outMesh.positions.size());
+                outMesh.positions.push_back(p00); outMesh.positions.push_back(p10); outMesh.positions.push_back(p11);
+                outMesh.indices.push_back(b0); outMesh.indices.push_back(b0 + 1); outMesh.indices.push_back(b0 + 2);
+                cornerUvs.push_back({u0, 0.0f}); cornerUvs.push_back({u1, 0.0f}); cornerUvs.push_back({u1, v1});
+                outMesh.triEdgeFlags.push_back(static_cast<u8>((k1 ? 1u : 0u) | 4u));
+                const u32 b1 = static_cast<u32>(outMesh.positions.size());
+                outMesh.positions.push_back(p00); outMesh.positions.push_back(p11); outMesh.positions.push_back(p01);
+                outMesh.indices.push_back(b1); outMesh.indices.push_back(b1 + 1); outMesh.indices.push_back(b1 + 2);
+                cornerUvs.push_back({u0, 0.0f}); cornerUvs.push_back({u1, v1}); cornerUvs.push_back({u0, v1});
+                outMesh.triEdgeFlags.push_back(static_cast<u8>(1u | (k0 ? 2u : 0u)));
+            }
+        }
+        if (outMesh.indices.empty()) return false;
+        outMesh.creaseAngleDeg = 44.0f;
+        outMesh.computeCreaseNormals(cornerUvs);
+        outMesh.hasAuthoredUv = false;
+        outMesh.recomputeBounds();
+        return true;
+    }
 
     // Orient outer loops CCW and hole loops CW so bevel inset works uniformly
     std::sort(oriented.begin(), oriented.end(), [](const OrientedLoop& a, const OrientedLoop& b) {
@@ -482,11 +544,6 @@ bool generateExtrude(const SplineCageData& profileCage,
     }
 
     // Build cross-section Z/inset rings along extrusion depth (supports independent start/end fillets & custom dir!)
-    const Vec3d extrudeDir = (params.hasCustomDir && length(params.customDir) > 1e-8)
-                                 ? normalize(params.customDir)
-                                 : normal;
-    const f64 depthAbs  = std::max(std::abs(params.depth), 1e-4);
-    const f64 depthSign = params.depth >= 0.0 ? 1.0 : -1.0;
     f64 maxBevel = std::min(depthAbs * 0.45, std::sqrt(oriented[0].absArea) * 0.25);
     if (oriented.size() > 1) {
         f64 minWallSq = std::numeric_limits<f64>::max();
@@ -646,6 +703,31 @@ bool generateExtrude(const SplineCageData& profileCage,
 
     if (params.capStart) emitCap(rings.front().z, rings.front().inset, true);
     if (params.capEnd)   emitCap(rings.back().z,  rings.back().inset,  false);
+
+    // Also extrude any open chains alongside closed loops in the same spline
+    if (!openChains.empty()) {
+        const Vec3d delta = extrudeDir * (depthAbs * depthSign);
+        for (const auto& ch : openChains) {
+            if (ch.pts.size() < 2) continue;
+            f64 arc = 0.0;
+            for (size_t i = 0; i + 1 < ch.pts.size(); ++i) {
+                const Vec3d a0 = ch.pts[i];
+                const Vec3d a1 = ch.pts[i + 1];
+                const f64 segL = length(a1 - a0);
+                if (segL <= 1e-9) continue;
+                const f32 u0 = static_cast<f32>(arc);
+                const f32 u1 = static_cast<f32>(arc + segL);
+                arc += segL;
+                const f32 v1 = static_cast<f32>(depthAbs);
+                const bool k0 = (i < ch.isKnot.size() && ch.isKnot[i] != 0u) || i == 0;
+                const bool k1 = (i + 1 < ch.isKnot.size() && ch.isKnot[i + 1] != 0u) || (i + 2 == ch.pts.size());
+                pushTri(a0.toFloat(), a1.toFloat(), (a1 + delta).toFloat(),
+                        {u0, 0.0f}, {u1, 0.0f}, {u1, v1}, static_cast<u8>((k1 ? 1u : 0u) | 4u));
+                pushTri(a0.toFloat(), (a1 + delta).toFloat(), (a0 + delta).toFloat(),
+                        {u0, 0.0f}, {u1, v1}, {u0, v1}, static_cast<u8>(1u | (k0 ? 2u : 0u)));
+            }
+        }
+    }
 
     if (outMesh.indices.empty()) return false;
     outMesh.creaseAngleDeg = 44.0f;

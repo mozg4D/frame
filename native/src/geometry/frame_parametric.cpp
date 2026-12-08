@@ -470,8 +470,8 @@ struct MeshBuilder {
         outMesh.indices        = std::move(idx);
         outMesh.creaseAngleDeg = creaseDeg;
         outMesh.triEdgeFlags   = std::move(triEdgeFlags);
-        outMesh.hasAuthoredUv  = false;
         outMesh.computeCreaseNormals(cornerUvs);
+        outMesh.hasAuthoredUv  = false;
         outMesh.recomputeBounds();
     }
 };

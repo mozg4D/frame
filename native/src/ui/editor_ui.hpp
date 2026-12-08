@@ -636,6 +636,13 @@ public:
     static NumericFieldSpec numericFieldSpec(u32 fid, const SceneStore& scene, f64 unitScale);
     static std::string      formatCompactNumber(f64 v, int maxDecimals = 4);
 
+    bool consumePendingStockBefore(StockAssetParams& outBefore) {
+        if (!hasPendingStockBefore_) return false;
+        outBefore = pendingStockBefore_;
+        hasPendingStockBefore_ = false;
+        return true;
+    }
+
 private:
     enum class TextEditMode : u8 {
         None = 0,
@@ -997,6 +1004,9 @@ private:
     mutable u64         multiMismatchSelRev_    = 0;
     mutable u64         multiMismatchStructRev_ = 0;
     mutable bool        multiMismatchCached_    = false;
+
+    bool             hasPendingStockBefore_ = false;
+    StockAssetParams pendingStockBefore_{};
 };
 
 } // namespace frame::ui

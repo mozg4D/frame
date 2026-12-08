@@ -100,13 +100,15 @@ BoundingSphere4f computeCageSphere(const SplineCageData& cage);
 using ProjectWorldFn = std::function<bool(Vec3d worldPos, Vec2f& outScreenPx)>;
 
 // Priority matches Frame contract: explicit Bezier handles of selected vertices > vertices > cubic curve segments.
+// pickMask: bit0 = Handles (1), bit1 = Vertices (2), bit2 = Segments (4); default 7 = all.
 SplinePickHit pickSplineControl(const SplineCageData& cage,
                                 const SplineSelection& currentSel,
                                 const Mat4d& ownerWorld,
                                 const ProjectWorldFn& projectWorld,
                                 f32 mouseX,
                                 f32 mouseY,
-                                f32 hitRadiusPx = 10.0f);
+                                f32 hitRadiusPx = 10.0f,
+                                u8 pickMask = 0x7u);
 
 // Returns true if vertex has at least one non-zero incident Bezier handle
 bool vertexHasTangents(const SplineCageData& cage, u32 vertIdx);

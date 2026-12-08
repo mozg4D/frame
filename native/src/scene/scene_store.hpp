@@ -358,6 +358,10 @@ struct EntitySnapshot {
     bool               hasParamSpline = false;
     bool               hasPlant       = false;
     bool               hasStockAsset  = false;
+    bool               hasMorphTag    = false;
+    bool               hasPhysicsTag  = false;
+    bool               hasQuadPatchTag = false;
+    bool               hasAuthorData  = false;
     InstanceParams             instanceParams{};
     SymmetryParams             symmetryParams{};
     ClonerParams               clonerParams{};
@@ -375,6 +379,12 @@ struct EntitySnapshot {
     parametric::ParamSplineDesc paramSplineDesc{};
     plants::PlantParams        plantParams{};
     StockAssetParams           stockAssetParams{};
+    std::vector<MaterialFaceTag> materialTags;
+    MorphTag                     morphTag{};
+    SplinePhysicsTag             physicsTag{};
+    std::vector<CurvatureTag>    curvatureTags;
+    QuadPatchTag                 quadPatchTag{};
+    AuthorEnvelope               authorEnvelope{};
     std::vector<u8>            opaqueObjectParams;
 };
 
@@ -702,7 +712,15 @@ public:
     using GpuSplinePatchFn = std::function<bool(const SplineCageData&, const SplinePatchOptions&, CanonicalMesh&)>;
     using CloneMeshFn      = std::function<u32(u32 srcMeshIndex)>;
     void setCloneMeshCallback(CloneMeshFn fn) { cloneMeshFn_ = std::move(fn); }
-    u32  cloneMeshIndex(u32 srcMeshIndex) const { return cloneMeshFn_ ? cloneMeshFn_(srcMeshIndex) : srcMeshIndex; }
+    u32  cloneMeshIndex(u32 srcMeshIndex) const {
+        if (cloneMeshFn_) return cloneMeshFn_(srcMeshIndex);
+        if (canonicalMeshesMut_ && srcMeshIndex < canonicalMeshesMut_->size()) {
+            const u32 cloned = static_cast<u32>(canonicalMeshesMut_->size());
+            canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[srcMeshIndex]);
+            return cloned;
+        }
+        return srcMeshIndex;
+    }
 
     // Procedural CAD Generator & Tag evaluation -> zero cost when absent!
     bool hasCadGenerators() const {
@@ -715,6 +733,15 @@ public:
     bool hasActivePhysics() const { return !physicsTags_.empty(); }
     void markCadDirty() { ++cadGeneratorRevision_; }
     u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
+    void setInteractiveTransformActive(bool active) {
+        if (interactiveTransformActive_ == active) return;
+        interactiveTransformActive_ = active;
+        if (!active && !uniteParams_.empty()) {
+            // Settle Quality Unite mesh on drag release after live Fast preview!
+            ++cadGeneratorRevision_;
+        }
+    }
+    bool interactiveTransformActive() const { return interactiveTransformActive_; }
     bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                std::vector<u32>& outRebuiltMeshIndices,
                                const GpuSplinePatchFn& gpuPatchFn = {},
@@ -952,7 +979,9 @@ private:
                               u8 ownerFlagsOverride,
                               std::vector<EvaluatedOccurrence>& out,
                               u32 depth,
-                              bool fromSymmetry = false) const;
+                              bool fromSymmetry = false,
+                              bool ignoreRootVisibility = false,
+                              bool requireMeshEnabled = false) const;
 
     HandlePool<EntityTag> handles_;
 
@@ -1035,6 +1064,7 @@ private:
     u64             lastCadEvalGenRev_      = 0;
     u64             lastCadEvalStructRev_   = 0;
     u64             lastCadEvalTransformRev_= 0;
+    bool            interactiveTransformActive_ = false;
     std::unordered_set<u32> pendingAutoLodEntities_;
 
     // Scene material & texture asset library

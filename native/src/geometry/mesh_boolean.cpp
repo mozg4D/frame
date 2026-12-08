@@ -1483,9 +1483,10 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         }
     }
 
-    outMesh.hasAuthoredUv  = input.meshA->hasAuthoredUv || input.meshB->hasAuthoredUv;
+    const bool preservedUv = input.meshA->hasAuthoredUv || input.meshB->hasAuthoredUv;
     outMesh.creaseAngleDeg = 44.0f;
-    outMesh.computeCreaseNormals(cornerUvs);
+    outMesh.computeCreaseNormals(preservedUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
+    outMesh.hasAuthoredUv  = preservedUv;
     outMesh.recomputeBounds();
     auto finite3 = [](Vec3f p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
     bool finiteOutput = finite3(outMesh.bounds.min) && finite3(outMesh.bounds.max) &&

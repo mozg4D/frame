@@ -2332,6 +2332,11 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     }
     default: break;
     }
+    splineHandleBreakLatch_    = false;
+    splineHandleHasLatch_      = false;
+    splineHandleLastDelta_     = Mat4d::identity();
+    splineHandleLatchDeltaInv_ = Mat4d::identity();
+    splineHandleLatchHandles_.clear();
     return true;
 }
 
@@ -2355,8 +2360,13 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
     const spline_edit::SplineSelection origSel = sel;
     bool topoMutated = false;
 
-    // Only apply Ctrl copy / Shift extrude on non-handle, non-pivot-edit drags!
-    if (!pivotEdit_ && !sel.activeHandle.isValid()) {
+    const bool morphLocked = [&]() {
+        if (const auto* mt = scene.morphTag(ownerId); mt && mt->enabled && mt->activePoseIndex >= 0) return true;
+        return false;
+    }();
+
+    // Only apply Ctrl copy / Shift extrude on non-handle, non-pivot-edit, non-Morph-locked drags!
+    if (!pivotEdit_ && !sel.activeHandle.isValid() && !morphLocked) {
         if (!sel.segments.empty() && ctrlAction) {
             // Frame contract: spline segment Ctrl+drag copies selected segments!
             if (spline_edit::duplicateSplineSelection(sd->cage, sel) > 0) {
@@ -2374,6 +2384,23 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
             // Frame contract: vertex-group Ctrl copies segments with BOTH endpoints selected!
             if (spline_edit::duplicateSplineSelection(sd->cage, sel) > 0) {
                 topoMutated = true;
+            }
+        } else if (sel.segments.empty() && sel.vertices.size() >= 2 && shiftAction) {
+            // Frame contract: vertex-group Shift extrudes segments with BOTH endpoints selected!
+            std::unordered_set<u32> vSet(sel.vertices.begin(), sel.vertices.end());
+            std::vector<u32> sharedSegs;
+            for (u32 si = 0; si < sd->cage.segments.size(); ++si) {
+                if (vSet.contains(sd->cage.segments[si].a) && vSet.contains(sd->cage.segments[si].b)) {
+                    sharedSegs.push_back(si);
+                }
+            }
+            if (!sharedSegs.empty()) {
+                auto frontier = spline_edit::extrudeSplineSegments(sd->cage, sharedSegs, {0.0, 0.0, 0.0});
+                if (!frontier.empty()) {
+                    sel.clear();
+                    sel.segments = std::move(frontier);
+                    topoMutated = true;
+                }
             }
         }
     }
@@ -2428,7 +2455,27 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
     }
 
     const Mat4d localDelta = Mat4d::mulAffine(compOwnerWorldInv_, Mat4d::mulAffine(worldDelta, compOwnerWorld_));
-    spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineBeforeHandles_, localDelta, breakHandle);
+    if (sel.activeHandle.isValid()) {
+        // Latch current handle configuration on mid-drag Ctrl/Shift modifier changes so siblings never jump!
+        if (!splineHandleHasLatch_) {
+            splineHandleHasLatch_      = true;
+            splineHandleBreakLatch_    = breakHandle;
+            splineHandleLatchHandles_  = splineBeforeHandles_;
+            splineHandleLatchDeltaInv_ = Mat4d::identity();
+        } else if (breakHandle != splineHandleBreakLatch_) {
+            splineHandleBreakLatch_ = breakHandle;
+            splineHandleLatchHandles_.resize(sd->cage.segments.size());
+            for (size_t k = 0; k < sd->cage.segments.size(); ++k) {
+                splineHandleLatchHandles_[k] = {sd->cage.segments[k].ha, sd->cage.segments[k].hb};
+            }
+            splineHandleLatchDeltaInv_ = Mat4d::inverseAffine(splineHandleLastDelta_);
+        }
+        const Mat4d effDelta = Mat4d::mulAffine(localDelta, splineHandleLatchDeltaInv_);
+        spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineHandleLatchHandles_, effDelta, breakHandle);
+        splineHandleLastDelta_ = localDelta;
+    } else {
+        spline_edit::applySplineTransformDelta(sd->cage, sel, splineBeforePos_, splineBeforeHandles_, localDelta, breakHandle);
+    }
     return valid;
 }
 
@@ -2490,14 +2537,19 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
     return true;
 }
 
-void TransformGizmo::cancelSplineDrag(SceneStore& scene) {
+void TransformGizmo::cancelSplineDrag(SceneStore& scene, spline_edit::SplineSelection* outSel) {
     if (!dragging_ || !splineDrag_) return;
     if (scene.isAlive(compOwnerId_)) {
         scene.setSplineData(compOwnerId_, splineBeforeData_, false);
     }
+    if (outSel && splineTopologyMutated_) {
+        *outSel = splineBeforeSel_;
+    }
     splineBeforePos_.clear();
     splineBeforeHandles_.clear();
     splineBeforeSel_.clear();
+    splineHandleLatchHandles_.clear();
+    splineHandleHasLatch_  = false;
     splineTopologyMutated_ = false;
     hasStartCam_   = false;
     dragPivotEdit_ = false;
