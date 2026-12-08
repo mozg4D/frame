@@ -621,7 +621,7 @@ void ViewportCamera::screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3
     outDirWorld    = normalize(f + r * (ndcX * aspect * tanHalfY) + u * (ndcY * tanHalfY));
 }
 
-bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth) const {
+bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth, bool clipOrthoDepth) const {
     const Vec3d rel = worldPos - positionWorld_;
     const Vec3d r{right_.x, right_.y, right_.z};
     const Vec3d u{up_.x, up_.y, up_.z};
@@ -637,7 +637,7 @@ bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, 
     const f64 aspect = w / h;
 
     if (isOrtho()) {
-        if (vz < 0.0 || vz > static_cast<f64>(farPlane_)) return false;
+        if (clipOrthoDepth && (vz < 0.0 || vz > static_cast<f64>(farPlane_))) return false;
         const f64 halfH = std::max(orthoHalfHeight_, 1e-6);
         const f64 halfW = halfH * aspect;
         const f64 ndcX = vx / halfW;

@@ -387,9 +387,24 @@ public:
     // Commits Undo entry directly into SceneStore (auto-welds lone moved vertex when close to neighbor)
     bool endSplineDrag(SceneStore& scene,
                        spline_edit::SplineSelection& sel,
-                       u32* outAutoWeldedVert = nullptr);
+                       u32* outAutoWeldedVert = nullptr,
+                       spline_edit::SplineSelection* outBeforeSel = nullptr);
 
     void cancelSplineDrag(SceneStore& scene, spline_edit::SplineSelection* outSel = nullptr);
+
+    struct TempComponentPivotState {
+        bool  valid = false;
+        Vec3d world{};
+        Mat4d basis = Mat4d::identity();
+    };
+    TempComponentPivotState tempComponentPivotState() const {
+        return {hasTempCompPivot_, tempCompPivotWorld_, tempCompBasis_};
+    }
+    void setTempComponentPivotState(const TempComponentPivotState& st) {
+        hasTempCompPivot_   = st.valid;
+        tempCompPivotWorld_ = st.world;
+        tempCompBasis_      = st.basis;
+    }
 
     // Adaptive grid step matching viewport scale (shared by Orthographic quantize & world-grid snapping)
     static f64 computeAdaptiveStep(const ViewportCamera& cam);
@@ -511,9 +526,12 @@ private:
     Mat4d              lastValidWorldDelta_ = Mat4d::identity();
 
     // Temporary component pivot (modified by component Pivot Edit without touching geometry)
-    bool               hasTempCompPivot_   = false;
+    bool               hasTempCompPivot_         = false;
     Vec3d              tempCompPivotWorld_{};
-    Mat4d              tempCompBasis_      = Mat4d::identity();
+    Mat4d              tempCompBasis_            = Mat4d::identity();
+    bool               beforeHasTempCompPivot_   = false;
+    Vec3d              beforeTempCompPivotWorld_{};
+    Mat4d              beforeTempCompBasis_      = Mat4d::identity();
 
     // Frozen Symmetry occurrence map for delta conjugation back to authored source
     bool               symOccActive_   = false;

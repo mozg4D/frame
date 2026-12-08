@@ -2416,33 +2416,50 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                     if (v->strVal == "Arc") mp.interp = MorphInterp::Arc;
                                     else if (v->strVal == "Spline") mp.interp = MorphInterp::Spline;
                                 }
+                                if (const FrameValue* keysVal = pv.findKey("keys")) {
+                                    encodeFrameValue(*keysVal, mp.rawKeysValue);
+                                }
+                                if (const FrameValue* cmv = pv.findKey("curveMeta")) {
+                                    encodeFrameValue(*cmv, mp.rawCurveMetaValue);
+                                }
+                                if (const FrameValue* tgv = pv.findKey("transformGroups")) {
+                                    encodeFrameValue(*tgv, mp.rawTransformGroupsValue);
+                                }
                                 if (const FrameValue* dArr = pv.findKey("deltas"); dArr && dArr->kind == FrameValue::Kind::Array) {
                                     for (const auto& row : dArr->arrayVal) {
                                         if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() < 2) continue;
                                         u32 vi = 0;
+                                        bool isHandleDelta = false;
+                                        std::string handleKey;
                                         if (row.arrayVal[0].kind == FrameValue::Kind::Int) vi = static_cast<u32>(std::max<i64>(0, row.arrayVal[0].intVal));
                                         else if (row.arrayVal[0].kind == FrameValue::Kind::String && !row.arrayVal[0].strVal.empty()) {
                                             const std::string& idStr = row.arrayVal[0].strVal;
-                                            if (idStr.rfind("h:", 0) == 0 || idStr.rfind("free:", 0) == 0) continue;
-                                            std::string_view key = idStr;
-                                            if (key.rfind("v:", 0) == 0) key.remove_prefix(2);
-                                            bool matchedVert = false;
-                                            for (u32 k = 0; k < mt.restCage.vertices.size(); ++k) {
-                                                if (mt.restCage.vertices[k].id == key || mt.restCage.vertices[k].id == idStr) {
-                                                    vi = k;
-                                                    matchedVert = true;
-                                                    break;
+                                            if (idStr.rfind("ha:", 0) == 0 || idStr.rfind("hb:", 0) == 0 ||
+                                                idStr.rfind("fi:", 0) == 0 || idStr.rfind("fo:", 0) == 0 ||
+                                                idStr.rfind("h:", 0) == 0 || idStr.rfind("free:", 0) == 0) {
+                                                isHandleDelta = true;
+                                                handleKey = idStr;
+                                            } else {
+                                                std::string_view key = idStr;
+                                                if (key.rfind("v:", 0) == 0) key.remove_prefix(2);
+                                                bool matchedVert = false;
+                                                for (u32 k = 0; k < mt.restCage.vertices.size(); ++k) {
+                                                    if (mt.restCage.vertices[k].id == key || mt.restCage.vertices[k].id == idStr) {
+                                                        vi = k;
+                                                        matchedVert = true;
+                                                        break;
+                                                    }
                                                 }
-                                            }
-                                            if (!matchedVert) {
-                                                size_t dig = 0;
-                                                while (dig < key.size() && !std::isdigit(static_cast<unsigned char>(key[dig]))) ++dig;
-                                                if (dig < key.size()) {
-                                                    vi = static_cast<u32>(std::strtoul(std::string(key.substr(dig)).c_str(), nullptr, 10));
-                                                    matchedVert = true;
+                                                if (!matchedVert) {
+                                                    size_t dig = 0;
+                                                    while (dig < key.size() && !std::isdigit(static_cast<unsigned char>(key[dig]))) ++dig;
+                                                    if (dig < key.size()) {
+                                                        vi = static_cast<u32>(std::strtoul(std::string(key.substr(dig)).c_str(), nullptr, 10));
+                                                        matchedVert = true;
+                                                    }
                                                 }
+                                                if (!matchedVert) continue;
                                             }
-                                            if (!matchedVert) continue;
                                         }
                                         const FrameValue& dv = row.arrayVal[1];
                                         if (dv.kind == FrameValue::Kind::Array && dv.arrayVal.size() >= 3) {
@@ -2451,7 +2468,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                                 static_cast<f32>(dv.arrayVal[1].asNumber(0.0) * mmToSceneScale),
                                                 static_cast<f32>(dv.arrayVal[2].asNumber(0.0) * mmToSceneScale)
                                             };
-                                            if (!mt.isSplineDomain && vi < importedVertexAliases.size()) {
+                                            if (isHandleDelta) {
+                                                mp.handleDeltas.emplace_back(std::move(handleKey), delta);
+                                            } else if (!mt.isSplineDomain && vi < importedVertexAliases.size()) {
                                                 // Shading may reorder and split a logical source
                                                 // vertex. Every alias must receive the same delta.
                                                 for (u32 alias : importedVertexAliases[vi]) mp.deltas.push_back({alias, delta});
@@ -2518,7 +2537,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 auto& pt = scene.ensurePhysicsTag(eid);
                 if (const FrameValue* v = phVal->findKey("version")) pt.version = static_cast<u32>(std::max<i64>(1, std::llround(v->asNumber(1.0))));
                 if (const FrameValue* v = phVal->findKey("enabled"); v && v->kind == FrameValue::Kind::Bool) pt.enabled = v->boolVal;
-                if (const FrameValue* v = phVal->findKey("damping")) pt.damping = v->asNumber(0.985);
+                if (const FrameValue* v = phVal->findKey("damping")) {
+                    const f64 rawD = std::clamp(v->asNumber(0.04), 0.0, 1.0);
+                    // Canonical Web HASH stores drag fraction (<= 0.5, e.g. 0.04); native uses retention (0.96).
+                    pt.damping = (rawD <= 0.5) ? (1.0 - rawD) : rawD;
+                }
                 if (const FrameValue* v = phVal->findKey("defaultMass")) pt.vertexMass = v->asNumber(1.0);
                 if (const FrameValue* v = phVal->findKey("substeps")) pt.iterations = static_cast<u32>(std::clamp(std::lround(v->asNumber(6.0)), 1l, 32l));
                 else if (const FrameValue* v2 = phVal->findKey("iterations")) pt.iterations = static_cast<u32>(std::clamp(std::lround(v2->asNumber(6.0)), 1l, 32l));
@@ -2553,8 +2576,45 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     for (const auto& m : mv->arrayVal) pt.vertexMasses.push_back(m.asNumber(1.0));
                 }
                 if (const FrameValue* cv = phVal->findKey("colliders"); cv && cv->kind == FrameValue::Kind::Array) {
+                    pt.colliders.clear();
                     pt.colliderEntityGuids.clear();
                     for (const auto& c : cv->arrayVal) {
+                        if (c.kind == FrameValue::Kind::String) {
+                            if (auto g = Guid128::fromHex(c.strVal)) pt.colliderEntityGuids.push_back(*g);
+                        } else if (c.kind == FrameValue::Kind::Object) {
+                            const FrameValue* tv = c.findKey("type");
+                            const FrameValue* rv = c.findKey("radius");
+                            if (!tv || tv->kind != FrameValue::Kind::String || !rv) continue;
+                            PhysicsCollider col{};
+                            col.radius = std::max(rv->asNumber(100.0) * mmToSceneScale, 1e-5);
+                            if (tv->strVal == "sphere") {
+                                col.kind = PhysicsCollider::Kind::Sphere;
+                                if (const FrameValue* ctr = c.findKey("center"); ctr && ctr->kind == FrameValue::Kind::Array && ctr->arrayVal.size() >= 3) {
+                                    col.a = {ctr->arrayVal[0].asNumber(0.0) * mmToSceneScale,
+                                             ctr->arrayVal[1].asNumber(0.0) * mmToSceneScale,
+                                             ctr->arrayVal[2].asNumber(0.0) * mmToSceneScale};
+                                    pt.colliders.push_back(col);
+                                }
+                            } else if (tv->strVal == "capsule") {
+                                col.kind = PhysicsCollider::Kind::Capsule;
+                                const FrameValue* av = c.findKey("a");
+                                const FrameValue* bv = c.findKey("b");
+                                if (av && av->kind == FrameValue::Kind::Array && av->arrayVal.size() >= 3 &&
+                                    bv && bv->kind == FrameValue::Kind::Array && bv->arrayVal.size() >= 3) {
+                                    col.a = {av->arrayVal[0].asNumber(0.0) * mmToSceneScale,
+                                             av->arrayVal[1].asNumber(0.0) * mmToSceneScale,
+                                             av->arrayVal[2].asNumber(0.0) * mmToSceneScale};
+                                    col.b = {bv->arrayVal[0].asNumber(0.0) * mmToSceneScale,
+                                             bv->arrayVal[1].asNumber(0.0) * mmToSceneScale,
+                                             bv->arrayVal[2].asNumber(0.0) * mmToSceneScale};
+                                    pt.colliders.push_back(col);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (const FrameValue* ce = phVal->findKey("colliderEntities"); ce && ce->kind == FrameValue::Kind::Array) {
+                    for (const auto& c : ce->arrayVal) {
                         if (c.kind == FrameValue::Kind::String) {
                             if (auto g = Guid128::fromHex(c.strVal)) pt.colliderEntityGuids.push_back(*g);
                         }
@@ -2752,8 +2812,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             (base && base->kind == FrameValue::Kind::Array)) continue;
                         AnimationTrack tr{};
                         tr.targetGuid   = desc.guid;
-                        tr.channel      = AnimChannelKind::CustomProperty;
-                        tr.propertyPath = path;
+                        f64 valScale    = 1.0;
+                        if (path == "param:intensity" && desc.kind == EntityKind::Light) {
+                            tr.channel = AnimChannelKind::LightIntensity;
+                        } else if (path == "param:offset" && desc.kind == EntityKind::Extrude) {
+                            tr.channel = AnimChannelKind::ExtrudeDepth;
+                            valScale = mmToSceneScale;
+                        } else {
+                            tr.channel      = AnimChannelKind::CustomProperty;
+                            tr.propertyPath = path;
+                        }
                         for (const auto& kv : kArr->arrayVal) {
                             if (kv.kind != FrameValue::Kind::Array || kv.arrayVal.size() < 2) continue;
                             const f64 f = kv.arrayVal[0].asNumber(0.0);
@@ -2762,8 +2830,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             if (const FrameValue* vv = kd.findKey("v")) {
                                 Keyframe kf{};
                                 kf.frame = f;
-                                kf.value = vv->asNumber(0.0);
-                                populateKeyTangents(kf, kd, 0u, 1.0);
+                                kf.value = vv->asNumber(0.0) * valScale;
+                                populateKeyTangents(kf, kd, 0u, valScale);
                                 tr.keys.push_back(kf);
                             }
                         }
@@ -2935,6 +3003,21 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
     }
 
+    // On HASH Merge, append incoming documentation with remapped "Object: <32-hex>" GUIDs (index.html:17780)
+    if (merge && doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
+        if (const FrameValue* docVal = doc.globalParameters->findKey("documentation");
+            docVal && docVal->kind == FrameValue::Kind::String && !SceneDocStore::isWhitespaceOnly(docVal->strVal)) {
+            std::unordered_map<std::string, std::string> hexGuidRemap;
+            hexGuidRemap.reserve(entityByGuid.size());
+            for (const auto& [origG, eid] : entityByGuid) {
+                if (scene.isAlive(eid)) {
+                    hexGuidRemap.emplace(origG.toHex(), scene.guids()[scene.toDense(eid)].toHex());
+                }
+            }
+            scene.documentation().mergeDocumentation(docVal->strVal, hexGuidRemap);
+        }
+    }
+
     // Restore Scene Documentation, Shading Mode (9 modes), Fields, Programs, Root AuthorData, Timeline & Animation tracks
     if (!merge && doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
         if (const FrameValue* smVal = doc.globalParameters->findKey("shadingMode")) {
@@ -3003,6 +3086,73 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
         if (const FrameValue* adVal = doc.globalParameters->findKey("authorData"); adVal && adVal->kind == FrameValue::Kind::Object) {
             importAuthorDataEnvelope(*adVal, K::zero, scene);
+        }
+        // Canonical web global.materials material animation tracks (index.html:37089, 21008)
+        if (const FrameValue* matAnims = doc.globalParameters->findKey("materials"); matAnims && matAnims->kind == FrameValue::Kind::Array) {
+            for (const auto& row : matAnims->arrayVal) {
+                if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() < 2) continue;
+                if (row.arrayVal[0].kind != FrameValue::Kind::String || row.arrayVal[1].kind != FrameValue::Kind::Array) continue;
+                std::string matHex = row.arrayVal[0].strVal;
+                if (matHex.rfind("mat:", 0) == 0) matHex.erase(0, 4);
+                const auto mgOpt = Guid128::fromHex(matHex);
+                if (!mgOpt.has_value()) continue;
+                for (const auto& pair : row.arrayVal[1].arrayVal) {
+                    if (pair.kind != FrameValue::Kind::Array || pair.arrayVal.size() < 2) continue;
+                    if (pair.arrayVal[0].kind != FrameValue::Kind::String || pair.arrayVal[1].kind != FrameValue::Kind::Object) continue;
+                    const std::string& pStr = pair.arrayVal[0].strVal;
+                    std::string prop = pStr;
+                    if (prop.rfind("material:", 0) == 0) prop.erase(0, 9);
+                    else if (prop.rfind("mat.", 0) == 0) prop.erase(0, 4);
+                    AnimChannelKind ch = AnimChannelKind::CustomProperty;
+                    std::string path;
+                    if (prop == "h") ch = AnimChannelKind::MatHue;
+                    else if (prop == "rough") ch = AnimChannelKind::MatRough;
+                    else if (prop == "metal") ch = AnimChannelKind::MatMetal;
+                    else if (prop == "opac") ch = AnimChannelKind::MatOpac;
+                    else path = "mat." + prop;
+                    const FrameValue* kArr = pair.arrayVal[1].findKey("keys");
+                    if (!kArr || kArr->kind != FrameValue::Kind::Array) continue;
+                    AnimationTrack tr{};
+                    tr.targetGuid = *mgOpt;
+                    tr.channel = ch;
+                    tr.propertyPath = path;
+                    for (const auto& kPair : kArr->arrayVal) {
+                        if (kPair.kind != FrameValue::Kind::Array || kPair.arrayVal.size() < 2) continue;
+                        if (kPair.arrayVal[1].kind != FrameValue::Kind::Object) continue;
+                        Keyframe kf{};
+                        kf.frame = kPair.arrayVal[0].asNumber(0.0);
+                        const FrameValue& ko = kPair.arrayVal[1];
+                        if (const FrameValue* v = ko.findKey("v")) kf.value = v->asNumber(0.0);
+                        if (const FrameValue* iv = ko.findKey("interp"); iv && iv->kind == FrameValue::Kind::String) {
+                            if (iv->strVal == "hard" || iv->strVal == "linear") kf.interp = InterpMode::Linear;
+                            else if (iv->strVal == "step") kf.interp = InterpMode::Step;
+                            else kf.interp = InterpMode::CubicBezier;
+                        }
+                        if (const FrameValue* av = ko.findKey("auto"); av && av->kind == FrameValue::Kind::Bool) kf.autoTangent = av->boolVal;
+                        if (const FrameValue* tin = ko.findKey("tin")) {
+                            kf.inTangent.x = -std::max(0.0, tin->asNumber(0.0));
+                            kf.hasInTangent = true;
+                        }
+                        if (const FrameValue* hin = ko.findKey("hin")) {
+                            kf.inTangent.y = hin->asNumber(0.0);
+                            kf.hasInTangent = true;
+                        }
+                        if (const FrameValue* tout = ko.findKey("tout")) {
+                            kf.outTangent.x = std::max(0.0, tout->asNumber(0.0));
+                            kf.hasOutTangent = true;
+                        }
+                        if (const FrameValue* hout = ko.findKey("hout")) {
+                            kf.outTangent.y = hout->asNumber(0.0);
+                            kf.hasOutTangent = true;
+                        }
+                        tr.keys.push_back(kf);
+                    }
+                    if (!tr.keys.empty()) {
+                        tr.recomputeAutoTangents();
+                        scene.animation().tracksMut().push_back(std::move(tr));
+                    }
+                }
+            }
         }
         // Canonical web global.frame & global.total (index.html:40689)
         if (const FrameValue* fv = doc.globalParameters->findKey("frame")) {
@@ -3308,7 +3458,8 @@ bool exportSceneToHash(const SceneStore& scene,
     // Export Scene Documentation, Shading Mode (9 modes), Fields, Programs, Root AuthorData, Timeline & Animation tracks
     const AuthorEnvelope* rootAd = scene.authorData().find(K::zero);
     const bool hasRootAd   = (rootAd && (!rootAd->records.empty() || !rootAd->retired.empty()));
-    const bool hasDoc      = !scene.documentation().text().empty();
+    const std::string normalizedDoc = SceneDocStore::normalizeForPersistence(scene.documentation().text());
+    const bool hasDoc      = !normalizedDoc.empty();
     const bool hasFields   = !scene.fields().all().empty();
     const bool hasPrograms = !scene.programs().all().empty();
     const bool hasShading  = (scene.savedShadingMode() != 2u);
@@ -3331,8 +3482,65 @@ bool exportSceneToHash(const SceneStore& scene,
         rootParams.objectVal.emplace_back("version", makeNum(1.0));
         rootParams.objectVal.emplace_back("frame", makeNum(frameInt));
         rootParams.objectVal.emplace_back("total", makeNum(totalInt));
-        // Required by Web HASH validator (index.html:41890, BUG-P017): g.materials must be an Array
+        // Required by Web HASH validator (index.html:41890, BUG-P017): g.materials is an Array of [matUid, [[path, track], ...]]
         FrameValue globalMaterialsArr{}; globalMaterialsArr.kind = FrameValue::Kind::Array;
+        {
+            std::unordered_map<std::string, std::vector<const AnimationTrack*>> matTracksByUid;
+            for (const auto& tr : scene.animation().tracks()) {
+                if (tr.keys.empty()) continue;
+                const bool isMatCh = (tr.channel >= AnimChannelKind::MatHue && tr.channel <= AnimChannelKind::MatOpac) ||
+                                     (tr.channel == AnimChannelKind::CustomProperty && tr.propertyPath.starts_with("mat."));
+                if (!isMatCh) continue;
+                matTracksByUid[tr.targetGuid.toHex()].push_back(&tr);
+            }
+            for (const auto& [matHex, trList] : matTracksByUid) {
+                FrameValue mEntry{}; mEntry.kind = FrameValue::Kind::Array;
+                mEntry.arrayVal.push_back(makeStr(matHex));
+                FrameValue tracksForMat{}; tracksForMat.kind = FrameValue::Kind::Array;
+                for (const AnimationTrack* tr : trList) {
+                    std::string propPath;
+                    if (tr->channel == AnimChannelKind::MatHue)        propPath = "material:h";
+                    else if (tr->channel == AnimChannelKind::MatRough) propPath = "material:rough";
+                    else if (tr->channel == AnimChannelKind::MatMetal) propPath = "material:metal";
+                    else if (tr->channel == AnimChannelKind::MatOpac)  propPath = "material:opac";
+                    else if (tr->propertyPath.starts_with("mat."))     propPath = "material:" + tr->propertyPath.substr(4);
+                    else continue;
+                    FrameValue trObj{}; trObj.kind = FrameValue::Kind::Object;
+                    trObj.objectVal.emplace_back("kind", makeStr("number"));
+                    trObj.objectVal.emplace_back("dimensions", makeNum(1.0));
+                    trObj.objectVal.emplace_back("base", makeNum(tr->keys.front().value));
+                    FrameValue keysA{}; keysA.kind = FrameValue::Kind::Array;
+                    for (size_t ki = 0; ki < tr->keys.size(); ++ki) {
+                        const auto& kf = tr->keys[ki];
+                        FrameValue kPair{}; kPair.kind = FrameValue::Kind::Array;
+                        kPair.arrayVal.push_back(makeNum(kf.frame));
+                        FrameValue kObj{}; kObj.kind = FrameValue::Kind::Object;
+                        kObj.objectVal.emplace_back("v", makeNum(kf.value));
+                        kObj.objectVal.emplace_back("interp", makeStr(kf.interp == InterpMode::Linear ? "hard" : (kf.interp == InterpMode::Step ? "step" : "soft")));
+                        kObj.objectVal.emplace_back("auto", makeBool(kf.autoTangent));
+                        if (kf.hasInTangent || (!kf.autoTangent && ki > 0)) {
+                            kObj.objectVal.emplace_back("tin", makeNum(std::max(0.0, -kf.inTangent.x)));
+                            kObj.objectVal.emplace_back("hin", makeNum(kf.inTangent.y));
+                        }
+                        if (kf.hasOutTangent || (!kf.autoTangent && ki + 1u < tr->keys.size())) {
+                            kObj.objectVal.emplace_back("tout", makeNum(std::max(0.0, kf.outTangent.x)));
+                            kObj.objectVal.emplace_back("hout", makeNum(kf.outTangent.y));
+                        }
+                        kPair.arrayVal.push_back(std::move(kObj));
+                        keysA.arrayVal.push_back(std::move(kPair));
+                    }
+                    trObj.objectVal.emplace_back("keys", std::move(keysA));
+                    FrameValue pair{}; pair.kind = FrameValue::Kind::Array;
+                    pair.arrayVal.push_back(makeStr(std::move(propPath)));
+                    pair.arrayVal.push_back(std::move(trObj));
+                    tracksForMat.arrayVal.push_back(std::move(pair));
+                }
+                if (!tracksForMat.arrayVal.empty()) {
+                    mEntry.arrayVal.push_back(std::move(tracksForMat));
+                    globalMaterialsArr.arrayVal.push_back(std::move(mEntry));
+                }
+            }
+        }
         rootParams.objectVal.emplace_back("materials", std::move(globalMaterialsArr));
 
         if (hasShading) {
@@ -3343,7 +3551,7 @@ bool exportSceneToHash(const SceneStore& scene,
             rootParams.objectVal.emplace_back("shadingMode", makeStr(kShadeNames[sm]));
         }
         if (hasDoc) {
-            rootParams.objectVal.emplace_back("documentation", makeStr(scene.documentation().text()));
+            rootParams.objectVal.emplace_back("documentation", makeStr(normalizedDoc));
         }
         if (hasFields) {
             FrameValue fArr{}; fArr.kind = FrameValue::Kind::Array;
@@ -4108,11 +4316,15 @@ bool exportSceneToHash(const SceneStore& scene,
                 tv.objectVal.push_back({"uid", makeStr(!mt->uid.empty() ? mt->uid : morphUid.toHex())});
                 tv.objectVal.push_back({"kind", makeStr("morph")});
                 tv.objectVal.push_back({"domain", makeStr(mt->isSplineDomain ? "spline" : "polygon")});
-                std::string actId = mt->activePoseId;
-                if (actId.empty() && mt->activePoseIndex < mt->poses.size()) actId = mt->poses[mt->activePoseIndex].id;
+                const MorphMode saveMode = mt->editSession.active ? mt->editSession.origMode : mt->mode;
+                const u32 saveActiveIdx = mt->editSession.active ? mt->editSession.origActivePoseIndex : mt->activePoseIndex;
+                std::string actId = mt->editSession.active
+                                        ? (saveActiveIdx < mt->poses.size() ? mt->poses[saveActiveIdx].id : std::string{})
+                                        : mt->activePoseId;
+                if (actId.empty() && saveActiveIdx < mt->poses.size()) actId = mt->poses[saveActiveIdx].id;
                 if (!actId.empty()) tv.objectVal.push_back({"active", makeStr(actId)});
                 FrameValue prObj{}; prObj.kind = FrameValue::Kind::Object;
-                prObj.objectVal.push_back({"mode", makeStr(mt->mode == MorphMode::Solve ? "Solve" : (mt->mode == MorphMode::Edit ? "Edit" : "Modelling"))});
+                prObj.objectVal.push_back({"mode", makeStr(saveMode == MorphMode::Solve ? "Solve" : (saveMode == MorphMode::Edit ? "Edit" : "Modelling"))});
                 const SplineCageData* refCage = nullptr;
                 if (mt->isSplineDomain) {
                     if (!mt->restCage.vertices.empty()) refCage = &mt->restCage;
@@ -4130,39 +4342,71 @@ bool exportSceneToHash(const SceneStore& scene,
                 FrameValue pArr{}; pArr.kind = FrameValue::Kind::Array;
                 for (size_t pi = 0; pi < mt->poses.size(); ++pi) {
                     const auto& mp = mt->poses[pi];
-                    if (!mp.name.empty()) prObj.objectVal.push_back({mp.name, makeDbl(mp.weight)});
+                    const f64 saveWeight = (mt->editSession.active && pi < mt->editSession.origWeights.size())
+                                               ? mt->editSession.origWeights[pi]
+                                               : mp.weight;
+                    if (!mp.name.empty()) prObj.objectVal.push_back({mp.name, makeDbl(saveWeight)});
                     FrameValue pv{}; pv.kind = FrameValue::Kind::Object;
                     pv.objectVal.push_back({"id", makeStr(!mp.id.empty() ? mp.id : ("pose_" + std::to_string(pi)))});
                     pv.objectVal.push_back({"name", makeStr(mp.name)});
-                    pv.objectVal.push_back({"weight", makeDbl(mp.weight)});
+                    pv.objectVal.push_back({"weight", makeDbl(saveWeight)});
                     pv.objectVal.push_back({"min", makeDbl(mp.minWeight)});
                     pv.objectVal.push_back({"max", makeDbl(mp.maxWeight)});
                     pv.objectVal.push_back({"nativeCurves", makeBool(mp.nativeCurves)});
                     pv.objectVal.push_back({"interpolation", makeStr(mp.interp == MorphInterp::Arc ? "Arc" : (mp.interp == MorphInterp::Spline ? "Spline" : "Linear"))});
-                    // Point Morph poses must omit `keys` (Web rejects `keys` + non-empty `deltas`, BUG-P036)
-                    FrameValue dArr{}; dArr.kind = FrameValue::Kind::Array;
-                    std::unordered_set<std::string> emittedKeys;
-                    for (const auto& [vi, delta] : mp.deltas) {
-                        std::string keyStr;
-                        if (mt->isSplineDomain && refCage && vi < refCage->vertices.size() && !refCage->vertices[vi].id.empty()) {
-                            const std::string& rawId = refCage->vertices[vi].id;
-                            keyStr = (rawId.rfind("v:", 0) == 0) ? rawId : ("v:" + rawId);
-                        } else if (mt->isSplineDomain) {
-                            keyStr = "v:v" + std::to_string(vi);
-                        } else {
-                            keyStr = std::to_string(vi < sourceVertexMap.size() ? sourceVertexMap[vi] : vi);
+                    bool emittedVerbatimKeys = false;
+                    if (!mp.rawKeysValue.empty() && mp.deltas.empty() && mp.handleDeltas.empty()) {
+                        FrameValue kv{};
+                        if (decodeFrameValue(mp.rawKeysValue, kv)) {
+                            pv.objectVal.push_back({"keys", std::move(kv)});
+                            emittedVerbatimKeys = true;
                         }
-                        if (!emittedKeys.insert(keyStr).second) continue;
-                        FrameValue row{}; row.kind = FrameValue::Kind::Array;
-                        row.arrayVal.push_back(makeStr(std::move(keyStr)));
-                        FrameValue dv{}; dv.kind = FrameValue::Kind::Array;
-                        dv.arrayVal.push_back(makeDbl(delta.x * sceneToMmScale));
-                        dv.arrayVal.push_back(makeDbl(delta.y * sceneToMmScale));
-                        dv.arrayVal.push_back(makeDbl(delta.z * sceneToMmScale));
-                        row.arrayVal.push_back(std::move(dv));
-                        dArr.arrayVal.push_back(std::move(row));
                     }
-                    pv.objectVal.push_back({"deltas", std::move(dArr)});
+                    if (!mp.rawCurveMetaValue.empty()) {
+                        FrameValue cmv{};
+                        if (decodeFrameValue(mp.rawCurveMetaValue, cmv)) pv.objectVal.push_back({"curveMeta", std::move(cmv)});
+                    }
+                    if (!mp.rawTransformGroupsValue.empty()) {
+                        FrameValue tgv{};
+                        if (decodeFrameValue(mp.rawTransformGroupsValue, tgv)) pv.objectVal.push_back({"transformGroups", std::move(tgv)});
+                    }
+                    if (!emittedVerbatimKeys) {
+                        // Point Morph poses must omit `keys` (Web rejects `keys` + non-empty `deltas`, BUG-P036)
+                        FrameValue dArr{}; dArr.kind = FrameValue::Kind::Array;
+                        std::unordered_set<std::string> emittedKeys;
+                        for (const auto& [vi, delta] : mp.deltas) {
+                            std::string keyStr;
+                            if (mt->isSplineDomain && refCage && vi < refCage->vertices.size() && !refCage->vertices[vi].id.empty()) {
+                                const std::string& rawId = refCage->vertices[vi].id;
+                                keyStr = (rawId.rfind("v:", 0) == 0) ? rawId : ("v:" + rawId);
+                            } else if (mt->isSplineDomain) {
+                                keyStr = "v:v" + std::to_string(vi);
+                            } else {
+                                keyStr = std::to_string(vi < sourceVertexMap.size() ? sourceVertexMap[vi] : vi);
+                            }
+                            if (!emittedKeys.insert(keyStr).second) continue;
+                            FrameValue row{}; row.kind = FrameValue::Kind::Array;
+                            row.arrayVal.push_back(makeStr(std::move(keyStr)));
+                            FrameValue dv{}; dv.kind = FrameValue::Kind::Array;
+                            dv.arrayVal.push_back(makeDbl(delta.x * sceneToMmScale));
+                            dv.arrayVal.push_back(makeDbl(delta.y * sceneToMmScale));
+                            dv.arrayVal.push_back(makeDbl(delta.z * sceneToMmScale));
+                            row.arrayVal.push_back(std::move(dv));
+                            dArr.arrayVal.push_back(std::move(row));
+                        }
+                        for (const auto& [hk, hdelta] : mp.handleDeltas) {
+                            if (!emittedKeys.insert(hk).second) continue;
+                            FrameValue row{}; row.kind = FrameValue::Kind::Array;
+                            row.arrayVal.push_back(makeStr(hk));
+                            FrameValue dv{}; dv.kind = FrameValue::Kind::Array;
+                            dv.arrayVal.push_back(makeDbl(hdelta.x * sceneToMmScale));
+                            dv.arrayVal.push_back(makeDbl(hdelta.y * sceneToMmScale));
+                            dv.arrayVal.push_back(makeDbl(hdelta.z * sceneToMmScale));
+                            row.arrayVal.push_back(std::move(dv));
+                            dArr.arrayVal.push_back(std::move(row));
+                        }
+                        pv.objectVal.push_back({"deltas", std::move(dArr)});
+                    }
                     pArr.arrayVal.push_back(std::move(pv));
                 }
                 tv.objectVal.push_back({"params", std::move(prObj)});
@@ -4321,7 +4565,9 @@ bool exportSceneToHash(const SceneStore& scene,
                 ph.objectVal.push_back({"version", std::move(verV)});
                 ph.objectVal.push_back({"enabled", makeBool(pt->enabled)});
                 ph.objectVal.push_back({"defaultMass", makeDbl(pt->vertexMass)});
-                ph.objectVal.push_back({"damping", makeDbl(pt->damping)});
+                // Canonical Web HASH damping is drag fraction (1 - retention) in [0..1]
+                const f64 webDrag = (pt->damping > 0.5) ? std::clamp(1.0 - pt->damping, 0.0, 1.0) : std::clamp(pt->damping, 0.0, 1.0);
+                ph.objectVal.push_back({"damping", makeDbl(webDrag)});
                 ph.objectVal.push_back({"stiffness", makeDbl(pt->stretchStiff)});
                 ph.objectVal.push_back({"bendStiffness", makeDbl(pt->bendStiff)});
                 ph.objectVal.push_back({"followStiffness", makeDbl(pt->followStiff)});
@@ -4358,9 +4604,39 @@ bool exportSceneToHash(const SceneStore& scene,
                     }
                 }
                 ph.objectVal.push_back({"masses", std::move(massesObj)});
+                // Canonical Web HASH physics.colliders contains analytic {type:"sphere"|"capsule"} objects in mm
                 FrameValue cv{}; cv.kind = FrameValue::Kind::Array;
-                for (const Guid128& cg : pt->colliderEntityGuids) cv.arrayVal.push_back(makeStr(cg.toHex()));
+                for (const auto& col : pt->colliders) {
+                    FrameValue co{}; co.kind = FrameValue::Kind::Object;
+                    if (col.kind == PhysicsCollider::Kind::Sphere) {
+                        co.objectVal.push_back({"type", makeStr("sphere")});
+                        FrameValue ctr{}; ctr.kind = FrameValue::Kind::Array;
+                        ctr.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
+                        ctr.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
+                        ctr.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
+                        co.objectVal.push_back({"center", std::move(ctr)});
+                    } else {
+                        co.objectVal.push_back({"type", makeStr("capsule")});
+                        FrameValue av{}; av.kind = FrameValue::Kind::Array;
+                        av.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
+                        av.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
+                        av.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
+                        FrameValue bv{}; bv.kind = FrameValue::Kind::Array;
+                        bv.arrayVal.push_back(makeDbl(col.b.x * sceneToMmScale));
+                        bv.arrayVal.push_back(makeDbl(col.b.y * sceneToMmScale));
+                        bv.arrayVal.push_back(makeDbl(col.b.z * sceneToMmScale));
+                        co.objectVal.push_back({"a", std::move(av)});
+                        co.objectVal.push_back({"b", std::move(bv)});
+                    }
+                    co.objectVal.push_back({"radius", makeDbl(col.radius * sceneToMmScale)});
+                    cv.arrayVal.push_back(std::move(co));
+                }
                 ph.objectVal.push_back({"colliders", std::move(cv)});
+                if (!pt->colliderEntityGuids.empty()) {
+                    FrameValue ce{}; ce.kind = FrameValue::Kind::Array;
+                    for (const Guid128& cg : pt->colliderEntityGuids) ce.arrayVal.push_back(makeStr(cg.toHex()));
+                    ph.objectVal.push_back({"colliderEntities", std::move(ce)});
+                }
                 objParams.objectVal.push_back({"physics", std::move(ph)});
             }
             // Keep native-only authored controls in a standard typed opaque
@@ -4560,34 +4836,46 @@ bool exportSceneToHash(const SceneStore& scene,
                 emitVec3Anim("rotation", AnimChannelKind::RotX, AnimChannelKind::RotY, AnimChannelKind::RotZ, 1.0, Mat4d::extractEulerXYZ(locals[i]) * (180.0 / kPiD));
                 emitVec3Anim("scale",    AnimChannelKind::SclX, AnimChannelKind::SclY, AnimChannelKind::SclZ, 1.0, locals[i].columnLengths());
                 for (const auto& tr : scene.animation().tracks()) {
-                    if (tr.targetGuid != oid || tr.channel != AnimChannelKind::CustomProperty || tr.propertyPath.empty() || tr.keys.empty()) continue;
+                    if (tr.targetGuid != oid || tr.keys.empty()) continue;
+                    std::string webPath;
+                    f64 unitScale = 1.0;
+                    if (tr.channel == AnimChannelKind::LightIntensity) {
+                        webPath = "param:intensity";
+                    } else if (tr.channel == AnimChannelKind::ExtrudeDepth) {
+                        webPath = "param:offset";
+                        unitScale = sceneToMmScale;
+                    } else if (tr.channel == AnimChannelKind::CustomProperty && !tr.propertyPath.empty()) {
+                        webPath = tr.propertyPath;
+                    } else {
+                        continue;
+                    }
                     FrameValue trObj{}; trObj.kind = FrameValue::Kind::Object;
                     trObj.objectVal.push_back({"kind", makeStr("number")});
                     trObj.objectVal.push_back({"dimensions", makeInt(1)});
-                    trObj.objectVal.push_back({"base", makeDbl(tr.keys.front().value)});
+                    trObj.objectVal.push_back({"base", makeDbl(tr.keys.front().value * unitScale)});
                     FrameValue keysA{}; keysA.kind = FrameValue::Kind::Array;
                     for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
                         const auto& kf = tr.keys[ki];
                         FrameValue kPair{}; kPair.kind = FrameValue::Kind::Array;
                         kPair.arrayVal.push_back(makeDbl(kf.frame));
                         FrameValue kObj{}; kObj.kind = FrameValue::Kind::Object;
-                        kObj.objectVal.push_back({"v", makeDbl(kf.value)});
+                        kObj.objectVal.push_back({"v", makeDbl(kf.value * unitScale)});
                         kObj.objectVal.push_back({"interp", makeStr(interpToWebStr(kf.interp))});
                         kObj.objectVal.push_back({"auto", makeBool(kf.autoTangent)});
                         if (kf.hasInTangent || (!kf.autoTangent && ki > 0)) {
                             kObj.objectVal.push_back({"tin", makeDbl(std::max(0.0, -kf.inTangent.x))});
-                            kObj.objectVal.push_back({"hin", makeDbl(kf.inTangent.y)});
+                            kObj.objectVal.push_back({"hin", makeDbl(kf.inTangent.y * unitScale)});
                         }
                         if (kf.hasOutTangent || (!kf.autoTangent && ki + 1u < tr.keys.size())) {
                             kObj.objectVal.push_back({"tout", makeDbl(std::max(0.0, kf.outTangent.x))});
-                            kObj.objectVal.push_back({"hout", makeDbl(kf.outTangent.y)});
+                            kObj.objectVal.push_back({"hout", makeDbl(kf.outTangent.y * unitScale)});
                         }
                         kPair.arrayVal.push_back(std::move(kObj));
                         keysA.arrayVal.push_back(std::move(kPair));
                     }
                     trObj.objectVal.push_back({"keys", std::move(keysA)});
                     FrameValue row{}; row.kind = FrameValue::Kind::Array;
-                    row.arrayVal.push_back(makeStr(tr.propertyPath));
+                    row.arrayVal.push_back(makeStr(std::move(webPath)));
                     row.arrayVal.push_back(std::move(trObj));
                     animArr.arrayVal.push_back(std::move(row));
                 }

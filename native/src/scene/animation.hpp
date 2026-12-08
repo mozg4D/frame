@@ -4,6 +4,7 @@
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -101,10 +102,10 @@ struct PointDeformTrack {
 struct TimelineState {
     f64  fps          = 60.0;
     f64  startFrame   = 0.0;
-    f64  endFrame     = 240.0;
+    f64  endFrame     = 120.0;
     f64  currentFrame = 0.0;
     bool playing      = false;
-    bool loop         = true;
+    bool loop         = false;
     bool autoKey      = false;
 };
 
@@ -135,9 +136,14 @@ public:
     bool setKeyInterpolation(Guid128 target, AnimChannelKind ch, f64 frame, InterpMode interp, f64 tol = 0.25, std::string_view propertyPath = {});
     void setPointDeformKey(Guid128 target, bool isSpline, f64 frame, std::vector<Vec3f> positions, InterpMode interp = InterpMode::Linear);
     void removeAllTracksFor(Guid128 target);
+    bool removeAllTracksForWithUndo(SceneStore& scene, Guid128 target);
+    void pruneEmptyTracks();
+    void renameMorphPoseTracks(Guid128 target, std::string_view tagUid, std::string_view oldName, std::string_view newName);
+    void removeMorphPoseTracks(Guid128 target, std::string_view tagUid, std::string_view poseName, u32 poseIdx);
 
     // High-level SceneStore Undo-aware authoring (preserves current playhead on Undo/Redo per Frame contract!)
     bool setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f64 frame, InterpMode interp = InterpMode::CubicBezier);
+    bool setEntitiesPsrKeysWithUndo(SceneStore& scene, std::span<const EntityId> ids, f64 frame, InterpMode interp = InterpMode::CubicBezier);
     bool setSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, f64 value, std::string_view propertyPath = {});
     bool deleteSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::string_view propertyPath = {});
     bool deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityId id, f64 frame);
@@ -149,6 +155,14 @@ public:
 
     // Advances fixed-60fps playback by `dtSec` and evaluates active tracks into SceneStore
     bool advancePlayback(SceneStore& scene, f64 dtSec);
+    void stopPlayback() { timeline_.playing = false; playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; }
+    void resetPlaybackClock() { playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; }
+    bool lastAdvanceWrappedLoop() const { return lastAdvanceWrappedLoop_; }
+    bool lastAdvanceSteppedFrame() const { return lastAdvanceSteppedFrame_; }
+    f64  lastPlaybackSpeed() const { return lastPlaybackSpeed_; }
+
+    // Evaluates animated parent world transform chain at `frame` (for Motion Path render/pick/drag parity!)
+    Mat4d evaluateParentWorldAt(const SceneStore& scene, EntityId id, f64 frame) const;
 
     // Samples 3D world motion path + keyframe marker world positions for viewport Motion Path helper
     bool sampleEntityMotionPath(const SceneStore& scene,
@@ -160,8 +174,11 @@ public:
 
     // Navigation helpers for Timeline UI
     std::vector<f64> collectKeyFrames(Guid128 filterTarget = {}) const;
+    std::vector<f64> collectKeyFrames(std::span<const Guid128> filterTargets) const;
     f64              findNextKeyFrame(f64 fromFrame, Guid128 filterTarget = {}) const;
     f64              findPrevKeyFrame(f64 fromFrame, Guid128 filterTarget = {}) const;
+    f64              findNextKeyFrame(f64 fromFrame, std::span<const Guid128> filterTargets) const;
+    f64              findPrevKeyFrame(f64 fromFrame, std::span<const Guid128> filterTargets) const;
 
 private:
     // Runtime provenance only: crease/UV aliases can split, merge and reorder
@@ -178,6 +195,10 @@ private:
     std::vector<PointDeformTrack> pointTracks_;
     std::unordered_map<Guid128, PointDeformBinding, Guid128Hash> pointBindings_;
     u64                           revision_ = 1;
+    f64                           playbackAccumSec_ = 0.0;
+    f64                           lastPlaybackSpeed_ = 1.0;
+    bool                          lastAdvanceWrappedLoop_ = false;
+    bool                          lastAdvanceSteppedFrame_ = false;
 };
 
 } // namespace frame

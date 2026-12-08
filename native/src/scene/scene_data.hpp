@@ -18,27 +18,101 @@ namespace frame {
 
 class SceneDocStore {
 public:
-    static constexpr size_t kMaxUtf16CodeUnits = 4u * 1024u * 1024u; // 4M UTF-16 code units
+    static constexpr size_t kMaxUtf16CodeUnits = 1048576u;           // 1 Mi UTF-16 code units (index.html FrameDocumentation.limit)
+    static constexpr size_t kMaxHistoryChars   = 4u * 1024u * 1024u; // 4 Mi character budget across local Undo/Redo history
+
+    static bool isWhitespaceOnly(std::string_view s) {
+        for (char ch : s) {
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f' && ch != '\v') return false;
+        }
+        return true;
+    }
+
+    static std::string normalizeForPersistence(std::string_view s) {
+        if (isWhitespaceOnly(s)) return {};
+        return std::string(s);
+    }
 
     void reset() {
+        const bool hadState = (revision_ > 0u || !text_.empty() || !undoStack_.empty() || !redoStack_.empty());
         text_.clear();
         undoStack_.clear();
         redoStack_.clear();
         lastEditSec_  = -1e30;
         groupSealed_  = true;
         ++epoch_;
-        revision_ = 0;
+        if (hadState) {
+            revision_ = std::max(revision_ + 1u, (epoch_ > 1u ? (epoch_ - 1u) * 1000000u : 1u));
+        }
     }
 
     void loadFromHash(std::string text) {
+        if (isWhitespaceOnly(text)) text.clear();
         clampToUtf16Cap(text);
+        const bool hadState = (revision_ > 0u || !text_.empty() || !text.empty() || !undoStack_.empty() || !redoStack_.empty());
         text_ = std::move(text);
         undoStack_.clear();
         redoStack_.clear();
         lastEditSec_  = -1e30;
         groupSealed_  = true;
         ++epoch_;
-        ++revision_;
+        if (hadState) {
+            revision_ = std::max(revision_ + 1u, (epoch_ > 1u ? (epoch_ - 1u) * 1000000u : 1u));
+        }
+    }
+
+    // Remap "Object: <32-hex-guid>" lines and append imported documentation during HASH Merge.
+    bool mergeDocumentation(std::string_view incoming,
+                            const std::unordered_map<std::string, std::string>& hexGuidRemap) {
+        if (isWhitespaceOnly(incoming)) return false;
+        std::string remapped;
+        remapped.reserve(incoming.size());
+        size_t pos = 0;
+        while (pos < incoming.size()) {
+            size_t nl = incoming.find('\n', pos);
+            const bool hasNl = (nl != std::string_view::npos);
+            std::string_view line = hasNl ? incoming.substr(pos, nl - pos) : incoming.substr(pos);
+            std::string_view trimmed = line;
+            size_t lead = 0;
+            while (lead < trimmed.size() && (trimmed[lead] == ' ' || trimmed[lead] == '\t')) ++lead;
+            std::string_view rest = trimmed.substr(lead);
+            if (rest.size() >= 7u && rest.substr(0, 7u) == "Object:") {
+                size_t p = 7u;
+                while (p < rest.size() && (rest[p] == ' ' || rest[p] == '\t')) ++p;
+                size_t hEnd = p;
+                while (hEnd < rest.size() &&
+                       ((rest[hEnd] >= '0' && rest[hEnd] <= '9') ||
+                        (rest[hEnd] >= 'a' && rest[hEnd] <= 'f') ||
+                        (rest[hEnd] >= 'A' && rest[hEnd] <= 'F'))) ++hEnd;
+                if (hEnd - p == 32u) {
+                    std::string lowerHex(rest.substr(p, 32u));
+                    for (char& c : lowerHex) if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+                    auto it = hexGuidRemap.find(lowerHex);
+                    if (it != hexGuidRemap.end()) {
+                        remapped.append(line.substr(0, lead + p));
+                        remapped.append(it->second);
+                        remapped.append(rest.substr(hEnd));
+                        if (hasNl) remapped.push_back('\n');
+                        pos = hasNl ? nl + 1u : incoming.size();
+                        continue;
+                    }
+                }
+            }
+            remapped.append(line);
+            if (hasNl) remapped.push_back('\n');
+            pos = hasNl ? nl + 1u : incoming.size();
+        }
+        std::string combined;
+        if (isWhitespaceOnly(text_)) {
+            combined = std::move(remapped);
+        } else {
+            combined = text_;
+            combined += "\n\n--- Imported scene documentation ---\n";
+            combined += remapped;
+        }
+        if (utf16CodeUnitCount(combined) > kMaxUtf16CodeUnits) return false;
+        sealUndoBarrier();
+        return setText(std::move(combined), true, -1.0);
     }
 
     // Explicit flush/seal barrier so subsequent typing starts a fresh Undo group (e.g. on blur/paste/save)
@@ -73,12 +147,20 @@ public:
                     prev.offset = patch.offset;
                     coalesced = true;
                 }
+                // Coalesce contiguous forward-delete (VK_DELETE)
+                else if (patch.inserted.empty() && prev.inserted.empty() &&
+                         patch.offset == prev.offset &&
+                         patch.removed.size() <= 4u) {
+                    prev.removed += patch.removed;
+                    coalesced = true;
+                }
             }
             if (!coalesced) {
                 if (undoStack_.size() >= kMaxUndoSteps) undoStack_.erase(undoStack_.begin());
                 undoStack_.push_back(std::move(patch));
             }
             redoStack_.clear();
+            enforceHistoryCharBudget();
             groupSealed_ = isWordBoundary;
             if (nowSec >= 0.0) lastEditSec_ = nowSec;
         }
@@ -96,6 +178,7 @@ public:
             text_.replace(p.offset, p.inserted.size(), p.removed);
         }
         redoStack_.push_back(std::move(p));
+        enforceHistoryCharBudget();
         ++revision_;
         return true;
     }
@@ -109,6 +192,7 @@ public:
             text_.replace(p.offset, p.removed.size(), p.inserted);
         }
         undoStack_.push_back(std::move(p));
+        enforceHistoryCharBudget();
         ++revision_;
         return true;
     }
@@ -138,6 +222,21 @@ private:
         std::string removed;
         std::string inserted;
     };
+
+    void enforceHistoryCharBudget() {
+        auto totalChars = [&]() {
+            size_t n = 0;
+            for (const auto& p : undoStack_) n += p.removed.size() + p.inserted.size();
+            for (const auto& p : redoStack_) n += p.removed.size() + p.inserted.size();
+            return n;
+        };
+        while (totalChars() > kMaxHistoryChars && undoStack_.size() > 1u) {
+            undoStack_.erase(undoStack_.begin());
+        }
+        while (totalChars() > kMaxHistoryChars && redoStack_.size() > 1u) {
+            redoStack_.erase(redoStack_.begin());
+        }
+    }
 
     static DocPatch computeDiff(const std::string& before, const std::string& after) {
         size_t pref = 0;

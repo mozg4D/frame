@@ -1691,9 +1691,17 @@ void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
             }
             scene.setSelection(preDupSelection_);
         } else {
-            // Commit ONE combined Undo entry containing created copies at their final transforms!
+            // Commit ONE combined Undo entry containing created copies at their final transforms + selection restore!
             HistoryEntry hist{};
             hist.label = "Ctrl-Duplicate";
+            std::vector<Guid128> beforeSelGuids;
+            for (EntityId sid : preDupSelection_) {
+                if (scene.isAlive(sid)) beforeSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
+            }
+            std::vector<Guid128> afterSelGuids;
+            for (EntityId sid : scene.selectedEntities()) {
+                if (scene.isAlive(sid)) afterSelGuids.push_back(scene.guids()[scene.toDense(sid)]);
+            }
             for (auto& sn : duplicatedCreateSnaps_) {
                 EntityId eid = scene.findByGuid(sn.guid);
                 if (eid.isValid()) {
@@ -1702,7 +1710,28 @@ void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
                 }
                 hist.ops.push_back(HistoryEntityCreateOp{sn});
             }
-            if (!hist.ops.empty()) scene.commitHistory(std::move(hist));
+            if (!hist.ops.empty()) {
+                HistoryCustomOp selOp{};
+                selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
+                selOp.undoFn = [&scene, beforeSelGuids]() {
+                    std::vector<EntityId> ids;
+                    for (const Guid128& g : beforeSelGuids) {
+                        const EntityId eid = scene.findByGuid(g);
+                        if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+                    }
+                    scene.setSelection(ids);
+                };
+                selOp.redoFn = [&scene, afterSelGuids]() {
+                    std::vector<EntityId> ids;
+                    for (const Guid128& g : afterSelGuids) {
+                        const EntityId eid = scene.findByGuid(g);
+                        if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+                    }
+                    scene.setSelection(ids);
+                };
+                hist.ops.push_back(std::move(selOp));
+                scene.commitHistory(std::move(hist));
+            }
         }
     } else if (moved_ && !snapshots_.empty()) {
         TransformDeltaEntry entry{};
@@ -1822,8 +1851,11 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
     dragging_             = true;
     componentDrag_        = true;
     hasSnapTarget_        = false;
-    moved_                = false;
-    startMouseX_          = mouseX;
+    moved_                    = false;
+    beforeHasTempCompPivot_   = hasTempCompPivot_;
+    beforeTempCompPivotWorld_ = tempCompPivotWorld_;
+    beforeTempCompBasis_      = tempCompBasis_;
+    startMouseX_              = mouseX;
     startMouseY_          = mouseY;
     startUiScale_         = uiScale;
     startWorldSize_       = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
@@ -2272,6 +2304,11 @@ void TransformGizmo::cancelComponentDrag(CanonicalMesh& mesh,
     if (!dragging_ || !componentDrag_) return;
     mesh           = std::move(compBeforeMesh_);
     if (sel) *sel  = compBeforeSel_;
+    if (dragPivotEdit_) {
+        hasTempCompPivot_   = beforeHasTempCompPivot_;
+        tempCompPivotWorld_ = beforeTempCompPivotWorld_;
+        tempCompBasis_      = beforeTempCompBasis_;
+    }
     compBeforeMesh_ = CanonicalMesh{};
     compBeforeSel_.clear();
     compStartPositions_.clear();
@@ -2347,8 +2384,11 @@ bool TransformGizmo::beginSplineDrag(const SceneStore& scene,
     hasSnapTarget_     = false;
     moved_             = false;
     startMouseX_       = mouseX;
-    startMouseY_       = mouseY;
-    startUiScale_      = uiScale;
+    startMouseY_              = mouseY;
+    startUiScale_             = uiScale;
+    beforeHasTempCompPivot_   = hasTempCompPivot_;
+    beforeTempCompPivotWorld_ = tempCompPivotWorld_;
+    beforeTempCompBasis_      = tempCompBasis_;
     startWorldSize_    = std::max(cam.worldPerPixelAt(startPivotWorld_, viewH) * static_cast<f64>(kGizmoArmDip * uiScale), 1e-4);
     compOwnerId_       = ownerId;
     compOwnerWorld_    = ownerWorld;
@@ -2489,7 +2529,10 @@ bool TransformGizmo::beginSplineDragEx(SceneStore& scene,
     bool topoMutated = false;
 
     const bool morphLocked = [&]() {
-        if (const auto* mt = scene.morphTag(ownerId); mt && mt->enabled && mt->activePoseIndex >= 0) return true;
+        const EntityId mOwner = scene.resolveMorphOwner(ownerId);
+        if (mOwner.isValid()) {
+            if (const auto* mt = scene.morphTag(mOwner); mt && mt->enabled && mt->mode != MorphMode::Modelling) return true;
+        }
         return false;
     }();
 
@@ -2609,7 +2652,8 @@ bool TransformGizmo::updateSplineDrag(SceneStore& scene,
 
 bool TransformGizmo::endSplineDrag(SceneStore& scene,
                                    spline_edit::SplineSelection& sel,
-                                   u32* outAutoWeldedVert) {
+                                   u32* outAutoWeldedVert,
+                                   spline_edit::SplineSelection* outBeforeSel) {
     if (!dragging_ || !splineDrag_) return false;
     const GizmoPart finishedPart = activePart_;
     const bool wasPivotEdit = dragPivotEdit_;
@@ -2650,6 +2694,7 @@ bool TransformGizmo::endSplineDrag(SceneStore& scene,
         }
     }
     if (outAutoWeldedVert) *outAutoWeldedVert = weldedDest;
+    if (outBeforeSel) *outBeforeSel = splineBeforeSel_;
 
     SplineNodeData afterData = *sd;
     // Restore beforeData momentarily so setSplineData(..., true) records exact before -> after Undo!
@@ -2672,6 +2717,11 @@ void TransformGizmo::cancelSplineDrag(SceneStore& scene, spline_edit::SplineSele
     }
     if (outSel && splineTopologyMutated_) {
         *outSel = splineBeforeSel_;
+    }
+    if (dragPivotEdit_) {
+        hasTempCompPivot_   = beforeHasTempCompPivot_;
+        tempCompPivotWorld_ = beforeTempCompPivotWorld_;
+        tempCompBasis_      = beforeTempCompBasis_;
     }
     splineBeforePos_.clear();
     splineBeforeHandles_.clear();

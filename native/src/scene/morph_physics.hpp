@@ -32,14 +32,31 @@ enum class MorphInterp : u8 {
 };
 
 struct MorphPose {
-    std::string                      id;
-    std::string                      name;
-    f64                              weight = 0.0; // Normalized 0..100 (or unbounded override)
-    f64                              minWeight = 0.0;
-    f64                              maxWeight = 1.0;
-    bool                             nativeCurves = false;
-    MorphInterp                      interp = MorphInterp::Linear;
-    std::vector<std::pair<u32, Vec3f>> deltas;     // (vertexIndex, localDelta)
+    std::string                               id;
+    std::string                               name;
+    f64                                       weight = 0.0; // Normalized 0..100 (or unbounded override)
+    f64                                       minWeight = 0.0;
+    f64                                       maxWeight = 1.0;
+    bool                                      nativeCurves = false;
+    MorphInterp                               interp = MorphInterp::Linear;
+    std::vector<std::pair<u32, Vec3f>>        deltas;       // (vertexIndex, localDelta)
+    std::vector<std::pair<std::string, Vec3f>> handleDeltas; // Canonical spline handle deltas ("ha:<seg>", "hb:<seg>", "fi:<v>", "fo:<v>")
+    // Preserved verbatim Web FrameMorph HASH blobs (region keys, curveMeta, transformGroups)
+    std::vector<u8>                           rawKeysValue;
+    std::vector<u8>                           rawCurveMetaValue;
+    std::vector<u8>                           rawTransformGroupsValue;
+};
+
+struct MorphEditSession {
+    bool             active = false;
+    bool             suspendAutoEval = false; // Prevents evaluateCadGenerators from clobbering sculpted vertices in Edit mode
+    MorphMode        origMode = MorphMode::Solve;
+    u32              origActivePoseIndex = 0;
+    std::vector<f64> origWeights;
+    f64              origCurrentFrame = 0.0;
+    f64              origStartFrame = 0.0;
+    f64              origEndFrame = 120.0;
+    bool             origLoop = false;
 };
 
 struct MorphTag {
@@ -52,10 +69,14 @@ struct MorphTag {
     std::vector<Vec3f>   restPositions;     // Rest positions for polygon mesh
     SplineCageData       restCage;          // Rest cage for spline/SplinePatch
     std::vector<MorphPose> poses;
+    MorphEditSession     editSession;       // Transient Edit-mode isolation session (never saved directly to HASH)
     u64                  evalRevision = 0;
 
     void capturePolygonRest(const CanonicalMesh& mesh);
     void captureSplineRest(const SplineCageData& cage);
+    // Modelling-mode reference adaptation: updates rest and remaps existing pose deltas across topology edits
+    void adaptPolygonReference(const CanonicalMesh& newRest, std::span<const i32> oldToNewVertexMap = {});
+    void adaptSplineReference(const SplineCageData& newRest);
 
     u32  addPoseFromPolygon(const CanonicalMesh& posedMesh, const std::string& name, MorphInterp interp = MorphInterp::Linear);
     u32  addPoseFromSpline(const SplineCageData& posedCage, const std::string& name, MorphInterp interp = MorphInterp::Linear);
@@ -118,6 +139,11 @@ struct SplinePhysicsTag {
 
     // Runtime simulation state (initialized from rest cage on first step or reset)
     bool                         initialized = false;
+    u64                          simStep = 0;
+    f64                          lastKinetic = 0.0;
+    f64                          lastMaxDisp = 0.0;
+    u32                          lastDynamicVerts = 0;
+    u32                          lastPinnedVerts = 0;
     std::vector<Vec3d>           restPos;
     std::vector<Vec3d>           prevPos;
     std::vector<std::pair<Vec3d, Vec3d>> restHandles;
@@ -125,10 +151,11 @@ struct SplinePhysicsTag {
     std::vector<DistConstraint>  stretchConstraints;
     std::vector<DistConstraint>  bendConstraints;
 
-    void pinVertices(std::span<const u32> verts, bool pinned, size_t totalVerts);
+    void pinVertices(std::span<const u32> verts, bool pinned, size_t totalVerts, const SplineCageData* cage = nullptr);
+    void syncNamedMasses(const SplineCageData& cage);
     void resetFromCage(const SplineCageData& cage);
     bool restoreToRest(SplineCageData& cage);
-    bool step(SplineCageData& cage, f64 dtSec);
+    bool step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets = nullptr);
 };
 
 // =============================================================================

@@ -11147,6 +11147,667 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
     std::printf("  Wave 6.5 (Cat 13-14) parity verified\n");
 }
 
+static void testWave6Cat15To17Parity(JobSystem& jobs,
+                                     const std::filesystem::path& shaderDir,
+                                     const std::filesystem::path& repoRoot) {
+    (void)shaderDir;
+    (void)repoRoot;
+    std::printf("[Test] Wave 6.6 (Cat 15-17): Animation, Curves 2D/3D Delaunay, Morph, Physics, History, Clipboard, Cancel & Doc ...\n");
+
+    // -------------------------------------------------------------------------
+    // 1. OP-15.01: Timeline defaults, fixed-60fps playback, prev/next no-wrap,
+    //    animated parent Motion Path, ortho clipOrthoDepth=false, expanded channels
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.setAppendMeshCallback([&meshes](CanonicalMesh&& m) {
+            meshes.push_back(std::move(m));
+            return static_cast<u32>(meshes.size() - 1);
+        });
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
+
+        // Timeline defaults match HTML (endFrame=120, loop=false)
+        CHECK(std::abs(sc.animation().timeline().endFrame - 120.0) < 1e-6 &&
+              !sc.animation().timeline().loop,
+              "OP-15.01 Timeline defaults: endFrame=120, loop=false");
+
+        const EntityId parId = bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("AnimParent")}}).affectedEntity;
+        const EntityId chId  = bus.dispatch("scene.create", {{"type", std::string("cube")},  {"name", std::string("AnimChild")}}).affectedEntity;
+        sc.reparentEntity(chId, parId, true, false);
+        sc.evaluateHierarchy(jobs);
+
+        const Guid128 parG = sc.guids()[sc.toDense(parId)];
+        const Guid128 chG  = sc.guids()[sc.toDense(chId)];
+        sc.animation().setKey(parG, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
+        sc.animation().setKey(parG, AnimChannelKind::PosX, 60.0, 2.0, InterpMode::Linear);
+        sc.animation().setKey(chG,  AnimChannelKind::PosY, 0.0, 0.0, InterpMode::CubicBezier);
+        sc.animation().setKey(chG,  AnimChannelKind::PosY, 30.0, 1.5, InterpMode::CubicBezier);
+        sc.animation().setKey(chG,  AnimChannelKind::PosY, 60.0, 0.5, InterpMode::CubicBezier);
+
+        // Prev / Next keyframe does NOT wrap around!
+        CHECK(std::abs(sc.animation().findNextKeyFrame(60.0, chG) - 60.0) < 1e-6,
+              "OP-15.01 findNextKeyFrame stays at last keyframe without wrapping");
+        CHECK(std::abs(sc.animation().findPrevKeyFrame(0.0, chG) - 0.0) < 1e-6,
+              "OP-15.01 findPrevKeyFrame stays at first keyframe without wrapping");
+        CHECK(std::abs(sc.animation().findNextKeyFrame(0.0, chG) - 30.0) < 1e-6 &&
+              std::abs(sc.animation().findPrevKeyFrame(60.0, chG) - 30.0) < 1e-6,
+              "OP-15.01 findNextKeyFrame/findPrevKeyFrame step accurately to interior keys");
+
+        // Animated parent world transform evaluated at target frame for Motion Path!
+        const Mat4d parAt30 = sc.animation().evaluateParentWorldAt(sc, chId, 30.0);
+        CHECK(std::abs(parAt30.translationVec().x - 1.0) < 1e-4,
+              "OP-15.01 evaluateParentWorldAt evaluates animated parent at frame 30");
+
+        std::vector<Vec3d> pathPts, keyPts;
+        std::vector<f64> keyFrames;
+        CHECK(sc.animation().sampleEntityMotionPath(sc, chId, 48u, pathPts, keyPts, &keyFrames),
+              "OP-15.01 sampleEntityMotionPath succeeds for animated child");
+        CHECK(keyPts.size() == 3u && std::abs(keyPts[1].x - 1.0) < 1e-3 && std::abs(keyPts[1].y - 1.5) < 1e-3,
+              "OP-15.01 Motion Path keyframe world coordinates include animated parent transform");
+
+        // Ortho projectWorldToScreen with clipOrthoDepth=false keeps points behind ortho camera visible!
+        ViewportCamera orthoCam(ViewKind::Top);
+        orthoCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 5.0);
+        orthoCam.updateMatrices(800.0f / 600.0f, {0.0, 0.0, 0.0});
+        Vec2f screenPx{};
+        CHECK(orthoCam.projectWorldToScreen({0.5, 50.0, -0.5}, 800u, 600u, screenPx, nullptr, false),
+              "OP-15.01 Ortho projectWorldToScreen(clipOrthoDepth=false) projects points behind ortho near plane");
+
+        // Fixed-step 60 fps playback + loop wrap flag
+        sc.animation().timeline().startFrame   = 0.0;
+        sc.animation().timeline().endFrame     = 5.0;
+        sc.animation().timeline().currentFrame = 4.0;
+        sc.animation().timeline().loop         = true;
+        sc.animation().timeline().playing      = true;
+        sc.animation().resetPlaybackClock();
+        sc.animation().advancePlayback(sc, 1.0 / 60.0);
+        CHECK(sc.animation().lastAdvanceSteppedFrame() &&
+              std::abs(sc.animation().timeline().currentFrame - 5.0) < 1e-6 &&
+              !sc.animation().lastAdvanceWrappedLoop(),
+              "OP-15.01 Fixed-60fps playback steps 4->5 without wrapping");
+        sc.animation().advancePlayback(sc, 1.0 / 60.0);
+        CHECK(sc.animation().lastAdvanceSteppedFrame() &&
+              std::abs(sc.animation().timeline().currentFrame - 0.0) < 1e-6 &&
+              sc.animation().lastAdvanceWrappedLoop(),
+              "OP-15.01 Fixed-60fps looped playback wraps 5->0 and sets lastAdvanceWrappedLoop");
+
+        // Expanded property animation evaluation: mat.rough, light.temperatureK, camera.fov
+        MaterialRecord animMat{};
+        animMat.uid  = sc.allocateFreshGuid();
+        animMat.name = "AnimMat";
+        const u32 matIdx = sc.addMaterial(animMat);
+        const Guid128 matG = sc.materials()[matIdx].uid;
+        sc.animation().setPropertyKey(matG, "mat.rough", 0.0, 10.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(matG, "mat.rough", 20.0, 90.0, InterpMode::Linear);
+        const EntityId sunId = bus.dispatch("scene.createLight", {{"point", false}}).affectedEntity;
+        const Guid128 sunG = sc.guids()[sc.toDense(sunId)];
+        sc.animation().setPropertyKey(sunG, "light.temperatureK", 0.0, 2500.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(sunG, "light.temperatureK", 20.0, 9500.0, InterpMode::Linear);
+        const EntityId camId = bus.dispatch("scene.createCamera").affectedEntity;
+        const Guid128 camG = sc.guids()[sc.toDense(camId)];
+        sc.animation().setPropertyKey(camG, "camera.fov", 0.0, 30.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(camG, "camera.fov", 20.0, 70.0, InterpMode::Linear);
+
+        sc.animation().evaluateIntoScene(sc, 10.0);
+        CHECK(std::abs(sc.materials()[matIdx].rough - 50.0) < 1.0,
+              "OP-15.01 evaluateIntoScene interpolates mat.rough (50%)");
+        CHECK(sc.cameraParams(camId) && std::abs(sc.cameraParams(camId)->fovDeg - 50.0f) < 0.5f,
+              "OP-15.01 evaluateIntoScene interpolates camera.fov (50 deg)");
+
+        // removeAllTracksForWithUndo removes and restores tracks cleanly
+        const u32 uRem = sc.undoDepth();
+        CHECK(sc.animation().removeAllTracksForWithUndo(sc, chG) &&
+              sc.animation().findTrack(chG, AnimChannelKind::PosY) == nullptr &&
+              sc.undoDepth() == uRem + 1u,
+              "OP-15.01 removeAllTracksForWithUndo deletes tracks in 1 Undo");
+        CHECK(sc.undo() && sc.animation().findTrack(chG, AnimChannelKind::PosY) != nullptr,
+              "OP-15.01 Undo restores tracks removed by removeAllTracksForWithUndo");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. OP-15.03: Morph Tag (Modelling/Edit/Solve, EditSession, Save-in-Edit HASH,
+    //    SplinePatch spline-domain + handleDeltas HASH round-trip, rename/remove pose tracks)
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.setAppendMeshCallback([&meshes](CanonicalMesh&& m) {
+            meshes.push_back(std::move(m));
+            return static_cast<u32>(meshes.size() - 1);
+        });
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
+
+        // Create SplinePatch + MorphTag on SplinePatch (verify resolveSplineSource & resolveMorphOwner!)
+        const EntityId spId = bus.dispatch("scene.create", {{"type", std::string("splinePatch")}, {"name", std::string("MorphPatch")}}).affectedEntity;
+        sc.evaluateHierarchy(jobs);
+        const EntityId spSrc = sc.resolveSplineSource(spId);
+        CHECK(spSrc.isValid() && sc.splineData(spSrc) != nullptr, "OP-15.03 resolveSplineSource locates spline cage for SplinePatch");
+
+        MorphTag mt{};
+        mt.uid = sc.allocateFreshGuid().toHex();
+        mt.enabled = true;
+        mt.mode = MorphMode::Solve;
+        mt.captureSplineRest(sc.splineData(spSrc)->cage);
+
+        // Pose 0: move vertex 0 by +0.5X AND pull segment 0 handle ha by +0.25Y
+        SplineCageData posed0 = mt.restCage;
+        posed0.vertices[0].pos.x += 0.5;
+        if (!posed0.segments.empty()) posed0.segments[0].ha.y += 0.25;
+        const u32 p0Idx = mt.addPoseFromSpline(posed0, "StretchX", MorphInterp::Linear);
+        CHECK(p0Idx == 0u && !mt.poses[0].deltas.empty() && !mt.poses[0].handleDeltas.empty(),
+              "OP-15.03 addPoseFromSpline captures both vertex deltas and spline handleDeltas");
+
+        // Pose 1: move vertex 1 by +0.6Y
+        SplineCageData posed1 = mt.restCage;
+        if (posed1.vertices.size() > 1) posed1.vertices[1].pos.y += 0.6;
+        mt.addPoseFromSpline(posed1, "LiftY", MorphInterp::Arc);
+
+        sc.ensureMorphTag(spId) = mt;
+        CHECK(sc.resolveMorphOwner(spSrc) == spId || sc.resolveMorphOwner(spId) == spId,
+              "OP-15.03 resolveMorphOwner resolves MorphTag owner");
+
+        // Keyframe canonical tag:<uid>:<poseName> track and verify renameMorphPoseTracks + evaluateIntoScene
+        const Guid128 spG = sc.guids()[sc.toDense(spId)];
+        const std::string tagHex = mt.uid;
+        const std::string chPath = "tag:" + tagHex + ":StretchX";
+        sc.animation().setPropertyKey(spG, chPath, 0.0, 0.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(spG, chPath, 20.0, 100.0, InterpMode::Linear);
+        sc.animation().renameMorphPoseTracks(spG, tagHex, "StretchX", "PullX");
+        CHECK(sc.animation().findTrack(spG, AnimChannelKind::CustomProperty, "tag:" + tagHex + ":PullX") != nullptr &&
+              sc.animation().findTrack(spG, AnimChannelKind::CustomProperty, chPath) == nullptr,
+              "OP-15.03 renameMorphPoseTracks renames canonical tag:<uid>:<pose> animation track");
+
+        if (auto* mPtr = sc.morphTag(spId)) mPtr->poses[0].name = "PullX";
+        sc.animation().evaluateIntoScene(sc, 10.0);
+        CHECK(sc.morphTag(spId) && std::abs(sc.morphTag(spId)->poses[0].weight - 50.0) < 1.0,
+              "OP-15.03 evaluateIntoScene drives Morph pose weight via tag:<uid>:<pose> track (50%)");
+
+        // Multi-start bounded LM Solve fitting
+        {
+            MorphTag solveTag = *sc.morphTag(spId);
+            solveTag.poses[0].weight = 0.0;
+            solveTag.poses[1].weight = 0.0;
+            const Vec3d tgt0 = solveTag.restCage.vertices[0].pos + Vec3d{0.35, 0.0, 0.0}; // 70% of +0.5
+            const std::vector<std::pair<u32, Vec3f>> targets = {
+                {0u, {static_cast<f32>(tgt0.x), static_cast<f32>(tgt0.y), static_cast<f32>(tgt0.z)}}
+            };
+            CHECK(solveTag.solveWeightsFromTargets(targets) && std::abs(solveTag.poses[0].weight - 70.0) < 3.0,
+                  "OP-15.03 MorphTag::solveWeightsFromTargets fits target vertex to ~70% weight");
+        }
+
+        // Enter Morph Edit Session (saves original Solve weights, isolates active pose, suspends auto-eval)
+        // AND Save-in-Edit HASH round-trip exports original pre-edit weights + mode + handleDeltas!
+        sc.morphTag(spId)->poses[1].weight = 65.0; // LiftY is unanimated; PullX (pose 0) is animated (0% at frame 0)
+        sc.morphTag(spId)->mode = MorphMode::Solve;
+        sc.morphTag(spId)->activePoseIndex = 0u;
+        CHECK(sc.enterMorphEditSession(spId), "OP-15.03 enterMorphEditSession isolates pose 0");
+        CHECK(sc.morphTag(spId)->mode == MorphMode::Edit && sc.morphTag(spId)->editSession.active &&
+              sc.morphTag(spId)->editSession.suspendAutoEval &&
+              std::abs(sc.morphTag(spId)->poses[0].weight - 100.0) < 1e-6 &&
+              std::abs(sc.morphTag(spId)->poses[1].weight - 0.0) < 1e-6,
+              "OP-15.03 EditSession sets Edit mode, suspends auto-eval, isolates pose 0 at 100%");
+
+        // Export to HASH while in Edit mode -> must serialize pre-edit Solve mode & 65% unanimated weight + handleDeltas!
+        std::vector<u8> bytes;
+        std::string expErr;
+        CHECK(hash::exportSceneToHash(sc, meshes, bytes), "OP-15.03 exportSceneToHash during Morph Edit");
+        hash::HashDocument decDoc{};
+        CHECK(hash::decodeHashBytes(bytes, decDoc, &expErr), "OP-15.03 decodeHashBytes for Morph");
+        SceneStore scRt;
+        std::vector<CanonicalMesh> msRt;
+        hash::HashImportResult impRt{};
+        CHECK(hash::importHashToScene(decDoc, scRt, msRt, jobs, impRt, 0.001), "OP-15.03 importHashToScene for Morph");
+        const MorphTag* rtMt = nullptr;
+        for (u32 i = 0; i < scRt.count(); ++i) {
+            if (const auto* m = scRt.morphTag(scRt.entityIds()[i])) { rtMt = m; break; }
+        }
+        CHECK(rtMt && rtMt->mode == MorphMode::Solve && rtMt->poses.size() >= 2u &&
+              std::abs(rtMt->poses[1].weight - 65.0) < 1.0 && !rtMt->poses[0].handleDeltas.empty(),
+              "OP-15.03 Save-in-Edit HASH round-trip preserves pre-edit Solve mode, unanimated weight=65%, and spline handleDeltas");
+
+        // Exit Edit Session restores Solve mode, unanimated weight=65%, and animated pose 0 at current playhead (0%)
+        CHECK(sc.exitMorphEditSession(spId) &&
+              sc.morphTag(spId)->mode == MorphMode::Solve &&
+              std::abs(sc.morphTag(spId)->poses[1].weight - 65.0) < 1e-6 &&
+              std::abs(sc.morphTag(spId)->poses[0].weight - 0.0) < 1e-6,
+              "OP-15.03 exitMorphEditSession restores Solve mode, unanimated weight=65%, and animated weight at playhead");
+
+        // Modelling mode suppresses auto-eval & preserves pose deltas across adaptSplineReference
+        sc.morphTag(spId)->mode = MorphMode::Modelling;
+        SplineCageData evalTest = sc.morphTag(spId)->restCage;
+        CHECK(!sc.morphTag(spId)->evaluateSpline(evalTest),
+              "OP-15.03 Modelling mode suppresses evaluateSpline");
+        SplineCageData modRest = sc.morphTag(spId)->restCage;
+        modRest.vertices[0].pos.z += 0.2;
+        sc.morphTag(spId)->adaptSplineReference(modRest);
+        CHECK(!sc.morphTag(spId)->poses[0].deltas.empty() &&
+              std::abs(sc.morphTag(spId)->restCage.vertices[0].pos.z - modRest.vertices[0].pos.z) < 1e-6,
+              "OP-15.03 adaptSplineReference updates restCage and preserves pose deltas");
+
+        // removeMorphPoseTracks cleans up pose tracks
+        sc.animation().removeMorphPoseTracks(spG, tagHex, "PullX", 0u);
+        CHECK(sc.animation().findTrack(spG, AnimChannelKind::CustomProperty, "tag:" + tagHex + ":PullX") == nullptr,
+              "OP-15.03 removeMorphPoseTracks removes canonical pose animation track");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. OP-15.04: Spline Physics (SplinePatch source, vertexMass==0, namedMasses,
+    //    XPBD playback + restoreToRest, HASH drag/collider round-trip, Morph+Physics)
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.setAppendMeshCallback([&meshes](CanonicalMesh&& m) {
+            meshes.push_back(std::move(m));
+            return static_cast<u32>(meshes.size() - 1);
+        });
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
+
+        const EntityId spId = bus.dispatch("scene.create", {{"type", std::string("splinePatch")}, {"name", std::string("PhysPatch")}}).affectedEntity;
+        sc.evaluateHierarchy(jobs);
+        const EntityId spSrc = sc.resolveSplineSource(spId);
+        CHECK(spSrc.isValid() && sc.splineData(spSrc) != nullptr, "OP-15.04 SplinePatch resolves spline source");
+
+        SplinePhysicsTag phys{};
+        phys.enabled      = true;
+        phys.gravity      = {0.0, -9.81, 0.0};
+        phys.damping      = 0.94; // retention = 1 - 0.06 drag
+        phys.stretchStiff = 0.85;
+        phys.bendStiff    = 0.45;
+        phys.hasGroundY   = true;
+        phys.groundY      = -5.0;
+        phys.vertexMass   = 1.0;
+        phys.colliders.push_back({PhysicsCollider::Kind::Sphere, {2.1, 0.2, 0.3}, {0, 0, 0}, 0.25});
+        phys.colliders.push_back({PhysicsCollider::Kind::Capsule, {2.0, 0.0, 0.0}, {2.0, 0.5, 0.0}, 0.12});
+        const auto& baseCage = sc.splineData(spSrc)->cage;
+        const std::string v0Key = !baseCage.vertices[0].id.empty() ? baseCage.vertices[0].id : "v0";
+        phys.namedMasses.push_back({v0Key, 0.0}); // Pin v0
+        for (size_t i = 1; i < baseCage.vertices.size(); ++i) {
+            const std::string vk = !baseCage.vertices[i].id.empty() ? baseCage.vertices[i].id : ("v" + std::to_string(i));
+            phys.namedMasses.push_back({vk, 1.0});
+        }
+        phys.syncNamedMasses(baseCage);
+        CHECK(phys.vertexMasses.size() == baseCage.vertices.size() &&
+              phys.vertexMasses[0] == 0.0 && phys.vertexMasses.back() == 1.0,
+              "OP-15.04 syncNamedMasses resolves pinned v0=0 and free vertices=1");
+        sc.ensurePhysicsTag(spId) = phys;
+
+        // Step XPBD on SplinePatch and verify free vertices fall under gravity while pinned v0 stays fixed!
+        const Vec3d v0Before = sc.splineData(spSrc)->cage.vertices[0].pos;
+        const Vec3d vLastBefore = sc.splineData(spSrc)->cage.vertices.back().pos;
+        std::vector<u32> physRebuilt;
+        for (int k = 0; k < 20; ++k) sc.stepSplinePhysics(1.0 / 60.0, meshes, physRebuilt);
+        const Vec3d v0After = sc.splineData(spSrc)->cage.vertices[0].pos;
+        const Vec3d vLastAfter = sc.splineData(spSrc)->cage.vertices.back().pos;
+        CHECK(length(v0After - v0Before) < 1e-6 && vLastAfter.y < vLastBefore.y - 1e-3,
+              "OP-15.04 stepSplinePhysics drives SplinePatch (pinned v0 fixed, free verts fall)");
+
+        // restoreAllSplinePhysicsToRest snaps cage back to rest cleanly
+        CHECK(sc.restoreAllSplinePhysicsToRest(), "OP-15.04 restoreAllSplinePhysicsToRest resets SplinePatch");
+        const Vec3d vLastRest = sc.splineData(spSrc)->cage.vertices.back().pos;
+        CHECK(length(vLastRest - vLastBefore) < 1e-6,
+              "OP-15.04 Restored SplinePatch matches exact pre-simulation rest pose");
+
+        // vertexMass == 0.0 pins all vertices
+        {
+            SplinePhysicsTag zeroMass{};
+            zeroMass.vertexMass = 0.0;
+            zeroMass.syncNamedMasses(baseCage);
+            SplineCageData cZero = baseCage;
+            zeroMass.step(cZero, 1.0 / 60.0);
+            CHECK(length(cZero.vertices.back().pos - baseCage.vertices.back().pos) < 1e-6,
+                  "OP-15.04 vertexMass == 0.0 keeps all vertices stationary");
+        }
+
+        // HASH round-trip preserves damping retention (drag conversion) & analytic sphere/capsule colliders (mm<->m)
+        std::vector<u8> pBytes;
+        std::string pErr;
+        CHECK(hash::exportSceneToHash(sc, meshes, pBytes), "OP-15.04 exportSceneToHash for Physics");
+        hash::HashDocument pDec{};
+        CHECK(hash::decodeHashBytes(pBytes, pDec, &pErr), "OP-15.04 decodeHashBytes for Physics");
+        SceneStore scP;
+        std::vector<CanonicalMesh> msP;
+        hash::HashImportResult impP{};
+        CHECK(hash::importHashToScene(pDec, scP, msP, jobs, impP, 0.001), "OP-15.04 importHashToScene for Physics");
+        const SplinePhysicsTag* rtPhys = nullptr;
+        for (u32 i = 0; i < scP.count(); ++i) {
+            if (const auto* p = scP.physicsTag(scP.entityIds()[i])) { rtPhys = p; break; }
+        }
+        CHECK(rtPhys && std::abs(rtPhys->damping - 0.94) < 0.01 &&
+              rtPhys->colliders.size() == 2u &&
+              rtPhys->colliders[0].kind == PhysicsCollider::Kind::Sphere &&
+              std::abs(rtPhys->colliders[0].radius - 0.25) < 1e-3 &&
+              rtPhys->colliders[1].kind == PhysicsCollider::Kind::Capsule &&
+              std::abs(rtPhys->colliders[1].b.y - 0.5) < 1e-3,
+              "OP-15.04 Physics HASH round-trip preserves damping retention and sphere+capsule colliders (mm<->m)");
+
+        // CommandBus physics.inspect / reset / setMasses / step
+        const auto pInspRes = bus.dispatch("physics.inspect", {{"id", spId}});
+        CHECK(pInspRes.ok && pInspRes.message.find("\"enabled\":true") != std::string::npos,
+              "OP-15.04 physics.inspect reports active SplinePhysics tag");
+        const std::string spHex = sc.guids()[sc.toDense(spId)].toHex();
+        const std::string pInspJson = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"physics.inspect\",\"args\":{\"id\":\"" + spHex + "\"}}", bus, sc);
+        CHECK(pInspJson.find("\"ok\":true") != std::string::npos,
+              "OP-15.04 frameAI physics.inspect JSON call succeeds");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. OP-16.01, OP-16.02, OP-16.03: History, Clipboard (frozen across New,
+    //    shared materials, Unite paste), and Cancel (0 Undo entries)
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.setAppendMeshCallback([&meshes](CanonicalMesh&& m) {
+            meshes.push_back(std::move(m));
+            return static_cast<u32>(meshes.size() - 1);
+        });
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &meshes);
+
+        // Navigated camera & playhead preserved across unrelated Undo/Redo + anim re-eval at playhead!
+        const EntityId camId = bus.dispatch("scene.createCamera").affectedEntity;
+        const EntityId boxId = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("HistBox")}}).affectedEntity;
+        sc.evaluateHierarchy(jobs);
+
+        const Mat4d navFrame = Mat4d::translation({4.0, 3.0, 2.0});
+        sc.setLocalTransform(camId, navFrame);
+        sc.markCameraNavigated(camId);
+        sc.animation().timeline().currentFrame = 15.0;
+        const Guid128 boxG = sc.guids()[sc.toDense(boxId)];
+        sc.animation().setKey(boxG, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
+        sc.animation().setKey(boxG, AnimChannelKind::PosX, 30.0, 4.0, InterpMode::Linear);
+
+        const EntityId extraId = bus.dispatch("scene.create", {{"type", std::string("sphere")}, {"name", std::string("Extra")}}).affectedEntity;
+        CHECK(extraId.isValid() && sc.undo(), "OP-16.01 Unrelated Undo removes Extra");
+        sc.evaluateHierarchy(jobs);
+        CHECK(length(sc.localTransforms()[sc.toDense(camId)].translationVec() - Vec3d{4.0, 3.0, 2.0}) < 1e-6,
+              "OP-16.01 Navigated camera preserved across unrelated Undo");
+        CHECK(std::abs(sc.animation().timeline().currentFrame - 15.0) < 1e-6 &&
+              std::abs(sc.localTransforms()[sc.toDense(boxId)].translationVec().x - 2.0) < 1e-4,
+              "OP-16.01 Playhead preserved and animation re-evaluated at frame 15 on Undo");
+
+        // No-op transform & material guards produce ZERO Undo entries
+        const u32 uNoOp = sc.undoDepth();
+        TransformDeltaEntry noopTr{};
+        const Mat4d curBoxL = sc.localTransforms()[sc.toDense(boxId)];
+        noopTr.items.push_back({boxId, curBoxL, curBoxL, Mat4d::identity(), Mat4d::identity(), false, boxG});
+        sc.commitTransformDelta(std::move(noopTr));
+        CHECK(sc.undoDepth() == uNoOp, "OP-16.01 No-op commitTransformDelta creates 0 Undo entries");
+        const MaterialRecord sameMat = sc.materials()[0];
+        sc.updateMaterialWithUndo(0u, sameMat, sameMat);
+        CHECK(sc.undoDepth() == uNoOp,
+              "OP-16.01 No-op updateMaterialWithUndo creates 0 Undo entries");
+
+        // OP-16.02: Clipboard frozen across scene.clear(), reuses live/identical material, never clones Default, Unite parenting!
+        MaterialRecord steelMat{};
+        steelMat.uid  = sc.allocateFreshGuid();
+        steelMat.name = "SteelBlue";
+        steelMat.h = 215.0; steelMat.s = 60.0; steelMat.l = 48.0;
+        const u32 customMat = sc.addMaterial(steelMat);
+        const EntityId boxArr[1] = {boxId};
+        sc.setEntityMaterialWithUndo(boxArr, customMat);
+        sc.selectSingle(boxId);
+        CHECK(clip.copySelected(sc), "OP-16.02 Clipboard copies selected mesh + material");
+
+        // Paste in SAME scene reuses existing SteelBlue material (no duplicate material created!)
+        const size_t matsBeforeSame = sc.materials().size();
+        const auto pastedSame = clip.paste(sc, true);
+        CHECK(pastedSame.size() == 1u && sc.materials().size() == matsBeforeSame &&
+              sc.materialIds()[sc.toDense(pastedSame[0])] == customMat,
+              "OP-16.02 Paste in same scene reuses shared SteelBlue material without duplicating it");
+        CHECK(sc.meshIndices()[sc.toDense(pastedSame[0])] != sc.meshIndices()[sc.toDense(boxId)],
+              "OP-16.02 Paste clones independent canonical mesh geometry");
+
+        // Unite paste parenting: selecting a Unite entity parents pasted roots inside Unite!
+        const EntityId uniteId = bus.dispatch("scene.create", {{"type", std::string("unite")}, {"name", std::string("TargetUnite")}}).affectedEntity;
+        sc.selectSingle(uniteId);
+        const auto pastedIntoUnite = clip.paste(sc, true);
+        CHECK(pastedIntoUnite.size() == 1u && sc.parentOf(pastedIntoUnite[0]) == uniteId,
+              "OP-16.02 Paste with Unite selected parents pasted entity inside Unite");
+
+        // Clear scene (New!) -> frozen clipboard STILL pastes valid mesh + restored SteelBlue material (Default never cloned!)
+        sc.clear();
+        meshes.clear();
+        sc.ensureDefaultMaterial();
+        const auto pastedFresh = clip.paste(sc, true);
+        CHECK(pastedFresh.size() == 1u && sc.isAlive(pastedFresh[0]),
+              "OP-16.02 Frozen clipboard survives scene.clear() and pastes cleanly into fresh scene");
+        const u32 freshMi = sc.meshIndices()[sc.toDense(pastedFresh[0])];
+        CHECK(freshMi < meshes.size() && !meshes[freshMi].positions.empty() &&
+              sc.materials().size() == 2u && sc.materials()[0].name == "Default" && sc.materials()[1].name == "SteelBlue",
+              "OP-16.02 Cross-scene paste restores frozen mesh geometry and SteelBlue material while keeping single Default");
+
+        // OP-16.03: Gizmo drag cancel restores exact transform with 0 Undo entries
+        sc.selectSingle(pastedFresh[0]);
+        sc.evaluateHierarchy(jobs);
+        const u32 uBeforeCancel = sc.undoDepth();
+        const Mat4d beforeDragL = sc.localTransforms()[sc.toDense(pastedFresh[0])];
+        editor::TransformGizmo gz;
+        ViewportCamera perspCam(ViewKind::Perspective);
+        perspCam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.5, 0.4, 3.0);
+        perspCam.updateMatrices(800.0f / 600.0f, {0.0, 0.0, 0.0});
+        gz.beginDrag(sc, perspCam, 800u, 600u, 1.0f, 400.0f, 300.0f, false, {}, editor::GizmoPart::MoveX);
+        gz.updateDrag(sc, perspCam, 800u, 600u, 520.0f, 300.0f);
+        gz.cancelDrag(sc);
+        sc.evaluateHierarchy(jobs);
+        CHECK(sc.undoDepth() == uBeforeCancel &&
+              length(sc.localTransforms()[sc.toDense(pastedFresh[0])].translationVec() - beforeDragL.translationVec()) < 1e-6,
+              "OP-16.03 Gizmo cancelDrag restores exact authored transform with 0 Undo entries");
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. OP-17.01: Scene Documentation (1 Mi cap, word grouping, sealUndoBarrier,
+    //    cross-epoch monotonic revision, whitespace normalization, HASH Merge append)
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
+
+        // 1 Mi UTF-16 cap constant
+        size_t docLimit = SceneDocStore::kMaxUtf16CodeUnits;
+        CHECK(docLimit == 1048576u, "OP-17.01 SceneDocStore cap is 1 Mi UTF-16 code units");
+
+        // Typing coalescing + sealUndoBarrier + local Undo/Redo
+        auto& doc = sc.documentation();
+        doc.setText("H", true, 1.0);
+        doc.setText("He", true, 1.1);
+        doc.setText("Hel", true, 1.2);
+        doc.sealUndoBarrier();
+        doc.setText("Hello", true, 1.3);
+        CHECK(doc.undoDepth() == 2u, "OP-17.01 sealUndoBarrier splits adjacent typing into separate Undo groups");
+        CHECK(doc.undo() && doc.text() == "Hel" && doc.undo() && doc.text().empty(),
+              "OP-17.01 Local Doc Undo steps cleanly across sealed groups");
+        CHECK(doc.redo() && doc.text() == "Hel" && doc.redo() && doc.text() == "Hello",
+              "OP-17.01 Local Doc Redo restores both groups");
+
+        // Cross-epoch monotonic revision after edit rejects stale CAS
+        const u64 oldRev = doc.revision();
+        const std::string oldVer = std::to_string(oldRev);
+        doc.reset();
+        CHECK(doc.revision() > oldRev,
+              "OP-17.01 reset() after edit monotonically advances numeric revision across epochs");
+        const auto staleUpd = bus.dispatch("docs.update", {{"text", std::string("Stale")}, {"version", oldVer}});
+        CHECK(!staleUpd.ok, "OP-17.01 Stale CAS version from previous epoch is rejected");
+
+        // Whitespace-only text normalizes to empty on HASH export
+        doc.setText("   \n\t  ", false);
+        std::vector<u8> wsBytes;
+        std::string wsErr;
+        CHECK(hash::exportSceneToHash(sc, meshes, wsBytes), "OP-17.01 exportSceneToHash with whitespace-only doc");
+        hash::HashDocument wsDoc{};
+        CHECK(hash::decodeHashBytes(wsBytes, wsDoc, &wsErr), "OP-17.01 decodeHashBytes with whitespace-only doc");
+        CHECK(!wsDoc.globalParameters || !wsDoc.globalParameters->findKey("documentation"),
+              "OP-17.01 Whitespace-only documentation is normalized away on HASH export");
+
+        // HASH Merge appends incoming documentation and remaps colliding Object: <32-hex> GUIDs!
+        const EntityId eA = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("DocCubeA")}}).affectedEntity;
+        const std::string gAHex = sc.guids()[sc.toDense(eA)].toHex();
+        doc.setText("Main doc\nObject: " + gAHex, false);
+
+        // Export current scene (containing eA with gAHex) and merge it back into sc -> triggers real GUID collision remap!
+        std::vector<u8> incBytes;
+        CHECK(hash::exportSceneToHash(sc, meshes, incBytes), "OP-17.01 Export colliding scene for HASH Merge");
+        hash::HashDocument incDoc{};
+        CHECK(hash::decodeHashBytes(incBytes, incDoc, &wsErr), "OP-17.01 Decode colliding scene for HASH Merge");
+        hash::HashImportResult mergeRes{};
+        CHECK(hash::mergeHashToScene(incDoc, sc, meshes, jobs, mergeRes, 0.001, true),
+              "OP-17.01 HASH Merge with documentation succeeds");
+        const size_t sepPos = sc.documentation().text().find("--- Imported scene documentation ---");
+        CHECK(sepPos != std::string::npos &&
+              sc.documentation().text().find("Main doc") == 0u &&
+              sc.documentation().text().find(gAHex, sepPos) == std::string::npos,
+              "OP-17.01 HASH Merge appends imported doc with separator and remaps colliding Object GUID");
+
+        // docs.inspect reports exists, length, references
+        const auto dInspRes = bus.dispatch("docs.inspect");
+        CHECK(dInspRes.ok &&
+              dInspRes.message.find("\"exists\":true") != std::string::npos &&
+              dInspRes.message.find("\"references\":[") != std::string::npos &&
+              dInspRes.message.find("\"status\":\"present\"") != std::string::npos,
+              "OP-17.01 docs.inspect reports exists, length, and resolved present object references");
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Native UI & Curves Editor (Time / 2D / 3D Bowyer-Watson Delaunay,
+    //    curvesHeightDip persistence, Standalone Doc rendering & key handler)
+    // -------------------------------------------------------------------------
+#if !defined(FRAME_TEST_CPU_ONLY)
+    {
+        gpu::Dx12Context dx12;
+        if (dx12.init(gpu::Dx12InitOptions{})) {
+            render::VisBufRenderer visBuf;
+            render::MaterialSystem matSys;
+            ui::UiRenderer uiRenderer;
+            ui::EditorUi editorUi;
+            CHECK(visBuf.init(dx12, shaderDir) && matSys.init(dx12) && uiRenderer.init(dx12, shaderDir),
+                  "W6.6 Hardware DX12 + UiRenderer init for Curves/Morph/Physics/Doc UI");
+
+            SceneStore scUi;
+            std::vector<CanonicalMesh> msUi;
+            scUi.setCanonicalMeshesRef(&msUi);
+            scUi.ensureDefaultMaterial();
+            editor::CommandBus busUi;
+            editor::registerCoreSceneCommands(busUi, scUi, nullptr, &msUi);
+
+            const EntityId obj = busUi.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("CurveCube")}}).affectedEntity;
+            scUi.selectSingle(obj);
+            scUi.evaluateHierarchy(jobs);
+            const Guid128 gObj = scUi.guids()[scUi.toDense(obj)];
+
+            // Non-collinear 3-channel animation (PosX, PosY, PosZ) -> 3D Bowyer-Watson Delaunay MUST produce triangles > 0!
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 20.0, 2.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 40.0, 0.5, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 60.0, 3.0, InterpMode::CubicBezier);
+
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 0.0, 0.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 20.0, 0.5, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 40.0, 2.5, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 60.0, 1.0, InterpMode::CubicBezier);
+
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 0.0, 0.0, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 20.0, 1.5, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 40.0, 0.2, InterpMode::CubicBezier);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 60.0, 2.8, InterpMode::CubicBezier);
+
+            bool cOpen = false;
+            std::string cMode;
+            std::vector<u32> cAxes;
+            u32 cCh = 0u, cSamp = 0u, cTris = 0u;
+
+            editorUi.setCurvesViewFromApi(scUi, true, "time", {}, true);
+            CHECK(editorUi.getCurvesStateForApi(scUi, cOpen, cMode, cAxes, cCh, cSamp, cTris) &&
+                  cOpen && cMode == "time" && cCh >= 3u,
+                  "OP-15.02 Curves API Time mode opens with >= 3 animated channels");
+
+            editorUi.setCurvesViewFromApi(scUi, true, "2d", {0u, 1u}, true);
+            CHECK(editorUi.getCurvesStateForApi(scUi, cOpen, cMode, cAxes, cCh, cSamp, cTris) &&
+                  cOpen && cMode == "2d" && cSamp > 10u,
+                  "OP-15.02 Curves API 2D Y(X) mode samples curve points");
+
+            editorUi.setCurvesViewFromApi(scUi, true, "3d", {0u, 1u, 2u}, true);
+            CHECK(editorUi.getCurvesStateForApi(scUi, cOpen, cMode, cAxes, cCh, cSamp, cTris) &&
+                  cOpen && cMode == "3d" && cSamp > 10u && cTris > 0u,
+                  "OP-15.02 Curves API 3D Z(X,Y) Bowyer-Watson Delaunay builds >0 surface triangles");
+
+            // Render docked 3D Curves Editor UI pass and verify solid/line quads emitted cleanly
+            ui::EditorUiState st{};
+            st.effUiScale = 1.0f;
+            st.osDpiScale = 1.0f;
+            st.docWindowOpen = true;
+            gpu::WindowInputState idle{};
+            ui::YogaUiContext yoga;
+            editor::TransformGizmo gizmoUi;
+            editor::GizmoDrawList emptyDl{};
+            uiRenderer.beginFrame(1280u, 800u, 1.0f);
+            editorUi.updateAndEmit(uiRenderer, yoga, idle, 1280u, 800u, scUi, busUi, gizmoUi, matSys,
+                                   visBuf.lastCullStats(), dx12.profiler(), "TestGPU", st,
+                                   emptyDl, emptyDl, false, Vec4f{}, msUi, nullptr);
+            CHECK(uiRenderer.quads().size() > 100u,
+                  "OP-15.02 Docked Curves 3D Delaunay + Timeline + HUD badges render UI quads cleanly");
+
+            // Preferred curves height persistence setter/getter
+            editorUi.setPreferredCurvesHeightDip(260.0f);
+            CHECK(std::abs(editorUi.preferredCurvesHeightDip() - 260.0f) < 1e-3f,
+                  "OP-15.02 preferredCurvesHeightDip stores divider height preference");
+
+            // Collinear 3-channel data gracefully yields 0 Delaunay triangles (no crash!)
+            scUi.animation().removeAllTracksFor(gObj);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosX, 20.0, 2.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 0.0, 0.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosY, 20.0, 2.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 0.0, 0.0, InterpMode::Linear);
+            scUi.animation().setKey(gObj, AnimChannelKind::PosZ, 20.0, 2.0, InterpMode::Linear);
+            editorUi.setCurvesViewFromApi(scUi, true, "3d", {0u, 1u, 2u}, true);
+            CHECK(editorUi.getCurvesStateForApi(scUi, cOpen, cMode, cAxes, cCh, cSamp, cTris) &&
+                  cTris == 0u,
+                  "OP-15.02 Curves 3D Delaunay degrades gracefully (0 triangles) for collinear data");
+
+            // Standalone Doc window rendering + Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y handling
+            scUi.documentation().setText("Line one\nLine two", true, 1.0);
+            editorUi.setStandaloneDocOpen(true);
+            uiRenderer.beginFrame(640u, 480u, 1.0f);
+            ui::YogaUiContext docYoga;
+            editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::Doc, uiRenderer, docYoga, idle, 640u, 480u, 1.0f,
+                                                scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
+                                                st, msUi, nullptr);
+            CHECK(uiRenderer.quads().size() > 10u,
+                  "OP-17.01 Standalone Doc window renders text and chrome cleanly");
+
+            dx12.waitIdle();
+            uiRenderer.shutdown();
+            matSys.shutdown();
+            visBuf.shutdown();
+            dx12.shutdown();
+        }
+    }
+#endif
+    std::printf("  Wave 6.6 (Cat 15-17) parity verified\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -11220,6 +11881,7 @@ int main(int argc, char** argv) {
         {"Wave6Cat7To9Parity", "mixed", [&]{ testWave6Cat7To9Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat10To12Parity", "mixed", [&]{ testWave6Cat10To12Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat13To14Parity", "mixed", [&]{ testWave6Cat13To14Parity(jobs, shaderDir, repoRoot); }},
+        {"Wave6Cat15To17Parity", "mixed", [&]{ testWave6Cat15To17Parity(jobs, shaderDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

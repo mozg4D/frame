@@ -544,16 +544,20 @@ public:
     std::vector<EntityId> paste(SceneStore& scene, bool recordUndo = true) const;
     void clear() {
         entries_.clear();
+        frozenMeshes_.clear();
         frozenMaterials_.clear();
         frozenTextures_.clear();
+        frozenRootAuthorRecords_.clear();
     }
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
 
 private:
     std::vector<EntitySnapshot>              entries_;
+    std::unordered_map<u32, CanonicalMesh>   frozenMeshes_;
     std::unordered_map<u32, MaterialRecord>  frozenMaterials_;
-    std::vector<TextureAssetRecord>         frozenTextures_;
+    std::vector<TextureAssetRecord>          frozenTextures_;
+    std::vector<AuthorRecord>                frozenRootAuthorRecords_;
 };
 
 class SceneStore {
@@ -725,7 +729,19 @@ public:
     // Optional GPU SplinePatch evaluator callback (wired to Dx12SplinePatchGenerator in frame_native!)
     using GpuSplinePatchFn = std::function<bool(const SplineCageData&, const SplinePatchOptions&, CanonicalMesh&)>;
     using CloneMeshFn      = std::function<u32(u32 srcMeshIndex)>;
+    using AppendMeshFn     = std::function<u32(CanonicalMesh&& mesh)>;
     void setCloneMeshCallback(CloneMeshFn fn) { cloneMeshFn_ = std::move(fn); }
+    void setAppendMeshCallback(AppendMeshFn fn) { appendMeshFn_ = std::move(fn); }
+    const std::vector<CanonicalMesh>* canonicalMeshes() const { return canonicalMeshesMut_; }
+    u32  appendCanonicalMesh(CanonicalMesh mesh) const {
+        if (appendMeshFn_) return appendMeshFn_(std::move(mesh));
+        if (canonicalMeshesMut_) {
+            const u32 idx = static_cast<u32>(canonicalMeshesMut_->size());
+            canonicalMeshesMut_->push_back(std::move(mesh));
+            return idx;
+        }
+        return kInvalidU32;
+    }
     u32  cloneMeshIndex(u32 srcMeshIndex) const {
         if (cloneMeshFn_) return cloneMeshFn_(srcMeshIndex);
         if (canonicalMeshesMut_ && srcMeshIndex < canonicalMeshesMut_->size()) {
@@ -734,6 +750,25 @@ public:
             return cloned;
         }
         return srcMeshIndex;
+    }
+
+    // Shared Spline / Morph / Physics ownership resolution (handles SplinePatch parent -> child editable Spline!)
+    EntityId resolveSplineSource(EntityId id) const;
+    EntityId resolveMorphOwner(EntityId id) const;
+    bool     enterMorphEditSession(EntityId id);
+    bool     exitMorphEditSession(EntityId id);
+    bool     restoreAllSplinePhysicsToRest();
+
+    // Camera navigation revision tracking so non-authored-camera Undo/Redo preserves navigated camera poses
+    void markCameraNavigated(EntityId camId) {
+        if (!camId.isValid() || !isAlive(camId)) return;
+        const u32 s = handles_.toDense(camId);
+        if (kinds_[s] != EntityKind::Camera) return;
+        ++cameraNavRevisions_[guids_[s]];
+    }
+    u64 cameraNavRevision(Guid128 guid) const {
+        auto it = cameraNavRevisions_.find(guid);
+        return it != cameraNavRevisions_.end() ? it->second : 0ull;
     }
 
     // Procedural CAD Generator & Tag evaluation -> zero cost when absent!
@@ -771,7 +806,7 @@ public:
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views);
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
-                           const GpuSplinePatchFn& gpuPatchFn = {});
+                           const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid());
 
     // Optional mesh span for Surface Cloner sampling
     void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) { surfaceClonerMeshes_ = meshes; }
@@ -1153,6 +1188,8 @@ private:
     u64 lightRevision_       = 1;
     u64 meshPaletteRevision_ = 1;
     std::vector<CanonicalMesh>* canonicalMeshesMut_ = nullptr;
+    AppendMeshFn appendMeshFn_;
+    std::unordered_map<Guid128, u64, Guid128Hash> cameraNavRevisions_;
 
     std::vector<HistoryEntry> undoStack_;
     std::vector<HistoryEntry> redoStack_;

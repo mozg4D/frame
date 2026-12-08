@@ -1541,63 +1541,73 @@ void appendSplineAndMotionOverlays(const SceneStore& scene,
         }
     }
 
-    // 2. Render 3D Position Motion Path + Keyframe diamonds + Spatial Bezier Handles for selected animated entity
+    // 2. Render 3D Position Motion Path + Keyframe diamonds + Spatial Bezier Handles for all selected visible animated entities
     if (scene.animation().hasTracks()) {
-        const EntityId sel = scene.selectedEntity();
-        std::vector<Vec3d> pathPts, keyPts;
-        std::vector<f64> keyFrames;
-        if (sel.isValid() && scene.isAlive(sel) &&
-            scene.animation().sampleEntityMotionPath(scene, sel, 72u, pathPts, keyPts, &keyFrames)) {
-            const u32 pathCol = packRgba8(255, 186, 72, 215);
+        const auto sels = scene.selectedEntities();
+        const f64 curFrame = scene.animation().timeline().currentFrame;
+        const u32 pathCol   = packRgba8(0xAA, 0x86, 0xE8, 225); // Canonical #aa86e8
+        const u32 tickCol   = packRgba8(0xBF, 0x9A, 0xFF, 165); // Canonical #bf9aff
+        const u32 tanLineCol = packRgba8(120, 210, 255, 195);
+        const u32 tanDotCol  = packRgba8(128, 224, 255, 255);
+        auto findKfAt = [](const AnimationTrack* tr, f64 f) -> const Keyframe* {
+            if (!tr) return nullptr;
+            for (const auto& k : tr->keys) if (std::abs(k.frame - f) <= 0.25) return &k;
+            return nullptr;
+        };
+        for (EntityId sel : sels) {
+            if (!sel.isValid() || !scene.isAlive(sel)) continue;
+            const u32 sl = scene.toDense(sel);
+            if ((scene.flags()[sl] & kEntityVisible) == 0u) continue;
+            std::vector<Vec3d> pathPts, keyPts;
+            std::vector<f64> keyFrames;
+            if (!scene.animation().sampleEntityMotionPath(scene, sel, 72u, pathPts, keyPts, &keyFrames)) continue;
             for (size_t i = 0; i + 1 < pathPts.size(); ++i) {
                 Vec2f p0{}, p1{};
-                if (cam.projectWorldToScreen(pathPts[i], paneW, paneH, p0) &&
-                    cam.projectWorldToScreen(pathPts[i + 1], paneW, paneH, p1)) {
+                if (cam.projectWorldToScreen(pathPts[i], paneW, paneH, p0, nullptr, false) &&
+                    cam.projectWorldToScreen(pathPts[i + 1], paneW, paneH, p1, nullptr, false)) {
                     out.lines.push_back({p0, p1, 1.8f * uiScale, pathCol});
                 }
             }
-            const u32 sl = scene.toDense(sel);
+            for (size_t i = 1; i + 1 < pathPts.size(); i += 3) {
+                Vec2f tp{};
+                if (cam.projectWorldToScreen(pathPts[i], paneW, paneH, tp, nullptr, false)) {
+                    out.quads.push_back({tp, 1.5f * uiScale, 1.5f * uiScale, 0.0f, tickCol, 0u});
+                }
+            }
             const Guid128 g = scene.guids()[sl];
-            const EntityId parentId = scene.parentOf(sel);
-            Mat4d parentW = Mat4d::identity();
-            if (parentId.isValid() && scene.isAlive(parentId)) parentW = scene.worldTransforms()[scene.toDense(parentId)];
             const auto* tx = scene.animation().findTrack(g, AnimChannelKind::PosX);
             const auto* ty = scene.animation().findTrack(g, AnimChannelKind::PosY);
             const auto* tz = scene.animation().findTrack(g, AnimChannelKind::PosZ);
-            auto findKfAt = [](const AnimationTrack* tr, f64 f) -> const Keyframe* {
-                if (!tr) return nullptr;
-                for (const auto& k : tr->keys) if (std::abs(k.frame - f) <= 0.25) return &k;
-                return nullptr;
-            };
-            const u32 tanLineCol = packRgba8(120, 210, 255, 195);
-            const u32 tanDotCol  = packRgba8(128, 224, 255, 255);
             for (size_t ki = 0; ki < keyPts.size(); ++ki) {
                 Vec2f px{};
-                if (!cam.projectWorldToScreen(keyPts[ki], paneW, paneH, px)) continue;
+                if (!cam.projectWorldToScreen(keyPts[ki], paneW, paneH, px, nullptr, false)) continue;
+                const bool isCurKey = (ki < keyFrames.size() && std::abs(keyFrames[ki] - curFrame) <= 0.25);
                 if (ki < keyFrames.size()) {
                     const f64 kfFrame = keyFrames[ki];
+                    const Mat4d parentW = scene.animation().evaluateParentWorldAt(scene, sel, kfFrame);
                     const Keyframe* kx = findKfAt(tx, kfFrame);
                     const Keyframe* ky = findKfAt(ty, kfFrame);
                     const Keyframe* kz = findKfAt(tz, kfFrame);
                     const Vec3d inLocal{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0};
                     const Vec3d outLocal{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0};
-                    if (ki > 0) {
+                    if (ki > 0 && length(inLocal) > 1e-6) {
                         Vec2f hp{};
-                        if (cam.projectWorldToScreen(keyPts[ki] + parentW.transformVector(inLocal), paneW, paneH, hp)) {
+                        if (cam.projectWorldToScreen(keyPts[ki] + parentW.transformVector(inLocal), paneW, paneH, hp, nullptr, false)) {
                             out.lines.push_back({px, hp, 1.3f * uiScale, tanLineCol});
                             out.quads.push_back({hp, 3.0f * uiScale, 3.0f * uiScale, 1.0f, tanDotCol, packRgba8(12, 24, 34, 240)});
                         }
                     }
-                    if (ki + 1 < keyPts.size()) {
+                    if (ki + 1 < keyPts.size() && length(outLocal) > 1e-6) {
                         Vec2f hp{};
-                        if (cam.projectWorldToScreen(keyPts[ki] + parentW.transformVector(outLocal), paneW, paneH, hp)) {
+                        if (cam.projectWorldToScreen(keyPts[ki] + parentW.transformVector(outLocal), paneW, paneH, hp, nullptr, false)) {
                             out.lines.push_back({px, hp, 1.3f * uiScale, tanLineCol});
                             out.quads.push_back({hp, 3.0f * uiScale, 3.0f * uiScale, 1.0f, tanDotCol, packRgba8(12, 24, 34, 240)});
                         }
                     }
                 }
-                out.quads.push_back({px, 4.0f * uiScale, 1.2f, 1.2f,
-                                     packRgba8(255, 222, 92, 255), packRgba8(36, 24, 8, 240)});
+                const f32 ks = (isCurKey ? 4.8f : 3.6f) * uiScale;
+                const u32 kfFill = isCurKey ? packRgba8(0xFF, 0xCF, 0x70, 255) : packRgba8(0xD2, 0x9C, 0xFF, 255);
+                out.quads.push_back({px, ks, 1.2f, 1.2f, kfFill, packRgba8(24, 16, 36, 240)});
             }
         }
     }
@@ -2004,6 +2014,12 @@ int main(int argc, char** argv) {
         },
         [&]() -> bool {
             return gizmo.coordSpace() == editor::CoordSpace::Object;
+        },
+        [&](bool open, const std::string& mode, const std::vector<u32>& axes, bool fit) {
+            editorUi.setCurvesViewFromApi(scene, open, mode, axes, fit);
+        },
+        [&](bool& outOpen, std::string& outMode, std::vector<u32>& outAxes, u32& outChannels, u32& outSamples, u32& outTriangles) -> bool {
+            return editorUi.getCurvesStateForApi(scene, outOpen, outMode, outAxes, outChannels, outSamples, outTriangles);
         }
     };
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
@@ -2216,46 +2232,103 @@ int main(int argc, char** argv) {
         gpuMeshesDirty = true;
     };
 
+    scene.setAppendMeshCallback([&](CanonicalMesh cm) -> u32 {
+        const u32 idx = assets.addMesh(std::move(cm));
+        gpuMeshesDirty = true;
+        return idx;
+    });
+
     auto commitMeshMutationWithUndo = [&](u32 meshIdx, CanonicalMesh beforeMesh, const std::string& label,
-                                          std::optional<mesh_edit::ComponentSelection> beforeSelOpt = std::nullopt) {
+                                          std::optional<mesh_edit::ComponentSelection> beforeSelOpt = std::nullopt,
+                                          std::optional<std::pair<EntityId, MorphTag>> beforeMorphOpt = std::nullopt) {
         if (meshIdx >= assets.canonical.size()) return;
         assets.rebuildMesh(meshIdx);
+        EntityId ownerEnt = EntityId::invalid();
         for (u32 s = 0; s < scene.count(); ++s) {
             if (scene.meshIndices()[s] == meshIdx) {
                 scene.setMeshIndex(scene.entityIds()[s], meshIdx, assets.spheres[meshIdx]);
+                if (!ownerEnt.isValid()) ownerEnt = scene.entityIds()[s];
             }
         }
         compTopoDirty  = true;
         gpuMeshesDirty = true;
 
+        // Modelling-mode MorphTag reference adaptation in the same Undo entry!
+        bool hasMorphSnap = false;
+        Guid128 morphOwnerGuid{};
+        MorphTag beforeMorphTag{};
+        MorphTag afterMorphTag{};
+        if (beforeMorphOpt.has_value() && beforeMorphOpt->first.isValid() && scene.isAlive(beforeMorphOpt->first)) {
+            if (const auto* curM = scene.morphTag(beforeMorphOpt->first)) {
+                hasMorphSnap   = true;
+                morphOwnerGuid = scene.guids()[scene.toDense(beforeMorphOpt->first)];
+                beforeMorphTag = beforeMorphOpt->second;
+                afterMorphTag  = *curM;
+            }
+        } else if (ownerEnt.isValid() && scene.isAlive(ownerEnt)) {
+            if (auto* mt = scene.morphTag(ownerEnt); mt && !mt->isSplineDomain && mt->mode == MorphMode::Modelling) {
+                hasMorphSnap   = true;
+                morphOwnerGuid = scene.guids()[scene.toDense(ownerEnt)];
+                beforeMorphTag = *mt;
+                mt->adaptPolygonReference(assets.canonical[meshIdx]);
+                afterMorphTag  = *mt;
+            }
+        }
+
         CanonicalMesh afterMesh = assets.canonical[meshIdx];
         const mesh_edit::ComponentSelection savedBeforeSel = beforeSelOpt.value_or(compSel);
         const mesh_edit::ComponentSelection savedAfterSel  = compSel;
+        const mesh_edit::EditMode savedEditMode            = editMode;
+        const Guid128 savedOwnerGuid = (ownerEnt.isValid() && scene.isAlive(ownerEnt)) ? scene.guids()[scene.toDense(ownerEnt)] : Guid128{};
+        const auto savedPivotAfter   = gizmo.tempComponentPivotState();
         const u64 estBytes = (beforeMesh.positions.size() + afterMesh.positions.size()) * sizeof(Vec3f) +
                              (beforeMesh.indices.size() + afterMesh.indices.size()) * sizeof(u32) + 512u;
 
-        auto restoreSelectionSafe = [&compSel, meshIdx](const mesh_edit::ComponentSelection& srcSel, const CanonicalMesh& m) {
+        auto restoreSelectionSafe = [&scene, &compSel, &compTopo, &compTopoMeshIdx, &compTopoDirty, &editMode, &gizmo, meshIdx, savedOwnerGuid, savedEditMode](
+                                        const mesh_edit::ComponentSelection& srcSel,
+                                        const CanonicalMesh& m,
+                                        const editor::TransformGizmo::TempComponentPivotState& pivState) {
+            if (savedOwnerGuid.isValid()) {
+                if (EntityId e = scene.findByGuid(savedOwnerGuid); e.isValid() && scene.isAlive(e)) {
+                    scene.selectSingle(e);
+                }
+            }
+            if (savedEditMode != mesh_edit::EditMode::Object) editMode = savedEditMode;
             compSel = srcSel;
             compSel.meshIndex = meshIdx;
             const u32 tc = static_cast<u32>(m.indices.size() / 3u);
             std::erase_if(compSel.faces, [tc](u32 f) { return f >= tc; });
-            const auto topo = mesh_edit::LogicalMeshTopology::build(m);
-            const u32 nv = topo.logicalVertexCount();
+            compTopo        = mesh_edit::LogicalMeshTopology::build(m);
+            compTopoMeshIdx = meshIdx;
+            compTopoDirty   = false;
+            const u32 nv = compTopo.logicalVertexCount();
             std::erase_if(compSel.vertices, [nv](u32 v) { return v >= nv; });
             std::erase_if(compSel.edges, [nv](mesh_edit::EdgeKey e) { return e.a >= nv || e.b >= nv; });
+            gizmo.setTempComponentPivotState(pivState);
+            gizmo.clearHover();
         };
 
         HistoryEntry he{};
         he.label = label;
         HistoryCustomOp op{};
         op.approxBytes = estBytes;
-        op.undoFn = [&applyMeshMutation, restoreSelectionSafe, meshIdx, b = std::move(beforeMesh), savedBeforeSel]() mutable {
+        op.undoFn = [&scene, &applyMeshMutation, restoreSelectionSafe, meshIdx, b = std::move(beforeMesh), savedBeforeSel, savedPivotAfter, hasMorphSnap, morphOwnerGuid, beforeMorphTag]() mutable {
             applyMeshMutation(meshIdx, b);
-            restoreSelectionSafe(savedBeforeSel, b);
+            if (hasMorphSnap) {
+                if (EntityId me = scene.findByGuid(morphOwnerGuid); me.isValid()) {
+                    if (auto* mt = scene.morphTag(me)) { *mt = beforeMorphTag; scene.markCadDirty(); }
+                }
+            }
+            restoreSelectionSafe(savedBeforeSel, b, savedPivotAfter);
         };
-        op.redoFn = [&applyMeshMutation, restoreSelectionSafe, meshIdx, a = std::move(afterMesh), savedAfterSel]() mutable {
+        op.redoFn = [&scene, &applyMeshMutation, restoreSelectionSafe, meshIdx, a = std::move(afterMesh), savedAfterSel, savedPivotAfter, hasMorphSnap, morphOwnerGuid, afterMorphTag]() mutable {
             applyMeshMutation(meshIdx, a);
-            restoreSelectionSafe(savedAfterSel, a);
+            if (hasMorphSnap) {
+                if (EntityId me = scene.findByGuid(morphOwnerGuid); me.isValid()) {
+                    if (auto* mt = scene.morphTag(me)) { *mt = afterMorphTag; scene.markCadDirty(); }
+                }
+            }
+            restoreSelectionSafe(savedAfterSel, a, savedPivotAfter);
         };
         he.ops.push_back(std::move(op));
         scene.commitHistory(std::move(he));
@@ -2267,6 +2340,7 @@ int main(int argc, char** argv) {
     std::function<void()> resetTransientTools;
 
     auto clearToNewScene = [&]() {
+        scene.documentation().sealUndoBarrier();
         if (resetTransientTools) resetTransientTools();
         scene.clear();
         scene.ensureDefaultMaterial();
@@ -2307,12 +2381,19 @@ int main(int argc, char** argv) {
         std::string line;
         while (std::getline(pf, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            constexpr std::string_view kPrefix = "treeHeightDip=";
-            if (line.starts_with(kPrefix)) {
+            constexpr std::string_view kTreePrefix   = "treeHeightDip=";
+            constexpr std::string_view kCurvesPrefix = "curvesHeightDip=";
+            if (line.starts_with(kTreePrefix)) {
                 char* endP = nullptr;
-                const f32 val = std::strtof(line.c_str() + kPrefix.size(), &endP);
-                if (endP != line.c_str() + kPrefix.size() && std::isfinite(val) && val >= 40.0f && val <= 4096.0f) {
+                const f32 val = std::strtof(line.c_str() + kTreePrefix.size(), &endP);
+                if (endP != line.c_str() + kTreePrefix.size() && std::isfinite(val) && val >= 40.0f && val <= 4096.0f) {
                     editorUi.setPreferredTreeHeightDip(val);
+                }
+            } else if (line.starts_with(kCurvesPrefix)) {
+                char* endP = nullptr;
+                const f32 val = std::strtof(line.c_str() + kCurvesPrefix.size(), &endP);
+                if (endP != line.c_str() + kCurvesPrefix.size() && std::isfinite(val) && val >= 17.0f && val <= 4096.0f) {
+                    editorUi.setPreferredCurvesHeightDip(val);
                 }
             }
         }
@@ -2323,6 +2404,9 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(p.parent_path(), ec);
         std::ofstream wf(p, std::ios::trunc);
         wf << "treeHeightDip=" << editorUi.preferredTreeHeightDip() << "\n";
+        if (editorUi.preferredCurvesHeightDip() > 0.0f) {
+            wf << "curvesHeightDip=" << editorUi.preferredCurvesHeightDip() << "\n";
+        }
     };
     loadUiPrefs();
 
@@ -2364,6 +2448,7 @@ int main(int argc, char** argv) {
     loadRecentFiles();
 
     auto loadSceneFile = [&](const std::filesystem::path& path, bool merge, bool recordMergeUndo = true) -> bool {
+        scene.documentation().sealUndoBarrier();
         const std::string ext = lowerExtension(path);
         const std::string pathUtf8 = pathToUtf8(path);
         const std::string fileUtf8 = pathToUtf8(path.filename());
@@ -2526,6 +2611,7 @@ int main(int argc, char** argv) {
     mainTargets.resize(dx12, mainWin.width(), mainWin.height());
 
     auto exportSceneFile = [&](const std::filesystem::path& path) -> bool {
+        scene.documentation().sealUndoBarrier();
         const std::string ext = lowerExtension(path);
         const std::string fileUtf8 = pathToUtf8(path.filename());
         std::string err;
@@ -2635,8 +2721,9 @@ int main(int argc, char** argv) {
     std::vector<u32> selectedPatchCells;
 
     auto isMorphTopologyLocked = [&](EntityId id) -> bool {
-        if (!id.isValid() || !scene.isAlive(id)) return false;
-        const auto* mt = scene.morphTag(id);
+        const EntityId owner = scene.resolveMorphOwner(id);
+        if (!owner.isValid() || !scene.isAlive(owner)) return false;
+        const auto* mt = scene.morphTag(owner);
         return mt && mt->enabled && mt->mode != MorphMode::Modelling;
     };
 
@@ -2728,6 +2815,13 @@ int main(int argc, char** argv) {
     auto performConnectOrMakeEditable = [&]() {
         const EntityId sel = scene.selectedEntity();
         if (!sel.isValid() || !scene.isAlive(sel)) return;
+        for (EntityId sid : scene.selectedEntities()) {
+            if (scene.resolveMorphOwner(sid).isValid()) {
+                statusBanner = "Cannot convert object with Morph Tag (remove Morph Tag first)";
+                editorUi.showToast(statusBanner);
+                return;
+            }
+        }
         if (auto* qt = scene.quadPatchTag(sel)) {
             const u32 slot = scene.toDense(sel);
             const u32 mIdx = scene.meshIndices()[slot];
@@ -2939,6 +3033,11 @@ int main(int argc, char** argv) {
         if (isMorphTopologyLocked(sid)) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
         const SplineNodeData* sd = scene.splineData(sid);
         if (!sd) return;
+        const spline_edit::SplineSelection beforeSpSel = splineSel;
+        const std::vector<u32> beforeCells = selectedPatchCells;
+        const mesh_edit::EditMode beforeMode = editMode;
+        const Guid128 spGuid = scene.guids()[scene.toDense(sid)];
+        const u32 undoStart = scene.undoDepth();
         SplineNodeData next = *sd;
         const u32 rem = spline_edit::deleteSplineSelection(next.cage, splineSel);
         if (rem > 0) {
@@ -2952,6 +3051,31 @@ int main(int argc, char** argv) {
                 scene.setSplineData(sid, next, true);
                 statusBanner = "Deleted " + std::to_string(rem) + " spline element(s)";
             }
+            const spline_edit::SplineSelection afterSpSel = splineSel;
+            const std::vector<u32> afterCells = selectedPatchCells;
+            HistoryEntry selHe{}; selHe.label = "Restore Spline Selection";
+            HistoryCustomOp selOp{}; selOp.approxBytes = 256u;
+            selOp.undoFn = [&scene, &splineSel, &splineSelOwner, &selectedPatchCells, &editMode, spGuid, beforeSpSel, beforeCells, beforeMode]() {
+                if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
+                    splineSelOwner = e;
+                    splineSel = beforeSpSel;
+                    selectedPatchCells = beforeCells;
+                    if (beforeMode != mesh_edit::EditMode::Object) editMode = beforeMode;
+                }
+            };
+            selOp.redoFn = [&scene, &splineSel, &splineSelOwner, &selectedPatchCells, spGuid, afterSpSel, afterCells]() {
+                if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
+                    splineSelOwner = e;
+                    splineSel = afterSpSel;
+                    selectedPatchCells = afterCells;
+                } else {
+                    splineSel.clear();
+                    selectedPatchCells.clear();
+                }
+            };
+            selHe.ops.push_back(std::move(selOp));
+            scene.commitHistory(std::move(selHe));
+            scene.coalesceUndoEntriesSince(undoStart, "Delete Spline Elements");
         }
     };
 
@@ -3160,14 +3284,26 @@ int main(int argc, char** argv) {
     SplineNodeData     splineDirectDragLatch{};
     Vec3d              splineDirectDragLatchVec{};
     // Interactive 3D Motion Path keyframe & spatial Bezier handle dragging + PointDeform evaluation cache
-    bool                         motionKeyDragging = false;
-    u8                           motionKeyDragPart = 0u; // 0=keyframe pos, 1=inTangent, 2=outTangent
-    EntityId                     motionKeyEntity   = EntityId::invalid();
-    f64                          motionKeyFrame    = 0.0;
+    bool                         motionKeyDragging   = false;
+    bool                         motionKeyDragMoved  = false;
+    u8                           motionKeyDragPart   = 0u; // 0=keyframe pos, 1=inTangent, 2=outTangent
+    EntityId                     motionKeyEntity     = EntityId::invalid();
+    f64                          motionKeyFrame      = 0.0;
     Vec3d                        motionKeyPlaneN{};
     Vec3d                        motionKeyStartW{};
     Vec3d                        motionKeyAnchorW{};
+    f64                          motionKeyDragOppLen = 0.0;
+    Vec2f                        motionKeyPressPx{};
     std::vector<AnimationTrack>  motionKeyBeforeTracks;
+    // MorphMode::Solve interactive drag snapshot (for unified 1-Undo + Escape rollback!)
+    bool                         morphSolveDragActive = false;
+    EntityId                     morphSolveDragOwner  = EntityId::invalid();
+    MorphTag                     morphSolveDragBefore{};
+    // Bridge pre-selection & Line Cut polyline coalescing
+    mesh_edit::ComponentSelection meshBridgePreSel{};
+    bool                          meshBridgeHasPreSel       = false;
+    u32                           meshLineCutSessionUndoDep = 0u;
+    bool                          meshLineCutHasSessionUndo = false;
     u64                          lastPointDeformRev   = 0;
     f64                          lastPointDeformFrame = -1e30;
     bool               lookThroughCamera         = false;
@@ -3184,9 +3320,17 @@ int main(int argc, char** argv) {
     std::vector<std::filesystem::path> pendingDroppedFiles;
 
     auto cancelPolygonTools = [&]() {
-        meshLineCutActive        = false;
+        if (meshLineCutHasSessionUndo && scene.undoDepth() > meshLineCutSessionUndoDep + 1u) {
+            scene.coalesceUndoEntriesSince(meshLineCutSessionUndoDep, "Line Cut");
+        }
+        meshLineCutHasSessionUndo = false;
+        meshLineCutActive         = false;
         meshLineCutPts.clear();
-        meshLineCutDragging      = false;
+        meshLineCutDragging       = false;
+        if (meshBridgeActive && meshBridgeHasPreSel) {
+            compSel = meshBridgePreSel;
+        }
+        meshBridgeHasPreSel      = false;
         meshBridgeActive         = false;
         meshBridgeHasEdgeA       = false;
         meshBridgeDragging       = false;
@@ -3696,13 +3840,17 @@ int main(int argc, char** argv) {
     };
 
     auto commitMeshLineCut = [&]() {
+        if (meshLineCutHasSessionUndo && scene.undoDepth() > meshLineCutSessionUndoDep + 1u) {
+            scene.coalesceUndoEntriesSince(meshLineCutSessionUndoDep, "Line Cut");
+        }
+        meshLineCutHasSessionUndo = false;
         if (meshLineCutPts.size() < 2) {
             meshLineCutPts.clear();
             meshLineCutDragging = false;
             meshLineCutActive   = false;
             return;
         }
-        // Segments are already cut incrementally on each click/drag; Enter simply finishes the active polyline session!
+        // Segments are already cut incrementally on each click/drag; Enter finishes & coalesces the polyline session!
         meshLineCutPts.clear();
         meshLineCutDragging = false;
         meshLineCutActive   = false;
@@ -3718,6 +3866,7 @@ int main(int argc, char** argv) {
             CanonicalMesh before = assets.canonical[mIdx];
             const u32 added = mesh_edit::bridgeEdgeChains(assets.canonical[mIdx], compSel.edges);
             if (added > 0) {
+                meshBridgeHasPreSel = false;
                 cancelPolygonTools();
                 commitMeshMutationWithUndo(mIdx, std::move(before), "Bridge Edges", beforeSel);
                 statusBanner = "Bridged edges (+" + std::to_string(added) + " tris)";
@@ -3730,9 +3879,11 @@ int main(int argc, char** argv) {
         const bool nextOn = !meshBridgeActive;
         cancelPolygonTools();
         if (nextOn) {
-            editMode           = mesh_edit::EditMode::Edge;
-            meshBridgeActive   = true;
-            meshBridgeHasEdgeA = (compSel.edges.size() == 1 && isBoundaryEdgeInTopo(compTopo, compSel.edges[0]));
+            editMode            = mesh_edit::EditMode::Edge;
+            meshBridgePreSel    = compSel;
+            meshBridgeHasPreSel = true;
+            meshBridgeActive    = true;
+            meshBridgeHasEdgeA  = (compSel.edges.size() == 1 && isBoundaryEdgeInTopo(compTopo, compSel.edges[0]));
             if (meshBridgeHasEdgeA) meshBridgeEdgeA = compSel.edges[0];
             statusBanner = meshBridgeHasEdgeA
                                ? "Bridge: click second boundary edge to connect (Esc/RMB cancels)"
@@ -4122,6 +4273,10 @@ int main(int argc, char** argv) {
     };
 
     auto performSplineOutline = [&](f64 explicitOffset = -1.0, bool interactiveDrag = false) {
+        if (splineDragToolMode != 0 && splineDragToolEntity.isValid() && scene.isAlive(splineDragToolEntity)) {
+            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+            splineDragToolMode = 0u;
+        }
         const EntityId sid = syncSplineSelOwner();
         if (!sid.isValid()) return;
         const SplineNodeData* sd = scene.splineData(sid);
@@ -4157,6 +4312,10 @@ int main(int argc, char** argv) {
     };
 
     auto performSplineBevel = [&](f64 explicitRadius = -1.0, bool interactiveDrag = false) {
+        if (splineDragToolMode != 0 && splineDragToolEntity.isValid() && scene.isAlive(splineDragToolEntity)) {
+            scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+            splineDragToolMode = 0u;
+        }
         const EntityId sid = syncSplineSelOwner();
         if (!sid.isValid()) return;
         const SplineNodeData* sd = scene.splineData(sid);
@@ -4273,7 +4432,8 @@ int main(int argc, char** argv) {
         auto& mt = scene.ensureMorphTag(sel);
         bool bound = false;
         bool isPoly = false;
-        if (const auto* sd = scene.splineData(sel)) {
+        const EntityId spSrc = scene.resolveSplineSource(sel);
+        if (const auto* sd = spSrc.isValid() ? scene.splineData(spSrc) : nullptr) {
             mt.isSplineDomain = true;
             mt.captureSplineRest(sd->cage);
             statusBanner = "MorphTag bound to Spline cage";
@@ -4323,7 +4483,8 @@ int main(int argc, char** argv) {
         const std::string poseName = "Pose " + std::to_string(mt->poses.size() + 1u);
         bool captured = false;
         if (mt->isSplineDomain) {
-            if (const auto* sd = scene.splineData(sel)) {
+            const EntityId spSrc = scene.resolveSplineSource(sel);
+            if (const auto* sd = spSrc.isValid() ? scene.splineData(spSrc) : nullptr) {
                 mt->addPoseFromSpline(sd->cage, poseName, MorphInterp::Linear);
                 statusBanner = "Captured Spline Morph " + poseName;
                 captured = true;
@@ -4367,7 +4528,8 @@ int main(int argc, char** argv) {
         const MorphTag before = *mt;
         bool updated = false;
         if (mt->isSplineDomain) {
-            if (const auto* sd = scene.splineData(sel)) {
+            const EntityId spSrc = scene.resolveSplineSource(sel);
+            if (const auto* sd = spSrc.isValid() ? scene.splineData(spSrc) : nullptr) {
                 updated = mt->commitEditedPoseFromSpline(sd->cage);
             }
         } else {
@@ -6077,7 +6239,9 @@ int main(int argc, char** argv) {
         tw.yoga = std::make_unique<ui::YogaUiContext>();
         if (tw.win->create(dx12, title, twW, twH, true, false)) {
             detachedToolWindows.push_back(std::move(tw));
-            statusBanner = (kind == ui::StandaloneToolKind::UvEditor) ? "Opened UV Editor window" : "Opened detached tool window";
+            if (kind == ui::StandaloneToolKind::Doc) editorUi.setStandaloneDocOpen(true);
+            statusBanner = (kind == ui::StandaloneToolKind::UvEditor) ? "Opened UV Editor window"
+                         : (kind == ui::StandaloneToolKind::Doc ? "Opened Scene Documentation window" : "Opened detached tool window");
             return true;
         }
         return false;
@@ -6094,6 +6258,10 @@ int main(int argc, char** argv) {
         for (size_t ti = 0; ti < detachedToolWindows.size();) {
             auto& tw = detachedToolWindows[ti];
             if (tw.kind == kind) {
+                if (kind == ui::StandaloneToolKind::Doc) {
+                    scene.documentation().sealUndoBarrier();
+                    editorUi.setStandaloneDocOpen(false);
+                }
                 if (tw.win) tw.win->destroy();
                 detachedToolWindows.erase(detachedToolWindows.begin() + static_cast<ptrdiff_t>(ti));
                 continue;
@@ -6912,9 +7080,20 @@ int main(int argc, char** argv) {
         if (motionKeyDragging) {
             scene.animation().tracksMut() = motionKeyBeforeTracks;
             scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-            motionKeyDragging = false;
-            motionKeyDragPart = 0u;
+            motionKeyDragging  = false;
+            motionKeyDragMoved = false;
+            motionKeyDragPart  = 0u;
             motionKeyBeforeTracks.clear();
+        }
+        if (morphSolveDragActive) {
+            if (morphSolveDragOwner.isValid() && scene.isAlive(morphSolveDragOwner)) {
+                if (auto* mt = scene.morphTag(morphSolveDragOwner)) {
+                    *mt = morphSolveDragBefore;
+                    scene.markCadDirty();
+                }
+            }
+            morphSolveDragActive = false;
+            morphSolveDragOwner  = EntityId::invalid();
         }
         if (splineDirectDragActive && splineDirectDragEntity.isValid() && scene.isAlive(splineDirectDragEntity)) {
             scene.setSplineData(splineDirectDragEntity, splineDirectDragBefore, false);
@@ -6922,10 +7101,15 @@ int main(int argc, char** argv) {
             splineDirectDragModified = false;
             splineDirectDragEntity   = EntityId::invalid();
         }
+        if (splineDrawHasPendingUndo && !splineDrawPendingWasDraft &&
+            splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
+            scene.setSplineData(splineDrawEntity, splineDrawUndoBefore, false);
+            splineDrawHasPendingUndo = false;
+        }
         splineDrawDraggingH     = false;
         splineDrawHasPendingOut = false;
         if (gizmo.isSplineDragging()) {
-            gizmo.cancelSplineDrag(scene);
+            gizmo.cancelSplineDrag(scene, &splineSel);
             if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
             gizmoOwnerWindowId = 0u;
         } else if (gizmo.isComponentDragging()) {
@@ -6948,7 +7132,6 @@ int main(int argc, char** argv) {
         }
         stackPicker.reset();
         gizmo.clearHover();
-        gizmo.clearTempComponentPivot();
         gizmo.resetOrthoQuantStep();
         editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
     };
@@ -7060,7 +7243,11 @@ int main(int argc, char** argv) {
         statusBanner  = std::string("Mode: ") + mesh_edit::editModeLabel(editMode);
     };
 
-    std::optional<MaterialRecord> materialClipboard;
+    struct FrozenMaterialClipboard {
+        MaterialRecord                  mat{};
+        std::vector<TextureAssetRecord> textures;
+    };
+    std::optional<FrozenMaterialClipboard> materialClipboard;
     auto handleViewportShortcut = [&](const gpu::WindowInputState& kin,
                                       ViewportCamera& targetCam,
                                       u32 targetViewH,
@@ -7185,7 +7372,19 @@ int main(int argc, char** argv) {
         if (shortcutCtrl && kin.keyPressed == 'C') {
             if (isMainWindow && editorUi.isHoveringMaterials(kin.mouseX, kin.mouseY)) {
                 if (editorUi.activeMaterialIndex() < scene.materials().size()) {
-                    materialClipboard = scene.materials()[editorUi.activeMaterialIndex()];
+                    FrozenMaterialClipboard clip{};
+                    clip.mat = scene.materials()[editorUi.activeMaterialIndex()];
+                    for (u32 s = 0; s < kMapSlotCount; ++s) {
+                        const u32 aIdx = clip.mat.mapAssets[s];
+                        if (aIdx < scene.textureAssets().size()) {
+                            const auto& rec = scene.textureAssets()[aIdx];
+                            clip.mat.mapGuids[s] = rec.uid;
+                            bool dup = false;
+                            for (const auto& ex : clip.textures) if (ex.uid == rec.uid) { dup = true; break; }
+                            if (!dup) clip.textures.push_back(rec);
+                        }
+                    }
+                    materialClipboard = std::move(clip);
                     statusBanner = "Copied material";
                 }
                 return;
@@ -7197,8 +7396,24 @@ int main(int argc, char** argv) {
         if (shortcutCtrl && kin.keyPressed == 'V') {
             if (isMainWindow && editorUi.isHoveringMaterials(kin.mouseX, kin.mouseY)) {
                 if (materialClipboard.has_value()) {
-                    MaterialRecord cp = *materialClipboard;
+                    MaterialRecord cp = materialClipboard->mat;
                     cp.uid = Guid128{};
+                    for (u32 s = 0; s < kMapSlotCount; ++s) {
+                        if (!cp.mapGuids[s].isValid()) { cp.mapAssets[s] = kInvalidU32; continue; }
+                        u32 found = kInvalidU32;
+                        for (u32 ti = 0; ti < static_cast<u32>(scene.textureAssets().size()); ++ti) {
+                            if (scene.textureAssets()[ti].uid == cp.mapGuids[s]) { found = ti; break; }
+                        }
+                        if (found == kInvalidU32) {
+                            for (const auto& frozenRec : materialClipboard->textures) {
+                                if (frozenRec.uid == cp.mapGuids[s]) {
+                                    found = scene.addTextureAsset(frozenRec);
+                                    break;
+                                }
+                            }
+                        }
+                        cp.mapAssets[s] = found;
+                    }
                     const u32 ni = scene.addMaterialWithUndo(std::move(cp));
                     editorUi.setActiveMaterialIndex(ni);
                     statusBanner = "Pasted material";
@@ -7312,7 +7527,8 @@ int main(int argc, char** argv) {
                 break;
             case VK_SPACE:
                 if (isMainWindow && editorUi.isHoveringCurves(kin.mouseX, kin.mouseY)) break;
-                if (kin.keyPressedShift) statusBanner = cmdBus.dispatch("anim.togglePlay").message;
+                if (editorUi.isMenuOpen() || editorUi.isHelpVisible()) break;
+                statusBanner = cmdBus.dispatch("anim.togglePlay").message;
                 break;
             case VK_BACK:
             case VK_DELETE:
@@ -7462,67 +7678,108 @@ int main(int argc, char** argv) {
                     editorUi.closeContextMenu();
                 } else if (isMainWindow && editorUi.hasActiveInteraction()) {
                     // Let EditorUi::updateAndEmit handle Escape rollback for active scrub / HSL / enum / curves / text edit!
+                } else if (motionKeyDragging) {
+                    scene.animation().tracksMut() = motionKeyBeforeTracks;
+                    scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                    motionKeyDragging      = false;
+                    motionKeyDragMoved     = false;
+                    motionKeyDragPart      = 0u;
+                    motionKeyBeforeTracks.clear();
+                    mainViewportPressOwned = false;
+                    statusBanner           = "Cancelled motion path edit";
+                } else if (splineDragToolMode != 0 && splineDragToolEntity.isValid()) {
+                    scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
+                    splineDragToolMode     = 0u;
+                    mainViewportPressOwned = false;
+                    statusBanner           = "Cancelled spline tool";
+                } else if (meshBridgeActive || meshCloseHoleActive || meshLoopSelectActive || meshLineCutActive) {
+                    cancelPolygonTools();
+                    mainViewportPressOwned = false;
+                    statusBanner           = "Polygon tool cancelled";
+                } else if (splineDirectDragActive && splineDirectDragEntity.isValid() && scene.isAlive(splineDirectDragEntity)) {
+                    scene.setSplineData(splineDirectDragEntity, splineDirectDragBefore, false);
+                    splineDirectDragActive   = false;
+                    splineDirectDragModified = false;
+                    splineDirectDragEntity   = EntityId::invalid();
+                    mainViewportPressOwned   = false;
+                    statusBanner             = "Cancelled spline edit";
+                } else if (splineDrawActive) {
+                    if (splineDrawIsDraft && splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
+                        scene.destroyEntity(splineDrawEntity);
+                        splineSel.clear();
+                    } else if (splineDrawHasPendingUndo && !splineDrawPendingWasDraft &&
+                               splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
+                        scene.setSplineData(splineDrawEntity, splineDrawUndoBefore, false);
+                    }
+                    splineDrawHasPendingUndo  = false;
+                    splineDrawPendingWasDraft = false;
+                    splineDrawActive          = false;
+                    splineDrawDraggingH       = false;
+                    splineDrawHasPendingOut   = false;
+                    splineDrawIsDraft         = false;
+                    splineDrawEntity          = EntityId::invalid();
+                    splineDrawLastVert        = kInvalidU32;
+                    mainViewportPressOwned    = false;
+                    statusBanner              = "Spline Draw OFF";
+                } else if (splineLineCutActive) {
+                    splineLineCutActive    = false;
+                    splineLineCutHasStart  = false;
+                    mainViewportPressOwned = false;
+                    statusBanner           = "Spline Line Cut OFF";
+                } else if (gizmo.isSplineDragging()) {
+                    gizmo.cancelSplineDrag(scene, &splineSel);
+                    if (morphSolveDragActive) {
+                        if (morphSolveDragOwner.isValid() && scene.isAlive(morphSolveDragOwner)) {
+                            if (auto* mt = scene.morphTag(morphSolveDragOwner)) { *mt = morphSolveDragBefore; scene.markCadDirty(); }
+                        }
+                        morphSolveDragActive = false;
+                        morphSolveDragOwner  = EntityId::invalid();
+                    }
+                    if (splinePartialDragActive) {
+                        splinePartialDragActive = false;
+                        scene.markCadDirty();
+                    }
+                    gizmoOwnerWindowId     = 0u;
+                    mainViewportPressOwned = false;
+                } else if (gizmo.isComponentDragging()) {
+                    EntityId ow{}; u32 mi = kInvalidU32;
+                    if (ensureComponentTopology(ow, mi)) {
+                        gizmo.cancelComponentDrag(assets.canonical[mi], &compSel);
+                        if (morphSolveDragActive) {
+                            if (morphSolveDragOwner.isValid() && scene.isAlive(morphSolveDragOwner)) {
+                                if (auto* mt = scene.morphTag(morphSolveDragOwner)) { *mt = morphSolveDragBefore; scene.markCadDirty(); }
+                            }
+                            morphSolveDragActive = false;
+                            morphSolveDragOwner  = EntityId::invalid();
+                        }
+                        assets.rebuildMesh(mi);
+                        gpuMeshesDirty = true;
+                        compTopoDirty  = true;
+                    }
+                    gizmoOwnerWindowId     = 0u;
+                    mainViewportPressOwned = false;
+                } else if (gizmo.isUvProjectionDragging()) {
+                    const Mat4d origP = gizmo.cancelUvProjectionDrag();
+                    applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
+                    gizmoOwnerWindowId     = 0u;
+                    mainViewportPressOwned = false;
+                } else if (gizmo.isDragging()) {
+                    gizmo.cancelDrag(scene);
+                    gizmoOwnerWindowId     = 0u;
+                    mainViewportPressOwned = false;
+                } else if (marqueeDragging || std::any_of(detachedWindows.begin(), detachedWindows.end(), [](const auto& dw){ return dw.marqueeDragging; })) {
+                    marqueeDragging        = false;
+                    mainViewportPressOwned = false;
+                    for (auto& dwin : detachedWindows) dwin.marqueeDragging = false;
                 } else if (editorUi.isHelpVisible()) {
                     editorUi.toggleHelp();
                 } else if (editorUi.isSceneControlVisible()) {
                     editorUi.toggleSceneControl();
                 } else if (editorUi.isDocVisible()) {
                     editorUi.toggleDoc();
-                } else if (splineDragToolMode != 0 && splineDragToolEntity.isValid()) {
-                    scene.setSplineData(splineDragToolEntity, splineDragToolBefore, false);
-                    splineDragToolMode = 0u;
-                    statusBanner       = "Cancelled spline tool";
-                } else if (meshBridgeActive || meshCloseHoleActive || meshLoopSelectActive || meshLineCutActive) {
-                    cancelPolygonTools();
-                    statusBanner = "Polygon tool cancelled";
-                } else if (splineDirectDragActive && splineDirectDragEntity.isValid() && scene.isAlive(splineDirectDragEntity)) {
-                    scene.setSplineData(splineDirectDragEntity, splineDirectDragBefore, false);
-                    splineDirectDragActive   = false;
-                    splineDirectDragModified = false;
-                    splineDirectDragEntity   = EntityId::invalid();
-                    statusBanner             = "Cancelled spline edit";
-                } else if (splineDrawActive) {
-                    if (splineDrawIsDraft && splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
-                        scene.destroyEntity(splineDrawEntity);
-                        splineSel.clear();
-                    }
-                    splineDrawActive        = false;
-                    splineDrawDraggingH     = false;
-                    splineDrawHasPendingOut = false;
-                    splineDrawIsDraft       = false;
-                    splineDrawEntity        = EntityId::invalid();
-                    splineDrawLastVert      = kInvalidU32;
-                    statusBanner            = "Spline Draw OFF";
-                } else if (splineLineCutActive) {
-                    splineLineCutActive   = false;
-                    splineLineCutHasStart = false;
-                    statusBanner          = "Spline Line Cut OFF";
-                } else if (gizmo.isSplineDragging()) {
-                    gizmo.cancelSplineDrag(scene, &splineSel);
-                    if (splinePartialDragActive) {
-                        splinePartialDragActive = false;
-                        scene.markCadDirty();
-                    }
-                    gizmoOwnerWindowId = 0u;
-                } else if (gizmo.isComponentDragging()) {
-                    EntityId ow{}; u32 mi = kInvalidU32;
-                    if (ensureComponentTopology(ow, mi)) {
-                        gizmo.cancelComponentDrag(assets.canonical[mi], &compSel);
-                        assets.rebuildMesh(mi);
-                        gpuMeshesDirty = true;
-                        compTopoDirty  = true;
-                    }
-                    gizmoOwnerWindowId = 0u;
-                } else if (gizmo.isUvProjectionDragging()) {
-                    const Mat4d origP = gizmo.cancelUvProjectionDrag();
-                    applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
-                    gizmoOwnerWindowId = 0u;
-                } else if (gizmo.isDragging()) {
-                    gizmo.cancelDrag(scene);
-                    gizmoOwnerWindowId = 0u;
-                } else if (marqueeDragging || std::any_of(detachedWindows.begin(), detachedWindows.end(), [](const auto& dw){ return dw.marqueeDragging; })) {
-                    marqueeDragging = false;
-                    for (auto& dwin : detachedWindows) dwin.marqueeDragging = false;
+                } else if (scene.animation().timeline().playing) {
+                    scene.animation().stopPlayback();
+                    statusBanner = "Paused";
                 } else if (softSelectionEnabled) {
                     softSelectionEnabled = false;
                     statusBanner = "Soft Selection OFF";
@@ -7621,9 +7878,16 @@ int main(int argc, char** argv) {
         for (size_t ti = 0; ti < detachedToolWindows.size();) {
             auto& tw = detachedToolWindows[ti];
             if (!tw.win || !tw.win->isOpen()) {
+                if (tw.kind == ui::StandaloneToolKind::Doc) {
+                    scene.documentation().sealUndoBarrier();
+                    editorUi.setStandaloneDocOpen(false);
+                }
                 if (tw.win) tw.win->destroy();
                 detachedToolWindows.erase(detachedToolWindows.begin() + static_cast<ptrdiff_t>(ti));
                 continue;
+            }
+            if (tw.kind == ui::StandaloneToolKind::Doc && tw.win->input().focusLost) {
+                scene.documentation().sealUndoBarrier();
             }
             tw.win->handleResizeIfNeeded();
             if (tw.win->wasResized()) tw.win->clearResizedFlag();
@@ -7647,6 +7911,7 @@ int main(int argc, char** argv) {
         }
         const bool mainMin = mainWin.isMinimized() || mainWin.width() == 0 || mainWin.height() == 0;
         if (mainMin && !anyDetachedVisible) {
+            if (scene.animation().timeline().playing) scene.animation().stopPlayback();
             Sleep(16);
             continue;
         }
@@ -7686,12 +7951,26 @@ int main(int argc, char** argv) {
             }
             if (gizmoOwnerWindowId == 0u) {
                 if (gizmo.isSplineDragging()) {
-                    gizmo.cancelSplineDrag(scene);
+                    gizmo.cancelSplineDrag(scene, &splineSel);
+                    if (morphSolveDragActive) {
+                        if (morphSolveDragOwner.isValid() && scene.isAlive(morphSolveDragOwner)) {
+                            if (auto* mt = scene.morphTag(morphSolveDragOwner)) { *mt = morphSolveDragBefore; scene.markCadDirty(); }
+                        }
+                        morphSolveDragActive = false;
+                        morphSolveDragOwner  = EntityId::invalid();
+                    }
                     if (splinePartialDragActive) { splinePartialDragActive = false; scene.markCadDirty(); }
                 } else if (gizmo.isComponentDragging()) {
                     EntityId ow{}; u32 mi = kInvalidU32;
                     if (ensureComponentTopology(ow, mi)) {
                         gizmo.cancelComponentDrag(assets.canonical[mi], &compSel);
+                        if (morphSolveDragActive) {
+                            if (morphSolveDragOwner.isValid() && scene.isAlive(morphSolveDragOwner)) {
+                                if (auto* mt = scene.morphTag(morphSolveDragOwner)) { *mt = morphSolveDragBefore; scene.markCadDirty(); }
+                            }
+                            morphSolveDragActive = false;
+                            morphSolveDragOwner  = EntityId::invalid();
+                        }
                         assets.rebuildMesh(mi);
                         gpuMeshesDirty = true;
                         compTopoDirty  = true;
@@ -7703,6 +7982,11 @@ int main(int argc, char** argv) {
                 } else if (gizmo.isDragging()) {
                     gizmo.cancelDrag(scene);
                 }
+            }
+            if (splineDrawHasPendingUndo && !splineDrawPendingWasDraft &&
+                splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
+                scene.setSplineData(splineDrawEntity, splineDrawUndoBefore, false);
+                splineDrawHasPendingUndo = false;
             }
             if (lookThroughNavActive && lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity)) {
                 syncCameraEntityFromViewport(activeCameraEntity, panes[activePaneIdx].cam, false);
@@ -7874,6 +8158,7 @@ int main(int argc, char** argv) {
         uiState.hasDetached         = !detachedWindows.empty();
         uiState.uvWindowOpen           = isToolWindowOpen(ui::StandaloneToolKind::UvEditor);
         uiState.sceneControlWindowOpen = isToolWindowOpen(ui::StandaloneToolKind::SceneControl);
+        uiState.docWindowOpen          = isToolWindowOpen(ui::StandaloneToolKind::Doc);
         if (uvProjectionMode) {
             if (!uvProjectionTarget.isValid() || !scene.isAlive(uvProjectionTarget) ||
                 (scene.flags()[scene.toDense(uvProjectionTarget)] & kEntitySelected) == 0u) {
@@ -8315,7 +8600,7 @@ int main(int argc, char** argv) {
                   &compSel,
                   &mainMultiPaneOverlays);
         mainWin.setCursor(editorUi.desiredCursor());
-        if (editorUi.consumeTreeHeightPrefsDirty()) saveUiPrefs();
+        if (editorUi.consumeTreeHeightPrefsDirty() || editorUi.consumeCurvesHeightPrefsDirty()) saveUiPrefs();
         if (editorUi.consumeBrowserClearedComponents()) {
             compSel.clear();
             splineSel.clear();
@@ -9257,14 +9542,24 @@ int main(int argc, char** argv) {
             const bool doPin = (hostEv == ui::EditorHostEvent::PhysicsPinSelectedVerts);
             if (sel.isValid() && scene.isAlive(sel)) {
                 auto* pt = scene.physicsTag(sel);
-                const auto* sd = scene.splineData(sel);
+                const EntityId spSrc = scene.resolveSplineSource(sel);
+                const auto* sd = spSrc.isValid() ? scene.splineData(spSrc) : nullptr;
                 if (pt && sd) {
+                    const SplinePhysicsTag beforePt = *pt;
                     std::vector<u32> verts = splineSel.vertices;
                     if (verts.empty() && !sd->cage.vertices.empty()) {
                         if (doPin) verts.push_back(0u);
                         else { for (u32 i = 0; i < sd->cage.vertices.size(); ++i) verts.push_back(i); }
                     }
-                    pt->pinVertices(verts, doPin, sd->cage.vertices.size());
+                    pt->pinVertices(verts, doPin, sd->cage.vertices.size(), &sd->cage);
+                    const SplinePhysicsTag afterPt = *pt;
+                    const Guid128 ownerG = scene.guids()[scene.toDense(sel)];
+                    HistoryEntry he{}; he.label = doPin ? "Pin Physics Vertices" : "Unpin Physics Vertices";
+                    HistoryCustomOp op{}; op.approxBytes = 256u;
+                    op.undoFn = [s = &scene, ownerG, beforePt]() { if (EntityId e = s->findByGuid(ownerG); e.isValid()) if (auto* p = s->physicsTag(e)) *p = beforePt; };
+                    op.redoFn = [s = &scene, ownerG, afterPt]()  { if (EntityId e = s->findByGuid(ownerG); e.isValid()) if (auto* p = s->physicsTag(e)) *p = afterPt;  };
+                    he.ops.push_back(std::move(op));
+                    scene.commitHistory(std::move(he));
                     statusBanner = (doPin ? "Pinned " : "Unpinned ") + std::to_string(verts.size()) + " physics vertices";
                     editorUi.showToast(statusBanner);
                 }
@@ -9484,11 +9779,14 @@ int main(int argc, char** argv) {
                 dx12.waitIdle();
             };
 
-            // Preroll frame 0 when starting past frame 0 so physics/simulation settle deterministically!
-            if (scene.hasActivePhysics() && fStart > 0) {
-                for (i32 pre = 0; pre < fStart && !exportCancelRequested; ++pre) {
-                    evalFrameAndSync(pre);
-                    pumpExportCancelEvents();
+            // Restore physics to rest and preroll from frame 0 so simulation settles deterministically!
+            if (scene.hasActivePhysics()) {
+                scene.restoreAllSplinePhysicsToRest();
+                if (fStart > 0) {
+                    for (i32 pre = 0; pre < fStart && !exportCancelRequested; ++pre) {
+                        evalFrameAndSync(pre);
+                        pumpExportCancelEvents();
+                    }
                 }
             }
 
@@ -9615,25 +9913,30 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::AnimRemoveTracks: {
             const EntityId sel = scene.selectedEntity();
             if (sel.isValid() && scene.isAlive(sel)) {
-                scene.animation().removeAllTracksFor(scene.guids()[scene.toDense(sel)]);
-                statusBanner = "Removed animation tracks";
-                editorUi.showToast(statusBanner);
+                if (scene.animation().removeAllTracksForWithUndo(scene, scene.guids()[scene.toDense(sel)])) {
+                    statusBanner = "Removed animation tracks";
+                    editorUi.showToast(statusBanner);
+                }
             }
             break;
         }
         case ui::EditorHostEvent::AnimTogglePlay:    statusBanner = cmdBus.dispatch("anim.togglePlay").message; break;
         case ui::EditorHostEvent::AnimToggleLoop:    statusBanner = cmdBus.dispatch("anim.toggleLoop").message; break;
         case ui::EditorHostEvent::AnimPrevKey: {
-            const EntityId sel = scene.selectedEntity();
-            const Guid128 g = (sel.isValid() && scene.isAlive(sel)) ? scene.guids()[scene.toDense(sel)] : Guid128{};
-            const f64 f = scene.animation().findPrevKeyFrame(scene.animation().timeline().currentFrame, g);
+            std::vector<Guid128> selGuids;
+            for (EntityId eid : scene.selectedEntities()) {
+                if (scene.isAlive(eid)) selGuids.push_back(scene.guids()[scene.toDense(eid)]);
+            }
+            const f64 f = scene.animation().findPrevKeyFrame(scene.animation().timeline().currentFrame, selGuids);
             statusBanner = cmdBus.dispatch("anim.setFrame", {{"frame", f}}).message;
             break;
         }
         case ui::EditorHostEvent::AnimNextKey: {
-            const EntityId sel = scene.selectedEntity();
-            const Guid128 g = (sel.isValid() && scene.isAlive(sel)) ? scene.guids()[scene.toDense(sel)] : Guid128{};
-            const f64 f = scene.animation().findNextKeyFrame(scene.animation().timeline().currentFrame, g);
+            std::vector<Guid128> selGuids;
+            for (EntityId eid : scene.selectedEntities()) {
+                if (scene.isAlive(eid)) selGuids.push_back(scene.guids()[scene.toDense(eid)]);
+            }
+            const f64 f = scene.animation().findNextKeyFrame(scene.animation().timeline().currentFrame, selGuids);
             statusBanner = cmdBus.dispatch("anim.setFrame", {{"frame", f}}).message;
             break;
         }
@@ -10138,76 +10441,112 @@ int main(int argc, char** argv) {
                 if (in.keyPressed == VK_ESCAPE) {
                     scene.animation().tracksMut() = motionKeyBeforeTracks;
                     scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-                    motionKeyDragging = false;
-                    motionKeyDragPart = 0u;
+                    motionKeyDragging  = false;
+                    motionKeyDragMoved = false;
+                    motionKeyDragPart  = 0u;
                     motionKeyBeforeTracks.clear();
+                    mainViewportPressOwned = false;
                     statusBanner = "Cancelled motion path edit";
                 } else if (in.leftDown) {
-                    Vec3d rayO{}, rayD{};
-                    activeCam.screenToWorldRay(lx, ly, pw, ph, rayO, rayD);
-                    const f64 den = dot(rayD, motionKeyPlaneN);
-                    if (std::abs(den) > 1e-8) {
-                        const Vec3d hitW = rayO + rayD * (dot(motionKeyStartW - rayO, motionKeyPlaneN) / den);
-                        const u32 sl = scene.toDense(motionKeyEntity);
-                        const EntityId parentId = scene.parentOf(motionKeyEntity);
-                        Mat4d parentW = Mat4d::identity();
-                        if (parentId.isValid() && scene.isAlive(parentId)) {
-                            parentW = scene.worldTransforms()[scene.toDense(parentId)];
-                        }
-                        const Mat4d invParent = Mat4d::inverseAffine(parentW);
-                        const Guid128 g = scene.guids()[sl];
-                        if (motionKeyDragPart == 0u) {
-                            const Vec3d localP = invParent.transformPoint(hitW);
-                            scene.animation().setKey(g, AnimChannelKind::PosX, motionKeyFrame, localP.x);
-                            scene.animation().setKey(g, AnimChannelKind::PosY, motionKeyFrame, localP.y);
-                            scene.animation().setKey(g, AnimChannelKind::PosZ, motionKeyFrame, localP.z);
-                            statusBanner = "Motion Key @" + std::to_string(static_cast<i64>(std::llround(motionKeyFrame)));
-                        } else {
-                            const Vec3d tanLocal = invParent.transformVector(hitW - motionKeyAnchorW);
-                            const f64 comps[3] = {tanLocal.x, tanLocal.y, tanLocal.z};
+                    if (std::hypot(in.mouseX - motionKeyPressPx.x, in.mouseY - motionKeyPressPx.y) > 1.5f) {
+                        motionKeyDragMoved = true;
+                    }
+                    if (motionKeyDragMoved) {
+                        Vec3d rayO{}, rayD{};
+                        activeCam.screenToWorldRay(lx, ly, pw, ph, rayO, rayD);
+                        const f64 den = dot(rayD, motionKeyPlaneN);
+                        if (std::abs(den) > 1e-8) {
+                            const Vec3d hitW = rayO + rayD * (dot(motionKeyStartW - rayO, motionKeyPlaneN) / den);
+                            const u32 sl = scene.toDense(motionKeyEntity);
+                            const Mat4d parentW   = scene.animation().evaluateParentWorldAt(scene, motionKeyEntity, motionKeyFrame);
+                            const Mat4d invParent = Mat4d::inverseAffine(parentW);
+                            const Guid128 g = scene.guids()[sl];
                             constexpr AnimChannelKind kChs[3] = {AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ};
-                            for (int a = 0; a < 3; ++a) {
-                                if (auto* tr = scene.animation().findTrack(g, kChs[a])) {
-                                    for (auto& kf : tr->keys) {
-                                        if (std::abs(kf.frame - motionKeyFrame) <= 0.25) {
-                                            kf.autoTangent = false;
-                                            if (motionKeyDragPart == 1u) {
-                                                kf.inTangent.y = comps[a];
-                                                if (!in.altDown) kf.outTangent.y = -comps[a];
-                                            } else {
-                                                kf.outTangent.y = comps[a];
-                                                if (!in.altDown) kf.inTangent.y = -comps[a];
+                            if (motionKeyDragPart == 0u) {
+                                const Vec3d localP = invParent.transformPoint(hitW);
+                                const f64 pArr[3] = {localP.x, localP.y, localP.z};
+                                for (int a = 0; a < 3; ++a) {
+                                    bool updatedExisting = false;
+                                    if (auto* tr = scene.animation().findTrack(g, kChs[a])) {
+                                        for (auto& kf : tr->keys) {
+                                            if (std::abs(kf.frame - motionKeyFrame) <= 0.25) {
+                                                kf.value = pArr[a];
+                                                updatedExisting = true;
+                                                break;
                                             }
-                                            break;
+                                        }
+                                        if (updatedExisting) tr->recomputeAutoTangents();
+                                    }
+                                    if (!updatedExisting) {
+                                        scene.animation().setKey(g, kChs[a], motionKeyFrame, pArr[a], InterpMode::CubicBezier);
+                                    }
+                                }
+                                statusBanner = "Motion Key @" + std::to_string(static_cast<i64>(std::llround(motionKeyFrame)));
+                            } else {
+                                const Vec3d tanLocal = invParent.transformVector(hitW - motionKeyAnchorW);
+                                const f64 tanLen = length(tanLocal);
+                                const bool breakTan = in.ctrlDown || in.shiftDown;
+                                Vec3d oppLocal{};
+                                if (!breakTan && tanLen > 1e-9 && motionKeyDragOppLen > 1e-9) {
+                                    oppLocal = tanLocal * (-motionKeyDragOppLen / tanLen);
+                                }
+                                const f64 comps[3] = {tanLocal.x, tanLocal.y, tanLocal.z};
+                                const f64 oppC[3]  = {oppLocal.x, oppLocal.y, oppLocal.z};
+                                for (int a = 0; a < 3; ++a) {
+                                    if (auto* tr = scene.animation().findTrack(g, kChs[a])) {
+                                        for (auto& kf : tr->keys) {
+                                            if (std::abs(kf.frame - motionKeyFrame) <= 0.25) {
+                                                kf.interp      = InterpMode::CubicBezier;
+                                                kf.autoTangent = false;
+                                                if (motionKeyDragPart == 1u) {
+                                                    kf.inTangent.y  = comps[a];
+                                                    kf.hasInTangent = true;
+                                                    if (!breakTan && motionKeyDragOppLen > 1e-9) {
+                                                        kf.outTangent.y  = oppC[a];
+                                                        kf.hasOutTangent = true;
+                                                    }
+                                                } else {
+                                                    kf.outTangent.y  = comps[a];
+                                                    kf.hasOutTangent = true;
+                                                    if (!breakTan && motionKeyDragOppLen > 1e-9) {
+                                                        kf.inTangent.y  = oppC[a];
+                                                        kf.hasInTangent = true;
+                                                    }
+                                                }
+                                                break;
+                                            }
                                         }
                                     }
                                 }
+                                statusBanner = (motionKeyDragPart == 1u) ? "Motion In-Tangent" : "Motion Out-Tangent";
                             }
-                            statusBanner = (motionKeyDragPart == 1u) ? "Motion In-Tangent" : "Motion Out-Tangent";
+                            scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
                         }
-                        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
                     }
                 } else {
-                    const auto beforeTracks = motionKeyBeforeTracks;
-                    const auto afterTracks  = scene.animation().tracks();
-                    HistoryEntry he{};
-                    he.label = (motionKeyDragPart == 0u) ? "Move 3D Motion Path Key" : "Edit 3D Motion Path Tangent";
-                    HistoryCustomOp op{};
-                    op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u;
-                    op.undoFn = [s = &scene, beforeTracks]() {
-                        s->animation().tracksMut() = beforeTracks;
-                        s->animation().evaluateIntoScene(*s, s->animation().timeline().currentFrame);
-                    };
-                    op.redoFn = [s = &scene, afterTracks]() {
-                        s->animation().tracksMut() = afterTracks;
-                        s->animation().evaluateIntoScene(*s, s->animation().timeline().currentFrame);
-                    };
-                    he.ops.push_back(std::move(op));
-                    scene.commitHistory(std::move(he));
-                    motionKeyDragging = false;
-                    motionKeyDragPart = 0u;
+                    if (motionKeyDragMoved) {
+                        const auto beforeTracks = motionKeyBeforeTracks;
+                        const auto afterTracks  = scene.animation().tracks();
+                        HistoryEntry he{};
+                        he.label = (motionKeyDragPart == 0u) ? "Move 3D Motion Path Key" : "Edit 3D Motion Path Tangent";
+                        HistoryCustomOp op{};
+                        op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u;
+                        op.undoFn = [s = &scene, beforeTracks]() {
+                            s->animation().tracksMut() = beforeTracks;
+                            s->animation().evaluateIntoScene(*s, s->animation().timeline().currentFrame);
+                        };
+                        op.redoFn = [s = &scene, afterTracks]() {
+                            s->animation().tracksMut() = afterTracks;
+                            s->animation().evaluateIntoScene(*s, s->animation().timeline().currentFrame);
+                        };
+                        he.ops.push_back(std::move(op));
+                        scene.commitHistory(std::move(he));
+                        statusBanner = he.label;
+                    }
+                    motionKeyDragging  = false;
+                    motionKeyDragMoved = false;
+                    motionKeyDragPart  = 0u;
                     motionKeyBeforeTracks.clear();
-                    statusBanner = (he.label);
                 }
             } else if (gizmo.isSplineDragging() && gizmoOwnerWindowId == 0u) {
                 if (in.leftDown) {
@@ -10249,11 +10588,24 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        if (auto* mt = scene.morphTag(spOwn); mt && mt->enabled && mt->isSplineDomain &&
-                            mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                        const EntityId mOwn = scene.resolveMorphOwner(spOwn);
+                        if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
+                            mt && mt->enabled && mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                            if (!morphSolveDragActive) {
+                                morphSolveDragActive = true;
+                                morphSolveDragOwner  = mOwn;
+                                morphSolveDragBefore = *mt;
+                            }
                             if (const auto* sd = scene.splineData(spOwn)) {
+                                std::vector<u32> tgtVerts = splineSel.affectedVertices(sd->cage);
+                                if (splineSel.activeHandle.isValid() && splineSel.activeHandle.segIdx < sd->cage.segments.size()) {
+                                    const auto& s = sd->cage.segments[splineSel.activeHandle.segIdx];
+                                    tgtVerts.push_back(splineSel.activeHandle.isStart ? s.a : s.b);
+                                }
+                                std::sort(tgtVerts.begin(), tgtVerts.end());
+                                tgtVerts.erase(std::unique(tgtVerts.begin(), tgtVerts.end()), tgtVerts.end());
                                 std::vector<std::pair<u32, Vec3f>> tgts;
-                                for (u32 vi : splineSel.vertices) {
+                                for (u32 vi : tgtVerts) {
                                     if (vi < sd->cage.vertices.size()) {
                                         const Vec3d& p = sd->cage.vertices[vi].pos;
                                         tgts.push_back({vi, {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z)}});
@@ -10270,10 +10622,47 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     const EntityId spOwn = syncSplineSelOwner();
+                    const u32 undoBefore = scene.undoDepth();
+                    spline_edit::SplineSelection beforeSpSel = splineSel;
                     u32 weldedV = kInvalidU32;
-                    if (gizmo.endSplineDrag(scene, splineSel, &weldedV) && weldedV != kInvalidU32) {
+                    const bool committedSp = gizmo.endSplineDrag(scene, splineSel, &weldedV, &beforeSpSel);
+                    if (committedSp && weldedV != kInvalidU32) {
                         statusBanner = "Auto-welded spline vertex #" + std::to_string(weldedV);
                     }
+                    if (committedSp && spOwn.isValid() && scene.isAlive(spOwn)) {
+                        const Guid128 spGuid = scene.guids()[scene.toDense(spOwn)];
+                        const spline_edit::SplineSelection afterSpSel = splineSel;
+                        const mesh_edit::EditMode savedMode = editMode;
+                        HistoryEntry extraHe{}; extraHe.label = "Edit Spline";
+                        HistoryCustomOp selOp{}; selOp.approxBytes = 256u;
+                        selOp.undoFn = [&scene, &splineSel, &splineSelOwner, &editMode, spGuid, beforeSpSel, savedMode]() {
+                            if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
+                                splineSelOwner = e; splineSel = beforeSpSel;
+                                if (savedMode != mesh_edit::EditMode::Object) editMode = savedMode;
+                            }
+                        };
+                        selOp.redoFn = [&scene, &splineSel, &splineSelOwner, spGuid, afterSpSel]() {
+                            if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
+                                splineSelOwner = e; splineSel = afterSpSel;
+                            }
+                        };
+                        extraHe.ops.push_back(std::move(selOp));
+                        if (morphSolveDragActive && morphSolveDragOwner.isValid() && scene.isAlive(morphSolveDragOwner)) {
+                            if (const auto* afterMt = scene.morphTag(morphSolveDragOwner)) {
+                                const Guid128 mGuid = scene.guids()[scene.toDense(morphSolveDragOwner)];
+                                const MorphTag beforeM = morphSolveDragBefore;
+                                const MorphTag afterM  = *afterMt;
+                                HistoryCustomOp mOp{}; mOp.approxBytes = 1024u;
+                                mOp.undoFn = [&scene, mGuid, beforeM]() { if (EntityId e = scene.findByGuid(mGuid); e.isValid()) if (auto* m = scene.morphTag(e)) { *m = beforeM; scene.markCadDirty(); } };
+                                mOp.redoFn = [&scene, mGuid, afterM]()  { if (EntityId e = scene.findByGuid(mGuid); e.isValid()) if (auto* m = scene.morphTag(e)) { *m = afterM;  scene.markCadDirty(); } };
+                                extraHe.ops.push_back(std::move(mOp));
+                            }
+                        }
+                        scene.commitHistory(std::move(extraHe));
+                        scene.coalesceUndoEntriesSince(undoBefore, morphSolveDragActive ? "Morph Solve" : "Edit Spline");
+                    }
+                    morphSolveDragActive = false;
+                    morphSolveDragOwner  = EntityId::invalid();
                     if (splinePartialDragActive) {
                         // Final canonical rebuild after held-control partial cell drag!
                         splinePartialDragActive = false;
@@ -10283,7 +10672,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    // In MorphMode::Edit, user explicitly commits via "Update Pose" button (no silent overwrite on drag!).
+                    // In MorphMode::Edit, user explicitly commits via "Commit Pose" button (no silent overwrite on drag!).
                 }
             } else if (gizmo.isComponentDragging() && gizmoOwnerWindowId == 0u) {
                 EntityId ow{}; u32 mi = kInvalidU32;
@@ -10291,20 +10680,21 @@ int main(int argc, char** argv) {
                     if (in.leftDown) {
                         const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
                         if (gizmo.updateComponentDrag(scene, assets.canonical[mi], compTopo, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth, mainSnapOcc)) {
-                            if (auto* mt = scene.morphTag(ow); mt && mt->enabled && !mt->isSplineDomain &&
-                                mt->mode == MorphMode::Solve && !mt->poses.empty()) {
-                                std::vector<std::pair<u32, Vec3f>> tgts;
-                                for (u32 vi : compSel.vertices) {
-                                    if (vi < assets.canonical[mi].positions.size()) {
-                                        tgts.push_back({vi, assets.canonical[mi].positions[vi]});
-                                    }
+                            const EntityId mOwn = scene.resolveMorphOwner(ow);
+                            if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
+                                mt && mt->enabled && !mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                                if (!morphSolveDragActive) {
+                                    morphSolveDragActive = true;
+                                    morphSolveDragOwner  = mOwn;
+                                    morphSolveDragBefore = *mt;
                                 }
-                                if (tgts.empty()) {
-                                    for (u32 fi : compSel.faces) {
-                                        if (fi * 3 + 2 < assets.canonical[mi].indices.size()) {
-                                            for (u32 c = 0; c < 3; ++c) {
-                                                const u32 vi = assets.canonical[mi].indices[fi * 3 + c];
-                                                if (vi < assets.canonical[mi].positions.size()) tgts.push_back({vi, assets.canonical[mi].positions[vi]});
+                                std::vector<std::pair<u32, Vec3f>> tgts;
+                                const auto aff = compSel.affectedLogicalVertices(assets.canonical[mi], compTopo, editMode);
+                                for (u32 lv : aff) {
+                                    if (lv < compTopo.logicalToAliases.size()) {
+                                        for (u32 vi : compTopo.logicalToAliases[lv]) {
+                                            if (vi < assets.canonical[mi].positions.size()) {
+                                                tgts.push_back({vi, assets.canonical[mi].positions[vi]});
                                             }
                                         }
                                     }
@@ -10329,11 +10719,16 @@ int main(int argc, char** argv) {
                         mesh_edit::ComponentSelection beforeSel{};
                         u32 weldedVert = kInvalidU32;
                         bool needGpuRebuild = false;
+                        std::optional<std::pair<EntityId, MorphTag>> beforeMorphOpt;
+                        if (morphSolveDragActive && morphSolveDragOwner.isValid()) {
+                            beforeMorphOpt = std::make_pair(morphSolveDragOwner, morphSolveDragBefore);
+                        }
                         if (gizmo.endComponentDrag(assets.canonical[mi], compSel, editMode, beforeMesh,
                                                    &weldedVert, &beforeSel, &needGpuRebuild)) {
                             commitMeshMutationWithUndo(mi, std::move(beforeMesh),
-                                                       weldedVert != kInvalidU32 ? "Move & Auto-Weld Vertex" : "Edit Components",
-                                                       beforeSel);
+                                                       morphSolveDragActive ? "Morph Solve"
+                                                       : (weldedVert != kInvalidU32 ? "Move & Auto-Weld Vertex" : "Edit Components"),
+                                                       beforeSel, beforeMorphOpt);
                             if (weldedVert != kInvalidU32) statusBanner = "Auto-welded vertex #" + std::to_string(weldedVert);
                         } else if (needGpuRebuild) {
                             assets.rebuildMesh(mi);
@@ -10345,6 +10740,8 @@ int main(int argc, char** argv) {
                             compTopoDirty  = true;
                             gpuMeshesDirty = true;
                         }
+                        morphSolveDragActive = false;
+                        morphSolveDragOwner  = EntityId::invalid();
                     }
                 } else {
                     gizmo.clearHover();
@@ -10372,10 +10769,14 @@ int main(int argc, char** argv) {
                             executeMeshLineCutSegment(ow, mi, panes[cutPane].cam, cpw, cph, meshLineCutDragStart, endPt);
                             meshLineCutPts.clear();
                         } else {
-                            // Click-to-chain polyline cut
+                            // Click-to-chain polyline cut (coalesced into 1 Undo when finished!)
                             if (!meshLineCutPts.empty() &&
                                 (meshLineCutPts.back().windowId != 0u || meshLineCutPts.back().paneIdx != cutPane)) {
                                 meshLineCutPts.clear();
+                            }
+                            if (meshLineCutPts.empty()) {
+                                meshLineCutSessionUndoDep = scene.undoDepth();
+                                meshLineCutHasSessionUndo = true;
                             }
                             meshLineCutPts.push_back(meshLineCutDragStart);
                             if (meshLineCutPts.size() >= 2u) {
@@ -10410,7 +10811,8 @@ int main(int argc, char** argv) {
                                 CanonicalMesh before = assets.canonical[mi];
                                 const u32 added = mesh_edit::bridgeEdges(assets.canonical[mi], meshBridgeEdgeA, endE.edge);
                                 if (added > 0) {
-                                    meshBridgeHasEdgeA = false;
+                                    meshBridgeHasEdgeA  = false;
+                                    meshBridgeHasPreSel = false;
                                     meshBridgeHoverEdges.clear();
                                     commitMeshMutationWithUndo(mi, std::move(before), "Bridge Edges", beforeSel);
                                     statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
@@ -10942,7 +11344,8 @@ int main(int argc, char** argv) {
                                 CanonicalMesh before = assets.canonical[compMeshIdx];
                                 const u32 added = mesh_edit::bridgeEdges(assets.canonical[compMeshIdx], meshBridgeEdgeA, bHit.edge);
                                 if (added > 0) {
-                                    meshBridgeHasEdgeA = false;
+                                    meshBridgeHasEdgeA  = false;
+                                    meshBridgeHasPreSel = false;
                                     meshBridgeHoverEdges.clear();
                                     commitMeshMutationWithUndo(compMeshIdx, std::move(before), "Bridge Edges", beforeSel);
                                     statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
@@ -11089,12 +11492,10 @@ int main(int argc, char** argv) {
                                 u8 bestPart = 0u;
                                 Vec3d bestStartW{};
                                 Vec3d bestAnchorW{};
+                                f64 bestOppLen = 0.0;
 
                                 const u32 slM = scene.toDense(selM);
                                 const Guid128 gM = scene.guids()[slM];
-                                const EntityId pM = scene.parentOf(selM);
-                                Mat4d parentW = Mat4d::identity();
-                                if (pM.isValid() && scene.isAlive(pM)) parentW = scene.worldTransforms()[scene.toDense(pM)];
                                 const auto* tx = scene.animation().findTrack(gM, AnimChannelKind::PosX);
                                 const auto* ty = scene.animation().findTrack(gM, AnimChannelKind::PosY);
                                 const auto* tz = scene.animation().findTrack(gM, AnimChannelKind::PosZ);
@@ -11106,38 +11507,44 @@ int main(int argc, char** argv) {
 
                                 for (size_t ki = 0; ki < keyPts.size() && ki < keyFrames.size(); ++ki) {
                                     const f64 kfFrame = keyFrames[ki];
+                                    const Mat4d parentW = scene.animation().evaluateParentWorldAt(scene, selM, kfFrame);
                                     const Keyframe* kx = findKfAt(tx, kfFrame);
                                     const Keyframe* ky = findKfAt(ty, kfFrame);
                                     const Keyframe* kz = findKfAt(tz, kfFrame);
-                                    if (ki > 0) {
-                                        const Vec3d inW = keyPts[ki] + parentW.transformVector({kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0});
+                                    const Vec3d inLocal{kx ? kx->inTangent.y : 0.0, ky ? ky->inTangent.y : 0.0, kz ? kz->inTangent.y : 0.0};
+                                    const Vec3d outLocal{kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0};
+                                    if (ki > 0 && length(inLocal) > 1e-6) {
+                                        const Vec3d inW = keyPts[ki] + parentW.transformVector(inLocal);
                                         Vec2f hp{};
-                                        if (activeCam.projectWorldToScreen(inW, pw, ph, hp)) {
+                                        if (activeCam.projectWorldToScreen(inW, pw, ph, hp, nullptr, false)) {
                                             const f32 d = std::hypot(hp.x - lx, hp.y - ly);
-                                            if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 1u; bestStartW = inW; bestAnchorW = keyPts[ki]; }
+                                            if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 1u; bestStartW = inW; bestAnchorW = keyPts[ki]; bestOppLen = length(outLocal); }
                                         }
                                     }
-                                    if (ki + 1 < keyPts.size()) {
-                                        const Vec3d outW = keyPts[ki] + parentW.transformVector({kx ? kx->outTangent.y : 0.0, ky ? ky->outTangent.y : 0.0, kz ? kz->outTangent.y : 0.0});
+                                    if (ki + 1 < keyPts.size() && length(outLocal) > 1e-6) {
+                                        const Vec3d outW = keyPts[ki] + parentW.transformVector(outLocal);
                                         Vec2f hp{};
-                                        if (activeCam.projectWorldToScreen(outW, pw, ph, hp)) {
+                                        if (activeCam.projectWorldToScreen(outW, pw, ph, hp, nullptr, false)) {
                                             const f32 d = std::hypot(hp.x - lx, hp.y - ly);
-                                            if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 2u; bestStartW = outW; bestAnchorW = keyPts[ki]; }
+                                            if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 2u; bestStartW = outW; bestAnchorW = keyPts[ki]; bestOppLen = length(inLocal); }
                                         }
                                     }
                                     Vec2f px{};
-                                    if (activeCam.projectWorldToScreen(keyPts[ki], pw, ph, px)) {
+                                    if (activeCam.projectWorldToScreen(keyPts[ki], pw, ph, px, nullptr, false)) {
                                         const f32 d = std::hypot(px.x - lx, px.y - ly);
-                                        if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 0u; bestStartW = keyPts[ki]; bestAnchorW = keyPts[ki]; }
+                                        if (d <= bestD) { bestD = d; bestIdx = ki; bestPart = 0u; bestStartW = keyPts[ki]; bestAnchorW = keyPts[ki]; bestOppLen = 0.0; }
                                     }
                                 }
                                 if (bestIdx < keyPts.size()) {
                                     motionKeyDragging     = true;
+                                    motionKeyDragMoved    = false;
                                     motionKeyDragPart     = bestPart;
                                     motionKeyEntity       = selM;
                                     motionKeyFrame        = keyFrames[bestIdx];
                                     motionKeyStartW       = bestStartW;
                                     motionKeyAnchorW      = bestAnchorW;
+                                    motionKeyDragOppLen   = bestOppLen;
+                                    motionKeyPressPx      = {in.mouseX, in.mouseY};
                                     motionKeyPlaneN       = normalize(activeCam.targetWorld() - activeCam.positionWorld());
                                     if (length(motionKeyPlaneN) < 1e-6) motionKeyPlaneN = {0.0, 0.0, 1.0};
                                     motionKeyBeforeTracks = scene.animation().tracks();
@@ -11298,12 +11705,15 @@ int main(int argc, char** argv) {
                                 lookThroughNavBeforeLocal = scene.localTransforms()[scene.toDense(activeCameraEntity)];
                             }
                             syncCameraEntityFromViewport(activeCameraEntity, activeCam, false);
+                            scene.markCameraNavigated(activeCameraEntity);
                         } else if (!navHeld && lookThroughNavActive) {
                             syncCameraEntityFromViewport(activeCameraEntity, activeCam, false);
+                            scene.markCameraNavigated(activeCameraEntity);
                             lookThroughNavActive = false;
                         }
                         if (camMovedByWheel && !lookThroughNavActive) {
                             syncCameraEntityFromViewport(activeCameraEntity, activeCam, false);
+                            scene.markCameraNavigated(activeCameraEntity);
                         }
                     }
                     if (in.rightClicked && !in.dragged && mainViewportPressOwned) {
@@ -11330,29 +11740,38 @@ int main(int argc, char** argv) {
                             if (in.mouseX >= vpR.x && in.mouseX <= vpR.z && in.mouseY >= vpR.y && in.mouseY <= vpR.w) {
                                 const CanonicalMesh* activeMeshPtr = nullptr;
                                 bool hasMotionKeyHit = false;
+                                f64 motionHitFrame = -1e9;
+                                EntityId motionHitEnt = EntityId::invalid();
                                 const EntityId selM = scene.selectedEntity();
                                 if (selM.isValid() && scene.isAlive(selM)) {
                                     const u32 slM = scene.toDense(selM);
                                     const u32 miM = scene.meshIndices()[slM];
                                     if (miM < assets.canonical.size()) activeMeshPtr = &assets.canonical[miM];
                                     if (scene.animation().hasTracks()) {
-                                        std::vector<Vec3d> curvePts, keyPts;
-                                        std::vector<f64> keyFrames;
-                                        scene.animation().sampleEntityMotionPath(scene, selM, 48u, curvePts, keyPts, &keyFrames);
-                                        const f64 cf = scene.animation().timeline().currentFrame;
                                         const f32 hr = 10.0f * uiState.effUiScale;
-                                        for (size_t ki = 0; ki < keyPts.size() && ki < keyFrames.size(); ++ki) {
-                                            if (std::abs(keyFrames[ki] - cf) > 0.25) continue;
-                                            Vec2f px{};
-                                            if (activeCam.projectWorldToScreen(keyPts[ki], pw, ph, px) &&
-                                                std::hypot(px.x - lx, px.y - ly) <= hr) {
-                                                hasMotionKeyHit = true;
-                                                break;
+                                        f32 bestD = hr;
+                                        for (EntityId cand : scene.selectedEntities()) {
+                                            if (!cand.isValid() || !scene.isAlive(cand)) continue;
+                                            std::vector<Vec3d> curvePts, keyPts;
+                                            std::vector<f64> keyFrames;
+                                            scene.animation().sampleEntityMotionPath(scene, cand, 48u, curvePts, keyPts, &keyFrames);
+                                            for (size_t ki = 0; ki < keyPts.size() && ki < keyFrames.size(); ++ki) {
+                                                Vec2f px{};
+                                                if (activeCam.projectWorldToScreen(keyPts[ki], pw, ph, px, nullptr, false)) {
+                                                    const f32 d = std::hypot(px.x - lx, px.y - ly);
+                                                    if (d <= bestD) {
+                                                        bestD           = d;
+                                                        hasMotionKeyHit = true;
+                                                        motionHitFrame  = keyFrames[ki];
+                                                        motionHitEnt    = cand;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
-                                editorUi.openViewportContextMenu(in.mouseX, in.mouseY, scene, editMode, &splineSel, activeMeshPtr, hasMotionKeyHit);
+                                editorUi.openViewportContextMenu(in.mouseX, in.mouseY, scene, editMode, &splineSel, activeMeshPtr,
+                                                                 hasMotionKeyHit, motionHitFrame, motionHitEnt);
                             }
                         }
                     }
@@ -11957,11 +12376,24 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        if (auto* mt = scene.morphTag(spOwn); mt && mt->enabled && mt->isSplineDomain &&
-                            mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                        const EntityId mOwn = scene.resolveMorphOwner(spOwn);
+                        if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
+                            mt && mt->enabled && mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                            if (!morphSolveDragActive) {
+                                morphSolveDragActive = true;
+                                morphSolveDragOwner  = mOwn;
+                                morphSolveDragBefore = *mt;
+                            }
                             if (const auto* sd = scene.splineData(spOwn)) {
+                                std::vector<u32> tgtVerts = splineSel.affectedVertices(sd->cage);
+                                if (splineSel.activeHandle.isValid() && splineSel.activeHandle.segIdx < sd->cage.segments.size()) {
+                                    const auto& s = sd->cage.segments[splineSel.activeHandle.segIdx];
+                                    tgtVerts.push_back(splineSel.activeHandle.isStart ? s.a : s.b);
+                                }
+                                std::sort(tgtVerts.begin(), tgtVerts.end());
+                                tgtVerts.erase(std::unique(tgtVerts.begin(), tgtVerts.end()), tgtVerts.end());
                                 std::vector<std::pair<u32, Vec3f>> tgts;
-                                for (u32 vi : splineSel.vertices) {
+                                for (u32 vi : tgtVerts) {
                                     if (vi < sd->cage.vertices.size()) {
                                         const Vec3d& p = sd->cage.vertices[vi].pos;
                                         tgts.push_back({vi, {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z)}});
@@ -11978,10 +12410,47 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     const EntityId spOwn = syncSplineSelOwner();
+                    const u32 undoBefore = scene.undoDepth();
+                    spline_edit::SplineSelection beforeSpSel = splineSel;
                     u32 weldedV = kInvalidU32;
-                    if (gizmo.endSplineDrag(scene, splineSel, &weldedV) && weldedV != kInvalidU32) {
+                    const bool committedSp = gizmo.endSplineDrag(scene, splineSel, &weldedV, &beforeSpSel);
+                    if (committedSp && weldedV != kInvalidU32) {
                         statusBanner = "Auto-welded spline vertex #" + std::to_string(weldedV);
                     }
+                    if (committedSp && spOwn.isValid() && scene.isAlive(spOwn)) {
+                        const Guid128 spGuid = scene.guids()[scene.toDense(spOwn)];
+                        const spline_edit::SplineSelection afterSpSel = splineSel;
+                        const mesh_edit::EditMode savedMode = editMode;
+                        HistoryEntry extraHe{}; extraHe.label = "Edit Spline";
+                        HistoryCustomOp selOp{}; selOp.approxBytes = 256u;
+                        selOp.undoFn = [&scene, &splineSel, &splineSelOwner, &editMode, spGuid, beforeSpSel, savedMode]() {
+                            if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
+                                splineSelOwner = e; splineSel = beforeSpSel;
+                                if (savedMode != mesh_edit::EditMode::Object) editMode = savedMode;
+                            }
+                        };
+                        selOp.redoFn = [&scene, &splineSel, &splineSelOwner, spGuid, afterSpSel]() {
+                            if (EntityId e = scene.findByGuid(spGuid); e.isValid() && scene.isAlive(e)) {
+                                splineSelOwner = e; splineSel = afterSpSel;
+                            }
+                        };
+                        extraHe.ops.push_back(std::move(selOp));
+                        if (morphSolveDragActive && morphSolveDragOwner.isValid() && scene.isAlive(morphSolveDragOwner)) {
+                            if (const auto* afterMt = scene.morphTag(morphSolveDragOwner)) {
+                                const Guid128 mGuid = scene.guids()[scene.toDense(morphSolveDragOwner)];
+                                const MorphTag beforeM = morphSolveDragBefore;
+                                const MorphTag afterM  = *afterMt;
+                                HistoryCustomOp mOp{}; mOp.approxBytes = 1024u;
+                                mOp.undoFn = [&scene, mGuid, beforeM]() { if (EntityId e = scene.findByGuid(mGuid); e.isValid()) if (auto* m = scene.morphTag(e)) { *m = beforeM; scene.markCadDirty(); } };
+                                mOp.redoFn = [&scene, mGuid, afterM]()  { if (EntityId e = scene.findByGuid(mGuid); e.isValid()) if (auto* m = scene.morphTag(e)) { *m = afterM;  scene.markCadDirty(); } };
+                                extraHe.ops.push_back(std::move(mOp));
+                            }
+                        }
+                        scene.commitHistory(std::move(extraHe));
+                        scene.coalesceUndoEntriesSince(undoBefore, morphSolveDragActive ? "Morph Solve" : "Edit Spline");
+                    }
+                    morphSolveDragActive = false;
+                    morphSolveDragOwner  = EntityId::invalid();
                     if (splinePartialDragActive) {
                         splinePartialDragActive = false;
                         if (spOwn.isValid() && scene.isAlive(spOwn)) {
@@ -11997,6 +12466,31 @@ int main(int argc, char** argv) {
                 if (dHasCompTarget) {
                     if (din.leftDown) {
                         if (gizmo.updateComponentDrag(scene, assets.canonical[dCompMeshIdx], compTopo, dCam, paneW, paneH, dlx, dly, false, assets.canonical, -1.0f, dSnapOcc)) {
+                            const EntityId mOwn = scene.resolveMorphOwner(dCompOwner);
+                            if (auto* mt = mOwn.isValid() ? scene.morphTag(mOwn) : nullptr;
+                                mt && mt->enabled && !mt->isSplineDomain && mt->mode == MorphMode::Solve && !mt->poses.empty()) {
+                                if (!morphSolveDragActive) {
+                                    morphSolveDragActive = true;
+                                    morphSolveDragOwner  = mOwn;
+                                    morphSolveDragBefore = *mt;
+                                }
+                                std::vector<std::pair<u32, Vec3f>> tgts;
+                                const auto aff = compSel.affectedLogicalVertices(assets.canonical[dCompMeshIdx], compTopo, editMode);
+                                for (u32 lv : aff) {
+                                    if (lv < compTopo.logicalToAliases.size()) {
+                                        for (u32 vi : compTopo.logicalToAliases[lv]) {
+                                            if (vi < assets.canonical[dCompMeshIdx].positions.size()) {
+                                                tgts.push_back({vi, assets.canonical[dCompMeshIdx].positions[vi]});
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!tgts.empty() && mt->solveWeightsFromTargets(tgts)) {
+                                    mt->evaluatePolygon(assets.canonical[dCompMeshIdx]);
+                                    assets.canonical[dCompMeshIdx].computeCreaseNormals();
+                                    assets.canonical[dCompMeshIdx].recomputeBounds();
+                                }
+                            }
                             assets.rebuildMesh(dCompMeshIdx);
                             for (u32 s = 0; s < scene.count(); ++s) {
                                 if (scene.meshIndices()[s] == dCompMeshIdx) {
@@ -12011,11 +12505,16 @@ int main(int argc, char** argv) {
                         mesh_edit::ComponentSelection beforeSel{};
                         u32 weldedVert = kInvalidU32;
                         bool needGpuRebuild = false;
+                        std::optional<std::pair<EntityId, MorphTag>> beforeMorphOpt;
+                        if (morphSolveDragActive && morphSolveDragOwner.isValid()) {
+                            beforeMorphOpt = std::make_pair(morphSolveDragOwner, morphSolveDragBefore);
+                        }
                         if (gizmo.endComponentDrag(assets.canonical[dCompMeshIdx], compSel, editMode, beforeMesh,
                                                    &weldedVert, &beforeSel, &needGpuRebuild)) {
                             commitMeshMutationWithUndo(dCompMeshIdx, std::move(beforeMesh),
-                                                       weldedVert != kInvalidU32 ? "Move & Auto-Weld Vertex" : "Edit Components",
-                                                       beforeSel);
+                                                       morphSolveDragActive ? "Morph Solve"
+                                                       : (weldedVert != kInvalidU32 ? "Move & Auto-Weld Vertex" : "Edit Components"),
+                                                       beforeSel, beforeMorphOpt);
                             if (weldedVert != kInvalidU32) statusBanner = "Auto-welded vertex #" + std::to_string(weldedVert);
                         } else if (needGpuRebuild) {
                             assets.rebuildMesh(dCompMeshIdx);
@@ -12027,6 +12526,8 @@ int main(int argc, char** argv) {
                             compTopoDirty  = true;
                             gpuMeshesDirty = true;
                         }
+                        morphSolveDragActive = false;
+                        morphSolveDragOwner  = EntityId::invalid();
                         gizmoOwnerWindowId = 0u;
                     }
                 } else {
@@ -12979,9 +13480,9 @@ int main(int argc, char** argv) {
         }
         if (!benchmarkMode && scene.animation().timeline().playing) {
             scene.animation().advancePlayback(scene, static_cast<f64>(dtSec));
-            if (scene.hasActivePhysics()) {
+            if (scene.animation().lastAdvanceSteppedFrame() && scene.hasActivePhysics()) {
                 std::vector<u32> physRebuilt;
-                if (scene.stepSplinePhysics(static_cast<f64>(dtSec), assets.canonical, physRebuilt, gpuPatchFn)) {
+                if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physRebuilt, gpuPatchFn)) {
                     bool addedNewMesh = false;
                     while (assets.meshlets.size() < assets.canonical.size()) {
                         const u32 idx = static_cast<u32>(assets.meshlets.size());
@@ -13026,7 +13527,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (camWorldChanged) {
-                syncViewportFromCameraEntity(activeCameraEntity, panes[activePaneIdx].cam);
+                syncViewportFromCameraEntity(activeCameraEntity, panes[0].cam);
             } else {
                 lookThroughSyncedTransRev = scene.transformRevision();
             }
