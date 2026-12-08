@@ -724,15 +724,19 @@ void registerCoreSceneCommands(CommandBus& bus,
         [&scene](const CommandArgs& args) -> CommandResult {
             EntityId src = scene.selectedEntity();
             if (const auto* s = CommandBus::getArg<EntityId>(args, "source")) src = *s;
-            if (!src.isValid() || !scene.isAlive(src)) return {false, "Select a source entity for Instance"};
-            const u32 sSlot = scene.toDense(src);
             EntityCreateDesc d{};
-            // Frame contract: new Instance inherits exact source name!
-            d.name = scene.names()[sSlot];
             d.kind = EntityKind::Instance;
-            const Mat4d srcPivotW = Mat4d::mulAffine(scene.worldTransforms()[sSlot], scene.localPivots()[sSlot]);
-            d.local = Mat4d::mulAffine(Mat4d::translation({1.8, 0.0, 0.0}), srcPivotW);
-            d.instanceParams.sourceGuid = scene.guids()[sSlot];
+            if (src.isValid() && scene.isAlive(src)) {
+                const u32 sSlot = scene.toDense(src);
+                // Frame contract: new Instance inherits exact source name (including empty) and source pivot world pose!
+                d.name = scene.names()[sSlot];
+                const Mat4d srcPivotW = Mat4d::mulAffine(scene.worldTransforms()[sSlot], scene.localPivots()[sSlot]);
+                d.local = srcPivotW;
+                d.instanceParams.sourceGuid = scene.guids()[sSlot];
+            } else {
+                // Canonical HTML contract: unbound Instance retains default name "Instance".
+                d.name = "Instance";
+            }
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Instance");
             return {true, "Created Instance", id};
         });
@@ -747,6 +751,9 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.name = "Symmetry";
             d.kind = EntityKind::Symmetry;
             d.symmetryParams.axis = static_cast<u8>(axis);
+            d.symmetryParams.axisX = (axis == 0u);
+            d.symmetryParams.axisY = (axis == 1u);
+            d.symmetryParams.axisZ = (axis == 2u);
             d.symmetryParams.keepOriginal = true;
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId symId = scene.createEntity(d);
@@ -774,7 +781,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = "Cloner";
             d.kind = EntityKind::Cloner;
-            if (const auto* m = CommandBus::getArg<u32>(args, "mode")) d.clonerParams.mode = static_cast<ClonerMode>(std::min(*m, 2u));
+            if (const auto* m = CommandBus::getArg<u32>(args, "mode")) d.clonerParams.mode = static_cast<ClonerMode>(std::min(*m, 3u));
             if (const auto* cx = CommandBus::getArg<u32>(args, "countX")) d.clonerParams.countX = std::clamp(*cx, 1u, 64u);
             if (const auto* cz = CommandBus::getArg<u32>(args, "countZ")) d.clonerParams.countZ = std::clamp(*cz, 1u, 64u);
             auto beforeSelection = captureSelectionGuids(scene);
@@ -1212,7 +1219,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.kind = EntityKind::Sweep;
             d.sweepParams.twistDeg = readDouble(args, "twistDeg", 0.0);
             d.sweepParams.scaleEnd = std::clamp(readDouble(args, "scaleEnd", 1.0), 0.05, 10.0);
-            d.sweepParams.parallelMovement = true;
+            d.sweepParams.parallelMovement = false;
             d.colorRgba8 = packRgba8(128, 128, 128, 255);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId swId = scene.createEntity(d);
@@ -1506,7 +1513,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.plantParams = plants::defaultPlantParams(preset, 0.001);
             if (args.contains("growth"))  d.plantParams.growth  = std::clamp(readDouble(args, "growth", 100.0), 0.0, 100.0);
             if (args.contains("density")) d.plantParams.density = std::clamp(readDouble(args, "density", 100.0), 0.0, 100.0);
-            if (const auto* s = CommandBus::getArg<u32>(args, "seed")) d.plantParams.seed = std::max(*s, 1u);
+            if (const auto* s = CommandBus::getArg<u32>(args, "seed")) d.plantParams.seed = std::min(*s, 99999u);
             d.name = plants::plantPresetDisplayName(preset);
             d.colorRgba8 = packRgba8(128, 128, 128, 255);
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
@@ -1599,7 +1606,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             EntityCreateDesc d{};
             d.name = "Unite";
             d.kind = EntityKind::Unite;
-            if (const auto* r = CommandBus::getArg<u32>(args, "resolution")) d.uniteParams.resolution = std::clamp(*r, 12u, 256u);
+            if (const auto* r = CommandBus::getArg<u32>(args, "resolution")) d.uniteParams.resolution = std::clamp(*r, 8u, 512u);
             d.uniteParams.smoothing = std::max(readDouble(args, "smoothing", 0.06), 0.0);
             if (const auto* o = CommandBus::getArg<u32>(args, "optimize")) d.uniteParams.optimize = std::min(*o, 100u);
             if (const auto* f = CommandBus::getArg<bool>(args, "fast")) d.uniteParams.fast = *f;

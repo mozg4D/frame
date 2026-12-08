@@ -357,7 +357,7 @@ public:
                        spline_edit::SplineSelection& sel,
                        u32* outAutoWeldedVert = nullptr);
 
-    void cancelSplineDrag(SceneStore& scene);
+    void cancelSplineDrag(SceneStore& scene, spline_edit::SplineSelection* outSel = nullptr);
 
     // Adaptive grid step matching viewport scale (shared by Orthographic quantize & world-grid snapping)
     static f64 computeAdaptiveStep(const ViewportCamera& cam);
@@ -532,6 +532,11 @@ private:
     bool                                 splineTopologyMutated_ = false;
     bool                                 splineSingleVertex_    = false;
     u32                                  splineSingleVertIdx_   = kInvalidU32;
+    bool                                 splineHandleBreakLatch_ = false;
+    bool                                 splineHandleHasLatch_   = false;
+    Mat4d                                splineHandleLastDelta_  = Mat4d::identity();
+    Mat4d                                splineHandleLatchDeltaInv_ = Mat4d::identity();
+    std::vector<spline_edit::HandlePair> splineHandleLatchHandles_;
 };
 
 } // namespace frame::editor

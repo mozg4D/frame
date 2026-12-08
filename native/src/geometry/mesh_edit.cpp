@@ -703,7 +703,7 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
     outMesh.name = "ConnectedMesh";
 
     bool anyValid = false;
-    bool allHaveUv = true;
+    bool anyHaveUv = false;
     std::unordered_map<u32, u16> globalMatToSlot;
 
     auto registerMatSlot = [&](u32 globalMatId) -> u16 {
@@ -721,7 +721,7 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
     for (const auto& src : sources) {
         if (!src.mesh || src.mesh->positions.empty() || src.mesh->indices.size() < 3) continue;
         anyValid = true;
-        if (!src.mesh->hasAuthoredUv || src.mesh->uvs.size() != src.mesh->positions.size()) allHaveUv = false;
+        if (src.mesh->hasAuthoredUv && src.mesh->uvs.size() == src.mesh->positions.size()) anyHaveUv = true;
         const size_t tc = src.mesh->indices.size() / 3;
         if (src.mesh->triEdgeFlags.size() == tc) anyEdgeFlags = true;
         if (src.mesh->triCellIds.size() == tc)   anyCellIds   = true;
@@ -748,6 +748,7 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
         }
 
         const size_t triCount = m.indices.size() / 3;
+        const bool srcHasUv      = m.hasAuthoredUv && (m.uvs.size() == m.positions.size());
         const bool srcHasTriMats = (m.triMaterialIds.size() == triCount) && !m.materialPalette.empty();
         const bool srcHasEdges   = (m.triEdgeFlags.size() == triCount);
         const bool srcHasCells   = (m.triCellIds.size() == triCount);
@@ -780,13 +781,19 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
                 }
             }
 
-            if (allHaveUv) {
-                const u32 c0 = m.indices[t * 3 + 0];
-                const u32 c1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
-                const u32 c2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
-                cornerUvs.push_back(m.uvs[c0]);
-                cornerUvs.push_back(m.uvs[c1]);
-                cornerUvs.push_back(m.uvs[c2]);
+            if (anyHaveUv) {
+                if (srcHasUv) {
+                    const u32 c0 = m.indices[t * 3 + 0];
+                    const u32 c1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
+                    const u32 c2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
+                    cornerUvs.push_back(m.uvs[c0]);
+                    cornerUvs.push_back(m.uvs[c1]);
+                    cornerUvs.push_back(m.uvs[c2]);
+                } else {
+                    cornerUvs.push_back({0.0f, 0.0f});
+                    cornerUvs.push_back({0.0f, 0.0f});
+                    cornerUvs.push_back({0.0f, 0.0f});
+                }
             }
 
             if (useMultiMat) {
@@ -803,7 +810,7 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
         cellOffset += maxLocalCell;
     }
 
-    outMesh.hasAuthoredUv = allHaveUv && !cornerUvs.empty();
+    outMesh.hasAuthoredUv = anyHaveUv && !cornerUvs.empty();
     outMesh.computeCreaseNormals(outMesh.hasAuthoredUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
     outMesh.recomputeBounds();
     return true;

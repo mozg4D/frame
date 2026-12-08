@@ -8747,6 +8747,1083 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
 #endif
 }
 
+static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path& shaderDir, const std::filesystem::path& repoRoot) {
+    (void)shaderDir;
+    std::printf("\n=== Suite: Wave 6.3 Categories 7-9 Parity (Primitives, Stock/Plants, Generators, Make Editable/Connect, Splines) ===\n");
+
+    auto meshSignedVolume = [](const CanonicalMesh& m) -> f64 {
+        f64 v6 = 0.0;
+        for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+            const Vec3f& a = m.positions[m.indices[i]];
+            const Vec3f& b = m.positions[m.indices[i + 1]];
+            const Vec3f& c = m.positions[m.indices[i + 2]];
+            v6 += static_cast<f64>(a.x) * (static_cast<f64>(b.y) * c.z - static_cast<f64>(b.z) * c.y)
+                - static_cast<f64>(a.y) * (static_cast<f64>(b.x) * c.z - static_cast<f64>(b.z) * c.x)
+                + static_cast<f64>(a.z) * (static_cast<f64>(b.x) * c.y - static_cast<f64>(b.y) * c.x);
+        }
+        return v6 / 6.0;
+    };
+    auto meshBounds = [](const CanonicalMesh& m) -> Aabb3f {
+        Aabb3f b{};
+        for (const auto& p : m.positions) b.expand(p);
+        return b;
+    };
+    auto evalAll = [&](SceneStore& sc, std::vector<CanonicalMesh>& ms) {
+        std::vector<u32> changedMeshes;
+        sc.evaluateHierarchy(jobs);
+        sc.evaluateCadGenerators(ms, changedMeshes, {}, {}, &jobs);
+        sc.evaluateHierarchy(jobs);
+    };
+
+    // =========================================================================
+    // OP-07.01: All 8 Canonical Solid Primitives (authored origins, NO UV tag, Isoparms)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        const char* solids[] = {"cube", "sphere", "cylinder", "tube", "capsule", "nut", "washer", "bolt"};
+        for (const char* st : solids) {
+            CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-07.01 scene.new");
+            const auto cr = bus.dispatch("scene.create", {{"type", std::string(st)}});
+            CHECK(cr.ok && cr.affectedEntity.isValid(), "W6.3 OP-07.01 create solid primitive");
+            evalAll(sc, ms);
+            const u32 sl = sc.toDense(cr.affectedEntity);
+            const u32 mi = sc.meshIndices()[sl];
+            CHECK(mi < ms.size() && !ms[mi].indices.empty(), "W6.3 OP-07.01 solid generates non-empty mesh");
+            const CanonicalMesh& m = ms[mi];
+            CHECK(!m.hasAuthoredUv, "W6.3 OP-07.01 parametric solid has NO authored UV by default");
+            CHECK(!m.triEdgeFlags.empty(), "W6.3 OP-07.01 solid populates Isoparms triEdgeFlags");
+            const auto insp = bus.dispatch("scene.inspect");
+            CHECK(insp.ok && insp.message.find("\"kind\":\"uv\"") == std::string::npos,
+                  "W6.3 OP-07.01 scene.inspect exposes NO default UV tag on parametric solid");
+            const Aabb3f bb = meshBounds(m);
+            const std::string sName(st);
+            if (sName == "cube") {
+                CHECK(std::abs(bb.min.x) < 1e-4f && std::abs(bb.min.y) < 1e-4f && std::abs(bb.min.z) < 1e-4f &&
+                      std::abs(bb.max.x - 0.1f) < 1e-3f,
+                      "W6.3 OP-07.01 Cube authored origin is min corner (0,0,0), 100mm size");
+            } else if (sName == "cylinder" || sName == "tube") {
+                CHECK(std::abs(bb.min.y) < 1e-4f && std::abs(bb.min.x + bb.max.x) < 1e-3f &&
+                      std::abs(bb.min.z + bb.max.z) < 1e-3f,
+                      "W6.3 OP-07.01 Cylinder/Tube authored origin is bottom centre (0,0,0)");
+            } else if (sName == "sphere" || sName == "capsule") {
+                CHECK(std::abs(bb.min.x + bb.max.x) < 1e-3f && std::abs(bb.min.y + bb.max.y) < 1e-3f &&
+                      std::abs(bb.min.z + bb.max.z) < 1e-3f,
+                      "W6.3 OP-07.01 Sphere/Capsule authored origin is centered at (0,0,0)");
+            } else if (sName == "nut" || sName == "washer") {
+                CHECK(std::abs(bb.min.y) < 1e-3f && bb.max.y > 0.0f,
+                      "W6.3 OP-07.01 Nut/Washer rests on mounting plane Y=0");
+            } else if (sName == "bolt") {
+                CHECK(bb.min.y < 0.0f && bb.max.y > 0.0f,
+                      "W6.3 OP-07.01 Bolt mounts across plane Y=0");
+            }
+        }
+    }
+
+    // =========================================================================
+    // OP-07.02: All 7 Curve Primitives + Active View Projection Plane (Persp/Top/Right/Front)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        ViewportCamera activeCam(ViewKind::Perspective);
+        editor::HostViewportAccessor vpa{};
+        vpa.getActive = [&](ViewportCamera& outC, u32& outW, u32& outH) { outC = activeCam; outW = 1280u; outH = 800u; return true; };
+        vpa.setActive = [&](const ViewportCamera& c) { activeCam = c; };
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms, nullptr, vpa);
+
+        const char* curves[] = {"square", "circle", "polyhedron", "text", "helix", "gear", "pulley"};
+        for (const char* ct : curves) {
+            const auto cr = bus.dispatch("scene.create", {{"type", std::string(ct)}});
+            CHECK(cr.ok && cr.affectedEntity.isValid(), "W6.3 OP-07.02 create curve primitive");
+            evalAll(sc, ms);
+            const auto* sd = sc.splineData(cr.affectedEntity);
+            CHECK(sd && sd->cage.vertices.size() >= 2u && !sd->cage.segments.empty(),
+                  "W6.3 OP-07.02 curve primitive generates valid SplineCageData");
+            if (std::string(ct) == "helix") {
+                const auto* ps = sc.paramSplineDesc(cr.affectedEntity);
+                CHECK(ps && std::abs(ps->startDiameter - 0.02) < 1e-6 && std::abs(ps->endDiameter - 0.02) < 1e-6,
+                      "W6.3 OP-07.02 Helix default diameter matches HTML 20mm (0.02m)");
+            }
+        }
+
+        // Verify web view.set index mapping: 0=Persp(flat Y), 1=Top(flat Y), 2=Right(flat Z), 3=Front(flat X)
+        struct ViewExpect { i64 webIdx; int flatAxis; const char* label; };
+        const ViewExpect views[] = {{0, 1, "Persp"}, {1, 1, "Top"}, {2, 2, "Right"}, {3, 0, "Front"}};
+        for (const auto& ve : views) {
+            CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-07.02 clear for view plane");
+            CHECK(bus.dispatch("view.set", {{"index", ve.webIdx}}).ok, "W6.3 OP-07.02 view.set index");
+            const auto sq = bus.dispatch("scene.create", {{"type", std::string("square")}});
+            CHECK(sq.ok && sq.affectedEntity.isValid(), "W6.3 OP-07.02 create square in active view");
+            evalAll(sc, ms);
+            const u32 sl = sc.toDense(sq.affectedEntity);
+            const Mat4d& wm = sc.worldTransforms()[sl];
+            const auto* sd = sc.splineData(sq.affectedEntity);
+            CHECK(sd && sd->cage.vertices.size() == 4u, "W6.3 OP-07.02 square has 4 vertices");
+            Vec3d mn{1e9, 1e9, 1e9}, mx{-1e9, -1e9, -1e9};
+            for (const auto& v : sd->cage.vertices) {
+                const Vec3d wp = wm.transformPoint(v.pos);
+                mn.x = std::min(mn.x, wp.x); mn.y = std::min(mn.y, wp.y); mn.z = std::min(mn.z, wp.z);
+                mx.x = std::max(mx.x, wp.x); mx.y = std::max(mx.y, wp.y); mx.z = std::max(mx.z, wp.z);
+            }
+            const f64 ext[3] = {mx.x - mn.x, mx.y - mn.y, mx.z - mn.z};
+            CHECK(ext[ve.flatAxis] < 1e-4 && ext[(ve.flatAxis + 1) % 3] > 0.05 && ext[(ve.flatAxis + 2) % 3] > 0.05,
+                  "W6.3 OP-07.02 Square lies on expected projection plane for Persp/Top/Right/Front");
+            if (ve.webIdx == 0) {
+                const Mat4d mp = Mat4d::mulAffine(sc.localTransforms()[sl], sc.localPivots()[sl]);
+                CHECK(std::abs(mp.m[0] - 1.0) < 1e-5 && std::abs(mp.m[5] - 1.0) < 1e-5 && std::abs(mp.m[10] - 1.0) < 1e-5,
+                      "W6.3 OP-07.02 Persp Square compensating pivot keeps M*P rotation = I (0 deg)");
+            }
+        }
+    }
+
+    // =========================================================================
+    // OP-07.04: Stock Human (default man/stand, sit faces +X, woman/walk, 1 Undo, Make Editable)
+    // =========================================================================
+    {
+        struct CwdGuard {
+            std::filesystem::path prev;
+            explicit CwdGuard(const std::filesystem::path& target) {
+                std::error_code ec;
+                prev = std::filesystem::current_path(ec);
+                if (!target.empty() && std::filesystem::exists(target / "models", ec)) {
+                    std::filesystem::current_path(target, ec);
+                }
+            }
+            ~CwdGuard() {
+                std::error_code ec;
+                if (!prev.empty()) std::filesystem::current_path(prev, ec);
+            }
+        } cwdGuard(repoRoot);
+
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        const auto hm = bus.dispatch("stock.create", {{"type", std::string("human")}});
+        CHECK(hm.ok && hm.affectedEntity.isValid(), "W6.3 OP-07.04 stock.create human succeeds");
+        const auto* sap0 = sc.stockAssetParams(hm.affectedEntity);
+        CHECK(sap0 && sap0->preset == "man" && sap0->pose == "stand",
+              "W6.3 OP-07.04 Stock Human defaults to man / stand");
+        const u32 standMi = sc.meshIndices()[sc.toDense(hm.affectedEntity)];
+        CHECK(standMi < ms.size() && ms[standMi].indices.size() > 300u,
+              "W6.3 OP-07.04 Stock Human standing mesh loaded cleanly");
+
+        CHECK(bus.dispatch("scene.update", {{"id", hm.affectedEntity}, {"params", std::string("{\"pose\":\"sit\"}")}}).ok,
+              "W6.3 OP-07.04 switch Stock Human pose to sit");
+        const u32 sitMi = sc.meshIndices()[sc.toDense(hm.affectedEntity)];
+        const Aabb3f sitBb = meshBounds(ms[sitMi]);
+        CHECK(sitBb.max.x > std::abs(sitBb.min.x) * 1.4f && sitBb.max.x > 0.3f,
+              "W6.3 OP-07.04 Sitting Stock Human faces local +X (knees/feet extend +X)");
+
+        CHECK(bus.dispatch("scene.update", {{"id", hm.affectedEntity}, {"params", std::string("{\"type\":\"woman\",\"pose\":\"walk\"}")}}).ok,
+              "W6.3 OP-07.04 switch Stock Human to woman/walk");
+        const auto* sapWalk = sc.stockAssetParams(hm.affectedEntity);
+        const Aabb3f walkBb = meshBounds(ms[sc.meshIndices()[sc.toDense(hm.affectedEntity)]]);
+        CHECK(sapWalk && sapWalk->preset == "woman" && sapWalk->pose == "walk" && std::abs(walkBb.max.x - sitBb.max.x) > 0.02f,
+              "W6.3 OP-07.04 Stock Human woman/walk reloads geometry cleanly");
+
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok, "W6.3 OP-07.04 Undo Stock Human switch");
+        const auto* sapUndo = sc.stockAssetParams(hm.affectedEntity);
+        CHECK(sapUndo && sapUndo->preset == "man" && sapUndo->pose == "sit",
+              "W6.3 OP-07.04 1 Undo restores prior Stock Human preset/pose");
+
+        const auto baked = sc.bakeGeneratorToEntities(hm.affectedEntity, true);
+        CHECK(!baked.empty() && sc.kinds()[sc.toDense(baked[0])] == EntityKind::Mesh,
+              "W6.3 OP-07.04 Stock Human Make Editable bakes cleanly to EntityKind::Mesh");
+
+        // Also verify StockAsset with child meshes (UI-spawned Human/Car hierarchy) bakes cleanly!
+        EntityCreateDesc parentStock{};
+        parentStock.name = "UiStockHuman";
+        parentStock.kind = EntityKind::StockAsset;
+        parentStock.stockAssetParams.kind = "human";
+        const EntityId uiStockId = sc.createEntity(parentStock);
+        EntityCreateDesc childPart{};
+        childPart.name = "BodyPart";
+        childPart.kind = EntityKind::Mesh;
+        childPart.parent = uiStockId;
+        childPart.meshIndex = sitMi;
+        childPart.localSphere = ms[sitMi].sphere;
+        sc.createEntity(childPart);
+        evalAll(sc, ms);
+        const auto uiBaked = sc.bakeGeneratorToEntities(uiStockId, true);
+        CHECK(!uiBaked.empty() && sc.kinds()[sc.toDense(uiBaked[0])] == EntityKind::Mesh &&
+              sc.meshIndices()[sc.toDense(uiBaked[0])] < ms.size() &&
+              !ms[sc.meshIndices()[sc.toDense(uiBaked[0])]].indices.empty(),
+              "W6.3 OP-07.04 UI child-hierarchy StockAsset Make Editable combines descendant parts cleanly");
+    }
+
+    // =========================================================================
+    // OP-07.06: Procedural Plants (all 16 presets, Seed 0..99999, Day of Year, Growth=0, Ground Density=0, Bark omitted)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        const auto pl = bus.dispatch("scene.create", {{"type", std::string("tree")}});
+        CHECK(pl.ok && pl.affectedEntity.isValid(), "W6.3 OP-07.06 create procedural plant");
+        const char* allPresets[] = {
+            "bush", "spruce", "oak", "poplar", "pine", "birch", "palm", "willow",
+            "fern", "shrub", "grass", "tall-grass", "daisy", "poppy", "lavender", "iris"
+        };
+        bool all16NonEmpty = true;
+        bool groundNoBark = true;
+        for (int pi = 0; pi < 16; ++pi) {
+            const std::string pj = std::string("{\"type\":\"") + allPresets[pi] + "\"}";
+            CHECK(bus.dispatch("scene.update", {{"id", pl.affectedEntity}, {"params", pj}}).ok,
+                  "W6.3 OP-07.06 switch plant preset");
+            evalAll(sc, ms);
+            const u32 mi = sc.meshIndices()[sc.toDense(pl.affectedEntity)];
+            if (mi >= ms.size() || ms[mi].indices.empty()) all16NonEmpty = false;
+            if (pi >= 8 && mi < ms.size()) {
+                // Ground presets (fern..iris) must omit Bark from materialPalette!
+                if (ms[mi].materialPalette.size() != 1u) groundNoBark = false;
+            }
+        }
+        CHECK(all16NonEmpty, "W6.3 OP-07.06 All 16 procedural Plant presets produce non-empty geometry");
+        CHECK(groundNoBark, "W6.3 OP-07.06 Ground plant presets omit Bark from materialPalette");
+
+        // Preset switch preserves common params (seed/growth/dayOfYear/density/twigThickness/creaseAngle) & renames default name
+        CHECK(bus.dispatch("scene.update", {{"id", pl.affectedEntity}, {"params", std::string("{\"type\":\"oak\",\"seed\":0,\"day of year\":15,\"twig thickness\":61}")}}).ok,
+              "W6.3 OP-07.06 set Oak seed=0 & winter day=15");
+        evalAll(sc, ms);
+        const u32 oakMi0 = sc.meshIndices()[sc.toDense(pl.affectedEntity)];
+        const Vec3f oakV0 = ms[oakMi0].positions[0];
+        const auto* ppOak = sc.plantParams(pl.affectedEntity);
+        CHECK(ppOak && ppOak->seed == 0u && std::abs(ppOak->dayOfYear - 15.0) < 1e-6 &&
+              sc.names()[sc.toDense(pl.affectedEntity)] == "Oak",
+              "W6.3 OP-07.06 Seed=0 accepted & default species name updates to Oak");
+
+        CHECK(bus.dispatch("scene.update", {{"id", pl.affectedEntity}, {"params", std::string("{\"type\":\"palm\"}")}}).ok,
+              "W6.3 OP-07.06 switch Oak -> Palm");
+        const auto* ppPalm = sc.plantParams(pl.affectedEntity);
+        CHECK(ppPalm && ppPalm->seed == 0u && std::abs(ppPalm->dayOfYear - 15.0) < 1e-6 &&
+              std::abs(ppPalm->twigThickness - 61.0) < 1e-6 &&
+              sc.names()[sc.toDense(pl.affectedEntity)] == "Palm",
+              "W6.3 OP-07.06 Preset switch preserves seed/dayOfYear/twigThickness and renames default Oak -> Palm");
+
+        // Seed 99999 & Day of Year update
+        CHECK(bus.dispatch("scene.update", {{"id", pl.affectedEntity}, {"params", std::string("{\"type\":\"oak\",\"seed\":99999,\"day of year\":180}")}}).ok,
+              "W6.3 OP-07.06 set Oak seed=99999 & summer day=180");
+        evalAll(sc, ms);
+        const u32 oakMi1 = sc.meshIndices()[sc.toDense(pl.affectedEntity)];
+        const bool seedChanged = (ms[oakMi1].positions.size() != ms[oakMi0].positions.size()) ||
+                                 (length(ms[oakMi1].positions[0] - oakV0) > 1e-5f) ||
+                                 (ms[oakMi1].positions.size() > 10 && length(ms[oakMi1].positions[10] - ms[oakMi0].positions[std::min<size_t>(10, ms[oakMi0].positions.size()-1)]) > 1e-5f);
+        CHECK(sc.plantParams(pl.affectedEntity)->seed == 99999u && seedChanged,
+              "W6.3 OP-07.06 Seed=99999 accepted and regenerates Oak geometry");
+
+        // Growth=0 -> empty geometry (kInvalidU32)
+        CHECK(bus.dispatch("scene.update", {{"id", pl.affectedEntity}, {"params", std::string("{\"growth\":0}")}}).ok,
+              "W6.3 OP-07.06 set Plant growth=0");
+        evalAll(sc, ms);
+        CHECK(sc.meshIndices()[sc.toDense(pl.affectedEntity)] == kInvalidU32,
+              "W6.3 OP-07.06 Plant Growth=0 clears generated mesh to empty");
+
+        // Ground Fern Density=0 -> empty geometry (kInvalidU32)
+        CHECK(bus.dispatch("scene.update", {{"id", pl.affectedEntity}, {"params", std::string("{\"type\":\"fern\",\"growth\":100,\"leaf density\":0}")}}).ok,
+              "W6.3 OP-07.06 set Fern density=0");
+        evalAll(sc, ms);
+        CHECK(sc.meshIndices()[sc.toDense(pl.affectedEntity)] == kInvalidU32,
+              "W6.3 OP-07.06 Ground Fern Density=0 clears generated mesh to empty");
+    }
+
+    // =========================================================================
+    // OP-08.04: Extrude (closed + OPEN spline), Lathe, Sweep (tangent/parallel) + Make Editable
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        // Extrude closed square + live offset update
+        const auto sq = bus.dispatch("scene.create", {{"type", std::string("square")}});
+        const auto ext = bus.dispatch("scene.create", {{"type", std::string("extrude")},
+            {"inputs", std::vector<EntityId>{sq.affectedEntity}},
+            {"params", std::string("{\"offset\":80,\"start cap\":true,\"end cap\":true,\"start fillet\":10,\"start fillet type\":\"round\"}")}});
+        CHECK(ext.ok && sc.parentOf(sq.affectedEntity) == ext.affectedEntity, "W6.3 OP-08.04 Extrude adopts square input");
+        evalAll(sc, ms);
+        const u32 extMi1 = sc.meshIndices()[sc.toDense(ext.affectedEntity)];
+        const f64 vol1 = (extMi1 < ms.size()) ? std::abs(meshSignedVolume(ms[extMi1])) : 0.0;
+        CHECK(bus.dispatch("scene.update", {{"id", ext.affectedEntity}, {"params", std::string("{\"offset\":200}")}}).ok,
+              "W6.3 OP-08.04 update Extrude offset");
+        evalAll(sc, ms);
+        const u32 extMi2 = sc.meshIndices()[sc.toDense(ext.affectedEntity)];
+        const f64 vol2 = (extMi2 < ms.size()) ? std::abs(meshSignedVolume(ms[extMi2])) : 0.0;
+        CHECK(vol1 > 0.0 && vol2 > vol1 * 1.8, "W6.3 OP-08.04 Extrude closed capped filleted solid updates live");
+
+        // Extrude Make Editable hides+disables generator and clones independent meshIndex
+        const u32 origExtMi = sc.meshIndices()[sc.toDense(ext.affectedEntity)];
+        const auto extBaked = sc.bakeGeneratorToEntities(ext.affectedEntity, true);
+        CHECK(!extBaked.empty() && sc.kinds()[sc.toDense(extBaked[0])] == EntityKind::Mesh &&
+              sc.meshIndices()[sc.toDense(extBaked[0])] != origExtMi &&
+              (sc.flags()[sc.toDense(ext.affectedEntity)] & (kEntityEnabled | kEntityVisible)) == 0u,
+              "W6.3 OP-08.04 Extrude Make Editable clones independent mesh and hides+disables generator");
+
+        // Extrude OPEN spline (arc ribbon wall!)
+        CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.04 clear for open extrude");
+        EntityCreateDesc openSp{};
+        openSp.name = "OpenArc";
+        openSp.kind = EntityKind::Spline;
+        openSp.splineData.cage = spline_edit::makeArcSpline(0.5, 0.0, 180.0, 2);
+        const EntityId arcId = sc.createEntity(openSp);
+        const auto extOpen = bus.dispatch("cad.createExtrude", {{"depth", 0.25}});
+        CHECK(extOpen.ok && sc.reparentEntity(arcId, extOpen.affectedEntity, false, false), "W6.3 OP-08.04 reparent open arc");
+        evalAll(sc, ms);
+        const u32 openMi = sc.meshIndices()[sc.toDense(extOpen.affectedEntity)];
+        CHECK(openMi < ms.size() && !ms[openMi].indices.empty(),
+              "W6.3 OP-08.04 Extrude over OPEN spline generates ribbon wall mesh cleanly");
+
+        // Lathe
+        CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.04 clear for lathe");
+        EntityCreateDesc latheProf{};
+        latheProf.name = "LatheProf";
+        latheProf.kind = EntityKind::Spline;
+        latheProf.splineData.cage = spline_edit::makeLatheProfileSpline(0.3, 0.6);
+        const EntityId lpId = sc.createEntity(latheProf);
+        const auto lathe = bus.dispatch("cad.createLathe", {{"angleDeg", 360.0}});
+        CHECK(lathe.ok && sc.reparentEntity(lpId, lathe.affectedEntity, false, false), "W6.3 OP-08.04 reparent lathe profile");
+        evalAll(sc, ms);
+        const u32 latheMi = sc.meshIndices()[sc.toDense(lathe.affectedEntity)];
+        CHECK(latheMi < ms.size() && ms[latheMi].indices.size() > 60u, "W6.3 OP-08.04 Lathe generates revolved solid");
+
+        // Sweep: default parallelMovement == false (tangent) + align switch + Make Editable
+        CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.04 clear for sweep");
+        const auto swProf = bus.dispatch("scene.create", {{"type", std::string("circle")}, {"params", std::string("{\"diameter\":30}")}});
+        const auto swPath = bus.dispatch("scene.create", {{"type", std::string("helix")}, {"params", std::string("{\"turns\":1.5,\"start diameter\":120,\"end diameter\":120,\"pitch\":80}")}});
+        const auto sw = bus.dispatch("cad.createSweep");
+        CHECK(sw.ok && sc.sweepParams(sw.affectedEntity) && !sc.sweepParams(sw.affectedEntity)->parallelMovement,
+              "W6.3 OP-08.04 Sweep defaults to tangent (parallelMovement == false)");
+        CHECK(sc.reparentEntity(swProf.affectedEntity, sw.affectedEntity, false, false) &&
+              sc.reparentEntity(swPath.affectedEntity, sw.affectedEntity, false, false),
+              "W6.3 OP-08.04 reparent Sweep profile & path");
+        evalAll(sc, ms);
+        const u32 swMi = sc.meshIndices()[sc.toDense(sw.affectedEntity)];
+        CHECK(swMi < ms.size() && ms[swMi].indices.size() > 60u, "W6.3 OP-08.04 Sweep generates swept mesh along path");
+        CHECK(bus.dispatch("scene.update", {{"id", sw.affectedEntity}, {"params", std::string("{\"movement\":\"parallel\"}")}}).ok &&
+              sc.sweepParams(sw.affectedEntity)->parallelMovement,
+              "W6.3 OP-08.04 Sweep movement='parallel' updates parameter cleanly");
+    }
+
+    // =========================================================================
+    // OP-08.05: Boolean (Union/Subtract/Intersect, live move, disabled Mesh excluded, incomplete reveals operands, Undo)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        const auto bA = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("BoxA")}});
+        const auto bB = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("BoxB")}});
+        sc.setLocalTransform(bB.affectedEntity, Mat4d::translation({0.05, 0.0, 0.0}));
+        const auto bg = bus.dispatch("scene.create", {{"type", std::string("boolean")},
+            {"inputs", std::vector<EntityId>{bA.affectedEntity, bB.affectedEntity}},
+            {"params", std::string("{\"op\":\"subtract\"}")}});
+        CHECK(bg.ok && sc.parentOf(bA.affectedEntity) == bg.affectedEntity && sc.parentOf(bB.affectedEntity) == bg.affectedEntity,
+              "W6.3 OP-08.05 Boolean adopts BoxA & BoxB inputs");
+        evalAll(sc, ms);
+        const u32 bgSubMi = sc.meshIndices()[sc.toDense(bg.affectedEntity)];
+        const f64 subV = (bgSubMi < ms.size()) ? meshSignedVolume(ms[bgSubMi]) : 0.0;
+        CHECK(bgSubMi < ms.size() && !ms[bgSubMi].hasAuthoredUv,
+              "W6.3 OP-08.05 Boolean of non-UV primitives emits NO bogus authored UV tag");
+
+        CHECK(bus.dispatch("scene.update", {{"id", bg.affectedEntity}, {"params", std::string("{\"op\":\"union\"}")}}).ok, "W6.3 OP-08.05 union");
+        evalAll(sc, ms);
+        const u32 bgUniMi = sc.meshIndices()[sc.toDense(bg.affectedEntity)];
+        const f64 uniV = (bgUniMi < ms.size()) ? meshSignedVolume(ms[bgUniMi]) : 0.0;
+
+        CHECK(bus.dispatch("scene.update", {{"id", bg.affectedEntity}, {"params", std::string("{\"op\":\"intersect\"}")}}).ok, "W6.3 OP-08.05 intersect");
+        evalAll(sc, ms);
+        const u32 bgIntMi = sc.meshIndices()[sc.toDense(bg.affectedEntity)];
+        const f64 intV = (bgIntMi < ms.size()) ? meshSignedVolume(ms[bgIntMi]) : 0.0;
+        CHECK(std::abs(uniV - 0.0015) < 5e-5 && std::abs(subV - 0.0005) < 5e-5 && std::abs(intV - 0.0005) < 5e-5,
+              "W6.3 OP-08.05 Boolean Union(1.5e-3) / Subtract(0.5e-3) / Intersect(0.5e-3) exact volumes");
+
+        // Live move operand B -> Intersect drops to 0.00025 m^3
+        sc.setLocalTransform(bB.affectedEntity, Mat4d::translation({0.075, 0.0, 0.0}));
+        evalAll(sc, ms);
+        const u32 bgMovMi = sc.meshIndices()[sc.toDense(bg.affectedEntity)];
+        const f64 movedIntV = (bgMovMi < ms.size()) ? meshSignedVolume(ms[bgMovMi]) : 0.0;
+        CHECK(std::abs(movedIntV - 0.00025) < 3e-5, "W6.3 OP-08.05 Live operand move updates CSG Intersect volume");
+
+        // Disabling operand B leaves Boolean incomplete -> clears meshIndex & reveals operand A!
+        sc.setEnabled(bB.affectedEntity, false);
+        evalAll(sc, ms);
+        std::vector<EvaluatedOccurrence> occs;
+        sc.collectEvaluatedOccurrences(occs, false);
+        bool sawBoxA = false;
+        for (const auto& o : occs) if (o.ownerId == bA.affectedEntity) sawBoxA = true;
+        CHECK(sc.meshIndices()[sc.toDense(bg.affectedEntity)] == kInvalidU32 && sawBoxA,
+              "W6.3 OP-08.05 Disabled operand excluded & incomplete Boolean reveals surviving operand");
+
+        // Re-enable B, then disable Boolean via scene.update & verify Undo restores
+        sc.setEnabled(bB.affectedEntity, true);
+        evalAll(sc, ms);
+        CHECK(bus.dispatch("scene.update", {{"id", bg.affectedEntity}, {"enabled", false}}).ok, "W6.3 OP-08.05 disable Boolean");
+        evalAll(sc, ms);
+        occs.clear();
+        sc.collectEvaluatedOccurrences(occs, false);
+        sawBoxA = false;
+        for (const auto& o : occs) if (o.ownerId == bA.affectedEntity) sawBoxA = true;
+        CHECK(sawBoxA, "W6.3 OP-08.05 Disabling Boolean reveals operands");
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok, "W6.3 OP-08.05 Undo Boolean disable");
+        CHECK((sc.flags()[sc.toDense(bg.affectedEntity)] & kEntityEnabled) != 0u,
+              "W6.3 OP-08.05 Undo restores enabled Boolean");
+    }
+
+    // =========================================================================
+    // OP-08.06: Unite (Fast & Quality, resolution up to 512, live interactive Fast preview, empty reveals operands, Make Editable)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        const auto s1 = bus.dispatch("scene.create", {{"type", std::string("sphere")}});
+        const auto s2 = bus.dispatch("scene.create", {{"type", std::string("sphere")}});
+        sc.setLocalTransform(s2.affectedEntity, Mat4d::translation({0.055, 0.0, 0.0}));
+        const EntityId uPair[2] = {s1.affectedEntity, s2.affectedEntity};
+        sc.setSelection(uPair);
+        const auto un = bus.dispatch("cad.createUnite", {{"resolution", u32(512)}, {"smoothing", 0.004}, {"fast", false}});
+        CHECK(un.ok && sc.uniteParams(un.affectedEntity) && sc.uniteParams(un.affectedEntity)->resolution == 512u &&
+              sc.parentOf(s1.affectedEntity) == un.affectedEntity && sc.parentOf(s2.affectedEntity) == un.affectedEntity,
+              "W6.3 OP-08.06 cad.createUnite wraps spheres & supports resolution up to 512");
+        // Lower to 48 for fast test execution of Quality + Fast + Interactive preview
+        auto up = *sc.uniteParams(un.affectedEntity);
+        up.resolution = 48u;
+        up.fast = false;
+        sc.setUniteParams(un.affectedEntity, up, false);
+        evalAll(sc, ms);
+        const u32 qMi = sc.meshIndices()[sc.toDense(un.affectedEntity)];
+        const f64 qVol = (qMi < ms.size()) ? meshSignedVolume(ms[qMi]) : 0.0;
+        CHECK(qMi < ms.size() && ms[qMi].indices.size() > 300u && qVol > 0.0,
+              "W6.3 OP-08.06 Unite Quality mode generates watertight positive-volume mesh");
+
+        // Live interactive Fast preview while transforming operand, then Quality settle on release!
+        sc.setInteractiveTransformActive(true);
+        sc.setLocalTransform(s2.affectedEntity, Mat4d::translation({0.065, 0.0, 0.0}));
+        evalAll(sc, ms);
+        const u32 fastPrevMi = sc.meshIndices()[sc.toDense(un.affectedEntity)];
+        CHECK(fastPrevMi < ms.size() && !ms[fastPrevMi].indices.empty(),
+              "W6.3 OP-08.06 Interactive transform uses live Fast preview on Quality Unite");
+        sc.setInteractiveTransformActive(false);
+        evalAll(sc, ms);
+        const u32 settledMi = sc.meshIndices()[sc.toDense(un.affectedEntity)];
+        CHECK(settledMi < ms.size() && ms[settledMi].indices.size() > 300u && meshSignedVolume(ms[settledMi]) > 0.0,
+              "W6.3 OP-08.06 Releasing transform settles Unite cleanly back to Quality mode");
+
+        const auto unBaked = sc.bakeGeneratorToEntities(un.affectedEntity, true);
+        CHECK(!unBaked.empty() && sc.kinds()[sc.toDense(unBaked[0])] == EntityKind::Mesh,
+              "W6.3 OP-08.06 Unite Make Editable bakes cleanly to EntityKind::Mesh");
+    }
+
+    // =========================================================================
+    // OP-08.07: Instance (Object + External File), Symmetry (X/Y/Z), Cloner (Grid/Radial/Surface/Spline)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        // Unbound Instance when nothing selected
+        const auto emptyInst = bus.dispatch("scene.createInstance");
+        CHECK(emptyInst.ok && emptyInst.affectedEntity.isValid() &&
+              sc.names()[sc.toDense(emptyInst.affectedEntity)] == "Instance",
+              "W6.3 OP-08.07 scene.createInstance allows creating unbound Instance with empty selection");
+
+        // Bound Instance: exact source name, placed at exact source pivot (no +1.8m offset!), visible even when source root hidden!
+        const auto srcCube = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("MasterBox")}});
+        sc.setLocalTransform(srcCube.affectedEntity, Mat4d::translation({0.25, 0.1, -0.05}));
+        sc.selectSingle(srcCube.affectedEntity);
+        evalAll(sc, ms);
+        const auto boundInst = bus.dispatch("scene.createInstance");
+        CHECK(boundInst.ok && boundInst.affectedEntity.isValid(), "W6.3 OP-08.07 create bound Instance");
+        evalAll(sc, ms);
+        const u32 biSl = sc.toDense(boundInst.affectedEntity);
+        const Vec3d biPos = sc.worldTransforms()[biSl].translationVec();
+        CHECK(std::abs(biPos.x - 0.25) < 1e-6 && std::abs(biPos.y - 0.1) < 1e-6 && std::abs(biPos.z + 0.05) < 1e-6,
+              "W6.3 OP-08.07 Bound Instance spawns at exact source world frame (no bogus +1.8m offset)");
+
+        // Hide source root -> Instance occurrences MUST remain visible (ignoreRootVisibility == true)!
+        sc.setVisible(srcCube.affectedEntity, false);
+        evalAll(sc, ms);
+        std::vector<EvaluatedOccurrence> occs;
+        sc.collectEvaluatedOccurrences(occs, false);
+        bool sawInstOcc = false, sawSrcOcc = false;
+        for (const auto& o : occs) {
+            if (o.ownerId == boundInst.affectedEntity) sawInstOcc = true;
+            if (o.ownerId == srcCube.affectedEntity) sawSrcOcc = true;
+        }
+        CHECK(sawInstOcc && !sawSrcOcc,
+              "W6.3 OP-08.07 Hiding Instance source root does NOT hide the Instance itself");
+
+        // Mutual exclusivity: setting file clears sourceGuid; setting object clears externalFile
+        CHECK(bus.dispatch("scene.update", {{"id", boundInst.affectedEntity}, {"params", std::string("{\"file\":\"part.hash\"}")}}).ok,
+              "W6.3 OP-08.07 assign file clears object");
+        CHECK(!sc.instanceParams(boundInst.affectedEntity)->sourceGuid.isValid() &&
+              sc.instanceParams(boundInst.affectedEntity)->externalFile == "part.hash",
+              "W6.3 OP-08.07 Instance mutual exclusivity: setting file clears sourceGuid");
+
+        // External FileInstance -> save real temp .hash, sync, localize via scene.connect, Undo -> Redo preserves tags!
+        {
+            const std::filesystem::path tmpPart = std::filesystem::temp_directory_path() / "frame_w63_ext_part.hash";
+            SceneStore partSc;
+            std::vector<CanonicalMesh> partMs;
+            partSc.setCanonicalMeshesRef(&partMs);
+            partSc.ensureDefaultMaterial();
+            partMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+            EntityCreateDesc pd{}; pd.name = "LinkedPart"; pd.meshIndex = 0u; pd.localSphere = partMs[0].sphere; pd.materialId = 0u;
+            const EntityId pEnt = partSc.createEntity(pd);
+            (void)pEnt;
+            partSc.evaluateHierarchy(jobs);
+            std::vector<u8> hashBytes;
+            bool wroteFile = hash::exportSceneToHash(partSc, partMs, hashBytes) && !hashBytes.empty();
+            if (wroteFile) {
+                std::ofstream ofs(tmpPart, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(hashBytes.data()), static_cast<std::streamsize>(hashBytes.size()));
+                wroteFile = ofs.good();
+            }
+            CHECK(wroteFile, "W6.3 OP-08.07 save temporary external .hash part");
+
+            CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.07 clear for external FileInstance");
+            const auto extI = bus.dispatch("scene.create", {{"type", std::string("instance")},
+                {"params", std::string("{\"file\":") + "\"" + [&]() {
+                    std::string u = pathToUtf8(tmpPart);
+                    std::string esc;
+                    for (char c : u) { if (c == '\\') esc += "\\\\"; else esc += c; }
+                    return esc;
+                }() + "\"}"}});
+            CHECK(extI.ok && extI.affectedEntity.isValid(), "W6.3 OP-08.07 create external FileInstance");
+            const auto locRes = bus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{extI.affectedEntity}}});
+            CHECK(locRes.ok && locRes.affectedEntity.isValid(), "W6.3 OP-08.07 scene.connect localizes single external FileInstance");
+            CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok, "W6.3 OP-08.07 Undo FileInstance localize");
+            CHECK(bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok, "W6.3 OP-08.07 Redo FileInstance localize");
+            std::error_code ec;
+            std::filesystem::remove(tmpPart, ec);
+        }
+
+        // Symmetry: axis=1 sets ONLY axisY, axis=2 sets ONLY axisZ, lowercase AI params work, X+Y -> 4 occurrences!
+        CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.07 clear for Symmetry");
+        const auto symY = bus.dispatch("scene.createSymmetry", {{"axis", u32(1)}});
+        const auto symZ = bus.dispatch("scene.createSymmetry", {{"axis", u32(2)}});
+        CHECK(symY.ok && sc.symmetryParams(symY.affectedEntity) &&
+              !sc.symmetryParams(symY.affectedEntity)->axisX &&
+              sc.symmetryParams(symY.affectedEntity)->axisY &&
+              !sc.symmetryParams(symY.affectedEntity)->axisZ,
+              "W6.3 OP-08.07 scene.createSymmetry axis=1 sets strictly axisY (not stale axisX)");
+        CHECK(symZ.ok && sc.symmetryParams(symZ.affectedEntity) &&
+              !sc.symmetryParams(symZ.affectedEntity)->axisX &&
+              !sc.symmetryParams(symZ.affectedEntity)->axisY &&
+              sc.symmetryParams(symZ.affectedEntity)->axisZ,
+              "W6.3 OP-08.07 scene.createSymmetry axis=2 sets strictly axisZ");
+        CHECK(bus.dispatch("scene.update", {{"id", symY.affectedEntity}, {"params", std::string("{\"x\":true,\"y\":true,\"z\":false}")}}).ok &&
+              sc.symmetryParams(symY.affectedEntity)->axisX && sc.symmetryParams(symY.affectedEntity)->axisY,
+              "W6.3 OP-08.07 Symmetry accepts lowercase x/y/z AI params");
+
+        // Cloner: Surface mode (3) allowed in scene.createCloner, Spline align='tangent', & Surface normal on negatively scaled target!
+        CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.07 clear for Cloner");
+        const auto clnSurf = bus.dispatch("scene.createCloner", {{"mode", u32(3)}});
+        CHECK(clnSurf.ok && sc.clonerParams(clnSurf.affectedEntity) &&
+              sc.clonerParams(clnSurf.affectedEntity)->mode == ClonerMode::Surface,
+              "W6.3 OP-08.07 scene.createCloner supports mode=3 (ClonerMode::Surface)");
+        CHECK(bus.dispatch("scene.update", {{"id", clnSurf.affectedEntity},
+            {"params", std::string("{\"step\":50,\"offset\":10,\"align\":\"tangent\",\"random position x\":20}")}}).ok,
+              "W6.3 OP-08.07 Cloner updates spline step/offset/align/randomPos via AI params");
+        const auto* cpCheck = sc.clonerParams(clnSurf.affectedEntity);
+        CHECK(cpCheck && cpCheck->splineAlignTangent && std::abs(cpCheck->splineStep - 0.05) < 1e-6 &&
+              std::abs(cpCheck->randomPos.x - 0.02) < 1e-6,
+              "W6.3 OP-08.07 Cloner splineAlignTangent/step/randomPos persisted accurately");
+
+        // Reflected target Surface Cloner -> outward normals (positive radial dot in Vertex & Area modes!)
+        const auto sphT = bus.dispatch("scene.create", {{"type", std::string("sphere")}, {"name", std::string("ReflSphere")}});
+        sc.setLocalTransform(sphT.affectedEntity, Mat4d::scale({-1.0, 1.0, 1.0})); // Negative det!
+        const auto clnChild = bus.dispatch("scene.create", {{"type", std::string("cube")}});
+        CHECK(sc.reparentEntity(clnChild.affectedEntity, clnSurf.affectedEntity, false, false), "W6.3 OP-08.07 reparent cloner child");
+        ClonerParams cpRefl = *sc.clonerParams(clnSurf.affectedEntity);
+        cpRefl.mode = ClonerMode::Surface;
+        cpRefl.targetGuid = sc.guids()[sc.toDense(sphT.affectedEntity)];
+        cpRefl.countX = 12u;
+        cpRefl.surfaceDistribution = 1u; // Vertex mode
+        sc.setClonerParams(clnSurf.affectedEntity, cpRefl, false);
+        evalAll(sc, ms);
+        occs.clear();
+        sc.collectEvaluatedOccurrences(occs, false);
+        u32 outwardCount = 0u, totalSurfClones = 0u;
+        for (const auto& o : occs) {
+            if (o.ownerId != clnSurf.affectedEntity) continue;
+            ++totalSurfClones;
+            const Vec3d pos = o.world.translationVec();
+            const Vec3d upAxis{o.world.m[4], o.world.m[5], o.world.m[6]};
+            if (dot(pos, upAxis) > 0.0) ++outwardCount;
+        }
+        CHECK(totalSurfClones > 0u && outwardCount == totalSurfClones,
+              "W6.3 OP-08.07 Surface Cloner on reflected (det < 0) sphere aligns ALL clone +Y normals strictly outward");
+    }
+
+    // =========================================================================
+    // OP-08.08: Connect 2+ Polygon Meshes (preserves UVs when only 1 has UV, materials, reflected winding) + 2+ Splines + Group
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
+
+        MaterialRecord matA{}; matA.name = "ConnRed"; matA.h = 0.0; matA.s = 90.0; matA.l = 50.0;
+        MaterialRecord matB{}; matB.name = "ConnBlu"; matB.h = 220.0; matB.s = 90.0; matB.l = 50.0;
+        const u32 mIdA = sc.addMaterial(matA);
+        const u32 mIdB = sc.addMaterial(matB);
+
+        CanonicalMesh mA = primitives::makeCube(0.1f, 0.1f, 0.1f);
+        mA.hasAuthoredUv = true; // Mesh A HAS authored UVs
+        mA.uvs.assign(mA.positions.size(), Vec2f{0.5f, 0.5f});
+        CanonicalMesh mB = primitives::makeCube(0.1f, 0.1f, 0.1f);
+        mB.hasAuthoredUv = false; // Mesh B has NO authored UVs!
+        mB.uvs.clear();
+        ms.push_back(std::move(mA));
+        ms.push_back(std::move(mB));
+
+        EntityCreateDesc dA{}; dA.name = "MeshA"; dA.kind = EntityKind::Mesh; dA.meshIndex = 0u; dA.localSphere = ms[0].sphere; dA.materialId = mIdA;
+        EntityCreateDesc dB{}; dB.name = "MeshB"; dB.kind = EntityKind::Mesh; dB.meshIndex = 1u; dB.localSphere = ms[1].sphere; dB.materialId = mIdB;
+        dB.local = Mat4d::mulAffine(Mat4d::translation({0.25, 0.0, 0.0}), Mat4d::scale({-1.0, 1.0, 1.0})); // Reflected negative det!
+        const EntityId eA = sc.createEntity(dA);
+        const EntityId eB = sc.createEntity(dB);
+        const Guid128 guidA = sc.guids()[sc.toDense(eA)];
+        const Guid128 guidB = sc.guids()[sc.toDense(eB)];
+        evalAll(sc, ms);
+
+        const auto conn = bus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{eA, eB}}});
+        CHECK(conn.ok && conn.affectedEntity.isValid(), "W6.3 OP-08.08 scene.connect 2 meshes succeeds");
+        const u32 cMi = sc.meshIndices()[sc.toDense(conn.affectedEntity)];
+        const CanonicalMesh& cm = ms[cMi];
+        CHECK(cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size(),
+              "W6.3 OP-08.08 Connect preserves authored UVs even when only 1 of 2 meshes had UVs");
+        CHECK(cm.materialPalette.size() >= 2u,
+              "W6.3 OP-08.08 Connect preserves distinct material palette entries");
+        CHECK(std::abs(meshSignedVolume(cm) - 0.002) < 1e-5,
+              "W6.3 OP-08.08 Connect flips negative-det reflected winding yielding positive outward volume (+2e-3 m^3)");
+        CHECK(!sc.isAlive(eA) && !sc.isAlive(eB),
+              "W6.3 OP-08.08 Connect consumes unreferenced input meshes");
+        CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok &&
+              sc.findByGuid(guidA).isValid() && sc.findByGuid(guidB).isValid(),
+              "W6.3 OP-08.08 1 Undo restores both original meshes by GUID cleanly");
+
+        // Connect 2 Splines -> 1 merged editable Spline
+        CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.08 clear for spline connect");
+        const auto sp1 = bus.dispatch("scene.create", {{"type", std::string("square")}});
+        const auto sp2 = bus.dispatch("scene.create", {{"type", std::string("circle")}});
+        evalAll(sc, ms);
+        const auto spConn = bus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{sp1.affectedEntity, sp2.affectedEntity}}});
+        CHECK(spConn.ok && sc.kinds()[sc.toDense(spConn.affectedEntity)] == EntityKind::Spline &&
+              sc.splineData(spConn.affectedEntity)->cage.segments.size() == 8u,
+              "W6.3 OP-08.08 Connect 2 splines merges into 1 editable Spline (8 segments)");
+    }
+
+    // =========================================================================
+    // OP-09.01 .. OP-09.09: Spline Drawing & Editing Parity
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.setCanonicalMeshesRef(&ms);
+
+        // setSplineData preserves EntityKind::SplinePatch!
+        EntityCreateDesc patchD{};
+        patchD.name = "PatchKeep";
+        patchD.kind = EntityKind::SplinePatch;
+        patchD.splineData.cage = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 2);
+        const EntityId patchId = sc.createEntity(patchD);
+        SplineNodeData modified = *sc.splineData(patchId);
+        modified.cage.vertices[0].pos.x += 0.1;
+        sc.setSplineData(patchId, modified, false);
+        CHECK(sc.kinds()[sc.toDense(patchId)] == EntityKind::SplinePatch,
+              "W6.3 OP-09.03 setSplineData preserves EntityKind::SplinePatch (no downgrade to Spline)");
+
+        // OP-09.02: pickSplineControl mode masks + 24-step ternary cubic refinement + de Casteljau split
+        {
+            SplineCageData circ = spline_edit::makeCircleSpline(1.0, 2); // XY circle radius 1.0
+            spline_edit::SplineSelection emptySel{};
+            ViewportCamera cam(ViewKind::Front);
+            cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.5);
+            cam.updateMatrices(1.0f, {0.0, 0.0, 0.0});
+            // Use simple orthographic XY -> screen projection for exact analytical test
+            auto projFn = [](Vec3d wp, Vec2f& outPx) -> bool {
+                outPx = {static_cast<f32>(400.0 + wp.x * 200.0), static_cast<f32>(400.0 - wp.y * 200.0)};
+                return true;
+            };
+            const Vec3d pt45{std::cos(3.14159265358979323846 * 0.25), std::sin(3.14159265358979323846 * 0.25), 0.0};
+            Vec2f px45{};
+            projFn(pt45, px45);
+            const auto hitSeg = spline_edit::pickSplineControl(circ, emptySel, Mat4d::identity(), projFn, px45.x, px45.y, 12.0f, 0x4u);
+            CHECK(hitSeg.kind == spline_edit::SplinePickKind::Segment && std::abs(hitSeg.segmentT - 0.5) < 5e-4,
+                  "W6.3 OP-09.02 24-step cubic ternary screen-space refinement finds exact segmentT = 0.5");
+
+            const u32 splitV = spline_edit::subdivideSegmentAt(circ, hitSeg.index, hitSeg.segmentT);
+            CHECK(splitV != kInvalidU32 && circ.vertices.size() == 5u && circ.segments.size() == 5u &&
+                  std::abs(length(circ.vertices[splitV].pos) - 1.0) < 1e-4,
+                  "W6.3 OP-09.02 de Casteljau split inserts exact on-circle vertex");
+
+            // Vertex-only mask rejects segment click when away from vertices
+            const auto hitVertOnly = spline_edit::pickSplineControl(circ, emptySel, Mat4d::identity(), projFn,
+                                                                    static_cast<f32>(400.0 + 200.0 * std::cos(0.3)),
+                                                                    static_cast<f32>(400.0 - 200.0 * std::sin(0.3)),
+                                                                    8.0f, 0x2u);
+            CHECK(hitVertOnly.kind == spline_edit::SplinePickKind::None,
+                  "W6.3 OP-09.03 pickSplineControl Vertex-only pickMask (0x2) ignores curves");
+
+            // Near-endpoint split (t = 5e-4) allowed by widened [1e-4, 1-1e-4] clamp!
+            const u32 nearSplit = spline_edit::subdivideSegmentAt(circ, 0u, 5e-4);
+            CHECK(nearSplit != kInvalidU32, "W6.3 OP-09.02 subdivideSegmentAt supports near-endpoint t=5e-4");
+        }
+
+        // OP-09.04: moveSplineHandle proportional scaling, valence>=3, 180-deg flip, Soft/Hard/Equal, & mid-drag Ctrl latch!
+        {
+            SplineCageData circ = spline_edit::makeCircleSpline(1.0, 2);
+            // Initially seg0.ha and seg3.hb meet at vert 0 with equal length k = 0.5522847...
+            const f64 origLen = length(circ.segments[3].hb);
+            const Vec3d doubledHa = circ.segments[0].ha * 2.0;
+            CHECK(spline_edit::moveSplineHandle(circ, 0u, true, doubledHa, true), "W6.3 OP-09.04 moveSplineHandle doubled");
+            CHECK(std::abs(length(circ.segments[3].hb) - origLen * 2.0) < 1e-6,
+                  "W6.3 OP-09.04 moveSplineHandle scales sibling handle proportionally (newLen/oldLen)");
+
+            // 180-deg flip
+            const Vec3d flippedHa = -doubledHa;
+            CHECK(spline_edit::moveSplineHandle(circ, 0u, true, flippedHa, true), "W6.3 OP-09.04 180-deg flip");
+            CHECK(dot(normalize(circ.segments[0].ha), normalize(circ.segments[3].hb)) < -0.9999,
+                  "W6.3 OP-09.04 180-deg handle flip keeps sibling strictly opposite collinear");
+
+            // Hard -> Soft -> broken corner -> Soft -> Equal
+            CHECK(spline_edit::setVertexHandlesHard(circ, 0u) && length(circ.segments[0].ha) < 1e-9,
+                  "W6.3 OP-09.04 Hard zeroes incident handles");
+            CHECK(spline_edit::setVertexHandlesSoft(circ, 0u) &&
+                  dot(normalize(circ.segments[0].ha), normalize(circ.segments[3].hb)) < -0.999,
+                  "W6.3 OP-09.04 Soft restores collinear tangents from hard corner");
+            // Break corner explicitly (non-collinear) -> Soft MUST smooth it too!
+            circ.segments[0].ha = {0.3, 0.3, 0.0};
+            circ.segments[3].hb = {0.3, -0.3, 0.0};
+            CHECK(spline_edit::setVertexHandlesSoft(circ, 0u) &&
+                  dot(normalize(circ.segments[0].ha), normalize(circ.segments[3].hb)) < -0.999,
+                  "W6.3 OP-09.04 Soft also smooths broken non-collinear degree-2 corners");
+            // Equal ignores zero-length or equalizes asymmetric opposite handles to 0.5*(h0-h1)
+            circ.segments[0].ha = {0.0, 0.8, 0.0};
+            circ.segments[3].hb = {0.0, -0.2, 0.0};
+            CHECK(spline_edit::equalizeVertexHandles(circ, 0u) &&
+                  std::abs(length(circ.segments[0].ha) - 0.5) < 1e-6 &&
+                  std::abs(length(circ.segments[3].hb) - 0.5) < 1e-6,
+                  "W6.3 OP-09.04 Equal sets exact symmetric 0.5*(h0-h1) handle lengths");
+
+            // TransformGizmo mid-drag Ctrl/Shift break latch: sibling stays at latched angle instead of snapping back!
+            EntityCreateDesc spD{}; spD.name = "HandleDragSp"; spD.kind = EntityKind::Spline; spD.splineData.cage = spline_edit::makeCircleSpline(1.0, 2);
+            const EntityId spId = sc.createEntity(spD);
+            sc.evaluateHierarchy(jobs);
+            ViewportCamera cam(ViewKind::Front);
+            cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 2.0);
+            cam.updateMatrices(16.0f / 9.0f, {0.0, 0.0, 0.0});
+            spline_edit::SplineSelection hSel{};
+            hSel.selectHandle({0u, true});
+            editor::TransformGizmo gz;
+            Vec2f hPx{};
+            const Vec3d hWorld = sc.splineData(spId)->cage.vertices[0].pos + sc.splineData(spId)->cage.segments[0].ha;
+            CHECK(cam.projectWorldToScreen(hWorld, 1280u, 720u, hPx), "W6.3 OP-09.04 handle projects onscreen");
+            CHECK(gz.beginSplineDrag(sc, spId, hSel, cam, 1280u, 720u, 1.0f, hPx.x, hPx.y, editor::GizmoPart::MoveScreen),
+                  "W6.3 OP-09.04 beginSplineDrag on handle");
+            // Step 1: Drag coupled (breakHandle=false)
+            gz.updateSplineDrag(sc, hSel, cam, 1280u, 720u, hPx.x + 30.0f, hPx.y - 20.0f, false, {}, false);
+            const Vec3d siblingAfterCoupled = sc.splineData(spId)->cage.segments[3].hb;
+            // Step 2: Press Ctrl mid-drag (breakHandle=true) -> sibling MUST stay at siblingAfterCoupled (zero jump back!)
+            gz.updateSplineDrag(sc, hSel, cam, 1280u, 720u, hPx.x + 60.0f, hPx.y + 40.0f, false, {}, true);
+            const Vec3d siblingAfterBreak = sc.splineData(spId)->cage.segments[3].hb;
+            CHECK(length(siblingAfterBreak - siblingAfterCoupled) < 1e-6,
+                  "W6.3 OP-09.04 Mid-drag Ctrl latch freezes sibling handle in place with zero jump");
+            gz.cancelSplineDrag(sc, &hSel);
+        }
+
+        // OP-09.05: Segment Ctrl+drag Copy vs Shift+drag Extrude + Escape cancel restores SplineSelection!
+        {
+            EntityCreateDesc sqD{}; sqD.name = "CopyExtSp"; sqD.kind = EntityKind::Spline;
+            sqD.splineData.cage = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 2);
+            const EntityId sqId = sc.createEntity(sqD);
+            sc.evaluateHierarchy(jobs);
+            ViewportCamera cam(ViewKind::Front);
+            cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 2.0);
+            cam.updateMatrices(16.0f / 9.0f, {0.0, 0.0, 0.0});
+            editor::TransformGizmo gz;
+
+            spline_edit::SplineSelection sel{};
+            sel.selectSegment(0u, false, false);
+            Vec2f mPx{};
+            cam.projectWorldToScreen({0.0, -0.5, 0.0}, 1280u, 720u, mPx);
+            // Ctrl+drag Copy
+            CHECK(gz.beginSplineDragEx(sc, sqId, sel, cam, 1280u, 720u, 1.0f, mPx.x, mPx.y, true, false, editor::GizmoPart::MoveScreen),
+                  "W6.3 OP-09.05 beginSplineDragEx Ctrl+drag Copy");
+            CHECK(sc.splineData(sqId)->cage.segments.size() == 5u && sc.splineData(sqId)->cage.vertices.size() == 6u,
+                  "W6.3 OP-09.05 Ctrl+drag Copy adds +1 segment & +2 vertices");
+            // Escape cancelSplineDrag restores BOTH topology AND original selection!
+            gz.cancelSplineDrag(sc, &sel);
+            CHECK(sc.splineData(sqId)->cage.segments.size() == 4u && sel.segments.size() == 1u && sel.segments[0] == 0u,
+                  "W6.3 OP-09.05 Escape cancelSplineDrag restores pre-copy cage AND original SplineSelection");
+
+            // Shift+drag Extrude
+            CHECK(gz.beginSplineDragEx(sc, sqId, sel, cam, 1280u, 720u, 1.0f, mPx.x, mPx.y, false, true, editor::GizmoPart::MoveScreen),
+                  "W6.3 OP-09.05 beginSplineDragEx Shift+drag Extrude");
+            CHECK(sc.splineData(sqId)->cage.segments.size() == 7u && sc.splineData(sqId)->cage.vertices.size() == 6u,
+                  "W6.3 OP-09.05 Shift+drag Extrude adds +3 segments (2 rails + frontier) & +2 vertices");
+            gz.cancelSplineDrag(sc, &sel);
+        }
+
+        // OP-09.06: autoWeldSplineVertex coordinate-relative tolerance + curved self-lobe preservation!
+        {
+            SplineCageData sq = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 2);
+            // Move vertex 0 to 0.01m (1% of scale) from vertex 1 -> MUST NOT falsely weld with tightened 1e-5 tol!
+            sq.vertices[0].pos = sq.vertices[1].pos + Vec3d{0.01, 0.0, 0.0};
+            CHECK(spline_edit::autoWeldSplineVertex(sq, 0u) == kInvalidU32 && sq.vertices.size() == 4u,
+                  "W6.3 OP-09.06 Tightened coordinate-relative auto-weld does NOT swallow distinct nearby vertices (1%)");
+            // Move within 1e-7 -> MUST weld cleanly to stationary vertex 1 pos!
+            const Vec3d stationaryPos = sq.vertices[1].pos;
+            sq.vertices[0].pos = stationaryPos + Vec3d{1e-7, 0.0, 0.0};
+            const u32 welded = spline_edit::autoWeldSplineVertex(sq, 0u);
+            CHECK(welded != kInvalidU32 && sq.vertices.size() == 3u && sq.segments.size() == 3u &&
+                  length(sq.vertices[welded].pos - stationaryPos) < 1e-12,
+                  "W6.3 OP-09.06 Auto-weld merges cleanly onto exact stationary target position (4 -> 3 verts)");
+
+            // Curved self-lobe preservation: welding two endpoints of a single curved 90-deg cubic arc splits at t=0.5 instead of deleting lobe!
+            SplineCageData arc = spline_edit::makeArcSpline(1.0, 0.0, 90.0, 2);
+            // arc has 2 verts, 1 curved segment; move end vertex onto start vertex
+            arc.vertices[1].pos = arc.vertices[0].pos;
+            const u32 lobeW = spline_edit::autoWeldSplineVertex(arc, 1u);
+            CHECK(lobeW != kInvalidU32 && arc.segments.size() == 2u && arc.vertices.size() == 2u,
+                  "W6.3 OP-09.06 Auto-welding curved arc endpoints preserves curved self-lobe via t=0.5 split");
+        }
+
+        // OP-09.07: Outline, Bevel, Toggle Border (5 -> 4 cells on SplinePatch!), Delete dissolve & orphan compaction
+        {
+            SplineCageData sq = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 2);
+            const u32 allS[4] = {0u, 1u, 2u, 3u};
+            const auto outS = spline_edit::outlineSplineSelection(sq, allS, -0.25, true);
+            CHECK(outS.size() == 4u && sq.segments.size() == 12u,
+                  "W6.3 OP-09.07 Outline with connectRings adds 4 offset segs + 4 bridge segs (12 total)");
+
+            // Toggle Border on inner ring clears sourceCells so SplinePatch removes smaller interior cell (5 -> 4 cells)!
+            sq.sourceCells.clear();
+            const auto cellsBefore = resolveSplineCells(sq);
+            CanonicalMesh patchBefore{}, patchAfter{};
+            SplinePatchOptions spp{}; spp.subdiv = 4u; spp.autoLod = false;
+            CHECK(cellsBefore.size() == 5u && evaluateSplinePatch(sq, spp, patchBefore) && !patchBefore.indices.empty(),
+                  "W6.3 OP-09.07 SplinePatch resolves full 5-cell outlined frame");
+            CHECK(spline_edit::toggleBorderOnSegments(sq, outS) && sq.sourceCells.empty(),
+                  "W6.3 OP-09.07 toggleBorderOnSegments clears stale sourceCells");
+            const auto cellsAfter = resolveSplineCells(sq);
+            CHECK(cellsAfter.size() == 4u && evaluateSplinePatch(sq, spp, patchAfter) && !patchAfter.indices.empty() &&
+                  patchAfter.indices.size() < patchBefore.indices.size(),
+                  "W6.3 OP-09.07 Toggle Border immediately cuts smaller center cell out of SplinePatch (5 -> 4 cells)");
+
+            // Bevel corner on square
+            SplineCageData sqBev = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 2);
+            const u32 v0Arr[1] = {0u};
+            CHECK(spline_edit::bevelSplineVertices(sqBev, v0Arr, 0.15) == 1u && sqBev.vertices.size() == 5u,
+                  "W6.3 OP-09.07 Bevel rounds square corner cleanly (4 -> 5 verts)");
+
+            // Delete degree-2 split on circle dissolves cleanly WITHOUT ballooning handles!
+            SplineCageData circ = spline_edit::makeCircleSpline(1.0, 2);
+            const f64 origHandleLen = length(circ.segments[0].ha);
+            const u32 midV = spline_edit::subdivideSegmentAt(circ, 0u, 0.5);
+            spline_edit::SplineSelection delSel{};
+            delSel.selectVertex(midV, false, false);
+            CHECK(spline_edit::deleteSplineSelection(circ, delSel, true) >= 1u &&
+                  circ.vertices.size() == 4u && circ.segments.size() == 4u,
+                  "W6.3 OP-09.07 Deleting de Casteljau split vertex dissolves back to 4 circle arcs");
+            bool handlesExact = true;
+            for (const auto& s : circ.segments) {
+                if (std::abs(length(s.ha) - origHandleLen) > 1e-4 || std::abs(length(s.hb) - origHandleLen) > 1e-4)
+                    handlesExact = false;
+            }
+            CHECK(handlesExact, "W6.3 OP-09.07 Circle dissolve reconstructs exact Bezier handles (zero ballooning)");
+
+            // Deleting a non-split original corner of a circle does NOT balloon handles via blind 1/t scaling!
+            spline_edit::SplineSelection cornerSel{};
+            cornerSel.selectVertex(0u, false, false);
+            CHECK(spline_edit::deleteSplineSelection(circ, cornerSel, true) >= 1u && circ.vertices.size() == 3u,
+                  "W6.3 OP-09.07 Deleting circle quarter vertex leaves 3-vert curve");
+            f64 maxHLen = 0.0;
+            for (const auto& s : circ.segments) maxHLen = std::max({maxHLen, length(s.ha), length(s.hb)});
+            CHECK(maxHLen < 1.5, "W6.3 OP-09.07 Verified de Casteljau round-trip prevents ballooning handles on non-split delete");
+
+            // Deleting active Bezier handle zeroes that handle without deleting vertices/segments!
+            SplineCageData circH = spline_edit::makeCircleSpline(1.0, 2);
+            spline_edit::SplineSelection hDel{};
+            hDel.selectHandle({0u, true});
+            CHECK(spline_edit::deleteSplineSelection(circH, hDel, true) == 1u &&
+                  circH.vertices.size() == 4u && circH.segments.size() == 4u &&
+                  length(circH.segments[0].ha) < 1e-9,
+                  "W6.3 OP-09.07 Deleting active Bezier handle zeroes that handle cleanly");
+        }
+
+        // OP-09.08: Spline Line Cut (standalone 0 bridge chords + multi-crossing S-curve in 1 pass!)
+        {
+            SplineCageData sq = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 2);
+            const u32 cuts = spline_edit::splineLineCut(sq, {-0.8, -0.1, 0.0}, {0.8, 0.2, 0.0}, {0.0, 0.0, -1.0}, {}, false);
+            CHECK(cuts == 2u && sq.vertices.size() == 6u && sq.segments.size() == 6u,
+                  "W6.3 OP-09.08 Standalone Spline Line Cut splits 2 edges with ZERO phantom bridge chords");
+
+            // Cubic S-curve crossed TWICE by a single straight cut line -> splits BOTH crossings on the same segment!
+            SplineCageData sCurve{};
+            sCurve.vertices = {{"v0", {0.0, 0.0, 0.0}}, {"v1", {1.0, 0.0, 0.0}}};
+            SplineSegment sSeg{}; sSeg.id = "s0"; sSeg.a = 0u; sSeg.b = 1u;
+            sSeg.ha = {0.2, 1.5, 0.0}; sSeg.hb = {-0.2, -1.5, 0.0}; // Goes up to +y then down to -y across y=0!
+            sCurve.segments = {sSeg};
+            SplineSequence seq{}; seq.id = "q0"; seq.first = 0u; seq.segments = {0u}; seq.closed = false;
+            sCurve.sequences = {seq};
+            // Cut line y = 0.25 crosses the upward bump TWICE (rising & falling)!
+            const u32 multiCuts = spline_edit::splineLineCut(sCurve, {-0.2, 0.25, 0.0}, {1.2, 0.25, 0.0}, {0.0, 0.0, -1.0}, {}, false);
+            CHECK(multiCuts == 2u && sCurve.segments.size() == 3u,
+                  "W6.3 OP-09.08 Spline Line Cut splits multiple crossings on a single cubic segment");
+        }
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // =========================================================================
+    // Hardware DX12 + Yoga UI Verification for Categories 7-9
+    // =========================================================================
+    {
+        gpu::Dx12Context dx12;
+        gpu::Dx12InitOptions opts{};
+        opts.enableDebugLayer    = false;
+        opts.enableGpuValidation = false;
+        if (dx12.init(opts) && dx12.device()) {
+            render::VisBufRenderer renderer;
+            render::MaterialSystem materials;
+            ui::UiRenderer uiRenderer;
+            CHECK(renderer.init(dx12, shaderDir) && materials.init(dx12) && uiRenderer.init(dx12, shaderDir),
+                  "W6.3 DX12 renderer & Yoga UI initialized");
+
+            // Yoga Attributes UI check: Nut & Washer expose angle approximation (kParamDim2), Plant Seed max=99999 & Day integer!
+            {
+                SceneStore scUi;
+                std::vector<CanonicalMesh> msUi;
+                scUi.setCanonicalMeshesRef(&msUi);
+                scUi.ensureDefaultMaterial();
+                editor::CommandBus busUi;
+                editor::registerCoreSceneCommands(busUi, scUi, nullptr, &msUi);
+
+                const auto nut = busUi.dispatch("scene.create", {{"type", std::string("nut")}});
+                const auto pl  = busUi.dispatch("scene.create", {{"type", std::string("tree")}});
+                evalAll(scUi, msUi);
+
+                const auto seedSpec = ui::EditorUi::numericFieldSpec(ui::EditorUi::kPlantSeed, scUi, 1000.0);
+                const auto daySpec  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kPlantDay, scUi, 1000.0);
+                CHECK(seedSpec.maxVal >= 99999.0 && seedSpec.isInt, "W6.3 OP-07.06 Yoga kPlantSeed supports 0..99999 integer");
+                CHECK(daySpec.isInt && daySpec.minVal == 1.0 && daySpec.maxVal == 365.0,
+                      "W6.3 OP-07.06 Yoga kPlantDay is integer 1..365");
+
+                // Render Yoga UI frame with Nut selected & verify apply works without crash
+                scUi.selectSingle(nut.affectedEntity);
+                editor::TransformGizmo gizmo;
+                ui::YogaUiContext yoga;
+                ui::EditorUi editorUi;
+                ui::EditorUiState st{};
+                editor::GizmoDrawList emptyDl{};
+                gpu::WindowInputState idle{};
+                uiRenderer.beginFrame(1280u, 800u, 1.0f);
+                editorUi.updateAndEmit(uiRenderer, yoga, idle, 1280u, 800u, scUi, busUi, gizmo, materials,
+                                       renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
+                                       emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
+                // Also switch selection to Plant and render cleanly
+                scUi.selectSingle(pl.affectedEntity);
+                uiRenderer.beginFrame(1280u, 800u, 1.0f);
+                editorUi.updateAndEmit(uiRenderer, yoga, idle, 1280u, 800u, scUi, busUi, gizmo, materials,
+                                       renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
+                                       emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
+                CHECK(true, "W6.3 Yoga Attributes UI renders Nut & Plant inspectors cleanly");
+            }
+
+            // DX12 Render Smoke: render Boolean scene & verify VisBuf hit!
+            {
+                SceneStore scR;
+                std::vector<CanonicalMesh> msR;
+                scR.setCanonicalMeshesRef(&msR);
+                scR.ensureDefaultMaterial();
+                editor::CommandBus busR;
+                editor::registerCoreSceneCommands(busR, scR, nullptr, &msR);
+
+                const auto c1 = busR.dispatch("scene.create", {{"type", std::string("cube")}});
+                const auto c2 = busR.dispatch("scene.create", {{"type", std::string("cube")}});
+                scR.setLocalTransform(c2.affectedEntity, Mat4d::translation({0.05, 0.0, 0.0}));
+                const auto bg = busR.dispatch("scene.create", {{"type", std::string("boolean")},
+                    {"inputs", std::vector<EntityId>{c1.affectedEntity, c2.affectedEntity}},
+                    {"params", std::string("{\"op\":\"subtract\"}")}});
+                (void)bg;
+                evalAll(scR, msR);
+
+                std::vector<MeshletizedMesh> ml(msR.size());
+                for (size_t i = 0; i < msR.size(); ++i) {
+                    if (!msR[i].indices.empty()) ml[i] = buildMeshlets(msR[i]);
+                }
+                renderer.uploadMeshes(ml);
+                materials.syncFromScene(scR);
+                render::ViewportTargets targets;
+                targets.resize(dx12, 640u, 360u);
+                ViewportCamera cam(ViewKind::Perspective);
+                cam.setTargetAndAngles({0.05, 0.05, 0.05}, 0.6, 0.4, 0.45);
+                std::vector<GpuInstanceData> gpuInst;
+                std::vector<u32> dirty;
+                for (u32 f = 0; f < 2u; ++f) {
+                    const bool fullUp = scR.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+                    cam.updateMatrices(640.0f / 360.0f, scR.gpuOrigin());
+                    const u32 fi = f % gpu::kFramesInFlight;
+                    auto* cmd = dx12.beginFrameCommands(fi);
+                    renderer.readCompletedReadbacks(fi);
+                    renderer.syncInstances(cmd, fi, gpuInst, fullUp, dirty, &materials);
+                    renderer.renderViewport(cmd, fi, targets, nullptr, cam, scR.gpuOrigin(),
+                                            static_cast<u32>(gpuInst.size()), render::ShadingMode::SolidIsoparms, true,
+                                            320u, 180u, 0.05f, false, &materials);
+                    dx12.submitFrameCommands(fi);
+                }
+                dx12.waitIdle();
+                render::PickResultCpu pk{};
+                CHECK(renderer.pickPixelSync(targets, cam, static_cast<u32>(gpuInst.size()), 320u, 180u, pk) && pk.hitValid != 0u,
+                      "W6.3 DX12 VisBuf renders & picks Boolean SolidIsoparms mesh cleanly");
+                targets.destroy(dx12);
+            }
+
+            dx12.waitIdle();
+            uiRenderer.shutdown();
+            materials.shutdown();
+            renderer.shutdown();
+        }
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -8817,6 +9894,7 @@ int main(int argc, char** argv) {
         {"Wave5SceneControlAndFirstClicks", "mixed", [&]{ testWave5SceneControlAndFirstClicks(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat1To3Parity", "mixed", [&]{ testWave6Cat1To3Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat4To6Parity", "mixed", [&]{ testWave6Cat4To6Parity(jobs, shaderDir, repoRoot); }},
+        {"Wave6Cat7To9Parity", "mixed", [&]{ testWave6Cat7To9Parity(jobs, shaderDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

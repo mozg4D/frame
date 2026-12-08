@@ -658,6 +658,16 @@ void EditorUi::openViewportContextMenu(f32 mouseX,
                 bool hs = false, ev = false, az = false;
                 vertexTangentStats(vi, hs, ev, az);
                 if (!ev) { allSoft = false; break; }
+                // Also treat broken (non-collinear) degree-2 corners as needing "Soft"
+                std::vector<Vec3d> incH;
+                for (const auto& seg : cage.segments) {
+                    if (seg.a == vi) incH.push_back(seg.ha);
+                    if (seg.b == vi) incH.push_back(seg.hb);
+                }
+                if (incH.size() == 2 && dot(normalize(incH[0]), normalize(incH[1])) > -0.999) {
+                    allSoft = false;
+                    break;
+                }
             }
             for (u32 vi : tangentVerts) {
                 bool hs = false, ev = false, az = false;
@@ -1704,8 +1714,8 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
     } else if (fieldId >= kPlantSeed && fieldId <= kPlantDensity) {
         if (const plants::PlantParams* pp = scene.plantParams(sel)) {
             plants::PlantParams next = *pp;
-            if (fieldId == kPlantSeed)         next.seed      = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 999999l));
-            else if (fieldId == kPlantDay)     next.dayOfYear = std::clamp(newValue, 1.0, 365.0);
+            if (fieldId == kPlantSeed)         next.seed      = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 99999l));
+            else if (fieldId == kPlantDay)     next.dayOfYear = std::round(std::clamp(newValue, 1.0, 365.0));
             else if (fieldId == kPlantGrowth)  next.growth    = std::clamp(newValue, 0.0, 100.0);
             else                               next.density   = std::clamp(newValue, 0.0, 100.0);
             scene.setPlantParams(sel, next, recordUndo);
@@ -1865,6 +1875,8 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
             } else if (next.shape == SplineShapeType::Bolt) {
                 if (fieldId == kParamDim1)      next.boltLength = v;
                 else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+            } else if (next.shape == SplineShapeType::Nut || next.shape == SplineShapeType::Washer) {
+                next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
             } else if (next.shape == SplineShapeType::Sphere) {
                 if (fieldId == kParamDim1)      next.diameter = v;
                 else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
@@ -1977,8 +1989,8 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kUniteRes:      spec.isInt = true; spec.minVal = 8.0; spec.maxVal = 2048.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kUniteSmooth:   spec.minVal = 0.0; spec.maxVal = 100.0 * us; spec.prec = 6; return spec;
     case kUniteOpt:      spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kPlantSeed:     spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 999999.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kPlantDay:      spec.minVal = 1.0; spec.maxVal = 365.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kPlantSeed:     spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 99999.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kPlantDay:      spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 365.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kPlantGrowth:
     case kPlantDensity:  spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kCurvSmooth:    spec.minVal = 0.0; spec.maxVal = 1e4 * us; spec.stepFixed = 1.0; spec.prec = 2; return spec;
@@ -2015,7 +2027,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
             if (const auto* pd = scene.paramSolidDesc(sel)) {
                 const bool isApprox =
                     (pd->shape == SplineShapeType::Sphere && fid == kParamDim2) ||
-                    (pd->shape == SplineShapeType::Bolt && fid == kParamDim2) ||
+                    ((pd->shape == SplineShapeType::Bolt || pd->shape == SplineShapeType::Nut || pd->shape == SplineShapeType::Washer) && fid == kParamDim2) ||
                     (pd->shape == SplineShapeType::Tube && fid == kParamDim4) ||
                     (pd->shape == SplineShapeType::Capsule && fid == kParamDim4) ||
                     (pd->shape != SplineShapeType::Cube && pd->shape != SplineShapeType::Tube &&
@@ -4304,8 +4316,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 yoga.endBox();
                                 if (pd->shape == SplineShapeType::Bolt) {
                                     emitAttrNumRow("length",              kParamDim1, pd->boltLength * uSc, 1);
-                                    emitAttrNumRow("angle approximation", kParamDim2, pd->approxAngleDeg, 0);
                                 }
+                                emitAttrNumRow("angle approximation", kParamDim2, pd->approxAngleDeg, 0);
                             }
                         }
                     } else if (k == EntityKind::ParamSpline) {
@@ -7166,14 +7178,31 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const Guid128 srcGuid = scene.guids()[scene.toDense(browserDragEntity_)];
                     const EntityKind ok = scene.kinds()[scene.toDense(lastRefDropOwner_)];
                     if (ok == EntityKind::Cloner) {
-                        if (const auto* cp = scene.clonerParams(lastRefDropOwner_)) {
-                            ClonerParams next = *cp; next.targetGuid = srcGuid;
-                            scene.setClonerParams(lastRefDropOwner_, next, true);
+                        if (!scene.isAncestorOf(lastRefDropOwner_, browserDragEntity_) &&
+                            !scene.isAncestorOf(browserDragEntity_, lastRefDropOwner_)) {
+                            if (const auto* cp = scene.clonerParams(lastRefDropOwner_)) {
+                                ClonerParams next = *cp; next.targetGuid = srcGuid;
+                                scene.setClonerParams(lastRefDropOwner_, next, true);
+                            }
                         }
                     } else if (ok == EntityKind::Instance) {
-                        if (const auto* ip = scene.instanceParams(lastRefDropOwner_)) {
-                            InstanceParams next = *ip; next.sourceGuid = srcGuid; next.externalFile.clear();
-                            scene.setInstanceParams(lastRefDropOwner_, next, true);
+                        bool hasCycle = scene.isAncestorOf(lastRefDropOwner_, browserDragEntity_) ||
+                                        scene.isAncestorOf(browserDragEntity_, lastRefDropOwner_);
+                        if (!hasCycle) {
+                            std::unordered_set<u32> seen{lastRefDropOwner_.raw};
+                            EntityId curE = browserDragEntity_;
+                            for (int hop = 0; hop < 32 && curE.isValid() && scene.isAlive(curE); ++hop) {
+                                if (!seen.insert(curE.raw).second) { hasCycle = true; break; }
+                                if (const auto* cip = scene.instanceParams(curE); cip && cip->sourceGuid.isValid()) {
+                                    curE = scene.findByGuid(cip->sourceGuid);
+                                } else break;
+                            }
+                        }
+                        if (!hasCycle) {
+                            if (const auto* ip = scene.instanceParams(lastRefDropOwner_)) {
+                                InstanceParams next = *ip; next.sourceGuid = srcGuid; next.externalFile.clear();
+                                scene.setInstanceParams(lastRefDropOwner_, next, true);
+                            }
                         }
                     } else if (ok == EntityKind::Target) {
                         if (const auto* tp = scene.targetParams(lastRefDropOwner_)) {
@@ -8390,8 +8419,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         else if (actClicked == kActStockHumanStand) next.pose   = "stand";
                         else if (actClicked == kActStockHumanSit)   next.pose   = "sit";
                         else if (actClicked == kActStockHumanWalk)  next.pose   = "walk";
-                        scene.setStockAssetParams(sel, next, true);
-                        hostEvent = EditorHostEvent::ReloadStockAsset;
+                        if (next.preset != sap->preset || next.pose != sap->pose) {
+                            pendingStockBefore_    = *sap;
+                            hasPendingStockBefore_ = true;
+                            scene.setStockAssetParams(sel, next, false);
+                            hostEvent = EditorHostEvent::ReloadStockAsset;
+                        }
                     }
                 } else if (actClicked == kActLatAxisX || actClicked == kActLatAxisY || actClicked == kActLatAxisZ) {
                     if (const auto* lp = scene.latheParams(sel)) {
@@ -8466,11 +8499,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 } else if (actClicked >= kActPlantPresetBase && actClicked < kActPlantPresetBase + 16u) {
                     const auto preset = static_cast<plants::PlantPreset>(actClicked - kActPlantPresetBase);
                     plants::PlantParams next = plants::defaultPlantParams(preset, 0.001);
+                    std::string oldDefName;
                     if (const auto* old = scene.plantParams(sel)) {
-                        next.seed      = old->seed;
-                        next.growth    = old->growth;
-                        next.dayOfYear = old->dayOfYear;
-                        next.density   = old->density;
+                        oldDefName          = plants::plantPresetDisplayName(old->preset);
+                        next.seed           = old->seed;
+                        next.growth         = old->growth;
+                        next.dayOfYear      = old->dayOfYear;
+                        next.density        = old->density;
+                        next.twigThickness  = old->twigThickness;
+                        next.creaseAngleDeg = old->creaseAngleDeg;
+                    }
+                    const std::string curName = scene.names()[scene.toDense(sel)];
+                    const std::string newDefName = plants::plantPresetDisplayName(preset);
+                    if (!oldDefName.empty() && curName == oldDefName && newDefName != oldDefName) {
+                        scene.setName(sel, newDefName);
                     }
                     scene.setPlantParams(sel, next, true);
                 } else if (actClicked == kActCurvModeBend || actClicked == kActCurvModeGauss || actClicked == kActCurvRetopoTog) {

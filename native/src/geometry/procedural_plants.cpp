@@ -2213,12 +2213,18 @@ bool generateProceduralPlant(const PlantParams& params,
     outMesh.creaseAngleDeg = std::clamp(params.creaseAngleDeg, 0.0f, 180.0f);
     outMesh.hasAuthoredUv = true;
 
-    if (barkMaterialId != kInvalidU32 || foliageMaterialId != kInvalidU32) {
+    if (barkMaterialId != kInvalidU32 && foliageMaterialId != kInvalidU32) {
         outMesh.materialPalette = {barkMaterialId, foliageMaterialId};
         outMesh.triMaterialIds.resize(triMatSlot.size());
         for (size_t i = 0; i < triMatSlot.size(); ++i) {
             outMesh.triMaterialIds[i] = static_cast<u16>(triMatSlot[i] + 1u);
         }
+    } else if (foliageMaterialId != kInvalidU32) {
+        outMesh.materialPalette = {foliageMaterialId};
+        outMesh.triMaterialIds.assign(triMatSlot.size(), 1u);
+    } else if (barkMaterialId != kInvalidU32) {
+        outMesh.materialPalette = {barkMaterialId};
+        outMesh.triMaterialIds.assign(triMatSlot.size(), 1u);
     }
 
     outMesh.computeCreaseNormals(cornerUvs);
