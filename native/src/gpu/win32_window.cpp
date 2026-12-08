@@ -328,6 +328,54 @@ void Win32Window::setTitle(const std::wstring& title) {
     if (hwnd_) SetWindowTextW(hwnd_, title.c_str());
 }
 
+bool Win32Window::clientScreenOrigin(i32& outX, i32& outY) const {
+    outX = 0;
+    outY = 0;
+    if (!hwnd_) return false;
+    POINT pt{0, 0};
+    if (!ClientToScreen(hwnd_, &pt)) return false;
+    outX = static_cast<i32>(pt.x);
+    outY = static_cast<i32>(pt.y);
+    return true;
+}
+
+bool Win32Window::setFullscreen(bool enabled) {
+    if (!hwnd_) return false;
+    if (fullscreen_ == enabled) return true;
+    if (enabled) {
+        savedStyle_          = static_cast<DWORD>(GetWindowLongW(hwnd_, GWL_STYLE));
+        savedExStyle_        = static_cast<DWORD>(GetWindowLongW(hwnd_, GWL_EXSTYLE));
+        savedPlacement_.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(hwnd_, &savedPlacement_);
+
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+
+        const DWORD fsStyle = (savedStyle_ & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) | WS_POPUP;
+        SetWindowLongW(hwnd_, GWL_STYLE, static_cast<LONG>(fsStyle));
+        SetWindowLongW(hwnd_, GWL_EXSTYLE, static_cast<LONG>(savedExStyle_ & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE)));
+        SetWindowPos(hwnd_, HWND_TOP,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        fullscreen_ = true;
+    } else {
+        SetWindowLongW(hwnd_, GWL_STYLE, static_cast<LONG>(savedStyle_ ? savedStyle_ : WS_OVERLAPPEDWINDOW));
+        SetWindowLongW(hwnd_, GWL_EXSTYLE, static_cast<LONG>(savedExStyle_));
+        if (savedPlacement_.length == sizeof(WINDOWPLACEMENT)) {
+            SetWindowPlacement(hwnd_, &savedPlacement_);
+        }
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        fullscreen_ = false;
+    }
+    if (onGeometryChanged_) onGeometryChanged_();
+    return true;
+}
+
 void Win32Window::syncMouseHoverState() {
     if (!hwnd_ || closed_ || pointerLocked_ || input_.leftDown || input_.rightDown || input_.middleDown || input_.touchActive) {
         return;
@@ -616,7 +664,20 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         pendingWidth_  = LOWORD(lp);
         pendingHeight_ = HIWORD(lp);
         pendingResize_ = true;
+        if (onGeometryChanged_) onGeometryChanged_();
         return 0;
+    }
+
+    case WM_MOVE:
+    case WM_SHOWWINDOW: {
+        if (onGeometryChanged_) onGeometryChanged_();
+        return DefWindowProcW(hwnd_, msg, wp, lp);
+    }
+
+    case WM_WINDOWPOSCHANGED: {
+        const LRESULT res = DefWindowProcW(hwnd_, msg, wp, lp);
+        if (onGeometryChanged_) onGeometryChanged_();
+        return res;
     }
 
     case WM_DPICHANGED: {
@@ -627,6 +688,7 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
                      suggested->left, suggested->top,
                      suggested->right - suggested->left, suggested->bottom - suggested->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
+        if (onGeometryChanged_) onGeometryChanged_();
         return 0;
     }
 

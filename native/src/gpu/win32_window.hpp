@@ -7,6 +7,7 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -131,6 +132,15 @@ public:
 
     void setTitle(const std::wstring& title);
 
+    // Borderless monitor fullscreen toggle (matches HTML document.documentElement.requestFullscreen)
+    bool setFullscreen(bool enabled);
+    bool toggleFullscreen() { return setFullscreen(!fullscreen_); }
+    bool isFullscreen() const { return fullscreen_; }
+    bool isIconic() const { return hwnd_ != nullptr && IsIconic(hwnd_) != FALSE; }
+    bool isVisible() const { return hwnd_ != nullptr && IsWindowVisible(hwnd_) != FALSE; }
+    bool clientScreenOrigin(i32& outX, i32& outY) const;
+    void setGeometryCallback(std::function<void()> cb) { onGeometryChanged_ = std::move(cb); }
+
     // Reconciles mouseInside against actual OS cursor/window-under-cursor so hover clears reliably on exit/occlusion
     void syncMouseHoverState();
 
@@ -205,6 +215,12 @@ private:
 
     WindowInputState input_{};
     CursorKind       cursorKind_ = CursorKind::Arrow;
+
+    bool                  fullscreen_      = false;
+    DWORD                 savedStyle_      = 0;
+    DWORD                 savedExStyle_    = 0;
+    WINDOWPLACEMENT       savedPlacement_{};
+    std::function<void()> onGeometryChanged_;
 };
 
 } // namespace frame::gpu

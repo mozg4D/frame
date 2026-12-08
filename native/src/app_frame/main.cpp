@@ -6097,6 +6097,31 @@ int main(int argc, char** argv) {
     const bool isHeadlessAiMode = aiPipeMode || (!aiScriptPath.empty() && aiExitAfterRun);
     bool headlessUvWindowOpen   = false;
     ui::SceneControlHost sceneControlHost;
+    f32 scEffUiScale = mainWin.dpiScale();
+    auto syncSceneControlViewportMetrics = [&]() {
+        if (!sceneControlHost.isCompiledWithWebView2()) return;
+        ui::HostViewportMetrics m{};
+        mainWin.clientScreenOrigin(m.clientScreenX, m.clientScreenY);
+        const u32 mw = mainWin.width();
+        const u32 mh = mainWin.height();
+        const Vec4f vp = editorUi.viewportRectPx(mw, mh, scEffUiScale, hideUi);
+        m.vpX        = vp.x;
+        m.vpY        = vp.y;
+        m.vpW        = std::max(1.0f, vp.z - vp.x);
+        m.vpH        = std::max(1.0f, vp.w - vp.y);
+        m.dpiScale   = mainWin.dpiScale();
+        m.visible    = mainWin.isVisible();
+        m.minimized  = mainWin.isIconic() || mw == 0u || mh == 0u;
+        m.fullscreen = mainWin.isFullscreen();
+        sceneControlHost.updateViewportMetrics(m);
+    };
+    mainWin.setGeometryCallback(syncSceneControlViewportMetrics);
+    sceneControlHost.setFullscreenHandler([&](std::optional<bool> desired) -> bool {
+        if (desired.has_value()) mainWin.setFullscreen(*desired);
+        syncSceneControlViewportMetrics();
+        return mainWin.isFullscreen();
+    });
+    syncSceneControlViewportMetrics();
     u64 sceneDocToken    = 1ull;
     u64 lastScAuthorRev  = 0ull;
     u64 lastScStructRev  = 0ull;
@@ -6154,6 +6179,7 @@ int main(int argc, char** argv) {
         // Zero startup overhead: lazily boot hidden WebView2 ONLY if a .hash has start:"ready"
         if (!benchmarkMode && !isHeadlessAiMode && sceneControlHost.isCompiledWithWebView2() &&
             !sceneControlHost.isStarted() && ui::SceneControlHost::hasReadySceneControlProgram(scene)) {
+            syncSceneControlViewportMetrics();
             sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd());
         }
 
@@ -6179,6 +6205,7 @@ int main(int argc, char** argv) {
     };
     auto openOrFocusToolWindow = [&](ui::StandaloneToolKind kind) -> bool {
         if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
+            syncSceneControlViewportMetrics();
             const bool ok = sceneControlHost.open(mainWin.hwnd());
             if (ok) {
                 const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
@@ -6300,31 +6327,14 @@ int main(int argc, char** argv) {
                               "\"contexts\":[\"main\",\"named-worker\"],\"portableApi\":\"ctx.api.call / transform.setLiveBatch\"},"
                               "\"panel\":{\"available\":true,\"open\":" +
                               std::string(sceneControlHost.isWindowVisible() ? "true" : "false") +
-                              ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) + "},"
+                              ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) +
+                              ",\"register\":\"ctx.control.register(mount, {id, mode: \\\"auto\\\"|\\\"overlay\\\"|\\\"window\\\", anchor, x, y, right, bottom, width, height, zIndex, visible, title, resizable, background, defaultNavigation})\"},"
+                              "\"surfaces\":{\"available\":true,\"modes\":[\"auto\",\"overlay\",\"window\"],\"multipleOverlays\":true,\"multipleWindows\":true,\"fullscreen\":true,\"command\":\"programs.surfaces\"},"
                               "\"sourceExecution\":true}"};
             });
 
-        cmdBus.registerCommand({"programs.panel", "Open, focus, close, or inspect the standalone WebView2 Scene Control window",
-            {{"action", editor::ArgType::String, false}}},
-            [&](const editor::CommandArgs& args) -> editor::CommandResult {
-                const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
-                const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
-                if (act == "open" || act == "focus") {
-                    if (!openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl)) {
-                        return {false, "Failed to open WebView2 Scene Control window"};
-                    }
-                } else if (act == "close") {
-                    closeToolWindow(ui::StandaloneToolKind::SceneControl);
-                } else if (act != "inspect") {
-                    return {false, "Invalid Scene Control panel action: " + act};
-                }
-                return {true, "{\"available\":true,\"open\":" +
-                              std::string(sceneControlHost.isWindowVisible() ? "true" : "false") +
-                              ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) +
-                              ",\"runtimeReady\":" + std::string(sceneControlHost.isRuntimeReady() ? "true" : "false") + "}"};
-            });
-
         auto ensureLiveWebView2 = [&]() -> bool {
+            syncSceneControlViewportMetrics();
             if (!sceneControlHost.isStarted()) {
                 if (!sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd())) return false;
             }
@@ -6337,6 +6347,207 @@ int main(int argc, char** argv) {
             lastScDocToken  = effectiveDocToken;
             return true;
         };
+
+        auto appendValidatedSurfaceArgs = [&](const editor::CommandArgs& args,
+                                              std::ostringstream& oss,
+                                              bool& firstField,
+                                              bool& hasAnyPatch,
+                                              std::string& outErr) -> bool {
+            auto addKey = [&](const char* k) {
+                if (!firstField) oss << ",";
+                firstField = false;
+                oss << jsonStrEsc(k) << ":";
+            };
+            auto validMode = [](std::string_view m) { return m == "auto" || m == "overlay" || m == "window"; };
+            auto validAnchor = [](std::string_view a) {
+                return a == "top-left" || a == "top-center" || a == "top-right" ||
+                       a == "center-left" || a == "center" || a == "center-right" ||
+                       a == "bottom-left" || a == "bottom-center" || a == "bottom-right" ||
+                       a == "stretch";
+            };
+            if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode")) {
+                if (!validMode(*m)) { outErr = "mode must be auto, overlay or window"; return false; }
+                addKey("mode"); oss << jsonStrEsc(*m); hasAnyPatch = true;
+            }
+            if (const auto* a = editor::CommandBus::getArg<std::string>(args, "anchor")) {
+                if (!validAnchor(*a)) { outErr = "Invalid surface anchor: " + *a; return false; }
+                addKey("anchor"); oss << jsonStrEsc(*a); hasAnyPatch = true;
+            }
+            auto emitOptNum = [&](const char* key, bool positiveOnly) -> bool {
+                auto it = args.find(key);
+                if (it == args.end()) return true;
+                if (std::holds_alternative<std::monostate>(it->second)) {
+                    addKey(key); oss << "null"; hasAnyPatch = true; return true;
+                }
+                f64 val = 0.0;
+                if (const auto* d = std::get_if<f64>(&it->second)) val = *d;
+                else if (const auto* i = std::get_if<i64>(&it->second)) val = static_cast<f64>(*i);
+                else if (const auto* u = std::get_if<u32>(&it->second)) val = static_cast<f64>(*u);
+                else { outErr = std::string(key) + " must be a finite number"; return false; }
+                if (!std::isfinite(val) || (positiveOnly && val < 1.0)) {
+                    outErr = std::string(key) + (positiveOnly ? " must be >= 1" : " must be finite");
+                    return false;
+                }
+                addKey(key); oss << val; hasAnyPatch = true;
+                return true;
+            };
+            auto emitOptSize = [&](const char* key) -> bool {
+                auto it = args.find(key);
+                if (it == args.end()) return true;
+                if (std::holds_alternative<std::monostate>(it->second)) {
+                    addKey(key); oss << "\"auto\""; hasAnyPatch = true; return true;
+                }
+                if (const auto* s = std::get_if<std::string>(&it->second)) {
+                    if (*s != "auto") { outErr = std::string(key) + " must be \"auto\" or a positive finite number"; return false; }
+                    addKey(key); oss << "\"auto\""; hasAnyPatch = true; return true;
+                }
+                return emitOptNum(key, true);
+            };
+            if (!emitOptNum("x", false) || !emitOptNum("y", false) || !emitOptNum("right", false) || !emitOptNum("bottom", false)) return false;
+            if (!emitOptSize("width") || !emitOptSize("height")) return false;
+            if (!emitOptNum("minWidth", true) || !emitOptNum("minHeight", true) || !emitOptNum("maxWidth", true) || !emitOptNum("maxHeight", true)) return false;
+            if (auto it = args.find("zIndex"); it != args.end()) {
+                if (std::holds_alternative<std::monostate>(it->second)) {
+                    addKey("zIndex"); oss << "null"; hasAnyPatch = true;
+                } else {
+                    f64 val = 0.0;
+                    if (const auto* d = std::get_if<f64>(&it->second)) val = *d;
+                    else if (const auto* i = std::get_if<i64>(&it->second)) val = static_cast<f64>(*i);
+                    else if (const auto* u = std::get_if<u32>(&it->second)) val = static_cast<f64>(*u);
+                    else { outErr = "zIndex must be an integer between -1000 and 10000"; return false; }
+                    if (!std::isfinite(val) || std::trunc(val) != val || val < -1000.0 || val > 10000.0) {
+                        outErr = "zIndex must be an integer between -1000 and 10000"; return false;
+                    }
+                    addKey("zIndex"); oss << static_cast<i64>(val); hasAnyPatch = true;
+                }
+            }
+            if (const auto* b = editor::CommandBus::getArg<bool>(args, "visible")) {
+                addKey("visible"); oss << (*b ? "true" : "false"); hasAnyPatch = true;
+            }
+            if (const auto* b = editor::CommandBus::getArg<bool>(args, "resizable")) {
+                addKey("resizable"); oss << (*b ? "true" : "false"); hasAnyPatch = true;
+            }
+            if (const auto* s = editor::CommandBus::getArg<std::string>(args, "title")) {
+                if (s->size() > 128u) { outErr = "title must be <= 128 chars"; return false; }
+                addKey("title"); oss << jsonStrEsc(*s); hasAnyPatch = true;
+            }
+            if (const auto* s = editor::CommandBus::getArg<std::string>(args, "background")) {
+                if (s->size() > 64u || s->find_first_of(";{}<>") != std::string::npos) {
+                    outErr = "Invalid background color"; return false;
+                }
+                addKey("background"); oss << jsonStrEsc(*s); hasAnyPatch = true;
+            }
+            return true;
+        };
+
+        const std::vector<editor::CommandParamSchema> surfaceSchemaParams = {
+            {"action", editor::ArgType::String, false}, {"id", editor::ArgType::String, false},
+            {"mode", editor::ArgType::String, false}, {"anchor", editor::ArgType::String, false},
+            {"x", editor::ArgType::Any, false}, {"y", editor::ArgType::Any, false},
+            {"right", editor::ArgType::Any, false}, {"bottom", editor::ArgType::Any, false},
+            {"width", editor::ArgType::Any, false}, {"height", editor::ArgType::Any, false},
+            {"minWidth", editor::ArgType::Any, false}, {"minHeight", editor::ArgType::Any, false},
+            {"maxWidth", editor::ArgType::Any, false}, {"maxHeight", editor::ArgType::Any, false},
+            {"zIndex", editor::ArgType::Any, false}, {"visible", editor::ArgType::Bool, false},
+            {"title", editor::ArgType::String, false}, {"resizable", editor::ArgType::Bool, false},
+            {"background", editor::ArgType::String, false}
+        };
+
+        cmdBus.registerCommand({"programs.panel", "Open, focus, close, inspect or configure Scene Control panel or surface (overlay/window)",
+            surfaceSchemaParams},
+            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+                const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
+                const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
+                if (act != "inspect" && act != "open" && act != "focus" && act != "close") {
+                    return {false, "Invalid Scene Control panel action: " + act};
+                }
+                const auto* idP = editor::CommandBus::getArg<std::string>(args, "id");
+                std::ostringstream oss;
+                oss << "{\"action\":" << jsonStrEsc(act);
+                bool firstField = false;
+                if (idP && !idP->empty()) oss << ",\"id\":" << jsonStrEsc(*idP);
+                bool hasPatch = false;
+                std::string valErr;
+                if (!appendValidatedSurfaceArgs(args, oss, firstField, hasPatch, valErr)) {
+                    return {false, valErr};
+                }
+                oss << "}";
+
+                if (!idP && !hasPatch) {
+                    if (act == "open" || act == "focus") {
+                        if (!openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl)) {
+                            return {false, "Failed to open WebView2 Scene Control window"};
+                        }
+                    } else if (act == "close") {
+                        closeToolWindow(ui::StandaloneToolKind::SceneControl);
+                    }
+                    if (!sceneControlHost.isStarted()) {
+                        return {true, "{\"available\":true,\"open\":" +
+                                      std::string(sceneControlHost.isWindowVisible() ? "true" : "false") +
+                                      ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) +
+                                      ",\"mode\":\"auto\",\"fullscreen\":" + std::string(mainWin.isFullscreen() ? "true" : "false") +
+                                      ",\"surfaces\":[],\"runtimeReady\":false}"};
+                    }
+                }
+                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
+                std::string out;
+                const bool ok = sceneControlHost.callRuntimeCommand("panel", oss.str(), cmdBus, scene, out, 6000u, onScToolExecuted);
+                return {ok, out};
+            });
+
+        std::vector<editor::CommandParamSchema> surfacesSchemaParams = surfaceSchemaParams;
+        surfacesSchemaParams.push_back({"enabled", editor::ArgType::Bool, false});
+        cmdBus.registerCommand({"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows (list, inspect, open, focus, close, update, remove, fullscreen)",
+            surfacesSchemaParams},
+            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+                const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
+                const std::string act = (actP && !actP->empty()) ? *actP : "list";
+                if (act != "list" && act != "inspect" && act != "open" && act != "focus" &&
+                    act != "close" && act != "update" && act != "remove" && act != "fullscreen") {
+                    return {false, "Unsupported surface action: " + act};
+                }
+                if (act == "fullscreen") {
+                    if (const auto* en = editor::CommandBus::getArg<bool>(args, "enabled")) {
+                        mainWin.setFullscreen(*en);
+                        syncSceneControlViewportMetrics();
+                    }
+                    return {true, std::string("{\"fullscreen\":") + (mainWin.isFullscreen() ? "true" : "false") + "}"};
+                }
+                const auto* idP = editor::CommandBus::getArg<std::string>(args, "id");
+                if ((act == "open" || act == "focus" || act == "close" || act == "update" || act == "remove") &&
+                    (!idP || idP->empty())) {
+                    return {false, "Surface id is required for action: " + act};
+                }
+                std::ostringstream oss;
+                oss << "{\"action\":" << jsonStrEsc(act);
+                bool firstField = false;
+                if (idP && !idP->empty()) oss << ",\"id\":" << jsonStrEsc(*idP);
+                bool hasPatch = false;
+                std::string valErr;
+                if (!appendValidatedSurfaceArgs(args, oss, firstField, hasPatch, valErr)) {
+                    return {false, valErr};
+                }
+                oss << "}";
+
+                if (!sceneControlHost.isStarted()) {
+                    if (act == "list") {
+                        return {true, std::string("{\"fullscreen\":") + (mainWin.isFullscreen() ? "true" : "false") + ",\"surfaces\":[]}"};
+                    }
+                    if (act == "inspect") {
+                        if (idP && !idP->empty()) return {true, "null"};
+                        return {true, "{\"open\":false,\"panels\":0,\"mode\":\"auto\",\"fullscreen\":" +
+                                      std::string(mainWin.isFullscreen() ? "true" : "false") + ",\"surfaces\":[]}"};
+                    }
+                    if (act == "remove") {
+                        return {true, "{\"id\":" + jsonStrEsc(*idP) + ",\"removed\":false}"};
+                    }
+                    return {false, "Unknown Scene Control surface: " + *idP};
+                }
+                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
+                std::string out;
+                const bool ok = sceneControlHost.callRuntimeCommand("surfaces", oss.str(), cmdBus, scene, out, 6000u, onScToolExecuted);
+                return {ok, out};
+            });
 
         cmdBus.registerCommand({"programs.status", "Inspect managed Scene Control runtime status",
             {{"owner", editor::ArgType::String, false}, {"id", editor::ArgType::String, false}}},
@@ -6802,6 +7013,7 @@ int main(int argc, char** argv) {
             std::printf("%s\n", resp.c_str());
             std::fflush(stdout);
         }
+        mainWin.setGeometryCallback(nullptr);
         sceneControlHost.shutdown();
         dx12.waitIdle();
         quadPatchSolver.shutdown();
@@ -7426,10 +7638,16 @@ int main(int argc, char** argv) {
             return;
         }
 
+        if (kin.keyPressedAlt && !kin.keyPressedCtrl && !kin.keyPressedMeta && kin.keyPressed == VK_RETURN) {
+            if (isMainWindow) mainWin.toggleFullscreen();
+            return;
+        }
+
         if (!kin.keyPressedCtrl && !kin.keyPressedMeta && !kin.keyPressedAlt) {
             switch (kin.keyPressed) {
             case VK_F1: editorUi.toggleHelp(); break;
             case VK_F2: editorUi.beginRenameSelectedEntity(scene); break;
+            case VK_F11: if (isMainWindow) mainWin.toggleFullscreen(); break;
             case '1':
                 applyEditModeSwitch(editMode == mesh_edit::EditMode::Vertex ? mesh_edit::EditMode::Object : mesh_edit::EditMode::Vertex);
                 break;
@@ -7918,6 +8136,7 @@ int main(int argc, char** argv) {
 
         uiState.osDpiScale = mainWin.dpiScale();
         uiState.effUiScale = mainWin.dpiScale() * userUiScale;
+        scEffUiScale       = uiState.effUiScale;
         if (!mainMin) updatePaneRects();
 
         const f64 frameStartMs = Clock::nowMs();
@@ -7926,6 +8145,7 @@ int main(int argc, char** argv) {
         lastTimeMs = frameStartMs;
 
         if (sceneControlHost.isStarted()) {
+            syncSceneControlViewportMetrics();
             sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
         }
         syncSceneControlIfNeeded(false);
@@ -14352,6 +14572,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    mainWin.setGeometryCallback(nullptr);
     sceneControlHost.shutdown();
     shaderPrecompiler.stop();
     dx12.waitIdle();

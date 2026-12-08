@@ -2254,7 +2254,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             return {true, "{\"format\":\"frame.scene-control\",\"version\":1,"
                           "\"declarative\":{\"available\":true,\"widgets\":[\"slider\",\"toggle\",\"button\"]},"
                           "\"managed\":{\"available\":false,\"reason\":\"No JavaScript/Worker runtime is attached\"},"
-                          "\"panel\":{\"available\":false},\"sourceExecution\":false}"};
+                          "\"panel\":{\"available\":false},\"surfaces\":{\"available\":false},\"sourceExecution\":false}"};
         });
     bus.registerCommand(
         {"programs.status", "Inspect managed Scene Control runtime availability without executing source",
@@ -2264,14 +2264,42 @@ void registerCoreSceneCommands(CommandBus& bus,
                           "\"reason\":\"No JavaScript/Worker runtime is attached\"}"};
         });
     bus.registerCommand(
-        {"programs.panel", "Inspect Scene Control panel host availability",
-         {{"action", ArgType::String, false}}},
+        {"programs.panel", "Inspect, open, focus, close or configure Scene Control panel or surface",
+         {{"action", ArgType::String, false}, {"id", ArgType::String, false},
+          {"mode", ArgType::String, false}, {"anchor", ArgType::String, false},
+          {"x", ArgType::Any, false}, {"y", ArgType::Any, false}, {"right", ArgType::Any, false}, {"bottom", ArgType::Any, false},
+          {"width", ArgType::Any, false}, {"height", ArgType::Any, false},
+          {"minWidth", ArgType::Any, false}, {"minHeight", ArgType::Any, false},
+          {"maxWidth", ArgType::Any, false}, {"maxHeight", ArgType::Any, false},
+          {"zIndex", ArgType::Any, false}, {"visible", ArgType::Bool, false},
+          {"title", ArgType::String, false}, {"resizable", ArgType::Bool, false}, {"background", ArgType::String, false}}},
         [](const CommandArgs& args) -> CommandResult {
             const auto* action = CommandBus::getArg<std::string>(args, "action");
             if (!action || *action == "inspect")
-                return {true, "{\"available\":false,\"open\":false,\"reason\":\"No Scene Control panel host is attached\"}"};
+                return {true, "{\"available\":false,\"open\":false,\"panels\":0,\"mode\":\"auto\",\"fullscreen\":false,\"surfaces\":[],\"reason\":\"No Scene Control panel host is attached\"}"};
             if (*action != "open" && *action != "focus" && *action != "close")
                 return {false, "Invalid Scene Control panel action"};
+            return {false, "UNAVAILABLE: No Scene Control panel host is attached"};
+        });
+    bus.registerCommand(
+        {"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows",
+         {{"action", ArgType::String, false}, {"id", ArgType::String, false}, {"enabled", ArgType::Bool, false},
+          {"mode", ArgType::String, false}, {"anchor", ArgType::String, false},
+          {"x", ArgType::Any, false}, {"y", ArgType::Any, false}, {"right", ArgType::Any, false}, {"bottom", ArgType::Any, false},
+          {"width", ArgType::Any, false}, {"height", ArgType::Any, false},
+          {"minWidth", ArgType::Any, false}, {"minHeight", ArgType::Any, false},
+          {"maxWidth", ArgType::Any, false}, {"maxHeight", ArgType::Any, false},
+          {"zIndex", ArgType::Any, false}, {"visible", ArgType::Bool, false},
+          {"title", ArgType::String, false}, {"resizable", ArgType::Bool, false}, {"background", ArgType::String, false}}},
+        [](const CommandArgs& args) -> CommandResult {
+            const auto* actionP = CommandBus::getArg<std::string>(args, "action");
+            const std::string action = (actionP && !actionP->empty()) ? *actionP : "list";
+            if (action == "list")
+                return {true, "{\"available\":false,\"fullscreen\":false,\"surfaces\":[],\"reason\":\"No Scene Control panel host is attached\"}"};
+            if (action == "inspect")
+                return {true, "{\"available\":false,\"open\":false,\"panels\":0,\"mode\":\"auto\",\"fullscreen\":false,\"surfaces\":[]}"};
+            if (action != "open" && action != "focus" && action != "close" && action != "update" && action != "remove" && action != "fullscreen")
+                return {false, "Unsupported surface action: " + action};
             return {false, "UNAVAILABLE: No Scene Control panel host is attached"};
         });
     const auto unavailableManagedProgram = [](const CommandArgs&) -> CommandResult {

@@ -12,20 +12,35 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 
 namespace frame::ui {
 
+struct HostViewportMetrics {
+    i32  clientScreenX = 0;
+    i32  clientScreenY = 0;
+    f32  vpX           = 0.0f;
+    f32  vpY           = 0.0f;
+    f32  vpW           = 1280.0f;
+    f32  vpH           = 720.0f;
+    f32  dpiScale      = 1.0f;
+    bool visible       = false;
+    bool minimized     = false;
+    bool fullscreen    = false;
+};
+
 // =============================================================================
 // On-Demand System WebView2 Scene Control Host (Option B)
 // - Zero startup overhead: no COM, no thread, no WebView2 until open() or
 //   ensureBackgroundRuntime() is explicitly triggered by a user click or a
 //   loaded .hash containing a `frame.scene-control` descriptor with start:"ready".
-// - Dedicated STA UI thread owns the standalone OS window (`Scene Control | Frame`)
-//   and ICoreWebView2Controller so COM apartment mode never collides with
-//   COINIT_MULTITHREADED and DOM/JS work never stalls the DX12 render loop.
+// - Dedicated STA UI thread owns the standalone OS window (`Scene Control | Frame`),
+//   plus unlimited chromeless opaque inline overlays (owned WS_POPUP HWNDs moving
+//   in lockstep with the main window) and unlimited external OS windows, all sharing
+//   one ICoreWebView2Environment and JS browsing context via NewWindowRequested.
 // - Bridges window.frameAI / ctx.api / ctx.call / transform.setLiveBatch over
 //   WebView2 postMessage directly to native CommandBus on the main thread.
 // =============================================================================
@@ -56,6 +71,16 @@ public:
 
     // Cleanly tears down WebView2, destroys the HWND, and joins the STA thread.
     void shutdown();
+
+    // Updates main window viewport screen bounds, DPI, visibility, and fullscreen state
+    // so owned overlay surfaces track window moves, resizes, and fullscreen transitions live.
+    void updateViewportMetrics(const HostViewportMetrics& metrics);
+
+    // Sets whether mode:"auto" defaults to inline overlays (EXE Player) or popup window (Editor).
+    void setPlayerInlineMode(bool inlineMode);
+
+    // Registers main-thread fullscreen query/toggle callback used when JS calls ctx.control.fullscreen().
+    void setFullscreenHandler(std::function<bool(std::optional<bool>)> handler);
 
     bool isCompiledWithWebView2() const;
     bool isStarted() const { return threadStarted_.load(std::memory_order_acquire); }
@@ -112,7 +137,7 @@ private:
 
     struct PendingAiRequest {
         std::string id;
-        std::string kind; // "aiCall" | "aiBatch" | "listTools" | "declWidget"
+        std::string kind; // "aiCall" | "aiBatch" | "listTools" | "declWidget" | "fullscreenReq"
         std::string tool;
         std::string payloadJson;
     };
@@ -130,9 +155,16 @@ private:
     std::atomic<bool> stopRequested_{false};
     std::atomic<u32>  panelCount_{0u};
     std::atomic<u64>  nextCmdId_{1ull};
+    std::atomic<bool> playerInlineMode_{false};
 
     std::thread       staThread_;
     std::atomic<HWND> hwnd_{nullptr};
+    std::atomic<HWND> ownerHwnd_{nullptr};
+
+    mutable std::mutex                       metricsMutex_;
+    HostViewportMetrics                      viewportMetrics_{};
+    bool                                     hasViewportMetrics_ = false;
+    std::function<bool(std::optional<bool>)> fullscreenHandler_;
 
     mutable std::mutex          stateMutex_;
     std::string                 lastError_;
