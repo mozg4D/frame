@@ -129,13 +129,18 @@ inline float3 evalStudioLighting(FrameMaterialParams mat, float3 posGpu, float3 
             float atten = 1.0f;
             if (gl.posOrDirGpuOrigin.w < 0.5f) {
                 L = normalize(gl.posOrDirGpuOrigin.xyz);
+                // Incorporate Sunlight angular size (degrees in gl.params.x) into effective specular roughness
+                float halfRad = max(0.0f, gl.params.x) * (FRAME_PI / 360.0f);
+                FrameMaterialParams mAng = mat;
+                mAng.rough = clamp(sqrt(mat.rough * mat.rough + sin(halfRad) * sin(halfRad) * 0.35f), 0.02f, 1.0f);
+                total += evalBrdfDirect(mAng, N, V, L) * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten);
             } else {
                 float3 toL = gl.posOrDirGpuOrigin.xyz - posGpu;
                 float dist2 = max(dot(toL, toL), 1e-4f);
                 L = toL * rsqrt(dist2);
                 atten = rcp(1.0f + dist2 * 0.25f);
+                total += evalBrdfDirect(mat, N, V, L) * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten);
             }
-            total += evalBrdfDirect(mat, N, V, L) * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten);
         }
     } else if (studio) {
         // Default 3 studio directional lights (Key warm, Rim cool, Fill subtle) using shared Frame BRDF

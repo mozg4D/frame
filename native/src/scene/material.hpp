@@ -155,11 +155,11 @@ struct MaterialRecord {
             const f64 trans = std::clamp(get(17, 0.0), 0.0, 100.0);
             ior             = std::clamp(get(18, 1.5), 1.0, 4.0);
             sss             = std::clamp(std::max(get(19, 0.0), std::min(100.0, trans * 2.0)), 0.0, 100.0);
-            sssRadius       = std::max(0.01, get(20, 1.0));
+            sssRadius       = std::clamp(get(20, 1.0), 0.001, 1e6);
         } else {
             ior            = std::clamp(get(17, 1.5), 1.0, 4.0);
             sss            = std::clamp(get(18, 0.0), 0.0, 100.0);
-            sssRadius      = std::max(0.01, get(19, 1.0));
+            sssRadius      = std::clamp(get(19, 1.0), 0.001, 1e6);
         }
     }
 };

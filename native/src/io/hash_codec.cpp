@@ -1681,17 +1681,17 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 cm.normals = std::move(orderedNormals);
                 if (!orderedUvs.empty()) cm.uvs = std::move(orderedUvs);
             }
-            // Canonical web K::projection (12 Float64s): local Cubic UV projection box matrix!
+            // Canonical web K::projection (12 Float64s in mm): local Cubic UV projection box matrix!
+            // Keep hasAuthoredUv untouched so non-unwrapped meshes stay in GPU cubic projection mode.
             if (obj.projection.size() == 12) {
                 Mat4d projM = unpackFrameMatrix12(obj.projection);
-                projM.m[12] *= mmToSceneScale;
-                projM.m[13] *= mmToSceneScale;
-                projM.m[14] *= mmToSceneScale;
-                cm.uvProjectionMatrix  = projM;
-                cm.hasCustomUvProjection = true;
-                if (!cm.hasAuthoredUv) {
-                    uv_tools::applyCubicBoxProjection(cm, cm.uvProjectionMatrix);
+                for (int c = 0; c < 4; ++c) {
+                    projM.m[c * 4 + 0] *= mmToSceneScale;
+                    projM.m[c * 4 + 1] *= mmToSceneScale;
+                    projM.m[c * 4 + 2] *= mmToSceneScale;
                 }
+                cm.uvProjectionMatrix    = projM;
+                cm.hasCustomUvProjection = true;
             }
             cm.recomputeBounds();
             localSphere = cm.sphere;
@@ -2020,9 +2020,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.splinePatchParams.hasPatchUV = extractPatchUv(obj.parameters ? &(*obj.parameters) : nullptr, desc.splinePatchParams.patchUV);
             if (obj.projection.size() == 12) {
                 Mat4d projM = unpackFrameMatrix12(obj.projection);
-                projM.m[12] *= mmToSceneScale;
-                projM.m[13] *= mmToSceneScale;
-                projM.m[14] *= mmToSceneScale;
+                for (int c = 0; c < 4; ++c) {
+                    projM.m[c * 4 + 0] *= mmToSceneScale;
+                    projM.m[c * 4 + 1] *= mmToSceneScale;
+                    projM.m[c * 4 + 2] *= mmToSceneScale;
+                }
                 desc.splinePatchParams.uvProjectionMatrix    = projM;
                 desc.splinePatchParams.hasCustomUvProjection = true;
             }
@@ -2176,9 +2178,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Render) {
             desc.kind = EntityKind::Camera;
             desc.cameraParams.environment = "off"; // Omitted SPL1 Web default.
-            if (auto v = obj.spline->findNumberParam("resolution x")) desc.cameraParams.resX = static_cast<u32>(std::clamp(std::lround(*v), 64l, 8192l));
-            if (auto v = obj.spline->findNumberParam("resolution y")) desc.cameraParams.resY = static_cast<u32>(std::clamp(std::lround(*v), 64l, 8192l));
-            if (auto v = obj.spline->findNumberParam("samples"))      desc.cameraParams.samples = static_cast<u32>(std::clamp(std::lround(*v), 1l, 4096l));
+            if (auto v = obj.spline->findNumberParam("resolution x")) desc.cameraParams.resX = static_cast<u32>(std::clamp<i64>(std::llround(*v), 8ll, 8192ll));
+            if (auto v = obj.spline->findNumberParam("resolution y")) desc.cameraParams.resY = static_cast<u32>(std::clamp<i64>(std::llround(*v), 8ll, 8192ll));
+            if (auto v = obj.spline->findNumberParam("samples"))      desc.cameraParams.samples = static_cast<u32>(std::clamp<i64>(std::llround(*v), 1ll, static_cast<i64>(INT32_MAX)));
             if (auto s = obj.spline->findStringParam("renderer"))     desc.cameraParams.usePathTracer = (*s != "Viewport");
             if (auto s = obj.spline->findStringParam("realtime"))     desc.cameraParams.realtime = (*s != "off");
             else if (auto b = obj.spline->findBoolParam("realtime"))  desc.cameraParams.realtime = *b;
@@ -2912,6 +2914,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (slot >= scene.count()) continue;
             const u32 mi = scene.meshIndices()[slot];
             if (mi < outMeshes.size() && !outMeshes[mi].indices.empty()) {
+                if (obj.projection.size() == 12 && !outMeshes[mi].hasCustomUvProjection) {
+                    Mat4d projM = unpackFrameMatrix12(obj.projection);
+                    for (int c = 0; c < 4; ++c) {
+                        projM.m[c * 4 + 0] *= mmToSceneScale;
+                        projM.m[c * 4 + 1] *= mmToSceneScale;
+                        projM.m[c * 4 + 2] *= mmToSceneScale;
+                    }
+                    outMeshes[mi].uvProjectionMatrix    = projM;
+                    outMeshes[mi].hasCustomUvProjection = true;
+                }
                 if (scene.kinds()[slot] == EntityKind::SplinePatch) {
                     ++outResult.evaluatedSplines;
                     if (outMeshes[mi].triMaterialIds.empty() && !obj.materialTags.empty()) {
@@ -4625,11 +4637,18 @@ bool exportSceneToHash(const SceneStore& scene,
             addF64(address(oid, K::pivot), packed);
         }
 
-        if (hasMesh && sourceMesh->hasCustomUvProjection) {
-            Mat4d projMm = sourceMesh->uvProjectionMatrix;
-            projMm.m[12] *= sceneToMmScale;
-            projMm.m[13] *= sceneToMmScale;
-            projMm.m[14] *= sceneToMmScale;
+        const SplinePatchParams* spProj = (kinds[i] == EntityKind::SplinePatch) ? scene.splinePatchParams(eids[i]) : nullptr;
+        const bool hasCustomProj = (hasMesh && sourceMesh->hasCustomUvProjection) ||
+                                   (spProj && spProj->hasCustomUvProjection);
+        if (hasCustomProj) {
+            Mat4d projMm = (hasMesh && sourceMesh->hasCustomUvProjection)
+                               ? sourceMesh->uvProjectionMatrix
+                               : spProj->uvProjectionMatrix;
+            for (int c = 0; c < 4; ++c) {
+                projMm.m[c * 4 + 0] *= sceneToMmScale;
+                projMm.m[c * 4 + 1] *= sceneToMmScale;
+                projMm.m[c * 4 + 2] *= sceneToMmScale;
+            }
             const auto packedP = packFrameMatrix12(projMm);
             addF64(address(oid, K::projection), packedP);
         }

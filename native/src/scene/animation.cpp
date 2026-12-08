@@ -647,14 +647,22 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame) {
         if (tr.keys.empty()) continue;
         const f64 val = tr.evaluate(frame);
 
-        if (tr.channel >= AnimChannelKind::MatHue && tr.channel <= AnimChannelKind::MatOpac) {
+        if ((tr.channel >= AnimChannelKind::MatHue && tr.channel <= AnimChannelKind::MatOpac) ||
+            (tr.channel == AnimChannelKind::CustomProperty && tr.propertyPath.starts_with("mat."))) {
             const u32 mid = scene.findMaterialByGuid(tr.targetGuid);
-            if (mid < scene.materials().size()) {
+            if (mid < scene.materials().size() && !scene.isDefaultMaterial(mid)) {
                 MaterialRecord m = scene.materials()[mid];
-                if (tr.channel == AnimChannelKind::MatHue)   m.h     = std::fmod(std::fmod(val, 360.0) + 360.0, 360.0);
-                if (tr.channel == AnimChannelKind::MatRough) m.rough = std::clamp(val, 0.0, 100.0);
-                if (tr.channel == AnimChannelKind::MatMetal) m.metal = std::clamp(val, 0.0, 100.0);
-                if (tr.channel == AnimChannelKind::MatOpac)  m.opac  = std::clamp(val, 0.0, 100.0);
+                if (tr.channel == AnimChannelKind::MatHue)          m.h         = std::fmod(std::fmod(val, 360.0) + 360.0, 360.0);
+                else if (tr.channel == AnimChannelKind::MatRough)   m.rough     = std::clamp(val, 0.0, 100.0);
+                else if (tr.channel == AnimChannelKind::MatMetal)   m.metal     = std::clamp(val, 0.0, 100.0);
+                else if (tr.channel == AnimChannelKind::MatOpac)    m.opac      = std::clamp(val, 0.0, 100.0);
+                else if (tr.propertyPath == "mat.s")                m.s         = std::clamp(val, 0.0, 100.0);
+                else if (tr.propertyPath == "mat.l")                m.l         = std::clamp(val, 0.0, 100.0);
+                else if (tr.propertyPath == "mat.emm")              m.emm       = std::clamp(val, 0.0, 1e9);
+                else if (tr.propertyPath == "mat.bump")             m.bump      = std::clamp(val, 0.0, 1e9);
+                else if (tr.propertyPath == "mat.ior")              m.ior       = std::clamp(val, 1.0, 4.0);
+                else if (tr.propertyPath == "mat.sss")              m.sss       = std::clamp(val, 0.0, 100.0);
+                else if (tr.propertyPath == "mat.sssRadius")        m.sssRadius = std::clamp(val, 0.001, 1e6);
                 scene.updateMaterial(mid, m);
                 anyMutated = true;
             }

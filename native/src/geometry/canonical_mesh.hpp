@@ -60,7 +60,9 @@ constexpr u32 kTriEdgeAbBit         = 1u << 14;
 constexpr u32 kTriHasEdgeMaskBit    = 1u << 15;
 constexpr u32 kTriCurvatureMaskBit  = 1u << 22;
 
-// 48-byte (3 x float4) per-mesh descriptor inside GPU bindless mega-heap
+constexpr u32 kMeshHasCustomUvProjFlag = 1u << 27;
+
+// 144-byte (9 x float4) per-mesh descriptor inside GPU bindless mega-heap
 struct GpuMeshDesc {
     u32 vertexBase          = 0;
     u32 meshletBase         = 0;
@@ -69,13 +71,45 @@ struct GpuMeshDesc {
     u32 meshletTriangleBase = 0;
     u32 totalTriangles      = 0;
     u32 lod1MeshletOffset   = 0; // Local offset inside this mesh's meshlets for compact silhouette LOD1
-    u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 29 = CurvMask; bit 30 = AuthoredUv; bit 31 = ClosedSolid
+    u32 lod1CountAndFlags   = 0; // Low 16 bits = lod1MeshletCount; bit 27 = CustomUvProj; bit 28 = SoftW; bit 29 = CurvMask; bit 30 = AuthoredUv; bit 31 = ClosedSolid
     u32 matTableBase        = 0; // Offset into global meshMaterialTable[] (maps 1-based triMatSlot -> global materialId)
     u32 matTableCount       = 0; // Number of entries in meshMaterialTable[] for this mesh
     f32 curvBendInvMax      = 0.0f; // 1 / 95th-percentile local Bend curvature (matches Web 256-bin log2 histogram)
     f32 curvGaussInvMax     = 0.0f; // 1 / 95th-percentile local Gaussian sqrt(|K|) curvature
+    Vec4f uvProjInvR0{1.0f, 0.0f, 0.0f, 0.0f};  // Row 0 of inv(uvProjectionMatrix)
+    Vec4f uvProjInvR1{0.0f, 1.0f, 0.0f, 0.0f};  // Row 1 of inv(uvProjectionMatrix)
+    Vec4f uvProjInvR2{0.0f, 0.0f, 1.0f, 0.0f};  // Row 2 of inv(uvProjectionMatrix)
+    Vec4f uvProjNormR0{1.0f, 0.0f, 0.0f, 0.0f}; // Row 0 of covector normal pullback (M^T / maxColLen)
+    Vec4f uvProjNormR1{0.0f, 1.0f, 0.0f, 0.0f}; // Row 1
+    Vec4f uvProjNormR2{0.0f, 0.0f, 1.0f, 0.0f}; // Row 2
 };
-static_assert(sizeof(GpuMeshDesc) == 48);
+static_assert(sizeof(GpuMeshDesc) == 144);
+
+inline void packMeshUvProjection(bool hasCustom, const Mat4d& localProj, GpuMeshDesc& d) {
+    if (!hasCustom) {
+        d.lod1CountAndFlags &= ~kMeshHasCustomUvProjFlag;
+        d.uvProjInvR0  = {1.0f, 0.0f, 0.0f, 0.0f};
+        d.uvProjInvR1  = {0.0f, 1.0f, 0.0f, 0.0f};
+        d.uvProjInvR2  = {0.0f, 0.0f, 1.0f, 0.0f};
+        d.uvProjNormR0 = {1.0f, 0.0f, 0.0f, 0.0f};
+        d.uvProjNormR1 = {0.0f, 1.0f, 0.0f, 0.0f};
+        d.uvProjNormR2 = {0.0f, 0.0f, 1.0f, 0.0f};
+        return;
+    }
+    d.lod1CountAndFlags |= kMeshHasCustomUvProjFlag;
+    const Mat4d invP = Mat4d::inverseAffine(localProj);
+    d.uvProjInvR0 = {static_cast<f32>(invP.m[0]), static_cast<f32>(invP.m[4]), static_cast<f32>(invP.m[8]),  static_cast<f32>(invP.m[12])};
+    d.uvProjInvR1 = {static_cast<f32>(invP.m[1]), static_cast<f32>(invP.m[5]), static_cast<f32>(invP.m[9]),  static_cast<f32>(invP.m[13])};
+    d.uvProjInvR2 = {static_cast<f32>(invP.m[2]), static_cast<f32>(invP.m[6]), static_cast<f32>(invP.m[10]), static_cast<f32>(invP.m[14])};
+    // Exact index.html projectionNormalMatrix: covector pullback = M^T / maxColScale
+    const f64 c0 = std::sqrt(localProj.m[0]*localProj.m[0] + localProj.m[1]*localProj.m[1] + localProj.m[2]*localProj.m[2]);
+    const f64 c1 = std::sqrt(localProj.m[4]*localProj.m[4] + localProj.m[5]*localProj.m[5] + localProj.m[6]*localProj.m[6]);
+    const f64 c2 = std::sqrt(localProj.m[8]*localProj.m[8] + localProj.m[9]*localProj.m[9] + localProj.m[10]*localProj.m[10]);
+    const f64 invScale = 1.0 / std::max({c0, c1, c2, 1e-12});
+    d.uvProjNormR0 = {static_cast<f32>(localProj.m[0] * invScale), static_cast<f32>(localProj.m[1] * invScale), static_cast<f32>(localProj.m[2] * invScale), 0.0f};
+    d.uvProjNormR1 = {static_cast<f32>(localProj.m[4] * invScale), static_cast<f32>(localProj.m[5] * invScale), static_cast<f32>(localProj.m[6] * invScale), 0.0f};
+    d.uvProjNormR2 = {static_cast<f32>(localProj.m[8] * invScale), static_cast<f32>(localProj.m[9] * invScale), static_cast<f32>(localProj.m[10] * invScale), 0.0f};
+}
 
 struct CanonicalMesh {
     std::string        name;
@@ -117,9 +151,11 @@ struct MeshletizedMesh {
     u32                     lod0MeshletCount  = 0;
     u32                     lod1MeshletOffset = 0;
     u32                     lod1MeshletCount  = 0;
-    bool                    isClosedSolid     = false;
-    bool                    hasAuthoredUv     = false;
-    bool                    hasCurvatureMask  = false;
+    bool                    isClosedSolid          = false;
+    bool                    hasAuthoredUv          = false;
+    bool                    hasCustomUvProjection  = false;
+    Mat4d                   uvProjectionMatrix     = Mat4d::identity();
+    bool                    hasCurvatureMask       = false;
     bool                    hasSoftWeights    = false;
     f32                     curvBendInvMax    = 0.0f;
     f32                     curvGaussInvMax   = 0.0f;

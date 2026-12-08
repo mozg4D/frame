@@ -257,37 +257,42 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
             float2 uvDx = v0.uv * bd.ddx.x + v1.uv * bd.ddx.y + v2.uv * bd.ddx.z;
             float2 uvDy = v0.uv * bd.ddy.x + v1.uv * bd.ddy.y + v2.uv * bd.ddy.z;
 
-            float3 localP   = v0.pos * bd.lambda.x + v1.pos * bd.lambda.y + v2.pos * bd.lambda.z;
-            float3 localPDx = v0.pos * bd.ddx.x + v1.pos * bd.ddx.y + v2.pos * bd.ddx.z;
-            float3 localPDy = v0.pos * bd.ddy.x + v1.pos * bd.ddy.y + v2.pos * bd.ddy.z;
+            float3 rawLP    = v0.pos * bd.lambda.x + v1.pos * bd.lambda.y + v2.pos * bd.lambda.z;
+            float3 rawLPDx  = v0.pos * bd.ddx.x + v1.pos * bd.ddx.y + v2.pos * bd.ddx.z;
+            float3 rawLPDy  = v0.pos * bd.ddy.x + v1.pos * bd.ddy.y + v2.pos * bd.ddy.z;
+            float3 localP   = transformPointUvProj(mesh, rawLP);
+            float3 localPDx = transformVecUvProj(mesh, rawLPDx);
+            float3 localPDy = transformVecUvProj(mesh, rawLPDy);
+            float3 projN    = transformNormalUvProj(mesh, localN);
 
+            bool sharedAlpha = (gm.mapSrv0.y != kInvalidVisId && gm.mapSrv0.y == gm.mapSrv0.x && gm.channels.x == 3u);
             if (gm.mapSrv0.x != kInvalidVisId) {
-                float4 cSample = sampleBindlessColor(gm.mapSrv0.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                float4 cSample = sampleBindlessColor(gm.mapSrv0.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, projN);
                 mat.base *= cSample.rgb;
-                if (gm.alphaNormalParams.x == 3.0f) {
+                if (gm.alphaNormalParams.x == 3.0f && !sharedAlpha) {
                     mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cSample.a);
                 }
             }
-            if (gm.mapSrv0.y != kInvalidVisId && gm.alphaNormalParams.x != 2.0f) {
-                float4 oSample = sampleBindlessRaw(gm.mapSrv0.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+            if (gm.mapSrv0.y != kInvalidVisId && gm.alphaNormalParams.x != 1.0f && gm.alphaNormalParams.x != 2.0f) {
+                float4 oSample = sampleBindlessRaw(gm.mapSrv0.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, projN);
                 float cov = mapChannel(oSample, gm.channels.x);
                 mat.transmission = saturate(1.0f - (1.0f - mat.transmission) * cov);
             }
             if (gm.mapSrv0.z != kInvalidVisId) {
-                float4 eSample = sampleBindlessColor(gm.mapSrv0.z, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                float4 eSample = sampleBindlessColor(gm.mapSrv0.z, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, projN);
                 emissive = eSample.rgb * max(emmStrength, 1.0f);
             }
             if (gm.mapSrv0.w != kInvalidVisId && (gm.mapSrv1.x == kInvalidVisId || gm.mapSrv1.y == kInvalidVisId)) {
-                float4 mr = sampleBindlessRaw(gm.mapSrv0.w, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                float4 mr = sampleBindlessRaw(gm.mapSrv0.w, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, projN);
                 if (gm.mapSrv1.x == kInvalidVisId) mat.rough = clamp(mat.rough * mr.g, 0.02f, 1.0f);
                 if (gm.mapSrv1.y == kInvalidVisId) mat.metal = saturate(mat.metal * mr.b);
             }
             if (gm.mapSrv1.x != kInvalidVisId) {
-                float4 rSample = sampleBindlessRaw(gm.mapSrv1.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                float4 rSample = sampleBindlessRaw(gm.mapSrv1.x, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, projN);
                 mat.rough = clamp(mat.rough * mapChannel(rSample, gm.channels.y), 0.02f, 1.0f);
             }
             if (gm.mapSrv1.y != kInvalidVisId) {
-                float4 mSample = sampleBindlessRaw(gm.mapSrv1.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+                float4 mSample = sampleBindlessRaw(gm.mapSrv1.y, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, projN);
                 mat.metal = saturate(mat.metal * mapChannel(mSample, gm.channels.z));
             }
             float bumpStrength = max(gm.surfaceParams.w, gm.alphaNormalParams.z);
@@ -295,11 +300,11 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
                 float3 wPDx = p0Rel * bd.ddx.x + p1Rel * bd.ddx.y + p2Rel * bd.ddx.z;
                 float3 wPDy = p0Rel * bd.ddy.x + p1Rel * bd.ddy.y + p2Rel * bd.ddy.z;
                 worldN = sampleBindlessNormal(gm.mapSrv1.z, worldN, hasUv, aUv, uvDx, uvDy,
-                                              localP, localPDx, localPDy, localN, wPDx, wPDy,
+                                              localP, localPDx, localPDy, projN, wPDx, wPDy,
                                               bumpStrength, gm.alphaNormalParams.w);
             }
-            if (gm.mapSrv1.w != kInvalidVisId) {
-                float4 aoSample = sampleBindlessRaw(gm.mapSrv1.w, hasUv, aUv, uvDx, uvDy, localP, localPDx, localPDy, localN);
+            if (hasUv && gm.mapSrv1.w != kInvalidVisId) {
+                float4 aoSample = sampleBindlessRaw(gm.mapSrv1.w, true, aUv, uvDx, uvDy, localP, localPDx, localPDy, projN);
                 ao = lerp(1.0f, mapChannel(aoSample, gm.channels.w), gm.opticalParams.w);
             }
         }

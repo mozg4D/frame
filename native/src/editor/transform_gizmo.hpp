@@ -157,6 +157,7 @@ public:
     bool      isDragging() const { return dragging_; }
     bool      isComponentDragging() const { return dragging_ && componentDrag_; }
     bool      isSplineDragging() const { return dragging_ && splineDrag_; }
+    bool      isUvProjectionDragging() const { return dragging_ && uvProjDrag_; }
     GizmoPart hoveredPart() const { return hoveredPart_; }
     GizmoPart activePart() const { return activePart_; }
     bool      hasActiveSnapTarget() const { return hasSnapTarget_; }
@@ -279,6 +280,34 @@ public:
                                           f32 uiScale,
                                           EntityId excludeCameraId,
                                           GizmoDrawList& outList);
+
+    // Draws the dashed #83d9e9 1000mm Cubic UV Projection cube ([-0.5, 0.5]^3 in worldProjFrame)
+    static void appendCubicProjectionBox(const Mat4d& worldProjFrame,
+                                         const ViewportCamera& cam,
+                                         u32 viewW,
+                                         u32 viewH,
+                                         f32 uiScale,
+                                         GizmoDrawList& outList);
+
+    // Interactive 3D Cubic UV Projection box drag (transforms ONLY uvProjectionMatrix, never the 3D object!)
+    bool  beginUvProjectionDrag(const Mat4d& ownerWorld,
+                                const Mat4d& localProj,
+                                const ViewportCamera& cam,
+                                u32 viewW,
+                                u32 viewH,
+                                f32 uiScale,
+                                f32 mouseX,
+                                f32 mouseY,
+                                GizmoPart forcedPart = GizmoPart::None);
+    bool  updateUvProjectionDrag(const ViewportCamera& cam,
+                                 u32 viewW,
+                                 u32 viewH,
+                                 f32 mouseX,
+                                 f32 mouseY,
+                                 bool tempQuantize,
+                                 Mat4d& outLocalProj);
+    bool  endUvProjectionDrag(Mat4d& outBeforeLocalProj, Mat4d& outAfterLocalProj);
+    Mat4d cancelUvProjectionDrag();
 
     // Picks visible Light (Sunlight/Point), Camera, or Target helper under screen pixel (mouseX, mouseY).
     static EntityId pickSceneHelper(const SceneStore& scene,
@@ -542,6 +571,15 @@ private:
     Mat4d                                splineHandleLastDelta_  = Mat4d::identity();
     Mat4d                                splineHandleLatchDeltaInv_ = Mat4d::identity();
     std::vector<spline_edit::HandlePair> splineHandleLatchHandles_;
+
+    // Interactive 3D Cubic UV Projection Box drag state
+    bool  uvProjDrag_           = false;
+    bool  uvProjMutated_        = false;
+    Mat4d uvProjOwnerWorld_     = Mat4d::identity();
+    Mat4d uvProjOwnerWorldInv_  = Mat4d::identity();
+    Mat4d uvProjStartLocal_     = Mat4d::identity();
+    Mat4d uvProjStartWorld_     = Mat4d::identity();
+    Mat4d uvProjCurrentLocal_   = Mat4d::identity();
 };
 
 } // namespace frame::editor

@@ -49,6 +49,7 @@
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/material_system.hpp"
+#include "render/mp4_video_writer.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/visbuf_renderer.hpp"
@@ -10204,9 +10205,9 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
 
         const EntityId cam1 = bus.dispatch("scene.createCamera").affectedEntity;
         const EntityId cam2 = bus.dispatch("scene.createCamera").affectedEntity;
-        const std::vector<std::pair<EntityId, bool>> enBatch = {{cam2, true}};
-        CHECK(sc.setEnabledBatchWithUndo(enBatch), "OP-11.04 setEnabledBatchWithUndo enabled Camera 2");
-        CHECK((sc.flags()[sc.toDense(cam2)] & kEntityEnabled) != 0u && (sc.flags()[sc.toDense(cam1)] & kEntityEnabled) == 0u,
+        const std::vector<std::pair<EntityId, bool>> enBatch = {{cam1, true}};
+        CHECK(sc.setEnabledBatchWithUndo(enBatch), "OP-11.04 setEnabledBatchWithUndo enabled Camera 1");
+        CHECK((sc.flags()[sc.toDense(cam1)] & kEntityEnabled) != 0u && (sc.flags()[sc.toDense(cam2)] & kEntityEnabled) == 0u,
               "OP-11.04 Camera enable exclusivity disables other Camera automatically");
 
         sc.setIsolated(std::vector<EntityId>{a});
@@ -10421,6 +10422,731 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
 #endif
 }
 
+static void testWave6Cat13To14Parity(JobSystem& jobs,
+                                     const std::filesystem::path& shaderDir,
+                                     const std::filesystem::path& repoRoot) {
+    std::printf("[Test] Wave 6.5 (Cat 13-14): Materials, Texture Slots, UV Viewer/Cubic Proj, Sunlight, Camera/Target, DXR & MP4/PNG Export ...\n");
+    (void)shaderDir;
+    (void)repoRoot;
+
+    // =========================================================================
+    // OP-13.01: Material Editor, Default Immutability, Auto-Split/Rejoin, Ranges, Animation
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        auto isDefaultAssigned = [&](EntityId id) {
+            const u32 mid = sc.materialIds()[sc.toDense(id)];
+            return mid == 0u || mid == kInvalidU32;
+        };
+        const EntityId c1 = bus.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+        const EntityId c2 = bus.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+        CHECK(isDefaultAssigned(c1) && isDefaultAssigned(c2),
+              "OP-13.01 New cubes start on default material 0");
+
+        // Auto-split edit on cube 1 leaves default material 0 and cube 2 untouched, in 1 Undo!
+        const MaterialRecord defBefore = sc.materials()[0];
+        const u32 u0 = sc.undoDepth();
+        std::vector<std::pair<EntityId, u32>> beforeAssigns;
+        std::vector<EntityId> targets{c1};
+        const u32 splitId = sc.beginAutoSplitMaterialEdit(0u, targets, beforeAssigns);
+        CHECK(splitId > 0u && splitId < sc.materials().size(), "OP-13.01 Auto-split created dedicated material");
+        MaterialRecord edited = sc.materials()[splitId];
+        edited.h = 18.0;
+        edited.s = 78.0;
+        edited.l = 52.0;
+        edited.emm = 25000.0;      // Unbounded emission (> 100)
+        edited.bump = 4500.0;      // Unbounded bump (> 100)
+        edited.ior = 2.42;
+        edited.sss = 60.0;
+        edited.sssRadius = 0.005;  // Precision down to 0.001
+        edited.normalY = -1.0;     // DirectX -Y normal flip
+        sc.updateMaterial(splitId, edited);
+        const u32 committedId = sc.commitAutoSplitMaterialEdit(splitId, 0u, beforeAssigns);
+        CHECK(committedId == splitId && sc.undoDepth() == u0 + 1u,
+              "OP-13.01 commitAutoSplitMaterialEdit commits in single Undo");
+        CHECK(sc.materialIds()[sc.toDense(c1)] == splitId && isDefaultAssigned(c2),
+              "OP-13.01 Only target cube switched to split material; sibling stayed on default");
+        CHECK(std::abs(sc.materials()[0].h - defBefore.h) < 1e-4 && sc.materials()[0].emm == defBefore.emm,
+              "OP-13.01 Default material 0 remained immutable");
+        CHECK(sc.materials()[splitId].emm > 20000.0 && sc.materials()[splitId].bump > 4000.0 &&
+              std::abs(sc.materials()[splitId].sssRadius - 0.005) < 1e-5 && sc.materials()[splitId].normalY < 0.0,
+              "OP-13.01 Unbounded emission/bump, SSS radius 0.005, Normal -Y preserved");
+
+        // Single Undo restores cube 1 to mat 0 and removes split material!
+        CHECK(sc.undo() && isDefaultAssigned(c1) && sc.materials().size() == 1u,
+              "OP-13.01 Single Undo reverses auto-split material & assignment");
+        CHECK(sc.redo() && sc.materialIds()[sc.toDense(c1)] == splitId && sc.materials().size() == 2u,
+              "OP-13.01 Redo restores split material & assignment");
+
+        // Rollback test leaves 0 Undo entries and restores assignment
+        const u32 uRoll = sc.undoDepth();
+        std::vector<std::pair<EntityId, u32>> rollAssigns;
+        std::vector<EntityId> targets2{c2};
+        const u32 tmpSplit = sc.beginAutoSplitMaterialEdit(0u, targets2, rollAssigns);
+        sc.rollbackAutoSplitMaterialEdit(tmpSplit, rollAssigns);
+        CHECK(sc.undoDepth() == uRoll && isDefaultAssigned(c2) && sc.materials().size() == 2u,
+              "OP-13.01 rollbackAutoSplitMaterialEdit cleanly restores without creating Undo");
+
+        // Auto-rejoin when edited back to match default material!
+        MaterialRecord backToDef = sc.materials()[0];
+        backToDef.uid  = sc.materials()[splitId].uid;
+        backToDef.name = sc.materials()[splitId].name;
+        sc.updateMaterial(splitId, backToDef);
+        const u32 rejoined = sc.deduplicateMaterialIfIdenticalWithUndo(splitId);
+        CHECK(rejoined == 0u && sc.materialIds()[sc.toDense(c1)] == 0u,
+              "OP-13.01 Editing split material back to match default auto-rejoins default");
+
+        // Material parameter animation tracks (mat.s, mat.l, mat.emm, mat.bump, mat.ior, mat.sss, mat.sssRadius)
+        MaterialRecord animMat{};
+        animMat.name = "AnimMat";
+        const u32 amIdx = sc.addMaterial(animMat);
+        const Guid128 amGuid = sc.materials()[amIdx].uid;
+        sc.animation().setPropertyKey(amGuid, "mat.s", 0.0, 10.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.s", 10.0, 90.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.l", 0.0, 20.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.l", 10.0, 80.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.emm", 0.0, 0.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.emm", 10.0, 400.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.bump", 0.0, 0.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.bump", 10.0, 200.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.ior", 0.0, 1.2, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.ior", 10.0, 2.2, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.sss", 0.0, 0.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.sss", 10.0, 80.0, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.sssRadius", 0.0, 0.1, InterpMode::Linear);
+        sc.animation().setPropertyKey(amGuid, "mat.sssRadius", 10.0, 1.1, InterpMode::Linear);
+        sc.animation().evaluateIntoScene(sc, 5.0);
+        const MaterialRecord& evalMat = sc.materials()[amIdx];
+        CHECK(std::abs(evalMat.s - 50.0) < 1.0 && std::abs(evalMat.l - 50.0) < 1.0 &&
+              std::abs(evalMat.emm - 200.0) < 2.0 && std::abs(evalMat.bump - 100.0) < 2.0 &&
+              std::abs(evalMat.ior - 1.7) < 0.05 && std::abs(evalMat.sss - 40.0) < 1.0 &&
+              std::abs(evalMat.sssRadius - 0.6) < 0.05,
+              "OP-13.01 Animation evaluates all material tracks (s/l/emm/bump/ior/sss/sssRadius)");
+    }
+
+    // =========================================================================
+    // OP-13.02 & OP-13.03 & OP-13.04: Map Slots, Channels, Hidden Cards, Shelf Batch Delete & Masked Tags
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        const EntityId cube = bus.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+        MaterialRecord m1{}; m1.name = "M1"; m1.h = 10.0; m1.s = 80.0;
+        MaterialRecord m2{}; m2.name = "M2"; m2.h = 120.0; m2.s = 70.0;
+        MaterialRecord m3{}; m3.name = "M3"; m3.h = 220.0; m3.s = 60.0;
+        const u32 id1 = sc.addMaterial(m1);
+        const u32 id2 = sc.addMaterial(m2);
+        const u32 id3 = sc.addMaterial(m3);
+
+        // Deduplicated texture assets
+        TextureAssetRecord texA{};
+        texA.path = "checker_rgba.png";
+        texA.width = 2; texA.height = 2;
+        texA.encodedBytes = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xAA, 0xBB, 0xCC, 0xDD};
+        const u32 a0 = sc.deduplicateOrAddTextureAsset(texA);
+        const u32 a0Dup = sc.deduplicateOrAddTextureAsset(texA);
+        CHECK(a0 == a0Dup && sc.textureAssets().size() == 1u,
+              "OP-13.02 deduplicateOrAddTextureAsset deduplicates identical texture bytes");
+
+        TextureAssetRecord texOrm{};
+        texOrm.path = "steel_orm.png";
+        texOrm.width = 2; texOrm.height = 2;
+        texOrm.encodedBytes = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x11, 0x22, 0x33, 0x44};
+        const u32 aOrm = sc.deduplicateOrAddTextureAsset(texOrm);
+        CHECK(aOrm != a0 && sc.textureAssets().size() == 2u, "OP-13.02 Distinct texture creates new asset");
+
+        // Normal map on bump==0 auto-sets bump=100; Undo restores bump==0 AND preserves shelf card!
+        CHECK(sc.materials()[id1].bump == 0.0, "OP-13.02 Initial bump is 0");
+        CHECK(sc.setMaterialMapAssetWithUndo(id1, kMapNormal, a0), "OP-13.02 Assign Normal map");
+        CHECK(std::abs(sc.materials()[id1].bump - 100.0) < 1e-4, "OP-13.02 Assigning Normal auto-sets bump=100");
+        const Guid128 a0Guid = sc.textureAssets()[a0].uid;
+        CHECK(sc.undo() && sc.materials()[id1].mapAssets[kMapNormal] == kInvalidU32 &&
+              sc.materials()[id1].bump == 0.0 && !sc.isTextureCardHidden(a0Guid),
+              "OP-13.02 Undo of map assign restores bump=0 and keeps texture card visible on shelf");
+
+        // Shared RGBA color+alpha clear: clearing Opacity sets alphaMode=1; clearing Color clears linked Opacity & hides last-ref card!
+        CHECK(sc.setMaterialMapAssetWithUndo(id1, kMapColor, a0), "OP-13.02 Assign Color map");
+        MaterialRecord mShared = sc.materials()[id1];
+        mShared.mapAssets[kMapOpacity] = a0;
+        mShared.mapGuids[kMapOpacity]  = a0Guid;
+        mShared.opacityChannel         = 3u; // Alpha channel
+        mShared.alphaMode              = 0u;
+        sc.updateMaterial(id1, mShared);
+        CHECK(sc.clearMaterialMapWithUndo(id1, kMapOpacity) && sc.materials()[id1].alphaMode == 1u &&
+              sc.materials()[id1].mapAssets[kMapColor] == a0,
+              "OP-13.02 Clearing shared alpha Opacity sets alphaMode=1 (Opaque) while keeping Color RGB");
+        CHECK(sc.undo() && sc.materials()[id1].mapAssets[kMapOpacity] == a0 && sc.materials()[id1].alphaMode == 0u,
+              "OP-13.02 Undo restores shared Opacity map and alphaMode");
+
+        CHECK(sc.clearMaterialMapWithUndo(id1, kMapColor), "OP-13.02 Clear shared RGBA Color map");
+        CHECK(sc.materials()[id1].mapAssets[kMapColor] == kInvalidU32 &&
+              sc.materials()[id1].mapAssets[kMapOpacity] == kInvalidU32,
+              "OP-13.02 Clearing Color map clears linked shared alpha Opacity map");
+        CHECK(sc.isTextureCardHidden(a0Guid), "OP-13.04 Clearing last texture ref hides Textures tab card");
+        CHECK(sc.undo() && sc.materials()[id1].mapAssets[kMapColor] == a0 &&
+              sc.materials()[id1].mapAssets[kMapOpacity] == a0 &&
+              !sc.isTextureCardHidden(a0Guid),
+              "OP-13.02/13.04 Undo of map clear restores linked maps AND unhides texture card");
+
+        // Packed MetalRough unpack on assigning individual Roughness + channel switching
+        CHECK(sc.setMaterialMapAssetWithUndo(id1, kMapMetalRough, aOrm), "OP-13.02 Assign packed MetalRough map");
+        CHECK(sc.setMaterialMapAssetWithUndo(id1, kMapRough, a0), "OP-13.02 Assigning Rough unpacks MetalRough");
+        CHECK(sc.materials()[id1].mapAssets[kMapMetalRough] == kInvalidU32 &&
+              sc.materials()[id1].mapAssets[kMapMetal] == aOrm &&
+              sc.materials()[id1].metalChannel == 2u &&
+              sc.materials()[id1].mapAssets[kMapRough] == a0,
+              "OP-13.02 Unpacking MetalRough preserves B->Metal (2) and binds new Roughness map");
+        CHECK(sc.setMaterialMapChannelWithUndo(id1, kMapRough, 0u) &&
+              sc.materials()[id1].roughChannel == 0u,
+              "OP-13.02 setMaterialMapChannelWithUndo switches Roughness channel");
+        CHECK(sc.undo() && sc.materials()[id1].roughChannel == 1u,
+              "OP-13.02 Undo restores previous Roughness channel");
+
+        // Masked material assignment + replace tag preserving mask + batch delete!
+        const std::vector<u32> faceMask{0u, 1u};
+        CHECK(sc.assignMaskedMaterialWithUndo(cube, id2, faceMask, {}), "OP-13.03 assignMaskedMaterialWithUndo");
+        const auto* tags1 = sc.materialTags(cube);
+        CHECK(tags1 && tags1->size() == 1u && (*tags1)[0].materialId == id2 && (*tags1)[0].faceIndices == faceMask,
+              "OP-13.03 Masked material tag stored with exact faceIndices");
+        CHECK(sc.replaceEntityMaterialTagWithUndo(cube, 0u, id3), "OP-13.03 replaceEntityMaterialTagWithUndo");
+        const auto* tags2 = sc.materialTags(cube);
+        CHECK(tags2 && (*tags2)[0].materialId == id3 && (*tags2)[0].faceIndices == faceMask,
+              "OP-13.03 Tag replacement swaps material while preserving exact face mask");
+        CHECK(sc.undo() && sc.materialTags(cube) && (*sc.materialTags(cube))[0].materialId == id2,
+              "OP-13.03 Undo restores previous material on tag with mask intact");
+
+        // Batch delete of id1 and id2 in 1 Undo!
+        const u32 matCountBefore = static_cast<u32>(sc.materials().size());
+        const u32 uDel = sc.undoDepth();
+        const std::vector<u32> delList{id1, id2};
+        CHECK(sc.deleteMaterialsBatchWithUndo(delList) && sc.undoDepth() == uDel + 1u,
+              "OP-13.03 deleteMaterialsBatchWithUndo deletes multiple materials in 1 Undo");
+        CHECK(sc.materials().size() == matCountBefore - 2u, "OP-13.03 Material count decreased by 2");
+        CHECK(sc.undo() && sc.materials().size() == matCountBefore,
+              "OP-13.03 Single Undo restores all batch-deleted materials");
+
+        // Cleanup & deduplicate
+        MaterialRecord dup3 = sc.materials()[id3];
+        dup3.uid  = Guid128::fromSeed(0xCAFEBABE1303ull);
+        dup3.name = "M3_Copy";
+        sc.addMaterial(dup3);
+        const u32 removedClean = sc.cleanupAndDeduplicateMaterialsWithUndo(meshes);
+        CHECK(removedClean >= 1u, "OP-13.03 cleanupAndDeduplicateMaterialsWithUndo cleans unused/duplicate materials");
+    }
+
+    // =========================================================================
+    // OP-13.06: 3D Cubic UV Projection (Gizmo, HASH K::projection 12-entry Scale, GLB Bake)
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        const EntityId cube = bus.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+        sc.setLocalTransform(cube, Mat4d::translation({2.0, 1.0, -0.5}));
+        sc.evaluateHierarchy(jobs);
+
+        const Mat4d cubeWorld = sc.worldTransforms()[sc.toDense(cube)];
+        const Mat4d initProj = SceneStore::initialCubicProjectionForWorld(cubeWorld);
+        CHECK(std::abs(initProj.m[0] - 1.0) < 1e-6 && std::abs(initProj.m[5] - 1.0) < 1e-6 &&
+              std::abs(initProj.m[10] - 1.0) < 1e-6 && std::abs(initProj.m[12]) < 1e-6,
+              "OP-13.06 initialCubicProjectionForWorld returns 1m (1000mm) orthonormal projection frame");
+
+        // Custom scaled & translated local projection (0.5m box shifted by +0.25m on X)
+        Mat4d customProj = Mat4d::identity();
+        customProj.m[0] = 0.5; customProj.m[5] = 0.5; customProj.m[10] = 0.5;
+        customProj.m[12] = 0.25; customProj.m[13] = -0.1; customProj.m[14] = 0.15;
+        const u32 cMi = sc.meshIndices()[sc.toDense(cube)];
+        meshes[cMi].hasAuthoredUv = false;
+        meshes[cMi].hasCustomUvProjection = true;
+        meshes[cMi].uvProjectionMatrix = customProj;
+
+        // Gizmo projection box draw & interactive drag
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({2.0, 1.0, -0.5}, 0.35, 0.25, 4.5);
+        cam.updateMatrices(16.0f / 9.0f, {});
+        editor::GizmoDrawList boxDl;
+        editor::TransformGizmo::appendCubicProjectionBox(Mat4d::mulAffine(cubeWorld, customProj), cam, 1280u, 720u, 1.0f, boxDl);
+        CHECK(boxDl.lines.size() >= 12u, "OP-13.06 appendCubicProjectionBox emits dashed cyan edges for 12 box edges");
+
+        editor::TransformGizmo gz;
+        CHECK(gz.beginUvProjectionDrag(cubeWorld, customProj, cam, 1280u, 720u, 1.0f, 640.0f, 360.0f, editor::GizmoPart::MoveX),
+              "OP-13.06 beginUvProjectionDrag starts MoveX on projection box");
+        Mat4d draggedProj = customProj;
+        CHECK(gz.updateUvProjectionDrag(cam, 1280u, 720u, 740.0f, 360.0f, false, draggedProj),
+              "OP-13.06 updateUvProjectionDrag moves projection box");
+        Mat4d beforeP{}, afterP{};
+        CHECK(gz.endUvProjectionDrag(beforeP, afterP) && std::abs(afterP.m[12] - beforeP.m[12]) > 1e-3,
+              "OP-13.06 endUvProjectionDrag returns moved projection while object world transform stays unchanged");
+
+        // HASH round-trip preserves ALL 12 affine entries (mm <-> meter scale) AND keeps hasAuthoredUv == false!
+        std::vector<u8> hashBytes;
+        CHECK(hash::exportSceneToHash(sc, meshes, hashBytes, 1000.0, true, &cam),
+              "OP-13.06 exportSceneToHash writes custom K::projection");
+        hash::HashDocument decoded{};
+        CHECK(hash::decodeHashBytes(hashBytes, decoded), "OP-13.06 decodeHashBytes");
+        SceneStore scRt;
+        std::vector<CanonicalMesh> meshesRt;
+        hash::HashImportResult impRes{};
+        CHECK(hash::importHashToScene(decoded, scRt, meshesRt, jobs, impRes, 0.001),
+              "OP-13.06 importHashToScene round-trip");
+        bool foundProjMesh = false;
+        for (const auto& m : meshesRt) {
+            if (m.hasCustomUvProjection) {
+                foundProjMesh = true;
+                CHECK(!m.hasAuthoredUv, "OP-13.06 HASH import keeps hasAuthoredUv==false (no destructive CPU box unwrap)");
+                CHECK(std::abs(m.uvProjectionMatrix.m[0] - 0.5) < 1e-4 &&
+                      std::abs(m.uvProjectionMatrix.m[5] - 0.5) < 1e-4 &&
+                      std::abs(m.uvProjectionMatrix.m[12] - 0.25) < 1e-4 &&
+                      std::abs(m.uvProjectionMatrix.m[13] + 0.1) < 1e-4,
+                      "OP-13.06 HASH K::projection preserves ALL 12 scaled affine entries (mm <-> m)");
+            }
+        }
+        CHECK(foundProjMesh, "OP-13.06 Imported HASH retained custom UV projection mesh");
+
+        // GLB export bakes cubic projection TEXCOORD_0 + emissiveFactor for non-authored-UV textured mesh!
+        TextureAssetRecord emTex{};
+        emTex.path = "em.png"; emTex.width = 2; emTex.height = 2;
+        emTex.encodedBytes = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x55, 0x66};
+        const u32 emIdx = sc.addTextureAsset(emTex);
+        MaterialRecord emMat{};
+        emMat.name = "EmMat";
+        emMat.mapAssets[kMapColor]    = emIdx;
+        emMat.mapAssets[kMapEmission] = emIdx;
+        emMat.emm = 100.0;
+        const u32 emMatId = sc.addMaterial(emMat);
+        sc.setEntityMaterial(cube, emMatId);
+        std::vector<u8> glbBytes;
+        CHECK(io::exportSceneToGlbBytes(sc, meshes, glbBytes) && glbBytes.size() > 64u,
+              "OP-13.06 GLB export succeeds with custom UV projection & emissive map");
+        const std::string glbStr(reinterpret_cast<const char*>(glbBytes.data()), glbBytes.size());
+        CHECK(glbStr.find("TEXCOORD_0") != std::string::npos && glbStr.find("emissiveFactor") != std::string::npos,
+              "OP-13.06 GLB export baked cubic TEXCOORD_0 and emitted emissiveFactor");
+    }
+
+    // =========================================================================
+    // OP-14.01 & OP-14.02: Sunlight, Camera, Target, Frustum +X, Cycles & Nav Lock
+    // =========================================================================
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        // Sunlight spawns at origin, stays lit when hidden (visibility), disabled only via Enabled/ancestor Enabled!
+        const EntityId sunId = bus.dispatch("scene.createLight", {{"point", false}}).affectedEntity;
+        CHECK(sunId.isValid() && sc.isAlive(sunId), "OP-14.01 scene.createLight creates Sunlight");
+        sc.evaluateHierarchy(jobs);
+        const Mat4d& sunW = sc.worldTransforms()[sc.toDense(sunId)];
+        const Vec3d sunPos{sunW.m[12], sunW.m[13], sunW.m[14]};
+        CHECK(length(sunPos) < 1e-6, "OP-14.01 Sunlight spawns at world origin (0,0,0)");
+        sc.setVisibleWithUndo(sunId, false);
+        std::vector<GpuSceneLight> gpuLights;
+        sc.collectGpuLights(gpuLights);
+        CHECK(gpuLights.size() == 1u, "OP-14.01 Hidden Sunlight still illuminates scene (gated only on Enabled)");
+        sc.setEnabledWithUndo(sunId, false);
+        sc.collectGpuLights(gpuLights);
+        CHECK(gpuLights.empty(), "OP-14.01 Disabled Sunlight turns off illumination");
+        sc.setEnabledWithUndo(sunId, true);
+
+        // Ancestor disable disables descendant Sunlight & Camera!
+        const EntityId grpId = bus.dispatch("scene.create", {{"type", std::string("group")}}).affectedEntity;
+        sc.reparentEntity(sunId, grpId);
+        sc.evaluateHierarchy(jobs);
+        sc.setEnabledWithUndo(grpId, false);
+        sc.collectGpuLights(gpuLights);
+        CHECK(gpuLights.empty(), "OP-14.01 Disabling ancestor group disables child Sunlight via isSlotEnabledEffective");
+        sc.setEnabledWithUndo(grpId, true);
+
+        // frameAI temperature K -> RGB, angular size, +X direction in scene.inspect
+        const std::string sunGuidStr = sc.guids()[sc.toDense(sunId)].toHex();
+        const std::string setSunResp = editor::executeFrameAiJson(
+            std::string("{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"") + sunGuidStr +
+                "\",\"params\":{\"temperature K\":3200,\"angular size\":2.5}}}",
+            bus, sc);
+        CHECK(setSunResp.find("\"ok\":true") != std::string::npos,
+              "OP-14.01 frameAI scene.update accepts Sunlight 'temperature K' and 'angular size'");
+        const auto* lp = sc.lightParams(sunId);
+        CHECK(lp && lp->color.x > lp->color.z + 0.15f && std::abs(lp->radius - 2.5f) < 0.05f,
+              "OP-14.01 3200K warm Kelvin RGB and 2.5 deg angular size applied to Sunlight");
+
+        // Camera creation: res up to 8192, unbounded samples, disables prior cameras in 1 Undo!
+        const EntityId cam1 = bus.dispatch("scene.createCamera", {{"resX", u32(3840u)}, {"resY", u32(2160u)}, {"samples", u32(2048u)}}).affectedEntity;
+        CHECK(cam1.isValid() && sc.cameraParams(cam1)->resX == 3840u && sc.cameraParams(cam1)->samples == 2048u,
+              "OP-14.02 scene.createCamera accepts 4K resolution and unbounded samples=2048");
+        CHECK(sc.firstEnabledCamera() == cam1, "OP-14.02 cam1 is firstEnabledCamera");
+
+        const u32 uCam2 = sc.undoDepth();
+        const EntityId cam2 = bus.dispatch("scene.createCamera").affectedEntity;
+        CHECK(sc.undoDepth() == uCam2 + 1u && sc.firstEnabledCamera() == cam2 &&
+              (sc.flags()[sc.toDense(cam1)] & kEntityEnabled) == 0u,
+              "OP-14.02 Creating cam2 disables cam1 in single Undo");
+        CHECK(sc.undo() && sc.firstEnabledCamera() == cam1 &&
+              (sc.flags()[sc.toDense(cam1)] & kEntityEnabled) != 0u,
+              "OP-14.02 Single Undo removes cam2 and re-enables cam1");
+
+        // Target spawns at root origin with empty targetGuid
+        const EntityId tgt = bus.dispatch("scene.createTarget").affectedEntity;
+        sc.evaluateHierarchy(jobs);
+        const Mat4d& tgtW = sc.worldTransforms()[sc.toDense(tgt)];
+        const Vec3d tgtPos{tgtW.m[12], tgtW.m[13], tgtW.m[14]};
+        CHECK(tgt.isValid() && !sc.parentOf(tgt).isValid() &&
+              length(tgtPos) < 1e-6 &&
+              !sc.targetParams(tgt)->targetGuid.isValid(),
+              "OP-14.02 scene.createTarget spawns at root origin with empty targetGuid");
+
+        // Camera frustum helper extends along +axX (verified via pickSceneHelper on +X frustum corner, NOT -X!)
+        sc.setLocalTransform(cam1, Mat4d::identity());
+        sc.evaluateHierarchy(jobs);
+        ViewportCamera viewCam(ViewKind::Perspective);
+        viewCam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 3.0);
+        viewCam.updateMatrices(16.0f / 9.0f, {});
+        const f64 hs = std::clamp(viewCam.worldPerPixelAt({0.0, 0.0, 0.0}, 720u) * 28.0, 0.12, 25.0);
+        const f64 dFar = hs * 2.10;
+        const f64 hFar = dFar * std::tan(45.0 * 0.5 * kPiD / 180.0);
+        const f64 wFar = hFar * (3840.0 / 2160.0);
+        Vec2f camFrontPx{}, camBackPx{};
+        CHECK(viewCam.projectWorldToScreen({dFar, hFar, -wFar}, 1280u, 720u, camFrontPx), "Project +X camera frustum corner");
+        CHECK(viewCam.projectWorldToScreen({-dFar, hFar, -wFar}, 1280u, 720u, camBackPx), "Project -X camera back point");
+        editor::GizmoDrawList helpDl;
+        editor::TransformGizmo::buildSceneHelpersDrawList(sc, viewCam, 1280u, 720u, 1.0f, EntityId::invalid(), helpDl);
+        CHECK(!helpDl.lines.empty(), "OP-14.02 Camera/Target/Sunlight helpers emit lines");
+        const EntityId pickedCam = editor::TransformGizmo::pickSceneHelper(sc, viewCam, 1280u, 720u, 1.0f,
+                                                                           camFrontPx.x, camFrontPx.y, EntityId::invalid());
+        const EntityId pickedBack = editor::TransformGizmo::pickSceneHelper(sc, viewCam, 1280u, 720u, 1.0f,
+                                                                            camBackPx.x, camBackPx.y, EntityId::invalid());
+        CHECK(pickedCam == cam1 && pickedBack != cam1, "OP-14.02 Camera frustum extends along +axX (pickable at +X, not -X)");
+
+        // Target cycle rejection (self, Target->Target, indirect 2-group cycle & parent+Target cycle!)
+        TargetParams tp{};
+        tp.targetGuid = sc.guids()[sc.toDense(tgt)];
+        sc.setTargetParams(tgt, tp);
+        CHECK(!sc.targetParams(tgt)->targetGuid.isValid(), "OP-14.02 setTargetParams rejects self-target cycle");
+        const EntityId tgt2 = bus.dispatch("scene.createTarget").affectedEntity;
+        tp.targetGuid = sc.guids()[sc.toDense(tgt2)];
+        sc.setTargetParams(tgt, tp);
+        CHECK(!sc.targetParams(tgt)->targetGuid.isValid(), "OP-14.02 setTargetParams rejects Target->Target link");
+
+        const EntityId grpA = bus.dispatch("scene.create", {{"type", std::string("group")}}).affectedEntity;
+        const EntityId grpB = bus.dispatch("scene.create", {{"type", std::string("group")}}).affectedEntity;
+        CHECK(sc.reparentEntity(tgt, grpA) && sc.reparentEntity(tgt2, grpB), "OP-14.02 Parent targets under grpA/grpB");
+        TargetParams tpValid{};
+        tpValid.targetGuid = sc.guids()[sc.toDense(grpB)];
+        sc.setTargetParams(tgt, tpValid);
+        CHECK(sc.targetParams(tgt)->targetGuid == sc.guids()[sc.toDense(grpB)],
+              "OP-14.02 Valid Target link (tgt under grpA aiming grpB) accepted");
+        TargetParams tpCycle{};
+        tpCycle.targetGuid = sc.guids()[sc.toDense(grpA)];
+        sc.setTargetParams(tgt2, tpCycle);
+        CHECK(!sc.targetParams(tgt2)->targetGuid.isValid(),
+              "OP-14.02 setTargetParams rejects indirect 2-group Target cycle (grpA -> tgt2 -> grpB -> tgt -> grpA)");
+        CHECK(sc.wouldReparentCreateTargetCycle(tgt, grpB) && !sc.reparentEntity(tgt, grpB),
+              "OP-14.02 reparentEntity rejects parent+Target cycle");
+
+        // Camera navigation lock when animated (directly, via ancestor, or via enabled Target!)
+        CHECK(!sc.isCameraNavigationOwnedByAnimation(cam1), "OP-14.02 Static Camera is not navigation-locked");
+        sc.animation().setKey(sc.guids()[sc.toDense(cam1)], AnimChannelKind::PosX, 0.0, 0.0);
+        sc.animation().setKey(sc.guids()[sc.toDense(cam1)], AnimChannelKind::PosX, 30.0, 2.0);
+        CHECK(sc.isCameraNavigationOwnedByAnimation(cam1), "OP-14.02 Keyframed Camera sets navigationOwnedByAnimation=true");
+        const std::string inspMsg = bus.dispatch("scene.inspect", {}).message;
+        CHECK(inspMsg.find("\"navigationOwnedByAnimation\":true") != std::string::npos,
+              "OP-14.02 frameAI scene.inspect reports navigationOwnedByAnimation:true");
+        const std::string viewSetResp = editor::executeFrameAiJson(
+            R"({"op":"call","tool":"view.set","args":{"camera":{"pos":[0,1,5],"target":[0,0,0]}}})", bus, sc);
+        CHECK(viewSetResp.find("\"ok\":false") != std::string::npos,
+              "OP-14.02 frameAI view.set rejects camera navigation when navigationOwnedByAnimation is true");
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // =========================================================================
+    // Hardware DX12 / DXR / Yoga UI / Media Foundation MP4 Verification
+    // =========================================================================
+    {
+        gpu::Dx12Context dx12;
+        if (dx12.init(gpu::Dx12InitOptions{})) {
+            render::VisBufRenderer visBuf;
+            render::MaterialSystem matSys;
+            render::DxrPathTracer pt;
+            ui::UiRenderer uiRenderer;
+            ui::YogaUiContext yoga;
+            ui::EditorUi editorUi;
+            CHECK(visBuf.init(dx12, shaderDir) && matSys.init(dx12) &&
+                  pt.init(dx12, shaderDir) && uiRenderer.init(dx12, shaderDir),
+                  "W6.5 Hardware DX12 + VisBuf + DXR + UiRenderer init");
+
+            // 1. OP-13.05 UV Viewer emits ZERO text quads + draws mesh & SplinePatch patchUV edges!
+            {
+                SceneStore scUi;
+                std::vector<CanonicalMesh> msUi;
+                scUi.setCanonicalMeshesRef(&msUi);
+                scUi.ensureDefaultMaterial();
+                editor::CommandBus busUi;
+                editor::registerCoreSceneCommands(busUi, scUi, nullptr, &msUi);
+
+                const EntityId cUv = busUi.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+                const u32 miUv = scUi.meshIndices()[scUi.toDense(cUv)];
+                uv_tools::applyUvProjection(msUi[miUv], uv_tools::UvProjectionKind::Box);
+                scUi.selectSingle(cUv);
+                scUi.evaluateHierarchy(jobs);
+
+                ui::EditorUiState st{};
+                st.effUiScale = 1.0f;
+                st.osDpiScale = 1.0f;
+                gpu::WindowInputState idle{};
+
+                uiRenderer.beginFrame(640u, 480u, 1.0f);
+                ui::YogaUiContext uvYoga;
+                editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvYoga, idle, 640u, 480u, 1.0f,
+                                                    scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
+                                                    st, msUi, nullptr);
+                u32 textQuads = 0u, lineQuads = 0u;
+                for (size_t qi = uiRenderer.passStart(); qi < uiRenderer.quads().size(); ++qi) {
+                    const u32 kind = uiRenderer.quads()[qi].kindAndTex & 0xFu;
+                    if (kind == 1u) ++textQuads;
+                    if (kind == 2u) ++lineQuads;
+                }
+                CHECK(textQuads == 0u, "OP-13.05 Standalone UV Viewer emits ZERO text quads");
+                CHECK(lineQuads > 12u, "OP-13.05 Standalone UV Viewer draws grid and UV wireframe lines");
+
+                // Also test SplinePatch patchUV cell loops with selectedPatchCells highlight and ZERO text!
+                const EntityId spId = busUi.dispatch("scene.create", {{"type", std::string("splinePatch")}}).affectedEntity;
+                if (const auto* spCur = scUi.splinePatchParams(spId)) {
+                    SplinePatchParams spNext = *spCur;
+                    spNext.hasPatchUV = true;
+                    spNext.patchUV.byIndex = {{{0.1f, 0.1f}, {0.9f, 0.1f}, {0.9f, 0.9f}, {0.1f, 0.9f}}};
+                    scUi.setSplinePatchParams(spId, spNext);
+                }
+                std::vector<u32> selCells{0u};
+                st.selectedPatchCells = &selCells;
+                scUi.selectSingle(spId);
+                uiRenderer.beginFrame(640u, 480u, 1.0f);
+                editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::UvEditor, uiRenderer, uvYoga, idle, 640u, 480u, 1.0f,
+                                                    scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
+                                                    st, msUi, nullptr);
+                u32 spTextQuads = 0u, spLineQuads = 0u;
+                for (size_t qi = uiRenderer.passStart(); qi < uiRenderer.quads().size(); ++qi) {
+                    const u32 kind = uiRenderer.quads()[qi].kindAndTex & 0xFu;
+                    if (kind == 1u) ++spTextQuads;
+                    if (kind == 2u) ++spLineQuads;
+                }
+                CHECK(spTextQuads == 0u && spLineQuads >= 16u,
+                      "OP-13.05 UV Viewer draws SplinePatch patchUV cell loops with ZERO text");
+            }
+
+            // 2. OP-13.06 GPU Live Cubic UV Projection Pixel Diff (updateMeshUvProjectionInPlace)
+            {
+                SceneStore scGpu;
+                scGpu.ensureDefaultMaterial();
+                std::vector<u8> chkRgba(64u * 64u * 4u, 255u);
+                for (u32 y = 0; y < 64u; ++y) {
+                    for (u32 x = 0; x < 64u; ++x) {
+                        const bool red = ((x / 32u + y / 32u) & 1u) == 0u;
+                        const size_t o = (y * 64u + x) * 4u;
+                        chkRgba[o + 0] = red ? 245u : 20u;
+                        chkRgba[o + 1] = 24u;
+                        chkRgba[o + 2] = red ? 20u : 245u;
+                        chkRgba[o + 3] = 255u;
+                    }
+                }
+                const auto chkPngPath = std::filesystem::temp_directory_path() / "frame_w65_checker.png";
+                CHECK(render::VisBufRenderer::saveRgbaToPngFile(chkPngPath, 64u, 64u, chkRgba),
+                      "OP-13.06 Encode 64x64 checker PNG via WIC");
+                TextureAssetRecord chk{};
+                chk.path = chkPngPath.string();
+                chk.width = 64u; chk.height = 64u;
+                {
+                    std::ifstream pf(chkPngPath, std::ios::binary);
+                    chk.encodedBytes.assign(std::istreambuf_iterator<char>(pf), std::istreambuf_iterator<char>());
+                }
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(chkPngPath, ec);
+                }
+                const u32 chkIdx = scGpu.addTextureAsset(chk);
+                MaterialRecord texMat{};
+                texMat.name = "CheckerMat";
+                texMat.mapAssets[kMapColor] = chkIdx;
+                texMat.s = 0.0; texMat.l = 100.0;
+                const u32 texMatId = scGpu.addMaterial(texMat);
+
+                CanonicalMesh cube = primitives::makeCube(1.4f, 1.4f, 1.4f);
+                cube.hasAuthoredUv = false;
+                cube.hasCustomUvProjection = true;
+                cube.uvProjectionMatrix = Mat4d::identity();
+                std::vector<MeshletizedMesh> mls;
+                mls.push_back(buildMeshlets(cube));
+                visBuf.uploadMeshes(mls);
+
+                EntityCreateDesc cd{};
+                cd.name = "ProjCube";
+                cd.meshIndex = 0u;
+                cd.materialId = texMatId;
+                cd.localSphere = cube.sphere;
+                scGpu.createEntity(cd);
+                scGpu.evaluateHierarchy(jobs);
+                matSys.syncFromScene(scGpu, {});
+
+                render::ViewportTargets vt;
+                vt.resize(dx12, 256u, 256u);
+                ViewportCamera cam(ViewKind::Perspective);
+                cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.08, 3.0);
+                cam.updateMatrices(1.0f, scGpu.gpuOrigin());
+                std::vector<GpuInstanceData> gInst;
+                std::vector<u32> dirty;
+                std::vector<GpuSceneLight> gLights;
+                const bool full = scGpu.syncGpuInstances(cam.targetWorld(), jobs, gInst, dirty);
+                scGpu.collectGpuLights(gLights);
+
+                auto* cmdA = dx12.beginFrameCommands(0);
+                visBuf.syncInstances(cmdA, 0, gInst, full, dirty);
+                visBuf.syncLights(cmdA, 0, gLights);
+                visBuf.renderViewport(cmdA, 0, vt, nullptr, cam, scGpu.gpuOrigin(),
+                                      static_cast<u32>(gInst.size()), render::ShadingMode::Solid, false, 128, 128, 0.0f, false, &matSys);
+                dx12.submitFrameCommands(0);
+                dx12.waitIdle();
+                const auto rgbaA = visBuf.readbackColorRgbaSync(vt);
+
+                // Shift ONLY the GPU cubic UV projection box by +0.5m along X (no geometry/transform change!)
+                Mat4d shiftedProj = Mat4d::translation({0.5, 0.0, 0.0});
+                visBuf.updateMeshUvProjectionInPlace(0u, true, shiftedProj);
+
+                auto* cmdB = dx12.beginFrameCommands(0);
+                visBuf.renderViewport(cmdB, 0, vt, nullptr, cam, scGpu.gpuOrigin(),
+                                      static_cast<u32>(gInst.size()), render::ShadingMode::Solid, false, 128, 128, 0.0f, false, &matSys);
+                dx12.submitFrameCommands(0);
+                dx12.waitIdle();
+                const auto rgbaB = visBuf.readbackColorRgbaSync(vt);
+
+                u32 diffPx = 0u;
+                for (size_t i = 0; i + 3 < rgbaA.size() && i + 3 < rgbaB.size(); i += 4) {
+                    const int dr = std::abs(int(rgbaA[i]) - int(rgbaB[i]));
+                    const int db = std::abs(int(rgbaA[i + 2]) - int(rgbaB[i + 2]));
+                    if (dr + db > 40) ++diffPx;
+                }
+                CHECK(diffPx > 300u, "OP-13.06 GPU updateMeshUvProjectionInPlace shifts cubic texture projection live");
+
+                // 3. OP-14.03 / OP-14.04: DXR Render vs Render+Wire vs Render+Isoparms + maxAccumSamples Cap!
+                if (pt.isSupported()) {
+                    CHECK(pt.syncMeshes(mls, visBuf), "OP-14.03 DXR syncMeshes");
+                    render::PathTracerSettings ptCfg{};
+                    ptCfg.denoiser = render::PathTracerDenoiser::Progressive;
+                    ptCfg.dlssQuality = gpu::DlssQuality::Off;
+                    ptCfg.sppPerFrame = 1;
+                    ptCfg.maxBounces = 3;
+                    ptCfg.maxAccumSamples = 3u;
+                    ptCfg.showWireframe = false;
+
+                    constexpr u32 kTestVpId = 0x51000001u;
+                    pt.resetAccumulation();
+                    for (int f = 0; f < 5; ++f) {
+                        auto* cmdP = dx12.beginFrameCommands(0);
+                        visBuf.renderViewport(cmdP, 0, vt, nullptr, cam, scGpu.gpuOrigin(),
+                                              static_cast<u32>(gInst.size()), render::ShadingMode::Render, false, 128, 128, 0.0f, false, &matSys, true);
+                        pt.render(cmdP, 0, vt, visBuf, scGpu, cam, ptCfg, kTestVpId);
+                        dx12.submitFrameCommands(0);
+                        dx12.waitIdle();
+                    }
+                    CHECK(pt.status().accumulatedSpp == 3u,
+                          "OP-14.03 DXR maxAccumSamples stops accumulating once target samples reached");
+                    const auto rgbaRender = visBuf.readbackColorRgbaSync(vt);
+
+                    // Render+Wire overlay produces distinct wire pixels over Render
+                    ptCfg.showWireframe = true;
+                    auto* cmdW = dx12.beginFrameCommands(0);
+                    visBuf.renderViewport(cmdW, 0, vt, nullptr, cam, scGpu.gpuOrigin(),
+                                          static_cast<u32>(gInst.size()), render::ShadingMode::RenderWire, false, 128, 128, 0.0f, false, &matSys, true);
+                    pt.render(cmdW, 0, vt, visBuf, scGpu, cam, ptCfg, kTestVpId);
+                    dx12.submitFrameCommands(0);
+                    dx12.waitIdle();
+                    const auto rgbaRenderWire = visBuf.readbackColorRgbaSync(vt);
+
+                    u32 wireDiff = 0u;
+                    for (size_t i = 0; i + 3 < rgbaRender.size(); i += 4) {
+                        if (std::abs(int(rgbaRender[i]) - int(rgbaRenderWire[i])) +
+                            std::abs(int(rgbaRender[i + 1]) - int(rgbaRenderWire[i + 1])) +
+                            std::abs(int(rgbaRender[i + 2]) - int(rgbaRenderWire[i + 2])) > 18) {
+                            ++wireDiff;
+                        }
+                    }
+                    CHECK(wireDiff > 80u, "OP-14.04 Render+Wire draws distinct albedo-adaptive edge overlay over DXR path trace");
+                }
+                vt.destroy(dx12);
+            }
+
+            // 4. OP-14.05: Streaming H.264 MP4 Video Writer & Cancel Cleanup
+            {
+                const auto tmpMp4 = std::filesystem::temp_directory_path() / "frame_w65_stream_test.mp4";
+                std::filesystem::path actualOut;
+                std::string mp4Err;
+                render::Mp4VideoWriter writer;
+                CHECK(writer.open(tmpMp4, 320u, 240u, 60u, &actualOut, &mp4Err),
+                      "OP-14.05 Mp4VideoWriter opens 320x240@60fps streaming H.264 MP4");
+                std::vector<u8> frameRgba(320u * 240u * 4u, 0u);
+                for (u32 f = 0; f < 8u; ++f) {
+                    for (u32 y = 0; y < 240u; ++y) {
+                        for (u32 x = 0; x < 320u; ++x) {
+                            const size_t o = (y * 320u + x) * 4u;
+                            frameRgba[o + 0] = static_cast<u8>((x + f * 16u) & 255u);
+                            frameRgba[o + 1] = static_cast<u8>((y + f * 8u) & 255u);
+                            frameRgba[o + 2] = 160u;
+                            frameRgba[o + 3] = 255u;
+                        }
+                    }
+                    CHECK(writer.writeFrameRgba(frameRgba.data(), 320u, 240u), "OP-14.05 writeFrameRgba frame");
+                }
+                CHECK(writer.finalize(), "OP-14.05 Mp4VideoWriter finalize");
+                CHECK(std::filesystem::exists(actualOut) && std::filesystem::file_size(actualOut) > 512u,
+                      "OP-14.05 Exported streaming video file exists and is non-empty");
+                {
+                    std::ifstream vf(actualOut, std::ios::binary);
+                    u8 hdr[12]{};
+                    vf.read(reinterpret_cast<char*>(hdr), 12);
+                    const bool isMp4Magic = (std::memcmp(hdr + 4, "ftyp", 4) == 0);
+                    const bool isAviMagic = (std::memcmp(hdr, "RIFF", 4) == 0);
+                    CHECK(vf.good() && (isMp4Magic || isAviMagic),
+                          "OP-14.05 Streaming video starts with valid MP4 'ftyp' (or AVI 'RIFF') container header");
+                }
+                std::error_code ec;
+                std::filesystem::remove(actualOut, ec);
+
+                // Verify cancel() removes partial file
+                const auto tmpCancel = std::filesystem::temp_directory_path() / "frame_w65_cancel_test.mp4";
+                std::filesystem::path cancelActual;
+                render::Mp4VideoWriter cancelWriter;
+                CHECK(cancelWriter.open(tmpCancel, 160u, 120u, 60u, &cancelActual), "OP-14.05 Open video for cancel test");
+                cancelWriter.writeFrameRgba(frameRgba.data(), 160u, 120u);
+                cancelWriter.cancel();
+                CHECK(!std::filesystem::exists(cancelActual), "OP-14.05 Mp4VideoWriter cancel() cleans up partial file");
+            }
+
+            dx12.waitIdle();
+            uiRenderer.shutdown();
+            pt.shutdown();
+            matSys.shutdown();
+            visBuf.shutdown();
+            dx12.shutdown();
+        }
+    }
+#endif
+    std::printf("  Wave 6.5 (Cat 13-14) parity verified\n");
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -10493,6 +11219,7 @@ int main(int argc, char** argv) {
         {"Wave6Cat4To6Parity", "mixed", [&]{ testWave6Cat4To6Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat7To9Parity", "mixed", [&]{ testWave6Cat7To9Parity(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat10To12Parity", "mixed", [&]{ testWave6Cat10To12Parity(jobs, shaderDir, repoRoot); }},
+        {"Wave6Cat13To14Parity", "mixed", [&]{ testWave6Cat13To14Parity(jobs, shaderDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

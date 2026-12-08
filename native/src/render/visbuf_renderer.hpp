@@ -152,6 +152,9 @@ public:
     // P1-04: Updates a single mesh's resident material palette table in-place. Returns false if full upload is required.
     bool updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const u32> matTable);
 
+    // Updates a single mesh's Cubic UV Projection matrix in-place without rebuilding mega-buffers or BLAS.
+    bool updateMeshUvProjectionInPlace(u32 meshIdx, bool hasCustom, const Mat4d& localProj);
+
     // P1-15: Draws depth-tested 3D world lines (standalone splines & dangling patch spans) after DXR resolve.
     // Expects `targets.colorTex` in RENDER_TARGET and `targets.depthBuf` in DEPTH_STENCIL_WRITE.
     void renderWorldLinesOverlay(ID3D12GraphicsCommandList7* cmd,
