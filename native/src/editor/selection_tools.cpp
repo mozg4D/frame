@@ -344,12 +344,13 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     const auto& mIdxs   = scene.meshIndices();
 
     struct Candidate {
-        EntityId id;
-        u32      occKey;
-        u32      meshIndex;
-        Mat4d    world;
-        f64      sphereT;
-        bool     transparent;
+        EntityId                 id;
+        u32                      occKey;
+        u32                      meshIndex;
+        Mat4d                    world;
+        f64                      sphereT;
+        bool                     transparent;
+        ActiveSymmetryOccurrence symOcc{};
     };
     std::vector<Candidate> cands;
     cands.reserve(64);
@@ -388,8 +389,11 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     const auto& matTypes = scene.matTypes();
     const auto& colors   = scene.colors();
 
-    if (scene.hasActiveGenerators() && !scene.lastEvaluatedOccurrences().empty()) {
-        const auto& occs = scene.lastEvaluatedOccurrences();
+    if (scene.hasActiveGenerators()) {
+        std::vector<EvaluatedOccurrence> localOccs;
+        const auto& occs = !scene.lastEvaluatedOccurrences().empty()
+            ? scene.lastEvaluatedOccurrences()
+            : (scene.collectEvaluatedOccurrences(localOccs, true), localOccs);
         for (u32 oi = 0; oi < static_cast<u32>(occs.size()); ++oi) {
             const auto& occ = occs[oi];
             if ((occ.flags & kEntityVisible) == 0 || occ.meshIndex == kInvalidU32) continue;
@@ -398,11 +402,17 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
             const f64 wr = static_cast<f64>(ls.r) * occ.world.maxAxisScale();
             f64 t = 0.0;
             if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
-                const EntityId pickId = (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid())
-                                            ? occ.symmetrySourceId
-                                            : occ.ownerId;
+                ActiveSymmetryOccurrence symOcc{};
+                EntityId pickId = occ.ownerId;
+                if (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid()) {
+                    pickId             = occ.symmetrySourceId;
+                    symOcc.sourceId    = occ.symmetrySourceId;
+                    symOcc.ownerId     = occ.ownerId;
+                    symOcc.sourceToOcc = occ.sourceToOccurrence;
+                    symOcc.active      = true;
+                }
                 const bool transp = isMatTransparent(occ.materialId, occ.matType, occ.colorRgba8);
-                cands.push_back({pickId, oi + 1u, occ.meshIndex, occ.world, t, transp});
+                cands.push_back({pickId, oi + 1u, occ.meshIndex, occ.world, t, transp, symOcc});
             }
         }
     } else {
@@ -415,7 +425,7 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
             f64 t = 0.0;
             if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
                 const bool transp = isMatTransparent(matIds[i], matTypes[i], colors[i]);
-                cands.push_back({ids[i], i + 1u, mIdxs[i], worlds[i], t, transp});
+                cands.push_back({ids[i], i + 1u, mIdxs[i], worlds[i], t, transp, {}});
             }
         }
     }
@@ -425,10 +435,11 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     });
 
     struct LayerHit {
-        EntityId id;
-        u32      occKey;
-        f64      distance;
-        bool     transparent;
+        EntityId                 id;
+        u32                      occKey;
+        f64                      distance;
+        bool                     transparent;
+        ActiveSymmetryOccurrence symOcc{};
     };
     std::vector<LayerHit> hits;
     hits.reserve(std::min<size_t>(cands.size(), maxResults));
@@ -438,7 +449,7 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     for (size_t k = 0; k < limit; ++k) {
         const u32 mIdx = cands[k].meshIndex;
         if (mIdx >= meshes.size()) {
-            hits.push_back({cands[k].id, cands[k].occKey, cands[k].sphereT, cands[k].transparent});
+            hits.push_back({cands[k].id, cands[k].occKey, cands[k].sphereT, cands[k].transparent, cands[k].symOcc});
             continue;
         }
         const CanonicalMesh& cm = meshes[mIdx];
@@ -470,7 +481,7 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
         if (anyTri) {
             const Vec3d hitWorld = cands[k].world.transformPoint(roL + rdUnit * bestLocalT);
             const f64 worldT = dot(hitWorld - rayOriginWorld, rayDirWorld);
-            if (worldT > 0.0) hits.push_back({cands[k].id, cands[k].occKey, worldT, cands[k].transparent});
+            if (worldT > 0.0) hits.push_back({cands[k].id, cands[k].occKey, worldT, cands[k].transparent, cands[k].symOcc});
         }
     }
 
@@ -487,10 +498,12 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     for (const auto& h : hits) {
         if (uniqueHits.size() >= maxResults) break;
         const bool dupSameDepth = std::find_if(uniqueHits.begin(), uniqueHits.end(), [&](const RayPickHit& u) {
-            return u.id == h.id && std::abs(u.distance - h.distance) <= 1e-4;
+            return u.id == h.id &&
+                   u.symOcc.active == h.symOcc.active &&
+                   std::abs(u.distance - h.distance) <= 1e-4;
         }) != uniqueHits.end();
         if (!dupSameDepth) {
-            uniqueHits.push_back({h.id, h.distance});
+            uniqueHits.push_back({h.id, h.distance, h.symOcc});
         }
     }
     return uniqueHits;
@@ -503,10 +516,26 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
                                         u32 viewH,
                                         f32 mouseX,
                                         f32 mouseY,
-                                        EntityId gpuFrontHit) {
+                                        EntityId gpuFrontHit,
+                                        ActiveSymmetryOccurrence gpuFrontSymOcc,
+                                        ActiveSymmetryOccurrence* outSymOcc) {
+    if (outSymOcc) *outSymOcc = {};
     auto vecEq = [](const Vec3d& a, const Vec3d& b) {
         return a.x == b.x && a.y == b.y && a.z == b.z;
     };
+    auto symOccEq = [](const ActiveSymmetryOccurrence& a, const ActiveSymmetryOccurrence& b) {
+        if (a.active != b.active) return false;
+        if (!a.active) return true;
+        if (a.sourceId != b.sourceId || a.ownerId != b.ownerId) return false;
+        for (int k = 0; k < 16; ++k) {
+            if (std::abs(a.sourceToOcc.m[k] - b.sourceToOcc.m[k]) > 1e-5) return false;
+        }
+        return true;
+    };
+    auto entryEq = [&](const StackEntry& a, const StackEntry& b) {
+        return a.id == b.id && symOccEq(a.symOcc, b.symOcc);
+    };
+
     const CameraPoseSnapshot curPose = cam.capturePose();
     const Vec3d curEye = cam.positionWorld();
     const f32 curFovY = cam.fovYRad();
@@ -536,7 +565,7 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
     const bool selectionSame =
         hasLastClick_ &&
         (curSelection == lastSelection_ ||
-         (lastReturned_.isValid() && curSelection.size() == 1 && curSelection[0] == lastReturned_));
+         (lastReturned_.id.isValid() && curSelection.size() == 1 && curSelection[0] == lastReturned_.id));
 
     const f32 dx = mouseX - lastX_;
     const f32 dy = mouseY - lastY_;
@@ -549,11 +578,12 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
 
     if (sameSpot && stack_.size() > 1) {
         stackIndex_ = (stackIndex_ + 1) % stack_.size();
-        const EntityId next = stack_[stackIndex_];
-        if (scene.isAlive(next)) {
+        const StackEntry& next = stack_[stackIndex_];
+        if (scene.isAlive(next.id)) {
             lastSelection_ = curSelection;
             lastReturned_  = next;
-            return next;
+            if (outSymOcc) *outSymOcc = next.symOcc;
+            return next.id;
         }
     }
 
@@ -570,6 +600,8 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
         lastSelection_     = curSelection;
     };
 
+    const StackEntry frontEntry{gpuFrontHit, gpuFrontSymOcc};
+
     if (sameSpot) {
         // Keep initial click anchor (lastX_, lastY_) intact while building stacked hits!
         saveContext();
@@ -579,25 +611,30 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
         Vec3d ro{}, rd{};
         cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, ro, rd);
         const auto all = rayPickAllEntities(scene, meshes, ro, rd, 32);
-        for (const auto& h : all) stack_.push_back(h.id);
+        for (const auto& h : all) stack_.push_back({h.id, h.symOcc});
         if (gpuFrontHit.isValid() && scene.isAlive(gpuFrontHit)) {
-            if (std::find(stack_.begin(), stack_.end(), gpuFrontHit) == stack_.end()) {
-                stack_.insert(stack_.begin(), gpuFrontHit);
+            const bool exists = std::find_if(stack_.begin(), stack_.end(), [&](const StackEntry& e) {
+                return entryEq(e, frontEntry);
+            }) != stack_.end();
+            if (!exists) {
+                stack_.insert(stack_.begin(), frontEntry);
             }
         }
         if (stack_.size() > 1) {
-            // Advance past front hit onto the next occluded/transparent layer!
-            if (stack_[0] == gpuFrontHit) stackIndex_ = 1;
+            // Advance past front hit onto the next occluded/transparent layer or reflection!
+            if (entryEq(stack_[0], frontEntry)) stackIndex_ = 1;
             lastReturned_ = stack_[stackIndex_];
-            return lastReturned_;
+            if (outSymOcc) *outSymOcc = lastReturned_.symOcc;
+            return lastReturned_.id;
         }
         if (gpuFrontHit.isValid() && scene.isAlive(gpuFrontHit)) {
-            if (stack_.empty()) stack_.push_back(gpuFrontHit);
-            lastReturned_ = gpuFrontHit;
+            if (stack_.empty()) stack_.push_back(frontEntry);
+            lastReturned_ = frontEntry;
+            if (outSymOcc) *outSymOcc = frontEntry.symOcc;
             return gpuFrontHit;
         }
         hasLastClick_ = false;
-        lastReturned_ = EntityId::invalid();
+        lastReturned_ = {};
         return EntityId::invalid();
     }
 
@@ -609,13 +646,14 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
         lastY_        = mouseY;
         hasLastClick_ = true;
         saveContext();
-        stack_.push_back(gpuFrontHit);
-        lastReturned_ = gpuFrontHit;
+        stack_.push_back(frontEntry);
+        lastReturned_ = frontEntry;
+        if (outSymOcc) *outSymOcc = frontEntry.symOcc;
         return gpuFrontHit;
     }
     hasLastClick_ = false;
     lastSelection_.clear();
-    lastReturned_ = EntityId::invalid();
+    lastReturned_ = {};
     return EntityId::invalid();
 }
 

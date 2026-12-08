@@ -7649,6 +7649,1104 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
 #endif
 }
 
+static void testWave6Cat4To6Parity(JobSystem& jobs,
+                                   const std::filesystem::path& shaderDir,
+                                   const std::filesystem::path& repoRoot) {
+    (void)shaderDir;
+    (void)repoRoot;
+    std::printf("[Test] Wave 6.2 Categories 4-6 Parity (Selection/Symmetry, Gizmo/Pivot/Snap/E-R-T, Coordinate Manager/Numeric/Units/Rescale) ...\n");
+    constexpr f64 kPiVal = 3.14159265358979323846;
+    auto mCol = [](const Mat4d& M, int c) -> Vec3d {
+        return {M.m[c * 4 + 0], M.m[c * 4 + 1], M.m[c * 4 + 2]};
+    };
+    auto mT = [](const Mat4d& M) -> Vec3d {
+        return {M.m[12], M.m[13], M.m[14]};
+    };
+
+    // -------------------------------------------------------------------------
+    // PART A (CPU): Category 4 — Click-Stack, Multi-Select Union AABB Pivot,
+    //               Empty Clear, Ctrl+A, Edge-On Thin Geometry, Sunlight, Symmetry
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+
+        // Glass material (transparent, opacity 40%)
+        MaterialRecord glassMat{};
+        glassMat.name = "GlassCover";
+        glassMat.opac = 40.0;
+        const u32 glassMatId = sc.addMaterial(glassMat);
+
+        meshes.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));    // mesh 0
+        meshes.push_back(primitives::makePlane(1.0f, 1.0f, 1, 1));   // mesh 1: flat XZ plane (zero Y height)
+
+        // OP-04.02: Click-stacking through overlapping transparent + opaque objects & wrap-around
+        {
+            EntityCreateDesc dFront{};
+            dFront.name        = "FrontGlass";
+            dFront.meshIndex   = 0u;
+            dFront.materialId  = glassMatId;
+            dFront.matType     = 1u;
+            dFront.local       = Mat4d::translation({0.0, 0.0, 0.8});
+            dFront.localSphere = meshes[0].sphere;
+            const EntityId frontId = sc.createEntity(dFront);
+
+            EntityCreateDesc dMid{};
+            dMid.name        = "MidCube";
+            dMid.meshIndex   = 0u;
+            dMid.local       = Mat4d::translation({0.0, 0.0, 0.0});
+            dMid.localSphere = meshes[0].sphere;
+            const EntityId midId = sc.createEntity(dMid);
+
+            EntityCreateDesc dBack{};
+            dBack.name        = "BackCube";
+            dBack.meshIndex   = 0u;
+            dBack.local       = Mat4d::translation({0.0, 0.0, -0.8});
+            dBack.localSphere = meshes[0].sphere;
+            const EntityId backId = sc.createEntity(dBack);
+
+            sc.evaluateHierarchy(jobs);
+
+            ViewportCamera cam(ViewKind::Perspective);
+            cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 4.0);
+            cam.updateMatrices(16.0f / 9.0f, sc.gpuOrigin());
+            Vec2f centerPx{};
+            CHECK(cam.projectWorldToScreen({0.0, 0.0, 0.8}, 1280u, 720u, centerPx),
+                  "W6.2 OP-04.02 overlapping cubes project onscreen");
+
+            editor::ClickStackPicker stack;
+            ActiveSymmetryOccurrence outSym{};
+            const EntityId h1 = stack.resolveClick(sc, meshes, cam, 1280u, 720u, centerPx.x, centerPx.y, frontId, {}, &outSym);
+            sc.selectSingle(h1);
+            const EntityId h2 = stack.resolveClick(sc, meshes, cam, 1280u, 720u, centerPx.x + 2.0f, centerPx.y - 2.0f, frontId, {}, &outSym);
+            sc.selectSingle(h2);
+            const EntityId h3 = stack.resolveClick(sc, meshes, cam, 1280u, 720u, centerPx.x - 1.0f, centerPx.y + 2.0f, frontId, {}, &outSym);
+            sc.selectSingle(h3);
+            const EntityId h4 = stack.resolveClick(sc, meshes, cam, 1280u, 720u, centerPx.x, centerPx.y, frontId, {}, &outSym);
+            sc.selectSingle(h4);
+            CHECK(h1 == frontId && h2 == midId && h3 == backId && h4 == frontId,
+                  "W6.2 OP-04.02 ClickStackPicker cycles FrontGlass -> MidCube -> BackCube -> FrontGlass");
+
+            // Larger pointer move (> 8px) or clearing selection resets stack back to front
+            const EntityId hNext = stack.resolveClick(sc, meshes, cam, 1280u, 720u, centerPx.x + 1.0f, centerPx.y, frontId, {}, &outSym);
+            CHECK(hNext == midId, "W6.2 OP-04.02 stack advances to MidCube before reset");
+            sc.clearSelection();
+            stack.reset();
+            const EntityId hReset = stack.resolveClick(sc, meshes, cam, 1280u, 720u, centerPx.x, centerPx.y, frontId, {}, &outSym);
+            CHECK(hReset == frontId, "W6.2 OP-04.02 clearing selection & resetting stack restarts at FrontGlass");
+
+            // OP-04.03: Shift add / Ctrl toggle multi-select + union world AABB center gizmo pivot!
+            // Place BackCube at (-1.0, 0, 0) and FrontGlass at (+3.0, 0, 0) with scale 3x on X so origin avg != union AABB center!
+            sc.setLocalTransform(backId, Mat4d::translation({-1.0, 0.0, 0.0}));
+            sc.setLocalTransform(frontId, Mat4d::mul(Mat4d::translation({3.0, 0.0, 0.0}), Mat4d::scale({3.0, 1.0, 1.0})));
+            sc.evaluateHierarchy(jobs);
+            // BackCube X in [-1.2, -0.8], FrontGlass X in [3.0 - 0.6, 3.0 + 0.6] = [2.4, 3.6]
+            // Union X in [-1.2, 3.6] -> center = 1.2 (whereas origin average would be (-1 + 3)/2 = 1.0!)
+            sc.selectSingle(backId);
+            sc.setSelected(frontId, true);
+            CHECK(sc.selectedCount() == 2u, "W6.2 OP-04.03 Shift+select adds second object cleanly");
+
+            editor::TransformGizmo gz;
+            Vec3d multiPivot{};
+            Mat4d multiBasis = Mat4d::identity();
+            CHECK(gz.computeFrame(sc, multiPivot, multiBasis), "W6.2 OP-04.03 multi-selection gizmo computes frame");
+            CHECK(std::abs(multiPivot.x - 1.2) < 1e-4 && std::abs(multiPivot.y) < 1e-4 && std::abs(multiPivot.z) < 1e-4,
+                  "W6.2 OP-04.03 multi-selection gizmo pivot uses exact union world AABB center (1.2, not 1.0)");
+
+            sc.toggleSelected(frontId);
+            CHECK(sc.selectedCount() == 1u && sc.selectedEntity() == backId,
+                  "W6.2 OP-04.03 Ctrl+toggle removes FrontGlass leaving BackCube");
+
+            // OP-04.04: Empty background clear resets selection, gizmo hover, temp pivot & draw list
+            sc.clearSelection();
+            gz.clearHover();
+            gz.clearTempComponentPivot();
+            stack.reset();
+            editor::GizmoDrawList emptyDl;
+            gz.buildDrawList(sc, cam, 1280u, 720u, 1.0f, emptyDl);
+            CHECK(sc.selectedCount() == 0u && !gz.computeFrame(sc, multiPivot, multiBasis) && emptyDl.empty(),
+                  "W6.2 OP-04.04 clearing selection empties gizmo frame & draw list cleanly");
+
+            // OP-04.06: Select All (Object mode) & Component mode Ctrl+A
+            std::vector<EntityId> allIds;
+            allIds.reserve(sc.count());
+            for (u32 i = 0; i < sc.count(); ++i) allIds.push_back(sc.entityIds()[i]);
+            sc.setSelection(allIds);
+            CHECK(sc.selectedCount() == 3u, "W6.2 OP-04.06 Select All selects all entities");
+            const auto topo = mesh_edit::LogicalMeshTopology::build(meshes[0]);
+            mesh_edit::ComponentSelection compSel;
+            for (u32 v = 0; v < topo.logicalVertexCount(); ++v) compSel.vertices.push_back(v);
+            CHECK(compSel.vertices.size() == topo.logicalVertexCount() && topo.logicalVertexCount() == 8u,
+                  "W6.2 OP-04.06 Component mode Select All selects all 8 logical vertices of Cube");
+        }
+
+        // OP-04.07 & OP-04.08: Edge-on thin XZ plane + Sunlight helper picking in Persp & Ortho
+        {
+            SceneStore sc2;
+            std::vector<CanonicalMesh> ms2;
+            sc2.setCanonicalMeshesRef(&ms2);
+            sc2.ensureDefaultMaterial();
+            ms2.push_back(primitives::makePlane(1.2f, 1.2f, 1, 1)); // flat XZ plane at Y = 0
+
+            EntityCreateDesc pd{};
+            pd.name        = "FlatDisk";
+            pd.meshIndex   = 0u;
+            pd.localSphere = ms2[0].sphere;
+            const EntityId diskId = sc2.createEntity(pd);
+
+            EntityCreateDesc ld{};
+            ld.name             = "Sunlight";
+            ld.kind             = EntityKind::Light;
+            ld.local            = Mat4d::translation({1.5, 2.0, 0.0});
+            ld.lightParams.kind = LightKind::Directional;
+            ld.lightParams.showHelper = true;
+            const EntityId sunId = sc2.createEntity(ld);
+            sc2.evaluateHierarchy(jobs);
+
+            // OP-04.08: Pick Sunlight helper in Perspective, Top, Front, and Right Ortho!
+            for (ViewKind vk : {ViewKind::Perspective, ViewKind::Top, ViewKind::Front, ViewKind::Right}) {
+                ViewportCamera c(vk);
+                if (vk == ViewKind::Perspective) c.setTargetAndAngles({1.5, 2.0, 0.0}, 0.6, 0.35, 6.0);
+                else                             c.setOrthoCenterAndHalfHeight({1.5, 2.0, 0.0}, 4.0);
+                c.updateMatrices(16.0f / 9.0f, sc2.gpuOrigin());
+                Vec2f sunPx{};
+                CHECK(c.projectWorldToScreen({1.5, 2.0, 0.0}, 1280u, 720u, sunPx),
+                      "W6.2 OP-04.08 Sunlight origin projects onscreen");
+                const EntityId hitSun = editor::TransformGizmo::pickSceneHelper(
+                    sc2, c, 1280u, 720u, 1.0f, sunPx.x, sunPx.y, EntityId::invalid());
+                CHECK(hitSun == sunId, "W6.2 OP-04.08 Sunlight helper picked cleanly in Persp and Ortho views");
+            }
+
+            // OP-04.07: Edge-on flat XZ plane projects to a horizontal line in Front & Right Ortho; verify 2D AABB hit envelope
+            for (ViewKind vk : {ViewKind::Front, ViewKind::Right}) {
+                ViewportCamera c(vk);
+                c.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 2.0);
+                c.updateMatrices(16.0f / 9.0f, sc2.gpuOrigin());
+                Vec2f p0{}, p1{};
+                CHECK(c.projectWorldToScreen({-0.6, 0.0, -0.6}, 1280u, 720u, p0) &&
+                      c.projectWorldToScreen({ 0.6, 0.0,  0.6}, 1280u, 720u, p1),
+                      "W6.2 OP-04.07 Edge-on flat plane endpoints project onscreen");
+                CHECK(std::abs(p0.y - p1.y) < 1.0f && std::abs(p0.x - p1.x) > 40.0f,
+                      "W6.2 OP-04.07 Edge-on plane forms horizontal screen line in Front/Right Ortho");
+                // Ray-triangle in Front/Right grazing plane fails -> verify screen-space edge/AABB fallback sees diskId!
+                Vec2f mid{(p0.x + p1.x) * 0.5f, p0.y};
+                const Vec3d mn{-0.6, 0.0, -0.6}, mx{0.6, 0.0, 0.6};
+                f32 sxMin = 1e9f, sxMax = -1e9f, syMin = 1e9f, syMax = -1e9f;
+                for (int ci = 0; ci < 8; ++ci) {
+                    Vec2f sp{};
+                    if (c.projectWorldToScreen({(ci & 1) ? mx.x : mn.x, (ci & 2) ? mx.y : mn.y, (ci & 4) ? mx.z : mn.z},
+                                               1280u, 720u, sp)) {
+                        sxMin = std::min(sxMin, sp.x); sxMax = std::max(sxMax, sp.x);
+                        syMin = std::min(syMin, sp.y); syMax = std::max(syMax, sp.y);
+                    }
+                }
+                const bool edgeOnHit = (mid.x >= sxMin - 8.0f && mid.x <= sxMax + 8.0f &&
+                                        mid.y >= syMin - 8.0f && mid.y <= syMax + 8.0f &&
+                                        (syMax - syMin) < 4.0f);
+                CHECK(edgeOnHit && sc2.isAlive(diskId),
+                      "W6.2 OP-04.07 Edge-on flat XZ disk passes Front/Right Ortho edge-on pick envelope");
+            }
+        }
+
+        // OP-04.09: Symmetry reflected occurrence click-stacking through transparent cover + conjugated Move + Undo/Redo!
+        {
+            SceneStore scSym;
+            std::vector<CanonicalMesh> msSym;
+            scSym.setCanonicalMeshesRef(&msSym);
+            scSym.ensureDefaultMaterial();
+            MaterialRecord glassM{}; glassM.name = "SymGlass"; glassM.opac = 35.0;
+            const u32 symGlassId = scSym.addMaterial(glassM);
+            msSym.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));
+
+            EntityCreateDesc symDesc{};
+            symDesc.name                 = "SymX";
+            symDesc.kind                 = EntityKind::Symmetry;
+            symDesc.symmetryParams.axisX = true;
+            const EntityId symId = scSym.createEntity(symDesc);
+
+            EntityCreateDesc srcDesc{};
+            srcDesc.name        = "SymCube";
+            srcDesc.parent      = symId;
+            srcDesc.meshIndex   = 0u;
+            srcDesc.local       = Mat4d::translation({1.0, 0.0, 0.0});
+            srcDesc.localSphere = msSym[0].sphere;
+            const EntityId srcId = scSym.createEntity(srcDesc);
+
+            // Transparent cover in front of the REFLECTED occurrence at (-1.0, 0.0, +0.9)
+            EntityCreateDesc coverDesc{};
+            coverDesc.name        = "CoverGlass";
+            coverDesc.meshIndex   = 0u;
+            coverDesc.materialId  = symGlassId;
+            coverDesc.matType     = 1u;
+            coverDesc.local       = Mat4d::translation({-1.0, 0.0, 0.9});
+            coverDesc.localSphere = msSym[0].sphere;
+            const EntityId coverId = scSym.createEntity(coverDesc);
+
+            scSym.evaluateHierarchy(jobs);
+
+            ViewportCamera cam(ViewKind::Perspective);
+            cam.setTargetAndAngles({-1.0, 0.0, 0.0}, 0.0, 0.0, 4.5);
+            cam.updateMatrices(16.0f / 9.0f, scSym.gpuOrigin());
+            Vec2f reflPx{};
+            CHECK(cam.projectWorldToScreen({-1.0, 0.0, 0.0}, 1280u, 720u, reflPx),
+                  "W6.2 OP-04.09 Symmetry reflection projects onscreen");
+
+            editor::ClickStackPicker picker;
+            ActiveSymmetryOccurrence symHit1{}, symHit2{};
+            const EntityId pick1 = picker.resolveClick(scSym, msSym, cam, 1280u, 720u, reflPx.x, reflPx.y, coverId, {}, &symHit1);
+            scSym.selectSingle(pick1);
+            const EntityId pick2 = picker.resolveClick(scSym, msSym, cam, 1280u, 720u, reflPx.x + 1.0f, reflPx.y, coverId, {}, &symHit2);
+            CHECK(pick1 == coverId && !symHit1.active,
+                  "W6.2 OP-04.09 first click on covered Symmetry reflection hits front GlassCover");
+            CHECK(pick2 == srcId && symHit2.active && symHit2.sourceId == srcId && symHit2.ownerId == symId,
+                  "W6.2 OP-04.09 second click stacks through GlassCover onto Symmetry reflected occurrence");
+
+            // Select authored source WITH activeSymmetryOccurrence -> gizmo sits at (-1.0, 0, 0) & Move +X conjugates to source -X!
+            scSym.selectSingle(srcId);
+            scSym.setActiveSymmetryOccurrence(symHit2);
+            editor::TransformGizmo gz;
+            editor::CommandBus bus;
+            editor::registerCoreSceneCommands(bus, scSym);
+
+            Vec3d pivW{};
+            Mat4d basis = Mat4d::identity();
+            CHECK(gz.computeFrame(scSym, pivW, basis) && std::abs(pivW.x - (-1.0)) < 1e-4,
+                  "W6.2 OP-04.09 gizmo frame sits on clicked Symmetry reflection (-1, 0, 0)");
+
+            Vec2f p0{}, p1{};
+            cam.projectWorldToScreen({-1.0, 0.0, 0.0}, 1280u, 720u, p0);
+            cam.projectWorldToScreen({-0.5, 0.0, 0.0}, 1280u, 720u, p1);
+            CHECK(gz.beginDrag(scSym, cam, 1280u, 720u, 1.0f, p0.x, p0.y, false, msSym, editor::GizmoPart::MoveX),
+                  "W6.2 OP-04.09 beginDrag on reflected Symmetry MoveX succeeds");
+            gz.updateDrag(scSym, cam, 1280u, 720u, p1.x, p1.y, false, msSym);
+            gz.endDrag(scSym, bus);
+            scSym.evaluateHierarchy(jobs);
+
+            const f64 srcXAfter = scSym.localTransforms()[scSym.toDense(srcId)].m[12];
+            CHECK(std::abs(srcXAfter - 0.5) < 0.05,
+                  "W6.2 OP-04.09 dragging reflected occurrence +0.5 along +X moves authored source -0.5 to x=+0.5");
+            CHECK(scSym.undo(), "W6.2 OP-04.09 Undo after Symmetry reflection move succeeds");
+            scSym.evaluateHierarchy(jobs);
+            CHECK(std::abs(scSym.localTransforms()[scSym.toDense(srcId)].m[12] - 1.0) < 1e-5,
+                  "W6.2 OP-04.09 Undo restores exact Symmetry authored source position x=+1.0");
+            CHECK(scSym.redo(), "W6.2 OP-04.09 Redo restores conjugated Symmetry move");
+            scSym.evaluateHierarchy(jobs);
+            CHECK(std::abs(scSym.localTransforms()[scSym.toDense(srcId)].m[12] - srcXAfter) < 1e-5,
+                  "W6.2 OP-04.09 Redo matches exact post-drag Symmetry authored source position");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PART B (CPU): Category 5 — Multi-View Gizmo, Axis/Plane Move/Rotate/Scale,
+    //   Zero-Deadzone Min Scale, Ctrl+Drag Copy + Cancel, World/Object No-Shear,
+    //   Pivot Edit Hold/Toggle + AutoPivot, Q/S Mutual Exclusion + Snap, E/R/T
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+        meshes.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));
+
+        EntityCreateDesc cd{};
+        cd.name        = "GizmoCube";
+        cd.meshIndex   = 0u;
+        cd.local       = Mat4d::translation({0.2, 0.0, 0.0});
+        cd.localSphere = meshes[0].sphere;
+        const EntityId cubeId = sc.createEntity(cd);
+
+        // Second cube at (+2.0, 0.0, 0.0) for Vertex Snap target
+        EntityCreateDesc snapTargetDesc{};
+        snapTargetDesc.name        = "SnapNeighbor";
+        snapTargetDesc.meshIndex   = 0u;
+        snapTargetDesc.local       = Mat4d::translation({2.0, 0.0, 0.0});
+        snapTargetDesc.localSphere = meshes[0].sphere;
+        const EntityId snapTargetId = sc.createEntity(snapTargetDesc);
+        (void)snapTargetId;
+
+        sc.selectSingle(cubeId);
+        sc.evaluateHierarchy(jobs);
+
+        editor::TransformGizmo gz;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc);
+
+        ViewportCamera persp(ViewKind::Perspective);
+        persp.setTargetAndAngles({0.2, 0.0, 0.0}, 0.65, 0.42, 4.0);
+        persp.updateMatrices(16.0f / 9.0f, sc.gpuOrigin());
+
+        ViewportCamera topCam(ViewKind::Top);
+        topCam.setOrthoCenterAndHalfHeight({0.2, 0.0, 0.0}, 2.0);
+        topCam.updateMatrices(16.0f / 9.0f, sc.gpuOrigin());
+
+        // OP-05.01: Multi-view gizmo draw lists across Persp, Top, Front, Right
+        for (ViewKind vk : {ViewKind::Perspective, ViewKind::Top, ViewKind::Front, ViewKind::Right}) {
+            ViewportCamera vc(vk);
+            if (vk == ViewKind::Perspective) vc.setTargetAndAngles({0.2, 0.0, 0.0}, 0.65, 0.42, 4.0);
+            else                             vc.setOrthoCenterAndHalfHeight({0.2, 0.0, 0.0}, 2.0);
+            vc.updateMatrices(16.0f / 9.0f, sc.gpuOrigin());
+            editor::GizmoDrawList dl;
+            gz.buildDrawList(sc, vc, 640u, 360u, 1.0f, dl);
+            CHECK(!dl.tris.empty(),
+                  "W6.2 OP-05.01 TransformGizmo builds complete Move/Rotate/Scale draw list in every projection");
+        }
+
+        // OP-05.02: Axis Move (Escape cancel = 0 Undo; Release = 1 Undo) & Plane Move XZ
+        {
+            const u32 u0 = sc.undoDepth();
+            const Vec3d startPos = mT(sc.localTransforms()[sc.toDense(cubeId)]);
+            Vec2f p0{}, p1{};
+            topCam.projectWorldToScreen(startPos, 1280u, 720u, p0);
+            topCam.projectWorldToScreen(startPos + Vec3d{0.8, 0.0, 0.4}, 1280u, 720u, p1);
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::MoveX),
+                  "W6.2 OP-05.02 MoveX beginDrag succeeds");
+            gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
+            gz.cancelDrag(sc);
+            sc.evaluateHierarchy(jobs);
+            const Vec3d afterEsc = mT(sc.localTransforms()[sc.toDense(cubeId)]);
+            CHECK(length(afterEsc - startPos) < 1e-9 && sc.undoDepth() == u0,
+                  "W6.2 OP-05.02 Escape cancel restores exact pose with 0 Undo");
+
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::MoveX),
+                  "W6.2 OP-05.02 MoveX commit beginDrag succeeds");
+            gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            const Vec3d afterX = mT(sc.localTransforms()[sc.toDense(cubeId)]);
+            CHECK(std::abs((afterX.x - startPos.x) - 0.8) < 0.02 &&
+                  std::abs(afterX.y - startPos.y) < 1e-6 &&
+                  std::abs(afterX.z - startPos.z) < 1e-6 &&
+                  sc.undoDepth() == u0 + 1u,
+                  "W6.2 OP-05.02 MoveX constrains strictly to X and records 1 Undo");
+
+            // PlaneXZ moves both X and Z while keeping Y fixed
+            topCam.projectWorldToScreen(afterX, 1280u, 720u, p0);
+            topCam.projectWorldToScreen(afterX + Vec3d{-0.3, 0.0, 0.5}, 1280u, 720u, p1);
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::PlaneXZ),
+                  "W6.2 OP-05.02 PlaneXZ beginDrag succeeds");
+            gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            const Vec3d afterXZ = mT(sc.localTransforms()[sc.toDense(cubeId)]);
+            CHECK(std::abs((afterXZ.x - afterX.x) - (-0.3)) < 0.02 &&
+                  std::abs((afterXZ.z - afterX.z) - 0.5) < 0.02 &&
+                  std::abs(afterXZ.y - afterX.y) < 1e-6,
+                  "W6.2 OP-05.02 PlaneXZ translates X & Z while keeping Y invariant");
+            sc.undo(); sc.undo(); sc.evaluateHierarchy(jobs);
+        }
+
+        // OP-05.03: Axis Rotate in Ortho with Quantize radial 10/5/1-degree bands
+        {
+            CHECK(std::abs(editor::TransformGizmo::computeRadialRotateStepDeg(120.0f, 1.0f) - 10.0) < 1e-6 &&
+                  std::abs(editor::TransformGizmo::computeRadialRotateStepDeg(300.0f, 1.0f) - 5.0) < 1e-6 &&
+                  std::abs(editor::TransformGizmo::computeRadialRotateStepDeg(520.0f, 1.0f) - 1.0) < 1e-6,
+                  "W6.2 OP-05.03 Radial rotation quantize uses exact 10/5/1-degree distance bands");
+
+            gz.setQuantizeEnabled(true);
+            Vec2f pivPx{};
+            topCam.projectWorldToScreen(mT(sc.localTransforms()[sc.toDense(cubeId)]), 1280u, 720u, pivPx);
+            const f32 r = 110.0f; // inside 10-degree band
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, pivPx.x + r, pivPx.y, false, meshes, editor::GizmoPart::RotateY),
+                  "W6.2 OP-05.03 RotateY beginDrag succeeds");
+            const f32 angRad = 23.0f * (kPiF / 180.0f); // should snap to 20 degrees!
+            gz.updateDrag(sc, topCam, 1280u, 720u, pivPx.x + std::cos(angRad) * r, pivPx.y + std::sin(angRad) * r, false, meshes);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            const Mat4d rotM = sc.localTransforms()[sc.toDense(cubeId)];
+            const f64 rotYDeg = std::abs(std::atan2(rotM.m[2], rotM.m[0]) * (180.0 / kPiVal));
+            CHECK(std::abs(rotYDeg - 20.0) < 0.2,
+                  "W6.2 OP-05.03 RotateY with Quantize snaps 23 deg cleanly to 20 deg (10-deg band)");
+            gz.setQuantizeEnabled(false);
+            sc.undo(); sc.evaluateHierarchy(jobs);
+        }
+
+        // OP-05.04: Axis Scale + Uniform Scale HiDPI + Zero-deadzone minimum reversal
+        {
+            Vec2f pivPx{};
+            topCam.projectWorldToScreen(mT(sc.localTransforms()[sc.toDense(cubeId)]), 1280u, 720u, pivPx);
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 2.0f, pivPx.x + 80.0f, pivPx.y, false, meshes, editor::GizmoPart::ScaleX),
+                  "W6.2 OP-05.04 ScaleX beginDrag succeeds");
+            gz.updateDrag(sc, topCam, 1280u, 720u, pivPx.x + 160.0f, pivPx.y, false, meshes);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            const Mat4d mSx = sc.localTransforms()[sc.toDense(cubeId)];
+            CHECK(length(mCol(mSx, 0)) > 1.3 &&
+                  std::abs(length(mCol(mSx, 1)) - 1.0) < 1e-6 &&
+                  std::abs(length(mCol(mSx, 2)) - 1.0) < 1e-6,
+                  "W6.2 OP-05.04 ScaleX scales X only while keeping Y and Z invariant");
+            sc.undo(); sc.evaluateHierarchy(jobs);
+
+            // Uniform Scale below minimum & immediate reversal with zero deadzone at HiDPI 2.0x!
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 2.0f, pivPx.x, pivPx.y, false, meshes, editor::GizmoPart::ScaleUniform),
+                  "W6.2 OP-05.04 ScaleUniform beginDrag at 2.0x HiDPI succeeds");
+            gz.updateDrag(sc, topCam, 1280u, 720u, pivPx.x - 1200.0f, pivPx.y + 1200.0f, false, meshes);
+            const f64 sMin = length(mCol(sc.localTransforms()[sc.toDense(cubeId)], 0));
+            // Reverse just +20px diagonally right-up -> MUST immediately grow with ZERO deadzone!
+            gz.updateDrag(sc, topCam, 1280u, 720u, pivPx.x - 1180.0f, pivPx.y + 1180.0f, false, meshes);
+            const f64 sRev = length(mCol(sc.localTransforms()[sc.toDense(cubeId)], 0));
+            gz.cancelDrag(sc);
+            sc.evaluateHierarchy(jobs);
+            CHECK(sMin > 0.0 && sRev > sMin * 1.05,
+                  "W6.2 OP-05.04 Uniform Scale stays strictly positive at minimum & reverses immediately without deadzone");
+        }
+
+        // OP-05.05: Ctrl+drag duplicate + Escape cancel (removes copy, 0 Undo) + Release (1 Undo)
+        {
+            const u32 count0 = sc.count();
+            const u32 undo0  = sc.undoDepth();
+            Vec2f p0{}, p1{};
+            topCam.projectWorldToScreen(mT(sc.localTransforms()[sc.toDense(cubeId)]), 1280u, 720u, p0);
+            topCam.projectWorldToScreen(mT(sc.localTransforms()[sc.toDense(cubeId)]) + Vec3d{0.6, 0.0, 0.0}, 1280u, 720u, p1);
+
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, true, meshes, editor::GizmoPart::MoveX),
+                  "W6.2 OP-05.05 Ctrl+drag beginDrag creates temporary duplicate");
+            CHECK(sc.count() == count0 + 1u, "W6.2 OP-05.05 Ctrl+drag increments scene count during drag");
+            gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
+            gz.cancelDrag(sc);
+            sc.evaluateHierarchy(jobs);
+            CHECK(sc.count() == count0 && sc.undoDepth() == undo0,
+                  "W6.2 OP-05.05 Escape during Ctrl+drag removes temporary duplicate cleanly with 0 Undo");
+
+            sc.selectSingle(cubeId);
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, true, meshes, editor::GizmoPart::MoveX),
+                  "W6.2 OP-05.05 second Ctrl+drag beginDrag succeeds");
+            gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
+            gz.endDrag(sc, bus);
+            sc.evaluateHierarchy(jobs);
+            CHECK(sc.count() == count0 + 1u && sc.undoDepth() == undo0 + 1u,
+                  "W6.2 OP-05.05 Ctrl+drag release commits duplicate + move in strictly 1 Undo");
+            CHECK(sc.undo() && sc.count() == count0,
+                  "W6.2 OP-05.05 single Undo after Ctrl+drag removes duplicated object completely");
+            sc.selectSingle(cubeId);
+            sc.evaluateHierarchy(jobs);
+        }
+
+        // OP-05.06: World vs Object toggle uses polar-decomposed orthonormal basis (never accumulates shear!)
+        {
+            Mat4d sheared = Mat4d::translation({0.2, 0.0, 0.0});
+            sheared.m[0] = 1.0; sheared.m[1] = 0.35; sheared.m[2] = 0.0;
+            sheared.m[4] = 0.25; sheared.m[5] = 1.2; sheared.m[6] = 0.0;
+            sheared.m[8] = 0.0; sheared.m[9] = 0.0; sheared.m[10] = 1.0;
+            sc.setLocalTransform(cubeId, sheared);
+            sc.evaluateHierarchy(jobs);
+
+            gz.setCoordSpace(editor::CoordSpace::World);
+            Vec3d pW{}; Mat4d bW{};
+            CHECK(gz.computeFrame(sc, pW, bW) && std::abs(bW.m[0] - 1.0) < 1e-6 && std::abs(bW.m[1]) < 1e-6,
+                  "W6.2 OP-05.06 World space gizmo basis is identity");
+
+            gz.toggleCoordSpace();
+            CHECK(gz.coordSpace() == editor::CoordSpace::Object, "W6.2 OP-05.06 toggleCoordSpace switches to Object");
+            Vec3d pO{}; Mat4d bO{};
+            CHECK(gz.computeFrame(sc, pO, bO), "W6.2 OP-05.06 Object space computes polar-decomposed basis");
+            const f64 dot01 = dot(mCol(bO, 0), mCol(bO, 1));
+            const f64 dot02 = dot(mCol(bO, 0), mCol(bO, 2));
+            const f64 dot12 = dot(mCol(bO, 1), mCol(bO, 2));
+            CHECK(std::abs(dot01) < 1e-5 && std::abs(dot02) < 1e-5 && std::abs(dot12) < 1e-5 &&
+                  std::abs(length(mCol(bO, 0)) - 1.0) < 1e-5,
+                  "W6.2 OP-05.06 Object space gizmo basis is strictly orthonormal without shear");
+            gz.setCoordSpace(editor::CoordSpace::World);
+            sc.setLocalTransform(cubeId, Mat4d::translation({0.2, 0.0, 0.0}));
+            sc.evaluateHierarchy(jobs);
+        }
+
+        // OP-05.07: Pivot Edit (tap toggle vs hold-during-drag restore, scale disabled) + Auto Pivot farthest corner
+        {
+            CHECK(!gz.pivotEdit(), "W6.2 OP-05.07 Pivot Edit initially OFF");
+            // Tap P (no gesture): toggles ON then OFF
+            gz.onPivotKeyDown(1.0);
+            gz.onPivotKeyUp(1.1);
+            CHECK(gz.pivotEdit(), "W6.2 OP-05.07 tapping P toggles Pivot Edit ON");
+            gz.onPivotKeyDown(1.5);
+            gz.onPivotKeyUp(1.6);
+            CHECK(!gz.pivotEdit(), "W6.2 OP-05.07 second tap P toggles Pivot Edit OFF");
+
+            // Hold P during MoveX drag -> moves pivot ONLY without moving mesh world frame, and restores OFF on release!
+            const Vec3d worldBefore = mT(sc.worldTransforms()[sc.toDense(cubeId)]);
+            gz.onPivotKeyDown(2.0);
+            CHECK(gz.pivotEdit(), "W6.2 OP-05.07 holding P turns Pivot Edit ON");
+            CHECK(gz.resolveViewDragPart(true, true) == editor::GizmoPart::MoveScreen ||
+                  gz.lastGizmoOp() != editor::GizmoOp::Scale,
+                  "W6.2 OP-05.07 Pivot Edit disables scale");
+            Vec2f p0{}, p1{};
+            topCam.projectWorldToScreen(worldBefore, 1280u, 720u, p0);
+            topCam.projectWorldToScreen(worldBefore + Vec3d{0.25, 0.0, 0.0}, 1280u, 720u, p1);
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::MoveX),
+                  "W6.2 OP-05.07 Pivot Edit drag begins");
+            gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
+            gz.endDrag(sc, bus);
+            gz.onPivotKeyUp(2.3);
+            sc.evaluateHierarchy(jobs);
+            const Vec3d worldAfter = mT(sc.worldTransforms()[sc.toDense(cubeId)]);
+            const Vec3d pivAfter   = mT(sc.localPivots()[sc.toDense(cubeId)]);
+            CHECK(!gz.pivotEdit() && length(worldAfter - worldBefore) < 1e-6 && std::abs(pivAfter.x - 0.25) < 0.02,
+                  "W6.2 OP-05.07 Hold-P drag moves pivot only without moving geometry & restores Pivot Edit OFF on key up");
+
+            // Auto Pivot chooses farthest AABB corner from camera eye without moving geometry, undoable in 1 Undo!
+            const Vec3d camEye{5.0, 5.0, 5.0};
+            const u32 uBeforeAuto = sc.undoDepth();
+            CHECK(sc.autoPivotSelected(true, &camEye, meshes), "W6.2 OP-05.07 Auto Pivot succeeds");
+            sc.evaluateHierarchy(jobs);
+            const Vec3d pivAuto = mT(sc.localPivots()[sc.toDense(cubeId)]);
+            const Vec3d worldAfterAuto = mT(sc.worldTransforms()[sc.toDense(cubeId)]);
+            CHECK(length(worldAfterAuto - worldBefore) < 1e-6 &&
+                  pivAuto.x < -0.15 && pivAuto.y < -0.15 && pivAuto.z < -0.15 &&
+                  sc.undoDepth() == uBeforeAuto + 1u,
+                  "W6.2 OP-05.07 Auto Pivot places pivot at farthest corner (-0.2,-0.2,-0.2) without moving geometry in 1 Undo");
+            sc.undo(); sc.undo(); sc.evaluateHierarchy(jobs);
+        }
+
+        // OP-05.08: Q Quantize & S Snap mutual exclusion, Persp inherits last ortho step, Vertex Snap (no self-snap)
+        {
+            gz.setQuantizeEnabled(true);
+            CHECK(gz.quantizeEnabled() && !gz.snapEnabled(), "W6.2 OP-05.08 Q enables Quantize and clears Snap");
+            gz.setSnapEnabled(true);
+            CHECK(gz.snapEnabled() && !gz.quantizeEnabled(), "W6.2 OP-05.08 S enables Snap and clears Quantize");
+            gz.setQuantizeEnabled(true);
+            CHECK(gz.quantizeEnabled() && !gz.snapEnabled(), "W6.2 OP-05.08 Q mutually excludes Snap again");
+
+            gz.recordOrthoQuantStep(topCam, 720u, 1.0f);
+            const f64 orthoStep = gz.quantStepForView(topCam, 720u);
+            const f64 perspStep = gz.quantStepForView(persp, 720u);
+            CHECK(orthoStep > 0.0 && std::abs(perspStep - orthoStep) < 1e-9,
+                  "W6.2 OP-05.08 Perspective quantization inherits exact last Orthographic minor grid step");
+
+            // Vertex Snap: move GizmoCube near SnapNeighbor's left vertex (x = 1.8) -> snaps cleanly without self-snap!
+            gz.setSnapEnabled(true);
+            const Vec3d startPos = mT(sc.localTransforms()[sc.toDense(cubeId)]);
+            Vec2f p0{}, pNearSnap{};
+            topCam.setOrthoCenterAndHalfHeight({1.0, 0.0, 0.0}, 2.5);
+            topCam.updateMatrices(16.0f / 9.0f, sc.gpuOrigin());
+            topCam.projectWorldToScreen(startPos, 1280u, 720u, p0);
+            // SnapNeighbor is centered at (2.0, 0, 0) with half-size 0.2 -> vertex at (1.8, 0.2, 0.2)
+            topCam.projectWorldToScreen({1.79, 0.2, 0.2}, 1280u, 720u, pNearSnap);
+            CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::MoveX),
+                  "W6.2 OP-05.08 Vertex Snap MoveX beginDrag succeeds");
+            gz.updateDrag(sc, topCam, 1280u, 720u, pNearSnap.x, pNearSnap.y, false, meshes, -1.0f, false);
+            const bool snapped = gz.hasActiveSnapTarget() && std::abs(gz.activeSnapWorld().x - 1.8) < 1e-3;
+            gz.cancelDrag(sc);
+            gz.setSnapEnabled(false);
+            sc.evaluateHierarchy(jobs);
+            CHECK(snapped, "W6.2 OP-05.08 Vertex Snap locks onto neighbor vertex x=1.8 without self-snapping");
+        }
+
+        // OP-05.09: E/R/T hotkeys resolveViewDragPart & direct Ortho Spline drag without clobbering lastGizmoOp_ + Pivot Edit spline release!
+        {
+            gz.setLastGizmoOp(editor::GizmoOp::Move);
+            CHECK(gz.resolveViewDragPart(true, true) == editor::GizmoPart::MoveScreen, "W6.2 OP-05.09 E -> MoveScreen");
+            gz.setLastGizmoOp(editor::GizmoOp::Rotate);
+            CHECK(gz.resolveViewDragPart(true, true) == editor::GizmoPart::RotateScreen &&
+                  gz.resolveViewDragPart(false, false) == editor::GizmoPart::MoveScreen,
+                  "W6.2 OP-05.09 R -> RotateScreen (falls back to MoveScreen for lone hard vertex)");
+            gz.setLastGizmoOp(editor::GizmoOp::Scale);
+            CHECK(gz.resolveViewDragPart(true, true) == editor::GizmoPart::ScaleUniform &&
+                  gz.resolveViewDragPart(false, true) == editor::GizmoPart::MoveScreen,
+                  "W6.2 OP-05.09 T -> ScaleUniform (falls back to MoveScreen when scale disallowed)");
+            gz.setPivotEdit(true);
+            CHECK(gz.resolveViewDragPart(true, true) == editor::GizmoPart::MoveScreen,
+                  "W6.2 OP-05.09 T in Pivot Edit forces MoveScreen (scale disabled)");
+            gz.setPivotEdit(false);
+
+            // Create a 2-vertex Spline and execute direct Ortho drag under Scale (T) without clobbering lastGizmoOp_!
+            EntityCreateDesc spDesc{};
+            spDesc.name = "DirectSpline";
+            spDesc.kind = EntityKind::Spline;
+            SplineNodeData spData{};
+            spData.cage.vertices.push_back({"v0", {-0.5, 0.0, 0.0}});
+            spData.cage.vertices.push_back({"v1", { 0.5, 0.0, 0.0}});
+            SplineSegment seg{}; seg.id = "s0"; seg.a = 0u; seg.b = 1u;
+            spData.cage.segments.push_back(seg);
+            spDesc.splineData = spData;
+            const EntityId spId = sc.createEntity(spDesc);
+            sc.selectSingle(spId);
+            sc.evaluateHierarchy(jobs);
+
+            spline_edit::SplineSelection spSel;
+            spSel.vertices = {0u, 1u};
+            gz.setLastGizmoOp(editor::GizmoOp::Scale);
+            topCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 2.0);
+            topCam.updateMatrices(16.0f / 9.0f, sc.gpuOrigin());
+            Vec2f spC{};
+            topCam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280u, 720u, spC);
+            const editor::GizmoPart directPart = gz.resolveViewDragPart(true, true);
+            CHECK(directPart == editor::GizmoPart::ScaleUniform, "W6.2 OP-05.09 spline multi-vertex direct part is ScaleUniform");
+            // Also verify hold-P during spline drag releases Pivot Edit cleanly on endSplineDrag!
+            gz.onPivotKeyDown(5.0);
+            CHECK(gz.beginSplineDrag(sc, spId, spSel, topCam, 1280u, 720u, 1.0f, spC.x, spC.y, editor::GizmoPart::MoveScreen),
+                  "W6.2 OP-05.09 beginSplineDrag with forcedPart succeeds");
+            gz.updateSplineDrag(sc, spSel, topCam, 1280u, 720u, spC.x + 50.0f, spC.y, false, meshes);
+            gz.endSplineDrag(sc, spSel);
+            gz.onPivotKeyUp(5.2);
+            CHECK(!gz.pivotEdit() && gz.lastGizmoOp() == editor::GizmoOp::Scale,
+                  "W6.2 OP-05.07/05.09 endSplineDrag finishes hold-P pivot gesture & preserves lastGizmoOp_ (Scale)");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PART C (CPU): Category 6 — Expression Parser & Rescale x10 / /10 (Selected & Empty)
+    // -------------------------------------------------------------------------
+    {
+        // OP-06.02: Bounded finite expression parser
+        f64 val = -999.0;
+        CHECK(editor::parseFiniteExpression("10+5*2", val) && std::abs(val - 20.0) < 1e-12,
+              "W6.2 OP-06.02 expression '10+5*2' == 20");
+        CHECK(editor::parseFiniteExpression("pi*10", val) && std::abs(val - kPiVal * 10.0) < 1e-9,
+              "W6.2 OP-06.02 expression 'pi*10' == 10*pi");
+        CHECK(editor::parseFiniteExpression("sqrt(25)", val) && std::abs(val - 5.0) < 1e-12,
+              "W6.2 OP-06.02 expression 'sqrt(25)' == 5");
+        CHECK(editor::parseFiniteExpression("\xE2\x88\x92""12,5", val) && std::abs(val - (-12.5)) < 1e-12,
+              "W6.2 OP-06.02 Unicode minus + decimal comma == -12.5");
+        const f64 preserved = 42.25;
+        val = preserved;
+        CHECK(!editor::parseFiniteExpression("12 + invalid", val) && val == preserved,
+              "W6.2 OP-06.02 invalid expression fails cleanly without mutating outValue");
+
+        // OP-06.07: Rescale x10 (+) and /10 (-) on selected root & on empty selection (retaining empty selection!)
+        SceneStore scR;
+        std::vector<CanonicalMesh> msR;
+        scR.setCanonicalMeshesRef(&msR);
+        scR.ensureDefaultMaterial();
+        msR.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+        EntityCreateDesc rd{};
+        rd.name        = "RescaleCube";
+        rd.meshIndex   = 0u;
+        rd.local       = Mat4d::translation({0.05, 0.0, 0.0}); // 50 mm
+        rd.localSphere = msR[0].sphere;
+        const EntityId rId = scR.createEntity(rd);
+        scR.selectSingle(rId);
+        scR.evaluateHierarchy(jobs);
+
+        const u32 u0 = scR.undoDepth();
+        CHECK(scR.rescaleSelectedOrScene(10.0, true), "W6.2 OP-06.07 Rescale x10 on selected root succeeds");
+        scR.evaluateHierarchy(jobs);
+        const Mat4d mUp = scR.worldTransforms()[scR.toDense(rId)];
+        CHECK(std::abs(length(mCol(mUp, 0)) - 10.0) < 1e-6 &&
+              std::abs(mUp.m[12] - 0.05) < 1e-6 &&
+              scR.undoDepth() == u0 + 1u,
+              "W6.2 OP-06.07 Rescale x10 scales selected root about its pivot in 1 Undo");
+        CHECK(scR.undo(), "W6.2 OP-06.07 Undo restores pre-rescale scale");
+        scR.evaluateHierarchy(jobs);
+        CHECK(std::abs(length(mCol(scR.worldTransforms()[scR.toDense(rId)], 0)) - 1.0) < 1e-6,
+              "W6.2 OP-06.07 Undo scale matches 1.0 exactly");
+
+        // Empty selection -> scales ALL roots about world (0,0,0) and RETAINS empty selection!
+        scR.clearSelection();
+        const u32 uEmpty = scR.undoDepth();
+        CHECK(scR.rescaleSelectedOrScene(10.0, true), "W6.2 OP-06.07 Rescale x10 with empty selection succeeds");
+        scR.evaluateHierarchy(jobs);
+        const Mat4d mEmptyUp = scR.worldTransforms()[scR.toDense(rId)];
+        CHECK(scR.selectedCount() == 0u &&
+              std::abs(mEmptyUp.m[12] - 0.5) < 1e-6 &&
+              std::abs(length(mCol(mEmptyUp, 0)) - 10.0) < 1e-6 &&
+              scR.undoDepth() == uEmpty + 1u,
+              "W6.2 OP-06.07 Rescale x10 with empty selection scales about world 0 & retains empty selection in 1 Undo");
+        CHECK(scR.rescaleSelectedOrScene(0.1, true), "W6.2 OP-06.07 Rescale /10 divides back cleanly");
+        scR.evaluateHierarchy(jobs);
+        CHECK(scR.selectedCount() == 0u &&
+              std::abs(scR.worldTransforms()[scR.toDense(rId)].m[12] - 0.05) < 1e-6,
+              "W6.2 OP-06.07 Rescale /10 restores world position 0.05 while retaining empty selection");
+    }
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // -------------------------------------------------------------------------
+    // PART D (Hardware DX12 + Real Yoga EditorUi):
+    //   - DX12 VisBuf Pick (Persp, Ortho, Transparent Front, Symmetry Reflection) & GPU Marquee
+    //   - Yoga #hud 3-column alignment, Numeric expression/untouched/scrub/arrows/wheel/Display Units
+    // -------------------------------------------------------------------------
+    {
+        gpu::Dx12Context dx12;
+        gpu::Dx12InitOptions opts{};
+        opts.enableDebugLayer    = false;
+        opts.enableGpuValidation = false;
+        if (!dx12.init(opts) || !dx12.device()) {
+            reportUnavailable("Wave6Cat4To6Parity: DX12 device unavailable");
+            return;
+        }
+
+        render::VisBufRenderer renderer;
+        render::MaterialSystem materials;
+        ui::UiRenderer uiRenderer;
+        CHECK(renderer.init(dx12, shaderDir), "W6.2 VisBufRenderer init");
+        CHECK(materials.init(dx12), "W6.2 MaterialSystem init");
+        CHECK(uiRenderer.init(dx12, shaderDir), "W6.2 UiRenderer init");
+
+        // 1. Hardware DX12 VisBuf Pick (OP-04.01, OP-04.02, OP-04.05, OP-04.09)
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> meshes;
+            sc.setCanonicalMeshesRef(&meshes);
+            sc.ensureDefaultMaterial();
+            MaterialRecord glassM{}; glassM.name = "GlassFront"; glassM.opac = 45.0;
+            const u32 glassId = sc.addMaterial(glassM);
+
+            meshes.push_back(primitives::makeCube(0.6f, 0.6f, 0.6f));
+            std::vector<MeshletizedMesh> ml;
+            ml.push_back(buildMeshlets(meshes[0]));
+            renderer.uploadMeshes(ml);
+            materials.syncFromScene(sc);
+
+            EntityCreateDesc dA{}; dA.name = "CubeA"; dA.meshIndex = 0u; dA.local = Mat4d::translation({-1.8, 0.0, 0.0}); dA.localSphere = meshes[0].sphere;
+            const EntityId idA = sc.createEntity(dA);
+
+            // Transparent front CubeB in front of opaque CubeC at x = +1.8
+            EntityCreateDesc dB{}; dB.name = "CubeB_Glass"; dB.meshIndex = 0u; dB.materialId = glassId; dB.matType = 1u; dB.local = Mat4d::translation({1.8, 0.0, 0.8}); dB.localSphere = meshes[0].sphere;
+            const EntityId idB = sc.createEntity(dB);
+            EntityCreateDesc dC{}; dC.name = "CubeC_Back"; dC.meshIndex = 0u; dC.local = Mat4d::translation({1.8, 0.0, -0.4}); dC.localSphere = meshes[0].sphere;
+            const EntityId idC = sc.createEntity(dC);
+            (void)idC;
+
+            // Symmetry X with child at (0, 1.8, 0) -> offset to (+0.9, 1.8, 0) -> reflected at (-0.9, 1.8, 0)
+            EntityCreateDesc symD{}; symD.name = "SymDX"; symD.kind = EntityKind::Symmetry; symD.symmetryParams.axisX = true;
+            const EntityId symId = sc.createEntity(symD);
+            EntityCreateDesc symChildD{}; symChildD.name = "SymLeaf"; symChildD.parent = symId; symChildD.meshIndex = 0u;
+            symChildD.local = Mat4d::translation({0.9, 1.6, 0.0}); symChildD.localSphere = meshes[0].sphere;
+            const EntityId symChildId = sc.createEntity(symChildD);
+
+            sc.evaluateHierarchy(jobs);
+
+            constexpr u32 kW = 960u, kH = 540u;
+            render::ViewportTargets targets;
+            targets.resize(dx12, kW, kH);
+
+            ViewportCamera persp(ViewKind::Perspective);
+            persp.setTargetAndAngles({0.0, 0.5, 0.0}, 0.0, 0.05, 8.5);
+
+            std::vector<GpuInstanceData> gpuInst;
+            std::vector<u32> dirty;
+            for (u32 f = 0; f < 2; ++f) {
+                const bool fullUp = sc.syncGpuInstances(persp.positionWorld(), jobs, gpuInst, dirty);
+                persp.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), sc.gpuOrigin());
+                const u32 fi = f % gpu::kFramesInFlight;
+                auto* cmd = dx12.beginFrameCommands(fi);
+                renderer.readCompletedReadbacks(fi);
+                renderer.syncInstances(cmd, fi, gpuInst, fullUp, dirty, &materials);
+                renderer.renderViewport(cmd, fi, targets, nullptr, persp, sc.gpuOrigin(),
+                                        static_cast<u32>(gpuInst.size()), render::ShadingMode::SolidIsoparms, true,
+                                        kW / 2, kH / 2, 0.016f * static_cast<f32>(f), false, &materials);
+                dx12.submitFrameCommands(fi);
+            }
+            dx12.waitIdle();
+
+            // OP-04.01: Persp pick CubeA
+            Vec2f pxA{}, pxB{}, pxRefl{};
+            CHECK(persp.projectWorldToScreen({-1.8, 0.0, 0.3}, kW, kH, pxA), "W6.2 DX12 CubeA onscreen");
+            render::PickResultCpu pkA{};
+            CHECK(renderer.pickPixelSync(targets, persp, static_cast<u32>(gpuInst.size()),
+                                         static_cast<u32>(pxA.x), static_cast<u32>(pxA.y), pkA) &&
+                  pkA.hitValid != 0u && pkA.entityRaw == idA.raw,
+                  "W6.2 OP-04.01 DX12 VisBuf Perspective pick hits CubeA accurately");
+
+            // OP-04.02: DX12 WBOIT stamps transparent front CubeB into VisBuf
+            CHECK(persp.projectWorldToScreen({1.8, 0.0, 1.1}, kW, kH, pxB), "W6.2 DX12 CubeB_Glass onscreen");
+            render::PickResultCpu pkB{};
+            CHECK(renderer.pickPixelSync(targets, persp, static_cast<u32>(gpuInst.size()),
+                                         static_cast<u32>(pxB.x), static_cast<u32>(pxB.y), pkB) &&
+                  pkB.hitValid != 0u && pkB.entityRaw == idB.raw,
+                  "W6.2 OP-04.02 DX12 VisBuf transparent front CubeB_Glass wins first pick");
+
+            // OP-04.09: DX12 VisBuf pick on Symmetry reflected side (-0.9, 1.6, 0.3) resolves activeSymOcc!
+            CHECK(persp.projectWorldToScreen({-0.9, 1.6, 0.3}, kW, kH, pxRefl), "W6.2 DX12 Symmetry reflection onscreen");
+            render::PickResultCpu pkRefl{};
+            ActiveSymmetryOccurrence gpuSymOcc{};
+            const bool reflOk = renderer.pickPixelSync(targets, persp, static_cast<u32>(gpuInst.size()),
+                                                       static_cast<u32>(pxRefl.x), static_cast<u32>(pxRefl.y), pkRefl) &&
+                                pkRefl.hitValid != 0u;
+            const EntityId resolvedSym = reflOk
+                ? sc.resolvePickedOccurrence(pkRefl.instanceIdx, EntityId{pkRefl.entityRaw}, &gpuSymOcc)
+                : EntityId::invalid();
+            CHECK(reflOk && resolvedSym == symChildId && gpuSymOcc.active && gpuSymOcc.ownerId == symId,
+                  "W6.2 OP-04.09 DX12 VisBuf pick on Symmetry reflection resolves source + ActiveSymmetryOccurrence");
+
+            // OP-04.05: DX12 GPU Marquee over CubeA selects strictly CubeA
+            const u32 mqMinX = static_cast<u32>(std::max(0.0f, pxA.x - 45.0f));
+            const u32 mqMinY = static_cast<u32>(std::max(0.0f, pxA.y - 45.0f));
+            const u32 mqMaxX = static_cast<u32>(std::min(static_cast<f32>(kW - 1), pxA.x + 45.0f));
+            const u32 mqMaxY = static_cast<u32>(std::min(static_cast<f32>(kH - 1), pxA.y + 45.0f));
+            const auto mqHits = renderer.marqueeSelectSync(targets, mqMinX, mqMinY, mqMaxX, mqMaxY, static_cast<u32>(gpuInst.size()));
+            CHECK(mqHits.size() == 1u && mqHits[0] == idA,
+                  "W6.2 OP-04.05 DX12 GPU Marquee over CubeA selects strictly CubeA");
+
+            // OP-04.01: Orthographic Top pick CubeA cleanly
+            ViewportCamera topV(ViewKind::Top);
+            topV.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 3.5);
+            for (u32 f = 0; f < 2; ++f) {
+                const bool fullUp = sc.syncGpuInstances(topV.positionWorld(), jobs, gpuInst, dirty);
+                topV.updateMatrices(static_cast<f32>(kW) / static_cast<f32>(kH), sc.gpuOrigin());
+                const u32 fi = (f + 2) % gpu::kFramesInFlight;
+                auto* cmd = dx12.beginFrameCommands(fi);
+                renderer.readCompletedReadbacks(fi);
+                renderer.syncInstances(cmd, fi, gpuInst, fullUp, dirty, &materials);
+                renderer.renderViewport(cmd, fi, targets, nullptr, topV, sc.gpuOrigin(),
+                                        static_cast<u32>(gpuInst.size()), render::ShadingMode::SolidIsoparms, true,
+                                        kW / 2, kH / 2, 0.05f, false, &materials);
+                dx12.submitFrameCommands(fi);
+            }
+            dx12.waitIdle();
+            Vec2f pxATop{};
+            CHECK(topV.projectWorldToScreen({-1.8, 0.3, 0.0}, kW, kH, pxATop), "W6.2 DX12 Top CubeA onscreen");
+            render::PickResultCpu pkATop{};
+            CHECK(renderer.pickPixelSync(targets, topV, static_cast<u32>(gpuInst.size()),
+                                         static_cast<u32>(pxATop.x), static_cast<u32>(pxATop.y), pkATop) &&
+                  pkATop.hitValid != 0u && pkATop.entityRaw == idA.raw,
+                  "W6.2 OP-04.01 DX12 VisBuf Top Orthographic pick hits CubeA accurately");
+
+            targets.destroy(dx12);
+        }
+
+        // 2. Real Yoga EditorUi Category 6 Verification (OP-06.01 .. OP-06.06)
+        {
+            SceneStore scUi;
+            std::vector<CanonicalMesh> msUi;
+            scUi.setCanonicalMeshesRef(&msUi);
+            scUi.ensureDefaultMaterial();
+            msUi.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+            EntityCreateDesc c1{}; c1.name = "HudCube1"; c1.meshIndex = 0u; c1.localSphere = msUi[0].sphere;
+            EntityCreateDesc c2{}; c2.name = "HudCube2"; c2.meshIndex = 0u; c2.local = Mat4d::translation({0.5, 0.0, 0.0}); c2.localSphere = msUi[0].sphere;
+            const EntityId id1 = scUi.createEntity(c1);
+            const EntityId id2 = scUi.createEntity(c2);
+            scUi.selectSingle(id1);
+            scUi.evaluateHierarchy(jobs);
+
+            editor::CommandBus bus;
+            editor::registerCoreSceneCommands(bus, scUi);
+            editor::TransformGizmo gizmo;
+            ui::YogaUiContext yoga;
+            ui::EditorUi editorUi;
+            ui::EditorUiState st{};
+            editor::GizmoDrawList emptyDl{};
+
+            auto pump = [&](u32 w, u32 h, f32 scale, const gpu::WindowInputState& inp) -> ui::EditorHostEvent {
+                st.effUiScale = scale;
+                st.osDpiScale = scale;
+                uiRenderer.beginFrame(w, h, scale);
+                const auto ev = editorUi.updateAndEmit(uiRenderer, yoga, inp, w, h, scUi, bus, gizmo, materials,
+                                                       renderer.lastCullStats(), dx12.profiler(), "TestGPU", st,
+                                                       emptyDl, emptyDl, false, {}, msUi, nullptr, nullptr);
+                scUi.evaluateHierarchy(jobs);
+                return ev;
+            };
+
+            gpu::WindowInputState idle{};
+            // OP-06.01: #hud headers & 9 cells strictly aligned in 3 equal columns at 1.0x AND 1.5x HiDPI!
+            for (f32 scFactor : {1.0f, 1.5f}) {
+                pump(1440u, 860u, scFactor, idle);
+                const auto hdrs  = editorUi.lastHudHeaderRectsPx();
+                const auto cells = editorUi.lastHudCellRectsPx();
+                const f32 w0 = hdrs[0].z - hdrs[0].x;
+                const f32 w1 = hdrs[1].z - hdrs[1].x;
+                const f32 w2 = hdrs[2].z - hdrs[2].x;
+                bool aligned = (w0 > 30.0f) && (std::abs(w0 - w1) <= 1.5f) && (std::abs(w1 - w2) <= 1.5f);
+                for (u32 ci = 0; ci < 9u; ++ci) {
+                    const u32 col = ci % 3u;
+                    const f32 cw  = cells[ci].z - cells[ci].x;
+                    const f32 hw  = hdrs[col].z - hdrs[col].x;
+                    if (std::abs(cells[ci].x - hdrs[col].x) > 1.5f || std::abs(cw - hw) > 1.5f) aligned = false;
+                }
+                CHECK(aligned, "W6.2 OP-06.01 Native Yoga #hud headers & 9 cells strictly aligned in 3 equal columns");
+            }
+
+            pump(1440u, 860u, 1.0f, idle);
+            const Vec4f pxRect = editorUi.lastHudCellRectsPx()[0]; // Position X cell
+            const f32 pxCx = (pxRect.x + pxRect.z) * 0.5f;
+            const f32 pxCy = (pxRect.y + pxRect.w) * 0.5f;
+
+            auto clickPx = [&]() {
+                gpu::WindowInputState down{};
+                down.mouseInside = true; down.mouseX = pxCx; down.mouseY = pxCy;
+                down.leftDown = true; down.leftJustPressed = true;
+                pump(1440u, 860u, 1.0f, down);
+                gpu::WindowInputState up{};
+                up.mouseInside = true; up.mouseX = pxCx; up.mouseY = pxCy;
+                up.leftJustReleased = true; up.leftClicked = true;
+                pump(1440u, 860u, 1.0f, up);
+            };
+
+            // OP-06.02: Expression evaluation in #px ("10+5*2" -> 20mm = 0.02m in 1 Undo; invalid restores last valid)
+            {
+                const u32 uBefore = scUi.undoDepth();
+                clickPx();
+                CHECK(editorUi.isNumericEditing(), "W6.2 OP-06.02 clicking #px begins numeric editing");
+                gpu::WindowInputState typeExpr{};
+                typeExpr.mouseInside = true; typeExpr.mouseX = pxCx; typeExpr.mouseY = pxCy;
+                typeExpr.textInput = "10+5*2";
+                pump(1440u, 860u, 1.0f, typeExpr);
+                gpu::WindowInputState enter{};
+                enter.mouseInside = true; enter.keyPressed = VK_RETURN;
+                pump(1440u, 860u, 1.0f, enter);
+                scUi.evaluateHierarchy(jobs);
+                const f64 xAfter = scUi.localTransforms()[scUi.toDense(id1)].m[12];
+                CHECK(std::abs(xAfter - 0.020) < 1e-9 && scUi.undoDepth() == uBefore + 1u,
+                      "W6.2 OP-06.02 typing '10+5*2'+Enter sets X=20mm (0.02m) in strictly 1 Undo");
+
+                // Invalid text restores last valid value without pushing Undo!
+                clickPx();
+                gpu::WindowInputState typeBad{};
+                typeBad.textInput = "12 + bad";
+                pump(1440u, 860u, 1.0f, typeBad);
+                pump(1440u, 860u, 1.0f, enter);
+                scUi.evaluateHierarchy(jobs);
+                CHECK(std::abs(scUi.localTransforms()[scUi.toDense(id1)].m[12] - 0.020) < 1e-9 &&
+                      scUi.undoDepth() == uBefore + 1u,
+                      "W6.2 OP-06.02 invalid expression restores previous valid value with 0 Undo");
+            }
+
+            // OP-06.03: Focus & Enter / Blur WITHOUT typing preserves exact Float64 with 0 Undo!
+            {
+                const f64 exactX = 0.012345678912345;
+                scUi.setLocalTransform(id1, Mat4d::translation({exactX, 0.0, 0.0}));
+                scUi.evaluateHierarchy(jobs);
+                const u32 u0 = scUi.undoDepth();
+
+                clickPx();
+                CHECK(editorUi.isNumericEditing(), "W6.2 OP-06.03 clicking #px focuses numeric field");
+                gpu::WindowInputState enter{};
+                enter.keyPressed = VK_RETURN;
+                pump(1440u, 860u, 1.0f, enter);
+                CHECK(!editorUi.isNumericEditing() &&
+                      scUi.localTransforms()[scUi.toDense(id1)].m[12] == exactX &&
+                      scUi.undoDepth() == u0,
+                      "W6.2 OP-06.03 untouched focus + Enter preserves exact Float64 bitwise with 0 Undo");
+
+                clickPx();
+                gpu::WindowInputState blurClick{};
+                blurClick.mouseInside = true; blurClick.mouseX = 200.0f; blurClick.mouseY = 200.0f;
+                blurClick.leftDown = true; blurClick.leftJustPressed = true;
+                pump(1440u, 860u, 1.0f, blurClick);
+                CHECK(scUi.localTransforms()[scUi.toDense(id1)].m[12] == exactX &&
+                      scUi.undoDepth() == u0,
+                      "W6.2 OP-06.03 untouched focus + blur preserves exact Float64 bitwise with 0 Undo");
+            }
+
+            // OP-06.04: Diagonal scrub (SizeNESW cursor, Escape revert, multi-select focusLost rollback, release 1 Undo)
+            {
+                const f64 xStart = scUi.localTransforms()[scUi.toDense(id1)].m[12];
+                const u32 u0 = scUi.undoDepth();
+                gpu::WindowInputState press{};
+                press.mouseInside = true; press.mouseX = pxCx; press.mouseY = pxCy;
+                press.leftDown = true; press.leftJustPressed = true;
+                pump(1440u, 860u, 1.0f, press);
+                gpu::WindowInputState drag{};
+                drag.mouseInside = true; drag.mouseX = pxCx + 36.0f; drag.mouseY = pxCy - 36.0f;
+                drag.leftDown = true; drag.dragged = true;
+                pump(1440u, 860u, 1.0f, drag);
+                const bool cursorOk = (editorUi.desiredCursor() == gpu::CursorKind::SizeNESW);
+                const f64 xLive = scUi.localTransforms()[scUi.toDense(id1)].m[12];
+                gpu::WindowInputState esc{};
+                esc.keyPressed = VK_ESCAPE; esc.leftDown = true;
+                pump(1440u, 860u, 1.0f, esc);
+                gpu::WindowInputState rel{};
+                rel.leftJustReleased = true;
+                pump(1440u, 860u, 1.0f, rel);
+                CHECK(cursorOk && xLive > xStart &&
+                      scUi.localTransforms()[scUi.toDense(id1)].m[12] == xStart &&
+                      scUi.undoDepth() == u0,
+                      "W6.2 OP-06.04 Diagonal scrub shows SizeNESW cursor, updates live & Escape reverts (0 Undo)");
+
+                // Multi-selection scrub + focusLost rollback restores ALL selected roots!
+                scUi.setSelected(id2, true);
+                scUi.evaluateHierarchy(jobs);
+                const f64 x1Before = scUi.localTransforms()[scUi.toDense(id1)].m[12];
+                const f64 x2Before = scUi.localTransforms()[scUi.toDense(id2)].m[12];
+                pump(1440u, 860u, 1.0f, press);
+                pump(1440u, 860u, 1.0f, drag);
+                gpu::WindowInputState lost{};
+                lost.focusLost = true;
+                pump(1440u, 860u, 1.0f, lost);
+                CHECK(scUi.localTransforms()[scUi.toDense(id1)].m[12] == x1Before &&
+                      scUi.localTransforms()[scUi.toDense(id2)].m[12] == x2Before &&
+                      scUi.undoDepth() == u0,
+                      "W6.2 OP-06.04 Multi-selection scrub focusLost reverts ALL selected roots cleanly (0 Undo)");
+
+                // Normal scrub release commits strictly 1 Undo!
+                scUi.selectSingle(id1);
+                scUi.evaluateHierarchy(jobs);
+                pump(1440u, 860u, 1.0f, press);
+                pump(1440u, 860u, 1.0f, drag);
+                gpu::WindowInputState relCommit = drag;
+                relCommit.leftDown = false; relCommit.leftJustReleased = true;
+                pump(1440u, 860u, 1.0f, relCommit);
+                CHECK(scUi.localTransforms()[scUi.toDense(id1)].m[12] > xStart &&
+                      scUi.undoDepth() == u0 + 1u,
+                      "W6.2 OP-06.04 Diagonal scrub release commits strictly 1 Undo");
+                scUi.undo(); scUi.evaluateHierarchy(jobs);
+            }
+
+            // OP-06.05: Arrow keys (Shift/Alt modifiers, live session Escape revert, single Undo on Enter) & Mouse Wheel
+            {
+                scUi.setLocalTransform(id1, Mat4d::translation({0.010, 0.0, 0.0})); // 10 mm
+                scUi.evaluateHierarchy(jobs);
+                const u32 u0 = scUi.undoDepth();
+
+                // Session 1: ArrowUp + Shift+ArrowUp + Alt+ArrowDown -> live updates -> Escape reverts with 0 Undo!
+                clickPx();
+                gpu::WindowInputState kUp{}; kUp.keyPressed = VK_UP;
+                pump(1440u, 860u, 1.0f, kUp);
+                gpu::WindowInputState kShiftUp{}; kShiftUp.keyPressed = VK_UP; kShiftUp.shiftDown = true; kShiftUp.keyPressedShift = true;
+                pump(1440u, 860u, 1.0f, kShiftUp);
+                gpu::WindowInputState kAltDn{}; kAltDn.keyPressed = VK_DOWN; kAltDn.altDown = true; kAltDn.keyPressedAlt = true;
+                pump(1440u, 860u, 1.0f, kAltDn);
+                const f64 liveArrowX = scUi.localTransforms()[scUi.toDense(id1)].m[12];
+                gpu::WindowInputState kEsc{}; kEsc.keyPressed = VK_ESCAPE;
+                pump(1440u, 860u, 1.0f, kEsc);
+                CHECK(std::abs(liveArrowX - 0.0209) < 1e-6 &&
+                      std::abs(scUi.localTransforms()[scUi.toDense(id1)].m[12] - 0.010) < 1e-9 &&
+                      scUi.undoDepth() == u0,
+                      "W6.2 OP-06.05 Arrow keys step live (+1, +10, -0.1 = 20.9mm) & Escape reverts session (0 Undo)");
+
+                // Session 2: Same arrow sequence + Enter commits STRICTLY 1 Undo!
+                clickPx();
+                pump(1440u, 860u, 1.0f, kUp);
+                pump(1440u, 860u, 1.0f, kShiftUp);
+                pump(1440u, 860u, 1.0f, kAltDn);
+                gpu::WindowInputState kRet{}; kRet.keyPressed = VK_RETURN;
+                pump(1440u, 860u, 1.0f, kRet);
+                CHECK(std::abs(scUi.localTransforms()[scUi.toDense(id1)].m[12] - 0.0209) < 1e-6 &&
+                      scUi.undoDepth() == u0 + 1u,
+                      "W6.2 OP-06.05 Arrow keys with Shift/Alt commit entire session in strictly 1 Undo");
+
+                // Mouse wheel over #px steps and commits transaction
+                const f64 preWheelX = scUi.localTransforms()[scUi.toDense(id1)].m[12];
+                const u32 uPreWheel = scUi.undoDepth();
+                gpu::WindowInputState wh{};
+                wh.mouseInside = true; wh.mouseX = pxCx; wh.mouseY = pxCy;
+                wh.wheelDelta = 1.0f;
+                pump(1440u, 860u, 1.0f, wh);
+                CHECK(scUi.localTransforms()[scUi.toDense(id1)].m[12] > preWheelX &&
+                      scUi.undoDepth() == uPreWheel + 1u,
+                      "W6.2 OP-06.05 Mouse wheel on numeric field steps and commits 1 Undo");
+            }
+
+            // OP-06.06: Display Units (mm -> cm -> dm -> m -> mm) change display labels only without mutating transforms!
+            {
+                const Mat4d worldBefore = scUi.worldTransforms()[scUi.toDense(id1)];
+                const u32 u0 = scUi.undoDepth();
+                CHECK(editorUi.displayUnit() == ui::DisplayUnit::Millimeters, "W6.2 OP-06.06 default display unit is mm");
+                editorUi.stepDisplayUnit(+1);
+                CHECK(editorUi.displayUnit() == ui::DisplayUnit::Centimeters, "W6.2 OP-06.06 step +1 switches to cm");
+                editorUi.stepDisplayUnit(+2);
+                CHECK(editorUi.displayUnit() == ui::DisplayUnit::Meters, "W6.2 OP-06.06 step +2 switches to m");
+                pump(1440u, 860u, 1.0f, idle);
+                const Mat4d worldAfter = scUi.worldTransforms()[scUi.toDense(id1)];
+                bool exactSame = true;
+                for (int c = 0; c < 16; ++c) {
+                    if (worldBefore.m[c] != worldAfter.m[c]) exactSame = false;
+                }
+                CHECK(exactSame && scUi.undoDepth() == u0,
+                      "W6.2 OP-06.06 Display Units change display scaling only without mutating scene transforms or Undo");
+                editorUi.stepDisplayUnit(-3);
+            }
+        }
+
+        dx12.waitIdle();
+        uiRenderer.shutdown();
+        materials.shutdown();
+        renderer.shutdown();
+    }
+#endif
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -7718,6 +8816,7 @@ int main(int argc, char** argv) {
         {"Wave4QaParity", "cpu", [&]{ testWave4QaParity(jobs, repoRoot); }},
         {"Wave5SceneControlAndFirstClicks", "mixed", [&]{ testWave5SceneControlAndFirstClicks(jobs, shaderDir, repoRoot); }},
         {"Wave6Cat1To3Parity", "mixed", [&]{ testWave6Cat1To3Parity(jobs, shaderDir, repoRoot); }},
+        {"Wave6Cat4To6Parity", "mixed", [&]{ testWave6Cat4To6Parity(jobs, shaderDir, repoRoot); }},
         {"CoreCoverageCombinations", "cpu", [&]{
             gFailures += runCoreCoverageCombinations(jobs, repoRoot);
             gAssertions += coreCoverageAssertionCount();

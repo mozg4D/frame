@@ -115,8 +115,9 @@ public:
     void onPivotKeyDown(f64 nowSec = 0.0);
     void onPivotKeyUp(f64 nowSec = 0.0);
 
-    GizmoOp lastGizmoOp() const { return lastGizmoOp_; }
-    void    setLastGizmoOp(GizmoOp op) { lastGizmoOp_ = op; }
+    GizmoOp   lastGizmoOp() const { return lastGizmoOp_; }
+    void      setLastGizmoOp(GizmoOp op) { lastGizmoOp_ = op; }
+    GizmoPart resolveViewDragPart(bool allowScale, bool allowRotate) const;
 
     void setDisplayUnitScale(f64 s) { displayUnitScale_ = std::max(s, 1e-9); }
     f64  displayUnitScale() const { return displayUnitScale_; }
@@ -206,7 +207,8 @@ public:
                    f32 mouseX,
                    f32 mouseY,
                    bool ctrlDuplicate = false,
-                   std::span<const CanonicalMesh> meshes = {});
+                   std::span<const CanonicalMesh> meshes = {},
+                   GizmoPart forcedPart = GizmoPart::None);
 
     void updateDrag(SceneStore& scene,
                     const ViewportCamera& cam,
@@ -244,7 +246,8 @@ public:
                             f32 mouseX,
                             f32 mouseY,
                             bool softSelection = false,
-                            f32 softRadius = 0.5f);
+                            f32 softRadius = 0.5f,
+                            GizmoPart forcedPart = GizmoPart::None);
 
     // Extended Component-mode drag supporting Frame Ctrl+Drag face copy & Shift+Drag face/edge extrude + Soft Selection!
     bool beginComponentDragEx(const SceneStore& scene,
@@ -262,7 +265,8 @@ public:
                               bool softSelection = false,
                               f32 softRadius = 0.5f,
                               bool ctrlCopy = false,
-                              bool shiftExtrude = false);
+                              bool shiftExtrude = false,
+                              GizmoPart forcedPart = GizmoPart::None);
 
     // Computes radial rotation quantization step in degrees matching Frame contract (10° close / 5° mid / 1° far)
     static f64 computeRadialRotateStepDeg(f32 distFromPivotPx, f32 uiScale = 1.0f);
@@ -318,7 +322,8 @@ public:
                          u32 viewH,
                          f32 uiScale,
                          f32 mouseX,
-                         f32 mouseY);
+                         f32 mouseY,
+                         GizmoPart forcedPart = GizmoPart::None);
 
     // Extended Spline drag supporting Frame Ctrl+Drag segment/vertex-group copy & Shift/Ctrl edge extrusion!
     bool beginSplineDragEx(SceneStore& scene,
@@ -331,7 +336,8 @@ public:
                            f32 mouseX,
                            f32 mouseY,
                            bool ctrlAction = false,
-                           bool shiftAction = false);
+                           bool shiftAction = false,
+                           GizmoPart forcedPart = GizmoPart::None);
 
     bool updateSplineDrag(SceneStore& scene,
                           const spline_edit::SplineSelection& sel,
@@ -401,7 +407,7 @@ private:
     static bool intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit, bool requireFront = false);
     static f64  closestParamOnAxis(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir);
     static bool closestParamOnAxisSafe(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir, bool requireFront, f64& outParam);
-    void initRotateAndFeedbackState(const ViewportCamera& cam, u32 viewW, u32 viewH, f32 mouseX, f32 mouseY, GizmoPart part);
+    void initRotateAndFeedbackState(const ViewportCamera& cam, u32 viewW, u32 viewH, f32 mouseX, f32 mouseY, GizmoPart part, bool preserveLastOp = false);
     void finishPivotGestureIfPending();
     bool isActiveViewMatch(const ViewportCamera& cam, u32 viewW, u32 viewH) const;
 

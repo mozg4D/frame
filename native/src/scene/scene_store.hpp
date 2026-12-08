@@ -806,6 +806,7 @@ public:
     void                                   bumpMaterialRevision() { ++materialRevision_; }
     u64                                    meshPaletteRevision() const { return meshPaletteRevision_; }
     void                                   setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) { canonicalMeshesMut_ = meshes; }
+    const std::vector<CanonicalMesh>*      canonicalMeshesPtr() const { return canonicalMeshesMut_; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
     void commitTransformDelta(TransformDeltaEntry&& entry);
@@ -896,6 +897,20 @@ public:
     Vec3d gpuOrigin() const { return gpuOrigin_; }
     u64   structureRevision() const { return structureRevision_; }
     u64   transformRevision() const { return transformRevision_; }
+    bool  hasDirtyTransforms() const { return allTransformsDirty_ || !dirtyTransformList_.empty(); }
+    Mat4d computeLiveWorldTransform(u32 slot) const {
+        if (slot >= localTransforms_.size()) return Mat4d::identity();
+        if (!hasDirtyTransforms()) return worldTransforms_[slot];
+        Mat4d w = localTransforms_[slot];
+        u32 cur = parentSlots_[slot];
+        u32 guard = 0;
+        while (cur != kInvalidU32 && cur < localTransforms_.size() && guard++ < 256u) {
+            if (kinds_[cur] == EntityKind::Cloner) break;
+            w = Mat4d::mulAffine(localTransforms_[cur], w);
+            cur = parentSlots_[cur];
+        }
+        return w;
+    }
     u64   visibilityRevision() const { return visibilityRevision_; }
     u64   lightRevision() const { return lightRevision_; }
     u64   documentGeneration() const { return documentGeneration_; }
