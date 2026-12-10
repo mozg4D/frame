@@ -48,8 +48,9 @@ When triggered in a fresh chat:
 
 ---
 
-### [ ] Wave 2 — `AGENTS.md` Compression & `index.html` Script/Symbol Map (`~107 KB -> ~25 KB`)
+### [x] Wave 2 — `AGENTS.md` Compression & `index.html` Script/Symbol Map (`~107 KB -> ~25 KB`)
 **Goal:** Cut ~20,000+ always-on prompt tokens from every turn of every chat while preserving 100% of architectural/behavioral contracts and adding direct navigation landmarks for `index.html`.
+- **Completed:** Compressed `AGENTS.md` (`106.8 KB` / `264` lines -> `28.1 KB` / `103` lines, `-73.7%`), `plugins/AGENTS.md` (`15.6 KB` / `60` lines -> `6.2 KB` / `19` lines, `-60.2%`), and `plugins/atomic/AGENTS.md` (`5.3 KB` / `23` lines -> `2.7 KB` / `9` lines, `-49.8%`) — saving `90.8 KB` (`-71.1%`, ~23,000 tokens/turn) with zero contract loss — and added the `index.html` Embedded Script & Owning-Symbol Directory plus `tools/index-map.mjs` (`97` lines).
 - **Actions:**
   1. Compress root `AGENTS.md` from `~106.6 KB` down to **`~24–28 KB`**:
      - Deduplicate repeated contracts (consolidate the 4 Boolean bullets, 4 Solid+Wire/Isoparms bullets, 7 HASH bullets, and scattered selection/gizmo/replica notes into single crisp contract descriptions).
