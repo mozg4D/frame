@@ -32,8 +32,9 @@ When triggered in a fresh chat:
 
 ## Waves Checklist
 
-### [ ] Wave 1 — Repo De-noising & Retire Exact Byte-SHA Source Lock (Zero Runtime Touch)
+### [x] Wave 1 — Repo De-noising & Retire Exact Byte-SHA Source Lock (Zero Runtime Touch)
 **Goal:** Stop megabytes of stale audit files from polluting `grep`/`glob` and retire `tests/current-source-baseline.json` exact byte/SHA locks so subsequent doc and code edits do not fail on 1-byte SHA mismatches.
+- **Completed:** Untracked 29 `work/*.md` reports (`2,454.4 KB`, preserved locally), removed 6 obsolete audit/SHA-lock files (`QA_PLAN.md`, `USER_OPERATIONS_CHECKLIST.md`, `tests/NATIVE_TEST_RESULTS.md`, `tests/current-source-baseline.{json,mjs}`, `tests/current-source-baseline-test.mjs` — `176.4 KB`), trimmed `tests/README.md` (`61.5 KB` / `270` lines -> `3.1 KB` / `42` lines), added root `.ignore`, and moved release-stamp/title/legacy-symbol checks into `tests/syntax.mjs`. Tracked repo files: `1,299 -> 1,265` (`-2,689 KB` git-indexed noise).
 - **Actions:**
   1. Untrack the 29 force-added historical audit reports in `work/` (`git rm --cached work/*.md`) while keeping `/work/` in `.gitignore` so local files on disk remain untouched.
   2. Remove obsolete one-off audit/checklist markdowns from git (`QA_PLAN.md`, `USER_OPERATIONS_CHECKLIST.md`, `tests/NATIVE_TEST_RESULTS.md`, and trim or remove redundant prose in `tests/README.md` if superseded by `AGENTS.md` + `package.json`). Keep `AGENTS.md`, `plugins/**/AGENTS.md`, `native/AGENTS.md`, `native/ROADMAP.md`, `native/WEB_SYNC.md`, `tools/README.md`, `PARITY_MATRIX.md`, `wishlist.md`, and all asset/scene `LICENSE`/`README` attribution files.

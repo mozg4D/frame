@@ -1,0 +1,6 @@
+native/build/
+work/
+tests/results/
+tests/.step-reference/
+models/*.hash
+wasm/*.wasm

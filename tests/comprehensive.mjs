@@ -65,8 +65,6 @@ if (['all','cpu','js-cpu'].includes(scope)) {
   }
   node('wasm.existing', 'tests/wasm-core-phase1.mjs');
   node('wasm.combinations', 'tests/wasm-contract-matrix.mjs');
-  node('web-cpu.current-source-baseline', 'tests/current-source-baseline.mjs', ['--plugins=all']);
-  node('web-cpu.source-baseline-regressions', 'tests/current-source-baseline-test.mjs');
   const testFiles = (await readdir(join(root, 'tests'))).filter(name => /^(?:quad-patch-admission|test-process|native-test-environment|shared-contract-runner)\.test\.mjs$/.test(name)).map(name => 'tests/' + name);
   stages.push({id: 'test-infrastructure', command: process.execPath, args: ['--test', ...testFiles]});
 }

@@ -1,8 +1,7 @@
-import {readCurrentSource} from './current-source-baseline.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-const rawHTML=await readCurrentSource('index.html'),html=rawHTML,start=html.indexOf('function frameOpenHelp(){'),end=html.indexOf("FrameViewWindows.onWindow('keydown',e=>{if(!e.target.closest",start);
+const rawHTML=await readFile(new URL('../index.html',import.meta.url),'utf8'),html=rawHTML,start=html.indexOf('function frameOpenHelp(){'),end=html.indexOf("FrameViewWindows.onWindow('keydown',e=>{if(!e.target.closest",start);
 assert.ok(start>=0&&end>start);const source=html.slice(start,end),listeners=[],dialog={open:false,opens:0,showModal(){this.open=true;this.opens++;}},menu={closes:0};
 let placements=0;const open=new Function('FrameViewWindows','$','closeMenu',source+'return frameOpenHelp;')({onWindow:(type,fn,capture)=>listeners.push({type,fn,capture}),placeUI(value){assert.strictEqual(value,dialog);placements++;}},id=>{assert.equal(id,'helpDialog');return dialog;},()=>menu.closes++);
 const checks=[];const check=(name,fn)=>{fn();checks.push(name);};const event=(patch={})=>({key:'F1',code:'F1',ctrlKey:false,metaKey:false,altKey:false,shiftKey:false,isComposing:false,repeat:false,defaultPrevented:false,stopped:false,preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.stopped=true;},...patch});
