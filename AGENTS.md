@@ -89,14 +89,14 @@ Inspect owning symbols and call sites; CPU adapters never certify GPU pixels or 
 
 | Area | Regressions (`tests/*.mjs`) |
 | --- | --- |
-| Gizmo/gestures | `viewport-pointer-priority`, `live-preview-work`, `{modeling-viewport,component}-feedback`, `viewport-connected-routing`, `morph-input-settlement` |
-| Numeric/snap/lock | `numeric-display{,-browser}`, `pointer-{lock,return}`, `interaction-feedback` |
-| Views/lines/cameras | `perspective-clipping`, `camera-{animation-navigation,relative-depth}`, `spline-depth`, `surface-wire-{stability,pan}-browser`, `plain-polygon-lines-browser`, `{object-click,symmetry}-selection`, `web-sync-contract`, `viewport-{copies,placement}` |
-| Splines/tools/Booleans | `generator-construction`, `surface-{efficiency,correctness}`, `instance-spline-sources`, `extrude-{mixed-children,pivot-browser}`, `spline-modeling-workflows`, `fast-spline-patch-browser`, `procedural-trees`, `unite-{generator,quality-gpu}`, `boolean-{kernel,gpu-grid,threading,isoparms,patch-feedback}` (`test:polygon-tools`) |
-| Materials/UV/PT | `material-interaction`, `texture-slot-drag`, `october26-maps-tools`, `camera-{view,antialias,view-state}`, `highres-textures-uv-browser`, `glb-orientation-browser` (`test:camera-output`) |
-| Animation/Morph/physics | `animation-{transaction,feedback}`, `morph-gesture`, `morph-skeleton-physics-browser` |
-| HASH/files/programs | `hash-{native-state{,-browser},parent-membership}`, `file-{bridge,permission}`, `project-files-browser`, `ai-collaboration{,-browser}`, `scene-{control-data,reservations,program-runtime,control-surfaces-browser}` |
-| Player & Doc | `html-player-{{package,runtime,environment}-cpu,package,dom,navigation-browser}`, `popup-packaging`, `documentation-{source,history,sync}`, `scene-data-docs-barrier` |
-| Plugins | `plugin-{infrastructure,tag-fields,warning-modes,overlay-refresh,loading}`, `authoring-stamp`, `plugins/atomic/tests/index.mjs` |
+| Gizmo/gestures | `viewport-gizmo-{cpu,browser}` (`test:viewport-gizmo`), `animation-morph-cpu` (`--only=morphInputSettlement`) |
+| Numeric/snap/lock | `viewport-gizmo-{cpu,browser}` (`--only=numericDisplayCPU,pointerReturnCPU`, `--only=numericDisplayBrowser,pointerLock,interaction`) |
+| Views/lines/cameras | `camera-lines-{cpu,browser}`, `web-sync-contract`, `popup-packaging`, `replicas-instances-browser` (`--only=symmetrySelection`) |
+| Splines/tools/Booleans | `spline-surfaces-{cpu,browser}` (`test:spline-surfaces`), `polygon-tools-{cpu,browser}` (`test:polygon-tools`), `boolean-unite-{cpu,browser}` (`test:boolean-unite`), `replicas-instances-{cpu,browser}` (`test:replicas`) |
+| Materials/UV/PT | `materials-uv-{cpu,browser}` (`test:materials-uv`), `camera-lines-{cpu,browser}` (`test:camera-output`) |
+| Animation/Morph/physics | `animation-morph-{cpu,browser}` (`test:animation-morph`) |
+| HASH/files/programs | `hash-{cpu,browser}` (`test:hash`), `file-io-{cpu,browser}` (`test:file-io`), `scene-control-ai-{cpu,browser}` (`test:scene-control`) |
+| Player & Doc | `html-player-{cpu,browser}` (`test:html-player`), `documentation-cpu`, `popup-packaging` (`test:documentation`), `documentation-source` |
+| Plugins | `plugins-core-{cpu,browser}` (`test:plugins`), `plugin-tag-fields-browser`, `plugins/atomic/tests/index.mjs` (`test:atomic`) |
 
 - **Verification:** Default runs minimal relevant checks only (core+Atomic at DPR 1; never DPR 2 or other plugins unless `--plugins=<id,...|all>`). Full gates (`npm test`, `test:stress`, `test:all`) run only on request. Hardware tests require isolated headless browser/server/scene + real WebGPU (no software fallback; skipped GPU!=pass; separate CPU/UI/HASH/GPU claims). Include latency budgets for regressions and CPU/GPU frame times (+100M-tri fixture if relevant) for render/perf edits. `node tests/syntax.mjs` checks HTML/SW version parity & syntax; `tests/results/progress.json` tracks stage.

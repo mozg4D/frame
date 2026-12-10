@@ -7,6 +7,7 @@ import {gzipSync, gunzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {loadFrameWasm, WasmBooleanOp, WasmUvKind} from '../native/wasm/frame_wasm_loader.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
+import {printSuiteResult} from './test-policy.mjs';
 
 const root = new URL('../', import.meta.url);
 const bytesOf = value => new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
@@ -198,12 +199,13 @@ export async function wasmContractMatrix() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const started = performance.now();
   try {
     const report = await wasmContractMatrix();
     await mkdir(new URL('results/', import.meta.url), {recursive: true});
     await writeFile(new URL('results/wasm-contract-matrix.json', import.meta.url), JSON.stringify(report, null, 2));
-    console.log(JSON.stringify({pass: report.pass, checks: report.checks.length, elapsedMs: report.elapsedMs, calls: report.calls,
-      failures: report.checks.filter(c => !c.pass), report: 'tests/results/wasm-contract-matrix.json'}, null, 2));
-    process.exitCode = report.pass ? 0 : 1;
-  } catch (error) { console.error(error.stack || error); process.exitCode = 1; }
+    printSuiteResult('wasm-contract-matrix', report, report.elapsedMs);
+  } catch (error) {
+    printSuiteResult('wasm-contract-matrix', {pass: false, error: error.stack || String(error)}, performance.now() - started);
+  }
 }

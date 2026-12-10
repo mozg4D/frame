@@ -1,0 +1,505 @@
+import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
+import assert from "node:assert/strict";
+import {mkdir, writeFile, readFile, mkdtemp, rm, rmdir} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {startFileHost} from "../tools/file-host.mjs";
+import {createHash} from "node:crypto";
+import {fileURLToPath} from "node:url";
+import {launch, ready} from "../tools/browser.mjs";
+
+// --- instance-files-browser.mjs ---
+const {instanceFileChecks} = await (async () => {
+  const _logs = [], console = createCapturedConsole(_logs);
+  async function instanceFileChecks(page){
+const report={pass:false,checks:[],errors:[],timings:[],sourceSHA256:createHash('sha256').update(await readFile(new URL('../index.html',import.meta.url))).digest('hex')};
+const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+const check=(name,pass,detail)=>{report.checks.push({name,pass:!!pass,detail});console.log((pass?'PASS ':'FAIL ')+name);assert.ok(pass,name+': '+JSON.stringify(detail));};
+const write=async(name,base64)=>page.evaluate(async({name,base64})=>{let dir=__linkedRoot;const parts=name.split('/');for(const p of parts.slice(0,-1))dir=await dir.getDirectoryHandle(p,{create:true});const h=await dir.getFileHandle(parts.at(-1),{create:true}),w=await h.createWritable();await w.write(Uint8Array.from(atob(base64),c=>c.charCodeAt(0)));await w.close();},{name,base64});
+const inspect=()=>call('scene.inspect'),object=async hash=>(await inspect()).objects.find(o=>o.hash===hash);
+const near=(a,b)=>a?.length===b?.length&&a.every((v,i)=>Math.abs(v-b[i])<1e-5);
+let host,hostDirectory;
+page.on('pageerror',e=>report.errors.push(e.stack));
+try{
+ await page.evaluate(()=>{window.__linkedGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__linkedGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});
+ await page.evaluate(async()=>{window.__linkedRoot=await navigator.storage.getDirectory();});
+ const template=await call('scene.create',{type:'cube',params:{'size x':20,'size y':30,'size z':40}}),red=await call('material.create',{name:'Linked red',params:{h:15,s:80,l:75}});await call('material.assign',{id:template.hash,material:red.uid});const author=await call('authorData.get',{owner:'scene'});await call('authorData.replace',{owner:'scene',expected:{epoch:author.epoch,revision:author.data.revision},records:[{id:'ef'.repeat(16),revision:0,name:'Model source',kind:'source',refs:[],payload:{language:'text',text:'Linked model authoring'}}]});const first=await call('scene.export',{includeData:true});await write('part.hash',first.base64);
+ for(const format of ['stl','glb','ply','vtk','3mf']){const exported=await call('scene.export',{format,includeData:true});await write('format.'+format,exported.base64);}
+ await call('scene.update',{id:template.hash,params:{'size x':45}});const second=await call('scene.export',{includeData:true});
+ await page.evaluate(()=>{
+  window.__pickerCalls=[];
+  window.showOpenFilePicker=async options=>{
+   __pickerCalls.push({type:'file',active:navigator.userActivation.isActive,extensions:Object.values(options.types?.[0]?.accept||{}).flat()});
+   if(!__pickerPath)throw new DOMException('Cancelled','AbortError');
+   let dir=__linkedRoot;const parts=__pickerPath.split('/');
+   for(const part of parts.slice(0,-1))dir=await dir.getDirectoryHandle(part);
+   return [await dir.getFileHandle(parts.at(-1))];
+  };
+  window.showDirectoryPicker=async()=>{
+   __pickerCalls.push({type:'directory',active:navigator.userActivation.isActive});
+   return __linkedRoot.getDirectoryHandle(window.__pickerDirectory||'gltf-source');
+  };
+ });
+ const choose=async(owner,path)=>{
+  await page.evaluate(path=>window.__pickerPath=path,path);
+  await call('scene.select',{ids:[owner.hash]});
+  await page.locator('#tabAttributes').click();
+  await page.locator('[data-instance-file]').click();
+  if(path)await page.waitForFunction(({hash,path})=>{
+   const n=frameNodeByHash(hash);return n?.params.file.split('/').at(-1)===path.split('/').at(-1)&&
+    frameFiles.state(n).status!=='pending'&&!frameFiles.busy&&!document.getElementById('app').inert;
+  },{hash:owner.hash,path},{timeout:20000});
+ };
+ const empty=()=>call('scene.create',{type:'instance'});
+ const stateOf=hash=>page.evaluate(hash=>frameFiles.state(frameNodeByHash(hash)),hash);
+ const waitBounds=(hash,x)=>page.waitForFunction(({hash,x})=>{
+  const n=frameNodeByHash(hash),m=frameEngine.scene.meshes.find(m=>m.hashId===hash);
+  return n&&!n.fileError&&m&&Math.abs(m.localBoundsMax[0]-x)<1e-4;
+ },{hash,x},{timeout:15000});
+ await write('direct-a/part.hash',first.base64);await write('direct-b/part.hash',second.base64);
+ await call('scene.new');const direct=await empty();await choose(direct,'direct-a/part.hash');await waitBounds(direct.hash,20);
+ const calls=await page.evaluate(()=>__pickerCalls.slice()),modelTypes=['hash','stl','obj','gltf','glb','ply','vtk','3mf','svg','step','stp','dxf'];
+ check('First Choose file opens a file picker on the click and offers every model format',calls.length===1&&calls[0].type==='file'&&calls[0].active&&modelTypes.every(ext=>calls[0].extensions.includes('.'+ext)),calls);
+ const original=await stateOf(direct.hash);await choose(direct,null);
+ check('Cancelling the file picker preserves the assigned source',(await stateOf(direct.hash)).source===original.source&&!await page.locator('[data-instance-folder]').isVisible());
+ const duplicateDirect=await empty();await choose(duplicateDirect,'direct-a/part.hash');await waitBounds(duplicateDirect.hash,20);
+ const other=await empty();await choose(other,'direct-b/part.hash');await waitBounds(other.hash,45);
+ check('Two choices of one file share geometry and equal filenames in different folders stay distinct',(await stateOf(duplicateDirect.hash)).root===original.root&&(await stateOf(other.hash)).root!==original.root);
+ const pickedSaved=await call('scene.export',{includeData:true});
+ await write('direct-a/part.hash',second.base64);await waitBounds(direct.hash,45);await waitBounds(duplicateDirect.hash,45);
+ check('A directly chosen HASH updates all its placements without a folder grant',(await stateOf(direct.hash)).version!==original.version&&!(await call('instance.files')).mounts.length);
+ await choose(direct,'direct-b/part.hash');await page.waitForFunction(([a,b])=>frameFiles.state(frameNodeByHash(a)).source===frameFiles.state(frameNodeByHash(b)).source,[direct.hash,other.hash]);
+ await call('edit.history',{action:'undo'});check('Undo after choosing a different file restores the exact previous handle',(await stateOf(direct.hash)).source===original.source);
+ const binary=new Float32Array([0,0,0,.01,0,0,0,.02,0]),gltf={asset:{version:'2.0'},buffers:[{uri:'triangle.bin',byteLength:36}],bufferViews:[{buffer:0,byteLength:36}],accessors:[{bufferView:0,componentType:5126,count:3,type:'VEC3'}],meshes:[{primitives:[{attributes:{POSITION:0}}]}],nodes:[{mesh:0}],scenes:[{nodes:[0]}],scene:0};
+ await write('gltf-source/triangle.bin',Buffer.from(binary.buffer).toString('base64'));await write('gltf-source/triangle.gltf',Buffer.from(JSON.stringify(gltf)).toString('base64'));
+ await call('scene.new');const directGLTF=await empty();await choose(directGLTF,'gltf-source/triangle.gltf');
+ await page.locator('[data-instance-folder]').waitFor({state:'visible'});
+ check('A glTF with ungranted resources asks for its source folder only after the model is chosen',!!(await stateOf(directGLTF.hash)).error&&await page.evaluate(()=>__pickerCalls.every(c=>c.type==='file')));
+ const idleImports=await page.evaluate(async()=>{
+  const original=frameEngine.loadFileSource;let count=0;
+  frameEngine.loadFileSource=(...args)=>{count++;return original(...args);};
+  try{await frameAI.call('instance.files');await frameAI.call('scene.inspect');return count;}
+  finally{frameEngine.loadFileSource=original;}
+ });
+ check('A missing folder leaves the importer idle while the rest of the assembly is inspected',idleImports===0,idleImports);
+ await page.locator('[data-instance-folder]').click();await waitBounds(directGLTF.hash,10);
+ const beforeBin=await stateOf(directGLTF.hash),cursor=(await call('scene.file')).sync.cursor;
+ binary[3]=.021;await write('gltf-source/triangle.bin',Buffer.from(binary.buffer).toString('base64'));
+ const notification=await call('scene.file.wait',{after:cursor,timeoutMs:12000});await waitBounds(directGLTF.hash,21);
+ check('Editing only the external BIN refreshes geometry and notifies the assembly with a new content version',beforeBin.version!==(await stateOf(directGLTF.hash)).version&&notification.lastChange?.kind==='linked'&&!await page.locator('[data-instance-folder]').isVisible(),notification);
+ binary[3]=.01;
+ await call('scene.new');const fallback=await empty();await page.evaluate(()=>{window.__nativePicker=window.showOpenFilePicker;window.showOpenFilePicker=undefined;});
+ await call('scene.select',{ids:[fallback.hash]});await page.locator('#tabAttributes').click();
+ const inputEvent=page.waitForEvent('filechooser');await page.locator('[data-instance-file]').click();const chooser=await inputEvent;
+ await chooser.setFiles([{name:'fallback.gltf',mimeType:'model/gltf+json',buffer:Buffer.from(JSON.stringify(gltf))},{name:'triangle.bin',mimeType:'application/octet-stream',buffer:Buffer.from(binary.buffer)}]);
+ await waitBounds(fallback.hash,10);const fallbackSaved=await call('scene.export',{includeData:true});await page.evaluate(()=>window.showOpenFilePicker=window.__nativePicker);
+ check('The standard browser file chooser accepts a glTF and binary companion together',(await stateOf(fallback.hash)).status==='ready');
+ await write('gltf-source/inner.hash',first.base64);
+ await call('scene.new');await call('scene.create',{type:'instance',params:{file:'inner.hash'}});
+ const subfile=await call('scene.export',{includeData:true});
+ await write('subassembly/outer.hash',subfile.base64);await write('subassembly/inner.hash',second.base64);
+ await call('scene.new');const nested=await empty();await choose(nested,'subassembly/outer.hash');
+ await page.evaluate(()=>window.__pickerDirectory='subassembly');
+ await page.locator('[data-instance-folder]').click();await waitBounds(nested.hash,45);
+ check('Choosing a nested HASH reads its relative parts from the explicitly granted source folder',(await stateOf(nested.hash)).status==='ready');
+ await page.evaluate(async()=>{const dir=await __linkedRoot.getDirectoryHandle('subassembly');await dir.removeEntry('inner.hash');});
+ await page.waitForFunction(hash=>!!frameNodeByHash(hash)?.fileError,nested.hash,{timeout:12000});
+ check('A missing nested part marks the visible assembly and keeps its last geometry',(await object(nested.hash)).bounds?.max[0]===45);
+ await write('subassembly/inner.hash',first.base64);await waitBounds(nested.hash,20);
+ check('Restoring the nested part clears the assembly error',(await stateOf(nested.hash)).status==='ready');
+ await call('scene.new');const emptyProject=await call('scene.export',{includeData:true});
+ await write('portable/assembly/root.hash',emptyProject.base64);await write('portable/parts/chassis.hash',first.base64);
+ await page.evaluate(()=>{window.__pickerDirectory='portable';window.__pickerPath='portable/assembly/root.hash';});
+ await page.locator('#btnOpen').click();await page.waitForFunction(()=>document.title==='Frame - root.hash'&&!document.getElementById('app').inert&&FrameProjectFile.status().state==='current');
+ const portable=await empty();await choose(portable,'portable/parts/chassis.hash');await waitBounds(portable.hash,20);
+ await page.locator('#frame-project-folder').click();await page.waitForFunction(hash=>frameNodeByHash(hash)?.params.file==='../parts/chassis.hash'&&!frameNodeByHash(hash).fileMount&&frameFiles.state(frameNodeByHash(hash)).status==='ready'&&!frameFiles.busy&&!document.getElementById('app').inert,portable.hash,{timeout:10000});
+ await call('scene.save');const assemblyBytes=await page.evaluate(async()=>{
+  const project=await __linkedRoot.getDirectoryHandle('portable'),folder=await project.getDirectoryHandle('assembly'),handle=await folder.getFileHandle('root.hash');
+  return btoa(String.fromCharCode(...new Uint8Array(await (await handle.getFile()).arrayBuffer())));
+ });
+ const peer=await page.context().browser().newContext({deviceScaleFactor:1});
+ try{
+  const viewer=await peer.newPage();await viewer.goto(page.url());await ready(viewer);
+  await viewer.evaluate(async({assembly,part})=>{
+   const root=await navigator.storage.getDirectory(),project=await root.getDirectoryHandle('other-copy',{create:true});
+   for(const [dir,name,base64] of [['assembly','root.hash',assembly],['parts','chassis.hash',part]]){
+    const folder=await project.getDirectoryHandle(dir,{create:true}),handle=await folder.getFileHandle(name,{create:true}),out=await handle.createWritable();
+    await out.write(Uint8Array.from(atob(base64),c=>c.charCodeAt(0)));await out.close();
+   }
+   window.showOpenFilePicker=async()=>[await (await project.getDirectoryHandle('assembly')).getFileHandle('root.hash')];
+   window.showDirectoryPicker=async()=>project;
+  },{assembly:assemblyBytes,part:first.base64});
+  await viewer.locator('#btnOpen').click();await viewer.locator('#frame-project-folder').click();
+  await viewer.waitForFunction(hash=>frameEngine.scene.meshes.some(m=>m.hashId===hash&&m.localBoundsMax?.[0]===20),portable.hash,{timeout:15000});
+  check('An independent browser profile opens the assembly in a different folder using the saved relative part path',await viewer.evaluate(hash=>frameNodeByHash(hash).params.file==='../parts/chassis.hash'&&frameFiles.state(frameNodeByHash(hash)).status==='ready',portable.hash));
+ }finally{await peer.close();await page.bringToFront();}
+ await call('scene.new');const unsaved=await empty();await choose(unsaved,'portable/parts/chassis.hash');const unsavedLink=await stateOf(unsaved.hash);
+ const failedSave=await page.evaluate(async()=>{
+  const project=await __linkedRoot.getDirectoryHandle('portable'),folder=await project.getDirectoryHandle('assembly'),target=await folder.getFileHandle('new-assembly.hash',{create:true});
+  target.createWritable=async()=>({write:async()=>{},close:async()=>{throw Error('Simulated disk write failure');},abort:async()=>{}});
+  try{await FrameProjectFile.save(target);return null;}catch(error){return error.message;}
+ });
+ check('A failed first save preserves the live instance path and source',/Simulated disk write failure/.test(failedSave)&&(await stateOf(unsaved.hash)).file===unsavedLink.file&&(await stateOf(unsaved.hash)).source===unsavedLink.source,failedSave);
+ await page.evaluate(()=>{window.showSaveFilePicker=async()=>{const project=await __linkedRoot.getDirectoryHandle('portable'),folder=await project.getDirectoryHandle('assembly');return folder.getFileHandle('new-assembly.hash',{create:true});};});
+ await page.locator('#btnSave').click();await page.waitForFunction(()=>document.title==='Frame - new-assembly.hash'&&!document.getElementById('app').inert);
+ await call('scene.new');await page.evaluate(()=>window.__pickerPath='portable/assembly/new-assembly.hash');await page.locator('#btnOpen').click();
+ await waitBounds(unsaved.hash,20);
+ check('Saving a new assembly writes a portable path relative to its location on disk',await page.evaluate(hash=>frameNodeByHash(hash).params.file==='../parts/chassis.hash'&&!frameNodeByHash(hash).fileMount,unsaved.hash));
+
+ await page.evaluate(()=>frameFiles.attachDirectory(__linkedRoot));
+ await call('scene.new');const started=performance.now(),instance=await call('scene.create',{type:'instance',params:{file:'part.hash'}});let linked=await object(instance.hash);report.debug={linked,files:await call('instance.files')};
+ check('Native folder source loads an editable HASH through Instance',linked.file?.status==='ready'&&linked.bounds?.max[0]===20,report.debug);check('Object stays empty for a file source',linked.params.object==='');
+ check('Source document authoring stays scoped to its native definition',await page.evaluate(hash=>frameFiles.source(frameNodeByHash(hash)).authorData?.records.some(r=>r.payload.text==='Linked model authoring'),instance.hash)&&!(await call('authorData.get',{owner:'scene'})).data.records.length);
+ const countBefore=(await inspect()).objects.length,rejected=await page.evaluate(async hash=>{const errors=[];for(const [name,args]of [['scene.create',{type:'instance',params:{file:'part.hash',object:hash}}],['scene.update',{id:hash,name:'Must not change',params:{file:'unsupported.txt'}}]])try{await frameAI.call(name,args);}catch(e){errors.push(e.code);}return errors;},instance.hash);check('Invalid source changes reject before any mutation',rejected.length===2&&rejected.every(e=>e==='INVALID_ARGUMENT')&&(await inspect()).objects.length===countBefore&&(await object(instance.hash)).name===linked.name,rejected);
+ check('Only one File control is added',await page.locator('[data-instance-file]').count()===1&&await page.locator('[data-instance-file]').textContent()==='part.hash');
+ await call('transform.apply',{ids:[instance.hash],position:[100,20,30],rotation:[0,0,15]});const placement=(await object(instance.hash)).matrix;
+ const duplicate=await call('scene.create',{type:'instance',params:{file:'part.hash'}}),sourceA=await page.evaluate(hash=>frameFiles.source(frameNodeByHash(hash)).nativeHash,instance.hash),sourceB=await page.evaluate(hash=>frameFiles.source(frameNodeByHash(hash)).nativeHash,duplicate.hash);check('Repeated files share one native source',sourceA===sourceB);
+ const saved=await call('scene.export',{includeData:true});check('Linked HASH does not embed source geometry',saved.bytes<first.bytes+2500,{linked:saved.bytes,source:first.bytes});
+ await write('part.hash',second.base64);await page.waitForFunction(hash=>frameFiles.state(frameNodeByHash(hash)).version!==null&&frameFiles.source(frameNodeByHash(hash))&&frameEngine.scene.meshes.some(m=>m.hashId===hash&&m.localBoundsMax?.[0]===45),instance.hash,{timeout:15000});linked=await object(instance.hash);
+ check('File changes automatically update all placements',linked.bounds&&near(linked.matrix,placement)&&(await object(duplicate.hash)).bounds.max[0]===45,{linked,duplicate:await object(duplicate.hash)});
+ await page.evaluate(()=>__linkedRoot.removeEntry('part.hash'));await page.waitForFunction(hash=>!!frameNodeByHash(hash)?.fileError,instance.hash,{timeout:10000});
+ check('Missing file marks Instance red and retains last complete geometry',await page.locator('#row-'+linked.id+' .ob-name').evaluate(el=>el.style.getPropertyValue('--object-color'))==='#ff5555'&&!!(await object(instance.hash)).bounds);
+ await write('part.hash',second.base64);await page.waitForFunction(hash=>!frameFiles.state(frameNodeByHash(hash)).error,instance.hash,{timeout:10000});check('Recreated files recover automatically',!(await object(instance.hash)).buildError);
+ await call('scene.open',{name:'linked.hash',base64:saved.base64});linked=await object(instance.hash);check('Linked Instance and native folder grant survive HASH reopen',linked.file?.status==='ready'&&near(linked.matrix,placement),linked);
+ await call('scene.update',{id:instance.hash,params:{object:duplicate.hash}});check('Assigning Object clears File',(await object(instance.hash)).params.file==='');await call('edit.history',{action:'undo'});check('Undo restores linked source',(await object(instance.hash)).params.file==='part.hash');
+ check('Undo retains current linked-source material identities',await page.evaluate(hash=>{const source=frameFiles.source(frameNodeByHash(hash));return nodes.filter(n=>n.fileSource===source.fileSource).some(n=>n.tags.some(t=>t.kind==='material'&&materials[t.material]?.name==='Linked red'));},instance.hash));
+ const converted=await call('scene.connect',{ids:[instance.hash]});report.converted=converted;linked=await object(instance.hash);check('Make Editable unpacks to a placed native group',linked.type==='group'&&near(linked.matrix,placement),linked);
+ check('Make Editable retains parametric source objects',(await inspect()).objects.some(n=>n.type==='cube'&&n.params['size x']===45&&!n.file));
+ await call('edit.history',{action:'undo'});check('Unpack has one Undo',(await object(instance.hash)).type==='instance');await call('edit.history',{action:'redo'});check('Unpack Redo restores local hierarchy',(await object(instance.hash)).type==='group');
+ await call('scene.delete',{ids:[duplicate.hash]});const standalone=await call('scene.export',{includeData:true});await page.evaluate(()=>__linkedRoot.removeEntry('part.hash'));await call('scene.open',{base64:standalone.base64,name:'standalone.hash'});check('Unpacked HASH reopens without its external file',(await object(instance.hash)).type==='group'&&!(await call('instance.files')).instances.length);
+ await write('cube.hash',first.base64);await write('parts/cube.hash',second.base64);await call('scene.new');const child=await call('scene.create',{type:'instance',params:{file:'cube.hash'}});await call('transform.apply',{ids:[child.hash],position:[5,0,0]});const sub=await call('scene.export',{includeData:true});await write('parts/sub.hash',sub.base64);await call('scene.new');const outer=await call('scene.create',{type:'instance',params:{file:'parts/sub.hash'}});check('Nested files resolve relative to their containing file',(await object(outer.hash)).bounds?.max[0]===50,await object(outer.hash));
+ await call('scene.convert',{id:outer.hash});check('API Make Editable recursively removes external dependencies',!(await call('instance.files')).instances.length&&(await inspect()).objects.some(n=>n.type==='cube'&&n.params['size x']===45));await call('edit.history',{action:'undo'});check('API unpack has one Undo',(await object(outer.hash)).type==='instance');await call('edit.history',{action:'redo'});check('API unpack Redo restores editable authoring',(await object(outer.hash)).type==='group');
+ await call('scene.new');const cycle=await call('scene.create',{type:'instance',params:{file:'cycle.hash'}}),cycleData=await call('scene.export',{includeData:true});await write('cycle.hash',cycleData.base64);await page.waitForFunction(hash=>!frameFiles.busy&&!document.getElementById('app').inert&&/Cyclic/i.test(frameFiles.state(frameNodeByHash(hash)).error||''),cycle.hash,{timeout:10000});check('Linked-file cycles fail without recursion or partial publication',(await object(cycle.hash)).file.root===null&&/Cyclic/i.test((await object(cycle.hash)).file.error));
+ const textFiles={obj:'v 0 0 0\nv 10 0 0\nv 0 20 0\nf 1 2 3\n',svg:'<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="20mm" viewBox="0 0 10 20"><path d="M0 0 L10 0 L10 20 L0 20 Z"/></svg>'};for(const [ext,text]of Object.entries(textFiles))await write('format.'+ext,Buffer.from(text).toString('base64'));
+ for(const [ext,path]of [['step','step/cube-units-cube-mm.step'],['stp','step/cube-10x10mm-Cube-10x10.stp'],['dxf','dxf/3dface.dxf']])await write('format.'+ext,(await readFile(new URL('scenes/'+path,import.meta.url))).toString('base64'));
+ for(const ext of ['obj','stl','glb','ply','vtk','3mf','svg','step','stp','dxf']){await call('scene.new');const linked=await empty();await choose(linked,'format.'+ext);const state=await object(linked.hash);check('File source uses the native '+ext.toUpperCase()+' importer',state.file?.status==='ready'&&!!state.bounds&&!state.buildError,state.file);}
+ await write('triangle.bin',Buffer.from(binary.buffer).toString('base64'));await write('triangle.gltf',Buffer.from(JSON.stringify(gltf)).toString('base64'));await call('scene.new');const external=await call('scene.create',{type:'instance',params:{file:'triangle.gltf'}});check('glTF resolves external binary resources from the project folder',Math.abs((await object(external.hash)).bounds?.max[0]-10)<1e-5,await object(external.hash));
+ binary[3]=.015;await write('triangle.bin',Buffer.from(binary.buffer).toString('base64'));await page.waitForFunction(hash=>{const n=frameNodeByHash(hash),m=frameEngine.scene.meshes.find(m=>m.hashId===hash);return n&&!n.fileError&&m&&Math.abs(m.localBoundsMax[0]-15)<1e-4;},external.hash,{timeout:10000});check('External resource edits also trigger automatic updates',Math.abs((await object(external.hash)).bounds.max[0]-15)<1e-4);
+ const persistent=await call('scene.export',{includeData:true});await call('scene.new');hostDirectory=await mkdtemp(join(tmpdir(),'frame-linked-source-'));const hostPath=join(hostDirectory,'source.hash');await writeFile(hostPath,Buffer.from(first.base64,'base64'));host=await startFileHost({paths:[hostPath],origin:new URL(page.url()).origin});await call('scene.host.connect',{url:host.url,token:host.token});const hostInstance=await call('scene.create',{type:'instance',params:{file:hostPath}});check('Authorized local host supports file sources',(await object(hostInstance.hash)).bounds?.max[0]===20);await writeFile(hostPath,Buffer.from(second.base64,'base64'));await page.waitForFunction(hash=>frameEngine.scene.meshes.some(m=>m.hashId===hash&&m.localBoundsMax[0]===45),hostInstance.hash,{timeout:10000});check('Host metadata automatically detects external saves',(await object(hostInstance.hash)).bounds.max[0]===45);await call('scene.new');await call('scene.host.disconnect');await host.close();host=null;
+ await call('scene.create',{type:'car'});const stock=await call('scene.export',{includeData:true});await write('stock.hash',stock.base64);await call('scene.new');const stockLink=await call('scene.create',{type:'instance',params:{file:'stock.hash'}}),stockObject=await object(stockLink.hash);check('Linked HASH finishes lazy native stock geometry before publication',stockObject.file.status==='ready'&&stockObject.mesh?.triangles>100&&!stockObject.buildError,stockObject);const stockLinked=await call('scene.export',{includeData:true});check('Linked stock saves only its reference',stockLinked.bytes<stock.bytes+2500,{source:stock.bytes,linked:stockLinked.bytes});
+ report.gpu=await page.evaluate(async()=>{await frameEngine.renderer.device.queue.onSubmittedWorkDone();return {validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:__linkedGPU};});check('No GPU errors across linked-file workflows',!report.gpu.validation&&!report.gpu.uncaptured.length,report.gpu);await page.reload();await ready(page);await page.evaluate(()=>{window.__linkedReloadGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__linkedReloadGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});await call('scene.open',{name:'persistent.hash',base64:persistent.base64});check('Folder handles and relative links survive a PWA reload',(await object(external.hash)).file?.status==='ready',await object(external.hash));await call('scene.open',{name:'direct-links.hash',base64:pickedSaved.base64});check('Direct file handles survive an application reload and reopen their exact sources',(await stateOf(direct.hash)).source===original.source&&(await object(direct.hash)).bounds?.max[0]===45&&(await stateOf(other.hash)).source!==original.source);
+ await call('scene.open',{name:'fallback-links.hash',base64:fallbackSaved.base64});check('Browser-selected model and sidecar snapshots survive a reload',Math.abs((await object(fallback.hash)).bounds?.max[0]-10)<1e-4);
+ report.reloadGPU=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:__linkedReloadGPU}));check('Reloaded source has no GPU errors',!report.reloadGPU.validation&&!report.reloadGPU.uncaptured.length,report.reloadGPU);
+ report.timings.push({name:'File source workflows',ms:performance.now()-started});check('No browser errors',!report.errors.length,report.errors);report.pass=true;
+}catch(error){report.error=error.stack;}finally{await host?.close();if(hostDirectory){await rm(join(hostDirectory,'source.hash'),{force:true});await rmdir(hostDirectory);}}return report;
+}
+  return {instanceFileChecks};
+})();
+export {instanceFileChecks};
+
+// --- instance-extrude.mjs ---
+const {instanceExtrudeChecks} = (() => {
+  const _logs = [], console = createCapturedConsole(_logs);
+  async function instanceExtrudeChecks(page){
+ const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},timed=async(name,limit,fn)=>{const at=performance.now(),result=await fn(),ms=performance.now()-at;timings.push({name,ms,limit});check(name+' completed-operation budget',ms<limit,{ms,limit});return result;},state=async id=>(await call('scene.inspect')).objects.find(n=>n.hash===id),mesh=id=>call('diagnostics.mesh',{id,geometry:true}),near=(a,b,eps=.02)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<eps),expectError=async(name,tool,args)=>{const error=await page.evaluate(async([tool,args])=>{try{await frameAI.call(tool,args);return null;}catch(e){return {code:e.code,message:e.message};}},[tool,args]);check(name,error?.code==='INVALID_ARGUMENT',error);};
+ const rectangle=(w,h)=>({version:2,approximation:{angle:10},next:10,vertices:{a:[0,0,0],b:[w,0,0],c:[w,h,0],d:[0,h,0]},segments:{ab:{id:'ab',a:'a',b:'b',ha:[0,0,0],hb:[0,0,0],sequence:'q'},bc:{id:'bc',a:'b',b:'c',ha:[0,0,0],hb:[0,0,0],sequence:'q'},cd:{id:'cd',a:'c',b:'d',ha:[0,0,0],hb:[0,0,0],sequence:'q'},da:{id:'da',a:'d',b:'a',ha:[0,0,0],hb:[0,0,0],sequence:'q'}},sequences:[{id:'q',closed:true,first:'a',segments:['ab','bc','cd','da']}],freeHandles:{}});
+ // Affine fixture setup uses native frame publication and normal Undo, not a second geometry model.
+ const place=(hash,matrix,pivot)=>page.evaluate(async({hash,matrix,pivot})=>{const n=nodes.find(n=>n.nativeHash===hash);commit(()=>{n.creationFrame=matrix;if(pivot)n.creationPivot=pivot;});await FrameSpline.flush();await frameEngine.replicaQueue;return frameAI.call('scene.inspect');},{hash,matrix,pivot}),identity=(x=0,y=0,z=0)=>[1,0,0,0,1,0,0,0,1,x,y,z];
+ try{
+  await call('scene.new');await call('view.set',{index:2,single:true,mode:'object',shading:'solid'});
+  const sheet=await call('scene.create',{type:'group',name:'S1'}),source=await call('scene.create',{type:'spline',name:'X0',parent:sheet.hash});await call('spline.replace',{id:source.hash,data:rectangle(1480,1512)});await place(sheet.hash,identity(6000,700,0));await place(source.hash,identity(50,30,0),identity(5,7,0));
+  const sourceBefore=await state(source.hash),material=await call('material.create',{name:'Ply',params:{h:40,s:25,l:55}}),panels=[],copies=[];
+  await timed('Build six native Instance panels by both construction paths',12000,async()=>{for(let i=0;i<6;i++){
+   const copy=await call('scene.create',{type:'instance',name:'i'+i,params:{object:source.hash}});await place(copy.hash,identity(i*1700,0,200));let panel;
+   if(i<3)panel=await call('scene.create',{type:'extrude',name:'e'+i,inputs:[copy.hash],params:{offset:21}});
+   else{panel=await call('scene.create',{type:'extrude',name:'e'+i,params:{offset:21}});await call('material.assign',{id:panel.hash,material:material.uid});check('Empty Extrude '+i+' owns its material without creating geometry',!(await state(panel.hash)).mesh&&(await state(panel.hash)).tags.some(t=>t.kind==='material'));await call('scene.update',{id:copy.hash,parent:panel.hash});}
+   await call('material.assign',{id:panel.hash,material:material.uid});panels.push(panel.hash);copies.push(copy.hash);
+  }});
+  for(let i=0;i<6;i++){const n=await state(panels[i]),m=await mesh(panels[i]);check('Panel '+i+' is a live 21 mm native extrusion of the one X0 cage',!n.buildError&&n.type==='extrude'&&m.finite&&m.indicesValid&&Math.abs(Math.abs(m.signedVolume)/(1480*1512*21)-1)<1e-6,{n,m});check('Panel '+i+' uses occurrence placement and source pivot',near(m.bounds.min,[i*1700-5,-7,200])&&near(m.bounds.max,[i*1700+1475,1505,221]),m.bounds);check('Panel '+i+' keeps the material on the actual generator',n.tags.some(t=>t.kind==='material')&&(await state(copies[i])).tags.length===0);}
+  let scene=await call('scene.inspect');check('Source stays on S1 with no extra editable spline or polygon object',scene.objects.filter(n=>n.type==='spline').length===1&&!scene.objects.some(n=>n.type==='mesh')&&(await state(source.hash)).parent===sheet.hash&&near((await state(source.hash)).matrix,sourceBefore.matrix),scene.objects.map(n=>({name:n.name,type:n.type,parent:n.parent})));
+  const visible=await page.evaluate(({source,copies})=>({source:frameEngine.splineDisplays.get(source)?.consumed,copies:frameEngine.scene.curveReplicas.filter(m=>copies.includes(m.hashId)).map(m=>m.frameVisible)}),{source:source.hash,copies});check('Stock outline remains unconsumed while generator input occurrences are hidden',visible.source===false&&visible.copies.length===6&&visible.copies.every(v=>v===false),visible);
+  const original=(await mesh(panels[0])).positionsSHA256;
+  await timed('Edit X0 and rebuild all six dependent Extrudes',3500,()=>call('spline.replace',{id:source.hash,data:rectangle(1500,1512)}));for(const panel of panels){const m=await mesh(panel);check('Source change reaches '+panel,Math.abs(Math.abs(m.signedVolume)/(1500*1512*21)-1)<1e-6,m.signedVolume);}
+  await timed('Undo source change and rebuild six Extrudes',3500,()=>call('edit.history',{action:'undo'}));check('Undo restores exact generated geometry',(await mesh(panels[0])).positionsSHA256===original);await timed('Redo source change and rebuild six Extrudes',3500,()=>call('edit.history',{action:'redo'}));check('Redo restores the new source dimensions',Math.abs(Math.abs((await mesh(panels[0])).signedVolume)/(1500*1512*21)-1)<1e-6);
+  // The stock transform is independent of the occurrence placement.
+  const beforeMove=await mesh(panels[0]);await timed('Move stock sheet without moving assembled panels',2500,()=>place(sheet.hash,identity(9000,-1200,70)));check('Source world placement cancels in native instance geometry',(await mesh(panels[0])).positionsSHA256===beforeMove.positionsSHA256);
+  const native=await call('scene.export',{includeData:true});await timed('HASH reopen restores six live dependencies and materials',6000,()=>call('scene.open',{name:'instance-panels.hash',base64:native.base64}));check('HASH keeps one authored source and six native instances',(await call('scene.inspect')).objects.filter(n=>n.type==='spline').length===1&&(await call('scene.inspect')).objects.filter(n=>n.type==='instance').length===6);await timed('Edit reopened source and rebuild all six panels',3500,()=>call('spline.replace',{id:source.hash,data:rectangle(1520,1512)}));check('Reopened dependency updates geometry',Math.abs(Math.abs((await mesh(panels[5])).signedVolume)/(1520*1512*21)-1)<1e-6);
+  // Exact material tag deletion goes through native selection/Delete and history.
+  const tag=(await state(panels[0])).tags.find(t=>t.kind==='material').uid;await timed('Remove generator material tag',1500,()=>call('material.remove',{id:panels[0],tag}));check('Only the addressed material tag is removed',!(await state(panels[0])).tags.some(t=>t.uid===tag)&&(await state(panels[1])).tags.some(t=>t.kind==='material'));await call('edit.history',{action:'undo'});check('Undo restores material tag identity',(await state(panels[0])).tags.some(t=>t.uid===tag));await call('edit.history',{action:'redo'});check('Redo removes material tag',(await state(panels[0])).tags.length===0);
+  await call('material.assign',{id:sheet.hash,material:material.uid});await call('material.remove',{id:sheet.hash});check('Material tags can also be removed from groups',!(await state(sheet.hash)).tags.some(t=>t.kind==='material'));await call('edit.history',{action:'undo'});check('Group tag removal uses native Undo',(await state(sheet.hash)).tags.some(t=>t.kind==='material'));
+  const surface=await call('scene.create',{type:'cube'});await call('scene.convert',{id:surface.hash});await call('scene.convert',{id:surface.hash});const meshCopy=await call('scene.create',{type:'instance',params:{object:surface.hash}});const ignored=await call('scene.create',{type:'extrude',inputs:[meshCopy.hash],params:{offset:21}});check('Polygon-only Instance input leaves a healthy empty Extrude',!ignored.mesh&&!ignored.buildError);await call('scene.update',{id:meshCopy.hash,parent:panels[0]});check('Polygon-only Instance reparent is ignored by spline extrusion',!(await state(panels[0])).buildError);await call('scene.delete',{ids:[ignored.hash]});await call('scene.delete',{ids:[meshCopy.hash,surface.hash]});
+  const stable=await call('scene.export');await expectError('Reject instance pointing at its consuming Extrude','scene.update',{id:copies[0],params:{object:panels[0]}});await expectError('Reject source group containing its own Instance','scene.update',{id:copies[0],parent:sheet.hash,params:{object:sheet.hash}});const nested=await call('scene.create',{type:'instance',params:{object:copies[1]}});await expectError('Reject chained Instance cycle','scene.update',{id:copies[1],params:{object:nested.hash}});await call('scene.delete',{ids:[nested.hash]});check('Rejected cycle does not change the six original source references',(await state(copies[0])).params.object===source.hash&&(await state(copies[1])).params.object===source.hash);
+  // Native affine frame/pivot parity against the renderer's occurrence, including shear/reflection.
+  const affine=[-2,0,0,.4,3,0,0,0,.5,120,230,340];await timed('Apply affine occurrence frame and source pivot',2500,()=>place(copies[0],affine));const oracle=await page.evaluate(({copy,panel,source})=>{const occurrence=frameEngine.scene.curveReplicas.find(m=>m.hashId===copy),p=nodes.find(n=>n.nativeHash===panel),s=nodes.find(n=>n.nativeHash===source),generated=FrameSpline.states.get(p.id).data,points=Object.values(generated.vertices),d=s.splineData,M=frameEngine.pluginMath,matrix=M.mul(M.inv(frameEngine.pluginWorld(panel)),M.mul(frameEngine.pluginWorld(copy),occurrence.replicaMatrix)),expected=Object.values(d.vertices).map(p=>M.point(matrix,p));return {expected,points,match:expected.every(p=>points.some(q=>p.every((v,k)=>Math.abs(v-q[k])<.01)))};},{copy:copies[0],panel:panels[0],source:source.hash});
+  check('Generator profile matches independently evaluated renderer occurrence corners',oracle.match,oracle);
+  check('Affine reflection and shear keep finite positive-size native panel geometry',!(await state(panels[0])).buildError&&(await mesh(panels[0])).finite&&Math.abs(Math.abs((await mesh(panels[0])).signedVolume)/(1520*1512*21*6)-1)<1e-5,oracle);
+  await call('scene.select',{ids:panels});await call('view.set',{focusSelection:true});const frames=await timed('Render six live native Instance panels',5000,()=>call('diagnostics.frame',{frames:6}));check('Six panels meet native CPU/GPU frame budgets',frames.timestampQueries&&frames.frames.every(f=>f.cpuMs<35&&f.gpuMs>0&&f.gpuMs<80),frames);
+  await call('scene.new');await call('view.set',{index:2,single:true,mode:'object'});
+  const stock=await call('scene.create',{type:'group',name:'Stock'}),outline=await call('scene.create',{type:'spline',parent:stock.hash});await call('spline.replace',{id:outline.hash,data:rectangle(100,80)});await place(stock.hash,identity(1000,2000,3000),identity(10,20,0));await place(outline.hash,identity(40,60,0),identity());
+  const groupInstance=await call('scene.create',{type:'instance',params:{object:stock.hash}});await place(groupInstance.hash,identity(200,300,400));const nestedInstance=await call('scene.create',{type:'instance',params:{object:groupInstance.hash}});await place(nestedInstance.hash,identity(500,600,700));const nestedPanel=await timed('Extrude nested group Instance',2500,()=>call('scene.create',{type:'extrude',inputs:[nestedInstance.hash],params:{offset:21}}));const ng=await mesh(nestedPanel.hash);check('Nested Instance of group retains child transform relative to source pivot',near(ng.bounds.min,[530,640,700])&&near(ng.bounds.max,[630,720,721]),ng.bounds);
+  await call('scene.convert',{id:nestedPanel.hash});const converted=await call('scene.inspect');check('Explicit Make Editable consumes occurrence without deleting external source',converted.objects.some(n=>n.hash===outline.hash&&n.parent===stock.hash)&&!converted.objects.some(n=>n.hash===nestedInstance.hash)&&converted.objects.find(n=>n.hash===nestedPanel.hash).type==='spline_patch');await call('edit.history',{action:'undo'});check('Undo conversion restores live Instance input',(await state(nestedInstance.hash))?.type==='instance'&&(await state(nestedPanel.hash)).type==='extrude');
+  await call('scene.new');return {pass:true,checks,timings,frames};
+ }catch(error){return {pass:false,checks,timings,error:error.stack};}
+}
+  return {instanceExtrudeChecks};
+})();
+export {instanceExtrudeChecks};
+
+// --- instance-generator-children.mjs ---
+const {instanceGeneratorChildrenChecks} = (() => {
+  const _logs = [], console = createCapturedConsole(_logs);
+  async function instanceGeneratorChildrenChecks(page){
+ const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+ const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
+ const replicas=id=>call('diagnostics.replicas',{id}),sources=r=>r.copies.map(c=>c.source).sort();
+ const expect=async(name,id,hashes)=>{const r=await replicas(id);check(name,r.visible===hashes.length&&r.count===hashes.length&&JSON.stringify(sources(r))===JSON.stringify([...hashes].sort()),r);return r;};
+ const timed=async(name,fn)=>{const start=performance.now(),value=await fn(),ms=performance.now()-start;timings.push({name,ms,limit:5000});check(name+' completed-operation budget',ms<5000,{ms});return value;};
+ try{
+  await call('scene.new');await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms'});
+  const profile=await call('scene.create',{type:'square'}),extrude=await call('scene.create',{type:'extrude',inputs:[profile.hash],params:{offset:20}});
+  const group=await call('scene.create',{type:'group',parent:extrude.hash}),cube=await call('scene.create',{type:'cube',parent:group.hash});
+  const mesh=await call('mesh.create',{vertices:[0,0,0,20,0,0,0,20,0],indices:[0,1,2]});await call('scene.update',{id:mesh.hash,parent:extrude.hash});
+  const nestedProfile=await call('scene.create',{type:'circle'}),nested=await call('scene.create',{type:'extrude',inputs:[nestedProfile.hash],parent:extrude.hash,params:{offset:7}});
+  const copy=await timed('Instance mixed Extrude hierarchy',()=>call('scene.create',{type:'instance',params:{object:extrude.hash}}));
+  await expect('Extrude Instance retains independent solid, mesh and nested generator without consumed profiles',copy.hash,[extrude.hash,cube.hash,mesh.hash,nested.hash]);
+  const outer=await call('scene.create',{type:'instance',params:{object:copy.hash}});await expect('Nested Instance retains the complete mixed hierarchy',outer.hash,[extrude.hash,cube.hash,mesh.hash,nested.hash]);
+  await call('scene.update',{id:group.hash,visible:false});await expect('Hiding an Extrude child Group removes its descendants from Instance',outer.hash,[extrude.hash,mesh.hash,nested.hash]);
+  await call('edit.history',{action:'undo'});await expect('Undo restores Extrude child occurrences',outer.hash,[extrude.hash,cube.hash,mesh.hash,nested.hash]);
+
+  await call('scene.new');const patch=await call('scene.create',{type:'cube'});await call('scene.convert',{id:patch.hash});
+  const a=await call('scene.create',{type:'cube',params:{'size x':10,'size y':12,'size z':14}}),b=await call('scene.create',{type:'cube',params:{'size x':10,'size y':12,'size z':14}});
+  await call('scene.select',{ids:[b.hash]});await call('transform.set',{channel:'position',axis:0,value:30});
+  const boolean=await call('scene.create',{type:'boolean',inputs:[a.hash,b.hash],parent:patch.hash,params:{op:'union'}});
+  check('Boolean child publishes a healthy surface',!boolean.buildError&&boolean.mesh?.triangles>0,boolean);
+  const patchCopy=await timed('Instance Patch with Boolean child',()=>call('scene.create',{type:'instance',params:{object:patch.hash}}));
+  await expect('Patch Instance retains independent Boolean output without its operands or patch cage',patchCopy.hash,[patch.hash,boolean.hash]);
+  const booleanCopy=await call('scene.create',{type:'instance',parent:patch.hash,params:{object:boolean.hash}});
+  await expect('Patch leaves an independent Boolean Instance child visible',booleanCopy.hash,[boolean.hash]);
+  await expect('Instance of Patch includes its independent Boolean Instance child',patchCopy.hash,[patch.hash,boolean.hash,boolean.hash]);
+  await call('scene.delete',{ids:[booleanCopy.hash]});
+  const hidden=await call('scene.create',{type:'group',parent:patch.hash}),hiddenChild=await call('scene.create',{type:'group',parent:hidden.hash});
+  const hiddenMesh=await call('mesh.create',{vertices:[0,0,0,10,0,0,0,10,0],indices:[0,1,2],storage:'texture'});await call('scene.update',{id:hiddenMesh.hash,parent:hiddenChild.hash});
+  await expect('Visible nested Group contributes its polygon child',patchCopy.hash,[patch.hash,boolean.hash,hiddenMesh.hash]);
+  await timed('Hide Patch child Group',()=>call('scene.update',{id:hidden.hash,visible:false}));
+  await expect('Hidden Patch Group excludes its entire descendant hierarchy',patchCopy.hash,[patch.hash,boolean.hash]);
+  await call('edit.history',{action:'undo'});await expect('Undo restores hidden Group contents',patchCopy.hash,[patch.hash,boolean.hash,hiddenMesh.hash]);
+  await call('edit.history',{action:'redo'});await expect('Redo hides Group contents again',patchCopy.hash,[patch.hash,boolean.hash]);
+  await call('scene.update',{id:patch.hash,visible:false});await expect('Hiding the referenced root preserves the independent Instance and descendant visibility',patchCopy.hash,[patch.hash,boolean.hash]);
+  const saved=await call('scene.export',{includeData:true});await timed('Reopen Instance descendant visibility',()=>call('scene.open',{name:'instance-generator-children.hash',base64:saved.base64}));
+  await expect('HASH restores Boolean child and hidden Group policy',patchCopy.hash,[patch.hash,boolean.hash]);
+  const frames=await call('diagnostics.frame',{frames:4});check('Native CPU and GPU frames remain within budget',frames.timestampQueries&&frames.frames.every(f=>f.cpuMs<35&&f.gpuMs>0&&f.gpuMs<80),frames);
+  await call('scene.new');return {pass:true,checks,timings,frames};
+ }catch(error){return {pass:false,checks,timings,error:error.stack};}
+}
+  return {instanceGeneratorChildrenChecks};
+})();
+export {instanceGeneratorChildrenChecks};
+
+// --- instance-symmetry-copy.mjs ---
+const {instanceSymmetryCopyChecks} = (() => {
+  const _logs = [], console = createCapturedConsole(_logs);
+  async function instanceSymmetryCopyChecks(page){
+const report={pass:false,checks:[],errors:[]};
+const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+const check=(name,pass,detail)=>{report.checks.push({name,pass:!!pass,detail});console.log((pass?'PASS ':'FAIL ')+name);assert.ok(pass,name+': '+JSON.stringify(detail));};
+page.on('pageerror',e=>report.errors.push(e.message));
+try{
+ for(const storage of ['auto','texture']){
+  await call('scene.new');const source=await call('mesh.create',{vertices:[-12,-10,0,12,-10,0,12,10,0,-12,10,0],indices:[0,1,2,0,2,3],storage});
+  await call('scene.update',{id:source.hash,visible:false});const instance=await call('scene.create',{type:'instance',params:{object:source.hash}});
+  await call('transform.apply',{ids:[instance.hash],position:[70,0,0]});const symmetry=await call('scene.create',{type:'symmetry',inputs:[instance.hash],params:{X:true,Y:false,Z:false}});
+  await call('view.set',{index:2,single:true,mode:'object',shading:'solid',focus:symmetry.hash});await call('scene.select',{ids:[]});
+  const point=(await call('view.project',{point:[-73,-5,0]})).screen;await page.mouse.click(...point);await call('scene.inspect');
+  const handle=await page.evaluate(async()=>{await frameEngine.draw(false);return frameEngine.gizmoState.handles.find(h=>h.part==='move0').suggested;});
+  const started=performance.now();await page.keyboard.down('Control');await page.mouse.move(...handle);await page.mouse.down();await page.mouse.move(handle[0]+35,handle[1],{steps:5});await page.mouse.up();await page.keyboard.up('Control');const state=await call('scene.inspect');
+  const copy=state.objects.find(n=>n.type==='instance'&&n.hash!==instance.hash),replicas=await call('diagnostics.replicas',{id:symmetry.hash});
+  report.snapshot={state,replicas};check(storage+' Ctrl+drag creates an Instance',!!copy,copy);check(storage+' copied Instance retains source',copy.params.object===source.hash,copy.params);
+  const displayed=await page.evaluate(({copy,symmetry})=>frameEngine.scene.meshes.filter(m=>{if(m.hashId!==symmetry||m.frameVisible===false)return false;for(let s=m.replicaSource;s;s=s.replicaSource)if(s.hashId===copy)return true;return false;}).map(m=>({x:m.frameWorld[12],visible:m.frameVisible})),{copy:copy.hash,symmetry:symmetry.hash});
+  check(storage+' copied Instance is visible at its moved position under Symmetry',displayed.length===2&&displayed.every(m=>Math.abs(Math.abs(m.x)-Math.abs(copy.worldMatrix[12]))<1e-7),{copy,displayed});
+  check(storage+' copy completes within 3000 ms',performance.now()-started<3000);
+  await call('edit.history',{action:'undo'});check(storage+' copy and motion share one Undo',!(await call('scene.inspect')).objects.some(n=>n.hash===copy.hash));
+  await call('edit.history',{action:'redo'});const redone=(await call('scene.inspect')).objects.find(n=>n.hash===copy.hash),afterRedo=await call('diagnostics.replicas',{id:symmetry.hash});check(storage+' Redo restores visible copy',!!redone&&afterRedo.visible===4&&afterRedo.copies.some(m=>Math.abs(Math.abs(m.worldMatrix[12])-Math.abs(redone.worldMatrix[12]))<1e-7),{redone,afterRedo});
+ }
+ check('No browser errors',!report.errors.length,report.errors);report.pass=true;
+}catch(e){report.error=e.stack;}return report;
+}
+  return {instanceSymmetryCopyChecks};
+})();
+export {instanceSymmetryCopyChecks};
+
+// --- symmetry-selection.mjs ---
+const {symmetrySelectionChecks} = (() => {
+  const _logs = [], console = createCapturedConsole(_logs);
+  async function symmetrySelectionChecks(page){
+ const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+ const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));console.log('PASS '+name);};
+ const measure=async(name,fn)=>{const at=performance.now(),result=await fn(),ms=performance.now()-at;timings.push({name,ms,budgetMs:1500});check(name+' completes within 1500 ms',ms<1500,{ms});return result;};
+ const inspect=()=>call('scene.inspect'),project=async point=>(await call('view.project',{point})).screen,gizmo=()=>page.evaluate(async()=>{await frameEngine.draw(false);return frameEngine.gizmoState;});
+ const pick=async(point,hash,name,{clear=true,pivot=null}={})=>{if(clear)await call('scene.select',{ids:[]});await measure(name,async()=>{await page.mouse.click(...await project(point));await inspect();});const s=(await inspect()).selection;check(name+' selects authored owner',s.objects.length===(hash?1:0)&&(!hash||s.objects[0]===hash&&s.nativeObjects[0]===hash),s);if(pivot){const g=await gizmo();check(name+' places gizmo on clicked occurrence',g?.pivot.every((v,k)=>Math.abs(v-pivot[k])<1e-8),g?.pivot);}};
+ const mesh=async(storage='auto',z=0)=>call('mesh.create',{vertices:[-12,-10,z,12,-10,z,12,10,z,-12,10,z],indices:[0,1,2,0,2,3],storage});
+ const place=(id,position)=>call('transform.apply',{ids:[id],position});
+ const sym=inputs=>call('scene.create',{type:'symmetry',inputs,params:{X:true,Y:false,Z:false}});
+ const view=hash=>call('view.set',{index:2,single:true,mode:'object',shading:'solid',focus:hash});
+ const world=(s,hash)=>s.objects.find(n=>n.hash===hash).worldMatrix;
+ try{
+  const adapter=await page.evaluate(()=>{const a=frameEngine.renderer.device.adapterInfo;return {vendor:a.vendor,architecture:a.architecture,isFallbackAdapter:a.isFallbackAdapter,dpr:devicePixelRatio};});
+  check('Hardware WebGPU at requested DPR',adapter.isFallbackAdapter===false&&!/software|swiftshader|llvmpipe/i.test(JSON.stringify(adapter))&&adapter.dpr===Number(process.env.FRAME_DPR||1),adapter);
+  for(const storage of ['auto','texture']){
+   await call('scene.new');const source=await mesh(storage),sibling=await mesh(storage);await place(source.hash,[70,0,0]);await place(sibling.hash,[70,40,0]);const group=await call('scene.group',{ids:[source.hash,sibling.hash]}),owner=await sym([group.hash]);await view(owner.hash);
+   await pick([73,-5,0],source.hash,storage+' original mesh');await pick([-73,-5,0],source.hash,storage+' reflected mesh');
+   const selectedPivot=(await gizmo())?.pivot;check(storage+' reflected pick places gizmo on the occurrence',selectedPivot?.every((v,k)=>Math.abs(v-[-70,0,0][k])<1e-9),selectedPivot);
+   const before=await inspect(),copiesBefore=await call('diagnostics.replicas',{id:owner.hash}),startScreen=await project([-70,0,0]);
+   await page.evaluate(hash=>{const m=frameEngine.scene.meshes.find(m=>m.hashId===hash&&!m.replicaMatrix);window.__symmetrySource={hash,positions:m.positions,indices:m.indices};},source.hash);
+   const handle=(await gizmo())?.handles.find(h=>h.part==='move0')?.suggested;check(storage+' source gizmo available after viewport pick',!!handle,handle);
+   await measure(storage+' native source drag',async()=>{await page.mouse.move(...handle);await page.mouse.down();await page.mouse.move(handle[0]+30,handle[1],{steps:4});await page.mouse.up();await inspect();});
+   const after=await inspect(),copiesAfter=await call('diagnostics.replicas',{id:owner.hash}),x=world(after,source.hash)[12];
+   check(storage+' reflected drag moves source in the mirrored direction only',x<world(before,source.hash)[12]&&JSON.stringify(world(before,sibling.hash))===JSON.stringify(world(after,sibling.hash))&&JSON.stringify(world(before,owner.hash))===JSON.stringify(world(after,owner.hash)),{before:world(before,source.hash),after:world(after,source.hash)});
+   const draggedPivot=await gizmo(),resultScreen=await project([-x,0,0]);check(storage+' reflected result follows the pointer',Math.abs(draggedPivot.pivot[0]+x)<1e-9&&Math.abs(draggedPivot.at[0]-startScreen[0]-30)<1&&Math.abs(resultScreen[0]-startScreen[0]-30)<1,{pivot:draggedPivot.pivot,at:draggedPivot.at,startScreen,resultScreen});
+   check(storage+' original and reflection follow source motion',copiesAfter.copies.filter(c=>c.source===source.hash).every(c=>Math.abs(c.worldMatrix[12]-(c.worldMatrix[0]<0?-x:x))<1e-9)&&copiesAfter.count===copiesBefore.count,copiesAfter);
+   check(storage+' drag preserves shared canonical GPU geometry',await page.evaluate(()=>{const s=__symmetrySource,m=frameEngine.scene.meshes.find(m=>m.hashId===s.hash&&!m.replicaMatrix);delete window.__symmetrySource;return m.positions===s.positions&&m.indices===s.indices&&frameEngine.scene.meshes.filter(c=>c.replicaSource===m).every(c=>c.positions===m.positions&&c.indices===m.indices);}));
+   await call('edit.history',{action:'undo'});check(storage+' source drag Undo',JSON.stringify(world(await inspect(),source.hash))===JSON.stringify(world(before,source.hash)));
+   await call('edit.history',{action:'redo'});check(storage+' source drag Redo',JSON.stringify(world(await inspect(),source.hash))===JSON.stringify(world(after,source.hash)));
+   const moved=await call('transform.set',{channel:'position',axis:0,value:-x+5,coordinates:'world'});check(storage+' numeric position edits the picked reflection',Math.abs(moved.position[0]+x-5)<1e-8&&Math.abs(world(await inspect(),source.hash)[12]-x+5)<1e-8,moved.position);await call('edit.history',{action:'undo'});
+   const rotated=await call('transform.set',{channel:'rotation',axis:2,value:30}),rotatedSource=world(await inspect(),source.hash);check(storage+' reflected rotation reverses source rotation',Math.abs(rotated.rotation[2]-30)<1e-7&&Math.abs(Math.atan2(rotatedSource[1],rotatedSource[0])*180/Math.PI+30)<1e-7&&Math.abs(rotatedSource[12]-x)<1e-8,rotatedSource);
+   const size=rotated.size[0]*1.25,scaled=await call('transform.set',{channel:'size',axis:0,value:size});check(storage+' reflected size uses occurrence axes and retains pivot',Math.abs(scaled.size[0]-size)<1e-5&&Math.abs(scaled.position[0]+x)<1e-8,scaled);await call('edit.history',{action:'undo'});await call('edit.history',{action:'undo'});
+   const cancelHandle=(await gizmo()).handles.find(h=>h.part==='move0').suggested;await measure(storage+' reflected drag cancellation',async()=>{await page.mouse.move(...cancelHandle);await page.mouse.down();await page.mouse.move(cancelHandle[0]+20,cancelHandle[1],{steps:3});await page.keyboard.press('Escape');await page.mouse.up();await inspect();});check(storage+' cancelled drag restores source and occurrence',JSON.stringify(world(await inspect(),source.hash))===JSON.stringify(world(after,source.hash))&&Math.abs((await gizmo()).pivot[0]+x)<1e-8);
+   const saved=await call('scene.export',{includeData:true});await measure(storage+' Symmetry HASH reopen',()=>call('scene.open',{base64:saved.base64,name:'symmetry-selection.hash'}));await view(owner.hash);await pick([-x-3,-5,0],source.hash,storage+' reflected mesh after HASH');
+   const sourceRow=(await inspect()).objects.find(n=>n.hash===source.hash).id;await page.locator('#row-'+sourceRow+' .ob-name').click();const sourceSelection=(await inspect()).selection;check(storage+' explicit source row restores authored gizmo',sourceSelection.objects[0]===source.hash&&!sourceSelection.occurrence&&Math.abs((await gizmo()).pivot[0]-x)<1e-8,sourceSelection);
+   const row=(await inspect()).objects.find(n=>n.hash===owner.hash).id;await page.locator('#row-'+row+' .ob-name').click();await inspect();check(storage+' tree still selects whole Symmetry',(await inspect()).selection.objects[0]===owner.hash);
+   await call('scene.update',{id:owner.hash,enabled:false});await pick([x+3,-5,0],source.hash,storage+' disabled Symmetry exposes source');await pick([-x-3,-5,0],null,storage+' disabled Symmetry removes reflection');
+  }
+  await call('scene.new');const cube=await call('scene.create',{type:'cube',params:{'size x':30,'size y':25,'size z':20}});await place(cube.hash,[70,0,0]);const cubeSym=await sym([cube.hash]);await view(cubeSym.hash);
+  for(const shading of ['solid','solid-wire','solid-isoparms','wireframe','isoparms']){await call('view.set',{shading});const x=['wireframe','isoparms'].includes(shading)?100:82;for(const sign of [1,-1])await pick([sign*x,10,20],cube.hash,shading+' primitive '+(sign>0?'original':'reflection'),{pivot:[sign*70,0,0]});}
+  const frames=await call('diagnostics.frame',{frames:5});check('Symmetry CPU/GPU frame budgets',frames.timestampQueries&&frames.frames.every(f=>f.cpuMs<50&&f.gpuMs<50),frames.frames);
+  await call('scene.new');await call('view.set',{index:2,single:true,mode:'object'});const curve=await call('scene.create',{type:'spline'}),data=await page.evaluate(()=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d),a=K.addSplineVertex(d,[-15,0,0]),b=K.addSplineVertex(d,[20,0,0]);K.addSplineSegment(d,q,a,b);return d;});await call('spline.replace',{id:curve.hash,data});await place(curve.hash,[70,-20,0]);const curveSym=await sym([curve.hash]);await view(curveSym.hash);
+  for(const shading of ['solid','wireframe','isoparms']){await call('view.set',{shading});for(const sign of [1,-1])await pick([sign*75,-20,0],curve.hash,shading+' spline '+(sign>0?'original':'reflection'),{pivot:[sign*70,-20,0]});}
+  await call('scene.new');const nestedSource=await mesh();await place(nestedSource.hash,[70,35,0]);const inner=await call('scene.create',{type:'symmetry',inputs:[nestedSource.hash],params:{X:false,Y:true,Z:false}}),outer=await sym([inner.hash]);await view(outer.hash);await pick([-73,-40,0],nestedSource.hash,'Nested XY reflection',{pivot:[-70,-35,0]});
+  await call('transform.apply',{ids:[outer.hash],position:[20,-10,0],rotation:[0,0,25]});await view(outer.hash);await call('view.set',{coordinates:'world'});const nestedCopies=await call('diagnostics.replicas',{id:outer.hash}),nestedCopy=nestedCopies.copies.find(c=>c.matrix[12]<-60&&c.matrix[13]>30),nestedPivot=nestedCopy.worldMatrix.slice(12,15),nestedPoint=[0,1,2].map(k=>nestedCopy.worldMatrix[k]*3-nestedCopy.worldMatrix[4+k]*5+nestedCopy.worldMatrix[12+k]);await pick(nestedPoint,nestedSource.hash,'Rotated nested reflection',{pivot:nestedPivot});const nestedBefore=await inspect(),nestedGizmo=await gizmo(),nestedHandle=nestedGizmo.handles.find(h=>h.part==='move0').suggested;await measure('Rotated nested reflection drag',async()=>{await page.mouse.move(...nestedHandle);await page.mouse.down();await page.mouse.move(nestedHandle[0]+24,nestedHandle[1],{steps:4});await page.mouse.up();await inspect();});const nestedAfter=await inspect(),nestedResult=await gizmo(),nestedDelta=world(nestedAfter,nestedSource.hash).map((v,k)=>v-world(nestedBefore,nestedSource.hash)[k]);check('Rotated reflection follows world X while source moves across both axes',Math.abs(nestedResult.pivot[0]-nestedPivot[0]-24*nestedGizmo.unit)<1e-7&&Math.abs(nestedResult.pivot[1]-nestedPivot[1])<1e-7&&nestedDelta[12]<0&&nestedDelta[13]<0,{before:nestedPivot,after:nestedResult.pivot,sourceDelta:nestedDelta.slice(12,15)});
+  await call('scene.new');const reference=await mesh();await call('scene.update',{id:reference.hash,visible:false});const instance=await call('scene.create',{type:'instance',params:{object:reference.hash}});await place(instance.hash,[70,0,0]);const instanceSym=await sym([instance.hash]);await view(instanceSym.hash);await pick([-73,-5,0],instance.hash,'Symmetry preserves Instance owner',{pivot:[-70,0,0]});
+  await call('scene.new');const cloned=await mesh(),cloner=await call('scene.create',{type:'cloner',inputs:[cloned.hash],params:{type:'matrix','count x':1,'count y':1,'count z':1}});await place(cloner.hash,[70,0,0]);const clonerSym=await sym([cloner.hash]);await view(clonerSym.hash);await pick([-73,-5,0],cloner.hash,'Symmetry preserves Cloner owner',{pivot:[-70,0,0]});
+  await call('scene.new');const back=await mesh(),front=await mesh();await place(back.hash,[70,0,0]);await place(front.hash,[70,0,20]);const glass=await call('material.create',{name:'Glass',params:{opac:70}});await call('material.assign',{id:front.hash,material:glass.uid});const transparentSym=await sym([back.hash,front.hash]);await view(transparentSym.hash);
+  await pick([-73,-5,20],front.hash,'Reflected transparent front');await pick([-73,-5,20],back.hash,'Repeat reaches separate child behind glass',{clear:false});await pick([-73,-5,20],front.hash,'Reflected transparent stack wraps',{clear:false});
+  await call('scene.new');return {pass:true,checks,timings,frames,adapter};
+ }catch(error){return {pass:false,checks,timings,error:error.stack};}
+}
+  return {symmetrySelectionChecks};
+})();
+export {symmetrySelectionChecks};
+
+// --- replica-feedback.mjs ---
+const {replicaFeedbackChecks} = (() => {
+  const _logs = [], console = createCapturedConsole(_logs);
+  async function replicaFeedbackChecks(page){
+ const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},clear=async()=>{const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
+ try{
+  await clear();const mesh=await call('mesh.create',{vertices:[0,0,0,40,0,0,0,40,0,0,0,40],indices:[0,2,1,0,1,3,0,3,2,1,2,3]});
+  await call('scene.select',{ids:[mesh.hash]});await call('view.set',{single:true,index:2,mode:'object',focus:mesh.hash});await page.mouse.move(400,350);await page.locator('#frame-engine-canvas').focus();const before=(await call('scene.inspect')).objects[0].matrix;await page.keyboard.press('ArrowRight');let s=await call('scene.inspect');check('Arrow key moves selected object',s.objects[0].matrix.some((v,i)=>v!==before[i]),s.objects[0].matrix);await page.keyboard.press('Control+z');s=await call('scene.inspect');check('Arrow movement uses normal Undo',s.objects[0].matrix.every((v,i)=>v===before[i]));
+  const symmetry=await call('scene.create',{type:'symmetry',inputs:[mesh.hash]});await page.locator('#tabAttributes').click();const pivot=await page.evaluate(()=>frameEngine.transformState.position);await page.locator('#attrContent [data-field="Y"]').click();await page.waitForTimeout(80);let copies=await call('diagnostics.replicas',{id:symmetry.hash});check('Symmetry axis UI updates imported mesh immediately',copies.count===4,copies);const pivotAfter=await page.evaluate(()=>frameEngine.transformState.position);check('Symmetry axes preserve pivot',pivot.every((v,i)=>v===pivotAfter[i]),{pivot,pivotAfter});
+  const cloner=await call('scene.create',{type:'cloner',inputs:[symmetry.hash],params:{'count x':2,'count y':1,'count z':1}});await page.locator('#tabAttributes').click();const field=page.locator('#attrContent [data-field="count x"]');await field.fill('3');await field.press('Enter');await page.waitForTimeout(100);copies=await call('diagnostics.replicas',{id:cloner.hash});check('Cloner attribute edits rebuild occurrences',copies.count===12,copies);check('Cloner of Symmetry shares canonical geometry and selection mask',copies.resources.positions===1&&copies.resources.indices===1&&copies.resources.normals===1&&copies.resources.selectionMasks===1,copies.resources);
+  const instance=await call('scene.create',{type:'instance',params:{object:cloner.hash}}),duplicate=await call('scene.duplicate',{ids:[instance.hash]}),copy=duplicate.objects[0];copies=await call('diagnostics.replicas',{id:copy.hash});check('Duplicated Instance renders referenced hierarchy',copies.count===12&&copies.visible===12&&!copy.buildError,{copy,copies});
+  await page.locator('#tabAttributes').click();check('Instance attributes contain only source reference',!(await page.locator('#attrContent').innerText()).match(/vertices|triangles|buffers|diagnostic|resident|shared/i),await page.locator('#attrContent').innerText());
+  await call('scene.delete',{ids:[copy.hash,instance.hash,cloner.hash]});check('Deletion hides all gizmos',!await page.locator('svg[id^="frame-gizmo"]:visible').count());
+  for(const order of [['symmetry','instance','cloner'],['symmetry','cloner','instance'],['cloner','symmetry','instance'],['cloner','instance','symmetry'],['instance','cloner','symmetry'],['instance','symmetry','cloner']]){
+   await clear();let item=await call('mesh.create',{vertices:[0,0,0,30,0,0,0,30,0],indices:[0,1,2]});for(const type of order)item=await call('scene.create',{type,...type==='instance'?{params:{object:item.hash}}:{inputs:[item.hash],...type==='cloner'?{params:{'count x':3,'count y':1,'count z':1}}:{}}});copies=await call('diagnostics.replicas',{id:item.hash});check('Shared buffers for '+order.join(' → '),copies.count===6&&copies.resources.positions===1&&copies.resources.indices===1&&copies.resources.selectionMasks===1,copies.resources);
+  }
+  await clear();const round=await call('scene.create',{type:'circle'}),extrude=await call('scene.create',{type:'extrude',inputs:[round.hash]}),mirror=await call('scene.create',{type:'symmetry',inputs:[extrude.hash]});await call('view.set',{index:0,single:true,shading:'solid-isoparms',focus:mirror.hash});await call('diagnostics.frame',{frames:3});const pattern=await call('scene.create',{type:'cloner',inputs:[mirror.hash],params:{'count x':3,'count y':1,'count z':1}});await call('view.set',{focus:pattern.hash});await call('diagnostics.frame',{frames:3});const curveFrames=await page.evaluate(hash=>{const meshes=frameEngine.scene.meshes.filter(m=>m.hashId===hash);return {count:meshes.length,uniforms:new Set(meshes.map(m=>m.objectFrame)).size,owned:meshes.every(m=>m.objectFrame?.size===128&&m.buffers.includes(m.objectFrame))};},pattern.hash);check('Nested spline replicas own independent 128-byte affine uniforms',curveFrames.count===6&&curveFrames.uniforms===6&&curveFrames.owned,curveFrames);await call('scene.update',{id:mirror.hash,params:{Y:true}});await call('diagnostics.frame',{frames:3});check('Nested spline axis change retains all source cages',(await call('diagnostics.replicas',{id:pattern.hash,limit:0})).count===12);
+  await clear();const cube=await call('scene.create',{type:'cube'});await page.locator('#tabAttributes').click();const input=page.locator('#attrContent [data-field="size x"]'),r=await input.boundingBox();await page.mouse.click(r.x+4,r.y+r.height/2);check('Whole numeric input accepts caret',await input.evaluate(e=>document.activeElement===e));
+  const thousand=await call('scene.create',{type:'cloner',inputs:[cube.hash],params:{'count x':10,'count y':10,'count z':10}});await call('view.set',{index:0,single:true,shading:'solid',mode:'object',focus:thousand.hash});await call('scene.select',{ids:[]});await call('diagnostics.frame',{frames:5});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});const bundleState=await page.evaluate(()=>({executions:frameEngine.renderer.geometryBundles?.executions||0,scene:frameEngine.renderer.geometryBundles?.scene===frameEngine.scene}));check('1000 exact copies use the full-scene object bundle path',copies.count===1000&&bundleState.scene&&bundleState.executions>0&&copies.resources.batchedDraws?.instances===0&&copies.resources.batchedDraws.calls===0,{resources:copies.resources,bundleState});await call('view.set',{mode:'vertex'});await call('diagnostics.frame',{frames:3});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});check('1000 exact copies retain one instanced draw in component mode',copies.resources.batchedDraws?.instances===1000&&copies.resources.batchedDraws.calls===1,copies.resources);await call('view.set',{mode:'object'});await call('diagnostics.frame',{frames:3});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});check('Object fallback clears the preceding component instancing counters',copies.resources.batchedDraws?.instances===0&&copies.resources.batchedDraws.calls===0,copies.resources);check('Replica selection storage does not grow with copy count',copies.resources.selectionMasks===1&&copies.resources.ownedBytes<=1000*512,copies.resources);
+  const material=await call('material.create',{name:'shared mask check',params:{h:190}});await call('material.assign',{id:thousand.hash,material:material.uid});await call('diagnostics.frame',{frames:3});copies=await call('diagnostics.replicas',{id:thousand.hash,limit:0});check('All occurrences share one compiled material table',copies.resources.materialTables===1,copies.resources);
+  await clear();const triangle=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,0,40,0],indices:[0,1,2]});await call('view.set',{single:true,index:2,mode:'polygon',focus:triangle.hash});await call('scene.select',{ids:[triangle.hash],mode:'polygon'});await page.waitForTimeout(500);await page.evaluate(()=>{window._flashes=0;window._flashWatch=new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)if(n.nodeType===1&&(n.matches?.('.frame-bounds-flash')||n.querySelector?.('.frame-bounds-flash')))_flashes++;});_flashWatch.observe(document.body,{childList:true,subtree:true});});const p=(await call('view.project',{point:[0,0,0]})).screen;await call('mesh.edit',{id:triangle.hash,op:'addPoint',face:0,barycentric:[.3,.3,.4]});await page.waitForTimeout(100);check('Add Point avoids selection bounding flash',await page.evaluate(()=>{_flashWatch.disconnect();return _flashes===0;}));
+  await clear();const offscreen=await call('mesh.create',{vertices:[-40,-40,0,40,-40,0,0,40,0],indices:[0,1,2]}),longRow=await call('scene.create',{type:'cloner',inputs:[offscreen.hash],params:{'count x':1000,'count y':1,'count z':1,'spacing x':100}});await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms',focus:offscreen.hash});await call('scene.select',{ids:[]});await call('diagnostics.frame',{frames:3});await page.evaluate(()=>{window._replicaIndexed=[];window._replicaDrawIndexed=GPURenderPassEncoder.prototype.draw;GPURenderPassEncoder.prototype.draw=function(...args){_replicaIndexed.push(args);return _replicaDrawIndexed.apply(this,args);};});let indexed;try{await call('diagnostics.frame',{frames:3});}finally{indexed=await page.evaluate(()=>{GPURenderPassEncoder.prototype.draw=_replicaDrawIndexed;return _replicaIndexed;});}check('Solid Isoparms culls offscreen polygon wire draws',indexed.some(a=>a[0]===3)&&indexed.filter(a=>a[0]===3).length<100,indexed.length);
+  await clear();const dense=await page.evaluate(async()=>{const vertices=[],indices=[],n=96;for(let axis=0;axis<3;axis++)for(const sign of [-1,1]){const start=vertices.length/3,u=(axis+1)%3,v=(axis+2)%3;for(let y=0;y<=n;y++)for(let x=0;x<=n;x++){const p=[0,0,0];p[axis]=sign*100;p[u]=(x/n-.5)*200;p[v]=(y/n-.5)*200;vertices.push(...p);}for(let y=0;y<n;y++)for(let x=0;x<n;x++){const a=start+y*(n+1)+x,b=a+1,c=a+n+1,d=c+1;indices.push(...(sign>0?[a,b,c,b,d,c]:[a,c,b,b,c,d]));}}return frameAI.call('mesh.create',{vertices,indices});});
+  const cutter=await call('scene.create',{type:'cube',params:{'size x':120,'size y':120,'size z':280}});await call('scene.select',{ids:[cutter.hash]});for(const [axis,value]of [[0,10],[1,-60],[2,-140]])await call('transform.set',{channel:'position',axis,value});const boolean=await call('scene.create',{type:'boolean',inputs:[dense.hash,cutter.hash],params:{op:'subtract'}});check('Dense operand and sparse cutter produce validated closed Boolean',!boolean.buildError&&boolean.evaluation?.report.trusted&&boolean.evaluation.report.watertight,{error:boolean.buildError,report:boolean.evaluation?.report});
+  await clear();return {pass:true,checks};
+ }catch(e){return {pass:false,checks,error:e.stack};}
+}
+  return {replicaFeedbackChecks};
+})();
+export {replicaFeedbackChecks};
+
+// --- witch.mjs ---
+export async function witchChecks(pool) {
+  return (async () => {
+    const {launch, serve, ready, root, chromium} = pool;
+    const _logs = [], console = createCapturedConsole(_logs);
+    let _exitCode = 0;
+    const process = createScopedProcess(code => { _exitCode = code; });
+    const report={started:new Date().toISOString(),indexSHA256:createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex'),checks:[],errors:[]},session=await launch({headless:process.argv.includes('--headless')}),{page}=session;
+const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]),check=(name,pass,detail)=>{report.checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);};
+page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});
+try{
+ await ready(page);await page.evaluate(()=>{window._witchGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>_witchGPU.push(e.error.message));});
+ await call('scene.open',{url:'tests/scenes/'+encodeURIComponent('ведьма.obj')});const witch=(await call('scene.inspect')).objects.find(n=>n.mesh),original=await call('diagnostics.mesh',{id:witch.hash,geometry:true});check('Supplied witch loads at full resolution',witch.mesh.triangles===1129448,witch.mesh);console.log('Witch loaded');
+ const size=Math.max(...witch.bounds.max.map((v,i)=>v-witch.bounds.min[i]))*.45,cube=await call('scene.create',{type:'cube',params:{'size x':size,'size y':size,'size z':size}});await call('scene.select',{ids:[cube.hash]});for(let axis=0;axis<3;axis++)await call('transform.set',{channel:'position',axis,value:witch.bounds.center[axis]+(axis===0?(witch.bounds.max[0]-witch.bounds.min[0])*.3:0)});
+ const boolean=await call('scene.create',{type:'boolean',inputs:[witch.hash,cube.hash],params:{op:'subtract'}});
+ report.booleans=[];for(const op of ['subtract','union','intersect']){const start=performance.now(),result=op==='subtract'?boolean:await call('scene.update',{id:boolean.hash,params:{op}});check('Witch / cube '+op+' is a closed validated surface',!result.buildError&&result.mesh?.triangles>0&&result.evaluation?.report.trusted&&result.evaluation.report.watertight,{error:result.buildError,report:result.evaluation?.report});report.booleans.push({op,ms:performance.now()-start,triangles:result.mesh.triangles,workerMs:result.evaluation.report.workerTotalMilliseconds});console.log(op,JSON.stringify(report.booleans.at(-1)));}
+ const after=await call('diagnostics.mesh',{id:witch.hash,geometry:true});check('Boolean preserves original witch buffers',original.positionsSHA256===after.positionsSHA256&&original.indicesSHA256===after.indicesSHA256);
+ await call('scene.update',{id:witch.hash,parent:''});await call('scene.delete',{ids:[boolean.hash]});const cloner=await call('scene.create',{type:'cloner',inputs:[witch.hash],params:{'count x':10,'count y':10,'count z':10,'spacing x':300,'spacing y':300,'spacing z':300}});await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:cloner.hash});await call('scene.select',{ids:[]});report.frames=await call('diagnostics.frame',{frames:16});const resources=await call('diagnostics.replicas',{id:cloner.hash,limit:0});check('1000 full witch copies share one geometry and mask',resources.count===1000&&resources.resources.positions===1&&resources.resources.indices===1&&resources.resources.normals===1&&resources.resources.selectionMasks===1,resources.resources);check('1000 witches draw in one instanced call',resources.resources.batchedDraws?.instances===1000&&resources.resources.batchedDraws.calls===1,resources.resources);
+ report.gpu=await page.evaluate(()=>_witchGPU);check('No WebGPU errors on supplied witch',!report.gpu.length,report.gpu);report.pass=!report.errors.length;
+}catch(e){report.error=e.stack;report.pass=false;}finally{await session.close();report.indexSHA256After=createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex');if(report.indexSHA256After!==report.indexSHA256){report.pass=false;report.errors.push('index.html changed during verification');}await writeFile(join(root,'tests/results/witch-final.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));process.exitCode=report.pass?0:1;}
+    return finalizeCapturedScript("witch", _logs, _exitCode);
+  })();
+}
+
+// --- object-cloner-witch.mjs ---
+export async function objectClonerWitchChecks(pool) {
+  return (async () => {
+    const {launch, serve, ready, root, chromium} = pool;
+    const _logs = [], console = createCapturedConsole(_logs);
+    let _exitCode = 0;
+    const process = createScopedProcess(code => { _exitCode = code; });
+    const sha=async()=>createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex');
+const report={started:new Date().toISOString(),indexSHA256:await sha(),checks:[],errors:[],counts:[]},session=await launch({headless:process.argv.includes('--headless')}),{page}=session;
+const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]),check=(name,pass,detail)=>{report.checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name);},same=(a,b)=>a.length===b.length&&a.every((v,i)=>Math.abs(v-b[i])<1e-5);
+page.on('pageerror',e=>report.errors.push(e.message));page.on('console',m=>{if(m.type()==='error')report.errors.push(m.text());});
+try{
+ await ready(page);await page.evaluate(()=>{window._clonerGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>_clonerGPU.push(e.error.message));});
+ await call('scene.open',{url:'tests/scenes/'+encodeURIComponent('ведьма.obj')});const witch=(await call('scene.inspect')).objects.find(n=>n.mesh);check('Original witch loaded at full resolution',witch.mesh.triangles===1129448,witch.mesh);
+ const sphere=await call('scene.create',{type:'sphere',params:{diameter:10}}),start=performance.now(),cloner=await call('scene.create',{type:'cloner',inputs:[sphere.hash],params:{type:'object',object:witch.hash,count:100}});let copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});report.prepareMs=performance.now()-start;check('100 spheres placed on full witch',copies.count===100&&copies.distribution.preparations===1,{count:copies.count,distribution:copies.distribution});
+ for(const count of [200,1000,50]){const previous=copies.copies.map(c=>c.matrix),started=performance.now();await call('scene.update',{id:cloner.hash,params:{count}});const updateMs=performance.now()-started;copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});check('Count '+count+' updates copies and preserves sample prefix',copies.count===count&&copies.copies.slice(0,Math.min(previous.length,count)).every((c,i)=>same(c.matrix,previous[i])),{count,updateMs,distribution:copies.distribution});report.counts.push({count,updateMs,distribution:copies.distribution});}
+ check('All count changes reuse one surface preparation',copies.distribution.preparations===1&&copies.distribution.requests===4,copies.distribution);
+ const before=copies.copies.map(c=>c.matrix);await call('scene.select',{ids:[sphere.hash]});await call('transform.set',{channel:'position',axis:0,value:200});copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});check('Moving sphere leaves witch distribution unchanged',copies.copies.every((c,i)=>same(c.matrix,before[i])));
+ const pivot=await page.evaluate(()=>frameEngine.transformState.position);await call('view.set',{pivot:true});await call('transform.set',{channel:'position',axis:0,value:pivot[0]+20});copies=await call('diagnostics.replicas',{id:cloner.hash,limit:1000});check('Sphere pivot shifts geometry inside every clone',copies.copies.every((c,i)=>Math.abs(Math.hypot(...c.matrix.slice(12,15).map((v,k)=>v-before[i][k+12]))-20)<1e-4));
+ await call('scene.new');
+ const cylinder=await call('scene.create',{type:'cylinder',params:{diameter:100,height:100}});
+ const grass=await call('scene.create',{type:'tree',params:{type:'grass'}});
+ const scatter=await call('scene.create',{type:'cloner',inputs:[grass.hash],params:{type:'object',object:cylinder.hash,count:640}});
+ const sample=()=>call('diagnostics.replicas',{id:scatter.hash,limit:640});
+ const upright=matrix=>Math.abs(matrix[5])>.999999;
+ const basis=matrix=>[0,4,8].map(k=>matrix.slice(k,k+3));
+ const orthonormal=m=>basis(m).every((v,i,a)=>Math.abs(Math.hypot(...v)-1)<1e-8&&a.slice(i+1).every(w=>Math.abs(v.reduce((s,x,k)=>s+x*w[k],0))<1e-8));
+ const initial=await sample();
+ check('Ordinary cylinder samples side walls and end caps',initial.copies.some(c=>upright(c.matrix))&&initial.copies.some(c=>!upright(c.matrix)));
+ const thinStart=performance.now();
+ await call('transform.apply',{ids:[cylinder.hash],size:[47521.7357,.02266,47521.7357]});
+ const thin=await sample();
+ check('Flattening the target updates completed placements within two seconds',performance.now()-thinStart<2000);
+ check('Grass keeps rigid frames on the flattened cylinder',thin.copies.length===640&&thin.copies.every(c=>orthonormal(c.matrix)));
+ check('Sampling measures the transformed cylinder caps',thin.copies.every(c=>upright(c.matrix))&&thin.copies.some(c=>c.matrix[5]>0)&&thin.copies.some(c=>c.matrix[5]<0));
+ check('Anisotropy reweights areas without a new geometry readback',thin.distribution.requests===initial.distribution.requests+1&&thin.distribution.readbackBytes===initial.distribution.readbackBytes);
+ await call('transform.apply',{ids:[cylinder.hash],rotation:[23,0,12],position:[375,150,82]});
+ const tilted=await sample();
+ const edited=(await call('scene.inspect')).objects.find(o=>o.hash===cylinder.hash).worldMatrix;
+ const up=edited.slice(4,7),length=Math.hypot(...up);
+ check('Rigid motion carries the same samples with transformed face normals',tilted.distribution.requests===thin.distribution.requests&&tilted.copies.every(c=>orthonormal(c.matrix)&&Math.abs(Math.abs(up.reduce((s,v,k)=>s+v*c.matrix[4+k],0)/length)-1)<1e-6));
+ const raw=await page.evaluate(async h=>{const g=await frameEngine.readGeometry(h);return {vertices:Array.from(g.vertices),indices:Array.from(g.indices)};},cylinder.hash);
+ for(let i=0;i<raw.vertices.length;i+=3){
+   const [x,y,z]=raw.vertices.slice(i,i+3);
+   for(let k=0;k<3;k++)raw.vertices[i+k]=edited[k]*x+edited[4+k]*y+edited[8+k]*z+edited[12+k];
+ }
+ const baked=await call('mesh.create',{...raw,storage:'texture'});
+ await call('scene.update',{id:scatter.hash,params:{object:baked.hash}});
+ const equivalent=await sample();
+ check('A baked paged cylinder yields the same seeded positions as an affine target',equivalent.copies.every((c,i)=>Math.hypot(...c.matrix.slice(12,15).map((v,k)=>v-tilted.copies[i].matrix[12+k]))<.02));
+ report.gpu=await page.evaluate(()=>_clonerGPU);check('No uncaptured WebGPU errors',report.gpu.length===0,report.gpu);report.pass=!report.errors.length;
+}catch(e){report.error=e.stack;report.pass=false;}finally{await session.close();report.indexSHA256After=await sha();if(report.indexSHA256After!==report.indexSHA256){report.pass=false;report.errors.push('index.html changed during verification');}await mkdir(join(root,'tests/results'),{recursive:true});await writeFile(join(root,'tests/results/object-cloner-witch.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));process.exitCode=report.pass?0:1;}
+    return finalizeCapturedScript("objectClonerWitch", _logs, _exitCode);
+  })();
+}
+
+export const replicasInstancesBrowserStages = [
+  {id: "instanceFiles", run: instanceFileChecks, isolated: true},
+  {id: "instanceExtrude", run: instanceExtrudeChecks},
+  {id: "instanceGeneratorChildren", run: instanceGeneratorChildrenChecks},
+  {id: "instanceSymmetryCopy", run: instanceSymmetryCopyChecks},
+  {id: "symmetrySelection", run: symmetrySelectionChecks},
+  {id: "replicaFeedback", run: replicaFeedbackChecks},
+  {id: "witch", run: witchChecks, script: true},
+  {id: "objectClonerWitch", run: objectClonerWitchChecks, script: true},
+];
+
+export const replicasInstancesBrowserChecks = (options = {}) => runBrowserSuite("replicas-instances-browser", replicasInstancesBrowserStages, options);
+
+if (isMainModule(import.meta.url)) {
+  Promise.resolve().then(() => runBrowserSuite("replicas-instances-browser", replicasInstancesBrowserStages, {cli: true, reportFile: "replicas-instances-browser.json"}));
+}

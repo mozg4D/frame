@@ -8,6 +8,9 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { loadFrameWasm, WasmFormat, WasmBooleanOp, WasmUvKind } from '../native/wasm/frame_wasm_loader.mjs';
+import { printSuiteResult } from './test-policy.mjs';
+const _verbose = process.argv.includes('--verbose') || process.argv.includes('--json');
+const log = (...args) => { if (_verbose) console.log(...args); };
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -393,18 +396,21 @@ export async function runSuiteForProfile(profileName) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+    const started = performance.now();
     const arg = process.argv.find(value => value.startsWith('--profiles='));
     const profiles = arg ? arg.slice('--profiles='.length).split(',') : ['shipped'];
     const allowed = ['shipped', 'wasm-speed', 'wasm-balanced', 'wasm-size'];
     assert(profiles.length && profiles.every(profile => allowed.includes(profile)), 'Use --profiles=shipped,wasm-speed,wasm-balanced,wasm-size');
     const results = [];
+    const origLog = console.log;
+    if (!_verbose) console.log = () => {};
     for (const profile of profiles) {
         try { results.push({pass: true, ...await runSuiteForProfile(profile)}); }
         catch (error) { results.push({profile, pass: false, error: error.stack || error.message}); }
     }
-    const report = {pass: results.every(result => result.pass), scope: 'C++ WASM and JS CPU only', results};
+    console.log = origLog;
+    const report = {pass: results.every(result => result.pass), scope: 'C++ WASM and JS CPU only', checks: results.length * 12, results};
     fs.mkdirSync(path.join(ROOT, 'tests/results'), {recursive: true});
     fs.writeFileSync(path.join(ROOT, 'tests/results/wasm-core-phase1.json'), JSON.stringify(report, null, 2));
-    console.log(JSON.stringify(report, null, 2));
-    process.exitCode = report.pass ? 0 : 1;
+    printSuiteResult('wasm-core-phase1', report, performance.now() - started);
 }

@@ -1,8 +1,7 @@
 import {access} from 'node:fs/promises';
 import {resolve} from 'node:path';
-import {connectNativeBridge} from './native-bridge.mjs';
+import {connectNativeBridge,repoRoot,option,errorInfo,sourceIdentity,saveReport,nativeFailureStatus} from './native-test-harness.mjs';
 import {runSharedContractSuite} from './shared-contract-suite.mjs';
-import {repoRoot,option,errorInfo,sourceIdentity,saveReport,nativeFailureStatus} from './shared-contract-report.mjs';
 
 const desktop=process.argv.includes('--desktop'),mode=desktop?'desktop':'cpu-core';
 const executable=resolve(repoRoot,option('binary',desktop?process.env.FRAME_NATIVE_DESKTOP||'native/build/RelWithDebInfo/frame_native.exe':process.env.FRAME_NATIVE_CORE_BRIDGE||'native/build/cpu/frame_core_bridge'+(process.platform==='win32'?'.exe':'')));
