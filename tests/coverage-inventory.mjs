@@ -6,7 +6,7 @@ import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
 import {resolve, relative, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {connectNativeBridge} from './native-bridge.mjs';
+import {connectNativeBridge} from './native-test-harness.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const execute = promisify(execFile);
@@ -126,24 +126,11 @@ async function collectModuleGraph(files, read, unknowns) {
     if (!known.has(target)) {unknowns.push({area: 'module-graph', owner, target, reason: 'declared runner target missing'}); return;}
     const edges = graph.get(owner) || []; edges.push({target, kind, detail}); graph.set(owner, edges);
   };
-  // Read the owning manifests; do not import or execute arbitrary test modules.
-  const cpuSource = await read('tests/cpu-catalog.mjs', 'utf8');
-  const cpuJSON = /export const webCPUStages\s*=\s*(\[[\s\S]*?\]);/.exec(cpuSource);
-  if (!cpuJSON) throw Error('CPU catalog no longer exposes its literal manifest');
-  const cpuStages = JSON.parse(cpuJSON[1]);
-  for (const stage of cpuStages) add('tests/cpu-stage.mjs', resolve(root, 'tests', stage.module), 'declared-cpu-stage', stage.id);
-  const performanceNames = literalStringArray(await read('tests/performance-regressions.mjs', 'utf8'), 'performanceCPUStages');
-  for (const name of performanceNames) add('tests/performance-regressions.mjs', 'tests/' + name + '.mjs', 'declared-performance-stage', name);
+  // Read the owning manifest; do not import or execute arbitrary test modules.
   const comprehensive = await read('tests/comprehensive.mjs', 'utf8');
-  for (const name of literalStringArray(comprehensive, 'additional')) add('tests/comprehensive.mjs', 'tests/' + name + '.mjs', 'declared-additional-stage', 'scope all/cpu/js-cpu');
-  for (const stage of cpuStages) add('tests/comprehensive.mjs', resolve(root, 'tests', stage.module), 'declared-cpu-stage', stage.id);
+  for (const file of literalStringArray(comprehensive, 'jsCpuSuites')) add('tests/comprehensive.mjs', file, 'declared-cpu-stage', 'scope all/cpu/js-cpu');
   for (const match of comprehensive.matchAll(/\bnode\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+\.(?:mjs|js))['"]/g)) add('tests/comprehensive.mjs', match[2], 'declared-process-stage', match[1]);
   for (const match of comprehensive.matchAll(/args:\s*\[\s*['"](tests\/[^'"]+\.(?:mjs|js))['"]/g)) add('tests/comprehensive.mjs', match[1], 'declared-process-arguments', 'conditional scope/flags');
-  const infrastructurePattern = /filter\(name\s*=>\s*\/((?:\\.|[^/])+)\/([gimsuy]*)\.test\(name\)\)/.exec(comprehensive);
-  if (infrastructurePattern) {
-    const pattern = new RegExp(infrastructurePattern[1], infrastructurePattern[2]);
-    for (const module of modules.filter(path => /^tests\/[^/]+$/.test(path))) if (pattern.test(module.slice(6))) add('tests/comprehensive.mjs', module, 'declared-infrastructure-test', 'node --test');
-  } else unknowns.push({area: 'module-graph', reason: 'Infrastructure test selector could not be statically expanded'});
   const entrypoints = ['tests/run.mjs', 'tests/native-shared.mjs', 'tests/web-shared.mjs', 'tests/comprehensive.mjs'];
   const reachability = Object.fromEntries(entrypoints.map(entry => {
     const pending = [entry], reached = new Set();
@@ -294,7 +281,7 @@ export async function buildCoverageInventory({binary, nativeTests, nativeReport,
     report.nativeBuilds = {bridge: await buildIdentity(binary, read), suites: await buildIdentity(nativeTests, read)};
     report.auditStatus = 'COMPLETE';
   } catch (error) {report.error = message(error);}
-  for (const path of ['tests/coverage-inventory.mjs', 'tests/native-bridge.mjs', 'tests/shared-contract-report.mjs', 'native/src/editor/frame_ai_bridge.cpp', 'native/src/editor/frame_ai_tools.cpp']) {
+  for (const path of ['tests/coverage-inventory.mjs', 'tests/native-test-harness.mjs', 'native/src/editor/frame_ai_bridge.cpp', 'native/src/editor/frame_ai_tools.cpp']) {
     try {await read(path);} catch (error) {unknowns.push({area: 'audit-source-identity', path, ...message(error)});}
   }
   const changedDuringAudit = [];

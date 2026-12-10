@@ -1,6 +1,18 @@
-import {measuredAPI,performanceFailures} from './performance.mjs';
 import {runFeatureSuite} from './features-suite.js';
 import {runViewSuite} from './view-suite.js';
+export function measuredAPI(api,metrics){
+ metrics.operations={};
+ return {...api,async call(name,args={}){
+  const start=performance.now(),key=name+(args.type?':'+args.type:args.op?':'+args.op:''),samples=metrics.operations[key]??=[];
+  try{return await api.call(name,args);}finally{samples.push(performance.now()-start);}
+ }};
+}
+export function performanceFailures(metrics){
+ return Object.entries(metrics.operations).flatMap(([name,samples])=>{
+  const limit=/scene\.(open|create|export|convert)|spline\.(rebuild|replace)|geometry\.|render\./.test(name)?60000:5000,max=Math.max(...samples);
+  return max>limit?[{operation:name,maxMs:max,limitMs:limit}]:[];
+ });
+}
 // Shared by the standalone runner and tests/index.html in an embedded browser.
 export async function runSuite(api,options={}){
   const metrics={};api=measuredAPI(api,metrics);const results=[],call=(name,args={})=>api.call(name,args),inspect=()=>call('scene.inspect'),check=(name,pass,detail)=>{results.push({name,pass:!!pass,...detail===undefined?{}:{detail}});if(!pass)throw Error(name);},near=(a,b,epsilon=1e-5)=>Math.abs(a-b)<epsilon;

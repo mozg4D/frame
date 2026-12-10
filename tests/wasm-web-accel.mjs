@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { loadFrameWasm } from '../native/wasm/frame_wasm_loader.mjs';
+import { printSuiteResult } from './test-policy.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HTML = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
@@ -856,19 +857,22 @@ async function main() {
         for (let i = 0; i < 50; i++) runAllOnce();
         const memAfter = core.diagnostics().memoryBytes;
         assert.equal(memAfter, memBefore, `WASM linear memory grew: ${memBefore} -> ${memAfter}`);
-        console.log(`Memory stability (50x all 9 kernels): ${(memAfter / (1024 * 1024)).toFixed(1)} MiB (0 bytes growth)`);
+        if (process.argv.includes('--verbose')) console.log(`Memory stability (50x all 9 kernels): ${(memAfter / (1024 * 1024)).toFixed(1)} MiB (0 bytes growth)`);
     }
 
-    console.log('\n=== Web CPU-JS -> C++23 WASM Parity & Speedup Summary ===');
-    for (const r of results) {
-        const sp = r.jsMs / Math.max(0.001, r.wasmMs);
-        console.log(`${r.name.padEnd(36)} | JS: ${r.jsMs.toFixed(2).padStart(7)} ms | WASM: ${r.wasmMs.toFixed(2).padStart(7)} ms | ${sp.toFixed(2)}x`);
+    if (process.argv.includes('--verbose')) {
+        console.log('\n=== Web CPU-JS -> C++23 WASM Parity & Speedup Summary ===');
+        for (const r of results) {
+            const sp = r.jsMs / Math.max(0.001, r.wasmMs);
+            console.log(`${r.name.padEnd(36)} | JS: ${r.jsMs.toFixed(2).padStart(7)} ms | WASM: ${r.wasmMs.toFixed(2).padStart(7)} ms | ${sp.toFixed(2)}x`);
+        }
+        console.log('\nDiagnostics stats:', JSON.stringify(core.diagnostics().stats));
     }
-    console.log('\nDiagnostics stats:', JSON.stringify(core.diagnostics().stats));
-    console.log(JSON.stringify({ pass: true, subsystems: results.length, results }, null, 2));
+    return { pass: true, checks: results.length, subsystems: results.length, results };
 }
 
-main().catch((err) => {
-    console.error(err);
-    process.exit(1);
-});
+const _t0 = performance.now();
+main().then(
+    report => printSuiteResult('wasm-web-accel', report, performance.now() - _t0),
+    err => printSuiteResult('wasm-web-accel', { pass: false, error: err?.stack || String(err) }, performance.now() - _t0),
+);

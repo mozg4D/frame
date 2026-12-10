@@ -1,397 +1,558 @@
-import {instanceFileChecks} from './instance-files-browser.mjs';
-import {instanceSymmetryCopyChecks} from './instance-symmetry-copy.mjs';
-import {selectedPlugins,extraPluginsEnabled,excludedPluginResult,pluginEnabled} from './test-policy.mjs';
-import {collaborationChecks} from './ai-collaboration.mjs';
-import {pluginLoadingChecks} from './plugin-loading.mjs';
-import {pluginNavigationChecks} from './plugin-navigation.mjs';
-import {pluginWarningModeChecks} from './plugin-warning-modes.mjs';
-import {instancePolygonCageChecks} from './instance-polygon-cage.mjs';
-import {viewportConnectedRoutingChecks} from './viewport-connected-routing.mjs';
-import {viewportConnectedBrowserChecks} from './viewport-connected-browser.mjs';
-import {motionPathPerspectiveChecks} from './motion-path-perspective.mjs';
-import {cornerScreenshotContractChecks} from './corner-screenshot-contract.mjs';
-import {diagnosticPixelsContractChecks} from './diagnostic-pixels-contract.mjs';
-import {cameraAnimationNavigationChecks} from './camera-animation-navigation.mjs';
-import {splineDepthChecks} from './spline-depth.mjs';
-import {cameraRelativeDepthChecks} from './camera-relative-depth.mjs';
-import {splineShaderSourceContractChecks} from './spline-shader-source-contract.mjs';
-import {splineDepthBrowserChecks} from './spline-depth-browser.mjs';
-import {plainPolygonLinesBrowserChecks} from './plain-polygon-lines-browser.mjs';
-import {polygonLineMaskContractChecks} from './polygon-line-mask-contract.mjs';
-import {animationTransactionChecks} from './animation-transaction.mjs';
-import {animationTransactionBrowserChecks} from './animation-transaction-browser.mjs';
-import {splinePlanarContractChecks} from './spline-planar-contracts.mjs';
-import {splineTopologyEditChecks,splineTopologyBrowserChecks} from './spline-topology-edits.mjs';
-import {numericDisplayChecks} from './numeric-display.mjs';
-import {numericDisplayBrowserChecks} from './numeric-display-browser.mjs';
-import {sceneCreateNameCPUChecks} from './scene-create-name.mjs';
-import {sceneCreateNameBrowserChecks} from './scene-create-name-browser.mjs';
-import {panelLayoutBrowserChecks} from './panel-layout-browser.mjs';
-import {textureSlotDragChecks} from './texture-slot-drag.mjs';
-import {textureSlotDragBrowserChecks} from './texture-slot-drag-browser.mjs';
-import {textureDndSourceContractChecks} from './texture-dnd-source-contract.mjs';
-import {iconRasterContractCPUChecks} from './icon-raster-contract.mjs';
-import {pluginIconAlignmentChecks} from './plugin-icon-alignment.mjs';
-import {selectionBoundsFlashChecks} from './selection-bounds-flash.mjs';
-import {selectionBoundsFlashBrowserChecks} from './selection-bounds-flash-browser.mjs';
-import {splinePaletteCPUChecks} from './spline-palette.mjs';
-import {splinePaletteBrowserChecks} from './spline-palette-browser.mjs';
-import {objectMarqueeChecks} from './object-marquee.mjs';
-import {objectMarqueeBrowserChecks} from './object-marquee-browser.mjs';
-import {perspectiveClippingChecks} from './perspective-clipping.mjs';
-import {perspectiveClippingBrowserChecks} from './perspective-clipping-browser.mjs';
-import {objectBrowserMarqueeChecks} from './object-browser-marquee.mjs';
-import {extrudeMixedChildrenChecks} from './extrude-mixed-children.mjs';
-import {extrudePivotBrowserChecks} from './extrude-pivot-browser.mjs';
-import {extrudeCapsBrowserChecks} from './extrude-caps-browser.mjs';
-import {instanceGeneratorChildrenChecks} from './instance-generator-children.mjs';
-import {splinePatchNormalChecks} from './spline-patch-normals.mjs';
-import {booleanPatchFeedbackChecks} from './boolean-patch-feedback.mjs';
-import {booleanIsoparmsChecks} from './boolean-isoparms.mjs';
-import {booleanGpuGridChecks} from './boolean-gpu-grid.mjs';
-import {booleanKernelChecks} from './boolean-kernel.mjs';
-import {booleanThreadingChecks} from './boolean-threading.mjs';
-import {symmetrySelectionChecks} from './symmetry-selection.mjs';
-import {objectEnableChecks} from './object-enable.mjs';
-import {filePermissionActivationChecks} from './file-permission-activation.mjs';
-import {fileHostConcurrencyChecks} from './file-host-concurrency.mjs';
-import {fileHostLargeBrowserChecks} from './file-host-large-browser.mjs';
-import {hashSaveStreamingChecks} from './hash-save-streaming.mjs';
-import {filePermissionChecks} from './file-permission.mjs';
-import {recentFileChecks} from './recent-files.mjs';
-import {filePermissionBrowserChecks} from './file-permission-browser.mjs';
-import {fileHostIdleChecks} from './file-host-idle.mjs';
-import {fileHostChecks} from './file-host.mjs';
-import {fileHostBrowserChecks,consumeExpectedHostConsoleErrors} from './file-host-browser.mjs';
-import {fileBridgeCPUChecks} from './file-bridge.mjs';
-import {fileBridgeBrowserChecks} from './file-bridge-browser.mjs';
-import {instanceSplineCPUChecks} from './instance-spline-sources.mjs';
-import {instanceExtrudeChecks} from './instance-extrude.mjs';
-import {cameraHashBrowserChecks} from './camera-hash-browser.mjs';
-import {cameraHashCoordinateChecks} from './camera-hash-coordinates.mjs';
-import {atomicMaterialReadinessChecks} from '../plugins/atomic/tests/material-readiness.mjs';
-import {atomicDisplayBoundsChecks} from '../plugins/atomic/tests/display-bounds.mjs';
-import {livePreviewWorkChecks} from './live-preview-work.mjs';
-import {morphInputSettlementChecks} from './morph-input-settlement.mjs';
-import {hashParentMembershipChecks} from './hash-parent-membership.mjs';
-import {cameraViewChecks} from './camera-view.mjs';
-import {cameraAntialiasChecks} from './camera-antialias.mjs';
-import {cameraPathTracerChecks} from './camera-pathtracer-browser.mjs';
-import {cameraViewStateChecks} from './camera-view-state.mjs';
-import {hardwareCatalogueChecks} from './hardware-catalogue.mjs';
-import {splineDisplaySampleChecks} from './spline-display-samples-browser.mjs';
-import {creationSanityCPUChecks} from './creation-sanity.mjs';
-import {creationSanityBrowserChecks} from './creation-sanity-browser.mjs';
-import {authoringStampCPUChecks} from './authoring-stamp.mjs';
-import {authoringStampBrowserChecks} from './authoring-stamp-browser.mjs';
-import {pointerReturnChecks,pointerReturnNegatives} from './pointer-return.mjs';
-import {removedVolumeChecks} from './removed-volume.mjs';
-import {uniteGeneratorChecks} from './unite-generator.mjs';
-import {uniteQualityGpuChecks} from './unite-quality-gpu.mjs';
-import {shaderCompileStatusChecks} from './shader-compile-status.mjs';
-import {handWorkflowChecks} from './hand-workflow.mjs';
-import {november3Checks} from './november3-feedback.mjs';
-import {filePlaybackChecks} from './file-playback-feedback.mjs';
-import {planarExtrudeChecks} from './planar-extrude.mjs';
-import {textPresetChecks} from './text-presets.mjs';
-import {surfaceEfficiencyChecks} from './surface-efficiency.mjs';
-import {generatorConstructionChecks} from './generator-construction.mjs';
-import {generatorRevisionChecks} from './generator-revision.mjs';
-import {october28Checks} from './october28-feedback.mjs';
-import {axisConsistencyChecks} from './axis-consistency.mjs';
-import {fileControlsChecks} from './file-controls.mjs';
-import {materialInteractionChecks} from './material-interaction.mjs';
-import {materialSharingChecks} from './material-sharing.mjs';
-import {mapsToolsChecks} from './october26-maps-tools.mjs';
-import {viewportPrinterRevisionChecks} from './viewport-printer-revision.mjs';
-import {october26EditorChecks} from './october26-editor.mjs';
-import {workflowDetailChecks} from './october25-workflow-details.mjs';
-import {polygonFeedbackChecks} from "./october25-polygons.mjs";
-import {october25Checks} from './october25-feedback.mjs';
-import {splineModelingChecks} from './spline-modeling-workflows.mjs';
-import {componentFeedbackChecks} from './component-feedback.mjs';
-import {october24PrecisionChecks} from './october24-precision.mjs';
-import {october24LatencyChecks} from './october24-latency.mjs';
-import {october24StockChecks} from './october24-stock.mjs';
-import {october24LibraryChecks} from './october24-library.mjs';
-import {october24CurvesChecks} from './october24-curves.mjs';
-import {october24EditorChecks} from './october24-editor.mjs';
-import {october24GeometryChecks} from './october24-geometry.mjs';
-import {october24InteractionChecks} from './october24-interaction.mjs';
-import {viewportFeedbackChecks} from './viewport-feedback.mjs';
-import {modelingViewportChecks} from './modeling-viewport-feedback.mjs';
-import {editorFinalChecks} from './editor-final-feedback.mjs';
-import {pluginInfrastructureChecks} from './plugin-infrastructure.mjs';
-import {animationFeedbackChecks} from './animation-feedback.mjs';
-import {october23Checks} from './october23-feedback.mjs';
-import {pwaChecks} from './pwa.mjs';
-import {mobileReleaseChecks} from './mobile-release.mjs';
-import {stepImportChecks} from './step-import.mjs';
-import {surfaceRecognitionChecks} from './surface-recognition.mjs';
-import {printFormatChecks} from './print-formats.mjs';
-import {svgImportChecks} from './svg-import.mjs';
-import {dxfImportChecks} from './dxf-import.mjs';
-import {objImportChecks} from './obj-import.mjs';
-import {geometryFormatChecks} from './geometry-formats.mjs';
-import {surfaceCorrectnessChecks} from './surface-correctness.mjs';
-import {largeDeleteChecks} from './large-delete.mjs';
-import {deleteContextChecks} from './delete-context.mjs';
-import {modelingPluginChecks} from './modeling-plugins.mjs';
-import {gestureFeedbackChecks} from './gesture-feedback.mjs';
-import {octoberChecks} from './october-regressions.mjs';
-import {morphGestureChecks} from './morph-gesture.mjs';
-import {userFeedbackChecks} from './user-feedback.mjs';
-import {ensureHeavyScene} from './scenes/generate-heavy.mjs';
-import {materialEditorChecks} from './material-editor.mjs';
-import {automaticNormalBrowserChecks} from './automatic-normal-browser.mjs';
-import {materialStartupChecks} from './material-startup-browser.mjs';
-import {sceneInsertionChecks} from './scene-insertion-browser.mjs';
-import {materialsSelectionChecks} from './materials-selection-feedback.mjs';
-import {editorRevisionChecks} from './editor-revision.mjs';
-import {pointerLockChecks} from './pointer-lock.mjs';
-import {importPerformanceChecks} from './import-performance-feedback.mjs';
-import {interactionFeedbackChecks} from './interaction-feedback.mjs';
-import {heavyPerformanceChecks} from './performance-heavy.mjs';
-import {pivotFeedbackChecks} from './pivot-feedback.mjs';
-import {replicaFeedbackChecks} from './replica-feedback.mjs';
-import {modelingFeedbackChecks} from './modeling-feedback.mjs';
-import {lightingFeedbackChecks} from './lighting-feedback.mjs';
-import {followupChecks} from './followup.mjs';
-import {releaseChecks} from './release.mjs';
-import {revisionChecks} from './revisions.mjs';
-import {feedbackChecks} from './feedback.mjs';
-import {engineeringChecks} from './engineering.mjs';
-import {simdChecks} from './simd.mjs';
-import {mkdir,writeFile,readFile,stat,readdir} from 'node:fs/promises';
+import {mkdir, writeFile, readFile, stat, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {launch,ready,root} from '../tools/browser.mjs';
-import {fixtureTransformChecks} from './fixture-transform.mjs';
+import {launch, ready, root} from '../tools/browser.mjs';
+import {
+  selectedPlugins, extraPluginsEnabled, excludedPluginResult,
+  resetBrowserPage, observePluginRoutes, consumeExpectedConsoleErrors, printSuiteResult,
+} from './test-policy.mjs';
 import {syntax} from './syntax.mjs';
-import {uiChecks} from './ui.mjs';
-import {nextInteractionChecks} from './next-interaction.mjs';
-import {viewLiveChecks} from './view-live.mjs';
-const args=process.argv.slice(2),output=join(root,'tests/results');await mkdir(output,{recursive:true});
-const sourceHashes=async()=>{const catalogue=JSON.parse(await readFile(join(root,'plugins/index.json'),'utf8')),paths=[...(await readdir(join(root,'tests'))).filter(name=>/\.(?:mjs|js|json)$/.test(name)).map(name=>'tests/'+name),'tests/plugin-loading.mjs','frame-sw.js','tests/plugin-warning-modes.mjs','index.html','plugins/index.json','tests/numeric-display.mjs','tests/numeric-display-browser.mjs','tests/scene-create-name.mjs','tests/scene-create-name-browser.mjs','tests/texture-history-fixture.mjs','tests/texture-slot-drag.mjs','tests/texture-slot-drag-browser.mjs','tests/texture-dnd-source-contract.mjs'];for(const manifest of catalogue){const path='plugins/'+manifest,base=path.replace(/[^/]+$/,''),data=JSON.parse(await readFile(join(root,path),'utf8'));paths.push(path,...[data.module,data.icon,...data.assets||[]].map(file=>base+file));}return Object.fromEntries(await Promise.all([...new Set(paths)].map(async path=>[path,createHash('sha256').update(await readFile(join(root,path))).digest('hex')])));};
-const report={sources:await sourceHashes(),started:new Date().toISOString(),indexSHA256:createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex'),profile:args.includes('--stress')?'stress':'standard',dpr:Number(process.env.FRAME_DPR||1),plugins:selectedPlugins,pluginRuntimeLoads:[],stageTimings:[],errors:[],consoleErrors:[]};let session,timer;
+import {ensureHeavyScene} from './scenes/generate-heavy.mjs';
+import {heavyPerformanceChecks, fixtureTransformChecks} from './performance-browser.mjs';
+import {atomicMaterialReadinessChecks} from '../plugins/atomic/tests/material-readiness.mjs';
+import {atomicDisplayBoundsChecks} from '../plugins/atomic/tests/display-bounds.mjs';
+import {hashSaveStreamingChecks, hashParentMembershipChecks} from './hash-cpu.mjs';
+import {
+  fileHostConcurrencyChecks, filePermissionChecks, recentFileChecks,
+  fileHostIdleChecks, fileHostChecks, fileBridgeCPUChecks,
+} from './file-io-cpu.mjs';
+import {
+  filePermissionActivationChecks, fileHostLargeBrowserChecks, filePermissionBrowserChecks,
+  fileHostBrowserChecks, consumeExpectedHostConsoleErrors, fileBridgeBrowserChecks,
+  fileControlsChecks, filePlaybackChecks, importPerformanceChecks,
+  geometryFormatChecks, objImportChecks, printFormatChecks, svgImportChecks, dxfImportChecks, stepImportChecks,
+} from './file-io-browser.mjs';
+import {pwaChecks, mobileReleaseChecks} from './popup-packaging.mjs';
+import {splinePlanarContractChecks, textPresetChecks} from './spline-surfaces-cpu.mjs';
+import {
+  splineTopologyEditChecks, splineTopologyBrowserChecks, splineDisplaySampleChecks,
+  splineModelingChecks, planarExtrudeChecks, extrudeMixedChildrenChecks, extrudePivotBrowserChecks,
+  extrudeCapsBrowserChecks, splinePatchNormalChecks, generatorConstructionChecks, generatorRevisionChecks,
+  surfaceEfficiencyChecks, surfaceCorrectnessChecks, surfaceRecognitionChecks,
+  hardwareCatalogueChecks, october24LibraryChecks, october24StockChecks, handWorkflowChecks,
+} from './spline-surfaces-browser.mjs';
+import {polygonFeedbackChecks, deleteContextChecks, largeDeleteChecks} from './polygon-tools-browser.mjs';
+import {booleanKernelChecks} from './boolean-unite-cpu.mjs';
+import {
+  booleanPatchFeedbackChecks, booleanIsoparmsChecks, booleanGpuGridChecks, booleanThreadingChecks,
+  engineeringChecks, uniteGeneratorChecks, uniteQualityGpuChecks, removedVolumeChecks,
+} from './boolean-unite-browser.mjs';
+import {instancePolygonCageChecks, instanceSplineCPUChecks} from './replicas-instances-cpu.mjs';
+import {
+  instanceFileChecks, instanceSymmetryCopyChecks, instanceGeneratorChildrenChecks,
+  instanceExtrudeChecks, symmetrySelectionChecks, replicaFeedbackChecks,
+} from './replicas-instances-browser.mjs';
+import {
+  numericDisplayChecks, pointerReturnChecks, pointerReturnNegatives,
+  selectionBoundsFlashChecks, objectMarqueeChecks, viewportConnectedRoutingChecks, livePreviewWorkChecks,
+} from './viewport-gizmo-cpu.mjs';
+import {
+  viewportConnectedBrowserChecks, numericDisplayBrowserChecks, panelLayoutBrowserChecks,
+  selectionBoundsFlashBrowserChecks, objectMarqueeBrowserChecks, objectBrowserMarqueeChecks,
+  objectEnableChecks, november3Checks, october28Checks, axisConsistencyChecks,
+  october26EditorChecks, workflowDetailChecks, october25Checks, componentFeedbackChecks,
+  october24PrecisionChecks, october24LatencyChecks, october24EditorChecks, october24GeometryChecks,
+  october24InteractionChecks, viewportFeedbackChecks, modelingViewportChecks, editorFinalChecks,
+  october23Checks, gestureFeedbackChecks, octoberChecks, userFeedbackChecks, editorRevisionChecks,
+  pointerLockChecks, interactionFeedbackChecks, pivotFeedbackChecks, modelingFeedbackChecks,
+  followupChecks, releaseChecks, revisionChecks, feedbackChecks, uiChecks, nextInteractionChecks,
+} from './viewport-gizmo-browser.mjs';
+import {
+  cornerScreenshotContractChecks, diagnosticPixelsContractChecks, cameraAnimationNavigationChecks,
+  splineDepthChecks, cameraRelativeDepthChecks, splineShaderSourceContractChecks,
+  polygonLineMaskContractChecks, splinePaletteCPUChecks, perspectiveClippingChecks,
+  cameraHashCoordinateChecks, cameraViewStateChecks,
+} from './camera-lines-cpu.mjs';
+import {
+  splineDepthBrowserChecks, plainPolygonLinesBrowserChecks, splinePaletteBrowserChecks,
+  perspectiveClippingBrowserChecks, cameraHashBrowserChecks, cameraViewChecks,
+  cameraAntialiasChecks, cameraPathTracerChecks, shaderCompileStatusChecks,
+  lightingFeedbackChecks, viewLiveChecks,
+} from './camera-lines-browser.mjs';
+import {textureSlotDragChecks, textureDndSourceContractChecks} from './materials-uv-cpu.mjs';
+import {
+  textureSlotDragBrowserChecks, materialInteractionChecks, materialSharingChecks,
+  mapsToolsChecks, materialEditorChecks, automaticNormalBrowserChecks,
+  materialStartupChecks, materialsSelectionChecks,
+} from './materials-uv-browser.mjs';
+import {motionPathPerspectiveChecks, animationTransactionChecks, morphInputSettlementChecks} from './animation-morph-cpu.mjs';
+import {animationTransactionBrowserChecks, october24CurvesChecks, animationFeedbackChecks, morphGestureChecks} from './animation-morph-browser.mjs';
+import {collaborationChecks, sceneCreateNameCPUChecks, creationSanityCPUChecks} from './scene-control-ai-cpu.mjs';
+import {sceneCreateNameBrowserChecks, creationSanityBrowserChecks, sceneInsertionChecks} from './scene-control-ai-browser.mjs';
+import {
+  pluginNavigationChecks, pluginIconAlignmentChecks, iconRasterContractCPUChecks,
+  authoringStampCPUChecks, simdChecks,
+} from './plugins-core-cpu.mjs';
+import {
+  pluginLoadingChecks, pluginWarningModeChecks, viewportPrinterRevisionChecks,
+  pluginInfrastructureChecks, modelingPluginChecks, authoringStampBrowserChecks,
+} from './plugins-core-browser.mjs';
 
-const omittedStages=new Map(extraPluginsEnabled?[]:[['pluginIconAlignmentCPU','Other-plugin artwork is opt-in'],['iconRasterContractCPU','Other-plugin artwork is opt-in'],['pluginWarningModes','Other-plugin rendering is opt-in']]);
-const runStage=async(name,fn)=>{
- const started=performance.now();
- if(omittedStages.has(name)){const value=excludedPluginResult(omittedStages.get(name));report[name]=value;console.log('[tests] SKIP '+name+' â€” '+value.reason);return value;}
- console.log('[tests] START '+name);
- await writeFile(join(output,'progress.json'),JSON.stringify({profile:report.profile,dpr:report.dpr,plugins:selectedPlugins,started:report.started,stage:name,state:'running',at:new Date().toISOString()}));
- const heartbeat=setInterval(()=>console.log('[tests] RUNNING '+name+' '+((performance.now()-started)/1000).toFixed(1)+'s'),15000);
- let value;
- try{value=await fn();}catch(error){value={pass:false,error:error.stack||String(error),checks:[]};}
- finally{clearInterval(heartbeat);}
- report[name]=value;
- const ms=performance.now()-started,pass=value?.pass!==false;report.stageTimings.push({stage:name,ms,pass});
- console.log('[tests] '+(pass?'PASS ':'FAIL ')+name+' '+(ms/1000).toFixed(1)+'s'+(Array.isArray(value?.checks)?' '+value.checks.filter(c=>typeof c==='string'||c.pass===true).length+'/'+value.checks.filter(c=>!c.skipped).length+' checks':''));
- if(!pass)console.error(value.error||JSON.stringify(value.checks?.filter(c=>c.pass===false)));
- await writeFile(join(output,'progress.json'),JSON.stringify({profile:report.profile,dpr:report.dpr,plugins:selectedPlugins,started:report.started,stage:name,state:pass?'passed':'failed',at:new Date().toISOString()}));
- await writeFile(join(output,'partial.json'),JSON.stringify(report,null,2));
- return value;
-};
-console.log('[tests] Scope: core + '+selectedPlugins.join(',')+'; DPR '+report.dpr+'; profile '+report.profile+'; large fixtures '+args.includes('--fixtures'));
+const runStarted = performance.now();
+const args = process.argv.slice(2), verbose = args.includes('--verbose') || args.includes('--json');
+const output = join(root, 'tests/results');
+await mkdir(output, {recursive: true});
 
-try{
-  report.pluginNavigationCPU=await runStage('pluginNavigationCPU',pluginNavigationChecks);
-  report.hashSaveStreamingCPU=await runStage('hashSaveStreamingCPU',hashSaveStreamingChecks);
-  report.numericDisplayCPU=await runStage('numericDisplayCPU',()=>numericDisplayChecks());
-  report.sceneCreateNameCPU=await runStage('sceneCreateNameCPU',()=>sceneCreateNameCPUChecks());
-  report.textureDndSourceContract=await runStage('textureDndSourceContract',()=>textureDndSourceContractChecks());
-  report.textureSlotDragCPU=await runStage('textureSlotDragCPU',()=>textureSlotDragChecks());
-  report.pluginIconAlignmentCPU=await runStage('pluginIconAlignmentCPU',()=>pluginIconAlignmentChecks());
-  report.iconRasterContractCPU=await runStage('iconRasterContractCPU',()=>iconRasterContractCPUChecks());
-  report.splineDepthCPU=await runStage('splineDepthCPU',()=>splineDepthChecks());
-  report.polygonLineMaskCPU=await runStage('polygonLineMaskCPU',polygonLineMaskContractChecks);
-  report.cameraRelativeDepthCPU=await runStage('cameraRelativeDepthCPU',()=>cameraRelativeDepthChecks());
-  report.splineShaderSourceContractCPU=await runStage('splineShaderSourceContractCPU',()=>splineShaderSourceContractChecks());
-  report.splinePaletteCPU=await runStage('splinePaletteCPU',()=>splinePaletteCPUChecks());
-  report.instancePolygonCageCPU=await runStage('instancePolygonCageCPU',()=>instancePolygonCageChecks());
-  report.viewportConnectedRouting=await runStage('viewportConnectedRouting',()=>viewportConnectedRoutingChecks());
-  report.selectionBoundsFlashCPU=await runStage('selectionBoundsFlashCPU',()=>selectionBoundsFlashChecks());
-  report.objectMarqueeCPU=await runStage('objectMarqueeCPU',()=>objectMarqueeChecks());
-  report.perspectiveClippingCPU=await runStage('perspectiveClippingCPU',()=>perspectiveClippingChecks());
-  report.filePermissionActivation=await runStage('filePermissionActivation',()=>filePermissionActivationChecks({executablePath:process.env.FRAME_BROWSER}));report.fileHostConcurrency=await runStage('fileHostConcurrency',()=>fileHostConcurrencyChecks());report.filePermissionCPU=await runStage('filePermissionCPU',()=>filePermissionChecks());report.recentFilesCPU=await runStage('recentFilesCPU',()=>recentFileChecks());report.fileHostIdle=await runStage('fileHostIdle',()=>fileHostIdleChecks());report.fileHostCPU=await runStage('fileHostCPU',()=>fileHostChecks());
-  report.fileBridgeCPU=await runStage('fileBridgeCPU',()=>fileBridgeCPUChecks());
-  report.instanceSplineCPU=await runStage('instanceSplineCPU',()=>instanceSplineCPUChecks());
-  report.cameraHashCoordinates=await runStage('cameraHashCoordinates',()=>cameraHashCoordinateChecks());
-  report.livePreviewWorkCPU=await runStage('livePreviewWorkCPU',()=>livePreviewWorkChecks());
-  report.atomicMaterialReadinessCPU=await runStage('atomicMaterialReadinessCPU',()=>atomicMaterialReadinessChecks());
-  report.atomicDisplayBoundsCPU=await runStage('atomicDisplayBoundsCPU',()=>atomicDisplayBoundsChecks());
-  report.aiCollaborationCPU=await runStage('aiCollaborationCPU',()=>collaborationChecks());
-  report.morphInputSettlement=await runStage('morphInputSettlement',()=>morphInputSettlementChecks());
-  report.hashParentMembership=await runStage('hashParentMembership',()=>hashParentMembershipChecks());
-  report.cornerScreenshotContractCPU=await runStage('cornerScreenshotContractCPU',()=>cornerScreenshotContractChecks());
-  report.diagnosticPixelsContractCPU=await runStage('diagnosticPixelsContractCPU',()=>diagnosticPixelsContractChecks());
-  report.animationTransactionCPU=await runStage('animationTransactionCPU',()=>animationTransactionChecks());
-  report.booleanKernelCPU=await runStage('booleanKernelCPU',booleanKernelChecks);
-  report.motionPathPerspectiveCPU=await runStage('motionPathPerspectiveCPU',()=>motionPathPerspectiveChecks());
-  report.cameraAnimationNavigation=await runStage('cameraAnimationNavigation',()=>cameraAnimationNavigationChecks());report.cameraViewState=await runStage('cameraViewState',()=>cameraViewStateChecks());report.pointerReturn=pointerReturnChecks(await readFile(join(root,'index.html'),'utf8'));report.pointerReturn.negativeControls=pointerReturnNegatives(await readFile(join(root,'index.html'),'utf8'));report.authoringStampCPU=await runStage('authoringStampCPU',()=>authoringStampCPUChecks());report.syntax=await runStage('syntax',()=>syntax());report.simd=await runStage('simd',()=>simdChecks());session=await launch({headless:args.includes('--headless')});const observeContext=async context=>{
-    context.on('request',request=>{const match=/\/plugins\/([^/]+)\/plugin\.js$/.exec(new URL(request.url()).pathname);if(match){const id=match[1];report.pluginRuntimeLoads.push({id,url:request.url()});if(!pluginEnabled(id))report.errors.push('Unrequested plugin runtime requested: '+id);}});
-    await context.route(/\/plugins\/([^/]+)\/plugin\.js(?:\?.*)?$/,route=>{const id=/\/plugins\/([^/]+)\/plugin\.js/.exec(route.request().url())[1];return pluginEnabled(id)?route.continue():route.abort('blockedbyclient');});
-  };
-  for(const context of session.browser.contexts())await observeContext(context);
-  const newContext=session.browser.newContext.bind(session.browser);
-  session.browser.newContext=async options=>{const context=await newContext({deviceScaleFactor:report.dpr,...options});await observeContext(context);return context;};
-  const {page}=session;page.on('pageerror',e=>report.errors.push(e.stack||e.message));page.on('console',m=>{if(m.type()==='error')report.consoleErrors.push(m.text());else if(m.text().startsWith('[tests]'))console.log(m.text());});await ready(page);
-  report.browserDpr=await page.evaluate(()=>devicePixelRatio);if(report.browserDpr!==report.dpr)throw Error('Browser DPR differs from the requested test density');
-  await page.evaluate(()=>{window.__frameGPU=[];window.__frameGPUDevice=frameEngine.renderer.device;window.__frameGPULost=null;__frameGPUDevice.lost.then(info=>window.__frameGPULost={reason:info.reason,message:info.message});__frameGPUDevice.addEventListener('uncapturederror',e=>__frameGPU.push(e.error.message));__frameGPUDevice.pushErrorScope('validation');});
-  // One validation scope spans shared stages: asynchronous native work owns nested device scopes.
-
-  const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Suite exceeded 10 minutes')),600000);});
-  report.suite=await runStage('suite',()=>Promise.race([page.evaluate(async stress=>{const {runSuite}=await import('./tests/suite.js');return runSuite(frameAI,{stress,progress:name=>console.log('[tests] '+name)});},args.includes('--stress')),timeout]));clearTimeout(timer);
-  const isolated=async(name,fn,nativeLock=false,delegateReload=false)=>runStage(name,async()=>{
-    const lockSession=nativeLock?await launch({headless:true}):null,browserSession=lockSession||session;
-    await page.evaluate(()=>frameAI.call('render.stop'));
-    const context=await browserSession.browser.newContext({viewport:{width:1280,height:900},deviceScaleFactor:Number(process.env.FRAME_DPR||1)});
-    let fixture,originalReload,armed=false,reloads=0;const documents=[];
-    try{
-      fixture=await context.newPage();const fixtureConsole=[];
-      fixture.on('pageerror',e=>report.errors.push(name+': '+e.message));fixture.on('console',m=>{if(m.type()==='error')fixtureConsole.push({text:m.text(),url:m.location().url});});
-      const arm=async()=>{await fixture.evaluate(()=>{const device=frameEngine.renderer.device;window.__fixtureGPUDevice=device;window.__fixtureGPU=[];window.__fixtureGPULost=null;device.addEventListener('uncapturederror',e=>__fixtureGPU.push(e.error.message));device.lost.then(info=>window.__fixtureGPULost={reason:info.reason,message:info.message});device.pushErrorScope('validation');});armed=true;};
-      const collect=async()=>{if(!armed)return;armed=false;documents.push(await fixture.evaluate(async()=>{const device=window.__fixtureGPUDevice;let queueError=null,scopeError=null,validation=null;try{await device.queue.onSubmittedWorkDone();}catch(error){queueError=error.message;}try{validation=(await device.popErrorScope())?.message||null;}catch(error){scopeError=error.message;}return {validation,queueError,scopeError,uncaptured:window.__fixtureGPU,lost:window.__fixtureGPULost,changed:device!==frameEngine.renderer?.device};}));};
-      const failed=d=>d.validation||d.queueError||d.scopeError||d.uncaptured.length||d.lost||d.changed;
-      originalReload=fixture.reload;fixture.reload=async(...options)=>{await collect();if(failed(documents.at(-1)))throw Error('GPU validation before document reload: '+JSON.stringify(documents.at(-1)));const response=await originalReload.apply(fixture,options);reloads++;await ready(fixture);await arm();return response;};
-      await fixture.goto(browserSession.url+'/index.html');await ready(fixture);await arm();const result=await (delegateReload?fn(fixture,{reloadPage:async()=>{await fixture.reload();return documents.at(-1);}}):fn(fixture));await collect();
-      const consoleResult=consumeExpectedHostConsoleErrors(fixtureConsole,result.expectedConsoleErrors);result.expectedNetworkConsole=consoleResult.matched;report.consoleErrors.push(...consoleResult.unexpected.map(m=>name+': '+m.text));
-      result.gpu={validation:documents.map(d=>d.validation).filter(Boolean).join('\n')||null,uncaptured:documents.flatMap(d=>d.uncaptured),documents,documentCount:documents.length};
-      if(reloads)(result.checks??=[]).push({name:'GPU validation covers every reloaded document',pass:documents.length===reloads+1});
-      if(documents.some(failed)||result.checks?.some(c=>c.pass===false)){result.pass=false;result.error||=JSON.stringify(result.gpu);}return result;
-    }finally{if(fixture&&originalReload)fixture.reload=originalReload;await context.close();await lockSession?.close();}
-  });
-  report.perspectiveClippingBrowser=await isolated('perspectiveClippingBrowser',perspectiveClippingBrowserChecks);
-  report.viewportConnectedBrowser=await isolated('viewportConnectedBrowser',viewportConnectedBrowserChecks);
-  report.selectionBoundsFlashBrowser=await isolated('selectionBoundsFlashBrowser',selectionBoundsFlashBrowserChecks);
-  report.objectMarqueeBrowser=await isolated('objectMarqueeBrowser',objectMarqueeBrowserChecks);
-  report.splinePaletteBrowser=await isolated('splinePaletteBrowser',splinePaletteBrowserChecks);
-  report.splineDepthBrowser=await isolated('splineDepthBrowser',splineDepthBrowserChecks);
-  report.plainPolygonLinesBrowser=await isolated('plainPolygonLinesBrowser',plainPolygonLinesBrowserChecks);
-  report.splinePlanarContracts=await runStage('splinePlanarContracts',splinePlanarContractChecks);
-  report.splineTopologyEdits=await runStage('splineTopologyEdits',splineTopologyEditChecks);
-  report.creationSanityCPU=await runStage('creationSanityCPU',creationSanityCPUChecks);
-  report.creationSanityBrowser=await isolated('creationSanityBrowser',creationSanityBrowserChecks);
-  report.numericDisplayBrowser=await isolated('numericDisplayBrowser',numericDisplayBrowserChecks);
-  report.sceneCreateNameBrowser=await isolated('sceneCreateNameBrowser',sceneCreateNameBrowserChecks);
-  report.panelLayoutBrowser=await isolated('panelLayoutBrowser',panelLayoutBrowserChecks);
-  report.animationTransactionBrowser=await isolated('animationTransactionBrowser',animationTransactionBrowserChecks);
-  report.objectEnable=await isolated('objectEnable',objectEnableChecks);
-  report.authoringStampBrowser=await isolated('authoringStampBrowser',authoringStampBrowserChecks);
-  report.splineDisplaySamples=await isolated('splineDisplaySamples',page=>splineDisplaySampleChecks(page,{expectReuse:true}));
-  report.removedVolume=await isolated('removedVolume',removedVolumeChecks);
-  report.uniteGenerator=await isolated('uniteGenerator',uniteGeneratorChecks);
-  report.uniteQualityGpu=await isolated('uniteQualityGpu',uniteQualityGpuChecks);
-  report.handWorkflow=await isolated('handWorkflow',handWorkflowChecks);
-  report.november3=await isolated('november3',november3Checks);
-  report.textPresets=await runStage('textPresets',textPresetChecks);
-  report.instanceExtrude=await isolated('instanceExtrude',instanceExtrudeChecks);
-  report.extrudeMixedChildren=await isolated('extrudeMixedChildren',extrudeMixedChildrenChecks);
-  report.extrudePivot=await isolated('extrudePivot',extrudePivotBrowserChecks);
-  report.extrudeCaps=await isolated('extrudeCaps',extrudeCapsBrowserChecks);
-  report.instanceGeneratorChildren=await isolated('instanceGeneratorChildren',instanceGeneratorChildrenChecks);
-  report.splinePatchNormals=await isolated('splinePatchNormals',splinePatchNormalChecks);
-  report.booleanPatchFeedback=await isolated('booleanPatchFeedback',booleanPatchFeedbackChecks);
-  report.booleanIsoparms=await isolated('booleanIsoparms',booleanIsoparmsChecks);
-  report.booleanGpuGrid=await isolated('booleanGpuGrid',booleanGpuGridChecks);
-  report.booleanThreading=await isolated('booleanThreading',booleanThreadingChecks);
-  report.symmetrySelection=await isolated('symmetrySelection',symmetrySelectionChecks);
-  report.instanceFiles=await isolated('instanceFiles',instanceFileChecks);report.instanceSymmetryCopy=await isolated('instanceSymmetryCopy',instanceSymmetryCopyChecks);
-  report.planarExtrude=await isolated('planarExtrude',planarExtrudeChecks);
-  report.surfaceEfficiency=await isolated('surfaceEfficiency',surfaceEfficiencyChecks);
-  report.generatorConstruction=await isolated('generatorConstruction',generatorConstructionChecks);
-  report.generatorRevision=await isolated('generatorRevision',generatorRevisionChecks);
-  report.filePlayback=await isolated('filePlayback',filePlaybackChecks);
-  report.october28=await isolated('october28',october28Checks);
-  report.fileBridgeBrowser=await isolated('fileBridgeBrowser',fileBridgeBrowserChecks);
-  report.fileHostBrowser=await isolated('fileHostBrowser',fileHostBrowserChecks);report.fileHostLargeBrowser=await isolated('fileHostLargeBrowser',page=>fileHostLargeBrowserChecks(page));report.filePermissionBrowser=await isolated('filePermissionBrowser',filePermissionBrowserChecks);
-  report.fileControls=await isolated('fileControls',fileControlsChecks,false,true);
-  report.cameraHashBrowser=await isolated('cameraHashBrowser',cameraHashBrowserChecks);
-  report.objectBrowserMarquee=await isolated('objectBrowserMarquee',objectBrowserMarqueeChecks);
-  report.axisConsistency=await isolated('axisConsistency',axisConsistencyChecks);
-  report.splineModeling=await isolated('splineModeling',splineModelingChecks);
-  report.pluginWarningModes=await isolated('pluginWarningModes',pluginWarningModeChecks);
-  report.pluginInfrastructure=await isolated('pluginInfrastructure',pluginInfrastructureChecks);
-  report.workflowDetails=await isolated('workflowDetails',workflowDetailChecks);
-  report.polygonFeedback=await isolated("polygonFeedback",polygonFeedbackChecks);
-  report.october25=await isolated('october25',october25Checks);
-  report.materialInteraction=await isolated('materialInteraction',materialInteractionChecks);
-  report.materialSharing=await isolated('materialSharing',materialSharingChecks);
-  report.mapsTools=await isolated('mapsTools',mapsToolsChecks);
-  report.viewportPrinterRevision=await isolated('viewportPrinterRevision',viewportPrinterRevisionChecks);
-  report.october26Editor=await isolated('october26Editor',october26EditorChecks);
-  report.componentFeedback=await isolated('componentFeedback',componentFeedbackChecks);
-  report.october24Precision=await isolated('october24Precision',october24PrecisionChecks);
-  report.october24Interaction=await isolated('october24Interaction',october24InteractionChecks);
-  report.october24Geometry=await isolated('october24Geometry',october24GeometryChecks);
-  report.october24Editor=await isolated('october24Editor',october24EditorChecks);
-  report.october24Library=await isolated('october24Library',october24LibraryChecks);
-  report.hardwareCatalogue=await isolated('hardwareCatalogue',hardwareCatalogueChecks);
-  report.october24Curves=await isolated('october24Curves',october24CurvesChecks);
-  report.october24Stock=await isolated('october24Stock',october24StockChecks);
-  report.october24Latency=await isolated('october24Latency',october24LatencyChecks);
-  report.cameraView=await isolated('cameraView',cameraViewChecks);
-  report.shaderCompileStatus=await isolated('shaderCompileStatus',shaderCompileStatusChecks);
-  report.cameraAntialias=await isolated('cameraAntialias',cameraAntialiasChecks);
-  report.cameraPathTracer=await isolated('cameraPathTracer',cameraPathTracerChecks);
-  report.viewportFeedback=await isolated('viewportFeedback',viewportFeedbackChecks);
-  report.modelingViewport=await isolated('modelingViewport',modelingViewportChecks);
-  report.editorFinal=await isolated('editorFinal',editorFinalChecks);
-  report.animationFeedback=await isolated('animationFeedback',animationFeedbackChecks);
-  report.october23=await isolated('october23',october23Checks);
-  report.mobileRelease=await isolated('mobileRelease',mobileReleaseChecks);
-  report.pluginLoading=await runStage('pluginLoading',()=>pluginLoadingChecks(session.browser));
-  report.pwa=await runStage('pwa',()=>pwaChecks(session.browser));
-  report.geometryFormats=await isolated('geometryFormats',geometryFormatChecks);
-  report.objImport=await isolated('objImport',objImportChecks);
-  report.printFormats=await isolated('printFormats',printFormatChecks);
-  report.svgImport=await isolated('svgImport',svgImportChecks);
-  report.dxfImport=await isolated('dxfImport',dxfImportChecks);
-  report.stepImport=await isolated('stepImport',stepImportChecks);
-  report.surfaceRecognition=await isolated('surfaceRecognition',surfaceRecognitionChecks);
-  report.surfaceCorrectness=await isolated('surfaceCorrectness',surfaceCorrectnessChecks);
-  report.largeDelete=await isolated('largeDelete',largeDeleteChecks);
-  report.deleteContext=await isolated('deleteContext',deleteContextChecks);
-  report.splineTopologyBrowser=await isolated('splineTopologyBrowser',splineTopologyBrowserChecks);
-  report.modelingPlugins=await isolated('modelingPlugins',modelingPluginChecks);
-  report.octoberFeedback=await isolated('octoberFeedback',octoberChecks);
-  report.userFeedback=await isolated('userFeedback',userFeedbackChecks);
-  report.gestureFeedback=await isolated('gestureFeedback',gestureFeedbackChecks);
-  report.morphGesture=await isolated('morphGesture',morphGestureChecks);
-  report.importPerformance=await isolated('importPerformance',importPerformanceChecks);
-  report.textureSlotDrag=await isolated('textureSlotDrag',textureSlotDragBrowserChecks);
-  report.materialEditor=await isolated('materialEditor',materialEditorChecks);
-  report.automaticNormal=await isolated('automaticNormal',automaticNormalBrowserChecks);
-  report.materialStartup=await isolated('materialStartup',materialStartupChecks);
-  report.sceneInsertion=await isolated('sceneInsertion',sceneInsertionChecks);
-  report.materialsSelection=await isolated('materialsSelection',materialsSelectionChecks);
-  report.editorRevision=await isolated('editorRevision',editorRevisionChecks);
-  report.pointerLock=await isolated('pointerLock',pointerLockChecks,true);
-  report.interaction=await runStage('interaction',()=>interactionFeedbackChecks(page));report.pivotFeedback=await runStage('pivotFeedback',()=>pivotFeedbackChecks(page));report.replicaFeedback=await runStage('replicaFeedback',()=>replicaFeedbackChecks(page));report.modeling=await runStage('modeling',()=>modelingFeedbackChecks(page));report.lightingFeedback=await runStage('lightingFeedback',()=>lightingFeedbackChecks(page));report.ui=await runStage('ui',()=>uiChecks(page));report.feedback=await runStage('feedback',()=>feedbackChecks(page));report.engineering=await runStage('engineering',()=>engineeringChecks(page));report.next=await runStage('next',()=>nextInteractionChecks(page));report.revisions=await runStage('revisions',()=>revisionChecks(page));report.release=await runStage('release',()=>releaseChecks(page));report.followup=await runStage('followup',()=>followupChecks(page));report.gpu=await page.evaluate(async()=>{await frameAI.call('scene.inspect');await __frameGPUDevice.queue.onSubmittedWorkDone();return {validation:(await __frameGPUDevice.popErrorScope())?.message||null,uncaptured:window.__frameGPU,lost:window.__frameGPULost,changed:__frameGPUDevice!==frameEngine.renderer.device};});report.viewLive=await runStage('viewLive',()=>viewLiveChecks(page));
-  if(args.includes('--fixtures')){
-   report.heavyFixture=await runStage('heavyFixture',ensureHeavyScene);report.fixtures=[];
-   for(const name of ['frame-spline-regular.hash','test.stl','stress-mesh-100m.hash']){
-    try{await stat(join(root,'tests','scenes',name));}catch{report.fixtures.push({name,skipped:'Not present in tests/scenes/'});console.log('[tests] SKIP fixture '+name+' â€” not present');continue;}
-    const result=await runStage('fixture:'+name,async()=>{
-     const context=await session.browser.newContext({viewport:{width:1280,height:900},deviceScaleFactor:report.dpr});
-     try{const fixture=await context.newPage();fixture.on('pageerror',e=>report.errors.push(name+': '+e.message));await fixture.goto(session.url+'/index.html');await ready(fixture);
-      await fixture.evaluate(()=>{window.__fixtureGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__fixtureGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});
-      const started=performance.now();await fixture.evaluate(url=>frameAI.call('scene.open',{url}),'tests/scenes/'+name);const state=await fixture.evaluate(()=>frameAI.call('scene.inspect'));
-      if(!state.objects.length||!state.stats.triangles)throw Error('Fixture is empty: '+name);
-      if(name!=='frame-spline-regular.hash'&&state.stats.triangles!==(name==='test.stl'?1571067:100548288))throw Error('Unexpected heavy fixture topology: '+name);
-      const heavyPerformance=name==='stress-mesh-100m.hash'?await heavyPerformanceChecks(fixture,state):null;
-      if(heavyPerformance&&!heavyPerformance.pass)throw Error(heavyPerformance.error);
-      const loadMs=performance.now()-started,focus=state.objects.find(n=>!n.parent)?.hash||state.objects.find(n=>n.mesh)?.hash;
-      const view=await fixture.evaluate(focus=>frameAI.call('view.set',{single:true,index:0,mode:'object',shading:'solid',focus}),focus);
-      const frames=await fixture.evaluate(()=>frameAI.call('diagnostics.frame',{frames:4})),transforms=name==='stress-mesh-100m.hash'?await fixtureTransformChecks(fixture,state):undefined;
-      const gpu=await fixture.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:window.__fixtureGPU}));
-      return {name,pass:!gpu.validation&&!gpu.uncaptured.length,loadMs,state,view,heavyPerformance,frames,transforms,gpu};
-     }finally{await context.close();}
-    });report.fixtures.push({name,...result});
-   }
+const sourceHashes = async () => {
+  const catalogue = JSON.parse(await readFile(join(root, 'plugins/index.json'), 'utf8'));
+  const paths = [
+    ...(await readdir(join(root, 'tests'))).filter(name => /\.(?:mjs|js|json)$/.test(name)).map(name => 'tests/' + name),
+    'frame-sw.js', 'index.html', 'plugins/index.json',
+  ];
+  for (const manifest of catalogue) {
+    const path = 'plugins/' + manifest, base = path.replace(/[^/]+$/, '');
+    const data = JSON.parse(await readFile(join(root, path), 'utf8'));
+    paths.push(path, ...[data.module, data.icon, ...(data.assets || [])].map(file => base + file));
   }
-  await page.goto(session.url+'/index.html');await ready(page);report.startup=await runStage('startup',()=>page.evaluate(()=>frameAI.call('scene.inspect')));
-  report.pass=Object.values(report).every(value=>value?.pass!==false)&&!report.gpu.validation&&!report.gpu.uncaptured.length&&!report.gpu.lost&&!report.gpu.changed&&!report.errors.length&&!report.consoleErrors.length&&report.startup.objects.length===0;
-}catch(e){report.pass=false;report.errors.push(e.stack||e.message);if(session)await session.page.screenshot({path:join(output,'failure.png')}).catch(()=>{});}finally{clearTimeout(timer);await session?.close();report.finished=new Date().toISOString();report.sourcesAfter=await sourceHashes();if(JSON.stringify(report.sources)!==JSON.stringify(report.sourcesAfter)){report.pass=false;report.errors.push('Runtime or installed plugin assets changed while tests were running');}report.indexSHA256After=createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex');if(report.indexSHA256After!==report.indexSHA256){report.pass=false;report.errors.push('index.html changed while tests were running');}await writeFile(join(output,'latest.json'),JSON.stringify(report,null,2));await writeFile(join(output,report.started.replace(/[:.]/g,'-')+'.json'),JSON.stringify(report,null,2));}
-console.log(JSON.stringify({pass:report.pass,profile:report.profile,assertions:Object.values(report).reduce((sum,r)=>sum+(Array.isArray(r?.checks)?r.checks.length:0),report.suite?.assertions||0),failed:Object.entries(report).filter(([,r])=>r?.pass===false).map(([stage,r])=>({stage,error:r.error})),errors:report.errors,consoleErrors:report.consoleErrors,report:join(output,"latest.json")},null,2));process.exitCode=report.pass?0:1;
+  return Object.fromEntries(await Promise.all([...new Set(paths)].map(async path => [path, createHash('sha256').update(await readFile(join(root, path))).digest('hex')])));
+};
+
+const report = {
+  sources: await sourceHashes(),
+  started: new Date().toISOString(),
+  indexSHA256: createHash('sha256').update(await readFile(join(root, 'index.html'))).digest('hex'),
+  profile: args.includes('--stress') ? 'stress' : 'standard',
+  dpr: Number(process.env.FRAME_DPR || 1),
+  plugins: selectedPlugins,
+  pluginRuntimeLoads: [],
+  stageTimings: [],
+  errors: [],
+  consoleErrors: [],
+};
+let session, timer;
+
+const omittedStages = new Map(extraPluginsEnabled ? [] : [
+  ['pluginIconAlignmentCPU', 'Other-plugin artwork is opt-in'],
+  ['iconRasterContractCPU', 'Other-plugin artwork is opt-in'],
+  ['pluginWarningModes', 'Other-plugin rendering is opt-in'],
+]);
+
+const runStage = async (name, fn) => {
+  const started = performance.now();
+  if (omittedStages.has(name)) {
+    const value = excludedPluginResult(omittedStages.get(name));
+    report[name] = value;
+    if (verbose) console.log('[tests] SKIP ' + name + ' — ' + value.reason);
+    return value;
+  }
+  if (verbose) console.log('[tests] START ' + name);
+  await writeFile(join(output, 'progress.json'), JSON.stringify({profile: report.profile, dpr: report.dpr, plugins: selectedPlugins, started: report.started, stage: name, state: 'running', at: new Date().toISOString()}));
+  const heartbeat = setInterval(() => console.log('[tests] RUNNING ' + name + ' ' + ((performance.now() - started) / 1000).toFixed(1) + 's'), 15000);
+  let value;
+  try { value = await fn(); } catch (error) { value = {pass: false, error: error.stack || String(error), checks: []}; }
+  finally { clearInterval(heartbeat); }
+  report[name] = value;
+  const ms = performance.now() - started, pass = value?.pass !== false;
+  report.stageTimings.push({stage: name, ms, pass});
+  if (verbose || !pass) {
+    console.log('[tests] ' + (pass ? 'PASS ' : 'FAIL ') + name + ' ' + (ms / 1000).toFixed(1) + 's' + (Array.isArray(value?.checks) ? ' ' + value.checks.filter(c => typeof c === 'string' || c.pass === true).length + '/' + value.checks.filter(c => !c.skipped).length + ' checks' : ''));
+  }
+  if (!pass) console.error(value.error || JSON.stringify(value.checks?.filter(c => c.pass === false)));
+  await writeFile(join(output, 'progress.json'), JSON.stringify({profile: report.profile, dpr: report.dpr, plugins: selectedPlugins, started: report.started, stage: name, state: pass ? 'passed' : 'failed', at: new Date().toISOString()}));
+  await writeFile(join(output, 'partial.json'), JSON.stringify(report, null, 2));
+  return value;
+};
+
+if (verbose) {
+  console.log('[tests] Scope: core + ' + selectedPlugins.join(',') + '; DPR ' + report.dpr + '; profile ' + report.profile + '; large fixtures ' + args.includes('--fixtures'));
+}
+
+try {
+  // CPU contract stages
+  report.pluginNavigationCPU = await runStage('pluginNavigationCPU', pluginNavigationChecks);
+  report.hashSaveStreamingCPU = await runStage('hashSaveStreamingCPU', hashSaveStreamingChecks);
+  report.numericDisplayCPU = await runStage('numericDisplayCPU', () => numericDisplayChecks());
+  report.sceneCreateNameCPU = await runStage('sceneCreateNameCPU', () => sceneCreateNameCPUChecks());
+  report.textureDndSourceContract = await runStage('textureDndSourceContract', () => textureDndSourceContractChecks());
+  report.textureSlotDragCPU = await runStage('textureSlotDragCPU', () => textureSlotDragChecks());
+  report.pluginIconAlignmentCPU = await runStage('pluginIconAlignmentCPU', () => pluginIconAlignmentChecks());
+  report.iconRasterContractCPU = await runStage('iconRasterContractCPU', () => iconRasterContractCPUChecks());
+  report.splineDepthCPU = await runStage('splineDepthCPU', () => splineDepthChecks());
+  report.polygonLineMaskCPU = await runStage('polygonLineMaskCPU', polygonLineMaskContractChecks);
+  report.cameraRelativeDepthCPU = await runStage('cameraRelativeDepthCPU', () => cameraRelativeDepthChecks());
+  report.splineShaderSourceContractCPU = await runStage('splineShaderSourceContractCPU', () => splineShaderSourceContractChecks());
+  report.splinePaletteCPU = await runStage('splinePaletteCPU', () => splinePaletteCPUChecks());
+  report.instancePolygonCageCPU = await runStage('instancePolygonCageCPU', () => instancePolygonCageChecks());
+  report.viewportConnectedRouting = await runStage('viewportConnectedRouting', () => viewportConnectedRoutingChecks());
+  report.selectionBoundsFlashCPU = await runStage('selectionBoundsFlashCPU', () => selectionBoundsFlashChecks());
+  report.objectMarqueeCPU = await runStage('objectMarqueeCPU', () => objectMarqueeChecks());
+  report.perspectiveClippingCPU = await runStage('perspectiveClippingCPU', () => perspectiveClippingChecks());
+  report.filePermissionActivation = await runStage('filePermissionActivation', () => filePermissionActivationChecks({executablePath: process.env.FRAME_BROWSER}));
+  report.fileHostConcurrency = await runStage('fileHostConcurrency', () => fileHostConcurrencyChecks());
+  report.filePermissionCPU = await runStage('filePermissionCPU', () => filePermissionChecks());
+  report.recentFilesCPU = await runStage('recentFilesCPU', () => recentFileChecks());
+  report.fileHostIdle = await runStage('fileHostIdle', () => fileHostIdleChecks());
+  report.fileHostCPU = await runStage('fileHostCPU', () => fileHostChecks());
+  report.fileBridgeCPU = await runStage('fileBridgeCPU', () => fileBridgeCPUChecks());
+  report.instanceSplineCPU = await runStage('instanceSplineCPU', () => instanceSplineCPUChecks());
+  report.cameraHashCoordinates = await runStage('cameraHashCoordinates', () => cameraHashCoordinateChecks());
+  report.livePreviewWorkCPU = await runStage('livePreviewWorkCPU', () => livePreviewWorkChecks());
+  report.atomicMaterialReadinessCPU = await runStage('atomicMaterialReadinessCPU', () => atomicMaterialReadinessChecks());
+  report.atomicDisplayBoundsCPU = await runStage('atomicDisplayBoundsCPU', () => atomicDisplayBoundsChecks());
+  report.aiCollaborationCPU = await runStage('aiCollaborationCPU', () => collaborationChecks());
+  report.morphInputSettlement = await runStage('morphInputSettlement', () => morphInputSettlementChecks());
+  report.hashParentMembership = await runStage('hashParentMembership', () => hashParentMembershipChecks());
+  report.cornerScreenshotContractCPU = await runStage('cornerScreenshotContractCPU', () => cornerScreenshotContractChecks());
+  report.diagnosticPixelsContractCPU = await runStage('diagnosticPixelsContractCPU', () => diagnosticPixelsContractChecks());
+  report.animationTransactionCPU = await runStage('animationTransactionCPU', () => animationTransactionChecks());
+  report.booleanKernelCPU = await runStage('booleanKernelCPU', booleanKernelChecks);
+  report.motionPathPerspectiveCPU = await runStage('motionPathPerspectiveCPU', () => motionPathPerspectiveChecks());
+  report.cameraAnimationNavigation = await runStage('cameraAnimationNavigation', () => cameraAnimationNavigationChecks());
+  report.cameraViewState = await runStage('cameraViewState', () => cameraViewStateChecks());
+  const indexHtmlSource = await readFile(join(root, 'index.html'), 'utf8');
+  report.pointerReturn = pointerReturnChecks(indexHtmlSource);
+  report.pointerReturn.negativeControls = pointerReturnNegatives(indexHtmlSource);
+  report.authoringStampCPU = await runStage('authoringStampCPU', () => authoringStampCPUChecks());
+  report.syntax = await runStage('syntax', () => syntax());
+  report.simd = await runStage('simd', () => simdChecks());
+  report.splinePlanarContracts = await runStage('splinePlanarContracts', splinePlanarContractChecks);
+  report.splineTopologyEdits = await runStage('splineTopologyEdits', splineTopologyEditChecks);
+  report.creationSanityCPU = await runStage('creationSanityCPU', creationSanityCPUChecks);
+  report.textPresets = await runStage('textPresets', textPresetChecks);
+
+  // Single shared Playwright session for browser stages
+  session = await launch({headless: args.includes('--headless')});
+  for (const context of session.browser.contexts()) await observePluginRoutes(context, report);
+  const newContext = session.browser.newContext.bind(session.browser);
+  session.browser.newContext = async (options = {}) => {
+    const context = await newContext({...(options?.viewport === null ? {} : {deviceScaleFactor: report.dpr}), ...options});
+    await observePluginRoutes(context, report);
+    return context;
+  };
+  const {page} = session;
+  page.setMaxListeners(50);
+  page.on('pageerror', e => report.errors.push(e.stack || e.message));
+  page.on('console', m => {
+    if (m.type() === 'error') report.consoleErrors.push(m.text());
+    else if (verbose && m.text().startsWith('[tests]')) console.log(m.text());
+  });
+  await ready(page);
+  report.browserDpr = await page.evaluate(() => devicePixelRatio);
+  if (report.browserDpr !== report.dpr) throw Error('Browser DPR differs from the requested test density');
+  await page.evaluate(() => {
+    window.__frameGPU = [];
+    window.__frameGPUDevice = frameEngine.renderer.device;
+    window.__suiteGPUDevice = window.__frameGPUDevice;
+    window.__suiteGPU = window.__frameGPU;
+    window.__frameGPULost = null;
+    window.__gpuScopeDepth = 0;
+    const origPush = GPUDevice.prototype.pushErrorScope;
+    const origPop = GPUDevice.prototype.popErrorScope;
+    GPUDevice.prototype.pushErrorScope = function(...a) { if (this === window.__frameGPUDevice) window.__gpuScopeDepth++; return origPush.apply(this, a); };
+    GPUDevice.prototype.popErrorScope = function(...a) { if (this === window.__frameGPUDevice && window.__gpuScopeDepth > 0) window.__gpuScopeDepth--; return origPop.apply(this, a); };
+    __frameGPUDevice.lost.then(info => { window.__frameGPULost = {reason: info.reason, message: info.message}; });
+    __frameGPUDevice.addEventListener('uncapturederror', e => __frameGPU.push(e.error.message));
+    __frameGPUDevice.pushErrorScope('validation');
+  });
+
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(Error('Suite exceeded 10 minutes')), 600000); });
+  report.suite = await runStage('suite', () => Promise.race([
+    page.evaluate(async stress => {
+      const {runSuite} = await import('./tests/suite.js');
+      return runSuite(frameAI, {stress, progress: name => console.log('[tests] ' + name)});
+    }, args.includes('--stress')),
+    timeout,
+  ]));
+  clearTimeout(timer);
+
+  const trackedEvents = ['pageerror', 'console', 'request', 'response', 'dialog', 'download', 'filechooser', 'popup'];
+  const shared = (name, fn) => runStage(name, async () => {
+    await resetBrowserPage(page);
+    const snap = new Map(trackedEvents.map(ev => [ev, new Set(page.listeners(ev))]));
+    const beforeConsole = report.consoleErrors.length;
+    try {
+      const result = (await fn(page)) ?? {pass: true};
+      if (result.expectedConsoleErrors?.length && report.consoleErrors.length > beforeConsole) {
+        const added = report.consoleErrors.splice(beforeConsole);
+        const filtered = consumeExpectedConsoleErrors(added, result.expectedConsoleErrors);
+        report.consoleErrors.push(...filtered.unexpected.map(t => `${name}: ${t}`));
+      }
+      if (result.checks?.some(c => c.pass === false)) result.pass = false;
+      return result;
+    } finally {
+      for (const [ev, set] of snap) {
+        for (const l of page.listeners(ev)) if (!set.has(l)) page.off(ev, l);
+      }
+    }
+  });
+
+  const isolated = (name, fn, nativeLock = false, delegateReload = false) => runStage(name, async () => {
+    const lockSession = nativeLock ? await launch({headless: true}) : null, browserSession = lockSession || session;
+    await page.evaluate(() => frameAI.call('render.stop')).catch(() => {});
+    const context = await browserSession.browser.newContext({viewport: {width: 1280, height: 900}, deviceScaleFactor: Number(process.env.FRAME_DPR || 1)});
+    let fixture, originalReload, armed = false, reloads = 0;
+    const documents = [];
+    try {
+      fixture = await context.newPage();
+      const fixtureConsole = [];
+      fixture.on('pageerror', e => report.errors.push(name + ': ' + e.message));
+      fixture.on('console', m => { if (m.type() === 'error') fixtureConsole.push({text: m.text(), url: m.location().url}); });
+      const arm = async () => {
+        await fixture.evaluate(() => {
+          const device = frameEngine.renderer.device;
+          window.__fixtureGPUDevice = device;
+          window.__fixtureGPU = [];
+          window.__fixtureGPULost = null;
+          device.addEventListener('uncapturederror', e => __fixtureGPU.push(e.error.message));
+          device.lost.then(info => { window.__fixtureGPULost = {reason: info.reason, message: info.message}; });
+          device.pushErrorScope('validation');
+        });
+        armed = true;
+      };
+      const collect = async () => {
+        if (!armed) return;
+        armed = false;
+        documents.push(await fixture.evaluate(async () => {
+          const device = window.__fixtureGPUDevice;
+          let queueError = null, scopeError = null, validation = null;
+          try { await device.queue.onSubmittedWorkDone(); } catch (error) { queueError = error.message; }
+          try { validation = (await device.popErrorScope())?.message || null; } catch (error) { scopeError = error.message; }
+          return {validation, queueError, scopeError, uncaptured: window.__fixtureGPU, lost: window.__fixtureGPULost, changed: device !== frameEngine.renderer?.device};
+        }));
+      };
+      const failed = d => d.validation || d.queueError || d.scopeError || d.uncaptured.length || d.lost || d.changed;
+      originalReload = fixture.reload;
+      fixture.reload = async (...options) => {
+        await collect();
+        if (failed(documents.at(-1))) throw Error('GPU validation before document reload: ' + JSON.stringify(documents.at(-1)));
+        const response = await originalReload.apply(fixture, options);
+        reloads++;
+        await ready(fixture);
+        await arm();
+        return response;
+      };
+      await fixture.goto(browserSession.url + '/index.html');
+      await ready(fixture);
+      await arm();
+      const result = await (delegateReload ? fn(fixture, {reloadPage: async () => { await fixture.reload(); return documents.at(-1); }}) : fn(fixture));
+      await collect();
+      const consoleResult = consumeExpectedHostConsoleErrors(fixtureConsole, result.expectedConsoleErrors);
+      result.expectedNetworkConsole = consoleResult.matched;
+      report.consoleErrors.push(...consoleResult.unexpected.map(m => name + ': ' + m.text));
+      result.gpu = {validation: documents.map(d => d.validation).filter(Boolean).join('\n') || null, uncaptured: documents.flatMap(d => d.uncaptured), documents, documentCount: documents.length};
+      if (reloads) (result.checks ??= []).push({name: 'GPU validation covers every reloaded document', pass: documents.length === reloads + 1});
+      if (documents.some(failed) || result.checks?.some(c => c.pass === false)) {
+        result.pass = false;
+        result.error ||= JSON.stringify(result.gpu);
+      }
+      return result;
+    } finally {
+      if (fixture && originalReload) fixture.reload = originalReload;
+      await context.close();
+      await lockSession?.close();
+    }
+  });
+
+  // Shared-page browser stages (reset cleanly via scene.new + view.set between checks)
+  report.perspectiveClippingBrowser = await shared('perspectiveClippingBrowser', perspectiveClippingBrowserChecks);
+  report.viewportConnectedBrowser = await shared('viewportConnectedBrowser', viewportConnectedBrowserChecks);
+  report.selectionBoundsFlashBrowser = await shared('selectionBoundsFlashBrowser', selectionBoundsFlashBrowserChecks);
+  report.objectMarqueeBrowser = await shared('objectMarqueeBrowser', objectMarqueeBrowserChecks);
+  report.splinePaletteBrowser = await shared('splinePaletteBrowser', splinePaletteBrowserChecks);
+  report.plainPolygonLinesBrowser = await shared('plainPolygonLinesBrowser', plainPolygonLinesBrowserChecks);
+  report.creationSanityBrowser = await shared('creationSanityBrowser', creationSanityBrowserChecks);
+  report.numericDisplayBrowser = await shared('numericDisplayBrowser', numericDisplayBrowserChecks);
+  report.sceneCreateNameBrowser = await shared('sceneCreateNameBrowser', sceneCreateNameBrowserChecks);
+  report.animationTransactionBrowser = await shared('animationTransactionBrowser', animationTransactionBrowserChecks);
+  report.objectEnable = await shared('objectEnable', objectEnableChecks);
+  report.splineDisplaySamples = await shared('splineDisplaySamples', p => splineDisplaySampleChecks(p, {expectReuse: true}));
+  report.removedVolume = await shared('removedVolume', removedVolumeChecks);
+  report.uniteQualityGpu = await shared('uniteQualityGpu', uniteQualityGpuChecks);
+  report.handWorkflow = await shared('handWorkflow', handWorkflowChecks);
+  report.november3 = await isolated('november3', november3Checks);
+  report.instanceExtrude = await shared('instanceExtrude', instanceExtrudeChecks);
+  report.extrudeMixedChildren = await shared('extrudeMixedChildren', extrudeMixedChildrenChecks);
+  report.extrudePivot = await shared('extrudePivot', extrudePivotBrowserChecks);
+  report.extrudeCaps = await shared('extrudeCaps', extrudeCapsBrowserChecks);
+  report.instanceGeneratorChildren = await shared('instanceGeneratorChildren', instanceGeneratorChildrenChecks);
+  report.booleanPatchFeedback = await shared('booleanPatchFeedback', booleanPatchFeedbackChecks);
+  report.booleanIsoparms = await shared('booleanIsoparms', booleanIsoparmsChecks);
+  report.booleanGpuGrid = await shared('booleanGpuGrid', booleanGpuGridChecks);
+  report.symmetrySelection = await shared('symmetrySelection', symmetrySelectionChecks);
+  report.instanceSymmetryCopy = await shared('instanceSymmetryCopy', instanceSymmetryCopyChecks);
+  report.generatorConstruction = await shared('generatorConstruction', generatorConstructionChecks);
+  report.generatorRevision = await shared('generatorRevision', generatorRevisionChecks);
+  report.cameraHashBrowser = await shared('cameraHashBrowser', cameraHashBrowserChecks);
+  report.objectBrowserMarquee = await shared('objectBrowserMarquee', objectBrowserMarqueeChecks);
+  report.axisConsistency = await shared('axisConsistency', axisConsistencyChecks);
+  report.workflowDetails = await shared('workflowDetails', workflowDetailChecks);
+  report.polygonFeedback = await shared('polygonFeedback', polygonFeedbackChecks);
+  report.october25 = await shared('october25', october25Checks);
+  report.mapsTools = await shared('mapsTools', mapsToolsChecks);
+  report.viewportPrinterRevision = await isolated('viewportPrinterRevision', viewportPrinterRevisionChecks);
+  report.october26Editor = await shared('october26Editor', october26EditorChecks);
+  report.componentFeedback = await shared('componentFeedback', componentFeedbackChecks);
+  report.october24Precision = await shared('october24Precision', october24PrecisionChecks);
+  report.october24Interaction = await shared('october24Interaction', october24InteractionChecks);
+  report.october24Geometry = await shared('october24Geometry', october24GeometryChecks);
+  report.october24Editor = await shared('october24Editor', october24EditorChecks);
+  report.october24Library = await shared('october24Library', october24LibraryChecks);
+  report.hardwareCatalogue = await shared('hardwareCatalogue', hardwareCatalogueChecks);
+  report.october24Curves = await shared('october24Curves', october24CurvesChecks);
+  report.october24Latency = await shared('october24Latency', october24LatencyChecks);
+  report.cameraView = await shared('cameraView', cameraViewChecks);
+  report.cameraAntialias = await shared('cameraAntialias', cameraAntialiasChecks);
+  report.cameraPathTracer = await shared('cameraPathTracer', cameraPathTracerChecks);
+  report.modelingViewport = await shared('modelingViewport', modelingViewportChecks);
+  report.editorFinal = await shared('editorFinal', editorFinalChecks);
+  report.animationFeedback = await shared('animationFeedback', animationFeedbackChecks);
+  report.objImport = await isolated('objImport', objImportChecks);
+  report.svgImport = await shared('svgImport', svgImportChecks);
+  report.surfaceRecognition = await shared('surfaceRecognition', surfaceRecognitionChecks);
+  report.surfaceCorrectness = await shared('surfaceCorrectness', surfaceCorrectnessChecks);
+  report.largeDelete = await shared('largeDelete', largeDeleteChecks);
+  report.deleteContext = await shared('deleteContext', deleteContextChecks);
+  report.splineTopologyBrowser = await shared('splineTopologyBrowser', splineTopologyBrowserChecks);
+  report.octoberFeedback = await shared('octoberFeedback', octoberChecks);
+  report.userFeedback = await shared('userFeedback', userFeedbackChecks);
+  report.gestureFeedback = await shared('gestureFeedback', gestureFeedbackChecks);
+  report.morphGesture = await shared('morphGesture', morphGestureChecks);
+  report.importPerformance = await shared('importPerformance', importPerformanceChecks);
+  report.materialEditor = await shared('materialEditor', materialEditorChecks);
+  report.automaticNormal = await shared('automaticNormal', automaticNormalBrowserChecks);
+  report.materialsSelection = await shared('materialsSelection', materialsSelectionChecks);
+  report.editorRevision = await shared('editorRevision', editorRevisionChecks);
+  report.interaction = await shared('interaction', interactionFeedbackChecks);
+  report.pivotFeedback = await shared('pivotFeedback', pivotFeedbackChecks);
+  report.replicaFeedback = await shared('replicaFeedback', replicaFeedbackChecks);
+  report.modeling = await shared('modeling', modelingFeedbackChecks);
+  report.lightingFeedback = await shared('lightingFeedback', lightingFeedbackChecks);
+  report.ui = await shared('ui', uiChecks);
+  report.feedback = await shared('feedback', feedbackChecks);
+  report.engineering = await shared('engineering', engineeringChecks);
+  report.next = await shared('next', nextInteractionChecks);
+  report.revisions = await shared('revisions', revisionChecks);
+  report.release = await shared('release', releaseChecks);
+  report.followup = await shared('followup', followupChecks);
+
+  // Isolated-context stages (reloads, route interception, cold startup shelf/asset counts, mocked pickers/workers, pointer lock)
+  report.splineDepthBrowser = await isolated('splineDepthBrowser', splineDepthBrowserChecks);
+  report.panelLayoutBrowser = await isolated('panelLayoutBrowser', panelLayoutBrowserChecks);
+  report.authoringStampBrowser = await isolated('authoringStampBrowser', authoringStampBrowserChecks);
+  report.uniteGenerator = await isolated('uniteGenerator', uniteGeneratorChecks);
+  report.splinePatchNormals = await isolated('splinePatchNormals', splinePatchNormalChecks);
+  report.booleanThreading = await isolated('booleanThreading', booleanThreadingChecks);
+  report.instanceFiles = await isolated('instanceFiles', instanceFileChecks);
+  report.planarExtrude = await isolated('planarExtrude', planarExtrudeChecks);
+  report.surfaceEfficiency = await isolated('surfaceEfficiency', surfaceEfficiencyChecks);
+  report.filePlayback = await isolated('filePlayback', filePlaybackChecks);
+  report.october28 = await isolated('october28', october28Checks);
+  report.fileBridgeBrowser = await isolated('fileBridgeBrowser', fileBridgeBrowserChecks);
+  report.fileHostBrowser = await isolated('fileHostBrowser', fileHostBrowserChecks);
+  report.fileHostLargeBrowser = await isolated('fileHostLargeBrowser', p => fileHostLargeBrowserChecks(p));
+  report.filePermissionBrowser = await isolated('filePermissionBrowser', filePermissionBrowserChecks);
+  report.fileControls = await isolated('fileControls', fileControlsChecks, false, true);
+  report.splineModeling = await isolated('splineModeling', splineModelingChecks);
+  report.pluginWarningModes = await isolated('pluginWarningModes', pluginWarningModeChecks);
+  report.pluginInfrastructure = await isolated('pluginInfrastructure', pluginInfrastructureChecks);
+  report.materialInteraction = await isolated('materialInteraction', materialInteractionChecks);
+  report.materialSharing = await isolated('materialSharing', materialSharingChecks);
+  report.october24Stock = await isolated('october24Stock', october24StockChecks);
+  report.shaderCompileStatus = await isolated('shaderCompileStatus', shaderCompileStatusChecks);
+  report.viewportFeedback = await isolated('viewportFeedback', viewportFeedbackChecks);
+  report.october23 = await isolated('october23', october23Checks);
+  report.mobileRelease = await isolated('mobileRelease', mobileReleaseChecks);
+  report.pluginLoading = await runStage('pluginLoading', () => pluginLoadingChecks(session.browser));
+  report.pwa = await runStage('pwa', () => pwaChecks(session.browser));
+  report.geometryFormats = await isolated('geometryFormats', geometryFormatChecks);
+  report.printFormats = await isolated('printFormats', printFormatChecks);
+  report.dxfImport = await isolated('dxfImport', dxfImportChecks);
+  report.stepImport = await isolated('stepImport', stepImportChecks);
+  report.modelingPlugins = await isolated('modelingPlugins', modelingPluginChecks);
+  report.textureSlotDrag = await isolated('textureSlotDrag', textureSlotDragBrowserChecks);
+  report.materialStartup = await isolated('materialStartup', materialStartupChecks);
+  report.sceneInsertion = await isolated('sceneInsertion', sceneInsertionChecks);
+  report.pointerLock = await isolated('pointerLock', pointerLockChecks, true);
+
+  report.gpu = await page.evaluate(async () => {
+    await frameAI.call('scene.inspect');
+    while (window.__gpuScopeDepth > 1) {
+      const inner = await __frameGPUDevice.popErrorScope();
+      if (inner?.message) window.__frameGPU.push(inner.message);
+    }
+    await __frameGPUDevice.queue.onSubmittedWorkDone();
+    return {
+      validation: (await __frameGPUDevice.popErrorScope())?.message || null,
+      uncaptured: window.__frameGPU,
+      lost: window.__frameGPULost,
+      changed: __frameGPUDevice !== frameEngine.renderer.device,
+    };
+  });
+  report.viewLive = await runStage('viewLive', () => viewLiveChecks(page));
+
+  if (args.includes('--fixtures')) {
+    report.heavyFixture = await runStage('heavyFixture', ensureHeavyScene);
+    report.fixtures = [];
+    for (const name of ['frame-spline-regular.hash', 'test.stl', 'stress-mesh-100m.hash']) {
+      try { await stat(join(root, 'tests', 'scenes', name)); }
+      catch { report.fixtures.push({name, skipped: 'Not present in tests/scenes/'}); if (verbose) console.log('[tests] SKIP fixture ' + name); continue; }
+      const result = await runStage('fixture:' + name, async () => {
+        const context = await session.browser.newContext({viewport: {width: 1280, height: 900}, deviceScaleFactor: report.dpr});
+        try {
+          const fixture = await context.newPage();
+          fixture.on('pageerror', e => report.errors.push(name + ': ' + e.message));
+          await fixture.goto(session.url + '/index.html');
+          await ready(fixture);
+          await fixture.evaluate(() => {
+            window.__fixtureGPU = [];
+            frameEngine.renderer.device.addEventListener('uncapturederror', e => __fixtureGPU.push(e.error.message));
+            frameEngine.renderer.device.pushErrorScope('validation');
+          });
+          const started = performance.now();
+          await fixture.evaluate(url => frameAI.call('scene.open', {url}), 'tests/scenes/' + name);
+          const state = await fixture.evaluate(() => frameAI.call('scene.inspect'));
+          if (!state.objects.length || !state.stats.triangles) throw Error('Fixture is empty: ' + name);
+          if (name !== 'frame-spline-regular.hash' && state.stats.triangles !== (name === 'test.stl' ? 1571067 : 100548288)) throw Error('Unexpected heavy fixture topology: ' + name);
+          const heavyPerformance = name === 'stress-mesh-100m.hash' ? await heavyPerformanceChecks(fixture, state) : null;
+          if (heavyPerformance && !heavyPerformance.pass) throw Error(heavyPerformance.error);
+          const loadMs = performance.now() - started, focus = state.objects.find(n => !n.parent)?.hash || state.objects.find(n => n.mesh)?.hash;
+          const view = await fixture.evaluate(f => frameAI.call('view.set', {single: true, index: 0, mode: 'object', shading: 'solid', focus: f}), focus);
+          const frames = await fixture.evaluate(() => frameAI.call('diagnostics.frame', {frames: 4}));
+          const transforms = name === 'stress-mesh-100m.hash' ? await fixtureTransformChecks(fixture, state) : undefined;
+          const gpu = await fixture.evaluate(async () => ({validation: (await frameEngine.renderer.device.popErrorScope())?.message || null, uncaptured: window.__fixtureGPU}));
+          return {name, pass: !gpu.validation && !gpu.uncaptured.length, loadMs, state, view, heavyPerformance, frames, transforms, gpu};
+        } finally { await context.close(); }
+      });
+      report.fixtures.push({name, ...result});
+    }
+  }
+  await page.goto(session.url + '/index.html');
+  await ready(page);
+  report.startup = await runStage('startup', () => page.evaluate(() => frameAI.call('scene.inspect')));
+  report.pass = Object.values(report).every(value => value?.pass !== false) &&
+    !report.gpu.validation && !report.gpu.uncaptured.length && !report.gpu.lost && !report.gpu.changed &&
+    !report.errors.length && !report.consoleErrors.length && report.startup.objects.length === 0;
+} catch (e) {
+  report.pass = false;
+  report.errors.push(e.stack || e.message);
+  if (session) await session.page.screenshot({path: join(output, 'failure.png')}).catch(() => {});
+} finally {
+  clearTimeout(timer);
+  await session?.close();
+  report.finished = new Date().toISOString();
+  report.sourcesAfter = await sourceHashes();
+  if (JSON.stringify(report.sources) !== JSON.stringify(report.sourcesAfter)) {
+    report.pass = false;
+    report.errors.push('Runtime or installed plugin assets changed while tests were running');
+  }
+  report.indexSHA256After = createHash('sha256').update(await readFile(join(root, 'index.html'))).digest('hex');
+  if (report.indexSHA256After !== report.indexSHA256) {
+    report.pass = false;
+    report.errors.push('index.html changed while tests were running');
+  }
+  await writeFile(join(output, 'latest.json'), JSON.stringify(report, null, 2));
+  await writeFile(join(output, report.started.replace(/[:.]/g, '-') + '.json'), JSON.stringify(report, null, 2));
+}
+
+const totalAssertions = Object.values(report).reduce((sum, r) => sum + (Array.isArray(r?.checks) ? r.checks.length : Number.isInteger(r?.checks) ? r.checks : 0), report.suite?.assertions || 0);
+const failedStages = Object.entries(report).filter(([, r]) => r?.pass === false).map(([stage, r]) => ({stage, error: r.error}));
+if (report.pass && !verbose) {
+  printSuiteResult('frame-tests', {pass: true, assertions: totalAssertions}, performance.now() - runStarted);
+} else {
+  console.log(JSON.stringify({
+    pass: report.pass, profile: report.profile, assertions: totalAssertions,
+    failed: failedStages, errors: report.errors, consoleErrors: report.consoleErrors,
+    report: join(output, 'latest.json'),
+  }, null, 2));
+}
+process.exitCode = report.pass ? 0 : 1;

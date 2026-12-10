@@ -73,8 +73,9 @@ When triggered in a fresh chat:
 
 ---
 
-### [ ] Wave 4 — Test Suite Consolidation (`466 -> ~35–45` Suites) & Quiet CLI Output
+### [x] Wave 4 — Test Suite Consolidation (`466 -> ~35–45` Suites) & Quiet CLI Output
 **Goal:** Cut `tests/*.mjs` file count by ~85–90%, simplify `package.json` scripts (`127 -> ~30`), reduce redundant browser startups, and keep test stdout compact for LLM context.
+- **Completed:** Consolidated top-level `tests/*.mjs` from `451 -> 49` files (`-89.1%`, `-89.5%` vs `466` baseline: `41` domain/runner/WASM suites + `8` shared extractors/helpers; `54,684 -> 31,906` lines, `-41.7%`; `5,658.8 KB -> 3,809.3 KB`), removed `20` dead `tests/*-layer.json` files (`-668.3 KB`), consolidated `tests/fetch-*.mjs` into `tests/scenes/fetch-corpora.mjs`, simplified `package.json` scripts (`125 -> 37`, `-70.4%`), updated `AGENTS.md` Change-Impact map, and added shared Playwright page reuse (`resetBrowserPage`) + quiet `PASS <suite> (<N> checks, <ms> ms)` CLI output in `tests/test-policy.mjs`. Verified `node tests/syntax.mjs` (`16` checks), `npm run test:js:cpu` (`3,878` checks), and `npm test -- --headless` (`12,220` checks, DPR 1, core + Atomic).
 - **Actions:**
   1. Consolidate the ~340 tiny one-off ticket scripts (`october23-*`, `october24-*`, `benchy-*`, `removed-volume.mjs`, 17 `documentation-*`, 14 `file-*`, 35 `spline-*`, 27 `scene-*`, 18 `hash-*`, etc.) into clean domain suites (`*-cpu.mjs` and `*-browser.mjs`): e.g. `hash`, `file-io`, `documentation`, `popup-windows`, `spline-surfaces`, `polygon-tools`, `boolean`, `unite`, `replicas-instances`, `viewport-gizmo`, `camera-lines`, `materials-uv`, `animation-morph`, `scene-control-ai`, `html-player`, `plugins-core`.
      - Preserve all fixtures/scenes under `tests/scenes/` and `tests/fixtures/`.

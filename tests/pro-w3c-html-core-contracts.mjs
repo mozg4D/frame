@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-import {textureHistoryFixture} from './texture-history-fixture.mjs';
+import {textureHistoryFixture} from './materials-uv-cpu.mjs';
+import {printSuiteResult} from './test-policy.mjs';
 import {
   extractBetween,
   extractEntry,
@@ -1621,14 +1622,17 @@ if (only && !checks.some(c => c.section === only)) throw Error(`Unknown section:
 const selected = checks.filter(c => !only || c.section === only);
 assert.ok(selected.length, 'At least one contract must execute');
 const results = [], started = performance.now();
-console.log(`W3C HTML core contracts | Node ${process.version} | CPU only`);
-console.log(`index.html SHA-256 ${sha(html)}`);
+const verbose = process.argv.includes('--verbose') || process.argv.includes('--json');
+if (verbose) {
+  console.log(`W3C HTML core contracts | Node ${process.version} | CPU only`);
+  console.log(`index.html SHA-256 ${sha(html)}`);
+}
 for (const item of selected) {
   const at = performance.now();
   try {
     await item.run();
     results.push({...item, run: undefined, pass: true, ms: performance.now() - at});
-    console.log(`PASS [${item.section}] ${item.name}`);
+    if (verbose) console.log(`PASS [${item.section}] ${item.name}`);
   } catch (error) {
     results.push({...item, run: undefined, pass: false, ms: performance.now() - at,
       error: String(error.stack || error)});
@@ -1636,10 +1640,11 @@ for (const item of selected) {
   }
 }
 const failed = results.filter(r => !r.pass);
-console.log(JSON.stringify({suite: 'pro-w3c-html-core-contracts', pass: !failed.length,
-  total: results.length, passed: results.length - failed.length, failed: failed.length,
-  ms: performance.now() - started, node: process.version,
+const elapsedMs = performance.now() - started;
+printSuiteResult('pro-w3c-html-core-contracts', {
+  suite: 'pro-w3c-html-core-contracts', pass: !failed.length,
+  checks: results.length, total: results.length, passed: results.length - failed.length, failed: failed.length,
+  ms: elapsedMs, node: process.version,
   indexSHA256: sha(html), agentsSHA256: sha(agents),
-  failures: failed.map(({section, name, issue}) => ({section, name, issue})),
-  scope: 'Executed extracted production JavaScript and checked source wiring. No browser, GPU, Windows or C++ execution. No result files written.'}, null, 2));
-process.exitCode = failed.length ? 1 : 0;
+  failures: failed.map(({section, name, issue, error}) => ({section, name, issue, error})),
+}, elapsedMs);

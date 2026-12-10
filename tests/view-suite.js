@@ -1,4 +1,21 @@
-import {isOrthoWirePixel} from './diagnostic-pixels.mjs';
+export const DIAGNOSTIC_PIXEL_LIMIT=64;
+export function isOrthoWirePixel([r,g,b]){
+ const luma=.2126*r+.7152*g+.0722*b,spread=Math.max(r,g,b)-Math.min(r,g,b);
+ return luma>68&&luma<76&&spread>=28&&spread<=40;
+}
+export function physicalPixelNeighborhoods(screens,rect,backing){
+ const stepX=rect.width/backing.width,stepY=rect.height/backing.height;
+ return screens.flatMap(([x,y])=>[-1,0,1].flatMap(dy=>[-1,0,1].map(dx=>[x+dx*stepX,y+dy*stepY])));
+}
+export async function readDiagnosticPixels(call,points,options={}){
+ const colors=[];
+ for(let offset=0;offset<points.length;offset+=DIAGNOSTIC_PIXEL_LIMIT){
+  const batch=points.slice(offset,offset+DIAGNOSTIC_PIXEL_LIMIT),result=await call('diagnostics.pixels',{...options,points:batch});
+  if(!Array.isArray(result?.colors)||result.colors.length!==batch.length)throw Error('diagnostics.pixels returned an incomplete batch at '+offset);
+  colors.push(...result.colors);
+ }
+ return {colors};
+}
 export async function runViewSuite(api){
  const results=[],call=(n,a={})=>api.call(n,a),inspect=()=>call('scene.inspect'),check=(name,pass,detail)=>{results.push({name,pass:!!pass,detail});if(!pass)throw Error(name);},clear=async()=>{const s=await inspect();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});};
  try{
