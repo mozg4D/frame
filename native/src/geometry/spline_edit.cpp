@@ -2158,7 +2158,18 @@ bool setVertexHandlesHard(SplineCageData& cage, u32 vertIdx) {
 
 bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx) {
     if (vertIdx >= cage.vertices.size()) return false;
-    struct Inc { u32 segIdx; bool isStart; u32 otherVert; };
+    struct Inc {
+        u32 segIdx;
+        bool isStart;
+        u32 otherVert;
+        bool usable = false;
+        Vec3d chord{};
+        Vec3d dir{};
+        f64 len = 0.0;
+        Vec3d proj{};
+        f64 px = 0.0, py = 0.0, ang = 0.0;
+    };
+    const Vec3d p = cage.vertices[vertIdx].pos;
     std::vector<Inc> incs;
     for (u32 i = 0; i < cage.segments.size(); ++i) {
         if (cage.segments[i].a == vertIdx) incs.push_back({i, true, cage.segments[i].b});
@@ -2166,40 +2177,205 @@ bool setVertexHandlesSoft(SplineCageData& cage, u32 vertIdx) {
     }
     if (incs.empty()) return false;
 
-    // Synthesize handles if any incident handle is zero OR if degree-2 handles are broken (non-collinear)!
-    bool needSmooth = false;
-    for (const auto& inc : incs) {
-        const Vec3d h = inc.isStart ? cage.segments[inc.segIdx].ha : cage.segments[inc.segIdx].hb;
-        if (dot(h, h) <= 1e-18) { needSmooth = true; break; }
-    }
-    if (!needSmooth && incs.size() == 2) {
-        const Vec3d h0 = incs[0].isStart ? cage.segments[incs[0].segIdx].ha : cage.segments[incs[0].segIdx].hb;
-        const Vec3d h1 = incs[1].isStart ? cage.segments[incs[1].segIdx].ha : cage.segments[incs[1].segIdx].hb;
-        if (dot(normalize(h0), normalize(h1)) > -0.999) needSmooth = true;
-    }
-    if (!needSmooth) return false;
+    auto safeUnitD = [](Vec3d v) -> Vec3d {
+        const f64 l = length(v);
+        return (l > 0.0 && std::isfinite(l)) ? (v * (1.0 / l)) : Vec3d{0.0, 0.0, 0.0};
+    };
+    auto orthoVecD = [&](Vec3d v) -> Vec3d {
+        Vec3d t{0.0, 0.0, 0.0};
+        if (std::abs(v.x) <= std::abs(v.y) && std::abs(v.x) <= std::abs(v.z)) t.x = 1.0;
+        else if (std::abs(v.y) <= std::abs(v.z)) t.y = 1.0;
+        else t.z = 1.0;
+        return safeUnitD(cross(v, t));
+    };
 
-    const Vec3d p = cage.vertices[vertIdx].pos;
-    if (incs.size() == 2) {
-        const Vec3d p0 = cage.vertices[incs[0].otherVert].pos;
-        const Vec3d p1 = cage.vertices[incs[1].otherVert].pos;
-        Vec3d dir = p1 - p0;
-        const f64 dLen = length(dir);
-        if (dLen > 1e-9) {
-            dir = dir * (1.0 / dLen);
-            const f64 l0 = length(p0 - p) * (1.0 / 3.0);
-            const f64 l1 = length(p1 - p) * (1.0 / 3.0);
-            if (incs[0].isStart) cage.segments[incs[0].segIdx].ha = -dir * l0;
-            else                 cage.segments[incs[0].segIdx].hb = -dir * l0;
-            if (incs[1].isStart) cage.segments[incs[1].segIdx].ha =  dir * l1;
-            else                 cage.segments[incs[1].segIdx].hb =  dir * l1;
-            return true;
+    for (auto& inc : incs) {
+        const Vec3d ch = cage.vertices[inc.otherVert].pos - p;
+        const f64 chLen = length(ch);
+        const Vec3d curH = inc.isStart ? cage.segments[inc.segIdx].ha : cage.segments[inc.segIdx].hb;
+        const f64 hLen = length(curH);
+        inc.usable = hLen > std::max(1e-6, 1e-8 * chLen);
+        inc.chord  = safeUnitD(ch);
+        inc.dir    = safeUnitD(inc.usable ? curH : ch);
+        inc.len    = inc.usable ? hLen : (chLen / 3.0);
+        cage.segments[inc.segIdx].hasSoft = true;
+        cage.segments[inc.segIdx].soft    = true;
+    }
+
+    // Check if already coplanar & evenly spaced (matches HTML J() no-op check!)
+    bool allUsable = true;
+    for (const auto& inc : incs) if (!inc.usable) { allUsable = false; break; }
+    if (allUsable) {
+        if (incs.size() < 2u) return false;
+        if (incs.size() == 2u) {
+            if (dot(incs[0].dir, incs[1].dir) < 0.0 && length(cross(incs[0].dir, incs[1].dir)) < 1e-12) return false;
+        } else {
+            Vec3d nBest{0.0, 0.0, 0.0};
+            for (size_t i = 1; i < incs.size(); ++i) {
+                const Vec3d c = cross(incs[0].dir, incs[i].dir);
+                if (dot(c, c) > dot(nBest, nBest)) nBest = c;
+            }
+            if (dot(nBest, nBest) >= 1e-20) {
+                const Vec3d nU = safeUnitD(nBest);
+                bool coplanar = true;
+                for (const auto& inc : incs) if (std::abs(dot(nU, inc.dir)) > 1e-12) { coplanar = false; break; }
+                if (coplanar) {
+                    const Vec3d bx = incs[0].dir;
+                    const Vec3d by = cross(nU, bx);
+                    std::vector<f64> angs;
+                    angs.reserve(incs.size());
+                    for (const auto& inc : incs) angs.push_back(std::atan2(dot(inc.dir, by), dot(inc.dir, bx)));
+                    std::sort(angs.begin(), angs.end());
+                    const f64 step = (2.0 * kPiD) / static_cast<f64>(incs.size());
+                    bool even = true;
+                    for (size_t i = 0; i < angs.size(); ++i) {
+                        const f64 diff = (i + 1 < angs.size()) ? (angs[i + 1] - angs[i]) : (angs[0] + 2.0 * kPiD - angs[i]);
+                        if (std::abs(diff - step) >= 1e-12) { even = false; break; }
+                    }
+                    if (even) return false;
+                }
+            }
         }
     }
+
+    const size_t a = incs.size();
+    if (a == 1u) {
+        const Vec3d h = incs[0].dir * incs[0].len;
+        if (incs[0].isStart) cage.segments[incs[0].segIdx].ha = h;
+        else                 cage.segments[incs[0].segIdx].hb = h;
+        return true;
+    }
+    if (a == 2u) {
+        Vec3d e = incs[0].dir - incs[1].dir;
+        if (dot(e, e) < 1e-20) e = incs[0].chord - incs[1].chord;
+        if (dot(e, e) < 1e-20) {
+            const Vec3d t = incs[0].dir;
+            const Vec3d o0 = incs[0].isStart ? cage.segments[incs[0].segIdx].hb : cage.segments[incs[0].segIdx].ha;
+            const Vec3d o1 = incs[1].isStart ? cage.segments[incs[1].segIdx].hb : cage.segments[incs[1].segIdx].ha;
+            e = o0 - o1;
+            e = e - t * dot(e, t);
+            if (dot(e, e) < 1e-20) e = orthoVecD(dot(t, t) > 0.5 ? t : Vec3d{1.0, 0.0, 0.0});
+        }
+        e = safeUnitD(e);
+        if (incs[0].isStart) cage.segments[incs[0].segIdx].ha = e * incs[0].len;
+        else                 cage.segments[incs[0].segIdx].hb = e * incs[0].len;
+        if (incs[1].isStart) cage.segments[incs[1].segIdx].ha = e * (-incs[1].len);
+        else                 cage.segments[incs[1].segIdx].hb = e * (-incs[1].len);
+        return true;
+    }
+
+    // Valence >= 3: exact HTML J() coplanar tangent-plane PCA + evenly spaced star directions!
+    Vec3d mean{0.0, 0.0, 0.0};
+    for (const auto& inc : incs) mean = mean + inc.dir * (1.0 / static_cast<f64>(a));
+    f64 cov[9] = {};
     for (const auto& inc : incs) {
-        const Vec3d d = (cage.vertices[inc.otherVert].pos - p) * (1.0 / 3.0);
-        if (inc.isStart) cage.segments[inc.segIdx].ha = d;
-        else             cage.segments[inc.segIdx].hb = d;
+        const Vec3d d = inc.dir - mean;
+        const f64 dv[3] = {d.x, d.y, d.z};
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) cov[3 * r + c] += dv[r] * dv[c] / static_cast<f64>(a);
+    }
+    f64 eigV[9] = {1,0,0, 0,1,0, 0,0,1};
+    constexpr int kPairs[3][2] = {{0,1},{0,2},{1,2}};
+    for (int iter = 0; iter < 12; ++iter) {
+        bool changed = false;
+        for (const auto& pr : kPairs) {
+            const int r = pr[0], c = pr[1];
+            const f64 o = cov[3 * r + c];
+            if (std::abs(o) <= 1e-15 * std::max(1.0, std::abs(cov[3 * r + r]) + std::abs(cov[3 * c + c]))) continue;
+            changed = true;
+            const f64 tau = (cov[3 * c + c] - cov[3 * r + r]) / (2.0 * o);
+            const f64 t   = (tau < 0.0 ? -1.0 : 1.0) / (std::abs(tau) + std::hypot(1.0, tau));
+            const f64 cs  = 1.0 / std::hypot(1.0, t);
+            const f64 sn  = t * cs;
+            cov[3 * r + r] -= t * o;
+            cov[3 * c + c] += t * o;
+            cov[3 * r + c] = cov[3 * c + r] = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                if (k != r && k != c) {
+                    const f64 vr = cov[3 * k + r], vc = cov[3 * k + c];
+                    cov[3 * k + r] = cov[3 * r + k] = cs * vr - sn * vc;
+                    cov[3 * k + c] = cov[3 * c + k] = sn * vr + cs * vc;
+                }
+                const f64 er = eigV[3 * k + r], ec = eigV[3 * k + c];
+                eigV[3 * k + r] = cs * er - sn * ec;
+                eigV[3 * k + c] = sn * er + cs * ec;
+            }
+        }
+        if (!changed) break;
+    }
+    struct Eig { f64 val; Vec3d vec; };
+    std::array<Eig, 3> eigs{{
+        {cov[0], {eigV[0], eigV[3], eigV[6]}},
+        {cov[4], {eigV[1], eigV[4], eigV[7]}},
+        {cov[8], {eigV[2], eigV[5], eigV[8]}},
+    }};
+    std::sort(eigs.begin(), eigs.end(), [](const Eig& x, const Eig& y) { return x.val < y.val; });
+    const f64 tolE = 1e-11 * std::max(1.0, eigs[2].val);
+    std::vector<Vec3d> minSpace;
+    for (const auto& e : eigs) if (e.val <= eigs[0].val + tolE) minSpace.push_back(e.vec);
+    Vec3d normal = eigs[0].vec;
+    if (minSpace.size() > 1u) {
+        auto projMin = [&](Vec3d v) -> Vec3d {
+            Vec3d out{0.0, 0.0, 0.0};
+            for (const auto& bv : minSpace) out = out + bv * dot(v, bv);
+            return out;
+        };
+        std::vector<Vec3d> cands{mean};
+        for (size_t i = 0; i < a; ++i) cands.push_back(cross(incs[i].dir, incs[(i + 1) % a].dir));
+        f64 bestL2 = 0.0;
+        for (const auto& cv : cands) {
+            const Vec3d pv = projMin(cv);
+            const f64 l2 = dot(pv, pv);
+            if (l2 > bestL2 + 1e-20) { normal = pv; bestL2 = l2; }
+        }
+        if (bestL2 < 1e-20) {
+            Vec3d seed{1.0, 0.0, 0.0};
+            for (const auto& inc : incs) if (dot(inc.dir, inc.dir) > 0.5) { seed = inc.dir; break; }
+            normal = projMin(orthoVecD(seed));
+            if (dot(normal, normal) < 1e-20) normal = minSpace[0];
+        }
+    }
+    normal = safeUnitD(normal);
+    const int domAxis = (std::abs(normal.x) >= std::abs(normal.y) && std::abs(normal.x) >= std::abs(normal.z))
+                            ? 0 : (std::abs(normal.y) >= std::abs(normal.z) ? 1 : 2);
+    if ((domAxis == 0 && normal.x < 0.0) || (domAxis == 1 && normal.y < 0.0) || (domAxis == 2 && normal.z < 0.0)) {
+        normal = normal * -1.0;
+    }
+
+    auto projPlane = [&](Vec3d v) -> Vec3d { return v - normal * dot(v, normal); };
+    Vec3d uAxis{0.0, 0.0, 0.0};
+    for (auto& inc : incs) {
+        inc.proj = projPlane(inc.dir);
+        if (dot(inc.proj, inc.proj) < 1e-20) inc.proj = projPlane(inc.chord);
+        if (dot(inc.proj, inc.proj) > dot(uAxis, uAxis) + 1e-14) uAxis = inc.proj;
+    }
+    if (dot(uAxis, uAxis) < 1e-20) uAxis = orthoVecD(normal);
+    uAxis = safeUnitD(uAxis);
+    const Vec3d vAxis = safeUnitD(cross(normal, uAxis));
+    for (auto& inc : incs) {
+        inc.px  = dot(inc.proj, uAxis);
+        inc.py  = dot(inc.proj, vAxis);
+        inc.ang = std::atan2(inc.py, inc.px);
+    }
+    std::sort(incs.begin(), incs.end(), [](const Inc& x, const Inc& y) {
+        if (x.ang != y.ang) return x.ang < y.ang;
+        if (x.segIdx != y.segIdx) return x.segIdx < y.segIdx;
+        return x.isStart < y.isStart;
+    });
+    const f64 step = (2.0 * kPiD) / static_cast<f64>(a);
+    f64 sumC = 0.0, sumS = 0.0;
+    for (size_t i = 0; i < a; ++i) {
+        const f64 ca = std::cos(static_cast<f64>(i) * step);
+        const f64 sa = std::sin(static_cast<f64>(i) * step);
+        sumC += incs[i].px * ca + incs[i].py * sa;
+        sumS += incs[i].py * ca - incs[i].px * sa;
+    }
+    const f64 baseAng = (std::hypot(sumC, sumS) > 1e-14) ? std::atan2(sumS, sumC) : incs[0].ang;
+    for (size_t i = 0; i < a; ++i) {
+        const f64 ang = baseAng + static_cast<f64>(i) * step;
+        const Vec3d hDir = uAxis * std::cos(ang) + vAxis * std::sin(ang);
+        const Vec3d h = hDir * incs[i].len;
+        if (incs[i].isStart) cage.segments[incs[i].segIdx].ha = h;
+        else                 cage.segments[incs[i].segIdx].hb = h;
     }
     return true;
 }

@@ -242,8 +242,35 @@ CellPacket prepareGregoryPacket(const SplineCageData& cage,
         const Vec3f res0 = hasA0 ? Vec3f{} : (T0 * dot(b0, T0));
         const Vec3f res3 = hasA3 ? Vec3f{} : (T3 * dot(b3, T3));
 
-        pkt.cd[2u * k + 0u] = (a1 * (2.0f * k0) + a0 * k3 + g0 * h0 + g3 * h0 + g0 * h3 + res0 * 2.0f + res3) * (1.0f / 3.0f);
-        pkt.cd[2u * k + 1u] = (a3 * k0 + a1 * (2.0f * k3) + g3 * h0 + g0 * h3 + g3 * h3 + res0 + res3 * 2.0f) * (1.0f / 3.0f);
+        f32 hm = 0.5f * (h0 + h3);
+        if (sides == 4u && h0 > 1e-7f * std::max(1.0f, ch) && h3 > 1e-7f * std::max(1.0f, ch)) {
+            const u32 opp  = (k + 2u) % 4u;
+            const u32 oppN = (opp + 1u) % 4u;
+            const Vec3f o0 = pkt.P[3u * opp], o1 = pkt.P[3u * opp + 1u], o2 = pkt.P[3u * opp + 2u], o3 = pkt.P[3u * oppN];
+            const Vec3f ch0 = o3 - p0;
+            const Vec3f ch1 = o0 - p3;
+            const Vec3f chM = bezEval(o0, o1, o2, o3, 0.5f) - bezEval(p0, p1, p2, p3, 0.5f);
+            const Vec3f gMid = safeUnit(g0 + g3);
+            if (length(gMid) > 0.5f) {
+                auto idealSpd = [](Vec3f cVec, Vec3f dir) -> f32 {
+                    const f32 Lc = length(cVec);
+                    if (Lc < 1e-12f) return 0.0f;
+                    const f32 dp = std::clamp(dot(dir, cVec) / Lc, 0.0f, 1.0f);
+                    return (2.0f * Lc) / (1.0f + dp);
+                };
+                const f32 hLin = 0.5f * (h0 + h3);
+                const f32 id0 = idealSpd(ch0, safeUnit(b0)) * (1.0f / 3.0f);
+                const f32 id1 = idealSpd(ch1, safeUnit(b3)) * (1.0f / 3.0f);
+                const f32 idM = idealSpd(chM, gMid) * (1.0f / 3.0f);
+                const f32 tau0 = (id0 > 1e-6f) ? std::clamp(length(b0) / std::max(id0, 1e-12f), 0.1f, 2.5f) : 1.0f;
+                const f32 tau1 = (id1 > 1e-6f) ? std::clamp(length(b3) / std::max(id1, 1e-12f), 0.1f, 2.5f) : 1.0f;
+                const f32 hTarget = 0.5f * (tau0 + tau1) * idM;
+                hm = std::clamp(2.0f * hTarget - hLin, 0.25f * hLin, 3.0f * std::max(h0, h3));
+            }
+        }
+
+        pkt.cd[2u * k + 0u] = (a1 * (2.0f * k0) + a0 * k3 + g0 * (2.0f * hm) + g3 * h0 + res0 * 2.0f + res3) * (1.0f / 3.0f);
+        pkt.cd[2u * k + 1u] = (a3 * k0 + a1 * (2.0f * k3) + g0 * h3 + g3 * (2.0f * hm) + res0 + res3 * 2.0f) * (1.0f / 3.0f);
     }
     return pkt;
 }
@@ -3155,6 +3182,63 @@ inline Vec3f orgLoadB3(const Vec3f cCur[4], const Vec3f cNext[4]) {
     return length(raw) > 1e-6f * std::max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
 }
 
+inline OrgEdgeCD orgEdgeCDQuad(const Vec3f cPrev[4], const Vec3f cCur[4], const Vec3f cNext[4], const Vec3f cOpp[4]) {
+    const Vec3f p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
+    const f32 ch   = std::max(1e-12f, length(p3 - p0));
+    const Vec3f a0 = p1 - p0, a1 = p2 - p1, a3 = p3 - p2;
+    const Vec3f t0Fallback = length(p2 - p0) > 1e-6f * ch ? (p2 - p0) : (p3 - p0);
+    const Vec3f t3Fallback = length(p3 - p1) > 1e-6f * ch ? (p3 - p1) : (p3 - p0);
+    const Vec3f T0 = safeUnit(length(a0) > 1e-6f * ch ? a0 : t0Fallback);
+    const Vec3f T3 = safeUnit(length(a3) > 1e-6f * ch ? a3 : t3Fallback);
+
+    const Vec3f b0 = orgLoadB0(cPrev, cCur);
+    const Vec3f b3 = orgLoadB3(cCur, cNext);
+
+    const Vec3f g0Raw = b0 - T0 * dot(b0, T0);
+    const f32   h0    = length(g0Raw);
+    const Vec3f g0    = h0 > 1e-7f * std::max(1.0f, ch) ? (g0Raw * (1.0f / std::max(h0, 1e-20f))) : Vec3f{0, 0, 0};
+    const Vec3f g3Raw = b3 - T3 * dot(b3, T3);
+    const f32   h3    = length(g3Raw);
+    const Vec3f g3    = h3 > 1e-7f * std::max(1.0f, ch) ? (g3Raw * (1.0f / std::max(h3, 1e-20f))) : Vec3f{0, 0, 0};
+
+    const f32  a0Len = length(a0), a3Len = length(a3);
+    const bool hasA0 = a0Len > 1e-6f * std::max(1.0f, ch);
+    const bool hasA3 = a3Len > 1e-6f * std::max(1.0f, ch);
+    const f32  k0    = hasA0 ? (dot(b0, T0) / std::max(a0Len, 1e-20f)) : 0.0f;
+    const f32  k3    = hasA3 ? (dot(b3, T3) / std::max(a3Len, 1e-20f)) : 0.0f;
+    const Vec3f res0 = hasA0 ? Vec3f{0, 0, 0} : (T0 * dot(b0, T0));
+    const Vec3f res3 = hasA3 ? Vec3f{0, 0, 0} : (T3 * dot(b3, T3));
+
+    const f32 hLin = 0.5f * (h0 + h3);
+    f32 hm = hLin;
+    if (h0 > 1e-7f * std::max(1.0f, ch) && h3 > 1e-7f * std::max(1.0f, ch)) {
+        const Vec3f ch0 = cOpp[3] - p0;
+        const Vec3f ch1 = cOpp[0] - p3;
+        const Vec3f chM = bezEval(cOpp[0], cOpp[1], cOpp[2], cOpp[3], 0.5f) - bezEval(p0, p1, p2, p3, 0.5f);
+        const Vec3f gMid = safeUnit(g0 + g3);
+        if (length(gMid) > 0.5f) {
+            auto idealSpd = [](Vec3f cVec, Vec3f dir) -> f32 {
+                const f32 Lc = length(cVec);
+                if (Lc < 1e-12f) return 0.0f;
+                const f32 dp = std::clamp(dot(dir, cVec) / Lc, 0.0f, 1.0f);
+                return (2.0f * Lc) / (1.0f + dp);
+            };
+            const f32 id0 = idealSpd(ch0, safeUnit(b0)) * (1.0f / 3.0f);
+            const f32 id1 = idealSpd(ch1, safeUnit(b3)) * (1.0f / 3.0f);
+            const f32 idM = idealSpd(chM, gMid) * (1.0f / 3.0f);
+            const f32 tau0 = (id0 > 1e-6f) ? std::clamp(length(b0) / std::max(id0, 1e-12f), 0.1f, 2.5f) : 1.0f;
+            const f32 tau1 = (id1 > 1e-6f) ? std::clamp(length(b3) / std::max(id1, 1e-12f), 0.1f, 2.5f) : 1.0f;
+            const f32 hTarget = 0.5f * (tau0 + tau1) * idM;
+            hm = std::clamp(2.0f * hTarget - hLin, 0.25f * hLin, 3.0f * std::max(h0, h3));
+        }
+    }
+
+    OrgEdgeCD cd{};
+    cd.d0 = (a1 * (2.0f * k0) + a0 * k3 + g0 * (2.0f * hm) + g3 * h0 + res0 * 2.0f + res3) * (1.0f / 3.0f);
+    cd.d1 = (a3 * k0 + a1 * (2.0f * k3) + g0 * h3 + g3 * (2.0f * hm) + res0 + res3 * 2.0f) * (1.0f / 3.0f);
+    return cd;
+}
+
 inline OrgEdgeCD orgEdgeCD(const Vec3f cPrev[4], const Vec3f cCur[4], const Vec3f cNext[4]) {
     const Vec3f p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
     const f32 ch   = std::max(1e-12f, length(p3 - p0));
@@ -3196,10 +3280,10 @@ SurfSample evalOrgQuadCpu(const Vec3f raw0[4], const Vec3f raw1[4], const Vec3f 
     orgShiftEdge(raw2, refP, c2);
     orgShiftEdge(raw3, refP, c3);
 
-    const OrgEdgeCD cd0 = orgEdgeCD(c3, c0, c1);
-    const OrgEdgeCD cd1 = orgEdgeCD(c0, c1, c2);
-    const OrgEdgeCD cd2 = orgEdgeCD(c1, c2, c3);
-    const OrgEdgeCD cd3 = orgEdgeCD(c2, c3, c0);
+    const OrgEdgeCD cd0 = orgEdgeCDQuad(c3, c0, c1, c2);
+    const OrgEdgeCD cd1 = orgEdgeCDQuad(c0, c1, c2, c3);
+    const OrgEdgeCD cd2 = orgEdgeCDQuad(c1, c2, c3, c0);
+    const OrgEdgeCD cd3 = orgEdgeCDQuad(c2, c3, c0, c1);
 
     const Vec3f p00 = c0[0], p10 = c0[1], p20 = c0[2];
     const Vec3f p30 = c1[0], p31 = c1[1], p32 = c1[2];

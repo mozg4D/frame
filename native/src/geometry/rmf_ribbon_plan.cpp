@@ -799,25 +799,105 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                     stitchProgressive(s3A, s3T, i3A, i3T, [du](f32 s) { return Vec2f{du, 1.0f - s}; });
                 }
             } else if (sides == 3) {
-                const u32 n = std::max({ns[0], ns[1], ns[2]});
-                std::vector<std::vector<u32>> rows(n + 1u);
-                for (u32 j = 0; j <= n; ++j) {
-                    rows[j].resize(n - j + 1u);
-                    for (u32 i = 0; i <= n - j; ++i) {
-                        const f32 w1 = static_cast<f32>(i) / static_cast<f32>(n);
-                        const f32 w2 = static_cast<f32>(j) / static_cast<f32>(n);
-                        const u8 sm = static_cast<u8>((j == 0 ? (1u << 0) : 0u) | (i + j == n ? (1u << 1) : 0u) | (i == 0 ? (1u << 2) : 0u));
-                        const u32 ef = sm != 0u ? 1u : 0u;
-                        rows[j][i] = addAlias(ci, w1, w2, {w1, w2}, ef, false, 0u, sm);
-                    }
-                }
-                for (u32 j = 0; j < n; ++j) {
-                    for (u32 i = 0; i < n - j; ++i) {
-                        emitTri(rows[j][i], rows[j][i + 1], rows[j + 1][i], flip != 0);
-                        if (i + 1 < n - j) {
-                            emitTri(rows[j][i + 1], rows[j + 1][i + 1], rows[j + 1][i], flip != 0);
+                const u32 n0 = ns[0], n1 = ns[1], n2 = ns[2];
+                if (n0 == n1 && n1 == n2) {
+                    const u32 n = n0;
+                    std::vector<std::vector<u32>> rows(n + 1u);
+                    for (u32 j = 0; j <= n; ++j) {
+                        rows[j].resize(n - j + 1u);
+                        for (u32 i = 0; i <= n - j; ++i) {
+                            const f32 w1 = static_cast<f32>(i) / static_cast<f32>(n);
+                            const f32 w2 = static_cast<f32>(j) / static_cast<f32>(n);
+                            const u8 sm = static_cast<u8>((j == 0 ? (1u << 0) : 0u) | (i + j == n ? (1u << 1) : 0u) | (i == 0 ? (1u << 2) : 0u));
+                            const u32 ef = sm != 0u ? 1u : 0u;
+                            rows[j][i] = addAlias(ci, w1, w2, {w1, w2}, ef, false, 0u, sm);
                         }
                     }
+                    for (u32 j = 0; j < n; ++j) {
+                        for (u32 i = 0; i < n - j; ++i) {
+                            emitTri(rows[j][i], rows[j][i + 1], rows[j + 1][i], flip != 0);
+                            if (i + 1 < n - j) {
+                                emitTri(rows[j][i + 1], rows[j + 1][i + 1], rows[j + 1][i], flip != 0);
+                            }
+                        }
+                    }
+                } else {
+                    const Vec2f cBary[3] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}};
+                    const u32 ca[3] = {
+                        addAlias(ci, 0.0f, 0.0f, {0.0f, 0.0f}, 1u, false, 0u, (1u << 0) | (1u << 2)),
+                        addAlias(ci, 1.0f, 0.0f, {1.0f, 0.0f}, 1u, false, 0u, (1u << 0) | (1u << 1)),
+                        addAlias(ci, 0.0f, 1.0f, {0.0f, 1.0f}, 1u, false, 0u, (1u << 1) | (1u << 2)),
+                    };
+                    std::array<std::vector<u32>, 3> prevA;
+                    std::array<std::vector<f32>, 3> prevT;
+                    for (u32 k = 0; k < 3u; ++k) {
+                        const u32 nk = (k + 1u) % 3u;
+                        const u32 cnt = ns[k];
+                        prevA[k].push_back(ca[k]);
+                        prevT[k].push_back(0.0f);
+                        for (u32 j = 1u; j < cnt; ++j) {
+                            const f32 f = static_cast<f32>(j) / static_cast<f32>(cnt);
+                            const f32 w1 = cBary[k].x + (cBary[nk].x - cBary[k].x) * f;
+                            const f32 w2 = cBary[k].y + (cBary[nk].y - cBary[k].y) * f;
+                            prevA[k].push_back(addAlias(ci, w1, w2, {w1, w2}, 1u, false, 0u, static_cast<u8>(1u << k)));
+                            prevT[k].push_back(f);
+                        }
+                        prevA[k].push_back(ca[nk]);
+                        prevT[k].push_back(1.0f);
+                    }
+                    std::vector<std::array<u32, 3>> schedule;
+                    std::array<u32, 3> cur{n0, n1, n2};
+                    while (schedule.size() < 16u) {
+                        const u32 hi = std::max({cur[0], cur[1], cur[2]});
+                        const u32 lo = std::min({cur[0], cur[1], cur[2]});
+                        if (hi <= 1u) break;
+                        const u32 mid = std::max(lo, (hi + 1u) / 2u);
+                        std::array<u32, 3> nxt{};
+                        for (u32 k = 0; k < 3u; ++k) {
+                            nxt[k] = (hi == lo) ? std::max<u32>(1u, (cur[k] + 1u) / 2u)
+                                                : (cur[k] > mid ? std::max(mid, (cur[k] + 1u) / 2u) : std::min(mid, cur[k] * 2u));
+                        }
+                        if (nxt == cur) break;
+                        cur = nxt;
+                        schedule.push_back(cur);
+                        if (cur[0] == 1u && cur[1] == 1u && cur[2] == 1u) break;
+                    }
+                    const u32 R = static_cast<u32>(schedule.size()) + 1u;
+                    for (u32 r = 1u; r <= schedule.size(); ++r) {
+                        const f32 sc = static_cast<f32>(R - r) / static_cast<f32>(R);
+                        const auto& rc = schedule[r - 1u];
+                        Vec2f pC[3];
+                        u32 ra[3];
+                        for (u32 k = 0; k < 3u; ++k) {
+                            pC[k] = {1.0f / 3.0f + (cBary[k].x - 1.0f / 3.0f) * sc,
+                                     1.0f / 3.0f + (cBary[k].y - 1.0f / 3.0f) * sc};
+                            ra[k] = addAlias(ci, pC[k].x, pC[k].y, pC[k], 0u);
+                        }
+                        std::array<std::vector<u32>, 3> nextA;
+                        std::array<std::vector<f32>, 3> nextT;
+                        for (u32 k = 0; k < 3u; ++k) {
+                            const u32 nk = (k + 1u) % 3u;
+                            const u32 cnt = rc[k];
+                            nextA[k].push_back(ra[k]);
+                            nextT[k].push_back(0.0f);
+                            for (u32 j = 1u; j < cnt; ++j) {
+                                const f32 f = static_cast<f32>(j) / static_cast<f32>(cnt);
+                                const f32 w1 = pC[k].x + (pC[nk].x - pC[k].x) * f;
+                                const f32 w2 = pC[k].y + (pC[nk].y - pC[k].y) * f;
+                                nextA[k].push_back(addAlias(ci, w1, w2, {w1, w2}, 0u));
+                                nextT[k].push_back(f);
+                            }
+                            nextA[k].push_back(ra[nk]);
+                            nextT[k].push_back(1.0f);
+                            stitchStrip(prevA[k], prevT[k], nextA[k], nextT[k], flip != 0);
+                        }
+                        prevA = std::move(nextA);
+                        prevT = std::move(nextT);
+                    }
+                    const u32 vc = addAlias(ci, 1.0f / 3.0f, 1.0f / 3.0f, {1.0f / 3.0f, 1.0f / 3.0f}, 0u);
+                    const std::vector<u32> cArr{vc};
+                    const std::vector<f32> cT{0.5f};
+                    for (u32 k = 0; k < 3u; ++k) stitchStrip(prevA[k], prevT[k], cArr, cT, flip != 0);
                 }
             } else if (sides == 2) {
                 const u32 nu = std::max({ns[0], ns[1], 2u});
@@ -844,44 +924,122 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                 }
                 for (u32 j = 0; j < nv; ++j) emitTri(cols.back()[j], aEnd, cols.back()[j + 1], flip != 0);
             } else if (sides == 5) {
-                const u32 n = std::max({ns[0], ns[1], ns[2], ns[3], ns[4], 2u});
+                const bool uniformPent = (ns[0] == ns[1] && ns[1] == ns[2] && ns[2] == ns[3] && ns[3] == ns[4]);
                 const u32 centerAlias = addAlias(ci, 0.0f, 0.0f, {0.5f, 0.5f}, 0u);
-                std::vector<std::vector<u32>> rings(n + 1u);
-                rings[0] = {centerAlias};
-                for (u32 r = 1; r <= n; ++r) {
-                    const f32 rf = static_cast<f32>(r) / static_cast<f32>(n);
-                    rings[r].reserve(5u * r);
-                    for (u32 side = 0; side < 5u; ++side) {
-                        const u32 next = (side + 1u) % 5u;
-                        const u32 prev = (side + 4u) % 5u;
-                        for (u32 k = 0; k < r; ++k) {
-                            const f32 t = static_cast<f32>(k) / static_cast<f32>(r);
-                            const f32 px = rf * (kPentVx[side] * (1.0f - t) + kPentVx[next] * t);
-                            const f32 py = rf * (kPentVy[side] * (1.0f - t) + kPentVy[next] * t);
-                            const Vec2f uv{0.5f + 0.45f * px, 0.5f + 0.45f * py};
-                            const u8 sm = (r == n)
-                                              ? static_cast<u8>((1u << side) | (k == 0 ? (1u << prev) : 0u))
-                                              : 0u;
-                            rings[r].push_back(addAlias(ci, px, py, uv, r == n ? 1u : 0u, false, 0u, sm));
-                        }
-                    }
-                }
-                for (u32 s = 0; s < 5u; ++s) emitTri(centerAlias, rings[1][s], rings[1][(s + 1u) % 5u], flip != 0);
-                for (u32 r = 2; r <= n; ++r) {
-                    const u32 prevTotal = 5u * (r - 1u);
-                    const u32 curTotal  = 5u * r;
-                    for (u32 side = 0; side < 5u; ++side) {
-                        for (u32 k = 0; k < r; ++k) {
-                            const u32 o0 = rings[r][(side * r + k) % curTotal];
-                            const u32 o1 = rings[r][(side * r + k + 1u) % curTotal];
-                            const u32 i0 = rings[r - 1][(side * (r - 1u) + std::min(k, r - 1u)) % prevTotal];
-                            emitTri(i0, o0, o1, flip != 0);
-                            if (k + 1u < r) {
-                                const u32 i1 = rings[r - 1][(side * (r - 1u) + k + 1u) % prevTotal];
-                                emitTri(i0, o1, i1, flip != 0);
+                if (uniformPent) {
+                    const u32 n = std::max<u32>(ns[0], 1u);
+                    std::vector<std::vector<u32>> rings(n + 1u);
+                    rings[0] = {centerAlias};
+                    for (u32 r = 1; r <= n; ++r) {
+                        const f32 rf = static_cast<f32>(r) / static_cast<f32>(n);
+                        rings[r].reserve(5u * r);
+                        for (u32 side = 0; side < 5u; ++side) {
+                            const u32 next = (side + 1u) % 5u;
+                            const u32 prev = (side + 4u) % 5u;
+                            for (u32 k = 0; k < r; ++k) {
+                                const f32 t = static_cast<f32>(k) / static_cast<f32>(r);
+                                const f32 px = rf * (kPentVx[side] * (1.0f - t) + kPentVx[next] * t);
+                                const f32 py = rf * (kPentVy[side] * (1.0f - t) + kPentVy[next] * t);
+                                const Vec2f uv{0.5f + 0.45f * px, 0.5f + 0.45f * py};
+                                const u8 sm = (r == n)
+                                                  ? static_cast<u8>((1u << side) | (k == 0 ? (1u << prev) : 0u))
+                                                  : 0u;
+                                rings[r].push_back(addAlias(ci, px, py, uv, r == n ? 1u : 0u, false, 0u, sm));
                             }
                         }
                     }
+                    for (u32 s = 0; s < 5u; ++s) emitTri(centerAlias, rings[1][s], rings[1][(s + 1u) % 5u], flip != 0);
+                    for (u32 r = 2; r <= n; ++r) {
+                        const u32 prevTotal = 5u * (r - 1u);
+                        const u32 curTotal  = 5u * r;
+                        for (u32 side = 0; side < 5u; ++side) {
+                            for (u32 k = 0; k < r; ++k) {
+                                const u32 o0 = rings[r][(side * r + k) % curTotal];
+                                const u32 o1 = rings[r][(side * r + k + 1u) % curTotal];
+                                const u32 i0 = rings[r - 1][(side * (r - 1u) + std::min(k, r - 1u)) % prevTotal];
+                                emitTri(i0, o0, o1, flip != 0);
+                                if (k + 1u < r) {
+                                    const u32 i1 = rings[r - 1][(side * (r - 1u) + k + 1u) % prevTotal];
+                                    emitTri(i0, o1, i1, flip != 0);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Progressive <=2:1 per-side concentric rings from perimeter inward (exact parity with index.html!)
+                    u32 ca[5];
+                    for (u32 k = 0; k < 5u; ++k) {
+                        const u32 prev = (k + 4u) % 5u;
+                        const u8 sm = static_cast<u8>((1u << k) | (1u << prev));
+                        ca[k] = addAlias(ci, kPentVx[k], kPentVy[k], {0.5f + 0.45f * kPentVx[k], 0.5f + 0.45f * kPentVy[k]}, 1u, false, 0u, sm);
+                    }
+                    std::array<std::vector<u32>, 5> prevA;
+                    std::array<std::vector<f32>, 5> prevT;
+                    for (u32 k = 0; k < 5u; ++k) {
+                        const u32 nk = (k + 1u) % 5u;
+                        const u32 cnt = std::max<u32>(1u, ns[k]);
+                        prevA[k].push_back(ca[k]);
+                        prevT[k].push_back(0.0f);
+                        for (u32 j = 1u; j < cnt; ++j) {
+                            const f32 f = static_cast<f32>(j) / static_cast<f32>(cnt);
+                            const f32 px = kPentVx[k] + (kPentVx[nk] - kPentVx[k]) * f;
+                            const f32 py = kPentVy[k] + (kPentVy[nk] - kPentVy[k]) * f;
+                            prevA[k].push_back(addAlias(ci, px, py, {0.5f + 0.45f * px, 0.5f + 0.45f * py}, 1u, false, 0u, static_cast<u8>(1u << k)));
+                            prevT[k].push_back(f);
+                        }
+                        prevA[k].push_back(ca[nk]);
+                        prevT[k].push_back(1.0f);
+                    }
+                    std::vector<std::array<u32, 5>> schedule;
+                    std::array<u32, 5> cur{ns[0], ns[1], ns[2], ns[3], ns[4]};
+                    while (schedule.size() < 16u) {
+                        const u32 hi = std::max({cur[0], cur[1], cur[2], cur[3], cur[4]});
+                        const u32 lo = std::min({cur[0], cur[1], cur[2], cur[3], cur[4]});
+                        if (hi <= 1u) break;
+                        const u32 mid = std::max(lo, (hi + 1u) / 2u);
+                        std::array<u32, 5> nxt{};
+                        for (u32 k = 0; k < 5u; ++k) {
+                            nxt[k] = (hi == lo) ? std::max<u32>(1u, (cur[k] + 1u) / 2u)
+                                                : (cur[k] > mid ? std::max(mid, (cur[k] + 1u) / 2u) : std::min(mid, cur[k] * 2u));
+                        }
+                        if (nxt == cur) break;
+                        cur = nxt;
+                        schedule.push_back(cur);
+                        if (cur[0] == 1u && cur[1] == 1u && cur[2] == 1u && cur[3] == 1u && cur[4] == 1u) break;
+                    }
+                    const u32 R = static_cast<u32>(schedule.size()) + 1u;
+                    for (u32 r = 1u; r <= schedule.size(); ++r) {
+                        const f32 sc = static_cast<f32>(R - r) / static_cast<f32>(R);
+                        const auto& rc = schedule[r - 1u];
+                        u32 ra[5];
+                        for (u32 k = 0; k < 5u; ++k) {
+                            const f32 px = sc * kPentVx[k], py = sc * kPentVy[k];
+                            ra[k] = addAlias(ci, px, py, {0.5f + 0.45f * px, 0.5f + 0.45f * py}, 0u);
+                        }
+                        std::array<std::vector<u32>, 5> nextA;
+                        std::array<std::vector<f32>, 5> nextT;
+                        for (u32 k = 0; k < 5u; ++k) {
+                            const u32 nk = (k + 1u) % 5u;
+                            const u32 cnt = rc[k];
+                            nextA[k].push_back(ra[k]);
+                            nextT[k].push_back(0.0f);
+                            for (u32 j = 1u; j < cnt; ++j) {
+                                const f32 f = static_cast<f32>(j) / static_cast<f32>(cnt);
+                                const f32 px = sc * (kPentVx[k] + (kPentVx[nk] - kPentVx[k]) * f);
+                                const f32 py = sc * (kPentVy[k] + (kPentVy[nk] - kPentVy[k]) * f);
+                                nextA[k].push_back(addAlias(ci, px, py, {0.5f + 0.45f * px, 0.5f + 0.45f * py}, 0u));
+                                nextT[k].push_back(f);
+                            }
+                            nextA[k].push_back(ra[nk]);
+                            nextT[k].push_back(1.0f);
+                            stitchStrip(prevA[k], prevT[k], nextA[k], nextT[k], flip != 0);
+                        }
+                        prevA = std::move(nextA);
+                        prevT = std::move(nextT);
+                    }
+                    const std::vector<u32> cArr{centerAlias};
+                    const std::vector<f32> cT{0.5f};
+                    for (u32 k = 0; k < 5u; ++k) stitchStrip(prevA[k], prevT[k], cArr, cT, flip != 0);
                 }
             }
         } else {
