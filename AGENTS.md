@@ -1,5 +1,7 @@
 # Frame
 
+> **Active optimization roadmap:** When the user writes `продолжай с оптимизацией` (or `continue optimization`), read `OPTIMIZATION_PLAN.md` first and execute **only** the next unchecked `[ ]` wave following its protocol.
+
 ## Development
 
 - Core runtime and embedded worker/popup factories live in `index.html`; follow actual embedded script boundaries when moving code. Plugins own runtime under `plugins/<id>/`. Use native WebGPU/WGSL; no Three.js, WebGL, CDN runtime or parallel scene/editor.
