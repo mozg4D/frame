@@ -1,8 +1,5 @@
 # JS and native regression testing
 
-See [NATIVE_TEST_RESULTS.md](NATIVE_TEST_RESULTS.md) for the initial measured
-results, active failures, scope limitations, and evidence snapshot identities.
-
 Frame has three execution environments: the browser application, the portable
 C++ core, and the Windows/DX12 application. The test entry points keep their
 results separate. A portable CPU pass does not qualify desktop input, GPU shaders,
