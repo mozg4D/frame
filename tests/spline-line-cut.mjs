@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),K=Function('return ('+html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/)[1]+')')()();
-const start=html.indexOf('function frameSplineLineCut('),end=html.indexOf('\nwindow.FrameSpline=',start),cut=Function(html.slice(start,end)+';return frameSplineLineCut;')();
+import {extractFunction,extractScript} from './source-extract.mjs';
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),K=Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
+const cut=Function(extractFunction(html,'frameSplineLineCut')+';return frameSplineLineCut;')();
 const projection={frame:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],cx:0,cy:0,pixels:1,ortho:true,near:.01,far:100};
 const loop=(data,points)=>{const q=K.addSplineSequence(data,true),v=points.map(p=>K.addSplineVertex(data,p));return v.map((a,i)=>K.addSplineSegment(data,q,a,v[(i+1)%v.length]));};
 const square=()=>{const d=K.createSplineData();loop(d,[[-50,-50,0],[50,-50,0],[50,50,0],[-50,50,0]]);return d;},cells=d=>K.buildSplineSurface.resolve(d).fills;

@@ -11,17 +11,10 @@ import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {H} from './hash-codec-fixture.mjs';
+import {extractBetween,hasCode} from './source-extract.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const f32 = Math.fround;
-
-function extractBetween(src, startAnchor, endAnchor) {
-  const a = src.indexOf(startAnchor);
-  assert.ok(a >= 0, 'Missing anchor: ' + startAnchor);
-  const b = src.indexOf(endAnchor, a + startAnchor.length);
-  assert.ok(b > a, 'Missing end anchor: ' + endAnchor);
-  return src.slice(a, b);
-}
 
 export async function webSyncContractChecks(options = {}) {
   const html = await readFile(join(root, 'index.html'), 'utf8');
@@ -41,19 +34,19 @@ export async function webSyncContractChecks(options = {}) {
   // 1. SYNC-002 & SYNC-005: Modeling Viewport Floating Origin Sector (128 m)
   // ---------------------------------------------------------------------------
   await check('Modeling Viewport Floating Origin Sector rebases at 128m with sub-0.015mm precision at 10km', () => {
-    assert.ok(html.includes('const FLOATING_ORIGIN_REBASE_RADIUS=128000;'));
-    assert.ok(html.includes('fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f'));
-    assert.ok(html.includes('canvas.dataset.floatingOrigin=JSON.stringify('));
-    assert.ok(html.includes('floatingOrigin:{origin:scene?.center'));
+    assert.ok(hasCode(html, 'const FLOATING_ORIGIN_REBASE_RADIUS=128000;'));
+    assert.ok(hasCode(html, 'fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f'));
+    assert.ok(hasCode(html, 'canvas.dataset.floatingOrigin=JSON.stringify('));
+    assert.ok(hasCode(html, 'floatingOrigin:{origin:scene?.center'));
 
     // Build an isolated VM harness executing the actual index.html functions
-    const fmSrc = extractBetween(html, '    const FM=(()=>{', '    const CAMERA_RELATIVE_WGSL=');
-    const poseSrc = extractBetween(html, '    const POSE_WGSL=', '    let preserveSelectionTags=');
-    const writePoseSrc = extractBetween(html, '    function writePoseUniform(', '    function localMeshBox(');
-    const rotSrc = extractBetween(html, '    function rotatePoint(', '    function projectOrbitPoint(');
-    const invSrc = extractBetween(html, '    function inverseView(', '    function matrixForDrag(');
-    const camFrameSrc = extractBetween(html, '    function cameraFrame(', '    function cameraRay(');
-    const camUniSrc = extractBetween(html, '    function cameraUniform(', '    function orthoGridData(');
+    const fmSrc = extractBetween(html, 'const FM=(()=>{', 'const CAMERA_RELATIVE_WGSL=');
+    const poseSrc = extractBetween(html, 'const POSE_WGSL=', 'let preserveSelectionTags=');
+    const writePoseSrc = extractBetween(html, 'function writePoseUniform(', 'function localMeshBox(');
+    const rotSrc = extractBetween(html, 'function rotatePoint(', 'function projectOrbitPoint(');
+    const invSrc = extractBetween(html, 'function inverseView(', 'function matrixForDrag(');
+    const camFrameSrc = extractBetween(html, 'function cameraFrame(', 'function cameraRay(');
+    const camUniSrc = extractBetween(html, 'function cameraUniform(', 'function orthoGridData(');
 
     let writes = 0;
     const ctx = {
@@ -166,12 +159,12 @@ export async function webSyncContractChecks(options = {}) {
   // 2. SYNC-002 & SYNC-005: FramePathTracer Floating Origin Sector
   // ---------------------------------------------------------------------------
   await check('FramePathTracer Floating Origin Sector preserves exact Float64 relative inverse at 10km', () => {
-    assert.ok(html.includes('this.rebaseRadius = 128000;'));
-    assert.ok(html.includes('syncFloatingOrigin(camPosWorld)'));
-    assert.ok(html.includes('const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);'));
+    assert.ok(hasCode(html, 'this.rebaseRadius = 128000;'));
+    assert.ok(hasCode(html, 'syncFloatingOrigin(camPosWorld)'));
+    assert.ok(hasCode(html, 'const itx = -(inv[0] * tx + inv[4] * ty + inv[8] * tz);'));
 
     // Verify Float64 relative inverse math directly at 10 km with rotation + nonuniform scale
-    const fmSrc = extractBetween(html, '    const FM=(()=>{', '    const CAMERA_RELATIVE_WGSL=');
+    const fmSrc = extractBetween(html, 'const FM=(()=>{', 'const CAMERA_RELATIVE_WGSL=');
     const ctx = {};
     vm.createContext(ctx);
     vm.runInContext(fmSrc + '\nthis.FM = FM;', ctx);

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {launch,ready} from '../tools/browser.mjs';
+import {extractFunction,extractStatement} from './source-extract.mjs';
 
 const source=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const plants=new Function(source.slice(source.indexOf('const FramePlants='),source.indexOf('const definitions = {'))+'return FramePlants;')();
-const classify=new Function(source.slice(source.indexOf('function polygonCreaseData('),source.indexOf('function prepareBooleanRender('))+'return polygonCreaseData;')();
+const plants=new Function(extractStatement(source,'const FramePlants=')+'\nreturn FramePlants;')();
+const classify=new Function(extractFunction(source,'polygonCreaseData')+'\nreturn polygonCreaseData;')();
 function* foliageCards(raw){
   for(let i=raw.ranges[0].count*3;i<raw.indices.length;){
     const root=raw.indices[i];let last=root,end=i;

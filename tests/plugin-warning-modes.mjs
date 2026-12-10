@@ -1,10 +1,11 @@
 import {readFile} from 'node:fs/promises';
+import {extractBetween} from './source-extract.mjs';
 // Exercise shared bridge pixels and native GPU submissions, without a mock renderer.
 export async function pluginWarningModeChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),red=c=>c[0]>70&&c[0]-c[1]>40&&c[0]-c[2]>40;
  const check=(name,pass,detail)=>{checks.push({name:'Plugin warning modes: '+name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{
-  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),factory=Function(html.slice(html.indexOf('  function pluginHelperDescriptor('),html.indexOf('  function use(entry)'))+';return pluginViewportDescriptor;')(),base={bounds:{min:[0,0,0],max:[1,1,1]},lines:new Float32Array(),color:[1,1,1,1],selectedColor:[1,1,1,1],settings:()=>[0,0,0,0],shader:'discard'};
+  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),factory=Function(extractBetween(html,'function pluginHelperDescriptor(','function use(entry)')+';return pluginViewportDescriptor;')(),base={bounds:{min:[0,0,0],max:[1,1,1]},lines:new Float32Array(),color:[1,1,1,1],selectedColor:[1,1,1,1],settings:()=>[0,0,0,0],shader:'discard'};
   check('callback kind defaults to solid',factory(base,[]).renderKind==='solid');for(const renderKind of ['solid','overlay','helper'])check('accepts callback kind '+renderKind,factory({...base,renderKind},[]).renderKind===renderKind);for(const renderKind of ['wireframe',null,true,1,[]]){let rejected=false;try{factory({...base,renderKind},[]);}catch{rejected=true;}check('rejects invalid callback kind '+JSON.stringify(renderKind),rejected);}
   const old=await call('scene.inspect');if(old.objects.length)await call('scene.delete',{ids:old.objects.filter(n=>!n.parent).map(n=>n.hash)});
   const printer=await call('plugins.create',{plugin:'3d-printer'}),cube=await call('scene.create',{type:'cube'});

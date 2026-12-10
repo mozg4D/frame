@@ -8,6 +8,16 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {textureHistoryFixture} from './texture-history-fixture.mjs';
+import {
+  extractBetween,
+  extractEntry,
+  extractFunction,
+  extractScript,
+  extractStatement,
+  extractValue,
+  findCode,
+  hasCode,
+} from './source-extract.mjs';
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const agents = await readFile(new URL('../AGENTS.md', import.meta.url), 'utf8');
@@ -24,21 +34,13 @@ function section(name, register) {
   register();
 }
 function take(start, end, source = html) {
-  const a = source.indexOf(start), b = source.indexOf(end, a + start.length);
-  assert.ok(a >= 0 && b > a, `Source boundary missing: ${start} -> ${end}`);
-  return source.slice(a, b);
+  return extractBetween(source, start, end);
 }
 function line(start, source = html) {
-  const a = source.indexOf(start), b = source.indexOf('\n', a);
-  assert.ok(a >= 0 && b > a, `Source line missing: ${start}`);
-  return source.slice(a, b) + '\n';
+  return extractStatement(source, start) + '\n';
 }
 function script(id) {
-  const tag = new RegExp(`<script\\b[^>]*\\bid="${id}"[^>]*>`).exec(html);
-  assert.ok(tag, `Embedded script missing: ${id}`);
-  const a = tag.index + tag[0].length, b = html.indexOf('</script>', a);
-  assert.ok(b > a, `Embedded script end missing: ${id}`);
-  return html.slice(a, b);
+  return extractScript(html, id);
 }
 function load(code, globals = {}) {
   const context = vm.createContext({console, performance, TextEncoder, TextDecoder,
@@ -196,7 +198,7 @@ function numericChecks() {
     for (const value of [NaN, Infinity, -Infinity]) assert.equal(format(value), '');
   });
   check('HUD tolerance uses one revolution/selection size and converts every display unit', () => {
-    const source = take("\nfor(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){", '\n\nfunction refreshTabActions');
+    const source = extractStatement(html, "for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){$(id).ariaLabel=");
     for (let unit = 0; unit < units.length; unit++) {
       const fields = {}, state = {position: [2e-13, 0, 0], size: [1200, 2400, 1e-6], rotation: [2e-13, 0, 90]};
       load(numbers + source, {window: {frameEngine: {transformState: state}},
@@ -238,8 +240,8 @@ function numericChecks() {
     assert.equal(live.value(), 12); assert.equal(live.input.value, '12');
   });
   check('Cloner/Tree binding is deferred, and composition never applies a partial value', () => {
-    assert.ok(line("for(const input of all('input:not([data-textfield]):not([data-plugin-number])',content))")
-      .includes("deferText:!tag&&['cloner','tree'].includes(n.type)"));
+    assert.ok(hasCode(line("for(const input of all('input:not([data-textfield]):not([data-plugin-number])',content))"),
+      "deferText:!tag&&['cloner','tree'].includes(n.type)"));
     for (const finish of ['Enter', 'blur']) {
       const x = binding(7, {deferText: true});
       x.input.focus(); x.type('2+3'); assert.equal(x.value(), 7);
@@ -315,9 +317,9 @@ function numericChecks() {
   bug('W3C-N4', 'Finite typed length cannot overflow canonical value during unit conversion', () => {
     // Include the actual primitive descriptor and parameter mutation gate: some
     // built-ins have no fieldOptions, so this is not just a permissive fake setter.
-    const gate = load(line('const approximation =') + '\nconst definitions={\n' + line('  gear:') + '\n};\n' +
+    const gate = load(line('const approximation =') + '\nconst definitions={\n' + extractEntry(html, 'gear:') + '\n};\n' +
       line('function owner(n){') + '\nconst FramePlugins={owner};\n' +
-      take('const FrameParameters=(()=>{', '\nconst FrameFields=(()=>{') +
+      take('const FrameParameters=(()=>{', 'const FrameFields=(()=>{') +
       line('function parameterPatch(n,changes={})'), {
       types: new Map(), FrameAuthorData: {error: message => { throw Error(message); }}
     });
@@ -695,7 +697,7 @@ function affineChecks() {
     Object.assign(f.context, {gizmoSession: gesture, gizmoRAF: 0, pivotKey: null,
       quantize: true, snapping: false, captureCamera: () => [], restoreCamera() {},
       pointerWorld: () => [3.1, 4, 5], quantStepForView: () => 1,
-      pathTracerPreemptForInput() {}, deferHoverMaps() {},
+      pathTracerPreemptForInput() {}, deferHoverMaps() {}, releaseSnapTargets() {}, renderer: null,
       releaseEvent: {pointerId: 1, clientX: 8, clientY: 0}, gesture});
     run(f.context, take('    function constrainMove(', '    function gizmoPointerDown(') +
       take('    async function completeGizmo(', '    function bindViewGizmo('));
@@ -751,15 +753,16 @@ function affineChecks() {
     assert.ok(restored.length > 0); assert.ok(restored.every(camera => JSON.stringify(camera) === JSON.stringify(saved)));
   });
   check('Surface/cage publication freezes ancestors before replacing their geometry', () => {
-    for (const [start, end, publication] of [
-      ['    async function installSplineSurface(', '\n    function ', 'uploadAndCompute('],
-      ['    async function installFastPatch(', '\n    function ', 'compileFastPatchTopology('],
-      ['    async function setSplineDisplay(', '\n    function ', 'splineDisplays']
+    for (const [name, publication] of [
+      ['installSplineSurface', 'uploadAndCompute('],
+      ['installFastPatch', 'compileFastPatchTopology('],
+      ['setSplineDisplay', 'splineDisplays']
     ]) {
-      const body = take(start, end);
-      assert.ok(body.includes('freezeAncestorPivots('), `${start} freezes ancestor pivots`);
-      const publish = body.indexOf(publication, body.indexOf('{'));
-      assert.ok(publish < 0 || body.indexOf('freezeAncestorPivots(') < publish, `${start} freezes before publication`);
+      const body = extractFunction(html, name);
+      assert.ok(hasCode(body, 'freezeAncestorPivots('), `${name} freezes ancestor pivots`);
+      const publish = findCode(body, publication, body.indexOf('{'));
+      const freeze = findCode(body, 'freezeAncestorPivots(');
+      assert.ok(!publish || (freeze && freeze.start < publish.start), `${name} freezes before publication`);
     }
   });
   // END AFFINE CHECKS
@@ -768,7 +771,7 @@ function affineChecks() {
 function historyChecks() {
   // BEGIN HISTORY CHECKS
   const MiB = 1024 * 1024;
-  const budgetExpression = /RAM_UNDO_LIMIT=([^,;]+)/.exec(line("    const handles=$('frame-engine-handles')"))?.[1];
+  const budgetExpression = extractValue(html, 'RAM_UNDO_LIMIT=');
   assert.ok(budgetExpression, 'History budget declaration exists');
   const budget = vm.runInNewContext(budgetExpression);
   const no = () => {};
@@ -794,7 +797,7 @@ function historyChecks() {
       line('window.frameHistorySequence=') + line('function frameTrimUIUndo(){') +
       line('    function releaseMetadataAction(') + line('    function trimMetadataHistory(') +
       line('    function releaseRedo(') + line('    function reserveUIUndo('));
-    const note = take('noteUIUndo:', ',uiFrames:').slice('noteUIUndo:'.length);
+    const note = extractValue(html, 'noteUIUndo:');
     run(e, 'window.frameEngine.noteUIUndo=' + note + ';window.frameEngine.reserveUIUndo=reserveUIUndo;');
     return e;
   }
@@ -1192,16 +1195,16 @@ function historyChecks() {
     }
   });
   check('Static history wiring uses shared admission and in-memory typed snapshots without disk archives', () => {
-    const api = take('    const api={publishPluginMesh', "      pluginHistoryRecords:");
-    assert.ok(api.includes('undoEdit:()=>requestHistory(true)'));
-    assert.ok(take("pluginHistoryRecords:", "      pluginProject:").includes('releaseMetadataAction'));
-    const memory = take('    async function archiveRedoRecord(', '    function restoreRecord(');
+    const api = take('const api={publishPluginMesh', 'pluginHistoryRecords:');
+    assert.ok(hasCode(api, 'undoEdit:()=>requestHistory(true)'));
+    assert.ok(take('pluginHistoryRecords:', 'pluginProject:').includes('releaseMetadataAction'));
+    const memory = take('async function archiveRedoRecord(', 'function restoreRecord(');
     assert.doesNotMatch(memory, /indexedDB|localStorage|showSaveFilePicker|FileSystem|writeFile/);
     assert.ok(memory.includes('undoReservedBytes'));
-    const copy = take('    async function undoObjectCopy(', '    let capturingRedo=');
-    assert.equal((copy.match(/restoreFrames\([^;]+,true,true\)/g) || []).length, 3);
-    assert.ok(copy.includes('restoreStructure(action.before.objects,action.before.selection,true)'));
-    assert.ok(copy.includes('restoreStructure(action.after.objects,action.after.selection,true)'));
+    const copy = take('async function undoObjectCopy(', 'let capturingRedo=');
+    assert.equal((copy.match(/restoreFrames\s*\([^;]+,\s*true\s*,\s*true\s*\)/g) || []).length, 3);
+    assert.ok(hasCode(copy, 'restoreStructure(action.before.objects,action.before.selection,true)'));
+    assert.ok(hasCode(copy, 'restoreStructure(action.after.objects,action.after.selection,true)'));
   });
   // END HISTORY CHECKS
 }
@@ -1229,9 +1232,9 @@ function gestureRenderChecks() {
         assert.equal(buttons.get('btnSnap').ariaPressed, String(c.snapping));
       }
     }
-    const api = line("      register('view.set'");
-    assert.match(api, /snap:bool,quantize:bool/);
-    assert.match(api, /setTransformOptions\(a\)/);
+    const api = line("register('view.set'");
+    assert.ok(hasCode(api, 'snap:bool,quantize:bool'));
+    assert.ok(hasCode(api, 'setTransformOptions(a)'));
   });
 
   check('Gizmo triangle picking clips to its view and resolves authored reverse draw order', () => {
@@ -1302,10 +1305,10 @@ function gestureRenderChecks() {
     delete f.data.freeHandles.a; assert.equal(f.single(), true);
     f.c.selectionScope = 'objects'; assert.equal(f.single(), false);
     const draw = nativeFunction('drawGizmo', 'pointerWorld');
-    assert.equal((draw.match(/const singleControl=singleSelectedControl\(\)/g) || []).length, 1);
-    assert.match(draw, /pivotEditing&&part\.startsWith\('scale'\)/);
-    assert.match(draw, /singleControl&&\(part\.startsWith\('scale'\)/);
-    assert.match(draw, /signsPerView\?\.get\(i\)/);
+    assert.equal((draw.match(/const\s+singleControl\s*=\s*singleSelectedControl\s*\(\s*\)/g) || []).length, 1);
+    assert.ok(hasCode(draw, "pivotEditing&&part.startsWith('scale')"));
+    assert.ok(hasCode(draw, "singleControl&&(part.startsWith('scale')"));
+    assert.ok(hasCode(draw, 'signsPerView?.get(i)'));
   });
   bug('W3C-G2', 'Two distinct tiny selected vertices must not be classified as a lone hard vertex', () => {
     const f = controlFixture();
@@ -1406,6 +1409,7 @@ function gestureRenderChecks() {
       preview() {}, request() {}, refresh() {}, finishTopology() {}, checkpoint() {},
       FrameMorph: {afterEdit() {}, tagOf: () => null}, window: {frameEngine: {}},
       gizmoRAF: 0, pivotKey: null, componentPivot: null, notifyTransformUI() {}, deferHoverMaps() {},
+      releaseSnapTargets() {}, renderer: null,
     });
     c.K = () => c.kernel;
     const k = c.kernel, data = k.createSplineData(), q = k.addSplineSequence(data), r = k.addSplineSequence(data);
@@ -1486,13 +1490,13 @@ function gestureRenderChecks() {
     assert.equal(state.pending.size, 0);
   });
   check('Plain surface wire uses fragment reciprocal W, physical derivatives and no cage-mask reads', () => {
-    const plainRead = line('          fn surfaceWireEdges('), shader = take('          fn polygonWireLayer(', '          struct WireSurfaceOutput');
+    const plainRead = take('fn surfaceWireEdges(', 'fn polygonWireLayer('), shader = take('fn polygonWireLayer(', 'struct WireSurfaceOutput');
     assert.ok(plainRead.indexOf('if(plainSurfaceWire){return 0u;}') < plainRead.indexOf('splineWireEdges['));
     assert.match(shader, /screen=bary\*reciprocalW/); assert.match(shader, /dpdx\(screen\)/); assert.match(shader, /dpdy\(screen\)/);
-    assert.match(line('          @fragment fn wireSurfaceFS('), /input\.triangleID,fragmentSurfacePlane\(input\.viewPosition\)/);
-    assert.match(line('    function classifiedSurfaceWire('), /mesh\.parts\.some/);
-    const lines = take('    function drawNativeSurfaceLines(', '    // Only the edited meshes change');
-    assert.match(lines, /!classifiedSurfaceWire\(mesh\)/);
+    assert.match(take('@fragment fn wireSurfaceFS(', '`'), /input\.triangleID\s*,\s*fragmentSurfacePlane\s*\(\s*input\.viewPosition\s*\)/);
+    assert.ok(hasCode(extractFunction(html, 'classifiedSurfaceWire'), 'mesh.parts.some'));
+    const lines = extractFunction(html, 'drawNativeSurfaceLines');
+    assert.ok(hasCode(lines, '!classifiedSurfaceWire(mesh)'));
   });
 
   function backgroundFixture() {
@@ -1553,7 +1557,7 @@ function gestureRenderChecks() {
     assert.equal(f.r.transformBackgrounds.size, 0);
     assert.ok(f.allocations.slice(0, 9).every(x => x.destroyed === 1)); assert.equal(live.destroyed, 0);
     assert.deepEqual(source.buffers, [live]); assert.deepEqual([...source.replicaBatches.keys()], ['5:scene']);
-    assert.match(line('      if(!frameNavigation?.ready)syncSplineHighlights();'), /transformBackgrounds\?\.size&&!movingMeshes\(\)\)clearTransformBackgrounds\(renderer\)/);
+    assert.ok(hasCode(extractFunction(html, 'renderFrameNow'), 'transformBackgrounds?.size&&!movingMeshes())clearTransformBackgrounds(renderer)'));
   });
   check('Dropping a detached view retires its color/depth/ID/plane/mask resources and preserves other views', () => {
     const released = [], make = name => ({name}), releaseGPU = value => {if (value) released.push(value.name);};
@@ -1580,7 +1584,7 @@ function gestureRenderChecks() {
   check('Mesh disposal destroys owned buffers while retaining and subsequently releasing a history lease', () => {
     const make = size => ({size, destroyed: 0, destroy() {this.destroyed++;}});
     const owned = make(64), shared = make(128), calls = [];
-    const c = load(line('    const gpuLeases=new WeakMap();function releaseGPU(') + line('    function disposeMesh('), {
+    const c = load(extractStatement(html, 'const gpuLeases=new WeakMap()') + extractFunction(html, 'releaseGPU') + extractFunction(html, 'disposeMesh'), {
       owned, shared, mesh: {buffers: [owned, shared]}, gpuAllocations: new Map([[owned, 64], [shared, 128]]), allocatedBytes: 192,
       scheduleMemoryStats() {}, creasePolicyJobs: new Set(), clearPatchPreview() {calls.push('preview');},
       disposeFastPatch() {calls.push('patch');}, releaseMaterialTable() {calls.push('material');},
@@ -1594,17 +1598,15 @@ function gestureRenderChecks() {
     assert.equal(shared.destroyed, 1); assert.equal(c.allocatedBytes, 0); assert.equal(c.gpuAllocations.size, 0);
   });
   check('Static cleanup wiring covers renderer retirement, queued gesture cancellation and pointer listeners', () => {
-    // The full body is bounded by the next owning function, not by embedded WGSL braces.
-    const start = html.indexOf('    function disposeSessionResources('), end = html.indexOf('\n    function ', start + 10);
-    const full = html.slice(start, end);
-    for (const text of ['clearTransformBackgrounds(gpu)', 'clearWirePixels(gpu)', 'clearVertexRaster(gpu)', 'releaseGPU(v.wirePlanes)', "'wirePlanes'"]) assert.ok(full.includes(text), text);
-    const finish = take('    async function completeGizmo(', '    function bindViewGizmo(');
-    assert.match(finish, /if\(gizmoRAF\)\{FrameViewWindows.cancelFrame\(gizmoRAF\)/);
-    assert.match(finish, /if\(!cancel&&Number\.isFinite\(event\.clientX\)\)applyGizmoEvent/);
-    assert.match(finish, /g\.ending=true/);
-    const bindings = line('    function bindViewGizmo(');
+    const full = extractFunction(html, 'disposeSessionResources');
+    for (const text of ['clearTransformBackgrounds(gpu)', 'clearWirePixels(gpu)', 'clearVertexRaster(gpu)', 'releaseGPU(v.wirePlanes)', "'wirePlanes'"]) assert.ok(hasCode(full, text), text);
+    const finish = extractFunction(html, 'completeGizmo');
+    assert.ok(hasCode(finish, 'if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF)'));
+    assert.ok(hasCode(finish, 'if(!cancel&&Number.isFinite(event.clientX))applyGizmoEvent'));
+    assert.ok(hasCode(finish, 'g.ending=true'));
+    const bindings = extractFunction(html, 'bindViewGizmo');
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) assert.ok(bindings.includes(type));
-    assert.match(line('    function gizmoPointerMove('), /!g\|\|g\.ending/);
+    assert.ok(hasCode(extractFunction(html, 'gizmoPointerMove'), '!g||g.ending'));
   });
   // END GESTURE RENDER CHECKS
 }

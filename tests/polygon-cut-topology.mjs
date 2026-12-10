@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {extractFunction} from './source-extract.mjs';
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const start=html.indexOf('function FramePolygonKernel('),end=html.indexOf('    function polygonWorker(',start);
-assert.ok(start>=0&&end>start);
-const cut=Function(html.slice(start,end)+';return FramePolygonKernel;')();
+const cut=Function(extractFunction(html,'FramePolygonKernel')+';return FramePolygonKernel;')();
 const vertices=[0,0,0,100,0,0,0,100,0,0,-100,0],indices=[0,1,2,1,0,3];
 const screen=vertices.map((x,i)=>i%3===2?1:x);
 // The shared edge is a UV seam. Each child must interpolate on its own side.

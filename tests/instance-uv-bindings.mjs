@@ -1,12 +1,14 @@
 // Native-owner resolution and exact GPU copy commands; no hardware GPU executed.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {extractBetween} from './source-extract.mjs';
 
-const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),start=html.indexOf('    function appearanceUVTag('),end=html.indexOf('    function uploadImportedUV(',start);assert.ok(start>0&&end>start);
-const cacheStart=html.indexOf('    let renderMaterialCache=null,'),cacheEnd=html.indexOf('    function appearanceId(',cacheStart);assert(cacheStart>=0&&cacheEnd>cacheStart);const inactiveCache=html.slice(cacheStart,cacheEnd);
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+const uvBlock=extractBetween(html,'function appearanceUVTag(','function uploadImportedUV(');
+const inactiveCache=extractBetween(html,'let renderMaterialCache=null,','function appearanceId(');
 const tags=new Map(),values=new Map(),copies=[],released=[],allocations=[];
 const device={createCommandEncoder(){const commands=[];return {copyBufferToBuffer(...args){commands.push(args);},finish(){return commands;}};},queue:{submit(commands){for(const batch of commands)for(const [source,from,destination,to,size]of batch){copies.push({source,destination,size});destination.bytes.set(source.bytes.subarray(from,from+size),to);}}}};
-const ensure=Function('appearanceValue','renderer','makeGPUBuffer','GPUBufferUsage','putAppearance','FrameHash','releaseGPU',inactiveCache+html.slice(start,end)+';return ensureImportedUV;')((uid,field)=>{if(field==='faces')throw Error('UV resolution must never read material masks');if(field==='tags')return (tags.get(uid)||[]).map(t=>t.uid);if(field==='material'){for(const rows of tags.values()){const tag=rows.find(t=>t.uid===uid);if(tag)return tag.kind==='material'?['material']:undefined;}}return values.get(uid+':'+field);},{device},(device,descriptor)=>{const buffer={bytes:new Uint8Array(descriptor.size)};allocations.push(buffer);return buffer;},{STORAGE:1,COPY_SRC:2,COPY_DST:4},(uid,field,type,value)=>values.set(uid+':'+field,value),{T:{float32:5}},buffer=>{buffer.destroyed=true;released.push(buffer);});
+const ensure=Function('appearanceValue','renderer','makeGPUBuffer','GPUBufferUsage','putAppearance','FrameHash','releaseGPU',inactiveCache+'\n'+uvBlock+';return ensureImportedUV;')((uid,field)=>{if(field==='faces')throw Error('UV resolution must never read material masks');if(field==='tags')return (tags.get(uid)||[]).map(t=>t.uid);if(field==='material'){for(const rows of tags.values()){const tag=rows.find(t=>t.uid===uid);if(tag)return tag.kind==='material'?['material']:undefined;}}return values.get(uid+':'+field);},{device},(device,descriptor)=>{const buffer={bytes:new Uint8Array(descriptor.size)};allocations.push(buffer);return buffer;},{STORAGE:1,COPY_SRC:2,COPY_DST:4},(uid,field,type,value)=>values.set(uid+':'+field,value),{T:{float32:5}},buffer=>{buffer.destroyed=true;released.push(buffer);});
 const record=(uid,count)=>{const bytes=new Uint8Array(count*4),floats=new Float32Array(bytes.buffer);for(let i=0;i<count;i++)floats[i]=(i+1)/count;const value={kind:'imported-uv',resource:{bytes},count};values.set(uid+':uv',value);return value;};
 const source={hashId:'source',count:6},copy={hashId:'copy',count:6,replicaSource:source},nested={hashId:'nested',count:6,replicaSource:copy};
 assert.equal(ensure(nested),null,'unmapped occurrences retain cubic projection');

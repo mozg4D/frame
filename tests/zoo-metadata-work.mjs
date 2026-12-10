@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {extractBetween,extractFunction,extractStatement} from './source-extract.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const take=(start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a+start.length);assert(a>=0&&b>a,start);return html.slice(a,b);};
+const take=(start,end)=>extractBetween(html,start,end);
 const checks=[];
 const check=(name,fn)=>{fn();checks.push({name,pass:true});};
 const plain=value=>JSON.parse(JSON.stringify(value));
-const boxSource=html.split('\n').find(line=>line.startsWith('    function transformedBox('));assert(boxSource);
+const boxSource=extractFunction(html,'transformedBox');
 
 check('Descendant traversal preserves authored depth-first order, reparenting and same-length reordering',()=>{
  const e={frameReadNodeIndex:null,nodes:[{id:'a',parent:null},{id:'b',parent:'a'},{id:'c',parent:'a'},{id:'d',parent:'b'},{id:'e',parent:'d'}],frameLoadNodes:()=>null};vm.createContext(e);vm.runInContext(take('const frameHierarchyIndices=', 'function frameLoadNodes(')+take('function descendants(id){','function roots('),e);
@@ -20,7 +21,7 @@ check('A completed 10000-owner subtree traversal reads the authoring array once'
  let reads=0;const rows=Array.from({length:10000},(_,i)=>({id:'n'+i,parent:i?'n'+((i-1)>>1):null})),nodes=new Proxy(rows,{get:(target,key,receiver)=>{if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),e={frameReadNodeIndex:null,nodes,frameLoadNodes:()=>null};vm.createContext(e);vm.runInContext(take('const frameHierarchyIndices=', 'function frameLoadNodes(')+take('function descendants(id){','function roots('),e);const result=e.descendants('n0');assert.equal(result.length,9999);assert.equal(new Set(result).size,9999);assert.equal(reads,10000);
 });
 check('One synchronous hierarchy read indexes 10000 owners once and releases on exceptions and between frames',()=>{
- let reads=0;const rows=Array.from({length:10000},(_,i)=>({id:'n'+i,parent:i?'n0':null})),e={nodes:new Proxy(rows,{get:(target,key,receiver)=>{if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),frameReadNodeIndex:null,frameLoadNodes:()=>null,window:{}};vm.createContext(e);vm.runInContext(take('function frameReadHierarchy(','function frameLoadNodes(')+html.split('\n').find(line=>line.startsWith('const children ='))+'\nfunction readChildren(id){return children(id);}',e);
+ let reads=0;const rows=Array.from({length:10000},(_,i)=>({id:'n'+i,parent:i?'n0':null})),e={nodes:new Proxy(rows,{get:(target,key,receiver)=>{if(typeof key==='string'&&/^\d+$/.test(key))reads++;return Reflect.get(target,key,receiver);}}),frameReadNodeIndex:null,frameLoadNodes:()=>null,window:{}};vm.createContext(e);vm.runInContext(take('function frameReadHierarchy(','function frameLoadNodes(')+'\n'+extractStatement(html,'const children =')+'\nfunction readChildren(id){return children(id);}',e);
  e.frameReadHierarchy(()=>{for(let i=0;i<10000;i++)e.readChildren('n'+i);const outer=e.frameReadNodeIndex;e.frameReadHierarchy(()=>assert.equal(e.frameReadNodeIndex.byParent,outer.byParent));assert.equal(e.frameReadNodeIndex,outer);});assert.equal(reads,20000);assert.equal(e.frameReadNodeIndex,null);rows[1].parent='n2';e.frameReadHierarchy(()=>assert.equal(e.readChildren('n2')[0],rows[1]));assert.equal(e.frameReadNodeIndex,null);assert.throws(()=>e.frameReadHierarchy(()=>{throw Error('render stopped');}),/render stopped/);assert.equal(e.frameReadNodeIndex,null);
 });
 check('Native affine bounds retain all corners under shear and reflection',()=>{

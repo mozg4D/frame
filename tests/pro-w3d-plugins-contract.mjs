@@ -136,11 +136,8 @@ async function main() {
 
 async function makeWebHarness(ROOT) {
   const html=await readFile(join(ROOT,'index.html'),'utf8');
-  const fragment=(start,end)=>{
-    const a=html.indexOf(start),b=html.indexOf(end,a+start.length);
-    assert.ok(a>=0&&b>a,`Missing production source boundary: ${start} -> ${end}`);
-    return html.slice(a,b);
-  };
+  const {extractBetween,extractFunction,extractScript,extractStatement,hasCode}=await import(pathToFileURL(join(ROOT,'tests/source-extract.mjs')).href);
+  const fragment=(start,end)=>end==='\n'?extractStatement(html,start):extractBetween(html,start,end);
   const {H}=await import(pathToFileURL(join(ROOT,'tests/hash-codec-fixture.mjs')).href);
   const requests=[],listeners=[],stats={commits:0,owners:0,selects:0,submissions:0,buffers:0,deviceDestroyed:0,draws:0,pipelines:0};
   const saved=new Map();
@@ -333,7 +330,7 @@ async function registerWebTests({test,ROOT}) {
       assert.equal(Number(attr('width')),32);assert.equal(Number(attr('height')),32);
       if(attr('viewBox'))assert.deepEqual(attr('viewBox').trim().split(/[ ,]+/).map(Number),[0,0,32,32]);
       assert.doesNotMatch(svg,/<(?:script|foreignObject|image|use|style)\b|\bon[a-z]+\s*=|scale\s*\(|matrix\s*\(|\bstyle\s*=/i);
-      assert.match(h.fragment('  function show(background=false)','  function warmIcons()'),/image\.width=image\.height=32/);
+      assert.ok(hasCode(h.fragment('function show(background=false)','function warmIcons()'),'image.width=image.height=32'));
     });
     test(id+' / icon family accent matches actual objectColor palette selection',async()=>{
       assert.match(m.color,/^#[a-f0-9]{6}$/i);
@@ -684,10 +681,9 @@ async function registerCamTests({test,assert,ROOT}) {
   });
   test('cut / kerf uses the actual shared Outline kernel on a closed spline profile',async()=>{
     const html=await readFile(join(ROOT,'index.html'),'utf8');
-    const embedded=id=>{const open=`<script id="${id}" type="text/plain">`,a=html.indexOf(open),b=html.indexOf('</script>',a);assert.ok(a>=0&&b>a,`Missing ${id}`);return html.slice(a+open.length,b);};
-    const a=html.indexOf('function frameCellLoops('),b=html.indexOf('\n',a);assert.ok(a>=0&&b>a);
-    const K=new Function(embedded('frame-spline-kernel')+';return FrameSplineKernel();')();
-    const G=new Function('K',html.slice(a,b)+'\n'+embedded('frame-geometry-kernel')+';return FrameGeometryKernel(K);')(K);
+    const {extractFunction,extractScript}=await import(pathToFileURL(join(ROOT,'tests/source-extract.mjs')).href);
+    const K=new Function(extractScript(html,'frame-spline-kernel')+';return FrameSplineKernel();')();
+    const G=new Function('K',extractFunction(html,'frameCellLoops')+'\n'+extractScript(html,'frame-geometry-kernel')+';return FrameGeometryKernel(K);')(K);
     const cage=pts=>{const d=K.createSplineData({angle:10}),q=K.addSplineSequence(d,true),ids=pts.map(([x,z])=>K.addSplineVertex(d,[x,0,z]));for(let i=0;i<ids.length;i++)K.addSplineSegment(d,q,ids[i],ids[(i+1)%ids.length],[0,0,0],[0,0,0]);return d;};
     const sources=[rect('outer',10,10,20,20),rect('hole',17,17,6,6)];
     for(const s of sources)s.splineData2D=cage(s.points2D);
@@ -835,10 +831,9 @@ async function registerSimulationTests({test,assert,ROOT,validateSchema}) {
     determinant:m=>m[0]*(m[5]*m[10]-m[9]*m[6])-m[4]*(m[1]*m[10]-m[9]*m[2])+m[8]*(m[1]*m[6]-m[5]*m[2])};
   // Use the exact shipped frameAI validator, not a more capable test-only JSON-schema library.
   if(!validateSchema){
-    const html=await readFile(join(ROOT,'index.html'),'utf8'),start=html.indexOf("function validate(s,v,path='arguments'){");
-    const end=html.indexOf('const register=',start);
-    assert.ok(start>=0&&end>start,'shipped frameAI validator extraction anchors');
-    validateSchema=Function('fail',html.slice(start,end)+';return validate;')((code,message)=>{throw Object.assign(Error(message),{code});});
+    const html=await readFile(join(ROOT,'index.html'),'utf8');
+    const {extractFunction}=await import(pathToFileURL(join(ROOT,'tests/source-extract.mjs')).href);
+    validateSchema=Function('fail',extractFunction(html,'validate')+';return validate;')((code,message)=>{throw Object.assign(Error(message),{code});});
   }
   const defaults=object=>Object.fromEntries(Object.entries(object.fields??{}).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));
   const parameterProperties=(manifest,type)=>{
@@ -1098,9 +1093,8 @@ async function registerFieldTests({test, assert, ROOT}) {
   async function materialAuthoring(id, kind, patch) {
     if (!actualTagCodec) {
       const html = await readFile(resolve(ROOT, 'index.html'), 'utf8');
-      const start = html.indexOf('const FramePluginTags='), end = html.indexOf('// Author data remains', start);
-      assert.ok(start >= 0 && end > start, 'Actual FramePluginTags production boundaries must exist');
-      actualTagCodec = new Function(html.slice(start, end) + ';return FramePluginTags;')();
+      const {extractStatement} = await import(pathToFileURL(join(ROOT, 'tests/source-extract.mjs')).href);
+      actualTagCodec = new Function(extractStatement(html, 'const FramePluginTags=') + ';return FramePluginTags;')();
     }
     const manifest = JSON.parse(await readFile(resolve(ROOT, 'plugins', id, 'plugin.json'), 'utf8'));
     const declaration = manifest.tags.find(tag => tag.kind === kind);

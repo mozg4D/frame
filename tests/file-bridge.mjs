@@ -7,6 +7,7 @@ import {createHash} from 'node:crypto';
 import vm from 'node:vm';
 import {installProjectFileFixture} from './project-file-fixture.mjs';
 import {createFileBridge} from '../tools/file-bridge.mjs';
+import {extractBetween,hasCode} from './source-extract.mjs';
 export async function fileBridgeCPUChecks(){
 const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),dir=await mkdtemp(join(tmpdir(),'frame-files-')),path=join(dir,'project.hash'),other=join(dir,'copy.hash'),outside=join(dir,'denied.hash'),bridge=await createFileBridge([path,other]);
 const started=performance.now();let checks=0;const unavailable=[];
@@ -18,7 +19,7 @@ try{
  const bytes=new Uint8Array(17*1024*1024+123);for(let i=0;i<bytes.length;i++)bytes[i]=(i*31)%251;
  const context=vm.createContext({document:{title:"Frame"},Blob,File,Uint8Array,atob,btoa,Error,window:{__frameFileHost:a=>bridge.call(a)},sceneFileName:'scene.hash',sceneFileHandle:null,lastSavedFormat:'hash',rememberSceneFile:async()=>{}});
  installProjectFileFixture(context,source);
- vm.runInContext(source.slice(source.indexOf('function frameHostFileHandle('),source.indexOf('let frameNativeFileTask=')),context);
+ vm.runInContext(extractBetween(source,'function frameHostFileHandle(','let frameNativeFileTask='),context);
  context.path=path;context.other=other;context.bytes=bytes;
  // Execute the actual shipped browser handle against the actual disk host.
  await vm.runInContext("(async()=>{const handle=frameHostFileHandle(path),w=await handle.createWritable();await w.write(bytes.subarray(0,23));await w.write(new Blob([bytes.subarray(23)]));await w.close();globalThis.receipt=handle.lastReceipt;globalThis.opened=new Uint8Array(await (await handle.getFile()).arrayBuffer());})()",context);
@@ -30,8 +31,8 @@ try{
  await rm(path);try{await symlink(other,path);await assert.rejects(bridge.call({op:'beginRead',path}),/symbolic link/);checks++;}catch(error){if(process.platform==='win32'&&['EPERM','EACCES'].includes(error.code))unavailable.push('Symbolic link denial: Windows account lacks symlink privilege');else throw error;}
  await bridge.close();await assert.rejects(bridge.call({op:'beginRead',path}),/closed/);checks++;
  check((await readdir(dir)).every(p=>!p.startsWith('.frame-')),'temporary files cleaned');
- check(source.includes("['scene.new','scene.open','scene.merge','scene.share','scene.export','scene.save','scene.saveAs']"),'save enters native document settlement');
- check(source.includes("['scene.share','scene.export','scene.save','scene.saveAs','api.batch'].includes(name)?'save'"),'save and batch join editor flush barrier');
+ check(hasCode(source,"['scene.new','scene.open','scene.merge','scene.share','scene.export','scene.save','scene.saveAs']"),'save enters native document settlement');
+ check(hasCode(source,"['scene.share','scene.export','scene.save','scene.saveAs','api.batch'].includes(name)?'save'"),'save and batch join editor flush barrier');
  const ms=performance.now()-started;check(ms<20000,'completed large roundtrip and failure suite under 20s');return {pass:true,checks,unavailable,bytes:bytes.length,elapsedMs:ms};
 }finally{await bridge.close();await rm(dir,{recursive:true,force:true});}
 

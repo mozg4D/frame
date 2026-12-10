@@ -1,6 +1,7 @@
 // Default: native Frame. --host-only: actual Docs modules/native CAS in an
 // isolated browser fixture; not a WebGPU or native HASH qualification.
 import {documentationHostSource,documentationPopupMarkup} from './documentation-source.mjs';
+import {extractStatement} from './source-extract.mjs';
 import assert from 'node:assert/strict';
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
@@ -23,11 +24,11 @@ try {
   if (hostOnly) {
     const html = contents['index.html'];
     const button = html.match(/<button\b[^>]*id="btnDocs"[^>]*>[\s\S]*?<\/button>/)?.[0]; assert.ok(button);
-    const start = html.indexOf('const FrameDocumentation='), end = html.indexOf('const FramePlugins=', start); assert.ok(start >= 0 && end > start);
+    const docStmt = extractStatement(html, 'const FrameDocumentation=');
     // Bind the extracted native CAS to one transient text value, not a scene model.
     const fixture = `<!doctype html><meta charset="utf-8">${documentationPopupMarkup}${button}<script type="module">
       ${documentationHostSource}
-      ${html.slice(start, end)}
+      ${docStmt}
       let text = '';
       const docs = FrameDocumentation.create({read: () => text, write: value => {text = value;}, notify: state => dispatchEvent(new CustomEvent('frame-documentation-change', {detail: state}))});
       window.frameDocumentation = docs;

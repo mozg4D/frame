@@ -1,10 +1,10 @@
 import{readFile,writeFile,mkdir}from'node:fs/promises';import{createHash}from'node:crypto';import{fileURLToPath}from'node:url';import assert from'node:assert/strict';
+import{extractBetween,extractFunction}from'./source-extract.mjs';
 export async function cameraHashCoordinateChecks(html){
  html??=await readFile(new URL('../index.html',import.meta.url),'utf8');
  const checks=[],timings=[],check=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false});throw e;}};
  try{
- const take=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a))),line=name=>html.split('\n').find(l=>l.includes('function '+name+'('));
- const source=[take('    function rotatePoint(','    function projectOrbitPoint('),line('inverseView'),line('defaultCamera'),take('    function nativeCamera(){','    function nativeSceneEvent(')].join('\n');
+ const source=[extractFunction(html,'rotatePoint'),extractFunction(html,'inverseView'),extractFunction(html,'defaultCamera'),extractBetween(html,'function nativeCamera(){','function nativeSceneEvent(')].join('\n');
  const create=Function('initial','raw','index','singleValue','changed',String.raw`
  let scene=structuredClone(initial),viewIndex=index,activeView=index,mainActiveView=index,single=singleValue,cameraRoll=0,orbitGeneration=0,elementMode='object',shadingMode='solid',yaw,pitch,zoom,panX,panY,orbitPivot,orbitOffset,orbitDepth;
  const frameViewKind=i=>i,defaultViewShadings=['solid','isoparms','isoparms','isoparms'],viewShadingNames=['solid','wireframe','solid-wire','isoparms','solid-isoparms'],viewShadings=defaultViewShadings.slice(),window={dispatchEvent(){}},CustomEvent=class{},renderViews=()=>{};

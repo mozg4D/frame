@@ -4,12 +4,13 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {extractBetween,extractScript,hasCode} from './source-extract.mjs';
 
 const normalize=value=>JSON.parse(JSON.stringify(value));
 const near=(actual,expected,tolerance=1e-9)=>assert.ok(Math.abs(actual-expected)<=tolerance,`${actual} != ${expected}`);
 const vectorNear=(a,b)=>a.forEach((v,k)=>near(v,b[k]));
-function section(html,start,end){const a=html.indexOf(start),b=html.indexOf(end,a+start.length);assert.ok(a>=0&&b>a,start);return html.slice(a,b);}
-function loadKernel(html){return Function('return ('+html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/)[1]+')')()();}
+function section(html,start,end){return extractBetween(html,start,end);}
+function loadKernel(html){return Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();}
 function shapeCodec(html){
  const definitions={spline:['Spline','',{'angle approximation':10}]},defaults=fields=>({...fields});
  return Function('defaults','definitions',section(html,'function frameCellLoops(','// The cubic kernel')+';return createFrameSplineCodec(["spline"]);')(defaults,definitions);
@@ -68,7 +69,7 @@ export async function splinePlanarContractChecks({html=null,scope='all',legacyZe
    for(const input of [0,1,.5])check('Straight split '+input+' retains zero handles and line geometry',()=>{const {data,edge}=splitFixture(K,false),r=K.splitSplineSegment(data,edge,input);assert.ok(Object.values(data.segments).every(s=>[...s.ha,...s.hb].every(x=>x===0)));assert.equal(data.vertices[r.vertex][1],0);assert.equal(data.vertices[r.vertex][2],0);});
    check('Forward/reversed explicit cell boundaries retain new split edge order',()=>{for(const reversed of [false,true]){const data=profile(K,[[0,0,10]],'normal'),loop=Object.keys(data.segments).map(edge=>({edge,reversed:false}));if(reversed)loop.reverse().forEach(r=>r.reversed=true);data.sourceCells=[{loops:[loop]}];const edge=loop[0].edge,r=K.splitSplineSegment(data,edge,0),refs=data.sourceCells[0].loops[0];assert.deepEqual(refs.slice(0,2).map(r=>r.edge),reversed?[r.right,r.left]:[r.left,r.right]);const bytes=codec.encode({type:'spline',params:{},data});assert.deepEqual(codec.encode(codec.decode(bytes.slice())),bytes);}});
    check('Actual native Ctrl picker gives endpoint vertices priority and emits interior curve parameters',()=>{const {data}=splitFixture(K,false);Object.values(data.vertices)[1][0]=100;const vertexHit=hitRuntime(html,K,data,'vertex'),edgeHit=hitRuntime(html,K,data,'edge');assert.ok(vertexHit(0,0,false,false,true)?.vertex);assert.ok(vertexHit(100,0,false,false,true)?.vertex);const middle=vertexHit(50,0,false,false,true);assert.ok(middle?.segment&&middle.t>0&&middle.t<1);for(const x of [0,100]){const hit=edgeHit(x,0,false,false,true);assert.ok(hit?.segment&&hit.t>0&&hit.t<1);}});
-   check('Production callers retain midpoint command and interior hit refinement',()=>{assert.ok(html.includes('K().splitSplineSegment(d,id,.5)'));assert.ok(html.includes('K().splitSplineSegment(n.splineData,h.segment,h.t)'));assert.ok(html.includes('const parameter=(lo+hi)/2,q=at(parameter)'));});
+   check('Production callers retain midpoint command and interior hit refinement',()=>{assert.ok(hasCode(html,'K().splitSplineSegment(d,id,.5)'));assert.ok(hasCode(html,'K().splitSplineSegment(n.splineData,h.segment,h.t)'));assert.ok(hasCode(html,'const parameter=(lo+hi)/2,q=at(parameter)'));});
    const at=performance.now();for(let i=0;i<10000;i++){const {data,edge}=splitFixture(K);K.splitSplineSegment(data,edge,i%2?0:.37);}const ms=performance.now()-at;timings.push({name:'10000 completed fixture creation and split operations',ms,budget:1500});check('Split completed-operation budget',()=>assert.ok(ms<1500));
   }
   if(scope!=='split'){

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractFunction} from './source-extract.mjs';
 
 export async function sceneBoundsReductionChecks(){
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),a=html.indexOf('    function updateSceneBounds(){'),b=html.indexOf('    const polygonTools=',a),checks=[],timings=[];assert.ok(a>=0&&b>a);const source=html.slice(a,b),run=scene=>Function('scene',source+';updateSceneBounds();return scene;')(scene),check=(name,fn)=>{fn();checks.push({name,pass:true});};
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],source=extractFunction(html,'updateSceneBounds'),run=scene=>Function('scene',source+';updateSceneBounds();return scene;')(scene),check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   check('An empty scene preserves its last bounds',()=>{const scene={meshes:[],boundsMin:[1,2,3],boundsMax:[4,5,6]},lo=scene.boundsMin,hi=scene.boundsMax;run(scene);assert.equal(scene.boundsMin,lo);assert.equal(scene.boundsMax,hi);assert.equal(run(null),null);});
   check('Independent meshes contribute all three extrema without changing their bounds',()=>{const meshes=[{boundsMin:[-7,2,0],boundsMax:[1,4,8]},{boundsMin:[3,-9,-2],boundsMax:[12,6,4]}],saved=structuredClone(meshes),scene=run({meshes});assert.deepEqual(scene.boundsMin,[-7,-9,-2]);assert.deepEqual(scene.boundsMax,[12,6,8]);assert.deepEqual(meshes,saved);});

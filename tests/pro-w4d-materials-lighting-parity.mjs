@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
+import {findCode} from './source-extract.mjs';
 import * as crypto from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -253,7 +254,7 @@ async function main() {
 // Source-shape changes fail closed instead of silently reducing coverage.
 
 function ptBlock(s, anchor, open = '{', close = '}') {
-  const at = typeof anchor === 'number' ? anchor : s.indexOf(anchor);
+  const at = typeof anchor === 'number' ? anchor : (findCode(s, anchor)?.start ?? -1);
   if (at < 0) throw Error(`Missing source anchor: ${anchor}`);
   const begin = s.indexOf(open, at); let depth = 0, quote = '', escaped = false, line = false, comment = false;
   if (begin < 0) throw Error(`Missing ${open} after ${anchor}`);
@@ -581,7 +582,7 @@ async function auditShaders({ sources, check, assert }) {
     return new Function(...Object.keys(helpers), `return function(${args.join(',')}) ${code}`)(...Object.values(helpers));
   };
   const evidence = (...items) => items.map(([file,anchor]) => {
-      const text=src(file),at=text.indexOf(anchor);assert.ok(at>=0,`Missing evidence anchor ${file}: ${anchor}`);
+      const text=src(file),at=findCode(text,anchor)?.start??-1;assert.ok(at>=0,`Missing evidence anchor ${file}: ${anchor}`);
     return `${file}:${text.slice(0,at).split('\n').length}`;
   });
   // Evidence anchors are stable symbols, not stale line numbers. They are resolved
@@ -591,8 +592,8 @@ async function auditShaders({ sources, check, assert }) {
   }
 
   await run('shader.material-schema','P1','Canonical 20 material keys, 8 map slots, and optical defaults match',()=>{
-    const keys=JSON.parse(match(src(W),/const frameMaterialKeys=(\[[^\n;]+\]);/,'Web material keys')[1].replace(/'/g,'"'));
-    const fields=JSON.parse(match(src(W),/const frameMapFields=(\[[^\n;]+\]);/,'Web map fields')[1].replace(/'/g,'"'));
+    const keys=JSON.parse(ptBlock(src(W),'const frameMaterialKeys=','[',']').replace(/'/g,'"'));
+    const fields=JSON.parse(ptBlock(src(W),'const frameMapFields=','[',']').replace(/'/g,'"'));
     const expected=['h','s','l','emm','rough','metal','opac','bump','opacityChannel','roughChannel','metalChannel','aoChannel','alphaMode','alphaCutoff','aoStrength','heightBump','normalY','ior','sss','sssRadius'];
     const nativeOrder=body(M,'toParamsArray').match(/return\s*\{([\s\S]*?)\}/)[1].replace(/static_cast<f64>\((\w+)\)/g,'$1').split(',').map(x=>x.trim()).filter(Boolean);
     assert.deepEqual(keys,expected); assert.deepEqual(nativeOrder,keys);
@@ -601,7 +602,7 @@ async function auditShaders({ sources, check, assert }) {
     const nativeSlots=[...slotBlock.matchAll(/kMap(\w+)\s*=\s*(\d+)/g)].map(x=>[x[1],+x[2]]);
     assert.deepEqual(nativeSlots,[['Color',0],['Opacity',1],['Emission',2],['MetalRough',3],['Rough',4],['Metal',5],['Normal',6],['Ao',7],['SlotCount',8]]);
     assert.deepEqual(fields,['colorAsset','opacityAsset','emissionAsset','metalRoughAsset','roughAsset','metalAsset','normalAsset','aoAsset']);
-    const defaults=new Function(`return (${match(src(W),/const frameMaterialDefaults=(\{[^\n;]+\});/,'Web defaults')[1]});`)();
+    const defaults=new Function(`return (${ptBlock(src(W),'const frameMaterialDefaults=','{','}')});`)();
     for(const [key,val] of Object.entries(defaults)) {
       const native=+match(strip(src(M)),new RegExp('\\b(?:f64|u32)\\s+'+key+'\\s*=\\s*([-+\\d.]+)'),'native default '+key)[1];near(val,native,key);
     }

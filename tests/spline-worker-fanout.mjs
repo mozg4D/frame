@@ -4,12 +4,13 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {buildZooScene,gridCage} from './scenes/generate-zoo-10k.mjs';
+import {extractFunction,extractScript} from './source-extract.mjs';
 
 export async function splineWorkerFanoutChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const scalar=Function(html.split('\n').find(line=>line.startsWith('function frameCubicNumber('))+';return frameCubicNumber;')();
-  const factory=Function('return('+html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/)[1]+')')(),workerSource=html.match(/<script id="frame-spline-worker"[^>]*>([\s\S]*?)<\/script>/)[1],cellLoops=html.split('\n').find(line=>line.startsWith('function frameCellLoops('));
+  const scalar=Function(extractFunction(html,'frameCubicNumber')+';return frameCubicNumber;')();
+  const factory=Function('return('+extractScript(html,'frame-spline-kernel')+')')(),workerSource=extractScript(html,'frame-spline-worker'),cellLoops=extractFunction(html,'frameCellLoops');
   function worker(legacy=false){const listeners=[],e={FrameSplineKernel:factory,frameCubicNumber:scalar,performance,structuredClone,TextEncoder,TextDecoder,console,onmessage:null,postMessage:value=>e.reply=value,addEventListener:(_type,callback)=>listeners.push(callback)};vm.createContext(e);vm.runInContext(cellLoops+'\n'+workerSource,e);if(legacy)e.splineWorkerBudget=(state,requested)=>({cpuCells:state.dirty.filter(i=>!state.quads[i]).length,estimatedWork:0,threads:Math.max(1,Math.min(state.dirty.filter(i=>!state.quads[i]).length,requested||1))});let sequence=0;return {environment:e,send(op,args={}){e.reply=null;const event={data:{id:++sequence,op,...args},stopped:false,stopImmediatePropagation(){this.stopped=true;}};for(const callback of listeners){callback(event);if(event.stopped)break;}if(!event.stopped)e.onmessage(event);if(!e.reply||e.reply.id!==sequence)throw Error('Native worker did not reply');if(e.reply.error)throw Error(e.reply.error);return e.reply.result;}};}
   function build(data,{threads=8,legacy=false,cacheLimit=16*1024*1024}={}){const coordinator=worker(legacy),plan=coordinator.send('prepare',{data:structuredClone(data),key:'worker-parity:spline_patch',threads,cacheLimit}),lanes=[coordinator,...plan.jobs.map(job=>{const lane=worker(legacy);lane.send('init',job);return lane;})],parts=plan.chunks.flatMap((indices,index)=>lanes[index].send('batch',{indices})),result=coordinator.send('assemble',{parts});for(const lane of lanes)lane.send('release');return {plan,result};}
   const zoo=buildZooScene(),K=factory(scalar),primitiveTypes=['cube','cylinder','tube','sphere','capsule','nut','washer','bolt'];

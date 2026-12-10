@@ -4,14 +4,15 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {buildZooScene,gridCage,ringCage} from './scenes/generate-zoo-10k.mjs';
+import {extractBetween,extractFunction,extractScript,findCode} from './source-extract.mjs';
 
 const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
 async function bounded(promise){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('Construction scheduler did not settle')),3000))]);}finally{clearTimeout(timer);}}
 export async function coldConstructionGroupChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  try{
-  const scalar=Function(html.split('\n').find(line=>line.startsWith('function frameCubicNumber('))+';return frameCubicNumber;')();
-  const factory=Function('return('+html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/)[1]+')')(),workerSource=html.match(/<script id="frame-spline-worker"[^>]*>([\s\S]*?)<\/script>/)[1],cellLoops=html.split('\n').find(line=>line.startsWith('function frameCellLoops(')),cut=(a,b)=>{const start=html.indexOf(a),end=html.indexOf(b,start);assert(start>=0&&end>start,a);return html.slice(start,end);},schedule=cut('  let buildSerial=Promise.resolve(),coldBuilds=null;','  // Only borrow samples'),buildNow=cut('  async function buildNow(','\n  function generatedResult('),generation=cut('  function generatedResult(','  async function rebuild('),callSource=html.split('\n').find(line=>line.startsWith('  function call(i,op,')),primitiveCall=html.match(/await call\(construction\?'cold:'\+construction.group.id\+':0':0,'primitive',\{type:n.type,params:n.params\}\)/)?.[0];assert(callSource&&primitiveCall);
+  const scalar=Function(extractFunction(html,'frameCubicNumber')+';return frameCubicNumber;')();
+  const factory=Function('return('+extractScript(html,'frame-spline-kernel')+')')(),workerSource=extractScript(html,'frame-spline-worker'),cellLoops=extractFunction(html,'frameCellLoops'),cut=(a,b)=>extractBetween(html,a,b),schedule=cut('let buildSerial=Promise.resolve(),coldBuilds=null;','// Only borrow samples'),buildNow=extractFunction(html,'buildNow'),generation=cut('function generatedResult(','async function rebuild('),callSource=extractBetween(html,'function call(i,op,','let buildSerial=').length?extractFunction(html,'call',findCode(html,'const FrameGeometry=').start):null,primitiveCall=findCode(html,"await call(construction?'cold:'+construction.group.id+':0':0,'primitive',{type:n.type,params:n.params})")?.match;assert(callSource&&primitiveCall);
   function runtime(){
    const lanes=new Map(),messages=[],environments=new Map();let created=0,pause=null;const pauseReached=deferred();
    function lane(id){if(lanes.has(id))return lanes.get(id);created++;const listeners=[],e={FrameSplineKernel:factory,frameCubicNumber:scalar,performance,structuredClone,TextEncoder,TextDecoder,console,onmessage:null,addEventListener:(_kind,fn)=>listeners.push(fn)},entry={pending:new Map(),worker:null};vm.createContext(e);vm.runInContext(cellLoops+'\n'+workerSource,e);environments.set(id,e);let terminated=false;

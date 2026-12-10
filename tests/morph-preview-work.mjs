@@ -1,7 +1,8 @@
 // Portable shared-suite CPU checks; no top-level IO or test execution.
 import assert from 'node:assert/strict';
-const section=(html,start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a+start.length);assert(a>=0&&b>a,start);return html.slice(a,b);};
-const line=(html,start)=>html.split('\n').find(value=>value.includes(start));
+import {extractBetween,extractStatement,findCode} from './source-extract.mjs';
+const section=(html,start,end)=>extractBetween(html,start,end);
+const line=(html,start)=>extractStatement(html,start);
 const tag=(mode='Solve',poses=[{id:'pose'}],extra={})=>({kind:'morph',params:{mode},poses,...extra});
 const owner=(morph=null)=>({id:'owner',tags:morph?[morph]:[]});
 function fixture(html,{nodes=[],sourceMap=new Map(),solveHook=null}={}){
@@ -36,9 +37,9 @@ function splinePreview(html,n,native,selectionKeys){
 }
 const cage=()=>({vertices:{a:[1,2,3],b:[4,5,6]},segments:{edge:{a:'a',b:'b',ha:[1,0,0],hb:[-1,0,0]}},freeHandles:{a:{in:[0,1,0],out:[0,-1,0]}}});
 function polygonCaller(html,native,n,keys=['0','other']){
-  const text=line(html,'FrameMorph.previewEdit(t.morph.n,');assert(text);
-  const start=text.indexOf('if(t.morph){'),end=text.indexOf('new Float32Array(data)',start);assert(end>start);
-  const branch=text.slice(start,end),state={native,n,keys,pointCalls:0};
+  const call=findCode(html,'FrameMorph.previewEdit(t.morph.n,');assert(call);
+  const ifs=[...html.slice(0,call.start).matchAll(/if\s*\(\s*t\s*\.\s*morph\s*\)\s*\{/g)],start=ifs.at(-1)?.index??-1,endHit=findCode(html,'new Float32Array(data)',call.end);assert(start>=0&&endHit);
+  const branch=html.slice(start,endHit.start),state={native,n,keys,pointCalls:0};
   Function('state',`
     const FrameMorph={previewEdit:(...args)=>state.native.call(...args)},FM={point:(matrix,p)=>{state.pointCalls++;return p.map((v,i)=>v+matrix[i]);}};
     const localMatrix=[10,20,30];for(const t of [{morph:{n:state.n,keys:state.keys,points:new Map([['0',[1,2,3]],['other',[4,5,6]]])}}]){${branch}}

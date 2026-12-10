@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {extractBetween,extractFunction,extractStatement} from './source-extract.mjs';
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const fragment=(a,b='\n')=>{const at=html.indexOf(a),end=html.indexOf(b,at+a.length);assert.ok(at>=0&&end>at,a);return html.slice(at,end);};
-const queue=fragment('let documentationWindow=null;','      async function settleDocument'),call=fragment('async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null)');
+const ai=extractFunction(html,'initializeFrameAI');
+const fragment=(a,b='\n')=>b==='\n'?extractStatement(ai,a):extractBetween(ai,a,b);
+const queue=fragment('let documentationWindow=null;','async function settleDocument'),call=extractFunction(ai,'call');
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const tick=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
 function env(){

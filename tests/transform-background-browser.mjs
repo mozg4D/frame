@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {launch,ready} from '../tools/browser.mjs';
+import {countCode,replaceCode} from './source-extract.mjs';
 
-const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),label=process.argv.find(a=>a.startsWith('--label='))?.slice(8)||'latest',anchor='function transformBackground(r,encoder,width,height,slot=null){',touch='function expandTransformTouching(meshes,moving,epsilon,budget=Math.max(1024,meshes.length*8)){';assert.equal(source.split(anchor).length,2);assert.equal(source.split(touch).length,2);
+const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),label=process.argv.find(a=>a.startsWith('--label='))?.slice(8)||'latest',anchor='function transformBackground(r,encoder,width,height,slot=null){',touch='function expandTransformTouching(meshes,moving,epsilon,budget=Math.max(1024,meshes.length*8)){';assert.equal(countCode(source,anchor),1);assert.equal(countCode(source,touch),1);
 const wrapper='function transformBackground(...args){const stats=window.__backgroundStats??={calls:0,cached:0,fallback:0,ordinary:0};if(window.__backgroundOrdinary){stats.ordinary++;return null;}stats.calls++;const result=transformBackgroundNative(...args);stats[result?"cached":"fallback"]++;return result;}\n';
-const injected=source.replace(anchor,wrapper+'function transformBackgroundNative(r,encoder,width,height,slot=null){').replace(touch,touch+'if(window.__backgroundForceBudget)budget=0;'),session=await launch({headless:true}),page=session.page,checks=[],rows=[],timings=[],errors=[];
+const injected=replaceCode(replaceCode(source,anchor,wrapper+'function transformBackgroundNative(r,encoder,width,height,slot=null){'),touch,touch+'if(window.__backgroundForceBudget)budget=0;'),session=await launch({headless:true}),page=session.page,checks=[],rows=[],timings=[],errors=[];
 const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));console.log('[transform background] '+name);};let report;
 try{
  await page.route('**/index.html',r=>r.fulfill({contentType:'text/html',body:injected}));await page.reload();await ready(page);page.on('pageerror',e=>errors.push(e.stack));await page.evaluate(()=>{window.__backgroundGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__backgroundGPU.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash,webcrypto} from 'node:crypto';
 import {html,fragment,authorRuntime} from './scene-data-runtime.mjs';
+import {extractBetween,extractFunction,extractStatement} from './source-extract.mjs';
+const aiSource=extractFunction(html,'initializeFrameAI');
+const aiFragment=(a,b)=>b?extractBetween(aiSource,a,b):extractStatement(aiSource,a);
 const defs=()=>new Function(fragment('const boltLabels =')+fragment('const approximation =','const generatorTypes =')+';return definitions;')();
 const manifests=await Promise.all(JSON.parse(await readFile(new URL('../plugins/index.json',import.meta.url))).map(p=>readFile(new URL('../plugins/'+p,import.meta.url),'utf8').then(JSON.parse)));
 const A='a'.repeat(32),B='b'.repeat(32),Z='f'.repeat(32),id=i=>i.toString(16).padStart(32,'0');
@@ -37,12 +40,12 @@ await check('Actual shared registry exposes readBatch as data-only, validates de
  const tools=new Map(),version='fixture';let tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,frameUITransaction=0,numericSession=null,treeGesture=null;
  const copy=structuredClone,scene={},api={ready:Promise.resolve(),transforming:false},heldPointers=new Set(),boxDrag=null,drag=null,json=v=>JSON.parse(JSON.stringify(v)),window={dispatchEvent(){}},CustomEvent=class{},docs={get:()=>({version:'fixture:0'})};
  const settle=()=>{onSettle();throw Error('Reads must not settle');};
- ${fragment('      const fail=(code,message)=>')}
- ${fragment('      function validate(s,v,path=', '      const register=')}
- ${fragment('      const register=')}
- ${fragment('      const dataOwner=', "      register('app.describe'")}
- ${fragment('      let documentationWindow=null;', '      async function settleDocument')}
- ${fragment('      async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null)')}
+ ${aiFragment('const fail=(code,message)=>')}
+ ${aiFragment('function validate(s,v,path=', 'const register=')}
+ ${aiFragment('const register=')}
+ ${aiFragment('const dataOwner=', "register('app.describe'")}
+ ${aiFragment('let documentationWindow=null;', 'async function settleDocument')}
+ ${extractFunction(aiSource,'call')}
  return {call,tools,busy:v=>nativeIOBusy=v};`;
  const r=new Function('FrameAuthorData','FrameFields','onSettle',body)(e.FrameAuthorData,e.FrameFields,()=>settlements++);
  for(const name of ['fields.list','fields.read','fields.readBatch']){assert.equal(r.tools.get(name).dataOnly,true);assert.equal(r.tools.get(name).authoringData,true);}

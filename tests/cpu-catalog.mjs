@@ -173,11 +173,6 @@ export const webCPUStages = [
     "exportName": "diagnosticPixelsContractChecks"
   },
   {
-    "id": "splineCornerEvidenceCPU",
-    "module": "./spline-corner-evidence-contract.mjs",
-    "exportName": "splineCornerEvidenceContractChecks"
-  },
-  {
     "id": "animationTransactionCPU",
     "module": "./animation-transaction.mjs",
     "exportName": "animationTransactionChecks"

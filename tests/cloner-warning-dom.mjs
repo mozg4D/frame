@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {countCode,extractBetween} from './source-extract.mjs';
 
 const html=readFileSync(process.argv[2]||'index.html','utf8');
 function part(a,b){
- const start=html.indexOf(a),end=html.indexOf(b,start+a.length);
- assert.ok(start>=0&&end>start,a);return html.slice(start,end);
+ return extractBetween(html,a,b);
 }
 const snippets=part('function bindNumber(input,o){',"FrameViewWindows.onDocument('pointerdown',e=>{if(numericSession")+
  part('function openDialog(title,html,accept=',"$('dialogClose').onclick");
@@ -71,7 +71,7 @@ for(const blocked of [{reject:true},{capacity:true},{stale:true},{otherError:tru
  assert.deepEqual(f.stat.attempts,[{key:'step',value:10}]);
  type(input,7);key(input,'Escape');await turn();assert.equal(f.stat.attempts.length,1);
 }
-assert.equal((html.match(/frameClonerApplyDraft\(/g)||[]).length,2,'Only numeric Attributes call the UI gate');
+assert.equal(countCode(html,'frameClonerApplyDraft('),2,'Only numeric Attributes call the UI gate');
 const renderer=new Function('notice',`
  const section={dataset:{},querySelector:()=>notice},frameViewElement=()=>section,canvas={dataset:{}},viewIndex=0;
  ${part('function frameReplicaViewportStale','function prepareOrderedReplicaFrame')}

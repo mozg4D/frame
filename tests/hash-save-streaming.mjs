@@ -3,12 +3,12 @@ import {readFile} from 'node:fs/promises';
 import {randomBytes,createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {H,codecSource} from './hash-codec-fixture.mjs';
+import {extractFunction} from './source-extract.mjs';
 
 const createFrameHashWriteBatch=Function(codecSource+'return createFrameHashWriteBatch;')();
 
 export async function hashSaveStreamingChecks(){
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),start=html.indexOf('async function saveHash(writable=null){'),end=html.indexOf('async function nativeDecodePlan(',start),source=html.slice(start,end);
- assert(start>=0&&end>start);
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractFunction(html,'saveHash');
  const id=i=>i.toString(16).padStart(32,'0'),rows=Array.from({length:4000},(_,i)=>({id:id(i+1),type:H.T.text,value:'Object '+i})),large={id:id(4001),type:H.T.bytes,value:randomBytes(5*1024*1024+7)},position={id:id(4002),type:H.T.float32,value:{gpu:true,field:'positions',mesh:{hashId:'mesh'},resource:'current',count:3}},base=new Float32Array([1,2,3]);rows.splice(2000,0,large,position);
  const checks=[],check=(name,pass)=>{assert(pass,name);checks.push({name,pass:true});};
  function harness(){

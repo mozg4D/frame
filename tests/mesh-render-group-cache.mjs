@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction} from './source-extract.mjs';
 
 export async function meshRenderGroupCacheChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],details=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const start=html.indexOf('    function meshRenderGroups(gpu,mesh){'),end=html.indexOf('    function releaseBorrowed(',start),source=html.slice(start,end),poseAt=html.indexOf('    function poseUniform(gpu,mesh){'),poseEnd=html.indexOf('    function writePoseUniform(',poseAt),poseSource=html.slice(poseAt,poseEnd);assert.ok(start>0&&end>start&&poseAt>0&&poseEnd>poseAt);
+  const source=extractBetween(html,'function meshRenderGroups(gpu,mesh){','function releaseBorrowed('),poseSource=extractFunction(html,'poseUniform');
   let sequence=0;const resource=()=>({id:++sequence}),pipeline=()=>({getBindGroupLayout:index=>({index,id:++sequence})});
   function fixture(){
    const calls={groups:0,poses:0,writes:[],allocations:0,throwAt:Infinity},device={queue:{writeBuffer:(buffer,offset,value)=>calls.writes.push({buffer,offset,data:[...new Uint32Array(value.buffer,value.byteOffset,value.byteLength/4)]})},createBindGroup:descriptor=>{calls.groups++;if(calls.groups===calls.throwAt)throw Error('injected bind group failure');return {...resource(),descriptor};}},gpu={device,pipeline:pipeline(),edgePipeline:pipeline(),dummyBuffer:resource(),dummyReadBuffer:resource(),dummyTexture:{view:resource()},meshModePaged:resource(),meshModeBuffer:resource()},allocate=(_gpu,mesh)=>(label,size,usage)=>{calls.allocations++;const buffer={...resource(),label,size,usage};mesh.buffers.push(buffer);return buffer;},env={GPUBufferUsage:{UNIFORM:1,COPY_DST:2},makeGPUBuffer:(_d,descriptor)=>{calls.allocations++;return {...resource(),...descriptor};},meshAllocator:allocate,FM:{I:()=>new Float64Array(16)},writePoseUniform:(mesh,frame)=>{calls.poses++;mesh.poseWritten=frame;}},run=Function(...Object.keys(env),poseSource+source+';return meshRenderGroups;')(...Object.values(env)),mesh=(paged=false)=>({gpu,paged,buffers:[],faceBase:0,positions:paged?{view:resource()}:resource(),indices:resource(),normals:resource(),renderIndices:resource(),connected:{flags:resource()}});

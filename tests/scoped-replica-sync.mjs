@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction,hasCode} from './source-extract.mjs';
 
 export async function scopedReplicaSyncChecks({html:providedHTML}={}){
  const html=providedHTML??await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const a=html.indexOf('    function syncReplicas(requested=null){'),b=html.indexOf('    function syncNativeObjects(',a);assert.ok(a>=0&&b>a);const capAt=html.indexOf('    const frameReplicaArrayMax='),capEnd=html.indexOf('    const frameReplicaFeatureLayouts=',capAt),helperAt=html.indexOf('    let replicaAuthoringIndexCache=null;'),source=(capAt>=0&&capEnd>capAt?html.slice(capAt,capEnd):'')+(helperAt>=0&&helperAt<a?html.slice(helperAt,a):'')+html.slice(a,b);
+  const source=extractBetween(html,'const frameReplicaArrayMax=','const frameReplicaFeatureLayouts=')+'\n'+extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncNativeObjects(');
   const I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],owner=(id,type='instance',parent=null)=>({id,nativeHash:id,type,parent,params:type==='instance'?{object:'source'}:type==='symmetry'?{X:true}: {type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':5,'spacing y':0,'spacing z':0},enabled:true,visible:true});
   function fixture(count=3){
    const root={id:'source',nativeHash:'source',parent:null,type:'mesh',params:{},enabled:true,visible:true},rows=[root,...Array.from({length:count},(_,i)=>owner('i'+i))],mesh={hashId:'source',vertexCount:3,count:3,triangleCount:1,positions:{key:'positions1'},indices:{key:'indices1'},normals:{key:'normals1'},renderIndices:{key:'render1'},version:1,geometryRevision:1,localBoundsMin:[0,0,0],localBoundsMax:[1,1,1],boundsMin:[0,0,0],boundsMax:[1,1,1],connected:{flags:{},range:{}},normalCount:1,buffers:[],replicaFlags:{}},scene={meshes:[mesh],curveReplicas:[]},disposed=[],released=[],counts={references:0,relative:0,topology:0,pose:0};let allocation=0;
@@ -33,13 +34,13 @@ export async function scopedReplicaSyncChecks({html:providedHTML}={}){
   check('Scoped evaluation visits one owner rather than recomputing ten thousand source frames',()=>{assert.equal(many.counts.relative,1);assert.ok(many.counts.references<=3);assert.deepEqual(many.scene.meshes,manyBefore);});
   const limit=fixture(1);limit.sync();limit.scene.meshes[1].triangleCount=0xfffffffe-1;limit.rows.push(owner('overflow'));limit.sync(new Set(['overflow']));
   check('Scoped creation counts preserved occurrences against the existing global replica limit',()=>{assert.match(limit.node('overflow').splineError,/Native occurrence faces exceed 32-bit viewport IDs/);assert.equal(limit.scene.meshes.length,2);assert.equal(limit.scene.meshes[1].hashId,'i0');});
-  const poseStart=html.indexOf('    function syncPoseWorld('),poseEnd=html.indexOf('    function objectDescendants(',poseStart),poseSource=html.slice(poseStart,poseEnd);assert.ok(poseStart>=0&&poseEnd>poseStart);
+  const poseSource=extractFunction(html,'syncPoseWorld');
   function poseFixture(building){const meshes=['a','b'].map(hashId=>({hashId,version:0,boundsMin:[0,0,0],boundsMax:[1,1,1],parts:[]})),scene={meshes},events={posed:[],bounds:0,replicas:0},env={scene,splineLoadBatch:false,editDrag:null,poseWorlds:new Map(),nodes:[],poseConstraints:new Map(),replicaPlacements:new Map(),objectReference:()=>null,FM:{I,equal:(a,b)=>a.every((v,i)=>v===b[i]),mul:a=>a},poseUniform:()=>{},objectWorld:h=>{const m=I();m[12]=h==='a'?1:2;return m;},writePoseUniform:(m,world)=>{events.posed.push(m.hashId);m.frameWorld=world;m.frameGenerated=!!m.splineGenerated;},transformedBox:(box,m)=>({min:box.min.map((v,i)=>v+m[12+i]),max:box.max.map((v,i)=>v+m[12+i])}),localMeshBox:m=>({min:m.localBoundsMin,max:m.localBoundsMax}),renderer:{},pluginViewport:()=>false,movesSurfacePlacements:()=>false,updateSceneBounds:()=>events.bounds++,replicaBuilding:building,syncReplicas:()=>events.replicas++,poseEpoch:0,geometryPoseEpoch:0,measurementCache:{old:true}};const api=Function(...Object.keys(env),poseSource+';return {sync:syncPoseWorld,after:()=>({epoch:poseEpoch,measurementCache})};')(...Object.values(env));return {meshes,events,api};}
   const scopedPose=poseFixture(true);scopedPose.api.sync([scopedPose.meshes[0]]);
   check('Actual scoped pose touches only the explicit mesh while keeping global settlement',()=>{assert.deepEqual(scopedPose.events.posed,['a']);assert.equal(scopedPose.meshes[1].frameWorld,undefined);assert.equal(scopedPose.events.bounds,1);assert.deepEqual(scopedPose.api.after(),{epoch:1,measurementCache:null});});
   const fullPose=poseFixture(false);fullPose.api.sync();
   check('Default actual pose still updates the whole scene and global epoch',()=>{assert.deepEqual(fullPose.events.posed,['a','b']);assert.equal(fullPose.events.bounds,1);assert.equal(fullPose.api.after().epoch,1);});
-  check('Boolean preparation preserves explicit scopes while only certified curves use the publication barrier',()=>{assert.ok(html.includes('if(occurrences.length)engine.prepareBooleanReplicas(n,occurrences)'));assert.ok(html.includes('if(immediate.size)syncReplicas(immediate)'));assert.ok(html.includes('if(splineLoadBatch){syncReplicas(new Set(occurrences.map(n=>n.id)))'));});
+  check('Boolean preparation preserves explicit scopes while only certified curves use the publication barrier',()=>{assert.ok(hasCode(html,'if(occurrences.length)engine.prepareBooleanReplicas(n,occurrences)'));assert.ok(hasCode(html,'if(immediate.size)syncReplicas(immediate)'));assert.ok(hasCode(html,'if(splineLoadBatch){syncReplicas(new Set(occurrences.map(n=>n.id)))'));});
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }

@@ -4,15 +4,16 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {countCode,extractBetween,extractValue,replaceCode} from './source-extract.mjs';
 
 function runtime(html){
- const a=html.indexOf('    const splineNavigationSampleBoxes='),b=html.indexOf('    function splineSnapPoint(',a),p=html.indexOf('    function projectSplineCached('),q=html.indexOf('    function curveReplicaDisplays(',p);assert(a>=0&&b>a&&p>=0&&q>p);
- const fm=html.indexOf('const FM='),FM=Function('return '+html.slice(fm+9,html.indexOf('\n    })();',fm)+11))();
+ const FM=Function('return ('+extractValue(html,'const FM=')+')')();
  const env={scene:{center:[0,0,0],scale:1},splineDisplays:new Map(),viewIndex:0,shadingMode:'isoparms',elementMode:'object',selected:new Set(),projectionCalls:0,reference:false,navigationScene:null,FM,
   frameNodeByHash:hash=>({id:hash}),splineShown:d=>d.visible!==false,FrameSpline:{isEditable:()=>true},objectWorld:hash=>env.splineDisplays.get(hash).world,splineProjectionKey:()=>'',splineProjection:d=>d.cache,frameViewKind:()=>env.ortho?2:0,
   cameraRay:(x,y)=>env.ortho?{origin:[x,-y,3.2],direction:[0,0,-1]}:{origin:[0,0,3.2],direction:[x,-y,-1]}};
- let source=html.slice(p,q)+html.slice(a,b);assert.equal(source.split('if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;').length,2);
- source=source.replace('if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;','if(!reference&&!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;').replace('of navigationSegmentRows(d,cache,x,y)','of (reference?d.samples:navigationSegmentRows(d,cache,x,y))').replace('function projectedSplineSegment(cache,id,samples){','function projectedSplineSegment(cache,id,samples){projectionCalls++;');
+ let source=extractBetween(html,'function projectSplineCached(','function curveReplicaDisplays(')+'\n'+extractBetween(html,'const splineNavigationSampleBoxes=','function splineSnapPoint(');
+ assert.equal(countCode(source,'if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;'),1);
+ source=replaceCode(replaceCode(replaceCode(source,'if(!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;','if(!reference&&!splineNavigationBoxHit(d,cache,x,y,8,undefined,true))continue;'),'of navigationSegmentRows(d,cache,x,y)','of (reference?d.samples:navigationSegmentRows(d,cache,x,y))'),'function projectedSplineSegment(cache,id,samples){','function projectedSplineSegment(cache,id,samples){projectionCalls++;');
  const api=Function('env',`with(env){${source};return {point:splineNavigationPoint,box:splineNavigationSampleBox,screen:splineNavigationScreenBox,hit:splineNavigationBoxHit,round:splineNavigationRound,project:projectSplineCached,tree:navigationTree,query:queryNavigationTree};}`)(env);
  const cache=(frame=FM.I(),options={})=>({frame,cx:0,cy:0,pixels:1,ortho:true,segments:new Map(),controls:new Map(),...options});
  const display=(hash,points,c=cache())=>({hash,world:c.frame,wireVersion:0,lineValues:new Float32Array(Math.max(0,points.length-1)*6),samples:new Map([['edge',points.map((position,i)=>({t:i/Math.max(1,points.length-1),position:[...position]}))]]),cache:c});

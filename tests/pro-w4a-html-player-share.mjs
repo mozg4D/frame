@@ -34,6 +34,7 @@ import {authorRuntime} from './scene-data-runtime.mjs';
 
 const SELF = fileURLToPath(import.meta.url), ROOT = resolve(dirname(SELF), '..');
 const MiB = 1024 * 1024, BLOCK = 192 * 1024;
+import {extractBetween,extractStatement} from './source-extract.mjs';
 const option = (name, fallback = '') => process.argv.find(a => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
 const sha = value => createHash('sha256').update(value).digest('hex');
 const stableId = name => sha('frame-pro-w4a-v1:' + name).slice(0, 32);
@@ -41,9 +42,7 @@ const I = () => [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const errorInfo = e => ({name: e?.name || 'Error', code: e?.code, message: String(e?.message || e).slice(0, 1800)});
 const html = await readFile(join(ROOT, 'index.html'), 'utf8');
 function section(start, end = '\n') {
-  const a = html.indexOf(start), b = html.indexOf(end, a + start.length);
-  assert.ok(a >= 0 && b > a, 'Shipped source boundary: ' + start);
-  return html.slice(a, b);
+  return end === '\n' ? extractStatement(html, start) : extractBetween(html, start, end);
 }
 const shareSource = section('async function frameShareURL(){', "$('btnShare').onclick");
 function shareRuntime(blob) {

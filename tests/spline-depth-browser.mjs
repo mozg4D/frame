@@ -2,6 +2,8 @@ import {createCornerScreenshotCapture} from './corner-screenshot-evidence.mjs';
 import {surfaceWireStabilityBrowserChecks} from './surface-wire-stability-browser.mjs';
 import {surfaceWirePanBrowserChecks} from './surface-wire-pan-browser.mjs';
 import {readDiagnosticPixels} from './diagnostic-pixels.mjs';
+import {splineCageShaderSource} from './spline-depth.mjs';
+import {replaceCode} from './source-extract.mjs';
 // Isolated native WebGPU occlusion fixture. No user tab, scene or file is modified.
 import assert from 'node:assert/strict';
 import {splineCornerBrowserChecks} from './spline-corner-browser.mjs';
@@ -10,14 +12,7 @@ import {serve,ready} from '../tools/browser.mjs';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-export async function splineCageShaderSource(html){
- const match=html.match(/const CAMERA_RELATIVE_WGSL=`([\s\S]*?)`;/);assert.ok(match,'Missing reviewed camera helper');const helper=match[1];
- assert.equal(createHash('sha256').update(helper).digest('hex'),'caaa0268ee18b666e186c8beda691e21abbc0de606bf117d1b914a3c27b00a2a','Camera helper differs from reviewed source');
- const start=html.indexOf('    async function ensureSplinePipelines()'),end=html.indexOf('    function sampledDisplaySegment',start);assert.ok(start>=0&&end>start,'Missing native cage pipeline builder');let code;
- const renderer={lineTargets:[],device:{createShaderModule:spec=>{assert.equal(spec.label,'spline cage display');code=spec.code;return spec;},createRenderPipelineAsync:async spec=>spec}};
- await Function('renderer','CAMERA_RELATIVE_WGSL','let splinePipelines=null,splinePipelinePromise=null;'+html.slice(start,end)+';return ensureSplinePipelines();')(renderer,helper);
- assert.equal(typeof code,'string');assert.ok(!code.includes('${'),'Unresolved cage shader interpolation');assert.equal(code.split(helper).length-1,1,'Cage shader must include the reviewed helper once');return code;
-}
+export {splineCageShaderSource};
 export async function splineDepthBrowserChecks(page,{legacy=false,requireLegacyLeak=false,captureScreenshot=null}={}){
  const checks=[],timings=[],frames=[],observations=[],coplanarStability=[],thinCovers=[],nearFarCloseups=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
@@ -66,7 +61,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
  try{
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');report.indexSHA256=createHash('sha256').update(html).digest('hex');report.legacy=legacy;report.fixedRatio=fixed;report.cornersOnly=cornersOnly;
   browser=await chromium.launch({headless:true,channel:'chromium',executablePath:process.env.FRAME_BROWSER,ignoreDefaultArgs:['--enable-unsafe-swiftshader'],args:['--enable-unsafe-webgpu','--disable-background-timer-throttling','--disable-renderer-backgrounding']});const context=await browser.newContext({viewport:{width:1000,height:760},deviceScaleFactor:Number(process.env.FRAME_DPR||1),serviceWorkers:'block'});
-  if(legacy||fixed){let served=html;if(legacy){served=served.replace('return Out(p,vec2f(0),cage.color);','p.z-=2e-6*p.w;return Out(p,vec2f(0),cage.color);');assert.notEqual(served,html);}if(fixed){served=served.replace('return [orthographic?front:Math.min(Math.max(back/10000,front-padding),sceneNear),back];','return [orthographic?front:back/10000,back];');assert.ok(served.includes('return [orthographic?front:back/10000,back];'));}report.servedSHA256=createHash('sha256').update(served).digest('hex');await context.route(server.url+'/index.html',route=>route.fulfill({contentType:'text/html',body:served}));}
+  if(legacy||fixed){let served=html;if(legacy){served=served.replace('return Out(p,vec2f(0),color);','p.z-=2e-6*p.w;return Out(p,vec2f(0),color);');assert.notEqual(served,html);}if(fixed){served=replaceCode(served,'return [orthographic?front:Math.min(Math.max(back/10000,front-padding),sceneNear),back];','return [orthographic?front:back/10000,back];');}report.servedSHA256=createHash('sha256').update(served).digest('hex');await context.route(server.url+'/index.html',route=>route.fulfill({contentType:'text/html',body:served}));}
   context.on('page',p=>{p.on('pageerror',e=>report.errors.push(e.stack));p.on('console',m=>{if(m.type()==='error')report.consoleErrors.push(m.text());});});page=await context.newPage();await page.goto(server.url+'/index.html');await ready(page);
   report.adapter=await page.evaluate(()=>{const a=frameEngine.renderer.device.adapterInfo;return {vendor:a.vendor,architecture:a.architecture,description:a.description,isFallbackAdapter:a.isFallbackAdapter};});assert.equal(report.adapter.isFallbackAdapter,false);assert.ok(!/swiftshader|llvmpipe|software/i.test(JSON.stringify(report.adapter)));
   await page.evaluate(()=>{window.__depthGPU=[];window.__depthLost=null;const d=frameEngine.renderer.device;d.lost.then(i=>__depthLost={reason:i.reason,message:i.message});d.addEventListener('uncapturederror',e=>__depthGPU.push(e.error.message));d.pushErrorScope('validation');});const captureScreenshot=createCornerScreenshotCapture(page,new URL('./results/',import.meta.url));Object.assign(report,cornersOnly?await splineCornerBrowserChecks(page,{strict:!legacy,captureScreenshot}):await splineDepthBrowserChecks(page,{legacy,requireLegacyLeak:legacy&&fixed,captureScreenshot}));report.gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:__depthGPU,lost:__depthLost}));report.pass&&=!report.errors.length&&!report.consoleErrors.length&&!report.gpu.validation&&!report.gpu.uncaptured.length&&!report.gpu.lost;

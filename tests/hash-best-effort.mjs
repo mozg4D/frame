@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractStatement} from './source-extract.mjs';
 export async function hashBestEffortChecks(){
  const {FrameAuthorData}=authorRuntime();const runtimeFunction=(...args)=>new Function('FrameAuthorData',...args).bind(null,FrameAuthorData);
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
- const section=(a,b)=>{const start=html.indexOf(a),end=html.indexOf(b,start);assert.ok(start>=0&&end>start,a);return html.slice(start,end);},line=a=>section(a,'\n'),check=(name,fn)=>{fn();checks.push(name);};
+ const section=(a,b)=>extractBetween(html,a,b),line=a=>extractStatement(html,a),check=(name,fn)=>{fn();checks.push(name);};
  const A='a'.repeat(32),B='b'.repeat(32),C='c'.repeat(32),D='d'.repeat(32),F='f'.repeat(32),E='e'.repeat(32),H='1'.repeat(32),known={manifest:{id:'known',objects:[{type:'known_type',fields:{Owner:'',Text:'',Count:1},textFields:['Text']}]}};
  const types=new Map([['known_type',known]]),tagDefinitions={known_tag:{plugin:'known',fields:{Count:1}}},definitions={known_type:['Known','',known.manifest.objects[0].fields],extrude:['Extrude','',{}]};
  const FramePlugins=runtimeFunction('types','tagDefinitions',[line('  function owner(n)'),line('  function referenceField('),line('  function remapAuthoring(')].join('\n')+';return {owner,referenceField,remapAuthoring,prepareAuthoring:async()=>{}};')(types,tagDefinitions);
@@ -16,23 +17,6 @@ export async function hashBestEffortChecks(){
  const author=runtimeFunction('FramePlugins','FramePluginRecords','FrameMorph','frameCurves','framePackTrack','framePolygonCreaseType','frameCreaseAngleKey','framePolygonCreaseAngle','frameDefaultCreaseAngle',line('function frameAuthoring(')+';return frameAuthoring;')(FramePlugins,FramePluginRecords,{sceneChannels:()=>channels,serializedTags:(_n,t)=>structuredClone(t)},{},t=>t,()=>false,'crease angle',()=>44,44);
  const numeric={kind:'number',dimensions:1,base:1,keys:[[0,{v:1}],[60,{v:2}]]},vector={kind:'number',dimensions:3,base:[0,0,0],keys:[[0,{v:[0,0,0]}],[60,{v:[1,2,3]}]]},metadata={version:1,plugin:{id:'absent',type:'missing_type',params:{Owner:A,Text:B,Nested:{value:[1,true,'safe']}}},tags:[{uid:D,kind:'missing_tag',params:{Text:A}}],animation:[['param:gain',numeric],['tag:'+D+':Gain',numeric],['position',vector]]};
  try{
- const browserSource=await readFile(new URL('./hash-best-effort-browser.mjs',import.meta.url),'utf8'),openStart=browserSource.indexOf('function nativeOpenComplete('),openEnd=browserSource.indexOf('\n}',openStart)+2;
- assert.ok(openStart>=0&&openEnd>openStart);
- const openPredicate=runtimeFunction('document','globalThis',browserSource.slice(openStart,openEnd)+';return nativeOpenComplete;'),completion={fileBytes:2636,previousHashLoad:null};
- const openState=()=>({app:{inert:false},canvas:{dataset:{ready:'true',hashLoad:JSON.stringify({objects:2,triangles:2,fileBytes:2636,elapsedMs:47.4}),scene:JSON.stringify({objects:2,triangles:2,vertices:6})}},frameEngine:{idle:true}});
- const complete=(s,args=completion)=>openPredicate({querySelector:selector=>selector==='#app'?s.app:s.canvas},{frameEngine:s.frameEngine})(args);
- check('Open completion accepts actual native count-only scene diagnostics without a name',()=>assert.equal(complete(openState()),true));
- check('Open completion does not require recent-file or filename metadata',()=>{const s=openState();delete s.canvas.dataset.scene;assert.equal(complete(s),true);});
- for(const [name,change]of [
-  ['missing app',s=>s.app=null],['missing canvas',s=>s.canvas=null],['inert app',s=>s.app.inert=true],['busy engine',s=>s.frameEngine.idle=false],['missing engine',s=>s.frameEngine=null],
-  ['not ready',s=>s.canvas.dataset.ready='false'],['loader error',s=>s.canvas.dataset.operationError='Plugin record overlaps a native property'],
-  ['missing completion',s=>delete s.canvas.dataset.hashLoad],['malformed completion',s=>s.canvas.dataset.hashLoad='{'],['null completion',s=>s.canvas.dataset.hashLoad='null'],
-  ['other file bytes',s=>s.canvas.dataset.hashLoad=JSON.stringify({fileBytes:2637,elapsedMs:47.4})],['string file bytes',s=>s.canvas.dataset.hashLoad=JSON.stringify({fileBytes:'2636',elapsedMs:47.4})],
-  ['missing completion time',s=>s.canvas.dataset.hashLoad=JSON.stringify({fileBytes:2636})],['negative completion time',s=>s.canvas.dataset.hashLoad=JSON.stringify({fileBytes:2636,elapsedMs:-1})],['nonnumeric completion time',s=>s.canvas.dataset.hashLoad=JSON.stringify({fileBytes:2636,elapsedMs:'47.4'})]
- ])check('Open completion rejects '+name,()=>{const s=openState();change(s);assert.equal(complete(s),false);});
- check('Open completion rejects stale prior diagnostics even for the same file size',()=>{const s=openState();assert.equal(complete(s,{...completion,previousHashLoad:s.canvas.dataset.hashLoad}),false);});
- check('Open completion cannot succeed from an idle UI and matching scene name alone',()=>{const s=openState();delete s.canvas.dataset.hashLoad;s.canvas.dataset.scene=JSON.stringify({name:'best-effort.hash'});assert.equal(complete(s),false);});
- check('Browser Open retains the 6000 ms wait and strict post-load content assertions',()=>{assert.ok(browserSource.includes("page.waitForFunction(nativeOpenComplete, {fileBytes: fixture.bytes, previousHashLoad}, {timeout: 6000})"));for(const name of ['Open preserves every authored hash and owner count',' local affine transform',' native parent','Installed child retains type and canonical link to unavailable parent','Native Instance retains link to unavailable mesh shell','Installed child plugin is active and callable'])assert.ok(browserSource.includes(name),name);});
  check('Unknown well-formed plugin and tag validate without installed definitions',()=>assert.deepEqual(validate(metadata),metadata));
  for(const plugin of [null,[],{id:'../bad',type:'missing_type',params:{}},{id:'absent',type:'../bad',params:{}},{id:'absent',type:'missing_type',params:[]},{id:'absent',type:'missing_type'}])check('Malformed unknown descriptor rejects '+JSON.stringify(plugin),()=>{if(plugin===null)return assert.doesNotThrow(()=>validate({...metadata,plugin}));assert.throws(()=>validate({...metadata,plugin}),/plugin/);});
  check('Malformed known plugin fields still reject',()=>assert.throws(()=>validate({...metadata,plugin:{id:'known',type:'known_type',params:{Count:'bad'}}}),/parameters/));

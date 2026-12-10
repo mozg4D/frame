@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {webcrypto,createHash} from 'node:crypto';
+import {extractBetween} from './source-extract.mjs';
 
-const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),start=html.indexOf('function createFrameHashCodec(){'),end=html.indexOf('const FrameHash=createFrameHashCodec();',start);assert(start>=0&&end>start);
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const maps=[];let watching=false,lookups=0,longKeys=0;
 class ObservedMap extends Map{constructor(...args){super(...args);maps.push(this);}get(key){if(watching){lookups++;if(typeof key==='string'&&key.length>32)longKeys++;}return super.get(key);}}
-const H=Function('crypto','Map',html.slice(start,end)+';return createFrameHashCodec();')(webcrypto,ObservedMap),checks=[];
+const H=Function('crypto','Map',extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')(webcrypto,ObservedMap),checks=[];
 const check=(name,fn)=>{fn();checks.push({name,pass:true});},id=n=>n.toString(16).padStart(32,'0');
 const oracle=(a,b)=>Array.from({length:32},(_,i)=>(parseInt(a[i],16)^parseInt(b[i],16)).toString(16)).join('');
 check('Address results preserve exact native XOR identity for field names and explicit field IDs',()=>{for(let i=0;i<1000;i++)for(const field of ['matrix','pivot','name','parent','type','spline']){const owner=id(i+1),expected=oracle(owner,H.K[field]);assert.equal(H.address(owner,field),expected);assert.equal(H.address(owner,H.K[field]),expected);}});

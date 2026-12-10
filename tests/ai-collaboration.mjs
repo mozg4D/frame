@@ -3,9 +3,11 @@ import {webcrypto,createHash} from 'node:crypto';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {keySource} from './hash-codec-fixture.mjs';
+import {extractBetween,extractFunction,extractStatement,replaceCode} from './source-extract.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const fragment=(a,b='\n')=>{const at=html.indexOf(a),end=html.indexOf(b,at+a.length);assert.ok(at>=0&&end>at,a);return html.slice(at,end);};
+const aiSource=extractFunction(html,'initializeFrameAI');
+const fragment=(a,b='\n',src=aiSource)=>b==='\n'?extractStatement(src,a):extractBetween(src,a,b);
 const A='a'.repeat(32),B='b'.repeat(32),C='c'.repeat(32);
 const deferred=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve:()=>resolve()};};
 async function waitForAdmission(editor,session,requestId){
@@ -30,18 +32,18 @@ function environment(){
  let tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,frameUITransaction=0,numericSession=null,treeGesture=null;
  const api={ready:Promise.resolve(),transforming:false},scene={},heldPointers=new Set(),boxDrag=null,drag=null,window={dispatchEvent(){}},CustomEvent=class{},docs={get:()=>({version:'doc:0'})};
  const settle=async()=>{},settleDocument=settle,anyParams={type:'object',properties:{},additionalProperties:true};
- ${fragment('      const fail=(code,message)=>')}
- ${fragment('      function validate(s,v,path=', '      const register=')}
- ${fragment('      const register=')}
- ${fragment('      let documentationWindow=null;', '      async function settleDocument')}
- ${fragment('      const batchCommand=', "      register('tag.list'")}
+ ${fragment('const fail=(code,message)=>')}
+ ${fragment('function validate(s,v,path=', 'const register=')}
+ ${fragment('const register=')}
+ ${fragment('let documentationWindow=null;', 'async function settleDocument')}
+ ${fragment('const batchCommand=', "register('tag.list'")}
  register('scene.update','fixture',required(obj({id:str,name:str}),'id','name'),false,async a=>{if(hooks.wait)await hooks.wait;const n=nodes.find(n=>n.nativeHash===a.id);if(!n)fail('NOT_FOUND','Missing fixture owner');hooks.effects++;n.name=a.name;FrameAuthorData.generation++;return {hash:n.nativeHash,name:n.name};});
  register('scene.new','fixture',obj({}),false,()=>{FrameAuthorData.documentToken='document-'+crypto.randomUUID();FrameAuthorData.epoch=crypto.randomUUID();FrameAuthorData.generation=0;return {new:true};});
  register('scene.fail','fixture',obj({}),false,()=>{throw Object.assign(Error('fixture failure'),{code:'FIXTURE'});});
  register('scene.large','fixture',obj({}),false,()=>{hooks.effects++;return 'x'.repeat(300000);});
- ${fragment('    function createFrameCollaboration(', '    function initializeFrameAI(').replace('clock=Date.now','clock=()=>hooks.time')}
- ${fragment('      async function call(name,args={},bridgeGuard=')}
- ${fragment('      const collaboration=createFrameCollaboration(', '      const listTools=')}
+ ${replaceCode(extractFunction(html,'createFrameCollaboration'),'clock=Date.now','clock=()=>hooks.time')}
+ ${extractFunction(aiSource,'call')}
+ ${fragment('const collaboration=createFrameCollaboration(', 'const listTools=')}
  return {call,nodes,data:FrameAuthorData,block:v=>nativeIOBusy=v};
  `;
  return {...new Function('input','hooks','crypto',code)({A,B,C},hooks,webcrypto),hooks};

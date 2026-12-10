@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractFunction,findCode} from './source-extract.mjs';
 
 export async function transformBackgroundWorkChecks(){
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),a=html.indexOf('    function expandTransformTouching('),b=html.indexOf('    function transformBackground(',a),checks=[],timings=[];assert.ok(a>=0&&b>a);const expand=Function(html.slice(a,b)+';return expandTransformTouching;')(),check=(name,fn)=>{fn();checks.push({name,pass:true});},box=(id,x,y=0)=>({id,boundsMin:[x,y,0],boundsMax:[x+1,y+1,1],frameVisible:true});
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],expand=Function(extractFunction(html,'expandTransformTouching')+';return expandTransformTouching;')(),check=(name,fn)=>{fn();checks.push({name,pass:true});},box=(id,x,y=0)=>({id,boundsMin:[x,y,0],boundsMax:[x+1,y+1,1],frameVisible:true});
  const original=(meshes,moving,epsilon)=>{let added=true;while(added){added=false;for(const m of meshes)if(m.frameVisible!==false&&!moving.has(m)&&[...moving].some(a=>a.boundsMin.every((n,i)=>n<=m.boundsMax[i]+epsilon&&a.boundsMax[i]+epsilon>=m.boundsMin[i]))){moving.add(m);added=true;}}return moving;};
  try{
   for(const [name,positions,epsilon]of [['transitive touching',[0,1,2],0],['reflected negative coordinates',[-3,-2,-1],0],['same epsilon contact',[0,1.000001,2.000002],.000002],['disjoint',[0,4,8],0]]){
@@ -16,7 +17,7 @@ export async function transformBackgroundWorkChecks(){
   check('An expanding contact closure chooses ordinary rendering before moving most owners',()=>{const meshes=Array.from({length:20},(_,i)=>box('m'+i,i));assert.equal(expand(meshes,new Set([meshes[0]]),0),false);});
   let pairs=0;const count=10000,meshes=Array.from({length:count},(_,i)=>{const m=box('m'+i,i*3);Object.defineProperty(m.boundsMin,'every',{value(fn){pairs++;return Array.prototype.every.call(this,fn);}});return m;}),at=performance.now(),complete=expand(meshes,new Set(meshes.slice(0,1000)),0);timings.push({name:'Ten thousand separated owners, one thousand moving',ms:performance.now()-at,pairs,budget:count*8});
   check('Actual AABB work stays within eight pairs per scene mesh',()=>{assert.equal(complete,false);assert.equal(pairs,count*8);});
-  check('Budget exhaustion returns the existing ordinary render path before cache creation',()=>{const body=html.slice(b,html.indexOf('    function restoreTransformBackground(',b));assert.ok(body.indexOf('if(!expandTransformTouching(scene.meshes,moving,epsilon))return null;')<body.indexOf('ensureTransformBackground(r);'));});
+  check('Budget exhaustion returns the existing ordinary render path before cache creation',()=>{const body=extractFunction(html,'transformBackground'),g1=findCode(body,'if(!expandTransformTouching(scene.meshes,moving,epsilon))return null;'),g2=findCode(body,'ensureTransformBackground(r);');assert.ok(g1&&g2&&g1.start<g2.start);});
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }

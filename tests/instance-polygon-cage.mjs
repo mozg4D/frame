@@ -3,8 +3,9 @@ import vm from 'node:vm';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,hasCode} from './source-extract.mjs';
 export async function instancePolygonCageChecks(){
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),begin=html.indexOf('    function replicaDisplay(mesh)'),end=html.indexOf('    function selectedId(',begin),code=html.slice(begin,end),checks=[],timings=[];
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),code=extractBetween(html,'function replicaDisplay(mesh)','function selectedId('),checks=[],timings=[];
  const I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],mul=(a,b)=>Array.from({length:16},(_,i)=>{const row=i%4,col=i>>2;let v=0;for(let k=0;k<4;k++)v+=a[k*4+row]*b[col*4+k];return v;});
  const test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
  function fixture(source=code,{curve=false,selected=true,mode='polygon',shading='solid'}={}){
@@ -30,8 +31,8 @@ export async function instancePolygonCageChecks(){
  test('Two independent curve instances share geometry, not transform buffers',()=>{const f=fixture(code,{curve:true}),b={...f.replica,hashId:'instance2',replicaMatrix:I(),buffers:[]};f.env.scene.curveReplicas.push(b);f.env.objectSelection.push('instance2');f.world.set('instance2',I());f.draw();assert.equal(f.draws(),2);assert.equal(f.buffers.length,2);assert.equal(f.groups[0].desc.entries[2].resource.buffer,f.groups[1].desc.entries[2].resource.buffer);assert.notEqual(f.writes[0].buffer,f.writes[1].buffer);});
  for(const n of [1000,10000,100000])test(`Linear membership with ${n} independently selected instance owners`,()=>{const f=fixture(),identity=I();f.env.scene.meshes=Array.from({length:n},(_,i)=>({...f.replica,hashId:'owner'+i,replicaMatrix:identity}));f.env.objectSelection=f.env.scene.meshes.map(m=>m.hashId);f.env.objectWorld=()=>identity;f.env.meshVisible=()=>false;f.draw();assert.deepEqual(f.membership,{builds:1,inputs:0,lookups:0});assert.equal(f.buffers.length,0);});
  test('No selected-owner membership table in the solid isoparm route',()=>{const f=fixture(code,{shading:'solid-isoparms'});f.draw();assert.deepEqual(f.membership,{builds:1,inputs:0,lookups:0});});
- test('No quadratic includes remains in replica eligibility',()=>{const start=code.indexOf('function drawCopy(');assert.ok(start>=0);const copies=code.slice(start);assert.equal(copies.includes('objectSelection.includes('),false);assert.equal(copies.includes('new Set(objectSelection)'),false);});
- test('Surface batching and source collection are not replaced',()=>{assert.ok(html.includes("scene.meshes.some(m=>m.replicaMatrix)?drawReplicaBatches"));assert.ok(html.includes("curveSources=[...splineDisplays.values()].filter(d=>!rawHashes.has(d.hash))"));});
+ test('No quadratic includes remains in replica eligibility',()=>{const copies=extractBetween(code,'function drawCopy(','return;').length?code.slice(code.indexOf('function drawCopy')):code;assert.equal(hasCode(copies,'objectSelection.includes('),false);assert.equal(hasCode(copies,'new Set(objectSelection)'),false);});
+ test('Surface batching and source collection are not replaced',()=>{assert.ok(hasCode(html,'scene.meshes.some(m=>m.replicaMatrix)?drawReplicaBatches'));assert.ok(hasCode(html,'curveSources=[...splineDisplays.values()].filter(d=>!rawHashes.has(d.hash))'));});
  const f=fixture(code,{curve:true});f.draw();const start=performance.now();for(let i=0;i<10000;i++){f.calls.length=0;f.writes.length=0;f.draw();}const ms=performance.now()-start;timings.push({name:'10000 one-instance cached CPU draw-path evaluations',ms,budgetMs:1000,scope:'inert GPU; not native frame time or100M lines'});test('Bounded completed CPU work',()=>{assert.ok(ms<1000);assert.equal(f.buffers.length,1);assert.equal(f.groups.length,1);});
  return {pass:checks.every(c=>c.pass),checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),native:'UNRUN',gpu:'UNRUN',highLineCountPerformance:'UNRUN'};
 }

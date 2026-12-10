@@ -18,6 +18,7 @@ import {dirname, join, resolve, delimiter} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
+import {countCode,findCode} from './source-extract.mjs';
 import {H} from './hash-codec-fixture.mjs';
 import {connectNativeBridge} from './native-bridge.mjs';
 
@@ -569,30 +570,25 @@ async function buildInteropFixtures(ctx) {
   const {readFile} = await import('node:fs/promises');
   const {join} = await import('node:path');
   const {pathToFileURL} = await import('node:url');
+  const {extractBetween,extractFunction,extractScript,extractStatement,extractValue} = await import(pathToFileURL(join(ctx.root, 'tests/source-extract.mjs')).href);
   const {H, call} = ctx;
   const html = await readFile(join(ctx.root, 'index.html'), 'utf8');
-  const cut = (start, end) => {
-    const a = html.indexOf(start), b = html.indexOf(end, a + start.length);
-    if (a < 0 || b <= a) throw Error(`Missing production fixture source: ${start}`);
-    return html.slice(a, b);
-  };
-  const labels = html.split('\n').find(line => line.startsWith('const boltLabels ='));
-  if (!labels) throw Error('Missing production bolt labels');
-  const definitionsAndPlants = Function(labels + '\n' + cut('const approximation = ', '\nconst generatorTypes =') +
+  const cut = (start, end) => extractBetween(html, start, end);
+  const labels = extractStatement(html, 'const boltLabels =');
+  const definitionsAndPlants = Function(labels + '\n' + cut('const approximation =', 'const generatorTypes =') +
     ';return {definitions,FramePlants};')();
   const {definitions, FramePlants} = definitionsAndPlants;
   const {authorRuntime} = await import(pathToFileURL(join(ctx.root, 'tests/scene-data-runtime.mjs')).href);
   const {FrameParameters,FrameAuthorData} = authorRuntime({definitions});
   // Read the canonical ordering from the real FrameSpline registry, including
   // expansion of the actual solids Set; no separately maintained type numbers.
-  const registry = cut("lanes=new Map(),solids=new Set(", '\n  const source=');
-  const solidText = /solids=new Set\((\[[^\n]+?\])\)/.exec(registry)?.[1];
-  const supportedText = /supported=new Set\((\[[^\n]+?\])\)/.exec(registry)?.[1];
-  const specialText = /special=new Set\((\[[^\n]+?\])\)/.exec(registry)?.[1];
-  if (!solidText || !supportedText || !specialText) throw Error('Cannot extract production SLP1 type registry');
+  const registry = cut("lanes=new Map(),solids=new Set(", 'const source=');
+  const solidText = extractValue(registry, 'solids=new Set([', '[');
+  const supportedText = extractValue(registry, 'supported=new Set([', '[');
+  const specialText = extractValue(registry, 'special=new Set([', '[');
   const solids = Function('return ' + solidText)();
   const types = [...Function('solids', 'return ' + supportedText)(solids), ...Function('return ' + specialText)(), 'unite'];
-  const defaults = Function('definitions', cut('const defaults = fields => {', '\n\n// Immutable native record leases') + ';return defaults;')(definitions);
+  const defaults = Function('definitions', extractStatement(html, 'const defaults = fields => {') + ';return defaults;')(definitions);
   const codec = Function('definitions', 'defaults', 'FrameParameters',
     cut('function frameCellLoops(', '// The cubic kernel, workers and GPU pipelines are lazy') +
     ';return createFrameSplineCodec;')(definitions, defaults, FrameParameters)(types);
@@ -601,30 +597,27 @@ async function buildInteropFixtures(ctx) {
   ctx.webDefinitions = definitions;
   ctx.webFrameParameters = FrameParameters;
   ctx.webSeedNormalizations = [];
-  const kernelSource=/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1];
-  if(!kernelSource)throw Error('Missing production spline kernel');
+  const kernelSource=extractScript(html,'frame-spline-kernel');
   const splineKernel=Function('return ('+kernelSource+')')()();
-  const authoringLine=html.split('\n').find(line=>line.startsWith('function frameValidateAuthoring('));
-  const validateCreaseLine=html.split('\n').find(line=>line.startsWith('const validFrameCreaseAngle='));
-  const creaseConstants=html.split('\n').find(line=>line.startsWith('const frameDefaultCreaseAngle='));
+  const authoringLine=extractFunction(html,'frameValidateAuthoring');
+  const validateCreaseLine=extractStatement(html,'const validFrameCreaseAngle=');
+  const creaseConstants=extractStatement(html,'const frameDefaultCreaseAngle=');
   const coreTagSource=cut('const tagDefinitions =', 'const materials =');
   const validators=cut('function frameValidatePatchUV(', 'function frameAuthoring(');
-  if(!authoringLine||!validateCreaseLine)throw Error('Missing production authoring validator');
   ctx.webValidateAuthoring=Function('definitions','FrameParameters','FrameAuthorData','FrameSpline',
     creaseConstants+'\n'+validateCreaseLine+'\n'+coreTagSource+'\n'+validators+'\n'+authoringLine+';return frameValidateAuthoring;')(
       definitions,FrameParameters,FrameAuthorData,{encodeShape:codec.encode,decodeShape:codec.decode,K:()=>splineKernel});
 
   // Import the real Web appearance admission path, including optics bounds,
   // unique material/asset/tag identities, UV ownership, and polygon masks.
-  const materialKeysLine=html.split('\n').find(line=>line.startsWith('const frameMaterialKeys='));
-  const materialDefaultsLine=html.split('\n').find(line=>line.startsWith('const frameMaterialDefaults='));
-  if(!materialKeysLine||!materialDefaultsLine)throw Error('Missing production material schema');
+  const materialKeysLine=extractStatement(html,'const frameMaterialKeys=');
+  const materialDefaultsLine=extractStatement(html,'const frameMaterialDefaults=');
   const webMaterials=Function(materialKeysLine+'\n'+materialDefaultsLine+';return {keys:frameMaterialKeys,defaults:frameMaterialDefaults};')();
-  const materialOptions=Function(cut('function materialNumericOptions(', "\n$('tabAddMaterial').onclick")+';return materialNumericOptions;')();
-  const appearanceIdLine=html.split('\n').find(line=>line.trimStart().startsWith('function appearanceId('));
-  const nativeRecordLine=html.split('\n').find(line=>line.trimStart().startsWith('function nativeRecord('));
+  const materialOptions=Function(extractFunction(html,'materialNumericOptions')+';return materialNumericOptions;')();
+  const appearanceIdLine=extractFunction(html,'appearanceId');
+  const nativeRecordLine=extractFunction(html,'nativeRecord');
   const appearance=Function('FrameHash','materialKeys','materialNumericOptions',appearanceIdLine+'\n'+nativeRecordLine+'\n'+
-    cut('    async function decodeAppearancePlan(', '    function appearanceUVTag(')+';return {decodeAppearancePlan,validatePolygonSets};')(H,webMaterials.keys,materialOptions);
+    cut('async function decodeAppearancePlan(', 'function appearanceUVTag(')+';return {decodeAppearancePlan,validatePolygonSets};')(H,webMaterials.keys,materialOptions);
   ctx.webMaterialKeys=webMaterials.keys;
   ctx.webValidateAppearance=async rawRecords=>{
     const map=new Map(rawRecords.map(r=>[r.id,r])),records=new Map(),{K,T}=H;
@@ -643,40 +636,36 @@ async function buildInteropFixtures(ctx) {
   const webTagDefinitions=Function(coreTagSource+';return tagDefinitions;')();
   const forbidExternalPlugin=()=>{throw Error('Fixtures must use built-in authoring without external plugins');};
   const preparePlugins=Function('tagDefinitions','frameValidateAuthoring','tagOwners','owner','discover','catalogue','icon','errors',
-    cut('  async function prepareAuthoring(objects){', '  async function exportResources(')+';return prepareAuthoring;')(
+    cut('async function prepareAuthoring(objects){', 'async function exportResources(')+';return prepareAuthoring;')(
       webTagDefinitions,ctx.webValidateAuthoring,new Map(),()=>null,forbidExternalPlugin,forbidExternalPlugin,forbidExternalPlugin,new Map());
-  const frameAffine=Function(cut('    const FM=(()=>{', '    const CAMERA_RELATIVE_WGSL=')+';return FM;')();
-  const frameDocumentation=Function(cut('const FrameDocumentation=(()=>{', 'const FrameUVWindow=')+';return FrameDocumentation;')();
-  const cameraValidatorLine=html.split('\n').find(line=>line.trimStart().startsWith('function validNativeCamera('));
-  const viewShadingsLine=html.split('\n').find(line=>line.trimStart().startsWith('const viewShadingNames='));
+  const frameAffine=Function(cut('const FM=(()=>{', 'const CAMERA_RELATIVE_WGSL=')+';return FM;')();
+  const frameDocumentation=Function(extractStatement(html,'const FrameDocumentation=')+';return FrameDocumentation;')();
+  const cameraValidatorLine=extractFunction(html,'validNativeCamera');
+  const viewShadingsLine=extractStatement(html,'const viewShadingNames=');
   const cameraValidator=Function(viewShadingsLine+'\n'+cameraValidatorLine+';return validNativeCamera;')();
   // The actual Web metadata preflight runs without a renderer; the empty plugin
   // registry is deliberate because these fixtures contain only built-in kinds.
   ctx.webDecodePlan=Function('FrameHash','frameValidateAuthoring','nativeRecord','FrameSpline','FM','decodeAppearancePlan','FramePlugins',
     'tagDefinitions','FrameAuthorData','FrameDocumentation','validNativeCamera',
-    cut('    function nativePlanningYield(){', '    async function nativeDecodeMesh(file,o){')+';return nativeDecodePlan;')(
+    cut('function nativePlanningYield(){', 'async function nativeDecodeMesh(file,o){')+';return nativeDecodePlan;')(
       H,ctx.webValidateAuthoring,(id,type,value)=>({id,type,value}),{decodeShape:codec.decode},frameAffine,appearance.decodeAppearancePlan,
       {owner:()=>null,prepareAuthoring:preparePlugins},webTagDefinitions,FrameAuthorData,frameDocumentation,cameraValidator);
 
   const restoreShape=Function('definitions','defaults','bakedHashes',
-    cut('  function restore(n,s){', '  const isEditing=')+';return restore;')(definitions,defaults,new Set());
+    cut('function restore(n,s){if(!s)return;n.type=s.type;', 'const isEditing=')+';return restore;')(definitions,defaults,new Set());
   ctx.webRestoreShape=shape=>{
     const node={nativeHash:H.K.zero};restoreShape(node,structuredClone(shape));
     return {type:node.type,params:node.params,...node.splineData?{data:node.splineData}:{},
       ...node.uniteLegacySmoothing?{legacyUnitePercent:node.uniteLegacySmoothing}:{}};
   };
-  const physicsPrefix=cut('window.FrameSplinePhysics=(()=>{', '  function cageOf(n){');
-  const physicsDefaultStart=physicsPrefix.indexOf('  function defaults(){');
-  if(physicsDefaultStart<0)throw Error('Missing production spline physics defaults');
-  ctx.webPhysicsDefaults=Function(physicsPrefix.slice(physicsDefaultStart)+';return defaults;')();
-  const unpackTrackLine=html.split('\n').find(line=>line.startsWith('function frameUnpackTrack('));
-  if(!unpackTrackLine)throw Error('Missing production animation track unpacker');
+  const physicsPrefix=cut('window.FrameSplinePhysics=(()=>{', 'function cageOf(n){');
+  ctx.webPhysicsDefaults=Function(extractFunction(physicsPrefix,'defaults')+';return defaults;')();
+  const unpackTrackLine=extractFunction(html,'frameUnpackTrack');
   const animationEvaluator=Function(cut('function frameAutoSlope(', 'function frameAxisHandle(')+
     cut('function frameKeySlope(', '// A menu owns a compact snapshot')+'\n'+unpackTrackLine+
     ';return {sample:frameSampleRaw,unpack:frameUnpackTrack};')();
   ctx.webSampleTrack=(packed,frame)=>animationEvaluator.sample(animationEvaluator.unpack(packed),frame);
-  const temperatureLine=html.split('\n').find(line=>line.trimStart().startsWith('function temperatureRGB('));
-  if(!temperatureLine)throw Error('Missing production Kelvin color conversion');
+  const temperatureLine=extractFunction(html,'temperatureRGB');
   const temperatureRGB=Function(temperatureLine+';return temperatureRGB;')();
 
   const {K, T} = H;
@@ -1782,8 +1771,9 @@ function w3bSchemaDeclarations(source, tokens, depth) {
 
 export function w3bSchemaParseWeb(html) {
   const marker = 'function initializeFrameAI()';
-  const offset = html.indexOf(marker);
-  w3bSchemaAssert.ok(offset >= 0 && html.indexOf(marker, offset + marker.length) < 0, 'Unique initializeFrameAI');
+  const hit = findCode(html, marker);
+  w3bSchemaAssert.ok(hit && countCode(html, marker) === 1, 'Unique initializeFrameAI');
+  const offset = hit.start;
   const source = html.slice(offset), tokens = w3bSchemaTokens(source, 'js', true);
   const bodyOpen = tokens.findIndex(t => t.value === '{');
   w3bSchemaAssert.ok(bodyOpen >= 0 && tokens[bodyOpen].match === tokens.length - 1, 'Whole AI initializer parsed');
@@ -1808,10 +1798,10 @@ export function w3bSchemaParseWeb(html) {
     resolving.add(name);
     if (name === 'FrameDocumentation') {
       // Only import the literal limit needed by docText, not the Doc UI/factory.
-      const docAt = html.indexOf('const FrameDocumentation=');
-      w3bSchemaAssert.ok(docAt >= 0, 'FrameDocumentation constant is present');
-      const docBody = html.indexOf('{', docAt);
-      w3bSchemaAssert.ok(docBody > docAt, 'Documentation factory body');
+      const docHit = findCode(html, 'const FrameDocumentation=');
+      w3bSchemaAssert.ok(docHit, 'FrameDocumentation constant is present');
+      const docBody = html.indexOf('{', docHit.start);
+      w3bSchemaAssert.ok(docBody > docHit.start, 'Documentation factory body');
       const docSource = html.slice(docBody), docTokens = w3bSchemaTokens(docSource, 'js', true);
       const limitAt = docTokens.findIndex((t, i) => t.value === 'limit' && docTokens[i - 1]?.value === 'const' && docTokens[i + 1]?.value === '=');
       w3bSchemaAssert.ok(limitAt >= 0, 'Documentation limit declaration');

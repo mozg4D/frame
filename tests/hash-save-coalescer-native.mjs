@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {launch,ready} from '../tools/browser.mjs';
 import {startFileHost} from '../tools/file-host.mjs';
+import {extractBetween} from './source-extract.mjs';
 
 const [expectedIndex,baselineReport,countsArg]=process.argv.slice(2);
 assert(/^[a-f0-9]{64}$/.test(expectedIndex||''),'Pass the exact guarded runtime index SHA-256');
@@ -13,9 +14,7 @@ assert(counts.every(n=>Number.isInteger(n)&&n>0&&n<=10000),'This focused fixture
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const source=await fs.readFile(new URL('../index.html',import.meta.url),'utf8');
 assert.equal(digest(source),expectedIndex);
-const start=source.indexOf('function createFrameHashCodec(){'),end=source.indexOf('\nconst FrameHash=',start);
-assert(start>=0&&end>start);
-const H=Function(source.slice(start,end)+'\nreturn createFrameHashCodec();')(),{T,K}=H;
+const H=Function(extractBetween(source,'function createFrameHashCodec(){','const FrameHash=')+'\nreturn createFrameHashCodec();')(),{T,K}=H;
 const owner=i=>(0x40000000+i).toString(16).padStart(32,'0');
 const baseline=baselineReport&&baselineReport!=='-'?JSON.parse(await fs.readFile(baselineReport,'utf8')):null;
 const dir=await fs.mkdtemp(join(tmpdir(),'frame-hash-save-coalesce-'));

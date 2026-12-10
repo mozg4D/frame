@@ -2,16 +2,18 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractStatement,findCode} from './source-extract.mjs';
 
 export async function splineFlushObserverChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
- const a=html.indexOf('  async function flush(live=false){'),b=html.indexOf('if(timer){',a);assert.ok(a>=0&&b>a);
- const r=html.indexOf('  function request(){if(!states.size'),end=html.indexOf('\n',r);assert.ok(r>=0&&end>r);
+ const splineAt=findCode(html,'window.FrameSpline=(()=>{').start;
+ const flushHead=extractBetween(html,'async function flush(live=false){','if(timer){',splineAt);
+ const requestFn=extractStatement(html,'function request(){if(!states.size',splineAt);
  function fixture(){
   let resolve,reject,publications=0;const pending=new Promise((yes,no)=>{resolve=yes;reject=no;});
   const api=Function('pending','window',`let dirty=false,timer=0,running=pending,boxTask=Promise.resolve(),editing=false;const states=new Map([['owner',{}]]),nodes=[],supported=new Set(),special=new Set(),isEditing=()=>editing;
-   ${html.slice(a,b)}throw Error('Unexpected idle evaluator branch');}
-   ${html.slice(r,end)}
+   ${flushHead}throw Error('Unexpected idle evaluator branch');}
+   ${requestFn}
    return {flush,request,get dirty(){return dirty;},set editing(value){editing=value;}};`)(pending,{frameEngine:{flushReplicaPublication(){publications++;}}});
   return {api,resolve,reject,publications:()=>publications};
  }

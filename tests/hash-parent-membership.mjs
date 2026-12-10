@@ -3,22 +3,23 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash,webcrypto} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction,extractStatement,replaceCode} from './source-extract.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-function section(start,end='\n'){const a=html.indexOf(start),b=html.indexOf(end,a+start.length);assert(a>=0&&b>a,start);return html.slice(a,b);}
-const H=new Function('crypto',section('function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')(webcrypto);
-const source=section('    function nativePlanningYield(){','    async function nativeDecodeMesh(file,o){');
+function section(start,end='\n'){return end==='\n'?extractStatement(html,start):extractBetween(html,start,end);}
+const H=new Function('crypto',extractFunction(html,'createFrameHashCodec')+';return createFrameHashCodec();')(webcrypto);
+const source=section('function nativePlanningYield(){','async function nativeDecodeMesh(file,o){');
 const id=n=>n.toString(16).padStart(32,'0'),row=(id,type,value)=>({id,type,value});
 const hash=async(ids,parents=new Map(),reverse=false)=>{const rows=[row(H.K.version,H.T.uint32,new Uint32Array([1])),row(H.K.all,H.T.ids,ids)];for(const uid of new Set(ids)){rows.push(row(H.address(uid,'type'),H.T.bytes,new Uint8Array([0])));if(parents.has(uid))rows.push(row(H.address(uid,'parent'),H.T.ids,parents.get(uid)));}if(reverse)rows.reverse();return new Blob((await Promise.all(rows.map(r=>H.pack(r)))).map(r=>r.blob));};
 function preflight(codec=H){return new Function('FrameHash','frameValidateAuthoring','nativeRecord','FrameSpline','FM','decodeAppearancePlan','FramePlugins','tagDefinitions','FrameAuthorData','validNativeCamera',source+';return nativeDecodePlan;')(codec,v=>{assert.equal(v,undefined);return null;},(id,type,value)=>({id,type,value}),{decodeShape:()=>{throw Error('Unexpected spline fixture');}},{},async()=>({ids:new Set(),faces:[],uvs:[]}),{owner:()=>null,prepareAuthoring:async()=>{}},{},{preflightDocument(){}},()=>true);}
-const ownersBlock=source.slice(source.indexOf('      const ids=await input.ownerIds(map);'),source.indexOf('      const objects=[]'));
-const parentGuard=source.split('\n').find(line=>line.includes("throw Error('Invalid HASH object metadata')"));assert(parentGuard);
+const ownersBlock=extractBetween(source,'const ids=await input.ownerIds(map);','const objects=[]');
+const parentGuard=extractStatement(source,'if(type&&type.length!==1||parent&&');
 const AsyncFunction=Object.getPrototypeOf(async()=>{}).constructor;
 function membership(sourceIDs,{negative=false,maxReads=Infinity}={}){
  const counters={indexReads:0,setConstructions:0,hasCalls:0};
  const ids=new Proxy(sourceIDs,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key)){counters.indexReads++;if(counters.indexReads>maxReads)throw Error('Owner-array linear access budget exceeded');}return Reflect.get(target,key,receiver);}});
  class CountedSet extends Set{constructor(values){super(values);counters.setConstructions++;}has(value){counters.hasCalls++;return super.has(value);}}
- const guard=negative?parentGuard.replace('ownerIDs.has(parent[0])','ids.includes(parent[0])'):parentGuard;
+ const guard=negative?replaceCode(parentGuard,'ownerIDs.has(parent[0])','ids.includes(parent[0])'):parentGuard;
  const run=new AsyncFunction('input','map','records','K','T','nativeRecord','Set',ownersBlock+';return parent=>{const type=new Uint8Array([0]),flags=undefined,name=undefined;'+guard+';return true;};');
  return {counters,create:()=>run({ownerIds:async()=>ids},new Map(),new Map(),H.K,H.T,(id,type,value)=>({id,type,value}),CountedSet)};
 }

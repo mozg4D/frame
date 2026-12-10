@@ -4,15 +4,14 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {countCode,extractBetween,replaceCode} from './source-extract.mjs';
 
 function sourceOf(html,name,next){
- const start=html.indexOf('    function '+name+'('),end=html.indexOf('    function '+next+'(',start);
- assert(start>=0&&end>start,'owning '+name+' exists');return html.slice(start,end);
+ return extractBetween(html,'function '+name+'(','function '+next+'(');
 }
 function fixture(html,{legacy=false,filtered=false,mode='solid-wire',classified=true}={}){
- const cacheStart=html.indexOf('    let renderMaterialCache=null,'),cacheEnd=html.indexOf('    function appearanceId(',cacheStart);assert(cacheStart>=0&&cacheEnd>cacheStart,'native synchronous material-cache helpers exist');
- let source=html.slice(cacheStart,cacheEnd)+'\n'+sourceOf(html,'polygonWire','materialLibraryBindings')+'\n'+sourceOf(html,'materialTransparent','clearMaterialTransparency')+'\n'+sourceOf(html,'filteredSurfacePipeline','renderPluginSurfaceStyles');
- if(legacy){const occurrences=source.split(',materialWireOverlay].join').length-1;assert.equal(occurrences,2);source=source.replaceAll(',materialWireOverlay].join','].join');}
+ let source=extractBetween(html,'let renderMaterialCache=null,','function appearanceId(')+'\n'+sourceOf(html,'polygonWire','materialLibraryBindings')+'\n'+sourceOf(html,'materialTransparent','clearMaterialTransparency')+'\n'+sourceOf(html,'filteredSurfacePipeline','renderPluginSurfaceStyles');
+ if(legacy){assert.equal(countCode(source,',materialWireOverlay].join'),2);source=replaceCode(source,',materialWireOverlay].join','].join',{all:true});}
  const parameters=new Map(),maps=new Map(),masks=new Set(['mask']),descriptors=[],pending=[],errors=[];
  const state={source:'native shader',module:{},layout:{},meshLayout:{},libraryLayout:{},pipelines:new Map(),pending:new Map(),alphaAssets:new Map()};
  let serial=0;const resource=descriptor=>({id:++serial,descriptor}),r={materialState:state,format:'bgra8unorm',surfaceTargets:[{format:'bgra8unorm'}],wireTargets:[{format:'bgra8unorm'},{format:'r32uint'},{format:'rgba32float'}],shaderSource:'native shader',pipeline:{getBindGroupLayout:()=>({})},device:{

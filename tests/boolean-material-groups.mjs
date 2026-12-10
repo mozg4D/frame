@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {extractFunction} from './source-extract.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const start=html.indexOf('    function installBooleanMaterials('),end=html.indexOf('    async function evaluateBoolean(',start);
-assert(start>=0&&end>start);
+const boolMaterialsSrc=extractFunction(html,'installBooleanMaterials');
 const mesh={hashId:'result'},copy={replicaSource:mesh},other={},sets=new Map(),released=[];
 const env={scene:{meshes:[mesh,copy,other]},polygonResources:sets,renderer:{device:{queue:{
  writeBuffer(buffer,offset,words){assert.equal(offset,0);buffer.words=words.slice();}
@@ -11,7 +11,7 @@ const env={scene:{meshes:[mesh,copy,other]},polygonResources:sets,renderer:{devi
  makeGPUBuffer:(_device,descriptor)=>({size:descriptor.size}),setPolygonRecord(mask,buffer,byteLength){sets.set(mask,{resource:buffer,byteLength});},
  releaseGPU:buffer=>released.push(buffer),appearanceRevision:0,refreshMaterialOwners:rows=>assert.deepEqual(rows,[mesh,copy]),draw(){}};
 let serial=0;
-const install=Function('env',`with(env){${html.slice(start,end)};return installBooleanMaterials;}`)(env);
+const install=Function('env',`with(env){${boolMaterialsSrc};return installBooleanMaterials;}`)(env);
 const registry=[null,...Array.from({length:173},(_,i)=>'material-'+i)];
 for(const count of [0,1,31,32,33,11349,0]){
  const prior=[...sets.values()].map(s=>s.resource),before=released.length;

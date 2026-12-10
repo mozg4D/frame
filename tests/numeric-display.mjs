@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractStatement,replaceCode} from './source-extract.mjs';
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const section=(start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a+start.length);assert(a>=0&&b>a,start);return html.slice(a,b);};
-const numbers=section('const NUMERIC_CONSTANTS=','\nconst PAL =');
+const section=(start,end)=>extractBetween(html,start,end);
+const numbers=section('const NUMERIC_CONSTANTS=','const PAL =');
 const numberAPI=Function(numbers+';return {compactNumberText,numericRoundoffTolerance,numericExpressionValue};')();
-const bindSource=section('function bindNumber(input,o){',"\nFrameViewWindows.onDocument('pointerdown'");
-const hudSource=section("\nfor(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){",'\n\nfunction refreshTabActions');
+const bindSource=section('function bindNumber(input,o){',"FrameViewWindows.onDocument('pointerdown'");
+const hudSource=extractStatement(html,"for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){$(id).ariaLabel=");
 const units=[1e-6,1e-3,1,10,100,1000,1e6];
 function binding(initial,options={},unit=2,source=bindSource){
  let value=initial,sets=0,commits=0,restores=0;
@@ -123,11 +124,11 @@ export async function numericDisplayChecks(){
    let x;x=binding(0,{update:()=>x.input.blur()});x.input.focus();x.type('1.234567891234567');assert.equal(x.value(),1.234567891234567);assert.equal(x.counts().commits,0);x.finish(true);assert.equal(x.counts().commits,1);assert.equal(x.counts().sets,1);
   });
   check('Historical arrow and focused scrub start would quantize the precise source',()=>{
-   const arrow=bindSource.replace('const parsed=textEdited?numericExpressionValue(input.value):null','const parsed=numericExpressionValue(input.value)');assert.notEqual(arrow,bindSource);const x=binding(1.234567891234567,{},2,arrow);x.input.focus();x.fire('keydown',{key:'ArrowUp'});assert.notEqual(x.value(),1.234567891234567+1);
-   const scrub=bindSource.replace('document.activeElement===input&&textEdited&&parsed!==null','document.activeElement===input&&parsed!==null');assert.notEqual(scrub,bindSource);const y=binding(2e-13,{zeroTolerance:()=>1e-12},2,scrub);y.input.focus();y.input._scrubStart({pointerId:1,clientX:0,clientY:0});assert.equal(y.value(),0);
+   const arrow=replaceCode(bindSource,'const parsed=textEdited?numericExpressionValue(input.value):null','const parsed=numericExpressionValue(input.value)');const x=binding(1.234567891234567,{},2,arrow);x.input.focus();x.fire('keydown',{key:'ArrowUp'});assert.notEqual(x.value(),1.234567891234567+1);
+   const scrub=replaceCode(bindSource,'document.activeElement===input&&textEdited&&parsed!==null','document.activeElement===input&&parsed!==null');const y=binding(2e-13,{zeroTolerance:()=>1e-12},2,scrub);y.input.focus();y.input._scrubStart({pointerId:1,clientX:0,clientY:0});assert.equal(y.value(),0);
   });
   check('Historical blur behavior would corrupt an untouched display-only zero',()=>{
-   const old=bindSource.replace('if(textEdited&&parsed!==null)apply(parsed);','if(parsed!==null)apply(parsed);');assert.notEqual(old,bindSource);const x=binding(2e-13,{zeroTolerance:()=>1e-12},2,old);x.input.focus();x.input.blur();assert.equal(x.value(),0);assert.equal(x.counts().commits,1);
+   const old=replaceCode(bindSource,'if(textEdited&&parsed!==null)apply(parsed);','if(parsed!==null)apply(parsed);');const x=binding(2e-13,{zeroTolerance:()=>1e-12},2,old);x.input.focus();x.input.blur();assert.equal(x.value(),0);assert.equal(x.counts().commits,1);
   });
   const start=performance.now();let total=0;for(let i=0;i<100000;i++){const values=[1200,(i%2?1:-1)*2e-13,1400],eps=tolerance(values);for(const v of values)total+=format(v,8,eps).length;}const ms=performance.now()-start;check('100000 completed three-axis formatting updates stay below 1 second',()=>{assert(ms<1000);assert.equal(total,900000);});timings.push({name:'100000 complete three-axis format updates',ms,budgetMs:1000});
   const edit=binding(1.234567891234567),editStart=performance.now();for(let i=0;i<10000;i++){edit.input.focus();edit.fire('keydown',{key:'ArrowUp'});edit.input.blur();}const editMs=performance.now()-editStart;check('10000 completed numeric edit sessions stay below 1 second',()=>{assert(editMs<1000);assert.equal(edit.counts().commits,10000);assert.equal(edit.counts().sets,10000);});timings.push({name:'10000 completed synthetic numeric edit sessions',ms:editMs,budgetMs:1000});

@@ -3,9 +3,9 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
+import {extractBetween,replaceCode} from './source-extract.mjs';
 export function pointerReturnChecks(source){
- const start=source.indexOf('let framePointerLock=null,framePointerLockBlocked=false'),end=source.indexOf('function bindNumber(input,o){',start);assert.ok(start>=0&&end>start);
- const block=source.slice(start,end),checks=[],timings=[],check=(name,pass)=>{assert.ok(pass,name);checks.push({name,pass:true});};
+ const block=extractBetween(source,'let framePointerLock=null,framePointerLockBlocked=false','function bindNumber(input,o){'),checks=[],timings=[],check=(name,pass)=>{assert.ok(pass,name);checks.push({name,pass:true});};
  function setup({id='frame-engine-canvas',left=0,top=0,width=1600,height=900,dpr=1,nativeX=1498,nativeY=300,screenX=left+1598,screenY=top+400}={}){
   const handlers=new Map(),windowHandlers=new Map(),events=[],screen={availLeft:left,availTop:top,availWidth:width,availHeight:height};let requests=0,exits=0,held=true;
   const document={defaultView:{screen,innerWidth:width,innerHeight:height,devicePixelRatio:dpr},pointerLockElement:null,hidden:false,exitPointerLock(){exits++;this.pointerLockElement=null;}};
@@ -96,15 +96,15 @@ export function pointerReturnChecks(source){
 }
 export function pointerReturnNegatives(source){
  const mutations=[
-  ['early acquisition',s=>s.replace('||framePointerInsideScreen(e.screenX,e.screenY,screen)','')],
-  ['unlock on virtual screen return',s=>s.replace('if(dx||dy){lock.x+=dx;lock.y+=dy;frameLockedEvent(\'pointermove\',lock,e);}',"if(dx||dy){lock.x+=dx;lock.y+=dy;frameLockedEvent('pointermove',lock,e);document.exitPointerLock();}")],
-  ['missing release',s=>s.replace('if(doc.pointerLockElement)doc.exitPointerLock();','')],
-  ['lost pending movement',s=>s.replace('lock.x+=e.clientX-lock.nativeX;','')],
-  ['discard first ordinary sample',s=>s.replace('      lock.recenter=false;','      lock.recenter=false;return;')],
-  ['inspect only the first sample',s=>s.replace('for(const sample of moves)','for(const sample of moves.slice(0,1))')],
-  ['re-arm on delayed lock notification',s=>s.replace('if(lock.pending){lock.pending=false;lock.recenter=true;}','lock.pending=false;lock.recenter=true;')],
-  ['discard mixed residual',s=>s.replace('dx-=rx;dy-=ry;','if(best<Infinity){dx=0;dy=0;}')],
-  ['unexpected loss ignored',s=>s.replace('else if(lock&&!lock.pending){','else if(false){')]
+  ['early acquisition',s=>replaceCode(s,'||framePointerInsideScreen(e.screenX,e.screenY,screen)','')],
+  ['unlock on virtual screen return',s=>replaceCode(s,"if(dx||dy){lock.x+=dx;lock.y+=dy;frameLockedEvent('pointermove',lock,e);}","if(dx||dy){lock.x+=dx;lock.y+=dy;frameLockedEvent('pointermove',lock,e);document.exitPointerLock();}")],
+  ['missing release',s=>replaceCode(s,'if(doc.pointerLockElement)doc.exitPointerLock();','')],
+  ['lost pending movement',s=>replaceCode(s,'lock.x+=e.clientX-lock.nativeX;','')],
+  ['discard first ordinary sample',s=>replaceCode(s,'lock.recenter=false;const w=document.defaultView','lock.recenter=false;return;const w=document.defaultView')],
+  ['inspect only the first sample',s=>replaceCode(s,'for(const sample of moves)','for(const sample of moves.slice(0,1))')],
+  ['re-arm on delayed lock notification',s=>replaceCode(s,'if(lock.pending){lock.pending=false;lock.recenter=true;}','lock.pending=false;lock.recenter=true;')],
+  ['discard mixed residual',s=>replaceCode(s,'dx-=rx;dy-=ry;','if(best<Infinity){dx=0;dy=0;}')],
+  ['unexpected loss ignored',s=>replaceCode(s,'else if(lock&&!lock.pending){','else if(false){')]
  ];
  for(const [name,mutate]of mutations){const changed=mutate(source);assert.notEqual(changed,source,name);assert.throws(()=>pointerReturnChecks(changed),undefined,name);}return mutations.map(x=>x[0]);
 }

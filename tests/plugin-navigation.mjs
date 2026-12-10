@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {extractStatement} from './source-extract.mjs';
 
 export async function pluginNavigationChecks(){
- const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),line=source.split('\n').find(line=>line.startsWith('  function dispatch(method,...args)')),checks=[];
+ const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),line=extractStatement(source,'function dispatch(method,...args)'),checks=[];
  assert.ok(line,'Native plugin dispatcher exists');
  const dispatch=hooks=>vm.runInNewContext(line+';dispatch',{hooks:()=>hooks});
  const test=async(name,fn)=>{await fn();checks.push({name,pass:true});};
